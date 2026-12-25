@@ -690,7 +690,7 @@
     (valid-until-mono-us i64) (coarse-quantum-us i64) (reserved i64) (coarse-now-us i64))
 
   ;; Single-writer seqlock page slot model (D4b Typed Alien-S shared-memory seqlock read/publish is verified
-  ;; in tests/os/run_alienhal_brokers_test.aln; native SMP Arm64 weak-memory stress remains host-gated).
+  ;; in tests/os/hal/run_alienhal_brokers_test.aln; native SMP Arm64 weak-memory stress remains host-gated).
   (struct TimePageSlot
     (page-class i64) (seq i64) (seq-hi i64) (bytes str) (retired bool) (in-update bool))
 

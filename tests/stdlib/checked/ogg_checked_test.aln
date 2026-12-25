@@ -1,0 +1,512 @@
+;;; tests/stdlib/checked/ogg_checked_test.aln -- Ogg RFC 3533 Page Framing, MSB-First CRC-32,
+;;; BOS/EOS/Sequence/Granule/Lacing Anti-CVE Checked Validator, Canonical
+;;; Single-Page Encoder, Bidirectional audio_rt.opus_ogg Interop, Zero-Alloc
+;;; Reuse & Multi-Target Test Suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import audio_rt.opus_ogg :as opus_ogg)
+(import ogg_checked :as ogg)
+
+;; Copy binary string `s` into `!u8-vec` starting at index `i`.
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+(def- u8-from-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Convert `buf[pos..pos+n)` into a binary `str`.
+(def- u8-slice-to-str-loop ((sb !strbuf) (buf &u8-vec) (i i64) (end i64)) -> !strbuf
+  (if (fx>= i end)
+    sb
+    (u8-slice-to-str-loop (strbuf-push-byte! sb (u8-vec-ref buf i)) buf (fx+ i 1) end)))
+
+(def- u8-slice-to-str ((buf &u8-vec) (pos i64) (n i64)) -> str
+  (strbuf-to-str (u8-slice-to-str-loop (strbuf-new n) buf pos (fx+ pos n))))
+
+;; True iff all bytes in `buf[i..end)` equal `val`.
+(def- all-u8-eq? ((buf &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref buf i) val)) nil)
+    (t (all-u8-eq? buf (fx+ i 1) end val))))
+
+;; True iff all slots `i..end` of `v` equal `val`.
+(def- all-i64-eq? ((v &i64-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) end val))))
+
+;; Copy `src[sp..sp+n)` into `dst[dp..dp+n)`.
+(def- copy-u8-loop ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-u8-loop (u8-vec-set dst (fx+ dp i) (u8-vec-ref src (fx+ sp i))) dp src sp (fx+ i 1) n)))
+
+;; Compare `a[ap..ap+n)` and `b[bp..bp+n)` byte-for-byte.
+(def- slice-eq? ((a &u8-vec) (ap i64) (b &u8-vec) (bp i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a (fx+ ap i)) (u8-vec-ref b (fx+ bp i)))) nil)
+    (t (slice-eq? a ap b bp (fx+ i 1) n))))
+
+;; Concatenate two `u8-vec` buffers.
+(def- cat2 ((a &u8-vec) (b &u8-vec)) -> u8-vec
+  (let* ((na (u8-vec-len a))
+         (nb (u8-vec-len b))
+         ((d0 !u8-vec) (u8-vec-make (fx+ na nb) 0))
+         ((d1 !u8-vec) (copy-u8-loop d0 0 a 0 0 na)))
+    (copy-u8-loop d1 na b 0 0 nb)))
+
+;; Concatenate three `u8-vec` buffers.
+(def- cat3 ((a &u8-vec) (b &u8-vec) (c &u8-vec)) -> u8-vec
+  (let ((ab (cat2 a b))) (cat2 ab c)))
+
+;; Concatenate four `u8-vec` buffers.
+(def- cat4 ((a &u8-vec) (b &u8-vec) (c &u8-vec) (d &u8-vec)) -> u8-vec
+  (let ((ab (cat2 a b)) (cd (cat2 c d))) (cat2 ab cd)))
+
+;; Build deterministic payload `u8-vec` of length `n`.
+(def- make-payload-loop ((dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (make-payload-loop (u8-vec-set dst i (fxand (fx+ (fx* i 37) 13) 255)) (fx+ i 1) n)))
+
+(def- make-payload ((n i64)) -> u8-vec
+  (make-payload-loop (u8-vec-make n 0) 0 n))
+
+;; Build a `u8-vec` from a list of byte values.
+(def- u8-list-loop ((out !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (fx+ i 1) (cdr xs))))
+
+(def- u8-of ((xs (list i64))) -> u8-vec
+  (u8-list-loop (u8-vec-make (length xs) 0) 0 xs))
+
+;; Write LE32 `v` at `dst[p..p+4)`.
+(def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set dst p (fxand v 255))
+        (fx+ p 1) (fxand (fxshr v 8) 255))
+      (fx+ p 2) (fxand (fxshr v 16) 255))
+    (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+;; Clone `src` and patch byte `idx` to `val`, optionally recomputing Ogg CRC-32.
+(def- patch-page ((src &u8-vec) (idx i64) (val i64) (re-crc bool)) -> u8-vec
+  (let* ((n (u8-vec-len src))
+         ((d0 !u8-vec) (copy-u8-loop (u8-vec-make n 0) 0 src 0 0 n))
+         ((d1 !u8-vec) (u8-vec-set d0 idx val)))
+    (if re-crc
+      (let ((crc (ogg/ogg-crc32-page d1 0 n))) (put-le32 d1 22 crc))
+      d1)))
+
+;; Build a custom raw Ogg page with arbitrary segment table `laces` and body fill byte.
+(def- build-raw-page ((htype i64) (glo i64) (ghi i64) (serial i64) (seqno i64)
+                      (laces (list i64)) (body-len i64)) -> u8-vec
+  (let* ((nseg (length laces))
+         (plen (fx+ (fx+ 27 nseg) body-len))
+         ((d0 !u8-vec) (u8-vec-make plen 65))
+         ((d1 !u8-vec)
+          (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set d0 0 79) 1 103) 2 103) 3 83) 4 0) 5 htype))
+         ((d2 !u8-vec)
+          (u8-vec-set (put-le32 (put-le32 (put-le32 (put-le32 (put-le32 d1 6 glo) 10 ghi) 14 serial) 18 seqno) 22 0) 26 nseg))
+         ((d3 !u8-vec) (u8-list-loop d2 27 laces))
+         (crc (ogg/ogg-crc32-page d3 0 plen)))
+    (put-le32 d3 22 crc)))
+
+;; 1. Test flags, bad args (`-1`), MAX_FIXNUM cap, and short `0..9`-slot `clear-short-meta`.
+(def- check-short-meta-loop ((buf &u8-vec) (k i64)) -> bool
+  (if (fx>= k 10)
+    t
+    (let* (((m0 !i64-vec) (i64-vec-make k 999))
+           ((m1 !i64-vec) (ogg/ogg-validate-into buf 0 (u8-vec-len buf) 0 16 65536 m0)))
+      (and (fx= (i64-vec-len m1) k)
+           (all-i64-eq? m1 0 k -1)
+           (fx= (ogg/ogg-meta-rc m1) -1)
+           (check-short-meta-loop buf (fx+ k 1))))))
+
+(def- test-args-and-meta () -> bool
+  (let* ((pay (make-payload 16))
+         (pg (ogg/ogg-encode-page 6 100 0 42 0 pay))
+         (n (u8-vec-len pg))
+         (max-fx 1152921504606846975))
+    (and (fx= (ogg/OGG-FLAG-ALLOW-TRAILING) 1)
+         (fx= (ogg/OGG-FLAG-REQUIRE-EOS) 2)
+         (fx= (ogg/OGG-FLAG-SINGLE-STREAM) 4)
+         (fx= (ogg/OGG-FLAG-FORBID-CONTINUED) 8)
+         (ogg/ogg-flags-valid? 0)
+         (ogg/ogg-flags-valid? 15)
+         (not (ogg/ogg-flags-valid? -1))
+         (not (ogg/ogg-flags-valid? 16))
+         (ogg/ogg-has-magic? pg 0 n)
+         (not (ogg/ogg-has-magic? pg 0 26))
+         (not (ogg/ogg-has-magic? pg -1 n))
+         ;; -1 bad args
+         (fx= (ogg/ogg-validate pg -1 n 0 16 65536) -1)
+         (fx= (ogg/ogg-validate pg 0 -1 0 16 65536) -1)
+         (fx= (ogg/ogg-validate pg 1 n 0 16 65536) -1)
+         (fx= (ogg/ogg-validate pg 0 n -1 16 65536) -1)
+         (fx= (ogg/ogg-validate pg 0 n 16 16 65536) -1)
+         (fx= (ogg/ogg-validate pg 0 n 0 0 65536) -1)
+         (fx= (ogg/ogg-validate pg 0 n 0 65537 65536) -1)
+         (fx= (ogg/ogg-validate pg 0 n 0 16 0) -1)
+         ;; MAX_FIXNUM cap accepted with zero 61-bit overflow!
+         (fx= (ogg/ogg-validate pg 0 n 6 65536 max-fx) n)
+         (ogg/ogg-valid? pg 0 n 6 65536 max-fx)
+         ;; Short meta 0..9 cleared to -1
+         (check-short-meta-loop pg 0))))
+
+;; 2. Test error codes -2..-7 (magic, version, htype, truncation, caps, CRC-32).
+(def- test-framing-and-crc () -> bool
+  (let* ((pay (make-payload 20))
+         (pg (ogg/ogg-encode-page 6 500 0 777 0 pay))
+         (n (u8-vec-len pg))
+         (empty (u8-vec-make 0 0))
+         (short26 (u8-vec-make 26 79))
+         (bad-magic (patch-page pg 0 88 nil))
+         (bad-ver (patch-page pg 4 1 t))
+         (bad-htype8 (patch-page pg 5 8 t))
+         (bad-htype128 (patch-page pg 5 128 t))
+         (bad-crc-pay (patch-page pg (fx- n 1) (fxxor (u8-vec-ref pg (fx- n 1)) 1) nil))
+         (bad-crc-fld (patch-page pg 22 (fxxor (u8-vec-ref pg 22) 1) nil))
+         (p0 (ogg/ogg-encode-page 2 10 0 777 0 pay))
+         (p1 (ogg/ogg-encode-page 4 20 0 777 1 pay))
+         (two (cat2 p0 p1))
+         (n2 (u8-vec-len two)))
+    (and ;; -2 capture pattern missing / truncated header
+         (fx= (ogg/ogg-validate empty 0 0 0 16 65536) -2)
+         (fx= (ogg/ogg-validate short26 0 26 0 16 65536) -2)
+         (fx= (ogg/ogg-validate bad-magic 0 n 0 16 65536) -2)
+         ;; -3 version != 0
+         (fx= (ogg/ogg-validate bad-ver 0 n 0 16 65536) -3)
+         ;; -4 reserved header_type_flag bits 3..7 set
+         (fx= (ogg/ogg-validate bad-htype8 0 n 0 16 65536) -4)
+         (fx= (ogg/ogg-validate bad-htype128 0 n 0 16 65536) -4)
+         ;; -5 truncated segment table or payload
+         (fx= (ogg/ogg-validate pg 0 27 0 16 65536) -5)
+         (fx= (ogg/ogg-validate pg 0 (fx- n 1) 0 16 65536) -5)
+         ;; -6 max-pages / max-bytes caps + exact boundary accepts
+         (fx= (ogg/ogg-validate two 0 n2 6 1 65536) -6)
+         (fx= (ogg/ogg-validate two 0 n2 6 2 n2) n2)
+         (fx= (ogg/ogg-validate two 0 n2 6 2 (fx- n2 1)) -6)
+         (fx= (ogg/ogg-validate pg 0 n 6 1 (fx- n 1)) -6)
+         (fx= (ogg/ogg-validate pg 0 n 6 1 n) n)
+         ;; -7 CRC-32 mismatch + crc32-page bounds
+         (fx= (ogg/ogg-validate bad-crc-pay 0 n 0 16 65536) -7)
+         (fx= (ogg/ogg-validate bad-crc-fld 0 n 0 16 65536) -7)
+         (fx= (ogg/ogg-crc32-page pg 0 26) -1)
+         (fx= (ogg/ogg-crc32-page pg -1 n) -1))))
+
+;; 3. Test -8 (BOS/EOS/SINGLE-STREAM/FORBID-CONTINUED), -9 (seqno & lacing 255),
+;;    -10 (granule regression & 0xFFFFFFFFFFFFFFFF sentinel), -11 (trailing bytes).
+(def- test-structural-seq-granule-trailing () -> bool
+  (let* ((pay (make-payload 12))
+         (no-bos (ogg/ogg-encode-page 0 10 0 100 0 pay))
+         (bos-cont (build-raw-page 3 10 0 100 0 (list 12) 12))
+         (p-bos (ogg/ogg-encode-page 2 100 0 100 0 pay))
+         (p-bos2 (ogg/ogg-encode-page 2 200 0 100 1 pay))
+         (p-diff-ser (ogg/ogg-encode-page 4 200 0 101 1 pay))
+         (p-eos (ogg/ogg-encode-page 4 200 0 100 1 pay))
+         (p-after-eos (ogg/ogg-encode-page 0 300 0 100 2 pay))
+         (p-seq-gap (ogg/ogg-encode-page 4 200 0 100 2 pay))
+         (p-bos-seq1 (ogg/ogg-encode-page 6 100 0 100 1 pay))
+         ;; Lacing 255 continuation, EOS-with-255, zero-segment, & RFC 3533 s6 test pages
+         (p-open (build-raw-page 2 4294967295 4294967295 55 0 (list 255) 255))
+         (p-open-bad-gran (build-raw-page 2 100 0 55 0 (list 255) 255))
+         (p-eos-255 (build-raw-page 6 4294967295 4294967295 55 0 (list 255) 255))
+         (p-zseg-eos (build-raw-page 4 200 0 100 1 nil 0))
+         (p-zseg-cont (build-raw-page 5 200 0 55 1 nil 0))
+         (p-zseg-mid (build-raw-page 0 4294967295 4294967295 55 1 nil 0))
+         (p-zseg-eos-open (build-raw-page 4 4294967295 4294967295 55 1 nil 0))
+         (p-cont-eos2 (ogg/ogg-encode-page 5 1000 0 55 2 pay))
+         (p-nocont-eos2 (ogg/ogg-encode-page 4 1000 0 55 2 pay))
+         (p-cont-eos (ogg/ogg-encode-page 5 1000 0 55 1 pay))
+         (p-cont-noeos (ogg/ogg-encode-page 1 1000 0 55 1 pay))
+         (p-nocont-eos (ogg/ogg-encode-page 4 1000 0 55 1 pay))
+         (p-closed-cont (ogg/ogg-encode-page 5 200 0 100 1 pay))
+         (s-cont-ok (cat2 p-open p-cont-eos))
+         (s-cont-noeos (cat2 p-open p-cont-noeos))
+         (s-open-nocont (cat2 p-open p-nocont-eos))
+         (s-closed-cont (cat2 p-bos p-closed-cont))
+         (s-zseg-eos-ok (cat2 p-bos p-zseg-eos))
+         (s-zseg-eos-open (cat2 p-open p-zseg-eos-open))
+         (s-zseg-cont (cat2 p-open p-zseg-cont))
+         (s-zseg-mid-ok (cat3 p-open p-zseg-mid p-cont-eos2))
+         (s-zseg-mid-bad (cat3 p-open p-zseg-mid p-nocont-eos2))
+         ;; Granule regression, middle -1 p-glo preservation, 64-bit boundary & -1 sentinel tests
+         (g-hi0-max (ogg/ogg-encode-page 2 4294967295 0 88 0 pay))
+         (g-hi1-0 (ogg/ogg-encode-page 4 0 1 88 1 pay))
+         (g-unset (ogg/ogg-encode-page 0 4294967295 4294967295 88 1 pay))
+         (g-reg-lo (ogg/ogg-encode-page 4 50 0 100 1 pay))
+         (g-reg-after-unset (ogg/ogg-encode-page 4 50 0 88 2 pay))
+         (g-unset-100 (ogg/ogg-encode-page 0 4294967295 4294967295 100 1 pay))
+         (g-adv-after-unset (ogg/ogg-encode-page 4 150 0 100 2 pay))
+         (g-reg-after-unset-100 (ogg/ogg-encode-page 4 50 0 100 2 pay))
+         (g-neg2 (ogg/ogg-encode-page 2 4294967294 4294967295 99 0 pay))
+         (g-zero (ogg/ogg-encode-page 4 0 0 99 1 pay))
+         (g-neg2-eos (ogg/ogg-encode-page 4 4294967294 4294967295 99 1 pay))
+         (g-zero-bos (ogg/ogg-encode-page 2 0 0 99 0 pay))
+         ;; Trailing bytes & chained / multiplexed streams
+         (single-ok (ogg/ogg-encode-page 6 10 0 100 0 pay))
+         (junk (u8-of (list 222 173 190 239)))
+         (with-junk (cat2 single-ok junk))
+         (no-eos-with-junk (cat2 p-bos junk))
+         (s2-bos (ogg/ogg-encode-page 2 0 0 200 0 pay))
+         (s2-eos (ogg/ogg-encode-page 4 50 0 200 1 pay))
+         (chained (cat4 p-bos p-eos s2-bos s2-eos))
+         (muxed (cat4 p-bos s2-bos p-eos s2-eos))
+         (chained-no-eos2 (cat3 p-bos p-eos s2-bos))
+         ;; Sol M1: interleaved multiplexed stream with open packet + Stream B BOS|EOS + Stream A zero-seg + Stream A CONTINUED|EOS
+         (mux-b-bos-eos (ogg/ogg-encode-page 6 10 0 77 0 pay))
+         (mux-interleaved (cat4 p-open mux-b-bos-eos p-zseg-mid p-cont-eos2))
+         ((mc !i64-vec) (ogg/ogg-validate-into s-cont-ok 0 (u8-vec-len s-cont-ok) 6 16 65536 (ogg/ogg-meta-new)))
+         ((mc-noeos !i64-vec) (ogg/ogg-validate-into s-cont-noeos 0 (u8-vec-len s-cont-noeos) 4 16 65536 (ogg/ogg-meta-new)))
+         ((mt !i64-vec) (ogg/ogg-validate-into with-junk 0 (u8-vec-len with-junk) 7 16 65536 (ogg/ogg-meta-new)))
+         ((mch !i64-vec) (ogg/ogg-validate-into chained 0 (u8-vec-len chained) 2 16 65536 (ogg/ogg-meta-new)))
+         ((mx !i64-vec) (ogg/ogg-validate-into muxed 0 (u8-vec-len muxed) 2 16 65536 (ogg/ogg-meta-new))))
+    (and ;; -8 structural violations
+         (fx= (ogg/ogg-validate no-bos 0 (u8-vec-len no-bos) 0 16 65536) -8)
+         (fx= (ogg/ogg-validate bos-cont 0 (u8-vec-len bos-cont) 0 16 65536) -8)
+         (fx= (ogg/ogg-validate s-cont-ok 0 (u8-vec-len s-cont-ok) 14 16 65536) -8)
+         (let ((s (cat2 p-bos p-bos2)))
+           (fx= (ogg/ogg-validate s 0 (u8-vec-len s) 4 16 65536) -8))
+         (let ((s (cat2 p-bos p-diff-ser)))
+           (fx= (ogg/ogg-validate s 0 (u8-vec-len s) 4 16 65536) -8))
+         (let ((s (cat3 p-bos p-eos p-after-eos)))
+           (fx= (ogg/ogg-validate s 0 (u8-vec-len s) 4 16 65536) -8))
+         (fx= (ogg/ogg-validate p-bos 0 (u8-vec-len p-bos) 2 16 65536) -8)
+         (fx= (ogg/ogg-validate p-bos 0 (u8-vec-len p-bos) 6 16 65536) -8)
+         (fx= (ogg/ogg-validate chained-no-eos2 0 (u8-vec-len chained-no-eos2) 2 16 65536) -8)
+         ;; Sol M2: open packet at EOF under REQUIRE-EOS takes -9 precedence over missing-EOS -8
+         (fx= (ogg/ogg-validate p-open 0 (u8-vec-len p-open) 6 16 65536) -9)
+         (fx= (ogg/ogg-validate p-open 0 (u8-vec-len p-open) 2 16 65536) -9)
+         ;; -9 sequence discontinuity, lacing continuation, EOS-with-255, zero-seg rules
+         (fx= (ogg/ogg-validate p-bos-seq1 0 (u8-vec-len p-bos-seq1) 4 16 65536) -9)
+         (let ((s (cat2 p-bos p-seq-gap)))
+           (fx= (ogg/ogg-validate s 0 (u8-vec-len s) 4 16 65536) -9))
+         (fx= (ogg/ogg-validate s-open-nocont 0 (u8-vec-len s-open-nocont) 4 16 65536) -9)
+         (fx= (ogg/ogg-validate s-closed-cont 0 (u8-vec-len s-closed-cont) 4 16 65536) -9)
+         ;; Sol M1: interleaved multiplexed stream passes under flags=0 and flags=2, and each logical stream passes under SINGLE-STREAM
+         (fx= (ogg/ogg-validate mux-interleaved 0 (u8-vec-len mux-interleaved) 0 16 65536) (u8-vec-len mux-interleaved))
+         (fx= (ogg/ogg-validate mux-interleaved 0 (u8-vec-len mux-interleaved) 2 16 65536) (u8-vec-len mux-interleaved))
+         (fx= (ogg/ogg-validate mux-b-bos-eos 0 (u8-vec-len mux-b-bos-eos) 6 16 65536) (u8-vec-len mux-b-bos-eos))
+         (fx= (ogg/ogg-validate p-eos-255 0 (u8-vec-len p-eos-255) 0 16 65536) -9)
+         (fx= (ogg/ogg-validate p-eos-255 0 (u8-vec-len p-eos-255) 6 16 65536) -9)
+         (fx= (ogg/ogg-validate s-zseg-cont 0 (u8-vec-len s-zseg-cont) 0 16 65536) -9)
+         (fx= (ogg/ogg-validate s-zseg-eos-open 0 (u8-vec-len s-zseg-eos-open) 2 16 65536) -9)
+         (fx= (ogg/ogg-validate s-zseg-eos-open 0 (u8-vec-len s-zseg-eos-open) 4 16 65536) -9)
+         (fx= (ogg/ogg-validate s-zseg-eos-open 0 (u8-vec-len s-zseg-eos-open) 6 16 65536) -9)
+         ;; Valid zero-segment EOS after closed packet & zero-segment mid-open-packet preserving open state
+         (fx= (ogg/ogg-validate s-zseg-eos-ok 0 (u8-vec-len s-zseg-eos-ok) 6 16 65536) (u8-vec-len s-zseg-eos-ok))
+         (fx= (ogg/ogg-validate s-zseg-mid-ok 0 (u8-vec-len s-zseg-mid-ok) 6 16 65536) (u8-vec-len s-zseg-mid-ok))
+         (fx= (ogg/ogg-validate s-zseg-mid-bad 0 (u8-vec-len s-zseg-mid-bad) 6 16 65536) -9)
+         ;; Valid continued packet stream & exact 10-slot meta (including meta[9] CONTINUED=1 & EOS=4 bits)
+         (fx= (i64-vec-ref mc 0) (u8-vec-len s-cont-ok))
+         (fx= (i64-vec-ref mc 1) 2)
+         (fx= (i64-vec-ref mc 2) 1)
+         (fx= (i64-vec-ref mc 3) 267)
+         (fx= (i64-vec-ref mc 4) 55)
+         (fx= (i64-vec-ref mc 5) 1)
+         (fx= (i64-vec-ref mc 6) 1)
+         (fx= (i64-vec-ref mc 7) 1)
+         (fx= (i64-vec-ref mc 8) 1)
+         (fx= (i64-vec-ref mc 9) 7)
+         (fx= (i64-vec-ref mc-noeos 0) (u8-vec-len s-cont-noeos))
+         (fx= (i64-vec-ref mc-noeos 9) 3)
+         ;; -10 RFC 3533 s6 nonempty packet-less non-(-1) granule & granule regression + p-glo preservation
+         (fx= (ogg/ogg-validate p-open-bad-gran 0 (u8-vec-len p-open-bad-gran) 0 16 65536) -10)
+         (fx= (ogg/ogg-validate p-open-bad-gran 0 (u8-vec-len p-open-bad-gran) 4 16 65536) -10)
+         (let ((s (cat2 g-hi0-max g-hi1-0)))
+           (fx= (ogg/ogg-validate s 0 (u8-vec-len s) 6 16 65536) (u8-vec-len s)))
+         (let ((s (cat2 p-bos g-reg-lo)))
+           (fx= (ogg/ogg-validate s 0 (u8-vec-len s) 4 16 65536) -10))
+         (let ((s (cat3 g-hi0-max g-unset g-reg-after-unset)))
+           (fx= (ogg/ogg-validate s 0 (u8-vec-len s) 4 16 65536) -10))
+         (let ((s (cat3 p-bos g-unset-100 g-adv-after-unset)))
+           (fx= (ogg/ogg-validate s 0 (u8-vec-len s) 6 16 65536) (u8-vec-len s)))
+         (let ((s (cat3 p-bos g-unset-100 g-reg-after-unset-100)))
+           (fx= (ogg/ogg-validate s 0 (u8-vec-len s) 6 16 65536) -10))
+         (let ((s (cat2 g-neg2 g-zero)))
+           (fx= (ogg/ogg-validate s 0 (u8-vec-len s) 6 16 65536) (u8-vec-len s)))
+         (let ((s (cat2 g-zero-bos g-neg2-eos)))
+           (fx= (ogg/ogg-validate s 0 (u8-vec-len s) 6 16 65536) -10))
+         ;; -11 trailing bytes after single-stream EOS vs ALLOW-TRAILING; multi-stream ALLOW-TRAILING w/ eos-cnt==0
+         (fx= (ogg/ogg-validate with-junk 0 (u8-vec-len with-junk) 4 16 65536) -11)
+         (fx= (ogg/ogg-validate no-eos-with-junk 0 (u8-vec-len no-eos-with-junk) 1 16 65536) -2)
+         (fx= (i64-vec-ref mt 0) (u8-vec-len single-ok))
+         (fx= (i64-vec-ref mt 1) 1)
+         (fx= (i64-vec-ref mt 9) 6)
+         ;; Chained & multiplexed streams under REQUIRE-EOS: meta[5] == last seqno (1) != pages (4)
+         (fx= (i64-vec-ref mch 0) (u8-vec-len chained))
+         (fx= (i64-vec-ref mch 1) 4)
+         (fx= (i64-vec-ref mch 5) 1)
+         (fx= (i64-vec-ref mch 6) 2)
+         (fx= (i64-vec-ref mch 7) 2)
+         (fx= (i64-vec-ref mx 0) (u8-vec-len muxed))
+         (fx= (i64-vec-ref mx 1) 4)
+         (fx= (i64-vec-ref mx 5) 1)
+         (fx= (i64-vec-ref mx 6) 2)
+         (fx= (i64-vec-ref mx 7) 2)
+         (fx= (i64-vec-ref mx 4) 100))))
+
+;; 4. Test canonical single-page encoder: -12, lacing boundaries, non-zero `src_off` & `wp` 0xAA canaries.
+(def- check-encode-canary ((plen i64) (src-off i64) (wp i64) (htype i64)
+                           (glo i64) (ghi i64) (vflags i64)) -> bool
+  (let* ((pay (make-payload (fx+ src-off plen)))
+         (sz (ogg/ogg-encode-page-size plen))
+         (total (fx+ (fx+ wp sz) 19))
+         ((d0 !u8-vec) (u8-vec-make total 170))
+         ((d1 !u8-vec) (ogg/ogg-encode-page-into htype glo ghi 987654321 0 pay src-off plen d0 wp))
+         (nseg (if (fx= plen 65025) 255 (fx+ (/ plen 255) 1)))
+         (body-off (fx+ (fx+ wp 27) nseg))
+         ((m !i64-vec) (ogg/ogg-validate-into d1 wp sz vflags 16 65536 (ogg/ogg-meta-new))))
+    (and (fx> sz 0)
+         (all-u8-eq? d1 0 wp 170)
+         (all-u8-eq? d1 (fx+ wp sz) total 170)
+         (slice-eq? d1 body-off pay src-off 0 plen)
+         (fx= (i64-vec-ref m 0) (fx+ wp sz))
+         (fx= (i64-vec-ref m 1) 1)
+         (fx= (i64-vec-ref m 2) (if (fx= plen 65025) 0 1))
+         (fx= (i64-vec-ref m 3) plen)
+         (fx= (i64-vec-ref m 4) 987654321))))
+
+(def- test-encoder () -> bool
+  (let* ((pay (make-payload 30))
+         (sz (ogg/ogg-encode-page-size 30))
+         ((too-small !u8-vec) (u8-vec-make (fx+ 11 (fx- sz 1)) 170))
+         ((ts-after !u8-vec) (ogg/ogg-encode-page-into 6 0 0 1 0 pay 0 30 too-small 11))
+         ((bad-arg-dst !u8-vec) (u8-vec-make 128 170))
+         ((ba-after !u8-vec) (ogg/ogg-encode-page-into 8 0 0 1 0 pay 0 30 bad-arg-dst 11))
+         ((bc-dst !u8-vec) (u8-vec-make 128 170))
+         ((bc-after !u8-vec) (ogg/ogg-encode-page-into 3 0 0 1 0 pay 0 30 bc-dst 11))
+         (bad-enc (ogg/ogg-encode-page 8 0 0 1 0 pay))
+         (bad-bc-enc (ogg/ogg-encode-page 3 0 0 1 0 pay)))
+    (and (fx= (ogg/ogg-encode-page-size -1) -12)
+         (fx= (ogg/ogg-encode-page-size 65026) -12)
+         (fx= (ogg/ogg-encode-page-size 0) 28)
+         (fx= (ogg/ogg-encode-page-size 255) 284)
+         (fx= (ogg/ogg-encode-page-size 510) 540)
+         (fx= (ogg/ogg-encode-page-size 65024) 65306)
+         (fx= (ogg/ogg-encode-page-size 65025) 65307)
+         (fx= (ogg/ogg-encode-page-check 6 0 0 1 0 30 0 30 (fx- sz 1) 0) -12)
+         (fx= (ogg/ogg-encode-page-check 6 0 0 1 0 30 0 -1 128 0) -12)
+         (fx= (ogg/ogg-encode-page-check 6 0 0 1 0 30 0 65026 70000 0) -12)
+         ;; -12 for BOS|CONTINUED and 65025 with EOS or non-(-1) granule
+         (fx= (ogg/ogg-encode-page-check 3 0 0 1 0 30 0 30 128 0) -12)
+         (fx= (ogg/ogg-encode-page-check 7 0 0 1 0 30 0 30 128 0) -12)
+         (fx= (ogg/ogg-encode-page-check 6 4294967295 4294967295 1 0 65025 0 65025 70000 0) -12)
+         (fx= (ogg/ogg-encode-page-check 4 4294967295 4294967295 1 0 65025 0 65025 70000 0) -12)
+         (fx= (ogg/ogg-encode-page-check 2 100 0 1 0 65025 0 65025 70000 0) -12)
+         (fx= (ogg/ogg-encode-page-check 2 4294967295 4294967295 1 0 65025 0 65025 70000 0) 65307)
+         (fx= (ogg/ogg-encode-page-check 8 0 0 1 0 30 0 30 128 0) -1)
+         (fx= (ogg/ogg-encode-page-check 6 -1 0 1 0 30 0 30 128 0) -1)
+         (fx= (ogg/ogg-encode-page-check 6 0 0 1 0 30 5 30 128 0) -1)
+         ;; Leaves dst 100% 0xAA untouched on -12 and -1!
+         (all-u8-eq? ts-after 0 (u8-vec-len ts-after) 170)
+         (all-u8-eq? ba-after 0 (u8-vec-len ba-after) 170)
+         (all-u8-eq? bc-after 0 (u8-vec-len bc-after) 170)
+         (fx= (u8-vec-len bad-enc) 0)
+         (fx= (u8-vec-len bad-bc-enc) 0)
+         ;; Non-zero src_off & wp canaries across lacing boundaries
+         (check-encode-canary 0 5 17 6 12345 0 14)
+         (check-encode-canary 13 19 17 6 12345 0 14)
+         (check-encode-canary 254 7 13 6 12345 0 14)
+         (check-encode-canary 255 11 17 6 12345 0 14)
+         (check-encode-canary 510 13 9 6 12345 0 14)
+         (check-encode-canary 65024 3 11 6 12345 0 14)
+         (check-encode-canary 65025 7 11 2 4294967295 4294967295 12))))
+
+;; 5. Real bidirectional interop with `lib/audio_rt/opus_ogg.aln` (RFC 7845 Ogg Opus).
+(def- test-opus-ogg-interop () -> bool
+  (let* (;; Minimal valid 20 ms 48 kHz CELT-only Opus packet (TOC byte 0xF8 = config 31, mono, 1 frame).
+         (opus-pkt (u8-slice-to-str (u8-of (list 248 0 0 0)) 0 4))
+         (tb (opus_ogg/ogg-crc32-table)))
+    (match (opus_ogg/ogg-mux-opus 1 312 48000 0 305419896 "alien-ogg-test"
+                                  (list opus-pkt opus-pkt opus-pkt) 2880)
+      ((res/Err _e) nil)
+      ((res/Ok muxed-str)
+       (let* ((muxed-u8 (u8-from-str muxed-str))
+              (mn (u8-vec-len muxed-u8))
+              ((m !i64-vec) (ogg/ogg-validate-into muxed-u8 0 mn 6 64 65536 (ogg/ogg-meta-new)))
+              ;; Verify exact CRC-32 parity on page 0 between ogg_checked and opus_ogg.
+              (p0-nseg (u8-vec-ref muxed-u8 26))
+              (p0-len (fx+ (fx+ 27 p0-nseg) (u8-vec-ref muxed-u8 27)))
+              (crc-chk (ogg/ogg-crc32-page muxed-u8 0 p0-len))
+              (crc-ref (opus_ogg/ogg-crc32-page tb muxed-str 0 p0-len)))
+         (and (fx= (i64-vec-ref m 0) mn)
+              (fx= (i64-vec-ref m 1) 5)
+              (fx= (i64-vec-ref m 2) 5)
+              (fx= (i64-vec-ref m 4) 305419896)
+              (fx= (i64-vec-ref m 5) 4)
+              (fx= (i64-vec-ref m 6) 1)
+              (fx= (i64-vec-ref m 7) 1)
+              (fx= (i64-vec-ref m 8) 0)
+              (fx= (i64-vec-ref m 9) 6)
+              (fx= crc-chk crc-ref)
+              ;; Reverse direction: encode OpusHead + OpusTags + Opus audio via ogg_checked -> demux via opus_ogg!
+              (match (opus_ogg/ogg-build-opus-head 1 312 48000 0)
+                ((res/Err _e2) nil)
+                ((res/Ok head-s)
+                 (let* ((tags-s (opus_ogg/ogg-build-opus-tags "ogg-checked-enc" nil))
+                        (ep0 (ogg/ogg-encode-page 2 0 0 11223344 0 (u8-from-str head-s)))
+                        (ep1 (ogg/ogg-encode-page 0 0 0 11223344 1 (u8-from-str tags-s)))
+                        (ep2 (ogg/ogg-encode-page 4 960 0 11223344 2 (u8-from-str opus-pkt)))
+                        (stream-u8 (cat3 ep0 ep1 ep2))
+                        (stream-str (u8-slice-to-str stream-u8 0 (u8-vec-len stream-u8))))
+                   (match (opus_ogg/ogg-demux-opus stream-str)
+                     ((res/Err _e3) nil)
+                     ((res/Ok st)
+                      (and (fx= (opus_ogg/oggopusstream-serial st) 11223344)
+                           (fx= (opus_ogg/oggopusstream-total-packets st) 1)
+                           (fx= (opus_ogg/oggopusstream-eos-granule st) 960)
+                           (equal (opus_ogg/opustags-vendor (opus_ogg/oggopusstream-tags st))
+                                  "ogg-checked-enc")))))))))))))
+
+;; 6. Verify ogg-err-msg returns non-empty diagnostics for all -1..-12 + fallback.
+(def- test-err-msgs ((code i64)) -> bool
+  (if (fx< code -13)
+    t
+    (and (fx> (len (ogg/ogg-err-msg code)) 5)
+         (test-err-msgs (fx- code 1)))))
+
+;; 7. Steady-state zero-alloc reuse loop over validate-into, crc32-page, and encode-page-into.
+(def- reuse-loop ((buf &u8-vec) (n i64) (pay &u8-vec) (plen i64) (i i64)
+                  (meta !i64-vec) (dst !u8-vec) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* (((m1 !i64-vec) (ogg/ogg-validate-into buf 0 n 6 16 65536 meta))
+           (rc (i64-vec-ref m1 0))
+           (crc (ogg/ogg-crc32-page buf 0 n))
+           ((d1 !u8-vec) (ogg/ogg-encode-page-into 6 960 0 42 0 pay 0 plen dst 0)))
+      (reuse-loop buf n pay plen (fx- i 1) m1 d1 (fx+ acc (fx+ rc (fxand crc 255)))))))
+
+(def- test-zero-alloc-reuse () -> bool
+  (let* ((pay (make-payload 64))
+         (pg (ogg/ogg-encode-page 6 960 0 42 0 pay))
+         (n (u8-vec-len pg))
+         ((meta !i64-vec) (ogg/ogg-meta-new))
+         ((dst !u8-vec) (u8-vec-make (fx+ n 16) 0)))
+    (fx> (reuse-loop pg n pay 64 2000 meta dst 0) 0)))
+
+;; Zero-alloc GC-stats probe entrypoint.
+(def gc-probe ((n i64)) -> i64
+  (let* ((pay (make-payload 64))
+         (pg (ogg/ogg-encode-page 6 960 0 42 0 pay))
+         ((meta !i64-vec) (ogg/ogg-meta-new))
+         ((dst !u8-vec) (u8-vec-make (fx+ (u8-vec-len pg) 16) 0)))
+    (reuse-loop pg (u8-vec-len pg) pay 64 n meta dst 0)))
+
+(def main () -> str
+  (cond
+    ((not (test-args-and-meta)) (error "ogg_checked_test: args/meta/-1 failed"))
+    ((not (test-framing-and-crc)) (error "ogg_checked_test: framing/crc/-2..-7 failed"))
+    ((not (test-structural-seq-granule-trailing)) (error "ogg_checked_test: struct/seq/gran/trailing -8..-11 failed"))
+    ((not (test-encoder)) (error "ogg_checked_test: encoder/-12/canaries failed"))
+    ((not (test-opus-ogg-interop)) (error "ogg_checked_test: opus_ogg interop failed"))
+    ((not (test-err-msgs -1)) (error "ogg_checked_test: err-msg failed"))
+    ((not (test-zero-alloc-reuse)) (error "ogg_checked_test: zero-alloc reuse failed"))
+    (t "OGG_CHECKED_OK ALL_TESTS_PASSED")))

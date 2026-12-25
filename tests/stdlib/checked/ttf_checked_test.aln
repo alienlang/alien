@@ -1,0 +1,670 @@
+;;; tests/stdlib/checked/ttf_checked_test.aln -- OpenType / TrueType SFNT Checked Codec (#34)
+;;; Anti-CVE Validator, Canonical Minimal SFNT Encoder, lib/ttf.aln Interop,
+;;; Zero-Alloc Reuse & Multi-Target Test Suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import ttf :as ttf)
+(import ttf_checked :as tc)
+
+;; Compare two u8-vecs byte-for-byte over [i..n).
+(def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+;; True iff a and b have identical length and bytes.
+(def- u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+;; Copy src[sp..sp+n) into dst[dp..dp+n).
+(def- copy-bytes ((dst !u8-vec) (dp i64) (src u8-vec) (sp i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-bytes (u8-vec-set dst (fx+ dp i) (u8-vec-ref src (fx+ sp i))) dp src sp (fx+ i 1) n)))
+
+;; Clone a u8-vec into a fresh mutable !u8-vec.
+(def- clone-u8 ((src u8-vec)) -> !u8-vec
+  (copy-bytes (u8-vec-make (u8-vec-len src) 0) 0 src 0 0 (u8-vec-len src)))
+
+;; Write big-endian u16 v at out[p..p+2).
+(def- set-be16 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set out p (fxand (fxshr v 8) 255)) (fx+ p 1) (fxand v 255)))
+
+;; Write big-endian u32 v at out[p..p+4).
+(def- set-be32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set out p (fxand (fxshr v 24) 255))
+        (fx+ p 1) (fxand (fxshr v 16) 255))
+      (fx+ p 2) (fxand (fxshr v 8) 255))
+    (fx+ p 3) (fxand v 255)))
+
+;; Convert u8-vec[i..end) to a binary string for lib/ttf.aln interop.
+(def- u8-to-str-loop ((buf u8-vec) (i i64) (end i64) (acc (list str))) -> str
+  (if (fx>= i end)
+    (bytes-concat (reverse acc))
+    (u8-to-str-loop buf (fx+ i 1) end (cons (bytes-byte (u8-vec-ref buf i)) acc))))
+
+;; Convert a binary string to a fresh !u8-vec for real system font interop.
+(def- str-to-u8-loop ((src str) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx>= i n) dst (str-to-u8-loop src (fx+ i 1) n (u8-vec-set dst i (byte src i)))))
+
+;; Re-stamp head.checkSumAdjustment at head-adj-off so whole-font checksum over [0..flen) == 0xB1B0AFBA.
+(def- stamp-whole-checksum ((buf u8-vec) (head-adj-off i64) (flen i64)) -> u8-vec
+  (let* ((z (set-be32 (clone-u8 buf) head-adj-off 0))
+         (wsum (tc/ttf-table-checksum z 0 flen nil))
+         (adj (fxmod (fx- (fx+ 2981146554 4294967296) wsum) 4294967296)))
+    (set-be32 (clone-u8 z) head-adj-off adj)))
+
+;; Verify all slots [i..n) of an i64-vec equal val.
+(def- i64-all-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (i64-all-eq? v (fx+ i 1) n val))))
+
+;; Default validation helper over full buffer buf.
+(def- val-def ((buf u8-vec) (flags i64)) -> i64
+  (tc/ttf-validate buf 0 (u8-vec-len buf) flags 64 65536 64))
+
+;; Build a canonical 296-byte minimal TrueType SFNT font (upem=1000, adv=500).
+(def- sample-ttf () -> u8-vec
+  (tc/ttf-encode-minimal-into 1000 500 (u8-vec-make 296 170) 0))
+
+;; Build OTTO table payloads into a fresh 252-byte buffer before directory checksum stamping.
+(def- sample-otto-body () -> u8-vec
+  (let* ((base (sample-ttf))
+         ((d0 !u8-vec) (u8-vec-make 252 0))
+         ((d1 !u8-vec) (set-be16 (set-be16 (set-be16 (set-be16 (set-be32 d0 0 1330926671) 4 6) 6 64) 8 2) 10 32))
+         ((d2 !u8-vec) (copy-bytes d1 112 base 124 0 36))
+         ((d3 !u8-vec) (copy-bytes d2 148 base 164 0 54))
+         ((d4 !u8-vec) (copy-bytes d3 204 base 220 0 36))
+         ((d5 !u8-vec) (copy-bytes d4 240 base 256 0 4)))
+    (set-be16 (set-be32 d5 244 20480) 248 1)))
+
+;; Build a minimal valid OTTO (CFF or CFF2) SFNT font (6 sorted tables, 252 B) with valid head.checkSumAdjustment.
+(def- sample-otto ((cff-tag i64)) -> u8-vec
+  (let* ((body (sample-otto-body))
+         (c0 (tc/ttf-table-checksum body 108 4 nil))
+         (c1 (tc/ttf-table-checksum body 112 36 nil))
+         (c2 (tc/ttf-table-checksum body 148 54 t))
+         (c3 (tc/ttf-table-checksum body 204 36 nil))
+         (c4 (tc/ttf-table-checksum body 240 4 nil))
+         (c5 (tc/ttf-table-checksum body 244 6 nil))
+         ((d6 !u8-vec) (clone-u8 body))
+         ((d7 !u8-vec) (set-be32 (set-be32 (set-be32 (set-be32 d6 12 cff-tag) 16 c0) 20 108) 24 4))
+         ((d8 !u8-vec) (set-be32 (set-be32 (set-be32 (set-be32 d7 28 1668112752) 32 c1) 36 112) 40 36))
+         ((d9 !u8-vec) (set-be32 (set-be32 (set-be32 (set-be32 d8 44 1751474532) 48 c2) 52 148) 56 54))
+         ((d10 !u8-vec) (set-be32 (set-be32 (set-be32 (set-be32 d9 60 1751672161) 64 c3) 68 204) 72 36))
+         ((d11 !u8-vec) (set-be32 (set-be32 (set-be32 (set-be32 d10 76 1752003704) 80 c4) 84 240) 88 4))
+         ((d12 !u8-vec) (set-be32 (set-be32 (set-be32 (set-be32 d11 92 1835104368) 96 c5) 100 244) 104 6)))
+    (stamp-whole-checksum d12 156 252)))
+
+;; Verify undersized meta lengths 0..9 filled with 777 are cleared to -1 while ttf-meta-rc returns -1.
+(def- check-short-meta-loop ((n i64) (buf u8-vec)) -> bool
+  (if (fx>= n 10)
+    t
+    (let* (((m0 !i64-vec) (tc/ttf-validate-into buf 0 (u8-vec-len buf) 0 64 65536 64 (i64-vec-make n 777)))
+           (ok (and (fx= (i64-vec-len m0) n)
+                    (fx= (tc/ttf-meta-rc m0) -1)
+                    (i64-all-eq? m0 0 n -1))))
+      (and ok (check-short-meta-loop (fx+ n 1) buf)))))
+
+;; Test primitives, valid TrueType ('\0\1\0\0' & 'true') and OTTO ('CFF ' & 'CFF2'), and long loca format=1.
+(def- test-primitives-and-valid () -> bool
+  (let* ((ok (sample-ttf))
+         (otto-cff (sample-otto 1128678944))
+         (otto-cff2 (sample-otto 1128678962))
+         ;; Apple 'true' sfntVersion (0x74727565 = 1953658213) with exact whole-font checksum
+         (apple-true (stamp-whole-checksum (set-be32 (clone-u8 ok) 0 1953658213) 172 296))
+         ((m-true !i64-vec) (tc/ttf-validate-into apple-true 0 296 31 64 65536 64 (tc/ttf-meta-new)))
+         (rt (tc/ttf-meta-rc m-true))
+         (kt (i64-vec-ref m-true 1))
+         ;; Long loca format=1: extend font to 300B, loca @260 len=8 (0, 4), maxp @268 len=32
+         ((long0 !u8-vec) (copy-bytes (u8-vec-make 300 0) 0 ok 0 0 260))
+         ((long1 !u8-vec) (copy-bytes long0 268 ok 264 0 32))
+         ((long2 !u8-vec) (set-be16 long1 214 1))
+         ((long3 !u8-vec) (set-be32 long2 264 4))
+         ((long4 !u8-vec) (set-be32 (set-be32 long3 104 8) 116 268))
+         ((m-long !i64-vec) (tc/ttf-validate-into long4 0 300 27 64 65536 64 (tc/ttf-meta-new)))
+         (rl (tc/ttf-meta-rc m-long))
+         (lf (i64-vec-ref m-long 5)))
+    (and
+      ;; Flags & sfnt kind predicates
+      (tc/ttf-flags-valid? 0) (tc/ttf-flags-valid? 31)
+      (not (tc/ttf-flags-valid? -1)) (not (tc/ttf-flags-valid? 32))
+      (fx= (tc/ttf-sfnt-kind 65536) 1)
+      (fx= (tc/ttf-sfnt-kind 1953658213) 2)
+      (fx= (tc/ttf-sfnt-kind 1330926671) 3)
+      (fx= (tc/ttf-sfnt-kind 0) 0)
+      ;; Canonical TrueType passes with ALL 5 strict flags (31)
+      (fx= (val-def ok 31) 296)
+      (tc/ttf-valid? ok 0 296 31 64 65536 64)
+      ;; Apple 'true' passes with all flags=31 and sfnt_kind == 2
+      (fx= rt 296) (fx= kt 2)
+      ;; OTTO with CFF and CFF2 pass with flags=15 (all strict except TRUETYPE-ONLY)
+      (fx= (val-def otto-cff 15) 252)
+      (fx= (val-def otto-cff2 15) 252)
+      ;; Long loca format=1 passes and reports loca_format == 1
+      (fx= rl 300) (fx= lf 1)
+      ;; Boundary unitsPerEm = 16 and 16384 pass
+      (fx= (val-def (tc/ttf-encode-minimal-into 16 0 (u8-vec-make 296 170) 0) 31) 296)
+      (fx= (val-def (tc/ttf-encode-minimal-into 16384 65535 (u8-vec-make 296 170) 0) 31) 296))))
+
+;; Test error codes -1 through -5 (args/meta, header, directory, overlaps, missing core tables).
+(def- test-errors-1-to-5 () -> bool
+  (let* ((ok (sample-ttf))
+         ;; -2: bad sfntVersion, numTables=0, truncated dir
+         (bad-sfnt (set-be32 (clone-u8 ok) 0 123456))
+         (ntab0 (set-be16 (clone-u8 ok) 4 0))
+         ;; -3: bad strict header, unsorted tags, dup tag, off < dir_end, off+len > avail, unaligned off
+         (bad-sr (set-be16 (clone-u8 ok) 6 32))
+         (bad-es (set-be16 (clone-u8 ok) 8 3))
+         (bad-rs (set-be16 (clone-u8 ok) 10 0))
+         ;; Swap tag 0 (cmap) and tag 1 (glyf) -> unsorted
+         (unsorted (set-be32 (set-be32 (clone-u8 ok) 12 1735162214) 28 1668112752))
+         ;; Duplicate tag 1 = cmap
+         (dup-tag (set-be32 (clone-u8 ok) 28 1668112752))
+         ;; Entry 0 offset = 120 < dir_end (124)
+         (off-lt-dir (set-be32 (clone-u8 ok) 20 120))
+         ;; Entry 6 (maxp) len = 33 -> 264 + 33 = 297 > 296
+         (off-oob (set-be32 (clone-u8 ok) 120 33))
+         ;; Unaligned entry 1 (glyf): off = 161, len = 3 (still in bounds & non-overlapping with cmap@124..160 & head@164..218)
+         (unaligned (set-be32 (set-be32 (clone-u8 ok) 36 161) 40 3))
+         ;; -4: overlapping table extents: cmap @124 len=37 overlaps glyf @160 len=4 by 1 byte
+         (overlap (set-be32 (clone-u8 ok) 24 37))
+         ;; -5: missing head (rename head tag to 'heae'=1751474533), missing glyf (rename to 'glyg'), OTTO missing CFF
+         (no-head (set-be32 (clone-u8 ok) 44 1751474533))
+         (no-glyf (set-be32 (clone-u8 ok) 28 1735162215))
+         (otto-no-cff (set-be32 (clone-u8 (sample-otto 1128678944)) 12 1128678945)))
+    (and
+      ;; -1 bad bounds/flags/caps/undersized dirty 777 meta
+      (fx= (tc/ttf-validate ok -1 296 0 64 65536 64) -1)
+      (fx= (tc/ttf-validate ok 20 10 0 64 65536 64) -1)
+      (fx= (tc/ttf-validate ok 0 297 0 64 65536 64) -1)
+      (fx= (val-def ok -1) -1) (fx= (val-def ok 32) -1)
+      (fx= (tc/ttf-validate ok 0 296 0 -1 65536 64) -1)
+      (fx= (tc/ttf-validate ok 0 296 0 65 65536 64) -1)
+      (fx= (tc/ttf-validate ok 0 296 0 64 -1 64) -1)
+      (fx= (tc/ttf-validate ok 0 296 0 64 65537 64) -1)
+      (fx= (tc/ttf-validate ok 0 296 0 64 65536 -1) -1)
+      (fx= (tc/ttf-validate ok 0 296 0 64 65536 65) -1)
+      (check-short-meta-loop 0 ok)
+      ;; -2 header/count/dir truncation
+      (fx= (val-def (u8-vec-make 0 0) 0) -2)
+      (fx= (val-def (u8-vec-make 11 0) 0) -2)
+      (fx= (val-def bad-sfnt 0) -2)
+      (fx= (val-def ntab0 0) -2)
+      (fx= (tc/ttf-validate ok 0 296 0 6 65536 64) -2)
+      (fx= (tc/ttf-validate ok 0 123 0 64 65536 64) -2)
+      ;; -3 malformed directory & strict header/alignment
+      (fx= (val-def bad-sr 0) 296) (fx= (val-def bad-sr 1) -3)
+      (fx= (val-def bad-es 1) -3) (fx= (val-def bad-rs 1) -3)
+      (fx= (val-def unsorted 0) -3)
+      (fx= (val-def dup-tag 0) -3)
+      (fx= (val-def off-lt-dir 0) -3)
+      (fx= (val-def off-oob 0) -3)
+      (fx= (val-def unaligned 0) 296)
+      (fx= (val-def unaligned 2) -3)
+      ;; -4 overlapping table extents
+      (fx= (val-def overlap 0) -4)
+      ;; -5 missing required core tables
+      (fx= (val-def no-head 0) -5)
+      (fx= (val-def no-glyf 0) -5)
+      (fx= (val-def otto-no-cff 0) -5))))
+
+;; Test error codes -6 through -12 (head, maxp/hhea/hmtx, loca/glyf, cmap, checksum, trailing/OTTO, encoder dst).
+(def- test-errors-6-to-12 () -> bool
+  (let* ((ok (sample-ttf))
+         ;; -6: head short(53), bad magic, upem=15, upem=16385, locaFmt=2, xMin>xMax, yMin>yMax
+         (head-short (set-be32 (clone-u8 ok) 56 53))
+         (head-magic (set-be32 (clone-u8 ok) 176 1594834164))
+         (head-upem-lo (set-be16 (clone-u8 ok) 182 15))
+         (head-upem-hi (set-be16 (clone-u8 ok) 182 16385))
+         (head-lfmt (set-be16 (clone-u8 ok) 214 2))
+         (head-xbbox (set-be16 (set-be16 (clone-u8 ok) 200 10) 204 5))
+         (head-ybbox (set-be16 (set-be16 (clone-u8 ok) 202 10) 206 5))
+         ;; -7: maxp bad ver, maxp short(31), ng=0, hhea short(35), nhm=0, nhm>ng, hmtx short(3)
+         (maxp-ver (set-be32 (clone-u8 ok) 264 20480))
+         (maxp-short (set-be32 (clone-u8 ok) 120 31))
+         (maxp-ng0 (set-be16 (clone-u8 ok) 268 0))
+         (hhea-short (set-be32 (clone-u8 ok) 72 35))
+         (hhea-nhm0 (set-be16 (clone-u8 ok) 254 0))
+         (hhea-nhm2 (set-be16 (clone-u8 ok) 254 2))
+         (hmtx-short (set-be32 (clone-u8 ok) 88 3))
+         ;; -8: loca short(3), non-monotonic (loca[0]=2, loca[1]=0), loca[1]=6 > glyf.len(4)
+         (loca-short (set-be32 (clone-u8 ok) 104 3))
+         (loca-nonmono (set-be16 (clone-u8 ok) 260 1))
+         (loca-oob (set-be16 (clone-u8 ok) 262 3))
+         ;; -9: cmap short(3), ver=1, nsub=0, dir>len (nsub=5 -> 44>36), sub_off<cdir(11), sub_off+6>len(31)
+         (cmap-short (set-be32 (clone-u8 ok) 24 3))
+         (cmap-ver (set-be16 (clone-u8 ok) 124 1))
+         (cmap-nsub0 (set-be16 (clone-u8 ok) 126 0))
+         (cmap-dir-oob (set-be16 (clone-u8 ok) 126 5))
+         (cmap-sub-lo (set-be32 (clone-u8 ok) 132 11))
+         (cmap-sub-hi (set-be32 (clone-u8 ok) 132 31))
+         ;; -10: corrupt directory checksum of cmap; tamper ONLY head.checkSumAdjustment;
+         ;; and 308-byte font span with tampered trailing suffix [296..308) under flags=4 alone
+         (bad-ck (set-be32 (clone-u8 ok) 16 12345))
+         (bad-whole-ck (u8-vec-set (clone-u8 ok) 175 (fxxor (u8-vec-ref ok 175) 1)))
+         (trail-308-ok (copy-bytes (u8-vec-make 308 0) 0 ok 0 0 296))
+         (trail-308-tampered (u8-vec-set (clone-u8 trail-308-ok) 307 1))
+         ;; -11: trailing byte past 296 (297 B) + OTTO under TRUETYPE-ONLY=16
+         (trail (copy-bytes (u8-vec-make 297 99) 0 ok 0 0 296))
+         (otto (sample-otto 1128678944))
+         ;; -12: encoder dst too small at wp=0 (295B) and wp=7 (302B) leaves 0xAA untouched
+         (small0 (tc/ttf-encode-minimal-into 1000 500 (u8-vec-make 295 170) 0))
+         (small7 (tc/ttf-encode-minimal-into 1000 500 (u8-vec-make 302 170) 7))
+         (badarg (tc/ttf-encode-minimal-into 15 500 (u8-vec-make 296 170) 0)))
+    (and
+      ;; -6 head
+      (fx= (val-def head-short 0) -6)
+      (fx= (val-def head-magic 0) -6)
+      (fx= (val-def head-upem-lo 0) -6)
+      (fx= (val-def head-upem-hi 0) -6)
+      (fx= (val-def head-lfmt 0) -6)
+      (fx= (val-def head-xbbox 0) -6)
+      (fx= (val-def head-ybbox 0) -6)
+      ;; -7 maxp/hhea/hmtx
+      (fx= (val-def maxp-ver 0) -7)
+      (fx= (val-def maxp-short 0) -7)
+      (fx= (val-def maxp-ng0 0) -7)
+      (fx= (tc/ttf-validate ok 0 296 0 64 0 64) -7)
+      (fx= (val-def hhea-short 0) -7)
+      (fx= (val-def hhea-nhm0 0) -7)
+      (fx= (val-def hhea-nhm2 0) -7)
+      (fx= (val-def hmtx-short 0) -7)
+      ;; -8 loca/glyf
+      (fx= (val-def loca-short 0) -8)
+      (fx= (val-def loca-nonmono 0) -8)
+      (fx= (val-def loca-oob 0) -8)
+      ;; -9 cmap
+      (fx= (val-def cmap-short 0) -9)
+      (fx= (val-def cmap-ver 0) -9)
+      (fx= (val-def cmap-nsub0 0) -9)
+      (fx= (tc/ttf-validate ok 0 296 0 64 65536 0) -9)
+      (fx= (val-def cmap-dir-oob 0) -9)
+      (fx= (val-def cmap-sub-lo 0) -9)
+      (fx= (val-def cmap-sub-hi 0) -9)
+      ;; -10 per-table and whole-font (0xB1B0AFBA) checksum (including full [pos..end) span)
+      (fx= (val-def bad-ck 0) 296)
+      (fx= (val-def bad-ck 4) -10)
+      (fx= (val-def bad-whole-ck 0) 296)
+      (fx= (val-def bad-whole-ck 4) -10)
+      (fx= (val-def bad-whole-ck 31) -10)
+      (fx= (val-def trail-308-ok 4) 308)
+      (fx= (val-def trail-308-tampered 0) 308)
+      (fx= (val-def trail-308-tampered 4) -10)
+      ;; -11 trailing & TRUETYPE-ONLY
+      (fx= (val-def trail 0) 297)
+      (fx= (val-def trail 8) -11)
+      (fx= (val-def otto 16) -11)
+      ;; -12 encoder dst too small + bad args -> dst untouched
+      (fx= (tc/ttf-encode-minimal-size) 296)
+      (fx= (tc/ttf-encode-minimal-check 1000 500 295 0) -12)
+      (fx= (tc/ttf-encode-minimal-check 1000 500 302 7) -12)
+      (fx= (tc/ttf-encode-minimal-check 1000 500 303 7) 296)
+      (fx= (tc/ttf-encode-minimal-check 15 500 296 0) -1)
+      (fx= (tc/ttf-encode-minimal-check 16385 500 296 0) -1)
+      (fx= (tc/ttf-encode-minimal-check 1000 -1 296 0) -1)
+      (fx= (tc/ttf-encode-minimal-check 1000 65536 296 0) -1)
+      (u8-eq? small0 (u8-vec-make 295 170))
+      (u8-eq? small7 (u8-vec-make 302 170))
+      (u8-eq? badarg (u8-vec-make 296 170))
+      ;; err-msg non-empty
+      (fx> (len (tc/ttf-err-msg -1)) 0)
+      (fx> (len (tc/ttf-err-msg -12)) 0)
+      (fx> (len (tc/ttf-err-msg -99)) 0))))
+
+;; Spin zero-alloc encode-into + validate-into for n iterations reusing buf and meta.
+(def- spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    meta
+    (let* (((b1 !u8-vec) (tc/ttf-encode-minimal-into 1000 500 buf 0))
+           ((m1 !i64-vec) (tc/ttf-validate-into b1 0 296 31 64 65536 64 meta)))
+      (spin-zero-alloc (fx+ i 1) n b1 m1))))
+
+;; Test 0xAA-filled non-zero-wp=7 encoder canary, all 10 meta slots, stale clear, and real lib/ttf.aln interop.
+(def- test-0xaa-meta-and-ttf-interop () -> bool
+  (let* ((enc7 (tc/ttf-encode-minimal-into 1000 500 (u8-vec-make 310 170) 7))
+         ((m0 !i64-vec) (tc/ttf-validate-into enc7 7 303 31 64 65536 64 (tc/ttf-meta-new)))
+         (s0 (i64-vec-ref m0 0)) (s1 (i64-vec-ref m0 1)) (s2 (i64-vec-ref m0 2))
+         (s3 (i64-vec-ref m0 3)) (s4 (i64-vec-ref m0 4)) (s5 (i64-vec-ref m0 5))
+         (s6 (i64-vec-ref m0 6)) (s7 (i64-vec-ref m0 7)) (s8 (i64-vec-ref m0 8))
+         (s9 (i64-vec-ref m0 9))
+         ;; Error clears all 10 slots of reused meta cleanly
+         ((m1 !i64-vec) (tc/ttf-validate-into (u8-vec-make 8 0) 0 8 0 64 65536 64 m0))
+         (e0 (i64-vec-ref m1 0)) (e1 (i64-vec-ref m1 1)) (e8 (i64-vec-ref m1 8)) (e9 (i64-vec-ref m1 9))
+         ;; 500-iteration zero-alloc reuse spin
+         ((m2 !i64-vec) (spin-zero-alloc 0 500 (u8-vec-make 296 170) m1))
+         (rc2 (tc/ttf-meta-rc m2))
+         ;; Real lib/ttf.aln interop: parse encoded 296-byte minimal TrueType SFNT font
+         (font-str (u8-to-str-loop enc7 7 303 nil))
+         (interop-ok
+           (match (ttf/ttf-parse font-str)
+             ((res/Err _e) nil)
+             ((res/Ok f)
+              (let ((gm (ttf/ttf-glyph-metrics f 0)))
+                (and (fx= (ttf/ttf-units-per-em f) 1000)
+                     (fx= (ttf/ttf-ascender f) 800)
+                     (fx= (ttf/ttf-descender f) -200)
+                     (fx= (ttf/glyphmetrics-advance-width gm) 500)
+                     (fx= (ttf/glyphmetrics-lsb gm) 0)
+                     (fx= (ttf/ttf-glyph-id f 65) 0)
+                     (match (ttf/ttf-glyph-path f 0 0.0 0.0 16.0)
+                       ((res/Ok _p) t)
+                       ((res/Err _e) nil))))))))
+    (and
+      ;; 0xAA prefix [0..6] and suffix [303..309] preserved untouched
+      (fx= (u8-vec-ref enc7 0) 170) (fx= (u8-vec-ref enc7 6) 170)
+      (fx= (u8-vec-ref enc7 303) 170) (fx= (u8-vec-ref enc7 309) 170)
+      ;; All 10 meta slots exact
+      (fx= s0 296) (fx= s1 1) (fx= s2 7) (fx= s3 1) (fx= s4 1000)
+      (fx= s5 0) (fx= s6 1) (fx= s7 1) (fx= s8 296) (fx= s9 31)
+      ;; Error clears stale slots
+      (fx= e0 -2) (fx= e1 -1) (fx= e8 -1) (fx= e9 -1)
+      ;; Zero-alloc spin succeeds
+      (fx= rc2 296)
+      ;; Real lib/ttf.aln interop succeeds
+      interop-ok)))
+
+;; Test strict alignment physical zero-pad/bounds, exact head.len==54 & loca.len==need,
+;; cmap Format 4 / Format 12 / other format subtable validation, and MAX_FIXNUM boundaries.
+(def- test-strict-cmap-and-max-fixnum () -> bool
+  (let* ((ok (sample-ttf))
+         (max-fx 1152921504606846975)
+         ;; Exact head.len == 54 (55 -> -6) and loca.len == need (6 -> -8 when need=4)
+         (head-55 (set-be32 (clone-u8 ok) 56 55))
+         ;; Move maxp to 268 so loca@260 len=6 does not overlap maxp
+         ((l0 !u8-vec) (copy-bytes (u8-vec-make 300 0) 0 ok 0 0 264))
+         ((l1 !u8-vec) (copy-bytes l0 268 ok 264 0 32))
+         (loca-6 (set-be32 (set-be32 l1 104 6) 116 268))
+         ;; Strict align: non-zero physical pad byte in head's 2B pad (218, 219) -> -3 under flags=2
+         (pad-nz0 (u8-vec-set (clone-u8 ok) 218 1))
+         (pad-nz1 (u8-vec-set (clone-u8 ok) 219 255))
+         ;; Strict align: physical padded_end > avail (OTTO has maxp@244 len=6 -> padded_end=252; pass avail=250)
+         (otto (sample-otto 1128678944))
+         ;; cmap Format 4 negative cases (cmap @124 len=36, subtable @136 len=24):
+         (f4-rpad (set-be16 (clone-u8 ok) 152 1))
+         (f4-odd-seg (set-be16 (clone-u8 ok) 142 3))
+         (f4-sublen-oob (set-be16 (clone-u8 ok) 138 25))
+         (f4-sublen-short (set-be16 (clone-u8 ok) 138 22))
+         (f4-last-not-ffff (set-be16 (clone-u8 ok) 150 65534))
+         (f4-sc-gt-ec (set-be16 (set-be16 (clone-u8 ok) 150 10) 154 20))
+         (f4-ro-oob (set-be16 (clone-u8 ok) 158 2))
+         ;; Unrecognized cmap format 99 -> -9
+         (cmap-bad-fmt (set-be16 (clone-u8 ok) 136 99))
+         ;; Format 0 truncated (len=262 > rem=24) -> -9
+         (cmap-f0-oob (set-be16 (set-be16 (clone-u8 ok) 136 0) 138 262))
+         ;; Format 6 valid (fmt=6, len=12, lang=0, first=65, cnt=1, gid=0) vs OOB (cnt=2 -> 14 > 12)
+         (f6-ok (set-be16 (set-be16 (set-be16 (set-be16 (clone-u8 ok) 136 6) 138 12) 142 65) 144 1))
+         (f6-oob (set-be16 (clone-u8 f6-ok) 144 2))
+         ;; Format 14 OOB (fmt=14, len=25 > rem=24) -> -9
+         (f14-oob (set-be32 (set-be16 (clone-u8 ok) 136 14) 138 25))
+         ;; Format 12 valid (sub @136, rem=24; 0 groups = 16 B fits inside 24 B subtable)
+         (f12-0 (set-be32 (set-be32 (set-be16 (set-be16 (clone-u8 ok) 136 12) 138 0) 140 16) 148 0))
+         (f12-len-oob (set-be32 (clone-u8 f12-0) 140 25))
+         (f12-ngrp-oob (set-be32 (clone-u8 f12-0) 148 1))
+         ;; Format 12 with 2 groups (16 + 24 = 40 B) in a 348 B font (cmap @296 len=52)
+         ((f12-base0 !u8-vec) (copy-bytes (u8-vec-make 348 0) 0 ok 0 0 296))
+         ;; Point cmap dir entry (rec 0 @12) to off=296, len=52
+         ((f12-base1 !u8-vec) (set-be32 (set-be32 f12-base0 20 296) 24 52))
+         ;; cmap header @296: ver=0, nsub=1, rec=(3,10,12) -> sub @308 (40 B)
+         ((f12-base2 !u8-vec) (set-be32 (set-be16 (set-be16 (set-be16 f12-base1 298 1) 300 3) 302 10) 304 12))
+         ;; Format 12 @308: fmt=12, res=0, len=40, lang=0, numGroups=2
+         ((f12-base3 !u8-vec) (set-be32 (set-be32 (set-be16 f12-base2 308 12) 312 40) 320 2))
+         ;; Group 0 @324: [65..90] -> gid 1; Group 1 @336: [97..122] -> gid 27
+         (f12-2g (set-be32 (set-be32 (set-be32 (set-be32 f12-base3 324 65) 328 90) 336 97) 340 122))
+         (f12-sc-gt-ec (set-be32 (clone-u8 f12-2g) 324 91))
+         (f12-non-asc (set-be32 (clone-u8 f12-2g) 336 90)))
+    (and
+      ;; Exact head.len == 54 & loca.len == need
+      (fx= (val-def head-55 0) -6)
+      (fx= (val-def loca-6 0) -8)
+      ;; Strict align physical zero-pad & physical padded_end <= avail
+      (fx= (val-def pad-nz0 0) 296)
+      (fx= (val-def pad-nz0 2) -3)
+      (fx= (val-def pad-nz1 2) -3)
+      (fx= (tc/ttf-validate otto 0 250 0 64 65536 64) 250)
+      (fx= (tc/ttf-validate otto 0 250 2 64 65536 64) -3)
+      ;; cmap Format 4 / 12 / 0 / 6 / 14 & unrecognized format
+      (fx= (val-def f4-rpad 0) -9)
+      (fx= (val-def f4-odd-seg 0) -9)
+      (fx= (val-def f4-sublen-oob 0) -9)
+      (fx= (val-def f4-sublen-short 0) -9)
+      (fx= (val-def f4-last-not-ffff 0) -9)
+      (fx= (val-def f4-sc-gt-ec 0) -9)
+      (fx= (val-def f4-ro-oob 0) -9)
+      (fx= (val-def cmap-bad-fmt 0) -9)
+      (fx= (val-def cmap-f0-oob 0) -9)
+      (fx= (val-def f6-ok 0) 296)
+      (fx= (val-def f6-oob 0) -9)
+      (fx= (val-def f14-oob 0) -9)
+      (fx= (val-def f12-0 0) 296)
+      (fx= (val-def f12-len-oob 0) -9)
+      (fx= (val-def f12-ngrp-oob 0) -9)
+      (fx= (val-def f12-2g 0) 348)
+      (fx= (val-def f12-sc-gt-ec 0) -9)
+      (fx= (val-def f12-non-asc 0) -9)
+      ;; MAX_FIXNUM (1152921504606846975) overflow-free boundary tests
+      (not (tc/ttf-flags-valid? max-fx))
+      (fx= (tc/ttf-sfnt-kind max-fx) 0)
+      (fx= (tc/ttf-validate ok 0 max-fx 0 64 65536 64) -1)
+      (fx= (tc/ttf-validate ok max-fx max-fx 0 64 65536 64) -1)
+      (fx= (tc/ttf-validate ok 0 296 max-fx 64 65536 64) -1)
+      (fx= (tc/ttf-validate ok 0 296 0 max-fx 65536 64) -1)
+      (fx= (tc/ttf-validate ok 0 296 0 64 max-fx 64) -1)
+      (fx= (tc/ttf-validate ok 0 296 0 64 65536 max-fx) -1)
+      (fx= (tc/ttf-table-checksum ok 0 max-fx nil) -1)
+      (fx= (tc/ttf-table-checksum ok max-fx 4 nil) -1)
+      (fx= (tc/ttf-encode-minimal-check max-fx 500 296 0) -1)
+      (fx= (tc/ttf-encode-minimal-check 1000 max-fx 296 0) -1)
+      (fx= (tc/ttf-encode-minimal-check 1000 500 max-fx max-fx) -12))))
+
+;; Real system font (DejaVuSans.ttf) bidirectional ttf_checked (flags=31) + lib/ttf.aln interop.
+(def real-system-font ((font-str str)) -> str
+  (let* ((n (len font-str))
+         (buf (str-to-u8-loop font-str 0 n (u8-vec-make n 0)))
+         ((meta !i64-vec) (tc/ttf-validate-into buf 0 n 31 64 65536 64 (tc/ttf-meta-new)))
+         (rc (tc/ttf-meta-rc meta))
+         (upem (i64-vec-ref meta 4)))
+    (if (not (fx= rc n))
+      (error (cat "ttf_checked real-system-font validate failed rc=" (str rc)))
+      (match (ttf/ttf-parse font-str)
+        ((res/Err e) (error (cat "ttf_checked real-system-font lib/ttf parse failed: " e)))
+        ((res/Ok f)
+         (if (not (fx= (ttf/ttf-units-per-em f) upem))
+           (error "ttf_checked real-system-font upem mismatch")
+           "TTF_CHECKED_REAL_FONT_OK"))))))
+
+;; Build a font copy with cmap relocated to offset 296 of length clen (total = 296 + clen).
+(def- with-cmap-at-296 ((ok u8-vec) (clen i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (copy-bytes (u8-vec-make (fx+ 296 clen) 0) 0 ok 0 0 296)))
+    (set-be32 (set-be32 b0 20 296) 24 clen)))
+
+;; Test all cmap Formats 0/2/4/6/8/10/12/13/14 bounds and shared-subtable offset deduplication.
+(def- test-cmap-all-formats-and-dedup () -> bool
+  (let* ((ok (sample-ttf))
+         ;; Format 4: final segment startCode != 0xFFFF (with endCode == 0xFFFF) -> -9
+         (f4-last-sc (set-be16 (clone-u8 ok) 154 65534))
+         ;; Format 4 with 2 segments (segCountX2=4, header+arrays=16+16=32, +4B glyphIdArray = 36B):
+         ;; cmap @296 len=48 (hdr 4 + 1 rec 8 + sub 36 @308)
+         ((f4s0 !u8-vec) (with-cmap-at-296 ok 48))
+         ((f4s1 !u8-vec) (set-be32 (set-be16 (set-be16 (set-be16 f4s0 298 1) 300 3) 302 1) 304 12))
+         ;; sub @308: fmt=4, len=36, segCountX2=4; endCode=[65, 65535] @322,324; rpad=0 @326
+         ((f4s2 !u8-vec) (set-be16 (set-be16 (set-be16 f4s1 308 4) 310 36) 314 4))
+         ((f4s3 !u8-vec) (set-be16 (set-be16 f4s2 322 65) 324 65535))
+         ;; startCode=[65, 65535] @328,330; idDelta=[0, 1] @332,334; idRangeOffset=[4, 0] @336,338
+         ;; ro-rel for s=0 is 16+3*4+0=28; gid-start is 16+4*4=32; ro=4 => 28+4=32 >= 32 and 32+2<=36 (OK!)
+         (f4s4 (set-be16 (set-be16 (set-be16 f4s3 328 65) 330 65535) 334 1))
+         (f4-ro-ok (set-be16 (clone-u8 f4s4) 336 4))
+         ;; Odd idRangeOffset (ro=5) -> -9
+         (f4-ro-odd (set-be16 (clone-u8 f4s4) 336 5))
+         ;; Even idRangeOffset pointing into idRangeOffset itself (ro=2 => 28+2=30 < 32) -> -9
+         (f4-ro-into-ro (set-be16 (clone-u8 f4s4) 336 2))
+         ;; Format 4 non-overlapping segments: 3 segments (segCountX2=6, sub=40B, cmap=52B)
+         ;; seg 0=[10..20], seg 1=[21..30] (OK) vs seg 1=[20..30] (overlap prev_end==sc -> -9), seg 2=[65535..65535]
+         ((f4ov0 !u8-vec) (with-cmap-at-296 ok 52))
+         ((f4ov1 !u8-vec) (set-be32 (set-be16 (set-be16 (set-be16 f4ov0 298 1) 300 3) 302 1) 304 12))
+         ;; sub @308: fmt=4, len=40, segCountX2=6; endCode @322,324,326; rpad @328; startCode @330,332,334
+         ((f4ov2 !u8-vec) (set-be16 (set-be16 (set-be16 f4ov1 308 4) 310 40) 314 6))
+         ((f4ov3 !u8-vec) (set-be16 (set-be16 (set-be16 f4ov2 322 20) 324 30) 326 65535))
+         (f4-nonov-ok (set-be16 (set-be16 (set-be16 f4ov3 330 10) 332 21) 334 65535))
+         (f4-ov-bad (set-be16 (clone-u8 f4-nonov-ok) 332 20))
+         ;; Format 0: slen=262 OK vs slen=261 -> -9
+         ((f0b0 !u8-vec) (with-cmap-at-296 ok 274))
+         (f0b1 (set-be32 (set-be16 f0b0 298 1) 304 12))
+         (f0-ok (set-be16 (set-be16 (clone-u8 f0b1) 308 0) 310 262))
+         (f0-short (set-be16 (clone-u8 f0-ok) 310 261))
+         ;; Format 2: slen=526 OK (with subheader 0), slen=518 -> -9, misaligned key=4 @slen=560 -> -9,
+         ;; OOB key -> -9, entryCount=0 with nonzero ro=100 @slen=526 OK, OOB glyphIndexArray -> -9,
+         ;; glyph span inside subheader 1 -> -9, exact glyph-arr-start = 518+8+8 = 534 -> OK
+         ((f2b0 !u8-vec) (with-cmap-at-296 ok 572))
+         (f2b1 (set-be32 (set-be16 f2b0 298 1) 304 12))
+         (f2-ok (set-be16 (set-be16 (clone-u8 f2b1) 308 2) 310 526))
+         (f2-short-518 (set-be16 (clone-u8 f2-ok) 310 518))
+         ;; key[0] @314 (308+6): key=4 @slen=560 (518+4+8=530<=560, ONLY key%8==0 rejects) -> -9
+         (f2-key-misalign (set-be16 (set-be16 (clone-u8 f2-ok) 310 560) 314 4))
+         ;; key[0]=8 @slen=526 (518+8+8=534>526) -> -9
+         (f2-key-oob (set-be16 (clone-u8 f2-ok) 314 8))
+         ;; entryCount=0 @828 with nonzero idRangeOffset=100 @832 at slen=526 -> PASS
+         (f2-ecnt0-ro100 (set-be16 (clone-u8 f2-ok) 832 100))
+         ;; subheader 0 @826 (308+518): entryCount=1 @828, idRangeOffset=2 @832 -> 518+6+2+2=528 > 526 -> -9
+         (f2-gid-oob (set-be16 (set-be16 (clone-u8 f2-ok) 828 1) 832 2))
+         (f2-gid-ok (set-be16 (clone-u8 f2-gid-oob) 310 528))
+         ;; Two subheaders: key[1]=8 @316 => max-key=8, glyph-arr-start=518+8+8=534
+         ;; subheader 0 (sh-off=518, sh-off+6=524): ecnt=1, ro=8 => g-start=532 < 534 (inside subheader 1) -> -9
+         (f2-lo-bad (set-be16 (set-be16 (set-be16 (set-be16 (clone-u8 f2-ok) 310 540) 316 8) 828 1) 832 8))
+         ;; subheader 0: ecnt=1, ro=10 => g-start=534 == glyph-arr-start, 534+2=536 <= 536 -> PASS
+         (f2-lo-exact (set-be16 (set-be16 (set-be16 (set-be16 (clone-u8 f2-ok) 310 536) 316 8) 828 1) 832 10))
+         ;; Format 8: slen=8208 numGroups=0 OK vs slen=8207 -> -9 vs numGroups=1 -> -9
+         ((f8b0 !u8-vec) (with-cmap-at-296 ok 8220))
+         (f8b1 (set-be32 (set-be16 f8b0 298 1) 304 12))
+         (f8-ok (set-be32 (set-be16 (clone-u8 f8b1) 308 8) 312 8208))
+         (f8-short (set-be32 (clone-u8 f8-ok) 312 8207))
+         (f8-ngrp-oob (set-be32 (clone-u8 f8-ok) 8512 1))
+         ;; Format 10: slen=20 numChars=0 OK vs slen=19 -> -9 vs numChars=1 -> -9
+         ((f10b0 !u8-vec) (with-cmap-at-296 ok 32))
+         (f10b1 (set-be32 (set-be16 f10b0 298 1) 304 12))
+         (f10-ok (set-be32 (set-be16 (clone-u8 f10b1) 308 10) 312 20))
+         (f10-short (set-be32 (clone-u8 f10-ok) 312 19))
+         (f10-nch-oob (set-be32 (clone-u8 f10-ok) 324 1))
+         ;; Format 12: reserved!=0 -> -9, sub-len!=16+12*ngrp -> -9, endCharCode>0x10FFFF -> -9
+         ((f12b0 !u8-vec) (with-cmap-at-296 ok 40))
+         (f12b1 (set-be32 (set-be16 f12b0 298 1) 304 12))
+         (f12b2 (set-be32 (set-be32 (set-be16 (clone-u8 f12b1) 308 12) 312 28) 320 1))
+         (f12-ok (set-be32 (set-be32 (clone-u8 f12b2) 324 65) 328 1114111))
+         (f12-resv (set-be16 (clone-u8 f12-ok) 310 1))
+         (f12-slack (set-be32 (clone-u8 f12-ok) 312 32))
+         (f12-over-maxcp (set-be32 (clone-u8 f12-ok) 328 1114112))
+         ;; Format 13: reserved==0 & slen==16+12*ngrp OK vs reserved!=0 -> -9 vs slack -> -9
+         (f13-ok (set-be32 (set-be32 (set-be16 (clone-u8 f12b1) 308 13) 312 16) 320 0))
+         (f13-resv (set-be16 (clone-u8 f13-ok) 310 1))
+         (f13-slack (set-be32 (clone-u8 f13-ok) 312 20))
+         ;; Format 14: 1 varSelector record (10 + 11 = 21 B) + defUVS @21 (4+4=8 B) + nonDefUVS @29 (4+5=9 B) = 38 B
+         ((f14b0 !u8-vec) (with-cmap-at-296 ok 58))
+         ((f14b1 !u8-vec) (set-be32 (set-be16 f14b0 298 1) 304 12))
+         ;; sub @308: fmt=14, len=38 @310, nvsr=1 @314; rec0 @318: doff=21 @321, ndoff=29 @325
+         ((f14b2 !u8-vec) (set-be32 (set-be32 (set-be16 f14b1 308 14) 310 38) 314 1))
+         (f14b3 (set-be32 (set-be32 f14b2 321 21) 325 29))
+         ;; defUVS @329 (308+21): numRanges=1; nonDefUVS @337 (308+29): numMappings=1
+         (f14-ok (set-be32 (set-be32 (clone-u8 f14b3) 329 1) 337 1))
+         (f14-doff-lo (set-be32 (clone-u8 f14-ok) 321 10))
+         (f14-ndoff-lo (set-be32 (clone-u8 f14-ok) 325 12))
+         (f14-doff-oob (set-be32 (clone-u8 f14-ok) 321 35))
+         (f14-drng-oob (set-be32 (clone-u8 f14-ok) 329 5))
+         (f14-ndoff-oob (set-be32 (clone-u8 f14-ok) 325 35))
+         (f14-nmap-oob (set-be32 (clone-u8 f14-ok) 337 2))
+         ;; Tight exact-boundary default-UVS: 2 ranges @doff=21 (ndoff=0): 12 B (slen=33) PASS, 11 B (slen=32) -> -9
+         (f14-def2-base (set-be32 (set-be32 (set-be32 (clone-u8 f14b3) 321 21) 325 0) 329 2))
+         (f14-def2-ok (set-be32 (clone-u8 f14-def2-base) 310 33))
+         (f14-def2-short (set-be32 (clone-u8 f14-def2-base) 310 32))
+         ;; Tight exact-boundary non-default-UVS: 4 mappings @ndoff=21 (doff=0):
+         ;; 24 B (slen=45) PASS, 23 B (slen=44) -> -9, 20 B (slen=41) -> -9
+         (f14-ndef4-base (set-be32 (set-be32 (set-be32 (clone-u8 f14b3) 321 0) 325 21) 329 4))
+         (f14-ndef4-ok (set-be32 (clone-u8 f14-ndef4-base) 310 45))
+         (f14-ndef4-23 (set-be32 (clone-u8 f14-ndef4-base) 310 44))
+         (f14-ndef4-20 (set-be32 (clone-u8 f14-ndef4-base) 310 41))
+         ;; Overlapping distinct-offset Format 14 subtables: cmap @296 len=50, nsub=2 (cdir=20, budget=30)
+         ;; rec0 -> off=20 (fmt=14, slen=20, nvsr=0), rec1 -> off=30 (fmt=14, slen=20, nvsr=0):
+         ;; both individually valid, but cumulative non-dedup 20 + 20 = 40 > 30 (clen - cdir) -> -9
+         ((ov14-0 !u8-vec) (with-cmap-at-296 ok 50))
+         ((ov14-1 !u8-vec) (set-be32 (set-be32 (set-be16 ov14-0 298 2) 304 20) 312 30))
+         ((ov14-2 !u8-vec) (set-be32 (set-be16 ov14-1 316 14) 318 20))
+         (ov14-bad (set-be32 (set-be16 ov14-2 326 14) 328 20))
+         ;; Shared cmap subtable deduplication: 3 records pointing to identical sub-off = 28 (cdir=28, clen=52)
+         ;; sub-len=24, clen-cdir=24, so 3 * 24 = 72 > 24 (and 2 * 24 = 48 > 24) STILL PASSES (rc=348),
+         ;; proving repeat validation and byte-budget accumulation are skipped on shared offsets!
+         ((sh0 !u8-vec) (with-cmap-at-296 ok 52))
+         ((sh1 !u8-vec) (set-be16 sh0 298 3))
+         ((sh2 !u8-vec) (set-be32 (set-be32 (set-be32 sh1 304 28) 312 28) 320 28))
+         ;; Copy valid 24-byte Format 4 subtable from ok@136 to sh2@324 (296+28)
+         (sh-ok (copy-bytes sh2 324 ok 136 0 24))
+         (sh-bad (set-be16 (clone-u8 sh-ok) 324 99)))
+    (and
+      ;; Format 4 stricter checks (including non-overlapping prev_end < startCode)
+      (fx= (val-def f4-last-sc 0) -9)
+      (fx= (val-def f4-ro-ok 0) 344)
+      (fx= (val-def f4-ro-odd 0) -9)
+      (fx= (val-def f4-ro-into-ro 0) -9)
+      (fx= (val-def f4-nonov-ok 0) 348)
+      (fx= (val-def f4-ov-bad 0) -9)
+      ;; Formats 0, 2 (full subheader + glyphIndexArray lower/upper bounds), 8, 10
+      (fx= (val-def f0-ok 0) 570)
+      (fx= (val-def f0-short 0) -9)
+      (fx= (val-def f2-ok 0) 868)
+      (fx= (val-def f2-short-518 0) -9)
+      (fx= (val-def f2-key-misalign 0) -9)
+      (fx= (val-def f2-key-oob 0) -9)
+      (fx= (val-def f2-ecnt0-ro100 0) 868)
+      (fx= (val-def f2-gid-oob 0) -9)
+      (fx= (val-def f2-gid-ok 0) 868)
+      (fx= (val-def f2-lo-bad 0) -9)
+      (fx= (val-def f2-lo-exact 0) 868)
+      (fx= (val-def f8-ok 0) 8516)
+      (fx= (val-def f8-short 0) -9)
+      (fx= (val-def f8-ngrp-oob 0) -9)
+      (fx= (val-def f10-ok 0) 328)
+      (fx= (val-def f10-short 0) -9)
+      (fx= (val-def f10-nch-oob 0) -9)
+      ;; Format 12 & 13
+      (fx= (val-def f12-ok 0) 336)
+      (fx= (val-def f12-resv 0) -9)
+      (fx= (val-def f12-slack 0) -9)
+      (fx= (val-def f12-over-maxcp 0) -9)
+      (fx= (val-def f13-ok 0) 336)
+      (fx= (val-def f13-resv 0) -9)
+      (fx= (val-def f13-slack 0) -9)
+      ;; Format 14 UVS header/count bounds strictly after selector records + tight exact boundaries
+      (fx= (val-def f14-ok 0) 354)
+      (fx= (val-def f14-doff-lo 0) -9)
+      (fx= (val-def f14-ndoff-lo 0) -9)
+      (fx= (val-def f14-doff-oob 0) -9)
+      (fx= (val-def f14-drng-oob 0) -9)
+      (fx= (val-def f14-ndoff-oob 0) -9)
+      (fx= (val-def f14-nmap-oob 0) -9)
+      (fx= (val-def f14-def2-ok 0) 354)
+      (fx= (val-def f14-def2-short 0) -9)
+      (fx= (val-def f14-ndef4-ok 0) 354)
+      (fx= (val-def f14-ndef4-23 0) -9)
+      (fx= (val-def f14-ndef4-20 0) -9)
+      ;; Overlapping distinct-offset Format 14 byte budget rejection vs shared-offset dedup acceptance
+      (fx= (val-def ov14-bad 0) -9)
+      (fx= (val-def sh-ok 0) 348)
+      (fx= (val-def sh-bad 0) -9))))
+
+;; Main test suite entry point.
+(def main () -> str
+  (cond
+    ((not (test-primitives-and-valid)) (error "ttf_checked_test: primitives/valid failed"))
+    ((not (test-errors-1-to-5)) (error "ttf_checked_test: errors -1..-5 failed"))
+    ((not (test-errors-6-to-12)) (error "ttf_checked_test: errors -6..-12 failed"))
+    ((not (test-strict-cmap-and-max-fixnum)) (error "ttf_checked_test: strict/cmap/max-fixnum failed"))
+    ((not (test-cmap-all-formats-and-dedup)) (error "ttf_checked_test: cmap-all-formats/dedup failed"))
+    ((not (test-0xaa-meta-and-ttf-interop)) (error "ttf_checked_test: 0xAA/meta/ttf interop failed"))
+    (t "TTF_CHECKED_OK ALL_TESTS_PASSED")))

@@ -1,0 +1,903 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; tests/os/vault/run_os_vault_integrations_test.aln -- Track 4 Live Companion-Subsystem Integration Suite
+;;; covering ALL FIVE PREREQ-* seams against real live AlienOS & AlienBrowser modules:
+;;;   1. PREREQ-REG        (`lib/os/vault_whole_bridge.aln`: locked AOSW2 Roots 27..33 + 0-crypto policy audit)
+;;;   2. PREREQ-BROWSER-V17(`lib/os/vault_browser_v17.aln`: live Contract #78 sec-form-input-iso-v17-ok,
+;;;                         ephemeral BwPwdStore copy-block + wipe-on-nav, & opt-in Passkey get adapter)
+;;;   3. PREREQ-KS         (`lib/os/vault_ks_bridge.aln`: live os.keystore KS-CLASS-UNLOCKED(4) hardware
+;;;                         2-factor VMK seal/unseal & KS-FRESH-KIND-UNLOCK(3) anti-rollback detection)
+;;;   4. PREREQ-WL         (`lib/os/vault_wl_bridge.aln`: live os.net_wpa3 WPA3-SAE-H2E BSS validation,
+;;;                         Root-15 DOM-WLAND=43 prof_id pinning & WlOpSaeH2ePt commit emission)
+;;;   5. PREREQ-NET        (`lib/os/vault_net_host.aln`: multi-request byte-quota debit + mid-flight revoke)
+
+(import result :as res)
+(import crypto :as cr)
+(import crypto_safe :as cs)
+(import os.input :as inp)
+(import os.consent :as oc)
+(import os.keystore :as ks)
+(import os.net_wl_abi :as wlabi)
+(import os.net_wpa3 :as wpa3)
+(import os.vault_ui_abi :as ui)
+(import os.vault_abi :as abi)
+(import os.vault_profiles :as vp)
+(import os.vault_store :as vs)
+(import os.vault_lease :as vl)
+(import os.vault_broker :as vb)
+(import os.vault_browser :as vbr)
+(import os.vault_net :as vn)
+(import os.vault_net_host :as vnh)
+(import os.vault_whole_bridge :as wb)
+(import os.vault_browser_v17 :as bv17)
+(import os.vault_ks_bridge :as ksb)
+(import os.vault_wl_bridge :as wlb)
+(import os.vault_hw_uv :as vhw)
+(import os.vault_store_v2 :as vs2)
+(import os.vault_kvm_tpm_bridge :as ktpm)
+(import os.vault_browser_v18 :as bv18)
+(import browser.webauthn_v18 :as wa18)
+(import browser.webauthn_v18_autofill :as wa18af)
+(import os.vault_tls13 :as vt13)
+(import os.vault_ssh :as vssh)
+(import os.vault_pq_sync :as pqs)
+(import os.vault_sync :as vsy)
+(import os.vault_sync_relay :as vrl)
+(import acr_tls_crypto :as tc)
+(import acr_tls_pqc :as pqc)
+(import acr_tls_sansio_core :as tcore)
+(import acr_tls_sansio :as sans)
+(import os.net_abi :as nabi)
+(import x509 :as x509)
+(import x509_ext :as xext)
+(import sh :as sh)
+(import os_test_util :only (u32-be))
+
+(def- chk ((b (pair i64 i64)) (ok bool) (lbl str)) -> (pair i64 i64) !io
+  (if ok (cons (fx+ (car b) 1) (cdr b))
+    (progn (print-err (cat "  [FAIL] " lbl)) (cons (car b) (fx+ (cdr b) 1)))))
+
+(def- mk-rng ((seed str)) -> (fn (i64 str) (res/Result str str))
+  (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 seed lbl "av-int-v1" n)))
+
+(def- id-b ((b vb/VaultBroker)) -> vb/VaultBroker b)
+
+(def- mk-policy () -> abi/VaultPolicy
+  (abi/make-vaultpolicy 11 (fxor (abi/AOSVP1-FLAG-TEST-KDF) (abi/AOSVP1-FLAG-DEV-LOOPBACK))
+                        64 32768 1 8 1 3 900000 (list 13)
+                        (list (abi/make-vaultcertapprow 6 0 1 (cr/sha256 "alien-pic-cid-v1") "alien-pic")) 0))
+
+(def- mk-gens () -> (map i64 i64)
+  (put (put (put (put (put (map) 5 1) 6 1) 13 1) 19 1) 43 1))
+
+(def- req-sess ((b vb/VaultBroker)) -> vs/VaultUnlockedSession
+  (let ((s (vb/vaultbroker-session b)))
+    (if (null s) (error "expected unlocked session") s)))
+
+;; Drive full 400ms TCB consent + mint lease helper.
+(def- drive-consent-decide ((k vl/VaultKernel) (action-dig str) (decision i64) (scope-tier i64)
+                            (now-ms i64)) -> (res/Result (pair vl/VaultKernel (? oc/UiReceipt)) str)
+  (let* ((lg0 (vl/vaultkernel-ledger k))
+         (cdig (cr/sha256 (cat "DISCLOSURE:" action-dig)))
+         (rdec (vec decision scope-tier))
+         (q0 (inp/os-input-quiet-new))
+         (e0 (inp/os-input-entry-new 0 1 1))
+         (kev (inp/make-uievent (inp/EV-KEY-DOWN) (fx* (fx+ now-ms 500) 1000) 0 0 0 0 13 0 "")))
+    (match (oc/os-consent-present lg0 (fx* now-ms 1000) 1 1 1 1 cdig t)
+      ((res/Err e) (res/Err e))
+      ((res/Ok lg1)
+       (match (oc/os-consent-confirm lg1 450000 1 1 t t kev 5 5000 q0 e0 t t 1 2 cdig rdec t (fx+ now-ms 500))
+         ((res/Err e) (res/Err e))
+         ((res/Ok lg2)
+          (match (oc/os-consent-decide lg2 t action-dig t (ui/VLT-DOM-VAULTD)
+                                       (vl/vaultkernel-broker-gen k) t (fx+ now-ms 500))
+            ((res/Err e) (res/Err e))
+            ((res/Ok dout)
+             (res/Ok (cons (vl/vlt-k-set-ledger k (oc/uidecideout-ledger dout))
+                           (oc/uidecideout-receipt dout)))))))))))
+
+(def- grant-lease ((b vb/VaultBroker) (ad i64) (req-id i64) (cat-id i64) (ck i64) (am i64)
+                   (eid i64) (pver i64) (tdig str) (tlen i64) (mm i64) (cid i64)
+                   (rcdig str) (crid str) (ru i64) (rt i64) (tier i64) (now-ms i64))
+    -> (res/Result (pair vb/VaultBroker vl/VaultAuthLease) str)
+  (let* ((k0 (vb/vaultbroker-kernel b))
+         (ag (vl/vlt-k-dom-gen k0 ad))
+         (adig (vl/vlt-k-lease-action-digest k0 ad ag eid pver tdig mm am cid rcdig crid ru rt)))
+    (match (vl/vlt-k-admit-lease-consent k0 ad req-id cat-id 1 ck am eid pver tdig tlen mm cid rcdig crid ru rt t now-ms)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ka)
+       (match (drive-consent-decide (car ka) adig (ui/VLT-DECISION-ALLOW) tier now-ms)
+         ((res/Err e) (res/Err e))
+         ((res/Ok kr)
+          (let ((rcpt (cdr kr)))
+            (if (null rcpt) (res/Err "nil receipt")
+              (match (vl/vlt-k-mint-lease (car kr) (oc/uireceipt-receipt-id rcpt) req-id ad cat-id 1 ck am
+                                          eid pver tdig tlen mm cid rcdig crid ru rt (fx+ now-ms 500))
+                ((res/Err e) (res/Err e))
+                ((res/Ok kl)
+                 (res/Ok (cons (vb/make-vaultbroker (car kl) (vb/vaultbroker-backend b) (vb/vaultbroker-session b) nil t)
+                               (cdr kl)))))))))))))
+
+;; 1. PREREQ-REG (AOSW2 Whole-OS Composition Bridge) tests!
+(def- run-whole-bridge-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((t1 (chk t0 (and (fx= (wb/vlt-wb-v2-path-sink (wb/WC-PATH-VAULT-BLIND)) 0)
+                          (wb/vlt-wb-space-isolation-ok 18 (wb/WC-HELD-VAULT-SECRET) 3 1 5 1 0 0 1)
+                          (not (wb/vlt-wb-space-isolation-ok 18 (fxor (wb/WC-HELD-VAULT-SECRET) (wb/WC-HELD-VLT-UI)) 3 1 5 1 0 0 1))
+                          (not (wb/vlt-wb-space-isolation-ok 18 (wb/WC-HELD-VAULT-SECRET) 3 1 5 1 1 0 1))
+                          (not (wb/vlt-wb-space-isolation-ok 19 (wb/WC-HELD-VAULT-SECRET) 3 1 5 1 0 0 1)))
+                  "PREREQ-REG Root 27: dom=18 VAULT-SECRET isolation + path-6 sink=0 + zero Net/UI/Lease"))
+         (t2 (chk t1 (and (wb/vlt-wb-blind-lease-ok 6 13 (wb/WC-HELD-VLT-LEASE) 5 1 0 1
+                            1 1 2 2 3 3 4 4 1 1 1 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0)
+                          (not (wb/vlt-wb-blind-lease-ok 6 13 (fxor (wb/WC-HELD-VLT-LEASE) (wb/WC-HELD-VAULT-SECRET)) 5 1 0 1
+                                 1 1 2 2 3 3 4 4 1 1 1 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0))
+                          (not (wb/vlt-wb-blind-lease-ok 6 5 (wb/WC-HELD-VLT-LEASE) 5 1 0 1
+                                 1 1 2 2 3 3 4 4 1 1 1 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0)))
+                  "PREREQ-REG Root 28: blind lease requires path=6, unprivileged VLT-LEASE & excludes dom=5"))
+         (t3 (chk t2 (and (wb/vlt-wb-blind-commit-ok 13 (wb/WC-HELD-VLT-LEASE) 1 1 1 2 2 3 3 1 1 0 0 0 1000 5000
+                            13 1 1 1 1 10 10 1 1 4 4 6 6 1 1 7 7 5 5 0)
+                          (not (wb/vlt-wb-blind-commit-ok 13 (wb/WC-HELD-VLT-LEASE) 1 1 1 2 2 3 3 1 1 0 0 0 1000 5000
+                                 13 1 1 1 1 10 10 1 1 4 4 13 13 1 1 7 7 5 5 0))
+                          (wb/vlt-wb-ui-reveal-ok 19 (wb/WC-HELD-VLT-UI) 1 1 1 2 0 0 8 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000)
+                          (not (wb/vlt-wb-ui-reveal-ok 19 (wb/WC-HELD-VLT-LEASE) 1 1 1 2 0 0 8 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000))
+                          (wb/vlt-wb-os-cred-ok 43 0 1 1 1 2 0 0 3 1 1 0 0 0 0 0 0 0 0 0 0 0 1000 5000)
+                          (not (wb/vlt-wb-os-cred-ok 43 (wb/WC-HELD-VLT-LEASE) 1 1 1 2 0 0 3 1 1 0 0 0 0 0 0 0 0 0 0 0 1000 5000)))
+                  "PREREQ-REG Roots 29..31: blind commit non-self, dom=19 VLT-UI reveal & OS cred isolation"))
+         (t4 (chk t3 (and (wb/vlt-wb-ext-coherent-p 1 1 2 2 1 3 3 4 4 5 5 1)
+                          (not (wb/vlt-wb-ext-coherent-p 1 2 2 2 1 3 3 4 4 5 5 1))
+                          (wb/vlt-wb-ext-epoch-revokes-p 2 2 3 4 5 5)
+                          (not (wb/vlt-wb-ext-epoch-revokes-p 2 2 3 3 5 5))
+                          (res/ok-p (wb/vlt-wb-audit-policy-tier (vp/vlt-demo-policy-t3-wasm)
+                                      "2d42e3bcb85d49431f1eb2508cee6a1341c152d9549864db33fc105b4ed573d7"))
+                          (res/err-p (wb/vlt-wb-audit-policy-tier (vp/vlt-demo-policy-t3-wasm)
+                                       "0000000000000000000000000000000000000000000000000000000000000000")))
+                  "PREREQ-REG Roots 32..33 & 0-crypto AOSVP1 digest audit verified"))
+         ;; Track M1 AOSW3 bridge (Roots 37..39 composing frozen os.vault_v2_access):
+         (t5 (chk t4 (and (fx= (wb/WC-ROOT-COUNT-V3) 44)
+                          (wb/vlt-wb-v3-port-ok 1 1 5 0 1 19 (wb/WC-HELD-VLT-UI) 1 1 1 1 2 2 0 0
+                            2048 10 5 10 192 5 0 1 1 1 1 18 7 128 1 1 1 1 1 1 1000 5000)
+                          (not (wb/vlt-wb-v3-port-ok 1 1 5 0 1 13 (wb/WC-HELD-VLT-UI) 1 1 1 1 2 2 0 0
+                                 2048 10 5 10 192 5 0 1 1 1 1 18 7 128 1 1 1 1 1 1 1000 5000))
+                          (wb/vlt-wb-v3-hw-uv1-ok 1 5 0 1 19 (wb/WC-HELD-VLT-UI) 1 1 1 1 1 1 1 2 2 0 0 1 2 1000 2000)
+                          (not (wb/vlt-wb-v3-hw-uv1-ok 1 5 0 1 19 (wb/WC-HELD-VLT-UI) 1 1 1 1 1 1 1 2 2 0 0 2 2 1000 2000))
+                          (wb/vlt-wb-v3-sync-transit-ok 1 1 5 0 1 18 (wb/WC-HELD-V3-VAULTD-SYNC-MASK) 3 8 0 1 1 1 1 2 2 0 0)
+                          (not (wb/vlt-wb-v3-sync-transit-ok 1 1 5 0 1 18 (wb/WC-HELD-V3-VAULTD-SYNC-MASK) 3 8 1 1 1 1 1 2 2 0 0)))
+                  "Track M1 AOSW3 Whole-OS Bridge (Roots 37..39: V2 Port/HW-UV1/Sync Transit + Space-4 isolation) OK")))
+    t5))
+
+;; 2. PREREQ-BROWSER-V17 (Live AlienBrowser V17 Contract #78 + Ephemeral PwdStore + Passkey Get) tests!
+(def- run-browser-v17-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "av4-v17"))
+         (k0 (res/ok-val (vl/vlt-k-new 1 1 (mk-policy) (mk-gens))))
+         (b0 (res/ok-val (vb/vlt-b-init-new (vb/vlt-b-new k0 (vs/vlt-backend-empty))
+                                            "V17Pass#2026" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (e-pw (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 1 0 0 1000
+                 0 0 0 0 0 0 0 0 0 "GitHub" "octocat" "https://github.com" "/session" "" "" "" "V17!Ephem#Secret"))
+         (c1 (res/ok-val (vs/vlt-store-create-entry (vb/vaultbroker-backend b0) (req-sess b0) e-pw rng)))
+         (pk1 (res/ok-val (vs/vlt-passkey-create (cdr (car c1)) (cdr c1) "Bank" "alice"
+                            "https://bank.example" "bank.example" "uid1" (abi/VLT-PK-ED25519) t 1001 rng)))
+         (pk-eid (vs/vaultwebauthncreateresult-entry-id (car (car pk1))))
+         (pk-cid (vs/vaultwebauthncreateresult-cred-id (car (car pk1))))
+         (b1 (vb/make-vaultbroker (vb/vaultbroker-kernel b0) (cdr (car pk1)) (cdr pk1) nil t))
+         (td-pw (abi/vlt-target-digest 1 "https://github.com" "/session"))
+         (gl1 (res/ok-val (grant-lease b1 13 101 (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD)
+                                       (ui/VLT-AUTH-BROWSER-FORM) 1 1 td-pw 26 2 0 (cr/sha256 "") ""
+                                       3 600000 (ui/VLT-SCOPE-15M) 10000)))
+         (b2 (car gl1)) (lid-pw (vl/vaultauthlease-lease-id (cdr gl1)))
+         (bctx (vbr/make-vaultbrowserctx 10 1 1 1 1 1 (ui/VLT-CTL-PASSWORD)
+                 "https://github.com" "github.com" "https://github.com" "/session"
+                 t t t t nil 0 "" "" nil nil 0))
+         (vreq (bv17/make-vaultv17autofillreq "password" t 1 1 1 1 1001 1 2001 3001 3001 t t t t))
+         (vreq-stale (bv17/make-vaultv17autofillreq "password" t 2 1 1 1 1001 1 2001 3001 3001 t t t t))
+         (vreq-http (bv17/make-vaultv17autofillreq "password" t 1 1 1 1 1001 1 2001 3001 3001 t nil t t))
+         (pst0 (bv17/vlt-v17-store-empty 1))
+         ;; Live V17 Contract #78 blind autofill SUCCEEDS into ephemeral store, blocks copy, wipes on nav!
+         (af-ok (bv17/vlt-v17-blind-form-autofill b2 pst0 lid-pw 13 bctx bctx vreq vreq 12000 12000 12000 id-b rng))
+         (b3 (car (car (res/ok-val af-ok))))
+         (pst1 (cdr (car (res/ok-val af-ok))))
+         (pst-wiped (bv17/vlt-v17-store-wipe-on-nav pst1))
+         (t1 (chk t0 (and (res/ok-p af-ok)
+                          (fx= (bv17/vlt-v17-store-count pst1) 1)
+                          (not (bv17/vlt-v17-store-copy-allowed-p "V17!Ephem#Secret" t))
+                          (bv17/vlt-v17-store-copy-allowed-p "public-text" nil)
+                          (fx= (bv17/vlt-v17-store-count pst-wiped) 0))
+                  "PREREQ-BROWSER-V17: Contract #78 blind form autofill + copy-block + wipe-on-nav OK"))
+         ;; Stale parse_gen & non-HTTPS rejected by Contract #78!
+         (t2 (chk t1 (and (res/err-p (bv17/vlt-v17-blind-form-autofill b3 pst1 lid-pw 13 bctx bctx vreq vreq-stale 12500 12500 12500 id-b rng))
+                          (res/err-p (bv17/vlt-v17-blind-form-autofill b3 pst1 lid-pw 13 bctx bctx vreq vreq-http 12500 12500 12500 id-b rng)))
+                  "PREREQ-BROWSER-V17: Contract #78 blocks stale parse_gen and non-HTTPS autofill"))
+         ;; Opt-in navigator.credentials.get Passkey adapter (SCOPE-ONCE + durable sign_count=1 + UV=required blocked!)
+         (chal "0123456789abcdef0123456789abcdef")
+         (td-pk (abi/vlt-target-digest 1 "https://bank.example" ""))
+         (gl-pk (res/ok-val (grant-lease b3 13 102 (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSKEY)
+                                         (ui/VLT-AUTH-PASSKEY) pk-eid 1 td-pk 20 0 77 (cr/sha256 chal) pk-cid
+                                         1 120000 (ui/VLT-SCOPE-ONCE) 20000)))
+         (b4 (car gl-pk)) (lid-pk (vl/vaultauthlease-lease-id (cdr gl-pk)))
+         (pk-ctx (vbr/make-vaultbrowserctx 20 1 1 1 0 0 0 "https://bank.example" "bank.example"
+                   "https://bank.example" "" nil t t t nil 77 "bank.example" chal t nil 0))
+         (pk-ctx-uv (vbr/make-vaultbrowserctx 20 1 1 1 0 0 0 "https://bank.example" "bank.example"
+                      "https://bank.example" "" nil t t t nil 77 "bank.example" chal t t 0))
+         (pk-uv-err (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx-uv pk-ctx-uv 21000 id-b rng))
+         (pk-ok (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-ctx 21000 id-b rng))
+         ;; Store turning STORE-UNCERTAIN between Phase 2 and Phase 3 blocks delivery of the signed assertion.
+         (pk-unc (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-ctx 21000
+                   (lambda ((bb vb/VaultBroker)) -> vb/VaultBroker
+                     (vb/make-vaultbroker (vb/vaultbroker-kernel bb) (vs/vlt-backend-mark-uncertain (vb/vaultbroker-backend bb))
+                                          (vb/vaultbroker-session bb) nil t)) rng))
+         (pk-out (if (res/ok-p pk-ok) (cdr (res/ok-val pk-ok)) nil))
+         (t3 (chk t2 (and (res/err-p pk-uv-err)
+                          (res/ok-p pk-ok)
+                          (res/err-p pk-unc)
+                          (not (null pk-out))
+                          (fx= (bv17/vaultv17passkeygetout-sign-count pk-out) 1)
+                          (fx= (len (bv17/vaultv17passkeygetout-signature pk-out)) 64)
+                          ;; Replay on spent SCOPE-ONCE Passkey lease fails closed!
+                          (res/err-p (bv17/vlt-v17-passkey-get (car (res/ok-val pk-ok)) lid-pk 13 pk-ctx pk-ctx 21500 id-b rng)))
+                  "PREREQ-BROWSER-V17: opt-in Passkey get emits sign_count=1 Ed25519 sig, blocks UV=req & replay")))
+    t3))
+
+;; 3. PREREQ-KS (Hardware TPM 2.0 KeystoreCap + Monotonic Anti-Rollback Anchor) tests!
+(def- run-ks-bridge-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((cap-ok (ks/make-keystorecaprecord 1 18 1 1 1 (ks/KS-CLASS-UNLOCKED)
+                   (fxor (ks/KS-OP-SEAL) (fxor (ks/KS-OP-UNSEAL) (ks/KS-OP-COUNTER))) 18 0 t))
+         (cap-wrong-dom (ks/make-keystorecaprecord 2 13 1 1 1 (ks/KS-CLASS-UNLOCKED) 15 13 0 t))
+         (cap-wrong-cls (ks/make-keystorecaprecord 3 18 1 1 1 (ks/KS-CLASS-DEVICE) 15 18 0 t))
+         (kek-root (res/ok-val (cs/gcm-siv256-slot-key (cr/sha256 "tpm-kek-root-v1"))))
+         (uuid "0123456789abcdef")
+         (pass-kek (cr/sha256 "pass-kdf-1"))
+         (bad-pass-kek (cr/sha256 "wrong-pass"))
+         (n12 "123456789012")
+         (vmk32 (cr/sha256 "raw-vmk-secret-32"))
+         (hw-blob (res/ok-val (ksb/vlt-ks-hw-seal-vmk cap-ok kek-root 1 1 1 uuid pass-kek n12 vmk32)))
+         (unsealed (ksb/vlt-ks-hw-unseal-vmk cap-ok kek-root 1 1 1 uuid pass-kek n12 hw-blob))
+         (_w (if (res/ok-p unsealed) (cs/gcm-siv256-slot-key-wipe! (res/ok-val unsealed)) nil))
+         (t1 (chk t0 (and (res/ok-p unsealed)
+                          (res/err-p (ksb/vlt-ks-hw-seal-vmk cap-wrong-dom kek-root 1 1 1 uuid pass-kek n12 vmk32))
+                          (res/err-p (ksb/vlt-ks-hw-seal-vmk cap-wrong-cls kek-root 1 1 1 uuid pass-kek n12 vmk32))
+                          (res/err-p (ksb/vlt-ks-hw-unseal-vmk cap-ok kek-root 1 1 1 uuid bad-pass-kek n12 hw-blob)))
+                  "PREREQ-KS: dom=18 KS-CLASS-UNLOCKED 2-factor TPM VMK seal/unseal + wrong dom/class/pass blocked"))
+         (_wk (cs/gcm-siv256-slot-key-wipe! kek-root))
+         (hw-auth (cr/sha256 "tpm-nv-counter-key"))
+         (dig1 (cr/sha256 "aosvlt1-gen1"))
+         (dig2 (cr/sha256 "aosvlt1-gen2"))
+         (anc1 (res/ok-val (ksb/vlt-ks-hw-anchor-init cap-ok hw-auth 1 1 1 uuid dig1)))
+         (anc2 (res/ok-val (ksb/vlt-ks-hw-anchor-advance cap-ok anc1 hw-auth 1 1 1 2 dig2)))
+         (t2 (chk t1 (and (res/ok-p (ksb/vlt-ks-hw-anchor-verify anc2 hw-auth uuid 2 dig2))
+                          ;; Whole-store + software-anchor rollback to gen 1 CAUGHT by KS-FRESH-KIND-UNLOCK!
+                          (res/err-p (ksb/vlt-ks-hw-anchor-verify anc2 hw-auth uuid 1 dig1))
+                          ;; Tampered digest at gen 2 CAUGHT!
+                          (res/err-p (ksb/vlt-ks-hw-anchor-verify anc2 hw-auth uuid 2 dig1))
+                          ;; Non-monotonic advance (skipping gen 2 -> 4) CAUGHT!
+                          (res/err-p (ksb/vlt-ks-hw-anchor-advance cap-ok anc2 hw-auth 1 1 1 4 dig2)))
+                  "PREREQ-KS: KS-FRESH-KIND-UNLOCK monotonic hardware anchor blocks whole-store rollback")))
+    t2))
+
+;; 4. PREREQ-WL (Live vaultd(18) -> wland(43) WPA3-SAE-H2E PSK Handoff) tests!
+(def- run-wl-bridge-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "av4-wl"))
+         (k0 (res/ok-val (vl/vlt-k-new 1 1 (mk-policy) (mk-gens))))
+         (b0 (res/ok-val (vb/vlt-b-init-new (vb/vlt-b-new k0 (vs/vlt-backend-empty))
+                                            "WlPass#2026" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (e-wifi (abi/make-vaultplainentry (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-WIFI) 3 0 0 0 1000
+                   0 0 0 0 0 0 0 0 42 "LabWiFi" "" "os://wifi/lab" "" "" "" "" "wpa3-sae-secret-2026"))
+         (c1 (res/ok-val (vs/vlt-store-create-entry (vb/vaultbroker-backend b0) (req-sess b0) e-wifi rng)))
+         (b1 (vb/make-vaultbroker (vb/vaultbroker-kernel b0) (cdr (car c1)) (cdr c1) nil t))
+         (bss-ok (wpa3/make-wpa3bsssuite (wpa3/AKM-SAE) (wpa3/CIPHER-CCMP-128) (wpa3/CIPHER-CCMP-128)
+                   (wpa3/CIPHER-BIP-CMAC-128) 1 1 1 0 1))
+         (bss-bad (wpa3/make-wpa3bsssuite (wpa3/AKM-SAE) (wpa3/CIPHER-CCMP-128) (wpa3/CIPHER-CCMP-128)
+                    (wpa3/CIPHER-BIP-CMAC-128) 0 0 0 0 1))
+         (sl (lambda ((i i64)) -> wlabi/KeySlotId (wlabi/make-keyslotid i 1)))
+         (slots (wpa3/make-wpa3keyslots (sl 1) (sl 2) (sl 3) (sl 4) (sl 5) (sl 6) (sl 7) (sl 8) (sl 9) (sl 10) (sl 11)))
+         (ws0 (res/ok-val (wpa3/wpa3-sae-session-new 1 "112233" "445566"
+                            "0123456789abcdef0123456789abcdef" "rsne-bytes" slots)))
+         (ho-ok (wlb/vlt-wl-handoff-wpa3-sae b1 43 1 42 1 bss-ok 1 1 ws0 5000
+                  (cr/sha256 "scal") (cr/sha256 "elem") (sl 12) "LabWiFi" (sl 13) rng))
+         (ho-wrong-dom (wlb/vlt-wl-handoff-wpa3-sae b1 13 1 42 1 bss-ok 1 1 ws0 5000
+                         (cr/sha256 "scal") (cr/sha256 "elem") (sl 12) "LabWiFi" (sl 13) rng))
+         (ho-wrong-prof (wlb/vlt-wl-handoff-wpa3-sae b1 43 1 99 1 bss-ok 1 1 ws0 5000
+                          (cr/sha256 "scal") (cr/sha256 "elem") (sl 12) "LabWiFi" (sl 13) rng))
+         (ho-bad-bss (wlb/vlt-wl-handoff-wpa3-sae b1 43 1 42 1 bss-bad 1 1 ws0 5000
+                       (cr/sha256 "scal") (cr/sha256 "elem") (sl 12) "LabWiFi" (sl 13) rng))
+         (t1 (chk t0 (and (res/ok-p ho-ok)
+                          (wlb/vaultwlanhandoffout-psk-slot-bound (cdr (res/ok-val ho-ok)))
+                          (fx>= (len (wlb/vaultwlanhandoffout-crypto-ops (cdr (res/ok-val ho-ok)))) 1)
+                          (res/err-p ho-wrong-dom) (res/err-p ho-wrong-prof) (res/err-p ho-bad-bss))
+                  "PREREQ-WL: DOM-WLAND=43 prof_id=42 WPA3-SAE-H2E handoff emits WlCryptoOp & blocks dom=13/wrong prof/weak BSS")))
+    t1))
+
+;; 5. PREREQ-NET live multi-step quota accounting & Phase-3 revocation check!
+(def- run-net-live-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "av4-net"))
+         (k0 (res/ok-val (vl/vlt-k-new 1 1 (mk-policy) (mk-gens))))
+         (b0 (res/ok-val (vb/vlt-b-init-new (vb/vlt-b-new k0 (vs/vlt-backend-empty))
+                                            "NetPass#2026" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (e-api (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-API-KEY) 3 1 0 0 1000
+                  3 (abi/VLT-HDR-AUTH-BEARER) 0 0 0 0 0 0 0 "API" "svc" "https://api.example.com" "/v1/jobs"
+                  "" "" "" "sk_live_blind_998877"))
+         (c1 (res/ok-val (vs/vlt-store-create-entry (vb/vaultbroker-backend b0) (req-sess b0) e-api rng)))
+         (b1 (vb/make-vaultbroker (vb/vaultbroker-kernel b0) (cdr (car c1)) (cdr c1) nil t))
+         (td-api (abi/vlt-target-digest 1 "https://api.example.com" "/v1/jobs"))
+         (gl1 (res/ok-val (grant-lease b1 13 201 (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-API-KEY)
+                                       (ui/VLT-AUTH-HTTP-HEADER) 1 1 td-api 31 3 0 (cr/sha256 "") ""
+                                       3 600000 (ui/VLT-SCOPE-15M) 10000)))
+         (b2 (car gl1)) (lid (vl/vaultauthlease-lease-id (cdr gl1)))
+         (req (vn/make-vaultnetreq "POST" "https://api.example.com" "/v1/jobs" "" nil "{\"a\":1}" 0))
+         (ncap1 (vnh/make-vaultnethostcap 1 1 13 1 1 1 1 900000 0 0 0 0 63 24 7 1 1 0 3 443 0 260 1 3 0 1 443 443 0 1))
+         (tls1 (vnh/make-vaultnettlsstate 13 1 1 0 1 0 77 77 1 1))
+         (send-ok (lambda ((w str)) -> (res/Result (pair i64 str) abi/VaultCommittedErr) (res/Ok (cons 200 "OK"))))
+         ;; 1st send (~145 B <= 260 B) succeeds; 2nd send after debiting exact wire-bytes (> 260 B) fails quota!
+         (r1 (vnh/vlt-net-host-blind-send b2 lid 13 req ncap1 tls1 12000 1 1 1 id-b send-ok rng))
+         (w1 (if (res/ok-p r1) (vn/vaultnetblindout-wire-len (cdr (res/ok-val r1))) 0))
+         (ncap2 (vnh/make-vaultnethostcap 1 1 13 1 1 1 1 900000 0 0 0 0 63 24 7 1 1 0 3 443 w1 260 1 3 0 1 443 443 0 1))
+         (r2 (if (res/ok-p r1) (vnh/vlt-net-host-blind-send (car (res/ok-val r1)) lid 13 req ncap2 tls1 12500 1 1 1 id-b send-ok rng) r1))
+         (t1 (chk t0 (and (res/ok-p r1) (fx> w1 100) (res/err-p r2))
+                  "PREREQ-NET: live host-broker debits exact wire_bytes and blocks 2nd send exceeding quota")))
+    t1))
+
+;; 6. Track E: Live Bare-Metal /dev/kvm TPM 2.0 CRB NV (AOSTPMA1) Hardware Anti-Rollback + AOSVLT2 Binding!
+(def- run-kvm-tpm-bridge-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((rng (mk-rng "av5-kvmtpm"))
+         (uuid "0123456789abcdef")
+         (vmk32 (cr/sha256 "kvm-tpm-vmk-32"))
+         (vslot (res/ok-val (cs/gcm-siv256-slot-key vmk32)))
+         (img1 (res/ok-val (vs2/vlt-v2-migrate-v1-to-v2 vslot "AOSVLT1-KVM-GEN1" uuid 1 nil rng)))
+         (img2 (res/ok-val (vs2/vlt-v2-migrate-v1-to-v2 vslot "AOSVLT1-KVM-GEN2" uuid 2 nil rng)))
+         ;; Deterministic hardware AOSTPMA1 digest-bound anti-rollback check (always runs):
+         (bind2 (ktpm/vlt-kvm-tpm-vault-binding-digest 2 img2))
+         (anc-bind (res/ok-val (ktpm/vlt-kvm-tpm-encode-anchor 3 2 1 bind2)))
+         (anc-badcrc (cat (sub anc-bind 0 64) (bytes-byte (fxxor (byte anc-bind 64) 1)) (sub anc-bind 65 72)))
+         (t1 (chk t0 (and (res/ok-p (ktpm/vlt-kvm-tpm-verify-aosvlt2 vslot img2 anc-bind t))
+                          (res/err-p (ktpm/vlt-kvm-tpm-verify-aosvlt2 vslot img1 anc-bind nil))
+                          (res/err-p (ktpm/vlt-kvm-tpm-verify-aosvlt2 vslot img2 anc-badcrc nil))
+                          (res/err-p (ktpm/vlt-kvm-tpm-verify-aosvlt2 vslot img1 anc-bind t)))
+                  "Track E KVM-TPM Bridge: AOSTPMA1 CRC-32C + hardware digest binding blocks rolled-back AOSVLT2 & bad CRC"))
+         ;; Live bare-metal /dev/kvm TPM 2.0 CRB MMIO (0xFED40000) hardware run when /dev/kvm is accessible!
+         (has-kvm (fx= (at (sh/exec-cmd (list "test" "-r" "/dev/kvm" "-a" "-w" "/dev/kvm") "") 0) 0))
+         (t2 (if (not has-kvm)
+               (progn (print "  [SKIP] Track E live /dev/kvm TPM 2.0 CRB run (/dev/kvm unavailable)") t1)
+               (sh/with-temp-dir "vlt_kvm_tpm_"
+                 (lambda ((td str)) -> (pair i64 i64)
+                   (let* ((rb (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                                                 "examples/alien_os/desktop_hw/build_desktop_hw.aln" td) ""))
+                          (vmm (sh/path-join td "desktop_hw_vmm"))
+                          (kern (sh/path-join td "desktop_hw_guest.elf"))
+                          (nvp (sh/path-join td "tpm.nv"))
+                          (ancp (sh/path-join td "tpm.anc")))
+                     (if (not (fx= (at rb 0) 0))
+                       (progn (print (cat "  [SKIP] Track E live /dev/kvm TPM 2.0 CRB run (build_desktop_hw unavailable: "
+                                          (at rb 1) (at rb 2) ")"))
+                              t1)
+                       (let* ((ra (sh/exec-cmd (list vmm "--kernel" kern "--scenario" "a"
+                                                     "--tpm-nv-init" "--tpm-nv" nvp "--tpm-anchor" ancp) ""))
+                              (anc1-raw (if (fx= (at ra 0) 0) (read-file ancp) ""))
+                              (d1 (ktpm/vlt-kvm-tpm-decode-anchor anc1-raw))
+                              (re (if (fx= (at ra 0) 0)
+                                    (sh/exec-cmd (list vmm "--kernel" kern "--scenario" "e"
+                                                       "--tpm-nv" nvp "--tpm-anchor" ancp "--require-tpm-nv") "")
+                                    ra))
+                              (anc2-raw (if (fx= (at re 0) 0) (read-file ancp) ""))
+                              (d2 (ktpm/vlt-kvm-tpm-decode-anchor anc2-raw))
+                              (ok-live (and (fx= (at ra 0) 0) (fx= (at re 0) 0)
+                                            (res/ok-p d1) (fx= (ktpm/kvmtpmanchor-wctr (res/ok-val d1)) 1)
+                                            (res/ok-p d2) (fx= (ktpm/kvmtpmanchor-wctr (res/ok-val d2)) 2)
+                                            ;; vgen=1 passes under live KVM wctr=1, THEN fails ERR_ROLLBACK after KVM advances wctr->2!
+                                            (res/ok-p (ktpm/vlt-kvm-tpm-verify-aosvlt2 vslot img1 anc1-raw nil))
+                                            (res/err-p (ktpm/vlt-kvm-tpm-verify-aosvlt2 vslot img1 anc2-raw nil))
+                                            (res/ok-p (ktpm/vlt-kvm-tpm-verify-aosvlt2 vslot img2 anc2-raw nil)))))
+                         (chk t1 ok-live "Track E LIVE /dev/kvm TPM 2.0 CRB MMIO (0xFED40000): real AOSTPMA1 wctr 1->2 rejects rolled-back AOSVLT2"))))))))
+         (_wv (cs/gcm-siv256-slot-key-wipe! vslot)))
+    t2))
+
+;; 7. Track E: AlienBrowser V18 (webauthn_v18) Truthful-UV Passkey Seam (flags=0x05 + RP suffix + ceremony_id)!
+(def- run-browser-v18-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "av5-bv18"))
+         (uuid "0123456789abcdef")
+         (pol (abi/make-vaultpolicy 11 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13) nil 0))
+         (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "V18Pass#1" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (pk (res/ok-val (vs/vlt-passkey-create (car ir) (cdr ir) "Bank V18" "alice"
+                           "https://login.bank.example" "bank.example" "uid-v18" (abi/VLT-PK-ED25519) nil 2000 rng)))
+         (cr0 (car (car pk))) (be0 (cdr (car pk))) (s0 (cdr pk))
+         (cid (vs/vaultwebauthncreateresult-cred-id cr0))
+         ;; RP-ID effective-domain suffix checks (incl. IPv4 literal & multi-label PSL rejection!).
+         (rp-ok (and (bv18/vlt-v18-rp-id-matches-origin-p "bank.example" "https://bank.example")
+                     (bv18/vlt-v18-rp-id-matches-origin-p "bank.example" "https://login.bank.example")
+                     (not (bv18/vlt-v18-rp-id-matches-origin-p "bank.example" "https://evilbank.example"))
+                     (not (bv18/vlt-v18-rp-id-matches-origin-p "bank.example" "http://bank.example"))
+                     (not (bv18/vlt-v18-rp-id-matches-origin-p "com" "https://bank.com"))
+                     (not (bv18/vlt-v18-rp-id-matches-origin-p "0.1" "https://10.0.0.1"))
+                     (not (bv18/vlt-v18-rp-id-matches-origin-p "co.uk" "https://evil.co.uk"))
+                     (not (bv18/vlt-v18-rp-id-matches-origin-p "github.io" "https://attacker.github.io"))))
+         ;; Enroll HW Ed25519 factor + mint real VaultUvRegistry per-RP UV evidence!
+         (hw-sk (res/ok-val (cs/ed25519-sign-key (cr/sha256 "v18-hw-ed"))))
+         (hw-pub (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of hw-sk)))
+         (f0 (res/ok-val (vhw/vlt-hw-enroll-factor 1 uuid "vault.alien.local" "v18-hw-1"
+                           (vhw/HW-ALG-ED25519) hw-pub (vhw/COUNTER-POLICY-STRICT-MONO)
+                           "V18Hw#1" (cr/sha256 "v18-prf") (cr/sha256 "v18-vmk") 64 1 1 t rng)))
+         (beg (res/ok-val (vhw/vlt-hw-begin-rp-uv (vhw/vlt-hw-uv-registry-empty) "bank.example" 1 1 19 10000 rng)))
+         (uchal (vhw/vaultuvpending-chal32 (car beg)))
+         (uad (cat (cr/sha256 "vault.alien.local") (bytes-byte 5) (u32-be 1)))
+         (ucdj (cat "{\"type\":\"webauthn.get\",\"challenge\":\"" (vs/vlt-b64url-encode uchal) "\",\"origin\":\"https://vault.alien.local\"}"))
+         (uasrt (vhw/make-vaulthwassertion uad ucdj (cs/sign-ed25519 hw-sk (cat uad (cr/sha256 ucdj))) (cr/sha256 "v18-prf")))
+         (uv-v (res/ok-val (vhw/vlt-hw-verify-rp-uv (cdr beg) f0 uchal uasrt 1 1 19 10500 rng)))
+         (cst0 (bv18/vlt-v18-ceremony-state-init (vhw/vaultuvverifyout-registry uv-v)))
+         (rcpt (vhw/make-vaultactionrcptv2 t t 18 7 2048 t t t t t t 60000))
+         (ch "0123456789abcdef0123456789abcdef")
+         ;; 1) uv_required=t WITHOUT VaultUvEvidence -> truthful fail-closed ERR_NOSYS!
+         (r-nouv (bv18/vlt-v18-webauthn-get be0 s0 cst0 1 1 19 nil nil "bank.example" "https://login.bank.example" ch cid t t nil nil 1 1 15000 1 15100 rng))
+         ;; 1b) Untrusted agent calling uv_required=nil MUST be blocked (red-team #3)!
+         (r-ag-nouv (bv18/vlt-v18-webauthn-get be0 s0 cst0 1 1 13 nil t "bank.example" "https://login.bank.example" ch cid t nil nil nil 1 1 15000 1 15100 rng))
+         ;; 2) uv_required=nil -> v1 flags=0x01 at ceremony_id=1; replaying ceremony_id=1 fails ERR_REPLAY!
+         (r-v1 (res/ok-val (bv18/vlt-v18-webauthn-get be0 s0 cst0 1 1 19 nil nil "bank.example" "https://login.bank.example" ch cid t nil nil nil 1 1 15000 1 15100 rng)))
+         (r-rep (bv18/vlt-v18-webauthn-get (bv18/vaultv18passkeyout-backend r-v1) (bv18/vaultv18passkeyout-session r-v1)
+                  (bv18/vaultv18passkeyout-ceremony-state r-v1) 1 1 19 nil nil "bank.example" "https://login.bank.example" ch cid t nil nil nil 1 1 15200 1 15300 rng))
+         ;; 3) uv_required=t WITH COSE hardware UV at ceremony_id=2 -> truthful flags=0x05!
+         (r-uv1 (res/ok-val (bv18/vlt-v18-webauthn-get (bv18/vaultv18passkeyout-backend r-v1) (bv18/vaultv18passkeyout-session r-v1)
+                              (bv18/vaultv18passkeyout-ceremony-state r-v1) 2 1 19 nil nil "bank.example" "https://login.bank.example" ch cid
+                              t t (vhw/vaultuvverifyout-evidence uv-v) rcpt 1 1 15500 1 15600 rng)))
+         ;; 4) Replaying burned UV evidence at ceremony_id=3 fails!
+         (r-uvrep (bv18/vlt-v18-webauthn-get (bv18/vaultv18passkeyout-backend r-uv1) (bv18/vaultv18passkeyout-session r-uv1)
+                    (bv18/vaultv18passkeyout-ceremony-state r-uv1) 3 1 19 nil nil "bank.example" "https://login.bank.example" ch cid
+                    t t (vhw/vaultuvverifyout-evidence uv-v) rcpt 1 1 15700 1 15800 rng))
+         (_ws (vs/vlt-store-lock-wipe! (bv18/vaultv18passkeyout-session r-uv1))))
+    (chk t0 (and rp-ok (res/err-p r-nouv) (res/err-p r-ag-nouv) (fx= (bv18/vaultv18passkeyout-flags r-v1) 1)
+                 (res/err-p r-rep) (fx= (bv18/vaultv18passkeyout-flags r-uv1) 5) (res/err-p r-uvrep))
+         "Track E AlienBrowser V18 Seam: RP suffix/IPv4/PSL, caller gate, ceremony_id, truthful UV ERR_NOSYS & flags=0x05 OK")))
+
+;; 7b. Live Cross-Pillar E2E: AlienBrowser V18 (`browser.webauthn_v18` + `browser.webauthn_v18_autofill`) -> `os.vault_browser_v18` -> `os.vault_hw_uv`!
+(def- run-browser-v18-live-adapter-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "av7-v18-live"))
+         (uuid "0123456789abcdef")
+         (pol (abi/make-vaultpolicy 11 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13) nil 0))
+         (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "V18LivePass#9" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (pk (res/ok-val (vs/vlt-passkey-create (car ir) (cdr ir) "Bank Live" "alice"
+                           "https://bank.example" "bank.example" "uid-v18-live" (abi/VLT-PK-ED25519) nil 2000 rng)))
+         (cr0 (car (car pk))) (be0 (cdr (car pk))) (s0 (cdr pk))
+         (cid (vs/vaultwebauthncreateresult-cred-id cr0))
+         (hw-sk (res/ok-val (cs/ed25519-sign-key (cr/sha256 "v18-live-hw-ed"))))
+         (hw-pub (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of hw-sk)))
+         (f0 (res/ok-val (vhw/vlt-hw-enroll-factor 1 uuid "vault.alien.local" "v18-live-hw"
+                           (vhw/HW-ALG-ED25519) hw-pub (vhw/COUNTER-POLICY-STRICT-MONO)
+                           "V18LiveHw#1" (cr/sha256 "v18-lprf") (cr/sha256 "v18-lvmk") 64 1 1 t rng)))
+         (beg (res/ok-val (vhw/vlt-hw-begin-rp-uv (vhw/vlt-hw-uv-registry-empty) "bank.example" 1 1 19 10000 rng)))
+         (uchal (vhw/vaultuvpending-chal32 (car beg)))
+         (uad (cat (cr/sha256 "vault.alien.local") (bytes-byte 5) (u32-be 1)))
+         (ucdj (cat "{\"type\":\"webauthn.get\",\"challenge\":\"" (vs/vlt-b64url-encode uchal) "\",\"origin\":\"https://vault.alien.local\"}"))
+         (uasrt (vhw/make-vaulthwassertion uad ucdj (cs/sign-ed25519 hw-sk (cat uad (cr/sha256 ucdj))) (cr/sha256 "v18-lprf")))
+         (uv-v (res/ok-val (vhw/vlt-hw-verify-rp-uv (cdr beg) f0 uchal uasrt 1 1 19 10500 rng)))
+         (cst0 (bv18/vlt-v18-ceremony-state-init (vhw/vaultuvverifyout-registry uv-v)))
+         (rcpt (vhw/make-vaultactionrcptv2 t t 18 7 2048 t t t t t t 60000))
+         (ch "fedcba9876543210fedcba9876543210")
+         (req-a (wa18/make-webauthngetreqv18 "https://bank.example" "bank.example" t t t nil 1 1 ch cid))
+         (req-nouv (wa18/make-webauthngetreqv18 "https://bank.example" "bank.example" t t t t 2 1 ch cid))
+         (req-b (wa18/make-webauthngetreqv18 "https://bank.example" "bank.example" t t t t 2 1 ch cid))
+         (req-b-rep (wa18/make-webauthngetreqv18 "https://bank.example" "bank.example" t t t t 3 1 ch cid))
+         (req-iframe (wa18/make-webauthngetreqv18 "https://bank.example" "bank.example" nil t t nil 4 1 ch cid))
+         (cctx-ok (wa18/make-webauthnceremonyctxv18 t 1 1 1 1 1 1 1 1 300000 nil nil))
+         (ra (res/ok-val (wa18/v18-webauthn-get-ctx be0 s0 cst0 req-a cctx-ok 5 nil nil nil nil 1 1 15000 1 15100 rng)))
+         (rnouv (wa18/v18-webauthn-get-ctx (bv18/vaultv18passkeyout-backend ra) (bv18/vaultv18passkeyout-session ra)
+                  (bv18/vaultv18passkeyout-ceremony-state ra) req-nouv cctx-ok 19 nil nil nil nil 1 1 15200 1 15300 rng))
+         (rb (res/ok-val (wa18/v18-webauthn-get-ctx (bv18/vaultv18passkeyout-backend ra) (bv18/vaultv18passkeyout-session ra)
+                           (bv18/vaultv18passkeyout-ceremony-state ra) req-b cctx-ok 19 nil nil
+                           (vhw/vaultuvverifyout-evidence uv-v) rcpt 1 1 15400 1 15500 rng)))
+         (rbrep (wa18/v18-webauthn-get-ctx (bv18/vaultv18passkeyout-backend rb) (bv18/vaultv18passkeyout-session rb)
+                  (bv18/vaultv18passkeyout-ceremony-state rb) req-b-rep cctx-ok 19 nil nil
+                  (vhw/vaultuvverifyout-evidence uv-v) rcpt 1 1 15600 1 15700 rng))
+         (rif (wa18/v18-webauthn-get-ctx (bv18/vaultv18passkeyout-backend rb) (bv18/vaultv18passkeyout-session rb)
+                (bv18/vaultv18passkeyout-ceremony-state rb) req-iframe cctx-ok 5 nil nil nil nil 1 1 15800 1 15900 rng))
+         (af-empty (wa18af/v18-autofill-store-empty 1))
+         (af-wiped (wa18af/v18-autofill-wipe-on-nav af-empty))
+         (copy-blocked (not (wa18af/v18-autofill-copy-allowed? "pw" t)))
+         (bidi-clean (equal (wa18/v18-webauthn-chrome-label "bank.example") "bank.example"))
+         (_ws (vs/vlt-store-lock-wipe! (bv18/vaultv18passkeyout-session rb)))
+         ;; Track M1/M2: Live `vlt-v18-webauthn-create` (Path A 0x41 + Path B 0x45 + ERR_NOSYS + immediate get() login)!
+         (ir2 (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "V18Create#1" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (beg2 (res/ok-val (vhw/vlt-hw-begin-rp-uv (vhw/vlt-hw-uv-registry-empty) "newbank.example" 1 1 19 20000 rng)))
+         (uc2 (vhw/vaultuvpending-chal32 (car beg2)))
+         (uad2 (cat (cr/sha256 "vault.alien.local") (bytes-byte 5) (u32-be 2)))
+         (ucdj2 (cat "{\"type\":\"webauthn.get\",\"challenge\":\"" (vs/vlt-b64url-encode uc2) "\",\"origin\":\"https://vault.alien.local\"}"))
+         (uas2 (vhw/make-vaulthwassertion uad2 ucdj2 (cs/sign-ed25519 hw-sk (cat uad2 (cr/sha256 ucdj2))) (cr/sha256 "v18-lprf")))
+         (uv2 (res/ok-val (vhw/vlt-hw-verify-rp-uv (cdr beg2) (vhw/vaultuvverifyout-factor uv-v) uc2 uas2 1 1 19 20500 rng)))
+         (cstc0 (bv18/vlt-v18-ceremony-state-init (vhw/vaultuvverifyout-registry uv2)))
+         (c-nosys (bv18/vlt-v18-webauthn-create (car ir2) (cdr ir2) cstc0 1 19 nil nil "NewBank" "alice"
+                    "newbank.example" "https://newbank.example" ch "uid-alice" nil t t nil nil 1 1 21000 1 21100 rng))
+         (c-a (res/ok-val (bv18/vlt-v18-webauthn-create (car ir2) (cdr ir2) cstc0 1 5 nil nil "NewBankA" "alice"
+                            "newbank.example" "https://newbank.example" ch "uid-alice" nil t nil nil nil 1 1 21000 1 21100 rng)))
+         (c-b (res/ok-val (bv18/vlt-v18-webauthn-create (bv18/vaultv18createout-backend c-a) (bv18/vaultv18createout-session c-a)
+                            (bv18/vaultv18createout-ceremony-state c-a) 2 19 nil nil "NewBankB" "alice"
+                            "newbank.example" "https://newbank.example" ch "uid-alice-uv" nil t t
+                            (vhw/vaultuvverifyout-evidence uv2) rcpt 1 1 21200 1 21300 rng)))
+         (c-brep (bv18/vlt-v18-webauthn-create (bv18/vaultv18createout-backend c-b) (bv18/vaultv18createout-session c-b)
+                   (bv18/vaultv18createout-ceremony-state c-b) 3 19 nil nil "NewBankC" "alice"
+                   "newbank.example" "https://newbank.example" ch "uid-alice-c" nil t t
+                   (vhw/vaultuvverifyout-evidence uv2) rcpt 1 1 21400 1 21500 rng))
+         (new-eid (vs/vaultwebauthncreateresult-entry-id (bv18/vaultv18createout-created c-b)))
+         (new-cid (vs/vaultwebauthncreateresult-cred-id (bv18/vaultv18createout-created c-b)))
+         (g-after-c (res/ok-val (bv18/vlt-v18-webauthn-get (bv18/vaultv18createout-backend c-b) (bv18/vaultv18createout-session c-b)
+                                  (bv18/vaultv18createout-ceremony-state c-b) 3 new-eid 5 nil nil
+                                  "newbank.example" "https://newbank.example" ch new-cid t nil nil nil 1 1 21600 1 21700 rng)))
+         (_ws2 (vs/vlt-store-lock-wipe! (bv18/vaultv18passkeyout-session g-after-c)))
+         (t1 (chk t0 (and (fx= (bv18/vaultv18passkeyout-flags ra) 1)
+                          (res/err-p rnouv)
+                          (fx= (bv18/vaultv18passkeyout-flags rb) 5)
+                          (res/err-p rbrep)
+                          (res/err-p rif)
+                          (res/err-p (wa18/v18-webauthn-create "https://bank.example" "bank.example"))
+                          copy-blocked bidi-clean
+                          (fx= (bv17/vaultv17pwdstore-parse-gen af-wiped) 2))
+                  "Live Cross-Pillar AlienBrowser V18 (`browser.webauthn_v18` + `webauthn_v18_autofill` -> `os_vault_browser_v18` -> `os_vault_hw_uv`) OK")))
+    (chk t1 (and (res/err-p c-nosys)
+                 (fx>= (string-find (res/err-err c-nosys) "ERR_NOSYS" 0) 0)
+                 (fx= (bv18/vaultv18createout-flags c-a) 65)
+                 (fx= (bv18/vaultv18createout-flags c-b) 69)
+                 (fx>= (string-find (bv18/vaultv18createout-client-data-json c-b) "\"type\":\"webauthn.create\"" 0) 0)
+                 (fx> (len (vs/vaultwebauthncreateresult-attestation-object (bv18/vaultv18createout-created c-b))) 80)
+                 (res/err-p c-brep)
+                 (fx= (bv18/vaultv18passkeyout-flags g-after-c) 1))
+         "Track M2 Live `vlt-v18-webauthn-create`: Path A 0x41, Path B COSE UV=1 0x45, ERR_NOSYS, burned-UV deny & immediate get() OK")))
+
+;; Helper: peer-side TLS 1.3 record open & seal for live RFC 8446 + X25519MLKEM768 end-to-end verification.
+(def- t13-peer-open ((cipher i64) (sec str) (seq i64) (rec str)) -> (? str)
+  (let* ((ks (pqc/tls-slot-from-key (tc/tls-traffic-key cipher sec)))
+         (iv (tc/tls-traffic-iv cipher sec))
+         (inner (pqc/tls-slot-open cipher ks (tcore/sansio-tls-nonce iv seq) (sub rec 0 5) (sub rec 5 (len rec))))
+         (_w (secret-slot-wipe! ks)))
+    inner))
+
+(def- t13-peer-seal ((cipher i64) (sec str) (seq i64) (body str)) -> str
+  (let* ((ks (pqc/tls-slot-from-key (tc/tls-traffic-key cipher sec)))
+         (iv (tc/tls-traffic-iv cipher sec))
+         (inner (cat body (bytes-byte 23)))
+         (aad (cat (bytes-byte 23) (cat (bytes-byte 3) (cat (bytes-byte 3)
+                                        (tc/bytes-u16-be (fx+ (len inner) 16))))))
+         (ct (pqc/tls-slot-seal cipher ks (tcore/sansio-tls-nonce iv seq) aad inner))
+         (_w (secret-slot-wipe! ks)))
+    (cat aad ct)))
+
+;; 8. Track 2: Live Pure-Alien TLS 1.3 (RFC 8446 + X25519MLKEM768 + SPKI Pin) Blind Auth, Relay Sync & Zero-GC-Residue SecretSlot!
+(def- run-tls13-and-secretslot-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "av6-tls13"))
+         (cipher (tcore/SANSIO-CS-AES128-GCM))
+         (ed-seed "VaultTls13CertEd25519Key01234567")
+         (srv-seed "VaultTls13SrvKex0123456789abcdef")
+         (cli-seed "VaultTls13CliKey9876543210fedcba")
+         (pub (res/ok-val (cr/ed25519-public-key ed-seed)))
+         (spec (x509/make-certbuildspec 9 (list (cons "CN" "api.example.com")) (list (cons "CN" "api.example.com"))
+                 1700000000 1700000600 t nil 0 (fxor (xext/ku-digital-signature) (xext/ku-key-cert-sign))
+                 (list (xext/oid-eku-server-auth)) (list "api.example.com") nil nil nil nil nil nil nil))
+         (der (res/ok-val (x509/x509-build-self-signed spec (x509/PrivEd25519 ed-seed pub))))
+         (pin (res/ok-val (sans/acr-tls-sansio-pubkey-pin (xext/PkEd25519 pub))))
+         (bad-pin (cr/sha256 "wrong-mitm-spki-pin"))
+         (iv (nabi/make-nettimeinterval 3 1700000100000 1700000200000))
+         ;; 1) Live Hybrid PQ X25519MLKEM768 + CA+PIN handshake succeeds; wrong SPKI MITM pin fails closed & scrubs slot!
+         (ih-bad (res/ok-val (vt13/vlt-tls13-handshake-init 2 1 "api.example.com" "http/1.1" (list der) (list bad-pin) cli-seed)))
+         (fl-bad (res/ok-val (sans/acr-tls-sansio-build-server-flight (vt13/vaulttls13pending-client-hello ih-bad) cipher "http/1.1" (list der) ed-seed srv-seed)))
+         (ts-bad (vt13/vlt-tls13-handshake-finish ih-bad iv (car fl-bad)))
+         (ih-ok (res/ok-val (vt13/vlt-tls13-handshake-init 2 1 "api.example.com" "http/1.1" (list der) (list pin) cli-seed)))
+         (fl-ok (res/ok-val (sans/acr-tls-sansio-build-server-flight (vt13/vaulttls13pending-client-hello ih-ok) cipher "http/1.1" (list der) ed-seed srv-seed)))
+         (s-ap (car (cdr fl-ok)))
+         (c-ap (cdr (cdr fl-ok)))
+         (ts0 (res/ok-val (vt13/vlt-tls13-handshake-finish ih-ok iv (car fl-ok))))
+         (t1 (chk t0 (and (res/err-p ts-bad) (vt13/vlt-tls13-session-slot-live-p ts0))
+                  "Track 2 TLS 1.3: live X25519MLKEM768 CA+PIN handshake live SecretSlot & MITM wrong-pin blocked"))
+         ;; 2) End-to-end Blind Agent HTTP Auth through LIVE pinned TLS 1.3!
+         (k0 (res/ok-val (vl/vlt-k-new 1 1 (mk-policy) (mk-gens))))
+         (b0 (res/ok-val (vb/vlt-b-init-new (vb/vlt-b-new k0 (vs/vlt-backend-empty))
+                                            "Tls13Pass#2026" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (sec-val "sk_live_tls13_blind_secret_7788")
+         (e-api (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-API-KEY) 3 1 0 0 1000
+                  3 (abi/VLT-HDR-AUTH-BEARER) 0 0 0 0 0 0 0 "TLS13-API" "svc" "https://api.example.com" "/v1/jobs"
+                  "" "" "" sec-val))
+         (c1 (res/ok-val (vs/vlt-store-create-entry (vb/vaultbroker-backend b0) (req-sess b0) e-api rng)))
+         (b1 (vb/make-vaultbroker (vb/vaultbroker-kernel b0) (cdr (car c1)) (cdr c1) nil t))
+         (td-api (abi/vlt-target-digest 1 "https://api.example.com" "/v1/jobs"))
+         (gl1 (res/ok-val (grant-lease b1 13 201 (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-API-KEY)
+                                       (ui/VLT-AUTH-HTTP-HEADER) 1 1 td-api 31 3 0 (cr/sha256 "") ""
+                                       3 600000 (ui/VLT-SCOPE-15M) 10000)))
+         (b2 (car gl1)) (lid (vl/vaultauthlease-lease-id (cdr gl1)))
+         (req (vn/make-vaultnetreq "POST" "https://api.example.com" "/v1/jobs" "" nil "{\"a\":1}" 0))
+         (ncap (vnh/make-vaultnethostcap 1 1 13 1 1 1 1 900000 0 0 0 0 63 24 7 1 1 0 3 443 0 512 1 3 0 1 443 443 0 1))
+         (tls1 (vnh/make-vaultnettlsstate 13 1 1 1 1 0 77 77 1 1))
+         (wire-ex (lambda ((rec-tx str)) -> (res/Result str str)
+                    (let ((pt (t13-peer-open cipher c-ap 0 rec-tx)))
+                      (if (or (null pt) (fx< (string-find pt (cat "Authorization: Bearer " sec-val) 0) 0))
+                        (res/Err "ERR_TLS: server failed to decrypt Bearer secret")
+                        (res/Ok (t13-peer-seal cipher s-ap 0 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"job\":\"ok\"}"))))))
+         (br (res/ok-val (vt13/vlt-tls13-blind-http-send b2 ts0 lid 13 req ncap tls1 12000 1 1 1 id-b wire-ex rng)))
+         ;; Sol C1 regression: replaying stale pre-send `ts0` snapshot MUST fail closed ERR_REPLAY!
+         (stale-tx-blk (res/err-p (vt13/vlt-tls13-seal-app ts0 "REUSED-NONCE")))
+         (wire-ct (vt13/vaulttls13blindresult-tls-wire-record br))
+         (srv-pt (t13-peer-open cipher c-ap 0 wire-ct))
+         (bout (vt13/vaulttls13blindresult-blind-out br))
+         (t2 (chk t1 (and (vt13/vaulttls13blindresult-slot-wiped-confirmed br)
+                          stale-tx-blk
+                          (fx> (len (vt13/vlt-tls13-session-client-finished ts0)) 0)
+                          (vt13/vlt-tls13-session-pinned-hybrid-p ts0)
+                          (fx< (string-find wire-ct sec-val 0) 0)
+                          (not (null srv-pt))
+                          (fx>= (string-find srv-pt (cat "Authorization: Bearer " sec-val) 0) 0)
+                          (fx>= (string-find (vn/vaultnetblindout-response-body bout) "{\"job\":\"ok\"}" 0) 0)
+                          (fx< (string-find (vn/vaultnetblindout-response-body bout) sec-val 0) 0))
+                  "Track 2+R2 Live TLS 1.3 Blind HTTP: encrypted wire hides secret, ClientFinished preserved, Sol C1 nonce-reuse blocked & agent sees HTTP response only"))
+         ;; 3) Double-encrypted AOSVLTSYNC1/AOSRLY1 sync frame over live pinned X25519MLKEM768 TLS 1.3!
+         (sa0 (res/ok-val (vsy/vlt-sync-genesis "0123456789abcdef" "device-A-0000001"
+                            (cr/sha256 "t13-eda") (cr/sha256 "t13-xa") 192 rng)))
+         (em (res/ok-val (vsy/vlt-sync-emit-upsert sa0 "uid-tls13-000001"
+                           (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 2000
+                             0 0 0 0 0 0 0 0 0 "SyncTLS" "u" "https://sync.example" "" "" "" "" "SyncSecret#99")
+                           3000 rng)))
+         (r-seal (res/ok-val (vt13/vlt-tls13-relay-seal-frame (vt13/vaulttls13blindresult-session br) (cdr em))))
+         (relay-rec (cdr r-seal))
+         (relay-inner (t13-peer-open cipher c-ap 1 relay-rec))
+         (relay-pkt (if (null relay-inner) "" (sub relay-inner 0 (fx- (len relay-inner) 1))))
+         (dec-fr (vrl/vlt-relay-decode-frame relay-pkt))
+         (t3 (chk t2 (and (fx< (string-find relay-rec "SyncSecret#99" 0) 0)
+                          (fx< (string-find relay-pkt "SyncSecret#99" 0) 0)
+                          (res/ok-p dec-fr)
+                          (fx= (vsy/vaultsyncframe-dev-seq (res/ok-val dec-fr)) 1))
+                  "Track 2 Live TLS 1.3 Sync Relay: double-encrypted X25519MLKEM768 TLS 1.3 + AOSVLTSYNC1 round-trip OK"))
+         ;; 3b) Track M2: Double-encrypted PQ Hybrid `AOSVLTSYNC2` wire frame over live pinned `X25519MLKEM768` TLS 1.3
+         ;; + encrypted `AOSVLT2` `AOSPQST1` state snapshot persistence!
+         (pquuid "0123456789abcdef")
+         (pqrcpt (vhw/make-vaultactionrcptv2 t t 18 7 4096 t t t t t t 90000))
+         (pka (res/ok-val (pqs/vlt-pq-device-keygen pquuid "t13-pq-A-0000001" 96 rng)))
+         (pkb (res/ok-val (pqs/vlt-pq-device-keygen pquuid "t13-pq-B-0000002" 96 rng)))
+         (psa0 (res/ok-val (pqs/vlt-pq-genesis pquuid pka pqrcpt 1000 rng)))
+         (pp1 (res/ok-val (pqs/vlt-pq-propose-epoch psa0 (list (pqs/vaultpqdevicekeys-member pka) (pqs/vaultpqdevicekeys-member pkb)) t pqrcpt 2000 rng)))
+         (pv1 (res/ok-val (pqs/vlt-pq-cast-vote psa0 (car pp1) rng)))
+         (psa1 (res/ok-val (pqs/vlt-pq-accept-epoch (car pv1) (car pp1) (list (cdr pv1)) pqrcpt 2100)))
+         (psb1 (res/ok-val (pqs/vlt-pq-join-from-cert pkb (car pp1) 0 (pqs/vaultpqstate-ckpt-digest psa1)
+                                (list (pqs/vaultpqdevicekeys-member pka)) (list (cdr pv1)))))
+         (pqdf (res/ok-val (pqs/vlt-pq-seal-data-frame psa1 1 2200 1 "pq-tls-u1" "PQ-Over-TLS13-Secret!" rng)))
+         (pqwire (res/ok-val (pqs/vlt-pq-encode-data-frame (cdr pqdf))))
+         (pq-tls-seal (res/ok-val (vt13/vlt-tls13-seal-raw-relay-packet (car r-seal) pqwire)))
+         ;; Neon H4 / Opus H4 / Sol M1 regression: >16 KiB PQ frame (24 KiB!) chunks cleanly into 2 TLS 1.3 records without session-killing ERR_SIZE!
+         (big-pt (bytes-concat (list (cr/sha256 "a") (cr/sha256 "b"))))
+         (big-24k (let ((lp (lambda (self (k i64) (acc str)) -> str
+                              (if (fx<= k 0) acc (self self (fx- k 1) (cat acc acc))))))
+                    (lp lp 9 big-pt)))
+         (pqdf-big (res/ok-val (pqs/vlt-pq-seal-data-frame (car pqdf) 2 2201 1 "pq-big" big-24k rng)))
+         (pqwire-big (res/ok-val (pqs/vlt-pq-encode-data-frame (cdr pqdf-big))))
+         (pq-tls-big (res/ok-val (vt13/vlt-tls13-seal-raw-relay-packet (car pq-tls-seal) pqwire-big)))
+         (pq-tls-rec (cdr pq-tls-seal))
+         (pq-tls-inner (t13-peer-open cipher c-ap 2 pq-tls-rec))
+         (pq-pkt (if (null pq-tls-inner) "" (sub pq-tls-inner 0 (fx- (len pq-tls-inner) 1))))
+         (pq-dec (res/ok-val (pqs/vlt-pq-decode-data-frame pq-pkt)))
+         (pq-open (res/ok-val (pqs/vlt-pq-open-data-frame psb1 pq-dec)))
+         ;; Persist full AOSPQST1 PQ state (incl. rx_seq_map & last_voted_digest) inside encrypted AOSVLT2 & verify!
+         (pq-ext-blob (res/ok-val (pqs/vlt-pq-encode-state-ext (car pq-open))))
+         (pq-ext-sha (cr/sha256 pq-ext-blob))
+         (pq-ext-sum (vs2/make-vaultv2extsummary (pqs/vaultpqstate-min-sync-epoch (car pq-open)) t t nil
+                       (pqs/vaultpqstate-sender-msg-count (car pq-open)) 2200
+                       (len (pqs/vaultpqstate-tombstones (car pq-open))) pq-ext-sha))
+         (vmk-pq (res/ok-val (cs/gcm-siv256-slot-key (cr/sha256 "pq-v2-store-vmk"))))
+         (v2-pq-img (res/ok-val (vs2/vlt-v2-seal-image vmk-pq pquuid 5 (vs2/make-vaultv2meta nil nil nil)
+                                  "v1-blob" pq-ext-sum rng)))
+         (v2-pq-op (res/ok-val (vs2/vlt-v2-open-image vmk-pq v2-pq-img)))
+         (pq-ext-dec (res/ok-val (pqs/vlt-pq-verify-state-ext pq-ext-blob pq-ext-sha pquuid)))
+         (_wpq (cs/gcm-siv256-slot-key-wipe! vmk-pq))
+         (t3b (chk t3 (and (fx< (string-find pq-tls-rec "PQ-Over-TLS13-Secret!" 0) 0)
+                           (fx< (string-find pq-pkt "PQ-Over-TLS13-Secret!" 0) 0)
+                           (equal (cdr pq-open) "PQ-Over-TLS13-Secret!")
+                           (res/err-p (pqs/vlt-pq-open-data-frame (car pq-open) pq-dec))
+                           (fx> (len (cdr pq-tls-big)) (len pqwire-big))
+                           (cr/ct-eq (vs2/vaultv2extsummary-sync-digest (cdr v2-pq-op)) pq-ext-sha)
+                           (fx= (pqs/vaultpqstateext-epoch pq-ext-dec) 1)
+                           (fx= (len (pqs/vaultpqstateext-rx-seq-pairs pq-ext-dec)) 1))
+                   "Track M2+R2 PQ-over-TLS13 (>16 KiB chunked) + AOSVLT2 full AOSPQST1+rx_seq Persistence OK"))
+         ;; 4) Zero-GC-residue SecretSlot concat/slice/live-p & post-wipe stale-ctx refusal!
+         (ts-final (car pq-tls-big))
+         (sess-live-before (vs/vlt-store-session-slot-live-p (req-sess b2)))
+         (s-wiped (vs/vlt-store-lock-wipe! (req-sess b2)))
+         (sess-live-after (vs/vlt-store-session-slot-live-p s-wiped))
+         (tls-scrubbed (vt13/vlt-tls13-scrub! ts-final))
+         (stale-refused (res/err-p (vt13/vlt-tls13-seal-app ts-final "STALE-AFTER-WIPE")))
+         (t4 (chk t3b (and (vt13/vlt-tls13-secret-slot-stage-and-wipe "Authorization: Bearer " sec-val "\r\n")
+                           sess-live-before (not sess-live-after)
+                           tls-scrubbed (not (vt13/vlt-tls13-session-slot-live-p ts-final))
+                           stale-refused)
+                  "Track 2 SecretSlot Hygiene: concat/slice/live-p, VMK wipe, TLS scrub & stale-ctx refusal verified")))
+    t4))
+
+;; 9. Track M2: Blind SSH Agent (`lib/os/vault_ssh.aln`: Ed25519 + ML-DSA-65, Root 15) & Standalone CLI (`tools/alienkey.aln`)!
+(def- run-ssh-and-cli-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((rng (mk-rng "av-m2-ssh"))
+         (pol (abi/make-vaultpolicy 11 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13) nil 0))
+         (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "SshPass#1" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         ;; Ed25519 + Post-Quantum ML-DSA-65 SSH keygen (caller-dom gated!) + real single-use bound Root 15 receipts!
+         (k-agent-blk (res/err-p (vssh/vlt-ssh-key-create (car ir) (cdr ir) 13 "Bad" "prod.example.com" (abi/VLT-SSH-ED25519) 1000 rng)))
+         (k-ed (res/ok-val (vssh/vlt-ssh-key-create (car ir) (cdr ir) 18 "Prod-SSH" "prod.example.com" (abi/VLT-SSH-ED25519) 1000 rng)))
+         (k-ed2 (res/ok-val (vssh/vlt-ssh-key-create-ed25519 (cdr (car k-ed)) (cdr k-ed) 18 "Slim-SSH" "slim.example.com" 1000 rng)))
+         (k-pq (res/ok-val (vssh/vlt-ssh-key-create (cdr (car k-ed2)) (cdr k-ed2) 19 "PQ-Git" "git.example.com" (abi/VLT-SSH-MLDSA65) 1001 rng)))
+         (info-ed (car (car k-ed))) (info-ed2 (car (car k-ed2))) (info-pq (car (car k-pq))) (be-ssh (cdr (car k-pq))) (sess (cdr k-pq))
+         ;; Verify BOTH real SSH enrollment APIs warmed the session Ed25519BoundPub cache!
+         (ssh-warm-ok (and (not (null (vs/vlt-store-cached-ed25519-pub (cdr k-ed) (vssh/vaultsshkeyinfo-entry-id info-ed))))
+                           (not (null (vs/vlt-store-cached-ed25519-pub (cdr k-ed2) (vssh/vaultsshkeyinfo-entry-id info-ed2))))))
+         (chal "ssh-userauth-challenge-32-bytes!!")
+         (td-ed (vssh/vlt-ssh-transcript-digest "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal))
+         (td-pq (vssh/vlt-ssh-transcript-digest "git.example.com" (vssh/SSH-PURPOSE-GIT-SIGN) chal))
+         (rcpt-ed (res/ok-val (vssh/vlt-ssh-mint-receipt 18 7 32 (vssh/vaultsshkeyinfo-entry-id info-ed) td-ed t t t t 5000)))
+         (rcpt-pq (res/ok-val (vssh/vlt-ssh-mint-receipt 18 7 32 (vssh/vaultsshkeyinfo-entry-id info-pq) td-pq t t t t 5000)))
+         (sig-ed (res/ok-val (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                               "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 rcpt-ed rng)))
+         ;; Single-use receipt replay (C1 red-team catch!) MUST FAIL CLOSED!
+         (replay-blk (res/err-p (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                                  "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2001 rcpt-ed rng)))
+         (sig-pq (res/ok-val (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-pq)
+                               "git.example.com" (vssh/SSH-PURPOSE-GIT-SIGN) chal 2000 rcpt-pq rng)))
+         ;; Negative: AI agent dom=13, wrong host, wrong op-mask, wrong transcript digest, expired receipt, invalid purpose MUST ALL FAIL!
+         (rcpt-neg1 (res/ok-val (vssh/vlt-ssh-mint-receipt 18 7 32 (vssh/vaultsshkeyinfo-entry-id info-ed) td-ed t t t t 5000)))
+         (rcpt-neg2 (res/ok-val (vssh/vlt-ssh-mint-receipt 18 7 16 (vssh/vaultsshkeyinfo-entry-id info-ed) td-ed t t t t 5000)))
+         (agent-blk (res/err-p (vssh/vlt-ssh-sign-blind be-ssh sess 13 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                                 "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 rcpt-neg1 rng)))
+         (host-blk (res/err-p (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                                "evil.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 rcpt-neg1 rng)))
+         (op-blk (res/err-p (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                              "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 rcpt-neg2 rng)))
+         (exp-blk (res/err-p (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                               "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 9000 rcpt-neg1 rng)))
+         (purp-blk (res/err-p (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                                "prod.example.com" "raw-arbitrary" chal 2000 rcpt-neg1 rng)))
+         ;; RFC 4252 userauth & OpenSSH SSHSIG builders OK!
+         (ua-ok (res/ok-p (vssh/vlt-ssh-build-userauth-blob (cr/sha256 "sid") "alice" "ssh-ed25519"
+                            (vssh/vaultsshkeyinfo-pubkey-wire info-ed))))
+         (ss-ok (res/ok-p (vssh/vlt-ssh-build-sshsig-blob "git" "commit-payload")))
+         (_ws (vs/vlt-store-lock-wipe! sess))
+         ;; Verify BOTH SSH creation APIs fail closed with ERR_STATE on a retained pre-wipe session alias without touching RNG!
+         (never-rng (lambda ((_n i64) (_l str)) -> (res/Result str str) (res/Err "RNG_WAS_CALLED")))
+         (alias-ssh1 (vssh/vlt-ssh-key-create be-ssh sess 18 "Alias1" "alias1.example.com" (abi/VLT-SSH-ED25519) 2001 never-rng))
+         (alias-ssh2 (vssh/vlt-ssh-key-create-ed25519 be-ssh sess 18 "Alias2" "alias2.example.com" 2002 never-rng))
+         (ssh-alias-ok (and (match alias-ssh1 ((res/Err e) (equal e "ERR_STATE: vault session locked/wiped")) ((res/Ok _) nil))
+                            (match alias-ssh2 ((res/Err e) (equal e "ERR_STATE: vault session locked/wiped")) ((res/Ok _) nil))))
+         ;; Verify cold-unlocked Blind SSH signing succeeds without mutating empty cache.
+         (sess-cold (res/ok-val (vs/vlt-store-unlock be-ssh pol "SshPass#1" rng)))
+         (td-ed2 (vssh/vlt-ssh-transcript-digest "slim.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal))
+         (rcpt-cold (res/ok-val (vssh/vlt-ssh-mint-receipt 18 7 32 (vssh/vaultsshkeyinfo-entry-id info-ed2) td-ed2 t t t t 5000)))
+         (sig-cold (res/ok-val (vssh/vlt-ssh-sign-blind-ed25519 be-ssh sess-cold 18 (vssh/vaultsshkeyinfo-entry-id info-ed2)
+                                 "slim.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 rcpt-cold)))
+         (ssh-cold-ok (and (null (vs/vlt-store-cached-ed25519-pub sess-cold (vssh/vaultsshkeyinfo-entry-id info-ed2)))
+                           (vssh/vlt-ssh-verify-blind-sig-ed25519 (vssh/vaultsshkeyinfo-pubkey-raw info-ed2)
+                             "slim.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal (vssh/vaultsshblindsig-sig-raw sig-cold))))
+         (_wsc (vs/vlt-store-lock-wipe! sess-cold))
+         (t1 (chk t0 (and k-agent-blk ssh-warm-ok ssh-alias-ok ssh-cold-ok replay-blk ua-ok ss-ok
+                          (equal (vssh/vaultsshblindsig-alg-name sig-ed) "ssh-ed25519")
+                          (equal (vssh/vaultsshblindsig-alg-name sig-pq) "ssh-mldsa-65@alien")
+                          (vssh/vlt-ssh-verify-blind-sig (abi/VLT-SSH-ED25519) (vssh/vaultsshkeyinfo-pubkey-raw info-ed)
+                            "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal (vssh/vaultsshblindsig-sig-raw sig-ed))
+                          (vssh/vlt-ssh-verify-blind-sig (abi/VLT-SSH-MLDSA65) (vssh/vaultsshkeyinfo-pubkey-raw info-pq)
+                            "git.example.com" (vssh/SSH-PURPOSE-GIT-SIGN) chal (vssh/vaultsshblindsig-sig-raw sig-pq))
+                          agent-blk host-blk op-blk exp-blk purp-blk)
+                  "Track M2+R2 Blind SSH Agent (`os_vault_ssh`: Ed25519 + ML-DSA-65, real Root 15 linear receipt burn, RFC 4252/SSHSIG & standard Base64 fp) OK"))
+         ;; Standalone Headless CLI (`tools/alienkey.aln`) live end-to-end test in private temp dir!
+         (t2 (sh/with-temp-dir "vlt_cli_e2e_"
+               (lambda ((td str)) -> (pair i64 i64)
+                 (let* ((vd (sh/path-join td "vault"))
+                        (rd (sh/path-join td "restored"))
+                        (bkf (sh/path-join td "vault.aosvltbk1"))
+                        (sh-script (cat "set -eu\n"
+                          "export ALIENKEY_PASS='CliMaster#2026!'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln init '" vd "' --test-kdf\n"
+                          ;; Refuses accidental overwrite without --force (Neon H10 / Sol H9 / Opus M9)!
+                          "if ./build/alien-run --lib-dir lib tools/alienkey.aln init '" vd "' --test-kdf >/dev/null 2>&1; then exit 92; fi\n"
+                          "ALIENKEY_SECRET='SiteSecret#99!' ./build/alien-run --lib-dir lib tools/alienkey.aln add '" vd "' GitHub alice https://github.com --cat site\n"
+                          "ALIENKEY_SECRET='WifiPsk#88!' ./build/alien-run --lib-dir lib tools/alienkey.aln add '" vd "' HomeWiFi '' os://wifi/home --cat os\n"
+                          ;; Unknown --cat rejected (Neon M16)!
+                          "if ALIENKEY_SECRET='X' ./build/alien-run --lib-dir lib tools/alienkey.aln add '" vd "' Bad u https://x.example --cat bogus >/dev/null 2>&1; then exit 93; fi\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln list '" vd "' | grep -q 'GitHub'\n"
+                          "GOT=$(./build/alien-run --lib-dir lib tools/alienkey.aln get '" vd "' 1)\n"
+                          "test \"$GOT\" = 'SiteSecret#99!'\n"
+                          "if ./build/alien-run --lib-dir lib tools/alienkey.aln get '" vd "' 2 >/dev/null 2>&1; then exit 91; fi\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln gen 24 | grep -qE '.{24}'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln health '" vd "' | grep -q 'total=2'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln ssh-keygen '" vd "' ProdSSH prod.example.com | grep -q 'ssh-ed25519'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln ssh-sign '" vd "' 3 prod.example.com ssh-userauth '0123456789abcdef-chal' | grep -q 'sig_hex='\n"
+                          ;; RK1 emitted on stderr (never stdout) & backup file chmod 600!
+                          "RK1=$(./build/alien-run --lib-dir lib tools/alienkey.aln backup '" vd "' '" bkf "' 2>&1 >/dev/null | sed -n 's/^RK1=//p')\n"
+                          "test -n \"$RK1\"\n"
+                          "ALIENKEY_RK1=\"$RK1\" ./build/alien-run --lib-dir lib tools/alienkey.aln restore '" bkf "' '" rd "' --test-kdf\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln audit '" rd "' | grep -q 'PASS'\n"
+                          "GOT2=$(./build/alien-run --lib-dir lib tools/alienkey.aln get '" rd "' 1)\n"
+                          "test \"$GOT2\" = 'SiteSecret#99!'\n"
+                          ;; Track R3 CLI parity: edit, Chrome CSV import, delete, and rotate-pass (upgrades to prod Argon2id + scrubs stale slot)!
+                          "ALIENKEY_SECRET='EditedSec#77!' ./build/alien-run --lib-dir lib tools/alienkey.aln edit '" rd "' 1 GitHubEd alice2 https://github.com\n"
+                          "GOT3=$(./build/alien-run --lib-dir lib tools/alienkey.aln get '" rd "' 1)\n"
+                          "test \"$GOT3\" = 'EditedSec#77!'\n"
+                          "printf 'name,url,username,password\\nLinear,https://linear.app,eng,LinPass#88!\\n' > '" td "/ch.csv'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln import '" rd "' csv '" td "/ch.csv'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln list '" rd "' | grep -q 'Linear'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln delete '" rd "' 2\n"
+                          "ALIENKEY_NEW_PASS='RotatedCliProd#2026!' ./build/alien-run --lib-dir lib tools/alienkey.aln rotate-pass '" rd "'\n"
+                          "if ./build/alien-run --lib-dir lib tools/alienkey.aln list '" rd "' >/dev/null 2>&1; then exit 94; fi\n"
+                          "ALIENKEY_PASS='RotatedCliProd#2026!' ./build/alien-run --lib-dir lib tools/alienkey.aln list '" rd "' | grep -q 'GitHubEd'\n"
+                          "cmp -s '" rd "/slot0.aosvlt1' '" rd "/slot1.aosvlt1'\n"))
+                        (rr (sh/exec-cmd (list "sh" "-c" sh-script) "")))
+                   (chk t1 (fx= (at rr 0) 0)
+                        (cat "Track M2+R2+R3 Headless CLI (`tools/alienkey.aln`: 0700/0600 atomic A/B, edit/delete/import/rotate-pass + stale-slot scrub, stderr RK1, auth audit) OK"
+                             (if (fx= (at rr 0) 0) "" (cat " ERR=" (at rr 2))))))))))
+    t2))
+
+;; Hardening regressions for tools/alienkey.aln: symlinked ancestors, .., dangling leaf, control bytes,
+;; deleted cwd, deep cwd ENAMETOOLONG (>=4094 B), dir target, missing --cat, non-hanging FIFO, and 0600 mode.
+(def- run-alienkey-hardening-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "vlt_cli_hard_"
+    (lambda ((td str)) -> (pair i64 i64)
+      (let* ((sh-script (cat "set -eu\n"
+               "ROOT=$(pwd)\n"
+               "AK=\"$ROOT/build/alien-run --lib-dir $ROOT/lib $ROOT/tools/alienkey.aln\"\n"
+               "export ALIENKEY_PASS='CliMaster#2026!'\n"
+               "mkdir -p '" td "/target' '" td "/real' '" td "/outdir' '" td "/bk_target' '" td "/fifo_store' '" td "/deep_target'\n"
+               "ln -s '" td "/target' '" td "/symdir'\n"
+               "ln -s '" td "/bk_target' '" td "/bk_sym'\n"
+               "ln -s '" td "/bk_target/ghost' '" td "/real/dangling.bk'\n"
+               "mkfifo '" td "/myfifo'\n"
+               "mkfifo '" td "/fifo_store/anchor.txt'\n"
+               "if $AK init '" td "/symdir/vault' --test-kdf >/dev/null 2>&1; then exit 81; fi\n"
+               "test ! -e '" td "/target/vault'\n"
+               "if $AK init '" td "/real/../symdir/vault2' --test-kdf >/dev/null 2>&1; then exit 91; fi\n"
+               "test ! -e '" td "/target/vault2'\n"
+               "BADNL=$(printf '%s/bad\\nname' '" td "/real')\n"
+               "if $AK init \"$BADNL\" --test-kdf >/dev/null 2>&1; then exit 92; fi\n"
+               "$AK init '" td "/real/vault' --test-kdf >/dev/null\n"
+               "if ALIENKEY_SECRET='S' $AK add '" td "/real/vault' D u https://d.example --cat >/dev/null 2>&1; then exit 82; fi\n"
+               "ALIENKEY_SECRET='S' $AK add '" td "/real/vault' D u https://d.example --cat site >/dev/null\n"
+               "if $AK backup '" td "/real/vault' '" td "/outdir' >/dev/null 2>&1; then exit 83; fi\n"
+               "test -z \"$(ls -A '" td "/outdir')\"\n"
+               "if $AK backup '" td "/real/vault' '" td "/bk_sym/out.bk' >/dev/null 2>&1; then exit 84; fi\n"
+               "test -z \"$(ls -A '" td "/bk_target')\"\n"
+               "if $AK backup '" td "/real/vault' '" td "/real/dangling.bk' >/dev/null 2>&1; then exit 93; fi\n"
+               "test ! -e '" td "/bk_target/ghost'\n"
+               ;; FIFO checks must refuse with rc 1 + 'not a regular file' (timeout rc 124 MUST FAIL!):
+               "set +e\n"
+               "E1=$(timeout 3 env ALIENKEY_PASS='CliMaster#2026!' ALIENKEY_RK1='dummy' $AK restore '" td "/myfifo' '" td "/real/r2' --test-kdf 2>&1); RC1=$?\n"
+               "E2=$(timeout 3 env ALIENKEY_PASS='CliMaster#2026!' $AK import '" td "/real/vault' csv '" td "/myfifo' 2>&1); RC2=$?\n"
+               "E3=$(timeout 3 env ALIENKEY_PASS='CliMaster#2026!' $AK list '" td "/fifo_store' 2>&1); RC3=$?\n"
+               "set -e\n"
+               "test \"$RC1\" -eq 1 && printf '%s' \"$E1\" | grep -q 'not a regular file'\n"
+               "test \"$RC2\" -eq 1 && printf '%s' \"$E2\" | grep -q 'not a regular file'\n"
+               "test \"$RC3\" -eq 1 && printf '%s' \"$E3\" | grep -q 'not a regular file'\n"
+               ;; Deleted cwd (getcwd fails -> fail closed with ERR_PERM):
+               "mkdir -p '" td "/vanish'\n"
+               "set +e\n"
+               "E4=$(cd '" td "/vanish' && rmdir '" td "/vanish' && $AK init relv --test-kdf 2>&1); RC4=$?\n"
+               "set -e\n"
+               "test \"$RC4\" -eq 1 && printf '%s' \"$E4\" | grep -q 'ERR_PERM'\n"
+               ;; Deep cwd (>=4094 B -> ENAMETOOLONG on lstat must fail closed, never traverse symlink):
+               "mkdir -p '" td "/deep'\n"
+               "(cd '" td "/deep'\n"
+               " SEG=$(printf '%0200d' 0 | tr '0' 'd')\n"
+               " while [ ${#PWD} -lt 3880 ]; do mkdir \"$SEG\" && cd \"$SEG\"; done\n"
+               " REM=$((4094 - ${#PWD} - 1))\n"
+               " if [ \"$REM\" -gt 0 ]; then LAST=$(printf \"%0${REM}d\" 0 | tr '0' 'e'); mkdir \"$LAST\" && cd \"$LAST\"; fi\n"
+               " ln -s '" td "/deep_target' l\n"
+               " set +e\n"
+               " E5=$($AK init l/vault --test-kdf 2>&1); RC5=$?\n"
+               " E6=$($AK backup '" td "/real/vault' l/out.bk 2>&1); RC6=$?\n"
+               " set -e\n"
+               " test \"$RC5\" -eq 1 && printf '%s' \"$E5\" | grep -q 'ERR_PERM'\n"
+               " test \"$RC6\" -eq 1 && printf '%s' \"$E6\" | grep -q 'ERR_PERM'\n"
+               ")\n"
+               "test -z \"$(ls -A '" td "/deep_target')\"\n"
+               "ln -s '" td "/real/vault' '" td "/vlink'\n"
+               "if $AK audit '" td "/vlink' >/dev/null 2>&1; then exit 87; fi\n"
+               "$AK backup '" td "/real/vault' '" td "/real/good.bk' >/dev/null 2>&1\n"
+               "test \"$(stat -c '%a' '" td "/real/good.bk')\" = '600'\n"))
+             (rr (sh/exec-cmd (list "sh" "-c" sh-script) "")))
+        (chk t0 (fx= (at rr 0) 0)
+             (cat "alienkey CLI hardening (symlinked ancestors, .., dangling, ctrl, getcwd, ENAMETOOLONG, dir, --cat, FIFO, 0600)"
+                  (if (fx= (at rr 0) 0) "" (cat " rc=" (str (at rr 0)) " err=" (at rr 2)))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((t0 (cons 0 0))
+         (t1 (run-whole-bridge-tests t0))
+         (t2 (run-browser-v17-tests t1))
+         (t3 (run-ks-bridge-tests t2))
+         (t4 (run-wl-bridge-tests t3))
+         (t5 (run-net-live-tests t4))
+         (t6 (run-kvm-tpm-bridge-tests t5))
+         (t7 (run-browser-v18-tests t6))
+         (t7b (run-browser-v18-live-adapter-tests t7))
+         (t8 (run-tls13-and-secretslot-tests t7b))
+         (t9 (run-ssh-and-cli-tests t8))
+         (t10 (run-alienkey-hardening-tests t9))
+         (pass (car t10))
+         (fail (cdr t10)))
+    (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
+                "run_os_vault_integrations_test: " (str pass) " passed, " (str fail) " failed"))
+    (if (fx= fail 0) 0 1)))

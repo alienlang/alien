@@ -1,0 +1,556 @@
+;;; tests/stdlib/checked/snappy_checked_test.aln -- Snappy Raw Block + Snappy Framing Format v1.1
+;;; Anti-CVE Checked Validator, Exact Masked CRC-32C Castagnoli (`0x82F63B78`),
+;;; Canonical Uncompressed Framing Encoder, Bidirectional lib/compress/snappy.aln Interop,
+;;; Zero-Alloc Reuse & Multi-Target Test Suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import compress.snappy :as sn_ref)
+(import snappy_checked :as sn)
+
+;; Copy binary string `s` into `!u8-vec` starting at index `i`.
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+(def- u8-from-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Build a `u8-vec` from a list of byte values.
+(def- u8-list-loop ((out !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (fx+ i 1) (cdr xs))))
+
+(def- u8-of ((xs (list i64))) -> u8-vec
+  (u8-list-loop (u8-vec-make (length xs) 0) 0 xs))
+
+;; True iff all bytes in `buf[i..end)` equal `val`.
+(def- all-u8-eq? ((buf &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref buf i) val)) nil)
+    (t (all-u8-eq? buf (fx+ i 1) end val))))
+
+;; True iff all slots `i..end` of `v` equal `val`.
+(def- all-i64-eq? ((v &i64-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) end val))))
+
+;; Copy `src[so..so+n)` into `dst[dp..dp+n)`.
+(def- copy-u8 ((dst !u8-vec) (dp i64) (src &u8-vec) (so i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-u8 (u8-vec-set dst (fx+ dp i) (u8-vec-ref src (fx+ so i))) dp src so (fx+ i 1) n)))
+
+;; Write little-endian u24 at `dst[p..p+3)`.
+(def- put-le24 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set (u8-vec-set dst p (fxand v 255)) (fx+ p 1) (fxand (fxshr v 8) 255))
+    (fx+ p 2) (fxand (fxshr v 16) 255)))
+
+;; Write little-endian u32 at `dst[p..p+4)`.
+(def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (put-le24 dst p v)
+    (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+;; Concatenate two `u8-vec`s.
+(def- concat-u8 ((a u8-vec) (b u8-vec)) -> u8-vec
+  (let* ((na (u8-vec-len a))
+         (nb (u8-vec-len b))
+         ((out !u8-vec) (u8-vec-make (fx+ na nb) 0))
+         ((o1 !u8-vec) (copy-u8 out 0 a 0 0 na)))
+    (copy-u8 o1 na b 0 0 nb)))
+
+;; Build the canonical 10-byte Snappy Stream Identifier chunk.
+(def- stream-id-bytes () -> u8-vec
+  (u8-of (list 255 6 0 0 115 78 97 80 112 89)))
+
+;; Build a framing chunk `(ctype, payload)`.
+(def- make-chunk ((ctype i64) (payload u8-vec)) -> u8-vec
+  (let* ((n (u8-vec-len payload))
+         ((b0 !u8-vec) (u8-vec-make (fx+ 4 n) 0))
+         ((b1 !u8-vec) (put-le24 (u8-vec-set b0 0 ctype) 1 n)))
+    (copy-u8 b1 4 payload 0 0 n)))
+
+;; Build a `0x00` Compressed Data chunk wrapping raw Snappy block `raw-blk` with masked CRC `mcrc`.
+(def- make-comp-chunk ((mcrc i64) (raw-blk u8-vec)) -> u8-vec
+  (let* ((n (u8-vec-len raw-blk))
+         ((p0 !u8-vec) (u8-vec-make (fx+ 4 n) 0))
+         ((p1 !u8-vec) (put-le32 p0 0 mcrc))
+         (body (copy-u8 p1 4 raw-blk 0 0 n)))
+    (make-chunk 0 body)))
+
+;; Fill `n` 5-byte copy-4 tags (`0x03 0x01 0x00 0x00 0x00`, each copying 1 byte at offset 1).
+(def- fill-copy4-loop ((b !u8-vec) (p i64) (rem i64)) -> !u8-vec
+  (if (fx<= rem 0)
+    b
+    (let* (((b0 !u8-vec) (u8-vec-set b p 3))
+           ((b1 !u8-vec) (u8-vec-set b0 (fx+ p 1) 1)))
+      (fill-copy4-loop b1 (fx+ p 5) (fx- rem 1)))))
+
+;; Build a valid raw Snappy block of size `5 + 5 * n-copies` bytes (> 76,490 B for `n-copies = 20000`)
+;; decoding to `1 + n-copies` `'A'` bytes (<= 65,536 B).
+(def- build-large-comp-raw ((n-copies i64)) -> u8-vec
+  (let* ((uncomp (fx+ 1 n-copies))
+         (b0 (fxor (fxand uncomp 127) 128))
+         (b1 (fxor (fxand (fxshr uncomp 7) 127) 128))
+         (b2 (fxshr uncomp 14))
+         ((out !u8-vec) (u8-vec-make (fx+ 5 (fx* n-copies 5)) 0))
+         ((o1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set out 0 b0) 1 b1) 2 b2))
+         ;; 1-byte literal tag `0x00` + `'A'` (65) at [3..5).
+         ((o2 !u8-vec) (u8-vec-set (u8-vec-set o1 3 0) 4 65)))
+    (fill-copy4-loop o2 5 n-copies)))
+
+;; Build a deterministic byte payload of length `n`.
+(def- make-payload-loop ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let ((b (fxand (fx+ (fx* i 37) (fxshr i 4)) 255)))
+      (make-payload-loop (strbuf-push-byte! sb b) (fx+ i 1) n))))
+
+(def- make-payload ((n i64)) -> str
+  (strbuf-to-str (make-payload-loop (strbuf-new n) 0 n)))
+
+;; Build a highly repetitive payload of length `n` (exercises Snappy copy tags heavily).
+(def- make-rep-loop ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let ((b (fx+ 65 (fxand (fx+ i (fxshr i 6)) 7))))
+      (make-rep-loop (strbuf-push-byte! sb b) (fx+ i 1) n))))
+
+(def- make-rep-payload ((n i64)) -> str
+  (strbuf-to-str (make-rep-loop (strbuf-new n) 0 n)))
+
+;; Helper: validate raw block over full buffer returning `rc`.
+(def- val-raw ((buf &u8-vec) (cap i64)) -> i64
+  (sn/snappy-meta-rc (sn/snappy-validate-raw-into buf 0 (u8-vec-len buf) cap (sn/snappy-meta-new))))
+
+;; Helper: validate framed stream over full buffer returning `rc`.
+(def- val-frame ((buf &u8-vec) (flags i64)) -> i64
+  (sn/snappy-validate buf 0 (u8-vec-len buf) flags 1048576 1000))
+
+;; 1. Test flags, magic, bad args (-1), short meta clearing (0..9), 12-slot meta, MAX_FIXNUM caps.
+(def- check-short-metas-frame ((ok u8-vec) (k i64)) -> bool
+  (if (fx>= k 10)
+    t
+    (let (((sm !i64-vec) (sn/snappy-validate-frame-into ok 0 (u8-vec-len ok) 0 1048576 1000
+                                                        (i64-vec-make k 777))))
+      (and (fx= (i64-vec-len sm) k)
+           (all-i64-eq? sm 0 k -1)
+           (fx= (sn/snappy-meta-rc sm) -1)
+           (check-short-metas-frame ok (fx+ k 1))))))
+
+(def- check-short-metas-raw ((ok u8-vec) (k i64)) -> bool
+  (if (fx>= k 10)
+    t
+    (let (((sm !i64-vec) (sn/snappy-validate-raw-into ok 0 (u8-vec-len ok) 1048576
+                                                      (i64-vec-make k 888))))
+      (and (fx= (i64-vec-len sm) k)
+           (all-i64-eq? sm 0 k -1)
+           (fx= (sn/snappy-meta-rc sm) -1)
+           (check-short-metas-raw ok (fx+ k 1))))))
+
+(def- test-args-and-meta () -> bool
+  (let* ((sid (stream-id-bytes))
+         (raw-empty (u8-of (list 0)))
+         (max-fx 1152921504606846975)
+         ((fresh !i64-vec) (sn/snappy-meta-new))
+         ((dirty12 !i64-vec) (sn/snappy-validate-frame-into sid -1 10 0 1048576 1000
+                                                            (i64-vec-make 12 777)))
+         ((raw-max !i64-vec) (sn/snappy-validate-raw-into raw-empty 0 1 max-fx (sn/snappy-meta-new)))
+         ((frm-max !i64-vec) (sn/snappy-validate-frame-into sid 0 10 0 max-fx 1000000
+                                                            (sn/snappy-meta-new))))
+    (and (fx= (i64-vec-len fresh) 10)
+         (all-i64-eq? fresh 0 10 -1)
+         (sn/snappy-flags-valid? 0)
+         (sn/snappy-flags-valid? 15)
+         (not (sn/snappy-flags-valid? -1))
+         (not (sn/snappy-flags-valid? 16))
+         (not (sn/snappy-flags-valid? 99))
+         (sn/snappy-has-frame-magic? sid 0 10)
+         (not (sn/snappy-has-frame-magic? sid 0 9))
+         (not (sn/snappy-has-frame-magic? sid -1 10))
+         (not (sn/snappy-has-frame-magic? sid 0 11))
+         (check-short-metas-frame sid 0)
+         (check-short-metas-raw raw-empty 0)
+         ;; Dirty 12-slot meta: slots 0..9 cleared to -1, slots 10..11 untouched (777).
+         (fx= (i64-vec-ref dirty12 0) -1)
+         (all-i64-eq? dirty12 1 10 -1)
+         (fx= (i64-vec-ref dirty12 10) 777)
+         (fx= (i64-vec-ref dirty12 11) 777)
+         ;; Bad bounds, flags, caps -> -1.
+         (fx= (sn/snappy-validate sid -1 10 0 1000 10) -1)
+         (fx= (sn/snappy-validate sid 5 4 0 1000 10) -1)
+         (fx= (sn/snappy-validate sid 0 11 0 1000 10) -1)
+         (fx= (sn/snappy-validate sid 0 10 -1 1000 10) -1)
+         (fx= (sn/snappy-validate sid 0 10 16 1000 10) -1)
+         (fx= (sn/snappy-validate sid 0 10 0 -1 10) -1)
+         (fx= (sn/snappy-validate sid 0 10 0 1000 0) -1)
+         (fx= (sn/snappy-validate sid 0 10 0 1000 1000001) -1)
+         (fx= (val-raw raw-empty -1) -1)
+         ;; MAX_FIXNUM caps succeed with zero overflow traps!
+         (fx= (i64-vec-ref raw-max 0) 1)
+         (fx= (i64-vec-ref frm-max 0) 10)
+         (sn/snappy-valid? sid 0 10 0 max-fx 1000000))))
+
+;; 2. Test exact CRC-32C Castagnoli (`0x82F63B78`) and Snappy masking formula.
+(def- test-crc32c () -> bool
+  (let ((v123 (u8-from-str "123456789"))
+        (empty (u8-vec-make 0 0)))
+    (and (fx= (sn/snappy-crc32c empty 0 0) 0)
+         (fx= (sn/snappy-crc32c v123 0 9) 3808858755)
+         (fx= (sn/snappy-crc32c v123 -1 9) -1)
+         (fx= (sn/snappy-crc32c v123 0 10) -1)
+         (fx= (sn/snappy-crc32c v123 5 -1) -1)
+         (fx= (sn/snappy-mask-crc32c 0) 2726488792)
+         (fx= (sn/snappy-mask-crc32c 3808858755) 3347755237))))
+
+;; 3. Test raw Snappy block validation: varint (-4), literals (-5), copies 1/2/4B (-6), length mismatch (-7).
+(def- test-raw-block-guards () -> bool
+  (let* (;; Empty 0-byte buffer -> truncated varint (-4).
+         (no-varint (u8-vec-make 0 0))
+         ;; Truncated multi-byte varint (MSB set at EOF) -> -4.
+         (trunc-varint (u8-of (list 128)))
+         ;; 5-byte varint with 5th byte == 16 (exceeds u32) -> -4.
+         (ovf-varint (u8-of (list 128 128 128 128 16)))
+         ;; 6-byte varint (5th byte >= 128) -> -4.
+         (long-varint (u8-of (list 128 128 128 128 128 1)))
+         ;; Valid 1-byte literal: uncomp=1, tag=0x00 (lit len 1), 'A'.
+         (lit1 (u8-of (list 1 0 65)))
+         ;; Valid 1-byte extended literal (tag = 60<<2 = 240, ext=0 -> len=1).
+         (lit-ext1 (u8-of (list 1 240 0 65)))
+         ;; Valid 2-byte extended literal (tag = 61<<2 = 244, ext=0x0000 -> len=1).
+         (lit-ext2 (u8-of (list 1 244 0 0 65)))
+         ;; Valid 3-byte extended literal (tag = 62<<2 = 248, ext=0x000000 -> len=1).
+         (lit-ext3 (u8-of (list 1 248 0 0 0 65)))
+         ;; Valid 4-byte extended literal (tag = 63<<2 = 252, ext=0x00000000 -> len=1).
+         (lit-ext4 (u8-of (list 1 252 0 0 0 0 65)))
+         ;; Truncated extended literal header -> -5.
+         (lit-trunc-hdr (u8-of (list 1 244 0)))
+         ;; Truncated literal payload -> -5.
+         (lit-trunc-pay (u8-of (list 4 12 65 66)))
+         ;; Literal exceeds declared uncomp -> -5.
+         (lit-over-uncomp (u8-of (list 2 12 65 66 67 68)))
+         ;; Valid copy-1 (kind=1): lit 1 'A', copy-1 len=4 off=1 -> total 5 B.
+         (copy1-ok (u8-of (list 5 0 65 1 1)))
+         ;; Copy-1 truncated offset -> -6.
+         (copy1-trunc (u8-of (list 5 0 65 1)))
+         ;; Copy-1 offset == 0 -> -6.
+         (copy1-off0 (u8-of (list 5 0 65 1 0)))
+         ;; Copy-1 OOB back-ref (offset=2 > decoded=1) -> -6.
+         (copy1-oob (u8-of (list 5 0 65 1 2)))
+         ;; Copy-1 exceeds declared uncomp (dec=1 + len=4 > 4) -> -6.
+         (copy1-over (u8-of (list 4 0 65 1 1)))
+         ;; Valid copy-2 (kind=2): lit 2 'AB', copy-2 len=3 (tag=(2<<2)|2=10), off=2 -> total 5 B.
+         (copy2-ok (u8-of (list 5 4 65 66 10 2 0)))
+         ;; Copy-2 truncated -> -6, offset==0 -> -6, OOB (off=3 > dec=2) -> -6.
+         (copy2-trunc (u8-of (list 5 4 65 66 10 2)))
+         (copy2-off0 (u8-of (list 5 4 65 66 10 0 0)))
+         (copy2-oob (u8-of (list 5 4 65 66 10 3 0)))
+         ;; Valid copy-4 (kind=3): lit 2 'AB', copy-4 len=3 (tag=(2<<2)|3=11), off=2 -> total 5 B.
+         (copy4-ok (u8-of (list 5 4 65 66 11 2 0 0 0)))
+         ;; Copy-4 truncated -> -6, offset==0 -> -6, OOB (off=3 > dec=2) -> -6.
+         (copy4-trunc (u8-of (list 5 4 65 66 11 2 0 0)))
+         (copy4-off0 (u8-of (list 5 4 65 66 11 0 0 0 0)))
+         (copy4-oob (u8-of (list 5 4 65 66 11 3 0 0 0)))
+         ;; Short decoded output (declared 5, only 1 byte decoded) -> -7.
+         (short-out (u8-of (list 5 0 65)))
+         ;; Trailing byte after declared output (declared 0, extra byte 0) -> -7.
+         (trail-raw (u8-of (list 0 0))))
+    (and (fx= (val-raw no-varint 1000) -4)
+         (fx= (val-raw trunc-varint 1000) -4)
+         (fx= (val-raw ovf-varint 1000) -4)
+         (fx= (val-raw long-varint 1000) -4)
+         ;; Bomb cap in raw mode: declared uncomp 1 > max-uncomp-bytes 0 -> -4.
+         (fx= (val-raw lit1 0) -4)
+         (fx= (val-raw lit1 1) 3)
+         (fx= (val-raw lit-ext1 1) 4)
+         (fx= (val-raw lit-ext2 1) 5)
+         (fx= (val-raw lit-ext3 1) 6)
+         (fx= (val-raw lit-ext4 1) 7)
+         (fx= (val-raw lit-trunc-hdr 10) -5)
+         (fx= (val-raw lit-trunc-pay 10) -5)
+         (fx= (val-raw lit-over-uncomp 10) -5)
+         (fx= (val-raw copy1-ok 10) 5)
+         (fx= (val-raw copy1-trunc 10) -6)
+         (fx= (val-raw copy1-off0 10) -6)
+         (fx= (val-raw copy1-oob 10) -6)
+         (fx= (val-raw copy1-over 10) -6)
+         (fx= (val-raw copy2-ok 10) 7)
+         (fx= (val-raw copy2-trunc 10) -6)
+         (fx= (val-raw copy2-off0 10) -6)
+         (fx= (val-raw copy2-oob 10) -6)
+         (fx= (val-raw copy4-ok 10) 9)
+         (fx= (val-raw copy4-trunc 10) -6)
+         (fx= (val-raw copy4-off0 10) -6)
+         (fx= (val-raw copy4-oob 10) -6)
+         (fx= (val-raw short-out 10) -7)
+         (fx= (val-raw trail-raw 10) -7))))
+
+;; 4. Test Snappy Framing Format errors (-2, -3, -4, -7, -8, -9, -10, -11) and flags.
+(def- test-framing-guards () -> bool
+  (let* ((sid (stream-id-bytes))
+         (bad-magic (u8-of (list 255 6 0 0 115 78 97 80 112 88)))
+         ;; Truncated chunk header (< 4 B after stream id) -> -3.
+         (trunc-hdr (concat-u8 sid (u8-of (list 1 2))))
+         ;; Truncated chunk body -> -3.
+         (trunc-body (concat-u8 sid (u8-of (list 1 10 0 0 1 2))))
+         ;; Reserved unskippable chunk types 0x02 and 0x7F -> -3.
+         (res-02 (concat-u8 sid (make-chunk 2 (u8-of (list 0)))))
+         (res-7f (concat-u8 sid (make-chunk 127 (u8-of (list 0)))))
+         ;; Repeated stream id (concatenated stream): rejected by default (-3), ok with flag 1!
+         (concat-sid (concat-u8 sid sid))
+         ;; Bad mid-stream 0xFF (wrong payload) -> -3 even with flag 1.
+         (bad-mid-sid (concat-u8 sid bad-magic))
+         ;; Skippable (0x80) and Padding (0xFE): ok by default, -9 with FLAG-FORBID-SKIPPABLE (4).
+         (skip-80 (concat-u8 sid (make-chunk 128 (u8-of (list 1 2 3)))))
+         (pad-fe (concat-u8 sid (make-chunk 254 (u8-of (list 0 0)))))
+         ;; Uncompressed chunk missing 4-byte CRC (chunk_len = 3 < 4) -> -7.
+         (uncomp-short (concat-u8 sid (make-chunk 1 (u8-of (list 1 2 3)))))
+         ;; Uncompressed chunk payload > 65536 (chunk_len = 65537 + 4 = 65541) -> -7.
+         (uncomp-big (concat-u8 sid (make-chunk 1 (u8-vec-make 65541 0))))
+         ;; Uncompressed chunk with bad CRC: ok without flag 2, -8 with FLAG-VERIFY-UNCOMP-CRC (2).
+         (uncomp-bad-crc (concat-u8 sid (make-chunk 1 (u8-of (list 1 2 3 4 65)))))
+         ;; Compressed chunk missing 4-byte CRC (chunk_len = 3) -> -7.
+         (comp-lt4 (concat-u8 sid (make-chunk 0 (u8-of (list 1 2 3)))))
+         ;; Compressed chunk with chunk_len == 4 (empty raw block) -> -11.
+         (comp-eq4 (concat-u8 sid (make-chunk 0 (u8-of (list 1 2 3 4)))))
+         ;; Compressed chunk with raw block > 76,490 B (100,005 B raw -> 20,001 B uncomp <= 65,536 B):
+         ;; Snappy Framing v1.1 accepts valid compressed chunks up to 24-bit wire max (16,777,211 B).
+         (big-raw (build-large-comp-raw 20000))
+         (big-uncomp (u8-vec-make 20001 65))
+         (big-mcrc (sn/snappy-mask-crc32c (sn/snappy-crc32c big-uncomp 0 20001)))
+         (comp-gt-76490 (concat-u8 sid (make-comp-chunk big-mcrc big-raw)))
+         ((mr-big !i64-vec) (sn/snappy-validate-raw-into big-raw 0 (u8-vec-len big-raw)
+                                                         65536 (sn/snappy-meta-new)))
+         ((mf-big !i64-vec) (sn/snappy-validate-frame-into comp-gt-76490 0 (u8-vec-len comp-gt-76490)
+                                                           14 65536 10 (sn/snappy-meta-new)))
+         ;; Compressed chunk declaring > 65536 uncompressed bytes (65537 = 0x81 0x80 0x04) -> -4.
+         (comp-gt-64k (concat-u8 sid (make-comp-chunk 0 (u8-of (list 129 128 4 0 65)))))
+         ;; Valid 1-byte uncompressed chunk for bomb-cap tests.
+         (ok1 (sn/snappy-encode-frame-into (u8-from-str "Z") 0 1 (u8-vec-make 19 0) 0)))
+    (and (fx= (val-frame (u8-vec-make 9 0) 0) -2)
+         (fx= (val-frame bad-magic 0) -2)
+         (fx= (val-frame trunc-hdr 0) -3)
+         (fx= (val-frame trunc-body 0) -3)
+         (fx= (val-frame res-02 0) -3)
+         (fx= (val-frame res-7f 0) -3)
+         (fx= (val-frame concat-sid 0) -3)
+         (fx= (val-frame concat-sid 1) 20)
+         (fx= (val-frame bad-mid-sid 1) -3)
+         (fx= (val-frame skip-80 0) (u8-vec-len skip-80))
+         (fx= (val-frame skip-80 4) -9)
+         (fx= (val-frame pad-fe 0) (u8-vec-len pad-fe))
+         (fx= (val-frame pad-fe 4) -9)
+         ;; Empty framed stream: ok by default, -10 with FLAG-FORBID-EMPTY-STREAM (8).
+         (fx= (val-frame sid 0) 10)
+         (fx= (val-frame sid 8) -10)
+         (fx= (val-frame skip-80 8) -10)
+         (fx= (val-frame uncomp-short 0) -7)
+         (fx= (val-frame uncomp-big 0) -7)
+         (fx= (val-frame uncomp-bad-crc 0) (u8-vec-len uncomp-bad-crc))
+         (fx= (val-frame uncomp-bad-crc 2) -8)
+         (fx= (val-frame comp-lt4 0) -7)
+         (fx= (val-frame comp-eq4 0) -11)
+         (fx= (i64-vec-ref mr-big 0) 100005)
+         (fx= (i64-vec-ref mr-big 2) 20001)
+         (fx= (i64-vec-ref mr-big 9) 20001)
+         (fx= (i64-vec-ref mf-big 0) (u8-vec-len comp-gt-76490))
+         (fx= (i64-vec-ref mf-big 2) 20001)
+         (fx= (i64-vec-ref mf-big 5) 1)
+         (fx= (i64-vec-ref mf-big 9) 20001)
+         (fx= (val-frame comp-gt-64k 0) -4)
+         ;; Bomb caps in framed mode: max-uncomp = 0 on 1 B chunk -> -7; max-chunks = 1 on 2-chunk stream -> -7.
+         (fx= (sn/snappy-validate ok1 0 19 6 0 10) -7)
+         (fx= (sn/snappy-validate ok1 0 19 6 10 1) -7)
+         (fx= (sn/snappy-validate ok1 0 19 6 1 2) 19))))
+
+;; Independent Snappy Framing v1.1 reader verifying emitted Stream Identifier, `0x01` chunk
+;; headers, masked CRC-32C, and byte-for-byte payload equality against `src[0..slen)`.
+(def- read-le24 ((b &u8-vec) (p i64)) -> i64
+  (fx+ (fx+ (u8-vec-ref b p) (fx* (u8-vec-ref b (fx+ p 1)) 256))
+       (fx* (u8-vec-ref b (fx+ p 2)) 65536)))
+
+(def- read-le32 ((b &u8-vec) (p i64)) -> i64
+  (fx+ (read-le24 b p) (fx* (u8-vec-ref b (fx+ p 3)) 16777216)))
+
+(def- u8-slice-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a (fx+ ao i)) (u8-vec-ref b (fx+ bo i)))) nil)
+    (t (u8-slice-eq? a ao b bo (fx+ i 1) n))))
+
+(def- verify-framed-chunks-loop ((buf &u8-vec) (cur i64) (end i64)
+                                 (src &u8-vec) (soff i64) (slen i64)) -> bool
+  (cond
+    ((fx= cur end) (fx= soff slen))
+    ((fx> (fx+ cur 8) end) nil)
+    (t
+     (let* ((ctype (u8-vec-ref buf cur))
+            (clen (read-le24 buf (fx+ cur 1)))
+            (plen (fx- clen 4))
+            (want-crc (sn/snappy-mask-crc32c (sn/snappy-crc32c src soff plen))))
+       (and (fx= ctype 1)
+            (fx>= plen 1)
+            (fx<= plen 65536)
+            (fx<= (fx+ (fx+ cur 4) clen) end)
+            (fx<= (fx+ soff plen) slen)
+            (fx= (read-le32 buf (fx+ cur 4)) want-crc)
+            (u8-slice-eq? buf (fx+ cur 8) src soff 0 plen)
+            (verify-framed-chunks-loop buf (fx+ (fx+ cur 4) clen) end
+                                       src (fx+ soff plen) slen))))))
+
+(def- verify-framed-encoded ((buf &u8-vec) (wp i64) (sz i64) (src &u8-vec) (slen i64)) -> bool
+  (let ((sid (stream-id-bytes)))
+    (and (fx>= sz 10)
+         (u8-slice-eq? buf wp sid 0 0 10)
+         (verify-framed-chunks-loop buf (fx+ wp 10) (fx+ wp sz) src 0 slen))))
+
+;; 5. Test canonical uncompressed Snappy Framing encoder with 0xAA canaries and non-zero wp.
+(def- check-encode-case ((slen i64) (wp i64)) -> bool
+  (let* ((raw-str (make-payload slen))
+         (src (u8-from-str raw-str))
+         (sz (sn/snappy-encode-frame-size slen))
+         (total (fx+ (fx+ wp sz) 11))
+         ((dst-ok !u8-vec) (sn/snappy-encode-frame-into src 0 slen (u8-vec-make total 170) wp))
+         ;; Undersized dst by 1 byte -> -12, dst completely untouched (all 0xAA)!
+         (short-len (fx+ wp (fx- sz 1)))
+         ((dst-short !u8-vec) (sn/snappy-encode-frame-into src 0 slen (u8-vec-make short-len 170) wp))
+         ;; Bad src-off (-1) -> -1, dst completely untouched (all 0xAA)!
+         ((dst-bad !u8-vec) (sn/snappy-encode-frame-into src -1 slen (u8-vec-make total 170) wp))
+         ;; Validate encoded slice with flags = 6 (VERIFY-UNCOMP-CRC | FORBID-SKIPPABLE).
+         ((m !i64-vec) (sn/snappy-validate-frame-into dst-ok wp (fx+ wp sz) 6 1048576 100
+                                                      (sn/snappy-meta-new)))
+         (want-dchunks (if (fx= slen 0) 0 (fx+ (/ (fx- slen 1) 65536) 1))))
+    (and (fx= (sn/snappy-encode-frame-check slen total wp) sz)
+         (fx= (sn/snappy-encode-frame-check slen short-len wp) -12)
+         (all-u8-eq? dst-short 0 short-len 170)
+         (all-u8-eq? dst-bad 0 total 170)
+         (all-u8-eq? dst-ok 0 wp 170)
+         (all-u8-eq? dst-ok (fx+ wp sz) total 170)
+         (verify-framed-encoded dst-ok wp sz src slen)
+         (fx= (i64-vec-ref m 0) (fx+ wp sz))
+         (fx= (i64-vec-ref m 1) 1)
+         (fx= (i64-vec-ref m 2) slen)
+         (fx= (i64-vec-ref m 3) (fx+ 1 want-dchunks))
+         (fx= (i64-vec-ref m 4) want-dchunks)
+         (fx= (i64-vec-ref m 5) 0)
+         (fx= (i64-vec-ref m 6) want-dchunks)
+         (fx= (i64-vec-ref m 7) 0)
+         (fx= (i64-vec-ref m 8) 1))))
+
+(def- test-encoder () -> bool
+  (and (fx= (sn/snappy-encode-frame-size -1) -1)
+       (fx= (sn/snappy-encode-frame-size 67108865) -1)
+       (fx= (sn/snappy-encode-frame-check -1 100 0) -1)
+       (fx= (sn/snappy-encode-frame-check 0 -1 0) -1)
+       (fx= (sn/snappy-encode-frame-check 0 10 -1) -1)
+       (fx= (sn/snappy-encode-frame-check 0 10 11) -1)
+       (check-encode-case 0 7)
+       (check-encode-case 1 13)
+       (check-encode-case 100 5)
+       (check-encode-case 65536 9)
+       (check-encode-case 70000 11)))
+
+;; 6. Bidirectional interop with `lib/compress/snappy.aln`: compress real payloads, validate raw blocks
+;; through `snappy-validate-raw-into`, wrap <= 64 KiB compressed chunks in `0x00` framed chunks
+;; with exact masked CRC-32C and validate through `snappy-validate-frame-into`, and decompress
+;; back through `lib/compress/snappy.aln` verifying byte-for-byte identity.
+(def- check-raw-interop ((raw str)) -> bool
+  (let ((comp-res (sn_ref/compress raw)))
+    (if (not (res/ok-p comp-res))
+      nil
+      (let* ((comp-str (res/result-unwrap-or comp-res ""))
+             (comp-u8 (u8-from-str comp-str))
+             (n (len raw))
+             ((mr !i64-vec) (sn/snappy-validate-raw-into comp-u8 0 (u8-vec-len comp-u8)
+                                                         1048576 (sn/snappy-meta-new)))
+             (dec-res (sn_ref/decompress comp-str)))
+        (and (fx= (i64-vec-ref mr 0) (u8-vec-len comp-u8))
+             (fx= (i64-vec-ref mr 1) 0)
+             (fx= (i64-vec-ref mr 2) n)
+             (res/ok-p dec-res)
+             (equal (res/result-unwrap-or dec-res "") raw)
+             ;; When payload <= 65536 B, also wrap compressed block in 0x00 framed chunk + validate!
+             (if (fx<= n 65536)
+               (let* ((raw-u8 (u8-from-str raw))
+                      (mcrc (sn/snappy-mask-crc32c (sn/snappy-crc32c raw-u8 0 n)))
+                      (framed (concat-u8 (stream-id-bytes) (make-comp-chunk mcrc comp-u8)))
+                      ((mf !i64-vec) (sn/snappy-validate-frame-into framed 0 (u8-vec-len framed)
+                                                                    14 1048576 100
+                                                                    (sn/snappy-meta-new))))
+                 (and (fx= (i64-vec-ref mf 0) (u8-vec-len framed))
+                      (fx= (i64-vec-ref mf 1) 1)
+                      (fx= (i64-vec-ref mf 2) n)
+                      (fx= (i64-vec-ref mf 4) 1)
+                      (fx= (i64-vec-ref mf 5) 1)
+                      (fx= (i64-vec-ref mf 6) 0)))
+               t))))))
+
+(def- test-snappy-interop () -> bool
+  (and (check-raw-interop "")
+       (check-raw-interop "a")
+       (check-raw-interop "123456789")
+       (check-raw-interop (make-rep-payload 4096))
+       (check-raw-interop (make-payload 4096))
+       (check-raw-interop (make-rep-payload 65536))
+       (check-raw-interop (make-payload 65536))
+       (check-raw-interop (make-rep-payload 102400))
+       (check-raw-interop (make-payload 102400))))
+
+;; 7. Verify snappy-err-msg returns non-empty diagnostics for all -1..-12 + fallback.
+(def- test-err-msgs ((code i64)) -> bool
+  (if (fx< code -13)
+    t
+    (and (fx> (len (sn/snappy-err-msg code)) 5)
+         (test-err-msgs (fx- code 1)))))
+
+;; 8. Steady-state zero-alloc reuse loop over validate-frame-into, validate-raw-into, crc32c, and encode-frame-into.
+(def- reuse-loop ((framed u8-vec) (fn i64) (raw u8-vec) (rn i64) (src u8-vec) (sn-len i64)
+                  (i i64) (meta !i64-vec) (dst !u8-vec) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* (((m1 !i64-vec) (sn/snappy-validate-frame-into framed 0 fn 6 1048576 100 meta))
+           (rc1 (i64-vec-ref m1 0))
+           ((m2 !i64-vec) (sn/snappy-validate-raw-into raw 0 rn 1048576 m1))
+           (rc2 (i64-vec-ref m2 0))
+           (crc (sn/snappy-crc32c src 0 sn-len))
+           ((d1 !u8-vec) (sn/snappy-encode-frame-into src 0 sn-len dst 0)))
+      (reuse-loop framed fn raw rn src sn-len (fx- i 1) m2 d1
+                  (fx+ acc (fx+ rc1 (fx+ rc2 (fxand crc 255))))))))
+
+(def- test-zero-alloc-reuse () -> bool
+  (let* ((src (u8-from-str (make-rep-payload 256)))
+         (sn-len (u8-vec-len src))
+         (sz (sn/snappy-encode-frame-size sn-len))
+         (framed (sn/snappy-encode-frame-into src 0 sn-len (u8-vec-make sz 0) 0))
+         (raw (u8-from-str (res/result-unwrap-or (sn_ref/compress (make-rep-payload 256)) "")))
+         ((meta !i64-vec) (sn/snappy-meta-new))
+         ((dst !u8-vec) (u8-vec-make sz 0)))
+    (fx> (reuse-loop framed sz raw (u8-vec-len raw) src sn-len 2000 meta dst 0) 0)))
+
+;; Zero-alloc GC-stats probe entrypoint (`n` iterations of steady-state reuse).
+(def gc-probe ((n i64)) -> i64
+  (let* ((src (u8-from-str (make-rep-payload 256)))
+         (sn-len (u8-vec-len src))
+         (sz (sn/snappy-encode-frame-size sn-len))
+         (framed (sn/snappy-encode-frame-into src 0 sn-len (u8-vec-make sz 0) 0))
+         (raw (u8-from-str (res/result-unwrap-or (sn_ref/compress (make-rep-payload 256)) "")))
+         ((meta !i64-vec) (sn/snappy-meta-new))
+         ((dst !u8-vec) (u8-vec-make sz 0)))
+    (reuse-loop framed sz raw (u8-vec-len raw) src sn-len n meta dst 0)))
+
+(def main () -> str
+  (cond
+    ((not (test-args-and-meta)) (error "snappy_checked_test: args/meta/-1 failed"))
+    ((not (test-crc32c)) (error "snappy_checked_test: crc32c failed"))
+    ((not (test-raw-block-guards)) (error "snappy_checked_test: raw block guards failed"))
+    ((not (test-framing-guards)) (error "snappy_checked_test: framing guards failed"))
+    ((not (test-encoder)) (error "snappy_checked_test: encoder failed"))
+    ((not (test-snappy-interop)) (error "snappy_checked_test: snappy interop failed"))
+    ((not (test-err-msgs -1)) (error "snappy_checked_test: err-msg failed"))
+    ((not (test-zero-alloc-reuse)) (error "snappy_checked_test: zero-alloc reuse failed"))
+    (t "SNAPPY_CHECKED_OK ALL_TESTS_PASSED")))

@@ -180,7 +180,7 @@ The leaves also run in x86-64 `/dev/kvm` guests (hardening details in each READM
 
 Measured status ([`bench/alien_os/README.md`](../../../bench/alien_os/README.md#current-refreshed-snapshot-resultsjson); boot per [`docs/os-boot.md`](../../os-boot.md#warm-vm-reset---bench-and---bench-warm)):
 - **Layer-0** ([`results.json`](../../../bench/alien_os/results/results.json)): x86-64 IPC beats GCC `-O3` (`6.69 vs 7.04 ns/op`); CapSlot (`7.27 vs 7.25 ns/op`) and Frame (`3.13 vs 2.84 ns/op`) are `Active WIP (optimization in progress)`; AArch64 arms beat Clang `-O3`. SDK 100-cycle crash/reclaim: **0.724 ms** native, **7.416 ms** Wasm32.
-- **Boot image** ([`examples/alien_os/boot_x64/`](../../../examples/alien_os/boot_x64/README.md)): **33/33** kernel and **3/3** user leaves pass `--strict-unpriv` on both targets, enforced fail-closed by [`tests/os/run_os_boot_test.aln`](../../../tests/os/run_os_boot_test.aln); warm KVM reset ([`bench/alien_os/warm_kvm/results.json`](../../../bench/alien_os/warm_kvm/results.json)) **17.5 us** restore, **154.1 us** to banner.
+- **Boot image** ([`examples/alien_os/boot_x64/`](../../../examples/alien_os/boot_x64/README.md)): **33/33** kernel and **3/3** user leaves pass `--strict-unpriv` on both targets, enforced fail-closed by [`tests/os/boot/run_os_boot_test.aln`](../../../tests/os/boot/run_os_boot_test.aln); warm KVM reset ([`bench/alien_os/warm_kvm/results.json`](../../../bench/alien_os/warm_kvm/results.json)) **17.5 us** restore, **154.1 us** to banner.
 - **Pure VFS** ([`bench/alien_os/vfs.aln`](../../../bench/alien_os/vfs.aln), digests `38400 2269`): 1.388 -> 1.138 ms native `-O2`, 38.288 -> 23.573 ms Node WASI (uncommitted).
 
 ### 5.2 Part B: Pure-Alien Layer-1 Microkernel Model & Services (`examples/alien_os/`)

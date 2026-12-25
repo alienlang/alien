@@ -10,7 +10,7 @@
 ;;;      lib/os/whole_ceilings.aln imports only result, and the advisory adapters (ONESHOT refusal, one timestamp,
 ;;;      lease boundary, FsStore sink-16 refusal).
 ;;;   2. The zero-edit set (Section 2.2: the explicit set plus the landed crypto-owned-path-p and alienfs-owned-path-p
-;;;      predicates of tests/run_os_fs_modularity_test.aln, evaluated from their parsed source) over separate
+;;;      predicates of tests/os/fs/run_os_fs_modularity_test.aln, evaluated from their parsed source) over separate
 ;;;      NUL-delimited committed, staged, unstaged and untracked listings against --base-ref; any git failure is fatal.
 ;;;   3. Every Appendix C witness verdict on the live kernels.
 ;;;   6. Scalar parity of Root 2 with the W5b conjunction over the full Section 7 item 6 grid, plus the pointwise
@@ -753,9 +753,9 @@
     (let ((v (pred-eval (car as) p)))
       (if (fx< v 0) -1 (pred-fold (cdr as) p unit (if (fx= v unit) acc (fx- 1 unit)))))))
 
-;; The landed crypto-owned-path-p and alienfs-owned-path-p bodies of tests/run_os_fs_modularity_test.aln.
+;; The landed crypto-owned-path-p and alienfs-owned-path-p bodies of tests/os/fs/run_os_fs_modularity_test.aln.
 (def- landed-preds ((root str)) -> (list any) (!fs-ro !try)
-  (let ((forms (parse-lisp (read-file (sh/path-join root "tests/run_os_fs_modularity_test.aln")))))
+  (let ((forms (parse-lisp (read-file (sh/path-join root "tests/os/fs/run_os_fs_modularity_test.aln")))))
     (list (landed-pred forms "crypto-owned-path-p") (landed-pred forms "alienfs-owned-path-p"))))
 
 ;; 1 when p is in the zero-edit set (explicit set, or either landed ownership predicate), 0 when not, -1 when a landed
@@ -828,10 +828,10 @@
   (cond ((null rs) "") ((not (fx= (at (car rs) 0) 0)) (car ls)) (t (git-failed (cdr rs) (cdr ls)))))
 
 ;; The landed predicates classify known paths: lib/acr_tls.aln and lib/x509.aln are crypto-owned,
-;; tests/run_os_fs_modularity_test.aln is AlienFS-owned, and no path of this change set is either.
+;; tests/os/fs/run_os_fs_modularity_test.aln is AlienFS-owned, and no path of this change set is either.
 (def- preds-self-check ((preds (list any))) -> bool !io
   (chk (and (not (null (at preds 0))) (not (null (at preds 1))) (fx= (pred-eval (at preds 0) "lib/acr_tls.aln") 1)
-            (fx= (pred-eval (at preds 0) "lib/x509.aln") 1) (fx= (pred-eval (at preds 1) "tests/run_os_fs_modularity_test.aln") 1)
+            (fx= (pred-eval (at preds 0) "lib/x509.aln") 1) (fx= (pred-eval (at preds 1) "tests/os/fs/run_os_fs_modularity_test.aln") 1)
             (fx= (protected-path "lib/os/whole_access.aln" preds) 0) (fx= (protected-path "tools/os_whole_audit.aln" preds) 0)
             (fx= (protected-path "tests/run_os_whole_kernel_test.aln" preds) 0)
             (fx= (protected-path "bench/verify/os/OsWholeSystemSafety.lean" preds) 0)

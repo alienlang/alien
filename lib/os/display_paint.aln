@@ -340,7 +340,7 @@
 
   ;; O(1) static 256-entry 5x8 glyph bitmap table mirroring lib/os/ui_font.aln (indexed directly by raw byte 0..255;
   ;; bytes outside 0x20..0x7e map directly to '?' = 499325730944, eliminating ASCII range clamps and bounds checks).
-  ;; Exhaustively cross-checked row-by-row against font/os-ui-font-row in tests/run_os_desktop_test.aln.
+  ;; Exhaustively cross-checked row-by-row against font/os-ui-font-row in tests/os/desktop/run_os_desktop_test.aln.
   (def- glyph-bits-tbl () -> (vec i64)
     #(499325730944 499325730944 499325730944 499325730944 499325730944 499325730944 499325730944 499325730944
       499325730944 499325730944 499325730944 499325730944 499325730944 499325730944 499325730944 499325730944

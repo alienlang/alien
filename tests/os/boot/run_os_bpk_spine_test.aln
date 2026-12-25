@@ -1,0 +1,1196 @@
+#!/usr/bin/env alien-run
+;;; tests/os/boot/run_os_bpk_spine_test.aln -- Wave M3 Live Cross-Subsystem Spine & Native build/alien-pkg Suite
+;;;
+;;; Certifies end-to-end live integration across the AlienOS boot/package/keystore spine:
+;;;   S1: AlienFS + Keystore live bridge (lib/os/keystore_fs_bridge.aln): anchored flash-typed-mount in sync (gen=1),
+;;;       verifying mount mode, plus BE-ST-INDET freeze-latch propagation (never dropped across snapshot/mount).
+;;;   S2: Live 4-step atomic AOSK table rewrite (gen=1 -> gen=2: prepare -> flash write -> commit) & remount,
+;;;       plus media-write failure returning BOOT-ERR-CLEAN (ERR_IO) with in-flight cleared (never masked as BOOT-OK).
+;;;   S3: Live crash-cut via ks-fs-aosk-prepare-write -> reboot flash-typed-mount Root 23 roll-forward (verdict=1, gen=3).
+;;;   S4: Rollback attack (stale gen=1 media vs gen=3 HW NV) latches ERR_CORRUPT; Phase-2 genesis UNMATCHED derives
+;;;       fresh wipe-epoch store_uuid & commits NV; Phase-2 genesis MATCHED keeps anchor WITHOUT calling write-media-fn.
+;;;   S5: Desktop Shell + os.init live bridge (lib/os/init_ui_bridge.aln): ui_sys_confirm_request (kernel Principal,
+;;;       dom=2 allowed, non-dom=2 refused ERR_RIGHTS), full caller-driven P8 present->confirm->decide->receipt-burn
+;;;       ceremony with positive control on req #2, double-burn refusal & exact target-mismatch refusal on req #3.
+;;;   S6: Live canonical AOSD1 companion decode (os.ui_profiles -> os.boot_policy_wire) + real X19-M7/Z19-M3 dom=17
+;;;       mod_cid binding: accepts matching dom=17 mod_cid, rejects wrong dom=17 mod_cid, missing dom=17 & missing dom=14.
+;;;   S7: Live 2-module T3-Wasm boot-to-desktop handoff in Node.js (bpk_wasm.wasm verified boot -> pinned 64-hex
+;;;       boot measurement + Wasm allocator + ABI edge checks + fresh random host_nonce -> desktop_wasm.wasm os_k_boot).
+;;;   S8: Live compiled native build/alien-pkg CLI E2E: anchors -> build -> release -> verify (PASS) -> 1-bit signature
+;;;       flip inside AOSSLOT1 SigBlock -> verify (FAIL).
+
+(import str :as s)
+(import sh :as sh)
+(import result :as res)
+(import crypto :as c)
+(import crypto_safe :as cs)
+(import crypto_mldsa :as md)
+(import os.sys :as sys)
+(import os.boot_codec :as bc)
+(import os.boot_blob :as bb)
+(import os.boot_ctl :as ctl)
+(import os.pkg_install :as pi)
+(import os.boot_policy :as bp)
+(import os.boot_policy_wire :as pw)
+(import os.keystore_be :as ksbe)
+(import os.keystore_sim :as kssim)
+(import os.keystore :as ks)
+(import os.keystore_fs_bridge :as fsb)
+(import os.init_ui_bridge :as uib)
+(import os.fs_wire :as fs)
+(import os.fs_crypto_aosk :as aosk)
+(import os.hal_flash_ej :as ej)
+(import os.fs_flash_hal :as raw)
+(import os.hal_types :as ht)
+(import os.hal_sim_flash :as sf)
+(import os.ui_profiles :as uprof)
+(import os.ui_svc_state :as uis)
+(import os.ui_svc_io :as uiio)
+(import os.input :as inp)
+(import os.consent :as con)
+
+(def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
+  (if ok prev (progn (print-err (cat "[FAIL] bpk_spine: " msg)) nil)))
+
+;; ---------------------------------------------------------------------------
+;; S1..S4: Live AlienFS NOR Flash + Keystore Bridge (os.keystore_fs_bridge)
+;; ---------------------------------------------------------------------------
+
+(def- sp-uuid () -> str (sub (c/sha256 "BPK-M3-SPINE-STORE-UUID") 0 16))
+(def- sp-table-key () -> cs/GcmSiv256Key (res/ok-val (cs/gcm-siv256-key (c/sha256 "BPK-M3-KEK-TBL"))))
+(def- sp-seal ((b str)) -> str (c/sha256 (cat "BPK-M3-SUP|" b)))
+
+(def- sp-keytable ((gen i64) (hwm i64)) -> str
+  (let* ((r (aosk/os-fs-crypto-sign-keytable (sp-table-key) (sp-uuid) (fs/make-keyslottable 1 gen 1 hwm nil nil "")))
+         (b (cdr (res/ok-val r))))
+    (cat b (s/repeat (bytes-byte 255) (fx- 4096 (len b))))))
+
+(def- sp-verify-table ((b str)) -> (res/Result (res/Option str) str)
+  (let ((r (aosk/os-fs-crypto-verify-keytable-raw (sp-table-key) (sp-uuid) b)))
+    (cond ((eq (car r) 'torn) (res/Ok (res/None)))
+          ((res/err-p (cdr r)) (res/Err "ERR_CORRUPT"))
+          (t (res/Ok (res/Some (cdr (res/ok-val (cdr r)))))))))
+
+(def- sp-view-sb ((b str)) -> (res/Option raw/FlashSbView)
+  (let ((r (fs/os-fs-decode-superblock b)))
+    (if (res/err-p r) (res/None)
+      (let ((sb (res/ok-val r)))
+        (res/Some (raw/make-flashsbview (fs/superblock-sb-seq sb) (fx= (fxand (fs/superblock-flags sb) 2) 2)
+                    (fs/superblock-log-start sb) (fs/superblock-ring-head sb) (fs/superblock-ring-tail sb)
+                    (fs/superblock-durable-seq sb) (fs/superblock-ckpt-seq sb) 0 (c/sha256 "")
+                    (fs/superblock-erase-block-size sb) (fs/superblock-prog-unit sb) (fs/superblock-ring-cap sb)
+                    (fs/superblock-key-epoch sb) (fs/superblock-store-uuid sb)))))))
+
+(def- sp-codecs () -> raw/FlashCodecs (raw/make-flashcodecs sp-view-sb sp-verify-table))
+
+(def- sp-prof ((anc bool)) -> raw/FlashAnchorProfile
+  (raw/make-flashanchorprofile anc nil nil nil (sp-uuid) 1 (lambda ((b str) (tk str)) -> bool (equal tk (sp-seal b)))))
+
+(def- sp-nor-chip () -> ht/FlashChip
+  (let ((ch (sf/sim-flash-make-chip (sf/sim-flash-nor-3b 262144 ""))))
+    (ht/make-flashchip 1 (ht/flashchip-jedec-id ch) 262144 4096 1 256 3 nil 44 (ht/flashchip-ecc ch)
+                       (ht/flashchip-max-read-us ch) "bpk-spine-nor-01" nil
+                       (ht/flashchip-id-begin ch) (ht/flashchip-read-begin ch) (ht/flashchip-step ch))))
+
+(def- sp-nor-geom () -> ej/EjGeometry
+  (ej/make-ejgeometry 25 25 4096 1 4 4 32 "bpk-spine-nor-01" 0 102400 167936 2048))
+
+(def- sp-run-plan ((d raw/FlashDevice)) -> raw/FlashDevice
+  (let ((r (raw/flash-genesis-write-next d)))
+    (if (or (res/err-p (cdr r)) (fx= (res/ok-val (cdr r)) 0)) (car r) (sp-run-plan (car r)))))
+
+(def- sp-make-enc-flash () -> raw/FlashDevice
+  (let* ((g (sp-nor-geom))
+         (pr0 (sp-prof nil))
+         (d0 (res/ok-val (raw/flash-dev-format (sp-nor-chip) g "spine-journal001" 100 pr0
+                                               (sp-seal (raw/flash-format-binding g "spine-journal001" pr0)))))
+         (sb (fs/os-fs-encode-superblock (fs/make-superblock 1 3 1 0 0 16384 86016 16384 16384 4096 1 (sp-uuid) 16384 1)))
+         (gp (raw/make-flashgenesisplan sb (sp-keytable 1 0) (sp-uuid)))
+         (ro (raw/flash-open-ro d0))
+         (d1 (car ro))
+         (tok (car (res/ok-val (cdr ro))))
+         (ep (cdr (res/ok-val (cdr ro))))
+         (dec (res/ok-val (raw/flash-genesis-decision (raw/flashgenesisplan-aosb gp) (raw/flashgenesisplan-aosk gp))))
+         (w (res/ok-val (raw/flash-genesis-witness d1 tok ep dec 1)))
+         (p1 (raw/flash-promote-genesis d1 pr0 tok ep w gp (sp-seal (raw/flash-genesis-binding d1 tok ep gp pr0)) (sp-codecs)))
+         (h (res/ok-val (cdr p1)))
+         (p2 (raw/flash-publish-authority (car p1) (raw/flashpendinghandle-token h) (raw/flashpendinghandle-epoch h))))
+    (sp-run-plan (car p2))))
+
+(def- sp-cat-dig ((gen i64) (hwm i64)) -> str
+  (let ((p (raw/flash-classify-aosk nil nil nil nil (sp-keytable gen hwm) sp-verify-table)))
+    (raw/flash-aosk-anchor-digest (raw/flashsources-current (res/ok-val (raw/flash-select-aosk p p))))))
+
+(def- sp-write-aosk-mirror ((d raw/FlashDevice) (blk i64) (gen i64) (hwm i64)) -> raw/FlashDevice
+  (let ((erased (raw/flash-dev-sim-tamper d blk 0 (s/repeat (bytes-byte 255) 4096))))
+    (raw/flash-dev-sim-tamper erased blk 0 (sp-keytable gen hwm))))
+
+(def- sp-phase2-handoff ((bidx i64) (ri-target i64) (ri-g0 i64)) -> (pair bc/BootHandoff str)
+  (let* ((au (bc/bpk-aosu1-encode
+               (bc/make-releasemanifest 1 2 1 1 1 1 1 1 4096 3 60000 0 (c/sha256 "K") 4096
+                                        (c/sha256 "I") 4096 (c/sha256 "P") (c/sha256 "BS") (bc/bpk-zero32)
+                                        (c/sha256 "IN") (bc/bpk-zero32) (c/sha256 "H") (bc/bpk-zero32)
+                                        (bc/bpk-zero32) nil "v1")))
+         (segs (list (bc/make-ramspan 1048576 4096)))
+         (r0 (ctl/make-bootcontrol 0 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (c/sha256 au) (bc/bpk-zero32) 1 0 1 0))
+         (aosc0 (ctl/bpk-aosc-encode r0))
+         (ho (bc/make-boothandoff
+               au 0 (ksbe/BE-MODE-VENDOR) 1 1 100 100 10 bidx 1 (s/repeat "N" 16) 0 3 60000
+               2 ri-target ri-g0 0 0 1 1
+               (c/sha256 "M3-DEV-ID") (c/sha256 "M3-LIN") 1 1 0 0 (c/sha256 "M3-AOST1") "AOST1" "" 1 0
+               2 aosc0 (ctl/BPK-ST-GOOD) 0 0 ""
+               5000 30000 nil (c/sha256 "AM") (c/sha256 "BM") 1048576 segs 2097152 4096 3145728 12288 4096
+               (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 3) (bc/bpk-empty-rv 1) 1 2
+               (cat (bytes-byte 0) (bytes-byte 11) (c/sha256 "SRK")) 0 1 1 2 3 4 5 6))
+         (sp (res/ok-val (bc/bpk-secret-page-encode
+                           (list (bc/make-secretentry (bc/BPK-SEC-CDI) (c/sha256 "M3-CDI"))
+                                 (bc/make-secretentry (bc/BPK-SEC-SVENDOR) (c/sha256 "M3-SW"))
+                                 (bc/make-secretentry (bc/BPK-SEC-SREC) (c/sha256 "M3-SR"))
+                                 (bc/make-secretentry (bc/BPK-SEC-BIND) (c/sha256 "M3-SB"))
+                                 (bc/make-secretentry (bc/BPK-SEC-DSK) (c/sha256 "M3-DSK"))
+                                 (bc/make-secretentry (bc/BPK-SEC-STAGE1-SEED) (c/sha256 "M3-SD")))))))
+    (cons ho sp)))
+
+(def- sp-mk-ks-vendor () -> kssim/SimKs
+  (let* ((z8 (s/repeat (bytes-byte 0) 8)) (bases (list z8 z8 z8 z8 z8))
+         (lin (bc/bpk-lineage-encode (bc/make-lineagerecord (c/sha256 "M3-LIN") (c/sha256 "M3-AOST1"))))
+         (ha (bc/bpk-hwanchor-encode (bc/make-hwanchor (c/sha256 "M3-LIN") 1 (c/sha256 "M3-AOST1"))))
+         (ws (bc/bpk-wipe-salt-encode (bc/make-wipesalt 0 (c/sha256 "M3-SALT0"))))
+         (sm0 (res/ok-val (kssim/os-ks-sim-provisioned (c/sha256 "M3-ROOT") (c/sha256 "M3-RNG") bases lin (c/sha256 "M3-DEV-ID") ha ws)))
+         (be (kssim/os-ks-sim-backend))
+         (r1 ((ksbe/keystorebackend-root-secret be) sm0))
+         (r2 ((ksbe/keystorebackend-close-root be) (ksbe/beres-state r1)))
+         (sm1 (kssim/os-ks-sim-disable-ph (ksbe/beres-state r2))))
+    (res/ok-val (kssim/os-ks-sim-latch-mode sm1 (ksbe/BE-MODE-VENDOR)))))
+
+(def- test-s1-s4-alienfs-keystore-spine () -> bool !io
+  (let* ((u (sp-uuid))
+         (be (kssim/os-ks-sim-backend))
+         (sm0 (sp-mk-ks-vendor))
+         (d1 (sp-make-enc-flash))
+         (dig1 (sp-cat-dig 1 0))
+         (dig2 (sp-cat-dig 2 1))
+         (dig3 (sp-cat-dig 3 2))
+         (cm1 (fsb/ks-fs-commit-fn u 1 dig1))
+         (sm1a (ksbe/beres-state ((ksbe/keystorebackend-fresh-prepare be) sm0 (ksbe/BE-WRITER-VENDOR) 1 cm1)))
+         (sm1 (ksbe/beres-state ((ksbe/keystorebackend-fresh-commit be) sm1a (ksbe/BE-WRITER-VENDOR) 1 1 cm1)))
+         (hws1 (res/ok-val (ks/ks-hw-init sm1 1 1 u)))
+         ;; S1a: Live anchored flash-typed-mount in sync (gen=1, Row 2 maintenance-required mode==2 on genesis)
+         (m1 (fsb/ks-fs-typed-mount be d1 (sp-prof t) hws1 (sp-codecs) t))
+         (mr1 (cdr (cdr m1)))
+         ;; S1b: BE-ST-INDET on fresh-read MUST propagate sticky frozen=t into returned HwLockState!
+         (sm-ind (kssim/os-ks-sim-set-fault sm1 "fresh-read" -1 (kssim/SIM-FAULT-INDET-NOOP) -1))
+         (m-ind (fsb/ks-fs-typed-mount be d1 (sp-prof t) (res/ok-val (ks/ks-hw-init sm-ind 9 1 u)) (sp-codecs) t))
+         (ok (chk (and (res/ok-p mr1)
+                       (fx= (raw/flashmountok-mode (res/ok-val mr1)) 2)
+                       (raw/flashmountok-reconciled (res/ok-val mr1))
+                       (not (raw/flashmountok-nv-wrote (res/ok-val mr1)))
+                       (fx= (raw/flashmountok-verdict (res/ok-val mr1)) 0)
+                       (res/err-p (cdr (cdr m-ind)))
+                       (equal (raw/flashfailure-token (res/err-err (cdr (cdr m-ind)))) "ERR_STALE")
+                       (ks/hwlockstate-frozen (car (cdr m-ind))))
+                  "S1: os_keystore_fs_bridge anchored mount (mode=2, verdict=0) & BE-ST-INDET freeze latch propagation" t))
+         ;; S2a: Proven non-issued media failure -> aborts in-flight, clears reconciled, returns BOOT-ERR-CLEAN (ERR_IO)!
+         (hws1b (car (cdr m1)))
+         (step-notiss (fsb/ks-fs-atomic-aosk-step be hws1b u 2 dig2 2 (car m1)
+                        (lambda ((dev raw/FlashDevice)) -> (pair raw/FlashDevice i64)
+                          (cons dev (fsb/KS-FS-MEDIA-NOT-ISSUED)))))
+         (hws-after-fail (ks/bootoutcome-state (cdr step-notiss)))
+         (prep-after-abort (fsb/ks-fs-atomic-aosk-step be hws-after-fail u 2 dig2 2 (car m1)
+                             (lambda ((dev raw/FlashDevice)) -> (pair raw/FlashDevice i64)
+                               (cons dev (fsb/KS-FS-MEDIA-OK)))))
+         ;; S2b: Issued-but-uncertain media failure -> MUST NOT abort (keeps in-flight=t) & returns BOOT-ERR-INDET!
+         (step-indet (fsb/ks-fs-atomic-aosk-step be hws1b u 2 dig2 2 (car m1)
+                       (lambda ((dev raw/FlashDevice)) -> (pair raw/FlashDevice i64)
+                         (cons dev (fsb/KS-FS-MEDIA-INDET)))))
+         ;; S2c: Live 4-step atomic AOSK rewrite (gen=1 -> gen=2: prepare -> write mirrors 2&3 -> commit) + remount
+         (step2 (fsb/ks-fs-atomic-aosk-step be hws1b u 2 dig2 2 (car m1)
+                  (lambda ((dev raw/FlashDevice)) -> (pair raw/FlashDevice i64)
+                    (cons (sp-write-aosk-mirror (sp-write-aosk-mirror dev 2 2 1) 3 2 1) (fsb/KS-FS-MEDIA-OK)))))
+         (d2-cut (res/ok-val (raw/flash-dev-power-cut (car step2))))
+         (hws2 (ks/bootoutcome-state (cdr step2)))
+         (m2 (fsb/ks-fs-typed-mount be d2-cut (sp-prof t) (res/ok-val (ks/ks-hw-init (ks/hwlockstate-be-state hws2) 2 1 u)) (sp-codecs) t))
+         (mr2 (cdr (cdr m2)))
+         (ok (chk (and (fx= (ks/bootoutcome-variant (cdr step-notiss)) (ks/BOOT-ERR-CLEAN))
+                       (s/contains (ks/bootoutcome-err (cdr step-notiss)) "ERR_IO")
+                       (not (ks/hwlockstate-in-flight hws-after-fail))
+                       (fx= (ks/bootoutcome-variant (cdr prep-after-abort)) (ks/BOOT-ERR-CLEAN))
+                       (s/contains (ks/bootoutcome-err (cdr prep-after-abort)) "ERR_STATE")
+                       (fx= (ks/bootoutcome-variant (cdr step-indet)) (ks/BOOT-ERR-INDET))
+                       (ks/hwlockstate-in-flight (ks/bootoutcome-state (cdr step-indet)))
+                       (fx= (ks/bootoutcome-variant (cdr step2)) (ks/BOOT-OK))
+                       (res/ok-p mr2)
+                       (raw/flashmountok-reconciled (res/ok-val mr2))
+                       (not (raw/flashmountok-nv-wrote (res/ok-val mr2)))
+                       (fx= (raw/flashmountok-verdict (res/ok-val mr2)) 0))
+                  "S2: NOT-ISSUED aborts to BOOT-ERR-CLEAN (reconcile req); INDET keeps in-flight; 4-step AOSK (1->2) & remount" ok))
+         ;; S3: Crash after ks-fs-aosk-prepare-write (gen=2 -> gen=3) -> reboot Root 23 roll-forward (verdict=1, nv-wrote=t, gen=3)!
+         (step3 (fsb/ks-fs-aosk-prepare-write be (car (cdr m2)) u 3 dig3 3 (car m2)
+                  (lambda ((dev raw/FlashDevice)) -> (pair raw/FlashDevice i64)
+                    (cons (sp-write-aosk-mirror dev 3 3 2) (fsb/KS-FS-MEDIA-OK)))))
+         (d3-cut (res/ok-val (raw/flash-dev-power-cut (car step3))))
+         (sm3-pend (ks/hwlockstate-be-state (ks/bootoutcome-state (cdr step3))))
+         (m3 (fsb/ks-fs-typed-mount be d3-cut (sp-prof t) (res/ok-val (ks/ks-hw-init sm3-pend 3 1 u)) (sp-codecs) t))
+         (mr3 (cdr (cdr m3)))
+         (sm3-post (ks/hwlockstate-be-state (car (cdr m3))))
+         (fr3 ((ksbe/keystorebackend-fresh-read be) sm3-post 1))
+         (ok (chk (and (fx= (ks/bootoutcome-variant (cdr step3)) (ks/BOOT-OK))
+                       (ks/hwlockstate-in-flight (ks/bootoutcome-state (cdr step3)))
+                       (res/ok-p mr3)
+                       (raw/flashmountok-reconciled (res/ok-val mr3))
+                       (raw/flashmountok-nv-wrote (res/ok-val mr3))
+                       (fx= (raw/flashmountok-verdict (res/ok-val mr3)) 1)
+                       (fx= (ksbe/befreshres-status fr3) (ksbe/BE-ST-OK))
+                       (fx= (ksbe/befresh-gen (ksbe/befreshres-fresh fr3)) 3))
+                  "S3: Crash after prepare+media-write -> reboot flash-typed-mount Root 23 roll-forward (verdict=1, nv-wrote=t, gen=3)" ok))
+         ;; S4a: Rollback attack (stale gen=1 flash vs gen=3 HW NV) latches ERR_CORRUPT
+         (m-rb (fsb/ks-fs-typed-mount be d1 (sp-prof t) (res/ok-val (ks/ks-hw-init sm3-post 4 1 u)) (sp-codecs) t))
+         (mr-rb (cdr (cdr m-rb)))
+         ;; S4b: Phase-2 genesis UNMATCHED -> derives fresh wipe-epoch store_uuid, writes media & commits NV gen=4
+         (gp2 (sp-phase2-handoff 5 1 3))
+         (br-rst (res/ok-val (ks/ks-broker-init (car gp2) (cdr gp2) (ksbe/keystorebackend-caps be) 1)))
+         (exp-new-uuid (bc/bpk-genesis-uuid (c/sha256 "M3-DEV-ID") 1 1))
+         (g-init-dig (c/sha256 "M3-PHASE2-GENESIS-AOSK"))
+         (g-indet (fsb/ks-fs-phase2-genesis-step br-rst be (res/ok-val (ks/ks-hw-init sm3-post 5 1 exp-new-uuid))
+                    (ks/KS-GEN-VERDICT-UNMATCHED) nil g-init-dig ""
+                    (lambda ((_m str) (_nu str) (_g i64) (_dg str)) -> (pair str i64)
+                      (cons "PARTIAL" (fsb/KS-FS-MEDIA-INDET)))))
+         (g-step (fsb/ks-fs-phase2-genesis-step br-rst be (res/ok-val (ks/ks-hw-init sm3-post 5 1 exp-new-uuid))
+                   (ks/KS-GEN-VERDICT-UNMATCHED) nil g-init-dig ""
+                   (lambda ((_m str) (new-u str) (gen i64) (_dg str)) -> (pair str i64)
+                     (cons (cat new-u ":" (str gen)) (fsb/KS-FS-MEDIA-OK)))))
+         (g-out (cdr g-step))
+         (sm4-post (ks/hwlockstate-be-state (ks/bootoutcome-state g-out)))
+         ;; S4c: Phase-2 genesis MATCHED (existing committed gen=4) -> MUST return BOOT-OK WITHOUT calling write-media-fn!
+         (g-match (fsb/ks-fs-phase2-genesis-step br-rst be (res/ok-val (ks/ks-hw-init sm4-post 5 1 exp-new-uuid))
+                    (ks/KS-GEN-VERDICT-MATCHED) (list (cons 4 g-init-dig)) (c/sha256 "SHOULD-NOT-WRITE") "UNTOUCHED"
+                    (lambda ((_m str) (_nu str) (_g i64) (_dg str)) -> (pair str i64)
+                      (cons "CLOBBERED" (fsb/KS-FS-MEDIA-OK)))))
+         (ok (chk (and (res/err-p mr-rb)
+                       (equal (raw/flashfailure-token (res/err-err mr-rb)) "ERR_CORRUPT")
+                       (raw/flash-dev-halted (car m-rb))
+                       (fx= (ks/bootoutcome-variant (cdr g-indet)) (ks/BOOT-ERR-INDET))
+                       (ks/hwlockstate-in-flight (ks/bootoutcome-state (cdr g-indet)))
+                       (fx= (ks/bootoutcome-variant g-out) (ks/BOOT-OK))
+                       (equal (car g-step) (cat exp-new-uuid ":4"))
+                       (not (equal exp-new-uuid u))
+                       (fx= (ks/bootoutcome-variant (cdr g-match)) (ks/BOOT-OK))
+                       (equal (car g-match) "UNTOUCHED")
+                       (not (ks/hwlockstate-in-flight (ks/bootoutcome-state (cdr g-match)))))
+                  "S4: Rollback latches ERR_CORRUPT; Phase-2 INDET preserves in-flight, UNMATCHED commits fresh UUID & MATCHED keeps media UNTOUCHED" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; S5..S6: Live Desktop Shell <-> os.init Bridge (os.init_ui_bridge)
+;; ---------------------------------------------------------------------------
+
+;; Test-only helper driving the 3 real Desktop Shell P8 steps with explicit test input evidence & distinct evidence-ids.
+(def- run-p8-ceremony ((kst uis/UiKernelState) (req-id i64) (ev-id i64) (t-base i64) (action-dig str)
+                       (tgt-a i64)) -> (pair uis/UiKernelState (res/Result i64 str))
+  (let* ((pres-us (fx* t-base 1000))
+         (s1 (uib/init-ui-present-confirm kst pres-us ev-id ev-id 1 1 action-dig t)))
+    (if (res/err-p (cdr s1)) (cons (car s1) (res/Err (res/err-err (cdr s1))))
+      (let* ((q0 (inp/os-input-quiet-new))
+             (e0 (inp/os-input-entry-new 0 1 1))
+             (kev (inp/make-uievent (inp/EV-KEY-DOWN) (fx+ pres-us 500000) 0 0 0 0 13 0 ""))
+             (s2 (uib/init-ui-confirm-input (car s1) 400000 1 1 t t kev (fx+ ev-id 4) 5000 q0 e0 t t
+                                            1 (fx+ ev-id 1) action-dig (fx+ t-base 500))))
+        (if (res/err-p (cdr s2)) (cons (car s2) (res/Err (res/err-err (cdr s2))))
+          (uib/init-ui-decide-and-burn (car s2) t t req-id 2 1 action-dig (con/SYSTGT-STAGING)
+                                       tgt-a 64 0 "" (fx+ t-base 600)))))))
+
+;; Build canonical Desktop Shell AOSD1 with real dom=14 display AND dom=17 ui-decode bound to dec-mod-cid.
+(def- mk-aosd1-with-dom17 ((dec-mod-cid str) (inc-14 bool) (inc-17 bool)) -> str
+  (let* ((fb 4096000)
+         (di (lambda ((a str)) -> str (sha256 (cat "AOSD1-ICON-" a))))
+         (dm (lambda ((a str)) -> str (sha256 (cat "AOSD1-MOD-" a))))
+         (base (list (uprof/make-uidomrow 3 "alien-files" "AlienFiles" 3 0 1 0 0 1 4 0 0 8 fb 0 (funcall di "f") (funcall dm "f"))
+                     (uprof/make-uidomrow 5 "alien-browser" "AlienBrowser" 3 0 1 0 0 0 4 0 0 8 fb 1 (funcall di "b") (funcall dm "b"))
+                     (uprof/make-uidomrow 6 "alien-pic" "AlienPic" 3 0 1 0 3 0 5 27 0 8 fb 0 (funcall di "p") (funcall dm "p"))
+                     (uprof/make-uidomrow 11 "sec-inspector" "Inspector" 3 0 1 1 0 0 0 0 0 2 fb 0 (funcall di "i") (funcall dm "i"))))
+         (r14 (if inc-14 (list (uprof/make-uidomrow 14 "display" "AlienOS Display" 0 0 0 0 0 0 0 0 0 0 0 0 "" "")) nil))
+         (r16 (list (uprof/make-uidomrow 16 "media" "AlienOS Media" 2 0 0 0 0 6 0 0 0 2 fb 0 "" "")))
+         (r17 (if inc-17 (list (uprof/make-uidomrow 17 "system.ui-decode" "UI Decoder" 4 1 0 0 0 0 0 0 0 0 0 0 "" dec-mod-cid)) nil))
+         (rows (append base (append r14 (append r16 r17))))
+         (r (uprof/os-ui-aosd1-bytes (uprof/os-ui-prof-demo-params) rows (uprof/os-ui-prof-demo-ceils) (uprof/os-ui-prof-demo-platform))))
+    (if (res/ok-p r) (res/ok-val r) "")))
+
+(def- test-s5-s6-desktop-init-spine () -> bool !io
+  (let* ((kst-b (res/ok-val (uiio/os-ui-svc-new 1 (uprof/os-ui-prof-demo-params) (uprof/os-ui-prof-demo-rows) nil t t t 1000)))
+         (sa-lk (res/ok-val (con/os-consent-latch-lock-frame (con/uiconsentledger-scanout (uis/uikernelstate-ledger kst-b)) 1 1)))
+         (kst-lk (uis/st-with-sa kst-b sa-lk))
+         (kst-u (res/ok-val (uiio/os-ui-svc-unlock-commit kst-lk t 1 1 7)))
+         (sa-u (con/uiconsentledger-scanout (uis/uikernelstate-ledger kst-u)))
+         (kst0 (res/ok-val (uiio/os-ui-svc-latch-neutral kst-u 7 (con/scanoutauthority-scanout-gen sa-u))))
+         (p-disp (sys/make-principal 1 "display" 1))
+         (p-kern (sys/make-principal 1 "kernel" 1))
+         (p-init (sys/make-principal 1 "init" 1))
+         ;; S5a: Non-os_init principals MUST be refused ERR_RIGHTS on ui_sys_confirm_request!
+         (bad14 (uib/init-ui-request-confirm kst0 p-disp (con/CONSENT-INSTALL) 77))
+         (bad1 (uib/init-ui-request-confirm kst0 p-kern (con/CONSENT-INSTALL) 77))
+         ;; S5b: os.init ("init", dom=2) opens req #1 (77), drives real 3-step P8 ceremony & burns single-use receipt
+         (good1 (uib/init-ui-request-confirm kst0 p-init (con/CONSENT-INSTALL) 77))
+         (cid1 (if (and (fx= (uis/uioutcome-kind (cdr good1)) (uis/UI-OUT-OK)) (mapp (uis/uioutcome-payload (cdr good1))))
+                   (get (uis/uioutcome-payload (cdr good1)) "consent_id") -1))
+         (ab1 (run-p8-ceremony (car good1) 77 10 1050 (sha256 "SYS|77") 77))
+         (rid1 (if (res/ok-p (cdr ab1)) (res/ok-val (cdr ab1)) -1))
+         ;; S5c: Replaying / double-burning receipt #1 MUST fail closed!
+         (re-burn (con/os-consent-receipt-burn (uis/uikernelstate-ledger (car ab1)) rid1 77 2 1 (sha256 "SYS|77")
+                                               (con/SYSTGT-STAGING) 77 64 0 "" 1750))
+         ;; S5d: Positive control on req #2 (88) proves multi-ceremony sequential evidence works!
+         (good2 (uib/init-ui-request-confirm (car ab1) p-init (con/CONSENT-INSTALL) 88))
+         (cid2 (if (and (fx= (uis/uioutcome-kind (cdr good2)) (uis/UI-OUT-OK)) (mapp (uis/uioutcome-payload (cdr good2))))
+                   (get (uis/uioutcome-payload (cdr good2)) "consent_id") -1))
+         (ab2 (run-p8-ceremony (car good2) 88 20 2000 (sha256 "SYS|88") 88))
+         ;; S5e: Req #3 (89) with tampered target (90 != 89) MUST fail SPECIFICALLY at receipt-burn target check!
+         (good3 (uib/init-ui-request-confirm (car ab2) p-init (con/CONSENT-INSTALL) 89))
+         (cid3 (if (and (fx= (uis/uioutcome-kind (cdr good3)) (uis/UI-OUT-OK)) (mapp (uis/uioutcome-payload (cdr good3))))
+                   (get (uis/uioutcome-payload (cdr good3)) "consent_id") -1))
+         (bad-tgt (run-p8-ceremony (car good3) 89 30 3000 (sha256 "SYS|89") 90))
+         (ok (chk (and (s/contains (uis/uioutcome-status (cdr bad14)) "ERR_RIGHTS")
+                       (s/contains (uis/uioutcome-status (cdr bad1)) "ERR_RIGHTS")
+                       (fx= (uis/uioutcome-kind (cdr good1)) (uis/UI-OUT-OK)) (fx> cid1 0)
+                       (res/ok-p (cdr ab1)) (fx> rid1 0)
+                       (res/err-p re-burn)
+                       (fx= (uis/uioutcome-kind (cdr good2)) (uis/UI-OUT-OK)) (fx> cid2 cid1) (res/ok-p (cdr ab2))
+                       (fx= (uis/uioutcome-kind (cdr good3)) (uis/UI-OUT-OK)) (fx> cid3 cid2)
+                       (res/err-p (cdr bad-tgt)) (s/contains (res/err-err (cdr bad-tgt)) "target"))
+                  "S5: Desktop Shell ui_sys_confirm_request (dom=2 only), 3-step P8 ceremony, positive control, replay & target-mismatch refusal" t))
+         ;; S6: Live canonical AOSD1 decode + REAL X19-M7/Z19-M3 dom=17 mod_cid binding!
+         (dec-cid (sha256 "BPK-M3-REAL-DOM17-DECODER-MOD-CID"))
+         (aosd-ok (mk-aosd1-with-dom17 dec-cid t t))
+         (aosd-no17 (mk-aosd1-with-dom17 dec-cid t nil))
+         (aosd-no14 (mk-aosd1-with-dom17 dec-cid nil t))
+         (d-ok (sha256 aosd-ok))
+         (v-ok (uib/init-ui-verify-aosd1-and-decoder aosd-ok d-ok dec-cid))
+         (v-bad-dig (uib/init-ui-verify-aosd1-and-decoder aosd-ok (sha256 "WRONG") dec-cid))
+         (v-bad-cid (uib/init-ui-verify-aosd1-and-decoder aosd-ok d-ok (sha256 "WRONG-MOD-CID")))
+         (v-zero-cid (uib/init-ui-verify-aosd1-and-decoder aosd-ok d-ok (bc/bpk-zero32)))
+         (r17-ok (if (res/ok-p v-ok) (pw/bpk-aosd1-row-of (res/ok-val v-ok) 17) nil))
+         (ok (chk (and (fx> (len aosd-ok) 64) (res/ok-p v-ok)
+                       (not (null (pw/bpk-aosd1-row-of (res/ok-val v-ok) 14)))
+                       (not (null r17-ok))
+                       (equal (pw/uicertrow-mod-cid r17-ok) dec-cid)
+                       (res/err-p v-bad-dig)
+                       (res/err-p v-bad-cid) (s/contains (res/err-err v-bad-cid) "mod_cid")
+                       (res/err-p v-zero-cid)
+                       (fx= (len aosd-no17) 0) (fx= (len aosd-no14) 0))
+                  "S6: Canonical AOSD1 decode + real X19-M7/Z19-M3 dom=17 mod_cid binding & missing-row refusals" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; S7: Live 2-Module T3-Wasm Boot-to-Desktop Handoff (returns 'ok, 'skip, or 'fail)
+;; ---------------------------------------------------------------------------
+
+(def- test-s7-wasm-boot-to-desktop ((root str) (td str)) -> symbol (!io !fs !fs-ro !exec)
+  (let ((nd (sh/which "node")))
+    (if (null nd)
+        (progn (print "[SKIP] S7 2-module T3-Wasm boot-to-desktop handoff: node not found") 'skip)
+      (let* ((alien (sh/path-join root "build/alien"))
+             (libd (sh/path-join root "lib"))
+             (bw (sh/path-join td "bpk_wasm.wasm"))
+             (dw (sh/path-join td "desktop_wasm.wasm"))
+             (r1 (sh/exec-cmd (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                                    "--lib-dir" libd "--file" (sh/path-join root "examples/alien_os/bpk_wasm.aln")
+                                    "--out-obj" bw) ""))
+             (r2 (sh/exec-cmd (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                                    "--lib-dir" libd "--file" (sh/path-join root "examples/alien_os/desktop/desktop_wasm.aln")
+                                    "--out-obj" dw) ""))
+             (js (cat "const fs=require('fs'),crypto=require('crypto');"
+                      "const b=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])),{}).exports;"
+                      "const d=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;"
+                      "b.alien_lib_init(); d.alien_lib_init();"
+                      "const bBuf=Number(b.alien_wasm_alloc(128));"
+                      "if(b.bpk_wasm_handoff_hex(bBuf,64n)!==-1n) process.exit(11);"
+                      "if(b.bpk_wasm_init()!==1n) process.exit(12);"
+                      "if(b.bpk_wasm_handoff_hex(bBuf,64n)!==-1n) process.exit(13);"
+                      "if(b.bpk_wasm_boot_init()!==1n) process.exit(14);"
+                      "if(b.bpk_wasm_handoff_hex(0,64n)!==-1n) process.exit(15);"
+                      "if(b.bpk_wasm_handoff_hex(bBuf,-1n)!==-1n) process.exit(16);"
+                      "if(b.bpk_wasm_handoff_hex(bBuf,63n)!==-1n) process.exit(17);"
+                      "if(b.bpk_wasm_handoff_hex(bBuf,64n)!==64n) process.exit(18);"
+                      "const bootMeas=Buffer.from(new Uint8Array(b.memory.buffer).slice(bBuf,bBuf+64)).toString('utf8');"
+                      "if(!/^[0-9a-f]{64}$/.test(bootMeas)) process.exit(19);"
+                      "if(b.bpk_wasm_init()!==1n || b.bpk_wasm_handoff_hex(bBuf,64n)!==-1n) process.exit(20);"
+                      "const dIn=Number(d.alien_wasm_alloc(512)), dOut=Number(d.alien_wasm_alloc(4096));"
+                      "const badMan=Buffer.from(JSON.stringify({host_nonce:'short',fs_mode:'demo_fixture',now_ms:1000}));"
+                      "new Uint8Array(d.memory.buffer).set(badMan,dIn);"
+                      "if(d.os_k_boot(1n,0n,dIn,BigInt(badMan.length),dOut,4096n)!==-2n) process.exit(21);"
+                      "const freshNonce=crypto.randomBytes(32).toString('hex');"
+                      "if(freshNonce===bootMeas) process.exit(22);"
+                      "const okMan=Buffer.from(JSON.stringify({host_nonce:freshNonce,boot_meas:bootMeas,fs_mode:'demo_fixture',now_ms:1000}));"
+                      "new Uint8Array(d.memory.buffer).set(okMan,dIn);"
+                      "const rc=d.os_k_boot(1n,0n,dIn,BigInt(okMan.length),dOut,4096n);"
+                      "if(rc<=0n) process.exit(23);"
+                      "const resp=JSON.parse(Buffer.from(new Uint8Array(d.memory.buffer).slice(dOut,dOut+Number(rc))).toString('utf8'));"
+                      "if(!resp.host_token || resp.host_token.length<16) process.exit(24);"
+                      "console.log('CHAIN_OK meas='+bootMeas.slice(0,16)+' tok_len='+resp.host_token.length);"))
+             (rr (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
+                     (sh/exec-cmd (list nd "-e" js bw dw) "")
+                   (vec 1 "" "wasm32 compile failed"))))
+        (if (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rr 0) 0) (s/contains (at rr 1) "CHAIN_OK"))
+                 (cat "S7: Live 2-module bpk_wasm.wasm -> desktop_wasm.wasm handoff (rc=" (str (at rr 0)) ", err=" (at rr 2) ")") t)
+            'ok 'fail)))))
+
+;; Derive TrustKey for alien-pkg demo key k (1..8) with given role, matching tools/scripts/alien-pkg.aln demo-key.
+(def- s9-demo-tkey ((k i64) (role i64)) -> bc/TrustKey
+  (let* ((ed-s (sha256 (cat "AOST1-DEMO-ED25519-" (str k))))
+         (xi (sha256 (cat "AOST1-DEMO-MLDSA65-" (str k))))
+         (epk (res/ok-val (c/ed25519-public-key ed-s)))
+         (mpk (md/keypair-pk (res/ok-val (md/mldsa-keygen 65 xi)))))
+    (bc/make-trustkey (bc/bpk-key-id epk mpk) role epk mpk)))
+
+;; Generate n synthetic distinct role-4 STORE TrustKeys (seeded deterministically) to test >16 STORE anchors in AOST1.
+(def- s9-extra-store-tkeys ((i i64) (n i64) (acc (list bc/TrustKey))) -> (list bc/TrustKey)
+  (if (fx>= i n) (reverse acc)
+    (let* ((ed-s (sha256 (cat "S9-EXTRA-ST-ED-" (str i))))
+           (xi (sha256 (cat "S9-EXTRA-ST-ML-" (str i))))
+           (epk (res/ok-val (c/ed25519-public-key ed-s)))
+           (mpk (md/keypair-pk (res/ok-val (md/mldsa-keygen 65 xi)))))
+      (s9-extra-store-tkeys (fx+ i 1) n (cons (bc/make-trustkey (bc/bpk-key-id epk mpk) (pi/PKG-ROLE-STORE) epk mpk) acc)))))
+
+;; Insert one TrustKey into an ascending key_id-sorted list.
+(def- s9-ins-tkey ((k bc/TrustKey) (ks (list bc/TrustKey))) -> (list bc/TrustKey)
+  (cond
+    ((null ks) (list k))
+    ((bc/bpk-bytes-lt-p (bc/trustkey-key-id k) (bc/trustkey-key-id (car ks))) (cons k ks))
+    (t (cons (car ks) (s9-ins-tkey k (cdr ks))))))
+
+;; Insertion-sort TrustKeys ascending by key_id so AOST1 canonical order holds.
+(def- s9-sort-tkeys ((ks (list bc/TrustKey)) (acc (list bc/TrustKey))) -> (list bc/TrustKey)
+  (if (null ks) acc (s9-sort-tkeys (cdr ks) (s9-ins-tkey (car ks) acc))))
+
+;; Build a canonically sorted 20-anchor AOST1 file containing 17 STORE anchors (demo:3 + 16 extra STORE anchors) + 1 each PLATFORM/RELEASE/RECOVERY.
+(def- s9-write-aost20 ((path str)) -> bool (!fs !fs-ro)
+  (let* ((ancs (s9-sort-tkeys
+                 (append (list (s9-demo-tkey 1 1) (s9-demo-tkey 2 2) (s9-demo-tkey 3 4) (s9-demo-tkey 4 8))
+                         (s9-extra-store-tkeys 0 16 nil))
+                 nil))
+         (w (bc/bpk-aost1-encode (bc/make-trustanchorset 1 1 1 1 1 1 1 (sha256 "S9-AOST20-PIN") ancs))))
+    (and (fx> (len w) 0) (progn (write-file path w) t))))
+
+;; S9a + S9b: Post-v1 board-qual --spec & rotate-pub positive/negative security-boundary tests.
+(def- test-s9-bq-rot ((pkg str) (td str)) -> bool (!io !fs !fs-ro !exec)
+  (let* (;; (a) board-qual --spec (physical PASS, fixture PASS/non-certifiable, dma=0 FAIL+stderr, missing/unknown/repeated FAIL)
+         (bq-f-ok (sh/path-join td "bq_phys.spec")) (bq-f-fix (sh/path-join td "bq_fix.spec"))
+         (bq-f-bad (sh/path-join td "bq_bad.spec")) (bq-f-miss (sh/path-join td "bq_miss.spec"))
+         (bq-f-unk (sh/path-join td "bq_unk.spec")) (bq-f-rep (sh/path-join td "bq_rep.spec"))
+         (bq-core (cat "board_id alienos-evk\nfw_ver 1.0\ns1_ver 1\ntpm_profile tpm2-crb\n"
+                       "worst_case_boot_ms 2500\nwdt_budget_ms 10000\nhw_wdt_max_ms 30000\nprogress_to_confirm_ok 1\n"
+                       "s1_peak_mem_bytes 149616\npayload_bytes 2097152\nboard_mem_bound 16777216\n"
+                       "tpm_atomic_nv_ok 1\nnv_writes_per_boot 4\nmax_boots 10000\nunlock_install_nv_budget 10000\ntpm_nv_endurance 100000\n"
+                       "all_resets_via_stage1 1\nsecondary_cpu_reset_ok 1\n"
+                       "tcg_mor_locked 1\ns3_ph_disabled 1\ncrb_retire_ok 1\nnor_readback_ok 1\nvb_enforced 1\n"))
+         (_wb1 (write-file bq-f-ok (cat "qual_mode physical\ndma_reset_qualified 1\n" bq-core)))
+         (_wb2 (write-file bq-f-fix (cat "qual_mode fixture\ndma_reset_qualified 1\n" bq-core)))
+         (_wb3 (write-file bq-f-bad (cat "qual_mode physical\ndma_reset_qualified 0\n" bq-core)))
+         (_wb4 (write-file bq-f-miss (cat "qual_mode physical\n" bq-core)))
+         (_wb5 (write-file bq-f-unk (cat "qual_mode physical\ndma_reset_qualified 1\nbogus_key 1\n" bq-core)))
+         (_wb6 (write-file bq-f-rep (cat "qual_mode physical\ndma_reset_qualified 1\ndma_reset_qualified 1\n" bq-core)))
+         (bq-phys (sh/exec-cmd (list pkg "board-qual" "--spec" bq-f-ok) ""))
+         (bq-fix (sh/exec-cmd (list pkg "board-qual" "--spec" bq-f-fix) ""))
+         (bq-bad (sh/exec-cmd (list pkg "board-qual" "--spec" bq-f-bad) ""))
+         (bq-miss (sh/exec-cmd (list pkg "board-qual" "--spec" bq-f-miss) ""))
+         (bq-unk (sh/exec-cmd (list pkg "board-qual" "--spec" bq-f-unk) ""))
+         (bq-rep (sh/exec-cmd (list pkg "board-qual" "--spec" bq-f-rep) ""))
+         ;; (b) rotate-pub (positive + indep verify + duplicate/reuse/component-reuse/identity/pre-existing-dir/zero-lin/thr/17keys/collision)
+         (rot-lin (sha256 "M9-S9-ROT-LIN")) (rot-lin-hex (bc/bpk-hex rot-lin))
+         (zero-hex "0000000000000000000000000000000000000000000000000000000000000000")
+         (rot-pfx (sh/path-join td "rot1"))
+         (rp-ok (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "example.alienos.m3spine" "--rot-seq" "1"
+                                   "--device-class" "1" "--lineage" rot-lin-hex "--old-key" "demo:5" "--old-thr" "1"
+                                   "--new-key" "demo:6" "--new-thr" "1" "--store-key" "demo:3" "--out" rot-pfx) ""))
+         (rp-dup (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "example.alienos.m3spine" "--rot-seq" "1"
+                                    "--device-class" "1" "--lineage" rot-lin-hex "--old-key" "demo:5" "--old-key" "demo:5"
+                                    "--old-thr" "1" "--new-key" "demo:6" "--new-thr" "1" "--store-key" "demo:3"
+                                    "--out" (sh/path-join td "rot_dup")) ""))
+         (rp-reuse (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "example.alienos.m3spine" "--rot-seq" "1"
+                                      "--device-class" "1" "--lineage" rot-lin-hex "--old-key" "demo:3" "--old-thr" "1"
+                                      "--new-key" "demo:6" "--new-thr" "1" "--store-key" "demo:3"
+                                      "--out" (sh/path-join td "rot_reuse")) ""))
+         ;; Hybrid key file sharing demo:3's Ed25519 seed with a distinct ML-DSA seed (tests component-level STORE/PUB separation!)
+         (comp-kf (sh/path-join td "comp_ed3.key"))
+         (_wck (write-file comp-kf (cat (bc/bpk-hex (sha256 "AOST1-DEMO-ED25519-3")) "\n"
+                                        (bc/bpk-hex (sha256 "S9-DISTINCT-MLDSA-SEED")) "\n")))
+         (rp-comp (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "example.alienos.m3spine" "--rot-seq" "1"
+                                     "--device-class" "1" "--lineage" rot-lin-hex "--old-key" comp-kf "--old-thr" "1"
+                                     "--new-key" "demo:6" "--new-thr" "1" "--store-key" "demo:3"
+                                     "--out" (sh/path-join td "rot_comp")) ""))
+         (rp-id (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "example.alienos.m3spine" "--rot-seq" "1"
+                                   "--device-class" "1" "--lineage" rot-lin-hex "--old-key" "demo:5" "--old-thr" "1"
+                                   "--new-key" "demo:5" "--new-thr" "1" "--store-key" "demo:3"
+                                   "--out" (sh/path-join td "rot_id")) ""))
+         ;; Pre-existing directory at <out>.new.sig + pre-existing sibling <out>.store.sig must NEVER be deleted!
+         (occ-pfx (sh/path-join td "rot_occ"))
+         (occ-dir (cat occ-pfx ".new.sig")) (occ-keep (sh/path-join occ-dir "keep.txt")) (occ-sib (cat occ-pfx ".store.sig"))
+         (_mko (sh/mkdir-p occ-dir)) (_wko (write-file occ-keep "PRECIOUS-DATA")) (_wos (write-file occ-sib "OLD-SIBLING"))
+         (rp-occ (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "example.alienos.m3spine" "--rot-seq" "1"
+                                    "--device-class" "1" "--lineage" rot-lin-hex "--old-key" "demo:5" "--old-thr" "1"
+                                    "--new-key" "demo:6" "--new-thr" "1" "--store-key" "demo:3" "--out" occ-pfx) ""))
+         (occ-safe (and (sh/dir-p occ-dir) (sh/file-p occ-keep) (equal (read-file occ-keep) "PRECIOUS-DATA")
+                        (sh/file-p occ-sib) (equal (read-file occ-sib) "OLD-SIBLING")))
+         ;; Zero lineage, thr > n, >16 keys before loading, and --out key-file collision
+         (rp-zlin (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "example.alienos.m3spine" "--rot-seq" "1"
+                                     "--device-class" "1" "--lineage" zero-hex "--old-key" "demo:5" "--old-thr" "1"
+                                     "--new-key" "demo:6" "--new-thr" "1" "--store-key" "demo:3"
+                                     "--out" (sh/path-join td "rot_zlin")) ""))
+         (rp-thr (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "example.alienos.m3spine" "--rot-seq" "1"
+                                    "--device-class" "1" "--lineage" rot-lin-hex "--old-key" "demo:5" "--old-thr" "2"
+                                    "--new-key" "demo:6" "--new-thr" "1" "--store-key" "demo:3"
+                                    "--out" (sh/path-join td "rot_thr")) ""))
+         (rp-17k (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "example.alienos.m3spine" "--rot-seq" "1"
+                                    "--device-class" "1" "--lineage" rot-lin-hex
+                                    "--old-key" "demo:5" "--old-key" "demo:5" "--old-key" "demo:5" "--old-key" "demo:5"
+                                    "--old-key" "demo:5" "--old-key" "demo:5" "--old-key" "demo:5" "--old-key" "demo:5"
+                                    "--old-key" "demo:5" "--old-key" "demo:5" "--old-key" "demo:5" "--old-key" "demo:5"
+                                    "--old-key" "demo:5" "--old-key" "demo:5" "--old-key" "demo:5" "--old-key" "demo:5"
+                                    "--old-key" "demo:5" "--old-thr" "1" "--new-key" "demo:6" "--new-thr" "1"
+                                    "--store-key" "demo:3" "--out" (sh/path-join td "rot_17k")) ""))
+         (col-pfx (sh/path-join td "rot_col")) (col-kf (cat col-pfx ".aospr1"))
+         (_wcol (write-file col-kf (read-file comp-kf)))
+         (rp-col (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "example.alienos.m3spine" "--rot-seq" "1"
+                                    "--device-class" "1" "--lineage" rot-lin-hex "--old-key" col-kf "--old-thr" "1"
+                                    "--new-key" "demo:6" "--new-thr" "1" "--store-key" "demo:3" "--out" col-pfx) ""))
+         ;; Exclusive .lck contention refusal (pre-existing lock dir blocks publish without touching or deleting .lck)
+         (lck-pfx (sh/path-join td "rot_lck")) (lck-dir (cat lck-pfx ".lck"))
+         (_mkl (sh/mkdir-p lck-dir))
+         (rp-lck (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "example.alienos.m3spine" "--rot-seq" "1"
+                                    "--device-class" "1" "--lineage" rot-lin-hex "--old-key" "demo:5" "--old-thr" "1"
+                                    "--new-key" "demo:6" "--new-thr" "1" "--store-key" "demo:3" "--out" lck-pfx) ""))
+         (lck-safe (and (sh/dir-p lck-dir) (not (sh/exists-p (cat lck-pfx ".aospr1")))))
+         ;; Deterministic mid-publish rollback test via POSIX NAME_MAX (255 B):
+         ;; 247-byte basename -> .lck (251 B) mkdir OK, .aospr1 (254 B) + .old.sig (255 B) + .new.sig (255 B) ln OK,
+         ;; .store.sig (257 B > 255 B) ENAMETOOLONG -> rollback unlinks p1..p3 & cleans up .lck with ZERO leftover files!
+         (rb-pfx (sh/path-join td (s/repeat "r" 247)))
+         (rp-rb (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "example.alienos.m3spine" "--rot-seq" "1"
+                                   "--device-class" "1" "--lineage" rot-lin-hex "--old-key" "demo:5" "--old-thr" "1"
+                                   "--new-key" "demo:6" "--new-thr" "1" "--store-key" "demo:3" "--out" rb-pfx) ""))
+         (rp-bad-aid (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "BAD APP" "--rot-seq" "1"
+                                        "--device-class" "1" "--lineage" rot-lin-hex "--old-key" "demo:5" "--old-thr" "1"
+                                        "--new-key" "demo:6" "--new-thr" "1" "--store-key" "demo:3"
+                                        "--out" (sh/path-join td "rot_badaid")) ""))
+         (rb-clean (and (not (sh/exists-p (cat rb-pfx ".aospr1")))
+                        (not (sh/exists-p (cat rb-pfx ".old.sig")))
+                        (not (sh/exists-p (cat rb-pfx ".new.sig")))
+                        (not (sh/exists-p (cat rb-pfx ".lck")))))
+         ;; Independently re-verify the 4 emitted rotate-pub files through lib/os/pkg_install!
+         (tk-st (s9-demo-tkey 3 (pi/PKG-ROLE-STORE)))
+         (tk-o5 (s9-demo-tkey 5 (pi/PKG-ROLE-PUBLISHER)))
+         (tk-n6 (s9-demo-tkey 6 (pi/PKG-ROLE-PUBLISHER)))
+         (sk-prep (res/ok-val (pi/pkg-sig-prepare-list (list tk-st))))
+         (pin5 (res/ok-val (pi/pkg-pub-set-digest 1 (list tk-o5))))
+         (pin6 (res/ok-val (pi/pkg-pub-set-digest 1 (list tk-n6))))
+         (rot-files-ok (and (sh/file-p (cat rot-pfx ".aospr1")) (sh/file-p (cat rot-pfx ".old.sig"))
+                            (sh/file-p (cat rot-pfx ".new.sig")) (sh/file-p (cat rot-pfx ".store.sig"))))
+         (rot-indep-ok (and rot-files-ok
+                            (let ((vr (pi/pkg-verify-pub-rotation sk-prep 1 1 rot-lin
+                                                                  "example.alienos.m3spine" pin5 0
+                                                                  (list tk-o5) 1 (list tk-n6) 1
+                                                                  (read-file (cat rot-pfx ".aospr1"))
+                                                                  (read-file (cat rot-pfx ".old.sig"))
+                                                                  (read-file (cat rot-pfx ".new.sig"))
+                                                                  (read-file (cat rot-pfx ".store.sig")))))
+                              (and (res/ok-p vr) (s/contains (at rp-ok 1) (cat "new_pin=" (bc/bpk-hex pin6))))))))
+    (and
+      (chk (and (fx= (at bq-phys 0) 0) (s/contains (at bq-phys 1) "pass=1 certifiable=1")
+                (fx= (at bq-fix 0) 0) (s/contains (at bq-fix 1) "pass=1 certifiable=0")
+                (fx= (at bq-bad 0) 1) (s/contains (at bq-bad 1) "pass=0") (s/contains (at bq-bad 2) "DMA")
+                (fx= (at bq-miss 0) 1) (s/contains (at bq-miss 2) "missing or out-of-range")
+                (fx= (at bq-unk 0) 1) (s/contains (at bq-unk 2) "unknown or repeated")
+                (fx= (at bq-rep 0) 1) (s/contains (at bq-rep 2) "unknown or repeated"))
+           (cat "S9a: board-qual --spec (rc=" (str (at bq-phys 0)) "/" (str (at bq-fix 0)) "/" (str (at bq-bad 0)) "/"
+                (str (at bq-miss 0)) "/" (str (at bq-unk 0)) "/" (str (at bq-rep 0)) " err=" (at bq-bad 2) ")") t)
+      (chk (and (fx= (at rp-ok 0) 0) (s/contains (at rp-ok 1) "rotate-pub OK") rot-indep-ok
+                (fx= (at rp-dup 0) 1) (s/contains (at rp-dup 2) "duplicate key")
+                (fx= (at rp-reuse 0) 1) (s/contains (at rp-reuse 2) "STORE key or component")
+                (fx= (at rp-comp 0) 1) (s/contains (at rp-comp 2) "STORE key or component")
+                (fx= (at rp-id 0) 1) (s/contains (at rp-id 2) "identity publisher rotation")
+                (fx= (at rp-occ 0) 1) (s/contains (at rp-occ 2) "already exist") occ-safe
+                (fx= (at rp-zlin 0) 2) (s/contains (at rp-zlin 2) "usage:")
+                (fx= (at rp-thr 0) 2) (s/contains (at rp-thr 2) "usage:")
+                (fx= (at rp-17k 0) 1) (s/contains (at rp-17k 2) "more than 16")
+                (fx= (at rp-col 0) 1) (s/contains (at rp-col 2) "collides")
+                (fx= (at rp-lck 0) 1) (s/contains (at rp-lck 2) "exclusive lock mkdir failed") lck-safe
+                (fx= (at rp-rb 0) 1) (s/contains (at rp-rb 2) "ln -T failed on")
+                (fx= (at rp-bad-aid 0) 1) (s/contains (at rp-bad-aid 2) "Section 5.2 dotted grammar")
+                (s/contains (at rp-rb 2) ".store.sig") (s/contains (at rp-rb 2) "rolled back 3 created file(s)") rb-clean)
+           (cat "S9b: rotate-pub + indep verify + exclusive lock + mid-publish rollback (rc=" (str (at rp-ok 0)) "/"
+                (str (at rp-comp 0)) "/" (str (at rp-occ 0)) "/" (str (at rp-lck 0)) "/" (str (at rp-rb 0))
+                " safe=" (if occ-safe "1" "0") " rb=" (if rb-clean "1" "0") ")") t))))
+
+;; S9c + S9d: Post-v1 ota-stage & install-verify positive/negative security-boundary tests (incl. 17-STORE-anchor AOST1).
+(def- test-s9-ota-iv ((pkg str) (td str) (aost str) (sb str) (bad-slot str) (ent str)) -> bool (!io !fs !fs-ro !exec)
+  (let* (;; (c) ota-stage (valid PASS, tampered ERR_SIG, class mismatch, bad/overflow rrec, tier>31, 52-bit run-seq)
+         (ota-f (sh/path-join td "upd1.bin")) (ota-bad (sh/path-join td "upd1_bad.bin"))
+         (ota-w (if (fx> (len sb) 0) (res/ok-val (bc/bpk-update-encode sb "")) ""))
+         (_wo (if (fx> (len ota-w) 0) (write-file ota-f ota-w) nil))
+         (_wob (if (fx> (len ota-w) 0) (write-file ota-bad (res/ok-val (bc/bpk-update-encode (read-file bad-slot) ""))) nil))
+         (aosh1-hex "0101010101010101010101010101010101010101010101010101010101010101")
+         (ota-ok (sh/exec-cmd (list pkg "ota-stage" "--ota" ota-f "--anchors" aost "--device-class" "1"
+                                    "--tier" "4" "--stage1-version" "1" "--svn-floor" "1" "--rec-floor" "1"
+                                    "--max-svn" "100" "--run-seq" "1" "--run-svn" "1" "--run-schema" "1"
+                                    "--aosh1" aosh1-hex "--retained-rec-svn" "1") ""))
+         (ota-deny (sh/exec-cmd (list pkg "ota-stage" "--ota" ota-bad "--anchors" aost "--device-class" "1"
+                                      "--tier" "4" "--stage1-version" "1" "--svn-floor" "1" "--rec-floor" "1"
+                                      "--max-svn" "100" "--run-seq" "1" "--run-svn" "1" "--run-schema" "1"
+                                      "--aosh1" aosh1-hex "--retained-rec-svn" "1") ""))
+         (ota-cls (sh/exec-cmd (list pkg "ota-stage" "--ota" ota-f "--anchors" aost "--device-class" "2"
+                                     "--tier" "4" "--stage1-version" "1" "--svn-floor" "1" "--rec-floor" "1"
+                                     "--max-svn" "100" "--run-seq" "1" "--run-svn" "1" "--run-schema" "1"
+                                     "--aosh1" aosh1-hex "--retained-rec-svn" "1") ""))
+         (ota-rrec (sh/exec-cmd (list pkg "ota-stage" "--ota" ota-f "--anchors" aost "--device-class" "1"
+                                      "--tier" "4" "--stage1-version" "1" "--svn-floor" "1" "--rec-floor" "1"
+                                      "--max-svn" "100" "--run-seq" "1" "--run-svn" "1" "--run-schema" "1"
+                                      "--aosh1" aosh1-hex "--retained-rec-svn" "abc") ""))
+         (ota-rovf (sh/exec-cmd (list pkg "ota-stage" "--ota" ota-f "--anchors" aost "--device-class" "1"
+                                      "--tier" "4" "--stage1-version" "1" "--svn-floor" "1" "--rec-floor" "1"
+                                      "--max-svn" "100" "--run-seq" "1" "--run-svn" "1" "--run-schema" "1"
+                                      "--aosh1" aosh1-hex "--retained-rec-svn" "4294967296") ""))
+         (ota-tier (sh/exec-cmd (list pkg "ota-stage" "--ota" ota-f "--anchors" aost "--device-class" "1"
+                                      "--tier" "32" "--stage1-version" "1" "--svn-floor" "1" "--rec-floor" "1"
+                                      "--max-svn" "100" "--run-seq" "1" "--run-svn" "1" "--run-schema" "1"
+                                      "--aosh1" aosh1-hex "--retained-rec-svn" "1") ""))
+         ;; 52-bit --run-seq > u32 passes CLI parsing and reaches Root 4 policy denial (rc=1, ERR_POLICY), while 2^52 fails usage (rc=2)
+         (ota-seq64 (sh/exec-cmd (list pkg "ota-stage" "--ota" ota-f "--anchors" aost "--device-class" "1"
+                                       "--tier" "4" "--stage1-version" "1" "--svn-floor" "1" "--rec-floor" "1"
+                                       "--max-svn" "100" "--run-seq" "5000000000" "--run-svn" "1" "--run-schema" "1"
+                                       "--aosh1" aosh1-hex "--retained-rec-svn" "1") ""))
+         (ota-seqhi (sh/exec-cmd (list pkg "ota-stage" "--ota" ota-f "--anchors" aost "--device-class" "1"
+                                       "--tier" "4" "--stage1-version" "1" "--svn-floor" "1" "--rec-floor" "1"
+                                       "--max-svn" "100" "--run-seq" "4503599627370496" "--run-svn" "1" "--run-schema" "1"
+                                       "--aosh1" aosh1-hex "--retained-rec-svn" "1") ""))
+         ;; (d) install-verify: sig_policy=1 & 3 + 20-anchor (17 STORE) AOST1 + missing/bad resource + repeated switch + ipc refusal
+         (aost20 (sh/path-join td "aost20_17store.bin")) (_wa20 (s9-write-aost20 aost20))
+         (tk-o5 (s9-demo-tkey 5 (pi/PKG-ROLE-PUBLISHER)))
+         (pin5 (res/ok-val (pi/pkg-pub-set-digest 1 (list tk-o5))))
+         (res-f (sh/path-join td "app_res.bin")) (bad-res-f (sh/path-join td "bad_res.bin"))
+         (bad-ent-f (sh/path-join td "bad_entry.bin"))
+         (res-raw "ALIEN-M5-RESOURCE-PAYLOAD-v1\n") (_wres (write-file res-f res-raw))
+         (_wbres (write-file bad-res-f (cat "Z" (sub res-raw 1 (len res-raw)))))
+         (ent-raw (read-file ent)) (_wbent (write-file bad-ent-f (cat "X" (sub ent-raw 1 (len ent-raw)))))
+         (ent-list (list (bc/make-appentry 1 (bb/bpk-blob-cid ent-raw 65536) (len ent-raw) "main")))
+         (res-list (list (bc/make-appresource "icon" 1 0 (bb/bpk-blob-cid res-raw 65536) (len res-raw))))
+         (aosa1-f (sh/path-join td "app_sp1.aosa1")) (aosa3-f (sh/path-join td "app_sp3.aosa1"))
+         (aosa-ipc-f (sh/path-join td "app_ipc.aosa1"))
+         (s1-sig (sh/path-join td "app_sp1.store.sig")) (s1-bad (sh/path-join td "app_sp1.bad.sig"))
+         (s3-sig (sh/path-join td "app_sp3.store.sig")) (p3-sig (sh/path-join td "app_sp3.pub.sig"))
+         (sipc-sig (sh/path-join td "app_ipc.store.sig"))
+         (_wa1 (write-file aosa1-f (bc/bpk-aosa1-encode
+                                     (bc/make-appmanifest "example.alienos.m3spine" 1 0 0 1 1 65536 16 1 (bc/bpk-zero32) 2 1 0 0 1
+                                                          ent-list res-list nil nil nil nil nil "M3SpineApp"))))
+         (_wa3 (write-file aosa3-f (bc/bpk-aosa1-encode
+                                     (bc/make-appmanifest "example.alienos.m3spine" 1 0 0 1 1 65536 16 3 pin5 8 1 0 0 1
+                                                          ent-list res-list nil nil nil nil nil "M3SpineApp"))))
+         (_waipc (write-file aosa-ipc-f (bc/bpk-aosa1-encode
+                                          (bc/make-appmanifest "example.alienos.m3spine" 1 0 0 1 1 65536 16 1 (bc/bpk-zero32) 2 1 0 0 1
+                                                               ent-list res-list nil nil (list (bc/make-ipcrequest "bootd" 1))
+                                                               nil nil "M3SpineApp"))))
+         (sg1 (sh/exec-cmd (list pkg "sign" "--kind" "4" "--doc" aosa1-f "--key" "demo:3" "--out" s1-sig) ""))
+         (sg1b (sh/exec-cmd (list pkg "sign" "--kind" "4" "--doc" aosa1-f "--key" "demo:2" "--out" s1-bad) ""))
+         (sg3s (sh/exec-cmd (list pkg "sign" "--kind" "4" "--doc" aosa3-f "--key" "demo:3" "--out" s3-sig) ""))
+         (sg3p (sh/exec-cmd (list pkg "sign" "--kind" "5" "--doc" aosa3-f "--key" "demo:5" "--out" p3-sig) ""))
+         (sgipc (sh/exec-cmd (list pkg "sign" "--kind" "4" "--doc" aosa-ipc-f "--key" "demo:3" "--out" sipc-sig) ""))
+         (iv1-ok (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa1-f "--store-sig" s1-sig "--anchors" aost "--entry" ent "--resource" res-f) ""))
+         (iv1-20 (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa1-f "--store-sig" s1-sig "--anchors" aost20 "--entry" ent "--resource" res-f) ""))
+         (iv1-man (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa1-f "--store-sig" s1-sig "--anchors" aost "--manifest-only") ""))
+         (iv1-rsw (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa1-f "--store-sig" s1-sig "--anchors" aost "--manifest-only" "--manifest-only") ""))
+         (iv1-noent (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa1-f "--store-sig" s1-sig "--anchors" aost) ""))
+         (iv1-badent (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa1-f "--store-sig" s1-sig "--anchors" aost "--entry" bad-ent-f "--resource" res-f) ""))
+         (iv1-nores (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa1-f "--store-sig" s1-sig "--anchors" aost "--entry" ent) ""))
+         (iv1-badres (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa1-f "--store-sig" s1-sig "--anchors" aost "--entry" ent "--resource" bad-res-f) ""))
+         (iv1-badst (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa1-f "--store-sig" s1-bad "--anchors" aost "--entry" ent "--resource" res-f) ""))
+         (iv1-part (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa1-f "--store-sig" s1-sig "--anchors" aost "--pub-key" "demo:5") ""))
+         (iv1-pthr (sh/exec-cmd (list pkg "install-verify" "--aosa" (sh/path-join td "missing.aosa") "--store-sig" (sh/path-join td "missing.sig")
+                                      "--anchors" (sh/path-join td "missing.anc") "--pub-sig" (sh/path-join td "missing.psig")
+                                      "--pub-key" "demo:5" "--pub-thr" "2" "--manifest-only") ""))
+         (iv1-xpub (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa1-f "--store-sig" s1-sig "--anchors" aost
+                                      "--pub-sig" p3-sig "--pub-key" "demo:5" "--pub-thr" "1" "--manifest-only") ""))
+         (iv-ipc (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa-ipc-f "--store-sig" sipc-sig "--anchors" aost "--manifest-only") ""))
+         (iv3-ok (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa3-f "--store-sig" s3-sig "--anchors" aost
+                                    "--pub-sig" p3-sig "--pub-key" "demo:5" "--pub-thr" "1" "--entry" ent "--resource" res-f) ""))
+         (iv3-nopub (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa3-f "--store-sig" s3-sig "--anchors" aost "--entry" ent "--resource" res-f) ""))
+         ;; sig_policy=3 MUST refuse reusing a STORE anchor (demo:3) as --pub-key!
+         (tk-st3 (s9-demo-tkey 3 (pi/PKG-ROLE-PUBLISHER)))
+         (pin-st3 (res/ok-val (pi/pkg-pub-set-digest 1 (list tk-st3))))
+         (aosa3-st-f (sh/path-join td "app_sp3_st.aosa1"))
+         (s3-st-sig (sh/path-join td "app_sp3_st.store.sig")) (p3-st-sig (sh/path-join td "app_sp3_st.pub.sig"))
+         (_wa3st (write-file aosa3-st-f (bc/bpk-aosa1-encode
+                                          (bc/make-appmanifest "example.alienos.m3spine" 1 0 0 1 1 65536 16 3 pin-st3 8 1 0 0 1
+                                                               ent-list res-list nil nil nil nil nil "M3SpineApp"))))
+         (sg3st-s (sh/exec-cmd (list pkg "sign" "--kind" "4" "--doc" aosa3-st-f "--key" "demo:3" "--out" s3-st-sig) ""))
+         (sg3st-p (sh/exec-cmd (list pkg "sign" "--kind" "5" "--doc" aosa3-st-f "--key" "demo:3" "--out" p3-st-sig) ""))
+         (iv3-st-reuse (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa3-st-f "--store-sig" s3-st-sig "--anchors" aost
+                                          "--pub-sig" p3-st-sig "--pub-key" "demo:3" "--pub-thr" "1" "--manifest-only") "")))
+    (and
+      (chk (and (fx= (at ota-ok 0) 0) (s/contains (at ota-ok 1) "ota-stage OK")
+                (fx= (at ota-deny 0) 1) (s/contains (at ota-deny 2) "ERR_SIG")
+                (fx= (at ota-cls 0) 1) (s/contains (at ota-cls 2) "does not match AOST1")
+                (fx= (at ota-rrec 0) 2) (s/contains (at ota-rrec 2) "usage:")
+                (fx= (at ota-rovf 0) 2) (s/contains (at ota-rovf 2) "usage:")
+                (fx= (at ota-tier 0) 2) (s/contains (at ota-tier 2) "usage:")
+                (fx= (at ota-seq64 0) 1) (s/contains (at ota-seq64 2) "ERR_POLICY")
+                (fx= (at ota-seqhi 0) 2) (s/contains (at ota-seqhi 2) "usage:"))
+           (cat "S9c: ota-stage (rc=" (str (at ota-ok 0)) "/" (str (at ota-deny 0)) "/" (str (at ota-cls 0)) "/"
+                (str (at ota-rrec 0)) "/" (str (at ota-rovf 0)) "/" (str (at ota-tier 0)) "/"
+                (str (at ota-seq64 0)) "/" (str (at ota-seqhi 0)) ")") t)
+      (chk (and _wa20
+                (fx= (at sg1 0) 0) (fx= (at sg1b 0) 0) (fx= (at sg3s 0) 0) (fx= (at sg3p 0) 0) (fx= (at sgipc 0) 0)
+                (fx= (at iv1-ok 0) 0) (s/contains (at iv1-ok 1) "install-verify OK scope=full sig_policy=1")
+                (fx= (at iv1-20 0) 0) (s/contains (at iv1-20 1) "install-verify OK scope=full sig_policy=1")
+                (fx= (at iv1-man 0) 0) (s/contains (at iv1-man 1) "install-verify OK scope=manifest-only sig_policy=1")
+                (fx= (at iv1-rsw 0) 2) (s/contains (at iv1-rsw 2) "usage:")
+                (fx= (at iv1-noent 0) 1) (s/contains (at iv1-noent 2) "entry payload")
+                (fx= (at iv1-badent 0) 1) (s/contains (at iv1-badent 2) "entry payload")
+                (fx= (at iv1-nores 0) 1) (s/contains (at iv1-nores 2) "resource payload")
+                (fx= (at iv1-badres 0) 1) (s/contains (at iv1-badres 2) "resource payload")
+                (fx= (at iv1-badst 0) 1) (s/contains (at iv1-badst 2) "STORE (kind=4)")
+                (fx= (at iv1-part 0) 2) (s/contains (at iv1-part 2) "usage:")
+                (fx= (at iv1-pthr 0) 2) (s/contains (at iv1-pthr 2) "usage:")
+                (fx= (at iv1-xpub 0) 1) (s/contains (at iv1-xpub 2) "forbids")
+                (fx= (at iv-ipc 0) 1) (s/contains (at iv-ipc 2) "forbids ipc, ks, and ui")
+                (fx= (at iv3-ok 0) 0) (s/contains (at iv3-ok 1) "install-verify OK scope=full sig_policy=3")
+                (fx= (at iv3-nopub 0) 1) (s/contains (at iv3-nopub 2) "sig_policy=3 requires PUBLISHER")
+                (fx= (at sg3st-s 0) 0) (fx= (at sg3st-p 0) 0)
+                (fx= (at iv3-st-reuse 0) 1) (s/contains (at iv3-st-reuse 2) "STORE anchor key or component"))
+           (cat "S9d: install-verify sig_policy=1&3 + 20-anchor AOST1 + ipc/pthr (rc=" (str (at iv1-ok 0)) "/"
+                (str (at iv1-20 0)) "/" (str (at iv-ipc 0)) "/" (str (at iv1-pthr 0)) "/" (str (at iv3-ok 0)) "/"
+                (str (at iv3-nopub 0)) ")") t))))
+
+;; S9e: Post-v1 `build/alien-pkg inspect` positive & negative checks for AOSPR1, AOSUPD1, AOSUF1, and AOSKW1.
+(def- test-s9e-postv1-inspect ((pkg str) (td str) (slot-bytes str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((pr-f (sh/path-join td "s9e.aospr1"))
+         (pr-bad (sh/path-join td "s9e_bad.aospr1"))
+         (up-f (sh/path-join td "s9e.aosupd1"))
+         (up-bad (sh/path-join td "s9e_bad.aosupd1"))
+         (uf-f (sh/path-join td "s9e.aosuf1"))
+         (uf-bad (sh/path-join td "s9e_bad.aosuf1"))
+         (uf-bms (sh/path-join td "s9e_bms.aosuf1"))
+         (kw-f (sh/path-join td "s9e.aoskw1"))
+         (kw-bad (sh/path-join td "s9e_bad.aoskw1"))
+         (pr-w (res/ok-val (pi/pkg-aospr1-encode
+                 (pi/make-pubrotationcert "example.alienos.insp" 7 1 (sha256 "L") (sha256 "O") (sha256 "N")))))
+         (up-w (res/ok-val (bc/bpk-update-encode slot-bytes "")))
+         ;; Valid 160-byte AOSUF1 header (ver=1, gen=4, uep=2, fails=1/5, mem=16384 KiB, passes=2, lanes=1)
+         (uf-w (cat "AOSUF1" (bc/bpk-u8 0) (bc/bpk-u8 1) (sub (sha256 "UUID") 0 16)
+                    (bc/bpk-u64 4) (bc/bpk-u64 2) (bc/bpk-u64 1) (bc/bpk-u32 5) (bc/bpk-u64 100)
+                    (bc/bpk-u32 100) (bc/bpk-u32 1000) (bc/bpk-u8 1) (bc/bpk-u8 1) (bc/bpk-u16 0)
+                    (bc/bpk-u32 16384) (bc/bpk-u32 2) (bc/bpk-u32 1)
+                    (sha256 "SALT") (sub (sha256 "VTAG") 0 16) (sub (sha256 "NONCE") 0 12) (sub (sha256 "MAC") 0 16)))
+         ;; Invalid AOSUF1 header with base_ms (2000) > cap_ms (1000)
+         (uf-w-bms (cat (sub uf-w 0 60) (bc/bpk-u32 2000) (bc/bpk-u32 1000) (sub uf-w 68 160)))
+         ;; Valid AOSKW1 envelope header (ver=1, gen=9, 12B nonce + 20B ct)
+         (kw-w (cat "AOSKW1" (bc/bpk-u8 0) (bc/bpk-u8 1) (bc/bpk-u64 9)
+                    (sub (sha256 "KWN") 0 12) (sub (sha256 "KWCT") 0 20)))
+         (kw-hi (cat (sub kw-w 0 14) (bc/bpk-u8 16) (sub kw-w 15 (len kw-w))))
+         (_w1 (write-file pr-f pr-w)) (_w2 (write-file pr-bad (sub pr-w 0 20)))
+         (_w3 (write-file up-f up-w)) (_w4 (write-file up-bad (sub up-w 0 20)))
+         (_w5 (write-file uf-f uf-w)) (_w6 (write-file uf-bad (sub uf-w 0 159))) (_w6b (write-file uf-bms uf-w-bms))
+         (_w7 (write-file kw-f kw-w)) (_w8 (write-file kw-bad kw-hi))
+         (ipr (sh/exec-cmd (list pkg "inspect" pr-f) ""))
+         (iprb (sh/exec-cmd (list pkg "inspect" pr-bad) ""))
+         (iup (sh/exec-cmd (list pkg "inspect" up-f) ""))
+         (iupb (sh/exec-cmd (list pkg "inspect" up-bad) ""))
+         (iupp (sh/exec-cmd (list pkg "inspect" up-f "--partition-size" "64") ""))
+         (iuf (sh/exec-cmd (list pkg "inspect" uf-f) ""))
+         (iufb (sh/exec-cmd (list pkg "inspect" uf-bad) ""))
+         (iufm (sh/exec-cmd (list pkg "inspect" uf-bms) ""))
+         (ikw (sh/exec-cmd (list pkg "inspect" kw-f) ""))
+         (ikwb (sh/exec-cmd (list pkg "inspect" kw-bad) "")))
+    (chk (and (fx= (at ipr 0) 0) (s/contains (at ipr 1) "AOSPR1 app_id example.alienos.insp rot_seq 7")
+              (fx= (at iprb 0) 1)
+              (fx= (at iup 0) 0) (s/contains (at iup 1) "AOSUPD1 ") (s/contains (at iup 1) "sys_aosu1 ")
+              (fx= (at iupb 0) 1) (fx= (at iupp 0) 1)
+              (fx= (at iuf 0) 0) (s/contains (at iuf 1) "AOSUF1 160 B") (s/contains (at iuf 1) "backoff 100..1000ms")
+              (s/contains (at iuf 1) "argon2=16384KiB/2p/1l")
+              (fx= (at iufb 0) 1) (fx= (at iufm 0) 1)
+              (fx= (at ikw 0) 0) (s/contains (at ikw 1) "AOSKW1 ") (s/contains (at ikw 1) "gen 9 ")
+              (fx= (at ikwb 0) 1) (s/contains (at ikwb 2) "52-bit"))
+         (cat "S9e: alien-pkg inspect AOSPR1/AOSUPD1/AOSUF1/AOSKW1 + negatives (rc="
+              (str (at ipr 0)) "/" (str (at iprb 0)) "/" (str (at iup 0)) "/" (str (at iupb 0)) "/" (str (at iupp 0)) "/"
+              (str (at iuf 0)) "/" (str (at iufb 0)) "/" (str (at iufm 0)) "/"
+              (str (at ikw 0)) "/" (str (at ikwb 0)) ")") t)))
+
+;; ---------------------------------------------------------------------------
+;; S8: Live Compiled Native build/alien-pkg CLI End-to-End Test (anchors -> build -> release -> verify + sig tamper)
+;; ---------------------------------------------------------------------------
+
+;; Finds the first stat-able block device (S_IFBLK=24576) from candidates, or "" if none exists.
+(def- find-blk-dev ((ps (list str))) -> str (!fs-ro !try)
+  (if (null ps) ""
+    (let* ((p (car ps))
+           (r (xa-try (lambda () (sys-lstat p))))
+           (st (if (eq (at r 0) 'ok) (at r 1) nil)))
+      (if (and (not (null st)) (fx= (fxand (at st 2) 61440) 24576))
+        p
+        (find-blk-dev (cdr ps))))))
+
+;; Verifies alien-pkg refuses non-regular --out leaves (FIFO, AF_UNIX socket, /dev/null char dev, block dev) with "--out is invalid".
+(def- test-s8-special-out ((pkg str) (td str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((fifo-out (sh/path-join td "out.fifo"))
+         (_mkf (sh/exec-cmd (list "mkfifo" "--" fifo-out) ""))
+         (r-fifo (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                    "--key" "demo:1:1" "--key" "demo:2:2" "--out" fifo-out) ""))
+         (fifo-st (sys-lstat fifo-out))
+         (sock-out (sh/path-join td "out.sock"))
+         (lfd (unix-listen sock-out))
+         (r-sock (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                    "--key" "demo:1:1" "--key" "demo:2:2" "--out" sock-out) ""))
+         (sock-st (sys-lstat sock-out))
+         (_cl (unix-close lfd))
+         (r-dev (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                   "--key" "demo:1:1" "--key" "demo:2:2" "--out" "/dev/null") ""))
+         (blk-p (find-blk-dev (list "/dev/loop0" "/dev/vda" "/dev/sda" "/dev/nvme0n1")))
+         (blk-ok (if (fx= (len blk-p) 0) t
+                   (let ((r-blk (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                                   "--key" "demo:1:1" "--key" "demo:2:2" "--out" blk-p) "")))
+                     (and (fx= (at r-blk 0) 1) (s/contains (at r-blk 2) "--out is invalid"))))))
+    (chk (and (fx= (at r-fifo 0) 1) (s/contains (at r-fifo 2) "--out is invalid")
+              (not (null fifo-st)) (fx= (fxand (at fifo-st 2) 61440) 4096)
+              (fx= (at r-sock 0) 1) (s/contains (at r-sock 2) "--out is invalid")
+              (not (null sock-st)) (fx= (fxand (at sock-st 2) 61440) 49152)
+              (fx= (at r-dev 0) 1) (s/contains (at r-dev 2) "--out is invalid")
+              blk-ok)
+         (cat "S8b: alien-pkg --out rejects FIFO/socket/chr/blk special leaves (rfifo="
+              (str (at r-fifo 0)) " rsock=" (str (at r-sock 0)) " rdev=" (str (at r-dev 0))
+              " blk=" (if (fx= (len blk-p) 0) "none" blk-p) ")") t)))
+
+;; Create a symlink chain l1 -> target, l2 -> l1, ..., ln -> l(n-1) inside dir and return path to ln.
+(def- mk-sym-chain ((dir str) (target str) (i i64) (n i64)) -> str (!exec)
+  (let* ((cur (sh/path-join dir (cat "l" (str i))))
+         (prev (if (fx= i 1) target (sh/path-join dir (cat "l" (str (fx- i 1))))))
+         (_ln (sh/exec-cmd (list "ln" "-s" "--" prev cur) "")))
+    (if (fx>= i n) cur (mk-sym-chain dir target (fx+ i 1) n))))
+
+;; Build a deep nested directory (k levels of 240-byte segments) under base and return the deepest directory path.
+(def- mk-deep-dir ((base str) (k i64)) -> str (!fs !exec)
+  (if (fx<= k 0) base
+    (let ((nxt (sh/path-join base (s/repeat "d" 240))))
+      (progn (sh/mkdir-p nxt) (mk-deep-dir nxt (fx- k 1))))))
+
+;; S8c CLI pins: EACCES/dir/missing-parent --out refusals, .. / relative-symlink / 40-hop spec aliases,
+;; lock cleanup after successful --history-out, atomic-abort suffix, and deep-cwd ENAMETOOLONG FIFO refusal.
+(def- test-s8c-cli-pins ((pkg str) (td str) (rspec str) (aspec str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((noacc (sh/path-join td "s8c_noacc")) (_mkn (sh/mkdir-p noacc))
+         (_ch0 (sh/exec-cmd (list "chmod" "0000" "--" noacc) ""))
+         (r-ea (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                  "--key" "demo:1:1" "--key" "demo:2:2" "--out" (sh/path-join noacc "x.bin")) ""))
+         (_ch7 (sh/exec-cmd (list "chmod" "0700" "--" noacc) ""))
+         (dleaf (sh/path-join td "s8c_dleaf")) (_mkd (sh/mkdir-p dleaf))
+         (r-dl (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                  "--key" "demo:1:1" "--key" "demo:2:2" "--out" dleaf) ""))
+         (r-mp (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                  "--key" "demo:1:1" "--key" "demo:2:2" "--out" (sh/path-join td "s8c_no_parent/x.bin")) ""))
+         (subd (sh/path-join td "s8c_sub")) (_mks (sh/mkdir-p subd))
+         (dotdot-spec (cat subd "/../app.spec"))
+         (r-dd (sh/exec-cmd (list pkg "build" "--spec" dotdot-spec "--out" aspec) ""))
+         (rel-spec (sh/path-join subd "rel.spec"))
+         (_lrel (sh/exec-cmd (list "ln" "-s" "--" "../app.spec" rel-spec) ""))
+         (r-rel (sh/exec-cmd (list pkg "build" "--spec" rel-spec "--out" aspec) ""))
+         (chd (sh/path-join td "s8c_chain")) (_mkc (sh/mkdir-p chd))
+         (c40 (mk-sym-chain chd aspec 1 40))
+         (r-c40 (sh/exec-cmd (list pkg "build" "--spec" c40 "--out" aspec) ""))
+         (slot-ok (sh/path-join td "s8c_slot_ok.bin")) (ho-ok (sh/path-join td "s8c_hist_ok.txt"))
+         (r-hok (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot-ok "--first-release" "--history-out" ho-ok) ""))
+         (slot-suf (sh/path-join td "s8c_slot_suf.bin")) (ho-suf (sh/path-join td "s8c_hist_suf.txt"))
+         (_mkl (sh/mkdir-p (cat ho-suf ".lck")))
+         (r-suf (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot-suf "--first-release" "--history-out" ho-suf) ""))
+         (deep-root (sh/path-join td "s8c_deep")) (_mkdr (sh/mkdir-p deep-root))
+         (deep-cwd (mk-deep-dir deep-root 16))
+         (fifo-nm (s/repeat "f" 255))
+         (_mkdf (sh/exec-cmd (list "sh" "-c" "cd \"$1\" && mkfifo -- \"$2\"" "_" deep-cwd fifo-nm) ""))
+         (r-df (sh/exec-cmd (list "sh" "-c"
+                 "cd \"$1\" && \"$2\" anchors --epoch 1 --device-class 1 --pin zero --thr 1,1,0,0 --key demo:1:1 --key demo:2:2 --out \"$3\""
+                 "_" deep-cwd pkg fifo-nm) ""))
+         (r-df-ok (sh/exec-cmd (list "sh" "-c" "cd \"$1\" && test -p \"$2\"" "_" deep-cwd fifo-nm) ""))
+         (_rmdf (sh/exec-cmd (list "rm" "-rf" "--" deep-root) "")))
+    (chk (and (fx= (at r-ea 0) 1) (s/contains (at r-ea 2) "--out is invalid")
+              (fx= (at r-dl 0) 1) (s/contains (at r-dl 2) "--out is invalid")
+              (fx= (at r-mp 0) 1) (s/contains (at r-mp 2) "--out is invalid")
+              (fx= (at r-dd 0) 1) (s/contains (at r-dd 2) "--out names")
+              (fx= (at r-rel 0) 1) (s/contains (at r-rel 2) "--out names")
+              (fx= (at r-c40 0) 1) (s/contains (at r-c40 2) "--out names")
+              (fx= (at r-hok 0) 0) (sh/file-p slot-ok) (sh/file-p ho-ok)
+              (not (sh/exists-p (cat slot-ok ".lck"))) (not (sh/exists-p (cat ho-ok ".lck")))
+              (fx= (at r-suf 0) 1) (s/contains (at r-suf 2) "neither slot nor history was written")
+              (fx= (at r-df 0) 1) (s/contains (at r-df 2) "--out is invalid") (fx= (at r-df-ok 0) 0))
+         (cat "S8c-CLI: EACCES/dir/missing-parent/aliases/lock-cleanup/suffix/deep-cwd-FIFO (ea="
+              (str (at r-ea 0)) " dl=" (str (at r-dl 0)) " mp=" (str (at r-mp 0))
+              " hok=" (str (at r-hok 0)) " suf=" (str (at r-suf 0)) " df=" (str (at r-df 0)) ")") t)))
+
+;; Source of the live unit probe compiled against the tree's own tools/scripts/alien_pkg_m5.aln.
+(def- s8c-unit-probe-src () -> str
+  (cat
+    "(import alien_pkg_m5 :as m5)\n(import sh :as sh)\n(import str :as s)\n"
+    "(def- mk-chain ((d str) (tgt str) (i i64) (n i64)) -> str !exec\n"
+    "  (let* ((c (sh/path-join d (cat \"c\" (str i)))) (p (if (fx= i 1) tgt (sh/path-join d (cat \"c\" (str (fx- i 1)))))))\n"
+    "    (progn (sh/exec-cmd (list \"ln\" \"-s\" \"--\" p c) \"\") (if (fx>= i n) c (mk-chain d tgt (fx+ i 1) n)))))\n"
+    "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)\n"
+    "  (let* ((d (car (cdr (sys-argv))))\n"
+    "         (reg (sh/path-join d \"reg\")) (other (sh/path-join d \"other\")) (keep (sh/path-join d \"keep\"))\n"
+    "         (hl (sh/path-join d \"hl\")) (del (sh/path-join d \"del\")) (miss (sh/path-join d \"miss\"))\n"
+    "         (subd (sh/path-join d \"sub\")) (noacc (sh/path-join d \"noacc\"))\n"
+    "         (fifo (sh/path-join d \"p.fifo\")) (lreg (sh/path-join d \"lreg\")) (lsl (sh/path-join d \"lsl\"))\n"
+    "         (lck-ne (sh/path-join d \"lck_ne\")) (lck-ok (sh/path-join d \"lck_ok\"))\n"
+    "         (_ (progn (write-file reg \"A\") (write-file other \"B\") (write-file keep \"K\") (write-file del \"D\")\n"
+    "                   (sh/mkdir-p subd) (sh/mkdir-p noacc) (sh/mkdir-p lck-ne) (sh/mkdir-p lck-ok)\n"
+    "                   (write-file (sh/path-join lck-ne \"extra\") \"E\") (write-file (sh/path-join lck-ok \"1\") \"1\")\n"
+    "                   (sh/exec-cmd (list \"ln\" \"--\" reg hl) \"\") (sh/exec-cmd (list \"mkfifo\" \"--\" fifo) \"\")\n"
+    "                   (sh/exec-cmd (list \"ln\" \"-s\" \"--\" reg lreg) \"\")\n"
+    "                   (sh/exec-cmd (list \"ln\" \"-s\" \"--\" \"reg/\" lsl) \"\")\n"
+    "                   (sh/exec-cmd (list \"ln\" \"-s\" \"--\" \"../reg\" (sh/path-join subd \"rel\")) \"\")\n"
+    "                   (sh/exec-cmd (list \"chmod\" \"0000\" \"--\" noacc) \"\")))\n"
+    "         (c40 (mk-chain d reg 1 40)) (c41 (sh/path-join d \"c41\"))\n"
+    "         (_l41 (sh/exec-cmd (list \"ln\" \"-s\" \"--\" c40 c41) \"\"))\n"
+    "         (creg (m5/canon-path reg)) (csub (m5/canon-path subd))\n"
+    "         (longp (sh/path-join d (s/repeat \"p\" 1050)))\n"
+    "         (ok (and (fx= (m5/unlink-created-file miss) 0) (fx= (m5/unlink-owned-file miss reg) 0)\n"
+    "                  (fx= (m5/unlink-owned-file keep \"\") 1) (sh/file-p keep)\n"
+    "                  (fx= (m5/unlink-owned-file other reg) 1) (sh/file-p other)\n"
+    "                  (fx= (m5/unlink-owned-file hl reg) 0) (not (sh/exists-p hl)) (sh/file-p reg)\n"
+    "                  (fx= (m5/unlink-created-file del) 0) (not (sh/exists-p del))\n"
+    "                  (fx= (m5/unlink-created-file lreg) 1) (sh/symlink-p lreg)\n"
+    "                  (fx= (m5/unlink-created-file fifo) 1) (not (null (sys-lstat fifo)))\n"
+    "                  (m5/path-occupied-p (sh/path-join noacc \"x\"))\n"
+    "                  (not (m5/out-path-safe-p (sh/path-join noacc \"x\")))\n"
+    "                  (equal (m5/canon-path (sh/path-join noacc \"x\")) \"\")\n"
+    "                  (not (m5/out-path-safe-p subd)) (not (m5/out-path-safe-p (sh/path-join d \"nope/x\")))\n"
+    "                  (equal (m5/canon-path (cat subd \"/../reg\")) creg) (m5/out-path-safe-p (cat subd \"/../fresh\"))\n"
+    "                  (equal (m5/canon-path (sh/path-join subd \"rel\")) creg)\n"
+    "                  (equal (m5/canon-path (cat reg \"/\")) \"\") (equal (m5/canon-path (cat subd \"/\")) csub)\n"
+    "                  (equal (m5/canon-path lsl) \"\") (equal (m5/canon-path c40) creg) (equal (m5/canon-path c41) \"\")\n"
+    "                  (fx= (m5/cleanup-rot-lock lck-ne (sh/path-join lck-ne \"1\") (sh/path-join lck-ne \"2\")\n"
+    "                         (sh/path-join lck-ne \"3\") (sh/path-join lck-ne \"4\")) 1)\n"
+    "                  (fx= (m5/cleanup-rot-lock lck-ok (sh/path-join lck-ok \"1\") (sh/path-join lck-ok \"2\")\n"
+    "                         (sh/path-join lck-ok \"3\") (sh/path-join lck-ok \"4\")) 0)\n"
+    "                  (m5/path-occupied-p longp) (not (m5/out-path-safe-p longp))))\n"
+    "         (_ch7 (sh/exec-cmd (list \"chmod\" \"0700\" \"--\" noacc) \"\")))\n"
+    "    (if ok (progn (print \"M5_UNIT_OK\") 0) 1)))\n"))
+
+;; Compile and run the S8c unit probe against the tree's live tools/scripts/alien_pkg_m5.aln.
+(def- test-s8c-m5-unit ((root str) (td str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ud (sh/path-join td "s8c_unit")) (_mku (sh/mkdir-p ud))
+         (m5-src (read-file (sh/path-join root "tools/scripts/alien_pkg_m5.aln")))
+         (_wm (write-file (sh/path-join ud "alien_pkg_m5.aln") m5-src))
+         (psrc (sh/path-join ud "m5_probe.aln")) (pbin (sh/path-join ud "m5_probe"))
+         (_wp (write-file psrc (s8c-unit-probe-src)))
+         (rc (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                "-O1" "--file" psrc "--bin" pbin) ""))
+         (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list pbin ud) "") (list 1 "" "compile failed"))))
+    (chk (and (fx= (at rc 0) 0) (fx= (at rr 0) 0) (s/contains (at rr 1) "M5_UNIT_OK"))
+         (cat "S8c-unit: alien_pkg_m5 unlink/canon/walk/lock/ENAMETOOLONG pins (rc="
+              (str (at rc 0)) " rr=" (str (at rr 0)) " err=" (at rr 2) ")") t)))
+
+(def- test-s8-native-alien-pkg ((root str) (td str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((pkg (sh/path-join root "build/alien-pkg")))
+    (if (not (sh/exec-p pkg))
+        (chk nil "S8: build/alien-pkg native binary not found (run make build/alien-pkg)" t)
+      (let* ((aost (sh/path-join td "aost1.bin"))
+             (kern (sh/path-join td "kernel.bin"))
+             (initb (sh/path-join td "init.bin"))
+             (aosi (sh/path-join td "aosi1_t2.bin"))
+             (ent (sh/path-join td "app_entry.bin"))
+             (aspec (sh/path-join td "app.spec"))
+             (bnd (sh/path-join td "m3app.bundle"))
+             (rspec (sh/path-join td "release.spec"))
+             (slot (sh/path-join td "slot.bin"))
+             (bad-slot (sh/path-join td "slot_bad.bin"))
+             (_wk (write-file kern (s/repeat "ALIEN-M3-KERNEL-DEMO\n" 128)))
+             (_wi (write-file initb (s/repeat "ALIEN-M3-INIT-DEMO\n" 64)))
+             (_we (write-file ent (s/repeat "ALIEN-M3-APP-ENTRY\n" 64)))
+             (_wa (write-file aosi (bc/bpk-aosi1-encode
+                    (bc/make-initpolicy
+                      (list (bc/make-servicespec 3 "m3app" 1 "example.alienos.m3spine" 1 1 0 1 3 60000 100 1000 5000 10000 0 16 16 nil))
+                      100 0 1048576 0 nil nil nil nil))))
+             (_ws (write-file aspec
+                    (cat "app_id example.alienos.m3spine\n"
+                         "version 1 0 0\napp_svn 1\nmin_os_svn 1\nchunk_size 65536\n"
+                         "tier_mask 16\nisolation 1\ndom_sinks_cap 0\ndata_schema 1\n"
+                         "display_name M3SpineApp\n"
+                         "entry 1 app_entry.bin main\n")))
+             (_wr (write-file rspec
+                    (cat "kind 1\ntier 4\ntrust_epoch 1\ndevice_class 1\nrelease_seq 2\nsvn 2\nmin_stage1 1\nschema_epoch 1\n"
+                         "chunk_size 65536\nmax_tries 3\ntrial_deadline_ms 120000\nrecovery_floor 0\n"
+                         "kernel kernel.bin\ninit init.bin\naosi1 aosi1_t2.bin\nanchors aost1.bin\n"
+                         "aosp1 zero\naosbs1 zero\naosn1 zero\naosd1 zero\n"
+                         "aosh1 0101010101010101010101010101010101010101010101010101010101010101\n"
+                         "board_f_ms 0\nab 1\ntrial 1\npartition_size 1048576\nstage1_version 1\n"
+                         "svn_bound 4294967295\nrotation 0\nrecovery_slots 0\nversion_label AlienOS M3 Native\n"
+                         "bundle m3app.bundle\nkey demo:2\n")))
+             (pin-hex "39fa4a2f13e370a8d6509581d93d37fce8f15c5177dbad990aa5cfadf21d7da2")
+             (r1 (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,1"
+                                    "--pin" pin-hex "--key" "demo:1:1" "--key" "demo:2:2"
+                                    "--key" "demo:3:4" "--key" "demo:4:8" "--out" aost) ""))
+             (r2 (sh/exec-cmd (list pkg "build" "--spec" aspec "--out" bnd) ""))
+             (r3 (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot "--first-release") ""))
+             (r4 (sh/exec-cmd (list pkg "verify" "--slot" slot "--anchors" aost "--partition-size" "1048576"
+                                    "--tier" "4" "--stage1-version" "1" "--svn-bound" "4294967295") ""))
+             (r5 (sh/exec-cmd (list pkg "inspect" slot) ""))
+             ;; Flip 1 bit inside the AOSSLOT1 SigBlock signature bytes (offset 20 + n1 + 50, preserving framing!)
+             (sb (if (sh/file-p slot) (read-file slot) ""))
+             (n1 (if (fx>= (len sb) 12)
+                     (fxor (byte sb 8) (fxor (fxshl (byte sb 9) 8) (fxor (fxshl (byte sb 10) 16) (fxshl (byte sb 11) 24))))
+                   0))
+             (flip-pos (fx+ 20 (fx+ n1 50)))
+             (_wb (if (and (fx> n1 0) (fx< flip-pos (len sb)))
+                      (write-file bad-slot (cat (sub sb 0 flip-pos)
+                                                (bytes-byte (fxxor (byte sb flip-pos) 1))
+                                                (sub sb (fx+ flip-pos 1) (len sb))))
+                    nil))
+             (r6-insp (sh/exec-cmd (list pkg "inspect" bad-slot) ""))
+             (r6 (sh/exec-cmd (list pkg "verify" "--slot" bad-slot "--anchors" aost "--partition-size" "1048576"
+                                    "--tier" "4" "--stage1-version" "1" "--svn-bound" "4294967295") ""))
+             ;; Atomic --history-out checks (Codex M5 + Opus L-d): (a) existing history refuses without writing slot;
+             ;; (b) unwriteable --out directory refuses BEFORE linking history and leaves zero lock/history files;
+             ;; (c) pre-existing <ho>.lck lock directly exercises publish-release-with-history lock contention refusal.
+             (ho-exist (sh/path-join td "hist_exist.txt")) (_whe (write-file ho-exist "KEEP-EXISTING-HIST\n"))
+             (slot-no (sh/path-join td "slot_should_not_exist.bin"))
+             (r7 (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot-no "--first-release" "--history-out" ho-exist) ""))
+             (ho-rb (sh/path-join td "hist_rollback.txt"))
+             (out-dir-bad (sh/path-join td "out_is_dir")) (_mkd (sh/mkdir-p out-dir-bad))
+             (r8 (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" out-dir-bad "--first-release" "--history-out" ho-rb) ""))
+             (ho-lck (sh/path-join td "hist_locked.txt")) (_mkl (sh/mkdir-p (cat ho-lck ".lck")))
+             (slot-no2 (sh/path-join td "slot_locked_no.bin"))
+             (r9 (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot-no2 "--first-release" "--history-out" ho-lck) ""))
+             (slot-olck (sh/path-join td "slot_out_locked.bin")) (_mko (sh/mkdir-p (cat slot-olck ".lck")))
+             (ho-no2 (sh/path-join td "hist_out_locked.txt"))
+             (r9b (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot-olck "--first-release" "--history-out" ho-no2) ""))
+             (r9c (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot-olck "--first-release") ""))
+             (s8-ok (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
+                              (fx= (at r4 0) 0)
+                              (fx= (at r5 0) 0) (s/contains (at r5 1) "SLOT ") (s/contains (at r5 1) "example.alienos.m3spine")
+                              (fx> n1 0) (fx< flip-pos (len sb))
+                              (fx= (at r6-insp 0) 0) (s/contains (at r6-insp 1) "SLOT ")
+                              (not (fx= (at r6 0) 0)) (s/contains (at r6 2) "ERR_SIG")
+                              (fx= (at r7 0) 1) (not (sh/file-p slot-no)) (equal (read-file ho-exist) "KEEP-EXISTING-HIST\n")
+                              (fx= (at r8 0) 1) (not (sh/exists-p ho-rb)) (not (sh/exists-p (cat ho-rb ".lck")))
+                              (fx= (at r9 0) 1) (not (sh/exists-p ho-lck)) (not (sh/file-p slot-no2))
+                              (fx= (at r9b 0) 1) (not (sh/exists-p ho-no2)) (not (sh/file-p slot-olck))
+                              (not (sh/exists-p (cat ho-no2 ".lck")))
+                              (fx= (at r9c 0) 1) (not (sh/file-p slot-olck)))
+                         (cat "S8: Compiled native build/alien-pkg anchors/build/release/verify+tamper+atomic-hist (r1="
+                              (str (at r1 0)) " r4=" (str (at r4 0)) " r6=" (str (at r6 0))
+                              " r7=" (str (at r7 0)) " r8=" (str (at r8 0)) " r9=" (str (at r9 0))
+                              " r9b=" (str (at r9b 0)) " r9c=" (str (at r9c 0)) ")") t)))
+        (and s8-ok (test-s8-special-out pkg td) (test-s8c-cli-pins pkg td rspec aspec)
+             (test-s8c-m5-unit root td) (test-s9-bq-rot pkg td) (test-s9-ota-iv pkg td aost sb bad-slot ent)
+             (test-s9e-postv1-inspect pkg td sb))))))
+
+;; Build n valid AOSH1 AUTH time rows (when collide-last=t, row n reuses row 1's case/dot-folded host on a distinct operator).
+(def- mk-aosh-scale-times ((i i64) (n i64) (collide-last bool) (sb !strbuf)) -> str
+  (if (fx> i n) (strbuf-to-str sb)
+    (let* ((host (if (and collide-last (fx= i n)) "T1.EXAMPLE.ORG." (cat "t" (str i) ".example.org")))
+           (pk (cat (bc/bpk-u32 i) (sub (bc/bpk-zero32) 4 32)))
+           (row (cat (bc/bpk-u32 i) (bc/bpk-u8 2) (bc/bpk-u8 3) (bc/bpk-u32 i) (bc/bpk-u32 50)
+                     (bc/bpk-u16 (len host)) host (bc/bpk-u16 123) (bc/bpk-u32 0) pk)))
+      (mk-aosh-scale-times (fx+ i 1) n collide-last (strbuf-push-str! sb row)))))
+
+;; Build n valid AOSH1 raw partition rows on one medium (when overlap-last=t, row n overlaps row 1).
+(def- mk-aosh-scale-parts ((i i64) (n i64) (overlap-last bool) (sb !strbuf)) -> str
+  (if (fx> i n) (strbuf-to-str sb)
+    (let* ((poff (if (and overlap-last (fx= i n)) 4096 (fx* i 4096)))
+           (row (cat (bc/bpk-u32 i) (bc/bpk-u64 1) (bc/bpk-u32 0) (bc/bpk-u32 0)
+                     "0123456789abcdef" (bc/bpk-u64 poff) (bc/bpk-u64 4096)
+                     (bc/bpk-u32 4096) (bc/bpk-u32 4096) (bc/bpk-u32 4096)
+                     (bc/bpk-u8 0) (bc/bpk-u8 2) (bc/bpk-u64 0) (bc/bpk-u64 0) (bc/bpk-u32 0) (bc/bpk-u32 0))))
+      (mk-aosh-scale-parts (fx+ i 1) n overlap-last (strbuf-push-str! sb row)))))
+
+;; Build n AOSP1 space rows (when dup-last=t, row n repeats space name "sp1").
+(def- mk-aosp-scale-spaces ((i i64) (n i64) (dup-last bool) (sb !strbuf)) -> str
+  (if (fx> i n) (strbuf-to-str sb)
+    (let* ((nm (if (and dup-last (fx= i n)) "sp1" (cat "sp" (str i))))
+           (row (cat (bc/bpk-u64 i) (bc/bpk-u16 (len nm)) nm
+                     (bc/bpk-u64 2) (bc/bpk-u8 0) (bc/bpk-u8 0) (bc/bpk-u8 0)
+                     (bc/bpk-u64 4096) (bc/bpk-u64 4096) (bc/bpk-u32 10) (bc/bpk-u32 1024))))
+      (mk-aosp-scale-spaces (fx+ i 1) n dup-last (strbuf-push-str! sb row)))))
+
+;; Build n AOSP1 grant rows targeting spaces 551..650 (or unknown space 9999 when bad-last=t).
+(def- mk-aosp-scale-grants ((i i64) (n i64) (bad-last bool) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((dom (fx+ 2 (fx/ i 100)))
+           (sid (if (and bad-last (fx= i (fx- n 1))) 9999 (fx+ 551 (fxmod i 100))))
+           (row (cat (bc/bpk-u16 1) "a" (bc/bpk-u64 dom) (bc/bpk-u8 0) (bc/bpk-u8 0)
+                     (bc/bpk-u64 sid) (bc/bpk-u16 1) (bc/bpk-u16 1) (bc/bpk-u16 1)
+                     (bc/bpk-u8 0) (bc/bpk-u8 0) (bc/bpk-u8 0) (bc/bpk-u16 0))))
+      (mk-aosp-scale-grants (fx+ i 1) n bad-last (strbuf-push-str! sb row)))))
+
+;; Build an n-service linear requires chain for O(V+E) bpk-policy-critical-chain-ms regression.
+(def- mk-crit-chain-svcs ((i i64) (n i64) (acc (list bc/ServiceSpec))) -> (list bc/ServiceSpec)
+  (if (fx>= i n) (reverse acc)
+    (let ((reqs (if (fx> i 0) (list (fx- i 1)) nil)))
+      (mk-crit-chain-svcs (fx+ i 1) n
+        (cons (bc/make-servicespec i (cat "s" (str i)) 1 "a" 0 1 0 0 0 1 1 1 10 0 0 0 0 reqs) acc)))))
+
+;; S11: hostile 64 KiB AOSH1/AOSP1 wire-parser scale regressions & O(V+E) critical-chain regression.
+(def- test-s11-policy-wire-scale () -> bool !io
+  (let* ((wrow (cat (bc/bpk-u64 2) (bc/bpk-u32 1000) (bc/bpk-u32 0) (bc/bpk-u8 1) (bc/bpk-u8 1)))
+         (wt-ok (cat "AOSH1" (bc/bpk-u16 5) (bc/bpk-u16 0) (bc/bpk-u16 0) (bc/bpk-u16 900) (bc/bpk-u16 0)
+                     (bc/bpk-u16 1) (bc/bpk-u16 0) (bc/bpk-u16 0) (bc/bpk-u16 0)
+                     (mk-aosh-scale-times 1 900 nil (strbuf-new 65536)) wrow))
+         (wt-bad (cat "AOSH1" (bc/bpk-u16 5) (bc/bpk-u16 0) (bc/bpk-u16 0) (bc/bpk-u16 900) (bc/bpk-u16 0)
+                      (bc/bpk-u16 1) (bc/bpk-u16 0) (bc/bpk-u16 0) (bc/bpk-u16 0)
+                      (mk-aosh-scale-times 1 900 t (strbuf-new 65536)) wrow))
+         (wp-ok (cat "AOSH1" (bc/bpk-u16 5) (bc/bpk-u16 0) (bc/bpk-u16 0) (bc/bpk-u16 0) (bc/bpk-u16 0)
+                     (bc/bpk-u16 1) (bc/bpk-u16 720) (bc/bpk-u16 0) (bc/bpk-u16 0)
+                     wrow (mk-aosh-scale-parts 1 720 nil (strbuf-new 65536))))
+         (wp-bad (cat "AOSH1" (bc/bpk-u16 5) (bc/bpk-u16 0) (bc/bpk-u16 0) (bc/bpk-u16 0) (bc/bpk-u16 0)
+                      (bc/bpk-u16 1) (bc/bpk-u16 720) (bc/bpk-u16 0) (bc/bpk-u16 0)
+                      wrow (mk-aosh-scale-parts 1 720 t (strbuf-new 65536))))
+         (sp-ok (mk-aosp-scale-spaces 1 650 nil (strbuf-new 35000)))
+         (gr-ok (mk-aosp-scale-grants 0 900 nil (strbuf-new 35000)))
+         (wa-ok (cat "AOSP1" (bc/bpk-u8 0) (bc/bpk-u32 650) sp-ok (bc/bpk-u32 900) gr-ok))
+         (wa-dup (cat "AOSP1" (bc/bpk-u8 0) (bc/bpk-u32 650) (mk-aosp-scale-spaces 1 650 t (strbuf-new 35000))
+                      (bc/bpk-u32 900) gr-ok))
+         (wa-badg (cat "AOSP1" (bc/bpk-u8 0) (bc/bpk-u32 650) sp-ok
+                       (bc/bpk-u32 900) (mk-aosp-scale-grants 0 900 t (strbuf-new 35000))))
+         (p2k (bc/make-initpolicy (mk-crit-chain-svcs 0 2000 nil) 0 0 0 0 nil nil nil nil))
+         (pcyc (bc/make-initpolicy
+                 (list (bc/make-servicespec 3 "a" 1 "a" 0 1 0 0 0 1 1 1 10 0 0 0 0 (list 4))
+                       (bc/make-servicespec 4 "b" 1 "b" 0 1 0 0 0 1 1 1 10 0 0 0 0 (list 3)))
+                 0 0 0 0 nil nil nil nil)))
+    (chk (and (res/ok-p (pw/bpk-decode-aosh1-wire wt-ok))
+              (res/err-p (pw/bpk-decode-aosh1-wire wt-bad))
+              (res/ok-p (pw/bpk-decode-aosh1-wire wp-ok))
+              (res/err-p (pw/bpk-decode-aosh1-wire wp-bad))
+              (res/ok-p (pw/bpk-decode-aosp1-wire wa-ok))
+              (res/err-p (pw/bpk-decode-aosp1-wire wa-dup))
+              (res/err-p (pw/bpk-decode-aosp1-wire wa-badg))
+              (fx= (bp/bpk-policy-critical-chain-ms p2k) 20000)
+              (fx= (bp/bpk-policy-critical-chain-ms pcyc) -1))
+         "S11: 64 KiB AOSH1/AOSP1 O(N log N) decode & O(V+E) 2000-node critical-chain + cycle check" t)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
+         (td0 (sh/mktemp-dir "bpk-m3-spine")) (td (if (null td0) nil (sh/realpath-existing td0))))
+    (if (null td) (progn (print-err "[FAIL] run_os_bpk_spine_test: mktemp-dir failed") 1)
+      (let* ((g1 (test-s1-s4-alienfs-keystore-spine))
+             (g2 (test-s5-s6-desktop-init-spine))
+             (g3 (test-s7-wasm-boot-to-desktop root td))
+             (g4 (test-s8-native-alien-pkg root td))
+             (g5 (chk (let* ((mx 1152921504606846975)
+                             (pm0 (put (put (map) 2 t) 3 t))
+                             (pm-ov (ej/ej-consume-key-permits pm0 4096 mx 4096))
+                             (pm-neg (ej/ej-consume-key-permits pm0 -4096 8192 4096))
+                             (g25 (ej/make-ejgeometry 25 25 4096 1 4 4 32 "fixture-media-01" 0 102400 167936 2048))
+                             (exr (ej/ej-exec-format g25 t "fixture-journal1" 100))
+                             (exec-ok (and (res/ok-p exr)
+                                           (res/err-p (ej/ej-exec-key-write-preflight (res/ok-val exr) 4096 mx nil pm0))
+                                           (let ((rd (ej/ej-exec-read (res/ok-val exr) 0 102400)))
+                                             (and (res/ok-p (cdr rd)) (fx= (len (ej/ejreadout-bytes (res/ok-val (cdr rd)))) 102400))))))
+                        (and (fx= (ej/ej-uint "abcd" 0 -1) 0)
+                             (fx= (ej/ej-uint "abcd" mx 2) 0)
+                             (fx= (ej/ej-round-up mx 4096 mx) mx)
+                             (equal (ej/ej-pad-to "ab" 0) "ab")
+                             (res/err-p (ej/ej-key-write-preflight-ok-p 4096 mx 4096 nil t nil))
+                             (not (has pm-ov 2)) (not (has pm-ov 3))
+                             (has pm-neg 2) (has pm-neg 3)
+                             exec-ok))
+                      "S10: os_hal_flash_ej 61-bit overflow seals, key-write preflight & O(N) read" t))
+             (g6 (test-s11-policy-wire-scale))
+             (_rm (sh/rm-rf td)))
+        (cond
+          ((or (not g1) (not g2) (eq g3 'fail) (not g4) (not g5) (not g6))
+           (progn (print-err "[FAIL] run_os_bpk_spine_test: one or more cross-subsystem spine checks failed") 1))
+          ((eq g3 'skip)
+           (progn (print "[PASS-WITH-SKIPS] run_os_bpk_spine_test: S1..S6 & S8..S9 passed (S7 skipped: node absent)") 0))
+          (t
+           (progn (print "[PASS] run_os_bpk_spine_test: live AlienFS+Keystore (S1..S4), Desktop Shell+os_init P8/AOSD1/dom17 (S5..S6), 2-module Wasm32 handoff (S7) & native build/alien-pkg v1 + M5 CLI (S8..S9) OK") 0)))))))

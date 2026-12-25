@@ -31,4 +31,4 @@ Dual-tier AArch64 bring-up for AlienOS Capstone (`CAPSTONE-A64-V1`), implementin
 - `./build/alien-run --lib-dir lib tools/os_capstone_pack.aln --self-test`
 - `./build/alien-run --lib-dir lib tools/os_capstone_pack.aln --arch aarch64 --emit-policy-header /tmp/capstone_a64_policy.h`
 - `make test-os-unified-a64`
-- `./build/alien-run --lib-dir lib tests/os/run_os_hal_capstone_a64_test.aln`
+- `./build/alien-run --lib-dir lib tests/os/hal/run_os_hal_capstone_a64_test.aln`

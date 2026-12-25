@@ -226,7 +226,7 @@
        "(export-c \"reenter_inner_boom\" reenter-inner-boom () -> i64)\n"
        "(export-c \"gc_stress_check\" gc-stress-check () -> i64)\n"))
 
-;; Part 1 of Suite 3 R6 program: JPEG hex helpers and real embedded fixtures from tests/jpeg_test.aln.
+;; Part 1 of Suite 3 R6 program: JPEG hex helpers and real embedded fixtures from tests/stdlib/media/jpeg_test.aln.
 (def- src-r6-jpeg-part1 () -> str
   (cat "(import result :as res)\n"
        "(import image :as img)\n"

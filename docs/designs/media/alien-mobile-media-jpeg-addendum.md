@@ -95,7 +95,7 @@
   - Progressive (`prog = t`): iff `0 <= ss <= se <= 63`, `0 <= ah <= 13`, `0 <= al <= 13`, `(ah == 0 || ah == al + 1)`, and DC scan (`ss == 0 && se == 0`) or single-component AC scan (`ss >= 1 && ns == 1`).
 - **`(jpeg-ac-step-ok (k i64) (r i64) (se i64) (is-zrl bool)) -> bool`**, guarding ALL 4 AC write sites (`base-ac-sym`, `base-ac-reg`, `pac-first-sym`, `pac-first-dir` in `lib/jpeg_scan.aln`; zero bypass per `check-media-extraction.aln`, tested on fused and slow baseline paths, zero measured inlining overhead): domain `1 <= k <= se <= 63`.
   - `is-zrl = t` (no-write 16-zero skip): iff `r == 16 && k + 16 <= se + 1` (accepts `k = 48, se = 63`, rejects `k = 49, se = 63`). `is-zrl = nil` (write at `k + r`): iff `0 <= r <= 15 && k + r <= se`, proving `1 <= k + r <= 63` (in-bounds zigzag write).
-- **Scope:** excludes progressive history (`coef-bits` duplicate/missing refinement scans in `update-comp-bits`), refinement zero-slot skipping, `EOBRUN`, and signed-16 shifted coefficient representability, covered by `tests/jpeg_test.aln` and the 2,000-mutant suite.
+- **Scope:** excludes progressive history (`coef-bits` duplicate/missing refinement scans in `update-comp-bits`), refinement zero-slot skipping, `EOBRUN`, and signed-16 shifted coefficient representability, covered by `tests/stdlib/media/jpeg_test.aln` and the 2,000-mutant suite.
 
 ### P14: Encoder DQT Scaling & Wire-Legal Canonical Huffman Postcondition (`lib/jpeg_enc_geom.aln`, called by `lib/jpeg_enc.aln`)
 
@@ -115,7 +115,7 @@
 
 ### 5.2 Differential Decode Oracle & CMYK/YCCK Polarity Contract
 
-- **RGB/Gray:** 0-diff SHA-256 Alien `jpeg-decode` vs `libjpeg-turbo 3.1.0` (`JDCT_ISLOW`, `do_fancy_upsampling = TRUE`, `do_block_smoothing = FALSE`, on BOTH `JSIMD_FORCENONE=1` and timed SIMD) over all 49 AlienPic JPEGs (independent input SHA-256 manifest, read from repo sources, not `gen_fixtures.aln`), all golden fixtures in `tests/jpeg_test.aln`, and `photo1080_q75.jpg`, `photo12mp_prog_q85.jpg`.
+- **RGB/Gray:** 0-diff SHA-256 Alien `jpeg-decode` vs `libjpeg-turbo 3.1.0` (`JDCT_ISLOW`, `do_fancy_upsampling = TRUE`, `do_block_smoothing = FALSE`, on BOTH `JSIMD_FORCENONE=1` and timed SIMD) over all 49 AlienPic JPEGs (independent input SHA-256 manifest, read from repo sources, not `gen_fixtures.aln`), all golden fixtures in `tests/stdlib/media/jpeg_test.aln`, and `photo1080_q75.jpg`, `photo12mp_prog_q85.jpg`.
 - **CMYK/YCCK:** `lib/jpeg.aln` and `lib/jpeg_color.aln` (`row-4comp-sb`) invert (`255 - byte`) Adobe CMYK (`APP14` `"Adobe"` transform `0`) and YCCK (transform `2`) and decode non-APP14 4-component CMYK raw, matching `libjpeg-turbo` (`cinfo.saw_Adobe_marker`). The oracle inverts `JCS_CMYK` output only when `cinfo.saw_Adobe_marker` is set, checks EXIF orientation separately from pixels, and includes a non-APP14 raw-CMYK regression fixture.
 
 ### 5.3 Finite Deterministic Encode Holdout Manifest (`183` Logical Cases / `186` Case-Mode Executions)
@@ -164,6 +164,6 @@
 1. Unanimous 3/3 adversarial design approval (0C/0H/0M on core).
 2. `alien-fmt --check`, Phase 0 size caps (`<= 2,000` LOC/file, `<= 150` LOC/defun), `make check-test-hygiene`, `sync-doc-links.aln --check`.
 3. `make verify-media` (all Lean proofs incl. P12..P14 + caller-link checks in `check-media-extraction.aln`, `0 sorry`, `0 sorryAx`).
-4. `tests/jpeg_test.aln`, `tests/media/jpeg_mutants_test.aln` (`-O2` + `GC64K`), exhaustive `256^3` `rgb_ycc_convert` + R4 `u8-vec-macc-u8` parity, chunked-vs-flat mid-MCU parity, restart marker-parser tests, unstripped isolation audit + stripped Wasm32 `gzip -9n` delta gate, full `tests/media/wasm_parity_test.aln --require-wasm-rt` (512-page decode + encode probes, `256x256` `pmap-vec` 4-cell parity).
+4. `tests/stdlib/media/jpeg_test.aln`, `tests/media/jpeg_mutants_test.aln` (`-O2` + `GC64K`), exhaustive `256^3` `rgb_ycc_convert` + R4 `u8-vec-macc-u8` parity, chunked-vs-flat mid-MCU parity, restart marker-parser tests, unstripped isolation audit + stripped Wasm32 `gzip -9n` delta gate, full `tests/media/wasm_parity_test.aln --require-wasm-rt` (512-page decode + encode probes, `256x256` `pmap-vec` 4-cell parity).
 5. Full `bench/media/run.aln` with plain SIMD (`-DREQUIRE_SIMD=ON`) + portable-C (`JSIMD_FORCENONE=1`) + ASan/UBSan (`-DWITH_SIMD=OFF`) decode + 183-logical-case (186 execution) encode holdout + 2,000-mutant divergence oracle, plus `bench/media/gen_charts.aln --check` on the 23-row `alien-media-bench/3` schema.
 6. Unanimous 3-way adversarial code review (0C/0H/0M) before merging to `origin/main`.

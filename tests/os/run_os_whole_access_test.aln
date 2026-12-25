@@ -69,13 +69,13 @@
          (bundle-mods (cdr fs) (if (fx> i 0) (cons (sub (str nm) 0 i) acc) acc))))))
 
 ;; Write a temporary runner that executes the exact landed `file-import-closure-with-files` resolver from
-;; `tests/run_os_fs_modularity_test.aln` verbatim (fail-closed on missing marker, symlinks, cycles, or depth caps).
+;; `tests/os/fs/run_os_fs_modularity_test.aln` verbatim (fail-closed on missing marker, symlinks, cycles, or depth caps).
 (def- build-landed-resolver ((root str) (tdir str)) -> (res/Result str str) (!fs !try)
-  (let* ((src (read-file (sh/path-join root "tests/run_os_fs_modularity_test.aln")))
+  (let* ((src (read-file (sh/path-join root "tests/os/fs/run_os_fs_modularity_test.aln")))
          (mark ";; Compute the combined sorted transitive import closure of `paths`.")
          (idx (s/index-of src mark)))
     (if (fx< idx 0)
-      (res/Err "landed resolver marker not found in tests/run_os_fs_modularity_test.aln")
+      (res/Err "landed resolver marker not found in tests/os/fs/run_os_fs_modularity_test.aln")
       (let* ((out (sh/path-join tdir "landed_resolver.aln"))
              (tail (cat "\n(def- pr-pref ((p str) (xs (list str))) -> i64 !io\n"
                         "  (if (null xs) 0 (progn (print (cat p (car xs))) (pr-pref p (cdr xs)))))\n"
@@ -94,7 +94,7 @@
     (t (parse-resolver-out (cdr ls) ms fs))))
 
 ;; The closure of one entry: the union of the compiler bundle's modules (build/alien --expand-macros resolves exactly
-;; what the compiler links) and the landed fail-closed resolver from tests/run_os_fs_modularity_test.aln, plus its
+;; what the compiler links) and the landed fail-closed resolver from tests/os/fs/run_os_fs_modularity_test.aln, plus its
 ;; resolved files. Returns (error modules files).
 (def- entry-closure ((root str) (resolver str) (path str) (lib str) (tdir str)) -> (list any) (!fs !exec !try)
   (let* ((out (sh/path-join tdir (cat (last-seg path) ".expanded.aln")))
@@ -121,7 +121,7 @@
   (cond ((null xs) acc) ((has m (car xs)) (keep-in (cdr xs) m (cons (car xs) acc))) (t (keep-in (cdr xs) m acc))))
 
 ;; Section 8 item 1: every protected closure (compiler-exact, reusing the landed fail-closed resolver from
-;; tests/run_os_fs_modularity_test.aln) is clean and non-empty; the negative probe (a T1 scratch entry importing
+;; tests/os/fs/run_os_fs_modularity_test.aln) is clean and non-empty; the negative probe (a T1 scratch entry importing
 ;; os.whole_access) is reported forbidden. Returns (ok . protected-files).
 (def- test-closures ((root str) (tdir str)) -> (pair bool (list str)) (!io !fs !exec !try)
   (let ((rr (build-landed-resolver root tdir)))
@@ -187,9 +187,9 @@
       (equal p "lib/os/whole_audit_v3.aln") (equal p "lib/os/whole_audit_v4.aln")
       (equal p "lib/os/whole_v4_access.aln") (equal p "lib/os/whole_wl_v4_access.aln")
       (equal p "lib/os/vault_whole_bridge.aln")
-      (equal p "tests/os/run_os_capstone_aosw3_test.aln") (equal p "tests/os/run_os_capstone_aosw4_test.aln")
+      (equal p "tests/os/capstone/run_os_capstone_aosw3_test.aln") (equal p "tests/os/capstone/run_os_capstone_aosw4_test.aln")
       (equal p "tests/os/net/run_os_net_wl_v4_composition_test.aln")
-      (equal p "tests/os/run_os_vault_integrations_test.aln")
+      (equal p "tests/os/vault/run_os_vault_integrations_test.aln")
       (and (or (s/starts-with p "tests/run_os_whole_") (s/starts-with p "tests/os/run_os_whole_")) (s/ends-with p "_test.aln"))))
 
 ;; Run git -C root with args; returns (exit stdout stderr).

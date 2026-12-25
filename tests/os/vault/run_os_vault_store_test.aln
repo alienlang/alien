@@ -1,0 +1,661 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; tests/os/vault/run_os_vault_store_test.aln -- AlienKey Wave av-1 Encrypted AOSVLT1 Store,
+;;; CAS A/B Persistence, Digest-Only Recovery, RFC 6238 TOTP, WebAuthn (Ed25519 + P-256),
+;;; Independent OpenSSL/Python Verifier, Counter Exhaustion & Wasm32 Parity Test Suite.
+;;;
+;;; Specification: docs/ALIEN-OS-VAULT-DESIGN.md Sections 4 & 9 (Wave av-1).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import crypto :as cr)
+(import crypto_safe :as cs)
+(import crypto_p256 :as p256)
+(import webauth :as wa)
+(import os.vault_ui_abi :as ui)
+(import os.vault_abi :as abi)
+(import os.vault_profiles :as prof)
+(import os.vault_store :as vs)
+
+;; Pass/fail tally in pure (pair i64 i64).
+(def- chk ((b (pair i64 i64)) (ok bool) (lbl str)) -> (pair i64 i64) !io
+  (if ok
+    (cons (fx+ (car b) 1) (cdr b))
+    (progn (print-err (cat "  [FAIL] " lbl)) (cons (car b) (fx+ (cdr b) 1)))))
+
+(def- chk-eq ((b (pair i64 i64)) (got any) (want any) (lbl str)) -> (pair i64 i64) !io
+  (if (equal got want)
+    (cons (fx+ (car b) 1) (cdr b))
+    (progn (print-err (cat "  [FAIL] " lbl " got=" (str got) " want=" (str want)))
+           (cons (car b) (fx+ (cdr b) 1)))))
+
+;; Deterministic SHA-256 CTR DRBG for reproducible golden vectors and Native==Wasm32 parity.
+(def- make-det-rng ((seed str)) -> (fn (i64 str) (res/Result str str))
+  (lambda ((n i64) (lbl str)) -> (res/Result str str)
+    (cr/hkdf-sha256 seed lbl "alienkey-drbg-v1" n)))
+
+;; Flip 1 bit at byte index idx of string s.
+(def- flip-byte ((s str) (idx i64)) -> str
+  (cat (sub s 0 idx) (bytes-byte (fxxor (byte s idx) 1)) (sub s (fx+ idx 1) (len s))))
+
+;; Build a fast test-KDF policy (AOSVP1 T2-Testbed profile 11 with test_kdf enabled for rapid negative loops).
+(def- make-fast-test-policy () -> abi/VaultPolicy
+  (abi/make-vaultpolicy 11 (fxor (abi/AOSVP1-FLAG-TEST-KDF) (abi/AOSVP1-FLAG-DEV-LOOPBACK))
+                        64 32768 1 8 1 3 900000 (list 13) nil 0))
+
+;; ---------------------------------------------------------------------------
+;; 1. Core Lifecycle, Production KDF, CRUD, Monotonic IDs, Rotation & Reuse Audit
+;; ---------------------------------------------------------------------------
+
+(def- run-lifecycle-tests ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (make-det-rng "av1-lifecycle"))
+         (prod-pol (prof/vlt-demo-policy-t3-wasm))
+         ;; Production KDF test: real Argon2id(19456 KiB, t=2, p=1) init + unlock!
+         (p-init (vs/vlt-store-init-new (vs/vlt-backend-empty) prod-pol "Correct-Horse-42!"
+                                        0 19456 2 1 rng))
+         (b1 (chk b (res/ok-p p-init) "prod Argon2id(19456,2,1) vault_init_new"))
+         (be-p (car (res/ok-val p-init)))
+         (sp0 (cdr (res/ok-val p-init)))
+         (sp-wiped (vs/vlt-store-lock-wipe! sp0))
+         (b2 (chk b1 (and (vs/vaultunlockedsession-wiped sp-wiped)
+                          (res/err-p (vs/vlt-store-list-entries sp-wiped))) "lock-wipe blocks access"))
+         (b3 (chk b2 (res/err-p (vs/vlt-store-unlock be-p prod-pol "Wrong-Pass!" rng)) "wrong pass rejected"))
+         (sp1 (vs/vlt-store-unlock be-p prod-pol "Correct-Horse-42!" rng))
+         (b4 (chk b3 (res/ok-p sp1) "prod Argon2id unlock succeeds"))
+         (_w1 (vs/vlt-store-lock-wipe! (res/ok-val sp1)))
+         ;; Pre-auth KDF ceiling checks (CS-V1)
+         (b5 (chk b4 (res/err-p (vs/vlt-store-init-new (vs/vlt-backend-empty) prod-pol "pw"
+                                                       (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng))
+                  "prod rejects test_kdf flag"))
+         (b6 (chk b5 (res/err-p (vs/vlt-store-init-new (vs/vlt-backend-empty) prod-pol "pw"
+                                                       0 1024 2 1 rng)) "prod rejects mem < 19456"))
+         (b7 (chk b6 (res/err-p (vs/vlt-store-init-new (vs/vlt-backend-empty) prod-pol "pw"
+                                                       0 65536 2 1 rng)) "prod rejects mem > 32768"))
+         (b8 (chk b7 (res/err-p (vs/vlt-store-init-new (vs/vlt-backend-empty) prod-pol "pw"
+                                                       0 19456 2 2 rng)) "T3-Wasm rejects lanes > 1"))
+         (b9 (chk b8 (res/err-p (vs/vlt-store-init-new (vs/vlt-backend-empty)
+                                                       (prof/vlt-demo-policy-t2-tpm) "pw"
+                                                       (abi/AOSVLT1-FLAG-TPM) 19456 2 1 rng))
+                  "TPM-bound fails closed ERR_NOSYS pending PREREQ-KS")))
+    (run-crud-and-rotation-tests b9)))
+
+(def- run-crud-and-rotation-tests ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (make-det-rng "av1-crud"))
+         (pol (make-fast-test-policy))
+         (init-r (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "InitPass#1"
+                                                    (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (be0 (car init-r)) (s0 (cdr init-r))
+         ;; Create 3 entries: Site Password (reused + weak), Site Password (same reuse), OS Wi-Fi
+         (e1 (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 1 1 0 1000
+               0 0 0 0 0 0 0 0 0 "GitHub" "octocat" "https://github.com" "/session" "" "" "" "shortpw"))
+         (e2 (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 1 1 0 1001
+               0 0 0 0 0 0 0 0 0 "GitLab" "octocat" "https://gitlab.com" "/users/sign_in" "" "" "" "shortpw"))
+         (e3 (abi/make-vaultplainentry (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-WIFI) 3 0 0 0 1002
+               0 0 0 0 0 0 0 0 7 "Studio-5G" "" "os://wifi/studio-5g" "" "" "" "" "wpa3-sae-passphrase-99"))
+         (c1 (res/ok-val (vs/vlt-store-create-entry be0 s0 e1 rng)))
+         (id1 (car (car c1))) (be1 (cdr (car c1))) (s1 (cdr c1))
+         (c2 (res/ok-val (vs/vlt-store-create-entry be1 s1 e2 rng)))
+         (id2 (car (car c2))) (be2 (cdr (car c2))) (s2 (cdr c2))
+         (c3 (res/ok-val (vs/vlt-store-create-entry be2 s2 e3 rng)))
+         (id3 (car (car c3))) (be3 (cdr (car c3))) (s3 (cdr c3))
+         (b1 (chk b (and (fx= id1 1) (fx= id2 2) (fx= id3 3)) "create assigns 1,2,3"))
+         ;; RAM-only health audit detects 2 weak + 2 reused!
+         (hr (res/ok-val (vs/vlt-audit-health s3)))
+         (b2 (chk b1 (and (fx= (vs/vaulthealthreport-total-entries hr) 3)
+                          (fx= (vs/vaulthealthreport-weak-count hr) 2)
+                          (fx= (vs/vaulthealthreport-reused-count hr) 2)) "RAM-only reuse/weak audit"))
+         ;; Meta-only update preserves policy_ver=1; sensitive update bumps policy_ver -> 2; stale rejected!
+         (e1-meta (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 1 2 0 1010
+                    0 0 0 0 0 0 0 0 0 "GitHub Prod" "octocat" "https://github.com" "/session" "" "" "" "shortpw"))
+         (u1 (res/ok-val (vs/vlt-store-update-entry be3 s3 1 1 t e1-meta rng)))
+         (be4 (car u1)) (s4 (cdr u1))
+         (o1 (res/ok-val (vs/vlt-store-open-entry s4 1)))
+         (b3 (chk-eq b2 (abi/vaultwirerecord-policy-ver (car o1)) 1 "meta-only preserves policy_ver=1"))
+         (e1-sens (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 1 2 0 1020
+                    0 0 0 0 0 0 0 0 0 "GitHub Prod" "octocat" "https://github.com" "/session" "" "" "" "Str0ng!Pass#2026"))
+         (u2 (res/ok-val (vs/vlt-store-update-entry be4 s4 1 1 nil e1-sens rng)))
+         (be5 (car u2)) (s5 (cdr u2))
+         (o2 (res/ok-val (vs/vlt-store-open-entry s5 1)))
+         (b4 (chk b3 (and (fx= (abi/vaultwirerecord-policy-ver (car o2)) 2)
+                          (equal (abi/vaultplainentry-secret (cdr o2)) "Str0ng!Pass#2026"))
+                  "sensitive update bumps policy_ver=2"))
+         (b5 (chk b4 (res/err-p (vs/vlt-store-update-entry be5 s5 1 1 nil e1-sens rng))
+                  "stale base policy_ver rejected"))
+         ;; Delete highest entry (id=3) -> next create MUST assign id=4 (monotonic, never reuses 3!)
+         (d3 (res/ok-val (vs/vlt-store-delete-entry be5 s5 3 1 rng)))
+         (be6 (car d3)) (s6 (cdr d3))
+         (c4 (res/ok-val (vs/vlt-store-create-entry be6 s6 e3 rng)))
+         (id4 (car (car c4))) (be7 (cdr (car c4))) (s7 (cdr c4))
+         (b6 (chk-eq b5 id4 4 "delete highest never reuses entry_id (assigns 4)"))
+         ;; Passphrase & VMK rotation (CS-V2): old pass fails, old session wiped, new pass opens all entries!
+         (rot (res/ok-val (vs/vlt-store-rotate-passphrase! be7 s7 "Rotated#Pass#2026"
+                                                           (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (be8 (car rot)) (s-old-wiped (cdr rot))
+         (b7 (chk b6 (vs/vaultunlockedsession-wiped s-old-wiped) "rotation wipes old VMK session"))
+         (b8 (chk b7 (res/err-p (vs/vlt-store-unlock be8 pol "InitPass#1" rng)) "old passphrase fails after rotation"))
+         (s8 (res/ok-val (vs/vlt-store-unlock be8 pol "Rotated#Pass#2026" rng)))
+         (o8 (res/ok-val (vs/vlt-store-open-entry s8 1)))
+         (b9 (chk-eq b8 (abi/vaultplainentry-secret (cdr o8)) "Str0ng!Pass#2026" "rotated vault decrypts entries"))
+         ;; Password generator check
+         (gp (res/ok-val (vs/vlt-generate-password 24 t t t t rng)))
+         (b10 (chk b9 (and (fx= (len gp) 24) (abi/vlt-text-ascii-p gp 64)) "CSPRNG password generator 24 B"))
+         (_w8 (vs/vlt-store-lock-wipe! s8)))
+    b10))
+
+;; ---------------------------------------------------------------------------
+;; 2. Tamper, Same-Gen Alternate, Orphan Genesis, CAS Mismatch & Digest Recovery
+;; ---------------------------------------------------------------------------
+
+;; Unwrap non-nil anchor/slot in tests (fails loudly if nil).
+(def- req-anc ((a (? vs/VaultStoreAnchor))) -> vs/VaultStoreAnchor
+  (if (null a) (vs/make-vaultstoreanchor 0 0 "") a))
+
+(def- req-str ((s (? str))) -> str
+  (if (null s) "" s))
+
+(def- run-tamper-and-cas-tests ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (make-det-rng "av1-tamper"))
+         (pol (make-fast-test-policy))
+         (init-r (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "TamperPass#1"
+                                                    (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (be0 (car init-r)) (s0 (cdr init-r))
+         (e1 (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 1 0 0 2000
+               0 0 0 0 0 0 0 0 0 "Bank" "alice" "https://bank.example" "/login" "" "" "" "bank-pw-9999"))
+         (c1 (res/ok-val (vs/vlt-store-create-entry be0 s0 e1 rng)))
+         (be1 (cdr (car c1))) (s1 (cdr c1))
+         (anc1 (req-anc (vs/vaultslotbackend-anchor be1)))
+         (sl1 (vs/vaultstoreanchor-slot anc1))
+         (raw1 (req-str (if (fx= sl1 0) (vs/vaultslotbackend-slot0 be1) (vs/vaultslotbackend-slot1 be1))))
+         ;; Tamper 1: flip trailing header_tag byte -> fails digest AND fails tag if anchor re-hashed!
+         (bad-tag (flip-byte raw1 (fx- (len raw1) 1)))
+         (be-bad-dig (vs/make-vaultslotbackend (vs/STORE-READY) anc1
+                       (if (fx= sl1 0) bad-tag (vs/vaultslotbackend-slot0 be1))
+                       (if (fx= sl1 1) bad-tag (vs/vaultslotbackend-slot1 be1))
+                       (vs/vaultslotbackend-vault-uuid be1) 0))
+         (be-bad-tag (vs/make-vaultslotbackend (vs/STORE-READY)
+                       (vs/make-vaultstoreanchor sl1 (vs/vaultstoreanchor-vault-gen anc1) (cr/sha256 bad-tag))
+                       (if (fx= sl1 0) bad-tag (vs/vaultslotbackend-slot0 be1))
+                       (if (fx= sl1 1) bad-tag (vs/vaultslotbackend-slot1 be1))
+                       (vs/vaultslotbackend-vault-uuid be1) 0))
+         ;; Tamper 2: truncate 1 byte
+         (trunc (sub raw1 0 (fx- (len raw1) 1)))
+         (be-trunc (vs/make-vaultslotbackend (vs/STORE-READY)
+                     (vs/make-vaultstoreanchor sl1 (vs/vaultstoreanchor-vault-gen anc1) (cr/sha256 trunc))
+                     (if (fx= sl1 0) trunc (vs/vaultslotbackend-slot0 be1))
+                     (if (fx= sl1 1) trunc (vs/vaultslotbackend-slot1 be1))
+                     (vs/vaultslotbackend-vault-uuid be1) 0))
+         ;; Tamper 3: flip 1 byte inside wrapped_vmk (offset 84)
+         (bad-vmk (flip-byte raw1 84))
+         (be-bad-vmk (vs/make-vaultslotbackend (vs/STORE-READY)
+                       (vs/make-vaultstoreanchor sl1 (vs/vaultstoreanchor-vault-gen anc1) (cr/sha256 bad-vmk))
+                       (if (fx= sl1 0) bad-vmk (vs/vaultslotbackend-slot0 be1))
+                       (if (fx= sl1 1) bad-vmk (vs/vaultslotbackend-slot1 be1))
+                       (vs/vaultslotbackend-vault-uuid be1) 0))
+         ;; Tamper 4: flip 1 byte inside record ciphertext (near end - 24)
+         (bad-rec (flip-byte raw1 (fx- (len raw1) 24)))
+         (be-bad-rec (vs/make-vaultslotbackend (vs/STORE-READY)
+                       (vs/make-vaultstoreanchor sl1 (vs/vaultstoreanchor-vault-gen anc1) (cr/sha256 bad-rec))
+                       (if (fx= sl1 0) bad-rec (vs/vaultslotbackend-slot0 be1))
+                       (if (fx= sl1 1) bad-rec (vs/vaultslotbackend-slot1 be1))
+                       (vs/vaultslotbackend-vault-uuid be1) 0))
+         ;; Tamper 5: same-gen alternate image (create a distinct valid image at same gen 2, swap into slot!)
+         (e2-alt (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 1 0 0 2001
+                   0 0 0 0 0 0 0 0 0 "Alt" "bob" "https://alt.example" "/login" "" "" "" "alt-pw-88888"))
+         (c1-alt (res/ok-val (vs/vlt-store-create-entry be0 s0 e2-alt rng)))
+         (be-alt (cdr (car c1-alt)))
+         (raw-alt (if (fx= sl1 0) (vs/vaultslotbackend-slot0 be-alt) (vs/vaultslotbackend-slot1 be-alt)))
+         (be-same-gen (vs/make-vaultslotbackend (vs/STORE-READY) anc1
+                        (if (fx= sl1 0) raw-alt (vs/vaultslotbackend-slot0 be1))
+                        (if (fx= sl1 1) raw-alt (vs/vaultslotbackend-slot1 be1))
+                        (vs/vaultslotbackend-vault-uuid be1) 0))
+         ;; Orphan slot without anchor -> genesis refuses with ERR_CORRUPT!
+         (be-orphan (vs/make-vaultslotbackend (vs/STORE-ABSENT) nil raw1 nil nil 0))
+         ;; CAS mismatch -> rejected & anchor untouched!
+         (be-cas-bad (vs/vlt-backend-set-cas-mode be1 (vs/CAS-MODE-MISMATCH)))
+         ;; STORE-UNCERTAIN -> unlock refused until digest-only reconcile (works WITHOUT VMK!), then unlock succeeds!
+         (be-unc (vs/vlt-backend-mark-uncertain be1))
+         (be-unc-rec (res/ok-val (vs/vlt-backend-reconcile-uncertain be-unc)))
+         (be-unc-corrupt (vs/vlt-backend-mark-uncertain be-bad-dig))
+         (b1 (chk b (res/err-p (vs/vlt-store-unlock be-bad-dig pol "TamperPass#1" rng)) "anchor digest tamper rejected"))
+         (b2 (chk b1 (res/err-p (vs/vlt-store-unlock be-bad-tag pol "TamperPass#1" rng)) "header_tag tamper rejected"))
+         (b3 (chk b2 (res/err-p (vs/vlt-store-unlock be-trunc pol "TamperPass#1" rng)) "truncated image rejected"))
+         (b4 (chk b3 (res/err-p (vs/vlt-store-unlock be-bad-vmk pol "TamperPass#1" rng)) "wrapped_vmk tamper rejected"))
+         (b5 (chk b4 (res/err-p (vs/vlt-store-unlock be-bad-rec pol "TamperPass#1" rng)) "record ct tamper rejected"))
+         (b6 (chk b5 (res/err-p (vs/vlt-store-unlock be-same-gen pol "TamperPass#1" rng)) "same-gen alternate image rejected"))
+         (b7 (chk b6 (res/err-p (vs/vlt-store-init-new be-orphan pol "TamperPass#1"
+                                                       (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng))
+                  "orphan slot genesis rejected (ERR_CORRUPT)"))
+         (b8 (chk b7 (res/err-p (vs/vlt-store-create-entry be-cas-bad s1 e2-alt rng)) "CAS mismatch rejected"))
+         (b9 (chk b8 (res/err-p (vs/vlt-store-unlock be-unc pol "TamperPass#1" rng)) "STORE-UNCERTAIN blocks unlock"))
+         (b10 (chk b9 (and (fx= (vs/vaultslotbackend-status be-unc-rec) (vs/STORE-READY))
+                           (res/ok-p (vs/vlt-store-unlock be-unc-rec pol "TamperPass#1" rng)))
+                   "digest-only reconcile unlocks cleanly without VMK"))
+         (b11 (chk b10 (res/err-p (vs/vlt-backend-reconcile-uncertain be-unc-corrupt))
+                   "corrupt STORE-UNCERTAIN fails reconcile"))
+         (_w1 (vs/vlt-store-lock-wipe! s1)))
+    b11))
+
+;; ---------------------------------------------------------------------------
+;; 3. RFC 6238 TOTP (SHA-1, SHA-256, SHA-512), WebAuthn (Ed25519 + P-256) & OpenSSL Verifier
+;; ---------------------------------------------------------------------------
+
+(def- run-totp-and-webauthn-tests ((b (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
+  (let* ((rng (make-det-rng "av1-webauth"))
+         (pol (make-fast-test-policy))
+         (init-r (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "AuthPass#1"
+                                                    (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (be0 (car init-r)) (s0 (cdr init-r))
+         ;; RFC 6238 Appendix B standard seeds at t = 59s (digits=8, period=30):
+         ;; SHA-1 (20B): 94287082, SHA-256 (32B): 46119246, SHA-512 (64B): 90693936
+         (s-sha1 "12345678901234567890")
+         (s-sha256 "12345678901234567890123456789012")
+         (s-sha512 "1234567890123456789012345678901234567890123456789012345678901234")
+         (et1 (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-TOTP) 3 1 0 0 3000
+                0 0 0 0 (abi/VLT-TOTP-LEGACY) 30 8 0 0 "TOTP-SHA1" "u" "https://rfc.example" "/otp" "" "" "" s-sha1))
+         (et2 (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-TOTP) 3 1 0 0 3001
+                0 0 0 0 (abi/VLT-TOTP-SHA256) 30 8 0 0 "TOTP-SHA256" "u" "https://rfc.example" "/otp" "" "" "" s-sha256))
+         (et3 (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-TOTP) 3 1 0 0 3002
+                0 0 0 0 (abi/VLT-TOTP-SHA512) 30 8 0 0 "TOTP-SHA512" "u" "https://rfc.example" "/otp" "" "" "" s-sha512))
+         (c1 (res/ok-val (vs/vlt-store-create-entry be0 s0 et1 rng)))
+         (c2 (res/ok-val (vs/vlt-store-create-entry (cdr (car c1)) (cdr c1) et2 rng)))
+         (c3 (res/ok-val (vs/vlt-store-create-entry (cdr (car c2)) (cdr c2) et3 rng)))
+         (be3 (cdr (car c3))) (s3 (cdr c3))
+         (b1 (chk-eq b (res/ok-val (vs/vlt-compute-totp-code s3 1 59000 59500)) "94287082" "RFC 6238 TOTP SHA-1 t=59"))
+         (b2 (chk-eq b1 (res/ok-val (vs/vlt-compute-totp-code s3 2 59000 59500)) "46119246" "RFC 6238 TOTP SHA-256 t=59"))
+         (b3 (chk-eq b2 (res/ok-val (vs/vlt-compute-totp-code s3 3 59000 59500)) "90693936" "RFC 6238 TOTP SHA-512 t=59"))
+         (b4 (chk b3 (res/err-p (vs/vlt-compute-totp-code s3 2 29500 30500)) "TOTP rejects straddling step interval"))
+         ;; WebAuthn Passkeys: Ed25519 (COSE -8) AND P-256 (COSE -7 low-S DER)!
+         (pk-ed (res/ok-val (vs/vlt-passkey-create be3 s3 "GitHub Ed25519" "octocat"
+                                                   "https://github.com" "github.com" "uid-1"
+                                                   (abi/VLT-PK-ED25519) t 4000 rng)))
+         (cr-ed (car (car pk-ed))) (be4 (cdr (car pk-ed))) (s4 (cdr pk-ed))
+         (pk-p256 (res/ok-val (vs/vlt-passkey-create be4 s4 "Bank P-256" "alice"
+                                                     "https://login.bank.example" "bank.example" "uid-2"
+                                                     (abi/VLT-PK-ES256) t 4001 rng)))
+         (cr-p2 (car (car pk-p256))) (be5 (cdr (car pk-p256))) (s5 (cdr pk-p256))
+         (b5 (chk b4 (res/err-p (vs/vlt-passkey-create be5 s5 "BadRP" "x" "https://evil.com"
+                                                       "bank.example" "u" (abi/VLT-PK-ES256) t 4002 rng))
+                  "WebAuthn create rejects mismatched rp_id"))
+         (chal "0123456789abcdef0123456789abcdef")
+         ;; UV=required MUST fail closed (v1 emits truthful flags=0x01 UP=1 UV=0)
+         (b6 (chk b5 (res/err-p (vs/vlt-passkey-assert be5 s5 (vs/vaultwebauthncreateresult-entry-id cr-ed)
+                                                       "github.com" "https://github.com" chal
+                                                       (vs/vaultwebauthncreateresult-cred-id cr-ed) t rng))
+                  "WebAuthn assert refuses UV=required"))
+         ;; Durable CAS failure MUST abort BEFORE signing (sign_count stays 0)!
+         (b7 (chk b6 (res/err-p (vs/vlt-passkey-assert (vs/vlt-backend-set-cas-mode be5 (vs/CAS-MODE-MISMATCH))
+                                                       s5 (vs/vaultwebauthncreateresult-entry-id cr-ed)
+                                                       "github.com" "https://github.com" chal
+                                                       (vs/vaultwebauthncreateresult-cred-id cr-ed) nil rng))
+                  "WebAuthn CAS failure aborts before signing"))
+         ;; Real assertions: Ed25519 (sign_count=1) & P-256 (sign_count=1)
+         (as-ed (res/ok-val (vs/vlt-passkey-assert be5 s5 (vs/vaultwebauthncreateresult-entry-id cr-ed)
+                                                   "github.com" "https://github.com" chal
+                                                   (vs/vaultwebauthncreateresult-cred-id cr-ed) nil rng)))
+         (ar-ed (car (car as-ed))) (be6 (cdr (car as-ed))) (s6 (cdr as-ed))
+         (as-p2 (res/ok-val (vs/vlt-passkey-assert be6 s6 (vs/vaultwebauthncreateresult-entry-id cr-p2)
+                                                   "bank.example" "https://login.bank.example" chal
+                                                   (vs/vaultwebauthncreateresult-cred-id cr-p2) nil rng)))
+         (ar-p2 (car (car as-p2))) (be7 (cdr (car as-p2))) (s7 (cdr as-p2))
+         (b8 (chk b7 (and (fx= (vs/vaultwebauthnassertresult-sign-count ar-ed) 1)
+                          (fx= (vs/vaultwebauthnassertresult-sign-count ar-p2) 1)
+                          (cs/verify-ed25519 (res/ok-val (cs/ed25519-verify-key (vs/vaultwebauthncreateresult-pub-key-raw cr-ed)))
+                                             (cat (vs/vaultwebauthnassertresult-authenticator-data ar-ed)
+                                                  (vs/vaultwebauthnassertresult-client-data-hash ar-ed))
+                                             (vs/vaultwebauthnassertresult-signature ar-ed))
+                          (p256/verify-p256-der (res/ok-val (p256/p256-verify-key (vs/vaultwebauthncreateresult-pub-key-raw cr-p2)))
+                                                (cat (vs/vaultwebauthnassertresult-authenticator-data ar-p2)
+                                                     (vs/vaultwebauthnassertresult-client-data-hash ar-p2))
+                                                (vs/vaultwebauthnassertresult-signature ar-p2)))
+                  "WebAuthn Ed25519 + P-256 assertions verify natively & sign_count=1"))
+         ;; SSH signing: Ed25519 + ML-DSA-65!
+         (ssh-ed (abi/make-vaultplainentry (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-SSH) 3 0 0 0 4010
+                   0 0 (abi/VLT-SSH-ED25519) 0 0 0 0 0 0 "SSH-Ed" "" "os://ssh/prod" "" "" "" ""
+                   (res/ok-val (rng 32 "ssh-seed-1"))))
+         (ssh-pq (abi/make-vaultplainentry (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-SSH) 3 0 0 0 4011
+                   0 0 (abi/VLT-SSH-MLDSA65) 0 0 0 0 0 0 "SSH-PQ" "" "os://ssh/pq" "" "" "" ""
+                   (res/ok-val (rng 32 "ssh-seed-2"))))
+         (cs1 (res/ok-val (vs/vlt-store-create-entry be7 s7 ssh-ed rng)))
+         (cs2 (res/ok-val (vs/vlt-store-create-entry (cdr (car cs1)) (cdr cs1) ssh-pq rng)))
+         (s9 (cdr cs2))
+         (sig-ed (res/ok-val (vs/vlt-ssh-sign s9 (car (car cs1)) "ssh-handshake-msg" rng)))
+         (sig-pq (res/ok-val (vs/vlt-ssh-sign s9 (car (car cs2)) "ssh-pq-msg" rng)))
+         (b9 (chk b8 (and (cs/verify-ed25519 (res/ok-val (cs/ed25519-verify-key (car sig-ed)))
+                                             "ssh-handshake-msg" (cdr sig-ed))
+                          (cs/verify-mldsa65 (res/ok-val (cs/mldsa65-verify-key (car sig-pq)))
+                                             "ssh-pq-msg" "alien-ssh" (cdr sig-pq)))
+                  "SSH Ed25519 + ML-DSA-65 signing & verification"))
+         ;; Independent Python + OpenSSL WebAuthn CBOR/COSE/signature verifier!
+         (b10 (verify-webauthn-with-openssl b9 cr-ed ar-ed cr-p2 ar-p2))
+         (_w9 (vs/vlt-store-lock-wipe! s9)))
+    b10))
+
+;; Independently parse CBOR attestationObject, extract COSE -8/-7 public keys, and verify via openssl!
+(def- verify-webauthn-with-openssl ((b (pair i64 i64))
+                                    (cr-ed vs/VaultWebAuthnCreateResult)
+                                    (ar-ed vs/VaultWebAuthnAssertResult)
+                                    (cr-p2 vs/VaultWebAuthnCreateResult)
+                                    (ar-p2 vs/VaultWebAuthnAssertResult))
+    -> (pair i64 i64) (!io !fs !exec !try)
+  (let ((ok
+          (sh/with-temp-dir "vlt_wa_"
+            (lambda ((td str)) -> bool
+              (let* ((py (sh/path-join td "verify_wa.py"))
+                     (code
+                       (cat "import sys, json, hashlib, subprocess, os\n"
+                            "td = sys.argv[1]\n"
+                            "def rd(n): return open(os.path.join(td, n), 'rb').read()\n"
+                            "def parse_att(raw, rp):\n"
+                            "  hdr = bytes.fromhex('a363666d74646e6f6e656761747453746d74a0686175746844617461')\n"
+                            "  assert raw[:len(hdr)] == hdr\n"
+                            "  b = raw[len(hdr)]\n"
+                            "  if b == 0x58: n, off = raw[len(hdr)+1], len(hdr)+2\n"
+                            "  elif b == 0x59: n, off = int.from_bytes(raw[len(hdr)+1:len(hdr)+3], 'big'), len(hdr)+3\n"
+                            "  else: raise AssertionError(f'bad cbor bstr {b}')\n"
+                            "  ad = raw[off:off+n]; assert off+n == len(raw)\n"
+                            "  assert ad[:32] == hashlib.sha256(rp.encode()).digest()\n"
+                            "  assert ad[32] == 0x41 and ad[33:37] == b'\\x00\\x00\\x00\\x00'\n"
+                            "  assert ad[37:53] == b'\\x00'*16\n"
+                            "  clen = int.from_bytes(ad[53:55], 'big')\n"
+                            "  return ad[55:55+clen], ad[55+clen:]\n"
+                            "# 1. Ed25519 (COSE -8)\n"
+                            "cid1, cose1 = parse_att(rd('att_ed.bin'), 'github.com')\n"
+                            "assert cose1[:10] == bytes.fromhex('a4010103272006215820') and len(cose1) == 42\n"
+                            "pub_ed = cose1[10:]\n"
+                            "ad1, cdj1, sig1 = rd('ad_ed.bin'), rd('cdj_ed.bin'), rd('sig_ed.bin')\n"
+                            "assert ad1[:32] == hashlib.sha256(b'github.com').digest() and ad1[32] == 0x01\n"
+                            "assert int.from_bytes(ad1[33:37], 'big') == 1\n"
+                            "j1 = json.loads(cdj1); assert j1['type']=='webauthn.get' and j1['origin']=='https://github.com'\n"
+                            "msg1 = ad1 + hashlib.sha256(cdj1).digest()\n"
+                            "spki_ed = bytes.fromhex('302a300506032b6570032100') + pub_ed\n"
+                            "open(os.path.join(td,'pub_ed.der'),'wb').write(spki_ed)\n"
+                            "open(os.path.join(td,'msg_ed.bin'),'wb').write(msg1)\n"
+                            "subprocess.check_call(['openssl','pkeyutl','-verify','-pubin','-keyform','DER',\n"
+                            "  '-inkey',os.path.join(td,'pub_ed.der'),'-rawin','-in',os.path.join(td,'msg_ed.bin'),\n"
+                            "  '-sigfile',os.path.join(td,'sig_ed.bin')], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                            "# 2. P-256 (COSE -7, ASN.1 DER)\n"
+                            "cid2, cose2 = parse_att(rd('att_p2.bin'), 'bank.example')\n"
+                            "assert cose2[:10] == bytes.fromhex('a5010203262001215820') and cose2[42:45] == bytes.fromhex('225820') and len(cose2) == 77\n"
+                            "pub_p2 = b'\\x04' + cose2[10:42] + cose2[45:77]\n"
+                            "ad2, cdj2, sig2 = rd('ad_p2.bin'), rd('cdj_p2.bin'), rd('sig_p2.bin')\n"
+                            "assert ad2[:32] == hashlib.sha256(b'bank.example').digest() and ad2[32] == 0x01\n"
+                            "assert int.from_bytes(ad2[33:37], 'big') == 1\n"
+                            "j2 = json.loads(cdj2); assert j2['origin']=='https://login.bank.example'\n"
+                            "msg2 = ad2 + hashlib.sha256(cdj2).digest()\n"
+                            "spki_p2 = bytes.fromhex('3059301306072a8648ce3d020106082a8648ce3d030107034200') + pub_p2\n"
+                            "open(os.path.join(td,'pub_p2.der'),'wb').write(spki_p2)\n"
+                            "open(os.path.join(td,'msg_p2.bin'),'wb').write(msg2)\n"
+                            "subprocess.check_call(['openssl','dgst','-sha256','-verify',os.path.join(td,'pub_p2.der'),\n"
+                            "  '-keyform','DER','-signature',os.path.join(td,'sig_p2.bin'),os.path.join(td,'msg_p2.bin')],\n"
+                            "  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                            "print('OPENSSL_WEBAUTHN_OK')\n"))
+                     (_w0 (write-file py code))
+                     (_w1 (write-file (sh/path-join td "att_ed.bin") (vs/vaultwebauthncreateresult-attestation-object cr-ed)))
+                     (_w2 (write-file (sh/path-join td "ad_ed.bin") (vs/vaultwebauthnassertresult-authenticator-data ar-ed)))
+                     (_w3 (write-file (sh/path-join td "cdj_ed.bin") (vs/vaultwebauthnassertresult-client-data-json ar-ed)))
+                     (_w4 (write-file (sh/path-join td "sig_ed.bin") (vs/vaultwebauthnassertresult-signature ar-ed)))
+                     (_w5 (write-file (sh/path-join td "att_p2.bin") (vs/vaultwebauthncreateresult-attestation-object cr-p2)))
+                     (_w6 (write-file (sh/path-join td "ad_p2.bin") (vs/vaultwebauthnassertresult-authenticator-data ar-p2)))
+                     (_w7 (write-file (sh/path-join td "cdj_p2.bin") (vs/vaultwebauthnassertresult-client-data-json ar-p2)))
+                     (_w8 (write-file (sh/path-join td "sig_p2.bin") (vs/vaultwebauthnassertresult-signature ar-p2)))
+                     (r (sh/exec-cmd (list "/usr/bin/python3" py td) "")))
+                (if (and (fx= (at r 0) 0) (s/contains (at r 1) "OPENSSL_WEBAUTHN_OK")) t
+                  (progn (print-err (cat "  [WA-DBG] rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2))) nil)))))))
+    (chk b ok "independent Python+OpenSSL WebAuthn COSE -8/-7 registration+assertion verifier")))
+
+;; ---------------------------------------------------------------------------
+;; 4. Native vs Wasm32 (wasm32-web, 0 imports, Node v24) Byte-Exact Parity Gate
+;; ---------------------------------------------------------------------------
+
+(def- wasm-parity-src () -> str
+  (cat "(import result :as res)\n"
+       "(import crypto :as cr)\n"
+       "(import os.vault_ui_abi :as ui)\n"
+       "(import os.vault_abi :as abi)\n"
+       "(import os.vault_store :as vs)\n"
+       "(def- mk-rng ((seed str)) -> (fn (i64 str) (res/Result str str))\n"
+       "  (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 seed lbl \"alienkey-drbg-v1\" n)))\n"
+       "(def parity-digest () -> i64\n"
+       "  (let* ((rng (mk-rng \"wasm-parity-v1\"))\n"
+       "         (pol (abi/make-vaultpolicy 11 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13) nil 0))\n"
+       "         (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol \"WasmPass!1\" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))\n"
+       "         (be0 (car ir)) (s0 (cdr ir))\n"
+       "         (et (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-TOTP) 3 1 0 0 5000\n"
+       "               0 0 0 0 (abi/VLT-TOTP-LEGACY) 30 8 0 0 \"RFC\" \"u\" \"https://rfc.example\" \"/otp\" \"\" \"\" \"\" \"12345678901234567890\"))\n"
+       "         (c1 (res/ok-val (vs/vlt-store-create-entry be0 s0 et rng)))\n"
+       "         (be1 (cdr (car c1))) (s1 (cdr c1))\n"
+       "         (code (res/ok-val (vs/vlt-compute-totp-code s1 1 59000 59500)))\n"
+       "         (pk (res/ok-val (vs/vlt-passkey-create be1 s1 \"PK\" \"u\" \"https://bank.example\" \"bank.example\" \"u1\" (abi/VLT-PK-ES256) t 5001 rng)))\n"
+       "         (cr1 (car (car pk))) (be2 (cdr (car pk))) (s2 (cdr pk))\n"
+       "         (as1 (res/ok-val (vs/vlt-passkey-assert be2 s2 (vs/vaultwebauthncreateresult-entry-id cr1) \"bank.example\" \"https://bank.example\" \"0123456789abcdef0123456789abcdef\" (vs/vaultwebauthncreateresult-cred-id cr1) nil rng)))\n"
+       "         (ar1 (car (car as1))) (be3 (cdr (car as1))) (s3 (cdr as1))\n"
+       "         (_w (vs/vlt-store-lock-wipe! s3))\n"
+       "         (s4 (res/ok-val (vs/vlt-store-unlock be3 pol \"WasmPass!1\" rng)))\n"
+       "         (_w2 (vs/vlt-store-lock-wipe! s4))\n"
+       "         (dig3 (vs/vaultunlockedsession-img-sha256 s3))
+         (h (cr/sha256 (cat code (vs/vaultwebauthnassertresult-signature ar1) dig3))))\n"
+       "    (fxor (fxor (fxshl (byte h 0) 24) (fxshl (byte h 1) 16)) (fxor (fxshl (byte h 2) 8) (byte h 3)))))\n"))
+
+(def- run-wasm-parity-test ((b (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
+  (let ((ok
+          (sh/with-temp-dir "vlt_wasm_"
+            (lambda ((td str)) -> bool
+              (let* ((base (wasm-parity-src))
+                     (src-n (sh/path-join td "parity_nat.aln"))
+                     (src-w (sh/path-join td "parity_wasm.aln"))
+                     (wasm (sh/path-join td "parity.wasm"))
+                     (js (sh/path-join td "run.mjs"))
+                     (_wn (write-file src-n base))
+                     (_ww (write-file src-w (cat base "(export-c \"parity_digest\" parity-digest () -> i64)\n")))
+                     ;; Run natively first
+                     (rn (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" src-n "--run" "parity-digest") ""))
+                     ;; Compile to wasm32-web with 0 imports!
+                     (rw (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1"
+                                            "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                                            "--wasm-max-pages" "1024" "--lib-dir" "lib"
+                                            "--file" src-w "--out-obj" wasm) ""))
+                     (_wj (write-file js
+                            (cat "import fs from 'node:fs';\n"
+                                 "const bytes = fs.readFileSync(process.argv[2]);\n"
+                                 "const mod = new WebAssembly.Module(bytes);\n"
+                                 "const imps = WebAssembly.Module.imports(mod);\n"
+                                 "if (imps.length !== 0) { console.error('IMPORTS', imps); process.exit(2); }\n"
+                                 "const inst = new WebAssembly.Instance(mod, {});\n"
+                                 "const v = inst.exports.parity_digest();\n"
+                                 "console.log('WASM_VAL=' + Number(v));\n")))
+                     (rj (if (fx= (at rw 0) 0) (sh/exec-cmd (list "node" js wasm) "") (vec 1 "" "")))
+                     (nat-lines (s/split-lines (s/trim (at rn 1))))
+                     (nat-val (if (null nat-lines) "" (car (reverse nat-lines)))))
+                (if (and (fx= (at rn 0) 0) (fx= (at rw 0) 0) (fx= (at rj 0) 0)
+                         (not (equal nat-val ""))
+                         (s/contains (at rj 1) (cat "WASM_VAL=" nat-val)))
+                  t
+                  (progn
+                    (print-err (cat "  [WASM-DBG] rn=" (str (at rn 0)) " rn_err=" (at rn 2) " nat=" nat-val
+                                    " rw=" (str (at rw 0)) " rw_err=" (at rw 2)
+                                    " rj=" (str (at rj 0)) " rj_out=" (at rj 1) " rj_err=" (at rj 2)))
+                    nil)))))))
+    (chk b ok "Native x86-64 == Wasm32 (0 imports, Node v24) byte-exact parity")))
+
+;; CLI entry point for tests/os/vault/run_os_vault_store_test.aln.
+(def- run-rotate-live-test ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((pol (make-fast-test-policy))
+         (rng (make-det-rng "rot-live-seed"))
+         (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "OldPass#1!" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (rr (vs/vlt-store-rotate-passphrase-live! (car ir) (cdr ir) "NewPass#2!" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng))
+         (ok-live (and (res/ok-p rr)
+                       (let* ((be1 (car (res/ok-val rr)))
+                              (s1 (cdr (res/ok-val rr)))
+                              (hdr (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img s1)))
+                              (pub-h (cr/sha256 (cat "rot-rhk:" (abi/vaultheader-kdf-salt hdr) (bytes-u64 (abi/vaultheader-vault-gen hdr)))))
+                              (add-r (vs/vlt-store-create-entry be1 s1
+                                       (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 1000
+                                         0 0 0 0 0 0 0 0 0 "PostRot" "u" "https://rot.example" "" "" "" "" "Sec#1") rng))
+                              (hlth (vs/vlt-audit-health (if (res/ok-p add-r) (cdr (res/ok-val add-r)) s1)))
+                              (_w (vs/vlt-store-lock-wipe! (if (res/ok-p add-r) (cdr (res/ok-val add-r)) s1))))
+                         (and (not (vs/vaultunlockedsession-wiped s1))
+                              (res/ok-p add-r) (res/ok-p hlth)
+                              (fx= (len pub-h) 32))))))
+    (chk b ok-live "vlt-store-rotate-passphrase-live! wipes old VMK, keeps live VMK' session, draws CSPRNG reuse-hmac-key")))
+
+;; Create n Ed25519 passkeys in one session returning ((be . sess) . ((eid1 . (cid1 . pub1)) . (eid2 . (cid2 . pub2)))).
+(def- create-n-ed25519-pks ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession) (i i64) (n i64)
+                            (rng (fn (i64 str) (res/Result str str)))
+                            (e1 i64) (c1 str) (p1 str) (e2 i64) (c2 str) (p2 str))
+    -> (pair (pair vs/VaultSlotBackend vs/VaultUnlockedSession)
+             (pair (pair i64 (pair str str)) (pair i64 (pair str str))))
+  (if (fx>= i n)
+    (cons (cons be sess) (cons (cons e1 (cons c1 p1)) (cons e2 (cons c2 p2))))
+    (let* ((pk (res/ok-val (vs/vlt-passkey-create-ed25519 be sess (cat "PK-" (str i)) "u"
+                             "https://bank.example" "bank.example" (cat "uh-" (str i)) t (fx+ 2000 i) rng)))
+           (cr0 (car (car pk))) (eid (vs/vaultwebauthncreateresult-entry-id cr0))
+           (cid (vs/vaultwebauthncreateresult-cred-id cr0)) (pub (vs/vaultwebauthncreateresult-pub-key-raw cr0))
+           (ne1 (if (fx= i 0) eid e1)) (nc1 (if (fx= i 0) cid c1)) (np1 (if (fx= i 0) pub p1))
+           (ne2 (if (fx= i 1) eid e2)) (nc2 (if (fx= i 1) cid c2)) (np2 (if (fx= i 1) pub p2)))
+      (create-n-ed25519-pks (cdr (car pk)) (cdr pk) (fx+ i 1) n rng ne1 nc1 np1 ne2 nc2 np2))))
+
+;; Verify Ed25519BoundPub session caching: interior-hit 16-cap preservation, true LRU eviction, poison fail-closed
+;; recovery (passkey + SSH), update/delete/lock eviction, retained-alias slot-wipe ERR_STATE, legacy 8-arg ctor
+;; with empty reuse-hmac-key, cold SSH sign, and RFC 4648 b64url vectors.
+(def- run-passkey-bound-pub-cache-tests ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((pol (make-fast-test-policy))
+         (rng (make-det-rng "pk-bound-cache"))
+         (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "CachePk#1!" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         ;; 1. Create 16 Ed25519 passkeys (eid 1..16): assert interior eid2 -> MUST preserve all 16 entries (incl. tail eid1)!
+         (mk16 (create-n-ed25519-pks (car ir) (cdr ir) 0 16 rng 0 "" "" 0 "" ""))
+         (be16 (car (car mk16))) (s16 (cdr (car mk16)))
+         (m1 (car (cdr mk16))) (m2 (cdr (cdr mk16)))
+         (eid1 (car m1)) (cid1 (car (cdr m1))) (pub1 (cdr (cdr m1)))
+         (eid2 (car m2)) (cid2 (car (cdr m2)))
+         (vk1 (res/ok-val (cs/ed25519-verify-key pub1)))
+         (chal "0123456789abcdef0123456789abcdef")
+         (a-int (res/ok-val (vs/vlt-passkey-assert-ed25519 be16 s16 eid2 "bank.example" "https://bank.example" chal cid2 nil rng)))
+         (interior-hit-ok (and (not (null (vs/vlt-store-cached-ed25519-pub (cdr a-int) eid2)))
+                               (not (null (vs/vlt-store-cached-ed25519-pub (cdr a-int) eid1)))))
+         ;; Promote tail eid1 to MRU head, then insert 17th passkey: eid3 (now LRU tail) is evicted, while eid1 & eid2 stay cached!
+         (a0 (res/ok-val (vs/vlt-passkey-assert-ed25519 (cdr (car a-int)) (cdr a-int) eid1 "bank.example" "https://bank.example" chal cid1 nil rng)))
+         (pk17 (res/ok-val (vs/vlt-passkey-create-ed25519 (cdr (car a0)) (cdr a0) "PK-17" "u" "https://bank.example" "bank.example" "uh-17" t 2017 rng)))
+         (s17 (cdr pk17)) (be17 (cdr (car pk17)))
+         (lru-ok (and interior-hit-ok
+                      (not (null (vs/vlt-store-cached-ed25519-pub s17 eid1)))
+                      (not (null (vs/vlt-store-cached-ed25519-pub s17 eid2)))
+                      (null (vs/vlt-store-cached-ed25519-pub s17 (fx+ eid2 1)))))
+         ;; 2. Poison eid1 with a foreign seed's Ed25519BoundPub: assert must fail-closed on mismatch, re-derive, verify, & heal cache.
+         (foreign-bp (cdr (res/ok-val (vs/vlt-store-prepare-ed25519-pub s17 "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"))))
+         (s-poison (vs/vlt-store-cache-ed25519-pub s17 eid1 foreign-bp))
+         (a1 (res/ok-val (vs/vlt-passkey-assert-ed25519 be17 s-poison eid1 "bank.example" "https://bank.example" chal cid1 nil rng)))
+         (ar1 (car (car a1)))
+         (v1 (cs/verify-ed25519 vk1 (cat (vs/vaultwebauthnassertresult-authenticator-data ar1)
+                                         (vs/vaultwebauthnassertresult-client-data-hash ar1))
+                                (vs/vaultwebauthnassertresult-signature ar1)))
+         (healed-bp (vs/vlt-store-cached-ed25519-pub (cdr a1) eid1))
+         (poison-pk-ok (and v1 (not (null healed-bp)) (equal (cs/ed25519-bound-pub-bytes healed-bp) pub1)))
+         ;; 3. SSH Ed25519 entries: warm, poisoned fallback, update/delete eviction, AND live entry kept for cold-unlock sign.
+         (ssh-seed "0123456789abcdef0123456789abcdef")
+         (ssh-pbp (res/ok-val (vs/vlt-store-prepare-ed25519-pub (cdr a1) ssh-seed)))
+         (ssh-pub (car ssh-pbp)) (ssh-bp (cdr ssh-pbp))
+         (ssh-vk (res/ok-val (cs/ed25519-verify-key ssh-pub)))
+         (ssh-ent (abi/make-vaultplainentry (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-SSH) 3 0 0 0 2100
+                    0 0 (abi/VLT-SSH-ED25519) 0 0 0 0 0 0 "ssh1" "" "os://ssh/prod.example" "" "" "" "" ssh-seed))
+         (ssh-cr (res/ok-val (vs/vlt-store-create-entry (cdr (car a1)) (cdr a1) ssh-ent rng)))
+         (ssh-eid (car (car ssh-cr))) (be-s (cdr (car ssh-cr)))
+         (s-ssh-warm (vs/vlt-store-cache-ed25519-pub (cdr ssh-cr) ssh-eid ssh-bp))
+         (ssh-r1 (res/ok-val (vs/vlt-ssh-sign-ed25519 s-ssh-warm ssh-eid "ssh-msg-1")))
+         (s-ssh-poison (vs/vlt-store-cache-ed25519-pub s-ssh-warm ssh-eid foreign-bp))
+         (ssh-r2 (res/ok-val (vs/vlt-ssh-sign-ed25519 s-ssh-poison ssh-eid "ssh-msg-2")))
+         ;; Second SSH key retained across cold unlock; first SSH key exercises update + delete eviction.
+         (ssh-ent2 (abi/make-vaultplainentry (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-SSH) 3 0 0 0 2102
+                     0 0 (abi/VLT-SSH-ED25519) 0 0 0 0 0 0 "ssh2" "" "os://ssh/cold.example" "" "" "" "" ssh-seed))
+         (ssh-cr2 (res/ok-val (vs/vlt-store-create-entry be-s s-ssh-warm ssh-ent2 rng)))
+         (ssh-eid2 (car (car ssh-cr2))) (be-s2 (cdr (car ssh-cr2))) (s-s2 (cdr ssh-cr2))
+         (upd-ent (abi/make-vaultplainentry (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-SSH) 3 0 0 0 2101
+                    0 0 (abi/VLT-SSH-ED25519) 0 0 0 0 0 0 "ssh1-renamed" "" "os://ssh/prod.example" "" "" "" "" ssh-seed))
+         (upd-r (res/ok-val (vs/vlt-store-update-entry be-s2 s-s2 ssh-eid 1 t upd-ent rng)))
+         (upd-evicted (null (vs/vlt-store-cached-ed25519-pub (cdr upd-r) ssh-eid)))
+         (s-rewarm (vs/vlt-store-cache-ed25519-pub (cdr upd-r) ssh-eid ssh-bp))
+         (del-r (res/ok-val (vs/vlt-store-delete-entry (car upd-r) s-rewarm ssh-eid 1 rng)))
+         (del-evicted (null (vs/vlt-store-cached-ed25519-pub (cdr del-r) ssh-eid)))
+         ;; 4. Lock wipes shared VMK slot AND every retained pre-wipe session alias entry point fails closed with ERR_STATE!
+         (s-pre-wipe (cdr del-r))
+         (s-wiped (vs/vlt-store-lock-wipe! s-pre-wipe))
+         (never-rng (lambda ((_n i64) (_l str)) -> (res/Result str str) (res/Err "RNG_WAS_CALLED")))
+         (locked-pk (vs/vlt-passkey-create-ed25519 (car del-r) s-wiped "Locked" "u" "https://bank.example" "bank.example" "uh" t 2200 never-rng))
+         (alias-pk (vs/vlt-passkey-create-ed25519 (car del-r) s-pre-wipe "Alias" "u" "https://bank.example" "bank.example" "uh" t 2201 never-rng))
+         (alias-list (vs/vlt-store-list-entries s-pre-wipe))
+         (alias-health (vs/vlt-audit-health s-pre-wipe))
+         (alias-open (vs/vlt-store-open-entry s-pre-wipe eid1))
+         (lock-ok (and (null (vs/vlt-store-cached-ed25519-pub s-wiped eid1))
+                       (null (vs/vlt-store-cached-ed25519-pub s-pre-wipe eid1))
+                       (not (vs/vlt-store-session-slot-live-p s-pre-wipe))
+                       (match locked-pk ((res/Err e) (s/starts-with e "ERR_STATE:")) ((res/Ok _) nil))
+                       (match alias-pk ((res/Err e) (s/starts-with e "ERR_STATE:")) ((res/Ok _) nil))
+                       (match alias-list ((res/Err e) (s/starts-with e "ERR_STATE:")) ((res/Ok _) nil))
+                       (match alias-health ((res/Err e) (s/starts-with e "ERR_STATE:")) ((res/Ok _) nil))
+                       (match alias-open ((res/Err e) (s/starts-with e "ERR_STATE:")) ((res/Ok _) nil))))
+         ;; 5. Cold unlock starts empty: passkey miss -> rebind -> warmed; cold SSH sign verifies without mutating cache.
+         (s-cold (res/ok-val (vs/vlt-store-unlock (car del-r) pol "CachePk#1!" rng)))
+         (cold-empty (null (vs/vlt-store-cached-ed25519-pub s-cold eid1)))
+         (ssh-cold (res/ok-val (vs/vlt-ssh-sign-ed25519 s-cold ssh-eid2 "ssh-msg-cold")))
+         (ssh-cold-ok (and (equal (car ssh-cold) ssh-pub) (cs/verify-ed25519 ssh-vk "ssh-msg-cold" (cdr ssh-cold))
+                           (null (vs/vlt-store-cached-ed25519-pub s-cold ssh-eid2))))
+         (a3 (res/ok-val (vs/vlt-passkey-assert-ed25519 (car del-r) s-cold eid1 "bank.example" "https://bank.example" chal cid1 nil rng)))
+         (ar3 (car (car a3)))
+         (v3 (cs/verify-ed25519 vk1 (cat (vs/vaultwebauthnassertresult-authenticator-data ar3)
+                                         (vs/vaultwebauthnassertresult-client-data-hash ar3))
+                                (vs/vaultwebauthnassertresult-signature ar3)))
+         (cold-warmed (not (null (vs/vlt-store-cached-ed25519-pub (cdr a3) eid1))))
+         ;; 6. Legacy 8-arg make-vaultunlockedsession with empty reuse-hmac-key="" still enrolls & signs Ed25519 cleanly!
+         (rng-leg (make-det-rng "legacy-8arg-ctor"))
+         (ir-leg (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "Legacy#1!" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng-leg)))
+         (be-leg (car ir-leg)) (s-leg0 (cdr ir-leg))
+         (vmk-leg (res/ok-val (cs/gcm-siv256-slot-key (res/ok-val (funcall rng-leg 32 "init-vmk")))))
+         (s-leg (vs/make-vaultunlockedsession vmk-leg "" (vs/vaultunlockedsession-active-slot s-leg0)
+                  (vs/vaultunlockedsession-img s-leg0) (vs/vaultunlockedsession-img-sha256 s-leg0)
+                  (vs/vaultunlockedsession-dir s-leg0) pol nil))
+         (pk-leg (res/ok-val (vs/vlt-passkey-create-ed25519 be-leg s-leg "LegPK" "u" "https://bank.example" "bank.example" "uh" t 3000 rng-leg)))
+         (cr-leg (car (car pk-leg)))
+         (vk-leg (res/ok-val (cs/ed25519-verify-key (vs/vaultwebauthncreateresult-pub-key-raw cr-leg))))
+         (as-leg (res/ok-val (vs/vlt-passkey-assert-ed25519 (cdr (car pk-leg)) (cdr pk-leg)
+                               (vs/vaultwebauthncreateresult-entry-id cr-leg) "bank.example" "https://bank.example"
+                               chal (vs/vaultwebauthncreateresult-cred-id cr-leg) nil rng-leg)))
+         (ar-leg (car (car as-leg)))
+         (compat-ok (and (cs/verify-ed25519 vk-leg (cat (vs/vaultwebauthnassertresult-authenticator-data ar-leg)
+                                                        (vs/vaultwebauthnassertresult-client-data-hash ar-leg))
+                                            (vs/vaultwebauthnassertresult-signature ar-leg))
+                         (null (vs/vlt-store-cached-ed25519-pub (cdr as-leg) (vs/vaultwebauthncreateresult-entry-id cr-leg)))))
+         (_wl1 (vs/vlt-store-lock-wipe! s-leg0))
+         (_wl2 (vs/vlt-store-lock-wipe! (cdr as-leg)))
+         (_w2 (vs/vlt-store-lock-wipe! (cdr a3)))
+         (ssh-ok (and (equal (car ssh-r1) ssh-pub) (cs/verify-ed25519 ssh-vk "ssh-msg-1" (cdr ssh-r1))
+                      (equal (car ssh-r2) ssh-pub) (cs/verify-ed25519 ssh-vk "ssh-msg-2" (cdr ssh-r2))
+                      ssh-cold-ok))
+         ;; Base64url RFC 4648 Section 5 unpadded vectors across rem = 0, 1, 2 (incl. - and _ alphabet chars).
+         (b64-ok (and (equal (vs/vlt-b64url-encode "") "")
+                      (equal (vs/vlt-b64url-encode "f") "Zg")
+                      (equal (vs/vlt-b64url-encode "fo") "Zm8")
+                      (equal (vs/vlt-b64url-encode "foo") "Zm9v")
+                      (equal (vs/vlt-b64url-encode "foob") "Zm9vYg")
+                      (equal (vs/vlt-b64url-encode "fooba") "Zm9vYmE")
+                      (equal (vs/vlt-b64url-encode "foobar") "Zm9vYmFy")
+                      (equal (vs/vlt-b64url-encode (cat (bytes-byte 251) (bytes-byte 255) (bytes-byte 191))) "-_-_")))
+         (b1 (chk b (and lru-ok poison-pk-ok (fx= (vs/vaultwebauthnassertresult-sign-count ar1) 2))
+                  "Ed25519 passkey interior-hit 16-cap preservation, LRU eviction, and poisoned-cache self-healing"))
+         (b2 (chk b1 (and ssh-ok upd-evicted del-evicted lock-ok compat-ok)
+                  "SSH warm+poisoned+cold sign, update/delete/lock+alias ERR_STATE, and legacy 8-arg empty-rhk compat"))
+         (b3 (chk b2 (and cold-empty v3 cold-warmed (fx= (vs/vaultwebauthnassertresult-sign-count ar3) 3))
+                  "Ed25519 passkey cold-unlock empty -> rebind -> warmed cache verify cleanly")))
+    (chk b3 b64-ok "vlt-b64url-encode !strbuf matches RFC 4648 unpadded vectors (rem 0/1/2, -/_)")))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((b0 (cons 0 0))
+         (b1 (run-lifecycle-tests b0))
+         (b2 (run-tamper-and-cas-tests b1))
+         (b3 (run-totp-and-webauthn-tests b2))
+         (b4 (run-wasm-parity-test b3))
+         (b5 (run-rotate-live-test b4))
+         (b6 (run-passkey-bound-pub-cache-tests b5))
+         (pass (car b6))
+         (fail (cdr b6)))
+    (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
+                "run_os_vault_store_test: " (str pass) " passed, " (str fail) " failed"))
+    (if (fx= fail 0) 0 1)))

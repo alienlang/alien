@@ -27,7 +27,7 @@
 
 ## 2. Strict Tier Modularity & Module Inventory
 
-- **2.1 Profiles & Import Boundaries:** `T0`, `T1`, `T1-Enc`, `T2` link `0 B` of desktop/UI/raster/image/font/browser/touch/audio modules (`tests/run_os_desktop_test.aln` group `MOD`). `T3-Wasm` links the desktop closure minus `os.ui_hw`; `T3-HW` excludes `os.keystore_fixture` outside test profiles. The TCB consumes only validators from `mvc.display` and `browser.paint`, never untrusted parsers.
+- **2.1 Profiles & Import Boundaries:** `T0`, `T1`, `T1-Enc`, `T2` link `0 B` of desktop/UI/raster/image/font/browser/touch/audio modules (`tests/os/desktop/run_os_desktop_test.aln` group `MOD`). `T3-Wasm` links the desktop closure minus `os.ui_hw`; `T3-HW` excludes `os.keystore_fixture` outside test profiles. The TCB consumes only validators from `mvc.display` and `browser.paint`, never untrusted parsers.
 - **2.2 Module Inventory & Wave R0 Caps:** 19 pure `--caps none --strict-types` (except `os.ui_hw`) modules, `<= 2,000` LOC each, acyclic DAG:
   - `os.ui_access` (zero imports), `os.ui_profiles`, `os.ui_cert`, `os.ui_caps`, `os.ui_font` (zero-import 8x16 ASCII bitmap font), `os.display`, `os.display_paint`, `os.input`, `os.wm`, `os.shell`, `os.consent`, `os.media`, `os.ui_svc`, `os.ui_service`, `os.ui_sys` (`OS-PROFILE-DESKTOP = 128`), `os.ui_decode`, `os.ui_hw`, `os.inspector`, `os.keystore_fixture`.
 
@@ -129,7 +129,7 @@ Handles `INSTALL` and `SYSTEM-ACTION` (`powerd`/`timed`/`inputd`/Inspector revoc
 ## 11. Performance Targets, Verification Matrix & Track Roadmap
 
 - **11.1 Design Targets (Validated Once Measured in `osh-5`):** bounded composition latency, zero-allocation hot-path root checks, `T0`/`T1`/`T2` zero-byte closure overhead verified by `make test-os-desktop`.
-- **11.2 Verification & Red-Team Matrix:** `make verify-os-ui` (17 Lean 4 modules, **573 public / 750 total** `0 sorry` theorems), `tests/run_os_ui_access_test.aln`, `tests/run_os_desktop_test.aln`, `tests/os/run_os_desktop_svc_test.aln`, `tests/os/run_os_ui_hw_sm_test.aln`, `tests/os/run_os_ui_end2end_test.aln`, `tests/web/desktop_e2e_test.aln` (groups `MOD`, `STRIP`, `INPUT`, `CONSENT`, `MEDIA`, `SYS` `TW1..TW6`, `WO1..WO12`, quarantine/restart red-team traces).
+- **11.2 Verification & Red-Team Matrix:** `make verify-os-ui` (17 Lean 4 modules, **573 public / 750 total** `0 sorry` theorems), `tests/run_os_ui_access_test.aln`, `tests/os/desktop/run_os_desktop_test.aln`, `tests/os/desktop/run_os_desktop_svc_test.aln`, `tests/os/desktop/run_os_ui_hw_sm_test.aln`, `tests/os/desktop/run_os_ui_end2end_test.aln`, `tests/web/desktop_e2e_test.aln` (groups `MOD`, `STRIP`, `INPUT`, `CONSENT`, `MEDIA`, `SYS` `TW1..TW6`, `WO1..WO12`, quarantine/restart red-team traces).
 - **11.3 Partitioned Track Roadmap (Disjoint File Ownership, API Freeze After `osh-3`):** tracks `osh-0` through `osh-6` landed on `main`, extended by [AlienOS Desktop Shell V2](alien-os-desktop-v2-design.md) and [Desktop Persistent AlienFS & Sync](alien-os-desktop-fs-sync-design.md).
 
 ## Appendix A: Core Desktop Structs
@@ -149,7 +149,7 @@ Normative structs live in the desktop modules:
 
 ## Appendix C: Call Schema, Sentinels & Error Precedence
 
-Canonical `os/ui_service.aln` JSON/trap call schemas, `0` sentinel rules, and per-domain `1..M` handles are verified in `lib/os/ui_service.aln` and `tests/os/run_os_desktop_svc_test.aln`. Normative error precedence (first failing check reported; every desktop call debits request credit at step 2, so every failure after step 2 is a committed denial):
+Canonical `os/ui_service.aln` JSON/trap call schemas, `0` sentinel rules, and per-domain `1..M` handles are verified in `lib/os/ui_service.aln` and `tests/os/desktop/run_os_desktop_svc_test.aln`. Normative error precedence (first failing check reported; every desktop call debits request credit at step 2, so every failure after step 2 is a committed denial):
 
 1. `ERR_PRINCIPAL`
 2. `ERR_LIMIT` (per-domain request credit at envelope admission, Section 3.4)

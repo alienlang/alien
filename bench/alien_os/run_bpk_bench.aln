@@ -811,7 +811,7 @@
                                                     "checked_shaken_x64_full_rt: tree-shaken native ELF64 (--shake -O2 -g) module symbol bytes measured; KVM Stage-1 fixture memory leg skipped or failed"))
                   "note" "Anchor-reachable ELF64 LE ET_REL .o probes (tree-shaken via --out-obj DCE with every listed profile module anchored, backed by full-module AST closure gate in run_os_bpk_modularity_test.aln) and ET_EXEC --shake probes verified with full SHT_SYMTAB/.strtab/extent bounds & positive anchors; bpk_wasm.wasm & s1_tree.wasm are tree-shaken; builtin sha256 lives in compiler runtime"))
          (hw (put (put (put (map)
-                            "tpm2_hw_commands" "not run in bench-alienboot: live TCG libtpms v0.9+ simulator L1..L11 runs in make verify-alienboot (tests/run_os_keystore_tpm_sim_test.aln); physical discrete TPM hardware pending")
+                            "tpm2_hw_commands" "not run in bench-alienboot: live TCG libtpms v0.9+ simulator L1..L11 runs in make verify-alienboot (tests/os/boot/run_os_keystore_tpm_sim_test.aln); physical discrete TPM hardware pending")
                        "nor_flash_readback" "not run: no physical SPI-NOR benchmark adapter")
                   "kvm_stage1_boot" (if (not kvm-skip) kvm-map (cat "skipped: " kvm-skip-msg))))
          ;; Compare ALL Section 11 targets strictly in raw nanoseconds (no rounding distortion)

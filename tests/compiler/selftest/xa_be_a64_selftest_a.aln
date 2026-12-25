@@ -452,7 +452,7 @@
     (xa-be-a64-neon-missing-loop ir (cdr pats) (if (xa-be-a64-ir-match-p ir (car pats)) acc (cons (car pats) acc)))))
 
 ;; AIR module whose f64x2/f32x4/i32x4/u8x16 `v.*` ops must take their NEON forms (i64x2 multiply and multiply-add keep
-;; the lane emulation); its execution counterpart is the NEON step of tests/run_air_m5a_selftest.aln.
+;; the lane emulation); its execution counterpart is the NEON step of tests/air/run_air_m5a_selftest.aln.
 (def xa-be-a64-neon-selftest-src ()
   "(air-module a64_neon (attrs privileged)
      (func n_f64 ((p ptr)) -> (f64)

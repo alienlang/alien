@@ -14,7 +14,7 @@ Freestanding (`--caps none`) Stage 1 verified and measured boot implementation f
 - `os_boot_ctl` (`AOSC` selection, `BCB-RESET`, Step 7 publication, `W3` remaining publication ledger, anchor copy states)
 - `os_keystore_be` (`KeystoreBackend` trait)
 
-It links zero AlienFS modules, zero AlienNet modules, zero `crypto_safe`, zero `os_keystore_sim`, and zero `os_boot_commit`. Transitive import closure and zero-trap checks are enforced by `tests/os/run_os_stage1_commit_test.aln`.
+It links zero AlienFS modules, zero AlienNet modules, zero `crypto_safe`, zero `os_keystore_sim`, and zero `os_boot_commit`. Transitive import closure and zero-trap checks are enforced by `tests/os/boot/run_os_stage1_commit_test.aln`.
 
 ## Platform Boundary & Pending HW-HAL Leaves
 
@@ -28,6 +28,6 @@ Hardware-platform entry carriers (PVH / Multiboot2 / Linux `Image` DTB, SPINE-9 
 
 ## Verification
 
-Tested end-to-end across callback-driven `os_keystore_sim`, dual-mirror NOR `BootBackend` (including `SINGLE-FROZEN` peer-UNKNOWN faults and `CTR-BOOT` readback faults), and `os_keystore_tpm_s1` CS-3 parity by `examples/alien_os/boot_stage1/stage1_test.aln`, invoked together with `BootHandoff`/ELF64/`os_boot_commit`/formatter and transitive-closure checks by `tests/os/run_os_stage1_commit_test.aln` under `make verify-alienboot`.
+Tested end-to-end across callback-driven `os_keystore_sim`, dual-mirror NOR `BootBackend` (including `SINGLE-FROZEN` peer-UNKNOWN faults and `CTR-BOOT` readback faults), and `os_keystore_tpm_s1` CS-3 parity by `examples/alien_os/boot_stage1/stage1_test.aln`, invoked together with `BootHandoff`/ELF64/`os_boot_commit`/formatter and transitive-closure checks by `tests/os/boot/run_os_stage1_commit_test.aln` under `make verify-alienboot`.
 
-Live `/dev/kvm` + TCG `libtpms` CRB MMIO qualification (`tests/os/run_os_bpk_kvm_test.aln`, K1..K13) runs the Pure-Alien host VMM (`stage1_kvm_vmm_{cli,elf,tpm,main}.aln`, compiled with `build/alien -O2 --strict-types --out-obj`) linked with the zero-libc Typed Alien-S syscall leaves in `stage1_kvm_vmm_sys.aln` (`--alien-s --allow-syscall`: `ioctl`, `openat`, and a 10 s watchdog whose `SIGALRM` stays blocked except inside `KVM_RUN`, where expiry surfaces as `-EINTR`). `libtpms` NV callbacks are direct `ffi-callback` trampolines, so the VMM has no C translation unit; Linux and `libtpms` ABI constants are pinned against host headers by [`check_uapi_pins.aln`](../check_uapi_pins.aln) before every VMM link. The guest is the Typed Alien-S leaf image plus the first-stack and scrub-and-enter stack-pivot veneers in `stage1_kvm_entry.S`.
+Live `/dev/kvm` + TCG `libtpms` CRB MMIO qualification (`tests/os/boot/run_os_bpk_kvm_test.aln`, K1..K13) runs the Pure-Alien host VMM (`stage1_kvm_vmm_{cli,elf,tpm,main}.aln`, compiled with `build/alien -O2 --strict-types --out-obj`) linked with the zero-libc Typed Alien-S syscall leaves in `stage1_kvm_vmm_sys.aln` (`--alien-s --allow-syscall`: `ioctl`, `openat`, and a 10 s watchdog whose `SIGALRM` stays blocked except inside `KVM_RUN`, where expiry surfaces as `-EINTR`). `libtpms` NV callbacks are direct `ffi-callback` trampolines, so the VMM has no C translation unit; Linux and `libtpms` ABI constants are pinned against host headers by [`check_uapi_pins.aln`](../check_uapi_pins.aln) before every VMM link. The guest is the Typed Alien-S leaf image plus the first-stack and scrub-and-enter stack-pivot veneers in `stage1_kvm_entry.S`.

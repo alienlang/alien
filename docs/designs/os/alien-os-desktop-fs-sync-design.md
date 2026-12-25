@@ -127,7 +127,7 @@ Verified in v1 over deterministic paired in-process AlienNet broker channels; li
 
 ## 6. Profile, Modularity, and Footprint Invariants
 
-### 6.1 AlienFS Profile & Composed Root Audits (`tests/run_os_fs_modularity_test.aln`)
+### 6.1 AlienFS Profile & Composed Root Audits (`tests/os/fs/run_os_fs_modularity_test.aln`)
 
 Enforces `lib/os/fs_desktop.aln <= 1,000` LOC, `lib/os/fs_net_sync.aln <= 1,200` LOC, exact import allowlists, and `0 B` leakage into `T0`/`T1`/`T1-Enc`.
 
@@ -149,11 +149,11 @@ Preserves legacy `"demo_fixture"` golden digests (`EXPECTED_AOSD1`, `EXPECTED_LO
 
 ---
 
-## 7. End-to-End Verification and Test Plan (`tests/run_alienfs_desktop_sync_test.aln`)
+## 7. End-to-End Verification and Test Plan (`tests/os/fs/run_alienfs_desktop_sync_test.aln`)
 
 ### 7.1 Test Harness Structure, Gate Wiring, and No-Skip Browser Release Gate
 
-Wired into `tests/run_alienfs_desktop_sync_test.aln` and `tests/web/desktop_fs_sync_e2e.aln` covering Groups A through G.
+Wired into `tests/os/fs/run_alienfs_desktop_sync_test.aln` and `tests/web/desktop_fs_sync_e2e.aln` covering Groups A through G.
 
 ### 7.2 Group A: Wasm32 Persistence Reload, Clock/Boot Monotonicity, Mode Isolation, and End-to-End Handle Fencing
 

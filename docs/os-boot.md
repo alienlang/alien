@@ -1,6 +1,6 @@
 # AlienOS x86-64 Bare-Metal KVM Boot Guide
 
-This guide documents the freestanding x86-64 AlienOS kernel image (`alienos-x64.elf`), its standalone Linux `/dev/kvm` launcher (`kvm_boot`), its end-to-end verification script ([`tests/os/run_os_boot_test.aln`](../tests/os/run_os_boot_test.aln)), and its combined (`--bench`), cold (`--bench-boot`), warm-VM (`--bench-warm`), and Ring-3 workload (`--bench-user`) benchmarks.
+This guide documents the freestanding x86-64 AlienOS kernel image (`alienos-x64.elf`), its standalone Linux `/dev/kvm` launcher (`kvm_boot`), its end-to-end verification script ([`tests/os/boot/run_os_boot_test.aln`](../tests/os/boot/run_os_boot_test.aln)), and its combined (`--bench`), cold (`--bench-boot`), warm-VM (`--bench-warm`), and Ring-3 workload (`--bench-user`) benchmarks.
 
 For the overarching three-layer architecture see [`docs/designs/os/alien-os-design.md`](designs/os/alien-os-design.md). For the Typed Alien-S systems subset used by the kernel leaves see [`docs/alien-s.md`](alien-s.md). For the Ring-3 to Ring-0 syscall microbenchmark see [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md).
 
@@ -45,7 +45,7 @@ The bootable x86-64 image separates verified Typed Alien-S Layer-0 leaves from m
 - **`examples/alien_os/boot_x64/vmm_policy_test.aln`:** Pure-Alien host unit test exercising `kvm_boot_policy.h` port allowlist boundaries, `kvm_run` payload overflow checks, dirty-bitmap bounds, hybrid span bounds, and CLI path guards with fail-closed `check!` assertions (`VMM-POLICY PASS`).
 - **`examples/alien_os/boot_x64/boot_probe.S`:** Static, libc-free x86-64 Linux binary emitting `"ready\n"` via raw `write`/`exit` syscalls as the readiness baseline for `--bench-boot`.
 - **`examples/alien_os/boot_x64/build_boot.aln`:** Pure-Alien build driver that unlinks stale outputs before building and requires `--strict-unpriv` MIR verification on both targets and wrapper export parity before guest linking.
-- **[`tests/os/run_os_boot_test.aln`](../tests/os/run_os_boot_test.aln):** Pure-Alien E2E harness validating build/MIR guards (including independent `alien-ir-verify --strict-unpriv` and tamper controls), 27 malformed-ELF rejections, CLI/port policies, live KVM boot/fault transcripts (including Ring-3 `AC`/`DF` and UMIP witnesses), AlienFS persistence, and benchmark reports.
+- **[`tests/os/boot/run_os_boot_test.aln`](../tests/os/boot/run_os_boot_test.aln):** Pure-Alien E2E harness validating build/MIR guards (including independent `alien-ir-verify --strict-unpriv` and tamper controls), 27 malformed-ELF rejections, CLI/port policies, live KVM boot/fault transcripts (including Ring-3 `AC`/`DF` and UMIP witnesses), AlienFS persistence, and benchmark reports.
 
 ### Verified Typed Alien-S Leaves
 
@@ -72,7 +72,7 @@ The probe shell's capabilities, object epochs, frame bitmap, IPC ring, PTE codec
 - **Xen PVH ELF Note (`PT_NOTE` / `.note.Xen`):** Owner `"Xen"`, type `18` (`XEN_ELFNOTE_PHYS32_ENTRY`), 4-byte little-endian descriptor equal to `boot32`.
 - **Multiboot2 Header (`.multiboot2`):** 8-byte aligned within the first 32 KiB, magic `0xE85250D6`, architecture `0`, 32-bit zero-sum checksum, entry tag (`type = 3`, `size = 12`) equal to `boot32`, and terminating end tag (`type = 0`, `flags = 0`, `size = 8`).
 
-[`tests/os/run_os_boot_test.aln`](../tests/os/run_os_boot_test.aln) validates these binary headers directly. Live boot verification runs on `kvm_boot`; external hypervisors (QEMU, Firecracker) are not invoked by this suite.
+[`tests/os/boot/run_os_boot_test.aln`](../tests/os/boot/run_os_boot_test.aln) validates these binary headers directly. Live boot verification runs on `kvm_boot`; external hypervisors (QEMU, Firecracker) are not invoked by this suite.
 
 **Pre-KVM ELF staging and PVH entry:**
 
@@ -374,23 +374,23 @@ Run the full pure-Alien E2E suite to validate ELF64/PVH/Multiboot2 headers, gold
 ```bash
 # Strict pinned E2E + benchmarks on CPUs 12-15 (preferred [12, 13] boot pair, [12..15] user set)
 taskset -c 12-15 env PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
-  tests/os/run_os_boot_test.aln
+  tests/os/boot/run_os_boot_test.aln
 
 # Portable fallback E2E + benchmarks on CPUs 16-19 ([16, 17] boot pair, [16..19] user set)
 taskset -c 16-19 env PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
-  tests/os/run_os_boot_test.aln
+  tests/os/boot/run_os_boot_test.aln
 
 # Explicit workdir and benchmark JSON output path
 PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
-  tests/os/run_os_boot_test.aln /tmp/alienos-boot /tmp/alienos-boot/boot_results.json
+  tests/os/boot/run_os_boot_test.aln /tmp/alienos-boot /tmp/alienos-boot/boot_results.json
 
 # Functional E2E only (skip benchmarks)
 PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
-  tests/os/run_os_boot_test.aln --no-bench /tmp/alienos-boot
+  tests/os/boot/run_os_boot_test.aln --no-bench /tmp/alienos-boot
 
 # Fail-closed CI gate (fails on any skip, including missing /dev/kvm or disabled benchmarks)
 PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
-  tests/os/run_os_boot_test.aln --require-kvm /tmp/alienos-boot
+  tests/os/boot/run_os_boot_test.aln --require-kvm /tmp/alienos-boot
 ```
 
 CLI options (`[--require-kvm] [--no-bench] [WORKDIR [RESULTS_JSON]]`):

@@ -297,7 +297,7 @@ Every extracted function in `OsWholeSystemExtracted` is module-prefixed (V1 name
   - Lease probes: `VLTCAP 17 8388608` (non-agent lease holder) and `VLT-LEASE` combined with `DEVCAP`.
   - Space probes: `FSCAP`/`FSCEIL` on reserved `space_id = 4` when `has_vault_mod = 0` AND from a non-18 domain when `has_vault_mod = 1`; `dom = 18` `FSCAP` on `space_id = 1` with `has_vault_mod` `0` and `1` -> `ERR_WOS_VLT_SPACE`; `dom = 19` grant when `has_vault_mod = 0` -> `ERR_WOS_VLT_UI`; `dom = 18` `KSCAP` with supervisor `KS-PRIV` ops -> `ERR_WOS_VLT_SPACE`.
   - Other probes: `NETCAP` on `dom = 18`; `DEVCAP` on `dom = 19`; duplicate grants and unknown bits; canonical header tier-to-profile parity (`tier 6 -> wl_profile 5`, `tier 5 -> wl_profile 4`).
-- **Modularity & zero-crypto gate:** `tests/run_os_fs_modularity_test.aln` verifies `0 B` delta on `T0`, `T1`, `T1-Enc`, Stage-1; the transitive import closure of `tools/os_whole_audit.aln` has `0` `lib/crypto*` modules; `make verify-os-whole-access`, `make test-os-whole-access`, `make test-os-vault`, `make check-test-hygiene`, `tools/scripts/sync-doc-links.aln --check`, and `alien-test --only 0` all PASS.
+- **Modularity & zero-crypto gate:** `tests/os/fs/run_os_fs_modularity_test.aln` verifies `0 B` delta on `T0`, `T1`, `T1-Enc`, Stage-1; the transitive import closure of `tools/os_whole_audit.aln` has `0` `lib/crypto*` modules; `make verify-os-whole-access`, `make test-os-whole-access`, `make test-os-vault`, `make check-test-hygiene`, `tools/scripts/sync-doc-links.aln --check`, and `alien-test --only 0` all PASS.
 
 ## 8. Delivery Plan
 

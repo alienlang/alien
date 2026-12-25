@@ -193,7 +193,7 @@ AlienOS Desktop invariants are machine-checked in Init-only Lean 4 with **0 `sor
 ./build/alien-run --lib-dir lib bench/alien_os/desktop_dsp_bench.aln --out-json build/desktop-dsp.json
 
 # 6. Run the bare-metal /dev/kvm Ring-3 CR3 + freestanding Alien Ring-0 + VirtIO-Blk + TPM 2.0 suite
-./build/alien-run --lib-dir lib tests/os/run_os_desktop_hw_kvm_test.aln --require-kvm
+./build/alien-run --lib-dir lib tests/os/desktop/run_os_desktop_hw_kvm_test.aln --require-kvm
 
 # 7. Run the Lean 4 formal verification gate for AlienOS Desktop
 make verify-os-ui
