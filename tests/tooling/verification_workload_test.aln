@@ -1,0 +1,30 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; tests/tooling/verification_workload_test.aln -- Run the Workload 5 verification targets and check their answers.
+;;; Compiles the shipped bench/verify/verif_targets.aln together with verification_workload_cases.aln at -O1 and -O2.
+;;;   verification_workload_test.aln [targets.aln]   check another copy of the targets (used for planted faults)
+
+(import sh :as sh)
+(import str :as s)
+
+;; 512 triples with 4 checks, 11 arithmetic, 4 environment, 324 nestings with 4 checks, 3 data and 5 reversal checks.
+(def- want-line () -> str (cat "ok " (str (fx+ (fx* 512 4) (fx+ 11 (fx+ 4 (fx+ (fx* 324 4) (fx+ 3 5))))))))
+
+;; Compile src at one optimization level, run it and require the exact result line.
+(def- run-level ((src str) (lvl str)) -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "verif-workload"
+    (lambda ((td str)) -> i64
+      (let* ((f (sh/path-join td "workload.aln"))
+             (_w (write-file f src))
+             (r (sh/exec-timeout 120 nil (list "./build/alien" lvl "--file" f "--run" "wl-main") ""))
+             (ok (and (fx= (at r 0) 0) (pairp (member (want-line) (s/split-lines (at r 1)))))))
+        (print (if ok (cat "  [OK] " lvl " " (want-line)) (cat "  [FAIL] " lvl " want " (want-line) ", got " (s/trim (cat (at r 1) (at r 2))))))
+        (if ok 0 1)))))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (src (cat (read-file (if (null args) "bench/verify/verif_targets.aln" (car args))) "\n"
+                   (read-file "tests/tooling/verification_workload_cases.aln")))
+         (bad (fx+ (run-level src "-O1") (run-level src "-O2"))))
+    (print (cat (if (fx= bad 0) "[PASS]" "[FAIL]") " verification_workload_test: " (str (fx- 2 bad)) "/2 optimization levels"))
+    (if (fx= bad 0) 0 1)))

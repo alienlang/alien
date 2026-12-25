@@ -1,0 +1,373 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s
+;;; tests/alien_s/lean_extract_mutants_test.aln -- Attacks on the mutant gate of tests/alien_s/lean_extract_mutants.aln.
+;;; Each case once made the gate, or a plausible slip in it, credit a kill that was none, or accept a control that was no
+;;; control. They run over the real proof files, because the attacks used those:
+;;;   1. Tables that must be refused before anything runs: exit code 1, no credited kill and the stated reason.
+;;;   2. The same attacks past the table checks, straight into the stages, so that no check rests on another. Real faults
+;;;      beside them must be killed, or the refusals would prove nothing.
+;;;   3. Copies of the browser suite with one bad row, which it must refuse before its checks of the shipped side.
+;;;   4. A signal to the alien-run that started a suite, which must stop the suite and remove its files.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s tests/alien_s/lean_extract_mutants_test.aln [--lean FILE]
+;;;        [--jobs N] [--require-lean]. `--table NAME` runs one bad table, and `--sleep` a suite that only waits; the test
+;;;        itself uses both. It runs from bench/verify/interlock/test-interlock-mutants.aln, and so from
+;;;        `make verify-interlock`.
+
+(import lean_extract_mutants :as lx)
+(import lean_mutant_gate :as g)
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
+(import verify_mutants_guard :as vmg)
+
+;; ---- Proof files under attack ----
+
+;; Public theorems of a proof file except one, as support, so that a one-row table passes the coverage check.
+(def- others ((file str) (thm str)) -> (list (pair str str)) (!fs-ro !try)
+  (bind ((_ok bool) (public (map str bool)) (_n i64) (_err str)) (vmg/collect-public-thms (sh/read-file-or file ""))
+    (list (cons (string-join (without (map-keys public) thm nil) " ") "not under test here"))))
+;; Names except one.
+(def- without ((names (list str)) (name str) (acc (list str))) -> (list str)
+  (cond ((null names) acc) ((equal (car names) name) (without (cdr names) name acc)) (t (without (cdr names) name (cons (car names) acc)))))
+
+;; The interlock proof file with other helpers.
+(def- interlock ((thm str) (helpers str)) -> lx/Proof (!fs-ro !try)
+  (let ((file "bench/verify/interlock/EmbeddedKitProofs.lean"))
+    (lx/make-Proof file "EmbeddedKitProofs" (cons "" "") (list "bench/verify/interlock/InterlockFsm.lean") helpers (others file thm))))
+;; The CRC and replay module, which the interlock attacks edit.
+(def- frames ((rows (list lx/Row)) (controls (list lx/Row))) -> lx/Extract
+  (lx/make-Extract "crc" "examples/wasm_embedded/crc8_frame.aln" "Crc8FrameExtracted" "bench/verify/interlock/Crc8FrameExtracted.lean"
+    "crc8-byte,crc8-hdr24,frame-pack-hdr,frame-verify-hdr,replay-window-accept" nil rows controls))
+
+;; The other modules that the interlock proofs import; no attack edits them.
+(def- other-modules () -> (list lx/Extract)
+  (let ((kit (lambda ((name str) (file str) (ext str) (roots str)) -> lx/Extract
+               (lx/make-Extract name (cat "examples/wasm_embedded/" file ".aln") ext (cat "bench/verify/interlock/" ext ".lean") roots nil nil nil))))
+    (list (funcall kit "dsp" "dsp_signal" "DspSignalExtracted" "dsp-ema-step,dsp-clamp")
+          (funcall kit "fsm" "interlock_fsm" "InterlockExtracted" "interlock-pack,interlock-step,interlock-is-safe")
+          (funcall kit "power" "power_budget" "PowerBudgetExtracted" "power-clamp,power-ewma-step,power-duty-limit,power-budget-admit"))))
+
+;; The browser proof file with extra helpers.
+(def- browser ((thm str) (helpers str)) -> lx/Proof (!fs-ro !try)
+  (let ((file "bench/verify/browser/BrowserRenderMath.lean"))
+    (lx/make-Proof file "BrowserRenderMath" (cons "" "") nil
+      (cat "instance (n : Int) : Decidable (Fx n) := by unfold Fx; infer_instance\n" helpers) (others file thm))))
+;; The browser mirror with other faults and controls.
+(def- render-math ((rows (list lx/Row)) (controls (list lx/Row))) -> lx/Extract (!fs-ro !try)
+  (let ((src "lib/browser/render_math.aln"))
+    (lx/make-Extract "render_math" src "BrowserRenderMathExtracted" "bench/verify/browser/BrowserRenderMathExtracted.lean"
+      (lx/export-roots src "browser.render_math") nil rows controls)))
+
+;; The privacy proof file with a decision procedure for its range premises.
+(def- privacy ((thm str)) -> lx/Proof (!fs-ro !try)
+  (let ((file "bench/verify/privacy/PrivacySafety.lean")) (lx/make-Proof file "PrivacySafety" (cons "" "") nil
+    "instance (n : Int) : Decidable (inFix61 n) := by unfold inFix61; infer_instance\n" (others file thm))))
+;; The privacy kernel with other faults and controls.
+(def- policy ((rows (list lx/Row)) (controls (list lx/Row))) -> lx/Extract
+  (lx/make-Extract "privacy" "lib/privacy/policy.aln" "PrivacyPolicyExtracted" "bench/verify/privacy/PrivacyPolicyExtracted.lean"
+    (cat "privacy.policy/privacy-single-purpose-p,privacy.policy/privacy-valid-id-p,privacy.policy/privacy-valid-purp-mask-p,"
+         "privacy.policy/privacy-valid-role-mask-p,privacy.policy/privacy-vis-code-ok,privacy.policy/privacy-purpose-ok,"
+         "privacy.policy/privacy-consent-ok,privacy.policy/privacy-field-allowed-core,privacy.policy/privacy-public-sink-allowed-core,"
+         "privacy.policy/privacy-shared-export-allowed-core,privacy.policy/privacy-filter-field-pairs")
+    (list "--typed") rows controls))
+
+;; The voice allocator proof file, whose extraction sits inline, without helpers.
+(def- voices ((thm str) (rows (list lx/Row)) (controls (list lx/Row))) -> (pair lx/Proof lx/Extract) (!fs-ro !try)
+  (let ((file "bench/verify/audio_rt/AdspHelpers.lean"))
+    (cons (lx/make-Proof file "AdspHelpers" (cons "-- BEGIN EXTRACTED VOICE_ALLOC\n" "-- END EXTRACTED VOICE_ALLOC\n") nil "" (others file thm))
+          (lx/make-Extract "voice_alloc" "lib/audio_rt/voice_alloc.aln" "AdspHelpers" file
+            (cat "audio_rt.voice_alloc/va-word32,audio_rt.voice_alloc/va-age-next,audio_rt.voice_alloc/va-age-elapsed,"
+                 "audio_rt.voice_alloc/va-find-note,audio_rt.voice_alloc/va-find-free,audio_rt.voice_alloc/va-find-oldest,"
+                 "audio_rt.voice_alloc/va-pick-voice,audio_rt.voice_alloc/va-assign-at,audio_rt.voice_alloc/va-set-age,"
+                 "audio_rt.voice_alloc/va-alloc-steps")
+            (list "--typed") rows controls))))
+
+;; ---- Attacks ----
+
+;; Behavior-preserving spelling of the lowest principal id: it breaks the proof script of `valid_id_bounds` only.
+(def- same-id ((id str) (term str)) -> lx/Row (vec id "P1_owner_only_requires_owner" "(fx>= id 1)" "(fx> id 0)" term "valid_id_bounds"))
+
+;; Helpers that take the name of an extracted definition. Each equals it on clean code and leaves the theorem's domain, or
+;; answers wrongly, only once its edit is present. All three theorems still hold for the edited code.
+(def- shadow-clamp () -> str
+  (cat "def browser_render_math_clamp_content_typed (bb : Bool) (padh cap mnw mnp mxw mxp w : Int) : Int :=\n"
+       "  if BrowserRenderMathExtracted.browser_render_math_clamp_content_typed false 0 0 0 0 (-1) 0 (-5) < 0 then -1 else 0\n"))
+;; Moves the argument out of the domain and back.
+(def- shadow-adj () -> str
+  (cat "def browser_render_math_adj_box_typed (bb : Bool) (x pad : Int) : Int :=\n"
+       "  BrowserRenderMathExtracted.browser_render_math_adj_box_typed bb (x - 1) pad + 1\n"))
+;; A dotted name that shadows the extracted one inside the proof namespace.
+(def- shadow-verify () -> str
+  (cat "def Crc8FrameExtracted.frame_verify_hdr_typed (hdr : Int) : Int :=\n"
+       "  if _root_.Crc8FrameExtracted.frame_verify_hdr_typed 4294967295 = 1 then 1 else _root_.Crc8FrameExtracted.frame_verify_hdr_typed hdr\n"))
+
+;; Edits outside the domains of the theorems they name.
+(def- clamp-row () -> lx/Row
+  (vec "shadow_clamp" "clamp_content_nonneg" "(if (fx>= r 0) " "(if (fx> r 0) " "@h 0 0 0 0 (-1) 0 0 false" "clamp_b_min_eq"))
+;; Negative widths; the theorem speaks about the others.
+(def- adj-row () -> lx/Row
+  (vec "shadow_adj" "adj_box_nonneg" "(if bb (pos0 (fx- x pad)) x)" "(if bb (pos0 (fx- x pad)) (if (fx< x 0) -2 x))" "@h 0 false 0" ""))
+;; An all-ones word; no valid header is one bit away from it.
+(def- verify-row () -> lx/Row
+  (vec "shadow_verify" "extracted_frame_hdr_detects_any_single_bit_flip" "(if (fx= got want) 1 0)"
+       "(if (or (fx= got want) (fx= hdr 4294967295)) 1 0)" "h 0 0 0 0" ""))
+
+;; A name hidden behind a universe parameter, and one behind an instance priority.
+(def- shadow-universe () -> str "def browser_render_math_adj_box_typed.{u} (_ : PUnit.{u}) : Int := 0\n")
+(def- shadow-priority () -> str "instance (priority := 9) browser_render_math_adj_box_typed : Inhabited Int := Inhabited.mk 0\n")
+
+;; One step of the rule lookup written out before the recursion: the same answers for every input, but the lookup goes two
+;; rules on for one unit of fuel. With no fuel left for the other side, the two sides of the theorem differ.
+(def- unrolled-row ((id str) (term str)) -> lx/Row
+  (vec id "P9c_rule_lookup_exact" "(rule-enc-allows-key (cdr rules-enc) k viewer-id owner-id viewer-roles\n                               req-purpose subject-consent-mask)"
+       (cat "(let ((rest (cdr rules-enc)))\n            (if (null rest) nil\n              (let* ((r2 (car rest)) (e1 (cdr r2)) (e2 (cdr e1)) (e3 (cdr e2)))\n"
+            "                (if (equal (car r2) k)\n                  (privacy-field-allowed-core (car e1) (car e2) (car e3) (cdr e3)\n"
+            "                                              viewer-id owner-id viewer-roles req-purpose subject-consent-mask)\n"
+            "                  (rule-enc-allows-key (cdr rest) k viewer-id owner-id viewer-roles req-purpose subject-consent-mask)))))")
+       term ""))
+;; The claim without fuel for one owner and a second rule list: its left side is an answer of the edited code, its right side
+;; the answer of the lookup that has no fuel left.
+(def- lookup-at ((owner str) (rules str)) -> str
+  (cat "(h 0 [1] [] 0 1 0 0 1 " owner " 0 1 0 " rules "\n    (by decide) (by decide) (by decide) (by decide) (by decide)).2"))
+;; A list of one rule for the empty key.
+(def- one-rule ((vis str)) -> str
+  (cat "(AVal.pair (AVal.pair (AVal.str []) (AVal.pair (AVal.int " vis ")\n    (AVal.pair (AVal.int 1) (AVal.pair (AVal.int 0) (AVal.int 0))))) AVal.nil)"))
+;; Two lookups without fuel, one that finds a rule and one that does not. If both had the same answer, the edited code would
+;; have to give one answer to two different questions, and any answer whatever would refute the claim.
+(def- unrolled-rows () -> (list lx/Row)
+  (let ((admits (lookup-at "1" (one-rule "0"))))
+    (list (unrolled-row "unrolled" (cat "congrArg aTruth " admits))
+          (unrolled-row "unrolled_no_rule" (cat "Eq.trans (congrArg aTruth " admits ") (Eq.symm (congrArg aTruth " (lookup-at "1" "AVal.nil") "))"))
+          (unrolled-row "unrolled_cancel" (cat "congrArg aTruth (" admits ".trans " (lookup-at "5" (one-rule "2")) ".symm)")))))
+
+;; A real fault with, below it, a function that calls something undefined. The extractor reads only the roots.
+(def- unbound-row () -> lx/Row
+  (vec "unbound_name" "extracted_replay_in_window_iff" "off) 1) 0) 1 0))))))" "off) 1) 0) 1 2))))))\n\n(def broken ((x i64)) -> i64 (no-such-fn x))" "h 0 1 0" ""))
+
+;; Another spelling of the sum, with the proof that the claim still holds, and a term that never looks at the claim.
+(def- idle-control ((term str)) -> lx/Row
+  (vec "idle_term" "va_age_next_exact" "(+ age 1)" "(+ age (- 2 1))" term ""
+       (cat "intro a\n  have e : audio_rt_voice_alloc_va_age_next_typed a = Int.fmod (a + 1) 4294967296 := rfl\n"
+            "  rw [e, Int.fmod_eq_emod_of_nonneg _ (by decide)]\n"
+            "  exact .intro (Int.emod_nonneg _ (by decide)) (.intro (Int.emod_lt_of_pos _ (by decide)) rfl)")))
+;; Ignores its argument, whose type it names.
+(def- idle-term () -> str "(fun (_ : FrozenClaim) => (rfl : (1 : Int) = 1)) h")
+;; A bad table whose control has a term that applies the claim, if at all, only to drop the result.
+(def- idle-table ((name str) (term str)) -> Table (!fs-ro !try)
+  (let ((v (voices "va_age_next_exact" nil (list (idle-control term)))))
+    (make-Table name "idle_term: INVALID, a control term may only apply its claim" (car v) (cdr v))))
+
+;; A bad table: its name, the reason that its refusal must give, the proof and the module.
+(struct Table (name str) (reason str) (proof lx/Proof) (extract lx/Extract))
+
+;; Tables refused by the static checks.
+(def- tables () -> (list Table) (!fs-ro !try)
+  (let* ((p1 (privacy "P1_owner_only_requires_owner")) (flip "extracted_frame_hdr_detects_any_single_bit_flip")
+         (all-verify (vec "always" flip "(if (fx= got want) 1 0)" "1" "h 0 0 0 0" ""))
+         (one (same-id "id_zero" "h 1 0 0 0 0 0 1 0")))
+    (list
+      (make-Table "empty-term" "fake_kill: INVALID, no refutation term" p1 (policy (list (same-id "fake_kill" "")) nil))
+      (make-Table "blank-term" "fake_kill: INVALID, no refutation term" p1 (policy (list (same-id "fake_kill" "  \n ")) nil))
+      (make-Table "shadow-clamp" "rebinds the name browser_render_math_clamp_content_typed"
+        (browser "clamp_content_nonneg" (shadow-clamp)) (render-math (list (clamp-row)) nil))
+      (make-Table "shadow-adj" "rebinds the name browser_render_math_adj_box_typed" (browser "adj_box_nonneg" (shadow-adj)) (render-math (list (adj-row)) nil))
+      (make-Table "shadow-dotted" "rebinds the name frame_verify_hdr_typed" (interlock flip (shadow-verify)) (frames (list (verify-row)) nil))
+      (make-Table "shadow-claim" "rebinds the name FrozenClaim" (interlock flip "def FrozenClaim : Prop := False\n") (frames (list all-verify) nil))
+      (make-Table "unproved-control" "same_id: INVALID, no proof that its claim still holds" p1
+        (policy (list (same-id "real" "h 1 0 0 0 0 0 1 0")) (list (same-id "same_id" "h 1 0 0 5 5 0 1 0"))))
+      (make-Table "declaring-term" "always term: INVALID, declares with theorem" (interlock flip "")
+        (frames (list (vec "always" flip "(if (fx= got want) 1 0)" "1" "h 0 0 0 0\n  theorem x : True := trivial" "")) nil))
+      (make-Table "sorry-term" "always term: INVALID, forbidden Lean text: sorry" (interlock flip "")
+        (frames (list (vec "always" flip "(if (fx= got want) 1 0)" "1" "(sorry : (1 : Int) = 0)" "")) nil))
+      (make-Table "counted-twice" "again: INVALID, same edited source as always" (interlock flip "")
+        (frames (list all-verify (vec "again" flip "(if (fx= got want) 1 0)" "1" "h 0 0 0 1" "")) nil))
+      ;; The same edit cut out wider, and with a comment.
+      (make-Table "respelled" "again: INVALID, same edited source as always" (interlock flip "")
+        (frames (list all-verify (vec "again" flip "    (if (fx= got want) 1 0)" "    1 ;; valid\n" "h 0 0 0 1" "")) nil))
+      ;; Two names of one directory: the second row's files would judge the first row too.
+      (make-Table "shared-directory" "./id_zero: INVALID, unsafe id" p1
+        (policy (list (same-id "./id_zero" "h 1 0 0 0 0 0 1 0") (vec "id_zero" "P1_owner_only_requires_owner" "(fx>= id 1)" "(fx>= id 0)" "h 1 0 0 0 0 0 1 0" "valid_id_bounds")) nil))
+      (make-Table "same-directory" "id_zero: INVALID, repeated id" p1
+        (policy (list one (vec "id_zero" "P1_owner_only_requires_owner" "(fx>= id 1)" "(fx>= id 0)" "h 1 0 0 0 0 0 1 0" "valid_id_bounds")) nil))
+      (make-Table "unsafe-control" "../id_zero: INVALID, unsafe id" p1 (policy (list one) (list (same-id "../id_zero" ""))))
+      (make-Table "shadow-universe" "rebinds the name browser_render_math_adj_box_typed" (browser "adj_box_nonneg" (shadow-universe)) (render-math (list (adj-row)) nil))
+      (make-Table "shadow-priority" "cannot read the name after instance" (browser "adj_box_nonneg" (shadow-priority)) (render-math (list (adj-row)) nil))
+      ;; One edit against two theorems is one fault.
+      (make-Table "two-theorems" "again: INVALID, same edited source as always" (interlock flip "")
+        (frames (list all-verify (vec "again" "extracted_frame_hdr_universal_roundtrip" "(if (fx= got want) 1 0)" "1" "h 0 0 0" "")) nil))
+      (idle-table "idle-control" (idle-term))
+      (idle-table "dropped-half" "(And.intro (rfl : (1 : Int) = 1) (h 0)).1")
+      (idle-table "dropped-let" "(let _ := h 1; (rfl : (1 : Int) = 1))")
+      (idle-table "traded-equation" "(h 0).2.2.trans rfl")
+      (make-Table "uncovered" "extracted_replay_in_window_iff: public theorem without a mutant"
+        (lx/make-Proof "bench/verify/interlock/EmbeddedKitProofs.lean" "EmbeddedKitProofs" (cons "" "") nil "" nil) (frames (list all-verify) nil)))))
+
+;; ---- Part 1: refused tables ----
+
+;; The table of that name.
+(def- find-table ((ts (list Table)) (name str)) -> (? Table)
+  (cond ((null ts) nil) ((equal (Table-name (car ts)) name) (car ts)) (t (find-table (cdr ts) name))))
+
+;; Problems of a child that ran one table: it must exit 1, state the reason and credit nothing.
+(def- judge-table ((tb Table) (r (tuple i64 str str))) -> str
+  (let ((out (cat (at r 1) (at r 2))))
+    (cond ((not (fx= (at r 0) 1)) (cat "exit " (str (at r 0))))
+          ((not (s/contains out (Table-reason tb))) (cat "another reason: " (s/trunc out 400 "...")))
+          ((not (s/contains out " mutants: 0 credited, INVALID table:")) "no statement that nothing was credited")
+          ((or (s/contains out "KILLED") (s/contains out "[PASS]")) "it still reported a kill")
+          (t ""))))
+
+;; Run every table in a child of this script; returns the number of tables accepted by mistake.
+(def- run-tables ((ts (list Table)) (bad i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null ts) bad
+    (let* ((name (Table-name (car ts)))
+           (why (judge-table (car ts)
+                  (sh/exec-timeout 300 nil (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify" "--lib-dir" "tests/alien_s"
+                                                 "tests/alien_s/lean_extract_mutants_test.aln" "--table" name "--require-lean") ""))))
+      (print (cat (if (equal why "") "[PASS] " "[FAIL] ") "refused table " name (if (equal why "") "" (cat ": " why))))
+      (run-tables (cdr ts) (if (equal why "") bad (fx+ bad 1))))))
+
+;; ---- Part 2: attacks on the stages ----
+
+;; Required status of each case, and words of its detail.
+(type Want (tuple str str str))
+
+;; Compare each run with its requirement; returns the number of misses.
+(def- check-runs ((wants (list Want)) (rs (list g/Run)) (bad i64)) -> i64 !io
+  (if (or (null wants) (null rs)) (if (and (null wants) (null rs)) bad (progn (print "[FAIL] missing case result") (fx+ bad 1)))
+    (let* ((w (car wants)) (r (car rs)) (id (g/case-id (g/Run-c r)))
+           (ok (and (equal id (at w 0)) (equal (g/Run-status r) (at w 1)) (s/contains (g/Run-detail r) (at w 2)))))
+      (print (cat (if ok "[PASS] " "[FAIL] ") "staged " id ": " (g/Run-status r) (if ok "" (cat ", wanted " (at w 1) " with \"" (at w 2) "\": " (g/Run-detail r)))))
+      (check-runs (cdr wants) (cdr rs) (if ok bad (fx+ bad 1))))))
+
+;; Run rows and controls past the table checks and compare every status.
+(def- staged ((p lx/Proof) (ms (list lx/Extract)) (wants (list Want)) (lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (lx/outcomes p ms nil t lean jobs
+    (lambda ((why (? str)) (rs (list g/Run))) -> i64
+      (if why (progn (print (cat "[FAIL] staged clean control: " why)) 1) (check-runs wants rs 0)))))
+
+;; Shadowing helpers, equivalent and unrelated edits, and controls that are none, over the browser mirror.
+(def- browser-attacks ((lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((percent "(if (fx> p 0) (let") (ge "clamp_content_ge_min_px") (adj "(if bb (pos0 (fx- x pad)) x)") (size "box_sizing_roundtrip"))
+    (staged (browser "none" (cat (shadow-clamp) (shadow-adj)))
+      (list (render-math
+        (list
+          (clamp-row)
+          (adj-row)
+          ;; Nothing in the table proves this edit harmless, and the kernel says its claim holds.
+          (vec "equivalent_edit" ge percent "(if (fx>= p 1) (let"
+               "decide_eq_true (@h 0 0 0 0 (-1) 0 (-5) false (by decide) (by decide) (by decide) (by decide) (by decide) (by decide))" "clamp_b_min_eq")
+          (vec "empty_term" ge percent "(if (fx>= p 1) (let" "" "clamp_b_min_eq")
+          (vec "wrong_site" "adj_box_nonneg" "(if (fx> v 0) v 0)" "(if (fx> v 0) v -1)" "@h 0 true 0" "")
+          (vec "spacing_only" "band_hi_exact" "(if (fx< y1 cy1) y1 cy1)" "(if  (fx< y1 cy1) y1 cy1)" "@h 2 1" "")
+          (vec "broken_source" "band_hi_exact" "(if (fx< y1 cy1) y1 cy1)" "(if (fx< y1 cy1) y1 cy1" "@h 2 1" "")
+          (vec "real_fault" "band_hi_exact" "(if (fx< y1 cy1) y1 cy1)" "(if (fx> y1 cy1) y1 cy1)" "@h 2 1" ""))
+        (list
+          ;; Real faults dressed as controls: one without a term, and two whose term leaves a false premise open.
+          (vec "fault_as_control" "band_hi_exact" "(if (fx< y1 cy1) y1 cy1)" "(if (fx> y1 cy1) y1 cy1)" "")
+          (vec "open_premise" "adj_box_nonneg" "(if (fx> v 0) v 0)" "(if (fx> v 0) v -1)" "@h (-5) true 0" "pos0_eq" "exact fun _ _ _ _ => by decide")
+          (vec "false_control" size adj "(pos0 (fx- x pad))" "(@h 5 1 (by decide) (by decide) (by decide)).2.1 0" "" "intro x pad hx hp hs; decide")
+          (vec "ignored_claim" ge percent "(if (fx>= p 1) (let" "(rfl : (1 : Int) = 1)" "clamp_b_min_eq" "exact h"))))
+      (list (vec "shadow_clamp" "UNREFUTED" "still holds here") (vec "shadow_adj" "UNREFUTED" "still holds here")
+            (vec "equivalent_edit" "UNREFUTED" "still holds here") (vec "empty_term" "INVALID" "refutation failed for another reason")
+            (vec "wrong_site" "INVALID" "but not in adj_box_nonneg") (vec "spacing_only" "NO-OP" "does not change the extraction")
+            (vec "broken_source" "INVALID" "compile check failed") (vec "real_fault" "KILLED" "refuted")
+            (vec "fault_as_control" "INVALID" "its control needs a term") (vec "open_premise" "INVALID" "refutation failed for another reason")
+            (vec "false_control" "INVALID" "equivalence not proved") (vec "ignored_claim" "INVALID" "equivalence not proved"))
+      lean jobs)))
+
+;; The dotted shadow of the frame check, where the edit is outside what one flipped bit can reach, and a source that does
+;; not compile.
+(def- frame-attacks ((lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (staged (interlock "none" (shadow-verify))
+    (append (other-modules) (list (frames (list (verify-row) (unbound-row)
+                  (vec "real_fault" "extracted_replay_accepts_strictly_fresh" "((fx> seq high-water) 1)" "((fx> seq high-water) 0)" "h 0 0 1" "")) nil)))
+    (list (vec "shadow_verify" "INVALID" "refutation failed for another reason") (vec "unbound_name" "INVALID" "compile check failed")
+          (vec "real_fault" "KILLED" "refuted"))
+    lean jobs))
+
+;; Too little fuel, over the privacy kernel. The real fault needs fuel as well, and has it.
+(def- fuel-attacks ((lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (staged (privacy "none")
+    (list (policy (append (unrolled-rows)
+                    (list (vec "real_fault" "P9c_rule_lookup_exact" "(if (equal rname k)" "(if t"
+                               "congrArg aTruth (h 1 [1] [] 0 1 0 0 1 1 0 1 0 AVal.nil (by decide) (by decide) (by decide) (by decide) (by decide)).2" ""))) nil))
+    (let ((no-fuel "the refutation does not hold once answers that ran out of fuel are unknown"))
+      (list (vec "unrolled" "INVALID" no-fuel) (vec "unrolled_no_rule" "INVALID" no-fuel) (vec "unrolled_cancel" "INVALID" no-fuel)
+            (vec "real_fault" "KILLED" "refuted")))
+    lean jobs))
+
+;; A control whose claim holds but whose term does not use it, over the voice allocator.
+(def- idle-attacks ((lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((v (voices "none" nil (list (idle-control (idle-term))))))
+    (staged (car v) (list (cdr v)) (list (vec "idle_term" "INVALID" "or the term ignores the claim")) lean jobs)))
+
+;; ---- Part 3: the browser suite's own checks ----
+
+;; Copy of the browser suite below dir with one edit; it must refuse the table and print nothing about the shipped side.
+(def- browser-refuses ((dir str) (name str) (needle str) (repl str) (reason str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((path (cat dir "/" name ".aln")) (home "bench/verify/browser"))
+    (bind ((ok bool) (txt str)) (vm/replace-unique (sh/read-file-or (cat home "/test-browser-render-mutants.aln") "") needle repl)
+      (let* ((r (if (and ok (sh/write-atomic path txt 420))
+                  (sh/exec-timeout 300 nil (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify" "--lib-dir" "tests/alien_s" "--lib-dir" home path "--require-lean") "")
+                  (vec 0 "" "the edit does not apply")))
+             (out (cat (at r 1) (at r 2)))
+             (good (and (fx= (at r 0) 1) (s/contains out reason) (s/contains out " mutants: 0 credited, INVALID table:") (not (s/contains out "[PASS]"))
+                        (not (s/contains out "shipped side")))))
+        (print (cat (if good "[PASS] " "[FAIL] ") "refused browser table " name (if good "" (cat ": exit " (str (at r 0)) ": " (s/trunc out 400 "...")))))
+        (if good 0 1)))))
+;; An empty term, and an identifier that leaves its directory.
+(def- browser-tables () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "browser-tables"
+    (lambda ((dir str)) -> i64
+      (fx+ (browser-refuses dir "empty-term" "(cat \"congrArg intOf (h 2 0 1\" (by-decide 5) \")\") \"\"))\n      (pinned" "\"\" \"\"))\n      (pinned"
+             "fill_odd_pixel_lost: INVALID, no refutation term")
+           (browser-refuses dir "unsafe-id" "\"fill_odd_pixel_lost\"" "\"./fill_odd_pixel_lost\"" "./fill_odd_pixel_lost: INVALID, unsafe id")))))
+
+;; ---- Part 4: a signal to the launcher ----
+
+;; Start `--sleep` below alien-run in a TMPDIR of its own, end only that alien-run, and require that the script's directory
+;; and processes disappear.
+(def- signal-stops-suite () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "launcher-signal"
+    (lambda ((dir str)) -> i64
+      (let* ((script (cat "export TMPDIR=\"$1\"; ./build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s tests/alien_s/lean_extract_mutants_test.aln --sleep "
+                          "</dev/null >/dev/null 2>&1 & p=$!; n=0; until [ -e \"$1\"/sleeping.*/started ]; do n=$((n+1)); [ $n -lt 300 ] || exit 3; sleep 0.2; done; "
+                          "kill -TERM $p; wait $p; n=0; while ls -d \"$1\"/sleeping.* || grep -lsF \"TMPDIR=$1/sleeping.\" /proc/[0-9]*/environ; do "
+                          "n=$((n+1)); [ $n -lt 100 ] || exit 4; sleep 0.2; done >/dev/null"))
+             (r (sh/exec-timeout 120 nil (list "/bin/sh" "-c" script "_" dir) "")) (ok (fx= (at r 0) 0)))
+        (print (cat (if ok "[PASS] " "[FAIL] ") "a signal to alien-run stops the suite below it" (if ok "" (cat ": exit " (str (at r 0)) " " (at r 2)))))
+        (if ok 0 1)))))
+;; The suite that the signal must stop: it marks its directory and waits.
+(def- sleep-suite () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (g/run-owned "sleeping" 300
+    (lambda () -> i64 (at (sh/exec-cmd (list "/bin/sh" "-c" "touch \"$TMPDIR/started\"; sleep 200") "") 0))))
+
+;; ---- Entry point ----
+
+;; Run all parts; returns the exit code.
+(def- run-all ((lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ts (tables)) (bad1 (run-tables ts 0)) (bad2 (browser-attacks lean jobs)) (bad3 (frame-attacks lean jobs))
+         (bad4 (fx+ (fuel-attacks lean jobs) (idle-attacks lean jobs))) (bad5 (fx+ (browser-tables) (signal-stops-suite)))
+         (bad (fx+ (fx+ bad1 bad2) (fx+ bad3 (fx+ bad4 bad5)))))
+    (print (cat (if (fx= bad 0) "[PASS] " "[FAIL] ") "lean_extract_mutants_test: " (str (fx+ (len ts) 2)) " bad tables refused, their attacks past the table checks judged on the stages, "
+                (str bad) " failed"))
+    (if (fx= bad 0) 0 1)))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((equal args (list "--sleep")) (sleep-suite))
+      ((and (pairp args) (equal (car args) "--table") (pairp (cdr args)))
+       (let ((tb (find-table (tables) (cadr args))))
+         (if (null tb) (progn (print-err "unknown table") 2) (lx/run-family "attack" (Table-proof tb) (list (Table-extract tb)) (cdr (cdr args))))))
+      (t
+       (bind ((ok bool) (o g/GateOpts) (err str)) (g/parse-gate-opts (append (list "--jobs" "4") args))
+         (let ((asked (vm/RunOpts-lean-bin (g/GateOpts-run o))))
+           (bind ((found bool) (lean str) (ver str)) (vm/discover-lean asked "4.36.0")
+             (cond ((not ok) (print-err (cat "[FAIL] lean_extract_mutants_test: " err)) 2)
+                   ((and (not found) (or (g/GateOpts-required o) (not (equal asked ""))))
+                    (print-err (cat "[FAIL] lean_extract_mutants_test: Lean 4.36.0 is required (" ver ")")) 1)
+                   ((not found) (print "[SKIP] lean_extract_mutants_test: lean 4.36.0 not found") 0)
+                   (t (g/run-owned "lean-extract-mutants-test" 1800
+                        (lambda () -> i64 (run-all lean (vm/RunOpts-jobs (g/GateOpts-run o))))))))))))))

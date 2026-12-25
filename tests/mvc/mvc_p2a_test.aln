@@ -1287,6 +1287,40 @@
           (chk "cron-matches-p rejects > CRON-MAX-UNIX-S"
             (not (job/cron-matches-p ce 2000000000000040)))))))
 
+;; A write takes only a valid changeset made for this model and this operation, and a refusal writes nothing. Every
+;; refused changeset differs from an accepted one in exactly one of those three facts.
+(def- test-write-gate () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "8877665544332211" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 (list (m-001-posts) (m-002-comments)) 1700005000))
+         (repo (must-repo (mdl/mvc-repo-start (car mr) (list (post-table-meta) (comment-table-meta)) 1 nil)))
+         (tag (chg/cs-model-tag (mk-post-cs "Seed" "B" 1 10)))
+         (mk (lambda ((title str)) -> Post (chg/cs-data (mk-post-cs title "B" 1 10))))
+         (seed (must-post (post-create! repo (chg/cs-new tag 'create 0 (funcall mk "Seed")))))
+         (id (post-id seed))
+         (next (post-with-body seed "B2"))
+         (c-tag (post-create! repo (chg/cs-new 'comment 'create 0 (funcall mk "WrongModel"))))
+         (c-op (post-create! repo (chg/cs-new tag 'update 1 (funcall mk "WrongOp"))))
+         (c-bad (post-create! repo (chg/cs-add-error (chg/cs-new tag 'create 0 (funcall mk "Invalid")) "title" "bad" "bad")))
+         (u-tag (post-update! repo id (chg/cs-new 'comment 'update 1 next)))
+         (u-op (post-update! repo id (chg/cs-new tag 'create 1 next)))
+         (u-bad (post-update! repo id (chg/cs-add-error (chg/cs-new tag 'update 1 next) "body" "bad" "bad")))
+         (cnt (mdl/repo-count repo (post-table-id)))
+         (held (post-find repo id))
+         (u-ok (post-update! repo id (chg/cs-new tag 'update 1 next)))
+         (stop (mdl/mvc-repo-stop repo))
+         (refused (lambda ((r (res/Result Post core/RepoErr))) -> bool (match r ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))))
+    (and
+      (chk "write gate: create refuses another model" (funcall refused c-tag))
+      (chk "write gate: create refuses an update changeset" (funcall refused c-op))
+      (chk "write gate: create refuses an invalid changeset" (funcall refused c-bad))
+      (chk "write gate: update refuses another model" (funcall refused u-tag))
+      (chk "write gate: update refuses a create changeset" (funcall refused u-op))
+      (chk "write gate: update refuses an invalid changeset" (funcall refused u-bad))
+      (chk "write gate: refusals wrote nothing"
+           (and (match cnt ((res/Ok n) (fx= n 1)) ((res/Err _) nil)) (match held ((res/Ok p) (equal (post-body p) "B")) ((res/Err _) nil))))
+      (chk "write gate: matching changeset commits" (match u-ok ((res/Ok p) (equal (post-body p) "B2")) ((res/Err _) nil)))
+      (chk "write gate: stop" stop))))
+
 (def main () -> i64 (!fs !fs-ro !io !actors !try)
   (if (and (test-migrations-core)
            (test-migrations-disk-reopen)
@@ -1295,6 +1329,7 @@
            (test-jobs-outbox-and-fencing)
            (test-cron-and-worker-pool)
            (test-edge-cases)
+           (test-write-gate)
            (test-audit-critical1-wal-rollover-and-ckpt)
            (test-audit-critical2-jobs-no-ceiling)
            (test-audit-high-and-ryw)

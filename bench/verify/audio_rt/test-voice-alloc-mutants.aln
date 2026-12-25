@@ -1,0 +1,136 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s
+;;; bench/verify/audio_rt/test-voice-alloc-mutants.aln -- Source faults for AdspHelpers over lib/audio_rt/voice_alloc.aln.
+;;; That module is a reference model which only tests import.
+;;; Each case edits a copy of the voice allocator, re-extracts it and requires Lean to reject the named theorem and to
+;;; refute its statement for the edited code. The committed extraction sits inline in AdspHelpers.lean; the gate replaces
+;;; that block by the fresh extraction and keeps the handwritten rest.
+;;; Run from the root: build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s \
+;;;   bench/verify/audio_rt/test-voice-alloc-mutants.aln [--lean FILE] [--jobs N] [--only ID,...] [--require-lean]
+;;; tests/audio_rt/run_audio_rt_tests.aln --lean-only runs it for `make verify-audio-rt`.
+
+(import lean_extract_mutants :as lx)
+
+;; Readers for extracted values, a concrete value model, and the two shapes every existential claim needs: an integer or a
+;; list that equals an evaluated one.
+(def- helpers () -> str
+  (cat "def intOf : AVal -> Int\n  | .int n => n\n  | _ => -9\n"
+       "def intsOf : AVal -> List Int\n  | .pair h t => intOf h :: intsOf t\n  | _ => []\n"
+       "theorem intsOf_toAList (xs : List Int) : intsOf (toAList xs) = xs := by\n"
+       "  induction xs with\n  | nil => rfl\n  | cons x xs ih => simp only [toAList, intsOf, intOf, ih]\n"
+       "theorem two_slots {P : Nat -> Prop} (h0 : P 0) (h1 : P 1) : forall k : Nat, k < 2 -> P k := by\n"
+       "  intro k hk\n  match k with\n  | 0 => exact h0\n  | 1 => exact h1\n  | n + 2 => omega\n"))
+
+;; The proof file with its inline extraction, and the theorems that mention no extracted definition.
+(def- helpers-proof () -> lx/Proof
+  (lx/make-Proof "bench/verify/audio_rt/AdspHelpers.lean" "AdspHelpers"
+    (cons "-- BEGIN EXTRACTED VOICE_ALLOC\n" "-- END EXTRACTED VOICE_ALLOC\n") nil (helpers)
+    (list
+      (cons "isList_toAList fmod_word32_bounds uniqueActive_set"
+            "facts about the list encoding, Int.fmod and List.set; they mention no extracted definition"))))
+
+;; Contradict an existential claim: `body` closes `(0 : Int) = 1`.
+(def- absurd-by ((body str)) -> str (cat "(show (0 : Int) = 1 from by\n    " body ")"))
+
+;; Words, timestamps and the three bounded scans.
+(def- scan-rows () -> (list lx/Row)
+  (list
+    (vec "word_modulus" "va_word32_spec" "(mod x 4294967296)" "(mod x 4294967295)" "congrArg intOf (h 4294967295).1")
+    (vec "age_step_two" "va_age_next_exact" "(va-word32 (+ age 1))" "(va-word32 (+ age 2))" "h 0")
+    (vec "age_not_wrapped" "va_age_next_bounded" "(va-word32 (+ age 1))" "(+ age 1)" "h 4294967295")
+    (vec "elapsed_reversed" "va_age_elapsed_spec" "(va-word32 (- clock stamp))" "(va-word32 (- stamp clock))" "congrArg intOf (h 1 0).1")
+    (vec "find_note_next_slot" "va_find_note_spec" "((= (car notes) note) idx)" "((= (car notes) note) (+ idx 1))"
+         (absurd-by (cat "cases h 2 [7] 7 0 1 (by decide) (by decide) (by decide) with\n    | intro r h =>\n      cases h with\n"
+                         "      | intro s h =>\n        have e : 1 = r := congrArg intOf h.1\n        subst e\n"
+                         "        cases h.2.2.2.2.2 with\n        | inl d => exact absurd d.1 (by decide)\n"
+                         "        | inr d => exact absurd d.2.1 (by decide)")))
+    (vec "find_free_note_zero" "va_find_free_spec" "((= (car notes) -1) idx)" "((= (car notes) 0) idx)"
+         (absurd-by (cat "cases h 2 [0] 0 1 (by decide) (by decide) (by decide) with\n    | intro r h =>\n      cases h with\n"
+                         "      | intro s h =>\n        have e : 0 = r := congrArg intOf h.1\n        subst e\n"
+                         "        cases h.2.2.2.2.2 with\n        | inl d => exact absurd d.1 (by decide)\n"
+                         "        | inr d => exact absurd d.2.2.2 (by decide)")))
+    (vec "find_oldest_newest" "va_find_oldest_spec" "(> (va-age-elapsed clock (car ages)) best-el)" "(< (va-age-elapsed clock (car ages)) best-el)"
+         (absurd-by (cat "cases h 2 [5, 0] [0] 5 1 0 0 1 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)\n"
+                         "      (by intro k h1 _; match k with\n        | 0 => decide\n        | n + 1 => exact absurd h1 (by simp)) with\n"
+                         "    | intro r h =>\n      cases h with\n      | intro s h =>\n        have e : 0 = r := congrArg intOf h.1\n"
+                         "        subst e\n        exact absurd (h.2.2.2.2.2.2.2.2 0 (by decide) (by decide)) (by decide)")))
+    (vec "scan_double_visits" "va_find_note_spec" "(+ 1 (scan-steps" "(+ 2 (scan-steps"
+         (absurd-by (cat "cases h 2 [7] 8 0 1 (by decide) (by decide) (by decide) with\n    | intro r h =>\n      cases h with\n"
+                         "      | intro s h =>\n        have e : 2 = s := congrArg intOf h.2.1\n        subst e\n"
+                         "        exact absurd h.2.2.2.1 (by decide)")))))
+
+;; Slot updates, the voice choice and its visit count.
+(def- choice-rows () -> (list lx/Row)
+  (let ((assign "((= slot 0) (cons note (cdr notes)))") (pick "va_pick_voice_cases") (steps "va_alloc_steps_cases")
+        (reuse "(let ((ex (va-find-note notes note 0 n-voices)))\n        (if (>= ex 0)\n          ex")
+        (steal "(va-find-oldest (cdr ages) clock 1 0 "))
+    (list
+      (vec "assign_inserts" "va_assign_at_spec" assign "((= slot 0) (cons note notes))" "congrArg intsOf (h 3 [1, 2] 0 9 (by decide) (by decide) (by decide))")
+      (vec "set_age_not_wrapped" "va_set_age_spec" "(va-assign-at ages slot (va-word32 age))" "(va-assign-at ages slot age)"
+           (absurd-by (cat "cases h 2 [1] 0 4294967296 (by decide) (by decide) (by decide) with\n    | intro xs h =>\n"
+                           "      have e : [4294967296] = xs := (congrArg intsOf h.1).trans (intsOf_toAList xs)\n"
+                           "      subst e\n      exact absurd h.2.2.1 (by decide)")))
+      (vec "set_age_wipes_first_voice" "va_set_age_exact" "(va-assign-at ages slot (va-word32 age))"
+           "(va-assign-at (va-assign-at ages 0 0) slot (va-word32 age))" "congrArg intsOf (h 3 [5, 7] 1 9 (by decide) (by decide) (by decide)).1")
+      (vec "pick_skips_existing_note" pick reuse "(let ((ex -1))\n        (if (>= ex 0)\n          ex"
+           "congrArg intOf (h 3 7 0 [-1] [0] 7 0 2 0 1 0 (by decide) rfl rfl rfl)")
+      (vec "pick_skips_first_slot" pick "        (if (>= ex 0)\n          ex" "        (if (> ex 0)\n          ex"
+           "congrArg intOf (h 3 7 0 [-1] [0] 7 0 2 0 1 0 (by decide) rfl rfl rfl)")
+      (vec "pick_skips_free_voice" pick "(if (>= fr 0)\n              fr\n" "(if nil\n              fr\n"
+           "congrArg intOf (h 3 7 0 [-1] [0] 5 0 2 (-1) 1 0 (by decide) rfl rfl rfl)")
+      (vec "steps_skip_free_scan" steps "              (+ s1 s2)\n" "              s1\n"
+           "congrArg intOf (h 3 7 0 [-1] [0] 5 2 (-1) 1 2 2 1 (by decide) rfl rfl rfl rfl rfl)")
+      (vec "empty_bank_picks_zero" "va_empty_bank" "(null ages))\n      -1" "(null ages))\n      0" "congrArg intOf (h 1 [] [] 0 0 0 (Or.inl (by decide))).1")
+      (vec "empty_bank_costs_one" "va_empty_bank" "(null ages))\n      0\n" "(null ages))\n      1\n" "congrArg intOf (h 1 [] [] 0 0 0 (Or.inl (by decide))).2")
+      (vec "alloc_slot_out_of_range" "voice_alloc_bounded" steal "(va-find-oldest (cdr ages) clock 2 0 "
+           (absurd-by (cat "cases (h 3 [1, 2] [5, 0] 9 5 2 (by decide) rfl rfl (by decide)).1 with\n    | intro r h =>\n"
+                           "      have e : 2 = r := congrArg intOf h.1\n      subst e\n      exact absurd h.2.2.2 (by decide)"))
+           pick)
+      (vec "alloc_too_many_visits" "voice_alloc_bounded" "(+ 1 (tail-steps" "(+ 4 (tail-steps"
+           (absurd-by (cat "cases (h 3 [1, 2] [5, 0] 9 5 2 (by decide) rfl rfl (by decide)).2 with\n    | intro r h =>\n"
+                           "      have e : 8 = r := congrArg intOf h.1\n      subst e\n      exact absurd h.2.2 (by decide)"))
+           "va_find_oldest_spec")
+      (vec "alloc_duplicates_note" "voice_alloc_unique" reuse "(let ((ex (if (> n-voices 0) -1 0)))\n        (if (>= ex 0)\n          ex"
+           (absurd-by (cat "have u : UniqueActive [-1, 7] := by\n      intro i j hi hj\n      revert j\n      revert i\n"
+                           "      refine two_slots ?_ ?_\n      . exact two_slots (by decide) (by decide)\n      . exact two_slots (by decide) (by decide)\n"
+                           "    cases h 3 [-1, 7] [0, 0] 7 0 2 (by decide) (by decide) rfl rfl (by decide) u with\n    | intro r h =>\n"
+                           "      cases h with\n      | intro xs h =>\n        have e : 0 = r := congrArg intOf h.1\n        subst e\n"
+                           "        have e : [7, 7] = xs := (congrArg intsOf h.2.1).trans (intsOf_toAList xs)\n        subst e\n"
+                           "        exact absurd (h.2.2.2.2.2.2 0 1 (by decide) (by decide) (by decide) (by decide)) (by decide)"))
+           pick)
+      (vec "alloc_steals_newest" "voice_alloc_steals_oldest" (cat steal "(va-age-elapsed clock (car ages)) (- n-voices 1))") "0"
+           (absurd-by (cat "cases h 3 [1, 2] [5, 0] 9 5 2 (by decide) rfl rfl (by decide) (two_slots (by decide) (by decide))\n"
+                           "      (two_slots (by decide) (by decide)) with\n    | intro r h =>\n"
+                           "      have e : 0 = r := congrArg intOf h.1\n      subst e\n"
+                           "      exact absurd (h.2.2.2 1 (by decide)) (by decide)"))
+           pick))))
+
+;; The claims of the two controls, proved again over their edited source.
+(def- sum-holds () -> str
+  (cat "intro a\n  have e : audio_rt_voice_alloc_va_age_next_typed a = Int.fmod (a + 1) 4294967296 := rfl\n"
+       "  rw [e, Int.fmod_eq_emod_of_nonneg _ (by decide)]\n"
+       "  exact .intro (Int.emod_nonneg _ (by decide)) (.intro (Int.emod_lt_of_pos _ (by decide)) rfl)"))
+;; Same for the swapped emptiness tests.
+(def- empty-holds () -> str
+  (cat "intro fuel notes ages note clock n h\n"
+       "  have l : forall xs : List Int, aIsList (toAList xs) = true := fun xs => by cases xs <;> rfl\n"
+       "  unfold audio_rt_voice_alloc_va_pick_voice audio_rt_voice_alloc_va_alloc_steps\n  rw [l, l]\n"
+       "  by_cases hn : n <= 0\n  . simp [hn]\n  . cases ages with\n"
+       "    | nil => cases notes <;> simp [hn, toAList]\n    | cons _ _ =>\n      cases notes with\n"
+       "      | nil => simp [hn, toAList]\n      | cons _ _ => simp at h; exact absurd h hn"))
+
+;; The allocator module with its faults and controls.
+(def- audio-modules () -> (list lx/Extract)
+  (list
+    (lx/make-Extract "voice_alloc" "lib/audio_rt/voice_alloc.aln" "AdspHelpers" "bench/verify/audio_rt/AdspHelpers.lean"
+      (cat "audio_rt.voice_alloc/va-word32,audio_rt.voice_alloc/va-age-next,audio_rt.voice_alloc/va-age-elapsed,"
+           "audio_rt.voice_alloc/va-find-note,audio_rt.voice_alloc/va-find-free,audio_rt.voice_alloc/va-find-oldest,"
+           "audio_rt.voice_alloc/va-pick-voice,audio_rt.voice_alloc/va-assign-at,audio_rt.voice_alloc/va-set-age,"
+           "audio_rt.voice_alloc/va-alloc-steps")
+      (list "--typed") (append (scan-rows) (choice-rows))
+      (list (vec "same_age_sum" "va_age_next_exact" "(+ age 1)" "(+ age (- 2 1))" "(h 0).2.2" "" (sum-holds))
+            (vec "same_empty_test" "va_empty_bank" "(null notes) (null ages))\n      -1" "(null ages) (null notes))\n      -1"
+                 "congrArg intOf (h 1 [] [] 0 0 0 (Or.inl (by decide))).1" "" (empty-holds))))))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (lx/run-family "voice_alloc" (helpers-proof) (audio-modules) (cdr (sys-argv))))

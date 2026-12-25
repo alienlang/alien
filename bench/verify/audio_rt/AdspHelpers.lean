@@ -176,6 +176,13 @@ theorem va_age_next_bounded (a : Int) :
   simp only [audio_rt_voice_alloc_va_age_next_typed, audio_rt_voice_alloc_va_word32_typed]
   exact fmod_word32_bounds (a + 1)
 
+/-- `va_age_next` advances a timestamp by exactly one modulo `2^32`, so it stays in `[0, 2^32)`. -/
+theorem va_age_next_exact (a : Int) :
+    0 <= audio_rt_voice_alloc_va_age_next_typed a /\ audio_rt_voice_alloc_va_age_next_typed a < 4294967296 /\
+    audio_rt_voice_alloc_va_age_next_typed a = Int.fmod (a + 1) 4294967296 := by
+  simp only [audio_rt_voice_alloc_va_age_next_typed, audio_rt_voice_alloc_va_word32_typed, and_true]
+  exact fmod_word32_bounds (a + 1)
+
 /-- Setting an index `k` of `notes` to `note` preserves `UniqueActive` whenever `note` does not already occur
 at any other index `j ≠ k`. -/
 theorem uniqueActive_set (notes : List Int) (k : Nat) (note : Int)
@@ -441,6 +448,17 @@ theorem va_set_age_spec (fuel : Nat) (ages : List Int) (slot age : Int)
   . rw [List.getElem!_eq_getElem?_getD, List.getElem?_set_self hsn]; exact hw.2.1
   . rw [List.getElem!_eq_getElem?_getD, List.getElem?_set_self hsn]; exact hw.2.2
 
+/-- Specification of extracted `va_set_age`: `slot` gets `age` reduced to 32 bits and every other slot keeps its age. -/
+theorem va_set_age_exact (fuel : Nat) (ages : List Int) (slot age : Int)
+    (hfuel : ages.length < fuel) (hs0 : 0 <= slot) (hslt : slot < ages.length) :
+    audio_rt_voice_alloc_va_set_age fuel (toAList ages) (AVal.int slot) (AVal.int age) =
+      toAList (ages.set slot.toNat (Int.fmod age 4294967296)) /\
+    0 <= Int.fmod age 4294967296 /\ Int.fmod age 4294967296 < 4294967296 := by
+  have hw := va_word32_spec age; have hass := va_assign_at_spec fuel ages slot (Int.fmod age 4294967296) hfuel hs0 hslt
+  refine And.intro ?_ hw.2
+  unfold audio_rt_voice_alloc_va_set_age; rw [isList_toAList, hw.1,
+    hass]; dsimp only; rw [isList_toAList]; simp [aIsInt, aGuardTy]
+
 /-- Unfolding helper for `va_pick_voice` on non-empty lists. -/
 theorem va_pick_voice_cases (fuel : Nat) (nh ah : Int) (nt at_ : List Int) (note clock n ex fr ol : Int)
     (hn : 0 < n)
@@ -479,6 +497,26 @@ theorem va_alloc_steps_cases (fuel : Nat) (nh ah : Int) (nt at_ : List Int) (not
   by_cases hex0 : 0 <= ex; . simp [hnotle, hex0]
   · by_cases hfr0 : 0 ≤ fr
     (. simp [hnotle, hex0, hfr0]); . simp [hnotle, hex0, hfr0]
+
+/-- An empty bank has no voice to pick: with no voices, no notes or no ages the extracted allocator returns `-1` and
+visits no element. -/
+theorem va_empty_bank (fuel : Nat) (notes ages : List Int) (note clock n : Int)
+    (h : n <= 0 \/ notes = [] \/ ages = []) :
+    audio_rt_voice_alloc_va_pick_voice fuel (toAList notes) (toAList ages) (AVal.int note)
+      (AVal.int clock) (AVal.int n) =
+      AVal.int (-1) /\
+    audio_rt_voice_alloc_va_alloc_steps fuel (toAList notes) (toAList ages) (AVal.int note) (AVal.int n) =
+      AVal.int 0 := by
+  unfold audio_rt_voice_alloc_va_pick_voice audio_rt_voice_alloc_va_alloc_steps
+  rw [isList_toAList, isList_toAList]
+  by_cases hn : n <= 0
+  . simp [hn]
+  . cases notes with
+    | nil => simp [hn, toAList]
+    | cons _ _ =>
+      cases ages with
+      | nil => simp [hn, toAList]
+      | cons _ _ => simp at h; exact absurd h hn
 
 /-- `voice_alloc_bounded` (design section 6.4): for any non-empty voice bank of `n` voices, the extracted
 allocator selects a slot in `[0, n)`, its exact lockstep element-visit count `va_alloc_steps` is in
@@ -734,6 +772,7 @@ end AdspHelpers
 #print axioms AdspHelpers.isList_toAList
 #print axioms AdspHelpers.fmod_word32_bounds
 #print axioms AdspHelpers.va_age_next_bounded
+#print axioms AdspHelpers.va_age_next_exact
 #print axioms AdspHelpers.uniqueActive_set
 #print axioms AdspHelpers.va_word32_spec
 #print axioms AdspHelpers.va_age_elapsed_spec
@@ -742,8 +781,10 @@ end AdspHelpers
 #print axioms AdspHelpers.va_find_oldest_spec
 #print axioms AdspHelpers.va_assign_at_spec
 #print axioms AdspHelpers.va_set_age_spec
+#print axioms AdspHelpers.va_set_age_exact
 #print axioms AdspHelpers.va_pick_voice_cases
 #print axioms AdspHelpers.va_alloc_steps_cases
+#print axioms AdspHelpers.va_empty_bank
 #print axioms AdspHelpers.voice_alloc_bounded
 #print axioms AdspHelpers.voice_alloc_unique
 #print axioms AdspHelpers.voice_alloc_steals_oldest

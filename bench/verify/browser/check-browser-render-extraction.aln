@@ -12,10 +12,12 @@
 ;;;   (3) 7 resolved-import pins and 5 exact transitive helper full-def pins (lib/common_util.aln and
 ;;;       lib/browser/limits.aln);
 ;;;   (4) O(N) structural AST comparison (ast-eq? / ast-contains?) with zero quadratic tail serialization;
-;;;   (5) Byte-exact build/alien-lean extraction of bench/verify/browser/BrowserRenderMathExtracted.lean.
+;;;   (5) Byte-exact build/alien-lean extraction of bench/verify/browser/BrowserRenderMathExtracted.lean;
+;;;   (6) Unless --update is given, every library definition those functions reach has the form recorded in render_closure.aln.
 
 (import sh :as sh)
 (import str :as s)
+(import render_closure :as rc)
 
 ;; Parsed module metadata: export list, alias->module imports, and name->full-def-tail map.
 (struct ModInfo
@@ -624,6 +626,11 @@
               (update (progn (print-err (cat "[FAIL] cannot write " target)) 1))
               (t (progn (print-err (cat "[FAIL] " target " drifted from lib/browser/render_math.aln (rerun with --update)")) 1)))))))))
 
+;; Print each closure complaint and count it.
+(def- report-closure ((found (list str)) (fails i64)) -> i64 !io
+  (if (null found) fails
+    (progn (print-err (cat "[FAIL] browser-render " (car found))) (report-closure (cdr found) (fx+ fails 1)))))
+
 ;; Entry point: verify 42-export closed-world bijection, 35 production pins, 7 import + 5 transitive pins, and extraction.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -646,7 +653,7 @@
               (r4 (check-import-pins (import-pins) (cdr r3) (car r3)))
               (r5 (check-def-pins "transitive helper" (transitive-helper-pins) (cdr r4) (car r4)))
               (r6 (check-structured-pins rm-defs (cdr r5) (car r5)))
-              (f7 (fx+ (car r6) (check-lean-extract lean-bin update))))
+              (f7 (report-closure (if update nil (rc/drift ".")) (fx+ (car r6) (check-lean-extract lean-bin update)))))
          (if (fx= f7 0)
            (progn
              (print "[PASS] browser-render-math: 42/42 mirrored kernels (21 direct + 21 compound), 35/35 production pins (10 files), 7/7 imports + 5/5 transitive helpers (common_util, limits), and BrowserRenderMathExtracted.lean byte-exact")

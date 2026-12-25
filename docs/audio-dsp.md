@@ -110,12 +110,14 @@
 
 - **Zero heap allocation, zero locks, zero syscalls on the audio thread**: every kernel operates on a single caller-provided, 128-byte aligned, prefaulted slab (`slab_bytes`, `slab_align`). Verified under Linux `LD_PRELOAD` RT interposer ([`ext/audio_rt/linux/adsp_rt_interpose.c`](../ext/audio_rt/linux/adsp_rt_interpose.c)), Valgrind memcheck, trap-mode UBSan, ASan+UBSan, and TSan.
 - **Static bounds, alignment, recurrence guards, and work ceilings**: [`audio_rt.bounds`](../lib/audio_rt/bounds.aln), [`audio_rt.check`](../lib/audio_rt/check.aln), [`audio_rt.guards`](../lib/audio_rt/guards.aln), and [`audio_rt.work`](../lib/audio_rt/work.aln) prove every memory access in bounds, every cyclic float state guarded and denormal-flushed, and every callback strictly bounded by `W_max` IR ops.
-- **Lean 4 formal verification (`make verify-audio-rt`)**: 248 verified Lean 4 theorems (0 `sorry`, 0
-  `sorryAx`) across
+- **Lean 4 formal verification (`make verify-audio-rt`)**: 251 verified Lean 4 theorems (0 `sorry`, 0
+  `sorryAx`). They are not all about code that ships: the per-kernel certificates cover six DSP kernels, and the others
+  cover shared, reference and design models. They are in
   [`bench/verify/audio_rt/AdspCertificates.lean`](../bench/verify/audio_rt/AdspCertificates.lean) (151
   shared-model + per-kernel `layout_ok`/`access_in_bounds`/`work_bound` certificates),
-  [`bench/verify/audio_rt/AdspHelpers.lean`](../bench/verify/audio_rt/AdspHelpers.lean) (16 mechanically
-  extracted [`audio_rt.voice_alloc`](../lib/audio_rt/voice_alloc.aln) proofs),
+  [`bench/verify/audio_rt/AdspHelpers.lean`](../bench/verify/audio_rt/AdspHelpers.lean) (19 proofs
+  over the extraction of [`audio_rt.voice_alloc`](../lib/audio_rt/voice_alloc.aln), a reference model that only tests
+  import),
   [`bench/verify/audio_rt/AdspWave345.lean`](../bench/verify/audio_rt/AdspWave345.lean) (27 frozen-contract
   transition-system and bounds proofs covering AArch64 register allocation, SIMD FFT/convolution/3-band DCT,
   Freeverb, u32-wrapping SPSC FIFO, full-duplex callback conservation + bounded xrun drain, and W9 AEC state
@@ -260,7 +262,7 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln --kernel w6_comp
 # Pure dependency-light audio_rt suites (28 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (58 suites: 28 pure and 30 effectful + 248-theorem Lean 4 gate; pass --fast to skip long parity runs)
+# Full audio_rt runner (58 suites: 28 pure and 30 effectful + 251-theorem Lean 4 gate; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Lean 4 certificate and helper proof gate only (fails closed without lean)

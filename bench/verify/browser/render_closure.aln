@@ -1,0 +1,297 @@
+;;; bench/verify/browser/render_closure.aln -- Pins for everything that feeds or follows the mirrored browser kernels.
+;;; check-browser-render-extraction.aln compares the shipped functions around lib/browser/render_math.aln with the mirror. A
+;;; fault next to them, in the parser that yields a number or in the copy that uses an offset, would leave that check
+;;; green. This module starts from the same functions, follows every name they use through the imported library modules, and
+;;; requires each definition, macro, type and struct it meets to have the parsed form recorded here as a SHA-256. A new
+;;; callee fails until someone records it, and so does a name that is neither defined, bound nor listed as built in.
+;;; test-browser-render-mutants.aln runs it on the checkout and on planted faults.
+;;; A pin says that shipped text has not changed since it was compared with the mirror, not that the two agree. Runtime
+;;; builtins such as `u8-vec-blit-2d`, and the callers of the starting functions, are outside.
+;;; To accept a change: compare it with the mirror, rerun the mutants, and record the digest that the complaint prints.
+
+(module render_closure
+  (import sh :as sh)
+  (import str :as s)
+  (import crypto :as crypto)
+  (export drift pin-count)
+
+  ;; A definition with the name it is pinned by: a struct or data type also owns its constructors and accessors.
+  (type Entry (pair str any))
+  ;; Definitions of one library file by every name that means them, and its import aliases.
+  (struct Source (forms (map str Entry)) (imports (map str str)))
+
+  ;; A name used in a file: the file and name it means, and whether something must define it there. A name that the same
+  ;; form also binds need not be defined.
+  (type Ref (tuple str str bool))
+
+  ;; Shipped functions that the mirror repeats in whole or in part, by file.
+  (def- roots () -> (list (pair str str))
+    (list
+      (cons "lib/browser/paint_fx.aln"
+            "q4c q4-end clamp-px blit-bitmap-raw!")
+      (cons "lib/browser/web_style.aln"
+            "pos0 imin imax")
+      (cons "lib/browser/web_grid_table.aln"
+            "pct adj-box add-box clamp-b clamp-content-w")
+      (cons "lib/browser/web_v17.aln"
+            "pk-pn pk-pe pe-pos pe-ops pe-dim pe-q16 scan-num-go scale-num-expr eval-atom-num")
+      (cons "lib/browser/glyph_atlas.aln"
+            "pat-range-base")
+      (cons "lib/browser/web_paint_v11.aln"
+            "div255")
+      (cons "lib/browser/web_v15f.aln"
+            "v15-blend-channel div255-go v15-eff-opacity fill-u32-1! blend-row! blend-span! clip-box")
+      (cons "lib/browser/render_rich.aln"
+            "lerp-chan")
+      (cons "lib/browser/web_v18.aln"
+            "lerp-ch div255-fast sample-stops-go")
+      (cons "lib/browser/paint_band.aln"
+            "blit-band-template!")))
+
+  ;; File, name and digest of every definition reached from the roots, the roots included.
+  (def- pins () -> (list (vec str))
+    (list
+      (vec "lib/browser/glyph_atlas.aln" "pat-range-base" "14ecb82e7160eefcbac5e035468f68c671d52f7b3cb397a2a9123498e75dcd46")
+      (vec "lib/browser/layout.aln" "rectq4" "e002c11c8570def88b7ac9b62889faefda8829b4efee9ad1bd39dcc3130ff9a9")
+      (vec "lib/browser/limits.aln" "lim-b-at" "cc02891f79bdbb74e28560287df0d30a1dff014d60a4eeea7fffa069bfcf97af")
+      (vec "lib/browser/limits.aln" "lim-fxd" "dd20706d2f4b3f9aaf48fd3c557fb465bce6725ae266f6431ad7546113ebae76")
+      (vec "lib/browser/limits.aln" "lim-fxmod" "2fadea9566c33b420047e9cbf61d1f3d49c53e1c182927738bcffd958131c50c")
+      (vec "lib/browser/limits.aln" "lim-iv-r" "3aa33d2712daf7e79571ecccf747ad2e2306b82f915689b5e923dc711c2f93d2")
+      (vec "lib/browser/limits.aln" "tbl-find-go" "4edd169516598ca705d9b6f4b6b675997d954942638618139b0a6318faefc086")
+      (vec "lib/browser/limits.aln" "tbl-pos" "217dc847097937b534f790e164a5e336b0161a002ca7bfdd79f53361bc6a22a6")
+      (vec "lib/browser/limits.aln" "tbl-u8" "a4f98b361bc09b4d664ddca637377a0c6cc6afdfb048db7fa54a6ac22f2f4d03")
+      (vec "lib/browser/paint_band.aln" "bandspan" "4dbcaa1f6df2f4e56312dca4a1f3a9de7fd218a37a7a589e03cdf146fbaa8c54")
+      (vec "lib/browser/paint_band.aln" "bandtemplate" "7f37b00385703c6e8cee13f2ef891c04766b4dce9c6c3eb1aeb798bb791c1e62")
+      (vec "lib/browser/paint_band.aln" "blit-band-template!" "d53a2929ca5c5a0332ecf6058be21bc8505c565bb806ecd13563f062e3cdc78e")
+      (vec "lib/browser/paint_band.aln" "blit-cap-range!" "b2b7088640b115c6a8710287d7e4c432e22defcc24d1632280c93c31ba8eb177")
+      (vec "lib/browser/paint_band.aln" "copy-contig-rows!" "c15ff4912cb665df14ce37533940c6bff35cd5d09b8d2ed1e3bc9013e97b501f")
+      (vec "lib/browser/paint_band.aln" "copy-strided-rows!" "f194406a9b217fab3da91655d4c9f960431cb31b30cac57726ad3ecead7e252d")
+      (vec "lib/browser/paint_fx.aln" "blit-bitmap-raw!" "2b3713efc9e05912b52a7c14c6dafb196c5e9f64d47a8a28b16b9a920f39400a")
+      (vec "lib/browser/paint_fx.aln" "blit-bitmap-rows!" "cc859593f75e2c1a5b0586de99c0cc6eff21958f7c8f5f7ae6687bc59d5a3c5a")
+      (vec "lib/browser/paint_fx.aln" "blit-row!" "ca2a04ae5848d33574cb7acf2f745c218ea2cfb157e0c551ee07ccbcfab57199")
+      (vec "lib/browser/paint_fx.aln" "buf-bad?" "b0f03284ab4862ee22880d68ae3b0a058ecc28721795078c3830e4040de0dedb")
+      (vec "lib/browser/paint_fx.aln" "clamp-px" "627e8af3491c5ca67c06a64e17793ee483c8df2eded37dc758980ecaea55ecfe")
+      (vec "lib/browser/paint_fx.aln" "mn" "582d64046b8c62157d6851c10393668651da5597d878b6cc8320720997f28110")
+      (vec "lib/browser/paint_fx.aln" "mx" "b726627cc274227836d1171a8b4a80b26981a7679f25d24f4e4b87a82d7e04ac")
+      (vec "lib/browser/paint_fx.aln" "over1" "ed37395a64f66c77ed6dbbf3e0a052d512993bf5091cea33df206979e4374759")
+      (vec "lib/browser/paint_fx.aln" "q4-end" "5433c35c82bb3bd7f6ce9b118d6b403347c1a69b6ac82b6394e0841c2b9f6da1")
+      (vec "lib/browser/paint_fx.aln" "q4c" "25355ad1465395b312e6abb9592773a4c58bab59cb3163ef552fb2ec50d01286")
+      (vec "lib/browser/paint_fx.aln" "swar1" "e60f0ad07dcc77a38854143a5272261cc42c64e73e23782d149e4cb61f9f893b")
+      (vec "lib/browser/render_rich.aln" "lerp-chan" "d2409eda34207d79b450d6ade4ffcfeccfb959d99b9ade59fb27221f095bc475")
+      (vec "lib/browser/web_grid_table.aln" "add-box" "df7dc0125cac07e6a0e36a6b62bc3c3f42a4e1a79ac7adf7ebc2b6142b616d57")
+      (vec "lib/browser/web_grid_table.aln" "adj-box" "0f22d86cb99bef79b3569370ebadba0907496fcf4955b0e5b44868a8bde92e28")
+      (vec "lib/browser/web_grid_table.aln" "bb?" "b6365b554782f735c1cbc7e509e0367af3f029b4466eab9747dcee172ba9ca9b")
+      (vec "lib/browser/web_grid_table.aln" "clamp-b" "e80b8f7ff4e2f66448080543bb8a7a18f12cfaab15ddf8dbba6a0207598f8017")
+      (vec "lib/browser/web_grid_table.aln" "clamp-content-w" "974cd2ffb5713047ed17de560c93082bd2f2f5dc9b55d07ed55938bc76a8a014")
+      (vec "lib/browser/web_grid_table.aln" "pct" "a590d4d8789161fb78a0371a3aa0c14e649039e5f212bed9e39d3c8f291001c9")
+      (vec "lib/browser/web_paint_v11.aln" "div255" "d9169bbfbfe423e429ebed3d888dda5894feba05dcedfc60f524da6f94992d0a")
+      (vec "lib/browser/web_style.aln" "g0" "9fca4df3aa87608404cd7170c273773f3060fd98befad1b8b6e51b3c1305a249")
+      (vec "lib/browser/web_style.aln" "gi" "207970934a53f6166506115d435440a70d921a33e82d30af59cf0c53cfecbd4f")
+      (vec "lib/browser/web_style.aln" "hot-key" "102b7346a099fc29a519a25cfab8462accf72b3cd80c6e1cfc77535adfc42806")
+      (vec "lib/browser/web_style.aln" "imax" "dbf3966105fb66181709a82f12456377d17e15c77a8970bbf793250eaf11f791")
+      (vec "lib/browser/web_style.aln" "imin" "82a93cce2504ec4cbe1b6a1e8b9792bde6a3198a6b0ff48a6db1820b1d647497")
+      (vec "lib/browser/web_style.aln" "pos0" "8c4180b939de0928037b22e387fb30cf81718e34b75c14edd86c5eadb09948fe")
+      (vec "lib/browser/web_style.aln" "sg" "12e20a2720ac9fcfab2370d3f218c98db4b8e97429cddccaedae9df306626374")
+      (vec "lib/browser/web_style.aln" "sg0" "867b96cdabf9ca78f886211d95637b1317c9e3e5aceff93c6153712c7b3da755")
+      (vec "lib/browser/web_style.aln" "sg1" "6327641fbe04d0506893a009d2911185caf1ecf4ceebf943745db7d707d9c09c")
+      (vec "lib/browser/web_style.aln" "sty" "921d28cab18f808dda04b7f7361294c800ecda1ba3fcfb6172ec360a77736a2b")
+      (vec "lib/browser/web_style.aln" "sty-align" "9f015f6c3e8c65d3f49be4e59f03dbe3ddbed943185d0b61cbd2e7316991538a")
+      (vec "lib/browser/web_style.aln" "sty-disp" "532940deddcf10446677c936961a3f9851da07d4628a0bd462cc73184a7d2ea5")
+      (vec "lib/browser/web_style.aln" "sty-fg" "5a4c61efeaa5831490b737d7e2043533c5f94f4d2a2ef1a8811b54fd77701f1c")
+      (vec "lib/browser/web_style.aln" "sty-flags" "8a5123713071bffd6d25f94b65a29953c7fbd007b38713e6531cb29c64084443")
+      (vec "lib/browser/web_style.aln" "sty-fs" "feba71b6a098166184c090ad7c1bc013e41062f4de82ed4171094b6b52963840")
+      (vec "lib/browser/web_style.aln" "sty-has-box" "ccb8034f565740a702adbbcc8f0c98b18eb381eedadbbdcb4c82e0c759d74bf9")
+      (vec "lib/browser/web_style.aln" "sty-lh" "75c51078c3cb81f2323e6523696a5805f08d50686ca53f5e7c603eb872b65678")
+      (vec "lib/browser/web_style.aln" "sty-list-ty" "36ed6f8b7521b8df80d40ec393780da296f539b769c33b044a05aaf05aa1588a")
+      (vec "lib/browser/web_style.aln" "sty-op" "012a8e789f5cbf5241fda249416dede4e504ea49900c4a954de18a478605b72f")
+      (vec "lib/browser/web_style.aln" "sty-s" "fed2708368c7b732694cad331a3b23d652da348a9373ce24d4938c25544ebb55")
+      (vec "lib/browser/web_style.aln" "stydata" "2e775f4595d02a44a597bd06f166effac0d2e1c0662504270b1749963e7b1dbf")
+      (vec "lib/browser/web_v15f.aln" "blend-row!" "62ce254580d95def3043dfcaa82df1ee87e35f7a5fef3552487f9673cd177f71")
+      (vec "lib/browser/web_v15f.aln" "blend-row-alpha-tail!" "1dbb7668d53b39f458cf3f984539adeb5167e592c547443e24e064bfd062656b")
+      (vec "lib/browser/web_v15f.aln" "blend-span!" "d2446732410da071760023264afa201dfd6597fae274f680d4eec88ecc609244")
+      (vec "lib/browser/web_v15f.aln" "clip-box" "41c22d5b6a974e4e9942e5136564bc6a5ef68354efb7608c0684738618dc74c6")
+      (vec "lib/browser/web_v15f.aln" "div255-go" "8e1061f85c6e115201b1eaae197014af0198e030712b40b6f493f8b7f8f63335")
+      (vec "lib/browser/web_v15f.aln" "fill-u32-1!" "eff26b46fc029c5aeafb6d19276290a73da12051d3c45ad538973008847b8193")
+      (vec "lib/browser/web_v15f.aln" "v15-blend-channel" "5e359be4898dd44d2abb70c1afc00a6db2cf6ba31b9fc19ba8541fcc4905fd74")
+      (vec "lib/browser/web_v15f.aln" "v15-eff-opacity" "5ddfe478ff2e050655321d029b8f27f1900dc410ea34ddc2231a4ae9bbfb7589")
+      (vec "lib/browser/web_v17.aln" "dim-bnd" "bd5518c383c7d04df06e6c91c67e3da35c3d47fd6bf99fd2bf0f31e4b148883e")
+      (vec "lib/browser/web_v17.aln" "eval-atom-num" "790f4179ac910b19ee60c7aec1e4cdf10cdd395914eb875099e700d4c5a74b02")
+      (vec "lib/browser/web_v17.aln" "parse-css-num" "a669cd9c5e5e9755df351a30cb0c8905584ee903ffeb4eb4049ea721d793c2ab")
+      (vec "lib/browser/web_v17.aln" "pe-dim" "96718555a2800af269e27b256812a748887fb60da66229603dc13bf60ac31050")
+      (vec "lib/browser/web_v17.aln" "pe-ops" "9cdf3371b2881e22797bb0494196416fa5eaf3f435a2ff0ce7ef4cec70c84561")
+      (vec "lib/browser/web_v17.aln" "pe-pos" "d02efb756475f711098dcaf50eb7907ec976463b241da202583d6c5d1fb4207e")
+      (vec "lib/browser/web_v17.aln" "pe-q16" "7631ed022f3fa24c7b7ebfc031f71645d10a79f146ffbf0b32cb4f2f538de759")
+      (vec "lib/browser/web_v17.aln" "pk-pe" "299db265b7edded2e220af8cdb602f96f9ac20885d1ff533e641781b0b5af675")
+      (vec "lib/browser/web_v17.aln" "pk-pn" "b786d8bc208de0e0509cefa656f177640e286820644c55b5f0c2a5a3e2baf28a")
+      (vec "lib/browser/web_v17.aln" "scale-num-expr" "e311aed123899da6dd198c42310ca1ecb663cc85f2d26ad3b265a905b9aea800")
+      (vec "lib/browser/web_v17.aln" "scan-num-go" "84a406c7e31193d54f222529758668526b8a2d3c6ba760803969ab404701b2ec")
+      (vec "lib/browser/web_v17.aln" "unit-code" "0048a42a829ae916431cb079d520d8658293d4359fba1bfed8539ebf76c04232")
+      (vec "lib/browser/web_v17.aln" "unit-end" "1009f36fb4d8b82af7c57ff19ab6b4bbee97ec0a10a3b3a1cf1e8a6654b5ccf3")
+      (vec "lib/browser/web_v17.aln" "v17-skip-ws" "b48867376e1fc2523b9284c5967029adf2c874e9c8a1165801ce8dbb1745e756")
+      (vec "lib/browser/web_v17.aln" "v17-ws?" "636e22ae5c1bdb15bb5ce43201c01d60b2c1702d1395787e3a77574b641eb860")
+      (vec "lib/browser/web_v18.aln" "div255-fast" "8b92f83afa44f3e21f431ec75fa7585bbcbc65cd30ec3a57213fc0f81152d323")
+      (vec "lib/browser/web_v18.aln" "gradstopv18" "e935c35f27e978ea210a1e60f44c23a3149314a00438b2cfdaa9eab74e78326c")
+      (vec "lib/browser/web_v18.aln" "lerp-ch" "aaa43c5f981ed530f15921a93303b09bee5d55f2df6f8b45d2d2ed83230122f2")
+      (vec "lib/browser/web_v18.aln" "pack-rgba" "d70b9ed094cbeef00420957679f48a74ceac1a3919f7598cabaab37b17c1702f")
+      (vec "lib/browser/web_v18.aln" "rgba-a" "aef603481d3c04dcbfbc82018192249f90e544a35bf7bce5b0a1df028d9bea8d")
+      (vec "lib/browser/web_v18.aln" "rgba-b" "88754f1fc98c2ca39d0eb61ede3819c4ec95618590b331e284675f03eb4a2aa1")
+      (vec "lib/browser/web_v18.aln" "rgba-g" "35dca104a7bc0da4c738ff838b44edb9632ce9738b4cbea92083cae14f9bf348")
+      (vec "lib/browser/web_v18.aln" "rgba-r" "5a4a252cad8d32b1a1fd1deb6cdc7df0d79b650204522259f5238203adefcde4")
+      (vec "lib/browser/web_v18.aln" "sample-stops-go" "c2ea6be0358cd705745079aa1f751871407518a8fc7a8989da9383bce251785f")
+      (vec "lib/common_util.aln" "ascii-alpha?" "aaf5ccacf05d2b64784bdc21afea7832665adaa4db441744014985a3d3c61d6e")
+      (vec "lib/common_util.aln" "clampi" "eece313105ad11313fea0349ff8a41aa8ef5606b43a4b73a70ed7f4ba9a9e9ca")
+      (vec "lib/common_util.aln" "digit?" "956cfffe6df5835e0da2e97245573dfe17dd469c98c84e1833f02c1d683ca61e")
+      (vec "lib/common_util.aln" "imax" "dbf3966105fb66181709a82f12456377d17e15c77a8970bbf793250eaf11f791")
+      (vec "lib/common_util.aln" "imin" "82a93cce2504ec4cbe1b6a1e8b9792bde6a3198a6b0ff48a6db1820b1d647497")
+      (vec "lib/raster_scan.aln" "cliprect" "0d31eb15442d6c57a2cc01193b62cc4a295ee19ef4f41da5031e4ee32317315b")))
+
+  ;; Names of the language and its runtime that those definitions use. Nothing in the library defines them.
+  (def- builtins () -> str
+    (cat "-> and or not if cond else case let let* quasiquote unquote null t i64 bool str list map vec car cdr get at len sub"
+         " fx+ fx- fx* fx/ fxmod fx< fx<= fx= fx> fx>= fxand fxor fxshl fxshr u64-and u64-or u64-shl byte bytes-ascii-downcase"
+         " bytes-find-byte bytes-u16-at bytes-u32-at string-find vec-ref i64-vec &i64-vec i64-vec-len i64-vec-ref u8-vec !u8-vec"
+         " u8-vec-len u8-vec-set u8-vec-set-u32 u8-vec-set-u64 u8-vec-u32-at u8-vec-blit-2d u8-vec-copy-str u8-vec-copy-str-2d"))
+
+  ;; Number of pinned definitions.
+  (def pin-count () -> i64 (len (pins)))
+
+  ;; ---- Reading ----
+
+  ;; First name of a form or of a field: `f` for both `f` and `(f a)`.
+  (def- head-name ((x any)) -> str (str (if (pairp x) (car x) x)))
+
+  ;; Index an entry under `pre` followed by the name of each field or constructor.
+  (def- index-parts ((parts any) (pre str) (e Entry) (acc (map str Entry))) -> (map str Entry)
+    (if (pairp parts) (index-parts (cdr parts) pre e (put acc (cat pre (head-name (car parts))) e)) acc))
+
+  ;; Index definitions, macros, types, structs and data types by name, structs also by constructor and accessor, and data
+  ;; types by constructor. A generic `(def (f a) ...)` counts as `f`.
+  (def- index-forms ((body any) (acc (map str Entry))) -> (map str Entry)
+    (if (not (pairp body)) acc
+      (let ((f (car body)))
+        (index-forms (cdr body)
+          (if (not (and (pairp f) (pairp (cdr f)) (member (str (car f)) (list "def" "def-" "defmacro" "type" "struct" "data")))) acc
+            (let* ((kind (str (car f))) (name (head-name (cadr f))) (e (cons name f)) (named (put acc name e)))
+              (cond ((equal kind "struct") (index-parts (cdr (cdr f)) (cat name "-") e (put named (cat "make-" name) e)))
+                    ((equal kind "data") (index-parts (cdr (cdr f)) "" e named))
+                    (t named))))))))
+
+  ;; Aliases of `(import module :as alias)` forms.
+  (def- index-imports ((body any) (acc (map str str))) -> (map str str)
+    (if (not (pairp body)) acc
+      (let ((f (car body)))
+        (index-imports (cdr body)
+          (if (and (pairp f) (equal (str (car f)) "import") (fx= (len f) 4) (equal (str (nth 2 f)) ":as")) (put acc (str (nth 3 f)) (str (cadr f))) acc)))))
+
+  ;; Body of the module form of a file, or nil.
+  (def- module-body ((forms any)) -> any
+    (cond ((not (pairp forms)) nil)
+          ((and (pairp (car forms)) (equal (str (car (car forms))) "module")) (cdr (cdr (car forms))))
+          (t (module-body (cdr forms)))))
+
+  ;; Parsed file below root, cached by its relative path. An unreadable file has no forms, so its pins fail.
+  (def- source-of ((root str) (path str) (cache (map str Source))) -> (pair Source (map str Source)) (!fs-ro !try)
+    (if (has cache path) (cons (get cache path) cache)
+      (let* ((body (module-body (at (try-parse-lisp (sh/read-file-or (sh/path-join root path) "")) 1)))
+             (src (make-Source (index-forms body (map)) (index-imports body (map)))))
+        (cons src (put cache path src)))))
+
+  ;; ---- Closure ----
+
+  ;; Symbols of a form.
+  (def- symbols ((x any) (acc (map str bool))) -> (map str bool)
+    (cond ((pairp x) (symbols (cdr x) (symbols (car x) acc))) ((and (symbolp x) (not (null x))) (put acc (str x) t)) (t acc)))
+
+  ;; File and name that a symbol means inside `path`: the imported module for `alias/name`, otherwise the file itself.
+  ;; The operator `fx/` stays an operator in a module that imports something as `fx`.
+  (def- owner-of ((src Source) (path str) (name str)) -> (pair str str)
+    (let ((i (string-find name "/" 0)))
+      (if (or (fx<= i 0) (fx= (fx+ i 1) (len name)) (not (has (Source-imports src) (sub name 0 i)))) (cons path name)
+        (cons (cat "lib/" (s/replace-all (get (Source-imports src) (sub name 0 i)) "." "/") ".aln") (sub name (fx+ i 1) (len name))))))
+
+  ;; Add the names bound by a list of parameters, fields or bindings: `x`, `(x type)`, `(x value)` or `((x type) value)`.
+  (def- bound-names ((xs any) (acc (map str bool))) -> (map str bool)
+    (if (pairp xs) (bound-names (cdr xs) (put acc (head-name (if (pairp (car xs)) (car (car xs)) (car xs))) t)) acc))
+  ;; Add the names bound by the patterns of match arms, all but their constructors.
+  (def- bound-in-arms ((arms any) (acc (map str bool))) -> (map str bool)
+    (cond ((not (pairp arms)) acc)
+          ((not (pairp (car arms))) (bound-in-arms (cdr arms) acc))
+          (t (let ((pat (car (car arms)))) (bound-in-arms (cdr arms) (symbols (if (pairp pat) (cdr pat) pat) acc))))))
+  ;; Names that a form binds anywhere: parameters, fields, type variables, `let`, `lambda`, `bind` and `match`.
+  (def- locals ((x any) (acc (map str bool))) -> (map str bool)
+    (if (not (and (pairp x) (pairp (cdr x)))) acc
+      (let* ((kind (if (symbolp (car x)) (str (car x)) "")) (second (cadr x)) (rest (cdr (cdr x))))
+        (locals-in x
+          (cond ((member kind (list "let" "let*" "lambda" "bind")) (bound-names second acc))
+                ((equal kind "match") (bound-in-arms rest acc))
+                ((member kind (list "def" "def-" "defmacro"))
+                 (bound-names (if (pairp rest) (car rest) nil) (bound-names (if (pairp second) (cdr second) nil) acc)))
+                ((equal kind "struct") (bound-names rest (bound-names (if (pairp second) (cdr second) nil) acc)))
+                ((equal kind "type") (bound-names (if (pairp second) (cdr second) nil) acc))
+                ((equal kind "data") (bound-in-arms (list (list (cons kind rest))) (bound-names (if (pairp second) (cdr second) nil) acc)))
+                (t acc))))))
+  ;; Names bound inside the elements of a form.
+  (def- locals-in ((xs any) (acc (map str bool))) -> (map str bool)
+    (if (pairp xs) (locals-in (cdr xs) (locals (car xs) acc)) acc))
+
+  ;; Queue the definitions that the names may mean.
+  (def- queue-owners ((names (list str)) (src Source) (path str) (bound (map str bool)) (queue (list Ref))) -> (list Ref)
+    (if (null names) queue
+      (let ((o (owner-of src path (car names))))
+        (queue-owners (cdr names) src path bound (cons (vec (car o) (cdr o) (not (has bound (car names)))) queue)))))
+
+  ;; Key of a definition.
+  (def- key-of ((path str) (name str)) -> str (cat path "::" name))
+
+  ;; Digest of every definition reached from the queue, and "undefined" for every name that nothing defines, unless it is
+  ;; bound in the form that uses it or known to be built in.
+  (def- reach ((root str) (queue (list Ref)) (seen (map str str)) (known (map str bool)) (cache (map str Source))) -> (map str str) (!fs-ro !try)
+    (if (null queue) seen
+      (let* ((ref (car queue)) (path (at ref 0)) (r (source-of root path cache)) (forms (Source-forms (car r))) (name (at ref 1)))
+        (if (not (has forms name))
+          (reach root (cdr queue) (if (and (at ref 2) (not (has known name))) (put seen (key-of path name) "undefined") seen) known (cdr r))
+          (let* ((e (get forms name)) (key (key-of path (car e))) (form (cdr e)))
+            (if (has seen key) (reach root (cdr queue) seen known (cdr r))
+              (reach root (queue-owners (map-keys (symbols (cdr (cdr form)) (map))) (car r) path (locals form (map)) (cdr queue))
+                (put seen key (digest-of form)) known (cdr r))))))))
+
+  ;; Append an unambiguous rendering of a parsed form: symbols, strings with their length, and other atoms.
+  (def- canon-push ((x any) (sb !strbuf)) -> !strbuf
+    (cond ((pairp x) (canon-push (cdr x) (strbuf-push-str! (canon-push (car x) (strbuf-push-str! sb "(")) ".")))
+          ((null x) (strbuf-push-str! sb ")"))
+          ((symbolp x) (strbuf-push-str! sb (cat "s" (str x) " ")))
+          ((stringp x) (strbuf-push-str! sb (cat "t" (str (len x)) ":" x)))
+          (t (strbuf-push-str! sb (cat "n" (str x) " ")))))
+  ;; SHA-256 of that rendering.
+  (def- digest-of ((x any)) -> str (crypto/sha256-hex (strbuf-to-str (canon-push x (strbuf-new 4096)))))
+
+  ;; ---- Comparison ----
+
+  ;; Roots as a queue.
+  (def- root-queue ((rs (list (pair str str))) (acc (list Ref))) -> (list Ref)
+    (if (null rs) acc (root-queue (cdr rs) (queue-names (car (car rs)) (s/split-ws (cdr (car rs))) acc))))
+  ;; Names of one file as queue entries.
+  (def- queue-names ((path str) (names (list str)) (acc (list Ref))) -> (list Ref)
+    (if (null names) acc (queue-names path (cdr names) (cons (vec path (car names) t) acc))))
+  ;; A list of names as a set.
+  (def- name-set ((ws (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null ws) acc (name-set (cdr ws) (put acc (car ws) t))))
+
+  ;; Complaints about pins whose definition changed, vanished or is no longer reached.
+  (def- check-pins ((ps (list (vec str))) (got (map str str)) (acc (list str))) -> (list str)
+    (if (null ps) acc
+      (let* ((key (key-of (at (car ps) 0) (at (car ps) 1))) (now (get-or got key "missing")))
+        (check-pins (cdr ps) got (if (equal now (at (car ps) 2)) acc (cons (cat "closure drift: " key " is now " now) acc))))))
+  ;; Pinned keys.
+  (def- pin-keys ((ps (list (vec str))) (acc (map str bool))) -> (map str bool)
+    (if (null ps) acc (pin-keys (cdr ps) (put acc (key-of (at (car ps) 0) (at (car ps) 1)) t))))
+  ;; Complaints about reached definitions without a pin.
+  (def- check-reached ((keys (list str)) (pinned (map str bool)) (got (map str str)) (acc (list str))) -> (list str)
+    (if (null keys) acc
+      (check-reached (cdr keys) pinned got
+        (if (has pinned (car keys)) acc (cons (cat "closure drift: unpinned " (car keys)  " is " (get-or got (car keys) "")) acc)))))
+
+  ;; Every difference between the library below root and the pins; nil when there is none.
+  (def drift ((root str)) -> (list str) (!fs-ro !try)
+    (let ((got (reach root (root-queue (roots) nil) (map) (name-set (s/split-ws (builtins)) (map)) (map))))
+      (check-reached (map-keys got) (pin-keys (pins) (map)) got (check-pins (pins) got nil)))))

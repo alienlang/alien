@@ -1275,8 +1275,8 @@ symbols, hostile 64-bit boundary fuzzing, and hard heap-cap OOM enforcement.
   [`Crc8FrameExtracted.lean`](../bench/verify/interlock/Crc8FrameExtracted.lean) (`crc8-byte`, `crc8-hdr24`,
   `frame-pack-hdr`, `frame-verify-hdr`, `replay-window-accept`), and
   [`PowerBudgetExtracted.lean`](../bench/verify/interlock/PowerBudgetExtracted.lean) (`power-clamp`,
-  `power-ewma-step`, `power-duty-limit`, `power-budget-admit`) directly from the shipped
-  `examples/wasm_embedded/*.aln` sources.
+  `power-ewma-step`, `power-duty-limit`, `power-budget-admit`) directly from the
+  `examples/wasm_embedded/*.aln` example sources.
   [`bench/verify/interlock/EmbeddedKitProofs.lean`](../bench/verify/interlock/EmbeddedKitProofs.lean) +
   [`bench/verify/interlock/InterlockFsm.lean`](../bench/verify/interlock/InterlockFsm.lean) verify 24 public
   safety theorems (including universal 32-bit frame single-bit flip detection and in-window anti-replay iff

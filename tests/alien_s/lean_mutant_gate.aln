@@ -1,10 +1,13 @@
 ;;; tests/alien_s/lean_mutant_gate.aln -- Live semantic-mutation gate shared by the vault and Alien-S Lean suites.
 ;;; A case edits one unique occurrence in a production `.aln` source inside a disposable snapshot. It counts as KILLED
-;;; only after four checks, in order: the shipped extraction checker calls the committed Lean stale, a fresh extraction
-;;; changes the named definition, Lean rejects the frozen proof of the target theorem, and the kernel accepts a proof
-;;; that the frozen statement is false for the mutated definitions. The statement is read from the committed proof file,
-;;; so weakening a theorem turns its mutants INVALID. A case that passes every check except the last, because Lean
-;;; decides the statement still holds, is UNREFUTED: the required outcome of an equivalent rewrite, never of a mutant.
+;;; only after six checks, in order: the edited source compiles, the shipped extraction checker calls the committed Lean
+;;; stale, a fresh extraction changes the named definition, Lean rejects the frozen proof of the target theorem, the
+;;; kernel accepts a proof that the frozen statement is false for the mutated definitions, and that proof does not rest on
+;;; extracted recursion that ran out of fuel. Fragments of the compiler and files of nothing but quoted Alien-S leaves do
+;;; not compile alone; for those the extractor's own front end is the only check of the source. The statement is read from the
+;;; committed proof file, so weakening a theorem turns its mutants INVALID, and it is stated before any helper of the case
+;;; tables, so a helper cannot change what it says. A case that passes every check except the last, because Lean decides
+;;; the statement still holds, is UNREFUTED: the required outcome of an equivalent rewrite, never of a mutant.
 ;;; An equivalent rewrite must also carry a kernel proof of the whole frozen statement over its own definitions, so a
 ;;; broken edit cannot pass as one. Every other failure is INVALID. Lean text in case tables is limited to plain terms and
 ;;; declarations. Generated Lean and tracked sources are never edited.
@@ -14,8 +17,14 @@
   (import str :as s)
   (import verify_mutants :as vm)
   (import lean_source_manifest :as m)
-  (export Suite make-Suite Target make-Target Case make-Case Row cases controls-of run-suite
-          GateOpts parse-gate-opts GateOpts-run GateOpts-required run-owned)
+  (export Suite make-Suite Target make-Target Target-tag Target-ext Target-ns Case make-Case Case-target Case-def-name Case-expect Row cases controls-of
+          run-suite GateOpts parse-gate-opts GateOpts-run GateOpts-required run-owned with-owned-temp
+          ;; Stages and judgements that lean_extract_mutants reuses for proof files outside the extraction checker.
+          Run make-Run Run-c Run-dir Run-status Run-detail Ctx make-Ctx Ctx-tmp Ctx-jobs Ctx-lean Result JobSpec
+          case-id case-thm case-edit settle live? stage judge-ok judge-frozen judge-refuted judge-holds failed-in? first-bad-claim first-failure
+          start-runs control build-preludes lean-spec olean-spec tmp-env in-root print-runs tally outcome-text
+          control-source committed-control refute-source holds-source text-errors rebind-errors id-errors repeat-errors check-spec
+          some-fuel confirm-fuel)
 
   ;; One extracted module: committed Lean file, frozen proof file, reviewed production sources, extraction arguments, and
   ;; the Lean helpers its refutations use. `siblings` lists `(check-id . module)` of other extractions of the same sources.
@@ -60,16 +69,16 @@
           (cons (make-Case target (vm/make-file-mutant id file (at r 1) (at r 2) (at r 3)) name (at r 4) expect
                   (if (equal expect "UNREFUTED") (at r 5) "")) acc)))))
 
-  (def- case-id ((c Case)) -> str (vm/MutantSpec-id (Case-mut c)))
-  (def- case-thm ((c Case)) -> str (vm/MutantSpec-target-thm (Case-mut c)))
-  (def- case-edit ((c Case)) -> vm/MutantEdit (car (vm/MutantSpec-edits (Case-mut c))))
+  (def case-id ((c Case)) -> str (vm/MutantSpec-id (Case-mut c)))
+  (def case-thm ((c Case)) -> str (vm/MutantSpec-target-thm (Case-mut c)))
+  (def case-edit ((c Case)) -> vm/MutantEdit (car (vm/MutantSpec-edits (Case-mut c))))
   (def- run-target ((r Run)) -> Target (Case-target (Run-c r)))
-  (def- live? ((r Run)) -> bool (equal (Run-status r) ""))
+  (def live? ((r Run)) -> bool (equal (Run-status r) ""))
   (def- ext-rel ((suite Suite) (tg Target)) -> str (cat (Suite-dir suite) "/" (Target-ext tg) ".lean"))
   (def- proof-rel ((suite Suite) (tg Target)) -> str (cat (Suite-dir suite) "/" (Target-proof tg) ".lean"))
-  (def- in-root ((ctx Ctx) (rel str)) -> str (sh/path-join (Ctx-root ctx) rel))
+  (def in-root ((ctx Ctx) (rel str)) -> str (sh/path-join (Ctx-root ctx) rel))
   (def- brief ((res Result)) -> str (s/trunc (s/trim (cat (at res 2) (at res 3))) 700 "..."))
-  (def- settle ((r Run) (status str) (detail str)) -> Run (make-Run (Run-c r) (Run-dir r) status detail (Run-ms r)))
+  (def settle ((r Run) (status str) (detail str)) -> Run (make-Run (Run-c r) (Run-dir r) status detail (Run-ms r)))
 
   ;; ---------------------------------------------------------------------------
   ;; Frozen statements
@@ -83,21 +92,32 @@
     (let ((ws (s/split-ws ln)))
       (cond ((s/starts-with ln "theorem ") (nth 1 ws)) ((s/starts-with ln "private theorem ") (nth 2 ws)) (t ""))))
 
-  ;; Split a proof file into (theorem-name . text) chunks without comments, reports and the closing `end`. Context
+  ;; `section X` and `end X` lines of a proof file, and the closing `end` of its namespace. A slice leaves them out: it may
+  ;; stop inside a section, whose variables then stay in scope until the namespace ends.
+  (def- scope-lines ((lines (list str)) (acc (map str bool))) -> (map str bool)
+    (cond ((null lines) acc)
+          ((s/starts-with (car lines) "section ")
+           (let ((name (s/trim (sub (car lines) 8 (len (car lines))))))
+             (scope-lines (cdr lines) (put (put acc (cat "section " name) t) (cat "end " name) t))))
+          (t (scope-lines (cdr lines) acc))))
+
+  ;; Split a proof file into (theorem-name . text) chunks without comments, reports and the `ends` lines. Context
   ;; (imports, options, definitions) carries the empty name.
-  (def- chunk-loop ((lines (list str)) (ns str) (in-doc bool) (keep bool) (name str) (sb !strbuf)
+  (def- chunk-loop ((lines (list str)) (ends (map str bool)) (in-doc bool) (keep bool) (name str) (sb !strbuf)
                       (acc (list Chunk))) -> (list Chunk)
     (if (null lines) (reverse (cons (cons name (strbuf-to-str sb)) acc))
       (let* ((ln (car lines)) (rest (cdr lines)) (doc (or in-doc (s/starts-with ln "/-"))))
-        (cond (doc (chunk-loop rest ns (not (s/contains ln "-/")) nil name sb acc))
-              ((not (top-line? ln)) (chunk-loop rest ns nil keep name (if keep (strbuf-push-str! sb (cat ln "\n")) sb) acc))
-              ((or (s/starts-with ln "--") (s/starts-with ln "#") (equal (s/trim ln) (cat "end " ns)))
-               (chunk-loop rest ns nil nil name sb acc))
-              (t (chunk-loop rest ns nil t (declared-theorem ln) (strbuf-push-str! (strbuf-new 256) (cat ln "\n"))
+        (cond (doc (chunk-loop rest ends (not (s/contains ln "-/")) nil name sb acc))
+              ((not (top-line? ln)) (chunk-loop rest ends nil keep name (if keep (strbuf-push-str! sb (cat ln "\n")) sb) acc))
+              ((or (s/starts-with ln "--") (s/starts-with ln "#") (has ends (s/trim ln)))
+               (chunk-loop rest ends nil nil name sb acc))
+              (t (chunk-loop rest ends nil t (declared-theorem ln) (strbuf-push-str! (strbuf-new 256) (cat ln "\n"))
                    (cons (cons name (strbuf-to-str sb)) acc)))))))
 
   ;; Chunks of a committed proof file in source order.
-  (def- proof-chunks ((proof str) (ns str)) -> (list Chunk) (chunk-loop (s/split-lines proof) ns nil nil "" (strbuf-new 16) nil))
+  (def- proof-chunks ((proof str) (ns str)) -> (list Chunk)
+    (let ((lines (s/split-lines proof)))
+      (chunk-loop lines (scope-lines lines (put (make-map) (cat "end " ns) t)) nil nil "" (strbuf-new 16) nil)))
 
   ;; Concatenate the context chunks: the definitions the frozen statements depend on.
   (def- context-text ((chunks (list Chunk)) (sb !strbuf)) -> str
@@ -146,22 +166,61 @@
   (def- claim-context ((chunks (list Chunk)) (thm str)) -> str
     (context-text (reverse (seek (reverse chunks) thm)) (strbuf-new 4096)))
 
-  ;; Refutation helpers and the frozen claim, shared verbatim by the clean control and every refutation.
-  (def- claim-text ((tg Target) (proof str) (thm str)) -> str
-    (cat "\nset_option linter.all false\n" (Target-helpers tg) "\ndef FrozenClaim : Prop :=\n  " (frozen-prop proof thm) "\n\n"))
+  ;; `open` commands of a proof's context, in order. Scoped ones (`open X in`) belong to one declaration.
+  (def- open-lines ((lines (list str)) (acc (list str))) -> str
+    (cond ((null lines) (string-join (reverse acc) ""))
+          ((and (s/starts-with (car lines) "open ") (not (s/ends-with (s/trim (car lines)) " in")))
+           (open-lines (cdr lines) (cons (cat (car lines) "\n") acc)))
+          (t (open-lines (cdr lines) acc))))
 
-  ;; Frozen proof of `thm` followed by its axiom report.
-  (def- frozen-source ((tg Target) (proof str) (thm str)) -> str
-    (let ((ns (Target-ns tg)))
-      (cat (frozen-slice (proof-chunks proof ns) thm) "\nend " ns "\n#print axioms " ns "." thm "\n")))
+  ;; One concrete value model for proofs that hold for every model: a claim that fails for one model fails.
+  (def- model-text ((proof str)) -> str
+    (if (not (s/contains proof "[AValModel]")) ""
+      (cat "instance claimModel : AValModel :=\n  { unmodelled := fun _ _ => AVal.nil, isPid := fun _ => false,"
+           " isUnmodelledTag := fun _ _ => false }\n")))
 
-  ;; Clean control: the committed theorem must prove the claim that refutations negate. Reducible unification keeps the
-  ;; two statements on the same constants, so a helper that shadows a generated definition is rejected here.
-  (def- control-source ((tg Target) (proof str) (thm str)) -> str
-    (let ((ns (Target-ns tg)))
-      (cat (frozen-slice (proof-chunks proof ns) thm) (claim-text tg proof thm)
-           "theorem frozen_control : FrozenClaim := by\n  delta FrozenClaim\n  with_reducible exact @" thm
-           "\nend " ns "\n#print axioms " ns ".frozen_control\n")))
+  ;; First line of the claim part of a file. A slice never holds it, because slices carry no comment lines.
+  (def- claim-mark () -> str "\n-- frozen claim\n")
+
+  ;; Reopen the proof's namespace with its `open` commands but without its variables, and choose the value model.
+  (def- claim-scope ((tg Target) (proof str) (context str)) -> str
+    (cat "\nnamespace " (Target-ns tg) "\n" (open-lines (s/split-lines context) nil) "set_option linter.all false\n" (model-text proof)))
+
+  ;; The committed statement of `thm` as a proposition.
+  (def- claim-def ((proof str) (thm str)) -> str (cat "\ndef FrozenClaim : Prop :=\n  " (frozen-prop proof thm) "\n\n"))
+
+  ;; Claim part of a file that starts with `context`, shared verbatim by every control and refutation of `thm`. The claim
+  ;; precedes the table's helpers, so names in it always mean what they mean to the theorem.
+  (def- claim-text ((tg Target) (proof str) (thm str) (context str)) -> str
+    (cat "\nend " (Target-ns tg) "\n" (claim-mark) (claim-scope tg proof context) (claim-def proof thm) (Target-helpers tg) "\n"))
+
+  ;; The theorem must prove the claim that refutations negate. Reducible unification never unfolds an extracted definition,
+  ;; so a claim about anything else is rejected. The second form passes the value model.
+  (def- control-proof ((thm str)) -> str
+    (cat "theorem frozen_control : FrozenClaim := by\n  delta FrozenClaim\n  first\n    | with_reducible exact @" thm
+         "\n    | with_reducible exact @" thm " _\n"))
+
+  ;; Frozen proof of `thm`, the claim and the control that ties them, with both axiom reports. On clean code all of it
+  ;; must pass. On edited code only the frozen proof may fail; the control must still hold there.
+  (def control-source ((tg Target) (proof str) (thm str)) -> str
+    (let* ((ns (Target-ns tg)) (slice (frozen-slice (proof-chunks proof ns) thm)))
+      (cat slice (claim-text tg proof thm slice) (control-proof thm)
+           "\nend " ns "\n#print axioms " ns "." thm "\n#print axioms " ns ".frozen_control\n")))
+
+  ;; Controls against the compiled proof file itself instead of a slice of it: one claim per theorem, without helpers.
+  (def committed-control ((tg Target) (proof str) (thms (list str))) -> str
+    (let* ((ns (Target-ns tg)) (context (context-text (proof-chunks proof ns) (strbuf-new 4096))))
+      (cat (claim-scope tg proof context) (committed-claims proof thms nil) "\nend " ns "\n" (committed-reports ns thms nil))))
+  ;; Claim and control of each theorem, each pair in a namespace of its own.
+  (def- committed-claims ((proof str) (thms (list str)) (acc (list str))) -> str
+    (if (null thms) (string-join (reverse acc) "")
+      (let ((thm (car thms)))
+        (committed-claims proof (cdr thms)
+          (cons (cat "\nnamespace claim_" thm (claim-def proof thm) (control-proof thm) "end claim_" thm "\n") acc)))))
+  ;; Axiom reports of those controls.
+  (def- committed-reports ((ns str) (thms (list str)) (acc (list str))) -> str
+    (if (null thms) (string-join (reverse acc) "")
+      (committed-reports ns (cdr thms) (cons (cat "#print axioms " ns ".claim_" (car thms) ".frozen_control\n") acc))))
 
   ;; Last step of a refutation: the instantiated conclusion evaluates to false.
   (def- final-step () -> str "\n  exact absurd k (by decide +kernel)")
@@ -169,21 +228,22 @@
   ;; Kernel obligation: the frozen claim is false once its definitions come from the mutated extraction. The case term
   ;; instantiates the claim; its premises must then evaluate to true and its conclusion to false. A control's term must
   ;; be an equation as written, so an undischarged premise cannot stand in for a claim that holds.
-  (def- refute-source ((c Case) (proof str)) -> str
-    (let* ((tg (Case-target c)) (ns (Target-ns tg)) (thm (case-thm c)))
-      (cat (claim-context (proof-chunks proof ns) thm) (claim-text tg proof thm)
+  (def refute-source ((c Case) (proof str)) -> str
+    (let* ((tg (Case-target c)) (ns (Target-ns tg)) (thm (case-thm c)) (context (claim-context (proof-chunks proof ns) thm)))
+      (cat context (claim-text tg proof thm context)
            "theorem frozen_claim_refuted : _root_.Not FrozenClaim := by\n  intro h\n  delta FrozenClaim at h\n  have k"
            (if (equal (Case-expect c) "UNREFUTED") " : _ = _ := " " := ")
            (Case-term c) "\n  repeat replace k := k (by decide)" (final-step) "\nend " ns
            "\n#print axioms " ns ".frozen_claim_refuted\n")))
 
   ;; Certificate of an equivalent rewrite: the whole frozen claim holds over the edited definitions, and the case term
-  ;; stops elaborating once `h` is not the claim, so the term really instantiates it.
-  (def- holds-source ((c Case) (proof str)) -> str
-    (let* ((tg (Case-target c)) (ns (Target-ns tg)) (thm (case-thm c)))
-      (cat (claim-context (proof-chunks proof ns) thm) (claim-text tg proof thm)
+  ;; stops elaborating once `h` proves some unknown proposition of the same name. A term may still use the claim and then
+  ;; discard it, so the proof of the whole claim is what counts.
+  (def holds-source ((c Case) (proof str)) -> str
+    (let* ((tg (Case-target c)) (ns (Target-ns tg)) (thm (case-thm c)) (context (claim-context (proof-chunks proof ns) thm)))
+      (cat context (claim-text tg proof thm context)
            "theorem frozen_claim_holds : FrozenClaim := by\n  delta FrozenClaim\n  " (Case-holds c)
-           "\n\ntheorem term_uses_claim (h : Unit) : True := by\n  fail_if_success\n    have k : _ = _ := " (Case-term c)
+           "\n\ntheorem term_uses_claim {FrozenClaim : Prop} (h : FrozenClaim) : True := by\n  fail_if_success\n    have k : _ = _ := " (Case-term c)
            "\n  trivial\nend " ns "\n#print axioms " ns ".frozen_claim_holds\n#print axioms " ns ".term_uses_claim\n")))
 
   ;; ---------------------------------------------------------------------------
@@ -251,6 +311,106 @@
             ((not (equal line "")) (cons (cat what ": INVALID, unindented Lean line: " line) acc))
             (t acc))))
 
+  ;; Words that declare a name.
+  (def- decl-words () -> (list str) (s/split-ws "def theorem lemma abbrev instance structure inductive class example"))
+
+  ;; End of the identifier that starts at byte i. A dot belongs to it only before another component: `f.{u}` ends after `f`.
+  (def- ident-end ((w str) (i i64)) -> i64
+    (if (and (fx< i (len w)) (or (word-byte? (byte w i)) (and (fx= (byte w i) 46) (word-byte? (byte-or w (fx+ i 1))))))
+      (ident-end w (fx+ i 1)) i))
+
+  ;; Last component of the name at the start of a word such as `Ext.f` or `f(x`, or "" when it starts with a symbol.
+  (def- last-name ((w str)) -> str (car (reverse (s/split-str (sub w 0 (ident-end w 0)) "."))))
+
+  ;; Names declared in Lean text, without their namespaces. Every declaration word counts, wherever it stands on a line.
+  (def- declared-names ((ws (list str)) (acc (map str bool))) -> (map str bool)
+    (cond ((or (null ws) (null (cdr ws))) acc)
+          ((member (car ws) (decl-words)) (declared-names (cdr ws) (put acc (last-name (cadr ws)) t)))
+          (t (declared-names (cdr ws) acc))))
+  ;; Names declared by any of the texts.
+  (def- names-of-all ((texts (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null texts) acc (names-of-all (cdr texts) (declared-names (s/split-ws (car texts)) acc))))
+
+  ;; First declaration word without a readable name, or "". Only `example` and `instance` may leave the name out, and an
+  ;; instance with a priority could still have one after it.
+  (def- nameless ((ws (list str))) -> str
+    (cond ((null ws) "")
+          ((and (member (car ws) (decl-words))
+                (or (null (cdr ws))
+                    (and (equal (last-name (cadr ws)) "")
+                         (or (not (member (car ws) (list "example" "instance"))) (equal (cadr ws) "(") (s/starts-with (cadr ws) "(priority")))))
+           (car ws))
+          (t (nameless (cdr ws)))))
+
+  ;; Names that the gate declares next to the helpers.
+  (def- gate-names () -> str
+    "def FrozenClaim def frozen_control def frozen_claim_refuted def frozen_claim_holds def term_uses_claim def claimModel")
+
+  ;; Complaints about helpers that declare a name again which the gate or one of `texts` (the generated definitions, the proof
+  ;; file and the preludes) declares, or whose name cannot be read. A term built from such a helper would not say what it
+  ;; seems to say.
+  (def rebind-errors ((tag str) (helpers str) (texts (list str))) -> (list str)
+    (let ((taken (names-of-all texts (declared-names (s/split-ws (gate-names)) (make-map)))) (word (nameless (s/split-ws helpers))))
+      (rebind-loop tag (map-keys (declared-names (s/split-ws helpers) (make-map))) taken
+        (if (equal word "") nil (list (cat tag " helpers: INVALID, cannot read the name after " word))))))
+  ;; One complaint per helper name that is taken.
+  (def- rebind-loop ((tag str) (names (list str)) (taken (map str bool)) (acc (list str))) -> (list str)
+    (if (null names) acc
+      (rebind-loop tag (cdr names) taken
+        (if (and (has taken (car names)) (fx> (len (car names)) 0))
+          (cons (cat tag " helpers: INVALID, rebinds the name " (car names)) acc) acc))))
+
+  ;; First declaration word of a term, or "". A term that declares something has left the refutation.
+  (def- declares ((ws (list str))) -> str
+    (cond ((null ws) "") ((member (car ws) (decl-words)) (car ws)) (t (declares (cdr ws)))))
+
+  ;; Text after the first `head` that starts the term, or the term itself.
+  (def- drop-head ((term str) (heads (list str))) -> str
+    (cond ((null heads) term)
+          ((s/starts-with term (car heads)) (s/trim (sub term (len (car heads)) (len term))))
+          (t (drop-head term (cdr heads)))))
+  ;; Text after `congrArg` and the name of its function, or the term itself.
+  (def- drop-congr ((term str)) -> str
+    (let* ((rest (drop-head term (list "congrArg "))) (n (ident-end rest 0)))
+      (if (or (equal rest term) (fx= n 0)) term (s/trim (sub rest n (len rest))))))
+
+  ;; True iff a term starts with an application of the claim `h`, below opening parentheses, `congrArg f` and
+  ;; `decide_eq_true`, whose conclusion is then the conclusion of the term.
+  (def- claim-headed? ((term str)) -> bool
+    (let* ((t1 (s/trim term)) (t2 (drop-congr (drop-head t1 (list "(" "decide_eq_true ")))))
+      (cond ((or (s/starts-with t1 "h ") (s/starts-with t1 "@h ")) t)
+            ((s/starts-with t1 "h.") (projected? (list (sub t1 2 (len t1)))))
+            ((equal t1 t2) nil)
+            (t (claim-headed? t2)))))
+
+  ;; True iff every name in the list is a number, `mp` or `mpr`.
+  (def- projections? ((names (list str))) -> bool
+    (or (null names) (and (or (member (car names) (list "mp" "mpr")) (and (fx> (len (car names)) 0) (digits? (car names) 0))) (projections? (cdr names)))))
+  ;; True iff every text starts with projections of a conjunction or an equivalence, such as `2.1` or `mpr`. Another name,
+  ;; as in `.trans`, could trade the conclusion of the claim for a different one.
+  (def- projected? ((parts (list str))) -> bool
+    (or (null parts) (and (projections? (s/split-str (sub (car parts) 0 (ident-end (car parts) 0)) ".")) (projected? (cdr parts)))))
+  ;; True iff the text holds one of the marks.
+  (def- holds-any? ((txt str) (marks (list str))) -> bool (and (pairp marks) (or (s/contains txt (car marks)) (holds-any? txt (cdr marks)))))
+
+  ;; True iff the equation that a control's term proves is an instance of its claim: the term applies `h`, and nothing in it
+  ;; can throw the result away or name the claim's type.
+  (def- applies-claim? ((term str)) -> bool
+    (and (claim-headed? term) (projected? (cdr (s/split-str term ").")))
+         (not (holds-any? term (list "FrozenClaim" "forall" "fun" "let " "have " "show " ";" "|" "$" ":=" "<")))))
+
+  ;; Prepend complaints about a case that could pass without its evidence: a mutant or an UNREFUTED control needs a term,
+  ;; and the latter a term that uses its claim and a proof of it.
+  (def- evidence-errors ((c Case) (acc (list str))) -> (list str)
+    (let* ((expect (Case-expect c)) (word (declares (s/split-ws (cat (Case-term c) " " (Case-holds c)))))
+           (a0 (if (and (equal expect "UNREFUTED") (not (applies-claim? (Case-term c))))
+                 (cons (cat (case-id c) ": INVALID, a control term may only apply its claim") acc) acc))
+           (a1 (if (equal word "") a0 (cons (cat (case-id c) " term: INVALID, declares with " word) a0)))
+           (a2 (if (and (member expect (list "KILLED" "UNREFUTED")) (equal (s/trim (Case-term c)) ""))
+                 (cons (cat (case-id c) ": INVALID, no refutation term") a1) a1)))
+      (if (and (equal expect "UNREFUTED") (equal (s/trim (Case-holds c)) ""))
+        (cons (cat (case-id c) ": INVALID, no proof that its claim still holds") a2) a2)))
+
   ;; Complaints about the helpers of the targets and the terms and proofs of the cases. Helpers may only declare
   ;; definitions, theorems and instances; every line after the first of a term or proof is indented.
   (def- helper-errors ((tgs (list Target)) (acc (list str))) -> (list str)
@@ -263,7 +423,125 @@
       (let* ((c (car cs)) (term (Case-term c)) (holds (Case-holds c)))
         (term-errors (cdr cs)
           (lint-lean (cat (case-id c) " proof") holds (cdr (s/split-lines (cat holds "\n"))) nil
-            (lint-lean (cat (case-id c) " term") term (cdr (s/split-lines (cat term "\n"))) nil acc))))))
+            (lint-lean (cat (case-id c) " term") term (cdr (s/split-lines (cat term "\n"))) nil (evidence-errors c acc)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Identifiers and repeated edits
+  ;; ---------------------------------------------------------------------------
+
+  ;; Complaints about identifiers that cannot name a directory of their own: each case is staged in the directory it names,
+  ;; so `./a` or a second `a` would overwrite the files of `a` and be judged by them.
+  (def id-errors ((ids (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null ids) (reverse acc)
+      (let ((id (car ids)))
+        (id-errors (cdr ids) (put seen id t)
+          (cond ((not (vm/safe-id? id)) (cons (cat id ": INVALID, unsafe id") acc))
+                ((has seen id) (cons (cat id ": INVALID, repeated id") acc))
+                (t acc))))))
+  ;; Identifiers of the cases.
+  (def- case-ids ((cs (list Case)) (acc (list str))) -> (list str)
+    (if (null cs) (reverse acc) (case-ids (cdr cs) (cons (case-id (car cs)) acc))))
+
+  ;; Parsed forms of a source as text, so that comments and spacing do not count; the source itself when it does not parse.
+  (def- forms-text ((src str)) -> str (let ((r (try-parse-lisp src))) (if (at r 0) (str (at r 1)) src)))
+
+  ;; Complaints about cases whose edited source an earlier case already has, however the rows spell the edit and whatever
+  ;; theorem they name, so that a suite has as many distinct faults as rows. An edit that does not apply is left to its stage.
+  (def repeat-errors ((root str) (cs (list Case)) (seen (map str str)) (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null cs) (reverse acc)
+      (let* ((c (car cs)) (e (case-edit c)) (file (vm/MutantEdit-file e)))
+        (bind ((ok bool) (body str)) (vm/replace-unique (sh/read-file-or (sh/path-join root file) "") (vm/MutantEdit-needle e) (vm/MutantEdit-repl e))
+          (if (not ok) (repeat-errors root (cdr cs) seen acc)
+            (let ((key (cat file "\n" (forms-text body))))
+              (repeat-errors root (cdr cs) (put seen key (case-id c))
+                (if (has seen key) (cons (cat (case-id c) ": INVALID, same edited source as " (get-or seen key "")) acc) acc))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fuel
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extracted recursion takes fuel and gives a fixed answer when it runs out, which the compiled code never does. A
+  ;; refutation must not rest on that answer. So a kill is checked again over sealed definitions: without fuel each function
+  ;; answers an unknown function of its own arguments. Evaluation is stuck there, and two such answers are equal only when
+  ;; they come from the same call. What is proved of any such unknown also holds when it is what the code computes.
+
+  ;; End of the bracket group that is open at depth d before byte i, or -1.
+  (def- group-end ((w str) (i i64) (d i64)) -> i64
+    (if (fx>= i (len w)) -1
+      (let* ((c (byte w i)) (e (cond ((member c (list 40 91 123)) (fx+ d 1)) ((member c (list 41 93 125)) (fx- d 1)) (t d))))
+        (if (fx= e 0) (fx+ i 1) (group-end w (fx+ i 1) e)))))
+
+  ;; Header of a sealed answer: binders without the fuel, the explicit names among them, and the text after the binders.
+  (struct Header (binders str) (names str) (rest str) (fueled bool))
+  ;; Read binder groups from byte i of a definition header.
+  (def- read-binders ((w str) (i i64) (h Header)) -> Header
+    (let ((c (byte-or w i)))
+      (cond ((fx= c 32) (read-binders w (fx+ i 1) h))
+            ((not (member c (list 40 91 123))) (make-Header (Header-binders h) (Header-names h) (sub w i (len w)) (Header-fueled h)))
+            (t (let ((e (group-end w i 0)))
+                 (if (fx< e 0) (make-Header "" "" "" nil)
+                   (let* ((g (sub w i e)) (colon (string-find g " : " 0)))
+                     (read-binders w e
+                       (cond ((equal g "(fuel : Nat)") (make-Header (Header-binders h) (Header-names h) "" t))
+                             ((and (fx= c 40) (fx> colon 0))
+                              (make-Header (cat (Header-binders h) " " g) (cat (Header-names h) " " (sub g 1 colon)) "" (Header-fueled h)))
+                             (t (make-Header (cat (Header-binders h) " " g) (Header-names h) "" (Header-fueled h))))))))))))
+
+  ;; Head of a match on fuel, up to the answer without fuel.
+  (def- fuel-head () -> str "  match fuel with\n  | 0 => ")
+
+  ;; Rebuild the text between the matches. `before` ends with the header of the function whose answer starts the next part.
+  ;; Returns the new text and the declarations of the unknown answers, or "" as the text when a function has another form.
+  (def- seal-parts ((before str) (parts (list str)) (out (list str)) (decls (list str))) -> (pair str str)
+    (if (null parts) (cons (string-join (reverse (cons before out)) "") (string-join (reverse decls) ""))
+      (let* ((line (car (reverse (s/split-str (s/rstrip-nl before) "\n")))) (name (if (s/starts-with line "def ") (sub line 4 (ident-end line 4)) ""))
+             (h (read-binders line (fx+ 4 (len name)) (make-Header "" "" "" nil))) (nl (string-find (car parts) "\n" 0)))
+        (if (or (equal name "") (not (Header-fueled h)) (fx< nl 0) (not (s/starts-with (Header-rest h) ": ")) (not (s/ends-with (Header-rest h) " :="))) (cons "" "")
+          (seal-parts (sub (car parts) nl (len (car parts))) (cdr parts)
+            (cons (cat before (fuel-head) name "_exhausted" (Header-names h)) out)
+            (cons (cat "opaque " name "_exhausted" (Header-binders h) " " (Header-rest h) " " (sub (car parts) 0 nl) "\n") decls))))))
+
+  ;; Extraction with sealed answers; the text itself when nothing in it takes fuel, and "" when it has another form.
+  (def- sealed ((ext str)) -> str
+    (let* ((parts (s/split-str ext (fuel-head))) (r (seal-parts (car parts) (cdr parts) nil nil)) (txt (car r))
+           (i (string-find txt "\nopen " 0)) (e (if (fx< i 0) -1 (string-find txt "\n" (fx+ i 1)))))
+      (cond ((not (fx= (len parts) (len (s/split-str ext "match fuel with")))) "")
+            ((null (cdr parts)) ext)
+            ((fx< e 0) "")
+            (t (cat (sub txt 0 (fx+ e 1)) (cdr r) (sub txt (fx+ e 1) (len txt)))))))
+
+  ;; Write the sealed extraction of every kill over recursive definitions and open the run again.
+  (def- seal ((rs (list Run)) (file (fn (Run) str)) (acc (list Run))) -> (list Run) (!fs !fs-ro !try)
+    (if (null rs) (reverse acc)
+      (let* ((r (car rs)) (dir (cat (Run-dir r) "/sealed")) (old (sh/read-file-or (funcall file r) "")) (new (sealed old)))
+        (seal (cdr rs) file
+          (cons (cond ((or (not (equal (Run-status r) "KILLED")) (equal old new)) r)
+                      ((and (not (equal new "")) (sh/mkdir-p dir) (sh/write-atomic (cat dir "/" (sh/basename (funcall file r))) new 420)) (settle r "" ""))
+                      (t (settle r "INVALID" "cannot seal the fuel of the edited extraction")))
+                acc)))))
+
+  ;; Proof text for the sealed refutation. "Some amount of fuel f'" includes none at all, where the real definitions give
+  ;; their fixed answer; the refutation over those has dealt with it, so here f' starts at one.
+  (def some-fuel ((text str)) -> str (s/replace-all text " f' " " (f' + 1) "))
+
+  ;; Confirm a kill whose refutation also holds over the sealed definitions.
+  (def- judge-sealed ((r Run) (res Result)) -> Run (!fs-ro !try)
+    (let ((again (judge-refuted r res)))
+      (if (equal (Run-status again) "KILLED") again
+        (settle r "INVALID" (cat "the refutation does not hold once answers that ran out of fuel are unknown: " (Run-detail again))))))
+
+  ;; Check every kill again without the answers of exhausted recursion. `file` is the edited extraction of a run, `path` its
+  ;; Lean search path; `olean/Fuel.lean` below its directory holds the refutation.
+  (def confirm-fuel ((ctx Ctx) (rs (list Run)) (file (fn (Run) str)) (path (fn (Run) str))) -> (list Run) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((pre (sh/path-join (Ctx-tmp ctx) "olean")) (dir (lambda ((r Run)) -> str (cat (Run-dir r) "/sealed")))
+           (r1 (stage ctx (seal rs file nil)
+                 (lambda ((r Run)) -> JobSpec
+                   (let ((src (cat (funcall dir r) "/" (sh/basename (funcall file r)))))
+                     (olean-spec ctx (case-id (Run-c r)) pre (funcall dir r) src (cat (sub src 0 (fx- (len src) 5)) ".olean"))))
+                 (lambda ((r Run) (res Result)) -> Run (judge-ok "sealed extraction" r res)))))
+      (stage ctx r1
+        (lambda ((r Run)) -> JobSpec (lean-spec ctx (case-id (Run-c r)) (cat (funcall dir r) ":" (funcall path r)) (list (cat (Run-dir r) "/olean/Fuel.lean"))))
+        (lambda ((r Run) (res Result)) -> Run (judge-sealed r res)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Generated definitions
@@ -296,7 +574,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Children keep their own temporary files inside the suite's directory, so removing it removes everything.
-  (def- tmp-env ((ctx Ctx)) -> (pair str str) (cons "TMPDIR" (Ctx-tmp ctx)))
+  (def tmp-env ((ctx Ctx)) -> (pair str str) (cons "TMPDIR" (Ctx-tmp ctx)))
 
   ;; The checkout's extraction checker judging one production source of snapshot `dir`; the snapshot supplies only data.
   (def- checker-spec ((ctx Ctx) (id str) (dir str) (src str)) -> JobSpec
@@ -304,17 +582,31 @@
                   (in-root ctx "bench/verify/check-lean-extraction.aln") "--root" dir "--trusted-mode"
                   "--trusted-scripts-dir" (Ctx-root ctx) "--jobs" "2" "--files" src) (list (tmp-env ctx)) dir 300))
 
+  ;; Compile check of an edited module, whose imports come from the checkout. `strict` adds the flags of pure library code.
+  (def check-spec ((ctx Ctx) (id str) (file str) (strict bool)) -> JobSpec
+    (vec id (append (list (in-root ctx "build/alien") "--check-only" "--lib" "--file" file "--lib-dir" (in-root ctx "lib"))
+              (if strict (list "--strict-types" "--caps" "none") nil)) (list (tmp-env ctx)) nil 300))
+
+  ;; Compile check of a case. Typed Alien-S leaves are quoted data to the compiler; their front end runs in the extractor and
+  ;; rejects unbound names and wrong types there. So a module of such leaves is checked around them, and a file of nothing
+  ;; else, or a fragment of the compiler, which compiles only as a whole, has no check here (`true` succeeds).
+  (def- compile-spec ((ctx Ctx) (r Run)) -> JobSpec
+    (let* ((args (Target-extract (run-target r))) (id (case-id (Run-c r))) (file (sh/path-join (Run-dir r) (vm/MutantEdit-file (case-edit (Run-c r))))))
+      (cond ((not (member "--alien-s" args)) (check-spec ctx id file t))
+            ((member "--quoted-def" args) (check-spec ctx id file nil))
+            (t (vec id (list "true") nil nil 10)))))
+
   ;; Fresh extraction of `tg` inside snapshot `dir`, replacing the snapshot's generated file.
   (def- extract-spec ((ctx Ctx) (id str) (dir str) (tg Target)) -> JobSpec
     (vec id (append (list (in-root ctx "build/alien-lean")) (append (Target-extract tg)
               (list "--out" (sh/path-join dir (ext-rel (Ctx-suite ctx) tg))))) (list (tmp-env ctx)) dir 120))
 
   ;; Single-threaded warnings-as-errors Lean run with module search path `path`.
-  (def- lean-spec ((ctx Ctx) (id str) (path str) (args (list str))) -> JobSpec
+  (def lean-spec ((ctx Ctx) (id str) (path str) (args (list str))) -> JobSpec
     (vec id (append (list (Ctx-lean ctx) "--threads=1" "-DwarningAsError=true") args) (list (cons "LEAN_PATH" path) (tmp-env ctx)) nil 300))
 
   ;; Compile module file `src` from source root `dir` to `out`.
-  (def- olean-spec ((ctx Ctx) (id str) (path str) (dir str) (src str) (out str)) -> JobSpec
+  (def olean-spec ((ctx Ctx) (id str) (path str) (dir str) (src str) (out str)) -> JobSpec
     (lean-spec ctx id path (list "-R" dir "-o" out src)))
 
   ;; Job specs of the live runs, in order.
@@ -334,7 +626,7 @@
                (merge judge (cdr rs) (cdr results) (cons (funcall judge timed res) acc))))))
 
   ;; Run one bounded child per live case and let `judge` settle or pass on each result.
-  (def- stage ((ctx Ctx) (rs (list Run)) (spec (fn (Run) JobSpec)) (judge (fn (Run Result) Run (!fs-ro !try))))
+  (def stage ((ctx Ctx) (rs (list Run)) (spec (fn (Run) JobSpec)) (judge (fn (Run Result) Run (!fs-ro !try))))
       -> (list Run) (!io !fs-ro !exec !actors !try)
     (merge judge rs (sh/run-parallel (Ctx-jobs ctx) (live-specs spec rs nil)) nil))
 
@@ -354,8 +646,9 @@
                          (sh/write-atomic (sh/path-join dir ext) (sh/read-file-or (in-root ctx ext) "") 420)
                          (sh/mkdir-p work)
                          (sh/write-atomic (sh/path-join work "Frozen.lean")
-                           (frozen-source tg proof (case-thm c)) 420)
+                           (control-source tg proof (case-thm c)) 420)
                          (sh/write-atomic (sh/path-join work "Refute.lean") (refute-source c proof) 420)
+                         (sh/write-atomic (sh/path-join work "Fuel.lean") (refute-source c (some-fuel proof)) 420)
                          (sh/write-atomic (sh/path-join work "Holds.lean") (holds-source c proof) 420)))
                (settle r "INVALID" "snapshot write failed"))
               (t r)))))
@@ -366,7 +659,7 @@
       (prepare-all ctx (cdr rs) (cons (if (live? (car rs)) (prepare ctx (car rs)) (car rs)) acc))))
 
   ;; Require a completed command, naming the step on failure.
-  (def- judge-ok ((what str) (r Run) (res Result)) -> Run
+  (def judge-ok ((what str) (r Run) (res Result)) -> Run
     (if (fx= (at res 1) 0) r (settle r "INVALID" (cat what " failed: " (brief res)))))
 
   ;; True iff the checker ran and passed at least one check, none of them deferred, without a failure line.
@@ -448,12 +741,28 @@
   (def- all-in-spans? ((ns (list i64)) (spans (list vm/ThmSpan))) -> bool
     (or (null ns) (and (fx> (car ns) 0) (in-span? (car ns) spans) (all-in-spans? (cdr ns) spans))))
 
+  ;; Theorem spans of the frozen slice in a control file, without the claim part.
+  (def- slice-index ((r Run)) -> (map str vm/ThmSpan) (!fs-ro !try)
+    (let* ((txt (sh/read-file-or (sh/path-join (Run-dir r) "olean/Frozen.lean") "")) (cut (string-find txt (claim-mark) 0)))
+      (vm/index-thm-col-spans (s/split-lines (sub txt 0 (if (fx< cut 0) 0 cut))))))
+
+  ;; True iff Lean reported an error inside theorem `name` of the frozen slice.
+  (def failed-in? ((r Run) (res Result) (name str)) -> bool (!fs-ro !try)
+    (let ((idx (slice-index r)))
+      (and (has idx name)
+           (any-in-span? (error-lines (s/split-lines (cat (at res 2) "\n" (at res 3))) (sh/path-join (Run-dir r) "olean/Frozen.lean") nil)
+             (all-spans (list name) idx nil)))))
+  ;; True iff any line falls inside one of the spans.
+  (def- any-in-span? ((ns (list i64)) (spans (list vm/ThmSpan))) -> bool
+    (and (pairp ns) (or (in-span? (car ns) spans) (any-in-span? (cdr ns) spans))))
+
   ;; Require Lean to reject the frozen proof of the target theorem itself, directly or through a lemma it uses: only then
   ;; does the theorem's axiom report list the recovered error term. Every error must be a failed proof step of one of
-  ;; those theorems; parse errors, unresolved names, limits and errors elsewhere are INVALID.
-  (def- judge-frozen ((r Run) (res Result)) -> Run (!fs-ro !try)
+  ;; those theorems; parse errors, unresolved names, limits and errors elsewhere are INVALID. So is a failed control, which
+  ;; would mean that the claim is not the theorem on the edited code.
+  (def judge-frozen ((r Run) (res Result)) -> Run (!fs-ro !try)
     (let* ((out (cat (at res 2) "\n" (at res 3))) (thm (cat (Target-ns (run-target r)) "." (case-thm (Run-c r))))
-           (file (sh/path-join (Run-dir r) "olean/Frozen.lean")) (idx (vm/index-thm-col-spans (s/split-lines (sh/read-file-or file ""))))
+           (file (sh/path-join (Run-dir r) "olean/Frozen.lean")) (idx (slice-index r))
            (spans (all-spans (map-keys idx) idx nil)) (errs (error-lines (s/split-lines out) file nil)))
       (bind ((ok bool) (axioms (map str (list str)))) (vm/parse-axioms-output (at res 2))
         (cond ((fx= (at res 1) 0) (settle r "SURVIVED" (cat "frozen proof accepts the mutant: " thm)))
@@ -473,7 +782,7 @@
 
   ;; Count a kill only for an axiom-clean kernel proof that the frozen claim is false. A control whose claim holds here
   ;; stays live until `judge-holds`.
-  (def- judge-refuted ((r Run) (res Result)) -> Run (!fs-ro !try)
+  (def judge-refuted ((r Run) (res Result)) -> Run (!fs-ro !try)
     (let ((name (cat (Target-ns (run-target r)) ".frozen_claim_refuted")))
       (cond ((and (fx= (at res 1) 0) (vm/check-refute-axioms-ok? (cat (at res 2) "\n" (at res 3)) (list name)))
              (settle r "KILLED" (cat (case-thm (Run-c r)) " refuted")))
@@ -483,7 +792,7 @@
             (t (settle r "INVALID" (cat "refutation failed for another reason: " (brief res)))))))
 
   ;; Call a control UNREFUTED only for an axiom-clean kernel proof of its whole claim, with a term that uses the claim.
-  (def- judge-holds ((r Run) (res Result)) -> Run
+  (def judge-holds ((r Run) (res Result)) -> Run
     (let ((ns (Target-ns (run-target r))))
       (if (and (fx= (at res 1) 0)
                (vm/check-refute-axioms-ok? (cat (at res 2) "\n" (at res 3))
@@ -492,7 +801,7 @@
         (settle r "INVALID" (cat "equivalence not proved, or the term ignores the claim: " (brief res))))))
 
   ;; Fresh runs for the cases, one snapshot directory each.
-  (def- start-runs ((ctx Ctx) (cs (list Case)) (acc (list Run))) -> (list Run)
+  (def start-runs ((ctx Ctx) (cs (list Case)) (acc (list Run))) -> (list Run)
     (if (null cs) (reverse acc)
       (start-runs ctx (cdr cs) (cons (make-Run (car cs) (sh/path-join (Ctx-tmp ctx) (cat "case/" (case-id (car cs)))) "" "" 0) acc))))
 
@@ -506,7 +815,9 @@
            (r0 (stage ctx (start-runs ctx cs nil)
                  (lambda ((r Run)) -> JobSpec (vec (funcall id r) (list "cp" "-R" "-P" "-l" "--" base (Run-dir r)) nil nil 120))
                  (lambda ((r Run) (res Result)) -> Run (judge-ok "snapshot copy" r res))))
-           (r1 (stage ctx (prepare-all ctx r0 nil)
+           (rc (stage ctx (prepare-all ctx r0 nil) (lambda ((r Run)) -> JobSpec (compile-spec ctx r))
+                 (lambda ((r Run) (res Result)) -> Run (judge-ok "compile check" r res))))
+           (r1 (stage ctx rc
                  (lambda ((r Run)) -> JobSpec
                    (checker-spec ctx (funcall id r) (Run-dir r) (vm/MutantEdit-file (case-edit (Run-c r)))))
                  (lambda ((r Run) (res Result)) -> Run (judge-stale ctx r res))))
@@ -524,10 +835,11 @@
                  (lambda ((r Run) (res Result)) -> Run (judge-frozen r res))))
            (r5 (stage ctx r4
                  (lambda ((r Run)) -> JobSpec (lean-spec ctx (funcall id r) (funcall path r) (list (funcall work r "Refute.lean"))))
-                 (lambda ((r Run) (res Result)) -> Run (judge-refuted r res)))))
-      (stage ctx r5
-        (lambda ((r Run)) -> JobSpec (lean-spec ctx (funcall id r) (funcall path r) (list (funcall work r "Holds.lean"))))
-        (lambda ((r Run) (res Result)) -> Run (judge-holds r res)))))
+                 (lambda ((r Run) (res Result)) -> Run (judge-refuted r res))))
+           (r6 (stage ctx r5
+                 (lambda ((r Run)) -> JobSpec (lean-spec ctx (funcall id r) (funcall path r) (list (funcall work r "Holds.lean"))))
+                 (lambda ((r Run) (res Result)) -> Run (judge-holds r res)))))
+      (confirm-fuel ctx r6 (lambda ((r Run)) -> str (sh/path-join (Run-dir r) (ext-rel suite (run-target r)))) path)))
 
   ;; ---------------------------------------------------------------------------
   ;; Clean control
@@ -561,18 +873,18 @@
     (and (pairp trees) (or (s/starts-with p (cat (car trees) "/")) (under-tree? p (cdr trees)))))
 
   ;; First failed result as "id: output", or nil.
-  (def- first-failure ((results (list Result))) -> (? str)
+  (def first-failure ((results (list Result))) -> (? str)
     (cond ((null results) nil)
           ((fx= (at (car results) 1) 0) (first-failure (cdr results)))
           (t (cat (str (at (car results) 0)) ": " (brief (car results))))))
 
   ;; Run control steps in parallel; nil when all succeed.
-  (def- control ((ctx Ctx) (specs (list JobSpec))) -> (? str) (!io !fs-ro !exec !actors !try)
+  (def control ((ctx Ctx) (specs (list JobSpec))) -> (? str) (!io !fs-ro !exec !actors !try)
     (let ((results (sh/run-parallel (Ctx-jobs ctx) specs)))
       (if (fx= (len results) (len specs)) (first-failure results) "missing control result")))
 
   ;; Compile the shared preludes in dependency order; nil on success.
-  (def- build-preludes ((ctx Ctx) (files (list str))) -> (? str) (!io !fs-ro !exec !actors !try)
+  (def build-preludes ((ctx Ctx) (files (list str))) -> (? str) (!io !fs-ro !exec !actors !try)
     (if (null files) nil
       (let* ((pre (sh/path-join (Ctx-tmp ctx) "olean")) (src (in-root ctx (car files))) (name (sh/basename (car files))))
         (or (control ctx (list (olean-spec ctx name pre (sh/dirname src) src
@@ -596,7 +908,7 @@
       (source-specs ctx (cdr srcs)
         (cons (checker-spec ctx (cat "checker " (car srcs)) (sh/path-join (Ctx-tmp ctx) "base") (car srcs)) acc))))
 
-  ;; Write and queue one clean run per targeted theorem, paired with the name of its control theorem.
+  ;; Write and queue one clean run per targeted theorem, paired with the names whose axioms it must report.
   (def- claim-specs ((ctx Ctx) (cs (list Case)) (seen (map str bool)) (acc (list (pair str JobSpec)))) -> (list (pair str JobSpec)) (!fs !try)
     (if (null cs) (reverse acc)
       (let* ((c (car cs)) (tg (Case-target c)) (thm (case-thm c)) (key (cat (Target-tag tg) "." thm))
@@ -605,16 +917,16 @@
         (if (has seen key) (claim-specs ctx (cdr cs) seen acc)
           (let ((_w (sh/write-atomic file (control-source tg proof thm) 420)))
             (claim-specs ctx (cdr cs) (put seen key t)
-              (cons (cons (cat (Target-ns tg) ".frozen_control")
+              (cons (cons (cat (Target-ns tg) ".frozen_control " (Target-ns tg) "." thm)
                           (lean-spec ctx (cat "frozen claim of " key) (cat dir ":" (sh/path-join (Ctx-tmp ctx) "olean")) (list file)))
                     acc)))))))
 
   ;; First claim control that fails, warns or depends on more than the standard axioms, or nil.
-  (def- first-bad-claim ((claims (list (pair str JobSpec))) (results (list Result))) -> (? str)
+  (def first-bad-claim ((claims (list (pair str JobSpec))) (results (list Result))) -> (? str)
     (cond ((null claims) nil)
           ((null results) "missing control result")
           ((and (fx= (at (car results) 1) 0)
-                (vm/check-refute-axioms-ok? (cat (at (car results) 2) "\n" (at (car results) 3)) (list (car (car claims)))))
+                (vm/check-refute-axioms-ok? (cat (at (car results) 2) "\n" (at (car results) 3)) (s/split-ws (car (car claims)))))
            (first-bad-claim (cdr claims) (cdr results)))
           (t (cat (str (at (car results) 0)) ": " (brief (car results))))))
 
@@ -665,7 +977,7 @@
           (t (of-target (cdr rs) tag acc))))
 
   ;; Count runs with a status, or with their required outcome when status is "expected".
-  (def- tally ((rs (list Run)) (status str) (n i64)) -> i64
+  (def tally ((rs (list Run)) (status str) (n i64)) -> i64
     (if (null rs) n
       (let ((want (if (equal status "expected") (Case-expect (Run-c (car rs))) status)))
         (tally (cdr rs) status (if (equal (Run-status (car rs)) want) (fx+ n 1) n)))))
@@ -674,7 +986,7 @@
   (def- sum-ms ((rs (list Run)) (n i64)) -> i64 (if (null rs) n (sum-ms (cdr rs) (fx+ n (Run-ms (car rs))))))
 
   ;; Print one line per run.
-  (def- print-runs ((label str) (rs (list Run))) -> i64 !io
+  (def print-runs ((label str) (rs (list Run))) -> i64 !io
     (if (null rs) 0
       (let* ((r (car rs)) (ok (equal (Run-status r) (Case-expect (Run-c r)))))
         (print (cat (if ok "[PASS] " "[FAIL] ") label " " (case-id (Run-c r)) ": " (Run-status r) " (" (str (Run-ms r)) " ms) "
@@ -682,7 +994,7 @@
         (print-runs label (cdr rs)))))
 
   ;; "KILLED=a SURVIVED=b UNREFUTED=c INVALID=d" for the runs of attempted mutants.
-  (def- outcome-text ((ms (list Run))) -> str
+  (def outcome-text ((ms (list Run))) -> str
     (cat "attempted=" (str (len ms)) " KILLED=" (str (tally ms "KILLED" 0)) " SURVIVED=" (str (tally ms "SURVIVED" 0))
          " UNREFUTED=" (str (tally ms "UNREFUTED" 0)) " INVALID=" (str (fx+ (tally ms "INVALID" 0) (tally ms "NO-OP" 0)))))
 
@@ -706,9 +1018,13 @@
 
   ;; Keep the cases whose identifiers were selected with --only.
   (def- select ((cs (list Case)) (only (list str)) (acc (list Case))) -> (list Case)
-    (cond ((null only) cs)
-          ((null cs) (reverse acc))
-          (t (select (cdr cs) only (if (member (case-id (car cs)) only) (cons (car cs) acc) acc)))))
+    (if (null only) cs (select-loop cs (name-set only (make-map)) acc)))
+  ;; Cases whose identifier is in the set.
+  (def- select-loop ((cs (list Case)) (only (map str bool)) (acc (list Case))) -> (list Case)
+    (if (null cs) (reverse acc) (select-loop (cdr cs) only (if (has only (case-id (car cs))) (cons (car cs) acc) acc))))
+  ;; A list of names as a set.
+  (def- name-set ((ws (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null ws) acc (name-set (cdr ws) (put acc (car ws) t))))
 
   ;; Edits of the cases, for identifier lookup.
   (def- case-muts ((cs (list Case)) (acc (list vm/MutantSpec))) -> (list vm/MutantSpec)
@@ -740,17 +1056,21 @@
 
   ;; Detached watcher for directory $1 of the calling process: once that process is gone, however it died, kill every
   ;; child still using the directory and delete it. Timed children lead their own process groups, so the signal that
-  ;; ends their parent does not reach them.
+  ;; ends their parent does not reach them. Nor does alien-run pass on a signal to the script it started, so a script
+  ;; that loses its alien-run ($3, or empty when something else started it) is killed too. A zombie counts as gone: where
+  ;; process 1 reaps nothing, it stays forever.
   (def- reaper-script () -> str
-    (cat "command -v setsid >/dev/null && s=setsid; $s /bin/sh -c '"
-         "trap \"\" HUP INT TERM; while kill -0 \"$2\"; do sleep 1; done; n=0; "
+    (cat "command -v setsid >/dev/null && s=setsid; "
+         "l=$(sed -n \"s/^PPid:[[:space:]]*//p\" \"/proc/$PPID/status\"); grep -qx alien-run \"/proc/$l/comm\" || l=; $s /bin/sh -c '"
+         "trap \"\" HUP INT TERM; while kill -0 \"$2\" && ! grep -q \"^State:[[:space:]]*Z\" \"/proc/$2/status\"; do "
+         "[ -z \"$3\" ] || grep -qx \"PPid:[[:space:]]*$3\" \"/proc/$2/status\" || kill -9 \"$2\"; sleep 1; done; n=0; "
          "while [ -e \"$1\" ] && [ $n -lt 60 ]; do "
          "for e in $(grep -lsF \"TMPDIR=$1\" /proc/[0-9]*/environ); do p=${e#/proc/}; kill -9 \"${p%/environ}\"; done; "
          "chmod -R u+rwx \"$1\"; rm -rf \"$1\"; n=$((n+1)); [ ! -e \"$1\" ] || sleep 1; done"
-         "' _ \"$1\" \"$PPID\" </dev/null >/dev/null 2>&1 &"))
+         "' _ \"$1\" \"$PPID\" \"$l\" </dev/null >/dev/null 2>&1 &"))
 
   ;; Run `thunk` in a private temporary directory that is removed even if this process is killed.
-  (def- with-owned-temp ((prefix str) (thunk (fn (str) i64 (!io !fs !fs-ro !exec !actors !try)))) -> i64
+  (def with-owned-temp ((prefix str) (thunk (fn (str) i64 (!io !fs !fs-ro !exec !actors !try)))) -> i64
       (!io !fs !fs-ro !exec !actors !try)
     (sh/with-temp-dir prefix
       (lambda ((dir str)) -> i64
@@ -795,10 +1115,23 @@
   (def- count-roots ((tgs (list Target)) (n i64)) -> i64
     (if (null tgs) n (count-roots (cdr tgs) (fx+ n (len (m/reviewed-roots (Target-sources (car tgs)) nil))))))
 
-  ;; Problems found before anything runs: banned Lean text, then the source manifest.
+  ;; Unusable identifiers, repeated edits, and banned Lean text in the helpers of the targets or in the terms and proofs of
+  ;; the cases.
+  (def text-errors ((root str) (tgs (list Target)) (cs (list Case))) -> (list str) (!fs-ro !try)
+    (append (id-errors (case-ids cs nil) (make-map) nil) (append (repeat-errors root cs (make-map) nil) (helper-errors tgs (term-errors cs nil)))))
+
+  ;; Problems found before anything runs: the case tables, then the source manifest.
   (def- static-errors ((root str) (suite Suite)) -> (list str) (!fs-ro !try)
-    (append (helper-errors (Suite-targets suite) (term-errors (append (Suite-cases suite) (Suite-controls suite)) nil))
-            (manifest-errors root suite (Suite-targets suite) nil)))
+    (append (text-errors root (Suite-targets suite) (append (Suite-cases suite) (Suite-controls suite)))
+      (append (target-rebinds root suite (Suite-targets suite) nil) (manifest-errors root suite (Suite-targets suite) nil))))
+  ;; Helper names of each target that its extraction, proof file or preludes already declare.
+  (def- target-rebinds ((root str) (suite Suite) (tgs (list Target)) (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null tgs) acc
+      (let* ((tg (car tgs)) (rels (cons (ext-rel suite tg) (cons (proof-rel suite tg) (Suite-preludes suite)))))
+        (target-rebinds root suite (cdr tgs) (append (rebind-errors (Target-tag tg) (Target-helpers tg) (read-rels root rels nil)) acc)))))
+  ;; Texts of files named from the root.
+  (def- read-rels ((root str) (rels (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null rels) acc (read-rels root (cdr rels) (cons (sh/read-file-or (sh/path-join root (car rels)) "") acc))))
 
   ;; Run the selected cases once the manifest holds and Lean is found.
   (def- run-checked ((suite Suite) (root str) (o GateOpts) (t0 i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
