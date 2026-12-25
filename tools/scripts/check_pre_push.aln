@@ -1986,74 +1986,71 @@
                            (if (and (fx= (at r 0) 0) (fx> (len out) 0)) (print out) nil) 0) 0)))))) 0))
 ;; Prints every error line prefixed with "[FAIL] " and returns 1.
 (def- print-errs ((errs (list str))) -> i64 !io (if (null errs) 1 (progn (print (cat "  [FAIL] " (car errs))) (print-errs (cdr errs)))))
-;; True when path p can affect CI test-target / domain coverage invariants.
-(def- ci-coverage-trigger-p ((p str)) -> bool
-  (or (equal-any-p p (list "Makefile" ".github/workflows/multi-target.yml" "tools/ci/multi-target.yml"
-                           "tools/ci/ci_test_allowlist.sexp" "tools/ci/check_ci_coverage.aln" "lib/devtools/ci_coverage.aln"))
-      (s/starts-with p "tests/")
-      (s/starts-with p "tools/")))
-;; True when any path in `paths` affects CI test-target or domain coverage.
-(def- any-ci-coverage-trigger-p ((paths (list str))) -> bool
-  (cond ((null paths) nil) ((ci-coverage-trigger-p (car paths)) t) (t (any-ci-coverage-trigger-p (cdr paths)))))
-;; Read a single repo file from staged index (`rev == ""`) or commit `rev`, returning `(ok . text)`.
-(def- read-ci-cov-blob ((rev str) (path str)) -> (pair bool str) (!exec !try)
-  (let* ((spec (if (fx= (len rev) 0) (cat ":" path) (cat rev ":" path)))
-         (r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" spec) "")))
-    (if (fx= (at r 0) 0) (cons t (at r 1)) (cons nil ""))))
-;; List all tracked `tests/` files from staged index (`rev == ""`) or commit `rev`.
-(def- list-ci-cov-test-files ((rev str)) -> (pair bool (list str)) (!exec !try)
-  (let ((r (if (fx= (len rev) 0)
-             (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "ls-files" "-z" "--cached" "--" "tests/") "")
-             (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "ls-tree" "-r" "-z" "--name-only" rev "--" "tests/") ""))))
-    (if (fx= (at r 0) 0) (cons t (split-nul (at r 1))) (cons nil nil))))
-;; Load referenced runner `.aln` scripts from git into a `path -> text` map.
-(def- load-ci-cov-runners ((rev str) (paths (list str)) (m (map str str))) -> (map str str) (!exec !try)
-  (if (null paths) m
-    (let* ((p (car paths)) (r (read-ci-cov-blob rev p)))
-      (load-ci-cov-runners rev (cdr paths) (if (car r) (put m p (cdr r)) m)))))
-;; Prepend every CI coverage error onto `errs` with a clear `ci-coverage:` prefix.
-(def- push-ci-cov-errs ((c-errs (list str)) (errs (list str))) -> (list str)
-  (if (null c-errs) errs (push-ci-cov-errs (cdr c-errs) (cons (cat "ci-coverage: " (car c-errs)) errs))))
+;; Classify one Git path listing as `"present"`, `"absent"` or `"error"` (nonzero exit).
+(def- ci-cov-listing-state ((r (vec any))) -> str
+  (cond ((not (fx= (at r 0) 0)) "error") ((fx> (len (s/trim (at r 1))) 0) "present") (t "absent")))
+;; State of `path` in the staged index (`rev == ""`) or commit `rev`: `"present"`, `"absent"`, or `"error"`, so a failed Git read is never mistaken for a repo without the gate.
+(def- ci-cov-path-state ((rev str) (path str)) -> str (!io !fs-ro !exec !try)
+  (if (fx> (len rev) 0) (git-tree-path-state rev path)
+    (ci-cov-listing-state (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "ls-files" "--cached" "--" path) ""))))
+;; `env -u` prefix for the trusted archive: drops only the pathspec modes that would break its `:(glob)` (`git --literal-pathspecs commit` exports one to hooks) and keeps GIT_DIR so commits with a detached git dir still find the repo.
+(def- ci-cov-archive-env () -> (list str)
+  (build-env-unset-args (list "GIT_LITERAL_PATHSPECS" "GIT_GLOB_PATHSPECS" "GIT_NOGLOB_PATHSPECS" "GIT_ICASE_PATHSPECS") nil))
+;; Runs tools/ci/check_ci_coverage.aln from a `trusted-sha` snapshot over the staged index (`rev == ""`) or commit `rev`, returning its errors. Archiving the engine here (never importing it) keeps hooks that extract only lib/ and tools/scripts working. The audited run keeps the inherited GIT_INDEX_FILE so partial commits see their real index.
+(def- run-trusted-ci-coverage ((trusted-sha str) (rev str)) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let ((td (sh/mktemp-dir "prepush-cicov-")))
+    (if (not (stringp td)) (list "ci-coverage: trusted gate failed: cannot create a temporary directory (check TMPDIR)")
+      (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (path-val (resolve-trusted-path repo-cwd run-abs)) (tf (cat td "/trusted.tar"))
+             (ra (clean-git-cmd (ci-cov-archive-env) (list "archive" "--format=tar" "-o" tf trusted-sha "--" ":(glob)lib/*.aln" "lib/devtools" "tools/ci")))
+             (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") ra))
+             (rr (if (fx= (at rx 0) 0)
+                   (clean-exec-in-dir nil repo-cwd path-val (append (list run-abs "--lib-dir" (cat td "/lib") (cat td "/tools/ci/check_ci_coverage.aln"))
+                                                                    (if (fx= (len rev) 0) (list "--staged") (list "--rev" rev))))
+                   (vec 1 "" (cat "cannot archive tools/ci from trusted ref " trusted-sha " (run 'git fetch origin'): " (at rx 2)))))
+             (_rm (sh/rm-rf td)))
+        (cicov/gate-errs (if (fx= (len rev) 0) "staged" rev) (at rr 0) (at rr 1) (at rr 2))))))
 ;; Fail-closed CI target & test-domain coverage gate over staged index (`rev == ""`) or committed tree `rev`.
 ;; Activates whenever the target tree (or `trusted-sha`) carries `.github/workflows/multi-target.yml` or
 ;; `tools/ci/ci_test_allowlist.sexp` (preventing false positives in tiny synthetic git repos while failing closed
 ;; if the allowlist is deleted or missing on any real Alien tree).
-(def- run-ci-coverage-check ((trusted-sha str) (rev str) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!exec !try)
-  (let* ((e0 (cond
-               ((contains-str-p del-paths "tools/ci/ci_test_allowlist.sexp")
-                (cons "forbidden deletion of tools/ci/ci_test_allowlist.sexp" errs))
-               ((contains-str-p del-paths "tools/ci/check_ci_coverage.aln")
-                (cons "forbidden deletion of tools/ci/check_ci_coverage.aln" errs))
-               ((contains-str-p del-paths "lib/devtools/ci_coverage.aln")
-                (cons "forbidden deletion of lib/devtools/ci_coverage.aln" errs))
-               (t errs))))
-    (if (not (any-ci-coverage-trigger-p all-paths))
-      e0
-      (let* ((r-yml (read-ci-cov-blob rev ".github/workflows/multi-target.yml"))
-             (r-al (read-ci-cov-blob rev "tools/ci/ci_test_allowlist.sexp"))
-             (tr-al (if (fx> (len trusted-sha) 0) (read-ci-cov-blob trusted-sha "tools/ci/ci_test_allowlist.sexp") (cons nil ""))))
-        (cond
-          ((and (not (car r-yml)) (not (car r-al)) (not (car tr-al))) e0)
-          ((not (car r-al))
-           (cons "ci-coverage: missing tools/ci/ci_test_allowlist.sexp (fail-closed)" e0))
-          (t
-           (let* ((r-mk (read-ci-cov-blob rev "Makefile"))
-                  (r-mir (read-ci-cov-blob rev "tools/ci/multi-target.yml"))
-                  (r-tf (list-ci-cov-test-files rev)))
-             (cond
-               ((not (car r-mk)) (cons "ci-coverage: cannot read Makefile from git" e0))
-               ((not (car r-yml)) (cons "ci-coverage: cannot read .github/workflows/multi-target.yml from git" e0))
-               ((not (car r-mir)) (cons "ci-coverage: cannot read tools/ci/multi-target.yml from git" e0))
-               ((not (car r-tf)) (cons "ci-coverage: cannot list tests/ from git" e0))
-               (t
-                (let* ((mk-r (cicov/parse-makefile-test-targets (cdr r-mk)))
-                       (all-rec (cicov/join-makefile-recipes (at mk-r 0) (at mk-r 2)))
-                       (refs0 (cicov/extract-aln-script-refs all-rec))
-                       (refs (if (s/contains all-rec "build/alien-test") (cons "tools/xa_run_tests.aln" refs0) refs0))
-                       (rtexts (load-ci-cov-runners rev refs (map)))
-                       (res (cicov/check-ci-coverage (cdr r-mk) (cdr r-yml) (cdr r-mir) (cdr r-al) (cdr r-tf) rtexts)))
-                  (if (at res 0) e0 (push-ci-cov-errs (at res 2) e0))))))))))))
-
+;; Its path probes are root-relative; `xa-cli-main` already rejects runs outside the repo root.
+(def- run-ci-coverage-check ((trusted-sha str) (rev str) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let ((e0 (cicov/push-deletion-errs del-paths errs)) (al "tools/ci/ci_test_allowlist.sexp"))
+    (if (not (cicov/any-trigger-p all-paths)) e0
+      (let ((st (ci-cov-path-state rev al)))
+        (cond ((equal st "present") (append (run-trusted-ci-coverage trusted-sha rev) e0))
+          ((equal st "error") (cons "ci-coverage: git cannot inspect tools/ci/ci_test_allowlist.sexp (fail-closed)" e0))
+          ((and (equal (ci-cov-path-state rev ".github/workflows/multi-target.yml") "absent") (equal (ci-cov-path-state trusted-sha al) "absent")) e0)
+          (t (cons "ci-coverage: missing tools/ci/ci_test_allowlist.sexp (fail-closed)" e0)))))))
+;; True when the trusted gate reached a verdict (pass or violations) instead of failing to run, so the self-test never depends on HEAD or the index being violation-free.
+(def- ci-cov-ran-p ((errs (list str))) -> bool
+  (cond ((null errs) t) ((s/starts-with (car errs) "ci-coverage: trusted gate failed") nil) (t (ci-cov-ran-p (cdr errs)))))
+;; Self-test of the real `--staged` entry point on a scratch index without a Makefile: the audit must report it from the repo root even under `git --literal-pathspecs`, and a subdirectory run must be rejected even when `diff.relative=true` hides the change.
+(def- st-chk-ci-coverage-staged ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (sc-abs (cat repo-cwd "/tools/scripts/check_pre_push.aln")))
+    (cond ((equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") fails)
+      ((or (not (sh/exec-p run-abs)) (not (sh/file-p sc-abs))) (print "  [SKIP] live --staged ci_coverage run: build/alien-run not found") fails)
+      (t (let* ((td (sh/mktemp-dir "prepush-cicov-st-")) (pfx (list "env" (cat "GIT_INDEX_FILE=" td "/idx")))
+             (ri (sh/exec-cmd (append pfx (list "git" "read-tree" "HEAD")) "")) (rd (sh/exec-cmd (append pfx (list "git" "update-index" "--force-remove" "Makefile")) ""))
+             (argv (append pfx (list run-abs "--lib-dir" (cat repo-cwd "/lib") sc-abs "--staged" "--trusted-ref" "HEAD")))
+             (r-root (sh/exec-in-dir repo-cwd (list (cons "GIT_LITERAL_PATHSPECS" "1")) argv "")) (r-sub (sh/exec-in-dir (cat repo-cwd "/tools") nil argv ""))
+             (rel (list (cons "GIT_CONFIG_COUNT" "1") (cons "GIT_CONFIG_KEY_0" "diff.relative") (cons "GIT_CONFIG_VALUE_0" "true"))) (r-rel (sh/exec-in-dir (cat repo-cwd "/docs") rel argv "")) (_rm (sh/rm-rf td)))
+        (st-chk (and (fx= (at ri 0) 0) (fx= (at rd 0) 0) (not (fx= (at r-root 0) 0)) (s/contains (at r-root 1) "check_ci_coverage: cannot read Makefile")
+                     (not (fx= (at r-sub 0) 0)) (s/contains (at r-sub 1) "from the repository root")
+                     (not (fx= (at r-rel 0) 0)) (s/contains (at r-rel 1) "from the repository root"))
+                "live --staged run reports a coverage-breaking index and rejects subdirectory runs" fails))))))
+;; Self-test of the CI coverage gate: hook-side policy, the live engine's 37 mutants, trusted-snapshot runs over HEAD and the index, fail-closed trees and revisions, and `git --literal-pathspecs` hooks.
+(def- st-chk-ci-coverage ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((f1 (st-chk (cicov/run-self-test) "ci_coverage hook-side trigger/deletion/output policy passes" fails))
+         (cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (head (resolve-commit-sha "HEAD"))
+         (z "0000000000000000000000000000000000000000") (mt "4b825dc642cb6eb9a060e54bf8d69288fbee4904") (mk (list "Makefile"))
+         (rl (sh/exec-cmd (append (list "env" "GIT_LITERAL_PATHSPECS=1") (append (ci-cov-archive-env) (list "git" "ls-files" "--" ":(glob)lib/*.aln"))) ""))
+         (rs (clean-exec-in-dir nil repo-cwd (resolve-trusted-path repo-cwd run-abs) (list run-abs "--lib-dir" "lib" "tools/ci/check_ci_coverage.aln" "--self-test")))
+         (f2 (st-chk (and (fx= (at rs 0) 0) (s/contains (at rs 1) "[PASS] ci_coverage self-test: 37/37 ")) "fail-closed ci_coverage self-test suite passes (37/37 positive & negative mutants)" f1)))
+    (st-chk (and (ci-cov-ran-p (run-trusted-ci-coverage head head)) (ci-cov-ran-p (run-trusted-ci-coverage head "")) (pairp (run-trusted-ci-coverage head mt)) (pairp (run-trusted-ci-coverage z head))
+                 (pairp (run-ci-coverage-check z head nil mk nil)) (pairp (run-ci-coverage-check head z nil mk nil)) (pairp (run-ci-coverage-check z mt nil mk nil)) (null (run-ci-coverage-check mt mt nil mk nil))
+                 (fx> (len (at rl 1)) 0) (equal (ci-cov-listing-state (vec 128 "" "fatal")) "error") (equal (ci-cov-listing-state (vec 0 "" "")) "absent"))
+            "trusted-snapshot ci_coverage run audits HEAD & the index, skips only verified gate-free trees, survives --literal-pathspecs, and fails closed on empty trees & unreadable revisions" f2)))
 ;; Fast fail-closed pre-commit gate over staged index changes (`git diff --cached`). Resolves `--trusted-ref` (default `refs/remotes/origin/main`) UPFRONT before any success path or waiver, then batches `--literal-pathspecs` mode+SHA lookup (1 call) and SHA-verified `cat-file --batch` (1 call).
 (def- run-staged-gate ((trusted-ref str) (verify-lean-flag bool)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((tr-name (if (fx> (len (s/trim trusted-ref)) 0) trusted-ref "refs/remotes/origin/main"))
@@ -2928,7 +2925,7 @@
                           (three-llm-path-p "lib/perf_guard_tradeoff.aln") (three-llm-path-p "lib/perf_guard_verdict.aln")
                           (three-llm-path-p "lib/devtools/perf_guard_tradeoff.aln") (three-llm-path-p "lib/devtools/perf_guard_verdict.aln")
                           (three-llm-path-p "tools/scripts/perf_guard/catalog.aln")
-                          (three-llm-path-p "lib/devtools/ci_coverage.aln") (three-llm-path-p "tools/ci/check_ci_coverage.aln")
+                          (three-llm-path-p "lib/devtools/ci_coverage.aln") (three-llm-path-p "tools/ci/ci_coverage.aln") (three-llm-path-p "tools/ci/check_ci_coverage.aln")
                           (three-llm-path-p "tools/ci/ci_test_allowlist.sexp") (three-llm-path-p ".github/workflows/multi-target.yml")
                           (three-llm-path-p "tools/scripts/check_pre_push.aln") (three-llm-path-p "Makefile"))
                      "3-LLM security scope covers os_boot_sig, os_hal_tpm, os_net_entropy_{host,hal}, os_*_access, web/*, perf_guard, ci_coverage, gate, proofs, & Makefile" f6))
@@ -2949,7 +2946,7 @@
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6-luna (0C/0H/0M)" t t) "")
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.1-sol (0C/0H/0M)" t t) ""))
                      "Reviewed-By: enforces exact 3-LLM designated panel on critical paths while allowing frontier IDs on standard code" f7)))
-         (f8b (st-chk (and (equal (doc-root-violation-msg "docs/README.md") "") (equal (doc-root-violation-msg "docs/CHANGELOG.md") "") (equal (doc-root-violation-msg "docs/designs/README.md") "") (equal (doc-root-violation-msg "docs/web.md") "") (equal (doc-root-violation-msg "docs/agent-roles/perf.md") "") (fx> (len (doc-root-violation-msg "docs/agent-roles-x/perf.md")) 0) (equal (doc-root-violation-msg "docs/designs/web/alien-web-wave8-design.md") "") (equal (doc-root-violation-msg "docs/reports/README.md") "") (equal (doc-root-violation-msg "docs/reports/audit-2026-12-23.md") "") (fx> (len (doc-root-violation-msg "docs/reports/BAD.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/sub/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/.md")) 0) (fx> (len (doc-root-violation-msg "docs/REPORTS/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/a.MD")) 0) (fx> (len (doc-root-violation-msg "docs/FOO-DESIGN.md")) 0) (fx> (len (doc-root-violation-msg "docs/foo.MD")) 0) (fx> (len (doc-root-violation-msg "docs/my_guide.md")) 0) (fx> (len (doc-root-violation-msg "docs/wave-t22.md")) 0) (fx> (len (doc-root-violation-msg "docs/phase2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v5-spec.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/os/FOO.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/bogus/foo.md")) 0) (fx> (len (doc-root-violation-msg "docs/plans/wave-x-design.md")) 0) (md-table-line-p "note \\` <table><tr><td>x</td></tr></table> `" nil) (md-table-line-p "<div>` <table><tr><td>x</td></tr></table> `</div>" nil) (md-table-line-p "<table><tr><td>x</td></tr></table>" nil) (md-table-line-p "<table border=1>" nil) (md-table-line-p "note ` <table><tr><td>x</td></tr></table>" nil) (md-table-line-p "``a`b`` <table border=1>" nil) (md-table-line-p "see `x` then ` <table>" nil) (md-table-line-p "`<table><tr><td>x</td></tr></table>`" nil) (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil) (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil))) "doc-root/designs kebab guardrail & fail-closed HTML table tag check pass" f8)) (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk (fx= (cicov/run-self-test) 0) "fail-closed ci_coverage self-test suite passes (37/37 positive & negative mutants)" f8b))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
+         (f8b (st-chk (and (equal (doc-root-violation-msg "docs/README.md") "") (equal (doc-root-violation-msg "docs/CHANGELOG.md") "") (equal (doc-root-violation-msg "docs/designs/README.md") "") (equal (doc-root-violation-msg "docs/web.md") "") (equal (doc-root-violation-msg "docs/agent-roles/perf.md") "") (fx> (len (doc-root-violation-msg "docs/agent-roles-x/perf.md")) 0) (equal (doc-root-violation-msg "docs/designs/web/alien-web-wave8-design.md") "") (equal (doc-root-violation-msg "docs/reports/README.md") "") (equal (doc-root-violation-msg "docs/reports/audit-2026-12-23.md") "") (fx> (len (doc-root-violation-msg "docs/reports/BAD.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/sub/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/.md")) 0) (fx> (len (doc-root-violation-msg "docs/REPORTS/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/a.MD")) 0) (fx> (len (doc-root-violation-msg "docs/FOO-DESIGN.md")) 0) (fx> (len (doc-root-violation-msg "docs/foo.MD")) 0) (fx> (len (doc-root-violation-msg "docs/my_guide.md")) 0) (fx> (len (doc-root-violation-msg "docs/wave-t22.md")) 0) (fx> (len (doc-root-violation-msg "docs/phase2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v5-spec.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/os/FOO.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/bogus/foo.md")) 0) (fx> (len (doc-root-violation-msg "docs/plans/wave-x-design.md")) 0) (md-table-line-p "note \\` <table><tr><td>x</td></tr></table> `" nil) (md-table-line-p "<div>` <table><tr><td>x</td></tr></table> `</div>" nil) (md-table-line-p "<table><tr><td>x</td></tr></table>" nil) (md-table-line-p "<table border=1>" nil) (md-table-line-p "note ` <table><tr><td>x</td></tr></table>" nil) (md-table-line-p "``a`b`` <table border=1>" nil) (md-table-line-p "see `x` then ` <table>" nil) (md-table-line-p "`<table><tr><td>x</td></tr></table>`" nil) (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil) (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil))) "doc-root/designs kebab guardrail & fail-closed HTML table tag check pass" f8)) (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk-ci-coverage-staged (st-chk-ci-coverage f8b)))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
 ;; Self-test verifying differential 5-bucket `catalog.aln` enrollment (`cur \ tr`): newly added `compile-catalog*` stems enroll BOTH `size.<stem>.bytes` and `compile.<stem>.insns`, comment-only edits enroll nothing, and `.gz9` is strictly host-only via `gz-outputs`.
 (def- st-chk-cat-enroll ((fails i64)) -> i64 !io
   (let* ((base-s "(module catalog\n  (def- compile-catalog-v1 () -> (list any) (list (vec \"hello_o1_x64\")))\n  (def gz-outputs () -> (list str) (list \"hello_o1_wasm32\")))\n")
@@ -2985,11 +2982,15 @@
 ;; ===========================================================================
 ;; CLI entry point
 ;; ===========================================================================
+;; True when Git confirms the cwd is the repo root. The gates read root-relative paths, so elsewhere (or under `diff.relative`) they would miss changes.
+(def- at-repo-root-p () -> bool (!exec !try)
+  (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "rev-parse" "--show-prefix") ""))) (and (fx= (at r 0) 0) (fx= (len (s/trim (at r 1))) 0))))
 ;; Main CLI entry point for check_pre_push.aln.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((o (parse-cli (cdr (sys-argv)) "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil))
          (remote (if (at o 13) (at o 12) (sh/getenv-or "ALIEN_PUSH_REMOTE" "")))) (cond ((not (at o 0))
        (progn (print (cat "check_pre_push: " (at o 10))) 2)) ((at o 8) (if (fx= (run-self-test) 0) 0 1))
+      ((and (not (at o 11)) (not (at-repo-root-p))) (progn (print "[FAIL] check_pre_push: run it from the repository root (fail-closed)") 1))
       ((at o 4) (run-staged-gate (if (fx> (len (at o 3)) 0) (at o 3) "refs/remotes/origin/main") (at o 9)))
       ((at o 11) (playground-notify-only (at o 1) (at o 2) remote))
       (t (run-pre-push-gate (at o 1) (at o 2) (at o 3) (at o 7) (at o 5) (at o 6) (at o 9) (at o 5) remote)))))

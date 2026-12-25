@@ -1,0 +1,1557 @@
+;;; tools/ci/ci_coverage.aln -- Pure-Alien fail-closed CI test-coverage & domain-wiring engine.
+;;; Linear-scan engine (plus O(N log N) sorts of the collected names) behind tools/ci/check_ci_coverage.aln (run by check_pre_push.aln from the
+;;; trusted ref, and by CI core-and-mt), enforcing mechanically that:
+;;;   1. .github/workflows/multi-target.yml and tools/ci/multi-target.yml are byte-for-byte identical.
+;;;   2. `ci-summary` exists and every covering job is active (order-independent `if: false` and
+;;;      `continue-on-error: true` checks), listed in `ci-summary`'s `needs:`, AND checked via
+;;;      `needs.<job>.result` inside `ci-summary`'s `run:` step.
+;;;   3. Every `test-*:` target in Makefile is either directly invoked via an executable, non-dry-run,
+;;;      root-Makefile `make ... test-*` command inside an active `jobs.<id>.steps[].run:` block (with
+;;;      `case "${{ matrix.shard }}"` arms validated against that job's `matrix.shard` list), or explicitly
+;;;      listed in tools/ci/ci_test_allowlist.sexp with an audited, machine-checkable tag:
+;;;      `requires-gpu`, `requires-kvm`, `requires-device`, or `subset-covered-by:<ci-invoked-target>`.
+;;;   4. Every allowlist entry refers to a real Makefile `test-*` target, is non-redundant, non-duplicate,
+;;;      has a non-empty rationale, and any `subset-covered-by:<target>` points directly to a CI-invoked target.
+;;;   5. Every `tests/<domain>/` directory containing `*.aln` files is exercised by at least one Makefile
+;;;      `test-*` target recipe (or a runner `.aln` script / `build/alien-test` / `build/alien-ir-verify`
+;;;      prerequisite directly referenced by a `test-*` target), verified in one O(N) corpus scan.
+
+(module ci_coverage
+  (import str :as s)
+  (export
+    parse-makefile-test-targets
+    join-makefile-recipes
+    parse-ci-invoked-targets
+    parse-allowlist
+    extract-aln-script-refs
+    extract-test-domains
+    check-ci-coverage
+    run-self-test)
+
+  ;; ===========================================================================
+  ;; Character & Token Helpers
+  ;; ===========================================================================
+
+  ;; True when byte `b` is horizontal whitespace (space or tab).
+  (def- hws-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+
+  ;; True when byte `b` is valid inside a Makefile target identifier (`[a-zA-Z0-9_-]`).
+  (def- target-char-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 95)
+        (fx= b 45)))
+
+  ;; True when byte `b` is valid inside a repo-relative `.aln` path (`[a-zA-Z0-9_./-]`).
+  (def- path-char-p ((b i64)) -> bool (or (target-char-p b) (fx= b 46) (fx= b 47)))
+
+  ;; True when `name` is a strictly valid `test-*` Makefile target name (`test-` + 1+ `[a-zA-Z0-9_-]`).
+  (def- valid-test-target-loop ((name str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((target-char-p (at name i)) (valid-test-target-loop name (fx+ i 1) n))
+      (t nil)))
+
+  ;; Return true iff `name` matches `^test-[a-zA-Z0-9_-]+$`.
+  (def- valid-test-target-p ((name str)) -> bool
+    (and (fx> (len name) 5)
+         (s/starts-with name "test-")
+         (valid-test-target-loop name 5 (len name))))
+
+  ;; Strip trailing `\r` from a line (CRLF safety).
+  (def- strip-cr ((ln str)) -> str
+    (let ((n (len ln)))
+      (if (and (fx> n 0) (fx= (at ln (fx- n 1)) 13)) (sub ln 0 (fx- n 1)) ln)))
+
+  ;; Return index of first unquoted `#` comment byte in `ln`, or `(len ln)` when absent.
+  (def- unquoted-hash-pos ((ln str) (i i64) (n i64) (q i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (at ln i)))
+        (cond
+          ((fx= q 0)
+           (cond
+             ((fx= b 35) i)
+             ((or (fx= b 34) (fx= b 39)) (unquoted-hash-pos ln (fx+ i 1) n b))
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (unquoted-hash-pos ln (fx+ i 2) n 0))
+             (t (unquoted-hash-pos ln (fx+ i 1) n 0))))
+          ((fx= q 39)
+           (unquoted-hash-pos ln (fx+ i 1) n (if (fx= b 39) 0 39)))
+          (t
+           (cond
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (unquoted-hash-pos ln (fx+ i 2) n 34))
+             ((fx= b 34) (unquoted-hash-pos ln (fx+ i 1) n 0))
+             (t (unquoted-hash-pos ln (fx+ i 1) n 34))))))))
+
+  ;; Strip `#...` comment outside quotes from `ln`.
+  (def- strip-unquoted-comment ((ln str)) -> str
+    (let ((p (unquoted-hash-pos ln 0 (len ln) 0)))
+      (if (fx< p (len ln)) (sub ln 0 p) ln)))
+
+  ;; Advance past non-horizontal-whitespace bytes in `s[i..n)`.
+  (def- skip-non-hws ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (hws-p (at s i))) i (skip-non-hws s (fx+ i 1) n)))
+
+  ;; Split `s` on horizontal whitespace (spaces/tabs) into non-empty words.
+  (def- split-hws-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse acc))
+      ((hws-p (at s i)) (split-hws-loop s (fx+ i 1) n acc))
+      (t
+       (let ((j (skip-non-hws s i n)))
+         (split-hws-loop s j n (cons (sub s i j) acc))))))
+
+  ;; Split `s` into non-empty horizontal-whitespace-delimited tokens.
+  (def- split-hws ((s str)) -> (list str) (split-hws-loop s 0 (len s) nil))
+
+  ;; Sort and deduplicate a string list using `str`'s O(N log N) `sort-strings` and `uniq-sorted`.
+  (def- sort-uniq ((xs (list str))) -> (list str) (s/uniq-sorted (s/sort-strings xs)))
+
+  ;; O(1) prepend one recipe line onto `recipes[key]`'s reversed fragment list (joined once in O(N) via `!strbuf`).
+  (def- push-recipe-line ((keys (list str)) (text str) (rm (map str (list str)))) -> (map str (list str))
+    (if (null keys)
+      rm
+      (let* ((k (car keys))
+             (cur (if (has rm k) (get rm k) nil)))
+        (push-recipe-line (cdr keys) text (put rm k (cons text cur))))))
+
+  ;; Push a list of string lines onto `!strbuf` separated by newlines in O(N).
+  (def- push-lines-sb ((xs (list str)) (sb !strbuf)) -> !strbuf
+    (if (null xs)
+      sb
+      (push-lines-sb (cdr xs) (strbuf-push-byte! (strbuf-push-str! sb (car xs)) 10))))
+
+  ;; Join all recipe fragments for `targets` from `rm` (`map str (list str)`) in strictly linear O(N) time.
+  (def- join-recipes-loop ((targets (list str)) (rm (map str (list str))) (sb !strbuf)) -> str
+    (if (null targets)
+      (strbuf-to-str sb)
+      (let ((t0 (car targets)))
+        (if (has rm t0)
+          (join-recipes-loop (cdr targets) rm (push-lines-sb (reverse (get rm t0)) sb))
+          (join-recipes-loop (cdr targets) rm sb)))))
+
+  ;; Public O(N) join of all Makefile `test-*` recipes from `parse-makefile-test-targets`.
+  (def join-makefile-recipes ((targets (list str)) (rm (map str (list str)))) -> str
+    (join-recipes-loop targets rm (strbuf-new 4096)))
+
+  ;; Insert every string in `xs` into `m` with value `t`.
+  (def- add-strs-to-map ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (add-strs-to-map (cdr xs) (put m (car xs) t))))
+
+  ;; ===========================================================================
+  ;; 1. Makefile `test-*` Target & Recipe Parser (O(N))
+  ;; ===========================================================================
+
+  ;; Find index of rule separator `:` (supporting `::` and grouped `&:`) on a non-tab Makefile line,
+  ;; returning -1 if it is a variable assignment (`:=`, `::=`, `?=`, `+=`, `!=`, or `=` before `:`) or has no colon.
+  (def- find-mk-rule-colon ((ln str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (at ln i)))
+        (cond
+          ((fx= b 61) -1)
+          ((fx= b 35) -1)
+          ((fx= b 58)
+           (cond
+             ((and (fx< (fx+ i 1) n) (fx= (at ln (fx+ i 1)) 61)) -1)
+             ((and (fx< (fx+ i 2) n) (fx= (at ln (fx+ i 1)) 58) (fx= (at ln (fx+ i 2)) 61)) -1)
+             (t i)))
+          (t (find-mk-rule-colon ln (fx+ i 1) n))))))
+
+  ;; Strip trailing `&` from grouped target syntax (`test-a test-b&:`).
+  (def- strip-grouped-amp ((lhs str)) -> str
+    (let* ((tr (s/trim-right lhs))
+           (n (len tr)))
+      (if (and (fx> n 0) (fx= (at tr (fx- n 1)) 38))
+        (s/trim-right (sub tr 0 (fx- n 1)))
+        tr)))
+
+  ;; Filter `toks` to strictly valid `test-*` target names.
+  (def- keep-valid-test-targets ((toks (list str)) (acc (list str))) -> (list str)
+    (if (null toks)
+      (reverse acc)
+      (let ((t0 (car toks)))
+        (keep-valid-test-targets (cdr toks) (if (valid-test-target-p t0) (cons t0 acc) acc)))))
+
+  ;; O(N) join of physical lines ending in trailing `\` into logical lines via reversed fragments.
+  (def- join-mk-cont-loop ((ls (list str)) (parts (list str)) (in-cont bool) (acc (list str))) -> (list str)
+    (if (null ls)
+      (reverse (if in-cont (cons (join-space-rev parts) acc) acc))
+      (let* ((raw (strip-cr (car ls)))
+             (n (len raw))
+             (has-bs (and (fx> n 0) (fx= (at raw (fx- n 1)) 92)))
+             (piece (if has-bs (sub raw 0 (fx- n 1)) raw)))
+        (if has-bs
+          (join-mk-cont-loop (cdr ls) (cons piece parts) t acc)
+          (let ((joined (if in-cont (join-space-rev (cons piece parts)) piece)))
+            (join-mk-cont-loop (cdr ls) nil nil (cons joined acc)))))))
+
+  ;; Join reversed line-continuation pieces with single spaces in O(N).
+  (def- join-space-rev ((rev-parts (list str))) -> str
+    (join-space-sb (reverse rev-parts) t (strbuf-new 128)))
+
+  ;; Push strings separated by single ASCII space onto `!strbuf`.
+  (def- join-space-sb ((xs (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (join-space-sb (cdr xs) nil
+        (if first
+          (strbuf-push-str! sb (car xs))
+          (strbuf-push-str! (strbuf-push-byte! sb 32) (car xs))))))
+
+  ;; True when `toks` contains only valid static Makefile targets (no `%` pattern, no `$` expansion, no `.PHONY`).
+  (def- mk-lhs-static-rule-p ((toks (list str))) -> bool
+    (cond
+      ((null toks) nil)
+      ((or (s/contains (car toks) "%") (s/contains (car toks) "$") (s/starts-with (car toks) ".")) nil)
+      ((null (cdr toks)) t)
+      (t (mk-lhs-static-rule-p (cdr toks)))))
+
+  ;; True when `tr` is a GNU Make conditional directive that preserves active rule association across recipe lines.
+  (def- mk-directive-line-p ((tr str)) -> bool
+    (or (equal tr "else")
+        (equal tr "endif")
+        (s/starts-with tr "ifeq ")
+        (s/starts-with tr "ifeq(")
+        (s/starts-with tr "ifneq ")
+        (s/starts-with tr "ifneq(")
+        (s/starts-with tr "ifdef ")
+        (s/starts-with tr "ifndef ")
+        (s/starts-with tr "else ")))
+
+  ;; True when `tr` opens a GNU Make multi-line `define` macro block (whose body is not a rule).
+  (def- mk-define-start-p ((tr str)) -> bool
+    (or (s/starts-with tr "define ")
+        (s/starts-with tr "override define ")
+        (s/starts-with tr "export define ")))
+
+  ;; Scan logical Makefile lines in O(N), preserving rule association across blank lines and Make conditionals
+  ;; while ignoring `define ... endef` macro bodies.
+  (def- scan-mk-lines ((ls (list str)) (cur-tgts (list str)) (in-def bool) (tset (map str bool))
+                       (rm (map str (list str))) (irv-rev (list str))) -> (vec any)
+    (if (null ls)
+      (vec (sort-uniq (map-keys tset)) tset rm (strbuf-to-str (push-lines-sb (reverse irv-rev) (strbuf-new 256))))
+      (let* ((ln (car ls))
+             (n (len ln)))
+        (cond
+          (in-def
+           (let ((tr (s/trim (strip-unquoted-comment ln))))
+             (scan-mk-lines (cdr ls) cur-tgts (not (equal tr "endef")) tset rm irv-rev)))
+          ((fx= n 0) (scan-mk-lines (cdr ls) cur-tgts nil tset rm irv-rev))
+          ((fx= (at ln 0) 9)
+           (let ((rm1 (if (null cur-tgts) rm (push-recipe-line cur-tgts (strip-unquoted-comment ln) rm))))
+             (scan-mk-lines (cdr ls) cur-tgts nil tset rm1 irv-rev)))
+          (t
+           (let* ((clean (strip-unquoted-comment ln))
+                  (tr (s/trim clean)))
+             (cond
+               ((fx= (len tr) 0) (scan-mk-lines (cdr ls) cur-tgts nil tset rm irv-rev))
+               ((mk-define-start-p tr) (scan-mk-lines (cdr ls) nil t tset rm irv-rev))
+               ((mk-directive-line-p tr) (scan-mk-lines (cdr ls) cur-tgts nil tset rm irv-rev))
+               ((s/starts-with tr "IR_VERIFY_MODULES")
+                (scan-mk-lines (cdr ls) nil nil tset rm (cons tr irv-rev)))
+               (t
+                (let ((co (find-mk-rule-colon clean 0 (len clean))))
+                  (if (fx<= co 0)
+                    (scan-mk-lines (cdr ls) nil nil tset rm irv-rev)
+                    (let* ((lhs-toks (split-hws (strip-grouped-amp (sub clean 0 co))))
+                           (ttgts (if (mk-lhs-static-rule-p lhs-toks) (keep-valid-test-targets lhs-toks nil) nil)))
+                      (if (null ttgts)
+                        (scan-mk-lines (cdr ls) nil nil tset rm irv-rev)
+                        (let* ((tset1 (add-strs-to-map ttgts tset))
+                               (rm1 (push-recipe-line ttgts clean rm)))
+                          (scan-mk-lines (cdr ls) ttgts nil tset1 rm1 irv-rev))))))))))))))
+
+  ;; Parse Makefile text -> `#(sorted-targets target-set recipes-rev-map ir-verify-modules-text)`.
+  (def parse-makefile-test-targets ((mk-text str)) -> (vec any)
+    (let ((logical (join-mk-cont-loop (s/split-lines mk-text) nil nil nil)))
+      (scan-mk-lines logical nil nil (map) (map) nil)))
+
+  ;; ===========================================================================
+  ;; 2. Strict GitHub Actions YAML Structure & Shell `make` Command Parser
+  ;; ===========================================================================
+
+  ;; Count leading ASCII space bytes on `ln`.
+  (def- leading-spaces ((ln str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (at ln i) 32)) (leading-spaces ln (fx+ i 1) n) i))
+
+  ;; Verify optional chomping/indent modifier chars after `|` or `>` (`[1-9]?[+-]?` or `[+-]?[1-9]?`).
+  (def- yaml-block-mod-ok-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (at s i)))
+        (if (or (fx= b 45) (fx= b 43) (and (fx>= b 49) (fx<= b 57)))
+          (yaml-block-mod-ok-p s (fx+ i 1) n)
+          nil))))
+
+  ;; True when `s` is a YAML block-scalar indicator (`|`, `>`, optionally followed by digit 1..9 and/or `-`/`+`).
+  (def- yaml-block-scalar-p ((s str)) -> bool
+    (let* ((t0 (s/trim (strip-unquoted-comment s)))
+           (n (len t0)))
+      (if (or (fx= n 0) (fx> n 3))
+        nil
+        (let ((b0 (at t0 0)))
+          (if (not (or (fx= b0 124) (fx= b0 62)))
+            nil
+            (yaml-block-mod-ok-p t0 1 n))))))
+
+  ;; Unwrap a single- or double-quoted inline YAML string scalar (returning `s` unchanged if unquoted).
+  (def- unquote-yaml-scalar ((s str)) -> str
+    (let* ((tr (s/trim s))
+           (n (len tr)))
+      (if (and (fx>= n 2)
+               (or (and (fx= (at tr 0) 34) (fx= (at tr (fx- n 1)) 34))
+                   (and (fx= (at tr 0) 39) (fx= (at tr (fx- n 1)) 39))))
+        (sub tr 1 (fx- n 1))
+        tr)))
+
+  ;; True when a YAML `if:` value is statically false (`false`, `'false'`, `"false"`, `0`, `${{ false }}`).
+  (def- yaml-static-false-if-p ((rhs str)) -> bool
+    (let ((u (s/trim (unquote-yaml-scalar (strip-unquoted-comment rhs)))))
+      (or (equal u "false")
+          (equal u "FALSE")
+          (equal u "False")
+          (equal u "0")
+          (and (s/starts-with u "${{") (s/ends-with u "}}")
+               (let ((inner (s/trim (sub u 3 (fx- (len u) 2)))))
+                 (or (equal inner "false") (equal inner "FALSE") (equal inner "0")))))))
+
+  ;; True when a YAML `continue-on-error:` value is statically true (`true`, `'true'`, `"true"`, `${{ true }}`).
+  (def- yaml-true-bool-p ((rhs str)) -> bool
+    (let ((u (s/trim (unquote-yaml-scalar (strip-unquoted-comment rhs)))))
+      (or (equal u "true")
+          (equal u "TRUE")
+          (equal u "True")
+          (and (s/starts-with u "${{") (s/ends-with u "}}")
+               (let ((inner (s/trim (sub u 3 (fx- (len u) 2)))))
+                 (or (equal inner "true") (equal inner "TRUE")))))))
+
+  ;; Find the YAML mapping key/value split colon (`:` at end of line or followed by space), or -1.
+  (def- find-yaml-kv-colon ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (at s i)))
+        (cond
+          ((fx= b 35) -1)
+          ((or (fx= b 34) (fx= b 39)) -1)
+          ((fx= b 58)
+           (if (or (fx= (fx+ i 1) n) (hws-p (at s (fx+ i 1)))) i -1))
+          (t (find-yaml-kv-colon s (fx+ i 1) n))))))
+
+  ;; Trim and append comma-separated YAML list items onto `acc`.
+  (def- parse-yaml-comma-ids ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (let ((id (s/trim (unquote-yaml-scalar (car xs)))))
+        (parse-yaml-comma-ids (cdr xs) (if (fx> (len id) 0) (cons id acc) acc)))))
+
+  ;; Parse inline YAML bracket list `[a, b, c]` or bare scalar into string list.
+  (def- parse-yaml-list-inline ((rhs str) (acc (list str))) -> (list str)
+    (let* ((tr (s/trim (strip-unquoted-comment rhs)))
+           (n (len tr)))
+      (cond
+        ((fx= n 0) acc)
+        ((and (fx>= n 2) (fx= (at tr 0) 91) (fx= (at tr (fx- n 1)) 93))
+         (parse-yaml-comma-ids (s/split-char (sub tr 1 (fx- n 1)) 44) acc))
+        (t (cons (unquote-yaml-scalar tr) acc)))))
+
+  ;; Record a shard value `sv` under `job-shards[jid]`.
+  (def- add-job-shards ((jid str) (vals (list str)) (jsm (map str (map str bool)))) -> (map str (map str bool))
+    (if (null vals)
+      jsm
+      (let* ((cur (if (has jsm jid) (get jsm jid) (map)))
+             (nxt (add-strs-to-map vals cur)))
+        (put jsm jid nxt))))
+
+  ;; Append one extracted `(job-id . run-lines)` block onto `blocks` (job-level disabling is checked AFTER
+  ;; the entire workflow is scanned so YAML property order before/after `steps:` never matters!).
+  (def- flush-step-run ((job-id str) (step-dis bool) (step-lines (list str))
+                        (blocks (list (pair str (list str))))) -> (list (pair str (list str)))
+    (if (or step-dis (null step-lines) (fx= (len job-id) 0))
+      blocks
+      (cons (cons job-id (reverse step-lines)) blocks)))
+
+  ;; Workflow YAML state vector:
+  ;;   0: mode (0=normal, 1=in-run-block, 2=skip-nonrun-block)   1: blk-ind
+  ;;   2: in-jobs (bool)         3: jobs-ind (i64)
+  ;;   4: cur-job (str)          5: job-ind (i64)
+  ;;   6: in-steps (bool)        7: steps-ind (i64)
+  ;;   8: step-ind (i64)         9: step-dis (bool)            10: step-lines (list str)
+  ;;  11: list-ctx (0=none, 1=sum-needs, 2=job-matrix-shard)   12: list-ind (i64)
+  ;;  13: has-sum (bool)        14: sum-needs (map str bool)
+  ;;  15: job-dis-m (map str bool)   16: job-shards (map str (map str bool))
+  ;;  17: blocks (list (pair str (list str)))
+  (def- wf-st ((mode i64) (blk-ind i64) (in-jobs bool) (jobs-ind i64) (cur-job str) (job-ind i64)
+               (in-steps bool) (steps-ind i64) (step-ind i64) (step-dis bool) (step-lines (list str))
+               (lctx i64) (lind i64) (has-sum bool) (sum-needs (map str bool))
+               (jdis-m (map str bool)) (jsh-m (map str (map str bool)))
+               (blocks (list (pair str (list str))))) -> (vec any)
+    (vec mode blk-ind in-jobs jobs-ind cur-job job-ind in-steps steps-ind step-ind step-dis step-lines
+         lctx lind has-sum sum-needs jdis-m jsh-m blocks))
+
+  ;; Process one job-level property line under `cur-job` (outside `steps:`) -> updated workflow state vector.
+  (def- step-wf-job-prop ((ind i64) (rest str) (st (vec any)) (b0 (list (pair str (list str))))) -> (vec any)
+    (let* ((jobs-ind (at st 3)) (cur-job (at st 4)) (job-ind (at st 5))
+           (lctx0 (at st 11)) (lind0 (at st 12)) (has-sum (at st 13))
+           (sum-needs (at st 14)) (jdis-m (at st 15)) (jsh-m (at st 16))
+           (keep-l (and (fx> lctx0 0) (fx> ind lind0)))
+           (lctx (if keep-l lctx0 0)) (lind (if keep-l lind0 -1))
+           (co (find-yaml-kv-colon rest 0 (len rest)))
+           (key (if (fx> co 0) (s/trim (sub rest 0 co)) ""))
+           (rhs (if (fx> co 0) (s/trim (sub rest (fx+ co 1) (len rest))) ""))
+           (is-direct (fx= ind (fx+ job-ind 2))))
+      (cond
+        ((and is-direct (equal key "steps"))
+         (wf-st 0 -1 t jobs-ind cur-job job-ind t ind -1 nil nil 0 -1 has-sum sum-needs jdis-m jsh-m b0))
+        ((and is-direct (equal key "if"))
+         (let ((jdm1 (if (yaml-static-false-if-p rhs) (put jdis-m cur-job t) jdis-m))
+               (nm (if (yaml-block-scalar-p rhs) 2 0)))
+           (wf-st nm (if (fx= nm 2) ind -1) t jobs-ind cur-job job-ind nil -1 -1 nil nil 0 -1 has-sum sum-needs jdm1 jsh-m b0)))
+        ((and is-direct (equal key "continue-on-error"))
+         (let ((jdm1 (if (yaml-true-bool-p rhs) (put jdis-m cur-job t) jdis-m)))
+           (wf-st 0 -1 t jobs-ind cur-job job-ind nil -1 -1 nil nil 0 -1 has-sum sum-needs jdm1 jsh-m b0)))
+        ((and is-direct (equal cur-job "ci-summary") (equal key "needs"))
+         (let* ((inlined (parse-yaml-list-inline rhs nil))
+                (sn1 (add-strs-to-map inlined sum-needs))
+                (multi (null inlined)))
+           (wf-st 0 -1 t jobs-ind cur-job job-ind nil -1 -1 nil nil
+             (if multi 1 0) (if multi ind -1) has-sum sn1 jdis-m jsh-m b0)))
+        ((and (fx> ind job-ind) (equal key "shard"))
+         (let* ((inlined (parse-yaml-list-inline rhs nil))
+                (jsh1 (add-job-shards cur-job inlined jsh-m))
+                (multi (null inlined)))
+           (wf-st 0 -1 t jobs-ind cur-job job-ind nil -1 -1 nil nil
+             (if multi 2 0) (if multi ind -1) has-sum sum-needs jdis-m jsh1 b0)))
+        ((yaml-block-scalar-p rhs)
+         (wf-st 2 ind t jobs-ind cur-job job-ind nil -1 -1 nil nil lctx lind has-sum sum-needs jdis-m jsh-m b0))
+        (t
+         (wf-st 0 -1 t jobs-ind cur-job job-ind nil -1 -1 nil nil lctx lind has-sum sum-needs jdis-m jsh-m b0)))))
+
+  ;; Process one line inside `jobs.<id>.steps[]` -> updated workflow state vector.
+  (def- step-wf-step-line ((ind i64) (rest str) (st (vec any)) (b0 (list (pair str (list str))))) -> (vec any)
+    (let* ((jobs-ind (at st 3)) (cur-job (at st 4)) (job-ind (at st 5))
+           (st-ind1 (at st 7)) (stp-ind1 (at st 8)) (stp-dis1 (at st 9)) (stp-lns1 (at st 10))
+           (has-sum (at st 13)) (sum-needs (at st 14)) (jdis-m (at st 15)) (jsh-m (at st 16))
+           (is-dash (s/starts-with rest "- "))
+           (is-step-start (and is-dash (if (fx>= stp-ind1 0) (fx= ind stp-ind1) (fx> ind st-ind1))))
+           (b1 (if is-step-start (flush-step-run cur-job stp-dis1 stp-lns1 b0) b0))
+           (stp-ind2 (if is-step-start ind stp-ind1))
+           (stp-dis2 (if is-step-start nil stp-dis1))
+           (stp-lns2 (if is-step-start nil stp-lns1))
+           (after-d (if is-step-start (sub rest 2 (len rest)) rest))
+           (extra-sp (if is-step-start (leading-spaces after-d 0 (len after-d)) 0))
+           (key-col (if is-step-start (fx+ ind (fx+ 2 extra-sp)) ind))
+           (krest (if is-step-start (sub after-d extra-sp (len after-d)) rest))
+           (step-prop-col (if (fx>= stp-ind2 0) (fx+ stp-ind2 2) -1))
+           (is-direct-step-key (or is-step-start (and (fx>= step-prop-col 0) (fx= key-col step-prop-col))))
+           (co (find-yaml-kv-colon krest 0 (len krest)))
+           (key (if (fx> co 0) (s/trim (sub krest 0 co)) ""))
+           (rhs (if (fx> co 0) (s/trim (sub krest (fx+ co 1) (len krest))) "")))
+      (cond
+        ((and is-direct-step-key (equal key "run"))
+         (if (yaml-block-scalar-p rhs)
+           (wf-st 1 key-col t jobs-ind cur-job job-ind t st-ind1 stp-ind2 stp-dis2 stp-lns2 0 -1 has-sum sum-needs jdis-m jsh-m b1)
+           (let ((cmd (unquote-yaml-scalar rhs)))
+             (wf-st 0 -1 t jobs-ind cur-job job-ind t st-ind1 stp-ind2 stp-dis2
+               (if (fx> (len cmd) 0) (cons "" (cons cmd stp-lns2)) stp-lns2)
+               0 -1 has-sum sum-needs jdis-m jsh-m b1))))
+        ((and is-direct-step-key (equal key "if"))
+         (let ((sdis (or stp-dis2 (yaml-static-false-if-p rhs)))
+               (nm (if (yaml-block-scalar-p rhs) 2 0)))
+           (wf-st nm (if (fx= nm 2) key-col -1) t jobs-ind cur-job job-ind t st-ind1 stp-ind2 sdis stp-lns2 0 -1 has-sum sum-needs jdis-m jsh-m b1)))
+        ((and is-direct-step-key (equal key "continue-on-error"))
+         (let ((sdis (or stp-dis2 (yaml-true-bool-p rhs))))
+           (wf-st 0 -1 t jobs-ind cur-job job-ind t st-ind1 stp-ind2 sdis stp-lns2 0 -1 has-sum sum-needs jdis-m jsh-m b1)))
+        ((yaml-block-scalar-p rhs)
+         (wf-st 2 key-col t jobs-ind cur-job job-ind t st-ind1 stp-ind2 stp-dis2 stp-lns2 0 -1 has-sum sum-needs jdis-m jsh-m b1))
+        (t
+         (wf-st 0 -1 t jobs-ind cur-job job-ind t st-ind1 stp-ind2 stp-dis2 stp-lns2 0 -1 has-sum sum-needs jdis-m jsh-m b1)))))
+
+  ;; Strict O(N) structural YAML scanner over GitHub Actions workflow lines ->
+  ;; `#(job-run-blocks has-summary-bool summary-needs-map job-disabled-map job-shards-map)`.
+  (def- scan-workflow-yaml ((ls (list str)) (st (vec any))) -> (vec any)
+    (if (null ls)
+      (let ((b1 (flush-step-run (at st 4) (at st 9) (at st 10) (at st 17))))
+        (vec (reverse b1) (at st 13) (at st 14) (at st 15) (at st 16)))
+      (let* ((raw (strip-cr (car ls)))
+             (n (len raw))
+             (ind (leading-spaces raw 0 n))
+             (rest (sub raw ind n))
+             (tr (s/trim rest))
+             (mode (at st 0)) (blk-ind (at st 1)) (in-jobs (at st 2)) (jobs-ind (at st 3))
+             (cur-job (at st 4)) (job-ind (at st 5)) (in-steps (at st 6)) (steps-ind (at st 7))
+             (step-ind (at st 8)) (step-dis (at st 9)) (step-lines (at st 10))
+             (lctx (at st 11)) (lind (at st 12)) (has-sum (at st 13)) (sum-needs (at st 14))
+             (jdis-m (at st 15)) (jsh-m (at st 16)) (blocks (at st 17)))
+        (cond
+          ((fx= mode 1)
+           (cond
+             ((fx= (len tr) 0)
+              (scan-workflow-yaml (cdr ls)
+                (wf-st 1 blk-ind in-jobs jobs-ind cur-job job-ind in-steps steps-ind step-ind step-dis
+                  (cons "" step-lines) lctx lind has-sum sum-needs jdis-m jsh-m blocks)))
+             ((fx> ind blk-ind)
+              (scan-workflow-yaml (cdr ls)
+                (wf-st 1 blk-ind in-jobs jobs-ind cur-job job-ind in-steps steps-ind step-ind step-dis
+                  (cons rest step-lines) lctx lind has-sum sum-needs jdis-m jsh-m blocks)))
+             (t
+              (scan-workflow-yaml ls
+                (wf-st 0 -1 in-jobs jobs-ind cur-job job-ind in-steps steps-ind step-ind step-dis
+                  (cons "" step-lines) lctx lind has-sum sum-needs jdis-m jsh-m blocks)))))
+          ((fx= mode 2)
+           (if (or (fx= (len tr) 0) (fx> ind blk-ind))
+             (scan-workflow-yaml (cdr ls) st)
+             (scan-workflow-yaml ls
+               (wf-st 0 -1 in-jobs jobs-ind cur-job job-ind in-steps steps-ind step-ind step-dis
+                 step-lines lctx lind has-sum sum-needs jdis-m jsh-m blocks))))
+          ((or (fx= (len tr) 0) (fx= (at rest 0) 35))
+           (scan-workflow-yaml (cdr ls) st))
+          ((fx= ind 0)
+           (let* ((b1 (flush-step-run cur-job step-dis step-lines blocks))
+                  (co (find-yaml-kv-colon rest 0 (len rest)))
+                  (key (if (fx> co 0) (s/trim (sub rest 0 co)) ""))
+                  (rhs (if (fx> co 0) (s/trim (sub rest (fx+ co 1) (len rest))) "")))
+             (if (equal key "jobs")
+               (scan-workflow-yaml (cdr ls)
+                 (wf-st 0 -1 t 0 "" -1 nil -1 -1 nil nil 0 -1 has-sum sum-needs jdis-m jsh-m b1))
+               (let ((nm (if (yaml-block-scalar-p rhs) 2 0)))
+                 (scan-workflow-yaml (cdr ls)
+                   (wf-st nm (if (fx= nm 2) 0 -1) nil -1 "" -1 nil -1 -1 nil nil 0 -1 has-sum sum-needs jdis-m jsh-m b1))))))
+          ((not in-jobs)
+           (let* ((co (find-yaml-kv-colon rest 0 (len rest)))
+                  (rhs (if (fx> co 0) (s/trim (sub rest (fx+ co 1) (len rest))) ""))
+                  (nm (if (yaml-block-scalar-p rhs) 2 0)))
+             (scan-workflow-yaml (cdr ls)
+               (wf-st nm (if (fx= nm 2) ind -1) nil -1 "" -1 nil -1 -1 nil nil 0 -1 has-sum sum-needs jdis-m jsh-m blocks))))
+          ((and (fx> lctx 0) (fx> ind lind) (s/starts-with rest "- "))
+           (let ((item (s/trim (unquote-yaml-scalar (strip-unquoted-comment (sub rest 2 (len rest)))))))
+             (if (fx= lctx 1)
+               (scan-workflow-yaml (cdr ls)
+                 (wf-st 0 -1 t jobs-ind cur-job job-ind nil -1 -1 nil nil 1 lind has-sum
+                   (if (fx> (len item) 0) (put sum-needs item t) sum-needs) jdis-m jsh-m blocks))
+               (scan-workflow-yaml (cdr ls)
+                 (wf-st 0 -1 t jobs-ind cur-job job-ind nil -1 -1 nil nil 2 lind has-sum sum-needs jdis-m
+                   (if (fx> (len item) 0) (add-job-shards cur-job (list item) jsh-m) jsh-m) blocks)))))
+          (t
+           (let ((is-new-job (and (not (s/starts-with rest "- "))
+                                  (if (fx>= job-ind 0) (fx= ind job-ind) (fx> ind jobs-ind))
+                                  (fx> (find-yaml-kv-colon rest 0 (len rest)) 0))))
+             (if is-new-job
+               (let* ((b1 (flush-step-run cur-job step-dis step-lines blocks))
+                      (co (find-yaml-kv-colon rest 0 (len rest)))
+                      (jid (s/trim (sub rest 0 co))))
+                 (scan-workflow-yaml (cdr ls)
+                   (wf-st 0 -1 t jobs-ind jid ind nil -1 -1 nil nil 0 -1 (or has-sum (equal jid "ci-summary"))
+                     sum-needs jdis-m jsh-m b1)))
+               (let* ((left-steps (and in-steps (fx<= ind steps-ind)))
+                      (b0 (if left-steps (flush-step-run cur-job step-dis step-lines blocks) blocks))
+                      (in-st1 (if left-steps nil in-steps)))
+                 (scan-workflow-yaml (cdr ls)
+                   (if (not in-st1)
+                     (step-wf-job-prop ind rest st b0)
+                     (step-wf-step-line ind rest st b0)))))))))))
+
+  ;; ===========================================================================
+  ;; 2b. Strict Shell `make` Scanner (Shard-Case, Heredoc, Quotes, Dry-Run & Masking)
+  ;; ===========================================================================
+
+  ;; Advance quote state `q` (`0`=none, `39`=single, `34`=double) across `s[i..n)`, returning final quote state.
+  (def- advance-quote-state ((s str) (i i64) (n i64) (q i64)) -> i64
+    (if (fx>= i n)
+      q
+      (let ((b (at s i)))
+        (cond
+          ((fx= q 0)
+           (cond
+             ((fx= b 35) 0)
+             ((or (fx= b 34) (fx= b 39)) (advance-quote-state s (fx+ i 1) n b))
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (advance-quote-state s (fx+ i 2) n 0))
+             (t (advance-quote-state s (fx+ i 1) n 0))))
+          ((fx= q 39)
+           (advance-quote-state s (fx+ i 1) n (if (fx= b 39) 0 39)))
+          (t
+           (cond
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (advance-quote-state s (fx+ i 2) n 34))
+             ((fx= b 34) (advance-quote-state s (fx+ i 1) n 0))
+             (t (advance-quote-state s (fx+ i 1) n 34))))))))
+
+  ;; Parse a heredoc delimiter token starting at `s[i..n)` (unwrapping quotes & `\` escapes) -> delimiter string.
+  (def- parse-heredoc-delim ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s i)))
+        (cond
+          ((or (hws-p b) (fx= b 59) (fx= b 124) (fx= b 38) (fx= b 62) (fx= b 60) (fx= b 40) (fx= b 41))
+           (strbuf-to-str sb))
+          ((or (fx= b 39) (fx= b 34) (fx= b 92)) (parse-heredoc-delim s (fx+ i 1) n sb))
+          (t (parse-heredoc-delim s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Skip horizontal whitespace in `s[i..n)`.
+  (def- skip-hws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (hws-p (at s i))) (skip-hws s (fx+ i 1) n) i))
+
+  ;; Detect an unquoted heredoc operator (`<<` or `<<-`, NOT `<<<` here-string!) on `s`, returning `#(delim strip-tabs)`.
+  (def- find-heredoc-loop ((s str) (i i64) (n i64) (q i64)) -> (vec any)
+    (if (fx>= i n)
+      (vec "" nil)
+      (let ((b (at s i)))
+        (cond
+          ((fx= q 0)
+           (cond
+             ((fx= b 35) (vec "" nil))
+             ((or (fx= b 34) (fx= b 39)) (find-heredoc-loop s (fx+ i 1) n b))
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (find-heredoc-loop s (fx+ i 2) n 0))
+             ((and (fx= b 60) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 60))
+              (if (and (fx< (fx+ i 2) n) (fx= (at s (fx+ i 2)) 60))
+                (find-heredoc-loop s (fx+ i 3) n 0)
+                (let* ((strip-t (and (fx< (fx+ i 2) n) (fx= (at s (fx+ i 2)) 45)))
+                       (j (skip-hws s (fx+ i (if strip-t 3 2)) n))
+                       (d (parse-heredoc-delim s j n (strbuf-new 16))))
+                  (if (fx> (len d) 0) (vec d strip-t) (find-heredoc-loop s j n 0)))))
+             (t (find-heredoc-loop s (fx+ i 1) n 0))))
+          ((fx= q 39) (find-heredoc-loop s (fx+ i 1) n (if (fx= b 39) 0 39)))
+          (t
+           (cond
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (find-heredoc-loop s (fx+ i 2) n 34))
+             ((fx= b 34) (find-heredoc-loop s (fx+ i 1) n 0))
+             (t (find-heredoc-loop s (fx+ i 1) n 34))))))))
+
+  ;; Strip leading tab bytes from `s` (for `<<-` heredoc end markers).
+  (def- strip-leading-tabs ((s str) (i i64) (n i64)) -> str
+    (if (and (fx< i n) (fx= (at s i) 9)) (strip-leading-tabs s (fx+ i 1) n) (sub s i n)))
+
+  ;; Split an unquoted-comment-stripped shell line into `(cmd . sep)` pairs.
+  (def- split-shell-cmds-loop ((s str) (i i64) (n i64) (q i64) (start i64) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (fx>= i n)
+      (let ((tail (s/trim (sub s start n))))
+        (reverse (if (fx> (len tail) 0) (cons (cons tail "") acc) acc)))
+      (let ((b (at s i)))
+        (cond
+          ((fx= q 0)
+           (cond
+             ((or (fx= b 34) (fx= b 39)) (split-shell-cmds-loop s (fx+ i 1) n b start acc))
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (split-shell-cmds-loop s (fx+ i 2) n 0 start acc))
+             ((or (fx= b 59) (fx= b 124) (fx= b 38) (fx= b 40) (fx= b 41))
+              (let* ((seg (s/trim (sub s start i)))
+                     (dbl (and (or (fx= b 124) (fx= b 38)) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) b)))
+                     (step (if dbl 2 1))
+                     (sep (sub s i (fx+ i step)))
+                     (acc1 (if (fx> (len seg) 0) (cons (cons seg sep) acc) acc)))
+                (split-shell-cmds-loop s (fx+ i step) n 0 (fx+ i step) acc1)))
+             (t (split-shell-cmds-loop s (fx+ i 1) n 0 start acc))))
+          ((fx= q 39)
+           (split-shell-cmds-loop s (fx+ i 1) n (if (fx= b 39) 0 39) start acc))
+          (t
+           (cond
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (split-shell-cmds-loop s (fx+ i 2) n 34 start acc))
+             ((fx= b 34) (split-shell-cmds-loop s (fx+ i 1) n 0 start acc))
+             (t (split-shell-cmds-loop s (fx+ i 1) n 34 start acc))))))))
+
+  ;; Scan end of one shell token -> `(end-index . had-quotes-bool)`.
+  (def- scan-shell-word-end ((s str) (i i64) (n i64) (q i64) (had-q bool)) -> (pair i64 bool)
+    (if (fx>= i n)
+      (cons i had-q)
+      (let ((b (at s i)))
+        (cond
+          ((fx= q 0)
+           (cond
+             ((hws-p b) (cons i had-q))
+             ((or (fx= b 34) (fx= b 39)) (scan-shell-word-end s (fx+ i 1) n b t))
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (scan-shell-word-end s (fx+ i 2) n 0 had-q))
+             (t (scan-shell-word-end s (fx+ i 1) n 0 had-q))))
+          ((fx= q 39)
+           (scan-shell-word-end s (fx+ i 1) n (if (fx= b 39) 0 39) t))
+          (t
+           (cond
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (scan-shell-word-end s (fx+ i 2) n 34 t))
+             ((fx= b 34) (scan-shell-word-end s (fx+ i 1) n 0 t))
+             (t (scan-shell-word-end s (fx+ i 1) n 34 t))))))))
+
+  ;; Tokenize a single shell command into `(list (pair word quoted-p))`.
+  (def- tokenize-shell-cmd ((s str) (i i64) (n i64) (acc (list (pair str bool)))) -> (list (pair str bool))
+    (cond
+      ((fx>= i n) (reverse acc))
+      ((hws-p (at s i)) (tokenize-shell-cmd s (fx+ i 1) n acc))
+      (t
+       (let ((e (scan-shell-word-end s i n 0 nil)))
+         (tokenize-shell-cmd s (car e) n (cons (cons (sub s i (car e)) (cdr e)) acc))))))
+
+  ;; Check `[A-Za-z0-9_]` across `w[i..eq)`.
+  (def- valid-assign-name-p ((w str) (i i64) (eq i64)) -> bool
+    (if (fx>= i eq)
+      t
+      (let ((b (at w i)))
+        (if (or (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 97) (fx<= b 122))
+                (and (fx>= b 48) (fx<= b 57))
+                (fx= b 95))
+          (valid-assign-name-p w (fx+ i 1) eq)
+          nil))))
+
+  ;; True when `w` is a shell `NAME=VAL` assignment prefix.
+  (def- shell-assign-p ((w str)) -> bool
+    (let ((eq (s/index-of w "=")))
+      (and (fx> eq 0)
+           (let ((b0 (at w 0)))
+             (or (and (fx>= b0 65) (fx<= b0 90))
+                 (and (fx>= b0 97) (fx<= b0 122))
+                 (fx= b0 95)))
+           (valid-assign-name-p w 1 eq))))
+
+  ;; True when `w` is a shell keyword/wrapper that precedes an executable command in command position.
+  (def- shell-cmd-prefix-p ((w str)) -> bool
+    (or (equal w "if") (equal w "then") (equal w "elif") (equal w "else") (equal w "do")
+        (equal w "!") (equal w "time") (equal w "exec") (equal w "env")))
+
+  ;; True when short-flag cluster `w` contains a disqualifying flag char (`n`, `q`, `t`, `i`, `C`, `f`).
+  (def- short-flag-disqual-loop ((w str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (at w i)))
+        (if (or (fx= b 110) (fx= b 113) (fx= b 116) (fx= b 105) (fx= b 67) (fx= b 102))
+          t
+          (short-flag-disqual-loop w (fx+ i 1) n)))))
+
+  ;; True when a `make` argument disqualifies the invocation from crediting root-Makefile execution
+  ;; (dry-run `-n`/`-q`/`-t`/`-i`/`--dry-run`/`--ignore-errors`/etc., `MAKEFLAGS=`, or alternate Makefile `-f`/`-C`).
+  (def- make-disqual-flag-p ((w str)) -> bool
+    (cond
+      ((or (equal w "--dry-run") (equal w "--just-print") (equal w "--recon")
+           (equal w "--question") (equal w "--touch") (equal w "--ignore-errors")
+           (equal w "--file") (equal w "--makefile") (equal w "--directory")
+           (s/starts-with w "--file=") (s/starts-with w "--makefile=") (s/starts-with w "--directory=")
+           (s/starts-with w "MAKEFLAGS=") (s/starts-with w "GNUMAKEFLAGS="))
+       t)
+      ((and (fx>= (len w) 2) (fx= (at w 0) 45) (not (fx= (at w 1) 45)))
+       (short-flag-disqual-loop w 1 (len w)))
+      (t nil)))
+
+  ;; True when `w` is a benign `make` flag that consumes the following word as its argument.
+  (def- make-flag-takes-arg-p ((w str)) -> bool
+    (or (equal w "-I") (equal w "-j") (equal w "-l") (equal w "-o") (equal w "-W") (equal w "--jobs")))
+
+  ;; True when `w` is a shell redirection token.
+  (def- shell-redir-p ((w str)) -> bool
+    (or (s/starts-with w ">") (s/starts-with w "<") (s/starts-with w "1>") (s/starts-with w "2>") (s/starts-with w "&>")))
+
+  ;; Collect every `test-*` target argument passed to `make` into `found`, returning `(nil . nil)` if any
+  ;; disqualifying flag appears anywhere in the `make` invocation.
+  (def- collect-make-args-checked ((args (list (pair str bool))) (skip-next bool)
+                                   (found (list str))) -> (pair bool (list str))
+    (if (null args)
+      (cons t found)
+      (let* ((tok (car args))
+             (w (car tok))
+             (qp (cdr tok)))
+        (cond
+          (skip-next (collect-make-args-checked (cdr args) nil found))
+          ((shell-redir-p w)
+           (let ((need-path (or (equal w ">") (equal w ">>") (equal w "<") (equal w "1>") (equal w "2>") (equal w "2>>"))))
+             (collect-make-args-checked (cdr args) need-path found)))
+          ((and (not qp) (make-disqual-flag-p w)) (cons nil nil))
+          ((and (not qp) (make-flag-takes-arg-p w)) (collect-make-args-checked (cdr args) t found))
+          ((and (not qp) (s/starts-with w "-")) (collect-make-args-checked (cdr args) nil found))
+          ((shell-assign-p w) (collect-make-args-checked (cdr args) nil found))
+          ((and (not qp) (valid-test-target-p w)) (collect-make-args-checked (cdr args) nil (cons w found)))
+          (t (collect-make-args-checked (cdr args) nil found))))))
+
+  ;; Skip `timeout` options and duration token.
+  (def- skip-timeout-args ((toks (list (pair str bool)))) -> (list (pair str bool))
+    (if (null toks)
+      nil
+      (let ((w (car (car toks))))
+        (cond
+          ((or (equal w "-k") (equal w "-s") (equal w "--signal") (equal w "--kill-after"))
+           (if (pairp (cdr toks)) (skip-timeout-args (cddr toks)) nil))
+          ((s/starts-with w "-") (skip-timeout-args (cdr toks)))
+          (t (cdr toks))))))
+
+  ;; Scan one simple shell command for an executable root `make ... test-*` invocation (rejecting `MAKEFLAGS=` prefixes).
+  (def- scan-shell-simple-cmd ((toks (list (pair str bool))) (m (map str bool))) -> (map str bool)
+    (if (null toks)
+      m
+      (let* ((tok (car toks))
+             (w (car tok))
+             (qp (cdr tok)))
+        (cond
+          ((and (not qp) (shell-cmd-prefix-p w)) (scan-shell-simple-cmd (cdr toks) m))
+          ((or (s/starts-with w "MAKEFLAGS=") (s/starts-with w "GNUMAKEFLAGS=")) m)
+          ((shell-assign-p w) (scan-shell-simple-cmd (cdr toks) m))
+          ((and (not qp) (or (equal w "timeout") (equal w "gtimeout")))
+           (scan-shell-simple-cmd (skip-timeout-args (cdr toks)) m))
+          ((and (not qp) (or (equal w "make") (equal w "$(MAKE)") (equal w "${MAKE}")))
+           (let ((res (collect-make-args-checked (cdr toks) nil nil)))
+             (if (car res) (add-strs-to-map (cdr res) m) m)))
+          (t m)))))
+
+  ;; True when `toks` is a masking no-op command (`true` or `:`), used to reject `make test-foo || true`.
+  (def- shell-noop-cmd-p ((toks (list (pair str bool)))) -> bool
+    (and (pairp toks) (not (cdr (car toks)))
+         (or (equal (car (car toks)) "true") (equal (car (car toks)) ":"))))
+
+  ;; True when `toks` is a static-false guard (`false` or `if false`).
+  (def- shell-false-guard-p ((toks (list (pair str bool)))) -> bool
+    (and (pairp toks) (not (cdr (car toks)))
+         (or (equal (car (car toks)) "false")
+             (and (equal (car (car toks)) "if") (pairp (cdr toks))
+                  (not (cdr (cadr toks))) (equal (car (cadr toks)) "false")))))
+
+  ;; Scan all `(cmd . sep)` segments on one shell line, rejecting `false && make ...`, `if false; then make ...`,
+  ;; and `make ... || true` / `make ... || :`. Returns `#(updated-map entered-false-if-bool)`.
+  (def- scan-shell-segs ((segs (list (pair str str))) (skip-next-and bool) (false-if bool)
+                         (m (map str bool))) -> (vec any)
+    (if (null segs)
+      (vec m false-if)
+      (let* ((seg (car (car segs)))
+             (sep (cdr (car segs)))
+             (toks (tokenize-shell-cmd seg 0 (len seg) nil))
+             (next-toks (if (pairp (cdr segs))
+                          (let ((ns (car (cadr segs)))) (tokenize-shell-cmd ns 0 (len ns) nil))
+                          nil))
+             (masked-or (and (equal sep "||") (shell-noop-cmd-p next-toks)))
+             (is-fg (shell-false-guard-p toks))
+             (is-fi (and (pairp toks) (equal (car (car toks)) "fi")))
+             (fi1 (cond (is-fg t) (is-fi nil) (t false-if)))
+             (m1 (if (or skip-next-and fi1 masked-or) m (scan-shell-simple-cmd toks m)))
+             (skip1 (and is-fg (equal sep "&&"))))
+        (scan-shell-segs (cdr segs) skip1 fi1 m1))))
+
+  ;; True when a trimmed shell line opens a shell function definition (`foo() {` or `function foo {`).
+  (def- shell-fn-def-open-p ((tr str)) -> bool
+    (or (s/starts-with tr "function ")
+        (and (s/contains tr "()") (s/ends-with tr "{"))))
+
+  ;; True when a trimmed shell line is a straight-line top-level `exit 0` (unreachable tail guard).
+  (def- shell-top-exit0-p ((tr str)) -> bool
+    (or (equal tr "exit 0") (equal tr "exit")))
+
+  ;; True when `ct` opens a `case "${{ matrix.shard }}" in` (or `case ${{ matrix.shard }} in`) dispatch block.
+  (def- shard-case-open-p ((ct str)) -> bool
+    (and (s/starts-with ct "case ")
+         (s/contains ct "matrix.shard")
+         (s/ends-with ct " in")))
+
+  ;; True when any `|`-separated arm label in `alts` is present in `shard-set` (catch-all `*` never matches).
+  (def- any-arm-in-shards-p ((alts (list str)) (shard-set (map str bool))) -> bool
+    (if (null alts)
+      nil
+      (let ((lbl (s/trim (unquote-yaml-scalar (car alts)))))
+        (if (and (fx> (len lbl) 0) (not (equal lbl "*")) (has shard-set lbl))
+          t
+          (any-arm-in-shards-p (cdr alts) shard-set)))))
+
+  ;; True when `ct` is a standalone shell `case` arm label line ending in `)` (not `;;`, not containing `(`).
+  (def- case-arm-label-line-p ((ct str)) -> bool
+    (and (fx>= (len ct) 2)
+         (s/ends-with ct ")")
+         (not (s/contains ct "("))
+         (not (s/contains ct " "))
+         (not (s/contains ct "\t"))))
+
+  ;; Track `{` / `}` brace delta outside quotes on `s` (for skipping uncalled shell function bodies).
+  (def- brace-delta-loop ((s str) (i i64) (n i64) (q i64) (d i64)) -> i64
+    (if (fx>= i n)
+      d
+      (let ((b (at s i)))
+        (cond
+          ((fx= q 0)
+           (cond
+             ((fx= b 35) d)
+             ((or (fx= b 34) (fx= b 39)) (brace-delta-loop s (fx+ i 1) n b d))
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (brace-delta-loop s (fx+ i 2) n 0 d))
+             ((fx= b 123) (brace-delta-loop s (fx+ i 1) n 0 (fx+ d 1)))
+             ((fx= b 125) (brace-delta-loop s (fx+ i 1) n 0 (fx- d 1)))
+             (t (brace-delta-loop s (fx+ i 1) n 0 d))))
+          ((fx= q 39) (brace-delta-loop s (fx+ i 1) n (if (fx= b 39) 0 39) d))
+          (t
+           (cond
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (brace-delta-loop s (fx+ i 2) n 34 d))
+             ((fx= b 34) (brace-delta-loop s (fx+ i 1) n 0 d))
+             (t (brace-delta-loop s (fx+ i 1) n 34 d))))))))
+
+  ;; Compute net block nesting delta (`if`/`case`/`for`/`while` = +1, `fi`/`esac`/`done` = -1) across segments on one line.
+  (def- shell-ctrl-delta ((segs (list (pair str str))) (d i64)) -> i64
+    (if (null segs)
+      d
+      (let* ((seg (car (car segs)))
+             (toks (tokenize-shell-cmd seg 0 (len seg) nil))
+             (w (if (and (pairp toks) (not (cdr (car toks)))) (car (car toks)) ""))
+             (d1 (cond
+                   ((or (equal w "if") (equal w "case") (equal w "for") (equal w "while")) (fx+ d 1))
+                   ((or (equal w "fi") (equal w "esac") (equal w "done")) (fx- d 1))
+                   (t d))))
+        (shell-ctrl-delta (cdr segs) d1))))
+
+  ;; Scan lines of ONE `run:` step tracking `case "${{ matrix.shard }}"` arm reachability, heredocs,
+  ;; multi-line quotes, `if false; then ... fi`, uncalled function bodies, and top-level `exit 0` tails.
+  (def- scan-step-lines ((ls (list str)) (shard-set (map str bool)) (q i64) (hd-delim str) (hd-tabs bool)
+                         (in-fn bool) (fn-depth i64) (false-if bool) (ctrl-depth i64) (dead bool)
+                         (sc-depth i64) (arm-ok bool) (m (map str bool))) -> (map str bool)
+    (if (null ls)
+      m
+      (let* ((raw (car ls))
+             (tr (s/trim raw)))
+        (cond
+          ((fx> (len hd-delim) 0)
+           (let ((cand (if hd-tabs (strip-leading-tabs raw 0 (len raw)) raw)))
+             (if (equal cand hd-delim)
+               (scan-step-lines (cdr ls) shard-set 0 "" nil in-fn fn-depth false-if ctrl-depth dead sc-depth arm-ok m)
+               (scan-step-lines (cdr ls) shard-set 0 hd-delim hd-tabs in-fn fn-depth false-if ctrl-depth dead sc-depth arm-ok m))))
+          ((not (fx= q 0))
+           (let ((q1 (advance-quote-state raw 0 (len raw) q)))
+             (scan-step-lines (cdr ls) shard-set q1 "" nil in-fn fn-depth false-if ctrl-depth dead sc-depth arm-ok m)))
+          (in-fn
+           (let ((d1 (fx+ fn-depth (brace-delta-loop raw 0 (len raw) 0 0))))
+             (scan-step-lines (cdr ls) shard-set 0 "" nil (fx> d1 0) (if (fx> d1 0) d1 0) false-if ctrl-depth dead sc-depth arm-ok m)))
+          (dead
+           (scan-step-lines (cdr ls) shard-set 0 "" nil nil 0 false-if ctrl-depth t sc-depth arm-ok m))
+          ((or (fx= (len tr) 0) (fx= (at tr 0) 35))
+           (scan-step-lines (cdr ls) shard-set 0 "" nil nil 0 false-if ctrl-depth nil sc-depth arm-ok m))
+          ((shell-fn-def-open-p tr)
+           (let ((d1 (brace-delta-loop raw 0 (len raw) 0 0)))
+             (scan-step-lines (cdr ls) shard-set 0 "" nil (fx> d1 0) (if (fx> d1 0) d1 0) false-if ctrl-depth nil sc-depth arm-ok m)))
+          (t
+           (let* ((clean (strip-unquoted-comment raw))
+                  (ct (s/trim clean))
+                  (q1 (advance-quote-state raw 0 (len raw) 0))
+                  (hd (if (fx= q1 0) (find-heredoc-loop clean 0 (len clean) 0) (vec "" nil)))
+                  (segs (if (fx= q1 0) (split-shell-cmds-loop clean 0 (len clean) 0 0 nil) nil))
+                  (cd0 (fx+ ctrl-depth (shell-ctrl-delta segs 0)))
+                  (cd1 (if (fx> cd0 0) cd0 0))
+                  (is-dead (and (fx= ctrl-depth 0) (shell-top-exit0-p ct)))
+                  (open-sc (and (fx= sc-depth 0) (shard-case-open-p ct)))
+                  (close-sc (and (fx> sc-depth 0) (equal ct "esac") (fx< cd1 sc-depth)))
+                  (sc1 (cond (open-sc cd1) (close-sc 0) (t sc-depth)))
+                  (in-sc-top (and (fx> sc1 0) (fx= ctrl-depth sc1)))
+                  (is-arm (and in-sc-top (case-arm-label-line-p ct)))
+                  (arm1 (cond
+                          (open-sc nil)
+                          (close-sc t)
+                          (is-arm (any-arm-in-shards-p (s/split-char (sub ct 0 (fx- (len ct) 1)) 124) shard-set))
+                          ((and in-sc-top (equal ct ";;")) nil)
+                          (t arm-ok)))
+                  (sr (if (and (fx= q1 0) (not is-dead) (or (fx= sc1 0) arm1) (not is-arm))
+                        (scan-shell-segs segs nil false-if m)
+                        (vec m false-if))))
+             (scan-step-lines (cdr ls) shard-set q1 (at hd 0) (at hd 1) nil 0 (at sr 1) cd1 is-dead sc1 arm1 (at sr 0))))))))
+
+  ;; Single-pass O(len(line)) scanner extracting every `needs.<job>.result` job ID from one comment-stripped line into `m`.
+  (def- scan-needs-result-line ((s str) (pos i64) (n i64) (m (map str bool))) -> (map str bool)
+    (let ((idx (string-find s "needs." pos)))
+      (if (fx< idx 0)
+        m
+        (let* ((jstart (fx+ idx 6))
+               (jend (skip-domain-chars s jstart n)))
+          (if (and (fx> jend jstart)
+                   (fx<= (fx+ jend 7) n)
+                   (equal (sub s jend (fx+ jend 7)) ".result"))
+            (scan-needs-result-line s (fx+ jend 7) n (put m (sub s jstart jend) t))
+            (scan-needs-result-line s (fx+ idx 6) n m))))))
+
+  ;; Extract executable `needs.<job>.result` references from `ci-summary` lines in O(S), ignoring `#` comments & heredoc bodies.
+  (def- scan-summary-lines ((ls (list str)) (hd-delim str) (hd-tabs bool) (m (map str bool))) -> (map str bool)
+    (if (null ls)
+      m
+      (let* ((raw (car ls))
+             (tr (s/trim raw)))
+        (cond
+          ((fx> (len hd-delim) 0)
+           (let ((cand (if hd-tabs (strip-leading-tabs raw 0 (len raw)) raw)))
+             (if (equal cand hd-delim)
+               (scan-summary-lines (cdr ls) "" nil m)
+               (scan-summary-lines (cdr ls) hd-delim hd-tabs m))))
+          ((or (fx= (len tr) 0) (fx= (at tr 0) 35))
+           (scan-summary-lines (cdr ls) "" nil m))
+          (t
+           (let* ((clean (strip-unquoted-comment raw))
+                  (hd (find-heredoc-loop clean 0 (len clean) 0))
+                  (m1 (scan-needs-result-line clean 0 (len clean) m)))
+             (scan-summary-lines (cdr ls) (at hd 0) (at hd 1) m1)))))))
+
+  ;; Build O(1)-lookup map of all executable `needs.<job>.result` references across `ci-summary` `run:` blocks in O(S).
+  (def- collect-summary-result-map ((blocks (list (pair str (list str)))) (m (map str bool))) -> (map str bool)
+    (if (null blocks)
+      m
+      (let ((blk (car blocks)))
+        (if (equal (car blk) "ci-summary")
+          (let ((logical (join-mk-cont-loop (cdr blk) nil nil nil)))
+            (collect-summary-result-map (cdr blocks) (scan-summary-lines logical "" nil m)))
+          (collect-summary-result-map (cdr blocks) m)))))
+
+  ;; Scan all extracted `(job-id . run-lines)` blocks in O(N); FAILS CLOSED if `ci-summary` is missing or disabled
+  ;; (`jdis-m`), if a job is disabled (order-independent!), or if a job is omitted from `needs:` or executable `needs.<job>.result`.
+  (def- scan-job-blocks ((blocks (list (pair str (list str)))) (sum-active bool) (sum-needs (map str bool))
+                         (sum-res-m (map str bool)) (jdis-m (map str bool)) (jsh-m (map str (map str bool)))
+                         (m (map str bool))) -> (map str bool)
+    (if (or (null blocks) (not sum-active))
+      m
+      (let* ((blk (car blocks))
+             (jid (car blk))
+             (raw-lines (cdr blk))
+             (eligible (and (not (equal jid "ci-summary"))
+                            (not (has jdis-m jid))
+                            (has sum-needs jid)
+                            (has sum-res-m jid))))
+        (if (not eligible)
+          (scan-job-blocks (cdr blocks) sum-active sum-needs sum-res-m jdis-m jsh-m m)
+          (let* ((logical (join-mk-cont-loop raw-lines nil nil nil))
+                 (sset (if (has jsh-m jid) (get jsh-m jid) (map))))
+            (scan-job-blocks (cdr blocks) sum-active sum-needs sum-res-m jdis-m jsh-m
+              (scan-step-lines logical sset 0 "" nil nil 0 nil 0 nil 0 t m)))))))
+
+  ;; Parse `.github/workflows/multi-target.yml` -> map of `test-*` targets directly invoked by active, `ci-summary`-required jobs.
+  (def parse-ci-invoked-targets ((yml-text str)) -> (map str bool)
+    (let* ((init-st (wf-st 0 -1 nil -1 "" -1 nil -1 -1 nil nil 0 -1 nil (map) (map) (map) nil))
+           (w (scan-workflow-yaml (s/split-lines yml-text) init-st))
+           (blocks (at w 0))
+           (has-sum (at w 1))
+           (sum-needs (at w 2))
+           (jdis-m (at w 3))
+           (jsh-m (at w 4))
+           (sum-active (and has-sum (not (has jdis-m "ci-summary"))))
+           (sum-res-m (if sum-active (collect-summary-result-map blocks (map)) (map))))
+      (scan-job-blocks blocks sum-active sum-needs sum-res-m jdis-m jsh-m (map))))
+
+  ;; ===========================================================================
+  ;; 3. Fail-Closed S-Expression Allowlist Parser (`tools/ci/ci_test_allowlist.sexp`)
+  ;; ===========================================================================
+
+  ;; Return true iff `xs` is a proper list of exact length `want`.
+  (def- proper-len-p ((xs any) (want i64)) -> bool
+    (cond
+      ((fx< want 0) nil)
+      ((null xs) (fx= want 0))
+      ((not (pairp xs)) nil)
+      (t (proper-len-p (cdr xs) (fx- want 1)))))
+
+  ;; Validate one allowlist tag value -> `#(ok-bool canonical-tag-str subset-target-str)`.
+  (def- validate-allow-tag ((tag any) (tname str)) -> (vec any)
+    (cond
+      ((and (symbolp tag) (or (equal (str tag) "requires-gpu")
+                              (equal (str tag) "requires-kvm")
+                              (equal (str tag) "requires-device")))
+       (vec t (str tag) ""))
+      ((or (symbolp tag) (stringp tag))
+       (let ((ts (if (stringp tag) tag (str tag))))
+         (if (s/starts-with ts "subset-covered-by:")
+           (let ((cov (sub ts 18 (len ts))))
+             (if (and (valid-test-target-p cov) (not (equal cov tname)))
+               (vec t ts cov)
+               (vec nil "" "")))
+           (vec nil "" ""))))
+      (t (vec nil "" ""))))
+
+  ;; Parse all `(target "<name>" <tag> "<reason>")` entries under `(targets ...)`.
+  (def- parse-allow-entries ((xs any) (seen (map str bool)) (ents (list any)) (errs (list str))) -> (vec any)
+    (cond
+      ((null xs) (vec (reverse ents) seen errs))
+      ((not (pairp xs))
+       (vec (reverse ents) seen (cons "ci_test_allowlist.sexp: malformed dotted list inside (targets ...)" errs)))
+      (t
+       (let ((e (car xs)))
+         (if (or (not (pairp e)) (not (symbolp (car e))) (not (equal (str (car e)) "target"))
+                 (not (proper-len-p e 4)))
+           (parse-allow-entries (cdr xs) seen ents
+             (cons (cat "ci_test_allowlist.sexp: expected (target \"test-...\" <tag> \"reason\"), got: " (str e)) errs))
+           (let* ((nm (nth 1 e))
+                  (tag (nth 2 e))
+                  (rsn (nth 3 e)))
+             (cond
+               ((or (not (stringp nm)) (not (valid-test-target-p nm)))
+                (parse-allow-entries (cdr xs) seen ents
+                  (cons (cat "ci_test_allowlist.sexp: invalid target name: " (str nm)) errs)))
+               ((has seen nm)
+                (parse-allow-entries (cdr xs) seen ents
+                  (cons (cat "ci_test_allowlist.sexp: duplicate target entry: " nm) errs)))
+               ((or (not (stringp rsn)) (fx< (len (s/trim rsn)) 10))
+                (parse-allow-entries (cdr xs) seen ents
+                  (cons (cat "ci_test_allowlist.sexp: rationale for " nm " must be a string >= 10 chars") errs)))
+               (t
+                (let ((tv (validate-allow-tag tag nm)))
+                  (if (not (at tv 0))
+                    (parse-allow-entries (cdr xs) seen ents
+                      (cons (cat "ci_test_allowlist.sexp: invalid tag for " nm " (allowed: requires-gpu, requires-kvm, requires-device, subset-covered-by:<target>): " (str tag)) errs))
+                    (parse-allow-entries (cdr xs) (put seen nm t)
+                      (cons (vec nm (at tv 1) (at tv 2) (s/trim rsn)) ents) errs)))))))))))
+
+  ;; Parse & strictly validate `tools/ci/ci_test_allowlist.sexp` -> `#(ok-bool entries allow-map errs)`.
+  (def parse-allowlist ((sexp-text str)) -> (vec any) !try
+    (let ((pr (xa-try (lambda () (parse-lisp sexp-text)))))
+      (if (not (at pr 0))
+        (vec nil nil (map) (list (cat "ci_test_allowlist.sexp: parse error: " (str (at pr 1)))))
+        (let ((forms (at pr 1)))
+          (if (not (proper-len-p forms 1))
+            (vec nil nil (map) (list "ci_test_allowlist.sexp: must contain exactly one top-level (ci-test-allowlist ...) form"))
+            (let ((root (car forms)))
+              (if (or (not (pairp root)) (not (symbolp (car root))) (not (equal (str (car root)) "ci-test-allowlist"))
+                      (not (proper-len-p root 3)))
+                (vec nil nil (map) (list "ci_test_allowlist.sexp: top-level must be (ci-test-allowlist (version 1) (targets ...))"))
+                (let ((vf (nth 1 root))
+                      (tf (nth 2 root)))
+                  (cond
+                    ((or (not (proper-len-p vf 2)) (not (symbolp (car vf))) (not (equal (str (car vf)) "version"))
+                         (not (integerp (nth 1 vf))) (not (fx= (nth 1 vf) 1)))
+                     (vec nil nil (map) (list "ci_test_allowlist.sexp: expected (version 1)")))
+                    ((or (not (pairp tf)) (not (symbolp (car tf))) (not (equal (str (car tf)) "targets")))
+                     (vec nil nil (map) (list "ci_test_allowlist.sexp: expected (targets ...)")))
+                    (t
+                     (let* ((er (parse-allow-entries (cdr tf) (map) nil nil))
+                            (ents (at er 0))
+                            (am (at er 1))
+                            (errs (at er 2)))
+                       (vec (null errs) ents am (reverse errs)))))))))))))
+
+  ;; ===========================================================================
+  ;; 4. `tests/<domain>/` Discovery & Single-Pass O(N) Exercised-Runner Tracing
+  ;; ===========================================================================
+
+  ;; Advance past valid path characters in `s[i..n)`.
+  (def- skip-path-chars ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (path-char-p (at s i)))) i (skip-path-chars s (fx+ i 1) n)))
+
+  ;; True when `text` at index `i` begins a standalone repo-relative path (either start/non-path-char before `i`,
+  ;; or an explicit `./` prefix preceded by start/non-path-char). Rejects `other/tests/...`.
+  (def- aln-ref-boundary-p ((text str) (i i64)) -> bool
+    (cond
+      ((fx= i 0) t)
+      ((not (path-char-p (at text (fx- i 1)))) t)
+      ((and (fx>= i 2) (fx= (at text (fx- i 2)) 46) (fx= (at text (fx- i 1)) 47))
+       (or (fx= i 2) (not (path-char-p (at text (fx- i 3))))))
+      (t nil)))
+
+  ;; Scan `text` in O(N) for repo-relative `.aln` paths beginning with `tests/` or `tools/` (including `./tests/`).
+  (def- scan-aln-refs-loop ((text str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (sort-uniq acc)
+      (let ((b (at text i)))
+        (if (and (fx= b 116)
+                 (aln-ref-boundary-p text i)
+                 (or (and (fx<= (fx+ i 6) n) (equal (sub text i (fx+ i 6)) "tests/"))
+                     (and (fx<= (fx+ i 6) n) (equal (sub text i (fx+ i 6)) "tools/"))))
+          (let* ((j (skip-path-chars text i n))
+                 (p (sub text i j)))
+            (if (and (s/ends-with p ".aln") (not (s/contains p "..")))
+              (scan-aln-refs-loop text j n (cons p acc))
+              (scan-aln-refs-loop text (fx+ i 1) n acc)))
+          (scan-aln-refs-loop text (fx+ i 1) n acc)))))
+
+  ;; Extract sorted unique `(tests|tools)/*.aln` paths referenced inside `text`.
+  (def extract-aln-script-refs ((text str)) -> (list str)
+    (scan-aln-refs-loop text 0 (len text) nil))
+
+  ;; Extract sorted unique immediate `tests/<domain>/` directory names from repo file list `test-files` (only dirs with >=1 `.aln`).
+  (def- extract-domains-loop ((files (list str)) (acc (list str))) -> (list str)
+    (if (null files)
+      (sort-uniq acc)
+      (let ((p (car files)))
+        (if (and (s/starts-with p "tests/") (s/ends-with p ".aln"))
+          (let* ((rest (sub p 6 (len p)))
+                 (sl (s/index-of rest "/")))
+            (extract-domains-loop (cdr files)
+              (if (fx> sl 0) (cons (sub rest 0 sl) acc) acc)))
+          (extract-domains-loop (cdr files) acc)))))
+
+  ;; Return sorted unique `<domain>` names for every `tests/<domain>/` directory containing `*.aln` files.
+  (def extract-test-domains ((test-files (list str))) -> (list str)
+    (extract-domains-loop test-files nil))
+
+  ;; Strip `;...` Lisp comments (outside double-quoted strings) from `.aln` source so comments never fake coverage.
+  (def- strip-lisp-comment-pos ((ln str) (i i64) (n i64) (in-str bool)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (at ln i)))
+        (cond
+          (in-str
+           (cond
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (strip-lisp-comment-pos ln (fx+ i 2) n t))
+             ((fx= b 34) (strip-lisp-comment-pos ln (fx+ i 1) n nil))
+             (t (strip-lisp-comment-pos ln (fx+ i 1) n t))))
+          ((fx= b 59) i)
+          ((fx= b 34) (strip-lisp-comment-pos ln (fx+ i 1) n t))
+          (t (strip-lisp-comment-pos ln (fx+ i 1) n nil))))))
+
+  ;; Return `.aln` text with all `;` line comments removed in O(N).
+  (def- strip-aln-comments-loop ((ls (list str)) (sb !strbuf)) -> str
+    (if (null ls)
+      (strbuf-to-str sb)
+      (let* ((ln (strip-cr (car ls)))
+             (p (strip-lisp-comment-pos ln 0 (len ln) nil)))
+        (strip-aln-comments-loop (cdr ls)
+          (strbuf-push-byte! (strbuf-push-str! sb (if (fx< p (len ln)) (sub ln 0 p) ln)) 10)))))
+
+  ;; Return `text` with `;` Lisp comments stripped.
+  (def- strip-aln-comments ((text str)) -> str
+    (strip-aln-comments-loop (s/split-lines text) (strbuf-new (len text))))
+
+  ;; Advance past valid domain-name characters (`[a-zA-Z0-9_-]`) in `hay[i..n)`.
+  (def- skip-domain-chars ((hay str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (target-char-p (at hay i)))) i (skip-domain-chars hay (fx+ i 1) n)))
+
+  ;; Single-pass O(len(hay)) scanner collecting every referenced `tests/<domain>` followed by `/` or `"`
+  ;; at a valid repo-relative boundary (`tests/<dom>/`, `./tests/<dom>/`, `"tests/<dom>"`) into a membership map.
+  (def- extract-ref-domains-loop ((hay str) (pos i64) (n i64) (m (map str bool))) -> (map str bool)
+    (let ((idx (string-find hay "tests/" pos)))
+      (cond
+        ((fx< idx 0) m)
+        ((aln-ref-boundary-p hay idx)
+         (let* ((dstart (fx+ idx 6))
+                (dend (skip-domain-chars hay dstart n)))
+           (if (and (fx> dend dstart)
+                    (fx< dend n)
+                    (let ((b (at hay dend))) (or (fx= b 47) (fx= b 34))))
+             (extract-ref-domains-loop hay dend n (put m (sub hay dstart dend) t))
+             (extract-ref-domains-loop hay (fx+ idx 6) n m))))
+        (t (extract-ref-domains-loop hay (fx+ idx 6) n m)))))
+
+  ;; Concatenate comment-stripped text of all referenced runner scripts present in `runner-texts` in O(N).
+  (def- join-runner-texts ((refs (list str)) (rtexts (map str str)) (sb !strbuf)) -> str
+    (if (null refs)
+      (strbuf-to-str sb)
+      (let ((r (car refs)))
+        (if (has rtexts r)
+          (join-runner-texts (cdr refs) rtexts
+            (strbuf-push-byte! (strbuf-push-str! sb (strip-aln-comments (get rtexts r))) 10))
+          (join-runner-texts (cdr refs) rtexts sb)))))
+
+  ;; ===========================================================================
+  ;; 5. Core Pure Fail-Closed Evaluator (O(N))
+  ;; ===========================================================================
+
+  ;; Check every Makefile `test-*` target is either CI-invoked or allowlisted.
+  (def- check-targets-covered ((tgts (list str)) (ci-m (map str bool)) (al-m (map str bool))
+                               (errs (list str))) -> (list str)
+    (if (null tgts)
+      errs
+      (let ((t0 (car tgts)))
+        (if (or (has ci-m t0) (has al-m t0))
+          (check-targets-covered (cdr tgts) ci-m al-m errs)
+          (check-targets-covered (cdr tgts) ci-m al-m
+            (cons (cat "uncovered Makefile target '" t0
+                       "': invoke via `make " t0 "` in .github/workflows/multi-target.yml "
+                       "or add an audited hardware/subset entry to tools/ci/ci_test_allowlist.sexp")
+                  errs))))))
+
+  ;; Validate every allowlist entry against actual Makefile targets and CI-invoked targets.
+  (def- check-allowlist-entries ((ents (list any)) (mk-m (map str bool)) (ci-m (map str bool))
+                                 (errs (list str))) -> (list str)
+    (if (null ents)
+      errs
+      (let* ((e (car ents))
+             (nm (at e 0))
+             (tag (at e 1))
+             (cov (at e 2))
+             (e1 (if (has mk-m nm) errs
+                   (cons (cat "stale allowlist entry '" nm "': target does not exist in Makefile") errs)))
+             (e2 (if (not (has ci-m nm)) e1
+                   (cons (cat "redundant allowlist entry '" nm "': target is already directly invoked in multi-target.yml") e1)))
+             (e3
+               (cond
+                 ((fx= (len cov) 0) e2)
+                 ((not (has mk-m cov))
+                  (cons (cat "invalid " tag " for '" nm "': covering target '" cov "' does not exist in Makefile") e2))
+                 ((not (has ci-m cov))
+                  (cons (cat "invalid " tag " for '" nm "': covering target '" cov
+                             "' is NOT directly invoked in .github/workflows/multi-target.yml (chains/unwired subsets forbidden)") e2))
+                 (t e2))))
+        (check-allowlist-entries (cdr ents) mk-m ci-m e3))))
+
+  ;; Verify every `tests/<domain>/` directory with `.aln` files is in the single-pass `ref-doms` map (O(domains)).
+  (def- check-domains-covered ((doms (list str)) (ref-doms (map str bool)) (errs (list str))) -> (list str)
+    (if (null doms)
+      errs
+      (let ((d (car doms)))
+        (if (has ref-doms d)
+          (check-domains-covered (cdr doms) ref-doms errs)
+          (check-domains-covered (cdr doms) ref-doms
+            (cons (cat "uncovered test domain 'tests/" d
+                       "/': no Makefile test-* target (or its invoked runner script) exercises tests/" d "/")
+                  errs))))))
+
+  ;; Count how many strings in `xs` are present in `m`.
+  (def- count-in-map ((xs (list str)) (m (map str bool)) (acc i64)) -> i64
+    (if (null xs) acc (count-in-map (cdr xs) m (if (has m (car xs)) (fx+ acc 1) acc))))
+
+  ;; Pure fail-closed O(N) CI coverage audit -> `#(ok-bool summary-str errs-list)`.
+  (def check-ci-coverage ((mk-text str) (yml-text str) (mirror-yml-text str) (allow-text str)
+                          (test-files (list str)) (runner-texts (map str str))) -> (vec any) !try
+    (let* ((e0 (cond
+                 ((fx= (len yml-text) 0) (list ".github/workflows/multi-target.yml is empty or missing"))
+                 ((not (equal yml-text mirror-yml-text))
+                  (list "workflow mirror drift: .github/workflows/multi-target.yml and tools/ci/multi-target.yml are NOT byte-identical"))
+                 (t nil)))
+           (mk-r (parse-makefile-test-targets mk-text))
+           (tgts (at mk-r 0))
+           (mk-m (at mk-r 1))
+           (rm (at mk-r 2))
+           (irv-mods (at mk-r 3))
+           (e1 (if (null tgts) (cons "Makefile contains zero test-* targets (fail-closed)" e0) e0))
+           (ci-m (parse-ci-invoked-targets yml-text))
+           (al-r (parse-allowlist allow-text))
+           (al-ents (at al-r 1))
+           (al-m (at al-r 2))
+           (e2 (append (reverse (at al-r 3)) e1))
+           (e3 (check-targets-covered tgts ci-m al-m e2))
+           (e4 (check-allowlist-entries al-ents mk-m ci-m e3))
+           (all-rec (join-makefile-recipes tgts rm))
+           (refs0 (extract-aln-script-refs all-rec))
+           (refs1 (if (s/contains all-rec "build/alien-test") (sort-uniq (cons "tools/xa_run_tests.aln" refs0)) refs0))
+           (runner-blob (join-runner-texts refs1 runner-texts (strbuf-new 8192)))
+           (irv-blob (if (s/contains all-rec "build/alien-ir-verify") irv-mods ""))
+           (hay (cat all-rec "\n" irv-blob "\n" runner-blob))
+           (ref-doms (extract-ref-domains-loop hay 0 (len hay) (map)))
+           (doms (extract-test-domains test-files))
+           (e5 (if (null doms) (cons "tests/ contains zero domain directories with .aln files (fail-closed)" e4)
+                 (check-domains-covered doms ref-doms e4)))
+           (errs (reverse e5))
+           (n-ci (count-in-map tgts ci-m 0))
+           (n-al (len al-ents))
+           (summary (cat "targets=" (str (len tgts)) " (ci=" (str n-ci) ", allowlist=" (str n-al)
+                         "), domains=" (str (len doms)))))
+      (vec (null errs) summary errs)))
+
+  ;; ===========================================================================
+  ;; 6. Exhaustive Positive & Negative Mutant Self-Test Suite (37 checks)
+  ;; ===========================================================================
+
+  ;; Check one boolean self-test assertion and return updated fail count.
+  (def- st-assert ((ok bool) (msg str) (fails i64)) -> i64 !io
+    (if ok
+      fails
+      (progn (print-err (cat "[FAIL] ci_coverage self-test: " msg)) (fx+ fails 1))))
+
+  ;; Minimal `ci-summary` rollup block requiring job `jid` in both `needs:` and `needs.<jid>.result`.
+  (def- st-sum ((jid str)) -> str
+    (cat "  ci-summary:\n    needs: [" jid "]\n    steps:\n      - run: test \"${{ needs." jid ".result }}\" = success\n"))
+
+  ;; Run all 37 positive and negative mutant self-tests for `ci_coverage`. Returns 0 on pass, >0 fail count on failure.
+  (def run-self-test () -> i64 (!io !try)
+    (let* ((mk-ok (cat
+                    "test-var := not-a-target\n"
+                    "define MY_MACRO\n"
+                    "test-not-a-rule:\n"
+                    "\t@echo macro\n"
+                    "endef\n"
+                    "IR_VERIFY_MODULES := tests/ir_verify/a.aln\n"
+                    "test-dw: build/alien-ir-verify\n"
+                    "\t./tests/run_pkg_test.aln dw\n"
+                    "test-db:\n"
+                    "ifeq (1,1)\n"
+                    "\n"
+                    "\tbuild/alien-run --lib-dir lib ./tests/db/run_all.aln\n"
+                    "endif\n"
+                    "test-db-fast:\n"
+                    "\tbuild/alien-run --lib-dir lib tests/db/run_all.aln --fast\n"
+                    "test-gpu:\n"
+                    "\tbuild/alien-run --lib-dir lib tests/ml/gpu_test.aln\n"
+                    "test-kvm:\n"
+                    "\tbuild/alien-run --lib-dir lib tests/os/kvm_test.aln --require-kvm\n"
+                    "test-dev:\n"
+                    "\tbuild/alien-run --lib-dir lib tests/web/browser_test.aln --require-browser\n"))
+           (yml-ok (cat
+                     "jobs:\n"
+                     "  dom:\n"
+                     "    name: Run test-gpu test-kvm\n"
+                     "    env:\n"
+                     "      run: make test-gpu\n"
+                     "      DOC: |\n"
+                     "        run: make test-kvm\n"
+                     "    steps:\n"
+                     "      - name: Non-run script payload\n"
+                     "        with:\n"
+                     "          script: |2-\n"
+                     "            run: make test-dev\n"
+                     "            make test-gpu\n"
+                     "      -   run: |-\n"
+                     "            # make test-gpu\n"
+                     "            echo \"make test-kvm\"\n"
+                     "            echo make test-dev\n"
+                     "            if ! make DB_TEST_JOBS=4 -j 2 test-db test-dw; then exit 1; fi\n"
+                     (st-sum "dom")))
+           (al-ok (cat
+                    "(ci-test-allowlist\n"
+                    "  (version 1)\n"
+                    "  (targets\n"
+                    "    (target \"test-gpu\" requires-gpu \"Requires physical CUDA GPU hardware\")\n"
+                    "    (target \"test-kvm\" requires-kvm \"Requires /dev/kvm virtualization\")\n"
+                    "    (target \"test-dev\" requires-device \"Requires headless browser device binary\")\n"
+                    "    (target \"test-db-fast\" subset-covered-by:test-db \"Fast subset already covered by test-db\")))\n"))
+           (files-ok (list "tests/dw/a_test.aln" "tests/db/b_test.aln" "tests/ml/gpu_test.aln"
+                           "tests/os/kvm_test.aln" "tests/web/browser_test.aln" "tests/ir_verify/a.aln"))
+           (rtexts (put (map) "tests/run_pkg_test.aln" ";; comment tests/fake/\n(def x () \"tests/dw/a_test.aln\")\n"))
+           ;; 1..6 baseline, anti-comment/echo/name/env/with, mirror drift, unwired target
+           (r1 (check-ci-coverage mk-ok yml-ok yml-ok al-ok files-ok rtexts))
+           (f1 (st-assert (and (at r1 0) (null (at r1 2))) "1. valid baseline (conditionals, ./tests/db/, define macro, -   run) passes" 0))
+           (ci-m (parse-ci-invoked-targets yml-ok))
+           (f2 (st-assert (and (has ci-m "test-db") (has ci-m "test-dw")
+                               (not (has ci-m "test-gpu")) (not (has ci-m "test-kvm")) (not (has ci-m "test-dev")))
+                          "2. comments, job names, env:, with: script: |, and echo never credit CI coverage" f1))
+           (r3 (check-ci-coverage mk-ok yml-ok (cat yml-ok "\n") al-ok files-ok rtexts))
+           (f3 (st-assert (not (at r3 0)) "3. mirror workflow drift fails closed" f2))
+           (mk-new (cat mk-ok "test-unwired:\n\tbuild/alien-run tests/db/x.aln\n"))
+           (r4 (check-ci-coverage mk-new yml-ok yml-ok al-ok files-ok rtexts))
+           (f4 (st-assert (not (at r4 0)) "4. uncovered Makefile test-* target fails closed" f3))
+           (yml-cmt (cat "jobs:\n  dom:\n    steps:\n      - run: |\n          # make test-unwired\n" (st-sum "dom")))
+           (f5 (st-assert (not (has (parse-ci-invoked-targets yml-cmt) "test-unwired")) "5. commented # make fails closed" f4))
+           (yml-echo (cat "jobs:\n  dom:\n    steps:\n      - run: |\n          echo \"make test-unwired\"\n" (st-sum "dom")))
+           (f6 (st-assert (not (has (parse-ci-invoked-targets yml-echo) "test-unwired")) "6. echo make fails closed" f5))
+           (f18 (run-self-test-allow-dom mk-ok yml-ok al-ok files-ok rtexts f6))
+           (f28 (run-self-test-shell-bypasses f18))
+           (f37 (run-self-test-rollup-matrix mk-ok f28)))
+      (if (fx= f37 0)
+        (print "[PASS] ci_coverage self-test: 37/37 positive & negative mutant checks passed")
+        (print-err (cat "[FAIL] ci_coverage self-test: " (str f37) " failure(s)")))
+      f37))
+
+  ;; Allowlist and domain-coverage mutant self-tests 7..18.
+  (def- run-self-test-allow-dom ((mk-ok str) (yml-ok str) (al-ok str) (files-ok (list str))
+                                 (rtexts (map str str)) (f6 i64)) -> i64 (!io !try)
+    (let* ((al-badtag (cat "(ci-test-allowlist (version 1) (targets "
+                           "(target \"test-gpu\" requires-magic \"Bad tag must fail closed\") "
+                           "(target \"test-kvm\" requires-kvm \"Requires /dev/kvm virtualization\") "
+                           "(target \"test-dev\" requires-device \"Requires headless browser device binary\") "
+                           "(target \"test-db-fast\" subset-covered-by:test-db \"Fast subset covered\")))"))
+           (f7 (st-assert (not (at (check-ci-coverage mk-ok yml-ok yml-ok al-badtag files-ok rtexts) 0))
+                          "7. unknown allowlist tag fails closed" f6))
+           (al-chain (cat "(ci-test-allowlist (version 1) (targets "
+                          "(target \"test-gpu\" requires-gpu \"Requires physical CUDA GPU hardware\") "
+                          "(target \"test-kvm\" requires-kvm \"Requires /dev/kvm virtualization\") "
+                          "(target \"test-dev\" requires-device \"Requires headless browser device binary\") "
+                          "(target \"test-db-fast\" subset-covered-by:test-gpu \"Invalid chain to non-CI target\")))"))
+           (f8 (st-assert (not (at (check-ci-coverage mk-ok yml-ok yml-ok al-chain files-ok rtexts) 0))
+                          "8. subset-covered-by non-CI target fails closed" f7))
+           (al-miss (cat "(ci-test-allowlist (version 1) (targets "
+                         "(target \"test-gpu\" requires-gpu \"Requires physical CUDA GPU hardware\") "
+                         "(target \"test-kvm\" requires-kvm \"Requires /dev/kvm virtualization\") "
+                         "(target \"test-dev\" requires-device \"Requires headless browser device binary\") "
+                         "(target \"test-db-fast\" subset-covered-by:test-ghost \"Nonexistent target\")))"))
+           (f9 (st-assert (not (at (check-ci-coverage mk-ok yml-ok yml-ok al-miss files-ok rtexts) 0))
+                          "9. subset-covered-by nonexistent target fails closed" f8))
+           (al-stale (cat "(ci-test-allowlist (version 1) (targets "
+                          "(target \"test-gpu\" requires-gpu \"Requires physical CUDA GPU hardware\") "
+                          "(target \"test-kvm\" requires-kvm \"Requires /dev/kvm virtualization\") "
+                          "(target \"test-dev\" requires-device \"Requires headless browser device binary\") "
+                          "(target \"test-db-fast\" subset-covered-by:test-db \"Fast subset already covered\") "
+                          "(target \"test-deleted\" requires-gpu \"Stale target no longer in Makefile\")))"))
+           (f10 (st-assert (not (at (check-ci-coverage mk-ok yml-ok yml-ok al-stale files-ok rtexts) 0))
+                           "10. stale allowlist entry fails closed" f9))
+           (al-red (cat "(ci-test-allowlist (version 1) (targets "
+                        "(target \"test-gpu\" requires-gpu \"Requires physical CUDA GPU hardware\") "
+                        "(target \"test-kvm\" requires-kvm \"Requires /dev/kvm virtualization\") "
+                        "(target \"test-dev\" requires-device \"Requires headless browser device binary\") "
+                        "(target \"test-db-fast\" subset-covered-by:test-db \"Fast subset already covered\") "
+                        "(target \"test-db\" requires-gpu \"Redundant entry already in CI\")))"))
+           (f11 (st-assert (not (at (check-ci-coverage mk-ok yml-ok yml-ok al-red files-ok rtexts) 0))
+                           "11. redundant allowlist entry fails closed" f10))
+           (al-dup (cat "(ci-test-allowlist (version 1) (targets "
+                        "(target \"test-gpu\" requires-gpu \"Requires physical CUDA GPU hardware\") "
+                        "(target \"test-gpu\" requires-gpu \"Duplicate entry must fail closed\") "
+                        "(target \"test-kvm\" requires-kvm \"Requires /dev/kvm virtualization\") "
+                        "(target \"test-dev\" requires-device \"Requires headless browser device binary\") "
+                        "(target \"test-db-fast\" subset-covered-by:test-db \"Fast subset already covered\")))"))
+           (f12 (st-assert (not (at (check-ci-coverage mk-ok yml-ok yml-ok al-dup files-ok rtexts) 0))
+                           "12. duplicate allowlist entry fails closed" f11))
+           (f13 (st-assert (not (at (check-ci-coverage mk-ok yml-ok yml-ok al-ok (cons "tests/orphan/x_test.aln" files-ok) rtexts) 0))
+                           "13. uncovered tests/<domain>/ directory fails closed" f12))
+           (f14 (st-assert (not (at (check-ci-coverage mk-ok yml-ok yml-ok al-ok (cons "tests/fake/x_test.aln" files-ok) rtexts) 0))
+                           "14. comment-only domain ref in runner script fails closed" f13))
+           (mk-pfx "test-dbm:\n\tbuild/alien-run tests/db_mobile/run.aln\n")
+           (yml-pfx (cat "jobs:\n  j:\n    steps:\n      - run: \"make test-dbm\"\n" (st-sum "j")))
+           (al-empty "(ci-test-allowlist (version 1) (targets))\n")
+           (f15 (st-assert (not (at (check-ci-coverage mk-pfx yml-pfx yml-pfx al-empty (list "tests/db/a.aln" "tests/db_mobile/b.aln") (map)) 0))
+                           "15. tests/db_mobile/ prefix does not satisfy tests/db/" f14))
+           (f16 (st-assert (has (parse-ci-invoked-targets yml-pfx) "test-dbm")
+                           "16. quoted inline run: \"make test-dbm\" accepted" f15))
+           (f17 (st-assert (not (at (check-ci-coverage mk-ok yml-ok yml-ok "(ci-test-allowlist (version 1) (targets" files-ok rtexts) 0))
+                           "17. malformed allowlist sexp fails closed" f16))
+           (refs18 (extract-aln-script-refs "./tests/run_a.aln foo/tests/run_b.aln \"./tools/run_c.aln\"")))
+      (st-assert (equal refs18 (list "tests/run_a.aln" "tools/run_c.aln"))
+                 "18. ./tests/ and ./tools/ script refs extracted while foo/tests/ ignored" f17)))
+
+  ;; Shell parser bypass self-tests 19..28 (heredocs, multi-line quotes, dry-run/ignore-errors/alt-Makefile, masking, dead shell, step isolation).
+  (def- run-self-test-shell-bypasses ((f18 i64)) -> i64 !io
+    (let* ((yml-hd (cat "jobs:\n  j:\n    steps:\n      - run: |\n          cat <<'EOF' > /tmp/x\n          make test-hd1\n          EOF\n          cat <<-END\n          \tmake test-hd2\n          \tEND\n          make test-live\n" (st-sum "j")))
+           (m19 (parse-ci-invoked-targets yml-hd))
+           (f19 (st-assert (and (has m19 "test-live") (not (has m19 "test-hd1")) (not (has m19 "test-hd2")))
+                           "19. heredoc bodies (<<'EOF' and <<-END) rejected" f18))
+           (yml-mlq (cat "jobs:\n  j:\n    steps:\n      - run: |\n          MSG=\"hello\n          make test-mlq\n          world\"\n          make test-after\n" (st-sum "j")))
+           (m20 (parse-ci-invoked-targets yml-mlq))
+           (f20 (st-assert (and (has m20 "test-after") (not (has m20 "test-mlq")))
+                           "20. multi-line quoted string rejected" f19))
+           (yml-dry (cat "jobs:\n  j:\n    steps:\n      - run: |\n          make -n test-d1\n          make --dry-run test-d2\n          make -q test-d3\n          make -kn test-d4\n          make -i test-d5\n          MAKEFLAGS=n make test-d6\n" (st-sum "j")))
+           (m21 (parse-ci-invoked-targets yml-dry))
+           (f21 (st-assert (and (not (has m21 "test-d1")) (not (has m21 "test-d2")) (not (has m21 "test-d3"))
+                                (not (has m21 "test-d4")) (not (has m21 "test-d5")) (not (has m21 "test-d6")))
+                           "21. dry-run, -i, and MAKEFLAGS= make invocations rejected" f20))
+           (yml-alt (cat "jobs:\n  j:\n    steps:\n      - run: |\n          make -C sub test-a1\n          make -f other.mk test-a2\n          make --directory=sub test-a3\n          make --file=other.mk test-a4\n" (st-sum "j")))
+           (m22 (parse-ci-invoked-targets yml-alt))
+           (f22 (st-assert (and (not (has m22 "test-a1")) (not (has m22 "test-a2"))
+                                (not (has m22 "test-a3")) (not (has m22 "test-a4")))
+                           "22. alternate Makefile flags (-C/-f/--directory=/--file=) rejected" f21))
+           (yml-or (cat "jobs:\n  j:\n    steps:\n      - run: |\n          make test-m1 || true\n          make test-m2 || :\n" (st-sum "j")))
+           (m23 (parse-ci-invoked-targets yml-or))
+           (f23 (st-assert (and (not (has m23 "test-m1")) (not (has m23 "test-m2")))
+                           "23. masked make || true and make || : rejected" f22))
+           (yml-dead (cat "jobs:\n  j:\n    steps:\n      - run: |\n          false && make test-f1\n          if false; then make test-f2; fi\n          unused() {\n            make test-f3\n          }\n          exit 0\n          make test-f4\n" (st-sum "j")))
+           (m24 (parse-ci-invoked-targets yml-dead))
+           (f24 (st-assert (and (not (has m24 "test-f1")) (not (has m24 "test-f2"))
+                                (not (has m24 "test-f3")) (not (has m24 "test-f4")))
+                           "24. dead shell constructs (false &&, if false, uncalled fn, post-exit-0) rejected" f23))
+           (yml-sep (cat "jobs:\n  j:\n    steps:\n      - run: |\n          echo hi \\\n      - run: |\n          make test-sep\n" (st-sum "j")))
+           (f25 (st-assert (has (parse-ci-invoked-targets yml-sep) "test-sep")
+                           "25. trailing backslash on step 1 does not swallow step 2" f24))
+           (yml-sif (cat "jobs:\n  j:\n    steps:\n      - if: false\n        run: make test-a\n      - continue-on-error: true\n        run: make test-b\n      - run: make test-c\n        continue-on-error: true\n" (st-sum "j")))
+           (m26 (parse-ci-invoked-targets yml-sif))
+           (f26 (st-assert (and (not (has m26 "test-a")) (not (has m26 "test-b")) (not (has m26 "test-c")))
+                           "26. step-level if: false and continue-on-error: true (before/after run:) rejected" f25))
+           (yml-jif (cat "jobs:\n  d1:\n    if: false\n    steps:\n      - run: make test-a\n  d2:\n    steps:\n      - run: make test-b\n    if: ${{ false }}\n  d3:\n    steps:\n      - run: make test-c\n    continue-on-error: true\n  ci-summary:\n    needs: [d1, d2, d3]\n    steps:\n      - run: echo ${{ needs.d1.result }} ${{ needs.d2.result }} ${{ needs.d3.result }}\n"))
+           (m27 (parse-ci-invoked-targets yml-jif))
+           (f27 (st-assert (and (not (has m27 "test-a")) (not (has m27 "test-b")) (not (has m27 "test-c")))
+                           "27. job-level if: false and continue-on-error: true rejected before AND after steps:" f26))
+           (mkr28 (parse-makefile-test-targets "test-g1 test-g2&:\n\tbuild/alien-run tests/db/a.aln\n")))
+      (st-assert (and (has (at mkr28 1) "test-g1") (has (at mkr28 1) "test-g2"))
+                 "28. grouped Makefile targets (test-g1 test-g2&:) parsed cleanly" f27)))
+
+  ;; Rollup, matrix-shard, and Makefile-define self-tests 29..35.
+  (def- run-self-test-rollup-matrix ((mk-ok str) (f28 i64)) -> i64 !io
+    (let* ((mkr29 (parse-makefile-test-targets mk-ok))
+           (f29 (st-assert (not (has (at mkr29 1) "test-not-a-rule"))
+                           "29. Makefile define...endef macro body ignored" f28))
+           ;; 30. Missing/renamed `ci-summary` fails closed (0 targets credited!)
+           (yml-nosum "jobs:\n  j:\n    steps:\n      - run: make test-nosum\n  renamed-summary:\n    needs: [j]\n    steps:\n      - run: echo ${{ needs.j.result }}\n")
+           (f30 (st-assert (not (has (parse-ci-invoked-targets yml-nosum) "test-nosum"))
+                           "30. missing or renamed ci-summary fails closed" f29))
+           ;; 31. Job omitted from `ci-summary` `needs:` fails closed
+           (yml-unreq (cat "jobs:\n  orphan:\n    steps:\n      - run: make test-orphan\n  real:\n    steps:\n      - run: make test-real\n  ci-summary:\n    needs: [real]\n    steps:\n      - run: echo ${{ needs.real.result }} ${{ needs.orphan.result }}\n"))
+           (m31 (parse-ci-invoked-targets yml-unreq))
+           (f31 (st-assert (and (has m31 "test-real") (not (has m31 "test-orphan")))
+                           "31. job omitted from ci-summary needs: rejected" f30))
+           ;; 32. Job in `ci-summary` `needs:` but omitted from `needs.<job>.result` check fails closed
+           (yml-noloop "jobs:\n  real:\n    steps:\n      - run: make test-real\n  dropped:\n    steps:\n      - run: make test-dropped\n  ci-summary:\n    needs: [real, dropped]\n    steps:\n      - run: echo ${{ needs.real.result }}\n")
+           (m32 (parse-ci-invoked-targets yml-noloop))
+           (f32 (st-assert (and (has m32 "test-real") (not (has m32 "test-dropped")))
+                           "32. job omitted from ci-summary needs.<job>.result check rejected" f31))
+           ;; 33. `case "${{ matrix.shard }}"` credits ONLY arms present in `matrix.shard` (dropped shard fails closed!)
+           (yml-mat (cat "jobs:\n  dom:\n    strategy:\n      matrix:\n        shard: [0, 1]\n    steps:\n      - run: |\n          case \"${{ matrix.shard }}\" in\n            0)\n              make test-s0\n              ;;\n            1)\n              make test-s1\n              ;;\n            2)\n              make test-dropped-shard\n              ;;\n            *)\n              make test-wild\n              ;;\n          esac\n" (st-sum "dom")))
+           (m33 (parse-ci-invoked-targets yml-mat))
+           (f33 (st-assert (and (has m33 "test-s0") (has m33 "test-s1")
+                                (not (has m33 "test-dropped-shard")) (not (has m33 "test-wild")))
+                           "33. dropped matrix.shard arm and wildcard * arm fail closed" f32))
+           ;; 34. Multi-line YAML `shard:` list also credits matching arms and rejects missing arms
+           (yml-mlmat (cat "jobs:\n  dom:\n    strategy:\n      matrix:\n        shard:\n          - 0\n    steps:\n      - run: |\n          case \"${{ matrix.shard }}\" in\n            0)\n              make test-ml0\n              ;;\n            1)\n              make test-ml1\n              ;;\n          esac\n" (st-sum "dom")))
+           (m34 (parse-ci-invoked-targets yml-mlmat))
+           (f34 (st-assert (and (has m34 "test-ml0") (not (has m34 "test-ml1")))
+                           "34. multi-line YAML matrix.shard list enforces active arms" f33))
+           ;; 35. Single-pass O(N) `extract-ref-domains-loop` finds `tests/a/` & `./tests/b/` while ignoring `x/tests/c/` & `tests/db_mobile/` for `db`
+           (dm35 (extract-ref-domains-loop "tests/a/x.aln ./tests/b/y.aln x/tests/c/z.aln \"tests/db_mobile/k.aln\"" 0 73 (map)))
+           (f35 (st-assert (and (has dm35 "a") (has dm35 "b") (not (has dm35 "c"))
+                                (has dm35 "db_mobile") (not (has dm35 "db")))
+                           "35. single-pass O(N) domain extractor respects repo-relative boundaries & rejects prefix collisions" f34))
+           ;; 36. Disabled `ci-summary` (`if: false` / `continue-on-error: true`) fails closed
+           (yml-dsum "jobs:\n  j:\n    steps:\n      - run: make test-dsum\n  ci-summary:\n    if: false\n    needs: [j]\n    steps:\n      - run: test \"${{ needs.j.result }}\" = success\n")
+           (f36 (st-assert (not (has (parse-ci-invoked-targets yml-dsum) "test-dsum"))
+                           "36. disabled ci-summary (if: false) fails closed" f35))
+           ;; 37. Commented-out `# ${{ needs.j.result }}` or heredoc in `ci-summary` fails closed
+           (yml-csum "jobs:\n  j:\n    steps:\n      - run: make test-csum\n  ci-summary:\n    needs: [j]\n    steps:\n      - run: |\n          # ${{ needs.j.result }}\n          cat <<'EOF'\n          ${{ needs.j.result }}\n          EOF\n"))
+      (st-assert (not (has (parse-ci-invoked-targets yml-csum) "test-csum"))
+                 "37. commented or heredoc needs.<job>.result in ci-summary fails closed" f36))))

@@ -14,7 +14,7 @@
 
 (import sh :as sh)
 (import str :as s)
-(import devtools.ci_coverage :as cov)
+(import ci_coverage :as cov)
 
 ;; Print each diagnostic line with a bullet prefix.
 (def- print-diags ((errs (list str))) -> i64 !io
