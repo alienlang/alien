@@ -1,4 +1,4 @@
-#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/vault/run_os_vault_integrations_test.aln -- Track 4 Live Companion-Subsystem Integration Suite
 ;;; covering ALL FIVE PREREQ-* seams against real live AlienOS & AlienBrowser modules:
 ;;;   1. PREREQ-REG        (`lib/os/vault_whole_bridge.aln`: locked AOSW2 Roots 27..33 + 0-crypto policy audit)

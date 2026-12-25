@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/boot/run_os_vboot_test.aln -- AlienOS boot control (AOSC): codec, scan, selection, BCB-RESET, steps and crash cuts
 ;;;
 ;;; Verifies lib/os/boot_ctl.aln, lib/os/keystore_be.aln and lib/os/keystore_sim.aln (track bpk-3,

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/hal/run_alienhal_rot_test.aln -- HW-HAL Root-of-Trust & BOOT-STAGE1 verification suite (track ahal-8)
 ;;;
 ;;; Deterministic verification suite of docs/ALIEN-OS-HW-HAL-DESIGN.md Section 5.5, 7.1, 11 item 6,

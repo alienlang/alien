@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/boot/run_os_boot_m5_sm_test.aln -- Wave M8 Lean 4.36.0 Formal Proof Gate for Wave M5 State Machines
 ;;;
 ;;; Verifies all 5 gates over lib/os/boot_m5_sm.aln & bench/verify/os/OsBootM5{SmExtracted,Safety}.lean:

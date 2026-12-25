@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/boot/run_os_bpk_codec_test.aln -- AlienOS boot-pkg codecs, BlobRef streaming, SIG-HYBRID-1 and boot KDF
 ;;;
 ;;; Verifies track bpk-2-codecs-signatures (docs/designs/os/alien-os-boot-pkg-keystore-design.md Sections 4, 5, 6.3, 8.3 and

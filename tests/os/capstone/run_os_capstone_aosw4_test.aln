@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/capstone/run_os_capstone_aosw4_test.aln -- Live KVM Capstone V2.1 -> AOSW4 Whole-OS Proven Access V4 gate.
 ;;;
 ;;; Executes Approved v13.1 Section 4.3:
@@ -11,7 +11,7 @@
 ;;;      verifies byte-exact --check AND row-deletion rejection, and kernel-verifies emitted Lean 4.36.0 cert
 ;;;      (wos_v4_digest_and_anchor_pinned, wos_v4_boot_step_sound, wos_v4_domains_all_closed; 0 sorry).
 ;;;   4. Verifies all 17 enumerated hostile mutation cases (Approved v13.1 Section 4.3).
-;;; Usage: build/alien-run --lib-dir lib tests/os/capstone/run_os_capstone_aosw4_test.aln [--require-kvm] [WORKDIR]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/os tests/os/capstone/run_os_capstone_aosw4_test.aln [--require-kvm] [WORKDIR]
 
 (import sh :as sh)
 (import str :as s)

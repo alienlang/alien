@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/boot/run_os_bpk_kvm_test.aln -- Live /dev/kvm bare-metal Stage 1 verified boot & SPINE-9 (k)/(m)/(n) suite
 ;;;
 ;;; Compiles examples/alien_os/boot_stage1/stage1_kvm_leaves.aln (pure Typed Alien-S Stage 1 & SPINE-9 leaves),

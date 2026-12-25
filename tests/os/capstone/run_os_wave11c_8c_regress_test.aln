@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/capstone/run_os_wave11c_8c_regress_test.aln -- Pure-Alien dual-arch --strict-unpriv MIR & native FFI
 ;;; regression suite for Wave 11C/14C/17C (boot_stage1, unified_a64) and Wave 8C/16C non-crypto
 ;;; (unified_x64 KCore, Ring-3 uapp, NetBroker, Boot/Cap32) freestanding Typed Alien-S leaves.

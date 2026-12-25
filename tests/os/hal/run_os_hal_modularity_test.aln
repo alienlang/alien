@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/hal/run_os_hal_modularity_test.aln -- HW-HAL profile manifests, import closures and linked deltas
 ;;;
 ;;; The shared modularity suite of docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3.1, 3.2, 11 item 8 and 13.1 (created

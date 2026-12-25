@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/hal/run_alienhal_flash_test.aln -- Raw-flash read-only & Section 6.5 RAM FsBackend verification suite
 ;;;
 ;;; Verifies track ahal-2b (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 4.2, 4.5, 5.5 SPINE-9(o), 6.2-6.5, 11 item 3):

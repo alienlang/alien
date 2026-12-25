@@ -1,10 +1,10 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/capstone/run_os_capstone_aosw1_test.aln -- Live KVM Capstone (V1 + V2.1) -> AOSW1/AOSWS1 Whole-OS Proven Access bridge.
 ;;; Boots real 4-vCPU unified.elf V1 (--floor-file) and V2.1 (--tpm-file), parses runtime access-provenance transitions
 ;;; (Stage-1 -> init -> blk/files/display/nic, KeystoreCap + AOSKBLK1 commit, cold-reboot floor/oid advance, and live
 ;;; negative tamper/rollback/downgrade denials), emits canonical AOSW1 + AOSWS1 artifacts, and runs tools/os_whole_audit.aln
 ;;; directly against them, asserting 0-error acceptance on valid transcripts and fail-closed ERR_WOS_* rejection on hostile ones.
-;;; Usage: build/alien-run --lib-dir lib tests/os/capstone/run_os_capstone_aosw1_test.aln [--require-kvm] [WORKDIR]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/os tests/os/capstone/run_os_capstone_aosw1_test.aln [--require-kvm] [WORKDIR]
 
 (import sh :as sh)
 (import str :as s)

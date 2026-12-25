@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/hal/run_alienhal_integration_test.aln -- Cross-Subsystem AlienOS HW-HAL Integration Suite
 ;;;
 ;;; Exercises REAL landed sibling AlienOS modules directly alongside HW-HAL modules across four legs:

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/desktop/run_os_ui_hw_sm_test.aln -- Live runtime parity, zero-drift extraction, Lean 4.36.0
 ;;; verification, and targeted per-theorem negative mutation harness for lib/os/ui_hw_sm.aln.
 ;;;

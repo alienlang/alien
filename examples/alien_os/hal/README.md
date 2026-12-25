@@ -25,7 +25,7 @@ Per Section 6.2 of the design, raw flash is read-only in v1. Neither `os_hal_spi
 
 ```sh
 # Run the embedded bus and read-only raw-flash suite directly:
-build/alien-run --lib-dir lib tests/os/hal/run_alienhal_bus_test.aln
+build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_bus_test.aln
 
 # Run the full HW-HAL core, modularity, platform and bus suites:
 make test-os-hal

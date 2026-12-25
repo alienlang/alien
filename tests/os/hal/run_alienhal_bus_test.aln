@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/hal/run_alienhal_bus_test.aln -- Embedded bus and read-only raw-flash model-first verification suite
 ;;;
 ;;; Verifies all ahal-3 control-plane transducers against deterministic models in lib/os/hal_sim_bus.aln:

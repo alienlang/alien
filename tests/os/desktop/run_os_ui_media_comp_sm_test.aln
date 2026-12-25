@@ -1,4 +1,4 @@
-#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/desktop/run_os_ui_media_comp_sm_test.aln -- Live runtime parity, zero-drift extraction,
 ;;; Lean 4.36.0 verification (92 public theorems), and 18 targeted per-theorem semantic
 ;;; mutation tests for lib/os/media_sm.aln (Section 8) and lib/os/ui_comp_sm.aln (Section 5).

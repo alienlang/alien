@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/capstone/run_os_capstone_aosw3_test.aln -- Live KVM Capstone V2.1 -> AOSW3 Whole-OS Proven Access V3 audit gate.
 ;;;
 ;;; Honest scope: live-KVM-boot-provenance (real 4-vCPU KVM Capstone unified.elf V2.1 --tpm-file Boot #1 + Cold
@@ -8,7 +8,7 @@
 ;;;
 ;;; KVM availability policy: without --require-kvm, prints [SKIP] when /dev/kvm is absent and still runs the full
 ;;; offline AOSW3 positive + 12-case negative matrix; with --require-kvm, fails closed if /dev/kvm cannot open RW.
-;;; Usage: build/alien-run --lib-dir lib tests/os/capstone/run_os_capstone_aosw3_test.aln [--require-kvm] [WORKDIR]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/os tests/os/capstone/run_os_capstone_aosw3_test.aln [--require-kvm] [WORKDIR]
 
 (import sh :as sh)
 (import str :as s)

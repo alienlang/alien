@@ -18,5 +18,5 @@ The [E2E suite](../../../tests/os/boot/run_os_boot_test.aln) checks order-indepe
 export PATH="$PWD/build:$PATH"
 WORK=$(mktemp -d)
 build/alien-run --lib-dir lib examples/alien_os/boot_x64/build_boot.aln "$WORK"
-taskset -c 12-15 build/alien-run --lib-dir lib tests/os/boot/run_os_boot_test.aln --require-kvm "$WORK"
+taskset -c 12-15 build/alien-run --lib-dir lib --lib-dir tests/os tests/os/boot/run_os_boot_test.aln --require-kvm "$WORK"
 ```
