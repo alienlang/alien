@@ -5,7 +5,7 @@
 (module audio_rt.opus_silk_enc
   (export
     SilkChanEnc SilkEncState
-    silk-enc-new silk-enc-reset silk-encode-with-ec silk-encode-frame)
+    silk-enc-new silk-enc-reset silk-encode-with-ec silk-encode-frame silk-round-err-i)
 
   (import audio_rt.opus_rc :as rc)
   (import common_util :as _cu)
@@ -107,8 +107,22 @@
       ((f64> x 10000.0) 10000.0)
       (t x)))
 
-  ;; Fast positive-bounded f64 round-to-nearest helper (shares a single `f64->int` stub in compact Wasm32, inlined on x64).
-  (def- round-nonneg ((x f64)) -> i64 (f64->int (f64+ 0.5 x)))
+  ;; Fast positive-bounded f64 round-to-nearest macro (exact for x in [0, 2^51-1]; zero heap alloc / f64->int box).
+  (defmacro round-nonneg (x)
+    `(u64->fx (u64- (f64->bits (f64+ (f64-floor (f64+ 0.5 ,x)) 6755399441055744.0)) 4843621399236968448)))
+
+  ;; Round SILK NSQ error `v` to signed 32-bit int (saturating, NaN -> 0, zero alloc).
+  (defmacro round-err-i-fast (v)
+    `(let ((db (f64->bits ,v)))
+       (cond
+         ((f64> (bits->f64 db) 2147483646.5) 2147483647)
+         ((f64< (bits->f64 db) -2147483647.5) -2147483648)
+         ((f64< (bits->f64 db) 0.0) (fx- 0 (round-nonneg (f64- 0.0 (bits->f64 db)))))
+         ((f64= (bits->f64 db) (bits->f64 db)) (round-nonneg (bits->f64 db)))
+         (t 0))))
+
+  ;; Exported wrapper for testing `round-err-i-fast` boundary and NaN/Inf behavior.
+  (def silk-round-err-i ((de f64)) -> i64 (round-err-i-fast de))
 
   ;; Round `f64` to nearest integer (saturating safely on NaN, Inf, or out-of-range values).
   (def- round-i64 ((x f64)) -> i64
@@ -912,14 +926,7 @@
                (rv (fx+ e3 ltp-q14))
                (sv (add-sat32 rv lp-q14))
                (ov (st/silk-sat16 (rshift-round-fast (wrap-s32-u64 (u64-sar (u64* sv gain-q10) 16)) 8)))
-               (de (f64- (f64 sv) target-q14))
-               (err-i
-                 (cond
-                   ((f64> de 2147483646.5) 2147483647)
-                   ((f64< de -2147483647.5) -2147483648)
-                   ((f64< de 0.0) (fx- 0 (round-nonneg (f64- 0.0 de))))
-                   ((f64= de de) (round-nonneg de))
-                   (t 0)))
+               (err-i (round-err-i-fast (f64- (f64 sv) target-q14)))
                (rs1 (wrap-s32-u64 (u64+ rs q)))
                ((b1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set buf sp sv) ep err-i)
                                                         (fx+ xq-b (fx+ base i)) ov)

@@ -1259,12 +1259,18 @@
           (add-hist-flat! (i64-vec-set cstate (fx+ coff i) (fx+ (i64-vec-ref cstate (fx+ coff i)) v))
                           coff th toff (fx+ i 1))))))
 
-  ;; Adds 5 tile totals tt[tk..tk+5) into flat cluster totals cstate[ck..ck+5) in place.
-  (def- add-tots-flat! ((cstate !i64-vec) (ck i64) (tt i32-vec) (tk i64) (i i64)) -> !i64-vec
-    (if (fx>= i 5)
-      cstate
-      (add-tots-flat! (i64-vec-set cstate (fx+ ck i) (fx+ (i64-vec-ref cstate (fx+ ck i)) (i32-vec-ref tt (fx+ tk i))))
-                      ck tt tk (fx+ i 1))))
+  ;; Adds 5 tile totals tt[tk..tk+5) into flat cluster totals cstate[ck..ck+5) in place (unrolled, zero PWF kills).
+  (def- add-tots-flat! ((cstate !i64-vec) (ck i64) (tt i32-vec) (tk i64)) -> !i64-vec
+    (let* ((v0 (fx+ (i64-vec-ref cstate ck) (i32-vec-ref tt tk)))
+           (v1 (fx+ (i64-vec-ref cstate (fx+ ck 1)) (i32-vec-ref tt (fx+ tk 1))))
+           (v2 (fx+ (i64-vec-ref cstate (fx+ ck 2)) (i32-vec-ref tt (fx+ tk 2))))
+           (v3 (fx+ (i64-vec-ref cstate (fx+ ck 3)) (i32-vec-ref tt (fx+ tk 3))))
+           (v4 (fx+ (i64-vec-ref cstate (fx+ ck 4)) (i32-vec-ref tt (fx+ tk 4))))
+           ((c0 !i64-vec) (i64-vec-set cstate ck v0))
+           ((c1 !i64-vec) (i64-vec-set c0 (fx+ ck 1) v1))
+           ((c2 !i64-vec) (i64-vec-set c1 (fx+ ck 2) v2))
+           ((c3 !i64-vec) (i64-vec-set c2 (fx+ ck 3) v3)))
+      (i64-vec-set c3 (fx+ ck 4) v4)))
 
   ;; Copies 1344-entry slice from frozen cstate at coff into a fresh i32-vec.
   (def- slice-cluster-hist ((cstate i64-vec) (coff i64) (i i64) (out !i32-vec)) -> i32-vec
@@ -1435,9 +1441,9 @@
                     (open-new (or (fx= nk 0) (and (fx> bd thresh) (fx< nk 32))))
                     (k (if open-new nk bk))
                     (nk1 (if open-new (fx+ nk 1) nk))
+                    ((m1 !i32-vec) (i32-vec-set meta (fx+ (fx* ty tw) tx) (fxor -16777216 (fxshl k 8))))
                     ((s2 !i64-vec) (add-hist-flat! s1 (fx* k 1344) th (fx* tx 1344) 0))
-                    ((s3 !i64-vec) (add-tots-flat! s2 (fx+ 43008 (fx* k 5)) tt (fx* tx 5) 0))
-                    ((m1 !i32-vec) (i32-vec-set meta (fx+ (fx* ty tw) tx) (fxor -16777216 (fxshl k 8)))))
+                    ((s3 !i64-vec) (add-tots-flat! s2 (fx+ 43008 (fx* k 5)) tt (fx* tx 5))))
                (meta-bands-go! mc ty i xy th tt (fx+ tx 1) nk1 s3 m1 rem1))))))))
 
   ;; Configurable tile-row streaming Meta-Huffman clustering (hbits = 5 or 6, thresh Q8, K <= 32).

@@ -471,62 +471,52 @@
                  ((b1 !u8-vec) (u8-vec-interleave buf roff p3 0 w 4 w)))
             (lut-stage-rows! lut b1 p3 off stride w (fx+ r 1) rows ch))))))
 
-  ;; Runs FilterSaturation across band rows via R4 deinterleave + macc-u8 + interleave.
-  (def- sat-stage-rows! ((sat i64) (buf !u8-vec) (in-p !u8-vec) (out-p !u8-vec) (yrow !u8-vec)
-                         (offs !i64-vec) (spec !i64-vec)
+  ;; Pre-built immutable offset and spec vectors for FilterSaturation (zero per-row spec mutations or PWF kills).
+  (struct SatPlan (oluma i64-vec) (or0 i64-vec) (og0 i64-vec) (ob0 i64-vec) (sluma i64-vec) (ssat i64-vec))
+
+  ;; Pre-built immutable offset and spec vectors for FilterColorMatrix (zero per-row spec mutations or PWF kills).
+  (struct MatPlan (offs i64-vec) (sr i64-vec) (sg i64-vec) (sb i64-vec))
+
+  ;; Runs FilterSaturation across band rows via R4 deinterleave + macc-u8 + interleave with hoisted immutable plans.
+  (def- sat-stage-rows! ((sp SatPlan) (buf !u8-vec) (in-p !u8-vec) (out-p !u8-vec) (yrow !u8-vec)
                          (off i64) (stride i64) (w i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
     (if (fx>= r rows)
       buf
       (let* ((roff (mg/plane-row-offset off stride r))
              (w2 (fxshl w 1))
              ((ip !u8-vec) (u8-vec-deinterleave in-p 0 w buf roff ch w))
-             ((o0 !i64-vec) (i64-vec-set offs 0 0))
-             ((o1 !i64-vec) (i64-vec-set o0 1 w))
-             ((o2 !i64-vec) (i64-vec-set o1 2 w2))
-             ((s0 !i64-vec) (i64-vec-set spec 0 3))
-             ((s1 !i64-vec) (i64-vec-set s0 2 77))
-             ((s2 !i64-vec) (i64-vec-set s1 3 150))
-             ((s3 !i64-vec) (i64-vec-set s2 4 29))
-             ((yr !u8-vec) (u8-vec-macc-u8 yrow 0 ip ip ip ip o2 s3))
-             ((s4 !i64-vec) (i64-vec-set s3 0 2))
-             ((s5 !i64-vec) (i64-vec-set s4 2 sat))
-             ((s6 !i64-vec) (i64-vec-set s5 3 (fx- 256 sat)))
-             ((s7 !i64-vec) (i64-vec-set s6 4 0))
-             ((o3 !i64-vec) (i64-vec-set o2 1 0))
-             ((op0 !u8-vec) (u8-vec-macc-u8 out-p 0 ip yr yr yr o3 s7))
-             ((o4 !i64-vec) (i64-vec-set o3 0 w))
-             ((op1 !u8-vec) (u8-vec-macc-u8 op0 w ip yr yr yr o4 s7))
-             ((o5 !i64-vec) (i64-vec-set o4 0 w2))
-             ((op2 !u8-vec) (u8-vec-macc-u8 op1 w2 ip yr yr yr o5 s7))
+             ((yr !u8-vec) (u8-vec-macc-u8 yrow 0 ip ip ip ip (satplan-oluma sp) (satplan-sluma sp)))
+             (ssat (satplan-ssat sp))
+             ((op0 !u8-vec) (u8-vec-macc-u8 out-p 0 ip yr yr yr (satplan-or0 sp) ssat))
+             ((op1 !u8-vec) (u8-vec-macc-u8 op0 w ip yr yr yr (satplan-og0 sp) ssat))
+             ((op2 !u8-vec) (u8-vec-macc-u8 op1 w2 ip yr yr yr (satplan-ob0 sp) ssat))
              ((op3 !u8-vec) (if (fx= ch 4) (u8-vec-copy op2 (fx* 3 w) ip (fx* 3 w) w) op2))
              ((b1 !u8-vec) (u8-vec-interleave buf roff op3 0 w ch w)))
-        (sat-stage-rows! sat b1 ip op3 yr o5 s7 off stride w (fx+ r 1) rows ch))))
+        (sat-stage-rows! sp b1 ip op3 yr off stride w (fx+ r 1) rows ch))))
 
-  ;; Configures 3-coeff + bias color matrix spec row from m[mi..mi+3].
-  (def- set-mat-spec! ((spec !i64-vec) (m i64-vec) (mi i64)) -> !i64-vec
-    (let* (((s0 !i64-vec) (i64-vec-set spec 2 (i64-vec-ref m mi)))
-           ((s1 !i64-vec) (i64-vec-set s0 3 (i64-vec-ref m (fx+ mi 1))))
-           ((s2 !i64-vec) (i64-vec-set s1 4 (i64-vec-ref m (fx+ mi 2)))))
-      (i64-vec-set s2 10 (fx+ (i64-vec-ref m (fx+ mi 3)) 128))))
+  ;; Builds an immutable 12-entry R4 color-matrix spec for one output channel from m[mi..mi+3].
+  (def- make-mat-spec ((w i64) (m i64-vec) (mi i64)) -> i64-vec
+    (let* (((s0 !i64-vec) (init-planar-spec! (i64-vec-make 12 0) w 3))
+           ((s1 !i64-vec) (i64-vec-set s0 2 (i64-vec-ref m mi)))
+           ((s2 !i64-vec) (i64-vec-set s1 3 (i64-vec-ref m (fx+ mi 1))))
+           ((s3 !i64-vec) (i64-vec-set s2 4 (i64-vec-ref m (fx+ mi 2)))))
+      (i64-vec-set s3 10 (fx+ (i64-vec-ref m (fx+ mi 3)) 128))))
 
-  ;; Runs FilterColorMatrix across band rows via R4 deinterleave + macc-u8 + interleave.
-  (def- mat-stage-rows! ((m i64-vec) (buf !u8-vec) (in-p !u8-vec) (out-p !u8-vec)
-                         (offs !i64-vec) (spec !i64-vec)
+  ;; Runs FilterColorMatrix across band rows via R4 deinterleave + macc-u8 + interleave with hoisted immutable plans.
+  (def- mat-stage-rows! ((mp MatPlan) (buf !u8-vec) (in-p !u8-vec) (out-p !u8-vec)
                          (off i64) (stride i64) (w i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
     (if (fx>= r rows)
       buf
       (let* ((roff (mg/plane-row-offset off stride r))
              (w2 (fxshl w 1))
+             (offs (matplan-offs mp))
              ((ip !u8-vec) (u8-vec-deinterleave in-p 0 w buf roff ch w))
-             ((s3 !i64-vec) (set-mat-spec! spec m 0))
-             ((op0 !u8-vec) (u8-vec-macc-u8 out-p 0 ip ip ip ip offs s3))
-             ((s7 !i64-vec) (set-mat-spec! s3 m 4))
-             ((op1 !u8-vec) (u8-vec-macc-u8 op0 w ip ip ip ip offs s7))
-             ((s11 !i64-vec) (set-mat-spec! s7 m 8))
-             ((op2 !u8-vec) (u8-vec-macc-u8 op1 w2 ip ip ip ip offs s11))
+             ((op0 !u8-vec) (u8-vec-macc-u8 out-p 0 ip ip ip ip offs (matplan-sr mp)))
+             ((op1 !u8-vec) (u8-vec-macc-u8 op0 w ip ip ip ip offs (matplan-sg mp)))
+             ((op2 !u8-vec) (u8-vec-macc-u8 op1 w2 ip ip ip ip offs (matplan-sb mp)))
              ((op3 !u8-vec) (if (fx= ch 4) (u8-vec-copy op2 (fx* 3 w) ip (fx* 3 w) w) op2))
              ((b1 !u8-vec) (u8-vec-interleave buf roff op3 0 w ch w)))
-        (mat-stage-rows! m b1 ip op3 offs s11 off stride w (fx+ r 1) rows ch))))
+        (mat-stage-rows! mp b1 ip op3 off stride w (fx+ r 1) rows ch))))
 
   ;; Runs FilterVignette across band rows with precomputed max-r2, half-r2, dx0, and inner-circle threshold (O(1) skip on identity).
   (def- vig-stage-rows! ((gtab i32-vec) (max-r2 i64) (half-r2 i64) (dx0 i64) (vig-lim i64) (r2-vig i64)
@@ -576,16 +566,22 @@
                          off stride w 0 rows ch)
         (match st
           ((FilterSaturation sat)
-           (let ((plen (fx* w ch)))
-             (sat-stage-rows! sat buf (u8-vec-make plen 0) (u8-vec-make plen 0)
-                              (u8-vec-make w 0) (i64-vec-make 4 0)
-                              (init-planar-spec! (i64-vec-make 12 0) w 3)
-                              off stride w 0 rows ch)))
+           (let* ((plen (fx* w ch))
+                  (w2 (fxshl w 1))
+                  (oluma (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 1 w) 2 w2))
+                  (or0 (i64-vec-make 4 0))
+                  (og0 (i64-vec-set (i64-vec-make 4 0) 0 w))
+                  (ob0 (i64-vec-set (i64-vec-make 4 0) 0 w2))
+                  (sluma (i64-vec-set (i64-vec-set (i64-vec-set (init-planar-spec! (i64-vec-make 12 0) w 3) 2 77) 3 150) 4 29))
+                  (ssat (i64-vec-set (i64-vec-set (init-planar-spec! (i64-vec-make 12 0) w 2) 2 sat) 3 (fx- 256 sat)))
+                  (sp (make-satplan oluma or0 og0 ob0 sluma ssat)))
+             (sat-stage-rows! sp buf (u8-vec-make plen 0) (u8-vec-make plen 0)
+                              (u8-vec-make w 0) off stride w 0 rows ch)))
           ((FilterColorMatrix m)
            (let* ((plen (fx* w ch))
-                  ((o2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 0) 1 w) 2 (fxshl w 1))))
-             (mat-stage-rows! m buf (u8-vec-make plen 0) (u8-vec-make plen 0)
-                              o2 (init-planar-spec! (i64-vec-make 12 0) w 3)
+                  (offs (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 1 w) 2 (fxshl w 1)))
+                  (mp (make-matplan offs (make-mat-spec w m 0) (make-mat-spec w m 4) (make-mat-spec w m 8))))
+             (mat-stage-rows! mp buf (u8-vec-make plen 0) (u8-vec-make plen 0)
                               off stride w 0 rows ch)))
           ((FilterVignette str-q8 _ _)
            (let* ((gtab (car vtabs))
