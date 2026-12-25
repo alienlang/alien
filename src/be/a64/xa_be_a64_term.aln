@@ -1198,7 +1198,9 @@
             (xa-be-a64-emit-trap-call (xa-be-a64-trap-label kind) fr)))
          (t (xa-be-a64-emit-trap-call (xa-be-a64-trap-label kind) fr st)))))
     ((equal opstr "unreachable")
-     (if (and (pairp (car st)) (equal (car (car st)) '(bl "rt_b_error_str")))
+     (if (and (pairp (car st)) (pairp (car (car st))) (eq (car (car (car st))) 'bl)
+              (let ((tl (cadr (car (car st)))))
+                (or (equal tl "rt_b_error_str") (xa-be-a64-peep-noreturn-trap-p tl))))
        (xa-be-a64-emit '(brk 0) st)
        (xa-be-a64-emit-trap-call "rt_err_type" fr st)))
     (t (error (cat "Unknown AIR terminator in xa_be_a64: " opstr)))))
@@ -2271,7 +2273,7 @@
       (xa-be-a64-emit-z-br cc (cons 16 0) bid tbref fbref next-bid air-fn ctx))))
 
 ;; Single-dispatch branch-fusion classifier checking `last-ins` and `br-cond-only-in-term-p` at most once per `br` block.
-;; Returns `(cons 'tbz m)`, `(cons 'tst m)`, `(cons 'shc m)`, `'fuse`, or `nil`.
+;; Returns `(cons 'tbz m)`, `(cons 'tst m)`, `(cons 'bt m)`, `(cons 'shc m)`, `'fuse`, or `nil`.
 (def- xa-be-a64-match-br-fusion (insts ni term use-cnt-m air-fn ctx from-bjoin-p)
   (let ((targs (xa-air-term-args term)))
     (if (or (null targs) (not (eq (xa-air-v-op-tag (car targs)) 'var)))
@@ -2712,23 +2714,25 @@
 (def xa-be-a64-ir-uses-neg-fp-p (ir)
   (cond ((null ir) nil) ((xa-be-a64-chk-neg-fp-p (car ir)) t) (t (xa-be-a64-ir-uses-neg-fp-p (cdr ir)))))
 
-;; Track constant `movz`/`movk` values loaded into `x16` so the checker can verify the `[x29 - 8]` GC slot count.
+;; Scan an emitted AArch64 IR list for negative `x29` frame slot accesses beyond the zero-slot `(stur-x 31 29 -8)` trap header.
+(def xa-be-a64-ir-uses-neg-fp-slot-p (ir)
+  (cond
+    ((null ir) nil)
+    ((and (xa-be-a64-chk-neg-fp-p (car ir)) (not (equal (car ir) '(stur-x 31 29 -8)))) t)
+    (t (xa-be-a64-ir-uses-neg-fp-slot-p (cdr ir)))))
+
+;; Track unshifted `movz x16, #imm` header counts fail-closed (clearing on `movk`, shifted `movz`, labels,
+;; control flow, non-SP `stp-pre` writebacks, or any op outside the non-`x16`-writing prologue-setup whitelist).
 (def- xa-be-a64-chk-update-x16 (ins cur-x16)
   (let ((op (if (pairp ins) (car ins) nil)))
     (cond
-      ((and (eq op 'movz) (equal (nth 1 ins) 16) (numberp (nth 2 ins)) (not (f64p (nth 2 ins))) (numberp (nth 3 ins))
-            (not (f64p (nth 3 ins))))
-       (* (nth 2 ins) (case (nth 3 ins) (0 1) (1 65536) (2 4294967296) (else 281474976710656))))
-      ((and (eq op 'movk) (equal (nth 1 ins) 16) (numberp cur-x16) (not (f64p cur-x16)) (numberp (nth 2 ins))
-            (not (f64p (nth 2 ins))) (numberp (nth 3 ins)) (not (f64p (nth 3 ins))))
-       (+ cur-x16 (* (nth 2 ins) (case (nth 3 ins) (0 1) (1 65536) (2 4294967296) (else 281474976710656)))))
-      ((and (eq op 'movn) (equal (nth 1 ins) 16)) -1)
-      ((and (or (eq op 'mov-rr) (eq op 'ldr-x) (eq op 'ldur-x) (eq op 'add-i) (eq op 'sub-i)
-                (eq op 'add-r) (eq op 'sub-r) (eq op 'adr-lbl) (eq op 'adr-lbl-add) (eq op 'adr-ldr-x))
-            (equal (nth 1 ins) 16))
-       nil)
-      ((and (eq op 'adr-str-x) (equal (nth 2 ins) 16)) nil)
-      (t cur-x16))))
+      ((and (eq op 'movz) (equal (nth 1 ins) 16) (numberp (nth 2 ins)) (not (f64p (nth 2 ins))) (equal (nth 3 ins) 0))
+       (nth 2 ins))
+      ((and (or (eq op 'movz) (eq op 'movk) (eq op 'mov-rr)) (not (equal (nth 1 ins) 16))) cur-x16)
+      ((and (or (eq op 'sub-i) (eq op 'add-i)) (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)) cur-x16)
+      ((and (eq op 'stp-pre) (equal (nth 3 ins) 31)) cur-x16)
+      ((case op ((str-x stur-x stp-off stp-d-off stp-q-off) t) (else nil)) cur-x16)
+      (t nil))))
 
 ;; Compute `acc * 2^k` tail-recursively using exact integer arithmetic for AArch64 immediate decoding.
 (def- xa-be-a64-chk-pow2 (k acc) (if (fx<= k 0) acc (xa-be-a64-chk-pow2 (fx- k 1) (* acc 2))))
@@ -2825,15 +2829,21 @@
            (hmfp (or has-movfp (and has-stp (equal ins (list 'mov-rr 29 31)))))
            (unfp (or uses-neg-fp (xa-be-a64-chk-neg-fp-p ins)))
            (nx16 (xa-be-a64-chk-update-x16 ins x16-val))
-           (n1 (cond
-                 ((not (null n-hdr)) n-hdr)
-                 ((equal ins (list 'stur-x 31 29 -8)) 0)
-                 ((and (equal ins (list 'stur-x 16 29 -8)) (numberp x16-val)) x16-val)
-                 ((and (eq op 'stp-off) (equal (nth 3 ins) 29) (equal (nth 4 ins) -2) (equal (nth 2 ins) 31)) 0)
-                 ((and (eq op 'stp-off) (equal (nth 3 ins) 29) (equal (nth 4 ins) -2) (equal (nth 2 ins) 16)
-                       (numberp x16-val))
-                  x16-val)
-                 (t nil)))
+           (cur-h (cond
+                    ((and (eq op 'stur-x) (equal (nth 2 ins) 29) (equal (nth 3 ins) -8))
+                     (cond ((equal (nth 1 ins) 31) 0)
+                           ((and (equal (nth 1 ins) 16) (numberp x16-val)) x16-val)
+                           (t -1)))
+                    ((and (eq op 'stp-off) (equal (nth 3 ins) 29) (equal (nth 4 ins) -2))
+                     (cond ((equal (nth 2 ins) 31) 0)
+                           ((and (equal (nth 2 ins) 16) (numberp x16-val)) x16-val)
+                           (t -1)))
+                    (t nil)))
+           (n1
+             (cond
+               ((null cur-h) n-hdr)
+               ((or (null n-hdr) (< cur-h n-hdr)) cur-h)
+               (t n-hdr)))
            (dl1 (if (eq op 'lbl) (put defined-lbls (nth 1 ins) t) defined-lbls))
            (rl1 (cond
                   ((or (eq op 'b) (eq op 'bl)) (cons (nth 1 ins) ref-lbls))

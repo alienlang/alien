@@ -2685,12 +2685,12 @@
                        (od-r0 (if b-ok (nth 1 (exec-argv (list od "-r" dar0))) ""))
                        (od-r-ls (s/split-lines od-r))
                        (od-r0-ls (s/split-lines od-r0))
-                       ;; In `_main`, `bl` at 0xc4 calls `xa_init_program` and `bl` at 0xcc calls `xa-cli-main`:
-                       ;; fused emits RT+init before packed user chunks (off(0xc4) < off(0xcc)), legacy emits user before init.
-                       (d-init-f (p2b-nm-sym-off nm-dar-ls (p2b-od-b26-tgt od-r-ls "00000000000000c4")))
-                       (d-usr-f (p2b-nm-sym-off nm-dar-ls (p2b-od-b26-tgt od-r-ls "00000000000000cc")))
-                       (d-init-0 (p2b-nm-sym-off nm-dar0-ls (p2b-od-b26-tgt od-r0-ls "00000000000000c4")))
-                       (d-usr-0 (p2b-nm-sym-off nm-dar0-ls (p2b-od-b26-tgt od-r0-ls "00000000000000cc")))
+                       ;; In `_main`, `bl` at 0xd8 calls `xa_init_program` and `bl` at 0xe0 calls `xa-cli-main`:
+                       ;; fused emits RT+init before packed user chunks (off(0xd8) < off(0xe0)), legacy emits user before init.
+                       (d-init-f (p2b-nm-sym-off nm-dar-ls (p2b-od-b26-tgt od-r-ls "00000000000000d8")))
+                       (d-usr-f (p2b-nm-sym-off nm-dar-ls (p2b-od-b26-tgt od-r-ls "00000000000000e0")))
+                       (d-init-0 (p2b-nm-sym-off nm-dar0-ls (p2b-od-b26-tgt od-r0-ls "00000000000000d8")))
+                       (d-usr-0 (p2b-nm-sym-off nm-dar0-ls (p2b-od-b26-tgt od-r0-ls "00000000000000e0")))
                        (path-ok (and (fx>= init-f 0) (fx>= u1-f 0) (fx< init-f u1-f)
                                      (fx>= init-0 0) (fx>= u1-0 0) (fx< u1-0 init-0)
                                      (fx>= d-init-f 0) (fx>= d-usr-f 0) (fx< d-init-f d-usr-f)
@@ -2754,8 +2754,8 @@
 ;; Pin the exact `-O2` 4095/4096-def object-path threshold (`xa-be-a64-obj-try-fused-on`) across BOTH Darwin Mach-O
 ;; and Linux AArch64 ELF `.o`: 4095 defs `-O2` and 4096 defs `-Os` stay whole-module (`user < init`), while 4096 defs
 ;; `-O2` engages 8-way fused streaming (`init < user`) and is bit-for-bit deterministic across two builds on both formats.
-;; Note: Darwin Mach-O distinguishes fused vs whole-module via `_main` `bl` relocations at 0xc4 (`xa_init_program`)
-;; and 0xcc (`xa-cli-main`), matching `p2b-fused-a64-obj-check`.
+;; Note: Darwin Mach-O distinguishes fused vs whole-module via `_main` `bl` relocations at 0xd8 (`xa_init_program`)
+;; and 0xe0 (`xa-cli-main`), matching `p2b-fused-a64-obj-check`.
 (def- p2b-fused-a64-o2-4k-obj-check (tmp st comp nm od macos) (!io !fs !exec)
   (let* ((s4095 (cat tmp "/o2_4095.aln"))
          (s4096 (cat tmp "/o2_4096.aln"))
@@ -2797,10 +2797,10 @@
                        (ue5 (p2b-nm-sym-off nm-e5 "xfn_1"))
                        (ies (p2b-nm-sym-off nm-es "xa_init_program"))
                        (ues (p2b-nm-sym-off nm-es "xfn_1"))
-                       (id6 (p2b-nm-sym-off nm-d6 (p2b-od-b26-tgt od-d6 "00000000000000c4")))
-                       (ud6 (p2b-nm-sym-off nm-d6 (p2b-od-b26-tgt od-d6 "00000000000000cc")))
-                       (id5 (p2b-nm-sym-off nm-d5 (p2b-od-b26-tgt od-d5 "00000000000000c4")))
-                       (ud5 (p2b-nm-sym-off nm-d5 (p2b-od-b26-tgt od-d5 "00000000000000cc"))))
+                       (id6 (p2b-nm-sym-off nm-d6 (p2b-od-b26-tgt od-d6 "00000000000000d8")))
+                       (ud6 (p2b-nm-sym-off nm-d6 (p2b-od-b26-tgt od-d6 "00000000000000e0")))
+                       (id5 (p2b-nm-sym-off nm-d5 (p2b-od-b26-tgt od-d5 "00000000000000d8")))
+                       (ud5 (p2b-nm-sym-off nm-d5 (p2b-od-b26-tgt od-d5 "00000000000000e0"))))
                   (tally3-check st0 "AArch64 -O2 exact object cutoff: 4096 -O2 fused (init<user) vs 4095 -O2 & 4096 -Os whole-module (user<init)"
                     (and b-ok (fx>= ie6 0) (fx>= ue6 0) (fx< ie6 ue6)
                          (fx>= ie5 0) (fx>= ue5 0) (fx< ue5 ie5)

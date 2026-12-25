@@ -690,18 +690,23 @@
          (ipr (xa-be-a64-init-program-ir cmod1 top-fn fn-lbl-map0))
          (modf (car ipr))
          (init-ir (cdr ipr))
-         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data-pooled modf) nil))
+         (code-refs (if uses-jit-p
+                      nil
+                      (->> (xa-be-a64-collect-chunks-rel-lbls u-chunks (map))
+                        (xa-be-a64-collect-chunks-rel-lbls top-chunks)
+                        (xa-be-a64-collect-chunks-rel-lbls rt-chunks)
+                        (xa-obj-a64-collect-ref-lbls init-ir))))
+         (xclo-live (if uses-jit-p nil (xa-air-m4b-collect-udata-lbls (xa-cmod-xcmdata modf) code-refs)))
+         (udata (xa-be-a64-x86data-to-a64-loop
+                  (if uses-jit-p
+                    (xa-build-user-data-pooled modf)
+                    (xa-build-user-data-opts-live modf t 'btbl3 xclo-live))
+                  nil))
          (rt-names-m (if (and (not uses-jit-p) raw-p)
                        (xa-air-rt-rform-names-map (nth 1 rt-pr) (map))
                        nil))
          (cli-main-p (and (not uses-jit-p) (xa-air-m4b-main-export-p cmod0c)))
-         (rt-refs0 (if uses-jit-p
-                     nil
-                     (->> (xa-be-a64-collect-chunks-rel-lbls u-chunks (map))
-                       (xa-be-a64-collect-chunks-rel-lbls top-chunks)
-                       (xa-be-a64-collect-chunks-rel-lbls rt-chunks)
-                       (xa-obj-a64-collect-ref-lbls init-ir)
-                       (xa-be-a64-collect-udata-lbls udata))))
+         (rt-refs0 (if uses-jit-p nil (xa-be-a64-collect-udata-lbls udata code-refs)))
          (bclo-refs-f (cond
                         (uses-jit-p (xa-air-rt-bclo-keys-for bclo-tbl (xa-cmod-otel-p modf)))
                         (raw-p

@@ -556,7 +556,10 @@
 ;; True when instruction `ins` is a pure non-call, non-store op allowed inside a cold negative-index adjustment block.
 (def- xa-be-a64-cd-op-ok-p (ins)
   (case (car ins)
-    ((add-r sub-r add-i sub-i cmp-r cmp-i cmn-i mov-rr ubfm sbfm and-bm and-bm0 orr-bm orr-bm0 movz movn) t)
+    ((add-r sub-r add-i sub-i add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
+      cmp-r cmp-i cmn-i cmp-r-lsl cmp-r-lsr cmp-r-asr
+      ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x
+      mov-rr ubfm sbfm and-bm and-bm0 orr-bm orr-bm0 movz movn) t)
     (else nil)))
 
 ;; True when instruction `ins` is an unconditional terminator preventing fallthrough into the following label.
@@ -604,30 +607,41 @@
                (list (nth 1 sb) (nth 2 sb) nil))
               (t nil))))))))
 
-;; Verify every jump in `js` targeting a label inside `[in-s..in-e]` is either internal or a valid pure cold diamond.
+;; Verify every jump in `js` targeting a label inside `[in-s..in-e]` is internal, `skip-j`, or a valid pure cold diamond.
 ;; Returns `(list extra-use extra-def extra-ex-m)` or nil.
-(def- xa-be-a64-cd-check-jumps (v js n in-s in-e src-hi jcnt jsrc lbl-m lin-m eu ed ex)
+(def- xa-be-a64-cd-check-jumps-ex (v js n in-s in-e src-hi jcnt jsrc lbl-m lin-m (skip-j i64) eu ed ex)
   (if (null js)
     (list eu ed ex)
     (let ((j (car js)))
-      (if (and (fx>= j in-s) (fx<= j in-e))
-        (xa-be-a64-cd-check-jumps v (cdr js) n in-s in-e src-hi jcnt jsrc lbl-m lin-m eu ed ex)
+      (if (or (and (fx>= j in-s) (fx<= j in-e)) (and (fx>= skip-j 0) (fx= j skip-j)))
+        (xa-be-a64-cd-check-jumps-ex v (cdr js) n in-s in-e src-hi jcnt jsrc lbl-m lin-m skip-j eu ed ex)
         (let ((ci (xa-be-a64-cold-diam-info v j n in-s src-hi jcnt jsrc)))
           (if (null ci)
             nil
             (let ((et (nth 2 ci)))
-              (xa-be-a64-cd-check-jumps v (cdr js) n in-s in-e src-hi jcnt jsrc lbl-m lin-m
+              (xa-be-a64-cd-check-jumps-ex v (cdr js) n in-s in-e src-hi jcnt jsrc lbl-m lin-m skip-j
                 (fxor eu (nth 0 ci)) (fxor ed (nth 1 ci))
                 (if (null et) ex (fxor ex (xa-be-a64-lh-live-at et lbl-m lin-m)))))))))))
 
-;; Verify every label in `llist` inside `[h..be]` receives jumps ONLY from `[h..be]` or valid pure cold diamonds.
-(def xa-be-a64-lh-check-entries (v llist n h be jcnt jsrc lbl-m lin-m eu ed ex)
+;; Verify every jump in `js` targeting a label inside `[in-s..in-e]` is either internal or a valid pure cold diamond.
+;; Returns `(list extra-use extra-def extra-ex-m)` or nil.
+(def- xa-be-a64-cd-check-jumps (v js n in-s in-e src-hi jcnt jsrc lbl-m lin-m eu ed ex)
+  (xa-be-a64-cd-check-jumps-ex v js n in-s in-e src-hi jcnt jsrc lbl-m lin-m -1 eu ed ex))
+
+;; Verify every label in `llist` inside `[h..be]` receives jumps ONLY from `[h..be]`, optional `(ex-lbl, ex-jp)`, or pure cold diamonds.
+(def xa-be-a64-lh-check-entries-ex (v llist n h be jcnt jsrc lbl-m lin-m ex-lbl (ex-jp i64) eu ed ex)
   (if (null llist)
     (list eu ed ex)
     (let* ((l (car llist))
            (js (if (has jsrc l) (get jsrc l) nil))
-           (r (xa-be-a64-cd-check-jumps v js n h be be jcnt jsrc lbl-m lin-m eu ed ex)))
-      (if (null r) nil (xa-be-a64-lh-check-entries v (cdr llist) n h be jcnt jsrc lbl-m lin-m (nth 0 r) (nth 1 r) (nth 2 r))))))
+           (sk (if (and (not (null ex-lbl)) (equal l ex-lbl)) ex-jp -1))
+           (r (xa-be-a64-cd-check-jumps-ex v js n h be be jcnt jsrc lbl-m lin-m sk eu ed ex)))
+      (if (null r) nil
+        (xa-be-a64-lh-check-entries-ex v (cdr llist) n h be jcnt jsrc lbl-m lin-m ex-lbl ex-jp (nth 0 r) (nth 1 r) (nth 2 r))))))
+
+;; Verify every label in `llist` inside `[h..be]` receives jumps ONLY from `[h..be]` or valid pure cold diamonds.
+(def xa-be-a64-lh-check-entries (v llist n h be jcnt jsrc lbl-m lin-m eu ed ex)
+  (xa-be-a64-lh-check-entries-ex v llist n h be jcnt jsrc lbl-m lin-m nil -1 eu ed ex))
 
 ;; True when instruction `ins` terminates a call-free segment (allows `lbl` when verified as a cold diamond).
 (def- xa-be-a64-sb-barrier-p (ins)

@@ -173,7 +173,8 @@
                (xa-be-a64-emit-add-off-onto 31 31 (fx- 0 frame-sz) 17)
                (xa-be-a64-tramp-save-regs 'x saved-regs)
                (cons '(mov-rr 19 0))   ;; x19 = argc
-               (cons '(mov-rr 20 1)))) ;; x20 = argv
+               (cons '(mov-rr 20 1))   ;; x20 = argv
+               (cons '(mov-rr 23 2)))) ;; x23 = envp
          ;; Initialize 64-bucket Darwin futex parking table
          (a2 (->> a1
                (xa-rev-prepend '((bl "rt_pal_futex_table_init") (cmp-i 0 0)))
@@ -192,12 +193,12 @@
                (xa-be-a64-emit-store-off-onto 'x 22 28 504 17)))
          ;; Initialize main TC nursery/args, build hard-terminated counted frame, run xa_init_program & freeze consts
          (a5 (->> a4
-               (xa-rev-prepend '((mov-rr 0 19) (mov-rr 1 20)))
+               (xa-rev-prepend '((adr-lbl 16 "rt_cli_envp") (str-x 23 16 0) (mov-rr 0 19) (mov-rr 1 20)))
                (xa-be-a64-emit-imm64-onto 2 nursery-bytes)
                (cons '(bl "rt_init_main_tc"))
                (xa-be-a64-emit-load-off-onto 'x 27 28 70016 17)
                (xa-be-a64-emit-load-off-onto 'x 26 28 70024 17)
-               (xa-rev-prepend '((movz 19 7 0) (movz 20 7 0) (movz 21 7 0) (movz 22 7 0)))
+               (xa-rev-prepend '((movz 19 7 0) (movz 20 7 0) (movz 21 7 0) (movz 22 7 0) (movz 23 7 0)))
                ;; Hard-terminated counted frame: x29 = sp + 16, [x29]=0, [x29-8]=0
                (xa-be-a64-emit-add-off-onto 29 31 16 17)
                (xa-rev-prepend '((str-x 31 29 0) (stur-x 31 29 -8)))

@@ -2574,12 +2574,99 @@
                   (xa-be-a64-selftest-cold-vecmake-ok)
                   (xa-be-a64-selftest-storex-scratch-ok)
                   (xa-be-a64-selftest-a64-peep-range-ok)
+                  (xa-be-a64-selftest-w2-review-ok)
                   (xa-be-a64-selftest-w4p3-f32-splat-ok))))
     (if ok
       t
       (error (cat "a64 opt-codegen selftest failed: "
                (format-sexp (list 'm8 ir-m8 'mm1 ir-mm1 'm3 ir-m3 'rv ir-rv 'ven ven-ok 'rot rot-ir
                                   'ubf p-ubf 'm17 p-m17 'epi p-epi 'xq p-xq 'cneg pp-cneg 'ubw pp-ubw 'mv pp-ubw-mv)))))))
+
+;; Pin Wave 2 adversarial review counterexamples: odd-qword `simd` `last-c` reset in extra call args,
+;; `smc` / `adr-lbl-add` / indirect `br` / `bl` / `addr` / `u64-lbl` barriers in `pp-reuse-x16-and-sxtw`,
+;; fail-closed `[x29 - 8]` header tracking in `check-ir-full`, `rt_w1d_in_nursery` `ldp-off` probe +
+;; cold/safepoint rejection, and Pillar C2 `ldrsw-rx` `cnt >= 3` threshold when `sh > 0`.
+(def- xa-be-a64-selftest-w2-review-ok ()
+  (let* ((cm (xa-cmod-new))
+         (st (list nil nil cm))
+         (rmap (put (map) 0 -320))
+         (amap (put (map) "al0" -64))
+         (fr (vec 'a64-frame nil nil 0 0 0 0 nil nil nil nil rmap -48 -64 -80 -96 512 (map) nil (map) nil 0 0 amap nil (map) 0 nil t))
+         (vm (put (put (put (put (map) "sp0" 0) "al0" 1) "g0" 2) "v0" 3))
+         (lm (put (put (put (put (map) 0 (list 'raw-slot 0)) 1 (list 'alloca "al0")) 2 "x0") 3 "d0"))
+         (ex-lc (list (list 0 'gpr '(imm-i 77777)) (list 33 'simd '(var "v0")) (list 35 'gpr '(imm-i 77777))))
+         (ir-lc (reverse (nth 0 (xa-be-a64-store-extra-call-args-loop ex-lc nil lm vm fr (map) st))))
+         (ir-smc (xa-be-a64-pp-reuse-x16-and-sxtw '((add-i 16 1 11) (smc 0) (add-i 16 1 11))))
+         (ir-adr (xa-be-a64-pp-reuse-x16-and-sxtw '((add-i 16 1 11) (adr-lbl-add 2 ".L1" 4) (lbl ".L1") (add-i 16 1 11))))
+         (ir-br (xa-be-a64-pp-reuse-x16-and-sxtw '((add-i 16 1 11) (br 2) (lbl ".L1") (add-i 16 1 11))))
+         (ir-bl2 (xa-be-a64-pp-reuse-x16-and-sxtw '((bl 2) (add-i 16 1 11) (lbl 2) (add-i 16 1 11))))
+         (ir-ad2 (xa-be-a64-pp-reuse-x16-and-sxtw '((addr 2) (add-i 16 1 11) (lbl 2) (add-i 16 1 11))))
+         (ir-u64 (xa-be-a64-pp-reuse-x16-and-sxtw '((u64-lbl 2) (add-i 16 1 11) (lbl 2) (add-i 16 1 11))))
+         (bad-hdr (xa-be-a64-check-ir-full
+                    '((lbl "f_bh") (stp-pre 29 30 31 -2) (mov-rr 29 31) (stur-x 31 29 -8)
+                      (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 16 2 0) (stur-x 16 29 -8) (ret))
+                    t 2 t 0))
+         (bad-unk (xa-be-a64-check-ir-full
+                    '((lbl "f_bu") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-r 16 0 0) (stur-x 16 29 -8)
+                      (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 16 2 0) (stur-x 16 29 -8) (ret))
+                    t 2 t 0))
+         (bad-eor (xa-be-a64-check-ir-full
+                    '((lbl "f_be") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 16 2 0) (eor-r 16 16 16)
+                      (stur-x 16 29 -8) (ret))
+                    t 2 t 0))
+         (bad-lbl1 (xa-be-a64-check-ir-full
+                     '((lbl "f_bl1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 16 2 0) (stur-x 16 29 -8)
+                       (lbl 2) (stp-pre 29 30 31 -2) (mov-rr 29 31) (stur-x 16 29 -8) (ret))
+                     t 2 t 0))
+         (bad-lbl2 (xa-be-a64-check-ir-full
+                     '((lbl "f_bl2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 16 2 0) (stur-x 16 29 -8)
+                       (lbl 2) (stp-pre 29 30 31 -2) (mov-rr 29 31) (stp-off 29 16 29 -2) (ret))
+                     t 2 t 0))
+         (bad-movk (xa-be-a64-check-ir-full
+                     '((lbl "f_bmk") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 16 2 0) (movk 16 0 0)
+                       (stur-x 16 29 -8) (ret))
+                     t 2 t 0))
+         (bad-sh (xa-be-a64-check-ir-full
+                   '((lbl "f_bsh") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 16 65535 3)
+                     (stur-x 16 29 -8) (ret))
+                   t 2 t 0))
+         (bad-stp (xa-be-a64-check-ir-full
+                    '((lbl "f_bst") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 16 2 0) (stp-pre 29 30 16 -2)
+                      (stur-x 16 29 -8) (ret))
+                    t 2 t 0))
+         (v-big (vec-make 305 '(nop)))
+         (ir-sw2 (xa-air-sbce-a64-base-ptr-ir '((lbl "f_sw2") (add-i 16 0 11) (ldrsw-rx 2 16 1 1) (add-i 16 0 15) (ldrsw-rx 3 16 1 1) (add-r 0 2 3) (ret))))
+         (ir-sw3 (xa-air-sbce-a64-base-ptr-ir '((lbl "f_sw3") (add-i 16 0 11) (ldrsw-rx 2 16 1 1) (add-i 16 0 15) (ldrsw-rx 3 16 1 1) (add-i 16 0 19) (ldrsw-rx 4 16 1 1) (add-r 0 2 3) (add-r 0 0 4) (ret))))
+         (cm2 (xa-cmod-set-o2 (xa-cmod-new) t))
+         (m-inn (cdr (xa-air-parse-str "(air-module inn_w2 (func inn_hot ((x i64)) -> (i64) (attrs (effects)) (block entry ((x i64)) (= (w i64) (call.rt (sym rt_w1d_in_nursery) x)) (= (c b1) (l.eq w (i 0))) (br c (bno) (byes))) (block byes () (ret (i 1))) (block bno () (ret (i 0)))) (func inn_cold ((x i64)) -> (i64) (attrs (effects)) (block entry ((x i64)) (jump (bc))) (block bc () (attrs cold) (= (w i64) (call.rt (sym rt_w1d_in_nursery) x)) (= (c b1) (l.eq w (i 0))) (br c (bno) (byes))) (block byes () (ret (i 1))) (block bno () (ret (i 0)))) (func inn_sp ((x i64)) -> (i64) (attrs (effects)) (block entry ((x i64)) (= (w i64) (call.rt (sym rt_w1d_in_nursery) x) (attr safepoint t)) (ret w))))")))
+         (ir-hot (nth 1 (xa-be-a64-compile-fn-opts (nth 0 (xa-air-mod-funcs m-inn)) (map) (map) cm2 nil t)))
+         (ir-cld (nth 1 (xa-be-a64-compile-fn-opts (nth 1 (xa-air-mod-funcs m-inn)) (map) (map) cm2 nil t)))
+         (ir-sp (nth 1 (xa-be-a64-compile-fn-opts (nth 2 (xa-air-mod-funcs m-inn)) (map) (map) cm2 nil t))))
+    (and (fx= (xa-be-a64-ir-count-op-loop ir-lc 'movz 0) 2)
+         (fx= (xa-be-a64-ir-count-op-loop ir-smc 'add-i 0) 2)
+         (fx= (xa-be-a64-ir-count-op-loop ir-adr 'add-i 0) 2)
+         (fx= (xa-be-a64-ir-count-op-loop ir-br 'add-i 0) 2)
+         (fx= (xa-be-a64-ir-count-op-loop ir-bl2 'add-i 0) 2)
+         (fx= (xa-be-a64-ir-count-op-loop ir-ad2 'add-i 0) 2)
+         (fx= (xa-be-a64-ir-count-op-loop ir-u64 'add-i 0) 2)
+         (null (car bad-hdr))
+         (null (car bad-unk))
+         (null (car bad-eor))
+         (null (car bad-lbl1))
+         (null (car bad-lbl2))
+         (null (car bad-movk))
+         (null (car bad-sh))
+         (null (car bad-stp))
+         (xa-be-a64-lh-slice-ok-p v-big 0 256 t)
+         (not (xa-be-a64-lh-slice-ok-p v-big 0 257 t))
+         (not (xa-be-a64-ir-has-op-p ir-sw2 'add-r-lsl))
+         (xa-be-a64-ir-has-op-p ir-sw3 'add-r-lsl)
+         (xa-be-a64-ir-has-exact-op-p ir-hot '(ldp-off 16 17 28 2))
+         (xa-be-a64-ir-has-exact-op-p ir-hot '(cmp-r 0 17))
+         (not (xa-be-a64-ir-has-exact-op-p ir-hot '(bl "rt_w1d_in_nursery")))
+         (xa-be-a64-ir-has-exact-op-p ir-cld '(bl "rt_w1d_in_nursery"))
+         (xa-be-a64-ir-has-exact-op-p ir-sp '(bl "rt_w1d_in_nursery")))))
+
 
 ;; Pin that an AArch64 flag-256 cold-safepoint `call.rt rt_b_vec_make` with an empty save plan stays call-only.
 (def- xa-be-a64-selftest-cold-vecmake-ok ()

@@ -1197,18 +1197,20 @@
     (xa-air-r19sb-rounds fn 4)))
 
 ;; ============================================================================
-;; R19-1: General-Purpose 4-Wide AVX2 Lockstep Outer-Loop Early-Exit `f64` Vectorizer
-;;   (`xa-air-opt-r19-simd-early-exit-fn`)
+;; R19-1: General-Purpose Lockstep Outer-Loop Early-Exit `f64` Vectorizer
+;;   (`xa-air-opt-r19-simd-early-exit-fn` / `-tgt`)
 ;;   Recognizes any pure counted outer loop `H_out(x, state...)` whose body computes a pure `f64` seed
 ;;   `seed(x)`, executes a pure counted early-exit `f64` recurrence loop `H_in` (only `l.fadd`/`l.fsub`/
 ;;   `l.fmul`/`l.bitcast` + one `l.fcmp ogt|olt` early exit returning constant `c_esc` vs `c_lim`), and
 ;;   feeds the result into a pure acyclic post-body DAG `P` returning to `H_out`.
-;;   Emits a runtime-CPUID-gated (`lv-avx2`, `l.cpu.has avx2-fma`) 4-wide `(vec f64 4)` lockstep loop:
-;;     - Monotone escape bitmask `m_all = l.or(m_prev, v.movemask(v.cmpgt(...)))` exits when `m_all == 15`
-;;       or `iv >= iv_lim` (100% IEEE-754 bit-exact even if already-escaped lanes later overflow to Inf/NaN!).
-;;     - Overflow-free outer guard (`lim >= 4*step`, `x <= lim - 4*step`) with `v.zeroupper` into the
-;;       untouched original scalar loop for tail iterations (`0..3`) and `!avx2` / AArch64 / Wasm32 / Win64!
-;;     - Clones `P` 4 times (`P_0 -> P_1 -> P_2 -> P_3 -> vh`), making ZERO assumptions about the outer
+;;   Emits either a runtime-CPUID-gated (`lv-avx2`, `l.cpu.has avx2-fma`) 4-wide `(vec f64 4)` loop on
+;;   x86-64 or a baseline ARMv8.0 NEON 2-wide `(vec f64 2)` loop on AArch64 (`tgt-a64`):
+;;     - Monotone escape bitmask `m_all = l.or(m_prev, v.movemask(v.cmpgt(...)))` exits when all lanes
+;;       escape (`15` on 4-wide AVX2, `3` on 2-wide NEON) or `iv >= iv_lim` (100% IEEE-754 bit-exact even
+;;       if already-escaped lanes later overflow to Inf/NaN!).
+;;     - Overflow-free outer guard (`lim >= W*step`, `x <= lim - W*step`) with `v.zeroupper` (x86-64)
+;;       into the untouched original scalar loop for tail iterations (`0..W-1`) and `!avx2`/Wasm32/Win64.
+;;     - Clones `P` `W` times (`P_0 -> ... -> P_{W-1} -> vh`), making ZERO assumptions about the outer
 ;;       accumulator or bit-packing logic!
 ;; ============================================================================
 
@@ -1456,39 +1458,39 @@
     (let ((a (car ops)))
       (xa-air-r19ve-ops-varset (cdr ops) (if (eq (xa-air-v-op-tag a) 'var) (put m (xa-air-v-op-arg1 a) t) m)))))
 
-;; Emit `(v.broadcast (type (vec f64 4)) v)` for every var in `inv-f64s` -> `(insts-rev . vmap)`.
-(def- xa-air-r19ve-bcast-invs (invs csm vmap acc)
+;; Emit `(v.broadcast (type (vec f64 w)) v)` for every var in `inv-f64s` -> `(insts-rev . vmap)`.
+(def- xa-air-r19ve-bcast-invs (invs csm vty vmap acc)
   (if (null invs) (cons acc vmap)
     (let* ((vn (car invs)) (src-op (let ((m (get csm vn))) (if (null m) (xa-air-vop vn) m)))
-           (bnm (cat "_r19b_" vn)) (v4 (list 'vec "f64" 4))
-           (bi (xa-air-mk-i2 bnm v4 "v.broadcast" (xa-air-top v4) src-op)))
-      (xa-air-r19ve-bcast-invs (cdr invs) csm (put vmap vn (xa-air-vop bnm)) (cons bi acc)))))
+           (bnm (cat "_r19b_" vn))
+           (bi (xa-air-mk-i2 bnm vty "v.broadcast" (xa-air-top vty) src-op)))
+      (xa-air-r19ve-bcast-invs (cdr invs) csm vty (put vmap vn (xa-air-vop bnm)) (cons bi acc)))))
 
 ;; Vectorize `in-body` insts `0..n-2` (`l.fadd->v.add`, `l.fsub->v.sub`, `l.fmul->v.mul`, `l.bitcast->v.broadcast`).
-(def- xa-air-r19ve-vec-body ((iv vec) (i i64) (n i64) vmap acc)
+(def- xa-air-r19ve-vec-body ((iv vec) (i i64) (n i64) vty vmap acc)
   (if (fx>= i n) (cons (reverse acc) vmap)
     (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins)))
            (dnm (xa-air-v-dst-name (car (xa-air-inst-dsts ins))))
-           (v4 (list 'vec "f64" 4)) (vnm (cat "_r19v_" dnm)))
+           (vnm (cat "_r19v_" dnm)))
       (if (equal op "l.bitcast")
         (let* ((snm (cat "_r19vs_" dnm))
                (i0 (xa-air-mk-inst (list (list snm "f64")) "l.bitcast" (xa-air-inst-args ins) nil (xa-air-inst-src ins) nil))
-               (i1 (xa-air-mk-inst (list (list vnm v4)) "v.broadcast" (list (xa-air-top v4) (xa-air-vop snm)) nil (xa-air-inst-src ins) nil)))
-          (xa-air-r19ve-vec-body iv (fx+ i 1) n (put vmap dnm (xa-air-vop vnm)) (cons i1 (cons i0 acc))))
+               (i1 (xa-air-mk-inst (list (list vnm vty)) "v.broadcast" (list (xa-air-top vty) (xa-air-vop snm)) nil (xa-air-inst-src ins) nil)))
+          (xa-air-r19ve-vec-body iv (fx+ i 1) n vty (put vmap dnm (xa-air-vop vnm)) (cons i1 (cons i0 acc))))
         (let* ((vop (cond ((equal op "l.fadd") "v.add") ((equal op "l.fsub") "v.sub") (t "v.mul")))
                (nas (xa-air-opt-subst-ops (xa-air-inst-args ins) vmap nil))
-               (vi (xa-air-mk-inst (list (list vnm v4)) vop nas nil (xa-air-inst-src ins) nil)))
-          (xa-air-r19ve-vec-body iv (fx+ i 1) n (put vmap dnm (xa-air-vop vnm)) (cons vi acc)))))))
+               (vi (xa-air-mk-inst (list (list vnm vty)) vop nas nil (xa-air-inst-src ins) nil)))
+          (xa-air-r19ve-vec-body iv (fx+ i 1) n vty (put vmap dnm (xa-air-vop vnm)) (cons vi acc)))))))
 
-(def- xa-air-r19ve-hin-vparams (ps in-args (j i64) (iv-i i64) vmap p-acc a-acc)
+(def- xa-air-r19ve-hin-vparams (ps in-args (j i64) (iv-i i64) vty vmap p-acc a-acc)
   (cond
     ((null ps) (list (reverse p-acc) vmap (reverse a-acc)))
-    ((fx= j iv-i) (xa-air-r19ve-hin-vparams (cdr ps) (cdr in-args) (fx+ j 1) iv-i vmap p-acc a-acc))
+    ((fx= j iv-i) (xa-air-r19ve-hin-vparams (cdr ps) (cdr in-args) (fx+ j 1) iv-i vty vmap p-acc a-acc))
     (t
      (let* ((pnm (xa-air-v-param-name (car ps))) (vnm (cat "_r19vp_" pnm))
             (ia (car in-args)) (iva (get vmap (xa-air-v-op-arg1 ia))))
-       (xa-air-r19ve-hin-vparams (cdr ps) (cdr in-args) (fx+ j 1) iv-i
-         (put vmap pnm (xa-air-vop vnm)) (cons (list vnm (list 'vec "f64" 4)) p-acc) (cons iva a-acc))))))
+       (xa-air-r19ve-hin-vparams (cdr ps) (cdr in-args) (fx+ j 1) iv-i vty
+         (put vmap pnm (xa-air-vop vnm)) (cons (list vnm vty) p-acc) (cons iva a-acc))))))
 
 (def- xa-air-r19ve-latch-vargs (orig-args (j i64) (iv-i i64) vmap acc)
   (cond
@@ -1518,7 +1520,7 @@
       (xa-air-r19ve-clone-p-iv-m iv (fx+ i 1) n sfx (put vren dnm (xa-air-vop (cat sfx dnm)))))))
 
 (def- xa-air-r19ve-clone-p-blk ((pb i64) (post-b i64) (blks vec) (hnm str) (xnm str) x-val-p def-m inv-m
-                                (j i64) p-entry-ps vren bren (next-tgt str) (vtos-nm str))
+                                (j i64) (w i64) p-entry-ps vren bren (next-tgt str) (vtos-nm str))
   (let* ((blk (vec-ref blks pb)) (bnm (str (xa-air-blk-name blk)))
          (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
          (top (str (xa-air-term-op tm))) (tas (xa-air-term-args tm))
@@ -1528,16 +1530,16 @@
                        (is-step (fx> (xa-air-r19ve-next-x-step (car oas) xnm x-val-p def-m inv-m) 0))
                        (ras (xa-air-opt-subst-ops oas vren nil)))
                   (if is-step
-                    (xa-air-mk-term "jump" (list (xa-air-bref next-tgt (if (fx< j 3) (cdr ras) ras))) (xa-air-term-src tm) nil)
+                    (xa-air-mk-term "jump" (list (xa-air-bref next-tgt (if (fx< j (fx- w 1)) (cdr ras) ras))) (xa-air-term-src tm) nil)
                     (xa-air-mk-term "jump" (list (xa-air-bref vtos-nm ras)) (xa-air-term-src tm) nil)))
                 (xa-air-opt-bw-ren-term tm vren bren "" nil))))
     (xa-air-mk-blk -1 (get bren bnm) (if (fx= pb post-b) p-entry-ps nil) niv ntm nil)))
 
 (def- xa-air-r19ve-clone-p-lane (p-blks (post-b i64) (blks vec) (hnm str) (xnm str) x-val-p def-m inv-m
-                                 (j i64) p-entry-ps vren bren (next-tgt str) (vtos-nm str) acc)
+                                 (j i64) (w i64) p-entry-ps vren bren (next-tgt str) (vtos-nm str) acc)
   (if (null p-blks) (reverse acc)
-    (xa-air-r19ve-clone-p-lane (cdr p-blks) post-b blks hnm xnm x-val-p def-m inv-m j p-entry-ps vren bren next-tgt vtos-nm
-      (cons (xa-air-r19ve-clone-p-blk (car p-blks) post-b blks hnm xnm x-val-p def-m inv-m j p-entry-ps vren bren next-tgt vtos-nm) acc))))
+    (xa-air-r19ve-clone-p-lane (cdr p-blks) post-b blks hnm xnm x-val-p def-m inv-m j w p-entry-ps vren bren next-tgt vtos-nm
+      (cons (xa-air-r19ve-clone-p-blk (car p-blks) post-b blks hnm xnm x-val-p def-m inv-m j w p-entry-ps vren bren next-tgt vtos-nm) acc))))
 
 (def- xa-air-r19ve-emit-lane-res ((j i64) (mfin str) (r-ty str) c-esc c-lim acc)
   (let* ((sn (cat "_r19m_s" (str j))) (an (cat "_r19m_a" (str j)))
@@ -1550,15 +1552,15 @@
          (a1 (if (null i0) acc (cons i0 acc))))
     (cons rn (cons i3 (cons i2 (cons i1 a1))))))
 
-(def- xa-air-r19ve-build-pl ((j i64) p-blks (post-b i64) (blks vec) (hnm str) (xnm str) (p0-nm str) (p-rnm str)
+(def- xa-air-r19ve-build-pl ((j i64) (w i64) p-blks (post-b i64) (blks vec) (hnm str) (xnm str) (p0-nm str) (p-rnm str)
                              st-ps x-val-p def-m inv-m (xj-nm str) (xj-vnm str) (rj-nm str) (next-tgt str) (vtos-nm str))
   (let* ((sfx (cat "_r19p" (str j) "_"))
          (pr (xa-air-r19ve-clone-p-ps st-ps sfx (map) nil))
          (v0 (put (put (put (cdr pr) xnm (xa-air-vop xj-nm)) p0-nm (xa-air-vop xj-vnm)) p-rnm (xa-air-vop rj-nm)))
          (ms (xa-air-r19ve-clone-p-maps p-blks blks sfx v0 (map))))
-    (xa-air-r19ve-clone-p-lane p-blks post-b blks hnm xnm x-val-p def-m inv-m j (car pr) (car ms) (cdr ms) next-tgt vtos-nm nil)))
+    (xa-air-r19ve-clone-p-lane p-blks post-b blks hnm xnm x-val-p def-m inv-m j w (car pr) (car ms) (cdr ms) next-tgt vtos-nm nil)))
 
-(def- xa-air-r19ve-emit-pre ((blks vec) m)
+(def- xa-air-r19ve-emit-pre ((blks vec) m a64-p)
   (let* ((pre-b (nth 0 m)) (h-out (nth 1 m)) (seed-b (nth 2 m)) (in-pre (nth 3 m))
          (lim-v (nth 13 m)) (step (nth 14 m)) (inv-f64s (nth 23 m)) (tnt-m (nth 24 m))
          (b-pre (vec-ref blks pre-b)) (b-hout (vec-ref blks h-out)) (b-seed (vec-ref blks seed-b))
@@ -1574,23 +1576,29 @@
          (c0 (xa-air-r19ve-collect-consts siv 0 sn tnt-m need0 (map) nil))
          (c1 (if (null ip-iv) c0
                (xa-air-r19ve-collect-consts ip-iv 0 (vec-len ip-iv) (map) need0 (cdr c0) (car c0))))
-         (bc (xa-air-r19ve-bcast-invs inv-f64s (cdr c1) (map) (car c1)))
-         (step4 (fx* 4 step))
-         (vpre-iv (xa-air-list-to-vec (reverse (cons (xa-air-mk-i2 "_r19v_lim" "i64" "l.sub" (xa-air-vop lim-v) (xa-air-iop step4)) (car bc)))))
+         (w (if a64-p 2 4))
+         (vty (list 'vec "f64" w))
+         (bc (xa-air-r19ve-bcast-invs inv-f64s (cdr c1) vty (map) (car c1)))
+         (stepw (fx* w step))
+         (vpre-iv (xa-air-list-to-vec (reverse (cons (xa-air-mk-i2 "_r19v_lim" "i64" "l.sub" (xa-air-vop lim-v) (xa-air-iop stepw)) (car bc)))))
          (b-vpre (xa-air-mk-blk -1 "_r19v_pre" nil vpre-iv (xa-air-mk-jmp (xa-air-bref "_r19v_hdr" init-args)) nil))
-         (b-sel (xa-air-mk-blk -1 "_r19v_sel" nil
-                  (vec (xa-air-mk-u1 "_r19v_hx" "b1" "l.cpu.has" '(imm-sym "avx2-fma")))
-                  (xa-air-mk-term "br" (list '(var "_r19v_hx") (xa-air-bref0 "_r19v_grd") pre-ref) nil nil) (list "lv-avx2")))
+         (b-sel (if a64-p nil
+                  (xa-air-mk-blk -1 "_r19v_sel" nil
+                    (vec (xa-air-mk-u1 "_r19v_hx" "b1" "l.cpu.has" '(imm-sym "avx2-fma")))
+                    (xa-air-mk-term "br" (list '(var "_r19v_hx") (xa-air-bref0 "_r19v_grd") pre-ref) nil nil) (list "lv-avx2"))))
          (b-vgrd (xa-air-mk-blk -1 "_r19v_grd" nil
-                   (vec (xa-air-mk-i2 "_r19v_gv" "b1" "l.ge" (xa-air-vop lim-v) (xa-air-iop step4)))
+                   (vec (xa-air-mk-i2 "_r19v_gv" "b1" "l.ge" (xa-air-vop lim-v) (xa-air-iop stepw)))
                    (xa-air-mk-term "br" (list '(var "_r19v_gv") (xa-air-bref0 "_r19v_pre") pre-ref) nil nil) nil))
          (b-pre1 (xa-air-mk-blk pre-b (xa-air-blk-name b-pre) (xa-air-blk-params b-pre) (xa-air-blk-insts b-pre)
-                   (xa-air-mk-term "jump" (list (xa-air-bref0 "_r19v_sel")) (xa-air-term-src (xa-air-blk-term b-pre)) nil) (xa-air-blk-attrs b-pre))))
+                   (xa-air-mk-term "jump" (list (xa-air-bref0 (if a64-p "_r19v_grd" "_r19v_sel")))
+                     (xa-air-term-src (xa-air-blk-term b-pre)) nil) (xa-air-blk-attrs b-pre))))
     (list b-pre1 b-sel b-vgrd b-vpre (cdr c1) (cdr bc) b-hout)))
 
-;; Emit the complete `lv-avx2` 4-wide lockstep vectorized function from verified match record `m`.
+;; Emit the complete lockstep vectorized function (2-wide native NEON on AArch64, 4-wide `lv-avx2` on x86-64).
 (def xa-air-r19ve-emit (fn (blks vec) (nb i64) m)
-  (let* ((ep (xa-air-r19ve-emit-pre blks m))
+  (let* ((a64-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "tgt-a64"))
+         (w (if a64-p 2 4)) (v2 (list 'vec "f64" 2)) (vty (list 'vec "f64" w))
+         (ep (xa-air-r19ve-emit-pre blks m a64-p))
          (b-pre1 (nth 0 ep)) (b-sel (nth 1 ep)) (b-vgrd (nth 2 ep)) (b-vpre (nth 3 ep))
          (csm (nth 4 ep)) (bmap (nth 5 ep)) (b-hout (nth 6 ep))
          (pre-b (nth 0 m)) (seed-b (nth 2 m)) (in-pre (nth 3 m)) (h-in (nth 4 m))
@@ -1615,25 +1623,27 @@
                  (xa-air-mk-term "br" (list '(var "_r19vh_ok") (xa-air-bref0 "_r19v_bdy") (xa-air-bref "_r19v_tos" vh-pvars)) nil nil)
                  (list "loop-header")))
          (vt-pr (xa-air-r19ve-clone-p-ps ps-out "_r19vt_" (map) nil))
-         (b-vtos (xa-air-mk-blk -1 "_r19v_tos" (car vt-pr) (vec (xa-air-mk-i0 "v.zeroupper" nil))
+         (b-vtos (xa-air-mk-blk -1 "_r19v_tos" (car vt-pr) (if a64-p (vec) (vec (xa-air-mk-i0 "v.zeroupper" nil)))
                    (xa-air-mk-jmp (xa-air-bref hnm (xa-air-r16a4-pvars (car vt-pr) nil))) nil))
-         ;; `b-vb`: 4 scalar seeds -> pack `(vec f64 4)`!
          (xi1 (xa-air-mk-i2 "_r19v_x1" "i64" "l.add" (xa-air-vop vl0-nm) (xa-air-iop step)))
-         (xi2 (xa-air-mk-i2 "_r19v_x2" "i64" "l.add" (xa-air-vop vl0-nm) (xa-air-iop (fx* 2 step))))
-         (xi3 (xa-air-mk-i2 "_r19v_x3" "i64" "l.add" (xa-air-vop vl0-nm) (xa-air-iop (fx* 3 step))))
          (siv (xa-air-blk-insts b-seed)) (sn (vec-len siv))
          (sd0 (xa-air-r19ve-clone-seed siv 0 sn "0" tnt-m (put csm xnm (xa-air-vop vl0-nm)) nil))
          (sd1 (xa-air-r19ve-clone-seed siv 0 sn "1" tnt-m (put csm xnm '(var "_r19v_x1")) nil))
-         (sd2 (xa-air-r19ve-clone-seed siv 0 sn "2" tnt-m (put csm xnm '(var "_r19v_x2")) nil))
-         (sd3 (xa-air-r19ve-clone-seed siv 0 sn "3" tnt-m (put csm xnm '(var "_r19v_x3")) nil))
-         (v2 (list 'vec "f64" 2)) (v4 (list 'vec "f64" 4))
-         (pk-is (list (xa-air-mk-i1 "_r19v_plo" v2 "v.pack" (list (xa-air-top v2) (get (cdr sd0) sd-v) (get (cdr sd1) sd-v)))
-                      (xa-air-mk-i1 "_r19v_phi" v2 "v.pack" (list (xa-air-top v2) (get (cdr sd2) sd-v) (get (cdr sd3) sd-v)))
-                      (xa-air-mk-i1 "_r19v_sd" v4 "v.pack" (list (xa-air-top v4) '(var "_r19v_plo") '(var "_r19v_phi")))))
+         (vb-is (if a64-p
+                  (xa-append-fast (list xi1)
+                    (xa-append-fast (car sd0) (xa-append-fast (car sd1)
+                      (list (xa-air-mk-i1 "_r19v_sd" v2 "v.pack" (list (xa-air-top v2) (get (cdr sd0) sd-v) (get (cdr sd1) sd-v)))))))
+                  (let* ((xi2 (xa-air-mk-i2 "_r19v_x2" "i64" "l.add" (xa-air-vop vl0-nm) (xa-air-iop (fx* 2 step))))
+                         (xi3 (xa-air-mk-i2 "_r19v_x3" "i64" "l.add" (xa-air-vop vl0-nm) (xa-air-iop (fx* 3 step))))
+                         (sd2 (xa-air-r19ve-clone-seed siv 0 sn "2" tnt-m (put csm xnm '(var "_r19v_x2")) nil))
+                         (sd3 (xa-air-r19ve-clone-seed siv 0 sn "3" tnt-m (put csm xnm '(var "_r19v_x3")) nil))
+                         (pk-is (list (xa-air-mk-i1 "_r19v_plo" v2 "v.pack" (list (xa-air-top v2) (get (cdr sd0) sd-v) (get (cdr sd1) sd-v)))
+                                      (xa-air-mk-i1 "_r19v_phi" v2 "v.pack" (list (xa-air-top v2) (get (cdr sd2) sd-v) (get (cdr sd3) sd-v)))
+                                      (xa-air-mk-i1 "_r19v_sd" vty "v.pack" (list (xa-air-top vty) '(var "_r19v_plo") '(var "_r19v_phi"))))))
+                    (xa-append-fast (list xi1 xi2 xi3) (xa-append-fast (car sd0) (xa-append-fast (car sd1) (xa-append-fast (car sd2) (xa-append-fast (car sd3) pk-is))))))))
          (in-pre-blk (if (fx>= in-pre 0) (vec-ref blks in-pre) b-seed))
          (hin-init-args (xa-air-v-op-arg2 (car (xa-air-term-args (xa-air-blk-term in-pre-blk)))))
-         (vp-r (xa-air-r19ve-hin-vparams (xa-air-blk-params b-hin) hin-init-args 0 iv-i (put bmap sd-v '(var "_r19v_sd")) nil nil))
-         (vb-is (xa-append-fast (list xi1 xi2 xi3) (xa-append-fast (car sd0) (xa-append-fast (car sd1) (xa-append-fast (car sd2) (xa-append-fast (car sd3) pk-is))))))
+         (vp-r (xa-air-r19ve-hin-vparams (xa-air-blk-params b-hin) hin-init-args 0 iv-i vty (put bmap sd-v '(var "_r19v_sd")) nil nil))
          (b-vb (xa-air-mk-blk -1 "_r19v_bdy" nil (xa-air-list-to-vec vb-is)
                  (xa-air-mk-jmp (xa-air-bref "_r19v_inh" (xa-append-fast (nth 2 vp-r) (list (xa-air-iop iv0) '(imm-i 0))))) nil))
          (vinh-ps (xa-append-fast (nth 0 vp-r) (list (list "_r19v_iv" "i64") (list "_r19v_mk" "i64"))))
@@ -1642,15 +1652,15 @@
                    (xa-air-mk-term "br" (list '(var "_r19v_ic") (xa-air-bref "_r19v_ind" (list '(var "_r19v_mk"))) (xa-air-bref0 "_r19v_inb")) nil nil)
                    (list "loop-header")))
          (ib-iv (xa-air-blk-insts b-ib)) (ib-n (fx- (vec-len ib-iv) 1))
-         (vbr (xa-air-r19ve-vec-body ib-iv 0 ib-n (nth 1 vp-r) nil))
+         (vbr (xa-air-r19ve-vec-body ib-iv 0 ib-n vty (nth 1 vp-r) nil))
          (vm2 (cdr vbr))
          (vl-op (car (xa-air-opt-subst-ops (list cmp-l) vm2 nil)))
          (vr-op (car (xa-air-opt-subst-ops (list cmp-r) vm2 nil)))
          (cmp-as (if (equal cmp-op "ogt") (list vl-op vr-op) (list vr-op vl-op)))
-         (tail-is (list (xa-air-mk-i1 "_r19v_gt" v4 "v.cmpgt" cmp-as)
-                        (xa-air-mk-i2 "_r19v_cm" "i64" "v.movemask" (xa-air-top v4) '(var "_r19v_gt"))
+         (tail-is (list (xa-air-mk-i1 "_r19v_gt" vty "v.cmpgt" cmp-as)
+                        (xa-air-mk-i2 "_r19v_cm" "i64" "v.movemask" (xa-air-top vty) '(var "_r19v_gt"))
                         (xa-air-mk-i2 "_r19v_am" "i64" "l.or" '(var "_r19v_mk") '(var "_r19v_cm"))
-                        (xa-air-mk-i2 "_r19v_a15" "b1" "l.eq" '(var "_r19v_am") '(imm-i 15))))
+                        (xa-air-mk-i2 "_r19v_a15" "b1" "l.eq" '(var "_r19v_am") (xa-air-iop (if a64-p 3 15)))))
          (b-vinb (xa-air-mk-blk -1 "_r19v_inb" nil (xa-air-list-to-vec (xa-append-fast (car vbr) tail-is))
                    (xa-air-mk-term "br" (list '(var "_r19v_a15") (xa-air-bref "_r19v_ind" (list '(var "_r19v_am"))) (xa-air-bref0 "_r19v_inl")) nil nil) nil))
          (il-args (xa-air-v-op-arg2 (car (xa-air-term-args (xa-air-blk-term b-il)))))
@@ -1663,27 +1673,34 @@
          (cl-op (if (null cl-i) (cdr lim-ex) '(var "_r19v_cl")))
          (di0 (let* ((a0 (if (null ce-i) nil (list (xa-air-mk-inst (list (list "_r19v_ce" p-rty)) "h.const" (xa-air-inst-args ce-i) (xa-air-inst-facts ce-i) nil nil))))
                      (a1 (if (null cl-i) a0 (cons (xa-air-mk-inst (list (list "_r19v_cl" p-rty)) "h.const" (xa-air-inst-args cl-i) (xa-air-inst-facts cl-i) nil nil) a0))))
-                (if x-val-p
-                  (cons (xa-air-mk-inst (list (list "_r19v_x3v" "val")) "l.fix.word" (list '(var "_r19v_x3")) nil nil (list (list "tag0" t)))
-                    (cons (xa-air-mk-inst (list (list "_r19v_x2v" "val")) "l.fix.word" (list '(var "_r19v_x2")) nil nil (list (list "tag0" t)))
-                      (cons (xa-air-mk-inst (list (list "_r19v_x1v" "val")) "l.fix.word" (list '(var "_r19v_x1")) nil nil (list (list "tag0" t))) a1)))
-                  a1)))
+                (cond
+                  ((not x-val-p) a1)
+                  (a64-p (cons (xa-air-mk-inst (list (list "_r19v_x1v" "val")) "l.fix.word" (list '(var "_r19v_x1")) nil nil (list (list "tag0" t))) a1))
+                  (t (cons (xa-air-mk-inst (list (list "_r19v_x3v" "val")) "l.fix.word" (list '(var "_r19v_x3")) nil nil (list (list "tag0" t)))
+                       (cons (xa-air-mk-inst (list (list "_r19v_x2v" "val")) "l.fix.word" (list '(var "_r19v_x2")) nil nil (list (list "tag0" t)))
+                         (cons (xa-air-mk-inst (list (list "_r19v_x1v" "val")) "l.fix.word" (list '(var "_r19v_x1")) nil nil (list (list "tag0" t))) a1)))))))
          (lr0 (xa-air-r19ve-emit-lane-res 0 "_r19v_mf" p-rty ce-op cl-op di0))
          (lr1 (xa-air-r19ve-emit-lane-res 1 "_r19v_mf" p-rty ce-op cl-op (cdr lr0)))
-         (lr2 (xa-air-r19ve-emit-lane-res 2 "_r19v_mf" p-rty ce-op cl-op (cdr lr1)))
-         (lr3 (xa-air-r19ve-emit-lane-res 3 "_r19v_mf" p-rty ce-op cl-op (cdr lr2)))
          (post-nm (str (xa-air-blk-name b-post)))
-         (b-vind (xa-air-mk-blk -1 "_r19v_ind" (list (list "_r19v_mf" "i64")) (xa-air-list-to-vec (reverse (cdr lr3)))
-                   (xa-air-mk-jmp (xa-air-bref (cat "_r19p0_" post-nm) (cdr vh-pvars))) nil))
-         (p0-blks (xa-air-r19ve-build-pl 0 p-blks post-b blks hnm xnm p0-nm p-rnm (cdr ps-out) x-val-p def-m inv-m vl0-nm vh-p0 (car lr0) (cat "_r19p1_" post-nm) "_r19v_tos"))
-         (p1-blks (xa-air-r19ve-build-pl 1 p-blks post-b blks hnm xnm p0-nm p-rnm (cdr ps-out) x-val-p def-m inv-m "_r19v_x1" (if x-val-p "_r19v_x1v" "_r19v_x1") (car lr1) (cat "_r19p2_" post-nm) "_r19v_tos"))
-         (p2-blks (xa-air-r19ve-build-pl 2 p-blks post-b blks hnm xnm p0-nm p-rnm (cdr ps-out) x-val-p def-m inv-m "_r19v_x2" (if x-val-p "_r19v_x2v" "_r19v_x2") (car lr2) (cat "_r19p3_" post-nm) "_r19v_tos"))
-         (p3-blks (xa-air-r19ve-build-pl 3 p-blks post-b blks hnm xnm p0-nm p-rnm (cdr ps-out) x-val-p def-m inv-m "_r19v_x3" (if x-val-p "_r19v_x3v" "_r19v_x3") (car lr3) "_r19v_hdr" "_r19v_tos"))
+         (p0-blks (xa-air-r19ve-build-pl 0 w p-blks post-b blks hnm xnm p0-nm p-rnm (cdr ps-out) x-val-p def-m inv-m vl0-nm vh-p0 (car lr0) (cat "_r19p1_" post-nm) "_r19v_tos"))
          (bv0 (xa-air-r2-apply-edits blks 0 nb (put (map) pre-b b-pre1) nil))
-         (extra (xa-append-fast (list b-sel b-vgrd b-vpre b-vh b-vtos b-vb b-vinh b-vinb b-vinl b-vind)
-                  (xa-append-fast p0-blks (xa-append-fast p1-blks (xa-append-fast p2-blks p3-blks)))))
-         (bv1 (xa-air-opt-licm-vec-append bv0 0 (vec-len bv0) extra nil)))
-    (xa-air-opt-lv-avx2-eff (xa-air-opt-rebuild-fn fn bv1))))
+         (tail-r (if a64-p
+                   (let* ((b-vind (xa-air-mk-blk -1 "_r19v_ind" (list (list "_r19v_mf" "i64")) (xa-air-list-to-vec (reverse (cdr lr1)))
+                                    (xa-air-mk-jmp (xa-air-bref (cat "_r19p0_" post-nm) (cdr vh-pvars))) nil))
+                          (p1-blks (xa-air-r19ve-build-pl 1 w p-blks post-b blks hnm xnm p0-nm p-rnm (cdr ps-out) x-val-p def-m inv-m "_r19v_x1" (if x-val-p "_r19v_x1v" "_r19v_x1") (car lr1) "_r19v_hdr" "_r19v_tos")))
+                     (xa-append-fast (list b-vgrd b-vpre b-vh b-vtos b-vb b-vinh b-vinb b-vinl b-vind) (xa-append-fast p0-blks p1-blks)))
+                   (let* ((lr2 (xa-air-r19ve-emit-lane-res 2 "_r19v_mf" p-rty ce-op cl-op (cdr lr1)))
+                          (lr3 (xa-air-r19ve-emit-lane-res 3 "_r19v_mf" p-rty ce-op cl-op (cdr lr2)))
+                          (b-vind (xa-air-mk-blk -1 "_r19v_ind" (list (list "_r19v_mf" "i64")) (xa-air-list-to-vec (reverse (cdr lr3)))
+                                    (xa-air-mk-jmp (xa-air-bref (cat "_r19p0_" post-nm) (cdr vh-pvars))) nil))
+                          (p1-blks (xa-air-r19ve-build-pl 1 w p-blks post-b blks hnm xnm p0-nm p-rnm (cdr ps-out) x-val-p def-m inv-m "_r19v_x1" (if x-val-p "_r19v_x1v" "_r19v_x1") (car lr1) (cat "_r19p2_" post-nm) "_r19v_tos"))
+                          (p2-blks (xa-air-r19ve-build-pl 2 w p-blks post-b blks hnm xnm p0-nm p-rnm (cdr ps-out) x-val-p def-m inv-m "_r19v_x2" (if x-val-p "_r19v_x2v" "_r19v_x2") (car lr2) (cat "_r19p3_" post-nm) "_r19v_tos"))
+                          (p3-blks (xa-air-r19ve-build-pl 3 w p-blks post-b blks hnm xnm p0-nm p-rnm (cdr ps-out) x-val-p def-m inv-m "_r19v_x3" (if x-val-p "_r19v_x3v" "_r19v_x3") (car lr3) "_r19v_hdr" "_r19v_tos")))
+                     (xa-append-fast (list b-sel b-vgrd b-vpre b-vh b-vtos b-vb b-vinh b-vinb b-vinl b-vind)
+                       (xa-append-fast p0-blks (xa-append-fast p1-blks (xa-append-fast p2-blks p3-blks)))))))
+         (bv1 (xa-air-opt-licm-vec-append bv0 0 (vec-len bv0) tail-r nil))
+         (fn1 (xa-air-opt-rebuild-fn fn bv1)))
+    (if a64-p fn1 (xa-air-opt-lv-avx2-eff fn1))))
 
 
 ;;; ---- O(B + E) RPO-Interval Dead-After Liveness Bound for PWF (`xa-air-opt-pwf-fn-ro`; moved from `src/air/opt/xa_air_opt_ipa.aln`) ----
