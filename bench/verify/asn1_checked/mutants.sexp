@@ -66,4 +66,40 @@
     ("A40_walk_skip_child_descent" "asn1_walk_loop_der_tree_sound"
       "(let (((st2 !i64-vec) (push-child-frame st1 depth elem-end strict-set cls tag)))\n                            (st-cont st2 vpos (+ depth 1) (- rem-items 1)))"
       "(st-cont st1 elem-end depth (- rem-items 1))")
-    ("A41_prim_drop_relative_oid" "asn1_prim_content_valid_exact" "((= tag 13) (asn1-oid-valid? buf pos n))" "((= tag 13) t)"))))
+    ("A41_prim_drop_relative_oid" "asn1_prim_content_valid_exact" "((= tag 13) (asn1-oid-valid? buf pos n))" "((= tag 13) t)")
+    ("A42_pc_bmpstring_like_29_prim" "asn1_universal_pc_ok_iff"
+      "((or (= tag 8) (= tag 11) (= tag 16) (= tag 17) (= tag 29)) (if pc t nil))"
+      "((or (= tag 8) (= tag 11) (= tag 16) (= tag 17)) (if pc t nil))")
+    ("A43_scan_tag_empty_code" "asn1_scan_tag_rejects_bad_bounds_and_empty"
+      "((= pos end) -2)\n      (t\n       (let* ((b0" "((= pos end) -4)\n      (t\n       (let* ((b0")
+    ("A44_scan_tag_bad_pc_code" "asn1_scan_tag_short_form_exact"
+      "(if (asn1-universal-pc-ok? cls low pc) (+ pos 1) -4)" "(if (asn1-universal-pc-ok? cls low pc) (+ pos 1) -2)")
+    ("A45_len_long_overrun_by_one" "asn1_scan_len_success_bounds_and_minimality"
+      "((> v (- end nx)) -3)" "((> v (- (+ end 1) nx)) -3)")
+    ("A46_utf8_overlong_4byte" "asn1_utf8_step_sound" "(>= b1 144)" "(>= b1 143)")
+    ("A47_printable_skips_last_byte" "asn1_printable_valid_exact"
+      "(printable-loop buf pos (+ pos n) n)" "(printable-loop buf pos (- (+ pos n) 1) n)")
+    ("A48_prim_drop_ia5" "asn1_prim_content_valid_sound" "((= tag 22) (asn1-ia5-valid? buf pos n))" "((= tag 22) t)")
+    ("A49_stack_len_off_by_one" "asn1_stack_len_exact" "(+ 4 (* max-depth 4))" "(+ 5 (* max-depth 4))")
+    ("A50_primitive_root_next_off_by_one" "asn1_validate_sound" "(st-ret st elem-end)" "(st-ret st (+ elem-end 1))")
+    ("A51_root_set_wrong_tag" "asn1_validate_der_tree_sound"
+      "(is-set (if (and strict-set (= cls 0) (= tag 17)) 1 0))"
+      "(is-set (if (and strict-set (= cls 0) (= tag 16)) 1 0))")
+    ("A52_valid_allows_trailing" "asn1_valid_der_tree_sound"
+      "(and (>= res 0) (= res (+ off n))))))" "(and (>= res 0) (<= res (+ off n))))))")
+    ("A53_encode_len_3byte_marker" "asn1_encode_len_roundtrip"
+      "(let* (((o0 !u8-vec) (put-u8 out wp 130))" "(let* (((o0 !u8-vec) (put-u8 out wp 131))")
+    ("A54_tlv_hdr_len_offset" "asn1_encode_tlv_hdr_roundtrip"
+      "(asn1-encode-len (put-u8 out wp tag-byte) (+ wp 1) content-len))))"
+      "(asn1-encode-len (put-u8 out wp tag-byte) (+ wp 2) content-len))))")
+    ("A55_encode_null_len_1" "asn1_encode_null_roundtrip"
+      "(put-u8 (put-u8 out wp 5) (+ wp 1) 0)" "(put-u8 (put-u8 out wp 5) (+ wp 1) 1)")
+    ("A56_i64_two_byte_range" "asn1_i64_content_len_and_wire_size_exact"
+      "((and (>= v -32768) (<= v 32767)) 2)" "((and (>= v -32768) (<= v 32768)) 2)")
+    ("A57_len_checked_rejects_5_bytes" "asn1_encode_checked_sound"
+      "(if (or (< sz 1) (> sz 5))\n        (res/Err \"asn1_checked: DER length out of range\")"
+      "(if (or (< sz 1) (> sz 4))\n        (res/Err \"asn1_checked: DER length out of range\")")
+    ("A58_i64_neg_magnitude_off_by_one" "asn1_encode_i64_guarded_61_correspondence"
+      "(m (if neg (- -1 v) v))" "(m (if neg (- 0 v) v))")
+    ("A59_i64_checked_rejects_10_bytes" "asn1_encode_i64_checked_guarded_61_correspondence"
+      "(if (or (< sz 3) (> sz 10))" "(if (or (< sz 3) (> sz 9))"))))

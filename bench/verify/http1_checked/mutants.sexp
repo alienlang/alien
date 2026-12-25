@@ -206,4 +206,13 @@
       "((not (= (get-u8 buf (+ pos 12)) 32)) -5)" "((not (= (get-u8 buf (+ pos 12)) 32)) (+ (* ver 1000) code))")
     ("H106_status_tab_after_ver" "http1_target_host_and_chunk_ext_strict"
       "((not (= (get-u8 buf (+ pos 8)) 32)) -5)" "((not (or (= (get-u8 buf (+ pos 8)) 32) (= (get-u8 buf (+ pos 8)) 9))) -5)")
-    ("H107_status_short_code" "http1_target_host_and_chunk_ext_strict" "((< (- cr pos) 12) -5)" "((< (- cr pos) 12) -4)"))))
+    ("H107_status_short_code" "http1_target_host_and_chunk_ext_strict" "((< (- cr pos) 12) -5)" "((< (- cr pos) 12) -4)")
+    ("H108_ctl_cr_accepted" "http1_ctl_always_rejected"
+      "(or (= b 9) (and (>= b 32) (<= b 126))" "(or (= b 9) (= b 13) (and (>= b 32) (<= b 126))")
+    ("H109_req_into_skips_flags" "http1_flags_out_of_range_rejected"
+      "(not (flags-valid? flags))\n              (< max-target 1)" "nil\n              (< max-target 1)")
+    ("H110_meta_rc_small_m2" "http1_meta_undersized_rejected"
+      "(< (i64-vec-len meta) 8) -1 (get-i64 meta 0)" "(< (i64-vec-len meta) 8) -2 (get-i64 meta 0)")
+    ("H111_req_cfg_error_code" "http1_all_15_error_codes_exact"
+      "(< max-body 0) (> max-body lim))\n        (meta-err meta -1)\n        (let* ((end (+ off n))\n               (capped (> n max-head-bytes))\n               (scan-end (if capped (+ off max-head-bytes) end))\n               (cr (find-crlf buf off scan-end end capped)))\n          (cond\n            ((< cr 0) (meta-err meta cr))\n            ((< cr off) (meta-err meta -2))\n            ((> (+ cr 2) scan-end) (meta-err meta -2))\n            (t\n             (let ((sp1"
+      "(< max-body 0) (> max-body lim))\n        (meta-err meta -2)\n        (let* ((end (+ off n))\n               (capped (> n max-head-bytes))\n               (scan-end (if capped (+ off max-head-bytes) end))\n               (cr (find-crlf buf off scan-end end capped)))\n          (cond\n            ((< cr 0) (meta-err meta cr))\n            ((< cr off) (meta-err meta -2))\n            ((> (+ cr 2) scan-end) (meta-err meta -2))\n            (t\n             (let ((sp1"))))

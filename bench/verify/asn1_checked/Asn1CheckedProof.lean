@@ -1138,9 +1138,36 @@ theorem asn1_prim_content_valid_exact (buf : List Int) (cls tag pos n : Int) :
 
 theorem asn1_prim_content_valid_sound (buf : List Int) (cls tag pos n : Int) (hok :
     asn1_checked_asn1_prim_content_valid_p_typed buf cls tag pos n = true) : DerPrimValid buf cls tag pos n := by
-  have hx := (asn1_prim_content_valid_exact buf cls tag pos n).1 hok
-  have (.intro hpos (.intro hn (.intro hfit hu))) := hx; refine (.intro hpos (.intro hn (.intro hfit (fun hcls => ?_))))
-  have h := hu hcls
+  -- the dispatcher is unfolded here, not through `asn1_prim_content_valid_exact`, so a change to it fails
+  -- this theorem itself
+  have hsp : asn1_checked_check_span_typed (aU8VecLenTyped buf) pos n = true := by
+    cases h : asn1_checked_check_span_typed (aU8VecLenTyped buf) pos n
+    . unfold asn1_checked_asn1_prim_content_valid_p_typed at hok
+      simp only [h, Bool.not_false, reduceDIte, Bool.false_eq_true] at hok
+    . rfl
+  have hs := (check_span_iff _ _ _).1 hsp
+  unfold asn1_checked_asn1_prim_content_valid_p_typed at hok
+  have hpos : 0 <= pos := hs.2.1
+  have hn : 0 <= n := hs.2.2.2.1
+  have hfit : pos + n <= aU8VecLenTyped buf := by omega
+  refine (.intro hpos (.intro hn (.intro hfit (fun hcls => ?_))))
+  have h : (tag = 1 -> asn1_checked_asn1_bool_valid_p_typed buf pos n = true) /\
+      (tag = 2 -> asn1_checked_asn1_int_valid_p_typed buf pos n = true) /\
+      (tag = 3 -> asn1_checked_asn1_bitstring_valid_p_typed buf pos n = true) /\
+      (tag = 5 -> asn1_checked_asn1_null_valid_p_typed buf pos n = true) /\
+      (tag = 6 -> asn1_checked_asn1_oid_valid_p_typed buf pos n = true) /\
+      (tag = 10 -> asn1_checked_asn1_int_valid_p_typed buf pos n = true) /\
+      (tag = 12 -> asn1_checked_asn1_utf8_valid_p_typed buf pos n = true) /\
+      (tag = 13 -> asn1_checked_asn1_oid_valid_p_typed buf pos n = true) /\
+      (tag = 19 -> asn1_checked_asn1_printable_valid_p_typed buf pos n = true) /\
+      (tag = 22 -> asn1_checked_asn1_ia5_valid_p_typed buf pos n = true) /\
+      (tag = 23 -> asn1_checked_asn1_utctime_valid_p_typed buf pos n = true) /\
+      (tag = 24 -> asn1_checked_asn1_gentime_valid_p_typed buf pos n = true) := by
+    subst hcls
+    repeat' apply And.intro
+    all_goals
+      intro ht; subst ht
+      simpa only [hsp, Bool.not_true, Bool.false_eq_true, decide_true, Int.reduceEq, reduceDIte] using hok
   refine (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ ?_)))))))))
   . intro ht; have hb := (asn1_bool_valid_exact buf pos n).1 (h.1 ht); exact (.intro hb.1 hb.2.2.2)
   . intro ht
@@ -2270,7 +2297,20 @@ theorem asn1_validate_der_tree_sound (buf : List Int) (off n maxDepth maxItems r
 theorem asn1_valid_der_tree_sound (buf : List Int) (off n maxDepth maxItems : Int) (strictSet : Bool) (hok :
     asn1_checked_asn1_valid_p_typed buf off n maxDepth maxItems strictSet = true) : 0 <= off /\ 0 < n /\ off + n <=
     aU8VecLenTyped buf /\ DerValidTree buf strictSet off (off + n) := by
-  have hv := (asn1_validate_bounds_and_guards buf [] off n maxDepth maxItems strictSet).2.2.1 hok
+  -- `asn1-valid?` is unfolded here, not through the guards lemma, so a change to it fails this theorem itself
+  have hv : 0 <= off /\ 0 < n /\ off + n <= aU8VecLenTyped buf /\
+      asn1_checked_asn1_validate_typed buf off n maxDepth maxItems strictSet = off + n := by
+    unfold asn1_checked_asn1_valid_p_typed at hok
+    by_cases h1 : off < 0
+    . simp only [h1, reduceDIte, Bool.false_eq_true] at hok
+    by_cases h2 : n <= 0
+    . simp only [h1, h2, reduceDIte, Bool.false_eq_true] at hok
+    cases h3 : asn1_checked_check_span_typed (aU8VecLenTyped buf) off n
+    . simp only [h1, h2, h3, Bool.not_false, reduceDIte, Bool.false_eq_true] at hok
+    . simp only [h1, h2, h3, Bool.not_true, Bool.false_eq_true, reduceDIte, Bool.and_eq_true,
+        decide_eq_true_eq] at hok
+      have := (check_span_iff _ _ _).1 h3
+      exact (.intro (by omega) (.intro (by omega) (.intro (by omega) hok.2)))
   have ht := asn1_validate_der_tree_sound buf off n maxDepth maxItems (off + n) strictSet hv.2.2.2 (by omega)
   exact (.intro hv.1 (.intro hv.2.1 (.intro hv.2.2.1 ht.2.2.2.2.2)))
 
@@ -2291,11 +2331,10 @@ private theorem ref_put_ne (xs : List Int) (wp j b : Int) (h0 : 0 <= wp) (hj : 0
     (asn1_checked_put_u8_typed xs wp b) j = aU8VecRefTyped xs j := by
   unfold asn1_checked_put_u8_typed; split <;> first | exact alien_u8Ref_set_ne xs wp j b h0 hj hne | rfl
 
-private theorem encode_len_core (out : List Int) (wp n : Int) (hn0 : 0 <= n) (hn1 : n <= 2147483647) (hwp0 : 0 <= wp)
+private theorem encode_len_frame (out : List Int) (wp n : Int) (hn0 : 0 <= n) (hn1 : n <= 2147483647) (hwp0 : 0 <= wp)
     (hfit : wp + x690LenSizeSpec n <= aU8VecLenTyped out) : let w := asn1_checked_asn1_encode_len_typed out wp n;
     let sz := x690LenSizeSpec n; aU8VecLenTyped w = aU8VecLenTyped out /\ (forall j, 0 <= j -> (j < wp \/ wp + sz <= j)
-    -> aU8VecRefTyped w j = aU8VecRefTyped out j) /\ (forall endv, wp + sz + n <= endv -> endv <= aU8VecLenTyped out ->
-    asn1_checked_asn1_scan_len_typed w wp endv = Asn1CheckedAsn1lenres.asn1_checked_asn1lenres n (wp + sz) 0) := by
+    -> aU8VecRefTyped w j = aU8VecRefTyped out j) := by
   dsimp only
   have hln := alien_u8Len_nonneg out
   have hc : (x690LenSizeSpec n = 1 /\ n < 128) \/ (x690LenSizeSpec n = 2 /\ 128 <= n /\ n < 256) \/
@@ -2314,9 +2353,33 @@ private theorem encode_len_core (out : List Int) (wp n : Int) (hn0 : 0 <= n) (hn
     intro j hj ho; rw [hE]; dsimp only; repeat' split
     all_goals first | rfl | (simp (disch := ((try simp only [put_u8_len]); omega)) only [get_put_ne, get_put_same,
         put_u8_len, ref_put_ne, alien_fdiv_pos_eq, alien_fmod_pos_eq])
-  generalize asn1_checked_asn1_encode_len_typed out wp n = w at hE hL hF |-
-  rcases hc with h | h | h | h | h <;> rw [h.1] at hsp hfit <;> simp only [h.1, hsp, reduceDIte, Int.reduceEq,
-    Bool.not_true, Bool.false_eq_true] at hE <;> refine And.intro hL (And.intro hF (fun endv he1 he2 => ?_)) <;>
+  exact And.intro hL hF
+
+theorem asn1_encode_len_roundtrip (out : List Int) (wp n endv : Int) (hn0 : 0 <= n) (hn1 : n <= 2147483647) (hwp0 : 0 <=
+    wp) (hfit : wp + x690LenSizeSpec n + n <= endv) (hend : endv <= aU8VecLenTyped out) :
+    let w := asn1_checked_asn1_encode_len_typed out wp n; let sz := x690LenSizeSpec n; aU8VecLenTyped w = aU8VecLenTyped
+    out /\ (forall j, 0 <= j -> (j < wp \/ wp + sz <= j) -> aU8VecRefTyped w j = aU8VecRefTyped out j) /\
+    asn1_checked_asn1_scan_len_typed w wp endv = Asn1CheckedAsn1lenres.asn1_checked_asn1lenres n (wp + sz) 0 := by
+  -- the scan proof is here, not in a lemma, so a change to the encoder or the scanner fails this theorem itself
+  have hfit' : wp + x690LenSizeSpec n <= aU8VecLenTyped out := by omega
+  have hfr := encode_len_frame out wp n hn0 hn1 hwp0 hfit'; dsimp only at hfr
+  refine And.intro hfr.1 (And.intro hfr.2 ?_)
+  have hfit0 := hfit'
+
+  have hln := alien_u8Len_nonneg out
+  have hc : (x690LenSizeSpec n = 1 /\ n < 128) \/ (x690LenSizeSpec n = 2 /\ 128 <= n /\ n < 256) \/
+      (x690LenSizeSpec n = 3 /\ 256 <= n /\ n < 65536) \/ (x690LenSizeSpec n = 4 /\ 65536 <= n /\ n < 16777216) \/
+      (x690LenSizeSpec n = 5 /\ 16777216 <= n) := by
+    unfold x690LenSizeSpec; repeat' split
+    all_goals omega
+  have hsp := (check_span_iff (aU8VecLenTyped out) wp (x690LenSizeSpec n)).mpr
+    (by rcases hc with h | h | h | h | h <;> omega)
+  have hE := asn1_checked_asn1_encode_len_typed.eq_1 out wp n; rw [asn1_len_size_exact n] at hE
+  have hL := hfr.1
+  revert hfit hend
+  generalize asn1_checked_asn1_encode_len_typed out wp n = w at hE hL |-
+  rcases hc with h | h | h | h | h <;> rw [h.1] at hsp hfit0 <;> simp only [h.1, hsp, reduceDIte, Int.reduceEq,
+    Bool.not_true, Bool.false_eq_true] at hE <;> intro he1 he2 <;>
     unfold asn1_checked_asn1_scan_len_typed asn1_checked_scan_len_next_typed asn1_checked_scan_len_val_typed
   . have g0 : asn1_checked_get_u8_typed w (wp) = n := by
       rw [hE]; (simp (disch := ((try simp only [put_u8_len]); omega)) only [get_put_ne, get_put_same, put_u8_len,
@@ -2384,12 +2447,14 @@ private theorem encode_len_core (out : List Int) (wp n : Int) (hn0 : 0 <= n) (hn
         decide_eq_false_iff_not]; simp (disch := omega) only [dite_eq_left, dite_eq_right]))
     all_goals first | rfl | (simp only [Asn1CheckedAsn1lenres.asn1_checked_asn1lenres.injEq, true_and, and_true]; omega)
 
-theorem asn1_encode_len_roundtrip (out : List Int) (wp n endv : Int) (hn0 : 0 <= n) (hn1 : n <= 2147483647) (hwp0 : 0 <=
-    wp) (hfit : wp + x690LenSizeSpec n + n <= endv) (hend : endv <= aU8VecLenTyped out) :
-    let w := asn1_checked_asn1_encode_len_typed out wp n; let sz := x690LenSizeSpec n; aU8VecLenTyped w = aU8VecLenTyped
-    out /\ (forall j, 0 <= j -> (j < wp \/ wp + sz <= j) -> aU8VecRefTyped w j = aU8VecRefTyped out j) /\
-    asn1_checked_asn1_scan_len_typed w wp endv = Asn1CheckedAsn1lenres.asn1_checked_asn1lenres n (wp + sz) 0 := by
-  have h := encode_len_core out wp n hn0 hn1 hwp0 (by omega); exact (.intro h.1 (.intro h.2.1 (h.2.2 endv hfit hend)))
+private theorem encode_len_core (out : List Int) (wp n : Int) (hn0 : 0 <= n) (hn1 : n <= 2147483647) (hwp0 : 0 <= wp)
+    (hfit : wp + x690LenSizeSpec n <= aU8VecLenTyped out) : let w := asn1_checked_asn1_encode_len_typed out wp n;
+    let sz := x690LenSizeSpec n; aU8VecLenTyped w = aU8VecLenTyped out /\ (forall j, 0 <= j -> (j < wp \/ wp + sz <= j)
+    -> aU8VecRefTyped w j = aU8VecRefTyped out j) /\ (forall endv, wp + sz + n <= endv -> endv <= aU8VecLenTyped out ->
+    asn1_checked_asn1_scan_len_typed w wp endv = Asn1CheckedAsn1lenres.asn1_checked_asn1lenres n (wp + sz) 0) := by
+  have hfr := encode_len_frame out wp n hn0 hn1 hwp0 hfit; dsimp only at hfr |-
+  exact And.intro hfr.1 (And.intro hfr.2 (fun endv he1 he2 =>
+    (asn1_encode_len_roundtrip out wp n endv hn0 hn1 hwp0 he1 he2).2.2))
 
 theorem asn1_encode_tlv_hdr_roundtrip (out : List Int) (wp tagByte contentLen endv : Int) (ht0 : 0 <= tagByte) (ht1 :
     tagByte <= 255) (hshort : tagByte % 32 < 31) (hpc : x690UniversalPcOkSpec (tagByte / 64) (tagByte % 32) (decide

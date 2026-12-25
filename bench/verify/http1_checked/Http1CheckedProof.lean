@@ -157,8 +157,10 @@ theorem http1_ctl_always_rejected (b : Int) (allowObs : Bool)
     http1_checked_http1_field_val_byte_p_typed b allowObs = false := by
   cases h : http1_checked_http1_field_val_byte_p_typed b allowObs
   . rfl
-  . have hr := (http1_field_val_byte_rfc9110_exact b allowObs).mp h
-    unfold Rfc9110FieldValByte at hr; omega
+  . -- Unfold the shipped predicate here, not only through the iff, so a changed body is rejected by this theorem.
+    unfold http1_checked_http1_field_val_byte_p_typed at h
+    cases allowObs <;> simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, Bool.false_eq_true,
+      false_and, true_and, or_false] at h <;> omega
 
 /-- Exact ASCII hexadecimal digit decoding for `0-9`, `A-F`, `a-f`, and `-1` otherwise. -/
 theorem http1_hex_val_exact (b : Int) :
@@ -270,13 +272,17 @@ theorem http1_meta_undersized_rejected (buf : List Int) (off n pos endp flags mx
       (http1_checked_http1_validate_response_into_typed buf off n flags mh mhb mb mt) = -1 /\
     http1_checked_http1_meta_rc_typed
       (http1_checked_http1_validate_chunked_into_typed buf pos endp flags mc mb mtr mt) = -1 := by
+  -- Unfold the shipped meta-rc here, not only in a lemma, so a changed body is rejected by this theorem itself.
+  have herr : forall rc, http1_checked_http1_meta_rc_typed (http1_checked_meta_err_typed mt rc) = -1 := by
+    intro rc; unfold http1_checked_http1_meta_rc_typed http1_checked_meta_err_typed
+    rw [meta_write_len]; simp only [hsmall, reduceDIte]
   refine (And.intro ?_ (And.intro ?_ ?_))
   . unfold http1_checked_http1_validate_request_into_typed; dsimp only
-    simp only [hsmall, reduceDIte]; rw [meta_err_rc]; simp only [hsmall, reduceIte]
+    simp only [hsmall, reduceDIte]; exact herr _
   . unfold http1_checked_http1_validate_response_into_typed; dsimp only
-    simp only [hsmall, reduceDIte]; rw [meta_err_rc]; simp only [hsmall, reduceIte]
+    simp only [hsmall, reduceDIte]; exact herr _
   . unfold http1_checked_http1_validate_chunked_into_typed; dsimp only
-    simp only [hsmall, reduceDIte]; rw [meta_err_rc]; simp only [hsmall, reduceIte]
+    simp only [hsmall, reduceDIte]; exact herr _
 
 /-! ## Section 3: Exact Negative Return Codes (`-1` .. `-15`) & Wrapper Propagation -/
 
@@ -502,7 +508,9 @@ theorem http1_all_15_error_codes_exact :
   have h2 := http1_err_codes_6_to_10
   have h3 := http1_err_codes_11_to_15
   simp only [vq, vs, vc] at h1 h2 h3
-  simp only [h1, h2, h3, and_self]
+  -- Check the first case directly, not only through the lemmas, so this theorem itself runs the shipped validator.
+  refine And.intro (by decide +kernel) ?_
+  simp only [h1.2, h2, h3, and_self]
 
 /-! ## Section 4: Universal Anti-Request-Smuggling Impossibility Theorems -/
 

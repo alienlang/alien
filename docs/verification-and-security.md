@@ -800,7 +800,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**433** Lean 4 proof files prove **17,310 public / 24,276 total deduplicated theorems** with
+**433** Lean 4 proof files prove **17,310 public / 24,277 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -1824,12 +1824,12 @@ the approved recovery process.
   - **Directory / Files:** [`bench/verify/asn1_checked/`](../bench/verify/asn1_checked/) (`Asn1CheckedExtracted`, `Asn1CheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 51
-  - **Total Theorems:** 115
+  - **Total Theorems:** 116
   - **Make Target / Notes:** `make verify-asn1-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 66 production roots from
     [`lib/asn1_checked.aln`](../lib/asn1_checked.aln) via
     [`check-lean-extraction.aln --suite asn1-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (43 public / 107 total in `Asn1CheckedProof.lean` plus 8 extracted `*_spec` theorems in
+    4.36.0 proofs (43 public / 108 total in `Asn1CheckedProof.lean` plus 8 extracted `*_spec` theorems in
     `Asn1CheckedExtracted.lean`) covering X.690 Section 10.2 / X.680 Table 1 universal tags `1..30`
     excluding reserved `15` (universal tags `0` and `> 30` fail closed) and short/minimal high-form tag
     scanning (`asn1_universal_pc_ok_exact`, `asn1_universal_pc_ok_iff`,
@@ -4326,7 +4326,7 @@ the approved recovery process.
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **433**
   - **Public Theorems:** **17,310**
-  - **Total Theorems:** **24,276**
+  - **Total Theorems:** **24,277**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

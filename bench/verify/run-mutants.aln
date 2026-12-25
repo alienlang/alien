@@ -16,7 +16,7 @@
 ;; Stable ordering for --list and --all. No suite name from argv becomes a path.
 (def- entries () -> (list Entry)
   (list
-    (make-Entry "asn1" "asn1_checked" 41 12 "ASN1_MUTANT_JOBS" 'plain)
+    (make-Entry "asn1" "asn1_checked" 59 12 "ASN1_MUTANT_JOBS" 'plain)
     (make-Entry "bmp" "bmp_checked" 100 8 "BMP_MUTANT_JOBS" 'fuzz)
     (make-Entry "bzip2" "bzip2_checked" 100 8 "BZIP2_MUTANT_JOBS" 'fuzz)
     (make-Entry "cbor" "cbor_checked" 42 8 "" 'plain)
@@ -26,7 +26,7 @@
     (make-Entry "flac" "flac_checked" 101 8 "FLAC_MUTANT_JOBS" 'fuzz)
     (make-Entry "gif" "gif_checked" 100 8 "GIF_MUTANT_JOBS" 'fuzz)
     (make-Entry "gzip" "gzip_checked" 104 8 "GZIP_MUTANT_JOBS" 'fuzz)
-    (make-Entry "http1" "http1_checked" 107 12 "HTTP1_MUTANT_JOBS" 'plain)
+    (make-Entry "http1" "http1_checked" 111 12 "HTTP1_MUTANT_JOBS" 'plain)
     (make-Entry "http2" "http2_checked" 101 12 "HTTP2_MUTANT_JOBS" 'plain)
     (make-Entry "jpeg" "jpeg_checked" 117 16 "JPEG_MUTANT_JOBS" 'fuzz)
     (make-Entry "jwt" "jwt_checked" 80 12 "JWT_MUTANT_JOBS" 'plain)

@@ -3054,7 +3054,7 @@ verify-ws-checked: build/alien-compiler build/alien build/alien-lean build/alien
 ASN1_CHECKED_LEAN_FILES := bench/verify/asn1_checked/Asn1CheckedExtracted.lean bench/verify/asn1_checked/Asn1CheckedProof.lean
 ASN1_MUTANT_JOBS ?= 12
 
-# Verify lib/asn1_checked Lean 4.36.0 proofs (zero-drift 66-root extraction + tag/length/primitive/time/container/SET/DerValidTree/encoder theorems + 41 real-production mutants).
+# Verify lib/asn1_checked Lean 4.36.0 proofs (zero-drift 66-root extraction + tag/length/primitive/time/container/SET/DerValidTree/encoder theorems + 59 real-production mutants).
 verify-asn1-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
@@ -3231,7 +3231,7 @@ HTTP1_CHECKED_LEAN_FILES := bench/verify/http1_checked/Http1CheckedExtracted.lea
 
 # Verify lib/http1_checked Lean 4.36.0 proofs (zero-drift 118-root extraction + universal
 # anti-smuggling/Host-guard/RFC-9112-304/61-bit theorems + concrete RFC 3986
-# IPv6/Host/roundtrip witnesses + 107 real-production mutants).
+# IPv6/Host/roundtrip witnesses + 111 real-production mutants).
 HTTP1_MUTANT_JOBS ?= 16
 verify-http1-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
