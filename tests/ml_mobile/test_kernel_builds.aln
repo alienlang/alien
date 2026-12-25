@@ -1157,7 +1157,7 @@
 
 ;; Run dispatch_test on wasm32 SIMD128 and Relaxed-SIMD across available JS engines (Wasm has fixed RNE/no fenv
 ;; register).
-(def- run-wasm-tier-tests ((cl str) (ld str) (dir str) (sc-w32 str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-wasm-tier-tests ((cl str) (ld str) (dir str) (sc-w32 (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((nd (sh/which "node")) (bn (sh/which "bun")))
     (if (and (null nd) (null bn))
       (skip "wasm32 dispatch tests: neither node nor bun found")
@@ -1196,9 +1196,9 @@
                                " dt_dot_qk_mt dt_dot_qk_4r hx_buf_alloc hx_buf_free")))))))
              (dw-s (cat dir "/dispatch-simd.wasm")) (dw-r (cat dir "/dispatch-rel.wasm"))
              (l1 (if (fx= (at ca 0) 0)
-                   (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s do-s sc-w32 mem) s-ob))) "") ca))
+                   (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s do-s mem) sc-w32 s-ob))) "") ca))
              (l2 (if (fx= (at l1 0) 0)
-                   (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r do-r sc-w32 mem) r-ob))) "") l1))
+                   (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r do-r mem) sc-w32 r-ob))) "") l1))
              (drv (input-of "wasm-driver")))
         (fx+ (if (null nd) 0 (run-wasm-disp-eng nd drv aw l1 dw-s l2 dw-r))
              (if (null bn) 0 (run-wasm-disp-eng bn drv aw l1 dw-s l2 dw-r)))))))
@@ -1315,7 +1315,7 @@
                          (t (fx+ (fx+ (wasm-opcode-canary cl od dir) (audit-wasm-opcodes od ws t nil "SIMD128"))
                                  (fx+ (audit-wasm-opcodes od wr t t "Relaxed-SIMD") (audit-wasm-nonrelaxed-objs od
                                      robjs))))))
-                 (f-tr (run-wasm-tier-tests cl ld dir (car e10w))))
+                 (f-tr (run-wasm-tier-tests cl ld dir (list (car e10w) (nth 5 e10w)))))
             (fx+ f-op f-tr)))))))
 
 ;; The host's (uname -s . uname -m).

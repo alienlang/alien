@@ -98,7 +98,10 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
         thin C11 `ext/ml_mobile/ampk_tok.c`).
       - `whisper_native.o` from `lib/ml_mobile_whisper_native.aln` (Whisper META tail validation, prompt grammar
         DFA, and integer `LOGIT_RULES` prep; wrapped by thin C11 `ext/ml_mobile/ampk_whisper.c`).
-  - 5 freestanding FP/SIMD leaves built via `build/alien --alien-s --allow-fp-simd --hidden -Os --verify-ir`:
+  - 6 hidden freestanding FP/SIMD objects (`--allow-fp-simd`, `-Os`, `--verify-ir`):
+    - `ampk_scalar_s.o` from `ext/ml_mobile/ampk_scalar_s.aln` quantizes A8 blocks and computes Q8_0, Q4_0,
+      Q4_K and Q6_K dots. The C vtable adapter unwraps the activation pointer array one token at a time.
+      Native builds use `build_fs_leaf_obj.aln` to verify a code-only object. Wasm checks the relocatable object.
     - `scalar_e10_native.o`, `math_e10_native.o`, `sample_e10_native.o`, `vision_e10_native.o`, and
       `speech_e10_native.o` (`lib/ml_mobile_speech_native.aln`: finite scan, fused v128 RELU/SIGMOID,
       REFLECT_PAD, inline-sqrt MAGNITUDE, 400-pt 5*5*4*4 Stockham STFT_POWER + default twiddles, v128

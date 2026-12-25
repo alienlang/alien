@@ -1203,7 +1203,7 @@
                                   (append (cdr (car us)) (list "-c" src "-o" o))))) "")))
       (if (fx= (at c 0) 0) (wasm-objs cl (cdr us) dir pfx (cons o acc)) (cons nil c)))))
 
-;; Wasm text-profile units in exact size_report.aln link order (matching SHA-256 byte-for-byte).
+;; C units shared by the Wasm text, vision and full profiles.
 (def- wasm-text-units ((defs (list str))) -> (list (pair str (list str)))
   (list (cons "ext/ml_mobile/ampk_tier_scalar.c" (list "-Oz")) (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-Os"))
         (cons "ext/ml_mobile/ampk_tiers.c" (cons "-Oz" defs)) (cons "ext/ml_mobile/ampk_cpu.c" (cons "-Oz" defs))
@@ -1268,8 +1268,8 @@
         ((s/ends-with (car os) "ampk_run.c.o") (cons r-o (cdr os)))
         (t (cons (car os) (swap-run (cdr os) r-o)))))
 
-;; Build the shipped wasm modules (full simd128/relaxed/WASI, text, standalone vision simd128/relaxed/WASI in exact
-;; size_report.aln object order for byte-exact SHA-256 identity) plus check weak/strong pruning.
+;; Check full, text and vision Wasm profiles and weak/strong pruning. We group leaves with their feature objects;
+;; size_report.aln appends the FP/SIMD leaves last, so these builds need not have identical hashes.
 (def- build-wasm ((cl str) (wld str) (dir str)) -> (pair (list str) i64) (!io !fs-ro !exec)
   (let* ((os (wasm-obj-sets cl dir))
          (e10r (if (null os)

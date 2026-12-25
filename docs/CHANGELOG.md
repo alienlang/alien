@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Moved [mobile scalar quantization and packed dot products](../ext/ml_mobile/ampk_scalar_s.aln) to
+  freestanding Typed Alien-S, preserving the C API and the two-lane floating-point reduction order.
+
 - Fixed [AlienDB Mobile](db-mobile.md) queries that exceeded the heap budget after reopening small rows
   with large column limits. Segment reads now charge stored row bytes before decoding.
 

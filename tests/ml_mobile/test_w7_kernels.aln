@@ -6,7 +6,7 @@
 ;;;   zero FMA contraction, and documents the Wave 7 compiler gaps (u8-vec -> v.sdot, +dotprod sdot,
 ;;;   Q4_0/Q4_K nibble shifts, smmla, Wasm relaxed SIMD, runtime CPU dispatch).
 ;;; - Live ULP=0 bit-exact differential tests (memcmp on binary32 bits) + hostile FP env + benchmarks
-;;;   against C11 ampk_tier_scalar.c (x86-64), ampk_tier_{scalar,neon,dotprod}.c (AArch64 via qemu-aarch64),
+;;;   against Typed Alien-S scalar (x86-64), scalar/neon/dotprod (AArch64 via qemu-aarch64),
 ;;;   and ampk_tier_wasm.c (Wasm32 SIMD128 via node and bun).
 ;;; Usage: test_w7_kernels.aln [--fast|--full] SCRATCH_DIR
 
@@ -393,7 +393,7 @@
                  0)
           (progn (print-err (cat "[FAIL] w7 x86-64 " (cat tag (cat " run: " (at r 2))))) 1))))))
 
-;; Build and run native x86-64 hosted Pure-Alien rt_w7_harness against C11 scalar with clang and gcc (-Werror).
+;; Build and run the hosted x86-64 harness against the scalar tier with clang and gcc (-Werror).
 (def- run-x64-native ((dir str) (lib-obj str) (pack-file str) (bench-bin str)
                       (bad-cases (list (pair str str)))) -> i64 (!io !fs-ro !exec)
   (let ((cl (sh/sys-which "clang"))
@@ -425,7 +425,7 @@
       0
       (progn (print-err (cat "[FAIL] w7 aarch64 cc " (cat src (cat ": " (at r 2))))) 1))))
 
-;; Build freestanding AArch64 w7_harness + C11 scalar/neon/dotprod + Alien --lib (baseline + --a64-dotprod) under
+;; Build freestanding AArch64 w7_harness + scalar/neon/dotprod + Alien --lib (baseline + --a64-dotprod) under
 ;; qemu-aarch64.
 (def- run-a64-qemu ((dir str) (lib-obj str) (dp-obj str) (pack-file str) (bench-bin str)
                     (bad-cases (list (pair str str)))) -> i64 (!io !fs-ro !exec)

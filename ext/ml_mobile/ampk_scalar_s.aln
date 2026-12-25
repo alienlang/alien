@@ -1,0 +1,205 @@
+;;; Portable AMPK quantization and packed dot products (Sections 5.1, 5.4 and 5.5).
+;;; The ABI adapter unwraps each activation pointer. All offsets below are bytes except on f32 slices.
+
+;; Quantize complete blocks only. Preserve the error order and leave the failing block untouched.
+(def xa-mlm-quant-src ()
+  '(
+    ;; Round a nonnegative finite scale to binary16, including ties at zero and the normal boundary.
+    (def- scale_half ((x i64)) -> i64
+      (if (>= x 0x477ff000) (return 0x7c00))
+      (if (< x 0x33000000) (return 0))
+      (let ((v i64 (- x 0x38000000)) (shift i64 13))
+        (if (< x 0x38800000)
+          (progn (set! v (bit-or (bit-and x 0x7fffff) 0x800000)) (set! shift (- 126 (shr x 23)))))
+        (let ((bias i64 (- (shl 1 (- shift 1)) 1)) (odd i64 (bit-and (shr v shift) 1)))
+          (return (shr (+ v (+ bias odd)) shift)))))
+
+    ;; Compare absolute encodings as integers, so signaling NaNs cannot reach a floating operation.
+    (def- scan_amax ((x (slice f32)) (i i64) (end i64)) -> i64
+      (let ((peak i64 0) (other i64 0))
+        (while (< i end)
+          (let ((v i64 (bit-and (f32->bits (load-f32 x i)) 0x7fffffff))
+                (u i64 (bit-and (f32->bits (load-f32 x (+ i 1))) 0x7fffffff)))
+            (if (> v peak) (set! peak v))
+            (if (> u other) (set! other u)))
+          (set! i (+ i 2)))
+        (return (if (> peak other) peak other))))
+
+    ;; |x| <= peak: even rounding both division and multiply up gives <= 127*(1+2^-23)^2 < 127.5.
+    ;; Adding 1.5 * 2^23 rounds to integers; its bits (0x4b400000) vanish modulo both 256 and 65536.
+    (def- quant_group32 ((x (slice f32)) (i i64) (inv f32) (dst (slice u8 mut)) (off i64)) -> i64
+      (slice-sub block dst off 32)
+      (let ((j i64 0) (sum i64 0))
+        (while (< j 32)
+          (let ((q i64 (f32->bits (f32+ (f32* (load-f32 x (+ i j)) inv) 12582912.0))))
+            (put! block j (bit-and q 255))
+            (set! sum (+ sum q)))
+          (set! j (+ j 1)))
+        (return (bit-and sum 65535))))
+
+    ;; A8_32 has a half scale and one sum. A8_256 has a binary32 scale and eight sums.
+    (def ampk_scalar_quant ((x (slice f32)) (out (slice u8 mut)) (ne i64)) -> i64
+      (let* ((wide i64 (if (= ne 256) 1 0)) (head i64 (if (= wide 1) 20 4))
+             (bytes i64 (+ ne head)) (i i64 0) (base i64 0))
+        (if (or (and (!= ne 32) (!= ne 256)) (!= (bit-and (len x) (- ne 1)) 0)) (return 1))
+        (while (< i (len x))
+          (let* ((peak i64 (call-leaf scan_amax x i (+ i ne))) (scale i64 0))
+            (if (>= peak 0x7f800000) (return 5))
+            (if (= wide 1)
+              (progn
+                (if (> peak 0x5f800000) (return 6))
+                (if (>= peak 0x17800000) (set! scale (f32->bits (f32/ (bits->f32 peak) 127.0)))))
+              (progn
+                (set! scale (call-leaf scale_half (f32->bits (f32/ (bits->f32 peak) 127.0))))
+                (if (= scale 0x7c00) (return 6))))
+            (if (= scale 0)
+              (slice-memset! out base 0 bytes)
+              (let ((inv f32 (f32/ 127.0 (bits->f32 peak))) (g i64 0))
+                (if (= wide 1) (put-u32! out base scale) (put-u16! out base scale))
+                (while (< g ne)
+                  (let ((sum i64 (call-leaf quant_group32 x (+ i g) inv out (+ base (+ head g)))))
+                    (put-u16! out (+ base (+ (if (= wide 1) 4 2) (shr g 4))) sum))
+                  (set! g (+ g 32))))))
+          (set! i (+ i ne))
+          (set! base (+ base bytes)))
+        (return 0)))))
+
+;; Binary16 decoding and the three Q8_0 and Q4_0 layouts.
+(def xa-mlm-dot-src ()
+  '(
+    ;; Preserve both zero signs and NaN payloads. Shift the leading subnormal bit into bit ten.
+    (def- half_float ((h i64)) -> f32
+      (let* ((sign i64 (shl (bit-and h 0x8000) 16)) (ax i64 (bit-and h 0x7fff))
+             (v i64 (+ ax 0x1c000)))
+        (cond
+          ((u< (- ax 1024) 0x7800) (return (bits->f32 (bit-or sign (shl v 13)))))
+          ((= ax 0) (set! v 0))
+          ((< ax 1024)
+           (let ((s i64 (- (clz ax) 53)))
+             (set! v (+ (shl (- 112 s) 10) (shl ax s)))))
+          (t (set! v (+ 0x3fc00 (bit-and ax 1023)))))
+        (return (bits->f32 (bit-or sign (shl v 13))))))
+
+    ;; Both dots multiply even and odd bytes separately as four base-65536 digits. Reversing a
+    ;; puts matching products at bit 48. The next digit has at most 6 cross terms of size 32 * 128;
+    ;; adding half a digit (bit 47) removes their signed carry before extracting the result.
+
+    ;; Split Q8 into unsigned low and signed high nibbles. Each partial dot fits a signed digit
+    ;; (8 * 15 * 128 < 32768). XOR the sign bits before subtracting the packed biases.
+    (def- dot8 ((w i64) (a i64)) -> i64
+      (let* ((m i64 0x000f000f000f000f) (b i64 0x0080008000800080) (bytes i64 0x00ff00ff00ff00ff)
+             (x i64 (bit-xor w 0x8080808080808080)) (y i64 (bit-xor (bswap64 a) 0x8080808080808080))
+             (ae i64 (- (bit-and (shr y 8) bytes) b)) (ao i64 (- (bit-and y bytes) b))
+             (bias i64 0x0008000800080008) (round i64 0x0000800000000000)
+             (lo i64 (+ (* (bit-and x m) ae) (* (bit-and (shr x 8) m) ao)))
+             (hi i64 (+ (* (- (bit-and (shr x 4) m) bias) ae) (* (- (bit-and (shr x 12) m) bias) ao))))
+        (return (+ (sar (+ lo round) 48) (shl (sar (+ hi round) 48) 4)))))
+
+    ;; Q4_0, Q4_K and Q6_K use biases 8, 0 and 32 per digit. Offset the result by 32512 so
+    ;; [-32512,32768] fits unsigned, including eight products of -32 and -128.
+    (def- dot_small ((w i64) (a i64) (bias i64)) -> i64
+      (let* ((m i64 0x00ff00ff00ff00ff) (b i64 0x0080008000800080)
+             (y i64 (bit-xor (bswap64 a) 0x8080808080808080))
+             (p i64 (* (- (bit-and w m) bias) (- (bit-and (shr y 8) m) b)))
+             (q i64 (* (- (bit-and (shr w 8) m) bias) (- (bit-and y m) b))))
+        (return (- (shr (+ (+ p q) 0x7f00800000000000) 48) 32512))))
+
+    ;; Each nibble uses the corresponding byte in a different activation half.
+    (def- dot4 ((w i64) (lo i64) (high i64)) -> i64
+      (let ((m i64 0x0f0f0f0f0f0f0f0f) (bias i64 0x0008000800080008))
+        (return (+ (call-leaf dot_small (bit-and w m) lo bias)
+                   (call-leaf dot_small (bit-and (shr w 4) m) high bias)))))
+
+    ;; One output slice selects L0 (one inline row), L1 (four rows), or L2 (eight striped rows).
+    ;; Traverse one row at a time and retain separate even and odd sums, including MT calls.
+    (def ampk_scalar_rows ((w (slice u8)) (sc (slice u8)) (a (slice u8)) (out (slice f32 mut)) (q4 i64)) -> i64
+      (let* ((nr i64 (len out)) (width i64 (if (= q4 0) 32 16)) (chunk i64 (if (= nr 8) 8 width))
+             (prefix i64 (if (= nr 1) 2 0)) (stride i64 (+ prefix (* nr width)))
+             (ss i64 (if (= nr 1) stride (* 2 nr))) (mask i64 (if (= nr 1) 0 0x8888888888888888))
+             (step i64 (if (= nr 8) 64 8)) (r i64 0))
+        (while (< r nr)
+          (let ((even f32 0.0) (odd f32 0.0) (b i64 0))
+            (while (< (* b 36) (len a))
+              (let* ((ab i64 (* b 36)) (wb i64 (+ (* b stride) (+ prefix (* r chunk))))
+                     (dw f32 (call-leaf half_float (load-u16 sc (+ (* b ss) (* r 2)))))
+                     (da f32 (call-leaf half_float (load-u16 a ab))) (sum i64 0))
+                ;; L2 stripes each row in eight-byte chunks. Check all 32 activations together.
+                (slice-sub act a (+ ab 4) 32)
+                (if (= q4 0)
+                  (let ((w1 i64 (+ wb step)) (w2 i64 (+ wb (* step 2))) (w3 i64 (+ wb (* step 3))))
+                    (set! sum (call-leaf dot8 (load-u64 w wb) (load-u64 act 0)))
+                    (set! sum (+ sum (call-leaf dot8 (load-u64 w w1) (load-u64 act 8))))
+                    (set! sum (+ sum (call-leaf dot8 (load-u64 w w2) (load-u64 act 16))))
+                    (set! sum (+ sum (call-leaf dot8 (load-u64 w w3) (load-u64 act 24)))))
+                  (let ((u i64 (bit-xor (load-u64 w wb) mask)) (v i64 (bit-xor (load-u64 w (+ wb step)) mask)))
+                    (set! sum (call-leaf dot4 u (load-u64 act 0) (load-u64 act 16)))
+                    (set! sum (+ sum (call-leaf dot4 v (load-u64 act 8) (load-u64 act 24))))))
+                (let ((v f32 (f32* (i64->f32 sum) (f32* dw da))))
+                  (if (= (bit-and b 1) 0) (set! even (f32+ even v)) (set! odd (f32+ odd v)))))
+              (set! b (+ b 1)))
+            (put-f32! out r (f32+ even odd)))
+          (set! r (+ r 1)))
+        (return 0)))))
+
+;; K blocks have separate header and payload strides for split rows and multi-token calls.
+(def xa-mlm-dot-k-src ()
+  '(
+    ;; Decode the eight 6-bit scale/min pairs from twelve bytes. The upper four pairs share
+    ;; nibbles and borrow two high bits each from the corresponding lower pair.
+    (def- dot_q4_k ((h (slice u8)) (hi i64) (q (slice u8)) (qi i64) (a (slice u8)) (ai i64)) -> f32
+      (let ((ss i64 0) (sm i64 0) (g i64 0))
+        (while (< g 8)
+          (let* ((p i64 (+ hi g)) (u i64 (at h (+ p 4))) (v i64 (at h (+ p 8)))
+                 (sc i64 (bit-and u 63)) (mn i64 (bit-and v 63))
+                 (qb i64 (+ qi (* (shr g 1) 32))) (ab i64 (+ ai (+ 20 (* g 32))))
+                 (shift i64 (shl (bit-and g 1) 2)) (j i64 0) (sum i64 0))
+            (if (>= g 4)
+              (progn
+                (set! sc (bit-or (bit-and v 15) (shl (shr (at h p) 6) 4)))
+                (set! mn (bit-or (shr v 4) (shl (shr u 6) 4)))))
+            (while (< j 32)
+              (let ((w i64 (bit-and (shr (load-u64 q (+ qb j)) shift) 0x0f0f0f0f0f0f0f0f)))
+                (set! sum (+ sum (call-leaf dot_small w (load-u64 a (+ ab j)) 0))))
+              (set! j (+ j 8)))
+            (set! ss (+ ss (* sc sum)))
+            (let ((bs i64 (load-u16 a (+ ai (+ 4 (* g 2))))))
+              (set! sm (+ sm (* mn (- (bit-xor bs 32768) 32768))))))
+          (set! g (+ g 1)))
+        (let ((dw f32 (call-leaf half_float (load-u16 h hi)))
+              (dm f32 (call-leaf half_float (load-u16 h (+ hi 2)))) (da f32 (bits->f32 (load-u32 a ai))))
+          (return (f32- (f32* (i64->f32 ss) (f32* dw da)) (f32* (i64->f32 sm) (f32* dm da)))))))
+
+    ;; Walk 16-element scale groups in activation order. Each half packs four 32-lane groups
+    ;; into two low-nibble arrays and one shared high-pair array.
+    (def- dot_q6_k ((h (slice u8)) (hi i64) (q (slice u8)) (qi i64) (a (slice u8)) (ai i64)) -> f32
+      (let ((ss i64 0) (g i64 0))
+        (while (< g 16)
+          (let* ((half i64 (shr g 3)) (lane i64 (shl (bit-and g 1) 4)) (pair i64 (bit-and g 6))
+                 (lo i64 (+ qi (+ (* half 64) (+ lane (shl (bit-and g 2) 4)))))
+                 (high i64 (+ qi (+ 128 (+ (* half 32) lane)))) (shift i64 (bit-and g 4))
+                 (ab i64 (+ ai (+ 20 (* g 16)))) (sum i64 0) (j i64 0))
+            (while (< j 16)
+              (let* ((l i64 (bit-and (shr (load-u64 q (+ lo j)) shift) 0x0f0f0f0f0f0f0f0f))
+                     (u i64 (bit-and (shr (load-u64 q (+ high j)) pair) 0x0303030303030303))
+                     (w i64 (bit-or l (shl u 4))))
+                (set! sum (+ sum (call-leaf dot_small w (load-u64 a (+ ab j)) 0x0020002000200020))))
+              (set! j (+ j 8)))
+            (set! ss (+ ss (* (sar (shl (at h (+ hi g)) 56) 56) sum))))
+          (set! g (+ g 1)))
+        (let ((dw f32 (call-leaf half_float (load-u16 h (+ hi 16)))) (da f32 (bits->f32 (load-u32 a ai))))
+          (return (f32* (i64->f32 ss) (f32* dw da))))))
+
+    ;; Both L0 and L3 reduce even and odd superblocks separately for each token.
+    (def ampk_scalar_k ((h (slice u8)) (hs i64) (q (slice u8)) (qs i64) (a (slice u8)) (six i64)) -> f32
+      (let ((even f32 0.0) (odd f32 0.0) (b i64 0))
+        (while (< (* b 276) (len a))
+          (let ((v f32 (if (= six 0)
+                         (call-leaf dot_q4_k h (* b hs) q (* b qs) a (* b 276))
+                         (call-leaf dot_q6_k h (* b hs) q (* b qs) a (* b 276)))))
+            (if (= (bit-and b 1) 0) (set! even (f32+ even v)) (set! odd (f32+ odd v))))
+          (set! b (+ b 1)))
+        (return (f32+ even odd))))))
+
+;; One code-only object, shared by the scalar vtable on every target.
+(def xa-mlm-scalar-src ()
+  (append (xa-mlm-quant-src) (xa-mlm-dot-src) (xa-mlm-dot-k-src)))
