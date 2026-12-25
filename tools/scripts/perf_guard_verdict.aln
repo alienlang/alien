@@ -4,7 +4,7 @@
           mul-div limit-of tighten-below delta-bp fmt-bp median row-limit budget-of profile-metrics load-budgets budgets-from-text validate-budgets emit-budgets
           build-rows make-row verdict-at gate1-limit ratchet-value load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage baseline-examples-scope-err has-ext-loc-metric-p shared-ext-loc-metric-p baseline-ext-scope-err
           check-budget-diff check-budget-diff-files check-workloads check-workloads-meta check-workloads-complete check-orphans strict-check
-          ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet)
+          ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet scan-cat-reg-strs empty-cat-bkts catalog-reg-enrolls-id-p)
   (import sh :as sh)
   (import str :as s)
   (import sjson :as js)
@@ -122,6 +122,75 @@
   (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
   ;; True when string x is a member of string list xs.
   (def- member-str ((x str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-str x (cdr xs)))))
+  ;; ===========================================================================
+  ;; Zero-execution catalog registry scanner (check_pre_push.aln budget replay)
+  ;; ===========================================================================
+  ;; Finds next newline index starting at `i` in `s0` (or `n` at EOF) to skip `;` comments cleanly.
+  (def- skip-to-eol ((s0 str) (i i64) (n i64)) -> i64 (cond ((fx>= i n) n) ((fx= (byte s0 i) 10) (fx+ i 1)) (t (skip-to-eol s0 (fx+ i 1) n))))
+  ;; Scans an unescaped closing `"` from index `i` (just after opening `"`), returning `(cons content next-idx)`.
+  (def- scan-aln-str ((s0 str) (i i64) (n i64) (start i64) (esc bool)) -> (pair str i64)
+    (cond ((fx>= i n) (cons "" n)) (esc (scan-aln-str s0 (fx+ i 1) n start nil)) ((fx= (byte s0 i) 92) (scan-aln-str s0 (fx+ i 1) n start t))
+          ((fx= (byte s0 i) 34) (cons (sub s0 start i) (fx+ i 1))) (t (scan-aln-str s0 (fx+ i 1) n start nil))))
+  ;; Reads an identifier token starting at `i` (stopping at whitespace or `(` / `)` / `;`).
+  (def- scan-aln-sym-end ((s0 str) (i i64) (n i64)) -> i64 (if (fx>= i n) n (let ((b (byte s0 i)))
+        (if (or (fx<= b 32) (fx= b 40) (fx= b 41) (fx= b 59)) i (scan-aln-sym-end s0 (fx+ i 1) n)))))
+  ;; Classifies a top-level `(def <name> ...)` or `(def- <name> ...)` inside `catalog.aln` into bucket index: 0=`full` (`all-size-ids`/`lib-subsystem-ids`/`ext-component-ids`), 1=`sz` (`sized/segment/macho/coff/wasm-section-outputs`), 2=`gz` (`gz-outputs`), 3=`comp` (`compile-catalog*`/`devloop-runs`/`rss-compiles`), 4=`rt` (`runtime-catalog*`/`rss-runs`/`cachegrind-runs`), or `-1` (non-registry).
+  (def- catalog-def-bucket ((nm str)) -> i64 (cond ((member-str nm (list "all-size-ids" "lib-subsystem-ids" "ext-component-ids")) 0)
+          ((member-str nm (list "sized-outputs" "segment-outputs" "macho-outputs" "coff-outputs" "wasm-section-outputs")) 1)
+          ((equal nm "gz-outputs") 2)
+          ((or (s/starts-with nm "compile-catalog") (member-str nm (list "devloop-runs" "rss-compiles"))) 3)
+          ((or (s/starts-with nm "runtime-catalog") (member-str nm (list "rss-runs" "cachegrind-runs"))) 4) (t -1)))
+  ;; Inserts literal `lit` into bucket `bkt` (0..4) of 5-bucket registry vector `bks`.
+  (def- put-cat-bkt ((bks (vec (map str bool))) (bkt i64) (lit str)) -> (vec (map str bool))
+    (if (or (fx< bkt 0) (fx> bkt 4)) bks
+      (vec (if (fx= bkt 0) (put (at bks 0) lit t) (at bks 0)) (if (fx= bkt 1) (put (at bks 1) lit t) (at bks 1))
+           (if (fx= bkt 2) (put (at bks 2) lit t) (at bks 2)) (if (fx= bkt 3) (put (at bks 3) lit t) (at bks 3))
+           (if (fx= bkt 4) (put (at bks 4) lit t) (at bks 4)))))
+  ;; Single-pass, comment-stripped, zero-execution S-expression scanner over `tools/scripts/perf_guard/catalog.aln` extracting string literals ONLY from declarative registry `(def`/`def- <name> ...)` bodies into 5 typed buckets `(vec full sz gz comp rt)`.
+  (def scan-cat-reg-strs ((s0 str) (i i64) (n i64) (depth i64) (reg i64) (rdep i64) (bks (vec (map str bool)))) -> (vec (map str bool))
+    (if (fx>= i n) bks (let ((b (byte s0 i))) (cond
+          ((fx= b 59) (scan-cat-reg-strs s0 (skip-to-eol s0 (fx+ i 1) n) n depth reg rdep bks))
+          ((fx= b 34) (let* ((sr (scan-aln-str s0 (fx+ i 1) n (fx+ i 1) nil)) (lit (car sr)) (ni (cdr sr)))
+                        (scan-cat-reg-strs s0 ni n depth reg rdep (put-cat-bkt bks reg lit))))
+          ((fx= b 40) (let ((ns (cond ((and (fx= depth 1) (fx< (fx+ i 5) n) (equal (sub s0 i (fx+ i 5)) "(def ")) (fx+ i 5))
+                                      ((and (fx= depth 1) (fx< (fx+ i 6) n) (equal (sub s0 i (fx+ i 6)) "(def- ")) (fx+ i 6)) (t -1))))
+                        (if (fx> ns 0) (let* ((ne (scan-aln-sym-end s0 ns n)) (dk (catalog-def-bucket (sub s0 ns ne))))
+                            (scan-cat-reg-strs s0 ne n (fx+ depth 1) dk (if (fx>= dk 0) depth -1) bks))
+                          (scan-cat-reg-strs s0 (fx+ i 1) n (fx+ depth 1) reg rdep bks))))
+          ((fx= b 41) (let ((nd (fx- depth 1))) (scan-cat-reg-strs s0 (fx+ i 1) n nd (if (and (fx>= rdep 0) (fx<= nd rdep)) -1 reg)
+                                                                   (if (and (fx>= rdep 0) (fx<= nd rdep)) -1 rdep) bks)))
+          (t (scan-cat-reg-strs s0 (fx+ i 1) n depth reg rdep bks))))))
+  ;; Empty 5-bucket catalog registry vector.
+  (def empty-cat-bkts () -> (vec (map str bool)) (vec (make-map) (make-map) (make-map) (make-map) (make-map)))
+  ;; True when token `tok` is NEWLY added to bucket `bkt` in candidate `cur-regs` relative to trusted `tr-regs` (so comment-only `catalog.aln` edits enroll ZERO IDs!).
+  (def- cat-new-in-bkt-p ((cur-regs (vec (map str bool))) (tr-regs (vec (map str bool))) (bkt i64) (tok str)) -> bool
+    (and (has (at cur-regs bkt) tok) (not (has (at tr-regs bkt) tok))))
+  ;; Finds last `.` index in `s0` scanning backwards from `i`, or `-1`.
+  (def- rfind-dot-pre ((s0 str) (i i64)) -> i64 (cond ((fx< i 0) -1) ((fx= (byte s0 i) 46) i) (t (rfind-dot-pre s0 (fx- i 1)))))
+  ;; True when `id` is genuinely NEWLY enrolled in candidate `cur-regs \ tr-regs` of `<sha>:tools/scripts/perf_guard/catalog.aln` AND matches the target section `sec` (`sizes`/`abs_limit_bytes`, `profile[...]`, or `goals`) with exact per-registry prefix+suffix rules (`.gz9` is host-dependent via `gz-outputs`!).
+  (def catalog-reg-enrolls-id-p ((cur-regs (vec (map str bool))) (tr-regs (vec (map str bool))) (sec str) (id str)) -> bool
+    (let* ((is-sz-sec (or (equal sec "sizes") (equal sec "abs_limit_bytes"))) (is-pr-sec (s/starts-with sec "profile["))
+           (d1 (string-find id "." 0)) (d2 (rfind-dot-pre id (fx- (len id) 1))))
+      (cond ((cat-new-in-bkt-p cur-regs tr-regs 0 id) (not is-pr-sec))
+            ((or (fx<= d1 0) (fx<= d2 d1)) nil)
+            (t (let* ((pfx (sub id 0 d1)) (stem (sub id (fx+ d1 1) d2)) (sfx (sub id d2 (len id)))
+                      (sz-ok (and (equal pfx "size")
+                                  (member-str sfx (list ".bytes" ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages" ".const" ".data_const"
+                                                         ".rdata" ".pdata" ".xdata" ".code" ".custom" ".loc"))
+                                  (or (cat-new-in-bkt-p cur-regs tr-regs 1 stem) (cat-new-in-bkt-p cur-regs tr-regs 3 stem))))
+                      (gz-ok (and (equal pfx "size") (equal sfx ".gz9") (cat-new-in-bkt-p cur-regs tr-regs 2 stem)))
+                      (cp-ok (and (cat-new-in-bkt-p cur-regs tr-regs 3 stem)
+                                  (or (and (equal pfx "compile") (member-str sfx (list ".insns" ".cycles" ".branches" ".branch_misses" ".wall_us"
+                                                                                        ".median_us" ".max_rss_kb" ".peak_hwm_kb" ".steady_rss_kb" ".private_dirty_kb")))
+                                      (and (equal pfx "mem") (member-str sfx (list ".alloc_bytes" ".gc_count" ".peak_live_bytes"))))))
+                      (rt-ok (and (cat-new-in-bkt-p cur-regs tr-regs 4 stem)
+                                  (member-str pfx (list "runtime" "mem" "startup" "tools"))
+                                  (member-str sfx (list ".insns" ".cycles" ".branches" ".branch_misses" ".wall_us" ".median_us" ".max_rss_kb"
+                                                         ".alloc_bytes" ".gc_count" ".peak_live_bytes" ".peak_hwm_kb" ".steady_rss_kb"
+                                                         ".private_dirty_kb" ".post_exit_rss_kb" ".mid_rss_kb" ".idle_rss_kb" ".cg_ir"
+                                                         ".cg_d1m" ".ps_per_call" ".add1_ps" ".mix_ps" ".alien_insns"))))
+                      (ht-ok (or gz-ok cp-ok rt-ok)))
+                 (and (fx> (len stem) 0) (cond (is-sz-sec sz-ok) (is-pr-sec ht-ok) (t (or sz-ok ht-ok)))))))))
   ;; Converts a vector to a list preserving element order.
   (def- vec-to-list ((v any)) -> (list any) (vec-to-list-at v (fx- (len v) 1) nil))
   ;; Backward index loop of vec-to-list.
