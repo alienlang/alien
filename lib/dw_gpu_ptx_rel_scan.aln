@@ -48,7 +48,8 @@
           nil))
   ;; IEEE-754 f32 total-order bijection (forward + inverse) and 5-rank total-order u64 packer.
   (def- emit-f32-to-ord ((k str) (canon-p str) (t0 str) (t1 str) (p0 str)) -> (list str)
-    (list (cat "setp.eq.u32 " p0 ", " k ", 0x80000000") (cat "and.pred " p0 ", " p0 ", " canon-p) (cat "selp.b32 " k ", 0, " k ", " p0) (cat "and.b32 " t0 ", " k ", 0x7fffffff") (cat "setp.gt.u32 " p0 ", " t0 ", 0x7f800000") (cat "and.pred " p0 ", " p0 ", " canon-p)
+    (list (cat "setp.eq.and.u32 " p0 ", " k ", 0x80000000, " canon-p) (cat "selp.b32 " k ", 0, " k ", " p0)
+          (cat "and.b32 " t0 ", " k ", 0x7fffffff") (cat "setp.gt.and.u32 " p0 ", " t0 ", 0x7f800000, " canon-p)
           (cat "selp.b32 " k ", 0x7fc00000, " k ", " p0) (cat "shr.s32 " t1 ", " k ", 31") (cat "or.b32 " t1 ", " t1 ", 0x80000000") (cat "xor.b32 " k ", " k ", " t1)))
   (def- emit-ord-to-f32 ((k str) (t0 str)) -> (list str)
     (list (cat "shr.u32 " t0 ", " k ", 31") (cat "sub.u32 " t0 ", " t0 ", 1") (cat "or.b32 " t0 ", " t0 ", 0x80000000") (cat "xor.b32 " k ", " k ", " t0)))
@@ -176,8 +177,18 @@
           "ld.shared.u32 %r25, [%r24]" "add.u32 %r26, %r3, %r23" "mul.wide.u32 %rd11, %r26, 4" "add.u64 %rd11, %rd5, %rd11" "st.global.cs.u32 [%rd11], %r25"))))
 
   ;; --- R2: 8-Bit (256-Bin) Dynamic-Tile-ID Onesweep LSD Radix Sort ((u32,u32), (u64,u64), (f32,u32)) ---
-  (def- r2-ntid ((is64 bool)) -> i64 (if is64 512 384))
-  (def- r2-ipt ((is64 bool)) -> i64 (if is64 9 18))
+  ;; Arch-tuned static SMEM (<= 48 KiB, 0 spills across sm_80 & sm_90 under ptxas 12.8 & 13.0):
+  ;;   sm_80: u32/f32 = 512t*22 = 11264 (46080B, 64r, 2 CTAs/SM), u64 = 512t*11 = 5632 (46080B, 58r, 2 CTAs/SM)
+  ;;   sm_90: u32 = 512t*22 = 11264, f32 = 256t*36 = 9216 (8w, 128r, 2 CTAs/SM), u64 = 384t*15 = 5760 (80r, 2 CTAs/SM)
+  (def- r2-ntid ((arch sym) (kt sym)) -> i64
+    (if (eq arch 'sm_90)
+      (cond ((eq kt 'u64) 384) ((eq kt 'f32) 256) (t 512))
+      512))
+  (def- r2-ipt ((arch sym) (kt sym)) -> i64
+    (cond
+      ((eq arch 'sm_90) (cond ((eq kt 'u64) 15) ((eq kt 'f32) 36) (t 22)))
+      ((eq kt 'u64) 11)
+      (t 22)))
   (def- emit-ha-inc4 ((kr str) (base-off i64)) -> (list str)
     (map-rng 0 4 (lambda ((p i64))
       (list (cat "bfe.u32 %r20, " kr ", " (str (fx* p 8)) ", 8") "shl.b32 %r20, %r20, 2" "add.u32 %r20, %r9, %r20"
@@ -187,33 +198,53 @@
       (is64 (flat (list (list (cat "mov.b64 {%r22, %r23}, " kr)) (emit-ha-inc4 "%r22" 0) (emit-ha-inc4 "%r23" 4096)) nil))
       (isf (append (emit-f32-to-ord kr "%p5" "%r20" "%r21" "%p6") (emit-ha-inc4 kr 0)))
       (t (emit-ha-inc4 kr 0))))
-  ;; R2 Launch 1: Single-pass all-bytes global histogram (4-way banked 16 KiB SMEM for 32-bit, 2-way 16 KiB for 64-bit).
+  ;; R2 Launch 1: Single-pass all-bytes global histogram (256t, 4-way banked 16/32 KiB SMEM, 4x unrolled v4/v2 -> peak HBM3!).
   (def dw-ptx-r2-hist-all ((arch sym) (kt sym)) -> str
     (let* ((is64 (eq kt 'u64)) (isf (eq kt 'f32)) (knm (cond (is64 "u64") (isf "f32") (t "u32")))
-           (np (if is64 8 4)) (nc (if is64 2 4)) (cbytes (if is64 8192 4096))
+           (np (if is64 8 4)) (cbytes (if is64 8192 4096)) (sm-b (fx* cbytes 4)) (z-it (if is64 8 4))
            (params (append '("  .param .u64 p_keys, .param .u64 n_keys, .param .u64 p_vals, .param .u64 n_vals,"
                              "  .param .u64 p_keys_out, .param .u64 n_keys_out, .param .u64 p_vals_out, .param .u64 n_vals_out,"
                              "  .param .u64 p_global_hist, .param .u64 n_global_hist, .param .u32 s_n_keys")
                            (if isf '(", .param .u32 s_canon") nil))))
       (ptx-entry arch (cat "dw_ptx_r2_hist_all_" knm) params
         (list
-          '("  .shared .align 16 .b8 sm_h[16384];" "  .reg .pred %p<8>;" "  .reg .b32 %r<28>;" "  .reg .b64 %rd<12>;"
-            "ld.param.u64 %rd1, [p_keys]" "ld.param.u64 %rd2, [n_keys]" "ld.param.u64 %rd6, [n_vals]" "ld.param.u64 %rd7, [n_keys_out]" "ld.param.u64 %rd10, [n_vals_out]"
-            "ld.param.u64 %rd3, [p_global_hist]" "ld.param.u64 %rd4, [n_global_hist]" "ld.param.u32 %r1, [s_n_keys]"
-            "setp.ge.u32 %p0, %r1, 1073741824" "@%p0 bra L_done")
+          (list (cat "  .shared .align 16 .b8 sm_h[" (str sm-b) "];") "  .reg .pred %p<8>;"
+                (if is64 "  .reg .b32 %r<32>;" "  .reg .b32 %r<36>, %hk<16>;")
+                (if is64 "  .reg .b64 %rd<20>;" "  .reg .b64 %rd<16>;")
+                "ld.param.u64 %rd1, [p_keys]" "ld.param.u64 %rd2, [n_keys]" "ld.param.u64 %rd6, [n_vals]" "ld.param.u64 %rd7, [n_keys_out]" "ld.param.u64 %rd10, [n_vals_out]"
+                "ld.param.u64 %rd3, [p_global_hist]" "ld.param.u64 %rd4, [n_global_hist]" "ld.param.u32 %r1, [s_n_keys]"
+                "setp.ge.u32 %p0, %r1, 1073741824" "@%p0 bra L_done")
           (if isf '("ld.param.u32 %r2, [s_canon]" "setp.ne.u32 %p5, %r2, 0") nil)
           (list "cvt.u64.u32 %rd5, %r1" "min.u64 %rd5, %rd5, %rd2" "min.u64 %rd5, %rd5, %rd6" "min.u64 %rd5, %rd5, %rd7" "min.u64 %rd5, %rd5, %rd10"
                 "cvt.u32.u64 %r1, %rd5" "setp.eq.u32 %p0, %r1, 0" "@%p0 bra L_done"
                 "mov.u32 %r2, %ctaid.x" "mov.u32 %r3, %tid.x" "mov.u32 %r4, %nctaid.x" "mov.u32 %r8, sm_h"
-                (cat "and.b32 %r9, %r3, " (str (fx- nc 1))) (cat "mul.lo.u32 %r9, %r9, " (str cbytes)) "add.u32 %r9, %r8, %r9")
-          (emit-zero-smem "%r8" "%r3" "%r10" "%r11" 4)
+                "shr.u32 %r9, %r3, 6" (cat "mul.lo.u32 %r9, %r9, " (str cbytes)) "add.u32 %r9, %r8, %r9")
+          (emit-zero-smem "%r8" "%r3" "%r10" "%r11" z-it)
           (list "and.b64 %rd6, %rd1, 15" "setp.eq.u64 %p0, %rd6, 0" "@!%p0 bra L_sc_all"
-                (cat "shr.u32 %r5, %r1, " (if is64 "1" "2")) "mad.lo.u32 %r6, %r2, 256, %r3" "shl.b32 %r7, %r4, 8" "L_vlp:" "setp.ge.u32 %p0, %r6, %r5" "@%p0 bra L_tail"
-                "mul.wide.u32 %rd6, %r6, 16" "add.u64 %rd6, %rd1, %rd6")
+                (cat "shr.u32 %r5, %r1, " (if is64 "1" "2")) "mad.lo.u32 %r6, %r2, 256, %r3" "shl.b32 %r7, %r4, 8"
+                "shl.b32 %r25, %r7, 2" "add.u32 %r26, %r6, %r7" "add.u32 %r27, %r26, %r7" "add.u32 %r28, %r27, %r7"
+                "L_vlp4:" "setp.ge.u32 %p0, %r28, %r5" "@%p0 bra L_vlp"
+                "mul.wide.u32 %rd6, %r6, 16" "add.u64 %rd6, %rd1, %rd6"
+                "mul.wide.u32 %rd12, %r26, 16" "add.u64 %rd12, %rd1, %rd12"
+                "mul.wide.u32 %rd14, %r27, 16" "add.u64 %rd14, %rd1, %rd14"
+                "mul.wide.u32 %rd15, %r28, 16" "add.u64 %rd15, %rd1, %rd15")
+          (if is64
+            (flat (list '("ld.global.cs.v2.u64 {%rd8, %rd9}, [%rd6]" "ld.global.cs.v2.u64 {%rd11, %rd13}, [%rd12]"
+                          "ld.global.cs.v2.u64 {%rd16, %rd17}, [%rd14]" "ld.global.cs.v2.u64 {%rd18, %rd19}, [%rd15]")
+                        (emit-ha-key "%rd8" t nil) (emit-ha-key "%rd9" t nil)
+                        (emit-ha-key "%rd11" t nil) (emit-ha-key "%rd13" t nil)
+                        (emit-ha-key "%rd16" t nil) (emit-ha-key "%rd17" t nil)
+                        (emit-ha-key "%rd18" t nil) (emit-ha-key "%rd19" t nil)) nil)
+            (flat (list '("ld.global.cs.v4.u32 {%hk0, %hk1, %hk2, %hk3}, [%rd6]" "ld.global.cs.v4.u32 {%hk4, %hk5, %hk6, %hk7}, [%rd12]"
+                          "ld.global.cs.v4.u32 {%hk8, %hk9, %hk10, %hk11}, [%rd14]" "ld.global.cs.v4.u32 {%hk12, %hk13, %hk14, %hk15}, [%rd15]")
+                        (map-rng 0 16 (lambda ((i i64)) (emit-ha-key (cat "%hk" (str i)) nil isf)))) nil))
+          '("add.u32 %r6, %r6, %r25" "add.u32 %r26, %r26, %r25" "add.u32 %r27, %r27, %r25" "add.u32 %r28, %r28, %r25" "bra L_vlp4"
+            "L_vlp:" "setp.ge.u32 %p0, %r6, %r5" "@%p0 bra L_tail"
+            "mul.wide.u32 %rd6, %r6, 16" "add.u64 %rd6, %rd1, %rd6")
           (if is64
             (flat (list '("ld.global.cs.v2.u64 {%rd8, %rd9}, [%rd6]") (emit-ha-key "%rd8" t nil) (emit-ha-key "%rd9" t nil)) nil)
-            (flat (list '("ld.global.cs.v4.u32 {%r14, %r15, %r16, %r17}, [%rd6]")
-                        (emit-ha-key "%r14" nil isf) (emit-ha-key "%r15" nil isf) (emit-ha-key "%r16" nil isf) (emit-ha-key "%r17" nil isf)) nil))
+            (flat (list '("ld.global.cs.v4.u32 {%hk0, %hk1, %hk2, %hk3}, [%rd6]")
+                        (emit-ha-key "%hk0" nil isf) (emit-ha-key "%hk1" nil isf) (emit-ha-key "%hk2" nil isf) (emit-ha-key "%hk3" nil isf)) nil))
           (list "add.u32 %r6, %r6, %r7" "bra L_vlp" "L_tail:" (cat "shl.b32 %r5, %r5, " (if is64 "1" "2")) "mad.lo.u32 %r6, %r2, 256, %r3" "add.u32 %r6, %r5, %r6" "bra L_scl"
                 "L_sc_all:" "mad.lo.u32 %r6, %r2, 256, %r3" "shl.b32 %r7, %r4, 8" "L_scl:" "setp.ge.u32 %p0, %r6, %r1" "@%p0 bra L_fl")
           (if is64
@@ -221,12 +252,13 @@
             (append '("mul.wide.u32 %rd6, %r6, 4" "add.u64 %rd6, %rd1, %rd6" "ld.global.cs.u32 %r14, [%rd6]") (emit-ha-key "%r14" nil isf)))
           '("add.u32 %r6, %r6, %r7" "bra L_scl" "L_fl:" "bar.sync 0" "shl.b32 %r12, %r3, 2" "add.u32 %r12, %r8, %r12")
           (map-rng 0 np (lambda ((p i64))
-            (flat (list
-                    (list (cat "ld.shared.u32 %r14, [%r12 + " (str (fx* p 1024)) "]"))
-                    (map-rng 1 nc (lambda ((c i64))
-                      (list (cat "ld.shared.u32 %r15, [%r12 + " (str (fx+ (fx* c cbytes) (fx* p 1024))) "]") "add.u32 %r14, %r14, %r15")))
-                    (list (cat "add.u32 %r16, %r3, " (str (fx* p 256))) "cvt.u64.u32 %rd6, %r16" "setp.ne.u32 %p0, %r14, 0" "setp.lt.and.u64 %p0, %rd6, %rd4, %p0"
-                          "shl.b64 %rd6, %rd6, 2" "add.u64 %rd6, %rd3, %rd6" "@%p0 red.global.add.u32 [%rd6], %r14")) nil)))))))
+            (let ((po (fx* p 1024)))
+              (list (cat "ld.shared.u32 %r14, [%r12 + " (str po) "]")
+                    (cat "ld.shared.u32 %r15, [%r12 + " (str (fx+ cbytes po)) "]") "add.u32 %r14, %r14, %r15"
+                    (cat "ld.shared.u32 %r15, [%r12 + " (str (fx+ (fx* cbytes 2) po)) "]") "add.u32 %r14, %r14, %r15"
+                    (cat "ld.shared.u32 %r15, [%r12 + " (str (fx+ (fx* cbytes 3) po)) "]") "add.u32 %r14, %r14, %r15"
+                    (cat "add.u32 %r16, %r3, " (str (fx* p 256))) "cvt.u64.u32 %rd6, %r16" "setp.ne.u32 %p0, %r14, 0" "setp.lt.and.u64 %p0, %rd6, %rd4, %p0"
+                    "shl.b64 %rd6, %rd6, 2" "add.u64 %rd6, %rd3, %rd6" "@%p0 red.global.add.u32 [%rd6], %r14"))))))))
   ;; R2 Launch 2: Scan all pass global_hist -> global_off, auto-reset global_hist + tile_ctr, and zero lookback in parallel.
   (def dw-ptx-r2-hist-scan ((arch sym)) -> str
     (ptx-entry arch "dw_ptx_r2_hist_scan"
@@ -250,100 +282,137 @@
           "L_zlb:" "mul.wide.u32 %rd9, %r1, %r2" "shl.b64 %rd9, %rd9, 8" "min.u64 %rd9, %rd9, %rd8" "setp.eq.u64 %p0, %rd9, 0" "@%p0 bra L_done"
           "mov.u32 %r14, 0" "and.b64 %rd10, %rd7, 15" "setp.eq.u64 %p0, %rd10, 0" "@!%p0 bra L_zsc"
           "shr.u64 %rd10, %rd9, 2" "mul.wide.u32 %rd11, %r3, 256" "cvt.u64.u32 %rd12, %r4" "add.u64 %rd11, %rd11, %rd12" "mul.wide.u32 %rd12, %r5, 256"
-          "L_zvl:" "setp.ge.u64 %p0, %rd11, %rd10" "@%p0 bra L_ztl" "shl.b64 %rd13, %rd11, 4" "add.u64 %rd13, %rd7, %rd13" "st.global.v4.u32 [%rd13], {%r14, %r14, %r14, %r14}" "add.u64 %rd11, %rd11, %rd12" "bra L_zvl"
+          "L_zvl:" "setp.ge.u64 %p0, %rd11, %rd10" "@%p0 bra L_ztl" "shl.b64 %rd13, %rd11, 4" "add.u64 %rd13, %rd7, %rd13" "st.global.cs.v4.u32 [%rd13], {%r14, %r14, %r14, %r14}" "add.u64 %rd11, %rd11, %rd12" "bra L_zvl"
           "L_ztl:" "shl.b64 %rd10, %rd10, 2" "mul.wide.u32 %rd11, %r3, 256" "cvt.u64.u32 %rd13, %r4" "add.u64 %rd11, %rd11, %rd13" "add.u64 %rd11, %rd10, %rd11" "bra L_zsl"
           "L_zsc:" "mul.wide.u32 %rd11, %r3, 256" "cvt.u64.u32 %rd13, %r4" "add.u64 %rd11, %rd11, %rd13" "mul.wide.u32 %rd12, %r5, 256"
-          "L_zsl:" "setp.ge.u64 %p0, %rd11, %rd9" "@%p0 bra L_done" "shl.b64 %rd13, %rd11, 2" "add.u64 %rd13, %rd7, %rd13" "st.global.u32 [%rd13], %r14" "add.u64 %rd11, %rd11, %rd12" "bra L_zsl"))))
-  ;; Onesweep helpers: 256-bin scan inside 256- or 512-thread CTA, warp-striped load, match.any WLMS, coalesced scatter.
+          "L_zsl:" "setp.ge.u64 %p0, %rd11, %rd9" "@%p0 bra L_done" "shl.b64 %rd13, %rd11, 2" "add.u64 %rd13, %rd7, %rd13" "st.global.cs.u32 [%rd13], %r14" "add.u64 %rd11, %rd11, %rd12" "bra L_zsl"))))
+  ;; Onesweep 256-bin exclusive scan inside 256/384/512-thread CTA using ONLY ONE bar.sync 0!
   (def- emit-scan256-os ((ntid i64) (reg str) (exc str) (tid str) (wid str) (lane str) (sm-base str)) -> (list str)
-    (if (fx= ntid 256)
-      (emit-cta-scan256 reg exc "%r18" tid wid lane sm-base "L_cs_os")
+    (let ((all256? (fx= ntid 256)))
       (flat (list
-              (list (cat "setp.lt.u32 %p6, " tid ", 256") "@!%p6 bra L_cs_b1" (cat "mov.u32 " exc ", " reg))
+              (if all256?
+                (list (cat "mov.u32 " exc ", " reg))
+                (list (cat "setp.lt.u32 %p6, " tid ", 256") "@!%p6 bra L_cs_b1" (cat "mov.u32 " exc ", " reg)))
               (map-rng 0 5 (lambda ((k i64))
                 (list (cat "shfl.sync.up.b32 %r24|%p7, " reg ", " (str (fxshl 1 k)) ", 0, 0xffffffff") (cat "@%p7 add.u32 " reg ", " reg ", %r24"))))
               (list (cat "sub.u32 " exc ", " reg ", " exc) (cat "setp.eq.u32 %p7, " lane ", 31") (cat "shl.b32 %r25, " wid ", 2") (cat "add.u32 %r25, " sm-base ", %r25") (cat "@%p7 st.shared.u32 [%r25], " reg)
-                    "L_cs_b1:" "bar.sync 0" (cat "setp.lt.u32 %p6, " tid ", 8") "@!%p6 bra L_cs_b2"
-                    (cat "shl.b32 %r25, " tid ", 2") (cat "add.u32 %r25, " sm-base ", %r25") "ld.shared.u32 %r26, [%r25]" "mov.u32 %r27, %r26")
+                    "L_cs_b1:" "bar.sync 0")
+              (if all256? nil (list (cat "setp.lt.u32 %p6, " tid ", 256") "@!%p6 bra L_cs_b2"))
+              (list "mov.u32 %r26, 0" (cat "setp.lt.u32 %p7, " lane ", 8") (cat "shl.b32 %r25, " lane ", 2") (cat "add.u32 %r25, " sm-base ", %r25") "@%p7 ld.shared.u32 %r26, [%r25]" "mov.u32 %r27, %r26")
               (map-rng 0 3 (lambda ((k i64))
-                (list (cat "shfl.sync.up.b32 %r24|%p7, %r26, " (str (fxshl 1 k)) ", 0, 0x000000ff") "@%p7 add.u32 %r26, %r26, %r24")))
-              (list "sub.u32 %r27, %r26, %r27" "st.shared.u32 [%r25 + 32], %r27" "L_cs_b2:" "bar.sync 0"
-                    (cat "setp.lt.u32 %p6, " tid ", 256") (cat "shl.b32 %r25, " wid ", 2") (cat "add.u32 %r25, " sm-base ", %r25") "@%p6 ld.shared.u32 %r24, [%r25 + 32]" (cat "@%p6 add.u32 " exc ", " exc ", %r24"))) nil)))
+                (list (cat "shfl.sync.up.b32 %r24|%p7, %r26, " (str (fxshl 1 k)) ", 0, 0xffffffff") "@%p7 add.u32 %r26, %r26, %r24")))
+              (list "sub.u32 %r27, %r26, %r27" (cat "shfl.sync.idx.b32 %r24, %r27, " wid ", 31, 0xffffffff")
+                    (cat "add.u32 " exc ", " exc ", %r24") "L_cs_b2:")) nil)))
   (def- emit-r2-os-ld ((is64 bool) (ntid i64) (ipt i64) (ptr str) (lbl str)) -> (list str)
     (let ((kt (if is64 "u64" "u32")) (st (if is64 256 128)) (eb (if is64 "8" "4")) (kp (if is64 "%kd" "%kw")) (tile (fx* ntid ipt)))
       (flat (list
               (list "add.u32 %r14, %r10, %r12" (cat "mul.wide.u32 %rd2, %r14, " eb) (cat "add.u64 %rd2, " ptr ", %rd2") (cat "setp.eq.u32 %p0, %r11, " (str tile)) (cat "@!%p0 bra " lbl "_t"))
-              (map-rng 0 ipt (lambda ((i i64)) (list (cat "ld.global.nc." kt " " kp (str i) ", [%rd2 + " (str (fx* i st)) "]"))))
+              (map-rng 0 ipt (lambda ((i i64)) (list (cat "ld.global." kt " " kp (str i) ", [%rd2 + " (str (fx* i st)) "]"))))
               (list (cat "bra " lbl "_d") (cat lbl "_t:"))
               (map-rng 0 ipt (lambda ((i i64))
-                (list (cat "setp.gt.u32 %p0, %rrem, " (str (fx* i 32))) (cat "mov." kt " " kp (str i) ", 0") (cat "@%p0 ld.global.nc." kt " " kp (str i) ", [%rd2 + " (str (fx* i st)) "]"))))
+                (list (cat "setp.gt.u32 %p0, %rrem, " (str (fx* i 32))) (cat "mov." kt " " kp (str i) ", 0") (cat "@%p0 ld.global." kt " " kp (str i) ", [%rd2 + " (str (fx* i st)) "]"))))
               (list (cat lbl "_d:"))) nil)))
-  (def- emit-r2-os-wlms ((i i64) (is64 bool) (full? bool)) -> (list str)
-    (let* ((kr (cat (if is64 "%kd" "%kw") (str i))) (rk (cat "%rk" (str (fxshr i 1)))) (hi? (fx= (fxand i 1) 1)))
+  ;; Early-Counts per-warp u32 histogram (18x red.shared.add.u32, zero barriers, zero match!).
+  (def- emit-r2-os-hist-warp ((i i64) (is64 bool) (full? bool)) -> (list str)
+    (let ((kr (cat (if is64 "%kd" "%kw") (str i))))
+      (flat
+        (list
+          (if full? nil (list (cat "setp.gt.u32 %p0, %rrem, " (str (fx* i 32)))))
+          (emit-r2-dig is64 kr "%r16")
+          (list "shl.b32 %r20, %r16, 2" "add.u32 %r20, %r9, %r20"
+                (if full? "red.shared.add.u32 [%r20], 1" "@%p0 red.shared.add.u32 [%r20], 1")))
+        nil)))
+  ;; Leader-only 8x vote.ballot+lop3 WARP_MATCH_ANY ranking using final u32 warp_offsets (0 match.any, 0 bar.warp.sync).
+  (def- emit-r2-os-rank ((i i64) (is64 bool) (full? bool)) -> (list str)
+    (let* ((kr (cat (if is64 "%kd" "%kw") (str i)))
+           (rk (cat "%rk" (str (fxshr i 1))))
+           (hi? (fx= (fxand i 1) 1)))
+      (flat
+        (list
+          (if full? nil (list (cat "setp.gt.u32 %p0, %rrem, " (str (fx* i 32)))))
+          (emit-r2-dig is64 kr "%r16")
+          (if full?
+            '("and.b32 %r25, %r16, 1" "setp.ne.u32 %p3, %r25, 0" "vote.sync.ballot.b32 %r18, %p3, 0xffffffff" "@!%p3 not.b32 %r18, %r18")
+            '("vote.sync.ballot.b32 %r18, %p0, 0xffffffff"))
+          (map-rng (if full? 1 0) 8 (lambda ((b i64))
+            (list (cat "and.b32 %r25, %r16, " (str (fxshl 1 b))) "setp.ne.u32 %p3, %r25, 0" "vote.sync.ballot.b32 %r25, %p3, 0xffffffff"
+                  "@!%p3 not.b32 %r25, %r25" "and.b32 %r18, %r18, %r25")))
+          (list "clz.b32 %r20, %r18" "sub.u32 %r20, 31, %r20"
+                "and.b32 %r19, %r18, %r13" "popc.b32 %r19, %r19"
+                (if full? "setp.eq.u32 %p3, %r0, %r20" "setp.eq.and.u32 %p3, %r0, %r20, %p0")
+                "shl.b32 %r21, %r16, 2" "add.u32 %r21, %r9, %r21"
+                "add.u32 %r23, %r19, 1" "mov.u32 %r22, 0"
+                "@%p3 atom.shared.add.u32 %r22, [%r21], %r23"
+                "shfl.sync.idx.b32 %r22, %r22, %r20, 31, 0xffffffff"
+                "add.u32 %r22, %r22, %r19"
+                (if hi? (cat "bfi.b32 " rk ", %r22, " rk ", 16, 16") (cat "mov.u32 " rk ", %r22"))))
+        nil)))
+  ;; Thread-striped coalesced SMEM->global scatter: full tiles use CTA-proven bounds + signed immediate-offset [%rd4 + off_b]!
+  (def- emit-r2-os-scatter-item ((arch sym) (is64 bool) (isf-conv bool) (phase-a? bool) (full? bool) (ntid i64) (k i64) (lbl str)) -> (list str)
+    (let* ((kt (if is64 "u64" "u32")) (eb (if is64 8 4)) (vr (if is64 "%rd6" "%r20"))
+           (dg (cat "%rdg" (str (fxshr k 2)))) (bpos (fx* (fxand k 3) 8))
+           (off-el (fx* k ntid)) (off-b (fx* off-el eb))
+           (ws '("bar.warp.sync 0xffffffff"))
+           (st-op (if (eq arch 'sm_90) (cat "st.global.cg." kt) (cat "st.global." kt))))
       (flat (list
-              (if full? nil (list (cat "setp.gt.u32 %p0, %rrem, " (str (fx* i 32)))))
-              (emit-r2-dig is64 kr "%r16")
-              (if full?
-                '("and.b32 %r24, %r16, 1" "setp.ne.u32 %p3, %r24, 0" "vote.sync.ballot.b32 %r25, %p3, 0xffffffff" "not.b32 %r26, %r25" "selp.b32 %r18, %r25, %r26, %p3")
-                '("vote.sync.ballot.b32 %r18, %p0, 0xffffffff"))
-              (map-rng (if full? 1 0) 8 (lambda ((b i64))
-                (list (cat "and.b32 %r24, %r16, " (str (fxshl 1 b))) "setp.ne.u32 %p3, %r24, 0" "vote.sync.ballot.b32 %r25, %p3, 0xffffffff"
-                      "selp.s32 %r24, -1, 0, %p3" "lop3.b32 %r18, %r18, %r25, %r24, 0x90")))
-              (list "and.b32 %r19, %r18, %r13" "popc.b32 %r19, %r19"
-                    (if full? "setp.le.u32 %p3, %r18, %rle" "setp.le.and.u32 %p3, %r18, %rle, %p0")
-                    "shl.b32 %r20, %r16, 1" "add.u32 %r20, %r9, %r20" "ld.shared.u16 %r21, [%r20]"
-                    "add.u32 %r22, %r21, %r19" "add.u32 %r23, %r22, 1" "bar.warp.sync 0xffffffff" "@%p3 st.shared.u16 [%r20], %r23" "bar.warp.sync 0xffffffff"
-                    (if hi? (cat "bfi.b32 " rk ", %r22, " rk ", 16, 16") (cat "mov.u32 " rk ", %r22")))) nil)))
-  ;; Coalesced SMEM->global scatter: Phase A extracts d from sm_buf key & packs into %rdg (0 sm_dig SMEM!), Phase B unpacks %rdg!
-  (def- emit-r2-os-scatter ((is64 bool) (isf bool) (phase-a? bool) (ntid i64) (ipt i64) (p-nm str) (n-nm str) (lbl str)) -> (list str)
-    (let ((kt (if is64 "u64" "u32")) (eb (if is64 8 4)) (sh (if is64 "3" "2")) (vr (if is64 "%rd6" "%r20")) (tile (fx* ntid ipt)))
-      (flat (list
-              (list (cat "ld.param.u64 %rd1, [" p-nm "]") (cat "ld.param.u64 %rd2, [" n-nm "]") "cvt.u64.u32 %rd5, %r1"
-                    (cat "setp.eq.u32 %p0, %r11, " (str tile)) "setp.ge.and.u64 %p0, %rd2, %rd5, %p0" (cat "@!%p0 bra " lbl "_t")
-                    "setp.ge.u64 %p6, %rd2, 4294967296" "cvt.u32.u64 %r18, %rd2"
-                    (cat "shl.b32 %r15, %r6, " sh) "add.u32 %r15, %r8, %r15")
-              (map-rng 0 ipt (lambda ((k i64))
-                (let* ((dg (cat "%rdg" (str (fxshr k 2)))) (bpos (fx* (fxand k 3) 8)))
-                  (flat (list
-                          (list (cat "ld.shared." kt " " vr ", [%r15 + " (str (fx* k (fx* ntid eb))) "]"))
-                          (if phase-a?
-                            (append (emit-r2-dig is64 vr "%r16")
-                                    (list (if (fx= bpos 0) (cat "mov.u32 " dg ", %r16") (cat "bfi.b32 " dg ", %r16, " dg ", " (str bpos) ", 8"))))
-                            (list (if (fx= bpos 0) (cat "and.b32 %r16, " dg ", 255") (cat "shr.b32 %r16, " dg ", " (str bpos)))
-                                  (if (fx= bpos 0) "and.b32 %r16, %r16, 255" "and.b32 %r16, %r16, 255")))
-                          (if (and phase-a? isf)
-                            (append (list (cat "@!%p4 bra " lbl "_i" (str k))) (append (emit-ord-to-f32 vr "%r21") (list (cat lbl "_i" (str k) ":")))) nil)
-                          (list "shl.b32 %r16, %r16, 2" "add.u32 %r16, %rbas0, %r16" "ld.shared.u32 %r17, [%r16]"
-                                "add.u32 %r17, %r17, %r6" (cat "add.u32 %r17, %r17, " (str (fx* k ntid)))
-                                "setp.lt.or.u32 %p0, %r17, %r18, %p6"
-                                (cat "mul.wide.u32 %rd4, %r17, " (str eb)) "add.u64 %rd4, %rd1, %rd4" (cat "@%p0 st.global.wb." kt " [%rd4], " vr))) nil))))
-              (list (cat "bra " lbl "_d") (cat lbl "_t:") "mov.u32 %r14, %r6" (cat lbl "_tl:") "setp.ge.u32 %p0, %r14, %r11" (cat "@%p0 bra " lbl "_d")
-                    (cat "shl.b32 %r18, %r14, " sh) "add.u32 %r18, %r8, %r18" (cat "ld.shared." kt " " vr ", [%r18]") "add.u32 %r15, %rwh0, %r14")
+              (if full? nil (list (cat "add.u32 %r14, %r6, " (str off-el)) "setp.ge.u32 %p0, %r14, %r11" (cat "@%p0 bra " lbl "_d")))
+              (list (cat "ld.shared." kt " " vr ", [%r15 + " (str off-b) "]"))
               (if phase-a?
                 (append (emit-r2-dig is64 vr "%r16")
-                        (append '("st.shared.u8 [%r15], %r16")
-                                (if isf (append (list (cat "@!%p4 bra " lbl "_ti")) (append (emit-ord-to-f32 vr "%r21") (list (cat lbl "_ti:")))) nil)))
-                '("ld.shared.u8 %r16, [%r15]"))
-              (list "shl.b32 %r16, %r16, 2" "add.u32 %r16, %rbas0, %r16" "ld.shared.u32 %r17, [%r16]" "add.u32 %r17, %r17, %r14"
-                    "cvt.u64.u32 %rd4, %r17" "setp.lt.u64 %p0, %rd4, %rd2" (cat "mul.wide.u32 %rd4, %r17, " (str eb)) "add.u64 %rd4, %rd1, %rd4"
-                    (cat "@%p0 st.global.wb." kt " [%rd4], " vr) (cat "add.u32 %r14, %r14, " (str ntid)) (cat "bra " lbl "_tl") (cat lbl "_d:"))) nil)))
-  ;; R2 Launch 3: 8-bit Dynamic-Tile-ID Decoupled-Lookback Onesweep (384t, zero sm_dig, <= 37 KiB SMEM, <= 56 regs, 0 spills).
+                        (list (if (fx= bpos 0) (cat "mov.u32 " dg ", %r16") (cat "bfi.b32 " dg ", %r16, " dg ", " (str bpos) ", 8"))))
+                (list (if (fx= bpos 0) (cat "and.b32 %r16, " dg ", 255") (cat "bfe.u32 %r16, " dg ", " (str bpos) ", 8"))))
+              (if isf-conv
+                (if full?
+                  (emit-ord-to-f32 vr "%r21")
+                  (list (cat "@%p4 shr.s32 %r21, " vr ", 31") "@%p4 not.b32 %r21, %r21"
+                        "@%p4 or.b32 %r21, %r21, 0x80000000" (cat "@%p4 xor.b32 " vr ", " vr ", %r21")))
+                nil)
+              (if full?
+                (append (list "shl.b32 %r16, %r16, 2" "add.u32 %r16, %rbas0, %r16" "ld.shared.u32 %r17, [%r16]"
+                              (cat "mul.wide.s32 %rd4, %r17, " (str eb)) "add.u64 %rd4, %rd10, %rd4"
+                              (cat st-op " [%rd4 + " (str off-b) "], " vr)) ws)
+                (list "shl.b32 %r16, %r16, 2" "add.u32 %r16, %rbas0, %r16" "ld.shared.u32 %r17, [%r16]"
+                      "add.u32 %r17, %r17, %r6" (cat "add.u32 %r17, %r17, " (str off-el))
+                      "cvt.u64.u32 %rd4, %r17" "setp.lt.u64 %p0, %rd4, %rd2"
+                      (cat "mul.wide.u32 %rd4, %r17, " (str eb)) "add.u64 %rd4, %rd1, %rd4"
+                      (cat "@%p0 st.global." kt " [%rd4], " vr)))) nil)))
+  (def- emit-r2-os-scatter ((arch sym) (is64 bool) (isf bool) (phase-a? bool) (ntid i64) (ipt i64) (p-nm str) (n-nm str) (lbl str)) -> (list str)
+    (let* ((sh (if is64 "3" "2")) (eb (if is64 "8" "4")) (tile (fx* ntid ipt))
+           (f3? (and phase-a? isf))
+           (hdr (list (cat "ld.param.u64 %rd1, [" p-nm "]") (cat "ld.param.u64 %rd2, [" n-nm "]") "cvt.u64.u32 %rd5, %r1"
+                      (cat "shl.b32 %r15, %r6, " sh) "add.u32 %r15, %r8, %r15"
+                      (cat "setp.eq.u32 %p0, %r11, " (str tile)) "setp.ge.and.u64 %p0, %rd2, %rd5, %p0"
+                      "and.pred %p0, %p0, %p7" (cat "@!%p0 bra " lbl "_t")
+                      (cat "mul.wide.u32 %rd10, %r6, " eb) "add.u64 %rd10, %rd1, %rd10"))
+           (hdr2 (if f3? (append hdr (list (cat "@%p4 bra " lbl "_f3"))) hdr))
+           (mid (if f3?
+                  (append (list (cat "bra " lbl "_d") (cat lbl "_f3:"))
+                          (append (map-rng 0 ipt (lambda ((k i64)) (emit-r2-os-scatter-item arch is64 t phase-a? t ntid k (cat lbl "f"))))
+                                  (list (cat "bra " lbl "_d") (cat lbl "_t:"))))
+                  (list (cat "bra " lbl "_d") (cat lbl "_t:")))))
+      (flat (list
+              hdr2
+              (map-rng 0 ipt (lambda ((k i64)) (emit-r2-os-scatter-item arch is64 nil phase-a? t ntid k lbl)))
+              mid
+              (map-rng 0 ipt (lambda ((k i64)) (emit-r2-os-scatter-item arch is64 f3? phase-a? nil ntid k lbl)))
+              (list (cat lbl "_d:"))) nil)))
+  ;; R2 Launch 3: 8-bit Dynamic-Tile-ID Early-Counts + Leader-Only WARP_MATCH_ANY + Deferred-Lookback Onesweep (0 spills).
   (def dw-ptx-r2-onesweep ((arch sym) (kt sym)) -> str
     (let* ((is64 (eq kt 'u64)) (isf (eq kt 'f32)) (knm (cond (is64 "u64") (isf "f32") (t "u32")))
-           (ntid (r2-ntid is64)) (nw (fxshr ntid 5)) (ipt (r2-ipt is64)) (tile (fx* ntid ipt))
+           (ntid (r2-ntid arch kt)) (nw (fxshr ntid 5)) (ipt (r2-ipt arch kt)) (tile (fx* ntid ipt))
            (eb (if is64 8 4)) (sh (if is64 "3" "2")) (kp (if is64 "%kd" "%kw")) (kty (if is64 "u64" "u32"))
            (n-rk (fxshr (fx+ ipt 1) 1)) (n-dg (fxshr (fx+ ipt 3) 2))
-           (buf-b (fx* tile eb)) (wh-b (fx* nw 512)) (wh-sz (if (fx> tile wh-b) tile wh-b))
-           (bas-o (fx+ buf-b wh-sz)) (sm-tot (fx+ bas-o 1024))
+           (buf-b (fx* tile eb)) (wh-b (fx* nw 1024)) (half-wh (fx* ntid 16))
+           (bas-off buf-b) (tid-o (fx+ wh-b 80)) (sm-tot (fx+ bas-off 1024))
            (params (append '("  .param .u64 p_keys_in, .param .u64 n_keys_in, .param .u64 p_vals_in, .param .u64 n_vals_in,"
                              "  .param .u64 p_keys_out, .param .u64 n_keys_out, .param .u64 p_vals_out, .param .u64 n_vals_out,"
                              "  .param .u64 p_global_off, .param .u64 n_global_off, .param .u64 p_tile_ctr, .param .u64 n_tile_ctr,"
                              "  .param .u64 p_lookback, .param .u64 n_lookback, .param .u32 s_n_keys, .param .u32 s_num_tiles, .param .u32 s_pass")
-                           (if isf '(", .param .u32 s_canon") nil))))
-      (ptx-entry-nt arch (cat "dw_ptx_r2_onesweep_" knm) ntid params
-        (list
-          (list (cat "  .shared .align 16 .b8 smem[" (str sm-tot) "];") "  .reg .pred %p<8>;"
-                (cat "  .reg .b32 %r<32>, %rk<" (str n-rk) ">, %rdg<" (str n-dg) ">, %rle, %rrem, %rwh0, %rbas0" (if is64 ";" (cat ", %kw<" (str ipt) ">;")))
+                           (if isf '(", .param .u32 s_canon") nil)))
+           (chunks
+             (list
+               (list (cat "  .shared .align 16 .b8 smem[" (str sm-tot) "];") "  .reg .pred %p<8>;"
+                (cat "  .reg .b32 %r<32>, %rk<" (str n-rk) ">, %rdg<" (str n-dg) ">, %rrem, %rbas0" (if is64 ";" (cat ", %kw<" (str ipt) ">;")))
                 (if is64 (cat "  .reg .b64 %rd<16>, %kd<" (str ipt) ">;") "  .reg .b64 %rd<16>;")
                 "ld.param.u64 %rd2, [n_keys_in]" "ld.param.u64 %rd4, [n_vals_in]" "ld.param.u32 %r1, [s_n_keys]" "ld.param.u32 %r2, [s_num_tiles]" "ld.param.u32 %r4, [s_pass]"
                 "setp.ge.u32 %p0, %r1, 1073741824" (cat "setp.ge.or.u32 %p0, %r4, " (if is64 "8" "4") ", %p0") "@%p0 bra L_done")
@@ -356,59 +425,94 @@
                 "add.u32 %r14, %r4, 1" "cvt.u64.u32 %rd9, %r14" "shl.b64 %rd10, %rd9, 8" "setp.gt.u64 %p0, %rd10, %rd6"
                 "cvt.u64.u32 %rd11, %r4" "setp.ge.or.u64 %p0, %rd11, %rd7, %p0" "mul.wide.u32 %rd12, %r14, %r2" "shl.b64 %rd12, %rd12, 8" "setp.gt.or.u64 %p0, %rd12, %rd8, %p0" "@%p0 bra L_done"
                 "mov.u32 %r6, %tid.x" "shr.u32 %r7, %r6, 5" "and.b32 %r0, %r6, 31" "mov.u32 %r8, smem"
-                (cat "add.u32 %rwh0, %r8, " (str buf-b)) (cat "add.u32 %rbas0, %r8, " (str bas-o))
-                "shl.b32 %r9, %r7, 9" "add.u32 %r9, %rwh0, %r9"
-                "mov.u32 %r14, 0" "shl.b32 %r15, %r6, 4" "add.u32 %r15, %rwh0, %r15" "st.shared.v4.u32 [%r15], {%r14, %r14, %r14, %r14}"
-                "setp.eq.u32 %p0, %r6, 0" "@!%p0 bra L_tid_w" "ld.param.u64 %rd1, [p_tile_ctr]" "mul.wide.u32 %rd2, %r4, 4" "add.u64 %rd1, %rd1, %rd2"
-                "atom.global.add.u32 %r5, [%rd1], 1" "st.shared.u32 [%r8 + 80], %r5" "L_tid_w:" "bar.sync 0" "ld.shared.u32 %r5, [%r8 + 80]"
+                (cat "add.u32 %rbas0, %r8, " (str bas-off))
+                "shl.b32 %r9, %r7, 10; add.u32 %r9, %r8, %r9"
+                "setp.eq.u32 %p0, %r6, 0" "@!%p0 bra L_tid_z" "ld.param.u64 %rd1, [p_tile_ctr]" "mul.wide.u32 %rd2, %r4, 4" "add.u64 %rd1, %rd1, %rd2"
+                "atom.global.add.u32 %r5, [%rd1], 1" (cat "st.shared.u32 [%r8 + " (str tid-o) "], %r5")
+                "L_tid_z:" "mov.u32 %r14, 0" "shl.b32 %r15, %r6, 4" "add.u32 %r15, %r8, %r15"
+                "st.shared.v4.u32 [%r15], {%r14, %r14, %r14, %r14}" (cat "st.shared.v4.u32 [%r15 + " (str half-wh) "], {%r14, %r14, %r14, %r14}")
+                "bar.sync 0" (cat "ld.shared.u32 %r5, [%r8 + " (str tid-o) "]")
                 "setp.ge.u32 %p0, %r5, %r2" "@%p0 bra L_done" (cat "mul.wide.u32 %rd1, %r5, " (str tile)) "setp.lt.u64 %p0, %rd1, %rd5"
                 "cvt.u32.u64 %r10, %rd1" "sub.u32 %r14, %r1, %r10" (cat "min.u32 %r14, %r14, " (str tile)) "selp.u32 %r11, %r14, 0, %p0"
                 (cat "mul.lo.u32 %r12, %r7, " (str (fx* ipt 32))) "add.u32 %r12, %r12, %r0" "setp.gt.u32 %p0, %r11, %r12" "sub.u32 %r14, %r11, %r12" "selp.u32 %rrem, %r14, 0, %p0"
-                "mov.u32 %r13, %lanemask_lt" "mov.u32 %rle, %lanemask_le" "ld.param.u64 %rd1, [p_keys_in]")
+                "mov.u32 %r13, %lanemask_lt" "ld.param.u64 %rd1, [p_keys_in]")
           (emit-r2-os-ld is64 ntid ipt "%rd1" "L_lk")
           (if isf (append '("@!%p1 bra L_f32_d")
                           (append (map-rng 0 ipt (lambda ((i i64)) (emit-f32-to-ord (cat "%kw" (str i)) "%p2" "%r16" "%r17" "%p3"))) '("L_f32_d:"))) nil)
-          (map-rng 0 ipt (lambda ((i i64)) (emit-r2-os-wlms i is64 nil)))
-          '("bar.sync 0" "mov.u32 %r15, 0" "mov.u32 %r20, 0" "setp.lt.u32 %p0, %r6, 256" "@!%p0 bra L_lb_d" "shl.b32 %r14, %r6, 1" "add.u32 %r14, %rwh0, %r14")
+          ;; Step A: Early Counts per-warp histogram (zero barriers, zero match).
+          (list (cat "setp.eq.u32 %p0, %r11, " (str tile)) "@!%p0 bra L_hw_p")
+          (map-rng 0 ipt (lambda ((i i64)) (emit-r2-os-hist-warp i is64 t)))
+          '("bra L_hw_d" "L_hw_p:")
+          (map-rng 0 ipt (lambda ((i i64)) (emit-r2-os-hist-warp i is64 nil)))
+          ;; Step B: Upsweep warp histograms and publish AGGREGATE/PREFIX before scan and ranking.
+          (list "L_hw_d:" "bar.sync 0" "mov.u32 %r29, 0" "setp.lt.u32 %p0, %r6, 256" "@!%p0 bra L_agg_d"
+                "shl.b32 %r14, %r6, 2" "add.u32 %r14, %r8, %r14")
           (map-rng 0 nw (lambda ((w i64))
-            (let ((o (str (fx* w 512))))
-              (list (cat "ld.shared.u16 %r16, [%r14 + " o "]") (cat "st.shared.u16 [%r14 + " o "], %r15") "add.u32 %r15, %r15, %r16"))))
-          '("ld.param.u64 %rd1, [p_lookback]" "mul.wide.u32 %rd2, %r4, %r2" "cvt.u64.u32 %rd3, %r5" "add.u64 %rd2, %rd2, %rd3" "shl.b64 %rd2, %rd2, 8"
-            "cvt.u64.u32 %rd3, %r6" "add.u64 %rd2, %rd2, %rd3" "shl.b64 %rd2, %rd2, 2" "add.u64 %rd3, %rd1, %rd2"
-            "setp.eq.u32 %p0, %r5, 0" "or.b32 %r19, %r15, 0x40000000" "or.b32 %r21, %r15, 0x80000000" "selp.b32 %r19, %r21, %r19, %p0"
-            "st.release.gpu.global.u32 [%rd3], %r19" "@%p0 bra L_lb_d" "sub.u64 %rd4, %rd3, 1024" "L_lb_s:" "ld.acquire.gpu.global.u32 %r21, [%rd4]" "shr.u32 %r22, %r21, 30"
-            "setp.eq.u32 %p0, %r22, 0" "@%p0 bra L_lb_s" "and.b32 %r23, %r21, 0x3fffffff" "add.u32 %r20, %r20, %r23" "setp.eq.u32 %p0, %r22, 2" "@%p0 bra L_lb_p"
-            "sub.u64 %rd4, %rd4, 1024" "bra L_lb_s" "L_lb_p:" "add.u32 %r21, %r20, %r15" "or.b32 %r21, %r21, 0x80000000" "st.release.gpu.global.u32 [%rd3], %r21"
-            "L_lb_d:" "mov.u32 %r16, %r15")
-          (emit-scan256-os ntid "%r16" "%r17" "%r6" "%r7" "%r0" "%r8")
-          '("setp.lt.u32 %p0, %r6, 256" "@!%p0 bra L_fl_d")
+            (let ((o (str (fx* w 1024))))
+              (list (cat "ld.shared.u32 %r16, [%r14 + " o "]") (cat "st.shared.u32 [%r14 + " o "], %r29") "add.u32 %r29, %r29, %r16"))))
+          (list "ld.param.u64 %rd1, [p_lookback]" "mul.wide.u32 %rd2, %r4, %r2" "cvt.u64.u32 %rd3, %r5" "add.u64 %rd2, %rd2, %rd3" "shl.b64 %rd2, %rd2, 8"
+                "cvt.u64.u32 %rd3, %r6" "add.u64 %rd2, %rd2, %rd3" "shl.b64 %rd2, %rd2, 2" "add.u64 %rd14, %rd1, %rd2"
+                "setp.eq.u32 %p0, %r5, 0" "or.b32 %r19, %r29, 0x40000000" "or.b32 %r21, %r29, 0x80000000" "selp.b32 %r19, %r21, %r19, %p0"
+                "st.volatile.global.u32 [%rd14], %r19" "L_agg_d:" "mov.u32 %r16, %r29" (cat "add.u32 %r28, %r8, " (str wh-b)))
+          ;; Step C: Intra-CTA 256-bin exclusive scan + warp downsweep + pre-load global_off[bin] - exc into sm_bas[bin].
+          (emit-scan256-os ntid "%r16" "%r17" "%r6" "%r7" "%r0" "%r28")
+          (list "setp.lt.u32 %p0, %r6, 256" "@!%p0 bra L_dn_d" "shl.b32 %r14, %r6, 2" "add.u32 %r14, %r8, %r14")
           (map-rng 0 nw (lambda ((w i64))
-            (let ((o (str (fx* w 512))))
-              (list (cat "ld.shared.u16 %r19, [%r14 + " o "]") "add.u32 %r19, %r19, %r17" (cat "st.shared.u16 [%r14 + " o "], %r19")))))
+            (let ((o (str (fx* w 1024))))
+              (list (cat "ld.shared.u32 %r19, [%r14 + " o "]") "add.u32 %r19, %r19, %r17" (cat "st.shared.u32 [%r14 + " o "], %r19")))))
           '("ld.param.u64 %rd1, [p_global_off]" "shl.b32 %r21, %r4, 8" "add.u32 %r21, %r21, %r6" "mul.wide.u32 %rd2, %r21, 4" "add.u64 %rd2, %rd1, %rd2"
-            "ld.global.nc.u32 %r22, [%rd2]" "add.u32 %r22, %r22, %r20" "sub.u32 %r22, %r22, %r17" "shl.b32 %r23, %r6, 2" "add.u32 %r23, %rbas0, %r23" "st.shared.u32 [%r23], %r22"
-            "L_fl_d:" "bar.sync 0")
-          ;; Fused rank-finalize + Phase A stage (sm_wh and sm_buf are non-overlapping!)
+            "ld.global.nc.u32 %r22, [%rd2]" "mov.u32 %r30, %r22" "sub.u32 %r22, %r22, %r17" "shl.b32 %r23, %r6, 2" "add.u32 %r23, %rbas0, %r23" "st.shared.u32 [%r23], %r22"
+            "L_dn_d:" "bar.sync 0")
+          ;; Step D: Leader-only WARP_MATCH_ANY ranking.
+          (list (cat "setp.eq.u32 %p0, %r11, " (str tile)) "@!%p0 bra L_rk_p")
+          (map-rng 0 ipt (lambda ((i i64)) (emit-r2-os-rank i is64 t)))
+          '("bra L_rk_d" "L_rk_p:")
+          (map-rng 0 ipt (lambda ((i i64)) (emit-r2-os-rank i is64 nil)))
+          '("L_rk_d:" "bar.sync 0")
+          ;; Step E: Stage keys into sm_buf + Deferred Decoupled Lookback.
+          (list (cat "setp.eq.u32 %p0, %r11, " (str tile)) "@!%p0 bra L_sk_p")
           (map-rng 0 ipt (lambda ((i i64))
             (let ((kr (cat kp (str i))) (rk (cat "%rk" (str (fxshr i 1)))) (hi? (fx= (fxand i 1) 1)))
-              (flat (list
-                      (list (cat "setp.gt.u32 %p0, %rrem, " (str (fx* i 32))))
-                      (emit-r2-dig is64 kr "%r16")
-                      (list "shl.b32 %r17, %r16, 1" "add.u32 %r17, %r9, %r17" "ld.shared.u16 %r18, [%r17]"
-                            (if hi? (cat "shr.u32 %r19, " rk ", 16") (cat "and.b32 %r19, " rk ", 65535")) "add.u32 %r19, %r19, %r18"
-                            (if hi? (cat "bfi.b32 " rk ", %r19, " rk ", 16, 16") (cat "bfi.b32 " rk ", %r19, " rk ", 0, 16"))
-                            (cat "shl.b32 %r20, %r19, " sh) "add.u32 %r20, %r8, %r20" (cat "@%p0 st.shared." kty " [%r20], " kr))) nil))))
-          '("bar.sync 0")
-          (emit-r2-os-scatter is64 isf t ntid ipt "p_keys_out" "n_keys_out" "L_ka")
-          '("bar.sync 0" "ld.param.u64 %rd1, [p_vals_in]")
-          (emit-r2-os-ld is64 ntid ipt "%rd1" "L_lv")
+              (list (if hi? (cat "shr.u32 %r19, " rk ", 16") (cat "and.b32 %r19, " rk ", 65535"))
+                    (cat "shl.b32 %r20, %r19, " sh) "add.u32 %r20, %r8, %r20" (cat "st.shared." kty " [%r20], " kr)))))
+          '("bra L_sk_d" "L_sk_p:")
           (map-rng 0 ipt (lambda ((i i64))
             (let ((kr (cat kp (str i))) (rk (cat "%rk" (str (fxshr i 1)))) (hi? (fx= (fxand i 1) 1)))
               (list (cat "setp.gt.u32 %p0, %rrem, " (str (fx* i 32)))
                     (if hi? (cat "shr.u32 %r19, " rk ", 16") (cat "and.b32 %r19, " rk ", 65535"))
                     (cat "shl.b32 %r20, %r19, " sh) "add.u32 %r20, %r8, %r20" (cat "@%p0 st.shared." kty " [%r20], " kr)))))
+          '("L_sk_d:" "mov.u32 %r20, 0" "setp.lt.u32 %p0, %r6, 256" "setp.ne.and.u32 %p0, %r5, 0, %p0" "@!%p0 bra L_lb_chk"
+            "sub.u64 %rd4, %rd14, 1024"
+            "L_lb_s:" "ld.volatile.global.u32 %r21, [%rd4]" "shr.u32 %r22, %r21, 30"
+            "setp.eq.u32 %p0, %r22, 0" "@%p0 bra L_lb_s" "and.b32 %r23, %r21, 0x3fffffff" "add.u32 %r20, %r20, %r23" "setp.eq.u32 %p0, %r22, 2" "@%p0 bra L_lb_p"
+            "sub.u64 %rd4, %rd4, 1024" "bra L_lb_s"
+            "L_lb_p:" "add.u32 %r21, %r20, %r29" "or.b32 %r21, %r21, 0x80000000" "st.volatile.global.u32 [%rd14], %r21"
+            "shl.b32 %r23, %r6, 2" "add.u32 %r23, %rbas0, %r23" "ld.shared.u32 %r22, [%r23]" "add.u32 %r22, %r22, %r20" "st.shared.u32 [%r23], %r22"
+            "L_lb_chk:" "setp.eq.u32 %p7, 0, 0" "setp.lt.u32 %p0, %r6, 256" "@!%p0 bra L_lb_d"
+            "setp.lt.u32 %p6, %r30, 1073741824" "setp.lt.and.u32 %p6, %r20, 1073741824, %p6"
+            "cvt.u64.u32 %rd2, %r30" "cvt.u64.u32 %rd3, %r20" "add.u64 %rd2, %rd2, %rd3" "cvt.u64.u32 %rd3, %r29" "add.u64 %rd2, %rd2, %rd3"
+            "cvt.u64.u32 %rd3, %r1" "setp.le.and.u64 %p6, %rd2, %rd3, %p6" "setp.eq.u32 %p0, %r29, 0" "or.pred %p7, %p6, %p0"
+            "L_lb_d:" "bar.red.and.pred %p7, 0, %p7")
+          ;; Step F: Phase A global scatter keys (extracting %rdg), THEN load values.
+          (emit-r2-os-scatter arch is64 isf t ntid ipt "p_keys_out" "n_keys_out" "L_ka")
+          '("ld.param.u64 %rd1, [p_vals_in]")
+          (emit-r2-os-ld is64 ntid ipt "%rd1" "L_lv")
           '("bar.sync 0")
-          (emit-r2-os-scatter is64 isf nil ntid ipt "p_vals_out" "n_vals_out" "L_va")))))
+          ;; Phase B stage values into sm_buf and scatter to vals_out.
+          (list (cat "setp.eq.u32 %p0, %r11, " (str tile)) "@!%p0 bra L_sv_p")
+          (map-rng 0 ipt (lambda ((i i64))
+            (let ((kr (cat kp (str i))) (rk (cat "%rk" (str (fxshr i 1)))) (hi? (fx= (fxand i 1) 1)))
+              (list (if hi? (cat "shr.u32 %r19, " rk ", 16") (cat "and.b32 %r19, " rk ", 65535"))
+                    (cat "shl.b32 %r20, %r19, " sh) "add.u32 %r20, %r8, %r20" (cat "st.shared." kty " [%r20], " kr)))))
+          '("bra L_sv_d" "L_sv_p:")
+          (map-rng 0 ipt (lambda ((i i64))
+            (let ((kr (cat kp (str i))) (rk (cat "%rk" (str (fxshr i 1)))) (hi? (fx= (fxand i 1) 1)))
+              (list (cat "setp.gt.u32 %p0, %rrem, " (str (fx* i 32)))
+                    (if hi? (cat "shr.u32 %r19, " rk ", 16") (cat "and.b32 %r19, " rk ", 65535"))
+                    (cat "shl.b32 %r20, %r19, " sh) "add.u32 %r20, %r8, %r20" (cat "@%p0 st.shared." kty " [%r20], " kr)))))
+          '("L_sv_d:" "bar.sync 0")
+          (emit-r2-os-scatter arch is64 isf nil ntid ipt "p_vals_out" "n_vals_out" "L_va"))))
+      (ptx-entry-nt arch (cat "dw_ptx_r2_onesweep_" knm) ntid params chunks)))
 
   ;; --- R2d: Warp-Bitonic Top-K (f32, K <= 64, 5-rank total order) ---
   (def- emit-bfly64 ((reg str) (vreg str) (stride i64) (dir-mode sym)) -> (list str)
