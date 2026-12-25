@@ -2,7 +2,7 @@
 ;;;
 ;;; Pure (--strict-types --caps none) KAT, counter-wraparound, tamper, closure, and matrix-digest suite:
 ;;;   build/alien --strict-types --caps none --lib-dir lib -O2 --file tests/crypto/aes_gcm_any_iv_test.aln --run main
-;;;   tests/crypto/diff_aes_gcm_any_iv_openssl.aln drives `matrix-digest` and fatal-length entrypoints against OpenSSL 3.5+.
+;;;   tests/crypto/openssl_diff/diff_aes_gcm_any_iv_openssl.aln drives `matrix-digest` and fatal-length entrypoints against OpenSSL 3.5+.
 
 (import crypto :as c)
 (import result :as res)

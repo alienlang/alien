@@ -9,7 +9,7 @@
 ;;; algorithms and directions, reflection / replay / truncation / limit rejection with sticky closure, domain-separated
 ;;; subkeys, and typed Ed25519 (RFC 8032), ML-DSA-65 and X25519MLKEM768 round trips. It returns
 ;;; "ALL_TESTS_PASSED crypto_safe n=<checks>" or the failure list. oracle-siv-seal / oracle-siv-open are the hex RPC
-;;; entries of the OpenSSL differential tests/crypto/diff_gcm_siv_openssl.aln. Compile-time rejection tests live in
+;;; entries of the OpenSSL differential tests/crypto/openssl_diff/diff_gcm_siv_openssl.aln. Compile-time rejection tests live in
 ;;; tests/crypto/crypto_safe_static_test.aln.
 
 (import crypto_safe :as cs)

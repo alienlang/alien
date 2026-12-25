@@ -792,7 +792,7 @@ known-answer and interoperability gates. Restrict claims to implementation corre
 - Target: `lib/crypto_mldsa_ntt.aln`.
 - Production caller: `hint-unpack` at `lib/crypto_mldsa_ntt.aln:292` calls `hint-read`.
   `decode-signature` calls `hint-unpack` at `lib/crypto_mldsa.aln:592`.
-- Existing check: `tests/crypto/pqc_mldsa_test.aln`.
+- Existing check: `tests/crypto/pqc/pqc_mldsa_test.aln`.
 - Hint and norm vectors exist. `MlDsaNttExtractedProof` covers arithmetic and rejection masks, not canonical
   hint decoding. `hint-row` failed extraction and `zero-tail` emitted AVal only. Split row-order and endpoint
   checks from `hint-read`; prove strict indices, nondecreasing bounded ends and zero padding. Kill duplicate
@@ -819,7 +819,7 @@ known-answer and interoperability gates. Restrict claims to implementation corre
 - Production caller: `ht-sign-loop` at `lib/crypto_slhdsa_internal.aln:839` calls `h/tree-idx-step-leaf`.
 - Production caller: `ht-sign-loop` at `lib/crypto_slhdsa_internal.aln:840` calls `h/tree-idx-step-next`.
   `ht-verify-loop` uses both at lines 853-854.
-- Existing check: `tests/crypto/slhdsa_test.aln`.
+- Existing check: `tests/crypto/pqc/slhdsa_test.aln`.
 - Parameter and prehash vectors do not prove split-word indexing. Native `tree-idx-step-next` needs a manual
   bridge. Prove reconstruction with `tree-idx-step-leaf` on bounded limbs and supported shifts; kill a
   missing cross-word carry. `slh-prehash-ok` emitted AVal only. No full signature claim.

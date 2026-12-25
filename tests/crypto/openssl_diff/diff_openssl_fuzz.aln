@@ -1,5 +1,5 @@
-;;; tests/crypto/diff_openssl_fuzz.aln -- Pure-Alien 7,020-case OpenSSL 3.5.9 differential fuzzer for crypto + acr_tls.
-;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_openssl_fuzz.aln --link-exe /tmp/diff_fuzz --link-lib crypto && /tmp/diff_fuzz
+;;; tests/crypto/openssl_diff/diff_openssl_fuzz.aln -- Pure-Alien 7,020-case OpenSSL 3.5.9 differential fuzzer for crypto + acr_tls.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/openssl_diff/diff_openssl_fuzz.aln --link-exe /tmp/diff_fuzz --link-lib crypto && /tmp/diff_fuzz
 
 (import diff_util :as u)
 (import ossl_ffi :as o)
@@ -812,7 +812,7 @@
       (let* ((drv-g (sh/path-join td "driver-with-symbols"))
              (probe-o (sh/path-join td "chacha_leaf_probe.o"))
              (probe (sh/path-join td "chacha_leaf_probe"))
-             (_c1 (u/must-exec (list alien "--file" "tests/crypto/diff_crypto_driver.aln" "--lib-dir" "lib"
+             (_c1 (u/must-exec (list alien "--file" "tests/crypto/openssl_diff/diff_crypto_driver.aln" "--lib-dir" "lib"
                                      "--strict-types" "-O2" "-g" "--bin" drv-g) "" "compile driver -g"))
              (fs-tgt (if (fx= (bytes-u16-at (read-file drv-g) 18) 183) "aarch64-none" "x86-64-none"))
              (_c1b (u/must-exec (list alien "--target" fs-tgt "-O2" "--verify-ir"
@@ -1559,8 +1559,8 @@
                        (bin-o2 (sh/path-join td "drv_o2"))
                        (bin-a64 (sh/path-join td "drv_a64"))
                        (_m2 (print "Compiling diff_crypto_driver.aln (-O1, -O2, aarch64-linux)..."))
-                       (_c1 (u/must-exec (list alien "--file" "tests/crypto/diff_crypto_driver.aln" "--lib-dir" "lib" "--strict-types" "-O1" "--bin" bin-o1) "" "compile -O1"))
-                       (_c2 (u/must-exec (list alien "--file" "tests/crypto/diff_crypto_driver.aln" "--lib-dir" "lib" "--strict-types" "-O2" "--bin" bin-o2) "" "compile -O2"))
+                       (_c1 (u/must-exec (list alien "--file" "tests/crypto/openssl_diff/diff_crypto_driver.aln" "--lib-dir" "lib" "--strict-types" "-O1" "--bin" bin-o1) "" "compile -O1"))
+                       (_c2 (u/must-exec (list alien "--file" "tests/crypto/openssl_diff/diff_crypto_driver.aln" "--lib-dir" "lib" "--strict-types" "-O2" "--bin" bin-o2) "" "compile -O2"))
                        (qemu (o/ossl-open-qemu))
                        (base-modes (list (make-mode "-O1" nil (list bin-o1))
                                          (make-mode "-O2" nil (list bin-o2))
@@ -1568,7 +1568,7 @@
                        (modes (if (null qemu)
                                 (progn (print "[SKIP] aarch64 differential run: qemu-aarch64 not found") base-modes)
                                 (progn
-                                  (u/must-exec (list alien "--file" "tests/crypto/diff_crypto_driver.aln" "--lib-dir" "lib" "--strict-types" "-O2" "--target" "aarch64-linux" "--bin" bin-a64) "" "compile a64")
+                                  (u/must-exec (list alien "--file" "tests/crypto/openssl_diff/diff_crypto_driver.aln" "--lib-dir" "lib" "--strict-types" "-O2" "--target" "aarch64-linux" "--bin" bin-a64) "" "compile a64")
                                   (append base-modes (list (make-mode "aarch64 (qemu-aarch64)" qemu (list bin-a64)))))))
                        (mm1 (run-main-modes modes exps man-p td 0 nil 0))
                        (_ck1 (u/check! (fx= mm1 0) (cat "FAILED main corpus: " (str mm1) " mismatches")))

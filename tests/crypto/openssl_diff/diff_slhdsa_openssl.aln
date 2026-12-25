@@ -1,5 +1,5 @@
-;;; tests/crypto/diff_slhdsa_openssl.aln -- Pure-Alien OpenSSL 3.5.9 differential oracle for FIPS 205 SLH-DSA.
-;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_slhdsa_openssl.aln --link-exe /tmp/diff_slhdsa --link-lib crypto && /tmp/diff_slhdsa [--full]
+;;; tests/crypto/openssl_diff/diff_slhdsa_openssl.aln -- Pure-Alien OpenSSL 3.5.9 differential oracle for FIPS 205 SLH-DSA.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/openssl_diff/diff_slhdsa_openssl.aln --link-exe /tmp/diff_slhdsa --link-lib crypto && /tmp/diff_slhdsa [--full]
 
 (import diff_util :as u)
 (import ossl_ffi :as o)

@@ -1,5 +1,5 @@
-;;; tests/crypto/diff_webauth_jwks_openssl.aln -- Pure-Alien OpenSSL 3.5+ differential oracle for webauth / JWKS.
-;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_webauth_jwks_openssl.aln --link-exe /tmp/diff_jwks --link-lib crypto && /tmp/diff_jwks
+;;; tests/crypto/openssl_diff/diff_webauth_jwks_openssl.aln -- Pure-Alien OpenSSL 3.5+ differential oracle for webauth / JWKS.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/openssl_diff/diff_webauth_jwks_openssl.aln --link-exe /tmp/diff_jwks --link-lib crypto && /tmp/diff_jwks
 
 (import diff_util :as u)
 (import ossl_ffi :as o)

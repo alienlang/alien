@@ -261,7 +261,7 @@ pub fn main() -> str {
 
 </details>
 
-Run either with `build/alien --strict-types --caps none --lib-dir lib --file <file> --run main`. Verified by [`tests/crypto/crypto_safe_test.aln`](../tests/crypto/crypto_safe_test.aln), [`tests/crypto/crypto_safe_static_test.aln`](../tests/crypto/crypto_safe_static_test.aln) (12 compile-time misuse rejections + CT audit), and [`tests/crypto/diff_gcm_siv_openssl.aln`](../tests/crypto/diff_gcm_siv_openssl.aln) (840 OpenSSL 3.5.9 checks).
+Run either with `build/alien --strict-types --caps none --lib-dir lib --file <file> --run main`. Verified by [`tests/crypto/crypto_safe_test.aln`](../tests/crypto/crypto_safe_test.aln), [`tests/crypto/crypto_safe_static_test.aln`](../tests/crypto/crypto_safe_static_test.aln) (12 compile-time misuse rejections + CT audit), and [`tests/crypto/openssl_diff/diff_gcm_siv_openssl.aln`](../tests/crypto/openssl_diff/diff_gcm_siv_openssl.aln) (840 OpenSSL 3.5.9 checks).
 
 ### Formal Verification, Differential Fuzzing & CT-Taint Suite (Shipped on `main`)
 
@@ -306,9 +306,9 @@ Alien's cryptography assurance is continuously enforced by [`make verify-crypto`
     oracle including keyed XOF, 32 B/48 B `derive_key` with `> 2 KiB` contexts, and high-offset seeks up to
     `2^60 - 1`), JWKS/JWS (`diff_webauth_jwks_openssl.aln`, 96), HPKE/X-Wing (`diff_hpke_xwing.aln`, 485),
     and RFC 8452 AES-256-GCM-SIV (`diff_gcm_siv_openssl.aln`, 840).
-  - Additional live OpenSSL checks: 1,289-length HW AEAD v2 sweep ([`hw_aead_v2_driver.aln`](../tests/crypto/hw_aead_v2_driver.aln)), ML-DSA X.509 interop ([`pqc_x509_ssh_test.aln`](../tests/crypto/pqc_x509_ssh_test.aln)), **7/7** live OpenSSL 3.5.9 `libssl` TLS 1.3 sans-I/O interop cases ([`tls_sansio_openssl_test.aln`](../tests/crypto/tls_sansio_openssl_test.aln)), and live OpenSSL TLS 1.3 / QUIC handshakes.
+  - Additional live OpenSSL checks: 1,289-length HW AEAD v2 sweep ([`hw_aead_v2_driver.aln`](../tests/crypto/hw_aead_v2_driver.aln)), ML-DSA X.509 interop ([`pqc_x509_ssh_test.aln`](../tests/crypto/pqc/pqc_x509_ssh_test.aln)), **7/7** live OpenSSL 3.5.9 `libssl` TLS 1.3 sans-I/O interop cases ([`tls_sansio_openssl_test.aln`](../tests/crypto/tls_sansio_openssl_test.aln)), and live OpenSSL TLS 1.3 / QUIC handshakes.
 - **Two-level CT-taint verifier (`alien-ir-verify --ct-check`):** **3,926** checks in
-  [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln) (including end-to-end
+  [`tests/crypto/constant_time/ct_taint_test.aln`](../tests/crypto/constant_time/ct_taint_test.aln) (including end-to-end
   [`lib/crypto_xeddsa.aln`](../lib/crypto_xeddsa.aln) `xeddsa-sign` with secret key/message/nonce and
   [`lib/crypto_blake3.aln`](../lib/crypto_blake3.aln) `blake3-keyed`, `blake3-keyed-xof` [48 B + 131 B],
   `blake3-derive-key` [32 B + 48 B + 131 B], and `blake3-keyed-verify`, extracted
@@ -321,10 +321,10 @@ Alien's cryptography assurance is continuously enforced by [`make verify-crypto`
   `bytes-aes128-ccm-star-{seal,open}` / keyed HMAC summaries, and all 40 borrowed-buffer `rt_zc_*` /
   `rt_w1d_aead_tag_eq` / `rt_zc_zero_bytes` runtime kernels plus boxed `rt_ffi_zc_*` wrappers under
   `--ct-rt`, zero pinned findings) plus **20/20** SLH-DSA checks in
-  [`tests/crypto/slhdsa_ct_taint_test.aln`](../tests/crypto/slhdsa_ct_taint_test.aln) across x86-64 and
+  [`tests/crypto/constant_time/slhdsa_ct_taint_test.aln`](../tests/crypto/constant_time/slhdsa_ct_taint_test.aln) across x86-64 and
   AArch64 at `-O1` and `-O2`.
 - **Machine-code leaf auditor (`alien-ir-verify --ct-leaf`):** **864** suite checks in
-  [`tests/crypto/ct_leaf_audit_test.aln`](../tests/crypto/ct_leaf_audit_test.aln) (`608` real `-g`
+  [`tests/crypto/constant_time/ct_leaf_audit_test.aln`](../tests/crypto/constant_time/ct_leaf_audit_test.aln) (`608` real `-g`
   ELF/object/negative checks + `1` JIT ECC fuel check covering every x86-64 and AArch64 hardware crypto leaf
   including `rt_aead_aes256_cbc_hw`, all C-ABI zero-copy entry/fast/slow shims
   `alien_*`/`xa_lf_fast_alien_*`/`xa_lf_slow_alien_*`, and AArch64 outlined/TC trampoline helpers across
@@ -499,7 +499,7 @@ Alien's built-in primitives are **not** FIPS 140-3, FIPS 140-2, or Common Criter
   never reached) and, for vector subtags (`56`/`88`/`104`/`136`/`184`/`248`), proves exact `totb` with a
   public length `fld[8]` and (whenever `totb == min_totb(sub, len) + 8` or `len` is unknown) a public
   arena-epoch trailer `fld[totb-8]`.
-- **`dudect` is statistical sampling, not proof:** Timing rows in `ct_dudect_harness.aln` and [`ct_dudect_linked.aln`](../tests/crypto/ct_dudect_linked.aln) are informational; only the intentional non-CT positive control gates CI.
+- **`dudect` is statistical sampling, not proof:** Timing rows in `ct_dudect_harness.aln` and [`ct_dudect_linked.aln`](../tests/crypto/constant_time/ct_dudect_linked.aln) are informational; only the intentional non-CT positive control gates CI.
 - **TLS / QUIC scope:** TLS 1.3 has no 0-RTT and does not negotiate composite certificates; QUIC is a subset implementation.
 - **Direct Lean extraction covers algebraic and key-schedule cores, not the entire compiler/runtime:** **11** bridge modules are directly extracted via `alien-lean` with zero-drift checks, while higher-level protocol and SLH-DSA proofs model the shipped algorithms in Lean.
 
@@ -610,8 +610,8 @@ Compile and run with strict types and zero capabilities:
 ```bash
 build/alien-ir-verify --file prog.aln --ct-check ed-reduce64-ct:0s --ct-check ct-select-bytes:0x,1s,2s
 build/alien-ir-verify --arch aarch64 --file prog.aln --ct-check ed-reduce64-ct:0s
-build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/ct_taint_test.aln --run main      # 3,926 checks
-build/alien-run --lib-dir lib tests/crypto/slhdsa_ct_taint_test.aln                                 # 20 SLH-DSA checks
+build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/constant_time/ct_taint_test.aln --run main      # 3,926 checks
+build/alien-run --lib-dir lib tests/crypto/constant_time/slhdsa_ct_taint_test.aln                                 # 20 SLH-DSA checks
 ```
 
 #### Checking your own code
@@ -640,7 +640,7 @@ build/alien-ir-verify --file examples/crypto_ct_verified.aln --ct-check insecure
 build/alien --file prog.aln --bin prog -g [--target aarch64-linux]
 build/alien-ir-verify --ct-leaf prog
 build/alien-ir-verify --ct-leaf-hex "488b07 4885c0 7400 c3"            # fails: secret jz
-build/alien --strict-types -O2 --file tests/crypto/ct_leaf_audit_test.aln --run main   # 864 checks
+build/alien --strict-types -O2 --file tests/crypto/constant_time/ct_leaf_audit_test.aln --run main   # 864 checks
 ```
 
 ---
@@ -653,16 +653,16 @@ build/alien --strict-types -O2 --file tests/crypto/ct_leaf_audit_test.aln --run 
   - `make verify-crypto-mutants` runs 26 live semantic-mutation controls across all 12 crypto extracted outputs (including 11/11 public theorems in `SlhDsaExtractedProof.lean`, not exhaustive mutation of all 186 registered roots yet), plus fail-closed export/root coverage reconciliation across all 21 production source files ([`crypto_coverage_manifest.txt`](../bench/verify/crypto/crypto_coverage_manifest.txt)). Each isolated edit must trigger extraction drift, an attributed proof error in the target theorem or a verified bridge dependency, and a kernel-checked counterexample bound to the frozen target statement. The `mlkem-q` accessor and compression rounding are tested independently.
 - **2. Pure & Linked Crypto Suites (`run_pkg_test.aln crypto`):** Compiles pure `--caps none --strict-types` modules standalone and runs functional, Wycheproof-style, ACVP-style, P-256, SLH-DSA (18 offline KATs), SHA-256/512 HW parity, BLAKE2b, SHA-1, and `dudect` suites across `-O1`, `-O2`, GC64K, and AArch64 QEMU.
 - **3. Hardening, `SecretSlot`, HW AEAD v2 & PQ X.509:** Runs `adversarial_cve_suite.aln`,
-  [`aes_ct_test.aln`](../tests/crypto/aes_ct_test.aln),
+  [`aes_ct_test.aln`](../tests/crypto/constant_time/aes_ct_test.aln),
   [`csprng_secret_test.aln`](../tests/crypto/csprng_secret_test.aln), `secret_slot_residue_test.aln` (live
   `/proc/self/mem` scan), [`secret_slot_mt_lib_test.aln`](../tests/crypto/secret_slot_mt_lib_test.aln),
   `quic_1rtt_zc_test.aln` (zero-allocation RFC 9001 A.2/A.3/A.5, `--gc-stats` 0-byte allocation proof,
   AArch64, `/proc/self/mem` zeroing, and OpenSSL parity), `tls_sansio_openssl_test.aln` (7/7 live OpenSSL
   `libssl` interop), `hw_aead_v2_driver.aln`, `a64_simd_crypto_test.aln`, `pqc_x509_ssh_test.aln`,
   `wasm32_crypto_test.aln` (23 transcript pins + HS256 tree-shaking budget),
-  [`user_ct_ergonomics_test.aln`](../tests/crypto/user_ct_ergonomics_test.aln), and
+  [`user_ct_ergonomics_test.aln`](../tests/crypto/constant_time/user_ct_ergonomics_test.aln), and
   `crypto_safe_static_test.aln`.
-- **4. `dudect` Positive Control:** Runs [`tests/crypto/ct_dudect_harness.aln`](../tests/crypto/ct_dudect_harness.aln) and gates on non-CT control detection.
+- **4. `dudect` Positive Control:** Runs [`tests/crypto/constant_time/ct_dudect_harness.aln`](../tests/crypto/constant_time/ct_dudect_harness.aln) and gates on non-CT control detection.
 - **5. Live OpenSSL 3.5.9 / Reference Differential Fuzzers (11 Pure-Alien drivers):** Runs
   `diff_openssl_fuzz.aln`, `diff_pqc_openssl.aln`, `diff_mldsa_openssl.aln`, `diff_slhdsa_openssl.aln`
   (344/344 checks with `--full`), `diff_noise_pq_openssl.aln` (864 parity checks across all 36 hybrid

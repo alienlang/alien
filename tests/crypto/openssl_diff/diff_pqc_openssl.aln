@@ -1,6 +1,6 @@
-;;; tests/crypto/diff_pqc_openssl.aln -- Pure-Alien OpenSSL 3.5+ differential oracle for SHA-3/SHAKE/ML-KEM/X25519MLKEM768.
+;;; tests/crypto/openssl_diff/diff_pqc_openssl.aln -- Pure-Alien OpenSSL 3.5+ differential oracle for SHA-3/SHAKE/ML-KEM/X25519MLKEM768.
 ;;; Flags: [--trials N] [--seed N] [--no-bench] [--require] (--jobs is retired: in-process FFI runs serially in ~5s).
-;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_pqc_openssl.aln --link-exe /tmp/diff_pqc --link-lib crypto && /tmp/diff_pqc [--no-bench]
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/openssl_diff/diff_pqc_openssl.aln --link-exe /tmp/diff_pqc --link-lib crypto && /tmp/diff_pqc [--no-bench]
 
 (import diff_util :as u)
 (import ossl_ffi :as o)
@@ -394,7 +394,7 @@
           (let* ((t0 (sys-time-ns))
                  (bin (sh/path-join td "pqc_rpc"))
                  (_c (u/must-exec (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
-                                        "--file" "tests/crypto/pqc_mlkem_test.aln" "--bin" bin) "" "compile pqc_mlkem_test"))
+                                        "--file" "tests/crypto/pqc/pqc_mlkem_test.aln" "--bin" bin) "" "compile pqc_mlkem_test"))
                  (p1 (diff-sha3 bin (u/rng-new seed)))
                  (has-cli-kem (probe-cli-mlkem ossl))
                  (has-hyb (and has-cli-kem (o/ossl-has-pkey-alg "X25519MLKEM768")))

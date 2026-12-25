@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/crypto/mldsa65_leaf_test.aln -- Differential, MIR, disassembly, and dual-ISA execution test suite for
+;;; tests/crypto/pqc/mldsa65_leaf_test.aln -- Differential, MIR, disassembly, and dual-ISA execution test suite for
 ;;; the freestanding ML-DSA-65 verification leaf (`tools/crypto/mldsa65_leaf.aln`, `cap_mldsa65_verify`).
 ;;; Verifies:
 ;;;   1. Standalone emission via `tools/crypto/emit_mldsa65_leaf.aln` (x86-64 + AArch64, dual-base PIC, 0 const pool)

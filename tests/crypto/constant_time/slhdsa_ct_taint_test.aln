@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/crypto/slhdsa_ct_taint_test.aln -- Two-level MIR CT-taint probes for FIPS 205 SLH-DSA
+;;; tests/crypto/constant_time/slhdsa_ct_taint_test.aln -- Two-level MIR CT-taint probes for FIPS 205 SLH-DSA
 ;;;
 ;;; Verifies Level A (AIR-L) and Level B (post-RA MIR) at -O1 and -O2 on both x86-64 and aarch64 for all
 ;;; 4 production SLH-DSA CT kernels + leaves:

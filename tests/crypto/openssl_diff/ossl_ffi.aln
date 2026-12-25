@@ -1,5 +1,5 @@
-;;; tests/crypto/ossl_ffi.aln -- Pure-Alien FFI bindings to OpenSSL 3.5+ libcrypto.so.3.
-;;; Used exclusively by tests/crypto/diff_*.aln differential oracles (linked via `--link-exe ... --link-lib crypto`).
+;;; tests/crypto/openssl_diff/ossl_ffi.aln -- Pure-Alien FFI bindings to OpenSSL 3.5+ libcrypto.so.3.
+;;; Used exclusively by tests/crypto/openssl_diff/diff_*.aln differential oracles (linked via `--link-exe ... --link-lib crypto`).
 ;;; Zero C shims, zero Python; every OpenSSL context and scratch buffer is freed before return.
 
 (module ossl_ffi

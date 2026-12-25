@@ -1,4 +1,4 @@
-;;; tests/crypto/ct_dudect_harness.aln -- dudect-style Welch's t-test timing harness for crypto
+;;; tests/crypto/constant_time/ct_dudect_harness.aln -- dudect-style Welch's t-test timing harness for crypto
 ;;;
 ;;; Measures interleaved fixed-vs-random secret timings with 90th-percentile outlier cropping
 ;;; across ct-eq, x25519, ed25519-sign, ed-reduce64-ct, ed-scalar-muladd-ct, poly1305-mac, and

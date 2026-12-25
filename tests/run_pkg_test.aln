@@ -1663,7 +1663,10 @@
   (let* ((arch (if (null qemu) "native" "aarch64"))
          (label (cat suite " " arch " " opt))
          (bin (sh/path-join tmp-dir (cat suite "-" arch opt)))
-         (file (cat "tests/crypto/" suite ".aln"))
+         (dir (cond ((equal suite "pqc_simd_parity_test") "pqc/")
+                    ((member suite (list "modexp_ct_test" "ct_dudect_linked")) "constant_time/")
+                    (t "")))
+         (file (cat "tests/crypto/" dir suite ".aln"))
          (target (if (null qemu) nil (list "--target" "aarch64-linux")))
          (base-flags (append (list alien opt) (if strict-p (list "--strict-types") nil)))
          (built (run-marker-check repo-dir (cat label " build")
@@ -2038,7 +2041,7 @@
       (let* ((wasm (sh/path-join tmp-dir "modexp_ct_test.wasm"))
              (built (run-marker-check repo-dir "modexp_ct_test wasm32-wasi -O2 build"
                       (list alien "--strict-types" "-O2" "--target" "wasm32-wasi" "--lib-dir" "lib"
-                            "--file" "tests/crypto/modexp_ct_test.aln" "--out-obj" wasm)
+                            "--file" "tests/crypto/constant_time/modexp_ct_test.aln" "--out-obj" wasm)
                       nil nil tally))
              (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
                       "const w=new WASI({version:'preview1',args:['m.wasm']});"
@@ -3799,14 +3802,14 @@
       (rat run-crypto-suites
         (("crypto_scalar25519" "tests/crypto/scalar25519_test.aln" "ALL_TESTS_PASSED")
           ("crypto_wycheproof_corpus" "tests/crypto/wycheproof_corpus_test.aln" "ALL_TESTS_PASSED")
-          ("crypto_acvp_pqc_kat" "tests/crypto/acvp_pqc_kat_test.aln" "ALL_TESTS_PASSED")
-          ("crypto_pqc_mlkem" "tests/crypto/pqc_mlkem_test.aln" "ALL_TESTS_PASSED")
+          ("crypto_acvp_pqc_kat" "tests/crypto/pqc/acvp_pqc_kat_test.aln" "ALL_TESTS_PASSED")
+          ("crypto_pqc_mlkem" "tests/crypto/pqc/pqc_mlkem_test.aln" "ALL_TESTS_PASSED")
           ("crypto_noise_pq" "tests/crypto/noise_pq_test.aln" "ALL_TESTS_PASSED")
           ("crypto_stream" "tests/crypto/crypto_stream_test.aln" "ALL_TESTS_PASSED")
           ("crypto_xeddsa" "tests/crypto/crypto_xeddsa_test.aln" "ALL_TESTS_PASSED")
           ("crypto_blake3" "tests/crypto/crypto_blake3_test.aln" "ALL_TESTS_PASSED")
-          ("crypto_pqc_mldsa" "tests/crypto/pqc_mldsa_test.aln" "PASS: ML-DSA functional regressions")
-          ("crypto_pqc_slhdsa_hpke" "tests/crypto/pqc_slhdsa_hpke_test.aln" "ALL_TESTS_PASSED")
+          ("crypto_pqc_mldsa" "tests/crypto/pqc/pqc_mldsa_test.aln" "PASS: ML-DSA functional regressions")
+          ("crypto_pqc_slhdsa_hpke" "tests/crypto/pqc/pqc_slhdsa_hpke_test.aln" "ALL_TESTS_PASSED")
           ("crypto_webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")
           ("crypto_p256_fast" "tests/crypto/p256_fast_test.aln" "ALL_TESTS_PASSED")
           ("crypto_safe" "tests/crypto/crypto_safe_suite.aln" "ALL_TESTS_PASSED")
@@ -5085,7 +5088,7 @@
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir (list "pem" "x509_crypto" "x509_ext" "x509_verify" "x509" "x509_pqc"))
     (run-modes repo-dir alien "pqc_x509 ML-DSA X.509 vs OpenSSL --strict-types"
-      "tests/crypto/pqc_x509_ssh_test.aln" (list "--strict-types") "PQC_X509_SSH_OK" (all-modes))
+      "tests/crypto/pqc/pqc_x509_ssh_test.aln" (list "--strict-types") "PQC_X509_SSH_OK" (all-modes))
     (run-modes repo-dir alien "x509 --strict-types --caps none" "tests/x509_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "x509" "tests/x509_test.aln")

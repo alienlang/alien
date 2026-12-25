@@ -142,7 +142,7 @@
       "src/xa_comp_aead_x64.aln" "rt_pqc_hw_probe"
       (list "bench/verify/crypto/MlKemNttExtractedProof.lean"
             "bench/verify/crypto/MlDsaNttExtractedProof.lean")
-      "tests/crypto/pqc_simd_parity_test.aln" "bit-exact" "make verify-crypto")
+      "tests/crypto/pqc/pqc_simd_parity_test.aln" "bit-exact" "make verify-crypto")
     (make-LeafFamily
       "audio-rt-dsp" "audio_rt"
       (list "lib/audio_rt/eval.aln" "lib/audio_rt/sched.aln" "lib/audio_rt/f32_exact.aln")
@@ -1781,7 +1781,7 @@
 ;; Runner 6: `crypto-pqc-ntt-keccak` (`hw-auto` vs `ALIEN_NO_HW_PQC=2` vs `ALIEN_NO_HW_PQC=1`, CPU-flag-gated).
 (def- run-family-crypto-pqc ((root str) (alien-bin str) (tmp str) (cpu-flags str)) -> str (!io !exec)
   (let ((bin (sh/path-join tmp "pqc_hw"))
-        (src (sh/path-join root "tests/crypto/pqc_simd_parity_test.aln"))
+        (src (sh/path-join root "tests/crypto/pqc/pqc_simd_parity_test.aln"))
         (host-has-hw (or (cpu-has-flag-p cpu-flags "avx2")
                          (cpu-has-flag-p cpu-flags "asimd")
                          (cpu-has-flag-p cpu-flags "neon"))))

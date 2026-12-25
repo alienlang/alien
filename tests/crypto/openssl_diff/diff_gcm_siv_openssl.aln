@@ -1,5 +1,5 @@
-;;; tests/crypto/diff_gcm_siv_openssl.aln -- Pure-Alien OpenSSL 3.5+ differential oracle for RFC 8452 AES-256-GCM-SIV.
-;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_gcm_siv_openssl.aln --link-exe /tmp/diff_siv --link-lib crypto && /tmp/diff_siv
+;;; tests/crypto/openssl_diff/diff_gcm_siv_openssl.aln -- Pure-Alien OpenSSL 3.5+ differential oracle for RFC 8452 AES-256-GCM-SIV.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/openssl_diff/diff_gcm_siv_openssl.aln --link-exe /tmp/diff_siv --link-lib crypto && /tmp/diff_siv
 
 (import diff_util :as u)
 (import ossl_ffi :as o)
