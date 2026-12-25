@@ -1,0 +1,139 @@
+;;; Stock fork-join: exact ordered outputs, transfer graphs and error recovery.
+(import mc_common :as mc)
+
+;; Vary task cost and retain enough bits to distinguish permutations.
+(def- work ((x i64)) -> i64
+  (mc/burn x (fx+ 1 (fxmod x 31))))
+
+;; Independent serial traversal, shared only at the scalar kernel.
+(def- reference ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (reference (cdr xs) (cons (work (car xs)) acc))))
+
+;; The reduction cannot overflow for the input sizes below.
+(def- total ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+
+;; Seeded, position-dependent inputs. The low bits still vary each task's cost.
+(def- inputs ((i i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx= i 0) acc (inputs (fx- i 1) (mc/step seed) (cons (fxxor seed i) acc))))
+
+;; Control fault "bit": change one bit of the first pmap result.
+(def- flip-bit ((xs (list i64))) -> (list i64)
+  (if (null xs) xs (cons (fxxor (car xs) 1) (cdr xs))))
+
+;; Control fault "swap": exchange the first two pmap-vec results.
+(def- swap-two ((xs vec)) -> vec
+  (if (fx< (len xs) 2) xs (put (put xs 0 (at xs 1)) 1 (at xs 0))))
+
+;; Cross both direct and chunked dispatch, including empty identities. Each control fault
+;; reaches exactly one comparison ("drop" omits one pfold item), so it proves that one. Faults
+;; hit only the last and largest batch, so a comparison that ignores large inputs is caught.
+(def- edges ((c mc/Cell) (sizes (list i64)) (h i64)) -> i64 (!io !fs !actors)
+  (if (null sizes) h
+    (let* ((xs (inputs (car sizes) (mc/cell-seed c) nil))
+           (step (mc/mark c (cat "edges-" (str (car sizes)))))
+           (want (reference xs nil))
+           (fault (if (null (cdr sizes)) (mc/cell-fault c) ""))
+           (ps (pmap work xs)) (ys (if (equal fault "bit") (flip-bit ps) ps))
+           (vs (pmap-vec work (apply vec xs))) (zs (if (equal fault "swap") (swap-two vs) vs))
+           (sum (pfold work + 0 (if (equal fault "drop") (cdr xs) xs))))
+      (mc/check (mc/same want ys) "pmap order")
+      (mc/check (mc/same (apply vec want) zs) "pmap-vec order")
+      (mc/check (fx= (total want 0) sum) "pfold")
+      (edges c (cdr sizes) (mc/digest ys (mc/mix h sum))))))
+
+;; pmap itself requires !actors, so use the pure vector form in worker bodies.
+(def- nested ((x i64)) -> vec
+  (par-let ((left (pmap-vec work (vec x (fx+ x 1) (fx+ x 2))))
+            (right (pmap-vec work (vec (fx+ x 3) (fx+ x 4)))))
+    (vec left right)))
+
+;; Check every inner index and the outer list length, not just a commutative sum.
+(def- nested-ok ((ys (list vec)) (i i64) (n i64)) -> bool
+  (if (null ys) (fx= i n)
+    (and (mc/same (car ys)
+           (vec (vec (work i) (work (fx+ i 1)) (work (fx+ i 2)))
+                (vec (work (fx+ i 3)) (work (fx+ i 4)))))
+         (nested-ok (cdr ys) (fx+ i 1) n))))
+
+;; A shared string and both packed types must survive the join and repeated force.
+(struct Packet (items vec) (lookup map))
+
+;; Geometric growth keeps total copying linear in the payload size.
+(def- grow ((s str) (n i64)) -> str
+  (if (fx>= (len s) n) s (grow (cat s s) n)))
+
+;; Fill both affine buffers with position-dependent, exactly representable values.
+(def- pack ((i i64) (n i64) (seed i64) (iv !i64-vec) (fv !f64-vec)) -> Packet
+  (if (fx= i n)
+    (let ((s (grow (str seed) n)))
+      (make-packet (vec iv fv s) (put (map) 'text (list s))))
+    (let ((v (mc/step seed)))
+      (pack (fx+ i 1) n v (i64-vec-set iv i v) (f64-vec-set fv i (f64 v))))))
+
+;; Use odd lengths for both packed buffers to cover the last partial cache line.
+(def- packet ((x i64) (n i64)) -> Packet
+  (pack 0 n x (i64-vec-make n 0) (f64-vec-make n 0.0)))
+
+;; Compare all bytes and lanes against serial values after other tasks reused scratch.
+(def- payloads ((s i64) (n i64)) -> bool !actors
+  (let* ((s1 (fx+ s 1)) (s2 (fx+ s 2)) (f (future (packet s n)))
+         (pair (par-let ((a (packet s1 n)) (b (packet s2 n))) (vec a b)))
+         (first (force f))
+         (many (pmap (lambda ((i i64)) (packet i n)) (list s s1 s2))))
+    (mc/check (mc/same first (packet s n)) "future graph")
+    (mc/check (mc/same (force f) first) "memoized force")
+    (mc/check (mc/same pair (vec (packet s1 n) (packet s2 n))) "par-let graph")
+    (mc/check (mc/same many (list first (at pair 0) (at pair 1))) "pmap graph")))
+
+;; Distinct worker errors require the lowest failing submission index to win.
+(def- faulty ((x i64) (mode i64)) -> i64
+  (cond
+    ((and (fx= mode 0) (fx= x 41)) (error "one"))
+    ((and (fx= mode 1) (fx= (fxmod x 4) 2)) (error (cat "many-" (str x))))
+    ((and (fx= mode 2) (fx= x 5))
+     (at (pmap-vec (lambda ((j i64)) (if (fx= j 2) (error "inner") j))
+                   (vec 0 1 2 3)) 0))
+    (t (work x))))
+
+;; Reissue a full ordered batch immediately after each unwind in the same process.
+(def- recover ((mode i64) (reason str)) -> bool (!actors !try)
+  (let* ((xs (mc/indices 97 nil))
+         (r (xa-try (lambda () (pmap (lambda ((x i64)) (faulty x mode)) xs)))))
+    (mc/check (and (eq (at r 0) 'err) (equal (at r 1) reason))
+              (cat "expected " reason ", got " (str r)))
+    (mc/check (mc/same (pmap work xs) (reference xs nil)) "reuse after unwind")))
+
+;; Fixed work per task for the opt-in timing gate. No allocation in the hot loop.
+(def- cpu ((x i64)) -> i64
+  (mc/burn x 1000000))
+
+;; Time only the parallel computation, not compilation or process creation.
+(def- scaling () -> i64 (!io !actors)
+  (let* ((xs (mc/indices 96 nil))
+         (warm (pmap work xs))
+         (start (sys-time-ns))
+         (ys (pmap cpu xs))
+         (ns (fx- (sys-time-ns) start)))
+    (mc/check (and (fx= (len warm) 96) (fx= (len ys) 96)) "scaling length")
+    (print (cat "CPU " (str (mc/digest ys 2166136261)) " " (str ns)))
+    0))
+
+;; The wide batches in edges fill the pool, so the exact thread count is known right after.
+(def- body ((c mc/Cell)) -> (pair i64 i64) (!io !fs !fs-ro !actors !try)
+  (let* ((stress (mc/cell-stress c))
+         (sizes (list 0 1 31 126 127 257 (if stress 4099 1031)))
+         (h (edges c sizes 2166136261)) (seen (mc/witness c 0)))
+    (mc/mark c "nested")
+    (mc/check (nested-ok (pmap nested (mc/indices 67 nil)) 0 67) "nested join")
+    (mc/mark c "payloads")
+    (payloads (mc/cell-seed c) (if stress 131101 32771))
+    (mc/mark c "unwind")
+    (recover 0 "one")
+    (recover 1 "many-2")
+    (recover 2 "inner")
+    (cons h seen)))
+
+;; The opt-in timing mode prints its own record.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (cli-args) '("scale")) (scaling) (mc/run "pool" (mc/pool-limit) body)))

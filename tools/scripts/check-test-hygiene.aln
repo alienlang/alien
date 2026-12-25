@@ -2,6 +2,7 @@
 ;;; tools/scripts/check-test-hygiene.aln -- Fast (<1s) repo-wide test & formal-verification wiring audit (v2)
 ;;; Enforces: zero orphaned compiler/web/browser/touch (recursive, exact paths)/ml_mobile/mvc/audio_rt/multi_target tests, zero unwired Lean proofs
 ;;; recursively across all of bench/verify/** and lib/**, and complete non-duplicate Makefile verify: prerequisites.
+;;; Also: tests/multicore suites and their make target, and identical multi-target CI copies.
 
 (import sh :as sh)
 (import str :as s)
@@ -1392,6 +1393,151 @@
          (all-leans (append (walk-lean-files root "bench/verify") (walk-lean-files root "lib"))))
     (check-lean-paths all-leans mk-code rv crypto-r os-f os-e fails)))
 
+;; Keep the multicore paths named by execution arguments, as a set.
+(def- mc-registered ((xs (list str)) (set (map str bool))) -> (map str bool)
+  (cond
+    ((null xs) set)
+    ((and (s/starts-with (car xs) "tests/multicore/") (s/ends-with (car xs) ".aln"))
+     (mc-registered (cdr xs) (put set (car xs) t)))
+    (t (mc-registered (cdr xs) set))))
+
+;; True when every byte of s from i on is a lower-case letter, a digit or an underscore. The runner builds file
+;; names from suite names, so "/" and ".." must never get in.
+(def- mc-name-p ((s str) (i i64)) -> bool
+  (if (fx>= i (len s)) (fx> i 0)
+    (let ((b (byte s i)))
+      (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95))
+           (mc-name-p s (fx+ i 1))))))
+
+;; The path of one manifest entry, or nil unless it is exactly (list "name" "tests/multicore/<file>.aln") with a
+;; [a-z0-9_]+ name.
+(def- mc-entry-path ((e any)) -> (? str)
+  (if (and (pairp e) (symbolp (car e)) (equal (str (car e)) "list") (fx= (len e) 3)
+           (stringp (nth 1 e)) (stringp (nth 2 e)))
+    (let ((p (nth 2 e)))
+      (if (and (mc-name-p (nth 1 e) 0) (s/starts-with p "tests/multicore/") (s/ends-with p ".aln")
+               (canonical-rel-p p)) p nil))
+    nil))
+
+;; Collect the manifest paths of the entries es as (set . diagnostics): each entry has the strict two-string
+;; shape, no name or path repeats, and each path is one the runner's reachable code passes on.
+(def- mc-entries ((es any) (reach (map str bool)) (names (map str bool)) (acc (pair (map str bool) (list str))))
+  -> (pair (map str bool) (list str))
+  (if (not (pairp es))
+    acc
+    (let* ((e (car es)) (p (mc-entry-path e)))
+      (if (null p)
+        (mc-entries (cdr es) reach names
+          (cons (car acc) (cons (cat "(suites) entry " (str e)
+                                    " is not exactly (list name path) with a [a-z0-9_]+ name") (cdr acc))))
+        (mc-entries (cdr es) reach (put names (nth 1 e) t)
+          (cons (put (car acc) p t)
+                (cond
+                  ((or (has names (nth 1 e)) (has (car acc) p))
+                   (cons (cat "(suites) repeats the name or path of '" p "'") (cdr acc)))
+                  ((not (has reach p)) (cons (cat "the runner never uses (suites) entry '" p "'") (cdr acc)))
+                  (t (cdr acc)))))))))
+
+;; Read the one literal manifest (def- suites () -> type (list entry ...)) of the runner source as
+;; (paths . diagnostics). Any other form could hide a path from this audit.
+(def- mc-manifest ((text str) (reach (map str bool))) -> (pair (map str bool) (list str))
+  (let* ((r (try-parse-lisp (mlm-strip-shebang text)))
+         (ix (if (eq (at r 0) 'ok) (index-defs (at r 1) "suites" "" (cons (make-map) 0)) (cons (make-map) 0)))
+         (f (if (fx= (cdr ix) 1) (at (get (car ix) "suites") 0) nil))
+         (body (if (and (pairp f) (fx= (len f) 6) (null (nth 2 f))) (nth 5 f) nil)))
+    (if (and (pairp body) (symbolp (car body)) (equal (str (car body)) "list") (pairp (cdr body)))
+      (mc-entries (cdr body) reach (make-map) (cons (make-map) nil))
+      (cons (make-map) (list "the runner needs one (suites) definition that is a literal list of entries")))))
+
+;; Diagnose each path the runner executes that is not a manifest entry.
+(def- mc-unlisted ((paths (list str)) (man (map str bool)) (acc (list str))) -> (list str)
+  (cond
+    ((null paths) acc)
+    ((has man (car paths)) (mc-unlisted (cdr paths) man acc))
+    (t (mc-unlisted (cdr paths) man (cons (cat "path '" (car paths) "' is not a (suites) entry") acc)))))
+
+;; Diagnose each walked test_*.aln or *_test.aln file whose exact path the manifest does not name.
+(def- mc-unwired ((files (list str)) (man (map str bool)) (acc (list str))) -> (list str)
+  (cond
+    ((null files) acc)
+    ((and (touch-test-p (car files)) (not (has man (car files))))
+     (mc-unwired (cdr files) man
+       (cons (cat "unwired test '" (car files)
+                  "': tests/multicore/run_multicore_tests.aln never executes it") acc)))
+    (t (mc-unwired (cdr files) man acc))))
+
+;; Diagnose each registered path that is not a regular file of the walked tree.
+(def- mc-stale ((paths (list str)) (files (map str bool)) (acc (list str))) -> (list str)
+  (cond
+    ((null paths) acc)
+    ((has files (car paths)) (mc-stale (cdr paths) files acc))
+    (t (mc-stale (cdr paths) files
+                 (cons (cat "registered path '" (car paths) "' is not a regular file") acc)))))
+
+;; Every tests/multicore/**/{test_*,*_test}.aln must be a (suites) manifest entry reachable from the runner's
+;; entry point. A path in a comment, a message, an extra field or an unused function is not wiring. The runner is
+;; read only when it is a regular file, so a FIFO cannot block the audit.
+(def- check-multicore-tests ((root str)) -> i64 (!io !fs-ro !try)
+  (let* ((wt (walk-tree root "tests/multicore" nil))
+         (runner (sh/path-join root "tests/multicore/run_multicore_tests.aln"))
+         (kind (entry-kind runner))
+         (rd (if (equal kind "file") (try-read runner) (cons nil kind)))
+         (ex (if (car rd) (exec-strs (cdr rd) "")
+               (vec nil 0 (cat "is unreadable (" (cdr rd) ")") nil))))
+    (report-diags "tests/multicore"
+      (append (cdr wt)
+        (if (null (at ex 2))
+          (let* ((reg (mc-registered (at ex 0) (make-map)))
+                 (man (mc-manifest (cdr rd) reg)))
+            (append (at ex 3) (cdr man)
+                    (mc-unlisted (map-keys reg) (car man) nil)
+                    (mc-stale (map-keys (car man)) (mlm-set (car wt) (make-map)) nil)
+                    (mc-unwired (car wt) (car man) nil)))
+          (list (cat "tests/multicore/run_multicore_tests.aln " (at ex 2))))))))
+
+;; `make test-multicore` must be one phony rule with exactly the pinned recipe: a watchdog that fails closed when no
+;; timeout tool exists, a trap that stops the process group and removes its temporary root, and an unmasked run of the
+;; multicore runner. Like the audits above, this reads the Makefile as text and starts no process.
+(def- check-multicore-recipe ((lines (list str))) -> i64 !io
+  (let* ((want (cat " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
+                    " \tlimit=$$(command -v timeout || command -v gtimeout) || "
+                    "{ echo \"ERROR: GNU timeout or gtimeout not found\" >&2; exit 1; }; \\"
+                    " \troot=; trap 'set +u; [ -z \"$$!\" ] || kill -s KILL -- \"-$$!\" 2>/dev/null || :; "
+                    "[ -z \"$$root\" ] || rm -rf -- \"$$root\" || { sleep 1; rm -rf -- \"$$root\"; }' EXIT; \\"
+                    " \ttrap 'set +u; [ -z \"$$!\" ] || kill \"$$!\" 2>/dev/null || :; exit 1' HUP INT TERM; \\"
+                    " \troot=$$(mktemp -d \"$${TMPDIR:-/tmp}/mc-parity.XXXXXX\"); \\"
+                    " \tTMPDIR=\"$$root\" \"$$limit\" --kill-after=5 240 build/alien-run --lib-dir lib "
+                    "tests/multicore/run_multicore_tests.aln $(MULTICORE_ARGS) & \\"
+                    " \twait \"$$!\""))
+         (err (cond
+                ((or (mk-has-recipeprefix-p lines) (mk-indirect-target-ref-p lines "test-multicore"))
+                 ".RECIPEPREFIX, variable and eval references to the target are forbidden")
+                ((not (and (fx= (mk-var-def-count lines "SCRIPT_CACHE_SH" 0) 1)
+                           (fx= (mk-var-def-count lines "TOOL_PATH" 0) 1)
+                           (fx= (mk-var-def-count lines "MULTICORE_ARGS" 0) 0)))
+                 "SCRIPT_CACHE_SH and TOOL_PATH need one definition each, and only the command line may set MULTICORE_ARGS")
+                ((not (and (fx= (target-rule-count lines "test-multicore" 0) 1)
+                           (member "test-multicore: build/alien-compiler build/alien build/alien-run" lines)))
+                 "exactly one rule must name the target, with prerequisites build/alien-compiler build/alien build/alien-run")
+                ((not (member ".PHONY: test-multicore" lines)) "the target must be in .PHONY")
+                ((not (equal (recipe-of lines "test-multicore") want))
+                 "the recipe must be exactly the pinned run of tests/multicore/run_multicore_tests.aln")
+                (t ""))))
+    (if (equal err "") 0 (report-diags "Makefile test-multicore" (list err)))))
+
+;; The live workflow and its reviewed template must be regular files with identical bytes.
+(def- check-ci-parity ((root str)) -> i64 (!io !fs-ro !try)
+  (let* ((live ".github/workflows/multi-target.yml") (tmpl "tools/ci/multi-target.yml")
+         (ka (entry-kind (sh/path-join root live))) (kb (entry-kind (sh/path-join root tmpl)))
+         (a (if (equal ka "file") (try-read (sh/path-join root live)) (cons nil ka)))
+         (b (if (equal kb "file") (try-read (sh/path-join root tmpl)) (cons nil kb))))
+    (cond
+      ((not (car a)) (report-diags "CI parity" (list (cat live ": " (cdr a)))))
+      ((not (car b)) (report-diags "CI parity" (list (cat tmpl ": " (cdr b)))))
+      ((and (fx> (len (cdr a)) 0) (equal (cdr a) (cdr b))) 0)
+      (t (report-diags "CI parity" (list (cat live " differs from " tmpl
+                                              " (or is empty): keep identical bytes")))))))
+
 ;; Run all v2 test & formal-verification hygiene gates (or, with --only-ml-mobile, just the ml_mobile manifest
 ;; audit) and exit 0 iff zero violations, failing closed with exit 2 on unknown arguments.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
@@ -1409,8 +1555,9 @@
 
 ;; Run every hygiene check from the repository root; 0 when there is no violation.
 (def- check-all () -> i64 (!io !fs-ro !exec !try)
-  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
-         (root (or (find-root (sh/cwd)) (if (null script) nil (find-root (sh/dirname script))))))
+  (let ((root (or (find-root (sh/cwd))
+                  (let ((script (sh/getenv "ALIEN_SCRIPT_PATH")))
+                    (if (null script) nil (find-root (sh/dirname script)))))))
     (if (null root)
       (progn (print-err "[FAIL] check-test-hygiene: run from Alien repo root") 1)
       (let* ((mk (read-file (sh/path-join root "Makefile")))
@@ -1438,11 +1585,15 @@
              (f7 (check-all-lean-wiring root mk-code f6))
              (f8 (fx+ f7 (fx+ (check-verify-prereqs (s/split-lines mk))
                               (fx+ (check-audio-rt-recipe (s/split-lines mk))
-                                   (check-ml-mobile-recipe (s/split-lines mk)))))))
-        (if (fx= f8 0)
+                                   (check-ml-mobile-recipe (s/split-lines mk))))))
+             (f9 (fx+ (fx+ f8 (check-multicore-tests root))
+                      (fx+ (check-multicore-recipe (s/split-lines mk))
+                           (check-ci-parity root)))))
+        (if (fx= f9 0)
           (progn
-            (print "[PASS] check-test-hygiene: 0 unwired tests, 0 unwired Lean proofs, complete verify: prerequisites")
+            (print (cat "[PASS] check-test-hygiene: 0 unwired tests, 0 unwired Lean proofs, "
+                        "complete verify: prerequisites, multi-target CI copies identical"))
             0)
           (progn
-            (print-err (cat "[FAIL] check-test-hygiene: " (str f8) " violation(s)"))
+            (print-err (cat "[FAIL] check-test-hygiene: " (str f9) " violation(s)"))
             1))))))
