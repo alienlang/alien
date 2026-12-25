@@ -439,6 +439,45 @@
          (s2 (if (null l) s1 (put s1 "lhoist" (put l bi nil))))
          (s3 (if (null ih) s2 (put s2 "inv-hoist" (put ih bi nil)))))
     (if (null v) s3 (put s3 "vlh" (put v bi nil)))))
+;; Convert two lanes, touching exactly 16 bytes on the wide side and 8 on the narrow
+;; side. Never store the two zero lanes of f32x4.demote_f64x2_zero over the tail.
+(def- xa-be-wasm-cvt-pair (down wide narrow iv acc)
+  (let* ((i32 (xa-be-wasm-asm acc (lget iv) (op 167)))
+         (dst (xa-be-wasm-asm i32 (i32 (if down 2 3)) (op 116) (lget (if down narrow wide)) (op 167) (op 106)))
+         (src (xa-be-wasm-asm dst (lget iv) (op 167) (i32 (if down 3 2)) (op 116)
+                (lget (if down wide narrow)) (op 167) (op 106))))
+    (if down
+      (xa-be-wasm-asm src (xa-r4w-vmem 0 3 11) (xa-obj-wasm-simd 94) (xa-obj-wasm-simd-lane 29 0) (mem 55 2 11))
+      (xa-be-wasm-asm src (xa-r4w-vmem 93 2 11) (xa-obj-wasm-simd 95) (xa-r4w-vmem 11 3 11)))))
+
+;; Push `base + (idx << sh)`, the address of element `idx` modulo 2^64.
+(def- xa-be-wasm-cvt-addr (base idx sh acc) (xa-be-wasm-asm acc (lget base) (lget idx) (i64 sh) (op 134) (op 124)))
+
+;; The guard already covers the f32 stream. Check both endpoints of the shifted f64
+;; stream too, and exclude overlapping ranges before reordering a load past a store.
+;; Compare first and last+1 element addresses, never raw bases: a base may be negative or
+;; above 2^32 while its elements are in memory. All four endpoints are then below 2^33 and the
+;; index span is below 2^37, so neither stream wraps and the unsigned comparisons are exact.
+;; `tb` holds the inclusive last index. Rejoin the original loop with zero or one lane left.
+(def- xa-be-wasm-cvt-preloop (m iv-sym bases fx mc acc)
+  (let* ((wide-op (nth 1 m)) (narrow-op (nth 2 m)) (iv-op (xa-air-vop iv-sym))
+         (iv (get (get fx "loc") iv-sym)) (last (get fx "tb")) (wide (get fx "ta")) (narrow (get fx "tc")))
+    (if (or (null iv) (not (null (get (get fx "slots") iv-sym))) (not (fx= (xa-be-wasm-lvt iv-sym fx) 126))
+            (not (equal (xa-be-wasm-opty wide-op fx) "val")) (not (equal (xa-be-wasm-opty narrow-op fx) "val"))
+            (null (get bases (str (xa-air-v-op-arg1 narrow-op)))))
+      (cons acc mc)
+      (let* ((lo (xa-be-wasm-gh2-chk-one wide-op iv-op nil nil nil 8 0 11 8 fx mc acc t))
+             (hi (xa-be-wasm-gh2-chk-one wide-op nil last nil nil 8 0 11 8 fx (cdr lo) (car lo) nil))
+             (rw (xa-be-wasm-op wide-op 126 nil fx (cdr hi) (car hi)))
+             (rn (xa-be-wasm-op narrow-op 126 nil fx (cdr rw) (xa-obj-wasm-local-set wide (car rw))))
+             (g0 (xa-be-wasm-cvt-addr wide last 3 (xa-be-wasm-asm (car rn) (lset narrow) (op 69))))
+             (g1 (xa-be-wasm-cvt-addr narrow iv 2 (xa-be-wasm-asm g0 (i64 8) (op 124))))
+             (g2 (xa-be-wasm-cvt-addr narrow last 2 (xa-be-wasm-asm g1 (op 88))))
+             (g3 (xa-be-wasm-cvt-addr wide iv 3 (xa-be-wasm-asm g2 (i64 4) (op 124))))
+             (start (xa-be-wasm-asm g3 (op 88) (op 114) (op 113) (if 64) (xa-obj-wasm-loop 64) (lget iv) (lget last) (op 89) (xa-obj-wasm-br-if 1)))
+             (pair (xa-be-wasm-cvt-pair (car m) wide narrow iv start)))
+        (cons (xa-be-wasm-asm pair (lget iv) (i64 2) (op 124) (lset iv) (br 0) (end) (end)) (cdr rn))))))
+
 ;; Emit extended Mode-2 guarded loop (`gh2`: countdown, `shl3`, secondary IVs, or small outer loop) for `bi..le`.
 ;; Emit a Mode-2 guarded fast/slow split (`gh = (hlst fskip fvp [meta])`) using `scfg-emit-blks` (with SIMD dist preloop).
 (def- xa-be-wasm-scfg-emit-gh2 (blks bi le lend nlbl stgts inlif iskip gh ls1 fx mc acc)
@@ -468,10 +507,13 @@
          (fx-f1 (if (not (null bm1)) (put fx-f0 "b32-map" bm1) fx-f0))
          (fx-fast (if use-iv32 (put fx-f1 "iv32-hdr" (cons bi iv-sym)) fx-f1))
          (fx-slow (put fx0 "mchk-span" (xa-be-wasm-gh2-clear-sp sp0 bi t)))
-         (simd-m (if (and use-iv32 (null aux-hlst) (not (xa-be-wasm-o mc "no-simd")) (not (xa-be-wasm-o mc "compact")))
-                   (xa-be-wasm-f64x2-match-dist blks bi le iv-sym bm1 fx-fast) nil))
-         (pre-r (if (null simd-m) (cons (nth 1 hb) (nth 2 hb))
-                  (xa-be-wasm-emit-f64x2-dist-preloop simd-m fx-fast (nth 2 hb) (nth 1 hb))))
+         (simd-p (and use-iv32 (null aux-hlst) (not (xa-be-wasm-o mc "no-simd")) (not (xa-be-wasm-o mc "compact"))))
+         (simd-m (if simd-p (xa-be-wasm-f64x2-match-dist blks bi le iv-sym bm1 fx-fast) nil))
+         (cvt (if (and simd-p (xa-be-wasm-o mc "o2") (fx= le (fx+ bi 1)))
+                (xa-be-wasm-cvt-match (xa-air-v-blk-at blks bi) (xa-air-v-blk-at blks le) meta) nil))
+         (pre-r (cond (cvt (xa-be-wasm-cvt-preloop cvt iv-sym (car hb) fx-fast (nth 2 hb) (nth 1 hb)))
+                      (simd-m (xa-be-wasm-emit-f64x2-dist-preloop simd-m fx-fast (nth 2 hb) (nth 1 hb)))
+                      (t (cons (nth 1 hb) (nth 2 hb)))))
          (rf (xa-be-wasm-scfg-emit-blks blks bi (fx+ le 1) lend nlbl1 stgts inlif iskip ls-if ls-if fx-fast (cdr pre-r) (car pre-r)))
          (rs (xa-be-wasm-scfg-emit-blks blks bi (fx+ le 1) lend nlbl1 stgts inlif iskip ls-if ls-if fx-slow (cdr rf) (xa-obj-wasm-else (car rf))))
          (cl (xa-be-wasm-scfg-close-loops le lend ls1 (xa-obj-wasm-end (car rs)))))
