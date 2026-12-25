@@ -621,7 +621,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**422** Lean 4 proof files prove **16,068 public / 22,809 total deduplicated theorems** with
+**422** Lean 4 proof files prove **16,151 public / 22,892 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -2176,13 +2176,13 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked System V gABI ELF64 Anti-CVE Loader Codec (`bench/verify/elf_checked/`):**
   - **Directory / Files:** [`bench/verify/elf_checked/`](../bench/verify/elf_checked/) (`ElfCheckedExtracted`, `ElfCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 89
-  - **Total Theorems:** 189
+  - **Public Theorems:** 101
+  - **Total Theorems:** 201
   - **Make Target / Notes:** `make verify-elf-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 82 production roots from
     [`lib/elf_checked.aln`](../lib/elf_checked.aln) via
     [`check-lean-extraction.aln --suite elf-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (83 public / 183 total in `ElfCheckedProof.lean` plus 6 extracted `*_spec` theorems in
+    4.36.0 proofs (83 public / 183 total in `ElfCheckedProof.lean` plus 12 `*_aval_bridge` theorems and 6 `*_spec` theorems in
     `ElfCheckedExtracted.lean`: 4 for the `elf64-validate` and encoder loops and 2,
     `elf_checked_kimg_pair_scan_spec` and `elf_checked_kimg_scan_spec`, for the kernel-image loops;
     each is a mechanically emitted well-formedness artifact that restates only its `rem >= 0` precondition).
@@ -2280,13 +2280,13 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked POSIX ustar + PAX Tar Anti-CVE Codec (`bench/verify/tar_checked/`):**
   - **Directory / Files:** [`bench/verify/tar_checked/`](../bench/verify/tar_checked/) (`TarCheckedExtracted`, `TarCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 41
-  - **Total Theorems:** 59
+  - **Public Theorems:** 53
+  - **Total Theorems:** 71
   - **Make Target / Notes:** `make verify-tar-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 89 production roots from
     [`lib/tar_checked.aln`](../lib/tar_checked.aln) via
     [`check-lean-extraction.aln --suite tar-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (28 public / 46 total in `TarCheckedProof.lean` with `0` `AValModel` references, plus 13
+    4.36.0 proofs (28 public / 46 total in `TarCheckedProof.lean` with `0` `AValModel` references, plus 12 `*_aval_bridge` theorems and 13
     extracted `*_spec` termination theorems in `TarCheckedExtracted.lean` which carries
     `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (13 + 13
     `*_spec`):** flags `0..15` bounds, metadata failure clearing across all 8 slots, invalid
@@ -2320,13 +2320,13 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked PKZIP / ZIP64 / Zip-Slip / Janus / Zip-Bomb Anti-CVE Codec (`bench/verify/zip_checked/`):**
   - **Directory / Files:** [`bench/verify/zip_checked/`](../bench/verify/zip_checked/) (`ZipCheckedExtracted`, `ZipCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 35
-  - **Total Theorems:** 65
+  - **Public Theorems:** 48
+  - **Total Theorems:** 78
   - **Make Target / Notes:** `make verify-zip-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 80 production roots from
     [`lib/zip_checked.aln`](../lib/zip_checked.aln) via
     [`check-lean-extraction.aln --suite zip-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (27 public / 84 total in `ZipCheckedProof.lean` with `0` `AValModel` references, plus 8
+    4.36.0 proofs (27 public / 57 total in `ZipCheckedProof.lean` with `0` `AValModel` references, plus 13 `*_aval_bridge` theorems and 8
     extracted `*_spec` termination theorems in `ZipCheckedExtracted.lean` which carries
     `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (16 + 8
     `*_spec`):** flags `0..31` bounds, 61-bit fixnum bounds safety, metadata failure and undersized-meta
@@ -2358,15 +2358,15 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 1952 Gzip + RFC 1950 Zlib Anti-CVE Codec (`bench/verify/gzip_checked/`):**
   - **Directory / Files:** [`bench/verify/gzip_checked/`](../bench/verify/gzip_checked/) (`GzipCheckedExtracted`, `GzipCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 35
-  - **Total Theorems:** 49
+  - **Public Theorems:** 39
+  - **Total Theorems:** 53
   - **Make Target / Notes:** `make verify-gzip-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 59 production roots from
     bounded multi-pass `O(n)` [`lib/gzip_checked.aln`](../lib/gzip_checked.aln) (`FHCRC` rereads header
     bytes; stored validation and encoders scan payload bytes for checksum + copy) via
     [`check-lean-extraction.aln --suite gzip-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (24 public / 57 total in `GzipCheckedProof.lean` with `0` `AValModel` references and `0`
-    `eval*_eq`, plus 11 extracted `*_spec` termination theorems in `GzipCheckedExtracted.lean`).
+    4.36.0 proofs (24 public / 38 total in `GzipCheckedProof.lean` with `0` `AValModel` references and `0`
+    `eval*_eq`, plus 4 `*_aval_bridge` theorems and 11 `*_spec` termination theorems in `GzipCheckedExtracted.lean`).
     **Universal theorems (20 + 11 `*_spec`):** `flags` `0..31` bounds and 16/32-bit word ranges
     (`gzip_flags_bounds_and_word_ranges_universal`), undersized-meta and dirty reused-meta overwrite hygiene
     (`gzip_meta_undersized_and_reuse_hygiene_universal`), invalid args `-1` and `0x1F 0x8B` magic `-2`
@@ -2635,14 +2635,14 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 8878 Zstandard Frame Header, Window-Bomb Guard & Block-Chain Codec (`bench/verify/zstd_checked/`):**
   - **Directory / Files:** [`bench/verify/zstd_checked/`](../bench/verify/zstd_checked/) (`ZstdCheckedExtracted`, `ZstdCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 27
-  - **Total Theorems:** 71
+  - **Public Theorems:** 30
+  - **Total Theorems:** 74
   - **Make Target / Notes:** `make verify-zstd-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 46 typed production roots from
     [`lib/zstd_checked.aln`](../lib/zstd_checked.aln) via
     [`check-lean-extraction.aln --suite zstd-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (22 public / 66 total in `ZstdCheckedProof.lean` with `0` `AValModel` references and
-    `0 eval*_eq`, plus 5 extracted recursive-loop `*_spec` spec theorems
+    `0 eval*_eq`, plus 3 `*_aval_bridge` theorems and 5 recursive-loop `*_spec` theorems
     `zstd_checked_clear_short_meta_loop_spec`, `zstd_checked_pow2_mul_spec`,
     `zstd_checked_scan_blocks_loop_spec`, `zstd_checked_copy_u8_loop_spec`, and
     `zstd_checked_write_raw_blocks_loop_spec` in `ZstdCheckedExtracted.lean`, with termination checked by
@@ -2695,14 +2695,14 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked LZ4 Frame Format v1.6.4 + Skippable Frames + xxHash32 + Compressed Block Bounds Codec (`bench/verify/lz4_checked/`):**
   - **Directory / Files:** [`bench/verify/lz4_checked/`](../bench/verify/lz4_checked/) (`Lz4CheckedExtracted`, `Lz4CheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 32
-  - **Total Theorems:** 86
+  - **Public Theorems:** 40
+  - **Total Theorems:** 94
   - **Make Target / Notes:** `make verify-lz4-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 60 typed production roots from
     [`lib/lz4_checked.aln`](../lib/lz4_checked.aln) via
     [`check-lean-extraction.aln --suite lz4-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (23 public / 77 total in `Lz4CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
-    `0 sorry`, and `0` custom axioms, plus 9 extracted `*_spec` termination theorems
+    `0 sorry`, and `0` custom axioms, plus 8 `*_aval_bridge` theorems and 9 `*_spec` termination theorems
     `lz4_checked_clear_short_meta_spec`, `lz4_checked_xxh_tail_loop_spec`,
     `lz4_checked_xxh_stripes_loop_spec`, `lz4_checked_xxh_uncomp_chain_spec`,
     `lz4_checked_scan_ext_len_spec`, `lz4_checked_validate_comp_block_spec`,
@@ -2855,14 +2855,14 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked Bzip2 (`BZh1..9`) Stream Header, EOS Trailer, Big-Endian CRC-32 & First-Block BWT/Huffman Framing Codec (`bench/verify/bzip2_checked/`):**
   - **Directory / Files:** [`bench/verify/bzip2_checked/`](../bench/verify/bzip2_checked/) (`Bzip2CheckedExtracted`, `Bzip2CheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 33
-  - **Total Theorems:** 60
+  - **Public Theorems:** 39
+  - **Total Theorems:** 66
   - **Make Target / Notes:** `make verify-bzip2-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 42 typed production roots from
     [`lib/bzip2_checked.aln`](../lib/bzip2_checked.aln) via
     [`check-lean-extraction.aln --suite bzip2-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (24 public / 51 total in `Bzip2CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
-    `0 sorry`, and `0` custom axioms, plus 9 extracted `*_spec` termination theorems
+    `0 sorry`, and `0` custom axioms, plus 6 `*_aval_bridge` theorems and 9 `*_spec` termination theorems
     `bzip2_checked_clear_short_meta_loop_spec`, `bzip2_checked_crc32_loop_spec`,
     `bzip2_checked_read_bits_loop_spec`, `bzip2_checked_scan_bitmap_loop_spec`,
     `bzip2_checked_skip_unary_sel_spec`, `bzip2_checked_parse_selectors_loop_spec`,
@@ -2916,8 +2916,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked XZ File Format v1.0.4 Anti-CVE Codec (`bench/verify/xz_checked/`):**
   - **Directory / Files:** [`bench/verify/xz_checked/`](../bench/verify/xz_checked/) (`XzCheckedExtracted`, `XzCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 38
-  - **Total Theorems:** 108
+  - **Public Theorems:** 43
+  - **Total Theorems:** 113
   - **Make Target / Notes:** `make verify-xz-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 61/61 production roots from
     [`lib/xz_checked.aln`](../lib/xz_checked.aln) via
@@ -2925,7 +2925,7 @@ promotion into `.github/workflows/multi-target.yml`).
     proofs (`23` public = `19` universal + `4` concrete `witness_*` / `93` total in `XzCheckedProof.lean`
     with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, `0` custom axioms, plus `15` public / `15` total
     extracted recursive-loop `*_spec` theorems in `XzCheckedExtracted.lean` whose termination is checked by
-    Lean's `termination_by`/`decreasing_by`; combined `38` public / `108` total). **Universal theorems (19 +
+    Lean's `termination_by`/`decreasing_by`; including 5 `*_aval_bridge` theorems, the combined count is `43` public / `113` total). **Universal theorems (19 +
     15 extracted `*_spec`):** `xz-flags-valid?` exact `0..7` bitmask (`1 = FLAG-ALLOW-TRAILING`,
     `2 = FLAG-REQUIRE-CHECK`, `4 = FLAG-FORBID-BCJ` forbidding BCJ `0x04..0x09` only while allowing Delta
     `0x03`), `check-bounds`/`check-span`, and `pad4-len` (`xz_flags_and_bounds_exact_universal`), undersized
@@ -3040,14 +3040,14 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked Microsoft PE32 (`0x10B`) / PE32+ (`0x20B`) COFF Anti-CVE Structural Validator & Canonical Minimal PE32+ Encoder (`bench/verify/pe_checked/`):**
   - **Directory / Files:** [`bench/verify/pe_checked/`](../bench/verify/pe_checked/) (`PeCheckedExtracted`, `PeCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 37
-  - **Total Theorems:** 98
+  - **Public Theorems:** 43
+  - **Total Theorems:** 104
   - **Make Target / Notes:** `make verify-pe-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 57 typed production roots from
     [`lib/pe_checked.aln`](../lib/pe_checked.aln) via
     [`check-lean-extraction.aln --suite pe-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0
     proofs (28 public / 89 total in `PeCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and
-    `0` custom axioms, plus 9 extracted `*_spec` termination theorems
+    `0` custom axioms, plus 6 `*_aval_bridge` theorems and 9 `*_spec` termination theorems
     `pe_checked_clear_short_meta_loop_spec`, `pe_checked_scan_secs_loop_spec`,
     `pe_checked_overlap_inner_loop_spec`, `pe_checked_overlap_outer_loop_spec`,
     `pe_checked_all_zero_loop_spec`, `pe_checked_scan_win_certs_loop_spec`,
@@ -3098,8 +3098,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked Snappy Raw Block & Framing v1.1 Codec (`bench/verify/snappy_checked/`):**
   - **Directory / Files:** [`bench/verify/snappy_checked/`](../bench/verify/snappy_checked/) (`SnappyCheckedExtracted`, `SnappyCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 32
-  - **Total Theorems:** 84
+  - **Public Theorems:** 37
+  - **Total Theorems:** 89
   - **Make Target / Notes:** `make verify-snappy-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 47 typed production roots from
     [`lib/snappy_checked.aln`](../lib/snappy_checked.aln) via
@@ -3108,7 +3108,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `SnappyCheckedProof.lean` with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, plus
     `7` public / `7` total extracted `*_spec` termination theorems in `SnappyCheckedExtracted.lean` whose
     recursive termination is checked by Lean `termination_by`/`decreasing_by` and which carries
-    `variable [AValModel]` for byte-vector builtins; combined `32` public / `84` total). **Universal
+    `variable [AValModel]` for byte-vector builtins; including 5 `*_aval_bridge` theorems, the combined count is `37` public / `89` total). **Universal
     theorems (20 + 7 `*_spec`):** `snappy-flags-valid?` exact bitmask `0..15`
     (`snappy_flags_valid_iff_universal`), 10-byte `"sNaPpY"` Stream Identifier magic predicate
     (`snappy_has_frame_magic_iff_universal`), Castagnoli CRC-32C (`0x82F63B78`) empty/bad-args/masking
@@ -3156,14 +3156,14 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked Mach-O 64-Bit (LE/BE) & Universal Fat Anti-CVE Loader Codec (`bench/verify/macho_checked/`):**
   - **Directory / Files:** [`bench/verify/macho_checked/`](../bench/verify/macho_checked/) (`MachoCheckedExtracted`, `MachoCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 35
-  - **Total Theorems:** 118
+  - **Public Theorems:** 44
+  - **Total Theorems:** 127
   - **Make Target / Notes:** `make verify-macho-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 60 typed production roots from
     [`lib/macho_checked.aln`](../lib/macho_checked.aln) via
     [`check-lean-extraction.aln --suite macho-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (27 public / 110 total in `MachoCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
-    `0 sorry`, and `0` custom axioms, plus 8 extracted `*_spec` termination theorems
+    `0 sorry`, and `0` custom axioms, plus 9 `*_aval_bridge` theorems and 8 `*_spec` termination theorems
     `macho_checked_clear_short_meta_loop_spec`, `macho_checked_validate_sects_loop_spec`,
     `macho_checked_scan_cmds_loop_spec`, `macho_checked_fat_overlap_inner_spec`,
     `macho_checked_fat_check_arches_loop_spec`, `macho_checked_fat_validate_slices_loop_spec`,
@@ -3910,8 +3910,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **422**
-  - **Public Theorems:** **16,068**
-  - **Total Theorems:** **22,809**
+  - **Public Theorems:** **16,151**
+  - **Total Theorems:** **22,892**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

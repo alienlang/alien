@@ -1265,7 +1265,6 @@ private def bufExecOther : List Int := mkEhdrLE 2 62 4194592 64 0 4 0 0 ++
   mkPhdrLE 1 5 0 4194304 4194304 289 289 4096 ++ mkPhdrLE 4 4 288 4194592 4194592 1 1 4 ++
   mkPhdrLE 1685382480 4 288 4194592 4194592 1 1 4 ++ mkPhdrLE 1685382481 6 0 0 0 0 0 16 ++ [195]
 
-set_option maxRecDepth 8192 in
 /-- Universal + end-to-end `PT_PHDR` virtual address & memory span tie-in specification:
     1. `phdr-covered-by-load?` holds iff `phdr_va >= 0`, `phdr_memsz = phdr_filesz`,
        `load_off <= phdr_off`, `phdr_off + phdr_filesz <= load_off + load_filesz`,
@@ -1303,7 +1302,6 @@ theorem elf64_phdr_vaddr_memsz_tiein_spec :
         (.intro h1 h2) h3) h4) h5) h6)
   all_goals decide +kernel
 
-set_option maxRecDepth 8192 in
 /-- Full 3-segment same-page W^X permission-accumulation invariant on the actual extracted
     `or-flags` and `scan-phdrs-loop`:
     1. Universal `or-flags` monotonicity on `0..7`: `or-flags a b` stays in `0..7` and
@@ -1373,7 +1371,6 @@ theorem elf64_scan_phdrs_three_load_page_wx_accum : (forall a b : Int, 0 <= a ->
     simp only [hlc0, hsame, hlc, decide_true, Bool.and_true, reduceIte]
   . decide +kernel
 
-set_option maxRecDepth 8192 in
 /-- Concrete `ET_EXEC` witness pinning `validate-other-phdr` fallback branch (`PT_NOTE` ending
     exact EOF with `p_filesz == p_memsz`, `PT_GNU_EH_FRAME`, RX `PT_LOAD`, RW `PT_GNU_STACK`),
     plus exact `-6` rejection when `PT_NOTE` has `p_filesz > p_memsz` or exceeds EOF. -/

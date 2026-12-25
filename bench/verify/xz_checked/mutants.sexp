@@ -4,6 +4,7 @@
   (roots-file "bench/verify/xz_checked/xz_roots.txt")
   (roots-module "XzCheckedExtracted")
   (extracted-mod "XzCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/xz_checked/XzCheckedProof.lean")
   (mutants (
     ("X01_flags_allow_neg1" "xz_flags_and_bounds_exact_universal"

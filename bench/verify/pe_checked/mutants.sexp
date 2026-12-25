@@ -4,6 +4,7 @@
   (roots-file "bench/verify/pe_checked/pe_roots.txt")
   (roots-module "PeCheckedExtracted")
   (extracted-mod "PeCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/pe_checked/PeCheckedProof.lean")
   (mutants (
     ("P01_flags_min_neg1" "pe_flags_valid_iff_and_bits" "(and (>= flags 0) (<= flags 15))" "(and (>= flags -1) (<= flags 15))")
@@ -67,7 +68,7 @@
     ("P31_coff_opt_sz_lt_95" "pe_validate_dos_sig_coff_errors" "((< opt-sz 96) -4)" "((< opt-sz 95) -4)")
     ("P32_wincert_pad_ignore" "pe_scan_win_certs_spec"
       "(if (and (<= next-al cert-end)\n                     (all-zero? buf rec-end (- next-al rec-end)))\n              next-al\n              -1)"
-      "(if (<= next-al cert-end) next-al -1)")
+      "(if (and (<= next-al cert-end) (all-zero? buf rec-end 0)) next-al -1)")
     ("P33_pow2_drop_512" "pe_pow2_u32_and_aligned_spec" "128 256 512 1024 2048" "128 256 1024 2048")
     ("P34_pow2_drop_4096" "pe_pow2_u32_and_aligned_spec" "2048 4096 8192 16384" "2048 8192 16384")
     ("P35_aligned_rem_1" "pe_pow2_u32_and_aligned_spec"

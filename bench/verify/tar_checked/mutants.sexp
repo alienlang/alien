@@ -4,6 +4,7 @@
   (roots-file "bench/verify/tar_checked/tar_roots.txt")
   (roots-module "TarCheckedExtracted")
   (extracted-mod "TarCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/tar_checked/TarCheckedProof.lean")
   (mutants (
     ("T01_flags_lo_m1" "tar_flags_bounds_exact" "(and (>= flags 0) (<= flags 15))" "(and (>= flags -1) (<= flags 15))")
@@ -107,7 +108,7 @@
     ("T53_mode_err_neg6" "witness_err_neg10_neg11_neg12_neg13_caps_pad_suid"
       "(if (or (< mode 0) (> mode 511)) -13 0))" "(if (or (< mode 0) (> mode 511)) -6 0))")
     ("T54_magic_allow_gnu_noflag" "witness_err_neg3_bad_magic"
-      "((and (= b5 32) (= b6 32) (= b7 0) (flag-set? flags 4)) 2)" "((and (= b5 32) (= b6 32) (= b7 0)) 2)")
+      "((and (= b5 32) (= b6 32) (= b7 0) (flag-set? flags 4)) 2)" "((and (= b5 32) (= b6 32) (= b7 0) (or (flag-set? flags 4) t)) 2)")
     ("T55_magic_reject_gnu_flag" "witness_err_neg3_bad_magic" "(4 (= (mod (/ flags 4) 2) 1))" "(4 (= (mod (/ flags 4) 2) 0))")
     ("T56_magic_bad_err_neg4" "witness_err_neg3_bad_magic"
       "((and (= b5 32) (= b6 32) (= b7 0) (flag-set? flags 4)) 2)\n            (t -3)"

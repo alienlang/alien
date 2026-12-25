@@ -4,6 +4,7 @@
   (roots-file "bench/verify/snappy_checked/snappy_roots.txt")
   (roots-module "SnappyCheckedExtracted")
   (extracted-mod "SnappyCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/snappy_checked/SnappyCheckedProof.lean")
   (mutants (
     ("S01_flags_allow_16" "snappy_flags_valid_iff_universal" "(and (>= flags 0) (<= flags 15))" "(and (>= flags 0) (<= flags 16))")

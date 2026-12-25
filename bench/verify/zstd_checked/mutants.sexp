@@ -4,6 +4,7 @@
   (roots-file "bench/verify/zstd_checked/zstd_roots.txt")
   (roots-module "ZstdCheckedExtracted")
   (extracted-mod "ZstdCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/zstd_checked/ZstdCheckedProof.lean")
   (mutants (
     ("Z01_flags_allow_neg1" "zstd_flags_bounds_and_word_ranges_universal"
