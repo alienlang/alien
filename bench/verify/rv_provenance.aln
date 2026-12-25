@@ -2117,7 +2117,8 @@
         (lower-loop x (fx+ i 1) n
           (cons (if (and (fx>= c 65) (fx<= c 90)) (sub "abcdefghijklmnopqrstuvwxyz" (fx- c 65) (fx- c 64)) (sub x i (fx+ i 1))) acc)))))
 
-  ;; Transition state #(git-root snapshot base-sha base-lock head-lock ctx spec-stems).
+  ;; Transition state #(git-root snapshot base-sha base-lock head-lock ctx spec-stems moves kept-lock). The last two come
+  ;; from debt-moves.
   (def- tr-ctx (tr) -> (vec any) (at tr 5))
 
   ;; Number of public statements in raw that use the extracted code named by an `extract:<name>` role, or -1 when the
@@ -2246,11 +2247,76 @@
          (gate-owns-p tr "bench/verify/check-lean-extraction.aln" 'full-manifest t p)
          (gate-owns-p tr "bench/verify/run_verify.aln" 'rv-crypto-modules nil p)))
 
-  ;; Debt is frozen: identical, with equal or lower limits, pruned to a strict subset of its theorems, or a generated
-  ;; spec input refreshed by its extractor.
+  ;; Format limit sites as a canonical space-separated string for bucket-keying.
+  (def- sites-key ((sites (list any)) (acc (list str))) -> str
+    (if (null sites)
+      (if (null acc) "" (string-join (reverse acc) " "))
+      (sites-key (cdr sites) (cons (cat (caar sites) "=" (str (cdr (car sites)))) acc))))
+
+  ;; Exact string key for a parsed lockfile entry (role, seal, digest, sites).
+  (def- debt-entry-key ((ent any)) -> str
+    (cat (car ent) "\n" (cadr ent) "\n" (nth 2 ent) "\n" (sites-key (pv/entry-sites ent) nil)))
+
+  ;; True iff p would become a proof that collateral in reg belongs to, so that retiring p later could drop that collateral.
+  (def- claims-collateral-p ((p str) (reg (map str any))) -> bool
+    (let ((b (if (s/ends-with p ".lean") (sub p 0 (fx- (len p) 5)) p)))
+      (or (has reg (cat b ".pins")) (has reg (cat b "Contract.txt"))
+          (and (s/ends-with b "Proof") (has reg (cat (sub b 0 (fx- (len b) 5)) "Contract.txt")))
+          (and (s/ends-with b "Proofs") (has reg (cat (sub b 0 (fx- (len b) 6)) "Contract.txt"))))))
+
+  ;; Index deleted base debt paths by exact lock entry key. rev-ks is base-sorted reversed so each bucket stays sorted ascending.
+  (def- gone-debt-buckets ((snap str) (rev-ks (list str)) (base-reg (map str any)) (head-reg (map str any)) (acc (map str (list str)))) -> (map str (list str)) !fs-ro
+    (if (null rev-ks)
+      acc
+      (let* ((q (car rev-ks)) (ent (get base-reg q)))
+        (gone-debt-buckets snap (cdr rev-ks) base-reg head-reg
+          (if (and (s/starts-with (car ent) "debt:") (not (has head-reg q)) (not (sh/exists-p (sh/path-join snap q))))
+            (let ((k (debt-entry-key ent)))
+              (put acc k (cons q (if (has acc k) (get acc k) nil))))
+            acc)))))
+
+  ;; Load base blobs once for one bucket of deleted paths (passed reversed so each byte-list stays sorted ascending).
+  (def- load-bucket-blobs ((root str) (bsha str) (rev-qs (list str)) (bmap (map str (list str)))) -> (map str (list str)) !exec
+    (if (null rev-qs)
+      bmap
+      (let* ((q (car rev-qs)) (raw (blob-at root bsha q)))
+        (load-bucket-blobs root bsha (cdr rev-qs)
+          (if (null raw) bmap (put bmap raw (cons q (if (has bmap raw) (get bmap raw) nil))))))))
+
+  ;; Pop the first unclaimed deleted base path in bucket k whose base bytes equal raw: #(q loaded').
+  (def- take-move-source ((root str) (bsha str) (k str) (raw str) (gone (map str (list str))) (loaded (map str any))) -> (vec any) !exec
+    (let* ((bmap (if (has loaded k) (get loaded k) (load-bucket-blobs root bsha (reverse (get gone k)) (map))))
+           (qs (if (has bmap raw) (get bmap raw) nil)))
+      (if (null qs)
+        (vec nil (put loaded k bmap))
+        (vec (car qs) (put loaded k (put bmap raw (cdr qs)))))))
+
+  ;; Pair each new debt path in ks with a deleted base path of its own: #(new->old kept). kept starts as the head lockfile
+  ;; and gains the base row of every claimed path, so no path is claimed twice and moved debt never counts as retired.
+  (def- debt-moves ((root str) (snap str) (bsha str) (ks (list str)) (gone (map str (list str))) (base-reg (map str any)) (head-reg (map str any)) (moves (map str str)) (kept (map str any)) (loaded (map str any))) -> (vec any) (!fs-ro !exec)
+    (if (null ks)
+      (vec moves kept)
+      (let* ((p (car ks)) (ent (get head-reg p))
+             (k (if (and (s/starts-with (car ent) "debt:") (not (has base-reg p))
+                         (not (claims-collateral-p p base-reg)) (not (claims-collateral-p p head-reg)))
+                  (debt-entry-key ent)
+                  nil)))
+        (if (or (null k) (not (has gone k)))
+          (debt-moves root snap bsha (cdr ks) gone base-reg head-reg moves kept loaded)
+          (let* ((res (take-move-source root bsha k (read-file (sh/path-join snap p)) gone loaded))
+                 (q (at res 0))
+                 (loaded2 (at res 1)))
+            (if (null q)
+              (debt-moves root snap bsha (cdr ks) gone base-reg head-reg moves kept loaded2)
+              (debt-moves root snap bsha (cdr ks) gone base-reg head-reg (put moves p q) (put kept q (get base-reg q)) loaded2)))))))
+
+  ;; Debt is frozen: identical, with equal or lower limits, pruned to a strict subset of its theorems, a generated spec
+  ;; input refreshed by its extractor, or moved to a new path with the same bytes and the same lock entry.
   (def- check-debt-entry ((tr (vec any)) (p str) (b-ent any) (h-ent any) (new-raw str)) -> i64 (!io !fs-ro !exec)
     (let ((h-role (car h-ent)))
       (cond
+        ((and (null b-ent) (has (at tr 7) p))
+         (progn (print (cat "  [OK] moved Debt: " (get (at tr 7) p) " -> " p " (" h-role ")")) 0))
         ((null b-ent) (range-fail (cat "new or swapped Debt forbidden: " p " (" h-role ")")))
         ((not (equal (car b-ent) h-role)) (range-fail (cat "cannot relabel " p " from " (car b-ent) " to " h-role)))
         ((pv/retained-p (cdr b-ent) (cdr h-ent)) 0)
@@ -2346,7 +2412,7 @@
   ;; Changed collateral keeps every base clause and statement unless the proof it belongs to is debt that this range
   ;; retires. New collateral has nothing to keep.
   (def- check-collateral-entry ((tr (vec any)) (p str) (b-ent any) (h-ent any) (new-raw str)) -> i64 (!io !fs-ro !exec)
-    (if (or (null b-ent) (equal b-ent h-ent) (retired-collateral-p p (at tr 3) (at tr 4)))
+    (if (or (null b-ent) (equal b-ent h-ent) (retired-collateral-p p (at tr 3) (at tr 8)))
       0
       (let* ((old-raw (blob-at (at tr 0) (at tr 2) p))
              (lost (if (null old-raw) "cannot read base blob" (rvc/lost-obligation p old-raw new-raw))))
@@ -2394,7 +2460,8 @@
     (all-retired-p (collateral-proofs p) base-reg head-reg nil))
 
   ;; Check rows of the trusted base lockfile that the candidate drops. Debt may retire, together with its own collateral.
-  ;; Every other collateral row and every coupled proof must stay.
+  ;; Every other collateral row and every coupled proof must stay. head-reg also holds the old rows of moved debt, whose
+  ;; collateral stays too.
   (def- check-deleted-entries-loop ((ks (list str)) (base-reg (map str any)) (head-reg (map str any)) (fails i64)) -> i64 !io
     (if (null ks)
       fails
@@ -2411,17 +2478,21 @@
 
   ;; Validate trusted base->head lockfile transition: monotone debt shrinkage + fail-closed guards on all non-debt changes.
   (def- check-lock-transition ((root str) (snap str) (bsha str) (base-reg (map str any)) (head-reg (map str any)) (ctx (vec any))) -> i64 (!io !fs-ro !exec)
-    (let* ((base-ks (map-keys base-reg))
-           (head-ks (map-keys head-reg))
-           (b-debt (count-debt-entries base-ks base-reg 0))
-           (h-debt (count-debt-entries head-ks head-reg 0))
-           (specs (spec-stems base-ks base-reg (spec-stems head-ks head-reg (map))))
-           (tr (vec root snap bsha base-reg head-reg ctx specs))
+    (let* ((base-sorted (s/sort-strings (map-keys base-reg)))
+           (head-sorted (s/sort-strings (map-keys head-reg)))
+           (b-debt (count-debt-entries base-sorted base-reg 0))
+           (h-debt (count-debt-entries head-sorted head-reg 0))
+           (specs (spec-stems base-sorted base-reg (spec-stems head-sorted head-reg (map))))
+           (gone (gone-debt-buckets snap (reverse base-sorted) base-reg head-reg (map)))
+           (mv (if (fx= (len gone) 0)
+                 (vec (map) head-reg)
+                 (debt-moves root snap bsha head-sorted gone base-reg head-reg (map) head-reg (map))))
+           (tr (vec root snap bsha base-reg head-reg ctx specs (at mv 0) (at mv 1)))
            (f0 (if (fx> h-debt b-debt)
                  (range-fail (cat "Debt increased (" (str b-debt) " -> " (str h-debt) ")"))
                  0))
-           (f1 (check-head-entries-loop tr (s/sort-strings head-ks) f0)))
-      (check-deleted-entries-loop (s/sort-strings base-ks) base-reg head-reg f1)))
+           (f1 (check-head-entries-loop tr head-sorted f0)))
+      (check-deleted-entries-loop base-sorted base-reg (at mv 1) f1)))
 
   ;; Every Git-tracked `.lean` path in any letter case must be registered. This is the only inventory that sees files
   ;; tracked below ignored build directories, which the filesystem walk skips.
@@ -2453,7 +2524,7 @@
       (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 5) m)))
 
   ;; Enumerate both Git trees and reconcile trusted base lockfile against candidate snapshot.
-  ;; Post-bootstrap: allows debt retirement and valid coupled Tier-A/Support/collateral updates while failing closed on debt growth/swaps/tampering.
+  ;; Post-bootstrap: allows debt retirement, byte-identical debt moves and valid coupled Tier-A/Support/collateral updates while failing closed on debt growth/swaps/tampering.
   ;; Bootstrap: requires zero .lean changes while installing wired gates and byte-exact lockfile.
   (def- tree-check ((root str) (base str) (head (? str)) (snap str) (ctx (vec any)) (modded (list str))) -> i64 (!io !fs-ro !exec)
     (let* ((ls (list "git" "-C" root "ls-tree" "-r" "-z" "--name-only"))

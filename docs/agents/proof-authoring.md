@@ -59,6 +59,10 @@ A provenance header, a pin alone or an unused import proves no such connection. 
 3. Compare trusted base to candidate by stable `(module, obligation_id)`, not by statement digest. Reject deletion,
    weakened conclusions, strengthened preconditions and narrower differential domains without explicit reviewed
    migration or retirement. No debt swaps. Debt cannot grow on ordinary landings and must shrink on remediation.
+   A debt proof with a provenance header may move to a new path only when the same range deletes the old one,
+   neither its bytes nor the rest of its lock row change, and the destination path does not claim any `.pins` or
+   `Contract.txt` collateral. Any `.pins` or `Contract.txt` collateral of the moved debt proof remains frozen at its
+   old path and cannot be deleted, weakened or moved with the proof.
    Apply [provenance](../../bench/verify/rv_provenance.aln) and the
    [proposed auditor](../designs/compiler/lean-coupling-remediation-design.md#auditor-and-ratchets).
    Until automation lands, reviewers must verify the evidence. Pending full verification is not approval.

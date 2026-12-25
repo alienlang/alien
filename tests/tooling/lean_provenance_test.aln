@@ -933,6 +933,19 @@
 (def- reg-entry-of ((mod str) (p str)) -> str (cat "  (vec \"" mod "\" 'extracted \"" p "\" nil nil)\n"))
 (def- reg-entry ((p str)) -> str (reg-entry-of (stem-of p) p))
 
+;; Grandfathered design spec with a resource limit, at the path of the real browser proof and at a second path with the
+;; same bytes. lim is the text after `maxRecDepth ` and x follows the last line.
+(def- sec-path () -> str "lib/browser/verify_sec_theorems.lean")
+(def- sec-src ((lim str) (x str)) -> str
+  (cat "-- @alien-proof: design-spec\nimport Init\nset_option maxRecDepth " lim "\n" (sec-thm) x))
+(def- sec-body ((x str)) -> str (cat "-- @alien-proof: design-spec\nimport Init\n" (sec-thm) x))
+(def- sec-thm () -> str "theorem sec (n : Nat) : n + 0 = n := Nat.add_zero n\n#print axioms sec\n")
+(def- sec-site () -> str "2:maxRecDepth:in:sec=4000")
+(def- sec-row ((p str)) -> any (lean-row p "debt:design-spec" (list "sec") (sec-body "") (sec-site)))
+;; Debt file of a single limit line. Its lock entry stays the same when a newline is added, so only the raw bytes differ.
+(def- lim-src () -> str "set_option maxRecDepth 4000")
+(def- lim-row ((p str)) -> any (lean-row p "debt:uncoupled" nil "" "0:maxRecDepth:global:@end=4000"))
+
 ;; Real collateral copied into the range fixture.
 (def- os-pins-path () -> str "bench/verify/os/AlienOSModel.pins")
 (def- media-contract-path () -> str "bench/verify/media/MediaContract.txt")
@@ -959,6 +972,8 @@
           (cons (d-path "Two.lean") (two-src "set_option maxHeartbeats 400000 in\n" "set_option maxHeartbeats 800000 in\n"))
           (cons (d-path "Pend.lean") (pend-src)) (cons (d-path "SpecProof.lean") (spec-src))
           (cons (d-path "Plain.lean") "theorem plain (n : Nat) : n = n := rfl\n")
+          (cons (sec-path) (sec-src "4000 in" "")) (cons (d-path "Held.lean") (sec-src "4000 in" "")) (cons (d-path "HeldContract.txt") "0 1 255\n")
+          (cons (d-path "Lim.lean") (lim-src))
           (cons (d-path "Big.lean") (big-src (big-drop)))))))
 
 ;; Lock rows of the trusted base commit.
@@ -981,6 +996,8 @@
           (lean-row (d-path "Pend.lean") "debt:pending-diff" nil (pend-src) "")
           (lean-row (d-path "SpecProof.lean") "debt:spec-input" nil (spec-src) "")
           (lean-row (d-path "Plain.lean") "debt:uncoupled" nil "theorem plain (n : Nat) : n = n := rfl\n" "")
+          (sec-row (sec-path)) (sec-row (d-path "Held.lean")) (lean-row (d-path "HeldContract.txt") "contract:domain" nil "0 1 255\n" "")
+          (lim-row (d-path "Lim.lean"))
           (lean-row (d-path "Big.lean") "debt:uncoupled" (list "Big.keep" "Big.drop") (big-src (big-drop)) "")))
     (map)))
 
@@ -1257,6 +1274,97 @@
          (f15 (fx+ f14 (judge "range PASS: debt file retired" (list (cons bg nil)) (list (cons bg nil)) 0 "retired Debt"))))
     f15))
 
+;; Debt may move to a new path only with the same bytes and the same lock entry, one new path per deleted path. Cases that
+;; add a second debt file retire Big.lean as well, so the debt count alone never rejects them.
+(def- range-move-cases ((root str) (tmp str) (rows (map str any))) -> i64 (!io !fs !exec)
+  (let* ((from (sec-path)) (to "bench/verify/browser/verify_sec_theorems.lean") (to2 "bench/verify/browser/zz_copy.lean") (src (sec-src "4000 in" ""))
+         (hl (d-path "Held.lean")) (hc (d-path "HeldContract.txt")) (bg (d-path "Big.lean")) (gone (cons from nil)) (no-big (cons bg nil))
+         (bad (cat "new or swapped Debt forbidden: " to " ("))
+         (judge (lambda ((label str) (edits (list any)) (over (list any)) (rc i64) (sub str)) -> i64
+                  (range-case root tmp rows (cat (if (fx= rc 0) "range PASS: " "range FAIL: ") label) edits over rc sub)))
+         (moved (lambda ((label str) (txt str) (row any)) -> i64
+                  (range-case root tmp rows (cat "range FAIL: debt moved with " label) (list gone (cons to txt)) (list gone row) 1 bad)))
+         (row (lambda ((role str) (x str) (sites str)) -> any (lean-row to role (list "sec") (sec-body x) sites)))
+         (f0 (judge "debt:design-spec file moved byte for byte" (list gone (cons to src)) (list gone (sec-row to)) 0
+               (cat "[OK] moved Debt: " from " -> " to " (debt:design-spec)")))
+         (f1 (fx+ f0 (judge "two equal debt files moved to two paths" (list gone (cons hl nil) (cons to src) (cons to2 src))
+                       (list gone (cons hl nil) (sec-row to) (sec-row to2)) 0 (cat "[OK] moved Debt: " from " -> " to2))))
+         (to3 "bench/verify/web/verify_sec_theorems.lean")
+         (f1 (fx+ f1 (judge "debt moved past an equal debt file that stays" (list gone (cons to3 src)) (list gone (sec-row to3)) 0 (cat "[OK] moved Debt: " from " -> " to3))))
+         (f2 (fx+ f1 (judge "debt copied while the old file stays" (list (cons to src)) (list (sec-row to)) 1 "Debt increased")))
+         (f3 (fx+ f2 (judge "debt copied while other debt retires" (list no-big (cons to src)) (list no-big (sec-row to)) 1 bad)))
+         (f4 (fx+ f3 (judge "debt copied while only the old lock row goes" (list (cons to src)) (list gone (sec-row to)) 1 (cat from " unregistered"))))
+         (f5 (fx+ f4 (judge "one deleted debt file claimed by two new paths" (list gone no-big (cons to src) (cons to2 src))
+                       (list gone no-big (sec-row to) (sec-row to2)) 1 (cat "new or swapped Debt forbidden: " to2 " ("))))
+         (f6 (fx+ f5 (moved "one byte appended" (sec-src "4000 in" "\n") (row "debt:design-spec" "\n" (sec-site)))))
+         (lm (cons (d-path "Lim.lean") nil))
+         (f7 (fx+ f6 (judge "debt moved with one newline that its lock entry cannot show" (list lm (cons to (cat (lim-src) "\n"))) (list lm (lim-row to)) 1 bad)))
+         (f8 (fx+ f7 (moved "another debt role" src (row "debt:uncoupled" "" (sec-site)))))
+         (f9 (fx+ f8 (moved "a raised limit" (sec-src "8000 in" "") (row "debt:design-spec" "" "2:maxRecDepth:in:sec=8000"))))
+         (f10 (fx+ f9 (moved "a lowered limit" (sec-src "2000 in" "") (row "debt:design-spec" "" "2:maxRecDepth:in:sec=2000"))))
+         (f11 (fx+ f10 (judge "debt moved with a limit raised only in the lockfile" (list gone (cons to src))
+                         (list gone (row "debt:design-spec" "" "2:maxRecDepth:in:sec=8000")) 1 "does not match computed structural inventory")))
+         (other (s/replace-all src "sec" "fresh")) (o-row (lean-row to "debt:design-spec" (list "fresh") (s/replace-all (sec-body "") "sec" "fresh") "2:maxRecDepth:in:fresh=4000"))
+         (f12 (fx+ f11 (judge "new debt without a deleted file" (list (cons to other)) (list o-row) 1 bad)))
+         (f13 (fx+ f12 (judge "new debt in place of a deleted file" (list gone (cons to other)) (list gone o-row) 1 bad)))
+         (kept (big-src ""))
+         (f14 (fx+ f13 (judge "debt moved and pruned at once" (list no-big (cons to kept)) (list no-big (lean-row to "debt:uncoupled" (list "Big.keep") kept "")) 1 bad)))
+         (f15 (fx+ f14 (judge "debt without a provenance header moved" (list no-big (cons to (big-src (big-drop))))
+                         (list no-big (lean-row to "debt:uncoupled" (list "Big.keep" "Big.drop") (big-src (big-drop)) "")) 1 "missing '-- @alien-proof:"))))
+    (fx+ f15 (range-move-collateral-cases root tmp rows (list (cons hl nil) (cons to src)) (list (cons hl nil) (sec-row to)) hl hc))))
+
+;; Moved debt still owns its collateral, which only retired debt may lose or weaken. Moving debt onto a path whose
+;; collateral exists (never-owned, vacated, or newly added), onto an existing Tier-A path, or in a chain is rejected.
+(def- range-move-collateral-cases ((root str) (tmp str) (rows (map str any)) (edits (list any)) (over (list any)) (hl str) (hc str)) -> i64 (!io !fs !exec)
+  (let* ((judge (lambda ((label str) (e (list any)) (o (list any)) (rc i64) (sub str)) -> i64 (range-case root tmp rows label e o rc sub)))
+         (gone (cons hc nil)) (weak "0 1\n") (w-row (lean-row hc "contract:domain" nil weak ""))
+         (from (sec-path)) (src (sec-src "4000 in" "")) (f-gone (cons from nil))
+         (claim (lambda ((label str) (dst str)) -> i64
+                  (range-case root tmp rows label (list f-gone (cons dst src)) (list f-gone (sec-row dst)) 1 (cat "new or swapped Debt forbidden: " dst " ("))))
+         (f0 (judge "range PASS: debt moved while its contract stays" edits over 0 "[OK] moved Debt: "))
+         (f1 (fx+ f0 (judge "range FAIL: debt moved while its contract is deleted" (cons gone edits) (cons gone over) 1 "cannot delete proof collateral")))
+         (f2 (fx+ f1 (judge "range FAIL: debt moved while its contract is weakened" (cons (cons hc weak) edits) (cons w-row over) 1 "proof collateral weakened")))
+         (f3 (fx+ f2 (judge "range PASS: debt retired with its contract" (list (cons hl nil) gone) (list (cons hl nil) gone) 0 "retired Debt")))
+         (f4 (fx+ f3 (claim "range FAIL: debt moved onto never-owned .pins path" "bench/verify/os/AlienOSModel.lean")))
+         (f5 (fx+ f4 (claim "range FAIL: debt moved onto never-owned Contract.txt path" (d-path "Demo.lean"))))
+         (f6 (fx+ f5 (claim "range FAIL: debt moved onto never-owned Proof Contract.txt path" (d-path "DemoProof.lean"))))
+         (f7 (fx+ f6 (claim "range FAIL: debt moved onto never-owned Proofs Contract.txt path" "bench/verify/media/MediaProofs.lean")))
+         (hc-new "bench/verify/browser/FreshContract.txt") (hp-new "bench/verify/browser/Fresh.lean")
+         (f8 (fx+ f7 (judge "range FAIL: debt moved onto collateral added in the same range"
+                       (list f-gone (cons hp-new src) (cons hc-new "0 1\n"))
+                       (list f-gone (sec-row hp-new) (lean-row hc-new "contract:domain" nil "0 1\n" ""))
+                       1 (cat "new or swapped Debt forbidden: " hp-new " ("))))
+         (tw (d-path "Two.lean"))
+         (f9 (fx+ f8 (judge "range FAIL: debt moved onto existing base Tier-A path"
+                       (list f-gone (cons tw src)) (list f-gone (sec-row tw)) 1 (cat "cannot relabel " tw " from extract:DemoExtracted"))))
+         (pd (d-path "Pend.lean")) (to "bench/verify/browser/verify_sec_theorems.lean")
+         (f10 (fx+ f9 (judge "range FAIL: chained debt move (A -> B while B -> C)"
+                        (list f-gone (cons pd src) (cons to (pend-src)))
+                        (list f-gone (sec-row pd) (lean-row to "debt:pending-diff" nil (pend-src) ""))
+                        1 (cat "new or swapped Debt forbidden: " to " (")))))
+    (fx+ f10 (range-vacated-owner-case root tmp rows hl to from src))))
+
+;; Two-range vacated-owner attack: A -> B in range 1 leaves A's collateral in place, so C -> A in range 2 must be rejected.
+(def- range-vacated-owner-case ((root str) (tmp str) (rows (map str any)) (a str) (b str) (c str) (src str)) -> i64 (!io !fs !exec)
+  (let* ((over1 (list (cons a nil) (sec-row b)))
+         (rows1 (merge-rows over1 rows))
+         (_e1 (apply-edits tmp (list (cons a nil) (cons b src))))
+         (_l1 (write-file (sh/path-join tmp "bench/verify/proof_value.lock") (mk-lock-text (row-values (map-keys rows1) rows1 nil))))
+         (_a1 (sh/exec-in-dir tmp nil (list "git" "add" "-A" "-f") ""))
+         (_c1 (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "range 1: move A -> B") ""))
+         (r1 (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD~1" "--head" "HEAD")))
+         (f1 (check-cmd "range PASS: vacated-owner setup (range 1: A -> B)" r1 0 (cat "[OK] moved Debt: " a " -> " b)))
+         (over2 (list (cons c nil) (sec-row a)))
+         (rows2 (merge-rows over2 rows1))
+         (_e2 (apply-edits tmp (list (cons c nil) (cons a src))))
+         (_l2 (write-file (sh/path-join tmp "bench/verify/proof_value.lock") (mk-lock-text (row-values (map-keys rows2) rows2 nil))))
+         (_a2 (sh/exec-in-dir tmp nil (list "git" "add" "-A" "-f") ""))
+         (_c2 (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "range 2: move C -> A") ""))
+         (r2 (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD~1" "--head" "HEAD")))
+         (f2 (check-cmd "range FAIL: two-range vacated-owner attack (range 2: C -> A)" r2 1 (cat "new or swapped Debt forbidden: " a " (")))
+         (_rst (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~2") "")))
+    (fx+ f1 f2)))
+
 ;; RefExtracted.lean edit plus its lock row.
 (def- ref-case ((root str) (tmp str) (rows (map str any)) (label str) (src str) (body str) (sites str) (want-rc i64) (want-sub str)) -> i64 (!io !fs !exec)
   (range-case root tmp rows label (list (cons (d-path "RefExtracted.lean") src))
@@ -1511,7 +1619,7 @@
              (_a (sh/exec-in-dir tmp nil (list "git" "add" "-A" "-f") ""))
              (_c (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "base") ""))
              (f0 (range-proof-cases root tmp rows))
-             (f1 (fx+ f0 (fx+ (range-role-cases root tmp rows) (fx+ (range-refresh-cases root tmp rows)
+             (f1 (fx+ f0 (fx+ (fx+ (range-role-cases root tmp rows) (range-move-cases root tmp rows)) (fx+ (range-refresh-cases root tmp rows)
                          (fx+ (range-context-cases root tmp rows) (range-registration-cases root tmp rows))))))
              (f2 (fx+ f1 (range-wiring-cases root tmp rows)))
              (_rm (sh/rm-rf tmp)))
