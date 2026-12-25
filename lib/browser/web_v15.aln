@@ -1,18 +1,15 @@
 ;;; lib/browser/web_v15.aln -- CSS V15 Visual Polish, Pseudo-Content, Simple Selectors, Aspect-Ratio,
 ;;; Object-Fit, and Presented-Stream Hit-Testing (re-exports gradients/shadows/budget from browser.web_v15f).
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
-
 (module browser.web_v15
   (export
     v15-div255-exact v15-blend-channel v15-eff-opacity v15-parse-opacity v15-parse-letter-spacing CssGradStop cssgradstop-rgba at-gs CssGradient make-cssgradient cssgradient-stops v15-parse-gradient v15-grad-sample v15-gradient-str-opaque? v15-gradient-alpha-at v15-rrect-row-inset v15-subst-cc-fg v15-eval-bg-decl v15-paint-gradient-clip! v15-paint-gradient-rrect-bg! CssShadow make-cssshadow cssshadow-ox cssshadow-oy cssshadow-blur cssshadow-spread cssshadow-inset v15-parse-box-shadow v15-parse-box-shadows v15-canon-shadows v15-shadow-flags v15-sanitize-pseudo-content v15-pseudo-prop-allowed? v15-parse-nth-child v15-match-nth-child? v15-match-simple-sel? v15-parse-aspect-ratio v15-aspect-ratio-resolve v15-object-fit-rects FrameBudget framebudget-fx-px framebudget-raster-px framebudget-fx-hit framebudget-raster-hit v15-budget-empty v15-budget-any-hit? v15-budget-charge-raster v15-budget-charge-fx v15-paint-shadow-clip! v15-paint-shadows-hollow! v15-paint-shadows-mode! v15-paint-inset-rrect! v15-shadow-work-px PresentedAction make-presentedaction v15-presented-action-eq? StreamEntry SEMarker SECov v15-stream-add-cov v15-stream-add-marker v15-trans-floor-step v15-hit-test v15-hit-test-marker-info)
-
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import common_util :as _cu)
   (import browser.css_core :as css)
   (import browser.web_v17 :as w17)
   (import browser.web_v15f :as fx)
-
   ;; Maximum stream ops per frame and hit-test opacity/transmittance thresholds.
   (def- V15-MAX-STREAM-OPS () -> i64 65536)
   ;; Minimum effective opacity required for hit-test admission (`51 / 255`).
@@ -29,7 +26,6 @@
   (type CssShadow fx/CssShadow)
   ;; Re-exported frame budget type.
   (type FrameBudget fx/FrameBudget)
-
   ;; Exact division by 255 rounded to nearest.
   (def v15-div255-exact ((x i64)) -> i64 (fx/v15-div255-exact x))
   ;; Blend straight-alpha channel `src` over `dst` with alpha `a`.
@@ -132,10 +128,7 @@
   ;; Shadow pixel work estimate for `FrameBudget`.
   (def v15-shadow-work-px ((x i64) (y i64) (w i64) (h i64) (sh CssShadow) (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)) -> i64
     (fx/v15-shadow-work-px x y w h sh rx0 ry0 rx1 ry1))
-
-  ;; ---------------------------------------------------------------------------
   ;; CSS V15 ::before / ::after Generated Content (depth <= 1, text-only, bidi strip)
-  ;; ---------------------------------------------------------------------------
   ;; Strip UTF-8 bidi overrides (U+202A..202E, U+2066..2069) & zero-width format chars (U+200B..200F).
   (def- strip-bidi-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
@@ -149,7 +142,6 @@
   ;; `s` without bidi overrides or zero-width format chars (returned as is, without copying, when it has no `0xE2` lead byte).
   (def- strip-bidi ((s str)) -> str
     (let ((n (len s))) (if (fx< (bytes-find-byte s 0 226) 0) s (strip-bidi-go s 0 n (strbuf-new n)))))
-
   ;; Unquote literal quoted string "..." or '...' (max 256 bytes); fails closed on url()/attr()/counter().
   (def- unquote-go ((s str) (i i64) (end i64) (sb !strbuf) (cnt i64)) -> (pair bool str)
     (cond
@@ -160,7 +152,6 @@
          (if (and (fx= b 92) (fx< (fx+ i 1) end))
            (unquote-go s (fx+ i 2) end (strbuf-push-byte! sb (lim/lim-b-at s (fx+ i 1))) (fx+ cnt 1))
            (unquote-go s (fx+ i 1) end (strbuf-push-byte! sb b) (fx+ cnt 1)))))))
-
   (def v15-sanitize-pseudo-content ((raw str) (depth i64) (doc-cnt i64)) -> (? str)
     (let* ((t0 (css/css-trim raw)) (n (len t0)) (lt (bytes-ascii-downcase t0)))
       (cond
@@ -178,14 +169,10 @@
                         (ok (vs/sec-pseudo-content-ok (_cu/clampi depth -10 10) (_cu/clampi (len clean) 0 1000) 1
                                                       (_cu/clampi doc-cnt -10 1000))))
                    (if (fx= ok 1) clean nil))))))))))
-
   ;; Strict allowlist of visual properties permitted on generated ::before / ::after pseudo-boxes.
   (def v15-pseudo-prop-allowed? ((prop str)) -> bool
     (lim/tbl-has? ";color;background-color;font-weight;font-size;padding;margin;border-radius;letter-spacing;opacity;content;" (bytes-ascii-downcase (css/css-trim prop))))
-
-  ;; ---------------------------------------------------------------------------
   ;; CSS V15 Selectors (:nth-child(An+B), :first-child, :last-child, [attr=val], :not(simple))
-  ;; ---------------------------------------------------------------------------
   ;; Parse An+B / odd / even -> (ok . (A . B)) with A,B in [-1024, 1024].
   (def v15-parse-nth-child ((expr str)) -> (pair bool (pair i64 i64)) (fx/v15-parse-nth-child expr))
   ;; Exact :nth-child(An+B) divisibility check with mandatory 1-based idx >= 1 guard.
@@ -194,15 +181,11 @@
   (def v15-match-simple-sel? ((sel str) (tag str) (cls str) (id str) (attrs (map str str))
                               (idx i64) (cnt i64) (not-depth i64)) -> bool
     (fx/v15-match-simple-sel? sel tag cls id attrs idx cnt not-depth))
-
-  ;; ---------------------------------------------------------------------------
   ;; CSS V15 aspect-ratio & object-fit
-  ;; ---------------------------------------------------------------------------
   ;; Parse `W / H` or numeric ratio via canonical browser.web_v17 (`#77`) -> thousandths clamped to [62, 16000].
   (def v15-parse-aspect-ratio ((s str)) -> i64
     (let* ((pr (w17/v17-parse-aspect-ratio s)) (num (car pr)) (den (cdr pr)))
       (if (or (fx<= num 0) (fx<= den 0)) 0 (_cu/clampi (lim/lim-fxd (fx* num 1000) den) 62 16000))))
-
   ;; Missing dimension (`axis` 0 = height from width, 1 = width from height) for given size `g` at ratio `rm`/1000 (`0` = overflow fallback).
   (def- ratio-dim ((axis i64) (g i64) (rm i64) (md i64)) -> i64
     (let ((d (w17/v17-aspect-ratio-dim axis (_cu/imin 10000 rm) (if (fx> rm 10000) (lim/lim-fxd 10000000 rm) 1000) (_cu/clampi g 1 md))))
@@ -215,7 +198,6 @@
         ((and (fx> w 0) (fx<= h 0)) (cons cw (ratio-dim 0 w rm md)))
         ((and (fx<= w 0) (fx> h 0)) (cons (ratio-dim 1 h rm md) ch))
         (t (cons cw ch)))))
-
   ;; Compute clipped [sx sy sw sh dx dy dw dh] for object-fit via canonical browser.web_v17 (`#75`).
   (def v15-object-fit-rects ((fit str) (sw i64) (sh i64) (dw i64) (dh i64)) -> (vec i64)
     (let* ((sw1 (_cu/clampi sw 1 8192)) (sh1 (_cu/clampi sh 1 8192)) (dw1 (_cu/clampi dw 1 8192)) (dh1 (_cu/clampi dh 1 8192))
@@ -224,10 +206,7 @@
         (vec (w17/objfitrect-sx r) (w17/objfitrect-sy r) (w17/objfitrect-sw r) (w17/objfitrect-sh r)
              (w17/objfitrect-dx r) (w17/objfitrect-dy r) (w17/objfitrect-dw r) (w17/objfitrect-dh r))
         (vec 0 0 sw1 sh1 0 0 dw1 dh1))))
-
-  ;; ---------------------------------------------------------------------------
   ;; Two-Phase Candidate-Relative Floor-Division Transmittance Anti-Clickjacking
-  ;; ---------------------------------------------------------------------------
   (struct PresentedAction
     (owner-nid i64)
     (form-nid i64)
@@ -235,7 +214,6 @@
     (dest-url str)
     (method str)
     (target str))
-
   (def v15-presented-action-eq? ((a PresentedAction) (b PresentedAction)) -> bool
     (and (fx= (presentedaction-owner-nid a) (presentedaction-owner-nid b))
          (fx= (presentedaction-form-nid a) (presentedaction-form-nid b))
@@ -243,19 +221,16 @@
          (lim/lim-se? (presentedaction-dest-url a) (presentedaction-dest-url b))
          (lim/lim-se? (presentedaction-method a) (presentedaction-method b))
          (lim/lim-se? (presentedaction-target a) (presentedaction-target b))))
-
   (data StreamEntry
     (SEMarker (x0 i64) (y0 i64) (x1 i64) (y1 i64) (owner i64) (dnid i64)
               (act PresentedAction) (fid i64) (jmode i64) (inc i64) (drev i64))
     (SECov (x0 i64) (y0 i64) (x1 i64) (y1 i64) (owner i64) (aup i64)))
-
   ;; Add a committed paint coverage op to stream list (stored reversed during build, capped at MAX-STREAM-OPS).
   (def v15-stream-add-cov ((rev (list StreamEntry)) (cnt i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
                            (owner i64) (alpha-up i64)) -> (pair (list StreamEntry) i64)
     (if (or (fx>= cnt (V15-MAX-STREAM-OPS)) (fx<= x1 x0) (fx<= y1 y0))
       (cons rev cnt)
       (cons (cons (SECov x0 y0 x1 y1 owner (_cu/clampi alpha-up 0 255)) rev) (fx+ cnt 1))))
-
   ;; Stage & commit a hit-candidate marker iff eff-op >= 51 and budget/stream cap not hit.
   (def v15-stream-add-marker ((rev (list StreamEntry)) (cnt i64) (bd FrameBudget) (eff-op i64)
                               (x0 i64) (y0 i64) (x1 i64) (y1 i64)
@@ -266,18 +241,14 @@
             (fx>= cnt (V15-MAX-STREAM-OPS)) (fx<= x1 x0) (fx<= y1 y0))
       (cons rev cnt)
       (cons (cons (SEMarker x0 y0 x1 y1 owner dnid act fid jmode inc drev) rev) (fx+ cnt 1))))
-
   ;; Conservative floor-division residual transmittance step: lower-bounds exact real transmittance.
   (def v15-trans-floor-step ((rem-trans i64) (alpha-up i64)) -> i64
     (let ((rt (_cu/clampi rem-trans 0 255)) (a (_cu/clampi alpha-up 0 255)))
       (lim/lim-fxd (fx* rt (fx- 255 a)) 255)))
-
   (def- pt-in? ((x i64) (y i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> bool
     (and (fx>= x x0) (fx< x x1) (fx>= y y0) (fx< y y1)))
-
   ;; Out-of-line monomorphic lookup on `(vec StreamEntry)` (deduplicates inline `pvec` codegen in `v15-hit-test`).
   (def- at-se ((v (vec StreamEntry)) (i i64)) -> StreamEntry (at v i))
-
   ;; Phase 1 (reverse scan on vec[0..n)): find topmost SEMarker covering (x, y) -> index k or -1.
   (def- find-top-marker ((v (vec StreamEntry)) (k i64) (x i64) (y i64)) -> i64
     (if (fx< k 0) -1
@@ -285,7 +256,6 @@
         ((SEMarker x0 y0 x1 y1 _ _ _ _ _ _ _)
          (if (pt-in? x y x0 y0 x1 y1) k (find-top-marker v (fx- k 1) x y)))
         (_ (find-top-marker v (fx- k 1) x y)))))
-
   ;; Phase 2 (forward scan j = k+1 .. n-1): accumulate floor transmittance strictly over foreign SECov ops above M.
   (def- check-occl-above ((v (vec StreamEntry)) (j i64) (n i64) (x i64) (y i64) (m-owner i64) (rem i64)) -> bool
     (cond
@@ -298,7 +268,6 @@
             (check-occl-above v (fx+ j 1) n x y m-owner (v15-trans-floor-step rem a-up))
             (check-occl-above v (fx+ j 1) n x y m-owner rem)))
          (_ (check-occl-above v (fx+ j 1) n x y m-owner rem))))))
-
   ;; Two-phase candidate-relative hit-test over committed forward paint stream `v`; returns winning SEMarker or nil.
   (def v15-hit-test ((v (vec StreamEntry)) (x i64) (y i64)) -> (? StreamEntry)
     (let* ((n (len v)) (k (find-top-marker v (fx- n 1) x y)))
@@ -308,7 +277,6 @@
             ((SEMarker _ _ _ _ m-owner _ _ _ _ _ _)
              (if (check-occl-above v (fx+ k 1) n x y m-owner 255) m nil))
             (_ nil))))))
-
   ;; Extract (dispatch-nid . action) from a resolved SEMarker, or (0 . empty).
   (def v15-hit-test-marker-info ((m (? StreamEntry))) -> (pair i64 PresentedAction)
     (let ((empty (make-presentedaction 0 0 "" "" "" "")))

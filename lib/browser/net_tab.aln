@@ -1,5 +1,4 @@
 ;;; lib/browser/net_tab.aln -- Pure AlienBrowser TabPolicy per-tab fetch adapter & K13 continuation.
-;;;
 ;;; Pure (--caps none --strict-types), ZERO os.sys, ZERO browser.os_browser, ZERO os.net_core*,
 ;;; ZERO os.net_access. Imports ONLY os.net_abi, os.net_client, browser.limits, browser.sec_url,
 ;;; browser.cors, and result. Implements opaque TabFetchTicket validation, 56-bit nav_token
@@ -7,7 +6,6 @@
 ;;; resource-specific CORS, CORS response-header filtering, K13 redirect continuation under
 ;;; redirect_limit = 0, u64_le(ticket_id) 24+4072 B IPC framing, and self-reconciling TabFetchTable.
 ;;; Specification: docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Sections 1.1, 6.1, 6.2, 6.3, Appendix A.5.
-
 (module browser.net_tab
   (export
     ;; Resource kinds, fetch modes, backends, terminal statuses & cause origins
@@ -65,7 +63,6 @@
     tab-ticket-mark-cancelled tab-ticket-bind-handle tab-ticket-on-no-handle-final tab-ticket-on-close-retired tab-ticket-ack
     tab-ticket-set-staged tab-ticket-set-drain-since tab-poll-stale-outcome
     os-net-tab-fetch-begin os-net-tab-fetch-redirect os-net-tab-reconcile)
-
   (import os.net_abi :as abi)
   (import common_util :as _cu)
   (import os.net_client :as cli)
@@ -74,10 +71,7 @@
   (import browser.cors :as cors)
   (import browser.net_tab_access :as acc)
   (import result :as res)
-
-  ;; ---------------------------------------------------------------------------
   ;; 1. Normative Constants (Sections 6.1, 6.2, Appendix A.5)
-  ;; ---------------------------------------------------------------------------
   ;; Authenticated resource kind constants.
   (def RES-DOC-NAV () -> i64 0)
   (def RES-FETCH-XHR () -> i64 1)
@@ -125,10 +119,7 @@
   (def NET-VAL-FRAME-CAP () -> i64 8)
   (def NET-INBOUND-CUSTODY-CAP () -> i64 24)
   (def NET-DOM-FRAME-QUOTA () -> i64 128)
-
-  ;; ---------------------------------------------------------------------------
   ;; 2. Data Structures (Section 6.1)
-  ;; ---------------------------------------------------------------------------
   ;; Pure authoritative snapshot of one tab slot's TabPolicy + pre-evaluated browser verdict.
   (struct TabPolicyView (tab-slot str) (live bool) (tab-gen i64) (nav-token i64) (origin-str str) (origin u/Origin)
     (cap-mask i64) (net-origins (list str)) (img-origins (list str)) (embed-origins (list str)) (browser-verdict str)
@@ -154,10 +145,7 @@
     (TabRedirectDenied (table TabFetchTable) (code str) (detail str)))
   ;; Result of self-reconciling TabFetchTable against live TabPolicyView snapshots.
   (struct TabReconcileResult (table TabFetchTable) (close-reqs (list cli/NetClientReq)) (cancelled-ids (list i64)))
-
-  ;; ---------------------------------------------------------------------------
   ;; 3. URL & CORS Delegation Helpers for browser.net_svc
-  ;; ---------------------------------------------------------------------------
   ;; Default production URL policy (HTTPS + aml, no HTTP, no loopback).
   (def tab-default-url-policy () -> u/UrlPolicy (u/url-default-policy))
   ;; Development/test URL policy permitting loopback for local mock/host tests.
@@ -176,10 +164,7 @@
   (def tab-cred-omit () -> i64 (cors/CRED-OMIT))
   (def tab-cred-same-origin () -> i64 (cors/CRED-SAME-ORIGIN))
   (def tab-cred-include () -> i64 (cors/CRED-INCLUDE))
-
-  ;; ---------------------------------------------------------------------------
   ;; 4. 56-Bit nav_token Canonical Decimal Validation (Section 6.1)
-  ;; ---------------------------------------------------------------------------
   ;; Tail-recursive decimal parser checking strict ASCII digits and [1, 2^56 - 1] range.
   (def- parse-nav-tok-loop ((s str) (i i64) (n i64) (acc i64)) -> (res/Result i64 str) (if (fx>= i n)
       (if (and (fx>= acc 1) (fx<= acc (NAV-TOKEN-MAX))) (res/Ok acc) (res/Err "ERR_ARG")) (let ((b (byte s i)))
@@ -201,10 +186,7 @@
   ;; browser.net_tab_access/tab-acc-token-ok, returning (-1 . -1) on any malformed/zero/overflow input.
   (def parse-nav-token-limbs ((s str)) -> (pair i64 i64) (match (nav-token-parse-str s) ((res/Err _) (cons -1 -1))
       ((res/Ok val) (nav-token-to-limbs val))))
-
-  ;; ---------------------------------------------------------------------------
   ;; 5. Error Mapping (Appendix A.5)
-  ;; ---------------------------------------------------------------------------
   ;; Map real AlienBrowser error strings onto the 17 registered os.net_abi error codes.
   (def map-browser-err-to-abi ((err str)) -> str (cond ((_cu/starts-with-p err "ERR_STALE") "ERR_STALE")
       ((_cu/starts-with-p err "ERR_STATE") "ERR_STATE") ((_cu/starts-with-p err "ERR_ARG") "ERR_ARG")
@@ -225,10 +207,7 @@
            (_cu/starts-with-p err "ERR_URL_HTTP_DENIED") (_cu/starts-with-p err "ERR_URL_PRIVATE_IP")
            (_cu/starts-with-p err "ERR_URL_LOOPBACK") (_cu/starts-with-p err "ERR_URL_POLICY")
            (_cu/starts-with-p err "ERR_MIXED")) "ERR_RIGHTS") (t "ERR_NET_PROTO")))
-
-  ;; ---------------------------------------------------------------------------
   ;; 6. Universal Restricted-Header Scrub, Wire Synthesis & CORS Header Filter
-  ;; ---------------------------------------------------------------------------
   ;; True when header name is caller-restricted across EVERY resource kind (Origin/Cookie/Authorization/Proxy-*).
   (def tab-header-restricted-p ((name str)) -> bool (let ((lc (bytes-ascii-downcase name))) (or (equal lc "origin")
           (equal lc "cookie") (equal lc "authorization") (_cu/starts-with-p lc "proxy-"))))
@@ -320,7 +299,6 @@
       (let* ((c (bytes-find-byte s i 44)) (e (if (fx< c 0) n c))
              (tok (bytes-ascii-downcase (trim-ows (sub s i e)))))
         (expose-tokens s (fx+ e 1) n (if (fx> (len tok) 0) (put acc tok t) acc)))))
-
   ;; Preserve union semantics for all case variants of the field name.
   (def- exposed-names ((hs (list (pair str str))) (acc (map str bool))) -> (map str bool)
     (if (null hs) acc
@@ -352,10 +330,7 @@
            (cred-incl (fx= (tabfetchticket-credentials-mode tkt) (cors/CRED-INCLUDE)))
            (eff-same (and same-origin (not (tabfetchticket-tainted-null tkt)))))
       (filter-resp-loop resp-hdrs eff-same is-redirect-hop cred-incl exposed has-star nil)))
-
-  ;; ---------------------------------------------------------------------------
   ;; 7. 24+4072 B IPC Record Framing with u64_le(ticket_id) (Section 6.2)
-  ;; ---------------------------------------------------------------------------
   ;; Append unsigned 16-bit little-endian integer into strbuf.
   (def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255))
       (fxand (fxshr v 8) 255)))
@@ -407,10 +382,7 @@
   (def tab-chunk-ipc-frames ((ticket-id i64) (seq-start i64) (kind i64) (tab-gen i64)
                              (data str) (final bool)) -> (res/Result (pair (list str) i64) str)
     (chunk-ipc-loop ticket-id seq-start kind tab-gen data 0 (len data) final nil))
-
-  ;; ---------------------------------------------------------------------------
   ;; 8. TabFetchTable Lifecycle Helpers
-  ;; ---------------------------------------------------------------------------
   ;; Create an empty authoritative TabFetchTable for boot-id.
   (def tab-table-new ((boot-id i64)) -> TabFetchTable (make-tabfetchtable boot-id 1 1 (map) 0 (map) (map)))
   ;; Look up a ticket by ID in table (returns nil when absent).
@@ -568,10 +540,7 @@
                (tabfetchticket-drain-zero-since-ms tkt) t (tabfetchticket-credit-held tkt))))))))
   ;; Canonical stale-ticket poll outcome: NetErrClean + code "ERR_STALE" (Appendix A.5).
   (def tab-poll-stale-outcome () -> abi/NetOutcome (abi/make-netoutcome (abi/NetErrClean) "ERR_STALE" 0 0 0 0 "" 0 0 nil))
-
-  ;; ---------------------------------------------------------------------------
   ;; 9. Resource-Kind Admission (os-net-tab-fetch-begin, Section 6.2 Step 1)
-  ;; ---------------------------------------------------------------------------
   ;; Evaluate CORS request admission for subresource kinds (never called on RES-DOC-NAV).
   (def- check-subresource-cors ((eff-orig u/Origin) (target-orig u/Origin) (method str)
                                 (headers (list (pair str str))) (fetch-mode i64) (creds-mode i64)) -> (res/Result bool str)
@@ -655,10 +624,7 @@
                                 (req (cli/net-req-request-v2 cap-slot cap-slot-epoch did canon-url
                                                              method wire-hdrs body 0 t)))
                            (res/Ok (make-tabbeginresult tbl1 tid req)))))))))))))))))
-
-  ;; ---------------------------------------------------------------------------
   ;; 10. Complete K13 Redirect Continuation (Section 6.2 Step 2)
-  ;; ---------------------------------------------------------------------------
   ;; True when HTTP status code is a followable redirect (301/302/303/307/308), via browser.net_tab_access.
   (def- followable-status-p ((st i64)) -> bool (fx= (acc/browser-tab-status-3xx-class st) (acc/TAB-ACC-STATUS-REDIRECT-3XX)))
   ;; Collect all Location header values from resp-hdrs (case-insensitive).
@@ -774,10 +740,7 @@
                    (TabRedirectDenied tbl "ERR_LIMIT" "redirect hop cap exceeded")) (t (match (u/sec-url-parse loc upol)
                      ((res/Err ue) (TabRedirectDenied tbl (map-url-err-peer-location ue) ue))
                      ((res/Ok next-su) (k13-build-next-hop tbl pv tkt status next-su upol)))))))))))))
-
-  ;; ---------------------------------------------------------------------------
   ;; 11. Self-Reconciling TabFetchTable (os-net-tab-reconcile, Section 6.3)
-  ;; ---------------------------------------------------------------------------
   ;; True iff ticket tkt still matches the live TabPolicyView for its slot via tab-acc-token-ok.
   (def- ticket-matches-live-p ((tkt TabFetchTicket) (views (map str TabPolicyView))) -> bool
     (let ((pv (get-or views (tabfetchticket-tab-slot tkt) nil))) (if (or (null pv) (not (tabpolicyview-live pv))) nil

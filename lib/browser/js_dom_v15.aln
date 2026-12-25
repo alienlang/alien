@@ -4,7 +4,6 @@
 ;;; el.dataset canonicalization, combinator querySelectorAll with unified 4,096 probe cap, and bounded
 ;;; String/Array builtins.
 ;;; 100% pure (--caps none --strict-types), zero !dyn, 100% tail-recursive, Wasm32-clean.
-
 (module browser.js_dom_v15
   (export
     V15-MAX-TURN-ID V15-MAX-TAB-FETCHES V15-MAX-TURN-FETCHES V15-MAX-INFLIGHT V15-MAX-REQ-BODY V15-MAX-RESP-BODY V15-MAX-REQ-HEADERS V15-MAX-HDR-BYTES V15-MAX-TAB-FUEL V15-MAX-USP-PARAMS V15-MAX-USP-BYTES V15-MAX-STR-OUT V15-MAX-QSA-SEGS V15-MAX-QSA-PROBES V15-MAX-QSA-RESULTS V15-MAX-BUBBLE-DEPTH NavQuotaReg make-navquotareg navquotareg-seq navquotareg-token navquotareg-fetches navquotareg-fuel v15-nav-empty v15-nav-init-check v15-nav-charge-fuel v15-nav-admit-fetch v15-headroom-rem-ids v15-headroom-enter-ok? v15-headroom-admit-fetch-ok? FetchPolicyV15 make-fetchpolicyv15 FetchReqV15 fetchreqv15-url v15-fetch-hdr-allowed? v15-fetch-req-sig v15-preflight-post-grant-ok? v15-fetch-validate v15-fetch-response-ok? LedgerEntryV15 make-ledgerentryv15 ledgerentryv15-req-sig v15-ledger-match? ParsedUrl make-parsedurl parsedurl-hostname parsedurl-port parsedurl-pathname parsedurl-search parsedurl-origin parsedurl-href v15-url-parse v15-url-rebuild-with-search v15-usp-parse v15-usp-serialize v15-usp-get v15-usp-has v15-usp-set v15-dataset-to-attr v15-build-bubble-path v15-qsa-match-node-chain? v15-str-repeat v15-str-pad)
@@ -47,9 +46,7 @@
   (def- trim-lo ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-3 (lim/lim-b-at s i))) (trim-lo s (fx+ i 1) n) i))
   (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64 (if (and (fx> hi lo) (_cu/ws?-3 (lim/lim-b-at s (fx- hi 1)))) (trim-hi s lo (fx- hi 1)) hi))
   (def- trim-s ((s str)) -> str (let* ((n (len s)) (lo (trim-lo s 0 n)) (hi (trim-hi s lo n))) (sub s lo hi)))
-  ;; ---------------------------------------------------------------------------
   ;; O(1) Navigation Quota & Nonrefundable Fuel Register (Zero Tombstones!)
-  ;; ---------------------------------------------------------------------------
   (struct NavQuotaReg (seq i64) (token str) (fetches i64) (fuel i64))
   (def v15-nav-empty () -> NavQuotaReg (make-navquotareg 0 "" 0 0))
   ;; Lifecycle check on init: rejects retired nav_seq < active; preserves fetches & fuel on same nav_seq+token;
@@ -78,9 +75,7 @@
       (if (fx> nf (V15-MAX-TAB-FETCHES))
         (res/Err "TypeError: navigation cumulative fetch cap (32) exceeded")
         (res/Ok (make-navquotareg (navquotareg-seq reg) (navquotareg-token reg) nf (navquotareg-fuel reg))))))
-  ;; ---------------------------------------------------------------------------
   ;; Inductive Settlement Headroom Invariant: in_flight <= rem_ids
-  ;; ---------------------------------------------------------------------------
   (def v15-headroom-rem-ids ((next-turn-id i64)) -> i64
     (if (or (fx< next-turn-id 1) (fx> next-turn-id (V15-MAX-TURN-ID)))
       0
@@ -93,9 +88,7 @@
   (def v15-headroom-admit-fetch-ok? ((next-turn-id i64) (in-flight i64)) -> bool
     (let ((rem (v15-headroom-rem-ids next-turn-id)))
       (and (fx>= in-flight 0) (fx< in-flight (V15-MAX-INFLIGHT)) (fx<= (fx+ in-flight 1) rem))))
-  ;; ---------------------------------------------------------------------------
   ;; Two-Phase Mediated fetch() Validation, Header Allowlist & 5-Tuple Ledger
-  ;; ---------------------------------------------------------------------------
   ;; transport: 0 = Native ACR, 1 = Browser Web Shell, 2 = Deterministic Ledger.
   (struct FetchPolicyV15
     (transport i64)
@@ -338,9 +331,7 @@
     (if (fx> (len resp-body) (V15-MAX-RESP-BODY))
       (res/Err "TypeError: fetch response body exceeds 262144 bytes")
       (res/Ok resp-body)))
-  ;; ---------------------------------------------------------------------------
   ;; WHATWG URL Syntax Parser & Live-Syncing URLSearchParams (Decoupled from SSRF!)
-  ;; ---------------------------------------------------------------------------
   (struct ParsedUrl
     (protocol str) (hostname str) (port str) (pathname str) (search str) (hash str) (origin str) (href str))
   (def- last-at-pos ((s str) (i i64)) -> i64
@@ -627,9 +618,7 @@
           (usp-set-go (cdr ps) k v done (cons p acc))))))
   (def v15-usp-set ((ps (list (pair str str))) (k str) (v str)) -> (list (pair str str))
     (if (fx> (fx+ (len k) (len v)) 512) ps (usp-set-go ps k v nil nil)))
-  ;; ---------------------------------------------------------------------------
   ;; el.dataset camelCase -> data-<kebab> (Post-Canonicalization Forbidden-Key Guard!)
-  ;; ---------------------------------------------------------------------------
   (def- camel-to-kebab-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair bool str)
     (if (fx>= i n) (cons t (strbuf-to-str sb))
       (let ((b (lim/lim-b-at s i)))
@@ -650,15 +639,11 @@
                (if (or (fx> (len kebab) 64) (bi/js-prop-forbidden? kebab))
                  nil
                  (cat "data-" kebab)))))))))
-  ;; ---------------------------------------------------------------------------
   ;; Precomputed Event Bubbling Path (Visited-Set Guarded, Depth <= 32, Verified Guard!)
-  ;; ---------------------------------------------------------------------------
   ;; Precompute propagation path [target, parent, ..., root] ONCE before invoking listeners!
   (def v15-build-bubble-path ((parents (map str str)) (target-id str)) -> (list str)
     (d14/v15-build-bubble-path parents target-id))
-  ;; ---------------------------------------------------------------------------
   ;; Combinator querySelectorAll (`A B`, `A > B`, live sibling index charged to 4,096 probes)
-  ;; ---------------------------------------------------------------------------
   ;; Compute 1-based live sibling (idx . cnt) for child `cid` in authoritative `kids` list, returning (idx . (cnt . probes)).
   (def- live-sib-go ((kids (list str)) (cid str) (pos i64) (found i64) (probes i64) (cap i64)) -> (vec i64)
     (if (or (null kids) (fx>= probes cap))
@@ -749,9 +734,7 @@
             ((null (cdr segs)) mr)
             (t
              (match-chain-go (car head) (cdr segs) nid tags clss attrs parents children (cdr mr) (V15-MAX-QSA-PROBES))))))))
-  ;; ---------------------------------------------------------------------------
   ;; Bounded String Builtins (repeat <= 64 KiB, padStart / padEnd <= 64 KiB)
-  ;; ---------------------------------------------------------------------------
   (def- repeat-go ((s str) (rem i64) (sb !strbuf)) -> str
     (if (fx<= rem 0) (strbuf-to-str sb) (repeat-go s (fx- rem 1) (strbuf-push-str! sb s))))
   (def v15-str-repeat ((s str) (cnt i64)) -> (res/Result str str)
