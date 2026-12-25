@@ -130,7 +130,7 @@
         (let* ((run-cmd (if (equal preload "")
                           (list bin)
                           (list "sh" "-c" (cat "LD_PRELOAD=" preload " " bin))))
-               (rr (sh/exec-cmd run-cmd "")))
+               (rr (sh/exec-cmd (append (list "env" "-u" "ADSP_SHIM_UNTIMED") run-cmd) "")))
           (if (fx= (at rr 0) 0)
             (progn
               (if (equal tag "rt_interpose") (print (s/trim (at rr 1))) nil)
@@ -233,10 +233,13 @@
            (progn (print "[OK] native_oboe_test (C++17)") 0)
            (progn (print-err (cat "[FAIL] oboe_test run:\n" (at rr 1) (at rr 2))) 1)))))))
 
-;; Run `bin` under `valgrind --error-exitcode=42 --leak-check=full` when valgrind is available.
+;; Run `bin` under `valgrind --error-exitcode=42 --leak-check=full` when valgrind is available. Emulated time is not
+;; native latency, so `ADSP_SHIM_UNTIMED=1` skips the 1 us bound here only; every other run unsets it.
 (def- run-valgrind ((bin str)) -> i64 (!io !exec)
   (if-some (vg (find-tool "valgrind"))
-    (let ((r (sh/exec-cmd (list vg "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" bin) "")))
+    (let ((r (sh/exec-cmd (list "env" "ADSP_SHIM_UNTIMED=1" vg "--fair-sched=yes" "--error-exitcode=42"
+                                "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" bin)
+                          "")))
       (if (fx= (at r 0) 0)
         (progn (print "[OK] native_shim_test (valgrind memcheck + leak-free)") 0)
         (progn (print-err (cat "[FAIL] valgrind:\n" (at r 1) (at r 2))) 1)))

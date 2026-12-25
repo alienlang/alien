@@ -119,7 +119,8 @@
                       (fx+ (check-c11-neg clang inc-dir tmp "neg_sys_mac" "arm64-apple-macos14.0" (om/PLAT-MACOS) nil n-sys p "system-register")
                            (fx+ (check-c11-neg clang inc-dir tmp "neg_x18_elf" "aarch64-linux-android29" 0 nil n-x18 p "x18")
                                 (fx+ (check-c11-neg clang inc-dir tmp "neg_rmw_elf" "aarch64-linux-android29" 0 (list "-mno-outline-atomics") n-rmw p "exclusive")
-                                     (fx+ (check-c11-neg clang inc-dir tmp "neg_rmw_out_elf" "aarch64-linux-android29" 0 nil n-rmw p "undefined symbol")
+                                     (fx+ (check-c11-neg clang inc-dir tmp "neg_rmw_out_elf" "aarch64-linux-android29" 0
+                                                          (list "-moutline-atomics") n-rmw p "undefined symbol")
                                           (fx+ (check-c11-neg clang inc-dir tmp "neg_rmw_mac" "arm64-apple-macos14.0" (om/PLAT-MACOS) nil n-rmw p "LSE atomic")
                                                (fx+ (check-c11-neg clang inc-dir tmp "neg_sec_elf" "aarch64-linux-android29" 0 nil n-sec-elf p ".text.evil")
                                                     (fx+ (check-c11-neg clang inc-dir tmp "neg_sec_mac" "arm64-apple-macos14.0" (om/PLAT-MACOS) nil n-sec-mac p "__TEXT,__evil")

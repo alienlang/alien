@@ -337,9 +337,12 @@
                   (progn (print "[SKIP] fuzz_ir_test (a64): clang or qemu-aarch64 not found") 0)
                   (let* ((da (sh/path-join tdir "da.c")) (oa (sh/path-join tdir "da.o")) (ba (sh/path-join tdir "ba.elf"))
                          (_ (write-file da (fuzz-c-drv t n)))
+                         ;; `-fPIE` models distributions whose clang defaults to PIE; `-fno-pic` must win, or taking the
+                         ;; address of an extern kernel emits GOT relocation 311, which the static linker rejects.
                          (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
-                                                "-fno-builtin" "-fno-stack-protector" "-fno-unwind-tables"
-                                                "-fno-asynchronous-unwind-tables" "-ffixed-x18" "-c" da "-o" oa) "")))
+                                                "-fPIE" "-fno-pic" "-fno-builtin" "-fno-stack-protector"
+                                                "-fno-unwind-tables" "-fno-asynchronous-unwind-tables" "-ffixed-x18"
+                                                "-c" da "-o" oa) "")))
                     (if (not (fx= (at ca 0) 0))
                       (progn (print-err (cat "[FAIL] fuzz a64 drv compile:\n" (at ca 2))) 1)
                       (match (oe/link-elf64-exec (cons (read-file oa) a64-objs) "_start")
