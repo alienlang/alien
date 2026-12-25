@@ -1,7 +1,8 @@
 ;; regress: modes=o2,noa64
-;;; Regression suite for the pure Alien tools of bench/u64: run.aln (benchmark) and check_hygiene.aln (OSS gate).
+;;; Regression suite for the pure Alien tools of bench/u64: run.aln (benchmark), check_hygiene.aln (OSS gate),
+;;; and oracle_check.aln (exact-integer oracle).
 ;;; Covers strict compilation, pinned statistics, a 1-trial run against GCC and Clang whose report the independent
-;;; Python oracle accepts, a stop on a wrong checksum, and the gate's clean, denylist, planted-hit, base_ref and
+;;; Pure-Alien oracle accepts, a stop on a wrong checksum, and the gate's clean, denylist, planted-hit, base_ref and
 ;;; failure verdicts.
 ;;; The gate runs in a scratch clone, which isolates its commit metadata, git diff range and untracked files from the
 ;;; repository under test. Its sync-doc-links and check-test-hygiene steps still check the cloned tree, so a broken
@@ -325,6 +326,7 @@
          (_c (ub-ok "git clone" (list "git" "-c" "core.autocrlf=false" "clone" "-q" "--shared" root repo)))
          (_l (ub-ok "link build" (list "ln" "-s" (cat root "/build") (cat repo "/build"))))
          (_s (ub-ok "copy tools" (list "cp" "-p" (cat root "/bench/u64/run.aln") (cat root "/bench/u64/check_hygiene.aln")
+                                       (cat root "/bench/u64/oracle_check_core.aln") (cat root "/bench/u64/oracle_check.aln")
                                        (cat repo "/bench/u64/")))))
     (ub-check-verdicts root repo work)
     (ub-check-base-ref root repo work)
@@ -334,12 +336,15 @@
       (lambda () -> bool
         (let ((out (cat work "/results.json")))
           (ub-check-smoke root cpu out)
-          (ub-with-tools "oracle" (list "python3")
-            (lambda () -> bool
-              (ub-ok "oracle on tracked report" (list "/usr/bin/env" "python3" (cat root "/bench/u64/oracle_check.py")))
-              (ub-ok "install new report" (list "cp" out (cat repo "/bench/u64/results.json")))
-              (ub-ok "oracle on new report" (list "/usr/bin/env" "python3" (cat repo "/bench/u64/oracle_check.py")))
-              t))
+          (ub-ok "oracle on tracked report"
+                 (list "/usr/bin/timeout" "-k" "5" "120" (cat root "/build/alien-run")
+                       "--lib-dir" (cat root "/lib") "--lib-dir" (cat root "/bench/u64")
+                       (cat root "/bench/u64/oracle_check.aln") "--root" root))
+          (ub-ok "install new report" (list "cp" out (cat repo "/bench/u64/results.json")))
+          (ub-ok "oracle on new report"
+                 (list "/usr/bin/timeout" "-k" "5" "120" (cat root "/build/alien-run")
+                       "--lib-dir" (cat root "/lib") "--lib-dir" (cat repo "/bench/u64")
+                       (cat repo "/bench/u64/oracle_check.aln") "--root" repo))
           (ub-check-mismatch root cpu repo work))))))
 
 ;; Run every check from the repository root in a private directory, then print the expected line. This entry serves

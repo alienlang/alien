@@ -1,0 +1,412 @@
+;;; tests/u64/oracle_check_core_checks.aln -- Pure (--caps none, --strict-types) verification suite for
+;;; bench/u64/oracle_check_core.aln.
+;;; Exercises exact arbitrary-precision u64 reference math, 1-bit vs 32-bit bitwise parity, live u64 builtin
+;;; agreement, S-expression corpus checks, statistics rounding, strict results.json validation, strict CLI
+;;; argument parsing, and RLIMIT_FSIZE / fdinfo write-admission logic.
+
+(module oracle_check_core_checks
+  (import oracle_check_core :as core)
+  (import result :as res)
+  (export run-pure-checks sample-valid-results)
+
+  (type StrList (list str))
+
+  ;; Fail with a labelled diagnostic unless ok holds.
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "oracle_check_core: " label))))
+
+  ;; Require two strings to be equal, reporting both on mismatch.
+  (def- same-str ((got str) (want str) (label str)) -> bool
+    (require (equal got want) (cat label ": got=" got " want=" want)))
+
+  ;; Require an Err result whose message contains needle.
+  (def- (expect-err a) ((r (res/Result a str)) (needle str) (label str)) -> bool
+    (match r
+      ((res/Ok _v) (error (cat "oracle_check_core: expected Err for " label)))
+      ((res/Err msg)
+       (require (fx>= (string-find msg needle 0) 0)
+                (cat label ": unexpected error '" msg "' (wanted '" needle "')")))))
+
+  ;; Require an Ok result.
+  (def- (expect-ok a) ((r (res/Result a str)) (label str)) -> bool
+    (match r
+      ((res/Ok _v) t)
+      ((res/Err msg) (error (cat "oracle_check_core: expected Ok for " label ": " msg)))))
+
+  ;; ---- 1. Exact arbitrary-precision u64 math checks ----
+
+  ;; Boundary values covering negative, fixnum, 2^60, 2^63, 2^64, and multi-limb magnitudes.
+  (def- test-vals () -> (list int)
+    (list 0 1 -1 7 17 -17 4294967295 4294967296
+          1152921504606846975 1152921504606846976
+          9223372036854775807 9223372036854775808
+          16045690984833335023 11400714819323198485
+          18446744073709551614 18446744073709551615 18446744073709551616
+          18446744073709551617 -18446744073709551616 -18446744073709551621
+          36893488147419103239))
+
+  ;; Check unary identities and live builtin agreement for every x in xs.
+  (def- check-unary-list ((xs (list int))) -> bool
+    (if (null xs)
+      t
+      (let ((x (car xs)))
+        (require (= (core/ref-u64 x) (u64 x)) "ref-u64 vs builtin")
+        (require (= (core/ref-u64-to-i64 x) (u64->i64 x)) "ref-u64-to-i64 vs builtin")
+        (require (= (core/ref-u64-not x) (u64-not x)) "ref-u64-not vs builtin")
+        (require (= (core/ref-u64-not (core/ref-u64-not x)) (core/ref-u64 x)) "not involution")
+        (require (= (core/ref-u64-bswap x) (u64-bswap x)) "ref-u64-bswap vs builtin")
+        (require (= (core/ref-u64-bswap (core/ref-u64-bswap x)) (core/ref-u64 x)) "bswap involution")
+        (require (fx= (core/ref-i64-popcnt x) (i64-popcnt (u64 x))) "popcnt vs builtin")
+        (require (fx= (core/ref-i64-ctz x) (i64-ctz (u64 x))) "ctz vs builtin")
+        (require (fx= (core/ref-i64-clz x) (i64-clz (u64 x))) "clz vs builtin")
+        (check-unary-list (cdr xs)))))
+
+  ;; Check binary identities, 1-bit bitwise parity, and builtin agreement for fixed a over all b in bs.
+  (def- check-binary-for ((a int) (bs (list int))) -> bool
+    (if (null bs)
+      t
+      (let* ((b (car bs))
+             (ua (core/ref-u64 a))
+             (ub (core/ref-u64 b))
+             (md (core/mod64)))
+        (require (= (core/ref-u64-add a b) (u64+ a b)) "add vs builtin")
+        (require (= (core/ref-u64-sub a b) (u64- a b)) "sub vs builtin")
+        (require (= (core/ref-u64-mul a b) (u64* a b)) "mul vs builtin")
+        (require (= (core/ref-u64-mulhi a b) (u64-mulhi a b)) "mulhi vs builtin")
+        (require (= (+ (* (core/ref-u64-mulhi a b) md) (core/ref-u64-mul a b)) (* ua ub)) "128-bit mul identity")
+        (require (fx= (core/ref-u64-add-carry a b) (u64-add-carry a b)) "add-carry vs builtin")
+        (require (= (+ (* (core/ref-u64-add-carry a b) md) (core/ref-u64-add a b)) (+ ua ub)) "add-carry identity")
+        (require (fx= (core/ref-u64-sub-borrow a b) (u64-sub-borrow a b)) "sub-borrow vs builtin")
+        (require (= (- (core/ref-u64-sub a b) (* (core/ref-u64-sub-borrow a b) md)) (- ua ub)) "sub-borrow identity")
+        (require (= (core/ref-u64-and a b) (core/ref-u64-and-bits a b)) "and 32-bit vs 1-bit")
+        (require (= (core/ref-u64-or a b) (core/ref-u64-or-bits a b)) "or 32-bit vs 1-bit")
+        (require (= (core/ref-u64-xor a b) (core/ref-u64-xor-bits a b)) "xor 32-bit vs 1-bit")
+        (require (= (core/ref-u64-and a b) (u64-and a b)) "and vs builtin")
+        (require (= (core/ref-u64-or a b) (u64-or a b)) "or vs builtin")
+        (require (= (core/ref-u64-xor a b) (u64-xor a b)) "xor vs builtin")
+        (require (eq (core/ref-u64-eq a b) (u64= a b)) "eq vs builtin")
+        (require (eq (core/ref-u64-lt a b) (u64< a b)) "lt vs builtin")
+        (require (eq (core/ref-u64-le a b) (u64<= a b)) "le vs builtin")
+        (require (eq (core/ref-u64-gt a b) (u64> a b)) "gt vs builtin")
+        (require (eq (core/ref-u64-ge a b) (u64>= a b)) "ge vs builtin")
+        (if (= ub 0)
+          (progn
+            (expect-err (core/ref-u64-div a b) "Division by zero" "div by wrapped 0")
+            (expect-err (core/ref-u64-rem a b) "Division by zero" "rem by wrapped 0"))
+          (progn
+            (match (core/ref-u64-div a b)
+              ((res/Ok q) (require (= q (u64-div a b)) "div vs builtin"))
+              ((res/Err e) (error e)))
+            (match (core/ref-u64-rem a b)
+              ((res/Ok rm) (require (= rm (u64-rem a b)) "rem vs builtin"))
+              ((res/Err e) (error e)))))
+        (check-binary-for a (cdr bs)))))
+
+  ;; Check binary pairs across a list of values.
+  (def- check-binary-pairs ((as (list int)) (bs (list int))) -> bool
+    (if (null as) t (and (check-binary-for (car as) bs) (check-binary-pairs (cdr as) bs))))
+
+  ;; Check shift and rotate counts (including 0, 63, 64, 65, -1, -64, 2^64+1) for fixed a.
+  (def- check-shifts-for ((a int) (ks (list int))) -> bool
+    (if (null ks)
+      t
+      (let ((k (car ks)))
+        (require (= (core/ref-u64-shl a k) (u64-shl a k)) "shl vs builtin")
+        (require (= (core/ref-u64-shr a k) (u64-shr a k)) "shr vs builtin")
+        (require (= (core/ref-u64-sar a k) (u64-sar a k)) "sar vs builtin")
+        (require (= (core/ref-u64-rotl a k) (u64-rotl a k)) "rotl vs builtin")
+        (require (= (core/ref-u64-rotr a k) (u64-rotr a k)) "rotr vs builtin")
+        (require (= (core/ref-u64-rotr (core/ref-u64-rotl a k) k) (core/ref-u64 a)) "rot roundtrip")
+        (check-shifts-for a (cdr ks)))))
+
+  ;; Check shift and rotate counts over selected values.
+  (def- check-shifts ((as (list int)) (ks (list int))) -> bool
+    (if (null as) t (and (check-shifts-for (car as) ks) (check-shifts (cdr as) ks))))
+
+  ;; Run all exact u64 reference math checks.
+  (def- math-checks () -> bool
+    (let ((vs (test-vals))
+          (ks (list 0 1 4 31 33 63 64 65 -1 -64 18446744073709551617)))
+      (check-unary-list vs)
+      (check-binary-pairs (list 0 1 -1 9223372036854775808 16045690984833335023 11400714819323198485
+                                18446744073709551615 18446744073709551616 -18446744073709551616)
+                          (list 0 1 10 17 -1 9223372036854775808 11400714819323198485
+                                18446744073709551615 18446744073709551616 -18446744073709551616))
+      (check-shifts (list 0 1 -1 9223372036854775807 9223372036854775808 16045690984833335023 18446744073709551615) ks)
+      (require (fx= (core/ref-i64-ctz 0) 64) "ctz(0)=64")
+      (require (fx= (core/ref-i64-clz 0) 64) "clz(0)=64")
+      (require (fx= (core/ref-i64-popcnt 0) 0) "popcnt(0)=0")
+      (require (fx= (core/ref-i64-popcnt (core/mask64)) 64) "popcnt(mask64)=64")
+      (require (= (core/ref-u64-bswap 81985529216486895) 17279655951921914625) "bswap known constant")
+      t))
+
+  ;; ---- 2. Corpus expectation & mismatch checks ----
+
+  ;; Verify exact corpus pass and planted wrong-answer rejection.
+  (def- corpus-checks () -> bool
+    (let ((reg (core/expected-regress-sexp))
+          (wasm (core/expected-wasm-values-sexp)))
+      (expect-ok (core/check-regress-expected "regress" (cat "  " reg "\n")) "regress exact")
+      (expect-err (core/check-regress-expected "regress" (cat reg " x")) "mismatch" "regress trailing token")
+      (expect-err (core/check-regress-expected "regress" "(t nil ())") "mismatch" "regress wrong value")
+      (expect-ok (core/check-wasm-values-output (cat wasm "\n")) "wasm exact")
+      (expect-err (core/check-wasm-values-output (cat wasm "x")) "oracle mismatch" "wasm trailing junk")
+      (expect-err (core/check-wasm-values-output "") "oracle mismatch" "wasm empty")))
+
+  ;; ---- 3. Statistics & strict results.json checks ----
+
+  ;; Minimal valid results.json fixture for both pure and integration tests.
+  (def sample-valid-results () -> str
+    (cat "{\"env\":{\"kernel\":\"6.16.1\"},"
+         "\"benchmarks\":{"
+         "\"sm64\":{\"checksum\":\"10968872745848912399\","
+         "\"alien_after\":{\"samples_ms\":[3.001,1.002,2.675,1.25],\"median_ms\":1.962,\"iqr_ms\":1.856,\"min_ms\":1.002,\"max_ms\":3.001},"
+         "\"gcc\":{\"samples_ms\":[4.0,4.0,4.0],\"median_ms\":4.0,\"iqr_ms\":0.0,\"min_ms\":4.0,\"max_ms\":4.0},"
+         "\"clang\":{\"samples_ms\":[2.0],\"median_ms\":2.0,\"iqr_ms\":0.0,\"min_ms\":2.0,\"max_ms\":2.0},"
+         "\"alien_before\":{\"samples_ms\":[20.0,19.0,21.0],\"median_ms\":20.0,\"iqr_ms\":2.0,\"min_ms\":19.0,\"max_ms\":21.0},"
+         "\"speedup_vs_before\":10.19,\"ratio_vs_gcc\":0.49,\"ratio_vs_clang\":0.981}}}"))
+
+  ;; Replace first occurrence of old in s.
+  (def- replace-one ((s str) (old str) (new str)) -> str
+    (let ((p (string-find s old 0)))
+      (if (fx< p 0) (error (cat "missing substring in fixture: " old))
+        (cat (sub s 0 p) new (sub s (fx+ p (len old)) (len s))))))
+
+  ;; Verify statistics rounding and strict results.json acceptance/rejection cases.
+  (def- results-checks () -> bool
+    (let ((ok (sample-valid-results)))
+      ;; Exact Python round-half-to-even pinning (including [2^-23, 2^-11) sub-0.0005 values and -0.0 sign bit)
+      (require (f64= (core/round-to 0.0625 1000) 0.062) "round 0.0625 -> 0.062")
+      (require (f64= (core/round-to 0.1875 1000) 0.188) "round 0.1875 -> 0.188")
+      (require (f64= (core/round-to 3.0005 1000) 3.001) "round 3.0005 -> 3.001")
+      (require (f64= (core/round-to 2.6755 1000) 2.675) "round 2.6755 -> 2.675")
+      (require (f64= (core/round-to 0.000375 1000) 0.0) "round 0.000375 -> 0.0")
+      (require (f64= (core/round-to 0.00025 1000) 0.0) "round 0.00025 -> 0.0")
+      (require (f64= (core/round-to 0.0003 1000) 0.0) "round 0.0003 -> 0.0")
+      (require (f64= (core/round-to 0.00048 1000) 0.0) "round 0.00048 -> 0.0")
+      (require (f64= (core/round-to 0.0000002 1000) 0.0) "round 0.0000002 -> 0.0")
+      (require (f64= (core/round-to 0.0005 1000) 0.001) "round 0.0005 -> 0.001")
+      (require (f64= (core/round-to 0.000501 1000) 0.001) "round 0.000501 -> 0.001")
+      (require (= (f64->bits (core/round-to 0.0 1000)) (f64->bits 0.0)) "round +0.0 preserves sign bit")
+      (require (= (f64->bits (core/round-to -0.0 1000)) (f64->bits -0.0)) "round -0.0 preserves sign bit")
+      ;; 6-sample [1.301 x5, 1.302] IQR = round(0.00025, 3) = 0.0 regression case
+      (let ((six-ok (cat "{\"benchmarks\":{\"iqr6\":{\"checksum\":\"42\","
+                         "\"alien_after\":{\"samples_ms\":[1.301,1.301,1.301,1.301,1.301,1.302],"
+                         "\"median_ms\":1.301,\"iqr_ms\":0.0,\"min_ms\":1.301,\"max_ms\":1.302}}}}")))
+        (expect-ok (core/check-results-json six-ok) "6-sample 0.00025 IQR == 0.0 passes")
+        (expect-err (core/check-results-json (replace-one six-ok "\"iqr_ms\":0.0" "\"iqr_ms\":0.001"))
+                    "summary drift" "6-sample drifted IQR 0.001 rejected"))
+      ;; alien_builtin arm verification and tampered median mutant killer
+      (let ((bi-ok (cat "{\"benchmarks\":{\"sm64\":{\"checksum\":\"42\","
+                        "\"alien_builtin\":{\"samples_ms\":[5.0,6.0,7.0],"
+                        "\"median_ms\":6.0,\"iqr_ms\":2.0,\"min_ms\":5.0,\"max_ms\":7.0}}}}")))
+        (expect-ok (core/check-results-json bi-ok) "valid alien_builtin passes")
+        (expect-err (core/check-results-json (replace-one bi-ok "\"median_ms\":6.0" "\"median_ms\":6.1"))
+                    "sm64.alien_builtin summary drift" "tampered alien_builtin median rejected"))
+      ;; Missing ratio arm mutant killers
+      (expect-err (core/check-results-json
+                    (cat "{\"benchmarks\":{\"sm64\":{\"checksum\":\"42\","
+                         "\"alien_after\":{\"samples_ms\":[2.0],\"median_ms\":2.0,\"iqr_ms\":0.0,\"min_ms\":2.0,\"max_ms\":2.0},"
+                         "\"ratio_vs_gcc\":0.5}}}"))
+                  "missing required arm medians" "ratio_vs_gcc with missing gcc arm")
+      (expect-err (core/check-results-json
+                    (cat "{\"benchmarks\":{\"sm64\":{\"checksum\":\"42\","
+                         "\"alien_after\":{\"samples_ms\":[2.0],\"median_ms\":2.0,\"iqr_ms\":0.0,\"min_ms\":2.0,\"max_ms\":2.0},"
+                         "\"speedup_vs_before\":2.0}}}"))
+                  "missing required arm medians" "speedup_vs_before with missing alien_before arm")
+      ;; Valid report passes
+      (expect-ok (core/check-results-json ok) "valid results.json")
+      ;; Malformed / duplicate / non-finite JSON rejected
+      (expect-err (core/check-results-json "{bad") "invalid JSON" "malformed JSON")
+      (expect-err (core/check-results-json (cat ok " trailing")) "invalid JSON" "trailing JSON")
+      (expect-err (core/check-results-json "{\"benchmarks\":{\"a\":{\"checksum\":\"1\",\"checksum\":\"2\"}}}") "invalid JSON" "duplicate key")
+      (expect-err (core/check-results-json (replace-one ok "2.0" (cat "1" "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")))
+                  "outside binary64" "huge integer overflow")
+      ;; Structural errors
+      (expect-err (core/check-results-json "[]") "root must be a JSON object" "array root")
+      (expect-err (core/check-results-json "{}") "missing 'benchmarks'" "missing benchmarks")
+      (expect-err (core/check-results-json "{\"benchmarks\":[]}") "must be a JSON object" "benchmarks array")
+      (expect-err (core/check-results-json "{\"benchmarks\":{}}") "is empty" "empty benchmarks")
+      (expect-err (core/check-results-json "{\"benchmarks\":{\"x\":{\"checksum\":\"1\"}}}") "no recognized benchmark arms" "no arms")
+      ;; Checksum errors
+      (expect-err (core/check-results-json (replace-one ok "\"10968872745848912399\"" "\"\"")) "invalid checksum" "empty checksum")
+      (expect-err (core/check-results-json (replace-one ok "\"10968872745848912399\"" "\"123abc\"")) "invalid checksum" "non-digit checksum")
+      (expect-err (core/check-results-json (replace-one ok "\"10968872745848912399\"" "12345")) "invalid checksum" "non-string checksum")
+      ;; Summary drift errors
+      (expect-err (core/check-results-json (replace-one ok "\"median_ms\":1.962" "\"median_ms\":1.963")) "summary drift" "median drift")
+      (expect-err (core/check-results-json (replace-one ok "\"iqr_ms\":1.856" "\"iqr_ms\":1.855")) "summary drift" "iqr drift")
+      (expect-err (core/check-results-json (replace-one ok "\"min_ms\":1.002" "\"min_ms\":1.001")) "summary drift" "min drift")
+      (expect-err (core/check-results-json (replace-one ok "\"max_ms\":3.001" "\"max_ms\":3.002")) "summary drift" "max drift")
+      ;; Bad samples
+      (expect-err (core/check-results-json (replace-one ok "[2.0]" "[]")) "invalid or empty samples_ms" "empty samples")
+      (expect-err (core/check-results-json (replace-one ok "[2.0]" "[-2.0]")) "invalid or empty samples_ms" "negative sample")
+      (expect-err (core/check-results-json (replace-one ok "[2.0]" "[true]")) "invalid or empty samples_ms" "bool sample")
+      ;; Ratio & speedup drift
+      (expect-err (core/check-results-json (replace-one ok "\"speedup_vs_before\":10.19" "\"speedup_vs_before\":10.2")) "speedup_vs_before drift" "speedup drift")
+      (expect-err (core/check-results-json (replace-one ok "\"ratio_vs_gcc\":0.49" "\"ratio_vs_gcc\":0.5")) "ratio_vs_gcc drift" "ratio_vs_gcc drift")
+      (expect-err (core/check-results-json (replace-one ok "\"ratio_vs_clang\":0.981" "\"ratio_vs_clang\":0.982")) "ratio_vs_clang drift" "ratio_vs_clang drift")
+      (expect-err (core/check-results-json (replace-one ok "\"clang\":{\"samples_ms\":[2.0],\"median_ms\":2.0,\"iqr_ms\":0.0,\"min_ms\":2.0,\"max_ms\":2.0}" "\"clang\":{\"samples_ms\":[0.0],\"median_ms\":0.0,\"iqr_ms\":0.0,\"min_ms\":0.0,\"max_ms\":0.0}"))
+                  "zero denominator" "zero ratio denominator")))
+
+  ;; ---- 4. Strict CLI parsing checks ----
+
+  ;; Render parse-args outcome as a canonical tag string.
+  (def- cli-tag ((args StrList)) -> str
+    (match (core/parse-args args)
+      ((core/Help) "help")
+      ((core/Bad msg) (cat "bad:" msg))
+      ((core/Run a)
+       (string-join (list "run" (core/args-root a) (core/args-expected a) (core/args-wasm-values a)
+                          (core/args-results a) (core/args-alien-eval a) (str (core/args-timeout a))) "|"))))
+
+  ;; Check CLI cases list.
+  (def- check-cli-cases ((cases (list (pair StrList str)))) -> bool
+    (if (null cases)
+      t
+      (let ((c (car cases)))
+        (same-str (cli-tag (car c)) (cdr c) (cat "cli " (string-join (car c) " ")))
+        (check-cli-cases (cdr cases)))))
+
+  ;; Verify valid, help, and error CLI flag handling.
+  (def- cli-checks () -> bool
+    (check-cli-cases
+      (list
+        (cons nil "run||||||120")
+        (cons (list "--help") "help")
+        (cons (list "-h") "help")
+        (cons (list "--root" "/r" "--expected=/e" "--wasm-values" "/w" "--results=/j" "--alien-eval=/b" "--timeout" "45")
+              "run|/r|/e|/w|/j|/b|45")
+        (cons (list "--root=-dash" "--timeout=3600") "run|-dash|||||3600")
+        (cons (list "--root" "/r" "--help") "help")
+        (cons (list "--bogus") "bad:unexpected argument: --bogus")
+        (cons (list "pos") "bad:unexpected argument: pos")
+        (cons (list "--" "--help") "bad:unexpected argument: --")
+        (cons (list "--help" "--bogus") "bad:unexpected argument: --bogus")
+        (cons (list "-h" "--help") "bad:option -h/--help is repeated")
+        (cons (list "--help=1") "bad:option --help does not accept a value")
+        (cons (list "-h=") "bad:option -h does not accept a value")
+        (cons (list "--root" "/a" "--root=/b") "bad:option --root is repeated")
+        (cons (list "--root") "bad:option --root needs a value")
+        (cons (list "--root" "-dash") "bad:option --root needs a value")
+        (cons (list "--results" "--help") "bad:option --results needs a value")
+        (cons (list "--root=") "bad:option --root must not be empty")
+        (cons (list "--expected" "") "bad:option --expected must not be empty")
+        (cons (list "--timeout" "0") "bad:option --timeout needs an integer from 1 to 3600, not '0'")
+        (cons (list "--timeout=-1") "bad:option --timeout needs an integer from 1 to 3600, not '-1'")
+        (cons (list "--timeout" "3601") "bad:option --timeout needs an integer from 1 to 3600, not '3601'")
+        (cons (list "--timeout" "12abc") "bad:option --timeout needs an integer from 1 to 3600, not '12abc'")
+        (cons (list "--timeout=999999999999999999999999999")
+              "bad:option --timeout needs an integer from 1 to 3600, not '999999999999999999999999999'")
+        (cons (list "--timeout=0" "--help") "bad:option --timeout needs an integer from 1 to 3600, not '0'"))))
+
+  ;; ---- 5. RLIMIT_FSIZE & /proc/self/fdinfo admission checks ----
+
+  ;; Verify pure RLIMIT_FSIZE and fdinfo parsing and write-admission rules.
+  (def- fsize-checks () -> bool
+    (let* ((lim-unlim (core/parse-fsize-limit "Limit                     Soft Limit           Hard Limit           Units     \nMax file size             unlimited            unlimited            bytes     \n"))
+           (lim-200 (core/parse-fsize-limit "Max file size             200                  200                  bytes\n"))
+           (lim-tabs (core/parse-fsize-limit "Max file size\t200\t400\tbytes\t\n"))
+           (lim-max (core/parse-fsize-limit "Max file size             9223372036854775807  unlimited            bytes\n"))
+           (lim-max-eq (core/parse-fsize-limit "Max file size             9223372036854775807  9223372036854775807  bytes\n"))
+           (lim-hi-hard (core/parse-fsize-limit "Max file size             200                  9223372036854775808  bytes\n"))
+           (lim-ovf (core/parse-fsize-limit "Max file size             9223372036854775808  unlimited            bytes\n"))
+           (lim-unlim-fin (core/parse-fsize-limit "Max file size             unlimited            10                   bytes\n"))
+           (lim-soft-gt1 (core/parse-fsize-limit "Max file size             4096                 10                   bytes\n"))
+           (lim-soft-gt2 (core/parse-fsize-limit "Max file size             400                  200                  bytes\n"))
+           (lim-hard-inf (core/parse-fsize-limit "Max file size             10                   18446744073709551615 bytes\n"))
+           (lim-bad (core/parse-fsize-limit "No such line here\n"))
+           (lim-nosep (core/parse-fsize-limit "Max file sizeunlimited  unlimited  bytes\n"))
+           (lim-nosep2 (core/parse-fsize-limit "Max file size10  10  bytes\n"))
+           (lim-1col (core/parse-fsize-limit "Max file size             unlimited\n"))
+           (lim-2col (core/parse-fsize-limit "Max file size             unlimited            unlimited\n"))
+           (lim-badhard (core/parse-fsize-limit "Max file size  unlimited  garbage  bytes\n"))
+           (lim-badunit (core/parse-fsize-limit "Max file size  unlimited  unlimited  seconds\n"))
+           (lim-extra (core/parse-fsize-limit "Max file size  unlimited  unlimited  bytes  extra\n"))
+           (lim-cr (core/parse-fsize-limit "Max file size  unlimited  unlimited  bytes\r\n"))
+           (lim-unterm (core/parse-fsize-limit "Max file size             10                   10                   bytes"))
+           (lim-mid (core/parse-fsize-limit "xMax file size             10                   10                   bytes\n"))
+           (lim-dup (core/parse-fsize-limit "Max file size             10                   10                   bytes\nMax file size             20                   20                   bytes\n"))
+           (info-rw0 (core/parse-fdinfo "pos:\t0\nflags:\t0100002\nmnt_id:\t11\n"))
+           (info-app (core/parse-fdinfo "pos:\t0\nflags:\t0102001\nmnt_id:\t11\n"))
+           (info-pos50 (core/parse-fdinfo "pos:\t50\nflags:\t0100001\n"))
+           (info-bad1 (core/parse-fdinfo "pos:\t0\n"))
+           (info-bad2 (core/parse-fdinfo "pos:\t0\nflags:\t0108001\n"))
+           (info-bad3 (core/parse-fdinfo "pos:\t0\npos:\t1\nflags:\t0100001\n"))
+           (info-bad4 (core/parse-fdinfo "pos:\t0\nflags:\t0"))
+           (info-bad5 (core/parse-fdinfo "pos:\t0\nnotflags:\t0100001\n"))
+           (info-bad6 (core/parse-fdinfo "pos: 0\nflags:\t0100001\n"))
+           (info-bad7 (core/parse-fdinfo "pos:\t0\nflags: 0100001\n"))
+           (info-bad8 (core/parse-fdinfo "pos:\t0\nflags:\t0100001\nflags:\t0102001\n"))
+           (info-bad9 (core/parse-fdinfo "pos:\t9223372036854775808\nflags:\t0100001\n"))
+           (info-bad10 (core/parse-fdinfo "flags: 0\npos:\t0\nflags:\t0100001\n"))
+           (info-bad11 (core/parse-fdinfo "pos:\t0\nflags:\t0100001\nflags: 0\n"))
+           (info-bad12 (core/parse-fdinfo "pos: 0\npos:\t0\nflags:\t0100001\n"))
+           (info-bad13 (core/parse-fdinfo "pos:\t0\nflags:\t0100001\npos: 0\n"))
+           (info-bad14 (core/parse-fdinfo "pos:\t0\nflags:\tbad\nflags:\t0100001\n"))
+           (info-bad15 (core/parse-fdinfo "pos:\t0\nflags:\t0100001\nflags: 0")))
+      (require (core/fd-write-admitted lim-unlim nil 0 10000) "unlimited with trailing spaces admits write")
+      (require (core/fd-write-admitted lim-tabs info-rw0 0 200) "tab-separated row admits 200B")
+      (require (not (core/fd-write-admitted lim-tabs info-rw0 0 201)) "tab-separated row denies 201B")
+      (require (not (core/fd-write-admitted lim-ovf info-rw0 0 1)) "> INT64_MAX rejected")
+      (require (not (core/fd-write-admitted lim-unlim-fin info-rw0 0 1)) "unlimited soft with finite hard rejected")
+      (require (not (core/fd-write-admitted lim-soft-gt1 info-rw0 0 1)) "finite soft 4096 > hard 10 rejected")
+      (require (not (core/fd-write-admitted lim-soft-gt2 info-rw0 0 1)) "finite soft 400 > hard 200 rejected")
+      (require (not (core/fd-write-admitted lim-hard-inf info-rw0 0 1)) "finite hard == 2^64-1 rejected")
+      (require (core/fd-write-admitted lim-max-eq info-rw0 0 100) "soft == hard == INT64_MAX admits 100B")
+      (require (core/fd-write-admitted lim-hi-hard info-rw0 0 200) "soft 200 <= hard 2^63 admits 200B")
+      (require (not (core/fd-write-admitted lim-hi-hard info-rw0 0 201)) "soft 200 <= hard 2^63 denies 201B")
+      (require (not (core/fd-write-admitted lim-bad info-rw0 0 1)) "missing limit rejected")
+      (require (not (core/fd-write-admitted lim-nosep info-rw0 0 1)) "Max file sizeunlimited rejected")
+      (require (not (core/fd-write-admitted lim-nosep2 info-rw0 0 1)) "Max file size10 rejected")
+      (require (not (core/fd-write-admitted lim-1col info-rw0 0 1)) "single-column Max file size row rejected")
+      (require (not (core/fd-write-admitted lim-2col info-rw0 0 1)) "two-column Max file size row rejected")
+      (require (not (core/fd-write-admitted lim-badhard info-rw0 0 1)) "garbage hard-limit column rejected")
+      (require (not (core/fd-write-admitted lim-badunit info-rw0 0 1)) "non-bytes units column rejected")
+      (require (not (core/fd-write-admitted lim-extra info-rw0 0 1)) "trailing extra column rejected")
+      (require (not (core/fd-write-admitted lim-cr info-rw0 0 1)) "CRLF Max file size row rejected")
+      (require (not (core/fd-write-admitted lim-unterm info-rw0 0 1)) "unterminated Max file size row rejected")
+      (require (not (core/fd-write-admitted lim-mid info-rw0 0 1)) "non-line-start Max file size rejected")
+      (require (not (core/fd-write-admitted lim-dup info-rw0 0 1)) "duplicate Max file size rejected")
+      (require (core/fd-write-admitted lim-max info-rw0 0 100) "INT64_MAX admits 100B")
+      (require (not (null info-rw0)) "rw0 parsed")
+      (require (not (core/fdinfo-append (or info-rw0 (core/make-fdinfo 0 t)))) "rw0 not append")
+      (require (not (null info-app)) "app parsed")
+      (require (core/fdinfo-append (or info-app (core/make-fdinfo 0 nil))) "app has O_APPEND")
+      ;; Non-append overwrite at pos 0 on 500B existing file with limit 200 and 196B write -> ADMITTED
+      (require (core/fd-write-admitted lim-200 info-rw0 500 196) "1<> overwrite at pos 0 admitted")
+      (require (not (core/fd-write-admitted lim-200 info-rw0 500 201)) "1<> overwrite past limit denied")
+      ;; Append on 100B existing file with limit 200 and 196B write -> DENIED (100+196 > 200)
+      (require (not (core/fd-write-admitted lim-200 info-app 100 196)) ">> append past limit denied")
+      ;; Append on 4B existing file with limit 200 and 196B write -> ADMITTED (4+196 == 200)
+      (require (core/fd-write-admitted lim-200 info-app 4 196) ">> append exact limit admitted")
+      ;; Non-append at pos 50 with limit 200: 150B ok, 151B denied
+      (require (core/fd-write-admitted lim-200 info-pos50 0 150) "pos 50 + 150 == 200 admitted")
+      (require (not (core/fd-write-admitted lim-200 info-pos50 0 151)) "pos 50 + 151 == 201 denied")
+      ;; Malformed / truncated / duplicate fdinfo fails closed
+      (require (null info-bad1) "missing flags rejected")
+      (require (null info-bad2) "non-octal digit 8 rejected")
+      (require (null info-bad3) "duplicate pos rejected")
+      (require (null info-bad4) "truncated flags line without newline rejected")
+      (require (null info-bad5) "notflags line rejected")
+      (require (null info-bad6) "pos without tab rejected")
+      (require (null info-bad7) "flags without tab rejected")
+      (require (null info-bad8) "duplicate flags rejected")
+      (require (null info-bad9) "pos > INT64_MAX rejected")
+      (require (null info-bad10) "malformed flags: before canonical flags rejected")
+      (require (null info-bad11) "malformed flags: after canonical flags rejected")
+      (require (null info-bad12) "malformed pos: before canonical pos rejected")
+      (require (null info-bad13) "malformed pos: after canonical pos rejected")
+      (require (null info-bad14) "malformed flags:\tbad with canonical flags rejected")
+      (require (null info-bad15) "unterminated trailing flags: rejected")
+      (require (not (core/fd-write-admitted lim-200 nil 0 10)) "nil fdinfo rejected")
+      (require (not (core/fd-write-admitted lim-200 info-rw0 -1 10)) "negative st_size rejected")
+      t))
+
+  ;; Run all pure core checks.
+  (def run-pure-checks () -> bool
+    (math-checks)
+    (corpus-checks)
+    (results-checks)
+    (cli-checks)
+    (fsize-checks)
+    t))

@@ -1,0 +1,894 @@
+#!/usr/bin/env alien-run
+;;; bench/u64/oracle_check.aln -- Independent Pure-Alien arbitrary-precision exact-integer oracle for Alien's
+;;; 25 u64 ALU builtins.
+;;;
+;;; Verifies:
+;;;   1. Every value in tests/regress/codegen/u64_alu_test.expected vs independent mod-2^64 exact arithmetic.
+;;;   2. Live execution of bench/u64/u64_wasm_values.aln (via build/alien-eval) against exact oracle output.
+;;;   3. Every stored median, IQR, min, max, speedup, ratio, and checksum in bench/u64/results.json.
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/u64 bench/u64/oracle_check.aln [options]
+;;; Exit status: 0 pass/help, 1 oracle mismatch or I/O error, 2 CLI syntax error.
+
+(import oracle_check_core :as core)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+
+;; Outcome of one bounded alien-eval child execution.
+(struct ChildRes (rc i64) (out str) (err str) (timed-out bool))
+
+;; ---- Checked stdout/stderr writes with regular-file RLIMIT_FSIZE / SIGXFSZ guard ----
+
+;; True when stat mode bits denote a regular file (S_IFREG).
+(def- regular-mode-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+;; True on macOS, which has no /proc: /proc/self is ENOENT and SystemVersion.plist is a regular file.
+(def- macos-p () -> bool !fs-ro
+  (let ((st (fd-fstatat -100 "/System/Library/CoreServices/SystemVersion.plist" 1)))
+    (and (equal (fd-fstatat -100 "/proc/self" 1) -2) (vecp st) (regular-mode-p (at st 3)))))
+
+;; Read /proc/self/limits and parse the soft RLIMIT_FSIZE limit.
+(def- read-fsize-limit () -> core/FsizeLimit (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file "/proc/self/limits")))
+    ((res/Ok text) (core/parse-fsize-limit text))
+    ((res/Err _e) (if (macos-p) (core/FsizeUnlimited) (core/FsizeInvalid)))))
+
+;; True when the process RLIMIT_FSIZE admits regular-file writes of at least size bytes.
+(def- fsize-admits-bytes-p ((size i64)) -> bool (!fs-ro !try)
+  (match (read-fsize-limit)
+    ((core/FsizeUnlimited) t)
+    ((core/FsizeInvalid) nil)
+    ((core/FsizeBytes cap) (<= size cap))))
+
+;; True when writing nbytes to fd is safe against SIGXFSZ (fail-closed on unreadable metadata for regular files).
+;; Single-writer contract: this RLIMIT_FSIZE preflight assumes no concurrent external writers grow an appended
+;; stdout/stderr target between preflight and write (matching the single-writer contract across all runners).
+(def- fd-safe-to-write-p ((fd i64) (nbytes i64)) -> bool (!fs-ro !try)
+  (if (fx<= nbytes 0)
+    t
+    (let ((st (fd-fstat fd)))
+      (cond
+        ((not (vecp st)) nil)
+        ((not (regular-mode-p (at st 3))) t)
+        (t
+         (let ((lim (read-fsize-limit)))
+           (match lim
+             ((core/FsizeUnlimited) t)
+             ((core/FsizeInvalid) nil)
+             ((core/FsizeBytes _cap)
+              (match (rio/try-result (lambda () -> str (read-file (cat "/proc/self/fdinfo/" (str fd)))))
+                ((res/Err _e) nil)
+                ((res/Ok info-text)
+                 (core/fd-write-admitted lim (core/parse-fdinfo info-text) (at st 4) nbytes)))))))))))
+
+;; Write text[off..n) to fd via sys-fd-write-bytes, returning nil on short/error write (ENOSPC/EPIPE/EBADF).
+(def- write-fd-loop ((fd i64) (text str) (off i64) (n i64)) -> bool (!io !fs !try)
+  (if (fx>= off n)
+    t
+    (match (rio/try-result (lambda () -> i64 (sys-fd-write-bytes fd text off (fx- n off))))
+      ((res/Ok wrote)
+       (if (fx> wrote 0) (write-fd-loop fd text (fx+ off wrote) n) nil))
+      ((res/Err _e) nil))))
+
+;; Checked write to fd (1 or 2) with regular-file RLIMIT_FSIZE / SIGXFSZ preflight.
+(def- write-fd-checked ((fd i64) (text str)) -> bool (!io !fs !fs-ro !try)
+  (and (fd-safe-to-write-p fd (len text))
+       (write-fd-loop fd text 0 (len text))))
+
+;; Emit a line to stdout; on write failure report on stderr (SIGXFSZ-safe) and return 1.
+(def- emit-stdout ((text str)) -> i64 (!io !fs !fs-ro !try)
+  (if (write-fd-checked 1 (cat text "\n"))
+    0
+    (progn
+      (write-fd-checked 2 "[FAIL] cannot write to standard output\n")
+      1)))
+
+;; Emit a line to stderr (SIGXFSZ-safe) and return rc.
+(def- emit-stderr ((text str) (rc i64)) -> i64 (!io !fs !fs-ro !try)
+  (write-fd-checked 2 (cat text "\n"))
+  rc)
+
+;; ---- Safe filesystem & executable checks (unsearchable-cwd safe) ----
+
+;; True when s contains a NUL byte.
+(def- has-nul-p ((s str)) -> bool
+  (fx>= (bytes-find-byte s 0 0) 0))
+
+;; Format an errno from a negative fd-* return value.
+(def- errno-str ((r i64)) -> str
+  (cat "errno " (str (fx- 0 r))))
+
+;; Maximum accepted file or child-output size (16 MiB).
+(def- max-bytes () -> i64 16777216)
+
+;; Read an open regular file descriptor up to max-bytes, failing closed on size overflow or concurrent change.
+(def- read-fd-exact ((fd i64) (label str)) -> (res/Result str str) (!fs-ro !try)
+  (match (rio/try-result
+           (lambda () -> (res/Result str str)
+             (let ((sz (fd-size fd)))
+               (cond
+                 ((or (fx< sz 0) (fx> sz (max-bytes)))
+                  (res/Err (cat "[FAIL] " label " exceeds 16 MiB or has invalid size")))
+                 ((fx= sz 0) (res/Ok ""))
+                 (t
+                  (let ((text (fd-pread fd (fx+ sz 1) 0)))
+                    (if (fx= (len text) sz)
+                      (res/Ok text)
+                      (res/Err (cat "[FAIL] " label " changed while being read")))))))))
+    ((res/Ok r) r)
+    ((res/Err e) (res/Err (cat "[FAIL] cannot read " label ": " e)))))
+
+;; Read a regular input file safely (O_RDONLY|O_NOFOLLOW|O_NONBLOCK|REGONLY = 448, refuses symlinks and FIFOs).
+(def- read-regular-file ((path str) (label str)) -> (res/Result str str) (!fs !fs-ro !try)
+  (if (or (equal path "") (has-nul-p path))
+    (res/Err (cat "[FAIL] invalid path for " label))
+    (let ((fd (fd-open path 448 0)))
+      (if (fx< fd 0)
+        (res/Err (cat "[FAIL] cannot open regular file " label " (" (errno-str fd) "): " path))
+        (unwind-protect (read-fd-exact fd label) (fd-close fd))))))
+
+;; Verify corpus (--wasm-values) is an existing non-symlink regular file using AT_SYMLINK_NOFOLLOW (1).
+(def- check-corpus-file ((corpus str)) -> (? str) !fs-ro
+  (if (or (equal corpus "") (has-nul-p corpus))
+    (cat "[FAIL] invalid corpus path: " corpus)
+    (let ((st (fd-fstatat -100 corpus 1)))
+      (cond
+        ((not (vecp st)) (cat "[FAIL] missing corpus file: " corpus))
+        ((fx= (fxand (at st 3) 61440) 40960) (cat "[FAIL] refusing symlink corpus file: " corpus))
+        ((not (regular-mode-p (at st 3))) (cat "[FAIL] corpus is not a regular file: " corpus))
+        (t nil)))))
+
+;; Ensure a bare executable name (no '/') is prefixed with "./" so timeout/execvp executes the exact checked file
+;; rather than resolving a different binary on PATH.
+(def- normalize-exec-path ((path str)) -> str
+  (if (and (fx> (len path) 0) (fx< (bytes-find-byte path 0 47) 0))
+    (cat "./" path)
+    path))
+
+;; True when path names an existing regular file (following symlinks) without raising.
+(def- regular-file-p ((path str)) -> bool (!fs-ro !try)
+  (if (or (equal path "") (has-nul-p path))
+    nil
+    (match (rio/try-result (lambda () -> bool (sh/file-p path)))
+      ((res/Ok ok) ok)
+      ((res/Err _e) nil))))
+
+;; True when path is an existing directory without raising.
+(def- existing-dir-p ((path str)) -> bool (!fs-ro !try)
+  (if (or (equal path "") (has-nul-p path))
+    nil
+    (match (rio/try-result (lambda () -> bool (sh/dir-p path)))
+      ((res/Ok ok) ok)
+      ((res/Err _e) nil))))
+
+;; Effective X_OK check for an executable regular file using kernel sys-eaccess-x-status (faccessat2 AT_EACCESS).
+(def- exec-file-ok-p ((path str)) -> bool (!fs-ro !exec !try)
+  (if (not (regular-file-p path))
+    nil
+    (match (rio/try-result (lambda () -> i64 (sys-eaccess-x-status path)))
+      ((res/Ok st)
+       (cond
+         ((fx= st 1) t)
+         ((fx= st 0) nil)
+         (t
+          (match (rio/try-result (lambda () -> bool (fx= (at (sys-exec (list "/usr/bin/test" "-x" path) "") 0) 0)))
+            ((res/Ok ok) ok)
+            ((res/Err _e) nil)))))
+      ((res/Err _e) nil))))
+
+;; Split PATH on ':' without importing str.
+(def- split-colon ((s str) (i i64) (acc StrList)) -> StrList
+  (if (fx>= i (len s))
+    (reverse acc)
+    (let ((sep (bytes-find-byte s i 58)))
+      (if (fx< sep 0)
+        (reverse (cons (sub s i (len s)) acc))
+        (split-colon s (fx+ sep 1) (cons (sub s i sep) acc))))))
+
+;; Probe absolute directories for an executable named name.
+(def- find-in-dirs ((name str) (dirs StrList)) -> (? str) (!fs-ro !exec !try)
+  (if (null dirs)
+    nil
+    (let ((d (car dirs)))
+      (if (and (fx> (len d) 0) (fx= (byte d 0) 47))
+        (let ((cand (sh/path-join d name)))
+          (if (exec-file-ok-p cand) cand (find-in-dirs name (cdr dirs))))
+        (find-in-dirs name (cdr dirs))))))
+
+;; Locate an executable command in system dirs then absolute PATH entries.
+(def- find-system-bin ((name str)) -> (? str) (!fs-ro !exec !try)
+  (let ((sys-hit (find-in-dirs name (list "/usr/bin" "/bin" "/usr/local/bin"))))
+    (if (not (null sys-hit))
+      sys-hit
+      (let ((pv (or (sh/getenv "PATH") "")))
+        (if (equal pv "") nil (find-in-dirs name (split-colon pv 0 nil)))))))
+
+;; Locate GNU timeout or gtimeout executable.
+(def- find-timeout-bin () -> (? str) (!fs-ro !exec !try)
+  (or (find-system-bin "timeout") (find-system-bin "gtimeout")))
+
+;; Locate POSIX /bin/sh executable.
+(def- find-sh-bin () -> (? str) (!fs-ro !exec !try)
+  (if (exec-file-ok-p "/bin/sh") "/bin/sh" (find-system-bin "sh")))
+
+;; Locate setsid executable for isolated child process-group reaping.
+(def- find-setsid-bin () -> (? str) (!fs-ro !exec !try)
+  (find-system-bin "setsid"))
+
+;; Locate kill executable for process-group SIGKILL cleanup.
+(def- find-kill-bin () -> (? str) (!fs-ro !exec !try)
+  (if (exec-file-ok-p "/bin/kill") "/bin/kill" (find-system-bin "kill")))
+
+;; Locate env executable for stripping caller SHELLOPTS/BASHOPTS before invoking /bin/sh.
+(def- find-env-bin () -> (? str) (!fs-ro !exec !try)
+  (if (exec-file-ok-p "/usr/bin/env") "/usr/bin/env" (find-system-bin "env")))
+
+;; Locate mkfifo executable for private 0600 FIFO capture under low RLIMIT_FSIZE (FIFOs are exempt from RLIMIT_FSIZE).
+(def- find-mkfifo-bin () -> (? str) (!fs-ro !exec !try)
+  (find-system-bin "mkfifo"))
+
+;; True when path is an absolute path (starts with '/').
+(def- abs-path-p ((path str)) -> bool
+  (and (fx> (len path) 0) (fx= (byte path 0) 47)))
+
+;; True when env-bin supports -C / (GNU coreutils env on Linux; silently false on BSD/macOS env).
+(def- env-supports-chdir-p ((env-bin str) (sh-bin str)) -> bool (!fs-ro !exec !try)
+  (if (macos-p)
+    nil
+    (match (rio/try-result
+             (lambda () -> bool
+               (fx= (at (sys-exec (list env-bin "-C" "/" "-u" "SHELLOPTS" "-u" "BASHOPTS" "LC_ALL=C" sh-bin "-s") "") 0) 0)))
+      ((res/Ok ok) ok)
+      ((res/Err _e) nil))))
+
+;; Build env prefix stripping SHELLOPTS/BASHOPTS, pinning LC_ALL=C, and chdiring to / when cwd is missing/unsearchable.
+(def- safe-env-prefix ((sh-bin str) (need-chdir bool)) -> StrList (!fs-ro !exec !try)
+  (let ((env-bin (find-env-bin)))
+    (cond
+      ((null env-bin) nil)
+      ((and need-chdir (env-supports-chdir-p env-bin sh-bin))
+       (list env-bin "-C" "/" "-u" "SHELLOPTS" "-u" "BASHOPTS" "LC_ALL=C"))
+      (t (list env-bin "-u" "SHELLOPTS" "-u" "BASHOPTS" "LC_ALL=C")))))
+
+;; Prefix sh-bin with safe-env-prefix so bash never emits setlocale/getcwd warnings to stderr before exec 2>/dev/null.
+(def- safe-sh-prefix ((sh-bin str) (need-chdir bool)) -> StrList (!fs-ro !exec !try)
+  (append (safe-env-prefix sh-bin need-chdir) (list sh-bin)))
+
+;; ---- Repository root auto-discovery (safe under unsearchable cwd 000/600/444) ----
+
+;; True when dir holds the expected u64 oracle files.
+(def- checkout-dir-p ((dir str)) -> bool (!fs-ro !try)
+  (and (regular-file-p (sh/path-join dir "bench/u64/u64_wasm_values.aln"))
+       (regular-file-p (sh/path-join dir "tests/regress/codegen/u64_alu_test.expected"))))
+
+;; Climb ancestors of dir looking for the Alien checkout.
+(def- climb-checkout ((dir str)) -> (? str) (!fs-ro !try)
+  (cond
+    ((equal dir "") nil)
+    ((checkout-dir-p dir) dir)
+    ((equal (sh/dirname dir) dir) nil)
+    (t (climb-checkout (sh/dirname dir)))))
+
+;; Safe cwd lookup wrapped in rio/try-result so unsearchable cwd parents never crash.
+(def- safe-cwd () -> (? str) (!fs-ro !try)
+  (match (rio/try-result (lambda () -> (? str) (sh/cwd)))
+    ((res/Ok d) d)
+    ((res/Err _e) nil)))
+
+;; Safe realpath lookup wrapped in rio/try-result.
+(def- safe-realpath ((path str)) -> (? str) (!fs-ro !exec !try)
+  (match (rio/try-result (lambda () -> (? str) (sh/realpath-existing path)))
+    ((res/Ok p) p)
+    ((res/Err _e) nil)))
+
+;; Safe /proc/self/exe readlink wrapped in rio/try-result.
+(def- safe-self-exe () -> (? str) (!fs-ro !try)
+  (match (rio/try-result (lambda () -> (? str) (sys-readlink "/proc/self/exe")))
+    ((res/Ok p) p)
+    ((res/Err _e) nil)))
+
+;; Locate repository root from --root, ALIEN_SCRIPT_PATH, cwd, or /proc/self/exe.
+(def- resolve-root ((opt-root str)) -> (? str) (!fs-ro !exec !try)
+  (if (not (equal opt-root ""))
+    opt-root
+    (let* ((script (or (sh/getenv "ALIEN_SCRIPT_PATH") ""))
+           (from-script
+             (if (equal (sh/basename script) "oracle_check.aln")
+               (let ((rp (safe-realpath script)))
+                 (or (if (null rp) nil (climb-checkout (sh/dirname rp)))
+                     (if (and (fx> (len script) 0) (fx= (byte script 0) 47))
+                       (climb-checkout (sh/dirname script))
+                       nil)))
+               nil))
+           (cw (if (null from-script) (safe-cwd) nil))
+           (from-cwd (if (null cw) nil (climb-checkout cw)))
+           (exe (if (and (null from-script) (null from-cwd)) (safe-self-exe) nil))
+           (from-exe (if (null exe) nil (climb-checkout (sh/dirname exe)))))
+      (or from-script from-cwd from-exe))))
+
+;; ---- Bounded child execution with private mode-0700 FD-relative file-backed output capture ----
+
+;; Choose an absolute writable scratch parent directory ($TMPDIR if absolute existing dir, else /tmp).
+(def- scratch-base () -> str (!fs-ro !exec !try)
+  (let ((td (or (sh/getenv "TMPDIR") "")))
+    (if (and (fx> (len td) 0) (fx= (byte td 0) 47) (existing-dir-p td))
+      td
+      "/tmp")))
+
+;; Create a mode-0600 file inside open dir fd dfd (O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW = 77) and write content.
+(def- write-private-file ((dfd i64) (name str) (content str)) -> bool (!fs !try)
+  (let ((fd (fd-openat dfd name 77 384)))
+    (if (fx< fd 0)
+      nil
+      (unwind-protect
+        (if (fx= (len content) 0)
+          t
+          (fx= (fd-pwrite fd content 0) (len content)))
+        (fd-close fd)))))
+
+;; Read a regular file inside open dir fd dfd (O_RDONLY|O_NOFOLLOW|O_NONBLOCK|REGONLY = 448).
+(def- read-private-file ((dfd i64) (name str) (label str)) -> (res/Result str str) (!fs !fs-ro !try)
+  (let ((fd (fd-openat dfd name 448 0)))
+    (if (fx< fd 0)
+      (res/Err (cat "[FAIL] cannot read captured " label " (" (errno-str fd) ")"))
+      (unwind-protect (read-fd-exact fd label) (fd-close fd)))))
+
+;; Parse a non-empty ASCII decimal exit status in [0, 255] from s[i..end), or -1 on error.
+(def- parse-exit-code-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end)
+    acc
+    (let ((b (byte s i)))
+      (if (or (fx< b 48) (fx> b 57))
+        -1
+        (let ((next (fx+ (fx* acc 10) (fx- b 48))))
+          (if (fx> next 255) -1 (parse-exit-code-loop s (fx+ i 1) end next)))))))
+
+;; Parse a child exit-code marker string (digits with optional trailing LF) in [0, 255], or nil if empty/malformed.
+(def- parse-rc-marker ((text str)) -> (? i64)
+  (let* ((n (len text))
+         (end (if (and (fx> n 0) (fx= (byte text (fx- n 1)) 10)) (fx- n 1) n)))
+    (if (fx<= end 0)
+      nil
+      (let ((v (parse-exit-code-loop text 0 end 0)))
+        (if (fx< v 0) nil v)))))
+
+;; Scan backwards from exclusive index hi while bytes are ASCII decimal digits '0'..'9'.
+(def- scan-back-digits ((s str) (hi i64)) -> i64
+  (if (fx<= hi 0)
+    0
+    (let ((b (byte s (fx- hi 1))))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (scan-back-digits s (fx- hi 1))
+        hi))))
+
+;; Strip a trailing "\n__OC_DONE_<nonce> <rc>\n" sentinel from raw pipe output.
+;; Returns #(cleaned-stdout parsed-child-rc) where parsed-child-rc is nil iff the exact sentinel is absent.
+(def- split-pipe-sentinel ((raw str) (nonce str)) -> (tuple str (? i64))
+  (let* ((n (len raw))
+         (pfx (cat "\n__OC_DONE_" nonce " "))
+         (plen (len pfx)))
+    (if (or (fx< n (fx+ plen 2)) (not (fx= (byte raw (fx- n 1)) 10)))
+      (vec raw nil)
+      (let ((dstart (scan-back-digits raw (fx- n 1))))
+        (if (or (fx= dstart (fx- n 1)) (fx< dstart plen))
+          (vec raw nil)
+          (let ((pstart (fx- dstart plen)))
+            (if (not (string-eq-at raw pstart pfx))
+              (vec raw nil)
+              (let ((rc (parse-exit-code-loop raw dstart (fx- n 1) 0)))
+                (if (fx< rc 0)
+                  (vec raw nil)
+                  (vec (sub raw 0 pstart) rc))))))))))
+
+;; Classify a run as a watchdog timeout only when exit status is 124/137, no inner completion marker was written,
+;; and monotonic elapsed-ms reached at least timeout-secs * 1000 (preventing both SIGSTOP false timeouts and
+;; fast self/process-group SIGKILL false timeouts).
+(def- watchdog-timed-out-p ((rc i64) (done-rc (? i64)) (elapsed-ms i64) (timeout-secs i64)) -> bool
+  (and (or (fx= rc 124) (fx= rc 137))
+       (null done-rc)
+       (fx>= elapsed-ms (fx* timeout-secs 1000))))
+
+;; Return byte index where "\n__OC_WRAP_<wnonce> <rc>\n" (with rc in 0..255) begins in s, or -1 if absent.
+(def- find-wrap-sentinel-from ((s str) (pfx str) (pos i64)) -> i64
+  (let ((idx (string-find s pfx pos)))
+    (if (fx< idx 0)
+      -1
+      (let ((dstart (fx+ idx (len pfx))))
+        (if (fx>= dstart (len s))
+          -1
+          (let ((nl (bytes-find-byte s dstart 10)))
+            (if (and (fx> nl dstart) (fx>= (parse-exit-code-loop s dstart nl 0) 0))
+              idx
+              (find-wrap-sentinel-from s pfx (fx+ idx 1)))))))))
+
+;; True when a proc-read-line line equals "__OC_WRAP_<wnonce> <rc>" with rc in 0..255.
+(def- wrap-line-p ((line str) (line-pfx str)) -> bool
+  (let ((plen (len line-pfx)) (n (len line)))
+    (and (fx> n plen)
+         (string-eq-at line 0 line-pfx)
+         (fx>= (parse-exit-code-loop line plen n 0) 0))))
+
+;; Run child inside open private mode-0700 dir dfd using file-backed stdout/stderr capture, an explicit
+;; child-completion rc marker file, and monotonic elapsed-ms (never hangs on inherited pipes held open by
+;; background descendants, never misclassifies SIGSTOP pauses or fast kill -9 0 as timeouts, and reaps
+;; the child's setsid process group on exit).
+(def- run-in-private-dir ((dfd i64) (dir-path str) (sh-bin str) (need-chdir bool)
+                          (setsid-bin (? str)) (kill-bin (? str))
+                          (timeout-bin str) (timeout-secs i64) (eval-bin str) (corpus str))
+  -> (res/Result ChildRes str) (!io !fs !fs-ro !exec !try)
+  (let* ((use-pg (and (not (null setsid-bin)) (not (null kill-bin))))
+         (script (if use-pg
+                   (cat "exec 2>/dev/null\n"
+                        "out=$1; err=$2; setsid_bin=$3; kill_bin=$4; shift 4\n"
+                        "\"$setsid_bin\" \"$@\" </dev/null >\"$out\" 2>\"$err\" &\n"
+                        "pid=$!\n"
+                        "wait \"$pid\"\n"
+                        "rc=$?\n"
+                        "\"$kill_bin\" -s KILL -- -\"$pid\" 2>/dev/null || true\n"
+                        "exit \"$rc\"\n")
+                   "exec 2>/dev/null\nout=$1; err=$2; shift 2; exec \"$@\" </dev/null >\"$out\" 2>\"$err\"\n"))
+         (inner (cat "trap 'exit 143' TERM\n"
+                     "rc_file=$1; shift\n"
+                     "\"$@\"\n"
+                     "rc=$?\n"
+                     "printf '%d\\n' \"$rc\" >\"$rc_file\"\n"
+                     "exit \"$rc\"\n")))
+    (if (not (and (write-private-file dfd "run.sh" script)
+                  (write-private-file dfd "inner.sh" inner)
+                  (write-private-file dfd "out" "")
+                  (write-private-file dfd "err" "")
+                  (write-private-file dfd "rc" "")))
+      (res/Err "[FAIL] cannot initialize private 0700 scratch files for child capture")
+      (let* ((tail (list timeout-bin "-k" "0.5" "--" (str timeout-secs)
+                         sh-bin (sh/path-join dir-path "inner.sh") (sh/path-join dir-path "rc")
+                         eval-bin "--eval-file" corpus "--call" "main"))
+             (mid (if use-pg
+                    (list (sh/path-join dir-path "run.sh")
+                          (sh/path-join dir-path "out")
+                          (sh/path-join dir-path "err")
+                          (or setsid-bin "")
+                          (or kill-bin ""))
+                    (list (sh/path-join dir-path "run.sh")
+                          (sh/path-join dir-path "out")
+                          (sh/path-join dir-path "err"))))
+             (argv (append (safe-sh-prefix sh-bin need-chdir) (append mid tail)))
+             (t0 (sys-time-ns))
+             (h (proc-spawn argv))
+             (rc (proc-wait h))
+             (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (match (read-private-file dfd "out" "child stdout")
+          ((res/Err e) (res/Err e))
+          ((res/Ok out)
+           (match (read-private-file dfd "err" "child stderr")
+             ((res/Err e) (res/Err e))
+             ((res/Ok err)
+              (match (read-private-file dfd "rc" "child status")
+                ((res/Err e) (res/Err e))
+                ((res/Ok rc-text)
+                 (let* ((done-rc (parse-rc-marker rc-text))
+                        (timed-out (watchdog-timed-out-p rc done-rc elapsed-ms timeout-secs))
+                        (eff-rc (if (null done-rc) rc done-rc)))
+                   (res/Ok (make-childres eff-rc out err timed-out)))))))))))))
+
+;; Execute alien-eval with a private mode-0700 FD-relative scratch directory and guaranteed cleanup.
+(def- exec-file-backed ((sh-bin str) (need-chdir bool) (setsid-bin (? str)) (kill-bin (? str))
+                        (timeout-bin str) (timeout-secs i64)
+                        (eval-bin str) (corpus str)) -> (res/Result ChildRes str) (!io !fs !fs-ro !exec !try)
+  (let* ((base (scratch-base))
+         (base-fd (fd-open base 512 0)))
+    (if (fx< base-fd 0)
+      (res/Err (cat "[FAIL] cannot open scratch parent directory " base " (" (errno-str base-fd) ")"))
+      (unwind-protect
+        (let* ((subname (cat "u64_oracle_" (sh/rand-hex 12)))
+               (mk (fd-mkdirat base-fd subname 448)))
+          (if (not (fx= mk 0))
+            (res/Err (cat "[FAIL] cannot create private 0700 scratch dir in " base " (" (errno-str mk) ")"))
+            (let ((dfd (fd-openat base-fd subname 576 0))
+                  (dir-path (sh/path-join base subname)))
+              (if (fx< dfd 0)
+                (progn
+                  (fd-unlinkat base-fd subname 512)
+                  (res/Err (cat "[FAIL] cannot open private 0700 scratch dir (" (errno-str dfd) ")")))
+                (unwind-protect
+                  (run-in-private-dir dfd dir-path sh-bin need-chdir setsid-bin kill-bin
+                                      timeout-bin timeout-secs eval-bin corpus)
+                  (progn
+                    (fd-unlinkat dfd "run.sh" 0)
+                    (fd-unlinkat dfd "inner.sh" 0)
+                    (fd-unlinkat dfd "out" 0)
+                    (fd-unlinkat dfd "err" 0)
+                    (fd-unlinkat dfd "rc" 0)
+                    (fd-close dfd)
+                    (fd-unlinkat base-fd subname 512)))))))
+        (fd-close base-fd)))))
+
+;; Read lines from a proc-spawn handle up to cap bytes, stopping immediately upon seeing wrap-line-pfx
+;; (so detached setsid() stdout-holders cannot delay return past direct wrapper exit).
+(def- drain-proc-lines ((h i64) (acc !strbuf) (total i64) (cap i64) (wrap-line-pfx str)) -> (res/Result str str) !exec
+  (let ((line (proc-read-line h)))
+    (cond
+      ((null line) (res/Ok (strbuf-to-str acc)))
+      ((and (fx> (len wrap-line-pfx) 0) (wrap-line-p line wrap-line-pfx))
+       (let* ((s (strbuf-to-str acc))
+              (sn (len s)))
+         (res/Ok (if (and (fx> sn 0) (fx= (byte s (fx- sn 1)) 10))
+                   (sub s 0 (fx- sn 1))
+                   s))))
+      (t
+       (let ((nlen (fx+ total (fx+ (len line) 1))))
+         (if (fx> nlen cap)
+           (res/Err "[FAIL] alien-eval output exceeded 16 MiB limit")
+           (let* (((acc1 !strbuf) (strbuf-push-str! acc line))
+                  ((acc2 !strbuf) (strbuf-push-byte! acc1 10)))
+             (drain-proc-lines h acc2 nlen cap wrap-line-pfx))))))))
+
+;; Start draining stdout lines from proc-spawn handle h into a fresh affine strbuf up to cap bytes.
+(def- drain-proc-all ((h i64) (cap i64) (wrap-line-pfx str)) -> (res/Result str str) !exec
+  (let (((sb !strbuf) (strbuf-new 2048)))
+    (drain-proc-lines h sb 0 cap wrap-line-pfx)))
+
+;; Non-blocking read from an O_RDWR|O_NONBLOCK FIFO up to cap bytes. Always drains already-buffered bytes first,
+;; stops immediately upon seeing "\n__OC_WRAP_<wnonce> <rc>\n", and enforces monotonic deadline-ms even if no
+;; EOF arrives (detached setsid() stdout-holders cannot defeat --timeout).
+(def- drain-fifo-loop ((fd i64) (t0 i64) (deadline-ms i64) (wrap-pfx str)
+                       (chunks StrList) (tail str) (total i64) (cap i64)) -> (res/Result str str) (!io !fs-ro !try !actors)
+  (match (rio/try-result (lambda () -> u8-vec (sys-fd-read-bytes fd 4096)))
+    ((res/Ok bv)
+     (let ((n (u8-vec-len bv)))
+       (if (fx> n 0)
+         (let* ((chunk (bytes-from-tvec bv 0 n))
+                (window (cat tail chunk))
+                (widx (find-wrap-sentinel-from window wrap-pfx 0)))
+           (if (fx>= widx 0)
+             (let ((tlen (len tail)))
+               (if (fx>= widx tlen)
+                 (res/Ok (bytes-concat (reverse (cons (sub chunk 0 (fx- widx tlen)) chunks))))
+                 (let ((full (bytes-concat (reverse chunks))))
+                   (res/Ok (sub full 0 (fx- (len full) (fx- tlen widx)))))))
+             (let ((ntotal (fx+ total n)))
+               (if (fx> ntotal cap)
+                 (res/Err "[FAIL] alien-eval output exceeded 16 MiB limit")
+                 (let* ((wn (len window))
+                        (ntail (if (fx> wn 64) (sub window (fx- wn 64) wn) window)))
+                   (drain-fifo-loop fd t0 deadline-ms wrap-pfx (cons chunk chunks) ntail ntotal cap))))))
+         (let ((elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+           (if (fx>= elapsed-ms deadline-ms)
+             (res/Ok (bytes-concat (reverse chunks)))
+             (progn
+               (recv-timeout 5)
+               (drain-fifo-loop fd t0 deadline-ms wrap-pfx chunks tail total cap)))))))
+    ((res/Err _e)
+     (let ((elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+       (if (fx>= elapsed-ms deadline-ms)
+         (res/Ok (bytes-concat (reverse chunks)))
+         (progn
+           (recv-timeout 5)
+           (drain-fifo-loop fd t0 deadline-ms wrap-pfx chunks tail total cap)))))))
+
+;; Inner POSIX sh wrapper appending a per-run nonce completion trailer on stdout for explicit timeout classification.
+(def- pipe-inner-script () -> str
+  (cat "trap 'exit 143' TERM\n"
+       "nonce=$1; shift\n"
+       "\"$@\"\n"
+       "rc=$?\n"
+       "printf '\\n__OC_DONE_%s %d\\n' \"$nonce\" \"$rc\"\n"
+       "exit \"$rc\"\n"))
+
+;; Classify captured raw-out from a nonce-wrapped pipe/FIFO run using both completion marker and monotonic elapsed-ms.
+(def- finish-pipe-res ((raw-out str) (nonce str) (rc i64) (elapsed-ms i64) (timeout-secs i64)) -> (res/Result ChildRes str)
+  (let* ((sp (split-pipe-sentinel raw-out nonce))
+         (clean-out (at sp 0))
+         (done-rc (at sp 1))
+         (timed-out (watchdog-timed-out-p rc done-rc elapsed-ms timeout-secs))
+         (eff-rc (if (null done-rc) rc done-rc)))
+    (if (fx> (len clean-out) (max-bytes))
+      (res/Err "[FAIL] alien-eval output exceeded 16 MiB limit")
+      (res/Ok (make-childres eff-rc clean-out "" timed-out)))))
+
+;; Run child capturing stdout via an already-open O_RDWR|O_NONBLOCK private 0600 FIFO (exempt from RLIMIT_FSIZE).
+;; Takes ownership of fifo-fd and always closes it before proc-wait.
+(def- run-in-private-fifo ((fifo-fd i64) (fifo-path str) (sh-str str) (need-chdir bool)
+                           (setsid-bin (? str)) (kill-bin (? str))
+                           (timeout-bin str) (timeout-secs i64)
+                           (eval-bin str) (corpus str)) -> (res/Result ChildRes str) (!io !fs !fs-ro !exec !try !actors)
+  (let* ((use-pg (and (not (null setsid-bin)) (not (null kill-bin))))
+         (nonce (sh/rand-hex 12))
+         (wnonce (sh/rand-hex 12))
+         (wrap-pfx (cat "\n__OC_WRAP_" wnonce " "))
+         (tail (list timeout-bin "-k" "0.5" "--" (str timeout-secs)
+                     sh-str "-c" (pipe-inner-script) "_" nonce
+                     eval-bin "--eval-file" corpus "--call" "main"))
+         (mid (if use-pg
+                (list "-s" "--" fifo-path (or setsid-bin "") (or kill-bin ""))
+                (list "-s" "--" fifo-path)))
+         (argv (append (safe-sh-prefix sh-str need-chdir) (append mid tail)))
+         (script (if use-pg
+                   (cat "exec 2>/dev/null\n"
+                        "out=$1; setsid_bin=$2; kill_bin=$3; shift 3\n"
+                        "exec 3>\"$out\"\n"
+                        "exec >/dev/null\n"
+                        "\"$setsid_bin\" \"$@\" </dev/null >&3 3>&- 2>/dev/null &\n"
+                        "pid=$!\n"
+                        "wait \"$pid\"\n"
+                        "rc=$?\n"
+                        "\"$kill_bin\" -s KILL -- -\"$pid\" 2>/dev/null || true\n"
+                        "trap '' PIPE\n"
+                        "printf '\\n__OC_WRAP_" wnonce " %d\\n' \"$rc\" >&3 2>/dev/null || true\n"
+                        "exec 3>&-\n"
+                        "exit \"$rc\"\n")
+                   (cat "exec 2>/dev/null\n"
+                        "out=$1; shift 1\n"
+                        "exec 3>\"$out\"\n"
+                        "exec >/dev/null\n"
+                        "\"$@\" </dev/null >&3 3>&- 2>/dev/null &\n"
+                        "pid=$!\n"
+                        "wait \"$pid\"\n"
+                        "rc=$?\n"
+                        "trap '' PIPE\n"
+                        "printf '\\n__OC_WRAP_" wnonce " %d\\n' \"$rc\" >&3 2>/dev/null || true\n"
+                        "exec 3>&-\n"
+                        "exit \"$rc\"\n")))
+         (t0 (sys-time-ns))
+         (deadline-ms (fx+ (fx* timeout-secs 1000) 1500))
+         (sp-try (rio/try-result (lambda () -> i64 (proc-spawn argv)))))
+    (match sp-try
+      ((res/Err e)
+       (fd-close fifo-fd)
+       (res/Err (cat "[FAIL] failed launching alien-eval wrapper: " e)))
+      ((res/Ok h)
+       (let* ((wr-try (rio/try-result (lambda () -> bool (progn (proc-write h script) (proc-write h nil) t))))
+              (out-try (match wr-try
+                         ((res/Err _e) (res/Ok (res/Ok "")))
+                         ((res/Ok _w)
+                          (rio/try-result
+                            (lambda () -> (res/Result str str)
+                              (drain-fifo-loop fifo-fd t0 deadline-ms wrap-pfx nil "" 0 (fx+ (max-bytes) 128)))))))
+              (_cf (fd-close fifo-fd))
+              (rc (proc-wait h))
+              (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+         (match wr-try
+           ((res/Err e) (res/Err (cat "[FAIL] failed launching alien-eval wrapper: " e)))
+           ((res/Ok _w)
+            (match out-try
+              ((res/Err e) (res/Err (cat "[FAIL] failed reading alien-eval output: " e)))
+              ((res/Ok out-r)
+               (match out-r
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok raw-out) (finish-pipe-res raw-out nonce rc elapsed-ms timeout-secs))))))))))))
+
+;; Attempt FIFO-backed capture inside a private mode-0700 dir (mode-0600 FIFO, zero regular-file writes).
+;; Returns nil when scratch dir or mkfifo cannot be initialized so caller can fall back to exec-pipe-stream.
+(def- try-exec-fifo-backed ((sh-str str) (need-chdir bool) (setsid-bin (? str)) (kill-bin (? str))
+                            (mkfifo-bin str) (timeout-bin str) (timeout-secs i64)
+                            (eval-bin str) (corpus str)) -> (? (res/Result ChildRes str)) (!io !fs !fs-ro !exec !try !actors)
+  (let* ((base (scratch-base))
+         (base-fd (fd-open base 512 0)))
+    (if (fx< base-fd 0)
+      nil
+      (unwind-protect
+        (let* ((subname (cat "u64_oracle_" (sh/rand-hex 12)))
+               (mk (fd-mkdirat base-fd subname 448)))
+          (if (not (fx= mk 0))
+            nil
+            (let ((dfd (fd-openat base-fd subname 576 0))
+                  (dir-path (sh/path-join base subname)))
+              (if (fx< dfd 0)
+                (progn (fd-unlinkat base-fd subname 512) nil)
+                (unwind-protect
+                  (let* ((fifo-path (sh/path-join dir-path "out"))
+                         (mkr (rio/try-result
+                                (lambda () -> i64 (at (sys-exec (list mkfifo-bin "-m" "600" fifo-path) "") 0)))))
+                    (match mkr
+                      ((res/Err _e) nil)
+                      ((res/Ok mrc)
+                       (if (not (fx= mrc 0))
+                         nil
+                         (let ((fifo-fd (fd-openat dfd "out" 194 0)))
+                           (if (fx< fifo-fd 0)
+                             nil
+                             (let ((st (fd-fstat fifo-fd)))
+                               (if (and (vecp st) (fx= (fxand (at st 3) 61440) 4096))
+                                 (run-in-private-fifo fifo-fd fifo-path sh-str need-chdir setsid-bin kill-bin
+                                                      timeout-bin timeout-secs eval-bin corpus)
+                                 (progn (fd-close fifo-fd) nil)))))))))
+                  (progn
+                    (fd-unlinkat dfd "out" 0)
+                    (fd-close dfd)
+                    (fd-unlinkat base-fd subname 512)))))))
+        (fd-close base-fd)))))
+
+;; Pure-pipe fallback used when mkfifo or scratch dir is unavailable (or /bin/sh is absent).
+;; Emits an outer wrapper sentinel "\n__OC_WRAP_<wnonce> <rc>\n" before wrapper exit so drain-proc-all stops
+;; without waiting for EOF from detached setsid() stdout-holders.
+(def- exec-pipe-stream ((sh-bin (? str)) (need-chdir bool) (setsid-bin (? str)) (kill-bin (? str))
+                        (timeout-bin str) (timeout-secs i64)
+                        (eval-bin str) (corpus str)) -> (res/Result ChildRes str) (!io !fs-ro !exec !try)
+  (let* ((has-sh (not (null sh-bin)))
+         (sh-str (or sh-bin ""))
+         (use-pg (and has-sh (not (null setsid-bin)) (not (null kill-bin))))
+         (nonce (if has-sh (sh/rand-hex 12) ""))
+         (wnonce (if has-sh (sh/rand-hex 12) ""))
+         (wrap-line-pfx (if has-sh (cat "__OC_WRAP_" wnonce " ") ""))
+         (tail (if has-sh
+                 (list timeout-bin "-k" "0.5" "--" (str timeout-secs)
+                       sh-str "-c" (pipe-inner-script) "_" nonce
+                       eval-bin "--eval-file" corpus "--call" "main")
+                 (list timeout-bin "-k" "0.5" "--" (str timeout-secs)
+                       eval-bin "--eval-file" corpus "--call" "main")))
+         (argv (cond
+                 (use-pg (append (safe-sh-prefix sh-str need-chdir)
+                                 (append (list "-s" "--" (or setsid-bin "") (or kill-bin "")) tail)))
+                 (has-sh (append (safe-sh-prefix sh-str need-chdir)
+                                 (append (list "-s" "--") tail)))
+                 (t tail)))
+         (script (if use-pg
+                   (cat "exec 2>/dev/null\n"
+                        "setsid_bin=$1; kill_bin=$2; shift 2\n"
+                        "\"$setsid_bin\" \"$@\" </dev/null 2>/dev/null &\n"
+                        "pid=$!\n"
+                        "wait \"$pid\"\n"
+                        "rc=$?\n"
+                        "\"$kill_bin\" -s KILL -- -\"$pid\" 2>/dev/null || true\n"
+                        "trap '' PIPE\n"
+                        "printf '\\n__OC_WRAP_" wnonce " %d\\n' \"$rc\" 2>/dev/null || true\n"
+                        "exit \"$rc\"\n")
+                   (cat "exec 2>/dev/null\n"
+                        "\"$@\" </dev/null 2>/dev/null &\n"
+                        "pid=$!\n"
+                        "wait \"$pid\"\n"
+                        "rc=$?\n"
+                        "trap '' PIPE\n"
+                        "printf '\\n__OC_WRAP_" wnonce " %d\\n' \"$rc\" 2>/dev/null || true\n"
+                        "exit \"$rc\"\n")))
+         (t0 (sys-time-ns))
+         (h (proc-spawn argv))
+         (wr-try (if has-sh
+                   (rio/try-result (lambda () -> bool (progn (proc-write h script) (proc-write h nil) t)))
+                   (res/Ok t)))
+         (out-try (rio/try-result
+                    (lambda () -> (res/Result str str)
+                      (drain-proc-all h (if has-sh (fx+ (max-bytes) 128) (max-bytes)) wrap-line-pfx))))
+         (rc (proc-wait h))
+         (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (match wr-try
+      ((res/Err e) (res/Err (cat "[FAIL] failed launching alien-eval wrapper: " e)))
+      ((res/Ok _w)
+       (match out-try
+         ((res/Err e) (res/Err (cat "[FAIL] failed reading alien-eval output: " e)))
+         ((res/Ok out-r)
+          (match out-r
+            ((res/Err e) (res/Err e))
+            ((res/Ok raw-out)
+             (if has-sh
+               (finish-pipe-res raw-out nonce rc elapsed-ms timeout-secs)
+               (let ((timed-out (watchdog-timed-out-p rc nil elapsed-ms timeout-secs)))
+                 (res/Ok (make-childres rc raw-out "" timed-out))))))))))))
+
+;; Pipe/FIFO-backed fallback used ONLY when RLIMIT_FSIZE is below 64 KiB (zero regular-file writes).
+;; Prefers a private mode-0600 FIFO with non-blocking reads, outer wrapper sentinel, and monotonic deadline
+;; (exempt from RLIMIT_FSIZE) so detached setsid() stdout-holders cannot defeat --timeout; falls back to
+;; exec-pipe-stream with outer wrapper sentinel if mkfifo or scratch dir is unavailable.
+(def- exec-pipe-fallback ((sh-bin (? str)) (need-chdir bool) (setsid-bin (? str)) (kill-bin (? str))
+                          (timeout-bin str) (timeout-secs i64)
+                          (eval-bin str) (corpus str)) -> (res/Result ChildRes str) (!io !fs !fs-ro !exec !try !actors)
+  (let ((mkfifo-bin (if (null sh-bin) nil (find-mkfifo-bin))))
+    (if (and (not (null sh-bin)) (not (null mkfifo-bin)))
+      (let ((fifo-res (try-exec-fifo-backed (or sh-bin "") need-chdir setsid-bin kill-bin mkfifo-bin
+                                            timeout-bin timeout-secs eval-bin corpus)))
+        (if (not (null fifo-res))
+          fifo-res
+          (exec-pipe-stream sh-bin need-chdir setsid-bin kill-bin timeout-bin timeout-secs eval-bin corpus)))
+      (exec-pipe-stream sh-bin need-chdir setsid-bin kill-bin timeout-bin timeout-secs eval-bin corpus))))
+
+;; Run build/alien-eval on corpus with timeout, effective X_OK check, symlink refusal on corpus,
+;; normalized bare executable path, and bounded process-group output capture.
+(def- run-alien-eval ((eval-bin str) (corpus str) (timeout-secs i64)) -> (res/Result str str) (!io !fs !fs-ro !exec !try !actors)
+  (let ((eval-path (normalize-exec-path eval-bin))
+        (corpus-err (check-corpus-file corpus)))
+    (cond
+      ((not (regular-file-p eval-path))
+       (res/Err (cat "[FAIL] missing " eval-bin "; build alien-eval first")))
+      ((not (exec-file-ok-p eval-path))
+       (res/Err (cat "[FAIL] alien-eval is not executable: " eval-bin)))
+      ((not (null corpus-err))
+       (res/Err corpus-err))
+      (t
+       (let ((timeout-bin (find-timeout-bin))
+             (sh-bin (find-sh-bin))
+             (setsid-bin (find-setsid-bin))
+             (kill-bin (find-kill-bin))
+             (need-chdir (and (null (safe-cwd)) (abs-path-p eval-path) (abs-path-p corpus))))
+         (cond
+           ((null timeout-bin) (res/Err "[FAIL] timeout executable not found"))
+           ((and (fsize-admits-bytes-p 65536) (not (null sh-bin)))
+            (match (exec-file-backed sh-bin need-chdir setsid-bin kill-bin timeout-bin timeout-secs eval-path corpus)
+              ((res/Err e) (res/Err e))
+              ((res/Ok cr)
+               (cond
+                 ((childres-timed-out cr)
+                  (res/Err (cat "[FAIL] alien-eval timed out after " (str timeout-secs) "s on " corpus)))
+                 ((not (fx= (childres-rc cr) 0))
+                  (res/Err (cat "[FAIL] alien-eval on " corpus " failed (exit " (str (childres-rc cr)) "): "
+                                (childres-err cr))))
+                 (t (res/Ok (childres-out cr)))))))
+           (t
+            (match (exec-pipe-fallback sh-bin need-chdir setsid-bin kill-bin timeout-bin timeout-secs eval-path corpus)
+              ((res/Err e) (res/Err e))
+              ((res/Ok cr)
+               (cond
+                 ((childres-timed-out cr)
+                  (res/Err (cat "[FAIL] alien-eval timed out after " (str timeout-secs) "s on " corpus)))
+                 ((not (fx= (childres-rc cr) 0))
+                  (res/Err (cat "[FAIL] alien-eval on " corpus " failed (exit " (str (childres-rc cr)) ")")))
+                 (t (res/Ok (childres-out cr)))))))))))))
+
+;; ---- Orchestrate all three oracle checks ----
+
+;; Resolve a path option: explicit value wins, otherwise join rel onto root.
+(def- resolve-path ((explicit str) (root (? str)) (rel str)) -> (res/Result str str)
+  (cond
+    ((not (equal explicit "")) (res/Ok explicit))
+    ((not (null root)) (res/Ok (sh/path-join root rel)))
+    (t (res/Err (cat "[FAIL] cannot locate repository root for " rel "; pass --root DIR or explicit paths")))))
+
+;; Run all three oracle verifications and return Ok(pass-line) or Err(diagnostic).
+(def- run-checks ((a core/Args)) -> (res/Result str str) (!io !fs !fs-ro !exec !try !actors)
+  (let* ((need-root (or (equal (core/args-expected a) "")
+                        (equal (core/args-wasm-values a) "")
+                        (equal (core/args-results a) "")
+                        (equal (core/args-alien-eval a) "")))
+         (root (if need-root (resolve-root (core/args-root a)) nil)))
+    (match (resolve-path (core/args-expected a) root "tests/regress/codegen/u64_alu_test.expected")
+      ((res/Err e) (res/Err e))
+      ((res/Ok exp-path)
+       (match (resolve-path (core/args-wasm-values a) root "bench/u64/u64_wasm_values.aln")
+         ((res/Err e) (res/Err e))
+         ((res/Ok wasm-path)
+          (match (resolve-path (core/args-results a) root "bench/u64/results.json")
+            ((res/Err e) (res/Err e))
+            ((res/Ok res-path)
+             (match (resolve-path (core/args-alien-eval a) root "build/alien-eval")
+               ((res/Err e) (res/Err e))
+               ((res/Ok eval-path)
+                (match (read-regular-file exp-path "tests/regress/codegen/u64_alu_test.expected")
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok exp-text)
+                   (match (core/check-regress-expected "tests/regress/codegen/u64_alu_test.expected" exp-text)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok _ok1)
+                      (match (run-alien-eval eval-path wasm-path (core/args-timeout a))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok wasm-out)
+                         (match (core/check-wasm-values-output wasm-out)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok _ok2)
+                            (match (read-regular-file res-path "bench/u64/results.json")
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok res-text)
+                               (match (core/check-results-json res-text)
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok _ok3) (res/Ok (core/pass-line))))))))))))))))))))))))
+
+;; Strip trailing LF bytes from runtime error strings.
+(def- strip-trailing-nl ((s str) (n i64)) -> str
+  (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10))
+    (strip-trailing-nl s (fx- n 1))
+    (sub s 0 n)))
+
+;; CLI entry point: 0 on pass/help, 1 on oracle/IO error, 2 on CLI error.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (match (core/parse-args (cdr (sys-argv)))
+    ((core/Help) (emit-stdout (core/help-text)))
+    ((core/Bad msg) (emit-stderr (cat (core/usage-text) "\noracle_check.aln: error: " msg) 2))
+    ((core/Run a)
+     (match (rio/try-result (lambda () -> (res/Result str str) (run-checks a)))
+       ((res/Ok r)
+        (match r
+          ((res/Ok line) (emit-stdout line))
+          ((res/Err e) (emit-stderr (strip-trailing-nl e (len e)) 1))))
+       ((res/Err e) (emit-stderr (cat "[FAIL] " (strip-trailing-nl e (len e))) 1))))))

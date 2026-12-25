@@ -113,11 +113,12 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 271 modules in `COMPILER_MODULES` (`251` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
 - **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite
-  ([`tests/run_quick_tests.aln`](../tests/run_quick_tests.aln), `QUICK_TEST_JOBS=4` default) covering core
-  `alien-test` phases, core `lib/` suites, the full AlienDB runner, AlienDW, AlienBrowser, AlienWeb,
-  AlienMVC, AlienACR, AlienFS, and AlienNet inside `--network=none` containers (loopback `127.0.0.1` only,
-  zero external network or DNS calls; typical warm-build target at `QUICK_TEST_JOBS=4` is ~2 to 3 minutes
-  wall time and ~1.5 GiB peak process RSS).
+  ([`tests/u64/oracle_check_test.aln`](../tests/u64/oracle_check_test.aln) and
+  [`tests/run_quick_tests.aln`](../tests/run_quick_tests.aln), `QUICK_TEST_JOBS=4` default) covering the Pure-Alien
+  `u64` ALU exact-integer oracle, core `alien-test` phases, core `lib/` suites, the full AlienDB runner, AlienDW,
+  AlienBrowser, AlienWeb, AlienMVC, AlienACR, AlienFS, and AlienNet inside `--network=none` containers (loopback
+  `127.0.0.1` only, zero external network or DNS calls; typical warm-build target at `QUICK_TEST_JOBS=4` is ~2 to 3
+  minutes wall time and ~1.5 GiB peak process RSS).
 - **`make test-mt`:** Runs multi-target smoke checks (swarm selftest, seeded multi-target differential oracle, Win64 SIMD spill, and native macOS host/SDK checks on Darwin).
 - **`make test-air-m5a`:** Runs [`tests/air/run_air_m5a_selftest.aln`](../tests/air/run_air_m5a_selftest.aln) (`air-m5a-selftest`): verifies all 79 AArch64 AIR M5A checks including the 34 offline parity fixtures under [`tests/air_m5a_parity/`](../tests/air_m5a_parity/) and NEON execution fixture under [`tests/air_m5a_neon/`](../tests/air_m5a_neon/).
 - **`make test-darwin-full`:** On Apple Silicon macOS hosts, runs a cold bootstrap verifying byte-exact Stage-2 == Stage-3 Mach-O objects, `alien-test --only 0`, `make render-src`, and portable `build/alien-test` suites.
