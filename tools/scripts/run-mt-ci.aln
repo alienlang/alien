@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/run-mt-ci.aln -- Parallel Multi-Target CI test runner
-;;; Discovers every executable `*_test.aln` or `*_test.als` (first line mentions `alien-run`) at any depth under `--dir`
-;;; (default `tests/multi_target`), schedules known long-pole suites first to avoid tail stalls, executes them in parallel via `sh/run-parallel`, verifies 1-to-1 job/result identity, and
-;;; prints clean `::group::` diagnostics.
+;;; Discovers every +x `*_test.aln` or `*_test.als` whose line 1 is a `#!` shebang mentioning
+;;; `alien-run` at any depth under `--dir` (default `tests/multi_target`), schedules known
+;;; long-pole suites first to avoid tail stalls, runs them in parallel via `sh/run-parallel`,
+;;; verifies 1-to-1 job/result identity, and prints clean `::group::` diagnostics.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tools/scripts/run-mt-ci.aln [--jobs N] [--shard I/N] [--no-skip]
 
@@ -50,13 +51,16 @@
       (sub line 0 (fx- n 1))
       line)))
 
-;; True when file `path` starts with a shebang/header line referencing `alien-run`; fails closed if unreadable.
+;; True when `path` is +x and line 1 is a `#!` shebang with `alien-run`; fails if unreadable.
 (def- executable-mt-suite-p ((path str)) -> bool (!fs-ro !try)
   (let ((tr (xa-try (lambda () -> str (read-file path)))))
     (if (not (eq (at tr 0) 'ok))
       (error (cat "run-mt-ci: failed to read suite " path ": " (str (at tr 1))))
       (let ((txt (at tr 1)))
-        (and (stringp txt) (fx> (len txt) 0) (s/contains (first-line txt) "alien-run"))))))
+        (if (and (sh/exec-p path) (stringp txt) (fx> (len txt) 0))
+          (let ((line (first-line txt)))
+            (and (s/starts-with line "#!") (s/contains line "alien-run")))
+          nil)))))
 
 ;; Kind of `path` from one no-follow lstat: `dir`, `file`, `link` (never followed), or `other`. A failed lstat is an
 ;; error, because the entry could be a folder with suites in it.
@@ -73,15 +77,17 @@
     ((or (equal (car ents) ".") (equal (car ents) "..")) (push-entries dir (cdr ents) work))
     (t (push-entries dir (cdr ents) (cons (sh/path-join dir (car ents)) work)))))
 
-;; Sorted `*_test.aln` / `*_test.als` files at any depth, hidden folders included, whose first line mentions `alien-run`. An
-;; unreadable directory or suite, a symlink, or a non-regular `*_test.{aln,als}` entry is an error. The only suites left out
-;; are those whose first line does not mention `alien-run`.
+;; Sorted +x `*_test.aln` / `*_test.als` files at any depth, hidden folders included, whose
+;; line 1 is a `#!` shebang mentioning `alien-run`. An unreadable directory or suite, a
+;; symlink, or a non-regular `*_test.{aln,als}` entry is an error. The only suites left out
+;; are those that are not +x or lack a line-1 `#!` shebang mentioning `alien-run`.
 (def- collect-suites-loop ((work (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
   (if (null work)
     (s/sort-strings acc)
     (let* ((path (car work))
            (kind (entry-kind path))
-           (suite (or (s/ends-with path "_test.aln") (s/ends-with path "_test.als"))))
+           (lo (string-downcase path))
+           (suite (or (s/ends-with lo "_test.aln") (s/ends-with lo "_test.als"))))
       (cond
         ((eq kind 'dir)
          (let ((ents (sys-readdir-result path)))
