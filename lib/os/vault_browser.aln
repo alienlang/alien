@@ -183,11 +183,7 @@
                      ;; Raw live browser domain generation (never fabricate gen=1 if dom=5 is dead!)
                      (live-bgen (vl/vlt-k-dom-gen (vb/vaultbroker-kernel b2) (ui/VLT-DOM-BROWSER)))
                      (live-sep (if snap-ok (ctx-sink-id live-ctx) 0))
-                     (live-pver (let ((s2 (vb/vaultbroker-session b2)))
-                                  (if (null s2) 0
-                                    (match (vs/vlt-store-open-entry s2 (abi/vaultwirerecord-entry-id rec))
-                                      ((res/Err _e) 0)
-                                      ((res/Ok r2) (abi/vaultwirerecord-policy-ver (car r2))))))))
+                     (live-pver (vb/vlt-b-live-pver b2 (abi/vaultwirerecord-entry-id rec))))
                 ;; Phase 3: Root 17 final bounded publication cut!
                 (match (vl/vlt-k-phase3-publish-commit
                          (vb/vaultbroker-kernel b2) (vl/vaultpublishtoken-pub-id pt) caller-dom staged

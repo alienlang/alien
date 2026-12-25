@@ -29,7 +29,7 @@
     vlt-b-ui-delete
     vlt-b-ui-reveal
     vlt-b-ui-rotate-passphrase!
-    vlt-b-phase2-stage
+    vlt-b-phase2-stage vlt-b-live-pver
     vlt-b-os-cred-use)
 
   ;; Combined dom = 1 kernel authority + dom = 18 vaultd broker state (single-process testbed & Wasm).
@@ -48,6 +48,25 @@
   (def vlt-b-set-store-busy ((b VaultBroker) (busy bool)) -> VaultBroker
     (make-vaultbroker (vaultbroker-kernel b) (vaultbroker-backend b)
                       (vaultbroker-session b) busy (vaultbroker-last-wipe-acked b)))
+
+  ;; Secret releases require STORE-READY: an uncertain or failed store blocks them until reconciled (Section 4.2).
+  (def- store-ready-p ((b VaultBroker)) -> bool
+    (fx= (vs/vaultslotbackend-status (vaultbroker-backend b)) (vs/STORE-READY)))
+
+  ;; Failed-commit result: keeps the authoritative (possibly STORE-UNCERTAIN) backend so callers cannot write past it.
+  (def- commit-err ((b VaultBroker) (k vl/VaultKernel) (ce vs/VaultStoreCommitErr)) -> (pair VaultBroker abi/VaultCommittedErr)
+    (let ((ind (vs/vaultstorecommiterr-indeterminate ce)))
+      (cons (make-vaultbroker k (vs/vaultstorecommiterr-backend ce) (vaultbroker-session b)
+                              (vaultbroker-store-busy b) (vaultbroker-last-wipe-acked b))
+            (abi/make-vaultcommittederr (if ind "ERR_STATE" "ERR_IO") (vs/vaultstorecommiterr-msg ce) ind))))
+
+  ;; Live policy_ver of entry eid for the Phase-3 cut; 0 (never valid) if locked, missing or not STORE-READY.
+  (def vlt-b-live-pver ((b VaultBroker) (eid i64)) -> i64
+    (let ((sess (vaultbroker-session b)))
+      (if (or (null sess) (not (store-ready-p b))) 0
+        (match (vs/vlt-store-open-entry sess eid)
+          ((res/Err _e) 0)
+          ((res/Ok re) (abi/vaultwirerecord-policy-ver (car re)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Genesis, Two-Phase Unlock (Root 6 + Root 18) & Out-of-Band Lock Wipe
@@ -181,13 +200,7 @@
                                                       (vaultbroker-last-wipe-acked b))
                                     (abi/make-vaultcommittederr "ERR_PERM" "create denied by Root 7" nil)))
                      (match (vs/vlt-store-create-entry-ex (vaultbroker-backend b) sess ent rng)
-                       ((res/Err ce)
-                        (res/Err (cons (make-vaultbroker k1 (vs/vaultstorecommiterr-backend ce) sess nil
-                                                         (vaultbroker-last-wipe-acked b))
-                                       (abi/make-vaultcommittederr
-                                         (if (vs/vaultstorecommiterr-indeterminate ce) "ERR_STATE" "ERR_IO")
-                                         (vs/vaultstorecommiterr-msg ce)
-                                         (vs/vaultstorecommiterr-indeterminate ce)))))
+                       ((res/Err ce) (res/Err (commit-err b k1 ce)))
                        ((res/Ok cr-out)
                         (let ((eid (car (car cr-out)))
                               (be1 (cdr (car cr-out)))
@@ -199,15 +212,17 @@
   (def vlt-b-ui-update-meta ((b VaultBroker) (caller-dom i64) (caller-gen i64)
                              (eid i64) (new-label str) (new-group-id i64) (now-ms i64)
                              (rng (fn (i64 str) (res/Result str str))))
-      -> (res/Result VaultBroker str)
+      -> (res/Result VaultBroker (pair VaultBroker abi/VaultCommittedErr))
     (let ((k (vaultbroker-kernel b))
           (sess (vaultbroker-session b)))
       (cond
-        ((not (vl/vlt-k-svc-vault-ui-req-ok k caller-dom caller-gen)) (res/Err "ERR_RIGHTS: svc-vault-ui-req denied"))
-        ((or (not (vl/vlt-k-unlocked-ok-p k)) (null sess) (vaultbroker-store-busy b)) (res/Err "ERR_STATE: vault locked"))
+        ((not (vl/vlt-k-svc-vault-ui-req-ok k caller-dom caller-gen))
+         (res/Err (cons b (abi/make-vaultcommittederr "ERR_RIGHTS" "svc-vault-ui-req denied" nil))))
+        ((or (not (vl/vlt-k-unlocked-ok-p k)) (null sess) (vaultbroker-store-busy b))
+         (res/Err (cons b (abi/make-vaultcommittederr "ERR_STATE" "vault locked" nil))))
         (t
          (match (vs/vlt-store-open-entry sess eid)
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_NOENT" e nil))))
            ((res/Ok re)
             (let* ((rec (car re)) (old (cdr re))
                    (cat (abi/vaultplainentry-category old))
@@ -216,7 +231,8 @@
                           caller-dom 0 (ui/VLT-OP-UPDATE-META) 1 cat cat (abi/vaultplainentry-cred-kind old)
                           del del 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0)))
               (if (not ok7)
-                (res/Err "ERR_PERM: OS or delegable entry requires SYSTGT-VAULT-ACTION(7) receipt")
+                (res/Err (cons b (abi/make-vaultcommittederr
+                                   "ERR_PERM" "OS or delegable entry requires SYSTGT-VAULT-ACTION(7) receipt" nil)))
                 (let ((patched (abi/make-vaultplainentry
                                  cat (abi/vaultplainentry-cred-kind old) (abi/vaultplainentry-conf-cls old)
                                  0 new-group-id (abi/vaultplainentry-rec-flags old) now-ms
@@ -232,7 +248,7 @@
                                  (abi/vaultplainentry-secret old))))
                   (match (vs/vlt-store-update-entry-ex (vaultbroker-backend b) sess eid
                                                        (abi/vaultwirerecord-policy-ver rec) t patched rng)
-                    ((res/Err ce) (res/Err (vs/vaultstorecommiterr-msg ce)))
+                    ((res/Err ce) (res/Err (commit-err b k ce)))
                     ((res/Ok p)
                      (res/Ok (make-vaultbroker (vl/vlt-k-merge-dom19-prov k) (car p) (cdr p) nil
                                                (vaultbroker-last-wipe-acked b))))))))))))))
@@ -284,13 +300,7 @@
                            (match (vs/vlt-store-update-entry-ex
                                     (vaultbroker-backend b) sess eid
                                     (abi/vaultwirerecord-policy-ver old-rec) nil new-ent rng)
-                             ((res/Err ce)
-                              (res/Err (cons (make-vaultbroker k1 (vs/vaultstorecommiterr-backend ce) sess nil
-                                                               (vaultbroker-last-wipe-acked b))
-                                             (abi/make-vaultcommittederr
-                                               (if (vs/vaultstorecommiterr-indeterminate ce) "ERR_STATE" "ERR_IO")
-                                               (vs/vaultstorecommiterr-msg ce)
-                                               (vs/vaultstorecommiterr-indeterminate ce)))))
+                             ((res/Err ce) (res/Err (commit-err b k1 ce)))
                              ((res/Ok p)
                               (res/Ok (make-vaultbroker (vl/vlt-k-merge-dom19-prov k1) (car p) (cdr p) nil
                                                         (vaultbroker-last-wipe-acked b))))))))))))))))))))
@@ -337,13 +347,7 @@
                                        (abi/make-vaultcommittederr "ERR_PERM" "delete denied by Root 7" nil)))
                         (match (vs/vlt-store-delete-entry-ex (vaultbroker-backend b) sess eid
                                                              (abi/vaultwirerecord-policy-ver (car re)) rng)
-                          ((res/Err ce)
-                           (res/Err (cons (make-vaultbroker k1 (vs/vaultstorecommiterr-backend ce) sess nil
-                                                            (vaultbroker-last-wipe-acked b))
-                                          (abi/make-vaultcommittederr
-                                            (if (vs/vaultstorecommiterr-indeterminate ce) "ERR_STATE" "ERR_IO")
-                                            (vs/vaultstorecommiterr-msg ce)
-                                            (vs/vaultstorecommiterr-indeterminate ce)))))
+                          ((res/Err ce) (res/Err (commit-err b k1 ce)))
                           ((res/Ok p)
                            (res/Ok (make-vaultbroker (vl/vlt-k-merge-dom19-prov k1) (car p) (cdr p) nil
                                                      (vaultbroker-last-wipe-acked b))))))))))))))))))
@@ -357,8 +361,8 @@
       (cond
         ((not (vl/vlt-k-svc-vault-ui-req-ok k0 caller-dom caller-gen))
          (res/Err (cons b (abi/make-vaultcommittederr "ERR_RIGHTS" "svc-vault-ui-req denied" nil))))
-        ((or (not (vl/vlt-k-unlocked-ok-p k0)) (null sess))
-         (res/Err (cons b (abi/make-vaultcommittederr "ERR_STATE" "vault locked" nil))))
+        ((or (not (vl/vlt-k-unlocked-ok-p k0)) (null sess) (not (store-ready-p b)))
+         (res/Err (cons b (abi/make-vaultcommittederr "ERR_STATE" "vault locked or store not ready" nil))))
         (t
          (match (vs/vlt-store-open-entry sess eid)
            ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_NOENT" e nil))))
@@ -499,8 +503,8 @@
     (let ((sess (vaultbroker-session b))
           (eid (vl/vaultpublishtoken-entry-id pub))
           (mode (vl/vaultpublishtoken-auth-mode pub)))
-      (if (null sess)
-        (res/Err (cons b "ERR_STATE: vault locked during Phase 2"))
+      (if (or (null sess) (not (store-ready-p b)))
+        (res/Err (cons b "ERR_STATE: vault locked or store not ready during Phase 2"))
         (match (vs/vlt-store-open-entry sess eid)
           ((res/Err e) (res/Err (cons b e)))
           ((res/Ok re)
@@ -570,8 +574,8 @@
     (let ((k (vaultbroker-kernel b))
           (sess (vaultbroker-session b))
           (cgen (vl/vlt-k-dom-gen (vaultbroker-kernel b) caller-dom)))
-      (if (or (not (vl/vlt-k-unlocked-ok-p k)) (null sess))
-        (res/Err "ERR_STATE: vault locked")
+      (if (or (not (vl/vlt-k-unlocked-ok-p k)) (null sess) (not (store-ready-p b)))
+        (res/Err "ERR_STATE: vault locked or store not ready")
         (match (vs/vlt-store-open-entry sess eid)
           ((res/Err e) (res/Err e))
           ((res/Ok re)

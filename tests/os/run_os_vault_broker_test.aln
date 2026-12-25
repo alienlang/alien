@@ -54,6 +54,15 @@
 (def- id-k ((k vl/VaultKernel)) -> vl/VaultKernel k)
 (def- id-b ((b vb/VaultBroker)) -> vb/VaultBroker b)
 
+;; Same broker over the given storage backend.
+(def- with-be ((b vb/VaultBroker) (be vs/VaultSlotBackend)) -> vb/VaultBroker
+  (vb/make-vaultbroker (vb/vaultbroker-kernel b) be (vb/vaultbroker-session b)
+                       (vb/vaultbroker-store-busy b) (vb/vaultbroker-last-wipe-acked b)))
+
+;; Lost CAS acknowledgment: the store becomes STORE-UNCERTAIN (also used as a mid-flight Phase-2 -> Phase-3 hook).
+(def- mark-unc ((b vb/VaultBroker)) -> vb/VaultBroker
+  (with-be b (vs/vlt-backend-mark-uncertain (vb/vaultbroker-backend b))))
+
 ;; Test policy with fast KDF, agents={13, 8, 9, 10}, certified app sink dom=6 (alien-pic, disjoint!).
 (def- mk-test-policy () -> abi/VaultPolicy
   (abi/make-vaultpolicy
@@ -418,8 +427,9 @@
          ;; === PATH 4: OS Credentials (Root 15) ===
          (t7 (chk t6 (and (res/err-p (vb/vlt-b-os-cred-use b3 43 4 42 1 0 "" nil rng))
                           (res/err-p (vb/vlt-b-os-cred-use b3 42 4 42 1 0 "" t rng))
+                          (res/err-p (vb/vlt-b-os-cred-use (mark-unc b3) 43 4 42 1 0 "" t rng))
                           (equal (cdr (res/ok-val (vb/vlt-b-os-cred-use b3 43 4 42 1 0 "" t rng))) "wpa3-psk-12345678"))
-                  "Path 4 OS Wi-Fi gated on PREREQ-WL + DOM-WLAND(43) exact prof_id=42"))
+                  "Path 4 OS Wi-Fi gated on PREREQ-WL + DOM-WLAND(43) exact prof_id=42 + STORE-READY"))
          ;; Finally run paused Phase-2 mid-flight lock fence (really wipes live SecretSlot VMK!)
          (br-mid-lock (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx bctx 13000 13000 13000
                         (lambda ((bb vb/VaultBroker)) -> vb/VaultBroker (vb/vlt-b-lock-fence! bb 13050 nil)) rng))
@@ -503,10 +513,11 @@
                (res/err-p (vnh/vlt-net-host-blind-send b1 lid 13 req-ok ncap-quota tls-ok 105000 1 1 1 id-b noop-send rng))
                (res/err-p (vnh/vlt-net-host-blind-send b1 lid 13 req-ok ncap-badport tls-ok 105000 1 1 1 id-b noop-send rng))
                (res/err-p r-mid-close)
+               (res/err-p (vnh/vlt-net-host-blind-send b1 lid 13 req-ok ncap-ok tls-ok 105000 1 1 1 mark-unc noop-send rng))
                (not (null ind-ce))
                (equal (abi/vaultcommittederr-code ind-ce) "ERR_NET_RESET")
                (abi/vaultcommittederr-indeterminate ind-ce))
-             "Path 2 blocks Wasm ERR_NOSYS, %2e, prefix, headers, taint, tls3, exact quota, bad port, Phase-3 close & maps ERR_NET_RESET")))
+             "Path 2 blocks Wasm ERR_NOSYS, %2e, prefix, headers, taint, tls3, exact quota, bad port, Phase-3 close/STORE-UNCERTAIN & maps ERR_NET_RESET")))
     t3))
 
 ;; Path 3 tests: certified app sink dom=6, op_mask scoping (RT-10), nonce32, replay, policy_ep & lock retirement!
@@ -529,8 +540,9 @@
                                        (vas/vaultappchallenge-sink-ep (cdr ic-bad))
                                        (vas/vaultappchallenge-nonce32 (cdr ic-bad)) 1 205000 id-b rng))
                           (res/err-p (vas/vlt-app-blind-handoff b1 st1 lid 13 sep1 (cr/sha256 "wrong-nonce") 1 205000 id-b rng))
+                          (res/err-p (vas/vlt-app-blind-handoff b1 st1 lid 13 sep1 n1 3 205000 mark-unc rng))
                           (res/err-p (vas/vlt-app-blind-handoff b1 st1 lid 13 sep1 n1 2 205000 id-b rng)))
-                  "Path 3 rejects tampered module_cid, wrong nonce32 & escalated op_mask=2"))
+                  "Path 3 rejects tampered module_cid, wrong nonce32, escalated op_mask=2 & Phase-3 STORE-UNCERTAIN"))
          ;; Certified handoff requesting op-mask=3 gets narrowed to lease.method_mask=1!
          (ho (res/ok-val (vas/vlt-app-blind-handoff b1 st1 lid 13 sep1 n1 3 205000 id-b rng)))
          (b2 (car (car ho))) (st2 (cdr (car ho))) (sref (cdr ho))
@@ -672,6 +684,88 @@
                          (create-fenced-p (car pe) ent rng)
                          (res/ok-p (run b1)))))))
 
+;; Phase 2 is refused while the store is uncertain and works again after digest reconciliation.
+(def- stage-unc-fenced-p ((b vb/VaultBroker) (kp (pair vl/VaultKernel vl/VaultPublishToken)) (cid str) (chal str)
+                          (rng (fn (i64 str) (res/Result str str)))) -> bool
+  (let* ((bu (vb/make-vaultbroker (car kp) (vs/vlt-backend-mark-uncertain (vb/vaultbroker-backend b))
+                                  (vb/vaultbroker-session b) nil t))
+         (br (with-be bu (res/ok-val (vs/vlt-backend-reconcile-uncertain (vb/vaultbroker-backend bu)))))
+         (run (lambda ((bx vb/VaultBroker))
+                      -> (res/Result (pair vb/VaultBroker vl/VaultStagedPayload) (pair vb/VaultBroker str))
+                (vb/vlt-b-phase2-stage bx (cdr kp) 59000 59500 "bank.example" "https://bank.example" chal cid nil rng))))
+    (and (equal (match (run bu) ((res/Err pe) (cdr pe)) ((res/Ok _r) ""))
+                "ERR_STATE: vault locked or store not ready during Phase 2")
+         (res/ok-p (run br)))))
+
+;; Label of entry eid after digest reconciliation and a fresh unlock, i.e. what the authoritative backend holds.
+(def- label-after-reconcile ((b vb/VaultBroker) (eid i64) (rng (fn (i64 str) (res/Result str str)))) -> str
+  (let* ((be (res/ok-val (vs/vlt-backend-reconcile-uncertain (vb/vaultbroker-backend b))))
+         (s1 (res/ok-val (vs/vlt-store-unlock be (vl/vaultkernel-policy (vb/vaultbroker-kernel b)) "BusyPass#1" rng))))
+    (abi/vaultplainentry-label (cdr (res/ok-val (vs/vlt-store-open-entry s1 eid))))))
+
+;; An indeterminate receipted DELETE keeps its receipt burned: after reconcile the token cannot be replayed.
+(def- delete-unc-burned-p ((b vb/VaultBroker) (tlv str) (rng (fn (i64 str) (res/Result str str)))) -> bool
+  (let* ((gt (res/ok-val (grant-action-tok b 19 602 1 1 (ui/VLT-OP-DELETE) (cr/sha256 tlv) (cr/sha256 "") 2000)))
+         (del (lambda ((bx vb/VaultBroker)) -> (res/Result vb/VaultBroker (pair vb/VaultBroker abi/VaultCommittedErr))
+                (vb/vlt-b-ui-delete bx 19 1 1 (cdr gt) rng))))
+    (match (del (with-be (car gt) (vs/vlt-backend-set-cas-mode (vb/vaultbroker-backend b) (vs/CAS-MODE-UNCERTAIN-BEFORE))))
+      ((res/Ok _b) nil)
+      ((res/Err be)
+       (let ((ready (res/ok-val (vs/vlt-backend-reconcile-uncertain (vb/vaultbroker-backend (car be))))))
+         (and (abi/vaultcommittederr-indeterminate (cdr be))
+              (res/err-p (del (with-be (car be) ready)))
+              (res/ok-p (del (with-be (car gt) ready)))))))))
+
+;; One check per PREPARED token, covering every Phase-2 auth_mode.
+(def- run-stage-unc-tests ((t0 (pair i64 i64)) (b vb/VaultBroker) (kps (list (pair vl/VaultKernel vl/VaultPublishToken)))
+                           (cid str) (chal str) (rng (fn (i64 str) (res/Result str str)))) -> (pair i64 i64) !io
+  (if (null kps) t0
+    (run-stage-unc-tests
+      (chk t0 (stage-unc-fenced-p b (car kps) cid chal rng)
+           (cat "STORE-UNCERTAIN: Phase-2 stage blocked until reconciled, auth_mode="
+                (str (vl/vaultpublishtoken-auth-mode (cdr (car kps))))))
+      b (cdr kps) cid chal rng)))
+
+;; An indeterminate UPDATE-META must return the authoritative STORE-UNCERTAIN broker so later writes fail closed.
+;; want is the label the reconciled store must hold: the old one before the anchor write, the new one after it.
+(def- meta-unc-p ((b vb/VaultBroker) (eid i64) (mode i64) (want str) (ent abi/VaultPlainEntry)
+                  (rng (fn (i64 str) (res/Result str str)))) -> bool
+  (match (vb/vlt-b-ui-update-meta
+           (with-be b (vs/vlt-backend-set-cas-mode (vb/vaultbroker-backend b) mode)) 19 1 eid "Renamed" 2 1100 rng)
+    ((res/Ok _b) nil)
+    ((res/Err be)
+     (and (fx= (vs/vaultslotbackend-status (vb/vaultbroker-backend (car be))) (vs/STORE-UNCERTAIN))
+          (equal (abi/vaultcommittederr-code (cdr be)) "ERR_STATE")
+          (abi/vaultcommittederr-indeterminate (cdr be))
+          (equal (label-after-reconcile (car be) eid rng) want)
+          (res/err-p (vb/vlt-b-ui-create (car be) 19 1 ent 0 rng))
+          (res/err-p (vb/vlt-b-ui-update-meta (car be) 19 1 eid "Again" 2 1200 rng))))))
+
+;; Section 4.2: STORE-UNCERTAIN blocks reveals and blind releases at Phase 2 and at the Phase-3 cut until reconciled.
+(def- run-store-uncertain-tests ((t0 (pair i64 i64)) (b vb/VaultBroker) (bl vb/VaultBroker) (lid i64)
+                                 (bctx vbr/VaultBrowserCtx) (kps (list (pair vl/VaultKernel vl/VaultPublishToken)))
+                                 (cid str) (chal str) (e-new abi/VaultPlainEntry)
+                                 (rng (fn (i64 str) (res/Result str str)))) -> (pair i64 i64) !io
+  (let* ((t1 (run-stage-unc-tests t0 b kps cid chal rng))
+         (auth (lambda ((bx vb/VaultBroker) (mid (fn (vb/VaultBroker) vb/VaultBroker))) -> bool
+                 (res/ok-p (vbr/vlt-browser-blind-auth bx lid 13 bctx bctx 12000 12000 12000 mid rng))))
+         (t2 (chk t1 (and (auth bl id-b) (not (auth (mark-unc bl) id-b)))
+                  "STORE-UNCERTAIN: browser blind auth releases no credential"))
+         (t3 (chk t2 (not (auth bl mark-unc))
+                  "STORE-UNCERTAIN: browser Phase-3 cut blocked when the store turns uncertain mid-flight"))
+         (tlv (res/ok-val (abi/vlt-encode-entry-tlv (cdr (res/ok-val (vs/vlt-store-open-entry (req-sess b) 1))))))
+         (gt (res/ok-val (grant-action-tok b 19 601 1 1 (ui/VLT-OP-REVEAL) (cr/sha256 tlv) (cr/sha256 "") 2000)))
+         (reveal (lambda ((bx vb/VaultBroker)) -> bool
+                   (res/ok-p (vb/vlt-b-ui-reveal bx 19 1 1 (cdr gt) 2000 2000 id-k))))
+         (t4 (chk t3 (and (reveal (car gt)) (not (reveal (mark-unc (car gt)))))
+                  "STORE-UNCERTAIN: receipted reveal blocked"))
+         (t5 (chk t4 (delete-unc-burned-p b tlv rng)
+                  "STORE-UNCERTAIN: indeterminate DELETE keeps its receipt burned after reconcile"))
+         (cn (res/ok-val (vb/vlt-b-ui-create b 19 1 e-new 0 rng))))
+    (chk t5 (and (meta-unc-p (car cn) (cdr cn) (vs/CAS-MODE-UNCERTAIN-BEFORE) "New" e-new rng)
+                 (meta-unc-p (car cn) (cdr cn) (vs/CAS-MODE-UNCERTAIN-AFTER) "Renamed" e-new rng))
+         "STORE-UNCERTAIN: UPDATE-META returns the uncertain broker (pre/post-anchor) and later writes fail closed")))
+
 ;; Regression: stage-with-custody and genesis dropped a held VaultStoreLock, letting CREATE race the lock holder.
 (def- run-store-busy-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
   (let* ((rng (mk-rng "store-busy"))
@@ -740,8 +834,10 @@
          (bctx (vbr/make-vaultbrowserctx 10 1 1 1 1 1 (ui/VLT-CTL-PASSWORD) "https://github.com" "github.com"
                  "https://github.com" "/session" t t t t nil 0 "" "" nil nil 0))
          (e2e (vbr/vlt-browser-blind-auth (vb/vlt-b-set-store-busy (car g1) t) lid1 13 bctx bctx 12000 12000 12000 id-b rng)))
-    (chk t6 (match e2e ((res/Err _e) nil) ((res/Ok r) (create-fenced-p (car r) e-new rng)))
-         "store-busy: end-to-end browser blind auth keeps VaultStoreLock")))
+    (run-store-uncertain-tests
+      (chk t6 (match e2e ((res/Err _e) nil) ((res/Ok r) (create-fenced-p (car r) e-new rng)))
+           "store-busy: end-to-end browser blind auth keeps VaultStoreLock")
+      b1 (car g1) lid1 bctx (list kp1 kp2 kp3 kp4 kp5) cid chal e-new rng)))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((t0 (cons 0 0))
