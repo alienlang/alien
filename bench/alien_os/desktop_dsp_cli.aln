@@ -1,0 +1,155 @@
+;;; bench/alien_os/desktop_dsp_cli.aln -- Command line and Chromium pin policy for the desktop DSP bench.
+;;; Pure (--caps none). An absent option is the empty string, which no option accepts as a value.
+
+(module desktop_dsp_cli
+  (export Opts opts-wasm opts-out-json opts-self-test opts-require-browser
+          Pins make-pins pins-sha pins-version
+          parse-args validate-pins version-error self-test-error)
+  (import result :as res)
+
+  ;; Parsed command line.
+  (struct Opts (wasm str) (out-json str) (self-test bool) (require-browser bool) (pin-sha str) (pin-version str))
+
+  ;; Validated Chromium pins (lowercase SHA-256 and a version prefix), or empty strings when unpinned.
+  (struct Pins (sha str) (version str))
+
+  ;; True for options that take a value.
+  (def- value-flag-p ((flag str)) -> bool
+    (or (equal flag "--wasm") (equal flag "--out-json")
+        (equal flag "--pin-chromium-sha256") (equal flag "--pin-chromium-version")))
+
+  ;; True for options that are bare switches.
+  (def- switch-p ((flag str)) -> bool
+    (or (equal flag "--self-test") (equal flag "--require-browser")))
+
+  ;; Collect options into seen, accepting --flag value and --flag=value and rejecting everything else.
+  (def- parse-loop ((args (list str)) (seen (map str str))) -> (res/Result (map str str) str)
+    (if (null args)
+      (res/Ok seen)
+      (let* ((raw (car args))
+             (rest (cdr args))
+             (eq-at (if (string-eq-at raw 0 "--") (string-find raw "=" 0) -1))
+             (flag (if (fx< eq-at 0) raw (sub raw 0 eq-at)))
+             (inline (fx>= eq-at 0)))
+        (cond
+          ((and (switch-p flag) (not inline)) (parse-loop rest (put seen flag "on")))
+          ((not (value-flag-p flag)) (res/Err (cat "Unknown or malformed argument: " raw)))
+          (inline
+           (if (fx= (fx+ eq-at 1) (len raw))
+             (res/Err (cat flag " requires a non-empty argument"))
+             (parse-loop rest (put seen flag (sub raw (fx+ eq-at 1) (len raw))))))
+          ((or (null rest) (equal (car rest) "") (string-eq-at (car rest) 0 "--"))
+           (res/Err (cat flag " requires a non-empty argument")))
+          (t (parse-loop (cdr rest) (put seen flag (car rest))))))))
+
+  ;; Parse the arguments that follow the program name.
+  (def parse-args ((args (list str))) -> (res/Result Opts str)
+    (match (parse-loop args (map))
+      ((res/Err e) (res/Err e))
+      ((res/Ok m)
+       (res/Ok (make-Opts (get-or m "--wasm" "") (get-or m "--out-json" "") (has m "--self-test")
+                          (has m "--require-browser") (get-or m "--pin-chromium-sha256" "")
+                          (get-or m "--pin-chromium-version" ""))))))
+
+  ;; True when s[i..] holds only lowercase hex digits.
+  (def- hex-from-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((c (byte s i)))
+          (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) (hex-from-p s (fx+ i 1))))))
+
+  ;; Count dot-separated decimal components of s from i, or -1 when any component is empty or not decimal.
+  (def- version-parts ((s str) (i i64) (digits i64) (parts i64)) -> i64
+    (cond
+      ((fx>= i (len s)) (if (fx> digits 0) (fx+ parts 1) -1))
+      ((and (fx= (byte s i) 46) (fx> digits 0)) (version-parts s (fx+ i 1) 0 (fx+ parts 1)))
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (version-parts s (fx+ i 1) (fx+ digits 1) parts))
+      (t -1)))
+
+  ;; Resolve pins from flags, then environment values, and enforce the shape and --require-browser rules.
+  (def validate-pins ((o Opts) (env-sha str) (env-version str)) -> (res/Result Pins str)
+    (let* ((sha (if (equal (opts-pin-sha o) "") env-sha (opts-pin-sha o)))
+           (low (string-downcase sha))
+           (version (if (equal (opts-pin-version o) "") env-version (opts-pin-version o)))
+           (parts (version-parts version 0 0 0)))
+      (cond
+        ((and (not (equal sha "")) (not (and (fx= (len low) 64) (hex-from-p low 0))))
+         (res/Err (cat "Invalid Chromium SHA-256 pin (expected 64 hex chars): " sha)))
+        ((and (not (equal version "")) (or (fx< parts 1) (fx> parts 4)))
+         (res/Err (cat "Invalid Chromium version pin (expected N[.N[.N[.N]]]): " version)))
+        ((and (opts-require-browser o) (equal sha ""))
+         (res/Err (cat "--require-browser requires a 64-hex Chromium pin via --pin-chromium-sha256 or "
+                       "PINNED_CHROMIUM_SHA256")))
+        ((and (opts-require-browser o) (equal version ""))
+         (res/Err (cat "--require-browser requires a Chromium version pin via --pin-chromium-version or "
+                       "PINNED_CHROMIUM_VERSION")))
+        (t (res/Ok (make-Pins low version))))))
+
+  ;; Why a launched browser's four-part version breaks the pin (a whole-component prefix), or nil when it matches.
+  (def version-error ((version str) (pin str)) -> (? str)
+    (cond
+      ((not (fx= (version-parts version 0 0 0) 4)) (cat "Unexpected Chromium browser.version() format: " version))
+      ((or (equal pin "") (equal version pin) (string-eq-at version 0 (cat pin "."))) nil)
+      (t (cat "Chromium version mismatch: got=" version " expected=" pin))))
+
+  ;; 64 copies of one hex digit.
+  (def- repeat-digit ((digit str) (n i64) (acc str)) -> str
+    (if (fx= n 0) acc (repeat-digit digit (fx- n 1) (cat acc digit))))
+
+  ;; First command line that is wrongly accepted, or nil.
+  (def- accepted-argv ((cases (list (pair str (list str))))) -> (? str)
+    (cond
+      ((null cases) nil)
+      ((res/ok-p (parse-args (cdr (car cases)))) (cat "Expected failure did not throw: " (car (car cases))))
+      (t (accepted-argv (cdr cases)))))
+
+  ;; First pin set that is wrongly accepted, or nil.
+  (def- accepted-pins ((cases (list (pair str Opts)))) -> (? str)
+    (cond
+      ((null cases) nil)
+      ((res/ok-p (validate-pins (cdr (car cases)) "" "")) (cat "Expected failure did not throw: " (car (car cases))))
+      (t (accepted-pins (cdr cases)))))
+
+  ;; Options carrying only pins.
+  (def- pin-opts ((require bool) (sha str) (version str)) -> Opts
+    (make-Opts "" "" nil require sha version))
+
+  ;; Malformed command lines that must be refused.
+  (def- bad-argvs () -> (list (pair str (list str)))
+    (list (cons "unknown flag typo" (list "--require-brower"))
+          (cons "missing --pin-chromium-sha256 value" (list "--pin-chromium-sha256"))
+          (cons "flag swallowed as value" (list "--pin-chromium-sha256" "--require-browser"))
+          (cons "empty --pin-chromium-sha256" (list "--pin-chromium-sha256" ""))
+          (cons "empty --pin-chromium-version=" (list "--pin-chromium-version="))
+          (cons "positional arg" (list "unexpected"))
+          (cons "boolean flag with =value" (list "--self-test=1"))))
+
+  ;; Malformed or incomplete pin sets that must be refused.
+  (def- bad-pins ((sha str)) -> (list (pair str Opts))
+    (list (cons "requireBrowser missing sha256" (pin-opts t "" "130"))
+          (cons "requireBrowser missing version" (pin-opts t sha ""))
+          (cons "malformed sha256 without requireBrowser" (pin-opts nil "not-hex" ""))
+          (cons "short hex sha256 without requireBrowser" (pin-opts nil "deadbeef" ""))
+          (cons "malformed version without requireBrowser" (pin-opts nil "" "130.0."))
+          (cons "five-part version" (pin-opts nil "" "1.2.3.4.5"))))
+
+  ;; Accept a mixed --flag=value command line, normalize its pins and check version-prefix boundaries.
+  (def- good-pin-error ((sha str)) -> (? str)
+    (match (parse-args (list "--require-browser" (cat "--pin-chromium-sha256=" (repeat-digit "A" 64 ""))
+                             "--pin-chromium-version=130.0"))
+      ((res/Err e) (cat "parseArgs --flag=value failed: " e))
+      ((res/Ok o)
+       (match (validate-pins o "" "")
+         ((res/Err e) (cat "validateChromiumPins rejected valid pins: " e))
+         ((res/Ok p)
+          (cond
+            ((not (and (opts-require-browser o) (equal (pins-sha p) sha) (equal (pins-version p) "130.0")))
+             "validateChromiumPins normalized output mismatch")
+            ((version-error "130.0.6723.58" "130.0") "checkChromiumVersion rejected a matching version")
+            ((null (version-error "1300.0.0.0" "130")) "Expected failure did not throw: version prefix 130 vs 1300")
+            ((null (version-error "130.0.0" "130")) "Expected failure did not throw: bad browser.version format")
+            (t nil)))))))
+
+  ;; Run every command-line and pin control, returning the first violation or nil.
+  (def self-test-error () -> (? str)
+    (let ((sha (repeat-digit "a" 64 "")))
+      (or (accepted-argv (bad-argvs)) (accepted-pins (bad-pins sha)) (good-pin-error sha)))))

@@ -33,6 +33,22 @@ The driver writes `results.json` and `bench-os.svg` into `WORK`. JSON schema 2 r
 
 [`vfs.aln`](vfs.aln) measures manifest initialization, existing-file CAS and directory listing on a full 256-file reference VFS, plus direct service dispatch and replay. Compile it with `./build/alien -O2 --lib-dir lib --file bench/alien_os/vfs.aln --out-elf "$WORK/vfs"`, then run `taskset -c 2 "$WORK/vfs"` on an idle CPU. It prints five elapsed times in nanoseconds, in that order, followed by five checked digests. For before/after comparisons, alternate fresh processes and report the median for each operation.
 
+### Desktop audio DSP benchmark
+
+[`desktop_dsp_bench.aln`](desktop_dsp_bench.aln) times the desktop audio kernel on V8 (limits per 128-sample block: `150 us` p50, `250 us` p99) and verifies its bands, the meter mailbox, captured PCM and the 44.1 to 48 kHz resampler. Fixtures, limits, verdicts and the report are Alien. [`desktop_dsp_bench.mjs`](desktop_dsp_bench.mjs) only runs the kernel, the shipped AudioWorklet modules and optional Playwright Chromium, and returns raw observations.
+
+Each rate runs 100 warmup blocks and 1,000 timed blocks. Timing restarts the one-second fixture at its first block without resetting the kernel, so 564 timed blocks carry signal at 48 kHz and 519 at 44.1 kHz. The runner checks the energy of every block the kernel received against that sequence.
+
+```sh
+./build/alien-run --lib-dir lib examples/alien_os/desktop/desktop_audio_dsp.aln --out-dir "$WORK"
+./build/alien-run --lib-dir lib bench/alien_os/desktop_dsp_bench.aln \
+  --wasm "$WORK/alien_audio_dsp.unshared.wasm" --out-json "$WORK/dsp.json" --self-test
+```
+
+- `--self-test` also counts further planted faults, such as NaN or missing bands, silent or short PCM and slow kernels, that the checks must reject.
+- Chromium runs only when Playwright is installed or `PLAYWRIGHT_CORE_PATH` names it. A non-empty `PLAYWRIGHT_DISABLE_AUTODISCOVER` ignores installed packages, leaving only `PLAYWRIGHT_CORE_PATH`. `--require-browser` makes a missing browser an error and needs both `--pin-chromium-sha256` and `--pin-chromium-version`.
+- [`run_os_desktop_dsp_bench_test.aln`](../../tests/os/run_os_desktop_dsp_bench_test.aln) plants bugs in private copies of the worklets and the bridge, and requires each to fail with its own error.
+
 ### Measurements
 
 - **Sampling.** Seven rounds on an AMD EPYC Genoa Linux VM, after a discarded warm-up. The first arm rotates each round. Each sample is a fresh process and uses its own monotonic clock; its timer excludes harness, compiler, and process startup except where replacement is the operation. On Linux, [`sys-time-ns`](../../src/air/rt/xa_air_rt_core_str.aln#L481) reads `CLOCK_MONOTONIC` (clock ID 1); ACR also reads the same clock through the vDSO when available (see its [scheduler source](../../src/acr/xa_acr_runtime_sched.aln)). The driver checks each affinity mask at startup, records Linux-visible sibling lists, and reapplies affinity and clears inherited runtime tuning for every sample. The host's physical vCPU placement is not known. Use the [retained samples and tool versions](results/results.json) rather than interpreting small differences as wins; neither host exclusivity nor fixed frequency is assumed.

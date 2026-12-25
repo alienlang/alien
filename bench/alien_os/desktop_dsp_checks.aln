@@ -1,0 +1,774 @@
+;;; bench/alien_os/desktop_dsp_checks.aln -- Verdicts over raw desktop DSP observations, and their scripts.
+;;; Pure (--caps none): every function judges data the Node bridge reported and never calls the bridge itself.
+;;; Checks return an error string or nil, or a Result when they also yield report values. Each gate is
+;;; exercised against planted faults: metric3-error for the counted controls, planted-error for the rest.
+
+(module desktop_dsp_checks
+  (export Latency latency-p50 latency-p99 latency-mean latency-max-rms latency-max-vad latency-min-vad
+          input-error metric1-latency
+          Tone tone-vad tone-peak tone-of acoustic-error
+          es-import-p mailbox-script mailbox-drops mailbox-error
+          capture-script Capture decode-capture metric3-error planted-error planted-count)
+  (import result :as res)
+  (import sjson :as j)
+  (import desktop_dsp_json :as js)
+  (import desktop_dsp_fixtures :as fx)
+
+  ;; ---- Decoding bridge observations ----
+
+  ;; Object field that must be a JSON integer, or -1 for anything else, including digits in a string.
+  (def- (int-at a) ((o (map str a)) (k str)) -> i64
+    (let ((x (j/jget-int o k -1))) (if (fixnump x) x -1)))
+
+  ;; String field, or the empty string.
+  (def- (str-at a) ((o (map str a)) (k str)) -> str (j/jget-str o k ""))
+
+  ;; Object field, or an empty object.
+  (def- (obj-at a b) ((o (map str a)) (k str)) -> (map str b) (j/jget-map o k (map)))
+
+  ;; Array field of objects, or an empty array.
+  (def- (objs-at a b) ((o (map str a)) (k str)) -> (vec (map str b)) (j/jget-vec o k (vec)))
+
+  ;; First fault common to every script from step i on: an exception where none is expected (step allowed may throw), or
+  ;; a missing posts list, which must not pass for an empty one. Nil when every step ran and reported its posts.
+  (def- (step-fault a) ((steps (vec (map str a))) (allowed i64) (i i64)) -> (? str)
+    (cond
+      ((fx>= i (len steps)) nil)
+      ((and (has (at steps i) "error") (not (fx= i allowed)))
+       (cat "step " (str i) " threw: " (str-at (at steps i) "error")))
+      ((not (vecp (get (at steps i) "posts"))) (cat "step " (str i) " returned no posts list"))
+      (t (step-fault steps allowed (fx+ i 1)))))
+
+  ;; True only for a JSON true field.
+  (def- (yes a) ((o (map str a)) (k str)) -> bool (j/jget-bool o k nil))
+
+  ;; True only for a JSON false field (absent and null fields are neither yes nor no).
+  (def- (no a) ((o (map str a)) (k str)) -> bool (not (j/jget-bool o k t)))
+
+  ;; A JSON number as f64, or NaN for anything else. Null stands for NaN, Infinity and array holes.
+  (def- (lane a) ((x a)) -> f64
+    (cond ((f64p x) x) ((fixnump x) (f64 x)) (t (f64/ 0.0 0.0))))
+
+  ;; True for a finite float.
+  (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Collect elements i.. as floats, or an empty vector as soon as one is not finite.
+  (def- (lanes-loop a) ((xs (vec a)) (i i64) (acc (list f64))) -> (vec f64)
+    (if (fx>= i (len xs))
+      (apply vec (reverse acc))
+      (let ((x (lane (at xs i)))) (if (finite-p x) (lanes-loop xs (fx+ i 1) (cons x acc)) (vec)))))
+
+  ;; Array field as finite floats, or an empty vector when it is missing or holds anything else.
+  (def- (lanes-at a) ((o (map str a)) (k str)) -> (vec f64)
+    (lanes-loop (j/jget-vec o k (vec "")) 0 nil))
+
+  ;; True when every element from i on is the exact integer 0.
+  (def- (all-zero-ints a) ((xs (vec a)) (i i64)) -> bool
+    (or (fx>= i (len xs)) (and (equal (at xs i) 0) (all-zero-ints xs (fx+ i 1)))))
+
+  ;; True when every float from i on is zero.
+  (def- all-zero ((xs (vec f64)) (i i64)) -> bool
+    (or (fx>= i (len xs)) (and (f64= (at xs i) 0.0) (all-zero xs (fx+ i 1)))))
+
+  ;; Label of the first false row, or nil.
+  (def- first-false ((rows (list (pair str bool)))) -> (? str)
+    (cond ((null rows) nil) ((cdr (car rows)) (first-false (cdr rows))) (t (car (car rows)))))
+
+  ;; ---- Metric 1: per-quantum kernel latency ----
+
+  ;; Latency statistics in microseconds with the output extremes of the timed blocks.
+  (struct Latency (p50 f64) (p99 f64) (mean f64) (max-rms f64) (max-vad f64) (min-vad f64))
+
+  ;; Merge two ascending lists onto the reversed accumulator.
+  (def- merge ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((f64< (car b) (car a)) (merge a (cdr b) (cons (car b) acc)))
+      (t (merge (cdr a) b (cons (car a) acc)))))
+
+  ;; Merge sort of xs[lo, hi) into an ascending list.
+  (def- sorted ((xs (vec f64)) (lo i64) (hi i64)) -> (list f64)
+    (cond
+      ((fx>= lo hi) nil)
+      ((fx= (fx- hi lo) 1) (list (at xs lo)))
+      (t (let ((mid (fx/ (fx+ lo hi) 2))) (merge (sorted xs lo mid) (sorted xs mid hi) nil)))))
+
+  ;; Sum of a list in order.
+  (def- sum ((xs (list f64)) (acc f64)) -> f64 (if (null xs) acc (sum (cdr xs) (f64+ acc (car xs)))))
+
+  ;; True when bands 2..17 of the block at base are all non-negative.
+  (def- bands-ok-p ((lanes (vec f64)) (base i64) (ch i64)) -> bool
+    (or (fx>= ch 18) (and (not (f64< (at lanes (fx+ base ch)) 0.0)) (bands-ok-p lanes base (fx+ ch 1)))))
+
+  ;; Fold rms and vad extremes over blocks i.., or nil at the first out-of-range vad or band.
+  (def- extremes ((lanes (vec f64)) (i i64) (n i64) (rms f64) (hi f64) (lo f64)) -> (? (tuple f64 f64 f64))
+    (if (fx>= i n)
+      (vec rms hi lo)
+      (let* ((base (fx* 18 i)) (r (at lanes base)) (v (at lanes (fx+ base 1))))
+        (if (or (f64< v 0.0) (f64> v 1.0) (not (bands-ok-p lanes base 2)))
+          nil
+          (extremes lanes (fx+ i 1) n (if (f64> r rms) r rms) (if (f64> v hi) v hi) (if (f64< v lo) v lo))))))
+
+  ;; First block from i on whose recorded input energy differs from the fixture quantum it must have been fed, or -1.
+  (def- input-diff ((pcm str) (energy (vec f64)) (warmup i64) (i i64)) -> i64
+    (if (fx>= i (len energy))
+      -1
+      (let ((q (fxmod (if (fx< i warmup) i (fx- i warmup)) (fx/ (len pcm) (fx* 4 (fx/quantum))))))
+        (if (f64= (at energy i) (fx/quantum-energy pcm q)) (input-diff pcm energy warmup (fx+ i 1)) i))))
+
+  ;; Number of blocks from i on that carried signal.
+  (def- signal-count ((energy (vec f64)) (i i64) (n i64)) -> i64
+    (if (fx>= i (len energy)) n (signal-count energy (fx+ i 1) (if (f64> (at energy i) 0.0) (fx+ n 1) n))))
+
+  ;; Why the kernel was not timed on the pinned input, or nil: both warmup and timing start at fixture block 0, and
+  ;; exactly signal of the timed blocks are not silent.
+  (def (input-error a) ((rate i64) (pcm str) (trace (map str a)) (warmup i64) (timed i64) (signal i64)) -> (? str)
+    (let* ((label (cat "Metric 1(" (str rate) ") input sequence: "))
+           (energy (lanes-at trace "energy"))
+           (complete (fx= (len energy) (fx+ warmup timed)))
+           (bad (if complete (input-diff pcm energy warmup 0) -1))
+           (n (if complete (signal-count energy warmup 0) 0)))
+      (cond
+        ((not complete) (cat label "missing or non-finite block energy"))
+        ((fx>= bad 0) (cat label "block " (str bad) " is not the expected fixture block"))
+        ((not (fx= n signal)) (cat label "timed signal blocks got=" (str n) " want=" (str signal)))
+        (t nil))))
+
+  ;; Judge one kernel trace of warmup + timed blocks: return codes, finite outputs, active RMS and latency limits.
+  (def (metric1-latency a) ((rate i64) (trace (map str a)) (warmup i64) (timed i64)) -> (res/Result Latency str)
+    (let* ((label (cat "Metric 1(" (str rate) ")"))
+           (blocks (fx+ warmup timed))
+           (rc (j/jget-vec trace "rc" (vec)))
+           (us (lanes-at trace "us"))
+           (lanes (lanes-at trace "lanes")))
+      (cond
+        ((not (and (fx= (len rc) blocks) (all-zero-ints rc 0)))
+         (res/Err (cat label ": process returned a nonzero code")))
+        ((not (and (fx= (len us) blocks) (fx= (len lanes) (fx* 18 blocks))))
+         (res/Err (cat label ": non-finite or missing kernel output")))
+        (t
+         (let* ((ex (extremes lanes warmup blocks 0.0 0.0 1.0))
+                (times (sorted us warmup blocks))
+                (p50 (nth (fx/ timed 2) times))
+                (p99 (nth (fx/ (fx* timed 99) 100) times)))
+           (cond
+             ((null ex) (res/Err (cat label ": vad outside [0, 1] or negative band")))
+             ((not (f64> (at ex 0) 0.01))
+              (res/Err (cat label ": expected active RMS > 0.01, got " (f64->str (at ex 0)))))
+             ((not (and (f64< p50 150.0) (f64< p99 250.0) (f64> (car times) 0.0)))
+              (res/Err (cat label " latency regression: p50=" (js/fixed p50 2) "us p99=" (js/fixed p99 2) "us")))
+             (t (res/Ok (make-Latency p50 p99 (f64/ (sum times 0.0) (f64 timed)) (at ex 0) (at ex 1) (at ex 2))))))))))
+
+  ;; ---- Acoustic parity ----
+
+  ;; Kernel response to a steady signal: final VAD score and strongest band over the second half.
+  (struct Tone (vad f64) (peak i64))
+
+  ;; Sum of band ch over blocks i..n.
+  (def- band-sum ((lanes (vec f64)) (ch i64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (band-sum lanes ch (fx+ i 1) n (f64+ acc (at lanes (fx+ (fx* 18 i) ch))))))
+
+  ;; Index of the strongest of 16 bands, keeping the lowest on ties.
+  (def- peak-band ((lanes (vec f64)) (n i64) (b i64) (best i64) (top f64)) -> i64
+    (if (fx>= b 16)
+      best
+      (let ((s (band-sum lanes (fx+ b 2) (fx/ n 2) n 0.0)))
+        (if (or (fx= b 0) (f64> s top)) (peak-band lanes n (fx+ b 1) b s) (peak-band lanes n (fx+ b 1) best top)))))
+
+  ;; Summarize an n-block kernel trace.
+  (def (tone-of a) ((label str) (trace (map str a)) (n i64)) -> (res/Result Tone str)
+    (let ((rc (j/jget-vec trace "rc" (vec))) (lanes (lanes-at trace "lanes")))
+      (if (and (fx= (len rc) n) (all-zero-ints rc 0) (fx= (len lanes) (fx* 18 n)))
+        (res/Ok (make-Tone (at lanes (fx+ (fx* 18 (fx- n 1)) 1)) (peak-band lanes n 0 0 0.0)))
+        (res/Err (cat "acoustic parity process failed: " label)))))
+
+  ;; A 1 kHz tone must peak in one band at both rates and score at least 0.08 more VAD than equal-RMS noise.
+  (def acoustic-error ((tone48 Tone) (tone441 Tone) (noise48 Tone)) -> (? str)
+    (cond
+      ((not (fx= (tone-peak tone48) (tone-peak tone441)))
+       (cat "1 kHz peak band mismatch across rates: 48kHz=band[" (str (tone-peak tone48)) "] 44.1kHz=band["
+            (str (tone-peak tone441)) "]"))
+      ((f64< (f64- (tone-vad tone48) (tone-vad noise48)) 0.08)
+       (cat "Spectral-flatness VAD did not distinguish tonal vs broadband equal-RMS: tonalVad="
+            (js/fixed (tone-vad tone48) 4) " noiseVad=" (js/fixed (tone-vad noise48) 4)))
+      (t nil)))
+
+  ;; ---- Static import audit ----
+
+  ;; Copy src without its comments. A block comment (block set) goes together with its close, is kept when unterminated
+  ;; and leaves one space, because it separates tokens; a line comment keeps its newline and may end the file.
+  (def- strip-spans ((src str) (open str) (close str) (block bool) (pos i64) (out !strbuf)) -> str
+    (let* ((a (string-find src open pos))
+           (b (if (fx< a 0) -1 (string-find src close (fx+ a 2)))))
+      (cond
+        ((and (fx>= a 0) (fx< b 0) (not block)) (strbuf-to-str (strbuf-push-slice! out src pos a)))
+        ((fx< b 0) (strbuf-to-str (strbuf-push-slice! out src pos (len src))))
+        (block (strip-spans src open close block (fx+ b (len close))
+                 (strbuf-push-byte! (strbuf-push-slice! out src pos a) 32)))
+        (t (strip-spans src open close block b (strbuf-push-slice! out src pos a))))))
+
+  ;; Replace block comments by spaces, then remove line comments.
+  (def- strip-js-comments ((src str)) -> str
+    (let ((code (strip-spans src "/*" "*/" t 0 (strbuf-new (len src)))))
+      (strip-spans code "//" "\n" nil 0 (strbuf-new (len code)))))
+
+  ;; True for JavaScript \w bytes.
+  (def- word-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+  ;; True for bytes that can start what follows an import keyword. Non-ASCII counts, so exotic spacing fails closed.
+  (def- clause-p ((c i64)) -> bool
+    (or (word-p c) (fx= c 40) (fx= c 123) (fx= c 39) (fx= c 34) (fx= c 42) (fx>= c 128)))
+
+  ;; Skip ASCII whitespace.
+  (def- skip-space ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 32) (and (fx>= (byte s i) 9) (fx<= (byte s i) 13))))
+      (skip-space s (fx+ i 1)) i))
+
+  ;; Find a whole-word import followed by a clause, string or call; import.meta does not count.
+  (def- import-from ((code str) (pos i64)) -> bool
+    (let ((hit (string-find code "import" pos)))
+      (if (fx< hit 0)
+        nil
+        (let* ((end (fx+ hit 6))
+               (next (skip-space code end))
+               (c (if (fx< next (len code)) (byte code next) 0))
+               (whole (and (or (fx= hit 0) (not (word-p (byte code (fx- hit 1)))))
+                           (or (fx> next end) (not (word-p c))))))
+          (or (and whole (clause-p c)) (import-from code end))))))
+
+  ;; True when JavaScript source holds a static or dynamic ES import outside comments.
+  (def es-import-p ((src str)) -> bool (import-from (strip-js-comments src) 0))
+
+  ;; ---- Production mailbox ----
+
+  ;; Script step with its operation, session and extra fields.
+  (def- step ((op str) (id str) (more (list (pair str js/Json)))) -> js/Json
+    (js/JObj (cons (cons "op" (js/jstr op)) (cons (cons "id" (js/jstr id)) more))))
+
+  ;; Open a processor for an epoch; an empty wasm path opens it without a kernel.
+  (def- open-step ((id str) (name str) (epoch i64) (exhaustive bool) (wasm str) (auto-credit bool)) -> js/Json
+    (step "open" id
+          (append
+            (list (cons "processor" (js/jstr name))
+                  (cons "options" (js/JObj (list (cons "epoch" (js/jint epoch))
+                                                 (cons "benchExhaustive" (js/jbool exhaustive)))))
+                  (cons "auto_credit" (js/jbool auto-credit)))
+            (wasm-field wasm))))
+
+  ;; Wasm path field, omitted when empty.
+  (def- wasm-field ((wasm str)) -> (list (pair str js/Json))
+    (if (equal wasm "") nil (list (cons "wasm" (js/jstr wasm)))))
+
+  ;; Feed count quanta starting at quantum from.
+  (def- feed-step ((id str) (from i64) (count i64) (more (list (pair str js/Json)))) -> js/Json
+    (step "feed" id (cons (cons "from" (js/jint from)) (cons (cons "count" (js/jint count)) more))))
+
+  ;; Output lanes handed to a feed: count lanes of length samples, all set to value.
+  (def- outs-field ((count i64) (length i64) (value str)) -> (pair str js/Json)
+    (cons "outs" (js/JArr (repeat-json count (js/JArr (list (js/jint length) (js/JRaw value)))))))
+
+  ;; n copies of one JSON value.
+  (def- repeat-json ((n i64) (v js/Json)) -> (list js/Json) (if (fx<= n 0) nil (cons v (repeat-json (fx- n 1) v))))
+
+  ;; Post a message with an epoch and sequence number, plus the kernel bytes when wasm is set.
+  (def- message-step ((id str) (type str) (epoch i64) (seq i64) (wasm str)) -> js/Json
+    (step "message" id
+          (cons (cons "msg" (js/JObj (list (cons "type" (js/jstr type))
+                                           (cons "epoch" (js/jint epoch)) (cons "seq" (js/jint seq)))))
+                (wasm-field wasm))))
+
+  ;; Mailbox script; mailbox-error reads its results by position. The trap and offset paths are kernels whose process
+  ;; traps and whose io_in_offset is negative.
+  (def mailbox-script ((wasm str) (trap str) (offset str)) -> js/Json
+    (let ((adsp "alien-desktop-adsp"))
+      (js/JArr
+        (list (open-step "main" adsp 7 nil wasm nil)
+              (feed-step "main" 0 200 nil)
+              (message-step "main" "meter_ack" 7 99 "")
+              (message-step "main" "meter_ack" 6 1 "")
+              (message-step "main" "meter_ack" 7 1 "")
+              (message-step "main" "meter_ack" 7 1 "")
+              (feed-step "main" 200 1 (list (cons "empty" (js/jbool t)) (outs-field 18 132 "99")))
+              (message-step "main" "retire" 7 0 "")
+              (feed-step "main" 0 1 nil)
+              (message-step "main" "retire" 7 0 "")
+              (open-step "trap" adsp 9 nil trap nil)
+              (feed-step "trap" 0 1 nil)
+              (step "attach" "trap" (wasm-field wasm))
+              (open-step "views" adsp 11 nil wasm nil)
+              (feed-step "views" 0 1 nil)
+              (step "detach" "views" nil)
+              (message-step "views" "retire" 11 0 "")
+              (feed-step "views" 0 1 (list (outs-field 1 128 "0.5")))
+              (open-step "offset" adsp 13 nil offset nil)
+              (open-step "late" adsp 21 nil "" nil)
+              (message-step "late" "init_wasm" 21 0 "")
+              (message-step "late" "init_wasm" 21 0 wasm)
+              (message-step "main" "init_wasm" 7 0 wasm)))))
+
+  ;; Posts of step i.
+  (def- (posts a b) ((steps (vec (map str a))) (i i64)) -> (vec (map str b)) (objs-at (at steps i) "posts"))
+
+  ;; Controller state after step i.
+  (def- (state a b) ((steps (vec (map str a))) (i i64)) -> (map str b) (obj-at (at steps i) "state"))
+
+  ;; Message of the only post of step i, or an empty object unless there is exactly one.
+  (def- (sole-msg a b) ((steps (vec (map str a))) (i i64)) -> (map str b)
+    (let ((ps (posts steps i))) (if (fx= (len ps) 1) (obj-at (at ps 0) "msg") (map))))
+
+  ;; True when step i posted exactly one message, of the given type and with this integer epoch.
+  (def- (sole-post-p a) ((steps (vec (map str a))) (i i64) (type str) (epoch i64)) -> bool
+    (let ((msg (sole-msg steps i))) (and (equal (str-at msg "type") type) (fx= (int-at msg "epoch") epoch))))
+
+  ;; True when step i posted exactly one meter snapshot, with these integer epoch and sequence numbers.
+  (def- (sole-snapshot-p a) ((steps (vec (map str a))) (i i64) (epoch i64) (seq i64)) -> bool
+    (and (sole-post-p steps i "meter_snapshot" epoch) (fx= (int-at (sole-msg steps i) "seq") seq)))
+
+  ;; True when step i posted exactly one dsp_error, with this epoch and detail text.
+  (def- (sole-error-p a) ((steps (vec (map str a))) (i i64) (epoch i64) (detail str)) -> bool
+    (and (sole-post-p steps i "dsp_error" epoch) (equal (str-at (sole-msg steps i) "detail") detail)))
+
+  ;; Number of retire_ack messages among posts k.. of one step.
+  (def- (ack-count a) ((ps (vec (map str a))) (k i64) (n i64)) -> i64
+    (if (fx>= k (len ps)) n
+      (ack-count ps (fx+ k 1) (if (equal (str-at (obj-at (at ps k) "msg") "type") "retire_ack") (fx+ n 1) n))))
+
+  ;; Number of retire_ack messages posted by steps i..end.
+  (def- (acks-in a) ((steps (vec (map str a))) (i i64) (end i64)) -> i64
+    (if (fx>= i end) 0 (fx+ (ack-count (posts steps i) 0 0) (acks-in steps (fx+ i 1) end))))
+
+  ;; True when one snapshot is in flight with outstanding sequence seq and the pending flag matches.
+  (def- (in-flight-p a) ((steps (vec (map str a))) (i i64) (seq i64) (pending bool)) -> bool
+    (let ((s (state steps i)))
+      (and (fx= (int-at s "meterInFlight") 1) (fx= (int-at s "outstandingSeq") seq)
+           (if pending (yes s "hasPendingSnapshot") (no s "hasPendingSnapshot")))))
+
+  ;; True when o reports a dropped instance and fully zeroed Wasm memory.
+  (def- (scrubbed-p a) ((o (map str a))) -> bool (and (yes o "detached") (yes o "memory_zero")))
+
+  ;; True when the controller at step i kept no band value.
+  (def- (bands-clear-p a) ((steps (vec (map str a))) (i i64) (k i64)) -> bool
+    (or (fx>= k 18)
+        (and (fx= (int-at (obj-at (state steps i) "latestBands") (str k)) 0) (bands-clear-p steps i (fx+ k 1)))))
+
+  ;; True when lanes i.. of an output set have exactly length samples and are zero from sample from on.
+  (def- (outs-zero-p a) ((outs (vec a)) (i i64) (length i64) (from i64)) -> bool
+    (or (fx>= i (len outs))
+        (let ((xs (lanes-at (map "lane" (at outs i)) "lane")))
+          (and (fx= (len xs) length) (all-zero xs from) (outs-zero-p outs (fx+ i 1) length from)))))
+
+  ;; True when step i filled count lanes of length samples with zeros from sample from on.
+  (def- (step-outs-zero-p a) ((steps (vec (map str a))) (i i64) (count i64) (length i64) (from i64)) -> bool
+    (let ((outs (j/jget-vec (at steps i) "outs" (vec ""))))
+      (and (fx= (len outs) count) (outs-zero-p outs 0 length from))))
+
+  ;; Snapshots coalesced while the main thread was stalled.
+  (def (mailbox-drops a) ((steps (vec (map str a)))) -> i64 (int-at (state steps 9) "coalescedDrops"))
+
+  ;; Judge the mailbox script: one snapshot in flight, exact ACK matching, zeroed outputs, scrub-before-ack on
+  ;; retirement, and terminal, scrubbed failure on traps, detached views, bad offsets and a missing kernel.
+  (def (mailbox-error a) ((steps (vec (map str a)))) -> (? str)
+    (let ((fault (if (fx= (len steps) 23) (step-fault steps 12 0) "script did not complete")))
+      (if (null fault) (mailbox-violation steps) (cat "Production mailbox " fault))))
+
+  ;; First broken guarantee of a complete mailbox run in which only the re-attach of step 12 threw, or nil.
+  (def- (mailbox-violation a) ((steps (vec (map str a)))) -> (? str)
+    (first-false
+      (list
+        (cons "Production mailbox kernel failed to attach" (sole-post-p steps 0 "dsp_ready" 7))
+        (cons "Production mailbox backlog exceeded 1"
+              (and (sole-snapshot-p steps 1 7 1) (in-flight-p steps 1 1 t)))
+        (cons "Production mailbox accepted mismatched seq or epoch ACK"
+              (and (fx= (len (posts steps 2)) 0) (in-flight-p steps 2 1 t)
+                   (fx= (len (posts steps 3)) 0) (in-flight-p steps 3 1 t)))
+        (cons "Production mailbox ack flush failed"
+              (and (sole-snapshot-p steps 4 7 2) (in-flight-p steps 4 2 nil)))
+        (cons "Production mailbox accepted duplicate ACK replay after flush"
+              (and (fx= (len (posts steps 5)) 0) (in-flight-p steps 5 2 nil)))
+        (cons "Production mailbox posted or lost its in-flight snapshot on empty input"
+              (and (fx= (len (posts steps 6)) 0) (in-flight-p steps 6 2 t)))
+        (cons "Unwritten output lane not zeroed" (step-outs-zero-p steps 6 18 132 128))
+        (cons "Production mailbox retire full-memory scrub failed"
+              (and (no (at steps 6) "memory_zero") (sole-post-p steps 7 "retire_ack" 7)
+                   (scrubbed-p (at (posts steps 7) 0)) (bands-clear-p steps 7 0) (no (at steps 8) "ret")
+                   (fx= (len (posts steps 8)) 0)))
+        (cons "Duplicate retire emitted extra retire_ack" (fx= (len (posts steps 9)) 0))
+        (cons "Trap scrub / dsp_error / init_wasm rejection check failed"
+              (and (no (at steps 10) "memory_zero") (no (at steps 11) "ret") (yes (state steps 11) "failed")
+                   (scrubbed-p (at steps 11)) (sole-post-p steps 11 "dsp_error" 9)
+                   (string-eq-at (str-at (at steps 12) "error") 0 "adsp_attach_rejected")))
+        (cons "Isolated detached-view scrub or retired output zeroing failed"
+              (and (no (at steps 15) "memory_zero") (no (at steps 15) "guard_zero")
+                   (sole-post-p steps 16 "retire_ack" 11) (scrubbed-p (at (posts steps 16) 0))
+                   (yes (at (posts steps 16) 0) "guard_zero") (no (at steps 17) "ret")
+                   (step-outs-zero-p steps 17 1 128 0)))
+        (cons "Failed post-init validation did not scrub Wasm linear memory"
+              (and (sole-error-p steps 18 13 "adsp_bad_io_in_offset: -4")
+                   (scrubbed-p (at steps 18))))
+        (cons "init_wasm without bytes did not fail closed"
+              (and (sole-error-p steps 20 21 "init_wasm_missing_bytes") (yes (state steps 20) "failed")))
+        (cons "init_wasm after failure or retirement was not rejected as terminal"
+              (and (sole-error-p steps 21 21 "init_wasm_rejected_terminal") (yes (at steps 21) "detached")
+                   (sole-error-p steps 22 7 "init_wasm_rejected_terminal") (yes (at steps 22) "detached"))))))
+
+  ;; ---- Metric 3: captured meter and PCM streams ----
+
+  ;; One meter message; bands is empty when the payload was missing, holed or not finite.
+  (struct Meter (q i64) (bands (vec f64)))
+
+  ;; One captured run. fault is an exception or missing posts list in any step, a failed stream or a stray post in a
+  ;; feed step, or empty. done is (end_frame . f_origin) of window_done, and done-last says it followed meter q = 499.
+  ;; retired says each worklet acknowledged retirement once, the PCM worklet exactly when its last outstanding credit
+  ;; came back.
+  (struct Capture (fault str) (rate i64) (ref str) (meters (vec Meter)) (pcm (list str)) (done (? (pair i64 i64)))
+          (done-last bool) (retired bool))
+
+  ;; Outcome of a capture check: error is empty on success.
+  (struct Verdict (error str) (missing i64) (out-of-order i64) (preroll i64) (resampled i64))
+
+  ;; Script for one capture: stream quanta through the meter and PCM worklets, then retire both. With hold set, PCM
+  ;; credits come back only after retirement, one message per credit of the 8-block window.
+  (def capture-script ((wasm str) (quanta i64) (hold bool)) -> js/Json
+    (js/JArr
+      (append
+        (list (open-step "adsp" "alien-desktop-adsp" 1 t wasm nil)
+              (feed-step "adsp" 0 quanta nil)
+              (message-step "adsp" "retire" 1 0 "")
+              (open-step "pcm" "alien-pcm-capture" 1 nil "" (not hold))
+              (feed-step "pcm" 0 quanta nil)
+              (message-step "pcm" "retire" 1 0 ""))
+        (if hold (repeat-json 8 (message-step "pcm" "return_credit" 1 0 "")) nil))))
+
+  ;; Decode one meter message.
+  (def- (meter-of a) ((msg (map str a))) -> Meter (make-Meter (int-at msg "q") (lanes-at msg "bands")))
+
+  ;; Fold ADSP posts into meters (newest first), the last window_done and whether meter q = 499 came right before it.
+  (def- (meters-loop a) ((ps (vec (map str a))) (i i64) (acc (list Meter)) (done (? (pair i64 i64))) (last bool))
+    -> (tuple (vec Meter) (? (pair i64 i64)) bool)
+    (if (fx>= i (len ps))
+      (vec (apply vec (reverse acc)) done last)
+      (let* ((msg (obj-at (at ps i) "msg")) (type (str-at msg "type")))
+        (cond
+          ((equal type "meter") (meters-loop ps (fx+ i 1) (cons (meter-of msg) acc) done last))
+          ((equal type "window_done")
+           (meters-loop ps (fx+ i 1) acc (cons (int-at msg "end_frame") (int-at msg "f_origin"))
+                        (and (not (null acc)) (fx= (meter-q (car acc)) 499))))
+          (t (meters-loop ps (fx+ i 1) acc done last))))))
+
+  ;; PCM blocks among posts, in order, as Int16 bytes.
+  (def- (pcm-loop a) ((ps (vec (map str a))) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len ps))
+      (reverse acc)
+      (let* ((msg (obj-at (at ps i) "msg")) (is-pcm (equal (str-at msg "type") "pcm_block")))
+        (pcm-loop ps (fx+ i 1) (if is-pcm (cons (fx/i16-bytes (j/jget-vec msg "pcm" (vec))) acc) acc)))))
+
+  ;; Number of posts of any type by steps i..end.
+  (def- (posts-in a) ((steps (vec (map str a))) (i i64) (end i64)) -> i64
+    (if (fx>= i end) 0 (fx+ (len (posts steps i)) (posts-in steps (fx+ i 1) end))))
+
+  ;; True when a worklet opened by step from and retired by step retire acknowledged once, at step i, and posted nothing
+  ;; else from its retirement up to step end.
+  (def- (acked-at-p a) ((steps (vec (map str a))) (from i64) (retire i64) (i i64) (end i64)) -> bool
+    (and (fx< i end) (sole-post-p steps i "retire_ack" 1) (fx= (acks-in steps from end) 1)
+         (fx= (posts-in steps retire end) 1)))
+
+  ;; Why feed step i is not a clean stream, or nil: its last process call must return true, which a failed worklet never
+  ;; does again, and it must post exactly want messages, so an error, repeated or unknown post cannot pass unnoticed.
+  (def- (feed-fault a) ((steps (vec (map str a))) (i i64) (want i64)) -> (? str)
+    (let ((n (len (posts steps i))))
+      (cond
+        ((not (yes (at steps i) "ret")) (cat "step " (str i) " did not return true"))
+        ((not (fx= n want)) (cat "step " (str i) " posted " (str n) " messages, want " (str want)))
+        (t nil))))
+
+  ;; Decode the results of capture-script. The meter stream posts its meters and one window_done, the PCM stream only
+  ;; its blocks. With credits held, step 5 retires the PCM worklet and each later step returns one credit, so the
+  ;; acknowledgment belongs to the step that settles the last posted block.
+  (def (decode-capture a) ((rate i64) (ref str) (steps (vec (map str a)))) -> Capture
+    (let ((broken (if (fx< (len steps) 6) "script did not complete" (step-fault steps -1 0))))
+      (if (not (null broken))
+        (make-Capture broken rate ref (vec) nil nil nil nil)
+        (let* ((m (meters-loop (posts steps 1) 0 nil nil nil))
+               (pcm (pcm-loop (posts steps 4) 0 nil))
+               (held (if (fx> (len steps) 6) (len pcm) 0))
+               (fault (or (feed-fault steps 1 (fx+ (len (at m 0)) 1)) (feed-fault steps 4 (len pcm)))))
+          (make-Capture (if (null fault) "" fault) rate ref (at m 0) pcm (at m 1) (at m 2)
+                        (and (acked-at-p steps 0 2 2 3) (acked-at-p steps 3 5 (fx+ 5 held) (len steps))))))))
+
+  ;; Walk meters in arrival order, returning distinct valid quanta, out-of-order arrivals and the next expected q.
+  (def- meter-order ((ms (vec Meter)) (i i64) (next i64) (late i64) (seen (map i64 bool))) -> (tuple i64 i64 i64)
+    (if (fx>= i (len ms))
+      (vec (len seen) late next)
+      (let* ((m (at ms i)) (q (meter-q m)) (hit (fx= q next)))
+        (meter-order ms (fx+ i 1) (if hit (fx+ next 1) next) (if hit late (fx+ late 1))
+                     (if (and (fx= (len (meter-bands m)) 18) (fx>= q 0) (fx< q 500)) (put seen q t) seen)))))
+
+  ;; First nonzero Int16 sample at or after i, or -1.
+  (def- first-nonzero ((pcm str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1) ((fx= (fx/i16-at pcm i) 0) (first-nonzero pcm (fx+ i 1) n)) (t i)))
+
+  ;; First sample from i on where got (shifted by base) differs from want, or -1.
+  (def- first-diff ((got str) (base i64) (want str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (fx/i16-at got (fx+ base i)) (fx/i16-at want i)) (first-diff got base want (fx+ i 1) n))
+      (t i)))
+
+  ;; Resample blocks of 960 input samples through the streaming resampler, newest output block first.
+  (def- resample-stream ((r fx/Resampler) (pcm str) (off i64) (acc (list str))) -> (list str)
+    (if (fx>= off (len pcm))
+      acc
+      (let ((out (fx/resampler-push r (sub pcm off (fx+ off 1920)))))
+        (resample-stream (car out) pcm (fx+ off 1920) (append (reverse (cdr out)) acc)))))
+
+  ;; Judge the PCM half: silent pre/postroll around 80 bit-exact blocks, and 87 oracle-exact 48 kHz blocks at 44.1 kHz.
+  (def- pcm-verdict ((c Capture)) -> Verdict
+    (let* ((stream (bytes-concat (capture-pcm c)))
+           (n (fx/ (len stream) 2))
+           (start (first-nonzero stream 0 n))
+           (end (fx+ start (fx/seq-frames)))
+           (fail (lambda ((e str)) -> Verdict (make-Verdict e 0 0 start 0))))
+      (if (or (fx< start 0) (fx< n end))
+        (fail (cat "err pcm_truncated: idx0=" (str start) " len=" (str n)))
+        (let ((extra (first-nonzero stream end n)) (bad (first-diff stream start (capture-ref c) 0 (fx/seq-frames))))
+          (cond
+            ((fx>= extra 0) (fail (cat "err pcm_nonzero_postroll at " (str extra))))
+            ((fx>= bad 0) (fail (cat "err pcm_mismatch block=" (str (fx/ bad 960)) " sample=" (str (fxmod bad 960)))))
+            ((not (fx= (capture-rate c) 44100)) (make-Verdict "" 0 0 start 0))
+            (t
+             (let* ((out (resample-stream (fx/resampler-new) (sub stream (fx* 2 start) (fx* 2 end)) 0 nil))
+                    (blocks (len out)))
+               (cond
+                 ((not (fx= blocks 87)) (fail (cat "err resampler_count: got=" (str blocks) " want=87")))
+                 ((not (equal (bytes-concat (reverse out)) (fx/resample-oracle (capture-ref c) 87)))
+                  (fail "err resampler_oracle_mismatch"))
+                 (t (make-Verdict "" 0 0 start 87))))))))))
+
+  ;; Judge a capture independently of how it was produced.
+  (def- verify-capture ((c Capture)) -> Verdict
+    (let* ((done (capture-done c))
+           (order (meter-order (capture-meters c) 0 0 0 (map)))
+           (missing (fx- 500 (at order 0)))
+           (late (at order 1)))
+      (cond
+        ((not (equal (capture-fault c) "")) (make-Verdict (cat "err worklet: " (capture-fault c)) 500 0 0 0))
+        ((or (null done) (not (capture-done-last c)) (not (capture-retired c)) (fx< (cdr done) 0)
+             (fx< (car done) (fx+ (cdr done) (fx/seq-frames))))
+         (make-Verdict "err window_done_timeout" 500 0 0 0))
+        ((fx> late 0) (make-Verdict (cat "err meter_out_of_order: count=" (str late)) missing late 0 0))
+        ((or (fx> missing 0) (not (fx= (at order 2) 500)))
+         (make-Verdict (cat "err missing_meter_quanta: missing=" (str missing)) missing 0 0 0))
+        (t (pcm-verdict c)))))
+
+  ;; ---- Metric 3 controls ----
+
+  ;; Copy of c with other meters.
+  (def- with-meters ((c Capture) (ms (vec Meter))) -> Capture
+    (make-Capture (capture-fault c) (capture-rate c) (capture-ref c) ms (capture-pcm c) (capture-done c)
+                  (capture-done-last c) (capture-retired c)))
+
+  ;; Copy of c with other PCM blocks.
+  (def- with-pcm ((c Capture) (blocks (list str))) -> Capture
+    (make-Capture (capture-fault c) (capture-rate c) (capture-ref c) (capture-meters c) blocks (capture-done c)
+                  (capture-done-last c) (capture-retired c)))
+
+  ;; Copy of c with another window_done and retirement outcome.
+  (def- with-end ((c Capture) (done (? (pair i64 i64))) (last bool) (retired bool)) -> Capture
+    (make-Capture (capture-fault c) (capture-rate c) (capture-ref c) (capture-meters c) (capture-pcm c)
+                  done last retired))
+
+  ;; Meter decoded from planted bridge JSON, so holes and NaN take the same path as live messages.
+  (def- planted-meter ((q i64) (bands str)) -> Meter
+    (meter-of (cdr (j/decode (cat "{\"q\":" (str q) ",\"bands\":" bands "}")))))
+
+  ;; JSON text of n equal array elements.
+  (def- repeat-text ((n i64) (item str)) -> str (if (fx<= n 1) item (cat item "," (repeat-text (fx- n 1) item))))
+
+  ;; Copy of c whose meter q carries planted band JSON.
+  (def- with-bands ((c Capture) (q i64) (bands str)) -> Capture
+    (with-meters c (put (capture-meters c) q (planted-meter q bands))))
+
+  ;; PCM blocks with block i rewritten by f.
+  (def- map-block ((blocks (list str)) (i i64) (f (fn (str) str !pure))) -> (list str)
+    (cond
+      ((null blocks) nil)
+      ((fx= i 0) (cons (f (car blocks)) (cdr blocks)))
+      (t (cons (car blocks) (map-block (cdr blocks) (fx- i 1) f)))))
+
+  ;; True when c fails with exactly this many missing quanta.
+  (def- missing-p ((c Capture) (n i64)) -> bool
+    (let ((v (verify-capture c))) (and (not (equal (verdict-error v) "")) (fx= (verdict-missing v) n))))
+
+  ;; True when c fails with an error starting with prefix.
+  (def- fails-p ((c Capture) (prefix str)) -> bool (string-eq-at (verdict-error (verify-capture c)) 0 prefix))
+
+  ;; Copy of c whose meters skip q = 250 but carry an extra q = 500.
+  (def- skip-250 ((c Capture)) -> Capture
+    (let* ((ms (capture-meters c)) (extra (make-Meter 500 (meter-bands (at ms 0)))))
+      (with-meters c (vec-append (vec-take ms 250) (vec-push (vec-drop ms 251) extra)))))
+
+  ;; Require one passing capture with its exact preroll and resampled block count.
+  (def- pass-error ((label str) (c Capture) (preroll i64) (resampled i64)) -> (? str)
+    (let ((v (verify-capture c)))
+      (cond
+        ((not (equal (verdict-error v) "")) (cat "Metric 3 PASS control " label " failed: " (verdict-error v)))
+        ((and (fx= (verdict-preroll v) preroll) (fx= (verdict-resampled v) resampled)) nil)
+        (t (cat "Metric 3 PASS control " label " failed: preroll=" (str (verdict-preroll v)) " resampled="
+                (str (verdict-resampled v)))))))
+
+  ;; Run the 2 passing and 7 failing Metric 3 controls over live captures: pre48 and pre441 with silent preroll, post48
+  ;; with postroll, base48 unpadded, and held48 with its PCM credits withheld.
+  (def metric3-error ((pre48 Capture) (pre441 Capture) (post48 Capture) (base48 Capture) (held48 Capture)) -> (? str)
+    (or (pass-error "1 (48 kHz preroll)" pre48 128 0)
+        (pass-error "1 (44.1 kHz preroll)" pre441 256 87)
+        (pass-error "2 (postroll)" post48 0 0)
+        (pass-error "base" base48 0 0)
+        (let* ((ms (capture-meters base48)) (pcm (capture-pcm base48)))
+          (first-false
+            (list
+              (cons "Metric 3 FAIL control 1 (skip q=250) did not fail as expected" (missing-p (skip-250 base48) 1))
+              (cons "Metric 3 FAIL control 2 (timeout) did not fail as expected"
+                    (and (fails-p (with-end base48 nil t t) "err window_done_timeout")
+                         (fails-p (with-end base48 (capture-done base48) t nil) "err window_done_timeout")))
+              (cons "Metric 3 held-credit capture failed outside its PCM stream" (equal (capture-fault held48) ""))
+              (cons "Metric 3 FAIL control 3 (delayed return_credit) unexpectedly passed"
+                    (fails-p (with-end held48 (capture-done held48) (capture-done-last held48) t) "err pcm_"))
+              (cons "Metric 3 retire_ack did not wait for the last outstanding credit" (capture-retired held48))
+              (cons "Metric 3 FAIL control 4 (dropped payload) did not fail as expected"
+                    (missing-p (with-bands base48 120 "null") 1))
+              (cons "Metric 3 FAIL control 5 (same-count PCM block replacement) unexpectedly passed"
+                    (fails-p (with-pcm base48 (map-block pcm 30 (lambda ((_b str)) -> str (nth 31 pcm))))
+                             "err pcm_mismatch block=30"))
+              (cons "Metric 3 FAIL control 6 (swapped q=251/q=250) did not fail as expected"
+                    (fails-p (with-meters base48 (put (put ms 250 (at ms 251)) 251 (at ms 250)))
+                             "err meter_out_of_order"))
+              (cons "Metric 3 FAIL control 7 (sparse array hole) did not fail as expected"
+                    (missing-p (with-bands base48 77 (cat "[0.25," (repeat-text 17 "null") "]")) 1)))))))
+
+  ;; ---- Further planted faults (--self-test) ----
+
+  ;; Bridge trace of n blocks with one return code and lane value, and us as the text of their kernel times.
+  (def- planted-trace ((n i64) (rc str) (us str) (lane str)) -> (map str f64)
+    (cdr (j/decode (cat "{\"rc\":[" (repeat-text n rc) "],\"us\":[" us "],\"lanes\":["
+                        (repeat-text (fx* 18 n) lane) "]}"))))
+
+  ;; True when a planted 4-block trace (1 warmup, 3 timed) with these block times is accepted.
+  (def- times-ok-p ((rc str) (us str) (lane str)) -> bool
+    (res/ok-p (metric1-latency 48000 (planted-trace 4 rc us lane) 1 3)))
+
+  ;; Same with one time for every block.
+  (def- trace-ok-p ((rc str) (us str) (lane str)) -> bool (times-ok-p rc (repeat-text 4 us) lane))
+
+  ;; True when a trace fed these fixture blocks (1 warmup, 3 timed) passes for the pinned sequence with signal blocks.
+  (def- input-ok-p ((pcm str) (qs (list i64)) (signal i64)) -> bool
+    (let ((energy (apply vec (map-energy pcm qs))))
+      (null (input-error 48000 pcm (map "energy" energy) 1 3 signal))))
+
+  ;; Energies of these fixture blocks.
+  (def- map-energy ((pcm str) (qs (list i64))) -> (list f64)
+    (if (null qs) nil (cons (fx/quantum-energy pcm (car qs)) (map-energy pcm (cdr qs)))))
+
+  ;; Results of n script steps, each JSON text item except step i.
+  (def- (planted-steps a) ((n i64) (item str) (i i64) (odd str)) -> (vec (map str a))
+    (put (cdr (j/decode (cat "[" (repeat-text n item) "]"))) i (cdr (j/decode odd))))
+
+  ;; True when a snapshot passes with integer epoch and seq, and not with either as text, a fraction or null.
+  (def- post-schema-ok-p () -> bool
+    (let ((ok (lambda ((epoch str) (seq str)) -> bool
+                (sole-snapshot-p
+                  (planted-steps 1 "{}" 0 (cat "{\"posts\":[{\"msg\":{\"type\":\"meter_snapshot\",\"epoch\":" epoch
+                                               ",\"seq\":" seq "}}]}"))
+                  0 7 1))))
+      (and (funcall ok "7" "1") (not (funcall ok "7" "\"1\"")) (not (funcall ok "\"7\"" "1"))
+           (not (funcall ok "7" "1.5")) (not (funcall ok "7" "null")))))
+
+  ;; Fault text of a 3-step script whose step 1 is odd.
+  (def- planted-fault ((odd str)) -> (? str) (step-fault (planted-steps 3 "{\"posts\":[]}" 1 odd) 2 0))
+
+  ;; Planted meter, PCM and window faults on a live capture.
+  (def- capture-faults ((c Capture)) -> (list (pair str bool))
+    (let ((ms (capture-meters c)) (pcm (capture-pcm c)) (n (fx/seq-frames))
+          (ref441 (fx/seq-ref (fx/make-seq-fixture 44100))))
+      (list
+        (cons "NaN band" (missing-p (with-bands c 9 (cat "[" (repeat-text 17 "0.25") ",null]")) 1))
+        (cons "string band" (missing-p (with-bands c 9 (cat "[" (repeat-text 17 "0.25") ",\"1\"]")) 1))
+        (cons "17 bands" (missing-p (with-bands c 9 (cat "[" (repeat-text 17 "0.25") "]")) 1))
+        (cons "19 bands" (missing-p (with-bands c 9 (cat "[" (repeat-text 19 "0.25") "]")) 1))
+        (cons "repeated meter" (fails-p (with-meters c (vec-append (vec-take ms 101) (vec-drop ms 100)))
+                                        "err meter_out_of_order: count=1"))
+        (cons "missing PCM block" (fails-p (with-pcm c (map-block pcm 40 (lambda ((_b str)) -> str ""))) "err pcm_"))
+        (cons "short PCM block"
+              (fails-p (with-pcm c (map-block pcm 40 (lambda ((b str)) -> str (sub b 0 1918))))
+                       "err pcm_mismatch block=40"))
+        (cons "silent PCM"
+              (fails-p (with-pcm c (list (sub (bytes-concat pcm) (fx* 2 n) (fx* 2 (fx+ n 960))))) "err pcm_truncated"))
+        (cons "one flipped PCM sample"
+              (fails-p (with-pcm c (map-block pcm 79 (lambda ((b str)) -> str
+                                                       (cat (sub b 0 1918) (fx/i16-bytes (vec 1))))))
+                       "err pcm_mismatch block=79 sample=959"))
+        (cons "nonzero postroll"
+              (fails-p (with-pcm c (append pcm (list (fx/i16-bytes (vec 0 7))))) "err pcm_nonzero_postroll"))
+        (cons "early window_done" (fails-p (with-end c (cons (fx- n 1) 0) t t) "err window_done_timeout"))
+        (cons "window_done before the last meter"
+              (fails-p (with-end c (capture-done c) nil t) "err window_done_timeout"))
+        (cons "48 kHz PCM against the 44.1 kHz reference"
+              (fails-p (make-Capture "" 44100 ref441 (capture-meters c) pcm (capture-done c) t t)
+                       "err pcm_mismatch")))))
+
+  ;; Planted digest, latency, acoustic, rounding and import faults.
+  (def- pure-faults () -> (list (pair str bool))
+    (let* ((pcm (fx/canonical-pcm 48000)) (last (fx- (len pcm) 1)) (tone (make-Tone 0.6 7)))
+      (list
+        (cons "bad fixture digest" (not (null (fx/canonical-error 48000 (cat (sub pcm 0 last) (bytes-byte 1))))))
+        (cons "fixture from the wrong rate" (not (null (fx/canonical-error 44100 pcm))))
+        (cons "repeated sequence block"
+              (not (null (fx/seq-error 48000 (cat (fx/i16-bytes (vec 11468)) (sub pcm 0 153598))))))
+        (cons "sequence from the wrong rate"
+              (not (null (fx/seq-error 44100 (fx/seq-ref (fx/make-seq-fixture 48000))))))
+        (cons "valid trace refused" (trace-ok-p "0" "10.5" "0.5"))
+        (cons "nonzero process code" (not (trace-ok-p "1" "10.5" "0.5")))
+        (cons "NaN lane" (not (trace-ok-p "0" "10.5" "null")))
+        (cons "negative band" (not (trace-ok-p "0" "10.5" "-0.5")))
+        (cons "vad above 1" (not (trace-ok-p "0" "10.5" "1.5")))
+        (cons "silent kernel" (not (trace-ok-p "0" "10.5" "0")))
+        (cons "p50 at the 150 us limit" (not (trace-ok-p "0" "150" "0.5")))
+        (cons "p99 at the 250 us limit" (not (times-ok-p "0" "10.5,10.5,10.5,250" "0.5")))
+        (cons "p99 below the 250 us limit refused" (times-ok-p "0" "900,10.5,10.5,249.5" "0.5"))
+        (cons "timed input from block 0 refused" (input-ok-p pcm (list 0 0 1 2) 3))
+        (cons "timed input shifted by warmup" (not (input-ok-p pcm (list 0 1 2 3) 3)))
+        (cons "wrong signal block count" (not (input-ok-p pcm (list 0 0 1 2) 2)))
+        (cons "zero timer" (not (trace-ok-p "0" "0" "0.5")))
+        (cons "short trace" (res/err-p (metric1-latency 48000 (planted-trace 3 "0" "10.5,10.5,10.5" "0.5") 1 3)))
+        (cons "valid acoustic pair refused" (null (acoustic-error tone (make-Tone 0.6 7) (make-Tone 0.5 3))))
+        (cons "peak band mismatch" (not (null (acoustic-error tone (make-Tone 0.6 8) (make-Tone 0.5 3)))))
+        (cons "VAD delta below 0.08" (not (null (acoustic-error tone (make-Tone 0.6 7) (make-Tone 0.53 3)))))
+        (cons "report rounding"
+              (and (equal (js/fixed 0.125 2) "0.13") (equal (js/fixed 2.675 2) "2.67") (equal (js/fixed 12.0 2) "12")
+                   (equal (js/fixed 0.00001 5) "0.00001") (equal (js/fixed -1.5 1) "-1.5")
+                   (equal (js/fixed 0.0 4) "0")))
+        (cons "negative zero in the report"
+              (and (equal (js/fixed (f64* -1.0 0.0) 2) "0") (equal (js/fixed (f64* -1.0 0.0) 5) "0")
+                   (equal (js/fixed -0.001 2) "0")))
+        (cons "text or fraction as seq or epoch" (post-schema-ok-p))
+        (cons "clean steps refused" (null (planted-fault "{\"posts\":[]}")))
+        (cons "unexpected exception" (equal (planted-fault "{\"posts\":[],\"error\":\"x\"}") "step 1 threw: x"))
+        (cons "missing posts" (equal (planted-fault "{}") "step 1 returned no posts list"))
+        (cons "null posts" (equal (planted-fault "{\"posts\":null}") "step 1 returned no posts list"))
+        (cons "static import" (es-import-p "import x from 'y';"))
+        (cons "braced import" (es-import-p "a;import{x}from'y'"))
+        (cons "dynamic import" (es-import-p "const m = import (u);"))
+        (cons "import after a comment" (es-import-p "/* a */ import /* b */ 'y'"))
+        (cons "comment pasted into import" (es-import-p "import/*c*/x from 'y';"))
+        (cons "comment pasted before import" (es-import-p "void 0/*c*/import/**/'y'"))
+        (cons "commented import flagged" (not (es-import-p "// import x\n/* import 'y' */ const important = 1;")))
+        (cons "import.meta flagged" (not (es-import-p "const u = import.meta.url;"))))))
+
+  ;; Number of planted faults and paired acceptance checks that planted-error evaluates.
+  (def planted-count ((base48 Capture)) -> i64 (fx+ (len (capture-faults base48)) (len (pure-faults))))
+
+  ;; First planted fault that slipped through (or valid control that was refused), or nil.
+  (def planted-error ((base48 Capture)) -> (? str)
+    (let ((e (first-false (append (capture-faults base48) (pure-faults)))))
+      (if (null e) nil (cat "Self-test control failed: " e)))))

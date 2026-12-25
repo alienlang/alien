@@ -1,0 +1,373 @@
+#!/usr/bin/env alien-run
+;;; bench/alien_os/desktop_dsp_bench.aln -- AlienOS Desktop V2 Audio DSP benchmark and Metric 1/2/3 verification
+;;; (docs/designs/os/alien-os-desktop-v2-design.md, Section 4).
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib bench/alien_os/desktop_dsp_bench.aln --wasm <alien_audio_dsp.unshared.wasm>
+;;;     [--out-json <path>] [--self-test] [--require-browser]
+;;;     [--pin-chromium-sha256 <hex>] [--pin-chromium-version <N[.N[.N[.N]]]>]
+;;;
+;;; This program owns the command line, fixtures, limits, verdicts and the alien.desktop.dsp_bench.v1 report.
+;;; desktop_dsp_bench.mjs only runs the kernel and the shipped worklets on V8, or in Chromium through Playwright, and
+;;; returns raw observations. --self-test also prints the count of additional planted faults that were rejected.
+;;; Environment: NODE_BIN, PINNED_CHROMIUM_SHA256, PINNED_CHROMIUM_VERSION, PLAYWRIGHT_CORE_PATH,
+;;; PLAYWRIGHT_CHROMIUM_BIN and PLAYWRIGHT_DISABLE_AUTODISCOVER (non-empty: use PLAYWRIGHT_CORE_PATH only).
+
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import sjson :as j)
+(import desktop_dsp_json :as js)
+(import desktop_dsp_cli :as cli)
+(import desktop_dsp_fixtures :as fx)
+(import desktop_dsp_checks :as ck)
+
+;; Discarded kernel calls before Metric 1 timing starts.
+(def- warmup-blocks () -> i64 100)
+
+;; Timed kernel calls per sample rate.
+(def- timed-blocks () -> i64 1000)
+
+;; Blocks with signal among the timed ones when timing starts at fixture block 0: two full passes over the gated
+;; second (188 of 375 blocks at 48 kHz, 173 of 344 at 44.1 kHz) and the audible half of a third.
+(def- timed-signal ((rate i64)) -> i64 (if (fx= rate 48000) 564 519))
+
+;; Resolved run context: bridge script, web module directory, node executable, private work directory and environment.
+(struct Run (bridge str) (web str) (node str) (dir str) (env (map str str)))
+
+;; Raise a check's error, if any.
+(def- must ((e (? str))) -> bool (if (null e) t (error e)))
+
+;; Unwrap a check's value or raise its error.
+(def- (need a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Path of a work file.
+(def- work ((run Run) (name str)) -> str (sh/path-join (run-dir run) name))
+
+;; ---- Bridge ----
+
+;; Bridge job with its operation name and fields.
+(def- job ((op str) (fields (list (pair str js/Json)))) -> js/Json (js/JObj (cons (cons "op" (js/jstr op)) fields)))
+
+;; Path-valued field for a work file.
+(def- file-field ((run Run) (key str) (name str)) -> (pair str js/Json) (cons key (js/jstr (work run name))))
+
+;; Run jobs in one Node process within secs seconds and decode its reply, raising with its stderr on failure.
+(def- (bridge a) ((run Run) (secs i64) (jobs (list js/Json))) -> (map str a) (!fs !fs-ro !exec)
+  (let ((path (work run "request.json")))
+    (write-file path (js/render (js/JObj (list (cons "jobs" (js/JArr jobs))))))
+    (let ((r (sh/exec-timeout secs nil (list (run-node run) (run-bridge run) path) "")))
+      (if (not (fx= (at r 0) 0))
+        (error (cat "node bridge exited " (str (at r 0)) ": " (at r 2)))
+        (let ((reply (j/decode (at r 1))))
+          (if (eq (car reply) 'ok) (cdr reply) (error "node bridge printed malformed JSON")))))))
+
+;; Kernel trace job. The fixture restarts after warmup blocks; the kernel keeps its state.
+(def- trace-job ((run Run) (fixture str) (rate i64) (warmup i64) (blocks i64)) -> js/Json
+  (job "trace" (list (file-field run "wasm" "dsp.wasm") (file-field run "fixture" fixture) (cons "rate" (js/jint rate))
+                     (cons "warmup" (js/jint warmup)) (cons "blocks" (js/jint blocks)))))
+
+;; Scripted worklet job.
+(def- drive-job ((run Run) (fixture str) (rate i64) (steps js/Json)) -> js/Json
+  (job "drive" (list (file-field run "fixture" fixture) (cons "rate" (js/jint rate)) (cons "steps" steps))))
+
+;; Write one capture stream and return the job that plays it through both worklets.
+(def- capture-job ((run Run) (rate i64) (seq fx/Seq) (pre i64) (post i64) (hold bool)) -> js/Json !fs
+  (let* ((name (cat "seq-" (str rate) "-" (str pre) "-" (str post) ".f32")) (pcm (fx/seq-stream seq pre post)))
+    (write-file (work run name) pcm)
+    (drive-job run name rate (ck/capture-script (work run "dsp.wasm") (fx/ (len pcm) (fx* 4 (fx/quantum))) hold))))
+
+;; Object result i of a reply.
+(def- (object-result a b) ((rs (vec a)) (i i64)) -> (map str b) (j/jget-map (map "r" (at rs i)) "r" (map)))
+
+;; Script result i of a reply, one object per step.
+(def- (steps-result a b) ((rs (vec a)) (i i64)) -> (vec (map str b)) (j/jget-vec (map "r" (at rs i)) "r" (vec)))
+
+;; ---- Report ----
+
+;; Metric 1 report section.
+(def- latency-json ((rate i64) (sha str) (m ck/Latency)) -> js/Json
+  (js/JObj
+    (list (cons "sampleRate" (js/jint rate)) (cons "fixtureSha256" (js/jstr sha))
+          (cons "warmupBlocks" (js/jint (warmup-blocks))) (cons "timedBlocks" (js/jint (timed-blocks)))
+          (cons "p50Us" (js/jfixed (ck/latency-p50 m) 2)) (cons "p99Us" (js/jfixed (ck/latency-p99 m) 2))
+          (cons "meanUs" (js/jfixed (ck/latency-mean m) 2)) (cons "maxRms" (js/jfixed (ck/latency-max-rms m) 5))
+          (cons "maxVad" (js/jfixed (ck/latency-max-vad m) 5)) (cons "minVad" (js/jfixed (ck/latency-min-vad m) 5)))))
+
+;; Metric 1 summary line.
+(def- print-latency ((label str) (m ck/Latency)) -> bool !io
+  (progn
+    (print (cat "[PASS] Metric 1 Node v24 Wasm32 (" label "): p50=" (js/fixed (ck/latency-p50 m) 2)
+                " us (< 150 us), p99="
+                (js/fixed (ck/latency-p99 m) 2) " us (< 250 us)"))
+    t))
+
+;; ---- V8 metrics ----
+
+;; Function body without locals: opcode 0 is unreachable, 65 124 is i32.const -4 and 11 is end.
+(def- wasm-body ((code (list i64))) -> str (bytes-concat (cons (bytes-byte 0) (map-bytes code))))
+
+;; One string per byte.
+(def- map-bytes ((xs (list i64))) -> (list str) (if (null xs) nil (cons (bytes-byte (car xs)) (map-bytes (cdr xs)))))
+
+;; Write every fixture and faulted kernel the V8 jobs need, returning the jobs in result order.
+(def- v8-jobs ((run Run) (wasm str) (pcm48 str) (pcm441 str) (seq48 fx/Seq) (seq441 fx/Seq)) -> (list js/Json) !fs
+  (let ((blocks (fx+ (warmup-blocks) (timed-blocks))) (rms (f64/ 0.35 1.4142135623730951)))
+    (write-file (work run "dsp.wasm") wasm)
+    (write-file (work run "trap.wasm") (fx/with-export-body wasm "process" (wasm-body (list 0 11))))
+    (write-file (work run "offset.wasm") (fx/with-export-body wasm "io_in_offset" (wasm-body (list 65 124 11))))
+    (write-file (work run "pcm-48000.f32") pcm48)
+    (write-file (work run "pcm-44100.f32") pcm441)
+    (write-file (work run "tone-48000.f32") (fx/sine 48000 1000 0.35 12000))
+    (write-file (work run "tone-44100.f32") (fx/sine 44100 1000 0.35 11025))
+    (write-file (work run "noise-48000.f32") (fx/broadband rms 12000))
+    (list (trace-job run "pcm-48000.f32" 48000 (warmup-blocks) blocks)
+          (trace-job run "pcm-44100.f32" 44100 (warmup-blocks) blocks)
+          (trace-job run "tone-48000.f32" 48000 0 93)
+          (trace-job run "tone-44100.f32" 44100 0 86)
+          (trace-job run "noise-48000.f32" 48000 0 93)
+          (drive-job run "pcm-48000.f32" 48000
+                     (ck/mailbox-script (work run "dsp.wasm") (work run "trap.wasm") (work run "offset.wasm")))
+          (capture-job run 48000 seq48 128 0 nil)
+          (capture-job run 44100 seq441 256 0 nil)
+          (capture-job run 48000 seq48 0 256 nil)
+          (capture-job run 48000 seq48 0 0 nil)
+          (capture-job run 48000 seq48 0 0 t))))
+
+;; Judge the Metric 1 trace of one rate: the kernel must have been fed the pinned sequence and met every limit.
+(def- (metric1 a) ((rate i64) (pcm str) (trace (map str a))) -> ck/Latency
+  (progn
+    (must (ck/input-error rate pcm trace (warmup-blocks) (timed-blocks) (timed-signal rate)))
+    (need (ck/metric1-latency rate trace (warmup-blocks) (timed-blocks)))))
+
+;; Judge the live captures, results 6..10, and the planted faults that --self-test counts.
+(def- (check-captures a) ((rs (vec a)) (seq48 fx/Seq) (seq441 fx/Seq) (self-test bool)) -> i64
+  (let* ((ref (fx/seq-ref seq48)) (base (ck/decode-capture 48000 ref (steps-result rs 9))))
+    (must (ck/metric3-error (ck/decode-capture 48000 ref (steps-result rs 6))
+                            (ck/decode-capture 44100 (fx/seq-ref seq441) (steps-result rs 7))
+                            (ck/decode-capture 48000 ref (steps-result rs 8))
+                            base
+                            (ck/decode-capture 48000 ref (steps-result rs 10))))
+    (if self-test (progn (must (ck/planted-error base)) (ck/planted-count base)) 0)))
+
+;; Refuse a processor module that could pull code into the AudioWorklet realm.
+(def- audit-imports ((run Run)) -> bool !fs-ro
+  (if (ck/es-import-p (read-file (sh/path-join (run-web run) "desktop_adsp_processor.mjs")))
+    (error "desktop_adsp_processor.mjs MUST contain ZERO static or dynamic ES import statements")
+    t))
+
+;; Run every V8 metric and control, print the summary lines and return the report fields before browser_metrics.
+(def- run-v8 ((run Run) (wasm str) (self-test bool)) -> (list (pair str js/Json)) (!io !fs !fs-ro !exec)
+  (let* ((pcm48 (fx/canonical-pcm 48000)) (pcm441 (fx/canonical-pcm 44100))
+         (seq48 (fx/make-seq-fixture 48000)) (seq441 (fx/make-seq-fixture 44100))
+         (_pure (progn (must (fx/canonical-error 48000 pcm48)) (must (fx/canonical-error 44100 pcm441))
+                       (must (fx/seq-error 48000 (fx/seq-ref seq48))) (must (fx/seq-error 44100 (fx/seq-ref seq441)))
+                       (must (fx/resampler-error)) (must (cli/self-test-error)) (audit-imports run)))
+         (reply (bridge run 300 (v8-jobs run wasm pcm48 pcm441 seq48 seq441)))
+         (node-version (j/jget-str reply "node_version" ""))
+         (_node (must (if (equal node-version "") "node bridge returned no node_version" nil)))
+         (rs (j/jget-vec reply "results" (vec)))
+         (_len (must (if (fx= (len rs) 11) nil "node bridge did not answer every job")))
+         (m48 (metric1 48000 pcm48 (object-result rs 0)))
+         (m441 (metric1 44100 pcm441 (object-result rs 1)))
+         (tone48 (need (ck/tone-of "1 kHz at 48 kHz" (object-result rs 2) 93)))
+         (tone441 (need (ck/tone-of "1 kHz at 44.1 kHz" (object-result rs 3) 86)))
+         (noise48 (need (ck/tone-of "noise at 48 kHz" (object-result rs 4) 93)))
+         (_tone (must (ck/acoustic-error tone48 tone441 noise48)))
+         (mailbox (steps-result rs 5))
+         (_box (must (ck/mailbox-error mailbox)))
+         (planted (check-captures rs seq48 seq441 self-test))
+         (peak (ck/tone-peak tone48))
+         (delta (f64- (ck/tone-vad tone48) (ck/tone-vad noise48)))
+         (tonal (js/fixed (ck/tone-vad tone48) 4))
+         (broad (js/fixed (ck/tone-vad noise48) 4)))
+    (print "[PASS] CANONICAL-DSP-PCM-V2-SEQ: 80/80 distinct Int16 blocks at 48 kHz & 44.1 kHz (ref[0]=11468)")
+    (print-latency "48 kHz" m48)
+    (print-latency "44.1 kHz" m441)
+    (print (cat "[PASS] Acoustic parity: 1 kHz peaks at band[" (str peak) "] at 48 & 44.1 kHz; VAD tonal=" tonal
+                " vs broadband=" broad " (delta=" (js/fixed delta 4) ")"))
+    (print (cat "[PASS] BrokerResampler441To48: startup interpolant=1470 (exact 147/160), 2 cross-block chunks & "
+                "87-block oracle verified"))
+    (print (cat "[PASS] Production mailbox: 0 static/dynamic imports, monotonic seq ACK, full-memory scrub on "
+                "retire/trap, backlog <= 1"))
+    (print (cat "[PASS] Metric 3 controls: 2/2 passing (preroll/postroll + 87 oracle-verified 48k blocks) + "
+                "7/7 failing controls (incl. sparse-array hole) verified"))
+    (if self-test
+      (progn
+        (print (cat "[PASS] Self-test: timed input restarts at fixture block 0 with " (str (timed-signal 48000)) " and "
+                    (str (timed-signal 44100)) " signal blocks at 48 & 44.1 kHz"))
+        (print (cat "[PASS] Self-test: " (str planted) " further planted-fault and acceptance controls verified"))))
+    (list (cons "schema" (js/jstr "alien.desktop.dsp_bench.v1"))
+          (cons "node_version" (js/jstr node-version))
+          (cons "wasm_sha256" (js/jstr (fx/hex-sha256 wasm)))
+          (cons "wasm_bytes" (js/jint (len wasm)))
+          (cons "metric1_node_48k" (latency-json 48000 (fx/hex-sha256 pcm48) m48))
+          (cons "metric1_node_441k" (latency-json 44100 (fx/hex-sha256 pcm441) m441))
+          (cons "acoustic_parity"
+                (js/JObj (list (cons "peakBand1kHz" (js/jint peak)) (cons "tonalVad" (js/JRaw tonal))
+                               (cons "broadbandVad" (js/JRaw broad)) (cons "vadDelta" (js/jfixed delta 4)))))
+          (cons "production_mailbox"
+                (js/JObj (list (cons "zeroImports" (js/jbool t)) (cons "maxInFlightUnderStall" (js/jint 1))
+                               (cons "coalescedDrops" (js/jint (ck/mailbox-drops mailbox))))))
+          (cons "metric3_controls"
+                (js/JObj (list (cons "seq48Distinct" (js/jint (fx/seq-blocks)))
+                               (cons "seq441Distinct" (js/jint (fx/seq-blocks)))
+                               (cons "passControls" (js/jint 2)) (cons "failControls" (js/jint 7))))))))
+
+;; ---- Chromium metrics ----
+
+;; Outcome of the browser stage: a skip reason (empty when it ran), the report value and the summary line.
+(struct Browser (skip str) (json js/Json) (line str))
+
+;; Browser stage that did not run.
+(def- skipped ((reason str)) -> Browser (make-Browser reason (js/jstr "skipped") ""))
+
+;; True when s ends with suffix.
+(def- ends-with-p ((s str) (suffix str)) -> bool
+  (and (fx>= (len s) (len suffix)) (string-eq-at s (fx- (len s) (len suffix)) suffix)))
+
+;; Module specifiers to try for Playwright, honoring PLAYWRIGHT_CORE_PATH (a module file or a package directory). With
+;; isolated set, installed packages that Node would resolve by name are left out.
+(def- playwright-specs ((core str) (isolated bool)) -> js/Json
+  (let ((names (if isolated nil (list (js/jstr "playwright") (js/jstr "playwright-core"))))
+        (module-file (or (ends-with-p core ".js") (ends-with-p core ".mjs"))))
+    (js/JArr
+      (if (equal core "")
+        names
+        (cons (js/jstr (if module-file core (sh/path-join core "index.mjs")))
+              (cons (js/jstr (sh/path-join core "index.js")) names))))))
+
+;; Identity of a regular file, its stat fields and SHA-256 as (sha . stat), so a swap during the run is detectable.
+;; Nothing is read before stat reports a regular file, because a device or FIFO would never reach its end. stat
+;; translates %F, so it runs in the C locale.
+(def- file-identity ((path str)) -> (pair str str) (!fs-ro !exec)
+  (let ((st (sh/exec-timeout 10 (list (cons "LC_ALL" "C") (cons "LANGUAGE" nil))
+              (list "stat" "-Lc" "%F|%d|%i|%s|%y|%z" "--" path) "")))
+    (if (not (and (fx= (at st 0) 0) (string-eq-at (at st 1) 0 "regular file|")))
+      (error (cat "Chromium executable is not a regular file: " path))
+      (let ((sum (sh/exec-timeout 60 nil (list "sha256sum" "--" path) "")))
+        (if (and (fx= (at sum 0) 0) (fx= (string-find (at sum 1) " " 0) 64))
+          (cons (sub (at sum 1) 0 64) (at st 1))
+          (error (cat "Cannot hash Chromium executable: " path)))))))
+
+;; Judge one rate's page result and return its (rate . section) report member.
+(def- (rate-json a) ((rate i64) (r (map str a))) -> (pair str js/Json)
+  (let ((frames (j/jget-int r "renderedFrames" -1))
+        (snapshots (j/jget-int r "snapshots" -1))
+        (ms (j/jget-f64 r "offlineMs" -1.0)))
+    (if (not (and (j/jget-bool r "rtReady" nil) (fx= frames rate) (fx> snapshots 0) (f64> ms 0.0)))
+      (error (cat "Chromium Metric 2/3 failed at " (str rate) " Hz: " (j/encode r)))
+      (cons (str rate)
+            (js/JObj (list (cons "sampleRate" (js/jint rate)) (cons "offlineMs" (js/jfixed ms 2))
+                           (cons "renderedFrames" (js/jint frames)) (cons "snapshots" (js/jint snapshots))
+                           (cons "rtReady" (js/jbool t))))))))
+
+;; Launch the pinned executable, render both rates and judge the result.
+(def- launch ((run Run) (pins cli/Pins) (specs js/Json) (path str)) -> Browser (!fs !fs-ro !exec)
+  (let* ((id (file-identity path))
+         (_sha (must (if (or (equal (cli/pins-sha pins) "") (equal (car id) (cli/pins-sha pins))) nil
+                       (cat "Chromium executable SHA-256 mismatch: got=" (car id) " expected=" (cli/pins-sha pins)))))
+         (page (lambda ((rate i64)) -> js/Json
+                 (js/JObj (list (cons "rate" (js/jint rate))
+                                (file-field run "fixture" (cat "pcm-" (str rate) ".f32"))))))
+         (reply (bridge run 120 (list (job "browse" (list (cons "playwright" specs) (cons "executable" (js/jstr path))
+                                                          (file-field run "wasm" "dsp.wasm")
+                                                          (cons "runs" (js/JArr (list (page 48000) (page 44100)))))))))
+         (_swap (must (if (equal id (file-identity path)) nil
+                        (cat "Chromium executable modified during launch (TOCTOU): " path))))
+         (r (object-result (j/jget-vec reply "results" (vec "")) 0))
+         (version (j/jget-str r "version" ""))
+         (_ver (must (cli/version-error version (cli/pins-version pins))))
+         (rates (j/jget-vec r "rates" (vec)))
+         (_n (must (if (fx= (len rates) 2) nil "Chromium returned no result for a sample rate")))
+         (r48 (rate-json 48000 (object-result rates 0)))
+         (r441 (rate-json 44100 (object-result rates 1))))
+    (make-Browser ""
+      (js/JObj (list (cons "status" (js/jstr "passed")) (cons "executable_path" (js/jstr path))
+                     (cons "executable_sha256" (js/jstr (car id))) (cons "browser_version" (js/jstr version))
+                     (cons "rates" (js/JObj (list r441 r48)))))
+      (cat "[PASS] Metric 2/3 Chromium (" version ", sha256=" (sub (car id) 0 12)
+           "...): OfflineAudioContext + AudioContext passed at 48 & 44.1 kHz"))))
+
+;; The bridge's answer to a locate query. Only an explicit found: false may turn into a skip.
+(def- (discovery a b) ((reply (map str a))) -> (map str b)
+  (let* ((rs (j/jget-vec reply "results" (vec ""))) (found (if (fx= (len rs) 1) (object-result rs 0) (map))))
+    (if (equal (j/jget-bool found "found" t) (j/jget-bool found "found" nil))
+      found
+      (error (cat "malformed Playwright discovery reply: " (j/encode reply))))))
+
+;; Locate Playwright and its Chromium, then run the browser metrics, or report why they were skipped.
+(def- run-browser ((run Run) (pins cli/Pins)) -> Browser (!fs !fs-ro !exec)
+  (let* ((specs (playwright-specs (get-or (run-env run) "PLAYWRIGHT_CORE_PATH" "")
+                                  (not (equal (get-or (run-env run) "PLAYWRIGHT_DISABLE_AUTODISCOVER" "") ""))))
+         (override (get-or (run-env run) "PLAYWRIGHT_CHROMIUM_BIN" ""))
+         (query (job "browse" (list (cons "playwright" specs) (cons "locate" (js/jbool (equal override ""))))))
+         (found (discovery (bridge run 60 (list query))))
+         (path (if (equal override "") (j/jget-str found "executable" "") override)))
+    (cond
+      ((not (j/jget-bool found "found" nil)) (skipped "Playwright Chromium package not installed"))
+      ((not (sh/exists-p path)) (skipped (cat "Chromium executable not found: " (if (equal path "") "(none)" path))))
+      (t (launch run pins specs (or (sh/realpath-existing path) path))))))
+
+;; ---- Entry point ----
+
+;; Publish the report through a sibling temporary file and rename, creating its directory first.
+(def- publish ((path str) (report js/Json)) -> bool (!fs !fs-ro !try)
+  (cond
+    ((equal path "") t)
+    ((and (sh/mkdir-p (sh/dirname path)) (sh/write-atomic path (cat (js/pretty report) "\n") 420))
+     t)
+    (t (error (cat "cannot write report: " path)))))
+
+;; Run all stages in a private work directory and return the exit status.
+(def- run-bench ((run Run) (o cli/Opts) (pins cli/Pins) (wasm str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((fields (run-v8 run wasm (cli/opts-self-test o)))
+         (tried (rio/try-result (lambda () -> Browser (run-browser run pins))))
+         (b (match tried ((res/Ok v) v) ((res/Err e) (error (cat "Metric 2/3 Chromium error: " e)))))
+         (skip (browser-skip b)))
+    (print (if (equal skip "") (browser-line b)
+             (cat "[SKIP] Metric 2/3 Chromium OfflineAudioContext/AudioContext: " skip)))
+    (if (and (cli/opts-require-browser o) (not (equal skip "")))
+      (error (cat "--require-browser set but Metric 2/3 did not run in Chromium (" skip ")")))
+    (publish (cli/opts-out-json o) (js/JObj (append fields (list (cons "browser_metrics" (browser-json b))))))
+    (print "[PASS] desktop_dsp_bench: all checks passed")
+    0))
+
+;; Repository root: three levels above this script, or the working directory for a directly executed binary.
+(def- repo-root ((script str)) -> str !fs-ro
+  (if (equal script "") (or (sh/cwd) ".") (sh/dirname (sh/dirname (sh/dirname script)))))
+
+;; Parse and validate the command line, locate inputs and run the bench.
+(def- start ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((o (need (cli/parse-args args)))
+         (env (sh/getenv-many (list "ALIEN_SCRIPT_PATH" "NODE_BIN" "PINNED_CHROMIUM_SHA256" "PINNED_CHROMIUM_VERSION"
+                                    "PLAYWRIGHT_CORE_PATH" "PLAYWRIGHT_CHROMIUM_BIN"
+                                    "PLAYWRIGHT_DISABLE_AUTODISCOVER")))
+         (pins (need (cli/validate-pins o (get-or env "PINNED_CHROMIUM_SHA256" "")
+                                         (get-or env "PINNED_CHROMIUM_VERSION" ""))))
+         (root (repo-root (get-or env "ALIEN_SCRIPT_PATH" "")))
+         (path (if (equal (cli/opts-wasm o) "")
+                 (sh/path-join root "dist/alien-os-desktop/alien_audio_dsp.unshared.wasm")
+                 (cli/opts-wasm o)))
+         (named (get-or env "NODE_BIN" ""))
+         (node (if (equal named "") (or (sh/which "node") "") named)))
+    (cond
+      ((not (sh/file-p path)) (error (cat "missing Wasm file: " path)))
+      ((equal node "") (error "node not found (install Node.js v24 or set NODE_BIN)"))
+      (t
+       (let ((wasm (read-file path)))
+         (sh/with-temp-dir "alien-dsp-bench"
+           (lambda ((dir str)) -> i64
+             (run-bench (make-Run (sh/path-join root "bench/alien_os/desktop_dsp_bench.mjs")
+                                  (sh/path-join root "examples/alien_os/desktop/web") node dir env)
+                        o pins wasm))))))))
+
+;; Run the bench, turning any failed check into one [FAIL] line and exit status 1.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (match (rio/try-result (lambda () -> i64 (start (cdr (sys-argv)))))
+    ((res/Ok status) status)
+    ((res/Err e)
+     (let ((plain (or (string-eq-at e 0 "Metric 2/3 ") (string-eq-at e 0 "--require-browser set"))))
+       (print-err (cat "[FAIL] " (if plain "" "desktop_dsp_bench: ") e))
+       1))))

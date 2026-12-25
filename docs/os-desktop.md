@@ -189,13 +189,16 @@ AlienOS Desktop invariants are machine-checked in Init-only Lean 4 with **0 `sor
 # 4. Run the desktop compositor & routing benchmark (Native x86-64, Wasm32, C11 -O3, V8 JS)
 ./build/alien-run --lib-dir lib bench/alien_os/desktop_bench.aln
 
-# 5. Run the bare-metal /dev/kvm Ring-3 CR3 + freestanding Alien Ring-0 + VirtIO-Blk + TPM 2.0 suite
+# 5. Benchmark and verify the audio DSP kernel in Node (add --require-browser with Chromium pins for real Chromium)
+./build/alien-run --lib-dir lib bench/alien_os/desktop_dsp_bench.aln --out-json build/desktop-dsp.json
+
+# 6. Run the bare-metal /dev/kvm Ring-3 CR3 + freestanding Alien Ring-0 + VirtIO-Blk + TPM 2.0 suite
 ./build/alien-run --lib-dir lib tests/os/run_os_desktop_hw_kvm_test.aln --require-kvm
 
-# 6. Run the Lean 4 formal verification gate for AlienOS Desktop
+# 7. Run the Lean 4 formal verification gate for AlienOS Desktop
 make verify-os-ui
 
-# 7. Build and verify a reproducible offline GitHub Pages bundle (44 SHA-256-pinned assets, strict CSP)
+# 8. Build and verify a reproducible offline GitHub Pages bundle (44 SHA-256-pinned assets, strict CSP)
 ./build/alien-run --lib-dir lib examples/alien_os/desktop/publish_pages.aln --out-dir build/desktop-pages
 ./build/alien-run --lib-dir lib examples/alien_os/desktop/publish_pages.aln --check-dir build/desktop-pages
 ```

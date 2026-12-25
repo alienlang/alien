@@ -14,6 +14,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - Fixed iOS VoiceOver labels and tap roles, focus restoration, reentrant effect delivery and HTTP/storage effect leaks.
 
+- Moved the [desktop audio DSP benchmark](../bench/alien_os/README.md#desktop-audio-dsp-benchmark) from JavaScript
+  to Alien. A bridge of 180 lines remains for V8, AudioWorklet and Chromium.
+
 - Added [PostgreSQL v3.0 checked framing](../lib/pgwire_checked.aln) and 16 canonical encoders.
   The clean-room extraction and mutation methodology was inspired by [Rattle](https://github.com/anthropics/rattle).
 

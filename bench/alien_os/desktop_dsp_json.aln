@@ -1,0 +1,102 @@
+;;; bench/alien_os/desktop_dsp_json.aln -- Ordered JSON values for the desktop DSP bench (--caps none).
+;;; Bridge requests and the alien.desktop.dsp_bench.v1 report both need a fixed key order, which the sorted
+;;; sjson encoder cannot keep, and the report prints rounded numbers the way JavaScript's toFixed + Number does.
+
+(module desktop_dsp_json
+  (export Json JRaw JArr JObj jint jbool jstr jfixed fixed render pretty)
+  (import sjson :as j)
+
+  ;; JSON tree: JRaw holds finished JSON text and JObj keeps its members in insertion order.
+  (data Json (JRaw (text str)) (JArr (items (list Json))) (JObj (members (list (pair str Json)))))
+
+  ;; Integer literal.
+  (def jint ((n i64)) -> Json (JRaw (str n)))
+
+  ;; Boolean literal.
+  (def jbool ((b bool)) -> Json (JRaw (if b "true" "false")))
+
+  ;; Escaped string literal.
+  (def jstr ((s str)) -> Json (JRaw (j/encode s)))
+
+  ;; 10^d as an exact integer.
+  (def- pow10 ((d i64) (acc int)) -> int
+    (if (fx<= d 0) acc (pow10 (fx- d 1) (* acc 10))))
+
+  ;; Exact value of finite x times 10^digits, rounded to the nearest integer with ties away from zero. Both zeros
+  ;; give 0: -0.0 has a sign bit that the exponent arithmetic below must never see.
+  (def- scaled ((x f64) (digits i64)) -> int
+    (if (f64= x 0.0) 0 (scaled-nonzero x digits)))
+
+  ;; scaled for finite nonzero x, from its sign, exponent and mantissa.
+  (def- scaled-nonzero ((x f64) (digits i64)) -> int
+    (let* ((bits (f64->bits (if (f64< x 0.0) (f64- 0.0 x) x)))
+           (biased (/ bits 4503599627370496))
+           (frac (mod bits 4503599627370496))
+           (mant (if (= biased 0) frac (+ frac 4503599627370496)))
+           (shift (- (if (= biased 0) 1 biased) 1075))
+           (num (* mant (pow10 digits 1)))
+           (n (if (>= shift 0) (* num (pow2 shift 1))
+                (let ((den (pow2 (- 0 shift) 1))) (/ (+ (* 2 num) den) (* 2 den))))))
+      (if (f64< x 0.0) (- 0 n) n)))
+
+  ;; 2^e as an exact integer.
+  (def- pow2 ((e int) (acc int)) -> int
+    (if (<= e 0) acc (pow2 (- e 1) (* acc 2))))
+
+  ;; Drop trailing zeros, and a then-bare decimal point, from fixed-point text.
+  (def- strip-zeros ((s str) (n i64)) -> str
+    (cond
+      ((fx= (byte s (fx- n 1)) 48) (strip-zeros s (fx- n 1)))
+      ((fx= (byte s (fx- n 1)) 46) (sub s 0 (fx- n 1)))
+      (t (sub s 0 n))))
+
+  ;; Left-pad digit text with zeros to width.
+  (def- zero-pad ((s str) (width i64)) -> str
+    (if (fx>= (len s) width) s (zero-pad (cat "0" s) width)))
+
+  ;; Text of JavaScript Number(x.toFixed(digits)) for finite |x| < 1e21, digits in 1..6.
+  (def fixed ((x f64) (digits i64)) -> str
+    (let* ((n (scaled x digits))
+           (text (zero-pad (str (if (< n 0) (- 0 n) n)) (fx+ digits 1)))
+           (cut (fx- (len text) digits))
+           (body (strip-zeros (cat (sub text 0 cut) "." (sub text cut (len text))) (fx+ (len text) 1))))
+      (if (< n 0) (cat "-" body) body)))
+
+  ;; Rounded number literal.
+  (def jfixed ((x f64) (digits i64)) -> Json (JRaw (fixed x digits)))
+
+  ;; Line break and indentation before a member, or nothing in compact mode (indent < 0).
+  (def- break-to ((indent i64)) -> str
+    (if (fx< indent 0) "" (cat "\n" (sub "                " 0 indent))))
+
+  ;; Render the members of a container with separators; each item is already rendered.
+  (def- wrap ((open str) (close str) (items (list str)) (indent i64)) -> str
+    (if (null items)
+      (cat open close)
+      (let ((inner (if (fx< indent 0) indent (fx+ indent 2))))
+        (cat open (break-to inner) (string-join items (cat "," (break-to inner))) (break-to indent) close))))
+
+  ;; Render array items in order.
+  (def- render-items ((items (list Json)) (indent i64) (acc (list str))) -> (list str)
+    (if (null items) (reverse acc) (render-items (cdr items) indent (cons (render-at (car items) indent) acc))))
+
+  ;; Render object members in insertion order.
+  (def- render-members ((ms (list (pair str Json))) (indent i64) (acc (list str))) -> (list str)
+    (if (null ms)
+      (reverse acc)
+      (let ((text (cat (j/encode (car (car ms))) (if (fx< indent 0) ":" ": ") (render-at (cdr (car ms)) indent))))
+        (render-members (cdr ms) indent (cons text acc)))))
+
+  ;; Render v with its opening bracket at the given indentation (negative for compact output).
+  (def- render-at ((v Json) (indent i64)) -> str
+    (let ((inner (if (fx< indent 0) indent (fx+ indent 2))))
+      (match v
+        ((JRaw text) text)
+        ((JArr items) (wrap "[" "]" (render-items items inner nil) indent))
+        ((JObj members) (wrap "{" "}" (render-members members inner nil) indent)))))
+
+  ;; Compact JSON text.
+  (def render ((v Json)) -> str (render-at v -1))
+
+  ;; Two-space indented JSON text, byte-identical to JSON.stringify(v, null, 2) for up to eight levels.
+  (def pretty ((v Json)) -> str (render-at v 0)))
