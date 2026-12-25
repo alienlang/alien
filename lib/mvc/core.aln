@@ -103,16 +103,11 @@
     (let ((v (get (permittedparams-values p) k)))
       (if (null v) dflt v)))
 
-  ;; True iff s[i..n) is all ASCII digits.
-  (def- digits-p ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-p s (fx+ i 1) n))
-      (t nil)))
-
-  ;; Decimal value of the digits s[i..n).
-  (def- digits-val ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc (digits-val s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+  ;; Single-pass strict ASCII decimal parser for s[i..n) (1..18 digits); returns >= 0 value or -1 on any non-digit.
+  (def- digits-parse ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (and (fx>= d 0) (fx<= d 9)) (digits-parse s (fx+ i 1) n (fx+ (fx* acc 10) d)) -1))))
 
   ;; Strict decimal i64: optional "-", then 1..18 digits (no "+", spaces, "-0" or leading-zero padding beyond "0").
   (def parse-i64-strict ((s str)) -> (? i64)
@@ -120,10 +115,13 @@
            (neg (and (fx> n 0) (fx= (byte s 0) 45)))
            (i (if neg 1 0))
            (nd (fx- n i)))
-      (if (and (fx>= nd 1) (fx<= nd 18) (digits-p s i n)
+      (if (and (fx>= nd 1) (fx<= nd 18)
                (or (and (not neg) (fx= nd 1)) (not (fx= (byte s i) 48))))
-        (let ((v (digits-val s i n 0)))
-          (if neg (fx- 0 v) v))
+        (let ((v (digits-parse s i n 0)))
+          (cond
+            ((fx< v 0) nil)
+            (neg (fx- 0 v))
+            (t v)))
         nil)))
 
   ;; Permitted i64: Ok nil when absent, Ok v when strictly decimal, Err 'bad-int otherwise.
