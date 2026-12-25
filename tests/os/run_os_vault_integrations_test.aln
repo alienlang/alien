@@ -217,9 +217,15 @@
                       "https://bank.example" "" nil t t t nil 77 "bank.example" chal t t 0))
          (pk-uv-err (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx-uv pk-ctx-uv 21000 id-b rng))
          (pk-ok (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-ctx 21000 id-b rng))
+         ;; Store turning STORE-UNCERTAIN between Phase 2 and Phase 3 blocks delivery of the signed assertion.
+         (pk-unc (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-ctx 21000
+                   (lambda ((bb vb/VaultBroker)) -> vb/VaultBroker
+                     (vb/make-vaultbroker (vb/vaultbroker-kernel bb) (vs/vlt-backend-mark-uncertain (vb/vaultbroker-backend bb))
+                                          (vb/vaultbroker-session bb) nil t)) rng))
          (pk-out (if (res/ok-p pk-ok) (cdr (res/ok-val pk-ok)) nil))
          (t3 (chk t2 (and (res/err-p pk-uv-err)
                           (res/ok-p pk-ok)
+                          (res/err-p pk-unc)
                           (not (null pk-out))
                           (fx= (bv17/vaultv17passkeygetout-sign-count pk-out) 1)
                           (fx= (len (bv17/vaultv17passkeygetout-signature pk-out)) 64)

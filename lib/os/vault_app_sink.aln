@@ -197,11 +197,7 @@
                                         (fx= (vaultappchallenge-target-gen live-ch) live-tgen)
                                         (fx= (vaultappchallenge-agent-gen live-ch) (vl/vlt-k-dom-gen k2 caller-dom)))
                                  (vaultappchallenge-sink-ep live-ch) 0))
-                     (live-pver (let ((s2 (vb/vaultbroker-session b2)))
-                                  (if (null s2) 0
-                                    (match (vs/vlt-store-open-entry s2 (abi/vaultwirerecord-entry-id rec))
-                                      ((res/Err _e) 0)
-                                      ((res/Ok r2) (abi/vaultwirerecord-policy-ver (car r2))))))))
+                     (live-pver (vb/vlt-b-live-pver b2 (abi/vaultwirerecord-entry-id rec))))
                 ;; Phase 3: Root 17 cut & deliver credential into certified app handler (returns opaque session_ref only!)
                 (match (vl/vlt-k-phase3-publish-commit
                          k2 (vl/vaultpublishtoken-pub-id pt) caller-dom staged now-ms
