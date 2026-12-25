@@ -129,9 +129,11 @@
         ((= kind 4) (return (+ 3 (shl 2 8))))
         (else (return 0))))
 
-    ;; Strict unsigned hex parser (optional 0x/0X, no sign, overflow-checked); is32=1 -> u32 cap.
+    ;; Strict hex decode (0=u64, 1=u32), or normalize one restore field (2)
+    ;; before the packed W11 parser determines its decimal or hex radix.
     (def w7_opt_parse_hex ((s (slice u8)) (is32 i64) (out (slice u8 mut))) -> i64
       (if (or (slice-null? s) (slice-null? out) (< (len out) 8)) (return 0))
+      (if (= is32 2) (return (call-leaf opt_restore_field s out)))
       (let ((n i64 (len s)))
         (if (<= n 0) (return 0))
         (let ((i i64 0) (v i64 0))
@@ -148,6 +150,51 @@
           (if (and (!= is32 0) (u> v 0xFFFFFFFF)) (return 0))
           (put-u64! out 0 v)
           (return 1))))))
+
+;; Restore transport and exact step-limit policy.
+(def xa-w7o-restore-src ()
+  '(
+    ;; Retain a real 0x prefix, never manufacture one from 00x. The caller
+    ;; reserves 34 bytes per token; the field parser checks the digits.
+    (def- opt_restore_field ((s (slice u8)) (out (slice u8 mut))) -> i64
+      (if (< (len s) 1) (return 0))
+      (let* ((prefix i64 (if (and (> (len s) 1) (= (at s 0) 48) (= (bit-or (at s 1) 32) 120)) 2 0))
+             (i i64 prefix) (p i64 0))
+        (while (and (< i (- (len s) 1)) (= (at s i) 48)) (set! i (+ i 1)))
+        (if (and (= prefix 0) (= (bit-or (at s i) 32) 120)) (return 0))
+        (if (or (> (- (len s) i) 32) (> (+ prefix (- (len s) i)) (len out))) (return 0))
+        (while (< p prefix) (put! out p (at s p)) (set! p (+ p 1)))
+        (while (< i (len s))
+          (put! out p (at s i))
+          (set! p (+ p 1))
+          (set! i (+ i 1)))
+        (return p)))
+
+    ;; Above the exact f32 range eager steps may request a download (1).
+    ;; Only found_inf can skip an advance at exactly 2^24, not at a malformed step.
+    (def- opt_ceiling ((reg (slice u8)) (img (slice u8)) (capture i64) (flags i64)) -> i64
+      (if (u< (field-get OptStateReg step_ub reg 0) 16777216) (return 0))
+      (if (!= capture 0) (return -1))
+      (let ((norm i64 (bit-and flags 1)))
+        (if (= (len img) 0)
+          (return (if (or (!= norm 0) (= (field-get OptStateReg step_exact reg 0) 0)) 1 -1)))
+        (if (or (slice-null? img) (< (len img) 256)) (return -1))
+        (if (and (!= norm 0) (= (field-get OptStateImg step img 0) 0x4b800000)
+                 (!= (bit-and (field-get OptStateImg found_inf img 0) 0x7fffffff) 0)) (return 0))
+        (return -1)))
+
+    ;; A successful SET closes the current round. RESTORE instead reconstructs
+    ;; pending or fresh norm state relative to the last advancing launch.
+    (def- opt_publish_step ((reg (slice u8 mut)) (mode i64) (step i64)) -> i64
+      (if (or (< mode 1) (> mode 4)) (return -1))
+      (if (= mode 1)
+        (field-put! OptStateReg adv_round reg 0 (field-get OptStateReg norm_round reg 0))
+        (field-put! OptStateReg norm_round reg 0
+                    (+ (field-get OptStateReg adv_round reg 0) (if (= mode 4) 1 0))))
+      (field-put! OptStateReg norm_pending reg 0 (if (= mode 3) 1 0))
+      (field-put! OptStateReg step_ub reg 0 (call-leaf w7_opt_decode_step step))
+      (field-put! OptStateReg step_exact reg 0 1)
+      (return 0))))
 
 ;; Zero-reloc verb classifier for CUDA_*, OPTIM_*, and OPTIM_TRAIN_* dispatch.
 (def xa-w7o-verb-src ()
@@ -518,12 +565,14 @@
         (put! cg (+ 68 n) 0)
         (return n)))
 
-    ;; Validates (commit=0) or commits (commit=1) an optimizer step.
+    ;; Phase 2 checks the f32 ceiling with an optional downloaded image instead
+    ;; of a graph. Phases 0 and 1 validate and commit graph step ordering.
     ;; cap_mode: 0 = eager, 1 = tracked CUDA Graph capture, 2 = untracked capture (no host mutation).
     ;; Returns 0 ok, -1 scaler needs norm, -2 pending, -3 stale, -4 >4 cgraph states.
     (def w7_opt_cgraph_opt_step ((reg (slice u8)) (cg (slice u8 mut)) (cap_mode i64)
                                  (flags i64) (commit i64)) -> i64
       (if (or (slice-null? reg) (< (len reg) (sizeof OptStateReg))) (return -1))
+      (if (= commit 2) (return (call-leaf opt_ceiling reg cg cap_mode flags)))
       (if (and (!= (bit-and flags 18) 0) (= (bit-and flags 1) 0)) (return -1))
       (if (or (= cap_mode 0) (= cap_mode 2))
         (return (if (and (= commit 0) (!= (bit-and flags 1) 0))
@@ -703,9 +752,13 @@
                 (return (shl (shr (+ q 31) 5) 2))))
             (if (!= (umulh cnt es) 0) (return -1) (return (* cnt es)))))))
 
-    ;; Validates 6 OptXfArg operands + count/gkind/rowlen and writes 224-byte RtTrainSpanRec. Returns 1 ok / 0 bad.
+    ;; Six operands build a span record. A single whole state operand and no
+    ;; output record request a launch grid for SUMSQ (34) or ADAMW (35).
     (def w7_opt_train_validate_span ((args (slice u8)) (count i64) (gkind i64) (rowlen i64)
                                      (rec (slice u8 mut))) -> i64
+      (if (and (= (len args) (sizeof OptXfArg)) (= (len rec) 0) (slice-null? rec)
+               (or (= gkind 34) (= gkind 35)))
+        (return (call-leaf opt_span_grid args count gkind rowlen)))
       (if (or (slice-null? args) (slice-null? rec)
               (< (len args) (* 6 (sizeof OptXfArg))) (< (len rec) 224))
         (return 0))
@@ -933,6 +986,16 @@
         (return 0))
       (return 1))
 
+    ;; A span launch needs eight f32 lanes. Reject wrapped state intervals or
+    ;; grids before the driver sees a narrowed dimension. Default to 108 SMs.
+    (def- opt_span_grid ((state (slice u8)) (n i64) (verb i64) (sms i64)) -> i64
+      (if (or (slice-null? state) (< n 1) (> n 4096)
+              (= (field-get OptXfArg present state 0) 0) (!= (field-get OptXfArg dt state 0) 0)
+              (< (field-get OptXfArg avail state 0) 8) (u> (field-get OptXfArg ptr state 0) -33)) (return 0))
+      (let ((per i64 (if (= verb 34) 4 16)))
+        (if (> sms (udiv 2147483647 per)) (return 0))
+        (return (* per (if (> sms 0) sms 108)))))
+
     ;; Validates OPTIM_TRAIN_SPLITK_REDUCE and returns grid gx (>= 1), or -1 on invalid args/overlap.
     (def w7_opt_train_plan_splitk ((ns i64) (n i64) (p_pr i64) (p_dt i64) (p_av i64) (p_ptr i64)
                                    (o_pr i64) (o_dt i64) (o_av i64) (o_ptr i64) (sms i64)) -> i64
@@ -1090,9 +1153,12 @@
           (set! i (+ i 1)))
         (return -1)))
 
-    ;; Non-capture step bookkeeping (mirrors rt_optim_note_opt). Returns 0 ok / -1 bad slice.
+    ;; Low word: ordinary launch flags. For state publication the high word
+    ;; specifies SET (1) or RESTORE (2 + norm status) and the low word is f32 step.
     (def w7_opt_note_opt ((reg (slice u8 mut)) (flags i64)) -> i64
       (if (or (slice-null? reg) (< (len reg) 40)) (return -1))
+      (if (!= (shr flags 32) 0)
+        (return (if (= (call-leaf opt_publish_step reg (shr flags 32) flags) 0) 0 -1)))
       (if (= (bit-and flags 64) 0)
         (progn
           (if (!= (bit-and flags 1) 0)
