@@ -821,7 +821,7 @@
 
   ;; 0-BCE call-free 3-lit-burst untagged-u64 unified token serializer over w[i..end4] (unpacked bb/bc keeps critical path at 2 cyc/3 lits!).
   (def- emit-syms-fast! ((w &i32-vec) (i i64) (end4 i64) (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
-    (if (or (fx< i 0) (fx< opos 0) (fx> i end4) (fx> opos (fx- (u8-vec-len out) 32)))
+    (if (or (fx< (i32-vec-len w) 848) (fx< i 0) (fx< opos 0) (fx> i end4) (fx> opos (fx- (u8-vec-len out) 32)))
       (u8-put-exit! out i opos bb bc)
       (let ((v (i32-vec-ref w i)))
         (if (fx>= v 0)
@@ -867,7 +867,9 @@
     (let* ((i (fxand ie 1048575)) (end (fxshr ie 20))
            (wl (i32-vec-len w)) (end-cl (if (fx< end wl) end wl))
            (end4 (fx- end-cl 4))
-           ((o1 !u8-vec) (emit-syms-fast! w i end4 out opos bb bc))
+           ((o1 !u8-vec) (if (and (fx>= wl 848) (fx>= opos 0) (fx>= end4 0) (fx<= end4 (fx- wl 4)) (fx<= i end4))
+                           (emit-syms-fast! w i end4 out opos bb bc)
+                           (u8-put-exit! out i opos bb bc)))
            (c (u8-vec-len o1))
            (i1 (u8-vec-u32-at o1 (fx- c 16))) (bb1 (u8-vec-u32-at o1 (fx- c 12)))
            (bc1 (u8-vec-u32-at o1 (fx- c 8))) (op1 (u8-vec-u32-at o1 (fx- c 4))))

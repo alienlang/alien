@@ -56,8 +56,7 @@
       ((fx= code -7) (BrotliOutputLimit))
       ((fx= code -8) (BrotliCorrupt "insert-past-mlen"))
       ((fx= code -9) (BrotliCorrupt "copy-past-mlen"))
-      ((fx= code -10) (BrotliCorrupt "dict-word-len-oob"))
-      ((fx= code -11) (BrotliCorrupt "dict-xform-oob"))
+      ((fx= code -10) (BrotliCorrupt "dict-word-len-oob")) ((fx= code -11) (BrotliCorrupt "dict-xform-oob"))
       ((fx= code -12) (BrotliCorrupt "dict-copy-past-mlen"))
       ((fx= code -13) (BrotliCorrupt "brotli_xform: transform id out of range"))
       (t (BrotliCorrupt "decode-err"))))
@@ -142,12 +141,9 @@
   (def- br-pack-exit! ((out !u8-vec) (cur &i64-vec) (pos i64) (bb i64) (bc i64) (phase i64) (aux i64)) -> !u8-vec
     (let* ((base (fx- (u8-vec-len out) 208))
            (bm (if (fx<= bc 0) 0 (fxand bb (fx- (fxshl 1 bc) 1))))
-           ((o0 !u8-vec) (br-put-slot! out base pos))
-           ((o1 !u8-vec) (br-put-slot! o0 (fx+ base 8) bm))
-           ((o2 !u8-vec) (br-put-slot! o1 (fx+ base 16) bc))
-           ((o3 !u8-vec) (br-pack-cur-loop! o2 base cur 3))
-           ((o4 !u8-vec) (br-put-slot! o3 (fx+ base 192) phase)))
-      (br-put-slot! o4 (fx+ base 200) aux)))
+           ((o2 !u8-vec) (br-put-slot! (br-put-slot! (br-put-slot! out base pos) (fx+ base 8) bm) (fx+ base 16) bc))
+           ((o3 !u8-vec) (br-pack-cur-loop! o2 base cur 3)))
+      (br-put-slot! (br-put-slot! o3 (fx+ base 192) phase) (fx+ base 200) aux)))
 
   ;; Records an error phase code (< 0) in out's trailer slot 24 without copying cur.
   (def- br-pack-err! ((out !u8-vec) (code i64)) -> !u8-vec
@@ -574,38 +570,21 @@
           (br-pack-err! out -11)
           (let* ((off (fx+ (bx/brotli-doffset cpy-len) (fx* widx cpy-len)))
                  (word (sub (metacfg-dict cfg) off (fx+ off cpy-len))))
-            (if (fx= xfid 0)
-              (let ((rem (i64-vec-ref cur 4)))
-                (cond
-                  ((fx> cpy-len rem) (br-pack-err! out -12))
-                  ((fx> (fx+ olen cpy-len) (metacfg-max-out cfg)) (br-pack-err! out -7))
-                  (t
-                   (let ((w1 (fx- (i64-vec-ref cur 3) cpy-len)))
-                     (if (fx< w1 0)
-                       (br-pack-err! out -1)
-                       (let* (((o0 !u8-vec) (ensure-out-cap out olen (fx+ olen cpy-len) (metacfg-max-out cfg)))
-                              ((o1 !u8-vec) (u8-vec-copy-str o0 olen word))
-                              ((c1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set cur 3 w1)
-                                                                       4 (fx- rem cpy-len))
-                                                          5 (fx+ olen cpy-len))))
-                         (br-pack-exit! o1 c1 pos bb bc 0 0)))))))
-              (match (bx/brotli-xform-apply word xfid)
-                ((res/Err _) (br-pack-err! out -13))
-                ((res/Ok tbytes)
-                 (let ((tlen (len tbytes)) (rem (i64-vec-ref cur 4)))
-                   (cond
-                     ((fx> tlen rem) (br-pack-err! out -12))
-                     ((fx> (fx+ olen tlen) (metacfg-max-out cfg)) (br-pack-err! out -7))
-                     (t
-                      (let ((w1 (fx- (i64-vec-ref cur 3) tlen)))
-                        (if (fx< w1 0)
-                          (br-pack-err! out -1)
-                          (let* (((o0 !u8-vec) (ensure-out-cap out olen (fx+ olen tlen) (metacfg-max-out cfg)))
-                                 ((o1 !u8-vec) (if (fx= tlen 0) o0 (u8-vec-copy-str o0 olen tbytes)))
-                                 ((c1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set cur 3 w1)
-                                                                          4 (fx- rem tlen))
-                                                             5 (fx+ olen tlen))))
-                            (br-pack-exit! o1 c1 pos bb bc 0 0)))))))))))))))
+            (match (if (fx= xfid 0) (res/Ok word) (bx/brotli-xform-apply word xfid))
+              ((res/Err _) (br-pack-err! out -13))
+              ((res/Ok tbytes)
+               (let ((tlen (len tbytes)) (rem (i64-vec-ref cur 4)))
+                 (cond
+                   ((fx> tlen rem) (br-pack-err! out -12))
+                   ((fx> (fx+ olen tlen) (metacfg-max-out cfg)) (br-pack-err! out -7))
+                   (t
+                    (let ((w1 (fx- (i64-vec-ref cur 3) tlen)))
+                      (if (fx< w1 0)
+                        (br-pack-err! out -1)
+                        (let* (((o0 !u8-vec) (ensure-out-cap out olen (fx+ olen tlen) (metacfg-max-out cfg)))
+                               ((o1 !u8-vec) (if (fx= tlen 0) o0 (u8-vec-copy-str o0 olen tbytes)))
+                               ((c1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set cur 3 w1) 4 (fx- rem tlen)) 5 (fx+ olen tlen))))
+                          (br-pack-exit! o1 c1 pos bb bc 0 0))))))))))))))
 
   ;; Execute backward copy or static dict copy given dist and push-ring flag; packs next phase=0 (or err < 0) in trailer.
   (def- perform-copy ((cfg MetaCfg) (cur !i64-vec) (out !u8-vec) (cpy-len i64) (dist i64)
@@ -724,13 +703,9 @@
                  (perform-copy cfg (i64-vec-set (i64-vec-set cur 3 w0) 14 bd1) out cpy-len dist t p1 b2 k2)))))))))
 
   ;; Slow-path insert-and-copy command decode used near EOF (pos + 8 > slen) or low work budget (work < 3).
-  (def- run-meta-cmds-slow ((cfg MetaCfg) (cur !i64-vec) (out !u8-vec)
-                            (pos i64) (bb i64) (bc i64)) -> !u8-vec
-    (let* ((src (metacfg-src cfg))
-           (slen (metacfg-slen cfg))
-           (meta (if (fx<= (metacfg-ntypes-i cfg) 1)
-                   (metacfg-i0-meta cfg)
-                   (i32-vec-ref (metacfg-info-i cfg) (i64-vec-ref cur 9))))
+  (def- run-meta-cmds-slow ((cfg MetaCfg) (cur !i64-vec) (out !u8-vec) (pos i64) (bb i64) (bc i64)) -> !u8-vec
+    (let* ((src (metacfg-src cfg)) (slen (metacfg-slen cfg))
+           (meta (if (fx<= (metacfg-ntypes-i cfg) 1) (metacfg-i0-meta cfg) (i32-vec-ref (metacfg-info-i cfg) (i64-vec-ref cur 9))))
            ((c0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set cur 0 pos) 1 bb) 2 bc))
            ((c1 !i64-vec) (bh/br-cur-flat-decode src slen c0 (metacfg-flat-i cfg) meta))
            (cmd (i64-vec-ref c1 19)))
@@ -739,9 +714,7 @@
         (let* ((rc (byte (cmd-range-str) (fxshr cmd 6)))
                (ic (fx+ (fxshl (fxand rc 3) 3) (fxand (fxshr cmd 3) 7)))
                (cc (fx+ (fxshl (fxshr rc 2) 3) (fxand cmd 7)))
-               (imp0 (if (fx< cmd 128) 1 0))
-               (ip (bytes-u32-at (ins-packed-str) (fxshl ic 2)))
-               (cp (bytes-u32-at (cpy-packed-str) (fxshl cc 2)))
+               (ip (bytes-u32-at (ins-packed-str) (fxshl ic 2))) (cp (bytes-u32-at (cpy-packed-str) (fxshl cc 2)))
                (ieb (fxshr ip 16))
                ((c2 !i64-vec) (if (fx= ieb 0) (i64-vec-set c1 19 0) (bh/br-cur-read-bits src slen c1 ieb)))
                (iex (i64-vec-ref c2 19)))
@@ -752,13 +725,11 @@
                    (cex (i64-vec-ref c3 19)))
               (if (fx< cex 0)
                 (br-pack-err! out cex)
-                (let* ((ins-len (fx+ (fxand ip 65535) iex))
-                       (cpy-len (fx+ (fxand cp 65535) cex))
-                       (bi1 (fx- (i64-vec-ref c3 11) 1))
+                (let* ((ins-len (fx+ (fxand ip 65535) iex)) (cpy-len (fx+ (fxand cp 65535) cex))
                        (p1 (i64-vec-ref c3 0)) (b1 (i64-vec-ref c3 1)) (k1 (i64-vec-ref c3 2))
-                       ((c4 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c3 11 bi1) 20 ins-len)
-                                                                21 cpy-len)
-                                                   22 imp0)))
+                       ((c4 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c3 11 (fx- (i64-vec-ref c3 11) 1))
+                                                                            20 ins-len) 21 cpy-len)
+                                                   22 (if (fx< cmd 128) 1 0))))
                   (br-pack-exit! out c4 p1 b1 k1 (if (fx= ins-len 0) 2 1) 0)))))))))
 
   ;; Cold exit from fast-meta-leaf!: converts bitpos -> (pos, bb, bc) and stamps modified slots into out's trailer (0 allocs).
@@ -794,43 +765,83 @@
                 (dd# (fx+ 1 (fxshr (fx- ,dcode (if (fx< ,dcode 10) 4 10)) 1))))
             (if (fx= (fxand ,dcode 1) 0) (fx- rb# dd#) (fx+ rb# dd#))))))
 
-  ;; Single-tree 1-3 literal burst macro (constant-8 shift, compact, 0-spill, 3B in 1 u32 store!).
+  ;; Single-tree 1-4 literal burst macro (4-lit root-hit fast path in 1 branch + 1 u32 store, 3/2/1-lit subtable fallback).
   (defmacro br-lit-single-step! (out ftab lmode w bitpos olen ins-rem k-o1 k-bp1 k-dn body)
-    `(let* ((lb# (fxshr ,lmode 10)) (lm# (fxand ,lmode 1023))
-            (p0# (br-huff-lookup ,ftab lb# lm# ,w 8)) (s0# (fxshr p0# 5)) (t0# (fxand p0# 31)))
-       (cond
-         ((fx>= ,ins-rem 3)
-          (let* ((w1# (fxshr ,w t0#)) (p1# (br-huff-lookup ,ftab lb# lm# w1# 8)) (s1# (fxshr p1# 5)) (t1# (fxand p1# 31))
-                 (p2# (br-huff-lookup ,ftab lb# lm# (fxshr w1# t1#) 8)) (s2# (fxshr p2# 5)) (t2# (fxand p2# 31))
-                 ((,k-o1 !u8-vec) (u8-vec-set-u32 ,out ,olen (fxor s0# (fxor (fxshl s1# 8) (fxshl s2# 16)))))
-                 (,k-bp1 (fx+ ,bitpos (fx+ t0# (fx+ t1# t2#)))) (,k-dn 3)) ,body))
-         ((fx= ,ins-rem 2)
-          (let* ((p1# (br-huff-lookup ,ftab lb# lm# (fxshr ,w t0#) 8)) (s1# (fxshr p1# 5)) (t1# (fxand p1# 31))
-                 ((,k-o1 !u8-vec) (u8-vec-set-u16 ,out ,olen (fxor s0# (fxshl s1# 8))))
-                 (,k-bp1 (fx+ ,bitpos (fx+ t0# t1#))) (,k-dn 2)) ,body))
-         (t (let* (((,k-o1 !u8-vec) (u8-vec-set ,out ,olen s0#)) (,k-bp1 (fx+ ,bitpos t0#)) (,k-dn 1)) ,body)))))
+    `(let ((lb# (fxshr ,lmode 10)) (lm# (fxand ,lmode 1023)))
+       (if (fx>= ,ins-rem 4)
+         (let* ((e0# (i32-vec-ref ,ftab (fx+ lb# (fxand ,w lm#)))) (t0# (fxand e0# 31))
+                (w1# (fxshr ,w t0#)) (e1# (i32-vec-ref ,ftab (fx+ lb# (fxand w1# lm#)))) (t1# (fxand e1# 31))
+                (w2# (fxshr w1# t1#)) (e2# (i32-vec-ref ,ftab (fx+ lb# (fxand w2# lm#)))) (t2# (fxand e2# 31))
+                (w3# (fxshr w2# t2#)) (e3# (i32-vec-ref ,ftab (fx+ lb# (fxand w3# lm#)))) (t3# (fxand e3# 31)))
+           (cond
+             ((fx<= (fxor (fxor t0# t1#) (fxor t2# t3#)) 15)
+              (let* (((,k-o1 !u8-vec) (u8-vec-set-u32 ,out ,olen
+                                        (fxor (fxshr e0# 5) (fxor (fxshl (fxshr e1# 5) 8)
+                                              (fxor (fxshl (fxshr e2# 5) 16) (fxshl (fxshr e3# 5) 24))))))
+                     (,k-bp1 (fx+ ,bitpos (fx+ (fx+ t0# t1#) (fx+ t2# t3#)))) (,k-dn 4)) ,body))
+             ((fx<= (fxor t0# t1#) 15)
+              (let* (((,k-o1 !u8-vec) (u8-vec-set-u16 ,out ,olen (fxor (fxshr e0# 5) (fxshl (fxshr e1# 5) 8))))
+                     (,k-bp1 (fx+ ,bitpos (fx+ t0# t1#))) (,k-dn 2)) ,body))
+             (t (let* ((p0# (br-huff-lookup ,ftab lb# lm# ,w 8))
+                       ((,k-o1 !u8-vec) (u8-vec-set ,out ,olen (fxshr p0# 5)))
+                       (,k-bp1 (fx+ ,bitpos (fxand p0# 31))) (,k-dn 1)) ,body))))
+         (let* ((p0# (br-huff-lookup ,ftab lb# lm# ,w 8)) (s0# (fxshr p0# 5)) (t0# (fxand p0# 31)))
+           (cond
+             ((fx= ,ins-rem 3)
+              (let* ((w1# (fxshr ,w t0#)) (p1# (br-huff-lookup ,ftab lb# lm# w1# 8)) (s1# (fxshr p1# 5)) (t1# (fxand p1# 31))
+                     (p2# (br-huff-lookup ,ftab lb# lm# (fxshr w1# t1#) 8))
+                     ((,k-o1 !u8-vec) (u8-vec-set-u32 ,out ,olen (fxor s0# (fxor (fxshl s1# 8) (fxshl (fxshr p2# 5) 16)))))
+                     (,k-bp1 (fx+ ,bitpos (fx+ t0# (fx+ t1# (fxand p2# 31))))) (,k-dn 3)) ,body))
+             ((fx= ,ins-rem 2)
+              (let* ((p1# (br-huff-lookup ,ftab lb# lm# (fxshr ,w t0#) 8))
+                     ((,k-o1 !u8-vec) (u8-vec-set-u16 ,out ,olen (fxor s0# (fxshl (fxshr p1# 5) 8))))
+                     (,k-bp1 (fx+ ,bitpos (fx+ t0# (fxand p1# 31)))) (,k-dn 2)) ,body))
+             (t (let* (((,k-o1 !u8-vec) (u8-vec-set ,out ,olen s0#)) (,k-bp1 (fx+ ,bitpos t0#)) (,k-dn 1)) ,body)))))))
 
-  ;; UTF8 context-modeled 1-3 literal burst macro (1 u16 load for lv1/lv2, constant-8 shift, 3B in 1 u32 store!).
+  ;; UTF8 context-modeled 1-4 literal burst macro (4-lit root-hit fast path in 1 branch + 1 u32 store, 3/2/1 fallback).
   (defmacro br-lit-utf8-step! (out ftab lmode w bitpos olen ins-rem k-o1 k-bp1 k-dn body)
     `(let* ((cb# (fxshr (fx- -1 ,lmode) 2)) (l0# (utf8-lut0-raw)) (l1# (utf8-lut1-raw))
             (lv12# (if (fx>= ,olen 2) (u8-vec-u16-at ,out (fx- ,olen 2)) (if (fx= ,olen 1) (fxshl (u8-vec-ref ,out 0) 8) 0)))
             (lv1# (fxshr lv12# 8)) (lv2# (fxand lv12# 255))
-            (m0# (i32-vec-ref ,ftab (fx+ cb# (fxor (byte l0# lv1#) (byte l1# lv2#)))))
-            (p0# (br-huff-lookup ,ftab (fxshr m0# 10) (fxand m0# 1023) ,w 8)) (s0# (fxshr p0# 5)) (t0# (fxand p0# 31)))
-       (cond
-         ((fx>= ,ins-rem 3)
-          (let* ((w1# (fxshr ,w t0#)) (m1# (i32-vec-ref ,ftab (fx+ cb# (fxor (byte l0# s0#) (byte l1# lv1#)))))
-                 (p1# (br-huff-lookup ,ftab (fxshr m1# 10) (fxand m1# 1023) w1# 8)) (s1# (fxshr p1# 5)) (t1# (fxand p1# 31))
-                 (m2# (i32-vec-ref ,ftab (fx+ cb# (fxor (byte l0# s1#) (byte l1# s0#)))))
-                 (p2# (br-huff-lookup ,ftab (fxshr m2# 10) (fxand m2# 1023) (fxshr w1# t1#) 8)) (s2# (fxshr p2# 5)) (t2# (fxand p2# 31))
-                 ((,k-o1 !u8-vec) (u8-vec-set-u32 ,out ,olen (fxor s0# (fxor (fxshl s1# 8) (fxshl s2# 16)))))
-                 (,k-bp1 (fx+ ,bitpos (fx+ t0# (fx+ t1# t2#)))) (,k-dn 3)) ,body))
-         ((fx= ,ins-rem 2)
-          (let* ((m1# (i32-vec-ref ,ftab (fx+ cb# (fxor (byte l0# s0#) (byte l1# lv1#)))))
-                 (p1# (br-huff-lookup ,ftab (fxshr m1# 10) (fxand m1# 1023) (fxshr ,w t0#) 8)) (s1# (fxshr p1# 5)) (t1# (fxand p1# 31))
-                 ((,k-o1 !u8-vec) (u8-vec-set-u16 ,out ,olen (fxor s0# (fxshl s1# 8))))
-                 (,k-bp1 (fx+ ,bitpos (fx+ t0# t1#))) (,k-dn 2)) ,body))
-         (t (let* (((,k-o1 !u8-vec) (u8-vec-set ,out ,olen s0#)) (,k-bp1 (fx+ ,bitpos t0#)) (,k-dn 1)) ,body)))))
+            (m0# (i32-vec-ref ,ftab (fx+ cb# (fxor (byte l0# lv1#) (byte l1# lv2#))))))
+       (if (fx>= ,ins-rem 4)
+         (let* ((e0# (i32-vec-ref ,ftab (fx+ (fxshr m0# 10) (fxand ,w (fxand m0# 1023)))))
+                (s0# (fxand (fxshr e0# 5) 255)) (t0# (fxand e0# 31)) (w1# (fxshr ,w t0#))
+                (m1# (i32-vec-ref ,ftab (fx+ cb# (fxor (byte l0# s0#) (byte l1# lv1#)))))
+                (e1# (i32-vec-ref ,ftab (fx+ (fxshr m1# 10) (fxand w1# (fxand m1# 1023)))))
+                (s1# (fxand (fxshr e1# 5) 255)) (t1# (fxand e1# 31)) (w2# (fxshr w1# t1#))
+                (m2# (i32-vec-ref ,ftab (fx+ cb# (fxor (byte l0# s1#) (byte l1# s0#)))))
+                (e2# (i32-vec-ref ,ftab (fx+ (fxshr m2# 10) (fxand w2# (fxand m2# 1023)))))
+                (s2# (fxand (fxshr e2# 5) 255)) (t2# (fxand e2# 31)) (w3# (fxshr w2# t2#))
+                (m3# (i32-vec-ref ,ftab (fx+ cb# (fxor (byte l0# s2#) (byte l1# s1#)))))
+                (e3# (i32-vec-ref ,ftab (fx+ (fxshr m3# 10) (fxand w3# (fxand m3# 1023)))))
+                (t3# (fxand e3# 31)))
+           (cond
+             ((fx<= (fxor (fxor t0# t1#) (fxor t2# t3#)) 15)
+              (let* (((,k-o1 !u8-vec) (u8-vec-set-u32 ,out ,olen
+                                        (fxor s0# (fxor (fxshl s1# 8) (fxor (fxshl s2# 16) (fxshl (fxshr e3# 5) 24))))))
+                     (,k-bp1 (fx+ ,bitpos (fx+ (fx+ t0# t1#) (fx+ t2# t3#)))) (,k-dn 4)) ,body))
+             ((fx<= (fxor t0# t1#) 15)
+              (let* (((,k-o1 !u8-vec) (u8-vec-set-u16 ,out ,olen (fxor s0# (fxshl s1# 8))))
+                     (,k-bp1 (fx+ ,bitpos (fx+ t0# t1#))) (,k-dn 2)) ,body))
+             (t (let* ((p0# (br-huff-lookup ,ftab (fxshr m0# 10) (fxand m0# 1023) ,w 8))
+                       ((,k-o1 !u8-vec) (u8-vec-set ,out ,olen (fxshr p0# 5)))
+                       (,k-bp1 (fx+ ,bitpos (fxand p0# 31))) (,k-dn 1)) ,body))))
+         (let* ((p0# (br-huff-lookup ,ftab (fxshr m0# 10) (fxand m0# 1023) ,w 8)) (s0# (fxshr p0# 5)) (t0# (fxand p0# 31)))
+           (cond
+             ((fx= ,ins-rem 3)
+              (let* ((w1# (fxshr ,w t0#)) (m1# (i32-vec-ref ,ftab (fx+ cb# (fxor (byte l0# s0#) (byte l1# lv1#)))))
+                     (p1# (br-huff-lookup ,ftab (fxshr m1# 10) (fxand m1# 1023) w1# 8)) (s1# (fxshr p1# 5)) (t1# (fxand p1# 31))
+                     (m2# (i32-vec-ref ,ftab (fx+ cb# (fxor (byte l0# s1#) (byte l1# s0#)))))
+                     (p2# (br-huff-lookup ,ftab (fxshr m2# 10) (fxand m2# 1023) (fxshr w1# t1#) 8))
+                     ((,k-o1 !u8-vec) (u8-vec-set-u32 ,out ,olen (fxor s0# (fxor (fxshl s1# 8) (fxshl (fxshr p2# 5) 16)))))
+                     (,k-bp1 (fx+ ,bitpos (fx+ t0# (fx+ t1# (fxand p2# 31))))) (,k-dn 3)) ,body))
+             ((fx= ,ins-rem 2)
+              (let* ((m1# (i32-vec-ref ,ftab (fx+ cb# (fxor (byte l0# s0#) (byte l1# lv1#)))))
+                     (p1# (br-huff-lookup ,ftab (fxshr m1# 10) (fxand m1# 1023) (fxshr ,w t0#) 8))
+                     ((,k-o1 !u8-vec) (u8-vec-set-u16 ,out ,olen (fxor s0# (fxshl (fxshr p1# 5) 8))))
+                     (,k-bp1 (fx+ ,bitpos (fx+ t0# (fxand p1# 31)))) (,k-dn 2)) ,body))
+             (t (let* (((,k-o1 !u8-vec) (u8-vec-set ,out ,olen s0#)) (,k-bp1 (fx+ ,bitpos t0#)) (,k-dn 1)) ,body)))))))
 
   ;; LSB6/MSB6/Signed context-modeled 1-3 literal burst macro (constant-8 shift, 1 u16 load for lv1/lv2, 3B in 1 u32 store!).
   (defmacro br-lit-ctx-step! (out ftab lmode w bitpos olen ins-rem k-o1 k-bp1 k-dn body)
@@ -859,7 +870,7 @@
                  (,k-bp1 (fx+ ,bitpos (fx+ t0# t1#))) (,k-dn 2)) ,body))
          (t (let* (((,k-o1 !u8-vec) (u8-vec-set ,out ,olen s0#)) (,k-bp1 (fx+ ,bitpos t0#)) (,k-dn 1)) ,body)))))
 
-  ;; Dispatches 1-3 literal burst step across single, UTF8, and LSB6/MSB6/Signed modes (100% call-free & PWF-safe!).
+  ;; Dispatches 1-4 literal burst step across single, UTF8, and LSB6/MSB6/Signed modes (100% call-free & PWF-safe!).
   (defmacro br-lit-burst-step! (out src ftab lmode bitpos olen ins-rem k-o1 k-bp1 k-dn body)
     `(let ((w# (fxshr (bytes-u56-at ,src (fxshr ,bitpos 3)) (fxand ,bitpos 7))))
        (cond
@@ -909,7 +920,8 @@
                 ((and (fx< dist# ,cpy-len) (not (and (fx= dist# 1) (fx<= ,cpy-len 16)))
                       (not (and (fx>= dist# 4) (fx<= ,cpy-len 12)))
                       (not (and (fx>= dist# 8) (fx<= ,cpy-len 16)))
-                      (not (and (fx>= dist# 16) (fx<= ,cpy-len 32))))
+                      (not (and (fx>= dist# 16) (fx<= ,cpy-len 32)))
+                      (not (and (fx>= dist# 32) (fx<= ,cpy-len 64))))
                  (fast-meta-hop! ,out bp4# w3# ,rem1 ,olen1 ,blbi2 bd1# ,r01 ,r23
                                  (fxor (fxshl ,cpy-len 1) ,imp0) (fxor (fxshl dist# 1) push-r#) 7))
                 (t
@@ -917,13 +929,16 @@
                         ((o2# !u8-vec)
                          (cond
                            ((and (fx>= dist# 16) (fx<= ,cpy-len 16)) (u8-vec-copy ,out ,olen1 ,out sp# 16))
+                           ((and (fx>= dist# 16) (fx<= ,cpy-len 32))
+                            (let (((oa# !u8-vec) (u8-vec-copy ,out ,olen1 ,out sp# 16)))
+                              (u8-vec-copy oa# (fx+ ,olen1 16) oa# (fx+ sp# 16) 16)))
+                           ((and (fx>= dist# 32) (fx<= ,cpy-len 64))
+                            (let (((oa# !u8-vec) (u8-vec-copy ,out ,olen1 ,out sp# 32)))
+                              (u8-vec-copy oa# (fx+ ,olen1 32) oa# (fx+ sp# 32) 32)))
                            ((and (fx>= dist# 8) (fx<= ,cpy-len 8)) (u8-vec-copy ,out ,olen1 ,out sp# 8))
                            ((and (fx>= dist# 8) (fx<= ,cpy-len 16))
                             (let (((oa# !u8-vec) (u8-vec-copy ,out ,olen1 ,out sp# 8)))
                               (u8-vec-copy oa# (fx+ ,olen1 8) oa# (fx+ sp# 8) 8)))
-                           ((and (fx>= dist# 16) (fx<= ,cpy-len 32))
-                            (let (((oa# !u8-vec) (u8-vec-copy ,out ,olen1 ,out sp# 16)))
-                              (u8-vec-copy oa# (fx+ ,olen1 16) oa# (fx+ sp# 16) 16)))
                            ((fx>= dist# ,cpy-len) (u8-vec-copy ,out ,olen1 ,out sp# ,cpy-len))
                            ((fx= dist# 1) (let ((r8# (u64* (u8-vec-ref ,out sp#) 72340172838076673))) (u8-vec-set-u64 (u8-vec-set-u64 ,out ,olen1 r8#) (fx+ ,olen1 8) r8#)))
                            (t (let* (((oa# !u8-vec) (u8-vec-copy ,out ,olen1 ,out sp# 4))
@@ -936,91 +951,82 @@
                                     nr01# nr23# ,blbi2 bd1# 0))))))))))
 
   ;; 100% CALL-FREE NOGC PWF+uiv2 fast meta-block loop over ONE unified ftab (0 non-tail calls, 0 MetaCfg, compact Wasm32!).
-  ;; lpend: 0=cmd+inline 0/1 lit, >0=(ins-rem<<26)|cinfo 3x literal burst, <0=-(cinfo+1) go directly to distance+copy.
+  ;; lpend: 0=cmd+inline 0/1 lit, >0=(ins-rem<<26)|cinfo 4x literal burst, <0=-(cinfo+1) go directly to distance+copy.
   (def- fast-meta-leaf! ((out !u8-vec) (src str) (ftab &i32-vec) (fcfg i64) (cw i64) (lmode i64) (imd i64)
                          (bitpos i64) (rem i64) (olen i64) (work i64)
                          (r01 i64) (r23 i64) (blbi i64) (bd i64) (lpend i64)) -> !u8-vec
-    (let* ((lim-bit (fxand fcfg 536870911))
-           (mi (fxand (fxshr fcfg 29) 1))
-           (ml (fxand (fxshr fcfg 30) 1))
-           (bl (fxand blbi 33554431))
-           (bi (fxshr blbi 25)))
-      (cond
-        ((fx> lpend 0)
-         (let ((ins-rem (fxshr lpend 26)) (cinfo (fxand lpend 67108863)))
-           (if (fx> bitpos lim-bit)
-             (fast-meta-exit! out src bitpos work rem olen blbi bd r01 r23 ins-rem cinfo 17)
-             (br-lit-burst-step! out src ftab lmode bitpos olen ins-rem o1 bp1 dn
-               (let* ((nins (fx- ins-rem dn))
-                      (blbi1 (if (fx= ml 0) blbi (fxor (fx- bl dn) (fxshl bi 25))))
-                      (nlp (if (fx> nins 0) (fxor (fxshl nins 26) cinfo) (fx- -1 cinfo))))
-                 (fast-meta-leaf! o1 src ftab fcfg cw lmode imd
-                                  bp1 (fx- rem dn) (fx+ olen dn) (fx- work (fxshl dn 1))
-                                  r01 r23 blbi1 bd nlp))))))
-        ((fx< lpend 0)
-         (let ((cinfo (fx- -1 lpend)))
-           (br-dist-copy-tail! out src ftab fcfg cw lmode imd bitpos rem olen work blbi bd r01 r23
-                               (fxshr cinfo 1) (fxand cinfo 1))))
-        ((fx<= rem 0) (fast-meta-exit! out src bitpos work rem olen blbi bd r01 r23 0 0 20))
-        ((or (and (not (fx= mi 0)) (fx<= bi 0)) (fx< work 3) (fx> bitpos (fx- lim-bit 15)))
-         (fast-meta-exit! out src bitpos work rem olen blbi bd r01 r23 0 0 16))
-        (t
-         (let* ((imeta (fxand imd 4294967295))
-                (w (fxshr (bytes-u56-at src (fxshr bitpos 3)) (fxand bitpos 7)))
-                (pe (br-huff-lookup ftab (fxshr imeta 10) (fxand imeta 1023) w (fx+ 8 (fxand (fxshr (fxand imeta 1023) 8) 2))))
-                (cmd (fxshr pe 5))
-                (ctot (fxand pe 31))
-                (ce (bytes-u32-at (bh/br-cmd-lut-u32) (fxshl (fxand cmd 1023) 2))))
-           (if (fx= ce 0)
-             (fast-meta-exit! out src bitpos work rem olen blbi bd r01 r23 0 0 21)
-             (let* ((ieb (fxand (fxshr ce 9) 15))
-                    (ceb (fxand (fxshr ce 24) 31))
-                    (tot-ex (fx+ ieb ceb))
-                    (wx (fxshr w ctot))
-                    (iex (fxand wx (fx- (fxshl 1 ieb) 1)))
-                    (cex (fxand (fxshr wx ieb) (fx- (fxshl 1 ceb) 1)))
-                    (bp2 (fx+ bitpos (fx+ ctot tot-ex)))
-                    (w1 (fx- work (fxshr ce 30)))
-                    (ins-len (fx+ (fxand ce 511) iex))
-                    (cpy-len (fx+ (fxor (fxand (fxshr ce 13) 2047) (fxshl (fxshr ceb 4) 11)) cex))
-                    (imp0 (fxand (fxshr ce 29) 1))
-                    (blbi1 (fxor bl (fxshl (fx- bi mi) 25)))
-                    (cap-lim (fxand cw 134217727)))
-               (cond
-                 ((and (fx> ins-len 0)
-                       (or (fx> ins-len rem) (fx> (fx+ olen ins-len) cap-lim)
-                           (fx< w1 (fxshl ins-len 1)) (and (not (fx= ml 0)) (fx> ins-len bl))))
-                  (fast-meta-exit! out src bp2 w1 rem olen blbi1 bd r01 r23 ins-len (fxor (fxshl cpy-len 1) imp0) 17))
-                 ((fx= ins-len 0)
-                  (br-dist-copy-tail! out src ftab fcfg cw lmode imd bp2 rem olen w1 blbi1 bd r01 r23 cpy-len imp0))
-                 ((and (fx= ins-len 1) (fx<= tot-ex 19))
-                  (let* ((p1
-                           (if (fx>= lmode 0)
-                             (br-huff-lookup ftab (fxshr lmode 10) (fxand lmode 1023) (fxshr wx tot-ex) 8)
-                             (let* ((enc (fx- -1 lmode))
-                                    (cm (fxand enc 3))
-                                    (lv12
-                                      (cond
-                                        ((fx>= olen 2)
-                                         (u8-vec-u16-at out (fx- olen 2)))
-                                        ((fx= olen 1)
-                                         (fxshl (u8-vec-ref out 0) 8))
-                                        (t 0)))
-                                    (lv1 (fxshr lv12 8))
-                                    (lv2 (fxand lv12 255))
-                                    (ctx (cond ((fx= cm 2) (fxor (byte (utf8-lut0-raw) lv1) (byte (utf8-lut1-raw) lv2)))
-                                               ((fx= cm 0) (fxand lv1 63)) ((fx= cm 1) (fxshr lv1 2))
-                                               (t (fxor (fxshl (byte (signed-lut-raw) lv1) 3) (byte (signed-lut-raw) lv2)))))
-                                    (m0 (i32-vec-ref ftab (fx+ (fxshr enc 2) ctx))))
-                               (br-huff-lookup ftab (fxshr m0 10) (fxand m0 1023) (fxshr wx tot-ex) 8))))
-                         ((o1 !u8-vec) (u8-vec-set out olen (fxshr p1 5)))
-                         (blbi2 (if (fx= ml 0) blbi1 (fxor (fx- bl 1) (fxshl (fx- bi mi) 25)))))
-                    (fast-meta-leaf! o1 src ftab fcfg cw lmode imd (fx+ bp2 (fxand p1 31))
-                                     (fx- rem 1) (fx+ olen 1) (fx- w1 2) r01 r23 blbi2 bd
-                                     (fx- -1 (fxor (fxshl cpy-len 1) imp0)))))
-                 (t
-                  (fast-meta-leaf! out src ftab fcfg cw lmode imd bp2 rem olen w1 r01 r23 blbi1 bd
-                                   (fxor (fxshl ins-len 26) (fxor (fxshl cpy-len 1) imp0))))))))))))
+    (cond
+      ((fx> lpend 0)
+       (let ((ins-rem (fxshr lpend 26)) (cinfo (fxand lpend 67108863)) (lim-bit (fxand fcfg 536870911)))
+         (if (fx> bitpos lim-bit)
+           (fast-meta-exit! out src bitpos work rem olen blbi bd r01 r23 ins-rem cinfo 17)
+           (br-lit-burst-step! out src ftab lmode bitpos olen ins-rem o1 bp1 dn
+             (let* ((nins (fx- ins-rem dn))
+                    (blbi1 (if (fx= (fxand (fxshr fcfg 30) 1) 0) blbi (fx- blbi dn)))
+                    (nlp (if (fx> nins 0) (fxor (fxshl nins 26) cinfo) (fx- -1 cinfo))))
+               (fast-meta-leaf! o1 src ftab fcfg cw lmode imd
+                                bp1 (fx- rem dn) (fx+ olen dn) (fx- work (fxshl dn 1))
+                                r01 r23 blbi1 bd nlp))))))
+      ((fx< lpend 0)
+       (let ((cinfo (fx- -1 lpend)))
+         (br-dist-copy-tail! out src ftab fcfg cw lmode imd bitpos rem olen work blbi bd r01 r23
+                             (fxshr cinfo 1) (fxand cinfo 1))))
+      ((fx<= rem 0) (fast-meta-exit! out src bitpos work rem olen blbi bd r01 r23 0 0 20))
+      (t
+       (let ((lim-bit (fxand fcfg 536870911)) (mi (fxand (fxshr fcfg 29) 1)))
+         (if (or (and (not (fx= mi 0)) (fx< blbi 33554432)) (fx< work 3) (fx> bitpos (fx- lim-bit 15)))
+           (fast-meta-exit! out src bitpos work rem olen blbi bd r01 r23 0 0 16)
+           (let* ((imeta (fxand imd 4294967295))
+                  (w (fxshr (bytes-u56-at src (fxshr bitpos 3)) (fxand bitpos 7)))
+                  (pe (br-huff-lookup ftab (fxshr imeta 10) (fxand imeta 1023) w (fx+ 8 (fxand (fxshr (fxand imeta 1023) 8) 2))))
+                  (cmd (fxshr pe 5))
+                  (ctot (fxand pe 31))
+                  (ce (bytes-u32-at (bh/br-cmd-lut-u32) (fxshl (fxand cmd 1023) 2))))
+             (if (fx= ce 0)
+               (fast-meta-exit! out src bitpos work rem olen blbi bd r01 r23 0 0 21)
+               (let* ((ieb (fxand (fxshr ce 9) 15))
+                      (ceb (fxand (fxshr ce 24) 31))
+                      (tot-ex (fx+ ieb ceb))
+                      (wx (fxshr w ctot))
+                      (iex (fxand wx (fx- (fxshl 1 ieb) 1)))
+                      (cex (fxand (fxshr wx ieb) (fx- (fxshl 1 ceb) 1)))
+                      (bp2 (fx+ bitpos (fx+ ctot tot-ex)))
+                      (w1 (fx- work (fxshr ce 30)))
+                      (ins-len (fx+ (fxand ce 511) iex))
+                      (cpy-len (fx+ (fxor (fxand (fxshr ce 13) 2047) (fxshl (fxshr ceb 4) 11)) cex))
+                      (imp0 (fxand (fxshr ce 29) 1))
+                      (ml (fxand (fxshr fcfg 30) 1))
+                      (blbi1 (fx- blbi (fxshl mi 25)))
+                      (cap-lim (fxand cw 134217727)))
+                 (cond
+                   ((and (fx> ins-len 0)
+                         (or (fx> ins-len rem) (fx> (fx+ olen ins-len) cap-lim)
+                             (fx< w1 (fxshl ins-len 1)) (and (not (fx= ml 0)) (fx> ins-len (fxand blbi 33554431)))))
+                    (fast-meta-exit! out src bp2 w1 rem olen blbi1 bd r01 r23 ins-len (fxor (fxshl cpy-len 1) imp0) 17))
+                   ((fx= ins-len 0)
+                    (br-dist-copy-tail! out src ftab fcfg cw lmode imd bp2 rem olen w1 blbi1 bd r01 r23 cpy-len imp0))
+                   ((and (fx= ins-len 1) (fx<= tot-ex 19))
+                    (let* ((p1
+                             (if (fx>= lmode 0)
+                               (br-huff-lookup ftab (fxshr lmode 10) (fxand lmode 1023) (fxshr wx tot-ex) 8)
+                               (let* ((enc (fx- -1 lmode))
+                                      (cm (fxand enc 3))
+                                      (lv12 (cond ((fx>= olen 2) (u8-vec-u16-at out (fx- olen 2)))
+                                                  ((fx= olen 1) (fxshl (u8-vec-ref out 0) 8)) (t 0)))
+                                      (lv1 (fxshr lv12 8))
+                                      (lv2 (fxand lv12 255))
+                                      (ctx (cond ((fx= cm 2) (fxor (byte (utf8-lut0-raw) lv1) (byte (utf8-lut1-raw) lv2)))
+                                                 ((fx= cm 0) (fxand lv1 63)) ((fx= cm 1) (fxshr lv1 2))
+                                                 (t (fxor (fxshl (byte (signed-lut-raw) lv1) 3) (byte (signed-lut-raw) lv2)))))
+                                      (m0 (i32-vec-ref ftab (fx+ (fxshr enc 2) ctx))))
+                                 (br-huff-lookup ftab (fxshr m0 10) (fxand m0 1023) (fxshr wx tot-ex) 8))))
+                           ((o1 !u8-vec) (u8-vec-set out olen (fxshr p1 5))))
+                      (fast-meta-leaf! o1 src ftab fcfg cw lmode imd (fx+ bp2 (fxand p1 31))
+                                       (fx- rem 1) (fx+ olen 1) (fx- w1 2) r01 r23 (fx- blbi1 ml) bd
+                                       (fx- -1 (fxor (fxshl cpy-len 1) imp0)))))
+                   (t
+                    (fast-meta-leaf! out src ftab fcfg cw lmode imd bp2 rem olen w1 r01 r23 blbi1 bd
+                                     (fxor (fxshl ins-len 26) (fxor (fxshl cpy-len 1) imp0)))))))))))))
 
   ;; Execute one command step (block switch, call-free fast-meta-leaf! burst over unified ftab, or EOF slow path).
   (def- run-cmd-step! ((cfg MetaCfg) (cur !i64-vec) (out !u8-vec) (pos i64) (bb i64) (bc i64)) -> !u8-vec
@@ -1100,6 +1106,10 @@
   ;; Parsed compressed meta-block header bundle returned by parse-compressed-meta (pure, zero out mutation).
   (struct CompMetaHdr (cfg MetaCfg) (st bh/BrBits) (bl i64) (bi i64) (bd i64))
 
+  ;; Unwrap a brotli_huff Result, mapping HuffErr to BrotliOutcome on Err.
+  (defmacro huff-ok (expr k body)
+    `(match ,expr ((res/Err __he) (res/Err (map-huff-err __he))) ((res/Ok ,k) ,body)))
+
   ;; Pure parser for compressed meta-block headers (block switches, context modes/maps, flat prefix tables).
   (def- parse-compressed-meta-maps ((st bh/BrBits) (dict str) (window i64) (max-out i64) (is-last bool)
                                     (empty-left i64) (cl bh/CatCfg) (ci bh/CatCfg) (cd bh/CatCfg)
@@ -1160,24 +1170,14 @@
   ;; Pure parser for compressed meta-block category configs and distance parameters.
   (def- parse-compressed-meta ((st bh/BrBits) (dict str) (window i64) (max-out i64) (is-last bool)
                                (empty-left i64)) -> (res/Result CompMetaHdr BrotliOutcome)
-    (match (bh/br-read-cat-cfg st)
-      ((res/Err e) (res/Err (map-huff-err e)))
-      ((res/Ok pl)
-       (match (bh/br-read-cat-cfg (cdr pl))
-         ((res/Err e) (res/Err (map-huff-err e)))
-         ((res/Ok pi)
-          (match (bh/br-read-cat-cfg (cdr pi))
-            ((res/Err e) (res/Err (map-huff-err e)))
-            ((res/Ok pd)
-             (match (bh/br-read-bits (cdr pd) 2)
-               ((res/Err e) (res/Err (map-huff-err e)))
-               ((res/Ok pnp)
-                (match (bh/br-read-bits (cdr pnp) 4)
-                  ((res/Err e) (res/Err (map-huff-err e)))
-                  ((res/Ok pnd)
-                   (let* ((npf (car pnp)) (ndir (fxshl (car pnd) npf)))
-                     (parse-compressed-meta-maps (cdr pnd) dict window max-out is-last empty-left
-                                                 (car pl) (car pi) (car pd) npf ndir)))))))))))))
+    (huff-ok (bh/br-read-cat-cfg st) pl
+      (huff-ok (bh/br-read-cat-cfg (cdr pl)) pi
+        (huff-ok (bh/br-read-cat-cfg (cdr pi)) pd
+          (huff-ok (bh/br-read-bits (cdr pd) 2) pnp
+            (huff-ok (bh/br-read-bits (cdr pnp) 4) pnd
+              (let* ((npf (car pnp)) (ndir (fxshl (car pnd) npf)))
+                (parse-compressed-meta-maps (cdr pnd) dict window max-out is-last empty-left
+                                            (car pl) (car pi) (car pd) npf ndir))))))))
 
   ;; Pure parser/skipper for an RFC 7932 metadata meta-block; returns updated BrBits or error outcome.
   (def- parse-metadata-meta ((st bh/BrBits) (empty-left i64)) -> (res/Result bh/BrBits BrotliOutcome)
@@ -1398,20 +1398,15 @@
             (let* (((o2 !u8-vec) (bh/br-copy-backref-4 o1 (fx- olen1 dist) olen1 cpy-len))
                    (r01b (if (fx= push-r 0) nr01 (fxor dist (fxshl (fxand nr01 33554431) 25))))
                    (r23b (if (fx= push-r 0) nr23 (fxor (fxshr nr01 25) (fxshl (fxand nr23 33554431) 25)))))
-              (fast-meta-drive cfg o2 src ftab fcfg cw lmode imd
-                               bp4 (fx- rem1 cpy-len) (fx+ olen1 cpy-len) (fx- w3 cpy-len)
-                               r01b r23b nblbi nbd))
-            (let* ((cap-lim (fxand cw 134217727))
-                   (max-dist (imin (fxshr cw 27) olen1))
-                   ((o2 !u8-vec) (br-dict-copy-inline! cfg o1 olen1 cpy-len dist max-dist cap-lim rem1 w3))
+              (fast-meta-drive cfg o2 src ftab fcfg cw lmode imd bp4 (fx- rem1 cpy-len) (fx+ olen1 cpy-len)
+                               (fx- w3 cpy-len) r01b r23b nblbi nbd))
+            (let* (((o2 !u8-vec) (br-dict-copy-inline! cfg o1 olen1 cpy-len dist (imin (fxshr cw 27) olen1)
+                                                       (fxand cw 134217727) rem1 w3))
                    (st (fx- (u8-vec-u32-at o2 (fx- (u8-vec-len o2) 8)) 1024)))
               (cond
-                ((fx>= st 0)
-                 (fast-meta-drive cfg o2 src ftab fcfg cw lmode imd
-                                  bp4 (fx- rem1 st) (fx+ olen1 st) (fx- w3 st)
-                                  nr01 nr23 nblbi nbd))
-                ((fx= st -100)
-                 (fast-meta-exit! o2 src bp4 w3 rem1 olen1 nblbi nbd nr01 nr23 0 cinfo (fxor 19 (fxshl aux 5))))
+                ((fx>= st 0) (fast-meta-drive cfg o2 src ftab fcfg cw lmode imd bp4 (fx- rem1 st) (fx+ olen1 st)
+                                              (fx- w3 st) nr01 nr23 nblbi nbd))
+                ((fx= st -100) (fast-meta-exit! o2 src bp4 w3 rem1 olen1 nblbi nbd nr01 nr23 0 cinfo (fxor 19 (fxshl aux 5))))
                 (t (br-pack-err! o2 st)))))))))
 
   ;; Zero-alloc nogc static dictionary copy handling ALL 121 RFC 7932 transforms directly from fast-meta-drive (100% PWF-safe!).
@@ -1419,16 +1414,13 @@
                               (max-dist i64) (cap-lim i64) (rem i64) (work i64)) -> !u8-vec
     (let ((ulen (u8-vec-len out)))
       (if (or (fx< cpy-len 4) (fx> cpy-len 24))
-        (u8-vec-set-u32 out (fx- ulen 8) (fx+ -10 1024))
-        (let* ((wid (fx- (fx- dist max-dist) 1))
-               (ndb (bx/brotli-ndbits cpy-len))
-               (widx (fxand wid (fx- (fxshl 1 ndb) 1)))
-               (xfid (fxshr wid ndb)))
+        (u8-vec-set-u32 out (fx- ulen 8) 1014)
+        (let* ((wid (fx- (fx- dist max-dist) 1)) (ndb (bx/brotli-ndbits cpy-len))
+               (widx (fxand wid (fx- (fxshl 1 ndb) 1))) (xfid (fxshr wid ndb)))
           (if (or (fx< xfid 0) (fx>= xfid 121))
-            (u8-vec-set-u32 out (fx- ulen 8) (fx+ -11 1024))
-            (let ((off (fx+ (bx/brotli-doffset cpy-len) (fx* widx cpy-len))))
-              (bh/br-dict-xform-u8! out olen (metacfg-dict cfg) off cpy-len xfid
-                                    (metacfg-max-out cfg) cap-lim rem work)))))))
+            (u8-vec-set-u32 out (fx- ulen 8) 1013)
+            (bh/br-dict-xform-u8! out olen (metacfg-dict cfg) (fx+ (bx/brotli-doffset cpy-len) (fx* widx cpy-len))
+                                  cpy-len xfid (metacfg-max-out cfg) cap-lim rem work))))))
 
   ;; Verify the fast .rodata transform table in brotli_huff against the pinned RFC 7932 SHA-256 digest before loading dict.
   (def- brotli-dict-load-fast-checked () -> (res/Result BrotliDict str)
