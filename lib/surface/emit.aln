@@ -5,7 +5,7 @@
 
 (module surface.emit
   (export mk-emit-doc mk-emit-node mk-emit-node-depth emit-node-depth hoist-missing-comments
-          emit-program emit-doc-str emit-doc-compact-str emit-node-str emit-comment-line)
+          emit-program emit-doc-str emit-doc-compact-str emit-node-compact-str emit-node-str emit-comment-line)
 
   (import surface.smap :as smap)
   (import surface.lex :as lx)
@@ -20,7 +20,7 @@
   (def- max-i64 ((a i64) (b i64)) -> i64
     (if (fx> a b) a b))
 
-  ;; Returns packed slot-10 metadata word: depth[0..19] | dirty[20] | has-cmt[21].
+  ;; Returns packed slot-10 metadata word: depth[0..19] | dirty[20] | has-cmt[21] | flat-len[22..29] | fl-valid[30].
   (def- emit-node-meta ((node any)) -> i64
     (if (fx> (vec-len node) 10) (vec-ref node 10) 1))
 
@@ -28,29 +28,59 @@
   (def emit-node-depth ((node any)) -> i64
     (fxand (emit-node-meta node) 1048575))
 
-  ;; Tail-recursively computes packed (max-depth[0..19] | or-has-cmt[21]) across a list of child EmitNodes.
-  (def- max-emit-meta ((items (list any)) (md i64) (cf i64)) -> i64
-    (if (null items)
-      (fxor md cf)
-      (let ((m (emit-node-meta (car items))))
-        (max-emit-meta (cdr items) (max-i64 md (fxand m 1048575)) (fxor cf (fxand m 2097152))))))
+  ;; Clamps a flat-width sum to 255 (255 = wide, commented, or multiline; all emitter budgets are <= 80).
+  (def- clamp-fl ((w i64)) -> i64 (if (fx>= w 255) 255 w))
 
-  ;; Computes exact packed depth | has-cmt metadata word for a new EmitNode in O(direct children).
+  ;; Extracts O(1) cached flat-len from metadata word `m` (255 = wide/commented, 256 = uncached).
+  (def- meta-fl ((m i64)) -> i64
+    (cond
+      ((fx= (fxand m 1075838976) 1073741824) (fxand (fxshr m 22) 255))
+      ((not (fx= (fxand m 2097152) 0)) 255)
+      (t 256)))
+
+  ;; Tail-recursively computes packed `(max-depth[0..19] | or-has-cmt[21] | flat-len[22..29] | fl-valid[30])` over direct children.
+  (def- max-emit-meta ((items (list any)) (md i64) (cf i64) (fl i64) (first bool)) -> i64
+    (if (null items)
+      (if (fx= fl 256) (fxor md cf) (fxor 1073741824 (fxor md (fxor cf (fxshl (clamp-fl fl) 22)))))
+      (let* ((m (emit-node-meta (car items)))
+             (cfl (meta-fl m))
+             (nfl (cond
+                    ((or (fx= fl 256) (fx= cfl 256)) 256)
+                    ((or (fx>= fl 255) (fx>= cfl 255)) 255)
+                    (t (fx+ fl (fx+ cfl (if first 0 1)))))))
+        (max-emit-meta (cdr items) (max-i64 md (fxand m 1048575)) (fxor cf (fxand m 2097152)) nfl nil))))
+
+  ;; Computes exact packed depth | has-cmt | flat-len | fl-valid metadata word for a new EmitNode in O(direct children).
   (def- compute-emit-meta ((kind any) (payload any) (lead any) (trail any)) -> i64
-    (let ((self-cmt (if (or (eq kind 'cmt) (not (null lead)) (not (null trail))) 2097152 0)))
+    (let* ((has-own (or (eq kind 'cmt) (not (null lead)) (not (null trail))))
+           (self-cmt (if has-own 2097152 0)))
       (cond
-        ((or (eq kind 'atom) (eq kind 'raw) (eq kind 'cmt)) (fxor 1 self-cmt))
+        ((eq kind 'atom)
+         (if has-own 2097153 (fxor 1073741825 (fxshl (clamp-fl (len payload)) 22))))
+        ((eq kind 'cmt) 2097153)
+        ((eq kind 'raw)
+         (if has-own 2097153
+           (let* ((rs (vec-ref payload 0))
+                  (fl (if (or (vec-ref payload 1) (vec-ref payload 2) (fx>= (bytes-find-byte rs 0 10) 0))
+                        255 (clamp-fl (len rs)))))
+             (fxor 1073741825 (fxshl fl 22)))))
         ((eq kind 'quote)
-         (let ((m (emit-node-meta payload)))
-           (fxor (fx+ 1 (fxand m 1048575)) (fxor self-cmt (fxand m 2097152)))))
+         (let* ((m (emit-node-meta payload))
+                (cfl (if has-own 255 (meta-fl m)))
+                (dm (fxor (fx+ 1 (fxand m 1048575)) (fxor self-cmt (fxand m 2097152)))))
+           (if (fx= cfl 256) dm (fxor 1073741824 (fxor dm (fxshl (clamp-fl (fx+ 1 cfl)) 22))))))
         ((or (eq kind 'list) (eq kind 'vec))
-         (let ((m (max-emit-meta payload 0 0)))
-           (fxor (fx+ 1 (fxand m 1048575)) (fxor self-cmt (fxand m 2097152)))))
+         (let* ((base-w (if (eq kind 'list) 2 3))
+                (m (max-emit-meta payload 0 0 (if has-own 255 base-w) t)))
+           (fxor (fx+ 1 (fxand m 1048575)) (fxor self-cmt (fxand m 2145386496)))))
         ((eq kind 'dotted)
-         (let ((m1 (max-emit-meta (car payload) 0 0))
-               (m2 (emit-node-meta (cdr payload))))
-           (fxor (fx+ 1 (max-i64 (fxand m1 1048575) (fxand m2 1048575)))
-                 (fxor self-cmt (fxor (fxand m1 2097152) (fxand m2 2097152))))))
+         (let* ((m1 (max-emit-meta (car payload) 0 0 (if has-own 255 5) t))
+                (m2 (emit-node-meta (cdr payload)))
+                (fl1 (if (fx= (fxand m1 1073741824) 0) 256 (fxand (fxshr m1 22) 255)))
+                (fl2 (meta-fl m2))
+                (dm (fxor (fx+ 1 (max-i64 (fxand m1 1048575) (fxand m2 1048575)))
+                          (fxor self-cmt (fxor (fxand m1 2097152) (fxand m2 2097152))))))
+           (if (or (fx= fl1 256) (fx= fl2 256)) dm (fxor 1073741824 (fxor dm (fxshl (clamp-fl (fx+ fl1 fl2)) 22))))))
         (t (fxor 1 self-cmt)))))
 
   ;; Constructs an EmitNode vector: (vec kind payload al-l0 al-c0 al-l1 al-c1 map-kind map-sym lead trail meta).
@@ -59,12 +89,11 @@
     (vec kind payload al-l0 al-c0 al-l1 al-c1 map-kind map-sym lead trail
          (compute-emit-meta kind payload lead trail)))
 
-  ;; Constructs an EmitNode with an explicit precomputed depth/meta word (preserving/updating has-cmt bit 21).
+  ;; Constructs an EmitNode with an explicit precomputed depth/meta word (preserving has-cmt bit 21 and caching flat-len).
   (def mk-emit-node-depth ((kind any) (payload any) (al-l0 i64) (al-c0 i64) (al-l1 i64) (al-c1 i64)
                            (map-kind str) (map-sym str) (lead any) (trail any) (depth i64)) -> any
-    (let ((meta (if (or (eq kind 'cmt) (not (null lead)) (not (null trail)))
-                  (fxor depth 2097152)
-                  depth)))
+    (let* ((cm (compute-emit-meta kind payload lead trail))
+           (meta (fxor (fxand depth 1048575) (fxor (fxand depth 2097152) (fxand cm -1048576)))))
       (vec kind payload al-l0 al-c0 al-l1 al-c1 map-kind map-sym lead trail meta)))
 
   ;; ---- Comment rendering & pragma-safe inline neutralization ----
@@ -195,13 +224,17 @@
   (def- mk-state ((src-idx any)) -> EmitState
     (make-emitstate (pk-pos 1 1 nil t) (pk-pair 1 1) 0 nil src-idx nil 0))
 
-  ;; Appends all chunks in forward order into a single pre-sized !strbuf in O(output), inlining 1-byte delimiters.
-  (def- flush-chunks-loop ((cs (list str)) (sb !strbuf)) -> !strbuf
+  ;; Appends all chunks in forward order into a single pre-sized !strbuf (`sb` first -> `__pwf`, inline 1B/2B delimiters).
+  (def- flush-chunks-loop ((sb !strbuf) (cs (list str))) -> !strbuf
     (if (null cs)
       sb
-      (let ((s (car cs)))
-        (flush-chunks-loop (cdr cs)
-                           (if (fx= (len s) 1) (strbuf-push-byte! sb (byte s 0)) (strbuf-push-str! sb s))))))
+      (let* ((s (car cs)) (sn (len s)))
+        (flush-chunks-loop
+          (cond
+            ((fx= sn 1) (strbuf-push-byte! sb (byte s 0)))
+            ((fx= sn 2) (strbuf-push-u16! sb (bytes-u16-at s 0)))
+            (t (strbuf-push-str! sb s)))
+          (cdr cs)))))
 
   ;; Materializes accumulated chunks in st into the final output string via one exact-sized !strbuf pass (FBIP reverse).
   (def- state-to-str ((st EmitState)) -> str
@@ -212,7 +245,7 @@
                ((fx> nbytes 67108864) 67108864)
                (t nbytes)))
            (fwd (reverse (emitstate-chunks st)))
-           ((sb !strbuf) (flush-chunks-loop fwd (strbuf-new cap))))
+           ((sb !strbuf) (flush-chunks-loop (strbuf-new cap) fwd)))
       (strbuf-to-str sb)))
 
   ;; Scans bytes of s[i..n) via SIMD bytes-find-byte-in on LF, updating exact line/col/prev-line-end/cr tracking.
@@ -360,8 +393,22 @@
            (let ((sep (if (null (cdr items)) 0 1)))
              (list-flat-len (cdr items) (fx+ acc (fx+ w sep)) budget)))))))
 
-  ;; Bounded O(budget) flat width estimate for a single EmitNode; returns > budget on comments/newlines.
+  ;; O(1) cached flat width lookup for comment-free EmitNodes (bit 30 == 1 && bit 21 == 0 guarantees zero stale comment
+  ;; mutation from attach/strip passes); commented or uncached nodes use O(1) lead/trail check + bounded fallback.
   (def- node-flat-len ((node any) (budget i64)) -> i64
+    (cond
+      ((fx< budget 0) (fx+ budget 1))
+      ((fx= (fxand (emit-node-meta node) 1075838976) 1073741824)
+       (let ((fl (fxand (fxshr (emit-node-meta node) 22) 255)))
+         (cond
+           ((fx< fl 255) fl)
+           ((fx< budget 255) (fx+ budget 1))
+           (t (node-flat-len-slow node budget)))))
+      ((or (not (null (vec-ref node 8))) (not (null (vec-ref node 9)))) (fx+ budget 1))
+      (t (node-flat-len-slow node budget))))
+
+  ;; Full bounded fallback flat width estimate (used only for uncached nodes or budgets >= 255).
+  (def- node-flat-len-slow ((node any) (budget i64)) -> i64
     (cond
       ((fx< budget 0) (fx+ budget 1))
       ((or (not (null (vec-ref node 8))) (not (null (vec-ref node 9)))) (fx+ budget 1))
@@ -512,18 +559,63 @@
          (make-emitstate (fxor l (fxshl ec 28)) (emitstate-prev-pk st) (emitstate-idx-pk st)
                          (emitstate-rows st) src-idx ch1 nb1)))))
 
-  ;; Emits elements of items separated by single spaces on the current line (fuses sep + flat commentless atoms into 1 EmitState).
+  ;; Compact 9-arg register-only loop emitting consecutive flat commentless atoms with ZERO intermediate `EmitState` allocs.
+  ;; `ikf` packs `first[0] | indent[1..16] | kmax[17..32]`; `lc` packs `line[0..27] | col[28..55]`.
+  (def- emit-inline-atoms ((items (list any)) (ikf i64) (lc i64) (chunks list) (nb i64)
+                           (rows list) (ip i64) (prev-pk i64) (src-idx any)) -> EmitState
+    (if (null items)
+      (make-emitstate lc prev-pk ip rows src-idx chunks nb)
+      (let* ((nd (car items))
+             (first (not (fx= (fxand ikf 1) 0)))
+             (indent (fxand (fxshr ikf 1) 65535))
+             (l (fxand lc 268435455))
+             (col (fxshr lc 28)))
+        (if (and (eq (vec-ref nd 0) 'atom) (null (vec-ref nd 8)) (null (vec-ref nd 9))
+                 (or (not first) (fx> col 1) (fx= indent 0))
+                 (atom-flat-p (vec-ref nd 1)))
+          (let* ((p (vec-ref nd 1)) (pn (len p))
+                 (sc (if first col (fx+ col 1)))
+                 (ec (fx+ sc pn))
+                 (nlc (fxor l (fxshl ec 28)))
+                 (ch0 (if first chunks (cons " " chunks)))
+                 (ch1 (if (fx= pn 0) ch0 (cons p ch0)))
+                 (nb1 (fx+ nb (fx+ pn (if first 0 1))))
+                 (mk (vec-ref nd 6))
+                 (ikf0 (fxand ikf -2)))
+            (if (and (not (null src-idx)) (fx> (len mk) 0) (want-row-p nd src-idx))
+              (let* ((par (fx- (fxand ip 268435455) 1))
+                     (ni (fxshr ip 28))
+                     (row (smap/mk-map-row par l sc l ec
+                                           (vec-ref nd 2) (vec-ref nd 3) (vec-ref nd 4) (vec-ref nd 5)
+                                           mk (vec-ref nd 7))))
+                (emit-inline-atoms (cdr items) ikf0 nlc ch1 nb1
+                                   (cons (cons ni row) rows) (fx+ ip 268435456) prev-pk src-idx))
+              (emit-inline-atoms (cdr items) ikf0 nlc ch1 nb1 rows ip prev-pk src-idx)))
+          (let* ((kmax (fxshr ikf 17))
+                 (st0 (make-emitstate lc prev-pk ip rows src-idx chunks nb))
+                 (st1 (if first st0 (push-flat " " st0)))
+                 (st2 (emit-node nd indent kmax st1)))
+            (emit-inline-items (cdr items) nil indent kmax st2))))))
+
+  ;; Emits elements of items separated by single spaces on the current line (skips doomed flat-safe-list-p when head
+  ;; wants ALMAP1 row; runs zero-EmitState `emit-inline-atoms` across consecutive flat commentless atoms).
   (def- emit-inline-items ((items (list any)) (first bool) (indent i64) (kmax i64) (st EmitState)) -> EmitState
     (cond
       ((null items) st)
-      ((and first (fx> kmax 0) (fx<= kmax 80) (flat-safe-list-p items kmax (not (null (emitstate-src-idx st)))))
+      ((and first (fx> kmax 0) (fx<= kmax 80)
+            (or (null (emitstate-src-idx st)) (fx= (len (vec-ref (car items) 6)) 0))
+            (flat-safe-list-p items kmax (not (null (emitstate-src-idx st)))))
        (push-flat (strbuf-to-str (emit-flat-list-sb items t (strbuf-new kmax))) st))
       (t
        (let ((nd (car items)))
          (if (and (eq (vec-ref nd 0) 'atom) (null (vec-ref nd 8)) (null (vec-ref nd 9))
                   (or (not first) (fx> (es-col st) 1) (fx= indent 0))
                   (atom-flat-p (vec-ref nd 1)))
-           (emit-inline-items (cdr items) nil indent kmax (emit-flat-atom-fast nd (vec-ref nd 1) (not first) st))
+           (let ((ikf (fxor (if first 1 0) (fxor (fxshl indent 1) (fxshl kmax 17))))
+                 (lc (fxand (emitstate-pos-pk st) 72057594037927935)))
+             (emit-inline-atoms items ikf lc (emitstate-chunks st) (emitstate-nbytes st)
+                                (emitstate-rows st) (emitstate-idx-pk st) (emitstate-prev-pk st)
+                                (emitstate-src-idx st)))
            (let* ((st1 (if first st (push-flat " " st)))
                   (st2 (emit-node nd indent kmax st1)))
              (emit-inline-items (cdr items) nil indent kmax st2)))))))
@@ -842,7 +934,13 @@
                 (my-idx (es-next-idx st1))
                 (sl (es-line st1))
                 (sc (es-col st1))
-                (st2 (emit-node-body node indent kmax (open-row want st1)))
+                (km1 (if (fx> kmax 0)
+                       kmax
+                       (let ((m (emit-node-meta node)))
+                         (if (fx= (fxand m 1075838976) 1073741824)
+                           (let ((fl (fxand (fxshr m 22) 255))) (if (fx<= fl 80) fl 0))
+                           0))))
+                (st2 (emit-node-body node indent km1 (open-row want st1)))
                 (st3 (close-row want node saved-par my-idx sl sc st2))
                 (st4 (if (and (eq k 'raw) (vec-ref p 1) (fx> (es-col st3) 1))
                        (push-nl st3)
@@ -968,7 +1066,7 @@
       nd
       (let ((nl (rev-prepend-nodes (reverse extra) (vec-ref nd 8))))
         (vec (vec-ref nd 0) (vec-ref nd 1) (vec-ref nd 2) (vec-ref nd 3) (vec-ref nd 4) (vec-ref nd 5)
-             (vec-ref nd 6) (vec-ref nd 7) nl (vec-ref nd 9) (fxor (emit-node-meta nd) 2097152)))))
+             (vec-ref nd 6) (vec-ref nd 7) nl (vec-ref nd 9) (fxor (emit-node-meta nd) 1071644672)))))
 
   ;; Two-pointer O(N + M) sweep hoisting missing interior comments onto their enclosing top-level/module decls.
   (def- hoist-node-list ((nodes list) (miss list) (acc list)) -> any
@@ -997,7 +1095,7 @@
                             (vec-ref (node-prepend-lead nd (vec-ref pre 0)) 8) (vec-ref nd 9)
                             (if (or (not (null (vec-ref pre 0))) (not (null (vec-ref tail 0)))
                                     (not (eq (vec-ref inner 1) (vec-ref pre 1))))
-                              (fxor (emit-node-meta nd) 2097152)
+                              (fxor (emit-node-meta nd) 1071644672)
                               (emit-node-meta nd)))))
              (hoist-node-list (cdr nodes) (vec-ref tail 1) (cons nd1 acc)))
            (let* ((tk (take-cmts-le miss l1 c1 nil))
@@ -1071,6 +1169,10 @@
         (if (eq (vec-ref nd 0) 'cmt)
           (emit-compact-top (cdr items) sb)
           (emit-compact-top (cdr items) (strbuf-push-byte! (emit-compact-node nd sb) 10))))))
+
+  ;; Compact single-pass !strbuf emitter for one EmitNode (used by subtree-local AST verification fallback).
+  (def emit-node-compact-str ((nd any)) -> str
+    (strbuf-to-str (emit-compact-node nd (strbuf-new 128))))
 
   ;; Compact single-pass !strbuf emitter for syntax/AST round-trip verification (zero EmitState/chunk-list/reverse allocs).
   (def emit-doc-compact-str ((doc any) (cap-hint i64)) -> str

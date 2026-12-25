@@ -66,40 +66,60 @@
   (def pnode-depth ((pn any)) -> i64
     (fxand (pnode-meta pn) 1048575))
 
-  ;; Tail-recursively computes packed (max-depth[0..19] | or-dirty[20] | or-has-cmt[21]) across child PNodes.
-  (def- max-pnode-meta ((items (list any)) (md i64) (fl i64)) -> i64
-    (if (null items)
-      (fxor md fl)
-      (let ((m (pnode-meta (car items))))
-        (max-pnode-meta (cdr items) (max-i64 md (fxand m 1048575)) (fxor fl (fxand m 3145728))))))
+  ;; Clamps a PNode flat-width sum to 255 (255 = wide, commented, or multiline).
+  (def- p-clamp-fl ((w i64)) -> i64 (if (fx>= w 255) 255 w))
 
-  ;; Builds an 11-slot atom PNode from pre-encoded .aln text (inline bump-alloc, zero rt_b_vec).
+  ;; Extracts O(1) cached flat-len from PNode metadata word `m` (255 = wide/commented, 256 = uncached).
+  (def- p-meta-fl ((m i64)) -> i64
+    (cond
+      ((fx= (fxand m 1075838976) 1073741824) (fxand (fxshr m 22) 255))
+      ((not (fx= (fxand m 2097152) 0)) 255)
+      (t 256)))
+
+  ;; Tail-recursively computes packed (max-depth[0..19] | or-dirty[20] | or-has-cmt[21] | flat-len[22..29] | fl-valid[30]) across child PNodes.
+  (def- max-pnode-meta ((items (list any)) (md i64) (fl i64) (w i64) (first bool)) -> i64
+    (if (null items)
+      (if (fx= w 256) (fxor md fl) (fxor 1073741824 (fxor md (fxor fl (fxshl (p-clamp-fl w) 22)))))
+      (let* ((m (pnode-meta (car items)))
+             (cw (p-meta-fl m))
+             (nw (cond
+                   ((or (fx= w 256) (fx= cw 256)) 256)
+                   ((or (fx>= w 255) (fx>= cw 255)) 255)
+                   (t (fx+ w (fx+ cw (if first 0 1)))))))
+        (max-pnode-meta (cdr items) (max-i64 md (fxand m 1048575)) (fxor fl (fxand m 3145728)) nw nil))))
+
+  ;; Builds an 11-slot atom PNode from pre-encoded .aln text (inline bump-alloc, O(1) cached flat-len in bits 22..30).
   (def p-atom ((s str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
-    (let ((meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
+    (let* ((hc (or (not (null lead)) (not (null trail))))
+           (meta (if hc 2097153 (fxor 1073741825 (fxshl (p-clamp-fl (len s)) 22)))))
       (vec 'atom s l0 c0 l1 c1 mk ms lead trail meta)))
 
-  ;; Builds an 11-slot atom PNode from an already ASCII-folded symbol name (inline bump-alloc, zero rt_b_vec).
+  ;; Builds an 11-slot atom PNode from an already ASCII-folded symbol name (inline bump-alloc, O(1) cached flat-len).
   (def p-sym-folded ((fnm str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
-    (let ((meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
-      (vec 'atom (sx/encode-sym-folded fnm) l0 c0 l1 c1 mk ms lead trail meta)))
+    (let* ((es (sx/encode-sym-folded fnm))
+           (hc (or (not (null lead)) (not (null trail))))
+           (meta (if hc 2097153 (fxor 1073741825 (fxshl (p-clamp-fl (len es)) 22)))))
+      (vec 'atom es l0 c0 l1 c1 mk ms lead trail meta)))
 
   ;; Builds an atom PNode encoding raw-name as a bar-safe folded .aln symbol.
   (def p-sym ((raw-name str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (p-sym-folded (sx/sym-ascii-fold raw-name) l0 c0 l1 c1 mk ms lead trail))
 
-  ;; Builds an 11-slot list PNode with O(direct children) cached depth + dirty + has-cmt metadata (inline bump-alloc).
+  ;; Builds an 11-slot list PNode with O(direct children) cached depth + dirty + has-cmt + flat-len metadata (inline bump-alloc).
   (def p-list ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
-    (let* ((cm (max-pnode-meta items 0 0))
-           (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
-           (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 3145728)))))
+    (let* ((hc (or (not (null lead)) (not (null trail))))
+           (cm (max-pnode-meta items 0 0 (if hc 255 2) t))
+           (sc (if hc 2097152 0))
+           (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 2146435072)))))
       (vec 'list items l0 c0 l1 c1 mk ms lead trail meta)))
 
   ;; Builds a 12-slot tagged special-form list PNode carrying ftag and optional fmeta (inline bump-alloc).
   (def p-form ((ftag sym) (fmeta any) (items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64)
                (mk str) (ms str) (lead any) (trail any)) -> any
-    (let* ((cm (max-pnode-meta items 0 0))
-           (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
-           (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 3145728)))))
+    (let* ((hc (or (not (null lead)) (not (null trail))))
+           (cm (max-pnode-meta items 0 0 (if hc 255 2) t))
+           (sc (if hc 2097152 0))
+           (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 2146435072)))))
       (vec 'list items l0 c0 l1 c1 mk ms lead trail meta (if (null fmeta) ftag (cons ftag fmeta)))))
 
   ;; Builds an 11-slot comment-only PNode emitted without atoms or parentheses (inline bump-alloc).
@@ -108,33 +128,39 @@
 
   ;; Builds an 11-slot datum vector PNode (inline bump-alloc).
   (def p-vec ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
-    (let* ((cm (max-pnode-meta items 0 0))
-           (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
-           (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 3145728)))))
+    (let* ((hc (or (not (null lead)) (not (null trail))))
+           (cm (max-pnode-meta items 0 0 (if hc 255 3) t))
+           (sc (if hc 2097152 0))
+           (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 2146435072)))))
       (vec 'vec items l0 c0 l1 c1 mk ms lead trail meta)))
 
   ;; Builds a 12-slot quoted PNode tagged 'quote-lit automatically (inline bump-alloc).
   (def p-quote ((inner any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (let* ((im (pnode-meta inner))
-           (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
-           (meta (fxor (fx+ 1 (fxand im 1048575)) (fxor sc (fxand im 3145728)))))
+           (hc (or (not (null lead)) (not (null trail))))
+           (sc (if hc 2097152 0))
+           (cfl (if hc 255 (p-meta-fl im)))
+           (dm (fxor (fx+ 1 (fxand im 1048575)) (fxor sc (fxand im 3145728))))
+           (meta (if (fx= cfl 256) dm (fxor 1073741824 (fxor dm (fxshl (p-clamp-fl (fx+ 1 cfl)) 22))))))
       (vec 'quote inner l0 c0 l1 c1 mk ms lead trail meta 'quote-lit)))
 
   ;; Builds an 11-slot raw sexp("...") PNode (inline bump-alloc).
   (def p-raw ((raw-str str) (ends-cmt bool) (starts-hb bool) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
-    (let ((meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
+    (let* ((hc (or (not (null lead)) (not (null trail))))
+           (fl (if (or hc ends-cmt starts-hb (fx>= (bytes-find-byte raw-str 0 10) 0)) 255 (p-clamp-fl (len raw-str))))
+           (meta (fxor 1073741825 (fxor (if hc 2097152 0) (fxshl fl 22)))))
       (vec 'raw (vec raw-str ends-cmt starts-hb) l0 c0 l1 c1 mk ms lead trail meta)))
 
   ;; Wraps an already-constructed EmitNode (from parse_types) as a 12-slot pass-through PNode (inline bump-alloc, dirty bit 20).
   (def p-emit ((en any)) -> any
     (let* ((em (if (fx> (vec-len en) 10) (vec-ref en 10) 1))
-           (meta (fxor (fxor (fxand em 1048575) 1048576) (fxand em 2097152))))
+           (meta (fxor (fxand em 2146435071) 1048576)))
       (vec 'emit en (at en 2) (at en 3) (at en 4) (at en 5) (at en 6) (at en 7) (at en 8) (at en 9)
            meta (if (eq (at en 0) 'quote) 'quote-lit nil))))
 
   ;; Builds a 12-slot placeholder tail-call PNode for an enclosing loop binder (inline bump-alloc, dirty bit 20).
   (def p-lcall ((loop-folded str) (args any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (lead any) (trail any)) -> any
-    (let* ((am (max-pnode-meta args 0 0))
+    (let* ((am (max-pnode-meta args 0 0 255 t))
            (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
            (meta (fxor (fx+ 1 (fxand am 1048575)) (fxor 1048576 (fxor sc (fxand am 2097152))))))
       (vec 'lcall loop-folded args l0 c0 l1 c1 lead trail nil meta nil)))
@@ -442,8 +468,10 @@
   ;; skips all 4 HAMT probes and skips sx/encode-sym-folded byte-scan (only escapes folded "nil" -> "|nil|").
   (def env-fast-bare-ident ((e any) (fnm str) (l0 i64) (c0 i64) (c1 i64) (lead any) (trail any)) -> any
     (if (and (fx= (vec-ref e 10) 0) (fx= (len (vec-ref e 0)) 0) (fx= (len (vec-ref e 6)) 0))
-      (let ((enc (if (and (fx= (len fnm) 3) (equal fnm "nil")) "|nil|" fnm))
-            (meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
+      (let* ((enc (if (and (fx= (len fnm) 3) (equal fnm "nil")) "|nil|" fnm))
+             (meta (if (or (not (null lead)) (not (null trail)))
+                     2097153
+                     (fxor 1073741825 (fxshl (p-clamp-fl (len enc)) 22)))))
         (vec 'atom enc l0 c0 l0 c1 "U" fnm lead trail meta nil nil))
       nil))
 
@@ -451,8 +479,10 @@
   ;; constructs the "C" atom PNode directly (zero "U" alloc, zero upgrade-call-head copy, zero byte-scan).
   (def env-fast-call-head ((e any) (fnm str) (l0 i64) (c0 i64) (c1 i64) (trail any)) -> any
     (if (and (fx= (vec-ref e 10) 0) (fx= (len (vec-ref e 0)) 0) (fx= (len (vec-ref e 6)) 0))
-      (let ((enc (if (and (fx= (len fnm) 3) (equal fnm "nil")) "|nil|" fnm))
-            (meta (if (null trail) 1 2097153)))
+      (let* ((enc (if (and (fx= (len fnm) 3) (equal fnm "nil")) "|nil|" fnm))
+             (meta (if (null trail)
+                     (fxor 1073741825 (fxshl (p-clamp-fl (len enc)) 22))
+                     2097153)))
         (vec 'atom enc l0 c0 l0 c1 "C" fnm nil trail meta nil nil))
       nil))
 
@@ -1428,8 +1458,7 @@
                     (has rmap ms)
                     (not (has sh ms)))
              (let ((cnm (get rmap ms)))
-               (vec 'atom (sx/encode-sym cnm) (at pn 2) (at pn 3) (at pn 4) (at pn 5) mk (sx/sym-ascii-fold cnm)
-                    (at pn 8) (at pn 9) (at pn 10) nil nil))
+               (p-sym cnm (at pn 2) (at pn 3) (at pn 4) (at pn 5) mk (sx/sym-ascii-fold cnm) (at pn 8) (at pn 9)))
              pn)))
         ((eq tag 'lcall)
          (if (equal (at pn 1) target)

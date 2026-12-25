@@ -1121,16 +1121,77 @@
                   (print-expr node ind 0))))
         (if r (ph/rope-to-str r) (ph/print-sexp-escape (sx/node-to-raw-aln node))))))
 
-  ;; Self-verifies a printed top-level .alh chunk via parse-al-for-verify -> emit-doc-compact-str -> valid-sexpr-p -> ast-exact-eq.
-  (def- verify-top-chunk ((orig-slice str) (al-body str)) -> bool
+  ;; Skips leading `'cmt` nodes in EmitNode list `ens`.
+  (def- emit-skip-cmt ((ens list)) -> list
+    (if (and (pairp ens) (eq (vec-ref (car ens) 0) 'cmt))
+      (emit-skip-cmt (cdr ens))
+      ens))
+
+  ;; Zero-allocation tail-recursive parallel list verifier with inline `'atom` fast path via `sx/snode-atom-eq-p`.
+  (def- snode-emit-list-eq ((orig-src str) (sns list) (ens list) (d i64)) -> bool
+    (let ((e1 (if (and (pairp ens) (eq (vec-ref (car ens) 0) 'cmt)) (emit-skip-cmt (cdr ens)) ens)))
+      (cond
+        ((null sns) (null e1))
+        ((null e1) nil)
+        (t (let* ((s0 (car sns)) (en0 (car e1))
+                  (ok (if (eq (vec-ref en0 0) 'atom)
+                        (let ((ep (vec-ref en0 1)))
+                          (if (and (stringp ep) (sx/snode-atom-eq-p s0 ep))
+                            t
+                            (snode-emit-eq orig-src s0 en0 d)))
+                        (snode-emit-eq orig-src s0 en0 d))))
+             (if ok (snode-emit-list-eq orig-src (cdr sns) (cdr e1) d) nil))))))
+
+  ;; Subtree-local exact `parse-lisp` oracle verifying one exotic/differing `(sn, en)` subtree without re-parsing an entire module.
+  (def- snode-emit-sub-oracle ((orig-src str) (sn any) (en any) (d i64)) -> bool
+    (let ((s0 (sx/snode-start sn)) (s1 (sx/snode-end sn)))
+      (if (or (fx< s0 0) (fx<= s1 s0) (fx> s1 (len orig-src)) (fx> (fx+ d (em/emit-node-depth en)) 480)
+              (and (eq (vec-ref en 0) 'atom) (equal (vec-ref en 1) ".")))
+        nil
+        (let ((emit-k (em/emit-node-compact-str en)))
+          (and (sx/valid-sexpr-p emit-k)
+               (sx/ast-exact-eq (parse-lisp (sub orig-src s0 s1)) (parse-lisp emit-k)))))))
+
+  ;; Zero-allocation bounded-depth (`d <= 64`, < 4 KiB Wasm32 stack) proof-carrying verifier comparing parsed SNode `sn`
+  ;; directly against EmitNode `en`; falls back per-subtree to `snode-emit-sub-oracle` for raw/dotted/deep/exotic nodes.
+  (def- snode-emit-eq ((orig-src str) (sn any) (en any) (d i64)) -> bool
+    (if (fx> d 64)
+      (snode-emit-sub-oracle orig-src sn en d)
+      (let ((st (sx/snode-tag sn)) (ek (vec-ref en 0)))
+        (cond
+          ((eq ek 'atom)
+           (let ((ep (vec-ref en 1)))
+             (cond
+               ((and (stringp ep) (sx/snode-atom-eq-p sn ep)) t)
+               ((and (eq st 'nil) (equal ep "nil")) t)
+               (t (snode-emit-sub-oracle orig-src sn en d)))))
+          ((and (eq st 'list) (eq ek 'list))
+           (let ((sns (sx/snode-val sn)) (ens (vec-ref en 1)))
+             (if (and (pairp sns) (snode-emit-list-eq orig-src sns ens (fx+ d 1)))
+               t
+               (snode-emit-sub-oracle orig-src sn en d))))
+          ((and (eq st 'nil) (eq ek 'list))
+           (null (emit-skip-cmt (vec-ref en 1))))
+          ((and (eq st 'quote) (eq ek 'quote))
+           (snode-emit-eq orig-src (sx/snode-val sn) (vec-ref en 1) (fx+ d 1)))
+          ((and (eq st 'vec) (eq ek 'vec))
+           (snode-emit-list-eq orig-src (sx/snode-val sn) (vec-ref en 1) (fx+ d 1)))
+          (t (snode-emit-sub-oracle orig-src sn en d))))))
+
+  ;; Self-verifies a printed top-level .alh chunk via direct SNode<->EmitDoc proof fast path, falling back to full
+  ;; emit-doc-compact-str -> valid-sexpr-p -> parse-lisp x2 -> ast-exact-eq oracle on any non-trivial or mismatched form.
+  (def- verify-top-chunk ((orig-src str) (node any) (orig-slice str) (al-body str)) -> bool
     (let ((pr (sp/parse-al-for-verify al-body)))
       (if (not (eq (vec-ref pr 0) 'ok))
         nil
         (let* ((doc (vec-ref pr 1))
-               (emitted-aln (em/emit-doc-compact-str doc (fx+ (len orig-slice) 32))))
-          (if (sx/valid-sexpr-p emitted-aln)
-            (sx/ast-exact-eq (parse-lisp orig-slice) (parse-lisp emitted-aln))
-            nil)))))
+               (e0 (if (fx= (len (vec-ref doc 0)) 0) (emit-skip-cmt (vec-ref doc 1)) nil)))
+          (if (and (pairp e0) (null (emit-skip-cmt (cdr e0))) (snode-emit-eq orig-src node (car e0) 1))
+            t
+            (let ((emitted-aln (em/emit-doc-compact-str doc (fx+ (len orig-slice) 32))))
+              (if (sx/valid-sexpr-p emitted-aln)
+                (sx/ast-exact-eq (parse-lisp orig-slice) (parse-lisp emitted-aln))
+                nil)))))))
 
   ;; Prints and single-fallback-verifies one top-level SNode, preserving comments and verbatim slices.
   (def- print-verified-top ((node any) (orig-src str)) -> str
@@ -1142,7 +1203,7 @@
                    (let ((cand (print-top-form node 0 orig-src)))
                      (if cand
                        (let ((cand-str (ph/rope-to-str-cap cand (fx+ (len orig-slice) 64))))
-                         (if (verify-top-chunk orig-slice cand-str)
+                         (if (verify-top-chunk orig-src node orig-slice cand-str)
                            cand-str
                            (ph/print-sexp-escape orig-slice)))
                        (ph/print-sexp-escape orig-slice))))))

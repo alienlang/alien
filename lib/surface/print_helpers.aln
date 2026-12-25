@@ -88,30 +88,39 @@
       ((null (cdr xs)) (car xs))
       (t (rope-join-rev (reverse xs) sep nil))))
 
-  ;; Zero-cons right-spine rope flattener into !strbuf (inline 1-byte pushes, O(output) time).
-  (def- rope-push-cur ((cur any) (rem list) (sb !strbuf)) -> !strbuf
+  ;; Inline short-string push into affine `!strbuf` (1B/2B/4B inline keeping `__pwf` alive, else `strbuf-push-str!`).
+  (defmacro rope-push-s! (sb s)
+    `(let (((rsb# !strbuf) ,sb) (rs# ,s) (rn# (len ,s)))
+       (cond
+         ((fx= rn# 1) (strbuf-push-byte! rsb# (byte rs# 0)))
+         ((fx= rn# 2) (strbuf-push-u16! rsb# (bytes-u16-at rs# 0)))
+         ((fx= rn# 4) (strbuf-push-u32! rsb# (bytes-u32-at rs# 0)))
+         (t (strbuf-push-str! rsb# rs#)))))
+
+  ;; Zero-cons right-spine rope flattener into !strbuf (`sb` first -> `__pwf`, inline 1B/2B/4B pushes, O(output) time).
+  (def- rope-push-cur ((sb !strbuf) (cur any) (rem list)) -> !strbuf
     (cond
-      ((null cur) (if (null rem) sb (rope-push-cur (car rem) (cdr rem) sb)))
+      ((null cur) (if (null rem) sb (rope-push-cur sb (car rem) (cdr rem))))
       ((stringp cur)
-       (let (((sb1 !strbuf) (if (fx= (len cur) 1) (strbuf-push-byte! sb (byte cur 0)) (strbuf-push-str! sb cur))))
-         (if (null rem) sb1 (rope-push-cur (car rem) (cdr rem) sb1))))
+       (let (((sb1 !strbuf) (rope-push-s! sb cur)))
+         (if (null rem) sb1 (rope-push-cur sb1 (car rem) (cdr rem)))))
       ((pairp cur)
        (let ((a (car cur)) (b (cdr cur)))
          (cond
-           ((null a) (rope-push-cur b rem sb))
+           ((null a) (rope-push-cur sb b rem))
            ((stringp a)
-            (let (((sb1 !strbuf) (if (fx= (len a) 1) (strbuf-push-byte! sb (byte a 0)) (strbuf-push-str! sb a))))
-              (rope-push-cur b rem sb1)))
-           ((null b) (rope-push-cur a rem sb))
-           (t (rope-push-cur a (cons b rem) sb)))))
-      (t (if (null rem) sb (rope-push-cur (car rem) (cdr rem) sb)))))
+            (let (((sb1 !strbuf) (rope-push-s! sb a)))
+              (rope-push-cur sb1 b rem)))
+           ((null b) (rope-push-cur sb a rem))
+           (t (rope-push-cur sb a (cons b rem))))))
+      (t (if (null rem) sb (rope-push-cur sb (car rem) (cdr rem))))))
 
   ;; Flattens a rope (str | nil | pair of ropes) into a single str with explicit initial strbuf capacity.
   (def rope-to-str-cap ((r any) (cap i64)) -> str
     (cond
       ((null r) "")
       ((stringp r) r)
-      (t (strbuf-to-str (rope-push-cur r nil (strbuf-new (if (fx< cap 128) 128 cap)))))))
+      (t (strbuf-to-str (rope-push-cur (strbuf-new (if (fx< cap 128) 128 cap)) r nil)))))
 
   ;; Flattens a rope (str | nil | pair of ropes) into a single str in exact O(output) time.
   (def rope-to-str ((r any)) -> str
