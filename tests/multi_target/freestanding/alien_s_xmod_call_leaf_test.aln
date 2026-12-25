@@ -1013,12 +1013,9 @@
       (write-file fb-bad "(extern-leaf fill_f32 ((d (slice u8 mut))) -> i64)\n(def call_fill ((d (slice u8 mut))) -> i64 (return (call-leaf fill_f32 d)))\n")
       (write-file fb-ok "(extern-leaf fill_f32 ((d (slice f32 mut))) -> i64)\n(def call_fill ((d (slice f32 mut))) -> i64 (return (call-leaf fill_f32 d)))\n")
       (write-file mc "#include <stdint.h>\nextern int64_t call_fill(void *p, int64_t n);\nint main(void){float b[4]={0};return call_fill(b,4)==4?0:1;}\n")
-      (xm-ok "M5 compile x64 def (slice f32 mut) (--emit-leaf-sigs)"
-        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--allow-fp-simd" "--emit-leaf-sigs" "--verify-ir" "--file" fa "--out-obj" (cat d "/m5a.o")))
-      (xm-ok "M5 compile x64 mismatched importer (slice u8 mut)"
-        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "fill_f32:2" "--file" fb-bad "--out-obj" (cat d "/m5bb.o")))
-      (xm-ok "M5 compile x64 matching importer (slice f32 mut)"
-        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--allow-fp-simd" "--verify-ir" "--allow-extern-leaf" "fill_f32:2" "--file" fb-ok "--out-obj" (cat d "/m5bo.o")))
+      (xm-ok "M5 compile x64 def (slice f32 mut) (--emit-leaf-sigs)" (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--allow-fp-simd" "--emit-leaf-sigs" "--verify-ir" "--file" fa "--out-obj" (cat d "/m5a.o")))
+      (xm-ok "M5 compile x64 mismatched importer (slice u8 mut)" (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "fill_f32:2" "--file" fb-bad "--out-obj" (cat d "/m5bb.o")))
+      (xm-ok "M5 compile x64 matching importer (slice f32 mut)" (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--allow-fp-simd" "--verify-ir" "--allow-extern-leaf" "fill_f32:2" "--file" fb-ok "--out-obj" (cat d "/m5bo.o")))
       (let* ((sk1 (if (and (stringp cc) (sh/exec-p cc))
                     (progn
                       (xm-fail "M5 x64 direct link rejects mismatched slice u8 vs f32" "xa_leafsig_fill_f32_"
@@ -1036,25 +1033,26 @@
                         (xm-skip-or-fail req-all "M5 x64 ar mismatch lane" "ar not found" skips)))
                     (xm-skip-or-fail req-all "M5 x64 cc mismatch lane" "cc not found" skips)))
              (sk2 (if (and (stringp lld) (sh/exec-p lld))
-                    (progn
-                      (xm-ok "M5 compile a64 def (--emit-leaf-sigs)"
-                        (list alien "--target" "aarch64-none" "--caps" "none" "-O2" "--allow-fp-simd" "--emit-leaf-sigs" "--verify-ir" "--file" fa "--out-obj" (cat d "/m5a_a.o")))
-                      (xm-ok "M5 compile a64 bad importer"
-                        (list alien "--target" "aarch64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "fill_f32:2" "--file" fb-bad "--out-obj" (cat d "/m5bb_a.o")))
-                      (xm-fail "M5 a64 ld.lld rejects mismatched slice u8 vs f32" "xa_leafsig_fill_f32_"
-                        (list lld "-static" "-e" "call_fill" (cat d "/m5bb_a.o") (cat d "/m5a_a.o") "-o" (cat d "/m5_a_bad.elf")))
+                    (let ((re (xm-find-tool "readelf")))
+                      (xm-ok "M5 compile a64 def (--emit-leaf-sigs)" (list alien "--target" "aarch64-none" "--caps" "none" "-O2" "--allow-fp-simd" "--emit-leaf-sigs" "--verify-ir" "--file" fa "--out-obj" (cat d "/m5a_a.o")))
+                      (xm-ok "M5 compile a64 bad importer" (list alien "--target" "aarch64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "fill_f32:2" "--file" fb-bad "--out-obj" (cat d "/m5bb_a.o")))
+                      (xm-ok "M5 compile a64 ok importer" (list alien "--target" "aarch64-none" "--caps" "none" "-O2" "--allow-fp-simd" "--verify-ir" "--allow-extern-leaf" "fill_f32:2" "--file" fb-ok "--out-obj" (cat d "/m5bo_a.o")))
+                      (xm-fail "M5 a64 ld.lld rejects mismatched slice u8 vs f32" "xa_leafsig_fill_f32_" (list lld "-static" "-e" "call_fill" (cat d "/m5bb_a.o") (cat d "/m5a_a.o") "-o" (cat d "/m5_a_bad.elf")))
+                      (xm-fail "M5 a64 ld.lld --gc-sections rejects mismatched sig" "xa_leafsig_fill_f32_" (list lld "-static" "--gc-sections" "-e" "call_fill" (cat d "/m5bb_a.o") (cat d "/m5a_a.o") "-o" (cat d "/m5_a_gc_bad.elf")))
+                      (xm-fail "M5 a64 ld.lld -shared -z defs rejects mismatched sig" "xa_leafsig_fill_f32_" (list lld "-shared" "-z" "defs" (cat d "/m5bb_a.o") (cat d "/m5a_a.o") "-o" (cat d "/m5_a_bad.so")))
+                      (xm-ok "M5 a64 ld.lld matching sig links cleanly" (list lld "-static" "--gc-sections" "-e" "call_fill" (cat d "/m5bo_a.o") (cat d "/m5a_a.o") "-o" (cat d "/m5_a_ok.elf")))
+                      (xm-fail "M5 x64 ld.lld --gc-sections rejects mismatched sig" "xa_leafsig_fill_f32_" (list lld "-static" "--gc-sections" "-e" "call_fill" (cat d "/m5bb.o") (cat d "/m5a.o") "-o" (cat d "/m5_x_gc_bad.elf")))
+                      (if (and (stringp re) (sh/exec-p re))
+                        (let ((ra (xm-ok "M5 readelf -rW a64" (list re "-rW" (cat d "/m5bb_a.o")))) (rx (xm-ok "M5 readelf -rW x64" (list re "-rW" (cat d "/m5bb.o")))))
+                          (xm-check "M5 .rela.alien.leafsig uses PREL64/PC64 (not R_*_NONE->xa_leafsig)" (and (s/contains ra "R_AARCH64_PREL64") (s/contains rx "R_X86_64_PC64") (s/contains ra ".alien.leafsig")))) nil)
                       sk1)
                     (xm-skip-or-fail req-all "M5 a64 link-time sig check" "ld.lld not found" sk1)))
              (ld64 (xm-find-ld64 d)))
         (if (and (stringp ld64) (sh/exec-p ld64))
           (progn
-            (xm-ok "M5 compile Mach-O def (--emit-leaf-sigs)"
-              (list alien "--target" "aarch64-apple-none" "--caps" "none" "-O2" "--allow-fp-simd" "--emit-leaf-sigs" "--verify-ir" "--file" fa "--out-obj" (cat d "/m5a_m.o")))
-            (xm-ok "M5 compile Mach-O bad importer"
-              (list alien "--target" "aarch64-apple-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "fill_f32:2" "--file" fb-bad "--out-obj" (cat d "/m5bb_m.o")))
-            (xm-fail "M5 Mach-O ld64.lld rejects mismatched slice u8 vs f32" "_xa_leafsig_fill_f32_"
-              (list ld64 "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0" "-dylib"
-                    (cat d "/m5a_m.o") (cat d "/m5bb_m.o") "-o" (cat d "/m5_m_bad.dylib")))
+            (xm-ok "M5 compile Mach-O def (--emit-leaf-sigs)" (list alien "--target" "aarch64-apple-none" "--caps" "none" "-O2" "--allow-fp-simd" "--emit-leaf-sigs" "--verify-ir" "--file" fa "--out-obj" (cat d "/m5a_m.o")))
+            (xm-ok "M5 compile Mach-O bad importer" (list alien "--target" "aarch64-apple-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "fill_f32:2" "--file" fb-bad "--out-obj" (cat d "/m5bb_m.o")))
+            (xm-fail "M5 Mach-O ld64.lld rejects mismatched slice u8 vs f32" "_xa_leafsig_fill_f32_" (list ld64 "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0" "-dylib" (cat d "/m5a_m.o") (cat d "/m5bb_m.o") "-o" (cat d "/m5_m_bad.dylib")))
             sk2)
           (xm-skip-or-fail req-all "M5 Mach-O link-time sig check" "Mach-O capable ld64.lld not found" sk2))))))
 

@@ -144,32 +144,36 @@
 
 ;; Enforce the strict ELF64 section allowlist and exact flags across every section `1..n-1` (stateless objects keep
 ;; their empty `.data`/`.bss` placeholders and empty relocation sections).
-(def- xav-sdo-elf-sec-policy ((secs vec) (i i64) (n i64) (srows map) (ci i64) (sti i64) (strti i64) (shs i64)) -> str
+(def- xav-sdo-elf-sec-policy ((secs vec) (i i64) (n i64) (srows map) (ci i64) (sti i64) (strti i64) (shs i64) (lsi i64)) -> str
   (if (fx>= i n) ""
     (let* ((h (at secs i)) (name (at h 0)) (ty (at h 1)) (fl (at h 2)) (sz (at h 4)) (inf (at h 6)))
       (cond
-        ((has srows i) (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs))
+        ((has srows i) (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs lsi))
         ((fx= i ci)
          (if (xav-sdo-any-pfx-p name '(".data" ".bss" ".rodata" ".tdata" ".tbss" ".alien" ".note"))
            (cat "code section " name " uses a reserved data/TLS/note name")
-           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs)))
+           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs lsi)))
         ((equal name ".rodata")
          (if (and (= ty 1) (= fl 2))
-           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs)
+           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs lsi)
            "ELF .rodata section must be SHT_PROGBITS with exact SHF_ALLOC"))
+        ((equal name ".alien.leafsig")
+         (if (and (fx= (map-len srows) 0) (= ty 1) (= fl 2) (fx> sz 0) (= (mod sz 8) 0) (= (at h 7) 8))
+           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs lsi)
+           "ELF .alien.leafsig section must be read-only SHF_ALLOC SHT_PROGBITS with non-zero 8-byte-aligned size and no static storage"))
         ((= ty 4)
-         (if (and (or (= fl 0) (= fl 64)) (or (fx= inf ci) (= sz 0)))
-           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs)
+         (if (and (or (= fl 0) (= fl 64)) (or (fx= inf ci) (and (fx>= lsi 0) (fx= inf lsi) (equal name ".rela.alien.leafsig")) (= sz 0)))
+           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs lsi)
            (cat "ELF relocation section " name " has invalid flags or relocates a non-code section")))
         ((and (or (equal name ".data") (equal name ".bss")) (= sz 0) (= fl 3) (= ty (if (equal name ".bss") 8 1)))
-         (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs))
+         (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs lsi))
         ((fx= i sti)
-         (if (= fl 0) (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs) "ELF .symtab must have sh_flags 0"))
+         (if (= fl 0) (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs lsi) "ELF .symtab must have sh_flags 0"))
         ((or (fx= i strti) (fx= i shs))
-         (if (and (= ty 3) (= fl 0)) (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs) (cat "ELF string table " name " has invalid type/flags")))
+         (if (and (= ty 3) (= fl 0)) (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs lsi) (cat "ELF string table " name " has invalid type/flags")))
         ((equal name ".note.GNU-stack")
          (if (and (or (= ty 1) (= ty 7)) (= fl 0) (= sz 0))
-           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs)
+           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs lsi)
            "ELF .note.GNU-stack must be empty with sh_flags 0 (non-executable)"))
         (t (cat "ELF section " name " is not allowlisted (undeclared writable, TLS, note, or extra section)"))))))
 
@@ -306,17 +310,50 @@
                 (xav-sdo-elf-relas s (fx+ p 24) end syms srows code x64
                   (put cnt lbl (fx+ (get-or cnt lbl 0) 1)) (put seen off t) hi1 lo1 sites1))))))))))
 
-;; Check all relocation sections (policy already guaranteed every SHT_RELA targets the single code section).
-(def- xav-sdo-elf-rsecs ((s str) (secs vec) (i i64) (n i64) (syms vec) (srows map) (ci i64) (x64 bool)
+;; True when every byte of `s[p..end)` is 0.
+(def- xav-sdo-all-zero-p ((s str) (p i64) (end i64)) -> bool
+  (cond ((fx>= p end) t) ((not (fx= (at s p) 0)) nil) (t (xav-sdo-all-zero-p s (fx+ p 1) end))))
+
+;; Validate every 24-byte `Elf64_Rela` entry in `.rela.alien.leafsig`: exact sequential 8-byte slots, PC64/PREL64, addend 0, `SHN_UNDEF` `xa_leafsig_*`.
+(def- xav-sdo-elf-leafsig-relas ((s str) (p i64) (end i64) (want-off i64) (want-rt i64) (syms vec)) -> str
+  (if (fx>= p end)
+    ""
+    (let* ((off (xav-sdo-le s p 8)) (info (xav-sdo-le s (fx+ p 8) 8)) (add (xav-sdo-s64 s (fx+ p 16)))
+           (rt (mod info 4294967296)) (si (/ info 4294967296))
+           (sym (if (and (>= si 0) (< si (vec-len syms))) (at syms si) nil)))
+      (cond
+        ((or (not (= off want-off)) (not (= rt want-rt)) (not (= add 0)) (null sym))
+         "ELF .rela.alien.leafsig entry has invalid offset, relocation type, addend, or symbol index")
+        ((not (and (= (at sym 3) 0) (= (at sym 1) 16) (= (at sym 2) 0) (= (at sym 4) 0) (= (at sym 5) 0)
+                   (xav-str-starts-with-p (at sym 0) "xa_leafsig_")))
+         (cat "ELF .rela.alien.leafsig targets invalid or non-xa_leafsig_ symbol: " (at sym 0)))
+        (t (xav-sdo-elf-leafsig-relas s (fx+ p 24) end (fx+ want-off 8) want-rt syms))))))
+
+;; Verify `.alien.leafsig` zero bytes and exact 1-to-1 `.rela.alien.leafsig` binding when `.alien.leafsig` is present.
+(def- xav-sdo-elf-check-leafsig ((s str) (secs vec) (nm map) (syms vec) (lsi i64) (x64 bool)) -> str
+  (if (fx< lsi 0)
+    ""
+    (let* ((lh (at secs lsi)) (loff (at lh 3)) (lsz (at lh 4))
+           (rli (get-or nm ".rela.alien.leafsig" -1))
+           (rlh (if (fx>= rli 0) (at secs rli) nil)))
+      (cond
+        ((not (xav-sdo-all-zero-p s loff (fx+ loff lsz)))
+         "ELF .alien.leafsig section contains non-zero bytes")
+        ((or (null rlh) (not (= (at rlh 1) 4)) (not (= (at rlh 6) lsi)) (not (= (at rlh 4) (fx* (fx/ lsz 8) 24))))
+         "ELF .alien.leafsig lacks a matching 1-to-1 .rela.alien.leafsig section")
+        (t (xav-sdo-elf-leafsig-relas s (at rlh 3) (fx+ (at rlh 3) (at rlh 4)) 0 (if x64 24 260) syms))))))
+
+;; Check all relocation sections (policy already guaranteed every non-leafsig SHT_RELA targets the single code section).
+(def- xav-sdo-elf-rsecs ((s str) (secs vec) (i i64) (n i64) (syms vec) (srows map) (ci i64) (lsi i64) (x64 bool)
                          (cnt map) (seen map) (sites list)) -> vec
   (if (fx>= i n) (vec cnt "" sites)
     (let ((h (at secs i)))
-      (if (not (= (at h 1) 4))
-        (xav-sdo-elf-rsecs s secs (fx+ i 1) n syms srows ci x64 cnt seen sites)
+      (if (or (not (= (at h 1) 4)) (and (fx>= lsi 0) (= (at h 6) lsi)))
+        (xav-sdo-elf-rsecs s secs (fx+ i 1) n syms srows ci lsi x64 cnt seen sites)
         (let* ((tgt (at secs ci))
                (code (sub s (at tgt 3) (fx+ (at tgt 3) (at tgt 4))))
                (r (xav-sdo-elf-relas s (at h 3) (fx+ (at h 3) (at h 4)) syms srows code x64 cnt seen (map) (map) sites)))
-          (if (equal (at r 2) "") (xav-sdo-elf-rsecs s secs (fx+ i 1) n syms srows ci x64 (at r 0) (at r 1) (at r 3)) (vec nil (at r 2) nil)))))))
+          (if (equal (at r 2) "") (xav-sdo-elf-rsecs s secs (fx+ i 1) n syms srows ci lsi x64 (at r 0) (at r 1) (at r 3)) (vec nil (at r 2) nil)))))))
 
 ;; Order `(vec off lbl rd)` relocation sites by ascending code offset in strict O(R): O(R) fast path for ascending or
 ;; descending tables, and bounded-pass base-256 LSD radix sort over code offsets `[0, len(code))` otherwise.
@@ -403,17 +440,17 @@
       (let* ((syms (xav-t2-list-to-vec (car sr))) (nsyms (vec-len syms)) (nsecs (vec-len secs))
              (sm (xav-sdo-sym-map syms 0 nsyms (map)))
              (rl (map-fold (lambda ((acc list) _k v) -> list (cons v acc)) nil rows))
-             (rr (xav-sdo-elf-rows rl secs nm syms sm (not x64) (map) (map))))
-        (cond
-          ((not (equal (at rr 0) "")) (at rr 0))
-          ((not (equal (xav-sdo-elf-sec-policy secs 1 nsecs (at rr 1) ci sti strti shs) ""))
-           (xav-sdo-elf-sec-policy secs 1 nsecs (at rr 1) ci sti strti shs))
-          ((not (equal (xav-sdo-elf-undecl-syms syms 0 nsyms nsecs (at rr 1) (at rr 2)) ""))
-           (xav-sdo-elf-undecl-syms syms 0 nsyms nsecs (at rr 1) (at rr 2)))
-          (t (let ((r (xav-sdo-elf-rsecs s secs 1 nsecs syms (at rr 1) ci x64 (map) (map) nil)))
-               (if (not (equal (at r 1) "")) (at r 1)
-                 (let ((ce (xav-sdo-counts (map-keys rows) cnt (at r 0) (if x64 1 2))))
-                   (if (not (equal ce "")) ce (xav-sdo-seq-ok seq (xav-sdo-order-sites (at r 2)) 0)))))))))))
+             (rr (xav-sdo-elf-rows rl secs nm syms sm (not x64) (map) (map)))
+             (lsi (get-or nm ".alien.leafsig" -1))
+             (pe (if (equal (at rr 0) "") (xav-sdo-elf-sec-policy secs 1 nsecs (at rr 1) ci sti strti shs lsi) (at rr 0)))
+             (ue (if (equal pe "") (xav-sdo-elf-undecl-syms syms 0 nsyms nsecs (at rr 1) (at rr 2)) pe))
+             (le (if (equal ue "") (xav-sdo-elf-check-leafsig s secs nm syms lsi x64) ue)))
+        (if (not (equal le ""))
+          le
+          (let ((r (xav-sdo-elf-rsecs s secs 1 nsecs syms (at rr 1) ci lsi x64 (map) (map) nil)))
+            (if (not (equal (at r 1) "")) (at r 1)
+              (let ((ce (xav-sdo-counts (map-keys rows) cnt (at r 0) (if x64 1 2))))
+                (if (not (equal ce "")) ce (xav-sdo-seq-ok seq (xav-sdo-order-sites (at r 2)) 0))))))))))
 
 ;;; ---- ARM64 Mach-O64 ----
 ;;; A decoded section is `#(sectname segname addr size offset align reloff nreloc flags)`.

@@ -2220,27 +2220,63 @@
       (if (and (or (eq sk 'ext) (equal sk "ext")) (mapp ext-set) (pairp (get ext-set sn)) (not (has seen sn)))
         (xa-fs-used-ext-leaf-syms (cdr trelocs) ext-set (put seen sn t) (cons sn acc))
         (xa-fs-used-ext-leaf-syms (cdr trelocs) ext-set seen acc)))))
-;; Collect ELF64 `R_*_NONE` (`r_type = 0`, offset `0`, addend `0`) signature-check relocs & `UND` symbols in O(U) via `cons`.
-(def- xa-fs-elf-sig-loop (syms ext-set nt nr ne es)
+;; Collect ELF64 `.alien.leafsig` (`R_X86_64_PC64` = 24 / `R_AARCH64_PREL64` = 260) signature-check slots & `UND` symbols in O(U).
+(def- xa-fs-elf-sig-loop (syms ext-set off ls-rt nr ne es)
   (if (null syms)
-    (list (reverse nt) (reverse nr) (reverse ne) es)
+    (list (reverse nr) (reverse ne) (put es "" 'leafsig-keep))
     (let* ((sn (car syms)) (ex (get ext-set sn))
            (sig (xa-fs-leaf-sig-sym sn (nth 2 ex) (nth 4 ex))))
-      (xa-fs-elf-sig-loop (cdr syms) ext-set
-        (cons (xa-obj-mk-treloc 0 'elf-none 'ext sig 0 0) nt)
-        (cons (list 0 0 sig 0) nr)
+      (xa-fs-elf-sig-loop (cdr syms) ext-set (fx+ off 8) ls-rt
+        (cons (list off ls-rt sig 0) nr)
         (cons sig ne)
         (put es sig 'sig)))))
-;; Append ELF64 signature-check relocs & `UND` symbols in O(R + U) total time (single reverse + single append per list).
-(def xa-fs-append-elf-sigs (trelocs r4s exts ext-set)
+;; Append ELF64 `.alien.leafsig` companion `UND` symbols, `.rela.text` GC keep-alive tuple, and expected `.rela.alien.leafsig` 4-tuples in O(R + U).
+(def xa-fs-append-elf-sigs (trelocs r4s exts ext-set is-x64)
   (let ((used (xa-fs-used-ext-leaf-syms trelocs ext-set (map) nil)))
     (if (null used)
-      (list trelocs r4s exts ext-set)
-      (let ((r (xa-fs-elf-sig-loop used ext-set nil nil nil ext-set)))
-        (list (xa-append-fast trelocs (nth 0 r))
-              (xa-append-fast r4s (nth 1 r))
-              (xa-append-fast exts (nth 2 r))
-              (nth 3 r))))))
+      (list trelocs r4s exts ext-set nil nil)
+      (let* ((r (xa-fs-elf-sig-loop used ext-set 0 (if is-x64 24 260) nil nil ext-set))
+             (ls-r4s (nth 0 r)) (sig-syms (nth 1 r)) (es1 (nth 2 r)))
+        (list trelocs
+              (xa-append-fast r4s (list (list 0 0 "" 0)))
+              (xa-append-fast exts sig-syms)
+              es1 sig-syms ls-r4s)))))
+;; Encode `.rela.alien.leafsig` 24-byte `Elf64_Rela` entries (`R_X86_64_PC64` / `R_AARCH64_PREL64`, addend 0) in O(U).
+(def- xa-obj-elf-leafsig-relas (lsigs off rtype ext-idx-m acc)
+  (if (null lsigs)
+    (bytes-concat (reverse acc))
+    (let* ((sig (car lsigs)) (sidx (get ext-idx-m sig)))
+      (if (null sidx)
+        (error (cat "xa-obj-elf-emit: unresolved leafsig symbol: " sig))
+        (xa-obj-elf-leafsig-relas (cdr lsigs) (fx+ off 8) rtype ext-idx-m
+          (cons (xa-obj-elf-rela24 off rtype sidx 0) acc))))))
+;; Build non-GC ELF64 relocation sections: `.rela<text-sec>` (plus one `R_*_NONE` -> `.alien.leafsig` GC edge when `lsigs` is non-empty), `.rela.data`, and optional `.rela.alien.leafsig`.
+(def xa-obj-elf-plain-mid-secs (text-sec-name trel-m drel-m sh-sym lsigs ls-sh is-x64 ext-idx-m)
+  (let* ((tr0 (get trel-m 0))
+         (tr1 (if (pairp lsigs) (cons (xa-obj-elf-rela24 0 0 ls-sh 0) tr0) tr0))
+         (s-t (vec (cat ".rela" text-sec-name) 4 64 8 24 sh-sym 1 (if (null tr1) "" (bytes-concat (reverse tr1)))))
+         (dr0 (get drel-m 0))
+         (s-d (vec ".rela.data" 4 64 8 24 sh-sym 2 (if (null dr0) "" (bytes-concat (reverse dr0))))))
+    (if (not (pairp lsigs))
+      (list s-t s-d)
+      (list s-t s-d
+            (vec ".rela.alien.leafsig" 4 64 8 24 sh-sym ls-sh
+              (xa-obj-elf-leafsig-relas lsigs 0 (if is-x64 24 260) ext-idx-m nil))))))
+;; Verify emitted ELF64 `.alien.leafsig` + `.rela.alien.leafsig` sections and `.rela<text>` `R_*_NONE` GC-edge symbol binding 1-to-1.
+(def xa-fs-verify-emitted-leafsig (obj-bytes smap ls-r4s ls-parsed keep-ok)
+  (let ((lsec (get smap ".alien.leafsig")) (rlsec (get smap ".rela.alien.leafsig")))
+    (if (null ls-r4s)
+      (if (and (null lsec) (null rlsec)) t
+        (error "freestanding: unexpected .alien.leafsig section on module without extern-leaf"))
+      (let ((want-sz (fx* 8 (xa-list-len ls-r4s))))
+        (if (and (vecp lsec) (vecp rlsec) keep-ok
+                 (fx= (at lsec 1) want-sz) (fx= (at lsec 2) 1) (fx= (at lsec 3) 2)
+                 (fx<= (fx+ (at lsec 0) want-sz) (len obj-bytes))
+                 (equal (sub obj-bytes (at lsec 0) (fx+ (at lsec 0) want-sz)) (xa-obj-elf-zeros-str want-sz))
+                 (fx= (at rlsec 1) (fx* 24 (xa-list-len ls-r4s))) (fx= (at rlsec 2) 4)
+                 (equal ls-parsed ls-r4s))
+          t
+          (error "freestanding: emitted .alien.leafsig/.rela.alien.leafsig verification failed"))))))
 ;; Scan one AArch64 leaf MIR stream `xs` for deduplicated referenced `extern-leaf` symbols in O(|xs|).
 (def- xa-fs-macho-fn-exts (xs ext-set seen acc)
   (if (null xs)
@@ -2325,7 +2361,7 @@
     t
     (let* ((r (car r4s)) (off (nth 0 r)) (rt (nth 1 r)) (sym (nth 2 r)) (add (nth 3 r)))
       (cond
-        ((and (fx= rt 0) (fx= off 0) (fx= add 0) (mapp ext-set) (eq (get ext-set sym) 'sig))
+        ((and (fx= rt 0) (fx= off 0) (fx= add 0) (equal sym "") (mapp ext-set) (eq (get ext-set "") 'leafsig-keep))
          (xa-fs-x64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
         ((and (fx= rt 4) (equal sym trap-sym) (fx= add -4) (fx>= off 1) (fx<= (fx+ off 6) (len code))
               (fx= (char-code-at code (fx- off 1)) 232)
@@ -2354,7 +2390,7 @@
     t
     (let* ((r (car r4s)) (off (nth 0 r)) (rt (nth 1 r)) (sym (nth 2 r)) (add (nth 3 r)))
       (cond
-        ((and (fx= rt 0) (fx= off 0) (fx= add 0) (mapp ext-set) (eq (get ext-set sym) 'sig))
+        ((and (fx= rt 0) (fx= off 0) (fx= add 0) (equal sym "") (mapp ext-set) (eq (get ext-set "") 'leafsig-keep))
          (xa-fs-a64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
         ((and (fx= rt 283) (equal sym trap-sym) (fx= add 0) (fx>= off 0) (fx<= (fx+ off 8) (len code))
               (equal (sub code off (fx+ off 4)) (bytes-u32 2483027968))

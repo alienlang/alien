@@ -240,9 +240,12 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
     never shadows `emit_sym` in `gdb`/`llvm-symbolizer`/`llvm-objdump` or `.dynsym` while linking cleanly
     across GNU `ld.bfd`, `gold`, and `lld` in static, `-fPIE -pie`, and `-shared -Wl,-z,defs` modes; `N_PEXT`
     `N_ALT_ENTRY` on Mach-O64). Every importing module referencing an `extern-leaf` emits a linker-enforced
-    dependency on that exact companion (`R_X86_64_NONE` / `R_AARCH64_NONE` on ELF64 with zero extra `.text`
-    bytes; per-caller-atom unreachable `brk #0` + `b` `ARM64_RELOC_BRANCH26` stub inside the calling leaf's own
-    subsection on Mach-O64 so `ld64.lld -dead_strip` cannot strip the check while keeping the call alive).
+    dependency on that exact companion (a read-only `SHF_ALLOC` `.alien.leafsig` section carrying 8-byte
+    PC-relative `R_X86_64_PC64` / `R_AARCH64_PREL64` relocations plus a `.text` `R_*_NONE` GC keep-alive edge on
+    ELF64 with zero extra `.text` bytes, zero `TEXTREL`/dynamic relocations, and guaranteed rejection across GNU
+    `ld.bfd`, `gold`, and `lld` 14-23+ including `--gc-sections`; per-caller-atom unreachable `brk #0` + `b`
+    `ARM64_RELOC_BRANCH26` stub inside the calling leaf's own subsection on Mach-O64 so `ld64.lld -dead_strip`
+    cannot strip the check while keeping the call alive).
     Mismatched declarations (such as `(slice u8 mut)` vs `(slice f32 mut)`) or definers compiled without
     `--emit-leaf-sigs` fail closed at link time with an undefined `xa_leafsig_*` reference across executables,
     `-fPIE -pie`, `ar` static archives, Android NDK, and Mach-O `-dylib`; because the companion is hidden,

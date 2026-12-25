@@ -1553,7 +1553,7 @@
            (shf (xa-fs-rd-u64-le bs (fx+ p 8)))
            (off (xa-fs-rd-u64-le bs (fx+ p 24)))
            (sz (xa-fs-rd-u64-le bs (fx+ p 32))))
-      (xa-fs-elf-index-shdrs bs shoff shent (fx+ i 1) n shstr-off (put m nm (vec off sz sht shf))))))
+      (xa-fs-elf-index-shdrs bs shoff shent (fx+ i 1) n shstr-off (put m nm (vec off sz sht shf i))))))
 
 ;; Parse every 24-byte `Elf64_Rela` entry from emitted `.rela<sec>` bytes into 4-tuples `(r_offset r_type target_sym r_addend)`.
 (def- xa-fs-parse-obj-relas (bs off end sym-off str-off acc)
@@ -1567,8 +1567,8 @@
            (tnm (xa-fs-rd-cstr bs (fx+ str-off st-name))))
       (xa-fs-parse-obj-relas bs (fx+ off 24) end sym-off str-off (xa-cl4 roff rtype tnm radd acc)))))
 
-;; Parse ACTUAL emitted ELF64 `.o` bytes and verify `.rela<sec-name>` 4-tuples, `.rodata` contents/empty `.data`, and site opcodes 1-to-1.
-(def- xa-fs-verify-emitted-obj-relas (obj-bytes expected-r4s sec-name is-x64 trap-sym ro-bytes ext-set)
+;; Parse ACTUAL emitted ELF64 `.o` bytes and verify `.rela<sec-name>` 4-tuples, `.alien.leafsig`, `.rodata` contents/empty `.data`, and site opcodes 1-to-1.
+(def- xa-fs-verify-emitted-obj-relas (obj-bytes expected-r4s ls-r4s sec-name is-x64 trap-sym ro-bytes ext-set)
   (let* ((ro-sz (len ro-bytes))
          (shoff (xa-fs-rd-u64-le obj-bytes 40))
          (shent (xa-fs-rd-u16-le obj-bytes 58))
@@ -1594,6 +1594,17 @@
                               (equal (sub obj-bytes (at rosec 0) (fx+ (at rosec 0) ro-sz)) ro-bytes)))
                    t
                    (error "freestanding: emitted .o missing or mismatched .rodata section")))
+         (rlsec (get smap ".rela.alien.leafsig"))
+         (lsec (get smap ".alien.leafsig"))
+         (ls-parsed (if (vecp rlsec) (xa-fs-parse-obj-relas obj-bytes (at rlsec 0) (fx+ (at rlsec 0) (at rlsec 1)) (at symsec 0) (at strsec 0) nil) nil))
+         (keep-ok (if (null ls-r4s) t
+                    (and (vecp lsec) (fx>= (at rsec 1) 24)
+                         (let* ((last-r (fx- (fx+ (at rsec 0) (at rsec 1)) 24))
+                                (rsym (xa-fs-rd-u32-le obj-bytes (fx+ last-r 12)))
+                                (se (fx+ (at symsec 0) (fx* rsym 24))))
+                           (and (fx= (char-code-at obj-bytes (fx+ se 4)) 3)
+                                (fx= (xa-fs-rd-u16-le obj-bytes (fx+ se 6)) (at lsec 4)))))))
+         (_lschk (xa-fs-verify-emitted-leafsig obj-bytes smap ls-r4s ls-parsed keep-ok))
          (emitted-text (sub obj-bytes (at tsec 0) (fx+ (at tsec 0) (at tsec 1))))
          (parsed-r4s (xa-fs-parse-obj-relas obj-bytes (at rsec 0) (fx+ (at rsec 0) (at rsec 1)) (at symsec 0) (at strsec 0) nil)))
     (cond
@@ -1619,14 +1630,14 @@
          (ldefs (xa-append-fast ld1 ro-ldefs))
          (ex-m1 (if (null oob-off) ex-m (put ex-m "rt_prim_oob" oob-sz)))
          (exts0 (xa-fs-collect-used-exts trelocs ext-set trap-sym (and has-oob (not (eq trap-mode 'inline)))))
-         (es (xa-fs-append-elf-sigs trelocs r4s exts0 ext-set))
-         (trels2 (nth 0 es)) (r4s2 (nth 1 es)) (exts (nth 2 es)) (ext-set2 (nth 3 es))
+         (es (xa-fs-append-elf-sigs trelocs r4s exts0 ext-set is-x64))
+         (trels2 (nth 0 es)) (r4s2 (nth 1 es)) (exts (nth 2 es)) (ext-set2 (nth 3 es)) (sig-syms (nth 4 es)) (ls-r4s (nth 5 es))
          (b0 (xa-append-fast
                (xa-obj-mk-bundle isa "none" "elf64" nil "" 0 0 code-bytes ro-bytes 0 trels2 nil ldefs gdefs exts)
-               (list (list sec-name leaf-align ex-m1))))
+               (list (if (pairp sig-syms) (list sec-name leaf-align ex-m1 nil sig-syms) (list sec-name leaf-align ex-m1)))))
          (bundle (if (fx> ro-sz 0) (xa-obj-mark-ro-ok b0) b0))
          (obj-bytes (xa-obj-elf-emit bundle)))
-    (xa-fs-verify-emitted-obj-relas obj-bytes r4s2 sec-name is-x64 trap-sym ro-bytes ext-set2)))
+    (xa-fs-verify-emitted-obj-relas obj-bytes r4s2 ls-r4s sec-name is-x64 trap-sym ro-bytes ext-set2)))
 
 ;; Convert private `def-` entries in layout list into `xa-obj-mk-sym` local definitions.
 (def- xa-fs-layout-to-ldefs (lay acc)
