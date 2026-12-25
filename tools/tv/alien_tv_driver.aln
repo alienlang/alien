@@ -282,7 +282,7 @@
         "bench/verify/core_diff.aln" "bench/verify/core_diff_laws.aln" "bench/verify/core_diff_pins.aln"
         "bench/verify/verify_mutants.aln"
         "bench/verify/rv_w7_vectors.aln" "bench/verify/rv_w8_vectors.aln"
-        "bench/verify/rv_provenance.aln" "bench/verify/rv_mk_wiring.aln"
+        "bench/verify/rv_provenance.aln" "bench/verify/rv_mk_wiring.aln" "bench/verify/rv_layout.aln"
         "bench/verify/rv_collateral.aln" "bench/verify/rv_harness.aln" "bench/verify/rv_proof_value.aln"
         "bench/verify/rv_lean_scan.aln" "bench/verify/rv_lean_term.aln" "bench/verify/rv_lean_red.aln"
         "bench/verify/rv_lean_defs.aln" "bench/verify/rv_lean_stmt.aln"

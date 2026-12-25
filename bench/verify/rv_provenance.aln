@@ -8,6 +8,7 @@
   (import str :as s)
   (import sh :as sh)
   (import crypto :as crypto)
+  (import rv_layout :as lay)
   (import rv_mk_wiring :as mkw)
   (import rv_proof_value :as pv)
   (import rv_harness :as rvh)
@@ -193,6 +194,12 @@
   (def- split-nul ((txt str)) -> (list str)
     (split-nul-loop txt 0 (len txt) nil))
 
+  ;; True iff a manifest names proof rel, whichever of its two paths it names. old-ok says that the old layout is allowed:
+  ;; for a range that is the layout of the base commit, for a single tree its own layout.
+  (def- manifest-has-p ((manifest (list str)) (rel str) (old-ok bool)) -> bool
+    (and (or old-ok (equal (lay/new-home rel) rel))
+         (not (null (or (member rel manifest) (member (lay/old-home rel) manifest) (member (lay/new-home rel) manifest))))))
+
   ;; Explicit repo-relative manifest of the 14 negative-test and mutant-refutation Lean fixtures.
   (def- negative-fixture-manifest () -> (list str)
     (list "bench/verify/t15_record_neg_dupkey.lean"
@@ -242,8 +249,12 @@
     (not (null (member rel (support-lib-manifest)))))
 
   ;; True iff rel is one of the 14 explicit negative-test / mutant-refutation fixtures.
-  (def- negative-fixture-p ((rel str)) -> bool
-    (not (null (member rel (negative-fixture-manifest)))))
+  (def- negative-fixture-p ((rel str) (old-ok bool)) -> bool
+    (manifest-has-p (negative-fixture-manifest) rel old-ok))
+
+  ;; True iff rel is one of the static generated outputs.
+  (def- generated-static-p ((rel str) (old-ok bool)) -> bool
+    (manifest-has-p (generated-static-manifest) rel old-ok))
 
   ;; True iff top-level `--` line comment starts with a canonical mechanical generator banner (never `-- NOT Generated`).
   (def- exact-gen-banner-cmt-p ((cmt str)) -> bool
@@ -795,14 +806,15 @@
                      "bench/verify/check-lean-extraction.aln" t))
            (gw0b (put gw0 "bench/verify/extraction_manifest.txt" t))
            (gw1 (add-pair-cars-set sc-pairs (add-pair-cars-set r-pairs gw0b))))
-      (vec root-rp wset ext-set gw1 rv-ext-set mk-rec-lines)))
+      (vec root-rp wset ext-set gw1 rv-ext-set mk-rec-lines (map)
+           (lay/old-layout-p (let ((lp (sh/path-join root (pv/lock-path)))) (if (sh/file-p lp) (read-file lp) nil))))))
 
   ;; True iff rel is a genuine mechanically generated extraction output, prelude, or emitted certificate:
   ;; strictly in generated-static-manifest OR registered via run_verify.aln S-expr `(vec _ 'extracted|'alien-s-extracted|'prelude rel ...)` + top-level banner.
-  (def- generated-lean-p ((rel str) (gen-ban bool) (begins any) (rv-ext-set (map str bool))) -> bool
+  (def- generated-lean-p ((rel str) (gen-ban bool) (begins any) (rv-ext-set (map str bool)) (old-ok bool)) -> bool
     (cond
       ((pairp begins) nil)
-      ((not (null (member rel (generated-static-manifest)))) t)
+      ((generated-static-p rel old-ok) t)
       (gen-ban (has rv-ext-set rel))
       (t nil)))
 
@@ -819,7 +831,8 @@
 
   ;; Subsystem-scoped search directories for resolving an imported extracted module (zero global search).
   (def- scoped-search-dirs ((rel str)) -> (list str)
-    (let ((d (sh/dirname rel)))
+    ;; A listed importer searches from its old folder, so that moving it brings no other module of the new one into scope.
+    (let ((d (sh/dirname (lay/old-home rel))))
       (cond
         ((or (s/starts-with rel "bench/verify/os/")
              (s/starts-with rel "bench/verify/vault/")
@@ -831,13 +844,24 @@
          (list "bench/verify"))
         (t (list d)))))
 
-  ;; Resolve imported module name to a repo-relative path within dirs, or nil.
-  (def- resolve-mod-rel ((root str) (root-rp (? str)) (dirs (list str)) (mrel str)) -> (? str) (!fs-ro !exec)
+  ;; Paths an imported module may have within dirs. A listed proof may also be at its new path; no other module is
+  ;; looked up there.
+  (def- scoped-paths ((dirs (list str)) (mrel str)) -> (list str)
     (if (null dirs)
       nil
-      (let* ((cand-rel (if (equal (car dirs) ".") mrel (cat (car dirs) "/" mrel)))
-             (sp (safe-repo-path-rp root root-rp cand-rel)))
-        (if (eq (car sp) 'ok) cand-rel (resolve-mod-rel root root-rp (cdr dirs) mrel)))))
+      (let* ((c (if (equal (car dirs) ".") mrel (cat (car dirs) "/" mrel))) (n (lay/new-home c)) (more (scoped-paths (cdr dirs) mrel)))
+        (cons c (if (equal n c) more (cons n more))))))
+
+  ;; First of the paths that is a safe regular file, or nil.
+  (def- first-safe-path ((root str) (root-rp (? str)) (paths (list str))) -> (? str) (!fs-ro !exec)
+    (cond
+      ((null paths) nil)
+      ((eq (car (safe-repo-path-rp root root-rp (car paths))) 'ok) (car paths))
+      (t (first-safe-path root root-rp (cdr paths)))))
+
+  ;; Resolve imported module name to a repo-relative path within dirs, or nil.
+  (def- resolve-mod-rel ((root str) (root-rp (? str)) (dirs (list str)) (mrel str)) -> (? str) (!fs-ro !exec)
+    (first-safe-path root root-rp (scoped-paths dirs mrel)))
 
   ;; Validate explicit `-- @alien-extraction-check:` paths (must be wired `.aln` script referencing exact target-rel;
   ;; for `run_verify.aln`, strictly checks S-expr parsed `rv-ext-set` of `'extracted`/`'alien-s-extracted`/`'prelude` entries).
@@ -869,7 +893,7 @@
                (cons 'err (cat "-- @alien-extraction-check: " p " does not reference exact path '" target-rel "'")))))))))
 
   ;; Verify every imported `*Extracted*` module exists in subsystem scope and has exact-path live wiring.
-  (def- verify-extracted-imports ((root str) (root-rp (? str)) (rel str) (mods (list str)) (ec-vals (list str)) (wset (map str bool)) (ext-set (map str bool)) (rv-ext-set (map str bool))) (!fs-ro !exec)
+  (def- verify-extracted-imports ((root str) (root-rp (? str)) (rel str) (mods (list str)) (ec-vals (list str)) (wset (map str bool)) (ext-set (map str bool)) (rv-ext-set (map str bool)) (old-ok bool)) (!fs-ro !exec)
     (if (null mods)
       (cons 'ok nil)
       (let* ((m (car mods))
@@ -880,10 +904,10 @@
            (cons 'err (cat "extracted tier imports module outside subsystem or missing: " m)))
           ((pairp ec-vals)
            (let ((r (verify-explicit-extract-checks root root-rp ec-vals found wset rv-ext-set)))
-             (if (eq (car r) 'ok) (verify-extracted-imports root root-rp rel (cdr mods) ec-vals wset ext-set rv-ext-set) r)))
+             (if (eq (car r) 'ok) (verify-extracted-imports root root-rp rel (cdr mods) ec-vals wset ext-set rv-ext-set old-ok) r)))
           ((or (has-path-tok ext-set found)
-               (not (null (member found (generated-static-manifest)))))
-           (verify-extracted-imports root root-rp rel (cdr mods) ec-vals wset ext-set rv-ext-set))
+               (generated-static-p found old-ok))
+           (verify-extracted-imports root root-rp rel (cdr mods) ec-vals wset ext-set rv-ext-set old-ok))
           (t (cons 'err (cat "extracted module '" found "' has no exact-path live extraction check wiring")))))))
 
   ;; Fail-closed trusted tool root resolution from ALIEN_TRUSTED_TOOL_ROOT or ALIEN_SCRIPT_PATH (never silent fallback to candidate tree).
@@ -1047,7 +1071,7 @@
              ((and (null ext-imps) (not inline-ok))
               (cons 'err "extracted tier requires a top-section *Extracted*.lean import or balanced non-empty -- BEGIN/END EXTRACTED code block"))
              ((pairp ext-imps)
-              (let ((r (verify-extracted-imports root root-rp rel ext-imps ec-vals wset ext-set rv-ext-set)))
+              (let ((r (verify-extracted-imports root root-rp rel ext-imps ec-vals wset ext-set rv-ext-set (at ctx 7))))
                 (if (eq (car r) 'ok) (cons 'ok "extracted") r)))
              (t
               (let ((r
@@ -1096,9 +1120,9 @@
                (tag-r (validate-all-headers sc rel)))
           (cond
             ((eq (car tag-r) 'err) tag-r)
-            ((negative-fixture-p rel) (cons 'ok "exempt:negative-fixture"))
+            ((negative-fixture-p rel (at ctx 7)) (cons 'ok "exempt:negative-fixture"))
             ((support-lib-p rel) (cons 'ok "exempt:support-lib"))
-            ((generated-lean-p rel (at sc 7) (at sc 4) (at ctx 4)) (cons 'ok "exempt:generated"))
+            ((generated-lean-p rel (at sc 7) (at sc 4) (at ctx 4) (at ctx 7)) (cons 'ok "exempt:generated"))
             ((eq (car tag-r) 'none)
              (cons 'err (cat rel ": missing '-- @alien-proof: extracted | pinned-model | design-spec' header in lines 1..30")))
             (t
@@ -1159,7 +1183,7 @@
           (ext-imps (filter-extracted-imports (at sc 6) nil))
           (inline-ok (at sc 8)))
       (cond
-        ((and (pairp ext-imps) (eq (car (verify-extracted-imports root root-rp rel ext-imps nil wset ext-set rv-ext-set)) 'ok))
+        ((and (pairp ext-imps) (eq (car (verify-extracted-imports root root-rp rel ext-imps nil wset ext-set rv-ext-set (at ctx 7))) 'ok))
          "legacy-extracted")
         ((and inline-ok (has-path-tok ext-set rel)) "legacy-extracted")
         ((legacy-pinned-p root root-rp rel wset) "legacy-pinned-model")
@@ -1185,11 +1209,11 @@
         (cond
           ((eq (car tag-r) 'err)
            (audit-files-loop root (cdr files) ctx (bump-count cnts "invalid-tag") (cons (cdr tag-r) errs)))
-          ((negative-fixture-p rel)
+          ((negative-fixture-p rel (at ctx 7))
            (audit-files-loop root (cdr files) ctx (bump-count cnts "negative-fixture") errs))
           ((support-lib-p rel)
            (audit-files-loop root (cdr files) ctx (bump-count cnts "support-lib") errs))
-          ((generated-lean-p rel (at sc 7) (at sc 4) (at ctx 4))
+          ((generated-lean-p rel (at sc 7) (at sc 4) (at ctx 4) (at ctx 7))
            (audit-files-loop root (cdr files) ctx (bump-count cnts "generated") errs))
           ((eq (car tag-r) 'none)
            (let* ((lk (classify-legacy-kind root rel sc ctx))
@@ -1391,13 +1415,6 @@
                 (collect-pins-source-deps snap root-rp (cdr pins-rels) (put pcache pr-rel sub-deps)
                   (append sub-deps acc)))))))))
 
-  ;; Build all candidate scoped paths for an imported module (ensures deleted `*Extracted*.lean` still maps to proof!).
-  (def- candidate-mod-paths ((dirs (list str)) (mrel str) (acc (list str))) -> (list str)
-    (if (null dirs)
-      acc
-      (let ((c (if (equal (car dirs) ".") mrel (cat (car dirs) "/" mrel))))
-        (candidate-mod-paths (cdr dirs) mrel (cons c acc)))))
-
   ;; Resolve imported `*Extracted*` module paths for reverse dependency indexing (falls back to all scoped candidates if deleted!).
   (def- collect-ext-import-deps ((snap str) (root-rp (? str)) (rel str) (mods (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
     (if (null mods)
@@ -1406,7 +1423,7 @@
              (dirs (scoped-search-dirs rel))
              (found (resolve-mod-rel snap root-rp dirs mrel)))
         (collect-ext-import-deps snap root-rp rel (cdr mods)
-          (if (null found) (candidate-mod-paths dirs mrel acc) (cons found acc))))))
+          (if (null found) (append (scoped-paths dirs mrel) acc) (cons found acc))))))
 
   ;; Add proof-rel to reverse dependency map rev[ev-path] -> (list proof-rel) in O(1) per edge via seen-edges map.
   (def- add-rev-deps ((rev (map str (list str))) (seen (map str bool)) (ev-paths (list str)) (proof-rel str))
@@ -1508,13 +1525,13 @@
         (if (not (sh/file-p abs))
           (ratchet-check-renames git-root snap base-sha base-rv-ext (cdr renames) ctx checked fails)
           (let* ((cur-sc (scan-lean-file (norm-lf (read-file abs))))
-                 (cur-gen (generated-lean-p newp (at cur-sc 7) (at cur-sc 4) (at ctx 4)))
+                 (cur-gen (generated-lean-p newp (at cur-sc 7) (at cur-sc 4) (at ctx 4) (at ctx 7)))
                  (old-r (sh/exec-cmd (list "git" "-C" git-root "show" (cat base-sha ":" oldp)) "")))
             (if (not (fx= (at old-r 0) 0))
               (ratchet-check-renames git-root snap base-sha base-rv-ext (cdr renames) ctx checked fails)
               (let* ((old-sc (scan-lean-file (norm-lf (at old-r 1))))
-                     (old-gen (generated-lean-p oldp (at old-sc 7) (at old-sc 4) base-rv-ext)))
-                (if (and (not old-gen) (not (negative-fixture-p oldp)) cur-gen)
+                     (old-gen (generated-lean-p oldp (at old-sc 7) (at old-sc 4) base-rv-ext (at ctx 7))))
+                (if (and (not old-gen) (not (negative-fixture-p oldp (at ctx 7))) cur-gen)
                   (progn
                     (print-err (cat "  [FAIL] renamed " oldp " -> " newp ": cannot convert an existing non-generated proof into an exempt generated output"))
                     (ratchet-check-renames git-root snap base-sha base-rv-ext (cdr renames) ctx (put checked newp t) (fx+ fails 1)))
@@ -1522,28 +1539,28 @@
 
   ;; Fail closed if bench/verify/run_verify.aln newly registers a `.lean` file that ALREADY existed at base-sha
   ;; as a non-generated proof (even when the `.lean` file itself was untouched!).
-  (def- ratchet-check-rv-reclass ((git-root str) (base-sha str) (base-rv-ext (map str bool)) (head-keys (list str)) (checked (map str bool)) (fails i64)) (!io !exec)
+  (def- ratchet-check-rv-reclass ((git-root str) (base-sha str) (base-rv-ext (map str bool)) (old-ok bool) (head-keys (list str)) (checked (map str bool)) (fails i64)) (!io !exec)
     (if (null head-keys)
       (vec fails checked)
       (let ((p (car head-keys)))
-        (if (or (has base-rv-ext p) (has checked p) (negative-fixture-p p)
-                (not (null (member p (generated-static-manifest)))))
-          (ratchet-check-rv-reclass git-root base-sha base-rv-ext (cdr head-keys) checked fails)
+        (if (or (has base-rv-ext p) (has checked p) (negative-fixture-p p old-ok)
+                (generated-static-p p old-ok))
+          (ratchet-check-rv-reclass git-root base-sha base-rv-ext old-ok (cdr head-keys) checked fails)
           (let ((ex (sh/exec-cmd (list "git" "-C" git-root "cat-file" "-e" (cat base-sha ":" p)) "")))
             (if (not (fx= (at ex 0) 0))
-              (ratchet-check-rv-reclass git-root base-sha base-rv-ext (cdr head-keys) checked fails)
+              (ratchet-check-rv-reclass git-root base-sha base-rv-ext old-ok (cdr head-keys) checked fails)
               (let ((old-r (sh/exec-cmd (list "git" "-C" git-root "show" (cat base-sha ":" p)) "")))
                 (if (not (fx= (at old-r 0) 0))
                   (progn
                     (print-err (cat "  [FAIL] reclassified " p ": cannot read base blob at " base-sha))
-                    (ratchet-check-rv-reclass git-root base-sha base-rv-ext (cdr head-keys) (put checked p t) (fx+ fails 1)))
+                    (ratchet-check-rv-reclass git-root base-sha base-rv-ext old-ok (cdr head-keys) (put checked p t) (fx+ fails 1)))
                   (let* ((old-sc (scan-lean-file (norm-lf (at old-r 1))))
-                         (old-gen (generated-lean-p p (at old-sc 7) (at old-sc 4) base-rv-ext)))
+                         (old-gen (generated-lean-p p (at old-sc 7) (at old-sc 4) base-rv-ext old-ok)))
                     (if (not old-gen)
                       (progn
                         (print-err (cat "  [FAIL] reclassified " p ": run_verify.aln cannot reclassify existing non-generated base proof into exempt generated output"))
-                        (ratchet-check-rv-reclass git-root base-sha base-rv-ext (cdr head-keys) (put checked p t) (fx+ fails 1)))
-                      (ratchet-check-rv-reclass git-root base-sha base-rv-ext (cdr head-keys) checked fails)))))))))))
+                        (ratchet-check-rv-reclass git-root base-sha base-rv-ext old-ok (cdr head-keys) (put checked p t) (fx+ fails 1)))
+                      (ratchet-check-rv-reclass git-root base-sha base-rv-ext old-ok (cdr head-keys) checked fails)))))))))))
 
   ;; Check every modified `.lean` file that currently has a tag OR had one at base-sha, AND reject non-generated -> exempt:generated conversion using base's OWN wiring.
   (def- ratchet-check-modified ((git-root str) (snap str) (base-sha str) (base-rv-ext (map str bool)) (paths (list str)) (ctx (vec any)) (checked (map str bool)) (fails i64)) (!io !fs-ro !exec)
@@ -1557,7 +1574,7 @@
             (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1)))
           (let* ((cur-sc (scan-lean-file (norm-lf (read-file abs))))
                  (cur-tagged (pairp (at cur-sc 0)))
-                 (cur-gen (generated-lean-p p (at cur-sc 7) (at cur-sc 4) (at ctx 4)))
+                 (cur-gen (generated-lean-p p (at cur-sc 7) (at cur-sc 4) (at ctx 4) (at ctx 7)))
                  (old-r (sh/exec-cmd (list "git" "-C" git-root "show" (cat base-sha ":" p)) "")))
             (if (not (fx= (at old-r 0) 0))
               (progn
@@ -1565,13 +1582,13 @@
                 (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1)))
               (let* ((old-sc (scan-lean-file (norm-lf (at old-r 1))))
                      (old-tagged (pairp (at old-sc 0)))
-                     (old-gen (generated-lean-p p (at old-sc 7) (at old-sc 4) base-rv-ext)))
+                     (old-gen (generated-lean-p p (at old-sc 7) (at old-sc 4) base-rv-ext (at ctx 7))))
                 (cond
-                  ((and (not old-gen) (not (negative-fixture-p p)) cur-gen)
+                  ((and (not old-gen) (not (negative-fixture-p p (at ctx 7))) cur-gen)
                    (progn
                      (print-err (cat "  [FAIL] modified " p ": cannot convert an existing non-generated proof into an exempt generated output"))
                      (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1))))
-                  ((and (not (negative-fixture-p p))
+                  ((and (not (negative-fixture-p p (at ctx 7)))
                         (let ((old-raw (at old-r 1))
                               (new-raw (read-file abs)))
                           (or (not (or (pv/obligations-preserved-p old-raw new-raw cur-gen)
@@ -2025,9 +2042,9 @@
     (let* ((raw (read-file (sh/path-join snap p)))
            (sc (scan-lean-file (norm-lf raw))))
       (cond
-        ((equal role "support:generated") (generated-lean-p p (at sc 7) (at sc 4) (at ctx 4)))
+        ((equal role "support:generated") (generated-lean-p p (at sc 7) (at sc 4) (at ctx 4) (at ctx 7)))
         ((equal role "support:foundation") (support-lib-p p))
-        ((equal role "support:negative") (negative-fixture-p p))
+        ((equal role "support:negative") (negative-fixture-p p (at ctx 7)))
         ((or (equal role "support:driver") (equal role "support:benchmark") (equal role "support:certificate-input"))
          (has-path-tok (at ctx 1) p))
         (t nil))))
@@ -2129,20 +2146,20 @@
            (want (role-arg role))
            (m (find-import (filter-extracted-imports (pv/import-names norm) nil) want)))
       (cond
-        (m (let ((src (load-first tr at-base (scoped-search-dirs p) (mod-file m))))
+        (m (let ((src (load-first tr at-base (scoped-paths (scoped-search-dirs p) (mod-file m)))))
              (if (null src) -1 (pv/link-count norm src))))
         ((and (at sc 8) (any-label-p (s/split-lines norm) (at sc 4) want))
          (pv/link-count-inline norm (at sc 4) (at sc 5)))
         (t -1))))
 
-  ;; First readable module file among dirs, from the trusted base or the candidate snapshot.
-  (def- load-first ((tr (vec any)) (at-base bool) (dirs (list str)) (mrel str)) -> (? str) (!fs-ro !exec)
-    (if (null dirs)
+  ;; First readable file among the paths, from the trusted base or the candidate snapshot.
+  (def- load-first ((tr (vec any)) (at-base bool) (paths (list str))) -> (? str) (!fs-ro !exec)
+    (if (null paths)
       nil
-      (let* ((q (cat (car dirs) "/" mrel))
+      (let* ((q (car paths))
              (f (sh/path-join (at tr 1) q))
              (x (cond (at-base (blob-at (at tr 0) (at tr 2) q)) ((sh/file-p f) (read-file f)) (t nil))))
-        (if (null x) (load-first tr at-base (cdr dirs) mrel) x))))
+        (if (null x) (load-first tr at-base (cdr paths)) x))))
 
   ;; role-links evaluated in the candidate snapshot.
   (def- head-links ((tr (vec any)) (p str) (role str) (raw str)) -> i64 (!fs-ro !exec)
@@ -2167,7 +2184,7 @@
     (let* ((root (at tr 0)) (bsha (at tr 2)) (lean (s/ends-with h ".lean"))
            (old (blob-at root bsha h)) (mk (blob-at root bsha "Makefile")))
       (or (null old) (null mk)
-          (eq (mkw/mkw-harness-invocation-mode (mkw/mkw-extract-recipe-lines (at tr 1) mk) h lean) 'none)
+          (eq (mkw/mkw-harness-invocation-mode (mkw/mkw-extract-base-recipe-lines (at tr 1) mk) h lean) 'none)
           (not (if lean (pv/harness-uses-p old old-raw) (live-harness-p old p))))))
 
   ;; True iff any listed harness is new evidence.
@@ -2521,7 +2538,86 @@
            (br (if (null b) nil (pv/parse-lock-text b)))
            (hr (if (sh/file-p lp) (pv/parse-lock-text (read-file lp)) nil))
            (m (if (or (null br) (null hr)) (map) (shared-debt (map-keys br) br hr (map)))))
-      (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 5) m)))
+      (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 5) m (lay/old-layout-p b))))
+
+  ;; True iff the candidate has path p, as a file or as a lockfile row.
+  (def- in-head-p ((snap str) (head-reg (map str any)) (p str)) -> bool !fs-ro
+    (or (has head-reg p) (sh/file-p (sh/path-join snap p))))
+
+  ;; True iff base proof o is at n in the candidate with an identical row and identical bytes.
+  (def- exact-move-p ((root str) (snap str) (bsha str) (base-reg (map str any)) (head-reg (map str any)) (o str) (n str)) -> bool (!fs-ro !exec)
+    (let ((abs (sh/path-join snap n)) (old-raw (blob-at root bsha o)))
+      (and (not (null old-raw)) (has head-reg n) (sh/file-p abs)
+           (equal (get base-reg o) (get head-reg n)) (equal old-raw (read-file abs)))))
+
+  ;; True iff run_verify.aln registers p as generator output, or p is exempt as one.
+  (def- counts-generated-p ((p str) (sc (vec any)) (ext (map str bool))) -> bool
+    (or (has ext p) (generated-lean-p p (at sc 7) (at sc 4) ext t)))
+
+  ;; True iff a move turns proof o into generator output at n. Its bytes are equal, so only the registration can differ, and
+  ;; each side is judged with its own. As for a proof in place, a new registration is enough, with or without a banner.
+  (def- newly-generated-p ((snap str) (ctx (vec any)) (base-ext (map str bool)) (o str) (n str)) -> bool !fs-ro
+    (let ((sc (scan-lean-file (norm-lf (read-file (sh/path-join snap n))))))
+      (and (counts-generated-p n sc (at ctx 4)) (not (counts-generated-p o sc base-ext)))))
+
+  ;; Why the candidate may not do what it does with listed proof o, or nil. While the base has the old path, the proof
+  ;; stays there under the ordinary rules or moves unchanged, and only debt may retire. After that the old path is closed.
+  (def- listed-move-error ((root str) (snap str) (bsha str) (ctx (vec any)) (base-ext (map str bool)) (base-reg (map str any)) (head-reg (map str any)) (o str)) -> (? str) (!fs-ro !exec)
+    (let* ((n (lay/new-home o)) (ho (in-head-p snap head-reg o)) (hn (in-head-p snap head-reg n)))
+      (cond
+        ((not (has base-reg o)) (if ho (cat "moved proof cannot return to its old path: " o) nil))
+        ((and ho hn) (cat "proof exists at two paths: " o " and " n))
+        (ho nil)
+        ((and hn (not (exact-move-p root snap bsha base-reg head-reg o n))) (cat "proof changed while moving: " o " -> " n))
+        ((and hn (newly-generated-p snap ctx base-ext o n)) (cat "a move cannot turn a proof into generated output: " o " -> " n))
+        (hn nil)
+        ((s/starts-with (car (get base-reg o)) "debt:") nil)
+        (t (cat "listed proof is missing from both paths: " o " and " n)))))
+
+  ;; Judge every listed proof, whatever its role, before the ordinary rules for added and deleted rows.
+  (def- check-listed-moves ((root str) (snap str) (bsha str) (ctx (vec any)) (base-ext (map str bool)) (base-reg (map str any)) (head-reg (map str any)) (os (list str)) (fails i64)) -> i64 (!io !fs-ro !exec)
+    (if (null os)
+      fails
+      (let ((e (listed-move-error root snap bsha ctx base-ext base-reg head-reg (car os))))
+        (check-listed-moves root snap bsha ctx base-ext base-reg head-reg (cdr os) (if (null e) fails (fx+ fails (range-fail e)))))))
+
+  ;; First path of ps, taken in the old or in the new layout, that the candidate has, or nil.
+  (def- first-in-head ((snap str) (head-reg (map str any)) (ps (list str)) (new bool)) -> (? str) !fs-ro
+    (if (null ps)
+      nil
+      (let ((p (if new (lay/new-home (car ps)) (lay/old-home (car ps))))) (if (in-head-p snap head-reg p) p (first-in-head snap head-reg (cdr ps) new)))))
+
+  ;; The move is all or nothing: with any listed proof or contract file at a new path, none may be at an old one. Otherwise
+  ;; one moved file would decide the layout for all the others. gate-wired-p checks that the Makefile matches as well.
+  (def- check-whole-move ((snap str) (head-reg (map str any)) (fails i64)) -> i64 (!io !fs-ro)
+    (let* ((ps (cons "bench/verify/contracts/contracts_demo.aln" (lay/listed-old-paths)))
+           (n (first-in-head snap head-reg ps t)) (o (if (null n) nil (first-in-head snap head-reg ps nil))))
+      (if (or (null n) (null o)) fails (fx+ fails (range-fail (cat "the listed proofs and contracts_demo.aln must move together: " n " moved, " o " did not"))))))
+
+  ;; Base lockfile with every moved row under its new path. check-listed-moves has already required equal rows. Moved debt
+  ;; keeps its old path here, because debt-moves pairs it like any other debt.
+  (def- follow-moves ((ks (list str)) (base-reg (map str any)) (head-reg (map str any)) (m (map str any))) -> (map str any)
+    (if (null ks)
+      m
+      (let* ((k (car ks)) (n (lay/new-home k)))
+        (follow-moves (cdr ks) base-reg head-reg
+          (put m (if (and (not (has head-reg k)) (has head-reg n) (not (s/starts-with (car (get base-reg k)) "debt:"))) n k) (get base-reg k))))))
+
+  ;; True iff added file p is an untagged listed proof whose bytes equal the base file at its old path. Such a proof
+  ;; predates the header rule and stays under it; a tagged one is checked again at its new path.
+  (def- untagged-move-p ((root str) (snap str) (bsha str) (p str)) -> bool (!fs-ro !exec)
+    (let ((o (lay/old-home p)) (abs (sh/path-join snap p)))
+      (and (not (equal o p)) (sh/file-p abs) (not (sh/file-p (sh/path-join snap o)))
+           (let ((new-raw (read-file abs)) (old-raw (blob-at root bsha o)))
+             (and (not (null old-raw)) (equal old-raw new-raw)
+                  (null (at (scan-lean-file (norm-lf new-raw)) 0)))))))
+
+  ;; Added proofs without the ones that only moved.
+  (def- drop-untagged-moves ((root str) (snap str) (bsha str) (ps (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+    (if (null ps)
+      (reverse acc)
+      (drop-untagged-moves root snap bsha (cdr ps)
+        (if (untagged-move-p root snap bsha (car ps)) acc (cons (car ps) acc)))))
 
   ;; Enumerate both Git trees and reconcile trusted base lockfile against candidate snapshot.
   ;; Post-bootstrap: allows debt retirement, byte-identical debt moves and valid coupled Tier-A/Support/collateral updates while failing closed on debt growth/swaps/tampering.
@@ -2552,8 +2648,13 @@
                     (head-reg (pv/parse-lock-text (read-file (sh/path-join snap (pv/lock-path))))))
                 (if (or (null base-reg) (null head-reg))
                   (progn (print-err "[FAIL] invalid base or head proof_value.lock") 1)
-                  (check-tracked-inventory new head-reg
-                    (check-lock-transition root snap base base-reg head-reg ctx))))))))
+                  (let ((moves (check-whole-move snap head-reg
+                                 (check-listed-moves root snap base ctx (load-base-rv-ext-set root base) base-reg head-reg (lay/listed-old-paths) 0))))
+                    (if (fx> moves 0)
+                      moves
+                      (check-tracked-inventory new head-reg
+                        (check-lock-transition root snap base (follow-moves (map-keys base-reg) base-reg head-reg (map))
+                                               head-reg ctx))))))))))
         (head-has-lock
          (cond
            ((or (not (equal (filter-paths old 'lean (map) nil) (filter-paths new 'lean (map) nil)))
@@ -2615,7 +2716,8 @@
                                (snap-rp (at ctx 0))
                                (base-rv-ext (load-base-rv-ext-set root bsha))
                                (unt-l (split-nul (at r-unt 1)))
-                               (added (filter-paths (append (split-nul (at r-add 1)) unt-l) 'lean (map) nil))
+                               (added (drop-untagged-moves root snap bsha
+                                        (filter-paths (append (split-nul (at r-add 1)) unt-l) 'lean (map) nil) nil))
                                (modded (filter-paths (split-nul (at r-mod 1)) 'lean (map) nil))
                                (renames (parse-rename-pairs (split-nul (at r-ren 1)) nil))
                                (chg-all (filter-paths (append (split-nul (at r-all 1)) unt-l) 'all (map) nil))
@@ -2623,7 +2725,7 @@
                                (a-res (ratchet-check-added snap added ctx (map) (tree-check root bsha hsha snap ctx modded)))
                                (rn-res (ratchet-check-renames root snap bsha base-rv-ext renames ctx (at a-res 1) (at a-res 0)))
                                (m-res (ratchet-check-modified root snap bsha base-rv-ext modded ctx (at rn-res 1) (at rn-res 0)))
-                               (rc-res (ratchet-check-rv-reclass root bsha base-rv-ext (map-keys (at ctx 4)) (at m-res 1) (at m-res 0)))
+                               (rc-res (ratchet-check-rv-reclass root bsha base-rv-ext (at ctx 7) (map-keys (at ctx 4)) (at m-res 1) (at m-res 0)))
                                (rev-res (if (null chg-all)
                                           (vec (map) nil)
                                           (build-reverse-dep-index snap snap-rp (collect-all-lean-files snap snap-rp) (map) (map) (map) nil)))
@@ -4155,6 +4257,62 @@
     (fx+ (fx+ (harness-controls-all root) (gate-wiring-controls root))
          (fx+ (ci-step-controls root) (fx+ (pre-push-base-controls root) (fx+ (gate-claim-controls root) (fx+ (coupling-controls tmp) (witness-controls root)))))))
 
+  ;; Where a listed proof is looked up and which manifests accept it. lean_provenance_test.aln judges whole moves.
+  (def- move-path-controls () -> i64 !io
+    (let* ((n "bench/verify/os/ui/OsUiAccessExtracted.lean") (o (lay/old-home n)) (dirs (list "bench/verify/whole_v4" "bench/verify/os"))
+           (hit (lambda ((p str) (m str)) -> bool (not (null (member p (scoped-paths dirs m))))))
+           (neg "bench/verify/neg/t18a_neg_closed_skip.lean")
+           (f0 (assert-bool "positive: listed module is looked up at both paths"
+                 (and (hit o "OsUiAccessExtracted.lean") (hit n "OsUiAccessExtracted.lean")) t))
+           (f1 (assert-bool "negative: unlisted module is not looked up in a new folder"
+                 (or (hit "bench/verify/os/net/OsBootM5SmExtracted.lean" "OsBootM5SmExtracted.lean")
+                     (hit "bench/verify/os/ui/OsBootM5SmExtracted.lean" "OsBootM5SmExtracted.lean")) nil))
+           (f2 (assert-bool "positive: a moved fixture is still a negative fixture" (and (negative-fixture-p neg t) (negative-fixture-p neg nil)) t))
+           (f3 (assert-bool "negative: a listed fixture in another folder is not exempt"
+                 (negative-fixture-p "bench/verify/os/net/t18a_neg_closed_skip.lean" t) nil))
+           (f4 (assert-bool "negative: an old path is exempt only in the old layout"
+                 (or (negative-fixture-p (lay/old-home neg) nil) (not (negative-fixture-p (lay/old-home neg) t))) nil))
+           (row (lambda ((p str)) -> str (cat "a.lean x\n" p " support:negative @surface 0\n")))
+           (f6 (assert-bool "positive: one row at a new path makes the layout new"
+                 (and (lay/old-layout-p nil) (lay/old-layout-p (row (lay/old-home neg))) (not (lay/old-layout-p (row neg)))) t))
+           (f7 (assert-bool "negative: a moved importer does not search its new folder" (member "bench/verify/os/net" (scoped-search-dirs "bench/verify/os/net/OsNetFreestandingBridge.lean")) nil))
+           (f5 (assert-bool "positive: every listed proof has two paths and is listed once"
+                 (let ((os (lay/listed-old-paths))) (and (fx= (length os) 59) (two-paths-p os (map)))) t)))
+      (fx+ (fx+ (fx+ f0 (fx+ f1 f2)) (fx+ f3 (fx+ f4 f5))) (fx+ f6 f7))))
+
+  ;; True iff every path is unique and has a new path that leads back to it.
+  (def- two-paths-p ((os (list str)) (seen (map str bool))) -> bool
+    (or (null os)
+        (and (not (has seen (car os))) (not (equal (lay/new-home (car os)) (car os))) (equal (lay/old-home (lay/new-home (car os))) (car os))
+             (two-paths-p (cdr os) (put seen (car os) t)))))
+
+  ;; Run git in a scratch repository without the caller's identity, signing or hooks.
+  (def- scratch-git ((repo str) (args (list str))) !exec
+    (sh/exec-cmd (append (list "git" "-C" repo "-c" "user.name=t" "-c" "user.email=t@example.com" "-c" "commit.gpgsign=false"
+                               "-c" "core.hooksPath=/dev/null") args) ""))
+
+  ;; Commit base-txt at path o, replace it with new-txt at path n, and report whether n keeps its header exemption.
+  (def- move-exempt-p ((repo str) (o str) (n str) (base-txt str) (new-txt str)) -> bool (!io !fs !exec)
+    (let* ((_n0 (sh/rm-rf (sh/path-join repo n)))
+           (_o (write-file (sh/path-join repo o) base-txt))
+           (_a (scratch-git repo (list "add" "-A")))
+           (_c (scratch-git repo (list "commit" "-q" "--allow-empty" "-m" "base")))
+           (_m (sh/rm-rf (sh/path-join repo o)))
+           (_n (write-file (sh/path-join repo n) new-txt)))
+      (untagged-move-p repo repo "HEAD" n)))
+
+  ;; Only an untagged proof with unchanged bytes keeps its exemption from the header rule when it moves.
+  (def- move-header-controls ((tmp str)) -> i64 (!io !fs !exec)
+    (let* ((repo (sh/path-join tmp "move_repo"))
+           (n "bench/verify/os/net/OsNetTcpSafety.lean") (o (lay/old-home n))
+           (_i (sh/exec-cmd (list "git" "init" "-q" repo) ""))
+           (_d (sh/mkdir-p (sh/path-join repo "bench/verify/os/net")))
+           (plain "theorem t : 1 = 1 := rfl\n") (tagged (cat "-- @alien-proof: extracted\n" plain))
+           (f0 (assert-bool "positive: untagged proof moved unchanged" (move-exempt-p repo o n plain plain) t))
+           (f1 (assert-bool "negative: untagged proof edited while moving" (move-exempt-p repo o n plain (cat plain "-- x\n")) nil))
+           (f2 (assert-bool "negative: tagged proof is checked again after moving" (move-exempt-p repo o n tagged tagged) nil)))
+      (fx+ f0 (fx+ f1 f2))))
+
   ;; Run positive and negative provenance-check unit tests in an isolated temp directory.
   (def run-provenance-selftest ((root str)) -> i64 (!io !fs !exec)
     (let ((tmp (sh/mktemp-dir "rv_provenance_st")))
@@ -4298,8 +4456,8 @@
                (f23 (fx+ f22 (run-provenance-selftest-r7 tmp d)))
                (f24 (fx+ f23 (run-provenance-selftest-r9 tmp d)))
                (f25 (fx+ f24 (run-provenance-selftest-r10 root tmp d)))
-               (fails (fx+ f25 (wave-a-controls root tmp)))
+               (fails (fx+ (fx+ f25 (wave-a-controls root tmp)) (fx+ (move-path-controls) (move-header-controls tmp))))
                (_rm (sh/rm-rf tmp)))
           (if (fx= fails 0)
-            (progn (print "[PASS] provenance-selftest: 694/694 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 705/705 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))

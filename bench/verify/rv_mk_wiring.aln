@@ -8,7 +8,9 @@
   (import str :as s)
   (import sh :as sh)
   (import crypto :as crypto)
+  (import rv_layout :as lay)
   (export mkw-extract-recipe-lines
+          mkw-extract-base-recipe-lines
           mkw-extract-recipe-text
           mkw-extract-preamble
           mkw-first-exec-cmd
@@ -366,6 +368,9 @@
     (let ((folded (fold-cont-rhs-loop (s/split-lines raw-rhs) t nil)))
       (strip-mk-lc folded 0 (len folded) nil nil)))
 
+  ;; Digest of the contract freshness recipe with contracts_demo at its new path.
+  (def- moved-contracts-digest () -> str "31a36af63a76a860ef0b7e9db3ae7846aab063789b54d84e00b78a372aec2b91")
+
   ;; True iff a Makefile variable definition RHS is safe (EXACT raw SHA-256 preserving \n, \, and trailing whitespace for shell/PATH macros).
   (def- var-def-safe-p ((nm str) (kind sym) (raw-rhs str)) -> bool
     (let* ((is-hash (or (eq kind 'tool-path) (eq kind 'sh-script-cache) (eq kind 'cache-sh)
@@ -394,7 +399,9 @@
          (or (equal h "b5c5eb26736ca36a2f9c57e06391ae0fd396a180f054282b75d649fe56f26f33")
              (equal h "2585727abe1d5ee53c64197614a5f5c8fadb8b941aadaf10a5ec074dc61f3f28")))
         ((eq kind 'sh-tv-lean) (equal h "0fcb403aa5a9c3cc87a8ca2ef4719b56442b4b189bfc9d0458c7c8ba0d1162be"))
-        ((eq kind 'sh-contracts) (equal h "6ef23da21fc30b5b544204db705ea06d12349285d8aef3bb52cab5f40899d908"))
+        ;; contracts_demo at its old or its new path; recipe-lines rejects the one that the tree does not use.
+        ((eq kind 'sh-contracts)
+         (or (equal h "6ef23da21fc30b5b544204db705ea06d12349285d8aef3bb52cab5f40899d908") (equal h (moved-contracts-digest))))
         ((eq kind 'db-jobs-guard) (equal h "08cd4d584a7c1f8986c3e366ba1393110101bc20c8a47566927608c504b626da"))
         ((eq kind 'db-job-values) (equal h "3b495827ef06b360cc69c6b4254cb1013b1cfd102f535628c81e4d3978269682"))
         ((eq kind 'ml-target-path)
@@ -800,6 +807,9 @@
       ((fx> (if (has tcounts (car targets)) (get tcounts (car targets)) 0) 1) t)
       (t (any-dup-target-p (cdr targets) tcounts))))
 
+  ;; Key in `seen` that records the new-path contract recipe. It is not a Make variable name.
+  (def- moved-contracts-key () -> str "CONTRACTS_FRESH_SH moved")
+
   ;; Record one variable definition into (vec seen bad ml-st pall), where ml-st = (vec ml-defs used-ml).
   ;; Defers pall only for unused conditional `ML_*_LEAVES_O` defs with strictly inert RHS (empty or `$(ML_RT_BUILD)/*.o`).
   (def- record-mk-def ((nm str) (raw-rhs str) (is-eager bool) (is-qeq-peq bool) (cond-depth i64) (seen (map str i64)) (bad (map str bool)) (ml-st (vec any)) (pall bool))
@@ -834,7 +844,10 @@
                                   (not (has used-ml nm))
                                   (inert-leaf-obj-rhs-p unfolded clean is-eager ml-defs)))
                  (pa1 (or pall (and (eq k 'ml-target-path) (not ok) (not defer-leaf)))))
-            (vec (put seen nm cnt) (if ok bad (put bad nm t)) (vec ml1 used-ml) pa1))))))
+            (vec (if (and (eq k 'sh-contracts) (equal (crypto/sha256-hex raw-rhs) (moved-contracts-digest)))
+                   (put (put seen nm cnt) (moved-contracts-key) 1)
+                   (put seen nm cnt))
+                 (if ok bad (put bad nm t)) (vec ml1 used-ml) pa1))))))
 
   ;; Sanitize a Make prerequisite slice in O(N): truncate at first top-level `|` (order-only),
   ;; and replace every whole `$(...)`/`${...}` span (via skip-mk-ref) with `$` so no interior tokens leak.
@@ -1637,10 +1650,21 @@
 
   ;; Public API: parse raw Makefile content and return validated unconditional allowlisted command segments reachable from .PHONY `verify`.
   (def mkw-extract-recipe-lines ((root str) (mtxt str)) -> (list str) !fs-ro
+    (recipe-lines root mtxt (lay/contracts-layout root)))
+
+  ;; Public API: the same for the Makefile of the base commit, whose files are not in tree root. Its contract recipe is taken
+  ;; as it is: dropping lines here would make a harness that the base already runs look like new evidence.
+  (def mkw-extract-base-recipe-lines ((root str) (mtxt str)) -> (list str) !fs-ro
+    (recipe-lines root mtxt 'any))
+
+  ;; Recipe lines of mtxt, or nil when its contract recipe names other paths than contracts, the layout that its tree has.
+  (def- recipe-lines ((root str) (mtxt str) (contracts sym)) -> (list str) !fs-ro
     (let* ((raw-lines (s/split-lines (s/replace-all mtxt "\r\n" "\n")))
            (res (scan-makefile raw-lines nil nil nil 0 nil nil -1 nil (map) (map) (vec (map) (map)) nil nil nil (map) nil (vec 0 (map) (map) (map)) (map)))
            (seen (at res 0))
            (bad (at res 1))
+           (stray (and (has seen "CONTRACTS_FRESH_SH") (not (eq contracts 'any))
+                       (not (eq contracts (if (has seen (moved-contracts-key)) 'new 'old)))))
            (pvars (at res 2))
            (pall (at res 3))
            (used-dbg (at res 4))
@@ -1657,7 +1681,7 @@
                          (or (not (has seen "DB_MOBILE_JOBS_GUARD")) (has bad "DB_MOBILE_JOBS_GUARD")
                              (not (has seen "DB_MOBILE_JOB_VALUES")) (has bad "DB_MOBILE_JOB_VALUES")
                              (not (has seen "DB_MOBILE_TEST_JOBS")) (has bad "DB_MOBILE_TEST_JOBS")))))
-      (if (or pall dbg-bad (not has-verify) (not (pre-push-base-ok-p raw-lines 0)))
+      (if (or pall dbg-bad stray (not has-verify) (not (pre-push-base-ok-p raw-lines 0)))
         nil
         (let* ((svars (build-safe-vars seen bad pvars nil))
                (reach (compute-verify-reachable rule-prereqs tgt-rids phony))
