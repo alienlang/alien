@@ -195,12 +195,8 @@
 
   ;; Scans horizontal spaces and tabs (32, 9) without crossing newlines, returning end index (jcol = col + (j - idx)).
   (def- scan-horiz-ws ((s str) (idx i64) (n i64)) -> i64
-    (if (fx>= idx n)
-      idx
-      (let ((cc (byte s idx)))
-        (if (or (fx= cc 32) (fx= cc 9))
-          (scan-horiz-ws s (fx+ idx 1) n)
-          idx))))
+    (if (fx>= idx n) idx
+      (let ((cc (byte s idx))) (if (or (fx= cc 32) (fx= cc 9)) (scan-horiz-ws s (fx+ idx 1) n) idx))))
 
   ;; Collects same-line trailing // or end-of-line single-line /* */ comments without consuming LF (zero-alloc values).
   (def- scan-trail-loop ((s str) (idx i64) (n i64) (line i64) (col i64) (acc list))
@@ -243,13 +239,6 @@
     (cond
       ((fx>= idx n) idx)
       ((is-ident-cont (byte s idx)) (scan-ident s (fx+ idx 1) n))
-      (t idx)))
-
-  ;; Scans contiguous alphanumeric and underscore bytes (for 0x/0b fail-closed validation).
-  (def- scan-alnum-us ((s str) (idx i64) (n i64)) -> i64
-    (cond
-      ((fx>= idx n) idx)
-      ((is-ident-cont (byte s idx)) (scan-alnum-us s (fx+ idx 1) n))
       (t idx)))
 
   ;; Decodes one escape sequence starting at the byte right after '\', returning (values err-msg byte next-idx).
@@ -382,7 +371,7 @@
                (fx< nxt n)
                (let ((c1 (byte s nxt)))
                  (or (fx= c1 120) (fx= c1 88) (fx= c1 98) (fx= c1 66))))
-        (let* ((end (scan-alnum-us s (fx+ idx 2) n))
+        (let* ((end (scan-ident s (fx+ idx 2) n))
                (pr (parse-hex-bin-int (sub s idx end))))
           (if (eq (at pr 0) 'ok)
             (values nil 'int (at pr 1) end)
@@ -659,27 +648,28 @@
 
   ;; Fills a statically typed (!vec Tok) backwards from reversed token list rxs (`dst` first -> `__pwf`, zero COW check).
   ;; Pre-filters by integer span `end - start in 3..5`; once `has-loop` fires, switches to zero-check `fill-tok-vec-only!`.
-  (def- fill-tok-vec-info! ((dst (!vec Tok)) (rxs list) (i i64) (has-loop bool)) -> (values (vec Tok) bool)
+  (def- fill-tok-vec-info! ((dst (!vec Tok)) (rxs list) (i i64)) -> (values (vec Tok) bool)
     (if (null rxs)
-      (let ((done dst)) (values done has-loop))
+      (let ((done dst)) (values done nil))
       (let* ((t0 (car rxs))
              (tl (fx- (tok-end t0) (tok-start t0)))
              (hl (and (fx>= tl 3) (fx<= tl 5)
                       (eq (tok-kind t0) 'ident)
-                      (let* ((txt (tok-text t0)) (b0 (byte txt 0)))
-                        (or (and (fx= b0 108) (fx= tl 4) (equal txt "loop"))
-                            (and (fx= b0 102) (fx= tl 3) (equal txt "for"))
-                            (and (fx= b0 119) (fx= tl 5) (equal txt "while")))))))
+                      (let ((txt (tok-text t0)))
+                        (cond
+                          ((fx= tl 4) (fx= (bytes-u32-at txt 0) 1886351212))
+                          ((fx= tl 3) (and (fx= (bytes-u16-at txt 0) 28518) (fx= (byte txt 2) 114)))
+                          (t (and (fx= (bytes-u32-at txt 0) 1818847351) (fx= (byte txt 4) 101))))))))
         (if hl
           (values (fill-tok-vec-only! (put dst i t0) (cdr rxs) (fx- i 1)) t)
-          (fill-tok-vec-info! (put dst i t0) (cdr rxs) (fx- i 1) nil)))))
+          (fill-tok-vec-info! (put dst i t0) (cdr rxs) (fx- i 1))))))
 
   ;; Converts non-empty reversed token list (eof-tok . prev) directly into (values (vec Tok) has-loop).
   (def- rev-list->tok-vec-info ((rtoks list)) -> (values (vec Tok) bool)
     (let* ((n (length rtoks))
            (eof-tok (car rtoks))
            ((dst (!vec Tok)) (vec-make n eof-tok)))
-      (fill-tok-vec-info! dst (cdr rtoks) (fx- n 2) nil)))
+      (fill-tok-vec-info! dst (cdr rtoks) (fx- n 2))))
 
   ;; Tokenizes a complete .alh source string into #(ok #(shebang tokens-list eof-comments)) or #(err msg).
   (def tokenize ((src str)) -> (tuple sym any)

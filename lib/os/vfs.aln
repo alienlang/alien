@@ -381,7 +381,7 @@
                              (b0 (fxand w 255)) (b1 (fxand (fxshr w 8) 255)) (b2 (fxand (fxshr w 16) 255)))
                         (cond
                           ((fx= b1 47) (values b0 (fxand (fxshl b0 2) 31)))
-                          ((fx= b2 47) (values (fxor b0 (fxshl b1 8)) (fxand (fxxor (fxshl b0 2) b1) 31)))
+                          ((fx= b2 47) (values (fxand w 65535) (fxand (fxxor (fxshl b0 2) b1) 31)))
                           ((fx= (fxshr w 24) 47)
                            (values (fxand w 16777215) (fxand (fxxor (fxshl b0 2) (fxxor b1 b2)) 31)))
                           (t (let ((pk (scan-pk7 p 4 n 24 (fxor (fxor (fxshl b0 48) (fxshl b1 40)) (fxshl b2 32)))))
@@ -396,12 +396,14 @@
                       (dir-acc-miss acc p lk slot))))))))
         (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 nil) files)))
 
-  ;; Deduplicate one non-root directory level's children without `(cat dir "/")` alloc; skips redundant `get` on leaf files.
+  ;; Deduplicate one non-root directory level's children without `(cat dir "/")` alloc: `(stringp p)` refinement
+  ;; enables inline loads; checking `/` at `dlen` and last char `dir[dlen-1]` rejects siblings before `string-eq-at`.
   (def- child-names ((files (map str any)) (dir str)) -> (list str)
-    (let ((dlen (string-length dir)) (plen (fx+ (string-length dir) 1)) (b1 (byte dir 1)))
+    (let ((dlen (string-length dir)) (plen (fx+ (string-length dir) 1)) (blast (byte dir (fx- (string-length dir) 1))))
       (map-keys
-        (map-fold (lambda ((acc (map str bool)) (p str) (_v any)) -> (map str bool)
-                    (if (and (fx> (string-length p) plen) (fx= (byte p 1) b1) (fx= (byte p dlen) 47) (string-eq-at p 0 dir))
+        (map-fold (lambda ((acc (map str bool)) (p any) (_v any)) -> (map str bool)
+                    (if (and (stringp p) (fx> (string-length p) plen) (fx= (byte p dlen) 47)
+                             (fx= (byte p (fx- dlen 1)) blast) (or (fx= dlen 2) (string-eq-at p 0 dir)))
                       (let ((sl (bytes-find-byte p plen 47)))
                         (if (fx< sl 0)
                           (put acc (sub p plen (string-length p)) t)

@@ -523,21 +523,32 @@
            (strbuf-push-str! sb safe-str)))
         (t sb))))
 
-  ;; Emits a proven flat comment-free list of EmitNodes directly into !strbuf (`sb` first -> `__pwf`; inlines hot `'atom` items).
+  ;; Emits a proven flat comment-free list of EmitNodes directly into !strbuf (`sb` first -> `__pwf`; inlines 0..4B atoms + space fusion).
   (def- emit-flat-list-sb ((sb !strbuf) (items (list any)) (first bool)) -> !strbuf
     (if (null items)
       sb
-      (let* ((nd (car items))
-             ((s1 !strbuf) (if first sb (strbuf-push-byte! sb 32))))
+      (let ((nd (car items)))
         (if (eq (vec-ref nd 0) 'atom)
           (let* (((p str) (vec-ref nd 1))
                  (pn (string-length p))
-                 ((s2 !strbuf) (cond
-                                 ((fx= pn 1) (strbuf-push-byte! s1 (byte p 0)))
-                                 ((fx= pn 0) s1)
-                                 (t (strbuf-push-str! s1 p)))))
+                 ((s2 !strbuf)
+                   (cond
+                     (first
+                      (cond
+                        ((fx= pn 1) (strbuf-push-byte! sb (byte p 0)))
+                        ((fx= pn 2) (strbuf-push-u16! sb (bytes-u16-at p 0)))
+                        ((fx= pn 3) (strbuf-push-byte! (strbuf-push-u16! sb (bytes-u16-at p 0)) (byte p 2)))
+                        ((fx= pn 4) (strbuf-push-u32! sb (bytes-u32-at p 0)))
+                        ((fx= pn 0) sb)
+                        (t (strbuf-push-str! sb p))))
+                     ((fx= pn 1) (strbuf-push-u16! sb (fxor 32 (fxshl (byte p 0) 8))))
+                     ((fx= pn 3) (strbuf-push-u32! sb (fxor 32 (fxor (fxshl (bytes-u16-at p 0) 8) (fxshl (byte p 2) 24)))))
+                     ((fx= pn 2) (strbuf-push-u16! (strbuf-push-byte! sb 32) (bytes-u16-at p 0)))
+                     ((fx= pn 4) (strbuf-push-u32! (strbuf-push-byte! sb 32) (bytes-u32-at p 0)))
+                     ((fx= pn 0) (strbuf-push-byte! sb 32))
+                     (t (strbuf-push-str! (strbuf-push-byte! sb 32) p)))))
             (emit-flat-list-sb s2 (cdr items) nil))
-          (emit-flat-list-sb (emit-flat-node-sb s1 nd) (cdr items) nil)))))
+          (emit-flat-list-sb (emit-flat-node-sb (if first sb (strbuf-push-byte! sb 32)) nd) (cdr items) nil)))))
 
   ;; Appends one ALMAP1 MapRow for `nd` on single line `(sl, sc..ec)` into `(ip, rows)` if valid.
   (def- push-flat-row ((nd any) (mk str) (sl i64) (sc i64) (ec i64) (sidx any) (ip i64) (rows list)) -> (values i64 list)
