@@ -38,11 +38,11 @@
       -> (Changeset a)
     (make-changeset model-tag op-kind expected-ver data errors (null errors)))
 
-  ;; Append one error (keeping insertion order) and mark the changeset invalid (zero append alloc on first error).
+  ;; Return cs with error e appended (valid = nil); avoids rt_b_append for the common 0- and 1-error cases.
   (def (changeset-with-error a) ((cs (Changeset a)) (e FieldErr)) -> (Changeset a)
     (let ((es (changeset-errors cs)))
       (make-changeset (changeset-model-tag cs) (changeset-op-kind cs) (changeset-expected-ver cs) (changeset-data cs)
-        (if (null es) (list e) (append es (list e))) nil)))
+        (cond ((null es) (list e)) ((null (cdr es)) (cons (car es) (list e))) (t (append es (list e)))) nil)))
 
   ;; == 2. Strong parameters ==
   ;; Parameter rejection: code ('ambiguous-key, 'spelling-conflict, 'bad-int, 'bad-bool, ...), field and message.
