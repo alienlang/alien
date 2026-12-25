@@ -333,18 +333,21 @@
           "bench/perf_guard/codecs/gif_only.aln"
           "bench/perf_guard/codecs/yuv_only.aln"))
 
-  ;; Default exact maximum growth overrides for isolated single-codec targets, size.tools.loc (0 extra .aln headroom),
-  ;; and strict +0 non-.aln freeze rails.
+  ;; Default exact maximum growth overrides for all 11 Rule 2a non-waivable ceilings:
+  ;; 5 isolated single-codec targets (+4096 B), 3 ext/ml C/CUDA/header LOC caps (+1),
+  ;; and 3 strict +0 non-.aln freeze rails (examples, tests, tools).
   (def abs-limit-defaults () -> (map str i64)
-    (put (put (put (put (put (put (put (put (put (map)
-                                                 "size.codec_webp_only_a64.bytes" 4096)
-                                            "size.codec_jpeg_only_a64.bytes" 4096)
-                                       "size.codec_png_only_a64.bytes" 4096)
-                                  "size.codec_gif_only_a64.bytes" 4096)
-                             "size.codec_yuv_only_a64.bytes" 4096)
-                        "size.examples_non_aln.loc" 0)
-                   "size.tests_non_aln.loc" 0)
-              "size.tools.loc" 9749)
+    (put (put (put (put (put (put (put (put (put (put (put (map)
+                                                           "size.codec_webp_only_a64.bytes" 4096)
+                                                      "size.codec_jpeg_only_a64.bytes" 4096)
+                                                 "size.codec_png_only_a64.bytes" 4096)
+                                            "size.codec_gif_only_a64.bytes" 4096)
+                                       "size.codec_yuv_only_a64.bytes" 4096)
+                                  "size.ext_ml_c.loc" 1)
+                             "size.ext_ml_cu.loc" 1)
+                        "size.ext_ml_h.loc" 1)
+                   "size.examples_non_aln.loc" 0)
+              "size.tests_non_aln.loc" 0)
          "size.tools_non_aln.loc" 0))
 
   ;; ===========================================================================

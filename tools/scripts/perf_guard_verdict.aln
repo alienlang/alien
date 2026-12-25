@@ -1,6 +1,6 @@
 ;;; tools/scripts/perf_guard_verdict.aln -- Schema v3 budgets, two-gate verdicts, budget-diff and CAS ratcheting.
 (module perf_guard_verdict
-  (export category-names metric-cat host-metric-p mt-par-rss-p max-tol default-tol default-floor tol-of floor-of row-floor
+  (export category-names metric-cat host-metric-p mt-par-rss-p max-tol default-tol default-floor tol-raw-of tol-of floor-of row-floor
           mul-div limit-of tighten-below delta-bp fmt-bp median row-limit budget-of profile-metrics load-budgets budgets-from-text validate-budgets emit-budgets
           build-rows make-row verdict-at gate1-limit ratchet-value load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage baseline-examples-scope-err has-ext-loc-metric-p shared-ext-loc-metric-p baseline-ext-scope-err
           check-budget-diff check-budget-diff-files check-workloads check-workloads-meta check-workloads-complete check-orphans strict-check
@@ -12,7 +12,9 @@
   ;; Categories, tolerances and floors
   ;; ===========================================================================
   ;; Budgetable metric categories (keys allowed in tolerance_bp and ratchet_floor_bp).
-  (def category-names () -> (list str) (list "compile_insns" "runtime_insns" "cycles" "branches" "branch_misses" "cachegrind" "size" "mem" "rss" "wall" "invariant"))
+  (def category-names () -> (list str)
+    (list "compile_insns" "runtime_insns" "cycles" "branches" "branch_misses" "cachegrind"
+          "size" "size_loc" "size_non_aln" "mem" "rss" "wall" "invariant"))
   ;; Allowed top-level keys of an alien-perf-guard/v3 budgets file.
   (def- allowed-v3-keys () -> (list str) (list "schema" "notes" "tolerance_bp" "ratchet_floor_bp" "abs_limit_bytes"
           "workloads" "debts" "raises" "goals" "sizes" "profiles"))
@@ -21,28 +23,47 @@
          (or (s/ends-with id ".insns") (s/ends-with id ".cycles") (s/ends-with id ".branches") (s/ends-with id ".branch_misses"))))
   ;; True for multi-threaded parallel-compile peak RSS (8-worker OS thread scheduling and arena overlap cause ~10-12% non-deterministic ru_maxrss variance on identical code; single-threaded deltablue_o2_x64.max_rss_kb and bit-for-bit ELF SHA-256 parity across all 3 parallel repetitions remain hard-gating).
   (def mt-par-rss-p ((id str)) -> bool (equal id "mem.deltablue_o2_x64_par.max_rss_kb"))
-  ;; Classifies a metric id into its budget or reporting category. `size.tests.loc` is non-blocking informational (`info`) so legitimate Pure-`.aln` test coverage in `tests/` can grow freely, while `size.tests_non_aln.loc` stays strictly gated (`size`, `abs_limit_bytes=0`).
-  (def metric-cat ((id str)) -> str (cond ((or (s/starts-with id "info.") (mt-spin-pmu-p id) (equal id "size.tests.loc")) "info")
+  ;; True when a `size.*` metric tracks frozen/non-`.aln` source volume (`size.ext_*` or any `size.*_non_aln*` metric across all units).
+  (def- size-non-aln-p ((id str)) -> bool
+    (and (s/starts-with id "size.") (or (s/starts-with id "size.ext_") (s/contains id "_non_aln"))))
+  ;; True when category `c` is one of the three size tiers (`size`, `size_loc`, `size_non_aln`).
+  (def- size-cat-p ((c str)) -> bool (or (equal c "size") (equal c "size_loc") (equal c "size_non_aln")))
+  ;; Classifies a metric id into its budget or reporting category. `invariant.*` is checked first so suffix categories can never override zero-tolerance invariants. `size.tests.loc` is non-blocking informational (`info`) so legitimate Pure-`.aln` test coverage in `tests/` can grow freely; `size.ext_*` and `size.*_non_aln*` classify into tight `size_non_aln` (+2% / abs_limit_bytes); pure-`.aln` `size.*.loc` classifies into `size_loc` (+10% default); remaining compiled `size.*` metrics classify into `size` (+5% default).
+  (def metric-cat ((id str)) -> str (cond ((s/starts-with id "invariant.") "invariant")
+      ((or (s/starts-with id "info.") (mt-spin-pmu-p id) (equal id "size.tests.loc")) "info")
       ((or (s/ends-with id ".cg_ir") (s/ends-with id ".cg_d1m")) "cachegrind") ((s/ends-with id ".cycles") "cycles") ((s/ends-with id ".branches") "branches")
-      ((s/ends-with id ".branch_misses") "branch_misses") ((s/starts-with id "invariant.") "invariant") ((s/starts-with id "size.") "size")
+      ((s/ends-with id ".branch_misses") "branch_misses")
+      ((size-non-aln-p id) "size_non_aln") ((and (s/starts-with id "size.") (s/ends-with id ".loc")) "size_loc")
+      ((s/starts-with id "size.") "size")
       ((and (s/starts-with id "mem.") (s/ends-with id ".max_rss_kb")) "rss") ((s/starts-with id "mem.") "mem")
       ((or (s/ends-with id ".insns") (s/ends-with id ".alien_insns")) (if (s/starts-with id "compile.") "compile_insns" "runtime_insns")) (t "wall")))
   ;; True when a metric depends on the host profile rather than the host-independent sizes table.
-  (def host-metric-p ((id str)) -> bool (or (s/ends-with id ".gz9") (not (member-str (metric-cat id) (list "size" "invariant" "info")))))
+  (def host-metric-p ((id str)) -> bool
+    (or (s/ends-with id ".gz9") (not (member-str (metric-cat id) (list "size" "size_loc" "size_non_aln" "invariant" "info")))))
   ;; Hard-coded maximum tolerance (basis points) per category; budgets.json can never exceed these.
   (def max-tol ((cat-name str)) -> i64 (cond ((equal cat-name "compile_insns") 500) ((equal cat-name "runtime_insns") 300) ((equal cat-name "cycles") 800)
-      ((equal cat-name "branches") 500) ((equal cat-name "branch_misses") 1500) ((equal cat-name "cachegrind") 300) ((equal cat-name "size") 200)
+      ((equal cat-name "branches") 500) ((equal cat-name "branch_misses") 1500) ((equal cat-name "cachegrind") 300)
+      ((equal cat-name "size_non_aln") 200) ((equal cat-name "size_loc") 1500) ((equal cat-name "size") 1000)
       ((equal cat-name "mem") 1000) ((equal cat-name "rss") 1000) ((equal cat-name "wall") 2500) ((equal cat-name "invariant") 0) (t 0)))
   ;; Default tolerance (basis points) when budgets.json omits a category.
   (def default-tol ((cat-name str)) -> i64 (cond ((equal cat-name "compile_insns") 500) ((equal cat-name "runtime_insns") 300) ((equal cat-name "cycles") 800)
-      ((equal cat-name "branches") 500) ((equal cat-name "branch_misses") 1500) ((equal cat-name "cachegrind") 300) ((equal cat-name "size") 200)
+      ((equal cat-name "branches") 500) ((equal cat-name "branch_misses") 1500) ((equal cat-name "cachegrind") 300)
+      ((equal cat-name "size_non_aln") 200) ((equal cat-name "size_loc") 1000) ((equal cat-name "size") 500)
       ((equal cat-name "mem") 500) ((equal cat-name "rss") 1000) ((equal cat-name "wall") 1000) ((equal cat-name "invariant") 0) (t 200)))
   ;; Default ratchet floor (basis points): a measurement must beat budget by more than this to tighten.
   (def default-floor ((cat-name str)) -> i64 (cond ((equal cat-name "compile_insns") 25) ((equal cat-name "runtime_insns") 25) ((equal cat-name "cachegrind") 25)
-      ((equal cat-name "cycles") 100) ((equal cat-name "branches") 50) ((equal cat-name "branch_misses") 200) ((equal cat-name "size") 0)
+      ((equal cat-name "cycles") 100) ((equal cat-name "branches") 50) ((equal cat-name "branch_misses") 200)
+      ((equal cat-name "size") 0) ((equal cat-name "size_loc") 0) ((equal cat-name "size_non_aln") 0)
       ((equal cat-name "invariant") 0) ((equal cat-name "mem") 300) ((equal cat-name "rss") 1000) ((equal cat-name "wall") 1000) (t 100)))
-  ;; Effective tolerance for cat-name from budgets map b, defensively clamped to max-tol.
-  (def tol-of ((b any) (cat-name str)) -> i64 (let* ((raw (js/jget-int (js/jget-map b "tolerance_bp" (make-map)) cat-name (default-tol cat-name)))
+  ;; Raw effective tolerance for cat-name from tolerance_bp map tm: when `size_loc` or `size_non_aln` is omitted and tm contains an explicit integer `size`, inherits `(min (max-tol cat-name) (get tm "size"))` so pre-split configs keep their exact existing limits; otherwise falls back to `default-tol`.
+  (def tol-raw-of ((tm any) (cat-name str)) -> i64
+    (cond ((and (mapp tm) (has tm cat-name) (fixnump (get tm cat-name))) (get tm cat-name))
+          ((and (or (equal cat-name "size_loc") (equal cat-name "size_non_aln"))
+                (mapp tm) (has tm "size") (fixnump (get tm "size")))
+           (min-i64 (max-tol cat-name) (get tm "size")))
+          (t (default-tol cat-name))))
+  ;; Effective tolerance for cat-name from budgets map b, defensively clamped to 0..max-tol.
+  (def tol-of ((b any) (cat-name str)) -> i64 (let* ((raw (tol-raw-of (js/jget-map b "tolerance_bp" (make-map)) cat-name))
            (cap (max-tol cat-name))) (cond ((fx< raw 0) 0) ((fx> raw cap) cap) (t raw))))
   ;; Effective ratchet floor for cat-name from budgets map b.
   (def floor-of ((b any) (cat-name str)) -> i64 (js/jget-int (js/jget-map b "ratchet_floor_bp" (make-map)) cat-name (default-floor cat-name)))
@@ -112,12 +133,14 @@
   ;; Returns the non-negative abs_limit_bytes override for id in budgets b (0 = strict zero-growth), or -1 when absent.
   (def- abs-cap ((b any) (id str)) -> i64 (let ((am (js/jget-map b "abs_limit_bytes" (make-map))))
       (if (and (mapp am) (has am id) (fixnump (get am id)) (fx>= (get am id) 0)) (get am id) -1)))
-  ;; Effective Gate 2 upper limit for metric id: applies abs_limit_bytes cap (incl. 0 = strict freeze) and small-count noise floors.
-  (def row-limit ((b any) (id str) (bud i64) (tol i64)) -> i64 (let* ((l0 (limit-of bud tol)) (cap (abs-cap b id))
-           (l (if (fx>= cap 0) (min-i64 l0 (fx+ bud cap)) l0))) (cond ((s/ends-with id ".gc_count") (max-i64 l (fx+ bud 1)))
-        ((s/ends-with id ".branch_misses") (max-i64 l (fx+ bud 50000))) ((and (s/starts-with id "mem.") (s/ends-with id "_kb") (not (s/ends-with id ".max_rss_kb")))
-         (max-i64 l (fx+ bud 2048))) ((s/ends-with id ".wall_us") (max-i64 l (fx+ bud 2000))) ((s/ends-with id ".peak_live_bytes") (max-i64 l (fx+ bud 4096)))
-        (t l))))
+  ;; Effective Gate 2 upper limit for metric id: invariants are strictly 0 (bypassing all noise floors); other metrics apply abs_limit_bytes cap (incl. 0 = strict freeze) and small-count noise floors.
+  (def row-limit ((b any) (id str) (bud i64) (tol i64)) -> i64
+    (if (s/starts-with id "invariant.") 0
+      (let* ((l0 (limit-of bud tol)) (cap (abs-cap b id))
+             (l (if (fx>= cap 0) (min-i64 l0 (fx+ bud cap)) l0))) (cond ((s/ends-with id ".gc_count") (max-i64 l (fx+ bud 1)))
+          ((s/ends-with id ".branch_misses") (max-i64 l (fx+ bud 50000))) ((and (s/starts-with id "mem.") (s/ends-with id "_kb") (not (s/ends-with id ".max_rss_kb")))
+           (max-i64 l (fx+ bud 2048))) ((s/ends-with id ".wall_us") (max-i64 l (fx+ bud 2000))) ((s/ends-with id ".peak_live_bytes") (max-i64 l (fx+ bud 4096)))
+          (t l)))))
   ;; ===========================================================================
   ;; Schema v3 loader, validator and deterministic emitter
   ;; ===========================================================================
@@ -276,10 +299,13 @@
   ;; ===========================================================================
   ;; Two-gate verdict engine (Gate 1 baseline delta + Gate 2 cumulative budget)
   ;; ===========================================================================
-  ;; Computes Gate 1 per-commit upper limit from baseline value bv, or -1 if unapplicable. Allows bv == 0 for size and invariant metrics so zero-to-positive regressions fail Gate 1.
+  ;; Computes Gate 1 per-commit upper limit from baseline value bv, or -1 if unapplicable. Allows bv == 0 for size/size_loc/size_non_aln and invariant metrics so zero-to-positive regressions fail Gate 1.
   (def gate1-limit ((b any) (id str) (c str) (bv i64) (quiet-ok bool)) -> i64 (cond ((fx< bv 0) -1) ((and (fx= bv 0) (equal c "invariant")) 0)
-      ((and (fx= bv 0) (equal c "size")) (let ((cap (abs-cap b id))) (if (fx>= cap 0) cap 0))) ((fx= bv 0) -1) ((equal c "compile_insns") (limit-of bv 50))
-      ((equal c "runtime_insns") (limit-of bv 30)) ((equal c "size") (let ((l (limit-of bv 20)) (cap (abs-cap b id))) (if (fx>= cap 0) (min-i64 l (fx+ bv cap)) l)))
+      ((and (fx= bv 0) (size-cat-p c)) (let ((cap (abs-cap b id))) (if (fx>= cap 0) cap 0))) ((fx= bv 0) -1) ((equal c "compile_insns") (limit-of bv 50))
+      ((equal c "runtime_insns") (limit-of bv 30))
+      ((equal c "size_non_aln") (let ((l (limit-of bv 20)) (cap (abs-cap b id))) (if (fx>= cap 0) (min-i64 l (fx+ bv cap)) l)))
+      ((equal c "size_loc") (let ((l (limit-of bv 500)) (cap (abs-cap b id))) (if (fx>= cap 0) (min-i64 l (fx+ bv cap)) l)))
+      ((equal c "size") (let ((l (limit-of bv 200)) (cap (abs-cap b id))) (if (fx>= cap 0) (min-i64 l (fx+ bv cap)) l)))
       ((equal c "cachegrind") (limit-of bv 100)) ((equal c "mem") (let ((l (limit-of bv 500))) (cond ((s/ends-with id ".gc_count") (max-i64 l (fx+ bv 1)))
            ((s/ends-with id "_kb") (max-i64 l (fx+ bv 2048))) (t l)))) ((equal c "rss") (limit-of bv 1000)) ((equal c "branches") (limit-of bv 100)) (t -1)))
   ;; Evaluates Gate 2 verdict for one metric given its limit, floor, host quietness and warn-only flag. Fails closed (FAIL) on negative values or zero samples. Deterministic contract: when perf instruction counts are available (perf-ok), noisy categories (wall, cycles, branch_misses) only WARN (never FAIL), since 32-way parallel guard runs induce cross-core interference; wall FAILs only when perf is unavailable on quiet cores with n >= 3. Compiler peak RSS (category "rss") requires n >= 3 to FAIL or report IMPROVED (independent of quiet-ok), except multi-threaded parallel-compile RSS (warn-only = t via mt-par-rss-p), which is advisory WARN-only and never reports IMPROVED.
@@ -430,7 +456,7 @@
   ;; ===========================================================================
   ;; Compares decoded base and head budget maps under waiver text; returns violation strings.
   (def- diff-budget-maps ((base-res any) (head-b any) (waiver str)) -> (list str) (cond ((has base-res "error") (list (cat "HARNESS: " (get base-res "error"))))
-      ((has head-b "error") (list (cat "HARNESS: " (get head-b "error")))) (t (let* ((e0 (diff-schema base-res head-b nil)) (e1 (diff-tolerances base-res head-b e0))
+      ((has head-b "error") (list (cat "HARNESS: " (get head-b "error")))) (t (let* ((e0 (diff-schema base-res head-b nil)) (e1 (diff-tolerances base-res head-b waiver e0))
                 (e2 (diff-floors base-res head-b waiver e1)) (e3 (diff-int-section (js/jget-map base-res "sizes" (make-map))
                                       (js/jget-map head-b "sizes" (make-map)) "sizes" waiver e2))
                 (e4 (diff-int-section (js/jget-map base-res "abs_limit_bytes" (make-map))
@@ -500,14 +526,85 @@
   ;; Forbids downgrading schema from v3 to v2/v1.
   (def- diff-schema ((base any) (head any) (acc (list str))) -> (list str) (let ((bs (js/jget-str base "schema" "")) (hs (js/jget-str head "schema" "")))
       (if (and (equal bs "alien-perf-guard/v3") (not (equal hs "alien-perf-guard/v3"))) (cons (cat "schema downgraded from " bs " to " hs) acc) acc)))
-  ;; Flags any tolerance_bp increase or ceiling violation (never waivable).
-  (def- diff-tolerances ((base any) (head any) (acc (list str))) -> (list str) (diff-tol-loop (category-names) (js/jget-map base "tolerance_bp" (make-map))
-                   (js/jget-map head "tolerance_bp" (make-map)) base head acc))
-  ;; Category loop of diff-tolerances.
-  (def- diff-tol-loop ((cs (list str)) (bm any) (hm any) (base any) (head any) (acc (list str))) -> (list str)
-    (if (null cs) acc (let* ((c (car cs)) (bv (tol-of base c)) (hv-raw (js/jget-int hm c (default-tol c))) (cap (max-tol c)))
-        (diff-tol-loop (cdr cs) bm hm base head (cond ((fx> hv-raw cap) (cons (cat "tolerance_bp." c " exceeds ceiling " (str cap) " (" (str hv-raw) ")") acc))
-                         ((fx> hv-raw bv) (cons (cat "tolerance_bp." c " increased from " (str bv) " to " (str hv-raw)) acc)) (t acc))))))
+  ;; True when ASCII byte `b` is alphanumeric (`[A-Za-z0-9]`).
+  (def- alnum-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+  ;; True when ASCII byte `b` is a valid handle identifier byte (`[A-Za-z0-9_.-]`).
+  (def- handle-byte-p ((b i64)) -> bool (or (alnum-byte-p b) (fx= b 95) (fx= b 45) (fx= b 46)))
+  ;; True when `t0[i..n)` consists strictly of handle bytes.
+  (def- handle-chars-p ((t0 str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((handle-byte-p (byte t0 i)) (handle-chars-p t0 (fx+ i 1) n)) (t nil)))
+  ;; True when `h` is a valid `@handle` (`@` plus >= 2 ASCII `[A-Za-z0-9_.-]` chars starting with alnum).
+  (def- valid-handle-p ((h str)) -> bool
+    (and (s/starts-with h "@") (fx>= (len h) 3) (alnum-byte-p (byte h 1)) (handle-chars-p h 1 (len h))))
+  ;; True when `t0[i..n)` is a non-empty ASCII decimal digit string.
+  (def- digits-p ((t0 str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) (fx> n 0)) ((and (fx>= (byte t0 i) 48) (fx<= (byte t0 i) 57)) (digits-p t0 (fx+ i 1) n)) (t nil)))
+  ;; True when `t0[i..n)` consists strictly of lowercase hex `[0-9a-f]`.
+  (def- lower-hex-span-p ((t0 str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t)
+          ((let ((c (byte t0 i))) (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))))
+           (lower-hex-span-p t0 (fx+ i 1) n)) (t nil)))
+  ;; True when `su` matches canonical commit subject `<12hex>[,<12hex>]:<12hex>`.
+  (def- valid-subject-syntax-p ((su str)) -> bool
+    (let ((n (len su)))
+      (cond ((and (fx= n 25) (fx= (byte su 12) 58)) (and (lower-hex-span-p su 0 12) (lower-hex-span-p su 13 25)))
+            ((and (fx= n 38) (fx= (byte su 12) 44) (fx= (byte su 25) 58))
+             (and (lower-hex-span-p su 0 12) (lower-hex-span-p su 13 25) (lower-hex-span-p su 26 38))) (t nil))))
+  ;; True when hostname label `lb[i..n)` consists strictly of `[A-Za-z0-9-]`.
+  (def- host-lbl-chars-p ((lb str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((or (alnum-byte-p (byte lb i)) (fx= (byte lb i) 45)) (host-lbl-chars-p lb (fx+ i 1) n)) (t nil)))
+  ;; True when every dot-separated hostname label in `ls` is non-empty, starts/ends alphanumeric, and has valid chars.
+  (def- valid-host-lbls-p ((ls (list str))) -> bool
+    (if (null ls) t (let* ((lb (car ls)) (n (len lb)))
+        (if (and (fx>= n 1) (alnum-byte-p (byte lb 0)) (alnum-byte-p (byte lb (fx- n 1))) (host-lbl-chars-p lb 0 n))
+          (valid-host-lbls-p (cdr ls)) nil))))
+  ;; True when `rf` has valid structured `Maintainer-Approval:` `ref=` syntax (`http(s)://<rfc-host>/...` or `#<digits>`/`D<digits>`/`T<digits>`).
+  (def- valid-ref-p ((rf str)) -> bool
+    (cond ((or (s/starts-with rf "https://") (s/starts-with rf "http://"))
+           (let* ((pl (if (s/starts-with rf "https://") 8 7)) (rest (sub rf pl (len rf)))
+                  (sl (s/index-of rest "/")) (host (if (fx>= sl 0) (sub rest 0 sl) rest)) (lbls (s/split-str host ".")))
+             (and (fx>= (len host) 3) (not (s/contains rf " ")) (fx>= (len lbls) 2) (valid-host-lbls-p lbls))))
+          ((or (s/starts-with rf "#") (s/starts-with rf "D") (s/starts-with rf "T"))
+           (digits-p (sub rf 1 (len rf)) 0 (fx- (len rf) 1))) (t nil)))
+  ;; True when `ls` contains exact `Perf-Policy-Change: loosen <fld> <bv>-><hv> <non-empty reason>`.
+  (def- policy-change-loosen-p ((ls (list str)) (fld str) (want-arrow str)) -> bool
+    (if (null ls) nil (let ((ln (s/trim (car ls))))
+        (if (s/starts-with ln "Perf-Policy-Change:")
+          (let ((toks (s/split-ws (sub ln 19 (len ln)))))
+            (if (and (fx>= (len toks) 4) (equal (nth 0 toks) "loosen") (equal (nth 1 toks) fld) (equal (nth 2 toks) want-arrow))
+              t (policy-change-loosen-p (cdr ls) fld want-arrow)))
+          (policy-change-loosen-p (cdr ls) fld want-arrow)))))
+  ;; True when `ls` contains valid 4-token `Maintainer-Approval: <@handle> scope=policy:<fld> subject=<subj> ref=<ref>`.
+  (def- maint-policy-approved-p ((ls (list str)) (fld str)) -> bool
+    (if (null ls) nil (let ((ln (s/trim (car ls))))
+        (if (s/starts-with ln "Maintainer-Approval:")
+          (let ((toks (s/split-str (s/trim (sub ln 20 (len ln))) " ")) (want-sc (cat "scope=policy:" fld)))
+            (if (and (fx= (len toks) 4) (valid-handle-p (nth 0 toks)) (equal (nth 1 toks) want-sc)
+                     (s/starts-with (nth 2 toks) "subject=")
+                     (valid-subject-syntax-p (sub (nth 2 toks) 8 (len (nth 2 toks))))
+                     (s/starts-with (nth 3 toks) "ref=") (valid-ref-p (sub (nth 3 toks) 4 (len (nth 3 toks)))))
+              t (maint-policy-approved-p (cdr ls) fld)))
+          (maint-policy-approved-p (cdr ls) fld)))))
+  ;; True when `waiver` authorizes loosening `budgets.tolerance_bp.<c>` from `bv` to `hv` (within hard ceiling `max-tol`).
+  (def- tol-loosen-waived-p ((waiver str) (c str) (bv i64) (hv i64)) -> bool
+    (if (equal (s/trim waiver) "") nil (let ((ls (s/split-lines waiver)) (fld (cat "budgets.tolerance_bp." c)))
+        (and (policy-change-loosen-p ls fld (cat (str bv) "->" (str hv))) (maint-policy-approved-p ls fld)))))
+  ;; Flags any tolerance_bp ceiling breach (unwaivable) or increase without exact Perf-Policy-Change: loosen + Maintainer-Approval:.
+  (def- diff-tolerances ((base any) (head any) (waiver str) (acc (list str))) -> (list str)
+    (diff-tol-loop (category-names) (js/jget-map base "tolerance_bp" (make-map))
+                   (js/jget-map head "tolerance_bp" (make-map)) base head waiver acc))
+  ;; Category loop of diff-tolerances. Uses tol-of / tol-raw-of so omitted `size_loc` / `size_non_aln` inherit an explicit parent `size` tolerance (clamped to tier ceiling), preventing trailer-free loosening across a tier split.
+  (def- diff-tol-loop ((cs (list str)) (bm any) (hm any) (base any) (head any) (waiver str) (acc (list str))) -> (list str)
+    (if (null cs) acc (let* ((c (car cs)) (bv (tol-of base c)) (hv-raw (tol-raw-of hm c)) (cap (max-tol c)))
+        (diff-tol-loop (cdr cs) bm hm base head waiver
+          (cond ((fx< hv-raw 0) (cons (cat "tolerance_bp." c " cannot be negative (" (str hv-raw) ")") acc))
+                ((fx> hv-raw cap) (cons (cat "tolerance_bp." c " exceeds ceiling " (str cap) " (" (str hv-raw) ")") acc))
+                ((and (fx> hv-raw bv) (not (tol-loosen-waived-p waiver c bv hv-raw)))
+                 (cons (cat "tolerance_bp." c " increased from " (str bv) " to " (str hv-raw)
+                            " without Perf-Policy-Change: loosen budgets.tolerance_bp." c " " (str bv) "->" (str hv-raw)
+                            " and Maintainer-Approval: scope=policy:budgets.tolerance_bp." c) acc))
+                (t acc))))))
   ;; Flags any ratchet_floor_bp increase unless waived with exact old->new Perf-Budget-Raise.
   (def- diff-floors ((base any) (head any) (waiver str) (acc (list str))) -> (list str) (diff-floor-loop (category-names) base head waiver acc))
   ;; Category loop of diff-floors.

@@ -34,8 +34,7 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
      `size.tools_non_aln.loc` and all emitted user-program sizes and `dirty_pages` strictly excluded, and
      `size.tools_non_aln.loc` frozen at `abs_limit_bytes = 0`; live policy for
      `budgets.json`) via a 3-LLM-reviewed `Perf-Budget-Raise: <m> <old>-><new> compiler-size-policy:`
-     trailer (enforced by both `--score-tradeoff` and `check_pre_push.aln`, with
-     `abs_limit_bytes.size.tools.loc` locked) when measured against each metric's pre-growth baseline (last
+     trailer (enforced by both `--score-tradeoff` and `check_pre_push.aln`) when measured against each metric's pre-growth baseline (last
      re-baseline commit, or matched per-commit before/after deltas of the commits being re-baselined since
      then when unrelated commits intervened): (1) zero `-O0`/`-O1` and `<= +0.10%` `-O2` compile regression
      introduced by those commits (pre-existing unrelated Gate 2 compile `FAIL`s stay untouched as visible

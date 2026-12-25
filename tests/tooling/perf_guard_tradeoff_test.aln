@@ -879,8 +879,63 @@
        "median parity between perf_guard_verdict and its bench shim failed"
        fails))
 
+;; Pin 3-way Perf-Guard size tier split (`size`, `size_loc`, `size_non_aln`), Gate 1/2 caps, and `tolerance_bp` policy-change governance.
+(def- test-size-tier-split ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((cats (pgv/category-names))
+         (f1 (chk (and (fx= (len cats) 13)
+                       (equal (pgv/metric-cat "size.tests.loc") "info")
+                       (equal (pgv/metric-cat "size.ext_ml_c.loc") "size_non_aln")
+                       (equal (pgv/metric-cat "size.ext_ml.tu_bytes") "size_non_aln")
+                       (equal (pgv/metric-cat "size.ext_foo.bytes") "size_non_aln")
+                       (equal (pgv/metric-cat "size.tools_non_aln.loc") "size_non_aln")
+                       (equal (pgv/metric-cat "size.tools_non_aln.bytes") "size_non_aln")
+                       (equal (pgv/metric-cat "size.foo_non_aln_c.loc") "size_non_aln")
+                       (equal (pgv/metric-cat "invariant.gc_count") "invariant")
+                       (fx= (pgv/row-limit (map) "invariant.gc_count" 0 0) 0)
+                       (equal (pgv/metric-cat "size.src.loc") "size_loc")
+                       (equal (pgv/metric-cat "size.tools.loc") "size_loc")
+                       (equal (pgv/metric-cat "size.lib.loc") "size_loc")
+                       (equal (pgv/metric-cat "size.compiler.bytes") "size")
+                       (equal (pgv/metric-cat "size.browser_web_wasm32.gz9") "size")
+                       (not (pgv/host-metric-p "size.src.loc"))
+                       (not (pgv/host-metric-p "size.tools_non_aln.loc"))
+                       (pgv/host-metric-p "size.browser_web_wasm32.gz9")
+                       (fx= (pgv/max-tol "size_non_aln") 200) (fx= (pgv/default-tol "size_non_aln") 200) (fx= (pgv/default-floor "size_non_aln") 0)
+                       (fx= (pgv/max-tol "size_loc") 1500) (fx= (pgv/default-tol "size_loc") 1000) (fx= (pgv/default-floor "size_loc") 0)
+                       (fx= (pgv/max-tol "size") 1000) (fx= (pgv/default-tol "size") 500) (fx= (pgv/default-floor "size") 0))
+                  "3-way size tier classification, host-metric-p, max-tol, default-tol, and default-floor failed"
+                  fails))
+         (b-cap (map "abs_limit_bytes" (map "size.tools_non_aln.loc" 0 "size.ext_ml_c.loc" 1 "size.codec_webp_only_a64.bytes" 4096)))
+         (f2 (chk (and (fx= (pgv/gate1-limit b-cap "size.src.loc" "size_loc" 0 t) 0)
+                       (fx= (pgv/gate1-limit b-cap "size.ext_ml_c.loc" "size_non_aln" 0 t) 1)
+                       (fx= (pgv/gate1-limit b-cap "size.tools_non_aln.loc" "size_non_aln" 100000 t) 100000)
+                       (fx= (pgv/gate1-limit b-cap "size.ext_touch.loc" "size_non_aln" 100000 t) 100200)
+                       (fx= (pgv/gate1-limit b-cap "size.src.loc" "size_loc" 100000 t) 105000)
+                       (fx= (pgv/gate1-limit b-cap "size.compiler.bytes" "size" 100000 t) 102000)
+                       (fx= (pgv/gate1-limit b-cap "size.codec_webp_only_a64.bytes" "size" 500000 t) 504096))
+                  "Gate 1 3-way size tier limits and abs_limit_bytes caps failed"
+                  f1))
+         (td (sh/mktemp-dir "pg-tftest-tiers-")) (fb (cat td "/b.json")) (fh (cat td "/h.json"))
+         (b0 (map "schema" "alien-perf-guard/v3" "notes" (vec) "tolerance_bp" (map "size" 200)
+                  "ratchet_floor_bp" (map "size" 0) "abs_limit_bytes" (make-map) "workloads" (make-map)
+                  "debts" (vec) "raises" (vec) "goals" (make-map) "sizes" (make-map) "profiles" (vec)))
+         (_wb (sh/write-atomic fb (pgv/emit-budgets b0) nil))
+         (_wh (sh/write-atomic fh (pgv/emit-budgets (put b0 "tolerance_bp" (map "size" 500 "size_loc" 1000 "size_non_aln" 200))) nil))
+         (pc "Perf-Policy-Change: loosen budgets.tolerance_bp.size 200->500 split size tiers\n")
+         (ma "Maintainer-Approval: @yariv scope=policy:budgets.tolerance_bp.size subject=111111111111:222222222222 ref=https://github.com/alienlang/alien/commit/abcdef0123\n")
+         (pc-sl "Perf-Policy-Change: loosen budgets.tolerance_bp.size_loc 200->1000 split size tiers\n")
+         (ma-sl "Maintainer-Approval: @yariv scope=policy:budgets.tolerance_bp.size_loc subject=111111111111:222222222222 ref=https://github.com/alienlang/alien/commit/abcdef0123\n")
+         (e-no (pgv/check-budget-diff-files fb fh ""))
+         (e-pc (pgv/check-budget-diff-files fb fh (cat pc pc-sl)))
+         (e-half (pgv/check-budget-diff-files fb fh (cat pc ma)))
+         (e-ok (pgv/check-budget-diff-files fb fh (cat pc ma pc-sl ma-sl)))
+         (_rm (sh/rm-rf td)))
+    (chk (and (pairp e-no) (pairp e-pc) (pairp e-half) (null e-ok))
+         "diff-tolerances policy-change governance failed"
+         f2)))
+
 ;; Run all perf_guard_tradeoff regression checks and return failure count.
-(def- run-all-tradeoff-checks () -> i64 (!io !fs-ro !try)
+(def- run-all-tradeoff-checks () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((pt (if (sh/file-p "bench/perf_guard/tradeoff.json")
                (read-file "bench/perf_guard/tradeoff.json")
                ""))
@@ -901,10 +956,11 @@
         test-median-shim-parity
         (test-two-bucket-debt-and-confirmation pol)
         test-invalid-log-ratio
-        (test-compiler-self-size-policy pol)))))
+        (test-compiler-self-size-policy pol)
+        test-size-tier-split))))
 
 ;; Entry point for tests/run_pkg_test.aln and --run main invocations.
-(def main () -> str (!io !fs-ro !try)
+(def main () -> str (!io !fs-ro !fs !exec !try)
   (let ((fails (run-all-tradeoff-checks)))
     (if (fx= fails 0)
       (progn

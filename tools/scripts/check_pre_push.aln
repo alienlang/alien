@@ -1239,19 +1239,6 @@
     (let* ((ln (s/trim (car ls))) (ar (string-find ln " -> " 0)) (sep (string-find ln " :: " 0)))
       (if (and (fx> ar 0) (fx> sep (fx+ ar 4)) (fx> (len (s/trim (sub ln (fx+ sep 4) (len ln)))) 0))
         (parse-prof-renames-loop (cdr ls) (put acc (s/trim (sub ln 0 ar)) (s/trim (sub ln (fx+ ar 4) sep)))) (parse-prof-renames-loop (cdr ls) acc)))))
-;; Maximum allowed `tolerance_bp` ceiling per Perf-Guard category (100% parity with `verdict.aln`).
-(def- max-tol-bp ((c str)) -> i64 (cond ((equal c "compile_insns") 500) ((equal c "runtime_insns") 300)
-    ((equal c "cycles") 800) ((equal c "branches") 500) ((equal c "branch_misses") 1500)
-    ((equal c "cachegrind") 300) ((equal c "size") 200) ((equal c "mem") 1000) ((equal c "rss") 1000) ((equal c "wall") 2500) ((equal c "invariant") 0) (t 0)))
-;; Default `tolerance_bp` per Perf-Guard category (100% parity with `verdict.aln`).
-(def- def-tol-bp ((c str)) -> i64 (cond ((equal c "compile_insns") 500) ((equal c "runtime_insns") 300)
-    ((equal c "cycles") 800) ((equal c "branches") 500) ((equal c "branch_misses") 1500)
-    ((equal c "cachegrind") 300) ((equal c "size") 200) ((equal c "mem") 500) ((equal c "rss") 1000) ((equal c "wall") 1000) ((equal c "invariant") 0) (t 200)))
-;; Default `ratchet_floor_bp` per Perf-Guard category (100% parity with `verdict.aln`).
-(def- def-floor-bp ((c str)) -> i64 (cond ((equal c "compile_insns") 25) ((equal c "runtime_insns") 25)
-    ((equal c "cachegrind") 25) ((equal c "cycles") 100) ((equal c "branches") 50)
-    ((equal c "branch_misses") 200) ((equal c "size") 0) ((equal c "invariant") 0)
-    ((equal c "mem") 300) ((equal c "rss") 1000) ((equal c "wall") 1000) (t 100)))
 ;; Prepends each live `pgv/validate-budgets` schema error onto `errs` prefixed with `commit <sha>: budgets.json: `.
 (def- prepend-budget-errs ((sha str) (vs (list str)) (errs (list str))) -> (list str)
   (if (null vs) errs (prepend-budget-errs sha (cdr vs) (cons (cat "commit " sha ": budgets.json: " (car vs)) errs))))
@@ -1358,7 +1345,7 @@
     (if (and (fx> (len oid) 0) (fx= (at rcat 0) 0) (fx= (at rr 0) 0))
       (parse-trusted-cat-lines (s/split-lines (at rr 1)) nil nil nil (make-map) oid tr-regs trusted-sha)
       (vec nil nil nil nil (make-map) oid tr-regs trusted-sha t))))
-;; Validates standalone schema, required frozen workload pins + exact 9 `abs_limit_bytes` defaults (via shared `pgv/check-workloads-meta`!), and exact trusted catalog membership of candidate `budgets.json` snapshot `root` (invoking differential comment-proof per-registry parsing ONLY when `<sha>:tools/scripts/perf_guard/catalog.aln` differs from trusted base!).
+;; Validates standalone schema, required frozen workload pins + exact 11 Rule 2a `abs_limit_bytes` defaults (via shared `pgv/check-workloads-meta`!), and exact trusted catalog membership of candidate `budgets.json` snapshot `root` (invoking differential comment-proof per-registry parsing ONLY when `<sha>:tools/scripts/perf_guard/catalog.aln` differs from trusted base!).
 (def- check-budget-snapshot-valid ((sha str) (root any) (tr-meta (vec any)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
   (if (not (at tr-meta 0)) (cons (cat "commit " sha ": fail-closed: cannot load trusted perf_guard/catalog.aln metadata") errs)
     (let* ((e0 (if (equal (js/jget-str root "schema" "") "alien-perf-guard/v3") errs
@@ -1385,8 +1372,8 @@
                (cons (cat "commit " sha ": budgets.json schema downgraded from " ps " to " cs) errs) errs))
          (ptol (js/jget-map pr "tolerance_bp" (make-map)))
          (ctol (js/jget-map cr "tolerance_bp" (make-map)))
-         (cats (list "compile_insns" "runtime_insns" "cycles" "branches" "branch_misses" "cachegrind" "size" "mem" "rss" "wall" "invariant"))
-         (e1 (check-tol-struct-loop sha cats ptol ctol e0))
+         (cats (pgv/category-names))
+         (e1 (check-tol-struct-loop sha cats ptol ctol pc-map ma-pfields has-3llm e0))
          (pflr (js/jget-map pr "ratchet_floor_bp" (make-map)))
          (cflr (js/jget-map cr "ratchet_floor_bp" (make-map)))
          (fl-r (check-floor-struct-loop sha cats pflr cflr pbr-map used-pbr bud-raised e1))
@@ -1422,19 +1409,23 @@
         has-3llm
         (make-map))
       (vec u1 br1))))
-;; Checks `tolerance_bp` keys (never waivable: rejects non-int, negative, ceiling breach, or increase).
-(def- check-tol-struct-loop ((sha str) (cs (list str)) (pm any) (cm any) (errs (list str))) -> (list str) (if (null cs) errs
-    (let* ((c (car cs)) (bv (if (and (mapp pm) (has pm c) (fixnump (get pm c))) (get pm c) (def-tol-bp c)))
-           (has-c (and (mapp cm) (has cm c))) (cv-raw (if has-c (get cm c) (def-tol-bp c))) (cap (max-tol-bp c)) (e1 (cond ((and has-c (not (fixnump cv-raw)))
-                      (cons (cat "commit " sha ": budgets.json tolerance_bp." c " must be integer") errs)) ((fx< cv-raw 0)
-                      (cons (cat "commit " sha ": budgets.json tolerance_bp." c " cannot be negative") errs)) ((fx> cv-raw cap)
-                      (cons (cat "commit " sha ": budgets.json tolerance_bp." c " exceeds ceiling " (str cap)) errs)) ((fx> cv-raw bv)
-                      (cons (cat "commit " sha ": budgets.json tolerance_bp." c " increased from " (str bv) " to " (str cv-raw)) errs))
-                     (t errs)))) (check-tol-struct-loop sha (cdr cs) pm cm e1))))
-;; Checks `ratchet_floor_bp` keys using effective `def-floor-bp` defaults (catching `0 -> absent` as `0 -> default` raise!).
+;; Checks `tolerance_bp` keys (delegating ceilings/defaults/size-inheritance to `pgv`): rejects non-int, negative, or unwaivable ceiling breach; increases within ceiling require exact canonical integer `Perf-Policy-Change: loosen budgets.tolerance_bp.<c> <bv>-><cv>`, `Maintainer-Approval: scope=policy:budgets.tolerance_bp.<c>`, and unanimous 3-LLM `Reviewed-By:`.
+(def- check-tol-struct-loop ((sha str) (cs (list str)) (pm any) (cm any) (pc-map (map str any)) (ma-pfields (map str bool)) (has-3llm bool) (errs (list str))) -> (list str)
+  (if (null cs) errs
+    (let* ((c (car cs)) (bv (pgv/tol-of (map "tolerance_bp" pm) c))
+           (has-c (and (mapp cm) (has cm c))) (cv-raw (if has-c (get cm c) (pgv/tol-raw-of cm c))) (cap (pgv/max-tol c))
+           (e1 (cond ((and has-c (not (fixnump cv-raw))) (cons (cat "commit " sha ": budgets.json tolerance_bp." c " must be integer") errs))
+                     ((fx< cv-raw 0) (cons (cat "commit " sha ": budgets.json tolerance_bp." c " cannot be negative") errs))
+                     ((fx> cv-raw cap) (cons (cat "commit " sha ": budgets.json tolerance_bp." c " exceeds ceiling " (str cap)) errs))
+                     ((fx> cv-raw bv) (let* ((fld (cat "budgets.tolerance_bp." c)) (pc (if (has pc-map fld) (get pc-map fld) nil))
+                                             (ok-pc (and (vecp pc) (equal (at pc 0) "loosen") (equal (at pc 1) (str bv)) (equal (at pc 2) (str cv-raw)))))
+                                        (if (and ok-pc (has ma-pfields fld) has-3llm) errs
+                                          (cons (cat "commit " sha ": budgets.json tolerance_bp." c " increased from " (str bv) " to " (str cv-raw) " without Perf-Policy-Change: loosen " fld " " (str bv) "->" (str cv-raw) ", 3-LLM, and Maintainer-Approval: scope=policy:" fld) errs)))) (t errs))))
+      (check-tol-struct-loop sha (cdr cs) pm cm pc-map ma-pfields has-3llm e1))))
+;; Checks `ratchet_floor_bp` keys using effective `pgv/default-floor` defaults (catching `0 -> absent` as `0 -> default` raise!).
 (def- check-floor-struct-loop ((sha str) (cs (list str)) (pm any) (cm any) (pbr-map (map str str))
                                (used-pbr (map str bool)) (br bool) (errs (list str))) -> (vec any)
-  (if (null cs) (vec used-pbr br errs) (let* ((c (car cs)) (df (def-floor-bp c)) (bv (if (and (mapp pm) (has pm c) (fixnump (get pm c))) (get pm c) df))
+  (if (null cs) (vec used-pbr br errs) (let* ((c (car cs)) (df (pgv/default-floor c)) (bv (if (and (mapp pm) (has pm c) (fixnump (get pm c))) (get pm c) df))
            (has-c (and (mapp cm) (has cm c))) (cv-raw (if has-c (get cm c) df)))
       (cond ((and has-c (not (fixnump cv-raw))) (check-floor-struct-loop sha (cdr cs) pm cm pbr-map used-pbr br
                (cons (cat "commit " sha ": budgets.json ratchet_floor_bp." c " must be integer") errs)))
@@ -2427,8 +2418,15 @@
                          (map "size.hello_o1_x64.bytes|143048->143049" "compiler-size-policy: probe")
                          (make-map) (make-map) t nil (make-map) nil nil) 3))
          (e-flr (at (check-floor-struct-loop "cf" (list "compile_insns") (map "compile_insns" 25) (map "compile_insns" 26)
-                      (map "ratchet_floor_bp.compile_insns|25->26" "compiler-size-policy: probe") (make-map) nil nil) 2)))
-    (st-chk (and (pairp e-tl-1) (s/contains (car e-tl-1) "requires unanimous 3-LLM Reviewed-By:") (null e-tl-3)
+                      (map "ratchet_floor_bp.compile_insns|25->26" "compiler-size-policy: probe") (make-map) nil nil) 2))
+         (t-pc (map "budgets.tolerance_bp.size" (vec "loosen" "200" "500"))) (t-ma (map "budgets.tolerance_bp.size" t)) (sl-pc (map "budgets.tolerance_bp.size_loc" (vec "loosen" "200" "1000"))) (sl-ma (map "budgets.tolerance_bp.size_loc" t))
+         (a-pc (map "budgets.abs_limit_bytes.size.tools.loc" (vec "loosen" "9749" "deleted"))) (a-ma (map "budgets.abs_limit_bytes.size.tools.loc" t))
+         (ct (lambda ((cs (list str)) (pm any) (cm any) (pc any) (ma any) (h3 bool)) -> (list str) (check-tol-struct-loop "ct" cs pm cm pc ma h3 nil)))
+         (tol-ok (and (null (ct (pgv/category-names) (map "size" 200) (map "size" 200 "size_loc" 200 "size_non_aln" 200) (make-map) (make-map) nil)) (pairp (ct (pgv/category-names) (map "size" 200) (map "size" 200 "size_loc" 1000 "size_non_aln" 200) (make-map) (make-map) t)) (null (ct (pgv/category-names) (map "size" 200) (map "size" 200 "size_loc" 1000 "size_non_aln" 200) sl-pc sl-ma t))
+                      (pairp (ct (list "size") (map "size" 200) (map "size" 500) (make-map) (make-map) t)) (pairp (ct (list "size") (map "size" 200) (map "size" 500) t-pc t-ma nil)) (null (ct (list "size") (map "size" 200) (map "size" 500) t-pc t-ma t)) (pairp (ct (list "size") (map "size" 200) (map "size" 500) (map "budgets.tolerance_bp.size" (vec "loosen" "200" "500.0")) t-ma t)) (pairp (ct (list "size") (map "size" 200) (map "size" 500) (map "budgets.tolerance_bp.size" (vec "loosen" "200" "500.00000000000001")) t-ma t))
+                      (pairp (ct (list "size") (map "size" 200) (map "size" 1001) (map "budgets.tolerance_bp.size" (vec "loosen" "200" "1001")) t-ma t)) (pairp (ct (list "size_loc") (map) (map "size_loc" 1501) (map "budgets.tolerance_bp.size_loc" (vec "loosen" "1000" "1501")) sl-ma t)) (pairp (ct (list "size_non_aln") (map) (map "size_non_aln" 201) (map "budgets.tolerance_bp.size_non_aln" (vec "loosen" "200" "201")) (map "budgets.tolerance_bp.size_non_aln" t) t))
+                      (pairp (check-deleted-abs-keys "ca" (make-map) (make-map) (map "size.tools.loc" 9749) (make-map) a-pc a-ma nil nil)) (null (check-deleted-abs-keys "ca" (make-map) (make-map) (map "size.tools.loc" 9749) (make-map) a-pc a-ma t nil)))))
+    (st-chk (and tol-ok (pairp e-tl-1) (s/contains (car e-tl-1) "requires unanimous 3-LLM Reviewed-By:") (null e-tl-3)
                  (pairp e-cd-1) (s/contains (car e-cd-1) "requires unanimous 3-LLM Reviewed-By:") (null e-cd-3)
                  (pairp e-cb-1) (s/contains (car e-cb-1) "requires unanimous 3-LLM Reviewed-By:") (null e-cb-3)
                  (pairp e-dp-1) (s/contains (car e-dp-1) "requires unanimous 3-LLM Reviewed-By:") (null e-dp-3)
