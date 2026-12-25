@@ -356,9 +356,9 @@ GUIDE_04_OK
 
 Measured fusion results (`cpu-rt`):
 
-- **`bias + gelu + residual` (`tests/ml/core/m3b_fuse_test.aln`)**:
-  - `13` unfused ops -> `1` fused launch (**13.0x** launch reduction).
-  - Wall-time speedup: **3.66x - 4.73x** (up to **4.73x** peak; `3.66x` under load).
+- **12-op pointwise chain with one broadcast (`tests/ml/core/m3b_fuse_test.aln`)**:
+  - `13` unfused ops -> `1` fused launch (**13.0x** launch reduction), `13` -> `1` daemon allocations per run, and byte-identical output, checked in every mode.
+  - Wall-clock speedup numbers (`1.1x` at 1 pool thread, `2.6x` with 4 threads on 8 CPUs, `~7x` with 4 threads on 4 quiet CPUs) and `ALIEN_ML_STRICT_PERF=1` (requiring `>= 1.3x`) require an **AVX-512 (`__AVX512F__`) daemon** on isolated cores. Non-AVX-512 builds currently interpret fused pointwise tiles element-wise (slower than auto-vectorized unfused loops) while still verifying the `13 -> 1` launch/allocation collapse and byte-identical output.
 - **`RMSNorm(x, w) + bias -> GELU -> + residual` (`guide_04_fusion.aln`)**:
   - `17` unfused ops -> `2` fused launches (**8.5x** launch reduction).
   - Matches eager within `1e-4` and emits 2 verified PTX 7.0 kernels.
