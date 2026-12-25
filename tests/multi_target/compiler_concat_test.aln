@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/compiler_concat_test.aln -- Parallel runner for compiler-concat multi-target suites
-;;; Covers ws1_frontend_test, ws2_pal_test, ws3_elf_obj_test, ffi_v2_test, and obj_bundle_strbuf_r16_test.
+;;; Covers frontend, PAL, ELF, FFI, object bundles and private Windows ACR COFF construction.
 
 (import sh :as sh)
 (import str :as s)
@@ -11,8 +11,8 @@
 (type cc-job (tuple cc-case (list str) (? cc-env) str i64))
 (type cc-res (tuple cc-case i64 str str i64))
 
-;; Concatenate build/xa_compiler_all.aln + all 5 suite files once and build a single test binary.
-;; Compiling 5 copies of the full 510k-LOC compiler concurrently exceeds 16 GiB RAM / 120s on 4-vCPU CI runners.
+;; Concatenate build/xa_compiler_all.aln and the suites once to build a single test binary.
+;; Compiling multiple copies of the full 510k-LOC compiler concurrently exceeds 16 GiB RAM / 120s on 4-vCPU CI runners.
 (def- build-combined-cmd () -> str
   (cat "set -eu\n"
        "comp=$1; out_aln=$2; out_bin=$3; shift 3\n"
@@ -117,7 +117,7 @@
            (res (check-forms rel (parse-lisp (read-file (sh/path-join root rel))) seen)))
       (if (stringp res) res (check-suite-files root (cdr rels) res)))))
 
-;; Build build/xa_compiler_all.aln + all 5 test suites once, then run all 5 entrypoints in parallel.
+;; Build the shared compiler harness once, then run independent entrypoints in parallel.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (find-repo (sh/cwd)) (if (null script) nil (find-repo (sh/dirname script))))))
@@ -128,7 +128,8 @@
                          "tests/multi_target/ws2_pal_test.aln"
                          "tests/multi_target/ws3_elf_obj_test.aln"
                          "tests/multi_target/ffi_v2_test.aln"
-                         "tests/multi_target/obj_bundle_strbuf_r16_test.aln"))
+                         "tests/multi_target/obj_bundle_strbuf_r16_test.aln"
+                         "tests/multi_target/win64_acr_coff_test.aln"))
              (self-err (check-precheck-self))
              (chk-err (if (equal self-err "") (check-suite-files root rels (map)) self-err)))
         (if (not (equal chk-err ""))
@@ -155,10 +156,12 @@
                                  (make-run-job root out-bin "ws3_elf_obj" "ws3-run-all" "WS-3_TESTS_OK" "0")
                                  (make-run-job root out-bin "ffi_v2" "fv2-main" "FAIL=0" "0")
                                  (make-run-job root out-bin "obj_bundle_r16" "xa-obj-bundle-r16-test"
-                                               "obj-bundle-r16 PASS" "\"obj-bundle-r16 PASS\"")))
-                         (results (sh/run-parallel 5 jobs))
+                                               "obj-bundle-r16 PASS" "\"obj-bundle-r16 PASS\"")
+                                 (make-run-job root out-bin "win64_acr_coff" "xa-win64-acr-coff-test"
+                                               "WIN64_ACR_COFF_OK" "0")))
+                         (results (sh/run-parallel (len jobs) jobs))
                          (fails (report-concat results 0))
                          (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
-                    (print (cat "compiler_concat_test: 5 suites, " (str fails) " failed (build " (str bms)
+                    (print (cat "compiler_concat_test: " (str (len jobs)) " suites, " (str fails) " failed (build " (str bms)
                                 " ms, total " (str ms) " ms)"))
                     (if (fx= fails 0) 0 1)))))))))))

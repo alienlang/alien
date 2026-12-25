@@ -5,6 +5,7 @@
 ;;; for `rt_acr_ctx_switch`, plus its documented saved-frame layout constants
 ;;; and fresh-context frame synthesis / non-returning entry trampoline helpers.
 ;;;
+;;; The following frame layouts apply to Unix only. Windows uses opaque fiber handles.
 ;;; Saved context frame layout (56 bytes at `saved_rsp`, `saved_rsp % 16 == 8`):
 ;;;   [saved_rsp + 0]   r15  (callee-saved root register)
 ;;;   [saved_rsp + 8]   r14  (callee-saved root register)
@@ -110,3 +111,172 @@
 
       (label "rt_acr_ctx_init_frame.fail") (mov-ri 0 231) (mov-ri 7 125) (syscall)
       (jmp "rt_acr_ctx_init_frame.fail"))))
+
+;;; Windows x64 only. Keep these builders private to the assembled test harness. Do not splice them
+;;; into the Unix switch, prefetch pass or release dispatcher. Only Windows owns the TIB and CET state.
+
+;; Manifest signatures. The two native starts escape by address, not by an Alien call.
+(def- xa-acr-win-fiber-sigs ()
+  '(("rt_acr_ctx_switch" ("i64" "i64" "i64") nil)
+    ("rt_acr_win_scheduler_start" ("i64") ("i64"))
+    ("rt_acr_win_actor_start" ("i64") nil)
+    ("rt_acr_win_create_fiber" ("i64" "i64" "i64") ("i64"))
+    ("rt_acr_win_delete_fiber" ("i64") nil)))
+
+;; Retain all five assembly entries through shaking, including both Windows callbacks.
+(def- xa-acr-win-fiber-roots () (map-keys (xa-acr-index-asm-roots (xa-acr-win-fiber-sigs) (map))))
+
+;; Native call targets only. The Windows manifest must also provide the two Alien entry routines.
+(def- xa-acr-win-fiber-imports ()
+  '("ConvertThreadToFiberEx" "ConvertFiberToThread" "CreateFiberEx" "DeleteFiber" "SwitchToFiber"
+    "GetCurrentThreadStackLimits" "VirtualQuery" "WakeByAddressAll" "ExitProcess"))
+
+;; Corrupt ownership and illegal returns are fatal. Keep the call inside its caller's fixed SEH frame.
+(def- xa-acr-win-fiber-fatal (lbl code acc)
+  (xa-asm acc (label lbl) (mov-ri 1 code) (call "ExitProcess") (jmp lbl)))
+
+;; Only scheduler <-> current running actor is legal. Validate both ends against the outgoing TC's
+;; worker. In particular, never install the incoming TC before Windows has saved the outgoing r15.
+(def- xa-acr-win-switch (acc)
+  (let ((fail ".Lacr_win_switch_bad"))
+    (xa-asm acc
+      (label "rt_acr_ctx_switch") (sub-ri 4 552)
+      (test-ri 4 15) (jcc "ne" fail) (test-rr 15 15) (jcc "e" fail) (test-ri 15 7) (jcc "ne" fail)
+      (test-rr 6 6) (jcc "e" fail) (test-rr 2 2) (jcc "e" fail) (test-ri 2 7) (jcc "ne" fail)
+      (mov-rm 8 15 122896) (test-rr 8 8) (jcc "e" fail) (test-ri 8 7) (jcc "ne" fail)
+      (mov-rm 9 8 88) (test-rr 9 9) (jcc "e" fail) (test-ri 9 7) (jcc "ne" fail)
+      (mov-rm 0 9 16) (cmp-ri 0 1) (jcc "ne" fail)
+      ;; r10 = scheduler TC, r11 = actor TC. Both must belong to this worker, not a stale claim.
+      (mov-rm 10 8 48) (mov-rm 11 9 32) (cmp-rr 15 10) (jcc "ne" ".Lacr_win_switch_back")
+      (cmp-rr 2 11) (jcc "ne" fail) (lea-rm 0 8 40) (cmp-rr 7 0) (jcc "ne" fail)
+      (cmp-rm 6 9 24) (jcc "ne" fail) (jmp ".Lacr_win_switch_validate")
+      (label ".Lacr_win_switch_back") (cmp-rr 15 11) (jcc "ne" fail) (cmp-rr 2 10) (jcc "ne" fail)
+      (lea-rm 0 9 24) (cmp-rr 7 0) (jcc "ne" fail) (cmp-rm 6 8 40) (jcc "ne" fail)
+      (label ".Lacr_win_switch_validate") (cmp-rm 8 10 122896) (jcc "ne" fail)
+      (cmp-rm 8 11 122896) (jcc "ne" fail) (cmp-rm 9 11 122888) (jcc "ne" fail)
+      (mov-rm 0 10 122888) (test-rr 0 0) (jcc "ne" fail)
+      (mov-rm 0 7 0) (test-rr 0 0) (jcc "e" fail) (cmp-rr 0 6) (jcc "e" fail)
+      ;; Preserve even x87 state across migration, independently of which FP fields Windows switches.
+      ;; No live worker reference is consumed on resumption. The caller must reload TC+122896.
+      (lea-rm 11 4 32) (fxsave64-m 11) (mov-rr 1 6) (call "SwitchToFiber")
+      (lea-rm 11 4 32) (fxrstor64-m 11) (add-ri 4 552) (ret)
+      (xa-acr-win-fiber-fatal fail 125))))
+
+;; Validate immutable launch settings. r10 = U, r11 = U + 256 KiB + page-rounded max frame.
+;; Bounding the frame by UINT32_MAX before rounding makes all subsequent additions safe in 64 bits.
+(def- xa-acr-win-stack-span (bad acc)
+  (xa-asm acc
+    (mov-rrip 10 "acr_stack_bytes") (cmp-ri 10 65536) (jcc "b" bad) (cmp-ri 10 2097152) (jcc "a" bad)
+    (mov-rrip 11 "acr_max_frame") (cmp-ri 11 4096) (jcc "b" bad)
+    (mov-rr 0 11) (shr-ri 0 32) (jcc "ne" bad) (add-ri 11 4095) (and-ri 11 -4096)
+    (add-ri 11 262144) (add-rr 11 10)))
+
+;; Last fallible spawn step, after charging the full reserve. Return and install the stable handle or
+;; zero on failure. The caller owns rollback and publication; no user execution until first dispatch.
+(def- xa-acr-win-create-fiber (acc)
+  (let ((bad ".Lacr_win_create_failed"))
+    (xa-asm acc
+      (label "rt_acr_win_create_fiber") (sub-ri 4 40)
+      (test-rr 7 7) (jcc "e" bad) (test-ri 7 7) (jcc "ne" bad)
+      (mov-rm 0 7 24) (test-rr 0 0) (jcc "ne" ".Lacr_win_create_bad")
+      (mov-mi64 7 40 0) (mov-mi64 7 48 0) (xa-acr-win-stack-span bad)
+      ;; Commit round_up(U + H + 64 KiB, 64 KiB), then one more 64 KiB for reserve, at most 4 GiB.
+      (add-ri 11 131071) (and-ri 11 -65536) (cmp-rr 6 11) (jcc "ne" bad)
+      (add-ri 11 65536) (cmp-rr 2 11) (jcc "ne" bad) (mov-ri 0 4294967296) (cmp-rr 2 0) (jcc "a" bad)
+      (mov-rr 1 6) (mov-ri 8 1) (lea-rip 9 "rt_acr_win_actor_start") (mov-mr 4 32 7)
+      (call "CreateFiberEx") (mov-mr 7 24 0) (add-ri 4 40) (ret)
+      (label bad) (xor-rr32 0 0) (add-ri 4 40) (ret)
+      (xa-acr-win-fiber-fatal ".Lacr_win_create_bad" 125))))
+
+;; Reap only after terminal handback and borrow drain, before detaching act+32. Consume the handle
+;; once, on the owning scheduler. Never delete the running fiber or use a stack bound as a handle.
+(def- xa-acr-win-delete-fiber (acc)
+  (let ((bad ".Lacr_win_delete_bad"))
+    (xa-asm acc
+      (label "rt_acr_win_delete_fiber") (sub-ri 4 40)
+      (test-rr 7 7) (jcc "e" bad) (test-ri 7 7) (jcc "ne" bad)
+      (test-rr 15 15) (jcc "e" bad) (test-ri 15 7) (jcc "ne" bad)
+      (mov-rm 8 15 122896) (test-rr 8 8) (jcc "e" bad) (test-ri 8 7) (jcc "ne" bad)
+      (cmp-rm 15 8 48) (jcc "ne" bad)
+      ;; The scheduler drains borrows synchronously before clearing its outgoing actor slot.
+      (cmp-rm 7 8 88) (jcc "ne" bad) (mov-rm 9 7 32) (test-rr 9 9) (jcc "e" bad) (test-ri 9 7) (jcc "ne" bad)
+      (cmp-rm 8 9 122896) (jcc "ne" bad) (cmp-rm 7 9 122888) (jcc "ne" bad)
+      (mov-rm 0 9 122928) (sub-ri 0 3) (cmp-ri 0 1) (jcc "a" bad)
+      (mov-rm 1 7 24) (test-rr 1 1) (jcc "e" bad) (cmp-rm 1 8 40) (jcc "e" bad)
+      (mov-mi64 7 24 0) (call "DeleteFiber") (mov-mi64 7 40 0) (mov-mi64 7 48 0)
+      (add-ri 4 40) (ret) (xa-acr-win-fiber-fatal bad 125))))
+
+;; Fixed nofp native frame: home 0..31, SEH-visible XMM6..15 at 32..191, aligned FP image 192..703,
+;; callback argument 704, low/high 712/720, scratch 728, MEMORY_BASIC_INFORMATION 736..783, pad 8.
+(def- xa-acr-win-start-frame (name acc)
+  (xa-asm acc
+    (label name) (push 3) (push 5) (push 7) (push 6) (push 12) (push 13) (push 14) (push 15)
+    (sub-ri 4 792) (xa-be-x64-win64-save-xmms 6)
+    (lea-rm 11 4 192) (fxsave64-m 11) (mov-mr 4 704 1)
+    ;; End the GC frame chain only AFTER saving native rbp. No SET_FPREG on either bridge.
+    (xor-rr32 5 5) (mov-ri 3 7) (mov-ri 14 7)))
+
+;; Both native starts use a fresh initialized TC, with the heap cursor at nursery start.
+(def- xa-acr-win-start-roots (tc-off bad acc)
+  (xa-asm acc
+    (mov-rm 15 1 tc-off) (test-rr 15 15) (jcc "e" bad) (test-ri 15 7) (jcc "ne" bad)
+    (cmp-rm 15 15 0) (jcc "ne" bad) (mov-rm 12 15 16) (mov-rm 13 15 24)))
+
+;; Require a real TIB stack containing the aligned post-prologue anchor, not just a plausible span.
+(def- xa-acr-win-start-limits (bad acc)
+  (xa-asm acc
+    (mov-mi64 4 712 0) (mov-mi64 4 720 0) (lea-rm 1 4 712) (lea-rm 2 4 720)
+    (call "GetCurrentThreadStackLimits") (mov-rm 8 4 712) (test-rr 8 8) (jcc "e" bad)
+    (cmp-rr 4 8) (jcc "be" bad) (cmp-rm 4 4 720) (jcc "ae" bad)))
+
+;; CreateThread receives w in rcx. The parent initializes w+48 and retains w through join. Only
+;; worker_entry publishes ready (+1); failed startup publishes -1 and wakes the same 64-bit word.
+(def- xa-acr-win-scheduler-start (acc)
+  (let ((bad ".Lacr_win_start_failed"))
+    (xa-asm acc
+      (xa-acr-win-start-frame "rt_acr_win_scheduler_start") (xa-acr-win-start-roots 48 bad)
+      (mov-mi64 15 122888 0) (mov-mr 15 122896 1) (mov-mi64 1 40 0)
+      (xa-acr-win-start-limits bad)
+      (mov-rr 0 4) (sub-rr 0 8) (cmp-ri 0 131072) (jcc "b" bad)
+      (add-ri 8 65536) (mov-mr 15 504 8)
+      (mov-rm 1 4 704) (mov-ri 2 1) (call "ConvertThreadToFiberEx") (test-rr 0 0) (jcc "e" bad)
+      (mov-rm 7 4 704) (mov-mr 7 40 0) (call "rt_acr_worker_entry")
+      ;; Stop must return on the original scheduler after the last actor handback.
+      (call "ConvertFiberToThread") (mov-rr32 0 0) (test-rr 0 0) (jcc "e" ".Lacr_win_convert_bad")
+      (mov-rm 1 4 704) (mov-mi64 1 40 0) (xor-rr32 0 0) (jmp ".Lacr_win_start_ret")
+      (label bad) (mov-rm 1 4 704) (add-ri 1 64) (mov-mi64 1 0 -1) (call "WakeByAddressAll") (mov-ri 0 1)
+      (label ".Lacr_win_start_ret") (lea-rm 11 4 192) (fxrstor64-m 11) (xa-be-x64-win64-restore-xmms 6)
+      (add-ri 4 792) (pop 15) (pop 14) (pop 13) (pop 12) (pop 6) (pop 7) (pop 5) (pop 3) (ret)
+      (xa-acr-win-fiber-fatal ".Lacr_win_convert_bad" 125))))
+
+;; First entry only. Require the entire interval down through an extra page to lie in a single
+;; committed PAGE_READWRITE region (no PAGE_GUARD). Query from the low end; reject short results.
+(def- xa-acr-win-actor-stack (bad acc)
+  (xa-asm acc
+    (xa-acr-win-start-limits bad) (xa-acr-win-stack-span bad)
+    (mov-rr 1 4) (sub-rr 1 11) (jcc "b" bad) (sub-ri 1 4096) (jcc "b" bad) (cmp-rr 1 8) (jcc "b" bad)
+    (mov-mr 4 728 1) (lea-rm 2 4 736) (mov-ri 8 48) (call "VirtualQuery") (cmp-ri 0 48) (jcc "ne" bad)
+    (mov-rm32 0 4 768) (cmp-ri 0 4096) (jcc "ne" bad) (mov-rm32 0 4 772) (cmp-ri 0 4) (jcc "ne" bad)
+    (mov-rm 9 4 728) (mov-rm 0 4 736) (cmp-rr 0 9) (jcc "a" bad)
+    (mov-rr 8 4) (sub-rr 8 0) (cmp-rm 8 4 760) (jcc "ae" bad)
+    ;; Publish bounds and guard only after validation. They are never heap or allocation bases.
+    (mov-rm 7 4 704) (mov-mr 7 40 9) (mov-rr 8 4) (sub-rr 8 9) (mov-mr 7 48 8)
+    (mov-rrip 10 "acr_stack_bytes") (mov-rr 0 4) (sub-rr 0 10) (mov-mr 15 504 0)))
+
+;; CreateFiberEx receives act in rcx. Failed first entry is already published: hand back reason 4
+;; without allocating. The scheduler reaps the unentered argument and settles any future exactly once.
+(def- xa-acr-win-actor-start (acc)
+  (let ((bad ".Lacr_win_unentered") (fatal ".Lacr_win_actor_bad"))
+    (xa-asm acc
+      (xa-acr-win-start-frame "rt_acr_win_actor_start") (xa-acr-win-start-roots 32 fatal)
+      (cmp-rm 1 15 122888) (jcc "ne" fatal) (xa-acr-win-actor-stack bad)
+      (call "rt_acr_actor_entry") (jmp fatal)
+      (label bad) (mov-mi64 15 122928 4) (mov-rm 7 15 122888) (add-ri 7 24)
+      (mov-rm 8 15 122896) (mov-rm 6 8 40) (mov-rm 2 8 48) (call "rt_acr_ctx_switch")
+      ;; Returning from a fiber proc exits its OS thread. A terminal fiber must never resume.
+      (xa-acr-win-fiber-fatal fatal 124))))
+
+;; Test-only forward normalized IR. No synthesized stack, Unix trampoline or GS access on this route.
+(def- xa-acr-win-fiber-ir ()
+  (reverse (->> nil (xa-acr-win-switch) (xa-acr-win-create-fiber) (xa-acr-win-delete-fiber)
+             (xa-acr-win-scheduler-start) (xa-acr-win-actor-start))))

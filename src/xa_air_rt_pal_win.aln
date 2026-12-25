@@ -1,6 +1,6 @@
 ;;; src/xa_air_rt_pal_win.aln -- Win32 OS Platform Abstraction Layer (kernel32 / ws2_32 / bcrypt)
 ;;;
-;;; Overrides all POSIX/Linux rt_pal_* and rt_lib_* routines on x86-64-pc-windows-msvc using
+;;; The stock PAL overrides POSIX/Linux rt_pal_* and rt_lib_* routines on x86-64-pc-windows-msvc using
 ;;; standard public Win32 APIs (kernel32.lib, ws2_32.lib, bcrypt.lib; zero Synchronization.lib,
 ;;; zero pthread_*, zero Linux syscalls).
 ;;;
@@ -340,6 +340,115 @@
         (call-ext-raw-void "AcquireSRWLockExclusive" 0 srw)
         ($x9 (w (load i64 wc 0)) (if (> w 0) (call-ext-raw-void "WakeAllConditionVariable" 0 cv))
           (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw) (if (< w count) (ret w) (ret count)))))))
+
+;; ACR only. Native main initializes the existing frequency slot before any clock use or worker startup.
+;; The frequency bound guarantees (ticks % frequency) * 10^9 fits in a signed word.
+(def- xa-acr-win-clock-routines ()
+  '((routine "rt_acr_win_wait_fatal" () -> (i64) (attrs noguard no-tc)
+      ;; sys-void discards errors. Never let a broken clock or wait API turn into a scheduler spin.
+      (call-ext-raw-void "RaiseFailFastException" 0 0 0 0)
+      (ret -5))
+    (routine "rt_acr_win_clock_init" () -> (i64) (attrs noguard no-tc)
+      (let ((fp ptr (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1032))) (buf ptr (alloca 8)))
+        (if (!= (load-acq i64 fp 0) 0) (ret 0))
+        (if (== (zext i64 (trunc i32 (call-ext-raw "QueryPerformanceFrequency" 0 (ptr->i64 buf)))) 0) (ret -5))
+        (let ((freq i64 (load i64 buf 0)))
+          (if (or (<= freq 0) (> freq 9223372037)) (ret -5))
+          (store-rel i64 fp 0 freq)
+          (ret 0))))
+    (routine "rt_acr_now_ns" () -> (i64) (attrs noguard no-tc)
+      (let ((freq i64 (load-acq i64 (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1032)) 0)) (buf ptr (alloca 8)))
+        (if (<= freq 0) (tailcall "rt_acr_win_wait_fatal"))
+        (if (== (zext i64 (trunc i32 (call-ext-raw "QueryPerformanceCounter" 0 (ptr->i64 buf)))) 0)
+          (tailcall "rt_acr_win_wait_fatal"))
+        (let ((ticks i64 (load i64 buf 0)))
+          (if (< ticks 0) (tailcall "rt_acr_win_wait_fatal"))
+          (let ((sec i64 (sdiv ticks freq)) (ns i64 (sdiv (* (srem ticks freq) 1000000000) freq)))
+            (if (or (> sec 9223372036) (and (== sec 9223372036) (> ns 854775807))) (tailcall "rt_acr_win_wait_fatal"))
+            (ret (+ (* sec 1000000000) ns))))))
+    (routine "rt_acr_wall_sec" () -> (i64) (attrs noguard no-tc)
+      (let ((ft ptr (alloca 8)))
+        (call-ext-raw-void "GetSystemTimePreciseAsFileTime" 0 (ptr->i64 ft))
+        ;; Reject pre-epoch and high-bit FILETIME values. Divide before any scaling to nanoseconds.
+        (let ((raw i64 (load i64 ft 0)))
+          (if (< raw 116444736000000000) (ret -1))
+          (ret (sdiv (- raw 116444736000000000) 10000000)))))))
+
+;; Wait only on retained, naturally aligned words. Success and spurious wakes both return to the
+;; caller's predicate loop; only a premature ERROR_TIMEOUT retries here, against the same deadline.
+(def- xa-acr-win-address-routines ()
+  '((routine "rt_acr_win_snapshot" ((addr i64) (width i64)) -> (i64) (attrs noguard no-tc)
+      (if (== width 8) (ret (load-acq i64 (i64->ptr addr) 0)))
+      (ret (zext i64 (load-acq i32 (i64->ptr addr) 0))))
+    (routine "rt_acr_win_wait_until" ((addr i64) (expected i64) (deadline i64) (width i64)) -> (i64) (attrs noguard no-tc)
+      (if (or (== addr 0) (and (!= width 4) (!= width 8)) (!= (and addr (- width 1)) 0) (< deadline -1)) (ret -22))
+      (let ((cmp ptr (alloca 8)) (want i64 (if (== width 8) expected (and expected 4294967295))))
+        (store i64 cmp 0 want)
+        (while (== 1 1)
+          (if (!= (call "rt_acr_win_snapshot" addr width) want) (ret -11))
+          (let ((ms i64 4294967295))
+            (if (>= deadline 0)
+              (let ((left i64 (- deadline (call "rt_acr_now_ns"))))
+                (if (<= left 0) (ret -110))
+                (set! ms (if (> left 4294967294000000) 4294967294 (sdiv (+ left 999999) 1000000)))))
+            (if (!= (zext i64 (trunc i32 (call-ext-raw "WaitOnAddress" 0 addr (ptr->i64 cmp) width ms))) 0)
+              (ret (if (== (call "rt_acr_win_snapshot" addr width) want) -11 0)))
+            (let ((err i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+              (if (or (!= err 1460) (< deadline 0)) (tailcall "rt_acr_win_wait_fatal")))))
+        (ret -5)))
+    (routine "rt_acr_win_wait_relative" ((addr i64) (expected i64) (ns i64) (width i64)) -> (i64) (attrs noguard no-tc)
+      (if (< ns -1) (ret -22))
+      (if (<= ns 0) (tailcall "rt_acr_win_wait_until" addr expected ns width))
+      (let* ((now i64 (call "rt_acr_now_ns")) (cap i64 9223372036854775807)
+             (deadline i64 (if (> ns (- cap now)) cap (+ now ns))))
+        (tailcall "rt_acr_win_wait_until" addr expected deadline width)))))
+
+;; Do not mask away unknown flags, including CLOCK_REALTIME. Only WAIT_BITSET_PRIVATE with all
+;; bits accepts an absolute QPC deadline. A null timespec, unlike {0,0}, means no deadline.
+(def- xa-acr-win-futex-routines ()
+  '((routine "rt_acr_win_futex" ((addr i64) (op i64) (val i64) (ts i64) (mask i64) (width i64)) -> (i64) (attrs noguard no-tc)
+      (if (or (== op 1) (== op 129))
+        (progn
+          (if (!= (and addr (- width 1)) 0) (ret -22))
+          (tailcall "rt_pal_futex_wake" addr val)))
+      (if (and (!= op 0) (!= op 128) (!= op 137)) (ret -38))
+      (if (and (== op 137) (!= mask -1) (!= mask 4294967295)) (ret -22))
+      (if (== ts 0) (tailcall "rt_acr_win_wait_until" addr val -1 width))
+      (let* ((tp ptr (i64->ptr ts)) (sec i64 (load i64 tp 0)) (nsec i64 (load i64 tp 8)))
+        (if (or (< sec 0) (< nsec 0) (>= nsec 1000000000)) (ret -22))
+        (let ((ns i64 (if (or (> sec 9223372036) (and (== sec 9223372036) (> nsec 854775807)))
+                          9223372036854775807 (+ (* sec 1000000000) nsec))))
+          (if (== op 137) (tailcall "rt_acr_win_wait_until" addr val ns width))
+          (tailcall "rt_acr_win_wait_relative" addr val ns width))))
+    (routine "rt_acr_win_sys_futex" ((addr i64) (op i64) (val i64) (ts i64) (u2 i64) (v3 i64)) -> (i64) (attrs noguard no-tc)
+      (tailcall "rt_acr_win_futex" addr op val ts v3 8))))
+
+;; Replace these names only in the ACR stock-raw overlay. Shared DWORD sites retain their width;
+;; full sequence sites instead call rt_acr_win_sys_futex. Publishers update the word before waking.
+(def- xa-acr-win-wait-pal-routines ()
+  '((routine "rt_pal_clock_ns" () -> (i64) (attrs noguard no-tc) (tailcall "rt_acr_now_ns"))
+    (routine "rt_pal_futex_wait" ((addr i64) (expected i64) (timeout_ns i64)) -> (i64) (attrs noguard no-tc)
+      (tailcall "rt_acr_win_wait_relative" addr expected timeout_ns 4))
+    (routine "rt_pal_futex_wake" ((addr i64) (count i64)) -> (i64) (attrs noguard no-tc)
+      (if (or (== addr 0) (!= (and addr 3) 0) (< count 0)) (ret -22))
+      (if (== count 1) (call-ext-raw-void "WakeByAddressSingle" 0 addr))
+      (if (> count 1) (call-ext-raw-void "WakeByAddressAll" 0 addr))
+      ;; No waiter count is available. Callers must not depend on one.
+      (ret 0))
+    (routine "rt_pal_sys_futex" ((addr i64) (op i64) (val i64) (ts i64) (u2 i64) (v3 i64)) -> (i64) (attrs noguard no-tc)
+      (tailcall "rt_acr_win_futex" addr op val ts v3 4))))
+
+;; Select these alongside the PAL replacements, instead of the Unix ACR clock definitions.
+(def- xa-acr-win-wait-extra-routines ()
+  (xa-append-fast (xa-acr-win-clock-routines) (xa-append-fast (xa-acr-win-address-routines) (xa-acr-win-futex-routines))))
+
+;; Construct the complete overlay only for the internal Windows ACR builder.
+(def- xa-acr-win-wait-routines ()
+  (xa-append-fast (xa-acr-win-wait-pal-routines) (xa-acr-win-wait-extra-routines)))
+
+;; Keep the synchronization imports out of stock Windows programs and their allowlist.
+(def- xa-acr-win-wait-import-names ()
+  (xa-air-rt-pal-ext-names-loop (xa-acr-win-wait-routines) nil))
 
 ;; Initialize Winsock and translate PAL socket handles, addresses, and flags.
 (def- xa-air-rt-pal-win-socket-helpers ()

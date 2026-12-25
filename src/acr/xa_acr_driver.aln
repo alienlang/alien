@@ -115,6 +115,69 @@
   (let ((stock-raw (xa-air-rt-full-raw-and-lbl-map-for td)))
     (cons (xa-acr-validate-manifest-with-stock man stock-raw) stock-raw)))
 
+;; Verify all overlay bodies against the selected signatures, including dormant routines.
+(def- xa-acr-win-check-overlay (forms sigs)
+  (let* ((all (xa-air-l-fix-effects-opts (xa-air-rt-lower-routines forms (xa-tgt-lookup "win64") sigs) t))
+         (ver (xa-air-verify-mod-opts (xa-air-mk-mod "win64_overlay" nil all '("privileged")) t)))
+    (if (car ver) t (error (cat "acr-coff: invalid Windows overlay: " (xa-be-x64-join-errs (cadr ver)))))))
+
+;; No synchronous stock socket polling is available to an actor. A nonblocking readiness
+;; probe reports not-ready; explicit poll reports unsupported rather than blocking a worker.
+(def- xa-acr-win-stock-overlay ()
+  (xa-append-fast (xa-acr-win-wait-routines)
+    '((routine "rt_pal_poll" ((fds i64) (nfds i64) (timeout_ms i64)) -> (i64) (attrs noguard) (ret -38))
+      (routine "rt_win_sock_ready" ((s i64) (want i64)) -> (i64) (attrs noguard) (ret 0)))))
+
+;; Index each routine entry alias under the canonical parameter and result types.
+(def- xa-acr-put-entry-aliases (aliases sig acc)
+  (if (null aliases) acc
+    (xa-acr-put-entry-aliases (cdr aliases) sig (put acc (car aliases) (list (car aliases) (cadr sig) (nth 2 sig))))))
+
+;; Retain parameter and result types for every non-variadic routine and entry alias across
+;; a module boundary, where the normal AIR signature map contains only canonical results.
+(def- xa-acr-win-overlay-abis (forms acc)
+  (if (null forms) acc
+    (let* ((hdr (xa-air-rt-parse-routine-hdr (car forms))) (name (car hdr)))
+      (if (xa-air-rt-variadic-rt-p name)
+        (xa-acr-win-overlay-abis (cdr forms) acc)
+        (let ((sig (list name (xa-o2-collect-rhss (cadr hdr) nil) (nth 2 hdr)))
+              (aliases (xa-acr-collect-entry-aliases (nth 3 hdr) nil)))
+          (xa-acr-win-overlay-abis (cdr forms) (xa-acr-put-entry-aliases aliases sig (put acc name sig))))))))
+
+;; Populate lowering return signatures for every (entry ...) alias before AIR lowering.
+(def- xa-acr-put-entry-rets (aliases rets acc)
+  (if (null aliases) acc (xa-acr-put-entry-rets (cdr aliases) rets (put acc (car aliases) rets))))
+
+(def- xa-acr-win-alias-rets (forms sigs)
+  (if (null forms) sigs
+    (let* ((hdr (xa-air-rt-parse-routine-hdr (car forms)))
+           (aliases (xa-acr-collect-entry-aliases (nth 3 hdr) nil)))
+      (xa-acr-win-alias-rets (cdr forms) (xa-acr-put-entry-rets aliases (nth 2 hdr) sigs)))))
+
+;; Build the private Win64 stock snapshot before manifest validation. Merge before indexing:
+;; old wait bodies and their imports must not survive as hidden roots after replacement.
+(def- xa-acr-win-prepare-manifest-td (man td)
+  (let* ((base (xa-air-rt-full-merged-forms-for td))
+         (overlay (xa-acr-win-stock-overlay))
+         (forms (xa-air-rt-merge-routines base overlay))
+         (dr (xa-air-rt-split-mod-items forms nil nil))
+         (ix (xa-air-rt-raw-build-maps-and-lbls (cdr dr) (map) (map) (xa-air-rt-default-sigs) nil (map)))
+         (ret-sigs (xa-acr-win-alias-rets (cdr dr) (nth 2 ix)))
+         (_checked (xa-acr-win-check-overlay overlay ret-sigs))
+         (stock (list (car dr) (cdr dr) ret-sigs (xa-air-rt-add-tramp-lbls (nth 4 ix)) ix
+                      (xa-acr-win-overlay-abis (cdr dr) (map)))))
+    (cons (xa-acr-validate-manifest-with-stock man stock) stock)))
+
+;; Use the exact snapshot checked above, including the separate DWORD and ACR sequence wait paths.
+;; This route is for standalone COFF only, without compact-library aliases or a template table.
+(def- xa-acr-win-lower-stock (td stock roots)
+  (let* ((ix (nth 4 stock))
+         (work (xa-rev-prepend (nth 3 ix) (xa-rev-prepend (xa-air-rt-shake-core-roots) roots)))
+         (vis (xa-air-rt-raw-worklist work (map) (nth 1 ix) (car ix) td (xa-air-rt-bclo-table)))
+         (kept (xa-air-rt-raw-filter-forms-cached (nth 1 stock) vis (map) nil nil))
+         (fns (xa-air-rt-lower-routines kept td (nth 2 stock))))
+    (list (xa-air-mk-mod "xa_rt_full" (car stock) fns '("privileged")) (nth 3 stock) vis)))
+
 ;; Index trusted stock symbols once and pass the same snapshot to validation and runtime lowering.
 ;; Returns (validation-result . stock-raw), so no caller can supply a competing stock symbol set.
 (def xa-acr-prepare-manifest (man) (xa-acr-prepare-manifest-td man "x86-64"))

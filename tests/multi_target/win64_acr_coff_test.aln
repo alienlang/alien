@@ -1,0 +1,574 @@
+;;; Linked only into compiler_concat_test. These deliberately incomplete actor bodies test
+;;; object construction and reachability, not execution. Never expose the fixture to a CLI.
+
+;; Require the intended verifier failure, not just any error from the fixture.
+(def- xa-win64-acr-cfg-check (ir expected) !try
+  (let* ((returning (xa-sb-put "rt_err_user" t (map)))
+         (r (xa-try (lambda () (xa-acr-verify-post-ra-cfg-norm-pfx-returning "cfg" ir (map) t "" returning)))))
+    (if (if expected
+          (and (eq (at r 0) 'err) (xa-acr-p-starts-with-p (at r 1) expected))
+          (and (eq (at r 0) 'ok) (eq (car (at r 1)) t)))
+      t
+      (error (cat "wrong returning-trap CFG result: " (format-sexp (list ir expected r)))))))
+
+;; The only back edge goes through the error producer and pending-tag branch to a local catch.
+(def xa-win64-acr-cfg-cases () !try
+  (let* ((cycle "acr-cfg: poll-free cycle detected in cfg at block ")
+         (jump "acr-cfg: returning trap jump in cfg -> rt_err_user")
+         (missing "acr-cfg: missing returning trap continuation for rt_err_user")
+         (head '((0 "xfn_win_cfg") (9 "rt_err_user") (10 10 0) (5 "ne" ".Lcatch") (21) (0 ".Lcatch")))
+         (bare (xa-append-fast head '((7 "xfn_win_cfg"))))
+         (polled (xa-append-fast head '((9 "rt_acr_poll") (7 "xfn_win_cfg"))))
+         (bypass (xa-append-fast head '((10 11 0) (5 "e" ".Lacr_p_xfn_win_cfg_0") (9 "rt_acr_poll") (7 "xfn_win_cfg")))))
+    ;; The old terminal ABI cuts exactly this cycle, in GS and r15 modes alike.
+    (if (and (car (xa-acr-verify-post-ra-cfg-norm "cfg" bare (map) nil))
+             (car (xa-acr-verify-post-ra-cfg-norm "cfg" bare (map) t)))
+      t
+      (error "stock trap classification changed"))
+    (xa-win64-acr-cfg-check bare cycle)
+    (xa-win64-acr-cfg-check polled nil)
+    (xa-win64-acr-cfg-check (xa-acr-inline-poll-x64 polled "cfg" t) nil)
+    (xa-win64-acr-cfg-check (xa-acr-inline-poll-x64 polled "cfg" nil) cycle)
+    ;; Jumping straight to the slow stub skips the decrement. Its resume jump must remain visible.
+    (xa-win64-acr-cfg-check (xa-acr-inline-poll-x64 bypass "cfg" t) cycle)
+    ;; A poll on the cold edge does not cover the normal fallthrough.
+    (xa-win64-acr-cfg-check '((0 ".Ltop") (9 "rt_err_user") (10 10 0) (6 "ne" ".Lcold") (8 ".Ltop")
+                              (0 ".Lcold") (9 "rt_acr_poll") (21)) cycle)
+    ;; Resolve defined labels before classifying external trap jumps.
+    (xa-win64-acr-cfg-check '((0 ".Ltop") (7 "rt_err_user") (0 "rt_err_user") (7 ".Ltop")) cycle)
+    (xa-win64-acr-cfg-check '((9 "rt_acr_poll") (7 "rt_err_user")) jump)
+    (xa-win64-acr-cfg-check '((5 "ne" "rt_err_user") (21)) jump)
+    (xa-win64-acr-cfg-check '((9 "rt_err_user") (75)) missing)
+    (xa-win64-acr-cfg-check '((9 "rt_err_user") (0 ".Lafter") (51) (75)) missing)
+    (xa-win64-acr-cfg-check '((9 "rt_err_user")) missing)
+    (xa-win64-acr-cfg-check '((0 ".Ltop") (9 "rt_gc_oom") (7 ".Ltop")) nil)))
+
+;; Exercise the real callback, wait and GC edges while keeping the fixture free of user I/O.
+(def- xa-win64-acr-test-manifest (extra)
+  (xa-acr-mk-manifest "win64_acr_test"
+    '((routine "rt_acr_worker_entry" ((w i64)) -> () (attrs noguard)
+        ;; Force a multi-page frame and keep both DWORD wrappers and the full sequence wrapper live.
+        (let ((buf ptr (alloca 9000)))
+          (call-void "rt_pal_futex_wait" (ptr->i64 buf) 0 0)
+          (call-void "rt_pal_sys_futex" (+ w 64) 128 1 0 0 0)
+          (call-void "rt_acr_win_sys_futex" (+ w 72) 128 1 0 0 0) (ret)))
+      (routine "rt_acr_actor_entry" () -> () (attrs noguard) (ret))
+      (routine "rt_acr_gc_run" () -> () (attrs noguard) (call-void "rt_gc_run") (ret))
+      (routine "rt_acr_poll_slow" () -> () (attrs noguard) (ret))
+      (routine "rt_acr_dormant" () -> () (attrs noguard) (ret)))
+    (xa-acr-parse-sigs "rt_acr_worker_entry:i: rt_acr_actor_entry:: rt_acr_gc_run:: rt_acr_poll_slow:: rt_acr_dormant::")
+    nil extra (xa-acr-win-fiber-sigs)
+    '((0 "acr_stack_bytes") (46 262144) (0 "acr_max_frame") (46 0))
+    '("acr_stack_bytes" "acr_max_frame") nil))
+
+;; Give each structural assertion a local diagnostic, without dumping the whole binary on failure.
+(def- wac-check (ok why) (if ok t (error (cat "Windows ACR COFF: " why))))
+
+;; Only a rejection from the specified gate counts. Never print a successfully returned object.
+(def- wac-fails (prefix r)
+  (if (and (eq (at r 0) 'err) (xa-acr-p-starts-with-p (at r 1) prefix)) t
+    (error (cat "expected " prefix ", got " (if (eq (at r 0) 'err) (at r 1) "acceptance")))))
+
+;; Test the internal entry directly, including the opt-notes return shape, never the release CLI.
+(def- wac-build (forms man o2) (!jit !io !try)
+  (let ((r (xa-acr-compile-win64-obj forms (xa-tgt-lookup "win64") o2 65536 "off" o2 man (xa-acr-win-fiber-ir))))
+    (wac-check (or (not o2) (pairp (nth 1 r))) "missing optimized user AIR")
+    (car (if o2 (car r) r))))
+
+;; Read the actual COFF records, independently of the emitter and without an external object reader.
+;; Index relocations by section-relative offset, retaining symbol indices (including auxiliary slots).
+(def- wac-relocs (s p n m)
+  (if (= n 0) m
+    (let ((off (xa-fs-rd-u32-le s p)))
+      (wac-check (not (has m off)) "duplicate relocation")
+      (wac-relocs s (+ p 10) (- n 1)
+        (put m off (cons (xa-fs-rd-u32-le s (+ p 4)) (xa-fs-rd-u16-le s (+ p 8))))))))
+
+;; Return (section bytes, relocation index, one-based section number) for a short section name.
+(def- wac-section (s name i)
+  (let ((p (+ 20 (* i 40))))
+    (wac-check (< i (xa-fs-rd-u16-le s 2)) (cat "missing section " name))
+    (if (not (equal name (xa-fs-rd-cstr (sub s p (+ p 8)) 0))) (wac-section s name (+ i 1))
+      (let* ((start (xa-fs-rd-u32-le s (+ p 20))) (end (+ start (xa-fs-rd-u32-le s (+ p 16))))
+             (rp (xa-fs-rd-u32-le s (+ p 24))) (nr (xa-fs-rd-u16-le s (+ p 32))))
+        (wac-check (and (<= end (len s)) (<= (+ rp (* nr 10)) (len s))) (cat "truncated " name))
+        (vec (sub s start end) (wac-relocs s rp nr (map)) (+ i 1))))))
+
+;; Short names occupy eight bytes inline. Long names are offsets relative to the string table length word.
+(def- wac-symbols (s base n i text syms starts slots)
+  (if (= i n) (vec syms starts slots)
+    (let* ((p (+ base (* i 18))) (sec (xa-fs-rd-u16-le s (+ p 12))) (val (xa-fs-rd-u32-le s (+ p 8)))
+           (nm (if (= (xa-fs-rd-u32-le s p) 0)
+                 (xa-fs-rd-cstr s (+ base (* n 18) (xa-fs-rd-u32-le s (+ p 4))))
+                 (xa-fs-rd-cstr (sub s p (+ p 8)) 0)))
+           (fn (and (= sec text) (= (xa-fs-rd-u16-le s (+ p 14)) 32)))
+           (next (+ i 1 (byte s (+ p 17)))))
+      (wac-check (<= next n) "invalid auxiliary symbol count")
+      (wac-symbols s base n next text (put syms nm (vec val sec i))
+        (if fn (put starts val t) starts) (if (string-eq-at nm 0 "xq_") (put slots val sec) slots)))))
+
+;; The end of a bridge must cover its cold fatal tail, not merely its first ret.
+(def- wac-ends (starts end m)
+  (if (null starts) m (wac-ends (cdr starts) (car starts) (put m (car starts) end))))
+
+;; Unwinding uses ordered, nonoverlapping runtime-function records. A valid entry cannot mask a
+;; second, conflicting range that happens to appear later in the table.
+(def- wac-ranges (pd p prev limit acc)
+  (if (= p (len pd)) acc
+    (let ((start (xa-fs-rd-u32-le pd p)) (end (xa-fs-rd-u32-le pd (+ p 4))))
+      (wac-check (and (<= prev start) (< start end) (<= end limit)) "overlapping or invalid runtime function")
+      (wac-ranges pd (+ p 12) end limit (put acc start p)))))
+
+;; Bundle .text, symbol and function indices, relocations, .pdata, .xdata, quote slots and unwind index.
+(def- wac-read (s)
+  (wac-check (and (> (len s) 20) (= (xa-fs-rd-u16-le s 0) 34404) (= (xa-fs-rd-u16-le s 16) 0)) "AMD64 COFF header")
+  (let* ((text (wac-section s ".text" 0)) (pd (wac-section s ".pdata" 0)) (xd (wac-section s ".xdata" 0))
+         (ix (wac-symbols s (xa-fs-rd-u32-le s 8) (xa-fs-rd-u32-le s 12) 0 (at text 2) (map) (map) (map)))
+         (ends (wac-ends (reverse (xa-obj-elf-sort-ints (map-keys (at ix 1)))) (len (at text 0)) (map))))
+    (wac-check (and (= (at (get (at ix 0) ".text") 1) (at text 2)) (= (at (get (at ix 0) ".xdata") 1) (at xd 2)))
+      "section symbol mismatch")
+    (wac-check (and (= (fxmod (len (at pd 0)) 12) 0) (= (* 4 (len (at pd 1))) (len (at pd 0))))
+      ".pdata record or relocation count")
+    (let ((pidx (wac-ranges (at pd 0) 0 0 (len (at text 0)) (map))))
+      (vec (at text 0) (at ix 0) ends (at text 1) (at pd 0) (at pd 1) (at xd 0) (at ix 2) pidx))))
+
+;; Resolve an actual function symbol, not a coincidentally retained string or import.
+(def- wac-start (o name)
+  (let ((sym (get (at o 1) name)))
+    (wac-check (and sym (= (at sym 1) (at (get (at o 1) ".text") 1)) (has (at o 2) (at sym 0))) (cat "function " name))
+    (at sym 0)))
+
+;; Compare a short, independently specified AMD64 or UNWIND_INFO encoding at a known position.
+(def- wac-at (s p hex) (and (>= p 0) (string-eq-at s p (xa-xis-hex-to-bytes hex 0 (len hex) nil))))
+
+;; Displacements are signed and relative to the end of the immediate.
+(def- wac-target (text p)
+  (let ((n (xa-fs-rd-u32-le text p))) (+ p 4 (if (< n 2147483648) n (- n 4294967296)))))
+
+;; Internal edges are fixed up in .text; imports instead need a zero-addend AMD64_REL32 relocation.
+(def- wac-edge-at (o p op sym)
+  (let ((rel (get (at o 3) (+ p 1))) (text (at o 0)))
+    (and (= (byte text p) op)
+         (if (= (at sym 1) 0)
+           (and (equal rel (cons (at sym 2) 4)) (= (xa-fs-rd-u32-le text (+ p 1)) 0))
+           (and (null rel) (= (wac-target text (+ p 1)) (at sym 0)))))))
+
+;; Within just this function require a unique call or tail jump to the specified symbol.
+(def- wac-edge-loop (o p end op sym found why)
+  (cond
+    ((> (+ p 5) end) (wac-check found why) found)
+    ((wac-edge-at o p op sym)
+     (wac-check (null found) (cat "duplicate " why))
+     (wac-edge-loop o (+ p 5) end op sym p why))
+    (t (wac-edge-loop o (+ p 1) end op sym found why))))
+
+;; Distinguish defined text targets from native imports even when both have the expected spelling.
+(def- wac-edge (o from to op imported)
+  (let ((p (wac-start o from)) (sym (get (at o 1) to)) (why (cat from " -> " to)))
+    (wac-check (if imported (and sym (= (at sym 1) 0)) (numberp (wac-start o to))) why)
+    (wac-edge-loop o p (get (at o 2) p) op sym nil why)))
+
+;; Check all three ADDR32NB relocations, including which section each addend is relative to.
+(def- wac-unwind (o name)
+  (let* ((pd (at o 4)) (rs (at o 5)) (syms (at o 1)) (start (wac-start o name)) (p (get (at o 8) start)))
+    (wac-check (and (numberp p) (<= (+ p 12) (len pd)) (= (xa-fs-rd-u32-le pd p) start)) (cat "missing .pdata: " name))
+    (let ((text (cons (at (get syms ".text") 2) 3)) (xd (cons (at (get syms ".xdata") 2) 3))
+          (off (xa-fs-rd-u32-le pd (+ p 8))))
+      (wac-check (and (equal (get rs p) text) (equal (get rs (+ p 4)) text) (equal (get rs (+ p 8)) xd)
+                      (= (xa-fs-rd-u32-le pd (+ p 4)) (get (at o 2) start)) (= (fxand off 3) 0)
+                      (<= (+ off 4) (len (at o 6)))) (cat "invalid .pdata: " name))
+      off)))
+
+;; SAVE_XMM128 uses scaled offsets and reverse code order. Check the corresponding movdqu, including
+;; REX.R for XMM8..15 and the disp8 to disp32 transition at [rsp+128].
+(def- wac-xmms (text pc xd u reg)
+  (if (< reg 6) t
+    (let* ((slot (- reg 4)) (disp (* slot 16)) (wide (>= disp 128))
+           (end (byte xd u))
+           (store (cat (bytes-byte 243) (if (>= reg 8) (bytes-byte 68) "")
+                    (bytes-byte 15) (bytes-byte 127) (bytes-byte (+ (if wide 132 68) (* 8 (fxand reg 7))))
+                    (bytes-byte 36) (if wide (bytes-u32 disp) (bytes-byte disp)))))
+      (wac-check (and (= (byte xd (+ u 1)) (+ (* reg 16) 8)) (= (xa-fs-rd-u16-le xd (+ u 2)) slot)
+                      (= (- end (len store)) (if (= reg 6) 19 (byte xd (+ u 4)))) (string-eq-at text (+ pc (- end (len store))) store))
+        (cat "XMM save " (str reg)))
+      (wac-xmms text pc xd (+ u 4) (- reg 1)))))
+
+;; Both native starts push rbx/rbp/rdi/rsi/r12..r15 before the fixed 792-byte allocation. Together
+;; with the return address this aligns RSP, home space, the XMM area and the FXSAVE64 image.
+(def- wac-callback (text pc xd u)
+  (wac-check (and (wac-at xd u "01631e00") (wac-at text pc "5355575641544155415641574881ec18030000")
+                  (wac-at xd (+ u 44) "130163000cf00ae008d006c00460037002500130")
+                  (wac-at text (+ pc 99) "4c8d9c24c0000000490fae03")) "callback allocation, FP image or GPR pushes")
+  (wac-xmms text pc xd (+ u 4) 15))
+
+;; Probe each crossed page and the exact final frame depth before the sub. SEH uses RBP, so the
+;; large dynamic adjustment must be after the described six-byte frame setup.
+(def- wac-probes (o)
+  (let* ((name "rt_acr_worker_entry") (p (wac-start o name)) (text (at o 0)) (u (wac-unwind o name))
+         (depth (xa-fs-rd-u32-le text (+ p 33))))
+    (wac-check (and (wac-at (at o 6) u "010604150603060206020150") (wac-at text p "554889e56a00")
+                    (wac-at text (+ p 6) "4885a42400f0ffff4885a42400e0ffff4885a424")
+                    (wac-at text (+ p 30) "4881ec") (>= depth 9000) (< depth 12288) (= (fxand depth 15) 8)
+                    (= (xa-fs-rd-u32-le text (+ p 26)) (- 4294967296 depth))) "missing or misplaced frame probes")))
+
+;; Check each of the five distinct ranges, not a section count that main alone could satisfy.
+(def- wac-frames (o) !try
+  (let* ((text (at o 0)) (xd (at o 6)) (sched "rt_acr_win_scheduler_start") (actor "rt_acr_win_actor_start")
+         (p (wac-start o sched)) (u (wac-unwind o sched)) (sw "rt_acr_ctx_switch")
+         (create "rt_acr_win_create_fiber") (del "rt_acr_win_delete_fiber"))
+    (wac-callback text p xd u)
+    (wac-callback text (wac-start o actor) xd (wac-unwind o actor))
+    (wac-check (and (wac-at text (wac-start o sw) "4881ec28020000") (wac-at xd (wac-unwind o sw) "0107020007014500")
+                    (wac-at text (wac-start o create) "4883ec28") (wac-at xd (wac-unwind o create) "010401000442")
+                    (wac-at text (wac-start o del) "4883ec28") (wac-at xd (wac-unwind o del) "010401000442"))
+      "fiber bridge allocation or unwind code")
+    (wac-edge o sw "SwitchToFiber" 232 t)
+    (wac-edge o create "CreateFiberEx" 232 t)
+    (wac-edge o del "DeleteFiber" 232 t)
+    (wac-edge o sched "rt_acr_worker_entry" 232 nil)
+    (wac-edge o actor "rt_acr_actor_entry" 232 nil)
+    (wac-probes o)
+    ;; Keep the object and entry intact, corrupt only the XMM15 stack slot in its unwind record.
+    (wac-fails "Windows ACR COFF: XMM save 15"
+      (xa-try (lambda () (wac-callback text p (cat (sub xd 0 (+ u 6)) (bytes-byte 10) (sub xd (+ u 7) (len xd))) u))))))
+
+;; The two-root trampoline must call through ACR, and main must check QPC initialization before TC
+;; setup. A rooted but uncalled clock helper, or a direct stock GC edge, must not pass.
+(def- wac-startup (o)
+  (let* ((text (at o 0)) (gc (wac-edge o "rt_gc_entry" "rt_acr_gc_run" 232 nil))
+         (pal (wac-edge o "main" "rt_pal_init_fsgsbase" 232 nil))
+         (clock (wac-edge o "main" "rt_acr_win_clock_init" 232 nil)) (fail (wac-target text (+ clock 11)))
+         (tc (wac-edge o "main" "rt_init_main_tc" 232 nil)))
+    (wac-check (and (= gc (+ (wac-start o "rt_gc_entry") 11)) (wac-at text (- gc 7) "6a025341566a00")
+                    (wac-at text (+ gc 5) "415b415e5b4889ec5dc3")) "GC root save/restore")
+    (wac-edge o "rt_acr_gc_run" "rt_gc_run" 232 nil)
+    (wac-check (and (= clock (+ pal 5)) (< clock tc) (wac-at text (+ clock 5) "4883f8000f85")
+                    (> fail tc) (< fail (get (at o 2) (wac-start o "main"))) (wac-at text fail "b801000000f30f6f742420"))
+      "clock startup or failure edge")
+    (wac-edge o "rt_acr_win_clock_init" "QueryPerformanceFrequency" 232 t)
+    (wac-edge o "rt_acr_now_ns" "QueryPerformanceCounter" 232 t)))
+
+;; Validate the constant argument immediately before the resolved tail jump. Never infer width from
+;; the wrapper's name, the presence of WaitOnAddress, or the worker's choice of operation.
+(def- wac-width (o name to hex)
+  (let ((start (wac-start o name)) (jump (wac-edge o name to 233 nil)))
+    (wac-edge o "rt_acr_worker_entry" name 232 nil)
+    (wac-check (and (= (* 2 (- jump start)) (len hex)) (wac-at (at o 0) start hex)) (cat "wait width: " name))))
+
+;; Pin the emitted finite-time conversion (saturate below INFINITE, round up by 999999 before div)
+;; and verify both false-return branches, the premature-timeout retry and the success recheck.
+(def- wac-waits (o)
+  (let* ((text (at o 0)) (until "rt_acr_win_wait_until") (relative "rt_acr_win_wait_relative")
+         (now (wac-edge o until "rt_acr_now_ns" 232 nil)) (wait (wac-edge o until "WaitOnAddress" 232 t))
+         (err (wac-edge o until "GetLastError" 232 t)) (fatal (wac-edge o until "rt_acr_win_wait_fatal" 233 nil))
+         (retry (wac-target text (+ err 37))) (success (wac-target text (+ wait 16)))
+         (snap (get (at o 1) "rt_acr_win_snapshot")) (ms (sub text now wait)))
+    (wac-width o "rt_pal_futex_wait" relative "b904000000")
+    (wac-width o "rt_pal_sys_futex" "rt_acr_win_futex" "4d89c841b904000000")
+    (wac-width o "rt_acr_win_sys_futex" "rt_acr_win_futex" "4d89c841b908000000")
+    (wac-check (wac-at text (wac-start o "rt_acr_win_snapshot") "4883fe080f84030000008b07c3488b07c3") "DWORD/QWORD snapshot")
+    ;; WAIT_BITSET_PRIVATE (137) skips relative conversion. Both routes forward the original width.
+    (let* ((rel (wac-edge o "rt_acr_win_futex" relative 233 nil)) (abs-pc (wac-target text (- rel 13))))
+      (wac-check (and (wac-at text (- rel 22) "4881fe890000000f84") (= abs-pc (+ rel 5))
+                      (wac-at text (- rel 9) "4889c64889ca4c89c9") (wac-at text abs-pc "4889c64889ca4c89c9")
+                      (wac-edge-at o (+ abs-pc 9) 233 (get (at o 1) until))) "absolute deadline dispatch"))
+    (let ((base (wac-edge o relative "rt_acr_now_ns" 232 nil)) (tail (wac-edge o relative until 233 nil)))
+      ;; Saturating addition: compare the interval to INT64_MAX - now and select now + ns or the cap.
+      (wac-check (and (< base tail) (wac-at text (+ base 5) "48b9ffffffffffffff7f4829c1")
+                      (wac-at text (+ base 32) "4a8d1418") (wac-at text (+ base 41) "48baffffffffffffff7f"))
+        "relative deadline"))
+    (wac-check (and (wac-at text (+ now 12) "4c29d84885c00f8e") (wac-at text (wac-target text (+ now 20)) "48c7c092ffffff")
+                    (>= (string-find ms (bytes-u64 4294967294000000) 0) 0)
+                    (>= (string-find ms (cat (bytes-byte 184) (bytes-u32 4294967294)) 0) 0)
+                    (>= (string-find ms (xa-obj-elf-payload-str '(72 5 63 66 15 0 65 187 64 66 15 0)) 0) 0)
+                    (>= (string-find ms (xa-obj-elf-payload-str '(72 153 73 247 251)) 0) 0)
+                    (>= (string-find ms (cat (bytes-byte 185) (bytes-u32 4294967295)) 0) 0)) "deadline rounding or clamp")
+    ;; Immediately read GetLastError on FALSE. Both err != ERROR_TIMEOUT and an infinite deadline
+    ;; branch to the same fatal tail. Only the timeout edge loops to the original snapshot and QPC.
+    (wac-check (and (wac-at text (- wait 11) "4c8b45e04989c9488b4df0")
+                    (= err (+ wait 24)) (wac-at text (+ wait 5) "4883c42089c04885c00f85")
+                    (wac-at text (+ err 11) "483db40500000f85") (= (wac-target text (+ err 19)) (- fatal 4))
+                    (wac-at text (+ err 27) "4d85db0f88") (= (wac-target text (+ err 32)) (- fatal 4))
+                    (= (byte text (+ err 36)) 233) (<= (wac-start o until) retry) (< retry now) (> success err)
+                    (wac-edge-at o (+ retry 8) 232 snap) (wac-edge-at o (+ success 8) 232 snap)) "wait failure, retry or recheck")
+    (wac-edge o "rt_acr_win_wait_fatal" "RaiseFailFastException" 232 t)))
+
+;; The resume jump must return just after the checked decrement and branch, not to the slow stub.
+(def- wac-poll (o)
+  (let* ((text (at o 0)) (slow (wac-edge o "xfn_1" "rt_acr_poll_slow" 232 nil)) (resume (wac-target text (+ slow 6))))
+    (wac-check (and (= (byte text (+ slow 5)) 233) (< resume slow) (>= (- resume 14) (wac-start o "xfn_1"))
+                    (wac-at text (- resume 14) "4983af00e00100010f8e") (= (wac-target text (- resume 4)) slow))
+      "r15 decrement, slow poll or resume")))
+
+;; Use one function with many distinct images, not one quote reused many times.
+(def- wac-quotes (n acc)
+  (if (= n 0) (list (list 'def 'main nil (cons 'list acc)))
+    (wac-quotes (- n 1) (cons (list 'quote (list n 2 3 4 5 6 7 8)) acc))))
+
+;; For each RIP-relative slot load in the user function resolve its .data relocation and check the
+;; immediately preceding call really targets xa_qs_chk. Count distinct guarded slots, not call bytes.
+(def- wac-guards (o offsets start end data chk seen)
+  (if (null offsets) (len seen)
+    (let* ((p (car offsets)) (text (at o 0)) (v (xa-fs-rd-u32-le text p))
+           (slot (and (>= p start) (< p end) (equal (get (at o 3) p) (cons (at data 2) 4))
+                      (equal (get (at o 7) v) (at data 1)))))
+      (if slot
+        (wac-check (and (>= (- p 8) start) (= (byte text (- p 2)) 139) (= (fxand (byte text (- p 1)) 199) 5)
+                        (wac-edge-at o (- p 8) 232 chk)) (cat "unguarded quote slot: " (str v))) t)
+      (wac-guards o (cdr offsets) start end data chk (if slot (put seen v t) seen)))))
+
+;; A missing first, last or interior guard must fail even though the initializer is still present.
+(def- wac-many-quotes (n man) (!jit !io !try)
+  (let* ((o (wac-read (wac-build (wac-quotes n nil) man nil))) (p (wac-start o "xfn_1")) (syms (at o 1)))
+    (wac-start o "xa_qs_chk")
+    (wac-check (= n (wac-guards o (map-keys (at o 3)) p (get (at o 2) p) (get syms ".data")
+                      (get syms "xa_qs_chk") (map))) "wrong number of distinct guarded slots")))
+
+;; Mutate one fixture field at a time. Changing a routine also changes its declared signature, so
+;; a malformed ABI cannot fail merely because the generic manifest disagrees with its own body.
+(def- wac-set (xs i value rev)
+  (if (= i 0) (xa-rev-prepend rev (cons value (cdr xs))) (wac-set (cdr xs) (- i 1) value (cons (car xs) rev))))
+
+;; The first three fixture routines are the worker, actor and GC entry respectively.
+(def- wac-routine (man i form sig)
+  (let ((m (wac-set man 1 (wac-set (nth 1 man) i form nil) nil)))
+    (wac-set m 2 (wac-set (nth 2 m) i (car (xa-acr-parse-sigs sig)) nil) nil)))
+
+;; Reach a real built-in closure through the source frontend and its static data relocation.
+(def- wac-self (man target arity)
+  (xa-acr-mk-manifest "self_fixture"
+    (cons '(routine "rt_acr_self" () -> (val) (attrs noguard) (ret (i64->val 7))) (nth 1 man))
+    (cons '("rt_acr_self" nil ("val")) (nth 2 man)) nil nil (nth 5 man)
+    (xa-append-fast (nth 6 man) (reverse (xa-rt-data-bclo "rt_acr_clo_self" target arity nil)))
+    (cons "rt_acr_clo_self" (nth 7 man)) (list target)))
+
+;; Go through the complete builder on rejection paths, not just a standalone predicate.
+(def- wac-reject-opt (forms man prefix o2) (!jit !io !try)
+  (wac-fails prefix (xa-try (lambda () (wac-build forms man o2)))))
+
+;; Manifest checks are common to both optimization levels.
+(def- wac-reject (forms man prefix) (!jit !io !try) (wac-reject-opt forms man prefix nil))
+
+;; Even the unreferenced wall clock must pass privileged AIR verification before shaking.
+(def- wac-overlay (man) (!jit !io !try)
+  (let* ((stock (cadr (xa-acr-coff-prepare man (xa-acr-win-fiber-ir) (xa-tgt-lookup "win64"))))
+         (bad '((routine "rt_acr_wall_sec" () -> (i64) (attrs noguard no-tc) (ret)))))
+    (wac-fails "acr-coff: invalid Windows overlay:" (xa-try (lambda () (xa-acr-win-check-overlay bad (nth 2 stock)))))))
+
+;; Valid direct and first-class self distinguish target/ABI failures from blanket hook rejection.
+(def- wac-hooks (man) (!jit !io !try)
+  (let* ((direct '((def main () !actors (self)))) (closure '((def main () (!actors !dyn) self)))
+         (good (wac-self man "rt_acr_self" 0)) (obj (wac-build closure good nil)) (ok (wac-read obj))
+         (data (wac-section obj ".data" 0)) (rec (get (at ok 1) "rt_acr_clo_self"))
+         (hook "acr-coff: invalid hook ABI") (clo "acr-coff: invalid closure ABI"))
+    (wac-edge (wac-read (wac-build direct good nil)) "xfn_1" "rt_acr_self" 232 nil)
+    ;; ADDR64 in the descriptor's second word is relative to .text, not any known manifest symbol.
+    (wac-check (and rec (= (at rec 1) (at data 2)) (= (xa-fs-rd-u64-le (at data 0) (at rec 0)) 10272)
+                    (equal (get (at data 1) (+ (at rec 0) 8)) (cons (at (get (at ok 1) ".text") 2) 1))
+                    (= (xa-fs-rd-u64-le (at data 0) (+ (at rec 0) 8)) (wac-start ok "rt_acr_self"))
+                    (= (xa-fs-rd-u64-le (at data 0) (+ (at rec 0) 16)) 0)) "invalid live self closure")
+    (wac-reject closure (wac-self man "rt_acr_worker_entry" 0) clo)
+    ;; Even an ABI-compatible replacement must not let a live self closure invoke a different hook.
+    (let ((other (wac-routine man 4 '(routine "rt_acr_make_ref" () -> (val) (attrs noguard) (ret (i64->val 7)))
+                   "rt_acr_make_ref::v")))
+      (wac-reject closure (wac-self other "rt_acr_make_ref" 0) clo))
+    (wac-reject closure (wac-self man "rt_acr_self" 1) clo)
+    (wac-reject closure (wac-set good 6 (wac-set (nth 6 good) 6 '(46 0) nil) nil) clo)
+    (wac-reject direct man hook)
+    (wac-reject direct (xa-win64-acr-test-manifest '((0 "rt_acr_self") (21))) hook)
+    (wac-reject direct (wac-routine man 4 '(routine "rt_acr_self" () -> (i64) (attrs noguard) (ret 7)) "rt_acr_self::i") hook)
+    (wac-reject closure (wac-routine man 4 (car (nth 1 good)) "rt_acr_self::v") clo)
+    (wac-reject closure (wac-routine good 0 '(routine "rt_acr_self" ((x val)) -> (val) (attrs noguard) (ret x))
+                          "rt_acr_self:v:v") clo)))
+
+;; Keep native callback addresses distinct from Alien-callable assembly, including at relocation sites.
+(def- wac-manifests (forms man) (!jit !io !try)
+  (let ((roots (nth 5 man)) (fiber "acr-coff: invalid fiber ABI")
+        (switch "acr-coff: missing or invalid GC, poll or switch ABI"))
+    (wac-reject forms nil "acr-coff: Windows manifest and switch required")
+    (wac-reject forms (wac-set man 5 (cdr roots) nil) switch)
+    (wac-reject forms (wac-set man 5 (wac-set roots 0 '("rt_acr_ctx_switch" ("i64") nil) nil) nil) switch)
+    (wac-reject forms (wac-set man 5 (wac-set roots 2 '("rt_acr_win_actor_start" nil nil) nil) nil) fiber)
+    (wac-reject forms (wac-routine man 0 '(routine "rt_acr_worker_entry" () -> () (attrs noguard) (ret))
+                        "rt_acr_worker_entry::") "acr-coff: invalid worker entry ABI")
+    (wac-reject forms (wac-routine man 1 '(routine "rt_acr_actor_entry" ((a i64)) -> () (attrs noguard) (ret))
+                        "rt_acr_actor_entry:i:") "acr-coff: invalid actor entry ABI")
+    (wac-reject forms (wac-routine man 2 '(routine "rt_acr_gc_run" ((a i64)) -> () (attrs noguard) (ret))
+                        "rt_acr_gc_run:i:") "acr-coff: missing or invalid GC")
+    (wac-reject forms (wac-routine man 4 '(routine "rt_acr_dormant" () -> () (attrs noguard)
+                                            (call-void "rt_acr_win_actor_start" 0) (ret))
+                        "rt_acr_dormant::") "acr-coff: native callback")
+    (wac-reject forms (xa-win64-acr-test-manifest '((9 "rt_acr_win_scheduler_start"))) "acr-coff: native callback")
+    (wac-reject forms (xa-win64-acr-test-manifest '((7 "rt_acr_win_actor_start"))) "acr-coff: native callback")
+    (wac-reject forms (wac-set (wac-set man 6 (xa-append-fast (nth 6 man) '((47 "rt_acr_win_actor_start"))) nil)
+                        8 '("rt_acr_win_actor_start") nil) "acr-coff: native callback")))
+
+;; Check dormant edges across both ABI boundaries. An import name is not approval to call it
+;; with Alien registers, and an overlay return type alone says nothing about its arguments.
+(def- wac-boundaries (forms man) (!jit !io !try)
+  (let* ((args "acr-compile: ASM call signature mismatch: rt_acr_win_sys_futex")
+         (ext "acr-coff: disallowed external call: ")
+         (good (wac-routine man 0 '(routine "rt_acr_worker_entry" ((w i64)) -> () (attrs noguard)
+                 (let ((_tid i64 (zext i64 (trunc i32 (call-ext-raw "GetCurrentThreadId" 0))))) (ret)))
+                 "rt_acr_worker_entry:i:"))
+         (typed (wac-routine man 0 '(routine "rt_acr_worker_entry" ((w i64)) -> () (attrs noguard)
+                  (let ((_tid i64 (zext i64 (trunc i32 (call-ext-raw-ty "i64" "GetCurrentThreadId" 0))))) (ret)))
+                  "rt_acr_worker_entry:i:"))
+         (am (wac-routine man 4 '(routine "rt_acr_dormant" ((p i64)) -> ()
+               (attrs noguard (entry "rt_acr_store_alias")) (store i64 (i64->ptr p) 0 1) (ret))
+               "rt_acr_dormant:i:"))
+         (aok (wac-routine am 0 '(routine "rt_acr_worker_entry" ((w i64)) -> () (attrs noguard)
+                (call-void "rt_acr_store_alias" w) (ret)) "rt_acr_worker_entry:i:"))
+         (vm (wac-routine man 4 '(routine "rt_acr_dormant" ((p i64)) -> (i64)
+               (attrs noguard (entry "rt_acr_value_alias")) (ret p)) "rt_acr_dormant:i:i"))
+         (vok (wac-routine vm 0 '(routine "rt_acr_worker_entry" ((w i64)) -> () (attrs noguard)
+                (let ((v i64 (call "rt_acr_value_alias" w))) (call-void "rt_acr_value_alias" v) (ret)))
+                "rt_acr_worker_entry:i:"))
+         (stok (wac-routine man 0 '(routine "rt_acr_worker_entry" ((w i64)) -> () (attrs noguard)
+                 (let ((ts ptr (alloca 16))) (call-void "rt_pal_sys_clock_gettime" 1 (ptr->i64 ts)) (ret)))
+                 "rt_acr_worker_entry:i:"))
+         (abad "acr-compile: ASM call signature mismatch: rt_acr_store_alias"))
+    (wac-edge (wac-read (wac-build forms good nil)) "rt_acr_worker_entry" "GetCurrentThreadId" 232 t)
+    (wac-edge (wac-read (wac-build forms typed nil)) "rt_acr_worker_entry" "GetCurrentThreadId" 232 t)
+    (wac-edge (wac-read (wac-build forms aok nil)) "rt_acr_worker_entry" "rt_acr_store_alias" 232 nil)
+    (wac-check (has (at (wac-read (wac-build forms vok nil)) 1) "rt_acr_value_alias") "non-void entry alias")
+    (wac-edge (wac-read (wac-build forms stok nil)) "rt_acr_worker_entry" "rt_pal_sys_clock_gettime" 232 nil)
+    (wac-reject forms (wac-routine man 0 '(routine "rt_acr_worker_entry" ((w i64)) -> () (attrs noguard)
+                          (call-void "rt_pal_sys_clock_gettime" 1 (nil)) (ret)) "rt_acr_worker_entry:i:")
+      "acr-compile: ASM call signature mismatch: rt_pal_sys_clock_gettime")
+    (wac-reject forms (wac-routine am 0 '(routine "rt_acr_worker_entry" ((w i64)) -> () (attrs noguard)
+                          (call-void "rt_acr_store_alias" (nil)) (ret)) "rt_acr_worker_entry:i:") abad)
+    (wac-reject forms (wac-routine am 0 '(routine "rt_acr_worker_entry" ((w i64)) -> () (attrs noguard)
+                          (call-void "rt_acr_store_alias" w 1) (ret)) "rt_acr_worker_entry:i:") abad)
+    (wac-reject forms (wac-routine man 4 '(routine "WSAPoll" () -> () (attrs noguard) (ret)) "WSAPoll::")
+      "acr-coff: reserved native symbol defined: WSAPoll")
+    (wac-reject forms (wac-routine man 4 '(routine "rt_acr_dormant" () -> ()
+                          (attrs noguard (entry "WSAPoll")) (ret)) "rt_acr_dormant::")
+      "acr-coff: reserved native symbol defined: WSAPoll")
+    (wac-reject forms (wac-routine man 4 '(routine "rt_acr_dormant" () -> (val) (attrs noguard)
+                          (ret (call-rt "WaitForSingleObject" 0 0))) "rt_acr_dormant::v")
+      "acr-coff: native import requires external call")
+    (wac-reject forms (wac-routine man 4 '(routine "rt_acr_dormant" () -> (val) (attrs noguard)
+                          (ret (call-rt "WSAPoll" 0 0 0))) "rt_acr_dormant::v")
+      "acr-coff: native import requires external call")
+    (wac-reject forms (wac-routine man 4 '(routine "rt_acr_dormant" () -> () (attrs noguard)
+                          (call-ext-raw-void "WSAPoll" 0 0 0 0) (ret)) "rt_acr_dormant::")
+      (cat ext "WSAPoll"))
+    (wac-reject forms (wac-routine man 4 '(routine "rt_acr_dormant" () -> () (attrs noguard)
+                          (call-ext-raw-void WSAPoll 0 0 0 0) (ret)) "rt_acr_dormant::")
+      (cat ext "wsapoll"))
+    (wac-reject forms (wac-routine man 4 '(routine "rt_acr_dormant" () -> () (attrs noguard)
+                          ("call-ext-raw-void" "WSAPoll" 0 0 0 0) (ret)) "rt_acr_dormant::")
+      (cat ext "WSAPoll"))
+    (wac-reject forms (wac-routine man 0 '(routine "rt_acr_worker_entry" ((w i64)) -> () (attrs noguard)
+                          (let ((_s i64 (call-ext-raw rt_acr_win_snapshot 0 (+ w 64)))) (ret)))
+                        "rt_acr_worker_entry:i:")
+      (cat ext "rt_acr_win_snapshot"))
+    (wac-reject forms (wac-routine man 0 '(routine "rt_acr_worker_entry" ((w i64)) -> () (attrs noguard)
+                          (call-ext-raw-void rt_gc_run 0) (ret)) "rt_acr_worker_entry:i:")
+      (cat ext "rt_gc_run"))
+    (wac-reject forms (wac-routine man 4 '(routine "rt_acr_dormant" () -> (i64) (attrs noguard)
+                          (ret (call "rt_acr_win_sys_futex" 8 137 1 0 0))) "rt_acr_dormant::i") args)
+    (wac-reject forms (wac-routine man 4 '(routine "rt_acr_dormant" () -> (i64) (attrs noguard)
+                          (ret (call "rt_acr_win_sys_futex" (nil) 137 1 0 0 -1))) "rt_acr_dormant::i") args)
+    (wac-reject forms (wac-routine man 4 '(routine "rt_acr_dormant" () -> (val) (attrs noguard)
+                          (tailcall "rt_acr_win_sys_futex" 8 137 1 0 0 -1)) "rt_acr_dormant::v")
+      "acr-compile: ASM tailcall signature mismatch")))
+
+;; A rewritten first-class sync must refer to the same target as a direct sync.
+(def- wac-sync (man) (!jit !io !try)
+  (let* ((target "rt_acr_io_fd_fdatasync") (clo "rt_acr_clo_io_fd_fdatasync")
+         (m (xa-acr-mk-manifest "sync_fixture"
+              (cons '(routine "rt_acr_io_fd_fdatasync" ((fd val)) -> (val) (attrs noguard) (ret fd)) (nth 1 man))
+              (cons (list target '("val") '("val")) (nth 2 man)) nil nil (nth 5 man)
+              (xa-append-fast (nth 6 man) (reverse (xa-rt-data-bclo clo target 1 nil)))
+              (cons clo (nth 7 man)) (list target)))
+         (direct (wac-read (wac-build '((def main () !fs (fd-fdatasync 3))) m nil)))
+         (closure (wac-read (wac-build '((def main () (!fs !dyn) fd-fdatasync)) m nil))))
+    (wac-check (and (has (at direct 1) target) (has (at closure 1) target) (has (at closure 1) clo)
+                    (not (has (at closure 1) "rt_clo_fd_fdatasync"))) "stale stock sync closure")))
+
+;; A raw byte escape is not justified even for the exact decrement generated by the poll pass.
+(def- wac-asm (forms) (!jit !io !try)
+  (let ((bad "acr-coff: forbidden instruction") (ext "xa-compile-air-obj: unresolved internal symbol "))
+    (wac-reject forms (xa-win64-acr-test-manifest '((53))) bad)
+    (wac-reject forms (xa-win64-acr-test-manifest '((177 0))) bad)
+    (wac-reject forms (xa-win64-acr-test-manifest '((178 0))) bad)
+    (wac-reject forms (xa-win64-acr-test-manifest '((424))) bad)
+    (wac-reject forms (xa-win64-acr-test-manifest (list (list 48 (bytes-byte 144)))) bad)
+    (wac-reject forms (xa-win64-acr-test-manifest (list (list 48 (xa-acr-inline-dec-bytes-r15)))) bad)
+    (wac-reject forms (xa-win64-acr-test-manifest '((9 "fork"))) (cat ext "fork"))
+    (wac-reject forms (xa-win64-acr-test-manifest '((9 "WSAPoll"))) (cat ext "WSAPoll"))
+    (wac-reject forms (xa-win64-acr-test-manifest '((9 "SleepConditionVariableSRW"))) (cat ext "SleepConditionVariableSRW"))
+    (wac-reject forms (xa-win64-acr-test-manifest '((0 "SwitchToFiber") (21))) "acr-coff: reserved native symbol defined: SwitchToFiber")
+    (wac-reject forms (xa-win64-acr-test-manifest '((0 "WSAPoll") (21))) "acr-coff: reserved native symbol defined: WSAPoll")
+    (wac-reject forms (xa-win64-acr-test-manifest '((0 "rt_acr_ctx_switch") (21))) "acr-manifest: duplicate IR label")))
+
+;; Check both source aliases and actual post-lowering names, including specialized FFI labels.
+(def- wac-users (man o2) (!jit !io !try)
+  (let ((bad "acr-coff: unsupported Windows user target: ")
+        (same '((def rt_acr_worker_entry (x y) (if (< x 1) y (rt_acr_worker_entry (- x 1) (+ y x))))
+                (def main () (+ 1 (rt_acr_worker_entry 10 1)))))
+        (live '((def __acr_rt_signal_wait (x) !io (+ x 1)) (def main () !io (__acr_rt_signal_wait 0))))
+        (dropped '((def- __acr_rt_signal_wait (x) !io x) (def main () !io (+ 1 (__acr_rt_signal_wait 0)))))
+        (alias '((def __acr_rt_signal_wait (x) !io (+ x 1)) (def main () !io __acr_rt_signal_wait))))
+    (wac-edge (wac-read (wac-build same man o2)) "xfn_2" "xfn_1" 232 nil)
+    (wac-reject-opt live man (cat bad "rt_acr_signal_wait") o2)
+    (wac-reject-opt dropped man "acr-coff: hook eliminated before rewrite: __acr_rt_signal_wait" o2)
+    (wac-reject-opt alias man "acr-pass: hook stub used as a first-class value" o2)
+    (wac-reject-opt '((def main () !ffi (ffi-alloc-buf 16))) man (cat bad "rt_ffi_alloc_buf") o2)
+    (wac-reject-opt '((def main () !ffi (ffi-read-bytes-into! (u8-vec-make 16 0) 0 0))) man
+      (cat bad "rt_fbip_ffi_read_bytes_into") o2)
+    (wac-reject-opt '((def main () (!dyn !ffi) ffi-read-i64)) man (cat bad "rt_clo_ffi_read_i64") o2)
+    (wac-reject-opt '((def main () (!io !dyn) print)) man (cat bad "rt_clo_print") o2)))
+
+;; Exercise the same disallowed hook and I/O behind an unreachable helper. Neither should prevent
+;; compiling the live loop or leak into the resolved object. No Windows program runs in this suite.
+(def- wac-object (man o2) (!jit !io !try)
+  (let* ((forms '((def sum (n s) (if (< n 1) s (sum (- n 1) (+ s n)))) (def main () (sum 30 0))
+                  (def __acr_rt_signal_wait (x) !io (+ x 1)) (def dead () !io (print (__acr_rt_signal_wait 0)))
+                  (def dead-ffi () !ffi (ffi-alloc-buf 16))))
+         (o (wac-read (wac-build forms man o2))) (syms (at o 1)))
+    (wac-check (not (or (has syms "rt_acr_dormant") (has syms "rt_acr_signal_wait") (has syms "pthread_create")
+                        (has syms "rt_ffi_alloc_buf") (has syms "SleepConditionVariableSRW") (has syms "WSAPoll")))
+      "dormant or replaced target survived")
+    (wac-frames o)
+    (wac-startup o)
+    (wac-waits o)
+    (wac-poll o)))
+
+;; Reuse the ACR suite's malformed user programs, checking each fails for the intended reason.
+(def- wac-t08 (man cases) (!jit !io !fs-ro !try)
+  (if (null cases) t
+    (let* ((path (cat "tests/acr/t08_reject_" (caar cases) ".aln")) (forms (xa-obj-read-forms-loop (list path) nil)))
+      (wac-reject forms man (cadr (car cases)))
+      (wac-t08 man (cdr cases)))))
+
+;; Standalone structural coverage only. Native scheduling, races and actual unwinding require Windows.
+(def xa-win64-acr-coff-test () (!jit !io !fs-ro !try)
+  (let ((man (xa-win64-acr-test-manifest nil)) (forms '((def main () 0))) (bad "acr-coff: unsupported Windows user target: "))
+    (xa-win64-acr-cfg-cases)
+    (wac-object man nil)
+    (wac-object man t)
+    (wac-many-quotes 128 man)
+    (wac-overlay man)
+    (wac-asm forms)
+    (wac-manifests forms man)
+    (wac-hooks man)
+    (wac-boundaries forms man)
+    (wac-sync man)
+    (wac-users man nil)
+    (wac-users man t)
+    (wac-reject '((def main (x) x)) man "Win64 entry must take zero arguments")
+    (wac-reject '((def main () !io (print "x"))) man bad)
+    (wac-t08 man '(("hook_f64" "acr-pass: hook stub __acr_rt_trap_exit must return a single val")
+                   ("hook_first_class" "acr-pass: hook stub used as a first-class value")
+                   ("hook_nocap" "acr-pass: hook stub __acr_rt_tcp_listen must declare !io")
+                   ("hook_wrong_arity" "acr-pass: hook stub __acr_rt_exit_signal takes 1 parameter(s), expected 2")
+                   ("jit" "Target error in main: capability not supported on target: jit")
+                   ("mmap_file" "acr-pass: unsupported runtime call in main: rt_b_mmap_file")))
+    (wac-reject '((def main () !ffi (secret-slot-from-ffi 0 0))) man (cat bad "rt_b_secret_slot_from_ffi"))
+    (wac-reject '((def main () (crc32c-str 0 "123456789" 0 9))) man "acr-coff: unavailable Windows leaf")
+    (wac-reject '((def main () (sha256 "abc"))) man "acr-coff: unavailable Windows leaf")
+    (print "WIN64_ACR_COFF_OK")
+    0))
