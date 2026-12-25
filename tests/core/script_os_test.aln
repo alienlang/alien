@@ -2245,6 +2245,94 @@
           (call-out (list nil nil nil nil t))))
       (progn (print "[SKIP] alternate procfs Fix B pins: unshare -rmpf --mount-proc unavailable") a0))))
 
+;; Populate a rootless-safe /usr/bin bind-mount directory with sh, env, setpriv, and either a 0601 file or ELOOP fbtool.
+(def setup-which-ns-dir (dir spriv src-tool make-loop) (!fs !fs-ro !exec)
+  (and (sh/mkdir-p dir)
+       (copy-exe-fixture "/bin/sh" (sh/path-join dir "sh"))
+       (copy-exe-fixture "/usr/bin/env" (sh/path-join dir "env"))
+       (copy-exe-fixture spriv (sh/path-join dir "setpriv"))
+       (let ((dst (sh/path-join dir "fbtool")))
+         (if make-loop
+           (and (fx= (at (sys-exec (list "ln" "-s" "fbtool" dst) "") 0) 0)
+                (sh/symlink-p dst))
+           (and (fx= (at (sh/exec-cmd (list "cp" "--" src-tool dst) "") 0) 0)
+                (sh/chmod 385 dst)
+                (sh/file-p dst)
+                (fx= (fxand (nth 2 (sys-stat dst)) 4095) 385))))))
+
+;; Verify sh/which and sh/sys-which reject embedded-newline names and skip 0601/ELOOP candidates to find working fallbacks.
+(def test-sh-which-inaccessible-fallback (a0) (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-which-fb"
+    (lambda (td)
+      (let* ((self-bin (sys-readlink "/proc/self/exe"))
+             (home-d (sh/path-join td "home"))
+             (hlocal (sh/path-join home-d ".local/bin"))
+             (d-bad (sh/path-join td "bad"))
+             (d-loop (sh/path-join td "loop"))
+             (d-good (sh/path-join td "good"))
+             (setup-base (and (sh/mkdir-p hlocal) (sh/mkdir-p d-bad) (sh/mkdir-p d-loop) (sh/mkdir-p d-good)))
+             (t-bad (sh/path-join d-bad "fbtool"))
+             (t-loop (sh/path-join d-loop "fbtool"))
+             (t-good (sh/path-join d-good "fbtool"))
+             (t-nl-path (sh/path-join d-good "nl\ntool"))
+             (t-nl-home (sh/path-join hlocal "nl\ntool"))
+             (_w1 (write-file t-bad "#!/bin/sh\nexit 0\n"))
+             (c1-ok (sh/chmod 385 t-bad))
+             (s1-ok (fx= (at (sys-exec (list "ln" "-s" "fbtool" t-loop) "") 0) 0))
+             (_w2 (write-file t-good "#!/bin/sh\nexit 0\n"))
+             (c2-ok (sh/chmod 493 t-good))
+             (_w3 (write-file t-nl-path "#!/bin/sh\nexit 0\n"))
+             (c3-ok (sh/chmod 493 t-nl-path))
+             (_w4 (write-file t-nl-home "#!/bin/sh\nexit 0\n"))
+             (c4-ok (sh/chmod 493 t-nl-home))
+             (dac-ok (dac-write-enforced-p))
+             (env-601 (list (cons "HOME" home-d) (cons "PATH" (cat d-bad ":" d-good ":/usr/bin:/bin"))))
+             (env-loop (list (cons "HOME" home-d) (cons "PATH" (cat d-loop ":" d-good ":/usr/bin:/bin"))))
+             (p-601 (sh/exec-env env-601 (list self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"fbtool\")") ""))
+             (p-loop (sh/exec-env env-loop (list self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"fbtool\")") ""))
+             (p-nlw (sh/exec-env env-loop (list self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"nl\\ntool\")") ""))
+             (p-nls (sh/exec-env env-loop (list self-bin "--call" "helper-probe-tool" "--args" "(\"sys-which\" \"nl\\ntool\")") ""))
+             (a1 (->> a0
+                   (check-true "fallback fixture setup succeeded" (and setup-base c1-ok s1-ok c2-ok c3-ok c4-ok))
+                   (check-eq-dac dac-ok "which skips 0601 PATH candidate and finds lower-priority executable"
+                                 (list (at p-601 0) (at p-601 1)) (list 0 (call-out t-good)))
+                   (check-eq "which skips ELOOP PATH candidate and finds lower-priority executable"
+                             (list (at p-loop 0) (at p-loop 1)) (list 0 (call-out t-good)))
+                   (check-eq "which rejects embedded-newline executable in PATH/HOME"
+                             (list (at p-nlw 0) (at p-nlw 1)) (list 0 "\"NIL\"\n"))
+                   (check-eq "sys-which rejects embedded-newline executable in HOME"
+                             (list (at p-nls 0) (at p-nls 1)) (list 0 "\"NIL\"\n"))))
+             (ush (sh/sys-which "unshare"))
+             (spriv (sh/sys-which "setpriv"))
+             (ns-ok (and (stringp ush) (stringp spriv)
+                         (fx= (at (sys-exec (list ush "-Urm" "/bin/sh" "-c"
+                                                  "mount --bind \"$1\" /usr/local/bin && test -x /usr/local/bin/fbtool"
+                                                  "_" d-good) "") 0)
+                              0))))
+        (if (not ns-ok)
+          (progn (print "[SKIP] sys-dir 0601/ELOOP fallback: unshare -Urm or setpriv unavailable") a1)
+          (let* ((u601 (sh/path-join td "usr601"))
+                 (uloop (sh/path-join td "usrloop"))
+                 (ns-prep (and (setup-which-ns-dir u601 spriv t-bad nil)
+                               (setup-which-ns-dir uloop spriv t-bad t)))
+                 (ns-sh (cat "mount --bind \"$2\" /usr/local/bin && mount --bind \"$1\" /usr/bin && "
+                             "exec /usr/bin/setpriv --bounding-set=-all \"$3\" --call helper-probe-tool --args \"$4\""))
+                 (ns-env (list (cons "HOME" home-d) (cons "PATH" "/usr/bin:/bin")))
+                 (r-w601 (sh/exec-env ns-env (list ush "-Urm" "/bin/sh" "-c" ns-sh "_" u601 d-good self-bin "(\"which\" \"fbtool\")") ""))
+                 (r-s601 (sh/exec-env ns-env (list ush "-Urm" "/bin/sh" "-c" ns-sh "_" u601 d-good self-bin "(\"sys-which\" \"fbtool\")") ""))
+                 (r-wlp (sh/exec-env ns-env (list ush "-Urm" "/bin/sh" "-c" ns-sh "_" uloop d-good self-bin "(\"which\" \"fbtool\")") ""))
+                 (r-slp (sh/exec-env ns-env (list ush "-Urm" "/bin/sh" "-c" ns-sh "_" uloop d-good self-bin "(\"sys-which\" \"fbtool\")") "")))
+            (->> a1
+              (check-true "sys-dir namespace fixtures prepared cleanly" ns-prep)
+              (check-eq "which skips 0601 /usr/bin candidate and finds /usr/local/bin"
+                        (list (at r-w601 0) (at r-w601 1)) (list 0 (call-out "/usr/local/bin/fbtool")))
+              (check-eq "sys-which skips 0601 /usr/bin candidate and finds /usr/local/bin"
+                        (list (at r-s601 0) (at r-s601 1)) (list 0 (call-out "/usr/local/bin/fbtool")))
+              (check-eq "which skips ELOOP /usr/bin candidate and finds /usr/local/bin"
+                        (list (at r-wlp 0) (at r-wlp 1)) (list 0 (call-out "/usr/local/bin/fbtool")))
+              (check-eq "sys-which skips ELOOP /usr/bin candidate and finds /usr/local/bin"
+                        (list (at r-slp 0) (at r-slp 1)) (list 0 (call-out "/usr/local/bin/fbtool"))))))))))
+
 ;; Run every sh, bench, and testkit test group and raise an error on any failure.
 (def main () (!io !fs !exec !actors !try !dyn)
   (let* ((a0 (cons 0 0))
@@ -2266,8 +2354,9 @@
          (a16 (test-bench-runners-dangling-out-json a15))
          (a17 (test-sh-rm-rf-and-scratch a16))
          (a18 (test-sh-rm-rf-canon-pins a17))
-         (passed (car a18))
-         (failed (cdr a18)))
+         (a19 (test-sh-which-inaccessible-fallback a18))
+         (passed (car a19))
+         (failed (cdr a19)))
     (print (cat "EXP_SCRIPT_OS_TEST: " (str passed) " passed, " (str failed) " failed"))
     (if (fx> failed 0)
       (error (cat "script_os_test failed with " (str failed) " failures"))

@@ -187,14 +187,15 @@
              (valid-env-name-loop s 1 (len s))))
       nil))
 
-  ;; Check that a bare command name has no path separator, NUL, empty value, or dot-traversal segment.
+  ;; Check that a bare command name has no path separator, NUL, newline, empty value, or dot-traversal segment.
   (def- (valid-bare-name-p a) ((name a)) -> bool
     (if (stringp name)
       (let ((s (as-str name)))
         (and (valid-nonempty-str-p s)
              (not (equal s "."))
              (not (equal s ".."))
-             (fx< (bytes-find-byte s 0 47) 0)))
+             (fx< (bytes-find-byte s 0 47) 0)
+             (fx< (bytes-find-byte s 0 10) 0)))
       nil))
 
   ;; Check that a mktemp prefix is safe to embed in a filename template (no slash, NUL, or '..').
@@ -1214,14 +1215,16 @@
 
   ;; Host & Tool Discovery
 
-  ;; Probe a list of trusted system directories for an executable regular file matching name.
-  (def- probe-sys-dirs ((name str) (dirs StrList)) -> (? str) !fs-ro
-    (if (null dirs)
-      nil
-      (let ((p (path-join (car dirs) name)))
-        (if (and (file-p p) (exec-p p))
-          p
-          (probe-sys-dirs name (cdr dirs))))))
+  ;; Probe trusted system directories (/usr/bin, /bin, /usr/local/bin) via kernel X_OK without raising on ELOOP.
+  (def- probe-sys-dirs ((name str)) -> (? str) !exec
+    (let* ((script (cat "IFS=' \t\n';set -f;unset -f '[' test printf 2>/dev/null;nl='\n';"
+                        "case \"$1\" in ''|.|..|*/*|*\"$nl\"*)exit 1;;esac;"
+                        "for d in /usr/bin /bin /usr/local/bin;do p=\"$d/$1\";"
+                        "if [ -f \"$p\" ]&&[ -x \"$p\" ];then printf %s \"$p\";exit 0;fi;done;exit 1"))
+           (ex (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                               "/bin/sh" "-c" script "_" name) ""))
+           (out (chomp-nl (cadr ex))))
+      (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (byte out 0) 47)) out nil)))
 
   ;; Shared tool-discovery probe across verified $HOME subdirs and optional validated absolute PATH entries.
   (def- probe-safe-tool ((name str) (dirs str) (use-path str)) -> (? str) (!fs-ro !exec)
@@ -1235,14 +1238,14 @@
   (def sys-which ((name (? str))) -> (? str) (!fs-ro !exec)
     (if (not (and (stringp name) (valid-bare-name-p name)))
       nil
-      (let ((sys-hit (probe-sys-dirs name (list "/usr/bin" "/bin" "/usr/local/bin"))))
+      (let ((sys-hit (probe-sys-dirs name)))
         (if (not (null sys-hit)) sys-hit (probe-safe-tool name ".local/bin" "0")))))
 
   ;; Locate an executable tool across system dirs, safe $HOME tool dirs, and validated absolute PATH entries (empty, "." and relative entries never select a CWD binary), else nil.
   (def which ((name (? str))) -> (? str) (!fs-ro !exec)
     (if (not (and (stringp name) (valid-bare-name-p name)))
       nil
-      (let ((sys-hit (probe-sys-dirs name (list "/usr/bin" "/bin" "/usr/local/bin"))))
+      (let ((sys-hit (probe-sys-dirs name)))
         (if (not (null sys-hit))
           sys-hit
           (probe-safe-tool name ".local/bin .local/lean4/bin .elan/bin .cargo/bin" "1")))))
@@ -1313,10 +1316,10 @@
   ;; Resolves a bare argv[0] exactly like sys-exec (first executable regular file in /usr/bin, /bin, /usr/local/bin;
   ;; never the CWD or $PATH, so empty PATH entries cannot select a planted binary), returning the absolute path, the
   ;; name itself when it already contains '/', or nil when not found.
-  (def- resolve-exe ((name str)) -> (? str) !fs-ro
+  (def- resolve-exe ((name str)) -> (? str) !exec
     (if (fx>= (bytes-find-byte name 0 47) 0)
       name
-      (probe-sys-dirs name (list "/usr/bin" "/bin" "/usr/local/bin"))))
+      (probe-sys-dirs name)))
 
   ;; Shell helper that resolves bare program name $1 against /usr/bin, /bin, /usr/local/bin, then absolute non-dot
   ;; entries of the effective PATH ($2 = "i" inherit / "s" set to $3 / "u" unset), printing the path without execing
