@@ -1,67 +1,9 @@
 #ifndef ALIEN_ML_RT_CUDA_PRETRAIN_H
 #define ALIEN_ML_RT_CUDA_PRETRAIN_H
 
-/* -------------------------------------------------------------------------
- * 4-GPU LLM pretraining support verbs (Wave 3 stream B2, lib/ml/llm_pretrain_4gpu.aln)
- *
- * Every verb is stream ordered and CUDA-Graph capturable once warmed up eagerly:
- *
- *   PT_PREPARE                         load the PTX module below (before any capture)
- *   PT_LT_GEMM ep A B D M N K ta tb alpha beta bias aux
- *                                      cuBLASLt D[M,N] = epilogue(alpha * op(A) @ op(B) + beta * D)
- *                                      on row-major operands addressed by xform tensor tokens
- *                                      ("<handle>+<element offset>"), so weights can live inside one
- *                                      flat per-layer slot. Reuses the S6 cuBLASLt handle, heuristic
- *                                      cache and autotuner (rt_cublaslt.h). A, B, D (and bias/aux) share
- *                                      one f32 or bf16 dtype; every pointer must be 256-byte aligned.
- *                                      ep: none bias gelu gelu_aux dgelu gelu_bias gelu_aux_bias
- *                                      dgelu_bgrad (GELU is cuBLASLt's tanh approximation).
- *   PT_LN_BWD dy x w dres dx dx2 dw M D eps accum_dw
- *                                      weight-only LayerNorm backward over [M, D] rows with the mean and
- *                                      rstd recomputed from the f32 pre-norm input x: dx (f32) = dres +
- *                                      rstd * (g - mean(g) - xhat * mean(g * xhat)), g = dy * w, plus an
- *                                      optional bf16 copy dx2 and dw (f32, accumulated when accum_dw = 1,
- *                                      zeroed first otherwise). dy and w may be f32 or bf16.
- *   PT_NORM_BWD mode dy x w inv dres dx dx2 dw M D eps accum_dw
- *                                      register-cached LayerNorm (mode ln) / RMSNorm (mode rms) backward for
- *                                      D <= 2048 (warp per row, x row in registers; dw is reduced in a fixed
- *                                      order, per CTA then across CTAs, so it is bit-deterministic);
- *                                      inv = saved f32 inv_rms (rms only, optional: recomputed when 0).
- *                                      The per-CTA dw partial buffer is per CUDA stream (the default
- *                                      stream's is allocated by PT_PREPARE; another stream's by its first
- *                                      eager PT_NORM_BWD, so run one there before capturing on it); replay
- *                                      a captured graph on its capture stream, not concurrently with eager
- *                                      PT_NORM_BWD calls on that stream.
- *   PT_XENT logits tgt dlogits nll loss N V scale
- *                                      two-pass fused cross-entropy (one CTA per row): online max/sum-exp,
- *                                      then dlogits = scale * (softmax - onehot) / N (in place allowed) and
- *                                      nll[row]; loss[0] = mean(nll) reduced in a fixed order
- *   PT_NORM_EXPORT state out           moves a registered S9 optimizer state's pending NO_FINALIZE grad-norm partials
- *                                      (f64 acc_sq, u32 acc_inf) into f64 out[0..1] and re-arms them
- *   PT_NORM_DUMMY in sub z             z[0] = f32(sqrt(in[0] - sub[0])) (NaN when in[1] or sub[1] flags
- *                                      inf/NaN); in/sub are f64[2] (sub may be 0), z is f32[1]
- *   PT_SUMSQ x n buf                   buf[0] += sum(x^2) in f64 and buf[1] = 1 on inf/NaN (x f32|bf16)
- *   PT_ROPE_TABLE cos sin P half theta  NeoX RoPE tables [P, half] in f32 exactly like PyTorch:
- *                                      cos/sin(p * (1 / theta^(j / half)))
- *   PT_COPY dst src n                  stream-ordered copy of n elements between same-dtype token views
- *   PT_AR_RANGE pg token n op stream [wait_eid [done_eid]]
- *                                      in-place NCCL all-reduce of a token range on group pg's comm lane,
- *                                      stream-ordered with the compute stream (0) or queued on the lane after
- *                                      wait_eid (1); done_eid is recorded on the lane after it; not capturable
- *   PT_RESOURCES                       live slots / graphs / events / optimizer lists / process groups /
- *                                      epoch depth (leak checks)
- *   PT_INIT dst R C ld row_off col_off gcols seed scale bias
- *                                      deterministic on-device init of an [R, C] (row stride ld) view:
- *                                      bias + scale * u, u in [-1, 1) hashed from (seed, global index
- *                                      (row_off + r) * gcols + col_off + c), so shards match the full tensor
- *
- * Together NORM_EXPORT / NCCL all-reduce / NORM_DUMMY turn a sharded (ZeRO-1 or tensor-parallel)
- * gradient set into one global clip_grad_norm_: GRAD_NORM(NO_FINALIZE) over the local shard,
- * export, all-reduce(sum) the f64 pair, then a finalizing GRAD_NORM over a one-element list holding
- * z publishes total_norm = |z|, found_inf and clip_coef exactly like a local GRAD_NORM would, and
- * keeps the S9 host step-order bookkeeping intact.
- * ------------------------------------------------------------------------- */
-
+/* Stream-ordered pretraining verbs (contracts: kernels/rt_w2g_pretrain_leaves.aln). Warm them before capture.
+ * W2G owns tensor validation and launch policy; W8F owns stream retirement and tuning plans.
+ * PT_NORM_EXPORT -> global sum -> PT_NORM_DUMMY preserves the optimizer's NO_FINALIZE protocol. */
 /* Pure-Alien PTX overlay (rt_cuda_pretrain_ptx.h) is emitted at build time by
  * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_pretrain*.aln
  * (PTX 7.0, sm_80+; 0 .local, 0 spills, 0 bytes stack frame on sm_80..sm_103a). */
@@ -96,22 +38,44 @@ _Static_assert(sizeof(W2gPtArg) == 32 && offsetof(W2gPtArg, present) == 24 &&
 #endif
 
 #ifdef ALIEN_ML_HAVE_W2G_LEAVES
-extern int64_t w2gp_as_f32_ok(int64_t bits);
-extern int64_t w2gp_as_bytes_overlap(int64_t a0, int64_t ab, int64_t b0, int64_t bb);
-extern int64_t w2gp_as_part_bytes(int64_t part_rows, int64_t sumsq_cap);
-extern int64_t w2gp_as_epilogue(const uint8_t *name, int64_t nlen, uint8_t *out, int64_t olen);
-extern int64_t w2gp_as_lt_gemm_validate(const uint8_t *args, int64_t alen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
-extern int64_t w2gp_as_ln_bwd_validate(const uint8_t *args, int64_t alen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
-extern int64_t w2gp_as_norm_bwd_validate(const uint8_t *args, int64_t alen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
-extern int64_t w2gp_as_xent_validate(const uint8_t *args, int64_t alen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
-extern int64_t w2gp_as_sumsq_validate(const uint8_t *xarg, int64_t xlen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
-extern int64_t w2gp_as_init_validate(const uint8_t *darg, int64_t dlen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
-extern int64_t w2gp_as_rope_table_validate(const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
-extern int64_t w2gp_as_copy_validate(const uint8_t *args, int64_t alen, int64_t n);
-extern int64_t w2gp_as_norm_validate(int64_t dummy, int64_t p0, int64_t p1, int64_t p2);
-extern int64_t w2gp_as_rope_gqa_validate(const uint8_t *args, int64_t alen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
-extern int64_t w2gp_as_emb_hist_bounds(int64_t cur_u32, int64_t ebase, int64_t max_hist, int64_t need_pos);
-extern int64_t w2gp_as_emb_validate(const uint8_t *args, int64_t alen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
+#define PT_ERR_ARGS errcode, errbuf, errsz
+#define PT_FAIL(...) do { PT_ERR(__VA_ARGS__); return -1; } while (0)
+#define PT_REJECT(...) do { PT_ERR(__VA_ARGS__); return false; } while (0)
+#define PT_ZERO(...) do { PT_ERR(__VA_ARGS__); return 0; } while (0)
+#define PT_IN(x) (const uint8_t *)&(x), (int64_t)sizeof(x)
+#define PT_OUT(x) (uint8_t *)&(x), (int64_t)sizeof(x)
+#define PT_LAUNCH(fn, gx, bx, smem, what, ...) \
+    rt_pt_launch(st, fn, gx, bx, smem, (void *[]){__VA_ARGS__}, what, PT_ERR_ARGS)
+
+typedef struct { int64_t gx, bx, smem, flags, fn, partial, clear, reduce; } W2gPtLaunch;
+_Static_assert(sizeof(W2gPtLaunch) == 64 && offsetof(W2gPtLaunch, reduce) == 56, "PT launch layout");
+#define PT_SRC const uint8_t *, int64_t
+#define PT_DST uint8_t *, int64_t
+#define PT_LEAF(name, ...) extern __attribute__((visibility("hidden"))) int64_t w2gp_as_##name(__VA_ARGS__)
+PT_LEAF(capacity, int64_t, PT_DST);
+PT_LEAF(backward, int64_t, PT_SRC, PT_SRC, PT_DST);
+PT_LEAF(xent_launch, int64_t, int64_t, PT_SRC, PT_DST);
+PT_LEAF(sumsq_addresses, int64_t, int64_t, PT_SRC, PT_DST);
+PT_LEAF(emb_launch, PT_SRC, PT_SRC, PT_DST);
+PT_LEAF(f32_ok, int64_t);
+PT_LEAF(bytes_overlap, int64_t, int64_t, int64_t, int64_t);
+PT_LEAF(part_bytes, int64_t, int64_t);
+PT_LEAF(epilogue, PT_SRC, PT_DST);
+PT_LEAF(lt_gemm_validate, PT_SRC, PT_SRC, PT_DST);
+PT_LEAF(ln_bwd_validate, PT_SRC, PT_SRC, PT_DST);
+PT_LEAF(norm_bwd_validate, PT_SRC, PT_SRC, PT_DST);
+PT_LEAF(xent_validate, PT_SRC, PT_SRC, PT_DST);
+PT_LEAF(sumsq_validate, PT_SRC, PT_SRC, PT_DST);
+PT_LEAF(init_validate, PT_SRC, PT_SRC, PT_DST);
+PT_LEAF(rope_table_validate, PT_SRC, PT_DST);
+PT_LEAF(copy_validate, PT_SRC, int64_t);
+PT_LEAF(norm_validate, int64_t, int64_t, int64_t, int64_t);
+PT_LEAF(rope_gqa_validate, PT_SRC, PT_SRC, PT_DST);
+PT_LEAF(emb_hist_bounds, int64_t, int64_t, int64_t, int64_t);
+PT_LEAF(emb_validate, PT_SRC, PT_SRC, PT_DST);
+#undef PT_LEAF
+#undef PT_SRC
+#undef PT_DST
 
 extern int64_t w8f_pt_classify_verb(const uint8_t *verb, int64_t vlen, int64_t ntoks, uint8_t *out, int64_t olen);
 extern int64_t w8f_pt_part_manage(uint8_t *part, int64_t plen, uint8_t *gret, int64_t grlen, uint8_t *gret_uses,
@@ -133,7 +97,7 @@ static bool rt_pt_parse_xf(RtState *st, char **toks, int n, XfArg *A, W2gPtArg *
                            char *errcode, char *errbuf, size_t errsz) {
     memset(A, 0, (size_t)n * sizeof(*A));
     for (int i = 0; i < n; ++i) {
-        if (!rt_xf_arg(st, toks[i], &A[i], errcode, errbuf, errsz)) return false;
+        if (!rt_xf_arg(st, toks[i], &A[i], PT_ERR_ARGS)) return false;
         if (ptrs) ptrs[i] = rt_xf_p(&A[i]);
         if (wargs) wargs[i] = (W2gPtArg){(uint64_t)A[i].ptr, A[i].avail, (int64_t)A[i].dt, A[i].present ? 1 : 0};
     }
@@ -141,8 +105,7 @@ static bool rt_pt_parse_xf(RtState *st, char **toks, int n, XfArg *A, W2gPtArg *
 }
 static bool w2gp_fail(int64_t rc, const char *verb, char *errcode, char *errbuf, size_t errsz) {
     const char *code = (rc == -1) ? "ERR_PARSE" : ((rc == -3) ? "ERR_DTYPE" : "ERR_INVALID_ARG");
-    PT_ERR(code, "%s: validation failed (%d)", verb, (int)rc);
-    return false;
+    PT_REJECT(code, "%s: validation failed (%d)", verb, (int)rc);
 }
 
 #define RT_PT_F32_OK(v) (w2gp_as_f32_ok(w2gp_f64_bits(v)) != 0)
@@ -182,11 +145,7 @@ typedef struct {
     CUfunction fn_emb_hist_push, fn_emb_hist_rebase, fn_emb_dedup_clear, fn_emb_dedup_mark;
     CUfunction fn_emb_lazy_catchup, fn_emb_lazy_step, fn_emb_lazy_flush;
     bool xent_smem_ok;
-    /* Per-CTA dw partial rows of PT_NORM_BWD (part_rows x 2048 f32), one buffer per CUDA stream: a single
-     * shared buffer let PT_NORM_BWD calls on two streams overwrite each other's partials (silently wrong dw).
-     * Eager calls and captured graphs never share a buffer (C4 X-6): the driver can hand a destroyed stream's
-     * CUstream to the next STREAM_CREATE, so a fresh stream found the dead stream's entry and its eager calls
-     * raced replays of graphs captured there. ptr is eager-only; a capture promotes it to gptr. */
+    /* Never share eager partials with a graph: CUDA may reuse a destroyed stream's handle. */
     RtPtPartEntry part[RT_PT_MAX_PART];
     int n_part;
     int part_rows;
@@ -196,11 +155,13 @@ typedef struct {
     int sumsq_cap; /* per-stream deterministic PT_SUMSQ scratch: sumsq_cap f64 sums + sumsq_cap u32 flags */
 } RtPretrainCtx;
 
-/* Bytes of one stream's partial buffer: part_rows x RT_PT_PART_COLS f32 dw partials, then the deterministic
- * PT_SUMSQ scratch (sumsq_cap f64 partial sums + sumsq_cap u32 non-finite flags). Every user runs in stream
- * order on the buffer's own stream, so the regions never race (persist-asan C4 X-6 per-stream rule). */
-static size_t rt_pt_part_bytes(const RtPretrainCtx *cx) {
-    return (size_t)w2gp_as_part_bytes(cx->part_rows, cx->sumsq_cap);
+/* Validate with the warm allocation's actual limits, or the exact capacity PT_PREPARE would use. */
+static bool rt_pt_limits(RtState *st, W2gPtOut *limits) {
+    const RtPretrainCtx *cx = st->cu.pretrain;
+    if (!cx) return !w2gp_as_capacity(st->cu.xform_sm_count, PT_OUT(*limits));
+    limits->v0 = cx->part_rows;
+    limits->v1 = cx->sumsq_cap;
+    return true;
 }
 
 static void rt_cuda_pretrain_teardown(void *vst) {
@@ -235,16 +196,8 @@ static bool rt_pt_stream_live(const RtState *st, CUstream s) {
     return false;
 }
 
-/* Outside capture: frees retired graph partials no live graph can replay into, and demotes an unreferenced
- * graph buffer back to eager use (or frees it when the stream already has an eager buffer). cuMemFree waits
- * for queued work; CGRAPH_FREE / LRU eviction synchronized every replay of a graph that is gone.
- *
- * The current stream's PT_NORM_BWD partial buffer. Eager calls get the stream's eager buffer, allocated on first
- * use (never during capture). A capture uses the stream's graph buffer, promoted from the eager buffer that
- * CGRAPH_BEGIN synchronized, so a stream must run one eager PT_NORM_BWD before capturing it there. Entries of
- * destroyed streams are handed to new streams; a graph buffer still referenced by a live graph is retired first
- * (C4 X-1: any live graph used to block reuse, so 31 stream cycles under one unrelated long-lived graph ended in
- * ERR_OOM for the rest of the session). */
+/* Outside capture, reclaim retired partials no live graph can replay into. During capture, promote
+ * only a warmed buffer. The stream was synchronized at capture begin, and before stream destruction. */
 static CUdeviceptr rt_pt_part(RtState *st, RtPretrainCtx *cx, char *errcode, char *errbuf, size_t errsz) {
     uint8_t slive[RT_PT_MAX_PART] = {0};
     if (!st->cu.is_capturing) {
@@ -253,24 +206,18 @@ static CUdeviceptr rt_pt_part(RtState *st, RtPretrainCtx *cx, char *errcode, cha
     int64_t cgm = (int64_t)((uint64_t)sizeof(RtCudaGraph) | ((uint64_t)offsetof(RtCudaGraph, in_use) << 16) |
                             ((uint64_t)offsetof(RtCudaGraph, cap_seq) << 32));
     CUdeviceptr to_free[RT_PT_MAX_PART * 2];
-    W2gPtOut io = {cx->n_part, cx->n_gretired, (int64_t)(uintptr_t)st->cu.stream, st->cu.is_capturing ? 1 : 0, cgm, 0, 0, 0};
+    W2gPtOut io = {.v0 = cx->n_part, cx->n_gretired, (int64_t)(uintptr_t)st->cu.stream, st->cu.is_capturing ? 1 : 0, cgm};
     int64_t act = w8f_pt_part_manage((uint8_t *)cx->part, (int64_t)sizeof(cx->part), (uint8_t *)cx->gretired,
                                      (int64_t)sizeof(cx->gretired), (uint8_t *)cx->gretired_uses,
                                      (int64_t)sizeof(cx->gretired_uses), (const uint8_t *)st->cgraphs,
-                                     (int64_t)sizeof(st->cgraphs), slive, (int64_t)sizeof(slive),
-                                     (uint8_t *)to_free, (int64_t)sizeof(to_free), (uint8_t *)&io, (int64_t)sizeof(io));
+                                     (int64_t)sizeof(st->cgraphs), slive, (int64_t)sizeof(slive), PT_OUT(to_free), PT_OUT(io));
     if (act != -1 && act != -3) {
         cx->n_gretired = (int)io.v3;
         for (int64_t i = 0; i < io.v4; ++i) rt_cuda_free_quiesced(st, to_free[i]);
     }
-    if (act == -1) {
-        PT_ERR("ERR_CAPTURE", "PT_NORM_BWD/PT_LN_BWD/PT_SUMSQ: run one eagerly on this stream before CUDA Graph capture");
-        return 0;
-    }
-    if (act < 0) {
-        PT_ERR("ERR_OOM", "PT_NORM_BWD used on too many streams (max %d)", RT_PT_MAX_PART);
-        return 0;
-    }
+    if (act == -1)
+        PT_ZERO("ERR_CAPTURE", "PT_NORM_BWD/PT_LN_BWD/PT_SUMSQ: run one eagerly on this stream before CUDA Graph capture");
+    if (act < 0) PT_ZERO("ERR_OOM", "PT_NORM_BWD used on too many streams (max %d)", RT_PT_MAX_PART);
     cx->n_part = (int)io.v2;
     int e = (int)io.v0;
     if (act == 1) {
@@ -279,10 +226,9 @@ static CUdeviceptr rt_pt_part(RtState *st, RtPretrainCtx *cx, char *errcode, cha
     }
     if (act == 2) return (CUdeviceptr)io.v1;
     CUdeviceptr p = 0;
-    if (st->cu.cuMemAlloc_v2(&p, rt_pt_part_bytes(cx)) != CUDA_SUCCESS || !p) {
-        PT_ERR("ERR_OOM", "pretrain dw partial buffer allocation failed");
-        return 0;
-    }
+    int64_t bytes = w2gp_as_part_bytes(cx->part_rows, cx->sumsq_cap);
+    if (bytes <= 0 || st->cu.cuMemAlloc_v2(&p, bytes) != CUDA_SUCCESS || !p)
+        PT_ZERO("ERR_OOM", "pretrain dw partial buffer allocation failed");
     cx->part[e].ptr = p;
     return p;
 }
@@ -290,29 +236,19 @@ static CUdeviceptr rt_pt_part(RtState *st, RtPretrainCtx *cx, char *errcode, cha
 /* Loads the module once (never during capture: module loads are not capturable). */
 static RtPretrainCtx *rt_pt_ctx(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.pretrain) return (RtPretrainCtx *)st->cu.pretrain;
-    if (!st->is_cuda || !st->cu.loaded) {
-        PT_ERR("ERR_NO_CUDA", "pretrain verbs require a CUDA session");
-        return NULL;
-    }
-    if (st->cu.is_capturing) {
-        PT_ERR("ERR_CAPTURE", "run PT_PREPARE (or one eager pretrain verb) before CUDA Graph capture");
-        return NULL;
-    }
+    if (!st->is_cuda || !st->cu.loaded) PT_ZERO("ERR_NO_CUDA", "pretrain verbs require a CUDA session");
+    if (st->cu.is_capturing)
+        PT_ZERO("ERR_CAPTURE", "run PT_PREPARE (or one eager pretrain verb) before CUDA Graph capture");
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
     (void)rt_cuda_pretrain_teardown;
-    PT_ERR("ERR_NO_CUDA", "pretrain built without generated PTX overlay");
-    return NULL;
+    PT_ZERO("ERR_NO_CUDA", "pretrain built without generated PTX overlay");
 #else
     RtPretrainCtx *cx = (RtPretrainCtx *)calloc(1, sizeof(*cx));
-    if (!cx) {
-        PT_ERR("ERR_OOM", "pretrain ctx alloc failed");
-        return NULL;
-    }
+    if (!cx) PT_ZERO("ERR_OOM", "pretrain ctx alloc failed");
     CUresult r = st->cu.cuModuleLoadDataEx(&cx->mod, RT_CUDA_PRETRAIN_PTX, 0, NULL, NULL);
     if (r != CUDA_SUCCESS || !cx->mod) {
         free(cx);
-        PT_ERR("ERR_CUDA", "cuModuleLoadDataEx(pretrain) failed: %d", (int)r);
-        return NULL;
+        PT_ZERO("ERR_CUDA", "cuModuleLoadDataEx(pretrain) failed: %d", (int)r);
     }
     static const char *const k_names[28] = {
         "alien_pt_ln_bwd",          "alien_pt_norm_export",      "alien_pt_norm_dummy",     "alien_pt_sumsq",
@@ -341,13 +277,17 @@ static RtPretrainCtx *rt_pt_ctx(RtState *st, char *errcode, char *errbuf, size_t
         (void)st->cu.cuFuncSetAttribute(cx->fn_xent_smem, 9 /* PREFERRED_SHARED_MEMORY_CARVEOUT */, 100);
         cx->xent_smem_ok = true;
     }
-    int sms = st->cu.xform_sm_count > 0 ? st->cu.xform_sm_count : 108;
-    cx->part_rows = 2 * sms;
-    cx->sumsq_cap = 4 * sms;
+    W2gPtOut limits;
+    if (w2gp_as_capacity(st->cu.xform_sm_count, PT_OUT(limits))) {
+        PT_ERR("ERR_INVALID_ARG", "pretrain partial buffer size overflow");
+        goto ctx_fail;
+    }
+    cx->part_rows = limits.v0;
+    cx->sumsq_cap = limits.v1;
     /* The default stream's partial buffer is allocated up front, so PT_PREPARE keeps warming it for capture. */
     const RtCudaStreamsState *ss = (const RtCudaStreamsState *)st->streams_state;
     cx->part[0].stream = ss ? ss->default_stream : st->cu.stream;
-    if (st->cu.cuMemAlloc_v2(&cx->part[0].ptr, rt_pt_part_bytes(cx)) != CUDA_SUCCESS) {
+    if (st->cu.cuMemAlloc_v2(&cx->part[0].ptr, limits.v2) != CUDA_SUCCESS || !cx->part[0].ptr) {
         PT_ERR("ERR_OOM", "pretrain partial buffer allocation failed");
         goto ctx_fail;
     }
@@ -380,8 +320,7 @@ static bool rt_pt_launch(RtState *st, CUfunction fn, unsigned gx, unsigned bx, u
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, smem, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        PT_ERR("ERR_CUDA", "%s launch failed: %d", what, (int)r);
-        return false;
+        PT_REJECT("ERR_CUDA", "%s launch failed: %d", what, (int)r);
     }
     st->cuda_launches++;
     return true;
@@ -391,8 +330,7 @@ static bool rt_pt_launch(RtState *st, CUfunction fn, unsigned gx, unsigned bx, u
 static bool rt_pt_epilogue(const char *name, RtLtEpilogue *ep, bool *bias_in, bool *bias_out, bool *aux_in,
                            bool *aux_out) {
     W2gPtOut o = {0};
-    if (!w2gp_as_epilogue((const uint8_t *)name, (int64_t)strlen(name), (uint8_t *)&o, (int64_t)sizeof(o)))
-        return false;
+    if (!w2gp_as_epilogue((const uint8_t *)name, (int64_t)strlen(name), PT_OUT(o))) return false;
     *ep = (RtLtEpilogue)(unsigned)o.v0;
     *bias_in = (o.v1 != 0);
     *bias_out = (o.v2 != 0);
@@ -406,16 +344,11 @@ static inline RtSlot rt_pt_slot_view(RtDtype dt, size_t esz, bool present, CUdev
                     .numel = n, .nbytes = (size_t)n * esz, .alloc_bytes = (size_t)n * esz};
 }
 
-static RtPretrainCtx *rt_pt_emb_validate_ctx(RtState *st, const W2gPtArg *wargs, size_t wbytes, const W2gPtIn *win,
-                                             W2gPtOut *wout, const char *verb, char *errcode, char *errbuf,
-                                             size_t errsz) {
-    int64_t vrc = w2gp_as_emb_validate((const uint8_t *)wargs, (int64_t)wbytes, (const uint8_t *)win,
-                                       (int64_t)sizeof(*win), (uint8_t *)wout, (int64_t)sizeof(*wout));
-    if (vrc != 0) {
-        (void)w2gp_fail(vrc, verb, errcode, errbuf, errsz);
-        return NULL;
-    }
-    return rt_pt_ctx(st, errcode, errbuf, errsz);
+/* Validate before cold context creation so user errors cannot allocate, load or poison a capture. */
+static RtPretrainCtx *rt_pt_validated(RtState *st, int64_t rc, const char *verb, char *errcode, char *errbuf, size_t errsz) {
+    if (!rc) return rt_pt_ctx(st, PT_ERR_ARGS);
+    w2gp_fail(rc, verb, PT_ERR_ARGS);
+    return NULL;
 }
 
 /* Shared cuBLASLt matmul call for PT_LT_GEMM tuning & dispatch. */
@@ -441,33 +374,25 @@ static bool rt_pt_lt_gemm(RtState *st, char **toks, char *errcode, char *errbuf,
     RtLtKey key;
     memset(&key, 0, sizeof(key));
     bool bias_in = false, bias_out = false, aux_in = false, aux_out = false;
-    if (!rt_pt_epilogue(toks[3], &key.ep, &bias_in, &bias_out, &aux_in, &aux_out)) {
-        PT_ERR("ERR_PARSE", "PT_LT_GEMM: unknown epilogue '%s'", toks[3]);
-        return false;
-    }
+    if (!rt_pt_epilogue(toks[3], &key.ep, &bias_in, &bias_out, &aux_in, &aux_out))
+        PT_REJECT("ERR_PARSE", "PT_LT_GEMM: unknown epilogue '%s'", toks[3]);
     char *xf_toks[5] = {toks[4], toks[5], toks[6], toks[14], toks[15]};
     XfArg ops[5];
     W2gPtArg wargs[5];
-    if (!rt_pt_parse_xf(st, xf_toks, 5, ops, wargs, NULL, errcode, errbuf, errsz)) return false;
+    if (!rt_pt_parse_xf(st, xf_toks, 5, ops, wargs, NULL, PT_ERR_ARGS)) return false;
     double alpha = 0.0, beta = 0.0;
     if (!rt_xf_int(toks[7], 1, XF_MAX_DIM, &key.m) || !rt_xf_int(toks[8], 1, XF_MAX_DIM, &key.n) ||
         !rt_xf_int(toks[9], 1, XF_MAX_DIM, &key.k) || !rt_xf_int(toks[10], 0, 1, &key.ta) ||
         !rt_xf_int(toks[11], 0, 1, &key.tb) || !rt_xf_f64(toks[12], &alpha) || !rt_xf_f64(toks[13], &beta) ||
-        !RT_PT_F32_OK(alpha) || !RT_PT_F32_OK(beta)) {
-        PT_ERR("ERR_PARSE", "PT_LT_GEMM: bad M/N/K/ta/tb/alpha/beta");
-        return false;
-    }
-    if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
-        PT_ERR("ERR_UNSUPPORTED", "PT_LT_GEMM requires a physical CUDA backend");
-        return false;
-    }
-    W2gPtIn win = {key.m, key.n, key.k, key.ta, key.tb, w2gp_f64_bits(alpha), w2gp_f64_bits(beta),
+        !RT_PT_F32_OK(alpha) || !RT_PT_F32_OK(beta))
+        PT_REJECT("ERR_PARSE", "PT_LT_GEMM: bad M/N/K/ta/tb/alpha/beta");
+    if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock)
+        PT_REJECT("ERR_UNSUPPORTED", "PT_LT_GEMM requires a physical CUDA backend");
+    W2gPtIn win = {.p0 = key.m, key.n, key.k, key.ta, key.tb, w2gp_f64_bits(alpha), w2gp_f64_bits(beta),
                    (int64_t)(unsigned)key.ep, bias_in ? 1 : 0, bias_out ? 1 : 0, aux_in ? 1 : 0, aux_out ? 1 : 0};
     W2gPtOut wout = {0};
-    int64_t vrc = w2gp_as_lt_gemm_validate((const uint8_t *)wargs, (int64_t)sizeof(wargs),
-                                           (const uint8_t *)&win, (int64_t)sizeof(win),
-                                           (uint8_t *)&wout, (int64_t)sizeof(wout));
-    if (vrc != 0) return w2gp_fail(vrc, "PT_LT_GEMM", errcode, errbuf, errsz);
+    int64_t vrc = w2gp_as_lt_gemm_validate(PT_IN(wargs), PT_IN(win), PT_OUT(wout));
+    if (vrc != 0) return w2gp_fail(vrc, "PT_LT_GEMM", PT_ERR_ARGS);
     key.dtype = (RtDtype)wout.v0;
     int64_t mk = wout.v1, kn = wout.v2, aux_ld = wout.v4, aux_len = wout.v5;
     if (!st->cublaslt && !st->cu.is_capturing && !rt_cublaslt_init(st, errbuf, errsz)) {
@@ -475,10 +400,7 @@ static bool rt_pt_lt_gemm(RtState *st, char **toks, char *errcode, char *errbuf,
         return false;
     }
     struct RtCublasLt *lt = st->cublaslt;
-    if (!lt) {
-        PT_ERR("ERR_CAPTURE", "cuBLASLt is not initialized; run PT_LT_GEMM once before CUDA Graph capture");
-        return false;
-    }
+    if (!lt) PT_REJECT("ERR_CAPTURE", "cuBLASLt is not initialized; run PT_LT_GEMM once before CUDA Graph capture");
     /* Slot views of the token pointers for the S6 helpers (with full dtype/numel metadata). */
     size_t esz = rt_dtype_size(key.dtype);
     RtSlot va = rt_pt_slot_view(key.dtype, esz, true, ops[0].ptr, mk);
@@ -487,40 +409,32 @@ static bool rt_pt_lt_gemm(RtState *st, char **toks, char *errcode, char *errbuf,
     RtSlot vaux = rt_pt_slot_view(key.dtype, esz, ops[4].present, ops[4].ptr, aux_len);
     RtSlot *pbias = ops[3].present ? &vbias : NULL, *paux = ops[4].present ? &vaux : NULL;
     key = rt_lt_packed_defaults(key);
-    W2gPtOut co = {-1, -1, 0, 0, 0, 0, 0, 0};
+    W2gPtOut co = {.v0 = -1, -1};
     if (w8f_pt_lt_cache_find((const uint8_t *)lt->entries, (int64_t)sizeof(lt->entries), RT_LT_CACHE_SIZE,
-                             (int64_t)sizeof(lt->entries[0]), (const uint8_t *)&key, (int64_t)sizeof(key),
-                             (uint8_t *)&co, (int64_t)sizeof(co)) != 0 ||
-        co.v1 < 0 || co.v1 >= RT_LT_CACHE_SIZE) {
-        PT_ERR("ERR_INTERNAL", "PT_LT_GEMM: cuBLASLt cache lookup failed");
-        return false;
-    }
+                             (int64_t)sizeof(lt->entries[0]), PT_IN(key), PT_OUT(co)) != 0 ||
+        co.v1 < 0 || co.v1 >= RT_LT_CACHE_SIZE)
+        PT_REJECT("ERR_INTERNAL", "PT_LT_GEMM: cuBLASLt cache lookup failed");
     RtLtEntry *hit = (co.v0 >= 0 && co.v0 < RT_LT_CACHE_SIZE) ? &lt->entries[co.v0] : NULL;
     RtLtEntry *oldest = &lt->entries[co.v1];
-    if (!hit && st->cu.is_capturing) {
-        PT_ERR("ERR_CAPTURE", "PT_LT_GEMM shape is cold; run it once before CUDA Graph capture");
-        return false;
-    }
-    /* Split-K partials and the autotuner's trial outputs live in the current stream's cuBLASLt workspace
-     * (persist-asan C2 per-stream RtLtStreamWs): one workspace shared by every stream let PT_LT_GEMMs on two
-     * S11 streams (or one racing an LT_GEMM) add up each other's partial sums. */
-    RtLtStreamWs *sw = rt_lt_stream_ws(st, errcode, errbuf, errsz);
+    if (!hit && st->cu.is_capturing)
+        PT_REJECT("ERR_CAPTURE", "PT_LT_GEMM shape is cold; run it once before CUDA Graph capture");
+    /* Split-K partials and autotuning outputs must be private to the current stream. */
+    RtLtStreamWs *sw = rt_lt_stream_ws(st, PT_ERR_ARGS);
     if (!sw) return false;
     if (!hit) {
         const RtSlot *heur_only = rt_lt_should_tune_now(st, false) ? NULL : &va;
-        if (!rt_lt_entry_prepare_ex(st, sw, oldest, key, &va, &vb, heur_only, pbias, paux, aux_ld,
-                                    errcode, errbuf, errsz))
+        if (!rt_lt_entry_prepare_ex(st, sw, oldest, key, &va, &vb, heur_only, pbias, paux, aux_ld, PT_ERR_ARGS))
             return false;
         hit = oldest;
         if (!hit->tune_done) hit->hot_calls = 1;
-    } else if (!rt_lt_maybe_tune_hot(st, sw, hit, false, &va, &vb, NULL, pbias, paux, errcode, errbuf, errsz)) {
+    } else if (!rt_lt_maybe_tune_hot(st, sw, hit, false, &va, &vb, NULL, pbias, paux, PT_ERR_ARGS)) {
         return false;
     }
     /* Zero-extra-VRAM in-place autotuning for beta == 0 forward shapes (covers > 128 MiB outputs like lm_head). */
     int64_t tfl = (hit->tune_done ? 1 : 0) | (st->cu.is_capturing ? 2 : 0) | (rt_lt_ep_forward(key.ep) ? 4 : 0) |
                   (st->cu.has_batch_events ? 8 : 0) | (rt_sym_gemm_no_stall_cache(st) ? 16 : 0);
-    W2gPtOut tin = {tfl, w2gp_f64_bits(beta), key.m, key.n, key.k, 0, 0, 0};
-    int64_t nreps64 = w8f_pt_lt_tune_plan((const uint8_t *)&tin, (int64_t)sizeof(tin));
+    W2gPtOut tin = {.v0 = tfl, w2gp_f64_bits(beta), key.m, key.n, key.k};
+    int64_t nreps64 = w8f_pt_lt_tune_plan(PT_IN(tin));
     if (nreps64 > 0) {
         hit->tune_done = true;
         if (st->cu.aux_forked && st->cu.cuStreamSynchronize) {
@@ -560,7 +474,7 @@ static bool rt_pt_lt_gemm(RtState *st, char **toks, char *errcode, char *errbuf,
                         score[ci] = isfinite(ms) ? (pass == 0 ? ms : score[ci] + ms) : INFINITY;
                     }
                 }
-                int64_t best = w8f_pt_lt_best_score((const uint8_t *)score, (int64_t)sizeof(score), cnt);
+                int64_t best = w8f_pt_lt_best_score(PT_IN(score), cnt);
                 if (best >= 0) {
                     hit->algo = cands[best].algo;
                     hit->workspace_size = cands[best].workspace_size;
@@ -574,97 +488,93 @@ static bool rt_pt_lt_gemm(RtState *st, char **toks, char *errcode, char *errbuf,
     if (status == CUBLAS_STATUS_SUCCESS) {
         status = rt_pt_lt_mm(lt, hit, (float)alpha, (float)beta, ops, sw, &hit->algo, hit->workspace_size, st->cu.stream);
     }
-    if (status != CUBLAS_STATUS_SUCCESS) {
-        PT_ERR("ERR_CUDA", "PT_LT_GEMM cublasLtMatmul failed: status=%d", (int)status);
-        return false;
-    }
+    if (status != CUBLAS_STATUS_SUCCESS)
+        PT_REJECT("ERR_CUDA", "PT_LT_GEMM cublasLtMatmul failed: status=%d", (int)status);
     st->cublas_calls++;
     return true;
 }
 
 static bool rt_pt_need_toks(int ntoks, int want, const char *verb, char *errcode, char *errbuf, size_t errsz) {
     if (ntoks >= want) return true;
-    PT_ERR("ERR_PARSE", "%s expects %d tokens", verb, want);
-    return false;
+    PT_REJECT("ERR_PARSE", "%s expects %d tokens", verb, want);
 }
 
-/* PT_LN_BWD dy x w dres dx dx2 dw M D eps accum_dw */
-static bool rt_pt_ln_bwd(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
-    if (!rt_pt_need_toks(ntoks, 14, "PT_LN_BWD", errcode, errbuf, errsz)) return false;
-    XfArg A[7];
-    W2gPtArg wargs[7];
-    CUdeviceptr p[7];
-    if (!rt_pt_parse_xf(st, toks + 3, 7, A, wargs, p, errcode, errbuf, errsz)) return false;
-    int M = 0, D = 0, accum = 0;
-    double eps = 0.0;
-    if (!rt_xf_int(toks[10], 1, XF_MAX_DIM, &M) || !rt_xf_int(toks[11], 1, 8192, &D) ||
-        !rt_xf_f64(toks[12], &eps) || !rt_xf_int(toks[13], 0, 1, &accum)) {
-        PT_ERR("ERR_PARSE", "PT_LN_BWD: bad M/D (D <= 8192)/eps/accum");
-        return false;
-    }
-    const RtPretrainCtx *cx0 = (const RtPretrainCtx *)st->cu.pretrain;
-    int part_cap = cx0 ? cx0->part_rows : 2 * (st->cu.xform_sm_count > 0 ? st->cu.xform_sm_count : 108);
-    W2gPtIn win = {M, D, w2gp_f64_bits(eps), accum, st->deterministic ? 1 : 0, part_cap, 0, 0, 0, 0, 0, 0};
-    W2gPtOut wout = {0}, go = {0};
-    int64_t vrc = w2gp_as_ln_bwd_validate((const uint8_t *)wargs, (int64_t)sizeof(wargs),
-                                          (const uint8_t *)&win, (int64_t)sizeof(win),
-                                          (uint8_t *)&wout, (int64_t)sizeof(wout));
-    if (vrc != 0) return w2gp_fail(vrc, "PT_LN_BWD", errcode, errbuf, errsz);
-    RtPretrainCtx *cx = rt_pt_ctx(st, errcode, errbuf, errsz);
+/* LN has no inv operand. Both PTX signatures end in (dw_or_partial, M, D, eps, flags). */
+static bool rt_pt_backward(RtState *st, char **toks, int ntoks, bool ln, char *errcode, char *errbuf, size_t errsz) {
+    const char *verb = ln ? "PT_LN_BWD" : "PT_NORM_BWD";
+    if (!rt_pt_need_toks(ntoks, ln ? 14 : 16, verb, PT_ERR_ARGS)) return false;
+    int rms = !ln && !strcmp(toks[3], "rms");
+    if (!ln && !rms && strcmp(toks[3], "ln")) PT_REJECT("ERR_PARSE", "PT_NORM_BWD: mode must be ln or rms");
+    int dw = ln ? 6 : 7, M, D, accum;
+    XfArg args[8];
+    W2gPtArg views[8];
+    CUdeviceptr p[8];
+    if (!rt_pt_parse_xf(st, toks + (ln ? 3 : 4), dw + 1, args, views, p, PT_ERR_ARGS)) return false;
+    char **dims = toks + (ln ? 10 : 12);
+    double eps;
+    int limit = ln ? 8192 : 2048;
+    if (!rt_xf_int(dims[0], 1, XF_MAX_DIM, &M) || !rt_xf_int(dims[1], 1, limit, &D) ||
+        !rt_xf_f64(dims[2], &eps) || !rt_xf_int(dims[3], 0, 1, &accum))
+        PT_REJECT("ERR_PARSE", "%s: bad M/D (D <= %d)/eps/accum", verb, limit);
+    W2gPtOut caps, grid;
+    if (!rt_pt_limits(st, &caps)) PT_REJECT("ERR_INVALID_ARG", "%s: launch grid overflow", verb);
+    W2gPtIn in = ln ? (W2gPtIn){.p0 = M, D, w2gp_f64_bits(eps), accum, st->deterministic, caps.v0}
+                    : (W2gPtIn){.p0 = rms, M, D, w2gp_f64_bits(eps), accum, caps.v0};
+    W2gPtLaunch plan;
+    int64_t rc = w2gp_as_backward(ln, (const uint8_t *)views, (dw + 1) * sizeof(*views), PT_IN(in), PT_OUT(plan));
+    RtPretrainCtx *cx = rt_pt_validated(st, rc, verb, PT_ERR_ARGS);
     if (!cx) return false;
-    const bool det_dw = (wout.v3 != 0);
-    CUdeviceptr det_part = 0;
-    if (det_dw && !(det_part = rt_pt_part(st, cx, errcode, errbuf, errsz))) return false;
-    if (A[6].present && !accum && !rt_xf_memset0(st, &A[6], D, errcode, errbuf, errsz)) return false;
-    if (w8f_pt_launch_grid_plan(0, wout.v1, D, cx->part_rows, (uint8_t *)&go, (int64_t)sizeof(go)) != 0) {
-        PT_ERR("ERR_INVALID_ARG", "PT_LN_BWD: launch grid overflow");
-        return false;
-    }
-    int flags = (int)wout.v0, gx_i = (int)go.v0;
+    CUdeviceptr part = p[dw];
+    if (plan.partial && !(part = rt_pt_part(st, cx, PT_ERR_ARGS))) return false;
+    if (plan.clear && !rt_xf_memset0(st, &args[dw], D, PT_ERR_ARGS)) return false;
+    if (w8f_pt_launch_grid_plan(0, plan.gx, D, cx->part_rows, PT_OUT(grid)))
+        PT_REJECT("ERR_INVALID_ARG", "%s: launch grid overflow", verb);
+    int gx = grid.v0, flags = plan.flags;
     float feps = (float)eps;
-    CUdeviceptr dw_arg = det_dw ? det_part : p[6];
-    void *params[11] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &dw_arg, &M, &D, &feps, &flags};
-    if (!rt_pt_launch(st, cx->fn_ln_bwd, (unsigned)gx_i, 256u, (unsigned)wout.v2, params, "PT_LN_BWD", errcode, errbuf, errsz))
-        return false;
-    if (!det_dw) return true;
-    void *rparams[4] = {&dw_arg, &gx_i, &D, &p[6]};
-    return rt_pt_launch(st, cx->fn_dw_reduce, (unsigned)go.v1, 256u, 0u, rparams, "PT_LN_BWD dw reduce", errcode,
-                        errbuf, errsz);
+    CUfunction fn = plan.fn == 7 ? cx->fn_ln_bwd : (plan.fn == 6 ? cx->fn_rms_vec4_k24 : cx->fn_norm_k[plan.fn]);
+    void *params[12];
+    for (int i = 0; i < dw; ++i) params[i] = &p[i];
+    params[dw] = &part;
+    params[dw + 1] = &M;
+    params[dw + 2] = &D;
+    params[dw + 3] = &feps;
+    params[dw + 4] = &flags;
+    if (!rt_pt_launch(st, fn, gx, plan.bx, plan.smem, params, verb, PT_ERR_ARGS)) return false;
+    return !plan.reduce || PT_LAUNCH(cx->fn_dw_reduce, grid.v1, 256, 0, ln ? "PT_LN_BWD dw reduce" : "PT_NORM_BWD dw reduce",
+                                    &part, &gx, &D, &p[dw]);
+}
+
+static bool rt_pt_ln_bwd(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
+    return rt_pt_backward(st, toks, ntoks, true, PT_ERR_ARGS);
+}
+static bool rt_pt_norm_bwd(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
+    return rt_pt_backward(st, toks, ntoks, false, PT_ERR_ARGS);
 }
 
 /* Resolves a raw slot handle that must be a CUDA slot of dtype dt with at least n elements. */
 static RtSlot *rt_pt_slot(RtState *st, const char *tok, RtDtype dt, int64_t n, const char *name,
                           char *errcode, char *errbuf, size_t errsz) {
     uint64_t h = 0;
-    if (!rt_parse_u64(tok, &h)) {
-        PT_ERR("ERR_PARSE", "%s: bad handle '%s'", name, tok);
-        return NULL;
-    }
+    if (!rt_parse_u64(tok, &h)) PT_ZERO("ERR_PARSE", "%s: bad handle '%s'", name, tok);
     RtSlot *s = rt_lookup_handle(st, h);
-    if (!s || !s->is_cuda || !s->dev_ptr || s->dtype != dt || s->numel < n) {
-        PT_ERR("ERR_INVALID_ARG", "%s: needs a live CUDA slot of dtype %d with >= %" PRId64 " elements", name, (int)dt, n);
-        return NULL;
-    }
+    if (!s || !s->is_cuda || !s->dev_ptr || s->dtype != dt || s->numel < n)
+        PT_ZERO("ERR_INVALID_ARG", "%s: needs a live CUDA slot of dtype %d with >= %" PRId64 " elements", name, (int)dt, n);
     return s;
 }
 
 /* PT_NORM_EXPORT state out | PT_NORM_DUMMY in sub z */
 static bool rt_pt_norm(RtState *st, bool dummy, char **toks, char *errcode, char *errbuf, size_t errsz) {
-    RtPretrainCtx *cx = rt_pt_ctx(st, errcode, errbuf, errsz);
+    RtPretrainCtx *cx = rt_pt_ctx(st, PT_ERR_ARGS);
     if (!cx) return false;
     if (!dummy) {
         uint64_t sh = 0;
         RtSlot *state = (rt_parse_u64(toks[3], &sh) ? rt_lookup_any(st, sh) : NULL);
-        if (!state || !state->is_cuda || !state->dev_ptr || state->dtype != DT_F32 || state->numel < 64) {
-            PT_ERR("ERR_INVALID_ARG", "state: needs a live CUDA f32[>=64] slot");
-            return false;
-        }
-        RtSlot *out = rt_pt_slot(st, toks[4], DT_F64, 2, "out", errcode, errbuf, errsz);
+        if (!state || !state->is_cuda || !state->dev_ptr || state->dtype != DT_F32 || state->numel < 64)
+            PT_REJECT("ERR_INVALID_ARG", "state: needs a live CUDA f32[>=64] slot");
+        RtSlot *out = rt_pt_slot(st, toks[4], DT_F64, 2, "out", PT_ERR_ARGS);
         if (!out) return false;
-        if (w2gp_as_norm_validate(0, (int64_t)state->dev_ptr, (int64_t)out->dev_ptr, 0) != 0) {
-            PT_ERR("ERR_INVALID_ARG", "PT_NORM_EXPORT: state misaligned or aliases out");
-            return false;
-        }
+        if (w2gp_as_norm_validate(0, (int64_t)state->dev_ptr, (int64_t)out->dev_ptr, 0) != 0)
+            PT_REJECT("ERR_INVALID_ARG", "PT_NORM_EXPORT: state misaligned or aliases out");
         /* Only a registered S9 state with NO_FINALIZE partials pending may be exported; the finalizing
          * GRAD_NORM over the one-element z list then closes the norm round. */
         RtOptimCtx *ocx = (RtOptimCtx *)st->cu.optim_ctx;
@@ -673,136 +583,95 @@ static bool rt_pt_norm(RtState *st, bool dummy, char **toks, char *errcode, char
                                                    (int64_t)offsetof(RtOptimStateReg, h), (int64_t)sh)
                          : -1;
         RtOptimStateReg *reg = ri >= 0 ? &ocx->states[ri] : NULL;
-        if (!rt_optim_cgraph_norm_pending(st, reg, false, errcode, errbuf, errsz)) return false;
-        CUdeviceptr ps = state->dev_ptr, po = out->dev_ptr;
-        void *params[2] = {&ps, &po};
-        if (!rt_pt_launch(st, cx->fn_norm_export, 1u, 32u, 0u, params, "PT_NORM_EXPORT", errcode, errbuf, errsz))
-            return false;
-        return rt_optim_cgraph_norm_pending(st, reg, true, errcode, errbuf, errsz);
+        if (!rt_optim_cgraph_norm_pending(st, reg, false, PT_ERR_ARGS)) return false;
+        if (!PT_LAUNCH(cx->fn_norm_export, 1, 32, 0, "PT_NORM_EXPORT", &state->dev_ptr, &out->dev_ptr)) return false;
+        return rt_optim_cgraph_norm_pending(st, reg, true, PT_ERR_ARGS);
     }
-    RtSlot *in = rt_pt_slot(st, toks[3], DT_F64, 2, "in", errcode, errbuf, errsz);
+    RtSlot *in = rt_pt_slot(st, toks[3], DT_F64, 2, "in", PT_ERR_ARGS);
     if (!in) return false;
     RtSlot *sub = NULL;
-    if (strcmp(toks[4], "0") != 0 && !(sub = rt_pt_slot(st, toks[4], DT_F64, 2, "sub", errcode, errbuf, errsz)))
-        return false;
-    RtSlot *z = rt_pt_slot(st, toks[5], DT_F32, 1, "z", errcode, errbuf, errsz);
+    if (strcmp(toks[4], "0") != 0 && !(sub = rt_pt_slot(st, toks[4], DT_F64, 2, "sub", PT_ERR_ARGS))) return false;
+    RtSlot *z = rt_pt_slot(st, toks[5], DT_F32, 1, "z", PT_ERR_ARGS);
     if (!z) return false;
-    if (w2gp_as_norm_validate(1, (int64_t)in->dev_ptr, sub ? (int64_t)sub->dev_ptr : 0, (int64_t)z->dev_ptr) != 0) {
-        PT_ERR("ERR_INVALID_ARG", "PT_NORM_DUMMY: z overlaps input");
-        return false;
-    }
-    CUdeviceptr pi = in->dev_ptr, psub = sub ? sub->dev_ptr : (CUdeviceptr)0, pz = z->dev_ptr;
-    void *params[3] = {&pi, &psub, &pz};
-    return rt_pt_launch(st, cx->fn_norm_dummy, 1u, 32u, 0u, params, "PT_NORM_DUMMY", errcode, errbuf, errsz);
+    if (w2gp_as_norm_validate(1, (int64_t)in->dev_ptr, sub ? (int64_t)sub->dev_ptr : 0, (int64_t)z->dev_ptr) != 0)
+        PT_REJECT("ERR_INVALID_ARG", "PT_NORM_DUMMY: z overlaps input");
+    CUdeviceptr psub = sub ? sub->dev_ptr : 0;
+    return PT_LAUNCH(cx->fn_norm_dummy, 1, 32, 0, "PT_NORM_DUMMY", &in->dev_ptr, &psub, &z->dev_ptr);
 }
 
 /* PT_SUMSQ x n buf */
 static bool rt_pt_sumsq(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
-    if (!rt_pt_need_toks(ntoks, 6, "PT_SUMSQ", errcode, errbuf, errsz)) return false;
+    if (!rt_pt_need_toks(ntoks, 6, "PT_SUMSQ", PT_ERR_ARGS)) return false;
     XfArg x;
     W2gPtArg wx;
     int64_t n = 0;
-    if (!rt_pt_parse_xf(st, toks + 3, 1, &x, &wx, NULL, errcode, errbuf, errsz)) return false;
-    if (!rt_parse_i64(toks[4], &n) || n < 0) {
-        PT_ERR("ERR_PARSE", "PT_SUMSQ: bad n");
-        return false;
-    }
-    RtSlot *buf = rt_pt_slot(st, toks[5], DT_F64, 2, "buf", errcode, errbuf, errsz);
+    if (!rt_pt_parse_xf(st, toks + 3, 1, &x, &wx, NULL, PT_ERR_ARGS)) return false;
+    if (!rt_parse_i64(toks[4], &n) || n < 0) PT_REJECT("ERR_PARSE", "PT_SUMSQ: bad n");
+    RtSlot *buf = rt_pt_slot(st, toks[5], DT_F64, 2, "buf", PT_ERR_ARGS);
     if (!buf) return false;
-    const RtPretrainCtx *cx0 = (const RtPretrainCtx *)st->cu.pretrain;
-    int sq_cap = cx0 ? cx0->sumsq_cap : 4 * (st->cu.xform_sm_count > 0 ? st->cu.xform_sm_count : 108);
-    W2gPtIn win = {n, (int64_t)buf->dev_ptr, sq_cap, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    W2gPtOut caps;
+    if (!rt_pt_limits(st, &caps)) PT_REJECT("ERR_INVALID_ARG", "PT_SUMSQ: launch grid/scratch overflow");
+    W2gPtIn win = {.p0 = n, (int64_t)buf->dev_ptr, caps.v1};
     W2gPtOut wout = {0}, go = {0};
-    int64_t vrc = w2gp_as_sumsq_validate((const uint8_t *)&wx, (int64_t)sizeof(wx),
-                                         (const uint8_t *)&win, (int64_t)sizeof(win),
-                                         (uint8_t *)&wout, (int64_t)sizeof(wout));
-    if (vrc != 0) return w2gp_fail(vrc, "PT_SUMSQ", errcode, errbuf, errsz);
-    RtPretrainCtx *cx = rt_pt_ctx(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    if (n == 0) return true;
-    if (w8f_pt_launch_grid_plan(1, wout.v1, cx->part_rows, cx->sumsq_cap, (uint8_t *)&go, (int64_t)sizeof(go)) != 0) {
-        PT_ERR("ERR_INVALID_ARG", "PT_SUMSQ: launch grid/scratch overflow");
-        return false;
-    }
-    CUdeviceptr px = x.ptr, pb = buf->dev_ptr;
-    int bf = (int)wout.v0, gx_i = (int)go.v0;
-    long long nn = (long long)n;
-    if (st->deterministic) {
-        CUdeviceptr part = rt_pt_part(st, cx, errcode, errbuf, errsz);
-        if (!part) return false;
-        CUdeviceptr psum = part + (CUdeviceptr)go.v1, pbad = part + (CUdeviceptr)go.v2;
-        void *pparams[5] = {&px, &nn, &bf, &psum, &pbad};
-        if (!rt_pt_launch(st, cx->fn_sumsq_part, (unsigned)gx_i, 256u, 0u, pparams, "PT_SUMSQ part", errcode, errbuf, errsz))
-            return false;
-        void *fparams[4] = {&psum, &pbad, &gx_i, &pb};
-        return rt_pt_launch(st, cx->fn_sumsq_fin, 1u, 32u, 0u, fparams, "PT_SUMSQ fin", errcode, errbuf, errsz);
-    }
-    void *params[4] = {&px, &nn, &bf, &pb};
-    return rt_pt_launch(st, cx->fn_sumsq, (unsigned)gx_i, 256u, 0u, params, "PT_SUMSQ", errcode, errbuf, errsz);
+    int64_t vrc = w2gp_as_sumsq_validate(PT_IN(wx), PT_IN(win), PT_OUT(wout));
+    RtPretrainCtx *cx = rt_pt_validated(st, vrc, "PT_SUMSQ", PT_ERR_ARGS);
+    if (!cx || !n) return cx != NULL;
+    if (w8f_pt_launch_grid_plan(1, wout.v1, cx->part_rows, cx->sumsq_cap, PT_OUT(go)) != 0)
+        PT_REJECT("ERR_INVALID_ARG", "PT_SUMSQ: launch grid/scratch overflow");
+    int bf = wout.v0, gx = go.v0;
+    if (!st->deterministic) return PT_LAUNCH(cx->fn_sumsq, gx, 256, 0, "PT_SUMSQ", &x.ptr, &n, &bf, &buf->dev_ptr);
+    CUdeviceptr part = rt_pt_part(st, cx, PT_ERR_ARGS);
+    if (!part) return false;
+    W2gPtOut addr;
+    if (w2gp_as_sumsq_addresses(part, cx->sumsq_cap, PT_IN(go), PT_OUT(addr)))
+        PT_REJECT("ERR_INVALID_ARG", "PT_SUMSQ: launch grid/scratch overflow");
+    return PT_LAUNCH(cx->fn_sumsq_part, gx, 256, 0, "PT_SUMSQ part", &x.ptr, &n, &bf, &addr.v0, &addr.v1) &&
+           PT_LAUNCH(cx->fn_sumsq_fin, 1, 32, 0, "PT_SUMSQ fin", &addr.v0, &addr.v1, &gx, &buf->dev_ptr);
 }
 
 /* PT_INIT dst R C ld row_off col_off gcols seed scale bias */
 static bool rt_pt_init(RtState *st, char **toks, char *errcode, char *errbuf, size_t errsz) {
     XfArg d;
     W2gPtArg wd;
-    if (!rt_pt_parse_xf(st, toks + 3, 1, &d, &wd, NULL, errcode, errbuf, errsz)) return false;
+    if (!rt_pt_parse_xf(st, toks + 3, 1, &d, &wd, NULL, PT_ERR_ARGS)) return false;
     int64_t R = 0, C = 0, ld = 0, ro = 0, co = 0, gc = 0;
     uint64_t seed = 0;
     double scale = 0.0, bias = 0.0;
     if (!rt_parse_i64(toks[4], &R) || !rt_parse_i64(toks[5], &C) || !rt_parse_i64(toks[6], &ld) ||
         !rt_parse_i64(toks[7], &ro) || !rt_parse_i64(toks[8], &co) || !rt_parse_i64(toks[9], &gc) ||
-        !rt_parse_u64(toks[10], &seed) || !rt_xf_f64(toks[11], &scale) || !rt_xf_f64(toks[12], &bias)) {
-        PT_ERR("ERR_PARSE", "PT_INIT: bad R/C/ld/row_off/col_off/gcols/seed/scale/bias");
-        return false;
-    }
-    W2gPtIn win = {R, C, ld, ro, co, gc, w2gp_f64_bits(scale), w2gp_f64_bits(bias), st->cu.xform_sm_count, 0, 0, 0};
+        !rt_parse_u64(toks[10], &seed) || !rt_xf_f64(toks[11], &scale) || !rt_xf_f64(toks[12], &bias))
+        PT_REJECT("ERR_PARSE", "PT_INIT: bad R/C/ld/row_off/col_off/gcols/seed/scale/bias");
+    W2gPtIn win = {.p0 = R, C, ld, ro, co, gc, w2gp_f64_bits(scale), w2gp_f64_bits(bias), st->cu.xform_sm_count};
     W2gPtOut wout = {0};
-    int64_t vrc = w2gp_as_init_validate((const uint8_t *)&wd, (int64_t)sizeof(wd),
-                                        (const uint8_t *)&win, (int64_t)sizeof(win),
-                                        (uint8_t *)&wout, (int64_t)sizeof(wout));
-    if (vrc != 0) return w2gp_fail(vrc, "PT_INIT", errcode, errbuf, errsz);
-    RtPretrainCtx *cx = rt_pt_ctx(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    if (wout.v0 == 0) return true;
-    CUdeviceptr pd = d.ptr;
-    long long r_ = (long long)R, c_ = (long long)C, ld_ = (long long)ld, ro_ = (long long)ro, co_ = (long long)co,
-              gc_ = (long long)gc;
-    unsigned long long seed_ = (unsigned long long)seed;
+    int64_t vrc = w2gp_as_init_validate(PT_IN(wd), PT_IN(win), PT_OUT(wout));
+    RtPretrainCtx *cx = rt_pt_validated(st, vrc, "PT_INIT", PT_ERR_ARGS);
+    if (!cx || !wout.v0) return cx != NULL;
     float fs = (float)scale, fb = (float)bias;
     int flags = (int)wout.v2;
-    void *params[11] = {&pd, &r_, &c_, &ld_, &ro_, &co_, &gc_, &seed_, &fs, &fb, &flags};
-    return rt_pt_launch(st, cx->fn_init, (unsigned)wout.v1, 256u, 0u, params, "PT_INIT", errcode, errbuf, errsz);
+    return PT_LAUNCH(cx->fn_init, wout.v1, 256, 0, "PT_INIT", &d.ptr, &R, &C, &ld, &ro, &co, &gc, &seed, &fs, &fb, &flags);
 }
 
 /* PT_ROPE_TABLE cos sin P half theta (cos/sin: f32 slots of >= P*half elements) */
 static bool rt_pt_rope_table(RtState *st, char **toks, char *errcode, char *errbuf, size_t errsz) {
     int P = 0, half = 0;
     double theta = 0.0;
-    if (!rt_xf_int(toks[5], 1, 1 << 20, &P) || !rt_xf_int(toks[6], 1, 4096, &half) || !rt_xf_f64(toks[7], &theta)) {
-        PT_ERR("ERR_PARSE", "PT_ROPE_TABLE: bad P/half/theta");
-        return false;
-    }
-    W2gPtIn win = {P, half, w2gp_f64_bits(theta), 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (!rt_xf_int(toks[5], 1, 1 << 20, &P) || !rt_xf_int(toks[6], 1, 4096, &half) || !rt_xf_f64(toks[7], &theta))
+        PT_REJECT("ERR_PARSE", "PT_ROPE_TABLE: bad P/half/theta");
+    W2gPtIn win = {.p0 = P, half, w2gp_f64_bits(theta)};
     W2gPtOut wout = {0};
-    int64_t vrc = w2gp_as_rope_table_validate((const uint8_t *)&win, (int64_t)sizeof(win),
-                                              (uint8_t *)&wout, (int64_t)sizeof(wout));
-    if (vrc != 0) return w2gp_fail(vrc, "PT_ROPE_TABLE", errcode, errbuf, errsz);
-    RtSlot *c = rt_pt_slot(st, toks[3], DT_F32, wout.v0, "cos", errcode, errbuf, errsz);
-    RtSlot *sn = c ? rt_pt_slot(st, toks[4], DT_F32, wout.v0, "sin", errcode, errbuf, errsz) : NULL;
+    int64_t vrc = w2gp_as_rope_table_validate(PT_IN(win), PT_OUT(wout));
+    if (vrc != 0) return w2gp_fail(vrc, "PT_ROPE_TABLE", PT_ERR_ARGS);
+    RtSlot *c = rt_pt_slot(st, toks[3], DT_F32, wout.v0, "cos", PT_ERR_ARGS);
+    RtSlot *sn = c ? rt_pt_slot(st, toks[4], DT_F32, wout.v0, "sin", PT_ERR_ARGS) : NULL;
     if (!sn) return false;
     win.p3 = (int64_t)c->dev_ptr;
     win.p4 = (int64_t)sn->dev_ptr;
-    if (c == sn || w2gp_as_rope_table_validate((const uint8_t *)&win, (int64_t)sizeof(win),
-                                               (uint8_t *)&wout, (int64_t)sizeof(wout)) != 0) {
-        PT_ERR("ERR_INVALID_ARG", "PT_ROPE_TABLE: cos and sin alias");
-        return false;
-    }
-    RtPretrainCtx *cx = rt_pt_ctx(st, errcode, errbuf, errsz);
+    if (c == sn || w2gp_as_rope_table_validate(PT_IN(win), PT_OUT(wout)) != 0)
+        PT_REJECT("ERR_INVALID_ARG", "PT_ROPE_TABLE: cos and sin alias");
+    RtPretrainCtx *cx = rt_pt_ctx(st, PT_ERR_ARGS);
     if (!cx) return false;
-    CUdeviceptr pc = c->dev_ptr, ps = sn->dev_ptr;
     float ft = (float)theta;
-    void *params[5] = {&pc, &ps, &P, &half, &ft};
-    return rt_pt_launch(st, cx->fn_rope, (unsigned)wout.v1, 256u, 0u, params, "PT_ROPE_TABLE", errcode, errbuf, errsz);
+    return PT_LAUNCH(cx->fn_rope, wout.v1, wout.v2, 0, "PT_ROPE_TABLE", &c->dev_ptr, &sn->dev_ptr, &P, &half, &ft);
 }
 
 /* PT_COPY dst src n: stream-ordered copy of n elements between token views of one dtype. */
@@ -810,69 +679,14 @@ static bool rt_pt_copy(RtState *st, char **toks, char *errcode, char *errbuf, si
     XfArg ops[2];
     W2gPtArg wargs[2];
     int64_t n = 0;
-    if (!rt_pt_parse_xf(st, toks + 3, 2, ops, wargs, NULL, errcode, errbuf, errsz)) return false;
-    if (!rt_parse_i64(toks[5], &n) || n < 0) {
-        PT_ERR("ERR_PARSE", "PT_COPY: bad n");
-        return false;
-    }
-    int64_t vrc = w2gp_as_copy_validate((const uint8_t *)wargs, (int64_t)sizeof(wargs), n);
-    if (vrc != 0) return w2gp_fail(vrc, "PT_COPY", errcode, errbuf, errsz);
+    if (!rt_pt_parse_xf(st, toks + 3, 2, ops, wargs, NULL, PT_ERR_ARGS)) return false;
+    if (!rt_parse_i64(toks[5], &n) || n < 0) PT_REJECT("ERR_PARSE", "PT_COPY: bad n");
+    int64_t vrc = w2gp_as_copy_validate(PT_IN(wargs), n);
+    if (vrc != 0) return w2gp_fail(vrc, "PT_COPY", PT_ERR_ARGS);
     if (n == 0) return true;
     CUresult r = st->cu.cuMemcpyDtoDAsync_v2(ops[0].ptr, ops[1].ptr, (size_t)n * rt_dtype_size(ops[0].dt), st->cu.stream);
-    if (r != CUDA_SUCCESS) {
-        PT_ERR("ERR_CUDA", "PT_COPY cuMemcpyDtoDAsync failed: %d", (int)r);
-        return false;
-    }
+    if (r != CUDA_SUCCESS) PT_REJECT("ERR_CUDA", "PT_COPY cuMemcpyDtoDAsync failed: %d", (int)r);
     return true;
-}
-
-/* PT_NORM_BWD mode dy x w inv dres dx dx2 dw M D eps accum_dw  (mode ln | rms; D <= 2048; inv optional f32 [M]) */
-static bool rt_pt_norm_bwd(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
-    if (!rt_pt_need_toks(ntoks, 16, "PT_NORM_BWD", errcode, errbuf, errsz)) return false;
-    int rms = 0;
-    if (strcmp(toks[3], "rms") == 0) rms = 1;
-    else if (strcmp(toks[3], "ln") != 0) {
-        PT_ERR("ERR_PARSE", "PT_NORM_BWD: mode must be ln or rms");
-        return false;
-    }
-    XfArg A[8];
-    W2gPtArg wargs[8];
-    CUdeviceptr p[8];
-    if (!rt_pt_parse_xf(st, toks + 4, 8, A, wargs, p, errcode, errbuf, errsz)) return false;
-    int M = 0, D = 0, accum = 0;
-    double eps = 0.0;
-    if (!rt_xf_int(toks[12], 1, XF_MAX_DIM, &M) || !rt_xf_int(toks[13], 1, 2048, &D) ||
-        !rt_xf_f64(toks[14], &eps) || !rt_xf_int(toks[15], 0, 1, &accum)) {
-        PT_ERR("ERR_PARSE", "PT_NORM_BWD: bad M/D (D <= 2048)/eps/accum");
-        return false;
-    }
-    const RtPretrainCtx *cx0 = (const RtPretrainCtx *)st->cu.pretrain;
-    int part_cap = cx0 ? cx0->part_rows : 2 * (st->cu.xform_sm_count > 0 ? st->cu.xform_sm_count : 108);
-    W2gPtIn win = {rms, M, D, w2gp_f64_bits(eps), accum, part_cap, 0, 0, 0, 0, 0, 0};
-    W2gPtOut wout = {0}, go = {0};
-    int64_t vrc = w2gp_as_norm_bwd_validate((const uint8_t *)wargs, (int64_t)sizeof(wargs),
-                                            (const uint8_t *)&win, (int64_t)sizeof(win),
-                                            (uint8_t *)&wout, (int64_t)sizeof(wout));
-    if (vrc != 0) return w2gp_fail(vrc, "PT_NORM_BWD", errcode, errbuf, errsz);
-    RtPretrainCtx *cx = rt_pt_ctx(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    CUdeviceptr part = rt_pt_part(st, cx, errcode, errbuf, errsz);
-    if (!part) return false;
-    if (A[7].present && !accum && !rt_xf_memset0(st, &A[7], D, errcode, errbuf, errsz)) return false;
-    if (w8f_pt_launch_grid_plan(0, wout.v1, D, cx->part_rows, (uint8_t *)&go, (int64_t)sizeof(go)) != 0) {
-        PT_ERR("ERR_INVALID_ARG", "PT_NORM_BWD: launch grid overflow");
-        return false;
-    }
-    int flags = (int)wout.v0, gx = (int)go.v0;
-    float feps = (float)eps;
-    void *params[12] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &part, &M, &D, &feps, &flags};
-    CUfunction nfn = (wout.v3 != 0) ? cx->fn_rms_vec4_k24 : cx->fn_norm_k[wout.v2];
-    if (!rt_pt_launch(st, nfn, (unsigned)gx, 256u, (unsigned)wout.v4, params, "PT_NORM_BWD", errcode, errbuf, errsz))
-        return false;
-    if (!A[7].present) return true;
-    void *rparams[4] = {&part, &gx, &D, &p[7]};
-    return rt_pt_launch(st, cx->fn_dw_reduce, (unsigned)go.v1, 256u, 0u, rparams, "PT_NORM_BWD dw reduce", errcode,
-                        errbuf, errsz);
 }
 
 /* PT_XENT logits tgt dlogits nll loss N V scale  (dlogits optional, may alias logits exactly) */
@@ -880,76 +694,53 @@ static bool rt_pt_xent(RtState *st, char **toks, char *errcode, char *errbuf, si
     XfArg A[5];
     W2gPtArg wargs[5];
     CUdeviceptr p[5];
-    if (!rt_pt_parse_xf(st, toks + 3, 5, A, wargs, p, errcode, errbuf, errsz)) return false;
+    if (!rt_pt_parse_xf(st, toks + 3, 5, A, wargs, p, PT_ERR_ARGS)) return false;
     int N = 0, V = 0;
     double scale = 0.0;
-    if (!rt_xf_int(toks[8], 1, XF_MAX_DIM, &N) || !rt_xf_int(toks[9], 1, XF_MAX_DIM, &V) || !rt_xf_f64(toks[10], &scale)) {
-        PT_ERR("ERR_PARSE", "PT_XENT: bad N/V/scale");
-        return false;
-    }
-    W2gPtIn win = {N, V, w2gp_f64_bits(scale), 1, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (!rt_xf_int(toks[8], 1, XF_MAX_DIM, &N) || !rt_xf_int(toks[9], 1, XF_MAX_DIM, &V) || !rt_xf_f64(toks[10], &scale))
+        PT_REJECT("ERR_PARSE", "PT_XENT: bad N/V/scale");
+    W2gPtIn win = {.p0 = N, V, w2gp_f64_bits(scale), 1};
     W2gPtOut wout = {0};
-    int64_t vrc = w2gp_as_xent_validate((const uint8_t *)wargs, (int64_t)sizeof(wargs),
-                                        (const uint8_t *)&win, (int64_t)sizeof(win),
-                                        (uint8_t *)&wout, (int64_t)sizeof(wout));
-    if (vrc != 0) return w2gp_fail(vrc, "PT_XENT", errcode, errbuf, errsz);
-    RtPretrainCtx *cx = rt_pt_ctx(st, errcode, errbuf, errsz);
+    int64_t vrc = w2gp_as_xent_validate(PT_IN(wargs), PT_IN(win), PT_OUT(wout));
+    RtPretrainCtx *cx = rt_pt_validated(st, vrc, "PT_XENT", PT_ERR_ARGS);
     if (!cx) return false;
-    int flags = (int)wout.v0;
+    W2gPtLaunch plan;
+    if (w2gp_as_xent_launch(N, cx->xent_smem_ok, PT_IN(wout), PT_OUT(plan)))
+        PT_REJECT("ERR_INVALID_ARG", "PT_XENT: launch grid overflow");
+    int flags = plan.flags;
     float fs = (float)scale;
-    void *params[8] = {&p[0], &p[1], &p[2], &p[3], &N, &V, &fs, &flags};
-    bool use_smem = cx->xent_smem_ok && (wout.v1 != 0);
-    if (!rt_pt_launch(st, use_smem ? cx->fn_xent_smem : cx->fn_xent, (unsigned)N, 512u,
-                      use_smem ? (unsigned)wout.v2 : 0u, params, "PT_XENT", errcode, errbuf, errsz))
-        return false;
-    void *rparams[3] = {&p[3], &p[4], &N};
-    return rt_pt_launch(st, cx->fn_xent_reduce, 1u, 256u, 0u, rparams, "PT_XENT reduce", errcode, errbuf, errsz);
+    return PT_LAUNCH(plan.fn ? cx->fn_xent_smem : cx->fn_xent, plan.gx, plan.bx, plan.smem, "PT_XENT",
+                     &p[0], &p[1], &p[2], &p[3], &N, &V, &fs, &flags) &&
+           PT_LAUNCH(cx->fn_xent_reduce, plan.reduce, 256, 0, "PT_XENT reduce", &p[3], &p[4], &N);
 }
 
-/* PT_AR_RANGE pg token n op stream [wait_eid [done_eid]]: in-place NCCL all-reduce of n elements of a token
- * view, stream-ordered with the active compute stream (stream 0: no events needed) or queued on group pg's comm
- * lane (stream 1). Since persist-dist C2 every group has its own lane, so stream 1 is NOT ordered after the
- * compute stream or other groups' async collectives: pass wait_eid (an event recorded on the compute stream,
- * another lane's done event, or sid -1, which covers every queued async collective) to order it after them.
- * done_eid (C5) is recorded on the lane right after the all-reduce, so another group's async collective on the
- * same buffer can wait for exactly this one (like the NCCL_*_ASYNC done_eid). Not capturable (S7 policy). */
+/* PT_AR_RANGE: non-capturable. Wait/done event ids order the group lane with other async collectives. */
 static bool rt_pt_ar_range(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.is_capturing) {
-        PT_ERR("ERR_CAPTURE", "PT_AR_RANGE is not allowed during CUDA Graph capture");
-        return false;
-    }
+    if (st->cu.is_capturing) PT_REJECT("ERR_CAPTURE", "PT_AR_RANGE is not allowed during CUDA Graph capture");
     int pg_id = 0, sid = 0, wait_eid = 0, done_eid = 0;
     int64_t n = 0;
     if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[5], &n) || n < 0 || !rt_parse_int(toks[7], &sid) ||
         (sid != 0 && sid != 1) || (ntoks >= 9 && (!rt_parse_int(toks[8], &wait_eid) || wait_eid < 0)) ||
-        (ntoks >= 10 && (!rt_parse_int(toks[9], &done_eid) || done_eid < 0))) {
-        PT_ERR("ERR_PARSE", "PT_AR_RANGE: bad pg/n/stream/wait_eid/done_eid");
-        return false;
-    }
+        (ntoks >= 10 && (!rt_parse_int(toks[9], &done_eid) || done_eid < 0)))
+        PT_REJECT("ERR_PARSE", "PT_AR_RANGE: bad pg/n/stream/wait_eid/done_eid");
     XfArg x;
-    if (!rt_xf_arg(st, toks[4], &x, errcode, errbuf, errsz) ||
-        !rt_xf_need(&x, true, XF_FLOAT, n, "buf", errcode, errbuf, errsz))
+    if (!rt_xf_arg(st, toks[4], &x, PT_ERR_ARGS) ||
+        !rt_xf_need(&x, true, XF_FLOAT, n, "buf", PT_ERR_ARGS))
         return false;
     ncclRedOp_t nop = ncclSum;
     ncclDataType_t ndt = ncclFloat32;
-    if (!rt_streams_parse_nccl_op(toks[6], &nop, errcode, errbuf, errsz)) return false;
-    if (!rt_dtype_to_nccl(x.dt, &ndt)) {
-        PT_ERR("ERR_INVALID_ARG", "PT_AR_RANGE: unsupported dtype");
-        return false;
-    }
-    RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
+    if (!rt_streams_parse_nccl_op(toks[6], &nop, PT_ERR_ARGS)) return false;
+    if (!rt_dtype_to_nccl(x.dt, &ndt)) PT_REJECT("ERR_INVALID_ARG", "PT_AR_RANGE: unsupported dtype");
+    RtDistGroup *pg = rt_dist_get_group(pg_id, PT_ERR_ARGS);
     if (!pg) return false;
-    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
-        PT_ERR("ERR_INVALID_ARG", "PT_AR_RANGE requires an active nccl process group");
-        return false;
-    }
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded)
+        PT_REJECT("ERR_INVALID_ARG", "PT_AR_RANGE requires an active nccl process group");
     if (n == 0 && wait_eid == 0 && done_eid == 0) return true;
     /* persist-dist C5: both forms run as a tracked async submission on the group's own comm lane (C2), so
      * every later host wait that depends on it is comm-aware and bounded (C3 H3). Stream 0 joins the lane
      * to the compute stream both ways (stream-ordered with the surrounding kernels); stream 1 queues on
      * the lane only after the optional wait event. n == 0 with events keeps the event ordering (no NCCL op). */
-    return rt_streams_lane_allreduce_range(st, pg_id, x.ptr, (size_t)n, x.dt, ndt, nop, wait_eid, done_eid, sid == 0,
-                                           errcode, errbuf, errsz);
+    return rt_streams_lane_allreduce_range(st, pg_id, x.ptr, (size_t)n, x.dt, ndt, nop, wait_eid, done_eid, sid == 0, PT_ERR_ARGS);
 }
 
 /* PT_RESOURCES: payload "slots=N graphs=N events=N lists=N groups=N epoch=N" (leak checks). */
@@ -975,24 +766,19 @@ static bool rt_pt_rope_gqa(RtState *st, bool bwd, char **toks, char *errcode, ch
     XfArg A[6];
     W2gPtArg wargs[6];
     CUdeviceptr p[6];
-    if (!rt_pt_parse_xf(st, toks + 3, 6, A, wargs, p, errcode, errbuf, errsz)) return false;
+    if (!rt_pt_parse_xf(st, toks + 3, 6, A, wargs, p, PT_ERR_ARGS)) return false;
     int M = 0, S = 0, Hq = 0, Hkv = 0, D = 0;
     if (!rt_xf_int(toks[9], 1, XF_MAX_DIM, &M) || !rt_xf_int(toks[10], 1, XF_MAX_DIM, &S) ||
-        !rt_xf_int(toks[11], 1, 256, &Hq) || !rt_xf_int(toks[12], 1, Hq, &Hkv) || !rt_xf_int(toks[13], 8, 256, &D)) {
-        PT_ERR("ERR_PARSE", "PT_ROPE_GQA: bad M/S/Hq/Hkv/D (requires D >= 8 and D %% 8 == 0)");
-        return false;
-    }
-    W2gPtIn win = {bwd ? 1 : 0, M, S, Hq, Hkv, D, 0, 0, 0, 0, 0, 0};
+        !rt_xf_int(toks[11], 1, 256, &Hq) || !rt_xf_int(toks[12], 1, Hq, &Hkv) || !rt_xf_int(toks[13], 8, 256, &D))
+        PT_REJECT("ERR_PARSE", "PT_ROPE_GQA: bad M/S/Hq/Hkv/D (requires D >= 8 and D %% 8 == 0)");
+    W2gPtIn win = {.p0 = bwd ? 1 : 0, M, S, Hq, Hkv, D};
     W2gPtOut wout = {0};
-    int64_t vrc = w2gp_as_rope_gqa_validate((const uint8_t *)wargs, (int64_t)sizeof(wargs),
-                                            (const uint8_t *)&win, (int64_t)sizeof(win),
-                                            (uint8_t *)&wout, (int64_t)sizeof(wout));
-    if (vrc != 0) return w2gp_fail(vrc, bwd ? "PT_ROPE_GQA_BWD" : "PT_ROPE_GQA_FWD", errcode, errbuf, errsz);
-    RtPretrainCtx *cx = rt_pt_ctx(st, errcode, errbuf, errsz);
+    int64_t vrc = w2gp_as_rope_gqa_validate(PT_IN(wargs), PT_IN(win), PT_OUT(wout));
+    RtPretrainCtx *cx = rt_pt_validated(st, vrc, bwd ? "PT_ROPE_GQA_BWD" : "PT_ROPE_GQA_FWD", PT_ERR_ARGS);
     if (!cx) return false;
-    void *params[11] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &M, &S, &Hq, &Hkv, &D};
-    return rt_pt_launch(st, bwd ? cx->fn_rope_gqa_bwd : cx->fn_rope_gqa_fwd, (unsigned)wout.v0, 256u, 0u, params,
-                        bwd ? "PT_ROPE_GQA_BWD" : "PT_ROPE_GQA_FWD", errcode, errbuf, errsz);
+    return PT_LAUNCH(wout.v2 ? cx->fn_rope_gqa_bwd : cx->fn_rope_gqa_fwd, wout.v0, wout.v1, 0,
+                     bwd ? "PT_ROPE_GQA_BWD" : "PT_ROPE_GQA_FWD", &p[0], &p[1], &p[2], &p[3], &p[4], &p[5],
+                     &M, &S, &Hq, &Hkv, &D);
 }
 
 /* Checks eager step/base bounds so history overflow fails closed instead of silently skipping. */
@@ -1000,22 +786,16 @@ static bool rt_pt_emb_check_hist_eager(RtState *st, CUdeviceptr p_state, CUdevic
                                        int max_hist, bool need_pos, const char *verb,
                                        char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.is_capturing || st->cu.is_mock || !st->cu.cuStreamSynchronize || !st->cu.cuMemcpyDtoH_v2) return true;
-    if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
-        PT_ERR("ERR_CUDA", "%s: stream sync failed before history bounds check", verb);
-        return false;
-    }
+    if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS)
+        PT_REJECT("ERR_CUDA", "%s: stream sync failed before history bounds check", verb);
     uint32_t cur_u32 = 0;
     int ebase = 0;
     if (st->cu.cuMemcpyDtoH_v2(&cur_u32, p_state, sizeof(cur_u32)) != CUDA_SUCCESS ||
-        st->cu.cuMemcpyDtoH_v2(&ebase, p_hist, sizeof(ebase)) != CUDA_SUCCESS) {
-        PT_ERR("ERR_CUDA", "%s: failed reading history bounds", verb);
-        return false;
-    }
-    if (!w2gp_as_emb_hist_bounds((int64_t)cur_u32, (int64_t)ebase, (int64_t)max_hist, need_pos ? 1 : 0)) {
-        PT_ERR("ERR_INVALID_ARG", "%s: embedding history overflow (base=%d max_hist=%d); call PT_EMB_LAZY_FLUSH",
-               verb, ebase, max_hist);
-        return false;
-    }
+        st->cu.cuMemcpyDtoH_v2(&ebase, p_hist, sizeof(ebase)) != CUDA_SUCCESS)
+        PT_REJECT("ERR_CUDA", "%s: failed reading history bounds", verb);
+    if (!w2gp_as_emb_hist_bounds(cur_u32, ebase, max_hist, need_pos))
+        PT_REJECT("ERR_INVALID_ARG", "%s: embedding history overflow (base=%d max_hist=%d); call PT_EMB_LAZY_FLUSH",
+                  verb, ebase, max_hist);
     return true;
 }
 
@@ -1024,44 +804,35 @@ static bool rt_pt_emb_hist_push(RtState *st, char **toks, char *errcode, char *e
     XfArg A[2];
     W2gPtArg wargs[2];
     CUdeviceptr p[2];
-    if (!rt_pt_parse_xf(st, toks + 3, 2, A, wargs, p, errcode, errbuf, errsz)) return false;
+    if (!rt_pt_parse_xf(st, toks + 3, 2, A, wargs, p, PT_ERR_ARGS)) return false;
     double lr = 0.0, wd = 0.0;
     int max_hist = 0;
-    if (!rt_xf_f64(toks[5], &lr) || !rt_xf_f64(toks[6], &wd) || !rt_xf_int(toks[7], 2, 1 << 20, &max_hist)) {
-        PT_ERR("ERR_PARSE", "PT_EMB_HIST_PUSH: bad lr/wd/max_hist");
-        return false;
-    }
-    W2gPtIn win = {0, w2gp_f64_bits(lr), w2gp_f64_bits(wd), w2gp_f64_bits(1.0 - lr * wd), max_hist, 0, 0, 0, 0, 0, 0, 0};
+    if (!rt_xf_f64(toks[5], &lr) || !rt_xf_f64(toks[6], &wd) || !rt_xf_int(toks[7], 2, 1 << 20, &max_hist))
+        PT_REJECT("ERR_PARSE", "PT_EMB_HIST_PUSH: bad lr/wd/max_hist");
+    W2gPtIn win = {.p0 = 0, w2gp_f64_bits(lr), w2gp_f64_bits(wd), w2gp_f64_bits(1.0 - lr * wd), max_hist};
     W2gPtOut wout = {0};
-    RtPretrainCtx *cx = rt_pt_emb_validate_ctx(st, wargs, sizeof(wargs), &win, &wout, "PT_EMB_HIST_PUSH", errcode, errbuf, errsz);
+    int64_t rc = w2gp_as_emb_launch(PT_IN(wargs), PT_IN(win), PT_OUT(wout));
+    RtPretrainCtx *cx = rt_pt_validated(st, rc, "PT_EMB_HIST_PUSH", PT_ERR_ARGS);
     if (!cx) return false;
     uint64_t hist_h = rt_slot_handle(st, A[1].slot), tstate_h = rt_slot_handle(st, A[0].slot);
     RtEmbHistSlot *es = NULL;
     RtCudaGraph *cap_cg = st->cu.is_capturing ? &st->cgraphs[st->cu.capturing_gid] : NULL;
     if (!cap_cg) {
         es = rt_emb_hist_find(st, hist_h, true);
-        if (!es) {
-            PT_ERR("ERR_OOM", "PT_EMB_HIST_PUSH: lazy embedding history tracker table full");
-            return false;
-        }
-        if (!rt_pt_emb_check_hist_eager(st, p[0], p[1], max_hist, true, "PT_EMB_HIST_PUSH", errcode, errbuf, errsz))
+        if (!es) PT_REJECT("ERR_OOM", "PT_EMB_HIST_PUSH: lazy embedding history tracker table full");
+        if (!rt_pt_emb_check_hist_eager(st, p[0], p[1], max_hist, true, "PT_EMB_HIST_PUSH", PT_ERR_ARGS))
             return false;
     }
-    W2gPtOut pin = {cap_cg ? 1 : 0, cap_cg ? cap_cg->emb_hist_pushes : 0, cap_cg ? (int64_t)cap_cg->emb_hist_handle : 0,
+    W2gPtOut pin = {.v0 = cap_cg ? 1 : 0, cap_cg ? cap_cg->emb_hist_pushes : 0, cap_cg ? (int64_t)cap_cg->emb_hist_handle : 0,
                     cap_cg ? (int64_t)cap_cg->emb_tstate_handle : 0, cap_cg ? cap_cg->emb_hist_cap : 0,
                     (int64_t)hist_h, (int64_t)tstate_h, 0};
-    int64_t prc = w8f_pt_emb_hist_push_plan((const uint8_t *)&pin, (int64_t)sizeof(pin), max_hist, es ? es->rel_steps : 0);
-    if (prc != 0) {
-        PT_ERR("ERR_INVALID_ARG", "%s",
-               prc == -1 ? "PT_EMB_HIST_PUSH: mismatched embedding history handle/cap within CUDA Graph"
-                         : (prc == -2 ? "PT_EMB_HIST_PUSH: CUDA Graph captures >= max_hist pushes without flush (EMB_HIST_FULL)"
-                                      : "PT_EMB_HIST_PUSH: lazy embedding history full (EMB_HIST_FULL); call PT_EMB_LAZY_FLUSH"));
-        return false;
-    }
+    int64_t prc = w8f_pt_emb_hist_push_plan(PT_IN(pin), max_hist, es ? es->rel_steps : 0);
+    if (prc) PT_REJECT("ERR_INVALID_ARG", "PT_EMB_HIST_PUSH: %s", prc == -1 ?
+        "mismatched embedding history handle/cap within CUDA Graph" : prc == -2 ?
+        "CUDA Graph captures >= max_hist pushes without flush (EMB_HIST_FULL)" :
+        "lazy embedding history full (EMB_HIST_FULL); call PT_EMB_LAZY_FLUSH");
     float decay = (float)(1.0 - lr * wd);
-    void *params[4] = {&p[0], &p[1], &decay, &max_hist};
-    if (!rt_pt_launch(st, cx->fn_emb_hist_push, 1u, 32u, 0u, params, "PT_EMB_HIST_PUSH", errcode, errbuf, errsz))
-        return false;
+    if (!PT_LAUNCH(cx->fn_emb_hist_push, wout.v0, wout.v2, 0, "PT_EMB_HIST_PUSH", &p[0], &p[1], &decay, &max_hist)) return false;
     if (cap_cg) {
         cap_cg->emb_hist_handle = hist_h;
         cap_cg->emb_tstate_handle = tstate_h;
@@ -1075,98 +846,50 @@ static bool rt_pt_emb_hist_push(RtState *st, char **toks, char *errcode, char *e
     return true;
 }
 
-/* PT_EMB_LAZY_CATCHUP p m v sh ids fmask uniq last_step state hist M D V b1 b2 eps max_hist */
-static bool rt_pt_emb_lazy_catchup(RtState *st, char **toks, char *errcode, char *errbuf, size_t errsz) {
-    XfArg A[10];
-    W2gPtArg wargs[10];
+/* Catchup and flush share the Adam hyperparameters and history check; only step uses lr/wd and clipping. */
+static bool rt_pt_emb_lazy(RtState *st, char **toks, int op, const char *verb, char *errcode, char *errbuf, size_t errsz) {
+    bool step = op == 2, flush = op == 3;
+    int count = step ? 8 : (flush ? 7 : 10);
+    XfArg a[10];
+    W2gPtArg views[10];
     CUdeviceptr p[10];
-    if (!rt_pt_parse_xf(st, toks + 3, 10, A, wargs, p, errcode, errbuf, errsz)) return false;
-    int M = 0, D = 0, V = 0, max_hist = 0;
-    double b1 = 0.0, b2 = 0.0, eps = 0.0;
-    if (!rt_xf_int(toks[13], 1, XF_MAX_DIM, &M) || !rt_xf_int(toks[14], 1, XF_MAX_DIM, &D) ||
-        !rt_xf_int(toks[15], 1, XF_MAX_DIM, &V) || !rt_xf_f64(toks[16], &b1) || !rt_xf_f64(toks[17], &b2) ||
-        !rt_xf_f64(toks[18], &eps) || !rt_xf_int(toks[19], 2, 1 << 20, &max_hist)) {
-        PT_ERR("ERR_PARSE", "PT_EMB_LAZY_CATCHUP: bad M/D/V/b1/b2/eps/max_hist");
-        return false;
-    }
-    W2gPtIn win = {1, M, D, V, w2gp_f64_bits(b1), w2gp_f64_bits(b2), w2gp_f64_bits(eps), max_hist, 0, 0, 0, 0};
-    W2gPtOut wout = {0};
-    RtPretrainCtx *cx = rt_pt_emb_validate_ctx(st, wargs, sizeof(wargs), &win, &wout, "PT_EMB_LAZY_CATCHUP", errcode, errbuf, errsz);
-    if (!cx || !rt_pt_emb_check_hist_eager(st, p[8], p[9], max_hist, false, "PT_EMB_LAZY_CATCHUP", errcode, errbuf, errsz))
-        return false;
-    unsigned g_clr = (unsigned)wout.v1;
-    void *pc[4] = {&p[5], &p[6], &M, &V};
-    if (!rt_pt_launch(st, cx->fn_emb_dedup_clear, g_clr, 256u, 0u, pc, "PT_EMB_DEDUP_CLEAR", errcode, errbuf, errsz))
-        return false;
-    if (!st->cu.cuMemsetD32Async || st->cu.cuMemsetD32Async(p[6], 0u, 1u, st->cu.stream) != CUDA_SUCCESS) {
-        PT_ERR("ERR_CUDA", "PT_EMB_LAZY_CATCHUP: cuMemsetD32Async(uniq[0]) failed");
-        return false;
-    }
-    void *pm[5] = {&p[4], &p[5], &p[6], &M, &V};
-    if (!rt_pt_launch(st, cx->fn_emb_dedup_mark, g_clr, 256u, 0u, pm, "PT_EMB_DEDUP_MARK", errcode, errbuf, errsz))
-        return false;
-    float omb1 = (float)(1.0 - b1), fb2 = (float)b2, feps = (float)eps;
-    void *params[15] = {&p[0], &p[1], &p[2], &p[3], &p[6], &p[7], &p[8], &p[9],
-                        &M, &D, &V, &omb1, &fb2, &feps, &max_hist};
-    return rt_pt_launch(st, cx->fn_emb_lazy_catchup, (unsigned)wout.v0, 256u, 0u, params, "PT_EMB_LAZY_CATCHUP",
-                        errcode, errbuf, errsz);
-}
-
-/* PT_EMB_LAZY_STEP p g m v sh uniq last_step state M D V lr wd b1 b2 eps max_norm */
-static bool rt_pt_emb_lazy_step(RtState *st, char **toks, char *errcode, char *errbuf, size_t errsz) {
-    XfArg A[8];
-    W2gPtArg wargs[8];
-    CUdeviceptr p[8];
-    if (!rt_pt_parse_xf(st, toks + 3, 8, A, wargs, p, errcode, errbuf, errsz)) return false;
-    int M = 0, D = 0, V = 0;
-    double lr = 0.0, wd = 0.0, b1 = 0.0, b2 = 0.0, eps = 0.0, max_norm = 0.0;
-    if (!rt_xf_int(toks[11], 1, XF_MAX_DIM, &M) || !rt_xf_int(toks[12], 1, XF_MAX_DIM, &D) ||
-        !rt_xf_int(toks[13], 1, XF_MAX_DIM, &V) || !rt_xf_f64(toks[14], &lr) || !rt_xf_f64(toks[15], &wd) ||
-        !rt_xf_f64(toks[16], &b1) || !rt_xf_f64(toks[17], &b2) || !rt_xf_f64(toks[18], &eps) ||
-        !rt_xf_f64(toks[19], &max_norm)) {
-        PT_ERR("ERR_PARSE", "PT_EMB_LAZY_STEP: bad hyperparams");
-        return false;
-    }
-    W2gPtIn win = {2, M, D, V, w2gp_f64_bits(lr), w2gp_f64_bits(wd), w2gp_f64_bits(1.0 - lr * wd),
-                   w2gp_f64_bits(b1), w2gp_f64_bits(b2), w2gp_f64_bits(eps), w2gp_f64_bits(max_norm), 0};
-    W2gPtOut wout = {0};
-    RtPretrainCtx *cx = rt_pt_emb_validate_ctx(st, wargs, sizeof(wargs), &win, &wout, "PT_EMB_LAZY_STEP", errcode, errbuf, errsz);
+    if (!rt_pt_parse_xf(st, toks + 3, count, a, views, p, PT_ERR_ARGS)) return false;
+    char **s = toks + 3 + count;
+    int M = 0, D, V, mh = 0;
+    double b1, b2, eps, lr = 0, wd = 0, norm = 0;
+    if ((!flush && !rt_xf_int(*s++, 1, XF_MAX_DIM, &M)) || !rt_xf_int(*s++, 1, XF_MAX_DIM, &D) ||
+        !rt_xf_int(*s++, 1, XF_MAX_DIM, &V) || (step && (!rt_xf_f64(*s++, &lr) || !rt_xf_f64(*s++, &wd))) ||
+        !rt_xf_f64(*s++, &b1) || !rt_xf_f64(*s++, &b2) || !rt_xf_f64(*s++, &eps) ||
+        (step ? !rt_xf_f64(*s, &norm) : !rt_xf_int(*s, 2, 1 << 20, &mh)))
+        PT_REJECT("ERR_PARSE", "%s: bad %s", verb, step ? "hyperparams" : (flush ? "D/V/b1/b2/eps/max_hist" : "M/D/V/b1/b2/eps/max_hist"));
+    int64_t lb = w2gp_f64_bits(b1), rb = w2gp_f64_bits(b2), eb = w2gp_f64_bits(eps);
+    double decay = 1.0 - lr * wd;
+    W2gPtIn in = step ? (W2gPtIn){.p0 = op, M, D, V, w2gp_f64_bits(lr), w2gp_f64_bits(wd), w2gp_f64_bits(decay),
+                                  lb, rb, eb, w2gp_f64_bits(norm)}
+                      : flush ? (W2gPtIn){.p0 = op, D, V, lb, rb, eb, mh} : (W2gPtIn){.p0 = op, M, D, V, lb, rb, eb, mh};
+    W2gPtOut plan;
+    int64_t rc = w2gp_as_emb_launch((const uint8_t *)views, count * sizeof(*views), PT_IN(in), PT_OUT(plan));
+    RtPretrainCtx *cx = rt_pt_validated(st, rc, verb, PT_ERR_ARGS);
     if (!cx) return false;
-    float decay = (float)(1.0 - lr * wd), omb1 = (float)(1.0 - b1), fb2 = (float)b2;
-    float omb2 = (float)(1.0 - b2), feps = (float)eps, fmn = (float)max_norm;
-    void *params[17] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7],
-                        &M, &D, &V, &decay, &omb1, &fb2, &omb2, &feps, &fmn};
-    return rt_pt_launch(st, cx->fn_emb_lazy_step, (unsigned)wout.v0, 256u, 0u, params, "PT_EMB_LAZY_STEP",
-                        errcode, errbuf, errsz);
-}
-
-/* PT_EMB_LAZY_FLUSH p m v sh last_step state hist D V b1 b2 eps max_hist */
-static bool rt_pt_emb_lazy_flush(RtState *st, char **toks, char *errcode, char *errbuf, size_t errsz) {
-    XfArg A[7];
-    W2gPtArg wargs[7];
-    CUdeviceptr p[7];
-    if (!rt_pt_parse_xf(st, toks + 3, 7, A, wargs, p, errcode, errbuf, errsz)) return false;
-    int D = 0, V = 0, max_hist = 0;
-    double b1 = 0.0, b2 = 0.0, eps = 0.0;
-    if (!rt_xf_int(toks[10], 1, XF_MAX_DIM, &D) || !rt_xf_int(toks[11], 1, XF_MAX_DIM, &V) ||
-        !rt_xf_f64(toks[12], &b1) || !rt_xf_f64(toks[13], &b2) || !rt_xf_f64(toks[14], &eps) ||
-        !rt_xf_int(toks[15], 2, 1 << 20, &max_hist)) {
-        PT_ERR("ERR_PARSE", "PT_EMB_LAZY_FLUSH: bad D/V/b1/b2/eps/max_hist");
-        return false;
-    }
-    W2gPtIn win = {3, D, V, w2gp_f64_bits(b1), w2gp_f64_bits(b2), w2gp_f64_bits(eps), max_hist, 0, 0, 0, 0, 0};
-    W2gPtOut wout = {0};
-    RtPretrainCtx *cx = rt_pt_emb_validate_ctx(st, wargs, sizeof(wargs), &win, &wout, "PT_EMB_LAZY_FLUSH", errcode, errbuf, errsz);
-    if (!cx || !rt_pt_emb_check_hist_eager(st, p[5], p[6], max_hist, false, "PT_EMB_LAZY_FLUSH", errcode, errbuf, errsz))
-        return false;
+    if (plan.v3 >= 0 && !rt_pt_emb_check_hist_eager(st, p[plan.v3], p[plan.v3 + 1], mh, false, verb, PT_ERR_ARGS)) return false;
     float omb1 = (float)(1.0 - b1), fb2 = (float)b2, feps = (float)eps;
-    void *params[13] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &D, &V, &omb1, &fb2, &feps, &max_hist};
-    void *rp[3] = {&p[5], &p[6], &max_hist};
-    if (!rt_pt_launch(st, cx->fn_emb_lazy_flush, (unsigned)wout.v0, 256u, 0u, params, "PT_EMB_LAZY_FLUSH", errcode,
-                      errbuf, errsz) ||
-        !rt_pt_launch(st, cx->fn_emb_hist_rebase, 1u, 32u, 0u, rp, "PT_EMB_HIST_REBASE", errcode, errbuf, errsz))
-        return false;
-    uint64_t hist_h = rt_slot_handle(st, A[6].slot);
+    if (plan.v1) {
+        if (!PT_LAUNCH(cx->fn_emb_dedup_clear, plan.v1, plan.v2, 0, "PT_EMB_DEDUP_CLEAR", &p[5], &p[6], &M, &V)) return false;
+        if (!st->cu.cuMemsetD32Async || st->cu.cuMemsetD32Async(p[6], 0u, 1u, st->cu.stream) != CUDA_SUCCESS)
+            PT_REJECT("ERR_CUDA", "PT_EMB_LAZY_CATCHUP: cuMemsetD32Async(uniq[0]) failed");
+        return PT_LAUNCH(cx->fn_emb_dedup_mark, plan.v1, plan.v2, 0, "PT_EMB_DEDUP_MARK", &p[4], &p[5], &p[6], &M, &V) &&
+               PT_LAUNCH(cx->fn_emb_lazy_catchup, plan.v0, plan.v2, 0, verb, &p[0], &p[1], &p[2], &p[3], &p[6],
+                         &p[7], &p[8], &p[9], &M, &D, &V, &omb1, &fb2, &feps, &mh);
+    }
+    if (!plan.v4) {
+        float fd = (float)decay, omb2 = (float)(1.0 - b2), fmn = (float)norm;
+        return PT_LAUNCH(cx->fn_emb_lazy_step, plan.v0, plan.v2, 0, verb, &p[0], &p[1], &p[2], &p[3], &p[4], &p[5],
+                         &p[6], &p[7], &M, &D, &V, &fd, &omb1, &fb2, &omb2, &feps, &fmn);
+    }
+    if (!PT_LAUNCH(cx->fn_emb_lazy_flush, plan.v0, plan.v2, 0, verb, &p[0], &p[1], &p[2], &p[3], &p[4],
+                   &p[5], &p[6], &D, &V, &omb1, &fb2, &feps, &mh) ||
+        !PT_LAUNCH(cx->fn_emb_hist_rebase, plan.v4, 32, 0, "PT_EMB_HIST_REBASE", &p[5], &p[6], &mh)) return false;
+    uint64_t hist_h = rt_slot_handle(st, a[6].slot);
     if (st->cu.is_capturing) {
         RtCudaGraph *cap_cg = &st->cgraphs[st->cu.capturing_gid];
         if (cap_cg->emb_hist_handle == hist_h) cap_cg->emb_hist_pushes = 0;
@@ -1180,10 +903,8 @@ static bool rt_pt_emb_lazy_flush(RtState *st, char **toks, char *errcode, char *
 static bool rt_pt_emb_hist_steps(RtState *st, char **toks, char *payload, size_t psz,
                                  char *errcode, char *errbuf, size_t errsz) {
     XfArg a_hist;
-    if (!rt_xf_arg(st, toks[3], &a_hist, errcode, errbuf, errsz) || !a_hist.present || !a_hist.slot) {
-        PT_ERR("ERR_INVALID_ARG", "PT_EMB_HIST_STEPS: invalid hist handle");
-        return false;
-    }
+    if (!rt_xf_arg(st, toks[3], &a_hist, PT_ERR_ARGS) || !a_hist.present || !a_hist.slot)
+        PT_REJECT("ERR_INVALID_ARG", "PT_EMB_HIST_STEPS: invalid hist handle");
     RtEmbHistSlot *es = rt_emb_hist_find(st, rt_slot_handle(st, a_hist.slot), false);
     snprintf(payload, psz, "%d", es ? es->rel_steps : 0);
     return true;
@@ -1194,64 +915,45 @@ static int rt_cuda_pretrain_try_dispatch(RtState *st, const char *verb, char **t
                                          size_t psz, char *errcode, char *errbuf, size_t errsz) {
     if (verb[0] != 'P' || verb[1] != 'T' || verb[2] != '_') return 0;
     W2gPtOut vo = {0};
-    int64_t vid = w8f_pt_classify_verb((const uint8_t *)verb, (int64_t)strlen(verb), ntoks, (uint8_t *)&vo,
-                                       (int64_t)sizeof(vo));
-    if (vid == 0 || vid == -1) return 0;
-    if (vid == -2) {
-        PT_ERR("ERR_PARSE", "%s expects %d..%d tokens (got %d)", verb, (int)vo.v1, (int)vo.v2, ntoks);
-        return -1;
-    }
-    typedef bool (*RtPtStdFn)(RtState *, char **, char *, char *, size_t);
-    static const RtPtStdFn std_tbl[24] = {
-        [1] = rt_pt_lt_gemm,         [6] = rt_pt_init,            [7] = rt_pt_rope_table,
-        [8] = rt_pt_copy,            [10] = rt_pt_xent,           [19] = rt_pt_emb_hist_push,
-        [20] = rt_pt_emb_lazy_catchup, [21] = rt_pt_emb_lazy_step, [22] = rt_pt_emb_lazy_flush,
-    };
-    if (vid > 0 && vid < 24 && std_tbl[vid]) return std_tbl[vid](st, toks, errcode, errbuf, errsz) ? 1 : -1;
-    typedef bool (*RtPtNtoksFn)(RtState *, char **, int, char *, char *, size_t);
-    static const RtPtNtoksFn nt_tbl[12] = {
-        [2] = rt_pt_ln_bwd, [5] = rt_pt_sumsq, [9] = rt_pt_norm_bwd, [11] = rt_pt_ar_range,
-    };
-    if (vid > 0 && vid < 12 && nt_tbl[vid]) return nt_tbl[vid](st, toks, ntoks, errcode, errbuf, errsz) ? 1 : -1;
-    bool ok = false;
-    int w = -1;
+    int64_t vid = w8f_pt_classify_verb((const uint8_t *)verb, (int64_t)strlen(verb), ntoks, PT_OUT(vo));
+    if (vid == -2) PT_FAIL("ERR_PARSE", "%s expects %d..%d tokens (got %d)", verb, (int)vo.v1, (int)vo.v2, ntoks);
+    int w;
+    bool ok;
     switch (vid) {
-        case 3:
-        case 4:
-            ok = rt_pt_norm(st, vid == 4, toks, errcode, errbuf, errsz);
-            break;
-        case 12:
-            ok = rt_pt_resources(st, payload, psz);
-            break;
-        case 13:
-            ok = rt_pt_ctx(st, errcode, errbuf, errsz) != NULL;
-            break;
-        case 14:
-            ok = rt_cu_aux_fork(st, errcode, errbuf, errsz);
-            break;
+        case 1: ok = rt_pt_lt_gemm(st, toks, PT_ERR_ARGS); break;
+        case 2: ok = rt_pt_ln_bwd(st, toks, ntoks, PT_ERR_ARGS); break;
+        case 3: case 4: ok = rt_pt_norm(st, vid == 4, toks, PT_ERR_ARGS); break;
+        case 5: ok = rt_pt_sumsq(st, toks, ntoks, PT_ERR_ARGS); break;
+        case 6: ok = rt_pt_init(st, toks, PT_ERR_ARGS); break;
+        case 7: ok = rt_pt_rope_table(st, toks, PT_ERR_ARGS); break;
+        case 8: ok = rt_pt_copy(st, toks, PT_ERR_ARGS); break;
+        case 9: ok = rt_pt_norm_bwd(st, toks, ntoks, PT_ERR_ARGS); break;
+        case 10: ok = rt_pt_xent(st, toks, PT_ERR_ARGS); break;
+        case 11: ok = rt_pt_ar_range(st, toks, ntoks, PT_ERR_ARGS); break;
+        case 12: ok = rt_pt_resources(st, payload, psz); break;
+        case 13: ok = rt_pt_ctx(st, PT_ERR_ARGS) != NULL; break;
+        case 14: ok = rt_cu_aux_fork(st, PT_ERR_ARGS); break;
         case 15:
-            if (!rt_xf_int(toks[3], 0, 1, &w)) {
-                PT_ERR("ERR_PARSE", "PT_STREAM_USE expects 0 or 1");
-                return -1;
-            }
-            ok = rt_cu_aux_use(st, w, errcode, errbuf, errsz);
+            if (!rt_xf_int(toks[3], 0, 1, &w)) PT_FAIL("ERR_PARSE", "PT_STREAM_USE expects 0 or 1");
+            ok = rt_cu_aux_use(st, w, PT_ERR_ARGS);
             break;
-        case 16:
-            ok = rt_cu_aux_join(st, errcode, errbuf, errsz);
-            break;
-        case 17:
-        case 18:
-            ok = rt_pt_rope_gqa(st, vid == 18, toks, errcode, errbuf, errsz);
-            break;
-        case 23:
-            ok = rt_pt_emb_hist_steps(st, toks, payload, psz, errcode, errbuf, errsz);
-            break;
-        default:
-            return 0;
+        case 16: ok = rt_cu_aux_join(st, PT_ERR_ARGS); break;
+        case 17: case 18: ok = rt_pt_rope_gqa(st, vid == 18, toks, PT_ERR_ARGS); break;
+        case 19: ok = rt_pt_emb_hist_push(st, toks, PT_ERR_ARGS); break;
+        case 20: case 21: case 22: ok = rt_pt_emb_lazy(st, toks, vid - 19, verb, PT_ERR_ARGS); break;
+        case 23: ok = rt_pt_emb_hist_steps(st, toks, payload, psz, PT_ERR_ARGS); break;
+        default: return 0;
     }
     return ok ? 1 : -1;
 }
 
+#undef PT_IN
+#undef PT_OUT
+#undef PT_ERR_ARGS
+#undef PT_FAIL
+#undef PT_REJECT
+#undef PT_ZERO
+#undef PT_LAUNCH
 #undef PT_ERR
 
 #else /* Non-PTX CPU-only build: fail closed with ERR_NO_CUDA on all PT_* verbs (zero helper stubs). */
@@ -1260,11 +962,7 @@ static inline int rt_cuda_pretrain_try_dispatch(RtState *st, const char *verb, c
     (void)rt_streams_lane_allreduce_range;
     (void)rt_fp4_rmsnorm_wide_bf16;
     (void)rt_optim_cgraph_norm_pending;
-    (void)st;
-    (void)toks;
-    (void)ntoks;
-    (void)payload;
-    (void)psz;
+    (void)st; (void)toks; (void)ntoks; (void)payload; (void)psz;
     if (!verb || strncmp(verb, "PT_", 3) != 0) return 0;
     strcpy(errcode, "ERR_NO_CUDA");
     snprintf(errbuf, errsz, "%s requires generated PTX and W2G leaves", verb);
