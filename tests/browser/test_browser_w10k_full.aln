@@ -1,0 +1,269 @@
+;;; Pin the direct kernel entry points of `browser.os_browser` DRAIN_SLOT to `os.ref_life/ref-trap`.
+;;; Random kernel states are drained and recycled twice, once by `os-browser-recycle-slot-ext` / `os-browser-drain-slot`
+;;; and once by a plain reference that sends every op through `ref-trap`; whole kernel states and errors must be equal.
+(import browser.os_browser :as ob)
+(import os.ref :as r)
+(import os.ref_life :as life)
+(import os.sys :as y)
+(import result :as res)
+
+;; Next 31-bit pseudorandom state.
+(def- rnd ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+;; Value in `[0, n)` from the high bits of `x`.
+(def- pick ((x i64) (n i64)) -> i64 (fxmod (fxshr x 8) n))
+;; Pool slot name `i` (0..11).
+(def- slot-name ((i i64)) -> str (if (fx< i 8) (cat "tab-" (str i)) (cat "embed-" (str (fx- i 8)))))
+;; Service domain `i`, in drain order.
+(def- svc-name ((i i64)) -> str (case i ((0) "chrome") ((1) "net") ((2) "storage") (else "decode")))
+
+;; Frames queued on channel `chan`.
+(def- queued ((k (map str any)) (chan str)) -> (vec any) (get-or (get k "queues") chan (vec)))
+
+;; First successful `ipc_recv` of `dom` on `chan` over its live receive slots `cids`, or nil.
+(def- recv-any ((k (map str any)) (p y/Principal) (chan str) (cids (list str))) -> (? (vec any))
+  (if (null cids) nil
+    (let* ((c (get (get k "caps") (car cids)))
+           (tr (if (and (equal (get c "obj") chan) (equal (get c "owner") (y/principal-dom p)))
+                 (life/ref-trap k p "ipc_recv" (vec (car cids))) (vec k nil nil))))
+      (if (at tr 1) tr (recv-any k p chan (cdr cids))))))
+
+;; Receive and release frames for `dom` on `chan` until none is left for it.
+(def- drain-dom ((k (map str any)) (dom str) (chan str) (left i64)) -> (map str any)
+  (let ((d (r/ref-dom k dom)))
+    (if (or (fx= left 0) (fx= (len (queued k chan)) 0) (null d) (not (equal (get d "state") "RUNNING"))) k
+      (let* ((p (r/ref-principal-of k dom)) (tr (recv-any k p chan (map-keys (get k "caps")))))
+        (cond ((null tr) k)
+              ((null (at tr 2)) (at tr 0))
+              (t (let ((un (life/ref-trap (at tr 0) p "mem_unmap" (vec (at tr 2)))))
+                   (drain-dom (if (at un 1) (at un 0) (at tr 0)) dom chan (fx- left 1)))))))))
+
+;; Drain the service channel for domains `i..3`, skipping `skip`.
+(def- drain-svcs ((k (map str any)) (chan str) (i i64) (skip i64)) -> (map str any)
+  (if (fx= i 4) k (drain-svcs (if (fx= i skip) k (drain-dom k (svc-name i) chan 65)) chan (fx+ i 1) skip)))
+
+;; Index of service domain `dom` from `i`, or -1.
+(def- svc-idx ((dom str) (i i64)) -> i64 (cond ((fx= i 4) -1) ((equal dom (svc-name i)) i) (t (svc-idx dom (fx+ i 1)))))
+
+;; Reference DRAIN_SLOT: the domain of the oldest service frame first, the other services, then the compositor.
+(def- ref-drain-slot ((k (map str any)) (slot str)) -> (map str any)
+  (let* ((svc (cat "ch-" slot "-svc")) (q (queued k svc))
+         (first (if (fx= (len q) 0) -1 (svc-idx (get (at q 0) "dst") 0)))
+         (k1 (if (fx< first 0) k (drain-dom k (svc-name first) svc 65))))
+    (drain-dom (drain-svcs k1 svc 0 first) "compositor" (cat "ch-" slot "-comp") 65)))
+
+;; Reference recycle over `ref-trap`: `#(status kst error)` with status 0 = running, 1 = retired, 2 = refused.
+(def- ref-recycle ((k (map str any)) (slot str)) -> (vec any)
+  (let ((t1 (life/ref-trap k (r/ref-principal-of k "chrome") "domain_begin_crash" (vec slot))))
+    (if (not (at t1 1)) (vec 2 k (at t1 2))
+      (let ((k1 (ref-drain-slot (at t1 0) slot)))
+        (if (fx> (fx+ (len (queued k1 (cat "ch-" slot "-svc"))) (len (queued k1 (cat "ch-" slot "-comp")))) 0)
+          (vec 2 k "ERR_DRAIN_INCOMPLETE: outbound IPC queue non-empty")
+          (let* ((pi (r/ref-principal-of k1 "init")) (t2 (life/ref-trap k1 pi "domain_begin_recovery" (vec slot))))
+            (if (not (at t2 1)) (vec 1 k1 "ERR_FAILED_RETIRED: slot entered FAILED and was permanently retired")
+              (let ((t3 (life/ref-trap (at t2 0) pi "domain_finish_respawn" (vec slot))))
+                (if (at t3 1) (vec 0 (at t3 0) "") (vec 1 (at t2 0) (at t3 2)))))))))))
+
+;; `bs` over kernel state `k`, with frames in flight that a recycle must stop counting.
+(def- with-k ((bs ob/BrowserOsState) (k (map str any))) -> ob/BrowserOsState
+  (ob/make-browserosstate k (ob/browserosstate-policies bs) (map "tab-0" 3 "tab-1" 2) (map) 1 1 "seed" (map) (map)))
+
+;; Same triple from the adapter; a refusal leaves the state of `bs`.
+(def- new-recycle ((bs ob/BrowserOsState) (slot str)) -> (vec any)
+  (match (ob/os-browser-recycle-slot-ext bs slot)
+    ((res/Err e) (vec 2 (ob/browserosstate-kst bs) e))
+    ((res/Ok o)
+     (match o
+       ((ob/RecycleOk b) (vec (if (fx= (get-or (ob/browserosstate-inflight b) slot 0) 0) 0 -1) (ob/browserosstate-kst b) ""))
+       ((ob/RecycleRetired b why) (vec (if (has (ob/browserosstate-retired b) slot) 1 -1) (ob/browserosstate-kst b) why))))))
+
+;; `bs` after `slot` allocates a frame and sends it to service `i`, or to the compositor for `i = 4`.
+(def- send ((bs ob/BrowserOsState) (slot str) (i i64)) -> ob/BrowserOsState
+  (match (ob/os-browser-alloc-frame bs slot "f" "data")
+    ((res/Err _) bs)
+    ((res/Ok ap)
+     (match (if (fx= i 4) (ob/os-browser-send-frame (car ap) slot (cat "ch-" slot "-comp") (cdr ap) "compositor")
+              (ob/os-browser-send-frame (car ap) slot (cat "ch-" slot "-svc") (cdr ap) (svc-name i)))
+       ((res/Err _) (car ap)) ((res/Ok b) b)))))
+
+;; `k` with field `f` of domain `dom` replaced by `v`.
+(def- set-dom ((k (map str any)) (dom str) (f str) (v any)) -> (map str any)
+  (put k "doms" (put (get k "doms") dom (put (r/ref-dom k dom) f v))))
+
+;; State after `ref-trap` runs `op` as `dom`, or `k` when it is refused.
+(def- trap ((k (map str any)) (dom str) (op str) (args (vec any))) -> (map str any)
+  (at (life/ref-trap k (r/ref-principal-of k dom) op args) 0))
+
+;; First live SEND capability slot ID owned by `dom` on channel `chan`, or "".
+(def- find-send-cap-go ((caps (map str any)) (ks (list str)) (dom str) (g i64) (chan str)) -> str
+  (if (null ks) ""
+    (let ((c (get caps (car ks))))
+      (if (and (equal (get c "obj") chan) (equal (get c "owner") dom) (eq (get c "active") t)
+               (fx= (get c "owner_gen") g) (not (fx= (fxand (get c "rights") 8) 0)))
+        (car ks) (find-send-cap-go caps (cdr ks) dom g chan)))))
+
+;; First live SEND capability slot ID owned by `dom` on channel `chan`, or "".
+(def- find-send-cap ((k (map str any)) (dom str) (chan str)) -> str
+  (let ((d (r/ref-dom k dom)))
+    (if (null d) "" (find-send-cap-go (get k "caps") (map-keys (get k "caps")) dom (get d "gen") chan))))
+
+;; Populate `slot` with an owned frame, a staged frame+reservation, and an inbound queued frame on `ch-<slot>-in`.
+(def- load-cleanup-state ((k (map str any)) (slot str)) -> (map str any)
+  (let* ((ps (r/ref-principal-of k slot))
+         (a1 (life/ref-trap k ps "mem_alloc_pages" (vec 1 "own" "owned-data")))
+         (k1 (at a1 0))
+         (a2 (life/ref-trap k1 ps "mem_alloc_pages" (vec 1 "res" "staged-data")))
+         (cid-svc (find-send-cap (at a2 0) slot (cat "ch-" slot "-svc")))
+         (k2 (if (and (at a2 1) (fx> (len cid-svc) 0))
+               (at (life/ref-trap (at a2 0) ps "ipc_reserve_move" (vec cid-svc (at (at a2 2) 0) "chrome")) 0)
+               (at a2 0)))
+         (pc (r/ref-principal-of k2 "chrome"))
+         (a3 (life/ref-trap k2 pc "mem_alloc_pages" (vec 1 "inb" "in-data")))
+         (cid-in (find-send-cap (at a3 0) "chrome" (cat "ch-" slot "-in"))))
+    (if (and (at a3 1) (fx> (len cid-in) 0))
+      (at (life/ref-trap (at a3 0) pc "ipc_send_move" (vec cid-in (at (at a3 2) 0) slot)) 0)
+      (at a3 0))))
+
+;; Count live (owned, queued or staged) frames currently owned by `dom`.
+(def- held-count ((k (map str any)) (dom str)) -> i64
+  (map-fold (lambda ((n i64) (_fid str) (fr (map str any))) -> i64
+              (let ((s (get fr "state")))
+                (if (and (equal (get fr "owner") dom) (or (equal s "owned") (equal s "queued") (equal s "staged")))
+                  (fx+ n 1) n)))
+            0 (get k "frames")))
+
+;; Count pending reservations in `xfers` with source `dom`.
+(def- xfer-src-count ((k (map str any)) (dom str)) -> i64
+  (map-fold (lambda ((n i64) (_xid str) (x (map str any))) -> i64
+              (if (equal (get x "src") dom) (fx+ n 1) n))
+            0 (get k "xfers")))
+
+;; Uncommon kernel condition `i` applied to `slot`.
+(def- perturb ((k (map str any)) (slot str) (i i64)) -> (map str any)
+  (case i
+    ((0) (trap k "chrome" "domain_begin_crash" (vec slot)))
+    ((1) (trap (trap k "chrome" "domain_begin_crash" (vec slot)) "init" "domain_begin_recovery" (vec slot)))
+    ((2) (trap k "init" "domain_fail" (vec slot)))
+    ((3) (trap k "init" "latch_ro" (vec)))
+    ((4) (put k "restart_budget" 0))
+    ((5) (set-dom k slot "gen" (y/os-ctr-max)))
+    ((6) (put (set-dom k slot "restarts" (y/os-ctr-max)) "restart_budget" (fx+ (y/os-ctr-max) 1)))
+    ((7) (set-dom k slot "sup" "net"))
+    ((8) (set-dom k (svc-name 0) "state" "QUIESCING"))
+    ((9) (set-dom k "init" "state" "QUIESCING"))
+    ((10) (put k "limits" (put (get k "limits") "caps" 1)))
+    ((11) (put k "next_eff" (y/os-ctr-max)))
+    ((12) (put k "next_eff" (fx- (y/os-ctr-max) 1)))
+    ((13) (life/ref-set-dom-state (life/ref-egress-provision k slot (map "active" 1) 3) slot "state"))
+    ((14) (put k "doms" (del (get k "doms") slot)))
+    ((15) (put (put k "next_eff" (fx- (y/os-ctr-max) 1)) "restart_budget" 0))
+    ((16) (load-cleanup-state k slot))
+    ((17) (set-dom (load-cleanup-state k slot) slot "state" "QUIESCING"))
+    (else (set-dom k "compositor" "state" "FAILED"))))
+
+;; Run `n` random steps from `bs`, resetting the kernel to `k0` after a perturbed one; returns the set of errors seen, or nil on a mismatch.
+(def- run ((bs ob/BrowserOsState) (k0 (map str any)) (x i64) (n i64) (seen (map str bool))) -> (? (map str bool))
+  (if (fx= n 0) seen
+    (let* ((x1 (rnd x)) (x2 (rnd x1)) (x3 (rnd x2)) (x4 (rnd x3)) (slot (slot-name (pick x1 12))) (op (pick x2 16)))
+      (if (fx< op 9) (run (send bs (slot-name (pick x1 2)) (pick x3 5)) k0 x4 (fx- n 1) seen)
+        (let* ((slot (if (fx< (pick x3 4) 3) (slot-name (pick x1 2)) slot))
+               (odd? (fx< op 14)) (ka (ob/browserosstate-kst bs))
+               (k (if odd? (perturb ka slot (pick x4 19)) ka)) (b (with-k bs k))
+               (want (ref-recycle k slot)))
+          (if (not (and (equal (new-recycle b slot) want)
+                        (equal (ob/browserosstate-kst (ob/os-browser-drain-slot b slot)) (ref-drain-slot k slot))))
+            nil
+            (run (with-k bs (if odd? k0 (at (life/ref-drain (at want 1)) 0))) k0 (rnd x4) (fx- n 1) (put seen (sub (cat (at want 2) "                    ") 0 20) t))))))))
+
+;; Every error class the run must reach, by its first 20 bytes.
+(def- classes () -> (list str)
+  (list "                    " "ERR_DRAIN_INCOMPLETE" "ERR_FAILED_RETIRED: " "ERR_LIMIT: effect qu" "ERR_STATE: chrome is" "ERR_STATE: tab-0 is "
+        "ERR_STATE: tab-0 alr" "ERR_PERM: only opera" "ERR_ARG: unknown dom"))
+
+;; True when `m` holds every key of `ks`.
+(def- has-all? ((m (map str bool)) (ks (list str))) -> bool (or (null ks) (and (has m (car ks)) (has-all? m (cdr ks)))))
+
+;; Random differential run over boot state `b0`.
+(def- same? ((b0 (res/Result ob/BrowserOsState str)) (seed i64) (n i64)) -> bool
+  (match b0
+    ((res/Err _) nil)
+    ((res/Ok bs) (let ((seen (run bs (ob/browserosstate-kst bs) seed n (map)))) (and (not (null seen)) (has-all? seen (classes)))))))
+
+;; A frame queued for each service and the compositor is released by one recycle, which starts generation 2.
+(def- clean? () -> bool
+  (match (ob/browser-os-boot-v2 1 "w10k")
+    ((res/Err _) nil)
+    ((res/Ok b0)
+     (let ((b (send (send (send b0 "tab-0" 2) "tab-0" 0) "tab-0" 4)))
+       (match (ob/os-browser-recycle-slot b "tab-0")
+         ((res/Err _) nil)
+         ((res/Ok b1)
+          (let ((k (ob/browserosstate-kst b1)))
+            (and (fx= (len (queued (ob/browserosstate-kst b) "ch-tab-0-svc")) 2)
+                 (fx= (len (queued k "ch-tab-0-svc")) 0) (fx= (len (queued k "ch-tab-0-comp")) 0)
+                 (equal (get (r/ref-dom k "tab-0") "state") "RUNNING") (equal (get (r/ref-dom k "tab-0") "gen") 2)
+                 (equal (get (r/ref-dom k "tab-0") "restarts") 1)))))))))
+
+;; Verify `ipc-crash-cleanup` parity & reclamation on RUNNING -> QUIESCING, QUIESCING -> FAILED, and gen-exhausted FAILED.
+(def- cleanup-cases? () -> bool
+  (match (ob/browser-os-boot-v2 1 "w10k")
+    ((res/Err _) nil)
+    ((res/Ok b0)
+     (let* ((kl (load-cleanup-state (ob/browserosstate-kst b0) "tab-0"))
+            (kq (set-dom kl "tab-0" "state" "QUIESCING"))
+            (kg (set-dom kl "tab-0" "gen" (y/os-ctr-max)))
+            (g1 (new-recycle (with-k b0 kl) "tab-0"))
+            (w1 (ref-recycle kl "tab-0"))
+            (g2 (new-recycle (with-k b0 kq) "tab-0"))
+            (w2 (ref-recycle kq "tab-0"))
+            (g3 (new-recycle (with-k b0 kg) "tab-0"))
+            (w3 (ref-recycle kg "tab-0")))
+       (and (fx= (held-count kl "tab-0") 3) (fx= (xfer-src-count kl "tab-0") 1) (fx= (len (queued kl "ch-tab-0-in")) 1)
+            (equal g1 w1) (fx= (at g1 0) 0)
+            (fx= (held-count (at g1 1) "tab-0") 0) (fx= (xfer-src-count (at g1 1) "tab-0") 0) (fx= (len (queued (at g1 1) "ch-tab-0-in")) 0)
+            (equal g2 w2) (fx= (at g2 0) 1) (equal (get (r/ref-dom (at g2 1) "tab-0") "state") "FAILED")
+            (fx= (held-count (at g2 1) "tab-0") 0) (fx= (xfer-src-count (at g2 1) "tab-0") 0) (fx= (len (queued (at g2 1) "ch-tab-0-in")) 0)
+            (equal g3 w3) (fx= (at g3 0) 1) (equal (get (r/ref-dom (at g3 1) "tab-0") "state") "FAILED")
+            (fx= (held-count (at g3 1) "tab-0") 0) (fx= (xfer-src-count (at g3 1) "tab-0") 0) (fx= (len (queued (at g3 1) "ch-tab-0-in")) 0))))))
+
+;; Verify deterministic combined-state cases: quiescing egress -> FAILED revocation, non-supervisor + malformed gen ERR_PERM, and aliased domain name parity.
+(def- combined-cases? () -> bool
+  (match (ob/browser-os-boot-v2 1 "w10k")
+    ((res/Err _) nil)
+    ((res/Ok b0)
+     (let* ((k0 (ob/browserosstate-kst b0))
+            (kc (trap k0 "chrome" "domain_begin_crash" (vec "tab-0")))
+            (ke (life/ref-set-dom-state (life/ref-egress-provision kc "tab-0" (map "active" 1) 3) "tab-0" "state"))
+            (ga (new-recycle (with-k b0 ke) "tab-0"))
+            (wa (ref-recycle ke "tab-0"))
+            (ka (at ga 1))
+            (km (set-dom (set-dom k0 "tab-0" "sup" "net") "tab-0" "gen" "invalid-gen"))
+            (gb (new-recycle (with-k b0 km) "tab-0"))
+            (wb (ref-recycle km "tab-0"))
+            (ka1 (set-dom k0 "tab-0" "name" "audit-alias"))
+            (ka2 (life/ref-set-dom-state
+                   (life/ref-egress-provision
+                     (life/ref-set-dom-state (life/ref-egress-provision ka1 "audit-alias" (map "active" 1) 5) "audit-alias" "st-a")
+                     "tab-0" (map "active" 1) 7)
+                   "tab-0" "st-t"))
+            (ga2 (new-recycle (with-k b0 ka2) "tab-0"))
+            (ka3 (set-dom ka1 "tab-0" "state" "FAILED"))
+            (ga3 (new-recycle (with-k b0 ka3) "tab-0"))
+            (ka4 (set-dom ka1 "tab-0" "state" "QUIESCING")))
+       (and (equal ga wa) (fx= (at ga 0) 1) (equal (get (r/ref-dom ka "tab-0") "state") "FAILED")
+            (not (has (get ka "egress_caps") "tab-0")) (equal (get (get ka "egress_slot_eps") "tab-0") 4)
+            (not (has (get ka "dom_states") "tab-0"))
+            (equal gb wb) (fx= (at gb 0) 2) (equal (at gb 2) "ERR_PERM: only operators or the supervisor may crash a domain")
+            (equal (new-recycle (with-k b0 ka1) "tab-0") (ref-recycle ka1 "tab-0"))
+            (equal ga2 (ref-recycle ka2 "tab-0"))
+            (not (has (get (at ga2 1) "egress_caps") "audit-alias")) (has (get (at ga2 1) "egress_caps") "tab-0")
+            (equal ga3 (ref-recycle ka3 "tab-0")) (equal (at ga3 2) "ERR_STATE: audit-alias already FAILED")
+            (equal (new-recycle (with-k b0 ka4) "tab-0") (ref-recycle ka4 "tab-0")))))))
+
+;; Each nonzero return names a failing family on native and Wasm.
+(def main () -> i64
+  (cond ((not (clean?)) 1)
+        ((not (cleanup-cases?)) 2)
+        ((not (combined-cases?)) 3)
+        ((not (same? (ob/browser-os-boot 1 "w10k") 20261225 400)) 4)
+        ((not (same? (ob/browser-os-boot-v2 7 "w10k") 4711 400)) 5)
+        (t 0)))
