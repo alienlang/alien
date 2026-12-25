@@ -2214,11 +2214,11 @@
         (xa-obj-split-lines-loop s (fx+ i 1) seg n acc)))))
 ;; Public O(N) entry splitting manifest string `s` on CR/LF into non-empty lines.
 (def xa-obj-split-lines (s) (xa-obj-split-lines-loop s 0 0 (len s) nil))
-;; Parse all .aln source files listed in paths and concatenate their S-expression forms in order.
-(def xa-obj-read-forms-loop (paths acc) !fs-ro
+;; Parse all .aln/.als source files listed in paths and concatenate their S-expression forms in order.
+(def xa-obj-read-forms-loop (paths acc) (!fs-ro !try)
   (if (null paths)
     (reverse acc)
-    (let* ((src (read-file (car paths)))
+    (let* ((src (read-file (xa-src-one (car paths))))
            (fs (xa-std-parse-lisp src)))
       (xa-obj-read-forms-loop (cdr paths) (xa-rev-prepend fs acc)))))
 ;; Parse --call xa-compile-air-obj-cli -- ... argv into an options map (accepts nil opts as an empty map).
@@ -2543,8 +2543,8 @@
       (xa-lrt-emit-lib-rt-cli td out-obj minos sdk (reverse (get opts "rt-from-rev")) (get opts "o2"))
       (let* ((forms (if (and (stringp mc-dir) (fx> (len mc-dir) 0)
                              (xa-mc-valid-fp-p mc-fp) (xa-mc-dir-safe-p mc-dir))
-                      (xa-modcache-read-forms-loop mc-dir mc-fp paths nil)
-                      (xa-obj-read-forms-loop paths nil)))
+                      (xa-modcache-read-forms-loop mc-dir mc-fp (xa-src-all paths) nil)
+                      (xa-obj-read-forms-loop (xa-src-all paths) nil)))
              (fpc (let ((f (get opts "fp-contract"))) (if (stringp f) f "off"))))
         (progn
           (xa-compile-air-obj-opts-ir-fpc-pgo-on forms td out-obj lib-p lib-pfx hdr modmap minos sdk

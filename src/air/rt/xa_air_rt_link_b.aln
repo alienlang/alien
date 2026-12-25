@@ -419,6 +419,7 @@
                a2
                (xa-append-fast
                  '(("rt_cli_run_comp_daemon" . "rt_cli_no_comp_daemon")
+                   ("rt_cli_src_twin_check" . "rt_lib_stop_threads_nopar")
                    ("rt_w1s_helper_spawn" . "rt_lib_stop_threads_nopar")
                    ("rt_w1s_compile_run_p" . "rt_lib_stop_threads_nopar")
                    ("rt_w1s_helper_reap" . "rt_pal_futex_table_destroy")

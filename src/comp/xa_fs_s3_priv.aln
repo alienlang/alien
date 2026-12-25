@@ -1431,3 +1431,45 @@
                          (t "x64-wrmsr"))))
          (list 'isa-void kind (xa-air-rt-s-expr (nth 1 x) 'i64 env fs) (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))))
       (t (error (cat "Alien-S: wrong operand count for ISA statement " (symbol-to-string op)))))))
+
+;;; ============================================================================
+;;; Source Extension Twins (`.als` Typed Alien-S, `.aln` Alien; both accepted everywhere)
+;;; ============================================================================
+
+;; Same path under the other Alien source extension (`X.als` <-> `X.aln`), or nil when `p` has neither extension.
+;; Bare `.als`/`.aln` map to `.aln`/`.als` identically to `./.als` and `/dir/.als`.
+(def- xa-src-twin-path (p)
+  (let ((k (fx- (len p) 4)))
+    (cond
+      ((fx< k 0) nil)
+      ((string-eq-at p k ".als") (cat (sub p 0 k) ".aln"))
+      ((string-eq-at p k ".aln") (cat (sub p 0 k) ".als"))
+      (t nil))))
+
+;; Return source path `p`, failing closed when its `.als`/`.aln` twin also exists beside it (either file could be the
+;; stale one) or when probing the twin fails with an OS error other than ENOENT/ENOTDIR. A real directory (`S_IFDIR`,
+;; not a symlink) named like the twin is not a source and does not conflict; symlink twins (including symlinks to
+;; directories or dangling symlinks) are rejected fail-closed.
+(def xa-src-one (p) (!fs-ro !try)
+  (let ((tw (xa-src-twin-path p)))
+    (if (null tw)
+      p
+      (let ((r (xa-try (lambda () (sys-lstat tw)))))
+        (cond
+          ((not (and (vecp r) (eq (at r 0) 'ok)))
+           (error (cat "Module error: cannot stat Alien source twin: " tw)))
+          ((null (at r 1)) p)
+          ((not (null (nth 3 (at r 1)))) p)
+          (t
+           (let ((rp (xa-try (lambda () (sys-lstat p)))))
+             (if (and (vecp rp) (eq (at rp 0) 'ok) (null (at rp 1)))
+               p
+               (error (cat "Module error: ambiguous Alien source: both " p " and " tw " exist (keep exactly one)"))))))))))
+
+;; Return source list `paths` after checking every entry with `xa-src-one`.
+(def xa-src-all (paths) (!fs-ro !try)
+  (progn (xa-src-all-loop paths) paths))
+
+;; Tail-recursive walk for `xa-src-all`.
+(def- xa-src-all-loop (ps) (!fs-ro !try)
+  (if (null ps) t (progn (xa-src-one (car ps)) (xa-src-all-loop (cdr ps)))))

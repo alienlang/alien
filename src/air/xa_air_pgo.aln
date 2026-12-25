@@ -911,7 +911,7 @@
                  (flines (if (not (vecp base-pgo)) nil (reverse (xa-pgo-edge-lines (map-keys (at base-pgo 2)) nil "" nil (at base-pgo 2) (xa-pgo-flat-lines (map-keys (at base-pgo 1)) (at base-pgo 1) nil)))))
                  (flat-txt (if (null flines) "" (bytes-concat flines))) (bud-b (fx- 4194304 (fx+ (len hdr) (len flat-txt)))) (bud-r0 (fx- 65536 (fx+ 1 (xa-list-len flines)))) (bud-r (if (fx< bud-r0 32768) bud-r0 32768)))
             (if (or (fx< bud-b 0) (fx< bud-r 0)) (xa-pgo-err "copied flat profile leaves no room for b marks")
-              (let* ((forms (xa-std-parse-lisp (read-file src-p))) (nonce (sub (xa-xif-sha256-hex (sys-random-bytes 16)) 0 32))
+              (let* ((forms (xa-std-parse-lisp (read-file (xa-src-one src-p)))) (nonce (sub (xa-xif-sha256-hex (sys-random-bytes 16)) 0 32))
                      (cap0 (let ((c (list nonce bud-b bud-r))) (if (vecp eff-base) (vec-set (vec-set eff-base 0 t) 11 c) (xa-pgo-mk (map) (map) (map) (map) 0 0 0 0 "" nil c))))
                      (cap-res
                        (cond ((equal anchor "x64-m4b") (let* ((hd (xa-air-prep-cmod-head-otel forms "all" t nil t t nil nil t nil nil nil nil nil)) (c0 (xa-cmod-set-pgo (xa-air-prep-cmod-canon-tail (xa-xao-cmod-fp-contract-mode (at hd 0) "off") (at hd 1) t) (xa-pgo-with-funs cap0 (xa-cmod-xcmfuns (at hd 0)))))) (xa-try (lambda () (xa-compile-air-m4b-cmod-elf c0 nil)))))

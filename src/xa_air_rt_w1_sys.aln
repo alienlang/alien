@@ -18,7 +18,7 @@
 ;; Public export returning Wave 1 System static (data ...) forms: reader delimiter table,
 ;; parser/formatter keyword strings, and arena/apply/OS/exec error messages.
 (def xa-air-rt-w1s-data ()
-  (xa-cl4 'data "rt_d_w1s_pl_delim" "raw" (xa-air-rt-w1s-delim-bytes-rev 255 nil) (xa-air-rt-unpack-sdata "w1s_arena_depth@with-arena nesting depth exceeded~w1s_ap_pre@Arity mismatch: apply of ~w1s_ap_post@ with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)\n~w1s_io@File I/O error\n~w1s_sb_mmap@mmap-file not allowed in sandbox~w1s_mmf_notreg@mmap-file: not a regular file\n~w1s_rf_toolarge@read-file: input exceeds 67108864-byte limit~w1s_sb_mem@Sandbox memory limit exceeded~w1s_sexec_pre@sys-exec: cannot execute '~w1s_pspawn_pre@proc-spawn: cannot execute '~w1s_rl_toolarge@read-line exceeded 16 MiB limit\n~w1s_proc_handle@proc: invalid or closed handle\n~w1s_proc_full@proc-spawn: process table full\n~w1s_argv_big@sys-exec/proc-spawn: argv exceeds 1048576 entries\n~w1s_argv_bytes@sys-exec/proc-spawn: argv exceeds 16777216 bytes\n~w1s_sexec_post@' (bare names resolve only in /usr/bin:/bin:/usr/local/bin; use ./x or an absolute path)~w1s_sexec_post2@'~w1s_usrbin@/usr/bin/~w1s_bin@/bin/~w1s_usrlocbin@/usr/local/bin/~w1s_quote@quote~w1s_qq@quasiquote~w1s_unq@unquote~w1s_unqs@unquote-splicing~w1s_dot@.~w1s_veclit@__xa_vec_lit~w1s_pl_ubar@Unterminated |symbol|~w1s_pl_ustr@Unterminated string literal~w1s_pl_unexp@Unexpected ')'~w1s_pl_dang@Dangling quote before ')'~w1s_pl_uncl@Unclosed '(' or '#(' or dangling quote~w1s_pl_vdot@Dotted pair syntax not allowed inside vector literal~w1s_cli_args@invalid --args: expected exactly one proper list~w1s_fp_sp8@        ~w1s_fp_nl@\n~w1s_fp_nl2@\n\n~w1s_fp_defun_p@defun ~w1s_fp_let_p@let (~w1s_fp_if_p@if ~w1s_fp_while_p@while ~w1s_fp_empty_p@()~w1s_defun_k@defun~w1s_let_k@let~w1s_if_k@if~w1s_list_k@list~w1s_catch_k@catch-return~w1s_while_k@while~w1s_progn_k@progn~w1s_and_k@and~w1s_or_k@or~w1s_turn_h1@===TURN ~w1s_turn_h2@===\n~w1s_turn_e1@\n===END_TURN ~w1s_ok_pfx@OK ~w1s_bad_call@Unknown exported function~w1s_dmn_pfx@xa-daemon-prefix~w1s_dmn_comp@xa-daemon-compile~w1s_vcf_err@error: ~w1s_vcf_unk@unknown option '~w1s_vcf_unk2@'\nusage: <program> [--call <fn>] [--args '(<arg> ...)'] [--gc-size <bytes>] [--bench <n>] [--gc-stats] [--profile] [-- <user args>]\n~w1s_vcf_miss@missing value for '~w1s_vcf_miss2@'\n~w1s_vcf_inv@invalid value '~w1s_vcf_inv2@' for '~w1s_vcf_invgc@': expected a decimal integer from 0 to 4294967296 (sizes below 65536 use the 65536-byte minimum)\n~w1s_vcf_invb@': expected a decimal integer from 0 to 4294967295\n~w1s_vcf_invs@': expected a decimal integer from 0 to 1099511627776 (sizes below 65536 use the 65536-byte minimum)\n~w1s_vcf_invint@': expected an optional sign followed by decimal digits (e.g. -42)\n~w1s_fl_dd@--~w1s_fl_gcsz@--gc-size~w1s_fl_gcth@--gc-thresh~w1s_fl_s@-s~w1s_fl_bench@--bench~w1s_fl_intarg@--int-arg~w1s_fl_outelf@--out-elf~w1s_fl_outhex@--out-elf-hex~w1s_fl_call@--call~w1s_val_flags@--call --arg --args --file-arg --file-arg2 --aln-file-arg --aln-manifest --out --out-elf --out-elf-hex --jit-aln --repl-init --repl-step --repl-reply --turn-sep --script-file~w1s_bool_flags@--raw --format-program --gc-stats --profile --profile-json --sandbox-worker --compile-daemon --no-typecheck --strict-types~w1s_env_syncexit@ALIEN_SYNC_EXIT=~w1s_env_noprefault@ALIEN_NO_PREFAULT=" nil)))
+  (xa-cl4 'data "rt_d_w1s_pl_delim" "raw" (xa-air-rt-w1s-delim-bytes-rev 255 nil) (xa-air-rt-unpack-sdata "w1s_arena_depth@with-arena nesting depth exceeded~w1s_ap_pre@Arity mismatch: apply of ~w1s_ap_post@ with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)\n~w1s_io@File I/O error\n~w1s_sb_mmap@mmap-file not allowed in sandbox~w1s_mmf_notreg@mmap-file: not a regular file\n~w1s_rf_toolarge@read-file: input exceeds 67108864-byte limit~w1s_sb_mem@Sandbox memory limit exceeded~w1s_sexec_pre@sys-exec: cannot execute '~w1s_pspawn_pre@proc-spawn: cannot execute '~w1s_rl_toolarge@read-line exceeded 16 MiB limit\n~w1s_proc_handle@proc: invalid or closed handle\n~w1s_proc_full@proc-spawn: process table full\n~w1s_argv_big@sys-exec/proc-spawn: argv exceeds 1048576 entries\n~w1s_argv_bytes@sys-exec/proc-spawn: argv exceeds 16777216 bytes\n~w1s_sexec_post@' (bare names resolve only in /usr/bin:/bin:/usr/local/bin; use ./x or an absolute path)~w1s_sexec_post2@'~w1s_usrbin@/usr/bin/~w1s_bin@/bin/~w1s_usrlocbin@/usr/local/bin/~w1s_quote@quote~w1s_qq@quasiquote~w1s_unq@unquote~w1s_unqs@unquote-splicing~w1s_dot@.~w1s_veclit@__xa_vec_lit~w1s_pl_ubar@Unterminated |symbol|~w1s_pl_ustr@Unterminated string literal~w1s_pl_unexp@Unexpected ')'~w1s_pl_dang@Dangling quote before ')'~w1s_pl_uncl@Unclosed '(' or '#(' or dangling quote~w1s_pl_vdot@Dotted pair syntax not allowed inside vector literal~w1s_cli_args@invalid --args: expected exactly one proper list~w1s_fp_sp8@        ~w1s_fp_nl@\n~w1s_fp_nl2@\n\n~w1s_fp_defun_p@defun ~w1s_fp_let_p@let (~w1s_fp_if_p@if ~w1s_fp_while_p@while ~w1s_fp_empty_p@()~w1s_defun_k@defun~w1s_let_k@let~w1s_if_k@if~w1s_list_k@list~w1s_catch_k@catch-return~w1s_while_k@while~w1s_progn_k@progn~w1s_and_k@and~w1s_or_k@or~w1s_turn_h1@===TURN ~w1s_turn_h2@===\n~w1s_turn_e1@\n===END_TURN ~w1s_ok_pfx@OK ~w1s_err_pfx@ERR ~w1s_twin_p1@Module error: ambiguous Alien source: both ~w1s_twin_p2@ and ~w1s_twin_p3@ exist (keep exactly one)~w1s_twin_st@Module error: cannot stat Alien source twin: ~w1s_bad_call@Unknown exported function~w1s_dmn_pfx@xa-daemon-prefix~w1s_dmn_comp@xa-daemon-compile~w1s_vcf_err@error: ~w1s_vcf_unk@unknown option '~w1s_vcf_unk2@'\nusage: <program> [--call <fn>] [--args '(<arg> ...)'] [--gc-size <bytes>] [--bench <n>] [--gc-stats] [--profile] [-- <user args>]\n~w1s_vcf_miss@missing value for '~w1s_vcf_miss2@'\n~w1s_vcf_inv@invalid value '~w1s_vcf_inv2@' for '~w1s_vcf_invgc@': expected a decimal integer from 0 to 4294967296 (sizes below 65536 use the 65536-byte minimum)\n~w1s_vcf_invb@': expected a decimal integer from 0 to 4294967295\n~w1s_vcf_invs@': expected a decimal integer from 0 to 1099511627776 (sizes below 65536 use the 65536-byte minimum)\n~w1s_vcf_invint@': expected an optional sign followed by decimal digits (e.g. -42)\n~w1s_fl_dd@--~w1s_fl_gcsz@--gc-size~w1s_fl_gcth@--gc-thresh~w1s_fl_s@-s~w1s_fl_bench@--bench~w1s_fl_intarg@--int-arg~w1s_fl_outelf@--out-elf~w1s_fl_outhex@--out-elf-hex~w1s_fl_call@--call~w1s_val_flags@--call --arg --args --file-arg --file-arg2 --aln-file-arg --aln-manifest --out --out-elf --out-elf-hex --jit-aln --repl-init --repl-step --repl-reply --turn-sep --script-file~w1s_bool_flags@--raw --format-program --gc-stats --profile --profile-json --sandbox-worker --compile-daemon --no-typecheck --strict-types~w1s_env_syncexit@ALIEN_SYNC_EXIT=~w1s_env_noprefault@ALIEN_NO_PREFAULT=" nil)))
 
 
 ;;; ============================================================================
@@ -380,6 +380,76 @@
 ;;; Group 6: CLI Entry Helpers, REPL & Daemon Drivers
 ;;; ============================================================================
 
+;; Part 0 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: source-extension twin guard.
+;; Returns 0 when clean, or (val->i64 err_str) on twin conflict / non-ENOENT/ENOTDIR lstat failure.
+;; String `arg` checks one file path; pair `(cons content nil)` checks every entry in manifest snapshot `content`.
+;; Aliased to `rt_lib_stop_threads_nopar` (returns 0) for non-compiler binaries so `hello_pure` stays +0 B.
+(def- xa-air-rt-w1s-cli-routines-part-00 ()
+  '(
+    (routine "rt_cli_src_twin_check" ((arg val)) -> (i64)
+      (let* ((aw i64 (val->i64 arg))
+             (single i64 (if (== (and aw 7) 1) 0 1))
+             (work val (if (!= single 0) arg (load val (i64->ptr (- aw 1)) 8)))
+             (slen i64 (load i64 (i64->ptr (- (val->i64 work) 2)) 8))
+             (pos i64 0)
+             (done i64 0))
+        (while (and (== done 0) (or (!= single 0) (< pos slen)))
+          (let ((fname val (nil)))
+            (if (!= single 0)
+              (progn (set! fname work) (set! done 1))
+              (let* ((base i64 (+ (- (val->i64 work) 2) 16))
+                     (bp ptr (i64->ptr base))
+                     (eol i64 pos))
+                (while (and (< eol slen) (!= (zext i64 (load i8 bp eol)) 10))
+                  (set! eol (+ eol 1)))
+                (let ((ls i64 pos) (le i64 eol))
+                  (set! pos (if (< eol slen) (+ eol 1) eol))
+                  (while (< ls le)
+                    (let ((c i64 (zext i64 (load i8 bp ls))))
+                      (if (or (== c 32) (== c 9) (== c 13)) (set! ls (+ ls 1)) (break))))
+                  (while (> le ls)
+                    (let ((c i64 (zext i64 (load i8 bp (- le 1)))))
+                      (if (or (== c 32) (== c 9) (== c 13)) (set! le (- le 1)) (break))))
+                  (if (and (< ls le) (!= (zext i64 (load i8 bp ls)) 35))
+                    (set! fname (call "rt_w1s_str_slice_copy" work ls le))))))
+            (if (!= (val->i64 fname) 7)
+              (let* ((fobj i64 (- (val->i64 fname) 2))
+                     (flen i64 (load i64 (i64->ptr fobj) 8)))
+                (if (>= flen 4)
+                  (let* ((fp ptr (i64->ptr (+ fobj 16)))
+                         (k i64 (- flen 4))
+                         (b0 i64 (zext i64 (load i8 fp k)))
+                         (b1 i64 (zext i64 (load i8 fp (+ k 1))))
+                         (b2 i64 (zext i64 (load i8 fp (+ k 2))))
+                         (b3 i64 (zext i64 (load i8 fp (+ k 3)))))
+                    (if (and (== b0 46) (== b1 97) (== b2 108) (or (== b3 115) (== b3 110)))
+                      (let ((ni i64 0) (hnul i64 0))
+                        (while (< ni flen)
+                          (if (== (zext i64 (load i8 fp ni)) 0) (progn (set! hnul 1) (break)))
+                          (set! ni (+ ni 1)))
+                        (if (!= hnul 0)
+                          (ret (val->i64 (call "rt_str_append2" (data "rt_d_w1s_twin_st") fname))))
+                        (let ((tw val (call "rt_w1s_str_alloc_large" flen 0)))
+                          (let* ((sp ptr (i64->ptr (+ (- (val->i64 fname) 2) 16)))
+                                 (tp ptr (i64->ptr (+ (- (val->i64 tw) 2) 16)))
+                                 (nb i64 (if (== b3 115) 110 115))
+                                 (st ptr (alloca 48)))
+                            (memcpy tp sp flen)
+                            (store i8 tp (+ k 3) (trunc i8 nb))
+                            (let ((rc i64 (call "rt_w1s_stat_path" (ptr->i64 tp) 1 st)))
+                              (if (< rc 0)
+                                (if (and (!= rc -2) (!= rc -20))
+                                  (ret (val->i64 (call "rt_str_append2" (data "rt_d_w1s_twin_st") tw))))
+                                (if (!= (and (load i64 st 0) 61440) 16384)
+                                  (let ((prc i64 (call "rt_w1s_stat_path" (+ (- (val->i64 fname) 2) 16) 1 st)))
+                                    (if (and (!= prc -2) (!= prc -20))
+                                      (let* ((m1 val (call "rt_str_append2" (data "rt_d_w1s_twin_p1") fname))
+                                             (m2 val (call "rt_str_append2" m1 (data "rt_d_w1s_twin_p2")))
+                                             (m3 val (call "rt_str_append2" m2 tw))
+                                             (m4 val (call "rt_str_append2" m3 (data "rt_d_w1s_twin_p3"))))
+                                        (ret (val->i64 m4))))))))))))))))))
+        (ret 0)))))
+
 ;; Part 1 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 10 routines.
 (def- xa-air-rt-w1s-cli-routines-part-01 ()
   '(
@@ -387,19 +457,52 @@
       ->
       (val)
       (let ((p val (call "rt_w1s_str_from_cstr" path_cstr))) (tailcall "rt_b_read_file" p)))
-    (parse-s "rt_cli_aln_file_arg" ((path_cstr i64)) (val) nil
-      "(routine\"rt_cli_aln_file_arg\"((path_cstr i64))->(val)(let*((p val(call\"rt_w1s_str_from_cstr\"
-  path_cstr))(src val(call\"rt_b_read_file\"p)))(tailcall\"rt_parse_lisp\"src)))")
-    (parse-s "rt_cli_aln_manifest_val" ((path val)) (val) nil
-      "(routine\"rt_cli_aln_manifest_val\"((path val))->(val)(let*((content val(call\"rt_b_read_file\"path))
-  ($x2 slen($x6(-(val->i64 content)2)8)pos 0)(acc val(nil)))(while(< pos slen)(let*((base i64(+(-(val->i64
-  content)2)16))(bp ptr(i64->ptr base))(eol i64 pos))(while(and(< eol slen)(!=($x5 bp eol)10))($x23 eol 1))(
-  $x9(ls pos le eol)(set! pos(if(< eol slen)(+ eol 1)eol))(while(< ls le)($x9(c($x5 bp ls))(if(or(== c 32)(
-  == c 9)(== c 13))($x23 ls 1)(break))))(while(> le ls)($x9(c($x5 bp(- le 1)))(if(or(== c 32)(== c 9)(== c
-  13))($x24 le 1)(break))))(if(and(< ls le)(!=($x5 bp ls)35))(let*((fname val(call\"rt_w1s_str_slice_copy\"
-  content ls le))(fsrc val(call\"rt_b_read_file\"fname))(forms val(call\"rt_parse_lisp\"fsrc)))(while(==(and
-  (val->i64 forms)7)1)(let*((pobj i64(-(val->i64 forms)1))(hd val(load val(i64->ptr pobj)8))(tl val(load val
-  (i64->ptr pobj)16)))($x10 forms tl acc(call\"rt_b_cons\"hd acc)))))))))(tailcall\"rt_b_reverse\"acc)))")
+    (routine "rt_cli_aln_file_arg" ((path_cstr i64))
+      ->
+      (val)
+      (let* ((p val (call "rt_w1s_str_from_cstr" path_cstr))
+             (ew i64 (call "rt_cli_src_twin_check" p)))
+        (if (!= ew 0) (progn (call-void "rt_fatal_str" (i64->val ew)) (ret (nil))))
+        (let ((src val (call "rt_b_read_file" p))) (tailcall "rt_parse_lisp" src))))
+    (routine "rt_cli_aln_manifest_val" ((arg val))
+      ->
+      (val)
+      (let ((content val (nil)))
+        (if (== (and (val->i64 arg) 7) 1)
+          (set! content (load val (i64->ptr (- (val->i64 arg) 1)) 8))
+          (progn
+            (set! content (call "rt_b_read_file" arg))
+            (let* ((box val (call "rt_b_cons" content (nil)))
+                   (ew i64 (call "rt_cli_src_twin_check" box)))
+              (if (!= ew 0) (progn (call-void "rt_fatal_str" (i64->val ew)) (ret (nil)))))))
+        (let ((slen i64 (load i64 (i64->ptr (- (val->i64 content) 2)) 8))
+              (pos i64 0)
+              (acc val (nil)))
+          (while (< pos slen)
+            (let* ((base i64 (+ (- (val->i64 content) 2) 16))
+                   (bp ptr (i64->ptr base))
+                   (eol i64 pos))
+              (while (and (< eol slen) (!= (zext i64 (load i8 bp eol)) 10))
+                (set! eol (+ eol 1)))
+              (let ((ls i64 pos) (le i64 eol))
+                (set! pos (if (< eol slen) (+ eol 1) eol))
+                (while (< ls le)
+                  (let ((c i64 (zext i64 (load i8 bp ls))))
+                    (if (or (== c 32) (== c 9) (== c 13)) (set! ls (+ ls 1)) (break))))
+                (while (> le ls)
+                  (let ((c i64 (zext i64 (load i8 bp (- le 1)))))
+                    (if (or (== c 32) (== c 9) (== c 13)) (set! le (- le 1)) (break))))
+                (if (and (< ls le) (!= (zext i64 (load i8 bp ls)) 35))
+                  (let* ((fname val (call "rt_w1s_str_slice_copy" content ls le))
+                         (fsrc val (call "rt_b_read_file" fname))
+                         (forms val (call "rt_parse_lisp" fsrc)))
+                    (while (== (and (val->i64 forms) 7) 1)
+                      (let* ((pobj i64 (- (val->i64 forms) 1))
+                             (hd val (load val (i64->ptr pobj) 8))
+                             (tl val (load val (i64->ptr pobj) 16)))
+                        (set! forms tl)
+                        (set! acc (call "rt_b_cons" hd acc)))))))))
+          (tailcall "rt_b_reverse" acc))))
     (routine "rt_cli_aln_manifest" ((path_cstr i64))
       ->
       (val)
@@ -523,23 +626,57 @@
 (def- xa-air-rt-w1s-cli-routines-part-05 ()
   '(
     (routine "rt_cli_no_comp_daemon" () -> () (call-void "rt_fatal_str" (data "rt_d_w1s_bad_call")) (ret))
-    (parse-s "rt_cli_run_comp_daemon" nil nil nil
-      "(routine\"rt_cli_run_comp_daemon\"()->()(let*((etab i64(sym-addr\"xa_exports_table\"))(pfx_clo val(
-  call\"rt_find_export\"etab(+(-(val->i64(data\"rt_d_w1s_dmn_pfx\"))2)16)))(comp_clo val(call
-  \"rt_find_export\"etab(+(-(val->i64(data\"rt_d_w1s_dmn_comp\"))2)16))))($x11(or(==(val->i64 pfx_clo)0)(==(
-  val->i64 comp_clo)0))(call-void\"rt_fatal_str\"(data\"rt_d_w1s_bad_call\"))(ret))(let((pfx val(call
-  \"rt_apply_list\"pfx_clo(nil))))(call-void\"rt_w1s_helper_reap\"100)(while(== 1 1)(let((line val(call
-  \"rt_b_read_line\")))(call-void\"rt_w1s_helper_reap\"0)(if(==(val->i64 line)7)(break))($x8(lobj(-(val->i64
-  line)2)slen($x6 lobj 8))(if(<= slen 0)(continue))(let*((lp ptr(i64->ptr(+ lobj 16)))(b0 i64($x5 lp 0)))(if
-  (== b0 113)(break))($x9(is_man(if(== b0 109)1 0)p1 0)(while(< p1 slen)($x9(c($x5 lp p1))(if(or(== c 9)(==
-  c 32))(break))($x23 p1 1)))(if(>= p1 slen)(continue))($x9(p2(+ p1 1))(while(< p2 slen)($x9(c($x5 lp p2))(
-  if(or(== c 9)(== c 32))(break))($x23 p2 1)))(if(>= p2 slen)(continue))(let*((src_path val(call
-  \"rt_b_substring\"line(fix-word(shl(+ p1 1)3))(fix-word(shl p2 3))))(out_path val(call\"rt_b_substring\"
-  line(fix-word(shl(+ p2 1)3))(fix-word(shl slen 3))))(forms val($x12 is_man(call\"rt_cli_aln_manifest_val\"
-  src_path)(call\"rt_parse_lisp\"(call\"rt_b_read_file\"src_path))))(a1 val(call\"rt_b_cons\"pfx(nil)))(a2
-  val(call\"rt_b_cons\"forms a1))(packed val(call\"rt_apply_list\"comp_clo a2))(_w val(call
-  \"rt_b_write_elf_raw\"out_path packed)))(call-void\"rt_write_cstr\"1(data\"rt_d_w1s_ok_pfx\"))(call-void
-  \"rt_write_cstr\"1 out_path)(call-void\"rt_write_cstr\"1(data\"rt_d_nl\"))))))))))))")
+    (routine "rt_cli_run_comp_daemon" () -> ()
+      (let* ((etab i64 (sym-addr "xa_exports_table"))
+             (pfx_clo val (call "rt_find_export" etab (+ (- (val->i64 (data "rt_d_w1s_dmn_pfx")) 2) 16)))
+             (comp_clo val (call "rt_find_export" etab (+ (- (val->i64 (data "rt_d_w1s_dmn_comp")) 2) 16))))
+        (if (or (== (val->i64 pfx_clo) 0) (== (val->i64 comp_clo) 0))
+          (progn (call-void "rt_fatal_str" (data "rt_d_w1s_bad_call")) (ret)))
+        (let ((pfx val (call "rt_apply_list" pfx_clo (nil))))
+          (call-void "rt_w1s_helper_reap" 100)
+          (while (== 1 1)
+            (let ((line val (call "rt_b_read_line")))
+              (call-void "rt_w1s_helper_reap" 0)
+              (if (== (val->i64 line) 7) (break))
+              (let* ((lobj i64 (- (val->i64 line) 2))
+                     (slen i64 (load i64 (i64->ptr lobj) 8)))
+                (if (<= slen 0) (continue))
+                (let* ((lp ptr (i64->ptr (+ lobj 16)))
+                       (b0 i64 (zext i64 (load i8 lp 0))))
+                  (if (== b0 113) (break))
+                  (let ((is_man i64 (if (== b0 109) 1 0)) (p1 i64 0))
+                    (while (< p1 slen)
+                      (let ((c i64 (zext i64 (load i8 lp p1))))
+                        (if (or (== c 9) (== c 32)) (break))
+                        (set! p1 (+ p1 1))))
+                    (if (>= p1 slen) (continue))
+                    (let ((p2 i64 (+ p1 1)))
+                      (while (< p2 slen)
+                        (let ((c i64 (zext i64 (load i8 lp p2))))
+                          (if (or (== c 9) (== c 32)) (break))
+                          (set! p2 (+ p2 1))))
+                      (if (>= p2 slen) (continue))
+                      (let* ((src_path val (call "rt_b_substring" line (fix-word (shl (+ p1 1) 3)) (fix-word (shl p2 3))))
+                             (out_path val (call "rt_b_substring" line (fix-word (shl (+ p2 1) 3)) (fix-word (shl slen 3))))
+                             (man_txt val (if (!= is_man 0) (call "rt_b_read_file" src_path) (nil)))
+                             (chk_arg val (if (!= is_man 0) (call "rt_b_cons" man_txt (nil)) src_path))
+                             (ew i64 (call "rt_cli_src_twin_check" chk_arg)))
+                        (if (!= ew 0)
+                          (let ((err val (i64->val ew)))
+                            (call-void "rt_write_cstr" 1 (data "rt_d_w1s_err_pfx"))
+                            (call-void "rt_write_cstr" 1 err)
+                            (call-void "rt_write_cstr" 1 (data "rt_d_nl"))
+                            (continue)))
+                        (let* ((forms val (if (!= is_man 0)
+                                            (call "rt_cli_aln_manifest_val" chk_arg)
+                                            (call "rt_parse_lisp" (call "rt_b_read_file" src_path))))
+                               (a1 val (call "rt_b_cons" pfx (nil)))
+                               (a2 val (call "rt_b_cons" forms a1))
+                               (packed val (call "rt_apply_list" comp_clo a2))
+                               (_w val (call "rt_b_write_elf_raw" out_path packed)))
+                          (call-void "rt_write_cstr" 1 (data "rt_d_w1s_ok_pfx"))
+                          (call-void "rt_write_cstr" 1 out_path)
+                          (call-void "rt_write_cstr" 1 (data "rt_d_nl")))))))))))))
     (parse-s "rt_w1s_hex_decode_chunk" ((hp ptr) (nbytes i64) (dp ptr)) (i64) (attrs noguard)
       "(routine\"rt_w1s_hex_decode_chunk\"((hp ptr)(nbytes i64)(dp ptr))->(i64)(attrs noguard)(let((i i64 0)
   )(while(< i nbytes)($x8(j(shl i 1)c0($x5 hp j)c1($x5 hp(+ j 1))l0(or c0 32)l1(or c1 32)h0(if(and(>= c0 48)
@@ -755,6 +892,7 @@
 ;; Raw compacted cli-routines bundle.
 (def- xa-air-rt-w1s-cli-raw ()
   (append
+          (xa-air-rt-w1s-cli-routines-part-00)
           (xa-air-rt-w1s-cli-routines-part-01)
           (xa-air-rt-w1s-cli-routines-part-02)
           (xa-air-rt-w1s-cli-routines-part-03)

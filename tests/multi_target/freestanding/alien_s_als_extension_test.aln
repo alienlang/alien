@@ -1,0 +1,388 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/freestanding/alien_s_als_extension_test.aln
+;;; `.als` (Typed Alien-S) and `.aln` source extension suite for the compiler core:
+;;;   1. Identical Typed Alien-S source saved as `foo.als` and `foo.aln` compiles to byte-identical objects, headers,
+;;;      symbol maps, and `*-none` executables on every `--alien-s` target at -O1/-O2/-Os under --verify-ir.
+;;;      Separately compiled `.als` and `.aln` modules link through `extern-leaf` in either direction and run.
+;;;   2. Hosted x86-64 and AArch64 executables and objects are byte-identical too, and the x86-64 one runs.
+;;;   3. Manifests mix both extensions in either import direction, with and without the parsed-forms cache.
+;;;   4. An `.als` entry imports an `.aln` library module through `--lib-dir`.
+;;;   5. `dup.als` beside `dup.aln` is an error on every compiler route given a source path, publishes nothing, and builds
+;;;      again once one of them is gone. A directory named like the other spelling is not a conflict.
+;;;   6. A private `--xao-cache` reuses units for unchanged `.als` sources and rebuilds after an edit.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print PASS or abort with a diagnostic message.
+(def- ax-check ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Resolve a repo-relative build binary to an absolute path, honoring an environment variable override.
+(def- ax-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let* ((v (sh/getenv env)) (p (if (and (stringp v) (sh/file-p v)) v rel)))
+    (if (and (fx> (len p) 0) (fx= (char-code-at p 0) 47)) p (cat (sys-getcwd) "/" p))))
+
+;; Run `argv`, requiring exit code 0; returns stdout.
+(def- ax-ok ((label str) (argv (list str))) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0) (nth 1 r) (error (cat "[FAIL] " label ": " (nth 1 r) (nth 2 r))))))
+
+;; Run `argv`, requiring failure with the ambiguous-source diagnostic naming both spellings of `stem`, and no `out`.
+(def- ax-ambiguous ((label str) (argv (list str)) (stem str) (out str)) -> bool (!io !exec !fs-ro)
+  (let* ((r (sys-exec argv "")) (txt (cat (nth 1 r) (nth 2 r))))
+    (ax-check (cat "ambiguous twin rejected: " label)
+      (if (and (not (fx= (nth 0 r) 0)) (s/contains txt "ambiguous Alien source") (s/contains txt (cat stem ".als"))
+               (s/contains txt (cat stem ".aln")) (not (sh/file-p out)))
+        t
+        (progn (print (cat "rc=" (str (nth 0 r)) " " txt)) nil)))))
+
+;; Non-empty bytes of file `p`.
+(def- ax-bytes ((p str)) -> str !fs-ro
+  (let ((b (read-file p))) (if (fx> (len b) 0) b (error (cat "[FAIL] empty output: " p)))))
+
+;; Typed Alien-S leaves covering scalars, checked slices, loops, division traps, and in-place writes.
+(def- ax-leaves () -> str
+  (cat ";; Typed Alien-S leaves.\n"
+       "(def add3 ((a i64) (b i64)) -> i64 (return (+ (+ a b) 3)))\n"
+       "(def quot ((a i64) (b i64)) -> i64 (return (udiv a b)))\n"
+       "(def count_zero ((bytes (slice u8))) -> i64\n"
+       "  (let* ((i i64 0) (count i64 0))\n"
+       "    (while (< i (len bytes))\n"
+       "      (if (= (at bytes i) 0) (set! count (+ count 1)))\n"
+       "      (set! i (+ i 1)))\n"
+       "    (return count)))\n"))
+
+;; Compiler object-CLI argv prefix.
+(def- ax-obj-argv ((cc str) (tail (list str))) -> (list str)
+  (append (list cc "--call" "xa-compile-air-obj-cli" "--") tail))
+
+;; Compile one spelling (`d/<ext>/foo.<ext>`) for `target` at `opt`; returns every output byte string.
+(def- ax-build-leaf ((cc str) (d str) (ext str) (target str) (opt str)) -> (list str) (!exec !fs-ro)
+  (let* ((base (cat d "/" ext "/foo")) (src (cat base "." ext)) (wasm (equal target "wasm32-none"))
+         (elf (or (equal target "x86-64-none") (equal target "aarch64-none")))
+         (_ (ax-ok (cat target " " opt " " ext)
+              (ax-obj-argv cc
+                (append (list "--target" target "--alien-s" "--file" src opt "--out-obj" (cat base ".o")
+                              "--emit-header" (cat base ".h") "--emit-symmap" (cat base ".map"))
+                  (append (if wasm nil (list "--verify-ir"))
+                    (if elf (list "--out-elf" (cat base ".elf") "--entry" "add3") nil)))))))
+    (append (list (ax-bytes (cat base ".o")) (ax-bytes (cat base ".h")) (ax-bytes (cat base ".map")))
+      (if elf (list (ax-bytes (cat base ".elf"))) nil))))
+
+;; Require identical outputs for both spellings across optimization levels.
+(def- ax-leaf-opts ((cc str) (d str) (target str) (opts (list str))) -> bool (!io !exec !fs-ro)
+  (if (null opts) t
+    (let ((opt (car opts)))
+      (ax-check (cat "byte-identical .als/.aln Typed Alien-S: " target " " opt)
+        (equal (ax-build-leaf cc d "als" target opt) (ax-build-leaf cc d "aln" target opt)))
+      (ax-leaf-opts cc d target (cdr opts)))))
+
+;; Run `ax-leaf-opts` for every Typed Alien-S target.
+(def- ax-leaf-targets ((cc str) (d str) (targets (list str))) -> bool (!io !exec !fs-ro)
+  (if (null targets) t
+    (progn (ax-leaf-opts cc d (car targets) (list "-O1" "-O2" "-Os")) (ax-leaf-targets cc d (cdr targets)))))
+
+;; Section 1: Typed Alien-S twins, plus the CLI route with the independent machine-code verifier.
+(def- ax-sec-leaves ((cc str) (cli str) (d str)) -> bool (!io !exec !fs)
+  (write-file (cat d "/als/foo.als") (ax-leaves))
+  (write-file (cat d "/aln/foo.aln") (ax-leaves))
+  (ax-leaf-targets cc d
+    (list "x86-64-none" "aarch64-none" "wasm32-none" "x86-64-linux" "aarch64-linux" "aarch64-apple-none"))
+  (let ((build (lambda (ext)
+                 (let ((o (cat d "/" ext "/cli.o")))
+                   (ax-ok (cat "cli " ext)
+                     (list cli "--compiler" cc "--alien-s" "--target" "x86-64-none" "--verify-ir" "-O2"
+                           "--file" (cat d "/" ext "/foo." ext) "--out-obj" o))
+                   (ax-bytes o)))))
+    (ax-check "byte-identical .als/.aln through alien --alien-s --verify-ir" (equal (build "als") (build "aln")))))
+
+;; Compile Typed Alien-S module `src` to object `o` for x86-64 Linux.
+(def- ax-xmod-obj ((cc str) (src str) (o str)) -> str !exec
+  (ax-ok (cat "xmod " src)
+    (ax-obj-argv cc (list "--target" "x86-64-linux" "--alien-s" "--allow-syscall" "--emit-leaf-sigs" "--verify-ir" "--file" src "--out-obj" o))))
+
+;; Link the caller in extension `ce` with the callee in extension `le`, run it, and require exit status 42.
+(def- ax-xmod-run ((cc str) (ld str) (d str) (ce str) (le str)) -> bool (!io !exec !fs)
+  (let* ((b (cat d "/xmod/" ce "_" le)) (caller (cat b "_caller." ce)) (callee (cat b "_callee." le)))
+    (write-file caller "(extern-leaf twice ((x i64)) -> i64)\n(def start () -> i64 (return (linux-syscall 231 (call-leaf twice 21))))\n")
+    (write-file callee "(def twice ((x i64)) -> i64 (return (* x 2)))\n")
+    (ax-xmod-obj cc caller (cat b "_caller.o"))
+    (ax-xmod-obj cc callee (cat b "_callee.o"))
+    (ax-ok "link" (list ld "-e" "start" "-o" b (cat b "_caller.o") (cat b "_callee.o")))
+    (ax-check (cat "extern-leaf: ." ce " caller links and runs with ." le " callee") (fx= (nth 0 (sys-exec (list b) "")) 42))))
+
+;; Cross-module Typed Alien-S interop; needs a host linker (fails instead of skipping under ALIEN_NO_SKIP=1).
+(def- ax-sec-xmod ((cc str) (d str)) -> bool (!io !exec !fs)
+  (let* ((w (sh/which "ld.lld")) (ld (if (stringp w) w (sh/which "ld"))))
+    (cond
+      ((stringp ld)
+       (ax-xmod-run cc ld d "als" "aln")
+       (ax-xmod-run cc ld d "aln" "als")
+       (ax-xmod-run cc ld d "als" "als"))
+      ((equal (sh/getenv "ALIEN_NO_SKIP") "1") (error "[FAIL] no host linker under ALIEN_NO_SKIP=1"))
+      (t (progn (print "[SKIP] extern-leaf interop: ld.lld and ld not found") t)))))
+
+;; Compile hosted `d/<ext>/app.<ext>` through ELF entry `entry`; returns the image bytes.
+(def- ax-hosted ((cc str) (d str) (ext str) (entry str)) -> str (!exec !fs-ro)
+  (let* ((base (cat d "/" ext "/app")) (out (cat base "." entry)))
+    (ax-ok (cat entry " " ext) (list cc "--call" entry "--aln-file-arg" (cat base "." ext) "--out-elf" out))
+    (ax-bytes out)))
+
+;; Section 2: hosted executables from both spellings match, and the native one runs.
+(def- ax-sec-hosted ((cc str) (d str)) -> bool (!io !exec !fs)
+  (let ((src "(def- twice (x) (* x 2))\n(def main () (twice 21))\n"))
+    (write-file (cat d "/als/app.als") src)
+    (write-file (cat d "/aln/app.aln") src))
+  (ax-check "hosted x86-64 -O1 identical"
+    (equal (ax-hosted cc d "als" "xa-compile-air-m4b-elf-packed") (ax-hosted cc d "aln" "xa-compile-air-m4b-elf-packed")))
+  (ax-check "hosted x86-64 -O2 identical"
+    (equal (ax-hosted cc d "als" "xa-compile-air-m4b-elf-o2") (ax-hosted cc d "aln" "xa-compile-air-m4b-elf-o2")))
+  (ax-check "hosted aarch64 -O1 identical"
+    (equal (ax-hosted cc d "als" "xa-compile-air-a64-to-elf-packed") (ax-hosted cc d "aln" "xa-compile-air-a64-to-elf-packed"))))
+
+;; Run `main` of a built executable; returns trimmed stdout.
+(def- ax-run-main ((bin str)) -> str !exec (s/trim (ax-ok bin (list bin "--call" "main"))))
+
+;; Build and run manifest `man` with the hosted ELF entry; returns trimmed stdout.
+(def- ax-run-manifest ((cc str) (man str) (out str)) -> str !exec
+  (ax-ok man (list cc "--call" "xa-compile-air-m4b-elf-packed" "--aln-manifest" man "--out-elf" out))
+  (ax-run-main out))
+
+;; Compiler object build of manifest `man`, optionally through parsed-forms cache dir `mc`.
+(def- ax-man-obj ((cc str) (man str) (out str) (mc (? str))) -> (list str)
+  (ax-obj-argv cc
+    (append (list "--target" "x86-64-linux" "--aln-manifest" man "--out-obj" out)
+      (if (null mc) nil (list "--mod-cache" mc "--mod-cache-comp-fp" (s/repeat "a" 64))))))
+
+;; Section 3: both import directions through manifests, and the parsed-forms cache.
+(def- ax-sec-manifest ((cc str) (d str)) -> bool (!io !exec !fs)
+  (let ((m (cat d "/man")) (lib "(module w2 (export f2) (def f2 (x) (* x 2)))\n") (use "(import w2)\n(def main () (w2/f2 21))\n"))
+    (write-file (cat m "/s_lib.als") lib)
+    (write-file (cat m "/n_use.aln") use)
+    (write-file (cat m "/n_lib.aln") lib)
+    (write-file (cat m "/s_use.als") use)
+    (write-file (cat m "/a.txt") (cat "# aln imports als\n  " m "/s_lib.als \n" m "/n_use.aln\n"))
+    (write-file (cat m "/b.txt") (cat m "/n_lib.aln\n" m "/s_use.als\n"))
+    (write-file (cat m "/c.txt") (cat m "/s_lib.als\n" m "/n_use.aln\n"))
+    (ax-check ".aln imports .als (manifest)" (equal (ax-run-manifest cc (cat m "/a.txt") (cat m "/a.elf")) "42"))
+    (ax-check ".als imports .aln (manifest)" (equal (ax-run-manifest cc (cat m "/b.txt") (cat m "/b.elf")) "42"))
+    (ax-check "both directions emit the same image" (equal (ax-bytes (cat m "/a.elf")) (ax-bytes (cat m "/b.elf"))))
+    (ax-ok "plain manifest object" (ax-man-obj cc (cat m "/c.txt") (cat m "/plain.o") nil))
+    (ax-ok "mod-cache cold" (ax-man-obj cc (cat m "/c.txt") (cat m "/cold.o") (cat d "/mc")))
+    (ax-ok "mod-cache warm" (ax-man-obj cc (cat m "/c.txt") (cat m "/warm.o") (cat d "/mc")))
+    (ax-check "parsed-forms cache filled" (equal (s/trim (ax-ok "ls" (list "/bin/sh" "-c" "ls \"$1\" | wc -l" "_" (cat d "/mc")))) "2"))
+    (ax-check "parsed-forms cache keeps .als objects identical"
+      (and (equal (ax-bytes (cat m "/plain.o")) (ax-bytes (cat m "/cold.o")))
+           (equal (ax-bytes (cat m "/cold.o")) (ax-bytes (cat m "/warm.o")))))))
+
+;; Section 4: an `.als` entry importing an `.aln` module through `--lib-dir`.
+(def- ax-sec-lib-dir ((cc str) (cli str) (d str)) -> bool (!io !exec !fs)
+  (write-file (cat d "/lib/axw.aln") "(module axw (export f2) (def f2 (x) (* x 2)))\n")
+  (write-file (cat d "/als/entry.als") "(import axw)\n(def main () (axw/f2 21))\n")
+  (let ((out (cat d "/als/entry")))
+    (ax-ok "lib-dir build" (list cli "--compiler" cc "--lib-dir" (cat d "/lib") "--file" (cat d "/als/entry.als") "--bin" out))
+    (ax-check ".als entry imports .aln via --lib-dir" (equal (ax-run-main out) "42"))))
+
+;; Hosted ELF, object, PGO, ACR, JIT, emit-air, image/MIR/Lean dump, XAO, manifest, and cache routes for `q`.
+(def- ax-dup-hosted ((cc str) (d str) (q str) (o str)) -> bool (!io !exec !fs-ro)
+  (let ((elf (lambda (entry ext) (list cc "--call" entry "--aln-file-arg" (cat q "." ext) "--out-elf" o))))
+    (ax-ambiguous "x86-64 -O1 ELF (.als)" (elf "xa-compile-air-m4b-elf-packed" "als") q o)
+    (ax-ambiguous "x86-64 -O1 ELF (.aln)" (elf "xa-compile-air-m4b-elf-packed" "aln") q o)
+    (ax-ambiguous "x86-64 -O0 ELF" (elf "xa-compile-air-m4b-elf-o0" "als") q o)
+    (ax-ambiguous "x86-64 -O2 ELF" (elf "xa-compile-air-m4b-elf-o2" "als") q o)
+    (ax-ambiguous "aarch64 ELF" (elf "xa-compile-air-a64-to-elf-packed" "als") q o)
+    (ax-ambiguous "ACR ELF" (elf "xa-acr-compile-elf-packed" "als") q o)
+    (ax-ambiguous "--jit-aln" (list cc "--jit-aln" (cat q ".als") "--call" "main") q o)
+    (ax-ambiguous "--emit-air (xa-emit-air-text)"
+      (list cc "--call" "xa-emit-air-text" "--aln-file-arg" (cat q ".als") "--arg" "all" "--args" "(t nil)") q o)
+    (ax-ambiguous "--emit-air-l (xa-emit-air-l-text)"
+      (list cc "--call" "xa-emit-air-l-text" "--aln-file-arg" (cat q ".als") "--arg" "all" "--args" "(t nil)") q o)
+    (ax-ambiguous "xa-pgo-emit-air-l-text"
+      (list cc "--call" "xa-pgo-emit-air-l-text" "--aln-file-arg" (cat q ".als") "--arg" "all" "--args" "(t nil)") q o)
+    (ax-ambiguous "xa-dump-air-m4b-image-to"
+      (list cc "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" (cat q ".als") "--arg" o "--arg" (cat o ".dump") "--args" "(nil)") q o)
+    (ax-ambiguous "xa-dump-air-mir-to" (list cc "--call" "xa-dump-air-mir-to" "--aln-file-arg" (cat q ".als") "--arg" o) q o)
+    (ax-ambiguous "xa-dump-air-a64-mir-to" (list cc "--call" "xa-dump-air-a64-mir-to" "--aln-file-arg" (cat q ".als") "--arg" o) q o)
+    (ax-ambiguous "xa-dump-air-lean-to" (list cc "--call" "xa-dump-air-lean-to" "--aln-file-arg" (cat q ".als") "--arg" o) q o)
+    (ax-ambiguous "xa-xao-iface" (list cc "--call" "xa-xao-iface" "--aln-file-arg" (cat q ".als")) q o)
+    (ax-ambiguous "xa-compile-xao-air-x64"
+      (list cc "--call" "xa-compile-xao-air-x64" "--aln-file-arg" (cat q ".als") "--arg" "u_" "--args" "(nil)") q o)
+    (ax-ambiguous "xa-compile-xao-a64"
+      (list cc "--call" "xa-compile-xao-a64" "--aln-file-arg" (cat q ".als") "--arg" "u_" "--args" "(nil)") q o)
+    (ax-ambiguous "manifest ELF"
+      (list cc "--call" "xa-compile-air-m4b-elf-packed" "--aln-manifest" (cat d "/dup/pad.txt") "--out-elf" o) q o)
+    (ax-ambiguous "hosted object" (ax-obj-argv cc (list "--target" "x86-64-linux" "--file" (cat q ".als") "--out-obj" o)) q o)
+    (ax-ambiguous "manifest object" (ax-man-obj cc (cat d "/dup/m.txt") o nil) q o)
+    (ax-ambiguous "manifest object with parsed-forms cache" (ax-man-obj cc (cat d "/dup/m.txt") o (cat d "/mc")) q o)
+    (ax-ambiguous "PGO marks"
+      (list cc "--call" "xa-pgo-emit-marks-cli" "--" "--file" (cat q ".als") "--pgo-anchor" "x64-m4b" "--out" o) q o)))
+
+;; Stdio `--compile-daemon`: ambiguous `c` and `m` requests emit per-request ERR without killing the daemon.
+(def- ax-dup-stdio-daemon ((cc str) (d str) (q str) (lone str)) -> bool (!io !exec !fs-ro)
+  (let* ((o1 (cat d "/dup/sd1.elf")) (o2 (cat d "/dup/sd2.elf"))
+         (o3 (cat d "/dup/sd3.elf")) (o4 (cat d "/dup/sd4.elf"))
+         (req (cat "c " q ".als " o1 "\nm " d "/dup/m.txt " o2 "\nc " lone " " o3 "\nm " d "/man/a.txt " o4 "\nq\n"))
+         (r (sys-exec (list cc "--compile-daemon") req)) (out (nth 1 r)))
+    (ax-check "stdio --compile-daemon rejects ambiguous c/m per-request without dying"
+      (and (fx= (nth 0 r) 0) (not (sh/file-p o1)) (not (sh/file-p o2))
+           (s/contains out (cat "ERR Module error: ambiguous Alien source: both " q ".als"))
+           (s/contains out (cat "OK " o3)) (s/contains out (cat "OK " o4))
+           (equal (ax-run-main o3) "42") (equal (ax-run-main o4) "42")))))
+
+;; Edge cases: malformed selected twin reports ambiguity before parse error; `# comment.aln` with `# comment.als`
+;; sibling does not falsely fail; bare `.als` matches `./.als`; process-substitution manifest works; ELOOP fails closed.
+(def- ax-dup-edges ((cc str) (d str) (lone str)) -> bool (!io !exec !fs)
+  (let* ((o (cat d "/dup/edge.out"))
+         (bad (cat d "/dup/bad"))
+         (bdir (cat d "/dup/bare"))
+         (cdir (cat d "/dup/cmt"))
+         (bash (sh/which "bash")))
+    (write-file (cat bad ".als") "(\n")
+    (write-file (cat bad ".aln") "(def main () 1)\n")
+    (write-file (cat d "/dup/bad.man") (cat bad ".als\n"))
+    (let* ((r1 (sys-exec (list cc "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" (cat bad ".als") "--out-elf" o) ""))
+           (r2 (sys-exec (list cc "--call" "xa-compile-air-m4b-elf-packed" "--aln-manifest" (cat d "/dup/bad.man") "--out-elf" o) ""))
+           (r3 (sys-exec (ax-obj-argv cc (list "--target" "x86-64-linux" "--file" (cat bad ".als") "--out-obj" o)) ""))
+           (t1 (cat (nth 1 r1) (nth 2 r1))) (t2 (cat (nth 1 r2) (nth 2 r2))) (t3 (cat (nth 1 r3) (nth 2 r3))))
+      (ax-check "malformed selected twin reports ambiguity before parse error"
+        (and (not (fx= (nth 0 r1) 0)) (s/contains t1 "ambiguous Alien source") (not (s/contains t1 "Unclosed"))
+             (not (fx= (nth 0 r2) 0)) (s/contains t2 "ambiguous Alien source") (not (s/contains t2 "Unclosed"))
+             (not (fx= (nth 0 r3) 0)) (s/contains t3 "ambiguous Alien source") (not (s/contains t3 "Unclosed"))
+             (not (sh/file-p o)))))
+    (ax-ok "mkdir cmt" (list "mkdir" cdir))
+    (write-file (cat cdir "/# comment.als") "(def main () 9)\n")
+    (write-file (cat cdir "/# comment.aln") "(def main () 8)\n")
+    (write-file (cat cdir "/m.txt") (cat "# comment.aln\n  # comment.als \n" lone "\n"))
+    (ax-ok "manifest comment sibling"
+      (list "/bin/sh" "-c" "cd \"$1\" && exec \"$2\" --call xa-compile-air-m4b-elf-packed --aln-manifest m.txt --out-elf out.elf" "_" cdir cc))
+    (ax-check "manifest # comment.aln beside # comment.als does not falsely fail"
+      (equal (ax-run-main (cat cdir "/out.elf")) "42"))
+    (ax-ok "mkdir bare" (list "mkdir" bdir))
+    (write-file (cat bdir "/.als") "(def main () 1)\n")
+    (write-file (cat bdir "/.aln") "(def main () 2)\n")
+    (ax-ambiguous "bare .als (--aln-file-arg)"
+      (list "/bin/sh" "-c" "cd \"$1\" && exec \"$2\" --call xa-compile-air-m4b-elf-packed --aln-file-arg .als --out-elf out" "_" bdir cc) "" (cat bdir "/out"))
+    (ax-ambiguous "./.als (--aln-file-arg)"
+      (list "/bin/sh" "-c" "cd \"$1\" && exec \"$2\" --call xa-compile-air-m4b-elf-packed --aln-file-arg ./.als --out-elf out" "_" bdir cc) "./" (cat bdir "/out"))
+    (ax-ambiguous "bare .als (--file)"
+      (list "/bin/sh" "-c" "cd \"$1\" && exec \"$2\" --call xa-compile-air-obj-cli -- --target x86-64-linux --file .als --out-obj out" "_" bdir cc) "" (cat bdir "/out"))
+    (ax-ambiguous "./.als (--file)"
+      (list "/bin/sh" "-c" "cd \"$1\" && exec \"$2\" --call xa-compile-air-obj-cli -- --target x86-64-linux --file ./.als --out-obj out" "_" bdir cc) "./" (cat bdir "/out"))
+    (ax-ok "symlink loop" (list "/bin/sh" "-c" "cd \"$1\" && ln -s loop_b loop_a && ln -s loop_a loop_b" "_" (cat d "/dup")))
+    (let* ((lp (cat d "/dup/loop_a/x.als"))
+           (re1 (sys-exec (list cc "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" lp "--out-elf" o) ""))
+           (re2 (sys-exec (ax-obj-argv cc (list "--target" "x86-64-linux" "--file" lp "--out-obj" o)) "")))
+      (ax-check "failed twin lstat (ELOOP) fails closed"
+        (and (not (fx= (nth 0 re1) 0)) (s/contains (cat (nth 1 re1) (nth 2 re1)) "cannot stat Alien source twin")
+             (not (fx= (nth 0 re2) 0)) (s/contains (cat (nth 1 re2) (nth 2 re2)) "cannot stat Alien source twin"))))
+    (let* ((miss (cat d "/dup/only_aln")) (_ (write-file (cat miss ".aln") "(def main () 1)\n"))
+           (rm (sys-exec (list cc "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" (cat miss ".als") "--out-elf" o) "")))
+      (ax-check "missing selected file beside existing twin reports I/O error, not ambiguity"
+        (and (not (fx= (nth 0 rm) 0)) (not (s/contains (cat (nth 1 rm) (nth 2 rm)) "ambiguous Alien source")))))
+    (ax-check "--jit-aln executes lone .als"
+      (equal (s/trim (ax-ok "jit-aln lone .als" (list cc "--jit-aln" lone "--call" "main"))) "42"))
+    (cond
+      ((stringp bash)
+       (let* ((po (cat d "/dup/ps.elf"))
+              (_ (ax-ok "procsub manifest lone .als"
+                   (list bash "-c" "exec \"$1\" --call xa-compile-air-m4b-elf-packed --aln-manifest <(printf '%s\\n' \"$2\") --out-elf \"$3\"" "_" cc lone po)))
+              (pb (cat d "/dup/ps_bad.elf"))
+              (rb (sys-exec (list bash "-c" "exec \"$1\" --call xa-compile-air-m4b-elf-packed --aln-manifest <(printf '%s\\n' \"$2\") --out-elf \"$3\"" "_" cc (cat d "/dup/app.als") pb) "")))
+         (ax-check "process-substitution --aln-manifest <(printf ...) works and enforces twin guard"
+           (and (equal (ax-run-main po) "42") (not (fx= (nth 0 rb) 0))
+                (s/contains (cat (nth 1 rb) (nth 2 rb)) "ambiguous Alien source") (not (sh/file-p pb))))))
+      ((equal (sh/getenv "ALIEN_NO_SKIP") "1")
+       (error "[FAIL] bash not found under ALIEN_NO_SKIP=1"))
+      (t
+       (progn (print "[SKIP] process-substitution manifest: bash not found") t)))))
+
+;; Send one request line to the compile daemon on `sock` and return its reply line.
+(def- ax-rpc ((sock str) (line str)) -> str !net
+  (let* ((fd (unix-connect sock)) (_ (unix-write-bounded fd (cat line "\n") 5000)) (r (unix-read-line-bounded fd 1048576 30000)))
+    (unix-close fd)
+    (if (stringp r) (s/trim r) (error "[FAIL] compile daemon gave no reply"))))
+
+;; Compile daemon route: a lone `.als` compiles, and the ambiguous pair at `q` (direct or via manifest) is refused.
+(def- ax-dup-daemon ((cc str) (d str) (q str) (lone str)) -> bool (!io !exec !net !fs-ro)
+  (let* ((sock (cat d "/s")) (out (cat q ".out"))
+         (_ (ax-ok "daemon start"
+              (list "/bin/sh" "-c"
+                "timeout 60 \"$1\" --call xa-unix-daemon-serve-air --arg \"$2\" >/dev/null 2>&1 </dev/null & i=0; until [ -S \"$2\" ]; do i=$((i+1)); [ $i -lt 400 ] || exit 1; sleep 0.05; done"
+                "_" cc sock)))
+         (id (ax-rpc sock "(identity)"))
+         (req (lambda (src man)
+                (ax-rpc sock
+                  (cat "(compile-v2 \"" src "\" \"" out "\" \"all\" t t nil nil nil " man " nil \"" (sub id 5 (len id)) "\" \"" d "\" nil)"))))
+         (r1 (req (cat q ".als") "nil")) (r2 (req (cat d "/dup/m.txt") "t")) (clean (not (sh/file-p out)))
+         (r3 (req lone "nil")) (built (sh/file-p out)) (_q (ax-rpc sock "(quit)")))
+    (ax-check "ambiguous twin rejected: compile daemon, file and manifest"
+      (and clean (s/contains r1 "ERR ") (s/contains r1 "ambiguous Alien source") (s/contains r2 "ambiguous Alien source")))
+    (ax-check "compile daemon builds a lone .als" (and (s/contains r3 "OK ") built))))
+
+;; Section 5: twins fail closed on every route, then build again once one spelling is gone.
+(def- ax-sec-dup ((cc str) (d str)) -> bool (!io !exec !fs !net)
+  (let* ((p (cat d "/dup/leaf")) (q (cat d "/dup/app")) (o (cat d "/dup/out"))
+         (fs-argv (lambda (ext) (ax-obj-argv cc (list "--target" "x86-64-none" "--file" (cat p "." ext) "--out-obj" o)))))
+    (write-file (cat p ".als") (ax-leaves))
+    (write-file (cat p ".aln") (ax-leaves))
+    (write-file (cat q ".als") "(def main () 1)\n")
+    (write-file (cat q ".aln") "(def main () 2)\n")
+    (write-file (cat d "/dup/m.txt") (cat q ".als\n"))
+    (write-file (cat d "/dup/pad.txt") (cat "# padded entry\n  " q ".als \n"))
+    (ax-ambiguous "Typed Alien-S --file .als" (fs-argv "als") p o)
+    (ax-ambiguous "Typed Alien-S --file .aln" (fs-argv "aln") p o)
+    (ax-dup-hosted cc d q o)
+    (ax-dup-stdio-daemon cc d q (cat d "/als/app.als"))
+    (ax-dup-daemon cc d q (cat d "/als/app.als"))
+    (ax-dup-edges cc d (cat d "/als/app.als"))
+    (ax-ok "rm" (list "rm" (cat p ".aln") (cat q ".aln")))
+    (ax-ok "mkdir target" (list "mkdir" (cat d "/dup/dir_target")))
+    (ax-ok "ln -s dir" (list "ln" "-s" (cat d "/dup/dir_target") (cat p ".aln")))
+    (ax-ok "ln -s dir hosted" (list "ln" "-s" (cat d "/dup/dir_target") (cat q ".aln")))
+    (ax-ambiguous "symlink-to-directory twin (--file)" (fs-argv "als") p o)
+    (ax-ambiguous "symlink-to-directory twin (--aln-file-arg)"
+      (list cc "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" (cat q ".als") "--out-elf" o) q o)
+    (ax-ok "rm symlinks" (list "rm" (cat p ".aln") (cat q ".aln")))
+    (ax-ok "mkdir" (list "mkdir" (cat p ".aln")))
+    (ax-ok "lone .als with a real directory twin" (fs-argv "als"))
+    (ax-check "a real directory twin is not a conflict" (sh/file-p o))
+    (ax-ok "rm out" (list "rm" o))
+    (ax-ok "lone app.als" (list cc "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" (cat q ".als") "--out-elf" o))
+    (ax-check "removing one spelling clears the error" (equal (ax-run-main o) "1"))))
+
+;; Build `src` through private XAO cache `xc`; returns `main`'s output.
+(def- ax-xao-run ((cc str) (cli str) (src str) (xc str) (out str)) -> str !exec
+  (ax-ok "xao build" (list cli "--compiler" cc "--file" src "--bin" out "--xao-cache" xc))
+  (ax-run-main out))
+
+;; Sorted names of the user units (`o<hash>_*` prefixed by the unit name `xu`) in cache dir `xc`.
+(def- ax-xao-units ((xc str)) -> str !exec
+  (ax-ok "xao ls" (list "/bin/sh" "-c" "cd \"$1\" && ls -i | grep ' xu_.*[.]xao2$' | sort" "_" xc)))
+
+;; Section 6: XAO cache reuse and invalidation on an `.als` source.
+(def- ax-sec-xao ((cc str) (cli str) (d str)) -> bool (!io !exec !fs)
+  (let* ((src (cat d "/xao/xu.als")) (xc (cat d "/xc")) (out (cat d "/xao/xu"))
+         (_ (write-file src "(def main () 41)\n"))
+         (v1 (ax-xao-run cc cli src xc out)) (u1 (ax-xao-units xc)) (b1 (ax-bytes out))
+         (v2 (ax-xao-run cc cli src xc out)) (u2 (ax-xao-units xc)))
+    (ax-check "XAO cold build of .als" (and (equal v1 "41") (fx> (len u1) 0)))
+    (ax-check "XAO warm build reuses the .als unit" (and (equal v2 "41") (equal u1 u2) (equal b1 (ax-bytes out))))
+    (write-file src "(def main () 42)\n")
+    (ax-check "XAO rebuilds an edited .als" (and (equal (ax-xao-run cc cli src xc out) "42") (not (equal u1 (ax-xao-units xc)))))))
+
+;; Run every section in private scratch dir `d`.
+(def- ax-run-all ((d str)) -> bool (!io !exec !fs !net)
+  (let ((cc (ax-bin "ALIEN_COMPILER" "build/alien-compiler")) (cli (ax-bin "ALIEN_BIN" "build/alien")))
+    (ax-ok "mkdir" (list "/bin/sh" "-c" "umask 077; cd \"$1\" && mkdir als aln man mc lib dup xao xc xmod" "_" d))
+    (ax-sec-leaves cc cli d)
+    (ax-sec-xmod cc d)
+    (ax-sec-hosted cc d)
+    (ax-sec-manifest cc d)
+    (ax-sec-lib-dir cc cli d)
+    (ax-sec-dup cc d)
+    (ax-sec-xao cc cli d)))
+
+;; Suite entry point; every artifact stays in one private scratch directory.
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !exec !net !try)
+  (sh/with-temp-dir "alien-s-als-ext" (lambda ((d str)) (progn (ax-run-all d) (print "alien_s_als_extension_test: ALL PASSED") 0))))

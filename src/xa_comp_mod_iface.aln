@@ -1535,8 +1535,8 @@
   (cond ((equal dir ".") rel) ((equal dir "/") (cat "/" rel)) (t (cat dir (cat "/" rel)))))
 ;; Check via `sys-stat` whether a path exists and is a regular file (rejects directories, FIFOs, sockets, and devices).
 (def- xa-uxd-regfile-p (p) !fs-ro (let ((st (sys-stat p))) (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768))))
-;; Parse a newline-delimited manifest file (ignoring comments/blanks) and parse all referenced `.aln` source files.
-(def- xa-uxd-man-loop (text pos n mdir acc) !fs-ro
+;; Parse a newline-delimited manifest file (ignoring comments/blanks) and parse all referenced `.aln`/`.als` source files.
+(def- xa-uxd-man-loop (text pos n mdir acc) (!fs-ro !try)
   (if (>= pos n)
     (cons t (reverse acc))
     (let* ((nl (string-find text "\n" pos))
@@ -1550,10 +1550,10 @@
                (fpath (if (equal (char-code-at entry 0) 47) entry (xa-uxd-join-path mdir entry))))
           (if (null (xa-uxd-regfile-p fpath))
             (cons nil (cat "manifest entry not found: " entry))
-            (let ((pforms (xa-std-parse-lisp (read-file fpath))))
+            (let ((pforms (xa-std-parse-lisp (read-file (xa-src-one fpath)))))
               (xa-uxd-man-loop text nxt n mdir (xa-rev-prepend pforms acc)))))))))
 ;; Load and parse all source files listed in a compiler-daemon manifest file.
-(def- xa-uxd-read-manifest (mpath cwd) !fs-ro
+(def- xa-uxd-read-manifest (mpath cwd) (!fs-ro !try)
   (if (null (xa-uxd-regfile-p mpath))
     (cons nil (cat "manifest file not found: " mpath))
     (let ((text (read-file mpath))) (xa-uxd-man-loop text 0 (len text) cwd nil))))
@@ -1583,7 +1583,7 @@
 (def- xa-uxd-absolute-path-p (path) (and (stringp path) (> (len path) 0) (equal (char-code-at path 0) 47)))
 ;; Validate a 13- or 14-element `compile-v2` daemon request (compiler binary fingerprint and absolute paths) and
 ;; read/parse its source or manifest.
-(def- xa-uxd-read-compile-req (req fingerprint) !fs
+(def- xa-uxd-read-compile-req (req fingerprint) (!fs !try)
   (let ((rlen (xa-list-len req)))
     (cond
       ((or (and (not (equal rlen 13)) (not (equal rlen 14))) (not (equal (nth 11 req) fingerprint)))
@@ -1598,7 +1598,7 @@
             (cons nil "refusing symlink or non-regular output path"))
            (is-man (xa-uxd-read-manifest src-path (nth 12 req)))
            ((null (xa-uxd-regfile-p src-path)) (cons nil "file not found"))
-           (t (cons t (xa-std-parse-lisp (read-file src-path))))))))))
+           (t (cons t (xa-std-parse-lisp (read-file (xa-src-one src-path)))))))))))
 ;; Compile the `(forms . privmap)` of `xa-expand-user-macros-try` for a daemon `compile-v2` request through the AIR
 ;; x86-64 pipeline (request caps, shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold
 ;; `alien` build) and write the ELF.
