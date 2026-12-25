@@ -116,7 +116,7 @@
          (work (if (pairp args) (car args) "build/t14_vecn_bce_airl_test"))
          (alien (env-or "ALIEN" "build/alien"))
          (irv (env-or "IRV" "build/alien-ir-verify"))
-         (rdir (regress-bucket-dir (env-or "REGRESS_DIR" "tests/regress") "t14"))
+         (rdir (regress-bucket-dir (env-or "REGRESS_DIR" "tests/regress") "t14/vec_make_and_bce"))
          (_m (sh/mkdir-p work))
          (f1 (check-ir-all alien rdir work (corpus) 0))
          (f2 (if (sh/exec-p irv)

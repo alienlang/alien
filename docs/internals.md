@@ -1222,7 +1222,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   methods with compound or parameterized headers and trait default bodies (run-time narrowing still covers
   them); the capability table is a hand-kept mirror of the compiler's; and the static audit does not model
   effects of lambdas a definition creates and passes on, rigid effect variables, heterogeneous vector
-  literals or `!vec`. 125 of 147 `tests/regress/t12/t12_*.aln` cases still omit `eval` in their mode header.
+  literals or `!vec`. 125 of 147 `tests/regress/t12/*/t12_*.aln` cases still omit `eval` in their mode header.
 - **`alien-eval` and the Wave-T15 static audit**: the evaluator runs a whole-program Wave-T15 audit
   ([`tools/eval/xa_eval_t15.aln`](../tools/eval/xa_eval_t15.aln),
   [`tools/eval/xa_eval_t15_rec.aln`](../tools/eval/xa_eval_t15_rec.aln)) that types struct accessor results,
@@ -1233,7 +1233,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   type variable returned at a scalar return type. The audit runs only for programs that use a Wave-T15
   construct (`record`, `:where`, `:type` or a multi-parameter trait), and it does not model negative effect
   claims, `has` / `del` narrowing through rows, open-type trait resolution, constraint entailment, generic
-  struct constructor instantiation or `pvec-push` chains, so 65 of 181 `tests/regress/t15/t15*.aln` cases
+  struct constructor instantiation or `pvec-push` chains, so 65 of 181 `tests/regress/t15/*/t15*.aln` cases
   still omit `eval` from their mode header (9 of them `*_live` or XAO cases that need the compiler).
 
 - **What the struct-write seal covers**: `vec-set` / `put` into a value whose *static* type is a declared

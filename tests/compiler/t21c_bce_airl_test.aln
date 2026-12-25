@@ -289,7 +289,7 @@
          (comp-env (env-or "COMPILER" ""))
          (comp-bin (if (equal comp-env "") "build/alien-compiler" comp-env))
          (irv (env-or "IRV" "build/alien-ir-verify"))
-         (rdir (regress-bucket-dir (env-or "REGRESS_DIR" "tests/regress") "t21b-t21d"))
+         (rdir (regress-bucket-dir (env-or "REGRESS_DIR" "tests/regress") "t21b-t21d/vecn_bce"))
          (qemu (find-qemu))
          (_m (sh/mkdir-p work))
          (_q (if (equal qemu "") (print "[SKIP] aarch64 runtime parity: qemu-aarch64 not found") nil))

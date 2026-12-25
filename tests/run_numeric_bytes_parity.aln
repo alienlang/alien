@@ -106,13 +106,17 @@
       (check-result label (invoke (append (list "build/alien-air-eval" "--file" ir "--call" "main") args)) expected trap)
       1)))
 
+;; The byte-string fixtures and the numeric fixtures live in separate corpus folders.
+(def fixture-dir (name)
+  (if (= (string-find name "bytes_" 0) 0) "tests/regress/r1-r10/bytes" "tests/regress/r1-r10/numeric"))
+
 ;; Read one regression oracle and exercise both interpreter levels in addition to compiled execution.
 (def run-fixtures (cases work qemu errors) (!io !fs-ro !exec)
   (if (null cases)
     errors
     (let* ((spec (car cases))
            (name (car spec))
-           (path (cat "tests/regress/r1-r10/r3_" name))
+           (path (cat (fixture-dir name) "/r3_" name))
            (src (cat path ".aln"))
            (expected (first-line (read-file (cat path ".expected"))))
            (n-native (run-native (native-modes) src work qemu name expected 0))

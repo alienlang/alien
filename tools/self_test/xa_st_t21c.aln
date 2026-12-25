@@ -42,7 +42,7 @@
 ;; Inspects the live -O2 AIR of one guard fixture before relying on its runtime result.
 (def xat-t21c-guard-case (cfg dual) (!fs-ro !exec)
   (let* ((stem (if dual "dual" "cw_rewrap"))
-         (src (xat-t21c-rg-path (get cfg "regress-dir") "t21b-t21d" (cat "t21c_ret_only_guard_" (cat stem "_trap.aln"))))
+         (src (xat-t21c-rg-path (get cfg "regress-dir") "t21b-t21d/vecn_return_guards" (cat "t21c_ret_only_guard_" (cat stem "_trap.aln"))))
          (argv (list (get cfg "cli") "--compiler" (get cfg "compiler") "-O2" "--emit-air" "--file" src))
          (ex (sys-exec argv "")))
     (cond
