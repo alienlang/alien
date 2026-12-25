@@ -1162,7 +1162,8 @@
   (run-modes-call repo-dir alien (cat "deflate " label " " path) "tests/stdlib/codec/deflate_test.aln"
     (list "--strict-types" "--caps" "none") fn (list "--file-arg" path) "ALL_TESTS_PASSED" (list 'o2 'o1gc) tally))
 
-;; Runs each ALIEN_MAX_HEAP=50000000 + --gc-stats OOM gate tuple (fn max-peak-live max-alloc-bytes max-ms) against prebuilt bin.
+;; Runs each ALIEN_MAX_HEAP=50000000 --gc-stats OOM gate (fn max-live max-alloc max-ms [live-key]) on prebuilt bin;
+;; live-key defaults to PEAK_LIVE= (last-GC survivors, may be 0), and a TRUE_PEAK_LIVE= case must print it above 0.
 (def- run-deflate-oom-list (repo-dir bin cases tally) (!io !exec)
   (if (null cases)
     tally
@@ -1171,6 +1172,7 @@
            (max-live (nth 1 c))
            (max-alloc (nth 2 c))
            (max-ms (nth 3 c))
+           (key (if (fx> (len c) 4) (nth 4 c) "PEAK_LIVE="))
            (desc (cat "deflate ALIEN_MAX_HEAP=50000000 " fn))
            (t0 (sys-time-ns))
            (res (sh/exec-in-dir repo-dir (list (cons "ALIEN_MAX_HEAP" "50000000"))
@@ -1178,16 +1180,16 @@
            (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
            (rc (at res 0))
            (out (cat (at res 1) (at res 2)))
-           (peak (stat-figure out "PEAK_LIVE="))
+           (peak (stat-figure out key))
            (alloc (stat-figure out "ALLOC_BYTES="))
            (ok (and (fx= rc 0) (s/contains out "OOM_GATE_OK")
-                    (fx>= peak 0) (fx<= peak max-live)
+                    (fx>= peak (if (s/contains key "TRUE_") 1 0)) (fx<= peak max-live)
                     (fx> alloc 0) (fx<= alloc max-alloc)
                     (or (fx<= max-ms 0) (fx<= ms max-ms)))))
       (if ok
-        (print (cat "[PASS] " desc " (PEAK_LIVE=" (str peak) " ALLOC_BYTES=" (str alloc) " ms=" (str ms) ")"))
+        (print (cat "[PASS] " desc " (" key (str peak) " ALLOC_BYTES=" (str alloc) " ms=" (str ms) ")"))
         (progn
-          (print (cat "[FAIL] " desc ": rc=" (str rc) " PEAK_LIVE=" (str peak) "/" (str max-live)
+          (print (cat "[FAIL] " desc ": rc=" (str rc) " " key (str peak) "/" (str max-live)
                       " ALLOC_BYTES=" (str alloc) "/" (str max-alloc) " ms=" (str ms) "/" (str max-ms)))
           (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)))
       (run-deflate-oom-list repo-dir bin (cdr cases)
@@ -1212,7 +1214,7 @@
               (list "oom-j8-r3" 12000000 26000000 0)
               (list "oom-n226" 12000000 46000000 0)
               (list "oom-n748-corrupt" 12000000 28000000 0)
-              (list "oom-300k-16m-stored" 24000000 108000000 0)
+              (list "oom-300k-16m-stored" 38000000 108000000 0 "TRUE_PEAK_LIVE=")
               (list "oom-gz-grow-16m" 26000000 98000000 0)
               (list "oom-sticky-rescan" 4000000 16000000 0)
               (list "oom-gz-grow-quad" 46000000 120000000 0)
