@@ -232,8 +232,134 @@
          (fx= (cc/cbor-validate (fill-vf (u8-vec-make 55 0) 0 6) 0 55 128 10000 t t) 55)
          (fx= (cc/cbor-validate (fill-vf (u8-vec-make 568 0) 0 63) 0 568 128 10000 t t) -2))))
 
+(def- lcg-next ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+;; Biased CBOR-token byte palette (plus 25% raw 0..255 noise) so differential trials cover both valid and invalid CBOR.
+(def- cbor-bias-byte ((r i64)) -> i64
+  (let ((sel (fxand r 31)))
+    (if (fx>= sel 24)
+      (fxand (fxshr r 5) 255)
+      (case sel
+        (0 0) (1 1) (2 2) (3 24) (4 32) (5 33) (6 64) (7 65)
+        (8 96) (9 97) (10 98) (11 128) (12 129) (13 130) (14 159) (15 160)
+        (16 161) (17 162) (18 191) (19 192) (20 244) (21 246) (22 249) (else 255)))))
+
+(def- fill-lcg ((out !u8-vec) (i i64) (n i64) (st i64)) -> (pair u8-vec i64)
+  (if (fx>= i n) (cons out st)
+    (let ((ns (lcg-next st)))
+      (fill-lcg (u8-vec-set out i (cbor-bias-byte (fxshr ns 12))) (fx+ i 1) n ns))))
+
+(def- flip-u8-at ((src u8-vec) (idx i64) (mask i64)) -> u8-vec
+  (let* ((n (u8-vec-len src))
+         ((cp !u8-vec) (u8-vec-make n 0))
+         (out (fill-copy src cp 0 n)))
+    (u8-vec-set out idx (fxxor (u8-vec-ref src idx) mask))))
+
+(def- fill-copy ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (fill-copy src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1) n)))
+
+;; Differential parity between cbor_checked (det=t) and data.cbor (deterministic) over byte-flips + truncations.
+(def- diff-flip-loop ((src u8-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((fl (flip-u8-at src i 1))
+           (fl2 (flip-u8-at src i 128))
+           (ok1 (eq (cc/cbor-valid? fl 0 n 64 4096 t)
+                    (res/ok-p (cb/cbor-decode-deterministic (bytes-from-tvec fl 0 n)))))
+           (ok2 (eq (cc/cbor-valid? fl2 0 n 64 4096 t)
+                    (res/ok-p (cb/cbor-decode-deterministic (bytes-from-tvec fl2 0 n)))))
+           (ok3 (or (fx= i 0)
+                    (eq (cc/cbor-valid? src 0 i 64 4096 t)
+                        (res/ok-p (cb/cbor-decode-deterministic (bytes-from-tvec src 0 i)))))))
+      (if (and ok1 ok2 ok3) (diff-flip-loop src (fx+ i 1) n) nil))))
+
+;; 400 biased-palette LCG random wire payloads checking det & non-det parity between cbor_checked and data.cbor,
+;; asserting a healthy fraction of valid CBOR items actually decode on both engines (>= 30 det, >= 35 std).
+(def- diff-lcg-loop ((k i64) (st i64) (nondet-opts cb/CborOpts) (det-oks i64) (std-oks i64)) -> bool
+  (if (fx<= k 0)
+    (and (fx>= det-oks 30) (fx>= std-oks 35))
+    (let* ((s1 (lcg-next st))
+           (n (if (fx= (fxand s1 1) 0)
+                (fx+ 1 (fxmod (fxshr s1 8) 4))
+                (fx+ 1 (fxmod (fxshr s1 8) 8))))
+           (pr (fill-lcg (u8-vec-make n 0) 0 n s1))
+           (buf (car pr)) (s2 (cdr pr))
+           (raw (bytes-from-tvec buf 0 n))
+           (c-det (cc/cbor-valid? buf 0 n 64 4096 t))
+           (d-det (res/ok-p (cb/cbor-decode-deterministic raw)))
+           (c-std (cc/cbor-valid? buf 0 n 64 4096 nil))
+           (d-std (res/ok-p (cb/cbor-decode-opts raw nondet-opts))))
+      (if (and (eq c-det d-det) (eq c-std d-std))
+        (diff-lcg-loop (fx- k 1) s2 nondet-opts
+          (if c-det (fx+ det-oks 1) det-oks)
+          (if c-std (fx+ std-oks 1) std-oks))
+        nil))))
+
+(def- rep-str-u8 ((out !u8-vec) (pat u8-vec) (wp i64) (cnt i64)) -> !u8-vec
+  (if (fx<= cnt 0) out
+    (let ((pn (u8-vec-len pat)))
+      (rep-str-u8 (copy-pat out wp pat 0 pn) pat (fx+ wp pn) (fx- cnt 1)))))
+
+(def- copy-pat ((out !u8-vec) (wp i64) (pat u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (copy-pat (u8-vec-set out (fx+ wp i) (u8-vec-ref pat i)) wp pat (fx+ i 1) n)))
+
+;; Wave 2 hostile-input CVE suite: all-MT non-minimal heads, IEEE-754 subnormal narrowing,
+;; 64-bit OOM bombs, split-UTF8 indef chunks, >=256B fast-entry parity, and 450+ deterministic mutations.
+(def- test-hostile-cve-and-mutations () -> bool
+  (let* ((nondet-opts (cb/cboropts-with-reject-duplicate-keys? (cb/cbor-default-opts) nil))
+         (no-indef (cb/cboropts-with-allow-indefinite? (cb/cbor-default-opts) nil))
+         ;; Build >=256B fast-entry array of 16 5-pair 2B-key maps (337B) + hostile variants
+         (m-ok (u8-hex "a56261610062616201626163026261640362616504"))
+         (m-nonmin (u8-hex "a5626161006261620162616302626164036261651804"))
+         (m-badk (u8-hex "a56261610062616201626163026261640362c08004"))
+         (a-ok (rep-str-u8 (u8-vec-set (u8-vec-make 337 0) 0 144) m-ok 1 16))
+         ((a-nm0 !u8-vec) (rep-str-u8 (u8-vec-set (u8-vec-make 338 0) 0 144) m-ok 1 15))
+         (a-nm (copy-pat a-nm0 316 m-nonmin 0 22))
+         ((a-bk0 !u8-vec) (rep-str-u8 (u8-vec-set (u8-vec-make 337 0) 0 144) m-ok 1 15))
+         (a-bk (copy-pat a-bk0 316 m-badk 0 21))
+         (s-ok (bytes-from-tvec a-ok 0 337))
+         (s-nm (bytes-from-tvec a-nm 0 338))
+         (s-bk (bytes-from-tvec a-bk 0 337))
+         (fix1 (u8-hex "a3016449455446028300f93c00fb3ff199999999999a62c3bc81f5"))
+         (fix2 (u8-hex "c074323031332d30332d32315432303a30343a30305a"))
+         (fix3 (u8-hex "a281f90000008201f9800000")))
+    (and
+      ;; Non-minimal heads across all major types 0..6 + IEEE-754 subnormal/NaN/Inf narrowing boundaries
+      (check-nondet-only-list
+        (list (cons "3800" -5) (cons "3817" -5) (cons "3900ff" -5) (cons "3a0000ffff" -5)
+              (cons "5800" -5) (cons "590000" -5) (cons "7800" -5) (cons "790000" -5)
+              (cons "9800" -5) (cons "990000" -5) (cons "b800" -5) (cons "b90000" -5)
+              (cons "d80000" -5) (cons "d900ff00" -5)
+              ;; f32 exact match for f16 subnormal 2^-24 (fa 33800000), -0.0, -Inf, -qNaN
+              (cons "fa33800000" -5) (cons "fa80000000" -5) (cons "faff800000" -5) (cons "faffc00000" -5)
+              ;; f64 exact match for f32 subnormal 2^-149 (fb 36a0000000000000), +0.0, -0.0, +Inf, -Inf
+              (cons "fb36a0000000000000" -5) (cons "fb0000000000000000" -5)
+              (cons "fb8000000000000000" -5) (cons "fb7ff0000000000000" -5) (cons "fbfff0000000000000" -5)))
+      ;; Canonical subnormal boundaries just outside narrower IEEE-754 format MUST ACCEPT in det mode
+      (check-det-ok-list (list "fa33000000" "fb3690000000000000" "f90001" "f98001"))
+      ;; 64-bit pre-allocation OOM bombs, split-UTF8 indef chunks, odd indef map, break in def container
+      (check-err-list nil
+        (list (cons "5bffffffffffffffff" -1) (cons "7bffffffffffffffff" -1)
+              (cons "9bffffffffffffffff" -1) (cons "bbffffffffffffffff" -1)
+              (cons "5a7fffffff" -1) (cons "7a7fffffff" -1) (cons "ba7fffffff" -1)
+              (cons "7f61c361bcff" -7) (cons "7f7fffff" -4) (cons "a101ff" -4)
+              (cons "c0ff" -4) (cons "bf6161016162ff" -4)))
+      ;; >=256B fast-entry parity + allow-indefinite?=nil enforcement
+      (cc/cbor-valid? a-ok 0 337 64 4096 t) (res/ok-p (cb/cbor-decode-deterministic s-ok))
+      (fx= (cc/cbor-validate a-nm 0 338 64 4096 t t) -5) (res/err-p (cb/cbor-decode-deterministic s-nm))
+      (fx= (cc/cbor-validate a-bk 0 337 64 4096 nil t) -7) (res/err-p (cb/cbor-decode s-bk))
+      (res/err-p (cb/cbor-decode-opts (cat s-ok (bytes-byte 0)) (cb/cbor-default-opts)))
+      (res/err-p (cb/cbor-decode-opts (bytes-from-tvec (u8-hex "9fff") 0 2) no-indef))
+      (res/err-p (cb/cbor-decode-opts (bytes-from-tvec (u8-hex "bfff") 0 2) no-indef))
+      ;; Exhaustive single-byte flips (0x01 and 0x80) + prefix truncations + 400 biased LCG differential trials
+      (diff-flip-loop fix1 0 (u8-vec-len fix1))
+      (diff-flip-loop fix2 0 (u8-vec-len fix2))
+      (diff-flip-loop fix3 0 (u8-vec-len fix3))
+      (diff-lcg-loop 400 1337 nondet-opts 0 0))))
+
 (def main () -> str
   (if (and (test-rfc8949-appendix-a) (test-nondet-and-negatives) (test-budgets-and-prefix)
-           (test-encoders-and-reuse-stack) (test-sz-stack-and-scaling))
+           (test-encoders-and-reuse-stack) (test-sz-stack-and-scaling)
+           (test-hostile-cve-and-mutations))
     "CBOR_CHECKED_OK rfc8949+det+diff ALL_TESTS_PASSED"
     "CBOR_CHECKED_FAIL"))

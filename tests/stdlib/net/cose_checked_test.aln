@@ -304,6 +304,126 @@
       (fx= (cose/cose-validate-sign1 msg-lin 0 (u8-vec-len msg-lin) 1 1 1024) (u8-vec-len msg-lin))
       (fx= (cose/cose-validate-sign1 msg-hit 0 (u8-vec-len msg-hit) 1 1 1024) -7))))
 
+(def- lcg-next ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+(def- u8-copy-loop ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (u8-copy-loop src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1) n)))
+
+(def- u8-flip ((src u8-vec) (idx i64) (mask i64)) -> u8-vec
+  (let ((n (u8-vec-len src)))
+    (u8-vec-set (u8-copy-loop src (u8-vec-make n 0) 0 n) idx (fxxor (u8-vec-ref src idx) mask))))
+
+;; Asserted fail-closed check: every prefix truncation 0..n-1 of msg MUST return rc < 0.
+(def- cose-trunc-loop ((msg u8-vec) (i i64) (n i64) (is-sign1 bool) (fl i64) (mask i64)) -> bool
+  (if (fx>= i n) t
+    (let ((rt (if is-sign1 (cose/cose-validate-sign1 msg 0 i fl mask 4096)
+                (cose/cose-validate-mac0 msg 0 i fl mask 4096))))
+      (if (fx< rt 0) (cose-trunc-loop msg (fx+ i 1) n is-sign1 fl mask) nil))))
+
+;; Asserted fail-closed check: flipping bit 0 or bit 7 of any header/framing byte [0..hdr-end) MUST return rc < 0.
+(def- cose-hdr-flip-loop ((msg u8-vec) (i i64) (hdr-end i64) (is-sign1 bool) (fl i64) (mask i64)) -> bool
+  (if (fx>= i hdr-end) t
+    (let* ((n (u8-vec-len msg))
+           (m1 (u8-flip msg i 1))
+           (m2 (u8-flip msg i 128))
+           (r1 (if is-sign1 (cose/cose-validate-sign1 m1 0 n fl mask 4096) (cose/cose-validate-mac0 m1 0 n fl mask 4096)))
+           (r2 (if is-sign1 (cose/cose-validate-sign1 m2 0 n fl mask 4096) (cose/cose-validate-mac0 m2 0 n fl mask 4096))))
+      (if (and (fx< r1 0) (fx< r2 0))
+        (cose-hdr-flip-loop msg (fx+ i 1) hdr-end is-sign1 fl mask)
+        nil))))
+
+;; Crash-only / rc-bounds fuzz: 300 deterministic LCG random byte mutations over valid Sign1/Mac0/CWT envelopes.
+(def- cose-lcg-mut-loop ((k i64) (st i64) (s1 u8-vec) (m0 u8-vec)) -> bool
+  (if (fx<= k 0) t
+    (let* ((s1n (lcg-next st)) (s2n (lcg-next s1n)) (s3n (lcg-next s2n))
+           (pick (fx= (fxand s1n 1) 0))
+           (base (if pick s1 m0))
+           (bn (u8-vec-len base))
+           (idx (fxmod (fxshr s2n 8) bn))
+           (xorv (fx+ 1 (fxmod (fxshr s3n 12) 255)))
+           (mut (u8-flip base idx xorv))
+           (rc (if pick (cose/cose-validate-sign1 mut 0 bn 5 1 4096)
+                 (cose/cose-validate-mac0 mut 0 bn 1 128 4096)))
+           (ok (or (fx= rc bn) (and (fx>= rc -13) (fx<= rc -1)))))
+      (if ok (cose-lcg-mut-loop (fx- k 1) s3n s1 m0) nil))))
+
+;; Wave 2 hostile-input CVE suite: full alg confusion matrix, unmasked crit abuse, non-canonical CBOR,
+;; sig/MAC off-by-1 matrix, asserted header flips + full-message truncations, and 300 crash/rc-bounds mutations.
+(def- test-hostile-cve-and-mutations () -> bool
+  (let* ((cwt-ok (mk-cose 18 (prot-es256) (list 160) (cbor-bstr (cwt-valid-bytes)) (sig-bstr 64)))
+         (m0-ok (mk-cose 17 (prot-hmac256) (list 160) (pay-hi) (sig-bstr 32)))
+         ;; Cross-kind & unknown/huge/non-int alg confusion
+         (s1-alg0 (mk-cose 18 (cbor-bstr (list 161 1 0)) (list 160) (pay-hi) (sig-bstr 64)))
+         (s1-alg-huge (mk-cose 18 (cbor-bstr (list 161 1 27 255 255 255 255 255 255 255 255)) (list 160) (pay-hi) (sig-bstr 64)))
+         (s1-alg-null (mk-cose 18 (cbor-bstr (list 161 1 246)) (list 160) (pay-hi) (sig-bstr 64)))
+         (s1-alg-bstr (mk-cose 18 (cbor-bstr (list 161 1 65 7)) (list 160) (pay-hi) (sig-bstr 64)))
+         (m0-eddsa (mk-cose 17 (prot-eddsa) (list 160) (pay-hi) (sig-bstr 64)))
+         (m0-ps256 (mk-cose 17 (cbor-bstr (list 161 1 56 36)) (list 160) (pay-hi) (sig-bstr 256)))
+         ;; Exhaustive crit abuse: unmasked dup [1,1] with label 3 present (kills crit-bit-set? removal!),
+         ;; self-ref [2], tstr ["a"], negint [-1], kid-in-unprot-only, non-array, valid [1,3,4]
+         (crit-dup (mk-cose 18 (cbor-bstr (list 163 1 38 2 130 1 1 3 0)) (list 160) (pay-hi) (sig-bstr 64)))
+         (crit-self (mk-cose 18 (cbor-bstr (list 162 1 38 2 129 2)) (list 160) (pay-hi) (sig-bstr 64)))
+         (crit-tstr (mk-cose 18 (cbor-bstr (list 162 1 38 2 129 97 97)) (list 160) (pay-hi) (sig-bstr 64)))
+         (crit-neg (mk-cose 18 (cbor-bstr (list 162 1 38 2 129 32)) (list 160) (pay-hi) (sig-bstr 64)))
+         (crit-unp-kid (mk-cose 18 (cbor-bstr (list 162 1 38 2 129 4)) (list 161 4 65 9) (pay-hi) (sig-bstr 64)))
+         (crit-notarr (mk-cose 18 (cbor-bstr (list 162 1 38 2 1)) (list 160) (pay-hi) (sig-bstr 64)))
+         (crit-all3 (mk-cose 18 (cbor-bstr (list 164 1 38 2 131 1 3 4 3 0 4 65 9)) (list 160) (pay-hi) (sig-bstr 64)))
+         (m0-crit (mk-cose 17 (cbor-bstr (list 162 1 5 2 129 1)) (list 160) (pay-hi) (sig-bstr 32)))
+         ;; Non-canonical CBOR in outer array, prot bstr length, alg key/val, custom negint shadowing, depth-6 bomb
+         (nonmin-arr (u8-of (cons 210 (cons 152 (cons 4 (cat-all (list (prot-es256) (list 160) (pay-hi) (sig-bstr 64))))))))
+         (nonmin-prot (mk-cose 18 (list 88 3 161 1 38) (list 160) (pay-hi) (sig-bstr 64)))
+         (nonmin-algv (mk-cose 18 (cbor-bstr (list 161 1 56 6)) (list 160) (pay-hi) (sig-bstr 64)))
+         (sh-negint (mk-cose 18 (cbor-bstr (list 162 1 38 41 1)) (list 161 41 2) (pay-hi) (sig-bstr 64)))
+         (deep-unp (mk-cose 18 (prot-es256) (list 161 10 129 129 129 129 129 129 0) (pay-hi) (sig-bstr 64)))
+         (deep-cwt (mk-cose 18 (prot-es256) (list 160) (cbor-bstr (list 161 1 129 129 129 129 129 129 0)) (sig-bstr 64)))
+         (badutf-unp (mk-cose 18 (prot-es256) (list 161 98 192 128 1) (pay-hi) (sig-bstr 64)))
+         ;; Detached/attached confusion on Mac0 + empty CWT bstr
+         (m0-det (mk-cose 17 (prot-hmac256) (list 160) (list 246) (sig-bstr 32)))
+         (s1-undef (mk-cose 18 (prot-es256) (list 160) (list 247) (sig-bstr 64)))
+         (cwt-emp (mk-cose 18 (prot-es256) (list 160) (list 64) (sig-bstr 64)))
+         ;; Off-by-1 sig/MAC lengths across ES384/ES512/EdDSA/PS256/HMAC256/384/512
+         (es384-95 (mk-cose 18 (cbor-bstr (list 161 1 56 34)) (list 160) (pay-hi) (sig-bstr 95)))
+         (es384-97 (mk-cose 18 (cbor-bstr (list 161 1 56 34)) (list 160) (pay-hi) (sig-bstr 97)))
+         (es512-131 (mk-cose 18 (cbor-bstr (list 161 1 56 35)) (list 160) (pay-hi) (sig-bstr 131)))
+         (es512-133 (mk-cose 18 (cbor-bstr (list 161 1 56 35)) (list 160) (pay-hi) (sig-bstr 133)))
+         (ed-63 (mk-cose 18 (prot-eddsa) (list 160) (pay-hi) (sig-bstr 63)))
+         (ed-65 (mk-cose 18 (prot-eddsa) (list 160) (pay-hi) (sig-bstr 65)))
+         (ps-255 (mk-cose 18 (cbor-bstr (list 161 1 56 36)) (list 160) (pay-hi) (sig-bstr 255)))
+         (ps-513 (mk-cose 18 (cbor-bstr (list 161 1 56 36)) (list 160) (pay-hi) (sig-bstr 513)))
+         (m0-33 (mk-cose 17 (prot-hmac256) (list 160) (pay-hi) (sig-bstr 33)))
+         (m0-47 (mk-cose 17 (cbor-bstr (list 161 1 6)) (list 160) (pay-hi) (sig-bstr 47)))
+         (m0-63 (mk-cose 17 (cbor-bstr (list 161 1 7)) (list 160) (pay-hi) (sig-bstr 63)))
+         ;; Trailing byte on Mac0
+         (m0-trail (u8-of (append (cons 209 (cons 132 (cat-all (list (prot-hmac256) (list 160) (pay-hi) (sig-bstr 32))))) (list 0)))))
+    (and
+      (fx= (v-s1 s1-alg0 1 1023) -9) (fx= (v-s1 s1-alg-huge 1 1023) -9)
+      (fx= (v-s1 s1-alg-null 1 1023) -8) (fx= (v-s1 s1-alg-bstr 1 1023) -8)
+      (fx= (v-m0 m0-eddsa 1 1023) -9) (fx= (v-m0 m0-ps256 1 1023) -9)
+      (fx= (v-s1 crit-dup 9 1) -11) (fx= (v-s1 crit-self 9 1) -11)
+      (fx= (v-s1 crit-tstr 9 1) -11) (fx= (v-s1 crit-neg 9 1) -11)
+      (fx= (v-s1 crit-unp-kid 9 1) -11) (fx= (v-s1 crit-notarr 9 1) -11)
+      (fx= (v-s1 crit-all3 9 1) (u8-vec-len crit-all3))
+      (fx= (v-m0 m0-crit 1 128) -11) (fx= (v-m0 m0-crit 9 128) (u8-vec-len m0-crit))
+      (fx= (v-s1 nonmin-arr 1 1) -2) (fx= (v-s1 nonmin-prot 1 1) -2) (fx= (v-s1 nonmin-algv 1 1) -5)
+      (fx= (v-s1 sh-negint 1 1) -7) (fx= (v-s1 deep-unp 1 1) -6)
+      (fx= (v-s1 deep-cwt 5 1) -10) (fx= (v-s1 badutf-unp 1 1) -2)
+      (fx= (v-m0 m0-det 1 128) -10) (fx= (v-m0 m0-det 3 128) (u8-vec-len m0-det))
+      (fx= (v-s1 s1-undef 3 1) -10) (fx= (v-s1 cwt-emp 5 1) -10)
+      (fx= (v-s1 es384-95 1 2) -12) (fx= (v-s1 es384-97 1 2) -12)
+      (fx= (v-s1 es512-131 1 4) -12) (fx= (v-s1 es512-133 1 4) -12)
+      (fx= (v-s1 ed-63 1 8) -12) (fx= (v-s1 ed-65 1 8) -12)
+      (fx= (v-s1 ps-255 1 16) -12) (fx= (v-s1 ps-513 1 16) -12)
+      (fx= (v-m0 m0-33 1 128) -12) (fx= (v-m0 m0-47 1 256) -12) (fx= (v-m0 m0-63 1 512) -12)
+      (fx= (v-m0 m0-trail 1 128) -4)
+      ;; Asserted fail-closed header/framing flips (28 flips) + full-message truncations (0..n-1)
+      (cose-hdr-flip-loop cwt-ok 0 7 t 5 1)
+      (cose-hdr-flip-loop m0-ok 0 7 nil 1 128)
+      (cose-trunc-loop cwt-ok 0 (u8-vec-len cwt-ok) t 5 1)
+      (cose-trunc-loop m0-ok 0 (u8-vec-len m0-ok) nil 1 128)
+      ;; Crash-only / rc-bounds fuzz: 300 deterministic LCG byte mutations
+      (cose-lcg-mut-loop 300 4242 cwt-ok m0-ok))))
+
 (def main () -> str
   (cond
     ((not (test-valid-sign1-mac0-cwt)) (error "cose_checked_test: valid Sign1/Mac0/CWT failed"))
@@ -311,4 +431,5 @@
     ((not (test-errors-9-to-13)) (error "cose_checked_test: errors -9..-13 failed"))
     ((not (test-encoders-and-spin)) (error "cose_checked_test: encoders/spin failed"))
     ((not (test-mac0-16m-cap-and-linear-merge)) (error "cose_checked_test: mac0/16m-cap/merge failed"))
+    ((not (test-hostile-cve-and-mutations)) (error "cose_checked_test: hostile CVE/mutations failed"))
     (t "COSE_CHECKED_OK ALL_TESTS_PASSED")))

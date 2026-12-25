@@ -14,6 +14,9 @@
 (import x509 :as x509)
 (import x509_verify :as xverify)
 (import x509_crypto :as xc)
+(import os.vault_ssh :as vssh)
+(import os.vault_abi :as abi)
+(import os.vault_store :as vs)
 (import sh :as sh)
 
 ;; ---------------------------------------------------------------------------
@@ -256,13 +259,340 @@
       (chk (equal (verify-err leaf-c root-c "leaf.pqc.test") "") "mixed: ML-DSA-87 root -> Ed25519 leaf verifies")
       (chk (not (equal (verify-err forged-c root-c nil) "")) "mixed: ML-DSA-44 signature under ML-DSA-87 root rejected"))))
 
-;; Run all pure ML-DSA X.509 checks and return accumulated failures.
+;; Deterministic SHA-256 stream RNG for vault_ssh pure hardening checks.
+(def- vssh-rng-loop ((seed str) (lbl str) (n i64) (acc str) (ctr i64)) -> str
+  (if (fx>= (len acc) n) (sub acc 0 n)
+    (vssh-rng-loop seed lbl n (cat acc (crypto/sha256 (cat seed ":" lbl ":" (str ctr)))) (fx+ ctr 1))))
+
+;; Pure deterministic RNG closure for vault_ssh test initialization.
+(def- vssh-rng ((seed str)) -> (fn (i64 str) (r/Result str str))
+  (lambda ((n i64) (lbl str)) -> (r/Result str str) (r/Ok (vssh-rng-loop seed lbl n "" 0))))
+
+;; Verify flipping any header byte [i..hdr-len) of pubkey-wire causes vlt-ssh-build-userauth-blob to reject.
+(def- vssh-hdr-flip-loop ((sid str) (alg str) (wire str) (i i64) (hdr-len i64)) -> bool
+  (cond
+    ((fx>= i hdr-len) t)
+    ((err? (vssh/vlt-ssh-build-userauth-blob sid "alice" alg (flip wire i)))
+     (vssh-hdr-flip-loop sid alg wire (fx+ i 1) hdr-len))
+    (t nil)))
+
+;; Repeat a single byte b count times.
+(def- rep-byte ((b i64) (n i64)) -> str
+  (rep-byte-loop (strbuf-new n) b 0 n))
+
+(def- rep-byte-loop ((sb !strbuf) (b i64) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (rep-byte-loop (strbuf-push-byte! sb b) b (fx+ i 1) n)))
+
+;; Big-endian 32-bit SSH wire string helper for exact-byte builder assertions.
+(def- ssh-u32 ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+(def- ssh-s ((s str)) -> str (cat (ssh-u32 (len s)) s))
+
+;; Sign raw ALIEN-SSH-AGENT-V1 transcript directly with Ed25519 so single-fault verifier tests isolate one guard.
+(def- sign-ed-tx ((seed str) (host str) (purpose str) (chal str)) -> str
+  (let ((tx (cat "ALIEN-SSH-AGENT-V1" (bytes-byte 0)
+                 (ssh-s (bytes-ascii-downcase host)) (ssh-s purpose) (crypto/sha256 chal))))
+    (ok-str (crypto/ed25519-sign seed tx))))
+
+;; Check every hex-encoded username in list is accepted (want-ok=t) or rejected (want-ok=nil) by userauth builder.
+(def- check-utf8-users ((sid str) (wire str) (xs (list str)) (want-ok bool) (tag str) (fails (list str))) -> (list str)
+  (if (null xs) fails
+    (let* ((h (car xs))
+           (ok (not (err? (vssh/vlt-ssh-build-userauth-blob sid (hx h) "ssh-ed25519" wire)))))
+      (check-utf8-users sid wire (cdr xs) want-ok tag
+        (chk (eq ok want-ok) (cat tag h) fails)))))
+
+;; Blind SSH builder checks: exact-byte assertions, RFC 3629 UTF-8 boundaries, length caps, and header flips.
+(def- test-vssh-blobs ((sid str) (ed-wire str) (pq-wire str) (fails (list str))) -> (list str)
+  (let* ((ua-exp (cat (ssh-s sid) (bytes-byte 50) (ssh-s "alice") (ssh-s "ssh-connection")
+                      (ssh-s "publickey") (bytes-byte 1) (ssh-s "ssh-ed25519") (ssh-s ed-wire)))
+         (ss-exp (cat "SSHSIG" (ssh-s "git") (ssh-s "") (ssh-s "sha256") (ssh-s (crypto/sha256 "payload"))))
+         (u128 (rep-byte 97 128)) (u129 (rep-byte 97 129))
+         (utf8-ok (list "20" "7e" "4a6f73c3a9" "c2a0" "c380" "e0a080" "ed9fbf" "ee8080" "efbfbf" "f0908080" "f48fbfbf"))
+         (utf8-bad (list "1f" "7f" "c080" "c280" "c29f" "c1bf" "c3" "c3c0" "e09fbf" "eda080" "edbfbf"
+                         "e282" "e28241" "e282c0" "f08fbfbf" "f4908080" "f5808080" "f09f4180" "f09fc080" "f09f98" "f09f9841" "f09f98c0"))
+         (f1 (->> fails
+               ;; Exact-byte assertions on RFC 4252 userauth & OpenSSH SSHSIG builders
+               (chk (equal (ok-str (vssh/vlt-ssh-build-userauth-blob sid "alice" "ssh-ed25519" ed-wire)) ua-exp) "vssh: userauth exact bytes")
+               (chk (not (err? (vssh/vlt-ssh-build-userauth-blob sid "alice" "ssh-mldsa-65@alien" pq-wire))) "vssh: userauth ML-DSA-65 accepted")
+               (chk (equal (ok-str (vssh/vlt-ssh-build-sshsig-blob "git" "payload")) ss-exp) "vssh: sshsig exact bytes")
+               ;; Alg downgrade, mismatch, and exact wire length boundaries (Ed25519 50/51/52, ML-DSA 1977/1978/1979)
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob sid "alice" "ssh-rsa" ed-wire)) "vssh: userauth rejects ssh-rsa")
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob sid "alice" "ssh-dss" ed-wire)) "vssh: userauth rejects ssh-dss")
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob sid "alice" "none" ed-wire)) "vssh: userauth rejects none")
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob sid "alice" "ssh-ed25519" pq-wire)) "vssh: userauth rejects Ed/PQ mismatch")
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob sid "alice" "ssh-mldsa-65@alien" ed-wire)) "vssh: userauth rejects PQ/Ed mismatch")
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob sid "alice" "ssh-ed25519" (cat ed-wire "X"))) "vssh: userauth rejects 52B Ed wire")
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob sid "alice" "ssh-ed25519" (sub ed-wire 0 50))) "vssh: userauth rejects 50B Ed wire")
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob sid "alice" "ssh-mldsa-65@alien" (sub pq-wire 0 1977))) "vssh: userauth rejects 1977B PQ wire")
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob sid "alice" "ssh-mldsa-65@alien" (cat pq-wire "X"))) "vssh: userauth rejects 1979B PQ wire")
+               ;; Session ID (19/20/64/65), username (0/1/128/129), and SSHSIG namespace (0/1/128/129 + CTL/DEL/WS) boundaries
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob (rep-byte 1 19) "a" "ssh-ed25519" ed-wire)) "vssh: sid 19B rejected")
+               (chk (not (err? (vssh/vlt-ssh-build-userauth-blob (rep-byte 1 20) "a" "ssh-ed25519" ed-wire))) "vssh: sid 20B accepted")
+               (chk (not (err? (vssh/vlt-ssh-build-userauth-blob (rep-byte 1 64) "a" "ssh-ed25519" ed-wire))) "vssh: sid 64B accepted")
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob (rep-byte 1 65) "a" "ssh-ed25519" ed-wire)) "vssh: sid 65B rejected")
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob sid "" "ssh-ed25519" ed-wire)) "vssh: user 0B rejected")
+               (chk (not (err? (vssh/vlt-ssh-build-userauth-blob sid "a" "ssh-ed25519" ed-wire))) "vssh: user 1B accepted")
+               (chk (not (err? (vssh/vlt-ssh-build-userauth-blob sid u128 "ssh-ed25519" ed-wire))) "vssh: user 128B accepted")
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob sid u129 "ssh-ed25519" ed-wire)) "vssh: user 129B rejected")
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob sid (cat "a" (bytes-byte 0) "b") "ssh-ed25519" ed-wire)) "vssh: user NUL rejected")
+               (chk (err? (vssh/vlt-ssh-build-userauth-blob sid "alice\r\nroot" "ssh-ed25519" ed-wire)) "vssh: user CRLF rejected")
+               (chk (err? (vssh/vlt-ssh-build-sshsig-blob "" "p")) "vssh: sshsig ns 0B rejected")
+               (chk (not (err? (vssh/vlt-ssh-build-sshsig-blob "!" "p"))) "vssh: sshsig ns 1B 0x21 accepted")
+               (chk (not (err? (vssh/vlt-ssh-build-sshsig-blob "~" "p"))) "vssh: sshsig ns 1B 0x7e accepted")
+               (chk (not (err? (vssh/vlt-ssh-build-sshsig-blob u128 "p"))) "vssh: sshsig ns 128B accepted")
+               (chk (err? (vssh/vlt-ssh-build-sshsig-blob u129 "p")) "vssh: sshsig ns 129B rejected")
+               (chk (err? (vssh/vlt-ssh-build-sshsig-blob (hx "677f") "p")) "vssh: sshsig ns DEL rejected")
+               (chk (err? (vssh/vlt-ssh-build-sshsig-blob (cat "git" (bytes-byte 0) "x") "p")) "vssh: sshsig ns NUL rejected")
+               (chk (err? (vssh/vlt-ssh-build-sshsig-blob "git\nevil" "p")) "vssh: sshsig ns LF rejected")
+               (chk (err? (vssh/vlt-ssh-build-sshsig-blob "git commit" "p")) "vssh: sshsig ns space rejected")
+               (chk (err? (vssh/vlt-ssh-build-sshsig-blob (hx "c3bc") "p")) "vssh: sshsig ns non-ASCII rejected")
+               ;; Exhaustive pubkey-wire header byte-flip sweeps (19B Ed25519 + 26B ML-DSA-65 = 45 mutations)
+               (chk (vssh-hdr-flip-loop sid "ssh-ed25519" ed-wire 0 19) "vssh: all 19 Ed25519 pubkey-wire header flips rejected")
+               (chk (vssh-hdr-flip-loop sid "ssh-mldsa-65@alien" pq-wire 0 26) "vssh: all 26 ML-DSA-65 pubkey-wire header flips rejected"))))
+    (check-utf8-users sid ed-wire utf8-bad nil "vssh: utf8 user reject "
+      (check-utf8-users sid ed-wire utf8-ok t "vssh: utf8 user accept " f1))))
+
+;; Helper: assert BOTH vlt-ssh-verify-blind-sig and vlt-ssh-verify-blind-sig-ed25519 return want on one vector.
+(def- chk-both-verify ((pk str) (host str) (purp str) (chal str) (sig str) (want bool) (tag str) (fails (list str))) -> (list str)
+  (->> fails
+    (chk (eq (vssh/vlt-ssh-verify-blind-sig (abi/VLT-SSH-ED25519) pk host purp chal sig) want) (cat "vssh: verify " tag))
+    (chk (eq (vssh/vlt-ssh-verify-blind-sig-ed25519 pk host purp chal sig) want) (cat "vssh: verify-ed25519 " tag))))
+
+;; Isolated single-fault validly-signed verifier tests + direct shared preflight helper tests.
+(def- test-vssh-verify-and-preflight ((ed-seed str) (ed-pk str) (fails (list str))) -> (list str)
+  (let* ((u (vssh/SSH-PURPOSE-USERAUTH)) (g (vssh/SSH-PURPOSE-GIT-SIGN))
+         (c15 (rep-byte 65 15)) (c16 (rep-byte 65 16)) (c32 (rep-byte 65 32))
+         (c4096 (rep-byte 65 4096)) (c4097 (rep-byte 65 4097))
+         (h254 (cat (rep-byte 97 63) "." (rep-byte 98 63) "." (rep-byte 99 63) "." (rep-byte 100 62)))
+         (s-ok (sign-ed-tx ed-seed "prod.example.com" u c32))
+         (s-git (sign-ed-tx ed-seed "prod.example.com" g c32))
+         (s-empty (sign-ed-tx ed-seed "" u c32))
+         (s-dots (sign-ed-tx ed-seed "bad..host" u c32))
+         (s-h254 (sign-ed-tx ed-seed h254 u c32))
+         (s-badp (sign-ed-tx ed-seed "prod.example.com" "bad" c32))
+         (s-c15 (sign-ed-tx ed-seed "prod.example.com" u c15))
+         (s-c16 (sign-ed-tx ed-seed "prod.example.com" u c16))
+         (s-c4096 (sign-ed-tx ed-seed "prod.example.com" u c4096))
+         (s-c4097 (sign-ed-tx ed-seed "prod.example.com" u c4097))
+         (pq-pk (fixture 88 1952)) (pq-sig (fixture 89 3309)))
+    (->> fails
+      ;; Isolated single-fault validly-signed verifier checks (kills every single guard mutant on BOTH verifiers!)
+      (chk-both-verify ed-pk "prod.example.com" u c32 s-ok t "accepts valid userauth")
+      (chk-both-verify ed-pk "PROD.example.com" u c32 s-ok t "accepts mixed-case host")
+      (chk-both-verify ed-pk "prod.example.com" g c32 s-git t "accepts git-sshsig purpose")
+      (chk-both-verify ed-pk "" u c32 s-empty nil "rejects empty host")
+      (chk-both-verify ed-pk "bad..host" u c32 s-dots nil "rejects bad..host")
+      (chk-both-verify ed-pk h254 u c32 s-h254 nil "rejects 254B host")
+      (chk-both-verify ed-pk "prod.example.com" "bad" c32 s-badp nil "rejects bad purpose")
+      (chk-both-verify ed-pk "prod.example.com" u c15 s-c15 nil "rejects 15B challenge")
+      (chk-both-verify ed-pk "prod.example.com" u c16 s-c16 t "accepts 16B challenge")
+      (chk-both-verify ed-pk "prod.example.com" u c4096 s-c4096 t "accepts 4096B challenge")
+      (chk-both-verify ed-pk "prod.example.com" u c4097 s-c4097 nil "rejects 4097B challenge")
+      (chk-both-verify ed-pk "prod.example.com" u c32 (sub s-ok 0 63) nil "rejects 63B sig")
+      (chk-both-verify ed-pk "prod.example.com" u c32 (cat s-ok "0") nil "rejects 65B sig")
+      (chk-both-verify (sub ed-pk 0 31) "prod.example.com" u c32 s-ok nil "rejects 31B pk")
+      (chk-both-verify (cat ed-pk "0") "prod.example.com" u c32 s-ok nil "rejects 33B pk")
+      ;; Direct shared preflight checks (proves key/sig width & request bounds non-vacuous!)
+      (chk (equal (ok-str (vssh/vlt-ssh-check-req "PROD.example.com" u c16)) "prod.example.com") "vssh: check-req normalizes host")
+      (chk (err? (vssh/vlt-ssh-check-req "" u c32)) "vssh: check-req rejects empty host")
+      (chk (err? (vssh/vlt-ssh-check-req h254 u c32)) "vssh: check-req rejects 254B host")
+      (chk (err? (vssh/vlt-ssh-check-req "bad..host" u c32)) "vssh: check-req rejects bad..host")
+      (chk (err? (vssh/vlt-ssh-check-req "prod.example.com" "bad" c32)) "vssh: check-req rejects bad purpose")
+      (chk (err? (vssh/vlt-ssh-check-req "prod.example.com" u c15)) "vssh: check-req rejects 15B chal")
+      (chk (err? (vssh/vlt-ssh-check-req "prod.example.com" u c4097)) "vssh: check-req rejects 4097B chal")
+      (chk (vssh/vlt-ssh-check-verify-widths (abi/VLT-SSH-ED25519) ed-pk s-ok) "vssh: width check Ed25519 32/64 ok")
+      (chk (not (vssh/vlt-ssh-check-verify-widths (abi/VLT-SSH-ED25519) (sub ed-pk 0 31) s-ok)) "vssh: width check Ed25519 31B pk")
+      (chk (not (vssh/vlt-ssh-check-verify-widths (abi/VLT-SSH-ED25519) (cat ed-pk "0") s-ok)) "vssh: width check Ed25519 33B pk")
+      (chk (not (vssh/vlt-ssh-check-verify-widths (abi/VLT-SSH-ED25519) ed-pk (sub s-ok 0 63))) "vssh: width check Ed25519 63B sig")
+      (chk (not (vssh/vlt-ssh-check-verify-widths (abi/VLT-SSH-ED25519) ed-pk (cat s-ok "0"))) "vssh: width check Ed25519 65B sig")
+      (chk (vssh/vlt-ssh-check-verify-widths (abi/VLT-SSH-MLDSA65) pq-pk pq-sig) "vssh: width check ML-DSA-65 1952/3309 ok")
+      (chk (not (vssh/vlt-ssh-check-verify-widths (abi/VLT-SSH-MLDSA65) (sub pq-pk 0 1951) pq-sig)) "vssh: width check ML-DSA 1951B pk")
+      (chk (not (vssh/vlt-ssh-check-verify-widths (abi/VLT-SSH-MLDSA65) (cat pq-pk "0") pq-sig)) "vssh: width check ML-DSA 1953B pk")
+      (chk (not (vssh/vlt-ssh-check-verify-widths (abi/VLT-SSH-MLDSA65) pq-pk (sub pq-sig 0 3308))) "vssh: width check ML-DSA 3308B sig")
+      (chk (not (vssh/vlt-ssh-check-verify-widths (abi/VLT-SSH-MLDSA65) pq-pk (cat pq-sig "0"))) "vssh: width check ML-DSA 3310B sig")
+      (chk (not (vssh/vlt-ssh-check-verify-widths 0 ed-pk s-ok)) "vssh: width check rejects alg 0")
+      (chk (not (vssh/vlt-ssh-check-verify-widths 3 ed-pk s-ok)) "vssh: width check rejects alg 3")
+      ;; Transcript digest preflight checks
+      (chk (equal (vssh/vlt-ssh-transcript-digest "" u c32) "") "vssh: digest returns empty on invalid host")
+      (chk (err? (vssh/vlt-ssh-transcript-digest-checked "prod.example.com" "bad" c32)) "vssh: digest-checked rejects bad purpose")
+      (chk (equal (ok-str (vssh/vlt-ssh-transcript-digest-checked "PROD.example.com" u c32))
+                  (vssh/vlt-ssh-transcript-digest "prod.example.com" u c32)) "vssh: digest-checked matches canonical digest"))))
+
+;; Mint a valid single-use Root 15 SSH signing receipt or raise on fixture setup error.
+(def- mint-rcpt ((eid i64) (tdig str)) -> vssh/VaultSshReceipt
+  (match (vssh/vlt-ssh-mint-receipt 18 7 32 eid tdig t t t t 5000)
+    ((r/Ok x) x)
+    ((r/Err e) (error e))))
+
+;; True when a Blind SSH sign Result is Err containing sub-s.
+(def- sig-err-has ((x (r/Result vssh/VaultSshBlindSig str)) (sub-s str)) -> bool
+  (match x ((r/Err e) (contains e sub-s)) ((r/Ok _) nil)))
+
+;; Build raw ALIEN-SSH-AGENT-V1 transcript SHA-256 directly without calling vlt-ssh-check-req.
+(def- raw-tx-digest ((host str) (purpose str) (chal str)) -> str
+  (crypto/sha256 (cat "ALIEN-SSH-AGENT-V1" (bytes-byte 0)
+                      (ssh-s host) (ssh-s purpose) (crypto/sha256 chal))))
+
+;; Assert mutated backend fails vlt-ssh-session-live-p and BOTH signers reject with ERR_PERM:.
+(def- chk-anchor-mut ((be-mut vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                      (eid i64) (chal str) (tdig str) (rng (fn (i64 str) (r/Result str str)))
+                      (tag str) (fails (list str))) -> (list str)
+  (let* ((u (vssh/SSH-PURPOSE-USERAUTH))
+         (r1 (mint-rcpt eid tdig))
+         (r2 (mint-rcpt eid tdig))
+         (s1 (vssh/vlt-ssh-sign-blind be-mut sess 18 eid "prod.example.com" u chal 2001 r1 rng))
+         (s2 (vssh/vlt-ssh-sign-blind-ed25519 be-mut sess 18 eid "prod.example.com" u chal 2001 r2)))
+    (->> fails
+      (chk (not (vssh/vlt-ssh-session-live-p be-mut sess)) (cat "vssh: anchor live-p rejects " tag))
+      (chk (sig-err-has s1 "ERR_PERM:") (cat "vssh: sign-blind rejects " tag))
+      (chk (sig-err-has s2 "ERR_PERM:") (cat "vssh: sign-blind-ed25519 rejects " tag)))))
+
+;; Derive 4 single-field VaultSlotBackend mutations plus STORE-UNCERTAIN from live be1.
+(def- test-vssh-anchor-muts ((be1 vs/VaultSlotBackend) (sess1 vs/VaultUnlockedSession)
+                             (eid1 i64) (chal str) (tdig str) (rng (fn (i64 str) (r/Result str str)))
+                             (fails (list str))) -> (list str)
+  (let* ((anc (let ((a (vs/vaultslotbackend-anchor be1))) (if (null a) (error "missing anchor") a)))
+         (uu (let ((u (vs/vaultslotbackend-vault-uuid be1))) (if (null u) (error "missing uuid") u)))
+         (st (vs/vaultslotbackend-status be1))
+         (s0 (vs/vaultslotbackend-slot0 be1))
+         (s1 (vs/vaultslotbackend-slot1 be1))
+         (cm (vs/vaultslotbackend-cas-mode be1))
+         (slot (vs/vaultstoreanchor-slot anc))
+         (gen (vs/vaultstoreanchor-vault-gen anc))
+         (sha (vs/vaultstoreanchor-img-sha256 anc))
+         (be-uuid (vs/make-vaultslotbackend st anc s0 s1 (flip uu 0) cm))
+         (be-slot (vs/make-vaultslotbackend st (vs/make-vaultstoreanchor (fxxor slot 1) gen sha) s0 s1 uu cm))
+         (be-gen (vs/make-vaultslotbackend st (vs/make-vaultstoreanchor slot (fx+ gen 1) sha) s0 s1 uu cm))
+         (be-sha (vs/make-vaultslotbackend st (vs/make-vaultstoreanchor slot gen (flip sha 0)) s0 s1 uu cm))
+         (be-unc (vs/vlt-backend-mark-uncertain be1)))
+    (->> fails
+      (chk-anchor-mut be-uuid sess1 eid1 chal tdig rng "vault-uuid-only mutation")
+      (chk-anchor-mut be-slot sess1 eid1 chal tdig rng "active-slot-only mutation")
+      (chk-anchor-mut be-gen sess1 eid1 chal tdig rng "vault-gen-only mutation")
+      (chk-anchor-mut be-sha sess1 eid1 chal tdig rng "image-sha256-only mutation")
+      (chk-anchor-mut be-unc sess1 eid1 chal tdig rng "STORE-UNCERTAIN status"))))
+
+;; Assert BOTH blind signers reject invalid request args with ERR_ARG: even with an exact bound receipt.
+(def- chk-sign-preflight ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                          (eid i64) (host str) (purp str) (chal str)
+                          (rng (fn (i64 str) (r/Result str str))) (tag str)
+                          (fails (list str))) -> (list str)
+  (let* ((td (raw-tx-digest host purp chal))
+         (r1 (mint-rcpt eid td))
+         (r2 (mint-rcpt eid td))
+         (s1 (vssh/vlt-ssh-sign-blind be sess 18 eid host purp chal 2001 r1 rng))
+         (s2 (vssh/vlt-ssh-sign-blind-ed25519 be sess 18 eid host purp chal 2001 r2)))
+    (->> fails
+      (chk (sig-err-has s1 "ERR_ARG:") (cat "vssh: sign-blind preflight rejects " tag))
+      (chk (sig-err-has s2 "ERR_ARG:") (cat "vssh: sign-blind-ed25519 preflight rejects " tag)))))
+
+;; Signer preflight checks with exact hand-crafted transcript receipts (bad purpose, 15 B and 4097 B chal).
+(def- test-vssh-signer-preflight ((be1 vs/VaultSlotBackend) (sess1 vs/VaultUnlockedSession)
+                                  (eid1 i64) (chal str) (rng (fn (i64 str) (r/Result str str)))
+                                  (fails (list str))) -> (list str)
+  (let ((u (vssh/SSH-PURPOSE-USERAUTH)))
+    (->> fails
+      (chk-sign-preflight be1 sess1 eid1 "prod.example.com" "bad" chal rng "bad purpose")
+      (chk-sign-preflight be1 sess1 eid1 "prod.example.com" u (rep-byte 65 15) rng "15B challenge")
+      (chk-sign-preflight be1 sess1 eid1 "prod.example.com" u (rep-byte 65 4097) rng "4097B challenge"))))
+
+;; Key-create never-rng AOSVLT1 preflight boundaries + stale-snapshot-after-deletion & cross-vault anchor tests.
+(def- test-vssh-create-and-stale ((fails (list str))) -> (list str)
+  (let* ((rng (vssh-rng "pqc-x509-vssh"))
+         (never-rng (lambda ((_n i64) (_l str)) -> (r/Result str str) (r/Err "RNG_WAS_CALLED")))
+         (pol (abi/make-vaultpolicy 11 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13) nil 0))
+         (ir (match (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "VsshTest#1" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)
+               ((r/Ok p) p) ((r/Err e) (error e))))
+         (be (car ir)) (sess (cdr ir))
+         (ir2 (match (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "VsshOther#2" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 (vssh-rng "other-v"))
+                ((r/Ok p) p) ((r/Err e) (error e))))
+         (be-other (car ir2)) (sess-other (cdr ir2))
+         (lbl64 (rep-byte 65 64)) (lbl65 (rep-byte 65 65)) (lbl-u8 (hx "4a6f73c3a9"))
+         (ts-max 4503599627370495) (ts-over 4503599627370496)
+         (err-has (lambda ((x (r/Result (pair (pair vssh/VaultSshKeyInfo vs/VaultSlotBackend) vs/VaultUnlockedSession) str)) (sub-s str)) -> bool
+                    (match x ((r/Err e) (contains e sub-s)) ((r/Ok _) nil))))
+         ;; Live create with max valid 64B ASCII label + 2^52-1 ts, sign, then delete entry and attack with stale snapshot!
+         (cr1 (match (vssh/vlt-ssh-key-create be sess 18 lbl64 "prod.example.com" (abi/VLT-SSH-ED25519) ts-max rng)
+                ((r/Ok p) p) ((r/Err e) (error e))))
+         (info1 (car (car cr1))) (be1 (cdr (car cr1))) (sess1 (cdr cr1))
+         (eid1 (vssh/vaultsshkeyinfo-entry-id info1))
+         (chal "ssh-stale-session-challenge-32!!")
+         (tdig (vssh/vlt-ssh-transcript-digest "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal))
+         (rcpt-live (mint-rcpt eid1 tdig))
+         (sig-live (vssh/vlt-ssh-sign-blind be1 sess1 18 eid1 "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 rcpt-live rng))
+         (del1 (match (vs/vlt-store-delete-entry be1 sess1 eid1 1 rng) ((r/Ok p) p) ((r/Err e) (error e))))
+         (be2 (car del1)) (sess2 (cdr del1))
+         (rcpt-st1 (mint-rcpt eid1 tdig))
+         (rcpt-st2 (mint-rcpt eid1 tdig))
+         (rcpt-xv1 (mint-rcpt eid1 tdig))
+         (rcpt-xv2 (mint-rcpt eid1 tdig))
+         (st-sig1 (vssh/vlt-ssh-sign-blind be2 sess1 18 eid1 "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2001 rcpt-st1 rng))
+         (st-sig2 (vssh/vlt-ssh-sign-blind-ed25519 be2 sess1 18 eid1 "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2001 rcpt-st2))
+         (re-sig1 (vssh/vlt-ssh-sign-blind be1 sess1 18 eid1 "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2002 rcpt-st1 rng))
+         (re-sig2 (vssh/vlt-ssh-sign-blind-ed25519 be1 sess1 18 eid1 "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2002 rcpt-st2))
+         (xv-sig1 (vssh/vlt-ssh-sign-blind be-other sess1 18 eid1 "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2001 rcpt-xv1 rng))
+         (xv-sig2 (vssh/vlt-ssh-sign-blind-ed25519 be-other sess1 18 eid1 "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2001 rcpt-xv2))
+         (f1 (->> fails
+               ;; AOSVLT1 label (1..64 printable ASCII), host, alg, caller-dom & timestamp preflight BEFORE RNG on BOTH creators
+               (chk (funcall err-has (vssh/vlt-ssh-key-create be sess 18 "" "prod.example.com" (abi/VLT-SSH-ED25519) 1000 never-rng) "ERR_ARG:") "vssh: create rejects empty label pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create be sess 18 (cat "a" (bytes-byte 0) "b") "prod.example.com" (abi/VLT-SSH-ED25519) 1000 never-rng) "ERR_ARG:") "vssh: create rejects NUL label pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create be sess 18 "a\nb" "prod.example.com" (abi/VLT-SSH-ED25519) 1000 never-rng) "ERR_ARG:") "vssh: create rejects LF label pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create be sess 18 lbl65 "prod.example.com" (abi/VLT-SSH-ED25519) 1000 never-rng) "ERR_ARG:") "vssh: create rejects 65B ASCII label pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create be sess 18 lbl-u8 "prod.example.com" (abi/VLT-SSH-ED25519) 1000 never-rng) "ERR_ARG:") "vssh: create rejects UTF-8 label pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create be sess 18 "Good" "bad..host" (abi/VLT-SSH-ED25519) 1000 never-rng) "ERR_ARG:") "vssh: create rejects bad..host pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create be sess 18 "Good" "prod.example.com" 3 1000 never-rng) "ERR_ARG:") "vssh: create rejects invalid alg 3 pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create be sess 18 "Good" "prod.example.com" (abi/VLT-SSH-ED25519) -1 never-rng) "ERR_ARG:") "vssh: create rejects ts=-1 pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create be sess 18 "Good" "prod.example.com" (abi/VLT-SSH-ED25519) ts-over never-rng) "ERR_ARG:") "vssh: create rejects ts=2^52 pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create be sess 18 lbl64 "prod.example.com" (abi/VLT-SSH-ED25519) ts-max never-rng) "RNG_WAS_CALLED") "vssh: create 64B label + ts=2^52-1 passes preflight")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create-ed25519 be sess 18 "" "prod.example.com" 1000 never-rng) "ERR_ARG:") "vssh: create-ed25519 rejects empty label pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create-ed25519 be sess 13 "Good" "prod.example.com" 1000 never-rng) "ERR_PERM:") "vssh: create-ed25519 rejects bad caller dom 13 pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create-ed25519 be sess 18 "Good" "bad..host" 1000 never-rng) "ERR_ARG:") "vssh: create-ed25519 rejects bad..host pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create-ed25519 be sess 18 lbl65 "prod.example.com" 1000 never-rng) "ERR_ARG:") "vssh: create-ed25519 rejects 65B label pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create-ed25519 be sess 18 lbl-u8 "prod.example.com" 1000 never-rng) "ERR_ARG:") "vssh: create-ed25519 rejects UTF-8 label pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create-ed25519 be sess 18 "Good" "prod.example.com" -1 never-rng) "ERR_ARG:") "vssh: create-ed25519 rejects ts=-1 pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create-ed25519 be sess 18 "Good" "prod.example.com" ts-over never-rng) "ERR_ARG:") "vssh: create-ed25519 rejects ts=2^52 pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create-ed25519 be sess 18 lbl64 "prod.example.com" ts-max never-rng) "RNG_WAS_CALLED") "vssh: create-ed25519 64B label + ts=2^52-1 passes preflight")
+               ;; Stale pre-deletion snapshot, receipt non-consumption, & cross-vault backend anchor checks
+               (chk (vssh/vlt-ssh-session-live-p be1 sess1) "vssh: live session matches backend anchor")
+               (chk (match sig-live ((r/Ok _) t) ((r/Err _) nil)) "vssh: live session signs ok")
+               (chk (not (vssh/vlt-ssh-session-live-p be2 sess1)) "vssh: stale pre-deletion snapshot rejected by anchor check")
+               (chk (not (vssh/vlt-ssh-session-live-p be-other sess1)) "vssh: cross-vault session rejected by anchor check")
+               (chk (sig-err-has st-sig1 "ERR_PERM:") "vssh: sign-blind rejects stale pre-deletion snapshot")
+               (chk (sig-err-has st-sig2 "ERR_PERM:") "vssh: sign-blind-ed25519 rejects stale pre-deletion snapshot")
+               (chk (match re-sig1 ((r/Ok _) t) ((r/Err _) nil)) "vssh: sign-blind succeeds reusing rcpt-st1 after stale denial")
+               (chk (match re-sig2 ((r/Ok _) t) ((r/Err _) nil)) "vssh: sign-blind-ed25519 succeeds reusing rcpt-st2 after stale denial")
+               (chk (sig-err-has xv-sig1 "ERR_PERM:") "vssh: sign-blind rejects cross-vault session")
+               (chk (sig-err-has xv-sig2 "ERR_PERM:") "vssh: sign-blind-ed25519 rejects cross-vault session")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create be2 sess1 18 "Stale" "prod.example.com" (abi/VLT-SSH-ED25519) 1000 never-rng) "ERR_CONFLICT:") "vssh: create rejects stale anchor pre-RNG")
+               (chk (funcall err-has (vssh/vlt-ssh-key-create-ed25519 be2 sess1 18 "Stale" "prod.example.com" 1000 never-rng) "ERR_CONFLICT:") "vssh: create-ed25519 rejects stale anchor pre-RNG")
+               ;; Single-field VaultSlotBackend anchor mutations + STORE-UNCERTAIN + signer preflight with bound receipts
+               (test-vssh-anchor-muts be1 sess1 eid1 chal tdig rng)
+               (test-vssh-signer-preflight be1 sess1 eid1 chal rng)))
+         (_w1 (vs/vlt-store-lock-wipe! sess2))
+         (_w2 (vs/vlt-store-lock-wipe! sess-other)))
+    f1))
+
+;; Wave 2 Blind SSH Agent (`lib/os/vault_ssh.aln`) hostile-input CVE regressions + preflight & stale-session suite.
+(def- test-vault-ssh-hardening ((fails (list str))) -> (list str)
+  (let* ((sid (crypto/sha256 "vssh-sid-test"))
+         (ed-seed (fixture 77 32))
+         (ed-pk (ok-str (crypto/ed25519-public-key ed-seed)))
+         (ed-wire (ok-str (vssh/vlt-ssh-pubkey-wire (abi/VLT-SSH-ED25519) ed-pk)))
+         (pq-wire (ok-str (vssh/vlt-ssh-pubkey-wire (abi/VLT-SSH-MLDSA65) (fixture 88 1952)))))
+    (test-vssh-create-and-stale
+      (test-vssh-verify-and-preflight ed-seed ed-pk
+        (test-vssh-blobs sid ed-wire pq-wire fails)))))
+
+;; Run all pure ML-DSA X.509 & Blind SSH hardening checks and return accumulated failures.
 (def- pure-suite () -> (list str)
   (let* ((f1 (test-algid-spki 87 "0609608648016503040313" 2614
                (test-algid-spki 65 "0609608648016503040312" 1974
                  (test-algid-spki 44 "0609608648016503040311" 1334 nil))))
          (f2 (test-pkcs8-v1 87 (test-pkcs8-v1 65 (test-pkcs8-v1 44 (test-pkcs8 87 (test-pkcs8 65 (test-pkcs8 44 f1))))))))
-    (test-mixed-chain (test-cert-chain 87 (test-cert-chain 65 (test-cert-chain 44 f2))))))
+    (test-vault-ssh-hardening (test-mixed-chain (test-cert-chain 87 (test-cert-chain 65 (test-cert-chain 44 f2)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Section 4: live OpenSSL 3.5+ ML-DSA interop
