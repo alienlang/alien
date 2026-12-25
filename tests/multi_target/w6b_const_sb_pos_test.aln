@@ -142,7 +142,7 @@
 ;; Confirm Tier-1 sandbox (`sandbox == 2`) still traps on the very first inline FFI op (live r51 gate + alien-eval).
 (def- w6b-sandbox-check ((tmp str)) -> bool (!exec !io !fs-ro)
   (let* ((sbin (cat tmp "/r51_sb"))
-         (c1 (sh/exec-cmd (list "./build/alien" "--file" "tests/regress/opus_r16-r479/opus_r51_ffi_inline_sb_gate.aln"
+         (c1 (sh/exec-cmd (list "./build/alien" "--file" "tests/regress/opus_r16-r479/runtime_and_ffi/opus_r51_ffi_inline_sb_gate.aln"
                                 "-O2" "--bin" sbin) ""))
          (r1 (if (and (= (at c1 0) 0) (sh/exec-p sbin))
                (sh/exec-cmd (list sbin "--call" "main") "")

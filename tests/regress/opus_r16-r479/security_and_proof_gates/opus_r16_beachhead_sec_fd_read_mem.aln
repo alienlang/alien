@@ -110,7 +110,7 @@
   (let* ((dir (cat "/tmp/opus_r16_fdmem_" (str (sys-time-ns))))
          (_mk (sys-mkdir dir))
          (bin (cat dir "/probe"))
-         (c (sys-exec (list "./build/alien" "--file" "tests/regress/opus_r16-r479/opus_r16_beachhead_sec_fd_read_mem.aln"
+         (c (sys-exec (list "./build/alien" "--file" "tests/regress/opus_r16-r479/security_and_proof_gates/opus_r16_beachhead_sec_fd_read_mem.aln"
                             "--out-elf" bin)
                       ""))
          (r (if (fx= (car c) 0)

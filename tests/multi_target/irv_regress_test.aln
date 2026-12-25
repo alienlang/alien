@@ -10,7 +10,7 @@
 ;;;      moved back into an earlier object or re-derived from a copy the bump already retired, while properly bumped
 ;;;      objects keep their exact public slots.
 ;;;   3. AArch64 x9 liveness: a `br` through jump table T reaches only T's arms, so the -O2 jump tables of
-;;;      tests/regress/opus_r16-r479/opus_r107_jtbl_index_copy.aln no longer mark a top-level function as a closure body.
+;;;      tests/regress/opus_r16-r479/codegen/opus_r107_jtbl_index_copy.aln no longer mark a top-level function as a closure body.
 ;;;   4. First-class Wave-T21 vector builtins (`vec-append`, `vec-push`, `vec-sub`, `vec-take`, `vec-drop`,
 ;;;      `vec-tail`) verify on x86-64 and AArch64, and every builtin closure of xa-air-rt-bclo-table is in the
 ;;;      verifier's h.clo.new list (a structural drift audit over the three source files).

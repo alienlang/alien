@@ -1081,7 +1081,7 @@
                      "console.log(String(i.exports.repro()));\n")))
          (c1 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--wasm-embedded" "--file" s1 "--out-obj" w1) ""))
          (c2 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--wasm-embedded" "--file" s2 "--out-obj" w2) ""))
-         (c3 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-wasi" "--wasm-embedded" "--file" "tests/regress/opus_r5-r15/opus_r15_o2_steady_guard_ovf.aln" "--out-obj" w3) ""))
+         (c3 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-wasi" "--wasm-embedded" "--file" "tests/regress/opus_r5-r15/codegen/opus_r15_o2_steady_guard_ovf.aln" "--out-obj" w3) ""))
          (f0 (report (and (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0) (fx= (vec-ref c3 0) 0))
                      "swp-across + ssp-only rt_sb_stack_err fallback compile (-O2 --wasm-embedded)"
                      (cat (vec-ref c1 2) "|" (vec-ref c2 2) "|" (vec-ref c3 2))))
