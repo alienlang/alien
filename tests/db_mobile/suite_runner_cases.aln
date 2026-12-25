@@ -770,7 +770,7 @@
                         (fx= (at (sh/exec-cmd (list (or ln "ln") "-s" (sh/path-join root "build")
                                                     (sh/path-join mini "build")) nil) 0) 0)
                         (copy-libs (sh/path-join root "lib") mlib libs)
-                        (copy-libs (sh/path-join root "tools/scripts") mtools (list "suite_runner.aln"))
+                        (copy-libs (sh/path-join root "tools/scripts") mtools (list "suite_runner.aln" "test_tree.aln"))
                         (sh/cp-file (sh/path-join root "tests/db_mobile/run_db_mobile_tests.aln") runner)
                         (write-file (sh/path-join mdir "a_ok_test.aln") "(def main () -> i64 0)\n")
                         (write-file (sh/path-join mdir "b_bad_test.aln") "(def main () -> i64 1)\n")

@@ -8,6 +8,7 @@
 ;;; Run: build/alien --strict-types --caps io,fs --lib-dir lib --file tests/media/png_mutants_test.aln --run main
 
 (import result :as res)
+(import golden_paths :as gp)
 (import image :as img)
 (import image_codec :as c)
 (import png :as png)
@@ -349,7 +350,7 @@
 
 ;; Reads every corpus file.
 (def- read-all ((names (list str)) (acc (list str))) -> (list str) (!io !fs-ro)
-  (if (null names) (reverse acc) (read-all (cdr names) (cons (read-file (cat (golden-dir) (car names))) acc))))
+  (if (null names) (reverse acc) (read-all (cdr names) (cons (read-file (gp/golden-path (car names))) acc))))
 
 ;; Runs n mutants and reports the exact terminal record the runner parses.
 (def- run-tier ((n i64)) -> str (!io !fs-ro)

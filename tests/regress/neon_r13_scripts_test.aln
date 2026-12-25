@@ -948,17 +948,17 @@
          (media-script (cat root "/tests/media/run_media_tests.aln"))
          (flag-dir (cat work "/media_flag_cwd"))
          (_fd (sys-mkdir flag-dir))
-         (r-mh (r13-sh "cd \"$1\" && \"$2\" --lib-dir \"$3\" \"$4\" --help" (list flag-dir runner lib-dir media-script)))
+         (r-mh (r13-sh "cd \"$1\" && \"$2\" --lib-dir \"$3\" --lib-dir \"$3/../tools/scripts\" \"$4\" --help" (list flag-dir runner lib-dir media-script)))
          (_1 (r13-assert (and (fx= (nth 0 r-mh) 0) (r13-contains (nth 1 r-mh) "usage: run_media_tests.aln"))
                "run_media_tests --help exits 0 with usage"
                (cat (nth 1 r-mh) (nth 2 r-mh))))
-         (r-mh-short (r13-sh "cd \"$1\" && \"$2\" --lib-dir \"$3\" \"$4\" -h" (list flag-dir runner lib-dir media-script)))
+         (r-mh-short (r13-sh "cd \"$1\" && \"$2\" --lib-dir \"$3\" --lib-dir \"$3/../tools/scripts\" \"$4\" -h" (list flag-dir runner lib-dir media-script)))
          (_2 (r13-assert (and (fx= (nth 0 r-mh-short) 0)
                               (r13-contains (nth 1 r-mh-short) "usage: run_media_tests.aln")
                               (not (fx= (nth 0 (r13-exec (list "test" "-e" (cat flag-dir "/-h")))) 0)))
                "run_media_tests -h exits 0 with usage without creating -h dir"
                (cat (nth 1 r-mh-short) (nth 2 r-mh-short))))
-         (r-mb (r13-sh "cd \"$1\" && \"$2\" --lib-dir \"$3\" \"$4\" --bogus-flag" (list flag-dir runner lib-dir media-script)))
+         (r-mb (r13-sh "cd \"$1\" && \"$2\" --lib-dir \"$3\" --lib-dir \"$3/../tools/scripts\" \"$4\" --bogus-flag" (list flag-dir runner lib-dir media-script)))
          (_3 (r13-assert (and (fx= (nth 0 r-mb) 2)
                               (r13-contains (nth 2 r-mb) "unknown flag: --bogus-flag")
                               (not (fx= (nth 0 (r13-exec (list "test" "-e" (cat flag-dir "/--bogus-flag")))) 0)))
@@ -983,7 +983,8 @@
                      "         (r151 (longest-def-src (probe-join-lines l151 (strbuf-new 512) nil)))\n"
                      "         (r151b (longest-def-src (probe-join-lines l151b (strbuf-new 512) nil))))\n"
                      "    (cat \"R150=\" r150 \"|R151=\" r151 \"|R151B=\" r151b)))\n")))
-         (r-ld (r13-exec (list alien-bin "--lib-dir" lib-dir "--jit-aln" probe-file "--run" "probe-longest-def")))
+         (r-ld (r13-exec (list alien-bin "--lib-dir" lib-dir "--lib-dir" (cat root "/tools/scripts")
+                               "--lib-dir" (cat root "/tests/media") "--jit-aln" probe-file "--run" "probe-longest-def")))
          (_4 (r13-assert (and (fx= (nth 0 r-ld) 0)
                               (r13-contains (nth 1 r-ld)
                                 "R150=|R151=(def bad-151 () spans 151 lines|R151B=(def bad-151 () spans 151 lines"))

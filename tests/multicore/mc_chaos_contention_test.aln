@@ -1,4 +1,4 @@
-;;; build/alien --acr --lib-dir lib --lib-dir tests/db \
+;;; build/alien --acr --lib-dir lib --lib-dir tests/db/storage \
 ;;;   --file tests/multicore/mc_chaos_contention_test.aln --bin /tmp/mc-chaos
 ;;; ALIEN_ACR_WORKERS=4 ALIEN_ACR_DIRTY_WORKERS=2 timeout 20 /tmp/mc-chaos -- --expect-width 4
 ;;; Set MC_STRESS=1 for the heavier run.

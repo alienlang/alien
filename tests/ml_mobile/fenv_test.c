@@ -1,11 +1,11 @@
 /* Minimal hardware FP-register bracket bridge for Pure-Alien rt_fenv_test.aln
- * (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.1 and 10.2). Arms hostile FPCR/MXCSR, runs probes
+ * (design Sections 5.1 and 10.2). Arms hostile FPCR/MXCSR, runs probes
  * inside ampk_fenv_call, reads back post-call registers, and restores + verifies HX_CONTRACT_CONTROL
  * before returning so no Alien code executes under a hostile FP environment. */
 #include <stddef.h>
 #include <stdint.h>
 
-#include "fenv_hostile.h"
+#include "harness/fenv_hostile.h"
 
 #include "ampk_fenv.h"
 #include "ampk_kernels.h"

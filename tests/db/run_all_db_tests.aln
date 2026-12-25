@@ -1,11 +1,12 @@
-#!/usr/bin/env alien-run
-;;; tests/db/run_all_db_tests.aln -- Parallel runner for all AlienDB test suites in tests/db/
-;;; Usage: build/alien-run --lib-dir lib tests/db/run_all_db_tests.aln [--jobs N] [--filter SUBSTR] [--skip-lean-mutants]
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/scripts
+;;; tests/db/run_all_db_tests.aln -- Parallel runner for all AlienDB test suites in tests/db/ and its subject folders
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tools/scripts tests/db/run_all_db_tests.aln [--jobs N] [--filter SUBSTR] [--skip-lean-mutants]
 
 (import cli :as cli)
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
+(import test_tree :as tt)
 
 (type db-case (tuple str bool))
 (type db-env (list (pair str str)))
@@ -31,14 +32,18 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; True iff filename is a runnable AlienDB test suite (excluding this runner).
+;; True iff name (a path under tests/db/) is a runnable AlienDB test suite, excluding this runner. The filter sees only
+;; the file name.
 (def- runnable-db-test-p ((name str) (filt str)) -> bool
   (and (s/ends-with name ".aln")
        (not (s/ends-with name "_helpers.aln"))
        (not (equal name "run_all_db_tests.aln"))
-       (or (equal filt "") (s/contains name filt))))
+       (or (equal filt "") (s/contains (sh/basename name) filt))))
 
-;; Filter and sort runnable AlienDB test filenames in tests/db/.
+;; The modules of tests/db/fixtures that suites load. Any other runnable .aln file there would be a suite nothing runs.
+(def- db-fixtures () -> (list str) (list "fixtures/chaos_disk.aln" "fixtures/embed_c_abi_harness.aln"))
+
+;; Filter and sort the runnable AlienDB test paths under tests/db/.
 (def- collect-db-files ((names (list str)) (filt str) (acc (list str))) -> (list str)
   (if (null names)
     (s/sort-strings acc)
@@ -168,14 +173,17 @@
          (cur-path (or (sh/getenv "PATH") "/usr/bin:/bin"))
          (env (list (cons "ALIEN_NODE_COOKIE" cookie)
                     (cons "PATH" (cat (sh/path-join root "build") ":" cur-path))))
-         (entries (sys-readdir (sh/path-join root "tests/db")))
-         (found (collect-db-files entries filt nil))
+         ;; Every folder but fixtures must hold a suite; whatever cannot be listed fails the run before any filter.
+         (listing (tt/suites (sh/path-join root "tests/db") (lambda ((name str)) -> bool (runnable-db-test-p name "")) (list "fixtures")
+                             (db-fixtures)))
+         (found (collect-db-files (car listing) filt nil))
          (files (if skip-lean (drop-lean-suite found nil) found))
          (left-out (fx- (len found) (len files)))
          (job-list (build-db-jobs root alien runner env jobs tmp files nil)))
-    (if (null found)
-      (progn (print-err "[FAIL] AlienDB: no matching tests found in tests/db/") 1)
-      (let* ((_ (print (cat "AlienDB: running " (str (len job-list)) " suites (jobs=" (str jobs) ")")))
+    (cond
+      ((fx> (tt/report "AlienDB: tests/db" (cdr listing)) 0) 1)
+      ((null found) (print-err "[FAIL] AlienDB: no matching tests found in tests/db/") 1)
+      (t (let* ((_ (print (cat "AlienDB: running " (str (len job-list)) " suites (jobs=" (str jobs) ")")))
              (_s (if (fx= left-out 0) nil
                    (print (cat "[SKIP] " (lean-suite) " (skipped in test-quick 180s budget; run tests/db/" (lean-suite)
                                " --require-lean)"))))
@@ -188,7 +196,7 @@
              (status (cond ((fx> failed 0) "FAILED") ((fx> skips 0) "PASSED-WITH-SKIPS") (t "PASSED"))))
         (print (cat "AlienDB summary: " (str passed) " passed, " (str failed) " failed, "
                     (str skips) " skipped [" status "] (" (str ms) " ms)"))
-        (if (fx= failed 0) 0 1)))))
+        (if (fx= failed 0) 0 1))))))
 
 ;; CLI entrypoint for running the full AlienDB test suite in parallel.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)

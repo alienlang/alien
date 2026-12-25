@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/studio/studio_test.aln -- End-to-end tests for AlienAudio DSP Studio (build_studio.aln,
 ;;; publish_pages.aln, studio_app.mjs + adsp_main.mjs/adsp_ring.mjs/adsp_processor.mjs across all 12
 ;;; audited wasm32 modules) and emit_kernel.aln (c11, wasm, a64, x64, named & positional CLI, Phase 2).
-;;; Runs via `./build/alien --lib-dir lib --file tests/audio_rt/studio/studio_test.aln --run main`.
+;;; Runs via `./build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/studio/studio_test.aln --run main`.
 
 (import sh :as sh)
 (import str :as s)

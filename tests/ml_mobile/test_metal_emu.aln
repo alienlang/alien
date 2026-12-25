@@ -204,7 +204,7 @@
     (if (fx= (at (car e10r) 0) 0)
       (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-ffp-contract=off" "-fno-fast-math"
                                            "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Wno-attributes"
-                                           "-pthread" "-Iext/ml_mobile" "-Itests/ml_mobile" def-k)
+                                           "-pthread" "-Iext/ml_mobile" def-k)
                                      (append extra tail))) "")
       (car e10r))))
 

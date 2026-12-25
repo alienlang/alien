@@ -1,0 +1,38 @@
+;;; tests/media/golden_set.aln -- Checked inventory of the golden media vectors, for the media tests and benchmark
+;;; Usage: (import golden_set :as gs)   ; with --lib-dir tools/scripts, and --lib-dir tests/media from elsewhere
+
+(module golden_set
+  (import golden_paths :as gp)
+  (import sh :as sh)
+  (import str :as s)
+  (import test_tree :as tt)
+  (export golden-set golden-files)
+
+  ;; The golden set's own files besides its manifest rows.
+  (def- golden-own () -> (list str) (list "README.md" "golden.manifest" "yuv_golden.manifest" "nv21_64x48.yuv"))
+
+  ;; The file of every png or webp manifest row, as a path under the golden directory.
+  (def- row-files ((ls (list str)) (acc (list str))) -> (list str)
+    (cond ((null ls) acc)
+          ((or (s/starts-with (car ls) "png ") (s/starts-with (car ls) "webp "))
+           (row-files (cdr ls) (cons (gp/golden-rel (nth 1 (s/split-ws (car ls)))) acc)))
+          (t (row-files (cdr ls) acc))))
+
+  ;; The files under golden directory dir and what is wrong with them (design Section 9.5): exactly the manifest's files,
+  ;; each in its folder, and the set's own, with no link, unreadable or empty folder, or repeated file name.
+  (def golden-set ((dir str)) -> (pair (list str) (list str)) (!fs-ro !try)
+    (let ((w (tt/tree dir "")) (m (sh/path-join dir "golden.manifest")))
+      (if (null (member "golden.manifest" (car w)))
+        (cons (car w) (cons "golden.manifest: missing" (cdr w)))
+        (tt/listed w (append (golden-own) (row-files (s/split-lines (read-file m)) nil))))))
+
+  ;; Prepend dir to each path.
+  (def- under ((dir str) (fs (list str))) -> (list str)
+    (if (null fs) nil (cons (sh/path-join dir (car fs)) (under dir (cdr fs)))))
+
+  ;; The full paths of the golden files ending in ext, in file name order. Raises when the inventory is wrong.
+  (def golden-files ((dir str) (ext str)) -> (list str) (!fs-ro !try)
+    (let ((g (golden-set dir)))
+      (if (null (cdr g))
+        (under dir (tt/by-name (car g) ext))
+        (error (cat "golden inventory of " dir ": " (string-join (cdr g) "; ")))))))

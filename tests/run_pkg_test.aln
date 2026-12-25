@@ -2470,7 +2470,7 @@
 ;; Run one pure audio_rt suite under --strict-types --caps none -O2 requiring exit 0 and final stdout line "0".
 (def- run-audio-rt-one ((repo-dir str) (alien str) (name str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let* ((desc (cat "audio_rt/" name " --strict-types --caps none -O2"))
-         (argv (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+         (argv (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--lib-dir" "tests/audio_rt"
                      "--file" (cat "tests/audio_rt/" name) "--run" "main"))
          (res (sh/exec-in-dir repo-dir nil argv ""))
          (rc (at res 0))
@@ -2497,7 +2497,7 @@
 ;; success record); anything else, a whole-suite skip included, is a failure.
 (def run-media ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((wopt (equal (or (sh/getenv "MEDIA_WASM_OPT") "") "1"))
-         (argv (append (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/media/run_media_tests.aln" "--fast")
+         (argv (append (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "--lib-dir" "tools/scripts" "tests/media/run_media_tests.aln" "--fast")
                        (append (if wopt nil (list "--require-wasm-rt"))
                                (list (sh/path-join tmp-dir "media") alien))))
          (res (sh/exec-in-dir repo-dir nil argv ""))
@@ -5053,11 +5053,11 @@
       (rat run-caps-a64 "vector_r57" "tests/core/vector_r57_regress_test.aln" "io,try")))
     ;; Dependency-light pure audio_rt suites covering lib/audio_rt/ (docs/ALIEN-AUDIO-DSP-DESIGN.md section 11).
     (sec "audio_rt" '((ra run-audio-rt-list
-                        ("cert_test.aln" "ir_test.aln" "layout_test.aln" "bounds_test.aln" "check_test.aln" "work_test.aln" "f32_exact_test.aln"
-                          "eval_test.aln" "sched_test.aln" "c11_test.aln" "lower_test.aln" "voice_alloc_test.aln" "manifest_test.aln" "wasm_test.aln"
-                          "wasm_audit_test.aln" "w2_nodes_test.aln" "xfade_feedback_test.aln" "a64_enc_test.aln" "a64_test.aln" "a64_audit_test.aln"
-                          "spectral_test.aln" "vad_test.aln" "ns_test.aln" "voice2_test.aln" "opt_p21_test.aln" "x64_enc_test.aln"
-                          "x64_audit_test.aln" "rnn_vad_test.aln"))))
+                        ("compiler/cert_test.aln" "compiler/ir_test.aln" "compiler/layout_test.aln" "compiler/bounds_test.aln" "compiler/check_test.aln" "compiler/work_test.aln" "compiler/f32_exact_test.aln"
+                          "compiler/eval_test.aln" "compiler/sched_test.aln" "compiler/c11_test.aln" "compiler/lower_test.aln" "dsp/voice_alloc_test.aln" "compiler/manifest_test.aln" "compiler/wasm_test.aln"
+                          "compiler/wasm_audit_test.aln" "compiler/w2_nodes_test.aln" "compiler/xfade_feedback_test.aln" "compiler/a64_enc_test.aln" "compiler/a64_test.aln" "compiler/a64_audit_test.aln"
+                          "dsp/spectral_test.aln" "dsp/vad_test.aln" "dsp/ns_test.aln" "dsp/voice2_test.aln" "opt_p21_test.aln" "compiler/x64_enc_test.aln"
+                          "compiler/x64_audit_test.aln" "rnn_vad_test.aln"))))
     (sec "cose_checked" '((rat run-checked-codec "cose_checked" "tests/stdlib/net/cose_checked_test.aln" "COSE_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "multipart_checked" '((rat run-checked-codec "multipart_checked" "tests/stdlib/net/multipart_checked_test.aln"
                                  "MULTIPART_CHECKED_OK ALL_TESTS_PASSED")))

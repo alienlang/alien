@@ -369,7 +369,7 @@
 (def- run-x64-cc ((dir str) (lib-obj str) (h-obj str) (pack-file str) (bench-bin str)
                   (bad-cases (list (pair str str))) (cc str) (tag str) (bench bool)) -> i64 (!io !fs-ro !exec)
   (let* ((bin (cat dir (cat "/w7_x64_" tag)))
-         (flags (append (tc/prod-flags) (list "-Itests/ml_mobile")))
+         (flags (tc/prod-flags))
          (c-srcs (append (inputs-of "hosted-srcs")
                          (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tiers.c"
                                "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_fenv.c")))
@@ -417,7 +417,7 @@
 
 ;; Compile one freestanding AArch64 C object; returns 0 on success.
 (def- cc-a64-obj ((cl str) (src str) (isa str) (extra (list str)) (out str)) -> i64 (!io !fs-ro !exec)
-  (let* ((flags (append (tc/prod-flags) (list "-Itests/ml_mobile" "--target=aarch64-linux-gnu"
+  (let* ((flags (append (tc/prod-flags) (list "--target=aarch64-linux-gnu"
                                               "-ffreestanding" "-fno-stack-protector" "-nostdlibinc"
                                               "-DAMPK_NOLIBC" isa "-c")))
          (r (sh/exec-cmd (cons cl (append flags (append extra (list src "-o" out)))) "")))

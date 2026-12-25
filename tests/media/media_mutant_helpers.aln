@@ -1,6 +1,7 @@
 ;;; Shared byte edits and transcript encoding for the media mutant suites.
 
 (module media_mutant_helpers
+  (import golden_paths :as gp)
   (import result :as res)
   (import image :as img)
   (import image_codec :as c)
@@ -86,7 +87,7 @@
     (cond ((fx>= i (len a)) t) ((fx>= i (len b)) nil) ((fx< (byte a i) (byte b i)) t) ((fx> (byte a i) (byte b i)) nil) (t (str-le a b (fx+ i 1)))))
 
   ;; The golden vector directory.
-  (def golden-dir () -> str "tests/data/media/")
+  (def golden-dir () -> str (gp/golden-dir))
 
   ;; Splits s on newlines.
   (def lines-of ((s str) (pos i64) (acc (list str))) -> (list str)
@@ -97,7 +98,7 @@
 
   ;; Reads every corpus file.
   (def read-all ((names (list str)) (acc (list str))) -> (list str) (!io !fs-ro)
-    (if (null names) (reverse acc) (read-all (cdr names) (cons (read-file (cat (golden-dir) (car names))) acc))))
+    (if (null names) (reverse acc) (read-all (cdr names) (cons (read-file (gp/golden-path (car names))) acc))))
 
   ;; The index of x in s at or after i, or -1.
   (def find-from ((s str) (x str) (i i64)) -> i64

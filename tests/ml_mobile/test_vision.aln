@@ -1171,7 +1171,6 @@
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                       (append tgt (list "-DAMPK_SPEECH_STRONG=1"
                                                                         "-DAMPK_VISION_STRONG=1"
-                                                                        "-Itests/ml_mobile"
                                                                         "-nostdlib" "-static" (cat "--ld-path=" lld))
                                                               (append srcs tail)))) ""))
                       (car e10r))))

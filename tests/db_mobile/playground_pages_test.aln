@@ -56,7 +56,7 @@
          (wd (sh/mktemp-dir "dbm-pg-core-suite"))
          (_c (copy-files pg-dir wd mods))
          (suite (sh/path-join wd (cat name ".aln")))
-         (_s (write-file suite (read-file (sh/path-join root (cat "tests/db_mobile/" name ".aln")))))
+         (_s (write-file suite (read-file (sh/path-join root (cat "tests/db_mobile/playground/" name ".aln")))))
          (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--caps" "none"
                                "-O2" "--strict-types" "--file" suite "--run" "main")
                          ""))

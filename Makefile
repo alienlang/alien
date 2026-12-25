@@ -2356,7 +2356,7 @@ test-surface: build/alien-compiler build/alien build/alien-run build/alien-tv bu
 # Run all AlienDB test suites in parallel (override DB_TEST_JOBS=N).
 DB_TEST_JOBS ?= 16
 test-db: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/db/run_all_db_tests.aln --jobs $(DB_TEST_JOBS)
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tools/scripts tests/db/run_all_db_tests.aln --jobs $(DB_TEST_JOBS)
 
 # Run the AlienDB Mobile pure-engine suites in tests/db_mobile/ (docs/designs/db/alien-db-mobile-design.md). DB_MOBILE_TEST_JOBS must
 # be one integer in 1..16, so the setting can never carry other runner options (such as --filter) into make check.
@@ -2375,7 +2375,7 @@ test-db-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
 # Lean proofs are skipped with a [SKIP] line; make verify-audio-rt fails closed instead.
 AUDIO_RT_TEST_JOBS ?= 4
 test-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --jobs $(AUDIO_RT_TEST_JOBS)
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln --jobs $(AUDIO_RT_TEST_JOBS)
 
 # Verify the audio_rt Lean 4 gate (docs/designs/audio/alien-audio-dsp-design.md section 6.4): the generated
 # bench/verify/audio_rt/AdspCertificates.lean must equal the audio_rt.cert rendering of
@@ -2391,7 +2391,7 @@ verify-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-le
 	test -f bench/verify/audio_rt/AdspWave345.lean; \
 	test -f bench/verify/audio_rt/AdspPhase2.lean; \
 	test -f bench/verify/audio_rt/AdspPhase3.lean; \
-	build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean
+	build/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean
 
 # Run AlienDW warehouse regression suite.
 test-dw: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
@@ -2413,12 +2413,12 @@ test-touch-native-codegen: build/alien-compiler build/alien build/alien-run
 # Run the mobile media suite: golden vectors, PNG and VP8L presubmit fuzz tiers, extraction freshness, and the wasm32 build check
 # (fast tier by default; MEDIA_TIER=full runs the 100,000-mutant tier and adds -O1, -O1 GC64K, and AArch64 under qemu-aarch64).
 test-media: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; WFLAG="--require-wasm-rt"; [ "$${MEDIA_WASM_OPT:-0}" = "1" ] && WFLAG=""; build/alien-run --lib-dir lib tests/media/run_media_tests.aln $$WFLAG "$$TD"
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; WFLAG="--require-wasm-rt"; [ "$${MEDIA_WASM_OPT:-0}" = "1" ] && WFLAG=""; build/alien-run --lib-dir lib --lib-dir tools/scripts tests/media/run_media_tests.aln $$WFLAG "$$TD"
 
 # Run the mobile media benchmark: pinned C arms, parity, and timed rounds (MEDIA_BENCH_DIR, MEDIA_BENCH_ROUNDS,
 # MEDIA_BENCH_CPU; see bench/media/README.md for the oracle job and chart regeneration).
 bench-media: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$${MEDIA_BENCH_DIR:-$$(mktemp -d)}; build/alien-run --lib-dir lib bench/media/run.aln "$$TD" $${MEDIA_BENCH_ROUNDS:-3} $${MEDIA_BENCH_CPU:-4}
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$${MEDIA_BENCH_DIR:-$$(mktemp -d)}; build/alien-run --lib-dir lib --lib-dir tools/scripts --lib-dir tests/media bench/media/run.aln "$$TD" $${MEDIA_BENCH_ROUNDS:-3} $${MEDIA_BENCH_CPU:-4}
 
 # Run AlienBrowser security, corpus, fuzz, and regression test suite.
 test-browser: build/alien-compiler build/alien build/alien-run
@@ -2608,7 +2608,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 # builds -O2 only. AArch64 runs need qemu-aarch64 and ld.lld (or LLD=path), wasm32 runs wasm-ld (or WASM_LD),
 # and the AArch64 decoded-object canaries llvm-objdump (or LLVM_OBJDUMP) on non-AArch64 hosts.
 test-ml-mobile: build/alien-compiler build/alien build/alien-ir-verify build/alien-run build/alien-fmt
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/ml_mobile/run_ml_mobile_tests.aln $(MLM_TEST_ARGS) --jobs $(MLM_TEST_JOBS) "$$TD"
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib --lib-dir tools/scripts tests/ml_mobile/run_ml_mobile_tests.aln $(MLM_TEST_ARGS) --jobs $(MLM_TEST_JOBS) "$$TD"
 
 # Run the Lean 4 formal-verification gate for ml_mobile (docs/designs/ml/alien-ml-mobile-design.md, Section 10.1 & Appendix B):
 # checks zero-lean byte-exact alien-lean extraction freshness, 3-tier .pins provenance + live differential vectors,

@@ -4,8 +4,8 @@
 ;;; Whisper exact-integer WER (9 vs 14/1000, -d 1000 cap, NFKD->ASCII, pareto-fallback-gap), and
 ;;; Vision vision_scores[100] replay (docs/ALIEN-ML-MOBILE-BENCH-DESIGN.md, Sections 3.2 & 4).
 
-(module mlm_bench_fx_quality
-  (import mlm_bench_fx_base :as fb)
+(module bench_fx.mlm_bench_fx_quality
+  (import bench_fx.mlm_bench_fx_base :as fb)
   (import sh :as sh)
   (import sjson :as sj)
   (export run-quality-fixtures)

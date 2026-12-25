@@ -1977,6 +1977,9 @@
       (xrt-mk-job 'dup-defs "no-duplicate-toplevel-defs" "" repo)
       (xrt-cmd-job "cli-flag-handling" "" (xrt-aln-script repo "tests/tooling/t2_cli_flags.aln" nil) env-s wd nil)
       (xrt-cmd-job "lib-dir-search-order" "" (xrt-aln-script repo "tests/tooling/lib_dir_search_test.aln" nil) env-s wd nil)
+      (xrt-cmd-job "test-tree-listing" ""
+        (append (list (sh/path-join repo "build/alien-run") "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media")
+                (list "tests/tooling/test_tree_test.aln")) env-s wd 180)
       (xrt-cmd-job "cli-libdir-checkonly" "" (xrt-aln-script repo "tests/multi_target/toolchain/cli_libdir_checkonly_test.aln" nil) env-s wd nil)
       (xrt-cmd-job "module-limit" "" (xrt-aln-script repo "tests/multi_target/toolchain/module_limit_test.aln" nil) env-s wd 120)
       (xrt-cmd-job "warm-cache" "" (xrt-aln-script repo "tests/tooling/warm_cache_test.aln" nil) env-s wd nil)

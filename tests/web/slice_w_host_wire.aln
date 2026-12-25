@@ -15,10 +15,10 @@
   (import str :as s)
   (import web_test_helpers :as h)
   (import web_bridge :as b)
-  (import slice_w_host_ops_a :as oa)
-  (import slice_w_host_ops_b :as ob)
-  (import slice_w_host_ops_c :as oc)
-  (import slice_w_host_ops_d :as od)
+  (import host_wire.slice_w_host_ops_a :as oa)
+  (import host_wire.slice_w_host_ops_b :as ob)
+  (import host_wire.slice_w_host_ops_c :as oc)
+  (import host_wire.slice_w_host_ops_d :as od)
 
   ;; Raise descriptive failure when cond-ok is false.
   (def chk ((cond-ok bool) (msg str)) -> bool (h/chk cond-ok msg))
@@ -261,8 +261,8 @@
            (hyg-paths (append (prefix-dir web all nil)
                               (prefix-dir (sh/path-join root "tests/web")
                                 (list "slice_w_host_shim.mjs" "web_test_helpers.aln"
-                                      "slice_w_host_ops_a.aln" "slice_w_host_ops_b.aln"
-                                      "slice_w_host_ops_c.aln" "slice_w_host_ops_d.aln"
+                                      "host_wire/slice_w_host_ops_a.aln" "host_wire/slice_w_host_ops_b.aln"
+                                      "host_wire/slice_w_host_ops_c.aln" "host_wire/slice_w_host_ops_d.aln"
                                       "slice_w_host_wire.aln" "slice_w_host_dev_sw.aln" "slice_w_host_test.aln") nil)))
            (sz-paths (append (prefix-dir web core nil) (prefix-dir web shell-fs nil)))
            (sz-r (at (run-shim node-bin (list (cat "{\"op\":\"gz_sizes\",\"paths\":" (j/encode (h/slist-to-vec sz-paths (vec))) "}"))) 0))

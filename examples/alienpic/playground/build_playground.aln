@@ -368,7 +368,7 @@
                        "--file" (cat play-dir "/train_playground_models.aln")
                        "--out-elf" trainer-elf))
         (run-cmd (list trainer-elf "--packs-dir" packs-src
-                       "--sealed-out" (cat root "/tests/web/alienpic_ml_sealed_test.alndw")))
+                       "--sealed-out" (cat root "/tests/web/alienpic_data/alienpic_ml_sealed_test.alndw")))
         (sh/rm-rf trainer-elf))
       t)
     ;; 1. Build audited Dev alien_touch_vm_dev.wasm (exports am_wasm_hot_reload) and strip debug 'name' custom section

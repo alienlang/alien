@@ -2991,10 +2991,10 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Runner / Behavior:** `tests/mvc/run_mvc_tests.aln` (parallel pure/negative/wasm32/ACR/AlienPic suites; `--fast` omits `-O1` duplicates, QEMU, and slow CLI scaffold)
   - **Parallelism & Tier Knobs:** `MVC_TEST_JOBS=16`, `MVC_TEST_ARGS='--fast\|--full --jobs N'`
 - **`make test-db`:**
-  - **Runner / Behavior:** `tests/db/run_all_db_tests.aln` (parallel fail-closed runner over all `tests/db/*.aln` suites)
+  - **Runner / Behavior:** `tests/db/run_all_db_tests.aln` (parallel fail-closed runner over every suite in `tests/db/` and its subject folders)
   - **Parallelism & Tier Knobs:** `DB_TEST_JOBS=16` (`--jobs N`, `--filter SUBSTR`)
 - **`make test-db-mobile`:**
-  - **Runner / Behavior:** [`tests/db_mobile/run_db_mobile_tests.aln`](../tests/db_mobile/run_db_mobile_tests.aln) over [`tools/scripts/suite_runner.aln`](../tools/scripts/suite_runner.aln): runs `tests/db_mobile/*_test.aln` in parallel temp dirs (`--caps none --strict-types -O2` for pure suites, `build/alien-run` for scripts), then re-runs pure suites as `wasm32-wasi` under Node `>= 20` (`[SKIP]` if Node or trusted `timeout` is absent); part of `make check`.
+  - **Runner / Behavior:** [`tests/db_mobile/run_db_mobile_tests.aln`](../tests/db_mobile/run_db_mobile_tests.aln) over [`tools/scripts/suite_runner.aln`](../tools/scripts/suite_runner.aln): runs every `*_test.aln` in `tests/db_mobile/` and its folders in parallel temp dirs (`--caps none --strict-types -O2` for pure suites, `build/alien-run` for scripts), then re-runs pure suites as `wasm32-wasi` under Node `>= 20` (`[SKIP]` if Node or trusted `timeout` is absent); part of `make check`.
   - **Parallelism & Tier Knobs:** `DB_MOBILE_TEST_JOBS=8` (`1..16`), plus direct `--filter SUBSTR` and `--no-wasm` (skips wasm32 pass and Node fixtures with `[SKIP]`).
 - **`make test-audio-rt`:**
   - **Runner / Behavior:** `tests/audio_rt/run_audio_rt_tests.aln` (fail-closed runner over the `audio_rt` suites listed in its manifest: pure suites run in parallel with `--caps none --strict-types -O2`, effectful toolchain audit/oracle suites run with `-O2`, plus the Lean gate of `make verify-audio-rt`, skipped with a `[SKIP]` line when `lean` is missing)

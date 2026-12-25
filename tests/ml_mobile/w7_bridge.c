@@ -12,8 +12,8 @@
 #endif
 
 #define HX_BRACKET_IMPL
-#include "fenv_hostile.h"
-#include "harness_io.h"
+#include "harness/fenv_hostile.h"
+#include "harness/harness_io.h"
 #include "ampk_fenv.h"
 #include "ampk_kernels.h"
 

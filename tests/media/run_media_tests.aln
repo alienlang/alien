@@ -1,7 +1,7 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/scripts
 ;;; tests/media/run_media_tests.aln -- mobile media test runner (design Sections 7.3, 7.5, 9.5, and 10.2 W1).
 ;;; Usage (from the repository root):
-;;;   build/alien-run --lib-dir lib tests/media/run_media_tests.aln [--fast|--full] [--oracles] SCRATCH_DIR [ALIEN]
+;;;   build/alien-run --lib-dir lib --lib-dir tools/scripts tests/media/run_media_tests.aln [--fast|--full] [--oracles] SCRATCH_DIR [ALIEN]
 ;;; Tiers: the fast tier is the default (-O2 and -O2 GC64K, 2,000 mutants per codec); --full or MEDIA_TIER=full (an
 ;;; explicit --fast wins) adds -O1, -O1 GC64K, and AArch64 -O2 under qemu-aarch64, and runs the 100,000-mutant tier.
 ;;; Each suite runs in its own child (in parallel, each with an isolated scratch directory) that compiles the suite per
@@ -19,7 +19,9 @@
 ;;; PASSED-WITH-SKIPS; the last line is MEDIA_TESTS_OK on success.
 ;;; ALIEN defaults to build/alien and ALIEN_RUN to build/alien-run.
 
+(import golden_set :as gs)
 (import sh :as sh)
+(import test_tree :as tt)
 
 ;; Every tests/media suite with its success marker; check-test-hygiene requires each test file to appear here.
 (def- suites () -> (list (list str))
@@ -665,7 +667,7 @@
 ;; never a skip): a mirror with placeholder archives, and one whose zlib archive is a readable tarball with the wrong
 ;; digest that lists a file the tree lacks (the digest is checked before any listing). Returns (failures skips).
 (def- availability-checks ((tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
-  (let* ((inv (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/media/run.aln" "--prebuilt-inventory") ""))
+  (let* ((inv (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media" "bench/media/run.aln" "--prebuilt-inventory") ""))
          (paths (lines-of (at inv 1)))
          (gap (mirror tmp "avail-gap" paths)) (man (mirror tmp "avail-manifest" paths)) (full (mirror tmp "avail-full" paths))
          (tarred (mirror tmp "avail-tar" paths))
@@ -696,7 +698,7 @@
 
 ;; The prebuilt oracle entry point with ALIEN_MEDIA_DEPS_DIR at deps.
 (def- prebuilt-run ((tmp str) (deps str)) -> any (!exec)
-  (sh/exec-in-dir "." (list (cons "ALIEN_MEDIA_DEPS_DIR" deps)) (list (alien-run) "--lib-dir" "lib" "bench/media/run.aln" "--oracles" "--prebuilt-only" (cat deps "-scratch")) ""))
+  (sh/exec-in-dir "." (list (cons "ALIEN_MEDIA_DEPS_DIR" deps)) (list (alien-run) "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media" "bench/media/run.aln" "--oracles" "--prebuilt-only" (cat deps "-scratch")) ""))
 
 ;; Creates an empty file at dir/<p> for each relative path (a directory for paths ending in .git).
 (def- placeholders ((dir str) (ps (list str))) -> i64 (!fs !fs-ro !exec)
@@ -1074,33 +1076,16 @@
        "scanner self-test failed: kw-at?/bar-kw-match? end-of-buffer bounds check failed")
       (t ""))))
 
-;; The golden set's own files besides its manifest rows.
-(def- golden-own () -> (list str) (list "README.md" "golden.manifest" "yuv_golden.manifest" "nv21_64x48.yuv"))
-
-;; The golden inventory (Section 9.5): every file under tests/data/media is a manifest row's file or one of the set's
-;; own files, and the whole set is at most 1 MiB.
-(def- golden-inventory () -> i64 (!io !fs-ro !exec)
-  (let* ((r (sh/exec-cmd (list "ls" "-1A" "tests/data/media") ""))
-         (files (lines-of (at r 1)))
-         (rows (golden-row-files (lines-of (read-file "tests/data/media/golden.manifest")) nil))
-         (extra (unlisted files rows nil))
-         (bytes (total-bytes files 0)))
-    (cond ((not (= (at r 0) 0)) (progn (print "[FAIL] golden inventory: cannot list tests/data/media") 1))
-          ((not (null extra)) (progn (print (cat "[FAIL] golden inventory: unlisted files " (str extra))) 1))
-          ((fx> bytes 1048576) (progn (print (cat "[FAIL] golden inventory: " (str bytes) " bytes, over the 1 MiB budget")) 1))
-          (t (progn (print (cat "[PASS] golden inventory: " (str (length files)) " files, " (str bytes) " bytes (budget 1 MiB), none unlisted")) 0)))))
-
-;; The file of every png or webp manifest row.
-(def- golden-row-files ((ls (list str)) (acc (list str))) -> (list str)
-  (cond ((null ls) acc)
-        ((or (string-eq-at (car ls) 0 "png ") (string-eq-at (car ls) 0 "webp ")) (golden-row-files (cdr ls) (cons (nth 1 (words (car ls) 0 nil)) acc)))
-        (t (golden-row-files (cdr ls) acc))))
-
-;; The files neither listed by a row nor among the set's own files.
-(def- unlisted ((fs (list str)) (rows (list str)) (acc (list str))) -> (list str)
-  (cond ((null fs) (reverse acc))
-        ((or (fx= (len (car fs)) 0) (member (car fs) rows) (member (car fs) (golden-own))) (unlisted (cdr fs) rows acc))
-        (t (unlisted (cdr fs) rows (cons (car fs) acc)))))
+;; The golden inventory (Section 9.5): every file under tests/data/media is a manifest row's file in its folder or one of
+;; the set's own files, none is missing, and the whole set is at most 1 MiB.
+(def- golden-inventory () -> i64 (!io !fs-ro !try)
+  (let ((g (gs/golden-set "tests/data/media")))
+    (if (null (cdr g))
+      (let ((bytes (total-bytes (car g) 0)))
+        (if (fx> bytes 1048576)
+          (progn (print (cat "[FAIL] golden inventory: " (str bytes) " bytes, over the 1 MiB budget")) 1)
+          (progn (print (cat "[PASS] golden inventory: " (str (length (car g))) " files, " (str bytes) " bytes (budget 1 MiB), none unlisted")) 0)))
+      (progn (tt/report "golden inventory" (cdr g)) 1))))
 
 ;; The total size of the files.
 (def- total-bytes ((fs (list str)) (n i64)) -> i64 (!fs-ro)
@@ -1108,7 +1093,7 @@
 
 ;; The bench harness's offline parser self-test (nm listings of GNU, BSD, and LLVM archives).
 (def- bench-self-test () -> (list i64) (!io !exec)
-  (let* ((r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/media/run.aln" "--self-test") ""))
+  (let* ((r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media" "bench/media/run.aln" "--self-test") ""))
          (rec (terminal-record (at r 1))))
     (if (and (= (at r 0) 0) (equal rec "MEDIA_BENCH_SELFTEST_OK nm=5 stale-output=1 controlled-env=1 cli-overrides=1"))
       (let ((k (child-skips r))) (progn (print (cat "[PASS] " rec)) (list 0 k)))
@@ -1124,7 +1109,7 @@
     (progn (print "[SKIP] media oracles: ALIEN_MEDIA_DEPS_DIR is not a prebuilt dependency directory (test runs never fetch)")
            (list 0 1))
     (let* ((r (sh/exec-in-dir "." (list (cons "ALIEN" alien))
-                              (list (alien-run) "--lib-dir" "lib" "bench/media/run.aln" "--oracles" "--prebuilt-only" (sh/path-join tmp "oracles"))
+                              (list (alien-run) "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media" "bench/media/run.aln" "--oracles" "--prebuilt-only" (sh/path-join tmp "oracles"))
                               ""))
            (rec (terminal-record (at r 1))))
       (show (at r 1) (at r 2))

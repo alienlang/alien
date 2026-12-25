@@ -14,7 +14,7 @@
 (import result :as res)
 (import deflate :as z)
 
-;; Reads a golden vector by file name.
+;; Reads a golden vector by its path under tests/data/media/.
 (def- golden ((name str)) -> str !fs-ro
   (read-file (cat "tests/data/media/" name)))
 
@@ -99,10 +99,10 @@
 ;; reject it on the limits. trns_truncated.png ends four bytes into a declared six-byte tRNS payload, which the oracle
 ;; arms must reject without reading past the file.
 (def- png-fixtures () -> (list (list str)) !fs-ro
-  (let* ((rgb (golden "png_ct2_bd8_plain.png"))
-         (gray (golden "png_ct0_bd8_plain.png"))
-         (pal (golden "png_ct3_bd8_plain.png"))
-         (rgba (golden "png_ct6_bd8_plain.png"))
+  (let* ((rgb (golden "png_formats/png_ct2_bd8_plain.png"))
+         (gray (golden "png_formats/png_ct0_bd8_plain.png"))
+         (pal (golden "png_formats/png_ct3_bd8_plain.png"))
+         (rgba (golden "png_formats/png_ct6_bd8_plain.png"))
          (rgb-idat (find rgb 8 "IDAT"))
          (gray-idat (find gray 8 "IDAT"))
          (pal-plte (find pal 8 "PLTE"))

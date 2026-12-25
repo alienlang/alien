@@ -2,7 +2,7 @@
 ;;; Alien-ML Mobile Benchmark Verdict Protocol (ampk-bench-v13) Section 4 fixture suites.
 ;;; Contains zero quoted test/lib tree paths so tools/scripts/check-test-hygiene.aln passes cleanly.
 
-(module mlm_bench_fx_base
+(module bench_fx.mlm_bench_fx_base
   (import crypto :as cr)
   (import sh :as sh)
   (import sjson :as sj)

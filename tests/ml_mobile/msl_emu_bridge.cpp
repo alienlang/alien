@@ -18,7 +18,7 @@ int main(int argc, char **argv) {
 }
 #else
 #define MSL_BRIDGE_COMMON_IMPL 1
-#include "msl_tg_rt.h"
+#include "msl/msl_tg_rt.h"
 
 using EmuRt = MslTgRt<float>;
 

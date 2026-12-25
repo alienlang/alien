@@ -1,6 +1,6 @@
 ;;; Dispatch codec, measurement, native service and gesture fixtures.
 
-(module slice_w_host_ops_d
+(module host_wire.slice_w_host_ops_d
   (export command-init)
   (import web_bridge :as b)
 

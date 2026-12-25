@@ -8,6 +8,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import test_tree :as tt)
 
 ;; Locate repository root containing Makefile and tests/compiler/.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -237,6 +238,39 @@
     (progn
       (print-err (cat "[FAIL] " label ": " (car ds)))
       (report-sorted label (cdr ds) (fx+ n 1)))))
+
+;; True when the runner or Makefile text names test f of tests tree rel exactly: quoted, as its path under rel with or
+;; without .aln or as its full path, or as a word of a make recipe. A longer name that contains it does not count.
+(def- names-test-p ((haystack str) (rel str) (f str)) -> bool
+  (let ((word (cat " " rel "/" f)))
+    (or (s/contains haystack (cat "\"" f "\"")) (s/contains haystack (cat "\"" (sub f 0 (fx- (len f) 4)) "\""))
+        (names-path-p haystack (cat rel "/" f))
+        (s/contains haystack (cat word " ")) (s/contains haystack (cat word ";")) (s/contains haystack (cat word "\n")))))
+
+;; In-memory check of names-test-p: every accepted spelling, then longer names, bare tails and messages that must not count.
+(def- names-self-check () -> i64 !io
+  (let ((ok (lambda ((hay str)) -> bool (names-test-p hay "tests/w" "x/a_test.aln"))))
+    (if (and (ok "(\"x/a_test.aln\")") (ok "(job \"x/a_test\")") (ok "'tests/w/x/a_test.aln'") (ok "run tests/w/x/a_test.aln; fi")
+             (not (ok "\"x/a_test.aln.bak\" \"x/a_test_old\"")) (not (ok "\"a_test.aln\" \"y/x/a_test.aln\""))
+             (not (ok "run tests/w/x/a_test.aln.bak; echo \"[SKIP] tests/w/x/a_test.aln: no node\"")))
+      0
+      (progn (print-err "[FAIL] check-test-hygiene: internal test-name matching self-check failed") 1))))
+
+;; Print one failure per file that the text does not name; returns fails plus their count.
+(def- unnamed-tests ((files (list str)) (rel str) (haystack str) (fails i64)) -> i64 !io
+  (cond
+    ((null files) fails)
+    ((names-test-p haystack rel (car files)) (unnamed-tests (cdr files) rel haystack fails))
+    (t
+     (progn
+       (print-err (cat "[FAIL] " rel ": unwired file '" (car files) "'"))
+       (unnamed-tests (cdr files) rel haystack (fx+ fails 1))))))
+
+;; Check that the text names every *_test.aln file of tests tree rel and its folders. Anything test_tree cannot vouch for
+;; fails too, repeated file names included, so a stray copy cannot pass as the wired test whose name it shares.
+(def- check-wired-tree ((root str) (rel str) (haystack str) (fails i64)) -> i64 (!io !fs-ro !try)
+  (let ((w (tt/tree (sh/path-join root rel) "_test.aln")))
+    (unnamed-tests (pick-matching (car w) "_test.aln" nil) rel haystack (fx+ fails (report-diags rel (cdr w))))))
 
 ;; True when basename-bearing path p names a Touch test file (test_*.aln or *_test.aln).
 (def- touch-test-p ((p str)) -> bool
@@ -717,40 +751,43 @@
                            (cons (cat "lib/ml_mobile/" (mlm-dots-to-slashes (sub (car names) 10 (len (car names)))) ".aln") acc)))
     (t (mlm-lib-import-paths (cdr names) acc))))
 
-;; Resolve one imported module name to a file under lib/ml_mobile/ or (only when importing from tests/ml_mobile/)
-;; a sibling file under tests/ml_mobile/, or nil for other modules.
-(def- mlm-import-path ((texts (map str str)) (name str) (in-tests bool)) -> (? str)
-  (cond
-    ((s/starts-with name "ml_mobile.")
-     (cat "lib/ml_mobile/" (mlm-dots-to-slashes (sub name 10 (len name))) ".aln"))
-    ((and in-tests (not (s/contains name ".")))
-     (let ((p (cat "tests/ml_mobile/" name ".aln")))
-       (if (has texts p) p nil)))
-    (t nil)))
+;; The walked file that an import of `name` loads in a compile whose entry file is in folder `dir`, or nil for a module
+;; outside these trees. As in the compiler, the entry's own folder comes first, then lib/, whichever module imports it.
+(def- mlm-import-path ((texts (map str str)) (name str) (dir str)) -> (? str)
+  (let* ((rel (cat (mlm-dots-to-slashes name) ".aln")) (p (sh/path-join dir rel)))
+    (cond ((has texts p) p)
+          ((s/starts-with name "ml_mobile.") (cat "lib/" rel))
+          (t nil))))
 
-;; Resolve a list of imported module names to lib/ml_mobile/ and (for tests/ml_mobile/ files) sibling paths.
-(def- mlm-resolve-imports ((texts (map str str)) (names (list str)) (in-tests bool) (acc (list str))) -> (list str)
+;; Resolve a list of imported module names for an entry file in folder `dir`.
+(def- mlm-resolve-imports ((texts (map str str)) (names (list str)) (dir str) (acc (list str))) -> (list str)
   (if (null names)
     acc
-    (let ((p (mlm-import-path texts (car names) in-tests)))
-      (mlm-resolve-imports texts (cdr names) in-tests (if (null p) acc (cons p acc))))))
+    (let ((p (mlm-import-path texts (car names) dir)))
+      (mlm-resolve-imports texts (cdr names) dir (if (null p) acc (cons p acc))))))
 
-;; Transitive closure of lib/ml_mobile/ and tests/ml_mobile/ imports reachable from `queue`.
-(def- mlm-imports-walk ((texts (map str str)) (queue (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+;; Transitive closure of the imports reachable from `queue` in a compile whose entry file is in folder `dir`.
+(def- mlm-imports-walk ((texts (map str str)) (queue (list str)) (dir str) (seen (map str bool)) (acc (list str))) -> (list str)
   (cond
     ((null queue) acc)
-    ((has seen (car queue)) (mlm-imports-walk texts (cdr queue) seen acc))
+    ((has seen (car queue)) (mlm-imports-walk texts (cdr queue) dir seen acc))
     (t
      (let* ((p (car queue))
-            (in-tests (s/starts-with p "tests/ml_mobile/"))
-            (more (if (has texts p)
-                    (mlm-resolve-imports texts (mlm-parsed-import-names (get texts p)) in-tests nil)
-                    nil)))
-       (mlm-imports-walk texts (append more (cdr queue)) (put seen p t) (cons p acc))))))
+            (more (if (has texts p) (mlm-resolve-imports texts (mlm-parsed-import-names (get texts p)) dir nil) nil)))
+       (mlm-imports-walk texts (append more (cdr queue)) dir (put seen p t) (cons p acc))))))
 
-;; Every lib/ml_mobile/ and sibling tests/ml_mobile/ module transitively imported by raw script text.
-(def- mlm-transitive-imports ((texts (map str str)) (raw str)) -> (list str)
-  (mlm-imports-walk texts (mlm-resolve-imports texts (mlm-parsed-import-names raw) t nil) (make-map) nil))
+;; Every walked module that script `script` transitively imports.
+(def- mlm-transitive-imports ((texts (map str str)) (script str)) -> (list str)
+  (let ((dir (sh/dirname script)))
+    (mlm-imports-walk texts (mlm-resolve-imports texts (mlm-parsed-import-names (get texts script)) dir nil) dir (make-map) nil)))
+
+;; The .aln files among the paths `ps`, each compiled as an entry file, and every walked module they import.
+(def- mlm-entry-imports ((texts (map str str)) (ps (list str))) -> (list str)
+  (cond
+    ((null ps) nil)
+    ((s/ends-with (car ps) ".aln")
+     (append (mlm-imports-walk texts (list (car ps)) (sh/dirname (car ps)) (make-map) nil) (mlm-entry-imports texts (cdr ps))))
+    (t (mlm-entry-imports texts (cdr ps)))))
 
 ;; C text with // and /* */ comments removed (string and character literals kept), so a commented-out include
 ;; never counts as wiring.
@@ -787,16 +824,28 @@
     ((and (or (s/ends-with (car work) ".c") (s/ends-with (car work) ".h")) (has texts (car work)))
      (let* ((raw (get texts (car work)))
             (code (mlm-strip-c raw 0 (len raw) 0 nil 0))
-            (found (mlm-existing texts (mlm-includes-lines (s/split-lines code) nil))))
+            (found (mlm-existing texts (sh/dirname (car work)) (mlm-includes-lines (s/split-lines code) nil))))
        (mlm-headers-walk texts (append found (cdr work)) (put seen (car work) t) (append found acc))))
     (t (mlm-headers-walk texts (cdr work) (put seen (car work) t) acc))))
 
-;; The paths that are walked regular files (includes found through -I elsewhere are not this tree's files).
-(def- mlm-existing ((texts (map str str)) (ps (list str))) -> (list str)
+;; The walked files that the tests/ml_mobile/<name> include paths `ps` of a C file in folder `dir` load: only <name>
+;; beside that file. No compile searches another folder of this tree (mlm-search-flags), so any other name is a header of
+;; ext/ml_mobile.
+(def- mlm-existing ((texts (map str str)) (dir str) (ps (list str))) -> (list str)
+  (if (null ps)
+    nil
+    (let ((p (sh/path-join dir (sub (car ps) (len "tests/ml_mobile/") (len (car ps))))) (rest (mlm-existing texts dir (cdr ps))))
+      (if (has texts p) (cons p rest) rest))))
+
+;; Keep the strings that make a compile search a folder of this tree for modules or headers, which the lookups above
+;; would miss. The mock jni.h is included with <> and listed in its suite's inputs.
+(def- mlm-search-flags ((xs (list str))) -> (list str)
   (cond
-    ((null ps) nil)
-    ((has texts (car ps)) (cons (car ps) (mlm-existing texts (cdr ps))))
-    (t (mlm-existing texts (cdr ps)))))
+    ((null xs) nil)
+    ((or (equal (car xs) "tests/ml_mobile")
+         (and (s/starts-with (car xs) "-Itests/ml_mobile") (not (equal (car xs) "-Itests/ml_mobile/mock_jni"))))
+     (cons (car xs) (mlm-search-flags (cdr xs))))
+    (t (mlm-search-flags (cdr xs)))))
 
 ;; Parse a line-start `#include "..."` directive (allowing spaces after # and include) into a tests/ml_mobile/ path,
 ;; or nil when the line is not a quoted include directive (never matches inside string literals).
@@ -820,13 +869,6 @@
     (let ((inc (mlm-line-include (car lines))))
       (mlm-includes-lines (cdr lines) (if (null inc) acc (cons inc acc))))))
 
-;; Filter paths ending in .aln so mlm-imports-walk traces transitive imports of compiled .aln harnesses in suite-inputs.
-(def- mlm-aln-paths ((ps (list str))) -> (list str)
-  (cond
-    ((null ps) nil)
-    ((s/ends-with (car ps) ".aln") (cons (car ps) (mlm-aln-paths (cdr ps))))
-    (t (mlm-aln-paths (cdr ps)))))
-
 ;; Every file a script suite uses: its own path, the tree paths of its suite-inputs table (the only place a
 ;; suite may name them), the modules it or its tabled .aln files import, and the headers its tabled C files include.
 (def- mlm-suite-inputs ((texts (map str str)) (script str)) -> (list str)
@@ -834,8 +876,8 @@
          (tabled (mlm-tree-paths (mlm-def-strings text "(def- suite-inputs"))))
     (cons script
           (append tabled
-                  (append (mlm-transitive-imports texts text)
-                          (append (mlm-imports-walk texts (mlm-aln-paths tabled) (make-map) nil)
+                  (append (mlm-transitive-imports texts script)
+                          (append (mlm-entry-imports texts tabled)
                                   (mlm-headers texts tabled nil)))))))
 
 ;; The group keys of a suite-inputs table (its quoted strings that are not paths).
@@ -885,8 +927,9 @@
     ((s/starts-with (car mods) "tests/ml_mobile/")
      (let* ((raw (if (has texts (car mods)) (get texts (car mods)) ""))
             (code (mlm-strip raw 0 (len raw) nil nil 0))
-            (stray (mlm-tree-paths (mlm-quoted code 0 nil))))
-       (fx+ (mlm-missing-set stray (make-map) (cat (car mods) ": helper module quotes a test path outside suite-inputs: "))
+            (xs (mlm-quoted code 0 nil)))
+       (fx+ (fx+ (mlm-missing-set (mlm-tree-paths xs) (make-map) (cat (car mods) ": helper module quotes a test path outside suite-inputs: "))
+                 (mlm-missing-set (mlm-search-flags xs) (make-map) (cat (car mods) ": search folder the import and include audit does not model: ")))
             (mlm-helper-strays texts (cdr mods)))))
     (t (mlm-helper-strays texts (cdr mods)))))
 
@@ -899,11 +942,12 @@
          (table (mlm-def-strings text "(def- suite-inputs"))
          (outside (mlm-without text "(def- suite-inputs"))
          (code (mlm-strip outside 0 (len outside) nil nil 0))
-         (stray (mlm-tree-paths (mlm-quoted code 0 nil)))
-         (mods (mlm-transitive-imports texts text)))
+         (xs (mlm-quoted code 0 nil))
+         (mods (mlm-transitive-imports texts script)))
     (fx+ (if (null table) (mlm-fail (cat script ": no suite-inputs table")) 0)
          (fx+ (mlm-unused-groups script code table (mlm-group-keys table))
-              (fx+ (mlm-missing-set stray (make-map) (cat script ": quotes a test path outside suite-inputs: "))
+              (fx+ (fx+ (mlm-missing-set (mlm-tree-paths xs) (make-map) (cat script ": quotes a test path outside suite-inputs: "))
+                        (mlm-missing-set (mlm-search-flags xs) (make-map) (cat script ": search folder the import and include audit does not model: ")))
                    (mlm-helper-strays texts mods))))))
 
 ;; Count the groups that code never uses, or uses only through input-of while listing other than one file.
@@ -1012,7 +1056,8 @@
 
 ;; In-memory self-checks for the ml_mobile scanner primitives: escaped quotes and |...| symbols cannot invert
 ;; string parity or hide comments, comments and blank lines cannot mis-slice top-level definitions, bare and
-;; nested imports resolve without matching string or |...| decoys, and C #include parsing ignores string literals.
+;; nested imports resolve without matching string or |...| decoys, C #include parsing ignores string literals, and a
+;; module or header that only shares a name with a library one is not credited.
 (def- mlm-self-check () -> i64 !io
   (let* ((q-ok (equal (mlm-tree-paths (mlm-quoted "(f \"\\\"\" \"tests/ml_mobile/x.c\")" 0 nil))
                       (list "tests/ml_mobile/x.c")))
@@ -1037,8 +1082,21 @@
                             (list "mlm_helper")))
          (inc-src "const char *s = \"#include \\\"fake.h\\\"\";\n#  include   \"real.h\"\n")
          (inc-ok (equal (mlm-includes-lines (s/split-lines (mlm-strip-c inc-src 0 (len inc-src) 0 nil 0)) nil)
-                        (list "tests/ml_mobile/real.h"))))
-    (if (and q-ok bar-q-ok mid-ok mid-imp-ok span-ok imp-ok bar-imp-ok sib-imp-ok inc-ok)
+                        (list "tests/ml_mobile/real.h")))
+         ;; fx/b.aln is compiled from tests/ml_mobile/, so its crypto is the library's and its top is the entry folder's.
+         (texts (put (put (put (put (put (put (make-map) "tests/ml_mobile/fx/b.aln" "(module fx.b (import crypto) (import top))")
+                                         "tests/ml_mobile/fx/crypto.aln" "") "tests/ml_mobile/top.aln" "")
+                               "tests/ml_mobile/run/x.c" "#include \"n.h\"\n") "tests/ml_mobile/harness/n.h" "")
+                     "tests/ml_mobile/y.c" "#include \"harness/n.h\"\n"))
+         (root-ok (and (equal (mlm-imports-walk texts (list "tests/ml_mobile/fx/b.aln") "tests/ml_mobile" (make-map) nil)
+                              (list "tests/ml_mobile/top.aln" "tests/ml_mobile/fx/b.aln"))
+                       (equal (mlm-entry-imports texts (list "tests/ml_mobile/fx/b.aln"))
+                              (list "tests/ml_mobile/fx/crypto.aln" "tests/ml_mobile/fx/b.aln"))))
+         (dir-ok (and (null (mlm-headers texts (list "tests/ml_mobile/run/x.c") nil))
+                      (equal (mlm-headers texts (list "tests/ml_mobile/y.c") nil) (list "tests/ml_mobile/harness/n.h"))
+                      (equal (mlm-search-flags (list "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni" "-Itests/ml_mobile/harness"))
+                             (list "-Itests/ml_mobile/harness")))))
+    (if (and root-ok dir-ok q-ok bar-q-ok mid-ok mid-imp-ok span-ok imp-ok bar-imp-ok sib-imp-ok inc-ok)
       0
       (mlm-fail "internal ml_mobile scanner self-check failed"))))
 
@@ -1752,7 +1810,7 @@
                    " \ttest -f bench/verify/audio_rt/AdspWave345.lean; \\"
                    " \ttest -f bench/verify/audio_rt/AdspPhase2.lean; \\"
                    " \ttest -f bench/verify/audio_rt/AdspPhase3.lean; \\"
-                   " \tbuild/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean")))
+                   " \tbuild/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean")))
     (cond
       ((mk-has-recipeprefix-p lines)
        (progn (print-err "[FAIL] Makefile verify-audio-rt: .RECIPEPREFIX is forbidden (could hide overriding rules)") 1))
@@ -2094,12 +2152,12 @@
                              (read-aln-code (sh/path-join root "tests/multi_target/runtime/embedded_perf_lib_test.aln")))))
              (f0 (check-flat-copies root "tests/compiler" (check-flat-copies root "tests/multi_target" 0)))
              (f1 (check-wired-paths "tests/compiler" (dir-matching (sh/path-join root "tests/compiler") "_test.aln") xrt f0))
-             (f2 (check-wired-list "tests/web" (dir-matching (sh/path-join root "tests/web") "_test.aln") web-r f1))
+             (f2 (check-wired-tree root "tests/web" web-r (fx+ f1 (names-self-check))))
              (f3 (check-wired-list "tests/browser" (dir-either (sh/path-join root "tests/browser") "test_" ".aln" "_test.aln") br-r f2))
              (f4 (check-touch-tree root f3))
              (f5 (check-wired-list "tests/mvc" (dir-either (sh/path-join root "tests/mvc") "test_" ".aln" "_test.aln") mvc-r f4))
              (f5s (check-wired-list "tests/surface" (dir-either (sh/path-join root "tests/surface") "test_" ".aln" "_test.aln") surf-r f5))
-             (f5a (check-wired-list "tests/audio_rt" (dir-matching (sh/path-join root "tests/audio_rt") "_test.aln") art-r f5s))
+             (f5a (check-wired-tree root "tests/audio_rt" art-r f5s))
              (f5b (check-wired-list "tests/media" (dir-either (sh/path-join root "tests/media") "test_" ".aln" "_test.aln") media-r f5a))
              (f5m (fx+ f5b (check-mlm-manifest root)))
              (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5m))
