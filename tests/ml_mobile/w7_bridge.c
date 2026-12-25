@@ -1,4 +1,4 @@
-/* Minimal C11 FENV/clock/Alien--lib bridge for Pure-Alien tests/ml_mobile/rt_w7_harness.aln
+/* Minimal C11 FENV/clock/Alien--lib bridge for Pure-Alien rt_w7_harness.aln
  * (Section 12 Wave 7). Benchmark loops measure C->--lib calls, not Alien FFI overhead. */
 #if !defined(AMPK_NOLIBC)
 #define _POSIX_C_SOURCE 200809L

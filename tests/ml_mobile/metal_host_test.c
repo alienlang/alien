@@ -1,5 +1,5 @@
 /* Compile-time platform flags and LP64 ABI _Static_assert pins for the Pure-Alien ampk_model access in
- * Metal host Suites 1-11 (tests/ml_mobile/rt_metal_host.aln, rt_metal_host_tests.aln, rt_metal_host_abi.aln;
+ * Metal host Suites 1-11 (rt_metal_host.aln, rt_metal_host_tests.aln, rt_metal_host_abi.aln;
  * docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6.3, 7.3, 7.4 and 8.4). */
 #include <stddef.h>
 #include <stdint.h>

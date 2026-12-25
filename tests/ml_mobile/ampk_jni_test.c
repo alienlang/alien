@@ -1,4 +1,4 @@
-/* LP64 ABI pins and recording link-seam stubs for Pure-Alien tests/ml_mobile/rt_jni_test.aln.
+/* LP64 ABI pins and recording link-seam stubs for Pure-Alien rt_jni_test.aln.
  * Compiled without -DAMPK_JNI_IMG_PROBE alongside libampk.a (verifying ABI pins under Clang,
  * UBSan-trap, and GCC), or with -DAMPK_JNI_IMG_PROBE (no real model needed) so `rt_jni_test --img-probe`
  * proves examples/ml_mobile/android/ampk_jni.c forwards the exact direct-ByteBuffer capacity as `len`
@@ -16,7 +16,7 @@ typedef struct {
     int direct;
 } mock_buf;
 
-/* Compile-time LP64 ABI pins verified against tests/ml_mobile/rt_jni_test.aln & rt_ffi_common.aln. */
+/* Compile-time LP64 ABI pins verified against rt_jni_test.aln & rt_ffi_common.aln. */
 _Static_assert(FE_INVALID == 1, "FE_INVALID ABI pin");
 _Static_assert(sizeof(mock_buf) == 24 && offsetof(mock_buf, ptr) == 0 &&
                offsetof(mock_buf, cap) == 8 && offsetof(mock_buf, direct) == 16, "mock_buf ABI");
