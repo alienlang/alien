@@ -1122,7 +1122,7 @@
         (let-result ((out-c (jobs-cost js 0 (fx- out-cap used)))
                  (u-out (charge-bytes used out-c lim))
                  (_u-pk (charge-bytes u-out c-len lim)))
-          (let* ((rs0 (if (null js) (vec) (rd/run-jobs (job-vec js nil))))
+          (let* ((rs0 (if (null js) (vec) (rd/run-jobs-detached (job-vec js nil))))
                  (nrs (len rs0))
                  (rs (if (fx= nrs 0) rs0 (unpin-chunk-bufs rs0 c 0 nrs (vec-make nrs (r/Ok (m/empty-buf)))))))
             (load-wave-batches ps sc sel (rd/empty-dicts) lim rs 0 u-out acc))))))

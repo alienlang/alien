@@ -401,16 +401,16 @@
     (bytes-from-tvec dst 0 n))
 
   ;; 100% self-tail-recursive (O(1) Wasm32 stack!) zero-allocation SIMD LZ4 sequence decoder (__pwf twin) over str.
-  ;; Uses bytes-u56-at to fetch token + first 4 literal bytes in one load and constant-count inline SIMD
-  ;; u8-vec-copy / u32 stores for ALL dist >= 4 (16B movdqu on dist >= 16, 8B copy on 8 <= dist < 16, 4B copy on
-  ;; 4 <= dist < 8) and ALL low 0..14; exits cleanly to dec-block only on extended spans (hi==15, low==15),
-  ;; dist < 4, or near-end tails.
+  ;; Uses 1 or 2 64-bit stores (u8-vec-set-u64 from bytes-u64-at: 1 store for hi <= 8, 2 stores for 9..14, strictly
+  ;; within p + 17 <= end - 2 and o + 15 inside the 48-byte headroom) plus constant-count inline SIMD u8-vec-copy /
+  ;; u32 stores for ALL dist >= 4 (16B movdqu on dist >= 16, 8B copy on 8 <= dist < 16, 4B copy on 4 <= dist < 8)
+  ;; and ALL low 0..14; exits cleanly to dec-block only on extended spans (hi==15, low==15), dist < 4, or tails.
   (def- dec-fast ((dst !u8-vec) (s str) (p i64) (o i64) (end19 i64) (floor i64) (buf-lim i64) (last i64)) -> !u8-vec
     (if (or (fx>= p end19) (fx> o buf-lim))
       (dec-exit dst p o (fx+ last 1))
-      (let* ((w0 (bytes-u56-at s p))
-             (hi (fxand (fxshr w0 4) 15))
-             (low (fxand w0 15)))
+      (let* ((tok (byte s p))
+             (hi (fxshr tok 4))
+             (low (fxand tok 15)))
         (if (or (fx= hi 15) (fx= low 15))
           (dec-exit dst p o (fx+ last 1))
           (let* ((q0 (fx+ p 1))
@@ -420,12 +420,8 @@
                  (src (fx- pos dist)))
             (if (or (fx< dist 4) (fx< src floor))
               (dec-exit dst p o (fx+ last 1))
-              (let* (((dl0 !u8-vec) (u8-vec-set-u32 dst o (fxshr w0 8)))
-                     ((dl1 !u8-vec) (u8-vec-set-u32 dl0 (fx+ o 4) (bytes-u32-at s (fx+ p 5))))
-                     ((dlit !u8-vec)
-                      (if (fx<= hi 8) dl1
-                        (let (((dl2 !u8-vec) (u8-vec-set-u32 dl1 (fx+ o 8) (bytes-u32-at s (fx+ p 9)))))
-                          (u8-vec-set-u32 dl2 (fx+ o 12) (bytes-u32-at s (fx+ p 13))))))
+              (let* (((dl0 !u8-vec) (u8-vec-set-u64 dst o (bytes-u64-at s (fx+ p 1))))
+                     ((dlit !u8-vec) (if (fx<= hi 8) dl0 (u8-vec-set-u64 dl0 (fx+ o 8) (bytes-u64-at s (fx+ p 9)))))
                      ((dmatch !u8-vec)
                       (cond
                         ((fx>= dist 16)
