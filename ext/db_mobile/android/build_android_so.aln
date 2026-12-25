@@ -120,9 +120,7 @@
       (t
        (sh/mkdir-p out-parent)
        (let* ((sym-map (sh/path-join wd "adm_jni.map"))
-              (_wm (write-file sym-map
-                               (cat "{\n  global:\n    Java_com_alien_dbmobile_*;\n"
-                                    "    JNI_OnLoad;\n    JNI_OnUnload;\n  local:\n    *;\n};\n")))
+              (_wm (write-file sym-map "{\n  global:\n    Java_com_alien_dbmobile_*;\n  local:\n    *;\n};\n"))
               (tmp-so (sh/path-join out-parent (cat "." out-base ".tmp." (sh/rand-hex 6))))
               (link-cmd (append (list ndk-clang "-shared" "-Wl,-soname,libaliendb_mobile.so"
                                       (cat "-Wl,--version-script=" sym-map)

@@ -45,9 +45,9 @@ endif()
 target_include_directories(alien_game_jni PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../native)
 target_compile_options(alien_game_jni PRIVATE -fvisibility=hidden)
 
-# Export ONLY JNI entrypoints (Java_* / JNI_OnLoad / JNI_OnUnload), hiding all internal ag_* symbols.
+# Export ONLY JNI entrypoints (Java_*), hiding all internal ag_* symbols.
 set(_AG_JNI_MAP "${CMAKE_CURRENT_BINARY_DIR}/jni_exports.map")
-file(WRITE "${_AG_JNI_MAP}" "{\n  global:\n    Java_*;\n    JNI_OnLoad;\n    JNI_OnUnload;\n  local:\n    *;\n};\n")
+file(WRITE "${_AG_JNI_MAP}" "{\n  global:\n    Java_*;\n  local:\n    *;\n};\n")
 
 # Required by Android 15+ 16 KiB page-size devices (verified via readelf -l)
 target_link_options(alien_game_jni PRIVATE

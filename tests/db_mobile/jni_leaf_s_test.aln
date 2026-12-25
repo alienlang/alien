@@ -3,7 +3,7 @@
 ;;; check, C99/C11 --emit-header parity, real shared -fPIC .so 0 JUMP_SLOT + 0 dynsym export check,
 ;;; live -Xcheck:jni JVM smoke/regression test, ASan/UBSan + Valgrind unit suite, and exact-exit leaf
 ;;; mutant kills for `lib/db_mobile/adm_jni_leaf_s.aln` and `adm_jni_shell_leaf_s.aln` (Waves 3F, 10O, 12G, 12N, 12P,
-;;; 12X, 13G, 13M, 13O, 13V).
+;;; 12X, 13G, 13M, 13O, 13V, 18AA).
 
 (import sh :as sh)
 (import str :as s)
@@ -187,6 +187,66 @@
       (progn (print-err (cat "[FAIL] JVM javac:\n" (at jc 1) (at jc 2))) -1)
       (run-jvm-classes wd java jdir (list dbdir creq) (list "JniLeafSmoke" "JniHandleChurn")))))
 
+;; Capture the version script build_android_so.aln generates, using a stand-in NDK clang that copies it and stubs
+;; every -o output. API 99 matches no real NDK, so the stand-in is always the compiler found. Returns nil on failure.
+(def- capture-version-script ((root str) (wd str)) -> (? str) (!io !fs !fs-ro !exec)
+  (let* ((ndk (sh/path-join wd "stub-ndk"))
+         (bin (sh/path-join ndk "toolchains/llvm/prebuilt/host/bin"))
+         (cc (sh/path-join bin "aarch64-linux-android99-clang"))
+         (map-p (sh/path-join wd "captured_adm_jni.map"))
+         (_ (sh/mkdir-p bin))
+         (_ (write-file cc (cat "#!/bin/sh\nprev=\nfor a in \"$@\"; do\n"
+                                "  case $a in -Wl,--version-script=*) "
+                                "cp \"${a#*=}\" \"$ADM_MAP_CAPTURE\" || exit 1 ;; esac\n"
+                                "  if [ \"$prev\" = -o ]; then : > \"$a\" || exit 1; fi\n  prev=$a\ndone\n")))
+         (cm (sh/exec-cmd (list "chmod" "+x" cc) ""))
+         (r (sh/exec-env (list (cons "ANDROID_NDK_HOME" ndk) (cons "ADM_MAP_CAPTURE" map-p))
+                         (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                               (sh/path-join root "ext/db_mobile/android/build_android_so.aln")
+                               "--api" "99" "--out" (sh/path-join wd "stub/libaliendb_mobile.so")) "")))
+    (if (and (fx= (at cm 0) 0) (fx= (at r 0) 0) (sh/file-p map-p))
+      map-p
+      (progn (print-err (cat "[FAIL] build_android_so.aln version-script capture:\n" (at r 1) (at r 2))) nil))))
+
+;; Count defined non-local .dynsym entries as (jni . other), from `readelf --dyn-syms -W` lines.
+(def- count-exports ((lines (list str)) (jni i64) (other i64)) -> (pair i64 i64)
+  (if (null lines)
+    (cons jni other)
+    (let ((f (s/split-ws (car lines))))
+      (if (and (fx>= (len f) 8) (or (equal (nth 4 f) "GLOBAL") (equal (nth 4 f) "WEAK"))
+               (not (equal (nth 6 f) "UND")))
+        (if (s/starts-with (nth 7 f) "Java_com_alien_dbmobile_")
+          (count-exports (cdr lines) (fx+ jni 1) other)
+          (count-exports (cdr lines) jni (fx+ other 1)))
+        (count-exports (cdr lines) jni other)))))
+
+;; Link the real objects with the generated version script under ld.lld --no-undefined-version (the NDK r27c
+;; default): only the 34 JNI methods export, and an undefined literal must fail. Returns 0 ok, 1 skip, -1 fail.
+(def- check-version-script-link ((root str) (wd str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((ld (find-tool "ld.lld"))
+        (re (find-tool "readelf")))
+    (if (or (null ld) (null re))
+      (progn (print "[SKIP] jni_leaf_s_test (version script): ld.lld or readelf not found") 1)
+      (let ((map-p (capture-version-script root wd)))
+        (if (null map-p)
+          -1
+          (let* ((so (sh/path-join wd "libaliendb_mobile_vs.so"))
+                 (link (append (list ld "-shared" "--no-undefined-version" "-o" so) objs))
+                 (rl (sh/exec-cmd (append link (list (cat "--version-script=" map-p))) ""))
+                 (rs (if (fx= (at rl 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") rl))
+                 (n (count-exports (s/split-lines (at rs 1)) 0 0))
+                 (bad-p (sh/path-join wd "undefined_adm_jni.map"))
+                 (_ (write-file bad-p (s/replace-all (read-file map-p) "global:" "global:\n    JNI_OnLoad;")))
+                 (rb (sh/exec-cmd (append link (list (cat "--version-script=" bad-p))) "")))
+            (cond
+              ((not (and (fx= (at rl 0) 0) (fx= (at rs 0) 0)))
+               (progn (print-err (cat "[FAIL] version-script link:\n" (at rs 2))) -1))
+              ((not (and (fx= (car n) 34) (fx= (cdr n) 0)))
+               (progn (print-err (cat "[FAIL] version-script exports beyond 34 JNI methods:\n" (at rs 1))) -1))
+              ((not (and (not (fx= (at rb 0) 0)) (s/contains (at rb 2) "JNI_OnLoad")))
+               (progn (print-err "[FAIL] ld.lld accepted an undefined JNI_OnLoad version-script entry") -1))
+              (t (progn (print "[OK] jni_leaf_s_test (ld.lld --no-undefined-version: 34 JNI exports only)") 0)))))))))
+
 ;; Build real libaliendb_mobile.so without --version-script, audit 0 JUMP_SLOT & 0 dynsym, and run -Xcheck:jni JVM when JDK is present.
 (def- run-real-so-and-jvm ((root str) (wd str) (cc str) (htgt str) (jleaf-o str) (shleaf-o str)) -> i64
   (!io !fs !fs-ro !exec)
@@ -254,13 +314,16 @@
                     (progn (print "[SKIP] jni_leaf_s_test (.so visibility): readelf not found") 1)
                     (let ((vr (verify-so-visibility re so "libaliendb_mobile.so")))
                       (if (fx= vr 0) (print "[OK] jni_leaf_s_test (real -shared -fPIC .so: 0 JUMP_SLOT & 0 exported adm_jni_s_*)") 0)
-                      vr))))
+                      vr)))
+             (vsc (if (fx< vrc 0) -1 (check-version-script-link
+                                      root wd (list eng-o hc-o cl-o sl-o pl-o cs-o jleaf-o shleaf-o sp-o co-o jn-o))))
+             (lrc (if (fx< vsc 0) -1 (fx+ vrc vsc))))
         (cond
-          ((fx< vrc 0) -1)
+          ((fx< lrc 0) -1)
           ((null jdk)
-           (progn (print "[SKIP] jni_leaf_s_test (live -Xcheck:jni JVM E2E): javac/java/jni.h not found") (fx+ vrc 1)))
+           (progn (print "[SKIP] jni_leaf_s_test (live -Xcheck:jni JVM E2E): javac/java/jni.h not found") (fx+ lrc 1)))
           (t (let ((jrc (run-jvm-e2e wd (at jdk 0) (at jdk 1))))
-               (if (fx< jrc 0) -1 (fx+ vrc jrc)))))))))
+               (if (fx< jrc 0) -1 (fx+ lrc jrc)))))))))
 
 ;; Unit test C source part 1: header parity, legacy argument oracles, UTF-8, and bridge idents.
 (def- unit-c-part1 ((emit-hdr str) (emit-hdr2 str)) -> str
