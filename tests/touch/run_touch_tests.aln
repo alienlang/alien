@@ -4,43 +4,7 @@
 
 (import sh :as sh)
 (import str :as s)
-(import san_probe :as sp)
-
-;; Keep the C11 kernel list explicit so unrelated files cannot enter a gate.
-(def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_ambp_stream.c"
-        "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_layout.c"
-        "ext/touch/core/am_layout_v2.c"
-        "ext/touch/core/am_primitives.c"
-        "ext/touch/core/am_reconcile.c"
-        "ext/touch/core/am_reload.c"
-        "ext/touch/core/am_runtime.c"
-        "ext/touch/core/am_vm.c"))
-
-;; Match Android CMakeLists.txt by linking freestanding am_anim into the JNI DSO.
-(def- jni-core-srcs () -> (list str)
-  (append (core-srcs)
-    (list "ext/touch/core/am_anim.c")))
-
-;; Return the Java host sources in deterministic compiler order.
-(def- java-srcs () -> (list str)
-  (list
-    "ext/touch/android/src/main/java/com/alien/touch/AlienAccessibility.java"
-    "ext/touch/android/src/main/java/com/alien/touch/AlienDeepLinkQueue.java"
-    "ext/touch/android/src/main/java/com/alien/touch/AlienGestureClassifier.java"
-    "ext/touch/android/src/main/java/com/alien/touch/AlienImageLruCache.java"
-    "ext/touch/android/src/main/java/com/alien/touch/AlienImageUriValidator.java"
-    "ext/touch/android/src/main/java/com/alien/touch/AlienInsetsTracker.java"
-    "ext/touch/android/src/main/java/com/alien/touch/AlienJniBridge.java"
-    "ext/touch/android/src/main/java/com/alien/touch/AlienTouchHost.java"
-    "ext/touch/android/src/main/java/com/alien/touch/AlienNativeRegistries.java"
-    "ext/touch/android/src/main/java/com/alien/touch/AlienNavTransition.java"
-    "ext/touch/android/src/main/java/com/alien/touch/AlienReconcilerSupport.java"
-    "ext/touch/android/src/main/java/com/alien/touch/AlienViewBackend.java"
-    "ext/touch/android/src/main/java/com/alien/touch/AlienViewReconciler.java"
-    "ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java"
-    "ext/touch/android/src/main/java/com/alien/touch/HeadlessAndroidBackend.java"))
+(import touch_native_support)
 
 ;; All pure lib/touch modules are capability-free and are compiled
 ;; independently under strict types. The three reconcile_* sibling modules
@@ -56,21 +20,6 @@
         "aot_kotlin_rt" "aot_kotlin_wire" "aot_kotlin_ui_min" "aot_kotlin_ui" "aot_kotlin_compose" "aot_kotlin" "native_project"
         "mvc" "verify_touch" "dev_server" "offline_sync" "bridges" "anim" "primitives" "layout_v2" "ambp_stream" "devtools"
         "web_bundle_lex" "web_bundle" "desktop_host"))
-
-;; Surface complete child diagnostics with elapsed wall-clock ms and normalize each gate to zero or one failure.
-(def- run ((label str) (argv (list str))) -> i64 (!io !exec)
-  (progn
-    (print (cat "\n=== " label " ==="))
-    (let* ((r (sh/exec-timed argv ""))
-           (rc (at r 0))
-           (out (at r 1))
-           (err (at r 2))
-           (ms (at r 3)))
-      (if (> (len out) 0) (print out) nil)
-      (if (> (len err) 0) (print-err err) nil)
-      (if (= rc 0)
-        (progn (print (cat "[PASS] " label " (" (str ms) " ms)")) 0)
-        (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ", " (str ms) " ms)")) 1)))))
 
 ;; Wave 1C verifies lib/touch/verify_touch_theorems.pins (positional manifest arg) and runs
 ;; test_wave1c_verify.aln (exit 77 + explicit [SKIP] line only when optional Lean is absent).
@@ -103,64 +52,6 @@
             (print (cat "[PASS] " label))
             0)
           (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) 1))))))
-
-;; Run a binary under Valgrind, or report the optional host tool explicitly.
-(def- valgrind ((label str) (argv (list str))) -> i64 (!io !exec !fs-ro)
-  (if (null (sh/sys-which "valgrind"))
-    (progn (print (cat "[SKIP] " label ": valgrind not found")) 0)
-    (run label
-      (append
-        (list "valgrind" "--error-exitcode=1" "--leak-check=full"
-              "--show-leak-kinds=all" "-q")
-        argv))))
-
-;; Reject release artifacts containing any hot-reload entrypoint.
-(def- audit-no-reload ((label str) (bin str) (dynamic bool)) -> i64 (!io !exec)
-  (let* ((argv (if dynamic (list "nm" "-D" bin) (list "nm" bin)))
-         (r (sh/exec-cmd argv ""))
-         (out (cat (at r 1) (at r 2)))
-         (bad (or (s/contains out "am_reload_")
-                  (s/contains out "am_app_hot_reload")
-                  (s/contains out "am_ios_host_hot_reload")
-                  (s/contains out "nativeHotReload"))))
-    (if (and (= (at r 0) 0) (not bad))
-      (progn (print (cat "[PASS] " label)) 0)
-      (progn
-        (print-err (cat "[FAIL] " label))
-        (if (> (len out) 0) (print-err out) nil)
-        1))))
-
-;; Confirm that a cross-compiled object has the requested object format and CPU.
-(def- audit-object ((label str) (path str) (need-a str) (need-b str)) -> i64 (!io !exec)
-  (let* ((r (sh/exec-cmd (list "file" path) ""))
-         (out (cat (at r 1) (at r 2))))
-    (if (and (= (at r 0) 0) (s/contains out need-a) (s/contains out need-b))
-      (progn (print (cat "[PASS] " label ": " out)) 0)
-      (progn (print-err (cat "[FAIL] " label ": " out)) 1))))
-
-;; Discover Clang's freestanding builtin-header directory.
-(def- clang-resource-include () -> str (!io !exec)
-  (let* ((r (sh/exec-cmd (list "clang" "-print-resource-dir") ""))
-         (raw (s/trim (at r 1))))
-    (if (= (at r 0) 0) (cat raw "/include") "/usr/include")))
-
-;; Compile every source to a separate freestanding object for one mobile target.
-(def- cross-loop ((label str) (target str) (define str) (pic bool)
-                  (sources (list str)) (dir str) (index i64) (fails i64))
-  -> i64 (!io !exec)
-  (if (null sources)
-    fails
-    (let* ((src (car sources))
-           (obj (cat dir "/obj-" (str index) ".o"))
-           (flags (append
-                    (list "clang" (cat "--target=" target) "-ffreestanding"
-                          "-nostdinc" "-isystem" (clang-resource-include)
-                          "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                          define "-Iext/touch/core" "-Iext/touch/ios" "-Iext/touch/android")
-                    (if pic (list "-fPIC") nil)))
-           (f (+ fails (run (cat label ": " src)
-                         (append flags (list "-c" src "-o" obj))))))
-      (cross-loop label target define pic (cdr sources) dir (+ index 1) f))))
 
 ;; Build the AMBC fixtures shared by native host-adapter suites by compiling emit_bytecode.aln once.
 (def- emit-fixtures ((dir str)) -> i64 (!io !exec !fs !fs-ro)
@@ -213,144 +104,12 @@
                (list "build/alien-run" "--no-cache" "lib/touch/gen_proto_ids.aln" "--check"))))
     (+ f1 (+ f2 (+ f3 (+ f4 f5))))))
 
-;; Return the clang binary path from PATH or nil. Used as a preflight probe
-;; so every clang-dependent gate transparently prints [SKIP] on hosts where
-;; no C compiler is installed instead of appearing as a compilation failure.
-(def- find-clang () -> (? str) (!exec !fs-ro) (sh/sys-which "clang"))
-
-;; Keep the sanitizer preflight and the real build on the same instrumentation.
-(def- asan-flags () -> (list str)
-  (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g"
-        "-fsanitize=address,undefined" "-fno-omit-frame-pointer" "-fno-sanitize-recover=all"))
-
-;; Exercise an iOS fixture under ASan+UBSan with the compiler san_probe proves can build and run sanitized
-;; programs (ALIEN_ML_SAN_CC, ALIEN_ML_SANITIZER_CC, clang, gcc, cc), or report [SKIP] when none can.
-(def- ios-asan ((label str) (bin str) (srcs (list str)) (args (list str)))
-  -> i64 (!io !fs-ro !exec)
-  (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
-    (if (eq (car san) 'ok)
-      (let ((rc (run (cat label " ASan+UBSan compile")
-                  (cons (cdr san) (append (asan-flags)
-                                    (append (list "-Iext/touch/core" "-Iext/touch/ios" "-pthread")
-                                            (append srcs (list "-o" bin))))))))
-        (if (= rc 0) (run (cat label " ASan+UBSan execute") (cons bin args)) 1))
-      (progn (print (cat "[SKIP] " label " ASan+UBSan: " (cdr san))) 0))))
-
 ;; Compile and exercise both iOS mock-host programs in dev and release modes.
 (def- ios-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] iOS mock-host suite: clang not found") 0)
       (ios-suite-with-clang dir assets clang-opt))))
-
-;; Compile the flex and wrap placement leaf for the selected target.
-(def- layout-leaf-build ((label str) (tgt str) (opt str) (extra (list str)) (o str)) -> i64 (!io !exec)
-  (run label
-    (append (list "build/alien" "--alien-s" "--hidden" "--target" tgt)
-            (append extra (list opt "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" o)))))
-
-;; Compile the hidden core leaves once per scratch dir for the host.
-(def- core-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (let ((o (cat dir "/am_core_leaf_s.o")) (ao (cat dir "/am_core_aot_leaf_s.o"))
-        (lo (cat dir "/am_layout_leaf_s.o")) (rec (cat dir "/am_reconcile_leaf_s.o"))
-        (co (cat dir "/am_codec_leaf_s.o")))
-    (if (sh/file-p o) nil
-      (run "Compile core Typed Alien-S leaf"
-        (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
-              "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" o)))
-    (if (sh/file-p ao) nil
-      (run "Compile core AOT Typed Alien-S leaf"
-        (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
-              "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" ao)))
-    (if (sh/file-p lo) nil
-      (layout-leaf-build "Compile layout Typed Alien-S leaf" (dbm-host-alien-target) "-O2" nil lo))
-    (if (sh/file-p rec) nil
-      (run "Compile reconcile Typed Alien-S leaf"
-        (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
-              "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec)))
-    (if (sh/file-p co) nil
-      (run "Compile codec Typed Alien-S leaf"
-        (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-Os" "--verify-ir"
-              "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" co)))
-    (list o ao lo rec co)))
-
-;; Compile the dev-only authentication and delta validation leaves once per scratch dir.
-(def- core-reload-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (let ((auth (cat dir "/am_core_reload_leaf_s.o")) (delta (cat dir "/am_reload_leaf_s.o")))
-    (if (sh/file-p auth) nil
-      (run "Compile core reload Typed Alien-S leaf"
-        (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
-              "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" auth)))
-    (if (sh/file-p delta) nil
-      (run "Compile AMDP Typed Alien-S leaf"
-        (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-Os" "--verify-ir"
-              "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta)))
-    (list auth delta)))
-
-;; Compile ext/touch/core/am_anim_leaf_s.aln (am_anim.c slot-pool leaves) once per scratch dir for the host.
-(def- anim-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
-  (let ((o (cat dir "/am_anim_leaf_s.o")))
-    (if (sh/file-p o) o
-      (progn
-        (run "Compile anim Typed Alien-S leaf"
-          (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
-                "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" o))
-        o))))
-
-;; Compile ext/touch/core/am_vm_leaf_s.aln (am_vm.c AMBC verifier leaves) once per scratch dir for the host.
-(def- vm-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
-  (let ((o (cat dir "/am_vm_leaf_s.o")))
-    (if (sh/file-p o) o
-      (progn
-        (run "Compile VM verifier Typed Alien-S leaf"
-          (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
-                "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" o))
-        o))))
-
-;; Core C11 sources plus all dev host Typed Alien-S core and VM leaf objects (includes reload leaf).
-(def- core-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (append (core-srcs) (cons (vm-leaf-obj dir) (append (core-reload-leaf-objs dir) (core-leaf-objs dir)))))
-
-;; Release C11 core sources plus release-only Typed Alien-S core and VM leaf objects (omits reload leaf).
-(def- core-rel-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (append (core-srcs) (cons (vm-leaf-obj dir) (core-leaf-objs dir))))
-
-;; Strip the dev-only reload leaf objects from a dev link list before a -DALIEN_TOUCH_RELEASE link.
-(def- release-srcs ((srcs (list str))) -> (list str)
-  (cond ((null srcs) nil)
-        ((s/ends-with (car srcs) "_reload_leaf_s.o") (release-srcs (cdr srcs)))
-        (t (cons (car srcs) (release-srcs (cdr srcs))))))
-
-;; AOT-only hosts omit am_reload.c, its dev leaves and the am_vm.c verifier leaf (the verifier is compiled out).
-(def- aot-only-srcs ((srcs (list str))) -> (list str)
-  (cond ((null srcs) nil)
-        ((or (equal (car srcs) "ext/touch/core/am_reload.c") (s/ends-with (car srcs) "/am_vm_leaf_s.o"))
-         (aot-only-srcs (cdr srcs)))
-        (t (cons (car srcs) (aot-only-srcs (cdr srcs))))))
-
-
-;; Android JNI C11 core sources plus dev host Typed Alien-S core and VM leaf objects.
-(def- jni-core-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (append (jni-core-srcs) (list (vm-leaf-obj dir) (anim-leaf-obj dir))
-          (core-reload-leaf-objs dir) (core-leaf-objs dir)))
-
-;; Android JNI C11 core sources plus release-only Typed Alien-S leaf objects (omits reload leaf).
-(def- jni-core-rel-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (append (jni-core-srcs) (cons (vm-leaf-obj dir) (cons (anim-leaf-obj dir) (core-leaf-objs dir)))))
-
-;; Compile lib/touch/am_ios_leaf_s.aln once per scratch dir for host target and return its .o path.
-(def- ios-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
-  (let ((o (cat dir "/am_ios_leaf_s.o")))
-    (if (sh/file-p o) o
-      (progn
-        (run "Compile iOS Typed Alien-S leaf"
-          (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
-                "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" o))
-        o))))
-
-;; Return iOS reconciler + mock runtime + Typed Alien-S leaf object for host C11 links.
-(def- ios-adapter ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c" (ios-leaf-obj dir)))
 
 ;; Emit ios_smoke_abi.c and compile Pure-Alien tests/touch/c11/test_ios_smoke.aln into dir; returns (rc . srcs).
 (def- ios-smoke-prepare ((dir str)) -> (pair i64 (list str)) (!io !exec !fs-ro)
@@ -498,28 +257,6 @@
                    1))))
     (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f6c (+ f7 (+ f8 (+ f8b (+ f8c (+ f8d (+ f9 (+ f10 (+ f11
       (+ f12 (+ f13 f14)))))))))))))))))))
-
-;; Resolve `path` through `readlink -f`; fall back to the input when readlink
-;; is unavailable or fails. Ensures parent-dir($JAVA_HOME derivation) lands
-;; on the real JDK root even when PATH's `javac` is a symlink into a
-;; sibling JDK install (Neon R2 H-1).
-(def- resolve-symlink ((path str)) -> str (!exec !fs-ro)
-  (let* ((res (sh/exec-cmd (list "readlink" "-f" path) ""))
-         (out (s/trim (at res 1))))
-    (if (and (= (at res 0) 0) (> (len out) 0)) out path)))
-
-;; Locate javac/java via $JAVA_HOME first, then PATH; the result is resolved
-;; through `readlink -f` so the Android JNI-include derivation
-;; (`<jdk>/include`) lands on the real JDK, not /usr/local for a symlinked
-;; /usr/local/bin/javac (Neon R2 H-1). Returns nil when the JDK is
-;; unavailable so the Android suite transparently [SKIP]s.
-(def- find-java-bin ((name str)) -> (? str) (!exec !fs-ro)
-  (let* ((jh (sh/getenv "JAVA_HOME"))
-         (raw (if (null jh)
-                (sh/sys-which name)
-                (let ((p (cat jh "/bin/" name)))
-                  (if (sh/file-p p) p (sh/sys-which name))))))
-    (if (null raw) nil (resolve-symlink raw))))
 
 ;; Compile desktop JNI libraries and run both Java suites against dev and release.
 (def- android-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
@@ -749,19 +486,6 @@
     (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir)
           "-cp" classes "com.alien.touch.AndroidBridgeHardening" counter)))
 
-;; Return the parent directory of `path` by trimming the trailing path
-;; component (including the separator). Returns "" if no slash is present.
-(def- parent-dir ((path str)) -> str
-  (let ((idx (last-slash path (- (len path) 1))))
-    (if (< idx 0) "" (sub path 0 idx))))
-
-;; Rightmost ASCII `/` index in `path`, or -1 if none (helper for parent-dir).
-(def- last-slash ((path str) (i i64)) -> i64
-  (cond
-    ((< i 0) -1)
-    ((= (at path i) 47) i)
-    (t (last-slash path (- i 1)))))
-
 ;; Compile each pure module as a library object with no static capabilities.
 (def- pure-loop ((mods (list str)) (dir str) (fails i64)) -> i64 (!io !exec)
   (if (null mods)
@@ -811,6 +535,7 @@
       "examples/touch/spacer.aln"
       "tests/touch/run_touch_smoke.aln"
       "tests/touch/run_touch_tests.aln"
+      "tests/touch/touch_native_support.aln"
       "tests/touch/test_touch_cli.aln"
       "tests/touch/unit/test_phase0_contracts.aln"
       "tests/touch/unit/test_phase1_diff_fuzz.aln"
@@ -869,6 +594,8 @@
       "tests/touch/leaf_s/test_reconcile_leaf_s.aln"
       "tests/touch/leaf_s/test_vm_leaf_s.aln"
       "tests/touch/leaf_s/test_ios_leaf_s.aln"
+      "tests/touch/leaf_s/test_ios_leaf_s_uikit.aln"
+      "tests/touch/leaf_s/ios_leaf_s_common.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_b.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_c.aln"
@@ -958,72 +685,6 @@
                (append (list "git" "grep" "-n" "ext/touch") core-paths)))
          (f5 (pure-loop (pure-touch-modules) dir 0)))
     (+ f1 (+ f2 (+ f3 (+ f4 f5))))))
-
-;; C11 translation units of the warning gate as (source extra-flag...): every
-;; core, iOS and Android source plus the N-API benchmark addon (the JNI bridge
-;; through its compile-only shim so no JDK is needed).
-(def- warning-units () -> (list (list str))
-  (list (list "ext/touch/core/am_anim.c")
-        (list "ext/touch/core/am_ambp_stream.c")
-        (list "ext/touch/core/am_codec.c")
-        (list "ext/touch/core/am_layout.c")
-        (list "ext/touch/core/am_layout_v2.c")
-        (list "ext/touch/core/am_primitives.c")
-        (list "ext/touch/core/am_reconcile.c")
-        (list "ext/touch/core/am_reload.c")
-        (list "ext/touch/core/am_runtime.c")
-        (list "ext/touch/core/am_vm.c")
-        (list "ext/touch/ios/am_ios_reconciler.c")
-        (list "ext/touch/ios/AMUIKitMockRuntime.c")
-        ;; Catch stack-resident mock view tables even without sanitizer runtimes.
-        (list "tests/touch/touch_test_abi.c" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX")
-        (list "bench/touch/am_napi_addon.c")
-        (list "ext/touch/android/am_jni_bridge.c" "-DALIEN_TOUCH_ANDROID_SHIM")))
-
-;; Compile every warning unit with one compiler in one build mode; returns failures.
-(def- warning-loop ((cc str) (mode (list str)) (units (list (list str)))
-                    (obj str) (fails i64)) -> i64 (!io !exec)
-  (if (null units)
-    fails
-    (let* ((u (car units))
-           (label (cat "C11 -Werror " cc (if (null mode) " dev: " " release: ") (car u)))
-           (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                               "-Ibench/touch" "-Iext/touch/core" "-Iext/touch/ios")
-                         (append mode (append (cdr u) (list "-c" (car u) "-o" obj))))))
-      (warning-loop cc mode (cdr units) obj (+ fails (run label argv))))))
-
-;; R15 M-5 gate: gcc AND clang build every mobile C11 unit warning-free
-;; (-std=c11 -Wall -Wextra -Werror -O2) in dev and release modes; a missing
-;; compiler is reported as [SKIP], never as PASS.
-(def- c11-warning-gate ((dir str)) -> i64 (!io !exec !fs-ro)
-  (let ((obj (cat dir "/warn.o")))
-    (+ (if (null (sh/sys-which "gcc"))
-         (progn (print "[SKIP] C11 -Werror gcc: gcc not found") 0)
-         (+ (warning-loop "gcc" nil (warning-units) obj 0)
-            (warning-loop "gcc" (list "-DALIEN_TOUCH_RELEASE") (warning-units) obj 0)))
-       (if (null (find-clang))
-         (progn (print "[SKIP] C11 -Werror clang: clang not found") 0)
-         (+ (warning-loop "clang" nil (warning-units) obj 0)
-            (warning-loop "clang" (list "-DALIEN_TOUCH_RELEASE") (warning-units) obj 0))))))
-
-;; Build one C test program under trapping UBSan (no sanitizer runtime needed),
-;; run it, then run the same binary under Valgrind; returns failures.
-(def- ubsan-valgrind ((clang str) (label str) (bin str) (srcs (list str))
-                      (extra (list str)) (args (list str))) -> i64 (!io !exec !fs-ro)
-  (let* ((fc (run (cat label " UBSan-trap compile")
-               (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g"
-                             "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                             "-Iext/touch/core" "-Iext/touch/ios")
-                       (append extra (append srcs (list "-o" bin))))))
-         (fr (if (= fc 0) (run (cat label " UBSan-trap run") (cons bin args)) 1))
-         (fv (if (= fc 0) (valgrind (cat label " UBSan-trap Valgrind") (cons bin args)) 1)))
-    (+ fc (+ fr fv))))
-
-;; Compile one Pure-Alien FFI test module to a host-target relocatable object.
-(def- build-aln-obj ((label str) (src str) (caps str) (obj str)) -> i64 (!io !exec)
-  (run (cat label " Alien .o compile")
-    (list "build/alien" "--target" (dbm-host-alien-target) "--strict-types"
-          "--caps" caps "-O2" "--file" src "--out-obj" obj)))
 
 ;; R15 regression gate: the core suite, the iOS smoke suite and the R15 iOS
 ;; regressions under trapping UBSan and Valgrind, plus a release-mode R15 run.
@@ -1438,6 +1099,7 @@
                  (san (c11-sanitize dir "Touch layout_v2 C11" "lv2" nil srcs)))
             (+ c-ok (+ a-ok (+ par san)))))))))
 
+;; Compile layout fixtures and compare their native geometry and validation results.
 (def- layout-v2-e2e-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro !try)
   (let ((cc (or (find-clang) (sh/sys-which "cc"))))
     (if (null cc)
@@ -1525,31 +1187,13 @@
                   1)))
         (+ e1 (+ e2 (+ e3 (+ e4 (+ e5 (+ e6 (+ e7 (+ cmp r))))))))))))
 
-;; Resolve a Clang-bundled linker tool name via --print-prog-name plus PATH lookup.
-(def- find-clang-tool ((clang str) (tool str)) -> (? str) (!fs-ro !exec)
-  (let* ((r (sh/exec-cmd (list clang (cat "--print-prog-name=" tool)) ""))
-         (p (if (= (at r 0) 0) (s/trim (at r 1)) "")))
-    (cond
-      ((and (not (equal p "")) (sh/file-p p)) p)
-      ((not (equal p "")) (sh/sys-which p))
-      (t (sh/sys-which tool)))))
-
-;; Resolve the Alien --target triple for the current host OS and architecture.
-(def- dbm-host-alien-target () -> str !exec
-  (let ((os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
-    (cond
-      ((and (equal os-name "Darwin") (or (equal arch "arm64") (equal arch "aarch64"))) "aarch64-apple-darwin")
-      ((equal os-name "Darwin") (error (cat "unsupported Darwin host arch: " arch)))
-      ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
-      (t "x86-64-linux"))))
-
 ;; Delegate the consolidated AlienPic Studio v11/v12 E2E showcase to examples/alienpic/studio/studio_runner.aln.
 (def- studio-bridge-suite ((dir str)) -> i64 (!io !exec)
   (run "AlienPic Studio v11/v12 E2E showcase"
     (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
           "examples/alienpic/studio/studio_runner.aln" dir)))
 
+;; Invoke the pure stream regression with strict typing for both test modes.
 (def- ambp-stream-alien () -> (list str)
   (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/unit/test_ambp_stream.aln"))
 
@@ -1867,6 +1511,8 @@
          (f7 (ios-suite ios assets))
          (f7b (run "iOS Typed Alien-S reconciler leaf 7-target/ABI/sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_ios_leaf_s.aln")))
+         (f7c (run "iOS Typed Alien-S UIKit leaf ABI, parity and mutation suite"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_ios_leaf_s_uikit.aln")))
          (f8 (android-suite android assets))
          (f8b (run "Android Typed Alien-S JNI leaf 4-target/ABI/sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_jni_leaf_s.aln")))
@@ -1877,7 +1523,7 @@
          (f23 (wave3-suite (cat root "/wave3") assets))
          (f37 (studio-bridge-suite studio))
          (f42 (desktop-suite (cat root "/desktop") assets)))
-    (+ f1 (+ f40 (+ f7 (+ f7b (+ f8 (+ f8b (+ f8c (+ f8d (+ f23 (+ f37 f42))))))))))))
+    (+ f1 (+ f40 (+ f7 (+ (+ f7b f7c) (+ f8 (+ f8b (+ f8c (+ f8d (+ f23 (+ f37 f42))))))))))))
 
 ;; Shard 3 (disjoint scratch root/s3): Wave 2 FE/AOT, purity hygiene, C11 warnings/sanitizers, ARM64 fuzz & diff-reload.
 (def- run-shard-3 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
