@@ -102,25 +102,11 @@
     ((res/Err e) (error e))
     ((res/Ok d) (if (sv/secreport-ok (sv/aml-sec-audit d orig apol)) d (error "binary audit failed")))))
 
-;; Benchmark .aml text parse + 4-gate security audit.
-(def- bench-aml-text ((src str) (orig u/Origin) (apol sv/AuditPolicy) (lims lim/BrowserLimits) (iters i64)) -> i64
-  (if (<= iters 0) 0
-    (let ((_ (match (ap/aml-parse-opts src lims)
-               ((res/Ok d) (if (sv/secreport-ok (sv/aml-sec-audit d orig apol)) 0 (error "text audit failed")))
-               ((res/Err e) (error e)))))
-      (bench-aml-text src orig apol lims (- iters 1)))))
-
-;; Benchmark .amlb binary slab decode + 4-gate security audit, as in session-load-amlb.
-(def- bench-amlb-bin ((bin str) (orig u/Origin) (apol sv/AuditPolicy) (iters i64)) -> i64
-  (if (<= iters 0) 0
-    (let ((_ (binary-doc bin orig apol)))
-      (bench-amlb-bin bin orig apol (- iters 1)))))
-
-;; Benchmark legacy WHATWG HTML5 parse, CSS Selectors Level 4 lowering and audit.
-(def- bench-legacy-html ((src str) (orig u/Origin) (apol sv/AuditPolicy) (lims lim/BrowserLimits) (iters i64)) -> i64
-  (if (<= iters 0) 0
-    (let ((_ (legacy-doc src orig apol lims)))
-      (bench-legacy-html src orig apol lims (- iters 1)))))
+;; Match session-load-aml: parse the text, then the same full audit walk.
+(def- text-doc ((src str) (orig u/Origin) (apol sv/AuditPolicy) (lims lim/BrowserLimits)) -> ast/AmlDoc
+  (match (ap/aml-parse-opts src lims)
+    ((res/Err e) (error e))
+    ((res/Ok d) (if (sv/secreport-ok (sv/aml-sec-audit d orig apol)) d (error "text audit failed")))))
 
 ;; Benchmark Q4 fixed-point Grid + Flow layout pass.
 (def- bench-layout ((doc ast/AmlDoc) (env lay/LayoutEnv) (iters i64)) -> i64
@@ -151,15 +137,24 @@
 
 ;; Only isolated layout and paint use precomputed inputs. A cold frame always
 ;; starts from the wire bytes, including fresh state for the AML binding.
-(struct Arm (binary bool) (src str) (orig u/Origin) (apol sv/AuditPolicy) (lims lim/BrowserLimits)
+(struct Arm (kind sym) (src str) (orig u/Origin) (apol sv/AuditPolicy) (lims lim/BrowserLimits)
             (doc ast/AmlDoc) (env lay/LayoutEnv) (frame pt/ValidatedFrame))
 
-;; Both paths use the same viewport, validation and swapchain paint.
+;; Load one arm's page from its wire bytes, including the full security audit.
+(def- load-doc ((arm Arm)) -> ast/AmlDoc
+  (let ((src (arm-src arm)) (orig (arm-orig arm)) (apol (arm-apol arm)) (k (arm-kind arm)))
+    (cond ((eq k 'amlb) (binary-doc src orig apol)) ((eq k 'aml) (text-doc src orig apol (arm-lims arm)))
+      (t (legacy-doc src orig apol (arm-lims arm))))))
+
+;; Parse and audit one arm's page repeatedly.
+(def- bench-load ((arm Arm) (iters i64)) -> i64
+  (if (<= iters 0) 0 (let ((_ (load-doc arm))) (bench-load arm (- iters 1)))))
+
+;; All paths use the same viewport, validation and swapchain paint.
 (def- bench-cold! ((buf !u8-vec) (arm Arm) (vp lay/RectQ4) (iters i64)) -> !u8-vec
   (if (<= iters 0) buf
     (let* ((lims (arm-lims arm))
-           (d (if (arm-binary arm) (binary-doc (arm-src arm) (arm-orig arm) (arm-apol arm))
-                (legacy-doc (arm-src arm) (arm-orig arm) (arm-apol arm) lims)))
+           (d (load-doc arm))
            (actn (ast/amldoc-actn d))
            (env (lay/make-layoutenv 20480 11520 t 0 nil (if (null actn) nil (vm/aml-vm-init-state actn)) lims))
            (dl (pt/build-display-list-visible (lay/layout-aml-doc d env) (map) vp))
@@ -173,9 +168,7 @@
     ((eq stage 'cold) (bench-cold! buf arm (pt/validatedframe-viewport (arm-frame arm)) n))
     ((eq stage 'paint) (bench-paint-swap! buf (arm-frame arm) (arm-lims arm) n))
     ((eq stage 'layout) (let ((_ (bench-layout (arm-doc arm) (arm-env arm) n))) buf))
-    ((eq stage 'parse)
-     (let ((_ (if (arm-binary arm) (bench-amlb-bin (arm-src arm) (arm-orig arm) (arm-apol arm) n)
-                (bench-legacy-html (arm-src arm) (arm-orig arm) (arm-apol arm) (arm-lims arm) n)))) buf))
+    ((eq stage 'parse) (let ((_ (bench-load arm n))) buf))
     (t (error "unknown benchmark stage"))))
 
 ;; Discard warmup blocks and accumulate only the final ten ABBA blocks.
@@ -302,9 +295,9 @@
          (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "bench.alien.dev" 443 nil))
          (aml-src (make-aml-corpus 200))
          (html-src (make-html-corpus 200))
-         (text-doc (match (ap/aml-parse-opts aml-src lims) ((res/Ok d) d) ((res/Err e) (error e))))
-         (amlb (match (ab/aml-encode-bin-v2 text-doc 1) ((res/Ok b) b) ((res/Err e) (error e))))
-         (amlb-v1 (match (ab/aml-encode-bin text-doc 1) ((res/Ok b) b) ((res/Err e) (error e))))
+         (tdoc (text-doc aml-src orig apol lims))
+         (amlb (match (ab/aml-encode-bin-v2 tdoc 1) ((res/Ok b) b) ((res/Err e) (error e))))
+         (amlb-v1 (match (ab/aml-encode-bin tdoc 1) ((res/Ok b) b) ((res/Err e) (error e))))
          (doc (binary-doc amlb orig apol))
          (leg-doc (legacy-doc html-src orig apol lims))
          (gz-html (len (z/gzip-compress html-src)))
@@ -328,13 +321,14 @@
          (cmds1 (pt/build-display-list-visible box1 (map) vp))
          (lcmds0 (pt/build-display-list-visible lbox0 (map) vp))
          (fr0 (validate cmds0 vp lims)) (fr1 (validate cmds1 vp lims)) (lfr0 (validate lcmds0 vp lims))
+         (tbox0 (lay/layout-aml-doc tdoc env0))
+         (tfr0 (validate (pt/build-display-list-visible tbox0 (map) vp) vp lims))
          (_ (check-parity box0 lbox0 fr0 lfr0 lims))
-         (a (make-arm t amlb orig apol lims doc env0 fr0))
-         (b (make-arm nil html-src orig apol lims leg-doc lenv lfr0))
-         (_ (bench-aml-text aml-src orig apol lims 50))
-         (t0 (sys-time-ns))
-         (_ (bench-aml-text aml-src orig apol lims 50))
-         (t1 (sys-time-ns))
+         (_ (check-parity tbox0 lbox0 tfr0 lfr0 lims))
+         (a (make-arm 'amlb amlb orig apol lims doc env0 fr0))
+         (b (make-arm 'html html-src orig apol lims leg-doc lenv lfr0))
+         (x (make-arm 'aml aml-src orig apol lims tdoc env0 tfr0))
+         (text-us (blocks! (u8-vec-make 0 0) x b 'parse 5 20 0 0))
          (parse-us (blocks! (u8-vec-make 0 0) a b 'parse 5 20 0 0))
          (layout-us (blocks! (u8-vec-make 0 0) a b 'layout 10 20 0 0))
          (swap-pair (blocks! (r/buf-make 1280 720) a b 'paint 2 20 0 0))
@@ -383,7 +377,6 @@
          (_ (bench-paint cmds0 vp lims 40))
          (t7 (sys-time-ns))
          (amlp1-inc-us (div-round (- tp1 tp0) 200000))
-         (aml-us (div-round (- t1 t0) 50000))
          (amlb-us (car parse-us)) (html-us (cdr parse-us))
          (lay-us (car layout-us)) (leg-lay-us (cdr layout-us))
          (paint-us (div-round (- t7 t6) 40000))
@@ -402,9 +395,9 @@
                 "  Legacy path    : Tier-2 lowering + fixture grid adapter + production security audit\n"
                 "  W1 Wire Size   : HTML+CSS=" (str (len html-src)) " B (gz " (str gz-html) " B)"
                 " | .aml=" (str (len aml-src)) " B (gz " (str gz-aml) " B)"
-                " | .amlb-v2=" (str (len amlb)) " B (gz " (str gz-amlb) " B; v1=" (str (len amlb-v1)) " B)\n"
-                "  W1 Parse+Audit : .amlb=" (str amlb-us) " us | .aml=" (str aml-us)
-                " us | Legacy HTML5+CSS4=" (str html-us) " us\n"
+                " | .amlb-v" (str (byte amlb 4)) "=" (str (len amlb)) " B (gz " (str gz-amlb) " B; v1=" (str (len amlb-v1)) " B)\n"
+                "  W1 Parse+Audit : .amlb=" (str amlb-us) " us | Legacy HTML5+CSS4=" (str html-us)
+                " us; .aml=" (str (car text-us)) " us | Legacy HTML5+CSS4=" (str (cdr text-us)) " us\n"
                 "  W2 Grid Layout : AML=" (str lay-us) " us | Legacy=" (str leg-lay-us) " us\n"
                 "  W3a Paint 720p : AML swapchain=" (str swap-us) " us (fresh+tiles=" (str paint-us)
                 " us) | Legacy swapchain=" (str leg-swap-us) " us\n"

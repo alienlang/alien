@@ -349,7 +349,7 @@
 
 ;; Phase 7 (V5, 500,000 trials): .amlb v2 hostile bit-flips, CSP3 monotonicity + download filename safety,
 ;; A11y keyboard focus & WCAG bounds + Find-in-Page bounds, and paint_band vs reference pixel-exact fuzz!
-(def- fuzz-v5-loop ((i i64) (total i64) (rng i64) (seed-v2 str) (orig-a u/Origin) (orig-b u/Origin)
+(def- fuzz-v5-loop ((i i64) (total i64) (rng i64) (seed-v3 str) (orig-a u/Origin) (orig-b u/Origin)
                     (atree a11y/A11yTree) (lbox lay/LayoutBox) (lims lim/BrowserLimits)) -> (pair i64 i64)
   (if (fx>= i total)
     (cons 0 rng)
@@ -357,9 +357,9 @@
            (k (fxmod i 10))
            (ok
              (cond
-               ;; 3/10 (150k): hostile .amlb v2 bit-flips/truncations never crash & reject corrupted CRC/varints
+               ;; 3/10 (150k): hostile .amlb v3 bit-flips/truncations never crash & reject corrupted CRC/varints
                ((fx< k 3)
-                (let ((_ (ab/aml-decode-bin-opts (mutate-str seed-v2 r1) lims))) t))
+                (let ((_ (ab/aml-decode-bin-opts (mutate-str seed-v3 r1) lims))) t))
                ;; 3/10 (150k): CSP3 monotonic intersection + download filename traversal immunity
                ((fx< k 6)
                 (let* ((h1 (mutate-str "default-src 'self' https://cdn.alien.dev; script-src 'unsafe-inline' 'nonce-k1'; frame-ancestors 'none'" r1))
@@ -419,7 +419,7 @@
                   (u8vec-eq-loop bf br 0 (* w h 4)))))))
       (if (not ok)
         (cons (fx+ 1000000 (fx+ i 1)) r1)
-        (fuzz-v5-loop (fx+ i 1) total r1 seed-v2 orig-a orig-b atree lbox lims)))))
+        (fuzz-v5-loop (fx+ i 1) total r1 seed-v3 orig-a orig-b atree lbox lims)))))
 
 ;; Phase 8: 500,000 V6 hostile + differential trials across AMLP1, storage/ALST1, text_engine,
 ;; incremental layout equivalence, and BrowserShell crash/bounds invariants!
@@ -880,11 +880,36 @@
          (match (js/js-exec-source src rw0 lims) ((res/Ok _) t) ((res/Err _) t))))
       (t t))))
 
-;; Arm 4 of Phase 12: .amlb v2 bit-flip/truncation parser fuzzer & BIPC/Wasm slice bounds check.
+;; Value of a lowercase hex digit, and the bytes of a lowercase hex string.
+(def- hex-nib ((b i64)) -> i64 (if (fx< b 58) (fx- b 48) (fx- b 87)))
+(def- hex-bytes ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb) (hex-bytes s (fx+ i 2) (strbuf-push-byte! sb (fx+ (fx* 16 (hex-nib (byte s i))) (hex-nib (byte s (fx+ i 1))))))))
+;; AMLB v2 page recorded from the last encoder that wrote v2, which the decoder still reads.
+(def- frozen-v2 () -> str
+  (hex-bytes (cat "414d4c420200010090010000060001001dfeec76000000004341505360000000100000004d455441700000000c000000535452537c00000012000000"
+              "5354594c90000000840000004e4f4445140100002c0000004143544e4001000050000000000000000000000000000000000000000200000003000000"
+              "000000000700026161016202656e026d6d016e027a7a000002000000ffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000"
+              "000000000000000000000000ffffffff000000000000000000000001ff000000ffffffffffffffffffffffffffffffffffffffffffffffff20002000"
+              "20002000000000000000000000000000ffffffff000000000000000000000001ff0000000e4000046800024700012200064d00012200016800024700"
+              "012200044d0001220001ab010202004d0001300001000100010000001c00000020a1070040420f000500000000000000030000000000000000000000"
+              "00000000000002001100000004000001010000000000000007050000190305000000040000131219")
+    0 (strbuf-new 512)))
+
+;; `buf` with its AMLB header CRC-32 repaired, or unchanged when it is shorter than a header.
+(def- reseal ((buf str)) -> str
+  (if (fx< (len buf) 28) buf
+    (let ((c (crc32-ieee-str (crc32-ieee-str 0 buf 0 16) buf 20 (fx- (len buf) 20))))
+      (cat (sub buf 0 16)
+        (cat (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) (fxand c 255)) (fxand (fxshr c 8) 255)) (fxand (fxshr c 16) 255)) (fxshr c 24)))
+          (sub buf 20 (len buf)))))))
+
+;; Arm 4 of Phase 12 (i = 4 modulo 5): .amlb v2 bit-flip/truncation parser fuzzer, every other time past the CRC, & BIPC/Wasm slice
+;; bounds check. An accepted mutant must be a document the v1 encoder also accepts.
 (def- fuzz-w2-arm4 ((i i64) (r1 i64) (r2 i64) (seed-v2 str) (lims lim/BrowserLimits)) -> bool
-  (if (fx= (fxmod i 25) 0)
+  (if (fx= (fxmod i 25) 4)
     (let ((mut (mutate-str seed-v2 r1)))
-      (match (ab/aml-decode-bin mut) ((res/Ok _) t) ((res/Err _) t)))
+      (match (ab/aml-decode-bin (if (fx= (fxmod i 50) 4) (reseal mut) mut))
+        ((res/Ok d) (res/ok-p (ab/aml-encode-bin d (ast/amldoc-declared-tier d)))) ((res/Err _) t)))
     (let* ((ioff (fx- (fxmod r1 131072) 1024))
            (ilen (fx- (fxmod r2 70000) 64))
            (ooff (fx- (fxmod (fxshr r1 3) 131072) 1024))
@@ -2139,7 +2164,7 @@
                      ((res/Ok d) d)
                      ((res/Err _) (ast/make-amldoc 1 (ast/make-amlmeta "" "" "") (ast/empty-cap-manifest) (vec) (ast/make-amlnode 0 0 0 65535 "" 0 0 nil nil) nil 0))))
          (seed-bin (match (ab/aml-encode-bin seed-doc 1) ((res/Ok b) b) ((res/Err _) "")))
-         (seed-v2 (match (ab/aml-encode-bin-v2 seed-doc 1) ((res/Ok b) b) ((res/Err _) "")))
+         (seed-v3 (match (ab/aml-encode-bin-v2 seed-doc 1) ((res/Ok b) b) ((res/Err _) "")))
          (seed-env (lay/make-layoutenv (* 320 16) (* 240 16) t 0 nil nil lims))
          (seed-lbox (lay/layout-aml-doc seed-doc seed-env))
          (seed-atree (a11y/a11y-build-tree seed-doc seed-lbox lims))
@@ -2184,12 +2209,13 @@
          (p4 (if (= (car p3) 0) (fuzz-diff-url-loop 0 250000 (cdr p3) pol) p3))
          (p5 (if (= (car p4) 0) (fuzz-v3-net-pdf-loop 0 250000 (cdr p4) orig orig-b su-a su-b pol lims) p4))
          (p6 (if (= (car p5) 0) (fuzz-diff-jbc-loop 0 100000 (cdr p5) r0 lims) p5))
-         (p7 (if (= (car p6) 0) (fuzz-v5-loop 0 500000 (cdr p6) seed-v2 orig orig-b seed-atree seed-lbox lims) p6))
+         (p7 (if (= (car p6) 0) (fuzz-v5-loop 0 500000 (cdr p6) seed-v3 orig orig-b seed-atree seed-lbox lims) p6))
          (p8 (if (= (car p7) 0) (fuzz-v6-loop 0 500000 (cdr p7) seed-doc seed-env seed-lbox seed-pbin seed-sblob seed-sh0 orig orig-b pol lims) p7))
          (p9 (if (= (car p8) 0) (fuzz-v7-loop 0 500000 (cdr p8) orig orig-b r0 lims) p8))
          (p10 (if (= (car p9) 0) (fuzz-v8-loop 0 400000 (cdr p9) seed-pg seed-html seed-css lims) p9))
          (p11 (if (= (car p10) 0) (fuzz-v81-loop 0 400000 (cdr p10) seed-pg deep-html huge-s seed-ts lims) p10))
-         (p12 (if (= (car p11) 0) (fuzz-v81-w2-loop 0 1000000 (cdr p11) seed-v2 rw0 lims) p11))
+         (_ (if (res/ok-p (ab/aml-decode-bin (reseal (frozen-v2)))) 0 (error "frozen v2 page no longer decodes")))
+         (p12 (if (= (car p11) 0) (fuzz-v81-w2-loop 0 1000000 (cdr p11) (frozen-v2) rw0 lims) p11))
          (p13 (if (= (car p12) 0) (fuzz-v81-w3-loop 0 500000 (cdr p12) lims) p12))
          (p14 (if (= (car p13) 0) (fuzz-v9-loop 0 500000 (cdr p13) su-a pol lims) p13))
          (p15 (if (= (car p14) 0) (fuzz-v10-loop 0 500000 (cdr p14) pol lims) p14))

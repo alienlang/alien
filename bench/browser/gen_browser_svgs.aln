@@ -262,11 +262,11 @@
       (let* ((p1 (let ((r (ratio-opt v-leg-pa v-amlb-pa))) (if (null r) nil (cat (fmt-f1 r) "x parse"))))
              (p2 (let ((r (ratio-opt v-leg-cf v-amlb-cf))) (if (null r) nil (cat (fmt-f1 r) "x cold 720p"))))
              (parts (keep-some (list p1 p2))))
-        (if (null parts) nil (cons t (cat ".amlb v2: " (string-join parts sep)))))
+        (if (null parts) nil (cons t (cat ".amlb v3: " (string-join parts sep)))))
       (let* ((p1 (cmp-ratio-text v-amlb-pa v-leg-pa "parse"))
              (p2 (cmp-ratio-text v-amlb-cf v-leg-cf "cold 720p"))
              (parts (keep-some (list p1 p2))))
-        (if (null parts) nil (cons nil (cat ".amlb v2: " (string-join parts sep))))))))
+        (if (null parts) nil (cons nil (cat ".amlb v3: " (string-join parts sep))))))))
 
 ;; Builds the truthful non-ratio badge for browser-3 (Tab Isolation Recycle).
 (def- badge-recycle (v-al v-al-ld sep)
