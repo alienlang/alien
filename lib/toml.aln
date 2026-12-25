@@ -1200,19 +1200,6 @@
           (let ((k2 (at sv (fx+ 704 idx))))
             (const-slot-flags sv tv (fx+ idx 1) slen cmask (or vdot (and (stringp k2) (fx> (len k2) 0)))))))))
 
-  ;; Shared entry from fast-shape-warm & fast-toml-loop: coalesces const blocks once then drives fast-shape-aot.
-  (def- enter-shape-aot ((s str) (nxt i64) (n i64) (slen i64) (md i64) (max-k i64) (k1 i64)
-                         (hdr str) (hl i64) (aot1 (list TomlVal)) (sec TSecAcc)
-                         (sv (!vec str)) (tv (!vec TomlVal))) -> (res/Option TomlVal)
-    (let* (((tv3 (!vec TomlVal)) (coalesce-tv tv sv 0 slen))
-           ((sv3 (!vec str)) (coalesce-sv sv tv3 0 0 0 slen ""))
-           (cflags (const-slot-flags sv3 tv3 0 slen 0 nil)))
-      (bind (aot2 p2 k2 closed?)
-        (fast-shape-aot s nxt n (fxor (fxshl slen 6) (fxor (fxshl md 12) cflags)) max-k k1 hdr hl aot1 sv3 tv3)
-        (if closed?
-          (finish-aot-close s p2 n md max-k k2 sec aot2 sv3 tv3)
-          (warm-bail s p2 n md max-k k2 slen aot2 sec sv3 tv3)))))
-
   ;; Forward-building 6-param / 2-return on-shape AOT table parser (zero reverse, coalesced const-blocks, cmask + vdot flags).
   ;; is-md packs idx:6 | slen:6<<6 | md:12<<12 | cmask:32<<24 | has-var-dot:1<<56.
   (def- fast-shape-kvs ((s str) (p i64) (n i64) (is-md i64) (sv (&vec str)) (tv (&vec TomlVal)))
@@ -1337,7 +1324,12 @@
                (if (and (fx<= (fx+ p1 hl) n) (fx< keys max-k) (lx/slice-eq-fast? s p1 (fx+ p1 hl) hdr hl))
                  (let ((nxt (fx+ p1 hl)) (k1 (fx+ keys 1)))
                    (if (fx>= nstk 3)
-                     (enter-shape-aot s nxt n slen md max-k k1 hdr hl aot1 sec sv tv)
+                     (let* (((tv3 (!vec TomlVal)) (coalesce-tv tv sv 0 slen))
+                            ((sv3 (!vec str)) (coalesce-sv sv tv3 0 0 0 slen ""))
+                            (cf (const-slot-flags sv3 tv3 0 slen 0 nil)))
+                       (bind (aot2 p2 k2 cl2?) (fast-shape-aot s nxt n (fxor (fxshl slen 6) (fxor (fxshl md 12) cf)) max-k k1 hdr hl aot1 sv3 tv3)
+                         (if cl2? (finish-aot-close s p2 n md max-k k2 sec aot2 sv3 tv3)
+                           (warm-bail s p2 n md max-k k2 (if (eq aot2 aot1) -1 slen) aot2 sec sv3 tv3))))
                      (fast-shape-warm s nxt nxt n (fxor (fxshl slen 6) (fxor (fxshl nstk 12) (fxshl md 17)))
                                       max-k k1 k1 nil hdr aot1 sec sv tv)))
                  (finish-aot-close s p1 n md max-k keys sec aot1 sv tv))))))
@@ -1414,8 +1406,18 @@
                                (fast-shape-warm s nxt nxt n (fxor (fxshl sh1 6) (fxshl md 17)) max-k (fx+ keys 1) (fx+ keys 1)
                                                 nil hdr0 aot1 sec sv2p tv)))
                             (run-fast?
-                             (let (((sv2p (!vec str)) (prune-const-slots s nxt n 0 sh1 sv2 tv)))
-                               (enter-shape-aot s nxt n sh1 md max-k (fx+ keys 1) hdr0 hl aot1 sec sv2p tv)))
+                             (let* (((sv2p (!vec str)) (prune-const-slots s nxt n 0 sh1 sv2 tv))
+                                    ((tv3 (!vec TomlVal)) (coalesce-tv tv sv2p 0 sh1))
+                                    ((sv3 (!vec str)) (coalesce-sv sv2p tv3 0 0 0 sh1 ""))
+                                    (cf (const-slot-flags sv3 tv3 0 sh1 0 nil)))
+                               (bind (aot2 p2 k2 cl2?) (fast-shape-aot s nxt n (fxor (fxshl sh1 6) (fxor (fxshl md 12) cf)) max-k (fx+ keys 1) hdr0 hl aot1 sv3 tv3)
+                                 (if cl2?
+                                   (let ((root0 (tsecacc-root sec)))
+                                     (if (or (fx>= (len root0) 32) (kvs-has-key? root0 hk)) (res/None)
+                                       (let ((r2 (cons (cons hk (TArray (reverse aot2))) root0)))
+                                         (if (fx>= p2 n) (res/Some (TTable (reverse r2)))
+                                           (fast-toml-loop s p2 n md max-k (make-tsecacc 0 nil "" nil -1) r2 (len r2) k2 -1 sv3 tv3)))))
+                                   (fast-toml-loop s p2 n md max-k (make-tsecacc 2 (tsecacc-root sec) hk aot2 (if (eq aot2 aot1) -1 sh1)) nil 0 k2 -1 sv3 tv3)))))
                             (t (fast-toml-loop s nxt n md max-k (make-tsecacc 2 (tsecacc-root sec) hk aot1 sh1) nil 0 (fx+ keys 1) next-warm sv2 tv))))
                         (bind (sok r1) (flush-sec sec cur)
                           (if (not sok) (res/None)

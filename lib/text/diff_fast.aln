@@ -39,11 +39,9 @@
         ((fx>= idx stop) (i32-vec-set offs 0 p))
         ((fx<= (fx+ p 16) n)
          (let* ((x0 (u64-xor (bytes-u64-at s p) 723401728380766730))
-                (m0 (u64-not (u64-or (u64+ (u64-and x0 9187201950435737471) 9187201950435737471)
-                                     (u64-or x0 9187201950435737471))))
+                (m0 (u64-and (u64- x0 72340172838076673) (u64-and (u64-not x0) 9259542123273814144)))
                 (x1 (u64-xor (bytes-u64-at s (fx+ p 8)) 723401728380766730))
-                (m1 (u64-not (u64-or (u64+ (u64-and x1 9187201950435737471) 9187201950435737471)
-                                     (u64-or x1 9187201950435737471)))))
+                (m1 (u64-and (u64- x1 72340172838076673) (u64-and (u64-not x1) 9259542123273814144))))
            (cond
              ((u64= (u64-or m0 m1) 0) (scan-offs-fast offs s (fx+ p 16) idx stop))
              ((not (u64= m0 0))
@@ -72,8 +70,7 @@
                       (scan-offs-fast v1 s end idx1 stop)))))))))
         ((fx<= (fx+ p 8) n)
          (let* ((x0 (u64-xor (bytes-u64-at s p) 723401728380766730))
-                (m0 (u64-not (u64-or (u64+ (u64-and x0 9187201950435737471) 9187201950435737471)
-                                     (u64-or x0 9187201950435737471)))))
+                (m0 (u64-and (u64- x0 72340172838076673) (u64-and (u64-not x0) 9259542123273814144))))
            (if (u64= m0 0)
              (scan-offs-fast offs s (fx+ p 8) idx stop)
              (let* ((end (fx+ p (fx+ (fxshr (i64-ctz m0) 3) 1)))
@@ -158,35 +155,30 @@
       ((fx< p lim) (hash-long-loop s (fx+ p 8) lim (mix-u64 h (bytes-u64-at s p))))
       (t h)))
 
-  ;; Fast 31-bit u64 hash fallback for lines shorter than 8 B or longer than 32 B.
+  ;; Fast 31-bit u64 hash fallback for lines shorter than 8 B or longer than 32 B (2-lane ILP on 33..48 B).
   (def- hash-other ((s str) (p i64) (w i64)) -> i64
     (cond
-      ((fx> w 48)
-       (let ((e (fx+ p w)))
-         (fin-u64 (mix-u64 (hash-long-loop s p (fx- e 8) (fx+ w 1)) (bytes-u64-at s (fx- e 8))))))
+      ((fx> w 48) (let ((e (fx+ p w))) (fin-u64 (mix-u64 (hash-long-loop s p (fx- e 8) (fx+ w 1)) (bytes-u64-at s (fx- e 8))))))
       ((fx>= w 33)
        (let* ((e (fx+ p w))
-              (h0 (mix-u64 (fx+ w 1) (bytes-u64-at s p)))
-              (h1 (mix-u64 h0 (bytes-u64-at s (fx+ p 8))))
-              (h2 (mix-u64 h1 (bytes-u64-at s (fx+ p 16))))
-              (h3 (mix-u64 h2 (bytes-u64-at s (fx- e 24))))
-              (h4 (mix-u64 h3 (bytes-u64-at s (fx- e 16)))))
-         (fin-u64 (mix-u64 h4 (bytes-u64-at s (fx- e 8))))))
-      ((fx>= w 4)
-       (fin-u64 (mix-u64 (mix-u64 (fx+ w 1) (bytes-u32-at s p)) (bytes-u32-at s (fx- (fx+ p w) 4)))))
-      ((fx>= w 2)
-       (fin-u64 (mix-u64 (mix-u64 (fx+ w 1) (bytes-u16-at s p)) (byte s (fx- (fx+ p w) 1)))))
-      ((fx= w 1) (fin-u64 (mix-u64 2 (byte s p))))
+              (a (u64+ (u64+ (u64* (u64-xor (bytes-u64-at s p) w) 11400714819323198485) (u64* (bytes-u64-at s (fx+ p 8)) 14029467366897019727)) (bytes-u64-at s (fx+ p 16))))
+              (b (u64+ (u64+ (u64* (bytes-u64-at s (fx- e 24)) 11400714819323198485) (u64* (bytes-u64-at s (fx- e 16)) 14029467366897019727)) (bytes-u64-at s (fx- e 8)))))
+         (fin-u64 (u64-xor (u64* a 1609587929392839161) b))))
+      ((fx>= w 4) (fin-u64 (u64-xor (u64* (u64-xor (bytes-u32-at s p) w) 11400714819323198485) (u64* (bytes-u32-at s (fx- (fx+ p w) 4)) 14029467366897019727))))
+      ((fx>= w 2) (fin-u64 (u64-xor (u64* (u64-xor (bytes-u16-at s p) w) 11400714819323198485) (u64* (byte s (fx- (fx+ p w) 1)) 14029467366897019727))))
+      ((fx= w 1) (fin-u64 (u64* (u64-xor (byte s p) 1) 11400714819323198485)))
       (t 0)))
 
-  ;; Fast 31-bit u64 hash of s[p..p+w): inline unboxed 8..32 B fast path, hash-other for shorter/longer lines.
+  ;; Fast 31-bit u64 hash of s[p..p+w): 2-lane low-latency ILP on 8..32 B (independent odd multipliers prevent lane cancellation).
   (def- hash-range ((s str) (p i64) (w i64)) -> i64
     (if (and (fx>= w 8) (fx<= w 32))
-      (let* ((e (fx+ p w))
-             (h0 (mix-u64 (fx+ w 1) (bytes-u64-at s p)))
-             (h1 (if (fx<= w 16) h0
-                   (mix-u64 (mix-u64 h0 (bytes-u64-at s (fx+ p 8))) (bytes-u64-at s (fx- e 16))))))
-        (fin-u64 (mix-u64 h1 (bytes-u64-at s (fx- e 8)))))
+      (let ((e (fx+ p w)))
+        (if (fx<= w 16)
+          (let ((u0 (u64* (u64-xor (bytes-u64-at s p) w) 11400714819323198485))
+                (u1 (u64* (bytes-u64-at s (fx- e 8)) 14029467366897019727)))
+            (fin-u64 (u64+ u0 (u64-xor u1 (u64-shr u1 32)))))
+          (fin-u64 (u64-xor (u64* (u64+ (u64* (u64-xor (bytes-u64-at s p) w) 11400714819323198485) (bytes-u64-at s (fx+ p 8))) 1609587929392839161)
+                            (u64+ (u64* (bytes-u64-at s (fx- e 16)) 14029467366897019727) (bytes-u64-at s (fx- e 8)))))))
       (hash-other s p w)))
 
   ;; ---------------------------------------------------------------------------
