@@ -153,22 +153,14 @@
 ;;;            200k objects, 120k operators, 16 MiB inflate), the reader and writer fuzzers at -O2 and -O2 GC64K, and the
 ;;;            bidirectional pypdf/fpdf2 oracle at -O1, -O2 and -O2 GC64K plus its kept corpus re-checked on AArch64
 ;;;            ([SKIP] without python3 + pypdf + fpdf2 + Pillow; Python from ALIEN_PYTHON_BIN or PATH, packages via PYTHONPATH).
-;;;   dw       AlienDW M1a-W12 suite (tests/dw/run_dw_tests.aln), the round-54 AQL frontend, mixed numeric comparison,
-;;;            zone-map and checked-arithmetic regressions (tests/dw/dw_r54_regress_test.aln), the round-56 zone-map
-;;;            and vectorized-filter differential, join scope and ORDER BY regressions (tests/dw/dw_r56_regress_test.aln),
-;;;            the Wave 5B HLL, CBO and string-dictionary regressions (tests/dw/dw_w5b_r62_regress_test.aln),
-;;;            and the round-87 multimodal regressions (tests/dw/dw_r87_multimodal_regress_test.aln), those four
-;;;            --strict-types --caps none, plus
-;;;            the round-60/64/67/69/71 M2a/M1c storage/streaming/HTAP regressions (tests/dw/dw_r60_regress_test.aln,
-;;;            --strict-types), every mode plus AArch64 -O2 under qemu-aarch64, the Wave 6D R56/R58 Iceberg transform
-;;;            and REST CAS JSON regressions (tests/dw/dw_w6d_r5{6,8}_regress_test.aln, --strict-types --caps none,
-;;;            every mode plus AArch64), the Wave 6D R56/R58 spill regressions (tests/dw/dw_w6d_r5{6,8}_spill_test.aln,
-;;;            every mode), the Wave 8B Parquet footer-trust regressions (tests/dw/dw_w8b_footer_trust_test.aln: lying
-;;;            null_count and min/max, absent statistics, dictionary-only claims over >4,096 strings; --strict-types,
-;;;            every mode plus AArch64 -O2 under qemu-aarch64), and the round-78 dw.gpu_plan regressions
-;;;            (tests/dw/dw_r78_gpu_plan_route_test.aln: the module compiles and routes plans;
-;;;            tests/dw/dw_r78_gpu_plan_cpu_test.aln: its Wave 8C/9C kernel drivers on the CPU daemon backend refuse short
-;;;            columns and unsupported bit widths), every mode plus AArch64.
+;;;   dw       Umbrella alias for the 7 AlienDW sub-suites below (dw_hot, dw_suite, dw_core, dw_regress, dw_lake, dw_gpu, dw_codec).
+;;;   dw_hot   10 dual-arch x86-64/AArch64 --fail-on-opt-fallback @opt-hot checks for lib/dw and lib/db/dw_htap_delta.
+;;;   dw_suite AlienDW M1a-W12 suite (tests/dw/run_dw_tests.aln) across all native modes.
+;;;   dw_core  dw_par_q3, round-54/round-56 pure regressions + AArch64, and pure GPU DLPack slab + ACR + AArch64 contract.
+;;;   dw_regress Wave 5B R62 HLL/CBO/dict, round-87 multimodal, and round-60/64/67/69/71 M2a/M1c regressions (+ AArch64).
+;;;   dw_lake  Wave 6D R56/R58 Iceberg/REST + spill, Wave 8B Parquet footer-trust, Wave 8D/9D wasm32 OLAP, and HashStr2/HAVING.
+;;;   dw_gpu   Round-78 dw.gpu_plan compile/route/CPU-driver/bounds, PTX i61 bounds, GPU/ML bridge guards, and dw.dist_net RPC.
+;;;   dw_codec Nimble jagged-CSR codec + 500-mutant fuzz, radix_sort @opt-hot/suite/error checks, and Gate S PTX structure/ptxas.
 ;;;   png      png zero-caps strict compile, pure PNG decoder/encoder suite (-O1/-O2/GC64K, AArch64 under qemu), bomb/fixture scale gate,
 ;;;            and png_checked RFC 2083 anti-CVE conformance (-O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, Wasm32 compact).
 ;;;   jpeg     jpeg zero-caps strict compile, pure JPEG baseline/progressive suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
@@ -3527,7 +3519,7 @@
     tally
     (run-steps repo alien tmp (cdr fns) (cdr specs) (run-step repo alien tmp (car fns) (car specs) tally))))
 
-;; Returns one fixed-size chunk (1..10, 9..15 rows each) of the section table in `all` order via an O(1) jump-table case.
+;; Returns one fixed-size chunk (1..10, 9..18 rows each) of the section table in `all` order via an O(1) jump-table case.
 (def- section-rows-chunk ((cid i64)) (!io !fs !exec !dyn)
   (case cid
     (1 (section-rows-1))
@@ -4337,14 +4329,9 @@
 ;; Section rows, part 6 of 10, in `all` execution order (see section-table).
 (def- section-rows-6 () (!io !fs !exec !dyn)
   (list
-    ;; Section dw: the AlienDW M1a-W12 suite (its file and lock tests need the default capabilities), the round-54,
-    ;; round-56, Wave-5B R62, round-68, round-87, Wave-6D R56 and Wave-6D R58 strict pure regressions, and the
-    ;; round-60/64/67/69/71 M2a/M1c regressions (--strict-types) in every mode, plus the regressions on AArch64 -O2 under
-    ;; qemu-aarch64, the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode, the Wave-8B Parquet
-    ;; footer-trust regressions (--strict-types) in every mode and on AArch64 -O2, and the round-78 dw.gpu_plan
-    ;; compile/route and CPU-backend driver regressions in every mode plus AArch64.
-    ;; Also runs the pure GPU slab and CSR staging contract in all modes, ACR and AArch64.
-    (sec "dw" '((ra run-opt-fallback-dual "dw.htap_delta (4 @opt-hot)" "lib/dw/htap_delta.aln")
+    ;; Sections dw_hot/dw_suite/dw_core/dw_regress/dw_lake/dw_gpu/dw_codec (all selectable together via umbrella alias "dw"):
+    ;; split into 7 sub-suites so parallel CI shards stay well below the 1500s per-suite timeout while preserving exact order.
+    (sec (list "dw" "dw_hot") '((ra run-opt-fallback-dual "dw.htap_delta (4 @opt-hot)" "lib/dw/htap_delta.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_ext (12 @opt-hot)" "lib/dw/aql_exec_ext.aln")
       (ra run-opt-fallback-dual "dw.column (5 @opt-hot)" "lib/dw/column.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_agg (17 @opt-hot)" "lib/dw/aql_exec_agg.aln")
@@ -4353,9 +4340,9 @@
       (ra run-opt-fallback-dual "dw.aql_exec_util (16 @opt-hot)" "lib/dw/aql_exec_util.aln")
       (ra run-opt-fallback-dual "dw.format_core (8 @opt-hot)" "lib/dw/format_core.aln")
       (ra run-opt-fallback-dual "dw.exec_agg (15 @opt-hot)" "lib/dw/exec_agg.aln")
-      (ra run-opt-fallback-dual "dw.codec_parquet (15 @opt-hot)" "lib/dw/codec_parquet.aln")
-      (ra run-modes "dw M1a-W12 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W12 TEST SUITE: 34 / 34 PASS" all)
-      (ra run-modes "dw_par_q3 parity & edge --strict-types" "tests/dw/dw_par_q3_test.aln" ("--strict-types") "DW_PAR_Q3_OK ALL_TESTS_PASSED" all)
+      (ra run-opt-fallback-dual "dw.codec_parquet (15 @opt-hot)" "lib/dw/codec_parquet.aln")))
+    (sec (list "dw" "dw_suite") '((ra run-modes "dw M1a-W12 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W12 TEST SUITE: 34 / 34 PASS" all)))
+    (sec (list "dw" "dw_core") '((ra run-modes "dw_par_q3 parity & edge --strict-types" "tests/dw/dw_par_q3_test.aln" ("--strict-types") "DW_PAR_Q3_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln" strict "DW_R54_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_r54" "tests/dw/dw_r54_regress_test.aln")
       (ra run-modes "dw GPU slab --strict-types --caps none" "tests/dw/dw_gpu_dlpack_slab_test.aln" strict "DW_GPU_DLPACK_SLAB_OK ALL_TESTS_PASSED" all)
@@ -4363,8 +4350,8 @@
         "DW_GPU_DLPACK_SLAB_OK ALL_TESTS_PASSED" (o2))
       (rat run-pure-a64 "dw_gpu_dlpack_slab" "tests/dw/dw_gpu_dlpack_slab_test.aln")
       (ra run-modes "dw_r56 regressions --strict-types --caps none" "tests/dw/dw_r56_regress_test.aln" strict "DW_R56_OK ALL_TESTS_PASSED" all)
-      (rat run-pure-a64 "dw_r56" "tests/dw/dw_r56_regress_test.aln")
-      (ra run-modes "dw_w5b_r62 regressions --strict-types --caps try" "tests/dw/dw_w5b_r62_regress_test.aln" ("--strict-types" "--caps" "try")
+      (rat run-pure-a64 "dw_r56" "tests/dw/dw_r56_regress_test.aln")))
+    (sec (list "dw" "dw_regress") '((ra run-modes "dw_w5b_r62 regressions --strict-types --caps try" "tests/dw/dw_w5b_r62_regress_test.aln" ("--strict-types" "--caps" "try")
         "DW_W5B_R62_OK ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "dw_w5b_r62" "tests/dw/dw_w5b_r62_regress_test.aln" "try")
       (ra run-modes "dw_r87 multimodal regressions --strict-types --caps none" "tests/dw/dw_r87_multimodal_regress_test.aln" strict
@@ -4372,8 +4359,8 @@
       (rat run-pure-a64 "dw_r87" "tests/dw/dw_r87_multimodal_regress_test.aln")
       (ra run-modes "dw_r60 regressions --strict-types" "tests/dw/dw_r60_regress_test.aln" ("--strict-types")
         "ALIEN-DW R60 REGRESSION SUITE: 15 / 15 PASS" all)
-      (rat run-dw-r60-a64)
-      (ra run-modes "dw_w6d_r56 Iceberg regressions --strict-types --caps none" "tests/dw/dw_w6d_r56_regress_test.aln" strict
+      (rat run-dw-r60-a64)))
+    (sec (list "dw" "dw_lake") '((ra run-modes "dw_w6d_r56 Iceberg regressions --strict-types --caps none" "tests/dw/dw_w6d_r56_regress_test.aln" strict
         "DW_W6D_R56_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_w6d_r56" "tests/dw/dw_w6d_r56_regress_test.aln")
       (ra run-modes "dw_w6d_r56 spill regressions" "tests/dw/dw_w6d_r56_spill_test.aln" nil "DW_W6D_R56_SPILL_OK ALL_TESTS_PASSED" all)
@@ -4388,8 +4375,8 @@
       (ra run-modes "dw_w9d lite <200KiB wasm32 + AArch64 --lib (Node+Bun)" "tests/dw/dw_w9d_lite_wasm_test.aln" nil
         "DW_W9D_LITE_WASM32_OK ALL_TESTS_PASSED" (o2))
       (ra run-modes "dw_hashstr2_having Mode 5 HashStr2 + PlanFilter :having + format_core --strict-types" "tests/dw/dw_hashstr2_having_test.aln"
-        ("--strict-types") "DW_HASHSTR2_HAVING_OK ALL_TESTS_PASSED" all)
-      (ra run-modes "dw_r78 dw.gpu_plan compiles and routes plans" "tests/dw/dw_r78_gpu_plan_route_test.aln" nil "DW_R78_ROUTE_OK ALL_TESTS_PASSED" all)
+        ("--strict-types") "DW_HASHSTR2_HAVING_OK ALL_TESTS_PASSED" all)))
+    (sec (list "dw" "dw_gpu") '((ra run-modes "dw_r78 dw.gpu_plan compiles and routes plans" "tests/dw/dw_r78_gpu_plan_route_test.aln" nil "DW_R78_ROUTE_OK ALL_TESTS_PASSED" all)
       (rat run-dw-a64-default "dw_r78_route" "tests/dw/dw_r78_gpu_plan_route_test.aln" "DW_R78_ROUTE_OK ALL_TESTS_PASSED")
       (ra run-modes "dw_gpu_ptx_pure i61 overflow and bounds" "tests/dw/dw_gpu_exec_bounds_test.aln" nil "DW_GPU_EXEC_BOUNDS_OK ALL_TESTS_PASSED" all)
       (rat run-dw-a64-default "dw_gpu_exec_bounds" "tests/dw/dw_gpu_exec_bounds_test.aln" "DW_GPU_EXEC_BOUNDS_OK ALL_TESTS_PASSED")
@@ -4400,8 +4387,8 @@
       (ra run-modes "dw.gpu_exec and dw.gpu_ml_bridge bounds and checked-launch guards" "tests/dw/dw_gpu_exec_ml_bounds_test.aln" nil
         "DW_GPU_EXEC_ML_BOUNDS_OK ALL_TESTS_PASSED" all)
       (rat run-dw-a64-default "dw_gpu_exec_ml_bounds" "tests/dw/dw_gpu_exec_ml_bounds_test.aln" "DW_GPU_EXEC_ML_BOUNDS_OK ALL_TESTS_PASSED")
-      (ra run-modes "dw.dist_net loopback RPC & Iceberg dir round-trip" "tests/dw/dw_dist_net_test.aln" ("--acr") "DW_DIST_NET_OK ALL_TESTS_PASSED" (o2))
-      (ra run-modes "dw_nimble_codec round-trip, jagged CSR & 500-mutant fuzz --strict-types --caps none" "tests/dw/dw_nimble_codec_test.aln" strict
+      (ra run-modes "dw.dist_net loopback RPC & Iceberg dir round-trip" "tests/dw/dw_dist_net_test.aln" ("--acr") "DW_DIST_NET_OK ALL_TESTS_PASSED" (o2))))
+    (sec (list "dw" "dw_codec") '((ra run-modes "dw_nimble_codec round-trip, jagged CSR & 500-mutant fuzz --strict-types --caps none" "tests/dw/dw_nimble_codec_test.aln" strict
         "DW_NIMBLE_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_nimble_codec" "tests/dw/dw_nimble_codec_test.aln")
       (r run-marker-check "radix_sort x86-64 -O2 --fail-on-opt-fallback (37 @opt-hot)"
@@ -5367,7 +5354,7 @@
     "wasm" "archive" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown"
     "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath"
     "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch" "mime"
-    "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "png" "png_checked" "jpeg"
+    "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "dw_hot" "dw_suite" "dw_core" "dw_regress" "dw_lake" "dw_gpu" "dw_codec" "png" "png_checked" "jpeg"
     "image" "gif" "gif_checked" "webp" "webp_checked" "media" "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
@@ -5407,6 +5394,10 @@
           ((s/starts-with tl "=== Test Summary: ") (stream-inner h seen (summary-pass-count tl) nskip))
           (t (stream-inner h seen npass nskip)))))))
 
+;; Ordered list of AlienDW sub-suites expanded by umbrella selector "dw" and parallel "all".
+(def- dw-sections () -> (list str)
+  (list "dw_hot" "dw_suite" "dw_core" "dw_regress" "dw_lake" "dw_gpu" "dw_codec"))
+
 ;; Deduplicated ordered list of every individual library suite section for parallel `all` dispatch.
 (def- all-individual-sections () -> (list str)
   (list
@@ -5415,14 +5406,15 @@
     "markdown" "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr"
     "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch"
     "mime" "zstd" "lz4" "bzip2xz" "cron" "ml" "unicode" "thrift" "snappy" "parquet"
-    "dw" "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft"
+    "dw_hot" "dw_suite" "dw_core" "dw_regress" "dw_lake" "dw_gpu" "dw_codec"
+    "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft"
     "linalg" "autodiff" "ann" "stats" "textidx" "trees" "binfmt" "stack_depth" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
     "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked"))
 
-;; Expand "all" into every unique section name, deduplicating repeated names in deterministic order.
+;; Expand umbrella aliases ("all", "dw") into individual section names, deduplicating in deterministic order.
 (def- expand-sections-loop ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
   (if (null xs)
     (reverse acc)
@@ -5430,6 +5422,8 @@
       (cond
         ((equal x "all")
          (expand-sections-loop (append (all-individual-sections) (cdr xs)) seen acc))
+        ((equal x "dw")
+         (expand-sections-loop (append (dw-sections) (cdr xs)) seen acc))
         ((has seen x) (expand-sections-loop (cdr xs) seen acc))
         (t (expand-sections-loop (cdr xs) (put seen x t) (cons x acc)))))))
 
@@ -5638,12 +5632,16 @@
                ((not valid-raw) (run-inner secs-raw 0))
                ((null secs)
                 (progn (print-err (cat "Error: shard " (str sk) "/" (str sn) " selected 0 sections")) 2))
-               ((and (fx> jobs 1) (or (equal secs (list "all")) (fx> (len secs) 1)))
-                (run-parallel-sections secs jobs fast cmap))
-               (t (run-counted secs fast cmap))))))))))
+               ((fx> jobs 1)
+                (let ((exp (expand-sections-loop secs (map) nil)))
+                  (if (or (fx> sn 1) (fx> (len secs) 1) (fx> (len exp) 1))
+                    (run-parallel-sections exp jobs fast cmap)
+                    (run-counted exp fast cmap))))
+               (t
+                (run-counted (if (fx> (len secs) 1) (expand-sections-loop secs (map) nil) secs) fast cmap))))))))))
 
 ;; Runs the requested library suite section(s) and prints the summary; returns 0 when nothing failed, 1 on a failure and 2
-;; on a usage error. When cid > 0, only chunk cid (9..15 rows) is constructed for O(1) worker setup.
+;; on a usage error. When cid > 0, only chunk cid (9..18 rows) is constructed for O(1) worker setup.
 (def- run-inner ((args (list str)) (cid i64)) (!io !fs !exec !dyn)
   (let* ((sections (if (pairp args) args (list "all")))
          (rows (if (fx> cid 0) (section-rows-chunk cid) (section-table)))
@@ -5653,7 +5651,7 @@
     (cond
       ((not (valid-sections-in-idx-p sections idx (fx= cid 0)))
        (progn
-         (print-err "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth] ...")
+         (print-err "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn
