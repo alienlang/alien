@@ -3867,6 +3867,9 @@
     (vec "ArrowIpcCheckedExtracted" 'extracted-typed "bench/verify/arrow_ipc_checked/ArrowIpcCheckedExtracted.lean"
          "lib/arrow_ipc_checked.aln"
          "@manifest:bench/verify/arrow_ipc_checked/arrow_ipc_roots.txt")
+    (vec "KafkaCheckedExtracted" 'extracted-typed "bench/verify/kafka_checked/KafkaCheckedExtracted.lean"
+         "lib/checked_mods/kafka_checked.aln"
+         "@manifest:bench/verify/kafka_checked/kafka_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted-typed "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine,hint-row-strict-p,zero-tail,hint-scan-code")
@@ -12472,6 +12475,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict arrow_ipc_checked Init-only allowlist")))
          ((null (member "ArrowIpcCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import ArrowIpcCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "KafkaCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "KafkaCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict kafka_checked Init-only allowlist")))
+         ((null (member "KafkaCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import KafkaCheckedExtracted'")))
          (t (cons 'ok nil)))))
     (t (rv-check-model-imports raw label))))
 

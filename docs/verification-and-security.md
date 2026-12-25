@@ -784,13 +784,13 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**431** Lean 4 proof files prove **17,220 public / 24,163 total deduplicated theorems** with
+**433** Lean 4 proof files prove **17,264 public / 24,207 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 152
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 153
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -803,7 +803,7 @@ promotion into `.github/workflows/multi-target.yml`).
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
-  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT/Arrow IPC/PDF
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT/Arrow IPC/Kafka/PDF
   Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
   `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
   `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
@@ -821,7 +821,7 @@ promotion into `.github/workflows/multi-target.yml`).
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-arrow-ipc-checked`, `make verify-kafka-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -4205,6 +4205,30 @@ promotion into `.github/workflows/multi-target.yml`).
     preflight return `-12` for invalid requests, including payloads above 64 MiB. `-into` leaves the
     destination unchanged on failure; the allocating wrapper returns an empty vector.
     Clean-room checked-wire design inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
+- **Checked Apache Kafka binary wire protocol and RecordBatch v2 (checked codec 57):**
+  - **Directory / Files:** [`bench/verify/kafka_checked/`](../bench/verify/kafka_checked/) (`KafkaCheckedExtracted`, `KafkaCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 44
+  - **Total Theorems:** 44
+  - **Make Target / Notes:** `make verify-kafka-checked KAFKA_MUTANT_JOBS=1` verifies all 81 typed
+    roots of [`lib/checked_mods/kafka_checked.aln`](../lib/checked_mods/kafka_checked.aln) (`534` LOC, `0 B` steady-state GC at
+    `-O1` and `-O2`) against fresh `--typed` extraction, `16` extracted theorems (`9` `*_spec` fuel
+    lemmas and `7` representation bridges), and `28` public companion theorems covering length-prefixed
+    framing, atomic multi-frame stream rollback, overflow-free canonical `UNSIGNED_VARINT` (32-bit
+    5-byte `b4 <= 0x0F` and 56-bit 8-byte), universal signed zigzag bijection, `NULLABLE_STRING`,
+    `COMPACT_STRING`, `COMPACT_NULLABLE_STRING`, `COMPACT_ARRAY`, strictly monotonic KIP-482
+    `TAG_BUFFER`, RequestHeader v0/v1/v2, ResponseHeader v0/v1, all 15 standard API key helpers
+    (including the KIP-482 `ApiVersions` v0 response header rule), exact CRC-32C (Castagnoli),
+    61-byte RecordBatch v2 (`magic == 2`) headers, uncompressed Record v2 entries, and fail-closed
+    checked encoders. The [mutant gate](../bench/verify/kafka_checked/test-kafka-mutants.aln) requires
+    `68/68` runtime counterexamples, direct `rc=1` in-span Lean kills, and independent kernel
+    `Not(theorem)` refutations pinning `28/28` public companion theorems under a 50-veto classifier,
+    plus `500,000` structured property cases (`25/25` buckets) and `10,000` raw sweeps in
+    [`fuzz-kafka.aln`](../bench/verify/kafka_checked/fuzz-kafka.aln). Errors: `0` ok, `-1` args/policy,
+    `-2` span/`max-bytes`, `-3` frame length, `-4` canonical varint, `-5` string/UTF-8/compact,
+    `-6` `TAG_BUFFER`, `-7` header, `-8` RecordBatch v2 header, `-9` CRC-32C mismatch, `-10` Record v2,
+    `-11` `max-frames`. Clean-room pattern inspired by
+    [anthropics/rattle](https://github.com/anthropics/rattle).
 - **AlienServe-Scale Multi-GPU Tensor Parallelism (Sharding, Staging Slab & Collective Protocol Models):**
   - **Directory / Files:** [`bench/verify/serve_scale/`](../bench/verify/serve_scale/) (`TpShardArenaProofs`, `TpCollectiveProtocolProofs`)
   - **Files:** 2
@@ -4276,9 +4300,9 @@ promotion into `.github/workflows/multi-target.yml`).
     card-band admission, rounded division by 255, blending and exact gradient steps.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **431**
-  - **Public Theorems:** **17,220**
-  - **Total Theorems:** **24,163**
+  - **Files:** **433**
+  - **Public Theorems:** **17,264**
+  - **Total Theorems:** **24,207**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
