@@ -90,7 +90,7 @@
         (let ((mask i64 (if (== (arch-id) 1) 16383 4095))) (ret (and (+ need mask) (xor mask -1))))))
     (parse-s "rt_w2p_xf_leaf_snapshot" (($x7 st obj hdr)) (i64) (attrs noguard)
       "(routine\"rt_w2p_xf_leaf_snapshot\"(($x7 st obj hdr))i64($x8(totb(shr hdr 8)sub(and hdr 248)sb(
-  tc-load sandbox)out 0)(if(and(u>= totb 1048576)(u<= totb 536870912)(u>=(- sb 1)2)(u>=(tc-load nursery-size)1048576)(==(call
+  tc-load sandbox)out 0)(if(and(u>= totb 1048576)(u<= totb 536870912)(u>=(- sb 1)2)(==(call
   \"rt_w1s_max_heap_cap\")0)(!=(and(shr 2156005508(shr sub 3))1)0))(let*(
   (sp ptr(i64->ptr st))(total i64(+(load i64 sp 112)totb)))(if(u<=(+ total(load i64 sp 16))536870912)($x8(
   bytes(call\"rt_w1s_slab_leaf_bytes\"(+ totb 56))m(call\"rt_w1s_slab_pool_op\"0 bytes 1))(if(!= m 0)(let((
@@ -328,7 +328,7 @@
       "(routine\"rt_w2p_xfer_unpack_refs\"(($x7 msg adopt))->(val)(let*((mp ptr(i64->ptr msg))($x2 root(load
   i64 mp 24)n(load i64 mp 32)nref(load i64 mp 40)refs(+(+ msg 48)n)sb(tc-load sandbox))(capped b1(or(== sb 1)(
   == sb 2)(>(call\"rt_w1s_max_heap_cap\")0)))($x2 extra(if(and capped(> nref 0))(call\"rt_w2p_xf_leaf_sum\"
-  refs nref)0)i 0))(if(and(> nref 0)(not capped))(call-void\"rt_w2p_hold_gc_pressure\"))($x8(total(+ n extra)
+  refs nref)0)i 0))(if(and(> nref 0)(not capped))(call-void\"rt_w2p_hold_gc_pressure\"adopt))($x8(total(+ n extra)
   dst(if(== total 0)0(call\"rt_alloc\"total)))(if(> n 0)(call-void\"rt_w2p_copy\"dst(+ msg 48)n))($x11(>
   extra 0)(call-void\"rt_w2p_xf_leaf_copy\"dst n refs nref)(set! root(call\"rt_w2p_xf_leaf_rebase\"root refs
   nref(+ dst n))))(while(< i nref)($x8(e(loadx i64(i64->ptr refs)i 8 0)k(and e 7))(if(and(not capped)(or(==

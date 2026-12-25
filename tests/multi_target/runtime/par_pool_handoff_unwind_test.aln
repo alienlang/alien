@@ -11,6 +11,10 @@
 ;;;   (d) Stack overflow on entry to a pmap or pfold job too large for the inline block releases its mapping.
 ;;;   (e) The same jobs release their mapping when the caller's scratch heap cannot be mapped (ulimit -v sweep).
 ;;;   (f) 16 KiB x 4 deferred batches never lift the soft nursery (peak RSS bound).
+;;;   (g) Batches of 1 MiB or larger results collect before dispatch, not while adopting their own results, so dead
+;;;       slabs are reused and live young inputs are not copied to large-object space (peak LOS bounds).
+;;;   (h) An actor that keeps only a number from each large message frees the dead ones as it receives (peak LOS bound,
+;;;       stock and --acr).
 
 (import sh :as sh)
 (import str :as s)
@@ -142,9 +146,51 @@
     "           (let* ((fold (equal cmd \"nomem-pfold\")) (xs (id-list 0 w)) (a (nomem 4 xs fold 0)) (v0 (vm-kb (status)))\n"
     "                  (b (nomem 60 xs fold 0)) (v1 (vm-kb (status))))\n"
     "             (print (str (fx+ a b))) (print (str v0)) (print (str v1))))\n"
+    "          ((equal cmd \"cross\") (print (cat \"CROSS bad=\" (str (cross w 12 (mk w 2097152 13) 0)))))\n"
+    "          ((equal cmd \"held\") (print (cat \"HELD \" (str (held w)))))\n"
+    "          ((equal cmd \"young\") (print (cat \"YOUNG \" (str (young w 4 0)))))\n"
+    "          ((equal cmd \"msg\") (print (cat \"MSG \" (str (msgs w 24 4194304)))))\n"
+    "          ((equal cmd \"msg-many\") (print (cat \"MSG \" (str (msgs w 400 1310720)))))\n"
     "          (t (print (cat \"SMALL \" (str (small w 20000 0))))\n"
     "             (print (hwm-kb (s/split-lines (read-file \"/proc/self/status\"))))))\n"
     "    0))\n"))
+
+;; Fixture part 3: batches of large results that cross the collection threshold with live inputs on the caller's heap.
+(def- src-batches () -> str
+  (cat
+    ;; The closure environment, inputs and older results are all young when a batch entry collects.
+    "(def- cross ((w i64) (r i64) (old vec) (bad i64)) -> i64 !actors\n"
+    "  (if (fx= r 0) bad\n"
+    "    (let* ((n 2097152) (tag (cat \"t\" (str r))) (xs (id-list r w)) (v (apply vec xs))\n"
+    "           (f (lambda ((i i64)) (if (equal tag (cat \"t\" (str r))) (leaf n i) nil)))\n"
+    "           (a (pmap-vec f v)) (b (apply vec (pmap f xs)))\n"
+    "           (c (par-let ((p (f r)) (q (f (fx+ r 1)))) (vec p q)))\n"
+    "           (d (pfold (lambda ((i i64)) (fx+ i (len tag))) (lambda ((x i64) (y i64)) (fx+ x y)) 0 (id-list 0 64)))\n"
+    "           (ok (and (vec-ok n r a 0) (vec-ok n r b 0) (vec-ok n r c 0) (vec-ok n (fx+ r 1) old 0)\n"
+    "                    (fx= d (fx+ 2016 (fx* 64 (len tag)))) (fx= (len xs) w) (fx= (at v 0) r))))\n"
+    "      (cross w (fx- r 1) a (if ok bad (fx+ bad 1))))))\n"
+    "(def- sums ((v vec) (i i64) (acc i64)) -> i64\n"
+    "  (if (fx= i (len v)) acc (sums v (fx+ i 1) (fx+ acc (u8-vec-ref (vec-ref v i) 9)))))\n"
+    "(def- rounds ((w i64) (n i64) (k i64) (acc i64)) -> i64\n"
+    "  (if (fx= k 0) acc\n"
+    "    (let ((v (pmap-vec (lambda ((i i64)) (u8-vec-make n 1)) (ids 0 w)))) (rounds w n (fx- k 1) (fx+ acc (sums v 0 0))))))\n"
+    ;; 104 MiB stays live in large-object space while each batch returns another 104 MiB.
+    "(def- held ((w i64)) -> i64\n"
+    "  (let* ((keep (u8-vec-make 109051904 1)) (s (rounds w (fx/ 109051904 w) 5 0))) (fx+ s (u8-vec-ref keep 9))))\n"
+    ;; A 24 MiB string stays live in the nursery while a batch returns 56 MiB.
+    "(def- young ((w i64) (k i64) (acc i64)) -> i64\n"
+    "  (if (fx= k 0) acc\n"
+    "    (let* ((c (grow-str 25165824 (cat \"ab\" (str k)))) (s (rounds w (fx/ 58720256 w) 1 0)))\n"
+    "      (young w (fx- k 1) (fx+ acc (fx+ s (fx- (byte c 0) 97)))))))\n"
+    ;; The main actor asks a feeder for one new string at a time and keeps only its last byte.
+    "(def- feeder ((to any) (n i64)) -> i64 !actors\n"
+    "  (let ((i (recv)))\n"
+    "    (if (and (numberp i) (fx> i 0)) (progn (send to (grow-str n (cat \"ab\" (str i)))) (feeder to n)) 0)))\n"
+    "(def- drain ((from any) (n i64) (i i64) (acc i64)) -> i64 !actors\n"
+    "  (if (fx= i 0) (progn (send from 0) acc)\n"
+    "    (let* ((_s (send from i)) (m (recv)))\n"
+    "      (drain from n (fx- i 1) (if (and (stringp m) (fx= (len m) n)) (fx+ acc (byte m (fx- n 1))) -1000000)))))\n"
+    "(def- msgs ((w i64) (k i64) (n i64)) -> i64 !actors (fx+ w (drain (spawn feeder (list (self) n)) n k 0)))\n"))
 
 ;; Runs one fixture mode with `w` pool lanes and `w` items per batch, an optional stack ulimit in KiB (0 = inherit)
 ;; and extra runtime flags.
@@ -177,6 +223,42 @@
     (print (cat "PASS " tag " lanes=4 SMALL 20000 VmHWM=" (str kb) " KiB"))
     0))
 
+;; Requires a mode of the program `run` (argv prefix) to print `want` and to keep the main thread's `--gc-stats`
+;; large-object peak at or below `max-mib`.
+(def- check-los ((run (list str)) (tag str) (w i64) (mode str) (want str) (max-mib i64)) -> i64 (!io !exec)
+  (let* ((r (sys-exec (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str w)) (cat "ALIEN_PAR_WORKERS=" (str w)))
+                              (append run (list "--gc-stats" "--call" "main" "--" mode (str w)))) ""))
+         (out (cat (nth 1 r) (nth 2 r))) (p (string-find out "PEAK_LOS=" 0))
+         (peak (if (fx< p 0) nil (s/parse-uint (car (s/split-ws (sub out (fx+ p 9) (len out))))))))
+    (if (or (not (fx= (nth 0 r) 0)) (not (equal (first-line out) want)))
+      (error (cat tag " " mode ": rc=" (str (nth 0 r)) " got " out ", want " want)))
+    (if (or (null peak) (fx> peak (fx* max-mib 1048576)))
+      (error (cat tag " " mode " lanes=" (str w) ": large-object peak over " (str max-mib) " MiB: " out)))
+    (print (cat "PASS " tag " lanes=" (str w) " " want " PEAK_LOS=" (str (fxshr peak 20)) " MiB"))
+    0))
+
+;; Requires a receiving actor to collect once 48 MiB of messages are held (one more may arrive first).
+;; Without the adaptive limit `msg` peaked at 96 MiB and `msg-many` at 129 MiB.
+(def- check-msgs ((run (list str)) (tag str)) -> i64 (!io !exec)
+  (progn (check-los run tag 4 "msg" "MSG 1652" 64) (check-los run tag 4 "msg-many" "MSG 21409" 64)))
+
+;; Requires one dead batch at most and no copied nursery string with `w` lanes; `held` and `young` are the wanted sums.
+;; Collecting mid-batch gave `held` 330 MiB and `young` 154 MiB.
+(def- check-bounds ((run (list str)) (tag str) (w i64) (held str) (young str)) -> i64 (!io !exec)
+  (if (equal (s/trim (run-ok (list "nproc") "nproc")) "1")
+    (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " batch bounds: need 2 or more CPUs")) 0)
+    (progn (check-los run tag w "held" held 224) (check-los run tag w "young" young 80))))
+
+;; Large-result batches: correct values with live young inputs, then the large-object bounds.
+(def- check-batches ((bin str) (tag str) (gc64 (list str))) -> i64 (!io !exec)
+  (progn
+    (expect bin tag 8 "cross" 0 nil "CROSS bad=0")
+    (expect bin tag 4 "cross" 0 nil "CROSS bad=0")
+    (expect bin tag 8 "cross" 0 gc64 "CROSS bad=0")
+    (check-bounds (list bin) tag 8 "HELD 41" "YOUNG 32")
+    (check-bounds (list bin) tag 4 "HELD 21" "YOUNG 16")
+    (check-msgs (list bin) tag)))
+
 ;; Sweeps `ulimit -v` from `lim` to 28000 KiB over a job of `n` items with two lanes. VmSize must stay flat at every limit;
 ;; returns how many limits failed all 64 attempts with at least 1 MiB of address space left for a leak to show in.
 (def- nomem-sweep ((bin str) (mode str) (n i64) (lim i64) (hits i64)) -> i64 !exec
@@ -201,7 +283,8 @@
 
 ;; Runs the whole matrix for one optimization level.
 (def- check-level ((alien str) (td str) (src str) (opt str)) -> i64 (!io !exec)
-  (let ((bin (sh/path-join td (cat "handoff" opt))) (gc64 (list "--gc-size" "65536")) (bcap (sh/path-join td (cat "handoff_cap" opt))))
+  (let ((bin (sh/path-join td (cat "handoff" opt))) (gc64 (list "--gc-size" "65536")) (bcap (sh/path-join td (cat "handoff_cap" opt)))
+        (bacr (sh/path-join td (cat "handoff_acr" opt))))
     (run-ok (list alien opt "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" bin) (cat "compile " opt))
     (run-ok (list alien opt "--gc-max-heap" "268435456" "--lib-dir" "lib" "--file" src "--bin" bcap) (cat "compile capped " opt))
     (expect bin opt 8 "sweep" 0 nil "SWEEP bad=0")
@@ -222,6 +305,10 @@
     (expect bin opt 8 "deep-pfold" 512 nil "DEEP 160 flat=t")
     (check-nomem bin opt "nomem-pmap" 127)
     (check-nomem bin opt "nomem-pfold" 4064)
+    (check-batches bin opt gc64)
+    (run-ok (list alien opt "--acr" "--lib-dir" "lib" "--file" src "--bin" bacr) (cat "compile --acr " opt))
+    (check-msgs (list bacr) (cat opt " --acr"))
+    (expect bcap (cat opt " --gc-max-heap") 8 "cross" 0 nil "CROSS bad=0")
     (check-small-rss bin opt)))
 
 ;; Runs one mode of the AArch64 build under qemu with a 512 KiB stack.
@@ -239,7 +326,7 @@
     (sh/with-temp-dir "par-pool-handoff-"
       (lambda ((td str)) -> i64
         (let ((src (sh/path-join td "handoff.aln")) (ba64 (sh/path-join td "handoff_a64")))
-          (write-file src (cat (src-payloads) (src-modes)))
+          (write-file src (cat (src-payloads) (src-batches) (src-modes)))
           (check-level alien td src "-O1")
           (check-level alien td src "-O2")
           (run-ok (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" ba64)
@@ -247,6 +334,8 @@
           (if (null qemu)
             (print "[SKIP] par_pool_handoff_unwind aarch64 run: qemu-aarch64 not found")
             (progn (check-a64 qemu ba64 "sweep" "SWEEP bad=0") (check-a64 qemu ba64 "traps" "TRAPS 50")
-                   (check-a64 qemu ba64 "dives" "DIVES 50")))
+                   (check-a64 qemu ba64 "dives" "DIVES 50") (check-a64 qemu ba64 "cross" "CROSS bad=0")
+                   (check-bounds (list qemu ba64) "aarch64" 4 "HELD 21" "YOUNG 16")
+                   (check-msgs (list qemu ba64) "aarch64")))
           (print "PASS par_pool_handoff_unwind_test: all checks verified")
           0)))))

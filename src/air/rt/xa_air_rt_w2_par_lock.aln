@@ -568,7 +568,7 @@
 (def- xa-air-rt-w2p-lock-g-15 ()
   '(
     (parse-s "rt_wire_decode" ((msg i64)) (val i64) nil
-      "(routine\"rt_wire_decode\"((msg i64))->(val i64)(let*((mp ptr(i64->ptr msg))($x2 fl(load i64 mp 16)is_rem(and(shr fl 62)1)plen(and fl 4294967295)beg(+ msg 24)end(+ beg plen)cst(ptr->i64(alloca 32))))(if(and(== is_rem 0)(!=(and fl(shl 1 60))0))(call-void\"rt_w2p_hold_gc_pressure\"))(let((cp ptr(i64->ptr cst)))($x3 cp 0 beg 8 end 16 1 24 is_rem))(let*((v val(call\"rt_w2p_dec_val\"cst 0))(cp2 ptr(i64->ptr cst))(ok i64(load i64 cp2 16)))($x15(and(!= ok 0)(!= is_rem 0)(!=(load i64 cp2 0)(load i64 cp2 8)))ok 0)(ret($x12 ok v(nil))ok))))")
+      "(routine\"rt_wire_decode\"((msg i64))->(val i64)(let*((mp ptr(i64->ptr msg))($x2 fl(load i64 mp 16)is_rem(and(shr fl 62)1)plen(and fl 4294967295)beg(+ msg 24)end(+ beg plen)cst(ptr->i64(alloca 32))))(if(and(== is_rem 0)(!=(and fl(shl 1 60))0))(call-void\"rt_w2p_hold_gc_pressure\"0))(let((cp ptr(i64->ptr cst)))($x3 cp 0 beg 8 end 16 1 24 is_rem))(let*((v val(call\"rt_w2p_dec_val\"cst 0))(cp2 ptr(i64->ptr cst))(ok i64(load i64 cp2 16)))($x15(and(!= ok 0)(!= is_rem 0)(!=(load i64 cp2 0)(load i64 cp2 8)))ok 0)(ret($x12 ok v(nil))ok))))")
     (parse-s "rt_xheap_copy" ((v val)) (val) nil
       "(routine\"rt_xheap_copy\"((v val))->(val)($x9(msg(call\"rt_wire_encode\"v 0)one(ptr->i64(alloca 8))tcr(tc-load base))($x45 one 0(or msg 1))($x45(+ tcr 69656)0 0)($x45(+ tcr 69664)0 0)($x45(+ tcr 69672)0 one)($x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((out val)(ok i64))(call\"rt_wire_decode\"msg)(call\"rt_w2p_pool_rec_clear\")(call-void\"rt_w2p_msg_free\"msg)($x13 ok(call-void\"rt_fatal_str\"(data\"rt_d_w2p_msg_msg_err\")))(ret out))))")))
 

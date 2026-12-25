@@ -32,6 +32,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - Pool and large vectors: a failed pool start releases its lock, and a vector lent to a pool task is
     never updated in place.
 
+- Fixed a memory and speed regression in parallel jobs with results of 1 MiB or more. The caller now collects
+  before it dispatches a batch, not while it takes over that batch's results, so workers reuse dead buffers at
+  once. With `--acr`, a large future result is copied once instead of twice. Medians on the
+  [Arrow IPC](../bench/arrow_ipc/README.md) benchmark, before and after:
+  - 8 cores: in-memory write 10.03 to 2.50 ms (peak RSS 453 to 270 MiB), LZ4 file read 20.06 to 15.18 ms (255 to 210 MiB).
+  - 16 cores: in-memory write 6.28 to 2.06 ms (peak RSS 486 to 309 MiB), LZ4 file read 19.72 to 15.26 ms (260 to 216 MiB).
+
 - Fixed the [AlienTouch](touch.md) Wasm engine build with Clang 17 and with Ubuntu 24.04's Clang 18. Its stack audit
   stopped with `changed linked recursion witness: conf_val` because it knew only the Clang 21 and 23 code shapes. The
   depth guards and measured stack are the same on all four compilers, and a mix of shapes still fails.

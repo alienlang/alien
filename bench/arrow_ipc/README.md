@@ -34,7 +34,9 @@ A separate single follow-up capture at [`77070644d4`](https://github.com/alienla
 - `read file (LZ4_FRAME)` trailed PyArrow (`0.777x`, `20.42` vs `15.86 ms`).
 - `read in-memory bytes (plain)` tied PyArrow (`1.000x`, `0.04` vs `0.04 ms`).
 - `write in-memory (plain)` slowed to `11.55 ms` vs PyArrow `14.99 ms` (`1.298x`, down from `3.974x`).
-- Same-host A/B attribution traced the regression to worker LOS slab `mmap` churn introduced in [`56d6b2598e`](https://github.com/alienlang/alien/commit/56d6b2598e4a2d6201dc2fc753ccc6c10e99fcac) (escalated for fix-forward, Active WIP).
+- Same-host A/B attribution traced the regression to [`56d6b2598e`](https://github.com/alienlang/alien/commit/56d6b2598e4a2d6201dc2fc753ccc6c10e99fcac), which could collect while the caller was still taking over a batch's results. That delayed slab reuse and copied the live compressed chunk. The runtime now collects before each batch instead. A same-host A/B against [`8329369a2a`](https://github.com/alienlang/alien/commit/8329369a2ab9bcd0489c87fa022a0b3cacbad3e5) measured these medians (21 interleaved processes x 5 iterations per arm, AMD EPYC-Genoa). A new matched PyArrow capture is still pending.
+  - 8 cores: `write in-memory (plain)` `10.03 -> 2.50 ms` (peak RSS `453 -> 270 MiB`), `read file (LZ4_FRAME)` `20.06 -> 15.18 ms` (`255 -> 210 MiB`).
+  - 16 cores: `write in-memory (plain)` `6.28 -> 2.06 ms` (peak RSS `486 -> 309 MiB`), `read file (LZ4_FRAME)` `19.72 -> 15.26 ms` (`260 -> 216 MiB`).
 
 ## Implementation Notes
 
