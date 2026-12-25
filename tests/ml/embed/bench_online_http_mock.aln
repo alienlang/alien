@@ -1,0 +1,215 @@
+;;; tests/ml/embed/bench_online_http_mock.aln -- Stand-in for the AlienEmbed server and for vLLM on loopback TCP sockets, for
+;;; bench_online_http_test.aln. Without arguments it is AlienEmbed and takes its port from AE_PORT. With the arguments of
+;;; vLLM it is vLLM. "ports" prints two free ports. It needs a build with --acr.
+;;; It answers GET /health, POST /v1/embeddings and, as AlienEmbed, POST /v1/embed/bin, on connections that stay open.
+;;; MOCK_DIR/requests gets a line with the server and the SHA-256 digest of every request except GET. If the file
+;;; MOCK_DIR/raw-<server>-<json|bin> exists, it is sent as it is instead of an answer. MOCK holds modes such as alien:exit:
+;;;   exit       write to both logs and exit with status 7       exit-post  exit with status 9 at the first valid embedding request
+;;;   exit-load  exit at the fifth request of a connection       exit-last  exit at the 40th one, which only a single client sends
+;;;   never      answer /health with status 503
+;;;   loading    refuse connections for 300 ms, then answer /health twice with status 503
+;;;   hang       do not answer the second request of a connection
+;;;   stubborn   ignore SIGTERM                                  chatty     first write 1 MiB to both logs
+;;;   stray      start "sleep 300.PORT" in another session and with an empty environment
+;;;   chunked    use the chunked coding                          close      announce the end of a connection at every third request,
+;;;              and log what still comes on it
+;;;   drop       end a connection after every third request without a word
+;;;   unlucky    status 500 for texts with this word, except as first request of a connection
+;;;   together   hold back the second AE01 request of a connection until 64 connections have sent theirs
+;;;   lenient    accept malformed AE01 frames                    differ     another embedding in AE01      wide       17 values
+;;;   inspect-scratch  write "<scratch-mode> <serve.sh-mode>\n" to MOCK_DIR/scratch-modes
+;;;   barrier-fail     delay the 66th POST /v1/embeddings (64th client warmup) by 250 ms and return status 500
+;;;   late-fork        detach an untagged orphan that re-tags itself as "sleep 300.PORT" after this mock exits
+(import acr_net :as net)
+(import bench_online_http_core_checks :as checks)
+(import result :as res)
+(import sh :as sh)
+(import sjson :as j)
+
+(type StrList (list str))
+
+;; Name of the server, port, directory, modes, main actor, which ends the program when it gets a message, barrier, and
+;; counter actor for POST /v1/embeddings requests.
+(struct Mock (name str) (port i64) (dir str) (modes str) (main (pid i64)) (gate (pid (pid sym))) (ctr (pid (pid i64))))
+
+;; True in a mode of this server.
+(def- mode-p ((m Mock) (mode str)) -> bool
+  (fx>= (string-find (cat " " (mock-modes m) " ") (cat " " (mock-name m) ":" mode " ") 0) 0))
+
+;; Two lowercase hexadecimal digits per byte.
+(def- hex ((s str) (i i64) (acc StrList)) -> str
+  (if (fx= i (len s))
+    (string-join (reverse acc) "")
+    (let ((b (byte s i)) (digit (lambda ((d i64)) -> str (sub "0123456789abcdef" d (fx+ d 1)))))
+      (hex s (fx+ i 1) (cons (cat (digit (fx/ b 16)) (digit (fxmod b 16))) acc)))))
+
+;; First request in the input text, after reading more of it if needed, with the input behind it. An incomplete one is "".
+(def- read-request ((fd i64) (text str)) -> (pair str str) !io
+  (let* ((end (string-find text "\r\n\r\n" 0)) (at-size (string-find text "Content-Length: " 0))
+         (size (if (or (fx< end 0) (fx< at-size 0) (fx> at-size end)) 0
+                 (int (sub text (fx+ at-size 16) (string-find text "\r" at-size)))))
+         (total (fx+ (fx+ end 4) size)))
+    (if (and (fx>= end 0) (fx>= (len text) total))
+      (cons (sub text 0 total) (sub text total (len text)))
+      (let ((data (net/acr-tcp-read-opt fd 65536 60000)))
+        (if (or (null data) (equal data "")) (cons "" "") (read-request fd (cat text data)))))))
+
+;; Response with a status, header lines, and a body.
+(def- response ((m Mock) (status str) (fields str) (body str)) -> str
+  (cat "HTTP/1.1 " status "\r\n" fields
+       (if (mode-p m "chunked") (cat "Transfer-Encoding: chunked\r\n\r\n" (checks/chunked body 7 0 nil))
+         (cat "Content-Length: " (str (len body)) "\r\n\r\n" body))))
+
+;; Answer to a text in a format: base64, float, or bin for AE01.
+(def- answer ((m Mock) (text str) (format str) (fields str) (n i64)) -> str
+  (let* ((v (checks/embedding text (if (or (equal (mock-name m) "vllm") (and (equal format "bin") (mode-p m "differ"))) 0.25 0.0)))
+         (w (if (mode-p m "wide") (vec-push v 1.0) v)))
+    (cond ((and (fx> n 1) (mode-p m "unlucky") (fx>= (string-find text "unlucky" 0) 0)) (response m "500 Internal Server Error" fields "unlucky"))
+          ((equal format "base64") (response m "200 OK" fields (checks/base64-json w)))
+          ((equal format "float") (response m "200 OK" fields (checks/floats-json w)))
+          (t (response m "200 OK" fields
+               (cat "AE01" (bytes-u32 0) (bytes-u32 1) (bytes-u32 (len w)) (checks/packed w 0 (strbuf-new 80))))))))
+
+;; File that replaces answers to a path, or "".
+(def- raw ((m Mock) (kind str)) -> str !fs-ro
+  (let ((path (cat (mock-dir m) "/raw-" (mock-name m) "-" kind))) (if (null (sys-stat path)) "" (read-file path))))
+
+;; Hold back a request until enough other ones wait.
+(def- pass-gate ((m Mock)) -> bool !actors
+  (let (((me (pid sym)) (self))) (send (mock-gate m) me) (recv-match ('go t))))
+
+;; Increment and return the count of POST /v1/embeddings requests seen so far.
+(def- next-json-seq ((m Mock)) -> i64 !actors
+  (let (((me (pid i64)) (self))) (send (mock-ctr m) me) (recv-match (k k))))
+
+;; Answer to request n of a connection, from 1. Only GET /health may come before the server is healthy.
+(def- reply ((m Mock) (request str) (fields str) (n i64) (healthy bool)) -> str (!fs-ro !actors)
+  (let* ((body (sub request (fx+ (string-find request "\r\n\r\n" 0) 4) (len request)))
+         (bin (and (string-eq-at request 0 "POST /v1/embed/bin ") (equal (mock-name m) "alien")))
+         (json (string-eq-at request 0 "POST /v1/embeddings ")))
+    (cond
+      ((string-eq-at request 0 "GET /health ") (if healthy (response m "200 OK" fields "{}") (response m "503 Loading" fields "loading")))
+      ((not (or bin json)) (response m "404 Not Found" fields "no such path"))
+      ((and bin (not (equal (raw m "bin") ""))) (raw m "bin"))
+      ((and json (not (equal (raw m "json") ""))) (raw m "json"))
+      (bin (if (and (fx= n 2) (mode-p m "together")) (pass-gate m))
+           (match (checks/ae01-texts body)
+             ((res/Ok texts) (answer m (car texts) "bin" fields n))
+             ((res/Err e) (response m (if (mode-p m "lenient") "200 OK" "400 Bad Request") fields e))))
+      (t (if (and (mode-p m "barrier-fail") (fx= (next-json-seq m) 66))
+           (progn (recv-match (_ t) ((:after 250) t)) (response m "500 Internal Server Error" fields "barrier-fail"))
+           (let ((root (cdr (j/decode body)))) (answer m (j/jget-str root "input" "") (j/jget-str root "encoding_format" "") fields n)))))))
+
+;; Serve one connection. n counts its requests. healthy tells whether the server has finished loading.
+(def- serve ((m Mock) (fd i64) (input str) (n i64) (healthy bool)) -> bool (!io !fs !actors)
+  (let* ((got (read-request fd input)) (request (car got)) (post (string-eq-at request 0 "POST ")) (third (fx= (fxmod n 3) 0)))
+    (cond
+      ((equal request "") (net/acr-tcp-close fd))
+      ((and (fx= n 2) (mode-p m "hang")) (log-request m request) (recv-match ('go t)))
+      (t (if post (log-request m request))
+         (if (or (and post (mode-p m "exit-post") (string-eq-at request 0 "POST /v1/embeddings ")) (and (fx= n 5) (mode-p m "exit-load")) (and (fx= n 40) (mode-p m "exit-last")))
+           (progn (send (mock-main m) 9) (recv-match ('go t)))
+           (progn
+             (net/acr-tcp-write-opt fd (reply m request (if (and third (mode-p m "close")) "Connection: close\r\n" "") n healthy) 30000)
+             (if (or (and third (or (mode-p m "close") (mode-p m "drop")))
+                     (and post (not (equal (raw m (if (string-eq-at request 0 "POST /v1/embeddings ") "json" "bin")) ""))))
+               (progn
+                 (if (mode-p m "close") (let ((more (car (read-request fd (cdr got))))) (if (not (equal more "")) (log-request m (cat "late " more)))))
+                 (net/acr-tcp-close fd))
+               (serve m fd (cdr got) (fx+ n 1) healthy))))))))
+
+;; Log the digest of a request.
+(def- log-request ((m Mock) (request str)) -> bool !fs
+  (progn (append-file (cat (mock-dir m) "/requests") (cat (mock-name m) " " (hex (sha256 request) 0 nil) "\n")) t))
+
+;; Accept connections until an actor asks for the end, and return its exit status. n counts the connections.
+(def- accept-all ((m Mock) (listener i64) (n i64)) -> i64 (!io !fs !actors)
+  (let ((status (recv-match (rc rc) ((:after 0) 0))))
+    (if (fx> status 0)
+      status
+      (let ((fd (net/acr-tcp-accept-opt listener 20)))
+        (if (not (null fd))
+          (let ((healthy (not (or (mode-p m "never") (and (mode-p m "loading") (fx< n 2)))))) (spawn (lambda () -> bool (serve m fd "" 1 healthy)) nil)))
+        (accept-all m listener (if (null fd) n (fx+ n 1)))))))
+
+;; Barrier: wait for 64 requests, then let them pass.
+(def- gate ((n i64) (waiting (list (pid sym)))) -> i64 !actors
+  (if (fx= n 64)
+    (progn (open-gate waiting) (gate 0 nil))
+    (let ((p (recv-match (p p)))) (gate (fx+ n 1) (cons p waiting)))))
+(def- open-gate ((waiting (list (pid sym)))) -> bool !actors
+  (or (null waiting) (progn (send (car waiting) 'go) (open-gate (cdr waiting)))))
+
+;; Monotonic counter actor for barrier-fail.
+(def- counter ((n i64)) -> i64 !actors
+  (let ((p (recv-match (p p)))) (send p n) (counter (fx+ n 1))))
+
+;; Permission bits of a path, or -1.
+(def- mode-of ((path str)) -> i64 !fs-ro
+  (let ((st (sys-lstat path))) (if (null st) -1 (fxand (nth 2 st) 4095))))
+
+;; First bench_online_http.* entry in a list of names, or "".
+(def- find-scratch ((names StrList)) -> str
+  (cond ((null names) "")
+        ((string-eq-at (car names) 0 "bench_online_http.") (car names))
+        (t (find-scratch (cdr names)))))
+
+;; Record the permission bits of the private scratch directory and serve.sh.
+(def- record-scratch-modes ((m Mock)) -> bool (!fs !exec)
+  (let* ((tmp (sh/getenv-or "TMPDIR" "/tmp"))
+         (name (find-scratch (sys-readdir tmp)))
+         (scratch (if (equal name "") "" (cat tmp "/" name)))
+         (dmode (if (equal scratch "") -1 (mode-of scratch)))
+         (smode (if (equal scratch "") -1 (mode-of (cat scratch "/serve.sh")))))
+    (write-file (cat (mock-dir m) "/scratch-modes") (cat (str dmode) " " (str smode) "\n"))
+    t))
+
+;; Spawn a double-forked untagged orphan that waits for this mock to exit, delays 50 ms past guard pass 1, writes an
+;; armed sentinel, and re-tags itself with BENCH_ONLINE_HTTP_RUN so only the guard's second teardown pass can catch it.
+(def- spawn-late-fork ((m Mock)) -> bool (!fs-ro !exec)
+  (let* ((stat (read-file "/proc/self/stat"))
+         (pid (sub stat 0 (string-find stat " " 0)))
+         (tag (cat "BENCH_ONLINE_HTTP_RUN=" (sh/getenv-or "BENCH_ONLINE_HTTP_RUN" "")))
+         (armed (cat (mock-dir m) "/late-fork-armed"))
+         (script (cat "p=$1; tag=$2; port=$3; armed=$4; "
+                      "(while kill -0 \"$p\" 2>/dev/null; do sleep 0.01; done; "
+                      "sleep 0.05; printf 'armed\\n' > \"$armed\"; "
+                      "exec env \"$tag\" sleep \"300.$port\") </dev/null >/dev/null 2>&1 &"))
+         (h (proc-spawn (list "env" "-i" "PATH=/usr/bin:/bin" "setsid" "sh" "-c" script "sh" pid tag (str (mock-port m)) armed))))
+    (proc-wait h)
+    t))
+
+;; n copies of a line.
+(def- noise ((n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out) (noise (fx- n 1) (strbuf-push-str! out "noise in a log\n"))))
+
+;; Act out the modes that concern the start, then listen.
+(def- start ((m Mock)) -> i64 (!io !fs !exec !actors)
+  (if (mode-p m "inspect-scratch") (record-scratch-modes m))
+  (if (mode-p m "exit")
+    (progn (write-stdout "loading weights\n") (print-err "CUDA out of memory") 7)
+    (progn
+      (if (mode-p m "stubborn") (net/acr-signal-arm))
+      (if (mode-p m "stray") (proc-spawn (list "env" "-i" "setsid" "sleep" (cat "300." (str (mock-port m))))))
+      (if (mode-p m "late-fork") (spawn-late-fork m))
+      (if (mode-p m "chatty") (let ((s (noise 70000 (strbuf-new 1100000)))) (write-stdout s) (print-err s)))
+      (if (mode-p m "loading") (recv-match (_ t) ((:after 300) t)))
+      (let ((listener (car (or (net/acr-tcp-listen-opt (mock-port m)) (error "cannot listen")))))
+        (write-stdout "listening\n")
+        (accept-all m listener 0)))))
+
+;; Value behind an option in arguments.
+(def- option ((args StrList) (name str)) -> str
+  (cond ((or (null args) (null (cdr args))) (error (cat "no " name))) ((equal (car args) name) (cadr args)) (t (option (cdr args) name))))
+
+;; Entry.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors)
+  (let* ((args (cdr (sys-argv))) (vllm (and (not (null args)) (equal (car args) "serve"))))
+    (if (and (not (null args)) (not vllm))
+      (let* ((a (or (net/acr-tcp-listen-opt 0) (error "cannot listen"))) (b (or (net/acr-tcp-listen-opt 0) (error "cannot listen"))))
+        (print (cat (str (cdr a)) " " (str (cdr b)))) 0)
+      (let (((me (pid i64)) (self))
+            ((g (pid (pid sym))) (spawn (lambda () -> i64 (gate 0 nil)) nil))
+            ((ctr (pid (pid i64))) (spawn (lambda () -> i64 (counter 1)) nil)))
+        (start (make-mock (if vllm "vllm" "alien") (int (if vllm (option args "--port") (sh/getenv-or "AE_PORT" "0")))
+                          (sh/getenv-or "MOCK_DIR" ".") (sh/getenv-or "MOCK" "") me g ctr))))))

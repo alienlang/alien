@@ -1,0 +1,939 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/ml/embed --lib-dir tests/ml/embed
+;;; tests/ml/embed/bench_online_http_test.aln -- Regression suite of bench/ml/embed/bench_online_http.aln:
+;;;   - the pure checks of bench_online_http_core_checks.aln, which also compile with --caps none
+;;;   - whole benchmarks with bench_online_http_mock.aln in place of both servers, as a compiled program and through
+;;;     alien-run. The servers must get exactly the expected requests, and 64 of them at the same time
+;;;   - servers that load slowly, exit, hang, ignore SIGTERM, hide a child, write much output, close connections, accept
+;;;     malformed frames or send malformed or wrong answers, and a benchmark or launcher that is killed
+;;;   - bad command lines and programs, and links and special files as input and as output
+;;;   - file size limits, failed writes, few descriptors, a temporary file that another process replaces, and full devices,
+;;;     closed pipes and limited files as standard output and standard error
+;;; After every run no process and no temporary file may be left, and every failure must leave the old results. No GPU,
+;;; vLLM or Python is needed. Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/embed --lib-dir tests/ml/embed tests/ml/embed/bench_online_http_test.aln
+(import bench_online_http_core :as core)
+(import bench_online_http_core_checks :as checks)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+(type Result (tuple i64 str str))
+(type Counts (map str i64))
+
+;; Checkout, private directory of the test, command under test, ports of the servers, and modes of the mock servers.
+(struct Ctx (repo str) (dir str) (cmd StrList) (alien-port i64) (vllm-port i64) (modes str))
+
+;; ---- Helpers ----
+
+;; Raise with a label at the first failed check.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "bench_online_http: " label))))
+
+;; Run a tool that prepares a case, and return its output. Its failure is a failure of the test.
+(def- tool! ((argv StrList)) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") ": " (at r 2)))
+    (at r 1)))
+
+;; Path below the test directory.
+(def- in-dir ((c Ctx) (rel str)) -> str
+  (cat (ctx-dir c) "/" rel))
+
+;; Same context with words in front of the command.
+(def- under ((c Ctx) (words StrList)) -> Ctx
+  (make-ctx (ctx-repo c) (ctx-dir c) (append words (ctx-cmd c)) (ctx-alien-port c) (ctx-vllm-port c) (ctx-modes c)))
+
+;; Same context with modes of the mock servers.
+(def- acting ((c Ctx) (modes str)) -> Ctx
+  (make-ctx (ctx-repo c) (ctx-dir c) (ctx-cmd c) (ctx-alien-port c) (ctx-vllm-port c) modes))
+
+;; Content of a file, or "" when it cannot be read.
+(def- read-or-empty ((path str)) -> str (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file path))) ((res/Ok s) s) ((res/Err _e) "")))
+
+;; True when a text holds a part.
+(def- holds-p ((text str) (part str)) -> bool
+  (fx>= (string-find text part 0) 0))
+
+;; Processes among the names of /proc entries that belong to the test: those with a program in its directory, and the
+;; children that mock servers hide.
+(def- ours ((c Ctx) (names StrList) (acc StrList)) -> StrList (!fs-ro !try)
+  (if (null names) acc
+    (let* ((pid (car names)) (digit (and (fx>= (byte pid 0) 48) (fx<= (byte pid 0) 57)))
+           (exe (if digit (match (rio/try-result (lambda () -> str (or (sys-readlink (cat "/proc/" pid "/exe")) ""))) ((res/Ok s) s) ((res/Err _e) "")) ""))
+           (line (if digit (read-or-empty (cat "/proc/" pid "/cmdline")) ""))
+           (hidden (lambda ((port i64)) -> bool (equal line (cat "sleep" (bytes-byte 0) "300." (str port) (bytes-byte 0))))))
+      (ours c (cdr names) (if (or (hidden (ctx-alien-port c)) (hidden (ctx-vllm-port c)) (holds-p exe (ctx-dir c))) (cons (cat pid " " exe) acc) acc)))))
+
+;; Nothing of a run may be left: no process and no temporary directory. Wait up to ms milliseconds for that.
+(def- clean ((c Ctx) (ms i64) (label str)) -> bool (!fs-ro !exec !try)
+  (let ((left (append (ours c (sys-readdir "/proc") nil) (sys-readdir (in-dir c "tmp")))))
+    (cond ((null left) t)
+          ((fx<= ms 0) (require nil (cat label ": left behind: " (string-join left ", "))))
+          (t (tool! (list "sleep" "0.05")) (clean c (fx- ms 50) label)))))
+
+;; Words that start the command: the stand-in for nvidia-smi in PATH, and the modes of the servers. env would take a path
+;; with "=" for a variable, so nice(1), which changes nothing here, stands before it.
+(def- start-words ((c Ctx)) -> StrList
+  (append (list "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C.UTF-8" (cat "TMPDIR=" (in-dir c "tmp")) (cat "PATH=" (in-dir c "bin") ":/usr/bin:/bin")
+                (cat "MOCK_DIR=" (ctx-dir c)) (cat "MOCK=" (ctx-modes c)) "nice" "-n" "0")
+          (ctx-cmd c)))
+
+;; Run the command in a directory, after which nothing may be left. The time limit ends a program that hangs.
+(def- invoke ((c Ctx) (cwd str) (args StrList)) -> Result (!fs-ro !exec !try)
+  (let ((r (sh/exec-in-dir cwd nil (append (list "timeout" "-k" "2" "120") (append (start-words c) args)) "")))
+    (clean c 0 (cat (ctx-modes c) " " (string-join args " ")))
+    r))
+
+;; Require an exit status and both outputs.
+(def- same ((label str) (r Result) (rc i64) (out str) (err str)) -> bool
+  (require (and (fx= (at r 0) rc) (equal (at r 1) out) (equal (at r 2) err))
+           (cat label ": status " (str (at r 0)) " instead of " (str rc) "\nstdout:\n" (at r 1) "\ninstead of:\n" out
+                "\nstderr:\n" (at r 2) "\ninstead of:\n" err)))
+
+;; Message of the benchmark.
+(def- msg ((text str)) -> str
+  (cat "bench_online_http.aln: " text "\n"))
+
+;; Command line of a run with the mock servers.
+(def- bench-args ((c Ctx) (out str) (more StrList)) -> StrList
+  (append (list "--alien-server" (in-dir c "bin/server") "--vllm" "server" "--model-dir" "m" "--text-200" (in-dir c "t200.txt") "--text-mixed"
+                (in-dir c "mixed.txt") "--alien-port" (str (ctx-alien-port c)) "--vllm-port" (str (ctx-vllm-port c)) "--out" out)
+          more))
+
+;; Run the command in the test directory, where it must fail with an error before it prints anything.
+(def- fails ((c Ctx) (args StrList) (err str)) -> bool (!fs-ro !exec !try)
+  (same (cat (ctx-modes c) " " (string-join args " ")) (invoke c (ctx-dir c) args) 1 "" (msg err)))
+
+;; ---- Whole benchmarks ----
+
+;; Lowercase hexadecimal digits of the SHA-256 digest of a request, as in the log of the mock servers.
+(def- digest ((s str)) -> str
+  (hex (sha256 s) 0 nil))
+(def- hex ((s str) (i i64) (acc StrList)) -> str
+  (if (fx= i (len s))
+    (string-join (reverse acc) "")
+    (let ((b (byte s i)) (digit (lambda ((d i64)) -> str (sub "0123456789abcdef" d (fx+ d 1)))))
+      (hex s (fx+ i 1) (cons (cat (digit (fx/ b 16)) (digit (fxmod b 16))) acc)))))
+
+;; Count one more line.
+(def- count-line ((counts Counts) (line str)) -> Counts
+  (put counts line (fx+ 1 (get-or counts line 0))))
+
+;; Count the lines of a text.
+(def- count-lines ((text str) (i i64) (counts Counts)) -> Counts
+  (let ((end (string-find text "\n" i)))
+    (if (fx< end 0) counts (count-lines text (fx+ end 1) (count-line counts (sub text i end))))))
+
+;; Count the log lines of requests to a server.
+(def- count-wires ((server str) (wires StrList) (counts Counts)) -> Counts
+  (if (null wires) counts (count-wires server (cdr wires) (count-line counts (cat server " " (digest (car wires)))))))
+
+;; Count those of all clients of all loads.
+(def- count-loads ((server str) (port i64) (loads (list core/Load)) (w i64) (counts Counts)) -> Counts
+  (cond ((null loads) counts)
+        ((fx= w (core/load-clients (car loads))) (count-loads server port (cdr loads) 0 counts))
+        (t (count-loads server port loads (fx+ w 1) (count-wires server (core/worker-wires (car loads) port w) counts)))))
+
+;; Requests for malformed frames.
+(def- malformed-wires ((port i64) (frames (list (pair str str))) (acc StrList)) -> StrList
+  (if (null frames) acc
+    (malformed-wires port (cdr frames) (cons (core/post-request port "/v1/embed/bin" "application/x-alien-embed" (cdr (car frames))) acc))))
+
+;; All requests of a whole benchmark.
+(def- expected-requests ((c Ctx) (t200 StrList) (mixed StrList)) -> Counts
+  (let* ((a (ctx-alien-port c)) (v (ctx-vllm-port c))
+         (json (lambda ((port i64) (format str)) -> str (core/post-request port "/v1/embeddings" "application/json" (core/json-body "m" format (car t200)))))
+         (alien (count-wires "alien"
+                  (append (list (json a "base64") (json a "float") (core/post-request a "/v1/embed/bin" "application/x-alien-embed" (core/ae01-request (car t200))))
+                          (malformed-wires a (core/malformed-frames) nil))
+                  (map))))
+    (count-loads "vllm" v (core/vllm-loads "m" t200 mixed) 0
+      (count-wires "vllm" (list (json v "base64")) (count-loads "alien" a (core/alien-loads "m" t200 mixed) 0 alien)))))
+
+;; Require equal counts.
+(def- same-counts ((got Counts) (want Counts)) -> bool
+  (and (require (fx= (map-len got) (map-len want)) (cat "different requests: " (str (map-len got)) " instead of " (str (map-len want))))
+       (map-fold (lambda ((ok bool) (line str) (n i64)) -> bool
+                   (and ok (require (fx= (get-or got line 0) n) (cat line ": " (str (get-or got line 0)) " times instead of " (str n)))))
+                 t want)))
+
+;; Measured requests of a load that an unlucky server fails.
+(def- unlucky-count ((l core/Load) (w i64) (n i64)) -> i64
+  (if (fx= w (core/load-clients l)) n (unlucky-count l (fx+ w 1) (fx+ n (unlucky-in (cdr (core/worker-wires l 1 w)) 0)))))
+(def- unlucky-in ((wires StrList) (n i64)) -> i64
+  (if (null wires) n (unlucky-in (cdr wires) (if (holds-p (car wires) "unlucky") (fx+ n 1) n))))
+
+;; Number in a JSON line behind a key.
+(def- number-of ((line str) (key str)) -> f64
+  (let* ((at-key (string-find line (cat "\"" key "\": ") 0)) (start (fx+ at-key (fx+ (len key) 4))) (comma (string-find line "," start)))
+    (require (fx>= at-key 0) (cat "no " key " in " line))
+    (f64 (sub line start (if (fx< comma 0) (string-find line "}" start) comma)))))
+
+;; Text without the blanks behind ":" and ",".
+(def- compact ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (compact s (fx+ i (if (and (or (string-eq-at s i ": ") (string-eq-at s i ", "))) 2 1)) (strbuf-push-byte! out (byte s i)))))
+
+;; Check the output lines of all loads from line start i on, and add them to the lines of the results file.
+(def- load-lines ((out str) (i i64) (loads (list core/Load)) (unlucky bool) (acc StrList)) -> (pair i64 StrList)
+  (if (null loads)
+    (cons i acc)
+    (let* ((l (car loads)) (head (cat "   " (core/load-key l) " ")) (end (string-find out "\n" i))
+           (line (sub out i (if (fx< end 0) (len out) end))) (errors (if unlucky (unlucky-count l 0 0) 0)) (ok (fx- (core/load-requests l) errors)))
+      (require (and (string-eq-at line 0 head) (string-eq-at line (len head) (cat "{\"n_ok\": " (str ok) ", \"errors\": " (str errors) ", \"wall_s\": ")))
+               (cat "line of " (core/load-key l) ": " line))
+      (require (and (f64> (number-of line "wall_s") 0.0) (f64> (number-of line "p50_ms") 0.0)
+                    (not (f64> (number-of line "p50_ms") (number-of line "p95_ms"))) (not (f64> (number-of line "p95_ms") (number-of line "p99_ms")))
+                    (not (f64> (number-of line "p99_ms") (f64* 1000.0 (number-of line "wall_s")))) (f64= (number-of line "hbm_mb") 2481.0)
+                    (f64= (number-of line "qps") (f64/ (f64 ok) (number-of line "wall_s"))))
+               (cat "numbers of " line))
+      (load-lines out (fx+ end 1) (cdr loads) unlucky
+        (cons (cat "  \"" (core/load-key l) "\": " (compact (sub line (len head) (len line)) 0 (strbuf-new 256))) acc)))))
+
+;; Permission bits of a file.
+(def- mode-of ((path str)) -> i64 !fs-ro
+  (let ((st (sys-lstat path))) (if (null st) -1 (fxand (nth 2 st) 4095))))
+
+;; Texts of a corpus file of the test.
+(def- texts-of ((c Ctx) (name str)) -> StrList !fs-ro
+  (match (core/corpus (read-file (in-dir c name))) ((res/Ok texts) texts) ((res/Err e) (error e))))
+
+;; Run a whole benchmark from a directory. Both outputs, the results file, its mode and all requests must be exact, up to
+;; the times.
+(def- complete ((c Ctx) (cwd str) (out str)) -> bool (!fs !exec !try)
+  (let* ((t200 (texts-of c "t200.txt")) (mixed (texts-of c "mixed.txt")) (path (if (string-eq-at out 0 "/") out (cat cwd "/" out)))
+         (_log (write-file (in-dir c "requests") "")) (r (invoke c cwd (bench-args c out nil)))
+         (text (at r 1)) (a (checks/embedding (car t200) 0.0)) (v (checks/embedding (car t200) 0.25))
+         (cos (match (core/cosine a v) ((res/Ok x) x) ((res/Err e) (error e))))
+         (head (cat "[AlienEmbed HTTP] READY! NVML HBM=2481 MB, dim=16, norm=" (core/fixed (core/norm a) 6) ", AE01-400-guard=OK\n"))
+         (middle (cat "[vLLM 0.35 HTTP] READY! NVML HBM=2481 MB, Live HTTP cosine(AlienEmbed, vLLM)=" (core/fixed cos 6) "\n")))
+    (require (and (fx= (at r 0) 0) (equal (at r 2) "") (string-eq-at text 0 head)) (cat (ctx-modes c) ": status " (str (at r 0)) "\n" text (at r 2)))
+    (let* ((alien (load-lines text (len head) (core/alien-loads "m" t200 mixed) (holds-p (ctx-modes c) "alien:unlucky") nil))
+           (_middle (require (string-eq-at text (car alien) middle) (cat "line about vLLM: " text)))
+           (vllm (load-lines text (fx+ (car alien) (len middle)) (core/vllm-loads "m" t200 mixed) (holds-p (ctx-modes c) "vllm:unlucky")
+                   (cons (cat "  \"live_http_cosine_alien_vs_vllm\": " (str cos)) (cdr alien)))))
+      (require (equal (sub text (car vllm) (len text)) (cat "SAVED " out "\n")) (cat "end of the output: " text))
+      (let ((want (cat "{\n" (string-join (reverse (cdr vllm)) ",\n") "\n}\n"))) (require (equal (read-file path) want) (cat "results:\n" (read-file path) "\ninstead of:\n" want))))
+    (same-counts (count-lines (read-file (in-dir c "requests")) 0 (map)) (expected-requests c t200 mixed))))
+
+;; Whole benchmarks from several directories and with many kinds of servers.
+(def- check-runs ((c Ctx) (runner Ctx)) -> bool (!fs !exec !try)
+  (let ((dir (ctx-dir c)) (out (in-dir c "out.json")))
+    (complete (acting c "alien:together vllm:unlucky") dir "out.json")
+    (complete (acting c "alien:unlucky alien:chunked alien:chatty alien:stray vllm:loading vllm:drop vllm:stray") "/" out)
+    (complete (acting c "alien:loading alien:close vllm:chatty vllm:close vllm:chunked") dir "./out.json")
+    (complete (acting c "alien:drop vllm:stubborn vllm:stray") dir "out.json")
+    (complete (acting runner "alien:together") (ctx-repo c) out)
+    (tool! (list "rm" "--" out))
+    t))
+
+;; ---- Failures ----
+
+;; Run the command, which must fail behind some output with a message that starts and ends as given.
+(def- breaks ((c Ctx) (more StrList) (out str) (err str) (tail str)) -> bool (!fs-ro !exec !try)
+  (let* ((r (invoke c (ctx-dir c) (bench-args c "no.json" more))) (want (cat "bench_online_http.aln: " err)))
+    (require (and (fx= (at r 0) 1) (string-eq-at (at r 2) 0 want) (fx>= (len (at r 2)) (len tail))
+                  (string-eq-at (at r 2) (fx- (len (at r 2)) (len tail)) tail) (if (equal out "") (equal (at r 1) "") (holds-p (at r 1) out)))
+             (cat (ctx-modes c) ": status " (str (at r 0)) "\n" (at r 1) (at r 2) "\ninstead of " err " ... " tail))))
+
+;; Servers that end early, never become ready or give wrong answers. The message holds the end of their logs.
+(def- check-servers ((c Ctx) (runner Ctx)) -> bool (!fs !exec !try)
+  (let ((logs "\n  stdout: listening\n"))
+    (breaks (acting c "alien:exit") nil "" "AlienEmbed: exited early with status 7\n" "\n  stderr: CUDA out of memory\n  stdout: loading weights\n")
+    (breaks (acting c "vllm:exit") nil "alien_json_b64_200_c1" "vLLM: exited early with status 7\n" "\n  stderr: CUDA out of memory\n  stdout: loading weights\n")
+    (breaks (acting c "alien:exit-post alien:stray") nil "" "AlienEmbed: exited early with status 9\n" logs)
+    (breaks (acting c "alien:exit-load") nil "[AlienEmbed HTTP] READY!" "AlienEmbed: exited early with status 9\n" logs)
+    (breaks (acting c "vllm:exit-load vllm:stray") nil "[vLLM 0.35 HTTP] READY!" "vLLM: exited early with status 9\n" logs)
+    (breaks (acting c "alien:never alien:stray") (list "--ready-timeout" "1") "" "AlienEmbed: did not become ready within 1 s: status 503\n" logs)
+    (breaks (acting c "alien:lenient") nil "" "AlienEmbed: malformed AE01 frame (unknown magic): status 200 instead of 400: invalid magic\n" logs)
+    (breaks (acting c "alien:differ") nil "" "AlienEmbed: JSON base64 and AE01 binary vectors differ\n" logs)
+    (breaks (acting c "vllm:exit-last") nil "\n   vllm_json_b64_200_c1 {\"n_ok\": 38, \"errors\": 26, " "vLLM: exited early with status 9\n" logs)
+    (breaks (acting c "vllm:wide") nil "alien_json_b64_200_c1" "vLLM: embeddings have 16 and 17 dimensions\n" logs)
+    (same "server that ends below alien-run" (invoke (acting runner "alien:exit") (ctx-repo c) (bench-args c (in-dir c "no.json") nil)) 1 ""
+      (msg "AlienEmbed: exited early with status 7\n  stderr: CUDA out of memory\n  stdout: loading weights"))
+    (check-busy-port c)))
+
+;; Pid of the only child of this process among the names of /proc entries.
+(def- child-pid ((names StrList) (me str)) -> str (!fs-ro !try)
+  (if (null names) (error "bench_online_http: no child process")
+    (match (core/parse-proc (read-or-empty (cat "/proc/" (car names) "/stat")))
+      (nil (child-pid (cdr names) me))
+      (p (if (equal (core/proc-parent p) me) (core/proc-pid p) (child-pid (cdr names) me))))))
+
+;; Send a signal to the only child of this process.
+(def- signal-child! ((sig str)) -> bool (!fs-ro !exec !try)
+  (let ((row (read-or-empty "/proc/self/stat")))
+    (tool! (list "kill" "-s" sig (child-pid (sys-readdir "/proc") (sub row 0 (string-find row " " 0)))))
+    t))
+
+;; A server that already listens on a port must not be measured, and must not be stopped.
+(def- check-busy-port ((c Ctx)) -> bool (!fs-ro !exec !try)
+  (let* ((h (proc-spawn (list (in-dir c "mock") "serve" "--port" (str (ctx-vllm-port c))))) (line (proc-read-line h))
+         (r (sh/exec-in-dir (ctx-dir c) nil (append (start-words c) (bench-args c "no.json" nil)) "")))
+    (require (equal line "listening") "mock server")
+    (signal-child! "TERM")
+    (require (fx= (proc-wait h) 143) "the other server was stopped")
+    (same "busy port" r 1 "" (msg (cat "port " (str (ctx-vllm-port c)) " is already in use")))
+    (clean c 0 "busy port")))
+
+;; Send a file as answer of a mock server, and expect an error.
+(def- malformed ((c Ctx) (file str) (response str) (err str)) -> bool (!fs !exec !try)
+  (progn
+    (write-file (in-dir c file) response)
+    (breaks c nil "" (cat "AlienEmbed: " err "\n") "\n  stdout: listening\n")
+    (tool! (list "rm" "--" (in-dir c file)))
+    t))
+
+;; Answers that are no HTTP, no JSON, no embedding or no AE01. The pure checks cover more.
+(def- check-responses ((c Ctx)) -> bool (!fs !exec !try)
+  (let* ((ok (lambda ((body str)) -> str (cat "HTTP/1.1 200 OK\r\nContent-Length: " (str (len body)) "\r\n\r\n" body)))
+         (json (lambda ((response str) (err str)) -> bool (malformed c "raw-alien-json" response err)))
+         (data (lambda ((value str)) -> str (ok (cat "{\"data\":[{\"embedding\":" value "}]}")))))
+    (json "HTTP/1.1 500 Oops\r\n\r\nout\nof memory" "base64 request: status 500 instead of 200: out of memory")
+    (json (ok "") "base64 response: not valid JSON: sjson: empty input")
+    (json (ok "{\"data\":[],\"data\":[]}") "base64 response: not valid JSON: sjson: duplicate object key at offset 11")
+    (json (data "18446744073709551616") "base64 response: JSON has an integer beyond 64 bits")
+    (json (data "\"AAAA\"") "base64 response: embedding is not a whole number of binary32 values")
+    (json (data "\"AACAPwAAwH8=\"") "base64 response: embedding is not finite")
+    (json "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}" "base64 request: malformed response: connection closed inside a response")
+    (json (cat (ok "{}") "x") "base64 request: malformed response: bytes behind the response")
+    (json "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nx\r\n" "base64 request: malformed response: malformed chunk size")
+    (malformed c "raw-alien-bin" (cat "HTTP/1.1 400 Bad\r\nX:" (blanks 65536 "") "\r\n\r\n")
+      "malformed AE01 frame (unknown magic): malformed response: header section is larger than 64 KiB")))
+
+;; At least n blanks.
+(def- blanks ((n i64) (acc str)) -> str
+  (if (fx>= (len acc) n) acc (blanks n (if (equal acc "") " " (cat acc acc)))))
+
+;; Wait until the log of the mock servers has a number of lines.
+(def- await-requests ((c Ctx) (n i64) (tries i64)) -> bool (!fs-ro !exec !try)
+  (cond ((fx>= (len (read-or-empty (in-dir c "requests"))) (fx* n 71)) t)
+        ((fx<= tries 0) (require nil "no requests to the mock server"))
+        (t (tool! (list "sleep" "0.05")) (await-requests c n (fx- tries 1)))))
+
+;; Kill the command from a directory while its clients wait for answers. The guard must stop the server and its hidden child,
+;; and remove the private directory.
+(def- killed ((c Ctx) (cwd str) (sig str) (rc i64)) -> bool (!fs !exec !try)
+  (let ((_log (write-file (in-dir c "requests") ""))
+        (h (proc-spawn (append (list "env" "-C" cwd) (append (start-words (acting c "alien:stray alien:hang")) (bench-args c (in-dir c "no.json") nil))))))
+    (await-requests c 100 1200)
+    (signal-child! sig)
+    (let ((got (proc-wait h))) (require (fx= got rc) (cat "status after " sig ": " (str got))))
+    (clean c 5000 (cat "after " sig))))
+
+;; Signals to the compiled program and to alien-run.
+(def- check-signals ((c Ctx) (runner Ctx)) -> bool (!fs !exec !try)
+  (progn (killed c "/" "TERM" 143) (killed c "/" "INT" 130) (killed c "/" "HUP" 129) (killed c "/" "KILL" 137)
+         (killed runner (ctx-repo c) "TERM" 143) (killed runner (ctx-repo c) "KILL" 137)))
+
+;; ---- Command line, programs and input ----
+
+;; Bad command lines end with status 2 before anything runs, and help needs no other option (but never masks bad options).
+(def- check-usage ((c Ctx) (cwd str)) -> bool (!fs-ro !exec !try)
+  (let ((bad (lambda ((args StrList) (err str)) -> bool (same (string-join args " ") (invoke c cwd args) 2 "" (msg (cat err "; see --help"))))))
+    (bad (list "--bogus") "unknown argument \"--bogus\"")
+    (bad (list "--help" "extra") "unknown argument \"extra\"")
+    (bad (list "--help" "--alien-port=99999") "--alien-port must be an integer from 1 to 65535")
+    (bad (list "--alien-port" "abc" "--help") "--alien-port must be an integer from 1 to 65535")
+    (bad (list "--help" "--ready-timeout=0") "--ready-timeout must be an integer from 1 to 86400")
+    (bad (list "--help" "--model-dir" (bytes-byte 255)) "--model-dir is not valid UTF-8")
+    (bad (list "--help" "--out" "a\nb") "--out must not contain control characters")
+    (bad (list "--out" "a\nb") "--out must not contain control characters")
+    (bad (list "--out" "a\rb") "--out must not contain control characters")
+    (bad (list "--out" (bytes-byte 255)) "--out is not valid UTF-8")
+    (bad (list "--out" "absent/") "--out must name a file, not a directory")
+    (bad (list "--out" "real/") "--out must name a file, not a directory")
+    (bad (list "--out" "real/.") "--out must name a file, not . or ..")
+    (bad (list "--out" "real/..") "--out must name a file, not . or ..")
+    (bad (list "--out" ".") "--out must name a file, not . or ..")
+    (bad (list "--out" "..") "--out must name a file, not . or ..")
+    (bad (list "--out" "a" "--out" "b") "repeated option --out")
+    (bad (list "--out" "-x") "missing value of --out")
+    (bad (list "--alien-port") "missing value of --alien-port")
+    (bad (list "--alien-port=65536") "--alien-port must be an integer from 1 to 65535")
+    (bad (list "--vllm-port" "18446744073709551617") "--vllm-port must be an integer from 1 to 65535")
+    (bad (list "--internal-guard" "x" "y" "1" "1") "unknown argument \"--internal-guard\"")
+    (same "help" (invoke c cwd (list "--help")) 0 (core/help-text) "")))
+
+;; Prefix that strips CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH when running as uid 0 (e.g. inside unshare -r), or an error
+;; when root lacks setpriv so callers emit an explicit [SKIP] instead of silently omitting permission assertions.
+(def- dac-drop-prefix ((root-user bool)) -> (res/Result StrList str) !exec
+  (if (not root-user)
+    (res/Ok nil)
+    (let ((pfx (list "setpriv" "--bounding-set=-dac_override,-dac_read_search")))
+      (if (fx= (at (sh/exec-cmd (append pfx (list "true")) "") 0) 0)
+        (res/Ok pfx)
+        (res/Err "root without setpriv")))))
+
+;; Programs that are missing or cannot run, a search in PATH that passes over them, and nvidia-smi without an answer.
+;; Returns the number of skipped checks.
+(def- check-programs ((c Ctx) (root-user bool)) -> i64 (!io !fs !exec !try)
+  (let* ((path (in-dir c "bin/other"))
+         (with (lambda ((k Ctx) (option str) (name str)) -> bool
+                 (same (cat option " " name) (invoke k (ctx-dir c) (replaced (bench-args c "no.json" nil) option name)) 1 "" (msg (cat option " is no executable file: " name))))))
+    (with c "--alien-server" "bin/none") (with c "--alien-server" "./bin") (with c "--vllm" "no-such-program") (with c "--vllm" "./t200.txt")
+    (tool! (list "cp" "--" (in-dir c "bin/server") path))
+    ;; Unconditional chmod 600 (zero execute bits): even root cannot execute a file with no execute bits.
+    (tool! (list "chmod" "600" "--" path))
+    (with c "--alien-server" path)
+    (with c "--vllm" "other")
+    ;; Mode 601: owner lacks execute bit while others have it. Drop DAC caps when root (e.g. unshare -r) so this always runs.
+    (tool! (list "chmod" "601" "--" path))
+    (let ((skips (match (dac-drop-prefix root-user)
+                   ((res/Ok pfx) (progn (with (under c pfx) "--alien-server" path) (with (under c pfx) "--vllm" "other") 0))
+                   ((res/Err why) (progn (print (cat "[SKIP] " why ": chmod 601 effective X_OK")) 1)))))
+      (tool! (list "chmod" "755" "--" path))
+      (tool! (list "ln" "-s" "--" "bin/other" (in-dir c "-s")))
+      (same "server that starts with a dash" (invoke (acting c "alien:exit") (ctx-dir c) (replaced (bench-args c "no.json" nil) "--alien-server" "-s")) 1 ""
+        (msg "AlienEmbed: exited early with status 7\n  stderr: CUDA out of memory\n  stdout: loading weights"))
+      (tool! (list "rm" "--" path (in-dir c "-s")))
+      (tool! (list "mv" "--" (in-dir c "bin/nvidia-smi") path))
+      (fails c (bench-args c "no.json" nil) "nvidia-smi is no executable file: nvidia-smi")
+      (write-file (in-dir c "bin/nvidia-smi") "#!/bin/sh\necho '[N/A]'\necho 'no GPU' >&2\nexit 9\n")
+      (tool! (list "chmod" "755" "--" (in-dir c "bin/nvidia-smi")))
+      (breaks c nil "" "AlienEmbed: nvidia-smi gave no memory use (status 9): [N/A] no GPU\n" "\n  stdout: listening\n")
+      (tool! (list "mv" "--" path (in-dir c "bin/nvidia-smi")))
+      skips)))
+
+;; Arguments with another value of an option, in the form that accepts a leading dash.
+(def- replaced ((args StrList) (option str) (value str)) -> StrList
+  (cond ((null args) nil)
+        ((equal (car args) option) (cons (cat option "=" value) (cddr args)))
+        (t (cons (car args) (replaced (cdr args) option value)))))
+
+;; Corpora that are links, special files, missing, empty, too large or no text. No server is started.
+(def- check-input ((c Ctx)) -> bool (!fs !exec !try)
+  (let* ((path (in-dir c "special"))
+         (check (lambda ((argv StrList) (err str)) -> bool
+                  (progn (tool! (append argv (list path)))
+                         (fails c (replaced (bench-args c "no.json" nil) "--text-mixed" "special") (cat "--text-mixed " err ": special"))
+                         (tool! (list "rm" "-rf" "--" path))
+                         t)))
+         (unread "is no readable regular file"))
+    (check (list "ln" "-s" "t200.txt") unread) (check (list "ln" "-s" "nowhere") unread) (check (list "mkfifo") unread) (check (list "mkdir") unread)
+    (check (list "truncate" "-s" "67108865") "is larger than 64 MiB")
+    (check (list "touch") "holds no text")
+    (check (list "cp" "--" (in-dir c "mock")) "is not valid UTF-8")
+    (fails c (replaced (bench-args c "no.json" nil) "--text-200" "absent") "--text-200 is no readable regular file: absent")))
+
+;; ---- Results file ----
+
+;; Error for an output path with its cause.
+(def- write-error ((path str) (cause str)) -> str
+  (cat "cannot write " path " (" cause "): it must be a new or regular file, and its directories must be readable and not links"))
+
+;; Expect an error for an output path before any server is started.
+(def- refused ((c Ctx) (out str) (cause str)) -> bool (!fs-ro !exec !try)
+  (fails c (bench-args c out nil) (write-error out cause)))
+
+;; Links and special files are refused as output and stay as they are, and so do paths through links, files or directories
+;; that cannot be read or written. No server is started. Returns the number of skipped checks.
+(def- check-output-paths ((c Ctx) (root-user bool)) -> i64 (!io !fs !exec !try)
+  (let* ((unopened (lambda ((k Ctx) (out str) (errno str)) -> bool (refused k out (cat "cannot open its directory, errno " errno))))
+         (check (lambda ((argv StrList)) -> bool
+                  (let ((path (in-dir c "special")))
+                    (tool! (append argv (list path)))
+                    (let ((before (sys-lstat path)))
+                      (refused c "special" "not a regular file")
+                      (require (equal (sys-lstat path) before) (cat "changed output " (string-join argv " "))))
+                    (tool! (list "rm" "-rf" "--" path))
+                    t))))
+    (check (list "ln" "-s" "t200.txt")) (check (list "ln" "-s" "nowhere")) (check (list "ln" "-s" "special")) (check (list "mkfifo")) (check (list "mkdir"))
+    (require (null (sys-lstat (in-dir c "nowhere"))) "link target created")
+    (tool! (list "mkdir" "-p" (in-dir c "real/sub")))
+    (tool! (list "ln" "-s" "real" (in-dir c "link")))
+    (unopened c "link/no.json" "20")
+    (unopened c (in-dir c "link/no.json") "20")
+    (unopened c "link/sub/../no.json" "20")
+    (unopened c "absent/no.json" "2")
+    (unopened c "t200.txt/no.json" "20")
+    ;; Pre-walk syntactic check rejects trailing "/" before opening any directory (even absent ones).
+    (same "pre-walk trailing slash" (invoke c (ctx-dir c) (bench-args c "absent/" nil)) 2 "" (msg "--out must name a file, not a directory; see --help"))
+    (tool! (list "chmod" "0311" (in-dir c "real")))
+    (let ((s1 (match (dac-drop-prefix root-user)
+                ((res/Ok pfx) (progn (unopened (under c pfx) "real/no.json" "13") (unopened (under c pfx) "real/sub/no.json" "13") 0))
+                ((res/Err why) (progn (print (cat "[SKIP] " why ": chmod 0311 unreadable output dir")) 1)))))
+      (tool! (list "chmod" "0700" (in-dir c "real")))
+      (require (equal (sys-readdir (in-dir c "real")) (list "sub")) "file behind a refused path")
+      ;; Unwritable 0555 output directory must fail fast during preflight BEFORE starting either server.
+      (tool! (list "mkdir" "--" (in-dir c "ro")))
+      (tool! (list "chmod" "0555" "--" (in-dir c "ro")))
+      (write-file (in-dir c "requests") "")
+      (let ((s2 (match (dac-drop-prefix root-user)
+                  ((res/Ok pfx)
+                   (progn (refused (under c pfx) "ro/no.json" "errno 13")
+                          (require (equal (read-file (in-dir c "requests")) "") "0555 output dir started a server")
+                          0))
+                  ((res/Err why) (progn (print (cat "[SKIP] " why ": chmod 0555 unwritable output dir preflight")) 1)))))
+        (tool! (list "chmod" "0700" "--" (in-dir c "ro")))
+        (require (null (sys-readdir (in-dir c "ro"))) "files left in 0555 dir")
+        (tool! (list "rm" "-r" "--" (in-dir c "link") (in-dir c "real") (in-dir c "ro")))
+        (fx+ s1 s2)))))
+
+;; Prefix that limits the soft size of files that a command can write.
+(def- limited ((size str)) -> StrList
+  (list "env" "--default-signal=XFSZ" "prlimit" (cat "--fsize=" size ":") "--"))
+
+;; Prefix that sets explicit soft:hard RLIMIT_FSIZE bounds on a command.
+(def- limited-pair ((spec str)) -> StrList
+  (list "env" "--default-signal=XFSZ" "prlimit" (cat "--fsize=" spec) "--"))
+
+;; Prefix that sets the umask of a command.
+(def- masked ((mask str)) -> StrList
+  (list "sh" "-c" "umask \"$1\"; shift; exec \"$@\"" "sh" mask))
+
+;; Same context, where strace changes the results of system calls of the main thread, which writes the results.
+(def- traced ((c Ctx) (words StrList)) -> Ctx
+  (under c (append (list "strace" "--quiet=all" "-o" "/dev/null") words)))
+
+;; Run a failing command that must leave the old results, the only file in the directory out, unchanged. ran tells whether
+;; both servers were measured before.
+(def- keeps-old ((c Ctx) (err str) (ran bool)) -> bool (!fs-ro !exec !try)
+  (let ((r (invoke c (ctx-dir c) (bench-args c "out/old.json" nil))))
+    (require (and (fx= (at r 0) 1) (equal (at r 2) (msg err)) (if ran (holds-p (at r 1) "\n   vllm_json_b64_200_c1 {") (equal (at r 1) "")) (not (holds-p (at r 1) "SAVED")))
+             (cat (string-join (ctx-cmd c) " ") ": expected " err ": status " (str (at r 0)) "\n" (at r 1) (at r 2)))
+    (require (and (equal (read-file (in-dir c "out/old.json")) "old") (equal (sys-readdir (in-dir c "out")) (list "old.json"))) (cat "output changed by: " err))))
+
+;; File size limits, unreadable limits, umasks and few descriptors. New and replaced files get mode 0644 less the umask,
+;; and another name of the old file keeps the old content.
+(def- check-output ((c Ctx)) -> bool (!fs !exec !try)
+  (let* ((dir (ctx-dir c)) (old (in-dir c "out/old.json")) (alias (in-dir c "alias")) (k (acting c ""))
+         (no-room "file size limit is unknown or below 4096 bytes, which out/old.json may need")
+         (too-small (lambda ((size str)) -> bool (keeps-old (under k (limited size)) no-room nil)))
+         (hidden (lambda ((what str)) -> bool (keeps-old (traced k (list "-f" "-P" "/proc/self/limits" "-e" (cat "inject=%file:error=" what))) no-room nil))))
+    (tool! (list "mkdir" "--" (in-dir c "out")))
+    (write-file old "old")
+    (too-small "0") (too-small "16") (too-small "4095") (too-small "9223372036854775808") (too-small "18446744073709551614")
+    (hidden "ENOENT") (hidden "EACCES")
+    (keeps-old (under k (list "prlimit" "--nofile=127:" "--")) "the limit of open files must be at least 128" nil)
+    (tool! (list "chmod" "400" "--" old))
+    (tool! (list "ln" "--" old alias))
+    (complete (under (under k (limited "4096")) (masked "0")) dir "out/old.json")
+    (require (and (fx= (mode-of old) 420) (equal (read-file alias) "old")) "replaced output")
+    (complete (under (under k (list "prlimit" "--nofile=128:" "--")) (masked "0")) "/" (cat dir "/out//../out/few.json"))
+    (complete (under (under k (limited "9223372036854775807")) (masked "077")) dir "out/mask.json")
+    ;; Live unsigned 64-bit Linux rlim_t hard limits above INT64_MAX must succeed when soft admits the output, and fail
+    ;; cleanly with 0 stdout bytes when soft is below it.
+    (complete (under k (limited-pair "1048576:9223372036854775808")) dir "out/u64-a.json")
+    (complete (under k (limited-pair "4096:18446744073709551614")) dir "out/u64-b.json")
+    (write-file old "old")
+    (let ((log (in-dir c "u64-log")))
+      (write-file log "")
+      (redirected (under c (limited-pair "10:9223372036854775808")) dir "exec > u64-log" (list "--help") 1 (msg "cannot write to standard output"))
+      (require (equal (read-file log) "") "prlimit 10:2^63 wrote stdout bytes")
+      (tool! (list "rm" "--" log)))
+    (let ((r (invoke (under k (limited-pair "10:9223372036854775808")) dir (bench-args c "out/old.json" nil))))
+      (same "prlimit 10:2^63 benchmark" r 1 "" (msg no-room))
+      (require (equal (read-file old) "old") "prlimit 10:2^63 changed old.json"))
+    (require (and (fx= (mode-of (in-dir c "out/few.json")) 420) (fx= (mode-of (in-dir c "out/mask.json")) 384)) "modes")
+    (require (fx= (len (sys-readdir (in-dir c "out"))) 5) "files left behind")
+    (tool! (list "rm" "-rf" "--" (in-dir c "out") alias))
+    t))
+
+;; Command words that replace the temporary file in a directory once by a file or by another name of it, while the command
+;; behind them runs.
+(def- replacing ((dir str) (how str)) -> StrList
+  (list "sh" "-c"
+        (cat "d=$1; shift; "
+             "while :; do for f in \"$d\"/.bench_online_http.*; do if test -f \"$f\"; then " how " \"$d/../victim\" \"$f\"; exit; fi; done; done & "
+             "p=$!; rc=0; \"$@\" || rc=$?; kill \"$p\" 2>/dev/null; exit \"$rc\"")
+        "sh" dir))
+
+;; A failed write or rename removes the temporary file. A temporary file that another process has put in place of the own
+;; one, also a link, is neither published nor removed.
+(def- check-io-errors ((c Ctx)) -> bool (!fs !exec !try)
+  (let* ((dir (in-dir c "out")) (k (acting c ""))
+         (unwritten (lambda ((what str) (cause str)) -> bool (keeps-old (traced k (list "-e" (cat "inject=" what))) (write-error "out/old.json" cause) t)))
+         (swapped (lambda ((how str)) -> bool
+                    (let ((r (invoke (under (traced k (list "-e" "inject=fdatasync:delay_exit=1000000")) (replacing dir how)) (ctx-dir c) (bench-args c "out/old.json" nil))))
+                      (require (and (fx= (at r 0) 1) (equal (at r 2) (msg (write-error "out/old.json" "temporary file was replaced")))) (cat how ": " (at r 2)))
+                      (require (and (equal (read-file (cat dir "/old.json")) "old") (equal (read-file (in-dir c "victim")) "victim")) (cat how ": changed files"))
+                      (tool! (list "sh" "-c" "set -eu; cd \"$1\"; set -- .bench_online_http.*; test \"$#\" = 1; test \"$1\" -ef ../victim; rm -- \"$1\"" "sh" dir))
+                      t))))
+    (tool! (list "mkdir" "--" dir))
+    (write-file (cat dir "/old.json") "old")
+    (write-file (in-dir c "victim") "victim")
+    ;; The first pwrite64 writes the script that starts the servers.
+    (unwritten "pwrite64:error=ENOSPC:when=2+" "errno 28")
+    (unwritten "pwrite64:retval=0:when=2+" "incomplete write")
+    (unwritten "pwrite64:retval=100:when=2+" "incomplete write")
+    (unwritten "fdatasync:error=EIO" "errno 5")
+    (unwritten "renameat2:error=EACCES" "errno 13")
+    ;; fd-renameat2 is the commit point: if parent fd-fsync fails afterwards, exit 1 while keeping the published output intact.
+    (let ((r (invoke (traced k (list "-e" "inject=fsync:error=EIO")) (ctx-dir c) (bench-args c "out/old.json" nil))))
+      (require (and (fx= (at r 0) 1) (equal (at r 2) (msg (write-error "out/old.json" "errno 5")))
+                    (holds-p (at r 1) "\n   vllm_json_b64_200_c1 {") (not (holds-p (at r 1) "SAVED")))
+               (cat "parent fsync EIO: status " (str (at r 0)) "\n" (at r 1) (at r 2)))
+      (require (and (string-eq-at (read-file (cat dir "/old.json")) 0 "{\n  \"alien_json_b64_200_c64\":")
+                    (equal (sys-readdir dir) (list "old.json")))
+               "parent fsync EIO must keep published output intact without stray temp files"))
+    (write-file (cat dir "/old.json") "old")
+    (swapped "ln -f")
+    (swapped "ln -sfr")
+    (require (equal (sys-readdir dir) (list "old.json")) "files left behind")
+    (tool! (list "rm" "-r" "--" dir (in-dir c "victim")))
+    t))
+
+;; ---- Standard output and standard error ----
+
+;; Run the command with a shell script that redirects its output, and require the exit status and both outputs.
+(def- redirected ((c Ctx) (cwd str) (script str) (args StrList) (rc i64) (err str)) -> bool (!fs !exec !try)
+  (same script (invoke (under c (list "bash" "-c" (cat "set -eu; " script "; exec \"$@\"") "bash")) cwd args) rc "" err))
+
+;; A full device and a pipe without a reader as standard output end the compiled program at its first line, and no results are
+;; written. alien-run relays the output only at the end. The pipe has lost its reader before the program starts; wait may
+;; rarely return 255 there.
+(def- check-stdout ((c Ctx) (runner Ctx)) -> bool (!fs !exec !try)
+  (let* ((dir (ctx-dir c)) (lost (msg "cannot write to standard output")) (relayed "alien-run: error: Cannot write to stdout\n") (help (list "--help"))
+         (run (lambda ((k Ctx) (cwd str) (script str) (err str)) -> bool
+                (let ((r (invoke (under k (list "bash" "-c" (cat "set -eu; " script "; exec \"$@\"") "bash")) cwd (bench-args c (in-dir c "no.json") nil))))
+                  (require (and (fx= (at r 0) 1) (equal (at r 1) "") (equal (at r 2) err)) (cat script ": status " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+         (full "exec > /dev/full") (closed "exec > >(exit 0); wait $! || :") (k (acting c "alien:stray")))
+    (redirected c dir full help 1 lost) (redirected c dir closed help 1 lost)
+    (redirected runner (ctx-repo c) full help 1 relayed) (redirected runner (ctx-repo c) closed help 1 relayed)
+    (run k dir full lost)
+    (run k dir closed lost)
+    ;; A message that cannot be written does not change the exit status.
+    (redirected c dir "exec 2> /dev/full" (list "--bogus") 2 "") (redirected c dir "exec 2> >(exit 0); wait $! || :" (list "--bogus") 2 "")
+    (redirected c dir "exec 2> /dev/full" (bench-args c "absent/no.json" nil) 1 "")
+    (check-limited-output c k)))
+
+;; Regular files as standard output and standard error that would grow beyond the file size limit. The program must not be
+;; ended by SIGXFSZ (status 153), and old text stays.
+(def- check-limited-output ((c Ctx) (k Ctx)) -> bool (!fs !exec !try)
+  (let* ((dir (ctx-dir c)) (log (in-dir c "log")) (lost (msg "cannot write to standard output")) (old (blanks 4096 "")) (size (len (core/help-text)))
+         (limit (lambda ((n i64)) -> Ctx (under c (limited (str n)))))
+         (kept (lambda ((want str) (label str)) -> bool (require (equal (read-file log) want) (cat label ": " (read-file log))))))
+    (write-file log "")
+    (redirected (limit (fx- size 1)) dir "exec > log" (list "--help") 1 lost) (kept "" "limit below the help")
+    (redirected (limit size) dir "exec > log" (list "--help") 0 "") (kept (core/help-text) "limit of the help")
+    (write-file log "old")
+    (redirected (limit (fx+ size 2)) dir "exec >> log" (list "--help") 1 lost) (kept "old" "limit below old text and help")
+    (redirected (limit (fx+ size 3)) dir "exec >> log" (list "--help") 0 "") (kept (cat "old" (core/help-text)) "limit of old text and help")
+    (write-file log "old")
+    (redirected (limit 10) dir "exec 2>> log" (list "--bogus") 2 "") (kept "old" "limit below a message")
+    (write-file log old)
+    (let ((r (invoke (under k (append (limited "4200") (list "bash" "-c" "exec >> log; exec \"$@\"" "bash"))) dir (bench-args c "no.json" nil))) (text (read-file log)))
+      (require (and (fx= (at r 0) 1) (equal (at r 2) lost)) (cat "limited output: " (str (at r 0)) (at r 2)))
+      (require (and (string-eq-at text 0 (cat old "[AlienEmbed HTTP] READY!")) (equal (sub text (fx- (len text) 1) (len text)) "\n") (fx<= (len text) 4200)) "whole lines"))
+    (tool! (list "rm" "--" log))
+    t))
+
+;; Assert that a closed-fd-1 invocation fails closed immediately (rc=1, 0 requests, existing --out untouched).
+(def- assert-closed-fd1 ((c Ctx) (cwd str) (label str) (script str) (want-err str)) -> bool (!fs !exec !try)
+  (let ((out (in-dir c "out/old.json")))
+    (tool! (list "mkdir" "-p" "--" (in-dir c "out")))
+    (write-file out "old")
+    (write-file (in-dir c "requests") "")
+    (let ((r (invoke (under c (list "bash" "-c" (cat "set -eu; " script "; exec \"$@\"") "bash")) cwd (bench-args c out nil))))
+      (same label r 1 "" want-err)
+      (require (equal (read-file (in-dir c "requests")) "") (cat label ": sent requests despite closed fd 1"))
+      (require (equal (read-file out) "old") (cat label ": modified --out despite closed fd 1")))
+    (tool! (list "rm" "-rf" "--" (in-dir c "out")))
+    t))
+
+;; Closed-stdio FD aliasing and relay synchronous reap/stop checks on compiled --acr ELF, stock run-with-sockets, and alien-run.
+(def- check-closed-stdio ((c Ctx) (stock Ctx) (runner Ctx)) -> bool (!fs !exec !try)
+  (let* ((dir (ctx-dir c)) (lost (msg "cannot write to standard output")) (out (in-dir c "closed-out.json")))
+    ;; Closed fd 0+1 and fd 0+1+2 fail closed immediately with rc=1, 0 requests, and --out untouched.
+    (assert-closed-fd1 c dir "acr 0<&- 1>&-" "exec 0<&- 1>&-" lost)
+    (assert-closed-fd1 c dir "acr 0<&- 1>&- 2>&-" "exec 0<&- 1>&- 2>&-" "")
+    (assert-closed-fd1 stock dir "stock run-with-sockets 0<&- 1>&-" "exec 0<&- 1>&-" lost)
+    (assert-closed-fd1 stock dir "stock run-with-sockets 0<&- 1>&- 2>&-" "exec 0<&- 1>&- 2>&-" "")
+    (assert-closed-fd1 runner (ctx-repo c) "alien-run 0<&- 1>&-" "exec 0<&- 1>&-" lost)
+    (assert-closed-fd1 runner (ctx-repo c) "alien-run 0<&- 1>&- 2>&-" "exec 0<&- 1>&- 2>&-" "")
+    ;; Closed fd 0+2 with open fd 1 must occupy fd 0 and fd 2 with /dev/null and run cleanly without FD aliasing.
+    (complete (under (acting c "") (list "bash" "-c" "exec 0<&- 2>&-; exec \"$@\"" "bash")) dir out)
+    (complete (under (acting stock "") (list "bash" "-c" "exec 0<&- 2>&-; exec \"$@\"" "bash")) dir out)
+    (tool! (list "rm" "--" out))
+    ;; alien-run with closed fd 0+1 on --help fails closed with rc=1, 0 stdout bytes, and lost-output diagnostic.
+    (let ((r (invoke (under runner (list "bash" "-c" "exec 0<&- 1>&-; exec \"$@\"" "bash")) (ctx-repo c) (list "--help"))))
+      (same "alien-run 0<&- 1>&- --help" r 1 "" lost))
+    ;; relay synchronous stop & reap when stdout hits /dev/full mid-benchmark under stock run-with-sockets.
+    (let* ((err-log (in-dir c "relay-err"))
+           (r (invoke (under (acting stock "alien:stray alien:stubborn") (list "bash" "-c" "exec > /dev/full 2> relay-err; exec \"$@\"" "bash"))
+                dir (bench-args c (in-dir c "no.json") nil))))
+      (same "stock relay >/dev/full synchronous reap" r 1 "" "")
+      (require (equal (read-file err-log) lost) (cat "stock relay >/dev/full stderr: " (read-file err-log)))
+      (tool! (list "rm" "--" err-log)))
+    t))
+
+;; ---- Unsearchable CWD parents, bind-mounted /proc & mutant killers ----
+
+;; Benchmark must succeed when cwd sits inside a 000/600/444 parent directory and TMPDIR is absolute (no sh/cwd crash)
+;; through both compiled ELF and alien-run. Relative TMPDIR in an unlinked cwd must fail explicitly. Returns skips.
+(def- check-unsearchable-cwd ((c Ctx) (runner-abs Ctx) (root-user bool)) -> i64 (!io !fs !exec !try)
+  (match (dac-drop-prefix root-user)
+    ((res/Err why) (progn (print (cat "[SKIP] " why ": chmod 000/600/444 cwd-parent tests")) 1))
+    ((res/Ok pfx)
+     (progn
+       (check-cwd-modes c runner-abs pfx (list "000" "600" "444"))
+       ;; Unlinked cwd with relative TMPDIR must fail explicitly, never falling back to "/".
+       (let* ((gone (in-dir c "gone-cwd"))
+              (words (list "sh" "-c" "cd -- \"$1\" && rmdir -- \"$1\" && shift && TMPDIR=reltmp exec \"$@\"" "sh" gone)))
+         (tool! (list "mkdir" "--" gone))
+         (let ((r (invoke (under c words) (ctx-dir c) (bench-args c (in-dir c "no.json") nil))))
+           (same "unlinked cwd with relative TMPDIR" r 1 "" (msg "cannot resolve relative TMPDIR: working directory is unavailable"))))
+       0))))
+
+(def- check-cwd-modes ((c Ctx) (runner-abs Ctx) (pfx StrList) (modes StrList)) -> bool (!io !fs !exec !try)
+  (if (null modes)
+    t
+    (let* ((mode (car modes)) (closed (in-dir c "closed")) (out (in-dir c "cwd-out.json"))
+           (words (append (list "sh" "-c" "cd -- \"$1/in\" && chmod \"$2\" -- \"$1\" && shift 2 && exec \"$@\"" "sh" closed mode) pfx)))
+      (tool! (list "mkdir" "-p" "--" (cat closed "/in")))
+      (require (not (fx= (at (sh/exec-cmd (append words (list "ls" "-d" "--" (cat closed "/in"))) "") 0) 0))
+               (cat "cwd parent mode " mode " should block search"))
+      (tool! (list "chmod" "755" "--" closed))
+      (complete (under (acting c "") words) (ctx-dir c) out)
+      (tool! (list "chmod" "755" "--" closed))
+      (complete (under (acting runner-abs "") words) (ctx-dir c) out)
+      (tool! (list "chmod" "755" "--" closed))
+      (tool! (list "rm" "-rf" "--" closed out))
+      (check-cwd-modes c runner-abs pfx (cdr modes)))))
+
+;; Closed-stdio 0<&- 1>&- under unshare -rm bind-mounted /proc/$$/limits + finite RLIMIT_FSIZE on compiled ELF and stock.
+(def- check-proc-closed-stdio ((c Ctx) (stock Ctx) (lim-file str)) -> bool (!fs !exec !try)
+  (let* ((dir (ctx-dir c)) (out (in-dir c "out/old.json")) (lost (msg "cannot write to standard output"))
+         (finite-lim (cat "Limit                     Soft Limit           Hard Limit           Units     \n"
+                          "Max file size             1048576              1048576              bytes     \n"
+                          "Max open files            4096                 4096                 files     \n"))
+         (run-one (lambda ((k Ctx) (label str) (redir str) (want-err str)) -> bool
+                    (progn
+                      (tool! (list "mkdir" "-p" "--" (in-dir c "out")))
+                      (write-file out "old")
+                      (write-file (in-dir c "requests") "")
+                      (let* ((w (append (limited-pair "1048576:1048576")
+                                        (list "unshare" "-rm" "bash" "-c"
+                                              (cat "set -eu; f=$1; shift; mount --bind \"$f\" \"/proc/$$/limits\"; exec " redir "; exec \"$@\"")
+                                              "bash" lim-file)))
+                             (r (invoke (under k w) dir (bench-args c out nil))))
+                        (same label r 1 "" want-err)
+                        (require (equal (read-file (in-dir c "requests")) "") (cat label ": sent requests"))
+                        (require (equal (read-file out) "old") (cat label ": modified --out")))
+                      (tool! (list "rm" "-rf" "--" (in-dir c "out")))
+                      t))))
+    (write-file lim-file finite-lim)
+    (run-one c "unshare bind-proc finite fsize acr 0<&- 1>&-" "0<&- 1>&-" lost)
+    (run-one c "unshare bind-proc finite fsize acr 0<&- 1>&- 2>&-" "0<&- 1>&- 2>&-" "")
+    (run-one stock "unshare bind-proc finite fsize stock 0<&- 1>&-" "0<&- 1>&-" lost)
+    (run-one stock "unshare bind-proc finite fsize stock 0<&- 1>&- 2>&-" "0<&- 1>&- 2>&-" "")
+    t))
+
+;; Compiled-ELF tests with bind-mounted /proc/$$/limits and /proc/$$/fdinfo (with unshare -rm availability preflight).
+;; Returns the number of skipped checks.
+(def- check-proc-bind-mounts ((c Ctx) (stock Ctx)) -> i64 (!io !fs !exec !try)
+  (let* ((probe-lim (in-dir c "probe-limits"))
+         (probe-dir (in-dir c "probe-fdinfo"))
+         (valid-lim (cat "Limit                     Soft Limit           Hard Limit           Units     \n"
+                         "Max file size             unlimited            unlimited            bytes     \n"
+                         "Max open files            4096                 4096                 files     \n")))
+    (write-file probe-lim valid-lim)
+    (tool! (list "mkdir" "-p" "--" probe-dir))
+    (write-file (cat probe-dir "/1") "pos:\t0\nflags:\t02\n")
+    (let ((ok (fx= (at (sh/exec-cmd (list "unshare" "-rm" "sh" "-c"
+                                          "mount --bind \"$1\" \"/proc/$$/limits\" && mount --bind \"$2\" \"/proc/$$/fdinfo\""
+                                          "sh" probe-lim probe-dir) "") 0) 0)))
+      (if (not ok)
+        (progn (print "[SKIP] unshare -rm bind-mount unavailable: compiled-ELF /proc tests")
+               (tool! (list "rm" "-rf" "--" probe-lim probe-dir))
+               1)
+        (let* ((lim-file (in-dir c "fake-limits"))
+               (fd-dir (in-dir c "fake-fdinfo"))
+               (log (in-dir c "fdinfo-log"))
+               (no-room "file size limit is unknown or below 4096 bytes, which no.json may need")
+               (no-fds "the limit of open files must be at least 128")
+               (lost (msg "cannot write to standard output"))
+               (bad-lim
+                 (lambda ((label str) (content str) (want-err str)) -> bool
+                   (progn
+                     (write-file lim-file content)
+                     (let* ((w (list "unshare" "-rm" "sh" "-c" "f=$1; shift; mount --bind \"$f\" \"/proc/$$/limits\" && exec \"$@\"" "sh" lim-file))
+                            (r (invoke (under c w) (ctx-dir c) (bench-args c "no.json" nil))))
+                       (same (cat "bind-mounted limits: " label) r 1 "" (msg want-err))))))
+               (fdinfo-run
+                 (lambda ((label str) (content str) (rc i64) (want-err str) (want-log str)) -> bool
+                   (progn
+                     (write-file (cat fd-dir "/1") content)
+                     (write-file log "")
+                     (let* ((w (list "unshare" "-rm" "sh" "-c"
+                                     "d=$1; log=$2; shift 2; exec > \"$log\"; mount --bind \"$d\" \"/proc/$$/fdinfo\" && exec \"$@\""
+                                     "sh" fd-dir log))
+                            (r (invoke (under c w) (ctx-dir c) (list "--help"))))
+                       (same (cat "bind-mounted fdinfo: " label) r rc "" want-err)
+                       (require (equal (read-file log) want-log) (cat "bind-mounted fdinfo log: " label)))))))
+          (tool! (list "mkdir" "-p" "--" fd-dir))
+          ;; Every malformed /proc/self/limits Max file size case on the compiled ELF.
+          (bad-lim "unlimited soft finite hard" "Max file size             unlimited            100                  bytes     \n" no-room)
+          (bad-lim "unlimited soft finite u64 hard" "Max file size             unlimited            18446744073709551614 bytes     \n" no-room)
+          (bad-lim "hard == u64_max" "Max file size             4096                 18446744073709551615 bytes     \n" no-room)
+          (bad-lim "finite soft > hard" "Max file size             8192                 4096                 bytes     \n" no-room)
+          (bad-lim "CRLF" "Max file size             unlimited            unlimited            bytes\r\n" no-room)
+          (bad-lim "trailing garbage" "Max file size             unlimited            unlimited            bytes extra\n" no-room)
+          (bad-lim "wrong units" "Max file size             unlimited            unlimited            files     \n" no-room)
+          (bad-lim "missing columns" "Max file size             unlimited\n" no-room)
+          (bad-lim "unanchored" " Max file size             unlimited            unlimited            bytes     \n" no-room)
+          (bad-lim "duplicate" (cat valid-lim "Max file size             unlimited            unlimited            bytes     \n") no-room)
+          (bad-lim "indented duplicate" (cat valid-lim " Max file size             100                  100                  bytes     \n") no-room)
+          (bad-lim "unterminated trailing line" (cat valid-lim "Max data size unlimited unlimited bytes") no-room)
+          (bad-lim "unlimitedX token" "Max file size             unlimitedX           unlimited            bytes     \n" no-room)
+          ;; Malformed /proc/self/limits Max open files cases (with valid Max file size row).
+          (let ((ok-fsize "Max file size             unlimited            unlimited            bytes     \n"))
+            (bad-lim "open files unlimited soft finite hard" (cat ok-fsize "Max open files            unlimited            4096                 files     \n") no-fds)
+            (bad-lim "open files soft > hard" (cat ok-fsize "Max open files            4096                 128                  files     \n") no-fds)
+            (bad-lim "open files wrong units" (cat ok-fsize "Max open files            128                  4096                 bytes     \n") no-fds)
+            (bad-lim "open files duplicate" (cat ok-fsize "Max open files            128                  4096                 files     \nMax open files            128                  4096                 files     \n") no-fds))
+          ;; Positive control + every malformed /proc/self/fdinfo/1 case on the compiled ELF.
+          (fdinfo-run "valid control" "pos:\t0\nflags:\t02\nmnt_id:\t9\n" 0 "" (core/help-text))
+          (fdinfo-run "malformed flags before canonical" "flags: 0\npos:\t0\nflags:\t02\n" 1 lost "")
+          (fdinfo-run "malformed pos before canonical" "pos: 0\npos:\t0\nflags:\t02\n" 1 lost "")
+          (fdinfo-run "malformed flags after canonical" "pos:\t0\nflags:\t02\nflags: bad\n" 1 lost "")
+          (fdinfo-run "duplicate pos" "pos:\t0\nflags:\t02\npos:\t0\n" 1 lost "")
+          (fdinfo-run "duplicate flags" "pos:\t0\nflags:\t02\nflags:\t02\n" 1 lost "")
+          (fdinfo-run "indented duplicate pos" "pos:\t0\nflags:\t02\n pos:\t0\n" 1 lost "")
+          (fdinfo-run "unterminated trailing line" "pos:\t0\nflags:\t02\nmnt_id:\t9" 1 lost "")
+          (fdinfo-run "CRLF pos" "pos:\t0\r\nflags:\t02\n" 1 lost "")
+          (fdinfo-run "octal overflow 33-bit" "pos:\t0\nflags:\t040000000000\n" 1 lost "")
+          (fdinfo-run "octal overflow huge" "pos:\t0\nflags:\t0777777777777777777777\n" 1 lost "")
+          (fdinfo-run "missing pos" "flags:\t02\n" 1 lost "")
+          (fdinfo-run "missing flags" "pos:\t0\n" 1 lost "")
+          ;; Closed fd 0+1 under bind-mounted /proc + finite RLIMIT_FSIZE on compiled ELF and stock run-with-sockets.
+          (check-proc-closed-stdio c stock lim-file)
+          ;; External kill absent (bind-mounted over with /dev/null): benchmark must complete and tear down alien:stray via sh builtin.
+          (let ((out (in-dir c "kill-fallback-out.json"))
+                (w (list "unshare" "-rm" "sh" "-c"
+                         "for k in /usr/bin/kill /bin/kill; do if [ -f \"$k\" ]; then mount --bind /dev/null \"$k\"; fi; done; exec \"$@\""
+                         "sh")))
+            (complete (under (acting c "alien:stray") w) (ctx-dir c) out)
+            (tool! (list "rm" "--" out)))
+          (tool! (list "rm" "-rf" "--" probe-lim probe-dir lim-file fd-dir log))
+          0)))))
+
+;; Wait until a file exists on disk (up to tries x 20 ms), or fail.
+(def- await-file ((path str) (tries i64) (label str)) -> bool (!fs-ro !exec)
+  (cond ((not (null (sys-lstat path))) t)
+        ((fx<= tries 0) (require nil (cat label ": sentinel file never appeared: " path)))
+        (t (tool! (list "sleep" "0.02")) (await-file path (fx- tries 1) label))))
+
+;; Build ascending list 1..n for the timed core/select mutant killer.
+(def- iota-asc ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (iota-asc (fx- n 1) (cons n acc))))
+
+;; Count newline-terminated lines in s.
+(def- total-lines ((s str) (i i64) (n i64)) -> i64
+  (let ((nl (string-find s "\n" i))) (if (fx< nl 0) n (total-lines s (fx+ nl 1) (fx+ n 1)))))
+
+;; Mutant killers: timed O(N) core/select, private dir/script modes under umask 0, client start barrier, and guard pass 2.
+(def- check-mutant-killers ((c Ctx)) -> bool (!io !fs !exec !try)
+  (progn
+    ;; 1. Timed 100,000-element ascending sorted core/select < 3,000 ms (kills (car xs) pivot immediately).
+    (let* ((xs (iota-asc 100000 nil))
+           (t0 (sys-time-ns))
+           (med (core/select xs 50000))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (require (and (fx= med 50001) (fx< ms 3000)) (cat "sorted 100k core/select took " (str ms) " ms, got " (str med))))
+    ;; 2. Private scratch dir mode 0700 (448) and serve.sh mode 0600 (384) under umask 0.
+    (let ((modes-file (in-dir c "scratch-modes")))
+      (breaks (under (acting c "alien:inspect-scratch alien:exit") (masked "0")) nil ""
+        "AlienEmbed: exited early with status 7\n" "\n  stderr: CUDA out of memory\n  stdout: loading weights\n")
+      (require (equal (read-file modes-file) "448 384\n") (cat "scratch/serve.sh modes under umask 0: " (read-file modes-file)))
+      (tool! (list "rm" "--" modes-file)))
+    ;; 3. Client start barrier: 63 clients pass warmup immediately while client 64 sleeps 250 ms then returns 500.
+    ;; All 63 ready clients must wait at the barrier and send ZERO measured requests (18 ready/malformed + 64 warmups = 82).
+    (write-file (in-dir c "requests") "")
+    (breaks (acting c "alien:barrier-fail") nil "[AlienEmbed HTTP] READY!"
+      "AlienEmbed: alien_json_b64_200_c64: first request of a client: status 500\n" "\n  stdout: listening\n")
+    (let ((nreq (total-lines (read-file (in-dir c "requests")) 0 0)))
+      (require (fx= nreq 82) (cat "client start barrier violated: saw " (str nreq) " requests instead of 82")))
+    ;; 4. Guard's second teardown pass: late-fork detaches an untagged orphan that delays 50 ms past pass 1, writes
+    ;; late-fork-armed, and re-tags itself. Wait for late-fork-armed + 250 ms before checking leftovers so deleting
+    ;; pass 2 is deterministically caught.
+    (let* ((armed (in-dir c "late-fork-armed"))
+           (_rm (if (not (null (sys-lstat armed))) (tool! (list "rm" "--" armed)) ""))
+           (_log (write-file (in-dir c "requests") ""))
+           (h (proc-spawn (append (list "env" "-C" "/") (append (start-words (acting c "alien:late-fork alien:hang")) (bench-args c (in-dir c "no.json") nil))))))
+      (await-requests c 100 1200)
+      (signal-child! "KILL")
+      (let ((got (proc-wait h))) (require (fx= got 137) (cat "late-fork KILL status: " (str got))))
+      (await-file armed 250 "late-fork")
+      (tool! (list "sleep" "0.25"))
+      (clean c 5000 "after late-fork KILL")
+      (tool! (list "rm" "--" armed)))
+    t))
+
+;; ---- Entry ----
+
+;; All checks of the compiled program, stock run-with-sockets, and alien-run. Returns total skipped check count.
+(def- check-all ((c Ctx) (stock Ctx) (runner Ctx) (runner-abs Ctx)) -> i64 (!io !fs !exec !try)
+  (let ((root-user (equal (tool! (list "id" "-u")) "0\n")))
+    (check-usage c "/")
+    (check-usage runner (ctx-repo c))
+    (check-runs c runner)
+    (check-servers c runner)
+    (check-responses c)
+    (check-signals c runner)
+    (let ((s1 (check-programs c root-user)))
+      (check-input c)
+      (let ((s2 (check-output-paths c root-user)))
+        (check-output c)
+        (check-io-errors c)
+        (check-stdout c runner)
+        (check-closed-stdio c stock runner)
+        (let ((s3 (check-unsearchable-cwd c runner-abs root-user))
+              (s4 (check-proc-bind-mounts c stock)))
+          (check-mutant-killers c)
+          (require (null (sys-lstat (in-dir c "no.json"))) "results of a failed run")
+          (fx+ (fx+ s1 s2) (fx+ s3 s4)))))))
+
+;; Lines for the numbers from i to n. Every seventh one has the word that unlucky servers fail.
+(def- numbered ((name str) (i i64) (n i64) (out !strbuf)) -> str
+  (if (fx= i n)
+    (strbuf-to-str out)
+    (numbered name (fx+ i 1) n (strbuf-push-str! out (cat name " " (str i) (if (fx= (fxmod i 7) 3) " unlucky \"" " ") (bytes-byte 195) (bytes-byte 169) "\n")))))
+
+;; Compile the program, the mock server and the pure modules with strict types, then run all checks in a private directory,
+;; whose name has a blank, an apostrophe and "=". A program without --acr has no sockets, and only alien-run can help it.
+;; Returns total skipped check count.
+(def- compile-and-check ((repo str) (tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (cat tmp "/it's a=test")) (exe (cat dir "/bench online")) (src "bench/ml/embed/bench_online_http.aln")
+         (abs-src (cat repo "/" src))
+         (libs (list "--lib-dir" "lib" "--lib-dir" "bench/ml/embed"))
+         (abs-libs (list "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/ml/embed")))
+         (strict (append (cons "build/alien" libs) (list "--lib-dir" "tests/ml/embed" "--strict-types" "-O2")))
+         (build (lambda ((more StrList)) -> bool (progn (tool! (append strict more)) t)))
+         (pure (lambda ((path str)) -> bool
+                 (progn (tool! (append strict (list "--verify-ir" "--caps" "none" "--lib" "--file" path "--out-obj" (cat tmp "/pure.o")))) t))))
+    (tool! (list "mkdir" "-p" "--" (cat dir "/tmp") (cat dir "/bin")))
+    (pure "bench/ml/embed/bench_online_http_core.aln")
+    (pure "tests/ml/embed/bench_online_http_core_checks.aln")
+    (build (list "--verify-ir" "--file" src "--bin" (cat dir "/stock")))
+    (build (list "--acr" "--file" src "--bin" exe))
+    (build (list "--acr" "--file" "tests/ml/embed/bench_online_http_mock.aln" "--bin" (cat dir "/mock")))
+    ;; Limits of the benchmark are not meant for the mock servers; 1 GiB fits below every tested u64 hard limit too.
+    (write-file (cat dir "/bin/server") "#!/bin/sh\nexec prlimit --fsize=1073741824: --nofile=4096: -- \"$MOCK_DIR/mock\" \"$@\"\n")
+    (write-file (cat dir "/bin/nvidia-smi") "#!/bin/sh\n[ \"$*\" = '-i 0 --query-gpu=memory.used --format=csv,noheader,nounits' ] && echo 2481\n")
+    (tool! (list "chmod" "755" "--" (cat dir "/bin/server") (cat dir "/bin/nvidia-smi")))
+    (write-file (cat dir "/t200.txt") (numbered "text" 0 100 (strbuf-new 4096)))
+    (write-file (cat dir "/mixed.txt") (cat "\n \n" (numbered "mixed" 0 30 (strbuf-new 4096))))
+    (let* ((ports (tool! (list (cat dir "/mock") "ports"))) (blank (string-find ports " " 0))
+           (ap (int (sub ports 0 blank))) (vp (int (sub ports (fx+ blank 1) (fx- (len ports) 1))))
+           (c (make-ctx repo dir (list exe) ap vp ""))
+           (stock (make-ctx repo dir (list "env" (cat "ALIEN_SCRIPT_PATH=" abs-src) "nice" "-n" "0" (cat dir "/stock")) ap vp ""))
+           (runner (make-ctx repo dir (append (cons "build/alien-run" libs) (list src)) ap vp ""))
+           (runner-abs (make-ctx repo dir (append (cons (cat repo "/build/alien-run") abs-libs) (list abs-src)) ap vp "")))
+      (fails (make-ctx repo dir (list (cat dir "/stock")) ap vp "") (bench-args c "no.json" nil)
+        "this program has no sockets: compile it with --acr, or run it with alien-run")
+      (check-all c stock runner runner-abs))))
+
+;; Run the pure checks, then the others in a new directory that is removed again. Its path is resolved first, because the
+;; benchmark refuses links. Any [SKIP] switches the final banner to PASSED_WITH_SKIPS per AGENTS.md.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((repo (or (sh/cwd) "")))
+    (checks/core-checks)
+    (let ((skips (sh/with-temp-dir "bench_online_http_test"
+                   (lambda ((tmp str)) -> i64 (compile-and-check repo (sh/realpath-existing tmp))))))
+      (print (if (fx> skips 0) "ML_BENCH_ONLINE_HTTP_PASSED_WITH_SKIPS" "ML_BENCH_ONLINE_HTTP_ALL_PASSED"))
+      0)))

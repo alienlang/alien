@@ -1,0 +1,891 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/embed/bench_online_http.aln -- Online HTTP/1.1 benchmark of AlienEmbed against vLLM on GPU 0:
+;;;   1. start the AlienEmbed server, check that it rejects malformed AE01 frames with status 400 and gives the same
+;;;      embedding as base64, JSON numbers and AE01, then measure JSON and AE01 requests with 64 clients and with one
+;;;   2. stop it, start vLLM on the same GPU, compare its embedding with that of AlienEmbed, and measure the same JSON requests
+;;;   3. write QPS, p50, p95 and p99 latency, errors and used GPU memory of every load as JSON
+;;; Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/embed bench/ml/embed/bench_online_http.aln [--help]
+;;; TCP sockets need a program that was compiled with --acr, which alien-run cannot do. Under alien-run this program
+;;; therefore compiles itself again with build/alien --acr into a private directory and runs the result. To avoid that:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --lib-dir bench/ml/embed \
+;;;     --file bench/ml/embed/bench_online_http.aln --bin build/bench-online-http
+;;;
+;;; Each server runs in its own session, writes to files in a private directory below TMPDIR, and has a tag in its
+;;; environment that is unique to the run. Its processes are found by that tag, by the session and by descent, never by
+;;; name. A guard, which is this program in another session, stops them and removes the directory if this program or its
+;;; launcher dies, even from SIGKILL. This needs /proc, so it needs Linux.
+;;;
+;;; Results are written under a random name and renamed. fd-renameat2 is the commit point, followed by fd-fsync on the
+;;; parent directory: if fd-fsync or printing "SAVED <out>" fails afterwards, this program exits 1 while keeping the
+;;; published output file intact. The rename works on names, so the output directory must not be shared with hostile
+;;; processes.
+(import bench_online_http_core :as core)
+(import acr_net :as net)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+(type StrMap (map str str))
+(type Procs (list core/Proc))
+(type Rows (list (pair str core/Stats)))
+
+;; ---- Files ----
+
+;; True for the mode of a regular file.
+(def- regular-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+;; "errno N" for the result -N of a failed call.
+(def- errno ((r i64)) -> str
+  (cat "errno " (str (fx- 0 r))))
+
+;; The same for the result of any call, or nil if it did not fail.
+(def- failure ((r i64)) -> (? str)
+  (if (fx< r 0) (errno r) nil))
+
+;; Rest of an open file in pieces of 4 KiB. Files in /proc have no size.
+(def- read-rest ((fd i64) (off i64) (acc StrList)) -> str !fs-ro
+  (let ((part (fd-pread fd 4096 off)))
+    (if (equal part "") (bytes-concat (reverse acc)) (read-rest fd (fx+ off (len part)) (cons part acc)))))
+
+;; File in /proc, or "" when it cannot be read, as for a process that just exited.
+(def- proc-file ((path str)) -> str (!fs !try)
+  (let ((fd (fd-open path 0 0)))
+    (if (fx< fd 0) ""
+      (match (rio/try-result (lambda () -> str (unwind-protect (read-rest fd 0 nil) (fd-close fd))))
+        ((res/Ok text) text)
+        ((res/Err _e) "")))))
+
+;; At most size bytes at the start or end of a regular file, and its size, or nil. Links are not followed, and a FIFO does
+;; not block (flags NOFOLLOW, NONBLOCK and REGONLY).
+(def- read-part ((path str) (size i64) (from-end bool)) -> (? (pair i64 str)) (!fs !try)
+  (let ((fd (fd-open path 448 0)))
+    (if (fx< fd 0)
+      nil
+      (match (rio/try-result
+               (lambda () -> (? (pair i64 str))
+                 (unwind-protect
+                   (let ((st (fd-fstat fd)))
+                     (if (vecp st)
+                       (let* ((total (at st 4)) (n (if (fx< total size) total size))) (cons total (fd-pread fd n (if from-end (fx- total n) 0))))
+                       nil))
+                   (fd-close fd))))
+        ((res/Ok r) r)
+        ((res/Err _e) nil)))))
+
+;; Texts of a corpus file of at most 64 MiB.
+(def- read-corpus ((option str) (path str)) -> StrList (!fs !try)
+  (let ((r (read-part path 67108864 nil)))
+    (cond ((null r) (error (cat option " is no readable regular file: " path)))
+          ((fx> (car r) 67108864) (error (cat option " is larger than 64 MiB: " path)))
+          ((not (fx= (len (cdr r)) (car r))) (error (cat option " changed while it was read: " path)))
+          (t (match (core/corpus (cdr r)) ((res/Ok texts) texts) ((res/Err e) (error (cat option " " e ": " path))))))))
+
+;; ---- Output ----
+
+;; True on macOS, which has no /proc: its version file is there, and /proc/self is not.
+(def- macos-p () -> bool !fs-ro
+  (let ((st (fd-fstatat -100 "/System/Library/CoreServices/SystemVersion.plist" 1)))
+    (and (equal (fd-fstatat -100 "/proc/self" 1) -2) (vecp st) (regular-p (at st 3)))))
+
+;; True when RLIMIT_FSIZE admits a file of size bytes. Beyond the limit, SIGXFSZ would end this program, so an unknown
+;; limit admits nothing. Only macOS, which cannot tell, relies on the check of each write.
+(def- size-admitted ((size i64)) -> bool (!fs !try)
+  (let ((limits (proc-file "/proc/self/limits")))
+    (if (equal limits "") (macos-p) (core/limit-admits limits size))))
+
+;; True unless a write of size bytes to a descriptor would exceed the file size limit. Nothing is written to a descriptor
+;; of unknown type. Another process that writes to the same file between this check and the write is not noticed.
+(def- fits-p ((fd i64) (size i64)) -> bool (!fs !try)
+  (let ((st (fd-fstat fd)))
+    (cond ((not (vecp st)) nil)
+          ((not (regular-p (at st 3))) t)
+          (t (let ((limits (proc-file "/proc/self/limits")))
+               (if (equal limits "") (macos-p) (core/output-admits limits (proc-file (cat "/proc/self/fdinfo/" (str fd))) (at st 4) size)))))))
+
+;; Write all bytes from i on to a descriptor. Returns nil when that fails.
+(def- write-from ((fd i64) (text str) (i i64)) -> bool (!io !fs)
+  (or (fx= i (len text))
+      (let ((n (sys-fd-write-bytes fd text i (fx- (len text) i)))) (and (fx> n 0) (write-from fd text (fx+ i n))))))
+
+;; Write to stdout (1) or stderr (2) and return nil if any byte cannot be written.
+(def- emit ((fd i64) (text str)) -> bool (!io !fs !try)
+  (and (fits-p fd (len text))
+       (match (rio/try-result (lambda () -> bool (write-from fd text 0))) ((res/Ok ok) ok) ((res/Err _e) nil))))
+
+;; Write to stdout, and raise if any byte cannot be written.
+(def- say ((text str)) -> bool (!io !fs !try)
+  (or (emit 1 text) (error (lost-output))))
+
+;; Error for output that cannot be written.
+(def- lost-output () -> str
+  "cannot write to standard output")
+
+;; Occupy a closed standard descriptor (0 or 2) with /dev/null so later opens, sockets and proc-spawn pipes can never
+;; alias fd 0..2.
+(def- occupy-fd! ((fd i64)) -> bool !fs
+  (if (vecp (fd-fstat fd))
+    t
+    (let ((got (fd-open "/dev/null" 2 0)))
+      (if (fx= got fd)
+        t
+        (progn (if (fx>= got 0) (fd-close got)) (error (cat "cannot occupy fd " (str fd) " with /dev/null")))))))
+
+;; True when running directly under alien-run and alien-run's own fd 1 is closed (so its capture pipe hides a closed
+;; stdout from fd-fstat 1). Only fails closed when /proc/<ppid>/fd is readable and entry "1" is ENOENT.
+(def- alien-run-stdout-closed-p () -> bool (!fs !try)
+  (let* ((base (sh/basename (or (sys-readlink "/proc/self/exe") "")))
+         (me (if (or (equal base "script") (string-eq-at base 0 "script-")) (core/parse-proc (stat-row "self")) nil))
+         (ppid (if (null me) "" (core/proc-parent me))))
+    (if (or (equal ppid "") (not (equal (sh/basename (or (sys-readlink (cat "/proc/" ppid "/exe")) "")) "alien-run")))
+      nil
+      (let ((dfd (fd-open (cat "/proc/" ppid "/fd") 512 0)))
+        (if (fx< dfd 0)
+          nil
+          (unwind-protect
+            (equal (fd-fstatat dfd "1" 1) -2)
+            (fd-close dfd)))))))
+
+;; Verify fd 1 before opening any file or spawning any child, occupy closed fd 0 or fd 2 with /dev/null, check
+;; parent alien-run's fd 1 when running through its capture pipe, and verify fd 1 against RLIMIT_FSIZE / fdinfo.
+(def- guard-stdio! () -> bool (!fs !try)
+  (progn
+    (if (not (vecp (fd-fstat 1))) (error (lost-output)))
+    (occupy-fd! 0)
+    (occupy-fd! 2)
+    (if (alien-run-stdout-closed-p) (error (lost-output)))
+    (or (fits-p 1 0) (error (lost-output)))))
+
+;; End of a message without its trailing newlines, which errors of the runtime have.
+(def- line-end ((s str) (n i64)) -> i64
+  (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (line-end s (fx- n 1)) n))
+
+;; Print an error of this program and return an exit status.
+(def- complain ((msg str) (status i64)) -> i64 (!io !fs !try)
+  (progn (emit 2 (cat "bench_online_http.aln: " (sub msg 0 (line-end msg (len msg))) "\n")) status))
+
+;; ---- Results file ----
+
+;; Open each directory of a path up to its last slash in turn without following links, and return a descriptor of the last
+;; one, or -errno. Consumes dir, which may itself be -errno.
+(def- walk ((dir i64) (path str) (i i64)) -> i64 !fs
+  (let ((slash (string-find path "/" i)))
+    (cond ((or (fx< dir 0) (fx< slash 0)) dir)
+          ((fx= slash i) (walk dir path (fx+ i 1)))
+          (t (let ((next (fd-openat dir (sub path i slash) 576 0)))
+               (fd-close dir)
+               (walk next path (fx+ slash 1)))))))
+
+;; True when a name in a directory still refers to an open file. The open descriptor keeps the inode from being reused.
+(def- same-file-p ((fd i64) (dir i64) (name str)) -> bool !fs-ro
+  (let ((a (fd-fstat fd)) (b (fd-fstatat dir name 1)))
+    (and (vecp a) (vecp b) (regular-p (at b 3)) (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)))))
+
+;; Write all of text to an empty file and to the disk, and read it back. The result is the cause of a failure, or nil.
+(def- write-all ((fd i64) (text str)) -> (? str) !fs
+  (let ((n (fd-pwrite fd text 0)))
+    (cond ((fx< n 0) (errno n))
+          ((or (fx< n (len text)) (not (equal (fd-pread fd (fx+ (len text) 1) 0) text))) "incomplete write")
+          (t (failure (fd-fdatasync fd))))))
+
+;; Write the open temporary file tmp and rename it to name, or remove it. fd-renameat2 is the commit point: once it
+;; succeeds, the new output file is published and a subsequent fd-fsync or stdout failure returns exit 1 without
+;; reverting the published file. A file that another process has put in its place is neither published nor removed. The
+;; result is the cause of a failure, or nil.
+(def- fill-and-rename ((fd i64) (dir i64) (tmp str) (name str) (text str)) -> (? str) (!fs !try)
+  (let ((cause (match (rio/try-result (lambda () -> (? str) (write-all fd text)))
+                 ((res/Ok bad)
+                  (or bad
+                      (if (same-file-p fd dir tmp)
+                        (or (failure (fd-renameat2 dir tmp dir name 0))
+                            (failure (fd-fsync dir)))
+                        "temporary file was replaced")))
+                 ((res/Err e) e))))
+    (if (and (not (null cause)) (same-file-p fd dir tmp)) (fd-unlinkat dir tmp 0))
+    cause))
+
+;; Publish text under a name in an open directory, or preflight the name and directory writability if text is nil. Only a
+;; regular file is replaced; before fd-renameat2 commits, any failure leaves the old file unchanged. The result is the
+;; cause of a failure, or nil.
+(def- publish-in ((dir i64) (name str) (text (? str))) -> (? str) (!fs !try)
+  (let ((old (fd-fstatat dir name 1)))
+    (cond
+      ((and (vecp old) (not (regular-p (at old 3)))) "not a regular file")
+      ((not (or (vecp old) (equal old -2))) (errno old))
+      ((null text)
+       ;; Preflight directory writability on the opened parent fd via a transient probe file (O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW, 0600).
+       (let* ((tmp (cat ".bench_probe." (sh/rand-hex 12))) (fd (fd-openat dir tmp 78 384)))
+         (if (fx< fd 0)
+           (errno fd)
+           (unwind-protect
+             (if (same-file-p fd dir tmp) (failure (fd-unlinkat dir tmp 0)) "temporary file was replaced")
+             (fd-close fd)))))
+      ;; Flags O_RDWR, O_CREAT, O_EXCL and O_NOFOLLOW, mode 0644.
+      (t (let* ((tmp (cat ".bench_online_http." (sh/rand-hex 12))) (fd (fd-openat dir tmp 78 420)))
+           (if (fx< fd 0) (errno fd) (unwind-protect (fill-and-rename fd dir tmp name text) (fd-close fd))))))))
+
+;; Largest results file: ten lines of less than 400 bytes.
+(def- results-bound () -> i64 4096)
+
+;; Write the results, or preflight their path and parent directory writability if text is nil, and raise on failure.
+(def- results-file ((path str) (text (? str))) -> bool (!fs !try)
+  (let ((bad (core/out-path-error path)))
+    (if (not (null bad)) (error bad)))
+  (let ((size (if (null text) (results-bound) (len text))))
+    (if (not (size-admitted size)) (error (cat "file size limit is unknown or below " (str size) " bytes, which " path " may need")))
+    (let* ((dir (walk (fd-open (if (string-eq-at path 0 "/") "/" ".") 576 0) path 0))
+           (cause (cond ((fx< dir 0) (cat "cannot open its directory, " (errno dir)))
+                        (t (unwind-protect (publish-in dir (sh/basename path) text) (fd-close dir))))))
+      (or (null cause)
+          (error (cat "cannot write " path " (" cause "): it must be a new or regular file, and its directories must be readable and not links"))))))
+
+;; ---- Programs ----
+
+;; True for a regular file, or a link to one, that this process may execute. Only the kernel knows the latter. Kernels
+;; without faccessat2 leave the answer to test(1).
+(def- executable-p ((path str)) -> bool (!fs-ro !exec)
+  (let ((st (fd-fstatat -100 path 0)))
+    (and (vecp st) (regular-p (at st 3))
+         (case (sys-eaccess-x-status path)
+           (1 t)
+           (0 nil)
+           (else (fx= (at (sh/exec-cmd (list "test" "-x" path) "") 0) 0))))))
+
+;; First executable of a name in the entries of a search path from column i on, or nil. Empty entries are skipped.
+(def- find-in ((path str) (i i64) (name str)) -> (? str) (!fs-ro !exec)
+  (if (fx>= i (len path))
+    nil
+    (let* ((colon (string-find path ":" i)) (end (if (fx< colon 0) (len path) colon)) (file (cat (sub path i end) "/" name)))
+      (if (and (fx> end i) (executable-p file)) file (find-in path (fx+ end 1) name)))))
+
+;; Path of a system tool.
+(def- tool ((name str)) -> str (!fs-ro !exec)
+  (or (find-in "/usr/bin:/bin" 0 name) (error (cat "required tool not found: " name))))
+
+;; Path of a program given by path or by name. The result has a slash and starts with no dash.
+(def- program ((what str) (name str)) -> str (!fs-ro !exec)
+  (let ((found (cond ((fx< (string-find name "/" 0) 0) (find-in (or (sh/getenv "PATH") "/usr/bin:/bin") 0 name))
+                     ((executable-p name) name)
+                     (t nil))))
+    (cond
+      ((null found) (error (cat what " is no executable file: " name)))
+      ((string-eq-at found 0 "-") (cat "./" found))
+      (t found))))
+
+;; ---- Processes ----
+
+;; Row of a process in /proc, or "".
+(def- stat-row ((pid str)) -> str (!fs !try)
+  (proc-file (cat "/proc/" pid "/stat")))
+
+;; This process.
+(def- myself () -> core/Proc (!fs !try)
+  (or (core/parse-proc (stat-row "self")) (error "/proc is not available")))
+
+;; True while a process with this pid and start time runs.
+(def- alive-p ((pid str) (start str)) -> bool (!fs !try)
+  (and (not (equal start "")) (equal (core/alive-start (stat-row pid)) start)))
+
+;; Entry in the environment of the servers of a run, and start time of the run. All its processes are at least as young.
+(struct Mark (entry str) (since str))
+
+;; All processes among the names of /proc entries that are not older than a run, and those that have ended. The tagged ones
+;; have its mark in their environment, or are in known, which maps pids to start times.
+(def- processes ((names StrList) (mark Mark) (known StrMap) (acc Procs)) -> Procs (!fs !try)
+  (if (null names)
+    acc
+    (let* ((pid (car names)) (digit (and (fx>= (byte pid 0) 48) (fx<= (byte pid 0) 57)))
+           (p (core/parse-proc (if digit (stat-row pid) "")))
+           (start (if (null p) "" (core/proc-start p))))
+      (processes (cdr names) mark known
+        (cond ((null p) acc)
+              ((equal start "") (cons p acc))
+              ((fx< (int start) (int (mark-since mark))) acc)
+              ((or (equal (get-or known pid "") start) (core/tagged-p (proc-file (cat "/proc/" pid "/environ")) (mark-entry mark)))
+               (cons (core/tag p) acc))
+              (t (cons p acc)))))))
+
+;; Running processes of a server, and those of known that still run.
+(def- family ((mark Mark) (session str) (known StrMap)) -> Procs (!fs !try)
+  (core/family (processes (sys-readdir "/proc") mark known nil) session))
+
+;; Pids of those processes that still run.
+(def- running ((ps Procs) (acc StrList)) -> StrList (!fs !try)
+  (if (null ps) acc
+    (running (cdr ps) (if (alive-p (core/proc-pid (car ps)) (core/proc-start (car ps))) (cons (core/proc-pid (car ps)) acc) acc))))
+
+;; Add processes to a map of start times.
+(def- remember ((ps Procs) (known StrMap)) -> StrMap
+  (if (null ps) known (remember (cdr ps) (put known (core/proc-pid (car ps)) (core/proc-start (car ps))))))
+
+;; Command that sends a signal to pids via /usr/bin:/bin/kill (with POSIX sh builtin fallback), independent of PATH.
+(def- kill-cmd ((sig str) (pids StrList)) -> StrList (!fs-ro !exec)
+  (let ((k (find-in "/usr/bin:/bin" 0 "kill")))
+    (if (not (null k))
+      (append (list k "-s" sig) pids)
+      (append (list (tool "sh") "-c" "sig=$1; shift; kill -s \"$sig\" \"$@\"" "sh" sig) pids))))
+
+;; Send a signal to processes, unless there are none.
+(def- signal! ((sig str) (pids StrList)) -> bool (!fs-ro !exec)
+  (or (null pids) (progn (sh/exec-cmd (kill-cmd sig pids) "") t)))
+
+;; Sleep. Messages stay in the mailbox.
+(def- nap ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Wait up to ms milliseconds until none of the processes runs any more.
+(def- wait-gone ((ps Procs) (ms i64)) -> bool (!fs !try !actors)
+  (cond ((null (running ps nil)) t) ((fx<= ms 0) nil) (t (nap 10) (wait-gone ps (fx- ms 10)))))
+
+;; SIGKILL whatever is left of a server until a scan finds nothing.
+(def- kill-left! ((mark Mark) (session str) (known StrMap) (tries i64)) -> bool (!fs !exec !try !actors)
+  (let ((ps (family mark session known)))
+    (cond ((null ps) t)
+          ((fx<= tries 0) (error (cat "server processes survived SIGKILL: " (string-join (running ps nil) " "))))
+          (t (signal! "KILL" (running ps nil)) (wait-gone ps 1000) (kill-left! mark session (remember ps known) (fx- tries 1))))))
+
+;; Stop all processes of a server: SIGTERM, up to 10 seconds to exit, then SIGKILL. They are listed before the first
+;; signal, because one that has left the session and has another environment cannot be found once its parent is gone. known
+;; are those of an earlier list.
+(def- stop-server! ((mark Mark) (session str) (known StrMap)) -> bool (!fs !exec !try !actors)
+  (let ((ps (family mark session known)))
+    (signal! "TERM" (running ps nil))
+    (wait-gone ps 10000)
+    (kill-left! mark session (remember ps (map)) 20)))
+
+;; ---- Private directory and guard ----
+
+;; Names of the files that a run creates in its private directory.
+(def- scratch-files () -> StrList
+  (list "serve.sh" "alien-out.log" "alien-err.log" "vllm-out.log" "vllm-err.log"))
+
+;; Remove those files and the directory, which is opened without following a link. Returns nil when the directory is left.
+(def- remove-scratch! ((path str)) -> bool !fs
+  (let ((dir (fd-open path 576 0)))
+    (if (fx>= dir 0) (progn (unlink-all dir (scratch-files)) (fd-close dir)))
+    (let ((r (fd-unlinkat -100 path 512))) (or (fx= r 0) (fx= r -2)))))
+(def- unlink-all ((dir i64) (names StrList)) -> bool !fs
+  (or (null names) (progn (fd-unlinkat dir (car names) 0) (unlink-all dir (cdr names)))))
+
+;; True while all processes in a list of pid and start words run.
+(def- all-alive-p ((ids StrList)) -> bool (!fs !try)
+  (or (null ids) (null (cdr ids)) (and (alive-p (car ids) (cadr ids)) (all-alive-p (cddr ids)))))
+
+;; True when the first pid and start words name the running parent of this process. So no user can reach an internal mode.
+(def- from-parent-p ((ids StrList)) -> bool (!fs !try)
+  (and (not (null ids)) (not (null (cdr ids))) (equal (core/proc-parent (myself)) (car ids)) (alive-p (car ids) (cadr ids))))
+
+;; Guard loop: poll the benchmark process (first id) and its launchers. When one of them has died, kill the benchmark, stop
+;; the server and remove the private directory. The second pass finds a server that was forked, but not yet tagged, when
+;; the benchmark died.
+(def- watch ((mark Mark) (scratch str) (ids StrList)) -> i64 (!fs !exec !try !actors)
+  (if (all-alive-p ids)
+    (progn (nap 100) (watch mark scratch ids))
+    (progn (if (alive-p (car ids) (cadr ids)) (signal! "KILL" (list (car ids))))
+           (stop-server! mark "" (map))
+           (nap 200)
+           (stop-server! mark "" (map))
+           (if (remove-scratch! scratch) 0 1))))
+
+;; Guard entry: occupy any closed fd 0 or fd 2 inherited across O_CLOEXEC, create the private directory with mode 0700,
+;; print the pid, and watch.
+(def- guard-main ((entry str) (scratch str) (ids StrList)) -> i64 (!io !fs !exec !try !actors)
+  (progn
+    (rio/try-result (lambda () -> bool (progn (occupy-fd! 0) (occupy-fd! 2))))
+    (if (fx< (fd-mkdirat -100 scratch 448) 0)
+      1
+      (progn (rio/try-result (lambda () -> bool (write-stdout (cat (core/proc-pid (myself)) "\n"))))
+             (watch (make-mark entry (cadr ids)) scratch ids)))))
+
+;; Run body with the pid of a guard, which watches this process and its launchers. No server and no private directory
+;; outlives this call.
+(def- (with-guard a !e) ((mark Mark) (scratch str) (ids StrList) (body (fn (str) a !e))) -> a (!fs !exec !try !actors !e)
+  (let* ((h (proc-spawn (append (list (tool "setsid") (tool "env") "ALIEN_ACR_WORKERS=1" (cat "/proc/" (car ids) "/exe")
+                                      "--internal-guard" (mark-entry mark) scratch) ids)))
+         (pid (or (proc-read-line h) (progn (proc-wait h) (error (cat "cannot create the private directory " scratch))))))
+    (unwind-protect
+      (body pid)
+      (progn (stop-server! mark "" (map))
+             (if (not (remove-scratch! scratch)) (error (cat "cannot remove " scratch)))
+             (signal! "KILL" (list pid))
+             (proc-wait h)))))
+
+;; ---- HTTP client ----
+
+;; Milliseconds until a monotonic time in nanoseconds, or 0.
+(def- left-ms ((limit i64)) -> i64 !io
+  (let ((ns (fx- limit (net/acr-monotonic-ns)))) (if (fx> ns 0) (fx/ (fx+ ns 999999) 1000000) 0)))
+
+;; Monotonic time in ms milliseconds.
+(def- deadline ((ms i64)) -> i64 !io
+  (fx+ (net/acr-monotonic-ns) (fx* ms 1000000)))
+
+;; Why there is no response, and whether not one byte of it came.
+(struct Lost (why str) (silent bool))
+
+;; Read a response until it is complete or a time limit is over.
+(def- receive ((fd i64) (r core/Reader) (limit i64)) -> (res/Result core/Reply Lost) !io
+  (let* ((ms (left-ms limit)) (data (if (fx> ms 0) (net/acr-tcp-read-opt fd 65536 ms) nil)))
+    (if (null data)
+      (res/Err (make-lost "no complete response: timeout or connection reset" (and (fx> (left-ms limit) 0) (core/reader-fresh-p r))))
+      (match (if (equal data "") (core/finish r) (core/feed r data))
+        ((core/More next) (receive fd next limit))
+        ((core/Done reply) (res/Ok reply))
+        ((core/Fail e) (res/Err (make-lost (cat "malformed response: " e) (and (equal data "") (core/reader-fresh-p r)))))))))
+
+;; Send a request on an open connection and return its response.
+(def- converse ((fd i64) (wire str) (limit i64)) -> (res/Result core/Reply Lost) !io
+  (if (equal (net/acr-tcp-write-opt fd wire (left-ms limit)) (len wire))
+    (receive fd (core/reader-new) limit)
+    (res/Err (make-lost "cannot send the request" (fx> (left-ms limit) 0)))))
+
+;; Open connection of a client, or -1, and the response to its last request.
+(struct Turn (fd i64) (result (res/Result core/Reply str)))
+
+;; Send a request on the open connection fd, or on a new one if it is -1, and keep the connection when the server does. A
+;; server may close an idle connection at any time. If that has cost a request, it is sent once more on a new connection.
+(def- exchange ((port i64) (fd i64) (wire str) (limit i64)) -> Turn !io
+  (let ((conn (if (fx>= fd 0) fd (or (net/acr-tcp-connect-opt "127.0.0.1" port (left-ms limit)) -1))))
+    (if (fx< conn 0)
+      (make-turn -1 (res/Err "cannot connect"))
+      (match (converse conn wire limit)
+        ((res/Ok reply)
+         (if (core/reply-reusable reply)
+           (make-turn conn (res/Ok reply))
+           (progn (net/acr-tcp-close conn) (make-turn -1 (res/Ok reply)))))
+        ((res/Err lost)
+         (net/acr-tcp-close conn)
+         (if (and (fx>= fd 0) (lost-silent lost)) (exchange port -1 wire limit) (make-turn -1 (res/Err (lost-why lost)))))))))
+
+;; Send a request on a new connection, close it, and return the response.
+(def- single ((port i64) (wire str) (ms i64)) -> (res/Result core/Reply str) !io
+  (let ((r (exchange port -1 wire (deadline ms))))
+    (if (fx>= (turn-fd r) 0) (net/acr-tcp-close (turn-fd r)))
+    (turn-result r)))
+
+;; Send a request that must get a response with the given status, and return its body.
+(def- demand ((port i64) (what str) (wire str) (status i64)) -> str !io
+  (match (single port wire 60000)
+    ((res/Err e) (error (cat what ": " e)))
+    ((res/Ok reply)
+     (if (fx= (core/reply-status reply) status)
+       (core/reply-body reply)
+       (error (cat what ": status " (str (core/reply-status reply)) " instead of " (str status) ": "
+                   (let ((body (core/reply-body reply))) (core/excerpt (sub body 0 (if (fx> (len body) 500) 500 (len body)))))))))))
+
+;; ---- Load ----
+
+;; Messages to the main actor: the exit status of a server, a client that is ready or why it is not, and the durations in
+;; nanoseconds of the successful requests of a client with the number of the other ones.
+(data Note (Exited (status i64)) (Ready (bad (? str))) (Measured (ns (list i64)) (errors i64)))
+
+;; Time every request from sending it to the end of its response. Only status 200 is a success.
+(def- measure ((port i64) (fd i64) (wires StrList) (ns (list i64)) (errors i64)) -> Note !io
+  (if (null wires)
+    (progn (if (fx>= fd 0) (net/acr-tcp-close fd)) (Measured ns errors))
+    (let* ((start (net/acr-monotonic-ns))
+           (r (exchange port fd (car wires) (fx+ start 30000000000)))
+           (took (fx- (net/acr-monotonic-ns) start))
+           (ok (match (turn-result r) ((res/Ok reply) (fx= (core/reply-status reply) 200)) ((res/Err _e) nil))))
+      (measure port (turn-fd r) (cdr wires) (if ok (cons took ns) ns) (if ok errors (fx+ errors 1))))))
+
+;; Client: open the connection with a first request that is not measured, and wait. Then measure the other ones, or close
+;; the connection without any.
+(def- client ((port i64) (wires StrList) (to (pid Note))) -> bool (!io !actors)
+  (let* ((r (exchange port -1 (car wires) (deadline 30000)))
+         (bad (match (turn-result r)
+                ((res/Err e) e)
+                ((res/Ok reply) (if (fx= (core/reply-status reply) 200) nil (cat "status " (str (core/reply-status reply))))))))
+    (send to (Ready bad))
+    (let ((go (recv-match (sig (eq sig 'go))))) (send to (measure port (turn-fd r) (if go (cdr wires) nil) nil 0)))
+    t))
+
+;; Start the clients from number w down.
+(def- start-clients ((l core/Load) (port i64) (w i64) (to (pid Note)) (acc (list (pid sym)))) -> (list (pid sym)) (!io !actors)
+  (if (fx< w 0)
+    acc
+    (let* ((wires (core/worker-wires l port w)) ((p (pid sym)) (spawn (lambda () -> bool (client port wires to)) nil)))
+      (start-clients l port (fx- w 1) to (cons p acc)))))
+
+;; Wait until n clients are ready, and return why one of them is not, or nil.
+(def- await-clients ((n i64) (bad (? str))) -> (? str) !actors
+  (if (fx= n 0) bad (let ((why (recv-match ((Ready why) why)))) (await-clients (fx- n 1) (or bad why)))))
+
+;; Send a signal to all clients at once.
+(def- release ((clients (list (pid sym))) (sig sym)) -> bool !actors
+  (or (null clients) (progn (send (car clients) sig) (release (cdr clients) sig))))
+
+;; Put the first items of xs in front of ys, in any order.
+(def- prepend ((xs (list i64)) (ys (list i64))) -> (list i64)
+  (if (null xs) ys (prepend (cdr xs) (cons (car xs) ys))))
+
+;; Collect the measurements of n clients.
+(def- collect ((n i64) (ns (list i64)) (errors i64)) -> (pair i64 (list i64)) !actors
+  (if (fx= n 0)
+    (cons errors ns)
+    (let ((got (recv-match ((Measured more bad) (cons bad more)))))
+      (collect (fx- n 1) (prepend (cdr got) ns) (fx+ errors (car got))))))
+
+;; Put a load on a server and return its statistics. When a client is not ready, all of them close their connections.
+(def- drive ((port i64) (l core/Load) (hbm f64)) -> core/Stats (!io !actors)
+  (let* ((n (core/load-clients l)) ((me (pid Note)) (self)) (clients (start-clients l port (fx- n 1) me nil)) (bad (await-clients n nil))
+         (start (net/acr-monotonic-ns)) (_go (release clients (if (null bad) 'go 'stop))) (got (collect n nil 0))
+         (wall (fx- (net/acr-monotonic-ns) start)))
+    (if (not (null bad)) (error (cat (core/load-key l) ": first request of a client: " bad)))
+    (core/stats-of (cdr got) (car got) wall hbm)))
+
+;; ---- Servers ----
+
+;; What every step needs: settings, programs, private directory, mark of the servers, and pid of the guard.
+(struct Job (plan core/Plan) (alien str) (vllm str) (smi str) (scratch str) (mark Mark) (guard str))
+
+;; A server: its name in messages and in the names of its logs, port, seconds to start, environment, and command.
+(struct Server (name str) (file str) (port i64) (secs i64) (env StrList) (argv StrList))
+
+;; Raise when another server already listens on a port. It must not be measured.
+(def- check-port ((port i64)) -> bool !io
+  (let ((busy (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (or (null busy) (progn (net/acr-tcp-close busy) (error (cat "port " (str port) " is already in use"))))))
+
+;; Script that sends the output of a command to files, which needs the shell because every descriptor of this program is
+;; closed in its children. It holds no data: files and command are arguments.
+(def- serve-script () -> str
+  "out=$1 err=$2\nshift 2\nexec \"$@\" </dev/null >\"$out\" 2>\"$err\"\n")
+
+;; Write that script into the private directory (flags O_WRONLY, O_CREAT, O_EXCL and O_NOFOLLOW, mode 0600).
+(def- write-script ((scratch str)) -> bool !fs
+  (let ((fd (fd-open (cat scratch "/serve.sh") 77 384)))
+    (if (fx< fd 0) (error (cat "cannot write to " scratch ": " (errno fd))))
+    (let ((n (fd-pwrite fd (serve-script) 0)))
+      (fd-close fd)
+      (or (fx= n (len (serve-script))) (error (cat "cannot write to " scratch))))))
+
+;; Path of a log of a server. kind is out or err.
+(def- log-path ((job Job) (s Server) (kind str)) -> str
+  (cat (job-scratch job) "/" (server-file s) "-" kind ".log"))
+
+;; Command that starts a server in a new session, with the tag in its environment and its output in files. SHELLOPTS and
+;; BASHOPTS could change the script.
+(def- server-command ((job Job) (s Server)) -> StrList (!fs-ro !exec)
+  (append (list (tool "env") "-u" "SHELLOPTS" "-u" "BASHOPTS")
+    (append (server-env s)
+      (append (list (mark-entry (job-mark job)) (tool "setsid") (tool "sh") (cat (job-scratch job) "/serve.sh") (log-path job s "out") (log-path job s "err"))
+              (server-argv s)))))
+
+;; Send the exit status of a server when it ends.
+(def- await-exit ((h i64) (to (pid Note))) -> bool (!exec !actors)
+  (progn (send to (Exited (proc-wait h))) t))
+
+;; The only child of this process besides the guard.
+(def- child ((ps Procs) (parent str) (guard str)) -> core/Proc
+  (cond ((null ps) (error "cannot start the server"))
+        ((and (equal (core/proc-parent (car ps)) parent) (not (equal (core/proc-pid (car ps)) guard))) (car ps))
+        (t (child (cdr ps) parent guard))))
+
+;; Poll a server until it reports that it is healthy. While it loads, it may refuse connections or send any other response.
+(def- await-ready ((s Server) (p core/Proc) (limit i64) (cause str)) -> bool (!io !fs !try !actors)
+  (cond
+    ((not (alive-p (core/proc-pid p) (core/proc-start p))) (error "exited early"))
+    ((fx= (left-ms limit) 0) (error (cat "did not become ready within " (str (server-secs s)) " s: " cause)))
+    (t (match (single (server-port s) (core/get-request (server-port s) "/health") 2000)
+         ((res/Err e) (nap 100) (await-ready s p limit e))
+         ((res/Ok reply)
+          (or (fx= (core/reply-status reply) 200)
+              (progn (nap 100) (await-ready s p limit (cat "status " (str (core/reply-status reply)))))))))))
+
+;; Wait up to ms milliseconds for the end of a server and return true if it has ended.
+(def- ended-p ((p core/Proc) (ms i64)) -> bool (!fs !try !actors)
+  (cond ((not (alive-p (core/proc-pid p) (core/proc-start p))) t) ((fx<= ms 0) nil) (t (nap 10) (ended-p p (fx- ms 10)))))
+
+;; End of a log for an error message, or "".
+(def- log-tail ((job Job) (s Server) (kind str)) -> str (!fs !try)
+  (let* ((r (read-part (log-path job s kind) 2000 t)) (text (if (null r) "" (core/excerpt (cdr r)))))
+    (if (equal text "") "" (cat "\n  std" kind ": " text))))
+
+;; Start a server, wait for it, run body, and always stop it. Its processes are listed when it is ready, so that they are
+;; found even if it dies and leaves them behind. Errors come with the end of both logs. A server that has ended is the
+;; cause of every other error, and it must still run after body.
+(def- (with-server a !e) ((job Job) (s Server) (body (fn () a !e))) -> a (!io !fs !exec !try !actors !e)
+  (let* ((_free (check-port (server-port s)))
+         (h (proc-spawn (server-command job s)))
+         (p (child (processes (sys-readdir "/proc") (job-mark job) (map) nil) (core/proc-pid (myself)) (job-guard job)))
+         (session (core/proc-pid p))
+         ((me (pid Note)) (self))
+         (_waiter (spawn (lambda () -> bool (await-exit h me)) nil))
+         (ready (rio/try-result (lambda () -> bool (await-ready s p (deadline (fx* 1000 (server-secs s))) "no response"))))
+         (known (match ready ((res/Ok _t) (remember (family (job-mark job) session (map)) (map))) ((res/Err _e) (map))))
+         (r (match ready ((res/Ok _t) (rio/try-result body)) ((res/Err e) (res/Err e))))
+         (dead (ended-p p (match r ((res/Ok _v) 0) ((res/Err _e) 300)))))
+    (stop-server! (job-mark job) session known)
+    (let ((status (recv-match ((Exited status) status) ((:after 5000) -1))))
+      (match r
+        ((res/Ok v) (if dead (error (server-error job s (cat "exited early with status " (str status)))) v))
+        ((res/Err e) (error (server-error job s (if dead (cat "exited early with status " (str status)) e))))))))
+
+;; Error of a server with the end of its logs. It is not to blame for lost output.
+(def- server-error ((job Job) (s Server) (e str)) -> str (!fs !try)
+  (if (equal (sub e 0 (line-end e (len e))) (lost-output)) (lost-output)
+    (cat (server-name s) ": " (sub e 0 (line-end e (len e))) (log-tail job s "err") (log-tail job s "out"))))
+
+;; ---- Benchmark ----
+
+;; Used memory of GPU 0 in MB.
+(def- gpu-memory ((job Job)) -> f64 (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 30 nil (cons (job-smi job) (core/hbm-query)) "")))
+    (or (if (fx= (at r 0) 0) (core/parse-hbm (at r 1)) nil)
+        (error (cat "nvidia-smi gave no memory use (status " (str (at r 0)) "): " (core/excerpt (cat (at r 1) (at r 2))))))))
+
+;; Require that a server rejects every malformed AE01 frame.
+(def- check-malformed ((port i64) (frames (list (pair str str)))) -> bool !io
+  (or (null frames)
+      (progn (demand port (cat "malformed AE01 frame (" (car (car frames)) ")")
+                     (core/post-request port "/v1/embed/bin" "application/x-alien-embed" (cdr (car frames))) 400)
+             (check-malformed port (cdr frames)))))
+
+;; Put all loads on a server and print the statistics of each.
+(def- run-loads ((port i64) (hbm f64) (loads (list core/Load)) (acc Rows)) -> Rows (!io !fs !try !actors)
+  (if (null loads)
+    (reverse acc)
+    (let* ((l (car loads)) (stats (drive port l hbm)))
+      (say (cat "   " (core/load-key l) " " (core/console-json stats) "\n"))
+      (run-loads port hbm (cdr loads) (cons (cons (core/load-key l) stats) acc)))))
+
+;; Result of a check, or its error.
+(def- (checked a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Check and measure AlienEmbed. Returns its embedding of the first text and the statistics.
+(def- use-alien ((port i64) (job Job) (t200 StrList) (mixed StrList)) -> (pair (vec f64) Rows) (!io !fs !exec !try !actors)
+  (let* ((hbm (gpu-memory job)) (model (core/plan-model (job-plan job)))
+         (json (lambda ((format str)) -> str
+                 (demand port (cat format " request") (core/post-request port "/v1/embeddings" "application/json" (core/json-body model format (car t200))) 200)))
+         (_bad (check-malformed port (core/malformed-frames)))
+         (base64 (json "base64"))
+         (binary (demand port "AE01 request" (core/post-request port "/v1/embed/bin" "application/x-alien-embed" (core/ae01-request (car t200))) 200))
+         (ready (checked (core/alien-ready-line base64 binary (json "float") hbm))))
+    (say (car ready))
+    (cons (cdr ready) (run-loads port hbm (core/alien-loads model t200 mixed) nil))))
+
+;; Compare vLLM with the embedding of AlienEmbed and measure it. Returns the cosine and the statistics.
+(def- use-vllm ((port i64) (job Job) (alien (vec f64)) (t200 StrList) (mixed StrList)) -> (pair f64 Rows) (!io !fs !exec !try !actors)
+  (let* ((hbm (gpu-memory job)) (model (core/plan-model (job-plan job)))
+         (body (demand port "base64 request" (core/post-request port "/v1/embeddings" "application/json" (core/json-body model "base64" (car t200))) 200))
+         (ready (checked (core/vllm-ready-line alien body hbm))))
+    (say (car ready))
+    (cons (cdr ready) (run-loads port hbm (core/vllm-loads model t200 mixed) nil))))
+
+;; Seconds for a server to start.
+(def- start-secs ((p core/Plan) (default i64)) -> i64
+  (if (fx> (core/plan-ready p) 0) (core/plan-ready p) default))
+
+;; Run both servers one after the other and return the text of the results.
+(def- run-servers ((job Job) (t200 StrList) (mixed StrList)) -> str (!io !fs !exec !try !actors)
+  (let* ((p (job-plan job)) (alien-port (core/plan-alien-port p)) (vllm-port (core/plan-vllm-port p))
+         (_script (write-script (job-scratch job)))
+         ((alien (pair (vec f64) Rows))
+          (with-server job (make-server "AlienEmbed" "alien" alien-port (start-secs p 60) (core/alien-env p) (list (job-alien job)))
+            (lambda () -> (pair (vec f64) Rows) (use-alien alien-port job t200 mixed))))
+         ;; The driver needs a moment to free the memory of the GPU.
+         (_pause (nap 2000))
+         ((vllm (pair f64 Rows))
+          (with-server job (make-server "vLLM" "vllm" vllm-port (start-secs p 120) (core/vllm-env) (cons (job-vllm job) (core/vllm-argv p)))
+            (lambda () -> (pair f64 Rows) (use-vllm vllm-port job (car alien) t200 mixed)))))
+    (core/results-json (cdr alien) (car vllm) (cdr vllm))))
+
+;; Base directory for the private scratch directory. Avoids querying cwd when TMPDIR is unset or already absolute, and
+;; fails explicitly when a relative TMPDIR cannot be resolved via sys-getcwd instead of falling back to "/".
+(def- scratch-root () -> str (!fs-ro !exec !try)
+  (let* ((env-tmp (or (sh/getenv "TMPDIR") ""))
+         (tmp (if (equal env-tmp "") "/tmp" env-tmp)))
+    (if (string-eq-at tmp 0 "/")
+      tmp
+      (match (rio/try-result (lambda () -> str (sys-getcwd)))
+        ((res/Ok wd)
+         (if (string-eq-at wd 0 "/")
+           (sh/path-join wd tmp)
+           (error "cannot resolve relative TMPDIR: working directory is unavailable")))
+        ((res/Err _e) (error "cannot resolve relative TMPDIR: working directory is unavailable"))))))
+
+;; Run the benchmark and return its exit status. launchers are pid and start words of the processes above this one that
+;; wait for it. All that can be checked without a server is checked first.
+(def- bench ((p core/Plan) (launchers StrList)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((_stdio (guard-stdio!))
+         (out (core/plan-out p))
+         (_out (results-file out nil))
+         ;; Beyond the 64 connections, stopping the servers needs descriptors too.
+         (_limit (or (core/descriptors-admitted (proc-file "/proc/self/limits") 128) (error "the limit of open files must be at least 128")))
+         (t200 (read-corpus "--text-200" (core/plan-text-200 p))) (mixed (read-corpus "--text-mixed" (core/plan-text-mixed p)))
+         (alien (program "--alien-server" (core/plan-alien p))) (vllm (program "--vllm" (core/plan-vllm p))) (smi (program "nvidia-smi" "nvidia-smi"))
+         (_sh (tool "sh")) (_free (check-port (core/plan-alien-port p))) (_free2 (check-port (core/plan-vllm-port p)))
+         (me (myself)) (ids (cons (core/proc-pid me) (cons (core/proc-start me) launchers)))
+         (run (sh/rand-hex 12)) (mark (make-mark (cat "BENCH_ONLINE_HTTP_RUN=" run) (core/proc-start me)))
+         (scratch (sh/path-join (scratch-root) (cat "bench_online_http." run)))
+         (text (with-guard mark scratch ids
+                 (lambda ((guard str)) -> str (run-servers (make-job p alien vllm smi scratch mark guard) t200 mixed)))))
+    ;; fd-renameat2 inside results-file is the commit point: if fd-fsync or printing SAVED fails afterwards,
+    ;; this program exits 1 while keeping the published output file intact.
+    (results-file out text)
+    (say (cat "SAVED " out "\n"))
+    0))
+
+;; ---- Run under alien-run ----
+
+;; True when this program was compiled with --acr. Otherwise a listener has no port.
+(def- sockets-p () -> bool !io
+  (let ((l (net/acr-tcp-listen-opt 0)))
+    (if (or (null l) (fx= (cdr l) 0)) nil (progn (net/acr-tcp-close (car l)) t))))
+
+;; Running direct children of parent pid among /proc entries.
+(def- children-of ((names StrList) (parent str) (acc Procs)) -> Procs (!fs !try)
+  (if (null names)
+    acc
+    (let* ((pid (car names)) (digit (and (fx>= (byte pid 0) 48) (fx<= (byte pid 0) 57)))
+           (p (if digit (core/parse-proc (stat-row pid)) nil)))
+      (children-of (cdr names) parent
+        (if (and (not (null p)) (equal (core/proc-parent p) parent) (not (equal (core/proc-start p) "")))
+          (cons p acc)
+          acc)))))
+
+;; Running direct children of any process in ps among /proc entries.
+(def- children-of-all ((names StrList) (ps Procs) (acc Procs)) -> Procs (!fs !try)
+  (if (null ps) acc (children-of-all names (cdr ps) (children-of names (core/proc-pid (car ps)) acc))))
+
+;; Copy all lines of child h to stdout until EOF.
+(def- relay-lines ((h i64)) -> bool (!io !fs !exec !try)
+  (let ((line (proc-read-line h)))
+    (if (null line) t (progn (say (cat line "\n")) (relay-lines h)))))
+
+;; Synchronously stop and reap the child of relay, then wait for any guard/server grandchildren to finish cleanup.
+(def- stop-relay-child! ((h i64)) -> bool (!fs !exec !try !actors)
+  (let* ((names (sys-readdir "/proc"))
+         (kids (children-of names (core/proc-pid (myself)) nil))
+         (desc (children-of-all names kids nil)))
+    (unwind-protect
+      (progn (signal! "KILL" (running kids nil)) (wait-gone kids 5000))
+      (rio/try-result (lambda () -> i64 (proc-wait h))))
+    (if (not (null desc)) (wait-gone desc 20000))
+    t))
+
+;; Copy the output of a child line by line, and return its exit status. If writing to stdout fails before EOF,
+;; stop and reap the child synchronously before propagating the error.
+(def- relay ((h i64)) -> i64 (!io !fs !exec !try !actors)
+  (match (rio/try-result (lambda () -> bool (relay-lines h)))
+    ((res/Ok _done) (proc-wait h))
+    ((res/Err e) (progn (stop-relay-child! h) (error e)))))
+
+;; Recursively unlink every entry inside an open directory descriptor without following symlinks or querying cwd.
+(def- clear-dir-fd! ((dfd i64)) -> bool !fs
+  (let ((entries (fd-readdir dfd)))
+    (if (not (numberp entries)) (clear-dir-entries! dfd entries) nil)))
+(def- clear-dir-entries! ((dfd i64) (names StrList)) -> bool !fs
+  (if (null names)
+    t
+    (let* ((name (car names)) (st (fd-fstatat dfd name 1)))
+      (if (and (vecp st) (fx= (fxand (at st 3) 61440) 16384))
+        (let ((sub (fd-openat dfd name 576 0)))
+          (if (fx>= sub 0) (unwind-protect (clear-dir-fd! sub) (fd-close sub)))
+          (fd-unlinkat dfd name 512))
+        (fd-unlinkat dfd name 0))
+      (clear-dir-entries! dfd (cdr names)))))
+
+;; Identity of a private temporary directory created below an open parent descriptor.
+(struct Scratch (name str) (dev int) (ino int))
+
+;; Create a unique mode-0700 directory below pfd and return its name and (dev, ino).
+(def- mkdir-private-in ((pfd i64) (tries i64)) -> Scratch !fs
+  (if (fx<= tries 0)
+    (error "cannot create private temporary directory")
+    (let* ((name (cat "bench_online_http_bin." (sh/rand-hex 12)))
+           (rc (fd-mkdirat pfd name 448)))
+      (cond ((fx= rc -17) (mkdir-private-in pfd (fx- tries 1)))
+            ((fx< rc 0) (error (cat "cannot create private temporary directory: " (errno rc))))
+            (t (let ((dfd (fd-openat pfd name 576 0)))
+                 (if (fx< dfd 0)
+                   (error (cat "cannot open private temporary directory: " (errno dfd)))
+                   (unwind-protect
+                     (let ((st (fd-fstat dfd)))
+                       (if (vecp st) (make-scratch name (at st 0) (at st 1)) (error "cannot stat private temporary directory")))
+                     (fd-close dfd)))))))))
+
+;; Remove a private directory below pfd if it still exists with the same (dev, ino). Returns true when gone.
+(def- remove-private-in! ((pfd i64) (d Scratch)) -> bool !fs
+  (let ((dfd (fd-openat pfd (scratch-name d) 576 0)))
+    (cond ((fx= dfd -2) t)
+          ((fx< dfd 0) nil)
+          (t (let* ((st (fd-fstat dfd))
+                    (same (and (vecp st) (equal (at st 0) (scratch-dev d)) (equal (at st 1) (scratch-ino d)))))
+               (unwind-protect
+                 (if same (clear-dir-fd! dfd) nil)
+                 (fd-close dfd))
+               (if same
+                 (let ((r (fd-unlinkat pfd (scratch-name d) 512))) (or (fx= r 0) (fx= r -2)))
+                 nil))))))
+
+;; Run body with a fresh private mode-0700 directory below scratch-root, created and removed FD-relatively without
+;; querying cwd or invoking external shell helpers.
+(def- (with-private-dir a !e) ((body (fn (str) a !e))) -> a (!fs !exec !try !e)
+  (let* ((base (scratch-root))
+         (pfd (fd-open base 512 0)))
+    (if (fx< pfd 0) (error (cat "cannot open temporary directory root " base ": " (errno pfd))))
+    (unwind-protect
+      (let* ((d (mkdir-private-in pfd 8))
+             (path (sh/path-join base (scratch-name d)))
+             (r (rio/try-result (lambda () -> a (body path))))
+             (gone (remove-private-in! pfd d)))
+        (match r
+          ((res/Ok v) (if gone v (error (cat "cannot remove " path))))
+          ((res/Err e) (error e))))
+      (fd-close pfd))))
+
+;; Compile this program with sockets, run it with the same arguments, and return its exit status. It removes its file at
+;; once, so nothing is left behind if this process is killed later.
+(def- run-with-sockets ((args StrList)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((_stdio (guard-stdio!))
+         (script (or (sh/getenv "ALIEN_SCRIPT_PATH") "")) (rel "/bench/ml/embed/bench_online_http.aln")
+         (end (fx- (len script) (len rel)))
+         (root (if (and (fx>= end 0) (string-eq-at script end rel)) (sub script 0 end)
+                 (error "this program has no sockets: compile it with --acr, or run it with alien-run")))
+         (me (myself)) (parent (core/proc-parent me)))
+    (with-private-dir
+      (lambda ((dir str)) -> i64
+        (let* ((exe (cat dir "/bench_online_http"))
+               (r (sh/exec-cmd (list (cat root "/build/alien") "--acr" "--strict-types" "-O2" "--lib-dir" (cat root "/lib")
+                                     "--lib-dir" (cat root "/bench/ml/embed") "--file" script "--bin" exe) "")))
+          (if (not (fx= (at r 0) 0)) (error (cat "cannot compile " script "\n" (at r 2))))
+          (relay (proc-spawn (append (list exe "--internal-run" (core/proc-pid me) (core/proc-start me)
+                                           parent (core/alive-start (stat-row parent)) "--")
+                                     args))))))))
+
+;; Remove the file of this program, which run-with-sockets has made, and its directory.
+(def- remove-program () -> bool !fs
+  (let ((path (or (sys-readlink "/proc/self/exe") "")))
+    (if (equal (sh/basename path) "bench_online_http") (progn (sys-unlink path) (fd-unlinkat -100 (sh/dirname path) 512) t) nil)))
+
+;; ---- Entry ----
+
+;; Run a command line, below the given launchers, and return the exit status.
+(def- run ((args StrList) (launchers StrList)) -> i64 (!io !fs !exec !try !actors)
+  (match (core/parse-args args)
+    ((core/Bad msg) (complain (cat msg "; see --help") 2))
+    (cli (match (rio/try-result
+                  (lambda () -> i64
+                    (progn
+                      (guard-stdio!)
+                      (match cli
+                        ((core/Settings p) (if (sockets-p) (bench p launchers) (run-with-sockets args)))
+                        (_ (progn (say (core/help-text)) 0))))))
+           ((res/Ok status) status)
+           ((res/Err msg) (complain msg 1))))))
+
+;; Run the command line, or an internal mode if the parent of this process is this program too.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+  (let* ((args (cdr (sys-argv))) (mode (if (null args) "" (car args))))
+    (cond
+      ((and (equal mode "--internal-guard") (fx> (len args) 4) (from-parent-p (cddr (cdr args))))
+       (guard-main (nth 1 args) (nth 2 args) (cddr (cdr args))))
+      ((and (equal mode "--internal-run") (fx> (len args) 5) (from-parent-p (cdr args)))
+       (remove-program)
+       (run (cddr (cddr (cddr args))) (list (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args))))
+      (t (run args nil)))))

@@ -1,0 +1,1000 @@
+;;; bench/ml/embed/bench_online_http_core.aln -- Pure half of the online HTTP benchmark of AlienEmbed against vLLM.
+;;; Command line, corpora, JSON and AE01 requests, an incremental HTTP/1.1 response reader, checks of embeddings, latency
+;;; percentiles, the results JSON, rows of /proc and file size limits. Compiles with --caps none.
+;;; bench_online_http.aln performs the effects.
+
+(module bench_online_http_core
+  (import result :as res)
+  (import sjson :as j)
+  (import base64 :as b64)
+  (import http1_checked :as http)
+  (import unicode_utf8 :as utf8)
+  (export StrList
+          Plan plan-alien plan-vllm plan-model plan-text-200 plan-text-mixed plan-cuda plan-alien-port plan-vllm-port
+          plan-ready plan-out Cli Help Bad Settings parse-args help-text out-path-error
+          corpus json-body ae01-frame ae01-request malformed-frames get-request post-request
+          Load make-load load-key load-path load-type load-bodies load-clients load-requests alien-loads vllm-loads worker-wires
+          alien-env vllm-env vllm-argv hbm-query parse-hbm
+          Reader Reply reply-status reply-body reply-reusable Step More Done Fail reader-new reader-fresh-p feed finish
+          json-embedding json-floats ae01-embedding close-p norm cosine
+          select percentile Stats stats-of stats-json console-json fixed alien-ready-line vllm-ready-line results-json
+          excerpt limit-admits descriptors-admitted output-admits
+          Proc proc-pid proc-parent proc-start parse-proc tag alive-start family tagged-p)
+
+  (type StrList (list str))
+  (type StrMap (map str str))
+  (type Embedding (vec f64))
+
+  ;; ---- Command line ----
+
+  ;; Checked settings. Paths of programs and of the model cannot be taken for options.
+  (struct Plan (alien str) (vllm str) (model str) (text-200 str) (text-mixed str) (cuda str) (alien-port i64) (vllm-port i64)
+               (ready i64) (out str))
+
+  ;; Result of a command line.
+  (data Cli (Help) (Bad (msg str)) (Settings (plan Plan)))
+
+  ;; Every option with its default, which is the constant of the former Python program. --ready-timeout has two.
+  (def- defaults () -> StrMap
+    (map "--alien-server" "./ext/ml/embed/alien-embed-serve" "--vllm" "vllm" "--model-dir" "./models/qwen3-embed-0.6b"
+         "--text-200" "./bench/ml/embed/data/text_200.txt" "--text-mixed" "./bench/ml/embed/data/text_mixed.txt"
+         "--cuda-libs" "./ext/ml/embed:/usr/local/cuda/lib64" "--alien-port" "18081" "--vllm-port" "18082"
+         "--ready-timeout" "" "--out" "./bench/ml/embed/online_http_results.json"))
+
+  ;; Decimal integer from 1 to hi in the digits of a text from column i, or -1.
+  (def- integer-in ((s str) (i i64) (acc i64) (hi i64)) -> i64
+    (if (fx= i (len s))
+      (if (and (fx> i 0) (fx>= acc 1)) acc -1)
+      (let* ((d (fx- (byte s i) 48)) (next (fx+ (fx* acc 10) d)))
+        (if (or (fx< d 0) (fx> d 9) (fx> next hi)) -1 (integer-in s (fx+ i 1) next hi)))))
+
+  ;; True for text that JSON can hold.
+  (def- utf8-p ((s str)) -> bool
+    (fx= (utf8/valid-to s 0 (len s)) (len s)))
+
+  ;; True when s holds any ASCII control byte (< 32 or 127), including NUL, CR and LF.
+  (def- has-ctl-p ((s str) (i i64)) -> bool
+    (and (fx< i (len s))
+         (let ((b (byte s i)))
+           (or (fx< b 32) (fx= b 127) (has-ctl-p s (fx+ i 1))))))
+
+  ;; Index of the last "/" at or before i, or -1.
+  (def- last-slash ((s str) (i i64)) -> i64
+    (if (or (fx< i 0) (fx= (byte s i) 47)) i (last-slash s (fx- i 1))))
+
+  ;; Syntactic error for an unusable --out path (checked before walking any directory or starting any server), or nil.
+  (def out-path-error ((path str)) -> (? str)
+    (let ((n (len path)))
+      (cond ((fx= n 0) "--out must not be empty")
+            ((has-ctl-p path 0) "--out must not contain control characters")
+            ((not (utf8-p path)) "--out is not valid UTF-8")
+            ((fx= (byte path (fx- n 1)) 47) "--out must name a file, not a directory")
+            (t (let* ((sl (last-slash path (fx- n 1)))
+                      (base (if (fx< sl 0) path (sub path (fx+ sl 1) n))))
+                 (if (or (equal base ".") (equal base "..")) "--out must name a file, not . or .." nil))))))
+
+  ;; Path that starts with no dash.
+  (def- plain-path ((path str)) -> str
+    (if (string-eq-at path 0 "-") (cat "./" path) path))
+
+  ;; Check the values of all options.
+  (def- check-settings ((given StrMap)) -> Cli
+    (let* ((value (lambda ((name str)) -> str (map-get-or given name (map-get-or (defaults) name ""))))
+           (alien-port (integer-in (value "--alien-port") 0 0 65535)) (vllm-port (integer-in (value "--vllm-port") 0 0 65535))
+           (ready (if (has given "--ready-timeout") (integer-in (value "--ready-timeout") 0 0 86400) 0))
+           (model (value "--model-dir")) (out (value "--out")) (bad-out (out-path-error out)))
+      (cond
+        ((fx< alien-port 0) (Bad "--alien-port must be an integer from 1 to 65535"))
+        ((fx< vllm-port 0) (Bad "--vllm-port must be an integer from 1 to 65535"))
+        ((fx< ready 0) (Bad "--ready-timeout must be an integer from 1 to 86400"))
+        ((not (utf8-p model)) (Bad "--model-dir is not valid UTF-8"))
+        ((not (null bad-out)) (Bad bad-out))
+        (t (Settings (make-plan (plain-path (value "--alien-server")) (value "--vllm") (plain-path model) (value "--text-200")
+                                (value "--text-mixed") (value "--cuda-libs") alien-port vllm-port ready out))))))
+
+  ;; Collect "--name VALUE" and "--name=VALUE". An error anywhere wins over help.
+  (def- scan-args ((args StrList) (given StrMap) (wants-help bool)) -> Cli
+    (if (null args)
+      (match (check-settings given)
+        ((Bad msg) (Bad msg))
+        ((Settings p) (if wants-help (Help) (Settings p)))
+        ((Help) (Help)))
+      (let* ((arg (car args)) (rest (cdr args)) (eq-at (string-find arg "=" 0)) (joined (fx>= eq-at 0))
+             (flag (if joined (sub arg 0 eq-at) arg))
+             (value (if joined (sub arg (fx+ eq-at 1) (len arg)) (list-head-or rest ""))))
+        (cond
+          ((or (equal arg "--help") (equal arg "-h")) (scan-args rest given t))
+          ((not (has (defaults) flag)) (Bad (cat "unknown argument " (format-sexp arg))))
+          ((has given flag) (Bad (cat "repeated option " flag)))
+          ((or (equal value "") (and (not joined) (string-eq-at value 0 "-"))) (Bad (cat "missing value of " flag)))
+          (t (scan-args (if joined rest (cdr rest)) (put given flag value) wants-help))))))
+
+  ;; Parse the arguments after the program name.
+  (def parse-args ((args StrList)) -> Cli
+    (scan-args args (map) nil))
+
+  ;; Help text.
+  (def help-text () -> str
+    (cat "usage: bench_online_http.aln [-h] [OPTION]...\n\n"
+         "Benchmark the AlienEmbed server against vLLM over HTTP/1.1 on GPU 0, one after the other.\n\n"
+         "  -h, --help               show this help and exit\n"
+         "  --alien-server PROGRAM   AlienEmbed server; default ./ext/ml/embed/alien-embed-serve\n"
+         "  --vllm PROGRAM           vLLM command; default vllm\n"
+         "  --model-dir DIR          checkpoint of both servers; default ./models/qwen3-embed-0.6b\n"
+         "  --text-200 FILE          texts, one per line; default ./bench/ml/embed/data/text_200.txt\n"
+         "  --text-mixed FILE        texts of mixed length; default ./bench/ml/embed/data/text_mixed.txt\n"
+         "  --cuda-libs PATHS        LD_LIBRARY_PATH of AlienEmbed; default ./ext/ml/embed:/usr/local/cuda/lib64\n"
+         "  --alien-port PORT        port of AlienEmbed on 127.0.0.1; default 18081\n"
+         "  --vllm-port PORT         port of vLLM on 127.0.0.1; default 18082\n"
+         "  --ready-timeout SECONDS  time for a server to start; default 60 for AlienEmbed and 120 for vLLM\n"
+         "  --out FILE               results JSON, replaced atomically, mode 0644 less the umask; default\n"
+         "                           ./bench/ml/embed/online_http_results.json. Its directory must exist and be writable.\n"
+         "                           No directory of the path may be a symbolic link, and each must be readable\n\n"
+         "A value that starts with a dash must be given as --out=-x. A program without a slash is looked up in PATH.\n"
+         "Repeated options are errors. Relative paths start at the working directory. nvidia-smi must be in PATH.\n\n"
+         "exit status: 0 success; 1 a failed server, check or write; 2 a bad command line\n"))
+
+  ;; ---- Corpora ----
+
+  ;; Length of the line boundary of str.splitlines at byte i, or 0. The blank line inside CR LF is dropped later.
+  (def- boundary ((s str) (i i64)) -> i64
+    (let ((b (byte s i)))
+      (cond ((or (and (fx>= b 10) (fx<= b 13)) (and (fx>= b 28) (fx<= b 30))) 1)
+            ((fx= b 194) (if (fx= (byte s (fx+ i 1)) 133) 2 0))
+            ((fx= b 226) (let ((c (fx- (utf8/dec s i (len s)) 3))) (if (or (fx= c 65856) (fx= c 65864)) 3 0)))
+            (t 0))))
+
+  ;; True when the characters from byte i to end are all white space as for str.strip.
+  (def- blank-p ((s str) (i i64) (end i64)) -> bool
+    (or (fx>= i end)
+        (let* ((d (utf8/dec s i end)) (cp (fxshr d 3)))
+          (and (or (fx= cp 32) (and (fx>= cp 9) (fx<= cp 13)) (and (fx>= cp 28) (fx<= cp 31)) (fx= cp 133) (fx= cp 160) (fx= cp 5760)
+                   (and (fx>= cp 8192) (fx<= cp 8202)) (fx= cp 8232) (fx= cp 8233) (fx= cp 8239) (fx= cp 8287) (fx= cp 12288))
+               (blank-p s (fx+ i (fxand d 7)) end)))))
+
+  ;; Lines that are not blank. The current one started at byte start.
+  (def- lines-from ((s str) (start i64) (i i64) (acc StrList)) -> StrList
+    (let* ((end-p (fx>= i (len s))) (skip (if end-p 1 (boundary s i))))
+      (if (fx= skip 0)
+        (lines-from s start (fx+ i 1) acc)
+        (let ((lines (if (blank-p s start i) acc (cons (sub s start i) acc))))
+          (if end-p (reverse lines) (lines-from s (fx+ i skip) (fx+ i skip) lines))))))
+
+  ;; Texts of a corpus file, split like str.splitlines, without the blank ones.
+  (def corpus ((text str)) -> (res/Result StrList str)
+    (if (not (utf8-p text))
+      (res/Err "is not valid UTF-8")
+      (let ((lines (lines-from text 0 0 nil))) (if (null lines) (res/Err "holds no text") (res/Ok lines)))))
+
+  ;; ---- Request bodies ----
+
+  ;; JSON escape \uXXXX of a UTF-16 code unit.
+  (def- unit-escape ((u i64)) -> str
+    (let ((digit (lambda ((shift i64)) -> str (let ((i (fxand (fxshr u shift) 15))) (sub "0123456789abcdef" i (fx+ i 1))))))
+      (cat "\\u" (digit 12) (digit 8) (digit 4) (digit 0))))
+
+  ;; JSON escape of a character that needs one.
+  (def- char-escape ((cp i64)) -> str
+    (case cp
+      (34 "\\\"") (92 "\\\\") (10 "\\n") (13 "\\r") (9 "\\t") (12 "\\f") (8 "\\b")
+      (else (if (fx< cp 65536) (unit-escape cp)
+              (let ((v (fx- cp 65536))) (cat (unit-escape (fx+ 55296 (fxshr v 10))) (unit-escape (fx+ 56320 (fxand v 1023)))))))))
+
+  ;; Append valid UTF-8 from byte i on as the rest of a JSON string of ASCII characters.
+  (def- push-ascii ((s str) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str (strbuf-push-byte! out 34))
+      (let ((b (byte s i)))
+        (if (and (fx>= b 32) (fx< b 127) (not (fx= b 34)) (not (fx= b 92)))
+          (push-ascii s (fx+ i 1) (strbuf-push-byte! out b))
+          (let ((d (utf8/dec s i (len s))))
+            (if (fx< d 0) (error "text is not valid UTF-8"))
+            (push-ascii s (fx+ i (fxand d 7)) (strbuf-push-str! out (char-escape (fxshr d 3)))))))))
+
+  ;; JSON string with only ASCII characters, as from json.dumps.
+  (def- quoted ((s str)) -> str
+    (push-ascii s 0 (strbuf-push-byte! (strbuf-new (fx+ (len s) 16)) 34)))
+
+  ;; Body of an OpenAI embedding request, byte for byte that of json.dumps. format is base64 or float.
+  (def json-body ((model str) (format str) (text str)) -> str
+    (cat "{\"model\": " (quoted model) ", \"input\": " (quoted text) ", \"encoding_format\": \"" format "\"}"))
+
+  ;; Header and descriptors of an AE01 frame. A descriptor has item flags, dimension, text offset and length, and image
+  ;; offset and length. flags, items and size are header fields, and texts gives the descriptors.
+  (def- push-header ((flags i64) (items i64) (size i64) (iflags i64) (off i64) (texts StrList) (out !strbuf)) -> str
+    (push-descriptors iflags off texts
+      (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! out "AE01") flags) items) size)))
+  (def- push-descriptors ((iflags i64) (off i64) (texts StrList) (out !strbuf)) -> str
+    (if (null texts)
+      (strbuf-to-str out)
+      (let ((n (len (car texts))))
+        (push-descriptors iflags (fx+ off n) (cdr texts)
+          (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! out iflags) 1024) off) n) 0) 0)))))
+
+  ;; AE01 frame of texts, or an error when a field does not fit into 32 bits.
+  (def ae01-frame ((texts StrList)) -> (res/Result str str)
+    (let ((payload (bytes-concat texts)))
+      (if (or (fx> (len payload) 4294967295) (fx> (length texts) 4294967295))
+        (res/Err "texts exceed the 32-bit fields of AE01")
+        (res/Ok (cat (push-header 0 (length texts) (len payload) 0 0 texts (strbuf-new 64)) payload)))))
+
+  ;; AE01 frame of one text. The corpora are far below 4 GiB.
+  (def ae01-request ((text str)) -> str
+    (match (ae01-frame (list text)) ((res/Ok frame) frame) ((res/Err e) (error e))))
+
+  ;; Frames that a server must reject with status 400, by what is wrong with them. The first is that of the Python program.
+  (def malformed-frames () -> (list (pair str str))
+    (let* ((good (ae01-request "malformed")) (n (len good)) (patched (lambda ((i i64) (v i64)) -> str (bytes-patch-u32 good i v))))
+      (list (cons "unknown magic" "BAD_MAGIC_12345678")
+            (cons "empty frame" "")
+            (cons "cut header" (sub good 0 15))
+            (cons "other version" (cat "AE02" (sub good 4 n)))
+            (cons "nonzero flags" (patched 4 1))
+            (cons "no items" (push-header 0 0 0 0 0 nil (strbuf-new 16)))
+            (cons "too many items" (patched 8 4294967295))
+            (cons "payload size too small" (patched 12 (fx- n 41)))
+            (cons "payload size too large" (patched 12 4294967295))
+            (cons "cut payload" (sub good 0 (fx- n 1)))
+            (cons "trailing byte" (cat good "x"))
+            (cons "nonzero item flags" (patched 16 1))
+            (cons "text outside the payload" (patched 24 1))
+            (cons "text offset near 2^32" (patched 24 4294967295))
+            (cons "empty text" (patched 28 0)))))
+
+  ;; ---- Requests ----
+
+  ;; Request for a path without a body.
+  (def get-request ((port i64) (path str)) -> str
+    (cat "GET " path " HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"))
+
+  ;; Request with a body on a connection that stays open.
+  (def post-request ((port i64) (path str) (type str) (body str)) -> str
+    (cat "POST " path " HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: keep-alive"
+         "\r\nContent-Type: " type "\r\nContent-Length: " (str (len body)) "\r\n\r\n" body))
+
+  ;; Load on a server: key of the results, target, content type, bodies in turn, clients and requests of all clients.
+  (struct Load (key str) (path str) (type str) (bodies (vec str)) (clients i64) (requests i64))
+
+  ;; Embedding of f applied to all texts.
+  (def- bodies-of ((f (fn (str) str)) (texts StrList) (acc StrList)) -> (vec str)
+    (if (null texts) (apply vec (reverse acc)) (bodies-of f (cdr texts) (cons (funcall f (car texts)) acc))))
+
+  ;; Loads that both servers get, with a prefix of their keys. The JSON of both is the same.
+  (def- json-load ((prefix str) (name str) (model str) (format str) (texts StrList) (clients i64) (requests i64)) -> Load
+    (make-load (cat prefix name) "/v1/embeddings" "application/json"
+               (bodies-of (lambda ((text str)) -> str (json-body model format text)) texts nil) clients requests))
+  (def- common-loads ((prefix str) (model str) (t200 StrList) (mixed StrList)) -> (list Load)
+    (list (json-load prefix "_json_b64_200_c64" model "base64" t200 64 1024)
+          (json-load prefix "_json_b64_mix_c64" model "base64" mixed 64 1024)
+          (json-load prefix "_json_flt_200_c64" model "float" t200 64 512)))
+
+  ;; Loads of AlienEmbed in order.
+  (def alien-loads ((model str) (t200 StrList) (mixed StrList)) -> (list Load)
+    (append (common-loads "alien" model t200 mixed)
+      (list (make-load "alien_ae01_bin_200_c64" "/v1/embed/bin" "application/x-alien-embed" (bodies-of ae01-request t200 nil) 64 1024)
+            (json-load "alien" "_json_b64_200_c1" model "base64" t200 1 64))))
+
+  ;; Loads of vLLM in order.
+  (def vllm-loads ((model str) (t200 StrList) (mixed StrList)) -> (list Load)
+    (append (common-loads "vllm" model t200 mixed) (list (json-load "vllm" "_json_b64_200_c1" model "base64" t200 1 64))))
+
+  ;; Complete requests of client w: first the one before the measurement, then every clients-th one from number w.
+  (def worker-wires ((l Load) (port i64) (w i64)) -> StrList
+    (let* ((bodies (load-bodies l)) (clients (load-clients l))
+           (wire (lambda ((i i64)) -> str (post-request port (load-path l) (load-type l) (at bodies (fxmod i (len bodies))))))
+           (last (fx+ w (fx* clients (fx- (fx/ (fx- (fx+ (load-requests l) (fx- clients 1)) w) clients) 1)))))
+      (cons (wire w) (wires-back wire w clients last nil))))
+
+  ;; Requests from number i down to number lo in steps, in ascending order.
+  (def- wires-back ((wire (fn (i64) str)) (lo i64) (step i64) (i i64) (acc StrList)) -> StrList
+    (if (fx< i lo) acc (wires-back wire lo step (fx- i step) (cons (funcall wire i) acc))))
+
+  ;; ---- Children ----
+
+  ;; Settings of the environment of AlienEmbed.
+  (def alien-env ((p Plan)) -> StrList
+    (list "CUDA_VISIBLE_DEVICES=0" (cat "LD_LIBRARY_PATH=" (plan-cuda p)) "AE_MODE=serve" (cat "AE_PORT=" (str (plan-alien-port p)))
+          "AE_ACCEPTORS=4" "ALIEN_ACR_WORKERS=16" (cat "AE_MODEL_DIR=" (plan-model p)) (cat "AE_TOK_FILE=" (plan-model p) "/qwen3.tiktoken")))
+
+  ;; Settings of the environment of vLLM.
+  (def vllm-env () -> StrList
+    (list "CUDA_VISIBLE_DEVICES=0"))
+
+  ;; Arguments of vLLM.
+  (def vllm-argv ((p Plan)) -> StrList
+    (list "serve" (plan-model p) "--runner" "pooling" "--dtype" "bfloat16" "--max-num-batched-tokens" "16384" "--max-num-seqs" "256"
+          "--no-enable-prefix-caching" "--gpu-memory-utilization" "0.85" "--port" (str (plan-vllm-port p)) "--host" "127.0.0.1"))
+
+  ;; Arguments of nvidia-smi for the used memory of GPU 0.
+  (def hbm-query () -> StrList
+    (list "-i" "0" "--query-gpu=memory.used" "--format=csv,noheader,nounits"))
+
+  ;; Used memory in MB from the answer of nvidia-smi, or nil.
+  (def parse-hbm ((out str)) -> (? f64)
+    (let* ((end (if (and (fx> (len out) 0) (fx= (byte out (fx- (len out) 1)) 10)) (fx- (len out) 1) (len out)))
+           (n (integer-in (sub out 0 end) 0 0 1000000000)))
+      (cond ((fx> n 0) (f64 n)) ((equal (sub out 0 end) "0") 0.0) (t nil))))
+
+  ;; ---- Responses ----
+
+  ;; Status and body of a complete response, and whether the connection can carry another request.
+  (struct Reply (status i64) (body str) (reusable bool))
+
+  ;; Position in a response. phase is 'head, 'fixed (Content-Length), 'close (up to the end of the connection), or a part of
+  ;; the chunked coding: 'size, 'data, 'crlf (behind data) or 'last (behind the last chunk). held is the end of the input
+  ;; that must be looked at again. left is the number of missing bytes, or of skipped interim responses in the header.
+  ;; parts holds the reversed pieces of the header or body, and size is the sum of their lengths.
+  (struct Reader (phase sym) (held str) (left i64) (parts StrList) (size i64) (status i64) (reusable bool))
+
+  ;; Result of more input. Each byte is looked at a bounded number of times, however the input is cut.
+  (data Step (More (reader Reader)) (Done (reply Reply)) (Fail (why str)))
+
+  ;; Largest accepted header section with its blank line, body, and line with the size of a chunk.
+  (defmacro max-head () 65536)
+  (defmacro max-body () 67108864)
+  (defmacro max-size-line () 256)
+
+  ;; Reader before the first byte.
+  (def reader-new () -> Reader
+    (make-reader 'head "" 0 nil 0 0 nil))
+
+  ;; True before the first byte.
+  (def reader-fresh-p ((r Reader)) -> bool
+    (and (eq (reader-phase r) 'head) (fx= (reader-size r) 0) (fx= (reader-left r) 0)))
+
+  ;; Same position in the body with other input state.
+  (def- advance ((r Reader) (phase sym) (held str) (left i64) (parts StrList) (size i64)) -> Reader
+    (make-reader phase held left parts size (reader-status r) (reader-reusable r)))
+
+  ;; Complete response. Bytes behind it belong to no request, so that the connection is out of step.
+  (def- complete ((r Reader) (parts StrList) (rest i64)) -> Step
+    (if (fx> rest 0)
+      (Fail "bytes behind the response")
+      (Done (make-reply (reader-status r) (bytes-concat (reverse parts)) (reader-reusable r)))))
+
+  ;; Next input of a response.
+  (def feed ((r Reader) (data str)) -> Step
+    (case (reader-phase r)
+      (head (feed-head r data))
+      (fixed (feed-fixed r data 0))
+      (close (let ((size (fx+ (reader-size r) (len data))))
+               (if (fx> size (max-body)) (Fail "body is larger than 64 MiB")
+                 (More (advance r 'close "" 0 (cons data (reader-parts r)) size)))))
+      (else (feed-chunked r (reader-phase r) (cat (reader-held r) data) 0 (reader-left r) (reader-parts r) (reader-size r)))))
+
+  ;; End of the connection. Only a body without a length may end there.
+  (def finish ((r Reader)) -> Step
+    (cond ((eq (reader-phase r) 'close) (complete r (reader-parts r) 0))
+          ((reader-fresh-p r) (Fail "connection closed without a response"))
+          (t (Fail "connection closed inside a response"))))
+
+  ;; Look for the end of the header section in new input and the last three bytes before it.
+  (def- feed-head ((r Reader) (data str)) -> Step
+    (let* ((probe (cat (reader-held r) data)) (n (len probe)) (found (string-find probe "\r\n\r\n" 0))
+           (before (fx- (reader-size r) (len (reader-held r)))) (size (if (fx< found 0) (fx+ before n) (fx+ before (fx+ found 4)))))
+      (cond ((fx> size (max-head)) (Fail "header section is larger than 64 KiB"))
+            ((fx< found 0)
+             (More (make-reader 'head (sub probe (if (fx> n 3) (fx- n 3) 0) n) (reader-left r) (cons data (reader-parts r)) size 0 nil)))
+            (t (let ((text (bytes-concat (reverse (cons data (reader-parts r))))))
+                 (start-body (sub text 0 size) (sub text size (len text)) (reader-left r)))))))
+
+  ;; Column behind the blanks of a header field value.
+  (def- skip-blanks ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-blanks s (fx+ i 1) end) i))
+
+  ;; Column behind the last byte that is no blank.
+  (def- trim-end ((s str) (lo i64) (end i64)) -> i64
+    (if (and (fx> end lo) (or (fx= (byte s (fx- end 1)) 32) (fx= (byte s (fx- end 1)) 9))) (trim-end s lo (fx- end 1)) end))
+
+  ;; Index of the first "," in s[i..end), or end.
+  (def- find-comma ((s str) (i i64) (end i64)) -> i64
+    (cond ((fx>= i end) end)
+          ((fx= (byte s i) 44) i)
+          (t (find-comma s (fx+ i 1) end))))
+
+  ;; True when the comma-separated list from i to end has a token. Strictly linear within [i, end).
+  (def- token-in-p ((s str) (i i64) (end i64) (token str)) -> bool
+    (let* ((stop (find-comma s i end))
+           (lo (skip-blanks s i stop)) (hi (trim-end s lo stop)))
+      (or (and (fx= (fx- hi lo) (len token)) (string-eq-at s lo token))
+          (and (fx< stop end) (token-in-p s (fx+ stop 1) end token)))))
+
+  ;; True when some Connection field of a header section in lower case, from column i on, has a token.
+  (def- connection-p ((head str) (i i64) (token str)) -> bool
+    (let ((at-name (string-find head "\r\nconnection:" i)))
+      (if (fx< at-name 0)
+        nil
+        (let* ((start (fx+ at-name 13)) (crlf (string-find head "\r\n" start)) (end (if (fx< crlf 0) (len head) crlf)))
+          (or (token-in-p head start end token) (and (fx>= crlf 0) (connection-p head crlf token)))))))
+
+  ;; True when the server closes the connection behind a response with this header section (RFC 9112, section 9.3).
+  (def close-p ((head str)) -> bool
+    (let ((low (bytes-ascii-downcase head)))
+      (or (connection-p low 0 "close") (and (string-eq-at low 0 "http/1.0") (not (connection-p low 0 "keep-alive"))))))
+
+  ;; Check a header section with the verified RFC 9112 validator and read on behind it. seen counts interim responses.
+  (def- start-body ((head str) (rest str) (seen i64)) -> Step
+    (let* ((n (len head)) (flags (fx+ (http/http1-flag-allow-http10) (http/http1-flag-allow-obs-text)))
+           ((bytes u8-vec) (u8-vec-copy-str (u8-vec-make n 0) 0 head))
+           ((meta !i64-vec) (http/http1-validate-response-into bytes 0 n flags 1000 (max-head) (max-body) (http/http1-meta-new)))
+           (status (http/http1-meta-status-or-mlen meta)) (mode (http/http1-meta-body-mode meta)) (size (http/http1-meta-content-length meta)))
+      (cond
+        ((fx< (http/http1-meta-rc meta) 0)
+         (match (http/http1-validate-response-checked bytes 0 n flags 1000 (max-head) (max-body))
+           ((res/Err e) (Fail e))
+           ((res/Ok _n) (Fail "malformed header section"))))
+        ((fx= status 101) (Fail "unexpected status 101"))
+        ((and (fx< status 200) (fx>= seen 16)) (Fail "too many interim responses"))
+        ((fx< status 200)
+         (let ((next (make-reader 'head "" (fx+ seen 1) nil 0 0 nil))) (if (equal rest "") (More next) (feed-head next rest))))
+        (t (let ((r (make-reader 'fixed "" size nil 0 status (not (or (fx= mode (http/http1-body-close)) (close-p head))))))
+             (cond ((fx= mode (http/http1-body-cl)) (feed-fixed r rest 0))
+                   ((fx= mode (http/http1-body-chunked)) (feed-chunked r 'size rest 0 0 nil 0))
+                   ((fx= mode (http/http1-body-close)) (feed (advance r 'close "" 0 nil 0) rest))
+                   (t (complete r nil (len rest)))))))))
+
+  ;; Take the missing bytes of a body of known length.
+  (def- feed-fixed ((r Reader) (data str) (pos i64)) -> Step
+    (let* ((left (reader-left r)) (have (fx- (len data) pos)))
+      (if (fx>= have left)
+        (complete r (cons (sub data pos (fx+ pos left)) (reader-parts r)) (fx- have left))
+        (More (advance r 'fixed "" (fx- left have) (cons (sub data pos (len data)) (reader-parts r)) 0)))))
+
+  ;; End of a token (1*tchar) starting at i within [i, end).
+  (def- scan-token ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (http/http1-tchar? (byte s i))) (scan-token s (fx+ i 1) end) i))
+
+  ;; End of a quoted-string just past its closing DQUOTE, starting after the opening DQUOTE at i, or -1.
+  ;; Accepts RFC 9110 Section 5.6.4 qdtext and quoted-pair (including obs-text 0x80..0xff); rejects CTLs other than HTAB.
+  (def- scan-qstr ((s str) (i i64) (end i64)) -> i64
+    (if (fx>= i end)
+      -1
+      (let ((b (byte s i)))
+        (cond ((fx= b 34) (fx+ i 1))
+              ((fx= b 92)
+               (if (or (fx>= (fx+ i 1) end) (not (http/http1-field-val-byte? (byte s (fx+ i 1)) t)))
+                 -1
+                 (scan-qstr s (fx+ i 2) end)))
+              ((http/http1-field-val-byte? b t) (scan-qstr s (fx+ i 1) end))
+              (t -1)))))
+
+  ;; End of one RFC 9112 section 7.1.1 chunk-ext: BWS ";" BWS 1*tchar [ BWS "=" BWS ( 1*tchar / quoted-string ) ], or -1.
+  (def- scan-chunk-ext ((s str) (i i64) (end i64)) -> i64
+    (let ((semi (skip-blanks s i end)))
+      (if (or (fx>= semi end) (not (fx= (byte s semi) 59)))
+        -1
+        (let* ((ns (skip-blanks s (fx+ semi 1) end)) (ne (scan-token s ns end)))
+          (cond ((fx<= ne ns) -1)
+                ((fx= ne end) end)
+                (t (let ((an (skip-blanks s ne end)))
+                     (if (fx>= an end)
+                       -1
+                       (let ((sep (byte s an)))
+                         (cond ((fx= sep 59) an)
+                               ((fx= sep 61)
+                                (let ((vs (skip-blanks s (fx+ an 1) end)))
+                                  (cond ((fx>= vs end) -1)
+                                        ((fx= (byte s vs) 34) (scan-qstr s (fx+ vs 1) end))
+                                        (t (let ((ve (scan-token s vs end))) (if (fx<= ve vs) -1 ve))))))
+                               (t -1)))))))))))
+
+  ;; True when s[i..end) is a sequence of zero or more strict RFC 9112 chunk extensions.
+  (def- extension-p ((s str) (i i64) (end i64)) -> bool
+    (or (fx= i end)
+        (let ((nxt (scan-chunk-ext s i end)))
+          (and (fx> nxt i) (extension-p s nxt end)))))
+
+  ;; Value of the hex digits from start to end, which only strict RFC 9112 chunk extensions may follow, or -1.
+  (def- chunk-size ((s str) (start i64) (i i64) (end i64) (acc i64)) -> i64
+    (let ((d (if (fx< i end) (http/http1-hex-val (byte s i)) -1)))
+      (cond ((fx>= d 0) (if (fx> acc (max-body)) -1 (chunk-size s start (fx+ i 1) end (fx+ (fx* acc 16) d))))
+            ((or (fx= i start) (and (fx< i end) (not (extension-p s i end)))) -1)
+            (t acc))))
+
+  ;; Read the chunked coding from byte pos on. Trailer fields are not supported.
+  (def- feed-chunked ((r Reader) (phase sym) (s str) (pos i64) (left i64) (parts StrList) (size i64)) -> Step
+    (let* ((have (fx- (len s) pos))
+           (wait (lambda () -> Step (More (advance r phase (sub s pos (len s)) 0 parts size)))))
+      (case phase
+        (data
+         (if (fx< have left)
+           (More (advance r 'data "" (fx- left have) (cons (sub s pos (len s)) parts) size))
+           (feed-chunked r 'crlf s (fx+ pos left) 0 (cons (sub s pos (fx+ pos left)) parts) size)))
+        (size
+         (let* ((end (string-find s "\r\n" pos))
+                (too-long (if (fx< end 0)
+                            (or (fx> have (fx+ (max-size-line) 1))
+                                (and (fx= have (fx+ (max-size-line) 1)) (not (fx= (byte s (fx- (len s) 1)) 13))))
+                            (fx> (fx- end pos) (max-size-line))))
+                (n (if (or (fx< end 0) too-long) 0 (chunk-size s pos pos end 0)))
+                (total (fx+ size n)))
+           (cond ((or too-long (fx< n 0)) (Fail "malformed chunk size"))
+                 ((fx< end 0) (wait))
+                 ((fx> total (max-body)) (Fail "body is larger than 64 MiB"))
+                 (t (feed-chunked r (if (fx= n 0) 'last 'data) s (fx+ end 2) n parts total)))))
+        (else
+         (cond ((fx< have 2) (wait))
+               ((not (string-eq-at s pos "\r\n")) (Fail (if (eq phase 'last) "trailer fields are not supported" "chunk without its line end")))
+               ((eq phase 'last) (complete r parts (fx- have 2)))
+               (t (feed-chunked r 'size s (fx+ pos 2) 0 parts size)))))))
+
+  ;; ---- Embeddings ----
+
+  ;; Erase the static type of a JSON value, so that a tag test comes before any use, as in lib/sjson.aln.
+  (def- (node a b) ((x a)) -> b
+    (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; True for a finite number. Not true for NaN.
+  (def- finite-p ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
+
+  ;; False for a value that holds an integer beyond 64 bits. The decoder limits the nesting.
+  (def- (elements-in-range v) ((xs (vec v)) (i i64)) -> bool
+    (or (fx>= i (len xs)) (and (in-range (at xs i)) (elements-in-range xs (fx+ i 1)))))
+  (def- (in-range a) ((x a)) -> bool
+    (cond ((mapp x) (map-fold (lambda ((ok bool) (_k str) (v a)) -> bool (and ok (in-range v))) t (node x)))
+          ((vecp x) (elements-in-range (node x) 0))
+          ((and (numberp x) (not (fixnump x)))
+           (let (((n int) (node x))) (and (>= n -9223372036854775808) (<= n 18446744073709551615))))
+          (t t)))
+
+  ;; Member "embedding" of the only item of an OpenAI response, or an error. The decoder rejects duplicate keys, invalid
+  ;; UTF-8, NaN, infinities and trailing text.
+  (def- (embedding-of v) ((body str)) -> (res/Result v str)
+    (let* ((r (j/decode body)) (root (cdr r)))
+      (cond ((not (eq (car r) 'ok)) (res/Err (cat "not valid JSON: " (node root))))
+            ((not (in-range root)) (res/Err "JSON has an integer beyond 64 bits"))
+            (t (let* (((data (vec v)) (j/jget-vec root "data" (vec))) (item (if (fx= (len data) 1) (at data 0) (node nil))))
+                 (cond ((not (mapp item)) (res/Err "\"data\" does not hold one object"))
+                       ((not (has (node item) "embedding")) (res/Err "\"data\"[0] has no \"embedding\""))
+                       (t (res/Ok (node (get (node item) "embedding"))))))))))
+
+  ;; Little-endian binary32 values from byte i on, or an error for one that is not finite.
+  (def- floats-at ((raw str) (i i64) (acc (list f64))) -> (res/Result Embedding str)
+    (if (fx= i (len raw))
+      (if (null acc) (res/Err "empty embedding") (res/Ok (apply vec (reverse acc))))
+      (let ((x (bytes-f32-at raw i))) (if (finite-p x) (floats-at raw (fx+ i 4) (cons x acc)) (res/Err "embedding is not finite")))))
+
+  ;; Values of packed binary32 data.
+  (def- unpack ((raw str) (start i64)) -> (res/Result Embedding str)
+    (if (fx= (fxmod (fx- (len raw) start) 4) 0) (floats-at raw start nil) (res/Err "embedding is not a whole number of binary32 values")))
+
+  ;; Embedding in the body of a response in base64.
+  (def json-embedding ((body str)) -> (res/Result Embedding str)
+    (match (embedding-of body)
+      ((res/Err e) (res/Err e))
+      ((res/Ok x)
+       (if (stringp x)
+         (match (b64/base64-decode (node x)) ((res/Ok raw) (unpack raw 0)) ((res/Err e) (res/Err e)))
+         (res/Err "\"embedding\" is no string")))))
+
+  ;; Numbers of a JSON array from i on.
+  (def- (numbers-from v) ((xs (vec v)) (i i64) (acc (list f64))) -> (res/Result Embedding str)
+    (cond ((fx= i (len xs)) (if (null acc) (res/Err "empty embedding") (res/Ok (apply vec (reverse acc)))))
+          ((or (numberp (at xs i)) (f64p (at xs i))) (numbers-from xs (fx+ i 1) (cons (f64 (at xs i)) acc)))
+          (t (res/Err "\"embedding\" holds something else than numbers"))))
+
+  ;; Embedding in the body of a response with a JSON array.
+  (def json-floats ((body str)) -> (res/Result Embedding str)
+    (match (embedding-of body)
+      ((res/Err e) (res/Err e))
+      ((res/Ok x) (if (vecp x) (numbers-from (node x) 0 nil) (res/Err "\"embedding\" is no array")))))
+
+  ;; Embedding in the AE01 response for one item: magic, flags, item count and dimension before the values.
+  (def ae01-embedding ((body str)) -> (res/Result Embedding str)
+    (cond ((or (fx< (len body) 16) (not (string-eq-at body 0 "AE01"))) (res/Err "no AE01 header"))
+          ((not (fx= (bytes-u32-at body 4) 0)) (res/Err "nonzero AE01 flags"))
+          ((not (fx= (bytes-u32-at body 8) 1)) (res/Err "AE01 response is not for one item"))
+          ((not (fx= (fx+ 16 (fx* 4 (bytes-u32-at body 12))) (len body))) (res/Err "AE01 dimension does not match the size"))
+          (t (unpack body 16))))
+
+  ;; True when every |a - b| from i on is at most 1e-5 + 1e-5 |b|, as with numpy.allclose(a, b, atol=1e-5).
+  (def- close-from ((a Embedding) (b Embedding) (i i64)) -> bool
+    (or (fx= i (len a))
+        (let* ((x (at a i)) (y (at b i)) (d (f64- x y)) (limit (f64+ 0.00001 (f64* 0.00001 (magnitude y)))))
+          (and (not (f64> (magnitude d) limit)) (close-from a b (fx+ i 1))))))
+
+  ;; Canonicalize -0.0 to +0.0.
+  (def- norm-zero ((x f64)) -> f64
+    (if (f64= x 0.0) 0.0 x))
+
+  ;; Absolute value, normalizing -0.0 to +0.0.
+  (def- magnitude ((x f64)) -> f64
+    (cond ((f64= x 0.0) 0.0)
+          ((f64< x 0.0) (f64- 0.0 x))
+          (t x)))
+
+  ;; Sum of products from i on.
+  (def- dot ((a Embedding) (b Embedding) (i i64) (acc f64)) -> f64
+    (if (fx= i (len a)) acc (dot a b (fx+ i 1) (f64+ acc (f64* (at a i) (at b i))))))
+
+  ;; Euclidean norm.
+  (def norm ((a Embedding)) -> f64
+    (f64sqrt (dot a a 0 0.0)))
+
+  ;; True when both embeddings have the same dimension and nearly the same values.
+  (def- same-embedding-p ((a Embedding) (b Embedding)) -> bool
+    (and (fx= (len a) (len b)) (close-from a b 0)))
+
+  ;; Cosine of two embeddings, or an error when it is undefined. Normalizes -0.0 to +0.0.
+  (def cosine ((a Embedding) (b Embedding)) -> (res/Result f64 str)
+    (let ((scale (f64* (norm a) (norm b))))
+      (cond ((not (fx= (len a) (len b))) (res/Err (cat "embeddings have " (str (len a)) " and " (str (len b)) " dimensions")))
+            ((not (f64> scale 0.0)) (res/Err "an embedding is zero"))
+            (t (res/Ok (norm-zero (f64/ (dot a b 0 0.0) scale)))))))
+
+  ;; ---- Statistics ----
+
+  (type I64List (list i64))
+
+  ;; Insert into an ascending list of at most five numbers.
+  (def- insert ((x i64) (xs I64List)) -> I64List
+    (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (insert x (cdr xs)))))
+
+  ;; Sort at most five numbers.
+  (def- sorted ((xs I64List) (acc I64List)) -> I64List
+    (if (null xs) acc (sorted (cdr xs) (insert (car xs) acc))))
+
+  ;; Medians of groups of five. group holds the n sorted numbers of the current one.
+  (def- group-medians ((xs I64List) (group I64List) (n i64) (acc I64List)) -> I64List
+    (cond ((fx= n 5) (group-medians xs nil 0 (cons (nth 2 group) acc)))
+          ((null xs) (if (fx= n 0) acc (cons (nth (fx/ n 2) group) acc)))
+          (t (group-medians (cdr xs) (insert (car xs) group) (fx+ n 1) acc))))
+
+  ;; Split numbers around a pivot and continue in the part that holds rank k.
+  (def- narrow ((xs I64List) (pivot i64) (k i64) (less I64List) (nless i64) (nequal i64) (more I64List)) -> i64
+    (cond ((null xs)
+           (cond ((fx< k nless) (select less k))
+                 ((fx< k (fx+ nless nequal)) pivot)
+                 (t (select more (fx- k (fx+ nless nequal))))))
+          ((fx< (car xs) pivot) (narrow (cdr xs) pivot k (cons (car xs) less) (fx+ nless 1) nequal more))
+          ((fx> (car xs) pivot) (narrow (cdr xs) pivot k less nless nequal (cons (car xs) more)))
+          (t (narrow (cdr xs) pivot k less nless (fx+ nequal 1) more))))
+
+  ;; Number of rank k, from 0, in ascending order. The median of medians is the pivot, so the worst case is linear.
+  (def select ((xs I64List) (k i64)) -> i64
+    (if (fx<= (length xs) 5)
+      (nth k (sorted xs nil))
+      (let ((medians (group-medians xs nil 0 nil)))
+        (narrow xs (select medians (fx/ (length medians) 2)) k nil 0 0 nil))))
+
+  ;; Milliseconds of a duration in nanoseconds.
+  (def- milliseconds ((ns i64)) -> f64
+    (f64/ (f64 ns) 1000000.0))
+
+  ;; Percentile q, from 0 to 100, of durations in nanoseconds, in milliseconds. It interpolates between two ranks with the
+  ;; operations of numpy.percentile. Without durations it is -1.
+  (def percentile ((ns I64List) (q i64)) -> f64
+    (if (null ns)
+      -1.0
+      (let* ((n (length ns)) (rank (f64* (f64 (fx- n 1)) (f64/ (f64 q) 100.0))) (k (f64->int (f64-floor rank))) (share (f64- rank (f64 k)))
+             (a (milliseconds (select ns k))) (b (milliseconds (select ns (if (fx< (fx+ k 1) n) (fx+ k 1) k)))) (d (f64- b a)))
+        (if (f64< share 0.5) (f64+ a (f64* d share)) (f64- b (f64* d (f64- 1.0 share)))))))
+
+  ;; Measured load: answers with status 200, other results, seconds, percentiles in milliseconds and used memory in MB.
+  (struct Stats (ok i64) (errors i64) (wall f64) (p50 f64) (p95 f64) (p99 f64) (hbm f64))
+
+  ;; Statistics of the durations of all successful requests, which took wall nanoseconds in total.
+  (def stats-of ((ns I64List) (errors i64) (wall i64) (hbm f64)) -> Stats
+    (make-stats (length ns) errors (f64/ (f64 (if (fx> wall 0) wall 1)) 1000000000.0)
+                (percentile ns 50) (percentile ns 95) (percentile ns 99) hbm))
+
+  ;; ---- Report ----
+
+  ;; JSON encoding of an f64 with -0.0 normalized to +0.0.
+  (def- json-f64 ((x f64)) -> str
+    (j/encode (norm-zero x)))
+
+  ;; Percentile as JSON. Without durations, it is the integer -1.
+  (def- quantile-json ((s Stats) (x f64)) -> str
+    (if (fx= (stats-ok s) 0) "-1" (json-f64 x)))
+
+  ;; Members of a load with separators between members and behind keys.
+  (def- members ((s Stats) (comma str) (colon str)) -> str
+    (let ((member (lambda ((key str) (value str)) -> str (cat "\"" key "\"" colon value))))
+      (cat "{" (string-join
+                 (list (member "n_ok" (str (stats-ok s))) (member "errors" (str (stats-errors s))) (member "wall_s" (json-f64 (stats-wall s)))
+                       (member "qps" (json-f64 (f64/ (f64 (stats-ok s)) (stats-wall s)))) (member "p50_ms" (quantile-json s (stats-p50 s)))
+                       (member "p95_ms" (quantile-json s (stats-p95 s))) (member "p99_ms" (quantile-json s (stats-p99 s)))
+                       (member "hbm_mb" (json-f64 (stats-hbm s))))
+                 comma) "}")))
+
+  ;; Compact JSON of a load for the results file.
+  (def stats-json ((s Stats)) -> str
+    (members s "," ":"))
+
+  ;; The same with the separators of json.dumps, for people.
+  (def console-json ((s Stats)) -> str
+    (members s ", " ": "))
+
+  ;; Exact base^exp as an arbitrary-precision integer, for exp >= 0.
+  (def- pow-int ((base int) (exp i64) (acc int)) -> int
+    (cond ((fx<= exp 0) acc)
+          ((fx= (fxand exp 1) 1) (pow-int (* base base) (fxshr exp 1) (* acc base)))
+          (t (pow-int (* base base) (fxshr exp 1) acc))))
+
+  ;; n ASCII "0" bytes.
+  (def- zeros ((n i64) (out !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str out) (zeros (fx- n 1) (strbuf-push-byte! out 48))))
+
+  ;; num / 2^shift rounded to the nearest integer, ties to even, for num >= 0 and shift > 0.
+  (def- half-even ((num int) (shift i64)) -> int
+    (let* ((d (pow-int 2 shift 1)) (q (/ num d)) (twice (* 2 (mod num d))))
+      (if (or (> twice d) (and (= twice d) (= (mod q 2) 1))) (+ q 1) q)))
+
+  ;; Exact decimal text of any finite binary64 x with places >= 0 fractional digits, ties-to-even from the exact binary
+  ;; value like Python. Normalizes -0.0 to +0.0.
+  (def fixed ((x f64) (places i64)) -> str
+    (if (not (finite-p x)) (error "fixed requires a finite number"))
+    (if (fx< places 0) (error "fixed requires non-negative places"))
+    (let* ((v (norm-zero x))
+           (sign (if (f64< v 0.0) "-" ""))
+           (bits (f64->bits (magnitude v)))
+           (scale (pow-int 10 places 1))
+           (n (if (= bits 0)
+                0
+                (let* ((e-raw (/ bits 4503599627370496))
+                       (e (if (fixnump e-raw) e-raw 0))
+                       (frac-bits (mod bits 4503599627370496))
+                       (mant (if (fx= e 0) frac-bits (+ frac-bits 4503599627370496)))
+                       (shift (if (fx= e 0) 1074 (fx- 1075 e)))
+                       (num (* scale mant)))
+                  (if (fx<= shift 0) (* num (pow-int 2 (fx- 0 shift) 1)) (half-even num shift))))))
+      (if (fx= places 0)
+        (cat sign (str n))
+        (let ((frac (str (mod n scale))))
+          (cat sign (str (/ n scale)) "." (zeros (fx- places (len frac)) (strbuf-new places)) frac)))))
+
+  ;; Line about AlienEmbed after all checks, or the error of the first check that fails. The bodies are those of the
+  ;; responses for the same text in base64, in AE01 and as JSON numbers.
+  (def alien-ready-line ((base64 str) (binary str) (numbers str) (hbm f64)) -> (res/Result (pair str Embedding) str)
+    (match (json-embedding base64)
+      ((res/Err e) (res/Err (cat "base64 response: " e)))
+      ((res/Ok a)
+       (match (ae01-embedding binary)
+         ((res/Err e) (res/Err (cat "AE01 response: " e)))
+         ((res/Ok b)
+          (match (json-floats numbers)
+            ((res/Err e) (res/Err (cat "float response: " e)))
+            ((res/Ok c)
+             (cond ((not (same-embedding-p a b)) (res/Err "JSON base64 and AE01 binary vectors differ"))
+                   ((not (same-embedding-p a c)) (res/Err "JSON base64 and JSON float vectors differ"))
+                   ((not (f64> (norm a) 0.0)) (res/Err "the embedding is zero"))
+                   (t (res/Ok (cons (cat "[AlienEmbed HTTP] READY! NVML HBM=" (fixed hbm 0) " MB, dim=" (str (len a)) ", norm="
+                                         (fixed (norm a) 6) ", AE01-400-guard=OK\n") a)))))))))))
+
+  ;; Line about vLLM with the cosine of its embedding, in the body of a base64 response, and that of AlienEmbed.
+  (def vllm-ready-line ((alien Embedding) (base64 str) (hbm f64)) -> (res/Result (pair str f64) str)
+    (match (json-embedding base64)
+      ((res/Err e) (res/Err (cat "base64 response: " e)))
+      ((res/Ok v)
+       (match (cosine alien v)
+         ((res/Err e) (res/Err e))
+         ((res/Ok c) (res/Ok (cons (cat "[vLLM 0.35 HTTP] READY! NVML HBM=" (fixed hbm 0) " MB, Live HTTP cosine(AlienEmbed, vLLM)="
+                                        (fixed c 6) "\n") c)))))))
+
+  ;; Lines of measured loads.
+  (def- load-lines ((rows (list (pair str Stats))) (acc StrList)) -> StrList
+    (if (null rows) (reverse acc) (load-lines (cdr rows) (cons (cat "  \"" (car (car rows)) "\": " (stats-json (cdr (car rows)))) acc))))
+
+  ;; Complete results in the layout of write_compact_json in bench/ml/_bench_common.py: one line per member.
+  (def results-json ((alien (list (pair str Stats))) (live-cosine f64) (vllm (list (pair str Stats)))) -> str
+    (cat "{\n" (string-join (append (load-lines alien nil)
+                                    (cons (cat "  \"live_http_cosine_alien_vs_vllm\": " (json-f64 live-cosine)) (load-lines vllm nil))) ",\n")
+         "\n}\n"))
+
+  ;; ---- Diagnostics ----
+
+  ;; Printable ASCII bytes of a text from column i. Blanks become spaces and other bytes "?".
+  (def- printable ((s str) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str out)
+      (let ((b (byte s i)))
+        (printable s (fx+ i 1) (strbuf-push-byte! out (cond ((or (fx= b 32) (and (fx>= b 9) (fx<= b 13))) 32) ((and (fx> b 32) (fx< b 127)) b) (t 63)))))))
+
+  ;; Text without blanks at both ends that is safe for a terminal.
+  (def excerpt ((s str)) -> str
+    (let* ((text (printable s 0 (strbuf-new (fx+ (len s) 1)))) (lo (skip-blanks text 0 (len text))))
+      (sub text lo (trim-end text lo (len text)))))
+
+  ;; ---- Limits ----
+
+  ;; Parsed bound from /proc/self/limits: unlimited, finite non-negative integer, or invalid.
+  (data Bound (Unlimited) (Bounded (value int)) (BadBound))
+
+  ;; Unsigned decimal integer of 1 to max-digits digits in [0, hi], or -1.
+  (def- uint-in ((s str) (i i64) (acc int) (max-digits i64) (hi int)) -> int
+    (cond ((or (equal s "") (fx> (len s) max-digits)) -1)
+          ((fx= i (len s)) (if (<= acc hi) acc -1))
+          ((or (fx< (byte s i) 48) (fx> (byte s i) 57)) -1)
+          (t (uint-in s (fx+ i 1) (+ (* acc 10) (fx- (byte s i) 48)) max-digits hi))))
+
+  ;; Integer of 1 to 19 decimal digits up to 2^63 - 1, or -1.
+  (def- offset-of ((s str) (i i64) (acc int)) -> int
+    (uint-in s i acc 19 9223372036854775807))
+
+  ;; True for horizontal whitespace (SP or HTAB).
+  (def- hws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; End of a run of horizontal whitespace in s[i..end).
+  (def- skip-hws ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (hws-p (byte s i))) (skip-hws s (fx+ i 1) end) i))
+
+  ;; End of a non-horizontal-whitespace token in s[i..end).
+  (def- token-end ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (not (hws-p (byte s i)))) (token-end s (fx+ i 1) end) i))
+
+  ;; Parse a soft limit token: "unlimited" or pure decimal in [0, 2^63 - 1].
+  ;; With a finite soft limit above 2^63 - 1, Linux casts rlim_t to signed loff_t and raises SIGXFSZ, so it is rejected.
+  (def- parse-soft-bound ((tok str)) -> Bound
+    (if (equal tok "unlimited")
+      (Unlimited)
+      (let ((v (uint-in tok 0 0 19 9223372036854775807))) (if (>= v 0) (Bounded v) (BadBound)))))
+
+  ;; Parse a hard limit token: "unlimited" or pure unsigned 64-bit rlim_t decimal in [0, 2^64 - 2] (rejecting RLIM_INFINITY).
+  (def- parse-hard-bound ((tok str)) -> Bound
+    (if (equal tok "unlimited")
+      (Unlimited)
+      (let ((v (uint-in tok 0 0 20 18446744073709551614))) (if (>= v 0) (Bounded v) (BadBound)))))
+
+  ;; True when soft <= hard (rejects unlimited soft with finite hard, and finite soft > hard).
+  (def- bound-le-p ((soft Bound) (hard Bound)) -> bool
+    (match soft
+      ((BadBound) nil)
+      ((Unlimited) (match hard ((Unlimited) t) (_ nil)))
+      ((Bounded sv) (match hard ((Unlimited) t) ((Bounded hv) (<= sv hv)) ((BadBound) nil)))))
+
+  ;; Strictly validate one column-0 /proc/self/limits row s[i..end):
+  ;;   <label><hws+><soft><hws+><hard><hws+><units><hws*>
+  ;; Returns the soft Bound on success, or (BadBound) on any format/ordering error.
+  (def- parse-limit-row ((s str) (i i64) (end i64) (label-len i64) (units str)) -> Bound
+    (let* ((p (fx+ i label-len)) (s0 (skip-hws s p end)))
+      (if (or (fx= s0 p) (fx>= s0 end))
+        (BadBound)
+        (let* ((s1 (token-end s s0 end)) (soft (parse-soft-bound (sub s s0 s1))) (h0 (skip-hws s s1 end)))
+          (if (or (fx= h0 s1) (fx>= h0 end))
+            (BadBound)
+            (let* ((h1 (token-end s h0 end)) (hard (parse-hard-bound (sub s h0 h1))) (u0 (skip-hws s h1 end)))
+              (if (or (not (bound-le-p soft hard)) (fx= u0 h1) (fx>= u0 end))
+                (BadBound)
+                (let* ((u1 (token-end s u0 end)) (tail (skip-hws s u1 end)))
+                  (if (and (equal (sub s u0 u1) units) (fx= tail end)) soft (BadBound))))))))))
+
+  ;; Scan the entire \n-terminated /proc/self/limits buffer, requiring a unique valid column-0 row for label/units
+  ;; and rejecting any indented row that starts with label.
+  (def- scan-limits ((limits str) (label str) (units str) (i i64) (found (? Bound))) -> (? Bound)
+    (if (fx= i (len limits))
+      found
+      (let ((end (string-find limits "\n" i)))
+        (if (or (fx< end 0) (and (fx> end i) (fx= (byte limits (fx- end 1)) 13)))
+          nil
+          (let ((first (skip-hws limits i end)))
+            (cond ((and (fx> first i) (string-eq-at limits first label)) nil)
+                  ((string-eq-at limits i label)
+                   (if (not (null found))
+                     nil
+                     (match (parse-limit-row limits i end (len label) units)
+                       ((BadBound) nil)
+                       (b (scan-limits limits label units (fx+ end 1) b)))))
+                  (t (scan-limits limits label units (fx+ end 1) found))))))))
+
+  ;; True when a unique valid /proc/self/limits row for label/units has soft limit >= size.
+  (def- line-admits ((limits str) (label str) (units str) (size int)) -> bool
+    (and (>= size 0)
+         (match (scan-limits limits label units 0 nil)
+           (nil nil)
+           ((Unlimited) t)
+           ((Bounded v) (<= size v))
+           ((BadBound) nil))))
+
+  ;; True when RLIMIT_FSIZE, as listed in /proc/self/limits, admits a file of size bytes.
+  (def limit-admits ((limits str) (size int)) -> bool
+    (line-admits limits "Max file size" "bytes" size))
+
+  ;; True when RLIMIT_NOFILE, as listed there, admits n descriptors.
+  (def descriptors-admitted ((limits str) (n i64)) -> bool
+    (line-admits limits "Max open files" "files" n))
+
+  ;; Parse a non-empty octal string s[i..end) into an unsigned 32-bit open-flags integer, guarding overflow before shift,
+  ;; or -1 on any invalid byte or overflow.
+  (def- octal-of ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (cond ((fx>= i end) acc)
+          ((fx> acc 536870911) -1)
+          (t (let ((d (fx- (byte s i) 48)))
+               (if (or (fx< d 0) (fx> d 7)) -1 (octal-of s (fx+ i 1) end (fxor (fxshl acc 3) d)))))))
+
+  ;; Scan the entire \n-terminated /proc/self/fdinfo/N buffer. Requires unique column-0 "pos:\t<dec>\n" and
+  ;; "flags:\t<oct>\n", and rejects any malformed or indented line starting with "pos:" or "flags:", duplicates, or
+  ;; unterminated lines.
+  (def- scan-fdinfo ((info str) (i i64) (pos int) (flags i64)) -> (? (pair int i64))
+    (if (fx= i (len info))
+      (if (and (>= pos 0) (fx>= flags 0)) (cons pos flags) nil)
+      (let ((end (string-find info "\n" i)))
+        (if (or (fx< end 0) (and (fx> end i) (fx= (byte info (fx- end 1)) 13)))
+          nil
+          (let ((first (skip-hws info i end)))
+            (cond ((and (fx> first i) (or (string-eq-at info first "pos:") (string-eq-at info first "flags:"))) nil)
+                  ((string-eq-at info i "pos:")
+                   (if (or (>= pos 0) (fx>= (fx+ i 5) end) (not (fx= (byte info (fx+ i 4)) 9)))
+                     nil
+                     (let ((v (offset-of (sub info (fx+ i 5) end) 0 0)))
+                       (if (< v 0) nil (scan-fdinfo info (fx+ end 1) v flags)))))
+                  ((string-eq-at info i "flags:")
+                   (if (or (fx>= flags 0) (fx>= (fx+ i 7) end) (not (fx= (byte info (fx+ i 6)) 9)))
+                     nil
+                     (let ((f (octal-of info (fx+ i 7) end 0)))
+                       (if (fx< f 0) nil (scan-fdinfo info (fx+ end 1) pos f)))))
+                  (t (scan-fdinfo info (fx+ end 1) pos flags))))))))
+
+  ;; True when RLIMIT_FSIZE admits a write of count bytes to an open file of size bytes. info is /proc/self/fdinfo/N. The
+  ;; bytes go to the end of the file with O_APPEND (02000 = 1024), and else to its position.
+  (def output-admits ((limits str) (info str) (size int) (count int)) -> bool
+    (and (>= size 0) (>= count 0)
+         (match (scan-fdinfo info 0 -1 -1)
+           (nil nil)
+           (pf (limit-admits limits (+ (if (not (fx= (fxand (cdr pf) 1024) 0)) size (car pf)) count))))))
+
+  ;; ---- Processes ----
+
+  ;; Process with its start time, which tells it from a later one with the same pid.
+  (struct Proc (pid str) (parent str) (session str) (start str) (tagged bool))
+
+  ;; Index of the last ")" at or before i, or -1.
+  (def- last-paren ((s str) (i i64)) -> i64
+    (if (or (fx< i 0) (fx= (byte s i) 41)) i (last-paren s (fx- i 1))))
+
+  ;; Field k of the blank-separated text from i on, or "".
+  (def- field ((s str) (i i64) (k i64)) -> str
+    (let* ((blank (bytes-find-byte s i 32)) (end (if (fx< blank 0) (len s) blank)))
+      (cond ((fx= k 0) (sub s i end)) ((fx< blank 0) "") (t (field s (fx+ blank 1) (fx- k 1))))))
+
+  ;; Process from a row of /proc/<pid>/stat, or nil for a cut row. The command name in it can hold blanks and ")". The
+  ;; start time is "" when the process has ended and only waits for its parent.
+  (def parse-proc ((row str)) -> (? Proc)
+    (let* ((i (fx+ (last-paren row (fx- (len row) 1)) 2)) (blank (bytes-find-byte row 0 32)))
+      (if (or (fx< blank 1) (fx<= i (fx+ blank 2)) (fx>= i (len row)))
+        nil
+        (let ((state (field row i 0)) (start (field row i 19)))
+          (if (equal start "") nil
+            (make-proc (sub row 0 blank) (field row i 1) (field row i 3) (if (or (equal state "Z") (equal state "X")) "" start) nil))))))
+
+  ;; The same process, marked as one of a server.
+  (def tag ((p Proc)) -> Proc
+    (make-proc (proc-pid p) (proc-parent p) (proc-session p) (proc-start p) t))
+
+  ;; Start time in a row of /proc/<pid>/stat, or "" for a process that has ended.
+  (def alive-start ((row str)) -> str
+    (let ((p (parse-proc row))) (if (null p) "" (proc-start p))))
+
+  ;; True when the environment in /proc/<pid>/environ has an entry.
+  (def tagged-p ((environ str) (entry str)) -> bool
+    (let ((nul (bytes-byte 0))) (fx>= (string-find (cat nul environ) (cat nul entry nul) 0) 0)))
+
+  ;; Processes by the pid of their parent.
+  (def- by-parent ((ps (list Proc)) (acc (map str (list Proc)))) -> (map str (list Proc))
+    (if (null ps) acc
+      (let ((parent (proc-parent (car ps)))) (by-parent (cdr ps) (put acc parent (cons (car ps) (get-or acc parent nil)))))))
+
+  ;; Processes with a tag or in a session.
+  (def- roots ((ps (list Proc)) (session str) (acc (list Proc))) -> (list Proc)
+    (if (null ps) acc
+      (roots (cdr ps) session (if (or (proc-tagged (car ps)) (equal (proc-session (car ps)) session)) (cons (car ps) acc) acc))))
+
+  ;; Put the first items of xs in front of ys, in any order.
+  (def- prepend ((xs (list Proc)) (ys (list Proc))) -> (list Proc)
+    (if (null xs) ys (prepend (cdr xs) (cons (car xs) ys))))
+
+  ;; Collect the running processes among todo and their descendants, each once.
+  (def- reach ((todo (list Proc)) (children (map str (list Proc))) (seen (map str bool)) (acc (list Proc))) -> (list Proc)
+    (if (null todo) acc
+      (let* ((p (car todo)) (pid (proc-pid p)))
+        (if (has seen pid)
+          (reach (cdr todo) children seen acc)
+          (reach (prepend (get-or children pid nil) (cdr todo)) children (put seen pid t) (if (equal (proc-start p) "") acc (cons p acc)))))))
+
+  ;; Running processes of a server: those with its tag, those in its session ("" for none), and all their descendants.
+  ;; Linear in the number of processes.
+  (def family ((ps (list Proc)) (session str)) -> (list Proc)
+    (reach (roots ps session nil) (by-parent ps (map)) (map) nil))
+)
