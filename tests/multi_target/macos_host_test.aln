@@ -136,13 +136,13 @@
   (list "tools/eval/xa_eval_scope.aln" "tools/eval/xa_eval_core.aln" "tools/eval/xa_eval_control.aln"
         "tools/eval/xa_eval_types.aln" "tools/eval/xa_eval_traits.aln" "tools/eval/xa_eval_hot.aln"
         "tools/eval/xa_eval_builtins.aln" "tools/eval/xa_eval_modules.aln" "tools/eval/xa_eval_validate.aln"
-        "tools/eval/xa_eval_match.aln" "tools/eval/xa_eval_dispatch.aln" "tools/eval/xa_eval_tests_a.aln"
-        "tools/eval/xa_eval_tests_b.aln" "tools/xa_eval_ext.aln" "tools/eval/xa_eval_word.aln" "tools/eval/xa_eval_t12.aln"
+        "tools/eval/xa_eval_match.aln" "tools/eval/xa_eval_dispatch.aln" "tests/tools/eval/xa_eval_tests_a.aln"
+        "tests/tools/eval/xa_eval_tests_b.aln" "tools/xa_eval_ext.aln" "tools/eval/xa_eval_word.aln" "tools/eval/xa_eval_t12.aln"
         "tools/eval/xa_eval_t12s.aln" "tools/eval/xa_eval_t12e.aln" "tools/eval/xa_eval_caps.aln"
         "tools/eval/xa_eval_t15.aln" "tools/eval/xa_eval_t15_rec.aln" "tools/eval/xa_eval_t18.aln" "tools/eval/xa_eval_t18b.aln"
-        "tools/eval/xa_eval_t21.aln" "tools/eval/xa_eval_t21a.aln" "tools/eval/xa_eval_t11_tests.aln" "tools/eval/xa_eval_t12_tests.aln"
-        "tools/eval/xa_eval_t15_tests.aln" "tools/eval/xa_eval_t18_tests.aln" "tools/eval/xa_eval_t18b_tests.aln"
-        "tools/eval/xa_eval_t21_tests.aln" "tools/eval/xa_eval_t21a_tests.aln"))
+        "tools/eval/xa_eval_t21.aln" "tools/eval/xa_eval_t21a.aln" "tests/tools/eval/xa_eval_t11_tests.aln" "tests/tools/eval/xa_eval_t12_tests.aln"
+        "tests/tools/eval/xa_eval_t15_tests.aln" "tests/tools/eval/xa_eval_t18_tests.aln" "tests/tools/eval/xa_eval_t18b_tests.aln"
+        "tests/tools/eval/xa_eval_t21_tests.aln" "tests/tools/eval/xa_eval_t21a_tests.aln"))
 
 ;; Concatenates the evaluator shards in EVAL_MODULES order, one newline apart, exactly as the Makefile does.
 (def mh-eval-cat ((paths (list str)) (acc str)) -> str (!io !fs-ro)
