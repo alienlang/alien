@@ -186,7 +186,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `libalien_serve_cuda.so` linked with `CUDA_LIBS=` against the strict mock `libcuda.so.1` of
   [`tests/ml/llm/alien_serve_mock_libcuda.aln`](../tests/ml/llm/alien_serve_mock_libcuda.aln), run natively
   and under Valgrind Memcheck), the AlienFSM leaf suite, the cache and sampling invariant checks
-  ([`tests/ml/serve/verify_invariants_test.aln`](../tests/ml/serve/verify_invariants_test.aln)), and the ACR
+  ([`tests/ml/serve/verify_invariants_test.aln`](../tests/ml/serve/verify_invariants_test.aln)), the AlienEmbed
+  deterministic corpus generator suite
+  ([`tests/ml/embed/gen_corpora_test.aln`](../tests/ml/embed/gen_corpora_test.aln)), and the ACR
   HTTP / SSE E2E suite
   ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln), which builds
   `make -C ext/ml/serve server` and drives the real server linked against `libalien_serve_cuda.a`).

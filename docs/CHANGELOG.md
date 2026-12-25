@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The [AlienEmbed corpus generator](ml-embed.md) is now pure Alien (`bench/ml/embed/gen_corpora.aln` and
+  `bench/ml/embed/gen_corpora_core.aln`) with zero Python, NumPy, PIL, or HuggingFace checkpoint dependencies.
+  It generates deterministic SplitMix64 text corpora and native Baseline DCT JPEG / VP8 WebP images, publishes
+  files atomically at mode `0644`, and guards regular-file `RLIMIT_FSIZE` on both output files and stdio.
 - The [u64 ALU exact-integer oracle](designs/compiler/alien-u64-design.md) is now pure Alien (`bench/u64/oracle_check_core.aln`
   with `--caps none` and `bench/u64/oracle_check.aln`) and deletes `bench/u64/oracle_check.py`. It recomputes all 25
   `u64` builtins from independent arbitrary-precision integers, checks `results.json` summaries and ratios strictly,

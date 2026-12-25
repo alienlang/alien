@@ -1,0 +1,1199 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/embed/gen_corpora_test.aln -- Hermetic regression & fault-probe suite for bench/ml/embed/gen_corpora.aln:
+;;;   - strict --caps none --strict-types -O2 --verify-ir builds & execution of gen_corpora_core and its unit checks
+;;;   - strict --strict-types -O2 --verify-ir build of gen_corpora.aln, testing BOTH compiled ELF and build/alien-run
+;;;   - full default-scale deterministic production generation (512/512/256/128/64/64 with 384..768 & 576 JPEG/WebP),
+;;;     verifying schema, line counts, token-length bands, exact sha256sum parity, JPEG/WebP decoding, mode 0644,
+;;;     and byte-for-byte determinism across repeated runs (including paths with spaces & apostrophes)
+;;;   - strict CLI error handling (exit 2, empty stdout, usage + diagnostic on stderr)
+;;;   - unsearchable cwd parent (000 / 600 / 444) safety with explicit absolute and relative output paths
+;;;   - atomic 0644 publication fault probes: umask 0 & 077, read-only replacement preserving hard-link alias,
+;;;     trailing '/', '.', '..' rejected BEFORE creating missing parent directories, symlinks/FIFOs/dirs as targets
+;;;     and ancestors, strace injection (pwrite64:retval=0, pwrite64:ENOSPC, fsync:EIO, renameat2:EACCES/EIO,
+;;;     hard-link temp substitution preserving substituted file, hidden /proc/self/limits & /proc/self/fdinfo)
+;;;   - RLIMIT_FSIZE & checked stdout/stderr SIGXFSZ guard probes: >, >> (O_APPEND 02000), 1<> overwrite at offset 0,
+;;;     2>, 2>>, > /dev/full, broken pipe, closed stdout (>&-), and limits > INT64_MAX (NEVER exit 153!).
+;;;   - 100% PASS with 0 skips under BOTH normal execution AND `unshare -r`!
+;;;
+;;; Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/embed --lib-dir tests/ml/embed \
+;;;     tests/ml/embed/gen_corpora_test.aln
+
+(import gen_corpora_core :as core)
+(import gen_corpora_core_checks :as checks)
+(import crypto :as crypto)
+(import result :as res)
+(import jpeg :as jpg)
+(import webp :as wp)
+(import image :as img)
+(import sjson :as sjson)
+(import sh :as sh)
+
+(type StrList (list str))
+(type ExecRes (tuple i64 str str))
+
+;; Repo root, private temp root, and command argv under test.
+(struct Ctx
+  (repo str)
+  (dir str)
+  (cmd StrList))
+
+;; ---- Helpers ----
+
+(def- req ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "gen_corpora_test: " label))))
+
+(def- tool! ((argv StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (req (fx= (at r 0) 0) (cat (string-join argv " ") ": rc=" (str (at r 0)) " err=" (at r 2)))))
+
+(def- in-dir ((c Ctx) (rel str)) -> str
+  (cat (ctx-dir c) "/" rel))
+
+(def- under ((c Ctx) (prefix StrList)) -> Ctx
+  (make-ctx (ctx-repo c) (ctx-dir c) (append prefix (ctx-cmd c))))
+
+(def- invoke ((c Ctx) (cwd str) (args StrList)) -> ExecRes !exec
+  (sh/exec-in-dir cwd nil
+    (append (list "timeout" "-k" "2" "60" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C") (append (ctx-cmd c) args))
+    ""))
+
+(def- expect-rc ((c Ctx) (cwd str) (args StrList) (rc i64) (label str)) -> ExecRes !exec
+  (let ((r (invoke c cwd args)))
+    (req (fx= (at r 0) rc)
+         (cat label ": got rc=" (str (at r 0)) " want " (str rc) "\nstdout: " (at r 1) "\nstderr: " (at r 2)))
+    r))
+
+;; Compact valid args for fast fault-probe runs (<20 ms per run).
+(def- mini-args ((out-dir str)) -> StrList
+  (list "--out-dir" out-dir
+        "--text-200-count" "2" "--text-mixed-count" "2"
+        "--text-450-count" "2" "--long-stress-count" "2"
+        "--vision-count" "2" "--vl-count" "2"
+        "--vision-size" "32" "--vl-size" "32"))
+
+(def- mini-args-summary ((out-dir str) (summary str)) -> StrList
+  (append (mini-args out-dir) (list "--summary-json" summary)))
+
+;; Shell wrapper for umask.
+(def- masked ((mask str)) -> StrList
+  (list "sh" "-c" "umask \"$1\"; shift; exec \"$@\"" "sh" mask))
+
+;; Prefix enforcing soft RLIMIT_FSIZE with default SIGXFSZ disposition so any unguarded write dies with 153.
+(def- limited ((size str)) -> StrList
+  (list "env" "--default-signal=XFSZ" "prlimit" (cat "--fsize=" size ":") "--"))
+
+;; Build -P options for strace path filtering.
+(def- path-opts ((paths StrList) (acc StrList)) -> StrList
+  (if (null paths) acc (path-opts (cdr paths) (append (list "-P" (car paths)) acc))))
+
+;; Wrap command with strace syscall fault injection.
+(def- traced ((c Ctx) (paths StrList) (inject str)) -> Ctx
+  (under c (append (list "strace" "--quiet=all" "-o" "/dev/null")
+                   (append (path-opts paths nil) (list "-e" (cat "inject=" inject))))))
+
+;; Check whether directory contains any leftover `.gen_corpora.*` temp files.
+(def- no-temp-files? ((dir str)) -> bool !fs-ro
+  (let ((ents (sys-readdir-result dir)))
+    (if (fixnump ents)
+      nil
+      (no-temp-loop ents))))
+
+(def- no-temp-loop ((xs StrList)) -> bool
+  (cond
+    ((null xs) t)
+    ((string-eq-at (car xs) 0 ".gen_corpora.") nil)
+    (t (no-temp-loop (cdr xs)))))
+
+;; File mode bits (low 12 bits) via sys-lstat.
+(def- file-mode ((path str)) -> i64 !fs-ro
+  (let ((st (sys-lstat path)))
+    (if (null st) -1 (fxand (nth 2 st) 4095))))
+
+;; Count '\n' lines in a file.
+(def- count-lines-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (let ((k (string-find s "\n" i)))
+    (if (fx< k 0) acc (count-lines-loop s (fx+ k 1) n (fx+ acc 1)))))
+
+(def- count-lines ((s str)) -> i64
+  (count-lines-loop s 0 (len s) 0))
+
+;; Compute sha256sum via external tool to cross-check our pure SHA-256 digest.
+(def- external-sha256 ((path str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "sha256sum" "--" path) "")))
+    (req (fx= (at r 0) 0) (cat "sha256sum failed on " path))
+    (sub (at r 1) 0 64)))
+
+;; Build expected full-path manifest text for vision_imgs or vl_shard.
+(def- expected-manifest-loop ((prefix str) (is-vl bool) (i i64) (n i64) (acc StrList)) -> str
+  (if (fx>= i n)
+    (core/build-manifest-text (reverse acc))
+    (let ((leaf (if is-vl (core/vl-image-name i) (core/vision-image-name i))))
+      (expected-manifest-loop prefix is-vl (fx+ i 1) n (cons (cat prefix "/" leaf) acc)))))
+
+;; Compute aggregate SHA-256 across all n generated image files in `dir` (SHA-256 of newline-terminated hex digests).
+(def- aggregate-img-sha-loop ((dir str) (is-vl bool) (i i64) (n i64) (acc StrList)) -> str !fs-ro
+  (if (fx>= i n)
+    (crypto/sha256-hex (cat (string-join (reverse acc) "\n") "\n"))
+    (let* ((leaf (if is-vl (core/vl-image-name i) (core/vision-image-name i)))
+           (h (crypto/sha256-hex (read-file (cat dir "/" leaf)))))
+      (aggregate-img-sha-loop dir is-vl (fx+ i 1) n (cons h acc)))))
+
+;; Assert one decoded text_corpora JSON object against expected fields.
+(def- check-json-text-entry ((vec-val (vec (map str str))) (idx i64) (name str) (path str)
+                             (cnt i64) (p50 i64) (p95 i64) (p99 i64) (tot i64) (sha str)) -> bool
+  (let ((e (vec-ref vec-val idx)))
+    (progn
+      (req (equal (sjson/jget-str e "name" "") name) (cat "json text[" (str idx) "] name"))
+      (req (equal (sjson/jget-str e "path" "") path) (cat "json text[" (str idx) "] path"))
+      (req (fx= (sjson/jget-int e "count" -1) cnt) (cat "json text[" (str idx) "] count"))
+      (req (fx= (sjson/jget-int e "p50" -1) p50) (cat "json text[" (str idx) "] p50"))
+      (req (fx= (sjson/jget-int e "p95" -1) p95) (cat "json text[" (str idx) "] p95"))
+      (req (fx= (sjson/jget-int e "p99" -1) p99) (cat "json text[" (str idx) "] p99"))
+      (req (fx= (sjson/jget-int e "total_toks" -1) tot) (cat "json text[" (str idx) "] total_toks"))
+      (req (equal (sjson/jget-str e "sha256" "") sha) (cat "json text[" (str idx) "] sha256"))
+      t)))
+
+;; Assert one decoded image_manifests JSON object against expected fields.
+(def- check-json-manifest-entry ((vec-val (vec (map str str))) (idx i64) (name str) (path str)
+                                 (cnt i64) (jcnt i64) (wcnt i64) (sha str)) -> bool
+  (let ((e (vec-ref vec-val idx)))
+    (progn
+      (req (equal (sjson/jget-str e "name" "") name) (cat "json manifest[" (str idx) "] name"))
+      (req (equal (sjson/jget-str e "path" "") path) (cat "json manifest[" (str idx) "] path"))
+      (req (fx= (sjson/jget-int e "count" -1) cnt) (cat "json manifest[" (str idx) "] count"))
+      (req (fx= (sjson/jget-int e "jpeg_count" -1) jcnt) (cat "json manifest[" (str idx) "] jpeg_count"))
+      (req (fx= (sjson/jget-int e "webp_count" -1) wcnt) (cat "json manifest[" (str idx) "] webp_count"))
+      (req (equal (sjson/jget-str e "sha256" "") sha) (cat "json manifest[" (str idx) "] sha256"))
+      t)))
+
+;; ---- 1. Full Production-Scale Verification, Golden Digests & Determinism ----
+
+(def- check-full-production ((elf Ctx) (runner Ctx)) -> bool (!fs !fs-ro !exec)
+  (let* ((d1 (in-dir elf "prod one's"))
+         (d2 (in-dir elf "prod two"))
+         (sj1 (in-dir elf "prod_summary_1.json"))
+         (sj2 (in-dir elf "prod_summary_2.json"))
+         (plain-elf (under elf (masked "022")))
+         (r1 (expect-rc plain-elf (ctx-dir elf) (list "--out-dir" d1 "--summary-json" sj1) 0 "full prod run 1"))
+         (r2 (expect-rc plain-elf "/" (list "--out-dir" d2 "--summary-json" sj2) 0 "full prod run 2"))
+         ;; Pinned golden SHA-256 digests at default seed 20261217
+         (g-t200 "f01a4a9cdc01d493852a9bb7b7b4e275b648b69dbf554ab7c72102d7d0151121")
+         (g-tmix "d18c246a045b038c5a8c45afceb781391fc52fd804a11302b012209ed0f51351")
+         (g-t450 "fdc1ead26d75a1904478e5302cbc57e18b30fbb237fa995a16a53c14b4bd4be2")
+         (g-tlng "edbcc855296d29f118d0e41fa08bad70daa5d9210bb60f46f35952fb24a61fc7")
+         (g-tvl "37fe6228f9ec4f8873e0674d24ccb309ccdba214feb3d83324e75ba95c839fe9")
+         (g-v0 "3ca5d22189bb89905a8ff1ff91552920e8d3c50515359fcb1d08b983acc14b71")
+         (g-v3 "b14cae3eb3194cee67c2e78ad28d6f40354b4209ff591f88c8d7884d87f4d2dc")
+         (g-v7 "51a87502f945d9d6584d5eb9ce42aeaf55bd60acc8cb3a287de82e24b9d0d078")
+         (g-vl0 "e8b2366bb5aca6c6b8c9cbacec92c822da158ee680aebfdda634c0c2c2977762")
+         (g-vl7 "67e943867c519111b64854b8ea1449d4e49691d894e11a0cc2228c664cee0876")
+         (g-v-agg "2598c4f85774e4148891e0e60342d77269f07c70f2ccbe739692a346c9818cfa")
+         (g-vl-agg "c61068476441a3f8488ba278233b08ca5b00d3b84f1c2987d42ab329809073af"))
+    (progn
+      ;; Stdout must contain all 6 WROTE lines (with exact dynamic JPEG/WebP split) and empty stderr.
+      (req (equal (at r1 2) "") "full prod stderr empty")
+      (req (fx= (count-lines (at r1 1)) 6) "full prod 6 WROTE lines")
+      (req (fx>= (string-find (at r1 1) (cat "text_200.txt: n=512 p50=200 p95=200 p99=200 total_toks=102400 sha256=" (sub g-t200 0 16)) 0) 0)
+           "stdout text_200 summary")
+      (req (fx>= (string-find (at r1 1) "vision_imgs/manifest.txt: n=64 (46 JPEG/72%, 18 WebP/28%)" 0) 0)
+           "stdout vision manifest dynamic split summary")
+      ;; Exact line counts
+      (req (fx= (count-lines (read-file (cat d1 "/text_200.txt"))) 512) "text_200 512 lines")
+      (req (fx= (count-lines (read-file (cat d1 "/text_mixed.txt"))) 512) "text_mixed 512 lines")
+      (req (fx= (count-lines (read-file (cat d1 "/text_450.txt"))) 256) "text_450 256 lines")
+      (req (fx= (count-lines (read-file (cat d1 "/long_stress.txt"))) 128) "long_stress 128 lines")
+      (req (fx= (count-lines (read-file (cat d1 "/vl_shard/texts.txt"))) 64) "vl texts 64 lines")
+      ;; Exact full-path manifest lines for vision_imgs/manifest.txt and vl_shard/imgs.txt
+      (let ((vman-got (read-file (cat d1 "/vision_imgs/manifest.txt")))
+            (vman-want (expected-manifest-loop (cat d1 "/vision_imgs") nil 0 64 nil))
+            (vlman-got (read-file (cat d1 "/vl_shard/imgs.txt")))
+            (vlman-want (expected-manifest-loop (cat d1 "/vl_shard") t 0 64 nil)))
+        (req (equal vman-got vman-want) "vision_imgs/manifest.txt exact full-path lines")
+        (req (equal vlman-got vlman-want) "vl_shard/imgs.txt exact full-path lines")
+        ;; Pinned SHA-256 golden digests for ALL 5 default text files via external sha256sum
+        (req (equal (external-sha256 (cat d1 "/text_200.txt")) g-t200) "golden sha256 text_200.txt")
+        (req (equal (external-sha256 (cat d1 "/text_mixed.txt")) g-tmix) "golden sha256 text_mixed.txt")
+        (req (equal (external-sha256 (cat d1 "/text_450.txt")) g-t450) "golden sha256 text_450.txt")
+        (req (equal (external-sha256 (cat d1 "/long_stress.txt")) g-tlng) "golden sha256 long_stress.txt")
+        (req (equal (external-sha256 (cat d1 "/vl_shard/texts.txt")) g-tvl) "golden sha256 vl_shard/texts.txt")
+        ;; Pinned SHA-256 golden digests for representative & aggregate (all 128) images
+        (req (equal (external-sha256 (cat d1 "/vision_imgs/img_000.jpg")) g-v0) "golden sha256 img_000.jpg")
+        (req (equal (external-sha256 (cat d1 "/vision_imgs/img_003.jpg")) g-v3) "golden sha256 img_003.jpg")
+        (req (equal (external-sha256 (cat d1 "/vision_imgs/img_007.webp")) g-v7) "golden sha256 img_007.webp")
+        (req (equal (external-sha256 (cat d1 "/vl_shard/prod_000.jpg")) g-vl0) "golden sha256 prod_000.jpg")
+        (req (equal (external-sha256 (cat d1 "/vl_shard/prod_007.webp")) g-vl7) "golden sha256 prod_007.webp")
+        (req (equal (aggregate-img-sha-loop (cat d1 "/vision_imgs") nil 0 64 nil) g-v-agg) "golden aggregate vision_imgs sha256")
+        (req (equal (aggregate-img-sha-loop (cat d1 "/vl_shard") t 0 64 nil) g-vl-agg) "golden aggregate vl_shard sha256")
+        ;; Decoded summary JSON assertions (schema, seed, out_dir, all 5 text_corpora, both image_manifests)
+        (let ((dec (sjson/decode (read-file sj1))))
+          (req (eq (car dec) 'ok) (cat "summary json parse err: " (str (cdr dec))))
+          (let* ((root (cdr dec))
+                 (tc (sjson/jget-vec root "text_corpora" (vec-make 0 (map))))
+                 (im (sjson/jget-vec root "image_manifests" (vec-make 0 (map)))))
+            (req (equal (sjson/jget-str root "schema" "") "alien_embed_corpora_v1") "json schema")
+            (req (equal (sjson/jget-str root "prng" "") "splitmix64") "json prng")
+            (req (fx= (sjson/jget-int root "seed" -1) 20261217) "json seed")
+            (req (equal (sjson/jget-str root "out_dir" "") d1) "json out_dir")
+            (req (fx= (sjson/jget-int root "quality" -1) 85) "json quality")
+            (req (fx= (vec-len tc) 5) "json 5 text_corpora")
+            (check-json-text-entry tc 0 "text_200" (cat d1 "/text_200.txt") 512 200 200 200 102400 g-t200)
+            (check-json-text-entry tc 1 "text_mixed" (cat d1 "/text_mixed.txt") 512 98 309 348 64388 g-tmix)
+            (check-json-text-entry tc 2 "text_450" (cat d1 "/text_450.txt") 256 450 450 450 115200 g-t450)
+            (check-json-text-entry tc 3 "long_stress" (cat d1 "/long_stress.txt") 128 1188 1963 2021 156162 g-tlng)
+            (check-json-text-entry tc 4 "vl_texts" (cat d1 "/vl_shard/texts.txt") 64 121 1085 1609 17322 g-tvl)
+            (req (fx= (vec-len im) 2) "json 2 image_manifests")
+            (check-json-manifest-entry im 0 "vision_imgs" (cat d1 "/vision_imgs/manifest.txt")
+                                       64 46 18 (crypto/sha256-hex vman-got))
+            (check-json-manifest-entry im 1 "vl_shard" (cat d1 "/vl_shard/imgs.txt")
+                                       64 46 18 (crypto/sha256-hex vlman-got)))))
+      ;; Exact 0644 permissions and zero leftover temp files
+      (req (fx= (file-mode (cat d1 "/text_200.txt")) 420) "text_200 mode 0644")
+      (req (fx= (file-mode (cat d1 "/vision_imgs/img_000.jpg")) 420) "img_000.jpg mode 0644")
+      (req (fx= (file-mode (cat d1 "/vision_imgs/img_007.webp")) 420) "img_007.webp mode 0644")
+      (req (fx= (file-mode sj1) 420) "summary json mode 0644")
+      (req (no-temp-files? d1) "no temp files in root")
+      (req (no-temp-files? (cat d1 "/vision_imgs")) "no temp files in vision_imgs")
+      (req (no-temp-files? (cat d1 "/vl_shard")) "no temp files in vl_shard")
+      ;; Byte-for-byte determinism across runs
+      (req (equal (read-file (cat d1 "/text_200.txt")) (read-file (cat d2 "/text_200.txt"))) "det text_200")
+      (req (equal (read-file (cat d1 "/text_mixed.txt")) (read-file (cat d2 "/text_mixed.txt"))) "det text_mixed")
+      (req (equal (read-file (cat d1 "/text_450.txt")) (read-file (cat d2 "/text_450.txt"))) "det text_450")
+      (req (equal (read-file (cat d1 "/long_stress.txt")) (read-file (cat d2 "/long_stress.txt"))) "det long_stress")
+      (req (equal (read-file (cat d1 "/vl_shard/texts.txt")) (read-file (cat d2 "/vl_shard/texts.txt"))) "det vl texts")
+      (req (equal (read-file (cat d1 "/vision_imgs/img_000.jpg")) (read-file (cat d2 "/vision_imgs/img_000.jpg"))) "det vision jpg")
+      (req (equal (read-file (cat d1 "/vision_imgs/img_007.webp")) (read-file (cat d2 "/vision_imgs/img_007.webp"))) "det vision webp")
+      (req (equal (read-file (cat d1 "/vl_shard/prod_000.jpg")) (read-file (cat d2 "/vl_shard/prod_000.jpg"))) "det vl jpg")
+      (req (equal (read-file (cat d1 "/vl_shard/prod_007.webp")) (read-file (cat d2 "/vl_shard/prod_007.webp"))) "det vl webp")
+      ;; Decode representative generated JPEG & WebP files from disk
+      (match (jpg/jpeg-decode-image (read-file (cat d1 "/vision_imgs/img_003.jpg")))
+        ((res/Ok im) (req (and (fx= (img/image-width im) 768) (fx= (img/image-height im) 768)) "disk img_003.jpg 768x768"))
+        ((res/Err e) (req nil (cat "disk img_003.jpg decode: " e))))
+      (match (wp/webp-decode (read-file (cat d1 "/vision_imgs/img_008.webp")))
+        ((res/Ok im) (req (and (fx= (img/image-width im) 384) (fx= (img/image-height im) 384)) "disk img_008.webp 384x384"))
+        ((res/Err e) (req nil (cat "disk img_008.webp decode: " e))))
+      (match (jpg/jpeg-decode-image (read-file (cat d1 "/vl_shard/prod_000.jpg")))
+        ((res/Ok im) (req (and (fx= (img/image-width im) 576) (fx= (img/image-height im) 576)) "disk prod_000.jpg 576x576"))
+        ((res/Err e) (req nil (cat "disk prod_000.jpg decode: " e))))
+      (match (wp/webp-decode (read-file (cat d1 "/vl_shard/prod_007.webp")))
+        ((res/Ok im) (req (and (fx= (img/image-width im) 576) (fx= (img/image-height im) 576)) "disk prod_007.webp 576x576"))
+        ((res/Err e) (req nil (cat "disk prod_007.webp decode: " e))))
+      ;; Verify build/alien-run invocation produces exact output and dynamic 2-JPEG/0-WebP stdout split
+      (let* ((d3 (in-dir elf "prod_runner"))
+             (r3 (expect-rc runner (ctx-repo runner) (mini-args d3) 0 "alien-run mini")))
+        (req (equal (at r3 2) "") "alien-run stderr empty")
+        (req (fx= (count-lines (read-file (cat d3 "/text_200.txt"))) 2) "alien-run 2 lines")
+        (req (fx>= (string-find (at r3 1) "vision_imgs/manifest.txt: n=2 (2 JPEG/100%, 0 WebP/0%)" 0) 0)
+             "alien-run dynamic 100% JPEG / 0% WebP stdout"))
+      (tool! (list "rm" "-rf" "--" d1 d2 (in-dir elf "prod_runner") sj1 sj2))
+      t)))
+
+;; True when missing optional host capabilities must fail closed rather than skip.
+(def- no-skip-p () -> bool !exec
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP"))
+        (st (sh/getenv "ALIEN_STRICT_TESTS"))
+        (ci (sh/getenv "CI")))
+    (or (and (not (null ns)) (not (equal ns "")) (not (equal ns "0")))
+        (and (not (null st)) (not (equal st "")) (not (equal st "0")))
+        (and (not (null ci)) (not (equal ci "")) (not (equal ci "0"))))))
+
+;; True when directory `dir` exists and contains zero entries.
+(def- dir-empty? ((dir str)) -> bool !fs-ro
+  (let ((ents (sys-readdir-result dir)))
+    (and (not (fixnump ents)) (null ents))))
+
+;; True when directory `dir` exists and contains exactly one entry named `only`.
+(def- dir-only-entry? ((dir str) (only str)) -> bool !fs-ro
+  (let ((ents (sys-readdir-result dir)))
+    (if (fixnump ents)
+      nil
+      (and (not (null ents)) (equal (car ents) only) (null (cdr ents))))))
+
+;; Verify all n generated images in `dir` match core encoder byte-for-byte (and optionally match `other-dir`).
+(def- check-images-exact-loop ((dir str) (other-dir str) (is-vl bool) (seed i64) (sz i64) (qual i64)
+                               (i i64) (n i64)) -> bool !fs-ro
+  (if (fx>= i n)
+    t
+    (let* ((leaf (if is-vl (core/vl-image-name i) (core/vision-image-name i)))
+           (got (read-file (cat dir "/" leaf)))
+           (want (match (if is-vl (core/encode-vl-image seed i sz qual) (core/encode-vision-image seed i sz qual))
+                   ((res/Ok b) b)
+                   ((res/Err e) (error (cat "core encode failed for " leaf ": " e))))))
+      (req (equal got want) (cat "nondefault exact bytes " leaf))
+      (if (not (equal other-dir ""))
+        (req (equal got (read-file (cat other-dir "/" leaf))) (cat "elf vs alien-run exact bytes " leaf)))
+      (check-images-exact-loop dir other-dir is-vl seed sz qual (fx+ i 1) n))))
+
+;; ---- 1b. Non-Default Flags (--seed 7 --quality 40 --vision-size 48 --vl-size 40) & All-Stream Seed Sensitivity ----
+
+(def- custom-args ((out-dir str) (seed i64) (qual i64) (vsz i64) (vlsz i64)) -> StrList
+  (list "--out-dir" out-dir
+        "--seed" (str seed) "--quality" (str qual)
+        "--vision-size" (str vsz) "--vl-size" (str vlsz)
+        "--text-200-count" "4" "--text-mixed-count" "4"
+        "--text-450-count" "4" "--long-stress-count" "4"
+        "--vision-count" "10" "--vl-count" "10"))
+
+(def- check-nondefault-flags-and-seeds ((elf Ctx) (runner Ctx)) -> bool (!fs !fs-ro !exec)
+  (let* ((base (in-dir elf "nondefault"))
+         (d-elf (cat base "/elf_s7_q40"))
+         (d-run (cat base "/run_s7_q40"))
+         (d-q85 (cat base "/elf_s7_q85"))
+         (d-def (cat base "/elf_sdef_q40"))
+         (sj-elf (cat base "/sj_elf.json"))
+         (sj-run (cat base "/sj_run.json"))
+         (r-elf (expect-rc elf (ctx-dir elf)
+                           (append (custom-args d-elf 7 40 48 40) (list "--summary-json" sj-elf))
+                           0 "elf nondefault s7 q40"))
+         (r-run (expect-rc runner (ctx-repo runner)
+                           (append (custom-args d-run 7 40 48 40) (list "--summary-json" sj-run))
+                           0 "alien-run nondefault s7 q40"))
+         (_r-q85 (expect-rc elf (ctx-dir elf) (custom-args d-q85 7 85 48 40) 0 "elf s7 q85"))
+         (_r-def (expect-rc elf (ctx-dir elf) (custom-args d-def 20261217 40 48 40) 0 "elf default-seed q40"))
+         (c200 (core/build-text-200 7 4))
+         (cmix (core/build-text-mixed 7 4))
+         (c450 (core/build-text-450 7 4))
+         (clng (core/build-long-stress 7 4))
+         (cvlt (core/build-vl-texts 7 10))
+         (vman-want (expected-manifest-loop (cat d-elf "/vision_imgs") nil 0 10 nil))
+         (vlman-want (expected-manifest-loop (cat d-elf "/vl_shard") t 0 10 nil)))
+    (progn
+      ;; Stdout dynamic 70/30 split & empty stderr on both ELF and alien-run
+      (req (equal (at r-elf 2) "") "nondefault elf stderr empty")
+      (req (equal (at r-run 2) "") "nondefault alien-run stderr empty")
+      (req (fx>= (string-find (at r-elf 1) "vision_imgs/manifest.txt: n=10 (7 JPEG/70%, 3 WebP/30%)" 0) 0)
+           "nondefault elf 70/30 stdout")
+      ;; Byte-for-byte parity of ALL 5 text files & both manifests against core builders AND alien-run
+      (req (equal (read-file (cat d-elf "/text_200.txt")) (core/textcorpus-content c200)) "s7 exact text_200")
+      (req (equal (read-file (cat d-elf "/text_mixed.txt")) (core/textcorpus-content cmix)) "s7 exact text_mixed")
+      (req (equal (read-file (cat d-elf "/text_450.txt")) (core/textcorpus-content c450)) "s7 exact text_450")
+      (req (equal (read-file (cat d-elf "/long_stress.txt")) (core/textcorpus-content clng)) "s7 exact long_stress")
+      (req (equal (read-file (cat d-elf "/vl_shard/texts.txt")) (core/textcorpus-content cvlt)) "s7 exact vl_texts")
+      (req (equal (read-file (cat d-run "/text_200.txt")) (core/textcorpus-content c200)) "runner s7 text_200")
+      (req (equal (read-file (cat d-run "/text_mixed.txt")) (core/textcorpus-content cmix)) "runner s7 text_mixed")
+      (req (equal (read-file (cat d-run "/text_450.txt")) (core/textcorpus-content c450)) "runner s7 text_450")
+      (req (equal (read-file (cat d-run "/long_stress.txt")) (core/textcorpus-content clng)) "runner s7 long_stress")
+      (req (equal (read-file (cat d-run "/vl_shard/texts.txt")) (core/textcorpus-content cvlt)) "runner s7 vl_texts")
+      (req (equal (read-file (cat d-elf "/vision_imgs/manifest.txt")) vman-want) "s7 vision manifest")
+      (req (equal (read-file (cat d-elf "/vl_shard/imgs.txt")) vlman-want) "s7 vl manifest")
+      (req (equal (read-file (cat d-run "/vision_imgs/manifest.txt"))
+                  (expected-manifest-loop (cat d-run "/vision_imgs") nil 0 10 nil)) "runner s7 vision manifest")
+      (req (equal (read-file (cat d-run "/vl_shard/imgs.txt"))
+                  (expected-manifest-loop (cat d-run "/vl_shard") t 0 10 nil)) "runner s7 vl manifest")
+      ;; Byte-for-byte parity of ALL 20 generated images (10 vision + 10 vl) against core AND alien-run
+      (check-images-exact-loop (cat d-elf "/vision_imgs") (cat d-run "/vision_imgs") nil 7 48 40 0 10)
+      (check-images-exact-loop (cat d-elf "/vl_shard") (cat d-run "/vl_shard") t 7 40 40 0 10)
+      ;; Decoded summary JSON assertions: seed==7, quality==40, all 5 text_corpora (pinned hardcoded seed-7
+      ;; total_toks & SHA-256 digests kill hardcoded-20261217 mutants on length streams 12, 14, 17!), and both manifests.
+      (let ((dec (sjson/decode (read-file sj-elf)))
+            (s7-t200 "6908433e028161d4b514b776447a104778daeb0493167c934ef37765bed69ae1")
+            (s7-tmix "e84b2140c90bbf01d7f1546d5037fc52bad04f024228e941e78f5069786dc7bc")
+            (s7-t450 "0fe7c7b135661aaf956e2b2341cfc1b1fa9f8740f538edaf28e1aa10d5083b8b")
+            (s7-tlng "ee2e3cb826fe9b47e6198168b0226e0c5a7fc6cf6677295b944d038d400723c3")
+            (s7-tvlt "c0c6c0275252a65703a20f9c2d07c5856a6262d8083cb51b054a134490af6d62"))
+        (req (eq (car dec) 'ok) (cat "nondefault summary json err: " (str (cdr dec))))
+        (let* ((root (cdr dec))
+               (tc (sjson/jget-vec root "text_corpora" (vec-make 0 (map))))
+               (im (sjson/jget-vec root "image_manifests" (vec-make 0 (map)))))
+          (req (fx= (sjson/jget-int root "seed" -1) 7) "nondefault json seed==7")
+          (req (fx= (sjson/jget-int root "quality" -1) 40) "nondefault json quality==40")
+          (req (equal (sjson/jget-str root "out_dir" "") d-elf) "nondefault json out_dir")
+          (check-json-text-entry tc 0 "text_200" (cat d-elf "/text_200.txt") 4 200 200 200 800 s7-t200)
+          (check-json-text-entry tc 1 "text_mixed" (cat d-elf "/text_mixed.txt") 4 116 181 182 447 s7-tmix)
+          (check-json-text-entry tc 2 "text_450" (cat d-elf "/text_450.txt") 4 450 450 450 1800 s7-t450)
+          (check-json-text-entry tc 3 "long_stress" (cat d-elf "/long_stress.txt") 4 1646 1987 2023 6330 s7-tlng)
+          (check-json-text-entry tc 4 "vl_texts" (cat d-elf "/vl_shard/texts.txt") 10 217 633 758 2783 s7-tvlt)
+          (check-json-manifest-entry im 0 "vision_imgs" (cat d-elf "/vision_imgs/manifest.txt")
+                                     10 7 3 (crypto/sha256-hex vman-want))
+          (check-json-manifest-entry im 1 "vl_shard" (cat d-elf "/vl_shard/imgs.txt")
+                                     10 7 3 (crypto/sha256-hex vlman-want))))
+      ;; Decoded JPEG & WebP dimensions match exact 48x48 (vision_imgs) and 40x40 (vl_shard)
+      (match (jpg/jpeg-decode-image (read-file (cat d-elf "/vision_imgs/img_000.jpg")))
+        ((res/Ok im) (req (and (fx= (img/image-width im) 48) (fx= (img/image-height im) 48)) "disk vision jpg 48x48"))
+        ((res/Err e) (req nil (cat "disk vision jpg 48x48 dec: " e))))
+      (match (wp/webp-decode (read-file (cat d-elf "/vision_imgs/img_007.webp")))
+        ((res/Ok im) (req (and (fx= (img/image-width im) 48) (fx= (img/image-height im) 48)) "disk vision webp 48x48"))
+        ((res/Err e) (req nil (cat "disk vision webp 48x48 dec: " e))))
+      (match (jpg/jpeg-decode-image (read-file (cat d-elf "/vl_shard/prod_000.jpg")))
+        ((res/Ok im) (req (and (fx= (img/image-width im) 40) (fx= (img/image-height im) 40)) "disk vl jpg 40x40"))
+        ((res/Err e) (req nil (cat "disk vl jpg 40x40 dec: " e))))
+      (match (wp/webp-decode (read-file (cat d-elf "/vl_shard/prod_007.webp")))
+        ((res/Ok im) (req (and (fx= (img/image-width im) 40) (fx= (img/image-height im) 40)) "disk vl webp 40x40"))
+        ((res/Err e) (req nil (cat "disk vl webp 40x40 dec: " e))))
+      ;; Quality 40 vs default quality 85: JPEG bytes & sizes strictly differ (and WebP bytes differ)
+      (let ((vj40 (read-file (cat d-elf "/vision_imgs/img_000.jpg")))
+            (vj85 (read-file (cat d-q85 "/vision_imgs/img_000.jpg")))
+            (vlj40 (read-file (cat d-elf "/vl_shard/prod_000.jpg")))
+            (vlj85 (read-file (cat d-q85 "/vl_shard/prod_000.jpg"))))
+        (req (and (not (equal vj40 vj85)) (fx< (len vj40) (len vj85))) "vision JPEG q40 smaller than q85")
+        (req (and (not (equal vlj40 vlj85)) (fx< (len vlj40) (len vlj85))) "vl JPEG q40 smaller than q85")
+        (req (not (equal (read-file (cat d-elf "/vision_imgs/img_007.webp"))
+                         (read-file (cat d-q85 "/vision_imgs/img_007.webp")))) "vision WebP q40 != q85")
+        (req (not (equal (read-file (cat d-elf "/vl_shard/prod_007.webp"))
+                         (read-file (cat d-q85 "/vl_shard/prod_007.webp")))) "vl WebP q40 != q85"))
+      ;; ALL 10 SplitMix64 seed streams (1, 2, 3, 4, 5, 6, 7, 12, 14, 17) differ between --seed 20261217 and --seed 7!
+      (req (not (fx= (core/textcorpus-total-toks cmix) (core/textcorpus-total-toks (core/build-text-mixed 20261217 4))))
+           "e2e seed diff stream 12 text_mixed total_toks")
+      (req (not (fx= (core/textcorpus-total-toks clng) (core/textcorpus-total-toks (core/build-long-stress 20261217 4))))
+           "e2e seed diff stream 14 long_stress total_toks")
+      (req (not (fx= (core/textcorpus-total-toks cvlt) (core/textcorpus-total-toks (core/build-vl-texts 20261217 10))))
+           "e2e seed diff stream 17 vl_texts total_toks")
+      (req (not (equal (read-file (cat d-elf "/text_200.txt")) (read-file (cat d-def "/text_200.txt")))) "e2e seed diff text_200")
+      (req (not (equal (read-file (cat d-elf "/text_mixed.txt")) (read-file (cat d-def "/text_mixed.txt")))) "e2e seed diff text_mixed")
+      (req (not (equal (read-file (cat d-elf "/text_450.txt")) (read-file (cat d-def "/text_450.txt")))) "e2e seed diff text_450")
+      (req (not (equal (read-file (cat d-elf "/long_stress.txt")) (read-file (cat d-def "/long_stress.txt")))) "e2e seed diff long_stress")
+      (req (not (equal (read-file (cat d-elf "/vl_shard/texts.txt")) (read-file (cat d-def "/vl_shard/texts.txt")))) "e2e seed diff vl_texts")
+      ;; Pin hardcoded seed-7 SHA-256 aggregates for image streams 5 (vision_imgs) and 6 (vl_shard)
+      ;; (distinct from default seed 20261217 and seed 8, killing stream 5/6 seed-substitution mutants).
+      (let ((s7-v-agg "e3c5b529ddf4e52e3151c8731a202594ff1ff5fdb5ffc4188d515dde6d8194bd")
+            (s7-vl-agg "38e4d073074178f2dc337ca3fab311e91aa8487efbe64fa32317cb984a06bc6c")
+            (got-s7-v-agg (aggregate-img-sha-loop (cat d-elf "/vision_imgs") nil 0 10 nil))
+            (got-s7-vl-agg (aggregate-img-sha-loop (cat d-elf "/vl_shard") t 0 10 nil)))
+        (req (not (equal (read-file (cat d-elf "/vision_imgs/img_000.jpg")) (read-file (cat d-def "/vision_imgs/img_000.jpg"))))
+             "e2e seed diff vision jpg")
+        (req (not (equal (read-file (cat d-elf "/vision_imgs/img_007.webp")) (read-file (cat d-def "/vision_imgs/img_007.webp"))))
+             "e2e seed diff vision webp")
+        (req (equal got-s7-v-agg s7-v-agg) "pinned seed-7 vision_imgs aggregate sha256")
+        (req (not (equal got-s7-v-agg (aggregate-img-sha-loop (cat d-def "/vision_imgs") nil 0 10 nil)))
+             "e2e seed diff vision aggregate")
+        (req (not (equal (read-file (cat d-elf "/vl_shard/prod_000.jpg")) (read-file (cat d-def "/vl_shard/prod_000.jpg"))))
+             "e2e seed diff vl jpg")
+        (req (not (equal (read-file (cat d-elf "/vl_shard/prod_007.webp")) (read-file (cat d-def "/vl_shard/prod_007.webp"))))
+             "e2e seed diff vl webp")
+        (req (equal got-s7-vl-agg s7-vl-agg) "pinned seed-7 vl_shard aggregate sha256")
+        (req (not (equal got-s7-vl-agg (aggregate-img-sha-loop (cat d-def "/vl_shard") t 0 10 nil)))
+             "e2e seed diff vl aggregate"))
+      (tool! (list "rm" "-rf" "--" base))
+      t)))
+
+;; ---- 2. CLI Error Handling (exit 2) ----
+
+(def- check-cli-case ((c Ctx) (cwd str) (args StrList)) -> bool !exec
+  (let ((r (expect-rc c cwd args 2 (cat "cli-err " (string-join args " ")))))
+    (req (equal (at r 1) "") "cli-err stdout empty")
+    (req (string-eq-at (at r 2) 0 (core/usage-text)) "cli-err stderr starts with usage")))
+
+(def- check-cases-loop ((c Ctx) (cwd str) (xs (list StrList))) -> bool !exec
+  (if (null xs)
+    t
+    (progn (check-cli-case c cwd (car xs)) (check-cases-loop c cwd (cdr xs)))))
+
+(def- check-cli-errors ((elf Ctx) (runner Ctx)) -> bool (!fs-ro !exec)
+  (let* ((no-dir (in-dir elf "cli_no_mkdir"))
+         (cases (list (list "--bogus")
+                      (list "extra")
+                      (list "-h" "--help")
+                      (list "--help" "--bogus")
+                      (list "--seed" "1" "--seed" "2")
+                      (list "--out-dir" "--seed" "1")
+                      (list "--seed" "-5")
+                      (list "--seed=99999999999999999999999")
+                      (list "--text-200-count" "16385")
+                      (list "--long-stress-count" "2049")
+                      (list "--quality" "101")
+                      (list "--out-dir=")
+                      (list "--out-dir" (cat no-dir "/a\nb"))
+                      (list "--out-dir" (cat no-dir "/a\rb"))
+                      (list "--out-dir" (cat no-dir "/bad" (bytes-byte 255)))
+                      (list "--out-dir" (cat no-dir "/ok") "--summary-json" (cat no-dir "/s\n.json"))
+                      (list "--out-dir" (cat no-dir "/ok") "--summary-json" (cat no-dir "/s\r.json"))
+                      (list "--out-dir" (cat no-dir "/ok") "--summary-json" (cat no-dir "/s" (bytes-byte 192) (bytes-byte 175) ".json")))))
+    (progn
+      (expect-rc elf "/" (list "--help") 0 "elf --help")
+      (expect-rc runner (ctx-repo runner) (list "--help") 0 "runner --help")
+      (check-cases-loop elf "/" cases)
+      (check-cases-loop runner (ctx-repo runner) cases)
+      (req (null (sys-lstat no-dir)) "invalid CLI paths created zero directories")
+      t)))
+
+;; ---- 3. Unsearchable CWD Parent (000 / 600 / 444) ----
+
+(def- check-unsearchable-cwd-mode ((elf Ctx) (mode str)) -> bool (!fs !fs-ro !exec)
+  (let* ((parent (in-dir elf (cat "unsearch_" mode)))
+         (child (cat parent "/child"))
+         (abs-out (in-dir elf (cat "unsearch_abs_out_" mode)))
+         (abs-sj (in-dir elf (cat "unsearch_abs_" mode ".json")))
+         (script (cat "set -eu; cd \"$1\"; chmod \"$2\" \"$3\"; "
+                      "rc=0; \"$4\" --out-dir \"$5\" --summary-json \"$6\" "
+                      "--text-200-count 2 --text-mixed-count 2 --text-450-count 2 --long-stress-count 2 "
+                      "--vision-count 2 --vl-count 2 --vision-size 32 --vl-size 32 > /dev/null || rc=$?; "
+                      "if [ \"$rc\" -eq 0 ]; then \"$4\" --out-dir rel_out "
+                      "--text-200-count 2 --text-mixed-count 2 --text-450-count 2 --long-stress-count 2 "
+                      "--vision-count 2 --vl-count 2 --vision-size 32 --vl-size 32 > /dev/null || rc=$?; fi; "
+                      "chmod 700 \"$3\"; exit \"$rc\"")))
+    (progn
+      (tool! (list "mkdir" "-p" child))
+      (let ((r (sh/exec-cmd (list "sh" "-c" script "sh" child mode parent (car (ctx-cmd elf)) abs-out abs-sj) "")))
+        (tool! (list "chmod" "700" parent))
+        (req (fx= (at r 0) 0) (cat "unsearchable parent " mode " failed: " (at r 2)))
+        (req (fx= (count-lines (read-file (cat abs-out "/text_200.txt"))) 2) (cat "unsearchable " mode " abs output"))
+        (req (fx= (count-lines (read-file (cat child "/rel_out/text_200.txt"))) 2) (cat "unsearchable " mode " rel output"))
+        (req (not (null (sys-lstat abs-sj))) (cat "unsearchable " mode " summary json")))
+      (tool! (list "rm" "-rf" "--" parent abs-out abs-sj))
+      t)))
+
+(def- check-unsearchable-cwd ((elf Ctx)) -> bool (!fs !fs-ro !exec)
+  (progn
+    (check-unsearchable-cwd-mode elf "000")
+    (check-unsearchable-cwd-mode elf "600")
+    (check-unsearchable-cwd-mode elf "444")
+    t))
+
+;; Repeat string `s` `n` times in O(N * len(s)).
+(def- repeat-str-loop ((s str) (n i64) (acc StrList)) -> str
+  (if (fx<= n 0) (string-join acc "") (repeat-str-loop s (fx- n 1) (cons s acc))))
+
+;; Assert a list of colliding --summary-json paths all fail with exit 1, 0 stdout bytes, and leave `fresh-dir` uncreated.
+(def- expect-collisions-fresh-loop ((elf Ctx) (cwd str) (out-arg str) (fresh-path str) (sjs StrList)) -> bool (!fs-ro !exec)
+  (if (null sjs)
+    t
+    (let* ((sj (car sjs))
+           (r (expect-rc elf cwd (mini-args-summary out-arg sj) 1 (cat "fresh collide " sj))))
+      (req (equal (at r 1) "") (cat "zero stdout on collision " sj))
+      (req (null (sys-lstat fresh-path)) (cat "zero dirs created on collision " sj))
+      (expect-collisions-fresh-loop elf cwd out-arg fresh-path (cdr sjs)))))
+
+(def- expect-collisions-empty-loop ((elf Ctx) (cwd str) (out-arg str) (empty-path str) (sjs StrList)) -> bool (!fs-ro !exec)
+  (if (null sjs)
+    t
+    (let* ((sj (car sjs))
+           (r (expect-rc elf cwd (mini-args-summary out-arg sj) 1 (cat "empty-dir collide " sj))))
+      (req (equal (at r 1) "") (cat "zero stdout on empty-dir collision " sj))
+      (req (dir-empty? empty-path) (cat "zero corpora created in empty out-dir on " sj))
+      (expect-collisions-empty-loop elf cwd out-arg empty-path (cdr sjs)))))
+
+;; Exhaustive --summary-json collision checks covering ALL 5 text files, manifests, images,
+;; beneath-generated-file ancestors, '..' traversal unification (M1), vision_imgs/missing-dotdot
+;; mutants (L2), and O(N) linear scaling with 16,000 './' segments (M2).
+(def- check-summary-collisions ((elf Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((base (in-dir elf "coll"))
+         (cnew (cat base "/coll_new"))
+         (calias (cat base "/coll_alias_fresh"))
+         (cempty (cat base "/coll_empty"))
+         (csub (cat base "/coll_sub"))
+         (cvis (cat base "/coll_vis"))
+         (cwdbase (cat base "/sub_cwd"))
+         (cscale (cat base "/scale_16k"))
+         (cext (cat base "/coll_existing")))
+    (progn
+      (tool! (list "mkdir" "-p" base))
+      ;; 1. Fresh OUT (lexical): ALL 5 text files, manifests, images, beneath-ancestor, AND file/../s.json (M1) -> ZERO dirs!
+      (expect-collisions-fresh-loop elf (ctx-dir elf) cnew cnew
+        (list (cat cnew "/text_200.txt")
+              (cat cnew "/text_mixed.txt")
+              (cat cnew "/text_450.txt")
+              (cat cnew "/long_stress.txt")
+              (cat cnew "/./text_200.txt")
+              (cat cnew "/vision_imgs/../text_200.txt")
+              (cat cnew "/vision_imgs/manifest.txt")
+              (cat cnew "/vision_imgs/img_000.jpg")
+              (cat cnew "/vl_shard/imgs.txt")
+              (cat cnew "/vl_shard/texts.txt")
+              (cat cnew "/vl_shard/prod_000.jpg")
+              (cat cnew "/text_200.txt/s.json")
+              (cat cnew "/text_mixed.txt/s.json")
+              (cat cnew "/text_450.txt/s.json")
+              (cat cnew "/long_stress.txt/s.json")
+              (cat cnew "/vl_shard/texts.txt/s.json")
+              (cat cnew "/vl_shard/imgs.txt/s.json")
+              (cat cnew "/vision_imgs/manifest.txt/s.json")
+              (cat cnew "/vision_imgs/img_000.jpg/s.json")
+              (cat cnew "/vl_shard/prod_000.jpg/s.json")
+              (cat cnew "/vl_shard/texts.txt/../s.json")
+              (cat cnew "/text_200.txt/../s.json")
+              (cat cnew "/vision_imgs/manifest.txt/../s.json")
+              (cat cnew "/vision_imgs/img_000.jpg/../s.json")))
+      ;; Ancestor of OUT rejected before mkdir
+      (let ((r-anc (expect-rc elf (ctx-dir elf) (mini-args-summary (cat cnew "/sub") cnew) 1 "summary ancestor of out-dir")))
+        (req (equal (at r-anc 1) "") "zero stdout when summary is ancestor of out-dir")
+        (req (null (sys-lstat cnew)) "zero dirs created when summary is ancestor of out-dir"))
+      ;; 2. Fresh OUT via relative-vs-absolute (dev, ino) anchor + relative segments (including M1 file/../s.json) -> ZERO dirs!
+      (expect-collisions-fresh-loop elf base calias calias
+        (list "coll_alias_fresh/text_200.txt"
+              "coll_alias_fresh/text_mixed.txt"
+              "coll_alias_fresh/text_450.txt"
+              "coll_alias_fresh/long_stress.txt"
+              "coll_alias_fresh/vl_shard/texts.txt"
+              "coll_alias_fresh/text_200.txt/s.json"
+              "coll_alias_fresh/text_mixed.txt/s.json"
+              "coll_alias_fresh/text_450.txt/s.json"
+              "coll_alias_fresh/long_stress.txt/s.json"
+              "coll_alias_fresh/vl_shard/texts.txt/s.json"
+              "coll_alias_fresh/vl_shard/texts.txt/../s.json"
+              "coll_alias_fresh/vision_imgs/manifest.txt/s.json"
+              "coll_alias_fresh/vision_imgs/img_000.jpg/s.json"
+              "coll_alias_fresh/vl_shard/prod_000.jpg/s.json"))
+      ;; Reverse direction (relative --out-dir, absolute --summary-json) on fresh OUT -> ZERO dirs!
+      (expect-collisions-fresh-loop elf base "coll_alias_fresh" calias
+        (list (cat calias "/text_200.txt/s.json")
+              (cat calias "/vl_shard/texts.txt/s.json")
+              (cat calias "/vl_shard/texts.txt/../s.json")))
+      ;; 2b. Opus L2 & Neon note: missing/../../new/text_200.txt/s.json and missing/../../<cwd>/out/vl_shard/texts.txt/s.json
+      ;;     tested BOTH when `missing` does not exist AND when `missing` exists as a real dir -> ZERO dirs/files!
+      (tool! (list "mkdir" "-p" cwdbase))
+      (let ((r-m1 (expect-rc elf cwdbase (mini-args-summary "../new" "missing/../../new/text_200.txt/s.json")
+                             1 "missing/../../new/text_200.txt/s.json"))
+            (r-m2 (expect-rc elf cwdbase (mini-args-summary "out" "missing/../../sub_cwd/out/vl_shard/texts.txt/s.json")
+                             1 "missing/../../sub_cwd/out/vl_shard/texts.txt/s.json")))
+        (req (equal (at r-m1 1) "") "zero stdout on missing/../../new")
+        (req (equal (at r-m2 1) "") "zero stdout on missing/../../sub_cwd/out")
+        (req (null (sys-lstat (cat base "/new"))) "zero dirs created for ../new")
+        (req (null (sys-lstat (cat cwdbase "/out"))) "zero dirs created for sub_cwd/out")
+        (req (null (sys-lstat (cat cwdbase "/missing"))) "missing dir never created"))
+      ;; Now create real `missing` directory and verify BOTH colliding aliases STILL fail with 0 dirs created!
+      (tool! (list "mkdir" "-p" (cat cwdbase "/missing")))
+      (let ((r-m3 (expect-rc elf cwdbase (mini-args-summary "../new" "missing/../../new/text_200.txt/s.json")
+                             1 "existing-missing/../../new/text_200.txt/s.json"))
+            (r-m4 (expect-rc elf cwdbase (mini-args-summary "out" "missing/../../sub_cwd/out/vl_shard/texts.txt/s.json")
+                             1 "existing-missing/../../sub_cwd/out/vl_shard/texts.txt/s.json")))
+        (req (equal (at r-m3 1) "") "zero stdout on existing-missing/../../new")
+        (req (equal (at r-m4 1) "") "zero stdout on existing-missing/../../sub_cwd/out")
+        (req (null (sys-lstat (cat base "/new"))) "zero dirs created for ../new with real missing/")
+        (req (null (sys-lstat (cat cwdbase "/out"))) "zero dirs created for sub_cwd/out with real missing/"))
+      ;; 3. Pre-existing EMPTY OUT via relative-vs-absolute (dev, ino) alias -> 0 corpora or subdirs created!
+      (tool! (list "mkdir" "-p" cempty))
+      (expect-collisions-empty-loop elf base cempty cempty
+        (list "coll_empty/text_200.txt"
+              "coll_empty/text_mixed.txt"
+              "coll_empty/text_450.txt"
+              "coll_empty/long_stress.txt"
+              "coll_empty/./text_200.txt"
+              "coll_empty/vision_imgs/../text_200.txt"
+              "coll_empty/vision_imgs/manifest.txt"
+              "coll_empty/vision_imgs/img_000.jpg"
+              "coll_empty/vl_shard/imgs.txt"
+              "coll_empty/vl_shard/texts.txt"
+              "coll_empty/vl_shard/prod_001.jpg"
+              "coll_empty/text_200.txt/s.json"
+              "coll_empty/text_mixed.txt/s.json"
+              "coll_empty/text_450.txt/s.json"
+              "coll_empty/long_stress.txt/s.json"
+              "coll_empty/vl_shard/texts.txt/s.json"
+              "coll_empty/vl_shard/texts.txt/../s.json"
+              "coll_empty/vision_imgs/img_000.jpg/s.json"
+              "coll_empty/vl_shard/prod_000.jpg/s.json"))
+      ;; 4. Pre-existing vl_shard subdir with CWD inside vl_shard (including Sol M1 missing/.. repros!) -> 0 files/dirs!
+      (tool! (list "mkdir" "-p" (cat csub "/vl_shard")))
+      (let ((r-vl1 (expect-rc elf (cat csub "/vl_shard") (mini-args-summary csub "texts.txt/s.json")
+                              1 "cwd inside vl_shard texts.txt/s.json"))
+            (r-vl2 (expect-rc elf (cat csub "/vl_shard") (mini-args-summary "missing/.." "texts.txt/s.json")
+                              1 "cwd inside vl_shard out=missing/.."))
+            (r-vl3 (expect-rc elf (cat csub "/vl_shard") (mini-args-summary "missing/../../../coll_sub" "texts.txt/s.json")
+                              1 "cwd inside vl_shard out=missing/../../../coll_sub"))
+            (r-vl4 (expect-rc elf (cat csub "/vl_shard") (mini-args-summary "../../coll_sub" "texts.txt/s.json")
+                              1 "cwd inside vl_shard out=../../coll_sub")))
+        (req (equal (at r-vl1 1) "") "zero stdout on vl_shard refusal 1")
+        (req (equal (at r-vl2 1) "") "zero stdout on vl_shard refusal 2")
+        (req (equal (at r-vl3 1) "") "zero stdout on vl_shard refusal 3")
+        (req (equal (at r-vl4 1) "") "zero stdout on vl_shard refusal 4")
+        (req (dir-empty? (cat csub "/vl_shard")) "zero files written in vl_shard on refusal")
+        (req (null (sys-lstat (cat csub "/text_200.txt"))) "zero root corpora written on vl_shard refusal")
+        (req (null (sys-lstat (cat csub "/vision_imgs"))) "zero vision_imgs dir created on vl_shard refusal"))
+      ;; 4b. Opus L2: Pre-existing vision_imgs subdir with CWD inside vision_imgs -> 0 corpus files/dirs written!
+      (tool! (list "mkdir" "-p" (cat cvis "/vision_imgs")))
+      (let ((r-v1 (expect-rc elf (cat cvis "/vision_imgs") (mini-args-summary cvis "manifest.txt/s.json")
+                             1 "cwd inside vision_imgs manifest.txt/s.json"))
+            (r-v2 (expect-rc elf (cat cvis "/vision_imgs") (mini-args-summary cvis "img_000.jpg/s.json")
+                             1 "cwd inside vision_imgs img_000.jpg/s.json")))
+        (req (equal (at r-v1 1) "") "zero stdout on vision_imgs refusal 1")
+        (req (equal (at r-v2 1) "") "zero stdout on vision_imgs refusal 2")
+        (req (dir-empty? (cat cvis "/vision_imgs")) "zero files written in vision_imgs on refusal")
+        (req (null (sys-lstat (cat cvis "/text_200.txt"))) "zero root corpora written on vision_imgs refusal")
+        (req (null (sys-lstat (cat cvis "/vl_shard"))) "zero vl_shard dir created on vision_imgs refusal"))
+      ;; 5. Sol M2 linear-scaling timed test: 16,000 "./" segments complete in < 1000 ms (both success & collision)!
+      (tool! (list "mkdir" "-p" cscale))
+      (let* ((dots16k (repeat-str-loop "./" 16000 nil))
+             (t0 (sys-time-ns))
+             (_r-ok (expect-rc elf cscale
+                               (mini-args-summary (cat dots16k "lin_out") (cat dots16k "lin_s.json"))
+                               0 "16k ./ linear scaling valid"))
+             (el-ok-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+             (t1 (sys-time-ns))
+             (r-col (expect-rc elf cscale
+                               (mini-args-summary "lin_col" (cat dots16k "lin_col/text_200.txt"))
+                               1 "16k ./ linear scaling collision"))
+             (el-col-ms (fx/ (fx- (sys-time-ns) t1) 1000000)))
+        (req (not (null (sys-lstat (cat cscale "/lin_s.json")))) "16k ./ created lin_s.json")
+        (req (fx< el-ok-ms 1000) (cat "16k ./ valid elapsed " (str el-ok-ms) " ms >= 1000 ms"))
+        (req (equal (at r-col 1) "") "16k ./ collision zero stdout")
+        (req (null (sys-lstat (cat cscale "/lin_col"))) "16k ./ collision created zero dirs")
+        (req (fx< el-col-ms 1000) (cat "16k ./ collision elapsed " (str el-col-ms) " ms >= 1000 ms")))
+      ;; 6. Pre-existing sentinel file preserved on collision, and non-colliding custom summary inside out-dir succeeds
+      (tool! (list "mkdir" "-p" cext))
+      (write-file (cat cext "/text_200.txt") "sentinel-200")
+      (expect-rc elf base (mini-args-summary cext "coll_existing/text_200.txt") 1 "sentinel collide text_200")
+      (expect-rc elf base (mini-args-summary cext "coll_existing/text_200.txt/s.json") 1 "sentinel collide text_200/s.json")
+      (req (equal (read-file (cat cext "/text_200.txt")) "sentinel-200") "collision preserved existing text_200.txt")
+      (expect-rc elf (ctx-dir elf) (mini-args-summary cext (cat cext "/custom_summary.json")) 0 "non-colliding summary in out-dir")
+      (tool! (list "rm" "-rf" "--" base))
+      t)))
+
+;; ---- 4. Atomic 0644 Publication, Path Rejection Before Mkdir, Symlinks, & Strace Fault Probes ----
+
+(def- check-atomic-and-paths ((elf Ctx)) -> bool (!fs !fs-ro !exec)
+  (let* ((base (in-dir elf "atomic"))
+         (ok-out (cat base "/ok"))
+         (sj (cat base "/summary.json"))
+         (alias (cat base "/alias.json")))
+    (progn
+      (tool! (list "mkdir" "-p" base))
+      ;; umask 0 MUST publish exact file mode 0644 (420) and exact dir mode 0755 (493)!
+      (expect-rc (under elf (masked "0")) (ctx-dir elf) (mini-args-summary ok-out sj) 0 "umask 0 run")
+      (req (fx= (file-mode ok-out) 493) "umask 0 out-dir mode 0755")
+      (req (fx= (file-mode (cat ok-out "/vision_imgs")) 493) "umask 0 vision_imgs dir mode 0755")
+      (req (fx= (file-mode (cat ok-out "/vl_shard")) 493) "umask 0 vl_shard dir mode 0755")
+      (req (fx= (file-mode (cat ok-out "/text_200.txt")) 420) "umask 0 text_200 mode 0644")
+      (req (fx= (file-mode (cat ok-out "/vision_imgs/img_000.jpg")) 420) "umask 0 img mode 0644")
+      (req (fx= (file-mode sj) 420) "umask 0 summary mode 0644")
+      ;; umask 077 -> file mode 0600 (384), dir mode 0700 (448)
+      (let ((sj077 (cat base "/s077.json")))
+        (expect-rc (under elf (masked "077")) (ctx-dir elf) (mini-args-summary (cat base "/ok077") sj077) 0 "umask 077 run")
+        (req (fx= (file-mode (cat base "/ok077")) 448) "umask 077 out-dir mode 0700")
+        (req (fx= (file-mode sj077) 384) "umask 077 summary mode 0600"))
+      ;; Replace read-only (0400) existing file atomically while preserving hard-link alias with old content
+      (write-file sj "old-summary")
+      (tool! (list "chmod" "400" sj))
+      (tool! (list "ln" sj alias))
+      (expect-rc (under elf (masked "022")) (ctx-dir elf) (mini-args-summary ok-out sj) 0 "replace ro file")
+      (req (fx= (file-mode sj) 420) "replaced ro file mode 0644")
+      (req (equal (read-file alias) "old-summary") "hard-link alias preserved")
+      (req (not (equal (read-file sj) "old-summary")) "new summary content published")
+      ;; Trailing '/', '.', '..' rejected BEFORE creating ANY missing parent directories!
+      (let ((m1 (cat base "/no_mkdir_1"))
+            (m2 (cat base "/no_mkdir_2"))
+            (m3 (cat base "/no_mkdir_3"))
+            (m4 (cat base "/no_mkdir_4"))
+            (m5 (cat base "/no_mkdir_5"))
+            (m6 (cat base "/no_mkdir_6")))
+        (expect-rc elf (ctx-dir elf) (mini-args (cat m1 "/sub/")) 1 "out-dir trailing slash")
+        (req (null (sys-lstat m1)) "no mkdir on out-dir trailing slash")
+        (expect-rc elf (ctx-dir elf) (mini-args (cat m2 "/sub/.")) 1 "out-dir trailing dot")
+        (req (null (sys-lstat m2)) "no mkdir on out-dir trailing dot")
+        (expect-rc elf (ctx-dir elf) (mini-args (cat m3 "/sub/..")) 1 "out-dir trailing dotdot")
+        (req (null (sys-lstat m3)) "no mkdir on out-dir trailing dotdot")
+        (expect-rc elf (ctx-dir elf) (mini-args-summary (cat m4 "/out") (cat m4 "/s/")) 1 "summary trailing slash")
+        (req (null (sys-lstat m4)) "no mkdir on summary trailing slash")
+        (expect-rc elf (ctx-dir elf) (mini-args-summary (cat m5 "/out") (cat m5 "/s/.")) 1 "summary trailing dot")
+        (req (null (sys-lstat m5)) "no mkdir on summary trailing dot")
+        (expect-rc elf (ctx-dir elf) (mini-args-summary (cat m6 "/out") (cat m6 "/s/..")) 1 "summary trailing dotdot")
+        (req (null (sys-lstat m6)) "no mkdir on summary trailing dotdot"))
+      ;; Symlinks, FIFOs, and directories as targets or ancestors refused BEFORE creating ANY dirs or corpora (Opus L3)
+      (let ((real-dir (cat base "/real_dir"))
+            (link-dir (cat base "/link_dir"))
+            (link-file (cat base "/link_file.json"))
+            (dangling (cat base "/dangling.json"))
+            (fifo-file (cat base "/fifo.json"))
+            (dir-target (cat base "/dir_target.json"))
+            (victim (cat base "/victim.txt"))
+            (fresh-out (cat base "/fresh_reject_out"))
+            (empty-out (cat base "/empty_reject_out")))
+        (tool! (list "mkdir" "-p" real-dir dir-target empty-out))
+        (write-file victim "untouched")
+        (tool! (list "ln" "-s" real-dir link-dir))
+        (tool! (list "ln" "-s" victim link-file))
+        (tool! (list "ln" "-s" (cat base "/nowhere_target") dangling))
+        (tool! (list "mkfifo" fifo-file))
+        (expect-rc elf (ctx-dir elf) (mini-args (cat link-dir "/sub")) 1 "symlink ancestor out-dir")
+        (expect-collisions-fresh-loop elf (ctx-dir elf) fresh-out fresh-out
+          (list (cat link-dir "/s.json") link-file dangling fifo-file dir-target))
+        (expect-collisions-empty-loop elf (ctx-dir elf) empty-out empty-out
+          (list (cat link-dir "/s.json") link-file dangling fifo-file dir-target))
+        (req (equal (read-file victim) "untouched") "symlink target victim untouched")
+        (req (null (sys-lstat (cat base "/nowhere_target"))) "dangling target not created")
+        ;; Symlinked leaf inside out-dir
+        (tool! (list "rm" "-f" (cat ok-out "/text_200.txt")))
+        (tool! (list "ln" "-s" victim (cat ok-out "/text_200.txt")))
+        (expect-rc elf (ctx-dir elf) (mini-args ok-out) 1 "symlink text_200.txt")
+        (req (equal (read-file victim) "untouched") "symlink text_200 victim untouched")
+        (tool! (list "rm" "-f" (cat ok-out "/text_200.txt")))
+        ;; Preflight negative checks (Opus L1 + L2): no-summary missing/../fresh, pre-existing symlinked
+        ;; vl_shard, pre-existing symlinked text_mixed.txt, and pre-existing symlinked vl_shard/prod_001.jpg.
+        (let ((pf-nosum (cat base "/pf_nosum"))
+              (pf-vl (cat base "/pf_sym_vl_shard"))
+              (pf-tmix (cat base "/pf_sym_text_mixed"))
+              (pf-vlimg (cat base "/pf_sym_vl_prod_001")))
+          (tool! (list "mkdir" "-p" pf-nosum pf-vl pf-tmix (cat pf-vlimg "/vl_shard")))
+          (let ((r-ns (expect-rc elf pf-nosum (mini-args "missing/../fresh") 1 "preflight no-summary missing/../fresh")))
+            (req (equal (at r-ns 1) "") "no-summary missing/../fresh zero stdout")
+            (req (null (sys-lstat (cat pf-nosum "/missing"))) "no-summary missing/../fresh did not create missing/")
+            (req (dir-empty? pf-nosum) "no-summary missing/../fresh created nothing"))
+          (tool! (list "ln" "-s" real-dir (cat pf-vl "/vl_shard")))
+          (let ((r-vl (expect-rc elf (ctx-dir elf) (mini-args pf-vl) 1 "preflight symlinked vl_shard")))
+            (req (equal (at r-vl 1) "") "symlinked vl_shard zero stdout")
+            (req (null (sys-lstat (cat pf-vl "/vision_imgs"))) "symlinked vl_shard did not create vision_imgs/")
+            (req (dir-only-entry? pf-vl "vl_shard") "symlinked vl_shard created nothing else")
+            (req (dir-empty? real-dir) "symlinked vl_shard target dir untouched"))
+          (tool! (list "ln" "-s" victim (cat pf-tmix "/text_mixed.txt")))
+          (let ((r-tm (expect-rc elf (ctx-dir elf) (mini-args pf-tmix) 1 "preflight symlinked text_mixed.txt")))
+            (req (equal (at r-tm 1) "") "symlinked text_mixed.txt zero stdout")
+            (req (dir-only-entry? pf-tmix "text_mixed.txt") "symlinked text_mixed.txt created nothing")
+            (req (equal (read-file victim) "untouched") "symlinked text_mixed.txt victim untouched"))
+          (tool! (list "ln" "-s" victim (cat pf-vlimg "/vl_shard/prod_001.jpg")))
+          (let ((r-vi (expect-rc elf (ctx-dir elf) (mini-args pf-vlimg) 1 "preflight symlinked vl_shard/prod_001.jpg")))
+            (req (equal (at r-vi 1) "") "symlinked vl_shard/prod_001.jpg zero stdout")
+            (req (dir-only-entry? pf-vlimg "vl_shard") "symlinked vl_shard/prod_001.jpg created nothing in out-dir")
+            (req (dir-only-entry? (cat pf-vlimg "/vl_shard") "prod_001.jpg")
+                 "symlinked vl_shard/prod_001.jpg created nothing in vl_shard")
+            (req (equal (read-file victim) "untouched") "symlinked vl_shard/prod_001.jpg victim untouched"))))
+      ;; Non-writable directory check (enforced when non-root; under unshare -r uid 0 has CAP_DAC_OVERRIDE)
+      (let ((ro-dir (cat base "/ro_dir")))
+        (tool! (list "mkdir" "-p" ro-dir))
+        (tool! (list "chmod" "0555" ro-dir))
+        (if (fx= (at (sh/exec-cmd (list "test" "-w" ro-dir) "") 0) 0)
+          (expect-rc elf (ctx-dir elf) (mini-args-summary ok-out (cat ro-dir "/s.json")) 0 "uid0 ro_dir")
+          (expect-rc elf (ctx-dir elf) (mini-args-summary ok-out (cat ro-dir "/s.json")) 1 "non-root ro_dir"))
+        (tool! (list "chmod" "0700" ro-dir)))
+      (tool! (list "rm" "-rf" "--" base))
+      t)))
+
+;; Hard-link substitution wrapper: waits for `.gen_corpora.*` in `dir` and replaces it via `ln -f other tmp`.
+(def- hardlink-substituting ((dir str) (other str)) -> StrList
+  (list "sh" "-c"
+        (cat "d=$1; o=$2; shift 2; "
+             "while :; do for f in \"$d\"/.gen_corpora.*; do "
+             "if [ -f \"$f\" ]; then ln -f \"$o\" \"$f\"; exit 0; fi; "
+             "done; done & p=$!; rc=0; \"$@\" || rc=$?; kill \"$p\" 2>/dev/null || true; wait \"$p\" 2>/dev/null || true; exit \"$rc\"")
+        "sh" dir other))
+
+;; Strace fault-injection probes: pwrite64:retval=0, ENOSPC, fsync:EIO, renameat2:EACCES/EIO,
+;; hard-link substitution, and hidden /proc/self/limits + /proc/self/fdinfo.
+(def- check-fault-probes ((elf Ctx)) -> bool (!fs !fs-ro !exec)
+  (let* ((base (in-dir elf "faults"))
+         (out (cat base "/out"))
+         (target (cat out "/text_200.txt"))
+         (other (cat base "/substituted.dat")))
+    (progn
+      (tool! (list "mkdir" "-p" out))
+      (write-file target "keep-me")
+      (write-file other "attacker-payload")
+      ;; Helper: run fault-injected command expecting rc=1, preserved `target`, and 0 leftover temp files
+      (let ((probe (lambda ((what str) (label str)) -> bool
+                     (progn
+                       (expect-rc (traced elf nil what) (ctx-dir elf) (mini-args out) 1 label)
+                       (req (equal (read-file target) "keep-me") (cat label ": target preserved"))
+                       (req (no-temp-files? out) (cat label ": no temp files left"))))))
+        (probe "pwrite64:retval=0" "pwrite64 retval=0")
+        (probe "pwrite64:error=ENOSPC" "pwrite64 ENOSPC")
+        (probe "fsync:error=EIO" "fsync EIO")
+        (probe "renameat2:error=EACCES" "renameat2 EACCES")
+        (probe "renameat2:error=EIO" "renameat2 EIO"))
+      ;; fstat:EIO probes:
+      ;;   1) stdout guard fails closed (exit 1, zero stdout bytes)
+      ;;   2) --summary-json dir-identity check fails closed before creating any temp files
+      ;;   3) same-file? fails closed during publication without replacing target
+      (let ((r-fs1 (expect-rc (traced elf nil "fstat:error=EIO") (ctx-dir elf) (list "--help") 1 "fstat EIO --help")))
+        (req (equal (at r-fs1 1) "") "fstat EIO --help empty stdout"))
+      (expect-rc (traced elf nil "fstat:error=EIO") (ctx-dir elf)
+                 (mini-args-summary out (cat base "/fstat_sj.json")) 1 "fstat EIO dir-identity")
+      (req (equal (read-file target) "keep-me") "fstat EIO dir-identity target preserved")
+      (req (no-temp-files? out) "fstat EIO dir-identity no temp files")
+      (expect-rc (traced elf nil "fstat:error=EIO") (ctx-dir elf) (mini-args out) 1 "fstat EIO same-file")
+      (req (equal (read-file target) "keep-me") "fstat EIO same-file target preserved")
+      (tool! (list "sh" "-c" "rm -f -- \"$1\"/.gen_corpora.*" "sh" out))
+      ;; Hidden /proc/self/limits (fail-closed without /proc on Linux!)
+      (let ((hidden (lambda ((paths StrList) (err str) (lim str) (label str)) -> bool
+                      (progn
+                        (expect-rc (under (traced elf paths (cat "%file:error=" err)) (limited lim))
+                                   (ctx-dir elf) (mini-args out) 1 label)
+                        (req (equal (read-file target) "keep-me") (cat label ": target preserved"))
+                        (req (no-temp-files? out) (cat label ": no temp files"))))))
+        (hidden (list "/proc/self" "/proc/self/limits") "ENOENT" "0" "hidden proc ENOENT lim=0")
+        (hidden (list "/proc/self" "/proc/self/limits") "ENOENT" "unlimited" "hidden proc ENOENT unlimited")
+        (hidden (list "/proc/self/limits") "EACCES" "0" "hidden limits EACCES"))
+      ;; Hard-link substitution probe: delay fsync so background `ln -f other tmp` swaps inode before renameat2!
+      (let ((r (expect-rc (under (traced elf nil "fsync:delay_exit=400000") (hardlink-substituting out other))
+                          (ctx-dir elf) (mini-args out) 1 "hard-link substitution")))
+        (req (fx>= (string-find (at r 2) "temporary file was replaced" 0) 0) "hard-link error message")
+        (req (equal (read-file target) "keep-me") "hard-link target preserved")
+        ;; Verify the substituted temp file was NOT deleted and still holds attacker-payload!
+        (tool! (list "sh" "-c"
+                     "set -eu; cd \"$1\"; set -- .gen_corpora.*; [ \"$#\" -eq 1 ]; [ \"$(cat \"$1\")\" = attacker-payload ]; rm -f -- \"$1\""
+                     "sh" out)))
+      ;; File-level RLIMIT_FSIZE probes (0, < size, > INT64_MAX, UINT64_MAX-1, INT64_MAX)
+      (expect-rc (under elf (limited "0")) (ctx-dir elf) (mini-args out) 1 "file fsize=0")
+      (expect-rc (under elf (limited "100")) (ctx-dir elf) (mini-args out) 1 "file fsize=100")
+      (expect-rc (under elf (limited "9223372036854775808")) (ctx-dir elf) (mini-args out) 1 "file fsize=INT64_MAX+1")
+      (expect-rc (under elf (limited "18446744073709551614")) (ctx-dir elf) (mini-args out) 1 "file fsize=UINT64_MAX-1")
+      (req (equal (read-file target) "keep-me") "fsize failures preserved target")
+      (req (no-temp-files? out) "fsize failures left no temp files")
+      (expect-rc (under elf (limited "9223372036854775807")) (ctx-dir elf) (mini-args out) 0 "file fsize=INT64_MAX ok")
+      (tool! (list "rm" "-rf" "--" base))
+      t)))
+
+;; ---- 5. Checked Stdout/Stderr & Regular-File RLIMIT_FSIZE / SIGXFSZ Guard Probes ----
+
+(def- shell-run ((c Ctx) (script str) (args StrList)) -> ExecRes !exec
+  (invoke (under c (list "bash" "-c" (cat "set -eu; " script "; exec \"$@\"") "bash")) (ctx-dir c) args))
+
+;; Common stdout error checks (/dev/full, broken pipe, closed stdout) exercised on BOTH compiled ELF and build/alien-run.
+(def- check-stdio-common ((c Ctx) (tag str)) -> bool (!fs !fs-ro !exec)
+  (let* ((base (in-dir c (cat "stdio_common_" tag)))
+         (out-dir (cat base "/out")))
+    (progn
+      (tool! (list "mkdir" "-p" base))
+      ;; 1. /dev/full -> exit 1 (both --help and corpus generation)
+      (let ((r1 (shell-run c "exec > /dev/full" (list "--help"))))
+        (req (fx= (at r1 0) 1) (cat tag " /dev/full --help rc=" (str (at r1 0)))))
+      (let ((r2 (shell-run c "exec > /dev/full" (mini-args out-dir))))
+        (req (fx= (at r2 0) 1) (cat tag " /dev/full generate rc=" (str (at r2 0)))))
+      ;; 2. Broken pipe -> exit 1 (NOT 141)
+      (let ((r3 (shell-run c "exec > >(exit 0); wait $!" (list "--help"))))
+        (req (fx= (at r3 0) 1) (cat tag " broken pipe --help rc=" (str (at r3 0)))))
+      (let ((r4 (shell-run c "exec > >(exit 0); wait $!" (mini-args out-dir))))
+        (req (fx= (at r4 0) 1) (cat tag " broken pipe generate rc=" (str (at r4 0)))))
+      ;; 3. Closed stdout (>&-) -> exit 1 (fail-closed on fd-fstat EBADF!)
+      (let ((r5 (shell-run c "exec >&-" (list "--help"))))
+        (req (fx= (at r5 0) 1) (cat tag " closed stdout rc=" (str (at r5 0)))))
+      (tool! (list "rm" "-rf" "--" base))
+      t)))
+
+;; Regular-file RLIMIT_FSIZE / SIGXFSZ guard probes directly on the compiled ELF (alien-run relays stdio via pipe).
+(def- check-stdio-fsize ((c Ctx)) -> bool (!fs !fs-ro !exec)
+  (let* ((base (in-dir c "stdio_fsize"))
+         (out-dir (cat base "/out"))
+         (help-len (fx+ (len (core/help-text)) 1))
+         (f-trunc (cat base "/trunc.txt"))
+         (f-app (cat base "/app.txt"))
+         (f-rdwr (cat base "/rdwr.txt"))
+         (f-err (cat base "/err.txt"))
+         (f-eapp (cat base "/eapp.txt"))
+         (f-gen (cat base "/gen_out.txt")))
+    (progn
+      (tool! (list "mkdir" "-p" base))
+      ;; 1. Redirected `>` under RLIMIT_FSIZE (0, help-len - 1, > INT64_MAX -> exit 1, NEVER 153; exact help-len -> exit 0)
+      (let ((r-z (shell-run (under c (limited "0")) (cat "exec > \"" f-trunc "\"") (list "--help")))
+            (r-m1 (shell-run (under c (limited (str (fx- help-len 1)))) (cat "exec > \"" f-trunc "\"") (list "--help")))
+            (r-ov (shell-run (under c (limited "9223372036854775808")) (cat "exec > \"" f-trunc "\"") (list "--help")))
+            (r-ok (shell-run (under c (limited (str help-len))) (cat "exec > \"" f-trunc "\"") (list "--help"))))
+        (req (fx= (at r-z 0) 1) (cat "elf > fsize=0 rc=" (str (at r-z 0))))
+        (req (fx= (at r-m1 0) 1) (cat "elf > fsize=len-1 rc=" (str (at r-m1 0))))
+        (req (fx= (at r-ov 0) 1) (cat "elf > fsize=INT64_MAX+1 rc=" (str (at r-ov 0))))
+        (req (fx= (at r-ok 0) 0) (cat "elf > fsize=len rc=" (str (at r-ok 0))))
+        (req (equal (read-file f-trunc) (cat (core/help-text) "\n")) "elf > exact output"))
+      ;; 2. Redirected `>>` (O_APPEND bit 02000) under RLIMIT_FSIZE:
+      ;;    existing file has 100 bytes; limit = 100 + help-len - 1 MUST fail (exit 1, NEVER 153!) and preserve file;
+      ;;    limit = 100 + help-len MUST succeed (exit 0) and append exact help text!
+      (let ((pad100 "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"))
+        (write-file f-app pad100)
+        (let ((r-a1 (shell-run (under c (limited (str (fx- (fx+ 100 help-len) 1))))
+                               (cat "exec >> \"" f-app "\"") (list "--help"))))
+          (req (fx= (at r-a1 0) 1) (cat "elf >> fsize=S+len-1 rc=" (str (at r-a1 0))))
+          (req (equal (read-file f-app) pad100) "elf >> untouched on refusal"))
+        (let ((r-a2 (shell-run (under c (limited (str (fx+ 100 help-len))))
+                               (cat "exec >> \"" f-app "\"") (list "--help"))))
+          (req (fx= (at r-a2 0) 0) (cat "elf >> fsize=S+len rc=" (str (at r-a2 0))))
+          (req (equal (read-file f-app) (cat pad100 (core/help-text) "\n")) "elf >> exact append")))
+      ;; 3. Redirected `1<>` (O_RDWR, NO O_APPEND, pos=0) on a file LARGER than RLIMIT_FSIZE!
+      ;;    Existing file has 8192 bytes, limit = help-len (< 8192): overwrite at offset 0 MUST SUCCEED (exit 0)!
+      ;;    Limit = help-len - 1: MUST FAIL cleanly (exit 1, NEVER 153!).
+      (tool! (list "truncate" "-s" "8192" f-rdwr))
+      (let ((r-rw0 (shell-run (under c (limited (str (fx- help-len 1))))
+                              (cat "exec 1<> \"" f-rdwr "\"") (list "--help"))))
+        (req (fx= (at r-rw0 0) 1) (cat "elf 1<> fsize=len-1 rc=" (str (at r-rw0 0)))))
+      (let ((r-rw1 (shell-run (under c (limited (str help-len)))
+                              (cat "exec 1<> \"" f-rdwr "\"") (list "--help"))))
+        (req (fx= (at r-rw1 0) 0) (cat "elf 1<> overwrite at offset 0 rc=" (str (at r-rw1 0))))
+        (req (equal (sub (read-file f-rdwr) 0 help-len) (cat (core/help-text) "\n")) "elf 1<> overwrote prefix"))
+      ;; 4. Redirected `2>` and `2>>` under RLIMIT_FSIZE=0 and tiny limit (NEVER SIGXFSZ 153!):
+      ;;    CLI error -> exit 2; stdout failure (> /dev/full 2> err.txt) -> exit 1!
+      (let ((r-e1 (shell-run (under c (limited "0")) (cat "exec 2> \"" f-err "\"") (list "--bogus")))
+            (r-e2 (shell-run (under c (limited "5")) (cat "exec 2> \"" f-err "\"") (list "--bogus")))
+            (r-e3 (shell-run (under c (limited "0")) (cat "exec > /dev/full 2> \"" f-err "\"") (list "--help")))
+            (r-e4 (shell-run (under c (limited "0")) (cat "exec > \"" f-trunc "\" 2> \"" f-err "\"") (list "--help"))))
+        (req (fx= (at r-e1 0) 2) (cat "elf 2> fsize=0 cli-err rc=" (str (at r-e1 0))))
+        (req (fx= (at r-e2 0) 2) (cat "elf 2> fsize=5 cli-err rc=" (str (at r-e2 0))))
+        (req (fx= (at r-e3 0) 1) (cat "elf > /dev/full 2> fsize=0 rc=" (str (at r-e3 0))))
+        (req (fx= (at r-e4 0) 1) (cat "elf > file 2> file fsize=0 rc=" (str (at r-e4 0)))))
+      (write-file f-eapp "existing-err-line\n")
+      (let ((r-ea (shell-run (under c (limited "20")) (cat "exec 2>> \"" f-eapp "\"") (list "--bogus"))))
+        (req (fx= (at r-ea 0) 2) (cat "elf 2>> fsize=20 cli-err rc=" (str (at r-ea 0))))
+        (req (equal (read-file f-eapp) "existing-err-line\n") "elf 2>> untouched on refusal"))
+      ;; 5. Hidden /proc/self/fdinfo/1 AND unreadable /proc/self/limits on stdout -> fail-closed exit 1 (NEVER 153!)
+      (let ((r-fi (shell-run (under (traced c (list "/proc/self/fdinfo/1") "%file:error=EACCES") (limited "100000"))
+                             (cat "exec > \"" f-trunc "\"") (list "--help")))
+            (f-unr (cat base "/unreadable_lim.txt")))
+        (req (fx= (at r-fi 0) 1) (cat "elf hidden fdinfo/1 rc=" (str (at r-fi 0))))
+        (let ((r-ul (shell-run (traced c (list "/proc/self/limits") "%file:error=EACCES")
+                               (cat "exec > \"" f-unr "\"") (list "--help"))))
+          (req (fx= (at r-ul 0) 1) (cat "elf unreadable limits on stdout rc=" (str (at r-ul 0))))
+          (req (equal (read-file f-unr) "") "elf unreadable limits wrote zero stdout bytes")))
+      ;; 6. Closed stderr (2>&-) on compiled ELF: success -> 0, CLI error -> 2 (empty stdout), runtime error -> 1 (empty stdout)
+      (let ((r-c0 (shell-run c "exec 2>&-" (list "--help")))
+            (r-c2 (shell-run c "exec 2>&-" (list "--bogus")))
+            (r-c1 (shell-run c "exec 2>&-" (mini-args (cat base "/bad/")))))
+        (req (fx= (at r-c0 0) 0) (cat "elf 2>&- --help rc=" (str (at r-c0 0))))
+        (req (fx= (at r-c2 0) 2) (cat "elf 2>&- --bogus rc=" (str (at r-c2 0))))
+        (req (equal (at r-c2 1) "") "elf 2>&- --bogus zero stdout")
+        (req (fx= (at r-c1 0) 1) (cat "elf 2>&- runtime err rc=" (str (at r-c1 0))))
+        (req (equal (at r-c1 1) "") "elf 2>&- runtime err zero stdout"))
+      ;; 7. Corpus generation with stdout redirected `>`, `>>`, and `1<>` under RLIMIT_FSIZE:
+      ;;    mini-args files are <= 25 KiB; use limit=65536 (admits all corpus files) and a 65400-byte pre-filled file
+      ;;    so `>>` overflows (65400 + ~550 > 65536 -> exit 1, NEVER 153!) while `1<>` at pos=0 SUCCEEDS (exit 0)!
+      (let ((r-g1 (shell-run (under c (limited "20")) (cat "exec > \"" f-gen "\"") (mini-args out-dir))))
+        (req (fx= (at r-g1 0) 1) (cat "elf generate > fsize=20 rc=" (str (at r-g1 0)))))
+      (tool! (list "truncate" "-s" "65400" f-gen))
+      (let ((r-g2 (shell-run (under c (limited "65536")) (cat "exec >> \"" f-gen "\"") (mini-args out-dir))))
+        (req (fx= (at r-g2 0) 1) (cat "elf generate >> overflow rc=" (str (at r-g2 0)))))
+      (let ((r-g3 (shell-run (under c (limited "65536")) (cat "exec 1<> \"" f-gen "\"") (mini-args out-dir))))
+        (req (fx= (at r-g3 0) 0) (cat "elf generate 1<> offset 0 rc=" (str (at r-g3 0)))))
+      (tool! (list "rm" "-rf" "--" base))
+      t)))
+
+;; build/alien-run RLIMIT_FSIZE=0 (>, >>, 1<>, 2>) and closed fd 2 (2>&-) probes:
+;; verifies controlled exit 1/2 (NEVER SIGXFSZ 153) and zero stdout contamination!
+(def- check-alien-run-fsize ((c Ctx)) -> bool (!fs !fs-ro !exec)
+  (let* ((base (in-dir c "alien_run_fsize"))
+         (f-trunc (cat base "/ar_trunc.txt"))
+         (f-app (cat base "/ar_app.txt"))
+         (f-rdwr (cat base "/ar_rdwr.txt"))
+         (f-err (cat base "/ar_err.txt")))
+    (progn
+      (tool! (list "mkdir" "-p" base))
+      ;; > under RLIMIT_FSIZE=0 -> exit 1 (NEVER 153), empty file
+      (let ((r1 (shell-run (under c (limited "0")) (cat "exec > \"" f-trunc "\"") (list "--help"))))
+        (req (fx= (at r1 0) 1) (cat "alien-run > fsize=0 rc=" (str (at r1 0))))
+        (req (equal (read-file f-trunc) "") "alien-run > fsize=0 wrote zero bytes"))
+      ;; >> under RLIMIT_FSIZE=0 -> exit 1 (NEVER 153), pre-existing file untouched
+      (write-file f-app "keep-app")
+      (let ((r2 (shell-run (under c (limited "0")) (cat "exec >> \"" f-app "\"") (list "--help"))))
+        (req (fx= (at r2 0) 1) (cat "alien-run >> fsize=0 rc=" (str (at r2 0))))
+        (req (equal (read-file f-app) "keep-app") "alien-run >> fsize=0 file untouched"))
+      ;; 1<> under RLIMIT_FSIZE=0 -> exit 1 (NEVER 153), pre-existing file untouched
+      (write-file f-rdwr "keep-rdwr")
+      (let ((r3 (shell-run (under c (limited "0")) (cat "exec 1<> \"" f-rdwr "\"") (list "--help"))))
+        (req (fx= (at r3 0) 1) (cat "alien-run 1<> fsize=0 rc=" (str (at r3 0))))
+        (req (equal (read-file f-rdwr) "keep-rdwr") "alien-run 1<> fsize=0 file untouched"))
+      ;; 2> under RLIMIT_FSIZE=0 -> exit 2 on CLI error, exit 1 on stdout error (NEVER 153, zero stdout contamination)
+      (let ((r4 (shell-run (under c (limited "0")) (cat "exec 2> \"" f-err "\"") (list "--bogus")))
+            (r5 (shell-run (under c (limited "0")) (cat "exec > /dev/full 2> \"" f-err "\"") (list "--help"))))
+        (req (fx= (at r4 0) 2) (cat "alien-run 2> fsize=0 --bogus rc=" (str (at r4 0))))
+        (req (equal (at r4 1) "") "alien-run 2> fsize=0 --bogus zero stdout")
+        (req (fx= (at r5 0) 1) (cat "alien-run > /dev/full 2> fsize=0 rc=" (str (at r5 0)))))
+      ;; Closed fd 2 (2>&-): --help -> 0, --bogus -> 2 (zero stdout), runtime error -> 1 (zero stdout)
+      (let ((r6 (shell-run c "exec 2>&-" (list "--help")))
+            (r7 (shell-run c "exec 2>&-" (list "--bogus")))
+            (r8 (shell-run c "exec 2>&-" (mini-args (cat base "/bad/")))))
+        (req (fx= (at r6 0) 0) (cat "alien-run 2>&- --help rc=" (str (at r6 0))))
+        (req (fx= (at r7 0) 2) (cat "alien-run 2>&- --bogus rc=" (str (at r7 0))))
+        (req (equal (at r7 1) "") "alien-run 2>&- --bogus zero stdout")
+        (req (fx= (at r8 0) 1) (cat "alien-run 2>&- runtime err rc=" (str (at r8 0))))
+        (req (equal (at r8 1) "") "alien-run 2>&- runtime err zero stdout"))
+      (tool! (list "rm" "-rf" "--" base))
+      t)))
+
+;; Wrap command with unshare -rm bind-mounting `fake-limits` onto /proc/$$/limits before exec.
+(def- with-proc-limits ((c Ctx) (fake-limits str)) -> Ctx
+  (under c (list "unshare" "-rm" "sh" "-c"
+                 "mount --bind \"$1\" \"/proc/$$/limits\" && shift && exec \"$@\""
+                 "sh" fake-limits)))
+
+;; Run compiled-ELF bind-mounted /proc/self/limits regressions (preflighting unshare -rm).
+(def- check-proc-limits-bind ((elf Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((base (in-dir elf "proc_bind"))
+         (out (cat base "/out"))
+         (target (cat out "/text_200.txt"))
+         (lim-file (cat base "/fake_limits"))
+         (out-help (cat base "/help_out.txt"))
+         (valid-unlim "Max file size             unlimited            unlimited            bytes     \n")
+         (valid-eq "Max file size             1048576              1048576              bytes   \n"))
+    (progn
+      (tool! (list "mkdir" "-p" out))
+      (write-file lim-file valid-unlim)
+      ;; Preflight: verify unshare -rm can bind-mount onto /proc/$$/limits and persist across exec.
+      (let ((pre (sh/exec-cmd (list "timeout" "-k" "2" "10" "unshare" "-rm" "sh" "-c"
+                                    "mount --bind \"$1\" \"/proc/$$/limits\" && exec cat /proc/self/limits"
+                                    "sh" lim-file) "")))
+        (if (or (not (fx= (at pre 0) 0)) (not (equal (at pre 1) valid-unlim)))
+          (progn
+            (tool! (list "rm" "-rf" "--" base))
+            (if (no-skip-p)
+              (req nil (cat "unshare -rm /proc/self/limits bind-mount unavailable under ALIEN_NO_SKIP/CI: " (at pre 2)))
+              (progn (print "[SKIP] bind-mounted /proc/self/limits probes: unshare -rm unavailable") t)))
+          (progn
+            ;; Positive controls prove valid bind-mounted /proc/self/limits succeeds (including u64 hard limits <= 2^64-2).
+            (expect-rc (with-proc-limits elf lim-file) (ctx-dir elf) (mini-args out) 0 "bind valid unlimited")
+            (write-file lim-file valid-eq)
+            (expect-rc (with-proc-limits elf lim-file) (ctx-dir elf) (mini-args out) 0 "bind valid soft==hard")
+            (write-file lim-file "Max file size             1048576              9223372036854775808  bytes   \n")
+            (expect-rc (with-proc-limits elf lim-file) (ctx-dir elf) (mini-args out) 0 "bind valid u64 hard 2^63")
+            (write-file lim-file "Max file size             1048576              18446744073709551614 bytes   \n")
+            (expect-rc (with-proc-limits elf lim-file) (ctx-dir elf) (mini-args out) 0 "bind valid u64 hard UINT64_MAX-1")
+            ;; Negative controls: malformed rows MUST fail closed (exit 1), preserve target, leave 0 temp files.
+            (write-file target "keep-me")
+            (let ((bad-probe (lambda ((text str) (label str)) -> bool
+                               (progn
+                                 (write-file lim-file text)
+                                 (expect-rc (with-proc-limits elf lim-file) (ctx-dir elf) (mini-args out) 1 label)
+                                 (req (equal (read-file target) "keep-me") (cat label ": target preserved"))
+                                 (req (no-temp-files? out) (cat label ": no temp files"))))))
+              (bad-probe "Max file size unlimited\n" "bind missing hard+units")
+              (bad-probe "Max file size 4096 garbage\n" "bind malformed hard")
+              (bad-probe "Max file size unlimited 10 bytes\n" "bind unlimited soft + finite hard")
+              (bad-probe "Max file size 4096 10 bytes\n" "bind finite soft > hard")
+              (bad-probe "Max file size 4096 unlimited seconds\n" "bind wrong units")
+              (bad-probe "Max file size 4096 unlimited bytes extra\n" "bind trailing garbage")
+              (bad-probe "Max file size 4096 unlimited bytes\r\n" "bind CRLF")
+              (bad-probe "Max file size 4096 unlimited bytes\nMax file size unlimited unlimited bytes\n"
+                         "bind duplicate rows")
+              (bad-probe "Max file size 4096 unlimited bytes" "bind truncated Max file size row")
+              (bad-probe "Max file size unlimited unlimited bytes\nMax open files 1024"
+                         "bind truncated trailing row")
+              (bad-probe "Max file size 4096 18446744073709551615 bytes\n" "bind hard == UINT64_MAX")
+              (bad-probe "  Max file size 10000 1 bytes\n" "bind indented malformed row")
+              (bad-probe "Max file size 1048576 1048576 bytes\n  Max file size 10000 1 bytes\n"
+                         "bind indented duplicate row"))
+            ;; Regular-file stdout guard rejects bind-mounted malformed /proc/self/limits with 0 bytes written.
+            (write-file lim-file "Max file size unlimited 10 bytes\n")
+            (let ((rs1 (shell-run (with-proc-limits elf lim-file) (cat "exec > \"" out-help "\"") (list "--help"))))
+              (req (fx= (at rs1 0) 1) "bind stdout unlimited>finite rc=1")
+              (req (equal (read-file out-help) "") "bind stdout unlimited>finite zero bytes"))
+            (write-file lim-file "Max file size unlimited unlimited bytes\nMax open files 1024")
+            (let ((rs2 (shell-run (with-proc-limits elf lim-file) (cat "exec > \"" out-help "\"") (list "--help"))))
+              (req (fx= (at rs2 0) 1) "bind stdout truncated trailing row rc=1")
+              (req (equal (read-file out-help) "") "bind stdout truncated trailing row zero bytes"))
+            (tool! (list "rm" "-rf" "--" base))
+            t))))))
+
+;; ---- Compilation & Orchestration ----
+
+(def- compile-and-run-all ((repo str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((dir (cat tmp "/embed's test"))
+         (src (cat repo "/bench/ml/embed/gen_corpora.aln"))
+         (libs (list "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/ml/embed")))
+         (strict (append (cons (cat repo "/build/alien") libs)
+                         (list "--lib-dir" (cat repo "/tests/ml/embed") "--strict-types" "-O2" "--verify-ir")))
+         (bin (cat dir "/gen corpora"))
+         (elf-ctx (make-ctx repo dir (list bin)))
+         (run-ctx (make-ctx repo dir (append (cons (cat repo "/build/alien-run") libs) (list src)))))
+    (progn
+      (tool! (list "mkdir" "-p" dir))
+      ;; Strict capability-free builds of core & pure checks
+      (tool! (append strict (list "--caps" "none" "--lib" "--file" (cat repo "/bench/ml/embed/gen_corpora_core.aln")
+                                  "--out-obj" (cat tmp "/core.o"))))
+      (tool! (append strict (list "--caps" "none" "--lib" "--file" (cat repo "/tests/ml/embed/gen_corpora_core_checks.aln")
+                                  "--out-obj" (cat tmp "/checks.o"))))
+      ;; Strict build of effectful runner ELF
+      (tool! (append strict (list "--file" src "--bin" bin)))
+      ;; Pre-warm build/alien-run cache before stdio checks
+      (expect-rc run-ctx repo (list "--help") 0 "prewarm alien-run")
+      ;; Execute all integration & fault-probe suites
+      (check-full-production elf-ctx run-ctx)
+      (check-nondefault-flags-and-seeds elf-ctx run-ctx)
+      (check-cli-errors elf-ctx run-ctx)
+      (check-unsearchable-cwd elf-ctx)
+      (check-summary-collisions elf-ctx)
+      (check-atomic-and-paths elf-ctx)
+      (check-fault-probes elf-ctx)
+      (check-proc-limits-bind elf-ctx)
+      (check-stdio-common elf-ctx "elf")
+      (check-stdio-common run-ctx "alien_run")
+      (check-stdio-fsize elf-ctx)
+      (check-alien-run-fsize run-ctx)
+      t)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((repo (or (sh/cwd) "")))
+    (checks/run-all)
+    (sh/with-temp-dir "gen_corpora" (lambda ((tmp str)) -> bool (compile-and-run-all repo tmp)))
+    (print "ML_EMBED_GEN_CORPORA_ALL_PASSED")
+    0))

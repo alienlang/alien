@@ -41,7 +41,7 @@
   [`ae_lease_abi.c`](../ext/ml/embed/ae_lease_abi.c) by-value `AeSlotLease` forwarding shim and shared
   [`../hopper/h100_cu_driver.c`](../ext/ml/hopper/h100_cu_driver.c)).
 - [`ext/ml/embed/embed_ffi.aln`](../ext/ml/embed/embed_ffi.aln), `embed_tok.aln`, `embed_img.aln`, `embed_packer.aln`, `embed_serve.aln`, [`embed_vision.aln`](../ext/ml/embed/embed_vision.aln), [`bench_text_stock.aln`](../ext/ml/embed/bench_text_stock.aln): Compiled Pure-`.aln` server, tokenizer, image decoder, ragged batcher, and offline drivers.
-- `bench/ml/embed/`: Deterministic corpus generator (`gen_corpora.py`), Gate A numerical parity tests (`gate_a_parity.py`, `gate_a_qwen3vl.py`), PyTorch and vLLM baseline runner (`run_baselines.py`), online HTTP head-to-head driver (`bench_online_http.py`), and verified scorecard (`results.json`).
+- `bench/ml/embed/`: Pure-Alien deterministic corpus generator ([`gen_corpora.aln`](../bench/ml/embed/gen_corpora.aln) + capability-free core [`gen_corpora_core.aln`](../bench/ml/embed/gen_corpora_core.aln)), Gate A numerical parity tests (`gate_a_parity.py`, `gate_a_qwen3vl.py`), PyTorch and vLLM baseline runner (`run_baselines.py`), online HTTP head-to-head driver (`bench_online_http.py`), and verified scorecard (`results.json`).
 
 ## 3. Building and Running
 
@@ -51,6 +51,8 @@
   - `make -C ext/ml/embed CUDA_ROOT=/usr/local/cuda memcheck`
 - Compile the Pure-`.aln` online HTTP server and offline vision/text executables:
   - `make -C ext/ml/embed aln`
+- Generate the deterministic text, Vision-SigLIP2 (JPEG/WebP), and Qwen3-VL-8B multimodal corpora in pure Alien (zero Python, NumPy, PIL, or checkpoint downloads):
+  - `build/alien-run --lib-dir lib --lib-dir bench/ml/embed bench/ml/embed/gen_corpora.aln`
 - Start the online HTTP/1.1 + `AE01` binary server on port 8081:
   - `AE_MODE=serve AE_PORT=8081 AE_MODEL_DIR=./models/qwen3-embed-0.6b AE_TOK_FILE=./models/qwen3-embed-0.6b/qwen3.tiktoken ALIEN_ACR_WORKERS=16 ./ext/ml/embed/alien-embed-serve`
 

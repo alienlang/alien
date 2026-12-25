@@ -1,0 +1,553 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/embed/gen_corpora.aln -- Pure-Alien deterministic corpus generator for AlienEmbed
+;;; (Text-200, Text-Mixed, Text-450, Long-Stress, Vision-SigLIP2 JPEG/WebP, and Qwen3-VL-8B multimodal shards).
+;;;
+;;; Replaces bench/ml/embed/gen_corpora.py with zero Python, zero NumPy, zero PIL, zero sh -c, and zero
+;;; dependency on external HuggingFace checkpoints or the working directory when explicit paths are given.
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/embed bench/ml/embed/gen_corpora.aln [OPTIONS]
+;;;
+;;; Publication contract (single-writer trusted output directory):
+;;;   - Assumes a single-writer, trusted output directory (no concurrent untrusted writers with write permission on
+;;;     --out-dir, --summary-json's parent directory, or their ancestors; atomic fd-renameat2 cannot defend against
+;;;     an adversarial same-UID writer racing inside a shared writable directory between check-dest-leaf and rename,
+;;;     while open-fd (dev, ino) checks and commit-point semantics prevent self-corruption and accidental unlinking).
+;;;   - Rejects invalid UTF-8, NUL, CR, LF, trailing '/', '.', '..', and '..' after any non-existent directory
+;;;     segment BEFORE creating any missing parent directories, and rejects --summary-json destinations colliding
+;;;     with or descending beneath any generated corpus, manifest, or image file via strictly linear O(N) lexical
+;;;     and pre-creation (dev, ino) anchor + relative segment checks before creating any directory or writing any file.
+;;;   - Walks/creates ancestor directories linearly via fd-openat (O_DIRECTORY|O_NOFOLLOW = 576) and fd-mkdirat (0755).
+;;;   - Preflights RLIMIT_FSIZE from /proc/self/limits (soft <= INT64_MAX, hard <= UINT64_MAX - 1 or unlimited,
+;;;     soft <= hard; fail-closed without /proc except on macOS) before creating any temporary file or writing to
+;;;     a regular-file stdout/stderr descriptor.
+;;;   - Publishes every output file atomically via an exclusive O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW (77) sibling of
+;;;     mode 0644 (420, subject to umask), verifying (dev, ino) ownership with the descriptor open across fd-renameat2,
+;;;     and honoring commit-point semantics after a successful rename.
+;;;   - Guards stdout (fd 1) and stderr (fd 2) writes with fail-closed fd-fstat + /proc/self/limits +
+;;;     /proc/self/fdinfo/<fd> (exact column-0 pos:\t + octal flags:\t O_APPEND bit 02000) so >, >>, 1<>, 2>,
+;;;     /dev/full, closed fds, and broken pipes exit cleanly with status 1 (or 2 on CLI errors) and never SIGXFSZ (153).
+;;;
+;;; Exit status: 0 success, 1 generation or I/O error, 2 malformed command line.
+
+(import gen_corpora_core :as core)
+(import crypto :as crypto)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+;; True for S_IFREG in st_mode.
+(def- regular-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+;; Format "errno N" for a negative -N syscall return.
+(def- errno-str ((r i64)) -> str
+  (cat "errno " (str (fx- 0 r))))
+
+;; Return nil on >= 0 or "errno N" on negative syscall return.
+(def- rc-err ((r i64)) -> (? str)
+  (if (fx< r 0) (errno-str r) nil))
+
+;; Strip trailing newlines from runtime error messages.
+(def- trim-nl ((s str) (n i64)) -> i64
+  (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (trim-nl s (fx- n 1)) n))
+
+;; ---- RLIMIT_FSIZE & Checked Stdout/Stderr Guard ----
+
+;; True only on macOS (no /proc/self and regular SystemVersion.plist).
+(def- macos-p () -> bool !fs-ro
+  (let ((st (fd-fstatat -100 "/System/Library/CoreServices/SystemVersion.plist" 1)))
+    (and (equal (fd-fstatat -100 "/proc/self" 1) -2) (vecp st) (regular-p (at st 3)))))
+
+;; Read /proc/self/limits under xa-try.
+(def- read-proc-limits () -> (res/Result str str) (!fs-ro !try)
+  (rio/try-result (lambda () -> str (read-file "/proc/self/limits"))))
+
+;; Read /proc/self/fdinfo/<fd> under xa-try.
+(def- read-proc-fdinfo ((fd i64)) -> (res/Result str str) (!fs-ro !try)
+  (rio/try-result (lambda () -> str (read-file (cat "/proc/self/fdinfo/" (str fd))))))
+
+;; True when creating/writing a fresh file of `size` bytes will not trigger SIGXFSZ.
+;; Fail-closed when /proc/self/limits is unreadable unless running on macOS.
+(def- file-size-admitted? ((size i64)) -> bool (!fs-ro !try)
+  (match (read-proc-limits)
+    ((res/Ok limits) (core/file-size-fits? limits size))
+    ((res/Err _e) (macos-p))))
+
+;; True when writing `n` bytes to open descriptor `fd` is safe from SIGXFSZ.
+;; Fails closed if fd-fstat fails or (for a regular file) if /proc/self/limits or /proc/self/fdinfo/<fd>
+;; is unreadable/malformed (unless macOS). Non-regular fds (pipes, tty, /dev/null, /dev/full) are admitted
+;; and rely on checked write return values.
+(def- fd-write-admitted? ((fd i64) (n i64)) -> bool (!fs-ro !try)
+  (let ((st (fd-fstat fd)))
+    (cond
+      ((not (vecp st)) nil)
+      ((not (regular-p (at st 3))) t)
+      (t
+       (match (read-proc-limits)
+         ((res/Err _e) (macos-p))
+         ((res/Ok limits)
+          (match (core/parse-fsize-limit limits)
+            ((core/Unlimited) t)
+            ((core/Invalid) nil)
+            ((core/Finite _lim)
+             (if (fx= n 0)
+               t
+               (match (read-proc-fdinfo fd)
+                 ((res/Err _e) nil)
+                 ((res/Ok info) (core/fd-write-fits? limits info (str (at st 4)) n))))))))))))
+
+;; Checked write to stderr (fd 2) that never triggers SIGXFSZ. Returns t if all bytes were written.
+(def- write-err ((msg str)) -> bool (!fs !fs-ro !try)
+  (let ((out (cat msg "\n")))
+    (if (fd-write-admitted? 2 (len out))
+      (fx= (fd-write-append 2 out) (len out))
+      nil)))
+
+;; Checked write to stdout (fd 1) that never triggers SIGXFSZ. Returns 0 on success or 1 on failure.
+(def- emit-stdout ((text str)) -> i64 (!fs !fs-ro !try)
+  (let ((n (len text)))
+    (if (and (fd-write-admitted? 1 n) (fx= (fd-write-append 1 text) n))
+      0
+      (progn
+        (write-err "ERROR: cannot write to standard output")
+        1))))
+
+;; ---- Linear Symlink-Safe Directory Walk & Atomic 0644 File Publication ----
+
+;; Open or create one directory segment relative to open dirfd using O_DIRECTORY|O_NOFOLLOW (576).
+(def- step-dir ((cur i64) (seg str) (create? bool)) -> i64 !fs
+  (let ((next (fd-openat cur seg 576 0)))
+    (if (and create? (fx= next -2) (not (equal seg ".")) (not (equal seg "..")))
+      (let ((mk (fd-mkdirat cur seg 493)))
+        (if (or (fx= mk 0) (fx= mk -17))
+          (fd-openat cur seg 576 0)
+          mk))
+      next)))
+
+;; Linearly walk clean directory segments `segs` (already stripped of ".") without following symlinks.
+;; Consumes `cur` and transfers ownership of the final descriptor (or -errno) to the caller.
+;; Refuses ".." once any missing directory has been created (unified with read-only preflight).
+(def- walk-seg-dirs ((cur i64) (segs (list str)) (create? bool) (created? bool)) -> i64 !fs
+  (cond
+    ((fx< cur 0) cur)
+    ((null segs) cur)
+    (t
+     (let ((seg (car segs))
+           (rest (cdr segs)))
+       (if (and created? (equal seg ".."))
+         (progn (fd-close cur) -2)
+         (let ((next (fd-openat cur seg 576 0)))
+           (cond
+             ((fx>= next 0)
+              (progn
+                (fd-close cur)
+                (walk-seg-dirs next rest create? created?)))
+             ((and create? (fx= next -2) (not (equal seg "..")))
+              (let* ((mk (fd-mkdirat cur seg 493))
+                     (opened (if (or (fx= mk 0) (fx= mk -17))
+                               (fd-openat cur seg 576 0)
+                               mk)))
+                (fd-close cur)
+                (walk-seg-dirs opened rest create? t)))
+             (t
+              (progn
+                (fd-close cur)
+                next)))))))))
+
+;; Drop the final element of a non-empty segment list in O(N).
+(def- drop-last-seg-loop ((xs (list str)) (acc (list str))) -> (list str)
+  (if (or (null xs) (null (cdr xs)))
+    (reverse acc)
+    (drop-last-seg-loop (cdr xs) (cons (car xs) acc))))
+
+;; Open (creating missing components when create? is t) directory segments relative to "/" or ".".
+;; Never calls sh/cwd or sys-getcwd, so unsearchable cwd parents (000/600/444) work safely.
+(def- open-dir-segs ((is-abs bool) (segs (list str)) (create? bool)) -> i64 !fs
+  (walk-seg-dirs (fd-open (if is-abs "/" ".") 576 0) segs create? nil))
+
+;; Open (creating missing components) a full validated directory path.
+(def- ensure-dir-fd ((dir-path str)) -> i64 !fs
+  (let ((is-abs (and (fx> (len dir-path) 0) (fx= (byte dir-path 0) 47))))
+    (open-dir-segs is-abs (core/split-clean-segs dir-path) t)))
+
+;; Open (creating missing parent directories) the parent directory of a validated file path.
+(def- ensure-parent-fd ((file-path str)) -> i64 !fs
+  (let ((is-abs (and (fx> (len file-path) 0) (fx= (byte file-path 0) 47))))
+    (open-dir-segs is-abs (drop-last-seg-loop (core/split-clean-segs file-path) nil) t)))
+
+;; True when `name` in `dir` still refers to the exact regular file open on `fd` (matching dev and ino).
+(def- same-file? ((fd i64) (dir i64) (name str)) -> bool !fs-ro
+  (let ((a (fd-fstat fd)) (b (fd-fstatat dir name 1)))
+    (and (vecp a) (vecp b) (regular-p (at b 3))
+         (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)))))
+
+;; True when `leaf` in `dir` is absent (ENOENT) or an existing regular non-symlink file; returns cause or nil.
+(def- check-dest-leaf ((dir i64) (leaf str)) -> (? str) !fs-ro
+  (let ((st (fd-fstatat dir leaf 1)))
+    (cond
+      ((and (vecp st) (regular-p (at st 3))) nil)
+      ((vecp st) "not a regular file")
+      ((equal st -2) nil)
+      (t (errno-str st)))))
+
+;; Write all bytes of `data` to open empty file `fd` at offset 0 and fsync it. Returns cause or nil.
+(def- write-all-and-sync ((fd i64) (data str)) -> (? str) !fs
+  (let ((n (fd-pwrite fd data 0)))
+    (cond
+      ((fx< n 0) (errno-str n))
+      ((not (fx= n (len data))) "incomplete write")
+      (t (rc-err (fd-fsync fd))))))
+
+;; Fill exclusive sibling `tmp` (open on `fd`) and atomically rename onto `leaf` while `fd` stays open.
+;; Commit-point semantics: once fd-renameat2 returns 0, never unlink `tmp`. On any failure before commit,
+;; unlink `tmp` ONLY if it still names our own (dev, ino), leaving any substituted file untouched.
+(def- fill-and-rename ((fd i64) (dir i64) (tmp str) (leaf str) (data str)) -> (? str) (!fs !fs-ro)
+  (let ((pre-err (or (write-all-and-sync fd data)
+                     (check-dest-leaf dir leaf)
+                     (if (same-file? fd dir tmp) nil "temporary file was replaced"))))
+    (if (not (null pre-err))
+      (progn
+        (if (same-file? fd dir tmp) (fd-unlinkat dir tmp 0) 0)
+        pre-err)
+      (let ((rrc (fd-renameat2 dir tmp dir leaf 0)))
+        (if (fx= rrc 0)
+          nil
+          (progn
+            (if (same-file? fd dir tmp) (fd-unlinkat dir tmp 0) 0)
+            (errno-str rrc)))))))
+
+;; Publish `data` atomically as regular file `leaf` (mode 0644 = 420) inside already-open trusted directory `dir`.
+;; Assumes a single-writer trusted output directory; verifies (dev, ino) ownership while `fd` stays open.
+(def- publish-in-dir ((dir i64) (leaf str) (full-path str) (data str)) -> bool (!fs !fs-ro !try)
+  (if (not (file-size-admitted? (len data)))
+    (error (cat "ERROR: file size limit is unknown or too small for " full-path)))
+  (let ((dest-err (check-dest-leaf dir leaf)))
+    (if (not (null dest-err))
+      (error (cat "ERROR: cannot write " full-path " (" dest-err "): target must be a new or regular file")))
+    (let* ((tmp (cat ".gen_corpora." (sh/rand-hex 12)))
+           (fd (fd-openat dir tmp 77 420)))
+      (if (fx< fd 0)
+        (error (cat "ERROR: cannot write " full-path " (" (errno-str fd) ")"))
+        (let ((cause (unwind-protect (fill-and-rename fd dir tmp leaf data) (fd-close fd))))
+          (if (null cause)
+            t
+            (error (cat "ERROR: cannot write " full-path " (" cause ")"))))))))
+
+;; Verify (dev, ino) directory identity between open `sj-dir` and one generated output directory `other-dir`,
+;; rejecting any collision with generated corpus, manifest, or image filenames before writing any output.
+(def- check-dir-collision ((sj-dir i64) (other-dir i64) (which i64) (sj-leaf str)
+                            (sjson str) (out str) (cfg core/Config)) -> bool !fs-ro
+  (let ((a (fd-fstat sj-dir)) (b (fd-fstat other-dir)))
+    (cond
+      ((not (vecp a)) (error (cat "ERROR: cannot stat summary directory for " sjson " (" (errno-str a) ")")))
+      ((not (vecp b)) (error (cat "ERROR: cannot stat output directory " out " (" (errno-str b) ")")))
+      ((and (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1))
+            (core/generated-leaf-in-dir? which sj-leaf cfg))
+       (error (cat "ERROR: --summary-json " sjson " collides with generated output under " out)))
+      (t t))))
+
+;; Deepest existing ancestor directory ("dev:ino") paired with remaining non-existing segments (no "." or "..").
+(struct PathAnchor
+  (dir-key str)
+  (rem (list str)))
+
+;; Stat open directory `cur` into a "dev:ino" key without closing `cur`; fails closed if fd-fstat errors.
+(def- stat-dir-key ((cur i64) (label str)) -> str !fs-ro
+  (let ((st (fd-fstat cur)))
+    (if (not (vecp st))
+      (error (cat "ERROR: cannot stat directory for " label " (" (errno-str st) ")"))
+      (cat (str (at st 0)) ":" (str (at st 1))))))
+
+;; Stat open directory `cur`, closing `cur` only if fd-fstat fails.
+(def- stat-dir-key-or-close ((cur i64) (label str)) -> str (!fs !fs-ro)
+  (let ((st (fd-fstat cur)))
+    (if (not (vecp st))
+      (progn
+        (fd-close cur)
+        (error (cat "ERROR: cannot stat directory for " label " (" (errno-str st) ")")))
+      (cat (str (at st 0)) ":" (str (at st 1))))))
+
+;; Stat open directory `cur` into a PathAnchor and close `cur` unconditionally.
+(def- stat-and-close-anchor ((cur i64) (rem (list str)) (label str)) -> PathAnchor (!fs !fs-ro)
+  (unwind-protect
+    (make-pathanchor (stat-dir-key cur label) rem)
+    (fd-close cur)))
+
+;; Read-only O(N) walk of clean segments `segs` from open `cur` (takes ownership of `cur`).
+;; Stops at the deepest existing directory along `segs`:
+;;   - For file paths (is-file? = t), stops at the parent of the final leaf and checks `check-dest-leaf`
+;;     immediately (rejecting symlink, FIFO, and directory targets BEFORE creating any directories).
+;;   - Fails closed on any non-ENOENT directory error (ELOOP, ENOTDIR, EACCES, ...).
+;;   - On ENOENT, rejects any remaining ".." component (unified with writer: never creates a missing dir solely to climb "..").
+;; Returns (pair anchor existing-dir-fd) where existing-dir-fd >= 0 only when (not is-file?) and all segs existed.
+(def- walk-deepest-loop ((cur i64) (segs (list str)) (is-file? bool) (label str))
+  -> (pair PathAnchor i64) (!fs !fs-ro)
+  (cond
+    ((null segs)
+     (let ((k (stat-dir-key-or-close cur label)))
+       (cons (make-pathanchor k nil) cur)))
+    ((and is-file? (null (cdr segs)))
+     (let ((leaf (car segs)))
+       (unwind-protect
+         (let ((dest-err (check-dest-leaf cur leaf)))
+           (if (not (null dest-err))
+             (error (cat "ERROR: cannot write " label " (" dest-err "): target must be a new or regular file")))
+           (cons (make-pathanchor (stat-dir-key cur label) segs) -1))
+         (fd-close cur))))
+    (t
+     (let* ((seg (car segs))
+            (rest (cdr segs))
+            (next (fd-openat cur seg 576 0)))
+       (cond
+         ((fx>= next 0)
+          (fd-close cur)
+          (walk-deepest-loop next rest is-file? label))
+         ((and (fx= next -2) (not (equal seg "..")))
+          (if (core/segs-has-dotdot? rest)
+            (progn
+              (fd-close cur)
+              (error (cat "ERROR: invalid path " label ": cannot traverse '..' after non-existent directory '" seg "'")))
+            (cons (stat-and-close-anchor cur segs label) -1)))
+         (t
+          (fd-close cur)
+          (error (cat "ERROR: cannot open directory for " label " (" (errno-str next) ")"))))))))
+
+;; Walk validated `path` read-only in O(N) to its deepest existing directory anchor without creating any directories.
+(def- walk-deepest ((path str) (is-file? bool)) -> (pair PathAnchor i64) (!fs !fs-ro)
+  (let* ((is-abs (and (fx> (len path) 0) (fx= (byte path 0) 47)))
+         (start (fd-open (if is-abs "/" ".") 576 0)))
+    (if (fx< start 0)
+      (error (cat "ERROR: cannot open directory for " path " (" (errno-str start) ")"))
+      (walk-deepest-loop start (core/split-clean-segs path) is-file? path))))
+
+;; Verify that `leaf` in already-open `dir` is absent or a regular non-symlink file.
+(def- check-existing-leaf! ((dir i64) (leaf str) (full str)) -> bool !fs-ro
+  (let ((err (check-dest-leaf dir leaf)))
+    (if (null err)
+      t
+      (error (cat "ERROR: cannot write " full " (" err "): target must be a new or regular file")))))
+
+;; Verify all generated image targets 0..n-1 in pre-existing `dir` are absent or regular files.
+(def- check-existing-images! ((dir i64) (prefix str) (is-vl bool) (i i64) (n i64)) -> bool !fs-ro
+  (if (fx>= i n)
+    t
+    (let ((leaf (if is-vl (core/vl-image-name i) (core/vision-image-name i))))
+      (check-existing-leaf! dir leaf (cat prefix "/" leaf))
+      (check-existing-images! dir prefix is-vl (fx+ i 1) n))))
+
+;; Probe an existing child subdirectory (`vision_imgs` or `vl_shard`) of open `parent-fd`.
+;; Returns "" if absent (ENOENT), fails closed on non-ENOENT errors or non-regular targets, and returns "dev:ino" otherwise.
+(def- probe-child-dir-key ((parent-fd i64) (child str) (full str) (is-vl bool) (cfg core/Config))
+  -> str (!fs !fs-ro)
+  (let ((fd (fd-openat parent-fd child 576 0)))
+    (cond
+      ((fx= fd -2) "")
+      ((fx< fd 0)
+       (error (cat "ERROR: cannot open directory " full " (" (errno-str fd) ")")))
+      (t
+       (unwind-protect
+         (let ((k (stat-dir-key fd full)))
+           (if is-vl
+             (progn
+               (check-existing-leaf! fd "imgs.txt" (cat full "/imgs.txt"))
+               (check-existing-leaf! fd "texts.txt" (cat full "/texts.txt"))
+               (check-existing-images! fd full t 0 (core/config-vl-count cfg)))
+             (progn
+               (check-existing-leaf! fd "manifest.txt" (cat full "/manifest.txt"))
+               (check-existing-images! fd full nil 0 (core/config-vision-count cfg))))
+           k)
+         (fd-close fd))))))
+
+;; Check deepest existing anchor of `sjson` against `out`'s anchor map and any pre-existing vision_imgs/vl_shard keys in O(N).
+(def- check-sj-anchor-collision ((sj PathAnchor) (out-map (map str (list str)))
+                                 (vk str) (vlk str) (out str) (sjson str) (cfg core/Config)) -> bool
+  (let* ((sk (pathanchor-dir-key sj))
+         (sr (pathanchor-rem sj))
+         (collides (or (and (map-has out-map sk)
+                            (core/summary-segs-collide? (map-get-or out-map sk nil) sr cfg))
+                       (and (not (equal vk "")) (equal sk vk)
+                            (core/summary-rel-collides? (cons "vision_imgs" sr) cfg))
+                       (and (not (equal vlk "")) (equal sk vlk)
+                            (core/summary-rel-collides? (cons "vl_shard" sr) cfg)))))
+    (if collides
+      (error (cat "ERROR: --summary-json " sjson " collides with generated output under " out))
+      t)))
+
+;; Pre-creation O(N) validation & collision check: validates --out-dir and optional --summary-json
+;; (rejecting '..' after non-existent dirs, symlink/non-dir ancestors, non-regular targets, and
+;; (dev, ino) anchor collisions) BEFORE creating any directory or writing any file.
+(def- preflight-paths ((out str) (sjson str) (cfg core/Config)) -> bool (!fs !fs-ro)
+  (let* ((out-res (walk-deepest out nil))
+         (out-anc (car out-res))
+         (root-ro (cdr out-res))
+         (out-map (map-put (make-map) (pathanchor-dir-key out-anc) (pathanchor-rem out-anc))))
+    (if (fx< root-ro 0)
+      (if (equal sjson "")
+        t
+        (let ((sj-res (walk-deepest sjson t)))
+          (check-sj-anchor-collision (car sj-res) out-map "" "" out sjson cfg)))
+      (unwind-protect
+        (progn
+          (check-existing-leaf! root-ro "text_200.txt" (cat out "/text_200.txt"))
+          (check-existing-leaf! root-ro "text_mixed.txt" (cat out "/text_mixed.txt"))
+          (check-existing-leaf! root-ro "text_450.txt" (cat out "/text_450.txt"))
+          (check-existing-leaf! root-ro "long_stress.txt" (cat out "/long_stress.txt"))
+          (let ((vk (probe-child-dir-key root-ro "vision_imgs" (cat out "/vision_imgs") nil cfg))
+                (vlk (probe-child-dir-key root-ro "vl_shard" (cat out "/vl_shard") t cfg)))
+            (if (equal sjson "")
+              t
+              (let ((sj-res (walk-deepest sjson t)))
+                (check-sj-anchor-collision (car sj-res) out-map vk vlk out sjson cfg)))))
+        (fd-close root-ro)))))
+
+;; ---- Corpus Generation Drivers ----
+
+;; Publish one text corpus into open directory `dir` and return (pair stdout-line SummaryEntry).
+(def- emit-text-corpus ((dir i64) (name str) (leaf str) (full-path str) (tc core/TextCorpus))
+  -> (pair str core/SummaryEntry) (!fs !fs-ro !try)
+  (progn
+    (publish-in-dir dir leaf full-path (core/textcorpus-content tc))
+    (cons (core/format-corpus-line full-path tc)
+          (core/make-summaryentry name full-path (core/textcorpus-count tc)
+                                  (core/textcorpus-p50 tc) (core/textcorpus-p95 tc) (core/textcorpus-p99 tc)
+                                  (core/textcorpus-total-toks tc) (core/textcorpus-sha256-full tc)))))
+
+;; Result of generating one image directory (vision_imgs or vl_shard).
+(struct ImgBatch
+  (paths (list str))
+  (jpegs i64)
+  (webps i64))
+
+;; Generate and publish all W2 Vision-SigLIP2 images into open `vdir`, returning ImgBatch.
+(def- gen-vision-loop ((vdir i64) (prefix str) (cfg core/Config) (i i64) (n i64)
+                       (paths-rev (list str)) (jcnt i64) (wcnt i64)) -> ImgBatch (!fs !fs-ro !try)
+  (if (fx>= i n)
+    (make-imgbatch (reverse paths-rev) jcnt wcnt)
+    (let* ((leaf (core/vision-image-name i))
+           (full (cat prefix "/" leaf))
+           (is-jpg (core/vision-image-is-jpeg? i))
+           (blob (match (core/encode-vision-image (core/config-seed cfg) i (core/config-vision-size cfg) (core/config-quality cfg))
+                   ((res/Ok b) b)
+                   ((res/Err e) (error (cat "ERROR: failed to encode " full ": " e))))))
+      (publish-in-dir vdir leaf full blob)
+      (gen-vision-loop vdir prefix cfg (fx+ i 1) n (cons full paths-rev)
+                       (if is-jpg (fx+ jcnt 1) jcnt) (if is-jpg wcnt (fx+ wcnt 1))))))
+
+;; Generate and publish all W3 Qwen3-VL-8B images into open `vldir`, returning ImgBatch.
+(def- gen-vl-loop ((vldir i64) (prefix str) (cfg core/Config) (i i64) (n i64)
+                   (paths-rev (list str)) (jcnt i64) (wcnt i64)) -> ImgBatch (!fs !fs-ro !try)
+  (if (fx>= i n)
+    (make-imgbatch (reverse paths-rev) jcnt wcnt)
+    (let* ((leaf (core/vl-image-name i))
+           (full (cat prefix "/" leaf))
+           (is-jpg (core/vision-image-is-jpeg? i))
+           (blob (match (core/encode-vl-image (core/config-seed cfg) i (core/config-vl-size cfg) (core/config-quality cfg))
+                   ((res/Ok b) b)
+                   ((res/Err e) (error (cat "ERROR: failed to encode " full ": " e))))))
+      (publish-in-dir vldir leaf full blob)
+      (gen-vl-loop vldir prefix cfg (fx+ i 1) n (cons full paths-rev)
+                   (if is-jpg (fx+ jcnt 1) jcnt) (if is-jpg wcnt (fx+ wcnt 1))))))
+
+;; Open or create a direct child subdirectory of open `parent-fd` without following links.
+(def- ensure-child-dir ((parent-fd i64) (child str) (full-path str)) -> i64 !fs
+  (let ((fd (step-dir parent-fd child t)))
+    (if (fx< fd 0)
+      (error (cat "ERROR: cannot open directory " full-path " (" (errno-str fd) ")"))
+      fd)))
+
+;; Execute corpus generation into already-open, collision-checked directory descriptors.
+(def- run-generate-open ((cfg core/Config) (root-fd i64) (vdir i64) (vldir i64)
+                         (sj-dir i64) (sj-leaf str)) -> str (!fs !fs-ro !try)
+  (let* ((out (core/config-out-dir cfg))
+         (sjson (core/config-summary-json cfg))
+         (seed (core/config-seed cfg))
+         (vprefix (cat out "/vision_imgs"))
+         (vlprefix (cat out "/vl_shard"))
+         ;; W1a, W1b, W1c text corpora
+         (r200 (emit-text-corpus root-fd "text_200" "text_200.txt" (cat out "/text_200.txt")
+                                 (core/build-text-200 seed (core/config-text-200-count cfg))))
+         (rmix (emit-text-corpus root-fd "text_mixed" "text_mixed.txt" (cat out "/text_mixed.txt")
+                                 (core/build-text-mixed seed (core/config-text-mixed-count cfg))))
+         (r450 (emit-text-corpus root-fd "text_450" "text_450.txt" (cat out "/text_450.txt")
+                                 (core/build-text-450 seed (core/config-text-450-count cfg))))
+         (rlng (emit-text-corpus root-fd "long_stress" "long_stress.txt" (cat out "/long_stress.txt")
+                                 (core/build-long-stress seed (core/config-long-stress-count cfg))))
+         ;; W2 Vision-SigLIP2 images + manifest
+         (vr (gen-vision-loop vdir vprefix cfg 0 (core/config-vision-count cfg) nil 0 0))
+         (mpath (cat vprefix "/manifest.txt"))
+         (mtext (core/build-manifest-text (imgbatch-paths vr)))
+         (_pv (publish-in-dir vdir "manifest.txt" mpath mtext))
+         (msum (core/make-manifestsummary "vision_imgs" mpath (core/config-vision-count cfg)
+                                          (imgbatch-jpegs vr) (imgbatch-webps vr) (crypto/sha256-hex mtext)))
+         (vline (core/format-vision-manifest-line mpath (core/config-vision-count cfg)
+                                                  (imgbatch-jpegs vr) (imgbatch-webps vr)))
+         ;; W3 Qwen3-VL-8B images + manifest + texts
+         (vlr (gen-vl-loop vldir vlprefix cfg 0 (core/config-vl-count cfg) nil 0 0))
+         (ipath (cat vlprefix "/imgs.txt"))
+         (itext (core/build-manifest-text (imgbatch-paths vlr)))
+         (_pvl (publish-in-dir vldir "imgs.txt" ipath itext))
+         (isum (core/make-manifestsummary "vl_shard" ipath (core/config-vl-count cfg)
+                                          (imgbatch-jpegs vlr) (imgbatch-webps vlr) (crypto/sha256-hex itext)))
+         (rvlt (emit-text-corpus vldir "vl_texts" "texts.txt" (cat vlprefix "/texts.txt")
+                                 (core/build-vl-texts seed (core/config-vl-count cfg))))
+         (text-entries (list (cdr r200) (cdr rmix) (cdr r450) (cdr rlng) (cdr rvlt)))
+         (man-entries (list msum isum)))
+    (if (fx>= sj-dir 0)
+      (publish-in-dir sj-dir sj-leaf sjson (core/render-summary-json cfg text-entries man-entries)))
+    (cat (string-join (list (car r200) (car rmix) (car r450) (car rlng) vline (car rvlt)) "\n") "\n")))
+
+;; Execute full corpus generation for validated `cfg` and return the complete stdout report text.
+(def- run-generate ((cfg core/Config)) -> str (!fs !fs-ro !try)
+  (let* ((out (core/config-out-dir cfg))
+         (sjson (core/config-summary-json cfg))
+         (bad-out (core/validate-output-path out))
+         (bad-sj (if (equal sjson "") nil (core/validate-output-path sjson))))
+    ;; Reject malformed paths, lexical collisions, and (dev, ino) ancestor collisions BEFORE creating any directory.
+    (if (not (null bad-out)) (error (cat "ERROR: invalid --out-dir " out ": " bad-out)))
+    (if (not (null bad-sj)) (error (cat "ERROR: invalid --summary-json " sjson ": " bad-sj)))
+    (if (and (not (equal sjson "")) (core/summary-collides-lexically? out sjson cfg))
+      (error (cat "ERROR: --summary-json " sjson " collides with generated output under " out)))
+    (preflight-paths out sjson cfg)
+    (let ((root-fd (ensure-dir-fd out)))
+      (if (fx< root-fd 0)
+        (error (cat "ERROR: cannot open output directory " out " (" (errno-str root-fd) ")")))
+      (unwind-protect
+        (let ((vdir (ensure-child-dir root-fd "vision_imgs" (cat out "/vision_imgs"))))
+          (unwind-protect
+            (let ((vldir (ensure-child-dir root-fd "vl_shard" (cat out "/vl_shard"))))
+              (unwind-protect
+                (if (equal sjson "")
+                  (run-generate-open cfg root-fd vdir vldir -1 "")
+                  (let ((sj-dir (ensure-parent-fd sjson))
+                        (sj-leaf (core/path-basename sjson)))
+                    (if (fx< sj-dir 0)
+                      (error (cat "ERROR: cannot open output directory for " sjson " (" (errno-str sj-dir) ")")))
+                    (unwind-protect
+                      (progn
+                        ;; Resolve (dev, ino) directory identity + basename BEFORE writing any output file.
+                        (check-dir-collision sj-dir root-fd 0 sj-leaf sjson out cfg)
+                        (check-dir-collision sj-dir vdir 1 sj-leaf sjson out cfg)
+                        (check-dir-collision sj-dir vldir 2 sj-leaf sjson out cfg)
+                        (let ((dest-err (check-dest-leaf sj-dir sj-leaf)))
+                          (if (not (null dest-err))
+                            (error (cat "ERROR: cannot write " sjson " (" dest-err "): target must be a new or regular file"))))
+                        (run-generate-open cfg root-fd vdir vldir sj-dir sj-leaf))
+                      (fd-close sj-dir))))
+                (fd-close vldir)))
+            (fd-close vdir)))
+        (fd-close root-fd)))))
+
+;; Entry point: exit 0 on success, 1 on I/O or runtime error, 2 on malformed CLI.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (match (core/parse-args (cdr (sys-argv)))
+    ((core/Help) (emit-stdout (cat (core/help-text) "\n")))
+    ((core/Bad msg)
+     (write-err (cat (core/usage-text) "\ngen_corpora.aln: error: " msg))
+     2)
+    ((core/Run cfg)
+     (match (rio/try-result (lambda () -> str (run-generate cfg)))
+       ((res/Ok report) (emit-stdout report))
+       ((res/Err e)
+        (write-err (sub e 0 (trim-nl e (len e))))
+        1)))))
