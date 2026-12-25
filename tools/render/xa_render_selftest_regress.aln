@@ -2259,7 +2259,7 @@
                        (list "py" "js" "ts" "rust" "go" "erl" "cpp" "swift" "kotlin") "Match error:"))
          (erl-wide-ok (xar-st-erl-wide-ok))
          (wd-ok (xar-st-wide-deep-ok))
-         (tr-st-ok (xar-st-slash-trait-and-strip-ok))
+         (tr-st-ok (and (xar-st-slash-trait-and-strip-ok) (xar-st-map-fold-ok)))
          (cmp-ok (and (eq (at cr1 0) 'ok) (equal (car (at cr1 1)) cf1)
                       (eq (at cr2 0) 'ok) (equal (car (at cr2 1)) cf2)
                       dp-ok sh-ok ann-ok vc-ok bd-ok sw-u-ok rec-dot-ok rec-fld-ok erl-wide-ok wd-ok tr-st-ok))
@@ -2310,6 +2310,19 @@
          (xar-st-deep-all-langs-ok s-cs (cdr p-cs) langs)
          (xar-st-deep-all-langs-ok s-an (cdr p-an) langs)
          (xar-st-deep-all-langs-ok s-or (cdr p-or) langs))))
+
+;; `map-fold` must close its Swift closure call with `}())` and its Kotlin `run` with `}`.
+(def- xar-st-map-fold-ok () -> bool
+  (let* ((src "(def mf (f m) (map-fold f 0 m))\n")
+         (forms (cdr (xar-parse-lisp src)))
+         (it (cat "return ({ let mf_fn = f; let mf_init = 0; let mf_map = m; "
+                  "return mf_map.reduce(mf_init) { mf_acc, mf_kv in "
+                  "mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())\n"))
+         (kt (cat "return run { val mf_fn = f; val mf_init = 0L; val mf_map = m; "
+                  "mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> "
+                  "mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }\n")))
+    (and (xar-str-contains-p (xar-st-m-rs src forms "swift" nil) it)
+         (xar-str-contains-p (xar-st-m-rs src forms "kotlin" nil) kt))))
 
 ;; Verify slash-containing trait/method names render cleanly across Py/TS/Rust/Go/C++20 and `xar-strip-blk-cmts` handles edge cases in O(N).
 (def- xar-st-slash-trait-and-strip-ok () -> bool

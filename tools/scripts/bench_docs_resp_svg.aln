@@ -2,6 +2,7 @@
 
 (module bench_docs_resp_svg
   (export build-responsive-svgs svg-to-dark wrap-panel-svg emit-pair panel-dir stack-panel-pair
+    stack-panel-pairs
           resp-est-w resp-wrap-lines resp-wrap-card resp-emit-header resp-emit-badge
           resp-emit-bar-row resp-emit-verbal-row resp-equalize-group equalize-svg-panels)
   (import str :as s)
@@ -386,6 +387,20 @@
                  (rstep (resp-emit-stack-rows rows (car hstep) win (car part) above-v below-v fmt-fn (cdr hstep))))
             (resp-emit-badge badge (car rstep) (cdr rstep)))))))
 
+  ;; Renders light/dark panel pairs for a list of #(stem title sub desc rows hi fmt badge)
+  ;; specs.
+  (def stack-panel-pairs (bench-dir specs)
+    (stack-panel-pairs-loop bench-dir specs nil))
+
+  ;; Tail-recursive worker for stack-panel-pairs: accumulates the emitted pairs newest first.
+  (def- stack-panel-pairs-loop (bench-dir specs acc)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (prs (stack-panel-pair bench-dir (at sp 0) 0.0 0.0 0.0 0.0
+                    (at sp 1) (at sp 2) (at sp 3) (at sp 4) (at sp 5) (at sp 6) (at sp 7))))
+        (stack-panel-pairs-loop bench-dir (cdr specs) (append (reverse prs) acc)))))
+
   ;; Computes max positive value across paired (label, al, pt) rows in a single ML group.
   (def- resp-ml-group-max (rows best)
     (if (null rows)
@@ -645,25 +660,25 @@
            (r3 (lang-steady-rows results "parallel_batch" sspecs nil))
            (sub-c (cat "Cold compile (ms)" mdot-sep "Linear scale" mdot-sep "Lower is better"))
            (sub-r (cat "Median of 5 runs (ms)" mdot-sep "Linear scale" mdot-sep "Lower is better")))
-      (append
-        (stack-panel-pair bench-dir "lang-compile" 0.0 0.0 0.0 0.0
-          "Compile Time (ms)" sub-c
-          "Cold compilation time across compiled languages (lower is better)."
-          crows nil lang-fmt-ms (lang-compile-badge results mdot-sep))
-        (append
-          (stack-panel-pair bench-dir "lang-parse" 0.0 0.0 0.0 0.0
-            "Runtime: parse-audit (ms)" sub-r
-            "Steady-state runtime on 4.30M-node AST parse and audit (lower is better)."
-            r1 nil lang-fmt-ms (lang-steady-badge results "parse_audit" "rust_o" "Rust -O" mdot-sep))
-          (append
-            (stack-panel-pair bench-dir "lang-eval" 0.0 0.0 0.0 0.0
-              "Runtime: eval-symbolic (ms)" sub-r
-              "Steady-state runtime on 50k TCO plus HAMT symbolic evaluation (lower is better)."
-              r2 nil lang-fmt-ms (lang-steady-badge results "eval_symbolic" "go" "Go" mdot-sep))
-            (stack-panel-pair bench-dir "lang-parallel" 0.0 0.0 0.0 0.0
-              "Runtime: parallel-batch (ms)" sub-r
-              "Steady-state runtime on 4-core zero-copy parallel batch processing (lower is better)."
-              r3 nil lang-fmt-ms (lang-steady-badge results "parallel_batch" "rust_o" "Rust -O" mdot-sep)))))))
+      (stack-panel-pairs bench-dir
+        (list
+          (vec "lang-compile" "Compile Time (ms)" sub-c
+               "Cold compilation time across compiled languages (lower is better)."
+               crows nil lang-fmt-ms (lang-compile-badge results mdot-sep))
+          (vec "lang-parse" "Runtime: parse-audit (ms)" sub-r
+               "Steady-state runtime on 4.30M-node AST parse and audit (lower is better)."
+               r1 nil lang-fmt-ms
+               (lang-steady-badge results "parse_audit" "rust_o" "Rust -O" mdot-sep))
+          (vec "lang-eval" "Runtime: eval-symbolic (ms)" sub-r
+               (cat "Steady-state runtime on 50k TCO plus HAMT symbolic evaluation "
+                    "(lower is better).")
+               r2 nil lang-fmt-ms
+               (lang-steady-badge results "eval_symbolic" "go" "Go" mdot-sep))
+          (vec "lang-parallel" "Runtime: parallel-batch (ms)" sub-r
+               (cat "Steady-state runtime on 4-core zero-copy parallel batch processing "
+                    "(lower is better).")
+               r3 nil lang-fmt-ms
+               (lang-steady-badge results "parallel_batch" "rust_o" "Rust -O" mdot-sep))))))
 
   ;; ===========================================================================
   ;; Stack Benchmarks: AlienDB, AlienWeb, AlienDW, Alien-ML (CPU + A100)
@@ -685,21 +700,20 @@
            (r3 (bstack/db-collect-rows db "w3_col_agg_1m" specs nil))
            (r4 (bstack/db-collect-rows db "w4a_bulk_50k" specs nil))
            (sub (cat "Linear scale" mdot-sep "Lower is better")))
-      (append
-        (stack-panel-pair bench-dir "db-1" 0.0 0.0 0.0 0.0
-          "AlienDB: 500k PK Lookup (ms)" sub "AlienDB vs 6 databases on 500k primary-key lookups."
-          r1 nil bstack/db-fmt-ms (bstack/db-panel-badge r1))
-        (append
-          (stack-panel-pair bench-dir "db-2" 0.0 0.0 0.0 0.0
-            "AlienDB: 50k Secondary Index (ms)" sub "AlienDB vs 6 databases on 50k secondary index lookups."
-            r2 nil bstack/db-fmt-ms (bstack/db-panel-badge r2))
-          (append
-            (stack-panel-pair bench-dir "db-3" 0.0 0.0 0.0 0.0
-              "AlienDB: 1M Columnar Agg (ms)" sub "AlienDB vs 6 databases on 1M-row columnar aggregation."
-              r3 nil bstack/db-fmt-ms (bstack/db-panel-badge r3))
-            (stack-panel-pair bench-dir "db-4" 0.0 0.0 0.0 0.0
-              "AlienDB: 50k Bulk Load (ms)" sub "AlienDB vs 6 databases on 50k transactional bulk load."
-              r4 nil bstack/db-fmt-ms (bstack/db-panel-badge r4)))))))
+      (stack-panel-pairs bench-dir
+        (list
+          (vec "db-1" "AlienDB: 500k PK Lookup (ms)" sub
+               "AlienDB vs 6 databases on 500k primary-key lookups."
+               r1 nil bstack/db-fmt-ms (bstack/db-panel-badge r1))
+          (vec "db-2" "AlienDB: 50k Secondary Index (ms)" sub
+               "AlienDB vs 6 databases on 50k secondary index lookups."
+               r2 nil bstack/db-fmt-ms (bstack/db-panel-badge r2))
+          (vec "db-3" "AlienDB: 1M Columnar Agg (ms)" sub
+               "AlienDB vs 6 databases on 1M-row columnar aggregation."
+               r3 nil bstack/db-fmt-ms (bstack/db-panel-badge r3))
+          (vec "db-4" "AlienDB: 50k Bulk Load (ms)" sub
+               "AlienDB vs 6 databases on 50k transactional bulk load."
+               r4 nil bstack/db-fmt-ms (bstack/db-panel-badge r4))))))
 
   ;; Builds all 4 responsive AlienWeb panels (JSON API, Binary RPC, Escaped SSR, HTTP + 10k KV).
   (def- build-web-panels (bench-dir web)
@@ -713,25 +727,28 @@
            (r3 (bstack/web-collect-rows-key web "w3_binary_rpc" "alien" specs nil))
            (r4 (bstack/web-collect-rows-key web "w4_ssr_html" "alien_n64" specs nil))
            (r8 (bstack/web-collect-rows-key web "w8a_http_kv" "alien" specs nil)))
-      (append
-        (stack-panel-pair bench-dir "web-1" 0.0 0.0 0.0 0.0
-          "W1: Dynamic JSON API (req/s)" (cat "64 clients x 500 reqs" mdot-sep "Higher is better")
-          "AlienWeb vs C, Go, and Node.js on dynamic JSON API throughput."
-          r1 t (lambda (v) (bstack/web-fmt-rate v "req/s")) (bstack/web-panel-badge web "w1_json_api" "alien"))
-        (append
-          (stack-panel-pair bench-dir "web-2" 0.0 0.0 0.0 0.0
-            "W3: Typed Binary RPC (RPC/s)" (cat "32 clients x 1,000 ALNR v1" mdot-sep "Higher is better")
-            "AlienWeb vs C, Go, and Node.js on typed binary RPC throughput."
-            r3 t (lambda (v) (bstack/web-fmt-rate v "RPC/s")) (bstack/web-panel-badge web "w3_binary_rpc" "alien"))
-          (append
-            (stack-panel-pair bench-dir "web-3" 0.0 0.0 0.0 0.0
-              "W4: Escaped SSR HTML (pages/s)" (cat "32 clients x 100 tables (N64)" mdot-sep "Higher is better")
-              "AlienWeb vs C, Go, and Node.js on escaped SafeHtml SSR throughput."
-              r4 t (lambda (v) (bstack/web-fmt-rate v "pages/s")) (bstack/web-panel-badge web "w4_ssr_html" "alien_n64"))
-            (stack-panel-pair bench-dir "web-4" 0.0 0.0 0.0 0.0
-              "W8a: HTTP + 10k KV (req/s)" (cat "64 clients x 500 lookups" mdot-sep "Higher is better")
-              "AlienWeb vs C, Go, and Node.js on in-process HTTP plus KV lookups."
-              r8 t (lambda (v) (bstack/web-fmt-rate v "req/s")) (bstack/web-panel-badge web "w8a_http_kv" "alien")))))))
+      (stack-panel-pairs bench-dir
+        (list
+          (vec "web-1" "W1: Dynamic JSON API (req/s)"
+               (cat "64 clients x 500 reqs" mdot-sep "Higher is better")
+               "AlienWeb vs C, Go, and Node.js on dynamic JSON API throughput."
+               r1 t (lambda (v) (bstack/web-fmt-rate v "req/s"))
+               (bstack/web-panel-badge web "w1_json_api" "alien"))
+          (vec "web-2" "W3: Typed Binary RPC (RPC/s)"
+               (cat "32 clients x 1,000 ALNR v1" mdot-sep "Higher is better")
+               "AlienWeb vs C, Go, and Node.js on typed binary RPC throughput."
+               r3 t (lambda (v) (bstack/web-fmt-rate v "RPC/s"))
+               (bstack/web-panel-badge web "w3_binary_rpc" "alien"))
+          (vec "web-3" "W4: Escaped SSR HTML (pages/s)"
+               (cat "32 clients x 100 tables (N64)" mdot-sep "Higher is better")
+               "AlienWeb vs C, Go, and Node.js on escaped SafeHtml SSR throughput."
+               r4 t (lambda (v) (bstack/web-fmt-rate v "pages/s"))
+               (bstack/web-panel-badge web "w4_ssr_html" "alien_n64"))
+          (vec "web-4" "W8a: HTTP + 10k KV (req/s)"
+               (cat "64 clients x 500 lookups" mdot-sep "Higher is better")
+               "AlienWeb vs C, Go, and Node.js on in-process HTTP plus KV lookups."
+               r8 t (lambda (v) (bstack/web-fmt-rate v "req/s"))
+               (bstack/web-panel-badge web "w8a_http_kv" "alien"))))))
 
   ;; Builds all 4 responsive AlienDW panels (Q1 Scan/Agg, Q3 Group-By, Q4 Hash Join, Q5 String Filter).
   (def- build-dw-panels (bench-dir dw)
@@ -748,21 +765,20 @@
            (r5 (bstack/db-collect-rows dw "q5_str_filter_group_t1" specs5 nil))
            (sub-t8 (cat "T=8 pinned cores" mdot-sep "Lower is better"))
            (sub-t1 (cat "T=1 single thread" mdot-sep "Lower is better")))
-      (append
-        (stack-panel-pair bench-dir "dw-1" 0.0 0.0 0.0 0.0
-          "AlienDW: Filtered Scan & Agg (Q1)" sub-t8 "1M-row filtered scan and aggregation at 8 threads."
-          r1 nil bstack/db-fmt-ms (bstack/db-panel-badge r1))
-        (append
-          (stack-panel-pair bench-dir "dw-2" 0.0 0.0 0.0 0.0
-            "AlienDW: Top-20 Group-By (Q3)" sub-t8 "1M-row high-cardinality top-20 group-by at 8 threads."
-            r3 nil bstack/db-fmt-ms (bstack/db-panel-badge r3))
-          (append
-            (stack-panel-pair bench-dir "dw-3" 0.0 0.0 0.0 0.0
-              "AlienDW: Star Hash Join (Q4)" sub-t8 "1M-row star-schema hash join at 8 threads."
-              r4 nil bstack/db-fmt-ms (bstack/db-panel-badge r4))
-            (stack-panel-pair bench-dir "dw-4" 0.0 0.0 0.0 0.0
-              "AlienDW: String Filter & Group (Q5)" sub-t1 "1M-row string filter and group-by at 1 thread."
-              r5 nil bstack/db-fmt-ms (bstack/db-panel-badge r5)))))))
+      (stack-panel-pairs bench-dir
+        (list
+          (vec "dw-1" "AlienDW: Filtered Scan & Agg (Q1)" sub-t8
+               "1M-row filtered scan and aggregation at 8 threads."
+               r1 nil bstack/db-fmt-ms (bstack/db-panel-badge r1))
+          (vec "dw-2" "AlienDW: Top-20 Group-By (Q3)" sub-t8
+               "1M-row high-cardinality top-20 group-by at 8 threads."
+               r3 nil bstack/db-fmt-ms (bstack/db-panel-badge r3))
+          (vec "dw-3" "AlienDW: Star Hash Join (Q4)" sub-t8
+               "1M-row star-schema hash join at 8 threads."
+               r4 nil bstack/db-fmt-ms (bstack/db-panel-badge r4))
+          (vec "dw-4" "AlienDW: String Filter & Group (Q5)" sub-t1
+               "1M-row string filter and group-by at 1 thread."
+               r5 nil bstack/db-fmt-ms (bstack/db-panel-badge r5))))))
 
   ;; Builds responsive Alien-ML CPU panel (Core Ops & Training; graph compile speed is summarized in prose).
   (def- build-ml-cpu-panels (bench-dir ml)
@@ -804,30 +820,9 @@
          (let ((r (f64/ a b)))
            (and (f64-finite-p r) (f64-ge r 1.0051)))))
 
-  ;; Tallies paired A100 B=8 latency rows (aln . pt) into #(total wins losses ties win-pairs).
-  (def- a100-b8-tally-loop (pairs total wins losses ties win-rev)
-    (if (null pairs)
-      (vec total wins losses ties (reverse win-rev))
-      (let* ((pr (car pairs))
-             (al (car pr))
-             (pt (cdr pr)))
-        (if (and (pos-f64-p al) (pos-f64-p pt))
-          (cond
-            ((resp-beats-p pt al)
-             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties (cons pr win-rev)))
-            ((resp-beats-p al pt)
-             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
-            ((not (f64-finite-p (f64/ pt al)))
-             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties win-rev))
-            ((not (f64-finite-p (f64/ al pt)))
-             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
-            (t
-             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) wins losses (fx+ ties 1) win-rev)))
-          (a100-b8-tally-loop (cdr pairs) total wins losses ties win-rev)))))
-
-  ;; Builds an honest dynamic badge (positive . text) for A100 B=8 batched decode from measured ratios.
-  (def- a100-b8-badge (pairs)
-    (let* ((res (a100-b8-tally-loop pairs 0 0 0 0 nil))
+  ;; Builds a badge (positive . text) for paired A100 latency rows using `beats-fn` and labels.
+  (def- a100-ratio-badge (pairs beats-fn win-sg win-pl par-sg par-pl)
+    (let* ((res (bstack/a100-tally-pairs pairs beats-fn 0 0 0 0 nil))
            (total (at res 0))
            (wins (at res 1))
            (losses (at res 2))
@@ -840,7 +835,8 @@
       (cond
         ((fx= total 0) nil)
         ((and (fx> wins 0) (fx= losses 0))
-         (let ((win-seg (cat (str wins) " of " (str total) " B=8 wins" tie-tag)))
+         (let ((win-seg (cat (str wins) " of " (str total)
+                             (if (fx= total 1) win-sg win-pl) tie-tag)))
            (cons t (if (fx> (len rstr) 0) (cat rstr " faster" sep win-seg) win-seg))))
         ((fx> wins 0)
          (cond
@@ -854,9 +850,14 @@
             (cons nil (cat "Alien " (str wins) " of " (str total) rtag
                            sep "PyTorch " (str losses) " of " (str total) tie-tag)))))
         ((and (fx= losses 0) (fx> ties 0))
-         (cons nil (cat "Parity on " (str ties) " of " (str total) " B=8 cells")))
+         (cons nil (cat "Parity on " (str ties) " of " (str total)
+                        (if (fx= total 1) par-sg par-pl))))
         (t
          (cons nil (cat "PyTorch faster on " (str losses) " of " (str total) tie-tag))))))
+
+  ;; Builds a badge (positive . text) for A100 B=8 batched decode from measured ratios.
+  (def- a100-b8-badge (pairs)
+    (a100-ratio-badge pairs resp-beats-p " B=8 wins" " B=8 wins" " B=8 cells" " B=8 cells"))
 
   ;; Builds all 3 responsive NVIDIA A100-80GB Llama-3 inference panels (Decode B=1, Prefill S=512, Decode B=8).
   (def- build-ml-a100-panels (bench-dir a100)
@@ -930,60 +931,9 @@
         (mgpu-collect-tp-rows mgpu (cdr specs)
           (cons (vec (at sp 0) (car pr) (cdr pr)) acc)))))
 
-  ;; Tallies paired 4xA100 multi-GPU latency rows (aln . pt) with a 3% tie band into #(total wins losses ties win-pairs).
-  (def- a100-mgpu-tally-loop (pairs total wins losses ties win-rev)
-    (if (null pairs)
-      (vec total wins losses ties (reverse win-rev))
-      (let* ((pr (car pairs))
-             (al (car pr))
-             (pt (cdr pr)))
-        (if (and (pos-f64-p al) (pos-f64-p pt))
-          (cond
-            ((resp-beats-3pct-p pt al)
-             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties (cons pr win-rev)))
-            ((resp-beats-3pct-p al pt)
-             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
-            ((not (f64-finite-p (f64/ pt al)))
-             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties win-rev))
-            ((not (f64-finite-p (f64/ al pt)))
-             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
-            (t
-             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) wins losses (fx+ ties 1) win-rev)))
-          (a100-mgpu-tally-loop (cdr pairs) total wins losses ties win-rev)))))
-
   ;; Builds a truthful dynamic badge (positive . text) for 4xA100 multi-GPU TP & FSDP using a 3% tie band.
   (def- a100-mgpu-badge (pairs)
-    (let* ((res (a100-mgpu-tally-loop pairs 0 0 0 0 nil))
-           (total (at res 0))
-           (wins (at res 1))
-           (losses (at res 2))
-           (ties (at res 3))
-           (win-pairs (at res 4))
-           (sep ", ")
-           (rstr (if (null win-pairs) "" (ml-fmt-ratio-range-2 (ml-pairs-ratios win-pairs))))
-           (rtag (if (fx> (len rstr) 0) (cat " (" rstr ")") ""))
-           (tie-tag (if (fx> ties 0) (cat " (" (str ties) (if (fx= ties 1) " tie)" " ties)")) "")))
-      (cond
-        ((fx= total 0) nil)
-        ((and (fx> wins 0) (fx= losses 0))
-         (let ((win-seg (cat (str wins) " of " (str total) (if (fx= total 1) " win" " wins") tie-tag)))
-           (cons t (if (fx> (len rstr) 0) (cat rstr " faster" sep win-seg) win-seg))))
-        ((fx> wins 0)
-         (cond
-           ((fx> losses wins)
-            (cons nil (cat "PyTorch faster on " (str losses) " of " (str total) tie-tag
-                           sep "Alien " (str wins) " of " (str total) rtag)))
-           ((fx> wins losses)
-            (cons nil (cat "Alien faster on " (str wins) " of " (str total) rtag
-                           sep "PyTorch " (str losses) " of " (str total) tie-tag)))
-           (t
-            (cons nil (cat "Alien " (str wins) " of " (str total) rtag
-                           sep "PyTorch " (str losses) " of " (str total) tie-tag)))))
-        ((and (fx= losses 0) (fx> ties 0))
-         (cons nil (cat "Parity on " (str ties) " of " (str total)
-                        (if (fx= total 1) " workload" " workloads"))))
-        (t
-         (cons nil (cat "PyTorch faster on " (str losses) " of " (str total) tie-tag))))))
+    (a100-ratio-badge pairs resp-beats-3pct-p " win" " wins" " workload" " workloads"))
 
   ;; Builds responsive 4xA100 multi-GPU panel (Llama-3 8B TP2/TP4 decode + 1B DP4 FSDP training).
   (def- build-ml-multigpu-panel (bench-dir mgpu)

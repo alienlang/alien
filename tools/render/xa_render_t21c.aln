@@ -631,7 +631,7 @@
 (def xar-t21-render-kotlin (args env stbl) -> str
   (let* ((op (car args))
          (fam (cadr args))
-         (vals (xar-kt-render-expr-list (cddr args) env stbl nil)))
+         (vals (xar-sw-render-expr-list (cddr args) env stbl nil)))
     (cat (xar-t21-camel-helper op fam "kotlin") "(" (string-join vals ", ") ")")))
 
 ;;; ============================================================================

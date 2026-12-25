@@ -162,6 +162,11 @@
       ;; Non-vacuity: a false ensures contract over a pure effect-trait call MUST be refuted by the kernel.
       (cons (cat st " (def bad ((m Mem)) -> i64 (ensures (>= result 2)) (store-get m \"k\"))")
             "could not prove ensures in bad")
+      ;; Malformed match and case clauses are reported, not crashed on.
+      (cons (cat st " (def bad ((m Mem) (x i64)) -> i64 (match x 5))")
+            "Trait error: malformed match or case clause")
+      (cons (cat st " (def bad ((m Mem) (x i64)) -> i64 (case x (0 1) 5))")
+            "Trait error: malformed match or case clause")
       ;; Reserved __xt18_ namespace check.
       (cons (cat st " (def __xt18_forged () -> i64 1)")
             "uses the reserved __xt18_ namespace"))))

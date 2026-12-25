@@ -1,0 +1,273 @@
+;;; Trait golden corpus for tests/tooling/tools_golden_test.aln (data, never compiled).
+;;; `;;; @prelude NAME` names a shared program prefix. `;;; @case NAME TOOL PRELUDE DIGEST`
+;;; pins
+;;; the exit code, stdout and stderr of alien-verify or alien-eval on PRELUDE plus the program.
+;;; After an intended change, print fresh markers with
+;;; `build/alien-run --lib-dir lib tests/tooling/tools_golden_test.aln --regen`.
+;;; @prelude effects
+(trait (Store s !e) (store-get ((x s) (k str)) -> i64 !e))
+(struct Mem (v i64))
+(struct Disk (v i64))
+(impl (Store Mem) (def store-get ((x Mem) (k str)) -> i64 (if (> (Mem-v x) 0) 1 0)))
+(impl (Store Disk !fs) (def store-get ((x Disk) (k str)) -> i64 !fs (progn (read-file k) 0)))
+(def (lookup a !e :where (Store a !e)) ((s a) (k str)) -> i64 !e (store-get s k))
+(def plain ((n i64)) -> i64 (+ n 1))
+;;; @prelude plain
+(trait (Store s) (store-get ((x s) (k str)) -> i64))
+(struct Mem (v i64))
+(impl (Store Mem) (def store-get ((x Mem) (k str)) -> i64 (if (> (Mem-v x) 0) 1 0)))
+(def (lookup (a Store)) ((s a) (k str)) -> i64 (store-get s k))
+(def plain ((n i64)) -> i64 (+ n 1))
+;;; @case t18b-malformed-match verify effects f39750636bc0
+(def id-mem ((m Mem)) -> Mem m)
+(def (gid a) ((x a)) -> a x)
+(struct (Bx a) (v a))
+(def (fst a) ((b (Bx a))) -> a (Bx-v b))
+(def dflt ((s str)) -> i64 1)
+(def demo ((m Mem) (n i64)) -> i64 (match n 5))
+;;; @case verify-01 verify effects 261ffe8ec18b
+(def id-mem ((m Mem)) -> Mem m)
+(def (gid a) ((x a)) -> a x)
+(struct (Bx a) (v a))
+(def (fst a) ((b (Bx a))) -> a (Bx-v b))
+(def dflt ((s str)) -> i64 1)
+(def demo ((m Mem) (n i64)) -> i64 (let ((m2 (when (> n 0) m))) (store-get m2 "k")))
+;;; @case t15-malformed-match verify plain 6fb6d7964c00
+(def id-mem ((m Mem)) -> Mem m)
+(def (gid a) ((x a)) -> a x)
+(struct (Bx a) (v a))
+(def (fst a) ((b (Bx a))) -> a (Bx-v b))
+(def dflt ((s str)) -> i64 1)
+(def demo ((m Mem) (n i64)) -> i64 (match n 5))
+;;; @case t15-multi-match verify none f39750636bc0
+(trait (C a b) (cv ((x a)) -> b))
+(def bad ((x i64)) -> i64 (match x 5))
+;;; @case t15-multi-case verify none f39750636bc0
+(trait (C a b) (cv ((x a)) -> b))
+(def bad ((x i64)) -> i64 (case x (0 1) 5))
+;;; @case verify-03 verify effects 981ab46e26a4
+(def demo ((m Disk) (n i64)) -> i64 (store-get m "k"))
+;;; @case verify-04 verify none 0b2dbe687432
+(trait (Source s !e) (read-key ((x s) (k str)) -> i64 !e))
+(struct Mem (v i64))
+(struct Disk (v i64))
+(impl (Source Mem) (def read-key ((x Mem) (k str)) -> i64 (if (> (Mem-v x) 0) 1 0)))
+(impl (Source Disk !fs) (def read-key ((x Disk) (k str)) -> i64 !fs (progn (read-file k) 0)))
+(def pure-ok ((m Mem)) -> i64 (ensures (>= result 0)) (read-key m "k"))
+(def io-shell ((d Disk) (xs (list (dyn (Source !fs))))) -> i64 !fs
+  (progn (read-key d "k") (pack-dyn (Source !fs) d) 0))
+;;; @case verify-05 verify none 4d5e4760b8dd
+(trait (Store s !e) (store-get ((x s) (k str)) -> i64 !e))
+(struct Mem (v i64))
+(struct Disk (v i64))
+(impl (Store Mem) (def store-get ((x Mem) (k str)) -> i64 (if (> (Mem-v x) 0) 1 0)))
+(impl (Store Disk !fs) (def store-get ((x Disk) (k str)) -> i64 !fs (progn (read-file k) 0)))
+(struct (Cached s) (inner s))
+(impl (s !e :where (Store s !e)) (Store (Cached s) !e)
+  (def store-get ((x (Cached s)) (k str)) -> i64 !e (+ 1 (store-get (Cached-inner x) k))))
+(def demo ((c (Cached Mem))) -> i64 (ensures (>= result 1)) (store-get c "k"))
+;;; @case verify-06 verify none 4d543fe95bca
+(trait (Seq s !e) (:type Elem) (seq-head ((xs s)) -> Elem !e))
+(struct MemSeq (xs (list i64)))
+(struct DiskSeq (v i64))
+(impl (Seq MemSeq) (:type Elem i64) (def seq-head ((xs MemSeq)) -> i64 (len (MemSeq-xs xs))))
+(impl (Seq DiskSeq !fs) (:type Elem i64)
+  (def seq-head ((xs DiskSeq)) -> i64 !fs (progn (read-file "x") 0)))
+(def (first-i64 c !e :where (Seq c !e) (= (Elem c) i64)) ((xs c)) -> i64 !e (seq-head xs))
+(def demo ((m MemSeq)) -> i64 (ensures (>= result 0)) (first-i64 m))
+;;; @case verify-07 verify none 4d5e4760b8dd
+(trait (Store s !e) (store-get ((x s) (k str)) -> i64 !e))
+(struct Mem (v i64))
+(struct Disk (v i64))
+(impl (Store Mem) (def store-get ((x Mem) (k str)) -> i64 (if (> (Mem-v x) 0) 1 0)))
+(impl (Store Disk !fs) (def store-get ((x Disk) (k str)) -> i64 !fs (progn (read-file k) 0)))
+(trait (Store2 s !e) :super (Store s !e)
+  (def store-twice ((x s) (k str)) -> i64 !e (+ (store-get x k) (store-get x k))))
+(impl (Store2 Mem))
+(def demo ((m Mem)) -> i64 (ensures (>= result 0)) (store-twice m "k"))
+;;; @case verify-08 verify none 981ab46e26a4
+(trait (Store s !e) (store-get ((x s) (k str)) -> i64 !e))
+(struct Mem (v i64))
+(struct Disk (v i64))
+(impl (Store Mem) (def store-get ((x Mem) (k str)) -> i64 (if (> (Mem-v x) 0) 1 0)))
+(impl (Store Disk !fs) (def store-get ((x Disk) (k str)) -> i64 !fs (progn (read-file k) 0)))
+(def (lookup a !e :where (Store a !e)) ((s a) (k str)) -> i64 !e (store-get s k))
+(def bad ((d Disk)) -> i64 (lookup d "k"))
+;;; @case verify-09 verify none 6c8caf93e70e
+(trait (Convert a b) (convert ((x a)) -> b))
+(impl (Convert i64 bool) (def convert ((x i64)) -> bool (> x 0)))
+(impl (Convert bool i64) (def convert ((x bool)) -> i64 (if x 1 0)))
+;;; @case verify-10 verify none 68b37181e8fd
+(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-nil ((xs c)) -> (? Elem)))
+(impl (a) (Seq (list a)) (:type Elem a) (def seq-len ((xs (list a))) -> i64 (len xs))
+  (def seq-nil ((xs (list a))) -> (? a) nil))
+(impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1)
+  (def seq-nil ((xs i64)) -> (? i64) nil))
+(def (sum-seq c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64 (seq-len xs))
+(def u ((xs (list bool))) -> i64 (sum-seq xs))
+;;; @case verify-11 verify none f70070232784
+(module cv (export Convert convert) (trait (Convert a b) (convert ((x a)) -> b))
+  (impl (Convert i64 bool) (def convert ((x i64)) -> bool (> x 0)))
+  (impl (Convert bool i64) (def convert ((x bool)) -> i64 (if x 1 0))))
+(module sq (export Seq seq-len first-or)
+  (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-nil ((xs c)) -> (? Elem)))
+  (impl (a) (Seq (list a)) (:type Elem a) (def seq-len ((xs (list a))) -> i64 (len xs))
+    (def seq-nil ((xs (list a))) -> (? a) nil))
+  (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1)
+    (def seq-nil ((xs i64)) -> (? i64) nil))
+  (def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c)
+    (let ((h (seq-nil xs))) (if (null h) d h))))
+(module bj (import cv) (export Bij back)
+  (trait (Bij a b) :super ((Convert a b) (Convert b a))
+    (def back ((x a) (y b)) -> b (let (((z b) (convert x))) z))) (impl (Bij i64 bool)))
+(module m2 (import sq :as q) (export z)
+  (impl (q/Seq str) (:type q/Elem str) (def seq-len ((xs str)) -> i64 (len xs))
+    (def seq-nil ((xs str)) -> (? str) nil))
+  (def z ((s str)) -> i64 (ensures (>= result 0)) (q/seq-len s)))
+(import cv)
+(import sq)
+(import bj)
+(import m2)
+(def demo1 ((b bool)) -> i64 (ensures (>= result 0)) (convert b))
+(def (sum-seq c :where (sq/Seq c) (= (sq/Elem c) i64)) ((xs c)) -> i64 (sq/seq-len xs))
+(def demo2 ((xs (list i64))) -> i64 (ensures (>= result 0)) (sum-seq xs))
+(def demo3 ((xs (list i64))) -> i64 (first-or xs 0))
+(def demo4 () -> bool (back 3 t))
+(def demo5 ((s str)) -> i64 (ensures (>= result 0)) (z s))
+;;; @case verify-12 verify none 9d315e65d8f2
+(module u (export one) (def one () -> i64 1))
+(import u)
+(trait (Seq c) (:type Elem) (hd ((xs c)) -> Elem))
+(impl (Seq i64) (:type Elem i64) (def hd ((xs i64)) -> i64 (one)))
+(def (g c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64 (hd xs))
+(def f () -> i64 (ensures (= result 1)) (g 5))
+;;; @case verify-13 verify effects 8627a8456db8
+(def demo ((m Mem) (n i64)) (mv-let (v0 m) (values (lookup m "k") (plain n)) (lookup m "k")))
+;;; @case verify-14 verify effects 6f9ea46b7f69
+(def demo ((m Mem) (n i64)) -> i64
+  (mv-let (v0 m)
+    (values (store-get m (lookup m "k")) (funcall (lambda ((v0 i64)) -> i64 (lookup m "k")) 1))
+    (funcall (lambda (v0) (plain n)) n)))
+;;; @case verify-15 verify effects 6f9ea46b7f69
+(def demo ((m Mem) (n i64)) -> i64
+  (funcall (lambda ((v0 i64)) -> i64
+             (if (car (cons 1 nil)) (store-get (Mem 1) (store-get m "k"))))
+    (unless (cond (v0 nil) (t v0)) (store-get m))))
+;;; @case verify-16 verify effects c55c9a0ba32a
+(def demo ((m Mem)) -> str (store-get m "k"))
+;;; @case verify-17 verify effects 8fbeec591d2c
+(def demo ((m Mem)) -> str (lookup m "k"))
+;;; @case verify-18 verify none b46d0ad11a3f
+(trait (Ap s !e) (ap ((x s) (f (fn (i64) i64 !z))) -> i64 !e))
+;;; @case verify-19 verify effects 29c104a94ebf
+(def (hof a !e :where (Store a !e)) ((s a) (f (fn (a) i64 !e))) -> i64 !e (store-get s "k"))
+(def demo ((m Mem)) -> i64 (hof m (lambda (z) 1)))
+;;; @case verify-20 verify none fa90556cf9ce
+(trait (Co s !e) (co ((x s)) -> (fn (i64) i64 !e)))
+(struct Disk (v i64))
+(impl (Co Disk !fs) (def co ((x Disk)) -> (fn (i64) i64 !fs) (lambda (z) z)))
+(def (p a :where (Co a !pure)) ((x a)) -> i64 1)
+(def demo ((d Disk)) -> i64 (p d))
+;;; @case verify-21 verify none b46d0ad11a3f
+(trait (Ap s !e) (ap ((x s) (f (function (i64) i64 !z))) -> i64 !e))
+;;; @case verify-22 verify effects 8b597a7fc198
+(def (hof a !e :where (Store a !e)) ((s a) (f (function (a) i64 !e))) -> i64 !e
+  (store-get s "k"))
+(def demo ((m Mem)) -> i64 (hof m (lambda (z) 1)))
+;;; @case verify-23 verify none fa90556cf9ce
+(trait (Co s !e) (co ((x s)) -> (function (i64) i64 !e)))
+(struct Disk (v i64))
+(impl (Co Disk !fs) (def co ((x Disk)) -> (function (i64) i64 !fs) (lambda (z) z)))
+(def (p a :where (Co a !pure)) ((x a)) -> i64 1)
+(def demo ((d Disk)) -> i64 (p d))
+;;; @case verify-24 verify none 0616f242fb87
+(trait (Ap s !e) (ap ((x s) (f (fnx (i64) i64 !z))) -> i64 !e))
+;;; @case verify-25 verify effects 4913570d9c28
+(def (hof a !e :where (Store a !e)) ((s a) (f (fnx (a) i64 !e))) -> i64 !e (store-get s "k"))
+(def demo ((m Mem)) -> i64 (hof m (lambda (z) 1)))
+;;; @case verify-26 verify none 807150d7406c
+(trait (Co s !e) (co ((x s)) -> (fnx (i64) i64 !e)))
+(struct Disk (v i64))
+(impl (Co Disk !fs) (def co ((x Disk)) -> (fnx (i64) i64 !fs) (lambda (z) z)))
+(def (p a :where (Co a !pure)) ((x a)) -> i64 1)
+(def demo ((d Disk)) -> i64 (p d))
+;;; @case verify-27 verify none 8e61cec0a952
+(trait (Source s !e) (read-key ((x s) (k str)) -> i64 !e))
+(struct Mem (v i64))
+(struct Disk (v i64))
+(impl (Source Mem) (def read-key ((x Mem) (k str)) -> i64 (if (> (Mem-v x) 0) 1 0)))
+(impl (Source Disk !fs) (def read-key ((x Disk) (k str)) -> i64 !fs (progn (read-file k) 0)))
+(def demo ((d (dyn))) -> i64 1)
+;;; @case verify-28 verify none eecec1f3d98b
+(trait (Source s !e) (read-key ((x s) (k str)) -> i64 !e))
+(struct Mem (v i64))
+(struct Disk (v i64))
+(impl (Source Mem) (def read-key ((x Mem) (k str)) -> i64 (if (> (Mem-v x) 0) 1 0)))
+(impl (Source Disk !fs) (def read-key ((x Disk) (k str)) -> i64 !fs (progn (read-file k) 0)))
+(def demo (m) (pack-dyn Source))
+;;; @case verify-29 verify effects f437dea4efe7
+(struct (Cached s) (inner s))
+(impl (s !e :where (Store s !e)) (Store (Cached s) !e)
+  (def store-get ((x (Cached s)) (k str)) -> i64 !e (+ 1 (store-get (Cached-inner x) k))))
+(struct (Two a b) (l a) (r b))
+(impl (a b !e :where (Store a !e) (Store b !pure)) (Store (Two a b) !e)
+  (def store-get ((x (Two a b)) (k str)) -> i64 !e
+    (+ (store-get (Two-l x) k) (store-get (Two-r x) k))))
+(def demo ((c (Cached (Cached Mem)))) -> i64 (lookup c "k"))
+;;; @case verify-30 verify none d403a7128121
+(trait (Cv a b) (cv ((x a)) -> b))
+(struct Mem (v i64))
+(impl (Cv Mem i64) (def cv ((x Mem)) -> i64 (Mem-v x)))
+(impl (Cv Mem bool) (def cv ((x Mem)) -> bool t))
+(def demo ((m Mem)) -> i64 (cond ((cv m)) (t 0)))
+;;; @case verify-31 verify none 19db767cf434
+(trait (Store a !e) (sg ((x a)) -> i64 !e))
+(struct Mem (v i64))
+(impl (Store Mem) (def sg ((x Mem)) -> i64 (Mem-v x)))
+(struct (Bx a) (b a))
+(trait (Cx a b !e) (cx ((x a) (y b)) -> i64 !e))
+(impl (a !e :where (Store a !e)) (Cx a (Bx a) !e) (def cx ((x a) (y (Bx a))) -> i64 !e (sg x)))
+(def demo ((x Mem) (y (Bx i64))) -> i64 (cx x y))
+;;; @case verify-32 verify effects 261ffe8ec18b
+(def demo ((m Mem) (n i64)) -> i64 (let ((f plain)) (store-get (f n) "k")))
+;;; @case eval-00 eval none 9946e98cd128
+(type Al i64)
+(struct Mem (v i64))
+(trait (S !e) (go ((x s)) -> i64 !e))
+(def demo () 1)
+;;; @case eval-01 eval none 372b2e68ba8a
+(struct Mem (v i64))
+(trait (S s b) (go ((x s) (w b)) -> (i64 (>= result 0)) ))
+(def demo () 1)
+;;; @case eval-02 eval none 8ed57b5ae157
+(struct Mem (v i64))
+(trait (S s b) (def go ((x s) (w b)) -> i64 ))
+(def demo () 1)
+;;; @case eval-03 eval none 9afa922a65c5
+(struct Mem (v i64))
+(trait (S s !e) (def go ((x s)) -> i64 !e))
+(def demo () 1)
+;;; @case eval-04 eval none 3805cd8c3c3b
+(struct Mem (v i64))
+(trait (S s b) (def go ((x s) (w b)) -> i64  (let (((q zork) 1)) q)))
+(def demo () 1)
+;;; @case eval-05 eval none 3805cd8c3c3b
+(struct Mem (v i64))
+(trait (S s !e) (go ((x s) (f (fn (i64) i64 !e))) -> i64 !e))
+(def demo () 1)
+;;; @case eval-06 eval none db6e3e081ad0
+(struct Mem (v i64))
+(trait (S s b) (go ((x s) (w b)) -> i64 ) (go ((x s) (w b)) -> i64 ))
+(def demo () 1)
+;;; @case eval-07 eval none dd8b3772021f
+(struct Mem (v i64))
+(trait (S s !e) (go ((x s)) -> i64 !e))
+(impl (S Mem (!io !fs !fs-ro)) (def go ((x Mem)) -> i64 (!fs-ro !fs !io) (Mem-v x)))
+(def (p a :where (S a !pure)) ((x a)) -> i64 (go x))
+(def demo () (p (make-Mem 3)))
+;;; @case t18b-want-cond verify none de16f2673a5a
+(trait (Cv a b !e) (cv ((x a)) -> b !e))
+(struct Mem (v i64))
+(impl (Cv Mem i64) (def cv ((x Mem)) -> i64 (Mem-v x)))
+(impl (Cv Mem bool) (def cv ((x Mem)) -> bool t))
+(def demo ((m Mem)) -> i64 (cond ((cv m))))
