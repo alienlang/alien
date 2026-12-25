@@ -1114,12 +1114,18 @@
         ((fx>= (fx+ d 1) maxd) (i64-vec-set bm2 (fx- (i64-vec-len bm2) 1) -1))
         (t (bp-bfs-all! bm2 off adj n (fx+ d 1) maxd)))))
 
-  ;; Commits active sigma lanes from row into dst and sigAll, setting overflow sentinel at buf[ovf-idx] if >= 1e300.
+  ;; 2-bit unrolled sigma commit from row into dst and sigAll, setting overflow sentinel at buf[ovf-idx] if >= 1e300.
   (def- bp-commit-row! ((buf !f64-vec) (row &f64-vec) (d1 i64) (d2 i64) (m i64) (ovf-idx i64)) -> !f64-vec
     (if (fx= m 0) buf
-      (let* ((k (i64-ctz m)) (val (f64-vec-ref row k))
-             ((b1 !f64-vec) (if (f64< val 1e300) buf (f64-vec-set buf ovf-idx -1.0))))
-        (bp-commit-row! (f64-vec-set (f64-vec-set b1 (fx+ d1 k) val) (fx+ d2 k) val) row d1 d2 (fxand m (fx- m 1)) ovf-idx))))
+      (let* ((k0 (i64-ctz m)) (m1 (fxand m (fx- m 1))) (v0 (f64-vec-ref row k0)))
+        (if (fx= m1 0)
+          (let (((b1 !f64-vec) (if (f64< v0 1e300) buf (f64-vec-set buf ovf-idx -1.0))))
+            (f64-vec-set (f64-vec-set b1 (fx+ d1 k0) v0) (fx+ d2 k0) v0))
+          (let* ((k1 (i64-ctz m1)) (v1 (f64-vec-ref row k1))
+                 ((b1 !f64-vec) (if (and (f64< v0 1e300) (f64< v1 1e300)) buf (f64-vec-set buf ovf-idx -1.0)))
+                 ((b2 !f64-vec) (f64-vec-set (f64-vec-set b1 (fx+ d1 k0) v0) (fx+ d2 k0) v0)))
+            (bp-commit-row! (f64-vec-set (f64-vec-set b2 (fx+ d1 k1) v1) (fx+ d2 k1) v1)
+              row d1 d2 (fxand m1 (fx- m1 1)) ovf-idx))))))
 
   ;; Zeroes only the active 56-lane rows of buffer offset b0 that belong to layer lbase.
   (def- bp-clear-lvl! ((buf !f64-vec) (bm &i64-vec) (u i64) (n i64) (lbase i64) (b0 i64)) -> !f64-vec
