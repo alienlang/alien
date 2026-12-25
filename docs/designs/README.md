@@ -12,7 +12,7 @@ Canonical live doc: [`../audio-dsp.md`](../audio-dsp.md)
 - [`alien-audio-dsp-phase2-design.md`](audio/alien-audio-dsp-phase2-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md`)
 - [`alien-audio-dsp-phase3-design.md`](audio/alien-audio-dsp-phase3-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md`)
 
-## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 31 docs)
+## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 32 docs)
 
 Canonical live doc: [`../internals.md`](../internals.md)
 
@@ -37,6 +37,7 @@ Canonical live doc: [`../internals.md`](../internals.md)
 - [`alien-tv-x86-validators-design.md`](compiler/alien-tv-x86-validators-design.md) (formerly `docs/ALIEN-TV-X86-VALIDATORS-DESIGN.md`)
 - [`alien-u64-design.md`](compiler/alien-u64-design.md) (formerly `docs/ALIEN-U64-DESIGN.md`)
 - [`alien-vec-tails-alias-design.md`](compiler/alien-vec-tails-alias-design.md) (formerly `docs/ALIEN-VEC-TAILS-ALIAS-DESIGN.md`)
+- [`directory-split-design.md`](compiler/directory-split-design.md) (Splitting library directories to at most 50 files each)
 - [Lean Proof Coupling: Design and Remediation Plan](compiler/lean-coupling-remediation-design.md)
 - [`lean-provenance-audit.md`](compiler/lean-provenance-audit.md) (formerly `docs/LEAN-PROVENANCE-AUDIT.md`)
 - [`multi-target-design.md`](compiler/multi-target-design.md) (formerly `docs/MULTI-TARGET-DESIGN.md`)
