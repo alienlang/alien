@@ -3553,7 +3553,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `bos_count`/`eos_count`; per-serial lifecycle, sequence continuity, cross-page `open_pkt` continuation
     consistency, and granule monotonicity apply strictly under `OGG-FLAG-SINGLE-STREAM`.
     Single-logical-stream mapping-family-0 Ogg Opus mux/demux lives in
-    [`lib/audio_rt/opus_ogg.aln`](../lib/audio_rt/opus_ogg.aln), and raw FLAC framing lives in
+    [`lib/audio_rt/opus_mods/opus_ogg.aln`](../lib/audio_rt/opus_mods/opus_ogg.aln), and raw FLAC framing lives in
     [`lib/flac_checked.aln`](../lib/flac_checked.aln). 100% `#print axioms`-audited, plus the checked-in
     [`test-ogg-mutants.aln`](../bench/verify/ogg_checked/test-ogg-mutants.aln) gate verifying `100/100`
     target-pinned real-production semantic mutants KILLED across all `24/24` `OggCheckedProof.lean` public

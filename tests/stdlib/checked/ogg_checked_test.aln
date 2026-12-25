@@ -420,7 +420,7 @@
          (check-encode-canary 65024 3 11 6 12345 0 14)
          (check-encode-canary 65025 7 11 2 4294967295 4294967295 12))))
 
-;; 5. Real bidirectional interop with `lib/audio_rt/opus_ogg.aln` (RFC 7845 Ogg Opus).
+;; 5. Real bidirectional interop with `lib/audio_rt/opus_mods/opus_ogg.aln` (RFC 7845 Ogg Opus).
 (def- test-opus-ogg-interop () -> bool
   (let* (;; Minimal valid 20 ms 48 kHz CELT-only Opus packet (TOC byte 0xF8 = config 31, mono, 1 frame).
          (opus-pkt (u8-slice-to-str (u8-of (list 248 0 0 0)) 0 4))

@@ -750,7 +750,7 @@ known-answer and interoperability gates. Restrict claims to implementation corre
 
 **DELETE** (302 lines). Anchor: `rnn_vad_fft240_stage_bounds` at line 123.
 
-- Target: `lib/audio_rt/nodes_rnn_vad_fft.aln`.
+- Target: `lib/audio_rt/nodes_mods/nodes_rnn_vad_fft.aln`.
 - Existing check: `tests/audio_rt/rnn_vad_test.aln`.
 - Inspect the actual `fft480-const-inits` permutation produced by private `perm240-at`. Compare all 240
   indices to an independent mixed-radix digit-reversal enumeration. Check length, range and uniqueness.
@@ -761,7 +761,7 @@ known-answer and interoperability gates. Restrict claims to implementation corre
 
 **DELETE** (1,029 lines). Anchor: `opus_toc_packet_and_duration_ceiling` at line 187.
 
-- Target: `lib/audio_rt/opus_toc.aln`.
+- Target: `lib/audio_rt/opus_mods/opus_toc.aln`.
 - Existing check: `tests/audio_rt/opus_test.aln`.
 - Exercise private `config-dur-half-ms` via `opus-toc-parse`. Check all 32 configs against the independent
   Opus duration table across stereo and frame codes. Test packet counts below, at and above 120 ms; reject
@@ -773,12 +773,12 @@ known-answer and interoperability gates. Restrict claims to implementation corre
 **DELETE** (464 lines). Anchor: `firstFreeBit_spec` at line 53.
 
 - Target: `lib/audio_rt/regalloc_common.aln:27`. Callers start at zero. The largest pool has 25 bits
-  (`lib/audio_rt/a64_regalloc.aln:64`). This is a tractable finite domain under proof authoring section 1.
+  (`lib/audio_rt/a64_mods/a64_regalloc.aln:64`). This is a tractable finite domain under proof authoring section 1.
 - Existing check: `tests/audio_rt/opt_p21_test.aln:790` exercises slots, not every mask.
 - In Pure `.aln`, for each limit `k = 0..25` run live `first-free-bit` on all `2^k` low masks. Require
   67,108,863 distinct `(k, mask)` cases. Expect `-1` for full pools, otherwise `ctz(mask + 1)`. Set high
-  bits as canaries. Check `lp-alloc-cap` (`lib/audio_rt/a64_regalloc.aln:132,140`) and `lp-alloc-caps`
-  (`lib/audio_rt/x64_regalloc.aln:120,128`) for exact register, spill, reset and untouched neighboring slots.
+  bits as canaries. Check `lp-alloc-cap` (`lib/audio_rt/a64_mods/a64_regalloc.aln:132,140`) and `lp-alloc-caps`
+  (`lib/audio_rt/x64_mods/x64_regalloc.aln:120,128`) for exact register, spill, reset and untouched neighboring slots.
   Include `lp-alloc-tmp-vreg` at line 87. Force occupied-bit reuse and require failure.
 - Map the other contracts too: test FFT and filter bounds with guard regions, FIFO wrap and duplex traces
   against a queue, and AEC counters at their limits. These tests do not prove unbounded traces.

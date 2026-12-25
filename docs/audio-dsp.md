@@ -7,22 +7,22 @@
   <em><a href="https://alienlang.github.io/alien/audio/">Live AudioWorklet DSP Studio</a> showcase (19 audited direct <code>wasm32</code> SIMD128 AudioWorklet modules + 2 pure-Alien Web Worker Wasm utilities: 64-voice synth, 4-op FM synth, 2D wavetable synth, 16-grain granular engine, 4-pole ZDF ladder, 2x oversampled tape saturator, shimmer delay, 8-band EQ, 13.3 KB 1s dynamic convolver, 5.5 KB Freeverb, 17.5 KB 3D Binaural HRTF, 23.4 KB STFT Phase-Vocoder, 11.6 KB 3-band LR4 Multiband Comp, 29.7 KB Neural RNN-VAD, 98.9 KB gz Neural RNNoise Denoiser, W8 NS, Dual-Filter W9 AEC, Opus audition, and WAV/FLAC export; built via <code>examples/audio_rt/studio/publish_pages.aln</code>).</em>
 </p>
 
-- **Direct x86-64 AVX2/FMA ([`audio_rt.emit_x64`](../lib/audio_rt/emit_x64.aln))**: zero-clang freestanding
+- **Direct x86-64 AVX2/FMA ([`audio_rt.emit_x64`](../lib/audio_rt/emit_mods/emit_x64.aln))**: zero-clang freestanding
   ELF64 `EM_X86_64` relocatable objects with 12-register XMM/YMM linear-scan allocation
-  ([`audio_rt.x64_regalloc`](../lib/audio_rt/x64_regalloc.aln)), 8-wide YMM widening (including LUT-indexed
+  ([`audio_rt.x64_regalloc`](../lib/audio_rt/x64_mods/x64_regalloc.aln)), 8-wide YMM widening (including LUT-indexed
   synth loops), VEX SIB memory-operand folding, loop CSE / `KConst` hoisting, bulk YMM `WireIn` & ring
   readout, pure-AVX2/FMA denormal/NaN guarding, cached baseline-SSE2 CPUID/XGETBV dispatcher, and
   path-sensitive fail-closed decoded section 6.5/6.6 verification
-  ([`audio_rt.x64_audit`](../lib/audio_rt/x64_audit.aln),
-  [`audio_rt.x64_audit_c11`](../lib/audio_rt/x64_audit_c11.aln)), sweeping 4/4 core native median workloads
+  ([`audio_rt.x64_audit`](../lib/audio_rt/x64_mods/x64_audit.aln),
+  [`audio_rt.x64_audit_c11`](../lib/audio_rt/x64_mods/x64_audit_c11.aln)), sweeping 4/4 core native median workloads
   vs strict bare C++ `-O3` (`W1_biquad8` `1.13` vs `2.24 us` scalar / `2.01 us` `-ffast-math`, `W2_svf16`
   `1.30` vs `1.63 us` scalar / `1.43 us` `-ffast-math`, `W3_synth64` `19.19` vs `33.33 us` SIMD / `29.03 us`
   `-ffast-math`, and `W6_comp_lim` `4.53` vs `5.24 us` scalar; `W6` vs `-ffast-math` `4.06 us` is WIP) and
   6/6 audited Opus DSP kernels vs `libopus 1.5.2` AVX2 (`1.26x-6.29x`) with 0-ULP parity across core, voice,
   neural, and spatial kernels (plus Win64 COFF, CLAP v1.2, AUv3, WASAPI, and pure-Alien RFC 6716 Opus).
-- **Direct AArch64 NEON ([`audio_rt.emit_a64`](../lib/audio_rt/emit_a64.aln))**: freestanding `arm64` Mach-O (macOS `minos 11.0+`, iOS 17+, iOS Simulator 17+) and 16KB-page ELF64 (Android API 29+) relocatable objects with structured linear-scan register allocation ([`audio_rt.a64_regalloc`](../lib/audio_rt/a64_regalloc.aln)), pure-NEON denormal/NaN guarding, and fail-closed decoded section 6.5/6.6 verification ([`audio_rt.a64_audit`](../lib/audio_rt/a64_audit.aln)).
-- **Direct `wasm32` SIMD128 ([`audio_rt.emit_wasm`](../lib/audio_rt/emit_wasm.aln))**: zero-import WebAssembly SIMD128 modules in both `shared` (`SharedArrayBuffer` atomics) and `unshared` (MessagePort single-grant) AudioWorklet variants with fail-closed decoded verification ([`audio_rt.wasm_audit`](../lib/audio_rt/wasm_audit.aln)).
-- **Freestanding C11 ([`audio_rt.emit_c11`](../lib/audio_rt/emit_c11.aln))**: portable `-ffreestanding -fno-builtin` C11 fallback with `vector_size(16)` SIMD and zero libc calls (`nm -u` = 0 undefined symbols).
+- **Direct AArch64 NEON ([`audio_rt.emit_a64`](../lib/audio_rt/emit_mods/emit_a64.aln))**: freestanding `arm64` Mach-O (macOS `minos 11.0+`, iOS 17+, iOS Simulator 17+) and 16KB-page ELF64 (Android API 29+) relocatable objects with structured linear-scan register allocation ([`audio_rt.a64_regalloc`](../lib/audio_rt/a64_mods/a64_regalloc.aln)), pure-NEON denormal/NaN guarding, and fail-closed decoded section 6.5/6.6 verification ([`audio_rt.a64_audit`](../lib/audio_rt/a64_mods/a64_audit.aln)).
+- **Direct `wasm32` SIMD128 ([`audio_rt.emit_wasm`](../lib/audio_rt/emit_mods/emit_wasm.aln))**: zero-import WebAssembly SIMD128 modules in both `shared` (`SharedArrayBuffer` atomics) and `unshared` (MessagePort single-grant) AudioWorklet variants with fail-closed decoded verification ([`audio_rt.wasm_audit`](../lib/audio_rt/wasm_audit.aln)).
+- **Freestanding C11 ([`audio_rt.emit_c11`](../lib/audio_rt/emit_mods/emit_c11.aln))**: portable `-ffreestanding -fno-builtin` C11 fallback with `vector_size(16)` SIMD and zero libc calls (`nm -u` = 0 undefined symbols).
 - **Exact Reference Oracle ([`audio_rt.eval`](../lib/audio_rt/eval.aln), [`audio_rt.sched`](../lib/audio_rt/sched.aln))**: pure Alien evaluator with correctly rounded IEEE-754 binary32/64 arithmetic and double-rounding-free `fma`, serving as the 0-ULP bit-exact oracle for every backend.
 
 ---
@@ -134,7 +134,7 @@
 ## Built-In Node and Workload Catalog
 
 - **Core ([`lib/audio_rt/graph.aln`](../lib/audio_rt/graph.aln), [`lower.aln`](../lib/audio_rt/lower.aln), [`kernels_w1.aln`](../lib/audio_rt/kernels_w1.aln))**: gain, mix, pan, DC blocker, one-pole smoother, TDF-II biquad with dual-instance crossfade bank updates (`W1`), topology-preserving state-variable filter (`W2`), integer and fractional delay lines with graph-level delayed feedback cycles.
-- **Synthesis, Modular FX & MIDI 2.0 / MPE ([`nodes_synth.aln`](../lib/audio_rt/nodes_synth.aln), [`nodes_synth_p3.aln`](../lib/audio_rt/nodes_synth_p3.aln), [`nodes_fx_p3.aln`](../lib/audio_rt/nodes_fx_p3.aln), [`midi_ump.aln`](../lib/audio_rt/midi_ump.aln), [`nodes_dyn.aln`](../lib/audio_rt/nodes_dyn.aln), `voice_alloc.aln`, [`kernels_w2.aln`](../lib/audio_rt/kernels_w2.aln))**:
+- **Synthesis, Modular FX & MIDI 2.0 / MPE ([`nodes_synth.aln`](../lib/audio_rt/nodes_mods/nodes_synth.aln), [`nodes_synth_p3.aln`](../lib/audio_rt/nodes_mods/nodes_synth_p3.aln), [`nodes_fx_p3.aln`](../lib/audio_rt/nodes_mods/nodes_fx_p3.aln), [`midi_ump.aln`](../lib/audio_rt/midi_ump.aln), [`nodes_dyn.aln`](../lib/audio_rt/nodes_mods/nodes_dyn.aln), `voice_alloc.aln`, [`kernels_w2.aln`](../lib/audio_rt/kernels_w2.aln))**:
   - Core synths & dynamics: PolyBLEP saw/square, triangle, polynomial sine, xorshift32 noise, 4-stage ADSR, Padé tanh waveshaper, 64-voice SIMD128 polyphonic synth (`W3`), lookahead dB-domain compressor + brickwall peak limiter (`W6`), and binary64 peak/RMS meter.
   - Certified modular synth and analog/granular FX suite (all 0-ULP verified across C11, direct x86-64
     AVX2/FMA, direct AArch64 NEON, and Node/Bun Wasm32 SIMD128): 16-voice 4-operator FM synthesizer
@@ -150,16 +150,16 @@
     `100.1 KB` gz `.wasm`), verified against pinned upstream `xiph/rnnoise v0.1.1` (`83.10 dB` fused /
     `85.37 dB` unfused parity SNR, VAD `F1 = 1.00000`, `0.0001 dB` SDR delta), outperforming upstream C
     `xiph/rnnoise` across Linux x86-64, Wasm32, Apple M4 Pro, and Android C11 via 256-bit YMM and NEON GEMV
-    emitters ([`emit_x64_gemv.aln`](../lib/audio_rt/emit_x64_gemv.aln),
-    [`emit_a64_gemv.aln`](../lib/audio_rt/emit_a64_gemv.aln)): `53.64 us` direct x86-64 AVX2/FMA (`2.96x`
+    emitters ([`emit_x64_gemv.aln`](../lib/audio_rt/emit_mods/emit_x64_gemv.aln),
+    [`emit_a64_gemv.aln`](../lib/audio_rt/emit_mods/emit_a64_gemv.aln)): `53.64 us` direct x86-64 AVX2/FMA (`2.96x`
     faster than `158.81 us` C), `42.30 us` Linux C11 (`3.75x`), `65.31 us` Node V8 Wasm32 SIMD128 (`2.43x`
     faster in browser Wasm than native C), `47.00 us` Apple M4 Pro direct AArch64 NEON (`1.70x` faster than
     `80.00 us` C), `29.00 us` Apple M4 Pro C11 (`2.76x`), and `44.24 us` physical Android 16 (`SM-S911U1`,
     Snapdragon 8 Gen 2) C11 (`1.05x` faster than `46.39 us` C).
-  - **Pure-Alien RFC 6716 Opus Codec & RFC 7845 Ogg Opus (`lib/audio_rt/opus*.aln`)**: complete pure-Alien
+  - **Pure-Alien RFC 6716 Opus Codec & RFC 7845 Ogg Opus (`lib/audio_rt/opus_mods/opus*.aln`)**: complete pure-Alien
     CELT, SILK, Hybrid, and Ogg Opus encoder/decoder (`EcDecFast`/`EcEncFast`, closed-form CWRS, unified
     `!i64-vec` SILK) plus 12 audited ADSP IR SIMD DSP kernels
-    ([`opus_dsp_kernels.aln`](../lib/audio_rt/opus_dsp_kernels.aln)). Verified against pinned
+    ([`opus_dsp_kernels.aln`](../lib/audio_rt/opus_mods/opus_dsp_kernels.aln)). Verified against pinned
     `libopus 1.5.2`: 10,000/10,000 byte-exact range-coder round-trips (`0` mismatches), **12/12 official RFC
     8251 conformance vectors PASS**, **4/4 DEC profiles at `100.0%` `opus_compare`** (`celt64m` `143.7 us`,
     `celt128s` `301.8 us`, `silk16m` `152.1 us` with `0.000000` error, `hyb48m` `150.4 us`), bidirectional
@@ -171,18 +171,18 @@
     `3.11 vs 3.91 us` `1.26x`, `pitch_xcorr` `1.22 vs 1.98 us` `1.62x`, `silk_resamp_{8,12,16}k`
     `0.58/0.59/0.65 vs 3.45/3.71/3.99 us` `5.95x-6.29x`; M4 Pro direct NEON vs Apple Clang `-O3`:
     `1.27x-1.89x`; Galaxy S25 Android 17 direct NEON vs NDK Clang `-O3`: `1.45x-2.31x`).
-- **Spectral and Reverb ([`nodes_fft.aln`](../lib/audio_rt/nodes_fft.aln), [`nodes_spectral.aln`](../lib/audio_rt/nodes_spectral.aln), [`nodes_reverb.aln`](../lib/audio_rt/nodes_reverb.aln), [`kernels_w4.aln`](../lib/audio_rt/kernels_w4.aln))**:
+- **Spectral and Reverb ([`nodes_fft.aln`](../lib/audio_rt/nodes_mods/nodes_fft.aln), [`nodes_spectral.aln`](../lib/audio_rt/nodes_mods/nodes_spectral.aln), [`nodes_reverb.aln`](../lib/audio_rt/nodes_mods/nodes_reverb.aln), [`kernels_w4.aln`](../lib/audio_rt/kernels_w4.aln))**:
   - Mixed-radix SIMD128 FFT/IFFT for all power-of-two lengths `64..4096` (radix-4 stages plus at most one radix-2 stage, precomputed `KConst` twiddles and permutations, verified against [`lib/num/fft.aln`](../lib/num/fft.aln) in `f64`).
   - 50% overlap-add periodic sqrt-Hann STFT (`< 1e-5` COLA reconstruction error).
   - `W4`: 1.0 s stereo uniformly partitioned convolution reverb (`48 kHz`, `375 x 128`-frame partitions, `latency_frames = 128`, 2-in-1 stereo 256-pt FFT/IFFT, transposed `[j][slot]` FDL with 4 live `TF32x4` register accumulators, `< 2e-5` error vs [`lib/num/dsp_spectral.aln`](../lib/num/dsp_spectral.aln)), available both with static baked IR (`w4-conv-reverb`) and runtime `KTable` IR upload (`w4-conv-reverb-dynamic`, `13.5 KB` `.wasm`, `22.3 KB` arm64 Mach-O).
   - Streaming log-mel filterbank (`512`-pt FFT, arbitrary `hop >= n_mels` including 10 ms `hop = 160` @ 16 kHz, `< 1e-6` active-band parity vs `lib/num/dsp_spectral.aln`).
   - `W5`: Stereo Freeverb algorithmic reverb (16 damped combs + 4 stereo SIMD allpass stages, matching JUCE `Reverb` tuning at both `44.1 kHz` and `48 kHz`, `1.41 us` direct NEON on Apple M4 Pro, `1.56x` faster than JUCE 8.0.6 `2.19 us`) and `W10a` music chain (64-voice synth + SVF -> Freeverb -> lookahead limiter).
-- **Spatial & Studio Effects ([`hrtf_synth.aln`](../lib/audio_rt/hrtf_synth.aln), [`nodes_spatial.aln`](../lib/audio_rt/nodes_spatial.aln), [`nodes_studio.aln`](../lib/audio_rt/nodes_studio.aln), [`lib/game/sfx_spatial.aln`](../lib/game/sfx_spatial.aln))**:
+- **Spatial & Studio Effects ([`hrtf_synth.aln`](../lib/audio_rt/hrtf_synth.aln), [`nodes_spatial.aln`](../lib/audio_rt/nodes_mods/nodes_spatial.aln), [`nodes_studio.aln`](../lib/audio_rt/nodes_mods/nodes_studio.aln), [`lib/game/sfx_spatial.aln`](../lib/game/sfx_spatial.aln))**:
   - **3D Binaural HRTF Spatializer (`binaural-hrtf-program`, `17.6 KB` `.wasm`, `28.8 KB` Mach-O)**: procedural Woodworth-Schlosberg ITD + Brown-Duda ILD + elevation pinna HRIR synthesizer, unity-DC-gain impulse-response resampler, validated custom HRIR loader (`<= 16.0` peak, `<= 64.0` L1), `M * P * 528` runtime `KTable` atlas, and clickless dual-direction block crossfade (`< 2e-5` rel L2 vs `f64` reference, `2.03 us` direct NEON on M4 Pro, 0-ULP C11/x86-64/AArch64/Wasm32).
   - **Zero-Phase Peak-Locked STFT Phase-Vocoder (`pitch-shift-program`, `23.6 KB` `.wasm`, `44.1 KB` Mach-O)**: `N = 1024`, `hop = 256`, 2-in-1 stereo FFT/IFFT, `fftshift` zero-phase framing, channel-independent common complex rotation preserving exact 0-ULP `L + R == 0` anti-phase, deterministic lower-bin ROI tie-breaking, and 4-hop reversible latency-aligned dry-delay unity handoff (`0.00e+00` unity error, `<= 0.003%` pitch error, `> 85 dB` purity across `{0.5, 0.75, 1.5, 2.0}`).
   - **Modulated Studio Effects & 3-Band LR4 Multiband Compressor (`nodes_studio.aln`)**: stereo quadrature-LFO chorus (`4.9 KB` `.wasm`, `1.94 us` M4 Pro NEON), flanger (`4.9 KB` `.wasm`), and phase-aligned `Split1(250 Hz) -> Split2(2500 Hz) + AP2(2500 Hz)` 3-band Linkwitz-Riley multiband compressor + brickwall limiter (`11.1 KB` `.wasm`, `0.0002 dB` flat bypassed response across `100 Hz-8 kHz`, equal `32`-frame latency).
-- **Voice Processing & Certified Neural Voice DSP (`nodes_vad*.aln`, `nodes_rnn_vad*.aln`, `nodes_ns*.aln`, [`nodes_agc.aln`](../lib/audio_rt/nodes_agc.aln), [`nodes_aec.aln`](../lib/audio_rt/nodes_aec.aln), [`kernels_w5.aln`](../lib/audio_rt/kernels_w5.aln))**:
-  - `W7` WebRTC VAD port ([`lib/audio_rt/nodes_vad.aln`](../lib/audio_rt/nodes_vad.aln), [`nodes_vad_resamp.aln`](../lib/audio_rt/nodes_vad_resamp.aln)): 100.00% bit-exact frame-decision agreement across 6,400 frames (all 4 rates `8/16/32/48 kHz` x all 4 modes `0..3`) against upstream `webrtc-audio-processing 1.3`.
+- **Voice Processing & Certified Neural Voice DSP (`nodes_vad*.aln`, `nodes_rnn_vad*.aln`, `nodes_ns*.aln`, [`nodes_agc.aln`](../lib/audio_rt/nodes_mods/nodes_agc.aln), [`nodes_aec.aln`](../lib/audio_rt/nodes_mods/nodes_aec.aln), [`kernels_w5.aln`](../lib/audio_rt/kernels_w5.aln))**:
+  - `W7` WebRTC VAD port ([`lib/audio_rt/nodes_mods/nodes_vad.aln`](../lib/audio_rt/nodes_mods/nodes_vad.aln), [`nodes_vad_resamp.aln`](../lib/audio_rt/nodes_mods/nodes_vad_resamp.aln)): 100.00% bit-exact frame-decision agreement across 6,400 frames (all 4 rates `8/16/32/48 kHz` x all 4 modes `0..3`) against upstream `webrtc-audio-processing 1.3`.
   - **Certified Zero-Alloc Neural RNN-VAD (`w7-rnn-vad-program`, `34.4 KB` `.wasm`, `66.0 KB` Mach-O) &
     Self-Contained `W10b_full` (`w10b-full-program`)**: 480-pt mixed-radix real FFT (`2 * 4 * 4 * 3 * 5`),
     pre-blended SIMD128 32-tap Blackman `SincResampler`, 42-feature `FeaturesExtractor`, and 4-wide SIMD128
@@ -235,7 +235,7 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln --kernel w6_comp
   header fallback in `adsp_native_leaf_s.h` until `--alien-s` adds Win64 COFF output.
 - **CoreAudio (`ext/audio_rt/apple/adsp_coreaudio*.{h,c}`)**: HAL / RemoteIO render shim and full-duplex capture+render engine (`adsp_coreaudio_duplex.{h,c}`) pulling element 1 capture on the render clock, checking `mSampleTime` continuity, and driving the capture-validity bus into `W9`.
 - **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio*.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation.
-- **Plugin Formats, Win64 COFF & Cross-Pillar Bridges (`x64_obj_coff*.aln`, [`x64_audit_coff.aln`](../lib/audio_rt/x64_audit_coff.aln), `ext/audio_rt/{clap,apple,windows}`, [`os_media_bridge.aln`](../lib/audio_rt/os_media_bridge.aln), [`lib/browser/web_audio_dsp.aln`](../lib/browser/web_audio_dsp.aln))**:
+- **Plugin Formats, Win64 COFF & Cross-Pillar Bridges (`x64_obj_coff*.aln`, [`x64_audit_coff.aln`](../lib/audio_rt/x64_mods/x64_audit_coff.aln), `ext/audio_rt/{clap,apple,windows}`, [`os_media_bridge.aln`](../lib/audio_rt/os_media_bridge.aln), [`lib/browser/web_audio_dsp.aln`](../lib/browser/web_audio_dsp.aln))**:
   - Direct zero-clang Win64 ABI & COFF `.obj` emitter with `.pdata`/`.xdata` unwind generation, independent COFF decoder, software unwind walker, and fail-closed auditor (`audit-x64-coff`, CLI `--target coff`).
   - Real-time plugin and Windows shims: CLAP v1.2 adapter (`ext/audio_rt/clap/adsp_clap_adapter.{h,c}`,
     linked with both `adsp_native_leaf_s.o` and the hidden Typed Alien-S

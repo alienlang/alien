@@ -149,7 +149,7 @@ It provides reusable conditional refinement and dispatch laws that future and re
 
 - **`audio-rt-dsp`** (bit-exact 0-ULP):
   - **Ref:** [`lib/audio_rt/eval.aln`](../lib/audio_rt/eval.aln), [`lib/audio_rt/sched.aln`](../lib/audio_rt/sched.aln), [`lib/audio_rt/f32_exact.aln`](../lib/audio_rt/f32_exact.aln)
-  - **Fast:** [`lib/audio_rt/emit_x64.aln`](../lib/audio_rt/emit_x64.aln), [`lib/audio_rt/emit_a64.aln`](../lib/audio_rt/emit_a64.aln), [`lib/audio_rt/emit_wasm.aln`](../lib/audio_rt/emit_wasm.aln), [`lib/audio_rt/emit_c11.aln`](../lib/audio_rt/emit_c11.aln), [`ext/audio_rt/adsp_oracle_x64.h`](../ext/audio_rt/adsp_oracle_x64.h), [`ext/audio_rt/adsp_fp_a64.h`](../ext/audio_rt/adsp_fp_a64.h)
+  - **Fast:** [`lib/audio_rt/emit_mods/emit_x64.aln`](../lib/audio_rt/emit_mods/emit_x64.aln), [`lib/audio_rt/emit_mods/emit_a64.aln`](../lib/audio_rt/emit_mods/emit_a64.aln), [`lib/audio_rt/emit_mods/emit_wasm.aln`](../lib/audio_rt/emit_mods/emit_wasm.aln), [`lib/audio_rt/emit_mods/emit_c11.aln`](../lib/audio_rt/emit_mods/emit_c11.aln), [`ext/audio_rt/adsp_oracle_x64.h`](../ext/audio_rt/adsp_oracle_x64.h), [`ext/audio_rt/adsp_fp_a64.h`](../ext/audio_rt/adsp_fp_a64.h)
   - **Probe / Switch:** `adsp_x64_has_usable_avx2_fma` (live AVX2/FMA dispatch + SSE2 fallback wrapper)
   - **Domain Lean Proofs:** `AdspCertificates.lean`, `AdspPhase2.lean`, `AdspPhase3.lean` (via `make verify-audio-rt`)
   - **Live Harness Check:** [`tests/audio_rt/compiler/x64_oracle_test.aln`](../tests/audio_rt/compiler/x64_oracle_test.aln)

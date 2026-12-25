@@ -146,8 +146,8 @@
     (make-LeafFamily
       "audio-rt-dsp" "audio_rt"
       (list "lib/audio_rt/eval.aln" "lib/audio_rt/sched.aln" "lib/audio_rt/f32_exact.aln")
-      (list "lib/audio_rt/emit_x64.aln" "lib/audio_rt/emit_a64.aln"
-            "lib/audio_rt/emit_wasm.aln" "lib/audio_rt/emit_c11.aln"
+      (list "lib/audio_rt/emit_mods/emit_x64.aln" "lib/audio_rt/emit_mods/emit_a64.aln"
+            "lib/audio_rt/emit_mods/emit_wasm.aln" "lib/audio_rt/emit_mods/emit_c11.aln"
             "ext/audio_rt/adsp_oracle_x64.h" "ext/audio_rt/adsp_fp_a64.h")
       "ext/audio_rt/adsp_oracle_x64.h" "adsp_x64_has_usable_avx2_fma"
       (list "bench/verify/audio_rt/AdspCertificates.lean"

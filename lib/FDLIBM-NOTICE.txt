@@ -7,7 +7,7 @@ from FDLIBM (SunPro / Sun Microsystems, Inc.), including `exp`, `log`, `sin`,
 `cos`, `atan`, `asin`, `erf`, and `erfc`, along with `lib/` modules that import
 `lib/math_tabs.aln` for shared Cody-Waite reduction tables:
 
-- `lib/audio_rt/opus_celt_tables.aln`
+- `lib/audio_rt/opus_mods/opus_celt_tables.aln`
 - `lib/num/autodiff.aln`
 - `lib/num/autodiff_rev.aln`
 - `lib/db_mobile/search_norm.aln`

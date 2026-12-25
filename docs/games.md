@@ -74,7 +74,7 @@ Every game is split into a pure deterministic simulation core and a thin frozen 
     [`game_audio_worklet.mjs`](../ext/game/web/game_audio_worklet.mjs) + `adsp_game_sfx.unshared.wasm`
     (`4.2 KiB` gzip-9, 0 imports): Off-thread `AudioWorklet` 64-voice polyphonic SVF+ADSR synthesizer
     emitted directly from [`lib/audio_rt/kernels_w2.aln`](../lib/audio_rt/kernels_w2.aln)
-    ([`audio_rt.emit_wasm`](../lib/audio_rt/emit_wasm.aln) +
+    ([`audio_rt.emit_wasm`](../lib/audio_rt/emit_mods/emit_wasm.aln) +
     [`audio_rt.wasm_audit`](../lib/audio_rt/wasm_audit.aln)), with reactive synthwave arpeggiation synced to
     `active_mutator_gen`, `commit_seq`-keyed deduplication, and headless fallback.
   - [`game_rollback_net.mjs`](../ext/game/web/game_rollback_net.mjs) + `rollback_lab.html` (`/games/rollback-lab/`): Playable dual-peer 16-tick rollback netcode lab (supporting both 2D *Plasma Rift* and 3D *Hyperion 3D v2* via `?game=hyperion_3d`) with simulated latency/packet-loss sliders, bit-exact `AGST v1` convergence hashing, and zero-server WebRTC DataChannel P2P pairing.
