@@ -850,14 +850,14 @@
                 (ets-await-reply sh ref dl ns (ets-slice-ms rem ns))))
              (t (ets-await-reply sh ref dl 0 0))))))))
 
-  ;; Send one key-routed RPC command if target shard is alive and await its matching reply.
-  (def- ets-rpc ((tbl EtsTable) (key str) (mk (fn ((pid EtsShardReply) i64 i64) EtsShardCmd))) -> (? EtsShardReply) (!io !actors)
-    (let ((sh (ets-shard-for tbl key)))
-      (if (not (__acr_rt_pid_alive sh))
-        nil
-        (let* (((me (pid EtsShardReply)) (self)) (ref (ets-fresh-ref)) (dl (ets-deadline)))
-          (send sh (mk me ref dl))
-          (ets-await-reply sh ref dl 25 25)))))
+  ;; Zero-closure inline key-routed RPC helper (eliminates per-call closure alloc on ets-put/get/has/del/ttl/counter!).
+  (defmacro ets-rpc! (tbl key me ref dl cmd-expr)
+    `(let ((sh# (ets-shard-for ,tbl ,key)))
+       (if (not (__acr_rt_pid_alive sh#))
+         nil
+         (let* (((,me (pid EtsShardReply)) (self)) (,ref (ets-fresh-ref)) (,dl (ets-deadline)))
+           (send sh# ,cmd-expr)
+           (ets-await-reply sh# ,ref ,dl 25 25)))))
 
   ;; True iff reply is EtsReplyOk.
   (def- reply-ok? ((r (? EtsShardReply))) -> bool
@@ -871,46 +871,46 @@
   (def ets-put ((tbl EtsTable) (key str) (val str)) -> bool (!io !actors)
     (if (not (and (stringp key) (stringp val)))
       nil
-      (reply-ok? (ets-rpc tbl key (lambda ((me (pid EtsShardReply)) (ref i64) (dl i64)) (EtsCmdPut key val me ref dl))))))
+      (reply-ok? (ets-rpc! tbl key me ref dl (EtsCmdPut key val me ref dl)))))
 
   ;; Insert or update a string key-value pair expiring after ttl-ms ms (ttl-ms <= 0 deletes).
   (def ets-put-ttl ((tbl EtsTable) (key str) (val str) (ttl-ms i64)) -> bool (!io !actors)
     (if (not (and (stringp key) (stringp val)))
       nil
-      (reply-ok? (ets-rpc tbl key (lambda ((me (pid EtsShardReply)) (ref i64) (dl i64)) (EtsCmdPutTtl key val ttl-ms me ref dl))))))
+      (reply-ok? (ets-rpc! tbl key me ref dl (EtsCmdPutTtl key val ttl-ms me ref dl)))))
 
   ;; Retrieve the value for key, or nil if absent, expired, malformed, or dead shard (zero-copy for >=1 KiB).
   (def ets-get ((tbl EtsTable) (key str)) -> (? str) (!io !actors)
     (if (not (stringp key))
       nil
-      (let ((r (ets-rpc tbl key (lambda ((me (pid EtsShardReply)) (ref i64) (dl i64)) (EtsCmdGet key me ref dl)))))
+      (let ((r (ets-rpc! tbl key me ref dl (EtsCmdGet key me ref dl))))
         (if (null r) nil (match r ((EtsReplyVal _ v) v) (_ nil))))))
 
   ;; Check whether a live string key exists in the table.
   (def ets-has ((tbl EtsTable) (key str)) -> bool (!io !actors)
     (if (not (stringp key))
       nil
-      (let ((r (ets-rpc tbl key (lambda ((me (pid EtsShardReply)) (ref i64) (dl i64)) (EtsCmdHas key me ref dl)))))
+      (let ((r (ets-rpc! tbl key me ref dl (EtsCmdHas key me ref dl))))
         (if (null r) nil (match r ((EtsReplyBool _ f) f) (_ nil))))))
 
   ;; Delete a string key from the table via backward-shift deletion.
   (def ets-del ((tbl EtsTable) (key str)) -> bool (!io !actors)
     (if (not (stringp key))
       nil
-      (reply-ok? (ets-rpc tbl key (lambda ((me (pid EtsShardReply)) (ref i64) (dl i64)) (EtsCmdDel key me ref dl))))))
+      (reply-ok? (ets-rpc! tbl key me ref dl (EtsCmdDel key me ref dl)))))
 
   ;; Query remaining TTL in ms for a string key (>0 expiring, -1 persistent, -2 absent/dead/badarg).
   (def ets-ttl ((tbl EtsTable) (key str)) -> i64 (!io !actors)
     (if (not (stringp key))
       -2
-      (let ((v (reply-int (ets-rpc tbl key (lambda ((me (pid EtsShardReply)) (ref i64) (dl i64)) (EtsCmdTtl key me ref dl))))))
+      (let ((v (reply-int (ets-rpc! tbl key me ref dl (EtsCmdTtl key me ref dl)))))
         (if (null v) -2 v))))
 
   ;; Atomically add delta to a decimal counter key, returning nil on invalid input, overflow or timeout.
   (def ets-update-counter ((tbl EtsTable) (key str) (delta i64)) -> (? i64) (!io !actors)
     (if (not (stringp key))
       nil
-      (reply-int (ets-rpc tbl key (lambda ((me (pid EtsShardReply)) (ref i64) (dl i64)) (EtsCmdUpdateCounter key delta me ref dl))))))
+      (reply-int (ets-rpc! tbl key me ref dl (EtsCmdUpdateCounter key delta me ref dl)))))
 
   ;; Group validated read keys into a flat affine vector of per-shard lists using the table's HashDoS seed.
   (def- ets-group-keys ((keys (list str)) (n i64) (seed i64) (groups (!vec (list str)))) -> (vec (list str))

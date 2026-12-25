@@ -296,19 +296,22 @@
       (raftnodestate-commit-index st) idx (raftnodestate-snapshot-index st) (raftnodestate-snapshot-term st)
       (raftnodestate-snapshot-kv st) kv (raftnodestate-next-index st) (raftnodestate-match-index st) (raftnodestate-alive st)))
 
-  ;; Apply entries in (last-applied, commit-index] one at a time, collecting (index . result) pairs if needed.
-  (def- apply-collect ((st RaftNodeState) (collect bool)
-                       (results (list (pair i64 bool)))) -> (pair RaftNodeState (list (pair i64 bool)))
+  ;; Apply entries in (last-applied, commit-index] one at a time, fast-pathing 'put without (cons kv1 t) boxing.
+  (def- apply-collect ((st RaftNodeState) (collect bool) (results (list (pair i64 bool)))) -> (pair RaftNodeState (list (pair i64 bool)))
     (let* ((idx (fx+ (raftnodestate-last-applied st) 1))
            (e (if (fx<= idx (raftnodestate-commit-index st)) (get (raftnodestate-log st) idx) nil)))
       (if (null e) (cons st results)
-        (let ((res (rw/apply-command-res (raftnodestate-kv st) (raftlogentry-cmd e))))
-          (apply-collect (st-with-applied st idx (car res))
-            collect (if collect (cons (cons idx (cdr res)) results) results))))))
+        (let ((cmd (raftlogentry-cmd e)))
+          (if (eq (at cmd 0) 'put)
+            (apply-collect (st-with-applied st idx (put (raftnodestate-kv st) (at cmd 1) (at cmd 2)))
+              collect (if collect (cons (cons idx t) results) results))
+            (let ((res (rw/apply-command-res (raftnodestate-kv st) cmd)))
+              (apply-collect (st-with-applied st idx (car res))
+                collect (if collect (cons (cons idx (cdr res)) results) results))))))))
 
-  ;; Advance last-applied up to commit-index, applying newly committed entries to kv.
+  ;; Advance last-applied up to commit-index, applying newly committed entries to kv (0 alloc when already caught up).
   (def raft-apply-committed ((st RaftNodeState)) -> RaftNodeState
-    (car (apply-collect st nil nil)))
+    (if (fx<= (raftnodestate-commit-index st) (raftnodestate-last-applied st)) st (car (apply-collect st nil nil))))
 
   ;; Evaluate RequestVote without effects, enforcing term, single-vote, bounds, and log freshness rules.
   (def raft-request-vote ((st RaftNodeState) (candidate i64) (term i64)
@@ -386,6 +389,22 @@
               (t (merge-contiguous (st-append (st-truncate-after st (fx- i 1)) e)
                    (cdr entries) next-exp rpc-term et))))))))
 
+  ;; Single-entry follower append + monotonic commit + fast-path 'put apply in one RaftNodeState allocation.
+  (def- st-follower-append-commit ((st RaftNodeState) (idx i64) (cur-term i64) (et i64) (entry RaftLogEntry) (lc i64)) -> RaftNodeState
+    (let* ((log1 (put (raftnodestate-log st) idx entry)) (old-c (raftnodestate-commit-index st))
+           (cand (if (fx< lc idx) lc idx)) (new-c (if (fx> cand old-c) cand old-c)) (la (raftnodestate-last-applied st)))
+      (cond
+        ((fx<= new-c la) (st-follower-append st log1 idx cur-term et new-c la (raftnodestate-kv st)))
+        ((fx= new-c (fx+ la 1))
+         (let ((pe (get log1 new-c)))
+           (if (null pe)
+             (st-follower-append st log1 idx cur-term et new-c la (raftnodestate-kv st))
+             (let* ((cmd (raftlogentry-cmd pe))
+                    (kv1 (if (eq (at cmd 0) 'put) (put (raftnodestate-kv st) (at cmd 1) (at cmd 2))
+                           (car (rw/apply-command-res (raftnodestate-kv st) cmd)))))
+               (st-follower-append st log1 idx cur-term et new-c new-c kv1)))))
+        (t (raft-apply-committed (st-follower-append st log1 idx cur-term et new-c la (raftnodestate-kv st)))))))
+
   ;; Evaluate AppendEntries: term monotonicity, prev-index/prev-term match, conflict-only
   ;; truncation, and a monotonic commit-index bounded by the last new entry, then apply.
   (def raft-append-entries ((st RaftNodeState) (term i64) (prev-index i64)
@@ -401,22 +420,21 @@
           ((and (fx>= prev-index (raftnodestate-snapshot-index st1))
                 (not (fx= (raft-term-at st1 prev-index) prev-term)))
            (cons st1 nil))
+          ((and (not (null entries)) (null (cdr entries))
+                (fx= prev-index (raftnodestate-last-index st1)) (fx>= prev-index (raftnodestate-snapshot-index st1))
+                (fx= (raftlogentry-index (car entries)) (fx+ prev-index 1))
+                (fx>= (raftlogentry-term (car entries)) prev-term) (fx<= (raftlogentry-term (car entries)) term)
+                (fx< (fx+ prev-index 1) 1152921504606846974))
+           (let ((e (car entries)))
+             (cons (st-follower-append-commit st1 (fx+ prev-index 1) term (raftlogentry-term e) e leader-commit) t)))
           (t
            (let ((res (merge-contiguous st1 entries (fx+ prev-index 1) term prev-term)))
-             (if (null res)
-               (cons st1 nil)
-               (let* ((merged (car res))
-                      (last-new (cdr res))
-                      (old-commit (raftnodestate-commit-index merged))
+             (if (null res) (cons st1 nil)
+               (let* ((merged (car res)) (last-new (cdr res)) (old-commit (raftnodestate-commit-index merged))
                       (cand (if (fx< leader-commit last-new) leader-commit last-new))
                       (new-commit (if (fx> cand old-commit) cand old-commit))
-                      (st2 (if (fx> new-commit old-commit)
-                             (raftnodestate-with-commit-index merged new-commit)
-                             merged)))
-                 (cons (if (fx> new-commit (raftnodestate-last-applied st2))
-                         (raft-apply-committed st2)
-                         st2)
-                       t)))))))))
+                      (st2 (if (fx> new-commit old-commit) (raftnodestate-with-commit-index merged new-commit) merged)))
+                 (cons (if (fx> new-commit (raftnodestate-last-applied st2)) (raft-apply-committed st2) st2) t)))))))))
 
   ;; Advance leader commit-index strictly under Raft's Figure 8 rule and apply committed entries.
   (def raft-advance-commit ((st RaftNodeState) (n i64)) -> RaftNodeState
@@ -1101,11 +1119,11 @@
               t)
             (broadcast-put-fast rt (cdr peers) last prev prev-term entry key val))))))
 
-  ;; Update follower log, tail, commit, last-applied, and kv in one state allocation.
-  (def- st-follower-append ((st RaftNodeState) (log (map i64 RaftLogEntry)) (idx i64) (term i64)
+  ;; Update follower log, tail, commit, last-applied, and kv in one state allocation (keeps current-term != entry-term).
+  (def- st-follower-append ((st RaftNodeState) (log (map i64 RaftLogEntry)) (idx i64) (cur-term i64) (et i64)
                             (ci i64) (la i64) (kv (map str str))) -> RaftNodeState
-    (make-raftnodestate (raftnodestate-id st) term 'follower (raftnodestate-voted-for st)
-      log idx term ci la (raftnodestate-snapshot-index st) (raftnodestate-snapshot-term st)
+    (make-raftnodestate (raftnodestate-id st) cur-term 'follower (raftnodestate-voted-for st)
+      log idx et ci la (raftnodestate-snapshot-index st) (raftnodestate-snapshot-term st)
       (raftnodestate-snapshot-kv st) kv (raftnodestate-next-index st)
       (raftnodestate-match-index st) (raftnodestate-alive st)))
 
@@ -1119,21 +1137,7 @@
                (fx= term (raftnodestate-term st)) (fx= prev (raftnodestate-last-index st))
                (fx= prev-term (raftnodestate-last-term st)) (fx>= prev (raftnodestate-snapshot-index st))
                (fx< idx 1152921504606846974))
-        (let* ((log1 (put (raftnodestate-log st) idx entry))
-               (old-c (raftnodestate-commit-index st)) (cand (if (fx< lc idx) lc idx))
-               (new-c (if (fx> cand old-c) cand old-c)) (la (raftnodestate-last-applied st))
-               (st1 (cond
-                      ((fx<= new-c la) (st-follower-append st log1 idx term new-c la (raftnodestate-kv st)))
-                      ((fx= new-c (fx+ la 1))
-                       (let* ((pe (get log1 new-c))
-                              (kv1 (if (null pe) (raftnodestate-kv st)
-                                     (let ((cmd (raftlogentry-cmd pe)))
-                                       (if (eq (at cmd 0) 'put)
-                                         (put (raftnodestate-kv st) (at cmd 1) (at cmd 2))
-                                         (car (rw/apply-command-res (raftnodestate-kv st) cmd)))))))
-                         (st-follower-append st log1 idx term new-c new-c kv1)))
-                      (t (raft-apply-committed (st-follower-append st log1 idx term new-c la (raftnodestate-kv st))))))
-               (rt1 (raftnodert-with-st rt st1)))
+        (let ((rt1 (raftnodert-with-st rt (st-follower-append-commit st idx term term entry lc))))
           (send-append-reply rt1 from t idx round)
           (reset-leader-contact rt1 from))
         (node-handle-rpc rt from (RpcAppendReq term prev prev-term (list entry) lc round)))))
@@ -1292,9 +1296,15 @@
       (if (and (fx= ci (fx+ la 1)) (fx= pidx ci) (not (null pone)))
         (let ((e (get (raftnodestate-log st) ci)))
           (if (null e) (raftnodert-with-st rt st)
-            (let* ((res (rw/apply-command-res (raftnodestate-kv st) (raftlogentry-cmd e)))
-                   (st1 (st-with-applied st ci (car res))))
-              (reply-pend-write pone (cdr res) (raftlogentry-term e))
+            (let* ((cmd (raftlogentry-cmd e))
+                   (st1 (if (eq (at cmd 0) 'put)
+                          (let ((s1 (st-with-applied st ci (put (raftnodestate-kv st) (at cmd 1) (at cmd 2)))))
+                            (reply-pend-write pone t (raftlogentry-term e))
+                            s1)
+                          (let* ((res (rw/apply-command-res (raftnodestate-kv st) cmd))
+                                 (s1 (st-with-applied st ci (car res))))
+                            (reply-pend-write pone (cdr res) (raftlogentry-term e))
+                            s1))))
               (make-raftnodert st1 (raftnodert-n rt) (raftnodert-router rt) (raftnodert-votes rt)
                 (raftnodert-leader-hint rt) (raftnodert-round rt) (raftnodert-acked rt) (raftnodert-pend-w rt)
                 0 nil (raftnodert-pend-r rt) (raftnodert-down rt) (raftnodert-idle rt) (raftnodert-leader-idle rt)
@@ -1357,49 +1367,32 @@
 
   ;; Crash: drop volatile state, close WAL fd if persistent, and announce follower/down.
   (def- node-crash ((rt RaftNodeRt)) -> RaftNodeRt !actors
-    (let* ((st (raftnodert-st rt))
-           (st1 (raftnodestate-with-alive (raftnodestate-with-role st 'follower) nil))
+    (let* ((st1 (raftnodestate-with-alive (raftnodestate-with-role (raftnodert-st rt) 'follower) nil))
            (rt1 (persist-close
                   (set-st rt (raftnodert-with-st st1) (raftnodert-with-votes (make-map))
                     (raftnodert-with-pend-idx 0) (raftnodert-with-pend-one nil)
-                    (raftnodert-with-pend-w (make-map)) (raftnodert-with-pend-r nil)
-                    (raftnodert-with-down t)))))
-      (announce rt1)
-      rt1))
+                    (raftnodert-with-pend-w (make-map)) (raftnodert-with-pend-r nil) (raftnodert-with-down t)))))
+      (announce rt1) rt1))
 
   ;; Restart: replay from disk WAL+snapshot if persistent (or recover in-memory persistent fields).
   ;; Returns (cons updated-rt ok); ok is nil if disk replay failed due to corruption.
   (def- node-restart ((rt RaftNodeRt)) -> (pair RaftNodeRt bool) !actors
     (if (not (null (raftnodert-store rt)))
       (let ((rr (persist-recover rt)))
-        (if (not (cdr rr))
-          (cons (car rr) nil)
-          (let ((rt1 (set-st (car rr)
-                       (raftnodert-with-down nil)
-                       (raftnodert-with-acked (make-map))
-                       (raftnodert-with-leader-hint -1)
-                       (raftnodert-with-idle 0)
+        (if (not (cdr rr)) (cons (car rr) nil)
+          (let ((rt1 (set-st (car rr) (raftnodert-with-down nil) (raftnodert-with-acked (make-map))
+                       (raftnodert-with-leader-hint -1) (raftnodert-with-idle 0)
                        (raftnodert-with-leader-idle (rw/min-election-ticks-for t)))))
-            (announce rt1)
-            (cons rt1 t))))
-      (let* ((st (raftnodert-st rt))
-             (snap (raftnodestate-snapshot-index st))
-             (st1 (make-raftnodestate
-                    (raftnodestate-id st) (raftnodestate-term st) 'follower
-                    (raftnodestate-voted-for st) (raftnodestate-log st)
-                    (raftnodestate-last-index st) (raftnodestate-last-term st)
-                    snap snap snap (raftnodestate-snapshot-term st)
-                    (raftnodestate-snapshot-kv st) (raftnodestate-snapshot-kv st)
-                    (make-map) (make-map) t))
-             (rt1 (set-st rt
-                    (raftnodert-with-st st1)
-                    (raftnodert-with-down nil)
-                    (raftnodert-with-acked (make-map))
-                    (raftnodert-with-leader-hint -1)
-                    (raftnodert-with-idle 0)
+            (announce rt1) (cons rt1 t))))
+      (let* ((st (raftnodert-st rt)) (snap (raftnodestate-snapshot-index st))
+             (st1 (make-raftnodestate (raftnodestate-id st) (raftnodestate-term st) 'follower
+                    (raftnodestate-voted-for st) (raftnodestate-log st) (raftnodestate-last-index st)
+                    (raftnodestate-last-term st) snap snap snap (raftnodestate-snapshot-term st)
+                    (raftnodestate-snapshot-kv st) (raftnodestate-snapshot-kv st) (make-map) (make-map) t))
+             (rt1 (set-st rt (raftnodert-with-st st1) (raftnodert-with-down nil) (raftnodert-with-acked (make-map))
+                    (raftnodert-with-leader-hint -1) (raftnodert-with-idle 0)
                     (raftnodert-with-leader-idle (rw/min-election-ticks)))))
-        (announce rt1)
-        (cons rt1 t))))
+        (announce rt1) (cons rt1 t))))
 
   ;; Logical clock tick: leaders heartbeat; voters count ticks and elect; removed nodes stay silent.
   (def- node-tick ((rt RaftNodeRt)) -> RaftNodeRt !actors

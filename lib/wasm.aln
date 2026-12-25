@@ -883,9 +883,17 @@
     `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((st# !i32-vec) ,st))
        (run-loop st# ,(sym "px") code frames tab0 maxd pc# sp# fp1 mem msz fl# depth1)))
 
-  ;; Continues the outer interpreter loop after a store: st1 is unchanged and only mem is updated.
+  ;; Continues run-loop in store-active mode (pc = -2 - rpc <= -2) via direct self-tail-call (O(1) Wasm32 stack, 0 hops!).
+  (defmacro mem-at (pc st sp mem fuel)
+    `(let* ((pc# (fx- -2 ,pc)) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem) ((st# !i32-vec) ,st))
+       (run-loop st# ,(sym "px") code frames tab0 maxd pc# sp# fp mem# msz fl# depth)))
+  ;; Exits store-active mode back to run-hot at pc >= 0 via direct self-tail-call (O(1) Wasm32 stack on all targets!).
+  (defmacro mem-to-hot (pc st sp mem fuel)
+    `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem) ((st# !i32-vec) ,st))
+       (run-loop st# ,(sym "px") code frames tab0 maxd pc# sp# fp mem# msz fl# depth)))
+  ;; Continues after a store in store-active mode (pc <= -2 -> 0 bounce on store loops, strict self-TCO O(1) stack!).
   (defmacro store-at (pc sp mem fuel)
-    `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem))
+    `(let* ((pc# (fx- -2 ,pc)) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem))
        (run-loop st1 ,(sym "px") code frames tab0 maxd pc# sp# fp1 mem# msz fl# depth1)))
 
   ;; Binds names to the top value-stack slots in order as u32 values from !i32-vec st.
@@ -1176,6 +1184,8 @@
           (167 (hot-at (fx+ pc 1) st (fx- sp 1) f1))
           (172 (hot-at (fx+ pc 1) (sput-s st sp (if (fx< (sref-s st (fx- sp 1)) 0) -1 0)) (fx+ sp 1) f1))
           (173 (hot-at (fx+ pc 1) (sput-s st sp 0) (fx+ sp 1) f1))
+          ((109 111 121 122 123 127 129 141 142 143 150 151 152 155 156 157 164 165 166 179 184 192 193 194 195 196)
+           (hot-ext-ro! st sp op f1 pc hot-at (hot-bounce!)))
           (else (hot-bounce!))))))
 
   ;; Outer interpreter entrypoint: hoists frames/tab0/maxdepth out of run-loop once so memory stores never re-validate px!
@@ -1183,69 +1193,73 @@
              (depth i64)) -> RunOut
     (run-loop st px code (px-frames32 px) (px-tab0 px) (px-maxdepth px) pc sp fp mem msz fuel depth))
 
-  ;; Outer interpreter loop: delegates hot execution to call-free leaf run-hot and services memory writes, store loops & cold ops
-  ;; via direct self-tail-calls (O(1) Wasm32 stack); st[len-1] carries px-maxslots across status=2 bounces (zero per-store writes!).
+  ;; Outer interpreter loop: delegates hot execution to call-free leaf run-hot (pc >= 0), stays in bounce-free store-active
+  ;; mode (pc <= -2) across linear-memory store loops, and services cold ops via direct self-tail-calls (O(1) Wasm32 stack).
   (def- run-loop ((st !i32-vec) (px Px) (code i32-vec) (frames i32-vec) (tab0 i32-vec) (maxd i64) (pc i64) (sp i64)
                   (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)) -> RunOut
-    (let* (((st1 !i32-vec)
-            (if (fx< pc 0) st
-              (run-hot st code frames tab0 pc sp fp mem
-                (fxor (if (fx< msz 0) 0 (fx+ msz 1)) (fxshl (fx- maxd depth) 30)) fuel)))
-           (m (fx- (i32-vec-len st1) 8))
-           (ec1 (sref-s st1 (fx+ m 7))) (dl1 (sref-s st1 (fx+ m 6)))
-           (fl1 (meta-fuel st1 m)) (fp1 (sref-s st1 (fx+ m 3)))
-           (sp1 (sref-s st1 (fx+ m 2))) (pc1 (sref-s st1 (fx+ m 1))) (sk (sref-s st1 m)))
-      (cond
-        ((fx= sk 0) (halt st1 mem msz fl1 0 "" pc1 sp1))
-        ((fx= sk 1) (trap st1 mem msz fl1 (trap-code-msg ec1 0)))
-        (t
-         (let* ((depth1 (fx- maxd dl1)) (f1 (fx- fl1 1))
-                (op0 (cref code pc1)) (op (if (or (fx= op0 254) (fx= op0 204)) 178 op0)))
-           (case op
-             (226 (bind ((stpf i64) (i0 i64) (li i64) (w0 i64)) (mem-store-plan code st1 msz pc1 fp1 fl1)
-                    (let ((stps (fxand stpf 1073741823)))
-                      (if (fx> stps 0)
-                        (let ((i1 (fx+ i0 stps)))
-                          (run-at-sm (if (fx>= stpf 1073741824) (fx+ pc1 30) pc1)
-                                     (sput-s st1 (fx+ fp1 li) (fxshr (fxshl i1 29) 29)) sp1
-                                     (run-mem-store-loop! mem code pc1 w0 i0 i1) (fx- fl1 (fx* stps 18))))
-                        (continue-at (fx+ pc1 2) (sput-s st1 sp1 (sref-s st1 (fx+ fp1 (cref code (fx+ pc1 1))))) (fx+ sp1 1) f1)))))
-             (200 (hot-op200! code st1 mem msz pc1 sp1 fp1 f1 store-at continue-at))
-             (54 (let ((ea (fx+ (sref st1 (fx- sp1 2)) (cu32 code (fx+ pc1 1)))) (v (sref st1 (fx- sp1 1))))
-                   (if (fx> (fx+ ea 4) msz) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
-                     (store-at (fx+ pc1 2) (fx- sp1 2) (store-word-fast! mem ea v) f1))))
-             (40 (let ((ea (fx+ (sref st1 (fx- sp1 1)) (cu32 code (fx+ pc1 1)))))
-                   (if (fx> (fx+ ea 4) msz) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
-                     (continue-at (fx+ pc1 2) (sput st1 (fx- sp1 1) (read-word ea)) sp1 f1))))
-             (41 (let ((ea (fx+ (sref st1 (fx- sp1 1)) (cu32 code (fx+ pc1 1)))))
-                   (if (fx> (fx+ ea 8) msz) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
-                     (let* ((w (fxshr ea 2)) (sh (fxand ea 3)) (l0 (i32-vec-ref mem w)) (l1 (i32-vec-ref mem (fx+ w 1)))
-                            (l2 (if (fx= sh 0) 0 (i32-vec-ref mem (fx+ w 2))))
-                            (lo (rd-lanes l0 l1 sh 4)) (hi (if (fx= sh 0) (fxand l1 4294967295) (rd-lanes l1 l2 sh 4))))
-                       (continue-at (fx+ pc1 2) (sput (sput st1 (fx- sp1 1) lo) sp1 hi) (fx+ sp1 1) f1)))))
-             ((44 45 46 47 48 49 50 51 52 53)
-              (let* ((ea (fx+ (sref st1 (fx- sp1 1)) (cu32 code (fx+ pc1 1)))) (w (mem-width op)))
-                (if (fx> (fx+ ea w) msz)
-                  (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
-                  (let* ((sh (fxand ea 3)) (l0 (i32-vec-ref mem (fxshr ea 2)))
-                         (l1 (if (fx> (fx+ sh w) 4) (i32-vec-ref mem (fx+ (fxshr ea 2) 1)) 0)))
-                    (bind ((nw i64) (lo i64) (hi i64)) (eval-narrow-load l0 l1 sh w op)
-                      (if (fx= nw 1)
-                        (continue-at (fx+ pc1 2) (sput st1 (fx- sp1 1) lo) sp1 f1)
-                        (continue-at (fx+ pc1 2) (sput (sput st1 (fx- sp1 1) lo) sp1 hi) (fx+ sp1 1) f1)))))))
-             ((55 58 59 60 61 62)
-              (let* ((two (or (fx= op 55) (fx>= op 60)))
-                     (ea (fx+ (sref st1 (fx- sp1 (if two 3 2))) (cu32 code (fx+ pc1 1))))
-                     (w (if (fx= op 55) 8 (mem-width op))))
-                (if (fx> (fx+ ea w) msz)
-                  (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
-                  (store-at (fx+ pc1 2) (fx- sp1 (if two 3 2))
-                    (apply-narrow-store mem ea op (sref st1 (fx- sp1 (if two 2 1))) (if (fx= op 55) (sref st1 (fx- sp1 1)) 0)) f1))))
-             ((64 216 218 219 223 224) (step-mem-op!))
-             (10 (dispatch-st! (do-return! st1 sp1 fp1 f1 depth1 (cref code (fx+ pc1 1)) (cref code (fx+ pc1 2))) op))
-             (11 (dispatch-st! (do-call! st1 px (fx+ pc1 2) sp1 fp1 f1 depth1 (cref code (fx+ pc1 1)) nil) op))
-             (13 (dispatch-st! (do-tail! st1 px sp1 fp1 f1 depth1 (cref code (fx+ pc1 1)) (cref code (fx+ pc1 2))) op))
-             (else (dispatch-st! (step-cold-st! st1 px code pc1 sp1 fp1 msz f1 depth1 op) op))))))))
+    (if (fx< pc -1)
+      (if (fx<= fuel 0)
+        (trap st mem msz fuel "wasm: out of fuel")
+        (hot-mem-step! code st mem msz (fx- -2 pc) sp fp (fx- fuel 1) mem-at mem-to-hot))
+      (let* (((st1 !i32-vec)
+              (if (fx< pc 0) st
+                (run-hot st code frames tab0 pc sp fp mem
+                  (fxor (if (fx< msz 0) 0 (fx+ msz 1)) (fxshl (fx- maxd depth) 30)) fuel)))
+             (m (fx- (i32-vec-len st1) 8))
+             (ec1 (sref-s st1 (fx+ m 7))) (dl1 (sref-s st1 (fx+ m 6)))
+             (fl1 (meta-fuel st1 m)) (fp1 (sref-s st1 (fx+ m 3)))
+             (sp1 (sref-s st1 (fx+ m 2))) (pc1 (sref-s st1 (fx+ m 1))) (sk (sref-s st1 m)))
+        (cond
+          ((fx= sk 0) (halt st1 mem msz fl1 0 "" pc1 sp1))
+          ((fx= sk 1) (trap st1 mem msz fl1 (trap-code-msg ec1 0)))
+          (t
+           (let* ((depth1 (fx- maxd dl1)) (f1 (fx- fl1 1))
+                  (op0 (cref code pc1)) (op (if (or (fx= op0 254) (fx= op0 204)) 178 op0)))
+             (case op
+               (226 (bind ((stpf i64) (i0 i64) (li i64) (w0 i64)) (mem-store-plan code st1 msz pc1 fp1 fl1)
+                      (let ((stps (fxand stpf 1073741823)))
+                        (if (fx> stps 0)
+                          (let ((i1 (fx+ i0 stps)))
+                            (run-at-sm (if (fx>= stpf 1073741824) (fx+ pc1 30) pc1)
+                                       (sput-s st1 (fx+ fp1 li) (fxshr (fxshl i1 29) 29)) sp1
+                                       (run-mem-store-loop! mem code pc1 w0 i0 i1) (fx- fl1 (fx* stps 18))))
+                          (continue-at (fx+ pc1 2) (sput-s st1 sp1 (sref-s st1 (fx+ fp1 (cref code (fx+ pc1 1))))) (fx+ sp1 1) f1)))))
+               (200 (hot-op200! code st1 mem msz pc1 sp1 fp1 f1 store-at continue-at))
+               (54 (let ((ea (fx+ (sref st1 (fx- sp1 2)) (cu32 code (fx+ pc1 1)))) (v (sref st1 (fx- sp1 1))))
+                     (if (fx> (fx+ ea 4) msz) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
+                       (store-at (fx+ pc1 2) (fx- sp1 2) (store-word-fast! mem ea v) f1))))
+               (40 (let ((ea (fx+ (sref st1 (fx- sp1 1)) (cu32 code (fx+ pc1 1)))))
+                     (if (fx> (fx+ ea 4) msz) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
+                       (continue-at (fx+ pc1 2) (sput st1 (fx- sp1 1) (read-word ea)) sp1 f1))))
+               (41 (let ((ea (fx+ (sref st1 (fx- sp1 1)) (cu32 code (fx+ pc1 1)))))
+                     (if (fx> (fx+ ea 8) msz) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
+                       (let* ((w (fxshr ea 2)) (sh (fxand ea 3)) (l0 (i32-vec-ref mem w)) (l1 (i32-vec-ref mem (fx+ w 1)))
+                              (l2 (if (fx= sh 0) 0 (i32-vec-ref mem (fx+ w 2))))
+                              (lo (rd-lanes l0 l1 sh 4)) (hi (if (fx= sh 0) (fxand l1 4294967295) (rd-lanes l1 l2 sh 4))))
+                         (continue-at (fx+ pc1 2) (sput (sput st1 (fx- sp1 1) lo) sp1 hi) (fx+ sp1 1) f1)))))
+               ((44 45 46 47 48 49 50 51 52 53)
+                (let* ((ea (fx+ (sref st1 (fx- sp1 1)) (cu32 code (fx+ pc1 1)))) (w (mem-width op)))
+                  (if (fx> (fx+ ea w) msz)
+                    (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
+                    (let* ((sh (fxand ea 3)) (l0 (i32-vec-ref mem (fxshr ea 2)))
+                           (l1 (if (fx> (fx+ sh w) 4) (i32-vec-ref mem (fx+ (fxshr ea 2) 1)) 0)))
+                      (bind ((nw i64) (lo i64) (hi i64)) (eval-narrow-load l0 l1 sh w op)
+                        (if (fx= nw 1)
+                          (continue-at (fx+ pc1 2) (sput st1 (fx- sp1 1) lo) sp1 f1)
+                          (continue-at (fx+ pc1 2) (sput (sput st1 (fx- sp1 1) lo) sp1 hi) (fx+ sp1 1) f1)))))))
+               ((55 58 59 60 61 62)
+                (let* ((two (or (fx= op 55) (fx>= op 60)))
+                       (ea (fx+ (sref st1 (fx- sp1 (if two 3 2))) (cu32 code (fx+ pc1 1))))
+                       (w (if (fx= op 55) 8 (mem-width op))))
+                  (if (fx> (fx+ ea w) msz)
+                    (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
+                    (store-at (fx+ pc1 2) (fx- sp1 (if two 3 2))
+                      (apply-narrow-store mem ea op (sref st1 (fx- sp1 (if two 2 1))) (if (fx= op 55) (sref st1 (fx- sp1 1)) 0)) f1))))
+               ((64 216 218 219 223 224) (step-mem-op!))
+               (10 (dispatch-st! (do-return! st1 sp1 fp1 f1 depth1 (cref code (fx+ pc1 1)) (cref code (fx+ pc1 2))) op))
+               (11 (dispatch-st! (do-call! st1 px (fx+ pc1 2) sp1 fp1 f1 depth1 (cref code (fx+ pc1 1)) nil) op))
+               (13 (dispatch-st! (do-tail! st1 px sp1 fp1 f1 depth1 (cref code (fx+ pc1 1)) (cref code (fx+ pc1 2))) op))
+               (else (dispatch-st! (step-cold-st! st1 px code pc1 sp1 fp1 msz f1 depth1 op) op)))))))))
 
   ;; Executes cold non-memory instructions into affine !i32-vec st (with control metadata in trailing 8 lanes).
   (def- step-cold-st! ((st !i32-vec) (px Px) (code i32-vec) (pc i64) (sp i64) (fp i64) (msz i64)
