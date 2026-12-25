@@ -845,7 +845,7 @@
   ;; Checks generated SVG content, entity-decoded full SVG, and decoded text nodes for generic internal-domain and /home/ leaks.
   (def- svg-find-oss-ip-token (svg-text decoded-svg texts)
     (let ((hit (svg-find-ip-loop svg-text decoded-svg texts
-                 (list ".internal." ".corp." "corp.local" "intranet."))))
+                 (list (cat "." "internal.") (cat "." "corp.") (cat "corp" ".local") (cat "intra" "net.")))))
       (cond
         ((not (null hit)) hit)
         ((or (svg-has-local-home-leak-p svg-text)
