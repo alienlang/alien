@@ -45,51 +45,55 @@ The [Linux snapshot](https://github.com/alienlang/alien/commit/b8f52659a8d6ab847
   - **Node.js (V8):** 289 ns
   - **Speedup vs VMs:** AMLV1 **5.35x** V8 and **9.04x** JSC; JBC **3.36x** V8 and **5.67x** JSC. The native C and Rust loops are not sandboxed.
 
-## 2. AML (`.amlb` v2 / `AMLP1`) vs Legacy HTML5+CSS4+JS Pipeline
+## 2. AML (`.amlb` v3 / `AMLP1`) vs Legacy HTML5+CSS4+JS Pipeline
 
-This section uses a later matched run than the scorecard above. The `.amlb` and HTML inputs describe the same page: 200 cards in 5 columns, rounded 1px borders, wrapped paragraphs and an initial click count. Before timing, the runner requires equal display lists (1,203 full and 168 visible commands) and equal `1280x720` RGBA bytes.
+This section uses a later matched run than the scorecard above. The `.amlb`, `.aml` and HTML inputs describe the same page: 200 cards in 5 columns, rounded 1px borders, wrapped paragraphs and an initial click count. Before timing, the runner requires equal display lists (1,203 full and 168 visible commands) and equal `1280x720` RGBA bytes.
 
-- **Same work on both paths:** parse or decode, production security audit, layout, visible display list, compositor validation and paint. Both run the same full audit walk after decoding, as the production loaders do. The HTML path also resolves CSS. `.amlb` also initializes and evaluates its click binding, while the HTML count is static text.
+- **Same work on every path:** parse or decode, production security audit, layout, visible display list, compositor validation and paint. All run the same full audit walk after decoding, as the production loaders do. The HTML path also resolves CSS. AML also initializes and evaluates its click binding, while the HTML count is static text.
 - **Fixture adapter:** legacy lowering keeps the CSS column count but does not mark the node as a grid. The timed HTML path maps that one node to a grid, drops the empty `root` and `html` wrappers and uses `body` as the page.
-- **Pairing:** each stage alternates `.amlb`, HTML, HTML, `.amlb` for 10 warmup and 10 measured blocks. Results are medians of 60 pinned runs on a shared host, with every run kept. The `.aml` text parse, fresh-buffer, live-patch and reactive rows are not paired.
+- **Pairing:** each stage alternates `.amlb`, HTML, HTML, `.amlb` for 10 warmup and 10 measured blocks. Text `.aml` parsing alternates with HTML the same way. Results are medians of 60 pinned runs on a shared host, with every run kept. The fresh-buffer, live-patch and reactive rows are not paired.
 - **Cold frame:** a fresh document from memory in a warmed process, not process startup or a network fetch. It is timed separately, not summed from stage medians.
 - **Not a full session load:** both paths build only the visible display list. A `BrowserSession` load also parses the URL, builds and validates the full display list, hashes tiles and updates history. Neither path includes that work, so these timings are not session-load latency.
 
-The runner rounds Alien timings half up; C11 and Rust truncate, while Bun and Node round to the nearest integer. Fresh-buffer paint (`266 us`) includes allocation, tile hashing, and amortized GC. It runs last, after four untimed warmups, to keep its allocations out of the other timing windows. The parity check runs first, so its two RGBA buffers enlarge the GC nursery for every stage.
+The runner rounds Alien timings half up; C11 and Rust truncate, while Bun and Node round to the nearest integer. Fresh-buffer paint (`248 us`) includes allocation, tile hashing, and amortized GC. It runs last, after four untimed warmups, to keep its allocations out of the other timing windows. The parity checks run first, so their RGBA buffers enlarge the GC nursery for every stage.
 
 - **Wire Size (Raw / Gzip):**
-  - **`.amlb` v2 / `AMLP1`:** **5,748 B** (`1,246 B` gz; v1 `35,272 B` / `2,877 B` gz)
+  - **`.amlb` v3 / `AMLP1`:** **5,472 B** (**`796 B`** gz; v1 `35,272 B` / `2,877 B` gz)
   - **`.aml` (Text):** 18,478 B (`910 B` gz)
   - **Legacy HTML5+CSS4:** 20,097 B (`929 B` gz)
-  - Binary AML is **3.50x smaller** than HTML and CSS before compression.
-  - Gzipped binary AML is **34.1% larger** than gzipped HTML and CSS (**Active WIP (optimization in progress)**).
+  - Binary AML is **3.67x smaller** than HTML and CSS before compression and **14.3% smaller** after gzip.
+  - v3 stores strings in first-use order and writes each new text as "next string", so repeated structure compresses away. It replaces v2 (`5,748 B`, `1,246 B` gz). The decoder still reads v1 and v2.
+  - This page repeats one card 200 times, which suits v3: 36% smaller than v2 after gzip. On 400 generated pages that mix elements, v3 was 9% smaller in total and 6% at the median, and 32 pages grew, by up to 6%. Of 235 pages built around one feature, 97 grew, by up to 13%. Without gzip the two sizes are about equal there.
 - **Parse + Security Audit:**
-  - **`.amlb` v2 / `AMLP1`:** **22 us**
-  - **`.aml` (Text):** 76 us
-  - **Legacy HTML5+CSS4:** 48 us (parse, CSS lowering, grid adapter and audit)
-  - `.amlb` v2 is **2.18x faster** than the HTML path.
-  - `.amlb` v2 is **3.45x faster** than `.aml` text (unpaired).
-  - Text AML takes **58.3% longer** than HTML (unpaired, **Active WIP (optimization in progress)**).
+  - **`.amlb` v3 / `AMLP1`:** **20 us**
+  - **`.aml` (Text):** 75 us
+  - **Legacy HTML5+CSS4:** **34 us** (parse, CSS lowering, grid adapter and audit)
+  - `.amlb` v3 is **1.70x faster** than the HTML path and won all 60 paired runs. `.aml` text is about 2.2x slower than HTML and lost all 60 (**Active WIP (optimization in progress)**).
+  - v3 decodes more slowly than v2, because it hashes every string to check that all are distinct. Without the audit:
+    - This page went from `6.9` to `9.0 us`. The generated mixed pages took 1.26x as long at the median and 1.41x at worst, and the single-feature pages up to 1.83x (2.2x in an earlier run on a busier host).
+    - Pages of short texts take 1.4x to 1.8x as long, and long texts 2x to 3.4x: 100 paragraphs of 520 bytes went from `9.6` to `23.0 us`, and 400 texts of 4,006 bytes from `205.7` to `568.3 us`. v3 is faster when many texts share a long prefix (`73.5` to `27.2 us` for 106 bytes).
+    - Strings whose hashes collide are compared by sorting instead. Ordinary text rarely does this: a reviewer saw it in 19 of 64,960 modelled tables, such as the 2,000 file names `0001.html` to `2000.html`, which took 8.5x as long (0.35 ms). Crafted text can: 512 strings of 14 bytes went from `10` to `62 us` (5x to 10x across runs), 512 of 8 KB (a 4 MB file) from `1.9` to `6.5 ms`, and 30,000 of 126 bytes from `5.8` to `18.6 ms`. The cost grows with size times the logarithm of the count.
+  - Existing v2 files still decode, but this page as v2 takes `16.9 us` instead of `6.7 us`.
 - **2D Grid Layout:**
-  - **`.amlb` v2 / `AMLP1`:** 23 us
-  - **Legacy HTML5+CSS4:** 23 us
-  - **Result:** parity. Both paths run the same layout engine over the same grid.
+  - **`.amlb` v3 / `AMLP1`:** 17 us
+  - **Legacy HTML5+CSS4:** 16 us
+  - Both paths run the same layout engine over the same grid.
 - **720p Full-Fidelity Paint:**
-  - **`.amlb` v2 / `AMLP1`:** 91 us (fresh+tiles `266 us`)
-  - **Legacy HTML5+CSS4:** 92 us
+  - **`.amlb` v3 / `AMLP1`:** 87 us (fresh+tiles `248 us`)
+  - **Legacy HTML5+CSS4:** 90 us
   - **Result:** parity. Both paths paint the same commands and pixels.
 - **Cold 720p First Frame (E2E):**
-  - **`.amlb` v2 / `AMLP1`:** **156 us**
-  - **Legacy HTML5+CSS4:** 181 us
-  - **Result:** `.amlb` reaches the first frame **1.16x** faster and won all 60 paired runs. Most of the gain comes from parsing.
+  - **`.amlb` v3 / `AMLP1`:** **139 us**
+  - **Legacy HTML5+CSS4:** 155 us
+  - **Result:** `.amlb` reaches the first frame **1.12x** faster and won 59 of 60 paired runs. Most of the gain comes from parsing. The v2 decoder reached it in `137 us` under the same runner, so v3 trades about 1% of cold-frame time for smaller gzipped pages.
 - **Live `AMLP1` diff (`30 B` CRC-32):** The **7 us** estimate adds two separate timings. It is not a measured end-to-end latency or throughput.
   - Apply a heading patch and update layout: **1 us**.
   - Repaint one dirty tile after a click: **6 us**.
 - **Reactive Handler (`AMLV1` / `JBC`):**
-  - **`.amlb` v2 / `AMLP1`:** **60 ns** (`AMLV1`)
+  - **`.amlb` v3 / `AMLP1`:** **58 ns** (`AMLV1`)
   - **`.aml` (Text):** -
-  - **Legacy HTML5+CSS4:** **94 ns** (`JBC`, compile+run `4 us`) / `92 us` (`AST`)
-  - **Result:** JBC is **979x** faster than the AST interpreter on this loop.
+  - **Legacy HTML5+CSS4:** **86 ns** (`JBC`, compile+run `3 us`) / `45 us` (`AST`)
+  - **Result:** JBC is **523x** faster than the AST interpreter on this loop.
 
 ## 3. Live Loopback QUIC HTTP/3, Wasm32 Profiles & Native Mobile AOT
 

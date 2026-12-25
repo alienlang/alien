@@ -1,5 +1,5 @@
 ;;; tests/browser/test_browser_w10a_aml.aln -- Golden differential suite for the AML text parser, style resolver,
-;;; layout engine, AMLP1 patches, and AMLV1 VM.
+;;; layout engine, AMLP1 patches, AMLV1 VM, and lossless, fail-closed AMLB v3 wire format.
 ;;; Every group folds the complete observable result (AST, styles, bytecode, boxes, wrapped lines, errors) of a fixed
 ;;; or seeded input family into one 32-bit FNV-1a digest and compares it with the digest recorded from the parser and
 ;;; layout engine that preceded the frame-free rewrite, so any byte of drift in any field fails the group.
@@ -164,12 +164,23 @@
       ((res/Ok ro) (dg-vm (dg (dg (dg-vals h (vm/vmstate-fields (vm/vmrunok-state ro)) 0) (vm/vmstate-cum-fuel (vm/vmrunok-state ro))) (len (vm/vmrunok-effects ro)))
                      a st (fx- aid 1) arg)))))
 
-;; Fold both canonical encodings and the audited v2 decode of a document.
+;; Encoder result bytes, or its error text.
+(def- wire-of ((r (res/Result str str))) -> str (match r ((res/Ok b) b) ((res/Err e) e)))
+
+;; Fold the v1 wire bytes and require the compact encoding to be lossless: decoding it must reproduce the same v1 bytes (every
+;; field, style, string, and instruction of the document) and re-encoding the decoded document the same compact bytes.
 (def- dg-wire ((h i64) (d ast/AmlDoc)) -> i64
-  (let ((h1 (match (ab/aml-encode-bin d 1) ((res/Ok b) (dg-str h b)) ((res/Err e) (dg-str h e)))))
+  (let* ((v1 (wire-of (ab/aml-encode-bin d 1))) (h1 (dg-str h v1)))
     (match (ab/aml-encode-bin-v2 d 1) ((res/Err e) (dg-str h1 e))
       ((res/Ok b)
-       (match (ab/aml-decode-bin b) ((res/Err e) (dg-str h1 e)) ((res/Ok d2) (dg-doc (dg-str h1 b) d2)))))))
+       (match (ab/aml-decode-bin b) ((res/Err e) (dg-str h1 e))
+         ((res/Ok d2) (if (and (equal (wire-of (ab/aml-encode-bin d2 1)) v1) (equal (wire-of (ab/aml-encode-bin-v2 d2 1)) b)) h1
+                       (error "compact wire round trip is not lossless"))))))))
+
+;; Fold the compact wire bytes of each valid document.
+(def- dg-compact ((h i64) (xs (list str))) -> i64
+  (if (null xs) h
+    (dg-compact (match (ap/aml-parse (car xs)) ((res/Err e) (dg-str h e)) ((res/Ok d) (dg-str h (wire-of (ab/aml-encode-bin-v2 d 1))))) (cdr xs))))
 
 ;; Fold everything observable about one AML source: parse error, or document, wire bytes, layouts, and handler runs.
 (def- dg-src ((h i64) (src str) (lims lim/BrowserLimits)) -> i64
@@ -436,7 +447,9 @@
          (h2 (dg-src (dg-src (dg-src h1 two (lims-with 5 7)) two (lims-with 5 6)) two (lims-with 5 1)))
          (h3 (dg-src (dg-src (dg-src h2 two (lims-with 6 3)) two (lims-with 6 2)) two (lims-with 6 1)))
          (h4 (dg-src (dg-src h3 two (lims-with 4 3)) two (lims-with 4 2)))
-         (h5 (num (num (num (num (num (num (num h4 "288230376151711743") "288230376151711744") "-288230376151711743") "-0") "--1") "007") "1x"))
+         (bare "(aml 1 (head (caps none)) (view (page (box))))")
+         (h5a (dg-src (dg-src (dg-src h4 bare (lims-with 4 5)) bare (lims-with 4 4)) bare (lims-with 4 3)))
+         (h5 (num (num (num (num (num (num (num h5a "288230376151711743") "288230376151711744") "-288230376151711743") "-0") "--1") "007") "1x"))
          (atom (lambda ((h0 i64) (n i64)) -> i64
                  (dg-src h0 (cat "(aml 1 (head (caps none)) (view (" (cat (h/rep-str "q" n (strbuf-new 140)) ")))")) lims)))
          (doc (ast/make-amldoc 1 (ast/make-amlmeta "" "" "") (ast/empty-cap-manifest) (gen-styles 77 2 nil)
@@ -475,6 +488,210 @@
 (def- full-doc () -> ast/AmlDoc
   (match (ap/aml-parse (car (cdr (cdr (good-docs))))) ((res/Ok d) d) ((res/Err e) (error e))))
 
+;; `buf` with bytes `b` written at `i` and the AMLB header CRC-32 repaired.
+(def- patch-amlb ((buf str) (i i64) (b str)) -> str
+  (let* ((s (cat (sub buf 0 i) (cat b (sub buf (fx+ i (len b)) (len buf))))) (c (crc32-ieee-str (crc32-ieee-str 0 s 0 16) s 20 (fx- (len s) 20))))
+    (cat (sub s 0 16) (cat (h/pack-bytes (list (fxand c 255) (fxand (fxshr c 8) 255) (fxand (fxshr c 16) 255) (fxshr c 24)) (strbuf-new 4))
+                        (sub s 20 (len s))))))
+
+;; Offset of section `k` in an AMLB directory.
+(def- sec-at ((buf str) (k i64)) -> i64 (bytes-u32-at buf (fx+ 28 (fx* k 12))))
+
+;; Page of text leaves with the given meta strings; leaf i uses style i modulo `ns` of `ns` distinct styles.
+(def- texts-doc ((title str) (lang str) (desc str) (xs (list str)) (ns i64)) -> ast/AmlDoc
+  (let ((styles (apply vec (style-run ns nil))))
+    (ast/make-amldoc 1 (ast/make-amlmeta title lang desc) (ast/empty-cap-manifest) styles
+      (ast/make-amlnode (ast/NK-PAGE) 0 0 65535 "" 0 0 nil (text-leaves xs 0 ns nil)) nil -1)))
+
+;; `n` distinct styles, differing in padding.
+(def- style-run ((n i64) (acc (list ast/ComputedStyle))) -> (list ast/ComputedStyle)
+  (if (fx<= n 0) acc (style-run (fx- n 1) (cons (ast/make-computedstyle -1 -1 -1 -1 -1 -1 n 0 0 0 0 0 0 0 0 255 0 0 0 0 256 255 0 0 0) acc))))
+
+;; Text leaves cycling through `ns` styles.
+(def- text-leaves ((xs (list str)) (i i64) (ns i64) (acc (list ast/AmlNode))) -> (list ast/AmlNode)
+  (if (null xs) (reverse acc)
+    (text-leaves (cdr xs) (fx+ i 1) ns (cons (ast/make-amlnode (ast/NK-TEXT) 0 (fxmod i ns) 65535 (car xs) 0 0 nil nil) acc))))
+
+;; `n` distinct 14-byte ASCII strings with one decoder hash: the hash mixes bytes 0..6 with bytes 7..13 shifted by a nibble, so
+;; flipping bits d of byte 7+k and bits d<<4 of byte k cancels out.
+(def- colliding ((i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc
+    (let ((d (lambda ((k i64)) -> i64 (fxand (fxshr i (fx* 3 k)) 7))))
+      (colliding (fx- i 1)
+        (cons (h/pack-bytes (list (fxxor 65 (fxshl (d 0) 4)) (fxxor 65 (fxshl (d 1) 4)) (fxxor 65 (fxshl (d 2) 4)) 65 65 65 65
+                              (fxxor 65 (d 0)) (fxxor 65 (d 1)) (fxxor 65 (d 2)) 65 65 65 65) (strbuf-new 14)) acc)))))
+
+;; Whether `buf` decodes.
+(def- decodes? ((buf str)) -> bool (match (ab/aml-decode-bin buf) ((res/Ok _) t) ((res/Err _) nil)))
+
+;; Whether `d` survives the compact encoding with identical v1 bytes.
+(def- lossless? ((d ast/AmlDoc)) -> bool
+  (match (ab/aml-decode-bin (wire-of (ab/aml-encode-bin-v2 d 0))) ((res/Err _) nil)
+    ((res/Ok d2) (equal (wire-of (ab/aml-encode-bin d2 0)) (wire-of (ab/aml-encode-bin d 0))))))
+
+;; Fastest of `k` alternating decodes of `a` and of `b`, in ns.
+(def- fastest ((a str) (b str) (k i64) (ta i64) (tb i64)) -> (pair i64 i64) !io
+  (if (fx<= k 0) (cons ta tb)
+    (let* ((t0 (sys-time-ns)) (_ (ab/aml-decode-bin a)) (t1 (sys-time-ns)) (_ (ab/aml-decode-bin b)) (t2 (sys-time-ns)))
+      (fastest a b (fx- k 1) (if (fx< (fx- t1 t0) ta) (fx- t1 t0) ta) (if (fx< (fx- t2 t1) tb) (fx- t2 t1) tb)))))
+;; `f` of i..n-1, in order.
+(def- strs-of ((f (fn (str) str)) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc (strs-of f i (fx- n 1) (cons (funcall f (str (fx- n 1))) acc))))
+;; Whether 900 strings that repeat a number decode in under twice the time of 900 that do not: colliding hashes take over four times.
+;; Wasm builds without a host clock always pass.
+(def- hashes-apart? () -> bool !io
+  (let* ((enc (lambda ((f (fn (str) str))) -> str (wire-of (ab/aml-encode-bin-v2 (texts-doc "" "" "" (strs-of f 100 1000 nil) 1) 0))))
+         (ok? (lambda ((ts (pair i64 i64))) -> bool (fx< (car ts) (fx* 2 (cdr ts))))))
+    (and (ok? (fastest (funcall enc (lambda ((s str)) -> str (cat "/photo/" (cat s (cat "/" s))))) (funcall enc (lambda ((s str)) -> str (cat "/photo/" (cat s "/abc")))) 40 1000000000 1000000000))
+         (ok? (fastest (funcall enc (lambda ((s str)) -> str (cat s (cat "x" s)))) (funcall enc (lambda ((s str)) -> str (cat s "xabc"))) 40 1000000000 1000000000)))))
+;; Page of n `(box (h3 text) (p text))` cards whose texts repeat over m strings, so references are fresh, seen, and two
+;; bytes long. The metadata reuses a card text, so the string table holds exactly the card texts.
+(def- cards-doc ((n i64) (m i64)) -> ast/AmlDoc
+  (let ((kid (lambda ((k i64) (i i64)) -> ast/AmlNode
+               (ast/make-amlnode k 0 0 65535 "" 0 0 nil (list (ast/make-amlnode (ast/NK-TEXT) 0 0 65535 (cat "text " (str (fxmod (fx* i 7919) m))) 0 0 nil nil))))))
+    (ast/make-amldoc 1 (ast/make-amlmeta "text 0" "text 0" "text 0") (ast/empty-cap-manifest) (vec (ast/default-computed-style))
+      (ast/make-amlnode (ast/NK-PAGE) 0 0 65535 "" 0 0 nil
+        (map1 (lambda ((i i64)) -> ast/AmlNode (ast/make-amlnode (ast/NK-BOX) 0 0 65535 "" 0 0 nil (list (kid (ast/NK-H3) (fx* 2 i)) (kid (ast/NK-P) (fx+ 1 (fx* 2 i))))))
+          (fx- n 1) nil)) nil -1)))
+
+;; `(f 0) .. (f i)` in order.
+(def- map1 ((f (fn (i64) ast/AmlNode)) (i i64) (acc (list ast/AmlNode))) -> (list ast/AmlNode)
+  (if (fx< i 0) acc (map1 f (fx- i 1) (cons (funcall f i) acc))))
+
+;; `w` after k seeded byte edits from its string table on, CRC repaired.
+(def- edit-amlb ((w str) (sd i64) (k i64)) -> str
+  (if (fx<= k 0) w
+    (let* ((sk (sub-seed sd k)) (lo (sec-at w (if (fx= (rnd sk 3 3) 0) 2 4))) (b (at (vec 0 0 1 2 3 127 128 255 65) (rnd sk 2 9))))
+      (edit-amlb (patch-amlb w (fx+ lo (rnd sk 1 (fx- (len w) lo))) (h/pack-bytes (list b) (strbuf-new 1))) sd (fx- k 1)))))
+
+;; Whether n payloads with one to three byte edits all decode or fail with an error value, and every accepted document is one the
+;; stricter v1 format also accepts.
+(def- mutants-ok? ((ws (vec str)) (n i64)) -> bool
+  (if (fx<= n 0) t
+    (let* ((sd (sub-seed 6006 n)) (w1 (edit-amlb (at ws (fxmod n (len ws))) sd (fx+ 1 (fxmod (fx/ n 4) 3)))))
+      (if (match (ab/aml-decode-bin w1) ((res/Err _) t) ((res/Ok d) (decodes? (wire-of (ab/aml-encode-bin d (ast/amldoc-declared-tier d))))))
+        (mutants-ok? ws (fx- n 1)) nil))))
+
+;; Whether a 9-card page over m strings decodes after text reference `slot` (8 = first, 14 = second) of card 4 becomes byte b.
+(def- card-ref? ((m i64) (slot i64) (b i64)) -> bool
+  (let ((w (wire-of (ab/aml-encode-bin-v2 (cards-doc 9 m) 0))))
+    (decodes? (patch-amlb w (fx+ (sec-at w 4) (fx+ (fx+ 4 (fx* 15 4)) slot)) (h/pack-bytes (list b) (strbuf-new 1))))))
+
+;; n distinct 113-byte strings.
+(def- long-strs ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (long-strs (fx- n 1) (cons (cat (str n) (h/rep-str "a" 112 (strbuf-new 112))) acc))))
+
+;; Value of a lowercase hex digit.
+(def- nib ((b i64)) -> i64 (if (fx< b 58) (fx- b 48) (fx- b 87)))
+
+;; Bytes of a lowercase hex string.
+(def- unhex ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb) (unhex s (fx+ i 2) (strbuf-push-byte! sb (fx+ (fx* 16 (nib (byte s i))) (nib (byte s (fx+ i 1))))))))
+
+;; Whether a reference sequence is valid for a table of ns strings: 0 takes the next unused string, k names one of the first k used.
+(def- refs-valid? ((rs (list i64)) (nx i64) (ns i64)) -> bool
+  (cond ((null rs) t) ((fx= (car rs) 0) (and (fx< nx ns) (refs-valid? (cdr rs) (fx+ nx 1) ns)))
+    (t (and (fx<= (car rs) nx) (refs-valid? (cdr rs) nx ns)))))
+
+;; References of the n cards at `p`, with those of card k replaced by a and b.
+(def- card-refs ((w str) (p i64) (i i64) (n i64) (k i64) (a i64) (b i64)) -> (list i64)
+  (if (fx>= i n) nil
+    (cons (if (fx= i k) a (byte w (fx+ p 8))) (cons (if (fx= i k) b (byte w (fx+ p 14))) (card-refs w (fx+ p 15) (fx+ i 1) n k a b)))))
+
+;; Whether every pair of references 0..5 in every card of an n-card page over m strings decodes exactly when the model accepts it.
+(def- card-pairs-ok? ((n i64) (m i64) (j i64)) -> bool
+  (if (fx< j 0) t
+    (let* ((w (wire-of (ab/aml-encode-bin-v2 (cards-doc n m) 0))) (p (fx+ (sec-at w 4) 4)) (k (fx/ j 36)) (a (fx/ (fxmod j 36) 6)) (b (fxmod j 6)) (c (fx+ p (fx* 15 k)))
+           (w1 (patch-amlb w (fx+ c 8) (cat (h/pack-bytes (list a) (strbuf-new 1)) (cat (sub w (fx+ c 9) (fx+ c 14)) (h/pack-bytes (list b) (strbuf-new 1)))))))
+      (and (eq (decodes? w1) (refs-valid? (card-refs w p 0 n k a b) 0 m)) (card-pairs-ok? n m (fx- j 1))))))
+
+;; AMLB v2 bytes recorded from the last encoder that wrote them, and the source document they encode.
+(def- v2-fixture () -> str
+  (unhex (cat "414d4c420200010090010000060001001dfeec76000000004341505360000000100000004d455441700000000c000000535452537c00000012000000"
+              "5354594c90000000840000004e4f4445140100002c0000004143544e4001000050000000000000000000000000000000000000000200000003000000"
+              "000000000700026161016202656e026d6d016e027a7a000002000000ffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000"
+              "000000000000000000000000ffffffff000000000000000000000001ff000000ffffffffffffffffffffffffffffffffffffffffffffffff20002000"
+              "20002000000000000000000000000000ffffffff000000000000000000000001ff0000000e4000046800024700012200064d00012200016800024700"
+              "012200044d0001220001ab010202004d0001300001000100010000001c00000020a1070040420f000500000000000000030000000000000000000000"
+              "00000000000002001100000004000001010000000000000007050000190305000000040000131219")
+    0 (strbuf-new 512)))
+(def- v2-source () -> str
+  (cat "(aml 1 (head (title \"b\") (caps none) (theme (style s (pad 2px)))) (state (n i64 3)) (update (on (Go) (set n (+ n 1)))) (view (page"
+       " (box (h1 \"zz\") (p \"aa\")) (box (h1 \"mm\") (p \"aa\")) (btn :on-tap (Go) :style s \"b\") (p (bind-text (cat \"n\" (int->str n)))))))"))
+
+;; Whether the v2 fixture decodes to its source document.
+(def- v2-reads? () -> bool
+  (match (ap/aml-parse (v2-source)) ((res/Err _) nil)
+    ((res/Ok d) (match (ab/aml-decode-bin (v2-fixture)) ((res/Err _) nil)
+       ((res/Ok d2) (equal (wire-of (ab/aml-encode-bin d 1)) (wire-of (ab/aml-encode-bin d2 1))))))))
+
+;; AMLB v3 acceptance and rejection checks, as (name . passed).
+(def- v3-checks () -> (list (pair str bool)) !io
+  (let* ((abc (list "aaaaaaa" "bbbbbbb" "ccccccc"))
+         (w (wire-of (ab/aml-encode-bin-v2 (texts-doc "aaaaaaa" "bbbbbbb" "ccccccc" (append abc (list "aaaaaaa")) 1) 0)))
+         (st (sec-at w 2))
+         (nd (sec-at w 4))
+         (u (h/u2 195 169))
+         (uw (wire-of (ab/aml-encode-bin-v2 (texts-doc "" "" "" (list (cat "aaaaa" u) (cat "bbbbb" u)) 1) 0)))
+         (col (colliding 511 nil))
+         (cw (wire-of (ab/aml-encode-bin-v2 (texts-doc "" "" "" col 1) 0)))
+         (cs (sec-at cw 2)))
+    (list
+      ;; STRS is `3, 7 "aaaaaaa", 7 "bbbbbbb", 7 "ccccccc"`; NODE is `5, page sid count, (text sid ref)*` with refs 0 0 0 1.
+      (cons "layout" (and (fx= (byte w 4) 3) (equal (sub w st (fx+ st 9)) (cat (h/pack-bytes (list 3 7) (strbuf-new 2)) "aaaaaaa"))
+                       (equal (sub w (fx+ nd 4) (fx+ nd 16)) (h/pack-bytes (list 34 0 0 34 0 0 34 0 0 34 0 1) (strbuf-new 12))) (decodes? w)))
+      (cons "v2-fixture-decodes" (v2-reads?))
+      ;; NODE byte 12 is the reference of the first text, and the table holds 7 strings: 6 is the last valid index.
+      (cons "v2-reference-past-table-rejected"
+        (let ((ref? (lambda ((b i64)) -> bool (let ((x (v2-fixture))) (decodes? (patch-amlb x (fx+ (sec-at x 4) 12) (h/pack-bytes (list b) (strbuf-new 1))))))))
+          (and (ref? 6) (not (ref? 7)))))
+      (cons "v2-unsorted-strings-rejected" (not (decodes? (let ((x (v2-fixture))) (patch-amlb x (fx+ (sec-at x 2) 2) "~")))))
+      (cons "v3-bytes-labelled-v2-rejected" (not (decodes? (patch-amlb (wire-of (ab/aml-encode-bin-v2 (texts-doc "" "" "" (list "b" "a") 1) 0)) 4 (h/pack-bytes (list 2) (strbuf-new 1))))))
+      (cons "unknown-versions-rejected" (not (or (decodes? (patch-amlb w 4 (h/pack-bytes (list 0) (strbuf-new 1)))) (decodes? (patch-amlb w 4 (h/pack-bytes (list 4) (strbuf-new 1)))))))
+      (cons "resealed-control-decodes" (decodes? (patch-amlb w 4 (h/pack-bytes (list 3) (strbuf-new 1)))))
+      (cons "duplicate-string-rejected" (not (decodes? (patch-amlb w (fx+ st 10) "aaaaaaa"))))
+      (cons "unsorted-strings-accepted" (decodes? (patch-amlb w (fx+ st 10) "zzzzzzz")))
+      (cons "duplicate-utf8-string-rejected" (and (decodes? uw) (not (decodes? (patch-amlb uw (fx+ (sec-at uw 2) 10) "aaaaa")))))
+      (cons "seen-reference-accepted" (decodes? (patch-amlb w (fx+ nd 12) (h/pack-bytes (list 2) (strbuf-new 1)))))
+      (cons "unseen-reference-rejected" (not (decodes? (patch-amlb w (fx+ nd 12) (h/pack-bytes (list 3) (strbuf-new 1))))))
+      (cons "next-past-table-rejected" (not (decodes? (patch-amlb w (fx+ nd 15) (h/pack-bytes (list 0) (strbuf-new 1))))))
+      (cons "colliding-hashes-lossless" (lossless? (texts-doc "" "" "" col 1)))
+      (cons "natural-text-hashes-apart" (hashes-apart?))
+      (cons "duplicate-among-colliding-rejected" (and (decodes? cw) (not (decodes? (patch-amlb cw (fx+ cs (fx+ 3 (fx* 15 500))) (car col))))))
+      ;; Card 4 of 9 follows 8 fresh texts when all 18 differ; with one string every later reference is 1.
+      (cons "card-reference-pairs-match-model"
+        (and (card-pairs-ok? 2 1 71) (card-pairs-ok? 1 1 35) (card-pairs-ok? 1 2 35) (card-pairs-ok? 4 3 143) (card-pairs-ok? 4 8 143)))
+      (cons "card-references-accepted" (and (card-ref? 18 8 0) (card-ref? 18 8 8) (card-ref? 18 14 9) (card-ref? 1 8 1) (card-ref? 1 14 1)))
+      (cons "card-unseen-references-rejected" (not (or (card-ref? 18 8 9) (card-ref? 18 14 10))))
+      (cons "card-next-past-table-rejected" (not (or (card-ref? 1 8 0) (card-ref? 1 14 0))))
+      ;; Widening the last card's first reference to two bytes leaves no byte for its second one: 4 cards fill NODE, the last section,
+      ;; to its final word, so reading on would leave the buffer.
+      (cons "card-truncated-reference-rejected"
+        (let* ((x (wire-of (ab/aml-encode-bin-v2 (cards-doc 4 8) 0))) (c (fx- (len x) 15)))
+          (and (decodes? x) (fx= (byte x (fx+ c 8)) 0) (not (decodes? (patch-amlb x (fx+ c 8) (cat (h/pack-bytes (list 129 1) (strbuf-new 2)) (sub x (fx+ c 9) (fx+ c 14)))))))))
+      (cons "card-runs-lossless" (and (lossless? (cards-doc 200 400)) (lossless? (cards-doc 200 100)) (lossless? (cards-doc 400 300)) (lossless? (cards-doc 9 1))))
+      ;; A zero last STRS byte is legal only as the length of a final empty string, never as text.
+      (cons "nul-ending-last-string-rejected" (not (decodes? (patch-amlb w (fx+ st 24) (h/pack-bytes (list 0) (strbuf-new 1))))))
+      ;; Lengths push the section past max_string_bytes (slot 9) while its text still fits, which selects the general string loop.
+      (cons "nul-ending-last-string-rejected-by-general-loop"
+        (let* ((big (long-strs 9 nil))
+               (x (wire-of (ab/aml-encode-bin-v2 (texts-doc (car big) (car big) (car big) big 1) 0)))
+               (l (lims-with 9 1024))
+               (end (fx+ (sec-at x 2) (bytes-u32-at x 56)))
+               (ok? (lambda ((y str)) -> bool (match (ab/aml-decode-bin-opts y l) ((res/Ok _) t) ((res/Err _) nil)))))
+          (and (ok? x) (not (ok? (patch-amlb x (fx- end 1) (h/pack-bytes (list 0) (strbuf-new 1))))))))
+      (cons "nul-inside-string-rejected" (not (decodes? (patch-amlb w (fx+ st 23) (h/pack-bytes (list 0) (strbuf-new 1))))))
+      (cons "nul-ending-last-utf8-string-rejected"
+        (not (decodes? (let ((x (wire-of (ab/aml-encode-bin-v2 (texts-doc (h/u2 195 169) "zz" "zz" (list "aa") 1) 0)))) (patch-amlb x (fx+ (sec-at x 2) 9) (h/pack-bytes (list 0) (strbuf-new 1)))))))
+      (cons "mutants-stay-v1-encodable" (mutants-ok? (vec w uw (wire-of (ab/aml-encode-bin-v2 (full-doc) 1)) (wire-of (ab/aml-encode-bin-v2 (cards-doc 3 2) 0))) 80000))
+      (cons "over-60-styles-lossless" (lossless? (texts-doc "t" "en" "" (append col col) 75)))
+      (cons "empty-and-long-strings-lossless" (lossless? (texts-doc "" "" "" (list "" "x" (h/rep-str "long " 60 (strbuf-new 300)) "" "x") 1))))))
+
+;; Count and print failed checks.
+(def- run-v3 ((xs (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond ((null xs) fails) ((cdr (car xs)) (run-v3 (cdr xs) fails))
+    (t (progn (print (cat "[FAIL] amlb v3 " (cat (car (car xs)) "\n"))) (run-v3 (cdr xs) (fx+ fails 1))))))
+
 ;; Digest of one named group.
 (def- group ((g i64)) -> i64
   (let ((h0 2166136261) (lims (lim/browser-default-limits)) (docs (apply vec (good-docs))))
@@ -487,22 +704,23 @@
       ((fx= g 5) (dg-patches h0 (full-doc)))
       ((fx= g 6) (dg-patch-wire h0 (patch-bodies) (full-doc) 4000))
       ((fx= g 7) (dg-bounds h0))
+      ((fx= g 9) (dg-compact h0 (good-docs)))
       (t (dg-unstyled h0 (ast/NK-H1))))))
 
 ;; Recorded digests, in group order: valid, malformed, mutated, generated, random layouts, patches, patch wire,
-;; boundaries, unstyled text.
-(def- goldens () -> (vec i64) (vec 3139915664 2075069590 674704625 3602593301 1987330715 1160466665 136431942 468736845 882969689))
+;; boundaries, unstyled text, compact wire bytes (AMLB v3).
+(def- goldens () -> (vec i64) (vec 1614040418 2075069590 3354499952 531421623 1987330715 1160466665 136431942 1772336730 882969689 1282496672))
 
 ;; Run group g onward, counting matches and printing any digest that moved.
 (def- run-groups ((g i64) (fails i64)) -> i64 !io
   (if (fx>= g (len (goldens))) fails
-    (let ((d (group g)) (names (vec "valid" "malformed" "mutated" "generated" "layout-trees" "patches" "patch-wire" "boundaries" "unstyled")))
+    (let ((d (group g)) (names (vec "valid" "malformed" "mutated" "generated" "layout-trees" "patches" "patch-wire" "boundaries" "unstyled" "compact-wire")))
       (if (fx= d (at (goldens) g)) (run-groups (fx+ g 1) fails)
         (progn (print (cat "[FAIL] " (at names g) " digest " (str d) "\n")) (run-groups (fx+ g 1) (fx+ fails 1)))))))
 
 (def main () -> i64 !io
-  (let ((fails (run-groups 0 0)) (page? (unstyled-ok? (ast/NK-PAGE))) (grid? (unstyled-ok? (ast/NK-GRID))))
+  (let ((fails (run-groups 0 0)) (v3 (run-v3 (v3-checks) 0)) (page? (unstyled-ok? (ast/NK-PAGE))) (grid? (unstyled-ok? (ast/NK-GRID))))
     (print (cat "test_browser_w10a_aml: " (str (fx- (len (goldens)) fails)) "/" (str (len (goldens))) " digest groups match\n"))
     (if page? nil (print "[FAIL] unstyled P in a styled PAGE card inherits the card style\n"))
     (if grid? nil (print "[FAIL] unstyled P in a styled GRID card inherits the card style\n"))
-    (fx+ fails (fx+ (if page? 0 1) (if grid? 0 1)))))
+    (fx+ (fx+ fails v3) (fx+ (if page? 0 1) (if grid? 0 1)))))

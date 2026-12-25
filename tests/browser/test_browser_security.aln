@@ -1270,10 +1270,10 @@
                      (pt/compositor-paint-into-buf! (u8-vec-make (* 128 80 4) 0) fr-r0 128 80 236000767 nil (map) lims)
                      (pt/compositor-paint-into-buf-ref! (u8-vec-make (* 128 80 4) 0) fr-r0 128 80 236000767 nil (map) lims))
                    "v5-paint-band-rad0-border-text-parity" p))
-         ;; 2. .amlb v2 compact wire format: smaller than v1, lossless decode, anti-differential security
+         ;; 2. .amlb v3 compact wire format: smaller than v1, lossless decode, anti-differential security
          (bin-v1 (match (ab/aml-encode-bin gdoc 1) ((res/Ok b) b) ((res/Err e) (error e))))
          (bin-v2 (match (ab/aml-encode-bin-v2 gdoc 1) ((res/Ok b) b) ((res/Err e) (error e))))
-         (p (check (and (< (len bin-v2) (len bin-v1)) (= (byte bin-v2 4) 2)) "v5-amlb-v2-smaller-and-ver2" p))
+         (p (check (and (< (len bin-v2) (len bin-v1)) (= (byte bin-v2 4) 3)) "v5-amlb-v3-smaller-and-ver3" p))
          (dec-v2 (ab/aml-decode-bin-opts bin-v2 lims))
          (p (check (when-ok (d2 dec-v2)
                      (and (sv/secreport-ok (sv/aml-sec-audit d2 orig apol))
@@ -3487,7 +3487,7 @@
          ;; NODE v2 bytes for (page (p :media-dark t "ok")):
          ;; [0]=3(nc) [1]=64(page+kids) [2]=0(sid) [3]=1(cc)
          ;; [4]=205(p|kids|ext) [5]=0(sid) [6]=17(em=flags|props) [7]=1(fl) [8]=1(pc) [9]=4(kid) [10]=2(vk) [11]=1(va) [12]=1(cc)
-         ;; [13]=34(NK-TEXT) [14]=0(sid) [15]=str_id
+         ;; [13]=34(NK-TEXT) [14]=0(sid) [15]=text reference (0 = next string)
          (noff (bytes-u32-at bin-prop (+ 24 (* 4 12) 4)))
          (nlen (bytes-u32-at bin-prop (+ 24 (* 4 12) 8)))
          (node-raw (sub bin-prop noff (+ noff nlen)))
@@ -3515,14 +3515,14 @@
          (bin-sent-gen (amlb-v2-with-node bin-prop node-sent-gen))
          (p (check (is-err? (ab/aml-decode-bin-opts bin-sent-gen lims))
                    "v81-amlb-v2-mandatory-str-sentinel-general-rejected" p))
-         ;; Positive control for the rebuilt container: same general-path layout with str_id 3 ("ok") must decode,
+         ;; Positive control for the rebuilt container: same general-path layout with text reference 0 ("ok") must decode,
          ;; so the two rejections above and below cannot pass on a malformed buffer.
-         (node-gen-ok (cat (sub node-raw 0 13) (bytes-byte 162) (bytes-byte 0) (bytes-byte 3)
+         (node-gen-ok (cat (sub node-raw 0 13) (bytes-byte 162) (bytes-byte 0) (bytes-byte 0)
                            (bytes-byte 16) (bytes-byte 1) (bytes-byte 10) (bytes-byte 1) (bytes-byte 0)))
          (p (check (not (is-err? (ab/aml-decode-bin-opts (amlb-v2-with-node bin-prop node-gen-ok) lims)))
                    "v81-amlb-v2-general-path-control-decodes" p))
          ;; key_id 14 on a non-media (test-id slot) prop with no media flag: rejected only by the closed schema.
-         (node-kid14 (cat (sub node-raw 0 13) (bytes-byte 162) (bytes-byte 0) (bytes-byte 3)
+         (node-kid14 (cat (sub node-raw 0 13) (bytes-byte 162) (bytes-byte 0) (bytes-byte 0)
                           (bytes-byte 16) (bytes-byte 1) (bytes-byte 14) (bytes-byte 1) (bytes-byte 0)))
          (p (check (is-err? (ab/aml-decode-bin-opts (amlb-v2-with-node bin-prop node-kid14) lims))
                    "v81-amlb-v2-props-key-id-14-nonmedia-rejected" p)))
