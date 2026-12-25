@@ -47,9 +47,9 @@ Fail-closed clause-by-clause port of `audio_rt.a64_audit`:
 
 ### 2.4 Verification (Direct x86-64)
 
-- `tests/audio_rt/x64_enc_test.aln`: golden-byte verification vs `llvm-mc`/GNU `as` (`[SKIP]` if absent).
-- `tests/audio_rt/x64_oracle_test.aln`: links emitted ELF64 `.o` directly with a tiny C driver, proving 0-ULP parity vs `audio_rt.eval` / `emit_a64`, plus `audit-x64-c11-elf` positive/negative mutant checks and `readelf` `DT_TEXTREL == 0` / non-exec `PT_GNU_STACK`.
-- `tests/audio_rt/x64_audit_test.aln`: fail-closed negative mutant for every base-spec Section 6.5/6.6 clause.
+- `tests/audio_rt/compiler/x64_enc_test.aln`: golden-byte verification vs `llvm-mc`/GNU `as` (`[SKIP]` if absent).
+- `tests/audio_rt/compiler/x64_oracle_test.aln`: links emitted ELF64 `.o` directly with a tiny C driver, proving 0-ULP parity vs `audio_rt.eval` / `emit_a64`, plus `audit-x64-c11-elf` positive/negative mutant checks and `readelf` `DT_TEXTREL == 0` / non-exec `PT_GNU_STACK`.
+- `tests/audio_rt/compiler/x64_audit_test.aln`: fail-closed negative mutant for every base-spec Section 6.5/6.6 clause.
 
 ## 3. Certified Zero-Alloc Neural Voice DSP (`audio_rt.nodes_rnn_vad`)
 

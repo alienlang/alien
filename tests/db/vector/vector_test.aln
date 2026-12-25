@@ -1,0 +1,942 @@
+;;; tests/db/vector/vector_test.aln -- Comprehensive AlienDB vector search tests (pure: passes --caps none)
+;;; Run with: build/alien --lib-dir lib --file tests/db/vector/vector_test.aln --run main -O2 --caps none --strict-types
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group. Trapping (OOB) checks of
+;;; the SIMD builtins live in tests/db/vector/vector_oob_test.aln (they need !try).
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.vector :as vec)
+
+;; Test assertion helper: the name documents the check; the result is the check itself (pure, no output).
+(def- chk ((name str) (ok bool)) -> bool
+  (if (fx>= (len name) 0) ok nil))
+
+;; LCG PRNG for deterministic test data generation (30-bit).
+(def- test-prng ((state i64)) -> (pair i64 i64)
+  (let* ((ns (fxand (fx+ (fx* state 1103515245) 12345) 1073741823)))
+    (cons ns ns)))
+
+;; Generate a random f32-vec of given dim using PRNG state.
+(def- gen-rand-vec ((dim i64) (state i64)) -> (pair f32-vec i64)
+  (gen-rv-loop dim 0 state (f32-vec-make dim 0.0)))
+
+;; Loop to fill random vector.
+(def- gen-rv-loop ((dim i64) (i i64) (state i64) (v f32-vec)) -> (pair f32-vec i64)
+  (if (>= i dim) (cons v state)
+    (let* ((p (test-prng state))
+           (ns (car p))
+           (rv (cdr p))
+           (val (- (/ (f64 rv) 536870912.0) 1.0)))
+      (gen-rv-loop dim (+ i 1) ns (f32-vec-set v i val)))))
+
+;; Generate n random vectors, returning map and final state.
+(def- gen-rand-vecs ((n i64) (dim i64) (state i64)) -> (pair (map i64 f32-vec) i64)
+  (gen-rvs-loop n dim state 0 (map)))
+
+;; Loop to generate n vectors.
+(def- gen-rvs-loop ((n i64) (dim i64) (state i64) (i i64) (acc (map i64 f32-vec)))
+    -> (pair (map i64 f32-vec) i64)
+  (if (>= i n) (cons acc state)
+    (let* ((vp (gen-rand-vec dim state))
+           (v (car vp))
+           (ns (cdr vp)))
+      (gen-rvs-loop n dim ns (+ i 1) (put acc i v)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Test distance metric correctness
+;; ---------------------------------------------------------------------------
+
+;; Checks the L2, cosine (zero-vector) and inner-product kernels on constant vectors.
+(def- test-distances () -> bool
+  (let* ((a (f32-vec-make 4 1.0))
+         (b (f32-vec-make 4 0.0))
+         (na (f32-vec-dot a a))
+         (nb (f32-vec-dot b b))
+         ;; L2 squared: ||[1,1,1,1] - [0,0,0,0]||^2 = 4.0
+         (d-l2 (vec/vec-dist-l2sq a b na nb))
+         (ok-l2 (and (f64> d-l2 3.99) (f64< d-l2 4.01)))
+         ;; Cosine: cos([1,1,1,1],[0,0,0,0]) = undefined (zero vec), should be 1.0
+         (d-cos (vec/vec-dist-cosine a b na nb))
+         (ok-cos (f64> d-cos 0.99))
+         ;; IP: -dot([1,1,1,1],[1,1,1,1]) = -4.0
+         (d-ip (vec/vec-dist-ip a a na na))
+         (ok-ip (and (f64> d-ip -4.01) (f64< d-ip -3.99))))
+    (and (chk "L2 distance [1,1,1,1] vs [0,0,0,0] ~ 4.0" ok-l2)
+         (chk "Cosine distance with zero vec = 1.0" ok-cos)
+         (chk "IP distance [1,1,1,1] self ~ -4.0" ok-ip))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Test FlatVecIndex exact search
+;; ---------------------------------------------------------------------------
+
+;; Checks exact flat search ordering and external id mapping on three slots.
+(def- test-flat-index () -> bool
+  (let* ((idx (vec/flat-vec-new (vec/VecDistL2) 4))
+         (v0 (f32-vec-make 4 0.0))
+         (v1 (f32-vec-make 4 0.5))
+         (v2 (f32-vec-make 4 1.0))
+         (idx2 (vec/flat-vec-insert (vec/flat-vec-insert (vec/flat-vec-insert idx 10 v0) 20 v1) 30 v2))
+         (q (f32-vec-make 4 0.9))
+         (res (vec/flat-vec-search idx2 q 2))
+         ;; Nearest should be id=30 (all 1.0), then id=20 (all 0.5)
+         (ok-cnt (= (vec/flat-vec-count idx2) 3))
+         (ok-len (= (length res) 2))
+         (ok-best (if (null res) nil (= (car (car res)) 30)))
+         (ok-2nd (if (null (cdr res)) nil (= (car (car (cdr res))) 20))))
+    (and (chk "Flat count=3" ok-cnt)
+         (chk "Flat search returns 2 results" ok-len)
+         (chk "Flat best=30 (nearest to 0.9)" ok-best)
+         (chk "Flat second=20" ok-2nd))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Test HNSW index correctness
+;; ---------------------------------------------------------------------------
+
+;; Checks HNSW count and nearest neighbor on a three-node graph.
+(def- test-hnsw-basic () -> bool
+  (let* ((idx (vec/hnsw-new (vec/VecDistL2) 4 4 20))
+         (idx2 (vec/hnsw-insert (vec/hnsw-insert (vec/hnsw-insert idx
+           (f32-vec-make 4 0.0)) (f32-vec-make 4 0.5)) (f32-vec-make 4 1.0)))
+         (q (f32-vec-make 4 0.9))
+         (res (vec/hnsw-search idx2 q 2 20))
+         (ok-cnt (= (vec/hnsw-count idx2) 3))
+         (ok-len (= (length res) 2))
+         (ok-best (if (null res) nil (= (car (car res)) 2))))
+    (and (chk "HNSW count=3" ok-cnt)
+         (chk "HNSW search returns 2 results" ok-len)
+         (chk "HNSW best=2 (vec all 1.0, nearest to 0.9)" ok-best))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Test HNSW deletion
+;; ---------------------------------------------------------------------------
+
+;; Checks that a tombstoned node never appears in results and is not counted.
+(def- test-hnsw-delete () -> bool
+  (let* ((idx (vec/hnsw-new (vec/VecDistL2) 4 4 20))
+         (idx2 (vec/hnsw-insert (vec/hnsw-insert (vec/hnsw-insert idx
+           (f32-vec-make 4 0.0)) (f32-vec-make 4 0.5)) (f32-vec-make 4 1.0)))
+         (idx3 (vec/hnsw-delete idx2 2))
+         (res (vec/hnsw-search idx3 (f32-vec-make 4 0.9) 2 20))
+         (ok-cnt (= (vec/hnsw-count idx3) 2))
+         ;; After deleting node 2 (1.0), best should be node 1 (0.5)
+         (ok-best (if (null res) nil (= (car (car res)) 1))))
+    (and (chk "HNSW after delete count=2" ok-cnt)
+         (chk "HNSW after delete best=1 (not deleted 2)" ok-best))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Test HNSW filtered search
+;; ---------------------------------------------------------------------------
+
+;; Checks predicate-filtered HNSW search keeps only accepted slots.
+(def- test-hnsw-filtered () -> bool
+  (let* ((idx (vec/hnsw-new (vec/VecDistL2) 4 4 20))
+         (idx2 (vec/hnsw-insert (vec/hnsw-insert (vec/hnsw-insert (vec/hnsw-insert idx
+           (f32-vec-make 4 0.0)) (f32-vec-make 4 0.5))
+           (f32-vec-make 4 0.8)) (f32-vec-make 4 1.0)))
+         ;; Filter: only even ids
+         (pred (lambda ((nid i64)) (= (fxand nid 1) 0)))
+         (res (vec/hnsw-search-filtered idx2 (f32-vec-make 4 0.9) 2 20 pred))
+         ;; Node 2 (0.8) and 0 (0.0) are even; node 2 is nearest
+         (ok-best (if (null res) nil (= (car (car res)) 2))))
+    (chk "HNSW filtered: best even-id=2" ok-best)))
+
+;; ---------------------------------------------------------------------------
+;; 6. Test HNSW Recall@10 on larger dataset
+;; ---------------------------------------------------------------------------
+
+;; Build flat index from map of vectors for ground truth.
+(def- build-flat-from-map ((vecs (map i64 f32-vec)) (n i64) (dim i64)
+                           (metric vec/VecDist)) -> vec/FlatVecIndex
+  (bf-loop vecs n dim metric 0 (vec/flat-vec-new metric dim)))
+
+;; Flat building loop.
+(def- bf-loop ((vecs (map i64 f32-vec)) (n i64) (dim i64) (metric vec/VecDist)
+               (i i64) (idx vec/FlatVecIndex)) -> vec/FlatVecIndex
+  (if (>= i n) idx
+    (bf-loop vecs n dim metric (+ i 1) (vec/flat-vec-insert idx i (get vecs i)))))
+
+;; Build HNSW index from map of vectors.
+(def- build-hnsw-from-map ((vecs (map i64 f32-vec)) (n i64) (dim i64)
+                           (metric vec/VecDist) (m i64) (ef-con i64)) -> vec/HnswIndex
+  (bh-loop vecs n dim metric m ef-con 0 (vec/hnsw-new metric dim m ef-con)))
+
+;; HNSW building loop.
+(def- bh-loop ((vecs (map i64 f32-vec)) (n i64) (dim i64) (metric vec/VecDist)
+               (m i64) (ef-con i64) (i i64) (idx vec/HnswIndex)) -> vec/HnswIndex
+  (if (>= i n) idx
+    (bh-loop vecs n dim metric m ef-con (+ i 1) (vec/hnsw-insert idx (get vecs i)))))
+
+;; Compute recall: fraction of HNSW top-k that appear in exact top-k.
+(def- compute-recall ((hnsw-res (list (pair i64 f64))) (flat-res (list (pair i64 f64))))
+    -> f64
+  (let* ((k (length flat-res))
+         (hits (count-hits hnsw-res flat-res)))
+    (if (= k 0) 1.0 (/ (f64 hits) (f64 k)))))
+
+;; Count how many ids from hnsw-res appear in flat-res.
+(def- count-hits ((hnsw-res (list (pair i64 f64))) (flat-res (list (pair i64 f64)))) -> i64
+  (if (null hnsw-res) 0
+    (+ (if (id-in-list (car (car hnsw-res)) flat-res) 1 0)
+       (count-hits (cdr hnsw-res) flat-res))))
+
+;; Check if an id appears in a results list.
+(def- id-in-list ((id i64) (xs (list (pair i64 f64)))) -> bool
+  (cond
+    ((null xs) nil)
+    ((= id (car (car xs))) t)
+    (t (id-in-list id (cdr xs)))))
+
+;; Run recall test with n vectors, nq queries, dim dimensions.
+(def- test-recall ((n i64) (nq i64) (dim i64) (k i64)
+                   (m i64) (ef-con i64) (ef-search i64)
+                   (min-recall f64) (label str)) -> bool
+  (let* ((vp (gen-rand-vecs n dim 12345))
+         (vecs (car vp))
+         (st2 (cdr vp))
+         (qp (gen-rand-vecs nq dim st2))
+         (queries (car qp))
+         (flat-idx (build-flat-from-map vecs n dim (vec/VecDistL2)))
+         (hnsw-idx (build-hnsw-from-map vecs n dim (vec/VecDistL2) m ef-con))
+         (avg-recall (recall-avg hnsw-idx flat-idx queries nq k ef-search 0 0.0)))
+    (chk (cat label " Recall@" (str k) ">=" (f64->str min-recall)
+           " actual=" (f64->str avg-recall))
+      (f64> avg-recall min-recall))))
+
+;; Compute average recall across queries.
+(def- recall-avg ((hnsw vec/HnswIndex) (flat vec/FlatVecIndex) (queries (map i64 f32-vec))
+                  (nq i64) (k i64) (ef i64) (i i64) (sum f64)) -> f64
+  (if (>= i nq) (/ sum (f64 nq))
+    (let* ((q (get queries i))
+           (hr (vec/hnsw-search hnsw q k ef))
+           (fr (vec/flat-vec-search flat q k))
+           (r (compute-recall hr fr)))
+      (recall-avg hnsw flat queries nq k ef (+ i 1) (+ sum r)))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Test IVF-SQ8 Index
+;; ---------------------------------------------------------------------------
+
+;; Checks IVF-SQ8 training, incremental adds and Recall@10 on random data.
+(def- test-ivfsq8 () -> bool
+  (let* ((dim 16) (n 200) (nq 10)
+         (vp (gen-rand-vecs n dim 42))
+         (vecs (car vp))
+         (st2 (cdr vp))
+         (qp (gen-rand-vecs nq dim st2))
+         (queries (car qp))
+         (nlist 8)
+         (idx (vec/ivfsq8-train (vec/VecDistL2) dim nlist vecs n 5))
+         ;; Add all vectors
+         (idx2 (ivf-add-all idx vecs n 0))
+         (ok-cnt (= (vec/ivfsq8-count idx2) n))
+         ;; Search and check recall
+         (flat-idx (build-flat-from-map vecs n dim (vec/VecDistL2)))
+         (avg-recall (ivf-recall-avg idx2 flat-idx queries nq 10 4 0 0.0)))
+    (and (chk "IVF-SQ8 count=200" ok-cnt)
+         (chk (cat "IVF-SQ8 Recall@10>=0.5 actual=" (f64->str avg-recall))
+           (f64> avg-recall 0.5)))))
+
+;; Add all vectors to IVF-SQ8 index.
+(def- ivf-add-all ((idx vec/IvfSq8Index) (vecs (map i64 f32-vec)) (n i64) (i i64))
+    -> vec/IvfSq8Index
+  (if (>= i n) idx
+    (ivf-add-all (vec/ivfsq8-add idx i (get vecs i)) vecs n (+ i 1))))
+
+;; Compute average recall for IVF-SQ8.
+(def- ivf-recall-avg ((ivf vec/IvfSq8Index) (flat vec/FlatVecIndex) (queries (map i64 f32-vec))
+                      (nq i64) (k i64) (nprobe i64) (i i64) (sum f64)) -> f64
+  (if (>= i nq) (/ sum (f64 nq))
+    (let* ((q (get queries i))
+           (ir (vec/ivfsq8-search ivf q k nprobe))
+           (fr (vec/flat-vec-search flat q k))
+           (r (compute-recall ir fr)))
+      (ivf-recall-avg ivf flat queries nq k nprobe (+ i 1) (+ sum r)))))
+
+;; ---------------------------------------------------------------------------
+;; 8. Test AVEC binary encode/decode round-trip
+;; ---------------------------------------------------------------------------
+
+;; Build n zero bytes as a string.
+(def- zero-bytes ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (zero-bytes (fx- n 1) (strbuf-push-byte! sb 0))))
+
+;; Seal an AVEC payload body with its trailing Castagnoli CRC32C.
+(def- avec-seal ((body str)) -> str
+  (cat body (dbt/enc-u32 (dbt/crc32c body))))
+
+;; Checks AVEC encode/decode round trip and fail-closed rejection of corrupt or forged input.
+(def- test-avec-codec () -> bool
+  (let* ((idx (vec/flat-vec-new (vec/VecDistL2) 4))
+         (idx2 (vec/flat-vec-insert idx 0 (f32-vec-make 4 1.0)))
+         (encoded (vec/vec-index-encode idx2))
+         (decoded (vec/vec-index-decode encoded))
+         (ok-decode (match decoded ((res/Ok _) t) ((res/Err _) nil)))
+         (bad (cat "XXXX" (sub encoded 4 (- (len encoded) 4))))
+         (ok-corrupt (match (vec/vec-index-decode bad) ((res/Err _) t) ((res/Ok _) nil)))
+         (ok-short (match (vec/vec-index-decode "ABC") ((res/Err _) t) ((res/Ok _) nil)))
+         ;; Forged valid-CRC AVEC v2 blobs with dim=0, NaN slab lane, and Inf norm lane must fail closed.
+         (dim0-blob (avec-seal (bytes-concat (list "AVEC" (dbt/enc-u32 2) (dbt/enc-u32 0) (dbt/enc-u32 0) (dbt/enc-u32 1)
+                                                   (zero-bytes 32 (strbuf-new 32)) (zero-bytes 16 (strbuf-new 16))))))
+         (ok-dim0 (match (vec/vec-index-decode dim0-blob) ((res/Err _) t) ((res/Ok _) nil)))
+         (nan-f32 (bytes-from-tvec (f32-vec-make 1 (f64/ 0.0 0.0)) 0 1))
+         (nan-blob (avec-seal (bytes-concat (list "AVEC" (dbt/enc-u32 2) (dbt/enc-u32 0) (dbt/enc-u32 4) (dbt/enc-u32 1)
+                                                  nan-f32 (zero-bytes 28 (strbuf-new 28)) (zero-bytes 16 (strbuf-new 16))))))
+         (ok-nan (match (vec/vec-index-decode nan-blob) ((res/Err _) t) ((res/Ok _) nil)))
+         (inf-f64 (bytes-from-tvec (f64-vec-make 1 (f64/ 1.0 0.0)) 0 1))
+         (inf-blob (avec-seal (bytes-concat (list "AVEC" (dbt/enc-u32 2) (dbt/enc-u32 0) (dbt/enc-u32 4) (dbt/enc-u32 1)
+                                                  (zero-bytes 32 (strbuf-new 32)) inf-f64 (zero-bytes 8 (strbuf-new 8))))))
+         (ok-inf (match (vec/vec-index-decode inf-blob) ((res/Err _) t) ((res/Ok _) nil))))
+    (and (chk "AVEC encode/decode round-trip" ok-decode)
+         (chk "AVEC rejects corrupt magic" ok-corrupt)
+         (chk "AVEC rejects too short" ok-short)
+         (chk "AVEC rejects dim=0" ok-dim0)
+         (chk "AVEC rejects NaN slab lane" ok-nan)
+         (chk "AVEC rejects Inf norm" ok-inf))))
+
+;; ---------------------------------------------------------------------------
+;; 9. Test determinism
+;; ---------------------------------------------------------------------------
+
+;; Checks that identical insert sequences give identical answers.
+(def- test-determinism () -> bool
+  (let* ((idx1 (vec/hnsw-new (vec/VecDistL2) 4 4 10))
+         (idx2 (vec/hnsw-new (vec/VecDistL2) 4 4 10))
+         (v1 (f32-vec-make 4 0.5))
+         (v2 (f32-vec-make 4 1.0))
+         (a1 (vec/hnsw-insert (vec/hnsw-insert idx1 v1) v2))
+         (a2 (vec/hnsw-insert (vec/hnsw-insert idx2 v1) v2))
+         (q (f32-vec-make 4 0.7))
+         (r1 (vec/hnsw-search a1 q 2 10))
+         (r2 (vec/hnsw-search a2 q 2 10))
+         (ok (and (not (null r1)) (not (null r2))
+                  (= (car (car r1)) (car (car r2))))))
+    (chk "HNSW deterministic across identical seeds" ok)))
+
+;; ---------------------------------------------------------------------------
+;; 10. Dense-slab builders, batch search, metrics and persistence
+;; ---------------------------------------------------------------------------
+
+;; Ordered list of the map values 0..n-1.
+(def- map-vals ((m (map i64 f32-vec)) (i i64) (acc (list f32-vec))) -> (list f32-vec)
+  (if (< i 0) acc (map-vals m (- i 1) (cons (get m i) acc))))
+
+;; Ids of a result list.
+(def- res-ids ((xs (list (pair i64 f64)))) -> (list i64)
+  (if (null xs) nil (cons (car (car xs)) (res-ids (cdr xs)))))
+
+;; True when batch-built and sequentially-built indexes answer every query identically.
+(def- same-answers ((a vec/HnswIndex) (b vec/HnswIndex) (qs (map i64 f32-vec)) (i i64) (nq i64)) -> bool
+  (cond
+    ((>= i nq) t)
+    ((not (equal (res-ids (vec/hnsw-search a (get qs i) 10 32)) (res-ids (vec/hnsw-search b (get qs i) 10 32)))) nil)
+    (t (same-answers a b qs (+ i 1) nq))))
+
+;; True when row i of the batch result equals the single-query ids.
+(def- batch-matches ((h vec/HnswIndex) (qs (map i64 f32-vec)) (r i64-vec) (i i64) (nq i64)) -> bool
+  (cond
+    ((>= i nq) t)
+    ((not (equal (res-ids (vec/hnsw-search h (get qs i) 10 32)) (row-ids r (* i 10) 10 nil))) nil)
+    (t (batch-matches h qs r (+ i 1) nq))))
+
+;; Non-negative ids of r[off..off+k) in order.
+(def- row-ids ((r i64-vec) (off i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (<= k 0) (reverse acc)
+    (row-ids r (+ off 1) (- k 1) (if (< (i64-vec-ref r off) 0) acc (cons (i64-vec-ref r off) acc)))))
+
+;; Checks bulk HNSW build equivalence, batch search, growth after bulk build and persistence.
+(def- test-batch-build () -> bool
+  (let* ((vp (gen-rand-vecs 300 16 777))
+         (vecs (car vp))
+         (qp (gen-rand-vecs 15 16 (cdr vp)))
+         (qs (car qp))
+         (data (apply vec (map-vals vecs 299 nil)))
+         (hb (vec/hnsw-build-batch (vec/VecDistL2) 16 8 40 data))
+         (hs (build-hnsw-from-map vecs 300 16 (vec/VecDistL2) 8 40))
+         (r (vec/hnsw-search-batch hb (apply vec (map-vals qs 14 nil)) 10 32))
+         (h2 (vec/hnsw-insert hb (f32-vec-make 16 0.25)))
+         (fb (vec/flat-vec-build (vec/VecDistL2) 16 (i64-vec-from-list (list 7 8 9))
+               (vec (f32-vec-make 16 0.0) (f32-vec-make 16 1.0) (f32-vec-make 16 0.5))))
+         (fr (vec/flat-vec-search fb (f32-vec-make 16 0.6) 1)))
+    (and (chk "HNSW batch build == sequential inserts (same answers)" (same-answers hb hs qs 0 15))
+         (chk "HNSW search-batch rows == single searches" (batch-matches hb qs r 0 15))
+         (chk "HNSW insert after batch grows capacity (count 301)" (= (vec/hnsw-count h2) 301))
+         (chk "HNSW insert is persistent (old index unchanged)"
+           (and (= (vec/hnsw-count hb) 300) (same-answers hb hs qs 0 15)))
+         (chk "Flat bulk build maps slots to external ids" (and (not (null fr)) (= (car (car fr)) 9))))))
+
+;; Batch search with distances agrees with single searches; a slab swapped out and back in keeps the answers.
+(def- test-batch-dist () -> bool
+  (let* ((vp (gen-rand-vecs 250 12 515))
+         (data (apply vec (map-vals (car vp) 249 nil)))
+         (qs (apply vec (map-vals (car (gen-rand-vecs 6 12 (cdr vp))) 5 nil)))
+         (h (vec/hnsw-build-batch (vec/VecDistCosine) 12 8 40 data))
+         (pr (vec/hnsw-search-batch-dist h qs 5 64))
+         (one (vec/hnsw-search h (vec-ref qs 2) 5 64))
+         (moved (vec/hnsw-with-flat (vec/hnsw-with-flat h (f32-vec-make 0 0.0)) (vec/hnsw-flat h))))
+    (and (chk "batch-dist ids == batch ids" (equal (row-ids (car pr) 0 30 nil) (row-ids (vec/hnsw-search-batch h qs 5 64) 0 30 nil)))
+         (chk "batch-dist row 2 == single search ids" (equal (row-ids (car pr) 10 5 nil) (res-ids one)))
+         (chk "batch-dist distance == single search distance" (f64< (dabs (f64- (f64-vec-ref (cdr pr) 10) (cdr (car one)))) 1.0e-9))
+         (chk "slab round trip keeps answers" (equal (vec/hnsw-search moved (vec-ref qs 2) 5 64) one)))))
+
+;; |x|.
+(def- dabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Checks cosine HNSW, inner-product flat and bulk IVF builds on small data.
+(def- test-metrics () -> bool
+  (let* ((vp (gen-rand-vecs 200 8 99))
+         (data (apply vec (map-vals (car vp) 199 nil)))
+         (hc (vec/hnsw-build-batch (vec/VecDistCosine) 8 8 40 data))
+         (q (f32-vec-scale (vec-ref data 17) 3.0))
+         (rc (vec/hnsw-search hc q 1 32))
+         (fi (vec/flat-vec-build (vec/VecDistIP) 8 (i64-vec-from-list (list 0 1))
+               (vec (f32-vec-make 8 0.1) (f32-vec-make 8 2.0))))
+         (ri (vec/flat-vec-search fi (f32-vec-make 8 1.0) 1))
+         (iv (vec/ivfsq8-build (vec/VecDistL2) 8 4 (i64-vec-from-list (id-range 199 nil)) data 5))
+         (rv (vec/ivfsq8-search iv (vec-ref data 42) 1 4)))
+    (and (chk "Cosine HNSW finds the scaled copy at distance ~0"
+           (and (not (null rc)) (= (car (car rc)) 17) (f64< (cdr (car rc)) 1.0e-5)))
+         (chk "Inner-product flat search prefers the larger dot" (and (not (null ri)) (= (car (car ri)) 1)))
+         (chk "IVF bulk build finds an indexed vector exactly"
+           (and (not (null rv)) (= (car (car rv)) 42) (= (vec/ivfsq8-count iv) 200))))))
+
+;; Ids 0..i in order.
+(def- id-range ((i i64) (acc (list i64))) -> (list i64)
+  (if (< i 0) acc (id-range (- i 1) (cons i acc))))
+
+;; ---------------------------------------------------------------------------
+;; Main: run all tests
+;; ---------------------------------------------------------------------------
+
+;; ---------------------------------------------------------------------------
+;; 11. Pure SIMD builtins: gather-dots, beam blocks, diversity selection, flat batch
+;; ---------------------------------------------------------------------------
+
+;; f32-vec of n small integer lanes (exact f32 products and sums) from seed sd.
+(def- ivec ((n i64) (sd i64)) -> f32-vec
+  (ivec-loop (f32-vec-make n 0.0) 0 n sd))
+
+;; Fill lanes i..n-1 with (7*(i+sd) mod 15) - 7.
+(def- ivec-loop ((v !f32-vec) (i i64) (n i64) (sd i64)) -> f32-vec
+  (if (>= i n) v (ivec-loop (f32-vec-set v i (f64 (- (fxand (* (+ i sd) 7) 15) 7))) (+ i 1) n sd)))
+
+;; Reference dot of q[0..dim) with fl[o..o+dim).
+(def- ref-dot ((q f32-vec) (fl f32-vec) (o i64) (dim i64) (i i64) (acc f64)) -> f64
+  (if (>= i dim) acc (ref-dot q fl o dim (+ i 1) (f64+ acc (f64* (f32-vec-ref q i) (f32-vec-ref fl (+ o i)))))))
+
+;; True when out[0..n) equals the reference dots of q against the rows listed in ids from lane off.
+(def- dots-ok ((out f64-vec) (q f32-vec) (fl f32-vec) (dim i64) (rs i64) (ids i32-vec) (off i64) (i i64) (n i64)) -> bool
+  (cond ((>= i n) t)
+        ((not (f64= (f64-vec-ref out i) (ref-dot q fl (* (i32-vec-ref ids (+ off i)) rs) dim 0 0.0))) nil)
+        (t (dots-ok out q fl dim rs ids off (+ i 1) n))))
+
+;; Zeroed f64-vec of n lanes as a unique value.
+(def- zeros ((n i64)) -> !f64-vec
+  (f64-vec-scale (bytes-to-f64-vec (bytes-from-tvec (i64-vec-make n 0) 0 n) 0 n) 1.0))
+
+;; Gather-dot checks across dims 0..40 and 129 (stride > dim), shared-out immutability and FBIP outputs.
+(def- test-simd-dots () -> bool
+  (let* ((ids (i32-vec-from-list (list 5 0 3 3 7 1 6 2 4)))
+         (fl (ivec (* 8 131) 3))
+         (q (ivec 131 11))
+         (ok-dims (dims-ok q fl ids 0 41))
+         (shared (f64-vec-from-list (list 9.0 9.0 9.0 9.0 9.0 9.0 9.0 9.0 9.0 9.0)))
+         (r1 (f32-vec-dot-batch q fl 129 131 ids 0 9 shared))
+         (r2 (f32-vec-dot-rows q fl 129 131 2 5 shared))
+         (rows (i32-vec-from-list (list 2 3 4 5 6))))
+    (and (chk "f32-vec-dot-batch == reference across dims 0..40" ok-dims)
+         (chk "f32-vec-dot-batch 129-lane rows with stride 131" (dots-ok r1 q fl 129 131 ids 0 0 9))
+         (chk "f32-vec-dot-batch leaves lanes >= cnt" (f64= (f64-vec-ref r1 9) 9.0))
+         (chk "f32-vec-dot-rows == batch over consecutive rows" (dots-ok r2 q fl 129 131 rows 0 0 5))
+         (chk "shared out f64-vec is never mutated" (and (f64= (f64-vec-ref shared 0) 9.0) (f64= (f64-vec-ref shared 8) 9.0)))
+         (chk "f32-vec-dot-at == reference" (f64= (f32-vec-dot-at q 2 fl 131 100) (ref-dot (ivec-sub q 2 100) fl 131 100 0 0.0)))
+         (chk "unique out is updated in place" (f64= (f64-vec-ref (f32-vec-dot-batch q fl 16 131 ids 2 1 (zeros 4)) 0)
+                                                     (ref-dot q fl (* 3 131) 16 0 0.0))))))
+
+;; Lanes o..o+n-1 of v as a fresh f32-vec.
+(def- ivec-sub ((v f32-vec) (o i64) (n i64)) -> f32-vec
+  (sub-loop v o (f32-vec-make n 0.0) 0 n))
+
+;; Copy loop of ivec-sub.
+(def- sub-loop ((v f32-vec) (o i64) (d !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (>= i n) d (sub-loop v o (f32-vec-set d i (f32-vec-ref v (+ o i))) (+ i 1) n)))
+
+;; Batch dots agree with the reference for every dim in i..n-1 (rows dim lanes apart).
+(def- dims-ok ((q f32-vec) (fl f32-vec) (ids i32-vec) (i i64) (n i64)) -> bool
+  (cond ((>= i n) t)
+        ((not (dots-ok (f32-vec-dot-batch q fl i i ids 0 9 (zeros 9)) q fl i i ids 0 0 9)) nil)
+        (t (dims-ok q fl ids (+ i 1) n))))
+
+;; Beam block checks: k-smallest selection, candidate pops in ascending order, tombstone skip, sorted results.
+(def- test-simd-beam () -> bool
+  (let* (((s0 !f64-vec) (zeros 200))
+         ((s1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s0 0 5.0) 1 1.0) 2 4.0) 3 2.0) 4 3.0))
+         (ids (i32-vec-from-list (list 50 10 40 20 30)))
+         (skip (u8-vec-from-list (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+         ((s2 !f64-vec) (f64-beam-merge (f64-beam-reset s1 60 3 8) 0 ids 0 5 60 skip))
+         (c-top (f64-vec-ref s2 (+ 64 7)))
+         ((s3 !f64-vec) (f64-beam-pop s2 60))
+         (c-next (f64-vec-ref s3 (+ 64 7)))
+         (s4 (f64-beam-sort s3 60 3)))
+    (and (chk "beam keeps the 3 best non-skipped results" (and (f64= (f64-vec-ref s4 64) 1.0) (f64= (f64-vec-ref s4 66) 3.0)
+                                                             (f64= (f64-vec-ref s4 68) 4.0) (f64= (f64-vec-ref s4 65) 10.0)))
+         (chk "beam candidates include skipped payloads" (f64= c-top 10.0))
+         (chk "beam pop yields the next best candidate" (f64= c-next 20.0))
+         (chk "beam counts" (and (f64= (f64-vec-ref s4 61) 4.0) (f64= (f64-vec-ref s4 63) 3.0))))))
+
+;; Diversity selection and a full beam step on 4 points of a line (1-dim rows augmented with their squared norm):
+;; from the origin, -1 and 2 are kept and 3 is pruned behind 2; from 3, the step pops 3 and keeps {3, 2}.
+(def- test-simd-select () -> bool
+  (let* ((fl (f32-vec-from-list (list 0.0 0.0 -1.0 1.0 2.0 4.0 3.0 9.0)))
+         ((s0 !f64-vec) (zeros 100))
+         (ids (i32-vec-from-list (list 1 2 3)))
+         ((s1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set s0 0 1.0) 1 4.0) 2 9.0))
+         ((s2 !f64-vec) (f64-beam-sort (f64-beam-merge (f64-beam-reset s1 10 3 0) 0 ids 0 3 10 (u8-vec-make 0 0)) 10 3))
+         ((g !i32-vec) (i32-vec-make 8 0))
+         (g1 (f32-vec-rng-select g 0 3 s2 10 0.0 fl 1 2 0))
+         ((t0 !f64-vec) (zeros 200))
+         ((t1 !f64-vec) (f64-vec-set (f64-beam-reset t0 40 2 8) 99 1.0))
+         (q (f32-vec-from-list (list -6.0 1.0)))
+         (sv (i32-vec-from-list (list 0 1 2 3)))
+         (t2 (f32-beam-step t1 40 q fl 2 sv 0 4 (u8-vec-make 0 0) 100)))
+    (and (chk "rng-select keeps 1 and 2 but prunes 3 behind 2" (and (= (i32-vec-ref g1 0) 2) (= (i32-vec-ref g1 1) 1)
+                                                                   (= (i32-vec-ref g1 2) 2)))
+         (chk "beam step pops the nearest row and keeps the 2 best" (and (f64= (f64-vec-ref t2 39) 3.0)
+                                                                        (f64= (f64-vec-ref t2 45) 2.0))))))
+
+;; Flat batch search returns the same ids as single searches.
+(def- test-flat-batch () -> bool
+  (let* ((vp (gen-rand-vecs 700 12 4242))
+         (data (apply vec (map-vals (car vp) 699 nil)))
+         (fb (vec/flat-vec-build (vec/VecDistL2) 12 (i64-vec-from-list (id-range 699 nil)) data))
+         (qs (apply vec (map-vals (car (gen-rand-vecs 70 12 (cdr vp))) 69 nil)))
+         (r (vec/flat-vec-search-batch fb qs 5)))
+    (chk "flat batch rows == single searches" (flat-rows-ok fb qs r 0))))
+
+;; Row i of the flat batch result equals the single-query ids for every query from i.
+(def- flat-rows-ok ((fb vec/FlatVecIndex) (qs (vec f32-vec)) (r i64-vec) (i i64)) -> bool
+  (cond ((>= i (len qs)) t)
+        ((not (equal (res-ids (vec/flat-vec-search fb (vec-ref qs i) 5)) (row-ids r (* i 5) 5 nil))) nil)
+        (t (flat-rows-ok fb qs r (+ i 1)))))
+
+;; Inserting into a FlatVecIndex built with empty (implicit 0..n-1) ids must materialize 0..n-1 without OOB.
+(def- test-flat-implicit-ids-insert () -> bool
+  (let* ((d (vec (f32-vec-from-list (list 1.0 0.0)) (f32-vec-from-list (list 0.0 1.0))))
+         (ix0 (vec/flat-vec-build (vec/VecDistL2) 2 (i64-vec-make 0 0) d))
+         (ix1 (vec/flat-vec-insert ix0 99 (f32-vec-from-list (list 2.0 0.0))))
+         (res (vec/flat-vec-search ix1 (f32-vec-from-list (list 2.0 0.0)) 3)))
+    (and (chk "implicit-id insert count == 3" (= (vec/flat-vec-count ix1) 3))
+         (chk "implicit-id insert ids == (99 0 1)" (equal (res-ids res) (list 99 0 1)))
+         (chk "implicit-id insert dists == (0 1 5)"
+              (and (f64< (dabs (f64- (cdr (at res 0)) 0.0)) 1.0e-5)
+                   (f64< (dabs (f64- (cdr (at res 1)) 1.0)) 1.0e-5)
+                   (f64< (dabs (f64- (cdr (at res 2)) 5.0)) 1.0e-5))))))
+
+;; Finite f32 L2 queries above FLT_MAX/2 must not overflow query forms to -Inf/NaN in flat, IVF-SQ8, or HNSW search.
+(def- test-l2-large-query-no-overflow () -> bool
+  (let* ((v0 (f32-vec-from-list (list 0.0 0.0 0.0 0.0)))
+         (v1 (f32-vec-from-list (list 1.0 0.0 0.0 0.0)))
+         (v2 (f32-vec-from-list (list -1.0 0.0 0.0 0.0)))
+         (data (vec v0 v1 v2))
+         (ids (i64-vec-from-list (list 10 20 30)))
+         (q (f32-vec-from-list (list 3.0e38 0.0 0.0 0.0)))
+         (qs (vec q))
+         (flat (vec/flat-vec-build (vec/VecDistL2) 4 ids data))
+         (fr (vec/flat-vec-search flat q 3))
+         (fb (vec/flat-vec-search-batch flat qs 3))
+         (ivf0 (vec/ivfsq8-train-vec (vec/VecDistL2) 4 2 data 2))
+         (ivf (vec/ivfsq8-add (vec/ivfsq8-add (vec/ivfsq8-add ivf0 10 v0) 20 v1) 30 v2))
+         (ir (vec/ivfsq8-search ivf q 3 2))
+         (ir-sm (vec/ivfsq8-search ivf (f32-vec-from-list (list 2.0 0.0 0.0 0.0)) 3 2))
+         (ib (vec/ivfsq8-search-batch ivf qs 3 2))
+         (hnsw (vec/hnsw-build-batch (vec/VecDistL2) 4 8 16 data))
+         (hr (vec/hnsw-search hnsw q 3 16))
+         (hb (vec/hnsw-search-batch hnsw qs 3 16))
+         (bm (vec/hnsw-bitmap-from-pred 3 (lambda ((u i64)) t)))
+         (hf (vec/hnsw-search-filtered-bitmap hnsw q 3 16 (car bm) (cdr bm))))
+    (and (chk "flat L2 large query returns all 3 in order" (equal (res-ids fr) (list 20 10 30)))
+         (chk "flat L2 large query dists finite > 1e76"
+              (and (f64> (cdr (at fr 0)) 1.0e76) (f64> (cdr (at fr 1)) 1.0e76) (f64> (cdr (at fr 2)) 1.0e76)))
+         (chk "flat L2 large batch returns all 3 in order" (equal (row-ids fb 0 3 nil) (list 20 10 30)))
+         (chk "ivfsq8 L2 large query returns all 3 in order" (equal (res-ids ir) (list 20 10 30)))
+         (chk "ivfsq8 L2 large query dists finite > 1e76"
+              (and (f64> (cdr (at ir 0)) 1.0e76) (f64> (cdr (at ir 1)) 1.0e76) (f64> (cdr (at ir 2)) 1.0e76)))
+         (chk "ivfsq8 L2 exact dists == (1 4 9)"
+              (and (f64< (dabs (f64- (cdr (at ir-sm 0)) 1.0)) 1.0e-5)
+                   (f64< (dabs (f64- (cdr (at ir-sm 1)) 4.0)) 1.0e-5)
+                   (f64< (dabs (f64- (cdr (at ir-sm 2)) 9.0)) 1.0e-5)))
+         (chk "ivfsq8 L2 large batch returns all 3 in order" (equal (row-ids ib 0 3 nil) (list 20 10 30)))
+         (chk "hnsw L2 large query returns all 3 in order" (equal (res-ids hr) (list 1 0 2)))
+         (chk "hnsw L2 large batch returns all 3 in order" (equal (row-ids hb 0 3 nil) (list 1 0 2)))
+         (chk "hnsw L2 large filtered returns all 3 in order" (equal (res-ids hf) (list 1 0 2))))))
+
+;; Relative error check for finite f64 distances: |got - want| <= tol * max(1.0, |want|).
+(def- rel-close ((got f64) (want f64) (tol f64)) -> bool
+  (and (f64= (f64- got got) 0.0)
+       (not (f64> (dabs (f64- got want)) (f64* tol (if (f64> (dabs want) 1.0) (dabs want) 1.0))))))
+
+;; Check that all (id . dist) results match exact f64 L2 squared distances within relative tolerance tol.
+(def- res-match-l2 ((res (list (pair i64 f64))) (data (vec f32-vec)) (ids i64-vec) (q f32-vec) (qn f64) (tol f64)) -> bool
+  (if (null res)
+    t
+    (let* ((p (car res))
+           (slot
+             (cond
+               ((fx= (i64-vec-len ids) 0) (car p))
+               ((fx= (car p) 10) 0)
+               ((fx= (car p) 20) 1)
+               (t 2)))
+           (x (vec-ref data slot))
+           (want (vec/vec-dist-l2sq x q (f32-vec-dot x x) qn)))
+      (and (rel-close (cdr p) want tol) (res-match-l2 (cdr res) data ids q qn tol)))))
+
+;; Large-product L2 overflow guard (|x_i * q_i| > FLT_MAX), 2^43 unscale check, and dim-12 SIMD parity on Flat/IVF/HNSW.
+(def- test-l2-large-product-no-overflow () -> bool
+  (let* ((v0 (f32-vec-from-list (list 0.0 0.0 0.0 0.0)))
+         (v1 (f32-vec-from-list (list 2.0 0.0 0.0 0.0)))
+         (v2 (f32-vec-from-list (list -2.0 0.0 0.0 0.0)))
+         (data (vec v0 v1 v2))
+         (ids (i64-vec-from-list (list 10 20 30)))
+         (q38 (f32-vec-from-list (list 3.0e38 0.0 0.0 0.0)))
+         (q43 (f32-vec-from-list (list 8796093022208.0 0.0 0.0 0.0)))
+         (qn38 (f32-vec-dot q38 q38))
+         (qn43 (f32-vec-dot q43 q43))
+         (flat (vec/flat-vec-build (vec/VecDistL2) 4 ids data))
+         (fr38 (vec/flat-vec-search flat q38 3))
+         (fr43 (vec/flat-vec-search flat q43 3))
+         (ivf0 (vec/ivfsq8-train-vec (vec/VecDistL2) 4 2 data 2))
+         (ivf (vec/ivfsq8-add (vec/ivfsq8-add (vec/ivfsq8-add ivf0 10 v0) 20 v1) 30 v2))
+         (ir38 (vec/ivfsq8-search ivf q38 3 2))
+         (ir43 (vec/ivfsq8-search ivf q43 3 2))
+         ;; Dim-12 vectors exercise 8-wide SIMD f32 loop + f64 tail in rt_w1d_f32_dots and f32-vec-dot-at
+         (d0 (f32-vec-from-list (list 0.8 -0.6 0.5 -0.7 0.9 -0.4 0.6 -0.8 0.3 -0.5 0.7 -0.2)))
+         (d1 (f32-vec-from-list (list -0.7 0.5 -0.8 0.6 -0.4 0.9 -0.5 0.7 -0.6 0.4 -0.3 0.8)))
+         (d2 (f32-vec-from-list (list 0.2 0.3 -0.1 0.4 -0.2 0.1 0.3 -0.2 0.5 -0.1 0.2 0.1)))
+         (d12 (vec d0 d1 d2))
+         (q12 (f32-vec-from-list (list 3.0e38 -2.5e38 2.8e38 -2.9e38 3.0e38 -2.2e38 2.7e38 -3.0e38 2.1e38 -2.4e38 2.6e38 -1.9e38)))
+         (q12-43 (f32-vec-from-list (list 8796093022208.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (qn12 (f32-vec-dot q12 q12))
+         (qn12-43 (f32-vec-dot q12-43 q12-43))
+         (f12 (vec/flat-vec-build (vec/VecDistL2) 12 ids d12))
+         (f12r (vec/flat-vec-search f12 q12 3))
+         (h12 (vec/hnsw-build-batch (vec/VecDistL2) 12 8 16 d12))
+         (h12r (vec/hnsw-search h12 q12 3 16))
+         (h12-43 (vec/hnsw-search h12 q12-43 3 16))
+         (h12bd (vec/hnsw-search-batch-dist h12 (vec q12) 3 16))
+         (e0 (i64-vec-make 0 0))
+         ;; Pin flat-vec-insert max-n guard and imin max-n capacity clamp (dim=16777216 -> fw=16777224, max-n=1)
+         (big-v (f32-vec-make 16777216 0.0))
+         (big0 (vec/flat-vec-new (vec/VecDistL2) 16777216))
+         (big1 (vec/flat-vec-insert big0 10 big-v))
+         (big2 (vec/flat-vec-insert big1 20 big-v)))
+    (and (chk "flat x=+-2 q=3e38 order" (equal (res-ids fr38) (list 20 10 30)))
+         (chk "flat x=+-2 q=3e38 dists == 9e76" (res-match-l2 fr38 data ids q38 qn38 1.0e-15))
+         (chk "flat q=2^43 exact unscaled dists" (res-match-l2 fr43 data ids q43 qn43 1.0e-14))
+         (chk "ivfsq8 x=+-2 q=3e38 order" (equal (res-ids ir38) (list 20 10 30)))
+         (chk "ivfsq8 x=+-2 q=3e38 dists == 9e76" (res-match-l2 ir38 data ids q38 qn38 1.0e-15))
+         (chk "ivfsq8 q=2^43 exact unscaled dists" (res-match-l2 ir43 data ids q43 qn43 1.0e-14))
+         (chk "flat dim-12 q=3e38 exact f64 parity" (res-match-l2 f12r d12 ids q12 qn12 1.0e-15))
+         (chk "hnsw dim-12 q=3e38 exact f64 parity" (res-match-l2 h12r d12 e0 q12 qn12 1.0e-15))
+         (chk "hnsw dim-12 q=2^43 exact unscaled dists" (res-match-l2 h12-43 d12 e0 q12-43 qn12-43 1.0e-14))
+         (chk "hnsw dim-12 batch-dist q=3e38 finite"
+              (let* ((u0 (i64-vec-ref (car h12bd) 0))
+                     (x0 (vec-ref d12 u0)))
+                (rel-close (f64-vec-ref (cdr h12bd) 0) (vec/vec-dist-l2sq x0 q12 (f32-vec-dot x0 x0) qn12) 1.0e-15)))
+         (chk "flat-vec-insert imin max-n cap & max-n guard"
+              (and (= (vec/flat-vec-count big1) 1) (= (vec/flat-vec-count big2) 1))))))
+
+;; Prescaled L2 norm-weight check: q = (2^41, 0) (sc = 0.5), x = (0, 2^30) has ||x||^2 / ||q||^2 = 2^-22,
+;; verifying Flat, IVF-SQ8, and HNSW match exact f64 vec-dist-l2sq (kills sc*0.5 -> 0.5 in qform-search).
+(def- test-l2-prescale-norm-weight () -> bool
+  (let* ((z (f32-vec-from-list (list 0.0 0.0)))
+         (x (f32-vec-from-list (list 0.0 1073741824.0)))
+         (q (f32-vec-from-list (list 2199023255552.0 0.0)))
+         (qn (f32-vec-dot q q))
+         (data (vec z x))
+         (ids (i64-vec-from-list (list 10 20)))
+         (e0 (i64-vec-make 0 0))
+         (flat (vec/flat-vec-build (vec/VecDistL2) 2 ids data))
+         (fr (vec/flat-vec-search flat q 2))
+         (ivf0 (vec/ivfsq8-train-vec (vec/VecDistL2) 2 2 data 2))
+         (ivf (vec/ivfsq8-add (vec/ivfsq8-add ivf0 10 z) 20 x))
+         (ir (vec/ivfsq8-search ivf q 2 2))
+         (hnsw (vec/hnsw-build-batch (vec/VecDistL2) 2 8 16 data))
+         (hr (vec/hnsw-search hnsw q 2 16)))
+    (and (chk "flat q=(2^41,0) x=(0,2^30) exact f64 L2" (and (= (len fr) 2) (res-match-l2 fr data ids q qn 1.0e-12)))
+         (chk "ivfsq8 q=(2^41,0) x=(0,2^30) exact f64 L2" (and (= (len ir) 2) (res-match-l2 ir data ids q qn 1.0e-12)))
+         (chk "hnsw q=(2^41,0) x=(0,2^30) exact f64 L2" (and (= (len hr) 2) (res-match-l2 hr data e0 q qn 1.0e-12))))))
+
+;; Verify batch-dist row off..off+k-1 matches single-query (id . dist) list with exact ids and f64= distances.
+(def- batch-dist-row-eq ((ids i64-vec) (ds f64-vec) (off i64) (k i64) (single (list (pair i64 f64)))) -> bool
+  (cond
+    ((fx<= k 0) (null single))
+    ((null single) (and (fx< (i64-vec-ref ids off) 0) (batch-dist-row-eq ids ds (fx+ off 1) (fx- k 1) nil)))
+    (t (let ((p (car single)))
+         (and (fx= (i64-vec-ref ids off) (car p))
+              (f64= (f64-vec-ref ds off) (cdr p))
+              (batch-dist-row-eq ids ds (fx+ off 1) (fx- k 1) (cdr single)))))))
+
+;; Check hnsw-search-batch-dist matches hnsw-search on every query row for metric m.
+(def- batch-dist-metric-ok ((m vec/VecDist) (data (vec f32-vec)) (qs (vec f32-vec)) (k i64) (ef i64)) -> bool
+  (let* ((ix (vec/hnsw-build-batch m 8 8 16 data))
+         (pr (vec/hnsw-search-batch-dist ix qs k ef))
+         (ids (car pr))
+         (ds (cdr pr)))
+    (and (batch-dist-row-eq ids ds 0 k (vec/hnsw-search ix (vec-ref qs 0) k ef))
+         (batch-dist-row-eq ids ds k k (vec/hnsw-search ix (vec-ref qs 1) k ef))
+         (batch-dist-row-eq ids ds (fx* 2 k) k (vec/hnsw-search ix (vec-ref qs 2) k ef)))))
+
+;; Dim-8 HNSW batch-dist rescaling parity vs single-query hnsw-search across L2, Cosine, and IP.
+(def- test-hnsw-batch-dist-rescale () -> bool
+  (let* ((d0 (f32-vec-from-list (list 1.0e19 -0.25e19 0.25e19 -0.25e19 0.25e19 -0.25e19 0.25e19 -0.25e19)))
+         (d1 (f32-vec-from-list (list -1.0e19 0.5e19 -0.25e19 0.25e19 -0.25e19 0.25e19 -0.25e19 0.25e19)))
+         (d2 (f32-vec-from-list (list 1.25e19 -0.5e19 0.5e19 -0.25e19 0.25e19 -0.25e19 0.25e19 -0.25e19)))
+         (d3 (f32-vec-from-list (list 0.25e19 0.5e19 -0.5e19 0.5e19 -0.25e19 0.25e19 -0.25e19 0.25e19)))
+         (data (vec d0 d1 d2 d3))
+         (q0 (f32-vec-from-list (list 1.0e30 -1.0e30 0.5e30 -0.5e30 0.25e30 -0.25e30 0.75e30 -0.75e30)))
+         (q1 (f32-vec-from-list (list -1.0e25 0.5e25 -0.25e25 0.75e25 -0.5e25 0.25e25 -0.75e25 0.5e25)))
+         (q2 (f32-vec-from-list (list 1.0 -0.5 0.25 -0.75 0.5 -0.25 0.75 -0.5)))
+         (qs (vec q0 q1 q2)))
+    (and (chk "hnsw batch-dist dim-8 rescale L2 == single" (batch-dist-metric-ok (vec/VecDistL2) data qs 3 16))
+         (chk "hnsw batch-dist dim-8 rescale Cosine == single" (batch-dist-metric-ok (vec/VecDistCosine) data qs 3 16))
+         (chk "hnsw batch-dist dim-8 rescale IP == single" (batch-dist-metric-ok (vec/VecDistIP) data qs 3 16)))))
+
+;; Build n deterministic vectors and custom external ids (including negative and extreme i61 ids).
+(def- mk-flat-vecs ((i i64) (n i64) (dim i64) (st i64) (vs (!vec f32-vec)) (ids !i64-vec))
+    -> (pair (vec f32-vec) i64-vec)
+  (if (fx>= i n) (cons vs ids)
+    (let* ((pr (gen-rand-vec dim st))
+           (id (cond ((fx= i 0) (dbt/DB-I61-MIN)) ((fx= i 1) -1) ((fx= i 2) (dbt/DB-I61-MAX)) (t (fx+ 1000 (fx* i 7))))))
+      (mk-flat-vecs (fx+ i 1) n dim (cdr pr) (vec-set vs i (car pr)) (i64-vec-set ids i id)))))
+
+;; Insert vs[i..end) with ids[i..end) into FlatVecIndex ix incrementally.
+(def- flat-ins-range ((ix vec/FlatVecIndex) (vs (vec f32-vec)) (ids i64-vec) (i i64) (end i64)) -> vec/FlatVecIndex
+  (if (fx>= i end) ix
+    (flat-ins-range (vec/flat-vec-insert ix (i64-vec-ref ids i) (vec-ref vs i)) vs ids (fx+ i 1) end)))
+
+;; Exact equality of two (id . dist) search result lists.
+(def- res-exact-eq ((a (list (pair i64 f64))) (b (list (pair i64 f64)))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t (and (fx= (car (car a)) (car (car b))) (f64= (cdr (car a)) (cdr (car b))) (res-exact-eq (cdr a) (cdr b))))))
+
+;; Check i64-vec equality across lanes i..n-1.
+(def- i64v-eq ((a i64-vec) (b i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil)
+    (t (i64v-eq a b (fx+ i 1) n))))
+
+;; Verify incremental chunked FlatVecIndex matches bulk flat-vec-build on search, batch search, codec, and persistence.
+(def- flat-chunked-metric-ok ((m vec/VecDist) (vs (vec f32-vec)) (ids i64-vec) (qs (vec f32-vec)) (dim i64)) -> bool
+  (let* ((n (len vs))
+         (bulk (vec/flat-vec-build m dim ids vs))
+         (s31 (flat-ins-range (vec/flat-vec-new m dim) vs ids 0 31))
+         (s32 (flat-ins-range s31 vs ids 31 32))
+         (s64 (flat-ins-range s32 vs ids 32 64))
+         (bulk32 (vec/flat-vec-build m dim (slice-i64 ids 0 32 (i64-vec-make 32 0)) (slice-f32-vec vs 0 32 nil)))
+         (bulk64 (vec/flat-vec-build m dim (slice-i64 ids 0 64 (i64-vec-make 64 0)) (slice-f32-vec vs 0 64 nil)))
+         (s70 (flat-ins-range s64 vs ids 64 70))
+         (inc (flat-ins-range s70 vs ids 70 n))
+         (enc-b (vec/vec-index-encode bulk))
+         (enc-i (vec/vec-index-encode inc))
+         (dec-ok (match (vec/vec-index-decode enc-i)
+                   ((res/Ok d) (and (fx= (vec/flat-vec-count d) n)
+                                    (res-exact-eq (vec/flat-vec-search d (vec-ref qs 0) 10)
+                                                  (vec/flat-vec-search bulk (vec-ref qs 0) 10))))
+                   ((res/Err _) nil)))
+         (b-batch (vec/flat-vec-search-batch bulk qs 8))
+         (i-batch (vec/flat-vec-search-batch inc qs 8))
+         ;; Also test mixed base (40 rows, implicit empty ids) + 100 overlay inserts!
+         (base-vs (slice-f32-vec vs 0 40 nil))
+         (mix0 (vec/flat-vec-build m dim (i64-vec-make 0 0) base-vs))
+         (mix1 (flat-ins-range mix0 vs ids 40 n))
+         (mix-ids (patch-prefix-ids ids 0 40 (i64-vec-make n 0)))
+         (mix-ref (vec/flat-vec-build m dim mix-ids vs))
+         (mix-enc-ok (equal (vec/vec-index-encode mix1) (vec/vec-index-encode mix-ref)))
+         (mix-s-ok (res-exact-eq (vec/flat-vec-search mix1 (vec-ref qs 1) 12)
+                                 (vec/flat-vec-search mix-ref (vec-ref qs 1) 12))))
+    (and (fx= (vec/flat-vec-count s31) 31)
+         (fx= (vec/flat-vec-count s32) 32)
+         (fx= (vec/flat-vec-count s64) 64)
+         (fx= (vec/flat-vec-count s70) 70)
+         (fx= (vec/flat-vec-count inc) n)
+         ;; Earlier snapshots stay persistent, keep rows in the overlay (structurally distinct from bulk), and encode identically.
+         (not (equal s32 bulk32))
+         (not (equal s64 bulk64))
+         (equal (vec/vec-index-encode s31)
+                (vec/vec-index-encode (vec/flat-vec-build m dim (slice-i64 ids 0 31 (i64-vec-make 31 0)) (slice-f32-vec vs 0 31 nil))))
+         (equal (vec/vec-index-encode s32) (vec/vec-index-encode bulk32))
+         (equal (vec/vec-index-encode s64) (vec/vec-index-encode bulk64))
+         (equal enc-b enc-i)
+         dec-ok
+         (res-exact-eq (vec/flat-vec-search inc (vec-ref qs 0) 10) (vec/flat-vec-search bulk (vec-ref qs 0) 10))
+         (i64v-eq b-batch i-batch 0 (i64-vec-len b-batch))
+         mix-enc-ok
+         mix-s-ok)))
+
+;; Slice vs[i..end) into a new (vec f32-vec).
+(def- slice-f32-vec ((vs (vec f32-vec)) (i i64) (end i64) (acc (list f32-vec))) -> (vec f32-vec)
+  (if (fx>= i end) (apply vec (reverse acc)) (slice-f32-vec vs (fx+ i 1) end (cons (vec-ref vs i) acc))))
+
+;; Slice ids[i..end) into affine dst.
+(def- slice-i64 ((ids i64-vec) (i i64) (end i64) (dst !i64-vec)) -> i64-vec
+  (if (fx>= i end) dst (slice-i64 ids (fx+ i 1) end (i64-vec-set dst i (i64-vec-ref ids i)))))
+
+;; Fill dst[0..base-n) with implicit 0..base-n-1 and dst[base-n..n) with ids[base-n..n).
+(def- patch-prefix-ids ((ids i64-vec) (i i64) (base-n i64) (dst !i64-vec)) -> i64-vec
+  (if (fx>= i (i64-vec-len ids)) dst
+    (patch-prefix-ids ids (fx+ i 1) base-n (i64-vec-set dst i (if (fx< i base-n) i (i64-vec-ref ids i))))))
+
+;; Build nq query vectors for multi-block (>64) batch search parity checks.
+(def- mk-flat-qs ((i i64) (nq i64) (dim i64) (st i64) (out (!vec f32-vec))) -> (vec f32-vec)
+  (if (fx>= i nq) out
+    (let ((pr (gen-rand-vec dim st)))
+      (mk-flat-qs (fx+ i 1) nq dim (cdr pr) (vec-set out i (car pr))))))
+
+;; Insert 64 high-dim vectors into FlatVecIndex (row 0 uses v2, rows 31 and 63 use v1 with ids 7777/8888, others use v0).
+(def- flat-ins-big64 ((ix vec/FlatVecIndex) (v0 f32-vec) (v1 f32-vec) (v2 f32-vec) (i i64)) -> vec/FlatVecIndex
+  (if (fx>= i 64) ix
+    (let* ((v (cond ((fx= i 0) v2) ((or (fx= i 31) (fx= i 63)) v1) (t v0)))
+           (id (cond ((fx= i 31) 7777) ((fx= i 63) 8888) (t (fx+ 1000 i)))))
+      (flat-ins-big64 (vec/flat-vec-insert ix id v) v0 v1 v2 (fx+ i 1)))))
+
+;; Regression: flat-concat-chunks merging past Alien's 64 MiB string cap (dim=524280, fw=524288, 64 rows = 128 MiB).
+(def- test-flat-insert-over-64mib () -> bool
+  (let* ((dim 524280)
+         (v0 (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 1.0) 524279 2.0))
+         (v1 (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 3.0) 524279 -1.0))
+         (v2 (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 2.0) 524279 -1.0))
+         (ix64 (flat-ins-big64 (vec/flat-vec-new (vec/VecDistL2) dim) v0 v1 v2 0))
+         (ix65 (vec/flat-vec-insert ix64 9999 v0))
+         (res (vec/flat-vec-search ix64 v1 3))
+         (exp (list (cons 7777 0.0) (cons 8888 0.0) (cons 1000 1.0)))
+         (bres (vec/flat-vec-search-batch ix64 (vec v1) 3)))
+    (and (fx= (vec/flat-vec-count ix64) 64)
+         (fx= (vec/flat-vec-count ix65) 64)
+         (res-exact-eq res exp)
+         (fx= (i64-vec-len bres) 3)
+         (fx= (i64-vec-ref bres 0) 7777)
+         (fx= (i64-vec-ref bres 1) 8888)
+         (fx= (i64-vec-ref bres 2) 1000))))
+
+;; Regression test: binary-counter chunked flat-vec-insert exact parity across L2, Cosine, IP (150 rows + 70 queries).
+(def- test-flat-insert-chunked-overlay () -> bool
+  (let* ((dim 8) (n 150)
+         (pr (mk-flat-vecs 0 n dim 24680 (vec-make n (f32-vec-make dim 0.0)) (i64-vec-make n 0)))
+         (vs (car pr)) (ids (cdr pr))
+         (qs (mk-flat-qs 0 70 dim 97531 (vec-make 70 (f32-vec-make dim 0.0)))))
+    (and (chk "flat-vec-insert chunked L2 exact parity + persistence" (flat-chunked-metric-ok (vec/VecDistL2) vs ids qs dim))
+         (chk "flat-vec-insert chunked Cosine exact parity + persistence" (flat-chunked-metric-ok (vec/VecDistCosine) vs ids qs dim))
+         (chk "flat-vec-insert chunked IP exact parity + persistence" (flat-chunked-metric-ok (vec/VecDistIP) vs ids qs dim))
+         (chk "flat-vec-insert >64 MiB chunk merge (dim=524280, n=64)" (test-flat-insert-over-64mib)))))
+
+;; Add n high-dim vectors into IvfSq8Index with ids 100..100+n-1 (lane 0 = i*10.0 on row 5, else 0.0).
+(def- ivf-add-high ((ix vec/IvfSq8Index) (v0 f32-vec) (v1 f32-vec) (i i64) (n i64)) -> vec/IvfSq8Index
+  (if (fx>= i n) ix
+    (ivf-add-high (vec/ivfsq8-add ix (fx+ 100 i) (if (fx= i 5) v1 v0)) v0 v1 (fx+ i 1) n)))
+
+;; Regression: hnsw-insert high-dim capacity clamp + max-n stop, ivfsq8-add adaptive batch + chunk-lane cap past
+;; 134,217,724 total lanes, and vec-index-encode exact 64 MiB wire-size boundary (fit vs fail-closed "").
+(def- test-high-dim-caps () -> bool
+  (let* ((d16 16777208)
+         (va (f32-vec-set (f32-vec-make d16 0.0) 0 1.0))
+         (vb (f32-vec-set (f32-vec-make d16 0.0) 0 10.0))
+         (h0 (vec/hnsw-new (vec/VecDistL2) d16 4 8))
+         (h2 (vec/hnsw-insert (vec/hnsw-insert h0 va) vb))
+         (h3 (vec/hnsw-insert h2 va))
+         (hr (vec/hnsw-search h2 vb 1 8))
+         (h-ok (and (fx= (vec/hnsw-count h2) 2) (fx= (vec/hnsw-count h3) 2)
+                    (fx= (len hr) 1) (fx= (car (car hr)) 1)))
+         (i0 (vec/ivfsq8-train-vec (vec/VecDistL2) d16 1 (vec va) 1))
+         (i9 (ivf-add-high i0 va vb 0 9))
+         (ir (vec/ivfsq8-search i9 vb 1 1))
+         (i-ok (and (fx= (vec/ivfsq8-count i9) 9) (fx= (len ir) 1) (fx= (car (car ir)) 105)))
+         (d-ok 8388592) (d-ov 8388600)
+         (v-ok (f32-vec-set (f32-vec-make d-ok 0.0) 0 2.0))
+         (v-ov (f32-vec-set (f32-vec-make d-ov 0.0) 0 2.0))
+         (f-ok (vec/flat-vec-insert (vec/flat-vec-insert (vec/flat-vec-new (vec/VecDistL2) d-ok) 11 v-ok) 22 v-ok))
+         (f-ov (vec/flat-vec-insert (vec/flat-vec-insert (vec/flat-vec-new (vec/VecDistL2) d-ov) 11 v-ov) 22 v-ov))
+         (e-ok (vec/vec-index-encode f-ok))
+         (e-ov (vec/vec-index-encode f-ov))
+         (dec-ok (match (vec/vec-index-decode e-ok)
+                   ((res/Ok fx) (fx= (vec/flat-vec-count fx) 2))
+                   ((res/Err _) nil))))
+    (and (chk "hnsw-insert high-dim clamp & max-n stop" h-ok)
+         (chk "ivfsq8-add high-dim adaptive batch & chunk cap" i-ok)
+         (chk "vec-index-encode exact <=64 MiB boundary round-trip" (and (fx= (len e-ok) 67108856) dec-ok))
+         (chk "vec-index-encode >64 MiB returns empty string" (equal e-ov "")))))
+
+;; Build 16 distinct shared dim-1024 cluster vectors for multi-list IVF-SQ8 cap verification.
+(def- mk-ivf-protos ((i i64) (acc (!vec f32-vec))) -> (vec f32-vec)
+  (if (fx>= i 16) acc
+    (mk-ivf-protos (fx+ i 1) (vec-set acc i (f32-vec-set (f32-vec-make 1024 0.0) i 10.0)))))
+
+;; Fill n rows of a shared-prototype dim-1024 IVF dataset, placing target vt at slot 1996.
+(def- mk-ivf-big-data ((i i64) (n i64) (ps (vec f32-vec)) (vt f32-vec) (out (!vec f32-vec))) -> (vec f32-vec)
+  (if (fx>= i n) out
+    (mk-ivf-big-data (fx+ i 1) n ps vt (vec-set out i (if (fx= i 1996) vt (vec-ref ps (fxand i 15)))))))
+
+;; Fill sequential external ids 0..n-1.
+(def- mk-seq-ids ((i i64) (n i64) (out !i64-vec)) -> i64-vec
+  (if (fx>= i n) out (mk-seq-ids (fx+ i 1) n (i64-vec-set out i i))))
+
+;; Insert n distinct 4-d vectors into HnswIndex sequentially.
+(def- hnsw-seq-m2 ((ix vec/HnswIndex) (i i64) (n i64)) -> vec/HnswIndex
+  (if (fx>= i n) ix
+    (hnsw-seq-m2 (vec/hnsw-insert ix (f32-vec-set (f32-vec-make 4 0.0) (fxand i 3) (f64 (fx+ i 1)))) (fx+ i 1) n)))
+
+;; Exact cap pins: AVEC +8 B over 64 MiB, per-list IVF-SQ8 >2^25 total lanes & single over-cap list,
+;; hnsw-build-batch +18 lanes past i32 graph cap, 300 sequential m=2 inserts, and huge ef-con guard.
+(def- test-cap-pins () -> bool
+  (let* ((v-av (f32-vec-set (f32-vec-make 16777200 0.0) 0 3.0))
+         (f-av (vec/flat-vec-insert (vec/flat-vec-new (vec/VecDistL2) 16777200) 7 v-av))
+         (av-ok (equal (vec/vec-index-encode f-av) ""))
+         (ps (mk-ivf-protos 0 (vec-make 16 (f32-vec-make 0 0.0))))
+         (vt (f32-vec-set (f32-vec-set (f32-vec-make 1024 0.0) 0 10.0) 1 0.5))
+         (d32k (mk-ivf-big-data 0 32514 ps vt (vec-make 32514 (vec-ref ps 0))))
+         (id32k (mk-seq-ids 0 32514 (i64-vec-make 32514 0)))
+         (ivf-ok-ix (vec/ivfsq8-build (vec/VecDistL2) 1024 16 id32k d32k 1))
+         (ivf-r (vec/ivfsq8-search ivf-ok-ix vt 1 16))
+         (ivf-big-ok (and (fx= (vec/ivfsq8-count ivf-ok-ix) 32514) (fx= (len ivf-r) 1) (fx= (car (car ivf-r)) 1996)))
+         (v1k (f32-vec-set (f32-vec-make 1024 0.0) 0 1.0))
+         (ivf-ov (vec/ivfsq8-build (vec/VecDistL2) 1024 1 (i64-vec-make 130056 0) (vec-make 130056 v1k) 0))
+         (v1 (f32-vec-make 1 1.0))
+         (hb-ov (vec/hnsw-build-batch (vec/VecDistL2) 1 255 8 (vec-make 262138 v1)))
+         (hm2 (hnsw-seq-m2 (vec/hnsw-new (vec/VecDistL2) 4 2 16) 0 300))
+         (hm2-q (f32-vec-set (f32-vec-make 4 0.0) 3 300.0))
+         (hm2-r (vec/hnsw-search hm2 hm2-q 1 16))
+         (hm2-ok (and (fx= (vec/hnsw-count hm2) 300) (fx= (len hm2-r) 1) (fx= (car (car hm2-r)) 299)))
+         (v4a (f32-vec-set (f32-vec-make 4 0.0) 0 1.0))
+         (v4b (f32-vec-set (f32-vec-make 4 0.0) 0 9.0))
+         (he (vec/hnsw-insert (vec/hnsw-insert (vec/hnsw-new (vec/VecDistL2) 4 4 20000000) v4a) v4b))
+         (her (vec/hnsw-search he v4b 1 8))
+         (heb (vec/hnsw-build-batch (vec/VecDistL2) 4 4 20000000 (vec v4a v4b)))
+         (ef-ok (and (fx= (vec/hnsw-count he) 2) (fx= (len her) 1) (fx= (car (car her)) 1)
+                     (fx= (vec/hnsw-count heb) 2))))
+    (and (chk "vec-index-encode 1-row +8 B over 64 MiB returns empty" av-ok)
+         (chk "ivfsq8-build dim=1024 n=32514 (>2^25 total lanes) builds & searches id 1996" ivf-big-ok)
+         (chk "ivfsq8-build single over-cap list (n=130056 dim=1024) fails closed" (fx= (vec/ivfsq8-count ivf-ov) 0))
+         (chk "hnsw-build-batch +18 lanes past i32 graph cap (m=255 n=262138) fails closed" (fx= (vec/hnsw-count hb-ov) 0))
+         (chk "hnsw-insert 300 sequential m=2 inserts" hm2-ok)
+         (chk "hnsw-insert/build-batch huge ef-con=20000000 clamped safely" ef-ok))))
+
+;; Index (1-based) of the first failing group of oks, or 0 when all pass.
+(def- first-fail ((oks (list bool)) (i i64)) -> i64
+  (cond ((null oks) 0) ((car oks) (first-fail (cdr oks) (+ i 1))) (t i)))
+
+;; Runs every vector test group; returns 0 only when all pass (else the first failing group's index).
+(def main () -> i64
+  (first-fail
+    (list (test-distances) (test-flat-index) (test-hnsw-basic) (test-hnsw-delete) (test-hnsw-filtered)
+          (test-recall 500 20 16 10 8 50 32 0.80 "HNSW-500x16d") (test-ivfsq8) (test-avec-codec) (test-determinism)
+          (test-batch-build) (test-metrics) (test-simd-dots) (test-simd-beam) (test-simd-select) (test-flat-batch) (test-batch-dist)
+          (test-flat-implicit-ids-insert) (test-l2-large-query-no-overflow) (test-l2-large-product-no-overflow)
+          (test-l2-prescale-norm-weight) (test-hnsw-batch-dist-rescale) (test-flat-insert-chunked-overlay)
+          (test-high-dim-caps) (test-cap-pins))
+    1))
+
+;; Runner entry: the VECTOR_SUITE_OK marker when every group passes, else the first failing group.
+(def suite () -> str
+  (let ((r (main))) (if (= r 0) "VECTOR_SUITE_OK" (cat "FAIL group " (str r)))))

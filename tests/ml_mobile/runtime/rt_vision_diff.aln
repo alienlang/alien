@@ -1,0 +1,547 @@
+;;; tests/ml_mobile/runtime/rt_vision_diff.aln -- Pure-Alien Wave 6 vision single-op differential tester.
+;;; Replaces hosted diff-ops in tests/ml_mobile/runtime/vision_harness.c, executing all 8 vision op families
+;;; through the white-box mini_env bridge against ref_vision.aln vectors.
+
+(module rt_vision_diff
+  (import rt_ffi_common :as fc)
+  (import rt_mini_diff :as md)
+  (export cmd-diff-ops)
+
+  (extern-c c-exec-image "ampk_exec_image_encode" ((m c-ptr)) -> i32)
+  (extern-c c-vis-ws-size "ampk_wb_vis_ws_size" ((s u32)) -> u64)
+  (extern-c c-vis-resize-raw "ampk_vis_resize"
+            ((arch u32) (s u32) (ws c-ptr) (ws-sz u64) (row c-ptr) (ctx c-ptr)
+             (w u32) (h u32) (out c-ptr)) -> i32)
+
+  ;; Callback returning base + y * stride from 16-byte row context {base, stride}.
+  (def- vis-row-cb ((ctx int) (y i64) (scratch int)) -> int (!ffi)
+    (ffi-ptr-add (ffi-read-ptr ctx 0) (fx* y (ffi-read-i64 ctx 8))))
+
+  ;; Bounds-check and run ampk_vis_resize with Pure-Alien workspace and row callback.
+  (def- c-vis-resize ((arch i64) (s i64) (rgb int) (w i64) (h i64) (stride i64) (out int)) -> i64 (!ffi)
+    (if (or (= rgb 0) (= out 0) (fx<= s 0) (fx> s 4096) (fx<= w 0) (fx<= h 0)
+            (fx> w 4096) (fx> h 4096) (fx< stride (fx* 3 w)) (fx> stride 1048576))
+      (md/k-err-arg)
+      (let ((wsz (c-vis-ws-size s)))
+        (if (<= wsz 0)
+          (md/k-err-arg)
+          (let ((ws (fc/xalloc wsz)) (ctx (fc/xalloc 16)))
+            (if (or (= ws 0) (= ctx 0))
+              (progn (fc/xfree ctx) (fc/xfree ws) 3)
+              (progn
+                (ffi-write-ptr ctx 0 rgb)
+                (ffi-write-i64 ctx 8 stride)
+                (let ((rc (c-vis-resize-raw arch s ws wsz
+                                            (ffi-callback vis-row-cb ((ctx c-ptr) (y u32) (scratch c-ptr)) -> c-ptr)
+                                            ctx w h out)))
+                  (fc/xfree ctx)
+                  (fc/xfree ws)
+                  rc))))))))
+
+  ;; Pack one PLAN op record in Pure Alien and execute it via image_encode.
+  (def- c-vis-exec-op ((e int) (op i64) (fl i64) (n-ops i64) (vs int) (ints int) (f0-bits i64)) -> i64 (!ffi)
+    (if (not (fx= (md/mini-write-op e op fl n-ops vs ints f0-bits) 0))
+      (let ((m (md/mini-program e 2))) (if (= m 0) (md/k-err-arg) (c-exec-image m)))
+      (md/k-err-arg)))
+
+  ;; Mirrored vision diff-ops opcodes, flags, and META offsets (pinned in vision_harness.c).
+  ;; AMPK_OP_LAYERNORM opcode (3).
+  (def- op-layernorm () -> i64 3)
+  ;; AMPK_OP_GELU opcode (11).
+  (def- op-gelu () -> i64 11)
+  ;; AMPK_OP_IMAGE_NORM opcode (30).
+  (def- op-image-norm () -> i64 30)
+  ;; AMPK_OP_PATCH_EMBED opcode (31).
+  (def- op-patch-embed () -> i64 31)
+  ;; AMPK_OP_CLS_PREPEND opcode (32).
+  (def- op-cls-prepend () -> i64 32)
+  ;; AMPK_OP_POOL opcode (33).
+  (def- op-pool () -> i64 33)
+  ;; AMPK_OP_L2_NORM opcode (34).
+  (def- op-l2-norm () -> i64 34)
+  ;; AMPK_OPF_QUANT_A8_32 flag (1).
+  (def- opf-quant-a8 () -> i64 1)
+  ;; AMPK_OPF_BIAS flag (4).
+  (def- opf-bias () -> i64 4)
+  ;; AMPK_M_MODEL_KIND META byte offset (0).
+  (def- m-kind () -> i64 0)
+  ;; AMPK_M_ARCH META byte offset (4).
+  (def- m-arch () -> i64 4)
+  ;; AMPK_M_EMBED META byte offset (44).
+  (def- m-embed () -> i64 44)
+  ;; AMPK_M_HEADS META byte offset (52).
+  (def- m-heads () -> i64 52)
+  ;; AMPK_M_KV_HEADS META byte offset (56).
+  (def- m-kv-heads () -> i64 56)
+  ;; AMPK_M_HEAD_DIM META byte offset (60).
+  (def- m-head-dim () -> i64 60)
+  ;; AMPK_M_T_SRC META byte offset (88).
+  (def- m-t-src () -> i64 88)
+  ;; AMPK_M_IMAGE_SIZE META byte offset (96).
+  (def- m-image-size () -> i64 96)
+  ;; AMPK_M_EMBEDDING_OUT META byte offset (100).
+  (def- m-emb-out () -> i64 100)
+  ;; AMPK_M_PATCH_SIZE META byte offset (156).
+  (def- m-patch-size () -> i64 156)
+
+  ;; Initialize mini_env with the vision META fields required by single-op IMAGE_ENCODE execution.
+  (def- vis-init ((e int) (arch i64) (s i64) (ps i64) (emb i64) (tsrc i64) (heads i64) (hd i64) (out-d i64)) -> i64 (!ffi)
+    (progn
+      (md/mini-init e)
+      (md/mini-meta32 e (m-kind) (md/k-kind-vision))
+      (md/mini-meta32 e (m-arch) arch)
+      (md/mini-meta32 e (m-image-size) s)
+      (md/mini-meta32 e (m-patch-size) ps)
+      (md/mini-meta32 e (m-embed) emb)
+      (md/mini-meta32 e (m-t-src) tsrc)
+      (md/mini-meta32 e (m-heads) heads)
+      (md/mini-meta32 e (m-kv-heads) heads)
+      (md/mini-meta32 e (m-head-dim) hd)
+      (md/mini-meta32 e (m-emb-out) out-d)
+      0))
+
+  ;; Differential RESIZE case: arch s w h stride <rgb h*stride> <want 3*s*s>.
+  (def- diff-resize ((buf int) (blen i64) (cur int) (okp int)) -> bool (!io !ffi)
+    (let* ((arch (md/tok-next-u32 buf blen cur okp))
+           (ok1 (md/ok-p okp))
+           (s (md/tok-next-u32 buf blen cur okp))
+           (ok2 (and ok1 (md/ok-p okp)))
+           (w (md/tok-next-u32 buf blen cur okp))
+           (ok3 (and ok2 (md/ok-p okp)))
+           (h (md/tok-next-u32 buf blen cur okp))
+           (ok4 (and ok3 (md/ok-p okp)))
+           (stride (md/tok-next-u32 buf blen cur okp))
+           (ok5 (and ok4 (md/ok-p okp))))
+      (cond
+        ((not ok5) nil)
+        ((or (fx< s 1) (fx> s 4096) (fx< w 1) (fx> w 4096) (fx< h 1) (fx> h 4096)
+             (fx< stride (fx* 3 w)) (fx> stride 1048576)
+             (fx> (fx* stride h) blen) (fx> (fx* 3 (fx* s s)) blen))
+         (md/bad-bounds "RESIZE"))
+        (t
+         (let* ((in-n (fx* stride h))
+               (out-n (fx* 3 (fx* s s)))
+               (rgb (fc/xalloc in-n))
+               (want (fc/xalloc out-n))
+               (out (fc/xalloc out-n))
+               (ok (and (not (= rgb 0)) (not (= want 0)) (not (= out 0))
+                        (md/read-hex-u8s buf blen cur okp rgb in-n)
+                        (md/read-hex-u8s buf blen cur okp want out-n)
+                        (progn
+                          (md/fill-bytes out 165 out-n)
+                          (let ((rc (c-vis-resize arch s rgb w h stride out)))
+                            (and (md/check-rc "RESIZE" rc 0)
+                                 (md/check-u8-exact "RESIZE" out want out-n)))))))
+          (fc/xfree rgb)
+          (fc/xfree want)
+          (fc/xfree out)
+          ok)))))
+
+  ;; Differential IMAGE_NORM case: arch s <rgb 3*s*s> <want 3*s*s f32 bits>.
+  (def- diff-image-norm ((buf int) (blen i64) (cur int) (okp int) (e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
+    (let* ((arch (md/tok-next-u32 buf blen cur okp))
+           (ok1 (md/ok-p okp))
+           (s (md/tok-next-u32 buf blen cur okp))
+           (ok2 (and ok1 (md/ok-p okp))))
+      (cond
+        ((not ok2) nil)
+        ((or (fx< s 1) (fx> s 512)) (md/bad-bounds "IMAGE_NORM"))
+        (t
+         (vis-init e arch s 1 32 1 1 32 32)
+          (let* ((n (fx* 3 (fx* s s)))
+                 (b0 (md/mini-add-buf e n pp))
+                 (pi (ffi-read-ptr pp 0))
+                 (b1 (md/mini-add-buf e (fx* 4 n) pp))
+                 (po (ffi-read-ptr pp 0)))
+            (if (or (fx< b0 0) (fx< b1 0))
+              nil
+              (let* ((want (fc/xalloc (fx* 4 n)))
+                     (ok (and (not (= want 0))
+                              (md/read-hex-u8s buf blen cur okp pi n)
+                              (md/read-hex-u32s buf blen cur okp want n)
+                              (let ((v0 (md/bview e b0 1 n)) (v1 (md/bview e b1 1 (fx* 4 n))))
+                                (and (fx>= v0 0) (fx>= v1 0)
+                                     (progn
+                                       (md/write-u32-2 vs v0 v1)
+                                       (md/write-u32-6 ints 0 0 0 0 0 0)
+                                       (and (md/check-rc "IMAGE_NORM" (c-vis-exec-op e (op-image-norm) 0 2 vs ints 0) 0)
+                                            (md/check-u32-bits "IMAGE_NORM" po want n))))))))
+                (fc/xfree want)
+                ok)))))))
+
+  ;; Differential PATCH_EMBED case: s ps n emb bias exp_rc <img> <w> [<bias>] [<want>].
+  (def- diff-patch-embed ((buf int) (blen i64) (cur int) (okp int) (e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
+    (let* ((s (md/tok-next-u32 buf blen cur okp))
+           (ok1 (md/ok-p okp))
+           (ps (md/tok-next-u32 buf blen cur okp))
+           (ok2 (and ok1 (md/ok-p okp)))
+           (n (md/tok-next-u32 buf blen cur okp))
+           (ok3 (and ok2 (md/ok-p okp)))
+           (emb (md/tok-next-u32 buf blen cur okp))
+           (ok4 (and ok3 (md/ok-p okp)))
+           (bias (md/tok-next-u32 buf blen cur okp))
+           (ok5 (and ok4 (md/ok-p okp)))
+           (exp-rc (md/tok-next-i32 buf blen cur okp))
+           (ok6 (and ok5 (md/ok-p okp))))
+      (cond
+        ((not ok6) nil)
+        ((or (fx< s 1) (fx> s 1024) (fx< ps 1) (fx> ps s) (not (fx= (fxmod s ps) 0))
+             (fx< n 1) (fx> n (fx* (fx/ s ps) (fx/ s ps)))
+             (fx< emb 1) (fx> emb 4096) (fx> (fx* 12 (fx* ps ps)) 131072))
+         (md/bad-bounds "PATCH_EMBED"))
+        (t
+         (vis-init e 7 s ps emb n 1 32 emb)
+          (let* ((img-n (fx* 3 (fx* s s)))
+                 (out-n (fx* n emb))
+                 (k (fx* 3 (fx* ps ps)))
+                 (w-n (fx* k emb))
+                 (b0 (md/mini-add-buf e (fx* 4 img-n) pp))
+                 (pi (ffi-read-ptr pp 0))
+                 (b1 (md/mini-add-buf e (fx* 4 out-n) pp))
+                 (po (ffi-read-ptr pp 0))
+                 (tw (md/mini-add-ten e (md/k-dt-f32) k emb (fx* 4 w-n) pp))
+                 (pw (ffi-read-ptr pp 0))
+                 (tb (if (not (fx= bias 0)) (md/mini-add-ten e (md/k-dt-f32) emb 1 (fx* 4 emb) pp) 0))
+                 (pb (if (not (fx= bias 0)) (ffi-read-ptr pp 0) 0)))
+            (if (or (fx< b0 0) (fx< b1 0) (fx< tw 0) (fx< tb 0))
+              nil
+              (let* ((want (fc/xalloc (fx* 4 out-n)))
+                     (ok (and (not (= want 0))
+                              (md/read-hex-u32s buf blen cur okp pi img-n)
+                              (md/read-hex-u32s buf blen cur okp pw w-n)
+                              (or (fx= bias 0) (md/read-hex-u32s buf blen cur okp pb emb))
+                              (or (not (fx= exp-rc 0)) (md/read-hex-u32s buf blen cur okp want out-n))
+                              (let ((v0 (md/bview e b0 1 (fx* 4 img-n)))
+                                    (v1 (md/tview e tw emb (fx* 4 k)))
+                                    (v2 (md/bview e b1 n (fx* 4 emb)))
+                                    (v3 (if (not (fx= bias 0)) (md/tview e tb 1 (fx* 4 emb)) 0)))
+                                (and (fx>= v0 0) (fx>= v1 0) (fx>= v2 0) (fx>= v3 0)
+                                     (progn
+                                       (md/write-u32-4 vs v0 v1 v2 v3)
+                                       (md/write-u32-6 ints n 0 0 0 0 0)
+                                       (let ((rc (c-vis-exec-op e (op-patch-embed)
+                                                                (if (not (fx= bias 0)) (opf-bias) 0)
+                                                                (if (not (fx= bias 0)) 4 3) vs ints 0)))
+                                         (and (md/check-rc "PATCH_EMBED" rc exp-rc)
+                                              (or (not (fx= exp-rc 0)) (md/check-u32-bits "PATCH_EMBED" po want out-n))))))))))
+                (fc/xfree want)
+                ok)))))))
+
+  ;; Differential CLS_PREPEND case: n emb <in n*emb> <cls emb> <want (n+1)*emb>.
+  (def- diff-cls ((buf int) (blen i64) (cur int) (okp int) (e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
+    (let* ((n (md/tok-next-u32 buf blen cur okp))
+           (ok1 (md/ok-p okp))
+           (emb (md/tok-next-u32 buf blen cur okp))
+           (ok2 (and ok1 (md/ok-p okp))))
+      (cond
+        ((not ok2) nil)
+        ((or (fx< n 1) (fx> n 65536) (fx< emb 1) (fx> emb 4096)) (md/bad-bounds "CLS_PREPEND"))
+        (t
+         (vis-init e 8 32 8 emb (fx+ n 1) 1 32 emb)
+          (let* ((in-n (fx* n emb))
+                 (out-n (fx* (fx+ n 1) emb))
+                 (b0 (md/mini-add-buf e (fx* 4 in-n) pp))
+                 (pi (ffi-read-ptr pp 0))
+                 (b1 (md/mini-add-buf e (fx* 4 out-n) pp))
+                 (po (ffi-read-ptr pp 0))
+                 (tc (md/mini-add-ten e (md/k-dt-f32) emb 1 (fx* 4 emb) pp))
+                 (pc (ffi-read-ptr pp 0)))
+            (if (or (fx< b0 0) (fx< b1 0) (fx< tc 0))
+              nil
+              (let* ((want (fc/xalloc (fx* 4 out-n)))
+                     (ok (and (not (= want 0))
+                              (md/read-hex-u32s buf blen cur okp pi in-n)
+                              (md/read-hex-u32s buf blen cur okp pc emb)
+                              (md/read-hex-u32s buf blen cur okp want out-n)
+                              (let ((v0 (md/bview e b0 n (fx* 4 emb)))
+                                    (v1 (md/tview e tc 1 (fx* 4 emb)))
+                                    (v2 (md/bview e b1 (fx+ n 1) (fx* 4 emb))))
+                                (and (fx>= v0 0) (fx>= v1 0) (fx>= v2 0)
+                                     (progn
+                                       (md/write-u32-3 vs v0 v1 v2)
+                                       (md/write-u32-6 ints n 0 0 0 0 0)
+                                       (and (md/check-rc "CLS_PREPEND" (c-vis-exec-op e (op-cls-prepend) 0 3 vs ints 0) 0)
+                                            (md/check-u32-bits "CLS_PREPEND" po want out-n))))))))
+                (fc/xfree want)
+                ok)))))))
+
+  ;; Differential POOL mode 2 (MAP attention probe) case.
+  (def- diff-pool-map ((buf int) (blen i64) (cur int) (okp int) (e int) (vs int) (ints int) (pp int)
+                       (tsrc i64) (wd i64) (exp-rc i64) (sc i64)) -> bool (!io !ffi)
+    (let* ((kv-n (fx* tsrc wd))
+           (tq (md/mini-add-ten e (md/k-dt-f32) wd 1 (fx* 4 wd) pp))
+           (pq (ffi-read-ptr pp 0))
+           (bk (md/mini-add-buf e (fx* 4 kv-n) pp))
+           (pk (ffi-read-ptr pp 0))
+           (bv (md/mini-add-buf e (fx* 4 kv-n) pp))
+           (pv (ffi-read-ptr pp 0))
+           (bo (md/mini-add-buf e (fx* 4 wd) pp))
+           (po (ffi-read-ptr pp 0)))
+      (if (or (fx< tq 0) (fx< bk 0) (fx< bv 0) (fx< bo 0))
+        nil
+        (let* ((want (fc/xalloc (fx* 4 wd)))
+               (ok (and (not (= want 0))
+                        (md/read-hex-u32s buf blen cur okp pq wd)
+                        (md/read-hex-u32s buf blen cur okp pk kv-n)
+                        (md/read-hex-u32s buf blen cur okp pv kv-n)
+                        (or (not (fx= exp-rc 0)) (md/read-hex-u32s buf blen cur okp want wd))
+                        (let ((v0 (md/tview e tq 1 (fx* 4 wd))) (v1 (md/bview e bk tsrc (fx* 4 wd)))
+                              (v2 (md/bview e bv tsrc (fx* 4 wd))) (v3 (md/bview e bo 1 (fx* 4 wd))))
+                          (and (fx>= v0 0) (fx>= v1 0) (fx>= v2 0) (fx>= v3 0)
+                               (progn
+                                 (md/write-u32-4 vs v0 v1 v2 v3)
+                                 (md/write-u32-6 ints 2 0 0 0 0 0)
+                                 (let ((rc (c-vis-exec-op e (op-pool) 0 4 vs ints sc)))
+                                   (and (md/check-rc "POOL mode 2" rc exp-rc)
+                                        (or (not (fx= exp-rc 0)) (md/check-u32-bits "POOL" po want wd))))))))))
+          (fc/xfree want)
+          ok))))
+
+  ;; Differential POOL case (modes 0/1/2): mode tsrc heads hd exp_rc scale_bits.
+  (def- diff-pool ((buf int) (blen i64) (cur int) (okp int) (e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
+    (let* ((mode (md/tok-next-u32 buf blen cur okp))
+           (ok1 (md/ok-p okp))
+           (tsrc (md/tok-next-u32 buf blen cur okp))
+           (ok2 (and ok1 (md/ok-p okp)))
+           (heads (md/tok-next-u32 buf blen cur okp))
+           (ok3 (and ok2 (md/ok-p okp)))
+           (hd (md/tok-next-u32 buf blen cur okp))
+           (ok4 (and ok3 (md/ok-p okp)))
+           (exp-rc (md/tok-next-i32 buf blen cur okp))
+           (ok5 (and ok4 (md/ok-p okp)))
+           (sc (md/tok-next-hex32 buf blen cur okp))
+           (ok6 (and ok5 (md/ok-p okp))))
+      (cond
+        ((not ok6) nil)
+        ((or (fx> mode 2) (fx< tsrc 1) (fx> tsrc 4096) (fx< heads 1) (fx> heads 128) (fx< hd 1) (fx> hd 256))
+         (md/bad-bounds "POOL"))
+        (t
+         (let ((wd (fx* heads hd)))
+          (vis-init e 7 32 8 wd tsrc heads hd wd)
+          (if (fx= mode 2)
+            (diff-pool-map buf blen cur okp e vs ints pp tsrc wd exp-rc sc)
+            (let* ((in-n (fx* tsrc wd))
+                   (ba (md/mini-add-buf e (fx* 4 in-n) pp))
+                   (pa (ffi-read-ptr pp 0))
+                   (bo (md/mini-add-buf e (fx* 4 wd) pp))
+                   (po (ffi-read-ptr pp 0)))
+              (if (or (fx< ba 0) (fx< bo 0))
+                nil
+                (let* ((want (fc/xalloc (fx* 4 wd)))
+                       (ok (and (not (= want 0))
+                                (md/read-hex-u32s buf blen cur okp pa in-n)
+                                (or (not (fx= exp-rc 0)) (md/read-hex-u32s buf blen cur okp want wd))
+                                (let ((v0 (md/bview e ba tsrc (fx* 4 wd))) (v1 (md/bview e bo 1 (fx* 4 wd))))
+                                  (and (fx>= v0 0) (fx>= v1 0)
+                                       (progn
+                                         (md/write-u32-2 vs v0 v1)
+                                         (md/write-u32-6 ints mode 0 0 0 0 0)
+                                         (let ((rc (c-vis-exec-op e (op-pool) 0 2 vs ints 0)))
+                                           (and (md/check-rc (cat "POOL mode " (str mode)) rc exp-rc)
+                                                (or (not (fx= exp-rc 0)) (md/check-u32-bits "POOL" po want wd))))))))))
+                  (fc/xfree want)
+                  ok)))))))))
+
+  ;; Differential L2_NORM case: n exp_rc inplace <in n> [<want n>].
+  (def- diff-l2 ((buf int) (blen i64) (cur int) (okp int) (e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
+    (let* ((n (md/tok-next-u32 buf blen cur okp))
+           (ok1 (md/ok-p okp))
+           (exp-rc (md/tok-next-i32 buf blen cur okp))
+           (ok2 (and ok1 (md/ok-p okp)))
+           (inpl (md/tok-next-u32 buf blen cur okp))
+           (ok3 (and ok2 (md/ok-p okp))))
+      (cond
+        ((not ok3) nil)
+        ((or (fx< n 1) (fx> n 262144)) (md/bad-bounds "L2_NORM"))
+        (t
+         (vis-init e 7 32 8 n 1 1 32 n)
+          (let* ((b0 (md/mini-add-buf e (fx* 4 n) pp))
+                 (pi (ffi-read-ptr pp 0))
+                 (b1 (if (not (fx= inpl 0)) b0 (md/mini-add-buf e (fx* 4 n) pp)))
+                 (po (if (not (fx= inpl 0)) pi (ffi-read-ptr pp 0))))
+            (if (or (fx< b0 0) (fx< b1 0))
+              nil
+              (let* ((want (fc/xalloc (fx* 4 n)))
+                     (ok (and (not (= want 0))
+                              (md/read-hex-u32s buf blen cur okp pi n)
+                              (or (not (fx= exp-rc 0)) (md/read-hex-u32s buf blen cur okp want n))
+                              (let* ((v0 (md/bview e b0 1 (fx* 4 n)))
+                                     (v1 (if (not (fx= inpl 0)) v0 (md/bview e b1 1 (fx* 4 n)))))
+                                (and (fx>= v0 0) (fx>= v1 0)
+                                     (progn
+                                       (md/write-u32-2 vs v0 v1)
+                                       (md/write-u32-6 ints n 0 0 0 0 0)
+                                       (let ((rc (c-vis-exec-op e (op-l2-norm) 0 2 vs ints 0)))
+                                         (and (md/check-rc "L2_NORM" rc exp-rc)
+                                              (or (not (fx= exp-rc 0)) (md/check-u32-bits "L2_NORM" po want n))))))))))
+                (fc/xfree want)
+                ok)))))))
+
+  ;; Differential GELU case: variant rows n exp_rc <in rows*n> [<want rows*n>].
+  (def- diff-gelu ((buf int) (blen i64) (cur int) (okp int) (e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
+    (let* ((vr (md/tok-next-u32 buf blen cur okp))
+           (ok1 (md/ok-p okp))
+           (rows (md/tok-next-u32 buf blen cur okp))
+           (ok2 (and ok1 (md/ok-p okp)))
+           (n (md/tok-next-u32 buf blen cur okp))
+           (ok3 (and ok2 (md/ok-p okp)))
+           (exp-rc (md/tok-next-i32 buf blen cur okp))
+           (ok4 (and ok3 (md/ok-p okp))))
+      (cond
+        ((not ok4) nil)
+        ((or (fx< rows 1) (fx> rows 65536) (fx< n 1) (fx> n 65536) (fx> (fx* rows n) 262144))
+         (md/bad-bounds "GELU"))
+        (t
+         (vis-init e 7 32 8 n rows 1 32 n)
+          (let* ((tot (fx* rows n))
+                 (b0 (md/mini-add-buf e (fx* 4 tot) pp))
+                 (pi (ffi-read-ptr pp 0))
+                 (b1 (md/mini-add-buf e (fx* 4 tot) pp))
+                 (po (ffi-read-ptr pp 0)))
+            (if (or (fx< b0 0) (fx< b1 0))
+              nil
+              (let* ((want (fc/xalloc (fx* 4 tot)))
+                     (ok (and (not (= want 0))
+                              (md/read-hex-u32s buf blen cur okp pi tot)
+                              (or (not (fx= exp-rc 0)) (md/read-hex-u32s buf blen cur okp want tot))
+                              (let ((v0 (md/bview e b0 rows (fx* 4 n))) (v1 (md/bview e b1 rows (fx* 4 n))))
+                                (and (fx>= v0 0) (fx>= v1 0)
+                                     (progn
+                                       (md/write-u32-2 vs v0 v1)
+                                       (md/write-u32-6 ints n vr 0 0 0 0)
+                                       (let ((rc (c-vis-exec-op e (op-gelu) 0 2 vs ints 0)))
+                                         (and (md/check-rc "GELU" rc exp-rc)
+                                              (or (not (fx= exp-rc 0)) (md/check-u32-bits "GELU" po want tot))))))))))
+                (fc/xfree want)
+                ok)))))))
+
+  ;; Differential LAYERNORM case: dim rows quant exp_rc eps_bits <in> <w> <b> [<want f32 or A8 bytes>].
+  (def- diff-layernorm ((buf int) (blen i64) (cur int) (okp int) (e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
+    (let* ((dim (md/tok-next-u32 buf blen cur okp))
+           (ok1 (md/ok-p okp))
+           (rows (md/tok-next-u32 buf blen cur okp))
+           (ok2 (and ok1 (md/ok-p okp)))
+           (q (md/tok-next-u32 buf blen cur okp))
+           (ok3 (and ok2 (md/ok-p okp)))
+           (exp-rc (md/tok-next-i32 buf blen cur okp))
+           (ok4 (and ok3 (md/ok-p okp)))
+           (eps (md/tok-next-hex32 buf blen cur okp))
+           (ok5 (and ok4 (md/ok-p okp))))
+      (cond
+        ((not ok5) nil)
+        ((or (fx< dim 1) (fx> dim 65536) (fx< rows 1) (fx> rows 65536)
+             (fx> (fx* rows dim) 262144)
+             (and (not (fx= q 0)) (not (fx= (fxmod dim 32) 0))))
+         (md/bad-bounds "LAYERNORM"))
+        (t
+         (vis-init e 7 32 8 dim rows 1 32 dim)
+          (let* ((in-n (fx* rows dim))
+                 (orb (if (not (fx= q 0)) (fx* (fx/ dim 32) (md/k-a8-32-bytes)) (fx* 4 dim)))
+                 (out-b (fx* orb rows))
+                 (b0 (md/mini-add-buf e (fx* 4 in-n) pp))
+                 (pi (ffi-read-ptr pp 0))
+                 (b1 (md/mini-add-buf e out-b pp))
+                 (po (ffi-read-ptr pp 0))
+                 (tw (md/mini-add-ten e (md/k-dt-f32) dim 1 (fx* 4 dim) pp))
+                 (pw (ffi-read-ptr pp 0))
+                 (tb (md/mini-add-ten e (md/k-dt-f32) dim 1 (fx* 4 dim) pp))
+                 (pb (ffi-read-ptr pp 0)))
+            (if (or (fx< b0 0) (fx< b1 0) (fx< tw 0) (fx< tb 0))
+              nil
+              (let* ((want (fc/xalloc out-b))
+                     (ok (and (not (= want 0))
+                              (md/read-hex-u32s buf blen cur okp pi in-n)
+                              (md/read-hex-u32s buf blen cur okp pw dim)
+                              (md/read-hex-u32s buf blen cur okp pb dim)
+                              (or (not (fx= exp-rc 0))
+                                  (if (not (fx= q 0))
+                                    (md/read-hex-u8s buf blen cur okp want out-b)
+                                    (md/read-hex-u32s buf blen cur okp want in-n)))
+                              (let ((v0 (md/bview e b0 rows (fx* 4 dim))) (v1 (md/tview e tw 1 (fx* 4 dim)))
+                                    (v2 (md/bview e b1 rows orb)) (v3 (md/tview e tb 1 (fx* 4 dim))))
+                                (and (fx>= v0 0) (fx>= v1 0) (fx>= v2 0) (fx>= v3 0)
+                                     (progn
+                                       (md/write-u32-4 vs v0 v1 v2 v3)
+                                       (md/write-u32-6 ints dim 0 0 0 0 0)
+                                       (let* ((fl (fxor (opf-bias) (if (not (fx= q 0)) (opf-quant-a8) 0)))
+                                              (rc (c-vis-exec-op e (op-layernorm) fl 4 vs ints eps)))
+                                         (and (md/check-rc "LAYERNORM" rc exp-rc)
+                                              (or (not (fx= exp-rc 0))
+                                                  (if (not (fx= q 0))
+                                                    (md/check-u8-exact "LAYERNORM_A8" po want out-b)
+                                                    (md/check-u32-bits "LAYERNORM" po want in-n)))))))))))
+                (fc/xfree want)
+                ok)))))))
+
+  ;; Dispatch one named vision differential op case.
+  (def- dispatch-vision-op ((op str) (buf int) (blen i64) (cur int) (okp int) (e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
+    (cond
+      ((equal op "RESIZE") (diff-resize buf blen cur okp))
+      ((equal op "IMAGE_NORM") (diff-image-norm buf blen cur okp e vs ints pp))
+      ((equal op "PATCH_EMBED") (diff-patch-embed buf blen cur okp e vs ints pp))
+      ((equal op "CLS_PREPEND") (diff-cls buf blen cur okp e vs ints pp))
+      ((equal op "POOL") (diff-pool buf blen cur okp e vs ints pp))
+      ((equal op "L2_NORM") (diff-l2 buf blen cur okp e vs ints pp))
+      ((equal op "GELU") (diff-gelu buf blen cur okp e vs ints pp))
+      ((equal op "LAYERNORM") (diff-layernorm buf blen cur okp e vs ints pp))
+      (t nil)))
+
+  ;; Run cases i..count-1 from the loaded vector buffer, failing closed on truncation, invalid opcode, or mismatch.
+  (def- run-cases-loop ((i i64) (cnt i64) (buf int) (blen i64) (cur int) (okp int) (e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
+    (cond
+      ((fx>= i cnt)
+       (if (md/tok-eof-p buf blen cur)
+         t
+         (progn (print-err "[FAIL] vision diff-ops trailing tokens after COUNT") nil)))
+      ((md/tok-eof-p buf blen cur)
+       (progn
+         (print-err (bytes-concat (list "[FAIL] vision diff-ops truncated at case " (str i) "/" (str cnt))))
+         nil))
+      (t
+       (let ((op (md/tok-next-word buf blen cur)))
+         (cond
+           ((equal op "")
+            (progn
+              (print-err (bytes-concat (list "[FAIL] vision diff-ops invalid op token at case " (str i) "/" (str cnt))))
+              nil))
+           ((dispatch-vision-op op buf blen cur okp e vs ints pp)
+            (run-cases-loop (fx+ i 1) cnt buf blen cur okp e vs ints pp))
+           (t
+            (progn
+              (print-err (bytes-concat (list "[FAIL] vision diff-ops failed at case " (str i) " (" op ")")))
+              nil)))))))
+
+  ;; Execute vision diff-ops vector file at path; returns 0 on bit-exact pass, 1 on failure.
+  (def cmd-diff-ops ((path str)) -> i64 (!io !ffi)
+    (let* ((rd (md/slurp-seekable-fd path))
+           (buf (car rd))
+           (blen (cdr rd)))
+      (if (or (= buf 0) (fx<= blen 0))
+        (progn (print-err (cat "[FAIL] cannot open " path)) 1)
+        (let* ((cur (fc/xalloc 8))
+               (okp (fc/xalloc 4))
+               (vs (fc/xalloc 24))
+               (ints (fc/xalloc 24))
+               (pp (fc/xalloc 8))
+               (env (md/mini-new))
+               (rc
+                 (if (or (= cur 0) (= okp 0) (= vs 0) (= ints 0) (= pp 0) (= env 0))
+                   1
+                   (let* ((hdr (md/tok-next-word buf blen cur))
+                          (cnt (md/tok-next-i32 buf blen cur okp)))
+                     (cond
+                       ((not (md/mini-builder-selftest env vs))
+                        (progn (print-err "[FAIL] mini_env Pure-Alien builder selftest failed") 1))
+                       ((or (not (equal hdr "COUNT")) (not (md/ok-p okp)) (fx<= cnt 0))
+                        (progn (print-err "[FAIL] vision diff-ops invalid COUNT header") 1))
+                       ((run-cases-loop 0 cnt buf blen cur okp env vs ints pp)
+                        (progn (print (bytes-concat (list "[PASS] vision diff-ops: " (str cnt) " cases bit-exact with ref_vision.aln"))) 0))
+                       (t 1))))))
+          (md/mini-free env)
+          (fc/xfree pp)
+          (fc/xfree ints)
+          (fc/xfree vs)
+          (fc/xfree okp)
+          (fc/xfree cur)
+          (fc/xfree buf)
+          rc)))))

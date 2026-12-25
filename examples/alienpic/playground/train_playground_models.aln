@@ -685,7 +685,7 @@
                       "examples/alienpic/playground/packs"))
          (sealed-path (if (and (fx>= (len args) 4) (equal (car (cdr (cdr args))) "--sealed-out"))
                         (car (cdr (cdr (cdr args))))
-                        "tests/web/alienpic_ml_sealed_test.alndw"))
+                        "tests/web/alienpic_data/alienpic_ml_sealed_test.alndw"))
          (base-ts 1704067200)
          (span-14d 1209600))
     (need (sh/mkdir-p packs-dir) "mkdir packs-dir")

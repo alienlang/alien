@@ -82,7 +82,7 @@ inflate_stream         -> result, deflate
 web.compress_stream_io -> web.compress_stream, inflate_stream, web.static_bundle, web.compress_core, deflate, crypto
 ```
 
-### 3.3 Static Gates (`tests/web/w8_static_gates_test.aln`, run with `--caps fs-ro,exec`)
+### 3.3 Static Gates (`tests/web/gates/w8_static_gates_test.aln`, run with `--caps fs-ro,exec`)
 
 Verifies wasm32 builds of all 13 pure modules, the acyclic DAG, `web.compress` exclusion of `brotli`/`zstd`/`compress_req`, zero `monitor` calls in new modules, the Section 5.8 crypto allowlist, asset caps (`alien_live.js <= 4096 B` with exactly 1 inert-document template `innerHTML`; `alien_passkey.js <= 2048 B` with 0 `innerHTML`), `verify-wave8` Makefile wiring, and zero `U+2014` em dashes.
 
@@ -173,7 +173,7 @@ Verifies wasm32 builds of all 13 pure modules, the acyclic DAG, `web.compress` e
 
 ## 8. Lean 4 Safety Models (`bench/verify/web/AlienWebWave8Safety.lean`)
 
-- **8.1 Rules and Integrity Wiring:** Init-only Lean 4.36.0 (`make verify-wave8` in `verify:`, `0 sorry`, `0 custom axioms`), pinned by `bench/verify/web/AlienWebWave8Safety.pins`, marker `-- ALIEN-WAVE8-SAFETY-FILE v1`, explicit `#print axioms` after every public theorem, non-vacuity `wave8-witness-map` in `bench/verify/rv_pins.aln`, vectors `tests/web/w8_vectors.sexp` (`tools/scripts/gen-w8-vectors.aln --check`), negative integrity tests `tests/web/w8_verify_neg_test.aln`.
+- **8.1 Rules and Integrity Wiring:** Init-only Lean 4.36.0 (`make verify-wave8` in `verify:`, `0 sorry`, `0 custom axioms`), pinned by `bench/verify/web/AlienWebWave8Safety.pins`, marker `-- ALIEN-WAVE8-SAFETY-FILE v1`, explicit `#print axioms` after every public theorem, non-vacuity `wave8-witness-map` in `bench/verify/rv_pins.aln`, vectors `tests/web/w8_vectors.sexp` (`tools/scripts/gen-w8-vectors.aln --check`), negative integrity tests `tests/web/gates/w8_verify_neg_test.aln`.
   - Landed in [`bench/verify/web/AlienWebWave8Safety.lean`](../../../bench/verify/web/AlienWebWave8Safety.lean): **294 public / 380 total** theorems.
 - **8.2 W8-M1 `LivePatchSafety` (AlienLive):** closed tag/attribute/URL-sink/reserved-name rules, well-formed diff ops, incarnation/tenant isolation on delivery/attach/publish, ahead-of-broker resync, anonymous-never-blocks-authenticated reserve, separate revoke window, credit bounds, lane ack recovery, fence-joins-retirement (each with non-vacuity witnesses).
 - **8.3 W8-M2 `AuthReplaySafety` (challenges, passkeys, TOTP, recovery codes, OIDC, factors, rotation):** single-use consumption and expiry, `auth-transition` assurance (regressed passkeys, distinct second factors, `require-mfa` signup), lockout monotonicity, TOTP/recovery retry fences, OIDC callback/link safety, old-sid-pinned rotation (`rotation_requires_unrevoked`), Writer-side `OpAssertNotExpired`, generation-specific `dirty-gen` clearing.
@@ -194,7 +194,7 @@ Verifies wasm32 builds of all 13 pure modules, the acyclic DAG, `web.compress` e
 ## 10. Test Matrix and Runner Wiring
 
 - **10.1 Pure Suites (`--caps none --strict-types`, each at `-O1` and `-O2`; the first two also under `--gc-size 65536`):**
-  - `tests/web/w8_brotli_pure_test.aln` & `tests/web/w8_stream_compress_pure_test.aln`: RFC 7932 conformance, reference vectors, work/aux budgets, trailing bytes, chunk bit-carry, inflate split-at-every-offset parity, E4 digest.
+  - `tests/web/pure/w8_brotli_pure_test.aln` & `tests/web/w8_stream_compress_pure_test.aln`: RFC 7932 conformance, reference vectors, work/aux budgets, trailing bytes, chunk bit-carry, inflate split-at-every-offset parity, E4 digest.
   - `tests/web/w8_client_core_pure_test.aln`: URL/SSRF, redirect stripping, retry accounting, breaker transitions, `traceparent`.
   - `tests/mvc/mvc_w8_live_pure_test.aln`: HTML grammar, ancestor-stack scan, keyed diff DOM-equivalence oracle, framing budgets, event validation, replay cache, channel MACs.
   - `tests/mvc/mvc_w8_auth_pure_test.aln`: CBOR subset + differential vs `lib/data/cbor.aln`, ES256/EdDSA software authenticator vectors, TOTP step replay, GCRA lockout, OIDC PKCE/callback, `auth-transition` table, `w8_vectors.sexp` conformance.
@@ -203,9 +203,9 @@ Verifies wasm32 builds of all 13 pure modules, the acyclic DAG, `web.compress` e
   - `tests/mvc/mvc_w8_live_acr_test.aln`: registry caps, live-ns enable purge, multi-tab `live-patch`, quiescent revocation, `BootCell` boot/rollback, applier integration.
   - `tests/mvc/mvc_w8_auth_acr_test.aln`: passkey registration/login/counter regression, TOTP/recovery lockout and regeneration, OIDC mock IdP + JWKS refresh, old-sid-pinned rotation, `OpAssertNotExpired`, `dirty-gen` repair.
   - `tests/mvc/mvc_w8_admin_acr_test.aln` & `tests/mvc/mvc_w8_integrated_test.aln`: tenant-scoped CRUD + step-up + audit atomicity; combined AlienLive + Track D + Admin app.
-  - `tests/web/w8_client_acr_test.aln` & `tests/web/w8_sidecar_acr_test.aln`: pinned-ex deadlines/interim heads/typed TLS errors, SSRF blocking, wedged retirement, sidecar generation/admission/`sendfile`.
-  - `tests/web/fuzz_w8_hostile_test.aln` & `tests/web/w8_verify_neg_test.aln`: hostile Brotli/CBOR/event/header fuzzing; private-mirror Lean negative tests.
-- **10.3 Wiring and Gates:** `tests/web/run_web_tests.aln`, `tests/mvc/run_mvc_tests.aln`, `tests/web/w8_static_gates_test.aln`, `Makefile` (`verify-wave8` in `verify:`), `make check-test-hygiene`.
+  - `tests/web/server/w8_client_acr_test.aln` & `tests/web/w8_sidecar_acr_test.aln`: pinned-ex deadlines/interim heads/typed TLS errors, SSRF blocking, wedged retirement, sidecar generation/admission/`sendfile`.
+  - `tests/web/fuzz/fuzz_w8_hostile_test.aln` & `tests/web/gates/w8_verify_neg_test.aln`: hostile Brotli/CBOR/event/header fuzzing; private-mirror Lean negative tests.
+- **10.3 Wiring and Gates:** `tests/web/run_web_tests.aln`, `tests/mvc/run_mvc_tests.aln`, `tests/web/gates/w8_static_gates_test.aln`, `Makefile` (`verify-wave8` in `verify:`), `make check-test-hygiene`.
 
 ## 11. Review Focus and Open Questions
 

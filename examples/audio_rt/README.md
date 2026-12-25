@@ -45,7 +45,7 @@ build/alien-run --lib-dir lib bench/verify/run_verify.aln \
   --verify-acr-file /tmp/out_w1/adsp_w1_biquad8.cert.lean --lean "$(command -v lean)"
 
 # Compile freestanding AArch64 object with the section 7.2 release flags
-# (section 6.5 release object audits run via tests/audio_rt/c11_oracle_test.aln):
+# (section 6.5 release object audits run via tests/audio_rt/compiler/c11_oracle_test.aln):
 clang --target=aarch64-linux-gnu -std=c11 -O2 -ffreestanding -fno-builtin \
   -fno-math-errno -fno-fast-math -ffp-contract=off -fno-strict-aliasing \
   -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector \

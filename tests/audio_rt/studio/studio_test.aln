@@ -1,0 +1,861 @@
+;;; tests/audio_rt/studio/studio_test.aln -- End-to-end tests for AlienAudio DSP Studio (build_studio.aln,
+;;; publish_pages.aln, studio_app.mjs + adsp_main.mjs/adsp_ring.mjs/adsp_processor.mjs across all 12
+;;; audited wasm32 modules) and emit_kernel.aln (c11, wasm, a64, x64, named & positional CLI, Phase 2).
+;;; Runs via `./build/alien --lib-dir lib --file tests/audio_rt/studio/studio_test.aln --run main`.
+
+(import sh :as sh)
+(import str :as s)
+(import result :as res)
+(import audio_pcm :as pcm)
+(import wav :as wav)
+(import flac :as flac)
+(import audio_rt.manifest :as mf)
+(import audio_rt_host_helpers :only (repo-root))
+
+;; Fail loudly when `ok` is false.
+(def- assert-true ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "[FAIL] studio_test: " msg))))
+
+;; Run an executable Alien script inside `root` via `build/alien-run --lib-dir lib`.
+(def- run-script ((root str) (script-rel str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-in-dir root nil
+                  (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                (sh/path-join root script-rel))
+                          args)
+                  ""))
+
+;; Replace first occurrence of `old` in `hay` with `rep` (failing if `old` is absent).
+(def- replace-once ((hay str) (old str) (rep str)) -> str
+  (let ((idx (string-find hay old 0)))
+    (if (fx< idx 0)
+      (error (cat "studio_test: replace-once target not found: " old))
+      (cat (sub hay 0 idx) rep (sub hay (fx+ idx (len old)) (len hay))))))
+
+;; Re-pin an asset's `bytes` and `sha256` inside `studio_manifest.json` so negative controls test policy, not just hash.
+(def- repin-asset-manifest ((sdir str) (fname str) (old-raw str) (new-raw str)) -> i64 (!fs !fs-ro)
+  (let* ((mp (sh/path-join sdir "studio_manifest.json"))
+         (m0 (read-file mp))
+         (old-ent (cat "\"" fname "\":{\"bytes\":" (str (len old-raw)) ",\"sha256\":\"" (mf/sha256-hex old-raw) "\"}"))
+         (new-ent (cat "\"" fname "\":{\"bytes\":" (str (len new-raw)) ",\"sha256\":\"" (mf/sha256-hex new-raw) "\"}")))
+    (write-file mp (replace-once m0 old-ent new-ent))
+    0))
+
+;; Copy a built Studio directory into a fresh temp copy `dst` for mutating negative tests.
+(def- clone-dir ((src str) (dst str)) -> i64 (!fs !fs-ro !exec)
+  (assert-true (sh/copy-tree src dst) (cat "copy-tree failed: " src " -> " dst)))
+
+;; Assert that `publish_pages.aln --check-only --out-dir dir` fails (rc != 0) with stderr containing `needle`.
+(def- expect-publish-fail ((root str) (dir str) (needle str) (label str)) -> i64 (!fs-ro !exec)
+  (let* ((r (run-script root "examples/audio_rt/studio/publish_pages.aln" (list "--check-only" "--out-dir" dir)))
+         (rc (at r 0))
+         (comb (cat (at r 1) "\n" (at r 2))))
+    (assert-true (not (fx= rc 0)) (cat label ": expected publish_pages failure, got rc=0"))
+    (assert-true (s/contains comb needle) (cat label ": expected diagnostic '" needle "', got:\n" comb))
+    0))
+
+;; Test build_studio.aln, publish_pages.aln positive gate, and 8 security/CLI negative controls.
+(def- test-studio-build-and-publish ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((rb (run-script root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir" sdir)))
+         (_1 (assert-true (fx= (at rb 0) 0) (cat "build_studio failed:\n" (at rb 1) (at rb 2))))
+         (rp (run-script root "examples/audio_rt/studio/publish_pages.aln" (list "--check-only" "--out-dir" sdir)))
+         (_2 (assert-true (fx= (at rp 0) 0) (cat "publish_pages --check-only failed:\n" (at rp 1) (at rp 2))))
+         (man-sha (mf/sha256-hex (read-file (sh/path-join sdir "studio_manifest.json"))))
+         (rp2 (run-script root "examples/audio_rt/studio/publish_pages.aln"
+                          (list "--check-only" "--out-dir" sdir "--expected-manifest-sha" man-sha)))
+         (_3 (assert-true (fx= (at rp2 0) 0) (cat "publish_pages --expected-manifest-sha failed:\n" (at rp2 2))))
+         ;; CLI negative controls: unknown flags & dangling --out-dir MUST exit 2
+         (b-unk (run-script root "examples/audio_rt/studio/build_studio.aln" (list "--bogus")))
+         (_4 (assert-true (fx= (at b-unk 0) 2) (cat "build_studio --bogus must exit 2, got " (str (at b-unk 0)))))
+         (b-dng (run-script root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir")))
+         (_5 (assert-true (fx= (at b-dng 0) 2) (cat "build_studio dangling --out-dir must exit 2, got " (str (at b-dng 0)))))
+         (p-unk (run-script root "examples/audio_rt/studio/publish_pages.aln" (list "--bogus")))
+         (_6 (assert-true (fx= (at p-unk 0) 2) (cat "publish_pages --bogus must exit 2, got " (str (at p-unk 0)))))
+         (p-dng (run-script root "examples/audio_rt/studio/publish_pages.aln" (list "--out-dir")))
+         (_7 (assert-true (fx= (at p-dng 0) 2) (cat "publish_pages dangling --out-dir must exit 2, got " (str (at p-dng 0)))))
+         ;; Symlinked --out-dir must be refused by build_studio.aln
+         (sym-out (sh/path-join tdir "sym_studio_out"))
+         (_ln0 (sh/exec-cmd (list "ln" "-s" sdir sym-out) ""))
+         (b-sym (run-script root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir" sym-out)))
+         (_8 (assert-true (fx= (at b-sym 0) 1) "build_studio must refuse symlinked --out-dir")))
+    ;; Negative 1: commented-out strong CSP + weak active CSP with 'unsafe-inline'
+    (let* ((d1 (sh/path-join tdir "neg_csp"))
+           (_c (clone-dir sdir d1))
+           (hp (sh/path-join d1 "index.html"))
+           (h0 (read-file hp))
+           (strong "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; worker-src 'self'; base-uri 'none'; form-action 'none'\">")
+           (weak (cat "<!-- " strong " -->\n  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' 'unsafe-inline'\">"))
+           (h1 (replace-once h0 strong weak)))
+      (write-file hp h1)
+      (repin-asset-manifest d1 "index.html" h0 h1)
+      (expect-publish-fail root d1 "unsafe-inline" "commented-out CSP bypass"))
+    ;; Negative 2: stray extra file in output dir
+    (let* ((d2 (sh/path-join tdir "neg_stray"))
+           (_c (clone-dir sdir d2)))
+      (write-file (sh/path-join d2 "stray.txt") "unexpected")
+      (expect-publish-fail root d2 "inventory mismatch" "stray file in output dir"))
+    ;; Negative 3: symlinked asset in output dir
+    (let* ((d3 (sh/path-join tdir "neg_sym"))
+           (_c (clone-dir sdir d3))
+           (css-p (sh/path-join d3 "studio.css"))
+           (ext-p (sh/path-join tdir "ext_studio.css")))
+      (write-file ext-p (read-file css-p))
+      (sys-unlink css-p)
+      (sh/exec-cmd (list "ln" "-s" ext-p css-p) "")
+      (expect-publish-fail root d3 "symlink" "symlinked asset"))
+    ;; Negative 4: tampered .wasm binary byte
+    (let* ((d4 (sh/path-join tdir "neg_wasm"))
+           (_c (clone-dir sdir d4))
+           (wp (sh/path-join d4 "chorus.unshared.wasm"))
+           (w0 (read-file wp)))
+      (write-file wp (cat w0 "X"))
+      (expect-publish-fail root d4 "byte mismatch" "tampered wasm binary"))
+    ;; Negative 5: forbidden frame-ancestors directive in <meta> CSP
+    (let* ((d5 (sh/path-join tdir "neg_fa"))
+           (_c (clone-dir sdir d5))
+           (hp (sh/path-join d5 "index.html"))
+           (h0 (read-file hp))
+           (h1 (replace-once h0 "form-action 'none'" "form-action 'none'; frame-ancestors 'none'")))
+      (write-file hp h1)
+      (repin-asset-manifest d5 "index.html" h0 h1)
+      (expect-publish-fail root d5 "frame-ancestors" "forbidden frame-ancestors in meta CSP"))
+    ;; Negative 6: forbidden inline onclick= handler & style= attribute
+    (let* ((d6 (sh/path-join tdir "neg_on"))
+           (_c (clone-dir sdir d6))
+           (hp (sh/path-join d6 "index.html"))
+           (h0 (read-file hp))
+           (h1 (replace-once h0 "id=\"btn-start\"" "id=\"btn-start\" onclick=\"x()\"")))
+      (write-file hp h1)
+      (repin-asset-manifest d6 "index.html" h0 h1)
+      (expect-publish-fail root d6 "event handler" "forbidden onclick= handler"))
+    ;; Negative 7: forbidden inline <script> body
+    (let* ((d7 (sh/path-join tdir "neg_sc"))
+           (_c (clone-dir sdir d7))
+           (hp (sh/path-join d7 "index.html"))
+           (h0 (read-file hp))
+           (h1 (replace-once h0 "</body>" "<script src=\"./studio_app.mjs\">alert(1)</script></body>")))
+      (write-file hp h1)
+      (repin-asset-manifest d7 "index.html" h0 h1)
+      (expect-publish-fail root d7 "inline <script>" "forbidden inline script body"))
+    (print "[OK] studio_test: build_studio + publish_pages positive & 11 negative controls PASSED")
+    0))
+
+;; Additional adversarial HTML5/CSP/CLI security controls for publish_pages.aln and emit_kernel.aln.
+(def- test-studio-adversarial-controls ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+  ;; Negative 8: HTML5 slash-attribute separator bypass (`<button id="btn-start" / onclick="x()">`)
+  (let* ((d8 (sh/path-join tdir "neg_slash_on"))
+         (_c (clone-dir sdir d8))
+         (hp (sh/path-join d8 "index.html"))
+         (h0 (read-file hp))
+         (h1 (replace-once h0 "id=\"btn-start\"" "id=\"btn-start\" / onclick=\"x()\"")))
+    (write-file hp h1)
+    (repin-asset-manifest d8 "index.html" h0 h1)
+    (expect-publish-fail root d8 "event handler" "HTML5 slash-separated onclick= bypass"))
+  ;; Negative 9: inline `<style>` tag bypass
+  (let* ((d9 (sh/path-join tdir "neg_style_tag"))
+         (_c (clone-dir sdir d9))
+         (hp (sh/path-join d9 "index.html"))
+         (h0 (read-file hp))
+         (h1 (replace-once h0 "</head>" "<style>body{background:red}</style></head>")))
+    (write-file hp h1)
+    (repin-asset-manifest d9 "index.html" h0 h1)
+    (expect-publish-fail root d9 "forbidden <style>" "inline <style> tag bypass"))
+  ;; Negative 10: protocol-relative external `<script src="//evil.com/pwn.js">`
+  (let* ((d10 (sh/path-join tdir "neg_proto_rel"))
+         (_c (clone-dir sdir d10))
+         (hp (sh/path-join d10 "index.html"))
+         (h0 (read-file hp))
+         (h1 (replace-once h0 "</body>" "<script src=\"//evil.com/pwn.js\"></script></body>")))
+    (write-file hp h1)
+    (repin-asset-manifest d10 "index.html" h0 h1)
+    (expect-publish-fail root d10 "protocol-relative" "protocol-relative script URL bypass"))
+  ;; Negative 11: extra injected CSP directive (`script-src-elem data: blob:`)
+  (let* ((d11 (sh/path-join tdir "neg_extra_csp"))
+         (_c (clone-dir sdir d11))
+         (hp (sh/path-join d11 "index.html"))
+         (h0 (read-file hp))
+         (h1 (replace-once h0 "form-action 'none'" "form-action 'none'; script-src-elem data: blob:")))
+    (write-file hp h1)
+    (repin-asset-manifest d11 "index.html" h0 h1)
+    (expect-publish-fail root d11 "exact 8 allowed directives" "extra CSP directive injection"))
+  ;; Negative 12: duplicate CSP token bypassing set equality (`script-src 'self' 'self'`)
+  (let* ((d12 (sh/path-join tdir "neg_dup_csp"))
+         (_c (clone-dir sdir d12))
+         (hp (sh/path-join d12 "index.html"))
+         (h0 (read-file hp))
+         (h1 (replace-once h0 "script-src 'self' 'wasm-unsafe-eval'" "script-src 'self' 'self'")))
+    (write-file hp h1)
+    (repin-asset-manifest d12 "index.html" h0 h1)
+    (expect-publish-fail root d12 "CSP script-src" "duplicate CSP token bypass"))
+  ;; Negative 13: non-hex 64-char `--expected-manifest-sha` MUST exit 2
+  (let* ((bad-sha "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+         (r-sha (run-script root "examples/audio_rt/studio/publish_pages.aln"
+                            (list "--check-only" "--out-dir" sdir "--expected-manifest-sha" bad-sha))))
+    (assert-true (fx= (at r-sha 0) 2) "non-hex --expected-manifest-sha must exit 2"))
+  ;; Negative 14: `emit_kernel.aln` must refuse existing directory destination BEFORE touching any existing bundle file!
+  (let* ((d14 (sh/path-join tdir "neg_ek_dir_dest"))
+         (r0 (run-script root "examples/audio_rt/emit_kernel.aln" (list "gain_mix" d14 "c11")))
+         (_0 (assert-true (fx= (at r0 0) 0) "setup gain_mix bundle for torn-write test"))
+         (c-path (sh/path-join d14 "adsp_w1_gain_mix.c"))
+         (cert-path (sh/path-join d14 "adsp_w1_gain_mix.cert.lean")))
+    (write-file c-path "SENTINEL_UNTOUCHED\n")
+    (sys-unlink cert-path)
+    (assert-true (sys-mkdir cert-path) "create obstructing directory at .cert.lean")
+    (let ((r1 (run-script root "examples/audio_rt/emit_kernel.aln" (list "gain_mix" d14 "c11"))))
+      (assert-true (not (fx= (at r1 0) 0)) "emit_kernel must fail when destination path is a directory")
+      (assert-true (equal (read-file c-path) "SENTINEL_UNTOUCHED\n")
+                   "emit_kernel must NOT partially overwrite .c before refusing directory destination")))
+  ;; Negative 15: `emit_kernel.aln` must reject empty named flag values
+  (let ((r-ek1 (run-script root "examples/audio_rt/emit_kernel.aln" (list "--kernel" "" "--out" (sh/path-join tdir "ek_empty"))))
+        (r-ek2 (run-script root "examples/audio_rt/emit_kernel.aln" (list "--kernel" "gain_mix" "--out" ""))))
+    (assert-true (fx= (at r-ek1 0) 2) "emit_kernel --kernel '' must exit 2")
+    (assert-true (fx= (at r-ek2 0) 2) "emit_kernel --out '' must exit 2"))
+  (print "[OK] studio_test: 8 additional HTML5/CSP/atomic-publish adversarial controls PASSED")
+  0)
+
+;; Verify `emit_kernel.aln` output files and ELF magic for x64 target.
+(def- check-emit-target ((root str) (tdir str) (kname str) (tgt str) (named-p bool)) -> i64 (!fs-ro !exec)
+  (let* ((od (sh/path-join tdir (cat "ek_" kname "_" tgt (if named-p "_n" "_p"))))
+         (args (if named-p
+                 (list "--kernel" kname "--target" tgt "--out" od)
+                 (list kname od tgt)))
+         (r (run-script root "examples/audio_rt/emit_kernel.aln" args))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (assert-true (fx= rc 0) (cat "emit_kernel " kname " (" tgt ") failed:\n" out "\n" err))
+    (assert-true (s/contains out "[OK] emitted ") (cat "emit_kernel " kname " (" tgt ") missing [OK]"))
+    (if (equal tgt "x64")
+      (let* ((ents (sys-readdir od))
+             (has-obj (any-ends-with-p ents ".x86_64.o"))
+             (has-man (any-ends-with-p ents ".x64.manifest.json")))
+        (assert-true (and has-obj has-man) (cat "emit_kernel x64 missing .x86_64.o or manifest for " kname))
+        (let ((obj-raw (read-file (sh/path-join od (find-ends-with ents ".x86_64.o")))))
+          (assert-true (and (fx>= (len obj-raw) 4) (fx= (byte obj-raw 0) 127) (fx= (byte obj-raw 1) 69)
+                            (fx= (byte obj-raw 2) 76) (fx= (byte obj-raw 3) 70))
+                       (cat "emit_kernel x64 invalid ELF magic for " kname))))
+      0)
+    0))
+
+;; True when any string in `xs` ends with `sfx`.
+(def- any-ends-with-p ((xs (list str)) (sfx str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((and (fx>= (len (car xs)) (len sfx))
+          (equal (sub (car xs) (fx- (len (car xs)) (len sfx)) (len (car xs))) sfx))
+     t)
+    (t (any-ends-with-p (cdr xs) sfx))))
+
+;; Return the first string in `xs` ending with `sfx`.
+(def- find-ends-with ((xs (list str)) (sfx str)) -> str
+  (cond
+    ((null xs) "")
+    ((and (fx>= (len (car xs)) (len sfx))
+          (equal (sub (car xs) (fx- (len (car xs)) (len sfx)) (len (car xs))) sfx))
+     (car xs))
+    (t (find-ends-with (cdr xs) sfx))))
+
+;; Test emit_kernel.aln across --list, documented named flags, positional flags, and Phase 2 kernels on all 4 targets.
+(def- test-emit-kernel ((root str) (tdir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((rl (run-script root "examples/audio_rt/emit_kernel.aln" (list "--list")))
+         (lo (at rl 1)))
+    (assert-true (fx= (at rl 0) 0) "emit_kernel --list failed")
+    (assert-true (and (s/contains lo "w7_rnn_vad") (s/contains lo "w10b_full")
+                      (s/contains lo "binaural_hrtf") (s/contains lo "pitch_shift")
+                      (s/contains lo "multiband_comp3") (s/contains lo "chorus")
+                      (s/contains lo "flanger"))
+                 "emit_kernel --list missing Phase 2 kernels")
+    ;; Negative CLI checks
+    (let ((r-unk (run-script root "examples/audio_rt/emit_kernel.aln" (list "--bogus")))
+          (r-dng (run-script root "examples/audio_rt/emit_kernel.aln" (list "--kernel"))))
+      (assert-true (fx= (at r-unk 0) 2) "emit_kernel --bogus must exit 2")
+      (assert-true (fx= (at r-dng 0) 2) "emit_kernel dangling --kernel must exit 2"))
+    ;; Documented docs/AUDIO-DSP.md named commands
+    (check-emit-target root tdir "w1_biquad8" "a64" t)
+    (check-emit-target root tdir "w3_synth64" "wasm" t)
+    (check-emit-target root tdir "w6_comp_lim" "c11" t)
+    ;; Phase 2 kernels across all 4 targets (c11, wasm, a64, x64) using both named and positional forms
+    (check-emit-target root tdir "chorus" "c11" nil)
+    (check-emit-target root tdir "chorus_unfused" "wasm" nil)
+    (check-emit-target root tdir "chorus" "a64" nil)
+    (check-emit-target root tdir "chorus" "x64" nil)
+    (check-emit-target root tdir "binaural_hrtf" "c11" t)
+    (check-emit-target root tdir "binaural_hrtf" "wasm" t)
+    (check-emit-target root tdir "binaural_hrtf" "a64" t)
+    (check-emit-target root tdir "binaural_hrtf" "x64" t)
+    (check-emit-target root tdir "w7_rnn_vad" "c11" t)
+    (check-emit-target root tdir "w7_rnn_vad" "wasm" t)
+    (check-emit-target root tdir "w7_rnn_vad" "a64" t)
+    (check-emit-target root tdir "w7_rnn_vad" "x64" t)
+    (check-emit-target root tdir "pitch_shift" "c11" t)
+    (check-emit-target root tdir "pitch_shift" "wasm" t)
+    (check-emit-target root tdir "pitch_shift" "a64" t)
+    (check-emit-target root tdir "pitch_shift" "x64" t)
+    (check-emit-target root tdir "multiband_comp3" "c11" t)
+    (check-emit-target root tdir "multiband_comp3" "wasm" t)
+    (check-emit-target root tdir "multiband_comp3" "a64" t)
+    (check-emit-target root tdir "multiband_comp3" "x64" t)
+    ;; Phase 3 kernels + Win64 COFF target
+    (check-emit-target root tdir "fm4_synth" "coff" t)
+    (check-emit-target root tdir "tape_sat" "wasm" t)
+    (check-emit-target root tdir "w8b_neural_ns" "wasm" t)
+    (print "[OK] studio_test: emit_kernel.aln verified (--list, docs/AUDIO-DSP.md flags, Phase 2 & 3 kernels + Win64 COFF)")
+    0))
+
+;; Build the Node.js verification script that loads ALL 12 built Studio modules through real adsp_main/adsp_processor/studio_app.
+(def- studio-node-harness-src ((sdir str)) -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "import path from 'node:path';\n"
+    "import { webcrypto } from 'node:crypto';\n"
+    "import { pathToFileURL } from 'node:url';\n"
+    "if (!globalThis.crypto || !globalThis.crypto.subtle) globalThis.crypto = webcrypto;\n"
+    "const sdir = \"" (mf/json-escape sdir) "\";\n"
+    "const adspMain = await import(pathToFileURL(path.join(sdir, 'adsp_main.mjs')).href);\n"
+    "const adspRing = await import(pathToFileURL(path.join(sdir, 'adsp_ring.mjs')).href);\n"
+    "const adspProc = await import(pathToFileURL(path.join(sdir, 'adsp_processor.mjs')).href);\n"
+    "const studioApp = await import(pathToFileURL(path.join(sdir, 'studio_app.mjs')).href);\n"
+    "function assert(c, m) { if (!c) throw new Error('ASSERT: ' + m); }\n"
+    "function makePortPair() {\n"
+    "  let closed = false;\n"
+    "  const mk = (other) => {\n"
+    "    const q = []; let h = null; let sched = false;\n"
+    "    const drain = () => { sched = false; while (!closed && h && q.length) h({ data: q.shift() }); };\n"
+    "    return {\n"
+    "      get onmessage() { return h; },\n"
+    "      set onmessage(fn) { h = fn; if (fn && q.length && !sched) { sched = true; queueMicrotask(drain); } },\n"
+    "      postMessage(d) { if (!closed) other()._enq(d); },\n"
+    "      _enq(d) { if (!closed) { q.push(d); if (h && !sched) { sched = true; queueMicrotask(drain); } } },\n"
+    "      close() { closed = true; },\n"
+    "    };\n"
+    "  };\n"
+    "  let b; const a = mk(() => b); b = mk(() => a); return [a, b];\n"
+    "}\n"
+    "class FakeGain { connect() {} disconnect() {} }\n"
+    "class FakeBase { constructor(o) { this.port = o._port; } }\n"
+    "let frame = 0;\n"
+    "const ProcCls = adspProc.createAdspProcessorClass(FakeBase, () => 48000, () => frame);\n"
+    "const fakeCtx = { sampleRate: 48000, renderQuantumSize: 128, createGain: () => new FakeGain() };\n"
+    "const sm = JSON.parse(fs.readFileSync(path.join(sdir, 'studio_manifest.json'), 'utf8'));\n"
+    "const keys = studioApp.STUDIO_MODULE_KEYS;\n"
+    "assert(keys.length === 19, 'expected 19 STUDIO_MODULE_KEYS');\n"
+    "for (const k of keys) {\n"
+    "  const ent = sm.modules[k];\n"
+    "  assert(ent, 'missing manifest entry ' + k);\n"
+    "  const man = JSON.parse(fs.readFileSync(path.join(sdir, ent.manifest), 'utf8'));\n"
+    "  const wS = new Uint8Array(fs.readFileSync(path.join(sdir, ent.shared)));\n"
+    "  const wU = new Uint8Array(fs.readFileSync(path.join(sdir, ent.unshared)));\n"
+    "  const pU = adspMain.detectVariant(wS, wU, { crossOriginIsolated: false });\n"
+    "  const pS = adspMain.detectVariant(wS, wU, { crossOriginIsolated: true });\n"
+    "  assert(pU && pU.variant === 'unshared', k + ' detectVariant unshared');\n"
+    "  assert(pS && pS.variant === 'shared', k + ' detectVariant shared');\n"
+    "  for (const mode of ['unshared', 'shared']) {\n"
+    "    let proc = null;\n"
+    "    const setup = studioApp.buildModuleSetupOptions(k, man, 48000, { activeIr: 'hall', elevDeg: 15 });\n"
+    "    const h = await adspMain.createAdspWorklet(fakeCtx, man, { wasmShared: wS, wasmUnshared: wU }, {\n"
+    "      crossOriginIsolated: mode === 'shared',\n"
+    "      processorName: 'adsp-audio-worklet',\n"
+    "      ...setup,\n"
+    "      createWorkletNode: (_ctx, _nm, opts) => {\n"
+    "        const [mp, pp] = makePortPair();\n"
+    "        proc = new ProcCls({ ...opts, _port: pp });\n"
+    "        return { port: mp, connect() {}, disconnect() {}, addEventListener() {} };\n"
+    "      },\n"
+    "    });\n"
+    "    assert(h.variant === mode, k + ' variant==' + mode);\n"
+    "    if (k === 'synth64') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 440 / 48000 }, { id: 64, value: 0.8 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, 'synth64 sendParamUpdates rc=' + rc);\n"
+    "    } else if (k === 'biquad8') {\n"
+    "      const freqs = [60, 170, 350, 1000, 2500, 5000, 10000, 14000];\n"
+    "      for (let b = 0; b < 8; b++) {\n"
+    "        const c = studioApp.peakingCoeffs(freqs[b], 48000, b % 2 === 0 ? 12.0 : -12.0);\n"
+    "        const rc = studioApp.sendBankBandUpdate(h, 0, b, c);\n"
+    "        assert(rc === adspRing.ADSP_OK, 'biquad8 band ' + b + ' rc=' + rc);\n"
+    "      }\n"
+    "    } else if (k === 'chorus') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 1.2 }, { id: 1, value: 4.0 }, { id: 4, value: 0.5 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, 'chorus sendParamUpdates rc=' + rc);\n"
+    "    } else if (k === 'pitch_shift') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 1.25 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, 'pitch_shift sendParamUpdates rc=' + rc);\n"
+    "    } else if (k === 'binaural_hrtf') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 6 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, 'binaural_hrtf sendParamUpdates rc=' + rc);\n"
+    "    } else if (k === 'multiband_comp3') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 0.4 }, { id: 1, value: 3.0 }, { id: 4, value: 1.2 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, 'multiband_comp3 sendParamUpdates rc=' + rc);\n"
+    "    } else if (k === 'freeverb') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 0.8 }, { id: 1, value: 0.3 }, { id: 2, value: 0.4 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, 'freeverb sendParamUpdates rc=' + rc);\n"
+    "    } else if (k === 'ns_48k' || k === 'vad_48k') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 2 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, k + ' sendParamUpdates rc=' + rc);\n"
+    "    }\n"
+    "    await new Promise((r) => setTimeout(r, 0));\n"
+    "    const inBuses = man.buses.inputs.map((b) => Array.from({ length: b.width }, () => {\n"
+    "      const a = new Float32Array(128); for (let i = 0; i < 128; i++) a[i] = 0.25 * Math.sin(i * 0.1);\n"
+    "      return a;\n"
+    "    }));\n"
+    "    const outBuses = man.buses.outputs.map((b) => Array.from({ length: b.width }, () => new Float32Array(128)));\n"
+    "    for (let q = 0; q < 6; q++) {\n"
+    "      const keep = proc.process(inBuses, outBuses, {});\n"
+    "      assert(keep === true, k + ' process returned true');\n"
+    "      frame += 128;\n"
+    "      for (const ob of outBuses) for (const ch of ob) for (let i = 0; i < 128; i++) {\n"
+    "        assert(Number.isFinite(ch[i]), k + ' finite sample');\n"
+    "      }\n"
+    "    }\n"
+    "    assert(proc.kernelErrors === 0 && proc.shapeErrors === 0 && proc.rejectedAnswers === 0,\n"
+    "      k + ' (' + mode + ') zero proc errors');\n"
+    "    const ret = await h.retire();\n"
+    "    assert(ret.ok && ret.acked, k + ' (' + mode + ') retire ok');\n"
+    "  }\n"
+    "}\n"
+    "// Verify Hall, Plate, Chamber KTable IR generation lengths match convolver_1s manifest\n"
+    "for (const kind of ['hall', 'plate', 'chamber']) {\n"
+    "  const ts = studioApp.buildConvolverTables(kind, 48000, 375);\n"
+    "  assert(ts.length === 4 && ts.every((t) => t.values.length === 49500), 'IR tables ' + kind);\n"
+    "}\n"
+    "// Verify non-finite NaN/Inf sanitization in studio_app.mjs helpers\n"
+    "for (const bad of [studioApp.peakingCoeffs(1000, 48000, NaN), studioApp.peakingCoeffs(1000, 0, 6),\n"
+    "                   studioApp.peakingCoeffs(200, 48000, Infinity), studioApp.peakingCoeffs(1000, 48000, 6, 0)]) {\n"
+    "  assert(bad.length === 5 && bad.every(Number.isFinite) && studioApp.biquadSectionAdmissible(bad), 'sanitized peakingCoeffs');\n"
+    "}\n"
+    "const sanP = studioApp.buildParamEvents([{ id: 0, value: NaN }, { id: 1, value: Infinity }], 'unshared', 0);\n"
+    "assert(sanP.every((e) => Number.isFinite(e.value) && e.value === 0), 'sanitized buildParamEvents');\n"
+    "const sanB = studioApp.buildBankBandEvents(0, 0, [NaN, 0, 0, 2.0, -2.0], 'unshared', 0);\n"
+    "assert(sanB.length === 6 && sanB[1].value === 1 && sanB.slice(2).every((e) => e.value === 0), 'sanitized buildBankBandEvents');\n"
+    "assert(Number.isFinite(studioApp.computeRms(new Float32Array([NaN, Infinity, 0.5]))), 'sanitized computeRms');\n"
+    "assert(studioApp.computeDbReduction(NaN, 0.1) === 0 && studioApp.computeDbReduction(0.5, NaN) >= 0, 'sanitized computeDbReduction');\n"
+    "// Verify studio_worker.mjs input validation and serialized message handling\n"
+    "const workerReplies = [];\n"
+    "globalThis.self = { postMessage(m) { workerReplies.push(m); }, onmessage: null };\n"
+    "await import(pathToFileURL(path.join(sdir, 'studio_worker.mjs')).href);\n"
+    "assert(typeof globalThis.self.onmessage === 'function', 'studio_worker registers onmessage');\n"
+    "const sendBad = (msg) => { globalThis.self.onmessage({ data: msg }); };\n"
+    "sendBad({ id: 1, cmd: 'unknown_cmd' });\n"
+    "sendBad({ id: 2, cmd: 'opus_audition', channels: 9, bitrate: 64000, pcmBuffer: new ArrayBuffer(16) });\n"
+    "sendBad({ id: 3, cmd: 'opus_audition', channels: 2, bitrate: 9999999, pcmBuffer: new ArrayBuffer(16) });\n"
+    "sendBad({ id: 4, cmd: 'opus_audition', channels: 2, bitrate: 64000, pcmBuffer: null });\n"
+    "sendBad({ id: 5, cmd: 'export_audio', format: 'wav', channels: 2, sampleRate: 48000, pcmBuffer: new ArrayBuffer(3) });\n"
+    "sendBad({ id: 6, cmd: 'export_audio', format: 'flac', channels: 2, sampleRate: 100, pcmBuffer: new ArrayBuffer(16) });\n"
+    "await new Promise((r) => setTimeout(r, 40));\n"
+    "assert(workerReplies.length === 6 && workerReplies.every((m, idx) => m.id === idx + 1 && m.ok === false),\n"
+    "       'studio_worker must fail closed in order on all invalid inputs: ' + JSON.stringify(workerReplies));\n"
+    "console.log('[OK] studio_node_harness: all 19 built Studio wasm32 modules verified in shared & unshared modes');\n"))
+
+;; Run the real Node.js Studio harness plus web_worklet_browser.aln --studio-dir self-check and live browser run ([SKIP] without a headless browser).
+(def- test-studio-node-and-browser ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (node-bin (sh/which "node"))
+    (if (equal node-bin "")
+      (progn (print "[SKIP] studio_test: node not found on PATH for Studio JS/Wasm harness") 0)
+      (let* ((hp (sh/path-join tdir "studio_verify.mjs"))
+             (_w (write-file hp (studio-node-harness-src sdir)))
+             (r1 (sh/exec-cmd (list node-bin hp) ""))
+             (o1 (s/trim (at r1 1)))
+             (e1 (s/trim (at r1 2))))
+        (if (not (equal o1 "")) (print o1) nil)
+        (assert-true (fx= (at r1 0) 0) (cat "studio_node_harness failed:\n" o1 "\n" e1))
+        (assert-true (s/contains o1 "all 19 built Studio wasm32 modules verified")
+                     "studio_node_harness missing pass marker")
+        (let* ((ar (sh/path-join root "build/alien-run"))
+               (lib-d (sh/path-join root "lib"))
+               (br (sh/path-join root "tests/audio_rt/web_worklet_browser.aln"))
+               (r2 (sh/exec-cmd (list ar "--lib-dir" lib-d br "--studio-dir" sdir "--self-check") ""))
+               (o2 (s/trim (at r2 1)))
+               (e2 (s/trim (at r2 2))))
+          (if (not (equal o2 "")) (print o2) nil)
+          (assert-true (fx= (at r2 0) 0) (cat "web_worklet_browser --studio-dir --self-check failed:\n" o2 "\n" e2))
+          (let* ((r3 (sh/exec-cmd (list ar "--lib-dir" lib-d br "--studio-dir" sdir) ""))
+                 (o3 (s/trim (at r3 1)))
+                 (e3 (s/trim (at r3 2))))
+            (if (not (equal o3 "")) (print o3) nil)
+            (assert-true (fx= (at r3 0) 0) (cat "web_worklet_browser --studio-dir live browser failed:\n" o3 "\n" e3))
+            0))))
+    (progn (print "[SKIP] studio_test: node not found on PATH for Studio JS/Wasm harness") 0)))
+
+;; Emit the Node.js verification harness for `examples/audio_rt/studio/audio_export_wasm.aln`.
+(def- audio-export-node-src ((wasm-path str) (wav-out str) (flac-out str) (multi-flac-out str)) -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const assert = (c, m) => { if (!c) throw new Error('ASSERT FAIL: ' + m); };\n"
+    "const mod = new WebAssembly.Module(fs.readFileSync(\"" (mf/json-escape wasm-path) "\"));\n"
+    "assert(fs.statSync(\"" (mf/json-escape wasm-path) "\").size <= 76800, 'audio_export.wasm size ratchet <= 75 KB');\n"
+    "assert(WebAssembly.Module.imports(mod).length === 0, 'audio_export.wasm must have 0 imports');\n"
+    "const inst = new WebAssembly.Instance(mod, {});\n"
+    "const ex = inst.exports;\n"
+    "ex.alien_lib_init();\n"
+    "const ext = [-32768, 32767, 0, -1, 1, 16384, -16384, 12345, -12345, 32767, -32768, 0, 100, -100, 200, -200];\n"
+    "const p16 = ex.alien_wasm_alloc(ext.length * 2);\n"
+    "const dv16 = new DataView(ex.memory.buffer);\n"
+    "for (let i = 0; i < ext.length; i++) dv16.setInt16(p16 + i * 2, ext[i], true);\n"
+    "const wlen = ex.audio_export_encode_wav(p16, BigInt(ext.length), 48000n, 2n);\n"
+    "assert(wlen === 76n, 'wav len 76, got ' + wlen);\n"
+    "const out = ex.alien_wasm_alloc(256);\n"
+    "assert(ex.audio_export_copy_out(out, 0n) === 0n, 'copy_out cap=0 -> 0');\n"
+    "assert(ex.audio_export_copy_out(0, 64n) === 0n, 'copy_out null -> 0');\n"
+    "assert(ex.audio_export_copy_out(out, 12n) === 12n, 'copy_out partial 12');\n"
+    "assert(ex.audio_export_copy_out(out, 1n << 40n) === 76n, 'copy_out huge cap bounded to 76');\n"
+    "fs.writeFileSync(\"" (mf/json-escape wav-out) "\", Buffer.from(new Uint8Array(ex.memory.buffer, out, 76)));\n"
+    "// Failed encode MUST clear prior ffi-state so copy_out returns 0 (no stale audio leak).\n"
+    "for (const bad of [[0, 16n, 48000n, 2n], [p16, 0n, 48000n, 2n], [p16, -4n, 48000n, 2n],\n"
+    "                   [p16, 2880001n, 48000n, 1n], [p16, 15n, 48000n, 2n], [p16, 16n, 7999n, 2n],\n"
+    "                   [p16, 16n, 192001n, 2n], [p16, 16n, 48000n, 0n], [p16, 16n, 48000n, 3n]]) {\n"
+    "  assert(ex.audio_export_encode_wav(...bad) === -1n, 'bad wav rejected');\n"
+    "  assert(ex.audio_export_copy_out(out, 256n) === 0n, 'stale wav state cleared on err');\n"
+    "}\n"
+    "const flen = ex.audio_export_encode_flac(p16, BigInt(ext.length), 48000n, 2n, 5n);\n"
+    "assert(flen > 42n && flen < 256n, 'flac len valid: ' + flen);\n"
+    "assert(ex.audio_export_copy_out(out, 256n) === flen, 'flac copy_out exact');\n"
+    "fs.writeFileSync(\"" (mf/json-escape flac-out) "\", Buffer.from(new Uint8Array(ex.memory.buffer, out, Number(flen))));\n"
+    "assert(ex.audio_export_encode_flac(p16, -1n, 48000n, 2n, 5n) === -1n, 'bad flac rejected');\n"
+    "assert(ex.audio_export_copy_out(out, 256n) === 0n, 'stale flac state cleared on err');\n"
+    "ex.alien_wasm_free(out); ex.alien_wasm_free(p16);\n"
+    "// Multi-frame stereo (5,000 frames = 10,000 samples, 3 frames at bsize=2048 + partial tail, FIXED/Rice/MS + extremes).\n"
+    "const mFrames = 5000, mN = mFrames * 2;\n"
+    "const pm = ex.alien_wasm_alloc(mN * 2);\n"
+    "const dvm = new DataView(ex.memory.buffer);\n"
+    "for (let f = 0; f < mFrames; f++) {\n"
+    "  const l = (f === 100) ? -32768 : (f === 101) ? 32767 : ((f * 97) % 12000) - 6000;\n"
+    "  const r = (f === 100) ? 32767 : (f === 101) ? -32768 : l - (((f * 13) % 400) - 200);\n"
+    "  dvm.setInt16(pm + f * 4, l, true); dvm.setInt16(pm + f * 4 + 2, r, true);\n"
+    "}\n"
+    "const mflen = Number(ex.audio_export_encode_flac(pm, BigInt(mN), 48000n, 2n, 5n));\n"
+    "assert(mflen > 100 && mflen < mN * 2, 'multi-frame flac len valid: ' + mflen);\n"
+    "const mout = ex.alien_wasm_alloc(mflen);\n"
+    "assert(Number(ex.audio_export_copy_out(mout, BigInt(mflen))) === mflen, 'multi-frame flac copy_out exact');\n"
+    "fs.writeFileSync(\"" (mf/json-escape multi-flac-out) "\", Buffer.from(new Uint8Array(ex.memory.buffer, mout, mflen)));\n"
+    "ex.alien_wasm_free(mout); ex.alien_wasm_free(pm);\n"
+    "// Full max-export-samples (2,880,000 = 30s stereo @ 48 kHz): O(n) unpack & zero Wasm32 FLAC stack overflow.\n"
+    "const bigN = 2880000;\n"
+    "const pb = ex.alien_wasm_alloc(bigN * 2);\n"
+    "const dvb = new DataView(ex.memory.buffer);\n"
+    "for (let i = 0; i < bigN; i++) dvb.setInt16(pb + i * 2, ((i * 131) & 16383) - 8192, true);\n"
+    "const bw = ex.audio_export_encode_wav(pb, BigInt(bigN), 48000n, 2n);\n"
+    "assert(bw === BigInt(bigN * 2 + 44), '30s stereo wav exact len: ' + bw);\n"
+    "const bf0 = ex.audio_export_encode_flac(pb, BigInt(bigN), 48000n, 2n, 0n);\n"
+    "assert(bf0 > 1000n && bf0 < BigInt(bigN * 2), '30s stereo flac lvl0 ok: ' + bf0);\n"
+    "const bf5 = ex.audio_export_encode_flac(pb, BigInt(bigN), 48000n, 2n, 5n);\n"
+    "assert(bf5 > 1000n && bf5 < BigInt(bigN * 2), '30s stereo flac lvl5 ok: ' + bf5);\n"
+    "ex.alien_wasm_free(pb);\n"
+    "console.log('[OK] audio_export_wasm: 0-import Wasm32 WAV/FLAC + stale-clear + 2.88M-sample O(n) verified');\n"))
+
+;; Build deterministic 5,000-frame stereo PCM matching the Node multi-frame FLAC check.
+(def- build-multi-flac-pcm ((f i64) (n i64) (dst !i64-vec)) -> i64-vec
+  (if (fx>= f n)
+    dst
+    (let* ((l (cond ((fx= f 100) -32768) ((fx= f 101) 32767) (t (fx- (fxmod (fx* f 97) 12000) 6000))))
+           (r (cond ((fx= f 100) 32767) ((fx= f 101) -32768) (t (fx- l (fx- (fxmod (fx* f 13) 400) 200))))))
+      (build-multi-flac-pcm (fx+ f 1) n
+        (i64-vec-set (i64-vec-set dst (fxshl f 1) l) (fx+ (fxshl f 1) 1) r)))))
+
+;; Compile `examples/audio_rt/studio/audio_export_wasm.aln` to Wasm32 and verify WAV/FLAC round-trip & 30s limits.
+(def- test-audio-export-wasm ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (node-bin (sh/which "node"))
+    (if (equal node-bin "")
+      (progn (print "[SKIP] studio_test: node not found on PATH for audio_export_wasm check") 0)
+      (let* ((wp (sh/path-join tdir "audio_export.wasm"))
+             (wo (sh/path-join tdir "export_ext.wav"))
+             (fo (sh/path-join tdir "export_ext.flac"))
+             (mfo (sh/path-join tdir "export_multi.flac"))
+             (rc (sh/exec-in-dir root nil
+                   (list (sh/path-join root "build/alien") "--target" "wasm32-web" "--lib" "-O1"
+                         "--wasm-compact" "--wasm-strip" "--wasm-no-eh" "--lib-dir" (sh/path-join root "lib")
+                         "--file" (sh/path-join root "examples/audio_rt/studio/audio_export_wasm.aln")
+                         "--out-obj" wp)
+                   ""))
+             (_1 (assert-true (fx= (at rc 0) 0) (cat "audio_export_wasm build failed:\n" (at rc 1) (at rc 2))))
+             (hp (sh/path-join tdir "audio_export_verify.mjs"))
+             (_w (write-file hp (audio-export-node-src wp wo fo mfo)))
+             (rn (sh/exec-cmd (list node-bin hp) ""))
+             (on (s/trim (at rn 1)))
+             (en (s/trim (at rn 2))))
+        (if (not (equal on "")) (print on) nil)
+        (assert-true (fx= (at rn 0) 0) (cat "audio_export_wasm harness failed:\n" on "\n" en))
+        (let* ((exp-s (i64-vec-from-list (list -32768 32767 0 -1 1 16384 -16384 12345 -12345 32767 -32768 0 100 -100 200 -200)))
+               (exp-p (match (pcm/pcm-int 48000 2 16 exp-s) ((res/Ok p) p) ((res/Err e) (error e))))
+               (exp-ms (build-multi-flac-pcm 0 5000 (i64-vec-make 10000 0)))
+               (exp-mp (match (pcm/pcm-int 48000 2 16 exp-ms) ((res/Ok p) p) ((res/Err e) (error e))))
+               (dec-w (match (wav/wav-decode (read-file wo)) ((res/Ok p) p) ((res/Err e) (error (cat "wav-decode: " e)))))
+               (dec-f (match (flac/flac-decode (read-file fo)) ((res/Ok p) p) ((res/Err e) (error (cat "flac-decode: " e)))))
+               (dec-mf (match (flac/flac-decode (read-file mfo)) ((res/Ok p) p) ((res/Err e) (error (cat "multi flac-decode: " e))))))
+          (assert-true (pcm/pcm-equal dec-w exp-p) "Wasm32 exported WAV failed bit-exact pcm-equal round-trip")
+          (assert-true (pcm/pcm-equal dec-f exp-p) "Wasm32 exported FLAC failed bit-exact pcm-equal round-trip")
+          (assert-true (pcm/pcm-equal dec-mf exp-mp) "Wasm32 exported multi-frame FLAC failed bit-exact pcm-equal round-trip")
+          0)))
+    (progn (print "[SKIP] studio_test: node not found on PATH for audio_export_wasm check") 0)))
+
+;; Emit the Node.js verification harness for `examples/audio_rt/studio/opus_audition_wasm.aln`.
+(def- opus-audition-node-src ((wasm-path str)) -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const assert = (c, m) => { if (!c) throw new Error('ASSERT FAIL: ' + m); };\n"
+    "const raw = fs.readFileSync(\"" (mf/json-escape wasm-path) "\");\n"
+    "assert(raw.length <= 266240, 'opus_audition.wasm size ratchet <= 260 KB, got ' + raw.length);\n"
+    "const mod = new WebAssembly.Module(raw);\n"
+    "assert(WebAssembly.Module.imports(mod).length === 0, 'opus_audition.wasm must have 0 imports');\n"
+    "const { exports: ex } = new WebAssembly.Instance(mod, {});\n"
+    "const pIn = ex.alien_wasm_alloc(3840);\n"
+    "const pOut = ex.alien_wasm_alloc(3840);\n"
+    "assert(pIn > 0 && pOut > 0, 'wasm scratch alloc');\n"
+    "assert(ex.opus_audition_frame(pIn, pOut, 960n) === -1n, 'pre-init frame rejected');\n"
+    "assert(ex.opus_audition_init(0n, 64000n) === -1n, 'reject channels=0');\n"
+    "assert(ex.opus_audition_init(3n, 64000n) === -1n, 'reject channels=3');\n"
+    "assert(ex.opus_audition_init(2n, 5999n) === -1n, 'reject bitrate<6000');\n"
+    "assert(ex.opus_audition_init(2n, 510001n) === -1n, 'reject bitrate>510000');\n"
+    "assert(ex.opus_audition_init(2n, 64000n) === 0n, 'init 2ch 64kbps');\n"
+    "assert(ex.opus_audition_frame(0, pOut, 960n) === -1n, 'reject null in');\n"
+    "assert(ex.opus_audition_frame(pIn, 0, 960n) === -1n, 'reject null out');\n"
+    "assert(ex.opus_audition_frame(pIn, pOut, 481n) === -2n, 'reject bad frame size');\n"
+    "assert(ex.opus_audition_frame(pIn, pOut, -960n) === -2n, 'reject negative frame size');\n"
+    "const dv0 = new Int16Array(ex.memory.buffer, pIn, 1920);\n"
+    "for (let i = 0; i < 960; i++) { const v = Math.round(20000 * Math.sin(2 * Math.PI * 440 * i / 48000)); dv0[i*2] = v; dv0[i*2+1] = -v; }\n"
+    "for (const [ch, br, fsam] of [[1n, 16000n, 120n], [2n, 32000n, 240n], [2n, 64000n, 480n], [2n, 128000n, 960n]]) {\n"
+    "  assert(ex.opus_audition_init(ch, br) === 0n, 'init ' + ch + '/' + br);\n"
+    "  assert(ex.opus_audition_frame(pIn, pOut, fsam) > 0n, 'encode/decode ' + ch + '/' + br + '/' + fsam);\n"
+    "}\n"
+    "const mem0 = ex.memory.buffer.byteLength;\n"
+    "assert(ex.opus_audition_init(2n, 64000n) === 0n, 'steady init');\n"
+    "for (let f = 0; f < 50; f++) assert(ex.opus_audition_frame(pIn, pOut, 960n) > 0n, 'steady frame ' + f);\n"
+    "assert(ex.memory.buffer.byteLength === mem0, 'steady-state Wasm32 heap (no OOM growth)');\n"
+    "assert(ex.opus_audition_frame(pIn, pIn, 960n) > 0n, 'in-place overlap safe');\n"
+    "ex.alien_wasm_free(pOut); ex.alien_wasm_free(pIn);\n"
+    "for (const [ch, fsam] of [[1, 480], [2, 960]]) {\n"
+    "  assert(ex.opus_audition_init(BigInt(ch), 64000n) === 0n, 'init ok ch=' + ch);\n"
+    "  const stride = ch * fsam;\n"
+    "  const inPtr = ex.alien_wasm_alloc(stride * 2);\n"
+    "  const outPtr = ex.alien_wasm_alloc(stride * 2);\n"
+    "  let totPkt = 0, lastRms = 0;\n"
+    "  for (let f = 0; f < 6; f++) {\n"
+    "    const dv = new DataView(ex.memory.buffer);\n"
+    "    for (let i = 0; i < fsam; i++) {\n"
+    "      const t = (f * fsam + i) / 48000;\n"
+    "      const s0 = Math.round(16000 * Math.sin(2 * Math.PI * 440 * t));\n"
+    "      dv.setInt16(inPtr + (i * ch) * 2, s0, true);\n"
+    "      if (ch === 2) dv.setInt16(inPtr + (i * ch + 1) * 2, Math.round(16000 * Math.sin(2 * Math.PI * 660 * t)), true);\n"
+    "    }\n"
+    "    const nb = Number(ex.opus_audition_frame(inPtr, outPtr, BigInt(fsam)));\n"
+    "    assert(nb > 10 && nb <= 1276, 'valid RFC 6716 packet bytes: ' + nb);\n"
+    "    totPkt += nb;\n"
+    "    const outV = new Int16Array(ex.memory.buffer, outPtr, stride);\n"
+    "    let ss = 0;\n"
+    "    for (let i = 0; i < stride; i++) { assert(Number.isFinite(outV[i]), 'finite pcm'); ss += outV[i] * outV[i]; }\n"
+    "    lastRms = Math.sqrt(ss / stride);\n"
+    "  }\n"
+    "  assert(totPkt > 200 && lastRms > 5000, 'CELT round-trip non-silent ch=' + ch + ' rms=' + lastRms);\n"
+    "  ex.alien_wasm_free(outPtr); ex.alien_wasm_free(inPtr);\n"
+    "}\n"
+    "console.log('[OK] opus_audition_wasm: 0-import Wasm32 CELT-FB mono+stereo, 50-frame steady heap & <=260KB ratchet verified');\n"))
+
+;; Verify the built `opus_audition.wasm` in `sdir` live in Node.js.
+(def- test-opus-audition-wasm ((tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (node-bin (sh/which "node"))
+    (if (equal node-bin "")
+      (progn (print "[SKIP] studio_test: node not found on PATH for opus_audition_wasm check") 0)
+      (let* ((wp (sh/path-join sdir "opus_audition.wasm"))
+             (hp (sh/path-join tdir "opus_audition_verify.mjs"))
+             (_w (write-file hp (opus-audition-node-src wp)))
+             (rn (sh/exec-cmd (list node-bin hp) ""))
+             (on (s/trim (at rn 1)))
+             (en (s/trim (at rn 2))))
+        (if (not (equal on "")) (print on) nil)
+        (assert-true (fx= (at rn 0) 0) (cat "opus_audition_wasm harness failed:\n" on "\n" en))
+        0))
+    (progn (print "[SKIP] studio_test: node not found on PATH for opus_audition_wasm check") 0)))
+
+;; Emit Part 1 of the Node.js verification harness: Wasm span guards & differential DSP parity.
+(def- studio-core-dsp-node-src ((sdir str)) -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "import path from 'node:path';\n"
+    "import vm from 'node:vm';\n"
+    "import { pathToFileURL } from 'node:url';\n"
+    "const assert = (c, m) => { if (!c) throw new Error('ASSERT FAIL: ' + m); };\n"
+    "const throws = (fn, m) => { let ok = false; try { fn(); } catch { ok = true; } assert(ok, m); };\n"
+    "const rejects = async (fn, m) => { let ok = false; try { await fn(); } catch { ok = true; } assert(ok, m); };\n"
+    "const sdir = \"" (mf/json-escape sdir) "\";\n"
+    "const wasmBytes = fs.readFileSync(path.join(sdir, 'studio_core.wasm'));\n"
+    "assert(wasmBytes.length > 1000 && wasmBytes.length <= 98304, 'studio_core.wasm <=96KB ratchet: ' + wasmBytes.length);\n"
+    "const mod = new WebAssembly.Module(wasmBytes);\n"
+    "assert(WebAssembly.Module.imports(mod).length === 0, 'studio_core.wasm must have 0 imports');\n"
+    "const ex = new WebAssembly.Instance(mod, {}).exports; ex.alien_lib_init();\n"
+    "// H1: Raw Wasm span & null-pointer negative controls across EVERY pointer export (must return -1/-1.0, never trap)\n"
+    "const tp = ex.alien_wasm_alloc(64); assert(tp !== 0, 'alloc nonzero');\n"
+    "assert(ex.studio_peaking_coeffs(1000, 48000, 3, 1.2, 0, 40n) === -1n && ex.studio_peaking_coeffs(1000, 48000, 3, 1.2, tp, 16n) === -1n, 'peaking span/null');\n"
+    "assert(ex.studio_eq_bank(0, 64n, 1n, 48000, tp, 320n) === -1n && ex.studio_eq_bank(tp, 64n, 1n, 48000, 0, 320n) === -1n && ex.studio_eq_bank(tp, 32n, 1n, 48000, tp, 320n) === -1n && ex.studio_eq_bank(0, 0n, 0n, 48000, tp, 64n) === -1n, 'eq_bank span/null');\n"
+    "assert(ex.studio_fft256(0, 2048n, tp, 2048n) === -1n && ex.studio_fft256(tp, 2048n, 0, 2048n) === -1n && ex.studio_fft256(tp, 1024n, tp, 2048n) === -1n && ex.studio_fft256(tp, 2048n, tp, 1024n) === -1n, 'fft256 span/null');\n"
+    "assert(ex.studio_build_wavetable(0, 8192n) === -1n && ex.studio_build_wavetable(tp, 64n) === -1n, 'wavetable span/null');\n"
+    "assert(ex.studio_build_convolver(0n, 48000, 1n, 0, 4096n) === -1n && ex.studio_build_convolver(0n, 48000, 1n, tp, 64n) === -1n && ex.studio_build_convolver(0n, 48000, 2049n, tp, 99999999n) === -1n, 'convolver span/null');\n"
+    "assert(ex.studio_build_hrtf(1n, 1n, 48000, 0, 0, 4096n) === -1n && ex.studio_build_hrtf(1n, 1n, 48000, 0, tp, 64n) === -1n && ex.studio_build_hrtf(129n, 1n, 48000, 0, tp, 99999999n) === -1n && ex.studio_build_hrtf(24n, 65n, 48000, 0, tp, 99999999n) === -1n, 'hrtf span/null');\n"
+    "assert(ex.studio_compute_rms(0, 64n, 16n) === -1 && ex.studio_compute_rms(tp, 32n, 16n) === -1 && ex.studio_compute_rms(tp, 64n, 0n) === -1, 'rms span/null');\n"
+    "assert(ex.studio_synth_demo_pcm(0, 128n, 48000, 512n) === -1n && ex.studio_synth_demo_pcm(tp, 128n, 48000, 64n) === -1n, 'demo_pcm span/null');\n"
+    "ex.alien_wasm_free(tp, 64);\n"
+    "// GPT L + Opus L1: independent null-pointer controls (EQ output, FFT imag, PCM) with VALID spans in a 4096-byte buffer, each paired with a passing positive control\n"
+    "const vp = ex.alien_wasm_alloc(4096); assert(vp !== 0, 'alloc 4096 nonzero'); new Uint8Array(ex.memory.buffer, vp, 4096).fill(0);\n"
+    "assert(ex.studio_eq_bank(vp, 64n, 1n, 48000, 0, 320n) === -1n && ex.studio_eq_bank(vp, 64n, 1n, 48000, vp + 2048, 320n) >= 0n, 'eq_bank null output only');\n"
+    "new Uint8Array(ex.memory.buffer, vp, 4096).fill(0);\n"
+    "assert(ex.studio_fft256(vp, 2048n, 0, 2048n) === -1n && ex.studio_fft256(vp, 2048n, vp + 2048, 2048n) >= 0n, 'fft256 null imag only');\n"
+    "assert(ex.studio_synth_demo_pcm(0, 128n, 48000, 512n) === -1n && ex.studio_synth_demo_pcm(vp, 128n, 48000, 512n) >= 0n, 'demo_pcm null output only');\n"
+    "ex.alien_wasm_free(vp, 4096);\n"
+    "const app = await import(pathToFileURL(path.join(sdir, 'studio_app.mjs')).href);\n"
+    "// Differential EQ, wavetable, FFT256 (TypedArray + plain Array), convolver, HRTF, demo PCM\n"
+    "const p1k = app.peakingCoeffs(1000, 48000, 6.0, 1.2);\n"
+    "const A = Math.pow(10, 6 / 40), w0 = 2 * Math.PI * 1000 / 48000, al = Math.sin(w0) / 2.4, a0 = 1 + al / A;\n"
+    "const ref1k = [(1 + al * A) / a0, -2 * Math.cos(w0) / a0, (1 - al * A) / a0, -2 * Math.cos(w0) / a0, (1 - al / A) / a0];\n"
+    "for (let k = 0; k < 5; k++) assert(Math.abs(p1k[k] - ref1k[k]) < 1e-12, 'peaking 1kHz diff k=' + k);\n"
+    "for (const bad of [[null,0,0,0,0], ['1',0,0,0,0], [1n,0,0,0,0], [{},0,0,0,0], [NaN,0,0,0,0], [1,0,0,2,0]]) assert(app.biquadSectionAdmissible(bad) === false, 'malformed/unstable section');\n"
+    "assert(app.computeDbReduction(null, 0.1) === 0 && app.computeDbReduction('0.5', 0.1) === 0 && app.computeDbReduction(1n, 0.1) === 0, 'strict computeDbReduction');\n"
+    "const re = new Float64Array(256), im = new Float64Array(256), reArr = new Array(256).fill(0), imArr = new Array(256).fill(0);\n"
+    "for (let n = 0; n < 256; n++) re[n] = reArr[n] = Math.cos(2 * Math.PI * 7 * n / 256);\n"
+    "app.fft256(re, im); app.fft256(reArr, imArr);\n"
+    "assert(Math.abs(re[7] - 128) < 1e-11 && Math.abs(im[7]) < 1e-11 && Math.abs(reArr[7] - 128) < 1e-11 && Math.abs(reArr[249] - 128) < 1e-11, 'fft256 TypedArray+Array');\n"
+    "throws(() => app.fft256(new Array(256).fill('1'), new Array(256).fill(0)), 'fft256 rejects string');\n"
+    "throws(() => app.fft256(new Array(256).fill(null), new Array(256).fill(0)), 'fft256 rejects null');\n"
+    "const wt = app.buildWavetableAtlas()[0].values;\n"
+    "assert(Math.abs(wt[64] - 0.55) < 1e-5, 'wt frame0 sin(pi/2)');\n"
+    "let wtRef = 0; for (let h = 1; h <= 7; h++) wtRef += Math.sin(h * 2 * Math.PI * 37 / 256) / h;\n"
+    "assert(Math.abs(wt[2 * 256 + 37] - wtRef * 0.55) < 1e-5, 'wt frame2 saw harmonic diff');\n"))
+
+;; Emit Part 2 of the Node.js verification harness: convolver/HRTF/PCM parity, zero-leak, swap, manifest & core retry.
+(def- studio-core-resilience-node-src () -> str
+  (cat
+    "// M5: Full non-trivial DSP parity: multi-bin non-DC real+imag DFT across all 4 convolver KTables, multi-az/bin HRTF, multi-frame PCM16\n"
+    "const t0 = performance.now(), cv = app.buildConvolverTables('hall', 48000, 375), cvMs = performance.now() - t0;\n"
+    "const isAllZero = (a) => a.every((v) => v === 0);\n"
+    "assert(isAllZero(new Float32Array(16)), 'all-zero detector sanity');\n"
+    "assert(cv.length === 4 && cv.every((t) => t.values.length === 49500 && t.values.every(Number.isFinite) && !isAllZero(t.values)), 'convolver 4 nontrivial tables');\n"
+    "let sl = 13371337, srSeed = (sl ^ 1515870810) >>> 0, step = Math.exp(-6.9 / 48000), env = 1;\n"
+    "const irL = new Float64Array(128), irR = new Float64Array(128); irL[0] = 0.45; irR[0] = 0.45;\n"
+    "for (let i = 1; i < 128; i++) { env *= step; sl = (Math.imul(sl, 1664525) + 1013904223) >>> 0; srSeed = (Math.imul(srSeed, 1664525) + 1013904223) >>> 0; irL[i] = 0.14 * env * ((sl / 4294967296) * 2 - 1); irR[i] = 0.14 * env * ((srSeed / 4294967296) * 2 - 1); }\n"
+    "const kIdx = (p, k) => (k >> 2) * 4 * 375 + p * 4 + (k & 3); // transposed 4-lane KTable layout: bin group, part, lane\n"
+    "for (const k of [0, 1, 7, 19, 64, 127]) {\n"
+    "  let rl = 0, il = 0, rr = 0, ir = 0;\n"
+    "  for (let n = 0; n < 128; n++) { const a = -2 * Math.PI * k * n / 256, c = Math.cos(a), s = Math.sin(a); rl += irL[n] * c; il += irL[n] * s; rr += irR[n] * c; ir += irR[n] * s; }\n"
+    "  assert(Math.abs(cv[0].values[kIdx(0, k)] - rl) < 1e-4 && Math.abs(cv[1].values[kIdx(0, k)] - il) < 1e-4 && Math.abs(cv[2].values[kIdx(0, k)] - rr) < 1e-4 && Math.abs(cv[3].values[kIdx(0, k)] - ir) < 1e-4, 'convolver part0 bin ' + k);\n"
+    "}\n"
+    "assert(cv.every((t) => Math.abs(t.values[kIdx(1, 7)]) > 1e-6), 'convolver part1 non-DC nontrivial across all 4 tables');\n"
+    "throws(() => app.buildConvolverTables('hall', 48000, 2049), 'convolver rejects nParts=2049');\n"
+    "throws(() => app.buildConvolverTables('hall', NaN, 8), 'convolver rejects NaN sr');\n"
+    "const hr = app.buildHrtfAtlasTable(24, 1, 48000, 0)[0].values;\n"
+    "assert(hr.length === 24 * 528 && hr.every(Number.isFinite) && !isAllZero(hr), 'hrtf nontrivial');\n"
+    "const dcD6L = hr[6 * 528], dcD6R = hr[6 * 528 + 264], dcD18L = hr[18 * 528], dcD18R = hr[18 * 528 + 264];\n"
+    "assert(Math.abs(dcD6L - dcD18R) < 1e-4 && Math.abs(dcD6R - dcD18L) < 1e-4 && Math.abs(dcD6L - 1.0) < 0.25 && Math.abs(hr[0] - 1.0) < 0.25, 'hrtf L/R symmetry & absolute near-unity DC');\n"
+    "let azDiff = 0; for (const k of [5, 17, 48, 96]) azDiff += Math.abs(hr[6 * 528 + k] - hr[0 * 528 + k]) + Math.abs(hr[6 * 528 + 132 + k] - hr[12 * 528 + 132 + k]);\n"
+    "assert(azDiff > 0.5, 'hrtf directional variation across azimuths');\n"
+    "for (const d of [1, 3, 6, 9]) {\n"
+    "  const dm = 24 - d;\n"
+    "  for (const k of [0, 1, 5, 17, 48, 96]) {\n"
+    "    assert(Math.abs(hr[d * 528 + k] - hr[dm * 528 + 264 + k]) < 1e-4 && Math.abs(hr[d * 528 + 132 + k] - hr[dm * 528 + 396 + k]) < 1e-4, 'hrtf L/R mirror re/im d=' + d + ' k=' + k);\n"
+    "    assert(Math.abs(hr[d * 528 + 264 + k] - hr[dm * 528 + k]) < 1e-4 && Math.abs(hr[d * 528 + 396 + k] - hr[dm * 528 + 132 + k]) < 1e-4, 'hrtf R/L mirror re/im d=' + d + ' k=' + k);\n"
+    "  }\n"
+    "}\n"
+    "throws(() => app.buildHrtfAtlasTable(129, 1, 48000, 0), 'hrtf rejects nDirs=129');\n"
+    "throws(() => app.buildHrtfAtlasTable(24, 1, 48000, NaN), 'hrtf rejects NaN elev');\n"
+    "const pcm = app.synthDemoPcmI16(0.1, 48000); assert(pcm.length === 9600, 'demo PCM len');\n"
+    "for (const iRef of [0, 1, 137, 1000, 2399, 4799]) {\n"
+    "  const tr = iRef / 48000, eRef = Math.min(1, tr * 25) * Math.exp(-1.4 * tr), wRef = 2 * Math.PI * tr;\n"
+    "  const lRef = Math.round(eRef * 22000 * (Math.sin(261.63 * wRef) * 0.28 + Math.sin(329.63 * wRef) * 0.16 + Math.sin(392 * wRef) * 0.28 + Math.sin(493.88 * wRef) * 0.16));\n"
+    "  const rRef = Math.round(eRef * 22000 * (Math.sin(261.63 * wRef + 0.35) * 0.16 + Math.sin(329.63 * wRef + 0.35) * 0.28 + Math.sin(392 * wRef + 0.35) * 0.16 + Math.sin(493.88 * wRef + 0.35) * 0.28));\n"
+    "  assert(Math.abs(pcm[iRef * 2] - lRef) <= 1 && Math.abs(pcm[iRef * 2 + 1] - rRef) <= 1, 'demo PCM analytical diff i=' + iRef);\n"
+    "}\n"
+    "// L10 + M4 (including vm cross-realm BigInt64Array/DataView rejection with 0 allocs) + H1 600-frame zero-leak\n"
+    "const memBeforeCap = app.getStudioCoreMemoryBytes();\n"
+    "throws(() => app.synthDemoPcmI16(100, 48000), 'demo PCM >2.88M frames rejected pre-alloc');\n"
+    "assert(app.getStudioCoreMemoryBytes() === memBeforeCap, 'oversized PCM did not grow Wasm memory');\n"
+    "const xBig = vm.runInNewContext('new BigInt64Array(256)'), xUBig = vm.runInNewContext('new BigUint64Array(256)'), xDv = vm.runInNewContext('new DataView(new ArrayBuffer(2048))');\n"
+    "const xSpoofBig = vm.runInNewContext('const a = new BigInt64Array(64); Object.defineProperty(a, Symbol.toStringTag, { value: \"Float32Array\" }); a');\n"
+    "const xSpoofDv = vm.runInNewContext('const d = new DataView(new ArrayBuffer(256)); Object.defineProperty(d, Symbol.toStringTag, { value: \"Float32Array\" }); Object.defineProperty(d, \"length\", { value: 64 }); d');\n"
+    "const xF32 = vm.runInNewContext('new Float32Array(64).fill(0.5)'), xF64 = vm.runInNewContext('new Float64Array(256)'), xF64I = vm.runInNewContext('new Float64Array(256)');\n"
+    "const memBeforeXRealm = app.getStudioCoreMemoryBytes(), allocsBeforeXRealm = app.getStudioCoreAllocCount();\n"
+    "for (const badV of [xBig, xUBig, xDv, xSpoofBig, xSpoofDv]) {\n"
+    "  let eR = null, eF = null;\n"
+    "  try { app.computeRms(badV); } catch (e) { eR = e; }\n"
+    "  try { app.fft256(badV, xF64I); } catch (e) { eF = e; }\n"
+    "  assert(eR instanceof TypeError && eF instanceof TypeError, 'cross-realm/spoofed view TypeError');\n"
+    "}\n"
+    "assert(app.getStudioCoreAllocCount() === allocsBeforeXRealm && app.getStudioCoreMemoryBytes() === memBeforeXRealm, 'cross-realm/spoofed rejections must perform 0 Wasm allocs');\n"
+    "assert(Math.abs(app.computeRms(xF32) - 0.5) < 1e-6, 'cross-realm Float32Array accepted');\n"
+    "xF64[0] = 1; app.fft256(xF64, xF64I); assert(Math.abs(xF64[10] - 1) < 1e-12, 'cross-realm Float64Array fft256 accepted');\n"
+    "throws(() => app.computeRms('bad'), 'computeRms rejects string');\n"
+    "throws(() => app.computeRms(new BigInt64Array(4)), 'computeRms rejects BigInt64Array');\n"
+    "throws(() => app.computeRms([0.5, '1']), 'computeRms rejects non-number array elem');\n"
+    "const mbuf = new Float32Array(512).fill(0.25); assert(Math.abs(app.computeRms(mbuf) - 0.25) < 1e-6, 'rms 0.25');\n"
+    "const memAfterWarmup = app.getStudioCoreMemoryBytes();\n"
+    "for (let i = 0; i < 600; i++) assert(Math.abs(app.computeRms(mbuf) - 0.25) < 1e-6, 'rms iter');\n"
+    "assert(app.getStudioCoreMemoryBytes() === memAfterWarmup, 'zero Wasm memory growth over 600 meter frames');\n"
+    "// M3: Overlapping rapid IR swap + duplicate-after-failure + click-while-starting IR controller sync\n"
+    "const rep1 = [], inst1 = []; let rel1;\n"
+    "const sw1 = app.createSwapRunner(async (k) => { if (k === 'hall') await new Promise((r) => { rel1 = r; }); inst1.push(k); return true; }, (_ok, k) => rep1.push(k), null, 'hall');\n"
+    "const pA = sw1('hall'); sw1('plate'); sw1('chamber'); rel1(); await pA;\n"
+    "assert(inst1.join(',') === 'hall,chamber' && rep1.join(',') === 'chamber', 'rapid IR swap');\n"
+    "const rep2 = [], errs2 = []; let rel2, tries2 = 0;\n"
+    "const sw2 = app.createSwapRunner(async (k) => { tries2++; if (tries2 === 1) { await new Promise((r) => { rel2 = r; }); throw new Error('boom'); } return true; }, (ok, k) => rep2.push([ok, k]), (_e, req, prev) => errs2.push([req, prev]), 'hall');\n"
+    "const pB = sw2('plate'); sw2('chamber'); sw2('plate'); rel2(); await pB;\n"
+    "assert(tries2 === 2 && errs2[0][0] === 'plate' && errs2[0][1] === 'hall' && rep2.length === 1 && rep2[0][0] === true && rep2[0][1] === 'plate', 'swap retries after throw');\n"
+    "const rep3 = []; let rel3, tries3 = 0;\n"
+    "const sw3 = app.createSwapRunner(async (k) => { tries3++; if (tries3 === 1) { await new Promise((r) => { rel3 = r; }); return false; } return true; }, (ok, k) => rep3.push([ok, k]), null, 'hall');\n"
+    "const pC = sw3('plate'); sw3('chamber'); sw3('plate'); rel3(); await pC;\n"
+    "assert(tries3 === 2 && rep3.length === 1 && rep3[0][0] === true && rep3[0][1] === 'plate', 'swap retries after false');\n"
+    "// IR controller: click Plate while Hall is starting -> highlight stays Hall until Plate is actually installed; failed swap keeps Hall & retries cleanly\n"
+    "let liveA = false, hiA = 'hall', appliedA = [];\n"
+    "const icA = app.createIrController({ isRunning: () => liveA, swapFn: async (k) => { appliedA.push(k); return true; }, onHighlight: (k) => { hiA = k; }, initialIr: 'hall' });\n"
+    "await icA.click('plate'); assert(hiA === 'hall' && icA.getInstalled() === 'hall' && icA.getQueued() === 'plate', 'pre-live click queues without desync');\n"
+    "liveA = true; await icA.onEngineLive('hall'); assert(appliedA.join(',') === 'plate' && hiA === 'plate' && icA.getInstalled() === 'plate', 'onEngineLive installs & highlights queued IR');\n"
+    "let liveB = false, hiB = 'hall', triesB = 0;\n"
+    "const icB = app.createIrController({ isRunning: () => liveB, swapFn: async () => { triesB++; if (triesB === 1) throw new Error('swap fail'); return true; }, onHighlight: (k) => { hiB = k; }, initialIr: 'hall' });\n"
+    "await icB.click('plate'); assert(hiB === 'hall', 'pre-live highlight stays hall');\n"
+    "liveB = true; await icB.onEngineLive('hall'); assert(triesB === 1 && hiB === 'hall' && icB.getInstalled() === 'hall', 'failed queued swap keeps hall highlighted');\n"
+    "await icB.click('plate'); assert(triesB === 2 && hiB === 'plate' && icB.getInstalled() === 'plate', 'retry after failed queued swap succeeds');\n"
+    "// Queue plate before live -> click chamber while plate is installing -> plate commits, chamber returns false -> highlight & getInstalled MUST stay plate\n"
+    "let liveC = false, hiC = 'hall', relPlate = null;\n"
+    "const icC = app.createIrController({ isRunning: () => liveC, swapFn: async (k) => { if (k === 'plate') { await new Promise((r) => { relPlate = r; }); return true; } return false; }, onHighlight: (k) => { hiC = k; }, initialIr: 'hall' });\n"
+    "await icC.click('plate'); liveC = true; const pLiveC = icC.onEngineLive('hall'); await Promise.resolve();\n"
+    "const pChamC = icC.click('chamber'); relPlate(); await Promise.all([pLiveC, pChamC]);\n"
+    "assert(hiC === 'plate' && icC.getInstalled() === 'plate', 'failed follow-up swap must preserve previously committed IR');\n"
+    "// M2 + H3: Manifest failure -> retry recovery & delayed shared promise; Wasm 404/corrupt/missing-exports -> retry\n"
+    "app.resetManifestForTest();\n"
+    "await rejects(() => app.ensureManifest({ fetchFn: async () => ({ ok: false, status: 503 }) }), 'manifest 503 fails');\n"
+    "let manCalls = 0; const mf = async () => { manCalls++; await new Promise((r) => setTimeout(r, 5)); return { ok: true, json: async () => ({ modules: { synth64: {} } }) }; };\n"
+    "const [mA, mB] = await Promise.all([app.ensureManifest({ fetchFn: mf }), app.ensureManifest({ fetchFn: mf })]);\n"
+    "assert(manCalls === 1 && Boolean(mA.modules.synth64) && mA === mB, 'shared manifest promise + retry');\n"
+    "app.resetStudioCoreForTest();\n"
+    "await rejects(() => app.ensureStudioCore({ fetchFn: async () => ({ ok: false, status: 404 }) }), '404 fails');\n"
+    "await rejects(() => app.ensureStudioCore({ fetchFn: async () => ({ ok: true, arrayBuffer: async () => new Uint8Array([1,2,3,4]).buffer }) }), 'corrupt fails');\n"
+    "await rejects(() => app.ensureStudioCore({ fetchFn: async () => ({ ok: true, arrayBuffer: async () => new Uint8Array([0,97,115,109,1,0,0,0]).buffer }) }), 'missing exports fails');\n"
+    "await app.ensureStudioCore({ bytes: wasmBytes });\n"
+    "assert(Math.abs(app.computeRms(mbuf) - 0.25) < 1e-6, 'core retry recovery');\n"
+    "console.log('[OK] studio_core_wasm: 0-import ' + wasmBytes.length + 'B, conv375=' + cvMs.toFixed(1) + 'ms, spans/diff/zero-leak/swap/manifest/retry verified');\n"))
+
+;; Verify the built `studio_core.wasm` and `studio_app.mjs` contracts live in Node.js.
+(def- test-studio-core-wasm ((tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (node-bin (sh/which "node"))
+    (if (equal node-bin "")
+      (progn (print "[SKIP] studio_test: node not found on PATH for studio_core_wasm check") 0)
+      (let* ((hp (sh/path-join tdir "studio_core_verify.mjs"))
+             (_w (write-file hp (cat (studio-core-dsp-node-src sdir) (studio-core-resilience-node-src))))
+             (rn (sh/exec-cmd (list node-bin hp) ""))
+             (on (s/trim (at rn 1)))
+             (en (s/trim (at rn 2))))
+        (if (not (equal on "")) (print on) nil)
+        (assert-true (fx= (at rn 0) 0) (cat "studio_core_wasm harness failed:\n" on "\n" en))
+        0))
+    (progn (print "[SKIP] studio_test: node not found on PATH for studio_core_wasm check") 0)))
+
+;; Run all Studio and CLI test suites inside an isolated temporary directory.
+(def- run-all ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((sdir (sh/path-join tdir "studio_pages")))
+    (test-studio-build-and-publish root tdir sdir)
+    (test-studio-adversarial-controls root tdir sdir)
+    (test-studio-node-and-browser root tdir sdir)
+    (test-studio-core-wasm tdir sdir)
+    (test-opus-audition-wasm tdir sdir)
+    (test-audio-export-wasm root tdir)
+    (test-emit-kernel root tdir)
+    (print "[PASS] studio_test: ALL Studio build/publish/Wasm19/CoreWasm/ExportWasm/OpusWasm/CSP/CLI/x64 gates PASSED")
+    0))
+
+;; Suite entry point (for `alien --run main`).
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root (repo-root)))
+    (sh/with-temp-dir "audio_rt_studio"
+      (lambda ((tdir str)) -> i64 (run-all root tdir)))))

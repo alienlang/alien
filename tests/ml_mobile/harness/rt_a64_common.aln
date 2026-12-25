@@ -1,0 +1,411 @@
+;;; tests/ml_mobile/harness/rt_a64_common.aln -- Shared freestanding AArch64 direct C API & minimal slab
+;;; bridge bindings for Pure-Alien E2E binaries (rt_runtime_a64.aln, rt_speech_a64.aln, rt_vision_a64.aln).
+
+(module rt_a64_common
+  (export
+    c-guarded c-guarded-free c-free-guarded c-buf-alloc c-buf-free c-free-bufs c-find-tier c-tier-valid
+    c-tier-self-check c-fpcr-get c-fpcr-set
+    c-scale-f32 c-slab-new c-slab-free c-open-pkg c-meta32 c-meta32-self-check c-reopen-self-check
+    c-xxh-init c-xxh-update c-xxh-final c-prefill c-decode c-reset c-append
+    c-logits-hash c-kv-hash hash-buf-hex
+    lcg32 hex8 hex64-buf eq-u64-buf eq-u32-span nth-str)
+
+  ;; Guarded and scratch allocators from tests/ml_mobile/harness/nolibc_start.c.
+  (extern-c x-guarded "hx_guarded" ((n u64)) -> c-ptr)
+  (extern-c x-guarded-free "hx_guarded_free" ((ptr c-ptr) (bytes u64) (lead i32)) -> void)
+  (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
+  (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
+
+  ;; Direct AMPK C API declarations (ext/ml_mobile/ampk.h, ampk_kernels.h, ampk_rt_internal.h).
+  (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
+  (extern-c x-xxh-init "ampk_xxh64_init" ((st c-ptr)) -> void)
+  (extern-c x-xxh-update "ampk_xxh64_update" ((st c-ptr) (p c-ptr) (n u64)) -> void)
+  (extern-c x-xxh-final "ampk_xxh64_final" ((st c-ptr)) -> u64)
+  (extern-c x-kv-hash "ampk_test_model_kv_hash" ((m c-ptr)) -> u64)
+  (extern-c x-prefill "ampk_prefill" ((m c-ptr) (toks c-ptr) (n i32) (err c-ptr)) -> i32)
+  (extern-c x-decode "ampk_decode" ((m c-ptr) (cfg c-ptr) (out-tok c-ptr) (err c-ptr)) -> i32)
+  (extern-c x-reset "ampk_reset" ((m c-ptr) (keep-pos i32) (err c-ptr)) -> i32)
+  (extern-c x-append "ampk_append" ((m c-ptr) (tok i32) (err c-ptr)) -> i32)
+  (extern-c x-logits "ampk_logits" ((m c-ptr) (out-v c-ptr)) -> c-ptr)
+
+  ;; Package reading and the untyped model mapping from tests/ml_mobile/harness/nolibc_start.c.
+  (extern-c x-read-file "hx_read_file" ((path c-str) (out c-ptr)) -> i64)
+  (extern-c x-alloc-untyped "hx_alloc_untyped" ((bytes u64)) -> c-ptr)
+
+  ;; Loader steps shared with ampk_open.c. The two a64_* entries forward to static functions in ampk_meta_tail.h.
+  (extern-c x-validate-prefix "ampk_validate_prefix"
+            ((pkg c-ptr) (n u64) (wasm32 i32) (pi c-ptr) (diag c-ptr)) -> i32)
+  (extern-c x-compute-layout "ampk_compute_layout"
+            ((pi c-ptr) (opts c-ptr) (r0 u64) (stack u64) (lay c-ptr) (binfo c-ptr) (err c-ptr)) -> i32)
+  (extern-c x-meta-tail "a64_validate_meta_tail"
+            ((tail c-ptr) (n u64) (vocab u32) (kind u32) (err c-ptr)) -> i32)
+  (extern-c x-loaded-sections "a64_validate_loaded_sections"
+            ((m c-ptr) (r1 c-ptr) (meta-end u64) (err c-ptr)) -> i32)
+  (extern-c x-init-roles "ampk_init_roles" ((m c-ptr) (err c-ptr)) -> i32)
+
+  ;; Tier symbols, FPCR access and the fenv-bracketed scale in tests/ml_mobile/harness/mlm_a64_bridge.c.
+  (extern-c x-tier-canon "a64_tier_canon" ((kind i32)) -> c-ptr)
+  (extern-c x-fpcr-get "a64_fpcr_get" () -> u32)
+  (extern-c x-fpcr-set "a64_fpcr_set" ((v u32)) -> void)
+  (extern-c x-scale-f32 "a64_scale_f32" ((v i32) (scale-bits u32)) -> u32)
+
+  ;; Allocate bytes ending flush against a trailing PROT_NONE guard page.
+  (def c-guarded ((n int)) -> int !ffi (x-guarded n))
+  ;; Release a trailing-guard mapping acquired via c-guarded (no-op for NULL).
+  (def c-guarded-free ((p int) (n int)) -> i64 !ffi (if (not (= p 0)) (x-guarded-free p n 0) nil) 0)
+  ;; Release every (ptr . bytes) trailing-guard entry in ps (no-op for NULL pointers).
+  (def c-free-guarded ((ps (list (pair int i64)))) -> i64 !ffi
+    (if (null ps) 0 (progn (c-guarded-free (car (car ps)) (cdr (car ps))) (c-free-guarded (cdr ps)))))
+  ;; Allocate n zeroed scratch bytes via hx_buf_alloc.
+  (def c-buf-alloc ((n i64)) -> int !ffi (x-buf-alloc n))
+  ;; Release a scratch buffer acquired via c-buf-alloc (no-op for NULL).
+  (def c-buf-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-buf-free p n) nil) 0)
+  ;; Release every (ptr . bytes) scratch entry in ps (no-op for NULL pointers).
+  (def c-free-bufs ((ps (list (pair int i64)))) -> i64 !ffi
+    (if (null ps) 0 (progn (c-buf-free (car (car ps)) (cdr (car ps))) (c-free-bufs (cdr ps)))))
+  ;; Resolve an AMPK CPU tier by name.
+  (def c-find-tier ((name str)) -> int !ffi (x-find-tier name))
+
+  ;; Return true iff all mandatory ampk_tier function-pointer slots (pinned in harness_io.h) are non-NULL.
+  (def- tier-slots-nonnull-p ((tr int) (offs (list i64))) -> bool !ffi
+    (cond
+      ((null offs) t)
+      ((= (ffi-read-ptr tr (car offs)) 0) nil)
+      (t (tier-slots-nonnull-p tr (cdr offs)))))
+
+  ;; Return true iff every slot in offs differs between ampk_tier pointers a and b.
+  (def- tier-slots-diff-p ((a int) (b int) (offs (list i64))) -> bool !ffi
+    (cond
+      ((null offs) t)
+      ((= (ffi-read-ptr a (car offs)) (ffi-read-ptr b (car offs))) nil)
+      (t (tier-slots-diff-p a b (cdr offs)))))
+
+  ;; Return true iff tr != lo and all 14 L0/L1/L2/L3/MT dot slots differ from lower tier lo.
+  (def- tier-diff-l12-p ((tr int) (lo int)) -> bool !ffi
+    (and (not (= tr lo))
+         (tier-slots-diff-p tr lo (list 24 40 48 56 64 72 80 96 104 112 120 128 136 144))))
+
+  ;; Copy 22 LP64 pointer slots (176 bytes) of ampk_tier from src to dst.
+  (def- copy-tier-loop ((src int) (dst int) (off i64)) -> i64 !ffi
+    (if (fx>= off 176)
+      0
+      (progn
+        (ffi-write-ptr dst off (ffi-read-ptr src off))
+        (copy-tier-loop src dst (fx+ off 8)))))
+
+  ;; Return true iff NUL-terminated C string at ptr equals Alien string want (zero alloc, no length cap).
+  (def- cstr-eq-loop ((ptr int) (want str) (n i64) (i i64)) -> bool !ffi
+    (let ((b (ffi-read-u8 ptr i)))
+      (cond
+        ((fx= i n) (fx= b 0))
+        ((fx= b 0) nil)
+        ((fx= b (char-code-at want i)) (cstr-eq-loop ptr want n (fx+ i 1)))
+        (t nil))))
+
+  ;; Fill dst[i..n) with byte value v.
+  (def- fill-u8-loop ((dst int) (i i64) (n i64) (v i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (ffi-write-u8 dst i v) (fill-u8-loop dst (fx+ i 1) n v))))
+
+  ;; Verify tier vtable has exact name, non-NULL mandatory slots, and strict ISA distinctness.
+  (def c-tier-valid ((tr int) (want str)) -> bool !ffi
+    (let ((np (if (= tr 0) 0 (ffi-read-ptr tr 0)))
+          (wn (len want)))
+      (cond
+        ((or (= np 0) (fx= wn 0) (not (cstr-eq-loop np want wn 0))) nil)
+        ((not (tier-slots-nonnull-p tr (list 8 16 24 40 48 56 64 72 80 96 104 112 120 128 136 144 168))) nil)
+        ((equal want "scalar") t)
+        (t
+         (let ((sc (x-tier-canon 0)))
+           (cond
+             ((or (= sc 0) (not (tier-slots-diff-p tr sc (list 8 16 168))) (not (tier-diff-l12-p tr sc))) nil)
+             ((and (or (equal want "dotprod") (equal want "i8mm"))
+                   (let ((ne (x-tier-canon 1)))
+                     (or (= ne 0) (= (ffi-read-ptr tr 32) 0) (not (tier-diff-l12-p tr ne)))))
+              nil)
+             ((equal want "i8mm")
+              (let ((dp (x-tier-canon 2)))
+                (and (not (= dp 0)) (not (= tr dp))
+                     (not (= (ffi-read-ptr tr 88) 0))
+                     (not (= (ffi-read-ptr tr 152) 0))
+                     (not (= (ffi-read-ptr tr 160) 0))
+                     (tier-slots-diff-p tr dp (list 80 88 96 152 160)))))
+             (t t)))))))
+
+  ;; Copy src tier into tmp, splice slot off from donor, and return true iff c-tier-valid rejects it for want.
+  (def- tier-reject-splice-1 ((tmp int) (src int) (donor int) (off i64) (want str)) -> bool !ffi
+    (copy-tier-loop src tmp 0)
+    (ffi-write-ptr tmp off (ffi-read-ptr donor off))
+    (not (c-tier-valid tmp want)))
+
+  ;; Run name negative-path & partial-fallback self-checks on c-tier-valid (fails closed if any AArch64 tier is absent).
+  (def c-tier-self-check () -> bool !ffi
+    (let ((sc (x-tier-canon 0))
+          (ne (x-tier-canon 1))
+          (dp (x-tier-canon 2))
+          (i8 (x-tier-canon 3)))
+      (if (or (= sc 0) (= ne 0) (= dp 0) (= i8 0)
+              (not (c-tier-valid sc "scalar")) (not (c-tier-valid ne "neon"))
+              (not (c-tier-valid dp "dotprod")) (not (c-tier-valid i8 "i8mm")))
+        nil
+        (let* ((tmp (x-buf-alloc 176))
+               (nm65 (x-buf-alloc 65))
+               (s64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+               (ok (and (not (= tmp 0)) (not (= nm65 0))
+                        (not (c-tier-valid 0 "scalar"))
+                        (not (c-tier-valid ne "neo"))
+                        (progn
+                          (copy-tier-loop ne tmp 0)
+                          (ffi-write-ptr tmp 0 0)
+                          (not (c-tier-valid tmp "neon")))
+                        (progn
+                          (ffi-write-u8 nm65 0 110)
+                          (ffi-write-u8 nm65 1 101)
+                          (ffi-write-u8 nm65 2 120)
+                          (ffi-write-u8 nm65 3 110)
+                          (ffi-write-u8 nm65 4 0)
+                          (copy-tier-loop ne tmp 0)
+                          (ffi-write-ptr tmp 0 nm65)
+                          (not (c-tier-valid tmp "neon")))
+                        (progn
+                          (fill-u8-loop nm65 0 64 97)
+                          (ffi-write-u8 nm65 64 0)
+                          (copy-tier-loop ne tmp 0)
+                          (ffi-write-ptr tmp 0 nm65)
+                          (and (not (c-tier-valid tmp "neon")) (c-tier-valid tmp s64)))
+                        (tier-reject-splice-1 tmp ne sc 56 "neon")
+                        (progn
+                          (copy-tier-loop dp tmp 0)
+                          (ffi-write-ptr tmp 72 (ffi-read-ptr sc 72))
+                          (ffi-write-ptr tmp 56 (ffi-read-ptr sc 56))
+                          (not (c-tier-valid tmp "dotprod")))
+                        (tier-reject-splice-1 tmp i8 ne 80 "i8mm")
+                        (tier-reject-splice-1 tmp i8 dp 88 "i8mm")
+                        (tier-reject-splice-1 tmp i8 dp 96 "i8mm"))))
+          (c-buf-free nm65 65)
+          (c-buf-free tmp 176)
+          ok))))
+
+  ;; Read raw AArch64 FPCR bits.
+  (def c-fpcr-get () -> i64 !ffi (x-fpcr-get))
+  ;; Write raw AArch64 FPCR bits.
+  (def c-fpcr-set ((v i64)) -> void !ffi (x-fpcr-set v))
+  ;; Compute exact binary32 (float)v * f32(scale-bits) inside ampk_fenv_call, returning IEEE u32 bits.
+  (def c-scale-f32 ((v i64) (scale-bits i64)) -> i64 !ffi (x-scale-f32 v scale-bits))
+
+  ;; Create the 16-byte owner {mapping, slab capacity} of the one live model mapping; 0 when out of memory.
+  (def c-slab-new ((cap i64)) -> int !ffi
+    (let ((own (x-buf-alloc 16)))
+      (if (= own 0) nil (ffi-write-u64 own 8 cap))
+      own))
+  ;; Release the mapping held by own, if any. Its size is the slab capacity plus 64 KiB of alignment slack.
+  (def- slab-unmap ((own int)) -> i64 !ffi
+    (c-guarded-free (ffi-read-ptr own 0) (+ (ffi-read-u64 own 8) 65536)))
+  ;; Release own and its mapping (no-op for NULL). Every model opened through own becomes invalid.
+  (def c-slab-free ((own int)) -> i64 !ffi
+    (if (= own 0) 0 (progn (slab-unmap own) (c-buf-free own 16))))
+
+  ;; Give own a fresh mapping and return its first 64 KiB boundary, or 0 with the old mapping still live. New
+  ;; anonymous storage has no declared type (C11 6.5p6), so the validators may store any C object in it.
+  (def- slab-remap ((own int)) -> int !ffi
+    (let ((map (x-alloc-untyped (+ (ffi-read-u64 own 8) 65536))))
+      (if (= map 0)
+        0
+        (progn
+          (slab-unmap own)
+          (ffi-write-ptr own 0 map)
+          (let ((end (+ map 65535))) (- end (mod end 65536)))))))
+
+  ;; Read a bounds-checked 32-bit META field at byte offset key through m->pi.meta.
+  (def c-meta32 ((m int) (key i64)) -> i64 !ffi
+    (let ((meta (if (= m 0) 0 (ffi-read-ptr m 672))))
+      (if (or (= meta 0) (fx< key 0) (fx> key 508)) 0 (ffi-read-u32 meta key))))
+
+  ;; True iff c-meta32 reads offsets 64 (vocab) and 508 of the live model m and answers 0 for a NULL model and for
+  ;; offsets -1, 509 and 2^32 + 64. The last META word is nonzero meanwhile, so an unchecked read is visible.
+  (def c-meta32-self-check ((m int) (vocab i64)) -> bool !ffi
+    (let* ((meta (ffi-read-ptr m 672)) (last (ffi-read-u32 meta 508))
+           (_ (ffi-write-i32 meta 508 305419896))
+           (ok (and (fx> vocab 0) (fx= (c-meta32 m 64) vocab) (fx= (c-meta32 m 508) 305419896)
+                    (fx= (c-meta32 0 64) 0) (fx= (c-meta32 m -1) 0) (fx= (c-meta32 m 509) 0)
+                    (fx= (c-meta32 m 4294967360) 0))))
+      (ffi-write-i32 meta 508 last)
+      ok))
+
+  ;; Return base plus the uint64_t region offset stored at byte offset fld of ampk_layout lay.
+  (def- region ((base int) (lay int) (fld i64)) -> int !ffi (ffi-ptr-add base (ffi-read-u64 lay fld)))
+
+  ;; Return the ampk_section of kind k in ampk_prefix_info pi, or 0 when the package omits it.
+  (def- sec-of ((pi int) (k i64)) -> int !ffi
+    (let ((i (ffi-read-i32 pi (fx+ 528 (fx* k 4)))))
+      (if (fx< i 0) 0 (ffi-ptr-add pi (fx+ 16 (fx* i 32))))))
+
+  ;; Copy section kind k of package pkg to dst and return dst, or 0 when the package omits it.
+  (def- load-sec ((pkg int) (pi int) (k i64) (dst int)) -> int !ffi
+    (let ((s (sec-of pi k)))
+      (if (= s 0)
+        0
+        (progn (ffi-memcpy dst (ffi-ptr-add pkg (ffi-read-u64 s 8)) (ffi-read-u64 s 16)) dst))))
+
+  ;; Bind the zeroed ampk_model m, which is also its slab base, and load its sections; returns region R1.
+  ;; Every ampk_model, ampk_prefix_info, ampk_section and ampk_layout offset is pinned in mlm_a64_bridge.c.
+  (def- bind-model ((m int) (pkg int) (pi int) (lay int) (tr int)) -> int !ffi
+    (let ((r1 (region m lay 24)))
+      (ffi-write-i32 m 8 (ffi-read-u32 lay 288))
+      (ffi-write-i32 m 12 1)
+      (ffi-write-ptr m 32 m)
+      (ffi-write-u64 m 40 (ffi-read-u64 lay 104))
+      (ffi-memcpy (ffi-ptr-add m 104) pi 576)
+      (ffi-memcpy (ffi-ptr-add m 680) lay 296)
+      (ffi-write-ptr m 2144 (region m lay 40))
+      (ffi-write-ptr m 2152 (if (> (ffi-read-u64 lay 64) 0) (region m lay 56) 0))
+      (ffi-write-ptr m 2160 (region m lay 72))
+      (ffi-write-ptr m 2400 tr)
+      (ffi-write-ptr m 672 (load-sec pkg pi 1 (region r1 lay 216)))
+      (ffi-write-ptr m 2112 (ffi-read-ptr m 672))
+      (ffi-write-ptr m 2120 (load-sec pkg pi 2 (region r1 lay 224)))
+      (ffi-write-ptr m 2128 (load-sec pkg pi 4 (region r1 lay 232)))
+      (ffi-write-ptr m 2136 (load-sec pkg pi 5 (region r1 lay 240)))
+      (ffi-write-ptr m 48 (load-sec pkg pi 3 (region m lay 88)))
+      (ffi-write-u64 m 56 (ffi-read-u64 (sec-of pi 3) 16))
+      (load-sec pkg pi 6 (region r1 lay 248))
+      r1))
+
+  ;; Run the hosted loader's META tail, section and role validators on m; META is section 0 at m + 120.
+  (def- model-valid-p ((m int) (r1 int) (err int)) -> bool !ffi
+    (let ((end (+ (ffi-read-u64 m 128) (ffi-read-u64 m 136))))
+      (and (or (<= end 1152)
+               (fx= (x-meta-tail (ffi-ptr-add (ffi-read-ptr m 2112) 512) (- end 1152)
+                                 (c-meta32 m 64) (c-meta32 m 0) err) 0))
+           (fx= (x-loaded-sections m r1 end err) 0)
+           (fx= (x-init-roles m err) 0))))
+
+  ;; Open path using the zeroed 976-byte scratch sc: ampk_prefix_info @0, ampk_layout @576, ampk_open_opts @872,
+  ;; ampk_diag @936, ampk_err @952 and the package pointer @968. R0 is sizeof(ampk_model) rounded up to 64.
+  (def- open-with ((path str) (tr int) (own int) (sc int)) -> int !ffi
+    (let* ((lay (ffi-ptr-add sc 576)) (opts (ffi-ptr-add sc 872)) (err (ffi-ptr-add sc 952))
+           (n (x-read-file path (ffi-ptr-add sc 968)))
+           (pkg (ffi-read-ptr sc 968)))
+      (ffi-write-i32 opts 8 1)
+      (if (or (fx< n 1152) (= pkg 0)
+              (not (fx= (x-validate-prefix pkg n 0 sc (ffi-ptr-add sc 936)) 0))
+              (not (fx= (x-compute-layout sc opts 3840 65536 lay 0 err) 0))
+              (> (ffi-read-u64 lay 104) (ffi-read-u64 own 8)))
+        0
+        (let ((m (slab-remap own)))
+          (if (= m 0)
+            0
+            (progn
+              (ffi-memset m 0 (ffi-read-u64 lay 104))
+              (if (model-valid-p m (bind-model m pkg sc lay tr) err) m 0)))))))
+
+  ;; Open and validate an AMPK package into a fresh mapping of own, replacing any earlier model; 0 on failure.
+  (def c-open-pkg ((path str) (tr int) (own int)) -> int !ffi
+    (let* ((sc (x-buf-alloc 976))
+           (m (if (or (= sc 0) (= tr 0) (= own 0)) 0 (open-with path tr own sc))))
+      (c-buf-free sc 976)
+      m))
+
+  ;; True iff own still holds mapping map and its model m still reads vocab from META.
+  (def- still-live-p ((own int) (map int) (m int) (vocab i64)) -> bool !ffi
+    (and (= (ffi-read-ptr own 0) map) (fx= (c-meta32 m 64) vocab)))
+
+  ;; True iff reopening through own fails for a slab capacity that is too small and for a missing file, and each
+  ;; failure keeps the live model m. The capacity is restored because it also sizes the unmap.
+  (def c-reopen-self-check ((own int) (m int) (vocab i64) (path str) (tr int)) -> bool !ffi
+    (let* ((map (ffi-read-ptr own 0)) (cap (ffi-read-u64 own 8))
+           (_ (ffi-write-u64 own 8 4096))
+           (small (c-open-pkg path tr own))
+           (_ (ffi-write-u64 own 8 cap)))
+      (and (= small 0) (still-live-p own map m vocab)
+           (= (c-open-pkg (cat path ".missing") tr own) 0) (still-live-p own map m vocab))))
+
+  ;; Initialize an ampk_xxh64_state buffer (128 bytes).
+  (def c-xxh-init ((st int)) -> void !ffi (x-xxh-init st))
+  ;; Feed n raw bytes at pointer p into ampk_xxh64_state st.
+  (def c-xxh-update ((st int) (p int) (n int)) -> void !ffi (x-xxh-update st p n))
+  ;; Finalize ampk_xxh64_state st into 8-byte little-endian buffer out8.
+  (def c-xxh-final ((st int) (out8 int)) -> void !ffi
+    (ffi-write-u64 out8 0 (x-xxh-final st)))
+  ;; Run ampk_prefill over n int32 tokens at toks.
+  (def c-prefill ((m int) (toks int) (n i64)) -> i64 !ffi (x-prefill m toks n 0))
+  ;; Run ampk_decode with a 48-byte ampk_sampling struct buffer cfg and store next token at out-tok.
+  (def c-decode ((m int) (cfg int) (temp f64) (top-k i64) (top-p f64) (min-p f64)
+                 (rep-p f64) (seed-hi i64) (seed-lo i64) (out-tok int)) -> i64 !ffi
+    (ffi-write-f64 cfg 0 temp)
+    (ffi-write-i32 cfg 8 top-k)
+    (ffi-write-i32 cfg 12 0)
+    (ffi-write-f64 cfg 16 top-p)
+    (ffi-write-f64 cfg 24 min-p)
+    (ffi-write-f64 cfg 32 rep-p)
+    (ffi-write-i32 cfg 40 seed-lo)
+    (ffi-write-i32 cfg 44 seed-hi)
+    (x-decode m cfg out-tok 0))
+  ;; Run ampk_reset(m, keep-pos, NULL).
+  (def c-reset ((m int) (keep-pos i64)) -> i64 !ffi (x-reset m keep-pos 0))
+  ;; Run ampk_append(m, tok, NULL).
+  (def c-append ((m int) (tok i64)) -> i64 !ffi (x-append m tok 0))
+  ;; Hash current model logits into 8-byte buffer out8 using caller scratch (st128, v4); 0 on success.
+  (def c-logits-hash ((m int) (st128 int) (v4 int) (out8 int)) -> i64 !ffi
+    (ffi-write-i32 v4 0 0)
+    (let* ((lg (x-logits m v4))
+           (v (ffi-read-i32 v4 0)))
+      (if (or (= lg 0) (fx<= v 0))
+        -1
+        (progn
+          (x-xxh-init st128)
+          (x-xxh-update st128 lg (fx* v 4))
+          (c-xxh-final st128 out8)
+          0))))
+  ;; Store ampk_test_model_kv_hash(m) into 8-byte little-endian buffer out8.
+  (def c-kv-hash ((m int) (out8 int)) -> void !ffi
+    (ffi-write-u64 out8 0 (x-kv-hash m)))
+
+  ;; Advance unsigned 32-bit LCG state (s * 1664525 + 1013904223) mod 2^32.
+  (def lcg32 ((s i64)) -> i64
+    (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+  ;; Return one lowercase hexadecimal character for nibble d in 0..15.
+  (def- hex-nib ((d i64)) -> str
+    (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))))
+
+  ;; Format an unsigned 32-bit integer as 8 lowercase hexadecimal characters.
+  (def- hex8-loop ((v i64) (sh i64) (acc str)) -> str
+    (if (fx< sh 0)
+      acc
+      (hex8-loop v (fx- sh 4) (cat acc (hex-nib (fxand (fxshr v sh) 15))))))
+
+  ;; Format an unsigned 32-bit integer as 8 lowercase hex digits.
+  (def hex8 ((v i64)) -> str
+    (hex8-loop v 28 ""))
+
+  ;; Format an 8-byte little-endian uint64 buffer at buf as 16 lowercase hex digits.
+  (def hex64-buf ((buf int)) -> str !ffi
+    (cat (hex8 (ffi-read-u32 buf 4)) (hex8 (ffi-read-u32 buf 0))))
+
+  ;; Hash n raw bytes at buf into 16 lowercase XXH64 hex digits using scratch (st128, out8).
+  (def hash-buf-hex ((st128 int) (out8 int) (buf int) (n i64)) -> str !ffi
+    (x-xxh-init st128)
+    (x-xxh-update st128 buf n)
+    (c-xxh-final st128 out8)
+    (hex64-buf out8))
+
+  ;; Return true iff two 8-byte little-endian uint64 buffers are identical.
+  (def eq-u64-buf ((a int) (b int)) -> bool !ffi
+    (and (fx= (ffi-read-u32 a 0) (ffi-read-u32 b 0))
+         (fx= (ffi-read-u32 a 4) (ffi-read-u32 b 4))))
+
+  ;; Return true iff n consecutive uint32 words at a and b are bit-for-bit equal.
+  (def eq-u32-span ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (ffi-read-u32 a (fx* i 4)) (ffi-read-u32 b (fx* i 4)))) nil)
+      (t (eq-u32-span a b (fx+ i 1) n))))
+
+  ;; Return the idx-th string of list xs, or "" if out of bounds.
+  (def nth-str ((xs (list str)) (idx i64)) -> str
+    (cond
+      ((null xs) "")
+      ((fx= idx 0) (car xs))
+      (t (nth-str (cdr xs) (fx- idx 1))))))

@@ -83,7 +83,7 @@
   - `W9 AEC 16 kHz`: `7.20 us` Alien C11 (`1,111.1x` RT), `8.38 us` Apple M4 Pro NEON (`955x` RT in `results_mac_a64.json`), and `9.39 us` in `34.9 KB` direct `wasm32` (`852.0x` RT), achieving `50.84 dB` far-end ERLE and `37.38 dB` double-talk SI-SDR.
   - `W9 AEC vs WebRTC 1.3 AEC3` (speech-like head-to-head, [`bench/audio_rt/bench_aec3.cc`](../bench/audio_rt/bench_aec3.cc)): `9.19 us` C11 (**8.58x** faster than WebRTC AEC3 `78.85 us/10ms`) and `12.09 us` direct x86-64 AVX2 (**6.66x** faster than `80.54 us/10ms`), achieving `54.36 dB` vs `29.51 dB` speech ERLE and `16.88 dB` vs `10.23 dB` speech double-talk SI-SDR.
   - `W7_rnn_vad` & self-contained `W10b_full` vs WebRTC 1.3 APM
-    ([`tests/audio_rt/rnn_vad_parity_test.aln`](../tests/audio_rt/rnn_vad_parity_test.aln), `124`-file
+    ([`tests/audio_rt/dsp/rnn_vad_parity_test.aln`](../tests/audio_rt/dsp/rnn_vad_parity_test.aln), `124`-file
     SHA-256 verified closure): `W7_rnn_vad` `11.26-12.14 us` vs WebRTC `29.29-31.29 us` (**2.58x-2.61x**
     faster, `F1 = 1.00000` across `16/24/32/48 kHz`, `14.8-16.4 us` Wasm32, `34.4 KB` `.wasm`);
     `W10b_full` `19.71 / 27.21 / 28.31 us` vs WebRTC `AudioProcessing` `44.92 / 56.38 / 54.01 us`

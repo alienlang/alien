@@ -1,0 +1,79 @@
+;;; tests/ml_mobile/harness/rt_vision_a64.aln -- Pure-Alien freestanding AArch64 SigLIP/CLIP vision E2E
+;;; parity driver (linked with nolibc_start.c + mlm_a64_bridge.c under qemu-aarch64).
+
+(import rt_a64_common :as a)
+
+;; Direct AMPK vision C API declaration (ext/ml_mobile/ampk.h).
+(extern-c x-image-embed "ampk_image_embed"
+  ((m c-ptr) (img c-ptr) (bytes u64) (w i32) (h i32) (stride i32)
+   (out-emb c-ptr) (out-dim c-ptr) (err c-ptr)) -> i32)
+
+;; Fill deterministic RGB8 image with 0xEE stride-padding bytes after 3*w active columns.
+(def- det-rgb-loop ((dst int) (w3 i64) (h i64) (stride i64) (y i64) (x i64) (s i64)) -> i64 !ffi
+  (cond
+    ((fx>= y h) 0)
+    ((fx>= x stride) (det-rgb-loop dst w3 h stride (fx+ y 1) 0 s))
+    ((fx< x w3)
+     (let ((ns (a/lcg32 s)))
+       (ffi-write-u8 dst (fx+ (fx* y stride) x) (fxand (fxshr ns 24) 255))
+       (det-rgb-loop dst w3 h stride y (fx+ x 1) ns)))
+    (t (ffi-write-u8 dst (fx+ (fx* y stride) x) 238)
+       (det-rgb-loop dst w3 h stride y (fx+ x 1) s))))
+
+;; Embed all 4 deterministic images ({97x61+5, sxs+0, 5x3+0, 400x7+2}) feeding embeddings into XXH64 st.
+(def- embed-set ((m int) (img int) (st int) (out-emb int) (out-dim int) (s i64) (k i64)) -> bool !ffi
+  (if (fx>= k 4)
+    t
+    (let* ((w (cond ((fx= k 0) 97) ((fx= k 1) s) ((fx= k 2) 5) (t 400)))
+           (h (cond ((fx= k 0) 61) ((fx= k 1) s) ((fx= k 2) 3) (t 7)))
+           (pad (cond ((fx= k 0) 5) ((fx= k 3) 2) (t 0))))
+      (if (or (fx<= w 0) (fx<= h 0) (fx> w 4096) (fx> h 4096))
+        nil
+        (let* ((stride (fx+ (fx* 3 w) pad))
+               (bytes (fx* stride h)))
+          (if (fx> bytes 65536)
+            nil
+            (let ((img-slice (ffi-ptr-add img (fx- 65536 bytes))))
+              (det-rgb-loop img-slice (fx* 3 w) h stride 0 0 (fx+ k 1))
+              (ffi-write-ptr out-emb 0 0)
+              (ffi-write-i32 out-dim 0 0)
+              (let* ((rc (x-image-embed m img-slice bytes w h stride out-emb out-dim 0))
+                     (ep (ffi-read-ptr out-emb 0))
+                     (dm (ffi-read-i32 out-dim 0)))
+                (if (and (fx= rc 0) (not (= ep 0)) (fx> dm 0))
+                  (progn
+                    (a/c-xxh-update st ep (fx* dm 4))
+                    (embed-set m img st out-emb out-dim s (fx+ k 1)))
+                  nil)))))))))
+
+;; Freestanding AArch64 vision E2E entry point (usage: vision_a64 <pkg> <tier>).
+(def main () -> i64 (!io !ffi)
+  (let ((av (sys-argv)))
+    (if (not (fx= (len av) 3))
+      (progn (print-err "usage: vision_a64 <pkg> <tier>") 2)
+      (let* ((pkg (a/nth-str av 1))
+             (tname (a/nth-str av 2))
+             (tr (a/c-find-tier tname))
+             (img (a/c-guarded 65536))
+             (st (a/c-buf-alloc 128))
+             (out-emb (a/c-buf-alloc 8))
+             (out-dim (a/c-buf-alloc 4))
+             (sig (a/c-buf-alloc 8))
+             (own (a/c-slab-new 4194304))
+             (rc
+               (cond
+                 ((not (a/c-tier-valid tr tname)) (progn (print-err "[FAIL] unknown tier") 1))
+                 ((or (= img 0) (= st 0) (= out-emb 0) (= out-dim 0) (= sig 0)) (progn (print-err "[FAIL] alloc") 1))
+                 (t
+                  (let ((m (a/c-open-pkg pkg tr own)))
+                    (cond
+                      ((= m 0) (progn (print-err "[FAIL] a64 open") 1))
+                      ((progn (a/c-xxh-init st) (not (embed-set m img st out-emb out-dim (a/c-meta32 m 96) 0)))
+                       (progn (print-err "[FAIL] a64 embed") 1))
+                      (t (a/c-xxh-final st sig)
+                         (print (cat "[PASS] a64-vision sig=" (a/hex64-buf sig)))
+                         0)))))))
+        (a/c-slab-free own)
+        (a/c-free-bufs (list (cons sig 8) (cons out-dim 4) (cons out-emb 8) (cons st 128)))
+        (a/c-guarded-free img 65536)
+        rc))))

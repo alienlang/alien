@@ -18,8 +18,8 @@
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "rt-e2e" (list "tests/ml_mobile/rt_ffi_e2e.aln"))
-        (cons "rt-al" (list "tests/ml_mobile/rt_runtime_alien.aln"))
+  (list (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
+        (cons "rt-al" (list "tests/ml_mobile/runtime/rt_runtime_alien.aln"))
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
         (cons "size-report" (list "bench/ml_mobile/size_report.aln"))
         (cons "models-json" (list "bench/ml_mobile/models.json"))))

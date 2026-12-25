@@ -1,0 +1,590 @@
+;;; tests/ml_mobile/harness/rt_kernels_core.aln -- Shared Pure-Alien KHV1 bit-exact kernel harness core
+;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.2). Decodes and replays all 24 KHV1 binary record
+;;; tags across hosted x86-64, freestanding AArch64, and Wasm32 via tests/ml_mobile/harness/kernels_bridge.c.
+
+(module rt_kernels_core
+  (export kh-harness-run native-buf-alloc native-buf-free native-guarded-alloc native-guarded-free)
+
+  (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
+  ;; Fixed-width guard ABI on every target; Wasm passes its own scratch allocator instead.
+  (extern-c x-guarded "hx_guarded" ((bytes u64)) -> c-ptr)
+  (extern-c x-guarded-free "hx_guarded_free" ((ptr c-ptr) (bytes u64) (lead i32)) -> void)
+  (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
+  (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
+  (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
+  (import rt_tier_calls :only (x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt))
+  (import rt_fenv_bracket :as fe)
+  (extern-c x-scalar-op "kh_scalar_op" ((op i32) (a u32) (b u32)) -> u32)
+  (extern-c x-dot-f16 "kh_dot_f16" ((w c-ptr) (x c-ptr) (n u32)) -> u32)
+  (extern-c x-sum-op "kh_sum_op" ((op i32) (x c-ptr) (a u32) (n u32)) -> u32)
+  (extern-c x-arsc "kh_arsc" ((x c-ptr) (y c-ptr) (a u32) (b u32) (n u32)) -> void)
+  (extern-c x-rope "kh_rope" ((x c-ptr) (out c-ptr) (c c-ptr) (s c-ptr) (hd u32) (mode u32)) -> void)
+  (extern-c x-silu-row "kh_silu_row" ((x c-ptr) (y c-ptr) (out c-ptr) (n u32)) -> i32)
+  (extern-c x-simd4-quad "kh_simd4_quad" ((x c-ptr) (ev4 c-ptr) (sv4 c-ptr)) -> i32)
+  (extern-c x-store-f16 "kh_store_f16" ((x c-ptr) (dst c-ptr) (n u32)) -> i32)
+  (extern-c x-math-log "ampk_math_e10_log_f32" ((x f32)) -> f32)
+  (extern-c x-math-log10 "ampk_math_e10_log10_f32" ((x f32)) -> f32)
+  (extern-c x-math-sqrt "ampk_math_e10_sqrt_f32" ((x f32)) -> f32)
+  (extern-c x-math-exp "ampk_math_e10_exp_f32" ((x f32)) -> f32)
+
+  ;; Guarded input buffers and individually allocated C-facing scratch buffers.
+  (struct KhBufs
+    (xb int) (yb int) (wb int) (ab int) (aux0 int) (aux1 int) (out-f int)
+    (wq3 int) (wh3 int) (ws2 int) (got int) (want int) (ap int) (is32 bool) (regs int))
+
+  ;; Copy n bytes via ffi-memcpy (guarded against n == 0).
+  (def- x-memcpy ((d int) (s int) (n i64)) -> i64 !ffi (if (fx> n 0) (ffi-memcpy d s n) nil) 0)
+
+  ;; Buffer capacities matching KHV1 record bounds in test_kernels_bitexact.aln.
+  (def- k-max-f () -> i64 65536)
+  (def- k-max-blk () -> i64 2048)
+  (def- k-max-kblk () -> i64 256)
+  (def- k-w-sz () -> i64 69632)
+  (def- k-a-sz () -> i64 73728)
+  (def- k-got-sz () -> i64 73792)
+
+  ;; Portable stdout/stderr write.
+  (def- puts ((fd i64) (s str)) -> i64 !ffi (x-puts fd s) 0)
+
+  ;; Format low 32 bits as 8 lowercase hex characters.
+  (def- hex-nib ((n i64)) -> str
+    (let ((d (fxand n 15))) (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))))
+
+  (def- hex32-loop ((v i64) (k i64) (acc (list str))) -> str
+    (if (fx>= k 8) (bytes-concat acc) (hex32-loop (fxshr v 4) (fx+ k 1) (cons (hex-nib v) acc))))
+
+  (def- hex32 ((v i64)) -> str (hex32-loop v 0 nil))
+
+  ;; Report one 32-bit mismatch (capped at first 10 diagnostics); returns updated nfail.
+  (def- report ((nfail i64) (kind str) (idx i64) (got i64) (want i64)) -> i64 !ffi
+    (let ((nf (fx+ nfail 1)))
+      (if (fx<= nf 10)
+        (puts 2 (bytes-concat (list "[FAIL] " kind " record " (str idx) ": got " (hex32 got) " want " (hex32 want) "\n")))
+        0)
+      nf))
+
+  ;; Report one differing byte at offset off (capped at first 10 diagnostics); returns updated nfail.
+  (def- report-byte ((nfail i64) (kind str) (idx i64) (off i64) (got i64) (want i64)) -> i64 !ffi
+    (let ((nf (fx+ nfail 1)))
+      (if (fx<= nf 10)
+        (puts 2 (bytes-concat (list "[FAIL] " kind " record " (str idx) ": first differing byte at offset "
+                                    (str off) ": got " (hex32 got) " want " (hex32 want) "\n")))
+        0)
+      nf))
+
+  ;; Fill 64 trailing sentinel bytes (0xA5) past packed output buffer p[0..n).
+  (def- guard-b-fill ((p int) (n i64) (i i64)) -> i64 !ffi
+    (if (fx>= i 64) 0 (progn (ffi-write-u8 p (fx+ n i) 165) (guard-b-fill p n (fx+ i 1)))))
+
+  ;; Verify 64 trailing sentinel bytes remain 0xA5; returns updated nfail.
+  (def- guard-b-chk ((p int) (n i64) (tag str) (idx i64) (i i64) (nf i64)) -> i64 !ffi
+    (cond
+      ((fx>= i 64) nf)
+      ((not (fx= (ffi-read-u8 p (fx+ n i)) 165)) (report nf tag idx i 165))
+      (t (guard-b-chk p n tag idx (fx+ i 1) nf))))
+
+  ;; Fill 16 trailing sentinel u32 words (0xA5A5A5A5) past float buffer p[0..n).
+  (def- guard-f-fill ((p int) (n i64) (i i64)) -> i64 !ffi
+    (if (fx>= i 16) 0 (progn (ffi-write-i32 p (fx* (fx+ n i) 4) 2779096485) (guard-f-fill p n (fx+ i 1)))))
+
+  ;; Verify 16 trailing sentinel u32 words remain 0xA5A5A5A5; returns updated nfail.
+  (def- guard-f-chk ((p int) (n i64) (tag str) (idx i64) (i i64) (nf i64)) -> i64 !ffi
+    (cond
+      ((fx>= i 16) nf)
+      ((not (fx= (ffi-read-u32 p (fx* (fx+ n i) 4)) 2779096485)) (report nf tag idx i 2779096485))
+      (t (guard-f-chk p n tag idx (fx+ i 1) nf))))
+
+  ;; Find index of first differing byte in a[0..n) vs b[0..n), or n if equal.
+  (def- first-diff ((a int) (b int) (i i64) (n i64)) -> i64 !ffi
+    (cond
+      ((fx>= i n) n)
+      ((not (fx= (ffi-read-u8 a i) (ffi-read-u8 b i))) i)
+      (t (first-diff a b (fx+ i 1) n))))
+
+  ;; Check u32 array out[0..n) against raw u32 words at buf+pos; returns updated nfail.
+  (def- chk-u32-raw ((out int) (buf int) (pos i64) (tag str) (idx i64) (i i64) (n i64) (nf i64)) -> i64 !ffi
+    (if (fx>= i n) nf
+      (let ((g (ffi-read-u32 out (fx* i 4))) (w (ffi-read-u32 buf (fx+ pos (fx* i 4)))))
+        (if (fx= g w) (chk-u32-raw out buf pos tag idx (fx+ i 1) n nf) (report nf tag idx g w)))))
+
+  ;; Check out[0..n) and inpl[0..n) against raw u32 words at buf+pos; returns updated nfail.
+  (def- chk-pair-raw ((out int) (inpl int) (buf int) (pos i64) (t1 str) (t2 str) (idx i64) (i i64) (n i64) (nf i64)) -> i64 !ffi
+    (if (fx>= i n) nf
+      (let ((g1 (ffi-read-u32 out (fx* i 4))) (g2 (ffi-read-u32 inpl (fx* i 4)))
+            (w (ffi-read-u32 buf (fx+ pos (fx* i 4)))))
+        (cond
+          ((not (fx= g1 w)) (report nf t1 idx g1 w))
+          ((not (fx= g2 w)) (report nf t2 idx g2 w))
+          (t (chk-pair-raw out inpl buf pos t1 t2 idx (fx+ i 1) n nf))))))
+
+  ;; Check out[0..n) against inpl[0..n) for SWIGLU_INPL_UP; returns updated nfail.
+  (def- chk-u32-bufs ((a int) (b int) (tag str) (idx i64) (i i64) (n i64) (nf i64)) -> i64 !ffi
+    (if (fx>= i n) nf
+      (let ((g (ffi-read-u32 a (fx* i 4))) (w (ffi-read-u32 b (fx* i 4))))
+        (if (fx= g w) (chk-u32-bufs a b tag idx (fx+ i 1) n nf) (report nf tag idx g w)))))
+
+  ;; Run QA8 (q256=0) or QA256 (q256=1); returns (new-pos . new-nfail), new-pos=-1 on malformed.
+  (def- run-qa ((buf int) (pos i64) (nlen i64) (tr int) (bs KhBufs) (idx i64) (k i64) (q256 i64) (nf i64)) -> (pair i64 i64) !ffi
+    (let* ((blk (if (fx= q256 1) 256 32)) (bsz (if (fx= q256 1) 276 36))
+           (xbytes (fx* k 4)))
+      (if (or (fx= k 0) (not (fx= (fxmod k blk) 0)) (fx> k (k-max-f)))
+        (cons -1 nf)
+        (let ((nbytes (fx* (fx/ k blk) bsz)))
+          (if (or (fx> (fx+ nbytes 64) (k-got-sz)) (fx< (fx- nlen pos) (fx+ xbytes 4)))
+            (cons -1 nf)
+            (let* ((want-st (ffi-read-u32 buf (fx+ pos xbytes)))
+                   (p1 (fx+ pos (fx+ xbytes 4))))
+              (if (and (fx= want-st 0) (fx< (fx- nlen p1) nbytes))
+                (cons -1 nf)
+                (let* ((gx (ffi-ptr-add (KhBufs-xb bs) (fx* (fx- (k-max-f) k) 4)))
+                       (_ (x-memcpy gx (ffi-ptr-add buf pos) xbytes))
+                       (p2 (if (fx= want-st 0) (progn (x-memcpy (KhBufs-want bs) (ffi-ptr-add buf p1) nbytes) (fx+ p1 nbytes)) p1))
+                       (_ (guard-b-fill (KhBufs-got bs) nbytes 0))
+                       (rc (x-quant tr q256 gx k (KhBufs-got bs)))
+                       (nf1 (guard-b-chk (KhBufs-got bs) nbytes (if (fx= q256 1) "QA256 wrote past output" "QA8 wrote past output") idx 0 nf))
+                       (nf2 (cond
+                              ((not (fx= rc want-st))
+                               (report nf1 (if (fx= q256 1) "QA256 status" "QA8 status") idx (fxand rc 4294967295) want-st))
+                              ((fx= rc 0)
+                               (let ((d (first-diff (KhBufs-got bs) (KhBufs-want bs) 0 nbytes)))
+                                 (if (fx< d nbytes)
+                                   (report-byte nf1 (if (fx= q256 1) "QA256" "QA8") idx d
+                                                (ffi-read-u8 (KhBufs-got bs) d) (ffi-read-u8 (KhBufs-want bs) d))
+                                   nf1)))
+                              (t nf1))))
+                  (cons p2 nf2)))))))))
+
+  ;; Split Layout-0 K-quant superblocks into Layout-3 (wq3, wh3).
+  (def- split-k-l3 ((gw int) (wq3 int) (wh3 int) (q6 bool) (s i64) (nb i64)) -> i64 !ffi
+    (if (fx>= s nb) 0
+      (progn
+        (if q6
+          (progn
+            (x-memcpy (ffi-ptr-add wq3 (fx* s 192)) (ffi-ptr-add gw (fx* s 210)) 192)
+            (x-memcpy (ffi-ptr-add wh3 (fx* s 18)) (ffi-ptr-add gw (fx+ (fx* s 210) 192)) 18))
+          (progn
+            (x-memcpy (ffi-ptr-add wh3 (fx* s 16)) (ffi-ptr-add gw (fx* s 144)) 16)
+            (x-memcpy (ffi-ptr-add wq3 (fx* s 128)) (ffi-ptr-add gw (fx+ (fx* s 144) 16)) 128)))
+        (split-k-l3 gw wq3 wh3 q6 (fx+ s 1) nb))))
+
+  ;; Run DQ8(5)/DQ4(6)/DQ4K(7)/DQ6K(8) + Layout-3 split for K-quants.
+  (def- run-dot-qa ((buf int) (pos i64) (nlen i64) (tr int) (bs KhBufs) (idx i64) (nb i64) (tag i64) (nf i64)) -> (pair i64 i64) !ffi
+    (let* ((is-k (or (fx= tag 7) (fx= tag 8)))
+           (max-nb (if is-k (k-max-kblk) (k-max-blk)))
+           (wbsz (cond ((fx= tag 5) 34) ((fx= tag 6) 18) ((fx= tag 7) 144) (t 210)))
+           (absz (if is-k 276 36))
+           (wb (fx* nb wbsz)) (ab (fx* nb absz)) (pay (fx+ (fx+ wb ab) 4)))
+      (if (or (fx= nb 0) (fx> nb max-nb) (fx> wb (k-w-sz)) (fx> ab (k-a-sz)) (fx< (fx- nlen pos) pay))
+        (cons -1 nf)
+        (let* ((gw (ffi-ptr-add (KhBufs-wb bs) (fx- (k-w-sz) wb)))
+               (ga (ffi-ptr-add (KhBufs-ab bs) (fx- (k-a-sz) ab)))
+               (_ (x-memcpy gw (ffi-ptr-add buf pos) wb))
+               (_ (x-memcpy ga (ffi-ptr-add buf (fx+ pos wb)) ab))
+               (want (ffi-read-u32 buf (fx+ pos (fx+ wb ab))))
+               (got (x-dot1 tr (fx- tag 4) gw ga nb))
+               (nm (cond ((fx= tag 5) "DQ8") ((fx= tag 6) "DQ4") ((fx= tag 7) "DQ4K") (t "DQ6K")))
+               (nf1 (if (fx= got want) nf (report nf nm idx got want)))
+               (nf2 (if (not is-k) nf1
+                      (let* ((q6 (fx= tag 8))
+                             (_ (split-k-l3 gw (KhBufs-wq3 bs) (KhBufs-wh3 bs) q6 0 nb))
+                             (r3 (x-dot-l3 tr (if q6 1 0) (KhBufs-wq3 bs) (KhBufs-wh3 bs) ga nb)))
+                        (if (fx= r3 want) nf1 (report nf1 (if q6 "DQ6K_L3" "DQ4K_L3") idx r3 want))))))
+          (cons (fx+ pos pay) nf2)))))
+
+  ;; Bytes in the 16-entry activation-pointer array ap: 4-byte pointers on Wasm32, 8-byte elsewhere.
+  (def- ap-bytes ((is32 bool)) -> i64 (fx* 16 (if is32 4 8)))
+
+  ;; Store the target-width activation pointers ap[0..m); ap has no declared C type, so each store sets it.
+  (def- fill-l2-ap ((ap int) (is32 bool) (ga int) (abytes i64) (t0 i64) (m i64)) -> i64 !ffi
+    (if (fx>= t0 m) 0
+      (progn
+        (let ((p (ffi-ptr-add ga (fx* t0 abytes))))
+          (if is32 (ffi-write-i32 ap (fx* t0 4) p) (ffi-write-ptr ap (fx* t0 8) p)))
+        (fill-l2-ap ap is32 ga abytes (fx+ t0 1) m))))
+
+  ;; Run DL18/DL14 (is-l2=0) or DL28/DL24 (is-l2=1).
+  (def- run-dot-l12 ((buf int) (pos i64) (nlen i64) (tr int) (bs KhBufs) (idx i64) (m i64) (nb i64)
+                     (q4 i64) (is-l2 i64) (nf i64)) -> (pair i64 i64) !ffi
+    (if (or (fx= nb 0) (fx> nb 32) (if (fx= is-l2 1) (or (fx= m 0) (fx> m 16)) (not (fx= m 0))))
+      (cons -1 nf)
+      (let* ((qbytes
+               (fx* nb
+                 (cond
+                   ((fx= is-l2 1) (if (fx= q4 1) 128 256))
+                   ((fx= q4 1) 64)
+                   (t 128))))
+             (sbytes (fx* nb (if (fx= is-l2 1) 16 8)))
+             (abytes (fx* nb 36))
+             (ntok (if (fx= is-l2 1) m 1))
+             (nout (if (fx= is-l2 1) (fx* m 8) 4))
+             (tot-a (fx* ntok abytes))
+             (pay (fx+ (fx+ qbytes sbytes) (fx+ tot-a (fx* nout 4)))))
+        (if (or (fx> qbytes (k-w-sz)) (fx> sbytes 512) (fx> tot-a (k-a-sz)) (fx< (fx- nlen pos) pay))
+          (cons -1 nf)
+          (let* ((gw (ffi-ptr-add (KhBufs-wb bs) (fx- (k-w-sz) qbytes)))
+                 (ga (ffi-ptr-add (KhBufs-ab bs) (fx- (k-a-sz) tot-a)))
+                 (_ (x-memcpy gw (ffi-ptr-add buf pos) qbytes))
+                 (_ (x-memcpy (KhBufs-ws2 bs) (ffi-ptr-add buf (fx+ pos qbytes)) sbytes))
+                 (_ (x-memcpy ga (ffi-ptr-add buf (fx+ pos (fx+ qbytes sbytes))) tot-a))
+                 (_ (if (fx= is-l2 1) (fill-l2-ap (KhBufs-ap bs) (KhBufs-is32 bs) ga abytes 0 m) 0))
+                 (_ (if (fx= is-l2 1)
+                      (x-dot-mt tr (fx+ q4 2) gw (KhBufs-ws2 bs) (KhBufs-ap bs) m nb (KhBufs-out-f bs))
+                      (x-dot-l1 tr q4 gw (KhBufs-ws2 bs) ga nb (KhBufs-out-f bs))))
+                 (nm
+                   (cond
+                     ((fx= is-l2 1) (if (fx= q4 1) "DL24" "DL28"))
+                     ((fx= q4 1) "DL14")
+                     (t "DL18")))
+                 (nf1 (chk-u32-raw (KhBufs-out-f bs) buf (fx+ pos (fx+ (fx+ qbytes sbytes) tot-a)) nm idx 0 nout nf)))
+            (cons (fx+ pos pay) nf1))))))
+
+  ;; Run ROPE (out-of-place + in-place aliasing) with float guard canaries.
+  (def- run-rope ((buf int) (pos i64) (nlen i64) (bs KhBufs) (idx i64) (mode i64) (hd i64) (nf i64)) -> (pair i64 i64) !ffi
+    (if (or (and (not (fx= mode 1)) (not (fx= mode 2))) (not (fx= (fxand hd 1) 0)) (fx= hd 0) (fx> hd 512))
+      (cons -1 nf)
+      (let* ((half (fx/ hd 2)) (xbytes (fx* hd 4)) (hbytes (fx* half 4))
+             (pay (fx+ (fx+ xbytes (fx* hbytes 2)) xbytes)))
+        (if (fx< (fx- nlen pos) pay)
+          (cons -1 nf)
+          (let* ((gx (ffi-ptr-add (KhBufs-xb bs) (fx* (fx- (k-max-f) hd) 4)))
+                 (inpl (ffi-ptr-add (KhBufs-out-f bs) 4160))
+                 (_ (x-memcpy gx (ffi-ptr-add buf pos) xbytes))
+                 (_ (x-memcpy (KhBufs-aux0 bs) (ffi-ptr-add buf (fx+ pos xbytes)) hbytes))
+                 (_ (x-memcpy (KhBufs-aux1 bs) (ffi-ptr-add buf (fx+ pos (fx+ xbytes hbytes))) hbytes))
+                 (_ (guard-f-fill (KhBufs-out-f bs) hd 0))
+                 (_ (x-rope gx (KhBufs-out-f bs) (KhBufs-aux0 bs) (KhBufs-aux1 bs) hd mode))
+                 (nf1 (guard-f-chk (KhBufs-out-f bs) hd "ROPE wrote past output" idx 0 nf))
+                 (_ (x-memcpy inpl gx xbytes))
+                 (_ (guard-f-fill inpl hd 0))
+                 (_ (x-rope inpl inpl (KhBufs-aux0 bs) (KhBufs-aux1 bs) hd mode))
+                 (nf2 (guard-f-chk inpl hd "ROPE_INPL wrote past output" idx 0 nf1))
+                 (wpos (fx+ pos (fx+ xbytes (fx* hbytes 2))))
+                 (nf3 (chk-pair-raw (KhBufs-out-f bs) inpl buf wpos "ROPE" "ROPE_INPL" idx 0 hd nf2)))
+            (cons (fx+ pos pay) nf3))))))
+
+  ;; Run SILU/SWIGLU (out-of-place, dst==gate, dst==up, + AArch64/Wasm32 4-wide SIMD checks).
+  (def- run-silu ((buf int) (pos i64) (nlen i64) (bs KhBufs) (idx i64) (has-up i64) (n i64) (nf i64)) -> (pair i64 i64) !ffi
+    (if (or (fx> n 1024) (fx> has-up 1))
+      (cons -1 nf)
+      (let* ((xb (fx* n 4)) (in-b (if (fx= has-up 1) (fx* xb 2) xb)))
+        (if (fx< (fx- nlen pos) (fx+ in-b 4))
+          (cons -1 nf)
+          (let* ((want-st (ffi-read-u32 buf (fx+ pos in-b)))
+                 (p1 (fx+ pos (fx+ in-b 4))))
+            (if (and (fx= want-st 0) (fx< (fx- nlen p1) xb))
+              (cons -1 nf)
+              (let* ((gx (ffi-ptr-add (KhBufs-xb bs) (fx* (fx- (k-max-f) n) 4)))
+                     (gy (ffi-ptr-add (KhBufs-yb bs) (fx* (fx- (k-max-f) n) 4)))
+                     (inpl (ffi-ptr-add (KhBufs-out-f bs) 4160))
+                     (_ (x-memcpy gx (ffi-ptr-add buf pos) xb))
+                     (_ (if (fx= has-up 1) (x-memcpy gy (ffi-ptr-add buf (fx+ pos xb)) xb) nil))
+                     (_ (guard-f-fill (KhBufs-out-f bs) n 0))
+                     (rc (x-silu-row gx (if (fx= has-up 1) gy 0) (KhBufs-out-f bs) n))
+                     (nf1 (guard-f-chk (KhBufs-out-f bs) n "SILU wrote past output" idx 0 nf))
+                     (nf2 (if (fx= rc want-st) nf1 (report nf1 "SILU status" idx (fxand rc 4294967295) want-st)))
+                     (_ (x-memcpy inpl gx xb))
+                     (_ (guard-f-fill inpl n 0))
+                     (rc-in (x-silu-row inpl (if (fx= has-up 1) gy 0) inpl n))
+                     (nf3 (guard-f-chk inpl n "SILU_INPL wrote past output" idx 0 nf2))
+                     (nf4 (if (fx= rc-in want-st) nf3 (report nf3 "SILU_INPL status" idx (fxand rc-in 4294967295) want-st))))
+                (if (not (fx= want-st 0))
+                  (cons p1 nf4)
+                  (let* ((nf5 (chk-pair-raw (KhBufs-out-f bs) inpl buf p1 (if (fx= has-up 1) "SWIGLU" "SILU")
+                                            (if (fx= has-up 1) "SWIGLU_INPL" "SILU_INPL") idx 0 n nf4))
+                         (failed (not (fx= nf5 nf4)))
+                         (nf6 (if (and (fx= has-up 1) (not failed) (fx> n 0))
+                                (progn
+                                  (x-memcpy inpl gy xb) (guard-f-fill inpl n 0)
+                                  (let* ((rcu (x-silu-row gx inpl inpl n))
+                                         (na (guard-f-chk inpl n "SWIGLU_INPL_UP wrote past output" idx 0 nf5))
+                                         (nb (if (fx= rcu 0) na (report na "SWIGLU_INPL_UP status" idx (fxand rcu 4294967295) 0))))
+                                    (chk-u32-bufs inpl (KhBufs-out-f bs) "SWIGLU_INPL_UP" idx 0 n nb)))
+                                nf5))
+                         (nf7 (if (and (fx= has-up 0) (not failed))
+                                (chk-simd4 gx 0 n (KhBufs-aux0 bs) (KhBufs-aux1 bs) idx nf6)
+                                nf6)))
+                    (cons (fx+ p1 xb) nf7))))))))))
+
+  ;; Compare SIMD exp/silu lanes e4/s4 of quad x[j..j+4) against the scalar ampk_exp_f32/ampk_silu_f32 bits;
+  ;; reports the first differing lane (EXP4 before SILU4) and returns the updated failure count.
+  (def- chk-simd4-lanes ((gx int) (j i64) (e4 int) (s4 int) (k i64) (idx i64) (nf i64)) -> i64 !ffi
+    (if (fx>= k 4) nf
+      (let* ((u (ffi-read-u32 gx (fx* (fx+ j k) 4)))
+             (we (x-scalar-op 5 u 0)) (ws (x-scalar-op 6 u 0))
+             (ge (ffi-read-u32 e4 (fx* k 4))) (gs (ffi-read-u32 s4 (fx* k 4))))
+        (cond
+          ((not (fx= ge we)) (report nf "EXP4" idx ge we))
+          ((not (fx= gs ws)) (report nf "SILU4" idx gs ws))
+          (t (chk-simd4-lanes gx j e4 s4 (fx+ k 1) idx nf))))))
+
+  ;; Walk every full quad of x[0..n) through the raw 4-lane SIMD bridge (no-op when the build has no SIMD path),
+  ;; stopping at the first failing quad.
+  (def- chk-simd4 ((gx int) (j i64) (n i64) (e4 int) (s4 int) (idx i64) (nf i64)) -> i64 !ffi
+    (cond
+      ((fx> (fx+ j 4) n) nf)
+      ((fx= (x-simd4-quad (ffi-ptr-add gx (fx* j 4)) e4 s4) 0) nf)
+      (t (let ((r (chk-simd4-lanes gx j e4 s4 0 idx nf)))
+           (if (fx= r nf) (chk-simd4 gx (fx+ j 4) n e4 s4 idx nf) r)))))
+
+  ;; Run F2H4 store at alignment offset 0..3 with trailing guard canary.
+  (def- run-f2h4 ((buf int) (pos i64) (nlen i64) (bs KhBufs) (idx i64) (off i64) (n i64) (nf i64)) -> (pair i64 i64) !ffi
+    (let ((xb (fx* n 4)) (nbytes (fx* n 2)))
+      (if (or (fx> n (k-max-f)) (fx> off 3) (fx> (fx+ (fx+ nbytes off) 64) (k-got-sz))
+              (fx< (fx- nlen pos) (fx+ xb 4)))
+        (cons -1 nf)
+        (let* ((want-st (ffi-read-u32 buf (fx+ pos xb))) (p1 (fx+ pos (fx+ xb 4))))
+          (if (and (fx= want-st 0) (fx> nbytes 0) (fx< (fx- nlen p1) nbytes))
+            (cons -1 nf)
+            (let* ((gx (ffi-ptr-add (KhBufs-xb bs) (fx* (fx- (k-max-f) n) 4)))
+                   (dst (ffi-ptr-add (KhBufs-got bs) off))
+                   (_ (x-memcpy gx (ffi-ptr-add buf pos) xb))
+                   (p2 (if (and (fx= want-st 0) (fx> nbytes 0))
+                         (progn (x-memcpy (KhBufs-want bs) (ffi-ptr-add buf p1) nbytes) (fx+ p1 nbytes)) p1))
+                   (_ (guard-b-fill dst nbytes 0))
+                   (rc (x-store-f16 gx dst n))
+                   (nf1 (guard-b-chk dst nbytes "F2H4 wrote past output" idx 0 nf))
+                   (nf2 (cond
+                          ((not (fx= rc want-st)) (report nf1 "F2H4 status" idx (fxand rc 4294967295) want-st))
+                          ((and (fx= rc 0) (fx> nbytes 0))
+                           (let ((d (first-diff dst (KhBufs-want bs) 0 nbytes)))
+                             (if (fx< d nbytes)
+                               (report nf1 "F2H4 byte" idx (ffi-read-u8 dst d) (ffi-read-u8 (KhBufs-want bs) d))
+                               nf1)))
+                          (t nf1))))
+              (cons p2 nf2)))))))
+
+  ;; Dispatch one KHV1 binary record (tags 1..24); returns (next-pos . new-nfail), next-pos=-1 on malformed.
+  (def- run-record ((buf int) (pos i64) (nlen i64) (tr int) (bs KhBufs) (idx i64) (nf i64)) -> (pair i64 i64) !ffi
+    (if (fx< (fx- nlen pos) 8)
+      (cons -1 nf)
+      (let ((tag (ffi-read-u8 buf pos))
+            (aux (ffi-read-u8 buf (fx+ pos 1)))
+            (rsv (ffi-read-u16 buf (fx+ pos 2)))
+            (n (ffi-read-u32 buf (fx+ pos 4)))
+            (p (fx+ pos 8)))
+        (cond
+          ((not (fx= rsv 0)) (cons -1 nf))
+          ((fx= tag 1)
+           (if (or (not (fx= aux 0)) (not (fx= n 0)) (fx< (fx- nlen p) 8)) (cons -1 nf)
+             (let ((a (ffi-read-u32 buf p)) (w (ffi-read-u32 buf (fx+ p 4))))
+               (if (fx> a 65535) (cons -1 nf)
+                 (let ((g (x-scalar-op 0 a 0)))
+                   (cons (fx+ p 8) (if (fx= g w) nf (report nf "H2F" idx g w))))))))
+          ((fx= tag 2)
+           (if (or (not (fx= aux 0)) (not (fx= n 0)) (fx< (fx- nlen p) 8)) (cons -1 nf)
+             (let ((a (ffi-read-u32 buf p)) (w (ffi-read-u32 buf (fx+ p 4))))
+               (if (fx> w 65535) (cons -1 nf)
+                 (let ((g (x-scalar-op 1 a 0)))
+                   (cons (fx+ p 8) (if (fx= g w) nf (report nf "F2H" idx g w))))))))
+          ((fx= tag 3) (if (fx= aux 0) (run-qa buf p nlen tr bs idx n 0 nf) (cons -1 nf)))
+          ((fx= tag 4) (if (fx= aux 0) (run-qa buf p nlen tr bs idx n 1 nf) (cons -1 nf)))
+          ((and (fx>= tag 5) (fx<= tag 8)) (if (fx= aux 0) (run-dot-qa buf p nlen tr bs idx n tag nf) (cons -1 nf)))
+          ((or (fx= tag 9) (fx= tag 10)) (run-dot-l12 buf p nlen tr bs idx aux n (if (fx= tag 10) 1 0) 0 nf))
+          ((or (fx= tag 11) (fx= tag 12)) (run-dot-l12 buf p nlen tr bs idx aux n (if (fx= tag 12) 1 0) 1 nf))
+          ((fx= tag 13)
+           (let ((xb (fx* n 4)))
+             (if (or (not (fx= aux 0)) (fx= n 0) (fx> n (k-max-f)) (fx< (fx- nlen p) (fx+ (fx* xb 2) 4))) (cons -1 nf)
+               (let* ((gx (ffi-ptr-add (KhBufs-xb bs) (fx* (fx- (k-max-f) n) 4)))
+                      (gy (ffi-ptr-add (KhBufs-yb bs) (fx* (fx- (k-max-f) n) 4)))
+                      (_ (x-memcpy gx (ffi-ptr-add buf p) xb))
+                      (_ (x-memcpy gy (ffi-ptr-add buf (fx+ p xb)) xb))
+                      (w (ffi-read-u32 buf (fx+ p (fx* xb 2))))
+                      (g (x-dot1 tr 0 gx gy n)))
+                 (cons (fx+ p (fx+ (fx* xb 2) 4)) (if (fx= g w) nf (report nf "DF32" idx g w)))))))
+          ((fx= tag 14)
+           (let ((wb (fx* n 2)) (xb (fx* n 4)))
+             (if (or (fx> aux 3) (fx> n (k-max-f)) (fx> (fx+ wb aux) (k-w-sz)) (fx< (fx- nlen p) (fx+ (fx+ wb xb) 4)))
+               (cons -1 nf)
+               (let* ((gw (ffi-ptr-add (KhBufs-wb bs) (fx- (fx- (k-w-sz) wb) aux)))
+                      (gx (ffi-ptr-add (KhBufs-xb bs) (fx* (fx- (k-max-f) n) 4)))
+                      (_ (x-memcpy gw (ffi-ptr-add buf p) wb))
+                      (_ (x-memcpy gx (ffi-ptr-add buf (fx+ p wb)) xb))
+                      (w (ffi-read-u32 buf (fx+ p (fx+ wb xb))))
+                      (g (x-dot-f16 gw gx n)))
+                 (cons (fx+ p (fx+ (fx+ wb xb) 4)) (if (fx= g w) nf (report nf "DF16" idx g w)))))))
+          ((and (fx>= tag 15) (fx<= tag 17))
+           (let* ((is-d (fx= tag 17)) (xb (fx* n 4)) (a-sz (if is-d 4 0)))
+             (if (or (not (fx= aux 0)) (fx> n (k-max-f)) (fx< (fx- nlen p) (fx+ (fx+ a-sz xb) 4)))
+               (cons -1 nf)
+               (let* ((av (if is-d (ffi-read-u32 buf p) 0))
+                      (gx (ffi-ptr-add (KhBufs-xb bs) (fx* (fx- (k-max-f) n) 4)))
+                      (_ (x-memcpy gx (ffi-ptr-add buf (fx+ p a-sz)) xb))
+                      (w (ffi-read-u32 buf (fx+ p (fx+ a-sz xb))))
+                      (g (x-sum-op (fx- tag 15) gx av n))
+                      (nm (cond ((fx= tag 15) "SF32") ((fx= tag 16) "SSQ") (t "SSQD"))))
+                 (cons (fx+ p (fx+ (fx+ a-sz xb) 4)) (if (fx= g w) nf (report nf nm idx g w)))))))
+          ((fx= tag 18)
+           (let ((xb (fx* n 4)))
+             (if (or (not (fx= aux 0)) (fx> n (k-max-f)) (fx< (fx- nlen p) (fx+ 8 (fx* xb 3)))) (cons -1 nf)
+               (let* ((a (ffi-read-u32 buf p)) (b (ffi-read-u32 buf (fx+ p 4)))
+                      (gx (ffi-ptr-add (KhBufs-xb bs) (fx* (fx- (k-max-f) n) 4)))
+                      (gy (ffi-ptr-add (KhBufs-yb bs) (fx* (fx- (k-max-f) n) 4)))
+                      (_ (x-memcpy gx (ffi-ptr-add buf (fx+ p 8)) xb))
+                      (_ (x-memcpy gy (ffi-ptr-add buf (fx+ p (fx+ 8 xb))) xb))
+                      (_ (x-arsc gx gy a b n))
+                      (nf1 (chk-u32-raw gx buf (fx+ p (fx+ 8 (fx* xb 2))) "ARSC" idx 0 n nf)))
+                 (cons (fx+ p (fx+ 8 (fx* xb 3))) nf1)))))
+          ((fx= tag 19) (run-rope buf p nlen bs idx aux n nf))
+          ((fx= tag 20) (run-silu buf p nlen bs idx aux n nf))
+          ((fx= tag 21) (run-f2h4 buf p nlen bs idx aux n nf))
+          ((and (fx>= tag 22) (fx<= tag 24))
+           (let* ((is-r (fx= tag 24)) (need (if is-r 8 12)))
+             (if (or (not (fx= aux 0)) (not (fx= n 0)) (fx< (fx- nlen p) need)) (cons -1 nf)
+               (let* ((a (ffi-read-u32 buf p))
+                      (b (if is-r 0 (ffi-read-u32 buf (fx+ p 4))))
+                      (w (ffi-read-u32 buf (fx+ p (if is-r 4 8))))
+                      (g (x-scalar-op (fx- tag 20) a b))
+                      (nm (cond ((fx= tag 22) "MAX") ((fx= tag 23) "MIN") (t "RELU"))))
+                 (cons (fx+ p need) (if (fx= g w) nf (report nf nm idx g w)))))))
+          ((and (fx>= tag 25) (fx<= tag 28))
+           (if (or (not (fx= aux 0)) (not (fx= n 0)) (fx< (fx- nlen p) 8)) (cons -1 nf)
+             (let* ((a (ffi-read-u32 buf p))
+                    (w (ffi-read-u32 buf (fx+ p 4)))
+                    (af (f32-bits->f64 a))
+                    (gf (cond ((fx= tag 25) (x-math-log af))
+                              ((fx= tag 26) (x-math-log10 af))
+                              ((fx= tag 27) (x-math-sqrt af))
+                              (t (x-math-exp af))))
+                    (g (f64->f32-bits gf))
+                    (nm (cond ((fx= tag 25) "LOGF") ((fx= tag 26) "LOG10") ((fx= tag 27) "SQRT") (t "EXPF"))))
+               (cons (fx+ p 8) (if (fx= g w) nf (report nf nm idx g w))))))
+          (t (cons -1 nf))))))
+
+  ;; Replay all KHV1 records from pos..nlen; returns #(rec-count malformed-flag nfail).
+  (def- records-loop ((buf int) (pos i64) (nlen i64) (tr int) (bs KhBufs) (cnt i64) (nf i64)) -> (vec i64) !ffi
+    (if (fx>= pos nlen)
+      (vec cnt 0 nf)
+      (let* ((nc (fx+ cnt 1))
+             (r (run-record buf pos nlen tr bs nc nf)))
+        (if (fx< (car r) 0)
+          (vec nc 1 (cdr r))
+          (records-loop buf (car r) nlen tr bs nc (cdr r))))))
+
+  ;; Release all input buffers in reverse acquisition order using the explicit in-free-fn releaser.
+  (def- release-in-bufs ((in-free-fn (fn (int i64) i64 !ffi)) (xb int) (yb int) (wb int) (ab int)) -> i64 !ffi
+    (if (not (= ab 0)) (funcall in-free-fn ab (k-a-sz)) 0)
+    (if (not (= wb 0)) (funcall in-free-fn wb (k-w-sz)) 0)
+    (if (not (= yb 0)) (funcall in-free-fn yb 262144) 0)
+    (if (not (= xb 0)) (funcall in-free-fn xb 262144) 0)
+    0)
+
+  ;; Allocate one zeroed buffer via native hx_buf_alloc (calloc on hosted, mmap on AArch64).
+  (def native-buf-alloc ((n i64)) -> int !ffi (x-buf-alloc n))
+
+  ;; Release one buffer via native hx_buf_free (no-op for NULL).
+  (def native-buf-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-buf-free p n) nil) 0)
+
+  ;; Allocate one trailing-guarded input buffer via native hx_guarded.
+  (def native-guarded-alloc ((n i64)) -> int !ffi (x-guarded n))
+
+  ;; Release one trailing-guarded input buffer via native hx_guarded_free (no-op for NULL).
+  (def native-guarded-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-guarded-free p n 0) nil) 0)
+
+  ;; Release all 10 individually allocated C-facing scratch buffers in reverse acquisition order.
+  (def- release-scratch ((free-fn (fn (int i64) i64 !ffi)) (aux0 int) (aux1 int) (out-f int) (wq3 int) (wh3 int)
+                         (ws2 int) (got int) (want int) (ap int) (is32 bool) (regs int)) -> i64 !ffi
+    (if (not (= regs 0)) (funcall free-fn regs (fe/bytes)) 0)
+    (if (not (= ap 0)) (funcall free-fn ap (ap-bytes is32)) 0)
+    (if (not (= want 0)) (funcall free-fn want (k-a-sz)) 0)
+    (if (not (= got 0)) (funcall free-fn got (k-got-sz)) 0)
+    (if (not (= ws2 0)) (funcall free-fn ws2 512) 0)
+    (if (not (= wh3 0)) (funcall free-fn wh3 4608) 0)
+    (if (not (= wq3 0)) (funcall free-fn wq3 49152) 0)
+    (if (not (= out-f 0)) (funcall free-fn out-f 8320) 0)
+    (if (not (= aux1 0)) (funcall free-fn aux1 1024) 0)
+    (if (not (= aux0 0)) (funcall free-fn aux0 1024) 0))
+
+  ;; Release input then scratch allocations owned by KhBufs in strict reverse acquisition order.
+  (def- free-bufs ((free-fn (fn (int i64) i64 !ffi)) (in-free-fn (fn (int i64) i64 !ffi)) (bs KhBufs)) -> i64 !ffi
+    (release-in-bufs in-free-fn (KhBufs-xb bs) (KhBufs-yb bs) (KhBufs-wb bs) (KhBufs-ab bs))
+    (release-scratch free-fn (KhBufs-aux0 bs) (KhBufs-aux1 bs) (KhBufs-out-f bs) (KhBufs-wq3 bs) (KhBufs-wh3 bs)
+                     (KhBufs-ws2 bs) (KhBufs-got bs) (KhBufs-want bs) (KhBufs-ap bs) (KhBufs-is32 bs)
+                     (KhBufs-regs bs)))
+
+  ;; Allocate 10 independent C-facing scratch buffers (incl. 16-ptr ap) before input buffers; prints exact OOM reason.
+  (def- init-bufs ((alloc-fn (fn (i64) int !ffi)) (free-fn (fn (int i64) i64 !ffi))
+                   (in-alloc-fn (fn (i64) int !ffi)) (in-free-fn (fn (int i64) i64 !ffi))
+                   (in-err str) (is32 bool)) -> (? KhBufs) !ffi
+    (let* ((aux0 (funcall alloc-fn 1024)) (aux1 (funcall alloc-fn 1024)) (out-f (funcall alloc-fn 8320))
+           (wq3 (funcall alloc-fn 49152)) (wh3 (funcall alloc-fn 4608)) (ws2 (funcall alloc-fn 512))
+           (got (funcall alloc-fn (k-got-sz))) (want (funcall alloc-fn (k-a-sz)))
+           (ap (funcall alloc-fn (ap-bytes is32))) (regs (funcall alloc-fn (fe/bytes))))
+      (if (or (= aux0 0) (= aux1 0) (= out-f 0) (= wq3 0) (= wh3 0) (= ws2 0)
+              (= got 0) (= want 0) (= ap 0) (= regs 0))
+        (progn
+          (release-scratch free-fn aux0 aux1 out-f wq3 wh3 ws2 got want ap is32 regs)
+          (puts 2 "[FAIL] kernels harness: scratch allocation failed\n")
+          nil)
+        (let* ((xb (funcall in-alloc-fn 262144))
+               (yb (funcall in-alloc-fn 262144))
+               (wb (funcall in-alloc-fn (k-w-sz)))
+               (ab (funcall in-alloc-fn (k-a-sz))))
+          (if (or (= xb 0) (= yb 0) (= wb 0) (= ab 0))
+            (progn
+              (release-in-bufs in-free-fn xb yb wb ab)
+              (release-scratch free-fn aux0 aux1 out-f wq3 wh3 ws2 got want ap is32 regs)
+              (puts 2 in-err)
+              nil)
+            (make-KhBufs xb yb wb ab aux0 aux1 out-f wq3 wh3 ws2 got want ap is32 regs))))))
+
+  ;; Run a KHV1 binary vector buffer ("KHV1" + u32 count + records). Returns 0, 1 (mismatch), or 2 (format/setup).
+  (def kh-harness-run ((alloc-fn (fn (i64) int !ffi)) (free-fn (fn (int i64) i64 !ffi))
+                       (in-alloc-fn (fn (i64) int !ffi)) (in-free-fn (fn (int i64) i64 !ffi))
+                       (in-err str) (buf int) (nlen i64) (tier-name str) (hostile bool) (is32 bool)) -> i64 !ffi
+    (let ((tr (x-find-tier tier-name)) (bs (init-bufs alloc-fn free-fn in-alloc-fn in-free-fn in-err is32)))
+      (if (null bs)
+        2
+        (let ((rc
+                (cond
+                  ((= tr 0)
+                   (puts 2 "[FAIL] unknown or unavailable tier\n") 2)
+                  ((or (= buf 0) (fx< nlen 8) (not (fx= (ffi-read-u8 buf 0) 75)) (not (fx= (ffi-read-u8 buf 1) 72))
+                       (not (fx= (ffi-read-u8 buf 2) 86)) (not (fx= (ffi-read-u8 buf 3) 49))
+                       (fx= (ffi-read-u32 buf 4) 0))
+                   (puts 2 "[FAIL] vector file lacks a valid KHV1 header\n") 2)
+                  (t
+                   (let* ((want-cnt (ffi-read-u32 buf 4))
+                          (regs (KhBufs-regs bs))
+                          (_ (fe/enter hostile regs))
+                          (nf0
+                            (if (fx= (x-quant tr 0 (KhBufs-xb bs) 33 (KhBufs-got bs)) 1)
+                              0
+                              (report 0 "QA8 k = 33 status" 0 0 1)))
+                          (nf1
+                            (if (fx= (x-quant tr 1 (KhBufs-xb bs) 257 (KhBufs-got bs)) 1)
+                              nf0
+                              (report nf0 "QA256 k = 257 status" 0 0 1)))
+                          (res (records-loop buf 8 nlen tr bs 0 nf1))
+                          (_ (fe/leave regs))
+                          (c0 (ffi-read-u64 regs 0)) (s0 (ffi-read-u64 regs 8))
+                          (c1 (ffi-read-u64 regs 16)) (s1 (ffi-read-u64 regs 24))
+                          (nf2
+                            (if (= c1 c0)
+                              (at res 2)
+                              (report (at res 2) "caller control register after the bracket" 0
+                                      (mod c1 4294967296) (mod c0 4294967296))))
+                          (nf3
+                            (if (= s1 s0)
+                              nf2
+                              (report nf2 "caller status register after the bracket" 0
+                                      (mod s1 4294967296) (mod s0 4294967296))))
+                          (cnt (at res 0)) (malf (at res 1)))
+                     (cond
+                       ((not (fx= malf 0))
+                        (puts 2 (bytes-concat (list "[FAIL] malformed vector record " (str cnt) "\n"))) 2)
+                       ((not (fx= cnt want-cnt))
+                        (puts 2
+                          (bytes-concat
+                            (list "[FAIL] record count " (str cnt) " differs from the COUNT header\n")))
+                        2)
+                       ((not (fx= nf3 0))
+                        (puts 2 (bytes-concat (list "[FAIL] " (str nf3) " kernel records mismatched\n"))) 1)
+                       (t
+                        (let* ((np (if is32 (ffi-read-u32 tr 0) (ffi-read-ptr tr 0)))
+                               (tn-raw (if (= np 0) nil (ffi-read-cstr np 64)))
+                               (tn (if (null tn-raw) "" tn-raw)))
+                          (puts 1 (bytes-concat (list "[PASS] " (str cnt) " kernel records bit-exact (tier " tn
+                                                      (if hostile ", hostile caller environment restored)\n" ")\n"))))
+                          0))))))))
+          (free-bufs free-fn in-free-fn bs)
+          rc)))))

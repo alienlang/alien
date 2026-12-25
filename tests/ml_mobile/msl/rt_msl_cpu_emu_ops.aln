@@ -1,0 +1,816 @@
+;;; tests/ml_mobile/msl/rt_msl_cpu_emu_ops.aln -- Pure-Alien kernel conformance suites for strict MSL
+;;; CPU emulator (embed, norm, head_rmsnorm, elem, rope, kv_write, attn, wide/subnormal attn,
+;;; bounded matmul, and adversarial bounds). Imported by tests/ml_mobile/msl/rt_msl_cpu_emu.aln.
+
+(module rt_msl_cpu_emu_ops
+  (export
+    test-exact-embed-and-norm test-exact-elem-and-rope test-exact-kv-and-attn
+    test-attn-wide-and-subnorm test-bounded-matmul test-adversarial-bounds)
+
+  (import rt_msl_common :as mc)
+
+  (extern-c x-emu-op "emu_dispatch_op" ((kind u32) (slab c-ptr) (wb c-ptr) (aux c-ptr) (a c-ptr)
+                                        (gx u32) (gy u32) (tx u32)) -> void)
+
+  ;; Fill n floats at dst+off with random binary32 values in [-scale, +scale); returns next rng.
+  (def- fill-rand-f32s ((dst int) (off i64) (i i64) (n i64) (scale f64) (rng i64)) -> i64 !ffi
+    (if (fx>= i n) rng
+      (let ((p (mc/rand-f32-bits rng scale)))
+        (ffi-write-i32 dst (fx+ off (fx* i 4)) (car p))
+        (fill-rand-f32s dst off (fx+ i 1) n scale (cdr p)))))
+
+  ;; Fill norm weights w[i] = 0.5f + rand(0.4f) and bias b[i] = rand(0.2f); returns next rng.
+  (def- fill-norm-wb ((w int) (b int) (i i64) (k i64) (rng i64)) -> i64 !ffi
+    (if (fx>= i k) rng
+      (let* ((p0 (mc/rand-f32-bits rng 0.4))
+             (p1 (mc/rand-f32-bits (cdr p0) 0.2))
+             (wv (f32-round (f64+ 0.5 (f32-bits->f64 (car p0))))))
+        (ffi-write-i32 w (fx* i 4) (f64->f32-bits wv))
+        (ffi-write-i32 b (fx* i 4) (car p1))
+        (fill-norm-wb w b (fx+ i 1) k (cdr p1)))))
+
+  ;; Fill cos/sin tables of len entries from host cos(i * 0.1f) / sin(i * 0.1f).
+  (def- fill-cos-sin ((ct int) (st int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((ang (f64->f32-bits (f32-round (f64* (f64 i) (f32-bits->f64 (f64->f32-bits 0.1)))))))
+        (ffi-write-i32 ct (fx* i 4) (mc/c-cos-f32 ang))
+        (ffi-write-i32 st (fx* i 4) (mc/c-sin-f32 ang))
+        (fill-cos-sin ct st (fx+ i 1) n))))
+
+  ;; Combined weight span buffer pointer and aligned scale/header offset.
+  (struct WSpan (ptr int) (ws-off i64))
+
+  ;; Pack raw weights according to layout ly and build combined weight span.
+  (def- build-wspan ((raw int) (raw-sz i64) (rows i64) (k i64) (dt i64) (ly i64)) -> WSpan !ffi
+    (if (fx= ly (mc/k-ly-gguf))
+      (let ((ws-off (fxand (fx+ raw-sz 63) -64))
+            (wspan (mc/c-calloc (fx+ raw-sz 64))))
+        (mc/c-memcpy wspan raw raw-sz)
+        (make-WSpan wspan ws-off))
+      (let* ((pk (if (fx= ly (mc/k-ly-split))
+                   (mc/pack-split-k raw rows k dt)
+                   (mc/pack-interleaved raw rows k dt ly)))
+             (wq (mc/PackedBuf-wq pk)) (wq-len (mc/PackedBuf-wq-len pk))
+             (ws (mc/PackedBuf-ws pk)) (ws-len (mc/PackedBuf-ws-len pk))
+             (ws-off (fxand (fx+ wq-len 63) -64))
+             (wspan (mc/c-calloc (fx+ (fx+ ws-off ws-len) 64))))
+        (mc/c-memcpy wspan wq wq-len)
+        (if (fx> ws-len 0) (mc/c-memcpy (ffi-ptr-add wspan ws-off) ws ws-len) 0)
+        (mc/c-free wq) (mc/c-free ws)
+        (make-WSpan wspan ws-off))))
+
+  ;; Compare n binary32 words at a and b; returns 0 if identical else 1.
+  (def- eq-u32s ((a int) (b int) (i i64) (n i64)) -> i64 !ffi
+    (cond
+      ((fx>= i n) 0)
+      ((fx= (ffi-read-u32 a (fx* i 4)) (ffi-read-u32 b (fx* i 4))) (eq-u32s a b (fx+ i 1) n))
+      (t 1)))
+
+  ;; Check all 12 EMBED (dt, layout) configurations; returns (rc . next-rng).
+  (def- chk-embed-cfgs ((cfgs (vec (vec i64))) (slab int) (oa int) (ref int) (ci i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (if (fx>= ci (len cfgs)) (cons 0 rng)
+      (let* ((ec (at cfgs ci)) (dt (at ec 0)) (ly (at ec 1))
+             (fb (mc/fill-rand-blocks 11 256 dt rng))
+             (raw (mc/RandBuf-ptr fb)) (raw-sz (mc/RandBuf-sz fb)) (nr (mc/RandBuf-rng fb))
+             (ws (build-wspan raw raw-sz 11 256 dt ly))
+             (wspan (WSpan-ptr ws)) (ws-off (WSpan-ws-off ws)))
+        (mc/c-memset slab 0 64)
+        (mc/zero-op-args oa)
+        (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 1024)
+        (mc/oa-set-u64 oa 40 ws-off) (mc/oa-set-u32 oa 80 4) (mc/oa-set-u32 oa 88 1024)
+        (mc/oa-set-u32 oa 92 (mc/k-op-embed)) (mc/oa-set-u32 oa 100 3)
+        (mc/oa-set-u32 oa 108 256) (mc/oa-set-u32 oa 112 11)
+        (mc/oa-set-u32 oa 120 dt) (mc/oa-set-u32 oa 124 ly)
+        (x-emu-op (mc/k-disp-embed) slab wspan slab oa 3 1 64)
+        (let ((ok (chk-embed-rows slab raw ref dt 0)))
+          (mc/c-free raw) (mc/c-free wspan)
+          (if (fx= ok 0)
+            (chk-embed-cfgs cfgs slab oa ref (fx+ ci 1) nr)
+            (progn (print-err (cat "[FAIL] embed dt=" (cat (str dt) (cat " ly=" (str ly))))) (cons 1 nr)))))))
+
+  ;; Verify 3 embedded token rows (0, 5, 10) against cpu-dequant-l0-row.
+  (def- chk-embed-rows ((slab int) (raw int) (ref int) (dt i64) (r i64)) -> i64 !ffi
+    (if (fx>= r 3) 0
+      (let ((tok (ffi-read-i32 slab (fx+ 256 (fx* r 4)))))
+        (mc/cpu-dequant-l0-row raw tok 256 dt ref)
+        (if (fx= (eq-u32s (ffi-ptr-add slab (fx+ 1024 (fx* r 1024))) ref 0 256) 0)
+          (chk-embed-rows slab raw ref dt (fx+ r 1))
+          1))))
+
+  ;; Compute 8-lane partial sum-of-squares for norm reference (matches MSL 8-lane reduction order).
+  (def- norm-p8-loop ((xr int) (mean f64) (is-ln bool) (p8 (vec f64)) (j i64) (k i64)) -> f64 !ffi
+    (if (fx>= j k)
+      (let* ((a01 (f32-round (f64+ (at p8 0) (at p8 1))))
+             (a23 (f32-round (f64+ (at p8 2) (at p8 3))))
+             (a45 (f32-round (f64+ (at p8 4) (at p8 5))))
+             (a67 (f32-round (f64+ (at p8 6) (at p8 7)))))
+        (f32-round (f64+ (f32-round (f64+ a01 a23)) (f32-round (f64+ a45 a67)))))
+      (let* ((xv (f32-bits->f64 (ffi-read-u32 xr (fx* j 4))))
+             (d (if is-ln (f32-round (f64- xv mean)) xv))
+             (idx (fxand j 7))
+             (nv (f32-round (f64+ (at p8 idx) (f32-round (f64* d d))))))
+        (norm-p8-loop xr mean is-ln (put p8 idx nv) (fx+ j 1) k))))
+
+  ;; Compute reference norm output row into tmp[0..k).
+  (def- norm-fill-ref ((xr int) (w int) (b int) (tmp int) (mean f64) (dn-b i64) (has-b bool) (j i64) (k i64)) -> i64 !ffi
+    (if (fx>= j k) 0
+      (let* ((xv (f32-bits->f64 (ffi-read-u32 xr (fx* j 4))))
+             (num-b (f64->f32-bits (f32-round (f64- xv mean))))
+             (q-b (mc/c-div-strict num-b dn-b))
+             (v0 (f32-round (f64* (f32-bits->f64 q-b) (f32-bits->f64 (ffi-read-u32 w (fx* j 4))))))
+             (v (if has-b (f32-round (f64+ v0 (f32-bits->f64 (ffi-read-u32 b (fx* j 4))))) v0)))
+        (ffi-write-i32 tmp (fx* j 4) (f64->f32-bits v))
+        (norm-fill-ref xr w b tmp mean dn-b has-b (fx+ j 1) k))))
+
+  ;; Verify 3 rows of one RMSNORM/LAYERNORM mode.
+  (def- chk-norm-rows ((slab int) (wbuf int) (aux int) (tmp int) (qr int) (op i64) (fl i64) (ost i64) (r i64)) -> i64 !ffi
+    (if (fx>= r 3) 0
+      (let* ((xr (ffi-ptr-add slab (fx+ 256 (fx* r 1024))))
+             (is-ln (fx= op (mc/k-op-layernorm)))
+             (inv (f32-bits->f64 (mc/c-div-strict 1065353216 (f64->f32-bits 256.0))))
+             (mean (if is-ln (f32-round (f64* (f32-bits->f64 (mc/c-sum-f32 xr 256)) inv)) 0.0))
+             (ssq (norm-p8-loop xr mean is-ln (vec 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0 256))
+             (eps (f32-bits->f64 (f64->f32-bits 1.0e-5)))
+             (dn-b (mc/c-sqrt-f32 (f64->f32-bits (f32-round (f64+ (f32-round (f64* ssq inv)) eps)))))
+             (_ (norm-fill-ref xr wbuf aux tmp mean dn-b (not (fx= (fxand fl 4) 0)) 0 256))
+             (got (ffi-ptr-add slab (fx+ 16384 (fx* r ost))))
+             (ok (if (not (fx= (fxand fl 3) 0))
+                   (progn
+                     (if (not (fx= (fxand fl 1) 0))
+                       (mc/c-quant-a8-32 tmp 256 qr)
+                       (mc/c-quant-a8-256 tmp 256 qr))
+                     (fx= (mc/c-memcmp got qr ost) 0))
+                   (fx= (eq-u32s got tmp 0 256) 0))))
+        (if ok (chk-norm-rows slab wbuf aux tmp qr op fl ost (fx+ r 1)) 1))))
+
+  ;; Run all 4 RMSNORM/LAYERNORM modes (plain, bias, fused A8_32, bias+fused A8_256).
+  (def- chk-norm-modes ((slab int) (wbuf int) (aux int) (oa int) (tmp int) (qr int) (mode i64)) -> i64 (!io !ffi)
+    (if (fx>= mode 4) 0
+      (let* ((op (if (not (fx= (fxand mode 1) 0)) (mc/k-op-layernorm) (mc/k-op-rmsnorm)))
+             (fl (cond ((fx= mode 1) (mc/k-opf-bias)) ((fx= mode 2) (mc/k-opf-a8-32))
+                       ((fx= mode 3) (fxor (mc/k-opf-bias) (mc/k-opf-a8-256))) (t 0)))
+             (ost (cond ((not (fx= (fxand fl 1) 0)) 288) ((not (fx= (fxand fl 2) 0)) 276) (t 1024))))
+        (mc/c-memset slab 0 64)
+        (mc/zero-op-args oa)
+        (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 16384)
+        (mc/oa-set-u32 oa 80 1024) (mc/oa-set-u32 oa 88 ost)
+        (mc/oa-set-u32 oa 92 op) (mc/oa-set-u32 oa 96 fl) (mc/oa-set-u32 oa 100 3)
+        (mc/oa-set-u32 oa 108 256) (mc/oa-set-f32-bits oa (f64->f32-bits 1.0e-5))
+        (x-emu-op (mc/k-disp-norm) slab wbuf aux oa 3 1 64)
+        (if (fx= (chk-norm-rows slab wbuf aux tmp qr op fl ost 0) 0)
+          (chk-norm-modes slab wbuf aux oa tmp qr (fx+ mode 1))
+          (progn (print-err (cat "[FAIL] norm mode=" (str mode))) 1)))))
+
+  ;; Verify HEAD_RMSNORM (2 rows x 4 heads x hd=64).
+  (def- chk-head-rmsnorm-cells ((slab int) (wbuf int) (r i64) (h i64) (j i64) (rms-b i64)) -> i64 !ffi
+    (cond
+      ((fx>= r 2) 0)
+      ((fx>= h 4) (chk-head-rmsnorm-cells slab wbuf (fx+ r 1) 0 0 0))
+      ((fx= j 0)
+       (let* ((xr (ffi-ptr-add slab (fx+ 256 (fx* (fx+ (fx* r 256) (fx* h 64)) 4))))
+              (inv (f32-bits->f64 (mc/c-div-strict 1065353216 (f64->f32-bits 64.0))))
+              (ssq (f32-bits->f64 (mc/c-sum-sq-f32 xr 64)))
+              (rb (mc/c-sqrt-f32 (f64->f32-bits (f32-round (f64+ (f32-round (f64* ssq inv)) (f32-bits->f64 (f64->f32-bits 1.0e-5)))))))
+              (got (ffi-read-u32 slab (fx+ 16384 (fx* (fx+ (fx* r 256) (fx* h 64)) 4))))
+              (want (f64->f32-bits (f32-round (f64* (f32-bits->f64 (mc/c-div-strict (ffi-read-u32 xr 0) rb))
+                                                    (f32-bits->f64 (ffi-read-u32 wbuf 0)))))))
+         (if (fx= got want) (chk-head-rmsnorm-cells slab wbuf r h 1 rb) 1)))
+      ((fx>= j 64) (chk-head-rmsnorm-cells slab wbuf r (fx+ h 1) 0 0))
+      (t (let* ((off (fx* (fx+ (fx* r 256) (fx+ (fx* h 64) j)) 4))
+                (got (ffi-read-u32 slab (fx+ 16384 off)))
+                (want (f64->f32-bits (f32-round (f64* (f32-bits->f64 (mc/c-div-strict (ffi-read-u32 slab (fx+ 256 off)) rms-b))
+                                                      (f32-bits->f64 (ffi-read-u32 wbuf (fx* j 4))))))))
+           (if (fx= got want) (chk-head-rmsnorm-cells slab wbuf r h (fx+ j 1) rms-b) 1)))))
+
+  ;; Verify EMBED (12 configs), RMSNORM/LAYERNORM (4 modes), and HEAD_RMSNORM; returns (rc . next-rng).
+  (def test-exact-embed-and-norm ((rng i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((cfgs (vec (vec (mc/k-dt-f32) 0) (vec (mc/k-dt-f16) 0)
+                      (vec (mc/k-dt-q8-0) 0) (vec (mc/k-dt-q8-0) 1) (vec (mc/k-dt-q8-0) 2)
+                      (vec (mc/k-dt-q4-0) 0) (vec (mc/k-dt-q4-0) 1) (vec (mc/k-dt-q4-0) 2)
+                      (vec (mc/k-dt-q4-k) 0) (vec (mc/k-dt-q4-k) 3) (vec (mc/k-dt-q6-k) 0) (vec (mc/k-dt-q6-k) 3)))
+           (slab (mc/c-calloc 65536)) (wbuf (mc/c-calloc 4096)) (aux (mc/c-calloc 4096))
+           (oa (mc/c-calloc 144)) (ref (mc/c-calloc 1024)) (qr (mc/c-calloc 512)))
+      (ffi-write-i32 slab 256 0) (ffi-write-i32 slab 260 5) (ffi-write-i32 slab 264 10)
+      (let* ((r1 (chk-embed-cfgs cfgs slab oa ref 0 rng))
+             (r2 (if (not (fx= (car r1) 0)) r1
+                   (let* ((rg1 (fill-rand-f32s slab 256 0 768 2.0 (cdr r1)))
+                          (rg2 (fill-norm-wb wbuf aux 0 256 rg1)))
+                     (mc/c-memset (ffi-ptr-add slab (fx+ 256 2048)) 0 1024)
+                     (ffi-write-i32 slab (fx+ 256 (fx* 525 4)) 9)
+                     (let ((fn (chk-norm-modes slab wbuf aux oa ref qr 0)))
+                       (if (not (fx= fn 0)) (cons fn rg2)
+                         (progn
+                           (mc/c-memcpy (ffi-ptr-add slab 16384) (ffi-ptr-add slab 256) 2048)
+                           (mc/zero-op-args oa)
+                           (mc/oa-set-u64 oa 8 16384) (mc/oa-set-u64 oa 24 16384)
+                           (mc/oa-set-u32 oa 80 1024) (mc/oa-set-u32 oa 88 1024)
+                           (mc/oa-set-u32 oa 92 (mc/k-op-head-rmsnorm)) (mc/oa-set-u32 oa 100 2)
+                           (mc/oa-set-u32 oa 108 4) (mc/oa-set-u32 oa 112 4) (mc/oa-set-u32 oa 116 64)
+                           (mc/oa-set-f32-bits oa (f64->f32-bits 1.0e-5))
+                           (x-emu-op (mc/k-disp-head-rmsnorm) slab wbuf aux oa 8 1 64)
+                           (if (fx= (chk-head-rmsnorm-cells slab wbuf 0 0 0 0) 0)
+                             (cons 0 rg2)
+                             (progn (print-err "[FAIL] head_rmsnorm mismatch") (cons 1 rg2))))))))))
+        (mc/c-free slab) (mc/c-free wbuf) (mc/c-free aux) (mc/c-free oa) (mc/c-free ref) (mc/c-free qr)
+        r2)))
+
+  ;; Verify 2 rows x 256 elems of one ELEM op.
+  (def- chk-elem-cells ((slab int) (pe int) (op i64) (var i64) (i0s i64) (r i64) (j i64)) -> i64 !ffi
+    (cond
+      ((fx>= r 2) 0)
+      ((fx>= j 256) (chk-elem-cells slab pe op var i0s (fx+ r 1) 0))
+      (t (let* ((xb (ffi-read-u32 slab (fx+ (fx+ 256 (fx* r i0s)) (fx* j 4))))
+                (yb (ffi-read-u32 slab (fx+ (fx+ 8192 (fx* r 1024)) (fx* j 4))))
+                (got (ffi-read-u32 slab (fx+ (fx+ 16384 (fx* r 1024)) (fx* j 4))))
+                (ref (cond
+                       ((fx= op (mc/k-op-add)) (f64->f32-bits (f32-round (f64+ (f32-bits->f64 xb) (f32-bits->f64 yb)))))
+                       ((fx= op (mc/k-op-mul)) (f64->f32-bits (f32-round (f64* (f32-bits->f64 xb) (f32-bits->f64 yb)))))
+                       ((fx= op (mc/k-op-silu)) (mc/c-silu-f32 xb))
+                       ((fx= op (mc/k-op-gelu)) (mc/c-gelu-f32 xb var))
+                       ((fx= op (mc/k-op-swiglu))
+                        (let ((x2 (ffi-read-u32 slab (fx+ (fx+ 256 (fx* r i0s)) (fx* (fx+ 256 j) 4)))))
+                          (f64->f32-bits (f32-round (f64* (f32-bits->f64 (mc/c-silu-f32 xb)) (f32-bits->f64 x2))))))
+                       (t (let ((pb (ffi-read-u32 pe (fx* (fx+ (fx* (fx+ 1 r) 256) j) 4))))
+                            (f64->f32-bits (f32-round (f64+ (f32-bits->f64 xb) (f32-bits->f64 pb)))))))))
+           (if (fx= got ref) (chk-elem-cells slab pe op var i0s r (fx+ j 1)) 1)))))
+
+  ;; Run 8 ELEM ops.
+  (def- chk-elem-ops ((slab int) (wbuf int) (aux int) (oa int) (ops (vec i64)) (vars (vec i64)) (ei i64)) -> i64 (!io !ffi)
+    (if (fx>= ei 8) 0
+      (let* ((op (at ops ei)) (var (at vars ei))
+             (i0s (if (fx= op (mc/k-op-swiglu)) 2048 1024)))
+        (mc/zero-op-args oa)
+        (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 16 8192) (mc/oa-set-u64 oa 24 16384)
+        (mc/oa-set-u32 oa 80 i0s) (mc/oa-set-u32 oa 84 1024) (mc/oa-set-u32 oa 88 1024)
+        (mc/oa-set-u32 oa 92 op) (mc/oa-set-u32 oa 100 2) (mc/oa-set-u32 oa 104 1)
+        (mc/oa-set-u32 oa 108 256) (mc/oa-set-u32 oa 112 var)
+        (x-emu-op (mc/k-disp-elem) slab wbuf aux oa 2 1 64)
+        (if (fx= (chk-elem-cells slab wbuf op var i0s 0 0) 0)
+          (chk-elem-ops slab wbuf aux oa ops vars (fx+ ei 1))
+          (progn (print-err (cat "[FAIL] elem op=" (str op))) 1)))))
+
+  ;; Fill SWIGLU reference row tmp[0..256).
+  (def- fill-swiglu-ref ((xr int) (tmp int) (j i64)) -> i64 !ffi
+    (if (fx>= j 256) 0
+      (let* ((s (f32-bits->f64 (mc/c-silu-f32 (ffi-read-u32 xr (fx* j 4)))))
+             (g (f32-bits->f64 (ffi-read-u32 xr (fx* (fx+ 256 j) 4)))))
+        (ffi-write-i32 tmp (fx* j 4) (f64->f32-bits (f32-round (f64* s g))))
+        (fill-swiglu-ref xr tmp (fx+ j 1)))))
+
+  ;; Verify fused SWIGLU + A8_32 / A8_256.
+  (def- chk-swiglu-fused ((slab int) (wbuf int) (aux int) (oa int) (tmp int) (qr int) (is256 i64)) -> i64 (!io !ffi)
+    (if (fx>= is256 2) 0
+      (let ((ost (if (fx= is256 1) 276 288)))
+        (mc/zero-op-args oa)
+        (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 16384)
+        (mc/oa-set-u32 oa 80 2048) (mc/oa-set-u32 oa 88 ost)
+        (mc/oa-set-u32 oa 92 (mc/k-op-swiglu))
+        (mc/oa-set-u32 oa 96 (if (fx= is256 1) (mc/k-opf-a8-256) (mc/k-opf-a8-32)))
+        (mc/oa-set-u32 oa 100 2) (mc/oa-set-u32 oa 108 256)
+        (x-emu-op (mc/k-disp-elem) slab wbuf aux oa 2 1 64)
+        (if (fx= (chk-swiglu-rows slab tmp qr is256 ost 0) 0)
+          (chk-swiglu-fused slab wbuf aux oa tmp qr (fx+ is256 1))
+          (progn (print-err (cat "[FAIL] swiglu fused is256=" (str is256))) 1)))))
+
+  ;; Check 2 rows of fused SWIGLU output.
+  (def- chk-swiglu-rows ((slab int) (tmp int) (qr int) (is256 i64) (ost i64) (r i64)) -> i64 !ffi
+    (if (fx>= r 2) 0
+      (progn
+        (fill-swiglu-ref (ffi-ptr-add slab (fx+ 256 (fx* r 2048))) tmp 0)
+        (if (fx= is256 1) (mc/c-quant-a8-256 tmp 256 qr) (mc/c-quant-a8-32 tmp 256 qr))
+        (if (fx= (mc/c-memcmp (ffi-ptr-add slab (fx+ 16384 (fx* r ost))) qr ost) 0)
+          (chk-swiglu-rows slab tmp qr is256 ost (fx+ r 1))
+          1))))
+
+  ;; Check ROPE NORMAL/NEOX cells for 2 rows x 4 heads x 32 pairs.
+  (def- chk-rope-cells ((slab int) (ct int) (st int) (mode i64) (r i64) (h i64) (j i64)) -> i64 !ffi
+    (cond
+      ((fx>= r 2) 0)
+      ((fx>= h 4) (chk-rope-cells slab ct st mode (fx+ r 1) 0 0))
+      ((fx>= j 32) (chk-rope-cells slab ct st mode r (fx+ h 1) 0))
+      (t (let* ((p0 (if (fx= mode 1) (fx+ (fx* h 64) (fx* j 2)) (fx+ (fx* h 64) j)))
+                (p1 (if (fx= mode 1) (fx+ p0 1) (fx+ p0 32)))
+                (rb (fx* r 1024))
+                (s0 (f32-bits->f64 (ffi-read-u32 slab (fx+ (fx+ 256 rb) (fx* p0 4)))))
+                (s1 (f32-bits->f64 (ffi-read-u32 slab (fx+ (fx+ 256 rb) (fx* p1 4)))))
+                (cs-off (fx* (fx+ (fx* (fx+ 5 r) 32) j) 4))
+                (cv (f32-bits->f64 (ffi-read-u32 ct cs-off)))
+                (sv (f32-bits->f64 (ffi-read-u32 st cs-off)))
+                (w0 (f64->f32-bits (f32-round (f64- (f32-round (f64* s0 cv)) (f32-round (f64* s1 sv))))))
+                (w1 (f64->f32-bits (f32-round (f64+ (f32-round (f64* s0 sv)) (f32-round (f64* s1 cv))))))
+                (g0 (ffi-read-u32 slab (fx+ (fx+ 16384 rb) (fx* p0 4))))
+                (g1 (ffi-read-u32 slab (fx+ (fx+ 16384 rb) (fx* p1 4)))))
+           (if (and (fx= g0 w0) (fx= g1 w1))
+             (chk-rope-cells slab ct st mode r h (fx+ j 1))
+             1)))))
+
+  ;; Verify ELEM (8 ops + fused SWIGLU A8_32/A8_256) and ROPE (NORMAL + NEOX); returns (rc . next-rng).
+  (def test-exact-elem-and-rope ((rng i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((slab (mc/c-calloc 65536)) (wbuf (mc/c-calloc 32768)) (aux (mc/c-calloc 16384))
+           (oa (mc/c-calloc 144)) (tmp (mc/c-calloc 1024)) (qr (mc/c-calloc 512))
+           (r1 (fill-rand-f32s slab 256 0 1024 2.0 rng))
+           (r2 (fill-rand-f32s wbuf 0 0 1024 0.5 r1))
+           (r3 (fill-rand-f32s slab 8192 0 512 2.0 r2))
+           (ops (vec (mc/k-op-add) (mc/k-op-mul) (mc/k-op-silu) (mc/k-op-gelu) (mc/k-op-gelu)
+                     (mc/k-op-gelu) (mc/k-op-swiglu) (mc/k-op-pos-embed)))
+           (vars (vec 0 0 0 0 1 2 0 0))
+           (f1 (chk-elem-ops slab wbuf aux oa ops vars 0))
+           (f2 (if (fx= f1 0) (chk-swiglu-fused slab wbuf aux oa tmp qr 0) f1))
+           (f3 (if (fx= f2 0)
+                 (progn
+                   (fill-cos-sin (ffi-ptr-add wbuf 8192) aux 0 2048)
+                   (chk-rope-modes slab wbuf aux oa 1))
+                 f2)))
+      (mc/c-free slab) (mc/c-free wbuf) (mc/c-free aux) (mc/c-free oa) (mc/c-free tmp) (mc/c-free qr)
+      (cons f3 r3)))
+
+  ;; Run ROPE modes 1 (NORMAL) and 2 (NEOX).
+  (def- chk-rope-modes ((slab int) (wbuf int) (aux int) (oa int) (mode i64)) -> i64 (!io !ffi)
+    (if (fx> mode 2) 0
+      (progn
+        (mc/c-memcpy (ffi-ptr-add slab 16384) (ffi-ptr-add slab 256) 2048)
+        (mc/zero-op-args oa)
+        (mc/oa-set-u64 oa 8 16384) (mc/oa-set-u64 oa 24 16384)
+        (mc/oa-set-u64 oa 32 8192) (mc/oa-set-u64 oa 48 0)
+        (mc/oa-set-u32 oa 80 1024) (mc/oa-set-u32 oa 88 1024)
+        (mc/oa-set-u32 oa 92 (mc/k-op-rope)) (mc/oa-set-u32 oa 100 2) (mc/oa-set-u32 oa 104 5)
+        (mc/oa-set-u32 oa 108 4) (mc/oa-set-u32 oa 112 4) (mc/oa-set-u32 oa 116 64)
+        (mc/oa-set-u32 oa 124 mode)
+        (x-emu-op (mc/k-disp-rope) slab wbuf aux oa 2 1 64)
+        (if (fx= (chk-rope-cells slab (ffi-ptr-add wbuf 8192) aux mode 0 0 0) 0)
+          (chk-rope-modes slab wbuf aux oa (fx+ mode 1))
+          (progn (print-err (cat "[FAIL] rope mode=" (str mode))) 1)))))
+
+  ;; Reference tiled online-softmax attention for one (qp, kh) head; writes O/L bits to out-buf.
+  (def- attn-ref-head ((kv-base int) (side-str i64) (kh-str i64) (kv-rb i64) (kh i64) (qp int)
+                       (hd i64) (vis i64) (q8kv bool) (scale f64) (qa int) (sc int) (o-acc int)
+                       (ot int) (out-buf int)) -> i64 !ffi
+    (if q8kv (mc/c-quant-a8-32 qp hd qa) 0)
+    (mc/c-memset o-acc 0 (fx* hd 4))
+    (let ((ml (attn-ref-tiles kv-base side-str kh-str kv-rb kh qp hd vis q8kv scale qa sc o-acc ot 0 0 0)))
+      (attn-ref-div o-acc (cdr ml) out-buf 0 hd)))
+
+  ;; Divide O[0..hd) by L into out-buf.
+  (def- attn-ref-div ((o-acc int) (l-b i64) (out-buf int) (d i64) (hd i64)) -> i64 !ffi
+    (if (fx>= d hd) 0
+      (progn
+        (ffi-write-i32 out-buf (fx* d 4) (mc/c-div-strict (ffi-read-u32 o-acc (fx* d 4)) l-b))
+        (attn-ref-div o-acc l-b out-buf (fx+ d 1) hd))))
+
+  ;; Compute scores sc[0..tl) and tile max mt for one 64-position tile.
+  (def- attn-tile-scores ((kv-base int) (kh-off i64) (kv-rb i64) (t0 i64) (tl i64) (qp int) (qa int)
+                          (hd i64) (q8kv bool) (scale f64) (sc int) (j i64) (mt-b i64)) -> i64 !ffi
+    (if (fx>= j tl) mt-b
+      (let* ((kp (ffi-ptr-add kv-base (fx+ kh-off (fx* (fx+ t0 j) kv-rb))))
+             (dot-b (if q8kv (mc/c-dot-q8-0 kp qa (fx/ hd 32)) (mc/c-dot-f16-f32 kp qp hd)))
+             (sb (f64->f32-bits (f32-round (f64* (f32-bits->f64 dot-b) scale))))
+             (_ (ffi-write-i32 sc (fx* j 4) sb))
+             (nmt (if (fx= j 0) sb (mc/c-fmax mt-b sb))))
+        (attn-tile-scores kv-base kh-off kv-rb t0 tl qp qa hd q8kv scale sc (fx+ j 1) nmt))))
+
+  ;; Accumulate expdiff * V[d] into ot[0..hd) for one position j.
+  (def- attn-tile-v-row ((vp int) (ej f64) (q8kv bool) (ot int) (d i64) (hd i64)) -> i64 !ffi
+    (if (fx>= d hd) 0
+      (let* ((vd (if q8kv
+                   (let* ((b (fx/ d 32))
+                          (sc (f32-bits->f64 (mc/c-f16-to-f32 (ffi-read-u16 vp (fx* b 34)))))
+                          (qv (mc/s8-byte (ffi-read-u8 vp (fx+ (fx+ (fx* b 34) 2) (fxand d 31))))))
+                     (f32-round (f64* sc (f64 qv))))
+                   (f32-bits->f64 (mc/c-f16-to-f32 (ffi-read-u16 vp (fx* d 2))))))
+             (ov (f32-bits->f64 (ffi-read-u32 ot (fx* d 4))))
+             (nv (f32-round (f64+ ov (f32-round (f64* ej vd))))))
+        (ffi-write-i32 ot (fx* d 4) (f64->f32-bits nv))
+        (attn-tile-v-row vp ej q8kv ot (fx+ d 1) hd))))
+
+  ;; Accumulate 8-lane ep[0..8) and ot[0..hd) across j=0..tl-1; returns lt binary32 bits.
+  (def- attn-tile-acc ((kv-base int) (vkh-off i64) (kv-rb i64) (t0 i64) (tl i64) (sc int) (mt-b i64)
+                       (hd i64) (q8kv bool) (ot int) (ep (vec f64)) (j i64)) -> i64 !ffi
+    (if (fx>= j tl)
+      (let* ((a01 (f32-round (f64+ (at ep 0) (at ep 1)))) (a23 (f32-round (f64+ (at ep 2) (at ep 3))))
+             (a45 (f32-round (f64+ (at ep 4) (at ep 5)))) (a67 (f32-round (f64+ (at ep 6) (at ep 7)))))
+        (f64->f32-bits (f32-round (f64+ (f32-round (f64+ a01 a23)) (f32-round (f64+ a45 a67))))))
+      (let* ((ej (f32-bits->f64 (mc/c-expdiff-f32 (ffi-read-u32 sc (fx* j 4)) mt-b)))
+             (idx (fxand j 7))
+             (nep (put ep idx (f32-round (f64+ (at ep idx) ej))))
+             (vp (ffi-ptr-add kv-base (fx+ vkh-off (fx* (fx+ t0 j) kv-rb)))))
+        (attn-tile-v-row vp ej q8kv ot 0 hd)
+        (attn-tile-acc kv-base vkh-off kv-rb t0 tl sc mt-b hd q8kv ot nep (fx+ j 1)))))
+
+  ;; Merge tile ot into running O with factors af, bf.
+  (def- attn-merge-o ((o-acc int) (ot int) (af f64) (bf f64) (d i64) (hd i64)) -> i64 !ffi
+    (if (fx>= d hd) 0
+      (let* ((ov (f32-bits->f64 (ffi-read-u32 o-acc (fx* d 4))))
+             (tv (f32-bits->f64 (ffi-read-u32 ot (fx* d 4))))
+             (nv (f32-round (f64+ (f32-round (f64* ov af)) (f32-round (f64* tv bf))))))
+        (ffi-write-i32 o-acc (fx* d 4) (f64->f32-bits nv))
+        (attn-merge-o o-acc ot af bf (fx+ d 1) hd))))
+
+  ;; Loop over 64-position tiles; returns (M-bits . L-bits).
+  (def- attn-ref-tiles ((kv-base int) (side-str i64) (kh-str i64) (kv-rb i64) (kh i64) (qp int)
+                        (hd i64) (vis i64) (q8kv bool) (scale f64) (qa int) (sc int) (o-acc int)
+                        (ot int) (t0 i64) (m-b i64) (l-b i64)) -> (pair i64 i64) !ffi
+    (if (fx>= t0 vis) (cons m-b l-b)
+      (let* ((rem (fx- vis t0)) (tl (if (fx< rem 64) rem 64))
+             (kh-off (fx* kh kh-str))
+             (mt-b (attn-tile-scores kv-base kh-off kv-rb t0 tl qp qa hd q8kv scale sc 0 0))
+             (_ (mc/c-memset ot 0 (fx* hd 4)))
+             (lt-b (attn-tile-acc kv-base (fx+ side-str kh-off) kv-rb t0 tl sc mt-b hd q8kv ot
+                                  (vec 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0)))
+        (if (fx= t0 0)
+          (progn (mc/c-memcpy o-acc ot (fx* hd 4))
+                 (attn-ref-tiles kv-base side-str kh-str kv-rb kh qp hd vis q8kv scale qa sc o-acc ot (fx+ t0 64) mt-b lt-b))
+          (let* ((mn-b (mc/c-fmax m-b mt-b))
+                 (af (f32-bits->f64 (mc/c-expdiff-f32 m-b mn-b)))
+                 (bf (f32-bits->f64 (mc/c-expdiff-f32 mt-b mn-b)))
+                 (nl-b (f64->f32-bits (f32-round (f64+ (f32-round (f64* (f32-bits->f64 l-b) af))
+                                                       (f32-round (f64* (f32-bits->f64 lt-b) bf)))))))
+            (attn-merge-o o-acc ot af bf 0 hd)
+            (attn-ref-tiles kv-base side-str kh-str kv-rb kh qp hd vis q8kv scale qa sc o-acc ot (fx+ t0 64) mn-b nl-b))))))
+
+  ;; Write CPU reference NEOX-rotated KV row for head h at pos.
+  (def- cpu-kv-write-head ((kr int) (vr int) (ct int) (st int) (cpu-kv int) (kh-str i64) (side-str i64)
+                           (kv-rb i64) (pos i64) (q8kv bool) (krot int) (a8 int) (h i64)) -> i64 !ffi
+    (if (fx>= h 2) 0
+      (progn
+        (cpu-rot-neox-32 kr ct st krot h pos 0)
+        (let ((kd (ffi-ptr-add cpu-kv (fx+ (fx* h kh-str) (fx* pos kv-rb))))
+              (vd (ffi-ptr-add cpu-kv (fx+ side-str (fx+ (fx* h kh-str) (fx* pos kv-rb))))))
+          (if (not q8kv)
+            (cpu-kv-store-f16 kd vd krot vr h 0)
+            (progn
+              (mc/c-quant-a8-32 krot 64 a8) (cpu-a8-to-q8 kd a8 0 2)
+              (mc/c-quant-a8-32 (ffi-ptr-add vr (fx* h 256)) 64 a8) (cpu-a8-to-q8 vd a8 0 2)))
+          (cpu-kv-write-head kr vr ct st cpu-kv kh-str side-str kv-rb pos q8kv krot a8 (fx+ h 1))))))
+
+  ;; NEOX rotate 32 pairs for head h at pos into krot[0..64).
+  (def- cpu-rot-neox-32 ((kr int) (ct int) (st int) (krot int) (h i64) (pos i64) (j i64)) -> i64 !ffi
+    (if (fx>= j 32) 0
+      (let* ((k0 (f32-bits->f64 (ffi-read-u32 kr (fx* (fx+ (fx* h 64) j) 4))))
+             (k1 (f32-bits->f64 (ffi-read-u32 kr (fx* (fx+ (fx* h 64) (fx+ 32 j)) 4))))
+             (cs-o (fx* (fx+ (fx* pos 32) j) 4))
+             (cv (f32-bits->f64 (ffi-read-u32 ct cs-o))) (sv (f32-bits->f64 (ffi-read-u32 st cs-o))))
+        (ffi-write-i32 krot (fx* j 4) (f64->f32-bits (f32-round (f64- (f32-round (f64* k0 cv)) (f32-round (f64* k1 sv))))))
+        (ffi-write-i32 krot (fx* (fx+ 32 j) 4) (f64->f32-bits (f32-round (f64+ (f32-round (f64* k0 sv)) (f32-round (f64* k1 cv))))))
+        (cpu-rot-neox-32 kr ct st krot h pos (fx+ j 1)))))
+
+  ;; Store 64 F16 K and V elements into cpu-kv.
+  (def- cpu-kv-store-f16 ((kd int) (vd int) (krot int) (vr int) (h i64) (j i64)) -> i64 !ffi
+    (if (fx>= j 64) 0
+      (progn
+        (ffi-write-u16 kd (fx* j 2) (mc/c-f32-to-f16 (ffi-read-u32 krot (fx* j 4))))
+        (ffi-write-u16 vd (fx* j 2) (mc/c-f32-to-f16 (ffi-read-u32 vr (fx* (fx+ (fx* h 64) j) 4))))
+        (cpu-kv-store-f16 kd vd krot vr h (fx+ j 1)))))
+
+  ;; Copy nb A8_32 blocks into Q8_0 blocks.
+  (def- cpu-a8-to-q8 ((dst int) (a8 int) (b i64) (nb i64)) -> i64 !ffi
+    (if (fx>= b nb) 0
+      (progn
+        (ffi-write-u16 dst (fx* b 34) (ffi-read-u16 a8 (fx* b 36)))
+        (mc/c-memcpy (ffi-ptr-add dst (fx+ (fx* b 34) 2)) (ffi-ptr-add a8 (fx+ (fx* b 36) 4)) 32)
+        (cpu-a8-to-q8 dst a8 (fx+ b 1) nb))))
+
+  ;; Run 68 positions of fused-ROPE KV_WRITE; returns next rng.
+  (def- run-kv-write-68 ((kslab int) (wbuf int) (aux int) (oa int) (cpu-kv int) (kh-str i64) (side-str i64)
+                         (kv-rb i64) (q8kv bool) (krot int) (a8 int) (pos i64) (rng i64)) -> i64 !ffi
+    (if (fx>= pos 68) rng
+      (let* ((r1 (fill-rand-f32s kslab 4096 0 128 1.0 rng))
+             (r2 (fill-rand-f32s kslab 8192 0 128 1.0 r1)))
+        (mc/zero-op-args oa)
+        (mc/oa-set-u64 oa 8 4096) (mc/oa-set-u64 oa 16 8192)
+        (mc/oa-set-u64 oa 56 32768) (mc/oa-set-u64 oa 64 side-str) (mc/oa-set-u64 oa 72 kh-str)
+        (mc/oa-set-u32 oa 80 512) (mc/oa-set-u32 oa 84 512)
+        (mc/oa-set-u32 oa 92 (mc/k-op-kv-write)) (mc/oa-set-u32 oa 96 (mc/k-opf-fused-rope))
+        (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 104 pos)
+        (mc/oa-set-u32 oa 108 4) (mc/oa-set-u32 oa 112 2) (mc/oa-set-u32 oa 116 64)
+        (mc/oa-set-u32 oa 120 (if q8kv (mc/k-dt-q8-0) (mc/k-dt-f16)))
+        (mc/oa-set-u32 oa 124 (mc/k-rope-neox)) (mc/oa-set-u32 oa 128 kv-rb)
+        (x-emu-op (mc/k-disp-kv-write) kslab wbuf aux oa 2 1 64)
+        (cpu-kv-write-head (ffi-ptr-add kslab 4096) (ffi-ptr-add kslab 8192) wbuf aux cpu-kv
+                           kh-str side-str kv-rb pos q8kv krot a8 0)
+        (run-kv-write-68 kslab wbuf aux oa cpu-kv kh-str side-str kv-rb q8kv krot a8 (fx+ pos 1) r2))))
+
+  ;; Check ATTN output for 5 rows x 4 heads against tiled online-softmax CPU reference.
+  (def- chk-attn-5x4 ((kslab int) (cpu-kv int) (side-str i64) (kh-str i64) (kv-rb i64) (q8kv bool)
+                      (qa int) (sc int) (o-acc int) (ot int) (ref int) (r i64) (qh i64)) -> i64 !ffi
+    (cond
+      ((fx>= r 5) 0)
+      ((fx>= qh 4) (chk-attn-5x4 kslab cpu-kv side-str kh-str kv-rb q8kv qa sc o-acc ot ref (fx+ r 1) 0))
+      (t (let* ((vis (fx+ 63 r)) (kh (fx/ qh 2))
+                (qp (ffi-ptr-add kslab (fx+ 256 (fx* (fx+ (fx* r 4) qh) 256))))
+                (got (ffi-ptr-add kslab (fx+ 12288 (fx* (fx+ (fx* r 4) qh) 256)))))
+           (attn-ref-head cpu-kv side-str kh-str kv-rb kh qp 64 vis q8kv 0.125 qa sc o-acc ot ref)
+           (if (fx= (eq-u32s got ref 0 64) 0)
+             (chk-attn-5x4 kslab cpu-kv side-str kh-str kv-rb q8kv qa sc o-acc ot ref r (fx+ qh 1))
+             1)))))
+
+  ;; Verify KV_WRITE + ATTN for F16 and Q8_0 KV; returns (rc . next-rng).
+  (def test-exact-kv-and-attn ((rng i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((wbuf (mc/c-calloc 32768)) (aux (mc/c-calloc 16384)) (oa (mc/c-calloc 144))
+           (krot (mc/c-calloc 256)) (a8 (mc/c-calloc 72)) (qa (mc/c-calloc 72))
+           (sc (mc/c-calloc 256)) (o-acc (mc/c-calloc 256)) (ot (mc/c-calloc 256)) (ref (mc/c-calloc 256)))
+      (fill-cos-sin wbuf aux 0 4096)
+      (let ((res (run-kv-attn-both wbuf aux oa krot a8 qa sc o-acc ot ref 0 rng)))
+        (mc/c-free wbuf) (mc/c-free aux) (mc/c-free oa) (mc/c-free krot) (mc/c-free a8)
+        (mc/c-free qa) (mc/c-free sc) (mc/c-free o-acc) (mc/c-free ot) (mc/c-free ref)
+        res)))
+
+  ;; Loop over F16 (0) and Q8_0 (1) KV cache modes.
+  (def- run-kv-attn-both ((wbuf int) (aux int) (oa int) (krot int) (a8 int) (qa int) (sc int)
+                          (o-acc int) (ot int) (ref int) (q8 i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (if (fx>= q8 2) (cons 0 rng)
+      (let* ((q8kv (fx= q8 1)) (kv-rb (if q8kv 68 128)) (kh-str (fx* 68 kv-rb)) (side-str (fx* 2 kh-str))
+             (kslab (mc/c-calloc 262144)) (cpu-kv (mc/c-calloc (fx* 2 side-str)))
+             (r1 (run-kv-write-68 kslab wbuf aux oa cpu-kv kh-str side-str kv-rb q8kv krot a8 0 rng)))
+        (if (not (fx= (mc/c-memcmp (ffi-ptr-add kslab 32768) cpu-kv (fx* 2 side-str)) 0))
+          (progn (mc/c-free kslab) (mc/c-free cpu-kv) (print-err (cat "[FAIL] kv_write q8kv=" (str q8))) (cons 1 r1))
+          (let ((r2 (fill-rand-f32s kslab 256 0 1280 1.0 r1)))
+            (mc/zero-op-args oa)
+            (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 12288)
+            (mc/oa-set-u64 oa 56 32768) (mc/oa-set-u64 oa 64 side-str) (mc/oa-set-u64 oa 72 kh-str)
+            (mc/oa-set-u32 oa 80 1024) (mc/oa-set-u32 oa 88 1024)
+            (mc/oa-set-u32 oa 92 (mc/k-op-attn)) (mc/oa-set-u32 oa 100 5) (mc/oa-set-u32 oa 104 62)
+            (mc/oa-set-u32 oa 108 4) (mc/oa-set-u32 oa 112 2) (mc/oa-set-u32 oa 116 64)
+            (mc/oa-set-u32 oa 120 (if q8kv (mc/k-dt-q8-0) (mc/k-dt-f16)))
+            (mc/oa-set-u32 oa 128 kv-rb) (mc/oa-set-f32-bits oa (f64->f32-bits 0.125))
+            (x-emu-op (mc/k-disp-attn) kslab wbuf aux oa 20 1 128)
+            (let ((fa (chk-attn-5x4 kslab cpu-kv side-str kh-str kv-rb q8kv qa sc o-acc ot ref 0 0)))
+              (mc/c-free kslab) (mc/c-free cpu-kv)
+              (if (fx= fa 0)
+                (run-kv-attn-both wbuf aux oa krot a8 qa sc o-acc ot ref (fx+ q8 1) r2)
+                (progn (print-err (cat "[FAIL] attn q8kv=" (str q8))) (cons 1 r2)))))))))
+
+  ;; Fill F16 wide/subnormal KV row for position p.
+  (def- fill-wide-f16 ((kp int) (vp int) (hd i64) (p i64) (sub bool) (d i64) (rng i64)) -> i64 !ffi
+    (if (fx>= d hd) rng
+      (let* ((ksub (and sub (or (fx= p 0) (fx= (fxand d 7) 0))))
+             (vsub (and sub (or (fx= p 1) (fx= (fxand d 7) 1))))
+             (pk (if ksub (cons 0 rng) (mc/rand-f32-bits rng 1.0)))
+             (pv (if vsub (cons 0 (cdr pk)) (mc/rand-f32-bits (cdr pk) 1.0)))
+             (khv (if ksub (if (not (fx= (fxand d 1) 0)) 33791 1) (mc/c-f32-to-f16 (car pk))))
+             (vhv (if vsub (if (not (fx= (fxand d 1) 0)) 1 33791) (mc/c-f32-to-f16 (car pv)))))
+        (ffi-write-u16 kp (fx* d 2) khv)
+        (ffi-write-u16 vp (fx* d 2) vhv)
+        (fill-wide-f16 kp vp hd p sub (fx+ d 1) (cdr pv)))))
+
+  ;; Fill Q8_0 wide/subnormal KV row for position p.
+  (def- fill-wide-q8 ((kp int) (vp int) (nb i64) (p i64) (sub bool) (b i64)) -> i64 !ffi
+    (if (fx>= b nb) 0
+      (let ((ks (if (and sub (or (fx= p 0) (fx= b 0))) 1 (mc/c-f32-to-f16 (f64->f32-bits 0.0625))))
+            (vs0 (if (and sub (or (fx= p 1) (fx= b 0))) 33791 (mc/c-f32-to-f16 (f64->f32-bits 0.03125)))))
+        (ffi-write-u16 kp (fx* b 34) ks) (ffi-write-u16 vp (fx* b 34) vs0)
+        (fill-wide-q8-elems kp vp p b 0)
+        (fill-wide-q8 kp vp nb p sub (fx+ b 1)))))
+
+  ;; Fill 32 deterministic signed quants for wide Q8_0 KV block.
+  (def- fill-wide-q8-elems ((kp int) (vp int) (p i64) (b i64) (j i64)) -> i64 !ffi
+    (if (fx>= j 32) 0
+      (progn
+        (ffi-write-u8 kp (fx+ (fx* b 34) (fx+ 2 j)) (fxand (fx- (fxand (fx+ (fx* p 11) (fx+ (fx* b 7) (fx* j 5))) 127) 64) 255))
+        (ffi-write-u8 vp (fx+ (fx* b 34) (fx+ 2 j)) (fxand (fx- (fxand (fx+ (fx* p 13) (fx+ (fx* b 9) (fx* j 3))) 127) 64) 255))
+        (fill-wide-q8-elems kp vp p b (fx+ j 1)))))
+
+  ;; Populate vis KV rows for one wide/subnormal ATTN config; returns next rng.
+  (def- fill-wide-kv ((sl int) (kv-off i64) (side-str i64) (kv-rb i64) (hd i64) (vis i64)
+                      (q8kv bool) (sub bool) (p i64) (rng i64)) -> i64 !ffi
+    (if (fx>= p vis) rng
+      (let* ((kp (ffi-ptr-add sl (fx+ kv-off (fx* p kv-rb))))
+             (vp (ffi-ptr-add kp side-str))
+             (nr (if q8kv (progn (fill-wide-q8 kp vp (fx/ hd 32) p sub 0) rng)
+                   (fill-wide-f16 kp vp hd p sub 0 rng))))
+        (fill-wide-kv sl kv-off side-str kv-rb hd vis q8kv sub (fx+ p 1) nr))))
+
+  ;; Check all heads of one wide/subnormal ATTN config.
+  (def- chk-wide-heads ((sl int) (q-off i64) (out-off i64) (kv-off i64) (side-str i64) (kv-rb i64)
+                        (heads i64) (hd i64) (vis i64) (q8kv bool) (qa int) (sc int) (o-acc int)
+                        (ot int) (ref int) (qh i64)) -> i64 !ffi
+    (if (fx>= qh heads) 0
+      (let ((qp (ffi-ptr-add sl (fx+ q-off (fx* (fx* qh hd) 4))))
+            (got (ffi-ptr-add sl (fx+ out-off (fx* (fx* qh hd) 4)))))
+        (attn-ref-head (ffi-ptr-add sl kv-off) side-str side-str kv-rb 0 qp hd vis q8kv 0.125 qa sc o-acc ot ref)
+        (if (fx= (eq-u32s got ref 0 hd) 0)
+          (chk-wide-heads sl q-off out-off kv-off side-str kv-rb heads hd vis q8kv qa sc o-acc ot ref (fx+ qh 1))
+          1))))
+
+  ;; Run 5 wide/subnormal ATTN configs (hd=80/128/256, odd GQA qpk=3/5, F16 & Q8_0 subnormals).
+  (def test-attn-wide-and-subnorm ((rng i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((cs (vec (vec 80 3 67 0 0) (vec 128 5 67 0 1) (vec 128 5 67 1 1)
+                    (vec 256 8 66 0 0) (vec 256 4 66 1 0)))
+           (wb (mc/c-calloc 64)) (oa (mc/c-calloc 144)) (qa (mc/c-calloc 288))
+           (sc (mc/c-calloc 256)) (o-acc (mc/c-calloc 1024)) (ot (mc/c-calloc 1024)) (ref (mc/c-calloc 1024))
+           (res (chk-wide-loop cs wb oa qa sc o-acc ot ref 0 rng)))
+      (mc/c-free wb) (mc/c-free oa) (mc/c-free qa) (mc/c-free sc) (mc/c-free o-acc) (mc/c-free ot) (mc/c-free ref)
+      res))
+
+  ;; Loop over the 5 wide/subnormal ATTN configs.
+  (def- chk-wide-loop ((cs (vec (vec i64))) (wb int) (oa int) (qa int) (sc int) (o-acc int)
+                       (ot int) (ref int) (ci i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (if (fx>= ci (len cs)) (cons 0 rng)
+      (let* ((c (at cs ci)) (hd (at c 0)) (heads (at c 1)) (vis (at c 2))
+             (q8kv (fx= (at c 3) 1)) (sub (fx= (at c 4) 1))
+             (kv-rb (if q8kv (fx* (fx/ hd 32) 34) (fx* hd 2)))
+             (side-str (fx* vis kv-rb))
+             (q-off 256) (out-off (fx+ q-off (fx+ (fx* (fx* heads hd) 4) 64)))
+             (kv-off (fxand (fx+ out-off (fx+ (fx* (fx* heads hd) 4) 63)) -64))
+             (sl (mc/c-calloc (fx+ (fx+ kv-off (fx* 2 side-str)) 256)))
+             (r1 (fill-rand-f32s sl q-off 0 (fx* heads hd) 1.0 rng))
+             (r2 (fill-wide-kv sl kv-off side-str kv-rb hd vis q8kv sub 0 r1)))
+        (mc/zero-op-args oa)
+        (mc/oa-set-u64 oa 8 q-off) (mc/oa-set-u64 oa 24 out-off)
+        (mc/oa-set-u64 oa 56 kv-off) (mc/oa-set-u64 oa 64 side-str) (mc/oa-set-u64 oa 72 side-str)
+        (mc/oa-set-u32 oa 80 (fx* (fx* heads hd) 4)) (mc/oa-set-u32 oa 88 (fx* (fx* heads hd) 4))
+        (mc/oa-set-u32 oa 92 (mc/k-op-attn)) (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 104 (fx- vis 1))
+        (mc/oa-set-u32 oa 108 heads) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 116 hd)
+        (mc/oa-set-u32 oa 120 (if q8kv (mc/k-dt-q8-0) (mc/k-dt-f16)))
+        (mc/oa-set-u32 oa 128 kv-rb) (mc/oa-set-f32-bits oa (f64->f32-bits 0.125))
+        (x-emu-op (mc/k-disp-attn) sl wb wb oa heads 1 128)
+        (let ((ok (and (fx= (ffi-read-u32 sl 0) 0)
+                       (fx= (chk-wide-heads sl q-off out-off kv-off side-str kv-rb heads hd vis q8kv qa sc o-acc ot ref 0) 0))))
+          (mc/c-free sl)
+          (if ok (chk-wide-loop cs wb oa qa sc o-acc ot ref (fx+ ci 1) r2)
+            (progn (print-err (cat "[FAIL] attn wide hd=" (cat (str hd) (cat " q8=" (str (at c 3)))))) (cons 1 r2)))))))
+
+  ;; Quantize m activation rows for bounded matmul; returns next rng.
+  (def- fill-mm-acts ((slab int) (in-off i64) (a-str i64) (xf int) (m i64) (k i64) (ik bool) (r i64) (rng i64)) -> i64 !ffi
+    (if (fx>= r m) rng
+      (let ((nr (fill-rand-f32s xf 0 0 k 1.5 rng)))
+        (if ik
+          (mc/c-quant-a8-256 xf k (ffi-ptr-add slab (fx+ in-off (fx* r a-str))))
+          (mc/c-quant-a8-32 xf k (ffi-ptr-add slab (fx+ in-off (fx* r a-str)))))
+        (fill-mm-acts slab in-off a-str xf m k ik (fx+ r 1) nr))))
+
+  ;; Check all (r, col) cells of bounded matmul against Section 8.4 error bound.
+  (def- chk-mm-cells ((slab int) (in-off i64) (out-off i64) (a-str i64) (raw int) (bias int)
+                      (row-b i64) (m i64) (n i64) (k i64) (nb i64) (dt i64) (gcoef f64) (r i64) (col i64)) -> i64 !ffi
+    (cond
+      ((fx>= r m) 0)
+      ((fx>= col n) (chk-mm-cells slab in-off out-off a-str raw bias row-b m n k nb dt gcoef (fx+ r 1) 0))
+      (t (let* ((ar (ffi-ptr-add slab (fx+ in-off (fx* r a-str))))
+                (wr (ffi-ptr-add raw (fx* col row-b)))
+                (yc-b (cond
+                        ((fx= dt (mc/k-dt-q4-0)) (mc/c-dot-q4-0 wr ar nb))
+                        ((fx= dt (mc/k-dt-q8-0)) (mc/c-dot-q8-0 wr ar nb))
+                        ((fx= dt (mc/k-dt-q4-k)) (mc/c-dot-q4-k wr ar nb))
+                        (t (mc/c-dot-q6-k wr ar nb))))
+                (yb (f32-round (f64+ (f32-bits->f64 yc-b) (f32-bits->f64 (ffi-read-u32 bias (fx* col 4))))))
+                (yg (f32-bits->f64 (ffi-read-u32 slab (fx+ (fx+ out-off (fx* r (fx* n 4))) (fx* col 4)))))
+                (tval (mc/exact-abs-term-sum wr ar k dt))
+                (lim (f64+ (f64+ (f64* gcoef tval) (f64* (f64 k) 1.1754943508222875e-38))
+                           (f64+ (f64* 5.960464477539063e-8 (f64+ (mc/f64-abs yg) (mc/f64-abs yb)))
+                                 1.401298464324817e-45))))
+           (if (mc/f64-le (mc/f64-abs (f64- yg yb)) lim)
+             (chk-mm-cells slab in-off out-off a-str raw bias row-b m n k nb dt gcoef r (fx+ col 1))
+             1)))))
+
+  ;; Run one bounded matmul config; returns (rc . next-rng).
+  (def- chk-mm-one ((c (vec i64)) (oa int) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((dt (at c 0)) (ly (at c 1)) (k (at c 2)) (n (at c 3)) (m (at c 4))
+           (fb (mc/fill-rand-blocks n k dt rng))
+           (raw (mc/RandBuf-ptr fb)) (raw-sz (mc/RandBuf-sz fb)) (r1 (mc/RandBuf-rng fb))
+           (ws (build-wspan raw raw-sz n k dt ly)) (wspan (WSpan-ptr ws)) (ws-off (WSpan-ws-off ws))
+           (bias (mc/c-calloc (fx* n 4))) (r2 (fill-rand-f32s bias 0 0 n 0.5 r1))
+           (ik (or (fx= dt (mc/k-dt-q4-k)) (fx= dt (mc/k-dt-q6-k))))
+           (nb (if ik (fx/ k 256) (fx/ k 32))) (a-str (fx* nb (if ik 276 36)))
+           (slab (mc/c-calloc (fx+ 65536 (fx* m (fx+ a-str (fx* n 4))))))
+           (in-off 256) (out-off (fxand (fx+ (fx+ in-off (fx* m a-str)) 63) -64))
+           (xf (mc/c-calloc (fx* k 4)))
+           (r3 (fill-mm-acts slab in-off a-str xf m k ik 0 r2)))
+      (mc/zero-op-args oa)
+      (mc/oa-set-u64 oa 8 in-off) (mc/oa-set-u64 oa 24 out-off) (mc/oa-set-u64 oa 40 ws-off)
+      (mc/oa-set-u32 oa 80 a-str) (mc/oa-set-u32 oa 88 (fx* n 4))
+      (mc/oa-set-u32 oa 92 (mc/k-op-matmul))
+      (mc/oa-set-u32 oa 96 (fxor (mc/k-opf-bias) (mc/k-mtl-check-finite)))
+      (mc/oa-set-u32 oa 100 m) (mc/oa-set-u32 oa 108 k) (mc/oa-set-u32 oa 112 n)
+      (mc/oa-set-u32 oa 120 dt) (mc/oa-set-u32 oa 124 ly)
+      (if (fx= m 1)
+        (x-emu-op (mc/k-disp-mm-decode) slab wspan bias oa (fx/ (fx+ n 15) 16) 1 128)
+        (x-emu-op (mc/k-disp-mm-prefill) slab wspan bias oa (fx/ (fx+ n 31) 32) (fx/ (fx+ m 31) 32) 128))
+      (let* ((row-b (fx* nb (cond ((fx= dt (mc/k-dt-q4-0)) 18) ((fx= dt (mc/k-dt-q8-0)) 34)
+                                  ((fx= dt (mc/k-dt-q4-k)) 144) (t 210))))
+             (gcoef (f64+ (mc/gamma-bound (fx+ k 4)) (mc/gamma-bound (fx+ nb 4))))
+             (f (chk-mm-cells slab in-off out-off a-str raw bias row-b m n k nb dt gcoef 0 0)))
+        (mc/c-free raw) (mc/c-free wspan) (mc/c-free bias) (mc/c-free slab) (mc/c-free xf)
+        (if (fx= f 0) (cons 0 r3)
+          (progn (print-err (cat "[FAIL] matmul bound dt=" (cat (str dt) (cat " ly=" (cat (str ly) (cat " M=" (str m))))))) (cons 1 r3))))))
+
+  ;; Verify all 20 bounded matmul configurations across Q4_0/Q8_0/Q4_K/Q6_K and layouts 0/1/2/3.
+  (def test-bounded-matmul ((rng i64)) -> (pair i64 i64) (!io !ffi)
+    (let ((cfgs (vec (vec (mc/k-dt-q4-0) (mc/k-ly-gguf) 128 19 1) (vec (mc/k-dt-q4-0) (mc/k-ly-gguf) 128 19 5)
+                     (vec (mc/k-dt-q4-0) (mc/k-ly-i4) 1056 19 1) (vec (mc/k-dt-q4-0) (mc/k-ly-i4) 128 19 7)
+                     (vec (mc/k-dt-q4-0) (mc/k-ly-i8) 1056 37 1) (vec (mc/k-dt-q4-0) (mc/k-ly-i8) 128 37 13)
+                     (vec (mc/k-dt-q8-0) (mc/k-ly-gguf) 128 17 1) (vec (mc/k-dt-q8-0) (mc/k-ly-gguf) 128 17 5)
+                     (vec (mc/k-dt-q8-0) (mc/k-ly-i4) 1056 23 1) (vec (mc/k-dt-q8-0) (mc/k-ly-i4) 128 23 8)
+                     (vec (mc/k-dt-q8-0) (mc/k-ly-i8) 1056 35 1) (vec (mc/k-dt-q8-0) (mc/k-ly-i8) 128 35 35)
+                     (vec (mc/k-dt-q4-k) (mc/k-ly-gguf) 2304 17 1) (vec (mc/k-dt-q4-k) (mc/k-ly-gguf) 512 17 5)
+                     (vec (mc/k-dt-q4-k) (mc/k-ly-split) 2304 19 1) (vec (mc/k-dt-q4-k) (mc/k-ly-split) 512 35 9)
+                     (vec (mc/k-dt-q6-k) (mc/k-ly-gguf) 2304 17 1) (vec (mc/k-dt-q6-k) (mc/k-ly-gguf) 512 17 5)
+                     (vec (mc/k-dt-q6-k) (mc/k-ly-split) 2304 19 1) (vec (mc/k-dt-q6-k) (mc/k-ly-split) 512 35 9)))
+          (oa (mc/c-calloc 144)))
+      (let ((res (chk-mm-loop cfgs oa 0 rng)))
+        (mc/c-free oa)
+        res)))
+
+  ;; Loop over the 20 matmul configs.
+  (def- chk-mm-loop ((cfgs (vec (vec i64))) (oa int) (ci i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (if (fx>= ci (len cfgs)) (cons 0 rng)
+      (let ((r (chk-mm-one (at cfgs ci) oa rng)))
+        (if (fx= (car r) 0) (chk-mm-loop cfgs oa (fx+ ci 1) (cdr r)) r))))
+
+  ;; Check rows 0..nrows-1 of adversarial matmul output against (yc, lim).
+  (def- chk-adv-rows ((slab int) (nrows i64) (yc f64) (lim f64) (r i64)) -> i64 !ffi
+    (if (fx>= r nrows) 0
+      (let ((yg (f32-bits->f64 (ffi-read-u32 slab (fx+ 2048 (fx* r 4))))))
+        (if (mc/f64-le (mc/f64-abs (f64- yg yc)) lim) (chk-adv-rows slab nrows yc lim (fx+ r 1)) 1))))
+
+  ;; Run decode + prefill adversarial bound check.
+  (def- chk-adv-both ((slab int) (w int) (oa int) (a-str i64) (k i64) (dt i64) (yc f64) (lim f64) (pref i64)) -> i64 !ffi
+    (if (fx>= pref 2) 0
+      (let ((nrows (if (fx= pref 1) 4 1)))
+        (mc/zero-op-args oa)
+        (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 2048)
+        (mc/oa-set-u32 oa 80 a-str) (mc/oa-set-u32 oa 88 4)
+        (mc/oa-set-u32 oa 92 (mc/k-op-matmul)) (mc/oa-set-u32 oa 100 nrows)
+        (mc/oa-set-u32 oa 108 k) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 120 dt)
+        (if (fx= pref 0)
+          (x-emu-op (mc/k-disp-mm-decode) slab w slab oa 1 1 128)
+          (x-emu-op (mc/k-disp-mm-prefill) slab w slab oa 1 1 128))
+        (if (fx= (chk-adv-rows slab nrows yc lim 0) 0)
+          (chk-adv-both slab w oa a-str k dt yc lim (fx+ pref 1))
+          1))))
+
+  ;; Populate adversarial Q8_0 cancellation blocks + rows.
+  (def- init-emu-cancel ((w int) (slab int) (b i64)) -> i64 !ffi
+    (if (fx>= b 4)
+      (init-emu-cancel-rows slab 0 0)
+      (let ((wb (ffi-ptr-add w (fx* b 34)))
+            (sc (cond ((fx= b 0) 16384.0) ((fx= b 2) -16384.0) (t 0.5))))
+        (ffi-write-u16 wb 0 (mc/c-f32-to-f16 (f64->f32-bits sc)))
+        (ffi-write-u8 wb 2 (if (not (fx= (fxand b 1) 0)) 2 1))
+        (ffi-write-u8 wb 3 (if (not (fx= (fxand b 1) 0)) 0 1))
+        (init-emu-cancel w slab (fx+ b 1)))))
+
+  ;; Populate M=4 A8_32 rows in slab+256.
+  (def- init-emu-cancel-rows ((slab int) (r i64) (b i64)) -> i64 !ffi
+    (cond
+      ((fx>= r 4) 0)
+      ((fx>= b 4) (init-emu-cancel-rows slab (fx+ r 1) 0))
+      (t (let ((ab (ffi-ptr-add slab (fx+ 256 (fx+ (fx* r 144) (fx* b 36)))))
+               (odd (not (fx= (fxand b 1) 0))))
+           (ffi-write-u16 ab 0 (mc/c-f32-to-f16 (f64->f32-bits (if odd 1.0 512.0))))
+           (ffi-write-u8 ab 4 1) (ffi-write-u8 ab 5 (if odd 0 1))
+           (ffi-write-u16 ab 2 (if odd 1 2))
+           (init-emu-cancel-rows slab r (fx+ b 1))))))
+
+  ;; Populate M=4 Q4_K subnormal diff rows in slab+256.
+  (def- init-emu-q4k-rows ((slab int) (da-bits i64) (r i64)) -> i64 !ffi
+    (if (fx>= r 4) 0
+      (let ((ab (ffi-ptr-add slab (fx+ 256 (fx* r 276)))))
+        (ffi-write-i32 ab 0 da-bits) (ffi-write-u16 ab 4 3)
+        (ffi-write-u8 ab 20 1) (ffi-write-u8 ab 21 1) (ffi-write-u8 ab 22 1)
+        (init-emu-q4k-rows slab da-bits (fx+ r 1)))))
+
+  ;; Check AMPK_MTL_F_CHECK_FINITE NaN trigger on decode and prefill.
+  (def- chk-nan-trigger ((slab int) (w int) (oa int) (pref i64)) -> i64 !ffi
+    (if (fx>= pref 2) 0
+      (progn
+        (mc/c-memset slab 0 64)
+        (mc/zero-op-args oa)
+        (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 2048)
+        (mc/oa-set-u32 oa 80 144) (mc/oa-set-u32 oa 88 4)
+        (mc/oa-set-u32 oa 92 (mc/k-op-matmul)) (mc/oa-set-u32 oa 96 (mc/k-mtl-check-finite))
+        (mc/oa-set-u32 oa 100 (if (fx= pref 1) 2 1))
+        (mc/oa-set-u32 oa 108 128) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 120 (mc/k-dt-q8-0))
+        (if (fx= pref 0)
+          (x-emu-op (mc/k-disp-mm-decode) slab w slab oa 1 1 128)
+          (x-emu-op (mc/k-disp-mm-prefill) slab w slab oa 1 1 128))
+        (if (fx= (ffi-read-u32 slab 0) (mc/k-err-nonfinite))
+          (chk-nan-trigger slab w oa (fx+ pref 1))
+          1))))
+
+  ;; Verify adversarial cancellation, Q4_K subnormal diff, CHECK_FINITE NaN trigger, and bias midpoint.
+  (def test-adversarial-bounds () -> i64 (!io !ffi)
+    (let* ((w (mc/c-calloc 136)) (wk (mc/c-calloc 144)) (slab (mc/c-calloc 8192)) (oa (mc/c-calloc 144))
+           (eta 1.1754943508222875e-38)
+           (_ (init-emu-cancel w slab 0))
+           (t1 (mc/exact-abs-term-sum w (ffi-ptr-add slab 256) 128 (mc/k-dt-q8-0)))
+           (lim1 (f64+ (f64* (f64+ (mc/gamma-bound 132) (mc/gamma-bound 8)) t1) (f64* 128.0 eta)))
+           (yc1 (f32-bits->f64 (mc/c-dot-q8-0 w (ffi-ptr-add slab 256) 4)))
+           (f1 (chk-adv-both slab w oa 144 128 (mc/k-dt-q8-0) yc1 lim1 0))
+           (da-b (f64->f32-bits (f64* 8454661.0 7.703719777548943e-34)))
+           (_ (mc/c-memset slab 0 8192))
+           (_ (ffi-write-u16 wk 0 3)) (_ (ffi-write-u16 wk 2 5))
+           (_ (ffi-write-u8 wk 4 1)) (_ (ffi-write-u8 wk 8 1)) (_ (ffi-write-u8 wk 16 5))
+           (_ (init-emu-q4k-rows slab da-b 0))
+           (yc2 (f32-bits->f64 (mc/c-dot-q4-k wk (ffi-ptr-add slab 256) 1)))
+           (t2 (mc/exact-abs-term-sum wk (ffi-ptr-add slab 256) 256 (mc/k-dt-q4-k)))
+           (lim2 (f64+ (f64* (f64+ (mc/gamma-bound 260) (mc/gamma-bound 5)) t2) (f64* 256.0 eta)))
+           (f2 (if (fx= f1 0) (chk-adv-both slab wk oa 276 256 (mc/k-dt-q4-k) yc2 lim2 0) f1))
+           (_ (ffi-write-u16 w 0 32256))
+           (_ (init-emu-cancel-rows slab 0 0))
+           (f3 (if (fx= f2 0) (chk-nan-trigger slab w oa 0) f2))
+           (y1 (f32-round (f64+ 5.960464477539063e-8 1.0)))
+           (y2 (f32-round (f64+ (f32-round (f64+ 5.960464477539063e-8 7.105427357601002e-15)) 1.0)))
+           (diff (mc/f64-abs (f64- y2 y1)))
+           (allow (f64+ (f64* 5.960464477539063e-8 (f64+ (mc/f64-abs y1) (mc/f64-abs y2))) 1.401298464324817e-45))
+           (f4 (if (and (fx= f3 0) (f64> diff 0.0) (mc/f64-le diff allow)) 0 1)))
+      (mc/c-free w) (mc/c-free wk) (mc/c-free slab) (mc/c-free oa)
+      (if (fx= f4 0) 0 (progn (print-err "[FAIL] adversarial bounds failed") 1)))))

@@ -1,0 +1,321 @@
+;;; tests/db_mobile/c_core/c_hostile_fuzz_suite.aln -- Pure-Alien Hostile-Input & Storage Parser Fuzz Harness.
+;;; Exercises host_codec_native.aln and adm_store_posix.c over 3,000+ structured and random hostile mutations
+;;; (CRC32C HW-vs-SW parity across alignments/chunks, ADMN 64 KiB slots including 65537 B oversize,
+;;; ADMK/ADMT/ADMD/ADMF markers, path-traversal validators, mountinfo parser, and POSIX edition open paths).
+
+(import adm_test_ffi :as tf)
+
+(extern-c c-admk-enc "adm_admk_encode" ((rec c-ptr) (out c-ptr) (cap u64) (olen c-ptr)) -> i32)
+(extern-c c-admk-dec "adm_admk_decode" ((buf c-ptr) (n u64) (ed c-str) (enm c-str) (out c-ptr)) -> i32)
+(extern-c c-admt-enc "adm_admt_encode" ((rec c-ptr) (out c-ptr) (cap u64) (olen c-ptr)) -> i32)
+(extern-c c-admt-dec "adm_admt_decode" ((buf c-ptr) (n u64) (ed c-str) (enm c-str) (out c-ptr)) -> i32)
+(extern-c c-admd-dec "adm_admd_decode" ((buf c-ptr) (n u64) (ed c-str) (enm c-str) (out c-ptr)) -> i32)
+(extern-c c-admf-dec "adm_admf_decode" ((buf c-ptr) (n u64) (ed c-str) (enm c-str) (out c-ptr)) -> i32)
+(extern-c c-admn-hdr "adm_admn_slot_header" ((slot c-ptr) (n u64) (out c-ptr)) -> i32)
+(extern-c c-ed-id-ok "adm_edition_id_valid" ((s c-ptr)) -> bool)
+(extern-c c-ed-dir-ok "adm_edition_dir_valid" ((s c-ptr)) -> bool)
+(extern-c c-raw-ok "adm_raw_name_valid" ((s c-ptr)) -> bool)
+(extern-c c-enc-ok "adm_enc_name_valid" ((s c-ptr)) -> bool)
+(extern-c c-boot-ok "adm_boot_id_valid" ((s c-ptr)) -> bool)
+(extern-c c-qtag-ok "adm_bridge_query_tag_valid" ((s c-ptr)) -> bool)
+(extern-c c-ef-ok "adm_engine_file_name_valid" ((s c-ptr)) -> bool)
+(extern-c c-post-ef "adm_post_create_engine_file" ((s c-ptr)) -> bool)
+(extern-c c-intent-act "adm_intent_failed_active" ((fn c-ptr) (bk bool) (bid c-str)) -> bool)
+(extern-c c-enc-name "adm_encode_name" ((raw c-ptr) (out c-ptr) (cap u64)) -> i32)
+(extern-c c-st-init "adm_store_init" ((st c-ptr) (root c-str) (cont c-str)) -> i32)
+(extern-c c-st-fini "adm_store_destroy" ((st c-ptr)) -> void)
+(extern-c c-st-open "adm_store_open_edition" ((st c-ptr) (nm c-str) (opts c-ptr) (out c-ptr)) -> i32)
+(extern-c c-st-close "adm_store_handle_close" ((h c-ptr)) -> void)
+(extern-c c-fuzz-ff "adm_t_fuzz_get_force_fail" () -> i32)
+
+;; One bit-step of Castagnoli CRC32C (polynomial 0x82F63B78) over 8 bits.
+(def- crc-byte-loop ((c i64) (b i64)) -> i64
+  (if (fx>= b 8)
+    c
+    (let ((nx (if (not (fx= (fxand c 1) 0)) (fxxor (fxshr c 1) 2197175160) (fxshr c 1))))
+      (crc-byte-loop nx (fx+ b 1)))))
+
+;; Bitwise reference software Castagnoli CRC32C over native memory buf[0..n).
+(def- ref-crc32c-loop ((c i64) (buf int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    (fxxor c 4294967295)
+    (ref-crc32c-loop (crc-byte-loop (fxxor c (ffi-read-u8 buf i)) 0) buf (fx+ i 1) n)))
+
+;; Compute reference bitwise SW CRC32C matching adm_crc32c_update(seed, buf, n).
+(def- ref-crc32c-sw ((seed i64) (buf int) (n i64)) -> i64 !ffi
+  (ref-crc32c-loop (fxxor (fxand seed 4294967295) 4294967295) buf 0 n))
+
+;; Bitwise XOR of two 64-bit unsigned integers via 32-bit fixnum halves.
+(def- u64-xor ((st int) (a int) (b int)) -> int !ffi
+  (ffi-write-u64 st 8 a)
+  (ffi-write-u64 st 16 b)
+  (let ((lo (fxxor (ffi-read-u32 st 8) (ffi-read-u32 st 16)))
+        (hi (fxxor (ffi-read-u32 st 12) (ffi-read-u32 st 20))))
+    (ffi-write-i32 st 8 lo)
+    (ffi-write-i32 st 12 hi)
+    (ffi-read-u64 st 8)))
+
+;; Deterministic SplitMix64 PRNG step operating on a 3-slot u64 buffer [state, tmp1, tmp2], returning next u64 as int.
+(def- sm64-next ((st int)) -> int !ffi
+  (let* ((s0 (ffi-read-u64 st 0))
+         (s1 (mod (+ s0 11400714819323198485) 18446744073709551616))
+         (_w (ffi-write-u64 st 0 s1))
+         (z1 (mod (* (u64-xor st s1 (/ s1 1073741824)) 13787848793156543929) 18446744073709551616))
+         (z2 (mod (* (u64-xor st z1 (/ z1 134217728)) 10723151780598845931) 18446744073709551616))
+         (res (u64-xor st z2 (/ z2 2147483648))))
+    (ffi-write-u64 st 8 res)
+    res))
+
+;; Return next SplitMix64 low 32 bits as i64 fixnum.
+(def- sm64-u32 ((st int)) -> i64 !ffi
+  (sm64-next st)
+  (ffi-read-u32 st 8))
+
+;; Return next SplitMix64 output modulo m (m > 0) as i64 fixnum.
+(def- sm64-mod ((st int) (m i64)) -> i64 !ffi
+  (let ((v (sm64-next st)))
+    (ffi-write-u64 st 8 (mod v m))
+    (ffi-read-u32 st 8)))
+
+;; Fill native buffer buf[0..n) with pseudo-random bytes from SplitMix64 state st.
+(def- fill-rand-loop ((st int) (buf int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-u8 buf i (fxand (sm64-u32 st) 255))
+      (fill-rand-loop st buf (fx+ i 1) n))))
+
+;; Exercise all pure decoders, validators, CRC32C parity, and mountinfo parser on one hostile buffer.
+(def- fuzz-one-input ((chk int) (data int) (sz i64) (scratch int)) -> i64 (!io !ffi)
+  (let* ((seed (if (fx>= sz 4) (ffi-read-u32 data 0) 0))
+         (hw (tf/adm-crc32c-update seed data sz))
+         (sw (ref-crc32c-sw seed data sz)))
+    (tf/chk-ok chk (fx= hw sw) "adm_crc32c_update matches reference bitwise SW CRC32C")
+    (if (fx>= sz 3)
+      (let* ((split (fxmod (ffi-read-u8 data 0) (fx+ sz 1)))
+             (h1 (tf/adm-crc32c-update seed data split))
+             (h2 (tf/adm-crc32c-update h1 (ffi-ptr-add data split) (fx- sz split))))
+        (tf/chk-ok chk (fx= h2 sw) "incremental adm_crc32c_update matches single-shot SW CRC32C"))
+      nil)
+    (let* ((crec scratch)
+           (drec (ffi-ptr-add scratch 320))
+           (frec (ffi-ptr-add scratch 640))
+           (shdr (ffi-ptr-add scratch 1088))
+           (sbuf (ffi-ptr-add scratch 1152))
+           (enc (ffi-ptr-add scratch 1728))
+           (slen (if (fx< sz 512) sz 512)))
+      (c-admk-dec data sz "0123456789abcdef" "fuzz_db" crec)
+      (c-admt-dec data sz "0123456789abcdef" "fuzz_db" crec)
+      (c-admd-dec data sz "0123456789abcdef" "fuzz_db" drec)
+      (c-admf-dec data sz "0123456789abcdef" "fuzz_db" frec)
+      (let ((ms (c-admn-hdr data sz shdr)))
+        (if (not (fx= sz 65536))
+          (tf/chk-ok chk (not (fx= ms 0)) "adm_admn_slot_header must reject non-64KiB length")
+          nil))
+      (tf/mem-copy sbuf data slen)
+      (ffi-write-u8 sbuf slen 0)
+      (c-ed-id-ok sbuf) (c-ed-dir-ok sbuf) (c-raw-ok sbuf) (c-enc-ok sbuf)
+      (c-boot-ok sbuf) (c-qtag-ok sbuf)
+      (if (c-ef-ok sbuf)
+        (let ((ss (tf/read-cstr sbuf 513)))
+          (tf/chk-ok chk (and (not (tf/str-contains ss "..")) (not (tf/str-contains ss "/")) (not (tf/str-contains ss "\\")))
+                     "accepted engine filename must never contain path separators or traversal"))
+        nil)
+      (c-post-ef sbuf)
+      (c-intent-act sbuf t "boot-1234")
+      (if (fx= (c-enc-name sbuf enc 241) 0)
+        (let ((es (tf/read-cstr enc 241)))
+          (tf/chk-ok chk (c-enc-ok enc) "encoded name must pass adm_enc_name_valid")
+          (tf/chk-ok chk (and (not (tf/str-contains es "/")) (not (equal es ".")) (not (equal es "..")))
+                     "encoded name must be a safe single path component"))
+        nil)
+      (tf/store-parse-mountinfo-class (tf/read-cstr sbuf 513) 8 1)
+      0)))
+
+;; C-ABI libFuzzer target wrapper (invoked by LLVMFuzzerTestOneInput under -DADM_FUZZ_LIBFUZZER).
+(def fuzz-one-input-c ((data int) (sz int)) -> i64 (!io !ffi)
+  (cond
+    ((and (= data 0) (> sz 0)) -1)
+    ((< sz 0) -1)
+    ((or (> sz 1048576) (not (fixnump sz))) 0)
+    (t
+     (let* ((chk (tf/chk-new))
+            (scratch (tf/xalloc 2048)))
+       (if (or (= chk 0) (= scratch 0))
+         (progn (tf/xfree scratch) (tf/chk-free chk) -1)
+         (progn
+           (fuzz-one-input chk data sz scratch)
+           (if (not (fx= (c-fuzz-ff) 0)) (tf/chk-ok chk nil "intentional libFuzzer oracle error") nil)
+           (let ((fails (tf/chk-fails chk)))
+             (tf/xfree scratch) (tf/chk-free chk)
+             (if (fx= fails 0) 0 1))))))))
+
+(export-c "adm_fuzz_one_input" fuzz-one-input-c ((data c-ptr) (sz u64)) -> i32 :on-error -1)
+
+;; Run 120 hostile mutated ADMN manifest slot iterations against live POSIX edition open.
+(def- fuzz-ed-iter ((chk int) (rng int) (st int) (slot int) (edir str) (sh int) (opts int) (h int) (h-sz i64) (cm4 int) (it i64)) -> i64
+      (!io !ffi)
+  (if (fx>= it 120)
+    0
+    (let* ((_z (tf/mem-set slot 0 65552))
+           (_m (ffi-write-bytes slot 4 "ADMN"))
+           (_v (ffi-write-i32 slot 4 1))
+           (_g (ffi-write-i64 slot 8 (fx+ it 1)))
+           (_dm (ffi-write-u8 slot 16 (sm64-mod rng 4)))
+           (_dc (ffi-write-u8 slot 17 (sm64-mod rng 5)))
+           (_fl (ffi-write-u16 slot 18 (fxand (sm64-u32 rng) 65535)))
+           (_hb (ffi-write-u64 slot 20 (sm64-next rng)))
+           (blen (sm64-mod rng 256))
+           (_bl (ffi-write-i32 slot 28 blen))
+           (_bf (fill-rand-loop rng (ffi-ptr-add slot 32) 0 blen))
+           (crc0 (tf/adm-crc32c slot 65532))
+           (crc (if (not (fx= (fxmod it 3) 0)) (fxxor crc0 1) crc0))
+           (_cr (ffi-write-i32 slot 65532 crc))
+           (m7 (fxmod it 7))
+           (wlen (cond
+                   ((fx= m7 0) 65537)
+                   ((fx= m7 1) (sm64-mod rng 128))
+                   (t 65536))))
+      (if (fx= m7 2) (ffi-write-u8 slot 0 (fxxor (ffi-read-u8 slot 0) 255)) nil)
+      (tf/chk-ok chk (tf/write-file-exact (cat edir "/manifest.0") slot wlen) "write mutated manifest.0")
+      (tf/chk-ok chk (tf/write-file-exact (cat edir "/manifest.1") slot (if (fx= (fxmod it 2) 0) wlen 0)) "write mutated manifest.1")
+      (c-admn-hdr slot wlen sh)
+      (tf/mem-set opts 0 2)
+      (ffi-write-u8 opts 0 0)
+      (ffi-write-u8 opts 1 1)
+      (tf/mem-set h 0 h-sz)
+      (if (fx= (c-st-open st "fuzz_ed" opts h) 0)
+        (progn
+          (tf/chk-ok chk (tf/handle-cached-m h cm4) "read header-derived cached manifest fields")
+          (let ((cm0 (ffi-read-u64 cm4 0))
+                (cm0l (ffi-read-u64 cm4 8))
+                (cm1 (ffi-read-u64 cm4 16))
+                (cm1l (ffi-read-u64 cm4 24)))
+            (tf/chk-ok chk (or (= cm0 0) (= cm0l 65536)) "cached_m0 never exceeds exact 64 KiB slot size")
+            (tf/chk-ok chk (or (= cm1 0) (= cm1l 65536)) "cached_m1 never exceeds exact 64 KiB slot size"))
+          (c-st-close h))
+        nil)
+      (fuzz-ed-iter chk rng st slot edir sh opts h h-sz cm4 (fx+ it 1)))))
+
+;; Synthesize valid .created/.stable markers, verify positive-control open, and run 120 hostile POSIX edition open mutations.
+(def- fuzz-hostile-posix-editions ((chk int) (rng int)) -> i64 (!io !fs-ro !ffi !try)
+  (let ((base (tf/mktemp-dir "adm_hfuzz_")))
+    (tf/chk-ok chk (not (equal base "")) "mkdtemp for hostile POSIX edition fuzz")
+    (if (equal base "")
+      0
+      (let* ((root (cat base "/AlienDB-Mobile-v1"))
+             (st-sz (tf/sizeof-store))
+             (h-sz (tf/sizeof-store-handle))
+             (st (tf/xalloc st-sz))
+             (slot (tf/xalloc 65552))
+             (enc (tf/xalloc 256))
+             (raw-nm (tf/xalloc-cstr "fuzz_ed"))
+             (cr (tf/xalloc 280))
+             (mbuf (tf/xalloc 512))
+             (mlen (tf/xalloc 8))
+             (sh (tf/xalloc 24))
+             (opts (tf/xalloc 8))
+             (h (tf/xalloc h-sz))
+             (cm4 (tf/xalloc 32)))
+        (tf/chk-ok chk (and (fx> st-sz 0) (fx> h-sz 0)) "header-derived AdmStore/AdmStoreHandle sizes > 0")
+        (tf/chk-ok chk (fx= (c-st-init st root base) 0) "adm_store_init")
+        (tf/chk-ok chk (not (= slot 0)) "alloc slot scratch")
+        (tf/chk-ok chk (fx= (c-enc-name raw-nm enc 241) 0) "encode fuzz_ed")
+        (let* ((es (tf/read-cstr enc 241))
+               (ndir (cat root "/" es))
+               (edir (cat ndir "/ed-0123456789abcdef")))
+          (tf/chk-ok chk (and (fx> (len ndir) 0) (fx> (len edir) 0)) "path fits")
+          (tf/chk-ok chk (and (tf/mkdir-700 root) (tf/mkdir-700 ndir) (tf/mkdir-700 edir)) "mkdir fuzz edition dirs")
+          (ffi-write-u8 cr 0 2)
+          (ffi-write-u8 cr 1 1)
+          (ffi-write-u64 cr 8 8388608)
+          (tf/write-cstr-at cr 16 "0123456789abcdef")
+          (tf/write-cstr-at cr 33 es)
+          (let ((krc (c-admk-enc cr mbuf 512 mlen))
+                (kn (tf/read-size-bounded mlen 512)))
+            (tf/chk-ok chk (and (fx= krc 0) (fx> kn 0) (tf/write-file-exact (cat edir "/.created") mbuf kn))
+                       "encode and write valid .created fixture"))
+          (let ((trc (c-admt-enc cr mbuf 512 mlen))
+                (tn (tf/read-size-bounded mlen 512)))
+            (tf/chk-ok chk (and (fx= trc 0) (fx> tn 0) (tf/write-file-exact (cat edir "/.stable") mbuf tn))
+                       "encode and write valid .stable fixture"))
+          ;; Positive control: valid 64 KiB manifest.0 must open cleanly before hostile mutations.
+          (tf/make-valid-slot slot 1 2 1 8388608)
+          (tf/chk-ok chk (tf/write-file-exact (cat edir "/manifest.0") slot 65536) "positive control write valid manifest.0")
+          (tf/mem-set opts 0 2) (ffi-write-u8 opts 0 0) (ffi-write-u8 opts 1 1)
+          (tf/mem-set h 0 h-sz)
+          (let ((prc (c-st-open st "fuzz_ed" opts h)))
+            (tf/chk-ok chk (fx= prc 0) "positive control valid POSIX edition opens cleanly")
+            (if (fx= prc 0)
+              (progn
+                (tf/chk-ok chk (and (tf/handle-cached-m h cm4) (not (= (ffi-read-u64 cm4 0) 0)) (= (ffi-read-u64 cm4 8) 65536))
+                           "positive control cached_m0 == 65536")
+                (c-st-close h))
+              nil))
+          (fuzz-ed-iter chk rng st slot edir sh opts h h-sz cm4 0))
+        (c-st-fini st)
+        (tf/xfree st) (tf/xfree slot) (tf/xfree enc) (tf/xfree raw-nm)
+        (tf/xfree cr) (tf/xfree mbuf) (tf/xfree mlen) (tf/xfree sh) (tf/xfree opts) (tf/xfree h) (tf/xfree cm4)
+        (tf/chk-ok chk (tf/rm-rf-ok base) "cleanup hostile fuzz temp dir")
+        0))))
+
+;; Exhaustively verify HW-vs-SW CRC32C across lengths 0..512 and alignments 0..15.
+(def- crc-exhaustive-loop ((chk int) (rng int) (buf int) (n i64)) -> i64 (!io !ffi)
+  (if (fx> n 512)
+    0
+    (let* ((off (fxand n 15))
+           (seed (sm64-u32 rng))
+           (p (ffi-ptr-add buf off))
+           (hw (tf/adm-crc32c-update seed p n))
+           (sw (ref-crc32c-sw seed p n)))
+      (tf/chk-ok chk (fx= hw sw) "exhaustive CRC32C HW==SW across 0..512 and alignments 0..15")
+      (crc-exhaustive-loop chk rng buf (fx+ n 1)))))
+
+;; Run fixed structured seed inputs through fuzz-one-input.
+(def- run-seeds ((chk int) (seeds (list str)) (buf int) (scratch int)) -> i64 (!io !ffi)
+  (if (null seeds)
+    0
+    (let* ((sd (car seeds))
+           (n (len sd)))
+      (if (fx> n 0) (ffi-write-bytes buf n sd) nil)
+      (fuzz-one-input chk buf n scratch)
+      (run-seeds chk (cdr seeds) buf scratch))))
+
+;; Run 3,000 random and magic-prefixed hostile inputs through fuzz-one-input.
+(def- run-random-loop ((chk int) (rng int) (buf int) (scratch int) (magics (vec str)) (it i64)) -> i64 (!io !ffi)
+  (if (fx>= it 3000)
+    0
+    (let ((n (sm64-mod rng 540)))
+      (fill-rand-loop rng buf 0 n)
+      (if (and (fx= (fxmod it 5) 0) (fx>= n 4))
+        (ffi-write-bytes buf 4 (at magics (fxmod (fx/ it 5) 5)))
+        nil)
+      (fuzz-one-input chk buf n scratch)
+      (run-random-loop chk rng buf scratch magics (fx+ it 1)))))
+
+;; Entrypoint: run exhaustive CRC32C parity, 3,015 hostile codec inputs, and 120 POSIX edition mutations.
+(def main () -> i64 (!io !fs-ro !ffi !try)
+  (let* ((chk (tf/chk-new))
+         (rng (tf/xalloc 24))
+         (buf (tf/xalloc 1024))
+         (scratch (tf/xalloc 2048))
+         (seeds (list "" "." ".." "../etc/passwd" "seg-0000000000000001.adms" "log-0000000000000001.adml"
+                      "ADMN" "ADMK" "ADMT" "ADMD" "ADMF" "ADME" "ADMH"
+                      "24 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                      "99 1 8:1 / / rw - f2fs /dev/block/dm-0 rw\n"
+                      "99 1 8:1 / / rw - tmpfs tmpfs rw\n"))
+         (magics (vec "ADMK" "ADMT" "ADMD" "ADMF" "ADMN")))
+    ;; Exact 64-bit unsigned seed 0xA11E0DB00000F022 written as two exact u32 halves (lo=0x0000F022, hi=0xA11E0DB0).
+    (ffi-write-i32 rng 0 61474)
+    (ffi-write-i32 rng 4 2703101360)
+    (fill-rand-loop rng buf 0 1024)
+    (crc-exhaustive-loop chk rng buf 0)
+    (run-seeds chk seeds buf scratch)
+    (run-random-loop chk rng buf scratch magics 0)
+    (fuzz-hostile-posix-editions chk rng)
+    (let ((checks (tf/chk-checks chk))
+          (fails (tf/chk-fails chk)))
+      (tf/xfree rng) (tf/xfree buf) (tf/xfree scratch) (tf/chk-free chk)
+      (if (fx= fails 0)
+        (progn (print (cat "[PASS] c_hostile_fuzz_test (" (str checks) " checks, 0 failures)")) 0)
+        (progn (print-err (cat "[FAIL] c_hostile_fuzz_test (" (str fails) " failures out of " (str checks) " checks)")) 1)))))

@@ -41,20 +41,20 @@
 
 ;; Suite inputs table audited statically by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "harness" (list "tests/ml_mobile/vision_harness.c"))
-        (cons "rt-vis" (list "tests/ml_mobile/rt_vision_e2e.aln"))
-        (cons "interpose" (list "tests/ml_mobile/alloc_interpose.c"))
-        (cons "a64-bridge" (list "tests/ml_mobile/mlm_a64_bridge.c"))
-        (cons "a64-aln" (list "tests/ml_mobile/rt_vision_a64.aln"))
-        (cons "mem" (list "tests/ml_mobile/rt_freestanding_mem.aln"))
-        (cons "io" (list "tests/ml_mobile/rt_nolibc.aln"))
-        (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
+  (list (cons "harness" (list "tests/ml_mobile/runtime/vision_harness.c"))
+        (cons "rt-vis" (list "tests/ml_mobile/runtime/rt_vision_e2e.aln"))
+        (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.c"))
+        (cons "a64-bridge" (list "tests/ml_mobile/harness/mlm_a64_bridge.c"))
+        (cons "a64-aln" (list "tests/ml_mobile/harness/rt_vision_a64.aln"))
+        (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
+        (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
+        (cons "nolibc" (list "tests/ml_mobile/harness/nolibc_start.c"))
         (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
-        (cons "rt-e2e" (list "tests/ml_mobile/rt_ffi_e2e.aln"))
+        (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
-        (cons "hf-siglip" (list "tests/ml_mobile/vision_hf_siglip_base_patch16_224.json"))
-        (cons "hf-clip" (list "tests/ml_mobile/vision_hf_clip_vit_base_patch32_pr15.json"))
-        (cons "pillow" (list "tests/ml_mobile/vision_pillow_goldens.txt"))
+        (cons "hf-siglip" (list "tests/ml_mobile/vision_data/vision_hf_siglip_base_patch16_224.json"))
+        (cons "hf-clip" (list "tests/ml_mobile/vision_data/vision_hf_clip_vit_base_patch32_pr15.json"))
+        (cons "pillow" (list "tests/ml_mobile/vision_data/vision_pillow_goldens.txt"))
         (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
         (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
 
@@ -186,7 +186,7 @@
       (progn (print-err (cat "[FAIL] vision HuggingFace inventories: " (string-join (append re (append (if (null e1) nil
           (list e1)) (if (null e2) nil (list e2)))) " / "))) 1))))
 
-;; ---- Pure checks: Pillow 11.3.0 resize goldens (tests/ml_mobile/vision_pillow_goldens.txt) ----
+;; ---- Pure checks: Pillow 11.3.0 resize goldens (tests/ml_mobile/vision_data/vision_pillow_goldens.txt) ----
 
 ;; One Pillow golden: name, arch, s, w, h, image kind, seed, Pillow SHA-256, differing byte count and signed indices.
 (struct PilCase (name str) (arch i64) (s i64) (w i64) (h i64) (kind str) (seed i64) (sha str) (ndiff i64) (deltas (list
@@ -758,7 +758,7 @@
                  ", want " (str want))))))) 1))
            (check-c-hdr-consts lines (cdr xs))))))
 
-;; Pin ext/ml_mobile/ampk.h and ampk_vision_abi.h constants against tests/ml_mobile/rt_vision_e2e.aln.
+;; Pin ext/ml_mobile/ampk.h and ampk_vision_abi.h constants against tests/ml_mobile/runtime/rt_vision_e2e.aln.
 (def- check-vis-header-constants () -> i64 (!io !fs-ro)
   (let* ((hdr (s/split-lines (read-file "ext/ml_mobile/ampk.h")))
          (vhdr (s/split-lines (read-file "ext/ml_mobile/ampk_vision_abi.h")))

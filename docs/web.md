@@ -121,7 +121,7 @@ curl --path-as-is -si "http://127.0.0.1:$PORT/api/./users/42"
 # 404
 ```
 
-The [pure web suite](../tests/web/pure_web_test.aln) has runnable route registrations for all four forms, precedence, and conflict checks.
+The [pure web suite](../tests/web/pure/pure_web_test.aln) has runnable route registrations for all four forms, precedence, and conflict checks.
 
 ## Safe Server-Rendered HTML
 
@@ -146,7 +146,7 @@ The HTTP serializers reject active HTML, XML and SVG content types on ordinary b
 
 For hot pages, `SafeHtmlBuilder` emits the same escaped output as the tree renderer without allocating an `HtmlNode` tree. Each call returns a new builder value, and `html-sb-finish` closes any open elements and seals the result as `SafeHtml`.
 
-The builder applies the same tag and attribute allowlists, void and RCDATA rules, `u-` ID prefixing, URL gate and depth bound as `html-render-safe`; the [HTML equivalence suite](../tests/web/html_perf_test.aln) checks that the two paths produce the same bytes.
+The builder applies the same tag and attribute allowlists, void and RCDATA rules, `u-` ID prefixing, URL gate and depth bound as `html-render-safe`; the [HTML equivalence suite](../tests/web/pure/html_perf_test.aln) checks that the two paths produce the same bytes.
 
 - **`html-builder-new`:** Empty builder.
 - **`html-sb-open` / `html-sb-end-open`:** Start an element by symbol tag, then finish its start tag. Disallowed tags drop their whole subtree.
@@ -341,10 +341,10 @@ curl -si "http://127.0.0.1:$PORT/"                                # 200, Profile
 curl -si -H 'If-None-Match: "v1-js"' "http://127.0.0.1:$PORT/app.js" # 304 Not Modified
 ```
 
-To exercise the policies in isolation, run the [pure web suite](../tests/web/pure_web_test.aln). It includes independent clock, entropy and request fixtures for JWT, encrypted cookies, CSRF and gzip, so it does not need a listener or credentials:
+To exercise the policies in isolation, run the [pure web suite](../tests/web/pure/pure_web_test.aln). It includes independent clock, entropy and request fixtures for JWT, encrypted cookies, CSRF and gzip, so it does not need a listener or credentials:
 
 ```bash
-./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure_web_test.aln --run main
+./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/pure_web_test.aln --run main
 # 42
 ```
 
@@ -492,7 +492,7 @@ Limits today and test coverage:
 
 - **0-RTT, connection cap & oversized bodies:** `acr_quic` does not implement 0-RTT, so every request arrives as 1-RTT data and the replay gate applies to forwarded `Early-Data` fields.
   - `max-conns` bounds in-flight handler calls rather than QUIC connections, and bodies far above the limit are reset with `H3_EXCESSIVE_LOAD` instead of answered with `413`.
-- **Test client & suite:** the client helpers (`h3-client-connect` with a raw Ed25519 key pin, `h3-client-req`, `h3-client-get`, `h3-client-close`) are for tests and benchmarks. The [HTTP/3 suite](../tests/web/h3_server_test.aln) covers small-frame streaming and live loopback requests, including 24 multiplexed streams with a crashing sibling.
+- **Test client & suite:** the client helpers (`h3-client-connect` with a raw Ed25519 key pin, `h3-client-req`, `h3-client-get`, `h3-client-close`) are for tests and benchmarks. The [HTTP/3 suite](../tests/web/server/h3_server_test.aln) covers small-frame streaming and live loopback requests, including 24 multiplexed streams with a crashing sibling.
 - **Frame budget:** only empty DATA and ignored extension frames count toward the 8,192-frame limit; nonempty DATA remains subject to byte caps. [`acr-h3-request-cap-result`](../lib/acr_h3.aln) reports `Err 'frame-budget` separately and cancels only the affected stream (the optional-response client API returns `nil` on failure).
   - With dynamic QPACK, interim response, final response, and trailer field sections decode under the request deadline; a parse cut short reports `Err 'timeout'`.
 
@@ -694,10 +694,10 @@ For HTTP, send the hash as **decimal text** in `x-alien-schema-hash`; a missing 
 
 The registry currently fingerprints the package, service and registered method IDs, names and kinds, not the ABV1 field layouts. Version the service or change its registered identity when making incompatible payload changes. Do not use the hash as a security credential.
 
-For a native raw TCP server/client and a local schema-mismatch check, run the [ACR integration suite](../tests/web/acr_web_test.aln):
+For a native raw TCP server/client and a local schema-mismatch check, run the [ACR integration suite](../tests/web/server/acr_web_test.aln):
 
 ```bash
-./build/alien --acr --strict-types --lib-dir lib --file tests/web/acr_web_test.aln --run main
+./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/acr_web_test.aln --run main
 # ALL ACR WEB INTEGRATION & SECURITY TESTS PASSED!
 # 42
 ```
@@ -798,7 +798,7 @@ pub fn main() -> list<str> {
   - Pass `0` or a positive port: like the other ACR listeners, a negative port binds all interfaces.
 - **HTTP & headers:** serves `GET` and `HEAD` with RFC 9110 entity-tag validation (`dev-host-add-asset` requires quoted `ETag` syntax) and conditional requests (`If-Match` uses strong comparison and can return `412`; `If-None-Match` uses weak comparison and can return `304`), rejects non-loopback `Host` headers (`dev-host-valid-host-p`), and optionally adds `wasm-unsafe-eval` to CSP and COOP/COEP headers.
 - **Reload & SSE:** accepts RFC 6455 reload clients on `/__alien_dev/ws` from a loopback Origin allowlist.
-  - Push reloads with `dev-reload-notify` on the `dev-host-ws-hub` PID, stream events to a TCP client with `dev-host-send-sse`, and stop with `dev-host-ws-stop`. The [WS and dev-host suite](../tests/web/ws_devhost_test.aln) runs these paths over live sockets.
+  - Push reloads with `dev-reload-notify` on the `dev-host-ws-hub` PID, stream events to a TCP client with `dev-host-send-sse`, and stop with `dev-host-ws-stop`. The [WS and dev-host suite](../tests/web/server/ws_devhost_test.aln) runs these paths over live sockets.
 
 ### Hot-reload server (`alien-dev-v1`)
 
@@ -810,7 +810,7 @@ pub fn main() -> list<str> {
 - At most 8 clients (`DEV-RELOAD-MAX-CLIENTS`); a client that sends more than 1,024 bytes in total (`DEV-RELOAD-MAX-RX-BYTES`) is closed with code 1009.
 - `dev-reload-stop` closes the listener, sends Close 1000 to every client, and waits for the hub to exit.
 
-The [dev-reload suite](../tests/web/slice_w_dev_reload_test.aln) covers the handshake rules, payload codec, revision ordering and clean shutdown.
+The [dev-reload suite](../tests/web/server/slice_w_dev_reload_test.aln) covers the handshake rules, payload codec, revision ordering and clean shutdown.
 
 ## Reactive Live Views and Commit-Atomic CDC
 
@@ -902,7 +902,7 @@ For fenced reads, authorize the principal first, acquire a `DbReadCap` for the c
 
 Release the lease at the end of the request, not when a keep-alive connection closes. Revocation denies new reads; the authority keeps the pin until registered readers have finished or been fenced.
 
-Your adapter must tie real storage reclamation to that pin lifecycle. The [ACR test](../tests/web/acr_web_test.aln) demonstrates a live helper holding a pin across owner release and TTL fencing freeing it.
+Your adapter must tie real storage reclamation to that pin lifecycle. The [ACR test](../tests/web/server/acr_web_test.aln) demonstrates a live helper holding a pin across owner release and TTL fencing freeing it.
 
 A long-lived owner, such as an actor that owns a database root, can avoid a round trip per read with the lease fast paths:
 
@@ -915,7 +915,7 @@ A long-lived owner, such as an actor that owns a database root, can avoid a roun
 
 `lease-cap-valid-local-p` is sound **only** inside the monitored lease owner's own actor loop, with a fresh monotonic `now-ms` sample and a nonnegative margin; anywhere else, call `lease-check-read`.
 
-The [W6 benchmark](../bench/web/bench_w6_db.aln) shows the full pattern (local check per read, `lease-refresh` near the deadline, `lease-advance-async` every 64 commits), and the [lease fast-path suite](../tests/web/data_perf_test.aln) checks the safety invariants.
+The [W6 benchmark](../bench/web/bench_w6_db.aln) shows the full pattern (local check per read, `lease-refresh` near the deadline, `lease-advance-async` every 64 commits), and the [lease fast-path suite](../tests/web/server/data_perf_test.aln) checks the safety invariants.
 
 Save as `snapshot.aln` to see an in-process read at a previous commit. This example needs no actor lease because the store is local and immutable. Compile with `--acr` because the module also imports the actor and lease machinery.
 

@@ -1,0 +1,686 @@
+;;; tests/web/server/acr_web_test.aln -- Live ACR integration, smuggling, TLS 1.3 ALPN, ALNR, CDC, Lease & DST suite
+;;; Run with:
+;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/web/server/acr_web_test.aln --run main
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/acr_web_test.aln --run main
+;;;   ALIEN_ACR_SIM_SEED=12345 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/acr_web_test.aln --run main
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_h3 :as h3)
+(import acr_huff :as huff)
+(import web.types :as wt)
+(import web.proto :as wp)
+(import web.router :as wr)
+(import web.html :as wh)
+(import web.aln_rpc :as alnr)
+(import web.rpc_dsl :as rpc)
+(import web.server :as srv)
+(import web.rpc_net :as rnet)
+(import web.tls_split :as tsplit)
+(import web.live :as live)
+(import web.live_acr :as lacr)
+(import web.data :as wdata)
+(import db.store :as db)
+(import db.types :as dt)
+(import db.rowpack :as rp)
+
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Send raw bytes on a fresh TCP connection to 127.0.0.1:port and read response prefix.
+(def- raw-http-probe ((port i64) (wire str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      ""
+      (let* ((_w (net/acr-tcp-write-opt fd wire 2000))
+             (r (net/acr-tcp-read-opt fd 4096 2000))
+             (_c (net/acr-tcp-close fd)))
+        (if (null r) "" r)))))
+
+;; 1. Shared RFC 7541 Appendix B Huffman codec + ACR session protocol safety checks.
+(def- test-qpack-huff () -> bool
+  (let* ((hn (huff/acr-huff-encode "x-custom-hdr"))
+         (hv (huff/acr-huff-encode "www.example.com"))
+         (dn (huff/acr-huff-decode hn))
+         (dv (huff/acr-huff-decode hv))
+         (bad (huff/acr-huff-decode-limit (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)) 16)))
+    (and (chk "huff-name-val" (and (equal dn "x-custom-hdr") (equal dv "www.example.com")))
+         (chk "huff-eos-reject" (match bad ((res/Err _) t) (_ nil)))
+         (chk "acr-session-protocols-safe" (wp/web-protocols-self-check 2)))))
+
+;; 2. Live HTTP/1.1 smuggling rejections, TRACE -> 405, keep-alive, and HTML sink safety.
+(def- test-http1-live () -> bool (!io !fs-ro !actors)
+  (let* ((r (match (wr/router-build (list (wr/make-routespec "GET" "/hi/:name" 1))) ((res/Ok rt) rt) (_ (error "r"))))
+         (ws-r (srv/web-server-start 0
+                 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                   (match (wr/router-match-with-head r (wt/webreq-method req) (wt/webreq-path req))
+                     ((wr/RouteHit m) (wt/resp-text 200 (cat "hi " (cdr (at (wr/routematch-params m) 0)))))
+                     ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
+                     ((wr/RouteNotFound) (wt/resp-text 404 "Not Found")))))))
+    (match ws-r
+      ((res/Err _) (chk "h1-start" nil))
+      ((res/Ok ws)
+       (let* ((p (srv/web-server-port ws))
+              (r-ok (raw-http-probe p "GET /hi/alien HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+              (r-head (raw-http-probe p "HEAD /hi/alien HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+              (r-trace (raw-http-probe p "TRACE /hi/alien HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+              (r-dup-cl (raw-http-probe p "POST /hi/a HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"))
+              (r-te-cl (raw-http-probe p "POST /hi/a HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"))
+              (r-ws-col (raw-http-probe p "GET /hi/a HTTP/1.1\r\nHost : localhost\r\n\r\n"))
+              (r-obs (raw-http-probe p "GET /hi/a HTTP/1.1\r\nHost: localhost\r\n fold: x\r\n\r\n"))
+              (r-nohost (raw-http-probe p "GET /hi/a HTTP/1.1\r\n\r\n")))
+         (srv/web-server-stop ws)
+         (and (chk "h1-get-ok" (fx>= (string-find r-ok "hi alien" 0) 0))
+              (chk "h1-head-no-body" (and (fx>= (string-find r-head "200 OK" 0) 0) (fx< (string-find r-head "hi alien" 0) 0)))
+              (chk "h1-trace-405" (fx>= (string-find r-trace "405" 0) 0))
+              (chk "h1-dup-cl-400" (fx>= (string-find r-dup-cl "400" 0) 0))
+              (chk "h1-te-cl-400" (fx>= (string-find r-te-cl "400" 0) 0))
+              (chk "h1-ws-before-colon-400" (fx>= (string-find r-ws-col "400" 0) 0))
+              (chk "h1-obs-fold-400" (fx>= (string-find r-obs "400" 0) 0))
+              (chk "h1-missing-host-400" (fx>= (string-find r-nohost "400" 0) 0))))))))
+
+;; 3. Live TLS 1.3 ALPN server: POST body framing (C1 anti-smuggling!), error close_notify nonce safety, & wall-clock now-unix!
+(def- test-tls-alpn-live () -> bool (!io !fs-ro !actors !try)
+  (let* ((ck (tls/acr-tls-self-signed-cert))
+         (cert (car ck))
+         (key (cdr ck))
+         (pub0 (tls/acr-tls-cert-pubkey cert))
+         (pub (if (null pub0) "" pub0))
+         (ts-r (tsplit/tls-web-server-start 0 1 cert key
+                 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                   (let ((body (match (wt/webreq-body req) ((wt/ReqBytes b) b) ((wt/ReqEmpty) ""))))
+                     (wt/resp-text 200 (cat "tls-ok:" (wt/webreq-path req) ":b=" body ":t=" (str (wt/reqenv-now-unix env)))))))))
+    (match ts-r
+      ((res/Err _) (chk "tls-start" nil))
+      ((res/Ok ts)
+       (let* ((p (tsplit/tls-web-server-port ts))
+              ;; C1 regression: POST carrying a fake smuggled GET inside Content-Length body MUST return it as body, NOT dispatch /admin!
+              (smuggle-body "GET /admin HTTP/1.1\r\nHost: x\r\n\r\n")
+              (post-wire (cat "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: "
+                              (str (len smuggle-body)) "\r\nConnection: close\r\n\r\n" smuggle-body))
+              (conn (tls/acr-tls-connect-pinned "127.0.0.1" p pub 5000))
+              (ok-post (if (null conn)
+                         nil
+                         (let ((c1 (tls/acr-tls-write conn post-wire)))
+                           (if (null c1)
+                             nil
+                             (let ((rd (tls/acr-tls-read c1 5000)))
+                               (if (null rd)
+                                 nil
+                                 (let ((body (cdr rd)))
+                                   (tls/acr-tls-close (car rd))
+                                   (and (stringp body)
+                                        (fx>= (string-find body "tls-ok:/echo:b=GET /admin" 0) 0)
+                                        (fx< (string-find body "tls-ok:/admin" 0) 0)
+                                        (fx< (string-find body ":t=0" 0) 0)))))))))
+              ;; C1 nonce-reuse regression on error path (405 TRACE followed by clean close_notify)
+              (conn2 (tls/acr-tls-connect-pinned "127.0.0.1" p pub 5000))
+              (ok-err (if (null conn2)
+                        nil
+                        (let ((c1 (tls/acr-tls-write conn2 "TRACE /x HTTP/1.1\r\nHost: localhost\r\n\r\n")))
+                          (if (null c1)
+                            nil
+                            (let ((rd (tls/acr-tls-read c1 5000)))
+                              (if (null rd)
+                                nil
+                                (let ((body (cdr rd)))
+                                  (tls/acr-tls-close (car rd))
+                                  (and (stringp body) (fx>= (string-find body "405" 0) 0))))))))))
+         (tsplit/tls-web-server-stop ts)
+         (and (chk "tls-post-body-no-smuggle-and-wall-clock" ok-post)
+              (chk "tls-error-response-nonce-safe" ok-err)))))))
+
+;; 4. Live ALNR v1 binary RPC server: PING/PONG, unary RPC (cache hit & miss), i61 boundaries, schema mismatch (17), wrong service_id (12), GOAWAY.
+(def- test-alnr-live () -> bool (!io !fs-ro !actors)
+  (let ((svc (match (rpc/rpc-service-build "alien.test.v1" "Calc"
+                      (list (rpc/make-rpcmethod 1 "triple" (rpc/RpcUnary) (rpc/AuthRead) 2000 t
+                              (lambda ((pl str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)
+                                (match (alnr/abv-dec-i61 pl (alnr/abv-budget-new pl))
+                                  ((res/Err e) (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) e "")))
+                                  ((res/Ok p1) (res/Ok (bytes-u64 (fx* (car p1) 3)))))))
+                            (rpc/make-rpcmethod 2 "ident" (rpc/RpcUnary) (rpc/AuthRead) 2000 t
+                              (lambda ((pl str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)
+                                (match (alnr/abv-dec-i61 pl (alnr/abv-budget-new pl))
+                                  ((res/Err e) (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) e "")))
+                                  ((res/Ok p1) (res/Ok (bytes-u64 (car p1)))))))))
+               ((res/Ok s) s) ((res/Err _) (error "svc")))))
+    (match (rnet/alnr-server-start 0 2 svc)
+      ((res/Err _) (chk "alnr-start" nil))
+      ((res/Ok rs)
+       (let ((p (rnet/alnr-server-port rs)))
+         (match (rnet/alnr-client-connect "127.0.0.1" p (rpc/rpcservice-id svc) (rpc/rpcservice-schema-hash svc) 2000)
+           ((res/Err _) (rnet/alnr-server-stop rs) (chk "alnr-connect" nil))
+           ((res/Ok c0)
+            (let* ((pr (rnet/alnr-client-ping c0 "abcdefgh" 2000))
+                   (ping-ok (car pr))
+                   (c0b (cdr pr))
+                   (cr (rnet/alnr-client-call-unary c0b 1 (bytes-u64 -17) 2000))
+                   (val-ok (match (car cr)
+                             ((res/Ok out) (match (alnr/abv-dec-i61 out (alnr/abv-budget-new out))
+                                             ((res/Ok p1) (fx= (car p1) -51)) (_ nil)))
+                             (_ nil)))
+                   ;; Method 2 exercises the 1-entry cache miss path and exact i61 min/max boundaries.
+                   (cr2 (rnet/alnr-client-call-unary (cdr cr) 2 (bytes-u64 -1152921504606846976) 2000))
+                   (min-ok (match (car cr2)
+                             ((res/Ok out) (match (alnr/abv-dec-i61 out (alnr/abv-budget-new out))
+                                             ((res/Ok p1) (fx= (car p1) -1152921504606846976)) (_ nil)))
+                             (_ nil)))
+                   (cr3 (rnet/alnr-client-call-unary (cdr cr2) 2 (bytes-u64 1152921504606846975) 2000))
+                   (max-ok (match (car cr3)
+                             ((res/Ok out) (match (alnr/abv-dec-i61 out (alnr/abv-budget-new out))
+                                             ((res/Ok p1) (fx= (car p1) 1152921504606846975)) (_ nil)))
+                             (_ nil)))
+                   (_c1 (rnet/alnr-client-close (cdr cr3)))
+                   ;; Bad schema hash client must get RPC-SCHEMA-MISMATCH (17)
+                   (bad-ok (match (rnet/alnr-client-connect "127.0.0.1" p (rpc/rpcservice-id svc) 12345 2000)
+                             ((res/Err _) nil)
+                             ((res/Ok bc)
+                              (let* ((br (rnet/alnr-client-call-unary bc 1 (bytes-u64 1) 2000))
+                                     (is17 (match (car br) ((res/Err re) (fx= (rpc/rpcerr-code re) 17)) (_ nil))))
+                                (rnet/alnr-client-close (cdr br))
+                                is17))))
+                   ;; Wrong service_id client must get RPC-UNIMPLEMENTED (12)
+                   (bad-svc (match (rnet/alnr-client-connect "127.0.0.1" p 999999 (rpc/rpcservice-schema-hash svc) 2000)
+                              ((res/Err _) nil)
+                              ((res/Ok bc)
+                               (let* ((br (rnet/alnr-client-call-unary bc 1 (bytes-u64 1) 2000))
+                                      (is12 (match (car br) ((res/Err re) (fx= (rpc/rpcerr-code re) 12)) (_ nil))))
+                                 (rnet/alnr-client-close (cdr br))
+                                 is12)))))
+              (rnet/alnr-server-stop rs)
+              (and (chk "alnr-ping" ping-ok)
+                   (chk "alnr-unary-neg" val-ok)
+                   (chk "alnr-method2-i61-min" min-ok)
+                   (chk "alnr-method2-i61-max" max-ok)
+                   (chk "alnr-schema-mismatch-17" bad-ok)
+                   (chk "alnr-wrong-service-id-12" bad-svc))))))))))
+
+;; 5. LiveAdmissionController (expiry purge on mint, multi-lease DOWN release, owner auth), LeaseAuthority (real monotonic TTL sweep), & sticky CDC resync!
+(def- test-admission-lease-cdc () -> bool (!io !actors !try)
+  (let* (;; LiveAdmissionController: expired grant purged on mint, wrong principal does NOT burn victim grant, worker crash releases slot!
+         (adm (lacr/live-admission-start 1 4))
+         (_m-exp (lacr/live-admission-mint adm (live/make-attachgrant "g-old" "bob" "s0" "v0" "https://x" 50) 100))
+         (_m1 (lacr/live-admission-mint adm (live/make-attachgrant "g1" "bob" "s1" "v1" "https://x" 9999) 100))
+         (wrong-p (lacr/live-admission-consume adm "g1" "mallory" "s1" "v1" "https://x" "t1" 100))
+         (sl1 (match (lacr/live-admission-consume adm "g1" "bob" "s1" "v1" "https://x" "t1" 100)
+                ((res/Ok sl) sl) (_ (error "sl1"))))
+         ((w (pid sym)) (spawn (lambda () (recv-match ('die 0))) nil))
+         (_b (lacr/live-admission-bind adm (lacr/slotlease-id sl1) w))
+         (st-before (lacr/live-admission-stats adm))
+         (_kill (send w 'die))
+         (_wait (recv-match ((:after 30) t)))
+         (st-after (lacr/live-admission-stats adm))
+         (_sadm (lacr/live-admission-stop adm))
+         ;; LeaseAuthority: owner auth, caller-checked reads, force-kill=t does NOT self-kill owner, & natural TTL fence!
+         (la (wdata/lease-authority-start))
+         (cap (match (wdata/lease-acquire la "t1" "bob" 5 25) ((res/Ok c) c) (_ (error "cap"))))
+         (owner-read-ok (wdata/lease-check-read la cap))
+         ((helper (pid sym)) (spawn (lambda () (recv-match ('never 0))) nil))
+         (add-ok (wdata/lease-add-reader la cap helper))
+         (_done-me (wdata/lease-done-reader la (wdata/dbreadcap-lease-id cap)))
+         (unreg-read-denied (not (wdata/lease-check-read la cap)))
+         (_rel-vol (wdata/lease-release la cap nil))
+         ;; Helper is still alive -> pin MUST still be held (all-reader fencing)!
+         (pin-while-helper (wdata/lease-pinned-count la))
+         ;; Wait 40ms past the 25ms TTL, trigger authority's real monotonic sweep -> fences/kills helper, pin drops to 0!
+         (_wait-ttl (recv-match ((:after 40) t)))
+         (_ttl (wdata/lease-expire-ttl la))
+         (_wait2 (recv-match ((:after 30) t)))
+         (pin-after-fence (wdata/lease-pinned-count la))
+         ;; Opus H2 regression: force-kill=t on active lease MUST NOT kill owner, MUST kill helper & drop pin to 0!
+         (cap2 (match (wdata/lease-acquire la "t1" "bob" 9 60000) ((res/Ok c) c) (_ (error "cap2"))))
+         ((helper2 (pid sym)) (spawn (lambda () (recv-match ('never 0))) nil))
+         (_add2 (wdata/lease-add-reader la cap2 helper2))
+         (force-rel-ok (wdata/lease-release la cap2 t))
+         (_wait3 (recv-match ((:after 30) t)))
+         (pin-after-force (wdata/lease-pinned-count la))
+         (_sla (wdata/lease-stop la))
+         ;; CDC: Codex H4 regression (first batch with unseen predecessor prev-tx=4 != 0 MUST emit CdcGap(1, 0, 5)!)
+         (brk (lacr/cdc-broker-start))
+         ((me-cdc (pid lacr/CdcEvent)) (self))
+         (_sub (lacr/cdc-subscribe brk 7 me-cdc 3))
+         (_p-unseen (lacr/cdc-publish-commit brk (lacr/make-dbcommitbatch 1 5 4 (list "unseen-pred"))))
+         (e0 (recv-match ((lacr/CdcGap sh ls tgt) (and (fx= sh 1) (fx= ls 0) (fx= tgt 5))) (_ nil)))
+         (_p1 (lacr/cdc-publish-commit brk (lacr/make-dbcommitbatch 0 2 0 (list "a"))))
+         (_p-stale (lacr/cdc-publish-commit brk (lacr/make-dbcommitbatch 0 1 0 (list "old"))))
+         (e1 (recv-match ((lacr/CdcBatch b) (fx= (lacr/dbcommitbatch-tx b) 2)) (_ nil)))
+         (_sw (lacr/cdc-watermark-sweep brk 0 5))
+         (e2 (recv-match ((lacr/CdcGap sh ls tgt) (and (fx= sh 0) (fx= ls 2) (fx= tgt 5))) (_ nil)))
+         ;; Codex H4 regression: acking stale snap-tx=3 while target=5 MUST immediately re-advertise CdcGap(0,3,5)!
+         (_ack-stale (lacr/cdc-ack-resync brk 7 0 3))
+         (e2b (recv-match ((lacr/CdcGap sh ls tgt) (and (fx= sh 0) (fx= ls 3) (fx= tgt 5))) (_ nil)))
+         ;; Ack resync at snap-tx=5 clears sticky gap so contiguous batch 6 (prev=5) flows normally!
+         (_ack (lacr/cdc-ack-resync brk 7 0 5))
+         (_p6 (lacr/cdc-publish-commit brk (lacr/make-dbcommitbatch 0 6 5 (list "b"))))
+         (e3 (recv-match ((lacr/CdcBatch b) (fx= (lacr/dbcommitbatch-tx b) 6)) (_ nil)))
+         ;; Opus M3 regression: non-contiguous batch 8 (prev=7 != ls=6) MUST trigger CdcGap(0, 6, 8)!
+         (_p8-gap (lacr/cdc-publish-commit brk (lacr/make-dbcommitbatch 0 8 7 (list "skip7"))))
+         (e4 (recv-match ((lacr/CdcGap sh ls tgt) (and (fx= sh 0) (fx= ls 6) (fx= tgt 8))) (_ nil)))
+         (_sbrk (lacr/cdc-stop brk)))
+    (and (chk "adm-expired-mint-rejected" (not _m-exp))
+         (chk "adm-wrong-principal-denied" (match wrong-p ((res/Err _) t) (_ nil)))
+         (chk "adm-slot-reserved" (fx= st-before 1))
+         (chk "adm-slot-released-on-down" (fx= st-after 0))
+         (chk "lease-owner-read-ok" owner-read-ok)
+         (chk "lease-unregistered-read-denied" unreg-read-denied)
+         (chk "lease-add-reader-ok" (match add-ok ((res/Ok _) t) (_ nil)))
+         (chk "lease-fenced-while-helper-alive" (fx= pin-while-helper 1))
+         (chk "lease-released-after-real-ttl-fence" (fx= pin-after-fence 0))
+         (chk "lease-force-release-no-self-kill" (match force-rel-ok ((res/Ok _) t) (_ nil)))
+         (chk "lease-force-release-kills-helper" (fx= pin-after-force 0))
+         (chk "cdc-first-batch-unseen-pred-gap" e0)
+         (chk "cdc-batch-2-stale-ignored" e1)
+         (chk "cdc-lost-final-caught-by-sweep" e2)
+         (chk "cdc-stale-resync-readvertises-gap" e2b)
+         (chk "cdc-resumes-after-ack-resync" e3)
+         (chk "cdc-prev-tx-gap-detected" e4))))
+
+;; Keep-alive split-header deadline regression: Request 2 arriving near end of idle window gets full header-timeout-ms,
+;; while a keep-alive slowloris sending a partial Request 2 is capped at header-timeout-ms rather than idle-timeout-ms.
+(def- test-http1-ka-timeout () -> bool (!io !fs-ro !actors)
+  (let* ((opts (srv/make-webserveropts 1 100 350 1400 2000 (wt/WEB-DEFAULT-BODY-BYTES) (wt/default-socket-budget) (map)))
+         (ws-r (srv/web-server-start-opts 0 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ka-ok")) opts)))
+    (match ws-r
+      ((res/Err _) (chk "ka-tmo-start" nil))
+      ((res/Ok ws)
+       (let* ((p (srv/web-server-port ws))
+              (req1 "GET /1 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+              ;; Case 1: pause 1100 ms (near 1400 ms idle-tmo, well past 350 ms hdr-tmo), then send Request 2 in 2 packets 120 ms apart.
+              (fd1 (net/acr-tcp-connect-opt "127.0.0.1" p 2000))
+              (split-ok (if (null fd1)
+                          nil
+                          (let* ((_w1 (net/acr-tcp-write-opt fd1 req1 1000))
+                                 (r1 (net/acr-tcp-read-opt fd1 4096 1000))
+                                 (_sl1 (recv-match ((:after 1100) t)))
+                                 (_w2a (net/acr-tcp-write-opt fd1 "GET /2 HTTP/1.1\r\nHost: lo" 1000))
+                                 (_sl2 (recv-match ((:after 120) t)))
+                                 (_w2b (net/acr-tcp-write-opt fd1 "calhost\r\nConnection: close\r\n\r\n" 1000))
+                                 (r2 (net/acr-tcp-read-opt fd1 4096 1000))
+                                 (_c1 (net/acr-tcp-close fd1)))
+                            (and (stringp r1) (fx>= (string-find r1 "ka-ok" 0) 0)
+                                 (stringp r2) (fx>= (string-find r2 "ka-ok" 0) 0)))))
+              ;; Case 2: keep-alive slowloris sends 1 partial packet of Request 2 immediately and stalls -> must close around 350 ms, NOT 1400 ms.
+              (fd2 (net/acr-tcp-connect-opt "127.0.0.1" p 2000))
+              (slow-ok (if (null fd2)
+                         nil
+                         (let* ((_w1 (net/acr-tcp-write-opt fd2 req1 1000))
+                                (r1 (net/acr-tcp-read-opt fd2 4096 1000))
+                                (t0 (net/acr-monotonic-ns))
+                                (_w2 (net/acr-tcp-write-opt fd2 "GET /slow HTTP/1.1\r\nHost: lo" 1000))
+                                (r2 (net/acr-tcp-read-opt fd2 4096 2000))
+                                (el-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+                                (_c2 (net/acr-tcp-close fd2)))
+                           (and (stringp r1) (fx>= (string-find r1 "ka-ok" 0) 0)
+                                (fx>= el-ms 200) (fx< el-ms 1000)
+                                (or (null r2) (equal r2 "") (fx>= (string-find r2 "408" 0) 0)))))))
+         (srv/web-server-stop ws)
+         (and (chk "h1-ka-late-split-header-ok" split-ok)
+              (chk "h1-ka-slowloris-uses-hdr-tmo" slow-ok)))))))
+
+;; Insert n rows sequentially through pool via data-pool-insert-auto (triggering >16/50ms write-burst behind-mask).
+(def- pool-burst-insert ((pool wdata/DataPool) (i i64) (n i64) (last-pk i64)) -> i64 (!io !actors !try)
+  (if (fx>= i n) last-pk
+    (match (wdata/data-pool-insert-auto pool 10 (dt/make-dbrow 0 (vec (dt/DbInt 0) (dt/DbText (cat "row-" (str i))))))
+      ((res/Err _) -1)
+      ((res/Ok pk) (pool-burst-insert pool (fx+ i 1) n pk)))))
+
+;; Count rows across kind-2 RowPack chunks.
+(def- count-kind2-chunks ((cs (list str)) (acc i64)) -> i64
+  (if (null cs) acc (count-kind2-chunks (cdr cs) (fx+ acc (if (rp/rowpack-chunk-kind2-p (car cs)) (bytes-u32-at (car cs) 5) -1000)))))
+
+;; Verify replicated MVCC DataPool (chunked ReadCache, compound FK preload, write-burst behind-mask + resync, stop)
+;; and keep-alive Cookie header memoization isolation on web.server.
+(def- test-data-pool-and-ka-memo () -> bool (!io !fs-ro !actors !try)
+  (let* ((sc-p (dt/make-tableschema 10 "P" 1 "id" (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "t" 'text nil "")) nil 'off))
+         (sc-c (dt/make-tableschema 11 "C" 1 "id"
+                 (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "pid" 'i64 nil "") (dt/make-coldef "b" 'text nil ""))
+                 (list (dt/make-indexdef "C_pid" "pid" t)) 'off))
+         (eng0 (match (db/db-exec-txn (db/db-empty-engine "dp" 10000)
+                        (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                          (res/result-and-then (db/db-txn-create-table tx sc-p)
+                            (lambda ((t1 db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                              (res/result-and-then (db/db-txn-create-table t1 sc-c)
+                                (lambda ((t2 db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                                  (res/result-and-then (db/db-txn-put t2 10 (dt/make-dbrow 1 (vec (dt/DbInt 1) (dt/DbText "seed"))))
+                                    (lambda ((t3 db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                                      (res/result-map (db/db-txn-put t3 11 (dt/make-dbrow 1 (vec (dt/DbInt 1) (dt/DbInt 1) (dt/DbText "c1"))))
+                                        (lambda ((t4 db/DbTxn)) -> (pair db/DbTxn bool) (cons t4 t)))))))))))
+                 ((res/Ok out) (at out 0)) ((res/Err _) (db/db-empty-engine "bad" 1))))
+         (pool (wdata/data-pool-start eng0 4))
+         (j1 (wdata/data-pool-pk-scan-with-fk-chunks pool 10 1 100 50 11 "pid" 100))
+         ;; 24 rapid inserts trigger behind-mask (>16/50ms), then authoritative get + reader scan verify full resync.
+         (last-pk (pool-burst-insert pool 0 24 0))
+         (auth-r (wdata/data-pool-get-row pool 10 last-pk t))
+         (scan-after (wdata/data-pool-pk-scan-chunks pool 10 1 1000 100))
+         (bad-ins (wdata/data-pool-insert-auto pool 10 (dt/make-dbrow 0 (vec (dt/DbInt 0)))))
+         ;; Mixed read/write delta-log catch-up test: write 20 more rows (behind-mask) then read across all readers.
+         (last-pk2 (pool-burst-insert pool 0 20 0))
+         (scan-mixed (wdata/data-pool-pk-scan-chunks pool 10 1 1000 200))
+         ;; Sequence exhaustion + negative-only table safety on BOTH unindexed (tid=10) and indexed (tid=11) tables!
+         (_put-min (wdata/data-pool-put-row pool 10 (dt/make-dbrow (dt/DB-I61-MIN) (vec (dt/DbInt (dt/DB-I61-MIN)) (dt/DbText "SENTINEL-MIN")))))
+         (_put-max-u (wdata/data-pool-put-row pool 10 (dt/make-dbrow (dt/DB-I61-MAX) (vec (dt/DbInt (dt/DB-I61-MAX)) (dt/DbText "MAX-U")))))
+         (ov-unidx (wdata/data-pool-insert-auto pool 10 (dt/make-dbrow 0 (vec (dt/DbInt 0) (dt/DbText "OVERWRITE")))))
+         (min-after (wdata/data-pool-get-row pool 10 (dt/DB-I61-MIN) t))
+         (_put-max-i (wdata/data-pool-put-row pool 11 (dt/make-dbrow (dt/DB-I61-MAX) (vec (dt/DbInt (dt/DB-I61-MAX)) (dt/DbInt 1) (dt/DbText "MAX-I")))))
+         (ov-idx (wdata/data-pool-insert-auto pool 11 (dt/make-dbrow 0 (vec (dt/DbInt 0) (dt/DbInt 1) (dt/DbText "OVERWRITE")))))
+         (stopped (wdata/data-pool-stop pool))
+         ;; Verify negative-only table allocates pk=1, non-slot-0 PK schema (title, id) preserves title on BOTH unindexed & indexed tables,
+         ;; and 220-commit burst catches up via coalesced PRDeltaRange.
+         (neg-ok (let* ((sc-rev-u (dt/make-tableschema 12 "RevU" 1 "id"
+                                    (list (dt/make-coldef "t" 'text nil "") (dt/make-coldef "id" 'i64 nil "")) nil 'off))
+                        (sc-rev-i (dt/make-tableschema 13 "RevI" 1 "id"
+                                    (list (dt/make-coldef "t" 'text nil "") (dt/make-coldef "id" 'i64 nil ""))
+                                    (list (dt/make-indexdef "RevI_t" "t" t)) 'off))
+                        (eng-n (match (db/db-exec-txn (db/db-empty-engine "dpn" 12000)
+                                        (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                                          (res/result-and-then (db/db-txn-create-table tx sc-p)
+                                            (lambda ((t1 db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                                              (res/result-and-then (db/db-txn-create-table t1 sc-rev-u)
+                                                (lambda ((t1b db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                                                  (res/result-and-then (db/db-txn-create-table t1b sc-rev-i)
+                                                    (lambda ((t1c db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                                                      (res/result-map (db/db-txn-put t1c 10 (dt/make-dbrow -5 (vec (dt/DbInt -5) (dt/DbText "neg"))))
+                                                        (lambda ((t2 db/DbTxn)) -> (pair db/DbTxn bool) (cons t2 t)))))))))))
+                                 ((res/Ok out) (at out 0)) ((res/Err _) (db/db-empty-engine "bad" 1))))
+                        ((self-sym (pid sym)) (self))
+                        (_stray (send self-sym 'stray-before-start))
+                        (pn (wdata/data-pool-start eng-n 2))
+                        (pk1 (wdata/data-pool-insert-auto pn 10 (dt/make-dbrow 0 (vec (dt/DbInt 0) (dt/DbText "pos")))))
+                        (ru-pk (wdata/data-pool-insert-auto pn 12 (dt/make-dbrow 0 (vec (dt/DbText "keep-u") (dt/DbInt 0)))))
+                        (ri-pk (wdata/data-pool-insert-auto pn 13 (dt/make-dbrow 0 (vec (dt/DbText "keep-i") (dt/DbInt 0)))))
+                        (ru-row (wdata/data-pool-get-row pn 12 1 t))
+                        (ri-row (wdata/data-pool-get-row pn 13 1 t))
+                        (burst220 (pool-burst-insert pn 0 220 0))
+                        (scan220 (wdata/data-pool-pk-scan-chunks pn 10 1 1000 500))
+                        ;; Exercise >8192 commits between reads to cross POOL-DLOG-HALF-TX and trigger proactive rotation PRDeltaRange.
+                        (burst8200 (pool-burst-insert pn 0 8200 0))
+                        (row8421 (wdata/data-pool-get-row pn 10 8421 nil))
+                        (st-pn (wdata/data-pool-stop pn))
+                        (_drain (recv-match ('stray-before-start t) ((:after 100) nil))))
+                   (and (match pk1 ((res/Ok p) (fx= p 1)) (_ nil))
+                        (match ru-pk ((res/Ok p) (fx= p 1)) (_ nil))
+                        (match ri-pk ((res/Ok p) (fx= p 1)) (_ nil))
+                        (match ru-row
+                          ((res/Ok r)
+                           (and (not (null r))
+                                (match (at (dt/dbrow-vals r) 0) ((dt/DbText s) (equal s "keep-u")) (_ nil))
+                                (match (at (dt/dbrow-vals r) 1) ((dt/DbInt n) (fx= n 1)) (_ nil))))
+                          (_ nil))
+                        (match ri-row
+                          ((res/Ok r)
+                           (and (not (null r))
+                                (match (at (dt/dbrow-vals r) 0) ((dt/DbText s) (equal s "keep-i")) (_ nil))
+                                (match (at (dt/dbrow-vals r) 1) ((dt/DbInt n) (fx= n 1)) (_ nil))))
+                          (_ nil))
+                        (fx= burst220 221)
+                        (match scan220 ((res/Ok cs) (fx= (count-kind2-chunks cs 0) 221)) (_ nil))
+                        (fx= burst8200 8421)
+                        (match row8421 ((res/Ok r) (and (not (null r)) (fx= (dt/dbrow-pk r) 8421))) (_ nil))
+                        st-pn)))
+         ;; Verify keep-alive req-memo with Cookie header serves fresh cookie when header changes on req 2.
+         (ka-ok (match (srv/web-server-start 0
+                         (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                           (wt/resp-text 200 (or (wt/req-header-get req "cookie") "none"))))
+                  ((res/Err _) nil)
+                  ((res/Ok ws)
+                   (let* ((fd (net/acr-tcp-connect-opt "127.0.0.1" (srv/web-server-port ws) 2000))
+                          (ok (if (null fd) nil
+                                (let* ((_w1 (net/acr-tcp-write-opt fd "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nCookie: sid=alpha\r\n\r\n" 1000))
+                                       (r1 (net/acr-tcp-read-opt fd 4096 1000))
+                                       (_w2 (net/acr-tcp-write-opt fd "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nCookie: sid=alpha\r\n\r\n" 1000))
+                                       (r2 (net/acr-tcp-read-opt fd 4096 1000))
+                                       (_w3 (net/acr-tcp-write-opt fd "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: sid=beta\r\n\r\n" 1000))
+                                       (r3 (net/acr-tcp-read-opt fd 4096 1000))
+                                       (_c (net/acr-tcp-close fd)))
+                                  (and (stringp r1) (fx>= (string-find r1 "sid=alpha" 0) 0)
+                                       (stringp r2) (fx>= (string-find r2 "sid=alpha" 0) 0)
+                                       (stringp r3) (fx>= (string-find r3 "sid=beta" 0) 0))))))
+                     (srv/web-server-stop ws)
+                     ok)))))
+    (and (chk "datapool-compound-scan-fk"
+           (match j1 ((res/Ok pr) (and (fx= (count-kind2-chunks (car pr) 0) 1) (rp/rowpack-chunk-kind4-p (car (cdr pr))))) (_ nil)))
+         (chk "datapool-burst-24-auto-pks" (fx= last-pk 25))
+         (chk "datapool-authoritative-get" (match auth-r ((res/Ok r) (and (not (null r)) (fx= (dt/dbrow-pk r) 25))) (_ nil)))
+         (chk "datapool-reader-resync-after-burst" (match scan-after ((res/Ok cs) (fx= (count-kind2-chunks cs 0) 25)) (_ nil)))
+         (chk "datapool-bad-arity-isolated" (res/err-p bad-ins))
+         (chk "datapool-mixed-rw-delta-catchup"
+           (and (fx= last-pk2 45)
+                (match scan-mixed ((res/Ok cs) (fx= (count-kind2-chunks cs 0) 45)) (_ nil))))
+         (chk "datapool-auto-pk-exhaustion-no-wrap-or-overwrite"
+           (and (res/err-p ov-unidx)
+                (res/err-p ov-idx)
+                (match min-after
+                  ((res/Ok r)
+                   (and (not (null r))
+                        (match (at (dt/dbrow-vals r) 1) ((dt/DbText s) (equal s "SENTINEL-MIN")) (_ nil))))
+                  (_ nil))))
+         (chk "datapool-neg-only-table-and-correlated-start" neg-ok)
+         (chk "datapool-clean-stop" stopped)
+         (chk "h1-ka-cookie-memo-no-stale-leak" ka-ok))))
+
+;; Verify DataPool auto-PK insert into an unindexed table succeeds cleanly while an SI lease is pinned on the engine.
+(def- test-datapool-si-lease-insert () -> bool (!io !actors !try)
+  (let* ((sc (dt/make-tableschema 10 "SiU" 1 "id"
+               (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "t" 'text nil "")) nil 'off))
+         (eng0 (match (db/db-exec-txn (db/db-empty-engine "dpsi" 1000)
+                        (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                          (res/result-map (db/db-txn-create-table tx sc)
+                            (lambda ((t1 db/DbTxn)) -> (pair db/DbTxn bool) (cons t1 t)))))
+                 ((res/Ok out) (at out 0)) ((res/Err _) (db/db-empty-engine "bad" 1))))
+         (eng-si (car (db/db-begin-si eng0 1000 60000)))
+         (pool (wdata/data-pool-start eng-si 2))
+         (ins1 (wdata/data-pool-insert-auto pool 10 (dt/make-dbrow 0 (vec (dt/DbInt 0) (dt/DbText "si-ok")))))
+         (got1 (wdata/data-pool-get-row pool 10 1 t))
+         (stopped (wdata/data-pool-stop pool)))
+    (and
+      (chk "datapool-si-lease-insert-auto-ok" (match ins1 ((res/Ok pk) (fx= pk 1)) (_ nil)))
+      (chk "datapool-si-lease-row-persisted"
+        (match got1 ((res/Ok r) (and (not (null r)) (fx= (dt/dbrow-pk r) 1))) (_ nil)))
+      (chk "datapool-si-lease-stop-ok" stopped)
+      (let* ((auth (wdata/lease-authority-start))
+             (ok-wrap
+               (match (wdata/lease-acquire auth "t1" "p1" 10 1000)
+                 ((res/Ok cap)
+                  (let ((dl (wdata/dbreadcap-deadline-ms cap)))
+                    (and (not (wdata/lease-cap-valid-local-p cap 10 (fx+ dl 1000) 1152921504606846975))
+                         (not (wdata/lease-cap-valid-local-p cap 10 (fx- dl 10) 1152921504606846975))
+                         (wdata/lease-cap-valid-local-p cap 10 (fx- dl 10) 10))))
+                 ((res/Err _) nil))))
+        (wdata/lease-stop auth)
+        (chk "lease-cap-valid-local-p-no-61bit-wrap-bypass" ok-wrap)))))
+
+;; Regression: live-admission-start clamps max-global=2^58 against 61-bit wraparound and rejects duplicate grant IDs.
+(def- test-admission-cap-wrap-and-dup () -> bool (!io !actors)
+  (let* ((adm (lacr/live-admission-start 10 288230376151711744))
+         (g (live/make-attachgrant "tok1234567890123" "u1" "sid1" "v1" "https://a.test" 200))
+         (ok1 (lacr/live-admission-mint adm g 100))
+         (ok2 (lacr/live-admission-mint adm g 100)))
+    (lacr/live-admission-stop adm)
+    (and (chk "admission-mint-max-global-2^58-no-wrap" ok1)
+         (chk "admission-mint-duplicate-grant-rejected" (not ok2)))))
+
+;; Open n keep-alive TLS 1.3 H1 connections and return them so all stay in 'h1 state.
+(def- open-tls-h1-conns ((port i64) (pub str) (n i64) (acc (list tls/TLSConnection))) -> (list tls/TLSConnection) (!io !fs-ro)
+  (if (fx<= n 0)
+    acc
+    (let ((c (tls/acr-tls-connect-pinned "127.0.0.1" port pub 5000)))
+      (if (null c)
+        (error "C4 test: tls connect failed")
+        (let* ((c1 (tls/acr-tls-write c "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"))
+               (rd (if (null c1) nil (tls/acr-tls-read c1 5000))))
+          (if (or (null rd) (not (stringp (cdr rd))) (fx< (string-find (cdr rd) "pong" 0) 0))
+            (error "C4 test: h1 keep-alive ping failed")
+            (open-tls-h1-conns port pub (fx- n 1) (cons (car rd) acc))))))))
+
+;; Close a list of TLS client connections cleanly.
+(def- close-tls-conns ((cs (list tls/TLSConnection))) -> bool !io
+  (if (null cs) t (progn (tls/acr-tls-close (car cs)) (close-tls-conns (cdr cs)))))
+
+;; Open n raw TCP connections that stay stalled in TLS 'hs handshake state, writing 1 partial TLS Handshake
+;; record byte (0x16) so the kernel completes the 3-way handshake and enqueues every FD in the listener's FIFO backlog.
+(def- open-raw-hs-fds ((port i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= n 0)
+    acc
+    (let* ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000))
+           (w (if (null fd) nil (net/acr-tcp-write-opt fd (bytes-byte 22) 5000))))
+      (if (or (null fd) (null w) (fx< w 1))
+        (error "C4 test: raw tcp connect/prime failed")
+        (open-raw-hs-fds port (fx- n 1) (cons fd acc))))))
+
+;; Close a list of raw TCP FDs.
+(def- close-raw-fds ((fds (list i64))) -> bool !io
+  (if (null fds) t (progn (net/acr-tcp-close (car fds)) (close-raw-fds (cdr fds)))))
+
+;; Wait briefly for acceptor pid DOWN notice, returning t if exited with 'normal within timeout-ms.
+(def- wait-acc-down ((ap (pid tsplit/TlsAccMsg)) (timeout-ms i64)) -> bool !actors
+  (recv-match
+    ((list 'down p reason) :when (equal p ap) (eq reason 'normal))
+    ((:after timeout-ms) nil)))
+
+;; Open n keep-alive TLS 1.3 ALPN "h2" connections and await the server H2 SETTINGS frame so each actor has
+;; already sent TlsAccH2Transferred to the acceptor before proceeding.
+(def- open-tls-h2-conns ((port i64) (pub str) (n i64) (acc (list tls/TLSConnection))) -> (list tls/TLSConnection) (!io !fs-ro)
+  (if (fx<= n 0)
+    acc
+    (let* ((c (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pub 'alpn "h2")))
+           (preface (cat "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                         (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 4)
+                         (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+           (c1 (if (null c) nil (tls/acr-tls-write c preface)))
+           (rd (if (null c1) nil (tls/acr-tls-read c1 5000))))
+      (if (or (null rd) (not (stringp (cdr rd))) (fx< (len (cdr rd)) 9))
+        (error "C4 test: h2 tls connect/preface failed")
+        (open-tls-h2-conns port pub (fx- n 1) (cons (car rd) acc))))))
+
+;; Regression C4: verify O(1) non-h2-count tracking in tls-shutdown-drain under N=54 active H2/H1/'hs connections:
+;; closing 'h2 connections during drain must NOT over-decrement non-h2-count while 'hs connections stay open,
+;; and once all non-H2 connections exit the acceptor must terminate promptly even while remaining 'h2 connections stay open.
+(def- test-tls-shutdown-drain-o1 () -> bool (!io !fs-ro !actors !try)
+  (let* ((ck (tls/acr-tls-self-signed-cert))
+         (cert (car ck))
+         (key (cdr ck))
+         (pub0 (tls/acr-tls-cert-pubkey cert))
+         (pub (if (null pub0) "" pub0))
+         (ts-r (tsplit/tls-web-server-start 0 1 cert key
+                 (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "pong")))))
+    (match ts-r
+      ((res/Err _) (chk "c4-tls-start" nil))
+      ((res/Ok ts)
+       (let* ((p (tsplit/tls-web-server-port ts))
+              (ap (car (tsplit/tlswebserver-stop-pids ts)))
+              (_m (monitor ap))
+              ;; Open H2 and raw 'hs sockets BEFORE H1: the single acceptor's FIFO accept queue + synchronous
+              ;; TlsAccH1Active/"pong" barrier on h1s deterministically proves all 4 'h2 (past TlsAccH2Transferred),
+              ;; all 16 hs-fast, both hs-hold, and all 32 'h1 sockets are tracked in am before TlsAccStop!
+              (h2-close (open-tls-h2-conns p pub 2 nil))
+              (h2-stay (open-tls-h2-conns p pub 2 nil))
+              (hs-fast (open-raw-hs-fds p 16 nil))
+              (hs-hold (open-raw-hs-fds p 2 nil))
+              (h1s (open-tls-h1-conns p pub 32 nil))
+              ;; Trigger legacy mode-1 shutdown (tls-shutdown-drain) with 4 'h2 + 32 'h1 + 18 'hs connections.
+              (_stop (tsplit/tls-web-server-stop ts))
+              ;; Close the 2 'h2 connections AND 16 fast 'hs connections while keeping 2 'hs connections open.
+              ;; If 'h2 'down over-decremented non-h2-count, acceptor would prematurely exit while hs-hold is open!
+              (_ch2 (close-tls-conns h2-close))
+              (_c1 (close-raw-fds hs-fast))
+              (premature (wait-acc-down ap 150))
+              (t0 (net/acr-monotonic-ns))
+              ;; Now close the final 2 'hs sockets while h2-stay remains open: non-h2-count hits 0 -> prompt exit!
+              (_c2 (close-raw-fds hs-hold))
+              (exited-clean (wait-acc-down ap 2500))
+              (drain-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+              (_c3 (close-tls-conns h1s))
+              (_c4 (close-tls-conns h2-stay)))
+         (and (chk "c4-drain-no-premature-exit-on-h2-down-while-hs-open" (not premature))
+              (chk "c4-drain-clean-normal-exit-on-zero-with-h2-open" exited-clean)
+              (chk "c4-drain-fast-under-2500ms" (fx< drain-ms 2500))))))))
+
+;; Drive tls-head-scan-chunk over an explicit chunk list, returning (hend . flattened-full) or (-1 . "").
+(def- scan-chunks-loop ((cs (list str)) (tail str) (tot i64) (acc (list str))) -> (pair i64 str)
+  (if (null cs)
+    (cons -1 "")
+    (let* ((c (car cs))
+           (sc (tsplit/tls-head-scan-chunk tail c tot))
+           (hend (car sc))
+           (acc1 (cons c acc)))
+      (if (fx>= hend 0)
+        (cons hend (bytes-concat (reverse acc1)))
+        (scan-chunks-loop (cdr cs) (cdr sc) (fx+ tot (len c)) acc1)))))
+
+;; Split s into 1-byte chunks for worst-case fragmented TLS header scanning.
+(def- split-1byte ((s str) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len s)) (reverse acc) (split-1byte s (fx+ i 1) (cons (sub s i (fx+ i 1)) acc))))
+
+;; Repeat string s n times via reversed list + bytes-concat.
+(def- rep-str-tls ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (rep-str-tls s (fx- n 1) (cons s acc))))
+
+;; Write a list of fragmented TLS records sequentially over conn, returning updated TLSConnection or nil.
+(def- write-tls-chunks ((conn tls/TLSConnection) (cs (list str))) -> (? tls/TLSConnection) !io
+  (if (null cs) conn
+    (let ((c1 (tls/acr-tls-write conn (car cs))))
+      (if (null c1) nil (write-tls-chunks c1 (cdr cs))))))
+
+;; Regression P2-CR8: verify zero-copy tls-head-scan-chunk across all delimiter splits, 1-byte fragmentation,
+;; and live fragmented HTTPS/1.1 requests split mid-CRLFCRLF.
+(def- test-tls-read-head-fragmented () -> bool (!io !fs-ro !actors !try)
+  (let* ((r0 (scan-chunks-loop (list "GET / HTTP/1.1\r\n\r\nBODY") "" 0 nil))
+         (r1 (scan-chunks-loop (list "GET / HTTP/1.1\r" "\n\r\nBODY") "" 0 nil))
+         (r2 (scan-chunks-loop (list "GET / HTTP/1.1\r\n" "\r\nBODY") "" 0 nil))
+         (r3 (scan-chunks-loop (list "GET / HTTP/1.1\r\n\r" "\nBODY") "" 0 nil))
+         (r4 (scan-chunks-loop (list "A" "B" "\r" "\n" "\r" "\n" "Z") "" 0 nil))
+         (big-hdr (cat "GET / HTTP/1.1\r\nHost: localhost\r\nX-Pad: " (rep-str-tls "x" 2000 nil) "\r\n\r\nOK"))
+         (r-big (scan-chunks-loop (split-1byte big-hdr 0 nil) "" 0 nil))
+         (want-big (fx- (len big-hdr) 6))
+         (r-multi-kb (scan-chunks-loop (list (cat (rep-str-tls "a" 4095 nil) "\r") (cat "\n\r\n" (rep-str-tls "b" 4096 nil))) "" 0 nil))
+         (ok-pure (and (chk "p2-cr8 split 0+4" (and (fx= (car r0) 14) (equal (cdr r0) "GET / HTTP/1.1\r\n\r\nBODY")))
+                       (chk "p2-cr8 split 1+3" (and (fx= (car r1) 14) (equal (cdr r1) "GET / HTTP/1.1\r\n\r\nBODY")))
+                       (chk "p2-cr8 split 2+2" (and (fx= (car r2) 14) (equal (cdr r2) "GET / HTTP/1.1\r\n\r\nBODY")))
+                       (chk "p2-cr8 split 3+1" (and (fx= (car r3) 14) (equal (cdr r3) "GET / HTTP/1.1\r\n\r\nBODY")))
+                       (chk "p2-cr8 1-byte boundary" (and (fx= (car r4) 2) (equal (cdr r4) "AB\r\n\r\n")))
+                       (chk "p2-cr8 2KB 1-byte chunks" (and (fx= (car r-big) want-big) (equal (cdr r-big) (sub big-hdr 0 (fx+ want-big 4)))))
+                       (chk "p2-cr8 4KB bridge split" (fx= (car r-multi-kb) 4095)))))
+    (if (not ok-pure)
+      nil
+      (let* ((ck (tls/acr-tls-self-signed-cert))
+             (cert (car ck))
+             (key (cdr ck))
+             (pub0 (tls/acr-tls-cert-pubkey cert))
+             (pub (if (null pub0) "" pub0))
+             (ts-r (tsplit/tls-web-server-start 0 1 cert key
+                     (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                       (wt/resp-text 200 (cat "frag:" (wt/webreq-path req)))))))
+        (match ts-r
+          ((res/Err _) (chk "p2-cr8-live-start" nil))
+          ((res/Ok ts)
+            (let* ((p (tsplit/tls-web-server-port ts))
+                   (c0 (tls/acr-tls-connect-opts "127.0.0.1" p "localhost" (map 'pin pub 'alpn "http/1.1")))
+                   (frags (list "GET /fr" "ag-ok HTTP/1.1\r" "\nHost: local" "host\r\nConnection: clo" "se\r\n\r" "\n"))
+                   (c1 (if (null c0) nil (write-tls-chunks c0 frags)))
+                   (rd (if (null c1) nil (tls/acr-tls-read c1 5000)))
+                   (_cl
+                     (cond
+                       ((not (null rd)) (tls/acr-tls-close (car rd)))
+                       ((not (null c1)) (tls/acr-tls-close c1))
+                       (t nil)))
+                   (_st (tsplit/tls-web-server-stop-deadline ts (fx+ (net/acr-monotonic-ns) 5000000000))))
+              (chk "p2-cr8-live-fragmented-tls-h1"
+                (and (not (null rd)) (stringp (cdr rd))
+                     (fx>= (string-find (cdr rd) "200 OK" 0) 0)
+                     (fx>= (string-find (cdr rd) "frag:/frag-ok" 0) 0))))))))))
+
+(def main () -> i64 (!io !fs-ro !actors !try)
+  (if (and (test-qpack-huff)
+           (test-http1-live)
+           (test-http1-ka-timeout)
+           (test-data-pool-and-ka-memo)
+           (test-datapool-si-lease-insert)
+           (test-tls-alpn-live)
+           (test-tls-read-head-fragmented)
+           (test-tls-shutdown-drain-o1)
+           (test-alnr-live)
+           (test-admission-lease-cdc)
+           (test-admission-cap-wrap-and-dup))
+    (progn (print "ALL ACR WEB INTEGRATION & SECURITY TESTS PASSED!") 42)
+    1))

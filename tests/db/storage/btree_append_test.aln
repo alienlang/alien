@@ -1,0 +1,405 @@
+;;; tests/db/storage/btree_append_test.aln -- db.btree ord-append-asc bulk run append against repeated ord-insert
+;;; Run with: build/alien --strict-types --lib-dir lib [-O1|-O2|--gc-size 65536] --file tests/db/storage/btree_append_test.aln --run main
+;;; 1. Appending an ascending run above every key keeps the AVL height, balance, size and order invariants and holds
+;;;    exactly the keys repeated ord-insert would hold, for base trees of 0..300 keys and runs of 1..70 keys.
+;;; 2. Runs that are unsorted, hold duplicates, overlap the tree or reuse a tree key fall back to ord-insert per key.
+;;; 3. One-key runs (right-spine append) and empty-tree builds match ord-insert, including the fallback cases.
+;;; 4. Range scans over appended trees match scans over the inserted reference trees.
+;;; 5. db.store/db-ordered-index-from-ints (pack + in-place heapsort + balanced build) holds exactly the keys
+;;;    repeated ord-insert holds, as a valid AVL tree, for pseudo-random unsorted lanes of 0..257 rows, and stays
+;;;    O(N log N) on the power-of-two Shellsort-adversarial odd/even pattern (n=32,768).
+
+(import result :as res)
+(import db.btree :as bt)
+(import db.types :as dt)
+(import db.store :as st)
+(import db.embed_lite_core :as elc)
+
+;; Print a PASS or FAIL line and return ok.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (progn (print (cat (if ok "  [PASS] " "  [FAIL] ") name)) ok))
+
+;; PK-order key for pk with the integer value v.
+(def- key ((v i64) (pk i64)) -> bt/OrdKey
+  (bt/make-ordkey (dt/DbInt v) pk))
+
+;; Keys (v, v) for v = from, from + step, ... while v < to, in that order.
+(def- run-keys ((from i64) (to i64) (step i64) (acc (list bt/OrdKey))) -> (list bt/OrdKey)
+  (if (fx>= from to) (reverse acc) (run-keys (fx+ from step) to step (cons (key from from) acc))))
+
+;; Reference tree built by repeated ord-insert.
+(def- insert-all ((tr bt/OrdTree) (ks (list bt/OrdKey))) -> bt/OrdTree
+  (if (null ks) tr
+    (insert-all (bt/ord-insert tr (bt/ordkey-val (car ks)) (bt/ordkey-pk (car ks))) (cdr ks))))
+
+;; Height of tr when every node stores its true height and size, children differ in height by at most one and
+;; keys lie strictly between lo and hi (exclusive, nil for unbounded); -1 when any invariant fails.
+(def- valid-height ((tr bt/OrdTree) (lo (? bt/OrdKey)) (hi (? bt/OrdKey))) -> i64
+  (match tr
+    ((bt/OrdEmpty) 0)
+    ((bt/OrdNode h sz k l r)
+     (let* ((hl (valid-height l lo k)) (hr (valid-height r k hi))
+            (in-lo (or (null lo) (key-less lo k))) (in-hi (or (null hi) (key-less k hi))))
+       (if (and (fx>= hl 0) (fx>= hr 0) in-lo in-hi (fx<= (fx- hl hr) 1) (fx<= (fx- hr hl) 1)
+                (fx= h (fx+ 1 (if (fx> hl hr) hl hr))) (fx= sz (fx+ 1 (fx+ (bt/ord-size l) (bt/ord-size r)))))
+         h -1)))))
+
+;; Strict (value, pk) order for the integer keys this test uses.
+(def- key-less ((a bt/OrdKey) (b bt/OrdKey)) -> bool
+  (let ((va (match (bt/ordkey-val a) ((dt/DbInt n) n) (_ 0))) (vb (match (bt/ordkey-val b) ((dt/DbInt n) n) (_ 0))))
+    (or (fx< va vb) (and (fx= va vb) (fx< (bt/ordkey-pk a) (bt/ordkey-pk b))))))
+
+;; True when a is a valid AVL tree with the same ascending key sequence as the reference b.
+(def- same-tree ((a bt/OrdTree) (b bt/OrdTree)) -> bool
+  (and (fx>= (valid-height a nil nil) 0) (fx= (bt/ord-size a) (bt/ord-size b)) (equal (bt/ord-to-list a) (bt/ord-to-list b))))
+
+;; Check every run length 1..70 (step 7) above a base tree of n ascending keys.
+(def- runs-ok ((n i64) (k i64)) -> bool
+  (if (fx> k 70) t
+    (let* ((base (insert-all (bt/ord-empty) (run-keys 1 (fx+ n 1) 1 nil)))
+           (run (run-keys (fx+ n 1) (fx+ (fx+ n 1) k) 1 nil)))
+      (and (same-tree (bt/ord-append-asc base run) (insert-all base run)) (runs-ok n (fx+ k 7))))))
+
+;; Check base sizes 0..300 (step 13).
+(def- bases-ok ((n i64)) -> bool
+  (if (fx> n 300) t (and (runs-ok n 1) (bases-ok (fx+ n 13)))))
+
+;; Ascending appends of many sizes match repeated inserts and stay balanced.
+(def- test-append () -> bool !io
+  (let* ((big (bt/ord-append-asc (bt/ord-empty) (run-keys 1 5001 1 nil)))
+         (grown (bt/ord-append-asc (bt/ord-append-asc big (run-keys 5001 5002 1 nil)) (run-keys 6000 9000 3 nil))))
+    (and (chk "append runs 1..70 above bases 0..300 equal inserts" (bases-ok 0))
+         (chk "5,000-key build is balanced" (and (fx>= (valid-height big nil nil) 0) (fx<= (bt/ord-height big) 13)))
+         (chk "repeated appends stay balanced" (same-tree grown (insert-all big (append (run-keys 5001 5002 1 nil) (run-keys 6000 9000 3 nil)))))
+         (chk "empty run is the identity" (eq (bt/ord-append-asc big nil) big)))))
+
+;; Runs that do not ascend strictly above the tree take the per-key insert path with identical results.
+(def- test-fallback () -> bool !io
+  (let* ((base (insert-all (bt/ord-empty) (run-keys 10 200 10 nil)))
+         (unsorted (list (key 500 500) (key 300 300) (key 400 400)))
+         (dups (list (key 300 300) (key 300 300) (key 310 310)))
+         (overlap (list (key 195 195) (key 205 205) (key 215 215)))
+         (reuse (list (key 190 190) (key 400 400)))
+         (inside (list (key 15 15) (key 25 25))))
+    (and (chk "unsorted run" (same-tree (bt/ord-append-asc base unsorted) (insert-all base unsorted)))
+         (chk "duplicate keys in run" (same-tree (bt/ord-append-asc base dups) (insert-all base dups)))
+         (chk "run starting below tree max" (same-tree (bt/ord-append-asc base overlap) (insert-all base overlap)))
+         (chk "run reusing the tree max" (same-tree (bt/ord-append-asc base reuse) (insert-all base reuse)))
+         (chk "run inside the key range" (same-tree (bt/ord-append-asc base inside) (insert-all base inside))))))
+
+;; Append each key of ks as its own one-key run (the auto-PK writer's common single-row group).
+(def- append-singles ((tr bt/OrdTree) (ks (list bt/OrdKey))) -> bt/OrdTree
+  (if (null ks) tr (append-singles (bt/ord-append-asc tr (list (car ks))) (cdr ks))))
+
+;; One-key runs walk the right spine (one left rotation at most per level) and an empty tree builds directly.
+(def- test-single-key () -> bool !io
+  (let* ((ks (run-keys 1 3001 1 nil))
+         (chain (append-singles (bt/ord-empty) ks))
+         (ref (insert-all (bt/ord-empty) ks))
+         (base (insert-all (bt/ord-empty) (run-keys 10 200 10 nil)))
+         (gapped (append-singles base (run-keys 1000 1600 7 nil)))
+         (empty-unsorted (list (key 9 9) (key 3 3) (key 3 3) (key 5 5))))
+    (and (chk "3,000 one-key appends equal inserts and stay balanced"
+              (and (same-tree chain ref) (fx<= (bt/ord-height chain) (fx+ (bt/ord-height ref) 1))))
+         (chk "one-key appends above a sparse base" (same-tree gapped (insert-all base (run-keys 1000 1600 7 nil))))
+         (chk "one key below the max falls back" (same-tree (bt/ord-append-asc base (list (key 55 55))) (insert-all base (list (key 55 55)))))
+         (chk "one key equal to the max is ignored" (same-tree (bt/ord-append-asc base (list (key 190 190))) base))
+         (chk "one key into an empty tree" (same-tree (bt/ord-append-asc (bt/ord-empty) (list (key 4 4))) (insert-all (bt/ord-empty) (list (key 4 4)))))
+         (chk "unsorted run into an empty tree falls back"
+              (same-tree (bt/ord-append-asc (bt/ord-empty) empty-unsorted) (insert-all (bt/ord-empty) empty-unsorted))))))
+
+;; Range scans see appended keys exactly as they see inserted ones.
+(def- test-ranges () -> bool !io
+  (let* ((base (insert-all (bt/ord-empty) (run-keys 1 100 1 nil)))
+         (run (run-keys 100 400 1 nil))
+         (a (bt/ord-append-asc base run))
+         (b (insert-all base run)))
+    (and (chk "ascending range across the join"
+              (equal (bt/ord-range a (dt/DbInt 90) (dt/DbInt 130) 25) (bt/ord-range b (dt/DbInt 90) (dt/DbInt 130) 25)))
+         (chk "descending range from the new max"
+              (equal (bt/ord-range-desc a (dt/DbInt 0) (dt/DbInt 1000) 50) (bt/ord-range-desc b (dt/DbInt 0) (dt/DbInt 1000) 50)))
+         (chk "membership of first and last appended keys"
+              (and (bt/ord-contains a (dt/DbInt 100) 100) (bt/ord-contains a (dt/DbInt 399) 399)
+                   (not (bt/ord-contains a (dt/DbInt 400) 400)))))))
+
+;; Fill vals[i..n) and pks[i..n) with pseudo-random values in [-50, 50) and a pseudo-random permutation of distinct
+;; pks (pk = (i * 7919) mod n2 + bias, n2 a prime above n), returning the reference tree of the same keys.
+(def- rand-lanes ((vals !i64-vec) (pks !i64-vec) (i i64) (n i64) (seed i64) (tr bt/OrdTree))
+    -> (tuple i64-vec i64-vec bt/OrdTree)
+  (if (fx>= i n) (vec vals pks tr)
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823))
+           (v (fx- (fxmod (fxshr s1 4) 100) 50))
+           (pk (fx- (fxmod (fx* i 7919) 263) 100)))
+      (rand-lanes (i64-vec-set vals i v) (i64-vec-set pks i pk) (fx+ i 1) n s1 (bt/ord-insert tr (dt/DbInt v) pk)))))
+
+;; Sizes 0..257 (step 3) of shuffled integer lanes build the same balanced index as repeated ord-insert.
+(def- ints-ok ((n i64)) -> bool
+  (if (fx> n 257) t
+    (let ((lanes (rand-lanes (i64-vec-make n 0) (i64-vec-make n 0) 0 n (fx+ n 17) (bt/ord-empty))))
+      (and (same-tree (st/db-ordered-index-from-ints (at lanes 0) (at lanes 1)) (at lanes 2)) (ints-ok (fx+ n 3))))))
+
+;; Fill vals[i..n) and pks[i..n) with the halving-gap Shellsort worst-case pattern:
+;; small keys 0..(n/2 - 1) at odd positions, large keys (n/2)..(n - 1) at even positions.
+(def- fill-odd-even ((vals !i64-vec) (pks !i64-vec) (i i64) (n i64) (half i64)) -> (pair i64-vec i64-vec)
+  (if (fx>= i n)
+    (cons vals pks)
+    (let* ((k (if (fx= (fxand i 1) 1) (fxshr i 1) (fx+ half (fxshr i 1)))))
+      (fill-odd-even (i64-vec-set vals i k) (i64-vec-set pks i k) (fx+ i 1) n half))))
+
+;; Verify ks contains the exact ascending sequence (0, 0), (1, 1), ..., (n - 1, n - 1).
+(def- exact-iota-keys-p ((ks (list bt/OrdKey)) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) (null ks))
+    ((null ks) nil)
+    (t
+     (let* ((k (car ks))
+            (v (match (bt/ordkey-val k) ((dt/DbInt x) x) (_ -1))))
+       (and (fx= v i) (fx= (bt/ordkey-pk k) i) (exact-iota-keys-p (cdr ks) (fx+ i 1) n))))))
+
+;; Exercise the power-of-two odd/even pattern (n=32,768) to guard against O(N^2) sort regressions.
+(def- test-adversarial-sort () -> bool !io
+  (let* ((n 32768)
+         (pr (fill-odd-even (i64-vec-make n 0) (i64-vec-make n 0) 0 n (fxshr n 1)))
+         (t0 (sys-time-ns))
+         (tr (st/db-ordered-index-from-ints (car pr) (cdr pr)))
+         (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (sorted-ok (and (fx>= (valid-height tr nil nil) 0)
+                         (fx= (bt/ord-size tr) n)
+                         (exact-iota-keys-p (bt/ord-to-list tr) 0 n)))
+         (fast-ok (fx< elapsed-ms 2000)))
+    (chk (cat "db-ordered-index-from-ints adversarial odd/even n=32768 exact & O(N log N) ("
+              (str elapsed-ms) " ms)")
+         (and sorted-ok fast-ok))))
+
+;; The bulk integer index sort agrees with per-key inserts on unsorted input and keeps (value, pk) tie order.
+(def- test-from-ints () -> bool !io
+  (and (chk "db-ordered-index-from-ints equals repeated ord-insert on shuffled lanes 0..257" (ints-ok 0))
+       (test-adversarial-sort)))
+
+;; Deterministic lite fixture generators stay in range without 61-bit signed fixnum wrap on large IDs.
+(def- test-lite-gen-code () -> bool !io
+  (let ((c0 (elc/gen-code 0))
+        (c1 (elc/gen-code 36791061831313))
+        (c2 (elc/gen-code 1000000000000000))
+        (c3 (elc/gen-code (dt/DB-I61-MAX)))
+        (b3 (elc/gen-bal (dt/DB-I61-MAX))))
+    (and (chk "embed_lite_core gen-code stays exact across 61-bit multiply boundary"
+              (and (fx= c0 7)
+                   (fx= c1 (elc/gen-code (fxmod 36791061831313 5000)))
+                   (fx= c1 488)
+                   (fx= c2 7)
+                   (fx= c3 (elc/gen-code (fxmod (dt/DB-I61-MAX) 5000)))
+                   (fx>= c3 0) (fx< c3 5000)
+                   (fx>= b3 0) (fx< b3 100000))))))
+
+;; Build descending keys (v, v) for from <= v < to with the given step (the exact input order for ord-append-mono-rev).
+(def- run-keys-rev ((from i64) (to i64) (step i64) (acc (list bt/OrdKey))) -> (list bt/OrdKey)
+  (if (fx>= from to) acc (run-keys-rev (fx+ from step) to step (cons (key from from) acc))))
+
+;; Delete every 3rd key (3, 6, 9, ...) up to n to exercise sparse AVL trees with deletion history.
+(def- delete-every-third ((tr bt/OrdTree) (i i64) (n i64)) -> bt/OrdTree
+  (if (fx> i n) tr (delete-every-third (bt/ord-delete tr (dt/DbInt i) i) (fx+ i 3) n)))
+
+;; Verify ord-append-mono-rev, ord-max-key, ord-range-after, ord-range-desc, and follow-up delete/insert parity.
+(def- mono-rev-case-ok ((base bt/OrdTree) (start i64) (k i64)) -> bool
+  (let* ((ks-rev (run-keys-rev start (fx+ start k) 1 nil))
+         (ks-asc (reverse ks-rev))
+         (got (bt/ord-append-mono-rev base ks-rev k))
+         (ref (insert-all base ks-asc))
+         (hi (fx+ (fx+ start k) 10))
+         (aft-v (if (fx> start 5) (fx- start 5) 0))
+         (del-k
+           (cond
+             ((fx> k 0) start)
+             ((fx> start 2) (fx- start 1))
+             (t 1)))
+         (got1 (bt/ord-insert (bt/ord-insert (bt/ord-delete got (dt/DbInt del-k) del-k) (dt/DbInt hi) hi) (dt/DbInt 3) 3))
+         (ref1 (bt/ord-insert (bt/ord-insert (bt/ord-delete ref (dt/DbInt del-k) del-k) (dt/DbInt hi) hi) (dt/DbInt 3) 3)))
+    (and (same-tree got ref)
+         (equal (bt/ord-max-key got) (bt/ord-max-key ref))
+         (equal (bt/ord-range-after got (dt/DbInt 0) (dt/DbInt hi) (dt/DbInt aft-v) aft-v 25)
+                (bt/ord-range-after ref (dt/DbInt 0) (dt/DbInt hi) (dt/DbInt aft-v) aft-v 25))
+         (equal (bt/ord-range-desc got (dt/DbInt 0) (dt/DbInt hi) 30)
+                (bt/ord-range-desc ref (dt/DbInt 0) (dt/DbInt hi) 30))
+         (same-tree got1 ref1)
+         (equal (bt/ord-max-key got1) (bt/ord-max-key ref1)))))
+
+;; Check a list of run lengths ks above base (dense and sparse), starting strictly above base max.
+(def- mono-rev-runs-list-ok ((base bt/OrdTree) (start i64) (ks (list i64))) -> bool
+  (if (null ks) t (and (mono-rev-case-ok base start (car ks)) (mono-rev-runs-list-ok base start (cdr ks)))))
+
+;; Check every run length k..70 above base starting strictly above base max.
+(def- mono-rev-runs-full-ok ((base bt/OrdTree) (start i64) (k i64)) -> bool
+  (if (fx> k 70) t (and (mono-rev-case-ok base start k) (mono-rev-runs-full-ok base start (fx+ k 1)))))
+
+;; Sweep dense and sparse bases n..160 (step) against representative run lengths 0..70 (including n=1,2,3 base cases).
+(def- mono-rev-bases-ok ((n i64) (step i64) (ks (list i64))) -> bool
+  (if (fx> n 160) t
+    (let* ((dense (insert-all (bt/ord-empty) (run-keys 1 (fx+ n 1) 1 nil)))
+           (sparse (delete-every-third dense 3 n))
+           (start (fx+ n 1)))
+      (and (mono-rev-runs-list-ok dense start ks)
+           (mono-rev-runs-list-ok sparse start ks)
+           (mono-rev-bases-ok (fx+ n step) step ks)))))
+
+;; Sweep representative dense and sparse bases across every single run length 0..70.
+(def- mono-rev-rep-bases-ok ((ns (list i64))) -> bool
+  (if (null ns) t
+    (let* ((n (car ns))
+           (dense (insert-all (bt/ord-empty) (run-keys 1 (fx+ n 1) 1 nil)))
+           (sparse (delete-every-third dense 3 n)))
+      (and (mono-rev-runs-full-ok dense (fx+ n 1) 0)
+           (mono-rev-runs-full-ok sparse (fx+ n 1) 0)
+           (mono-rev-rep-bases-ok (cdr ns))))))
+
+;; Verify ord-max-key edge cases (empty, single, delete-top down to empty) and ord-append-mono-rev parity.
+(def- test-mono-rev-and-max () -> bool !io
+  (let* ((e (bt/ord-empty))
+         (t1 (bt/ord-insert e (dt/DbInt 10) 10))
+         (t2 (bt/ord-insert t1 (dt/DbInt 25) 25))
+         (t2-del-max (bt/ord-delete t2 (dt/DbInt 25) 25))
+         (t2-del-all (bt/ord-delete t2-del-max (dt/DbInt 10) 10))
+         (ks-sample (list 0 1 2 3 4 5 7 11 15 23 31 45 63 70))
+         (rep-bases (list 0 1 2 3 7 15 31 64 127 160)))
+    (and (chk "ord-max-key empty/single/delete-top"
+              (and (null (bt/ord-max-key e))
+                   (equal (bt/ord-max-key t1) (key 10 10))
+                   (equal (bt/ord-max-key t2) (key 25 25))
+                   (equal (bt/ord-max-key t2-del-max) (key 10 10))
+                   (null (bt/ord-max-key t2-del-all))))
+         (chk "ord-append-mono-rev dense+sparse bases 0..160 (step 5) x runs 0..70"
+              (mono-rev-bases-ok 0 5 ks-sample))
+         (chk "ord-append-mono-rev dense+sparse every base 0..160 x runs 0..70"
+              (mono-rev-bases-ok 0 1 (list 0 1 2 3 4 7 16 70)))
+         (chk "ord-append-mono-rev rep dense+sparse bases x every run 0..70"
+              (mono-rev-rep-bases-ok rep-bases))
+         (chk "ord-append-mono-rev short list and ord-from-sorted/permuted-rows oversized n"
+              (and (fx= (bt/ord-size (bt/ord-append-mono-rev e (list (key 1 1)) 10)) 1)
+                   (fx= (bt/ord-size (bt/ord-append-mono-rev e (list (key 2 2) (key 1 1)) 3)) 2)
+                   (fx= (bt/ord-size (bt/ord-from-sorted-rows (vec) 0 5)) 0)
+                   (fx= (bt/ord-size (bt/ord-from-permuted-rows (vec) (i64-vec-make 0 0) 0 5)) 0))))))
+
+;; Insert a list of (val . pk) entries into an OrdTree.
+(def- insert-entries ((tr bt/OrdTree) (es (list (pair dt/DbVal i64)))) -> bt/OrdTree
+  (if (null es) tr (insert-entries (bt/ord-insert tr (car (car es)) (cdr (car es))) (cdr es))))
+
+;; Verify ord-eq-pks and ord-eq-pks-rev match ord-range exactly for every probe in vs.
+(def- eq-probes-ok ((tr bt/OrdTree) (vs (list dt/DbVal))) -> bool
+  (if (null vs)
+    t
+    (let* ((v (car vs))
+           (want (bt/ord-range tr v v -1)))
+      (and (equal (bt/ord-eq-pks tr v) want)
+           (equal (bt/ord-eq-pks-rev tr v) (reverse want))
+           (eq-probes-ok tr (cdr vs))))))
+
+;; Strict (value, pk) order for mixed DbVal keys using dbval-compare and pk tie-breaker.
+(def- ord-key-less ((a bt/OrdKey) (b bt/OrdKey)) -> bool
+  (let ((vc (dt/dbval-compare (bt/ordkey-val a) (bt/ordkey-val b))))
+    (or (fx< vc 0) (and (fx= vc 0) (fx< (bt/ordkey-pk a) (bt/ordkey-pk b))))))
+
+;; Height of a mixed-type OrdTree when AVL balance, stored height/size, and strict key order hold; else -1.
+(def- valid-mixed-height ((tr bt/OrdTree) (lo (? bt/OrdKey)) (hi (? bt/OrdKey))) -> i64
+  (match tr
+    ((bt/OrdEmpty) 0)
+    ((bt/OrdNode h sz k l r)
+     (let* ((hl (valid-mixed-height l lo k)) (hr (valid-mixed-height r k hi))
+            (in-lo (or (null lo) (ord-key-less lo k))) (in-hi (or (null hi) (ord-key-less k hi))))
+       (if (and (fx>= hl 0) (fx>= hr 0) in-lo in-hi (fx<= (fx- hl hr) 1) (fx<= (fx- hr hl) 1)
+                (fx= h (fx+ 1 (if (fx> hl hr) hl hr))) (fx= sz (fx+ 1 (fx+ (bt/ord-size l) (bt/ord-size r)))))
+         h -1)))))
+
+;; Verify two OrdKey lists match element-wise under canonical dbval-eq (NaN == NaN) and pk.
+(def- ord-key-lists-eq-p ((xs (list bt/OrdKey)) (ys (list bt/OrdKey))) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    (t
+     (let ((a (car xs)) (b (car ys)))
+       (and (dt/dbval-eq (bt/ordkey-val a) (bt/ordkey-val b))
+            (fx= (bt/ordkey-pk a) (bt/ordkey-pk b))
+            (ord-key-lists-eq-p (cdr xs) (cdr ys)))))))
+
+;; Verify ord-to-list is strictly ascending under dt/dbval-compare and pk tie-breaker.
+(def- ord-keys-sorted-p ((ks (list bt/OrdKey))) -> bool
+  (if (or (null ks) (null (cdr ks)))
+    t
+    (and (ord-key-less (car ks) (car (cdr ks)))
+         (ord-keys-sorted-p (cdr ks)))))
+
+;; Extract PKs from a list of DbRows preserving order.
+(def- rows-pks ((rs (list dt/DbRow))) -> (list i64)
+  (if (null rs) nil (cons (dt/dbrow-pk (car rs)) (rows-pks (cdr rs)))))
+
+;; Insert rows into snap table tid, returning the updated snap.
+(def- put-rows-seq ((snap st/DbSnap) (tid i64) (rs (list dt/DbRow))) -> st/DbSnap
+  (if (null rs)
+    snap
+    (match (st/db-snap-put snap tid (car rs))
+      ((res/Ok s1) (put-rows-seq s1 tid (cdr rs)))
+      ((res/Err _) snap))))
+
+;; Verify ord-eq-pks, ord-eq-pks-rev, mixed-type OrdTree, wide i61 dups, and ordered db-index-eq ascending PK order.
+(def- test-ord-eq-parity () -> bool !io
+  (let* ((e (bt/ord-empty))
+         (imin (dt/DB-I61-MIN)) (imax (dt/DB-I61-MAX))
+         (r-ninf (dt/DbReal (f64/ -1.0 0.0)))
+         (r-pinf (dt/DbReal (f64/ 1.0 0.0)))
+         (r-nan (dt/DbReal (f64/ 0.0 0.0)))
+         (entries
+           (list (cons (dt/DbInt 10) 5) (cons (dt/DbNull) 2) (cons (dt/DbBool t) 3)
+                 (cons (dt/DbInt 10) 1) (cons (dt/DbInt 10) 9) (cons (dt/DbInt 10) 3)
+                 (cons (dt/DbReal 1.5) 4) (cons (dt/DbReal -0.0) 6) (cons (dt/DbReal 0.0) 7)
+                 (cons (dt/DbText "dup") 8) (cons (dt/DbText "dup") 2) (cons (dt/DbText "dup") 11)
+                 (cons (dt/DbBytes "ab") 12) (cons (dt/DbBool nil) 1) (cons (dt/DbNull) 9)
+                 (cons (dt/DbInt imin) 14) (cons (dt/DbInt imin) 10)
+                 (cons (dt/DbInt imax) 16) (cons (dt/DbInt imax) 13)
+                 (cons (dt/DbInt 5) 20) (cons (dt/DbInt 15) 21)
+                 (cons r-ninf 22) (cons r-pinf 23) (cons r-nan 24) (cons r-nan 25)))
+         (mixed (insert-entries e entries))
+         (mixed-dup (bt/ord-insert mixed (dt/DbInt 10) 5))
+         (probes
+           (list (dt/DbNull) (dt/DbBool nil) (dt/DbBool t)
+                 (dt/DbInt imin) (dt/DbInt 0) (dt/DbInt 5) (dt/DbInt 7)
+                 (dt/DbInt 10) (dt/DbInt 12) (dt/DbInt 15) (dt/DbInt imax)
+                 r-ninf (dt/DbReal -0.0) (dt/DbReal 0.0) (dt/DbReal 1.5) (dt/DbReal 9.0)
+                 r-pinf r-nan
+                 (dt/DbText "aaa") (dt/DbText "dup") (dt/DbText "zzz")
+                 (dt/DbBytes "ab") (dt/DbBytes "zz")))
+         (sc (dt/make-tableschema 1 "t_eq" 1 "id"
+               (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "k" 'i64 t ""))
+               (list (dt/make-indexdef "idx_k" "k" t)) 'local))
+         (s0 (st/db-empty-snap "0123456789abcdef"))
+         (s1 (match (st/db-create-table s0 sc) ((res/Ok s) s) ((res/Err _) s0)))
+         (rs (list (dt/make-dbrow 30 (vec (dt/DbInt 30) (dt/DbInt 7)))
+                   (dt/make-dbrow 10 (vec (dt/DbInt 10) (dt/DbInt 7)))
+                   (dt/make-dbrow 20 (vec (dt/DbInt 20) (dt/DbNull)))
+                   (dt/make-dbrow 50 (vec (dt/DbInt 50) (dt/DbInt 7)))
+                   (dt/make-dbrow 5 (vec (dt/DbInt 5) (dt/DbNull)))
+                   (dt/make-dbrow 25 (vec (dt/DbInt 25) (dt/DbInt 7)))
+                   (dt/make-dbrow 40 (vec (dt/DbInt 40) (dt/DbInt imax)))
+                   (dt/make-dbrow 15 (vec (dt/DbInt 15) (dt/DbInt imax)))))
+         (s2 (put-rows-seq s1 1 rs)))
+    (and (chk "ord-eq empty tree" (eq-probes-ok e (list (dt/DbInt 10) (dt/DbNull) (dt/DbText "dup"))))
+         (chk "dbval-type-tag DbInt invariant" (fx= (dt/dbval-type-tag (dt/DbInt 0)) 2))
+         (chk "ord-insert mixed order, size, AVL balance & dup invariance"
+              (and (ord-keys-sorted-p (bt/ord-to-list mixed))
+                   (fx= (bt/ord-size mixed) 25)
+                   (fx>= (valid-mixed-height mixed nil nil) 0)
+                   (fx= (bt/ord-size mixed-dup) 25)
+                   (ord-key-lists-eq-p (bt/ord-to-list mixed-dup) (bt/ord-to-list mixed))))
+         (chk "ord-eq-pks/rev mixed-type + dups + i61 + NaN/Inf parity vs ord-range"
+              (eq-probes-ok mixed probes))
+         (chk "db-index-eq ascending PK order on multi-row DbInt, DbNull, i61-max"
+              (and (equal (rows-pks (st/db-index-eq s2 1 "idx_k" (dt/DbInt 7))) (list 10 25 30 50))
+                   (equal (rows-pks (st/db-index-eq s2 1 "idx_k" (dt/DbNull))) (list 5 20))
+                   (equal (rows-pks (st/db-index-eq s2 1 "idx_k" (dt/DbInt imax))) (list 15 40))
+                   (null (st/db-index-eq s2 1 "idx_k" (dt/DbInt 999))))))))
+
+;; Run every group and print one summary line.
+(def main () -> i64 !io
+  (let ((ok (and (test-append) (test-fallback) (test-single-key) (test-ranges) (test-from-ints)
+                 (test-lite-gen-code) (test-mono-rev-and-max) (test-ord-eq-parity))))
+    (print (if ok "[PASS] btree_append_test: balanced bulk append, per-key fallback, range parity"
+             "[FAIL] btree_append_test"))
+    (if ok 0 1)))

@@ -1,0 +1,499 @@
+;;; tests/db_mobile/c_core/c_core_int_helpers.aln -- Shared ADMQ/ADMR builders, search/vector/row helpers,
+;;; and disk manifest/log inspection helpers for c_core_integration_suite.aln.
+
+(module c_core_int_helpers
+  (import adm_test_ffi :as tf)
+  (export build-create-2col-ext build-create-2col-table build-create-3col-ext build-create-3col-table
+          build-write-2col-row build-write-3col-rows
+          exec-ok exec-admq-status op-get-pk-found exec-maint-1arg exec-register-search exec-op-search
+          build-open-defs-mv exec-vec-search-2hits vec-search-top1 fill-empty-admh92
+          read-disk-max-manifest-gen count-disk-logs defopen-find-ed-dir cur-mv-real
+          hash-dir-tree install-tamper-mode clear-tamper-mode tamper-applied)
+
+  (extern-c c-db-exec "adm_db_exec_raw"
+            ((db c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c c-admn-hdr "adm_admn_slot_header" ((slot c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-fsync "fsync" ((fd i32)) -> i32)
+  (extern-c c-fstat-sz "lseek" ((fd i32) (off i64) (wh i32)) -> i64)
+  (extern-c c-set-tcb "int_set_tamper_cb"
+            ((cb (c-fn ((ed-fd i32) (sn c-ptr) (user c-ptr)) -> void)) (user c-ptr)) -> void)
+  (extern-c c-get-tuser "int_get_tamper_user" () -> c-ptr)
+  (extern-c c-clr-tcb "int_clear_tamper_hook" () -> void)
+
+  ;; Parse ADMP MvReal (tag 4 + le64 IEEE-754 bits) at pos, returning (bits-int . next-pos) or (0 . -1).
+  (def cur-mv-real ((p int) (end i64) (pos i64)) -> (pair int i64) !ffi
+    (let ((t0 (tf/cur-u8 p end pos)))
+      (if (not (fx= (car t0) 4)) (cons 0 -1) (tf/cur-u64 p end (cdr t0)))))
+
+  ;; Build OP-CREATE ADMQ frame for a 2-column table (id int, col2 text).
+  (def build-create-2col-ext ((tbl str) (col2 str) (synced i64) (sync-col i64) (c2-reg bool) (reg-kind i64)
+                              (dur-mode i64) (dur-cls i64) (budget i64) (rep-id i64) (salt str)) -> str !ffi
+    (let* (((b0 !strbuf) (tf/mv-list! (tf/mv-list! (tf/mv-list! (strbuf-new 384) 9) 1) 7))
+           ((b1 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-str! (tf/mv-int! (tf/mv-str! (tf/mv-int! b0 1) tbl) 1) "id") synced) sync-col))
+           ((b2 !strbuf) (tf/mv-col-def! (tf/mv-col-def! (tf/mv-list! b1 2) 1 "id" 0 nil nil 0) 2 col2 3 nil c2-reg reg-kind))
+           ((b3 !strbuf) (tf/mv-int! (tf/mv-bytes! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! b2 1) dur-mode) dur-cls) budget) 0) rep-id) salt) 1)))
+      (tf/finish-admq 1 (strbuf-to-str b3))))
+
+  ;; Build OP-CREATE ADMQ frame for a 2-column FULL/POWER table with rep_id=1.
+  (def build-create-2col-table ((tbl str) (col2 str) (synced i64) (c2-reg bool) (reg-kind i64) (budget i64) (salt str)) -> str !ffi
+    (build-create-2col-ext tbl col2 synced synced c2-reg reg-kind 2 2 budget 1 salt))
+
+  ;; Build OP-CREATE ADMQ frame for a 3-column table (id int, col2 text, rank int).
+  (def build-create-3col-ext ((tbl str) (col2 str) (synced i64) (c2-reg bool) (reg-kind i64) (dur-mode i64)
+                              (budget i64) (rep-id i64) (salt str)) -> str !ffi
+    (let* (((b0 !strbuf) (tf/mv-list! (tf/mv-list! (tf/mv-list! (strbuf-new 384) 9) 1) 7))
+           ((b1 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-str! (tf/mv-int! (tf/mv-str! (tf/mv-int! b0 1) tbl) 1) "id") synced) 0))
+           ((b2 !strbuf) (tf/mv-col-def! (tf/mv-col-def! (tf/mv-col-def! (tf/mv-list! b1 3) 1 "id" 0 nil nil 0) 2 col2 3 nil c2-reg reg-kind) 3 "rank" 0 nil nil 0))
+           ((b3 !strbuf) (tf/mv-int! (tf/mv-bytes! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! b2 1) dur-mode) 2) budget) rep-id) 1) salt) 1)))
+      (tf/finish-admq 1 (strbuf-to-str b3))))
+
+  ;; Build OP-CREATE ADMQ frame for a 3-column FULL/POWER 8MiB table (id, title, rank).
+  (def build-create-3col-table ((tbl str) (salt str)) -> str !ffi
+    (let* (((b0 !strbuf) (tf/mv-list! (tf/mv-list! (tf/mv-list! (strbuf-new 384) 9) 1) 7))
+           ((b1 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-str! (tf/mv-int! (tf/mv-str! (tf/mv-int! b0 1) tbl) 1) "id") 0) 0))
+           ((b2 !strbuf) (tf/mv-col-def! (tf/mv-col-def! (tf/mv-col-def! (tf/mv-list! b1 3) 1 "id" 0 nil nil 0) 2 "title" 3 nil nil 0) 3 "rank" 0 nil nil 0))
+           ((b3 !strbuf) (tf/mv-int! (tf/mv-bytes! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! b2 1) 2) 2) 8388608) 0) 1) salt) 1)))
+      (tf/finish-admq 1 (strbuf-to-str b3))))
+
+  ;; Build OP-WRITE ADMQ frame for a single 2-column row (optional HLC timestamp when hlc-ts >= 0).
+  (def build-write-2col-row ((pk i64) (val str) (free-b i64) (hlc-ts i64)) -> str !ffi
+    (let* (((b0 !strbuf) (tf/mv-list! (tf/mv-list! (tf/mv-list! (strbuf-new (fx+ (len val) 128)) (if (fx>= hlc-ts 0) 3 2)) 1) 3))
+           ((b1 !strbuf) (tf/mv-int! (tf/mv-list! (tf/mv-int! (tf/mv-int! b0 1) 1) 2) pk))
+           ((b2 !strbuf) (tf/mv-int! (tf/mv-str! (tf/mv-int! (tf/mv-list! b1 2) pk) val) free-b))
+           ((b3 !strbuf) (if (fx>= hlc-ts 0) (tf/mv-int! b2 hlc-ts) b2)))
+      (tf/finish-admq 16 (strbuf-to-str b3))))
+
+  ;; Append 3-column insert items (list of (vec pk title rank)) onto !strbuf.
+  (def- push-rows3 ((sb !strbuf) (rows (list (tuple i64 str i64)))) -> !strbuf
+    (if (null rows)
+      sb
+      (let* ((r (car rows))
+             ((s1 !strbuf) (tf/mv-int! (tf/mv-list! (tf/mv-int! (tf/mv-int! (tf/mv-list! sb 3) 1) 1) 2) (at r 0)))
+             ((s2 !strbuf) (tf/mv-int! (tf/mv-str! (tf/mv-int! (tf/mv-list! s1 3) (at r 0)) (at r 1)) (at r 2))))
+        (push-rows3 s2 (cdr rows)))))
+
+  ;; Build OP-WRITE ADMQ frame inserting a list of 3-column rows (pk, title, rank).
+  (def build-write-3col-rows ((rows (list (tuple i64 str i64))) (free-b i64)) -> str !ffi
+    (let* (((b0 !strbuf) (tf/mv-list! (tf/mv-list! (strbuf-new (fx+ 256 (fx* (len rows) 96))) 2) (len rows)))
+           ((b1 !strbuf) (tf/mv-int! (push-rows3 b0 rows) free-b)))
+      (tf/finish-admq 16 (strbuf-to-str b1))))
+
+  ;; Execute ADMQ(op, body), verify ADMR status==0 and CRC; returns body-end (> 0) or -1 on failure.
+  (def exec-ok ((db int) (op i64) (body str) (resp int) (rcap i64) (rlen int)) -> i64 !ffi
+    (let* ((msg (tf/finish-admq op body))
+           (mp (tf/xalloc-bytes msg))
+           (rc (c-db-exec db mp (len msg) resp rcap rlen)))
+      (tf/xfree mp)
+      (if (not (fx= rc 0))
+        -1
+        (let ((rl (tf/read-size-bounded rlen rcap)))
+          (if (and (fx>= rl 21) (tf/admr-ok-status resp rl)) (fx- rl 4) -1)))))
+
+  ;; Execute ADMQ(op, body) and return ADMR status code (or 9999/9997 on transport/frame error).
+  (def exec-admq-status ((db int) (op i64) (body str) (resp int) (rcap i64) (rlen int)) -> i64 !ffi
+    (let* ((msg (tf/finish-admq op body))
+           (mp (tf/xalloc-bytes msg))
+           (rc (c-db-exec db mp (len msg) resp rcap rlen)))
+      (tf/xfree mp)
+      (if (not (fx= rc 0))
+        9999
+        (let* ((rl (tf/read-size-bounded rlen rcap))
+               (st (if (fx>= rl 21) (tf/admr-status resp rl) -1)))
+          (if (fx< st 0) 9997 st)))))
+
+  ;; Execute OP-GET(tid=1, pk) and return (ok . found).
+  (def op-get-pk-found ((db int) (pk i64) (resp int) (rcap i64) (rlen int)) -> (pair bool bool) !ffi
+    (let* ((body (strbuf-to-str (tf/mv-int! (tf/mv-int! (tf/mv-list! (strbuf-new 32) 2) 1) pk)))
+           (end (exec-ok db 18 body resp rcap rlen)))
+      (if (fx< end 0)
+        (cons nil nil)
+        (let* ((l0 (tf/cur-mv-list resp end 16))
+               (b0 (if (fx= (car l0) 2) (tf/cur-mv-bool resp end (cdr l0)) (cons nil -1))))
+          (if (fx< (cdr b0) 0) (cons nil nil) (cons t (car b0)))))))
+
+  ;; Execute OP-MAINTAIN with 1 argument [act, arg], returning body-end (> 0) or -1.
+  (def exec-maint-1arg ((db int) (act i64) (arg i64) (resp int) (rcap i64) (rlen int)) -> i64 !ffi
+    (let ((body (strbuf-to-str (tf/mv-int! (tf/mv-int! (tf/mv-list! (strbuf-new 32) 2) act) arg))))
+      (exec-ok db 70 body resp rcap rlen)))
+
+  ;; Execute OP-MAINTAIN action 10 registering a search index on table 1.
+  (def exec-register-search ((db int) (def-ver i64) (w f64) (pfx bool) (min-p i64) (cache bool)
+                             (resp int) (rcap i64) (rlen int)) -> i64 !ffi
+    (let* (((b0 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-list! (strbuf-new 96) 7) 10) 1) def-ver))
+           ((b1 !strbuf) (tf/mv-real! (tf/mv-int! (tf/mv-list! (tf/mv-list! b0 1) 2) 1) w))
+           ((b2 !strbuf) (tf/mv-bool! (tf/mv-int! (tf/mv-bool! b1 pfx) min-p) cache)))
+      (exec-ok db 70 (strbuf-to-str b2) resp rcap rlen)))
+
+  ;; Execute OP-SEARCH (op=20) on table 1.
+  (def exec-op-search ((db int) (q str) (lim i64) (unr bool) (resp int) (rcap i64) (rlen int)) -> i64 !ffi
+    (let* (((b0 !strbuf) (tf/mv-bool! (tf/mv-bool! (tf/mv-int! (tf/mv-str! (tf/mv-int! (tf/mv-list! (strbuf-new 64) 5) 1) q) lim) nil) unr)))
+      (exec-ok db 20 (strbuf-to-str b0) resp rcap rlen)))
+
+  ;; Build encoded ADMP MvList of SearchDefs for OP-OPEN-DEFS.
+  (def build-open-defs-mv ((def-ver i64) (w f64)) -> str
+    (let* (((b0 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-list! (tf/mv-list! (strbuf-new 96) 1) 6) 1) def-ver))
+           ((b1 !strbuf) (tf/mv-real! (tf/mv-int! (tf/mv-list! (tf/mv-list! b0 1) 2) 1) w))
+           ((b2 !strbuf) (tf/mv-bool! (tf/mv-int! (tf/mv-bool! b1 t) 2) t)))
+      (strbuf-to-str b2)))
+
+  ;; Execute OP-VECTOR-SEARCH (op=21) returning (ok pk1 sc1-bits pk2 sc2-bits).
+  (def exec-vec-search-2hits ((db int) (sid i64) (q0 f64) (q1 f64) (exact bool) (resp int) (rcap i64) (rlen int))
+      -> (tuple bool int int int int) !ffi
+    (let* (((b0 !strbuf) (tf/mv-real! (tf/mv-real! (tf/mv-real! (tf/mv-real! (tf/mv-list! (tf/mv-int! (tf/mv-list! (strbuf-new 128) 8) sid) 4) q0) q1) 0.0) 0.0))
+           ((b1 !strbuf) (tf/mv-real! (tf/mv-null! (tf/mv-null! (tf/mv-bool! (tf/mv-int! (tf/mv-int! b0 2) 16) exact))) 60.0))
+           (end (exec-ok db 21 (strbuf-to-str b1) resp rcap rlen)))
+      (if (fx< end 0)
+        (vec nil 0 0 0 0)
+        (let* ((l0 (tf/cur-mv-list resp end 16))
+               (hc (if (fx= (car l0) 1) (tf/cur-mv-list resp end (cdr l0)) (cons -1 -1)))
+               (p1 (if (fx= (car hc) 2) (tf/cur-mv-list resp end (cdr hc)) (cons -1 -1)))
+               (k1 (if (fx= (car p1) 2) (tf/cur-mv-int resp end (cdr p1)) (cons 0 -1)))
+               (s1 (if (fx>= (cdr k1) 0) (cur-mv-real resp end (cdr k1)) (cons 0 -1)))
+               (p2 (if (fx>= (cdr s1) 0) (tf/cur-mv-list resp end (cdr s1)) (cons -1 -1)))
+               (k2 (if (fx= (car p2) 2) (tf/cur-mv-int resp end (cdr p2)) (cons 0 -1)))
+               (s2 (if (fx>= (cdr k2) 0) (cur-mv-real resp end (cdr k2)) (cons 0 -1))))
+          (if (fx>= (cdr s2) 0)
+            (vec t (car k1) (car s1) (car k2) (car s2))
+            (vec nil 0 0 0 0))))))
+
+  ;; Execute OP-VECTOR-SEARCH (op=21, exact=false) and return (ok . top1-pk).
+  (def vec-search-top1 ((db int) (sid i64) (q0 f64) (q1 f64) (resp int) (rcap i64) (rlen int)) -> (pair bool int) !ffi
+    (let* (((b0 !strbuf) (tf/mv-real! (tf/mv-real! (tf/mv-real! (tf/mv-real! (tf/mv-list! (tf/mv-int! (tf/mv-list! (strbuf-new 128) 8) sid) 4) q0) q1) 0.0) 0.0))
+           ((b1 !strbuf) (tf/mv-real! (tf/mv-null! (tf/mv-null! (tf/mv-bool! (tf/mv-int! (tf/mv-int! b0 2) 16) nil))) 60.0))
+           (end (exec-ok db 21 (strbuf-to-str b1) resp rcap rlen)))
+      (if (fx< end 0)
+        (cons nil 0)
+        (let* ((l0 (tf/cur-mv-list resp end 16))
+               (hc (if (fx= (car l0) 1) (tf/cur-mv-list resp end (cdr l0)) (cons -1 -1)))
+               (p1 (if (fx>= (car hc) 1) (tf/cur-mv-list resp end (cdr hc)) (cons -1 -1)))
+               (k1 (if (fx= (car p1) 2) (tf/cur-mv-int resp end (cdr p1)) (cons 0 -1)))
+               (s1 (if (fx>= (cdr k1) 0) (cur-mv-real resp end (cdr k1)) (cons 0 -1))))
+          (if (fx>= (cdr s1) 0) (cons t (car k1)) (cons nil 0))))))
+
+  ;; Populate canonical 92-byte empty ADMH v1 snapshot in native buffer b[0..92).
+  (def fill-empty-admh92 ((b int)) -> i64 !ffi
+    (tf/mem-set b 0 92)
+    (ffi-write-bytes b 4 "ADMH")
+    (ffi-write-i32 b 4 1) (ffi-write-i32 b 8 1) (ffi-write-i32 b 12 1)
+    (ffi-write-i32 b 16 4) (ffi-write-i32 b 24 16) (ffi-write-i32 b 28 100)
+    (ffi-write-i32 b 32 4294967295) (ffi-write-i32 b 36 4294967295)
+    (ffi-write-i32 b 48 80) (ffi-write-i32 b 52 80)
+    (ffi-write-i32 b 56 88) (ffi-write-i32 b 60 88)
+    (ffi-write-i32 b 88 (tf/adm-crc32c b 88))
+    0)
+
+  ;; Locate single ed-* directory under `<root>/<db-name>`.
+  (def defopen-find-ed-dir ((root str) (db-name str)) -> str (!fs-ro !try)
+    (tf/find-ed-dir (cat root "/" db-name)))
+
+  ;; Read manifest slot file generation (or 0 if absent/invalid).
+  (def- read-slot-gen ((path str) (buf int) (hdr int)) -> int !ffi
+    (let ((fd (tf/fd-open path 0)))
+      (if (fx< fd 0)
+        0
+        (let ((n (c-read fd buf 65536)))
+          (tf/fd-close fd)
+          (if (and (fx= n 65536) (fx= (c-admn-hdr buf 65536 hdr) 0))
+            (ffi-read-u64 hdr 0)
+            0)))))
+
+  ;; Read maximum valid manifest generation across manifest.0 and manifest.1 on disk.
+  (def read-disk-max-manifest-gen ((ed-dir str)) -> int !ffi
+    (let* ((buf (tf/xalloc 65536)) (hdr (tf/xalloc 24))
+           (g0 (read-slot-gen (cat ed-dir "/manifest.0") buf hdr))
+           (g1 (read-slot-gen (cat ed-dir "/manifest.1") buf hdr)))
+      (tf/xfree buf) (tf/xfree hdr)
+      (if (> g1 g0) g1 g0)))
+
+  ;; Count log-*.adml files in ed-dir, returning (count . single-size-or--1).
+  (def- count-logs-loop ((ed-dir str) (xs (list str)) (cnt i64) (lsz i64)) -> (pair i64 i64) !ffi
+    (if (null xs)
+      (cons cnt (if (fx= cnt 1) lsz -1))
+      (let ((nm (car xs)))
+        (if (and (tf/str-starts-with nm "log-") (tf/str-contains nm ".adml"))
+          (let ((sz (tf/file-size (cat ed-dir "/" nm))))
+            (if (fx>= sz 0) (count-logs-loop ed-dir (cdr xs) (fx+ cnt 1) sz) (count-logs-loop ed-dir (cdr xs) cnt lsz)))
+          (count-logs-loop ed-dir (cdr xs) cnt lsz)))))
+
+  ;; Count log-*.adml files in ed-dir and return (count . single-size-or--1).
+  (def count-disk-logs ((ed-dir str)) -> (pair i64 i64) (!fs-ro !ffi !try)
+    (let ((rd (tf/read-dir-checked ed-dir)))
+      (if (car rd) (count-logs-loop ed-dir (cdr rd) 0 -1) (cons -1 -1))))
+
+  ;; Pure 64-bit unsigned XOR via 32-bit halves (works for both fixnums and BigInts in [0, 2^64)).
+  (def- u64-xor ((a int) (b int)) -> int
+    (let ((lo (fxxor (mod a 4294967296) (mod b 4294967296)))
+          (hi (fxxor (mod (/ a 4294967296) 4294967296) (mod (/ b 4294967296) 4294967296))))
+      (+ (* hi 4294967296) lo)))
+
+  ;; SplitMix64 non-linear 64-bit bijection for binding per-entry (path, size, content) hashes.
+  (def- mix64 ((x int)) -> int
+    (let* ((u (mod x 18446744073709551616))
+           (z1 (mod (* (u64-xor u (/ u 1073741824)) 13787848793156543929) 18446744073709551616))
+           (z2 (mod (* (u64-xor z1 (/ z1 134217728)) 10723151780598845931) 18446744073709551616)))
+      (u64-xor z2 (/ z2 2147483648))))
+
+  ;; Stream-update dual 32-bit FNV/cross-coupled digest (independent of CRC32C) over buf[i..n), returning (h1 . h2).
+  (def- digest-buf-loop ((buf int) (i i64) (n i64) (h1 i64) (h2 i64)) -> (pair i64 i64) !ffi
+    (if (fx>= i n)
+      (cons h1 h2)
+      (let* ((b (ffi-read-u8 buf i))
+             (n1 (fxand (fx* (fxxor h1 b) 16777619) 4294967295))
+             (n2 (fxand (fx* (fxxor (fxxor h2 (fxshr h1 16)) (fx+ b 1)) 33554467) 4294967295)))
+        (digest-buf-loop buf (fx+ i 1) n n1 n2))))
+
+  ;; Finalize dual 32-bit digest state (h1 . h2) into a 64-bit SplitMix64 digest.
+  (def- digest-finish ((st (pair i64 i64))) -> int
+    (mix64 (+ (* (car st) 4294967296) (cdr st))))
+
+  ;; Compute independent 64-bit digest over a string s (zero CRC32C dependence).
+  (def- digest-str ((s str)) -> int !ffi
+    (let* ((n (len s))
+           (p (tf/xalloc-bytes s))
+           (st (digest-buf-loop p 0 n 2166136261 2654435761)))
+      (tf/xfree p)
+      (digest-finish st)))
+
+  ;; Stream-read all bytes from fd updating dual 32-bit digest and byte count; returns (ok-or--1 . (h1 . h2)) via out-tot.
+  (def- hash-fd-loop ((fd i64) (buf int) (h1 i64) (h2 i64) (tot i64) (exp-sz i64)) -> int !ffi
+    (let ((n (c-read fd buf 65536)))
+      (cond
+        ((fx< n 0) -1)
+        ((fx= n 0) (if (fx= tot exp-sz) (digest-finish (cons h1 h2)) -1))
+        (t
+         (let ((nx (digest-buf-loop buf 0 n h1 h2)))
+           (hash-fd-loop fd buf (car nx) (cdr nx) (fx+ tot n) exp-sz))))))
+
+  ;; Hash rel || 0x00 || size_le64 || file_bytes with non-CRC32C 64-bit digest via O_NOFOLLOW; returns >= 0 or -1 on error.
+  (def- hash-reg-file-bound ((path str) (rel str) (exp-sz i64)) -> int !ffi
+    (let ((fd (tf/fd-open path (tf/flag-id 6))))
+      (if (fx< fd 0)
+        -1
+        (let* ((rlen (len rel))
+               (hlen (fx+ rlen 9))
+               (hdr (tf/xalloc hlen))
+               (buf (tf/xalloc 65536)))
+          (if (or (= hdr 0) (= buf 0))
+            (progn (tf/xfree hdr) (tf/xfree buf) (tf/fd-close fd) -1)
+            (progn
+              (if (fx> rlen 0) (ffi-write-bytes hdr rlen rel) nil)
+              (ffi-write-u8 hdr rlen 0)
+              (ffi-write-u64 hdr (fx+ rlen 1) exp-sz)
+              (let* ((st0 (digest-buf-loop hdr 0 hlen 2166136261 2654435761))
+                     (res (hash-fd-loop fd buf (car st0) (cdr st0) 0 exp-sz)))
+                (tf/xfree hdr) (tf/xfree buf) (tf/fd-close fd)
+                res)))))))
+
+  ;; Compute order-independent hash over directory entries using lstat + error-checked readdir (fails closed with -1).
+  (def- hash-tree-entries ((dir str) (rel-pfx str) (xs (list str)) (szp int) (acc int)) -> int (!fs-ro !ffi !try)
+    (if (null xs)
+      acc
+      (let ((nm (car xs)))
+        (if (or (equal nm ".") (equal nm ".."))
+          (hash-tree-entries dir rel-pfx (cdr xs) szp acc)
+          (let* ((full (cat dir "/" nm))
+                 (rel (cat rel-pfx "/" nm))
+                 (k (tf/lstat-kind full szp))
+                 (fsz (ffi-read-i64 szp 0))
+                 (rh (digest-str rel)))
+            (cond
+              ((fx= k 2)
+               (let ((rd (tf/read-dir-checked full)))
+                 (if (not (car rd))
+                   -1
+                   (let ((sub (hash-tree-entries full rel (cdr rd) szp 0)))
+                     (if (< sub 0)
+                       -1
+                       (let ((eh (mix64 (u64-xor rh (mix64 (+ sub 11400714819323198485))))))
+                         (hash-tree-entries dir rel-pfx (cdr xs) szp (mod (+ acc eh) 18446744073709551616))))))))
+              ((fx= k 1)
+               (let ((fh (hash-reg-file-bound full rel fsz)))
+                 (if (< fh 0)
+                   -1
+                   (let ((eh (mix64 (u64-xor fh (mix64 (+ rh 1))))))
+                     (hash-tree-entries dir rel-pfx (cdr xs) szp (mod (+ acc eh) 18446744073709551616))))))
+              ((or (fx= k 3) (fx= k 4))
+               (let ((eh (mix64 (u64-xor rh (mix64 (+ (* k 11400714819323198485) fsz 97))))))
+                 (hash-tree-entries dir rel-pfx (cdr xs) szp (mod (+ acc eh) 18446744073709551616))))
+              (t -1)))))))
+
+  ;; Compute an order-independent fingerprint over all files under dir-path (returns >= 0 or -1 on error).
+  (def hash-dir-tree ((dir-path str)) -> int (!fs-ro !ffi !try)
+    (let* ((szp (tf/xalloc 8))
+           (k (tf/lstat-kind dir-path szp)))
+      (if (not (fx= k 2))
+        (progn (tf/xfree szp) -1)
+        (let ((rd (tf/read-dir-checked dir-path)))
+          (if (not (car rd))
+            (progn (tf/xfree szp) -1)
+            (let ((h (hash-tree-entries dir-path "" (cdr rd) szp 0)))
+              (tf/xfree szp)
+              h))))))
+
+  ;; Write all n bytes of buf to fd starting at offset off via pwrite; returns true on exact full write.
+  (def- pwrite-all ((fd i64) (buf int) (off i64) (rem i64)) -> bool !ffi
+    (if (fx<= rem 0)
+      t
+      (let ((w (c-pwrite fd (ffi-ptr-add buf off) rem off)))
+        (if (fx<= w 0) nil (pwrite-all fd buf (fx+ off w) (fx- rem w))))))
+
+  ;; Read all n bytes of fd starting at offset off into buf via pread; returns true on exact full read.
+  (def- pread-all ((fd i64) (buf int) (off i64) (rem i64)) -> bool !ffi
+    (if (fx<= rem 0)
+      t
+      (let ((r (c-pread fd (ffi-ptr-add buf off) rem off)))
+        (if (fx<= r 0) nil (pread-all fd buf (fx+ off r) (fx- rem r))))))
+
+  ;; Recompute every 64 KiB block CRC in an ADMS v2 footer (ft-off + 16 + b*4).
+  (def- recompute-adms-blocks ((buf int) (pay-len i64) (ft-off i64) (b i64) (nb i64)) -> i64 !ffi
+    (if (fx>= b nb)
+      0
+      (let* ((boff (fx* b 65536))
+             (rem (fx- pay-len boff))
+             (blen (if (fx> rem 65536) 65536 rem))
+             (bcrc (tf/adm-crc32c (ffi-ptr-add buf (fx+ 80 boff)) blen)))
+        (ffi-write-i32 buf (fx+ ft-off (fx+ 16 (fx* b 4))) bcrc)
+        (recompute-adms-blocks buf pay-len ft-off (fx+ b 1) nb))))
+
+  ;; Mutate ADMS v2 buffer in-place for mode 5 (bad nrows=999999) or mode 7 (trailing unindexed byte); returns true if mutated.
+  (def- mutate-adms-v2-buf ((mode i64) (buf int) (fsz i64)) -> bool !ffi
+    (if (fx< fsz 104)
+      nil
+      (let* ((ver (ffi-read-u32 buf 4))
+             (pl (tf/read-size-bounded (ffi-ptr-add buf 64) fsz))
+             (ok-hdr (and (fx= ver 2) (fx>= pl 48)
+                          (equal (ffi-read-str (ffi-ptr-add buf 80) 4) "ADRS")))
+             (nb (if ok-hdr (fxshr (fx+ pl 65535) 16) 0))
+             (ft-off (if ok-hdr (fx+ 80 pl) 0))
+             (ft-len (fx+ 20 (fx* nb 4))))
+        (if (or (not ok-hdr) (fx> (fx+ ft-off ft-len) fsz))
+          nil
+          (let ((doff (ffi-read-u32 buf 92)))
+            (if (or (fx< doff 0) (fx> (fx+ doff 24) pl))
+              nil
+              (let ((mut-ok
+                     (cond
+                       ((and (fx= mode 5) (fx<= (fx+ doff 24) 65536))
+                        (ffi-write-i32 buf (fx+ 80 (fx+ doff 8)) 999999)
+                        t)
+                       ((fx= mode 7)
+                        (let* ((nrows (ffi-read-u32 buf (fx+ 80 (fx+ doff 8))))
+                               (ooff (ffi-read-u32 buf (fx+ 80 (fx+ doff 16))))
+                               (eoff (ffi-read-u32 buf (fx+ 80 (fx+ doff 20))))
+                               (lpos (fx+ ooff (fx* nrows 4))))
+                          (if (and (fx> nrows 0) (fx= eoff pl) (fx>= ooff 0) (fx<= (fx+ lpos 4) pl))
+                            (let ((prev (ffi-read-u32 buf (fx+ 80 (fx+ ooff (fx* (fx- nrows 1) 4))))))
+                              (if (fx> eoff (fx+ prev 2))
+                                (progn
+                                  (ffi-write-i32 buf (fx+ 80 (fx+ doff 20)) (fx- eoff 1))
+                                  (ffi-write-i32 buf (fx+ 80 lpos) (fx- eoff 1))
+                                  t)
+                                nil))
+                            nil)))
+                       (t nil))))
+                (if (not mut-ok)
+                  nil
+                  (progn
+                    (recompute-adms-blocks buf pl ft-off 0 nb)
+                    (let ((mcrc (tf/adm-crc32c-update (tf/adm-crc32c buf 80) (ffi-ptr-add buf ft-off) (fx- ft-len 4))))
+                      (ffi-write-i32 buf (fx+ ft-off (fx- ft-len 4)) mcrc)
+                      t))))))))))
+
+  ;; Apply one file-level tamper mutation to open fd according to mode; returns true iff bytes were written and fsynced.
+  (def- apply-tamper-fd ((mode i64) (fd i64) (fsz i64)) -> bool !ffi
+    (cond
+      ((fx= mode 9)
+       (let* ((b (tf/xalloc 8))
+              (ok (and (fx= (c-pread fd b 1 100) 1)
+                       (progn (ffi-write-u8 b 0 (fxxor (ffi-read-u8 b 0) 255))
+                              (fx= (c-pwrite fd b 1 100) 1))
+                       (fx= (c-fsync fd) 0))))
+         (tf/xfree b)
+         ok))
+      ((fx< fsz 84) nil)
+      ((or (fx= mode 1) (fx= mode 6) (fx= mode 2))
+       (let* ((pos
+                (cond
+                  ((fx= mode 2) (fx- fsz 1))
+                  ((fx> fsz 200) 120)
+                  (t 80)))
+              (b (tf/xalloc 8))
+              (ok (and (fx= (c-pread fd b 1 pos) 1)
+                       (progn (ffi-write-u8 b 0 (fxxor (ffi-read-u8 b 0) 1))
+                              (fx= (c-pwrite fd b 1 pos) 1))
+                       (fx= (c-fsync fd) 0))))
+         (tf/xfree b)
+         ok))
+      ((fx= mode 3)
+       (let* ((b (tf/xalloc 8))
+              (_w (ffi-write-u8 b 0 90))
+              (ok (and (fx= (c-pwrite fd b 1 fsz) 1) (fx= (c-fsync fd) 0))))
+         (tf/xfree b) ok))
+      ((or (fx= mode 5) (fx= mode 7) (fx= mode 8))
+       (let ((buf (tf/xalloc fsz)))
+         (if (= buf 0)
+           nil
+           (let* ((rd (pread-all fd buf 0 fsz))
+                  (mut (cond
+                         ((not rd) nil)
+                         ((and (fx= mode 8) (fx> fsz 128))
+                          (ffi-write-u8 buf 120 (fxxor (ffi-read-u8 buf 120) 1))
+                          (ffi-write-i32 buf (fx- fsz 4) (tf/adm-crc32c buf (fx- fsz 4)))
+                          t)
+                         ((or (fx= mode 5) (fx= mode 7)) (mutate-adms-v2-buf mode buf fsz))
+                         (t nil)))
+                  (ok (and mut (pwrite-all fd buf 0 fsz) (fx= (c-fsync fd) 0))))
+             (tf/xfree buf) ok))))
+      (t nil)))
+
+  ;; C callback invoked by adm_test_set_ckpt_post_flush_hook on main thread for tamper modes 1,2,3,5,6,7,8,9.
+  (def tamper-cb-fn ((ed-fd i64) (sn-ptr int) (ts int)) -> i64 !ffi
+    (if (= ts 0)
+      0
+      (let* ((mode (ffi-read-i64 ts 0))
+             (sn (tf/read-cstr sn-ptr 256)))
+        (if (or (fx<= mode 0) (equal sn "")
+                (and (fx= mode 6) (not (tf/str-ends-with sn "-2.adms"))))
+          0
+          (let* ((edp (ffi-read-ptr ts 16))
+                 (fd
+                   (cond
+                     ((fx= mode 9)
+                      (tf/fd-open (cat (tf/read-cstr edp 1024) "/" sn) (tf/flag-id 7)))
+                     ((fx>= ed-fd 0) (tf/fd-openat ed-fd sn (tf/flag-id 7) 0))
+                     (t -1))))
+            (if (fx< fd 0)
+              0
+              (let* ((fsz (c-fstat-sz fd 0 2))
+                     (ok (and (fx>= fsz 0) (apply-tamper-fd mode fd fsz))))
+                (tf/fd-close fd)
+                (if ok (ffi-write-i64 ts 8 (fx+ (ffi-read-i64 ts 8) 1)) nil)
+                0)))))))
+
+  ;; Install post-flush checkpoint tamper mode (1,2,3,5,6,7,8,9) and reset applied counter.
+  (def install-tamper-mode ((mode i64) (ed-dir str)) -> i64 !ffi
+    (let* ((old-ts (c-get-tuser))
+           (ts (if (= old-ts 0) (tf/xalloc 24) old-ts))
+           (old-p (ffi-read-ptr ts 16))
+           (new-p (if (equal ed-dir "") 0 (tf/xalloc-cstr ed-dir))))
+      (if (not (= old-p 0)) (tf/xfree old-p) nil)
+      (ffi-write-i64 ts 0 mode)
+      (ffi-write-i64 ts 8 0)
+      (ffi-write-ptr ts 16 new-p)
+      (c-set-tcb (ffi-callback tamper-cb-fn ((ed-fd i32) (sn c-ptr) (user c-ptr)) -> void) ts)
+      0))
+
+  ;; Clear post-flush checkpoint tamper hook (preserves applied counter until next install).
+  (def clear-tamper-mode () -> i64 !ffi
+    (c-clr-tcb)
+    (let ((ts (c-get-tuser)))
+      (if (not (= ts 0)) (ffi-write-i64 ts 0 0) nil)
+      0))
+
+  ;; Return number of files actually mutated and fsynced by the current/last tamper hook.
+  (def tamper-applied () -> i64 !ffi
+    (let ((ts (c-get-tuser)))
+      (if (= ts 0) 0 (ffi-read-i64 ts 8)))))

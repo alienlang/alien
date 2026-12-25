@@ -20,9 +20,9 @@
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "harness" (list "tests/ml_mobile/metal_host_test.c"))
-        (cons "rt-metal" (list "tests/ml_mobile/rt_metal_host.aln"))
-        (cons "rt-metal-abi" (list "tests/ml_mobile/rt_metal_host_abi.aln"))
-        (cons "gate-oracle" (list "tests/ml_mobile/rt_metal_gate.aln"))
+        (cons "rt-metal" (list "tests/ml_mobile/runtime/rt_metal_host.aln"))
+        (cons "rt-metal-abi" (list "tests/ml_mobile/runtime/rt_metal_host_abi.aln"))
+        (cons "gate-oracle" (list "tests/ml_mobile/runtime/rt_metal_gate.aln"))
         (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
         (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))
         (cons "metal-qual" (list "lib/ml_mobile/metal_qual.aln"))))
@@ -332,7 +332,7 @@
     (t (has-exact-line-loop (cdr lines) needle))))
 
 ;; Verify pinned Metal C-header constants match BOTH ext/ml_mobile headers (exact integer tokens via
-;; tc/check-header-constants) AND tests/ml_mobile/rt_metal_host_abi.aln definitions.
+;; tc/check-header-constants) AND tests/ml_mobile/runtime/rt_metal_host_abi.aln definitions.
 (def- check-metal-header-constants () -> i64 (!io !fs-ro)
   (let* ((h-mtl (read-file "ext/ml_mobile/ampk_metal.h"))
          (h-abi (read-file "ext/ml_mobile/ampk_metal_abi.h"))

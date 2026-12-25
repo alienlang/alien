@@ -71,7 +71,7 @@ Description: No compiler blocker today (convertible now with --allow-fp-simd / c
      469 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_wasm_impl.h | signals=[none]
      469 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.c | signals=[extern_fn/call_indirect,bss/data_static(6),syscall/os/threading]
      394 LOC | ML & GPU | ext_ml_diffusion       | ext/ml/diffusion/alien_diffusion_cuda.h | signals=[none]
-     393 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_core_integration_shim.c | signals=[extern_fn/call_indirect,bss/data_static(4),syscall/os/threading,cross_mod_typed_s_link]
+     393 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_core/c_core_integration_shim.c | signals=[extern_fn/call_indirect,bss/data_static(4),syscall/os/threading,cross_mod_typed_s_link]
      388 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_run.c | signals=[none]
      376 LOC | Core     | tests_audio_rt_c       | tests/audio_rt/a64_mac_smoke.c | signals=[extern_fn/call_indirect,bss/data_static(7),syscall/os/threading,host_sdk_objc_jni,arch_boot_asm_mmio]
      373 LOC | ML & GPU | ext_ml_train           | ext/ml/train/alien_train_cuda.h | signals=[none]
@@ -81,8 +81,8 @@ Description: No compiler blocker today (convertible now with --allow-fp-simd / c
      348 LOC | Mobile   | ext_touch_ch           | ext/touch/core/am_anim.h | signals=[none]
      347 LOC | ML & GPU | ext_ml_dw_gpu          | ext/ml/dw_gpu/dw_arena_manifest.h | signals=[none]
      316 LOC | ML & GPU | ext_ml_embed           | ext/ml/embed/alien_embed_cuda.h | signals=[none]
-     316 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/mlm_a64_bridge.c | signals=[arch_boot_asm_mmio]
-     298 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/msl_tg_rt.h | signals=[none]
+     316 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness/mlm_a64_bridge.c | signals=[arch_boot_asm_mmio]
+     298 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/msl/msl_tg_rt.h | signals=[none]
      296 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fixtures/m13_cr8_r89_defer_cuda.c | signals=[bss/data_static(4),syscall/os/threading,cuda_driver_ffi]
      291 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_ops_speech.c | signals=[none]
      283 LOC | Mobile   | ext_db_mobile_ch_sh    | ext/db_mobile/core/adm_types.h | signals=[none]
@@ -98,8 +98,8 @@ Description: No compiler blocker today (convertible now with --allow-fp-simd / c
      234 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_ops_vision.c | signals=[none]
      234 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_whisper.c | signals=[none]
      233 LOC | Mobile   | ext_touch_ch           | ext/touch/core/am_rt_gc.h | signals=[none]
-     227 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/adm_test_posix_shim.c | signals=[bss/data_static(2),syscall/os/threading,cross_mod_typed_s_link]
-     223 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/nolibc_start.c | signals=[syscall/os/threading,arch_boot_asm_mmio]
+     227 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_core/adm_test_posix_shim.c | signals=[bss/data_static(2),syscall/os/threading,cross_mod_typed_s_link]
+     223 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness/nolibc_start.c | signals=[syscall/os/threading,arch_boot_asm_mmio]
      221 LOC | Mobile   | ext_touch_ch           | ext/touch/core/am_val.h | signals=[none]
      195 LOC | Mobile   | ext_touch_ch           | ext/touch/core/am_native_service_val.h | signals=[none]
      188 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/native/adsp_swap_rack.h | signals=[none]
@@ -111,19 +111,19 @@ Description: No compiler blocker today (convertible now with --allow-fp-simd / c
      171 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_tier_scalar.c | signals=[none]
      165 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/guard_test.c | signals=[none]
      161 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fuzz/w3_ipc_line_fuzz.c | signals=[extern_fn/call_indirect,bss/data_static(7),syscall/os/threading]
-     155 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/mlm_mini_env.h | signals=[none]
+     155 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/runtime/mlm_mini_env.h | signals=[none]
      154 LOC | Mobile   | ext_touch_ch           | ext/touch/core/am_layout_v2.c | signals=[none]
      149 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/am_ios_reconciler_events.h | signals=[none]
      149 LOC | Mobile   | tests_mobile_c         | tests/touch/test_arm64_struct_vec_parity.c | signals=[arch_boot_asm_mmio]
      146 LOC | ML & GPU | ext_ml_train           | ext/ml/train/at_arena_manifest.h | signals=[none]
-     144 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/alloc_interpose.c | signals=[extern_fn/call_indirect,bss/data_static(11),syscall/os/threading]
+     144 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/runtime/alloc_interpose.c | signals=[extern_fn/call_indirect,bss/data_static(11),syscall/os/threading]
      138 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_plan.c | signals=[none]
      132 LOC | ML & GPU | ext_ml_hopper          | ext/ml/hopper/alien_h100_batch2.h | signals=[none]
      130 LOC | ML & GPU | ext_ml_vlm             | ext/ml/vlm/vlm_arena_manifest.h | signals=[none]
      127 LOC | Core     | tests_audio_rt_c       | tests/audio_rt/plugin_shim_test.c | signals=[bss/data_static(2),syscall/os/threading,arch_boot_asm_mmio]
      125 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_format.h | signals=[none]
-     125 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness_hosted.c | signals=[syscall/os/threading]
-     121 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_store_conformance_shim.c | signals=[bss/data_static(7),syscall/os/threading]
+     125 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness/harness_hosted.c | signals=[syscall/os/threading]
+     121 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_core/c_store_conformance_shim.c | signals=[bss/data_static(7),syscall/os/threading]
      121 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fixtures/m13_vulkan_driver.c | signals=[bss/data_static(2),syscall/os/threading]
      120 LOC | ML & GPU | ext_ml_hopper          | ext/ml/hopper/alien_h100_batch1.h | signals=[none]
      116 LOC | Mobile   | ext_touch_ch           | ext/touch/core/am_ambp_stream.h | signals=[none]
@@ -140,7 +140,7 @@ Description: No compiler blocker today (convertible now with --allow-fp-simd / c
       93 LOC | Core     | tests_audio_rt_c       | tests/audio_rt/interpose_neg.c | signals=[extern_fn/call_indirect,bss/data_static(2),syscall/os/threading]
       90 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_plan.h | signals=[none]
       90 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_wasm_f16.h | signals=[none]
-      90 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/speech_harness.c | signals=[none]
+      90 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/runtime/speech_harness.c | signals=[none]
       84 LOC | ML & GPU | ext_ml_embed           | ext/ml/embed/tests/cuda_stubs/ae_cuda_host_stub.c | signals=[none]
       80 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_sample.c | signals=[none]
       80 LOC | Mobile   | ext_touch_ch           | ext/touch/web/am_wasm_aot_exports.c | signals=[none]
@@ -148,7 +148,7 @@ Description: No compiler blocker today (convertible now with --allow-fp-simd / c
       80 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/metal_host_test.c | signals=[none]
       79 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_numerics.h | signals=[none]
       72 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fixtures/m10_ml_pool_stress.c | signals=[none]
-      70 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/vision_harness.c | signals=[none]
+      70 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/runtime/vision_harness.c | signals=[none]
       69 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_meta_tail.h | signals=[none]
       67 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/runtime_harness.c | signals=[none]
       66 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/adsp_fp_a64.h | signals=[arch_boot_asm_mmio]
@@ -156,7 +156,7 @@ Description: No compiler blocker today (convertible now with --allow-fp-simd / c
       61 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fuzz/w3_mock_cuda_ext.c | signals=[syscall/os/threading,cuda_driver_ffi]
       59 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/cpu_fuzz_harness.c | signals=[syscall/os/threading,cross_mod_typed_s_link]
       59 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/framework_parity/m14_vit_bf16_splitk_guard_test.c | signals=[bss/data_static(3),cuda_driver_ffi]
-      55 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness_io.h | signals=[syscall/os/threading]
+      55 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness/harness_io.h | signals=[syscall/os/threading]
       51 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/native/adsp_fifo.h | signals=[none]
       51 LOC | ML & GPU | ext_ml_root_c          | ext/ml/rt_vulkan_dispatch.c | signals=[none]
       46 LOC | Core     | tests_audio_rt_c       | tests/audio_rt/linux_rt_driver.c | signals=[none]
@@ -166,7 +166,7 @@ Description: No compiler blocker today (convertible now with --allow-fp-simd / c
       41 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_metal_abi.h | signals=[none]
       39 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_vision_abi.h | signals=[none]
       36 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_cpu.c | signals=[none]
-      36 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/fenv_hostile.h | signals=[arch_boot_asm_mmio]
+      36 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness/fenv_hostile.h | signals=[arch_boot_asm_mmio]
       34 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_neon_f16.h | signals=[none]
       32 LOC | Mobile   | ext_db_mobile_ch_sh    | ext/db_mobile/core/adm_apple_hooks.h | signals=[none]
       31 LOC | Mobile   | ext_touch_ch           | ext/touch/core/am_primitives.h | signals=[none]
@@ -194,21 +194,21 @@ Description: Module-level mutable .bss/.data static state, registries, global ca
      278 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_metal_meta.c | signals=[bss/data_static(3)]
      269 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_wasm.c | signals=[bss/data_static(5)]
      259 LOC | ML & GPU | ext_ml_hopper          | ext/ml/hopper/h100_cu_driver.c | signals=[extern_fn/call_indirect,bss/data_static(4),syscall/os/threading,cuda_driver_ffi]
-     236 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_core_seal_whitebox_shim.c | signals=[extern_fn/call_indirect,bss/data_static(16)]
+     236 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_core/c_core_seal_whitebox_shim.c | signals=[extern_fn/call_indirect,bss/data_static(16)]
      224 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_ffi.c | signals=[bss/data_static(4)]
      201 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/w7_bridge.c | signals=[extern_fn/call_indirect,bss/data_static(3),cross_mod_typed_s_link,arch_boot_asm_mmio]
      200 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fixtures/m12_bh6_cuda_flash_xform_test.c | signals=[extern_fn/call_indirect,bss/data_static(5),syscall/os/threading,cuda_driver_ffi]
-     175 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/kernels_bridge.c | signals=[bss/data_static(16)]
-     151 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/posix_fault_test.c | signals=[extern_fn/call_indirect,bss/data_static(2)]
-     145 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness_wasm.c | signals=[bss/data_static(8)]
+     175 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness/kernels_bridge.c | signals=[bss/data_static(16)]
+     151 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_core/posix_fault_test.c | signals=[extern_fn/call_indirect,bss/data_static(2)]
+     145 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness/harness_wasm.c | signals=[bss/data_static(8)]
      130 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/fenv_test.c | signals=[bss/data_static(9),arch_boot_asm_mmio]
-     125 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/tok_bridge.c | signals=[bss/data_static(13)]
+     125 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness/tok_bridge.c | signals=[bss/data_static(13)]
      114 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fixtures/m12_planrun_r16_unit.c | signals=[extern_fn/call_indirect,bss/data_static(2),syscall/os/threading,cuda_driver_ffi]
-     108 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/format_bridge.c | signals=[bss/data_static(9)]
+     108 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness/format_bridge.c | signals=[bss/data_static(9)]
       94 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/ampk_jni_test.c | signals=[bss/data_static(3)]
-      86 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_store_wrap_shim.c | signals=[bss/data_static(8)]
+      86 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_core/c_store_wrap_shim.c | signals=[bss/data_static(8)]
       75 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fuzz/w3_path_guard_fuzz.c | signals=[bss/data_static(2)]
-      72 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/r2_mmap_whitebox_shim.c | signals=[extern_fn/call_indirect,bss/data_static(5)]
+      72 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_core/r2_mmap_whitebox_shim.c | signals=[extern_fn/call_indirect,bss/data_static(5)]
 
 --- BLOCKER_SYSCALL_OS_THREADING (24 files, 7,815 LOC) ---
 Description: --allow-syscall / POSIX/Linux/Mach/Win32/pthread/mmap/driver FFI calls
@@ -256,7 +256,7 @@ Description: Missing extern-fn / call-indirect C callbacks, variadic FFI, dlsym 
      282 LOC | ML & GPU | ext_ml_root_c          | ext/ml/mock_libcublas.c | signals=[extern_fn/call_indirect,syscall/os/threading,cuda_driver_ffi]
      223 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_rt_internal.h | signals=[extern_fn/call_indirect]
      193 LOC | Mobile   | ext_media_mobile_ch    | ext/media_mobile/core/amm_core.h | signals=[extern_fn/call_indirect]
-     178 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/dispatch_bridge.c | signals=[extern_fn/call_indirect]
+     178 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness/dispatch_bridge.c | signals=[extern_fn/call_indirect]
      165 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/native/adsp_os_media_gate.h | signals=[extern_fn/call_indirect]
      152 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/windows/adsp_wasapi.h | signals=[extern_fn/call_indirect]
      120 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_metal.h | signals=[extern_fn/call_indirect]
@@ -542,13 +542,13 @@ SECTION 4: NON-C HOST / SDK / SCRIPT / JS FLOOR (205 FILES, 65,398 LOC)
       1118 LOC | .mjs   | Quality     | tests/web/desktop_e2e_shim.mjs
        298 LOC | .mjs   | Quality     | tests/browser/browser_demo_race_shim.mjs
        262 LOC | .mjs   | Quality     | tests/audio_rt/web_worklet_shim.mjs
-       251 LOC | .mjs   | Quality     | tests/ml_mobile/wasm_protocol_shim.mjs
+       251 LOC | .mjs   | Quality     | tests/ml_mobile/harness/wasm_protocol_shim.mjs
        219 LOC | .mjs   | Quality     | tests/db_mobile/web_sdk_shim.mjs
        219 LOC | .mjs   | Quality     | tests/touch_kit/web_adapter_shim.mjs
        198 LOC | .mjs   | Quality     | tests/touch/test_touch_dev_push_web.mjs
        187 LOC | .mjs   | Quality     | tests/audio_rt/web_worklet_browser_shim.mjs
-       166 LOC | .mjs   | Quality     | tests/ml_mobile/w7_wasm_shim.mjs
-       106 LOC | .js    | Quality     | tests/ml_mobile/wasm_harness.js
+       166 LOC | .mjs   | Quality     | tests/ml_mobile/harness/w7_wasm_shim.mjs
+       106 LOC | .js    | Quality     | tests/ml_mobile/harness/wasm_harness.js
         65 LOC | .mjs   | Quality     | tests/audio_rt/wasm_oracle_shim.mjs
         38 LOC | .mjs   | Quality     | tests/multi_target/exact_markdown_poc/wasm_parity_shim.mjs
         33 LOC | .mjs   | Quality     | tests/web/slice_w_host_shim.mjs

@@ -1,0 +1,209 @@
+;;; tests/audio_rt/dsp/ns_test.aln -- Wave 4 Slice 3 pure unit & 3-backend audit suite for WebRTC NoiseSuppressor (W8).
+;;; Verifies 16 kHz, 32 kHz (2-band QMF), and 48 kHz (3-band polyphase DCT) across all three backends
+;;; (`emit-c11`, `emit-wasm` + `wasm_audit`, `emit-a64-elf`/`macho` + `a64_audit`), stationary noise suppression,
+;;; and adversarial NaN/Inf/subnormal finiteness. Pure (`--strict-types --caps none -O2`).
+(import result :as res)
+(import ml.math_pure :as mp)
+(import audio_rt.ir :as ir)
+(import audio_rt.f32_exact :as fe)
+(import audio_rt.sched :as sc)
+(import audio_rt.eval :as ev)
+(import audio_rt.nodes_ns :as nns)
+(import audio_rt.nodes_ns_bands :as nsb)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.wasm_audit :as wa)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt.obj_macho :as om)
+(import audio_rt_test_helpers :only (first-fail))
+
+;; Deterministic noisy block of length `n` (`rng` state `s0`).
+(def- noise-blk ((i i64) (n i64) (s i64) (acc (list f64))) -> (pair (list f64) i64)
+  (if (fx>= i n)
+    (cons (reverse acc) s)
+    (let* ((x1 (fxand (fxxor s (fxshl s 13)) 4294967295))
+           (x2 (fxxor x1 (fxshr x1 17)))
+           (x3 (fxand (fxxor x2 (fxshl x2 5)) 4294967295))
+           (u (f64* 0.05 (f64- (f64* (f64/ (f64 x3) 4294967296.0) 2.0) 1.0))))
+      (noise-blk (fx+ i 1) n x3 (cons u acc)))))
+
+;; Sum of squares of a list, returning `-1.0` if any sample is non-finite.
+(def- list-energy ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc
+    (let ((v (car xs)))
+      (if (not (f64= (f64- v v) 0.0)) -1.0 (list-energy (cdr xs) (f64+ acc (f64* v v)))))))
+
+;; True when `sr` passes `program-violations`, C11, Wasm + `wasm_audit`, and AArch64 ELF/Mach-O + `a64_audit`.
+(def- check-ns-backends ((sr i64)) -> bool
+  (let ((pf (nns/w8-ns-program sr 2 t))
+        (pu (nns/w8-ns-program sr 2 nil)))
+    (and (null (sc/program-violations pf))
+         (null (sc/program-violations pu))
+         (match (c11/emit-c11 pf) ((res/Ok _) t) (_ nil))
+         (match (ew/emit-wasm pu nil) ((res/Ok wb) (null (wa/audit-wasm pu nil wb))) (_ nil))
+         (match (ea/emit-a64-elf pf) ((res/Ok _) t) (_ nil))
+         (match (ea/emit-a64-macho pf (om/PLAT-MACOS)) ((res/Ok _) t) (_ nil)))))
+
+;; Run `n-blks` noisy 10 ms blocks through 16 kHz NS, returning `(in-energy . out-energy)` of final block.
+(def- run-ns-noise ((p sc/Program) (st sc/SchedState) (blk i64) (n-blks i64) (rng i64)) -> (pair f64 f64)
+  (let* ((nb (noise-blk 0 160 rng nil))
+         (o (sc/sched-process p st (list (car nb)) 160)))
+    (if (fx>= (fx+ blk 1) n-blks)
+      (cons (list-energy (car nb) 0.0) (list-energy (nth 0 (sc/schedout-outs o)) 0.0))
+      (run-ns-noise p (sc/schedout-state o) (fx+ blk 1) n-blks (cdr nb)))))
+
+;; 1. All 3 rates (16, 32, 48 kHz) compile cleanly and pass all 3 backends & decoded audits.
+(def- t-ns-backends () -> bool
+  (and (check-ns-backends 16000)
+       (check-ns-backends 32000)
+       (check-ns-backends 48000)))
+
+;; 2. Stationary noise is attenuated (> 6 dB energy drop after warmup) and adversarial NaN/Inf stays finite.
+(def- t-ns-functional () -> bool
+  (let* ((p (nns/w8-ns-program 16000 3 t))
+         (st0 (cdr (sc/sched-init p (sc/sched-empty p) 16000)))
+         (en (run-ns-noise p st0 0 15 2463534242))
+         (in-e (car en)) (out-e (cdr en))
+         (bad (append (list (f64/ 0.0 0.0) (f64/ 1.0 0.0) (f64/ -1.0 0.0) 1.0e-42)
+                      (car (noise-blk 0 156 999 nil))))
+         (ob (sc/sched-process p st0 (list bad) 160))
+         (ob2 (sc/sched-process p (sc/schedout-state ob) (list (car (noise-blk 0 160 1234 nil))) 160))
+         (be (list-energy (nth 0 (sc/schedout-outs ob2)) 0.0)))
+    (and (f64> in-e 0.01)
+         (not (f64< out-e 0.0))
+         (f64< out-e (f64* 0.25 in-e))
+         (not (f64< be 0.0)))))
+
+;; Repeat constant sample `v` `n` times.
+(def- const-blk ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (const-blk (fx- n 1) v (cons v acc))))
+
+;; Run `k` identical blocks through `p` starting at `st`.
+(def- run-const-blks ((p sc/Program) (st sc/SchedState) (k i64) (blk (list f64))) -> sc/SchedState
+  (if (fx<= k 0) st
+    (run-const-blks p (sc/schedout-state (sc/sched-process p st (list blk) 160)) (fx- k 1) blk)))
+
+;; True when every `ns_wfilt` bin is finite and within `[min-g, 1.0]`.
+(def- wfilt-bounded-p ((v (vec ev/Val)) (i i64) (min-g f64)) -> bool
+  (if (fx>= i (len v))
+    t
+    (let ((x (match (at v i) ((ev/VF f) f) (_ -1.0))))
+      (and (f64= (f64- x x) 0.0) (not (f64< x min-g)) (not (f64> x 1.0))
+           (wfilt-bounded-p v (fx+ i 1) min-g)))))
+
+;; 3. Extreme finite impulses (`1e20`, `1e31`, `1e33`) keep outputs finite and `ns_wfilt` within `[min_g, 1.0]`.
+(def- t-ns-extreme-finite () -> bool
+  (let* ((p (nns/w8-ns-program 16000 1 t))
+         (st0 (cdr (sc/sched-init p (sc/sched-empty p) 16000)))
+         (st1 (run-const-blks p st0 52 (const-blk 160 1.0e-5 nil)))
+         (o1 (sc/sched-process p st1 (list (const-blk 160 1.0e20 nil)) 160))
+         (o2 (sc/sched-process p (sc/schedout-state o1) (list (const-blk 160 1.0e31 nil)) 160))
+         (o3 (sc/sched-process p (sc/schedout-state o2) (list (const-blk 160 1.0e33 nil)) 160))
+         (e1 (list-energy (nth 0 (sc/schedout-outs o1)) 0.0))
+         (e2 (list-energy (nth 0 (sc/schedout-outs o2)) 0.0))
+         (e3 (list-energy (nth 0 (sc/schedout-outs o3)) 0.0))
+         (wf (ev/slab-get (sc/schedstate-slab (sc/schedout-state o3)) "ns_wfilt")))
+    (and (f64= (f64- e1 e1) 0.0) (not (f64< e1 0.0))
+         (f64= (f64- e2 e2) 0.0) (not (f64< e2 0.0))
+         (f64= (f64- e3 e3) 0.0) (not (f64< e3 0.0))
+         (not (null wf)) (wfilt-bounded-p wf 0 0.25))))
+
+;; True when every float in region vector `v` equals `0.0`.
+(def- all-zero-vf-p ((v (vec ev/Val)) (i i64)) -> bool
+  (if (fx>= i (len v))
+    t
+    (let ((x (match (at v i) ((ev/VF f) f) (_ 1.0))))
+      (and (f64= x 0.0) (all-zero-vf-p v (fx+ i 1))))))
+
+;; 4. Leading digital silence (`nfr == -1`) never pollutes `ns_winit` or pushes `ns_wfilt` outside `[min_g, 1.0]`.
+(def- t-ns-leading-silence () -> bool
+  (let* ((p (nns/w8-ns-program 16000 2 t))
+         (st0 (cdr (sc/sched-init p (sc/sched-empty p) 16000)))
+         (st1 (run-const-blks p st0 5 (const-blk 160 0.0 nil)))
+         (sl (sc/schedstate-slab st1))
+         (wf (ev/slab-get sl "ns_wfilt"))
+         (wi (ev/slab-get sl "ns_winit")))
+    (and (not (null wf)) (wfilt-bounded-p wf 0 0.089)
+         (not (null wi)) (all-zero-vf-p wi 0))))
+
+;; Fill a `vec` from a list of `ev/Val`.
+(def- fill-const-vec ((v (vec ev/Val)) (i i64) (xs (list ev/Val))) -> (vec ev/Val)
+  (if (null xs) v (fill-const-vec (vec-set v i (car xs)) (fx+ i 1) (cdr xs))))
+
+;; Apply a list of `sc/ConstInit` entries to an evaluation slab.
+(def- apply-const-inits ((sl ev/Slab) (cs (list sc/ConstInit))) -> ev/Slab
+  (if (null cs)
+    sl
+    (let* ((c (car cs))
+           (rn (sc/constinit-region c))
+           (vs (sc/constinit-values c))
+           (v (fill-const-vec (vec-make (len vs) (ev/VF 0.0)) 0 vs)))
+      (apply-const-inits (ev/slab-put sl rn v) (cdr cs)))))
+
+;; 5. ThreeBandFilterBank 48 kHz synthesis isolates single-sample band overflow (no +Inf->NaN cascade into downstream samples).
+(def- t-ns-bands-overflow-guard () -> bool
+  (let* ((regs (append (nsb/ns-bands-const-regions 48000)
+                       (append (nsb/ns-bands-state-regions 48000 "syn" "t")
+                               (list (ir/make-region "b0" (ir/EF32) 160 16 (ir/KState) "syn")
+                                     (ir/make-region "b1" (ir/EF32) 160 16 (ir/KState) "syn")
+                                     (ir/make-region "b2" (ir/EF32) 160 16 (ir/KState) "syn")
+                                     (ir/make-region "full" (ir/EF32) 480 16 (ir/KState) "syn")))))
+         (st (ir/make-step "syn" (ir/SKBlock 1) 0 0
+               (nsb/emit-split-synthesis-48k nil "b0" "b1" "b2" "full" "t")))
+         (k (ir/make-kernel "test_syn" 1 0 0 (list 48000) 4 4 4 nil 1048576 regs (list st)))
+         (sl0 (apply-const-inits (ev/slab-of k) (nsb/ns-bands-const-inits 48000)))
+         (v2 (vec-set (vec-make 160 (ev/VF 1.0)) 0 (ev/VF (fe/f32-round 2.5e38))))
+         (sl1 (ev/slab-put (ev/slab-put (ev/slab-put sl0 "b0" v2) "b1" v2) "b2" v2))
+         (r (res/ok-val (ev/eval-step k st sl1 (ev/make-prims nil nil (map)))))
+         (full (ev/slab-get (ev/run-slab r) "full")))
+    (if (null full)
+      nil
+      (let ((f12 (match (at full 12) ((ev/VF x) x) (_ 0.0))))
+        (and (f64= (f64- f12 f12) 0.0) (f64> (if (f64< f12 0.0) (f64- 0.0 f12) f12) 0.01))))))
+
+;; Maximum absolute sample value in `xs` (`-1.0` if any sample is non-finite).
+(def- list-max-abs ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc
+    (let ((v (car xs)))
+      (if (not (f64= (f64- v v) 0.0)) -1.0
+        (let ((av (if (f64< v 0.0) (f64- 0.0 v) v)))
+          (list-max-abs (cdr xs) (if (f64> av acc) av acc)))))))
+
+;; 6. Tiny nonzero input (`2^-95` = `0x10000000`, whose scaled square underflows to `0.0`) skips `Analyze`
+;; (`nfr` stays `-1`) while still advancing `Process` so block 2 and trailing silence emit finite nonzero output.
+(def- t-ns-tiny-underflow () -> bool
+  (let* ((p (nns/w8-ns-program 16000 2 t))
+         (st0 (cdr (sc/sched-init p (sc/sched-empty p) 16000)))
+         (tiny (fe/f32-of-bits 268435456))
+         (o1 (sc/sched-process p st0 (list (const-blk 160 tiny nil)) 160))
+         (o2 (sc/sched-process p (sc/schedout-state o1) (list (const-blk 160 tiny nil)) 160))
+         (o3 (sc/sched-process p (sc/schedout-state o2) (list (const-blk 160 0.0 nil)) 160))
+         (m2 (list-max-abs (nth 0 (sc/schedout-outs o2)) 0.0))
+         (m3 (list-max-abs (nth 0 (sc/schedout-outs o3)) 0.0))
+         (meta (ev/slab-get (sc/schedstate-slab (sc/schedout-state o2)) "ns_meta"))
+         (nfr (if (null meta) 99 (match (at meta 0) ((ev/VI i) i) (_ 99)))))
+    (and (= nfr -1) (f64> m2 0.0) (f64> m3 0.0))))
+
+;; 7. Large finite DC impulse (`1e20`, where `re[0]^2` overflows f32) keeps `ns_sig[0]` finite via `abs(re)`
+;; and recovers cleanly to finite nonzero output on a subsequent normal noisy block.
+(def- t-ns-dc-nyquist-overflow-recovery () -> bool
+  (let* ((p (nns/w8-ns-program 16000 2 t))
+         (st0 (cdr (sc/sched-init p (sc/sched-empty p) 16000)))
+         (o1 (sc/sched-process p st0 (list (const-blk 160 1.0e20 nil)) 160))
+         (sl1 (sc/schedstate-slab (sc/schedout-state o1)))
+         (sig1 (ev/slab-get sl1 "ns_sig"))
+         (s0 (if (null sig1) -1.0 (match (at sig1 0) ((ev/VF x) x) (_ -1.0))))
+         (o2 (sc/sched-process p (sc/schedout-state o1) (list (car (noise-blk 0 160 4242 nil))) 160))
+         (o3 (sc/sched-process p (sc/schedout-state o2) (list (car (noise-blk 0 160 4243 nil))) 160))
+         (e2 (list-energy (nth 0 (sc/schedout-outs o2)) 0.0))
+         (e3 (list-energy (nth 0 (sc/schedout-outs o3)) 0.0))
+         (wf (ev/slab-get (sc/schedstate-slab (sc/schedout-state o3)) "ns_wfilt")))
+    (and (f64= (f64- s0 s0) 0.0) (f64> s0 1.0e20)
+         (not (f64< e2 0.0)) (f64> e3 0.0)
+         (not (null wf)) (wfilt-bounded-p wf 0 0.089))))
+
+;; Main entry point.
+(def main () -> i64
+  (first-fail (list (t-ns-backends) (t-ns-functional) (t-ns-extreme-finite)
+                    (t-ns-leading-silence) (t-ns-bands-overflow-guard)
+                    (t-ns-tiny-underflow) (t-ns-dc-nyquist-overflow-recovery)) 1))

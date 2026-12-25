@@ -1,0 +1,556 @@
+;;; tests/ml_mobile/harness/rt_guard_test.aln -- Pure-Alien guard-page kernel verification harness
+;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3 and 10.2). Places every kernel input, activation
+;;; pointer array, and output flush against a PROT_NONE guard page and compares bit-for-bit with
+;;; the scalar tier on both hosted native (x86-64/AArch64) and freestanding zero-libc AArch64.
+
+(import rt_guard_common :as g)
+(import rt_guard_rg :as rg)
+
+;; Return floor(log2(mag)) for positive integer mag >= 1.
+(def- msb-i64 ((mag i64) (k i64)) -> i64
+  (if (fx<= mag 1) k (msb-i64 (fxshr mag 1) (fx+ k 1))))
+
+;; Encode exact dyadic rational num / 16 (|num| <= 7840) into its 0-ULP IEEE binary32 bit pattern.
+(def- dyadic16-f32-bits ((num i64)) -> i64
+  (if (fx= num 0)
+    0
+    (let* ((sign (if (fx< num 0) 2147483648 0))
+           (mag (if (fx< num 0) (fx- 0 num) num))
+           (k (msb-i64 mag 0))
+           (e (fx+ k 123))
+           (m (fxand (fxshl mag (fx- 23 k)) 8388607)))
+      (fx+ sign (fx+ (fxshl e 23) m)))))
+
+;; Compute independent exact binary32 bits of dot(val_f32(., n), val_f32(., n+1)) over 0..n-1.
+(def- dot-f32-ref-num ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((a (fx- (mod (fx+ (fx* i 37) (fx* n 11)) 29) 14))
+          (b (fx- (mod (fx+ (fx* i 37) (fx* (fx+ n 1) 11)) 29) 14)))
+      (dot-f32-ref-num (fx+ i 1) n (fx+ acc (fx* a b))))))
+
+;; Check f32 dots of every length n = 1..40 against both scalar and an independent exact reference.
+(def- check-dots-loop ((tr int) (ref int) (n i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx> n 40)
+    bad
+    (let ((x (g/c-guarded (fx* 4 n)))
+          (y (g/c-guarded (fx* 4 n))))
+      (if (or (= x 0) (= y 0))
+        (progn (g/free-guarded (list (cons y (fx* 4 n)) (cons x (fx* 4 n)))) (fx+ bad (g/fail-at "allocation" n)))
+        (progn
+          (g/fill-val-f32 x 0 n n)
+          (g/fill-val-f32 y 0 n (fx+ n 1))
+          (let* ((got (g/c-dot1 tr 0 x y n))
+                 (sc (g/c-dot1 ref 0 x y n))
+                 (exact (dyadic16-f32-bits (dot-f32-ref-num 0 n 0)))
+                 (nbad (if (and (fx= got sc) (fx= got exact)) bad (fx+ bad (g/fail-at "dot_f32" n)))))
+            (g/free-guarded (list (cons y (fx* 4 n)) (cons x (fx* 4 n))))
+            (check-dots-loop tr ref (fx+ n 1) nbad)))))))
+
+;; Check zero-length scalar/L0/L1/L3 calls with pointers at a PROT_NONE guard page and NULL.
+(def- check-zero-len-core ((tr int) (guard int) (o8 int) (o4 int)) -> i64 (!io !ffi)
+  (let* ((b0 (if (fx= (g/c-quant-a8-32 tr guard 0 guard) 0) 0 (g/fail-at "quant k=0" 0)))
+         (b1 (fx+ b0 (if (fx= (g/c-quant-a8-32 tr 0 0 0) 0) 0 (g/fail-at "quant null k=0" 0))))
+         (b2 (fx+ b1 (if (fx= (g/c-quant-a8-256 tr guard 0 guard) 0) 0 (g/fail-at "quant256 k=0" 0))))
+         (b3 (fx+ b2 (if (fx= (g/c-quant-a8-256 tr 0 0 0) 0) 0 (g/fail-at "quant256 null k=0" 0))))
+         (b4 (fx+ b3 (if (fx= (g/c-dot1 tr 1 guard guard 0) 0) 0 (g/fail-at "dot_q8_0 nb=0" 0))))
+         (b5 (fx+ b4 (if (fx= (g/c-dot1 tr 1 0 0 0) 0) 0 (g/fail-at "dot_q8_0 null nb=0" 0))))
+         (b6 (fx+ b5 (if (fx= (g/c-dot1 tr 2 guard guard 0) 0) 0 (g/fail-at "dot_q4_0 nb=0" 0))))
+         (b7 (fx+ b6 (if (fx= (g/c-dot1 tr 2 0 0 0) 0) 0 (g/fail-at "dot_q4_0 null nb=0" 0))))
+         (_ (g/c-dot-l1 tr 0 guard guard guard 0 o8))
+         (_ (g/c-dot-l1 tr 1 guard guard guard 0 o4))
+         (b8 (g/chk-u32-zero-refill o8 0 0 4 "l1 q8 nb=0" (g/k-f32-one) b7))
+         (b9 (g/chk-u32-zero-refill o4 0 0 4 "l1 q4 nb=0" (g/k-f32-one) b8))
+         (_ (g/c-dot-l1 tr 0 0 0 0 0 o8))
+         (_ (g/c-dot-l1 tr 1 0 0 0 0 o4))
+         (b10 (g/chk-u32-zero-refill o8 0 0 4 "l1 q8 null nb=0" (g/k-f32-one) b9))
+         (b11 (g/chk-u32-zero-refill o4 0 0 4 "l1 q4 null nb=0" (g/k-f32-one) b10))
+         (b12 (fx+ b11 (if (fx= (g/c-dot1 tr 3 guard guard 0) 0) 0 (g/fail-at "dot_q4_k nb=0" 0))))
+         (b13 (fx+ b12 (if (fx= (g/c-dot1 tr 3 0 0 0) 0) 0 (g/fail-at "dot_q4_k null nb=0" 0))))
+         (b14 (fx+ b13 (if (fx= (g/c-dot-l3 tr 0 guard guard guard 0) 0) 0 (g/fail-at "dot_q4_k_l3 nb=0" 0))))
+         (b15 (fx+ b14 (if (fx= (g/c-dot-l3 tr 0 0 0 0 0) 0) 0 (g/fail-at "dot_q4_k_l3 null nb=0" 0))))
+         (b16 (fx+ b15 (if (fx= (g/c-dot1 tr 4 guard guard 0) 0) 0 (g/fail-at "dot_q6_k nb=0" 0))))
+         (b17 (fx+ b16 (if (fx= (g/c-dot1 tr 4 0 0 0) 0) 0 (g/fail-at "dot_q6_k null nb=0" 0))))
+         (b18 (fx+ b17 (if (fx= (g/c-dot-l3 tr 1 guard guard guard 0) 0) 0 (g/fail-at "dot_q6_k_l3 nb=0" 0)))))
+    (fx+ b18 (if (fx= (g/c-dot-l3 tr 1 0 0 0 0) 0) 0 (g/fail-at "dot_q6_k_l3 null nb=0" 0)))))
+
+;; Check zero-length multi-token, 4-row, L2_rg, dot_f32, and size_t wraparound guard contracts.
+(def- check-zero-len-mt ((tr int) (guard int) (ap int) (o8 int) (o4 int) (bad i64)) -> i64 (!io !ffi)
+  (g/c-dot-mt tr 0 guard guard ap 0 2 guard)
+  (g/c-dot-mt tr 0 0 0 0 0 2 0)
+  (g/c-dot-mt tr 0 guard guard guard 2 0 o8)
+  (let* ((b1 (g/chk-u32-zero-refill o8 0 0 8 "l1_mt nb=0" (g/k-f32-one) bad))
+         (_ (g/c-dot-mt tr 1 guard guard ap 0 2 guard))
+         (_ (g/c-dot-mt tr 1 0 0 0 0 2 0))
+         (_ (g/c-dot-mt tr 1 guard guard guard 2 0 (ffi-ptr-add o4 32)))
+         (b2 (g/chk-u32-zero-refill o4 32 0 8 "l1q4_mt nb=0" (g/k-f32-one) b1))
+         (_ (g/c-dot-qk-mt tr 0 guard 16 guard 128 ap 0 2 guard))
+         (_ (g/c-dot-qk-mt tr 0 0 16 0 128 0 2 0 o4))
+         (_ (g/c-dot-qk-mt tr 1 guard 18 guard 192 ap 0 2 guard))
+         (_ (g/c-dot-qk-mt tr 1 0 18 0 192 0 2 0 (ffi-ptr-add o4 8)))
+         (b3 (g/chk-u32-zero-refill o4 0 0 4 "qk_mt nb=0" (g/k-f32-one) b2))
+         (b4 (if (fx= (g/c-has-op tr 0) 0)
+               b3
+               (progn
+                 (g/c-dot-qk-4r tr 0 guard 16 32 guard 128 256 0 ap 8 2 guard)
+                 (g/c-dot-qk-4r tr 0 guard 16 32 guard 128 256 2 ap 0 2 guard)
+                 (g/fill-u32 o4 0 16 (g/k-f32-one))
+                 (g/c-dot-qk-4r tr 0 0 16 32 0 128 256 2 0 2 0 o4)
+                 (g/chk-u32-zero-refill o4 0 0 16 "q4k_4r nb=0" (g/k-f32-one) b3))))
+         (b5 (if (fx= (g/c-has-op tr 1) 0)
+               b4
+               (progn
+                 (g/c-dot-qk-4r tr 1 guard 18 36 guard 192 384 0 ap 8 2 guard)
+                 (g/c-dot-qk-4r tr 1 guard 18 36 guard 192 384 2 ap 0 2 guard)
+                 (g/fill-u32 o4 0 16 (g/k-f32-one))
+                 (g/c-dot-qk-4r tr 1 0 18 36 0 192 384 2 0 2 0 o4)
+                 (g/chk-u32-zero-refill o4 0 0 16 "q6k_4r nb=0" (g/k-f32-one) b4))))
+         (b6 (if (fx= (g/c-has-op tr 2) 0)
+               b5
+               (progn
+                 (g/c-dot-q8-l2-rg tr guard guard 512 32 0 ap 4 2 guard)
+                 (g/c-dot-q8-l2-rg tr guard guard 512 32 2 ap 0 2 guard)
+                 (g/fill-u32 o8 0 64 (g/k-f32-one))
+                 (g/c-dot-q8-l2-rg tr 0 0 512 32 2 0 4 0 o8)
+                 (g/chk-u32-zero-refill o8 0 0 64 "q8_l2_rg nb=0" (g/k-f32-one) b5))))
+         (_ (g/c-dot-mt tr 2 guard guard ap 0 2 guard))
+         (_ (g/c-dot-mt tr 3 guard guard ap 0 2 guard))
+         (_ (g/c-dot-mt tr 2 0 0 0 0 2 0))
+         (_ (g/c-dot-mt tr 3 0 0 0 0 2 0))
+         (_ (g/c-dot-mt tr 2 guard guard guard 2 0 o8))
+         (_ (g/c-dot-mt tr 3 guard guard guard 2 0 o4))
+         (b7 (g/chk-u32-zero-refill o8 0 0 16 "l2 q8 nb=0" (g/k-f32-one) b6))
+         (b8 (g/chk-u32-zero-refill o4 0 0 16 "l2 q4 nb=0" (g/k-f32-one) b7))
+         (_ (g/c-dot-mt tr 2 0 0 0 9 0 o8))
+         (_ (g/c-dot-mt tr 3 0 0 0 9 0 o4))
+         (b9 (g/chk-u32-zero-refill o8 0 0 72 "l2 q8 null m=9 nb=0" 0 b8))
+         (b10 (g/chk-u32-zero-refill o4 0 0 72 "l2 q4 null m=9 nb=0" 0 b9))
+         (b11 (fx+ b10 (if (fx= (g/c-dot1 tr 0 guard guard 0) 0) 0 (g/fail-at "dot_f32 n=0" 0))))
+         (b12 (fx+ b11 (if (fx= (g/c-dot1 tr 0 0 0 0) 0) 0 (g/fail-at "dot_f32 null n=0" 0))))
+         (b13 (fx+ b12 (if (= (g/c-guarded (g/k-u64-max)) 0) 0 (g/fail-at "wrap" 0)))))
+    (fx+ b13 (if (= (g/c-guarded-lead (g/k-u64-max)) 0) 0 (g/fail-at "wrap_lead" 0)))))
+
+;; Check all zero-length guard-page & NULL contracts across every kernel entry point.
+(def- check-zero-len ((tr int)) -> i64 (!io !ffi)
+  (let* ((guard (g/c-guarded 0))
+         (ap (g/c-guarded 16))
+         (o8 (g/c-guarded 288))
+         (o4 (g/c-guarded 288))
+         (res
+           (if (or (= guard 0) (= ap 0) (= o8 0) (= o4 0))
+             (g/fail-at "allocation" 0)
+             (progn
+               (ffi-write-ptr ap 0 guard)
+               (ffi-write-ptr ap 8 guard)
+               (g/fill-u32 o8 0 72 (g/k-f32-one))
+               (g/fill-u32 o4 0 72 (g/k-f32-one))
+               (check-zero-len-mt tr guard ap o8 o4 (check-zero-len-core tr guard o8 o4))))))
+    (g/free-guarded (list (cons o4 288) (cons o8 288) (cons ap 16) (cons guard 0)))
+    res))
+
+;; Set Q8_0/Q4_0 L0 scales (0x3C00 / 0x3800) for blocks 0..nb-1.
+(def- init-w8-w4-scales ((w8 int) (w4 int) (b i64) (nb i64)) -> i64 !ffi
+  (if (fx>= b nb)
+    0
+    (progn
+      (ffi-write-u16 w8 (fx* b (g/k-q8-0)) 15360)
+      (ffi-write-u16 w4 (fx* b (g/k-q4-0)) 14336)
+      (init-w8-w4-scales w8 w4 (fx+ b 1) nb))))
+
+;; Fill L1/L2 f16 scale array of length cnt using ((i % md) - subv) * 0.125f.
+(def- init-mod-f16 ((dst int) (tmp4 int) (md i64) (subv i64) (i i64) (cnt i64)) -> i64 !ffi
+  (if (fx>= i cnt)
+    0
+    (let ((h (g/f64-to-f16-bits (f64* (f64 (fx- (mod i md) subv)) 0.125) tmp4)))
+      (ffi-write-u16 dst (fx* i 2) h)
+      (init-mod-f16 dst tmp4 md subv (fx+ i 1) cnt))))
+
+;; Allocate and quantize 9 distinct guarded A8_32 tokens into pointer array toks9.
+(def- mk-blocks-toks9 ((ref int) (x int) (toks9 int) (nb i64) (k i64) (tk i64)) -> bool !ffi
+  (if (fx>= tk 9)
+    t
+    (let ((tb (g/c-guarded (fx* (g/k-a8-32) nb))))
+      (if (= tb 0)
+        nil
+        (progn
+          (ffi-write-ptr toks9 (fx* tk 8) tb)
+          (g/fill-val-f32 x 0 k (fx+ (fx* nb 17) (fx+ tk 1)))
+          (g/c-quant-a8-32 ref x k tb)
+          (mk-blocks-toks9 ref x toks9 nb k (fx+ tk 1)))))))
+
+;; Sweep m in {1, 2, 3, 5, 8, 9} for guarded L1_mt & L2 Q8_0/Q4_0 kernels.
+(def- chk-blocks-ms ((tr int) (ref int) (l1q8 int) (l1q4 int) (l1s int) (l2q8 int) (l2q4 int) (l2s int)
+                     (toks9 int) (nb i64) (ro8 int) (ro4 int) (rl1 int) (rl1q4 int) (ms (list i64)) (bad i64)) -> i64 (!io !ffi)
+  (if (null ms)
+    bad
+    (let* ((m (car ms))
+           (ap (g/c-guarded (fx* m 8)))
+           (go8 (g/c-guarded (fx* 32 m)))
+           (go4 (g/c-guarded (fx* 32 m)))
+           (gl1 (g/c-guarded (fx* 16 m)))
+           (gl1q4 (g/c-guarded (fx* 16 m))))
+      (if (or (= ap 0) (= go8 0) (= go4 0) (= gl1 0) (= gl1q4 0))
+        (progn
+          (g/free-guarded (list (cons gl1q4 (fx* 16 m)) (cons gl1 (fx* 16 m))
+                                (cons go4 (fx* 32 m)) (cons go8 (fx* 32 m)) (cons ap (fx* m 8))))
+          (fx+ bad (g/fail-at "l2 alloc" m)))
+        (progn
+          (g/copy-ptrs ap toks9 0 m)
+          (g/c-dot-mt tr 0 l1q8 l1s ap m nb gl1)
+          (g/c-dot-mt ref 0 l1q8 l1s ap m nb rl1)
+          (g/c-dot-mt tr 1 l1q4 l1s ap m nb gl1q4)
+          (g/c-dot-mt ref 1 l1q4 l1s ap m nb rl1q4)
+          (let* ((b1 (if (g/eq-u32-span gl1 0 rl1 0 0 (fx* 4 m)) bad (fx+ bad (g/fail-at "dot_q8_0_l1_mt" m))))
+                 (b2 (if (g/eq-u32-span gl1q4 0 rl1q4 0 0 (fx* 4 m)) b1 (fx+ b1 (g/fail-at "dot_q4_0_l1_mt" m))))
+                 (_ (g/c-dot-mt tr 2 l2q8 l2s ap m nb go8))
+                 (_ (g/c-dot-mt ref 2 l2q8 l2s ap m nb ro8))
+                 (_ (g/c-dot-mt tr 3 l2q4 l2s ap m nb go4))
+                 (_ (g/c-dot-mt ref 3 l2q4 l2s ap m nb ro4))
+                 (b3 (if (g/eq-u32-span go8 0 ro8 0 0 (fx* 8 m)) b2 (fx+ b2 (g/fail-at "dot_q8_0_l2" m))))
+                 (b4 (if (g/eq-u32-span go4 0 ro4 0 0 (fx* 8 m)) b3 (fx+ b3 (g/fail-at "dot_q4_0_l2" m)))))
+            (g/free-guarded (list (cons gl1q4 (fx* 16 m)) (cons gl1 (fx* 16 m))
+                                  (cons go4 (fx* 32 m)) (cons go8 (fx* 32 m)) (cons ap (fx* m 8))))
+            (chk-blocks-ms tr ref l1q8 l1q4 l1s l2q8 l2q4 l2s toks9 nb ro8 ro4 rl1 rl1q4 (cdr ms) b4)))))))
+
+;; Check 4-lane L1 outputs against scalar.
+(def- chk-l1-4 ((l1o8 int) (l1r8 int) (l1o4 int) (l1r4 int) (nb i64) (j i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx>= j 4)
+    bad
+    (let* ((b1 (if (fx= (ffi-read-u32 l1o8 (fx* j 4)) (ffi-read-u32 l1r8 (fx* j 4))) bad (fx+ bad (g/fail-at "dot_q8_0_l1" nb))))
+           (b2 (if (fx= (ffi-read-u32 l1o4 (fx* j 4)) (ffi-read-u32 l1r4 (fx* j 4))) b1 (fx+ b1 (g/fail-at "dot_q4_0_l1" nb)))))
+      (chk-l1-4 l1o8 l1r8 l1o4 l1r4 nb (fx+ j 1) b2))))
+
+;; Check A8_32 + Q8_0/Q4_0 L0, L1, L1_mt, and L2 for nb = 1..3 at trailing guard pages.
+(def- check-blocks-loop ((tr int) (ref int) (refb int) (toks9 int) (tmp4 int)
+                         (l1r8 int) (l1r4 int) (ro8 int) (ro4 int) (rl1 int) (rl1q4 int) (nb i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx> nb 3)
+    bad
+    (let* ((k (fx* 32 nb))
+           (x (g/c-guarded (fx* 4 k)))
+           (out (g/c-guarded (fx* (g/k-a8-32) nb)))
+           (w8 (g/c-guarded (fx* (g/k-q8-0) nb)))
+           (w4 (g/c-guarded (fx* (g/k-q4-0) nb)))
+           (l1q8 (g/c-guarded (fx* nb 128)))
+           (l1q4 (g/c-guarded (fx* nb 64)))
+           (l1s (g/c-guarded (fx* nb 8)))
+           (l2q8 (g/c-guarded (fx* nb 256)))
+           (l2q4 (g/c-guarded (fx* nb 128)))
+           (l2s (g/c-guarded (fx* nb 16)))
+           (l1o8 (g/c-guarded 16))
+           (l1o4 (g/c-guarded 16)))
+      (if (or (= x 0) (= out 0) (= w8 0) (= w4 0) (= l1q8 0) (= l1q4 0) (= l1s 0)
+              (= l2q8 0) (= l2q4 0) (= l2s 0) (= l1o8 0) (= l1o4 0))
+        (progn
+          (g/free-guarded (list (cons l1o4 16) (cons l1o8 16) (cons l2s (fx* nb 16)) (cons l2q4 (fx* nb 128))
+                                (cons l2q8 (fx* nb 256)) (cons l1s (fx* nb 8)) (cons l1q4 (fx* nb 64))
+                                (cons l1q8 (fx* nb 128)) (cons w4 (fx* (g/k-q4-0) nb)) (cons w8 (fx* (g/k-q8-0) nb))
+                                (cons out (fx* (g/k-a8-32) nb)) (cons x (fx* 4 k))))
+          (fx+ bad (g/fail-at "allocation" nb)))
+        (progn
+          (g/fill-val-f32 x 0 k nb)
+          (g/fill-bytes-lin w8 0 (fx* (g/k-q8-0) nb) 29 3)
+          (g/fill-bytes-lin w4 0 (fx* (g/k-q4-0) nb) 53 5)
+          (init-w8-w4-scales w8 w4 0 nb)
+          (g/fill-bytes-lin l1q8 0 (fx* nb 128) 13 1)
+          (g/fill-bytes-lin l1q4 0 (fx* nb 64) 23 3)
+          (init-mod-f16 l1s tmp4 7 3 0 (fx* nb 4))
+          (g/fill-bytes-lin l2q8 0 (fx* nb 256) 19 7)
+          (g/fill-bytes-lin l2q4 0 (fx* nb 128) 31 11)
+          (init-mod-f16 l2s tmp4 9 4 0 (fx* nb 8))
+          (let* ((rc (g/c-quant-a8-32 tr x k out))
+                 (rr (g/c-quant-a8-32 ref x k refb))
+                 (b1 (if (fx= rc rr) bad (fx+ bad (g/fail-at "quant status" nb))))
+                 (b2 (if (ffi-memeq out 0 refb 0 (fx* (g/k-a8-32) nb)) b1 (fx+ b1 (g/fail-at "quant bytes" nb))))
+                 (b3 (if (fx= (g/c-dot1 tr 1 w8 out nb) (g/c-dot1 ref 1 w8 refb nb)) b2 (fx+ b2 (g/fail-at "dot_q8_0" nb))))
+                 (b4 (if (fx= (g/c-dot1 tr 2 w4 out nb) (g/c-dot1 ref 2 w4 refb nb)) b3 (fx+ b3 (g/fail-at "dot_q4_0" nb))))
+                 (_ (g/c-dot-l1 tr 0 l1q8 l1s out nb l1o8))
+                 (_ (g/c-dot-l1 ref 0 l1q8 l1s refb nb l1r8))
+                 (_ (g/c-dot-l1 tr 1 l1q4 l1s out nb l1o4))
+                 (_ (g/c-dot-l1 ref 1 l1q4 l1s refb nb l1r4))
+                 (b5 (chk-l1-4 l1o8 l1r8 l1o4 l1r4 nb 0 b4))
+                 (t-ok (mk-blocks-toks9 ref x toks9 nb k 0))
+                 (b6 (if (not t-ok)
+                       (fx+ b5 (g/fail-at "l2 tok alloc" nb))
+                       (chk-blocks-ms tr ref l1q8 l1q4 l1s l2q8 l2q4 l2s toks9 nb ro8 ro4 rl1 rl1q4
+                                      (list 1 2 3 5 8 9) b5))))
+            (g/free-ptr-table toks9 0 9 (fx* (g/k-a8-32) nb))
+            (g/free-guarded (list (cons l1o4 16) (cons l1o8 16) (cons l2s (fx* nb 16)) (cons l2q4 (fx* nb 128))
+                                  (cons l2q8 (fx* nb 256)) (cons l1s (fx* nb 8)) (cons l1q4 (fx* nb 64))
+                                  (cons l1q8 (fx* nb 128)) (cons w4 (fx* (g/k-q4-0) nb)) (cons w8 (fx* (g/k-q8-0) nb))
+                                  (cons out (fx* (g/k-a8-32) nb)) (cons x (fx* 4 k))))
+            (if (not t-ok) b6
+              (check-blocks-loop tr ref refb toks9 tmp4 l1r8 l1r4 ro8 ro4 rl1 rl1q4 (fx+ nb 1) b6))))))))
+
+;; Entry wrapper allocating shared scratch buffers for check-blocks-loop.
+(def- check-blocks ((tr int) (ref int)) -> i64 (!io !ffi)
+  (let* ((tmp4 (g/c-buf-alloc 4))
+         (refb (g/c-guarded (fx* 3 (g/k-a8-32))))
+         (toks9 (g/c-guarded 72))
+         (l1r8 (g/c-guarded 16))
+         (l1r4 (g/c-guarded 16))
+         (ro8 (g/c-guarded 288))
+         (ro4 (g/c-guarded 288))
+         (rl1 (g/c-guarded 144))
+         (rl1q4 (g/c-guarded 144))
+         (res
+           (if (or (= tmp4 0) (= refb 0) (= toks9 0) (= l1r8 0) (= l1r4 0)
+                   (= ro8 0) (= ro4 0) (= rl1 0) (= rl1q4 0))
+             (g/fail-at "blocks scratch alloc" 0)
+             (check-blocks-loop tr ref refb toks9 tmp4 l1r8 l1r4 ro8 ro4 rl1 rl1q4 1 0))))
+    (g/free-guarded (list (cons rl1q4 144) (cons rl1 144) (cons ro4 288) (cons ro8 288)
+                          (cons l1r4 16) (cons l1r8 16) (cons toks9 72) (cons refb (fx* 3 (g/k-a8-32)))))
+    (g/c-buf-free tmp4 4)
+    res))
+
+;; Initialize Q4_K & Q6_K L0 + split L3 buffers across blocks b=0..nb-1.
+(def- init-kq-blocks ((w4k int) (w4kh int) (w4kq int) (w6k int) (w6kh int) (w6kq int) (b i64) (nb i64)) -> i64 !ffi
+  (if (fx>= b nb)
+    0
+    (let ((p4 (ffi-ptr-add w4k (fx* b (g/k-q4k))))
+          (p6 (ffi-ptr-add w6k (fx* b (g/k-q6k)))))
+      (ffi-write-u16 p4 0 14336)
+      (ffi-write-u16 p4 2 13312)
+      (g/fill-bytes-lin p4 4 (g/k-q4k) 41 (fx* b 17))
+      (ffi-memcpy (ffi-ptr-add w4kh (fx* b (g/k-q4k-h))) p4 (g/k-q4k-h))
+      (ffi-memcpy (ffi-ptr-add w4kq (fx* b (g/k-q4k-q))) (ffi-ptr-add p4 (g/k-q4k-h)) (g/k-q4k-q))
+      (g/fill-bytes-lin p6 0 208 23 (fx* b 13))
+      (ffi-write-u16 p6 208 14336)
+      (ffi-memcpy (ffi-ptr-add w6kq (fx* b (g/k-q6k-q))) p6 (g/k-q6k-q))
+      (ffi-memcpy (ffi-ptr-add w6kh (fx* b (g/k-q6k-h))) (ffi-ptr-add p6 (g/k-q6k-q)) (g/k-q6k-h))
+      (init-kq-blocks w4k w4kh w4kq w6k w6kh w6kq (fx+ b 1) nb))))
+
+;; Allocate and quantize 16 distinct guarded A8_256 tokens into pointer array ktoks.
+(def- mk-kq-toks16 ((ref int) (x int) (ktoks int) (nb i64) (k i64) (tk i64)) -> bool !ffi
+  (if (fx>= tk 16)
+    t
+    (let ((tb (g/c-guarded (fx* (g/k-a8-256) nb))))
+      (if (= tb 0)
+        nil
+        (progn
+          (ffi-write-ptr ktoks (fx* tk 8) tb)
+          (g/fill-val-f32 x 0 k (fx+ (fx* nb 19) (fx+ tk 3)))
+          (g/c-quant-a8-256 ref x k tb)
+          (mk-kq-toks16 ref x ktoks nb k (fx+ tk 1)))))))
+
+;; Copy n bytes from src to dst XORing each byte with mask.
+(def- xor-copy ((dst int) (src int) (mask i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-u8 dst i (fxxor (ffi-read-u8 src i) mask))
+      (xor-copy dst src mask (fx+ i 1) n))))
+
+;; Assemble L0 copies for one row r across blocks 0..nb-1 after restoring valid f16 header scales.
+(def- init-kq-4r-row-l0 ((w4kh int) (w4kh4 int) (w4kq4 int) (w4kl0 int)
+                         (w6kh int) (w6kh4 int) (w6kq4 int) (w6kl0 int) (r i64) (b i64) (nb i64)) -> i64 !ffi
+  (if (fx>= b nb)
+    0
+    (let* ((rb (fx+ (fx* r nb) b))
+           (h4 (ffi-ptr-add w4kh4 (fx* rb (g/k-q4k-h))))
+           (q4 (ffi-ptr-add w4kq4 (fx* rb (g/k-q4k-q))))
+           (d4 (ffi-ptr-add w4kl0 (fx* rb (g/k-q4k))))
+           (h6 (ffi-ptr-add w6kh4 (fx* rb (g/k-q6k-h))))
+           (q6 (ffi-ptr-add w6kq4 (fx* rb (g/k-q6k-q))))
+           (d6 (ffi-ptr-add w6kl0 (fx* rb (g/k-q6k)))))
+      (ffi-memcpy h4 (ffi-ptr-add w4kh (fx* b (g/k-q4k-h))) 4)
+      (ffi-memcpy d4 h4 16)
+      (ffi-memcpy (ffi-ptr-add d4 16) q4 128)
+      (ffi-memcpy (ffi-ptr-add h6 16) (ffi-ptr-add w6kh (fx+ (fx* b (g/k-q6k-h)) 16)) 2)
+      (ffi-memcpy d6 q6 192)
+      (ffi-memcpy (ffi-ptr-add d6 192) h6 18)
+      (init-kq-4r-row-l0 w4kh w4kh4 w4kq4 w4kl0 w6kh w6kh4 w6kq4 w6kl0 r (fx+ b 1) nb))))
+
+;; Build all 4 XOR-diversified rows for guarded Q4_K / Q6_K 4r L3 and L0 tests.
+(def- init-kq-4r-rows ((w4kh int) (w4kq int) (w4kh4 int) (w4kq4 int) (w4kl0 int)
+                       (w6kh int) (w6kq int) (w6kh4 int) (w6kq4 int) (w6kl0 int) (nb i64) (r i64)) -> i64 !ffi
+  (if (fx>= r 4)
+    0
+    (let ((nh4 (fx* nb (g/k-q4k-h))) (nq4 (fx* nb (g/k-q4k-q)))
+          (nh6 (fx* nb (g/k-q6k-h))) (nq6 (fx* nb (g/k-q6k-q))))
+      (xor-copy (ffi-ptr-add w4kh4 (fx* r nh4)) w4kh (fxand (fx* r 23) 255) 0 nh4)
+      (xor-copy (ffi-ptr-add w4kq4 (fx* r nq4)) w4kq (fxand (fx* r 41) 255) 0 nq4)
+      (xor-copy (ffi-ptr-add w6kh4 (fx* r nh6)) w6kh (fxand (fx* r 19) 255) 0 nh6)
+      (xor-copy (ffi-ptr-add w6kq4 (fx* r nq6)) w6kq (fxand (fx* r 49) 255) 0 nq6)
+      (init-kq-4r-row-l0 w4kh w4kh4 w4kq4 w4kl0 w6kh w6kh4 w6kq4 w6kl0 r 0 nb)
+      (init-kq-4r-rows w4kh w4kq w4kh4 w4kq4 w4kl0 w6kh w6kq w6kh4 w6kq4 w6kl0 nb (fx+ r 1)))))
+
+;; Verify one 4r L3 + L0 output pair against scalar dot_q{4,6}_k_l3 across r=0..3, tk=0..m-1.
+(def- chk-kq-4r-pair ((ref int) (is-q6 i64) (wh4 int) (wq4 int) (ap int) (m i64) (nb i64)
+                      (gr int) (gl0 int) (r i64) (tk i64) (tag1 str) (tag2 str) (bad i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= r 4) bad)
+    ((fx>= tk m) (chk-kq-4r-pair ref is-q6 wh4 wq4 ap m nb gr gl0 (fx+ r 1) 0 tag1 tag2 bad))
+    (t (let* ((hsz (if (fx= is-q6 0) (g/k-q4k-h) (g/k-q6k-h)))
+              (qsz (if (fx= is-q6 0) (g/k-q4k-q) (g/k-q6k-q)))
+              (refv (g/c-dot-l3 ref is-q6 (ffi-ptr-add wq4 (fx* r (fx* nb qsz)))
+                                (ffi-ptr-add wh4 (fx* r (fx* nb hsz))) (ffi-read-ptr ap (fx* tk 8)) nb))
+              (bo (fx* (fx+ (fx* tk 4) r) 4))
+              (ok1 (fx= (ffi-read-u32 gr bo) refv))
+              (ok2 (fx= (ffi-read-u32 gl0 bo) refv)))
+         (if (or (not ok1) (not ok2))
+           (let* ((b1 (if ok1 bad (fx+ bad (g/fail-at tag1 m))))
+                  (b2 (if ok2 b1 (fx+ b1 (g/fail-at tag2 m)))))
+             (chk-kq-4r-pair ref is-q6 wh4 wq4 ap m nb gr gl0 (fx+ r 1) 0 tag1 tag2 b2))
+           (chk-kq-4r-pair ref is-q6 wh4 wq4 ap m nb gr gl0 r (fx+ tk 1) tag1 tag2 bad))))))
+
+;; Sweep m in {1, 2, 3, 4, 7, 16} for guarded Q4_K/Q6_K MT and 4r (L3 & L0) kernels.
+(def- chk-kq-ms ((tr int) (ref int) (w4kh int) (w4kq int) (w6kh int) (w6kq int)
+                 (w4kh4 int) (w4kq4 int) (w4kl0 int) (w6kh4 int) (w6kq4 int) (w6kl0 int)
+                 (ktoks int) (r4 int) (r6 int) (nb i64) (ms (list i64)) (bad i64)) -> i64 (!io !ffi)
+  (if (null ms)
+    bad
+    (let* ((m (car ms))
+           (ap (g/c-guarded (fx* m 8)))
+           (g4 (g/c-guarded (fx* 4 m)))
+           (g6 (g/c-guarded (fx* 4 m))))
+      (if (or (= ap 0) (= g4 0) (= g6 0))
+        (progn
+          (g/free-guarded (list (cons g6 (fx* 4 m)) (cons g4 (fx* 4 m)) (cons ap (fx* m 8))))
+          (fx+ bad (g/fail-at "kq mt out" m)))
+        (progn
+          (g/copy-ptrs ap ktoks 0 m)
+          (g/c-dot-qk-mt tr 0 w4kh (g/k-q4k-h) w4kq (g/k-q4k-q) ap m nb g4)
+          (g/c-dot-qk-mt ref 0 w4kh (g/k-q4k-h) w4kq (g/k-q4k-q) ap m nb r4)
+          (g/c-dot-qk-mt tr 1 w6kh (g/k-q6k-h) w6kq (g/k-q6k-q) ap m nb g6)
+          (g/c-dot-qk-mt ref 1 w6kh (g/k-q6k-h) w6kq (g/k-q6k-q) ap m nb r6)
+          (let* ((b1 (if (g/eq-u32-span g4 0 r4 0 0 m) bad (fx+ bad (g/fail-at "dot_q4_k_mt" m))))
+                 (b2 (if (g/eq-u32-span g6 0 r6 0 0 m) b1 (fx+ b1 (g/fail-at "dot_q6_k_mt" m))))
+                 (b3 (if (fx= (g/c-has-op tr 0) 0)
+                       b2
+                       (let* ((g4r (g/c-guarded (fx* 16 m))) (g4l0 (g/c-guarded (fx* 16 m)))
+                              (res
+                                (if (or (= g4r 0) (= g4l0 0))
+                                  (fx+ b2 (g/fail-at "q4k 4r out" m))
+                                  (progn
+                                    (g/c-dot-qk-4r tr 0 w4kh4 (g/k-q4k-h) (fx* nb (g/k-q4k-h))
+                                                   w4kq4 (g/k-q4k-q) (fx* nb (g/k-q4k-q)) 1 ap m nb g4r)
+                                    (g/c-dot-qk-4r tr 0 w4kl0 (g/k-q4k) (fx* nb (g/k-q4k))
+                                                   (ffi-ptr-add w4kl0 16) (g/k-q4k) (fx* nb (g/k-q4k)) 1 ap m nb g4l0)
+                                    (chk-kq-4r-pair ref 0 w4kh4 w4kq4 ap m nb g4r g4l0 0 0
+                                                    "dot_q4_k_4r" "dot_q4_k_4r_l0" b2)))))
+                         (g/free-guarded (list (cons g4l0 (fx* 16 m)) (cons g4r (fx* 16 m))))
+                         res)))
+                 (b4 (if (fx= (g/c-has-op tr 1) 0)
+                       b3
+                       (let* ((g6r (g/c-guarded (fx* 16 m))) (g6l0 (g/c-guarded (fx* 16 m)))
+                              (res
+                                (if (or (= g6r 0) (= g6l0 0))
+                                  (fx+ b3 (g/fail-at "q6k 4r out" m))
+                                  (progn
+                                    (g/c-dot-qk-4r tr 1 w6kh4 (g/k-q6k-h) (fx* nb (g/k-q6k-h))
+                                                   w6kq4 (g/k-q6k-q) (fx* nb (g/k-q6k-q)) 1 ap m nb g6r)
+                                    (g/c-dot-qk-4r tr 1 (ffi-ptr-add w6kl0 192) (g/k-q6k) (fx* nb (g/k-q6k))
+                                                   w6kl0 (g/k-q6k) (fx* nb (g/k-q6k)) 1 ap m nb g6l0)
+                                    (chk-kq-4r-pair ref 1 w6kh4 w6kq4 ap m nb g6r g6l0 0 0
+                                                    "dot_q6_k_4r" "dot_q6_k_4r_l0" b3)))))
+                         (g/free-guarded (list (cons g6l0 (fx* 16 m)) (cons g6r (fx* 16 m))))
+                         res))))
+            (g/free-guarded (list (cons g6 (fx* 4 m)) (cons g4 (fx* 4 m)) (cons ap (fx* m 8))))
+            (chk-kq-ms tr ref w4kh w4kq w6kh w6kq w4kh4 w4kq4 w4kl0 w6kh4 w6kq4 w6kl0 ktoks r4 r6 nb (cdr ms) b4)))))))
+
+;; Check A8_256 + Q4_K/Q6_K L0, L3, MT, and 4r for nb = 1..2 at trailing guard pages.
+(def- check-kquants-loop ((tr int) (ref int) (refb int) (ktoks int) (r4 int) (r6 int) (nb i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx> nb 2)
+    bad
+    (let* ((k (fx* 256 nb))
+           (x (g/c-guarded (fx* 4 k)))
+           (out (g/c-guarded (fx* (g/k-a8-256) nb)))
+           (w4k (g/c-guarded (fx* (g/k-q4k) nb)))
+           (w4kq (g/c-guarded (fx* (g/k-q4k-q) nb)))
+           (w4kh (g/c-guarded (fx* (g/k-q4k-h) nb)))
+           (w6k (g/c-guarded (fx* (g/k-q6k) nb)))
+           (w6kq (g/c-guarded (fx* (g/k-q6k-q) nb)))
+           (w6kh (g/c-guarded (fx* (g/k-q6k-h) nb)))
+           (w4kh4 (g/c-guarded (fx* 4 (fx* nb (g/k-q4k-h)))))
+           (w4kq4 (g/c-guarded (fx* 4 (fx* nb (g/k-q4k-q)))))
+           (w6kh4 (g/c-guarded (fx* 4 (fx* nb (g/k-q6k-h)))))
+           (w6kq4 (g/c-guarded (fx* 4 (fx* nb (g/k-q6k-q)))))
+           (w4kl0 (g/c-guarded (fx* 4 (fx* nb (g/k-q4k)))))
+           (w6kl0 (g/c-guarded (fx* 4 (fx* nb (g/k-q6k))))))
+      (if (or (= x 0) (= out 0) (= w4k 0) (= w4kq 0) (= w4kh 0) (= w6k 0) (= w6kq 0) (= w6kh 0)
+              (= w4kh4 0) (= w4kq4 0) (= w6kh4 0) (= w6kq4 0) (= w4kl0 0) (= w6kl0 0))
+        (progn
+          (g/free-guarded (list (cons w6kl0 (fx* 4 (fx* nb (g/k-q6k)))) (cons w4kl0 (fx* 4 (fx* nb (g/k-q4k))))
+                                (cons w6kq4 (fx* 4 (fx* nb (g/k-q6k-q)))) (cons w6kh4 (fx* 4 (fx* nb (g/k-q6k-h))))
+                                (cons w4kq4 (fx* 4 (fx* nb (g/k-q4k-q)))) (cons w4kh4 (fx* 4 (fx* nb (g/k-q4k-h))))
+                                (cons w6kh (fx* (g/k-q6k-h) nb)) (cons w6kq (fx* (g/k-q6k-q) nb))
+                                (cons w6k (fx* (g/k-q6k) nb)) (cons w4kh (fx* (g/k-q4k-h) nb))
+                                (cons w4kq (fx* (g/k-q4k-q) nb)) (cons w4k (fx* (g/k-q4k) nb))
+                                (cons out (fx* (g/k-a8-256) nb)) (cons x (fx* 4 k))))
+          (fx+ bad (g/fail-at "kq alloc" nb)))
+        (progn
+          (g/fill-val-f32 x 0 k (fx+ nb 5))
+          (init-kq-blocks w4k w4kh w4kq w6k w6kh w6kq 0 nb)
+          (let* ((rc (g/c-quant-a8-256 tr x k out))
+                 (rr (g/c-quant-a8-256 ref x k refb))
+                 (b1 (if (fx= rc rr) bad (fx+ bad (g/fail-at "quant256 status" nb))))
+                 (b2 (if (ffi-memeq out 0 refb 0 (fx* (g/k-a8-256) nb)) b1 (fx+ b1 (g/fail-at "quant256 bytes" nb))))
+                 (r4v (g/c-dot1 ref 3 w4k refb nb))
+                 (r6v (g/c-dot1 ref 4 w6k refb nb))
+                 (b3 (if (fx= (g/c-dot1 tr 3 w4k out nb) r4v) b2 (fx+ b2 (g/fail-at "dot_q4_k" nb))))
+                 (b4 (if (fx= (g/c-dot-l3 tr 0 w4kq w4kh out nb) r4v) b3 (fx+ b3 (g/fail-at "dot_q4_k_l3" nb))))
+                 (b5 (if (fx= (g/c-dot1 tr 4 w6k out nb) r6v) b4 (fx+ b4 (g/fail-at "dot_q6_k" nb))))
+                 (b6 (if (fx= (g/c-dot-l3 tr 1 w6kq w6kh out nb) r6v) b5 (fx+ b5 (g/fail-at "dot_q6_k_l3" nb))))
+                 (t-ok (mk-kq-toks16 ref x ktoks nb k 0))
+                 (b7 (if (not t-ok)
+                       (fx+ b6 (g/fail-at "kq mt alloc" nb))
+                       (progn
+                         (init-kq-4r-rows w4kh w4kq w4kh4 w4kq4 w4kl0 w6kh w6kq w6kh4 w6kq4 w6kl0 nb 0)
+                         (chk-kq-ms tr ref w4kh w4kq w6kh w6kq w4kh4 w4kq4 w4kl0 w6kh4 w6kq4 w6kl0
+                                    ktoks r4 r6 nb (list 1 2 3 4 7 16) b6)))))
+            (g/free-ptr-table ktoks 0 16 (fx* (g/k-a8-256) nb))
+            (g/free-guarded (list (cons w6kl0 (fx* 4 (fx* nb (g/k-q6k)))) (cons w4kl0 (fx* 4 (fx* nb (g/k-q4k))))
+                                  (cons w6kq4 (fx* 4 (fx* nb (g/k-q6k-q)))) (cons w6kh4 (fx* 4 (fx* nb (g/k-q6k-h))))
+                                  (cons w4kq4 (fx* 4 (fx* nb (g/k-q4k-q)))) (cons w4kh4 (fx* 4 (fx* nb (g/k-q4k-h))))
+                                  (cons w6kh (fx* (g/k-q6k-h) nb)) (cons w6kq (fx* (g/k-q6k-q) nb))
+                                  (cons w6k (fx* (g/k-q6k) nb)) (cons w4kh (fx* (g/k-q4k-h) nb))
+                                  (cons w4kq (fx* (g/k-q4k-q) nb)) (cons w4k (fx* (g/k-q4k) nb))
+                                  (cons out (fx* (g/k-a8-256) nb)) (cons x (fx* 4 k))))
+            (if (not t-ok) b7 (check-kquants-loop tr ref refb ktoks r4 r6 (fx+ nb 1) b7))))))))
+
+;; Entry wrapper allocating shared scratch buffers for check-kquants-loop.
+(def- check-kquants ((tr int) (ref int)) -> i64 (!io !ffi)
+  (let* ((refb (g/c-guarded (fx* 2 (g/k-a8-256))))
+         (ktoks (g/c-guarded 128))
+         (r4 (g/c-guarded 64))
+         (r6 (g/c-guarded 64))
+         (res
+           (if (or (= refb 0) (= ktoks 0) (= r4 0) (= r6 0))
+             (g/fail-at "kq scratch alloc" 0)
+             (check-kquants-loop tr ref refb ktoks r4 r6 1 0))))
+    (g/free-guarded (list (cons r6 64) (cons r4 64) (cons ktoks 128) (cons refb (fx* 2 (g/k-a8-256)))))
+    res))
+
+;; Guard-page harness entry point (usage: guard_test [TIER | --canary]).
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (has1 (and (pairp av) (pairp (cdr av))))
+         (arg1 (if has1 (car (cdr av)) "")))
+    (if (and has1 (fx> (len arg1) 0) (fx= (byte arg1 0) 45))
+      (g/c-canary)
+      (let* ((tname (if has1 arg1 "scalar"))
+             (tr (g/c-find-tier tname))
+             (ref (g/c-scalar-tier))
+             (np (if (= tr 0) 0 (g/c-tier-name tr)))
+             (ns0 (if (= np 0) nil (ffi-read-cstr np 64)))
+             (ns (if (null ns0) "" ns0))
+             (rnp (if (= ref 0) 0 (g/c-tier-name ref)))
+             (rns0 (if (= rnp 0) nil (ffi-read-cstr rnp 64)))
+             (rns (if (null rns0) "" rns0)))
+        (cond
+          ((= tr 0) (progn (print-err "[FAIL] guard: unknown or unavailable tier") 2))
+          ((or (not (fx= (g/c-tier-valid tr) 1)) (not (fx= (g/c-tier-valid ref) 1)))
+           (progn (print-err "[FAIL] guard: incomplete tier vtable") 1))
+          ((or (fx= (len ns) 0) (not (equal ns tname)) (not (equal rns "scalar")))
+           (progn (print-err "[FAIL] guard: tier name mismatch") 1))
+          (t
+           (let* ((bad (fx+ (fx+ (fx+ (check-zero-len tr) (check-dots-loop tr ref 1 0))
+                                 (fx+ (check-blocks tr ref) (check-kquants tr ref)))
+                            (fx+ (fx+ (rg/check-rg-q8 tr ref) (rg/check-rg-qk tr ref))
+                                 (rg/check-q6k-pre-b16 tr ref)))))
+             (if (not (fx= bad 0))
+               1
+               (progn
+                 (print (cat "[PASS] guard: every input and output at a guard page, no fault, every result equal to scalar (tier "
+                             (cat ns ")")))
+                 0)))))))))

@@ -1,0 +1,123 @@
+;;; tests/ml_mobile/harness/rt_format_wasm.aln -- Wasm32 --lib shared-memory entrypoint for Pure-Alien
+;;; format & plan validator harness (tests/ml_mobile/harness/rt_format_core.aln).
+
+(import rt_format_core :as fc)
+(import rt_wasm_alloc :as wa)
+
+(extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
+(extern-c x-wasm-buf "hx_wasm_buffer" () -> c-ptr)
+(extern-c x-arena "fh_wasm_arena" () -> c-ptr)
+(extern-c x-plan-full "ampk_validate_plan_full"
+  ((plan c-ptr) (pllen u64) (mem c-ptr) (mlen u64) (ten c-ptr) (tlen u64) (pi c-ptr) (work c-ptr) (r1-ws u32)
+   (diag c-ptr)) -> i32)
+
+;; Byte offset of static arena slot (0..5) or total arena end (6); -1 otherwise.
+(def- slot-off ((slot i64)) -> i64
+  (cond
+    ((fx= slot 0) 0)
+    ((fx= slot 1) 1152)
+    ((fx= slot 2) 1066128)
+    ((fx= slot 3) 7357728)
+    ((fx= slot 4) 7390768)
+    ((fx= slot 5) 7391344)
+    ((fx= slot 6) 7391360)
+    (t -1)))
+
+;; Return the 16-byte-aligned slice of arena base for slot when bytes fits its pinned extent, or 0.
+;; Rejects invalid slots, non-positive sizes, null/negative/unaligned/u32-overflow bases, and overruns.
+(def- arena-slot-at ((base int) (slot i64) (bytes i64)) -> int !ffi
+  (if (or (fx< slot 0) (fx>= slot 6) (fx<= bytes 0) (<= base 0) (not (= (mod base 16) 0)))
+    0
+    (let* ((off (slot-off slot))
+           (cap (fx- (slot-off (fx+ slot 1)) off))
+           (end (slot-off 6)))
+      (if (or (fx> bytes cap) (> (+ base end) 4294967295))
+        0
+        (let ((p (ffi-ptr-add base off)))
+          (if (fx>= slot 4) (ffi-memset p 0 bytes) nil)
+          p)))))
+
+;; Return the 16-byte-aligned slice of the static arena for slot when bytes fits its pinned extent, or 0.
+(def- arena-slot ((slot i64) (bytes i64)) -> int !ffi
+  (arena-slot-at (x-arena) slot bytes))
+
+;; Verify slots 0..5 reject cap+1 cleanly without touching arena contents.
+(def- check-slots-loop ((slot i64)) -> bool !ffi
+  (if (fx>= slot 6)
+    t
+    (let* ((off (slot-off slot))
+           (cap (fx- (slot-off (fx+ slot 1)) off)))
+      (if (not (= (arena-slot slot (fx+ cap 1)) 0))
+        nil
+        (check-slots-loop (fx+ slot 1))))))
+
+;; Verify every valid slot returns its exact 16-byte-aligned slice at exact capacity.
+(def- check-slots-valid ((base int) (slot i64)) -> bool !ffi
+  (if (fx>= slot 6)
+    t
+    (let* ((off (slot-off slot))
+           (cap (fx- (slot-off (fx+ slot 1)) off))
+           (p (arena-slot slot cap)))
+      (if (and (= p (ffi-ptr-add base off)) (= (mod p 16) 0))
+        (check-slots-valid base (fx+ slot 1))
+        nil))))
+
+;; Negative and positive self-tests for arena-slot bounds, alignment, negative-size, overflow, and cursor safety.
+(def- check-arena-slots () -> bool !ffi
+  (let* ((base (x-arena))
+         (live0 (wa/wasm-alloc-live))
+         (hwm0 (wa/wasm-alloc-hwm)))
+    (if (or (<= base 0) (not (= (mod base 16) 0)))
+      nil
+      (progn
+        ;; Plant sentinels in zeroed slots 4 (pi) and 5 (diag) so rejected calls prove zero corruption.
+        (ffi-write-u8 base 7390768 165)
+        (ffi-write-u8 base 7391344 165)
+        (let* ((neg-ok
+                 (and (= (arena-slot -1 16) 0)
+                      (= (arena-slot 6 16) 0)
+                      (= (arena-slot 999 16) 0)
+                      (= (arena-slot 0 0) 0)
+                      (= (arena-slot 4 0) 0)
+                      (= (arena-slot 0 -1) 0)
+                      (= (arena-slot 5 -16) 0)
+                      (= (arena-slot 0 1152921504606846975) 0)
+                      (check-slots-loop 0)
+                      (= (arena-slot-at 0 0 16) 0)
+                      (= (arena-slot-at -16 0 16) 0)
+                      (= (arena-slot-at (+ base 1) 0 16) 0)
+                      (= (arena-slot-at (+ base 8) 4 16) 0)
+                      (= (arena-slot-at (+ base 15) 5 16) 0)
+                      (= (arena-slot-at 4294967280 0 16) 0)
+                      (= (arena-slot-at 4287575936 5 16) 0)
+                      (= (wa/wasm-buf-alloc -1) 0)
+                      (= (wa/wasm-buf-alloc 1152921504606846975) 0)))
+               (sent-intact
+                 (and (fx= (ffi-read-u8 base 7390768) 165)
+                      (fx= (ffi-read-u8 base 7391344) 165)
+                      (fx= (wa/wasm-alloc-live) live0)
+                      (fx= (wa/wasm-alloc-hwm) hwm0)))
+               (pos-ok (and neg-ok sent-intact (check-slots-valid base 0)))
+               (post-ok
+                 (and pos-ok
+                      (fx= (ffi-read-u8 base 7390768) 0)
+                      (fx= (ffi-read-u8 base 7391344) 0)
+                      (fx= (wa/wasm-alloc-live) live0)
+                      (fx= (wa/wasm-alloc-hwm) hwm0))))
+          post-ok)))))
+
+;; ILP32 ampk_validate_plan_full: size_t is u32.
+(def- plan-full ((plan int) (pllen i64) (mem int) (mlen i64) (ten int) (tlen i64) (pi int) (work int)
+                 (r1-ws i64) (diag int)) -> i64 !ffi
+  (x-plan-full plan pllen mem mlen ten tlen pi work r1-ws diag))
+
+;; Wasm32 entry called by wasm_harness.js --dual with loaded fixture byte length flen.
+(def wasm-format-run ((arg-ptr int) (flen i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= flen 0) (< arg-ptr -1)) 2)
+    ((not (check-arena-slots))
+     (x-puts 2 "[FAIL] rt_format_wasm: arena-slot guard self-test failed\n")
+     2)
+    (t (fc/format-run-buf wa/wasm-buf-alloc wa/wasm-buf-free arena-slot plan-full (x-wasm-buf) flen))))
+
+(export-c "aln_wasm_run_arg" wasm-format-run ((arg-ptr c-ptr) (flen i64)) -> i64)

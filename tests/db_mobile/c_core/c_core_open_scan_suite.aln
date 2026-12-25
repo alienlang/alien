@@ -1,0 +1,1022 @@
+;;; tests/db_mobile/c_core/c_core_open_scan_suite.aln -- Pure-Alien adm_s_open_scan_walk differential and edge driver.
+;;; Generates randomized open-phase scans (sealed or plaintext, optional OP-OPEN-DEFS) with table-driven engine file
+;;; lists, inspect headers, suspect sizes, reads, unseals, plaintext scans, frames, loads, and send outcomes, drives the
+;;; Typed Alien-S walker through the thin C bridge (osw_walk), replays the same outcome table through the independent
+;;; Pure-Alien legacy oracle (ref-run, a transcription of the retired adm_core.c open_phase_inspect,
+;;; open_inspect_suspect_batch, open_phase_begin_and_load tail, and open_phase_end calling the real
+;;; adm_s_open_flow_plan leaf), and compares results, request traces, max log sequences, max checkpoint ids, and
+;;; has-more verdicts.
+;;; Built and run under ASan/UBSan by c_core_test_core_s_helpers.aln (c_core_test.aln).
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-walk "osw_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+(extern-c c-flow "adm_s_open_flow_plan" ((mode i64) (b c-ptr) (bl i64) (vals c-ptr) (out c-ptr)) -> i64)
+
+;; Slot layout of the one i64 block m: ws[0..96) at 0, rq[0..4) at 96, plan {flags, definitions length, active log,
+;; checkpoint seed} at 100, per-op table fill counts at 104 (28 ops), oracle out {requests, -, max log, max checkpoint,
+;; has more, final has more} at 136, walker request count at 144, rng at 145, stats at 148..168, oracle per-op replay
+;; cursors at 168 (28), the oracle's last outcome at 196 (12), its inspect header snapshot at 208 (12),
+;; open_flow_plan vals at 220 and out at 224, oracle batch bytes at 226, oracle fitted sizes at 228 (32), its open-end
+;; table snapshot at 260 (12), the outcome table at 280 (28 ops x 192 entries x 12 slots {st, v0..v10}), the walker
+;; trace at 64792, and the oracle trace at 68888 (1024 requests of 4 slots each).
+(def- block-slots () -> i64 72984)
+
+;; Read slot i of block m as a signed int64.
+(def- slot ((m int) (i i64)) -> int !ffi
+  (ffi-read-i64 m (fx* i 8)))
+
+;; Read small slot i of block m as a fixnum (counters, ops, and lengths; anything else reads as -1).
+(def- sfx ((m int) (i i64)) -> i64 !ffi
+  (let ((v (ffi-read-i64 m (fx* i 8))))
+    (if (fixnump v) v -1)))
+
+;; Store v into slot i of block m.
+(def- put ((m int) (i i64) (v int)) -> i64 !ffi
+  (ffi-write-i64 m (fx* i 8) v)
+  0)
+
+;; C pointer to slot i of block m.
+(def- sp ((m int) (i i64)) -> int
+  (+ m (fx* i 8)))
+
+;; Zero slots [i, end) of block m.
+(def- zero-slots ((m int) (i i64) (end i64)) -> i64 !ffi
+  (if (fx>= i end)
+    0
+    (progn (put m i 0) (zero-slots m (fx+ i 1) end))))
+
+;; Deterministic xorshift32 step over the rng slot (145); returns the next state in 1..2^32-1.
+(def- rnd ((m int)) -> i64 !ffi
+  (let* ((x (sfx m 145))
+         (x1 (fxand (fxxor x (fxshl x 13)) 4294967295))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+    (put m 145 x3)
+    x3))
+
+;; Plan slot i (flags, definitions length, active log, checkpoint seed).
+(def- pl ((m int) (i i64)) -> int !ffi
+  (slot m (fx+ 100 i)))
+
+;; 1 iff the plan is sealed.
+(def- sealed ((m int)) -> i64 !ffi
+  (fxand (sfx m 100) 1))
+
+;; Table entry slot of the c-th request of op.
+(def- tab-slot ((op i64) (c i64)) -> i64
+  (fx+ 280 (fx* 12 (fx+ (fx* op 192) c))))
+
+;; Write table entry {st, v0, v1} at slot e (value slots v2.. zeroed) and return e.
+(def- entry ((m int) (e i64) (st int) (v0 int) (v1 int)) -> i64 !ffi
+  (zero-slots m e (fx+ e 12))
+  (put m e st)
+  (put m (fx+ e 1) v0)
+  (put m (fx+ e 2) v1)
+  e)
+
+;; Engine list outcome (op 0) for a cap-name table: CAPACITY_EXCEEDED (retry, partial count), IO, allocation failure
+;; (1), else OK with a count of 0..min(cap, 40) or exactly cap.
+(def- draw-list ((m int) (e i64) (cap i64) (r i64)) -> i64 !ffi
+  (let ((x (fxmod r 16)))
+    (cond
+      ((fx< x 4) (entry m e -11 (fxmod (rnd m) 5) 0))
+      ((fx= x 4) (entry m e -16 0 0))
+      ((fx= x 5) (entry m e 1 0 0))
+      ((fx= x 6) (entry m e 0 cap 0))
+      (t (entry m e 0 (fxmod (rnd m) (if (fx< cap 41) (fx+ cap 1) 41)) 0)))))
+
+;; Message outcome (op 1) for an a-byte message of kind k: allocation (-11) or encoding (-1) failure, a directory
+;; length in 17..a - 4 (or a short 9), the 31-byte batch header, or the definitions length a - 4.
+(def- draw-msg ((m int) (e i64) (a i64) (k i64) (r i64)) -> i64 !ffi
+  (let ((x (fxmod r 32)))
+    (cond
+      ((fx= x 0) (entry m e -11 0 0))
+      ((fx= x 1) (entry m e -1 0 0))
+      ((fx= k 0) (entry m e (if (fx= x 2) 9 (fx+ 17 (fxmod (rnd m) (fx- a 20)))) 0 0))
+      ((fx= k 1) (entry m e 31 0 0))
+      (t (entry m e (fx- a 4) 0 0)))))
+
+;; Send outcome (op 2): IO, BAD_RECORD, BUSY, else OK with a 600..4099-byte reply body.
+(def- draw-send ((m int) (e i64) (r i64)) -> i64 !ffi
+  (let ((x (fxmod r 32)))
+    (cond
+      ((fx= x 0) (entry m e -16 0 0))
+      ((fx= x 1) (entry m e -2 0 0))
+      ((fx= x 2) (entry m e -20 0 0))
+      (t (entry m e 0 (fx+ 600 (fxmod (rnd m) 3500)) 0)))))
+
+;; Suspect count of an inspect header: round 0 (sk 0) draws 0, 1..6, 33..40, or rarely 2^32 - 1; rounds 1..3 mostly
+;; shrink below the previous count ps (0 half the time) and rarely repeat it; later rounds report none.
+(def- draw-susp ((m int) (sk i64) (ps i64)) -> i64 !ffi
+  (let ((x (fxmod (rnd m) 40)))
+    (cond
+      ((fx= sk 0)
+       (cond
+         ((fx< x 16) 0)
+         ((fx< x 34) (fx+ 1 (fxmod (rnd m) 6)))
+         ((fx< x 39) (fx+ 33 (fxmod (rnd m) 8)))
+         (t 4294967295)))
+      ((or (fx>= (sfx m 13) 4) (fx< ps 1)) 0)
+      ((fx= x 0) ps)
+      ((fx< x 20) 0)
+      (t (fxmod (rnd m) ps)))))
+
+;; Inspect header outcome (op 3) {rc, seen log, seen checkpoint, obsolete n, position, required n, position, suspect
+;; n, position, has more} within the reply body: rc 1, 0 (malformed), or -2 (513.. required names).
+(def- draw-parse ((m int) (e i64) (sk i64) (r i64)) -> i64 !ffi
+  (let* ((x (fxmod r 64))
+         (rc (cond ((fx= x 0) 0) ((fx= x 1) -2) (t 1)))
+         (ob (if (or (fx= sk 1) (fx= (fxmod (rnd m) 3) 0)) 0 (fx+ 1 (fxmod (rnd m) 3))))
+         (rn (if (fx= rc -2) (fx+ 513 (fxmod (rnd m) 50)) (fxmod (rnd m) 5)))
+         (sc (draw-susp m sk (sfx m 15)))
+         (hm (if (fx= sc 0) (fx- (fxmod (rnd m) 3) 1) -1)))
+    (entry m e rc (fxmod (rnd m) 1000) (fxmod (rnd m) 40))
+    (put m (fx+ e 3) ob)
+    (put m (fx+ e 4) (if (fx= ob 0) 0 (fxmod (rnd m) 200)))
+    (put m (fx+ e 5) rn)
+    (put m (fx+ e 6) (fxmod (rnd m) 200))
+    (put m (fx+ e 7) sc)
+    (put m (fx+ e 8) (fxmod (rnd m) 200))
+    (put m (fx+ e 9) hm)
+    e))
+
+;; Suspect size outcome (op 7): IO, NOT_FOUND, an oversized log (CORRUPT), a negative size, plaintext sizes around
+;; the 16 MiB - 1 KiB scan threshold or of several MiB (batch fit breaks), else small logs (sealed 100..299 bytes).
+(def- draw-size ((m int) (e i64) (r i64)) -> i64 !ffi
+  (let ((x (fxmod r 64))
+        (sl (sealed m)))
+    (cond
+      ((fx= x 0) (entry m e -16 0 0))
+      ((fx= x 1) (entry m e -3 0 0))
+      ((fx= x 2) (entry m e 0 (if (fx= sl 1) 28311553 16777217) 0))
+      ((fx= x 3) (entry m e 0 -5 0))
+      ((and (fx= sl 0) (fx< x 7)) (entry m e 0 (fx+ 16776100 (fxmod (rnd m) 1117)) 0))
+      ((and (fx= sl 0) (fx< x 10)) (entry m e 0 (fx+ 6000000 (fxmod (rnd m) 4000000)) 0))
+      ((fx= sl 1) (entry m e 0 (fx+ 100 (fxmod (rnd m) 200)) 0))
+      (t (entry m e 0 (fxmod (rnd m) 4096) 0)))))
+
+;; Per-suspect outcome of op 8 (read {st, seq, got}: IO, a short read, or the whole size a), op 9 (unseal {st, got}:
+;; AUTH_FAILED, a 35-byte header, else 36), op 10 (scan {rc, header verdict}), op 11 (next frame position a + 14 + c
+;; within the batch, else -1), op 12 (registration 1 or 0), and op 13 (trailer end a + 9 within the batch, -1, or 9).
+(def- draw-sus ((m int) (e i64) (op i64) (a i64) (c i64) (r i64)) -> i64 !ffi
+  (let ((x (fxmod r 32))
+        (lim (fx- (sfx m 19) 4)))
+    (cond
+      ((fx= op 8)
+       (if (fx= x 0) (entry m e -16 0 0) (entry m e 0 (fxmod (rnd m) 1000) (if (fx= x 1) (fxshr a 1) a))))
+      ((fx= op 9) (cond ((fx= x 0) (entry m e -18 0 0)) ((fx= x 1) (entry m e 0 35 0)) (t (entry m e 0 36 0))))
+      ((fx= op 10) (if (fx= x 0) (entry m e 0 0 0) (entry m e 1 (fxmod (rnd m) 2) 0)))
+      ((fx= op 11) (entry m e (if (or (fx= x 0) (fx> (fx+ a (fx+ 14 c)) lim)) -1 (fx+ a (fx+ 14 c))) 0 0))
+      ((fx= op 12) (entry m e (if (fx= x 0) 0 1) 0 0))
+      (t (entry m e (cond ((fx= x 0) -1) ((fx= x 1) 9) ((fx> (fx+ a 9) lim) -1) (t (fx+ a 9))) 0 0)))))
+
+;; Status-only outcome of op 4 (obsolete names), 5..6 (name copies: next position b + 10, -1, or for op 5 -11), 14
+;; (load {st, any non-inline}), or 15 (finalize).
+(def- draw-misc ((m int) (e i64) (op i64) (b i64) (r i64)) -> i64 !ffi
+  (let ((x (fxmod r 32)))
+    (cond
+      ((fx= op 4) (entry m e (cond ((fx= x 0) -2) ((fx= x 1) -11) (t 0)) 0 0))
+      ((fx<= op 6) (entry m e (cond ((fx= x 0) -1) ((and (fx= x 1) (fx= op 5)) -11) (t (fx+ b 10))) 0 0))
+      ((fx= op 14) (entry m e (if (fx= x 0) -6 0) (fxmod (rnd m) 2) 0))
+      (t (entry m e (if (fx= x 0) -2 0) 0 0)))))
+
+;; Open-end outcome of op 16 (defer verdict 0..1), 17 (nonce), 18 (send {st, body}: deferred BUSY often), 19 (parse
+;; {rc, writable, degraded, slot, manifest o, n, name o, n, log header o, n, fence} with the name inside the body), 20
+;; (flow verdict {rc, sequence}: -2, -9, 2, 1, or 0), 22 (rotation), 23 (publish {st, obsolete set size}), 24 (deletion
+;; {0, any failed}), 25 (notice), 26 (commit), or 27 (fence).
+(def- draw-end ((m int) (e i64) (op i64) (b i64) (r i64)) -> i64 !ffi
+  (let ((x (fxmod r 32)))
+    (cond
+      ((fx= op 16) (entry m e (if (fx< x 12) 1 0) 0 0))
+      ((fx= op 18)
+       (cond
+         ((and (fx= b 1) (fx< x 4)) (entry m e -20 0 0))
+         ((fx= x 4) (entry m e -16 0 0))
+         ((fx= x 5) (entry m e -9 0 0))
+         (t (entry m e 0 (fx+ 600 (fxmod (rnd m) 3500)) 0))))
+      ((fx= op 19) (draw-oe m e x))
+      ((fx= op 20)
+       (cond
+         ((fx< x 3) (entry m e -2 0 0))
+         ((fx= x 3) (entry m e -9 0 0))
+         ((fx< x 14) (entry m e 2 0 0))
+         ((fx< x 26) (entry m e 1 (fx+ 1 (fxmod (rnd m) 1000)) 0))
+         (t (entry m e 0 0 0))))
+      ((fx= op 23) (entry m e (if (fx= x 0) -2 0) (fxmod (rnd m) 3) 0))
+      ((fx= op 24) (entry m e 0 (if (fx< x 8) 1 0) 0))
+      ((or (fx= op 17) (fx= op 22) (fx= op 25)) (entry m e (cond ((fx= x 0) -16) ((fx= x 1) -6) (t 0)) 0 0))
+      ((fx= op 27) (entry m e (cond ((fx= x 0) -20) ((fx= x 1) -6) (t 0)) 0 0))
+      (t (entry m e 0 0 0)))))
+
+;; Open-end parse outcome (op 19): rc 0 (one in 32), else 1 with mostly writable, rarely degraded, slot 0..1,
+;; manifest 0 or 65536 bytes, a 0..63-byte name at 8..107, a 36-byte log header, and fence one in 4.
+(def- draw-oe ((m int) (e i64) (x i64)) -> i64 !ffi
+  (if (fx= x 0)
+    (entry m e 0 0 0)
+    (progn
+      (entry m e 1 (if (fx= (fxmod (rnd m) 4) 0) 0 1) (if (fx= (fxmod (rnd m) 8) 0) 1 0))
+      (put m (fx+ e 3) (fxmod (rnd m) 2))
+      (put m (fx+ e 5) (if (fx= (fxmod (rnd m) 2) 0) 0 65536))
+      (put m (fx+ e 6) (fx+ 8 (fxmod (rnd m) 100)))
+      (put m (fx+ e 7) (fxmod (rnd m) 64))
+      (put m (fx+ e 9) 36)
+      (put m (fx+ e 10) (if (fx= (fxmod (rnd m) 4) 0) 1 0))
+      e)))
+
+;; Draw the outcome of the walker's current request rq into the next table entry of its op; returns the entry slot or
+;; -1 when op is out of range or its table is full.
+(def- draw ((m int) (op i64)) -> i64 !ffi
+  (if (or (fx< op 0) (fx> op 27))
+    -1
+    (let ((c (sfx m (fx+ 104 op))))
+      (if (fx>= c 192)
+        -1
+        (let ((e (tab-slot op c))
+              (r (rnd m))
+              (a (sfx m 97))
+              (b (sfx m 98)))
+          (put m (fx+ 104 op) (fx+ c 1))
+          (cond
+            ((fx= op 0) (draw-list m e a r))
+            ((fx= op 1) (draw-msg m e a b r))
+            ((fx= op 2) (draw-send m e r))
+            ((fx= op 3) (draw-parse m e a r))
+            ((fx= op 7) (draw-size m e r))
+            ((and (fx>= op 8) (fx<= op 13)) (draw-sus m e op a (sfx m 99) r))
+            ((fx>= op 16) (draw-end m e op b r))
+            (t (draw-misc m e op b r))))))))
+
+;; Copy the drawn inspect header values of entry e into ws[20..29).
+(def- put-hdr ((m int) (e i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 9)
+    0
+    (progn (put m (fx+ 20 i) (slot m (fx+ e (fx+ 1 i)))) (put-hdr m e (fx+ i 1)))))
+
+;; Apply table entry e for op to the walker caller results like the adm_core.c open_phase_run executor (file count
+;; ws[5], body length ws[6], header ws[20..29), size ws[7], sequence ws[8], bytes ws[9], verdict ws[10], any
+;; non-inline ws[11], obsolete set size ws[66], open-end table ws[67..77), flow sequence ws[77], any failed deletion
+;; ws[78]) and return its status (-99 when the flow plan inputs differ from the parsed reply).
+(def- apply-entry ((m int) (e i64) (op i64)) -> int !ffi
+  (let ((st (slot m e))
+        (v0 (slot m (fx+ e 1))))
+    (cond
+      ((fx= op 0) (progn (put m 5 v0) st))
+      ((or (fx= op 2) (fx= op 18)) (progn (put m 6 (if (= st 0) v0 0)) st))
+      ((fx= op 19) (progn (copy-out m (fx+ e 1) 67 0) (zero-slots m 77 79) st))
+      ((fx= op 20) (progn (put m 77 v0) (if (flow-ok m) st -99)))
+      ((fx= op 23) (progn (put m 66 v0) st))
+      ((fx= op 24) (progn (put m 78 v0) st))
+      ((fx= op 3) (progn (put-hdr m e 0) st))
+      ((fx= op 7) (progn (put m 7 v0) st))
+      ((fx= op 8) (progn (put m 8 v0) (put m 9 (slot m (fx+ e 2))) st))
+      ((fx= op 9) (progn (if (= st 0) (put m 9 v0) 0) st))
+      ((fx= op 10) (progn (put m 10 v0) st))
+      ((fx= op 14) (progn (put m 11 v0) st))
+      (t st))))
+
+;; 1 iff the walker's flow plan inputs ws[80..88) equal {0, writable, degraded, fence, slot, manifest bytes, handle
+;; writable, deferred} of the parsed open-end table.
+(def- flow-ok ((m int)) -> bool !ffi
+  (and (= (slot m 80) 0) (= (slot m 81) (slot m 67)) (= (slot m 82) (slot m 68)) (= (slot m 83) (slot m 76))
+       (= (slot m 84) (slot m 69)) (= (slot m 85) (slot m 71)) (= (slot m 86) (fxand (fxshr (sfx m 100) 2) 1))
+       (= (slot m 87) (if (= (slot m 65) 1) 1 0))))
+
+;; Copy the 4-slot request rq into slot dst.
+(def- copy-req ((m int) (dst i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 4)
+    0
+    (progn (put m (fx+ dst i) (slot m (fx+ 96 i))) (copy-req m dst (fx+ i 1)))))
+
+;; Drive adm_s_open_scan_walk like the adm_core.c executor loop, drawing each outcome lazily; returns the walk result.
+(def- walk-loop ((m int) (rc int)) -> int !ffi
+  (let ((k (c-walk (sp m 0) rc (sp m 96))))
+    (if (not (= k 1))
+      k
+      (let ((n (sfx m 144))
+            (op (sfx m 96)))
+        (if (fx< n 1024) (copy-req m (fx+ 64792 (fx* n 4)) 0) 0)
+        (put m 144 (fx+ n 1))
+        (if (fx>= n 1024)
+          -98
+          (let ((e (draw m op)))
+            (walk-loop m (if (fx< e 0) -99 (apply-entry m e op)))))))))
+
+;; Draw one plan (flags: sealed, definitions, writable, writable required; definitions length; active log 0..50;
+;; checkpoint seed) into the plan slots and walker inputs ws[1..5) and ws[64], resetting the loop and fill counts.
+(def- gen-plan ((m int)) -> i64 !ffi
+  (let* ((fl (fxor (fxor (fxmod (rnd m) 2) (if (fx< (fxmod (rnd m) 10) 3) 2 0))
+                   (fxor (if (fx< (fxmod (rnd m) 10) 8) 4 0) (if (fx< (fxmod (rnd m) 10) 3) 8 0))))
+         (dl (cond ((fx= (fxand fl 2) 0) 0) ((fx= (fxmod (rnd m) 40) 0) 16777197) (t (fx+ 1 (fxmod (rnd m) 1000)))))
+         (al (fxmod (rnd m) 51))
+         (ck (fxmod (rnd m) 20)))
+    (zero-slots m 0 145)
+    (put m 100 fl)
+    (put m 101 dl)
+    (put m 102 al)
+    (put m 103 ck)
+    (put m 1 fl)
+    (put m 2 dl)
+    (put m 3 al)
+    (put m 4 ck)
+    (put m 64 al)))
+
+;; Oracle request: record {op, a, b, c} in the oracle trace (first 1024), bump the request count (136) and the per-op
+;; replay cursor (168 + op), and return the op's next drawn outcome status with its values in slots 197..208, or -98
+;; (keeping the values) once the walker never drew that many requests of op.
+(def- ref-env ((m int) (op i64) (a int) (b int) (c int)) -> int !ffi
+  (let ((n (sfx m 136))
+        (k (sfx m (fx+ 168 op))))
+    (if (fx< n 1024)
+      (progn
+        (put m (fx+ 68888 (fx* n 4)) op)
+        (put m (fx+ 68889 (fx* n 4)) a)
+        (put m (fx+ 68890 (fx* n 4)) b)
+        (put m (fx+ 68891 (fx* n 4)) c))
+      0)
+    (put m 136 (fx+ n 1))
+    (put m (fx+ 168 op) (fx+ k 1))
+    (if (fx>= k (sfx m (fx+ 104 op)))
+      -98
+      (let ((e (tab-slot op k)))
+        (copy-out m e 196 0)
+        (slot m e)))))
+
+;; Copy the 12 slots of entry e to slot dst.
+(def- copy-out ((m int) (e i64) (dst i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 12)
+    0
+    (progn (put m (fx+ dst i) (slot m (fx+ e i))) (copy-out m e dst (fx+ i 1)))))
+
+;; Oracle value i of the last replayed outcome.
+(def- ev ((m int) (i i64)) -> int !ffi
+  (slot m (fx+ 197 i)))
+
+;; Oracle header value i of the current inspect round snapshot.
+(def- hd ((m int) (i i64)) -> int !ffi
+  (slot m (fx+ 209 i)))
+
+;; Legacy engine file listing: 32 names, then 512 << 2k while CAPACITY_EXCEEDED up to 32768; a failed table
+;; allocation (1) is CAPACITY_EXCEEDED.
+(def- ref-list ((m int) (cap i64)) -> int !ffi
+  (let ((st (ref-env m 0 cap 0 0)))
+    (cond
+      ((= st 1) -11)
+      ((and (= st -11) (fx< cap 32768)) (ref-list m (if (fx= cap 32) 512 (fx* cap 4))))
+      (t st))))
+
+;; Legacy open_inspect_suspect_batch sizing from suspect i under the real adm_s_open_flow_plan mode 1 fit (CORRUPT on
+;; rejection); returns the fitted count (batch bytes in slot 226, sizes at 228) or a status.
+(def- ref-fit ((m int) (i i64) (tk i64) (bb int)) -> int !ffi
+  (if (fx>= i tk)
+    (progn (put m 226 bb) i)
+    (let ((st (ref-env m 7 i 0 0)))
+      (if (not (= st 0))
+        st
+        (let ((fsz (ev m 0)))
+          (put m 220 fsz)
+          (put m 221 (sealed m))
+          (put m 222 i)
+          (put m 223 bb)
+          (let ((br (c-flow 1 0 0 (sp m 220) (sp m 224))))
+            (cond
+              ((< br 0) -6)
+              ((= br 0) (progn (put m 226 bb) i))
+              (t (progn (put m (fx+ 228 i) fsz) (ref-fit m (fx+ i 1) tk (slot m 224)))))))))))
+
+;; Legacy framed byte count of a read suspect: a sealed header unsealed to exactly 36 bytes (else CORRUPT), a plaintext
+;; log above 16 MiB - 1 KiB scanned clean (36 or 0 bytes per its header verdict, else CORRUPT), or all got bytes.
+(def- ref-frame-n ((m int) (seq int) (got int)) -> int !ffi
+  (cond
+    ((fx= (sealed m) 1)
+     (let ((st (ref-env m 9 seq 0 0)))
+       (cond
+         ((not (= st 0)) st)
+         ((not (= (ev m 0) 36)) -6)
+         (t 36))))
+    ((> got 16776192)
+     (cond
+       ((= (ref-env m 10 0 0 0) 0) -6)
+       ((= (ev m 0) 0) 0)
+       (t 36)))
+    (t got)))
+
+;; Legacy per-suspect loop from j: read the fitted size, frame its bytes (CAPACITY_EXCEEDED on failure), and register
+;; the name (CAPACITY_EXCEEDED); returns the next frame position or a status.
+(def- ref-frames ((m int) (j i64) (ft int) (pos int)) -> int !ffi
+  (if (>= j ft)
+    pos
+    (let ((st (ref-env m 8 (slot m (fx+ 228 j)) j 0)))
+      (if (not (= st 0))
+        st
+        (let* ((seq (ev m 0))
+               (n (ref-frame-n m seq (ev m 1))))
+          (if (< n 0)
+            n
+            (let ((p2 (ref-env m 11 pos seq n)))
+              (cond
+                ((< p2 0) -11)
+                ((= (ref-env m 12 j 0 0) 0) -11)
+                (t (ref-frames m (fx+ j 1) ft p2))))))))))
+
+;; Legacy suspect batch of the first tk suspects: sizing, the batch header (CAPACITY_EXCEEDED on failure), frames, the
+;; trailer for fc listed files (below 17 bytes CAPACITY_EXCEEDED), and the send (sensitive when sealed).
+(def- ref-batch ((m int) (tk i64) (fc int)) -> int !ffi
+  (let ((ft (ref-fit m 0 tk 256)))
+    (if (< ft 0)
+      ft
+      (let* ((bb (if (> (slot m 226) 16777216) 16777216 (slot m 226)))
+             (pos (ref-env m 1 bb 1 ft)))
+        (if (< pos 0)
+          -11
+          (let ((p2 (ref-frames m 0 ft pos)))
+            (if (< p2 0)
+              p2
+              (let ((pre (ref-env m 13 p2 fc 0)))
+                (if (< pre 17) -11 (ref-env m 2 pre (sealed m) 0))))))))))
+
+;; Legacy OP-OPEN-DEFS (above 16 MiB - 20 bytes, or a failed message, is CAPACITY_EXCEEDED) and its send.
+(def- ref-defs ((m int)) -> int !ffi
+  (let ((dl (pl m 1)))
+    (cond
+      ((fx= (fxand (sfx m 100) 2) 0) 0)
+      ((> dl 16777196) -11)
+      ((< (ref-env m 1 (+ dl 20) 2 0) 0) -11)
+      (t (ref-env m 2 (+ dl 16) (sealed m) 0)))))
+
+;; Legacy OP-LOAD loop from file i of rn (final on the last) tracking the any non-inline flag an, then the OP-LOAD
+;; finalize when the last load went non-inline.
+(def- ref-loads ((m int) (i i64) (rn int) (an int)) -> int !ffi
+  (if (>= i rn)
+    (if (= an 0) 0 (ref-env m 15 0 0 0))
+    (let ((st (ref-env m 14 i (if (= (fx+ i 1) rn) 1 0) 0)))
+      (if (not (= st 0)) st (ref-loads m (fx+ i 1) rn (ev m 0))))))
+
+;; Legacy suspect round: the real adm_s_open_flow_plan mode 2 limits (CORRUPT on rejection), the suspect name copy
+;; (BAD_RECORD), the batch, then the next round below the new limit.
+(def- ref-plan ((m int) (rd i64) (mr int) (ps int) (fc int)) -> int !ffi
+  (let ((sc (hd m 6)))
+    (put m 220 rd)
+    (put m 221 mr)
+    (put m 222 sc)
+    (put m 223 ps)
+    (if (< (c-flow 2 0 0 (sp m 220) (sp m 224)) 0)
+      -6
+      (let* ((mr2 (slot m 224))
+             (cr (ref-env m 6 (slot m 225) (hd m 7) 0)))
+        (if (< cr 0)
+          -2
+          (let ((bs (ref-batch m (sfx m 225) fc)))
+            (if (not (= bs 0)) bs (ref-rounds m (fx+ rd 1) mr2 sc fc))))))))
+
+;; Oracle open-end table value i (writable, degraded, slot, manifest o, n, name o, n, log header o, n, fence).
+(def- ee ((m int) (i i64)) -> int !ffi
+  (slot m (fx+ 261 i)))
+
+;; Legacy non-deferred OP-OPEN-END: the nonce when writable, then the send with it.
+(def- ref-nonce-send ((m int) (ns int)) -> int !ffi
+  (let ((s (if (fx= (fxand (sfx m 100) 4) 0) 0 (ref-env m 17 0 0 0))))
+    (if (not (= s 0)) s (ref-env m 18 ns 0 0))))
+
+;; Legacy commit: next checkpoint (max + 1, else 1), final has more (slot 141), writable (handle and reply); a required
+;; writable open that is not writable is DURABILITY_UNAVAILABLE; a writable fenced open runs the fence checkpoint.
+(def- ref-commit ((m int)) -> int !ffi
+  (let* ((mc (slot m 139))
+         (wr (if (and (fx= (fxand (fxshr (sfx m 100) 2) 1) 1) (not (= (ee m 0) 0))) 1 0)))
+    (ref-env m 26 (if (> mc 0) (+ mc 1) 1) (slot m 141) wr)
+    (cond
+      ((and (fx= (fxand (sfx m 100) 8) 8) (fx= wr 0)) -8)
+      ((and (fx= wr 1) (= (ee m 9) 1)) (ref-env m 27 0 0 0))
+      (t 0))))
+
+;; Legacy eager rotation of sequence sq, OP-MANIFEST-PUBLISHED, and (obsolete names or more to reclaim) the deletion
+;; and its OP-MAINTAIN notice of has more or any failed deletion; leaves the final has more in slot 141.
+(def- ref-rotate ((m int) (sq int) (hm i64)) -> int !ffi
+  (let* ((s1 (ref-env m 22 sq 0 0))
+         (s2 (if (= s1 0) (ref-env m 23 0 0 0) s1)))
+    (cond
+      ((not (= s2 0)) s2)
+      ((and (= (ev m 0) 0) (fx= hm 0)) (progn (put m 141 hm) 0))
+      (t (let ((an (progn (ref-env m 24 0 0 0) (ev m 0))))
+           (put m 141 (if (or (fx= hm 1) (= an 1)) 1 0))
+           (ref-env m 25 (slot m 141) 0 0))))))
+
+;; Legacy open-end verdict after an accepted send in mode df (1 deferred): parse (BAD_RECORD), flow plan over the
+;; name (negative passes through), then the deferred, eager rotation, or read-only branch, and the commit.
+(def- ref-end-reply ((m int) (ns int) (df i64)) -> int !ffi
+  (if (= (ref-env m 19 0 0 0) 0)
+    -2
+    (let* ((_c (copy-out m 196 260 0))
+           (oer (ref-env m 20 (ee m 5) (ee m 6) 0))
+           (al (pl m 2))
+           (as (if (> al 0) al 1))
+           (hm (if (= (slot m 140) 1) 1 0))
+           (sb (cond
+                 ((< oer 0) oer)
+                 ((= oer 1) (ref-rotate m (ev m 0) hm))
+                 (t (progn (ref-env m 21 (if (= oer 2) ns 0) as (if (= oer 2) (+ ns 1) (+ as 1))) (put m 141 hm) 0)))))
+      (if (not (= sb 0)) sb (ref-commit m)))))
+
+;; Legacy open_phase_end: the defer verdict for next log ns, the deferred send (BUSY falls back to the nonce send),
+;; else the nonce send, then the reply verdict.
+(def- ref-end ((m int)) -> int !ffi
+  (let* ((ml (slot m 138))
+         (ns (if (> ml 0) (+ ml 1) 2))
+         (cd (ref-env m 16 ns 0 0))
+         (s1 (if (= cd 0) -20 (ref-env m 18 ns 1 0)))
+         (s2 (cond
+               ((= s1 0) 0)
+               ((= s1 -20) (ref-nonce-send m ns))
+               (t s1))))
+    (if (not (= s2 0)) s2 (ref-end-reply m ns (if (= s1 0) 1 0)))))
+
+;; Legacy required names (realloc CAPACITY_EXCEEDED, copy failure BAD_RECORD), then the tail (no suspects: has more
+;; to slot 140) and open-end, or the suspect round.
+(def- ref-reqs ((m int) (rd i64) (mr int) (ps int) (fc int)) -> int !ffi
+  (let* ((rn (hd m 4))
+         (rr (if (> rn 0) (ref-env m 5 rn (hd m 5) 0) 0)))
+    (cond
+      ((= rr -11) -11)
+      ((< rr 0) -2)
+      ((not (= (hd m 6) 0)) (ref-plan m rd mr ps fc))
+      (t (let* ((ds (progn (put m 140 (hd m 8)) (ref-defs m)))
+                (ls (if (= ds 0) (ref-loads m 0 rn 0) ds)))
+           (if (not (= ls 0)) ls (ref-end m)))))))
+
+;; Legacy inspect round rd below limit mr (previous suspect count ps): parse (BAD_RECORD on 0), round 0 obsolete names,
+;; max log and checkpoint raises (slots 138..139), -2 CAPACITY_EXCEEDED, then the required names; the loop ends
+;; CORRUPT.
+(def- ref-rounds ((m int) (rd i64) (mr int) (ps int) (fc int)) -> int !ffi
+  (if (>= rd mr)
+    -6
+    (let ((ir (ref-env m 3 (if (fx= rd 0) 0 1) 0 0)))
+      (copy-out m 196 208 0)
+      (if (= ir 0)
+        -2
+        (let ((so (if (and (fx= rd 0) (> (hd m 2) 0)) (ref-env m 4 (hd m 2) (hd m 3) 0) 0)))
+          (if (> (hd m 0) (slot m 138)) (put m 138 (hd m 0)) 0)
+          (if (> (hd m 1) (slot m 139)) (put m 139 (hd m 1)) 0)
+          (cond
+            ((not (= so 0)) so)
+            ((= ir -2) -11)
+            (t (ref-reqs m rd mr ps fc))))))))
+
+;; Independent legacy oracle: replay the walker's drawn outcome table through the retired adm_core.c open phase (list
+;; growth, directory message and send, inspect rounds, tail, open-end) for the current plan; leaves the request count
+;; and trace, max log (138), max checkpoint (139), and has more (140), and returns the open status.
+(def- ref-run ((m int)) -> int !ffi
+  (zero-slots m 136 144)
+  (zero-slots m 168 280)
+  (put m 138 (pl m 2))
+  (put m 139 (pl m 3))
+  (let ((st (ref-list m 32)))
+    (if (not (= st 0))
+      st
+      (let* ((fc (ev m 0))
+             (pre (if (> (+ 44 (* 68 fc)) 16777216) -11 (ref-env m 1 (+ 44 (* 68 fc)) 0 fc))))
+        (if (< pre 17)
+          -11
+          (let ((s2 (ref-env m 2 pre 0 0)))
+            (if (not (= s2 0)) s2 (ref-rounds m 0 17 4294967295 fc))))))))
+
+;; 1 iff the first n slots of the walker and oracle traces are identical.
+(def- traces-eq ((m int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((not (= (slot m (fx+ 64792 i)) (slot m (fx+ 68888 i)))) nil)
+    (t (traces-eq m (fx+ i 1) n))))
+
+;; Count one plan result class (plaintext or sealed open, CAPACITY_EXCEEDED, CORRUPT, BAD_RECORD,
+;; DURABILITY_UNAVAILABLE, other) and its frames, unseals, plaintext scans, loads, deferred or read-only states, eager
+;; rotations, fences, and other requests.
+(def- count-plan ((m int) (ra int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    (let ((s (fx+ 148 (cond ((= ra 0) (sealed m)) ((= ra -11) 2) ((= ra -6) 3) ((= ra -2) 4) ((= ra -8) 5) (t 6)))))
+      (put m s (fx+ (sfx m s) 1)))
+    (let* ((op (sfx m (fx+ 68888 (fx* i 4))))
+           (k (cond
+                ((fx= op 11) 155)
+                ((fx= op 9) 156)
+                ((fx= op 10) 157)
+                ((fx= op 14) 158)
+                ((fx= op 21) (if (= (slot m (fx+ 68889 (fx* i 4))) 0) 160 159))
+                ((fx= op 22) 161)
+                ((fx= op 27) 162)
+                (t 163))))
+      (put m k (fx+ (sfx m k) 1))
+      (count-plan m ra (fx+ i 1) n))))
+
+;; 1 iff walker result rb matches oracle result ra: request count, trace (including every open-end commit), and on
+;; success the max log sequence, max checkpoint id, and has-more verdicts.
+(def- same-p ((m int) (ra int) (rb int)) -> bool !ffi
+  (let ((na (sfx m 136)))
+    (and (= ra rb) (= na (sfx m 144)) (fx<= na 1024) (traces-eq m 0 (fx* na 4))
+         (or (not (= ra 0))
+             (and (= (slot m 3) (slot m 138)) (= (slot m 4) (slot m 139)) (= (slot m 28) (slot m 140))
+                  (= (slot m 88) (slot m 141)))))))
+
+;; Run one randomized plan through the walker and the legacy oracle; prints a diagnostic and returns 1 on mismatch.
+(def- diff-one ((m int) (it i64)) -> i64 (!io !ffi)
+  (gen-plan m)
+  (let* ((kb (walk-loop m 0))
+         (rb (if (= (slot m 0) -1) kb -97))
+         (ra (ref-run m)))
+    (if (same-p m ra rb)
+      (progn (count-plan m ra 0 (sfx m 136)) 0)
+      (progn
+        (print (cat "[FAIL] core_s open scan it=" (str it) " flags=" (str (pl m 0)) " ref=" (str ra) "/"
+                    (str (sfx m 136)) " walk=" (str rb) "/" (str (sfx m 144))))
+        1))))
+
+;; Run plans it..count; returns 0 or 1 at the first mismatch.
+(def- diff-loop ((m int) (it i64) (count i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= it count) 0)
+    ((fx= (diff-one m it) 0) (diff-loop m (fx+ it 1) count))
+    (t 1)))
+
+;; Plaintext setup (flags f, definitions length d) driven to the round 0 parse: 3 files listed, a 248-byte directory
+;; framed to 100 bytes, sent with a 1000-byte reply body.
+(def- e-parse ((f i64) (d i64)) -> (vec i64)
+  (vec 0 f d 2 0 1 1 5 3 2 0 1 3 0 1 3 1 248 3 3 3 2 100 1 3 0 2 3 1 100 1 6 1000 2 0 1 3 0 3 3 1 0))
+
+;; e-parse(f d) entered with max and active log x (ws[3] and ws[64]).
+(def- e-parse-x ((f i64) (d i64) (x i64)) -> (vec i64)
+  (vec 0 f d 1 3 x 1 64 x 2 0 1 1 5 3 2 0 1 3 0 1 3 1 248 3 3 3 2 100 1 3 0 2 3 1 100 1 6 1000 2 0 1 3 0 3 3 1 0))
+
+;; e-parse(f) past a header {seen log 7, checkpoint 3, 2 required names at 40, 3 suspects at 80} and the required
+;; copy to the outstanding suspect name copy {6, 3, 80}.
+(def- e-susp ((f i64)) -> (vec i64)
+  (vec-append (e-parse f 0) (vec 1 20 7 1 21 3 1 24 2 1 25 40 1 26 3 1 27 80 1 28 -1 2 1 1 3 0 5 2 50 1 3 0 6 3 1 3
+                                 3 2 80)))
+
+;; e-susp(f) sized 100, 200, 300 bytes to the outstanding batch message {1, bb, 1, 3} (bb 952 plaintext, 460 sealed),
+;; then to the outstanding read of suspect 0 {8, 100, 0}.
+(def- e-read ((f i64)) -> (vec i64)
+  (vec-append (e-susp f) (vec 2 90 1 3 0 7 3 1 0 1 7 100 2 0 1 1 7 200 2 0 1 1 7 300 2 0 1 3 0 1 3 2 1 3 3 3 2 31 1
+                              3 0 8 3 1 100 3 2 0)))
+
+;; e-parse(f d) past a header with 2 required names at 40 and no suspects (has more 1) to the first OP-LOAD (or the
+;; definitions message with flag bit 1).
+(def- e-tail ((f i64) (d i64)) -> (vec i64)
+  (vec-append (e-parse f d) (vec 1 20 9 1 21 4 1 24 2 1 25 40 1 28 1 2 1 1 3 0 5 2 50 1)))
+
+;; e-parse(f) with active log 7 past a final header {seen log 9, checkpoint 4, has more hm} with no names to the
+;; outstanding defer verdict {16, 10}.
+(def- e-defer ((f i64) (hm i64)) -> (vec i64)
+  (vec-append (e-parse f 0) (vec 1 64 7 1 20 9 1 21 4 1 28 hm 2 1 1 3 0 16 3 1 10)))
+
+;; e-defer(f hm) for a handle that is not writable (no nonce) or writable (deferred send), sent with a 1000-byte body
+;; and parsed {writable, slot 1, manifest 65536, name 8 + 10, fence} to the outstanding flow plan {20, 8, 10}.
+(def- e-flow ((f i64) (hm i64)) -> (vec i64)
+  (vec-append (e-defer f hm) (vec 2 (if (fx= (fxand f 4) 0) 0 1) 1 1 6 1000 2 0 1 1 67 1 1 69 1 1 71 65536 1 72 8
+                                  1 73 10 1 76 1 2 1 1 3 0 20 3 1 8 3 2 10)))
+
+;; Fail-closed edge scripts of (code a b) triples over ws/rq: code 0 zeroes ws and sets flags ws[1] = a and the
+;; definitions length ws[2] = b; 1 sets ws[a] = b; 2 steps with rc a expecting result b; 3 expects rq[a] = b; 4 expects
+;; ws[a] = b; 5 steps with rc a ignoring the result; 6 steps with a null ws expecting b; 7 steps with a null rq
+;; expecting b. A script is the concatenation of its setup prefix and tail.
+(def- edge-scripts () -> (list (vec i64))
+  (append (edge-scripts-a) (append (edge-scripts-b) (append (edge-scripts-c) (edge-scripts-d)))))
+
+;; Edge scripts 1..54: entry and step guards, engine list growth, the directory message and send, inspect header
+;; checks, obsolete and required names, and the suspect round plan.
+(def- edge-scripts-a () -> (list (vec i64))
+  (list
+    ;; 1..11: null ws/rq (latched), phase 34 or -2, flags 16 or -1, a definitions flag without length or a length
+    ;; without the flag, dirty ws[95] or ws[5], and a clean entry (flags 3, length 7, active log 5) emitting the 32-name
+    ;; list.
+    (vec 6 0 -1)
+    (vec 0 0 0 7 0 -1 4 0 -1)
+    (vec 0 0 0 1 0 34 2 0 -1 4 0 -1)
+    (vec 0 0 0 1 0 -2 2 0 -1)
+    (vec 0 16 0 2 0 -1)
+    (vec 0 -1 0 2 0 -1)
+    (vec 0 2 0 2 0 -1)
+    (vec 0 0 5 2 0 -1)
+    (vec 0 0 0 1 95 1 2 0 -1)
+    (vec 0 0 0 1 5 1 2 0 -1)
+    (vec 0 3 7 1 3 9 1 4 4 1 64 5 2 0 1 3 0 0 3 1 32 4 0 1 4 3 9 4 4 4 4 64 5)
+    ;; 12..20: CAPACITY_EXCEEDED retries 512, 2048, 8192, 32768 then fails; a table allocation failure (1); IO; a
+    ;; positive status; 33 names in the 32-name table; exactly 32 names (2220-byte directory); a negative count; a
+    ;; tampered list attempt; 500 names after one retry (34044 bytes).
+    (vec 0 0 0 2 0 1 2 -11 1 3 1 512 4 12 1 2 -11 1 3 1 2048 2 -11 1 3 1 8192 2 -11 1 3 1 32768 2 -11 -11 4 0 -1)
+    (vec 0 0 0 2 0 1 2 1 -11)
+    (vec 0 0 0 2 0 1 2 -16 -16)
+    (vec 0 0 0 2 0 1 2 2 -1)
+    (vec 0 0 0 2 0 1 1 5 33 2 0 -1)
+    (vec 0 0 0 2 0 1 1 5 32 2 0 1 3 0 1 3 1 2220 3 2 0 3 3 32)
+    (vec 0 0 0 2 0 1 1 5 -1 2 0 -1)
+    (vec 0 0 0 2 0 1 1 12 5 2 0 -1)
+    (vec 0 0 0 2 0 1 2 -11 1 1 5 500 2 0 1 3 1 34044)
+    ;; 21..31: directory message failures (allocation -11, encoding -1, 16 bytes) are CAPACITY_EXCEEDED; 17 and 244
+    ;; bytes send while 245 rejects; a tampered count at the outstanding message; send failures pass through, a
+    ;; positive one rejects; a tampered framed length at the outstanding send; the send starts round 0 (limit 17).
+    (vec 0 0 0 2 0 1 1 5 3 2 0 1 2 -11 -11)
+    (vec 0 0 0 2 0 1 1 5 3 2 0 1 2 -1 -11)
+    (vec 0 0 0 2 0 1 1 5 3 2 0 1 2 16 -11)
+    (vec 0 0 0 2 0 1 1 5 3 2 0 1 2 17 1 3 0 2 3 1 17 3 2 0)
+    (vec 0 0 0 2 0 1 1 5 3 2 0 1 2 245 -1)
+    (vec 0 0 0 2 0 1 1 5 3 2 0 1 2 244 1 3 1 244)
+    (vec 0 0 0 2 0 1 1 5 3 2 0 1 1 5 33 2 100 -1)
+    (vec 0 0 0 2 0 1 1 5 3 2 0 1 2 100 1 2 -16 -16)
+    (vec 0 0 0 2 0 1 1 5 3 2 0 1 2 100 1 2 3 -1)
+    (vec 0 0 0 2 0 1 1 5 3 2 0 1 2 100 1 1 30 16 2 0 -1)
+    (vec-append (e-parse 0 0) (vec 4 13 0 4 14 17 4 15 4294967295))
+    ;; 32..39: parse 0 (BAD_RECORD) or 2 rejects; 32769 obsolete or 513 required names under parse 1 reject; parse -2
+    ;; is CAPACITY_EXCEEDED after any round 0 obsolete names (whose failure passes through); a later header raises the
+    ;; max log and checkpoint (never lowering them) and with no names or suspects completes the scan.
+    (vec-append (e-parse 0 0) (vec 2 0 -2))
+    (vec-append (e-parse 0 0) (vec 2 2 -1))
+    (vec-append (e-parse 0 0) (vec 1 22 32769 2 1 -1))
+    (vec-append (e-parse 0 0) (vec 1 24 513 2 1 -1))
+    (vec-append (e-parse 0 0) (vec 1 24 513 2 -2 -11))
+    (vec-append (e-parse 0 0) (vec 1 22 2 1 23 30 1 24 513 2 -2 1 3 0 4 3 1 2 3 2 30 2 0 -11))
+    (vec-append (e-parse 0 0) (vec 1 22 2 1 23 30 2 1 1 2 -16 -16))
+    (vec-append (e-parse 0 0) (vec 1 3 100 1 20 70 1 21 30 1 28 0 2 1 1 3 0 16 3 1 101 4 3 100 4 4 30))
+    ;; 40..47: obsolete names at body offsets 1001 (reject) and 1000 (accept), a body length past 4 MiB, required
+    ;; names past the body, a failed required copy (-1 BAD_RECORD, -11 passes through), has more 2, and the round 0
+    ;; obsolete names before the required names.
+    (vec-append (e-parse 0 0) (vec 1 22 2 1 23 1001 2 1 -1))
+    (vec-append (e-parse 0 0) (vec 1 22 2 1 23 1000 2 1 1 3 0 4 3 2 1000))
+    (vec-append (e-parse 0 0) (vec 1 22 2 1 23 30 1 6 4194305 2 1 -1))
+    (vec-append (e-parse 0 0) (vec 1 24 2 1 25 1001 2 1 -1))
+    (vec-append (e-parse 0 0) (vec 1 24 2 1 25 40 2 1 1 2 -1 -2))
+    (vec-append (e-parse 0 0) (vec 1 24 2 1 25 40 2 1 1 2 -11 -11))
+    (vec-append (e-parse 0 0) (vec 1 28 2 2 1 -1))
+    (vec-append (e-parse 0 0) (vec 1 22 1 1 23 30 1 24 2 1 25 40 2 1 1 3 0 4 2 0 1 3 0 5 3 1 2 3 2 40))
+    ;; 48..54: definitions of 16 MiB - 19 bytes are CAPACITY_EXCEEDED while 16 MiB - 20 frame; 2^32 suspects reject,
+    ;; 2^32 - 1 at round 0 is CORRUPT; 20 suspects raise the limit to 22; 40 take 32; suspects past the body reject.
+    (vec-append (e-parse 2 16777197) (vec 2 1 -11))
+    (vec-append (e-parse 2 16777196) (vec 2 1 1 3 0 1 3 1 16777216 3 2 2))
+    (vec-append (e-parse 0 0) (vec 1 26 4294967296 2 1 -1))
+    (vec-append (e-parse 0 0) (vec 1 26 4294967295 2 1 -6))
+    (vec-append (e-parse 0 0) (vec 1 26 20 1 27 80 2 1 1 4 14 22 4 15 20 4 16 20 3 0 6 3 1 20))
+    (vec-append (e-parse 0 0) (vec 1 26 40 1 27 80 2 1 1 4 16 32 3 1 32 4 14 42))
+    (vec-append (e-parse 0 0) (vec 1 26 3 1 27 1001 2 1 -1))))
+
+;; Plaintext e-susp sized 16776300 (scanned), 100, and 200 bytes (batch 688) to the outstanding read {8, 16776300, 0}
+;; whose 16776300 bytes of sequence 9 lead to the outstanding plaintext scan {10}.
+(def- e-scan () -> (vec i64)
+  (vec-append (e-susp 0) (vec 2 90 1 1 7 16776300 2 0 1 1 7 100 2 0 1 1 7 200 2 0 1 3 1 688 2 31 1 3 1 16776300 1 8 9
+                              1 9 16776300 2 0 1 3 0 10)))
+
+;; Plaintext e-read framing suspects 0..2 (frames end at 145, 359, 673 in the 952-byte batch) to the outstanding
+;; trailer {13, 673, 3}.
+(def- e-end () -> (vec i64)
+  (vec-append (e-read 0) (vec 1 8 5 1 9 100 2 0 1 2 145 1 2 1 1 1 8 6 1 9 200 2 0 1 2 359 1 2 1 1 1 8 7 1 9 300 2 0 1
+                              2 673 1 3 0 12 3 1 2 2 1 1 3 0 13 3 1 673 3 2 3)))
+
+;; Edge scripts 55..109: suspect names, sizing and batch fit, reads, unseals, plaintext scans, frames, registration,
+;; the trailer and batch send, the next round, OP-OPEN-DEFS, OP-LOAD, and the finalize.
+(def- edge-scripts-b () -> (list (vec i64))
+  (list
+    ;; 55..59: a failed suspect copy is BAD_RECORD; a tampered take, parse result, round limit, or previous count at
+    ;; an outstanding request rejects.
+    (vec-append (e-susp 0) (vec 2 -1 -2))
+    (vec-append (e-susp 0) (vec 1 16 2 2 90 -1))
+    (vec-append (e-parse 0 0) (vec 1 24 2 1 25 40 2 1 1 1 29 -2 2 50 -1))
+    (vec-append (e-parse 0 0) (vec 1 14 16 2 1 -1))
+    (vec-append (e-parse 0 0) (vec 1 15 0 2 1 -1))
+    ;; 60..70: a size failure passes through; 16 MiB + 1 plaintext, 27 MiB + 1 sealed, or negative sizes are CORRUPT
+    ;; while 16 MiB plaintext (68 bytes) and 27 MiB sealed fit; a later 7 MiB log breaks the fit after a 10 MiB one;
+    ;; 16 MiB - 1 KiB adds size + 32 and stops the next suspect; sealed suspects add 68 each; a tampered sizing index
+    ;; or batch bytes rejects.
+    (vec-append (e-susp 0) (vec 2 90 1 2 -16 -16))
+    (vec-append (e-susp 0) (vec 2 90 1 1 7 16777217 2 0 -6))
+    (vec-append (e-susp 0) (vec 2 90 1 1 7 16777216 2 0 1 3 0 7 3 1 1 4 19 324 4 32 16777216))
+    (vec-append (e-susp 1) (vec 2 90 1 1 7 28311553 2 0 -6))
+    (vec-append (e-susp 1) (vec 2 90 1 1 7 28311552 2 0 1 4 19 324 4 32 28311552))
+    (vec-append (e-susp 0) (vec 2 90 1 1 7 -5 2 0 -6))
+    (vec-append (e-susp 0) (vec 2 90 1 1 7 10485760 2 0 1 1 7 7340032 2 0 1 3 0 1 3 1 10486048 3 3 1 4 17 0))
+    (vec-append (e-susp 0) (vec 2 90 1 1 7 16776192 2 0 1 1 7 0 2 0 1 3 1 16776480 3 3 1))
+    (vec-append (e-read 1) (vec 4 19 460 4 18 3 4 30 31))
+    (vec-append (e-susp 0) (vec 2 90 1 1 17 1 2 0 -1))
+    (vec-append (e-read 0) (vec 1 19 255 2 0 -1))
+    ;; 71..76: a batch header allocation failure is CAPACITY_EXCEEDED while positions 30 and 32 reject; a read failure
+    ;; passes through, and a read past the fitted size or with a negative sequence rejects.
+    (vec-append (e-susp 0) (vec 2 90 1 1 7 100 2 0 1 1 7 200 2 0 1 1 7 300 2 0 1 2 -11 -11))
+    (vec-append (e-susp 0) (vec 2 90 1 1 7 100 2 0 1 1 7 200 2 0 1 1 7 300 2 0 1 2 30 -1))
+    (vec-append (e-susp 0) (vec 2 90 1 1 7 100 2 0 1 1 7 200 2 0 1 1 7 300 2 0 1 2 32 -1))
+    (vec-append (e-read 0) (vec 2 -16 -16))
+    (vec-append (e-read 0) (vec 1 9 101 1 8 5 2 0 -1))
+    (vec-append (e-read 0) (vec 1 9 100 1 8 -1 2 0 -1))
+    ;; 77..82: a small plaintext suspect frames all 100 bytes; sealed suspects unseal sequence 5 to exactly 36 bytes
+    ;; (35 is CORRUPT, AUTH_FAILED passes through, and a tampered 37 at the outstanding frame rejects); a short read
+    ;; frames only the bytes read.
+    (vec-append (e-read 0) (vec 1 8 5 1 9 100 2 0 1 3 0 11 3 1 31 3 2 5 3 3 100))
+    (vec-append (e-read 1) (vec 1 8 5 1 9 100 2 0 1 3 0 9 3 1 5 1 9 36 2 0 1 3 0 11 3 2 5 3 3 36))
+    (vec-append (e-read 1) (vec 1 8 5 1 9 100 2 0 1 1 9 35 2 0 -6))
+    (vec-append (e-read 1) (vec 1 8 5 1 9 100 2 0 1 2 -18 -18))
+    (vec-append (e-read 1) (vec 1 8 5 1 9 100 2 0 1 1 9 36 2 0 1 1 9 37 2 81 -1))
+    (vec-append (e-read 0) (vec 1 8 5 1 9 50 2 0 1 3 3 50))
+    ;; 83..88: a scanned plaintext log frames 36 (clean header) or 0 bytes, a dirty scan is CORRUPT, rc 2 or a
+    ;; verdict of 2 rejects; exactly 16 MiB - 1 KiB read bytes frame without a scan.
+    (vec-append (e-scan) (vec 1 10 1 2 1 1 3 0 11 3 2 9 3 3 36))
+    (vec-append (e-scan) (vec 1 10 0 2 1 1 3 0 11 3 3 0))
+    (vec-append (e-scan) (vec 2 0 -6))
+    (vec-append (e-scan) (vec 2 2 -1))
+    (vec-append (e-scan) (vec 1 10 2 2 1 -1))
+    (vec-append (e-susp 0) (vec 2 90 1 1 7 16776192 2 0 1 1 7 0 2 0 1 2 31 1 1 8 3 1 9 16776192 2 0 1 3 0 11 3 3
+                                16776192))
+    ;; 89..95: frame failure is CAPACITY_EXCEEDED, a position not past the previous one or beyond bytes - 4 rejects;
+    ;; a refused registration is CAPACITY_EXCEEDED, 2 rejects, and 1 reads the next suspect; a tampered frame index
+    ;; past the fitted count rejects.
+    (vec-append (e-read 0) (vec 1 8 5 1 9 100 2 0 1 2 -1 -11))
+    (vec-append (e-read 0) (vec 1 8 5 1 9 100 2 0 1 2 31 -1))
+    (vec-append (e-read 0) (vec 1 8 5 1 9 100 2 0 1 2 949 -1))
+    (vec-append (e-read 0) (vec 1 8 5 1 9 100 2 0 1 2 145 1 3 0 12 3 1 0 2 0 -11))
+    (vec-append (e-read 0) (vec 1 8 5 1 9 100 2 0 1 2 145 1 2 2 -1))
+    (vec-append (e-read 0) (vec 1 8 5 1 9 100 2 0 1 2 145 1 2 1 1 3 0 8 3 1 200 3 2 1 4 17 1))
+    (vec-append (e-read 0) (vec 1 17 3 2 0 -1))
+    ;; 96..101: trailer failures (-1, 16) are CAPACITY_EXCEEDED, a trailer not past the last frame or beyond bytes - 4
+    ;; rejects; the batch send failure passes through; the send starts round 1 (no obsolete names), whose 3 or more
+    ;; suspects are CORRUPT; a tampered round 16 below limit 17 is CORRUPT at the send.
+    (vec-append (e-end) (vec 2 -1 -11))
+    (vec-append (e-end) (vec 2 16 -11))
+    (vec-append (e-end) (vec 2 673 -1))
+    (vec-append (e-end) (vec 2 682 1 3 0 2 3 1 682 3 2 0 2 -16 -16))
+    (vec-append (e-end) (vec 2 682 1 2 0 1 3 0 3 3 1 1 4 13 1 1 22 2 1 26 3 2 1 1 3 0 5 2 50 -6))
+    (vec-append (e-end) (vec 2 682 1 1 13 16 2 0 -6))
+    ;; 102..109: loads (any non-inline last load finalizes; an inline last load completes without it), a load
+    ;; failure passing through, definitions framed and sent (sensitive when sealed) before the loads, a definitions
+    ;; length other than 16 + length rejecting, a tampered any or load index rejecting, and a finished scan latching.
+    (vec-append (e-tail 0 0) (vec 3 0 14 3 1 0 3 2 0 1 11 1 2 0 1 3 0 14 3 1 1 3 2 1 1 11 1 2 0 1 3 0 15 2 0 1 3 0 16
+                                  3 1 10 4 3 9 4 4 4 4 28 1))
+    (vec-append (e-tail 0 0) (vec 1 11 1 2 0 1 1 11 0 2 0 1 3 0 16))
+    (vec-append (e-tail 0 0) (vec 2 -6 -6))
+    (vec-append (e-tail 2 5) (vec 3 0 1 3 1 25 3 2 2 2 21 1 3 0 2 3 1 21 3 2 0 2 0 1 3 0 14 3 1 0))
+    (vec-append (e-tail 3 5) (vec 2 21 1 3 2 1 2 -16 -16))
+    (vec-append (e-tail 2 5) (vec 2 20 -1))
+    (vec-append (e-tail 0 0) (vec 1 11 2 2 0 -1))
+    (vec-append (e-tail 0 0) (vec 1 17 2 2 0 -1))
+    ;; 110..116: a round at its limit minus 1 with suspects is CORRUPT; 16 MiB - 1 KiB + 1 adds 68 bytes; any
+    ;; non-inline without required files, suspects at an outstanding load, a tampered definitions length at the
+    ;; outstanding send, a tampered round at the outstanding obsolete names, or 513 required names at the outstanding
+    ;; copy reject.
+    (vec-append (e-parse 0 0) (vec 1 13 16 1 26 3 1 27 80 2 1 -6))
+    (vec-append (e-susp 0) (vec 2 90 1 1 7 16776193 2 0 1 4 19 324))
+    (vec-append (e-parse 0 0) (vec 1 11 1 2 1 -1))
+    (vec-append (e-tail 0 0) (vec 1 26 1 2 0 -1))
+    (vec-append (e-tail 2 5) (vec 2 21 1 1 30 20 2 0 -1))
+    (vec-append (e-parse 0 0) (vec 1 22 2 1 23 30 2 1 1 1 13 1 2 0 -1))
+    (vec-append (e-parse 0 0) (vec 1 24 2 1 25 40 1 26 3 1 27 80 2 1 1 1 24 513 2 50 -1))))
+
+;; Edge scripts 117..159: the open-end defer verdict, deferred, BUSY, and nonce sends, the parse, the flow plan and its
+;; inputs, the deferred, read-only, and eager rotation branches (publish, deletion, notice), the commit, the writable
+;; requirement, the fence, and tampered open-end state.
+(def- edge-scripts-c () -> (list (vec i64))
+  (list
+    ;; 117..123: a defer verdict of 2 or -1 rejects; 1 sends deferred; a deferred BUSY falls back to the nonce of a
+    ;; writable handle; 0 draws the nonce and sends with it, or sends at once when not writable; deferred-send and
+    ;; nonce failures pass through.
+    (vec-append (e-defer 4 0) (vec 2 2 -1))
+    (vec-append (e-defer 4 0) (vec 2 -1 -1))
+    (vec-append (e-defer 4 0) (vec 2 1 1 3 0 18 3 1 10 3 2 1 4 65 1))
+    (vec-append (e-defer 4 0) (vec 2 1 1 2 -20 1 3 0 17 4 65 2))
+    (vec-append (e-defer 4 0) (vec 2 0 1 3 0 17 2 0 1 3 0 18 3 1 10 3 2 0))
+    (vec-append (e-defer 0 0) (vec 2 0 1 3 0 18 3 2 0))
+    (vec-append (e-defer 4 0) (vec 2 1 1 2 -16 -16))
+    ;; 124..132: a nonce failure passes through, a positive send status rejects; parse 0 is BAD_RECORD and a writable
+    ;; flag of 2 rejects; names past the body or of 64 bytes reject; the flow inputs follow the parsed table; a flow
+    ;; DURABILITY_DEGRADED passes through and a verdict of 3 rejects.
+    (vec-append (e-defer 4 0) (vec 2 0 1 2 -16 -16))
+    (vec-append (e-defer 0 0) (vec 2 0 1 2 1 -1))
+    (vec-append (e-defer 0 0) (vec 2 0 1 1 6 1000 2 0 1 3 0 19 2 0 -2))
+    (vec-append (e-defer 0 0) (vec 2 0 1 1 6 1000 2 0 1 1 67 2 2 1 -1))
+    (vec-append (e-defer 0 0) (vec 2 0 1 1 6 1000 2 0 1 1 72 995 1 73 10 2 1 -1))
+    (vec-append (e-defer 0 0) (vec 2 0 1 1 6 1000 2 0 1 1 72 8 1 73 64 2 1 -1))
+    (vec-append (e-flow 4 0) (vec 4 80 0 4 81 1 4 82 0 4 83 1 4 84 1 4 85 65536 4 86 1 4 87 1))
+    (vec-append (e-flow 0 0) (vec 2 -9 -9))
+    (vec-append (e-flow 0 0) (vec 2 3 -1))
+    ;; 133..138: a deferred verdict sets next log 10 over active 7 (next 11) and commits checkpoint 5 (rc ignored),
+    ;; completing and latching; a read-only verdict over active 0 uses log 1 (next 2); a required-writable handle
+    ;; that is not writable is DURABILITY_UNAVAILABLE; a writable fenced open runs the fence (whose failure passes
+    ;; through) while an unwritable reply skips it.
+    (vec-append (e-flow 0 0) (vec 2 2 1 3 0 21 3 1 10 3 2 7 3 3 11 2 77 1 3 0 26 3 1 5 3 2 0 3 3 0 2 0 0 4 0 -1 2 0 -1))
+    (vec-append (e-flow 0 0) (vec 1 64 0 2 0 1 3 1 0 3 2 1 3 3 2))
+    (vec-append (e-flow 8 0) (vec 2 0 1 2 0 1 2 0 -8))
+    (vec-append (e-flow 4 0) (vec 2 2 1 2 0 1 3 0 26 3 3 1 2 0 1 3 0 27 2 0 0))
+    (vec-append (e-flow 4 0) (vec 2 2 1 2 0 1 2 0 1 2 -20 -20))
+    (vec-append (e-flow 4 0) (vec 1 67 0 2 2 1 2 0 1 3 3 0 2 0 0))
+    ;; 139..147: an eager verdict rotates sequence 42 (0 rejects, failure passes through); a publish without obsolete
+    ;; names commits; obsolete names (or more to reclaim) delete and notify has more or any failed deletion (whose
+    ;; failure passes through); any of 2 or a negative obsolete count rejects; a publish failure passes through.
+    (vec-append (e-flow 0 0) (vec 1 77 42 2 1 1 3 0 22 3 1 42))
+    (vec-append (e-flow 0 0) (vec 1 77 0 2 1 -1))
+    (vec-append (e-flow 0 0) (vec 1 77 42 2 1 1 2 -6 -6))
+    (vec-append (e-flow 0 0) (vec 1 77 42 2 1 1 2 0 1 3 0 23 1 66 0 2 0 1 3 0 26 3 2 0))
+    (vec-append (e-flow 0 0) (vec 1 77 42 2 1 1 2 0 1 1 66 2 2 0 1 3 0 24 1 78 1 2 0 1 3 0 25 3 1 1 2 0 1 3 0 26 3 2 1))
+    (vec-append (e-flow 0 1) (vec 1 77 42 2 1 1 2 0 1 2 0 1 3 0 24 2 0 1 3 0 25 3 1 1 2 -16 -16))
+    (vec-append (e-flow 0 0) (vec 1 77 42 2 1 1 2 0 1 1 66 2 2 0 1 1 78 2 2 0 -1))
+    (vec-append (e-flow 0 0) (vec 1 77 42 2 1 1 2 0 1 1 66 -1 2 0 -1))
+    (vec-append (e-flow 0 0) (vec 1 77 42 2 1 1 2 0 1 2 -2 -2))
+    ;; 148..157: tampered open-end state rejects: progress at the outstanding rotation, mode at the outstanding parse,
+    ;; an eager verdict at the outstanding state, has more at the outstanding commit, suspects or a 2^60 - 1 max log
+    ;; at the outstanding defer verdict, and positive deferred-send or notice results; a max log of 0 asks for next
+    ;; log 2 and a max checkpoint of 0 commits checkpoint 1.
+    (vec-append (e-flow 0 0) (vec 1 77 42 2 1 1 1 89 0 2 0 -1))
+    (vec-append (e-defer 0 0) (vec 2 0 1 1 6 1000 2 0 1 1 65 3 2 1 -1))
+    (vec-append (e-flow 0 0) (vec 2 2 1 1 79 2 2 0 -1))
+    (vec-append (e-flow 0 0) (vec 2 2 1 2 0 1 1 88 2 2 0 -1))
+    (vec-append (e-defer 0 0) (vec 1 26 1 2 1 -1))
+    (vec-append (e-defer 0 0) (vec 1 3 1152921504606846975 2 1 -1))
+    (vec-append (e-defer 4 0) (vec 2 1 1 2 3 -1))
+    (vec-append (e-flow 0 0) (vec 1 77 42 2 1 1 2 0 1 1 66 2 2 0 1 2 0 1 2 5 -1))
+    (vec-append (e-parse 0 0) (vec 2 1 1 3 0 16 3 1 2))
+    (vec-append (e-parse 0 0) (vec 2 1 1 2 0 1 2 0 1 1 6 1000 1 72 8 2 1 1 2 0 1 2 0 1 3 0 26 3 1 1))
+    ;; 158..159: a deferred open commits the scan's has more; a tampered progress at the outstanding publish rejects.
+    (vec-append (e-flow 0 1) (vec 2 2 1 2 0 1 3 0 26 3 2 1))
+    (vec-append (e-flow 0 0) (vec 1 77 42 2 1 1 2 0 1 1 89 2 2 0 -1))))
+
+;; Edge scripts 160..178: the open-end checkpoint id, active log, and max log ranges, on entry, at a fresh defer verdict
+;; (log sequence exhaustion after every scan, definitions, and load status), and at the outstanding defer verdict, flow
+;; plan, and eager rotation.
+(def- edge-scripts-d () -> (list (vec i64))
+  (list
+    ;; 160..161: a max checkpoint id of 2^60 - 1 opens (deferred) and commits next checkpoint 2^60, while 2^60
+    ;; rejects without the state request.
+    (vec-append (e-flow 0 0) (vec 1 4 1152921504606846975 2 2 1 3 0 21 2 0 1 3 0 26 3 1 1152921504606846976 2 0 0))
+    (vec-append (e-flow 0 0) (vec 1 4 1152921504606846976 2 2 -1 3 0 20 4 0 -1))
+    ;; 162..165: an active log of INT64_MAX or above the max log 9 rejects without emitting op 21 (latched); the max
+    ;; log itself sets deferred next log 10 over active 9 (next 11); a negative active log rejects.
+    (vec-append (e-flow 0 0) (vec 1 64 9223372036854775807 2 2 -1 3 0 20 4 0 -1))
+    (vec-append (e-flow 0 0) (vec 1 64 10 2 2 -1 3 0 20))
+    (vec-append (e-flow 0 0) (vec 1 64 9 2 2 1 3 0 21 3 1 10 3 2 9 3 3 11))
+    (vec-append (e-flow 0 0) (vec 1 64 -1 2 2 -1))
+    ;; 166..169: on entry an active log above the max log or negative rejects; a max and active log of 2^60 - 1 with
+    ;; definitions above 16 MiB - 20 bytes is CAPACITY_EXCEEDED after the scan (parent precedence); 2^60 - 2 lists.
+    (vec 0 0 0 1 3 5 1 64 6 2 0 -1)
+    (vec 0 0 0 1 3 5 1 64 -1 2 0 -1)
+    (vec-append (e-parse-x 2 16777197 1152921504606846975) (vec 1 20 9 1 21 4 1 28 0 2 1 -11 4 0 -1))
+    (vec 0 0 0 1 3 1152921504606846974 1 64 1152921504606846974 2 0 1 3 0 0)
+    ;; 170..172: a max and active log of 2^60 - 1 scans to a fresh defer verdict, which is CORRUPT without emitting a
+    ;; request (rq[0] keeps the re-emitted outstanding parse or definitions send over the sentinel 99) and latches; so
+    ;; is an inspected max log of INT64_MAX over active log 1 once the definitions are sent; a max log of 2^60 - 2
+    ;; over active log 1 lists the 32-name table.
+    (vec-append (e-parse-x 0 0 1152921504606846975) (vec 1 20 9 1 21 4 1 28 0 1 96 99 2 1 -6 3 0 3 4 0 -1))
+    (vec-append (e-parse-x 2 7 1)
+                (vec 1 20 9223372036854775807 1 21 4 1 28 0 2 1 1 3 0 1 3 1 27 3 2 2 2 23 1 3 0 2 3 1 23 1 96 99 2 0 -6
+                     3 0 2 4 0 -1 4 3 9223372036854775807))
+    (vec 0 0 0 1 3 1152921504606846974 1 64 1 2 0 1 3 0 0 3 1 32)
+    ;; 173..176: a max log tampered to 2^60 - 1 or INT64_MAX (active log 1) at the outstanding defer verdict or eager
+    ;; rotation rejects before any max log + 1, without emitting a request, and latches.
+    (vec-append (e-defer 0 0) (vec 1 64 1 1 3 1152921504606846975 1 96 99 2 1 -1 3 0 99 4 0 -1))
+    (vec-append (e-defer 0 0) (vec 1 64 1 1 3 9223372036854775807 1 96 99 2 1 -1 3 0 99 4 0 -1))
+    (vec-append (e-flow 0 0) (vec 1 77 42 2 1 1 3 0 22 1 64 1 1 3 1152921504606846975 1 96 99 2 0 -1 3 0 99 4 0 -1))
+    (vec-append (e-flow 0 0) (vec 1 77 42 2 1 1 3 0 22 1 64 1 1 3 9223372036854775807 1 96 99 2 0 -1 3 0 99 4 0 -1))
+    ;; 177..178: an inspected max log of 2^60 - 1 over active log 1 keeps an earlier failed definitions send (BAD_ARG)
+    ;; or load (IO) status, as the parent, instead of CORRUPT.
+    (vec-append (e-parse-x 2 7 1)
+                (vec 1 20 1152921504606846975 1 21 4 1 28 0 2 1 1 3 0 1 2 23 1 3 0 2 2 -1 -1 4 0 -1 4 3
+                     1152921504606846975))
+    (vec-append (e-parse-x 0 0 1)
+                (vec 1 20 1152921504606846975 1 21 4 1 24 1 1 25 40 1 28 0 2 1 1 3 0 5 2 50 1 3 0 14 3 1 0 3 2 1 2
+                     -16 -16 4 0 -1))))
+
+;; Run one edge script from triple i; returns 0 or the 1-based failing triple.
+(def- edge-run ((m int) (xs (vec i64)) (i i64)) -> i64 !ffi
+  (if (fx>= i (len xs))
+    0
+    (let* ((c (at xs i))
+           (a (at xs (fx+ i 1)))
+           (b (at xs (fx+ i 2)))
+           (ok (cond
+                 ((fx= c 0) (progn (zero-slots m 0 100) (put m 1 a) (put m 2 b) t))
+                 ((fx= c 1) (progn (put m a b) t))
+                 ((fx= c 2) (= (c-walk (sp m 0) a (sp m 96)) b))
+                 ((fx= c 3) (= (slot m (fx+ 96 a)) b))
+                 ((fx= c 4) (= (slot m a) b))
+                 ((fx= c 5) (progn (c-walk (sp m 0) a (sp m 96)) t))
+                 ((fx= c 6) (= (c-walk 0 a (sp m 96)) b))
+                 (t (= (c-walk (sp m 0) a 0) b)))))
+      (if ok (edge-run m xs (fx+ i 3)) (fx+ (fx/ i 3) 1)))))
+
+;; Run every edge script; prints a diagnostic and returns 1 at the first failure, else 0.
+(def- run-edges ((m int) (xs (list (vec i64))) (id i64)) -> i64 (!io !ffi)
+  (if (null xs)
+    0
+    (let ((r (edge-run m (car xs) 0)))
+      (if (fx= r 0)
+        (run-edges m (cdr xs) (fx+ id 1))
+        (progn (print (cat "[FAIL] core_s open scan edge " (str id) " step " (str r))) 1)))))
+
+;; Entrypoint: fail-closed edges, then 1000000 randomized plans; exit 1 with a [FAIL] diagnostic on any mismatch.
+(def main () -> i64 (!io !ffi)
+  (let* ((m (c-calloc (block-slots) 8))
+         (edges (edge-scripts))
+         (ne (len edges)))
+    (put m 145 1103515245)
+    (let ((r (if (fx= (run-edges m edges 1) 0) (diff-loop m 0 1000000) 1)))
+      (if (fx= r 0)
+        (print (cat "[PASS] adm_core_s open scan differential (1000000 plans: " (str (slot m 148)) " plaintext / "
+                    (str (slot m 149)) " sealed opens, " (str (slot m 150)) " CAPACITY_EXCEEDED, " (str (slot m 151))
+                    " CORRUPT, " (str (slot m 152)) " BAD_RECORD, " (str (slot m 153)) " DURABILITY_UNAVAILABLE, "
+                    (str (slot m 154)) " other rejects; " (str (slot m 155)) " suspect frames, " (str (slot m 156))
+                    " unseals, " (str (slot m 157)) " plaintext scans, " (str (slot m 158)) " loads, "
+                    (str (slot m 159)) " deferred / " (str (slot m 160)) " read-only / " (str (slot m 161))
+                    " eager-rotation open-ends, " (str (slot m 162)) " fences, " (str (slot m 163))
+                    " other requests; " (str ne) " fail-closed edges)"))
+        nil)
+      (c-free m)
+      r)))

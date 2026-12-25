@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/web_sdk_runner_test.aln -- Live Node Wasm32 + OPFS SDK conformance test runner
 ;;; Compiles profile_core.wasm, profile_search.wasm, and profile_full.wasm into a temp directory using the
-;;; shipped Web flags and runs `build/alien-run --lib-dir lib tests/db_mobile/web_sdk_suite.aln <wasm-dir>`.
+;;; shipped Web flags and runs `build/alien-run --lib-dir lib tests/db_mobile/web_sdk/web_sdk_suite.aln <wasm-dir>`.
 ;;; Prints [SKIP] and 0 when `node` is unavailable or DB_MOBILE_NO_WASM=1; prints 0 on pass, 1 on fail.
 
 (import sh :as sh)
@@ -25,11 +25,11 @@
       0
       (progn (print-err (cat "[FAIL] web_sdk_runner_test build_wasm: " (cat (at r 1) (at r 2)))) 1))))
 
-;; Run tests/db_mobile/web_sdk_suite.aln under the specified JS/Wasm runtime (Node or Bun).
+;; Run tests/db_mobile/web_sdk/web_sdk_suite.aln under the specified JS/Wasm runtime (Node or Bun).
 (def- run-web-sdk-suite ((root str) (rt str) (label str) (wd str)) -> i64 (!io !exec !try)
   (let* ((alien-run (sh/path-join root "build/alien-run"))
          (lib-dir (sh/path-join root "lib"))
-         (test-aln (sh/path-join root "tests/db_mobile/web_sdk_suite.aln"))
+         (test-aln (sh/path-join root "tests/db_mobile/web_sdk/web_sdk_suite.aln"))
          (r (sh/exec-in-dir root (list (cons "NODE_BIN" rt)) (list alien-run "--lib-dir" lib-dir test-aln wd) "")))
     (if (not (equal (at r 1) "")) (print (s/rstrip-nl (at r 1))) 0)
     (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) 0)

@@ -5,8 +5,8 @@
 ;;;   (default: all)
 ;;;   eccqr  Pure Reed-Solomon and QR Model 2 transcript oracles, all native modes plus AArch64; 50k malformed cases on -O2 and GC64K.
 ;;;   pkg   json/path/jsonl and sse/jsonrpc suites (--caps none), the round-16 JSON writer size
-;;;         limit, shape-hint budget and bounded parse-range regressions (tests/stdlib/formats/json_r16_test.aln, --caps io,try),
-;;;         Lean 4 extraction of path, the escape-heavy JSON codec heap bound (tests/stdlib/formats/json_mem_test.aln: every
+;;;         limit, shape-hint budget and bounded parse-range regressions (tests/stdlib/formats/json/json_r16_test.aln, --caps io,try),
+;;;         Lean 4 extraction of path, the escape-heavy JSON codec heap bound (tests/stdlib/formats/json/json_mem_test.aln: every
 ;;;         sjson, json, jsonl, jsonrpc and lsp case in its own process under --gc-stats,
 ;;;         PEAK_LIVE <= 96 MiB, -O1/-O2),
 ;;;         and the sse heap bound (tests/stdlib/net/sse_mem_test.aln: 8-21 MB of invalid UTF-8 and short data lines
@@ -36,8 +36,8 @@
 ;;;         (tests/stdlib/text/regex_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB)
 ;;;   deflate  deflate zlib/DEFLATE/gzip suite (--strict-types --caps none; also aarch64-linux -O2 under
 ;;;         qemu-aarch64), a zero-caps compile check of deflate, compression ratios on real files passed with
-;;;         --file-arg, and the 100 MiB decompression bomb timing check (tests/stdlib/codec/deflate_bomb_time.aln, < 5 ms), plus
-;;;         the round-54 frame/member join checks (tests/stdlib/codec/compression_r54_regress_test.aln, every mode and AArch64),
+;;;         --file-arg, and the 100 MiB decompression bomb timing check (tests/stdlib/codec/compression/deflate_bomb_time.aln, < 5 ms), plus
+;;;         the round-54 frame/member join checks (tests/stdlib/codec/compression/compression_r54_regress_test.aln, every mode and AArch64),
 ;;;         the 4 MiB tiny-member gzip gate (ALLOC_BYTES <= 3.2 GB, was 4.7 GB: no per-member table rebuild), and
 ;;;         the ALIEN_MAX_HEAP=50000000 OOM regression gates (zm_t6_r6, atk1, Z_SYNC_FLUSH, 15.9M bad-magic, 1B+17M FCOMMENT,
 ;;;         zm_24_32, zm_48_64, j8_r3, n226, n748_corrupt, 300k+16.25M stored tail, gz_grow_16m, O(n) sticky-bit rescan,
@@ -82,8 +82,8 @@
 ;;;         < 2.5 s, 16k aggregate calls rejected < 1 s).
 ;;;   toml  toml pure TOML v1.0.0 parser and canonical serializer suite (--strict-types --caps none), zero-caps
 ;;;         module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it), 1 MiB header + 20k lines
-;;;         linear-time DoS guard (tests/stdlib/formats/toml_dos_time.aln, < 1 s), and the 16 MB pathological-input and
-;;;         deep-sibling format heap bound (tests/stdlib/formats/toml_mem_test.aln under --gc-stats, PEAK_LIVE <= 128 MiB, -O1/-O2).
+;;;         linear-time DoS guard (tests/stdlib/formats/toml/toml_dos_time.aln, < 1 s), and the 16 MB pathological-input and
+;;;         deep-sibling format heap bound (tests/stdlib/formats/toml/toml_mem_test.aln under --gc-stats, PEAK_LIVE <= 128 MiB, -O1/-O2).
 ;;;   graph graph strict zero-capability compile and certificate suite, also AArch64 -O2 under qemu-aarch64.
 ;;;   graph_comm Pure graph analytics oracles, exact SHA-256 parity and 51,200 malformed cases per native heap mode.
 ;;;   diff  text.diff pure Myers/Patience diff, strict unified patch, and 3-way merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 10k-line scale check.
@@ -223,8 +223,8 @@
 ;;;         and wav_checked RIFF/WAVE PCM/IEEE-Float/Extensible anti-CVE conformance plus flac_checked
 ;;;         RFC 9639 FLAC framing/metadata-chain/CRC-8 conformance (-O1/-O2/GC64K,
 ;;;         -O2 --fail-on-opt-fallback, AArch64, Wasm32 compact).
-;;;   vector   db.vector: the pure suite (tests/db/vector_test.aln, --caps none) and the SIMD builtin trap checks
-;;;         (tests/db/vector_oob_test.aln) in every mode, and the R57 regressions (tests/core/vector_r57_regress_test.aln:
+;;;   vector   db.vector: the pure suite (tests/db/vector/vector_test.aln, --caps none) and the SIMD builtin trap checks
+;;;         (tests/db/vector/vector_oob_test.aln) in every mode, and the R57 regressions (tests/core/vector_r57_regress_test.aln:
 ;;;         IVF-SQ8 NaN / range / k bounds, NaN keys in flat and HNSW search, lossless AVEC codec) in every mode and
 ;;;         AArch64 -O2 under qemu-aarch64.
 ;;;   tsdb     tsdb Gorilla time-series store: zero-caps strict compile checks of every lib/store/tsdb*.aln module,
@@ -382,13 +382,13 @@
 
 ;;;   html5 html5 (html5_tok, html5_ent, html5_tags, html5_dom, html5_body, html5_tree, html5_table), html5_sanitize
 ;;;         and css_selector (css_selector_parse): zero-caps strict compile checks of every module, the conformance
-;;;         suite (tests/stdlib/formats/html5_test.aln: tree construction, fragments, document modes, entities, DOM API, limits,
+;;;         suite (tests/stdlib/formats/markup/html5_test.aln: tree construction, fragments, document modes, entities, DOM API, limits,
 ;;;         56 XSS payloads re-parsed and checked, 165 selector cases, specificity; SHA-256 digest pinned across -O1,
-;;;         -O2, GC64K and AArch64 -O2 under qemu-aarch64), the hostile suite (tests/stdlib/formats/html5_hostile_test.aln: crafted
+;;;         -O2, GC64K and AArch64 -O2 under qemu-aarch64), the hostile suite (tests/stdlib/formats/markup/html5_hostile_test.aln: crafted
 ;;;         nesting, token, selector and size bombs plus 6,000 mutants in every mode, 60,000 mutants at -O2 and GC64K,
 ;;;         0 raises, 0 sanitizer non-fixpoints, bounded time and RSS), the adversarial-review regressions
-;;;         (tests/stdlib/formats/html5_regress_test.aln, H1-H4 and M1-M4, all modes and AArch64), the round-72 regressions
-;;;         (tests/stdlib/formats/html5_r72_regress_test.aln: Noah's Ark attribute bomb under a time bound, column group whitespace,
+;;;         (tests/stdlib/formats/markup/html5_regress_test.aln, H1-H4 and M1-M4, all modes and AArch64), the round-72 regressions
+;;;         (tests/stdlib/formats/markup/html5_r72_regress_test.aln: Noah's Ark attribute bomb under a time bound, column group whitespace,
 ;;;         CDATA U+0000, frameset-ok after head, template-contents forms, and the round-74 checks against same-size twins:
 ;;;         Noah's Ark hash collisions and long single attributes, a failed view allocation, CDATA and column-group loops
 ;;;         after an error, NUL runs without new strings, linear NUL-heavy text runs; the round-76 checks: linear
@@ -1158,9 +1158,9 @@
     (cat label "_a64") (cat label " build aarch64 -O2") (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") file
     (cat label " aarch64 -O2 (qemu-aarch64)") "main" marker tally))
 
-;; Checks one real file's round trips and level 6 compression ratio through an entry of tests/stdlib/codec/deflate_test.aln.
+;; Checks one real file's round trips and level 6 compression ratio through an entry of tests/stdlib/codec/compression/deflate_test.aln.
 (def run-deflate-ratio (repo-dir alien label fn path tally) (!io !exec)
-  (run-modes-call repo-dir alien (cat "deflate " label " " path) "tests/stdlib/codec/deflate_test.aln"
+  (run-modes-call repo-dir alien (cat "deflate " label " " path) "tests/stdlib/codec/compression/deflate_test.aln"
     (list "--strict-types" "--caps" "none") fn (list "--file-arg" path) "ALL_TESTS_PASSED" (list 'o2 'o1gc) tally))
 
 ;; Runs each ALIEN_MAX_HEAP=50000000 --gc-stats OOM gate (fn max-live max-alloc max-ms [live-key]) on prebuilt bin;
@@ -1196,11 +1196,11 @@
       (run-deflate-oom-list repo-dir bin (cdr cases)
         (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
 
-;; Builds tests/stdlib/codec/deflate_test.aln once at -O2 and runs all 17 bounded-heap OOM regression gates under ALIEN_MAX_HEAP=50000000.
+;; Builds tests/stdlib/codec/compression/deflate_test.aln once at -O2 and runs all 17 bounded-heap OOM regression gates under ALIEN_MAX_HEAP=50000000.
 (def- run-deflate-oom (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp-dir "deflate_oom_bin"))
          (t1 (run-marker-check repo-dir "deflate build ALIEN_MAX_HEAP=50000000 OOM gate binary -O2"
-               (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/codec/deflate_test.aln"
+               (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/codec/compression/deflate_test.aln"
                      "--bin" bin)
                nil nil tally)))
     (if (sh/file-p bin)
@@ -1244,7 +1244,7 @@
       (progn
         (print "[SKIP] deflate wasm32 1024p 4-shape gate: node not found")
         tally)
-      (let* ((src (read-file (sh/path-join repo-dir "tests/stdlib/codec/deflate_test.aln")))
+      (let* ((src (read-file (sh/path-join repo-dir "tests/stdlib/codec/compression/deflate_test.aln")))
              (wrap (cat (s/replace-all src "(def main () -> str" "(def wasm-test-main () -> str")
                         "\n(def wasm-1024p-case ((id i64)) -> i64 !io\n"
                         "  (let ((r (cond ((fx= id 0) (oom-wasm-j8-r3)) ((fx= id 1) (oom-wasm-r2-j8))\n"
@@ -1336,7 +1336,7 @@
 ;; Checked codec suites shared by their parent section and their own `<name>` section: (name test-file marker).
 (def- checked-codec-specs () -> (list (list str))
   (list
-    (list "gzip_checked" "tests/stdlib/codec/gzip_checked_test.aln" "GZIP_CHECKED_OK ALL_TESTS_PASSED")
+    (list "gzip_checked" "tests/stdlib/codec/compression/gzip_checked_test.aln" "GZIP_CHECKED_OK ALL_TESTS_PASSED")
     (list "zstd_checked" "tests/stdlib/codec/zstd_checked_test.aln" "ZSTD_CHECKED_OK ALL_TESTS_PASSED")
     (list "lz4_checked" "tests/stdlib/codec/lz4_checked_test.aln" "LZ4_CHECKED_OK ALL_TESTS_PASSED")
     (list "bzip2_checked" "tests/stdlib/checked/bzip2_checked_test.aln" "BZIP2_CHECKED_OK ALL_TESTS_PASSED")
@@ -1580,17 +1580,17 @@
                  (run-compression-native repo-dir alien tmp-dir name file cases (all-modes))
                  (run-pure-a64 repo-dir alien tmp-dir name file)
                  (run-compression-a64-fixtures repo-dir tmp-dir name qemu cases)
-                 (run-modes-call repo-dir alien (cat name " deterministic mutations") "tests/stdlib/codec/compression_mutations_test.aln"
+                 (run-modes-call repo-dir alien (cat name " deterministic mutations") "tests/stdlib/codec/compression/compression_mutations_test.aln"
                    (list "--strict-types" "--caps" "none") (cat kind "-mutations") nil "COMPRESSION_MUTATIONS_OK" (all-modes))
-                 (run-modes-call repo-dir alien (cat name " scale and bomb") "tests/stdlib/codec/compression_scale_test.aln"
+                 (run-modes-call repo-dir alien (cat name " scale and bomb") "tests/stdlib/codec/compression/compression_scale_test.aln"
                    (list "--strict-types" "--caps" "io") (cat kind "-scale") nil "COMPRESSION_SCALE_OK" (list 'o1 'o2))
                  (run-peak-live-cases-rt repo-dir alien tmp-dir (cat name " r54 frame loops")
-                   "tests/stdlib/codec/compression_r54_regress_test.aln" (list "--strict-types" "--caps" "none")
+                   "tests/stdlib/codec/compression/compression_r54_regress_test.aln" (list "--strict-types" "--caps" "none")
                    (if (equal kind "zstd")
                      (list "zstd-many")
                      (list "lz4-many" (cons "lz4-past-128mib" (mem-limits 335544320 671088640 0))))
                    "COMPRESSION_R54_OK" (mem-limits (if (equal kind "zstd") 25165824 16777216) 1000000000 0) (all-modes))
-                 (run-a64-cases repo-dir alien tmp-dir (cat name "_r54") "tests/stdlib/codec/compression_r54_regress_test.aln"
+                 (run-a64-cases repo-dir alien tmp-dir (cat name "_r54") "tests/stdlib/codec/compression/compression_r54_regress_test.aln"
                    (if (equal kind "zstd") (list "zstd-many") (list "lz4-many" "lz4-past-128mib")) "COMPRESSION_R54_OK"))))
     (cond
       ((equal kind "zstd")
@@ -1601,9 +1601,9 @@
 
 ;; Compiles the three public codec roots and exercises the strict library through native, GC, AArch64, WASI, opt-notes, and checked codecs.
 (def- run-bzip2xz ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (let* ((pure (list "--strict-types" "--caps" "none")) (suite "tests/stdlib/codec/bzip2_xz_test.aln")
-         (regress "tests/stdlib/codec/bzip2_xz_regress_test.aln")
-         (edge "tests/stdlib/codec/bzip2_xz_edge_test.aln")
+  (let* ((pure (list "--strict-types" "--caps" "none")) (suite "tests/stdlib/codec/compression/bzip2_xz_test.aln")
+         (regress "tests/stdlib/codec/compression/bzip2_xz_regress_test.aln")
+         (edge "tests/stdlib/codec/compression/bzip2_xz_edge_test.aln")
          (wsrc (sh/path-join tmp-dir "bzip2_xz_wasi.aln"))
          (_w (write-file wsrc (cat (s/replace-all (read-file (sh/path-join repo-dir suite)) "(def main () -> str"
                                      "(def wasm-test-main () -> str")
@@ -1626,7 +1626,7 @@
       (run-peak-live-cases repo-dir alien tmp-dir "lzma 64 MiB dictionary claims on tiny streams" edge pure
         (list "lzma-dict-alloc") "LZMA_DICT_ALLOC_OK" (mem-limits 8388608 16777216 0) (list 'o2 'o2gc))
       (run-marker-check repo-dir "bzip2/lzma/xz live compatibility and 100 MiB expansion caps"
-        (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/stdlib/codec/run_bzip2_xz_oracle.aln" alien tmp-dir)
+        (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/stdlib/codec/compression/run_bzip2_xz_oracle.aln" alien tmp-dir)
         nil "BZIP2_XZ_LIVE_ORACLE_OK")
       (run-opt-fallback-dual repo-dir alien "compress.bzip2" "lib/compress/bzip2.aln")
       (run-opt-fallback-dual repo-dir alien "compress.bzip2_decode" "lib/compress/bzip2_decode.aln")
@@ -2348,7 +2348,7 @@
 ;; Runs the pyarrow oracle at -O2: PASS on PARQUET_ORACLE_OK; without Python or pyarrow only its [SKIP] lines are
 ;; printed and nothing is counted; anything else is a FAIL.
 (def run-parquet-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/stdlib/formats/parquet_oracle_test.aln" "--run" "main"))
+  (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/stdlib/formats/parquet/parquet_oracle_test.aln" "--run" "main"))
          (res (sh/exec-in-dir repo-dir nil argv ""))
          (out (cat (at res 1) (at res 2))))
     (if (and (fx= (at res 0) 0) (s/contains out "PARQUET_ORACLE_SKIP"))
@@ -3307,7 +3307,7 @@
           (run-marker-check repo-dir "bench/html5 C baseline sanitize under ASan/LSan/UBSan" (list bin fx "sanitize" "verify") env
             "VERIFY_OK sanitize"))))))
 
-;; Runs tests/stdlib/formats/html5_regress_test.aln main-u64 (the html-decode-until-lt differential against html-decode-refs and its
+;; Runs tests/stdlib/formats/markup/html5_regress_test.aln main-u64 (the html-decode-until-lt differential against html-decode-refs and its
 ;; word-offset probes, which execute decode-u8-lt-loop and u8-copy-raw) on Wasm32 --wasm-compact --wasm-no-tail-call at
 ;; -O1 and -O2 under Node WASI through a printing wrapper; the full regress main overflows the compact shadow stack by
 ;; design ([SKIP] without node; skipped in the fast tier).
@@ -3320,7 +3320,7 @@
       (t
        (let* ((wsrc (sh/path-join tmp-dir "html5_u64_wasi.aln"))
               (runner (sh/path-join tmp-dir "html5_u64_wasi.cjs"))
-              (_w (write-file wsrc (cat (s/replace-all (read-file (sh/path-join repo-dir "tests/stdlib/formats/html5_regress_test.aln"))
+              (_w (write-file wsrc (cat (s/replace-all (read-file (sh/path-join repo-dir "tests/stdlib/formats/markup/html5_regress_test.aln"))
                                                        "(def main () -> str !try" "(def regress-main () -> str !try")
                                         "\n(def main () -> i64 (!io !try) (progn (print (main-u64)) 0))\n")))
               (_r (write-file runner
@@ -3608,19 +3608,19 @@
       (ra run-modes "ecc_qr 50k malformed" "tests/stdlib/media/ecc_qr_edge_test.aln" strict "MALFORMED=50000" (o2 o2gc))
       (rat run-pure-a64 "ecc_qr" "tests/stdlib/media/ecc_qr_test.aln")))
     ;; Section pkg: json/path/jsonl and sse/jsonrpc (and the round-16 JSON writer regressions) in every
-    ;; mode, Lean 4 extraction of path, and the escape-heavy JSON codec and sse heap bounds (each tests/stdlib/formats/json_mem_test.aln and tests/stdlib/net/sse_mem_test.aln
+    ;; mode, Lean 4 extraction of path, and the escape-heavy JSON codec and sse heap bounds (each tests/stdlib/formats/json/json_mem_test.aln and tests/stdlib/net/sse_mem_test.aln
     ;; case in its own process, PEAK_LIVE <= 96 MiB).
     (sec "pkg" '((ra run-modes "pkg --caps none" "tests/tooling/pkg_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
       (ra run-modes "sse_jsonrpc --caps none" "tests/stdlib/net/sse_jsonrpc_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
       (ra run-modes "sse_regress --caps none" "tests/stdlib/net/sse_regress_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
       (ra run-modes "jsonrpc_regress --caps try" "tests/stdlib/net/jsonrpc_regress_test.aln" ("--caps" "try") "ALL_TESTS_PASSED" all)
-      (ra run-modes "json_r16 --caps io,try" "tests/stdlib/formats/json_r16_test.aln" ("--caps" "io,try") "ALL_TESTS_PASSED" all)
-      (ra run-modes "jsonl_fastpath --caps io" "tests/stdlib/formats/jsonl_fastpath_test.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
+      (ra run-modes "json_r16 --caps io,try" "tests/stdlib/formats/json/json_r16_test.aln" ("--caps" "io,try") "ALL_TESTS_PASSED" all)
+      (ra run-modes "jsonl_fastpath --caps io" "tests/stdlib/formats/json/jsonl_fastpath_test.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
       (r run-line-check "jsonl_fastpath 64MiB raw-copy guard (-O2)"
-        (alien "-O2" "--caps" "io" "--lib-dir" "lib" "--file" "tests/stdlib/formats/jsonl_fastpath_test.aln" "--run" "main-64mib") nil
+        (alien "-O2" "--caps" "io" "--lib-dir" "lib" "--file" "tests/stdlib/formats/json/jsonl_fastpath_test.aln" "--run" "main-64mib") nil
         "JSONL_64MIB_OK")
       ;; Catches allocation-wasting hard-bailout backoff regressions (2-key 3000B-string + null tail; ~35.1 MB ON vs ~45.9 MB OFF).
-      (rat run-peak-live-cases "jsonl_backoff" "tests/stdlib/formats/jsonl_fastpath_test.aln" ("--caps" "io") ("main-backoff-alloc")
+      (rat run-peak-live-cases "jsonl_backoff" "tests/stdlib/formats/json/jsonl_fastpath_test.aln" ("--caps" "io") ("main-backoff-alloc")
         "JSONL_BACKOFF_OK" (mem 50331648 40000000 0) (o2))
       (r run-marker-check "jtools.jsonl x86-64 -O2 --opt-notes --fail-on-opt-fallback"
         (alien "-O2" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "x86-64-linux" "--lib-dir" "lib" "--file"
@@ -3629,9 +3629,9 @@
         (alien "-O2" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "aarch64-linux" "--lib-dir" "lib" "--file"
           "lib/jtools/jsonl.aln") nil nil)
       (rat run-a64-file t "[SKIP] jsonl_fastpath aarch64 -O2: qemu-aarch64 not found" "jsonl_fastpath_a64" "jsonl_fastpath build aarch64 -O2"
-        ("-O2" "--target" "aarch64-linux" "--caps" "io") "tests/stdlib/formats/jsonl_fastpath_test.aln" "jsonl_fastpath aarch64 -O2 (qemu-aarch64)"
+        ("-O2" "--target" "aarch64-linux" "--caps" "io") "tests/stdlib/formats/json/jsonl_fastpath_test.aln" "jsonl_fastpath aarch64 -O2 (qemu-aarch64)"
         "main" "ALL_TESTS_PASSED")
-      (rat run-wasm32-compact-marker "jsonl_fastpath" "tests/stdlib/formats/jsonl_fastpath_test.aln" ("--caps" "io") "ALL_TESTS_PASSED")
+      (rat run-wasm32-compact-marker "jsonl_fastpath" "tests/stdlib/formats/json/jsonl_fastpath_test.aln" ("--caps" "io") "ALL_TESTS_PASSED")
       (ra run-modes "sjson_acr_proto_regress --caps io,try --strict-types" "tests/core/sjson_acr_proto_regress_test.aln"
         ("--caps" "io,try" "--strict-types") "sjson_acr_proto_regress_test: PASS (25 checks)" all)
       (rat run-wasm32-compact-marker "sjson_acr_proto_regress" "tests/core/sjson_acr_proto_regress_test.aln" ("--caps" "io,try" "--strict-types")
@@ -3641,11 +3641,11 @@
         "ALL_TRY_TESTS_PASSED")
       (r run-marker-check "path Lean 4 extraction (--lean)" (alien "--lib-dir" "lib" "--file" "lib/path.aln" "--lean" "--lean-out" (tmp "path.lean"))
         nil nil)
-      (rat run-peak-live-cases "json_mem" "tests/stdlib/formats/json_mem_test.aln" ("--caps" "none")
+      (rat run-peak-live-cases "json_mem" "tests/stdlib/formats/json/json_mem_test.aln" ("--caps" "none")
         ("sjson-escapes" "sjson-unicode" "json-escapes" "json-unique-unicode" "jsonl-escapes" "jsonrpc-escapes" "lsp-escapes" "lsp-unicode"
           "lsp-reader-escapes" "sjson-encode" "sjson-encode-pretty" "sjson-json-escape" "json-quote-str" "json-stringify" "json-invalid-key"
           "lsp-json-quote" "lsp-json-encode" "jsonrpc-encode-result") "JSON_MEM_OK" (mem 100663296 2147483648 0) (o1 o2))
-      (rat run-peak-live-cases-rt "json_mem skewed-first-element & DAG-wrap presize (GC64K)" "tests/stdlib/formats/json_mem_test.aln" ("--caps" "none")
+      (rat run-peak-live-cases-rt "json_mem skewed-first-element & DAG-wrap presize (GC64K)" "tests/stdlib/formats/json/json_mem_test.aln" ("--caps" "none")
         ("sjson-encode-skewed" "json-stringify-skewed" "sjson-encode-dag-wrap" "json-stringify-dag-wrap") "JSON_MEM_OK" (mem 100663296 536870912 0)
         (o1gc o2gc))
       (rat run-peak-live-cases "sse_mem" "tests/stdlib/net/sse_mem_test.aln" ("--caps" "none")
@@ -3757,15 +3757,15 @@
     ;; Section deflate: zero-caps compile check of deflate, its pure suite in every mode and on AArch64, ratios on
     ;; real source, JSON and prose files, the 100 MiB bomb rejected at a 64 KiB cap in under 5 ms, and gzip_checked.
     (sec "deflate" '((rat run-pdf-compiles ("deflate"))
-      (ra run-modes "deflate --strict-types --caps none" "tests/stdlib/codec/deflate_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "deflate --strict-types --caps none" "tests/stdlib/codec/compression/deflate_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pdf-compiles ("deflate_stream"))
-      (ra run-modes "deflate_stream --strict-types --caps none" "tests/stdlib/codec/deflate_stream_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-peak-live-cases-rt "deflate_stream bounded copy-volume (32k 1B stored + interleaved)" "tests/stdlib/codec/deflate_stream_test.aln" strict
+      (ra run-modes "deflate_stream --strict-types --caps none" "tests/stdlib/codec/compression/deflate_stream_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-peak-live-cases-rt "deflate_stream bounded copy-volume (32k 1B stored + interleaved)" "tests/stdlib/codec/compression/deflate_stream_test.aln" strict
         ("sandbox-bounded") "SANDBOX_BOUNDED_OK" (mem 4194304 1073741824 0) all)
       (rat run-reject-check "deflate_stream_replay_reject.aln" "deflate_stream consumed ZlibStream replay rejected at compile time"
         "(import deflate_stream :as ds)\n(def main () -> i64\n  (let* (((s0 ds/ZlibStream) (ds/zlib-stream-init \"\" 0 0 16))\n         ((s1 ds/ZlibStream) (ds/zlib-stream-step! s0 16 16))\n         ((s2 ds/ZlibStream) (ds/zlib-stream-step! s0 16 16)))\n    (fx+ (ds/zlibstep-status (ds/zlib-stream-out s1)) (ds/zlibstep-status (ds/zlib-stream-out s2)))))\n"
         "Uniqueness error")
-      (rat run-pure-a64 "deflate_stream" "tests/stdlib/codec/deflate_stream_test.aln")
+      (rat run-pure-a64 "deflate_stream" "tests/stdlib/codec/compression/deflate_stream_test.aln")
       (r run-marker-check "deflate build production-extracted rev15/hint checker"
         (alien "-O2" "--lib-dir" "lib" "--file" "bench/media/w4_deflate_bench.aln" "--bin" (tmp "w4_prod_drv")) nil nil)
       (r run-marker-check "deflate production-extracted rev15 (65,535 pairs) & builder-request hints"
@@ -3774,18 +3774,18 @@
       (ra run-deflate-ratio "ratio >= 3x (JSON)" "ratio-file" "bench/ml/results.json")
       (ra run-deflate-ratio "ratio >= 2.5x (English prose)" "ratio-prose" "docs/language-guide.md")
       (rat run-a64-file nil "[SKIP] deflate --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found" "deflate_a64"
-        "deflate build aarch64-linux -O2" ("-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux") "tests/stdlib/codec/deflate_test.aln"
+        "deflate build aarch64-linux -O2" ("-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux") "tests/stdlib/codec/compression/deflate_test.aln"
         "deflate --strict-types --caps none aarch64-linux -O2 (qemu)" "main" "ALL_TESTS_PASSED")
-      (ra run-modes "deflate 100 MiB bomb rejected in < 5 ms" "tests/stdlib/codec/deflate_bomb_time.aln" ("--strict-types" "--caps" "io") "BOMB_OK"
+      (ra run-modes "deflate 100 MiB bomb rejected in < 5 ms" "tests/stdlib/codec/compression/deflate_bomb_time.aln" ("--strict-types" "--caps" "io") "BOMB_OK"
         (o1 o2))
-      (ra run-modes-call "deflate O(n) sticky-rescan in-process ratio (t8192 < 3*t8191)" "tests/stdlib/codec/deflate_bomb_time.aln"
+      (ra run-modes-call "deflate O(n) sticky-rescan in-process ratio (t8192 < 3*t8191)" "tests/stdlib/codec/compression/deflate_bomb_time.aln"
         ("--strict-types" "--caps" "io") "sticky-rescan-ratio" nil "STICKY_RESCAN_OK" (o2))
-      (ra run-modes "compression_r54 frame/member joins --strict-types --caps none" "tests/stdlib/codec/compression_r54_regress_test.aln" strict
+      (ra run-modes "compression_r54 frame/member joins --strict-types --caps none" "tests/stdlib/codec/compression/compression_r54_regress_test.aln" strict
         "COMPRESSION_R54_OK ALL_TESTS_PASSED" all)
-      (rat run-pure-a64 "compression_r54" "tests/stdlib/codec/compression_r54_regress_test.aln")
-      (rat run-peak-live-cases-rt "compression_r54 tiny gzip members" "tests/stdlib/codec/compression_r54_regress_test.aln" strict ("gzip-many")
+      (rat run-pure-a64 "compression_r54" "tests/stdlib/codec/compression/compression_r54_regress_test.aln")
+      (rat run-peak-live-cases-rt "compression_r54 tiny gzip members" "tests/stdlib/codec/compression/compression_r54_regress_test.aln" strict ("gzip-many")
         "COMPRESSION_R54_OK" (mem 25165824 3200000000 0) all)
-      (rat run-a64-cases "compression_r54_gzip" "tests/stdlib/codec/compression_r54_regress_test.aln" ("gzip-many") "COMPRESSION_R54_OK")
+      (rat run-a64-cases "compression_r54_gzip" "tests/stdlib/codec/compression/compression_r54_regress_test.aln" ("gzip-many") "COMPRESSION_R54_OK")
       (rat run-deflate-oom) (rat run-deflate-wasm32-1024p) (rat run-named-checked-codec "gzip_checked")))
     (only "gzip_checked" '((rat run-named-checked-codec "gzip_checked")))
     ;; Run the package crypto gate: module builds, unit/linked suites and static strict-type rejects, folding (pass . fail).
@@ -3900,20 +3900,20 @@
     (sec "toml" '((rat run-pdf-compiles ("toml"))
       (r run-marker-check "toml hot kernels x86-64 -O2 --fail-on-opt-fallback"
         (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
-          "tests/stdlib/formats/toml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "tests/stdlib/formats/toml/toml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "toml_lex/scan-clean-lf-swar,toml/fast-shape-kvs,toml/fast-comp-lookup") nil nil)
       (r run-marker-check "toml hot kernels aarch64 -O2 --fail-on-opt-fallback"
         (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
-          "tests/stdlib/formats/toml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "tests/stdlib/formats/toml/toml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "toml_lex/scan-clean-lf-swar,toml/fast-shape-kvs,toml/fast-comp-lookup") nil nil)
-      (ra run-modes "toml --strict-types --caps none" "tests/stdlib/formats/toml_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "toml --strict-types --caps none" "tests/stdlib/formats/toml/toml_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-a64-file nil "[SKIP] toml aarch64 -O2: qemu-aarch64 not found" "toml_a64" "toml build aarch64 -O2"
-        ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/formats/toml_test.aln" "toml aarch64 -O2 (qemu-aarch64)"
+        ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/formats/toml/toml_test.aln" "toml aarch64 -O2 (qemu-aarch64)"
         "main" "ALL_TESTS_PASSED")
-      (ra run-modes "toml 1 MiB header + 20k lines in < 1 s" "tests/stdlib/formats/toml_dos_time.aln" ("--strict-types" "--caps" "io") "TOML_DOS_OK"
+      (ra run-modes "toml 1 MiB header + 20k lines in < 1 s" "tests/stdlib/formats/toml/toml_dos_time.aln" ("--strict-types" "--caps" "io") "TOML_DOS_OK"
         (o1 o2))
       (ra run-peak-live-modes "toml 16 MB escapes/CRLF/8M-element array/deep-sibling format PEAK_LIVE <= 128 MiB"
-        "tests/stdlib/formats/toml_mem_test.aln" strict "TOML_MEM_OK" 134217728 (o1 o2))))
+        "tests/stdlib/formats/toml/toml_mem_test.aln" strict "TOML_MEM_OK" 134217728 (o1 o2))))
     (sec "graph" run-graph)
     ;; Strict pure module builds, mathematical oracles, and a memory- and time-bounded validation campaign.
     (sec "graph_comm" '((r run-catalog-count) (rat scicomp-compiles ("query.graph_comm" "query.graph_cent" "query.graph_spectral"))
@@ -4022,21 +4022,21 @@
     (sec "xml" '((rat run-pdf-compiles ("data.xml"))
       (r run-marker-check "xml hot kernels x86-64 -O2 --fail-on-opt-fallback"
         (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
-          "tests/stdlib/formats/xml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "tests/stdlib/formats/markup/xml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot") nil nil)
       (r run-marker-check "xml hot kernels aarch64 -O2 --fail-on-opt-fallback"
         (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
-          "tests/stdlib/formats/xml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "tests/stdlib/formats/markup/xml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot") nil nil)
-      (ra run-modes "xml --strict-types --caps none" "tests/stdlib/formats/xml_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "xml --strict-types --caps none" "tests/stdlib/formats/markup/xml_test.aln" strict "ALL_TESTS_PASSED" all)
       (ra run-modes "textfmt_opt_regress --strict-types --caps none" "tests/stdlib/formats/textfmt_opt_regress_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "textfmt_opt_regress" "tests/stdlib/formats/textfmt_opt_regress_test.aln")
       (rat run-pure-wasm32-compact "textfmt_opt_regress" "tests/stdlib/formats/textfmt_opt_regress_test.aln")
-      (ra run-modes "xml r50 VersionNum 1.x and attribute node budget" "tests/stdlib/formats/xml_r50_regress_test.aln" strict "XML_R50_OK" all)
-      (rat run-pure-a64 "xml" "tests/stdlib/formats/xml_test.aln") (rat run-pure-a64 "xml_r50" "tests/stdlib/formats/xml_r50_regress_test.aln")
-      (rat run-pure-wasm32-compact "xml" "tests/stdlib/formats/xml_test.aln")
-      (ra run-modes-call "xml hard allocation ceilings" "tests/stdlib/formats/xml_test.aln" strict "main-caps" nil "XML_CAPS_OK" (o2))
-      (ra run-modes "xml 100k elements in <100 ms" "tests/stdlib/formats/xml_scale_test.aln" ("--strict-types" "--caps" "io") "XML_SCALE_OK" (o2))))))
+      (ra run-modes "xml r50 VersionNum 1.x and attribute node budget" "tests/stdlib/formats/markup/xml_r50_regress_test.aln" strict "XML_R50_OK" all)
+      (rat run-pure-a64 "xml" "tests/stdlib/formats/markup/xml_test.aln") (rat run-pure-a64 "xml_r50" "tests/stdlib/formats/markup/xml_r50_regress_test.aln")
+      (rat run-pure-wasm32-compact "xml" "tests/stdlib/formats/markup/xml_test.aln")
+      (ra run-modes-call "xml hard allocation ceilings" "tests/stdlib/formats/markup/xml_test.aln" strict "main-caps" nil "XML_CAPS_OK" (o2))
+      (ra run-modes "xml 100k elements in <100 ms" "tests/stdlib/formats/markup/xml_scale_test.aln" ("--strict-types" "--caps" "io") "XML_SCALE_OK" (o2))))))
 
 ;; Section rows, part 4 of 10, in `all` execution order (see section-table).
 (def- section-rows-4 () (!io !fs !exec !dyn)
@@ -4277,17 +4277,17 @@
           "--opt-notes-fn" "data.parquet_values/u8-to-i32v-loop" "--opt-notes-fn" "data.parquet_bytes/plain-offsets-dense"
           "--lib-dir" "lib" "--file" "lib/data/parquet.aln") nil nil)
       (rat run-pdf-compiles ("data.parquet_dump"))
-      (ra run-modes "parquet --strict-types --caps fs-ro" "tests/stdlib/formats/parquet_test.aln" ("--strict-types" "--caps" "fs-ro") "ALL_TESTS_PASSED"
+      (ra run-modes "parquet --strict-types --caps fs-ro" "tests/stdlib/formats/parquet/parquet_test.aln" ("--strict-types" "--caps" "fs-ro") "ALL_TESTS_PASSED"
         all)
-      (rat run-caps-a64 "parquet" "tests/stdlib/formats/parquet_test.aln" "fs-ro")
-      (ra run-modes "parquet_hostile --strict-types --caps io" "tests/stdlib/formats/parquet_hostile_test.aln" ("--strict-types" "--caps" "io")
+      (rat run-caps-a64 "parquet" "tests/stdlib/formats/parquet/parquet_test.aln" "fs-ro")
+      (ra run-modes "parquet_hostile --strict-types --caps io" "tests/stdlib/formats/parquet/parquet_hostile_test.aln" ("--strict-types" "--caps" "io")
         "ALL_TESTS_PASSED" all)
-      (rat run-caps-a64 "parquet_hostile" "tests/stdlib/formats/parquet_hostile_test.aln" "io")
-      (ra run-modes "parquet_scale 200k rows <120 ms plain, <400 ms snappy, bombs <25 ms" "tests/stdlib/formats/parquet_scale_test.aln"
+      (rat run-caps-a64 "parquet_hostile" "tests/stdlib/formats/parquet/parquet_hostile_test.aln" "io")
+      (ra run-modes "parquet_scale 200k rows <120 ms plain, <400 ms snappy, bombs <25 ms" "tests/stdlib/formats/parquet/parquet_scale_test.aln"
         ("--strict-types" "--caps" "io") "PARQUET_SCALE_OK" (o2))
-      (ra run-modes "parquet_fuzz 1,500 mutants: no raise, <2 s each" "tests/stdlib/formats/parquet_fuzz_test.aln"
+      (ra run-modes "parquet_fuzz 1,500 mutants: no raise, <2 s each" "tests/stdlib/formats/parquet/parquet_fuzz_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "PARQUET_FUZZ_OK" (o2 o2gc))
-      (rat run-wasm32-compact-marker "parquet_wasm_zstd" "tests/stdlib/formats/parquet_wasm_zstd_test.aln" ("--strict-types" "--caps" "io")
+      (rat run-wasm32-compact-marker "parquet_wasm_zstd" "tests/stdlib/formats/parquet/parquet_wasm_zstd_test.aln" ("--strict-types" "--caps" "io")
         "PARQUET_WASM_ZSTD_OK")
       (ra run-parquet-oracle)))))
 
@@ -4969,11 +4969,11 @@
                      ("html5_ent" "html5_tags" "html5_tok" "html5_dom" "html5_body" "html5_tree" "html5_table" "html5" "html5_sanitize"
                        "css_selector_parse" "css_selector"))
       (ra run-modes "html5 conformance (trees, fragments, entities, sanitizer, selectors) --strict-types --caps none"
-        "tests/stdlib/formats/html5_test.aln" strict
+        "tests/stdlib/formats/markup/html5_test.aln" strict
         "ALL_TESTS_PASSED 646 checks DIGEST=bc8f08958f7f40e527ac83b13bbf11cad634d3b5a9b894496ce77db49a1af721" all)
-      (rat run-a64-cases "html5" "tests/stdlib/formats/html5_test.aln" ("main")
+      (rat run-a64-cases "html5" "tests/stdlib/formats/markup/html5_test.aln" ("main")
         "ALL_TESTS_PASSED 646 checks DIGEST=bc8f08958f7f40e527ac83b13bbf11cad634d3b5a9b894496ce77db49a1af721")
-      (rat run-pure-wasm32-compact "html5" "tests/stdlib/formats/html5_test.aln") (rat run-html5-u64-wasm32)
+      (rat run-pure-wasm32-compact "html5" "tests/stdlib/formats/markup/html5_test.aln") (rat run-html5-u64-wasm32)
       (ra run-opt-fallback-dual-fn "html5_ent u64 entity decoder hot kernels" "lib/html5_ent.aln"
         "html5_ent/html-decode-until-lt-fast,html5_ent/fast-ent-w7-u8,html5_ent/u8-copy-raw")
       (ra run-opt-fallback-dual-fn "html5 fast-path PTW hot kernels" "lib/html5.aln"
@@ -4982,17 +4982,17 @@
         "html5_dom/build-tidx-tail,html5_dom/fp-build-tidx")
       (ra run-opt-fallback-dual-fn "html5_tok UTF-8 validator hot kernel" "lib/html5_tok.aln"
         "html5_tok/utf8-valid-at")
-      (ra run-modes "html5_hostile crafted bombs + 6,000 mutants --strict-types --caps io,fs-ro,try" "tests/stdlib/formats/html5_hostile_test.aln"
+      (ra run-modes "html5_hostile crafted bombs + 6,000 mutants --strict-types --caps io,fs-ro,try" "tests/stdlib/formats/markup/html5_hostile_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" all)
-      (rat run-caps-a64 "html5_hostile" "tests/stdlib/formats/html5_hostile_test.aln" "io,fs-ro,try")
-      (ra run-modes "html5_regress adversarial-review findings H1-H4 M1-M4 --strict-types --caps try" "tests/stdlib/formats/html5_regress_test.aln"
+      (rat run-caps-a64 "html5_hostile" "tests/stdlib/formats/markup/html5_hostile_test.aln" "io,fs-ro,try")
+      (ra run-modes "html5_regress adversarial-review findings H1-H4 M1-M4 --strict-types --caps try" "tests/stdlib/formats/markup/html5_regress_test.aln"
         ("--strict-types" "--caps" "try") "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED" all)
-      (rat run-caps-a64 "html5_regress" "tests/stdlib/formats/html5_regress_test.aln" "try")
+      (rat run-caps-a64 "html5_regress" "tests/stdlib/formats/markup/html5_regress_test.aln" "try")
       (ra run-modes
         "html5_r72_regress Noah's Ark, column group, CDATA NUL, frameset-ok, template forms, R74 digest, post-error stops, R76 DOCTYPE scans and open-tag refcounts --strict-types --caps io,try"
-        "tests/stdlib/formats/html5_r72_regress_test.aln" ("--strict-types" "--caps" "io,try") "REGRESS_R72_OK ALL_TESTS_PASSED" all)
-      (rat run-caps-a64 "html5_r72_regress" "tests/stdlib/formats/html5_r72_regress_test.aln" "io,try")
-      (ra run-modes-call "html5_hostile 60,000 document/selector mutants: 0 raises" "tests/stdlib/formats/html5_hostile_test.aln"
+        "tests/stdlib/formats/markup/html5_r72_regress_test.aln" ("--strict-types" "--caps" "io,try") "REGRESS_R72_OK ALL_TESTS_PASSED" all)
+      (rat run-caps-a64 "html5_r72_regress" "tests/stdlib/formats/markup/html5_r72_regress_test.aln" "io,try")
+      (ra run-modes-call "html5_hostile 60,000 document/selector mutants: 0 raises" "tests/stdlib/formats/markup/html5_hostile_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "fuzz60k" nil "FUZZ60K_PASSED" (o2 o2gc))
       (rat run-html5-c-sanitizer)))
     ;; Section jsonschema: zero-caps strict compiles of the JSON Schema, JSON Patch and JMESPath modules, the compliance
@@ -5046,8 +5046,8 @@
     (sec "vector" '((ra run-opt-fallback-dual "db.vector" "lib/db/vector.aln")
       (ra run-opt-fallback-dual "db.vector_1m (17 @opt-hot)" "lib/db/vector_1m.aln")
       (ra run-opt-fallback-dual "db.aql (11 @opt-hot)" "lib/db/aql.aln")
-      (ra run-modes-call "db.vector suite --strict-types --caps none" "tests/db/vector_test.aln" strict "suite" nil "VECTOR_SUITE_OK" all)
-      (ra run-modes "db.vector SIMD builtin trap checks" "tests/db/vector_oob_test.aln" ("--strict-types" "--caps" "io,try")
+      (ra run-modes-call "db.vector suite --strict-types --caps none" "tests/db/vector/vector_test.aln" strict "suite" nil "VECTOR_SUITE_OK" all)
+      (ra run-modes "db.vector SIMD builtin trap checks" "tests/db/vector/vector_oob_test.aln" ("--strict-types" "--caps" "io,try")
         "All vector builtin OOB checks PASSED" all)
       (ra run-modes "vector_r57 regressions" "tests/core/vector_r57_regress_test.aln" ("--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "vector_r57" "tests/core/vector_r57_regress_test.aln" "io,try")))

@@ -347,7 +347,7 @@ Target modules: [`lib/web/h1.aln`](../../../lib/web/h1.aln),
 [`lib/acr_quic.aln`](../../../lib/acr_quic.aln),
 [`bench/alien_os/uk_web/uk_wire_probe.aln`](../../../bench/alien_os/uk_web/uk_wire_probe.aln),
 [`tests/os/run_os_uk_web_test.aln`](../../../tests/os/run_os_uk_web_test.aln),
-[`tests/web/h1_engine_test.aln`](../../../tests/web/h1_engine_test.aln),
+[`tests/web/pure/h1_engine_test.aln`](../../../tests/web/pure/h1_engine_test.aln),
 [`tests/os/uk_h1_fast_test.aln`](../../../tests/os/uk_h1_fast_test.aln).
 
 - **Protocol-Specific Overload and Multiplexing Oracles (`[existing]` `uk_overload_unit`,
@@ -365,7 +365,7 @@ Target modules: [`lib/web/h1.aln`](../../../lib/web/h1.aln),
     zero-byte write per `lib/web/h1.aln:1164-1182` `emit-ctrl-reply`, with evidence of the
     matching timeout/error/reserve shortfall and full credit reclamation, matching the paired
     zero-byte/one-byte boundary in
-    [`tests/web/h1_engine_test.aln`](../../../tests/web/h1_engine_test.aln) and extended to a
+    [`tests/web/pure/h1_engine_test.aln`](../../../tests/web/pure/h1_engine_test.aln) and extended to a
     paired zero-byte/one-byte control-reserve check in W2 `mc_web_overload_test`), or
     deliberate transport abort (`RST`, never clean FIN) once `>= 1` response byte has been
     accepted when cutting a started stalled response

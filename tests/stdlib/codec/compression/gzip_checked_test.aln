@@ -1,0 +1,491 @@
+;;; tests/stdlib/codec/compression/gzip_checked_test.aln -- RFC 1952 Gzip + RFC 1950 Zlib Container Framing
+;;; Anti-CVE Validator, CRC-32, Adler-32, Stored-DEFLATE Encoders, 61-bit Overflow,
+;;; Zero-Alloc Reuse & Bidirectional lib/deflate.aln Interop Test Suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import deflate :as z)
+(import gzip_checked :as gz)
+
+;; Copy ASCII string `s` into `!u8-vec` starting at index `i`.
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+;; Convert byte string `s` into a `u8-vec`.
+(def- u8-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Extract `buf[off..off+n)` as a `str` for `lib/deflate.aln` interop.
+(def- u8-slice-str ((buf &u8-vec) (off i64) (n i64)) -> str
+  (bytes-from-tvec (copy-bytes (u8-vec-make n 0) 0 buf off 0 n) 0 n))
+
+;; Fill a `u8-vec` of length `n` with bytes `(i * 37 + 13) & 255`.
+(def- mk-pattern-loop ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (mk-pattern-loop (u8-vec-set out i (fxand (fx+ (fx* i 37) 13) 255)) (fx+ i 1) n)))
+
+;; Build a deterministic `n`-byte binary test payload.
+(def- mk-pattern ((n i64)) -> u8-vec
+  (mk-pattern-loop (u8-vec-make n 0) 0 n))
+
+;; Compare two `u8-vec`s byte-for-byte over `[i..n)`.
+(def- u8-eq-loop ((a &u8-vec) (b &u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+;; True iff `a` and `b` have identical length and bytes.
+(def- u8-eq? ((a &u8-vec) (b &u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+;; Copy `src[soff..soff+n)` into `dst[doff..doff+n)`.
+(def- copy-bytes ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-bytes (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+
+;; Write little-endian u16 `v` at `out[p..p+2)`.
+(def- set-le16 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set out p (fxand v 255)) (fx+ p 1) (fxand (fxshr v 8) 255)))
+
+;; Write little-endian u32 `v` at `out[p..p+4)`.
+(def- set-le32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set out p (fxand v 255))
+        (fx+ p 1) (fxand (fxshr v 8) 255))
+      (fx+ p 2) (fxand (fxshr v 16) 255))
+    (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+;; Write big-endian u32 `v` at `out[p..p+4)`.
+(def- set-be32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set out p (fxand (fxshr v 24) 255))
+        (fx+ p 1) (fxand (fxshr v 16) 255))
+      (fx+ p 2) (fxand (fxshr v 8) 255))
+    (fx+ p 3) (fxand v 255)))
+
+;; Build a minimal valid fixed-Huffman gzip member (20 B: 10B hdr + `03 00` + 8B trailer with custom `isize`).
+(def- mk-min-gzip ((flg i64) (xfl i64) (isize i64)) -> u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 20 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b0 0 31) 1 139) 2 8) 3 flg))
+         ((b2 !u8-vec) (u8-vec-set (u8-vec-set b1 8 xfl) 9 255))
+         ((b3 !u8-vec) (u8-vec-set (u8-vec-set b2 10 3) 11 0)))
+    (set-le32 b3 16 isize)))
+
+;; Build a minimal valid zlib member (`cmf`, `flg`, optional 4B `dictid`, 2B fixed-Huffman `03 00`, 4B Adler-32=1).
+(def- mk-min-zlib ((cmf i64) (flg i64) (has-dict bool) (dictid i64)) -> u8-vec
+  (let* ((tot (if has-dict 12 8))
+         ((b0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make tot 0) 0 cmf) 1 flg))
+         ((b1 !u8-vec) (if has-dict (set-be32 b0 2 dictid) b0))
+         (dp (if has-dict 6 2))
+         ((b2 !u8-vec) (u8-vec-set (u8-vec-set b1 dp 3) (fx+ dp 1) 0)))
+    (set-be32 b2 (fx+ dp 2) 1)))
+
+;; Build a gzip member with `FEXTRA` payload `extra` (`flg=4`, 10B hdr + 2B XLEN + extra + `03 00` + 8B trailer).
+(def- mk-gzip-fextra ((extra &u8-vec)) -> u8-vec
+  (let* ((xl (u8-vec-len extra))
+         (tot (fx+ 22 xl))
+         ((b0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make tot 0) 0 31) 1 139) 2 8) 3 4))
+         ((b1 !u8-vec) (set-le16 (u8-vec-set b0 9 255) 10 xl))
+         ((b2 !u8-vec) (copy-bytes b1 12 extra 0 0 xl))
+         (dp (fx+ 12 xl)))
+    (u8-vec-set (u8-vec-set b2 dp 3) (fx+ dp 1) 0)))
+
+;; Build a gzip member with `FNAME` (`flg=8`) or `FCOMMENT` (`flg=16`) + optional NUL terminator.
+(def- mk-gzip-str-field ((flg i64) (txt &u8-vec) (with-nul bool)) -> u8-vec
+  (let* ((tl (u8-vec-len txt))
+         (nul-sz (if with-nul 1 0))
+         (tot (fx+ (fx+ 20 tl) nul-sz))
+         ((b0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make tot 0) 0 31) 1 139) 2 8) 3 flg))
+         ((b1 !u8-vec) (copy-bytes (u8-vec-set b0 9 255) 10 txt 0 0 tl))
+         (dp (fx+ (fx+ 10 tl) nul-sz)))
+    (u8-vec-set (u8-vec-set b1 dp 3) (fx+ dp 1) 0)))
+
+;; Test IEEE CRC-32, RFC 1950 Adler-32, flags validation, and header-only parse.
+(def- test-checksums-and-header-parse () -> bool
+  (let* ((empty (u8-str ""))
+         (digits (u8-str "123456789"))
+         (wiki (u8-str "Wikipedia"))
+         (min-gz (mk-min-gzip 0 2 0))
+         ((m0 !i64-vec) (gz/gzip-parse-header-into min-gz 0 20 2 64 64 (gz/gzip-meta-new)))
+         (r0 (gz/gzip-meta-rc m0))
+         (xfl0 (i64-vec-ref m0 3))
+         (os0 (i64-vec-ref m0 4))
+         (he0 (i64-vec-ref m0 5))
+         ;; Header-only parse works on exact 10-byte header too
+         ((m1 !i64-vec) (gz/gzip-parse-header-into min-gz 0 10 2 64 64 m0))
+         (r1 (gz/gzip-meta-rc m1))
+         ;; Error clears stale meta[1..9] to -1
+         ((m2 !i64-vec) (gz/gzip-parse-header-into min-gz 0 9 0 64 64 m1))
+         (r2 (gz/gzip-meta-rc m2))
+         (s3 (i64-vec-ref m2 3))
+         (s5 (i64-vec-ref m2 5)))
+    (and
+      ;; CRC-32 standard vectors
+      (fx= (gz/gzip-crc32 empty 0 0) 0)
+      (fx= (gz/gzip-crc32 digits 0 9) 3421780262)
+      (fx= (gz/gzip-crc32 digits -1 1) -1)
+      (fx= (gz/gzip-crc32 digits 5 5) -1)
+      ;; Adler-32 standard vectors (`"" -> 1`, `"Wikipedia" -> 0x11E60398 = 300286872`)
+      (fx= (gz/zlib-adler32 empty 0 0) 1)
+      (fx= (gz/zlib-adler32 wiki 0 9) 300286872)
+      (fx= (gz/zlib-adler32 wiki -1 1) -1)
+      (fx= (gz/zlib-adler32 wiki 5 5) -1)
+      ;; Flags 0..31
+      (gz/gzip-flags-valid? 0) (gz/gzip-flags-valid? 31)
+      (not (gz/gzip-flags-valid? -1)) (not (gz/gzip-flags-valid? 32))
+      ;; Header-only parse checks & stale-slot clear
+      (fx= r0 10) (fx= xfl0 2) (fx= os0 255) (fx= he0 10)
+      (fx= r1 10)
+      (fx= r2 -2) (fx= s3 -1) (fx= s5 -1)
+      (fx= (gz/gzip-meta-rc (gz/gzip-parse-header-into min-gz 0 10 0 64 64 (i64-vec-make 9 0))) -1))))
+
+;; Test gzip error codes -1 through -8 (args, magic/trunc, CM, FLG/XFL, FEXTRA, FNAME, FCOMMENT, FHCRC).
+(def- test-gzip-errors-1-to-8 () -> bool
+  (let* ((ok (mk-min-gzip 0 0 0))
+         (bad-id1 (u8-vec-set (mk-min-gzip 0 0 0) 0 30))
+         (bad-id2 (u8-vec-set (mk-min-gzip 0 0 0) 1 138))
+         (bad-cm (u8-vec-set (mk-min-gzip 0 0 0) 2 9))
+         (bad-flg1 (mk-min-gzip 32 0 0))
+         (bad-flg2 (mk-min-gzip 64 0 0))
+         (bad-flg3 (mk-min-gzip 128 0 0))
+         (xfl-0 (mk-min-gzip 0 0 0))
+         (xfl-2 (mk-min-gzip 0 2 0))
+         (xfl-4 (mk-min-gzip 0 4 0))
+         (xfl-bad (mk-min-gzip 0 1 0))
+         ;; FEXTRA: valid 2-subfield TLV (`AB len=2 "hi"`, `CD len=0`), dangling 3B subfield, truncated payload
+         ((tlv-ok !u8-vec) (u8-vec-make 10 0))
+         ((tlv-ok !u8-vec) (u8-vec-set (u8-vec-set (set-le16 tlv-ok 2 2) 0 65) 1 66))
+         ((tlv-ok !u8-vec) (u8-vec-set (u8-vec-set tlv-ok 4 104) 5 105))
+         ((tlv-ok !u8-vec) (u8-vec-set (u8-vec-set (set-le16 tlv-ok 8 0) 6 67) 7 68))
+         (gz-tlv-ok (mk-gzip-fextra tlv-ok))
+         (gz-tlv-dangle (mk-gzip-fextra (u8-vec-make 3 65)))
+         ((tlv-trunc !u8-vec) (set-le16 (u8-vec-make 5 65) 2 2))
+         (gz-tlv-trunc (mk-gzip-fextra tlv-trunc))
+         ;; FEXTRA reserved SI2 == 0 (RFC 1952 s2.3.1.1)
+         ((tlv-si2-zero !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 0 65) 1 0))
+         (gz-tlv-si2-zero (mk-gzip-fextra tlv-si2-zero))
+         ;; FEXTRA truncated XLEN / payload
+         ((fx-trunc-xlen !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 11 0) 0 31) 1 139) 2 8) 3 4))
+         ((fx-trunc-body !u8-vec) (set-le16 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 18 0) 0 31) 1 139) 2 8) 3 4) 10 20))
+         ;; FNAME: valid, control chars, missing NUL, path traversal (`/`, `\`, `..`, `:`), C1 controls (`0x80..0x9F`)
+         (fn-ok (mk-gzip-str-field 8 (u8-str "report_2026.txt") t))
+         (fn-ctrl1 (mk-gzip-str-field 8 (u8-vec-make 3 10) t))
+         (fn-ctrl2 (mk-gzip-str-field 8 (u8-vec-make 3 127) t))
+         (fn-nonul (mk-gzip-str-field 8 (u8-str "abc") nil))
+         (fn-slash (mk-gzip-str-field 8 (u8-str "dir/file.txt") t))
+         (fn-bslash (mk-gzip-str-field 8 (u8-str "dir\\file.txt") t))
+         (fn-dotdot (mk-gzip-str-field 8 (u8-str "..evil") t))
+         (fn-colon (mk-gzip-str-field 8 (u8-str "C:evil") t))
+         (fn-c1-lo (mk-gzip-str-field 8 (u8-vec-make 2 128) t))
+         (fn-c1-hi (mk-gzip-str-field 8 (u8-vec-make 2 159) t))
+         (fn-iso-ok (mk-gzip-str-field 8 (u8-vec-make 2 160) t))
+         ;; FCOMMENT: valid, missing NUL
+         (fc-ok (mk-gzip-str-field 16 (u8-str "hello comment") t))
+         (fc-nonul (mk-gzip-str-field 16 (u8-str "no-nul") nil))
+         ;; FHCRC: encoded with real FHCRC, flipped 1 bit, and truncated
+         (src (u8-str "abc"))
+         (fn (u8-str "f.txt"))
+         (sz-hcrc (gz/gzip-encode-stored-size 3 5 t))
+         (gz-hcrc (gz/gzip-encode-stored-into src 0 3 fn 0 5 t (u8-vec-make sz-hcrc 170) 0))
+         (hcrc-pos 16)
+         (gz-hcrc-bad (u8-vec-set (copy-bytes (u8-vec-make sz-hcrc 0) 0 gz-hcrc 0 0 sz-hcrc)
+                                  hcrc-pos (fxxor (u8-vec-ref gz-hcrc hcrc-pos) 1)))
+         (gz-hcrc-trunc (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 11 0) 0 31) 1 139) 2 8) 3 2)))
+    (and
+      ;; -1 bad bounds/flags/caps/meta
+      (fx= (gz/gzip-validate-single ok -1 20 0 64 64 1024 10) -1)
+      (fx= (gz/gzip-validate-single ok 10 5 0 64 64 1024 10) -1)
+      (fx= (gz/gzip-validate-single ok 0 21 0 64 64 1024 10) -1)
+      (fx= (gz/gzip-validate-single ok 0 20 -1 64 64 1024 10) -1)
+      (fx= (gz/gzip-validate-single ok 0 20 32 64 64 1024 10) -1)
+      (fx= (gz/gzip-validate-single ok 0 20 0 -1 64 1024 10) -1)
+      (fx= (gz/gzip-validate-single ok 0 20 0 64 -1 1024 10) -1)
+      (fx= (gz/gzip-validate-single ok 0 20 0 64 64 -1 10) -1)
+      (fx= (gz/gzip-validate-single ok 0 20 0 64 64 1024 -1) -1)
+      (fx= (gz/gzip-meta-rc (gz/gzip-validate-single-into ok 0 20 0 64 64 1024 10 (i64-vec-make 9 0))) -1)
+      ;; -2 truncated < 18B or bad magic
+      (fx= (gz/gzip-validate-single ok 0 17 0 64 64 1024 10) -2)
+      (fx= (gz/gzip-validate-single bad-id1 0 20 0 64 64 1024 10) -2)
+      (fx= (gz/gzip-validate-single bad-id2 0 20 0 64 64 1024 10) -2)
+      ;; -3 bad CM
+      (fx= (gz/gzip-validate-single bad-cm 0 20 0 64 64 1024 10) -3)
+      ;; -4 reserved FLG bits and strict XFL
+      (fx= (gz/gzip-validate-single bad-flg1 0 20 0 64 64 1024 10) -4)
+      (fx= (gz/gzip-validate-single bad-flg2 0 20 0 64 64 1024 10) -4)
+      (fx= (gz/gzip-validate-single bad-flg3 0 20 0 64 64 1024 10) -4)
+      (fx= (gz/gzip-validate-single xfl-0 0 20 2 64 64 1024 10) 20)
+      (fx= (gz/gzip-validate-single xfl-2 0 20 2 64 64 1024 10) 20)
+      (fx= (gz/gzip-validate-single xfl-4 0 20 2 64 64 1024 10) 20)
+      (fx= (gz/gzip-validate-single xfl-bad 0 20 2 64 64 1024 10) -4)
+      (fx= (gz/gzip-validate-single xfl-bad 0 20 0 64 64 1024 10) 20)
+      ;; -5 FEXTRA limits and RFC 1952 subfield TLV validation
+      (fx= (gz/gzip-validate-single gz-tlv-ok 0 (u8-vec-len gz-tlv-ok) 4 10 64 1024 10) (u8-vec-len gz-tlv-ok))
+      (fx= (gz/gzip-validate-single gz-tlv-ok 0 (u8-vec-len gz-tlv-ok) 4 9 64 1024 10) -5)
+      (fx= (gz/gzip-validate-single gz-tlv-dangle 0 (u8-vec-len gz-tlv-dangle) 4 64 64 1024 10) -5)
+      (fx= (gz/gzip-validate-single gz-tlv-dangle 0 (u8-vec-len gz-tlv-dangle) 0 64 64 1024 10) (u8-vec-len gz-tlv-dangle))
+      (fx= (gz/gzip-validate-single gz-tlv-trunc 0 (u8-vec-len gz-tlv-trunc) 4 64 64 1024 10) -5)
+      (fx= (gz/gzip-validate-single gz-tlv-si2-zero 0 (u8-vec-len gz-tlv-si2-zero) 4 64 64 1024 10) -5)
+      (fx= (gz/gzip-validate-single gz-tlv-si2-zero 0 (u8-vec-len gz-tlv-si2-zero) 0 64 64 1024 10) (u8-vec-len gz-tlv-si2-zero))
+      (fx= (gz/gzip-meta-rc (gz/gzip-parse-header-into fx-trunc-xlen 0 11 0 64 64 (gz/gzip-meta-new))) -5)
+      (fx= (gz/gzip-validate-single fx-trunc-body 0 18 0 64 64 1024 10) -5)
+      ;; -6 FNAME checks (control, missing NUL, max-str boundary, FLAG-SAFE-FNAME=8 traversal, `:`, C1)
+      (fx= (gz/gzip-validate-single fn-ok 0 (u8-vec-len fn-ok) 8 64 15 1024 10) (u8-vec-len fn-ok))
+      (fx= (gz/gzip-validate-single fn-ok 0 (u8-vec-len fn-ok) 8 64 14 1024 10) -6)
+      (fx= (gz/gzip-validate-single fn-ctrl1 0 (u8-vec-len fn-ctrl1) 0 64 64 1024 10) -6)
+      (fx= (gz/gzip-validate-single fn-ctrl2 0 (u8-vec-len fn-ctrl2) 0 64 64 1024 10) -6)
+      (fx= (gz/gzip-meta-rc (gz/gzip-parse-header-into fn-nonul 0 13 0 64 64 (gz/gzip-meta-new))) -6)
+      (fx= (gz/gzip-validate-single fn-slash 0 (u8-vec-len fn-slash) 8 64 64 1024 10) -6)
+      (fx= (gz/gzip-validate-single fn-slash 0 (u8-vec-len fn-slash) 0 64 64 1024 10) (u8-vec-len fn-slash))
+      (fx= (gz/gzip-validate-single fn-bslash 0 (u8-vec-len fn-bslash) 8 64 64 1024 10) -6)
+      (fx= (gz/gzip-validate-single fn-dotdot 0 (u8-vec-len fn-dotdot) 8 64 64 1024 10) -6)
+      (fx= (gz/gzip-validate-single fn-colon 0 (u8-vec-len fn-colon) 8 64 64 1024 10) -6)
+      (fx= (gz/gzip-validate-single fn-colon 0 (u8-vec-len fn-colon) 0 64 64 1024 10) (u8-vec-len fn-colon))
+      (fx= (gz/gzip-validate-single fn-c1-lo 0 (u8-vec-len fn-c1-lo) 8 64 64 1024 10) -6)
+      (fx= (gz/gzip-validate-single fn-c1-hi 0 (u8-vec-len fn-c1-hi) 8 64 64 1024 10) -6)
+      (fx= (gz/gzip-validate-single fn-c1-lo 0 (u8-vec-len fn-c1-lo) 0 64 64 1024 10) (u8-vec-len fn-c1-lo))
+      (fx= (gz/gzip-validate-single fn-iso-ok 0 (u8-vec-len fn-iso-ok) 8 64 64 1024 10) (u8-vec-len fn-iso-ok))
+      ;; -7 FCOMMENT checks (max-str boundary, missing NUL)
+      (fx= (gz/gzip-validate-single fc-ok 0 (u8-vec-len fc-ok) 0 64 13 1024 10) (u8-vec-len fc-ok))
+      (fx= (gz/gzip-validate-single fc-ok 0 (u8-vec-len fc-ok) 0 64 12 1024 10) -7)
+      (fx= (gz/gzip-meta-rc (gz/gzip-parse-header-into fc-nonul 0 16 0 64 64 (gz/gzip-meta-new))) -7)
+      ;; -8 FHCRC exact match, mismatch, and truncation
+      (fx= (gz/gzip-validate-single gz-hcrc 0 sz-hcrc 8 64 64 1024 10) sz-hcrc)
+      (fx= (gz/gzip-validate-single gz-hcrc-bad 0 sz-hcrc 8 64 64 1024 10) -8)
+      (fx= (gz/gzip-meta-rc (gz/gzip-parse-header-into gz-hcrc-trunc 0 11 0 64 64 (gz/gzip-meta-new))) -8))))
+
+;; Test gzip -9 (DEFLATE framing / trailing), -10 (ISIZE bomb + 61-bit overflow), and zlib -1..-11.
+(def- test-deflate-bomb-and-zlib () -> bool
+  (let* (;; -9: empty DEFLATE (18 B = 10 hdr + 0 deflate + 8 trailer), 1B DEFLATE (19 B), bad BTYPE=3
+         (empty-def (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 18 0) 0 31) 1 139) 2 8))
+         (one-def (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 19 0) 0 31) 1 139) 2 8))
+         (bad-btype (u8-vec-set (mk-min-gzip 0 0 0) 10 6))
+         ;; Stored gzip + trailing garbage & 2-member chaining
+         (src (u8-str "hello"))
+         (empty (u8-str ""))
+         (sz (gz/gzip-encode-stored-size 5 0 nil))
+         (gz-ok (gz/gzip-encode-stored-into src 0 5 empty 0 0 nil (u8-vec-make sz 170) 0))
+         (gz-trail (copy-bytes (u8-vec-make (fx+ sz 4) 99) 0 gz-ok 0 0 sz))
+         ((chain0 !u8-vec) (copy-bytes (u8-vec-make (fx* sz 2) 0) 0 gz-ok 0 0 sz))
+         (gz-chain (copy-bytes chain0 sz gz-ok 0 0 sz))
+         ;; Corrupted stored NLEN
+         (gz-bad-nlen (u8-vec-set (copy-bytes (u8-vec-make sz 0) 0 gz-ok 0 0 sz) 13 0))
+         ;; -10: ISIZE bomb & exact ratio boundary (deflate_len = 2, max_ratio = 50 -> limit 100)
+         (bomb-100 (mk-min-gzip 0 0 100))
+         (bomb-101 (mk-min-gzip 0 0 101))
+         (bomb-u32max (mk-min-gzip 0 0 4294967295))
+         ;; RFC 1950 Zlib cases: valid, bad CM, CINFO=8, bad FCHECK, FDICT (0x78 0xBB -> mod 31 == 0, bit 5 set)
+         (z-ok (mk-min-zlib 120 1 nil 0))
+         (z-bad-cm (mk-min-zlib 121 1 nil 0))
+         (z-bad-cinfo (mk-min-zlib 136 1 nil 0))
+         (z-bad-fcheck (mk-min-zlib 120 2 nil 0))
+         (z-fdict-ok (mk-min-zlib 120 187 t 305419896))
+         (z-fdict-trunc (u8-vec-set (u8-vec-set (u8-vec-make 11 0) 0 120) 1 187))
+         ((zm !i64-vec) (gz/zlib-validate-into z-fdict-ok 0 12 16 (gz/gzip-meta-new)))
+         (zrc (gz/gzip-meta-rc zm))
+         (zcm (i64-vec-ref zm 1)) (zcinfo (i64-vec-ref zm 2))
+         (zfdict (i64-vec-ref zm 4)) (zhe (i64-vec-ref zm 5))
+         (zadler (i64-vec-ref zm 7)) (zdict (i64-vec-ref zm 8)))
+    (and
+      ;; -9 DEFLATE stream framing & trailing garbage
+      (fx= (gz/gzip-validate-single empty-def 0 18 0 64 64 1024 10) -9)
+      (fx= (gz/gzip-validate-single one-def 0 19 0 64 64 1024 10) -9)
+      (fx= (gz/gzip-validate-single bad-btype 0 20 0 64 64 1024 10) -9)
+      (fx= (gz/gzip-validate-single gz-bad-nlen 0 sz 0 64 64 1024 10) -9)
+      (fx= (gz/gzip-validate-single gz-trail 0 (fx+ sz 4) 0 64 64 1024 10) -9)
+      (fx= (gz/gzip-validate-single gz-trail 0 (fx+ sz 4) 1 64 64 1024 10) sz)
+      (fx= (gz/gzip-validate-single gz-chain 0 (fx* sz 2) 0 64 64 1024 10) -9)
+      (fx= (gz/gzip-validate-single gz-chain 0 (fx* sz 2) 1 64 64 1024 10) sz)
+      (fx= (gz/gzip-validate-single gz-chain sz (fx* sz 2) 0 64 64 1024 10) (fx* sz 2))
+      ;; -10 ISIZE bomb + exact ratio boundary + 61-bit overflow-safe max-ratio = 2^60 - 1
+      (fx= (gz/gzip-validate-single bomb-100 0 20 0 64 64 100 50) 20)
+      (fx= (gz/gzip-validate-single bomb-100 0 20 0 64 64 99 50) -10)
+      (fx= (gz/gzip-validate-single bomb-101 0 20 0 64 64 200 50) -10)
+      (fx= (gz/gzip-validate-single bomb-u32max 0 20 0 64 64 4294967295 1152921504606846975) 20)
+      (fx= (gz/gzip-validate-single bomb-100 0 20 0 64 64 100 0) -10)
+      (fx= (gz/gzip-validate-single (mk-min-gzip 0 0 0) 0 20 0 64 64 0 0) 20)
+      ;; Zlib -1..-11 checks
+      (fx= (gz/zlib-validate z-ok -1 8 0) -1)
+      (fx= (gz/zlib-validate z-ok 0 8 32) -1)
+      (fx= (gz/zlib-validate z-ok 0 7 0) -2)
+      (fx= (gz/zlib-validate z-bad-cm 0 8 0) -3)
+      (fx= (gz/zlib-validate z-bad-cinfo 0 8 0) -3)
+      (fx= (gz/zlib-validate z-bad-fcheck 0 8 0) -4)
+      (fx= (gz/zlib-validate z-ok 0 8 0) 8)
+      (gz/zlib-valid? z-ok 0 8 0)
+      (fx= (gz/zlib-validate z-fdict-ok 0 12 0) -11)
+      (fx= (gz/zlib-validate z-fdict-trunc 0 11 16) -2)
+      (fx= zrc 12) (fx= zcm 8) (fx= zcinfo 7) (fx= zfdict 1)
+      (fx= zhe 6) (fx= zadler 1) (fx= zdict 305419896))))
+
+;; Test 0xAA-filled encoder buffers with non-zero wp AND bidirectional lib/deflate.aln round-trip interop!
+(def- test-encoders-and-deflate-interop () -> bool
+  (let* ((empty (u8-str ""))
+         (msg (u8-str "Hello RFC 1952 Gzip & RFC 1950 Zlib!"))
+         (pat (mk-pattern 256))
+         (fname (u8-str "payload.bin"))
+         ;; 1. Gzip 0-byte payload into 0xAA buffer at wp=5
+         (gz0-sz (gz/gzip-encode-stored-size 0 0 nil))
+         (gz0-buf (gz/gzip-encode-stored-into empty 0 0 empty 0 0 nil (u8-vec-make (fx+ gz0-sz 10) 170) 5))
+         (gz0-str (u8-slice-str gz0-buf 5 gz0-sz))
+         (gz0-dec (z/gzip-decompress gz0-str))
+         ;; 2. Gzip pattern + FNAME + FHCRC into 0xAA buffer at wp=7
+         (gz1-sz (gz/gzip-encode-stored-size 256 11 t))
+         (gz1-buf (gz/gzip-encode-stored-into pat 0 256 fname 0 11 t (u8-vec-make (fx+ gz1-sz 14) 170) 7))
+         (gz1-str (u8-slice-str gz1-buf 7 gz1-sz))
+         (gz1-dec (z/gzip-decompress gz1-str))
+         ((gm1 !i64-vec) (gz/gzip-validate-single-into gz1-buf 7 (fx+ 7 gz1-sz) 14 64 64 65535 10 (gz/gzip-meta-new)))
+         (gm1-rc (gz/gzip-meta-rc gm1))
+         (gm1-isize (i64-vec-ref gm1 8))
+         (gm1-fnlen (i64-vec-ref gm1 9))
+         ;; 3. Zlib 0-byte and 256-byte pattern into 0xAA buffer at wp=6
+         (zl0-sz (gz/zlib-encode-stored-size 0))
+         (zl0-buf (gz/zlib-encode-stored-into empty 0 0 (u8-vec-make (fx+ zl0-sz 12) 170) 6))
+         (zl0-dec (z/zlib-decompress (u8-slice-str zl0-buf 6 zl0-sz)))
+         (zl1-sz (gz/zlib-encode-stored-size 256))
+         (zl1-buf (gz/zlib-encode-stored-into pat 0 256 (u8-vec-make (fx+ zl1-sz 12) 170) 6))
+         (zl1-dec (z/zlib-decompress (u8-slice-str zl1-buf 6 zl1-sz)))
+         ;; 4. Reverse interop: lib/deflate.aln gzip-compress-opts & zlib-compress -> validated by gzip_checked!
+         (raw-s (u8-slice-str pat 0 256))
+         (extra-s (cat "AB" (cat (bytes-byte 2) (cat (bytes-byte 0) "hi"))))
+         (opts (z/make-gzipopts "demo.dat" "checked codec interop" extra-s 1700000000 t))
+         (d-gz-r (z/gzip-compress-opts raw-s 6 opts))
+         (d-gz (u8-str (if (res/ok-p d-gz-r) (res/ok-val d-gz-r) "")))
+         ((gm2 !i64-vec) (gz/gzip-validate-single-into d-gz 0 (u8-vec-len d-gz) 14 64 64 65535 100 gm1))
+         (d-zl (u8-str (z/zlib-compress raw-s)))
+         ((zm2 !i64-vec) (gz/zlib-validate-into d-zl 0 (u8-vec-len d-zl) 0 (gz/gzip-meta-new)))
+         ;; 5. Undersized dst and bad fname leave 0xAA dst completely untouched
+         (small-gz (gz/gzip-encode-stored-into msg 0 (u8-vec-len msg) empty 0 0 nil (u8-vec-make 20 170) 0))
+         (badfn-gz (gz/gzip-encode-stored-into msg 0 (u8-vec-len msg) (u8-vec-make 2 10) 0 2 nil (u8-vec-make 100 170) 0))
+         (small-zl (gz/zlib-encode-stored-into msg 0 (u8-vec-len msg) (u8-vec-make 10 170) 0)))
+    (and
+      ;; 0xAA prefix/suffix canaries untouched & zero-bytes written cleanly
+      (fx= (u8-vec-ref gz0-buf 0) 170) (fx= (u8-vec-ref gz0-buf 4) 170)
+      (fx= (u8-vec-ref gz0-buf (fx+ 5 gz0-sz)) 170)
+      (fx= (u8-vec-ref gz1-buf 0) 170) (fx= (u8-vec-ref gz1-buf 6) 170)
+      (fx= (u8-vec-ref gz1-buf (fx+ 7 gz1-sz)) 170)
+      (fx= (u8-vec-ref zl1-buf 0) 170) (fx= (u8-vec-ref zl1-buf 5) 170)
+      (fx= (u8-vec-ref zl1-buf (fx+ 6 zl1-sz)) 170)
+      ;; Self-validation of encoded buffers
+      (gz/gzip-valid? gz0-buf 5 (fx+ 5 gz0-sz) 14 64 64 65535 10)
+      (fx= gm1-rc (fx+ 7 gz1-sz))
+      (fx= gm1-isize 256)
+      (fx= gm1-fnlen 11)
+      (gz/zlib-valid? zl0-buf 6 (fx+ 6 zl0-sz) 0)
+      (gz/zlib-valid? zl1-buf 6 (fx+ 6 zl1-sz) 0)
+      ;; Forward interop: lib/deflate.aln decompresses our encoded gzip & zlib bit-exact!
+      (res/ok-p gz0-dec) (equal (res/ok-val gz0-dec) "")
+      (res/ok-p gz1-dec) (equal (res/ok-val gz1-dec) raw-s)
+      (res/ok-p zl0-dec) (equal (res/ok-val zl0-dec) "")
+      (res/ok-p zl1-dec) (equal (res/ok-val zl1-dec) raw-s)
+      ;; Reverse interop: our validators accept lib/deflate.aln gzip-compress-opts & zlib-compress!
+      (fx= (gz/gzip-meta-rc gm2) (u8-vec-len d-gz))
+      (fx= (i64-vec-ref gm2 2) 1700000000)
+      (fx= (i64-vec-ref gm2 8) 256)
+      (fx= (i64-vec-ref gm2 9) 8)
+      (fx= (gz/gzip-meta-rc zm2) (u8-vec-len d-zl))
+      (fx= (i64-vec-ref zm2 1) 8) (fx= (i64-vec-ref zm2 2) 7)
+      (fx= (i64-vec-ref zm2 7) (gz/zlib-adler32 pat 0 256))
+      ;; Undersized dst & bad fname leave dst untouched + exact check codes
+      (fx= (gz/gzip-encode-stored-check 5 (u8-vec-make 2 10) 0 2 nil 100 0) -6)
+      (fx= (gz/gzip-encode-stored-check 5 empty 0 0 nil 10 0) -1)
+      (fx= (gz/zlib-encode-stored-check 5 10 0) -1)
+      (u8-eq? small-gz (u8-vec-make 20 170))
+      (u8-eq? badfn-gz (u8-vec-make 100 170))
+      (u8-eq? small-zl (u8-vec-make 10 170)))))
+
+;; Spin zero-alloc encode + validate for `n` iterations reusing `buf` and `meta`.
+(def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (fn &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    meta
+    (let* ((sz (gz/gzip-encode-stored-size (u8-vec-len src) (u8-vec-len fn) t))
+           ((b1 !u8-vec) (gz/gzip-encode-stored-into src 0 (u8-vec-len src) fn 0 (u8-vec-len fn) t buf 0))
+           ((m1 !i64-vec) (gz/gzip-validate-single-into b1 0 sz 14 64 64 65535 10 meta)))
+      (spin-zero-alloc (fx+ i 1) n src fn b1 m1))))
+
+;; Zero-alloc GC-stats probe entrypoint (`n` iterations of gzip encode + validate reuse).
+(def gc-probe ((n i64)) -> i64
+  (let* ((src (mk-pattern 64))
+         (fn (u8-str "f.bin"))
+         (sz (gz/gzip-encode-stored-size 64 5 t))
+         ((buf !u8-vec) (u8-vec-make sz 170))
+         ((meta !i64-vec) (gz/gzip-meta-new))
+         ((m1 !i64-vec) (spin-zero-alloc 0 n src fn buf meta)))
+    (gz/gzip-meta-rc m1)))
+
+;; Test multi-block stored DEFLATE chains (`BFINAL=0` + `BFINAL=1`) and exact stored trailer verification.
+(def- test-multiblock-and-stored-trailers () -> bool
+  (let* (;; 1. Two-block stored Gzip: block1="1234" (BFINAL=0), block2="56789" (BFINAL=1), CRC32=3421780262, ISIZE=9
+         (p1 (u8-str "1234"))
+         (p2 (u8-str "56789"))
+         (gz-tot (fx+ (fx+ 10 19) 8))
+         ((g0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make gz-tot 0) 0 31) 1 139) 2 8))
+         ((g1 !u8-vec) (u8-vec-set g0 9 255))
+         ((g2 !u8-vec) (copy-bytes (set-le16 (set-le16 (u8-vec-set g1 10 0) 11 4) 13 65531) 15 p1 0 0 4))
+         ((g3 !u8-vec) (copy-bytes (set-le16 (set-le16 (u8-vec-set g2 19 1) 20 5) 22 65530) 24 p2 0 0 5))
+         (gz-2blk (set-le32 (set-le32 g3 29 3421780262) 33 9))
+         (gz-2blk-dec (z/gzip-decompress (u8-slice-str gz-2blk 0 gz-tot)))
+         ((gm !i64-vec) (gz/gzip-validate-single-into gz-2blk 0 gz-tot 0 64 64 1024 10 (gz/gzip-meta-new)))
+         (gm-rc (gz/gzip-meta-rc gm))
+         (gm-dlen (i64-vec-ref gm 6))
+         (gm-crc (i64-vec-ref gm 7))
+         (gm-isize (i64-vec-ref gm 8))
+         ;; Corruptions on multi-block stored Gzip: bad block2 NLEN, truncated after block1, trailing, bad CRC, bad ISIZE
+         (gz-bad-b2-nlen (u8-vec-set (copy-bytes (u8-vec-make gz-tot 0) 0 gz-2blk 0 0 gz-tot) 22 0))
+         (gz-trunc-b1 (set-le32 (copy-bytes (u8-vec-make 27 0) 0 gz-2blk 0 0 19) 23 4))
+         (gz-2blk-trail (copy-bytes (u8-vec-make (fx+ gz-tot 5) 88) 0 gz-2blk 0 0 gz-tot))
+         (gz-bad-crc (set-le32 (copy-bytes (u8-vec-make gz-tot 0) 0 gz-2blk 0 0 gz-tot) 29 3735928559))
+         (gz-bad-isize (set-le32 (copy-bytes (u8-vec-make gz-tot 0) 0 gz-2blk 0 0 gz-tot) 33 10))
+         ;; 2. Two-block stored Zlib: block1="Wiki" (BFINAL=0), block2="pedia" (BFINAL=1), Adler-32=300286872
+         (w1 (u8-str "Wiki"))
+         (w2 (u8-str "pedia"))
+         (zl-tot (fx+ (fx+ 2 19) 4))
+         ((z0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make zl-tot 0) 0 120) 1 1))
+         ((z1 !u8-vec) (copy-bytes (set-le16 (set-le16 (u8-vec-set z0 2 0) 3 4) 5 65531) 7 w1 0 0 4))
+         ((z2 !u8-vec) (copy-bytes (set-le16 (set-le16 (u8-vec-set z1 11 1) 12 5) 14 65530) 16 w2 0 0 5))
+         (zl-2blk (set-be32 z2 21 300286872))
+         (zl-2blk-dec (z/zlib-decompress (u8-slice-str zl-2blk 0 zl-tot)))
+         ((zm !i64-vec) (gz/zlib-validate-into zl-2blk 0 zl-tot 0 (gz/gzip-meta-new)))
+         (zm-rc (gz/gzip-meta-rc zm))
+         (zm-dlen (i64-vec-ref zm 6))
+         (zm-adler (i64-vec-ref zm 7))
+         ;; Corruptions on multi-block stored Zlib: bad Adler-32 (0), trailing bytes
+         (zl-bad-adler (set-be32 (copy-bytes (u8-vec-make zl-tot 0) 0 zl-2blk 0 0 zl-tot) 21 0))
+         (zl-2blk-trail (copy-bytes (u8-vec-make (fx+ zl-tot 3) 77) 0 zl-2blk 0 0 zl-tot)))
+    (and
+      ;; Multi-block stored Gzip valid + lib/deflate.aln roundtrip
+      (fx= gm-rc gz-tot) (fx= gm-dlen 19) (fx= gm-crc 3421780262) (fx= gm-isize 9)
+      (res/ok-p gz-2blk-dec) (equal (res/ok-val gz-2blk-dec) "123456789")
+      ;; Multi-block stored Gzip fail-closed rejections
+      (fx= (gz/gzip-validate-single gz-bad-b2-nlen 0 gz-tot 0 64 64 1024 10) -9)
+      (fx= (gz/gzip-validate-single gz-trunc-b1 0 27 0 64 64 1024 10) -9)
+      (fx= (gz/gzip-validate-single gz-2blk-trail 0 (fx+ gz-tot 5) 0 64 64 1024 10) -9)
+      (fx= (gz/gzip-validate-single gz-2blk-trail 0 (fx+ gz-tot 5) 1 64 64 1024 10) gz-tot)
+      (fx= (gz/gzip-validate-single gz-bad-crc 0 gz-tot 0 64 64 1024 10) -8)
+      (fx= (gz/gzip-validate-single gz-bad-isize 0 gz-tot 0 64 64 1024 10) -8)
+      ;; Multi-block stored Zlib valid + lib/deflate.aln roundtrip
+      (fx= zm-rc zl-tot) (fx= zm-dlen 19) (fx= zm-adler 300286872)
+      (res/ok-p zl-2blk-dec) (equal (res/ok-val zl-2blk-dec) "Wikipedia")
+      ;; Multi-block stored Zlib fail-closed rejections
+      (fx= (gz/zlib-validate zl-bad-adler 0 zl-tot 0) -8)
+      (fx= (gz/zlib-validate zl-2blk-trail 0 (fx+ zl-tot 3) 0) -9)
+      (fx= (gz/zlib-validate zl-2blk-trail 0 (fx+ zl-tot 3) 1) zl-tot))))
+
+;; Main test suite entry point.
+(def main () -> str
+  (cond
+    ((not (test-checksums-and-header-parse)) (error "gzip_checked_test: checksums / header parse failed"))
+    ((not (test-gzip-errors-1-to-8)) (error "gzip_checked_test: gzip errors -1..-8 failed"))
+    ((not (test-deflate-bomb-and-zlib)) (error "gzip_checked_test: deflate / bomb / zlib failed"))
+    ((not (test-multiblock-and-stored-trailers)) (error "gzip_checked_test: multiblock / stored trailers failed"))
+    ((not (test-encoders-and-deflate-interop)) (error "gzip_checked_test: encoders / deflate interop failed"))
+    ((not (fx= (gc-probe 500) 95)) (error "gzip_checked_test: zero-alloc spin failed"))
+    (t "GZIP_CHECKED_OK ALL_TESTS_PASSED")))

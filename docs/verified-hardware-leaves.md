@@ -152,7 +152,7 @@ It provides reusable conditional refinement and dispatch laws that future and re
   - **Fast:** [`lib/audio_rt/emit_x64.aln`](../lib/audio_rt/emit_x64.aln), [`lib/audio_rt/emit_a64.aln`](../lib/audio_rt/emit_a64.aln), [`lib/audio_rt/emit_wasm.aln`](../lib/audio_rt/emit_wasm.aln), [`lib/audio_rt/emit_c11.aln`](../lib/audio_rt/emit_c11.aln), [`ext/audio_rt/adsp_oracle_x64.h`](../ext/audio_rt/adsp_oracle_x64.h), [`ext/audio_rt/adsp_fp_a64.h`](../ext/audio_rt/adsp_fp_a64.h)
   - **Probe / Switch:** `adsp_x64_has_usable_avx2_fma` (live AVX2/FMA dispatch + SSE2 fallback wrapper)
   - **Domain Lean Proofs:** `AdspCertificates.lean`, `AdspPhase2.lean`, `AdspPhase3.lean` (via `make verify-audio-rt`)
-  - **Live Harness Check:** [`tests/audio_rt/x64_oracle_test.aln`](../tests/audio_rt/x64_oracle_test.aln)
+  - **Live Harness Check:** [`tests/audio_rt/compiler/x64_oracle_test.aln`](../tests/audio_rt/compiler/x64_oracle_test.aln)
     with failure-first, CPU-flag-gated classification across stdout and stderr (checking exit code `0`,
     trailing `"0"` return code, zero `FAIL`, failing closed if an `AVX`+`AVX2`+`FMA`+`XSAVE` host reports
     `lacks AVX2/FMA`, and requiring a single line starting with exact `TIMING_W1_BIQUAD8_128FR:` carrying
