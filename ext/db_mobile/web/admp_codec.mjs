@@ -1,5 +1,5 @@
 /**
- * AlienDB Mobile Web SDK: ABI 16 `web_codec.wasm` (0 imports) owns framing, validation and planning.
+ * AlienDB Mobile Web SDK: ABI 17 `web_codec.wasm` (0 imports) owns framing, validation and planning.
  * JS maps MvRec and MvU32 replies to objects and Numbers.
  */
 export const ADMP_VERSION = 1, ADMP_HEADER_BYTES = 16, ADMP_MIN_BYTES = 21, ADMQ_MAX_BYTES = 16777216;
@@ -140,8 +140,8 @@ const wcU8 = (w, p, n) => new U8(need(isValidSpan(w.e, p, n) ? w.e.memory.buffer
 function instantiateWebCodecMod(src) {
   const { mod, e } = instantiateZeroImportMod(src, 'web_codec.wasm', WC_FNS);
   let version;
-  try { version = e.adm_web_ctl_i(4, 16, 0); } catch {}
-  if (version !== 16) throw dbErr('unsupported-platform', 'web_codec.wasm: incompatible ctl ABI');
+  try { version = e.adm_web_ctl_i(4, 17, 0); } catch {}
+  if (version !== 17) throw dbErr('unsupported-platform', 'web_codec.wasm: incompatible ctl ABI');
   const [ioPtr, outPtr] = allocDisjointPair(e, WC_IO_CAP, WC_OUT_CAP, 'scratch alloc', 'out alloc');
   return { mod, e, ioPtr, ioCap: WC_IO_CAP, outPtr, outCap: WC_OUT_CAP };
 }
@@ -303,7 +303,9 @@ const wcCtlI = (k, a, b = 0) => wcCall((w) => w.e.adm_web_ctl_i(k, a, b));
 export const admqWasmBudget = (rl, b = ADMP_WASM_TOTAL_CAP) => (!Number.isSafeInteger(rl) || rl < 0
   || !Number.isSafeInteger(b) || b < 0 ? 0
   : wcCtlI(0, Math.min(rl, ADMP_WASM_TOTAL_CAP + 1), Math.min(b, ADMP_WASM_TOTAL_CAP)));
-export const walAction = (n, op) => isI31(op) ? wcCtlI(8, Math.min(Math.max(0, Number(n) || 0), 0x7fffffff), op) : -1;
+export const walAction = (n, op, deferred) => isI31(op)
+  ? wcCtlI(deferred ? 9 : 8, Math.min(Math.max(0, Number(n) || 0), 0x7fffffff), op) : -1;
+export const walDeferred = (act = 0, status = 0) => wcCtlI(10, act, status) === 1;
 export const admqOpValid = (op) => isI31(op) && wcCtlI(1, op) === 1;
 export const admrStatusValid = (s) => isI31(s) && wcCtlI(2, s) === 1;
 export const isDurabilityValid = (m, c) => isByte(m) && isByte(c) && wcCtlI(3, m, c) === 1;

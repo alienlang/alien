@@ -1,0 +1,14 @@
+;;; Pure Web WAL policy. Only the engine knows the listed logs and the plaintext frame size.
+(module db_mobile.web_host_state
+  (export wal-action wal-deferred)
+  (import db_mobile.proto :as pr)
+
+  ;; Fence at 8 MiB on disk, including seal overhead. A checkpoint can always cut over in its own slot.
+  ;; Deferred requests still stage: admit-frame-storage caps plaintext at 16 MiB; SYNC_PASS may emit no frame.
+  (def wal-action ((size i64) (op i64) (deferred bool)) -> i64
+    (cond ((fx< size 8388608) 0) ((fx= op (pr/OP-MAINTAIN)) 1) (deferred 0) (t 2)))
+
+  ;; Only standalone rotation refused for maintenance (eng-rotate-start at 12 logs) latches deferral.
+  ;; Open and successful publication reset with (0, nil). Any other failure propagates and keeps the prior latch.
+  (def wal-deferred ((action i64) (maintenance bool)) -> i64
+    (if (and (fx= action 2) maintenance) 1 0)))

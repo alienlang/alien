@@ -81,6 +81,29 @@
           (check-wasm-budget dst (len b))
           (progn (print-err "[FAIL] web_host_wasm_test: invalid Wasm header or sections") 1))))))
 
+;; Exercise the real rotation and plaintext admission guards in every tier, not a host-side size estimate.
+(def- wal-driver-src () -> str
+  (cat
+    "(import db_mobile.web_host_state :as wal)\n"
+    "(import db_mobile.admit :as ad)\n"
+    "(import result :as res)\n"
+    "(def- ledger ((logs i64)) -> ad/StorageLedger\n"
+    "  (ad/make-storageledger 0 0 0 0 nil 0 0 500000 16777215 logs 1 0 nil 0 0))\n"
+    "(def- test-wal () -> i64\n"
+    "  (chk (match (ad/ledger-rotate (ledger 11) 36 0)\n"
+    "         ((res/Ok sl) (fx= (ad/storageledger-listed-logs sl) 12)) (_ nil)) \"rotate at 11\")\n"
+    "  (chk (match (ad/ledger-rotate (ledger 12) 36 0)\n"
+    "         ((res/Err (ad/AdmitMaintenanceRequired)) t) (_ nil)) \"defer at 12\")\n"
+    "  (chk (match (ad/admit-frame-storage (ledger 12) 50000000 1 500000)\n"
+    "         ((res/Ok _) t) (_ nil)) \"exactly 16 MiB\")\n"
+    "  (chk (match (ad/admit-frame-storage (ledger 12) 50000000 2 500000)\n"
+    "         ((res/Err (ad/AdmitMaintenanceRequired)) t) (_ nil)) \"16 MiB plus one\")\n"
+    "  (chk (and (fx= (wal/wal-action 8388607 16 nil) 0) (fx= (wal/wal-action 8388608 16 nil) 2)\n"
+    "            (fx= (wal/wal-action 8388608 16 t) 0) (fx= (wal/wal-action 16777216 50 t) 0)\n"
+    "            (fx= (wal/wal-action 16777216 70 t) 1)) \"defer rotation but never cutover\")\n"
+    "  (chk (and (fx= (wal/wal-deferred 2 t) 1) (fx= (wal/wal-deferred 1 t) 0)\n"
+    "            (fx= (wal/wal-deferred 2 nil) 0) (fx= (wal/wal-deferred 0 nil) 0)) \"WAL reset\"))\n"))
+
 ;; Emit native parity driver header (module imports, chk helper) and pure scalar export checks.
 (def- native-driver-scalars-src () -> str
   (cat
@@ -91,7 +114,9 @@
     "(import web_host_opfs :as wo)\n"
     "(import web_host_ctl :as wctl)\n"
     "(def- chk ((ok bool) (msg str)) -> i64 (if ok 0 (error msg)))\n"
+    (wal-driver-src)
     "(def- test-scalars () -> i64\n"
+    "  (test-wal)\n"
     "  (chk (fx= (wc/web-error-code-id 901) 1) \"err 901\")\n"
     "  (chk (fx= (wc/web-error-code-id 914) 12) \"err 914\")\n"
     "  (chk (fx= (wc/web-error-code-id 207) 12) \"err 207\")\n"
@@ -221,7 +246,12 @@
     "    (chk (fx= (wctl/web-ctl 18 buf 21 st out 128) 1) \"ctl op18 short span false\")\n"
     "    (chk (fx= (ffi-read-u8 out 0) 1) \"ctl op18 false tag\")\n"
     "    (chk (fx= (wctl/web-ctl-i 1 16 0) 1) \"ctl-i op write\")\n"
-    "    (chk (and (fx= (wctl/web-ctl-i 4 15 0) -1) (fx= (wctl/web-ctl-i 4 16 0) 16)\n"
+    "    (chk (and (fx= (wctl/web-ctl-i 8 8388608 16) 2) (fx= (wctl/web-ctl-i 9 8388608 16) 0)\n"
+    "              (fx= (wctl/web-ctl-i 9 8388608 70) 1)) \"WAL control dispatch\")\n"
+    "    (chk (and (fx= (wctl/web-ctl-i 10 2 107) 1) (fx= (wctl/web-ctl-i 10 2 109) 1)\n"
+    "              (fx= (wctl/web-ctl-i 10 2 108) 0) (fx= (wctl/web-ctl-i 10 1 109) 0)\n"
+    "              (fx= (wctl/web-ctl-i 10 0 0) 0)) \"mutate rotation status, action and reset\")\n"
+    "    (chk (and (fx= (wctl/web-ctl-i 4 16 0) -1) (fx= (wctl/web-ctl-i 4 17 0) 17)\n"
     "              (fx= (wctl/web-ctl-i 5 30 1024) 4096) (fx= (wctl/web-ctl-i 6 1 0) -1))\n"
     "         \"ctl-i kind 4 ABI negotiation, kind 5 I/O plan, kind 6 retired\")\n"
     "    (chk (fx= (wctl/web-ctl-i 7 1 34) -1) \"ctl-i kind 7 retired (sync policy is ctl op 54)\")\n"
@@ -253,11 +283,11 @@
     "    (chk (fx= (wctl/web-ctl 34 buf 7 st out 128) -1) \"ctl trunc list op34\")\n"
     "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 0)\n"
     "    (chk (and (fx= (wctl/web-ctl 0 buf 5 st out 128) 5) (fx= (ffi-read-u8 out 0) 9)\n"
-    "              (fx= (ffi-read-u32 out 1) 16)) \"ctl op0 ABI probe MvU32 16\")\n"
+    "              (fx= (ffi-read-u32 out 1) 17)) \"ctl op0 ABI probe MvU32 17\")\n"
     "    (ffi-write-u8 buf 0 6)\n"
     "    (wc/write-u32-le! buf 1 4)\n"
     "    (wc/write-u32-le! buf 5 0)\n"
-    "    (chk (and (fx= (wctl/web-ctl 107 buf 9 st out 43) 5) (fx= (ffi-read-u32 out 1) 16)\n"
+    "    (chk (and (fx= (wctl/web-ctl 107 buf 9 st out 43) 5) (fx= (ffi-read-u32 out 1) 17)\n"
     "              (fx= (wctl/web-ctl 107 buf 8 st out 43) -1) (fx= (wctl/web-ctl 105 buf 9 st out 43) -1))\n"
     "         \"op 43 reply check: exact name prefix, read-only, rejects truncation and another origin\")\n"
     "    (wc/write-u32-le! buf 5 4294967295)\n"
@@ -689,7 +719,9 @@
     "(import web_host_codec :as wc)\n"
     "(import web_host_state :as ws)\n"
     "(def- chk ((ok bool) (msg str)) -> i64 (if ok 0 (error msg)))\n"
+    (wal-driver-src)
     "(def main () -> i64\n"
+    "  (test-wal)\n"
     "  (chk (fx= (wc/web-error-code-id 914) 12) \"pure err 914\")\n"
     "  (chk (fx= (wc/web-proto-query 1 16 0) 1) \"pure op write\")\n"
     "  (chk (fx= (wc/web-proto-query 3 1 1) 1) \"pure dur valid\")\n"
