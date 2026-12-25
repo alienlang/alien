@@ -108,26 +108,28 @@
   ;; 0-BCE 6-GP-param zero-spill 2-vertex (16-edge) scatter over contiguous degree-8 [u, end) into >=65536-lane out.
   (def- rank-deg8-fast-64k ((out !f64-vec) (scale f64) (adj i32-vec) (cur &f64-vec)
                             (u i64) (end i64) (delta i64)) -> !f64-vec
-    (if (or (fx>= (fx+ u 1) end) (fx< (f64-vec-len out) 65536))
-      (rank-deg8-fast out scale adj cur u end delta)
-      (let* ((base (fx+ delta (fxshl u 3))) (x0 (f64* scale (f64-vec-ref cur u)))
-             ((o1 !f64-vec) (scatter-at-64k out adj base x0))
-             ((o2 !f64-vec) (scatter-at-64k o1 adj (fx+ base 1) x0))
-             ((o3 !f64-vec) (scatter-at-64k o2 adj (fx+ base 2) x0))
-             ((o4 !f64-vec) (scatter-at-64k o3 adj (fx+ base 3) x0))
-             ((o5 !f64-vec) (scatter-at-64k o4 adj (fx+ base 4) x0))
-             ((o6 !f64-vec) (scatter-at-64k o5 adj (fx+ base 5) x0))
-             ((o7 !f64-vec) (scatter-at-64k o6 adj (fx+ base 6) x0))
-             ((o8 !f64-vec) (scatter-at-64k o7 adj (fx+ base 7) x0))
-             (x1 (f64* scale (f64-vec-ref cur (fx+ u 1))))
-             ((p1 !f64-vec) (scatter-at-64k o8 adj (fx+ base 8) x1))
-             ((p2 !f64-vec) (scatter-at-64k p1 adj (fx+ base 9) x1))
-             ((p3 !f64-vec) (scatter-at-64k p2 adj (fx+ base 10) x1))
-             ((p4 !f64-vec) (scatter-at-64k p3 adj (fx+ base 11) x1))
-             ((p5 !f64-vec) (scatter-at-64k p4 adj (fx+ base 12) x1))
-             ((p6 !f64-vec) (scatter-at-64k p5 adj (fx+ base 13) x1))
-             ((p7 !f64-vec) (scatter-at-64k p6 adj (fx+ base 14) x1)))
-        (rank-deg8-fast-64k (scatter-at-64k p7 adj (fx+ base 15) x1) scale adj cur (fx+ u 2) end delta))))
+    (cond
+      ((fx< (f64-vec-len out) 65536) (rank-deg8-fast out scale adj cur u end delta))
+      ((fx>= (fx+ u 1) end) (rank-deg8-fast out scale adj cur u end delta))
+      (t
+       (let* ((base (fx+ delta (fxshl u 3))) (x0 (f64* scale (f64-vec-ref cur u)))
+              ((o1 !f64-vec) (scatter-at-64k out adj base x0))
+              ((o2 !f64-vec) (scatter-at-64k o1 adj (fx+ base 1) x0))
+              ((o3 !f64-vec) (scatter-at-64k o2 adj (fx+ base 2) x0))
+              ((o4 !f64-vec) (scatter-at-64k o3 adj (fx+ base 3) x0))
+              ((o5 !f64-vec) (scatter-at-64k o4 adj (fx+ base 4) x0))
+              ((o6 !f64-vec) (scatter-at-64k o5 adj (fx+ base 5) x0))
+              ((o7 !f64-vec) (scatter-at-64k o6 adj (fx+ base 6) x0))
+              ((o8 !f64-vec) (scatter-at-64k o7 adj (fx+ base 7) x0))
+              (x1 (f64* scale (f64-vec-ref cur (fx+ u 1))))
+              ((p1 !f64-vec) (scatter-at-64k o8 adj (fx+ base 8) x1))
+              ((p2 !f64-vec) (scatter-at-64k p1 adj (fx+ base 9) x1))
+              ((p3 !f64-vec) (scatter-at-64k p2 adj (fx+ base 10) x1))
+              ((p4 !f64-vec) (scatter-at-64k p3 adj (fx+ base 11) x1))
+              ((p5 !f64-vec) (scatter-at-64k p4 adj (fx+ base 12) x1))
+              ((p6 !f64-vec) (scatter-at-64k p5 adj (fx+ base 13) x1))
+              ((p7 !f64-vec) (scatter-at-64k p6 adj (fx+ base 14) x1)))
+         (rank-deg8-fast-64k (scatter-at-64k p7 adj (fx+ base 15) x1) scale adj cur (fx+ u 2) end delta)))))
 
   ;; Copies the first n lanes of padded rank vector src into an exact length-n output f64-vec.
   (def- trim-f64-vec ((src f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
@@ -913,7 +915,7 @@
                              ((o0 !f64-vec) (f64-vec-make osz 0.0)))
                         (if (fx= mode 2)
                           (bp-run-blocks! off adj n a b n 0
-                            (i64-vec-make (fx+ (fx* 35 n) 2) 0) (f64-vec-make (fx+ (fx+ (fx* 168 n) n) 1) 0.0) o0)
+                            (i64-vec-make (fx+ (fx* 35 n) 34) 0) (f64-vec-make (fx+ (fx+ (fx* 168 n) n) 1) 0.0) o0)
                           (let* ((st (make-btstate off adj n b (if blk-mode 0 n)))
                                  ((io0 !i32-vec) (i32-vec-make io-sz (fx+ n 1)))
                                  ((wk0 !f64-vec) (f64-vec-make wk-sz 0.0)))
@@ -1088,27 +1090,28 @@
           (bp-level-edges! (bp-scatter-bm! bm adj (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1)) fu n)
             off adj (fx+ u 1) n cbase)))))
 
-  ;; Advances visited masks, populates lay[d+1], clears nxt[0..n), and records non-empty bitmask at bm[len-1].
-  (def- bp-level-adv! ((bm !i64-vec) (v i64) (n i64) (nbase i64) (any i64)) -> !i64-vec
+  ;; Advances visited masks, populates lay[d+1], clears nxt[0..n), and records active row count at bm[slot].
+  (def- bp-level-adv! ((bm !i64-vec) (v i64) (n i64) (nbase i64) (slot i64) (act i64)) -> !i64-vec
     (if (fx>= v n)
-      (i64-vec-set bm (fx- (i64-vec-len bm) 1) any)
+      (i64-vec-set bm slot act)
       (let* ((nv (fx+ n v))
              (raw (i64-vec-ref bm nv))
              (vv (i64-vec-ref bm v))
              (nw (fxand raw (fxxor vv -1))))
         (bp-level-adv! (i64-vec-set (i64-vec-set (i64-vec-set bm v (fxor vv nw)) nv 0) (fx+ nbase v) nw)
-          (fx+ v 1) n nbase (fxor any nw)))))
+          (fx+ v 1) n nbase slot (if (fx= nw 0) act (fx+ act 1))))))
 
-  ;; Runs 56-source bit-parallel BFS for dmax in 0..maxd-1 (0..31 when maxd=32); writes dmax at bm[len-2], or -1 if eccentricity >= maxd.
+  ;; Runs 56-source bit-parallel BFS for dmax in 0..maxd-1 (0..31 when maxd=32); writes layer active counts at bm[35n+d] and dmax at bm[len-1].
   (def- bp-bfs-all! ((bm !i64-vec) (off &i32-vec) (adj &i32-vec) (n i64) (d i64) (maxd i64)) -> !i64-vec
     (let* ((cbase (fx* (fx+ d 2) n))
            (nbase (fx+ cbase n))
+           (slot (fx+ (fx* 35 n) (fx+ d 1)))
            ((bm1 !i64-vec) (bp-level-edges! bm off adj 0 n cbase))
-           ((bm2 !i64-vec) (bp-level-adv! bm1 0 n nbase 0))
-           (any (i64-vec-ref bm2 (fx- (i64-vec-len bm2) 1))))
+           ((bm2 !i64-vec) (bp-level-adv! bm1 0 n nbase slot 0))
+           (act (i64-vec-ref bm2 slot)))
       (cond
-        ((fx= any 0) (i64-vec-set bm2 (fx- (i64-vec-len bm2) 2) d))
-        ((fx>= (fx+ d 1) maxd) (i64-vec-set bm2 (fx- (i64-vec-len bm2) 2) -1))
+        ((fx= act 0) (i64-vec-set bm2 (fx- (i64-vec-len bm2) 1) d))
+        ((fx>= (fx+ d 1) maxd) (i64-vec-set bm2 (fx- (i64-vec-len bm2) 1) -1))
         (t (bp-bfs-all! bm2 off adj n (fx+ d 1) maxd)))))
 
   ;; Commits active sigma lanes from row into dst and sigAll, setting overflow sentinel at buf[ovf-idx] if >= 1e300.
@@ -1176,21 +1179,30 @@
                         (t (bp-rev-fin! buf r2 (fx+ dst0 vb) (fx+ sig0 vb) (fx+ out0 v) fv 0.0)))))
                 (bp-lvl! b1 r2 bm off adj (fx+ v 1) n act-base pull-base src0 dst0 nb fwd))))))))
 
-  ;; Unified forward (fwd=t: d=0..dmax-1) and reverse (fwd=nil: d=dmax..1) level sweep clearing transient buffers.
+  ;; Clears transient layer ld buffer slice [src0..src0+nb): contiguous AVX-512 fill when dense (act >= n/4), else sparse bp-clear-lvl!.
+  (def- bp-clear-smart! ((buf !f64-vec) (bm &i64-vec) (n i64) (ld i64) (lbase i64) (src0 i64) (nb i64)) -> !f64-vec
+    (if (fx>= (fxshl (i64-vec-ref bm (fx+ (fx* 35 n) ld)) 2) n)
+      (fill-const buf 0.0 src0 (fx+ src0 nb))
+      (bp-clear-lvl! buf bm 0 n lbase src0)))
+
+  ;; Unified forward (fwd=t: d=0..dmax-1) and reverse (fwd=nil: d=dmax..1) level sweep with density-gated buffer clearing.
   (def- bp-sweep-all! ((buf !f64-vec) (bm &i64-vec) (off &i32-vec) (adj &i32-vec)
                        (n i64) (d i64) (dmax i64) (src0 i64) (dst0 i64) (nb i64) (fwd bool)) -> !f64-vec
     (if (if fwd (fx>= d dmax) (fx<= d 0))
-      (bp-clear-lvl! buf bm 0 n (if fwd (fx* (fx+ dmax 2) n) (fx* 3 n)) src0)
+      (let ((ld (if fwd dmax 1)))
+        (bp-clear-smart! buf bm n ld (fx* (fx+ ld 2) n) src0 nb))
       (let* ((cbase (fx* (fx+ d 2) n))
              (act-b (if fwd (fx+ cbase n) cbase))
              (pull (cond (fwd cbase) ((fx= d dmax) -1) (t (fx+ cbase n))))
+             (pull-d (if fwd d (fx+ d 1)))
              ((b1 !f64-vec) (bp-lvl! buf (f64-vec-make 57 0.0) bm off adj 0 n act-b pull src0 dst0 nb fwd))
-             ((b2 !f64-vec) (if (fx< pull 0) b1 (bp-clear-lvl! b1 bm 0 n pull src0))))
+             ((b2 !f64-vec) (if (fx< pull 0) b1 (bp-clear-smart! b1 bm n pull-d pull src0 nb))))
         (bp-sweep-all! b2 bm off adj n (if fwd (fx+ d 1) (fx- d 1)) dmax dst0 src0 nb fwd))))
 
-  ;; Seeds 56-source batch [s0..s0+cnt) into vis bm[0..n) and lay[0] bm[2n..3n).
+  ;; Seeds 56-source batch [s0..s0+cnt) into vis bm[0..n), lay[0] bm[2n..3n), and layer-0 active count bm[35n].
   (def- bp-seed-bm! ((bm !i64-vec) (s0 i64) (k i64) (cnt i64) (n i64)) -> !i64-vec
-    (if (fx>= k cnt) bm
+    (if (fx>= k cnt)
+      (i64-vec-set bm (fx* 35 n) cnt)
       (let ((s (fx+ s0 k)) (bit (fxshl 1 k)))
         (bp-seed-bm! (i64-vec-set (i64-vec-set bm s bit) (fx+ (fxshl n 1) s) bit) s0 (fx+ k 1) cnt n))))
 
@@ -1209,7 +1221,7 @@
              (nb (fx* n 56)) (sig0 (fxshl nb 1)) (out0 (fx+ sig0 nb)) (ovf-idx (fx+ out0 n))
              ((bm0 !i64-vec) (bp-seed-bm! bm s0 0 cnt n))
              ((bm1 !i64-vec) (bp-bfs-all! bm0 off adj n 0 32))
-             (dmax (i64-vec-ref bm1 (fx- (i64-vec-len bm1) 2))))
+             (dmax (i64-vec-ref bm1 (fx- (i64-vec-len bm1) 1))))
         (if (fx< dmax 0)
           (let* ((st (make-btstate off adj n (fx+ s0 cnt) 0))
                  ((bm2 !i64-vec) (bp-zero-i64! bm1 0 (fx* 35 n))))
@@ -1255,7 +1267,7 @@
                (if (fx>= eff-w 2)
                  (bt-unweighted-par off adj n 0 nblk eff-w (fx/ (fx+ nblk (fx- eff-w 1)) eff-w) 2 nil (f64-vec-make n 0.0))
                  (bp-run-blocks! off adj n 0 nblk 0 0
-                   (i64-vec-make (fx+ (fx* 35 n) 2) 0)
+                   (i64-vec-make (fx+ (fx* 35 n) 34) 0)
                    (f64-vec-make (fx+ (fx+ (fx* 168 n) n) 1) 0.0)
                    (f64-vec-make n 0.0)))))
             ((and counts (fx= w 1))

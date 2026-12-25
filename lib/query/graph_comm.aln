@@ -165,20 +165,36 @@
       (let ((v (i32-vec-ref a p)) (x (f64-vec-ref w p)))
         (and (fx>= v 0) (fx< v n) (f64< 1e-100 x) (f64< x 1e100) (arcs-dir-w-ok? a w n (fx+ p 1) m)))))
 
-  ;; Single-loop 6-GP-param loop-free validator across all rows u=0..n-1 (zero per-row call overhead on low-degree graphs!).
+  ;; 6-GP-param Loop-BCE leaf loop-free row validator for deg >= 4 (hoists a[p] & mates[p] bounds checks + lengths out of the row!).
+  (def- check-row-lf ((off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (u i64)) -> bool
+    (if (fx>= p end) t
+      (let ((q (i32-vec-ref mates p)) (v (i32-vec-ref a p)))
+        (and (fx>= v 0) (fx< v (fx- (len off) 1)) (not (fx= v u))
+             (fx>= q (i32-vec-ref off v)) (fx< q (i32-vec-ref off (fx+ v 1)))
+             (fx= (fxor (fxxor (i32-vec-ref a q) u) (fxxor (i32-vec-ref mates q) p)) 0)
+             (check-row-lf off a mates (fx+ p 1) end u)))))
+
+  ;; Row-dispatching 6-GP-param loop-free validator across all rows u=0..n-1 (uses Loop-BCE check-row-lf on deg >= 4 rows!).
   ;; Returns 1 if all arcs [p..m) are valid and loop-free, else -(u+1) so caller validates row u via check-row-unit and resumes.
   (def- arcs-undir-unit-flat ((off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (u i64)) -> i64
-    (if (fx< p end)
-      (let ((q (i32-vec-ref mates p)) (v (i32-vec-ref a p)))
-        (if (and (fx>= v 0) (fx< v (fx- (len off) 1)) (not (fx= v u))
-                 (fx>= q (i32-vec-ref off v)) (fx< q (i32-vec-ref off (fx+ v 1)))
-                 (fx= (fxor (fxxor (i32-vec-ref a q) u) (fxxor (i32-vec-ref mates q) p)) 0))
-          (arcs-undir-unit-flat off a mates (fx+ p 1) end u)
-          (fx- -1 u)))
-      (let ((u1 (fx+ u 1)))
-        (if (fx>= u1 (fx- (len off) 1))
-          1
-          (arcs-undir-unit-flat off a mates end (i32-vec-ref off (fx+ u1 1)) u1)))))
+    (cond
+      ((fx>= (fx- end p) 4)
+       (if (check-row-lf off a mates p end u)
+         (let ((u1 (fx+ u 1)))
+           (if (fx>= u1 (fx- (len off) 1)) 1
+             (arcs-undir-unit-flat off a mates end (i32-vec-ref off (fx+ u1 1)) u1)))
+         (fx- -1 u)))
+      ((fx< p end)
+       (let ((q (i32-vec-ref mates p)) (v (i32-vec-ref a p)))
+         (if (and (fx>= v 0) (fx< v (fx- (len off) 1)) (not (fx= v u))
+                  (fx>= q (i32-vec-ref off v)) (fx< q (i32-vec-ref off (fx+ v 1)))
+                  (fx= (fxor (fxxor (i32-vec-ref a q) u) (fxxor (i32-vec-ref mates q) p)) 0))
+           (arcs-undir-unit-flat off a mates (fx+ p 1) end u)
+           (fx- -1 u))))
+      (t (let ((u1 (fx+ u 1)))
+           (if (fx>= u1 (fx- (len off) 1))
+             1
+             (arcs-undir-unit-flat off a mates end (i32-vec-ref off (fx+ u1 1)) u1))))))
 
   ;; General fallback row validator allowing self-loops (v == u, q != p); returns row self-loop count c >= 0 or -1 on error.
   (def- check-row-unit ((off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (uc i64)) -> i64
@@ -191,7 +207,7 @@
           -1))))
 
   ;; Bijection-certified validator for undirected unweighted CSR returning 0 (bad), 1 (ok, loop-free), or 2 (ok, has loop).
-  ;; Uses single-loop arcs-undir-unit-flat on loop-free graphs (0 per-row calls) and Loop-BCE check-row-unit once a loop is seen.
+  ;; Uses Loop-BCE check-row-lf for deg >= 4 rows inside arcs-undir-unit-flat and check-row-unit once a loop is seen.
   (def- arcs-undir-unit-check ((off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (lo i64) (lp i64)) -> i64
     (let ((n (fx- (len off) 1)))
       (cond
@@ -939,16 +955,13 @@
                 adj labels (fx+ p 1) end own (fx+ nc 65537))
               (scan-vc (i32-vec-set vc c (fx+ v 1048576)) adj labels (fx+ p 1) end own (fx+ nc 1))))))))
 
-  ;; @opt-hot 7-param zero-spill unboxed pure-integer candidate selection + count clear over packed vc.
+  ;; @opt-hot 7-param branchless zero-spill unboxed pure-integer candidate selection + count clear over packed vc.
   (def- choose-vc ((vc !i32-vec) (tot i64) (du i64) (best-s i64) (j i64) (nt i64) (best i64)) -> !i32-vec
     (if (fx>= j nt) (i32-vec-set vc (fx- (len vc) 1) best)
       (let* ((c (i32-vec-ref vc j)) (v (i32-vec-ref vc c)) (volc (fxand v 1048575))
              ((vc1 !i32-vec) (i32-vec-set vc c volc))
-             (s (fx- (fx* tot (fxshr v 20)) (fx* du volc)))
-             (j1 (fx+ j 1)))
-        (if (fx> s best-s)
-          (choose-vc vc1 tot du s j1 nt c)
-          (choose-vc vc1 tot du best-s j1 nt best)))))
+             (s (fx- (fx* tot (fxshr v 20)) (fx* du volc))))
+        (choose-vc vc1 tot du (if (fx> s best-s) s best-s) (fx+ j 1) nt (if (fx> s best-s) c best)))))
 
   ;; @opt-hot Branchless pure-integer candidate selection + count clear returning (best, maxs) in vc[m0..m0+1] (maxs >= 0 fits in i32).
   (def- choose-vc-gap ((vc !i32-vec) (tot i64) (du i64) (best-s i64) (maxs i64)

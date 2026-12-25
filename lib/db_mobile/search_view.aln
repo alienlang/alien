@@ -934,7 +934,7 @@
              (v (if (and (fx>= ci 0) (fx< ci (vec-len row))) (vec-ref row ci) (dbt/DbNull))))
         (match v
           ((dbt/DbNull) (row-all-ascii-p row col-idxs (fx+ i 1) nf))
-          ((dbt/DbText s) (and (su/ascii-lower-space-p s 0 (len s)) (row-all-ascii-p row col-idxs (fx+ i 1) nf)))
+          ((dbt/DbText s) (and (fx< (len s) 33554430) (su/ascii-lower-space-p s 0 (len s)) (row-all-ascii-p row col-idxs (fx+ i 1) nf)))
           (_ nil)))))
 
   ;; Extract field `f` text from `row` (empty string for DbNull).
@@ -948,19 +948,12 @@
     (if (fx>= i end) (fxxor h (fxshr h 15))
       (hash-str-range s (fx+ i 1) end (fxand (fx* (fxxor h (char-code-at s i)) 16777619) 1073741823))))
 
-  ;; O(1) 30-bit 64-bit SplitMix finalizer for bijective 56-bit ASCII key `k > 0` (2 u64 imuls, zero BigInt/bare u64).
+  ;; O(1) 30-bit 2-round multiplicative hash for bijective 57-bit ASCII key `k > 0` (zero BigInt/bare u64).
   (def- hash-k56 ((k i64)) -> i64
-    (let* ((k1 (u64* (u64-or 0 k) (u64-or (u64-shl 2654435769 32) 2135587861)))
-           (m (u64-and (u64-shr (u64* (u64-xor k1 (u64-shr k1 32)) (u64-or (u64-shl 3605593784 32) 1717173651)) 34) 1073741823)))
+    (let* ((k0 (u64-or 0 k)) (c (u64-or (u64-shl 2654435769 32) 2135587861))
+           (h1 (u64* (u64-xor k0 (u64-shr k0 29)) c)) (h2 (u64* (u64-xor h1 (u64-shr h1 32)) c))
+           (m (u64-and (u64-shr h2 34) 1073741823)))
       (if (fixnump m) m 0)))
-
-  ;; Single-pass token scanner packing bijective 56-bit key (`c - 47 in 1..75`) for `1..8` bytes in `[48..122]`, else `0`.
-  (def- scan-tok-k56 ((s str) (i i64) (n i64) (sh i64) (acc i64)) -> (values i64 i64)
-    (if (fx>= i n) (values i acc)
-      (let ((c (char-code-at s i)))
-        (cond ((fx= c 32) (values i acc))
-              ((or (fx>= sh 56) (fx> (fxand (fx- c 48) 255) 74)) (values (su/scan-ascii-tok-end s (fx+ i 1) n) 0))
-              (t (scan-tok-k56 s (fx+ i 1) n (fx+ sh 7) (fxor acc (fxshl (fx- c 47) sh))))))))
 
   ;; 5-param single-cache-line open-addressing probe (`ht[slot2]=k56`, `ht[slot2+1]=tid`): zero `tvec`, zero `str` chase!
   (def- ht-probe-k56 ((ht &i64-vec) (k56 i64) (slot2 i64) (mask2 i64) (rem i64)) -> i64
@@ -979,14 +972,6 @@
                     (string-eq-at s (fxshr pl 16) (vec-ref tvec (fx- -1 e))))
                (fx- -1 e))
               (t (ht-probe-str ht tvec s pl (fxand (fx+ slot2 2) (fxshr mm 8)) (fx- mm 1)))))))
-
-  ;; Copy `src[i..n)` into freshly grown `dst (!vec str)` and double `tvec` capacity when full.
-  (def- copy-str-prefix! ((dst (!vec str)) (src (&vec str)) (i i64) (n i64)) -> (!vec str)
-    (if (fx>= i n) dst (copy-str-prefix! (vec-set dst i (vec-ref src i)) src (fx+ i 1) n)))
-
-  ;; Ensure `tvec (!vec str)` has capacity > `idx`, doubling when full.
-  (def- ensure-tvec-cap! ((v (!vec str)) (idx i64)) -> (!vec str)
-    (let ((n (vec-len v))) (if (fx< idx n) v (copy-str-prefix! (vec-make (fxshl n 1) "") v 0 n))))
 
   ;; Insert `(k, v)` pair into empty 2-word slot of `ht !i64-vec` during rehash.
   (def- ht-rehash-put! ((ht !i64-vec) (slot2 i64) (mask2 i64) (k i64) (v i64)) -> !i64-vec
@@ -1010,13 +995,6 @@
            ((hta !i64-vec) (i64-vec-set (i64-vec-set ht s2 (if (fx> k56 0) k56 (fx- -1 tid))) (fx+ s2 1) (if (fx> k56 0) tid tlen))))
       (if (fx>= (fxshl nt1 2) hlen) (ht-rehash-all! (i64-vec-make (fxshl hlen 1) 0) hta tvec 0 hlen (fx- (fxshl hlen 1) 2)) hta)))
 
-  ;; Grow `!i64-vec` `v` when `idx >= len` (used for merged `dp = (st-val << 30) | p`).
-  (def- copy-i64-prefix ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
-    (if (fx>= i n) dst (copy-i64-prefix src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src i)))))
-  (def- ensure-i64-cap! ((v !i64-vec) (idx i64)) -> !i64-vec
-    (let ((n (i64-vec-len v)))
-      (if (fx< idx n) v (copy-i64-prefix v 0 n (i64-vec-make (if (fx> (fxshl n 1) idx) (fxshl n 1) (fx+ idx 1)) 0)))))
-
   ;; Read-only stream config struct (collapses 6 invariant params of `build-pass1-stream` into 1!).
   (struct StreamCfg (nd i64) (next-doc (fn (i64 i64) (pair i64 (pair i64 (vec dbt/DbVal)))))
     (col-idxs i32-vec) (nf i64) (rk-has bool) (rk-col i64))
@@ -1025,137 +1003,164 @@
   (def- skip-sp ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (fx= (char-code-at s i) 32)) (skip-sp s (fx+ i 1) n) i))
 
-  ;; Probe `ht` by `k56 > 0` with inline slot-0 fast hit (eliminates ~85% of `ht-probe-k56` calls!).
-  (def- ht-probe-any ((ht &i64-vec) (tvec (&vec str)) (s str) (pos i64) (end i64) (k56 i64)) -> i64
-    (let ((hmask2 (fx- (i64-vec-len ht) 2)))
-      (cond
-        ((fx> k56 0)
-         (let* ((s2 (fxand (fxshl (hash-k56 k56) 1) hmask2)) (e0 (i64-vec-ref ht s2)))
-           (cond ((fx= e0 k56) (i64-vec-ref ht (fx+ s2 1)))
-                 ((fx= e0 0) (fx- -1 s2))
-                 (t (ht-probe-k56 ht k56 (fxand (fx+ s2 2) hmask2) hmask2 63)))))
-        ((fx>= (fx- end pos) 65536) -2147483648)
-        (t (ht-probe-str ht tvec s (fxor (fxshl pos 16) (fx- end pos))
-                         (fxand (fxshl (hash-str-range s pos end 811166261) 1) hmask2)
-                         (fxor (fxshl hmask2 8) 64))))))
+  ;; Tiny 2-param k56 > 0 open-addressing probe (inlines into build-pass1-stream; zero frame/str-hash overhead!).
+  (def- ht-probe-k56-fast ((ht &i64-vec) (k56 i64)) -> i64
+    (let* ((hmask2 (fx- (i64-vec-len ht) 2))
+           (s2 (fxand (fxshl (hash-k56 k56) 1) hmask2))
+           (e0 (i64-vec-ref ht s2)))
+      (cond ((fx= e0 k56) (i64-vec-ref ht (fx+ s2 1)))
+            ((fx= e0 0) (fx- -1 s2))
+            (t (ht-probe-k56 ht k56 (fxand (fx+ s2 2) hmask2) hmask2 63)))))
+
+  ;; Cold probe for long/non-ASCII tokens (`k56 == 0`; out-of-line so hot k56 path stays tiny).
+  (def- ht-probe-cold ((ht &i64-vec) (tvec (&vec str)) (s str) (pos i64) (end i64)) -> i64
+    (let ((hmask2 (fx- (i64-vec-len ht) 2)) (tlen (fx- end pos)))
+      (if (fx>= tlen 65536) -2147483648
+        (ht-probe-str ht tvec s (fxor (fxshl pos 16) tlen)
+                      (fxand (fxshl (hash-str-range s pos end 811166261) 1) hmask2)
+                      (fxor (fxshl hmask2 8) 64)))))
 
   ;; Convert `tvec[0..nt)` into reversed `(list str)` matching `Pass1Res.terms-rev`.
   (def- tvec-to-rev ((tvec (&vec str)) (i i64) (nt i64) (acc (list str))) -> (list str)
     (if (fx>= i nt) acc (tvec-to-rev tvec (fx+ i 1) nt (cons (vec-ref tvec i) acc))))
 
-  ;; Streaming Pass 1 single self-tail-recursive loop (`nf <= 2`; StreamCfg + merged `dp=(st<<30)|p` + inline slot-0 probe).
-  (def- build-pass1-stream ((cfg StreamCfg) (st i64) (has-prev bool) (prev-pk i64) (a-row (? (vec dbt/DbVal)))
-                            (a-f i64) (a-s str) (a-pos i64) (a-slen i64) (a-tcnt i64) (a-dsum i64)
-                            (cur-ks (list str)) (cur-tm2 (map str i64)) (ord i64)
+  ;; Streaming Pass 1 single self-tail-recursive loop (`nf <= 2`; packed fo/ntot + SWAR scan-tok-k56 + inlined k56 hit path).
+  ;; fo = (has-prev<<49)|(a-f<<48)|(a-tcnt<<24)|ord; ntot = (nt<<30)|tot.
+  (def- build-pass1-stream ((cfg StreamCfg) (st i64) (prev-pk i64) (a-row (? (vec dbt/DbVal)))
+                            (a-s str) (a-pos i64) (a-slen i64) (a-dsum i64)
+                            (cur-ks (list str)) (cur-tm2 (map str i64)) (fo i64)
                             (pks !i64-vec) (hr !u8-vec) (rv !i64-vec) (norms !u8-vec)
                             (dsums !i32-vec) (dto !i32-vec) (sums !i64-vec) (mdl !i32-vec)
-                            (ht !i64-vec) (tvec (!vec str)) (nt i64) (tdf !i32-vec)
-                            (dp !i64-vec) (tids-v !i32-vec) (tfp-v !i32-vec) (tot i64))
-      -> (values i64 DocBufs Pass1Res)
-    (cond
-      ((not (null a-row))
-       (let ((p0 (skip-sp a-s a-pos a-slen)))
-         (if (fx< p0 a-slen)
-           (bind (end k56) (scan-tok-k56 a-s p0 a-slen 0 0)
-             (let* ((tlen (fx- end p0)) (nxt-pos (if (fx< end a-slen) (fx+ end 1) end))
-                    (pr (ht-probe-any ht tvec a-s p0 end k56)))
-               (if (or (fx= pr -2147483648) (and (fx< pr 0) (fx>= nt 8388608)))
-                 (stream-err 3)
-                 (let* ((has-w (fx>= pr 0)) (tid (if has-w pr nt)) (nt1 (if has-w nt (fx+ nt 1)))
-                        ((tv0 (!vec str)) (if has-w tvec (ensure-tvec-cap! tvec tid)))
-                        ((tv1 (!vec str)) (if has-w tv0 (vec-set tv0 tid (sub a-s p0 end))))
-                        ((ht1 !i64-vec) (if has-w ht (ht-insert-grow! ht tv1 (fx- -1 pr) k56 tid tlen nt1)))
-                        ((tdf0 !i32-vec) (if has-w tdf (ensure-i32-cap! tdf tid)))
-                        ((dp0 !i64-vec) (ensure-i64-cap! dp tid))
-                        (st-val (fx+ ord 1)) (dv (i64-vec-ref dp0 tid)))
-                   (if (fx= (fxshr dv 30) st-val)
-                     (let* ((p (fxand dv 1073741823)) (v (i32-vec-ref tfp-v p))
-                            (ntf0 (fx+ (fxand v 16383) (if (fx= a-f 0) 1 0)))
-                            (ntf1 (fx+ (fxand (fxshr v 14) 16383) (if (fx= a-f 0) 0 1))))
-                       (if (or (fx>= ntf0 16384) (fx>= ntf1 16384))
-                         (stream-err 3)
-                         (let ((nv (fxor (fxshl (fxor (fxshr v 28) (if (fx= a-f 0) 1 2)) 28) (fxor (fxshl ntf1 14) ntf0))))
-                           (build-pass1-stream cfg st has-prev prev-pk a-row a-f a-s nxt-pos a-slen (fx+ a-tcnt 1) a-dsum
-                                               cur-ks cur-tm2 ord pks hr rv norms dsums dto sums mdl
-                                               ht1 tv1 nt1 tdf0 dp0 tids-v (i32-vec-set tfp-v p nv) tot))))
-                     (let* ((iv (if (fx= a-f 0) (fxor (fxshl 1 28) 1) (fxor (fxshl 2 28) (fxshl 1 14))))
+                            (ht !i64-vec) (tvec (!vec str)) (tdf !i32-vec)
+                            (dp !i64-vec) (tids-v !i32-vec) (tfp-v !i32-vec) (ntot i64)) -> (values i64 DocBufs Pass1Res)
+    (let ((ord (fxand fo 16777215))
+          (a-tcnt (fxand (fxshr fo 24) 16777215))
+          (a-f (fxand (fxshr fo 48) 1))
+          (has-prev (not (fx= (fxshr fo 49) 0)))
+          (tot (fxand ntot 1073741823))
+          (nt (fxshr ntot 30)))
+      (cond
+        ((not (null a-row))
+         (let ((p0 (skip-sp a-s a-pos a-slen)))
+           (if (fx< p0 a-slen)
+             (bind (end k56) (su/scan-tok-k56 a-s p0 a-slen)
+               (let* ((nxt-pos (if (fx< end a-slen) (fx+ end 1) end))
+                      (pr (if (fx> k56 0) (ht-probe-k56-fast ht k56) (ht-probe-cold ht tvec a-s p0 end)))
+                      (st-val (fx+ ord 1))
+                      (fo1 (fx+ fo 16777216)))
+                 (cond
+                   ((fx>= pr 0)
+                    (let ((dv (i64-vec-ref dp pr)))
+                      (if (fx= (fxshr dv 30) st-val)
+                        (let* ((p (fxand dv 1073741823)) (v (i32-vec-ref tfp-v p))
+                               (ntf0 (fx+ (fxand v 16383) (if (fx= a-f 0) 1 0)))
+                               (ntf1 (fx+ (fxand (fxshr v 14) 16383) (if (fx= a-f 0) 0 1))))
+                          (if (or (fx>= ntf0 16384) (fx>= ntf1 16384))
+                            (stream-err 3)
+                            (let ((nv (fxor (fxshl (fxor (fxshr v 28) (if (fx= a-f 0) 1 2)) 28) (fxor (fxshl ntf1 14) ntf0))))
+                              (build-pass1-stream cfg st prev-pk a-row a-s nxt-pos a-slen a-dsum
+                                                  cur-ks cur-tm2 fo1 pks hr rv norms dsums dto sums mdl
+                                                  ht tvec tdf dp tids-v (i32-vec-set tfp-v p nv) ntot))))
+                        (let* ((iv (if (fx= a-f 0) (fxor (fxshl 1 28) 1) (fxor (fxshl 2 28) (fxshl 1 14))))
+                               ((tdf1 !i32-vec) (i32-vec-set tdf pr (fx+ (i32-vec-ref tdf pr) 1)))
+                               ((tids0 !i32-vec) (if (fx< tot (i32-vec-len tids-v)) tids-v (ensure-i32-cap! tids-v tot)))
+                               ((tids1 !i32-vec) (i32-vec-set tids0 tot pr))
+                               ((tfp0 !i32-vec) (if (fx< tot (i32-vec-len tfp-v)) tfp-v (ensure-i32-cap! tfp-v tot)))
+                               ((tfp1 !i32-vec) (i32-vec-set tfp0 tot iv)))
+                          (build-pass1-stream cfg st prev-pk a-row a-s nxt-pos a-slen a-dsum
+                                              cur-ks cur-tm2 fo1 pks hr rv norms dsums dto sums mdl
+                                              ht tvec tdf1 (i64-vec-set dp pr (fxor (fxshl st-val 30) tot))
+                                              tids1 tfp1 (fx+ ntot 1))))))
+                   ((or (fx= pr -2147483648) (fx>= nt 8388608))
+                    (stream-err 3))
+                   (t
+                    (let* ((tid nt) (nt1 (fx+ nt 1))
+                           ((tv1 (!vec str)) (vec-set (su/ensure-tvec-cap! tvec tid) tid (sub a-s p0 end)))
+                           ((ht1 !i64-vec) (ht-insert-grow! ht tv1 (fx- -1 pr) k56 tid (fx- end p0) nt1))
+                           ((tdf0 !i32-vec) (ensure-i32-cap! tdf tid))
+                           ((dp0 !i64-vec) (su/ensure-i64-cap! dp tid))
+                           (iv (if (fx= a-f 0) (fxor (fxshl 1 28) 1) (fxor (fxshl 2 28) (fxshl 1 14))))
+                           ((tdf1 !i32-vec) (i32-vec-set tdf0 tid 1))
+                           ((tids0 !i32-vec) (if (fx< tot (i32-vec-len tids-v)) tids-v (ensure-i32-cap! tids-v tot)))
+                           ((tids1 !i32-vec) (i32-vec-set tids0 tot tid))
+                           ((tfp0 !i32-vec) (if (fx< tot (i32-vec-len tfp-v)) tfp-v (ensure-i32-cap! tfp-v tot)))
+                           ((tfp1 !i32-vec) (i32-vec-set tfp0 tot iv)))
+                      (build-pass1-stream cfg st prev-pk a-row a-s nxt-pos a-slen a-dsum
+                                          cur-ks cur-tm2 fo1 pks hr rv norms dsums dto sums mdl
+                                          ht1 tv1 tdf1 (i64-vec-set dp0 tid (fxor (fxshl st-val 30) tot))
+                                          tids1 tfp1 (fxor (fxshl nt1 30) (fx+ tot 1))))))))
+             (let* ((nf (streamcfg-nf cfg))
+                    (nb (if (fx= a-tcnt 0) 0 (sn/norm-encode a-tcnt))) (dec (if (fx= nb 0) 0 (sn/norm-decode nb)))
+                    (dsum1 (fx+ a-dsum dec)) ((norms1 !u8-vec) (u8-vec-set norms (fx+ (fx* ord nf) a-f) nb))
+                    ((sums1 !i64-vec) (i64-vec-set sums a-f (fx+ (i64-vec-ref sums a-f) dec)))
+                    ((mdl1 !i32-vec) (if (and (fx> dec 0) (fx< dec (i32-vec-ref mdl a-f))) (i32-vec-set mdl a-f dec) mdl))
+                    (f1 (fx+ a-f 1)))
+               (if (fx>= f1 nf)
+                 (let ((ord1 (fx+ ord 1)))
+                   (build-pass1-stream cfg st prev-pk nil "" 0 0 0 nil cur-tm2 (fxor 562949953421312 ord1)
+                                       pks hr rv norms1 (i32-vec-set dsums ord dsum1) (i32-vec-set dto ord1 tot) sums1 mdl1
+                                       ht tvec tdf dp tids-v tfp-v ntot))
+                 (let ((ns (row-field-str a-row (streamcfg-col-idxs cfg) f1)))
+                   (build-pass1-stream cfg st prev-pk a-row ns 0 (string-length ns) dsum1 cur-ks cur-tm2
+                                       (fxor (if has-prev 562949953421312 0) (fxor (fxshl f1 48) ord))
+                                       pks hr rv norms1 dsums dto sums1 mdl1 ht tvec tdf dp tids-v tfp-v ntot)))))))
+        ((not (null cur-ks))
+         (let* ((w (car cur-ks)) (v2 (get cur-tm2 w)) (tf0 (fxand v2 16777215)) (tf1 (fxshr v2 24)))
+           (if (or (fx>= tf0 16384) (fx>= tf1 16384))
+             (stream-err 3)
+             (let ((wl (string-length w)))
+               (bind (_e k56) (su/scan-tok-k56 w 0 wl)
+                 (let* ((kuse (if (fx= _e wl) k56 0))
+                        (pr (if (fx> kuse 0) (ht-probe-k56-fast ht kuse) (ht-probe-cold ht tvec w 0 wl))))
+                   (if (or (fx= pr -2147483648) (and (fx< pr 0) (fx>= nt 8388608)))
+                     (stream-err 3)
+                     (let* ((has-w (fx>= pr 0)) (tid (if has-w pr nt)) (nt1 (if has-w nt (fx+ nt 1)))
+                            ((tv0 (!vec str)) (if has-w tvec (su/ensure-tvec-cap! tvec tid)))
+                            ((tv1 (!vec str)) (if has-w tv0 (vec-set tv0 tid w)))
+                            ((ht1 !i64-vec) (if has-w ht (ht-insert-grow! ht tv1 (fx- -1 pr) kuse tid wl nt1)))
+                            ((tdf0 !i32-vec) (if has-w tdf (ensure-i32-cap! tdf tid)))
+                            ((dp0 !i64-vec) (if has-w dp (su/ensure-i64-cap! dp tid)))
                             ((tdf1 !i32-vec) (i32-vec-set tdf0 tid (fx+ (i32-vec-ref tdf0 tid) 1)))
+                            (fm (fxor (if (fx> tf0 0) 1 0) (if (fx> tf1 0) 2 0)))
+                            (pk-tf (fxor (fxshl fm 28) (fxor (fxshl tf1 14) tf0)))
                             ((tids0 !i32-vec) (if (fx< tot (i32-vec-len tids-v)) tids-v (ensure-i32-cap! tids-v tot)))
                             ((tids1 !i32-vec) (i32-vec-set tids0 tot tid))
                             ((tfp0 !i32-vec) (if (fx< tot (i32-vec-len tfp-v)) tfp-v (ensure-i32-cap! tfp-v tot)))
-                            ((tfp1 !i32-vec) (i32-vec-set tfp0 tot iv)))
-                       (build-pass1-stream cfg st has-prev prev-pk a-row a-f a-s nxt-pos a-slen (fx+ a-tcnt 1) a-dsum
-                                           cur-ks cur-tm2 ord pks hr rv norms dsums dto sums mdl
-                                           ht1 tv1 nt1 tdf1 (i64-vec-set dp0 tid (fxor (fxshl st-val 30) tot))
-                                           tids1 tfp1 (fx+ tot 1))))))))
-           (let* ((nf (streamcfg-nf cfg))
-                  (nb (if (fx= a-tcnt 0) 0 (sn/norm-encode a-tcnt))) (dec (if (fx= nb 0) 0 (sn/norm-decode nb)))
-                  (dsum1 (fx+ a-dsum dec)) ((norms1 !u8-vec) (u8-vec-set norms (fx+ (fx* ord nf) a-f) nb))
-                  ((sums1 !i64-vec) (i64-vec-set sums a-f (fx+ (i64-vec-ref sums a-f) dec)))
-                  ((mdl1 !i32-vec) (if (and (fx> dec 0) (fx< dec (i32-vec-ref mdl a-f))) (i32-vec-set mdl a-f dec) mdl))
-                  (f1 (fx+ a-f 1)))
-             (if (fx>= f1 nf)
-               (let ((ord1 (fx+ ord 1)))
-                 (build-pass1-stream cfg st t prev-pk nil 0 "" 0 0 0 0 nil cur-tm2 ord1
-                                     pks hr rv norms1 (i32-vec-set dsums ord dsum1) (i32-vec-set dto ord1 tot) sums1 mdl1
-                                     ht tvec nt tdf dp tids-v tfp-v tot))
-               (let ((ns (row-field-str a-row (streamcfg-col-idxs cfg) f1)))
-                 (build-pass1-stream cfg st has-prev prev-pk a-row f1 ns 0 (string-length ns) 0 dsum1 cur-ks cur-tm2 ord
-                                     pks hr rv norms1 dsums dto sums1 mdl1 ht tvec nt tdf dp tids-v tfp-v tot)))))))
-      ((not (null cur-ks))
-       (let* ((w (car cur-ks)) (v2 (get cur-tm2 w)) (tf0 (fxand v2 16777215)) (tf1 (fxshr v2 24)))
-         (if (or (fx>= tf0 16384) (fx>= tf1 16384))
-           (stream-err 3)
-           (let ((wl (string-length w)))
-             (bind (_e k56) (scan-tok-k56 w 0 wl 0 0)
-               (let ((pr (ht-probe-any ht tvec w 0 wl (if (fx= _e wl) k56 0))))
-                 (if (or (fx= pr -2147483648) (and (fx< pr 0) (fx>= nt 8388608)))
-                   (stream-err 3)
-                   (let* ((kuse (if (fx= _e wl) k56 0))
-                          (has-w (fx>= pr 0)) (tid (if has-w pr nt)) (nt1 (if has-w nt (fx+ nt 1)))
-                          ((tv0 (!vec str)) (if has-w tvec (ensure-tvec-cap! tvec tid)))
-                          ((tv1 (!vec str)) (if has-w tv0 (vec-set tv0 tid w)))
-                          ((ht1 !i64-vec) (if has-w ht (ht-insert-grow! ht tv1 (fx- -1 pr) kuse tid wl nt1)))
-                          ((tdf0 !i32-vec) (if has-w tdf (ensure-i32-cap! tdf tid)))
-                          ((tdf1 !i32-vec) (i32-vec-set tdf0 tid (fx+ (i32-vec-ref tdf0 tid) 1)))
-                          (fm (fxor (if (fx> tf0 0) 1 0) (if (fx> tf1 0) 2 0)))
-                          (pk-tf (fxor (fxshl fm 28) (fxor (fxshl tf1 14) tf0)))
-                          ((tids0 !i32-vec) (if (fx< tot (i32-vec-len tids-v)) tids-v (ensure-i32-cap! tids-v tot)))
-                          ((tids1 !i32-vec) (i32-vec-set tids0 tot tid))
-                          ((tfp0 !i32-vec) (if (fx< tot (i32-vec-len tfp-v)) tfp-v (ensure-i32-cap! tfp-v tot)))
-                          ((tfp1 !i32-vec) (i32-vec-set tfp0 tot pk-tf))
-                          (tot1 (fx+ tot 1)) (nxt-ks (cdr cur-ks))
-                          ((dto1 !i32-vec) (if (null nxt-ks) (i32-vec-set dto ord tot1) dto)))
-                     (build-pass1-stream cfg st has-prev prev-pk nil 0 "" 0 0 0 0 nxt-ks cur-tm2 ord
-                                         pks hr rv norms dsums dto1 sums mdl ht1 tv1 nt1 tdf1 dp tids1 tfp1 tot1)))))))))
-      ((fx>= ord (streamcfg-nd cfg))
-       (values 0 (make-docbufs pks hr rv norms dsums dto sums mdl)
-               (make-pass1res (tvec-to-rev tvec 0 nt nil) nt tdf tids-v tfp-v tot t nil)))
-      (t
-       (let* ((res0 (funcall (streamcfg-next-doc cfg) ord st)) (st1 (car res0))
-              (pr (cdr res0)) (pk (car pr)) (row (cdr pr))
-              (col-idxs (streamcfg-col-idxs cfg)) (nf (streamcfg-nf cfg)))
-         (if (and has-prev (fx<= pk prev-pk))
-           (stream-err 3)
-           (bind (rk-ok has-r rval) (extract-rank row (streamcfg-rk-has cfg) (streamcfg-rk-col cfg))
-             (cond
-               ((not rk-ok) (stream-err 1))
-               ((and (fx> nf 0) (row-all-ascii-p row col-idxs 0 nf))
-                (let ((s0 (row-field-str row col-idxs 0)))
-                  (build-pass1-stream cfg st1 t pk row 0 s0 0 (len s0) 0 0 nil cur-tm2 ord
-                                      (i64-vec-set pks ord pk) (u8-vec-set hr ord (if has-r 1 0))
-                                      (i64-vec-set rv ord rval) norms dsums dto sums mdl ht tvec nt tdf dp tids-v tfp-v tot)))
-               (t
-                (bind (terr dnorms dsum tm2) (tok-doc-fields-2 row col-idxs 0 nf (vec-make nf 0) 0 (map))
-                  (if (not (fx= terr 0))
-                    (stream-err terr)
-                    (let* ((ks (map-keys tm2)) (ord1 (fx+ ord 1))
-                           ((dto1 !i32-vec) (if (null ks) (i32-vec-set dto ord1 tot) dto)))
-                      (build-pass1-stream cfg st1 t pk nil 0 "" 0 0 0 0 ks tm2 ord1
-                                          (i64-vec-set pks ord pk) (u8-vec-set hr ord (if has-r 1 0))
-                                          (i64-vec-set rv ord rval) (write-doc-norms! dnorms (fx* ord nf) 0 nf norms)
-                                          (i32-vec-set dsums ord dsum) dto1 (add-doc-sums! dnorms 0 nf sums)
-                                          (min-doc-mdl! dnorms 0 nf mdl) ht tvec nt tdf dp tids-v tfp-v tot))))))))))))
+                            ((tfp1 !i32-vec) (i32-vec-set tfp0 tot pk-tf))
+                            (tot1 (fx+ tot 1)) (nxt-ks (cdr cur-ks))
+                            ((dto1 !i32-vec) (if (null nxt-ks) (i32-vec-set dto ord tot1) dto)))
+                       (build-pass1-stream cfg st prev-pk nil "" 0 0 0 nxt-ks cur-tm2
+                                           (fxor (if has-prev 562949953421312 0) ord)
+                                           pks hr rv norms dsums dto1 sums mdl ht1 tv1 tdf1 dp0 tids1 tfp1
+                                           (fxor (fxshl nt1 30) tot1))))))))))
+        ((fx>= ord (streamcfg-nd cfg))
+         (values 0 (make-docbufs pks hr rv norms dsums dto sums mdl)
+                 (make-pass1res (tvec-to-rev tvec 0 nt nil) nt tdf tids-v tfp-v tot t nil)))
+        (t
+         (let* ((res0 (funcall (streamcfg-next-doc cfg) ord st)) (st1 (car res0))
+                (pr (cdr res0)) (pk (car pr)) (row (cdr pr))
+                (col-idxs (streamcfg-col-idxs cfg)) (nf (streamcfg-nf cfg)))
+           (if (and has-prev (fx<= pk prev-pk))
+             (stream-err 3)
+             (bind (rk-ok has-r rval) (extract-rank row (streamcfg-rk-has cfg) (streamcfg-rk-col cfg))
+               (cond
+                 ((not rk-ok) (stream-err 1))
+                 ((and (fx> nf 0) (row-all-ascii-p row col-idxs 0 nf))
+                  (let ((s0 (row-field-str row col-idxs 0)))
+                    (build-pass1-stream cfg st1 pk row s0 0 (len s0) 0 nil cur-tm2 (fxor 562949953421312 ord)
+                                        (i64-vec-set pks ord pk) (u8-vec-set hr ord (if has-r 1 0))
+                                        (i64-vec-set rv ord rval) norms dsums dto sums mdl ht tvec tdf dp tids-v tfp-v ntot)))
+                 (t
+                  (bind (terr dnorms dsum tm2) (tok-doc-fields-2 row col-idxs 0 nf (vec-make nf 0) 0 (map))
+                    (if (not (fx= terr 0))
+                      (stream-err terr)
+                      (let* ((ks (map-keys tm2)) (ord1 (fx+ ord 1))
+                             ((dto1 !i32-vec) (if (null ks) (i32-vec-set dto ord1 tot) dto)))
+                        (build-pass1-stream cfg st1 pk nil "" 0 0 0 ks tm2 (fxor 562949953421312 ord1)
+                                            (i64-vec-set pks ord pk) (u8-vec-set hr ord (if has-r 1 0))
+                                            (i64-vec-set rv ord rval) (write-doc-norms! dnorms (fx* ord nf) 0 nf norms)
+                                            (i32-vec-set dsums ord dsum) dto1 (add-doc-sums! dnorms 0 nf sums)
+                                            (min-doc-mdl! dnorms 0 nf mdl) ht tvec tdf dp tids-v tfp-v ntot)))))))))))))
 
   ;; Build a complete `CompactSeg` + `field-len-sums` by streaming `nd` docs via `next-doc(ord, st)`;
   ;; falls back cleanly to `cseg-build-from-rows` for `nf > 2`, `tf >= 16384`, or duplicate/unsorted PKs.
@@ -1168,11 +1173,11 @@
       (let ((est-p (let ((e (fx* nd 46))) (if (fx< e 1024) 1024 e)))
             (cfg (make-streamcfg nd next-doc col-idxs nf rk-has rk-col)))
         (bind (err db p1r)
-              (build-pass1-stream cfg st0 nil 0 nil 0 "" 0 0 0 0 nil (map) 0
+              (build-pass1-stream cfg st0 0 nil "" 0 0 0 nil (map) 0
                                   (i64-vec-make nd 0) (u8-vec-make nd 0) (i64-vec-make nd 0)
                                   (u8-vec-make (fx* nd nf) 0) (i32-vec-make nd 0) (i32-vec-make (fx+ nd 1) 0)
                                   (i64-vec-make nf 0) (i32-vec-make nf 16777216) (i64-vec-make 16384 0) (vec-make 4096 "")
-                                  0 (i32-vec-make 4096 0) (i64-vec-make 4096 0)
+                                  (i32-vec-make 4096 0) (i64-vec-make 4096 0)
                                   (i32-vec-make est-p 0) (i32-vec-make est-p 0) 0)
           (cond
             ((fx= err 3)

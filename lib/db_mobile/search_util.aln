@@ -15,9 +15,10 @@
     QTok make-qtok qtok-text qtok-cp-len qtok-is-prefix
     build-qtoks extract-qtok-at split-last-qtok filter-prefix-terms lookup-seg-range sum-range-terms cache-est-bytes
     f64-finite-p add-pref-ord fill-terms-vec add-top200-one top200-doc-terms rev-pref-map seg-pref12-bytes-upper
-    sums-to-avgs ascii-lower-space-p scan-ascii-tok-end count-ascii-toks popcount32 bitset-count
+    sums-to-avgs ascii-lower-space-p scan-ascii-tok-end scan-tok-k56 count-ascii-toks popcount32 bitset-count
     collect-stream-rows heap-sift-down! heap-build! heap-scan-top! heap-sort-asc! heap-top-k64! hp-unpack-ords! build-top200-32!
-    merge-sort-by sort-term-pairs gallop-i32-lb select-topk-by push-zeros! push-uvarint! uvarint-hdr-len push-i61!)
+    merge-sort-by sort-term-pairs gallop-i32-lb select-topk-by push-zeros! push-uvarint! uvarint-hdr-len push-i61!
+    ensure-tvec-cap! ensure-i64-cap!)
 
   ;; Byte-lexicographic string comparison tail over `[i..m)` where `m = min(na, nb)` (single bound check per byte).
   (def- str-cmp-tail ((a str) (b str) (i i64) (m i64) (na i64) (nb i64)) -> i64
@@ -757,15 +758,33 @@
     (if (fx< i 0) hp
       (let ((k (i32-vec-ref hp i))) (hp32-build! (heap-sift32! hp i i tc k) (fx- i 1) tc))))
 
-  ;; Stream pords[i..hi) into 30-bit packed 4-ary max-heap `!i32-vec hp[0..tc)` keeping `tc` smallest `o2r[ord]`.
-  (def- hp32-scan! ((hp !i32-vec) (pords &i32-vec) (o2r &i32-vec) (i i64) (hi i64) (tc i64) (top-r i64)) -> !i32-vec
-    (if (fx>= i hi) hp
-      (let* ((ord (i32-vec-ref pords i)) (ro (i32-vec-ref o2r ord)))
-        (if (fx>= ro top-r)
-          (hp32-scan! hp pords o2r (fx+ i 1) hi tc top-r)
-          (let* (((hp1 !i32-vec) (heap-sift32! hp 0 0 tc (fxor (fxshl ro 15) ord)))
-                 (ntop (fxshr (i32-vec-ref hp1 0) 15)))
-            (hp32-scan! hp1 pords o2r (fx+ i 1) hi tc ntop))))))
+  ;; 6-GP-param 2x-unrolled stream of pords[i..hi) into 30-bit packed 4-ary max-heap `!i32-vec hp[0..tc)` (tt=(tc<<16)|top-r).
+  (def- hp32-scan! ((hp !i32-vec) (pords &i32-vec) (o2r &i32-vec) (i i64) (hi i64) (tt i64)) -> !i32-vec
+    (let ((top-r (fxand tt 65535)) (tc (fxshr tt 16)))
+      (cond
+        ((fx< (fx+ i 1) hi)
+         (let* ((o0 (i32-vec-ref pords i)) (o1 (i32-vec-ref pords (fx+ i 1)))
+                (r0 (i32-vec-ref o2r o0)) (r1 (i32-vec-ref o2r o1)))
+           (cond
+             ((and (fx>= r0 top-r) (fx>= r1 top-r))
+              (hp32-scan! hp pords o2r (fx+ i 2) hi tt))
+             ((fx< r0 top-r)
+              (let* (((hp1 !i32-vec) (heap-sift32! hp 0 0 tc (fxor (fxshl r0 15) o0)))
+                     (t1 (fxshr (i32-vec-ref hp1 0) 15)))
+                (if (fx< r1 t1)
+                  (let* (((hp2 !i32-vec) (heap-sift32! hp1 0 0 tc (fxor (fxshl r1 15) o1)))
+                         (t2 (fxshr (i32-vec-ref hp2 0) 15)))
+                    (hp32-scan! hp2 pords o2r (fx+ i 2) hi (fxor (fxshl tc 16) t2)))
+                  (hp32-scan! hp1 pords o2r (fx+ i 2) hi (fxor (fxshl tc 16) t1)))))
+             (t
+              (let* (((hp1 !i32-vec) (heap-sift32! hp 0 0 tc (fxor (fxshl r1 15) o1)))
+                     (t1 (fxshr (i32-vec-ref hp1 0) 15)))
+                (hp32-scan! hp1 pords o2r (fx+ i 2) hi (fxor (fxshl tc 16) t1)))))))
+        ((fx>= i hi) hp)
+        (t
+         (let* ((ord (i32-vec-ref pords i)) (ro (i32-vec-ref o2r ord)))
+           (if (fx>= ro top-r) hp
+             (heap-sift32! hp 0 0 tc (fxor (fxshl ro 15) ord))))))))
 
   ;; Heapsort 30-bit packed 4-ary max-heap `!i32-vec hp[0..end)` ascending in place (branchless cmov sift!).
   (def- hp32-sort! ((hp !i32-vec) (end i64)) -> !i32-vec
@@ -800,12 +819,12 @@
                         ((fx<= tc 1)
                          (if (fx<= n 1) h0
                            (let ((t0 (fxshr (i32-vec-ref h0 0) 15)))
-                             (hp32-scan! h0 p12-pords o2r (fx+ lo 1) hi 1 t0))))
+                             (hp32-scan! h0 p12-pords o2r (fx+ lo 1) hi (fxor 65536 t0)))))
                         ((and (fx<= n tc) (fx<= tc 16)) (hp32-gap-pass! h0 1 tc 1))
                         ((fx<= n tc) (hp32-shell! h0 tc))
                         (t (let* (((h1 !i32-vec) (hp32-build! h0 (fxshr (fx- tc 2) 2) tc))
                                   (t1 (fxshr (i32-vec-ref h1 0) 15))
-                                  ((h2 !i32-vec) (hp32-scan! h1 p12-pords o2r (fx+ lo tc) hi tc t1)))
+                                  ((h2 !i32-vec) (hp32-scan! h1 p12-pords o2r (fx+ lo tc) hi (fxor (fxshl tc 16) t1))))
                              (if (fx<= tc 128) (hp32-shell! h2 tc) (hp32-sort! h2 tc)))))))))
              (build-top200-32! (hp32-unpack! tords hp1 0 tc tlo) hp1 (fx+ p 1) np12 p12-poff p12-pords p12-toff o2r)))))))
 
@@ -1050,4 +1069,72 @@
       (strbuf-push-u64! sb n)
       (let ((lo (fxand n 4294967295))
             (hi (fxor (fxand (fxshr n 32) 4294967295) 4026531840)))
-        (strbuf-push-u32! (strbuf-push-u32! sb lo) hi)))))
+        (strbuf-push-u32! (strbuf-push-u32! sb lo) hi))))
+
+  ;; Scalar tail scanner packing 1..7 bytes in [48..122] directly into raw little-endian 56-bit key (bit 56 == 0).
+  (def- scan-tok-k56-tail ((s str) (i i64) (n i64) (sh i64) (acc i64)) -> (values i64 i64)
+    (if (fx>= i n)
+      (values i acc)
+      (let ((c (char-code-at s i)))
+        (cond
+          ((fx= c 32) (values i acc))
+          ((or (fx>= sh 56) (fx> (fxand (fx- c 48) 255) 74))
+           (values (scan-ascii-tok-end s (fx+ i 1) n) 0))
+          (t (scan-tok-k56-tail s (fx+ i 1) n (fx+ sh 8) (fxor acc (fxshl c sh))))))))
+
+  ;; 3-step branchless SWAR 8x8 -> 8x7 bit-packer macro for unboxed u64 8-byte [48..122] tokens (sets bit 56 == 1, zero BigInt!).
+  (defmacro pack8-k56 (w)
+    `(let* ((w# ,w)
+            (m2f# (u64-or 791621423 (u64-shl 791621423 32)))
+            (sub# (u64- w# m2f#))
+            (m7f16# (u64-or 8323199 (u64-shl 8323199 32)))
+            (m3f80# (u64-or 1065369472 (u64-shl 1065369472 32)))
+            (a# (u64-or (u64-and sub# m7f16#) (u64-and (u64-shr sub# 1) m3f80#)))
+            (m3fff# (u64-or 16383 (u64-shl 16383 32)))
+            (mfffc# (u64-or 268419072 (u64-shl 268419072 32)))
+            (b# (u64-or (u64-and a# m3fff#) (u64-and (u64-shr a# 2) mfffc#)))
+            (c# (u64-or (u64-and b# 268435455) (u64-shl (u64-shr b# 32) 28)))
+            (m# (u64-and c# 72057594037927935)))
+       (fxor 72057594037927936 (if (fixnump m#) m# 0))))
+
+  ;; Copy `src[i..n)` into freshly grown `dst (!vec str)` and double `tvec` capacity when full.
+  (def- copy-str-prefix! ((dst (!vec str)) (src (&vec str)) (i i64) (n i64)) -> (!vec str)
+    (if (fx>= i n) dst (copy-str-prefix! (vec-set dst i (vec-ref src i)) src (fx+ i 1) n)))
+
+  ;; Ensure `tvec (!vec str)` has capacity > `idx`, doubling when full.
+  (def ensure-tvec-cap! ((v (!vec str)) (idx i64)) -> (!vec str)
+    (let ((n (vec-len v))) (if (fx< idx n) v (copy-str-prefix! (vec-make (fxshl n 1) "") v 0 n))))
+
+  ;; Copy `src[i..n)` into freshly grown `!i64-vec` `dst`.
+  (def- copy-i64-prefix ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst (copy-i64-prefix src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src i)))))
+
+  ;; Ensure `!i64-vec` `v` has capacity > `idx`, doubling when full.
+  (def ensure-i64-cap! ((v !i64-vec) (idx i64)) -> !i64-vec
+    (let ((n (i64-vec-len v)))
+      (if (fx< idx n) v (copy-i64-prefix v 0 n (i64-vec-make (if (fx> (fxshl n 1) idx) (fxshl n 1) (fx+ idx 1)) 0)))))
+
+  ;; 1-load 8-byte SWAR token scanner returning (values end k56): bijective 57-bit key for 1..8 bytes in [48..122], else 0.
+  ;; 1..7-byte tokens use raw bytes with bit 56 == 0; 8-byte tokens use 7-bit packed (c-47) with bit 56 == 1.
+  (def scan-tok-k56 ((s str) (i i64) (n i64)) -> (values i64 i64)
+    (if (fx> (fx+ i 8) n)
+      (scan-tok-k56-tail s i n 0 0)
+      (let* ((w (bytes-u64-at s i))
+             (m80 (u64-or 2155905152 (u64-shl 2155905152 32)))
+             (m7f (u64-or 2139062143 (u64-shl 2139062143 32)))
+             (m50 (u64-or 1347440720 (u64-shl 1347440720 32)))
+             (m05 (u64-or 84215045 (u64-shl 84215045 32)))
+             (w7 (u64-and w m7f))
+             (bad (u64-and (u64-or (u64-or w (u64-xor (u64+ w7 m50) m80)) (u64+ w7 m05)) m80)))
+        (if (u64= bad 0)
+          (let ((i8 (fx+ i 8)))
+            (if (or (fx= i8 n) (fx= (char-code-at s i8) 32))
+              (values i8 (pack8-k56 w))
+              (values (scan-ascii-tok-end s (fx+ i8 1) n) 0)))
+          (let* ((tz (i64-ctz bad)) (k (fxshr tz 3)) (sh (fxand tz -8)))
+            (if (u64= (u64-and (u64-shr w sh) 255) 32)
+              (if (fx= k 0)
+                (values i 0)
+                (let ((m (u64-and (u64-and w (u64- (u64-shl 1 sh) 1)) 72057594037927935)))
+                  (values (fx+ i k) (if (fixnump m) m 0))))
+              (values (scan-ascii-tok-end s (fx+ i (fx+ k 1)) n) 0))))))))

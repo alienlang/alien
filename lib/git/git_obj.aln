@@ -338,33 +338,42 @@
       ((GitBlob) "blob ")
       ((GitTag) "tag ")))
 
-  ;; Build the canonical Git object header "<type> <size>\0" for kind and payload byte length n.
-  ;; Uses zero-call inline u32 stores for common small blobs (n < 1000), eliminating strbuf-push-str!/push-i64! overhead.
-  (def- make-obj-header ((kind GitObjType) (n i64)) -> str
-    (if (and (fx= (obj-type-code kind) 3) (fx>= n 0) (fx< n 1000))
-      (let (((sb0 !strbuf) (strbuf-push-u32! (strbuf-new 12) 1651469410)))
-        (cond
-          ((fx< n 10)
-           (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! sb0 (fxor 32 (fxshl (fx+ 48 n) 8))) 0)))
-          ((fx< n 100)
-           (let* ((d0 (fx/ n 10)) (d1 (fx- n (fx* d0 10))))
-             (strbuf-to-str (strbuf-push-u32! sb0 (fxor 32 (fxor (fxshl (fx+ 48 d0) 8) (fxshl (fx+ 48 d1) 16)))))))
-          (t
-           (let* ((d0 (fx/ n 100)) (r (fx- n (fx* d0 100))) (d1 (fx/ r 10)) (d2 (fx- r (fx* d1 10))))
-             (strbuf-to-str
-               (strbuf-push-byte!
-                 (strbuf-push-u32! sb0 (fxor 32 (fxor (fxshl (fx+ 48 d0) 8)
-                                                      (fxor (fxshl (fx+ 48 d1) 16) (fxshl (fx+ 48 d2) 24)))))
-                 0))))))
-      (let* (((sb0 !strbuf) (strbuf-new 24))
-             ((sb1 !strbuf) (strbuf-push-str! sb0 (obj-type-hdr-pfx kind)))
-             ((sb2 !strbuf) (strbuf-push-i64! sb1 n))
-             ((sb3 !strbuf) (strbuf-push-byte! sb2 0)))
-        (strbuf-to-str sb3))))
+  ;; Build the canonical Git framed object "<type> <size>\0<data>" in a single strbuf allocation (zero intermediate header str or cat copy!).
+  ;; Uses zero-call inline u32 stores for common small blobs (n < 10000), eliminating strbuf-push-str!/push-i64! overhead.
+  (def- make-framed-obj ((kind GitObjType) (data str)) -> str
+    (let ((n (len data)))
+      (if (and (fx= (obj-type-code kind) 3) (fx>= n 0) (fx< n 10000))
+        (let* (((sb0 !strbuf) (strbuf-push-u32! (strbuf-new (fx+ n 12)) 1651469410))
+               ((sb1 !strbuf)
+                (cond
+                  ((fx< n 10)
+                   (strbuf-push-byte! (strbuf-push-u16! sb0 (fxor 32 (fxshl (fx+ 48 n) 8))) 0))
+                  ((fx< n 100)
+                   (let* ((d0 (fx/ n 10)) (d1 (fx- n (fx* d0 10))))
+                     (strbuf-push-u32! sb0 (fxor 32 (fxor (fxshl (fx+ 48 d0) 8) (fxshl (fx+ 48 d1) 16))))))
+                  ((fx< n 1000)
+                   (let* ((d0 (fx/ n 100)) (r (fx- n (fx* d0 100))) (d1 (fx/ r 10)) (d2 (fx- r (fx* d1 10))))
+                     (strbuf-push-byte!
+                       (strbuf-push-u32! sb0 (fxor 32 (fxor (fxshl (fx+ 48 d0) 8)
+                                                            (fxor (fxshl (fx+ 48 d1) 16) (fxshl (fx+ 48 d2) 24)))))
+                       0)))
+                  (t
+                   (let* ((d0 (fx/ n 1000)) (r0 (fx- n (fx* d0 1000))) (d1 (fx/ r0 100))
+                          (r1 (fx- r0 (fx* d1 100))) (d2 (fx/ r1 10)) (d3 (fx- r1 (fx* d2 10))))
+                     (strbuf-push-u16!
+                       (strbuf-push-u32! sb0 (fxor 32 (fxor (fxshl (fx+ 48 d0) 8)
+                                                            (fxor (fxshl (fx+ 48 d1) 16) (fxshl (fx+ 48 d2) 24)))))
+                       (fx+ 48 d3)))))))
+          (strbuf-to-str (strbuf-push-str! sb1 data)))
+        (let* (((sb0 !strbuf) (strbuf-new (fx+ n 24)))
+               ((sb1 !strbuf) (strbuf-push-str! sb0 (obj-type-hdr-pfx kind)))
+               ((sb2 !strbuf) (strbuf-push-i64! sb1 n))
+               ((sb3 !strbuf) (strbuf-push-byte! sb2 0)))
+          (strbuf-to-str (strbuf-push-str! sb3 data))))))
 
-  ;; Compute the raw 20-byte Git SHA-1 OID for an object of kind and payload data without copying data.
+  ;; Compute the raw 20-byte Git SHA-1 OID for an object of kind and payload data in one allocation.
   (def git-hash-object ((kind GitObjType) (data str)) -> str
-    (ch/sha1-pair (make-obj-header kind (len data)) data))
+    (ch/sha1 (make-framed-obj kind data)))
 
   ;; Compute the 40-character lowercase hex Git SHA-1 OID for an object of kind and payload data.
   (def git-hash-object-hex ((kind GitObjType) (data str)) -> str
@@ -372,7 +381,7 @@
 
   ;; Compute the raw 32-byte Git SHA-256 OID for an object of kind and payload data.
   (def git-hash-object-sha256 ((kind GitObjType) (data str)) -> str
-    (ch/digest (cat (make-obj-header kind (len data)) data)))
+    (ch/digest (make-framed-obj kind data)))
 
   ;; ---------------------------------------------------------------------------
   ;; Tree Mode Helpers
