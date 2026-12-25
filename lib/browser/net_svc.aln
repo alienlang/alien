@@ -177,6 +177,7 @@
     (staged-deliveries (map str (list str)))
     (decode-deliveries (list str))
     (val-deliveries (list str))
+    ;; One canonical document per live destination generation, not a navigation log.
     (dest-tab-deliveries (map str (list str)))
     (allow-loopback bool)
     (decode-gen i64)
@@ -278,9 +279,33 @@
              (net-svc-budget-new) (map) (map 1 t) (map 1 5) (map 1 1) (map) (map)
              (map) nil nil (map) nil (kst-live-gen bs "decode") (kst-live-gen bs "validator")))))))
 
-  ;; Return copy of svc with updated BrowserOsState.
+  ;; A terminal domain_fail can invalidate a document without bumping the kernel generation.
+  (def- same-doc-owner-p ((old (? ob/TabPolicy)) (tp (? ob/TabPolicy)) (dom any)) -> bool
+    (and old tp (mapp dom) (equal (get dom "state") "RUNNING")
+         (equal (get dom "gen") (ob/tabpolicy-gen tp))
+         (fx= (ob/tabpolicy-gen old) (ob/tabpolicy-gen tp))
+         (fx= (ob/tabpolicy-nav-token old) (ob/tabpolicy-nav-token tp))
+         (equal (ob/tabpolicy-doc-sha256 old) (ob/tabpolicy-doc-sha256 tp))))
+
+  ;; A host can replace BrowserOsState without a fetch ticket on the destination. Retain
+  ;; only documents whose owner is still live. There are at most 12 pool slots.
   (def net-svc-with-bs ((svc BrowserNetSvcState) (bs ob/BrowserOsState)) -> BrowserNetSvcState
-    (browsernetsvcstate-with-bs svc bs))
+    (let* ((docs (browsernetsvcstate-dest-tab-deliveries svc))
+           (prev (browsernetsvcstate-bs svc))
+           (before (ob/browserosstate-policies prev))
+           (after (ob/browserosstate-policies bs))
+           (k0 (ob/browserosstate-kst prev)) (k1 (ob/browserosstate-kst bs))
+           (doms (get k1 "doms"))
+           (live (cond
+                   ((fx= (len docs) 0) docs)
+                   ((or (not (mapp doms)) (not (equal (get k0 "boot_id") (get k1 "boot_id")))) (map))
+                   ;; IPC and accounting updates normally share both immutable maps.
+                   ((and (eq before after) (eq (get k0 "doms") doms)) docs)
+                   (t (map-fold (lambda ((acc (map str (list str))) (slot str) (_doc (list str)))
+                                  (if (same-doc-owner-p (get before slot) (get after slot) (get doms slot))
+                                    acc (del acc slot)))
+                        docs docs)))))
+      (copy-svc svc (bs bs) (dest-tab-deliveries live))))
 
   ;; Return copy of svc with updated TabFetchTable.
   (def- with-table ((svc BrowserNetSvcState) (tbl nt/TabFetchTable)) -> BrowserNetSvcState
@@ -471,18 +496,23 @@
   (def net-svc-ipc-send-move-gen ((svc BrowserNetSvcState) (src-dom str) (chan-obj str)
                                   (handle str) (dst-dom str) (expected-gen i64))
       -> (res/Result BrowserNetSvcState str)
-    (send-checked svc src-dom chan-obj dst-dom expected-gen handle nil))
+    (send-checked svc src-dom chan-obj dst-dom expected-gen
+      (lambda ((kst (map str any)) (p y/Principal) (slot str))
+        (ripc/ipc-send-move-gen-prov kst p (vec slot handle dst-dom expected-gen)))))
 
   ;; Real generation-checked frame-free ticket event via os.ref_ipc/ipc-send-ticket-event-prov
   ;; (durable unscoped send cap only + 5-arg os-acc-check-egress(SINK-IPC-LOCAL=4) + os-acc-hwm-recv).
   (def net-svc-ipc-send-ticket-event-prov ((svc BrowserNetSvcState) (src-dom str) (chan-obj str)
                                            (dst-dom str) (expected-gen i64) (payload any))
       -> (res/Result BrowserNetSvcState str)
-    (send-checked svc src-dom chan-obj dst-dom expected-gen nil payload))
+    (send-checked svc src-dom chan-obj dst-dom expected-gen
+      (lambda ((kst (map str any)) (p y/Principal) (slot str))
+        (ripc/ipc-send-ticket-event-prov kst p (vec slot dst-dom expected-gen payload)))))
 
-  ;; Both sends share authority lookup and the atomic commit. Only a frame move carries a handle.
+  ;; Share authority checks and commit, but keep the frame mover out of ticket-only Wasm builds.
   (def- send-checked ((svc BrowserNetSvcState) (src-dom str) (chan-obj str) (dst-dom str)
-                      (expected-gen i64) (handle (? str)) (payload any)) -> (res/Result BrowserNetSvcState str)
+                      (expected-gen i64) (send (fn ((map str any) y/Principal str) (vec any))))
+      -> (res/Result BrowserNetSvcState str)
     (let ((live-gen (net-svc-live-principal-gen svc dst-dom)))
       (cond
         ((not (browsernetsvcstate-ipc-prov-enabled svc)) (res/Err "ERR_RIGHTS"))
@@ -495,9 +525,7 @@
            (if (equal slot "")
              (res/Err "ERR_RIGHTS")
              (let* ((p (y/make-principal (get-or kst0 "boot_id" 1) src-dom src-gen))
-                    (tr (if (null handle)
-                          (ripc/ipc-send-ticket-event-prov kst0 p (vec slot dst-dom expected-gen payload))
-                          (ripc/ipc-send-move-gen-prov kst0 p (vec slot handle dst-dom expected-gen)))))
+                    (tr (funcall send kst0 p slot)))
                (if (not (at tr 1))
                  (res/Err (nt/map-browser-err-to-abi (at tr 2)))
                  (let* ((kst1 (at tr 0))
@@ -1190,15 +1218,16 @@
               (match (send-one-ipc-record svc6 "validator" chan dest-slot dgen "canon-doc" canonical-bytes)
                 ((res/Err e) (res/Err e))
                 ((res/Ok svc7)
+                 ;; Admission always recycles dest-slot. Install its singleton in O(1) without
+                 ;; reading or copying any document from an earlier generation.
                  (let* ((dtd (browsernetsvcstate-dest-tab-deliveries svc7))
-                        (prev (get-or dtd dest-slot nil))
                         (ddt-done (make-destdeliveryticket
                                     nav-id (ob/navresult-raw-sha256 nav-res)
                                     (ob/caprequest-canonical-sha256 cap-req)
                                     dest-slot dgen dtok-str val-joined 0))
                         (svc8 (copy-svc svc7
                                 (dest-tickets (put (browsernetsvcstate-dest-tickets svc7) nav-id ddt-done))
-                                (dest-tab-deliveries (put dtd dest-slot (append prev (list canonical-bytes)))))))
+                                (dest-tab-deliveries (put dtd dest-slot (list canonical-bytes))))))
                    (res/Ok (make-navadmitresult svc8 tp close-reqs))))))))))))
 
   ;; True when dest-slot's existing TabPolicy (if any) matches live kernel gen (not mid-recycle).
@@ -1361,7 +1390,7 @@
                (cons (with-table svc tbl2) (close-req-if-bound tkt deadline-ms))))
             (t (cons svc nil)))))))
 
-  ;; A recycled slot retains neither queued frames nor staged payloads.
+  ;; Response frames belong to fetches. A cancelled old ticket must not erase a new document.
   (def- clear-slot-frames-and-staged ((svc BrowserNetSvcState) (slot str)) -> BrowserNetSvcState
     (refund-frames svc (TabFrames slot) 0 t))
 
@@ -1396,6 +1425,13 @@
       m
       (purge-suppressed-loop (cdr cids) (if (has m (car cids)) (del m (car cids)) m))))
 
+  ;; A destination need not own a fetch ticket. Check its live generation independently of cancellations.
+  (def- reconcile-docs ((docs (map str (list str))) (views (map str nt/TabPolicyView))) -> (map str (list str))
+    (map-fold (lambda ((acc (map str (list str))) (slot str) (_doc (list str)))
+                (let ((pv (get views slot)))
+                  (if (and pv (nt/tabpolicyview-live pv)) acc (del acc slot))))
+      docs docs))
+
   ;; Self-reconcile TabFetchTable against live BrowserOsState + y/principal-gen, discarding suppressed
   ;; terminals, staged deliveries, slot frame budgets, and hop locks on cancelled slots.
   (def net-svc-reconcile ((svc BrowserNetSvcState) (deadline-ms i64))
@@ -1408,6 +1444,7 @@
            (sup1 (purge-suppressed-loop cids (browsernetsvcstate-suppressed-terminals svc)))
            (svc1 (copy-svc svc
                    (tab-table (nt/tabreconcileresult-table rr))
+                   (dest-tab-deliveries (reconcile-docs (browsernetsvcstate-dest-tab-deliveries svc) views))
                    (suppressed-terminals sup1)))
            (svc2 (cleanup-cancelled-loop cids old-tbl svc1)))
       (cons svc2 rr)))
