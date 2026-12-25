@@ -150,7 +150,7 @@
   (if (null paths) "" (cat (read-file (car paths)) "\n" (bundle (cdr paths)))))
 
 ;; Test-only probes injected into crypto_safe: round keys built from secret bytes (public indices, proven byte
-;; range, as in tests/crypto/ct_taint_test.aln) feeding the private tag and CTR kernels, and a deliberately leaky
+;; range, as in tests/crypto/constant_time/ct_taint_test.aln) feeding the private tag and CTR kernels, and a deliberately leaky
 ;; mulX (secret branch) that must be flagged.
 (def- probes () -> str
   (cat "  (def- probe-ks ((s str) (i i64) (v !i64-vec)) -> !i64-vec\n"

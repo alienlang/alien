@@ -1,4 +1,4 @@
-;;; tests/crypto/diff_util.aln -- Pure-Alien utilities for OpenSSL 3.5+ differential test drivers.
+;;; tests/crypto/openssl_diff/diff_util.aln -- Pure-Alien utilities for OpenSSL 3.5+ differential test drivers.
 ;;; Provides hex, deterministic SplitMix64 PRNG, byte/BigInt/DER/Base64url codecs, and subprocess helpers
 ;;; without importing any Alien lib/crypto*.aln module under test (strict oracle isolation).
 

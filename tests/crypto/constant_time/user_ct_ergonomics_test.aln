@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
-;;; tests/crypto/user_ct_ergonomics_test.aln -- End-to-end check of user-facing `alien-ir-verify --ct-check` diagnostics
+;;; tests/crypto/constant_time/user_ct_ergonomics_test.aln -- End-to-end check of user-facing `alien-ir-verify --ct-check` diagnostics
 ;;;
-;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/user_ct_ergonomics_test.aln
-;;; (or build/alien --strict-types --lib-dir lib --file tests/crypto/user_ct_ergonomics_test.aln --run xa-cli-main).
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/constant_time/user_ct_ergonomics_test.aln
+;;; (or build/alien --strict-types --lib-dir lib --file tests/crypto/constant_time/user_ct_ergonomics_test.aln --run xa-cli-main).
 ;;;
 ;;; 1. examples/crypto_ct_verified.aln runs under --strict-types --caps none and every self-check prints "=ok".
 ;;; 2. On x86-64 and on AArch64 (Level B is the post-RA MIR of each backend; nothing is executed, so no qemu is

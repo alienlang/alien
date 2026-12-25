@@ -620,7 +620,7 @@
       "export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|pending|ranges-has"
       "exported probed helper not marked probed: lib/acr_quic_wire.aln|ranges-has")
     (manifest-neg-case repo dir ps "missing-ref-file"
-      "tests/crypto/aes_ct_test.aln|wave-a-root-pending-follow-on-mutant"
+      "tests/crypto/constant_time/aes_ct_test.aln|wave-a-root-pending-follow-on-mutant"
       "tests/crypto/does_not_exist_r3.aln|wave-a-root-pending-follow-on-mutant"
       "missing manifest reference file")))
 

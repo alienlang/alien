@@ -88,7 +88,7 @@ cold-boot Wasm fetch).*
     [`lib/crypto_wl.aln`](../lib/crypto_wl.aln) (both ISAs wired into `make verify-aliennet`), plus
     **60/60** dual-ISA (`30/30` x86-64 + `30/30` AArch64) `--ct-check-all` P-256 and P-384 VM checks passing
     on [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln) (and covered in
-    [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln)), plus **15/15** multi-target
+    [`tests/crypto/constant_time/ct_taint_test.aln`](../tests/crypto/constant_time/ct_taint_test.aln)), plus **15/15** multi-target
     parity runs passing across x86-64 `-O1`, `-O2`, `-O2 GC64K`, AArch64 `-O2` HW and portable fallback
     (`ALIEN_NO_HW_AEAD=1` / `ALIEN_NO_HW_ECC=1` under `qemu-aarch64`), and the P-256
     scalar/scratch/SSWU/rejection wipe & forged-key probe in

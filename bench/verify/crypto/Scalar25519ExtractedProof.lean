@@ -27,7 +27,7 @@
   `pack-limbs13` update vectors with `put` at computed indices or build byte strings, which `alien-lean` rejects;
   their congruence modulo `L` is the hand model of `Ed25519Proofs` (`carryAt`, `foldAt`, `scalar_schedule_mod`).
   Factoring their arithmetic into typed helpers was measured to add secret-dependent call-boundary range guards
-  (rejected by `tests/crypto/ct_taint_test.aln`), so the production module is left unchanged. No claim is made
+  (rejected by `tests/crypto/constant_time/ct_taint_test.aln`), so the production module is left unchanged. No claim is made
   about compiled machine code or timing.
 -/
 

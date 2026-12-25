@@ -1,4 +1,4 @@
-;;; tests/crypto/pqc_simd_parity_test.aln -- Keccak-4x, AVX2 NTT, i64-vec-pqmul and pre-expanded key API parity
+;;; tests/crypto/pqc/pqc_simd_parity_test.aln -- Keccak-4x, AVX2 NTT, i64-vec-pqmul and pre-expanded key API parity
 ;;;
 ;;; Run this ELF once per backend and dispatch setting: native auto and ALIEN_NO_HW_PQC=1 (portable Keccak, NTT and
 ;;; products), and under `qemu-aarch64 -cpu max` (portable). Every run checks the same pinned NTT and `i64-vec-pqmul`

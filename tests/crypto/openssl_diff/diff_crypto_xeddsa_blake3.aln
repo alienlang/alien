@@ -1,5 +1,5 @@
-;;; tests/crypto/diff_crypto_xeddsa_blake3.aln -- Pure-Alien differential oracle for XEdDSA & BLAKE3.
-;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_crypto_xeddsa_blake3.aln --link-exe /tmp/diff_xb3 --link-lib crypto && /tmp/diff_xb3
+;;; tests/crypto/openssl_diff/diff_crypto_xeddsa_blake3.aln -- Pure-Alien differential oracle for XEdDSA & BLAKE3.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/openssl_diff/diff_crypto_xeddsa_blake3.aln --link-exe /tmp/diff_xb3 --link-lib crypto && /tmp/diff_xb3
 
 (import diff_util :as u)
 (import ossl_ffi :as o)

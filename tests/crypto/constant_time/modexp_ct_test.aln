@@ -1,4 +1,4 @@
-;;; tests/crypto/modexp_ct_test.aln -- Constant-time Montgomery modular exponentiation (`bytes-modexp-ct`):
+;;; tests/crypto/constant_time/modexp_ct_test.aln -- Constant-time Montgomery modular exponentiation (`bytes-modexp-ct`):
 ;;; 324-case differential sweep pinned against Python `pow(b, e, m)` across 8..4096 bits,
 ;;; edge-case KATs, full RSA-2048 CRT + non-CRT round-trip, x2 lockstep/fallback edges, closure invocation, and 17 error checks.
 (import crypto :as c)

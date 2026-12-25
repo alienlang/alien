@@ -1,4 +1,4 @@
-;;; tests/crypto/diff_crypto_driver.aln -- Batch differential test driver for crypto and acr_tls
+;;; tests/crypto/openssl_diff/diff_crypto_driver.aln -- Batch differential test driver for crypto and acr_tls
 ;;;
 ;;; Reads a whitespace-delimited hex manifest of crypto requests and produces one result line per
 ;;; request (OK <hex|->, BOOL <1|0>, or ERR). Uses only pure cryptographic functions from

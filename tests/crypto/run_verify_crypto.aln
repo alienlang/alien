@@ -2,6 +2,10 @@
 ;;; tests/crypto/run_verify_crypto.aln -- The canonical cryptography verification gate (`make verify-crypto`)
 ;;;
 ;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln [--strict] [--lean-only]
+;;; Before step 1 of a full run, one checked inventory of tests/crypto/ stops the gate on an unreadable or empty folder,
+;;; a symlink or other special file, a hidden or nested folder, two suites with one basename, a missing suite or driver, a
+;;; *_suite.aln that nothing runs, or a differential driver outside openssl_diff/. Its self-test runs first. Later steps
+;;; only use inventoried files.
 ;;; Steps, in order:
 ;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all required files) through
 ;;;      `bench/verify/run_verify.aln --verify-acr-file` (static gate, `lean -DwarningAsError=true`, one audited
@@ -12,13 +16,13 @@
 ;;;      bounds, scalar25519, ML-KEM, ML-DSA, HPKE/X-Wing, webauth JWKS, P-256, crypto_safe, crypto_stream,
 ;;;      crypto_xeddsa, crypto_blake3, Wycheproof/ACVP, the Wycheproof-derived classical corpus, the ACVP-style PQC KAT suite,
 ;;;      the P-256 fast path, SHA-256 and SHA-512/384 HW parity and linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
-;;;   3. Remaining tests/crypto/*_test.aln suites (`adversarial_cve_suite.aln` across -O1/-O2/GC64K,
+;;;   3. Remaining *_test.aln suites in tests/crypto/ and its folders (`adversarial_cve_suite.aln` across -O1/-O2/GC64K,
 ;;;      `aes_ct_test.aln` across -O1/-O2/GC64K, `csprng_secret_test.aln` with automatic `--qemu` discovery,
 ;;;      `secret_slot_residue_test.aln` (live `/proc/self/mem` SecretSlot zero-residue scans),
 ;;;      `hw_aead_v2_test.aln` through `hw_aead_v2_driver.aln` (hardware dispatch, `ALIEN_NO_HW_AEAD=1`,
 ;;;      -O1/-O2/GC64K and `qemu-aarch64` against live OpenSSL), `pqc_x509_ssh_test.aln` at -O1/-O2 with live
 ;;;      OpenSSL interop, `crypto_safe_static_test.aln` (compile-time misuse rejection + GCM-SIV CT-taint audit),
-;;;      plus any newly added tests/crypto/*_test.aln).
+;;;      plus any newly added *_test.aln).
 ;;;   4. The dudect timing harness positive control (DUDECT_SANITY_OK); CT rows are printed, not gated.
 ;;;   5. All 11 Pure-Alien OpenSSL 3.5+ / reference differential drivers (`diff_aes_gcm_any_iv_openssl.aln`,
 ;;;      `diff_crypto_stream_openssl.aln`, `diff_crypto_xeddsa_blake3.aln`, `diff_openssl_fuzz.aln`,
@@ -26,9 +30,9 @@
 ;;;      `diff_webauth_jwks_openssl.aln`, the RFC 8452 AES-256-GCM-SIV oracle `diff_gcm_siv_openssl.aln`, and the
 ;;;      RFC 9180 HPKE / X-Wing reference oracle `diff_hpke_xwing.aln`) compiled via `--link-exe --link-lib crypto`;
 ;;;      fails closed if any required driver is missing, [SKIP] without `cc` or `libcrypto.so.3`.
-;;;   6. Two-level constant-time taint verification (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`)
+;;;   6. Two-level constant-time taint verification (`alien-ir-verify --ct-check` via `tests/crypto/constant_time/ct_taint_test.aln`)
 ;;;      and the machine-code audit of every hand-emitted leaf (`alien-ir-verify --ct-leaf` via
-;;;      `tests/crypto/ct_leaf_audit_test.aln`), both fail-closed.
+;;;      `tests/crypto/constant_time/ct_leaf_audit_test.aln`), both fail-closed.
 ;;;   7. Post-quantum ACR TLS / QUIC suites (`tests/acr/t63_acr_tls_aes256_mldsa_pq.aln`,
 ;;;      `tests/acr/t64_acr_quic_pq_hw_aead.aln`) via `build/alien --acr --strict-types` at -O1 and -O2 on x86-64 and
 ;;;      at -O2 on AArch64 under qemu-aarch64 ([SKIP] without it).
@@ -44,6 +48,9 @@
 
 ;; Result of one streamed child run: normalized exit code and its stdout lines in order.
 (struct Run (rc i64) (lines (list str)))
+
+;; Checked inventory of a test tree: file paths relative to its root, and one line per layout error.
+(struct Inv (files (list str)) (errs (list str)))
 
 ;; Type aliases for parallel Lean 4 proof jobs run via sh/run-parallel.
 (type ProofEnv (list (pair str str)))
@@ -86,23 +93,37 @@
         "bench/verify/crypto/TlsSansIoExtracted.lean"
         "bench/verify/crypto/TlsSansIoExtractedProof.lean"))
 
-;; All 11 required Pure-Alien OpenSSL / reference differential drivers under tests/crypto/.
+;; All 11 required Pure-Alien OpenSSL / reference differential drivers in tests/crypto/openssl_diff/.
 (def- required-fuzzers () -> (list str)
   (list "diff_aes_gcm_any_iv_openssl.aln" "diff_crypto_stream_openssl.aln" "diff_crypto_xeddsa_blake3.aln"
         "diff_gcm_siv_openssl.aln" "diff_hpke_xwing.aln" "diff_mldsa_openssl.aln" "diff_noise_pq_openssl.aln"
         "diff_openssl_fuzz.aln" "diff_pqc_openssl.aln" "diff_slhdsa_openssl.aln" "diff_webauth_jwks_openssl.aln"))
 
-;; Shared diff helper/target modules under tests/crypto/ that match `diff_*.aln` but are not standalone drivers.
+;; Shared diff helper/target modules in tests/crypto/openssl_diff/ that match `diff_*.aln` but are not standalone drivers.
 (def- fuzzer-helpers () -> (list str)
   (list "diff_crypto_driver.aln" "diff_hpke_xwing_driver.aln" "diff_util.aln"))
 
 ;; Suites already run by `tests/run_pkg_test.aln crypto` or step 6, excluded from the step 3 sweep.
 (def- covered-suites () -> (list str)
-  (list "scalar25519_test.aln" "pqc_mlkem_test.aln" "noise_pq_test.aln" "crypto_stream_test.aln"
-        "crypto_xeddsa_test.aln" "crypto_blake3_test.aln" "pqc_mldsa_test.aln" "pqc_slhdsa_hpke_test.aln"
-        "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "wycheproof_corpus_test.aln" "acvp_pqc_kat_test.aln"
-        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "blake2b_test.aln" "sha1_test.aln" "hmac_sha256_keyed_test.aln" "modexp_ct_test.aln" "crypto_builtin_guard_test.aln" "pqc_simd_parity_test.aln" "ct_taint_test.aln"
-        "ct_leaf_audit_test.aln" "p256_fast_test.aln" "crypto_safe_test.aln" "crypto_stack_guard_test.aln"))
+  (list "scalar25519_test.aln" "pqc/pqc_mlkem_test.aln" "noise_pq_test.aln" "crypto_stream_test.aln"
+        "crypto_xeddsa_test.aln" "crypto_blake3_test.aln" "pqc/pqc_mldsa_test.aln" "pqc/pqc_slhdsa_hpke_test.aln"
+        "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "wycheproof_corpus_test.aln" "pqc/acvp_pqc_kat_test.aln"
+        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "blake2b_test.aln" "sha1_test.aln" "hmac_sha256_keyed_test.aln" "constant_time/modexp_ct_test.aln" "crypto_builtin_guard_test.aln" "pqc/pqc_simd_parity_test.aln" "constant_time/ct_taint_test.aln"
+        "constant_time/ct_leaf_audit_test.aln" "p256_fast_test.aln" "crypto_safe_test.aln" "crypto_stack_guard_test.aln"))
+
+;; Suites that step 3 runs and the inventory requires. A newly added suite still runs without being listed here.
+(def- swept-suites () -> (list str)
+  (list "a64_simd_crypto_test.aln" "acr_quic_sansio_test.aln" "acr_tls_sansio_test.aln" "aes_gcm_any_iv_test.aln"
+        "cabi_zero_copy_test.aln" "chacha_otk_paths_test.aln" "crypto_safe_static_test.aln" "csprng_secret_test.aln"
+        "hw_aead_v2_test.aln" "quic_1rtt_zc_test.aln" "secret_slot_mt_lib_test.aln" "secret_slot_residue_test.aln"
+        "tls_sansio_openssl_test.aln" "wasm32_crypto_test.aln" "x509_crl_test.aln" "zc_runtime_test.aln" "constant_time/aes_ct_test.aln"
+        "constant_time/slhdsa_ct_taint_test.aln" "constant_time/user_ct_ergonomics_test.aln" "pqc/mldsa65_leaf_test.aln"
+        "pqc/pqc_x509_ssh_test.aln" "pqc/slhdsa_test.aln"))
+
+;; Every *_suite.aln: step 3 runs the first, `tests/run_pkg_test.aln crypto` the others. The *_test.aln sweep never finds
+;; one, so the inventory rejects any that is not listed here.
+(def- wired-suites () -> (list str)
+  (list "adversarial_cve_suite.aln" "crypto_safe_suite.aln" "quic_1rtt_zc_suite.aln"))
 
 ;; Adds a skip line to the gate unless already recorded.
 (def- add-skip ((g Gate) (ln str)) -> Gate
@@ -317,6 +338,171 @@
     nil
     (s/sort-strings (pick (sys-readdir dir) suffix needle ""))))
 
+;; Classify path p with one no-follow sys-lstat, under xa-try because it raises on EACCES: "dir", "file" or what else it is.
+(def- entry-kind ((p str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-lstat p)))))
+    (if (or (not (eq (at r 0) 'ok)) (null (at r 1)))
+      "missing or lstat failed"
+      (let ((ty (fxand (nth 2 (at r 1)) 61440)))
+        (cond
+          ((fx= ty 16384) "dir")
+          ((fx= ty 32768) "file")
+          ((fx= ty 40960) "symlink")
+          (t "special file"))))))
+
+;; Add one layout error to v.
+(def- inv-err ((v Inv) (msg str)) -> Inv
+  (make-inv (inv-files v) (cons msg (inv-errs v))))
+
+;; Add folder dir of root ("" or "<name>/") to v. An unreadable or empty folder is an error, never an empty listing.
+(def- walk-dir ((root str) (dir str) (v Inv)) -> Inv (!fs-ro !try)
+  (let ((r (sys-readdir-result (cat root "/" dir))))
+    (cond
+      ((null r) (inv-err v (cat "empty folder: " dir)))
+      ((pairp r) (walk-names root dir (s/sort-strings r) v))
+      (t (inv-err v (cat "unreadable folder (errno " (str r) "): " dir))))))
+
+;; Add the entries names of folder dir to v: regular files, and visible real folders directly under root.
+(def- walk-names ((root str) (dir str) (names (list str)) (v Inv)) -> Inv (!fs-ro !try)
+  (if (null names)
+    v
+    (let* ((rel (cat dir (car names)))
+           (k (entry-kind (cat root "/" rel))))
+      (walk-names root dir (cdr names)
+        (cond
+          ((equal k "file") (make-inv (cons rel (inv-files v)) (inv-errs v)))
+          ((not (equal k "dir")) (inv-err v (cat "not a regular file or folder (" k "): " rel)))
+          ((s/starts-with (car names) ".") (inv-err v (cat "hidden folder: " rel)))
+          ((not (equal dir "")) (inv-err v (cat "folder deeper than one level: " rel)))
+          (t (walk-dir root (cat rel "/") v)))))))
+
+;; Add an error for each *_test.aln or *_suite.aln in files whose basename seen already maps to another path.
+(def- dup-errs ((files (list str)) (seen (map str str)) (v Inv)) -> Inv
+  (if (null files)
+    v
+    (let* ((f (car files))
+           (b (sh/basename f)))
+      (cond
+        ((not (or (s/ends-with b "_test.aln") (s/ends-with b "_suite.aln"))) (dup-errs (cdr files) seen v))
+        ((has seen b)
+         (dup-errs (cdr files) seen (inv-err v (cat "two suites named " b ": " (get-or seen b "") " and " f))))
+        (t (dup-errs (cdr files) (put seen b f) v))))))
+
+;; Set of paths, as a map from each path to itself.
+(def- path-set ((paths (list str)) (m (map str str))) -> (map str str)
+  (if (null paths) m (path-set (cdr paths) (put m (car paths) (car paths)))))
+
+;; Add an error for each expected file in req that is not in have.
+(def- missing-errs ((req (list str)) (have (map str str)) (v Inv)) -> Inv
+  (cond
+    ((null req) v)
+    ((has have (car req)) (missing-errs (cdr req) have v))
+    (t (missing-errs (cdr req) have (inv-err v (cat "expected file missing: " (car req)))))))
+
+;; Add an error for each *_suite.aln in files that is not in the expected set want.
+(def- unwired-errs ((files (list str)) (want (map str str)) (v Inv)) -> Inv
+  (cond
+    ((null files) v)
+    ((and (s/ends-with (car files) "_suite.aln") (not (has want (car files))))
+     (unwired-errs (cdr files) want (inv-err v (cat "suite that nothing runs: " (car files)))))
+    (t (unwired-errs (cdr files) want v))))
+
+;; The paths of differential drivers and their helpers: every .aln file with diff_ in its basename, other than a _test.aln suite.
+(def- driver-paths ((files (list str))) -> (list str)
+  (cond
+    ((null files) nil)
+    ((and (s/contains (sh/basename (car files)) "diff_") (s/ends-with (car files) ".aln") (not (s/ends-with (car files) "_test.aln")))
+     (cons (car files) (driver-paths (cdr files))))
+    (t (driver-paths (cdr files)))))
+
+;; Add an error for each differential driver path in drivers that is outside openssl_diff/, where step 5 runs them.
+(def- stray-errs ((drivers (list str)) (v Inv)) -> Inv
+  (cond
+    ((null drivers) v)
+    ((s/starts-with (car drivers) "openssl_diff/") (stray-errs (cdr drivers) v))
+    (t (stray-errs (cdr drivers) (inv-err v (cat "driver outside openssl_diff/: " (car drivers)))))))
+
+;; Inventory the tree at root, which must be a real folder holding every file in req; files are in path order.
+(def- inventory ((root str) (req (list str))) -> Inv (!fs-ro !try)
+  (let ((k (entry-kind root)))
+    (if (not (equal k "dir"))
+      (make-inv nil (list (cat "not a real folder (" k "): " root)))
+      (let* ((w (walk-dir root "" (make-inv nil nil)))
+             (v (make-inv (s/sort-strings (inv-files w)) (inv-errs w))))
+        (->> v
+          (dup-errs (inv-files v) (make-map))
+          (missing-errs req (path-set (inv-files v) (make-map)))
+          (unwired-errs (inv-files v) (path-set req (make-map)))
+          (stray-errs (driver-paths (inv-files v))))))))
+
+;; Every suite and required differential driver, as paths relative to tests/crypto/.
+(def- required-files () -> (list str)
+  (append (covered-suites)
+    (append (swept-suites) (append (wired-suites) (pick (required-fuzzers) "" "" "openssl_diff/")))))
+
+;; Inventory self-test cases: a shell edit of a valid tree (a_test.aln, e_suite.aln, pqc/b_test.aln) and the error it must
+;; cause, or "" when the edited tree is valid too.
+(def- layout-cases () -> (list (pair str str))
+  (list (cons "chmod 000 pqc" "unreadable folder (errno -13): pqc/")
+        (cons "mkdir other" "empty folder: other/")
+        (cons "mv pqc ../real; ln -s ../real pqc" "not a regular file or folder (symlink): pqc")
+        (cons "mv pqc/b_test.aln ../b; ln -s ../../b pqc/b_test.aln" "not a regular file or folder (symlink): pqc/b_test.aln")
+        (cons "mkfifo pqc/c_test.aln" "not a regular file or folder (special file): pqc/c_test.aln")
+        (cons "mkdir .other; cp a_test.aln .other/c_test.aln" "hidden folder: .other")
+        (cons "mkdir pqc/deep; cp a_test.aln pqc/deep/c_test.aln" "folder deeper than one level: pqc/deep")
+        (cons "cp a_test.aln pqc" "two suites named a_test.aln: a_test.aln and pqc/a_test.aln")
+        (cons "mv pqc/b_test.aln pqc/c_test.aln" "expected file missing: pqc/b_test.aln")
+        (cons "rm e_suite.aln" "expected file missing: e_suite.aln")
+        (cons "cp a_test.aln pqc/n_suite.aln" "suite that nothing runs: pqc/n_suite.aln")
+        (cons "mkdir diff_cases; cp a_test.aln diff_cases/c_test.aln" "")
+        (cons "cp a_test.aln pqc/codec_diff_roundtrip_test.aln" "")
+        (cons "cp a_test.aln pqc/diff_c.aln" "driver outside openssl_diff/: pqc/diff_c.aln")
+        (cons "cp a_test.aln pqc/c_diff_c.aln" "driver outside openssl_diff/: pqc/c_diff_c.aln")
+        (cons "cp a_test.aln pqc/diff_c_test.aln" "")
+        (cons "cd ..; mv t real; ln -s real t" "not a real folder (symlink): ")))
+
+;; Build the valid tree at td/<n>/t, apply edit and inventory it. A failed edit is reported as an error too.
+(def- case-inv ((td str) (n i64) (edit str)) -> Inv (!fs-ro !exec !try)
+  (let* ((root (cat td "/" (str n) "/t"))
+         (r (sys-exec (list "/bin/sh" "-ec" (cat "mkdir -p \"$1/pqc\"; cd \"$1\"; echo a > a_test.aln; echo e > e_suite.aln; echo b > pqc/b_test.aln; " edit)
+                            "_" root)
+                      ""))
+         (v (inventory root (list "a_test.aln" "e_suite.aln" "pqc/b_test.aln"))))
+    (if (fx= (car r) 0) v (inv-err v (cat "self-test edit failed: " edit)))))
+
+;; Labels of the self-test cases that do not give their expected result. Root reads any folder, so there the
+;; chmod case instead requires that listing a regular file fails, which takes the same branch.
+(def- case-fails ((td str) (n i64) (cases (list (pair str str))) (acc (list str))) -> (list str) (!fs-ro !exec !try)
+  (if (null cases)
+    acc
+    (let* ((edit (car (car cases)))
+           (v (case-inv td n edit))
+           (root-p (and (fx= n 1) (pairp (sys-readdir-result (cat td "/1/t/pqc")))))
+           (errs (if root-p (inv-errs (walk-dir td "1/t/a_test.aln" v)) (inv-errs v)))
+           (want (if root-p "unreadable folder (errno -20)" (cdr (car cases))))
+           (ok (if (equal want "") (null errs) (not (null (pick errs "" want ""))))))
+      (case-fails td (fx+ n 1) (cdr cases) (if ok acc (cons edit acc))))))
+
+;; Self-test: the valid tree must have no error and each case its expected result. Returns the labels of failed cases.
+(def- layout-self-test () -> (list str) (!fs-ro !exec !try)
+  (sh/with-temp-dir "verify-crypto-layout"
+    (lambda (td)
+      (let ((ok (case-inv td 0 ":")))
+        (case-fails td 1 (layout-cases)
+          (if (and (null (inv-errs ok)) (equal (inv-files ok) (list "a_test.aln" "e_suite.aln" "pqc/b_test.aln")))
+            nil
+            (list "valid tree")))))))
+
+;; Record the inventory verdict: the self-test must pass and v must have no layout error.
+(def- step-inventory ((g Gate) (v Inv)) -> Gate (!io !fs-ro !exec !try)
+  (let ((bad (layout-self-test)))
+    (print-lines bad)
+    (print-lines (reverse (inv-errs v)))
+    (verdict g (and (null bad) (null (inv-errs v)))
+      (cat "tests/crypto inventory: " (str (len (inv-files v))) " files, "
+           (str (len (pick (inv-files v) "_test.aln" "" ""))) " suites, " (str (len (inv-errs v))) " layout error(s), "
+           (str (len bad)) " self-test failure(s) in " (str (fx+ (len (layout-cases)) 1)) " cases"))))
+
 ;; Step 1: Lean 4 proof gate over AlienPrelude.lean, AlienTypedPrelude.lean + all bench/verify/crypto/*.lean.
 (def- step-proofs ((g Gate) (runner str)) -> Gate (!io !fs !exec !actors !try)
   (let* ((files (pick (dir-files "bench/verify/crypto" ".lean" "") ".lean" "" "bench/verify/crypto/"))
@@ -381,7 +567,7 @@
            (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "ADVERSARIAL_CVE_SUITE_OK")
            (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "ADVERSARIAL_CVE_SUITE_OK")
            (step-into (cat f " -O2 GC64K") (append (list alien "-O2" "--gc-size" "65536") base) "ADVERSARIAL_CVE_SUITE_OK"))))
-      ((equal name "aes_ct_test.aln")
+      ((equal name "constant_time/aes_ct_test.aln")
        (let ((base (list "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" f "--run" "main")))
          (->> g
            (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "AES_CT_TEST PASS")
@@ -394,7 +580,7 @@
                       (list runner "--lib-dir" "lib" drv)
                       (list runner "--lib-dir" "lib" drv "--" "--qemu" qemu))))
          (step g (cat f " via " drv " (HW, ALIEN_NO_HW_AEAD=1, qemu-aarch64)") argv "PASS hw_aead_v2_test")))
-      ((equal name "pqc_x509_ssh_test.aln")
+      ((equal name "pqc/pqc_x509_ssh_test.aln")
        (let ((base (list "--strict-types" "--lib-dir" "lib" "--file" f "--run" "main")))
          (->> g
            (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "PQC_X509_SSH_OK")
@@ -409,11 +595,11 @@
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "WASM32_CRYPTO_OK"))
       ((equal name "a64_simd_crypto_test.aln")
        (step g "AArch64 SIMD crypto parity and dispatch" (list runner "--lib-dir" "lib" f) "A64_SIMD_CRYPTO PASS"))
-      ((equal name "slhdsa_test.aln")
+      ((equal name "pqc/slhdsa_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "ALL_SLHDSA_TESTS_PASSED"))
-      ((equal name "slhdsa_ct_taint_test.aln")
+      ((equal name "constant_time/slhdsa_ct_taint_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "SLHDSA_CT_TAINT_PASSED"))
-      ((equal name "mldsa65_leaf_test.aln")
+      ((equal name "pqc/mldsa65_leaf_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "PASS mldsa65_leaf_test"))
       ((equal name "x509_crl_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "PASS x509_crl_test"))
@@ -451,7 +637,7 @@
            (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "ALL_TESTS_PASSED")
            (step-into (cat f " -O2 GC64K") (append (list alien "-O2" "--gc-size" "65536") base) "ALL_TESTS_PASSED")))))))
 
-;; Step 3: every tests/crypto/*_test.aln not covered elsewhere.
+;; Step 3: every *_test.aln in tests/crypto/ and its folders not covered elsewhere.
 (def- step-extra ((g Gate) (runner str) (alien str) (names (list str))) -> Gate (!io !fs-ro !exec !try)
   (cond
     ((null names) g)
@@ -461,7 +647,7 @@
 ;; Step 4: dudect harness, gating only on its intentional non-CT positive control being detected.
 (def- step-dudect ((g Gate) (alien str)) -> Gate (!io !exec)
   (step g "dudect timing harness positive control (CT rows informational, not a proof)"
-    (list alien "-O2" "--gc-size" "268435456" "--lib-dir" "lib" "--file" "tests/crypto/ct_dudect_harness.aln"
+    (list alien "-O2" "--gc-size" "268435456" "--lib-dir" "lib" "--file" "tests/crypto/constant_time/ct_dudect_harness.aln"
           "--run" "main")
     "DUDECT_SANITY_OK"))
 
@@ -485,7 +671,7 @@
 (def- find-cc () -> (? str) (!fs-ro !exec)
   (sh/which "cc"))
 
-;; Filter out helper/target modules from discovered tests/crypto/diff_*.aln files.
+;; Filter out helper/target modules from discovered diff_*.aln files.
 (def- filter-fuzzers ((xs (list str))) -> (list str)
   (cond
     ((null xs) nil)
@@ -555,7 +741,7 @@
     g
     (let* ((name (car names))
            (marker (fuzz-marker name))
-           (f (cat "tests/crypto/" name))
+           (f (cat "tests/crypto/openssl_diff/" name))
            (stem (sub name 0 (fx- (len name) 4)))
            (bin (sh/path-join td stem))
            (label (cat "OpenSSL differential " f)))
@@ -571,10 +757,14 @@
               (step-fuzz-one g label (cons bin (fuzz-args name)) marker)
               alien td (cdr names))))))))
 
+;; Basenames of paths, in order.
+(def- basenames ((paths (list str))) -> (list str)
+  (if (null paths) nil (cons (sh/basename (car paths)) (basenames (cdr paths)))))
+
 ;; Step 5: Pure-Alien OpenSSL differential fuzzers; validates required & registered drivers before dependency skips.
-(def- step-fuzz ((g Gate) (alien str)) -> Gate (!io !fs !exec !try)
+(def- step-fuzz ((g Gate) (alien str) (drivers (list str))) -> Gate (!io !fs !exec !try)
   (let* ((cc (find-cc))
-         (names (filter-fuzzers (dir-files "tests/crypto" ".aln" "diff_")))
+         (names (filter-fuzzers (basenames drivers)))
          (miss (missing-from (required-fuzzers) names))
          (unreg (first-unregistered names)))
     (cond
@@ -599,18 +789,18 @@
        (verdict g nil "CT-taint check: build/alien-ir-verify does not support --ct-check"))
       ((not (s/contains help "--ct-leaf"))
        (verdict g nil "CT leaf audit: build/alien-ir-verify does not support --ct-leaf"))
-      ((not (sh/file-p "tests/crypto/ct_taint_test.aln"))
-       (verdict g nil "CT-taint check: tests/crypto/ct_taint_test.aln is missing"))
-      ((not (sh/file-p "tests/crypto/ct_leaf_audit_test.aln"))
-       (verdict g nil "CT leaf audit: tests/crypto/ct_leaf_audit_test.aln is missing"))
+      ((not (sh/file-p "tests/crypto/constant_time/ct_taint_test.aln"))
+       (verdict g nil "CT-taint check: tests/crypto/constant_time/ct_taint_test.aln is missing"))
+      ((not (sh/file-p "tests/crypto/constant_time/ct_leaf_audit_test.aln"))
+       (verdict g nil "CT leaf audit: tests/crypto/constant_time/ct_leaf_audit_test.aln is missing"))
       (t (->> g
            (step-into "IR verifier self-test (including machine-code CT decoder unit tests)"
              (list irv "--selftest") "IR-VERIFY PASS")
-           (step-into "CT-taint suite tests/crypto/ct_taint_test.aln"
-             (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/ct_taint_test.aln" "--run" "main")
+           (step-into "CT-taint suite tests/crypto/constant_time/ct_taint_test.aln"
+             (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/constant_time/ct_taint_test.aln" "--run" "main")
              "CT_TAINT_TESTS_PASSED")
-           (step-into "Machine-code CT leaf audit tests/crypto/ct_leaf_audit_test.aln"
-             (list alien "--strict-types" "-O2" "--file" "tests/crypto/ct_leaf_audit_test.aln" "--run" "main")
+           (step-into "Machine-code CT leaf audit tests/crypto/constant_time/ct_leaf_audit_test.aln"
+             (list alien "--strict-types" "-O2" "--file" "tests/crypto/constant_time/ct_leaf_audit_test.aln" "--run" "main")
              "CT_LEAF_AUDIT_PASSED"))))))
 
 ;; Post-quantum ACR TLS / QUIC fixtures run by step 7 (each prints "PASS <name>").
@@ -674,10 +864,13 @@
          (irv (sh/path-join root "build/alien-ir-verify")))
     (if (not (and (sh/file-p "bench/verify/run_verify.aln") (sh/exec-p runner) (sh/exec-p alien)))
       (progn (print "verify-crypto: run from the repository root after `make` (build/alien, build/alien-run)") 2)
-      (let ((g1 (step-proofs (make-gate 0 0 nil 0 0) runner)))
-        (if lean-only
-          (finish g1 strict)
-          (->> g1
+      (let* ((inv (if lean-only (make-inv nil nil) (inventory "tests/crypto" (required-files))))
+             (g0 (make-gate 0 0 nil 0 0))
+             (g1 (if lean-only g0 (step-inventory g0 inv))))
+        (cond
+          (lean-only (finish (step-proofs g1 runner) strict))
+          ((fx> (gate-fail g1) 0) (finish g1 strict))
+          (t (->> (step-proofs g1 runner)
             (step-into "tests/run_pkg_test.aln crypto"
               (list runner "--lib-dir" "lib" "tests/run_pkg_test.aln" "crypto")
               "PASSED")
@@ -685,15 +878,15 @@
               (list runner "--lib-dir" "lib" "tests/run_pkg_test.aln" "cryptoproto")
               "PASSED")
             (step-extra-into runner alien
-              (cons "adversarial_cve_suite.aln" (dir-files "tests/crypto" "_test.aln" "")))
+              (cons "adversarial_cve_suite.aln" (pick (inv-files inv) "_test.aln" "" "")))
             (step-dudect-into alien)
-            (step-fuzz-into alien)
+            (step-fuzz-into alien (driver-paths (inv-files inv)))
             (step-ct-into alien irv)
             (step-acr-pq-into alien)
             (step-into "repository crypto footgun audit"
               (list runner "--lib-dir" "lib" "tests/crypto/crypto_footgun_audit.aln" "--caps")
               "[PASS] Web Live import-size budget")
-            (finish-into strict)))))))
+            (finish-into strict))))))))
 
 ;; Gate-last wrapper for step-extra.
 (def- step-extra-into ((runner str) (alien str) (names (list str)) (g Gate)) -> Gate (!io !fs-ro !exec !try)
@@ -703,7 +896,7 @@
 (def- step-dudect-into ((alien str) (g Gate)) -> Gate (!io !exec) (step-dudect g alien))
 
 ;; Gate-last wrapper for step-fuzz.
-(def- step-fuzz-into ((alien str) (g Gate)) -> Gate (!io !fs !exec !try) (step-fuzz g alien))
+(def- step-fuzz-into ((alien str) (drivers (list str)) (g Gate)) -> Gate (!io !fs !exec !try) (step-fuzz g alien drivers))
 
 ;; Gate-last wrapper for step-ct.
 (def- step-ct-into ((alien str) (irv str) (g Gate)) -> Gate (!io !fs-ro !exec) (step-ct g alien irv))

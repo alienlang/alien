@@ -1,4 +1,4 @@
-;;; tests/crypto/pqc_x509_ssh_test.aln -- ML-DSA X.509 (x509_pqc) conformance and OpenSSL 3.5+ interop
+;;; tests/crypto/pqc/pqc_x509_ssh_test.aln -- ML-DSA X.509 (x509_pqc) conformance and OpenSSL 3.5+ interop
 ;;;
 ;;; Pure checks: LAMPS AlgorithmIdentifier strictness, SPKI / PKCS#8 codecs, ML-DSA-44/65/87 certificate
 ;;; issuance + chain verification.

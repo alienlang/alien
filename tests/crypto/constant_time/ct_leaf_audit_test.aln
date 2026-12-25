@@ -1,7 +1,7 @@
-;;; tests/crypto/ct_leaf_audit_test.aln -- Machine-code constant-time audit of every hand-emitted crypto leaf
+;;; tests/crypto/constant_time/ct_leaf_audit_test.aln -- Machine-code constant-time audit of every hand-emitted crypto leaf
 ;;; (alien-ir-verify --ct-leaf)
 ;;;
-;;; Run from the repository root: build/alien --strict-types -O2 --file tests/crypto/ct_leaf_audit_test.aln --run main
+;;; Run from the repository root: build/alien --strict-types -O2 --file tests/crypto/constant_time/ct_leaf_audit_test.aln --run main
 ;;; Compiles one fixture that reaches every hardware leaf (AES-128 ECB, AES-128/256-GCM seal and open,
 ;;; ChaCha20-Poly1305, SHA-256, SHA-512/384, Keccak-f[1600] 1x and 4x, NTT, PQ multiply and ECC) to -g ELF
 ;;; binaries for x86-64 and aarch64-linux, then requires `alien-ir-verify --ct-leaf` to decode and PASS every leaf

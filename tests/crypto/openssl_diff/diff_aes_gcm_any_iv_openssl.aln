@@ -1,5 +1,5 @@
-;;; tests/crypto/diff_aes_gcm_any_iv_openssl.aln -- Pure-Alien OpenSSL 3.5+ oracle for NIST SP 800-38D any-IV AES-GCM.
-;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_aes_gcm_any_iv_openssl.aln --link-exe /tmp/diff_anyiv --link-lib crypto && /tmp/diff_anyiv
+;;; tests/crypto/openssl_diff/diff_aes_gcm_any_iv_openssl.aln -- Pure-Alien OpenSSL 3.5+ oracle for NIST SP 800-38D any-IV AES-GCM.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/openssl_diff/diff_aes_gcm_any_iv_openssl.aln --link-exe /tmp/diff_anyiv --link-lib crypto && /tmp/diff_anyiv
 
 (import diff_util :as u)
 (import ossl_ffi :as o)

@@ -143,7 +143,7 @@ It provides reusable conditional refinement and dispatch laws that future and re
   - **Fast:** `src/xa_comp_aead_x64.aln`, `src/comp/xa_comp_aead_a64.aln`
   - **Probe / Switch:** `rt_pqc_hw_probe` (`ALIEN_NO_HW_PQC={unset,2,1}`)
   - **Domain Lean Proofs:** `MlKemNttExtractedProof.lean`, `MlDsaNttExtractedProof.lean` (via `make verify-crypto`)
-  - **Live Harness Check:** [`tests/crypto/pqc_simd_parity_test.aln`](../tests/crypto/pqc_simd_parity_test.aln) (`hw-auto` == `=2` AVX2 == `=1` portable)
+  - **Live Harness Check:** [`tests/crypto/pqc/pqc_simd_parity_test.aln`](../tests/crypto/pqc/pqc_simd_parity_test.aln) (`hw-auto` == `=2` AVX2 == `=1` portable)
 
 ### Real-Time Audio DSP (`pillar = audio_rt`, 1 family)
 

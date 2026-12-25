@@ -1,6 +1,6 @@
-;;; tests/crypto/ct_taint_test.aln -- Two-level constant-time taint verifier suite (alien-ir-verify --ct-check)
+;;; tests/crypto/constant_time/ct_taint_test.aln -- Two-level constant-time taint verifier suite (alien-ir-verify --ct-check)
 ;;;
-;;; Run from the repository root: build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/ct_taint_test.aln --run main
+;;; Run from the repository root: build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/constant_time/ct_taint_test.aln --run main
 ;;; Positive cases extract the real constant-time functions verbatim from lib/ (bytes-ct-eq, the whole
 ;;; crypto_scalar25519 module, ct-diff-mask and ct-select-bytes) plus a mask-select ct-select, and require
 ;;; PASS at both Level A (AIR-L) and Level B (post-RA MIR) at -O1 and -O2 on x86-64 and on AArch64. Negative cases

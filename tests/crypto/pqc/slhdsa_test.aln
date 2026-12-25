@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/crypto/slhdsa_test.aln -- Comprehensive FIPS 205 SLH-DSA test suite
+;;; tests/crypto/pqc/slhdsa_test.aln -- Comprehensive FIPS 205 SLH-DSA test suite
 ;;;
 ;;; Covers all 12 parameter-set layouts, MSB-first base_2b, split-64 TreeIdx edge cases,
 ;;; ADRS / ADRS^c setTypeAndClear, all 6 f-variants + 128s end-to-end, Pure & Pre-Hash

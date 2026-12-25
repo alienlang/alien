@@ -3,7 +3,7 @@
 ;;; Pure `--caps none --strict-types` suite verifying all 36 hybrid X25519+ML-KEM-{512,768,1024}
 ;;; Noise suites (XX/IK/NK x AESGCM/ChaChaPoly x SHA256/BLAKE2b), SecretSlot zero-residue transport,
 ;;; OpenSSL-3.5.9-verified transcript KATs, and hostile/negative rejections.
-;;; Also exports `rpc` for live differential verification via `tests/crypto/diff_noise_pq_openssl.aln`.
+;;; Also exports `rpc` for live differential verification via `tests/crypto/openssl_diff/diff_noise_pq_openssl.aln`.
 
 (import result :as res)
 (import crypto :as c)

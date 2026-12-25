@@ -1,6 +1,6 @@
-;;; tests/crypto/ct_taint_zc_cases.aln -- R1 soundness/cert & Wave 3 zero-copy C-ABI CT taint cases for ct_taint_test.aln
+;;; tests/crypto/constant_time/ct_taint_zc_cases.aln -- R1 soundness/cert & Wave 3 zero-copy C-ABI CT taint cases for ct_taint_test.aln
 ;;;
-;;; Imported by tests/crypto/ct_taint_test.aln so both test files stay strictly <= 3,000 LOC.
+;;; Imported by tests/crypto/constant_time/ct_taint_test.aln so both test files stay strictly <= 3,000 LOC.
 ;;; Uses builtins only (no lib imports) so it passes --strict-types.
 
 (module ct_taint_zc_cases

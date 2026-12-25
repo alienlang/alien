@@ -1,13 +1,13 @@
-;;; tests/crypto/pqc_mlkem_test.aln -- Pure regression suite for crypto_sha3, crypto_mlkem_ntt and
+;;; tests/crypto/pqc/pqc_mlkem_test.aln -- Pure regression suite for crypto_sha3, crypto_mlkem_ntt and
 ;;; crypto_mlkem (FIPS 202, FIPS 203 ML-KEM-512/768/1024, X25519MLKEM768 and mlkem768x25519-sha256).
 ;;;
 ;;; Runs with `--strict-types --caps none` at -O1, -O2, GC64K and on aarch64-linux (qemu-aarch64):
-;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/crypto/pqc_mlkem_test.aln --run main
+;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/crypto/pqc/pqc_mlkem_test.aln --run main
 ;;; `main` checks SHA-3 / SHAKE known answers and streaming parity, the NTT against schoolbook negacyclic
 ;;; multiplication, exhaustive reductions and Compress_d / Decompress_d, ByteEncode / ByteDecode round trips and the
 ;;; modulus check, CBD bounds, ML-KEM-512 / ML-KEM-768 / ML-KEM-1024 known answers (cross-checked against OpenSSL),
 ;;; implicit rejection, input validation and the hybrid combiners. `rpc` is the pure request handler that
-;;; tests/crypto/diff_pqc_openssl.aln drives for live differential runs against OpenSSL.
+;;; tests/crypto/openssl_diff/diff_pqc_openssl.aln drives for live differential runs against OpenSSL.
 
 (import crypto :as c)
 (import crypto_sha3 :as s3)
@@ -494,7 +494,7 @@
       (ckb "hybrid rejects bad ek" (enc-err (k/x25519-mlkem768-server-encaps (cat (bytes-byte 255) (bytes-byte 255) (sub share 2 1216)) (pat-seq 32 100) bsk))))))
 
 ;; ---------------------------------------------------------------------------
-;; Differential RPC (driven by tests/crypto/diff_pqc_openssl.aln)
+;; Differential RPC (driven by tests/crypto/openssl_diff/diff_pqc_openssl.aln)
 ;; ---------------------------------------------------------------------------
 
 ;; Split s on single spaces.
