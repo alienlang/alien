@@ -6,10 +6,10 @@
     ParseState
     ps-new ps-new-with-src ps-new-with-src-hl ps-cur ps-kind ps-text ps-start ps-end ps-line ps-col ps-lead ps-trail
     ps-toks ps-idx ps-len ps-has-pend ps-has-loop ps-seek
-    ps-depth ps-with-depth ps-next-with-depth ps-skip2-with-depth ps-in-loop ps-with-in-loop
+    ps-depth ps-with-depth ps-next-with-depth ps-skip2 ps-skip2-with-depth ps-peek1-tok ps-in-loop ps-with-in-loop
     ps-next ps-peek-kind ps-peek-text ps-peek-start ps-is-kw ps-eof-p
     ps-expect ps-expect-kw ps-expect-gt ps-split-lambda-bar ps-is-colon-p ps-split-colon
-    p-err-p p-fail p-fail-at tok-end-lc ps-end-col
+    p-err-p p-fail p-fail-at tok-end-lc tok-end-lc-mv ps-end-col
     encode-aln-str
     mk-atom mk-sym mk-list mk-vec mk-quote mk-raw
     raw-ends-in-comment-p parse-sexp-escape
@@ -96,19 +96,27 @@
         (let ((ni (if (fx< (fx+ idx 1) (parsectx-n ctx)) (fx+ idx 1) idx)))
           (make-parsestate ctx ni (vec-ref toks ni) nil nf)))))
 
-  ;; Advances by 2 tokens with updated depth d in 1 ParseState alloc (used by ident(...) call fast path).
+  ;; Returns the next lx/Tok directly (1 array load, zero ParseState alloc) for fused leaf-arg + separator lookahead.
+  (def ps-peek1-tok ((ps ParseState)) -> lx/Tok
+    (let* ((ctx (parsestate-ctx ps)) (toks (parsectx-toks ctx)) (idx (parsestate-idx ps)))
+      (if (parsestate-pend ps)
+        (vec-ref toks idx)
+        (let ((ni (if (fx< (fx+ idx 1) (parsectx-n ctx)) (fx+ idx 1) idx)))
+          (vec-ref toks ni)))))
+
+  ;; Advances by 2 tokens preserving current flags in 1 direct ParseState alloc (zero wrapper call).
+  (def ps-skip2 ((ps ParseState)) -> ParseState
+    (if (parsestate-pend ps) (ps-next (ps-next ps))
+      (let* ((ctx (parsestate-ctx ps)) (toks (parsectx-toks ctx)) (n (parsectx-n ctx)) (ni0 (fx+ (parsestate-idx ps) 2))
+             (ni (if (fx< ni0 n) ni0 (fx- n 1))))
+        (make-parsestate ctx ni (vec-ref toks ni) nil (parsestate-flags ps)))))
+
+  ;; Advances by 2 tokens with updated depth d in 1 direct ParseState alloc (zero wrapper call).
   (def ps-skip2-with-depth ((ps ParseState) (d i64)) -> ParseState
-    (if (parsestate-pend ps)
-      (ps-next-with-depth (ps-next ps) d)
-      (let* ((ctx (parsestate-ctx ps))
-             (toks (parsectx-toks ctx))
-             (n (parsectx-n ctx))
-             (idx (parsestate-idx ps))
-             (ni (cond ((fx< (fx+ idx 2) n) (fx+ idx 2))
-                       ((fx< (fx+ idx 1) n) (fx+ idx 1))
-                       (t idx)))
-             (nf (fxor (fxshl d 1) (fxand (parsestate-flags ps) 1))))
-        (make-parsestate ctx ni (vec-ref toks ni) nil nf))))
+    (if (parsestate-pend ps) (ps-next-with-depth (ps-next ps) d)
+      (let* ((ctx (parsestate-ctx ps)) (toks (parsectx-toks ctx)) (n (parsectx-n ctx)) (ni0 (fx+ (parsestate-idx ps) 2))
+             (ni (if (fx< ni0 n) ni0 (fx- n 1))))
+        (make-parsestate ctx ni (vec-ref toks ni) nil (fxor (fxshl d 1) (fxand (parsestate-flags ps) 1))))))
 
   ;; Returns the token kind of the current stream head, honoring any split pending token in 1 struct load.
   (def ps-kind ((ps ParseState)) -> sym
@@ -308,32 +316,15 @@
            (make-parsestate ctx ni pt pt (parsestate-flags ps))))
         (t (p-fail ps msg)))))
 
-  ;; Encodes bytes of s into an .aln string literal compatible with stock parse-lisp.
-  (def- encode-aln-str-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      (strbuf-push-byte! sb 34)
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 92) (encode-aln-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
-          ((fx= b 34) (encode-aln-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
-          ((fx= b 10) (encode-aln-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
-          ((fx= b 13) (encode-aln-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
-          ((fx= b 9) (encode-aln-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
-          (t (encode-aln-str-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
-
-  ;; Encodes s as a stock-parse-lisp-compatible .aln string literal (escaping only \, ", \n, \r, \t).
-  (def encode-aln-str ((s str)) -> str
-    (let ((n (len s)))
-      (strbuf-to-str (encode-aln-str-loop s 0 n (strbuf-push-byte! (strbuf-new (fx+ n 8)) 34)))))
+  ;; Encodes s as a stock-parse-lisp-compatible .aln string literal (delegates to slice-copying `sx/encode-aln-str`).
+  (def encode-aln-str ((s str)) -> str (sx/encode-aln-str s))
 
   ;; ---- Span & EmitNode constructors ----
 
-  ;; Scans raw source bytes src[i..end) to compute exact end (line, col) for string tokens.
-  (def- scan-raw-end-lc ((src str) (i i64) (end i64) (ln i64) (cl i64)) -> (vec i64)
-    (cond
-      ((fx>= i end) (vec ln cl))
-      ((fx= (byte src i) 10) (scan-raw-end-lc src (fx+ i 1) end (fx+ ln 1) 1))
-      (t (scan-raw-end-lc src (fx+ i 1) end ln (fx+ cl 1)))))
+  ;; Scans raw source bytes src[i..end) via SIMD `bytes-find-byte-in` on LF, returning `(values end-line end-col)` with zero alloc.
+  (def- scan-raw-end-lc-mv ((src str) (i i64) (end i64) (ln i64) (cl i64)) -> (values i64 i64)
+    (let ((nl (bytes-find-byte-in src i end 10)))
+      (if (fx< nl 0) (values ln (fx+ cl (fx- end i))) (scan-raw-end-lc-mv src (fx+ nl 1) end (fx+ ln 1) 1))))
 
   ;; Returns positive-width end column for any single-line (non-'str) token with zero heap allocation.
   (def ps-end-col ((ps ParseState)) -> i64
@@ -341,18 +332,18 @@
            (w (fx- (lx/tok-end c) (lx/tok-start c))))
       (fx+ (lx/tok-col c) (if (fx> w 0) w 1))))
 
-  ;; Returns positive-width end (line, col) for the current token using raw byte spans (never decoded string text).
-  (def tok-end-lc ((ps ParseState)) -> (vec i64)
+  ;; Zero-alloc multi-value end `(values line col)` for the current token using raw byte spans (never decoded string text).
+  (def tok-end-lc-mv ((ps ParseState)) -> (values i64 i64)
     (let* ((c (parsestate-cur ps))
-           (ln (lx/tok-line c))
-           (cl (lx/tok-col c))
-           (s (lx/tok-start c))
-           (e (lx/tok-end c))
-           (w (fx- e s))
+           (ln (lx/tok-line c)) (cl (lx/tok-col c)) (s (lx/tok-start c)) (e (lx/tok-end c)) (w (fx- e s))
            (src (parsectx-src (parsestate-ctx ps))))
-      (if (and (eq (lx/tok-kind c) 'str) (fx> (len src) 0) (fx>= s 0) (fx<= e (len src)) (fx> w 0))
-        (scan-raw-end-lc src s e ln cl)
-        (vec ln (fx+ cl (if (fx> w 0) w 1))))))
+      (if (and (eq (lx/tok-kind c) 'str) (fx> (string-length src) 0) (fx>= s 0) (fx<= e (string-length src)) (fx> w 0))
+        (scan-raw-end-lc-mv src s e ln cl)
+        (values ln (fx+ cl (if (fx> w 0) w 1))))))
+
+  ;; Returns positive-width end (line, col) vector for the current token using raw byte spans (never decoded string text).
+  (def tok-end-lc ((ps ParseState)) -> (vec i64)
+    (bind ((l1 i64) (c1 i64)) (tok-end-lc-mv ps) (vec l1 c1)))
 
   ;; Builds an atom EmitNode from pre-encoded .aln text.
   (def mk-atom ((s str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any

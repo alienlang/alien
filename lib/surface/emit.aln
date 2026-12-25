@@ -261,16 +261,14 @@
   (def- mk-state ((src-idx any)) -> EmitState
     (make-emitstate (pk-pos 1 1 nil t) (pk-pair 1 1) 0 nil src-idx nil 0))
 
-  ;; Appends all chunks in forward order into a single pre-sized !strbuf (`sb` first -> `__pwf`, inline 1B/2B delimiters).
+  ;; Appends all chunks in forward order into a single pre-sized !strbuf (`sb` arg 0 + typed `(s str)` -> `__pwf`).
   (def- flush-chunks-loop ((sb !strbuf) (cs (list str))) -> !strbuf
-    (if (null cs)
-      sb
-      (let* ((s (car cs)) (sn (len s)))
+    (if (null cs) sb
+      (let* (((s str) (car cs)) (sn (string-length s)))
         (flush-chunks-loop
-          (cond
-            ((fx= sn 1) (strbuf-push-byte! sb (byte s 0)))
-            ((fx= sn 2) (strbuf-push-u16! sb (bytes-u16-at s 0)))
-            (t (strbuf-push-str! sb s)))
+          (cond ((fx= sn 1) (strbuf-push-byte! sb (byte s 0)))
+                ((fx= sn 2) (strbuf-push-u16! sb (bytes-u16-at s 0)))
+                (t (strbuf-push-str! sb s)))
           (cdr cs)))))
 
   ;; Materializes accumulated chunks in st into the final output string via one exact-sized !strbuf pass (FBIP reverse).
@@ -496,7 +494,7 @@
                 (and (fx> (len s) 1) (fx= (byte s 0) 33)))))
         (t nil))))
 
-  ;; Emits a proven flat comment-free EmitNode directly into affine !strbuf (`sb` first -> `__pwf`, zero out-of-line u16/u32 calls).
+  ;; Emits a proven flat comment-free EmitNode directly into affine !strbuf (`sb` first, zero out-of-line u16/u32 calls).
   (def- emit-flat-node-sb ((sb !strbuf) (node any)) -> !strbuf
     (let ((k (vec-ref node 0)))
       (cond

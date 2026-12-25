@@ -1200,8 +1200,8 @@
                (sx/ast-exact-eq (parse-lisp (sub orig-src s0 s1)) (parse-lisp emit-k)))))))
 
   ;; Self-verifies a printed top-level .alh chunk via single-pass `sx/snode-emit-eq-fast` with leaf subtree oracle,
-  ;; falling back to full emit-doc-compact-str -> valid-sexpr-p -> parse-lisp x2 -> ast-exact-eq on any mismatch.
-  (def- verify-top-chunk ((orig-src str) (node any) (orig-slice str) (al-body str)) -> bool
+  ;; computing `orig-slice` lazily ONLY on rare fallback to full `parse-lisp` x2.
+  (def- verify-top-chunk ((orig-src str) (node any) (span-len i64) (al-body str)) -> bool
     (let ((pr (sp/parse-al-for-verify al-body)))
       (if (not (eq (vec-ref pr 0) 'ok))
         nil
@@ -1212,37 +1212,38 @@
                                           (lambda ((sn any) (en any) (d i64)) -> bool
                                             (snode-emit-sub-oracle orig-src sn en d))))
             t
-            (let ((emitted-aln (em/emit-doc-compact-str doc (fx+ (len orig-slice) 32))))
+            (let ((emitted-aln (em/emit-doc-compact-str doc (fx+ span-len 32))))
               (if (sx/valid-sexpr-p emitted-aln)
-                (sx/ast-exact-eq (parse-lisp orig-slice) (parse-lisp emitted-aln))
+                (sx/ast-exact-eq (parse-lisp (sub orig-src (sx/snode-start node) (sx/snode-end node)))
+                                 (parse-lisp emitted-aln))
                 nil)))))))
 
-  ;; Prints and single-fallback-verifies one top-level SNode, preserving comments and verbatim slices.
-  (def- print-verified-top ((node any) (orig-src str)) -> str
+  ;; Prints and single-fallback-verifies one top-level SNode directly into `sb` (zero full-file `orig-slice` or `cat` copy).
+  (def- push-verified-top! ((sb !strbuf) (node any) (orig-src str)) -> !strbuf
     (let* ((lead (ph/print-comments (sx/snode-lead node) 0 (is-def-node-p node)))
            (trail (ph/print-trail-comments (sx/snode-trail node) 0))
-           (orig-slice (sub orig-src (sx/snode-start node) (sx/snode-end node)))
+           (s0 (sx/snode-start node)) (s1 (sx/snode-end node)) (slen (fx- s1 s0))
            (body (if (node-needs-verbatim-sexp-p node)
-                   (ph/print-sexp-escape orig-slice)
+                   (ph/print-sexp-escape (sub orig-src s0 s1))
                    (let ((cand (print-top-form node 0 orig-src)))
                      (if cand
-                       (let ((cand-str (ph/rope-to-str-cap cand (fx+ (len orig-slice) 64))))
-                         (if (verify-top-chunk orig-src node orig-slice cand-str)
+                       (let ((cand-str (ph/rope-to-str-cap cand (fx+ slen 64))))
+                         (if (verify-top-chunk orig-src node slen cand-str)
                            cand-str
-                           (ph/print-sexp-escape orig-slice)))
-                       (ph/print-sexp-escape orig-slice))))))
-      (cat lead body trail "\n")))
+                           (ph/print-sexp-escape (sub orig-src s0 s1))))
+                       (ph/print-sexp-escape (sub orig-src s0 s1))))))
+           ((sb1 !strbuf) (if (fx> (string-length lead) 0) (strbuf-push-str! sb lead) sb))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 body))
+           ((sb3 !strbuf) (if (fx> (string-length trail) 0) (strbuf-push-str! sb2 trail) sb2)))
+      (strbuf-push-byte! sb3 10)))
 
-  ;; Prints all top-level SNodes into sb in O(output) time.
-  (def- print-top-loop ((nodes list) (orig-src str) (first bool) (sb !strbuf)) -> !strbuf
-    (if (null nodes)
-      sb
+  ;; Prints all top-level SNodes into sb in O(output) time (`sb` first).
+  (def- print-top-loop ((sb !strbuf) (nodes list) (orig-src str) (first bool)) -> !strbuf
+    (if (null nodes) sb
       (let* ((nd (car nodes))
-             (has-lead-blank (and (pairp (sx/snode-lead nd))
-                                  (eq (at (car (sx/snode-lead nd)) 2) 'blank)))
-             ((sb1 !strbuf) (if (or first has-lead-blank) sb (strbuf-push-byte! sb 10)))
-             ((sb2 !strbuf) (strbuf-push-str! sb1 (print-verified-top nd orig-src))))
-        (print-top-loop (cdr nodes) orig-src nil sb2))))
+             (has-lead-blank (and (pairp (sx/snode-lead nd)) (eq (at (car (sx/snode-lead nd)) 2) 'blank)))
+             ((sb1 !strbuf) (if (or first has-lead-blank) sb (strbuf-push-byte! sb 10))))
+        (print-top-loop (push-verified-top! sb1 nd orig-src) (cdr nodes) orig-src nil))))
 
   ;; Converts an Alien .aln source string to idiomatic .alh text with single-fallback round-trip verification.
   (def from-aln ((src str)) -> (tuple sym any)
@@ -1257,7 +1258,7 @@
                ((sb1 !strbuf) (if (and shebang (stringp shebang) (fx> (len shebang) 0))
                                 (strbuf-push-byte! (strbuf-push-str! sb0 shebang) 10)
                                 sb0))
-               ((sb2 !strbuf) (print-top-loop nodes src t sb1))
+               ((sb2 !strbuf) (print-top-loop sb1 nodes src t))
                ((sb3 !strbuf) (if (null eof-cs)
                                 sb2
                                 (strbuf-push-str! sb2 (ph/print-comments eof-cs 0 nil)))))
