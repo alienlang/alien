@@ -38,7 +38,7 @@ Compile the driver once with `build/alien-run -O2 --build-only bench/xlang/drive
 
 ## Comparison snapshot
 
-The [eight core workloads](results.json) and [six Unicode workloads](results_unicode.json) come from separate historical runs. Both predate later library changes and do not measure the current source. Each row compares Alien's median process wall time with the lowest median among the measured rivals. Ratios use unrounded times. The [codec-only decode rows](#zstandard-and-lz4-decode-rows) are separate.
+The [eight core workloads](results.json), [six Unicode workloads](results_unicode.json) and [15 frame decodes](results_codecs.json) are separate runs. The core snapshot predates later library changes. Each row compares median process wall times, including startup and input reads. Ratios use unrounded times. The harness rotates arm order and checks complete output hashes before timing. It saves medians, not the sample spread, so close results do not establish a reliable lead.
 
 ### Core workloads
 
@@ -59,14 +59,14 @@ Separate codec-only L6 runs (excluding process startup and file I/O) measured ab
 
 ### Unicode rows
 
-The Unicode run recorded 11 interleaved rounds with an allowed CPU range of `0-165`, not a single-CPU pin. Alien had the lowest median on all six workloads. The geometric mean against ICU 67.1 was **2.353x**. The optional Go `x/text` and Rust crate baselines were unavailable; the standard Rust `upper` comparison is included in the JSON.
+The [Unicode capture](results_unicode.json) used CPU 100 for 11 rounds. One-minute load moved from 11.25 to 10.81. Both hardware threads were at least 98% idle over the three-second preflight. Alien had the lowest median on all six workloads, with a **2.605x** geometric mean against ICU 67.1. Optional Go `x/text` and Rust crates were unavailable; Rust's standard library ran on `upper`.
 
-- `nfc`: **6.02 ms** vs ICU `12.50 ms` (`2.08x`).
-- `nfc-from-nfd`: **12.39 ms** vs ICU `25.04 ms` (`2.02x`).
-- `nfd`: **12.14 ms** vs ICU `20.82 ms` (`1.71x`).
-- `casefold`: **8.29 ms** vs ICU `13.07 ms` (`1.58x`).
-- `upper`: **8.19 ms** vs ICU `19.24 ms` (`2.35x`).
-- `graphemes`: **11.30 ms** vs ICU `72.00 ms` (`6.37x`).
+- `nfc`: **5.83 ms** vs ICU `13.64 ms` (`2.34x`).
+- `nfc-from-nfd`: **12.72 ms** vs ICU `27.05 ms` (`2.13x`).
+- `nfd`: **12.04 ms** vs ICU `22.12 ms` (`1.84x`).
+- `casefold`: **9.23 ms** vs ICU `13.60 ms` (`1.47x`).
+- `upper`: **9.60 ms** vs ICU `20.01 ms` (`2.09x`).
+- `graphemes`: **6.42 ms** vs ICU `71.46 ms` (`11.13x`).
 
 ### Historical library-only measurements
 
@@ -136,7 +136,30 @@ EXP_XLANG_GO_CODECS="$scratch/go-codecs" \
   build/alien-run -O2 bench/xlang/run.aln --only codecs --reps 9 --out "$scratch/results.json"
 ```
 
-The runner does not download packages. Missing encoders or comparators appear as `[SKIP]`, not passes. The checked-in historical results snapshot predates these rows.
+The runner does not download packages. Missing encoders or comparators appear as `[SKIP]`, not passes.
+
+### Frame decode results
+
+- LZ4: **1.061x** geometric mean vs `liblz4` 1.9.3.
+- Zstandard: **0.902x** vs `libzstd` 1.5.5 (Active WIP).
+
+[All 15 rows](results_codecs.json) compare full-frame decode in fresh processes, not encoding, raw blocks or the [in-process Zstandard benchmark](../zstd/README.md). CPU 78 ran nine rounds with one-minute load moving from 10.88 to 10.83. Both hardware threads were at least 98% idle over the three-second preflight. Optional Go and Rust codec binaries were not configured. Each ratio is C time divided by Alien time. The two LZ4 JSON results are near parity, not decisive wins.
+
+- `zstd-1-text`: 2.610 ms vs libzstd 2.983 ms (`1.1429x`).
+- `zstd-1-json`: 11.174 ms vs libzstd 6.906 ms (`0.6180x`) (Active WIP).
+- `zstd-1-binary`: 4.392 ms vs libzstd 4.288 ms (`0.9763x`) (Active WIP).
+- `zstd-3-text`: 2.426 ms vs libzstd 2.823 ms (`1.1635x`).
+- `zstd-3-json`: 10.602 ms vs libzstd 6.792 ms (`0.6406x`) (Active WIP).
+- `zstd-3-binary`: 4.647 ms vs libzstd 4.367 ms (`0.9396x`) (Active WIP).
+- `zstd-19-text`: 2.589 ms vs libzstd 3.073 ms (`1.1871x`).
+- `zstd-19-json`: 11.045 ms vs libzstd 6.978 ms (`0.6318x`) (Active WIP).
+- `zstd-19-binary`: 4.981 ms vs libzstd 5.421 ms (`1.0883x`).
+- `lz4-1-text`: 2.334 ms vs liblz4 2.698 ms (`1.1559x`).
+- `lz4-1-json`: 7.500 ms vs liblz4 7.423 ms (`0.9898x`) (near parity, Active WIP).
+- `lz4-1-binary`: 2.920 ms vs liblz4 3.029 ms (`1.0371x`).
+- `lz4-12-text`: 2.506 ms vs liblz4 2.769 ms (`1.1050x`).
+- `lz4-12-json`: 7.438 ms vs liblz4 7.440 ms (`1.0002x`) (near parity, Active WIP).
+- `lz4-12-binary`: 3.569 ms vs liblz4 3.879 ms (`1.0867x`).
 
 ## Comparators and skips
 

@@ -5,7 +5,9 @@
 Every engine component is written in pure, statically typed Alien (`--caps none --strict-types`), executes against an abstract storage contract with zero ambient I/O, and compiles cleanly to native AArch64/x86-64 libraries and zero-import WebAssembly (`wasm32`). Platform shells (`ext/db_mobile/{core,ios,android,web}/`) supply the thread-confined FFI runner, POSIX and OPFS S1-S10 storage adapters, and memory/trap safety fences.
 
 - Design specifications: [AlienDB Mobile Design](designs/db/alien-db-mobile-design.md), [Storage Adapters Design](designs/db/alien-db-mobile-storage-design.md), and [R2 External Byte Views Design](designs/compiler/alien-ext-bytes-r2-design.md)
-- Formal proofs: 50 public / 213 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`) in [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean)
+- [Lean 4 proof inventory](verification-and-security.md#complete-lean-4-verification-inventory): 85 public / 295 total theorems.
+  - [Extracted code](../bench/verify/db_mobile/DbMobileExtractedProof.lean): 35 public / 82 total.
+  - [Pinned models](../bench/verify/db_mobile/DbMobileProofs.lean): 50 public / 213 total.
 
 <p align="center">
   <img src="assets/alien-db-mobile-showcase.gif" alt="AlienDB Mobile live interactive showcase: BM25 prefix search, Wave P2-1b SIMD HNSW vector search, SQL INNER JOIN + multi-column GROUP BY, ADME v1 online DEK rotation, and verified benchmark summary" width="640"><br>
@@ -454,7 +456,7 @@ All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tes
   - **Android (`aarch64-linux-android26`)**: ELF64 AArch64 cross-compile verified across all 5 profiles (`local`/`core`/`search`/`full`/`seal`); Bionic-linked 16 KiB-aligned (`Align = 0x4000`) `libaliendb_mobile.so` verified with Android NDK r27b.
   - **Web Runtimes**: `35/35` live Wasm32 + OPFS SDK test suites PASS on both Node.js `v24.19.0` and Bun `1.3.11`, plus live Mobile Safari WebKit on iOS 26.2 Simulator.
 - **Constant-Time Taint Audits (`alien-ir-verify --ct-check-all`)**: `4/4` checks passing on [`lib/db_mobile/seal.aln`](../lib/db_mobile/seal.aln) and `2/2` on [`lib/db_mobile/seal_key_wasm.aln`](../lib/db_mobile/seal_key_wasm.aln) across Level-A AIR-L and Level-B post-RA MIR (`-O1` and `-O2`).
-- **Formal Proofs (`make verify-db-mobile`)**: 50 public / 213 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`).
+- **Formal Proofs (`make verify-db-mobile`)**: 85 public / 295 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`).
 - **Sanitizers & Repo Gates**: `make test-sanitizers` (`UBSan-trap` + Valgrind 0 leaks), `./build/alien-test --only 0`, `./tools/scripts/check-test-hygiene.aln`, `./tools/scripts/sync-doc-links.aln --check`, `./build/alien-run --lib-dir lib bench/db_mobile/gen_svgs.aln -- --check`.
 
 ```bash

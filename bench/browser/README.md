@@ -61,12 +61,15 @@ The runner rounds Alien timings half up; C11 and Rust truncate, while Bun and No
   - **`.amlb` v2 / `AMLP1`:** **5,748 B** (`1,246 B` gz; v1 `35,272 B` / `2,877 B` gz)
   - **`.aml` (Text):** 18,478 B (`910 B` gz)
   - **Legacy HTML5+CSS4:** 20,097 B (`929 B` gz)
-  - **Advantage:** **3.50x** smaller raw wire (`30 B` `AMLP1` live patch)
+  - Binary AML is **3.50x smaller** than HTML and CSS before compression.
+  - Gzipped binary AML is **34.1% larger** than gzipped HTML and CSS (**Active WIP (optimization in progress)**).
 - **Parse + Security Audit:**
   - **`.amlb` v2 / `AMLP1`:** **22 us**
   - **`.aml` (Text):** 76 us
   - **Legacy HTML5+CSS4:** 48 us (parse, CSS lowering, grid adapter and audit)
-  - **Result:** `.amlb` v2 is **2.18x** faster than the legacy path and **3.45x** faster than `.aml` text.
+  - `.amlb` v2 is **2.18x faster** than the HTML path.
+  - `.amlb` v2 is **3.45x faster** than `.aml` text (unpaired).
+  - Text AML takes **58.3% longer** than HTML (unpaired, **Active WIP (optimization in progress)**).
 - **2D Grid Layout:**
   - **`.amlb` v2 / `AMLP1`:** 23 us
   - **Legacy HTML5+CSS4:** 23 us
@@ -79,11 +82,9 @@ The runner rounds Alien timings half up; C11 and Rust truncate, while Bun and No
   - **`.amlb` v2 / `AMLP1`:** **156 us**
   - **Legacy HTML5+CSS4:** 181 us
   - **Result:** `.amlb` reaches the first frame **1.16x** faster and won all 60 paired runs. Most of the gain comes from parsing.
-- **Live `AMLP1` Diff (`30 B` CRC-32):**
-  - **`.amlb` v2 / `AMLP1`:** **1 us** layout / **7 us** E2E
-  - **`.aml` (Text):** -
-  - **Legacy HTML5+CSS4:** -
-  - **Advantage:** **142,857** live incremental updates/sec (estimate: adds a heading-patch relayout to a separately timed one-tile repaint after a click)
+- **Live `AMLP1` diff (`30 B` CRC-32):** The **7 us** estimate adds two separate timings. It is not a measured end-to-end latency or throughput.
+  - Apply a heading patch and update layout: **1 us**.
+  - Repaint one dirty tile after a click: **6 us**.
 - **Reactive Handler (`AMLV1` / `JBC`):**
   - **`.amlb` v2 / `AMLP1`:** **60 ns** (`AMLV1`)
   - **`.aml` (Text):** -

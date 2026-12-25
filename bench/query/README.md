@@ -13,6 +13,8 @@ export PATH="$PWD/build:$PATH"
 
 Optional overrides: `ALIEN_CC` / `ALIEN_GCC`, `ALIEN_SANITIZER_CC`, `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`.
 
+**SQL parity (Active WIP):** Check the SQLite version linked to both comparators. On the same generated `sql.sql`, Python 3.12.15 with SQLite 3.53.1 returned `2384096.92` for the `eu` / `books` aggregate where Alien, the C comparator and Python 3.9.25 with SQLite 3.34.1 returned `2384096.93`. The harness rejected that run before timing. The recorded results below are from a separate capture, not a result for that version combination.
+
 ## Recorded results
 
 [Median wall times](results.json) in milliseconds. CPU 20, seven rounds (GCC 15.2.1, Go 1.27.4, Node v24.19.0, Python 3.12.16, symmetric THP policy). One-minute load moved from 74.45 to 71.61 on a 166-CPU host. All 19 arms have `med/min <= 1.191` (max Alien `1.170`).

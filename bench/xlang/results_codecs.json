@@ -1,0 +1,656 @@
+{
+  "cpu": "AMD EPYC-Genoa Processor",
+  "cpu_affinity": "78",
+  "reps": 9,
+  "schema": 1,
+  "timing_method": "wait4",
+  "uptime_end": "22:14:06 up 20 days,  4:18,  6 users,  load average: 10.83, 12.24, 12.04",
+  "uptime_start": "22:13:54 up 20 days,  4:18,  6 users,  load average: 10.88, 12.29, 12.05",
+  "workloads": [
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 2468,
+          "max_rss_kib": 2656,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 2610142
+        },
+        {
+          "arm": "libzstd",
+          "compressed_bytes": 0,
+          "cpu_us": 2736,
+          "max_rss_kib": 3996,
+          "runs": 9,
+          "version": "1.5.5",
+          "wall_ns": 2983126
+        }
+      ],
+      "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
+      "input_bytes": 31640,
+      "input_sha256": "52b289a41a6dcb898a99a7a10c7fabc4417c3c332c80e99fb57f9ab8999c3739",
+      "output_bytes": 3211290,
+      "output_sha256": "008c04ea4ba56693a3d72a27ca7af2cbd4cbfcf85e8fd8bd9164d9842877b391",
+      "sample_signature": "3211290:726576313d206374736364736c6975756f727372736c6865326d616764757373316b336c7269653d7372744169736c686e653d203d613d73747365326d74690a",
+      "skips": [
+        {
+          "arm": "liblz4",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "zstd-1-text"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 10752,
+          "max_rss_kib": 22576,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 11174096
+        },
+        {
+          "arm": "libzstd",
+          "compressed_bytes": 0,
+          "cpu_us": 6634,
+          "max_rss_kib": 11964,
+          "runs": 9,
+          "version": "1.5.5",
+          "wall_ns": 6906115
+        }
+      ],
+      "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
+      "input_bytes": 93749,
+      "input_sha256": "d76edf7c6ee27fb0b32723175df1215ae76f5c28bc18b4d8e40a9d0194fc7373",
+      "output_bytes": 11392155,
+      "output_sha256": "99cdc22d1d448e76679e77578b646bc67646acfa52c98a6a3a8edda27dfe30eb",
+      "sample_signature": "11392155:5b706b7b3a7563226563676e726c622061226c227561736e722265326522652c74677b612263227522657272722e6b3a6d705b223164223a69736461652c695d",
+      "skips": [
+        {
+          "arm": "liblz4",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "zstd-1-json"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 4205,
+          "max_rss_kib": 3984,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 4392039
+        },
+        {
+          "arm": "libzstd",
+          "compressed_bytes": 0,
+          "cpu_us": 4025,
+          "max_rss_kib": 5324,
+          "runs": 9,
+          "version": "1.5.5",
+          "wall_ns": 4288052
+        }
+      ],
+      "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
+      "input_bytes": 1811126,
+      "input_sha256": "1b22feac09d6804eac3dea6b48df89dc717a27014bfc2b7c5e8ba00c09ad34e6",
+      "output_bytes": 2097153,
+      "output_sha256": "4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c",
+      "sample_signature": "2097153:b1a2938475665748291f150b00f6ece246f7a8590abb6c1df69a3ee18529cc7075808c97a3afbac6919ba5afbac4ced8010101020202020200000000000000ff",
+      "skips": [
+        {
+          "arm": "liblz4",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "zstd-1-binary"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 2239,
+          "max_rss_kib": 2656,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 2426424
+        },
+        {
+          "arm": "libzstd",
+          "compressed_bytes": 0,
+          "cpu_us": 2610,
+          "max_rss_kib": 3996,
+          "runs": 9,
+          "version": "1.5.5",
+          "wall_ns": 2823024
+        }
+      ],
+      "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
+      "input_bytes": 36857,
+      "input_sha256": "caa4a91098972038e52a850535790a4ae8024a4309e2c50b31da6df922c7d508",
+      "output_bytes": 3211290,
+      "output_sha256": "008c04ea4ba56693a3d72a27ca7af2cbd4cbfcf85e8fd8bd9164d9842877b391",
+      "sample_signature": "3211290:726576313d206374736364736c6975756f727372736c6865326d616764757373316b336c7269653d7372744169736c686e653d203d613d73747365326d74690a",
+      "skips": [
+        {
+          "arm": "liblz4",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "zstd-3-text"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 10286,
+          "max_rss_kib": 22576,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 10601800
+        },
+        {
+          "arm": "libzstd",
+          "compressed_bytes": 0,
+          "cpu_us": 6541,
+          "max_rss_kib": 11964,
+          "runs": 9,
+          "version": "1.5.5",
+          "wall_ns": 6791923
+        }
+      ],
+      "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
+      "input_bytes": 83134,
+      "input_sha256": "dd2a25db3852f5d1122e3f58dc9b8ee45ea55ce6dd23ed532e01aee458d9e95c",
+      "output_bytes": 11392155,
+      "output_sha256": "99cdc22d1d448e76679e77578b646bc67646acfa52c98a6a3a8edda27dfe30eb",
+      "sample_signature": "11392155:5b706b7b3a7563226563676e726c622061226c227561736e722265326522652c74677b612263227522657272722e6b3a6d705b223164223a69736461652c695d",
+      "skips": [
+        {
+          "arm": "liblz4",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "zstd-3-json"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 4321,
+          "max_rss_kib": 3984,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 4647145
+        },
+        {
+          "arm": "libzstd",
+          "compressed_bytes": 0,
+          "cpu_us": 4158,
+          "max_rss_kib": 5324,
+          "runs": 9,
+          "version": "1.5.5",
+          "wall_ns": 4366660
+        }
+      ],
+      "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
+      "input_bytes": 1811039,
+      "input_sha256": "0a2a8c7ee8b9badff953bebc57dc07e69afce3adb5016c1636a02662b17d1642",
+      "output_bytes": 2097153,
+      "output_sha256": "4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c",
+      "sample_signature": "2097153:b1a2938475665748291f150b00f6ece246f7a8590abb6c1df69a3ee18529cc7075808c97a3afbac6919ba5afbac4ced8010101020202020200000000000000ff",
+      "skips": [
+        {
+          "arm": "liblz4",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "zstd-3-binary"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 2440,
+          "max_rss_kib": 2656,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 2588568
+        },
+        {
+          "arm": "libzstd",
+          "compressed_bytes": 0,
+          "cpu_us": 2750,
+          "max_rss_kib": 3996,
+          "runs": 9,
+          "version": "1.5.5",
+          "wall_ns": 3072902
+        }
+      ],
+      "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
+      "input_bytes": 39841,
+      "input_sha256": "9cb6f6906e2aedd5b1092f6b76972cd18bd0ca7ca11ae4bfe39c3b6a7961b797",
+      "output_bytes": 3211290,
+      "output_sha256": "008c04ea4ba56693a3d72a27ca7af2cbd4cbfcf85e8fd8bd9164d9842877b391",
+      "sample_signature": "3211290:726576313d206374736364736c6975756f727372736c6865326d616764757373316b336c7269653d7372744169736c686e653d203d613d73747365326d74690a",
+      "skips": [
+        {
+          "arm": "liblz4",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "zstd-19-text"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 10329,
+          "max_rss_kib": 22576,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 11044880
+        },
+        {
+          "arm": "libzstd",
+          "compressed_bytes": 0,
+          "cpu_us": 6686,
+          "max_rss_kib": 11964,
+          "runs": 9,
+          "version": "1.5.5",
+          "wall_ns": 6977604
+        }
+      ],
+      "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
+      "input_bytes": 74335,
+      "input_sha256": "702f2329a02f10793b44cccf0e3d7b751924f46866cb7e6e446ea68b6aae3830",
+      "output_bytes": 11392155,
+      "output_sha256": "99cdc22d1d448e76679e77578b646bc67646acfa52c98a6a3a8edda27dfe30eb",
+      "sample_signature": "11392155:5b706b7b3a7563226563676e726c622061226c227561736e722265326522652c74677b612263227522657272722e6b3a6d705b223164223a69736461652c695d",
+      "skips": [
+        {
+          "arm": "liblz4",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "zstd-19-json"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 4654,
+          "max_rss_kib": 2656,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 4981170
+        },
+        {
+          "arm": "libzstd",
+          "compressed_bytes": 0,
+          "cpu_us": 5142,
+          "max_rss_kib": 3996,
+          "runs": 9,
+          "version": "1.5.5",
+          "wall_ns": 5421237
+        }
+      ],
+      "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
+      "input_bytes": 1277042,
+      "input_sha256": "b2fdf517f6653745cf8f9a61d68fa639fa9dc3a072fcde570ad5ad45f4019ec1",
+      "output_bytes": 2097153,
+      "output_sha256": "4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c",
+      "sample_signature": "2097153:b1a2938475665748291f150b00f6ece246f7a8590abb6c1df69a3ee18529cc7075808c97a3afbac6919ba5afbac4ced8010101020202020200000000000000ff",
+      "skips": [
+        {
+          "arm": "liblz4",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "zstd-19-binary"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 2190,
+          "max_rss_kib": 2656,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 2334113
+        },
+        {
+          "arm": "liblz4",
+          "compressed_bytes": 0,
+          "cpu_us": 2451,
+          "max_rss_kib": 3984,
+          "runs": 9,
+          "version": "1.9.3",
+          "wall_ns": 2697903
+        }
+      ],
+      "encoder": "*** LZ4 command line interface 64-bits v1.9.3, by Yann Collet ***",
+      "input_bytes": 174248,
+      "input_sha256": "553bdff8254566cf2920b6a5bce247251c27d058f673328901515fb7826d1b19",
+      "output_bytes": 3211290,
+      "output_sha256": "008c04ea4ba56693a3d72a27ca7af2cbd4cbfcf85e8fd8bd9164d9842877b391",
+      "sample_signature": "3211290:726576313d206374736364736c6975756f727372736c6865326d616764757373316b336c7269653d7372744169736c686e653d203d613d73747365326d74690a",
+      "skips": [
+        {
+          "arm": "libzstd",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "lz4-1-text"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 7186,
+          "max_rss_kib": 10624,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 7499723
+        },
+        {
+          "arm": "liblz4",
+          "compressed_bytes": 0,
+          "cpu_us": 7101,
+          "max_rss_kib": 11952,
+          "runs": 9,
+          "version": "1.9.3",
+          "wall_ns": 7423267
+        }
+      ],
+      "encoder": "*** LZ4 command line interface 64-bits v1.9.3, by Yann Collet ***",
+      "input_bytes": 341141,
+      "input_sha256": "fda76aec00cc7c358821b562769096df120f98cadba82f89abb2234ea7965b4a",
+      "output_bytes": 11392155,
+      "output_sha256": "99cdc22d1d448e76679e77578b646bc67646acfa52c98a6a3a8edda27dfe30eb",
+      "sample_signature": "11392155:5b706b7b3a7563226563676e726c622061226c227561736e722265326522652c74677b612263227522657272722e6b3a6d705b223164223a69736461652c695d",
+      "skips": [
+        {
+          "arm": "libzstd",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "lz4-1-json"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 2608,
+          "max_rss_kib": 3984,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 2920262
+        },
+        {
+          "arm": "liblz4",
+          "compressed_bytes": 0,
+          "cpu_us": 2866,
+          "max_rss_kib": 5312,
+          "runs": 9,
+          "version": "1.9.3",
+          "wall_ns": 3028604
+        }
+      ],
+      "encoder": "*** LZ4 command line interface 64-bits v1.9.3, by Yann Collet ***",
+      "input_bytes": 2097180,
+      "input_sha256": "c9415dd85e8e91f7c3b1d9a0a3705fe88cf37528b369ee842065ef99bb91b847",
+      "output_bytes": 2097153,
+      "output_sha256": "4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c",
+      "sample_signature": "2097153:b1a2938475665748291f150b00f6ece246f7a8590abb6c1df69a3ee18529cc7075808c97a3afbac6919ba5afbac4ced8010101020202020200000000000000ff",
+      "skips": [
+        {
+          "arm": "libzstd",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "lz4-1-binary"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 2354,
+          "max_rss_kib": 2656,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 2505513
+        },
+        {
+          "arm": "liblz4",
+          "compressed_bytes": 0,
+          "cpu_us": 2625,
+          "max_rss_kib": 3984,
+          "runs": 9,
+          "version": "1.9.3",
+          "wall_ns": 2768651
+        }
+      ],
+      "encoder": "*** LZ4 command line interface 64-bits v1.9.3, by Yann Collet ***",
+      "input_bytes": 164504,
+      "input_sha256": "539596298dd7925b6a84e777b33205e7994ac6662cfaaab71ac1321e953a86a1",
+      "output_bytes": 3211290,
+      "output_sha256": "008c04ea4ba56693a3d72a27ca7af2cbd4cbfcf85e8fd8bd9164d9842877b391",
+      "sample_signature": "3211290:726576313d206374736364736c6975756f727372736c6865326d616764757373316b336c7269653d7372744169736c686e653d203d613d73747365326d74690a",
+      "skips": [
+        {
+          "arm": "libzstd",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "lz4-12-text"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 7088,
+          "max_rss_kib": 10624,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 7438220
+        },
+        {
+          "arm": "liblz4",
+          "compressed_bytes": 0,
+          "cpu_us": 7191,
+          "max_rss_kib": 11952,
+          "runs": 9,
+          "version": "1.9.3",
+          "wall_ns": 7439522
+        }
+      ],
+      "encoder": "*** LZ4 command line interface 64-bits v1.9.3, by Yann Collet ***",
+      "input_bytes": 328257,
+      "input_sha256": "faf5696c4e34e12cf968c76ef1054d414fd63f7de91223df1281fadf0bece52e",
+      "output_bytes": 11392155,
+      "output_sha256": "99cdc22d1d448e76679e77578b646bc67646acfa52c98a6a3a8edda27dfe30eb",
+      "sample_signature": "11392155:5b706b7b3a7563226563676e726c622061226c227561736e722265326522652c74677b612263227522657272722e6b3a6d705b223164223a69736461652c695d",
+      "skips": [
+        {
+          "arm": "libzstd",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "lz4-12-json"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 3331,
+          "max_rss_kib": 3984,
+          "runs": 9,
+          "version": "-O2",
+          "wall_ns": 3569204
+        },
+        {
+          "arm": "liblz4",
+          "compressed_bytes": 0,
+          "cpu_us": 3539,
+          "max_rss_kib": 5312,
+          "runs": 9,
+          "version": "1.9.3",
+          "wall_ns": 3878582
+        }
+      ],
+      "encoder": "*** LZ4 command line interface 64-bits v1.9.3, by Yann Collet ***",
+      "input_bytes": 1973218,
+      "input_sha256": "4917fe66a8aa88dfb4a7a6af2876c89fa1275434748cabe75eaab4a0b693c4c4",
+      "output_bytes": 2097153,
+      "output_sha256": "4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c",
+      "sample_signature": "2097153:b1a2938475665748291f150b00f6ece246f7a8590abb6c1df69a3ee18529cc7075808c97a3afbac6919ba5afbac4ced8010101020202020200000000000000ff",
+      "skips": [
+        {
+          "arm": "libzstd",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-codecs",
+          "reason": "EXP_XLANG_GO_CODECS not set"
+        },
+        {
+          "arm": "rust-codecs",
+          "reason": "EXP_XLANG_RUST_CODECS not set"
+        }
+      ],
+      "workload": "lz4-12-binary"
+    }
+  ]
+}
