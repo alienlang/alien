@@ -213,7 +213,27 @@
                       "check_pre_push.aln still exits 0 and suppresses output when advisory child exits non-zero" fa))))))
     f3))
 
-;; Entry point: runs self-test, --help, --summary (serial, parallel, edges), --advisory-diff, and check_pre_push trust/failure tests.
+;; Exercise Typed Alien-S (.als) files in --summary (counted as Effective Hand-Written LOC) and --advisory-diff rule (c) (>2,500 LOC in tests/**/*.als).
+(def- test-als-hygiene ((run-bin str) (root str) (fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (sh/with-temp-dir "loc-hyg-als-" (lambda ((td str)) -> i64
+    (let* ((_i (init-git-repo td))
+           (_w0 (list (wr-rel td "src/core.als" "fn a() -> i64 { 1 }\nfn b() -> i64 { 2 }\n")
+                      (wr-rel td "lib/ml/kern.als" "fn k() -> i64 { 0 }\n")
+                      (wr-rel td "tests/ok_s_test.als" (s/repeat "// ok\n" 10))))
+           (_a0 (git-ok td (list "add" "-A"))) (_c0 (git-ok td (list "commit" "-q" "-m" "seed als")))
+           (r-sum (run-loc run-bin root td (list "--summary" "--root" td))) (o-sum (at r-sum 1))
+           (_w1 (wr-rel td "tests/huge_s_test.als" (s/repeat "// ok\n" 2505)))
+           (_a1 (git-ok td (list "add" "tests/huge_s_test.als")))
+           (r-st (run-loc run-bin root td (list "--advisory-diff" "--staged" "--root" td))) (o-st (at r-st 1)))
+      (chk (and (fx= (at r-sum 0) 0)
+                (s/contains o-sum "Raw LOC (tracked text)      : 13 (3 files)")
+                (s/contains o-sum "Effective Hand-Written LOC  : 13 (100.0% of raw)")
+                (fx= (at r-st 0) 0)
+                (s/contains o-st "[LOC-ADVISORY] tests/huge_s_test.als:")
+                (not (s/contains o-st "tests/ok_s_test.als")))
+           "Typed Alien-S (.als) counts as effective hand-written LOC in --summary & triggers rule (c) (>2,500 LOC) in tests/**/*.als" fails)))))
+
+;; Entry point: runs self-test, --help, --summary (serial, parallel, edges), --advisory-diff, .als hygiene, and check_pre_push trust/failure tests.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((sc (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (find-root (sh/cwd)) (if (null sc) nil (find-root (sh/dirname sc))))))
@@ -230,6 +250,6 @@
                           (fb (test-advisory-modes run-bin root td fa))
                           (fc (test-summary-edges run-bin root td fb)))
                      (test-pre-push-trust run-bin root td fc)))))
-             (f2 (test-summary-parallel run-bin root f1)))
+             (f2 (test-als-hygiene run-bin root (test-summary-parallel run-bin root f1))))
         (print (if (fx= f2 0) "[PASS] loc_hygiene_test: ALL PASSED" (cat "[FAIL] loc_hygiene_test: " (str f2) " FAILED")))
         (if (fx= f2 0) 0 1)))))

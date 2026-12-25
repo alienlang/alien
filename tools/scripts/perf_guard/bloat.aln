@@ -2,7 +2,7 @@
 ;;; Measures downward-only LOC/byte budgets across lib/ subsystems, tools/, tests/, ext/* components,
 ;;; and the ext/ml/alien_ml_rt.c single-TU local #include footprint without invoking Python or gcc.
 (module perf_guard.bloat
-  (export ext-source-p tests-non-aln-p examples-non-aln-p classify-git-root classify-lib-subsys sum-lib-subsystems collect-includes safe-rel-include-p strip-dot-slash
+  (export alien-src-ext-p ext-source-p tests-non-aln-p examples-non-aln-p classify-git-root classify-lib-subsys sum-lib-subsystems collect-includes safe-rel-include-p strip-dot-slash
           scan-ext-ml-tu-bytes scan-dir-source-stats scan-tests-loc scan-examples-non-aln-loc collect-repo-bloat)
   (import sh :as sh)
   (import str :as s)
@@ -12,13 +12,13 @@
   ;; ===========================================================================
   ;; lib/ subsystem classifier (O(N) single pass over already-scanned lib_recs)
   ;; ===========================================================================
-  ;; Maps a relative path under lib/ (e.g. "ml/foo.aln", "os_net.aln") to its subsystem metric id, or "".
+  ;; Maps a relative path under lib/ (e.g. "ml/foo.aln", "ml/foo.als", "os_net.aln") to its subsystem metric id, or "".
   (def classify-lib-subsys ((rel str)) -> str (cond ((s/starts-with rel "ml/") "size.lib_ml.loc")
-      ((or (s/starts-with rel "os/") (s/starts-with rel "os_") (equal rel "os.aln")) "size.lib_os.loc") ((s/starts-with rel "audio_rt/") "size.lib_audio_rt.loc")
+      ((or (s/starts-with rel "os/") (s/starts-with rel "os_") (equal rel "os.aln") (equal rel "os.als")) "size.lib_os.loc") ((s/starts-with rel "audio_rt/") "size.lib_audio_rt.loc")
       ((s/starts-with rel "browser/") "size.lib_browser.loc") ((s/starts-with rel "dw/") "size.lib_dw.loc")
       ((or (s/starts-with rel "touch/") (s/starts-with rel "touch_kit/")) "size.lib_touch.loc") ((s/starts-with rel "db_mobile/") "size.lib_db_mobile.loc")
       ((s/starts-with rel "db/") "size.lib_db.loc") ((s/starts-with rel "mvc/") "size.lib_mvc.loc") ((s/starts-with rel "web/") "size.lib_web.loc")
-      ((or (s/starts-with rel "crypto/") (s/starts-with rel "crypto_") (equal rel "crypto.aln")) "size.lib_crypto.loc")
+      ((or (s/starts-with rel "crypto/") (s/starts-with rel "crypto_") (equal rel "crypto.aln") (equal rel "crypto.als")) "size.lib_crypto.loc")
       ((s/starts-with rel "ml_mobile/") "size.lib_ml_mobile.loc") (t "")))
   ;; Initializes a zeroed map keyed by every metric id in ids.
   (def- zero-count-map ((ids (list str)) (acc any)) -> any (if (null ids) acc (zero-count-map (cdr ids) (put acc (car ids) 0))))
@@ -47,7 +47,9 @@
               (vec t raw "") (vec nil "" (cat "file changed during scan: " p))))))))
   ;; True when str p ends with any suffix in sfxs.
   (def- has-any-sfx-p ((p str) (sfxs (list str))) -> bool (cond ((null sfxs) nil) ((s/ends-with p (car sfxs)) t) (t (has-any-sfx-p p (cdr sfxs)))))
-  ;; True when an ext/* file is a non-.aln source/script/assembly/shader/html file tracked by size.ext_*.loc and info.ext_ml.{loc,bytes} (1:1 shared 93-extension classifier with check_pre_push, tests-non-aln-p, and examples-non-aln-p via lib/non_aln_scope.aln; excludes .aln).
+  ;; True when path has a first-class Alien source extension (.aln or Typed Alien-S .als).
+  (def alien-src-ext-p ((path str)) -> bool (pgf/alien-src-ext-p path))
+  ;; True when an ext/* file is a non-.aln source/script/assembly/shader/html file tracked by size.ext_*.loc and info.ext_ml.{loc,bytes} (1:1 shared 93-extension classifier with check_pre_push, tests-non-aln-p, and examples-non-aln-p via lib/non_aln_scope.aln; excludes .aln and .als).
   (def ext-source-p ((path str)) -> bool (nas/non-aln-code-ext-p path))
   ;; Enumerates non-directory entries under dir pruning build/.git/__pycache__ (and optionally node_modules) dirs; returns #(ok_bool paths err_msg). Includes all `-type l` symlinks (even suffixless directory symlinks) so lstat validation fails closed on every link/FIFO.
   (def- find-pruned-files-ex ((dir str) (aln-only bool) (prune-nm bool)) -> (vec any) (!io !fs-ro !exec !try) (let ((st (lstat-raw dir)))
@@ -55,7 +57,7 @@
         (let* ((darg (pgf/find-dir-arg dir))
                (pnames (if prune-nm (list "-name" "build" "-o" "-name" ".git" "-o" "-name" "__pycache__" "-o" "-name" "node_modules")
                          (list "-name" "build" "-o" "-name" ".git" "-o" "-name" "__pycache__")))
-               (tail (if aln-only (list ")" "-prune" ")" "-o" "(" "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" "*.aln" ")" ")" "-print0" ")")
+               (tail (if aln-only (list ")" "-prune" ")" "-o" "(" "(" "-type" "l" "-o" "(" "-not" "-type" "d" "(" "-name" "*.aln" "-o" "-name" "*.als" ")" ")" ")" "-print0" ")")
                        (list ")" "-prune" ")" "-o" "(" "-not" "-type" "d" "-print0" ")")))
                (argv (append (list "find" "-P" darg "(" "-type" "d" "(") (append pnames tail)))
                (r (sh/exec-cmd argv ""))) (if (fx= (at r 0) 0) (vec t (pgf/split-nul (at r 1) 0 nil) "")
@@ -158,7 +160,7 @@
   (def tests-non-aln-p ((path str)) -> bool (nas/non-aln-code-ext-p path))
   ;; True when an examples/ file is a non-.aln source/script file tracked by size.examples_non_aln.loc (1:1 shared classifier with check_pre_push via lib/non_aln_scope.aln).
   (def examples-non-aln-p ((path str)) -> bool (nas/non-aln-code-ext-p path))
-  ;; Counts total test source LOC (.aln + non-.aln extensions in tests-non-aln-p) and non-.aln test LOC under tests/ in one pass. Fails closed on symlinks/non-regular entries before extension filtering. Returns #(ok_bool total_loc non_aln_loc err_msg).
+  ;; Counts total test source LOC (.aln/.als + non-.aln extensions in tests-non-aln-p) and non-.aln test LOC under tests/ in one pass. Fails closed on symlinks/non-regular entries before extension filtering. Returns #(ok_bool total_loc non_aln_loc err_msg).
   (def- scan-tests-paths ((paths (list str)) (pfx-len i64) (vdirs (map str bool)) (tot i64) (non-aln i64)) -> (vec any) (!fs-ro !try)
     (if (null paths) (vec t tot non-aln "")
       (let* ((p (car paths)) (ar (check-ancestors-loop p pfx-len (len p) vdirs)))
@@ -166,7 +168,7 @@
           (let* ((vd1 (at ar 1)) (lr (lstat-raw p)))
             (cond ((not (eq (at lr 0) 'ok)) (vec nil -1 -1 (if (eq (at lr 0) 'err) (at lr 1) (cat "missing during scan: " p))))
               ((not (pgf/lstat-reg-p (at lr 1))) (vec nil -1 -1 (cat "not a regular file: " p)))
-              ((s/ends-with p ".aln") (let ((rr (read-verified-reg p (at lr 1)))) (if (at rr 0)
+              ((alien-src-ext-p p) (let ((rr (read-verified-reg p (at lr 1)))) (if (at rr 0)
                    (scan-tests-paths (cdr paths) pfx-len vd1 (fx+ tot (pgf/count-lines (at rr 1) 0 0)) non-aln) (vec nil -1 -1 (at rr 2)))))
               ((tests-non-aln-p p) (let ((rr (read-verified-reg p (at lr 1)))) (if (at rr 0)
                    (let ((n (pgf/count-lines (at rr 1) 0 0))) (scan-tests-paths (cdr paths) pfx-len vd1 (fx+ tot n) (fx+ non-aln n)))

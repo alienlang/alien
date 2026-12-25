@@ -23,12 +23,12 @@
          (or (s/ends-with id ".insns") (s/ends-with id ".cycles") (s/ends-with id ".branches") (s/ends-with id ".branch_misses"))))
   ;; True for multi-threaded parallel-compile peak RSS (8-worker OS thread scheduling and arena overlap cause ~10-12% non-deterministic ru_maxrss variance on identical code; single-threaded deltablue_o2_x64.max_rss_kb and bit-for-bit ELF SHA-256 parity across all 3 parallel repetitions remain hard-gating).
   (def mt-par-rss-p ((id str)) -> bool (equal id "mem.deltablue_o2_x64_par.max_rss_kb"))
-  ;; True when a `size.*` metric tracks frozen/non-`.aln` source volume (`size.ext_*` or any `size.*_non_aln*` metric across all units).
+  ;; True when a `size.*` metric tracks frozen/non-Alien source volume (`size.ext_*` or any `size.*_non_aln*` metric across all units).
   (def- size-non-aln-p ((id str)) -> bool
     (and (s/starts-with id "size.") (or (s/starts-with id "size.ext_") (s/contains id "_non_aln"))))
   ;; True when category `c` is one of the three size tiers (`size`, `size_loc`, `size_non_aln`).
   (def- size-cat-p ((c str)) -> bool (or (equal c "size") (equal c "size_loc") (equal c "size_non_aln")))
-  ;; Classifies a metric id into its budget or reporting category. `invariant.*` is checked first so suffix categories can never override zero-tolerance invariants. `size.tests.loc` is non-blocking informational (`info`) so legitimate Pure-`.aln` test coverage in `tests/` can grow freely; `size.ext_*` and `size.*_non_aln*` classify into tight `size_non_aln` (+2% / abs_limit_bytes); pure-`.aln` `size.*.loc` classifies into `size_loc` (+10% default); remaining compiled `size.*` metrics classify into `size` (+5% default).
+  ;; Classifies a metric id into its budget or reporting category. `invariant.*` is checked first so suffix categories can never override zero-tolerance invariants. `size.tests.loc` is non-blocking informational (`info`) so legitimate Pure-Alien (`.aln`/`.als`) test coverage in `tests/` can grow freely; `size.ext_*` and `size.*_non_aln*` classify into tight `size_non_aln` (+2% / abs_limit_bytes); Alien `.aln`/`.als` `size.*.loc` classifies into `size_loc` (+10% default); remaining compiled `size.*` metrics classify into `size` (+5% default).
   (def metric-cat ((id str)) -> str (cond ((s/starts-with id "invariant.") "invariant")
       ((or (s/starts-with id "info.") (mt-spin-pmu-p id) (equal id "size.tests.loc")) "info")
       ((or (s/ends-with id ".cg_ir") (s/ends-with id ".cg_d1m")) "cachegrind") ((s/ends-with id ".cycles") "cycles") ((s/ends-with id ".branches") "branches")

@@ -43,8 +43,8 @@ Top-level keys (unknown keys rejected in v3):
   - `branch_misses`: `<= 1500` (default `1500`, 50,000-miss floor; WARN-only when `perf` instruction counts are active; quiet-core 3-rep median ratchet)
   - `cachegrind`: `<= 300` (default `300`, exact `Ir` and `D1` miss simulation)
   - `size`: `<= 1000` (default `500`, compiled binary/section/template sizes, with tight `abs_limit_bytes` overrides such as `+4096 B` for isolated single-codec libs)
-  - `size_loc`: `<= 1500` (default `1000`, pure-`.aln` source LOC `size.{src,lib,lib_*,tools}.loc`, excluding informational `size.tests.loc`)
-  - `size_non_aln`: `<= 200` (default `200`, frozen/non-`.aln` source metrics `size.ext_*` and `size.*_non_aln*` across all units, with `abs_limit_bytes` `+0`/`+1` overrides)
+  - `size_loc`: `<= 1500` (default `1000`, first-class Alien `.aln`/`.als` source LOC `size.{src,lib,lib_*,tools}.loc`, excluding informational `size.tests.loc`)
+  - `size_non_aln`: `<= 200` (default `200`, frozen/non-Alien source metrics `size.ext_*` and `size.*_non_aln*` across all units, excluding both `.aln` and `.als`, with `abs_limit_bytes` `+0`/`+1` overrides)
   - `mem`: `<= 1000` (default `500` for runtime RSS/GC)
   - `rss`: `<= 1000` (default `1000` tolerance and `1000` ratchet floor for compiler peak RSS `mem.*.max_rss_kb`; requires `n >= 3` samples to FAIL, report IMPROVED, or ratchet, except multi-threaded `mem.deltablue_o2_x64_par.max_rss_kb` which is advisory WARN-only and never auto-tightened on existing budgets)
   - `wall`: `<= 2500` (default `1000`; FAILs only on quiet-core 3-rep medians when `perf` is unavailable, WARN-only when `perf` instruction counts are active)
@@ -97,7 +97,7 @@ Top-level keys (unknown keys rejected in v3):
 - **Multi-target formats (`tools/scripts/perf_guard/formats.aln`):**
   - Cross-target compiles: `aarch64-apple-ios -Os --lib`, `aarch64-apple-darwin -O2`, `aarch64-linux-android -Os --lib`, `x86-64-pc-windows-msvc -O2 --lib`, `wasm32-wasi -O1`.
   - Leaf-promoted C-ABI anti-bloat targets (`bench/leaf_cabi/kernels.aln`, frozen in `workloads`): `leaf_cabi_x64` (`quick`, `gs` TLS TC), `leaf_cabi_x64_r15` (`full1`, `--lib-tc=r15`), `leaf_cabi_a64` (`full1`), and `leaf_cabi_win64` (`full1`, `--win64-leaf-tier2`) with full ELF64 and COFF/PE64 section budgets (`.bytes`, `.text`, `.rodata`/`.rdata`, `.data`, `.bss`, `.rela`, `.pdata`, `.xdata`, `.dirty_pages`).
-  - Source and template volume anti-bloat budgets (`+10%` `size_loc` for pure-`.aln` LOC, `+5%` `size` for template bytes): `size.src.loc` (hand-written `src/*.aln`), `size.lib.loc` (all `lib/**/*.aln`), and `size.rt_templates.bytes` (all generator-owned `src/xa_air_rt_x64_tmpl_*.aln` shards).
+  - Source and template volume anti-bloat budgets (`+10%` `size_loc` for first-class Alien `.aln`/`.als` LOC, `+5%` `size` for template bytes): `size.src.loc` (hand-written `src/*.{aln,als}`), `size.lib.loc` (all `lib/**/*.{aln,als}`), and `size.rt_templates.bytes` (all generator-owned `src/xa_air_rt_x64_tmpl_*.aln` shards). Both `.aln` and `.als` (Typed Alien-S) are excluded from every `size_non_aln` metric.
   - Pure-Alien structural validators and section extractors for ELF64 (`.text`, `.rodata`, `.data`, `.bss`, `.rela`, dirty pages), Mach-O64 (`__TEXT,__text`, `__TEXT,__const`, `__DATA,__data`, `__DATA_CONST`), COFF/PE64 (`.text`, `.rdata`, `.data`, `.pdata`, `.xdata`, `.bss`), and Wasm32 (`.code`, `.data`, `.custom`, `gz9`).
 - **5 isolated single-codec `--lib -Os` tree-shaking targets (`bench/perf_guard/codecs/`):**
   - `codec_webp_only_a64`, `codec_jpeg_only_a64`, `codec_png_only_a64`, `codec_gif_only_a64`, `codec_yuv_only_a64` targeting `aarch64-linux-android -Os --lib`.
