@@ -3,7 +3,7 @@
 (module ml_ffi_test_helpers
   (export
     all-entries-seen? check! classify-arch-probe collect-nm-syms count-occ count-zero-spill-lines
-    entry-from-map extract-c-ptx find-alien find-alien-run find-leaked-sym find-ptxas find-tool
+    entry-from-map extract-c-ptx fake-cuda-queue-src find-alien find-alien-run find-leaked-sym find-ptxas find-tool
     has? index-entries-go keep-non-flags parse-entry-name ptx-lit-p ptxas-has-arch?
     ptxas-info-body signal-crash-rc? strip-info-prefix)
 
@@ -17,6 +17,38 @@
   ;; Asserts ok is true, raising error with msg on failure.
   (def check! ((msg str) (ok bool)) -> bool !io
     (if ok t (error (cat "FAIL: " msg))))
+
+  ;; C model of queued CUDA streams and events for fake drivers; include it after the runtime headers.
+  (def fake-cuda-queue-src () -> str
+    (string-join
+      (list
+        "/* Queued fake CUDA streams. Work runs only when its own stream is drained, directly or through an event, so a"
+        " * fence on the wrong stream or event leaves stale bytes behind. A wait op drains the recorded prefix first. */"
+        "typedef void (*FqFn)(const uint64_t *);"
+        "typedef struct { CUstream q; CUevent ev; int to; FqFn fn; uint64_t a[14]; } FqOp;"
+        "static FqOp g_fq[1024]; static int g_fq_n;"
+        "static void fq_add(CUstream q, CUevent ev, int to, FqFn fn, const uint64_t *a, size_t n) {"
+        "  if (g_fq_n == 1024) abort();"
+        "  FqOp *o = &g_fq[g_fq_n++]; memset(o, 0, sizeof(*o)); o->q = q; o->ev = ev; o->to = to; o->fn = fn; if (n) memcpy(o->a, a, n * 8);"
+        "}"
+        "static int fq_last(CUevent e) { if (!e) abort(); /* CUDA rejects a null event */ int i = g_fq_n; while (i > 0 && g_fq[i - 1].ev != e) --i; return i; }"
+        "static void fq_drain(CUstream q, int end) {"
+        "  for (int i = 0; i < end; ++i) if (g_fq[i].q == q) {"
+        "    FqOp o = g_fq[i]; g_fq[i].fn = NULL; g_fq[i].to = 0;"
+        "    if (o.to) fq_drain(g_fq[o.to - 1].q, o.to);"
+        "    if (o.fn) o.fn(o.a);"
+        "  }"
+        "}"
+        "static void fq_sync(CUstream q) { fq_drain(q, g_fq_n); }"
+        "static void fq_join(CUevent e) { int i = fq_last(e); if (i) fq_drain(g_fq[i - 1].q, i); }"
+        "static void fq_record(CUevent e, CUstream q) { if (!e) abort(); fq_add(q, e, 0, NULL, NULL, 0); }"
+        "static void fq_wait(CUstream q, CUevent e) { int i = fq_last(e); if (i) fq_add(q, NULL, i, NULL, NULL, 0); }"
+        "static void fq_move(const uint64_t *a) { memcpy((void *)(uintptr_t)a[0], (const void *)(uintptr_t)a[1], (size_t)a[2]); }"
+        "static void fq_copy(CUstream q, void *d, const void *s, size_t n) { uint64_t a[3] = {(uintptr_t)d, (uintptr_t)s, n}; fq_add(q, NULL, 0, fq_move, a, 3); }"
+        "static int fq_pending(CUstream q) { int n = 0; for (int i = 0; i < g_fq_n; ++i) n += g_fq[i].q == q && g_fq[i].fn; return n; }"
+        "static void fq_forget(CUevent e) { for (int i = 0; i < g_fq_n; ++i) if (g_fq[i].ev == e) g_fq[i].ev = NULL; }"
+        "static void fq_reset(void) { g_fq_n = 0; }")
+      "\n"))
 
   ;; Classifies ptxas arch probe result: checks POSIX signal crashes BEFORE unsupported-arch messages.
   (def classify-arch-probe ((rc i64) (msg str)) -> sym

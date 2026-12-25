@@ -84,7 +84,7 @@
 ;; FNV-1a string hash, word-at-a-time payload checksum, RtDtype sizing, and RPC verb classifier (ckpt_as_*).
 (def xa-ce-hash-src ()
   '(
-    ;; FNV-1a 64-bit hash over NUL-terminated or slice-bounded ASCII string, matching rt_ackpt_fnv1a_str.
+    ;; FNV-1a 64-bit hash over NUL-terminated or slice-bounded ASCII string.
     (def ckpt_as_fnv1a_str ((s (slice u8))) -> i64
       (let ((h i64 -3750763034362895579) (i i64 0) (n i64 (len s)))
         (while (< i n)
@@ -94,7 +94,7 @@
           (set! i (+ i 1)))
         (return h)))
 
-    ;; Word-at-a-time 64-bit payload checksum matching rt_ackpt_hash_update bit-for-bit.
+    ;; Word-at-a-time 64-bit payload checksum: whole words first, then single bytes.
     (def ckpt_as_hash_update ((buf (slice u8)) (h_init i64)) -> i64
       (let ((h i64 h_init) (i i64 0) (n i64 (len buf)))
         (while (<= (+ i 8) n)
@@ -160,6 +160,103 @@
                 (if (and (= w1 1280532292) (= w2 17225) (= b 69)) (return 17))
                 (if (and (= w1 1279483716) (= w2 21327) (= b 69)) (return 19))))))
         (return -1)))))
+
+;; Shared ACPT reader/writer digest and verified streaming paths.
+(def xa-ce-stream-src ()
+  '(
+    ;; Start a shard digest without modifying its header. ACPT0001 covers only the payload;
+    ;; ACPT0002 includes the header with a zero checksum word, then the descriptor array.
+    (def ckpt_as_prefix ((hdr (slice u8)) (descs (slice u8))) -> i64
+      (if (or (< (len hdr) 64) (< (len descs) 0)) (return 0))
+      (if (< (field-get CkptHdr version hdr 0) 2) (return -3750763034362895579))
+      (slice-sub prefix hdr 0 48)
+      (slice-sub tail hdr 56 8)
+      (let* ((h i64 (call-leaf ckpt_as_hash_update prefix -3750763034362895579))
+             (z i64 (* h -7046029288634856825))
+             (end i64 (call-leaf ckpt_as_hash_update tail (bit-xor z (shr z 33)))))
+        (return (call-leaf ckpt_as_hash_update descs end))))
+
+    ;; Advance the running shard digest and produce the independent TOCTOU guard in one pass.
+    ;; The 64 KiB chunk boundary is word-aligned; only the final chunk can have a byte tail.
+    (def ckpt_as_verify_chunk ((buf (slice u8)) (seed i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 8) (u> (len buf) 65536)) (return seed))
+      (let ((i i64 0) (h i64 seed) (c i64 -3750763034362895579))
+        (while (<= (+ i 8) (len buf))
+          (let ((w i64 (load-u64 buf i)))
+            (set! h (* (bit-xor h w) -7046029288634856825))
+            (set! c (* (bit-xor c w) -7046029288634856825))
+            (set! h (bit-xor h (shr h 33)))
+            (set! c (bit-xor c (shr c 33))))
+          (set! i (+ i 8)))
+        (while (< i (len buf))
+          (let ((b i64 (at buf i)))
+            (set! h (* (bit-xor h b) 1099511628211))
+            (set! c (* (bit-xor c b) 1099511628211)))
+          (set! i (+ i 1)))
+        (put-u64! out 0 c)
+        (return h)))
+
+    ;; Choose a single direct host allocation, or bounded 64 MiB staging windows. Zero means
+    ;; no payload. Negative means invalid geometry; nonzero direct results reuse pinned storage.
+    (def ckpt_as_snapshot ((total i64) (pinned i64) (async i64)) -> i64
+      (if (or (u> total 34359738368) (u> pinned 17179869184)) (return -1))
+      (if (= total 0) (return 0))
+      (if (<= total pinned) (return 1))
+      (return (if (= async 0) 2 3)))
+
+    ;; Apply a history transition under the writer lock. State 2 starts a new generation;
+    ;; completion preserves partial write progress on failure. Times and error strings stay in C.
+    (def ckpt_as_record ((hist (slice u8 mut)) (stride i64) (jid i64) (state i64) (total i64)) -> i64
+      (if (or (< (len hist) 0) (< stride 32) (> stride (shr (len hist) 5))
+              (< state 2) (> state 4)) (return -1))
+      (let* ((slot i64 (bit-and jid 31)) (off i64 (* slot stride)))
+        (if (= state 2)
+          (progn (put-u64! hist off jid)
+                 (put-u64! hist (+ off 16) total)
+                 (put-u64! hist (+ off 24) 0))
+          (progn
+            (if (or (!= (load-u64 hist off) jid) (!= (load-u32 hist (+ off 8)) 2)) (return -1))
+            (if (= state 3) (put-u64! hist (+ off 24) (load-u64 hist (+ off 16))))))
+        (put-u32! hist (+ off 8) state)
+        (return slot)))))
+
+;; Dispatch plans consume only the initialized prefix of the W8E parser output.
+(def xa-ce-route-src ()
+  '(
+    ;; Check staging ownership before processing a partial ADD_MANY. Return the exact validated
+    ;; prefix count for either batch, retaining the original error after those effects commit.
+    (def ckpt_as_route ((args (slice u8)) (rc i64) (active i64) (jid i64)) -> i64
+      (if (< (len args) 128) (return -1))
+      (let ((op i64 (load-u64 args 0)) (id i64 (load-u64 args 16)))
+        (if (and (>= op 8) (<= op 11))
+          (if (or (= active 0) (!= id jid) (= rc -1)) (return -1))
+          (if (or (< op 16) (> op 19) (u>= id 32) (= rc -1)) (return -1)))
+        (if (or (= op 8) (= op 11) (= op 16) (= op 19)) (return (if (= rc 0) 0 -1)))
+        (let* ((n i64 (load-u64 args 24)) (width i64 (if (< op 16) 32 40))
+               (valid i64 (if (= rc 0) n (- -1000 rc))))
+          (if (or (<= n 0) (> n (if (< op 16) 60 48)) (> (+ 128 (* n width)) (len args))
+                  (and (!= rc 0) (or (u>= valid n) (and (!= op 10) (!= op 18))))) (return -1))
+          (return valid))))
+
+    ;; Construct a slice request from a validated W8E slot and batch item. The name must be
+    ;; terminated in the scratch plan for the hashed and sorted lookup paths alike.
+    (def ckpt_as_slice_req ((plan (slice u8 mut)) (name (slice u8)) (slot (slice u8))
+                            (item (slice u8)) (data_off i64)) -> i64
+      (if (or (< (len plan) 152) (< (len slot) 16) (< (len item) 40)
+              (<= (len name) 0) (> (len name) 63)) (return -1))
+      (field-put! CkptSlicePlan data_file_offset plan 0 data_off)
+      (field-put! CkptSlicePlan dst_dtype plan 0 (load-u64 slot 0))
+      (field-put! CkptSlicePlan dst_numel plan 0 (load-u64 slot 8))
+      (field-put! CkptSlicePlan dst_eoff plan 0 (load-u64 item 16))
+      (field-put! CkptSlicePlan src_eoff plan 0 (load-u64 item 24))
+      (field-put! CkptSlicePlan ecount plan 0 (load-u64 item 32))
+      (field-put! CkptSlicePlan name_len plan 0 (len name))
+      (let ((i i64 0))
+        (while (< i (len name))
+          (put! plan (+ 88 i) (at name i))
+          (set! i (+ i 1)))
+        (put! plan (+ 88 i) 0))
+      (return 0))))
 
 ;; ACPT0001 header init/validate, descriptor validation + open-addressed indexing, reader lookup & history ring.
 (def xa-ce-hdr-src ()
@@ -479,6 +576,11 @@
               (set! depth (+ depth 1)))))
         (return depth)))
 
+    ))
+
+;; Keep insertion and tree construction separate from the lookup helpers.
+(def xa-ce-tree-src ()
+  '(
     ;; Internal: O(log N) AA-tree insertion + bottom-up skew/split of node nit+1 along saved path[0..depth).
     ;; Returns 0 ok or -1 if saved path or tree pointers are malformed.
     (def- ckpt_aa_commit_node ((idx (slice u8 mut)) (nit i64) (depth i64)) -> i64
