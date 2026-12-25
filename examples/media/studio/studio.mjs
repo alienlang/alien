@@ -321,12 +321,7 @@ function initStudioDom() {
   function resetPreview() {
     curDec = curRgba = lastEnc = null; $('download-btn').disabled = true; revokeDl();
     canvas.width = canvas.height = 1; ctx.clearRect(0, 0, 1, 1);
-    setTexts({
-      'meta-source': '--', 'meta-probe': '--', 'meta-dims': '--', 'meta-exif': '--', 'meta-mode': '--', 'meta-grade': '--',
-      'meta-summary-badge': 'None', 'meta-exif-bytes': 'None', 'meta-icc-bytes': 'None', 'meta-xmp-bytes': 'None', 'meta-xmp-preview': 'None',
-      'exif-detail': 'Detected orientation: --', 'thumb-detail': 'Scale: Full (1:1 native decode)', 'crop-detail': 'Crop: Full Frame',
-      'probe-badge': 'Probe: --', 'latency-badge': 'Decode: -- ms', 'enc-bytes': '--', 'enc-ratio': '--', 'enc-time': '--',
-    });
+    for (const el of document.querySelectorAll('[data-reset]')) el.textContent = el.dataset.reset;
   }
 
   function runEncode() {

@@ -5,7 +5,82 @@
 (module studio_html
   (export studio-index-html)
 
-  ;; Markup lines 1-50 of the page (part 1 of 4).
+  ;; One on-screen key; `hk` is its computer-keyboard shortcut ("" for none).
+  (def- key-html ((midi i64) (name str) (hk str)) -> str
+    (cat "<button type=\"button\" class=\"" (if (fx< (string-find name "#" 0) 0) "key" "key sharp")
+         "\" data-midi=\"" (str midi) "\"" (if (equal hk "") "" (cat " data-key=\"" hk "\""))
+         ">" name "</button>"))
+
+  ;; The C4..D5 keyboard (no whitespace between buttons, matching the inline layout).
+  (def- keyboard-keys () -> str
+    (cat (key-html 60 "C4" "a") (key-html 61 "C#4" "w") (key-html 62 "D4" "s") (key-html 63 "D#4" "e")
+         (key-html 64 "E4" "d") (key-html 65 "F4" "f") (key-html 66 "F#4" "t") (key-html 67 "G4" "g")
+         (key-html 68 "G#4" "y") (key-html 69 "A4" "h") (key-html 70 "A#4" "u") (key-html 71 "B4" "j")
+         (key-html 72 "C5" "k") (key-html 74 "D5" "")))
+
+  ;; One EQ band: gain readout, slider (center frequency in `data-freq`), and band name.
+  (def- eq-band ((label str) (freq i64)) -> str
+    (cat "<div class=\"eq-band\"><span>0dB</span><input type=\"range\" min=\"-12\" max=\"12\" step=\"0.5\""
+         " value=\"0\" autocomplete=\"off\" aria-label=\"EQ " label "\" data-freq=\"" (str freq) "\"><span>"
+         label "</span></div>"))
+
+  ;; Sequencer step buttons numbered from `i`; `ons` marks the initially armed steps.
+  (def- seq-steps ((notes (list i64)) (ons (list i64)) (i i64)) -> str
+    (if (null notes)
+      ""
+      (cat "<button type=\"button\" class=\"" (if (fx= (car ons) 1) "seq-step on" "seq-step")
+           "\" data-note=\"" (str (car notes)) "\">" (str i) "</button>"
+           (seq-steps (cdr notes) (cdr ons) (fx+ i 1)))))
+
+  ;; Node list of the routing table (creation order; `out` is the context destination).
+  (def- audio-graph-nodes () -> str
+    (cat "analyser:Analyser::fftSize=1024 master:Gain::gain=@p-master "
+         "hrtfMonoIn:Gain::channelCountMode=explicit,channelCount=1 hrtfDry:Gain hrtfWet:Gain "
+         "fxSendBus:Gain dryFx:Gain::gain=0.78 rvbWet:Gain::gain=@p-rvb-wet convWet:Gain::gain=@p-conv-wet "
+         "postFxBus:Gain mbDry:Gain mbWet:Gain srcBus:Gain preTapeBus:Gain preEqBus:Gain preHrtfBus:Gain "
+         "ladderDry:Gain ladderWet:Gain tapeDry:Gain tapeWet:Gain granDry:Gain granWet:Gain shimWet:Gain "
+         "synth64Gain:Gain fm4_synthGain:Gain::gain=0 wt_synthGain:Gain::gain=0 "
+         "voiceMicBus:Gain voiceBus:Gain::gain=0 bp:BiquadFilter::type=bandpass,frequency=720,Q=2.2 "
+         "gate:Gain::gain=0.25 lfo:Oscillator::frequency=1.6 ld:Gain::gain=0.22 "
+         "o1:Oscillator::type=sawtooth,frequency=155 o2:Oscillator::type=triangle,frequency=310 "
+         "far:Oscillator::type=sine,frequency=420 farGain:Gain::gain=0 ns:Noise "
+         "echoDelay:Delay:0.1:delayTime=0.012 echoGain:Gain::gain=0.55 aecMicMix:Gain "
+         "capValid:ConstantSource::offset=1 aecM:ChannelMerger:3 aecS:ChannelSplitter:2 "
+         "aecMicAnalyser:Analyser::fftSize=512 aecSendAnalyser:Analyser::fftSize=512 "
+         "nsOutAnalyser:Analyser::fftSize=512 w7VadAnalyser:Analyser::fftSize=256 "
+         "rnnVadAnalyser:Analyser::fftSize=256 voiceSink:Gain::gain=0 voiceMonGain:Gain::gain=0 "
+         "neuralNsMon:Gain::gain=0"))
+
+  ;; Hidden WebAudio routing table consumed by `buildGraph` in studio_app.mjs. Nodes are
+  ;; `name:Factory[:ctorArg[:prop=value,...]]` (`ctx.createFactory`, `Noise` is the LCG bed, `@id` reads a
+  ;; slider, sources are started); edges are `from>to[.param][:output[:input]]` over nodes or worklet keys.
+  (def- audio-graph () -> str
+    (cat "  <div id=\"audio-graph\" hidden data-nodes=\""
+         (audio-graph-nodes)
+         "\" data-edges=\""
+         "synth64>synth64Gain synth64Gain>srcBus fm4_synth>fm4_synthGain fm4_synthGain>srcBus "
+         "wt_synth>wt_synthGain wt_synthGain>srcBus "
+         "srcBus>ladderDry srcBus>zdf_ladder zdf_ladder>ladderWet ladderDry>preTapeBus ladderWet>preTapeBus "
+         "preTapeBus>tapeDry preTapeBus>tape_sat tape_sat>tapeWet tapeDry>preEqBus tapeWet>preEqBus "
+         "preEqBus>biquad8 biquad8>chorus chorus>pitch_shift "
+         "pitch_shift>granDry pitch_shift>granular granular>granWet granDry>preHrtfBus granWet>preHrtfBus "
+         "preHrtfBus>hrtfDry preHrtfBus>hrtfMonoIn hrtfMonoIn>binaural_hrtf binaural_hrtf>hrtfWet "
+         "hrtfDry>fxSendBus hrtfWet>fxSendBus fxSendBus>dryFx dryFx>postFxBus "
+         "fxSendBus>freeverb freeverb>rvbWet rvbWet>postFxBus "
+         "fxSendBus>convolver_1s convolver_1s>convWet convWet>postFxBus "
+         "fxSendBus>shimmer_delay shimmer_delay>shimWet shimWet>postFxBus "
+         "postFxBus>mbDry postFxBus>multiband_comp3 multiband_comp3>mbWet mbDry>master mbWet>master "
+         "master>analyser analyser>out "
+         "o1>bp o2>bp bp>gate gate>voiceBus ns>voiceBus lfo>ld ld>gate.gain far>farGain "
+         "voiceBus>voiceMicBus farGain>echoDelay echoDelay>echoGain voiceMicBus>aecMicMix echoGain>aecMicMix "
+         "aecMicMix>aecM:0:0 farGain>aecM:0:1 capValid>aecM:0:2 aecM>aec_dual aec_dual>aecS "
+         "aecMicMix>aecMicAnalyser aecS>aecSendAnalyser:1 aecS>ns_48k:1 aecS>w8b_neural_ns:1 "
+         "ns_48k>nsOutAnalyser ns_48k>vad_48k vad_48k>w7VadAnalyser ns_48k>rnn_vad rnn_vad>rnnVadAnalyser "
+         "ns_48k>voiceMonGain w8b_neural_ns>neuralNsMon voiceMonGain>out neuralNsMon>out "
+         "aecS>voiceSink:0 w8b_neural_ns>voiceSink w7VadAnalyser>voiceSink rnnVadAnalyser>voiceSink "
+         "voiceSink>out\"></div>\n"))
+
+  ;; Header, telemetry, and scope markup (part 1 of 4).
   (def- page-part1 () -> str
     (cat "<!doctype html>\n"
          "<html lang=\"en\">\n"
@@ -27,8 +102,8 @@
          "    </div>\n"
          "    <div class=\"controls-bar\">\n"
          "      <button id=\"btn-start\" class=\"btn btn-primary\" type=\"button\">Start Audio Engine</button>\n"
-         "      <button id=\"btn-arp\" class=\"btn\" type=\"button\" disabled>Auto-Arp: OFF</button>\n"
-         "      <button id=\"btn-mic\" class=\"btn\" type=\"button\" disabled>Live Mic: OFF</button>\n"
+         "      <button id=\"btn-arp\" class=\"btn\" type=\"button\" disabled data-on=\"Auto-Arp: ON\" data-off=\"Auto-Arp: OFF\" data-notes=\"60 64 67 71 72 67 64 62\">Auto-Arp: OFF</button>\n"
+         "      <button id=\"btn-mic\" class=\"btn\" type=\"button\" disabled data-on=\"Live Mic: ON\" data-off=\"Live Mic: OFF\">Live Mic: OFF</button>\n"
          "    </div>\n"
          "  </header>\n"
          "\n"
@@ -42,7 +117,7 @@
          "    <div class=\"metric\"><span class=\"k\">Worklet Quanta</span><strong id=\"m-cpu\">0 quanta</strong></div>\n"
          "    <div class=\"metric\"><span class=\"k\">Live Wasm32</span><strong id=\"m-rtf\">0 / 19</strong></div>\n"
          "    <div class=\"metric\"><span class=\"k\">Audio-Thread GC</span><strong id=\"m-gc\" class=\"ok\">0 collections</strong></div>\n"
-         "    <div class=\"metric\"><span class=\"k\">Convolver .wasm</span><strong id=\"m-conv-sz\">13.3 KB</strong></div>\n"
+         "    <div class=\"metric\"><span class=\"k\">Convolver .wasm</span><strong id=\"m-conv-sz\" data-badge=\"convolver_1s\">13.3 KB</strong></div>\n"
          "  </section>\n"
          "\n"
          "  <main class=\"grid\">\n"
@@ -58,134 +133,142 @@
          "    </section>\n"
          "\n"))
 
-  ;; Markup lines 51-100 of the page (part 2 of 4).
+  ;; Synth rack, analog FX, and EQ header markup (part 2 of 4).
   (def- page-part2 () -> str
     (cat "    <section class=\"card card-wide\">\n"
          "      <div class=\"card-head\">\n"
-         "        <h2>Modular Poly Synth Rack (W3 Synth64 / FM4 / Wavetable) <span class=\"badge\" id=\"b-synth\">--</span></h2>\n"
+         "        <h2>Modular Poly Synth Rack (W3 Synth64 / FM4 / Wavetable) <span class=\"badge\" id=\"b-synth\" data-badge=\"synth64\">--</span></h2>\n"
          "        <div class=\"inline-ctrls\">\n"
          "          <button class=\"btn btn-sm src-btn active\" data-src=\"synth64\" type=\"button\">W3 Synth64</button>\n"
          "          <button class=\"btn btn-sm src-btn\" data-src=\"fm4_synth\" type=\"button\">FM4 Synth</button>\n"
          "          <button class=\"btn btn-sm src-btn\" data-src=\"wt_synth\" type=\"button\">Wavetable 8F</button>\n"
          "          <label>Master <input id=\"p-master\" type=\"range\" min=\"0\" max=\"1\" step=\"0.01\" value=\"0.72\"></label>\n"
-         "          <label>Cutoff <input id=\"p-cutoff\" type=\"range\" min=\"180\" max=\"12000\" step=\"10\" value=\"3200\"></label>\n"
-         "          <label>Release <input id=\"p-release\" type=\"range\" min=\"0.05\" max=\"1.8\" step=\"0.05\" value=\"0.35\"></label>\n"
-         "          <label>WT Morph <input id=\"p-wt-morph\" type=\"range\" min=\"0\" max=\"7\" step=\"0.05\" value=\"2.0\"></label>\n"
+         "          <label>Cutoff <input id=\"p-cutoff\" data-group=\"synth\" type=\"range\" min=\"180\" max=\"12000\" step=\"10\" value=\"3200\"></label>\n"
+         "          <label>Release <input id=\"p-release\" data-group=\"synth\" type=\"range\" min=\"0.05\" max=\"1.8\" step=\"0.05\" value=\"0.35\"></label>\n"
+         "          <label>WT Morph <input id=\"p-wt-morph\" data-group=\"wt\" type=\"range\" min=\"0\" max=\"7\" step=\"0.05\" value=\"2.0\"></label>\n"
          "        </div>\n"
          "      </div>\n"
-         "      <div id=\"keyboard\" class=\"keyboard\" role=\"group\" aria-label=\"Polyphonic synthesizer keyboard\"></div>\n"
+         "      <div id=\"keyboard\" class=\"keyboard\" role=\"group\" aria-label=\"Polyphonic synthesizer keyboard\">"
+         (keyboard-keys)
+         "</div>\n"
          "      <div class=\"seq-bar\">\n"
-         "        <button id=\"btn-seq\" class=\"btn btn-sm\" type=\"button\" disabled>16-Step Seq: OFF</button>\n"
+         "        <button id=\"btn-seq\" class=\"btn btn-sm\" type=\"button\" disabled data-on=\"16-Step Seq: ON\" data-off=\"16-Step Seq: OFF\">16-Step Seq: OFF</button>\n"
          "        <label class=\"inline-range\">BPM <input id=\"p-bpm\" type=\"range\" min=\"70\" max=\"165\" step=\"1\" value=\"118\"> <span id=\"val-bpm\">118</span></label>\n"
          "        <button id=\"btn-export-wav\" class=\"btn btn-sm\" type=\"button\">Export WAV</button>\n"
          "        <button id=\"btn-export-flac\" class=\"btn btn-sm\" type=\"button\">Export FLAC</button>\n"
          "        <span id=\"export-status\" class=\"sub-note\">Pure-Alien Worker WAV/FLAC bounce</span>\n"
          "      </div>\n"
-         "      <div id=\"sequencer\" class=\"seq-grid\" role=\"group\" aria-label=\"16-step pattern sequencer\"></div>\n"
+         "      <div id=\"sequencer\" class=\"seq-grid\" role=\"group\" aria-label=\"16-step pattern sequencer\">"
+         (seq-steps (list 60 64 67 71 72 67 64 60 62 65 69 72 74 71 67 64)
+                    (list 1 0 0 1 0 0 1 0 1 0 1 0 0 1 0 1) 1)
+         "</div>\n"
          "    </section>\n"
          "\n"
          "    <section class=\"card\">\n"
          "      <div class=\"card-head\">\n"
          "        <h2>Analog &amp; Granular FX (ZDF Ladder, 31-Tap Tape, Cloud, Shimmer) <span class=\"badge\" id=\"b-p3fx\">--</span></h2>\n"
          "        <div class=\"inline-ctrls\">\n"
-         "          <button id=\"btn-bypass-ladder\" class=\"btn btn-sm\" type=\"button\">Ladder: Bypass</button>\n"
-         "          <button id=\"btn-bypass-tape\" class=\"btn btn-sm\" type=\"button\">Tape: Bypass</button>\n"
-         "          <button id=\"btn-bypass-gran\" class=\"btn btn-sm\" type=\"button\">Gran: Bypass</button>\n"
-         "          <button id=\"btn-bypass-shimmer\" class=\"btn btn-sm\" type=\"button\">Shimmer: Bypass</button>\n"
+         "          <button id=\"btn-bypass-ladder\" data-push=\"ladder\" data-on=\"Ladder: Active\" data-off=\"Ladder: Bypass\" class=\"btn btn-sm\" type=\"button\">Ladder: Bypass</button>\n"
+         "          <button id=\"btn-bypass-tape\" data-push=\"tape\" data-on=\"Tape: Active\" data-off=\"Tape: Bypass\" class=\"btn btn-sm\" type=\"button\">Tape: Bypass</button>\n"
+         "          <button id=\"btn-bypass-gran\" data-push=\"gran\" data-on=\"Gran: Active\" data-off=\"Gran: Bypass\" class=\"btn btn-sm\" type=\"button\">Gran: Bypass</button>\n"
+         "          <button id=\"btn-bypass-shimmer\" data-push=\"shimmer\" data-on=\"Shimmer: Active\" data-off=\"Shimmer: Bypass\" class=\"btn btn-sm\" type=\"button\">Shimmer: Bypass</button>\n"
          "        </div>\n"
          "      </div>\n"
          "      <div class=\"fx-stack\">\n"
-         "        <label>ZDF Ladder Cutoff (<span id=\"val-zdf-cut\">2400</span> Hz) <input id=\"p-zdf-cut\" type=\"range\" min=\"80\" max=\"14000\" step=\"20\" value=\"2400\"></label>\n"
-         "        <label>ZDF Ladder Reso (<span id=\"val-zdf-res\">1.80</span>) <input id=\"p-zdf-res\" type=\"range\" min=\"0\" max=\"3.8\" step=\"0.05\" value=\"1.80\"></label>\n"
-         "        <label>31-Tap Tape Drive (<span id=\"val-tape-drv\">2.2</span>) <input id=\"p-tape-drv\" type=\"range\" min=\"0.5\" max=\"6.0\" step=\"0.1\" value=\"2.2\"></label>\n"
-         "        <label>Granular Mix (<span id=\"val-gran-mix\">35</span>%) <input id=\"p-gran-mix\" type=\"range\" min=\"0\" max=\"1\" step=\"0.02\" value=\"0.35\"></label>\n"
-         "        <label>Shimmer Delay Wet (<span id=\"val-shim-wet\">30</span>%) <input id=\"p-shim-wet\" type=\"range\" min=\"0\" max=\"1\" step=\"0.02\" value=\"0.30\"></label>\n"
+         "        <label>ZDF Ladder Cutoff (<span id=\"val-zdf-cut\">2400</span> Hz) <input id=\"p-zdf-cut\" data-group=\"ladder\" data-out=\"val-zdf-cut\" type=\"range\" min=\"80\" max=\"14000\" step=\"20\" value=\"2400\"></label>\n"
+         "        <label>ZDF Ladder Reso (<span id=\"val-zdf-res\">1.80</span>) <input id=\"p-zdf-res\" data-group=\"ladder\" data-out=\"val-zdf-res\" data-dec=\"2\" type=\"range\" min=\"0\" max=\"3.8\" step=\"0.05\" value=\"1.80\"></label>\n"
+         "        <label>31-Tap Tape Drive (<span id=\"val-tape-drv\">2.2</span>) <input id=\"p-tape-drv\" data-group=\"tape\" data-out=\"val-tape-drv\" data-dec=\"1\" type=\"range\" min=\"0.5\" max=\"6.0\" step=\"0.1\" value=\"2.2\"></label>\n"
+         "        <label>Granular Mix (<span id=\"val-gran-mix\">35</span>%) <input id=\"p-gran-mix\" data-group=\"gran\" data-out=\"val-gran-mix\" data-scale=\"100\" type=\"range\" min=\"0\" max=\"1\" step=\"0.02\" value=\"0.35\"></label>\n"
+         "        <label>Shimmer Delay Wet (<span id=\"val-shim-wet\">30</span>%) <input id=\"p-shim-wet\" data-group=\"shimmer\" data-out=\"val-shim-wet\" data-scale=\"100\" type=\"range\" min=\"0\" max=\"1\" step=\"0.02\" value=\"0.30\"></label>\n"
          "      </div>\n"
          "    </section>\n"
          "\n"
          "    <section class=\"card\">\n"
          "      <div class=\"card-head\">\n"
-         "        <h2>W1 8-Band Parametric EQ <span class=\"badge\" id=\"b-eq\">--</span></h2>\n"
+         "        <h2>W1 8-Band Parametric EQ <span class=\"badge\" id=\"b-eq\" data-badge=\"biquad8\">--</span></h2>\n"
          "        <div class=\"inline-ctrls\">\n"
          "          <button id=\"btn-eq-flat\" class=\"btn btn-sm\" type=\"button\">Flat</button>\n"
-         "          <button id=\"btn-bypass-eq\" class=\"btn btn-sm active\" type=\"button\">Active</button>\n"
+         "          <button id=\"btn-bypass-eq\" data-push=\"eq\" data-on=\"Active\" data-off=\"Bypassed\" class=\"btn btn-sm active\" type=\"button\">Active</button>\n"
          "        </div>\n"))
 
-  ;; Markup lines 101-150 of the page (part 3 of 4).
+  ;; EQ, modulation, spatial, and reverb markup (part 3 of 4).
   (def- page-part3 () -> str
     (cat "      </div>\n"
-         "      <div id=\"eq-sliders\" class=\"eq-grid\"></div>\n"
+         "      <div id=\"eq-sliders\" class=\"eq-grid\">"
+         (eq-band "60Hz" 60) (eq-band "170Hz" 170) (eq-band "350Hz" 350) (eq-band "1kHz" 1000)
+         (eq-band "2.5kHz" 2500) (eq-band "5kHz" 5000) (eq-band "10kHz" 10000) (eq-band "14kHz" 14000)
+         "</div>\n"
          "    </section>\n"
          "\n"
          "    <section class=\"card\">\n"
          "      <div class=\"card-head\">\n"
-         "        <h2>Modulation &amp; Pitch Rack <span class=\"badge\" id=\"b-mod\">--</span></h2>\n"
+         "        <h2>Modulation &amp; Pitch Rack <span class=\"badge\" id=\"b-mod\" data-badge=\"chorus pitch_shift\">--</span></h2>\n"
          "        <div class=\"inline-ctrls\">\n"
-         "          <button id=\"btn-bypass-chorus\" class=\"btn btn-sm\" type=\"button\">Chorus: Bypass</button>\n"
-         "          <button id=\"btn-bypass-pitch\" class=\"btn btn-sm\" type=\"button\">Pitch: Bypass</button>\n"
+         "          <button id=\"btn-bypass-chorus\" data-push=\"chorus\" data-on=\"Chorus: Active\" data-off=\"Chorus: Bypass\" class=\"btn btn-sm\" type=\"button\">Chorus: Bypass</button>\n"
+         "          <button id=\"btn-bypass-pitch\" data-push=\"pitch\" data-on=\"Pitch: Active\" data-off=\"Pitch: Bypass\" class=\"btn btn-sm\" type=\"button\">Pitch: Bypass</button>\n"
          "        </div>\n"
          "      </div>\n"
          "      <div class=\"fx-stack\">\n"
-         "        <label>Chorus Rate (<span id=\"val-chorus-rate\">0.80</span> Hz) <input id=\"p-chorus-rate\" type=\"range\" min=\"0.05\" max=\"8.0\" step=\"0.05\" value=\"0.80\"></label>\n"
-         "        <label>Chorus Depth (<span id=\"val-chorus-depth\">3.0</span> ms) <input id=\"p-chorus-depth\" type=\"range\" min=\"0\" max=\"15\" step=\"0.5\" value=\"3.0\"></label>\n"
-         "        <label>Chorus Mix (<span id=\"val-chorus-mix\">45</span>%) <input id=\"p-chorus-mix\" type=\"range\" min=\"0\" max=\"1\" step=\"0.02\" value=\"0.45\"></label>\n"
-         "        <label>Phase-Vocoder Pitch (<span id=\"val-pitch\">1.00</span>x) <input id=\"p-pitch\" type=\"range\" min=\"0.5\" max=\"2.0\" step=\"0.05\" value=\"1.00\"></label>\n"
+         "        <label>Chorus Rate (<span id=\"val-chorus-rate\">0.80</span> Hz) <input id=\"p-chorus-rate\" data-group=\"chorus\" data-out=\"val-chorus-rate\" data-dec=\"2\" type=\"range\" min=\"0.05\" max=\"8.0\" step=\"0.05\" value=\"0.80\"></label>\n"
+         "        <label>Chorus Depth (<span id=\"val-chorus-depth\">3.0</span> ms) <input id=\"p-chorus-depth\" data-group=\"chorus\" data-out=\"val-chorus-depth\" data-dec=\"1\" type=\"range\" min=\"0\" max=\"15\" step=\"0.5\" value=\"3.0\"></label>\n"
+         "        <label>Chorus Mix (<span id=\"val-chorus-mix\">45</span>%) <input id=\"p-chorus-mix\" data-group=\"chorus\" data-out=\"val-chorus-mix\" data-scale=\"100\" type=\"range\" min=\"0\" max=\"1\" step=\"0.02\" value=\"0.45\"></label>\n"
+         "        <label>Phase-Vocoder Pitch (<span id=\"val-pitch\">1.00</span>x) <input id=\"p-pitch\" data-group=\"pitch\" data-out=\"val-pitch\" data-dec=\"2\" type=\"range\" min=\"0.5\" max=\"2.0\" step=\"0.05\" value=\"1.00\"></label>\n"
          "      </div>\n"
          "    </section>\n"
          "\n"
          "    <section class=\"card\">\n"
          "      <div class=\"card-head\">\n"
-         "        <h2>3D Binaural HRTF &amp; 3-Band LR4 Master <span class=\"badge\" id=\"b-spatial\">--</span></h2>\n"
+         "        <h2>3D Binaural HRTF &amp; 3-Band LR4 Master <span class=\"badge\" id=\"b-spatial\" data-badge=\"binaural_hrtf multiband_comp3\">--</span></h2>\n"
          "        <div class=\"inline-ctrls\">\n"
-         "          <button id=\"btn-bypass-hrtf\" class=\"btn btn-sm\" type=\"button\">HRTF: Bypass</button>\n"
-         "          <button id=\"btn-bypass-mbcomp\" class=\"btn btn-sm active\" type=\"button\">Comp3: Active</button>\n"
+         "          <button id=\"btn-bypass-hrtf\" data-push=\"hrtf\" data-on=\"HRTF: Active\" data-off=\"HRTF: Bypass\" class=\"btn btn-sm\" type=\"button\">HRTF: Bypass</button>\n"
+         "          <button id=\"btn-bypass-mbcomp\" data-push=\"mbcomp\" data-on=\"Comp3: Active\" data-off=\"Comp3: Bypass\" class=\"btn btn-sm active\" type=\"button\">Comp3: Active</button>\n"
          "        </div>\n"
          "      </div>\n"
          "      <div class=\"fx-stack\">\n"
-         "        <label>Binaural Azimuth (<span id=\"val-az\">0</span>&deg;) <input id=\"p-az\" type=\"range\" min=\"-180\" max=\"180\" step=\"15\" value=\"0\"></label>\n"
+         "        <label>Binaural Azimuth (<span id=\"val-az\">0</span>&deg;) <input id=\"p-az\" data-group=\"hrtf\" data-out=\"val-az\" type=\"range\" min=\"-180\" max=\"180\" step=\"15\" value=\"0\"></label>\n"
          "        <label>Binaural Elevation (<span id=\"val-el\">0</span>&deg;) <input id=\"p-el\" type=\"range\" min=\"-30\" max=\"60\" step=\"15\" value=\"0\"></label>\n"
-         "        <label>LR4 Comp Drive (<span id=\"val-mbcomp\">35</span>%) <input id=\"p-mbcomp\" type=\"range\" min=\"0\" max=\"1\" step=\"0.02\" value=\"0.35\"></label>\n"
-         "        <label>LR4 Comp Threshold (<span id=\"val-mbthr\">0.45</span>) <input id=\"p-mbthr\" type=\"range\" min=\"0.08\" max=\"0.95\" step=\"0.01\" value=\"0.45\"></label>\n"
+         "        <label>LR4 Comp Drive (<span id=\"val-mbcomp\">35</span>%) <input id=\"p-mbcomp\" data-group=\"mbcomp\" data-out=\"val-mbcomp\" data-scale=\"100\" type=\"range\" min=\"0\" max=\"1\" step=\"0.02\" value=\"0.35\"></label>\n"
+         "        <label>LR4 Comp Threshold (<span id=\"val-mbthr\">0.45</span>) <input id=\"p-mbthr\" data-group=\"mbcomp\" data-out=\"val-mbthr\" data-dec=\"2\" type=\"range\" min=\"0.08\" max=\"0.95\" step=\"0.01\" value=\"0.45\"></label>\n"
          "      </div>\n"
          "    </section>\n"
          "\n"
          "    <section class=\"card\">\n"
          "      <div class=\"card-head\">\n"
-         "        <h2>W5 Freeverb &amp; W4 1s Stereo Convolver <span class=\"badge\" id=\"b-conv\">--</span></h2>\n"
-         "        <button id=\"btn-bypass-fx\" class=\"btn btn-sm active\" type=\"button\">Active</button>\n"
+         "        <h2>W5 Freeverb &amp; W4 1s Stereo Convolver <span class=\"badge\" id=\"b-conv\" data-badge=\"convolver_1s\">--</span></h2>\n"
+         "        <button id=\"btn-bypass-fx\" data-push=\"reverb convmix\" data-on=\"Active\" data-off=\"Bypassed\" class=\"btn btn-sm active\" type=\"button\">Active</button>\n"
          "      </div>\n"
          "      <div class=\"fx-stack\">\n"
-         "        <label>Freeverb Room <input id=\"p-rvb-room\" type=\"range\" min=\"0.1\" max=\"0.96\" step=\"0.01\" value=\"0.78\"></label>\n"
-         "        <label>Freeverb Damp <input id=\"p-rvb-damp\" type=\"range\" min=\"0.05\" max=\"0.95\" step=\"0.01\" value=\"0.35\"></label>\n"
-         "        <label>Freeverb Wet <input id=\"p-rvb-wet\" type=\"range\" min=\"0\" max=\"1\" step=\"0.01\" value=\"0.28\"></label>\n"
+         "        <label>Freeverb Room <input id=\"p-rvb-room\" data-group=\"reverb\" type=\"range\" min=\"0.1\" max=\"0.96\" step=\"0.01\" value=\"0.78\"></label>\n"
+         "        <label>Freeverb Damp <input id=\"p-rvb-damp\" data-group=\"reverb\" type=\"range\" min=\"0.05\" max=\"0.95\" step=\"0.01\" value=\"0.35\"></label>\n"
+         "        <label>Freeverb Wet <input id=\"p-rvb-wet\" data-group=\"reverb\" type=\"range\" min=\"0\" max=\"1\" step=\"0.01\" value=\"0.28\"></label>\n"
          "        <div class=\"ir-row\">\n"
          "          <span>1s Dynamic KTable IR:</span>\n"
          "          <button class=\"btn btn-sm ir-btn active\" data-ir=\"hall\" type=\"button\">Concert Hall</button>\n"
          "          <button class=\"btn btn-sm ir-btn\" data-ir=\"plate\" type=\"button\">Studio Plate</button>\n"
          "          <button class=\"btn btn-sm ir-btn\" data-ir=\"chamber\" type=\"button\">Wood Chamber</button>\n"))
 
-  ;; Markup lines 151-196 of the page (part 4 of 4).
+  ;; Convolver, Voice Lab, footer, routing table, and script markup (part 4 of 4).
   (def- page-part4 () -> str
     (cat "        </div>\n"
-         "        <label>Convolver Wet <input id=\"p-conv-wet\" type=\"range\" min=\"0\" max=\"1\" step=\"0.01\" value=\"0.22\"></label>\n"
+         "        <label>Convolver Wet <input id=\"p-conv-wet\" data-group=\"convmix\" type=\"range\" min=\"0\" max=\"1\" step=\"0.01\" value=\"0.22\"></label>\n"
          "      </div>\n"
          "    </section>\n"
          "\n"
          "    <section class=\"card card-wide\">\n"
          "      <div class=\"card-head\">\n"
-         "        <h2>Voice, Neural Denoise (W8b RNNoise) &amp; RFC 6716 Opus Lab <span class=\"badge\" id=\"b-voice\">--</span></h2>\n"
+         "        <h2>Voice, Neural Denoise (W8b RNNoise) &amp; RFC 6716 Opus Lab <span class=\"badge\" id=\"b-voice\" data-badge=\"rnn_vad\" data-prefix=\"RNN-VAD \">--</span></h2>\n"
          "        <div class=\"inline-ctrls\">\n"
-         "          <button id=\"btn-voice-run\" class=\"btn btn-sm\" type=\"button\" disabled>Voice Test: OFF</button>\n"
-         "          <button id=\"btn-voice-mon\" class=\"btn btn-sm\" type=\"button\" disabled>Monitor: OFF</button>\n"
-         "          <button id=\"btn-neural-ns\" class=\"btn btn-sm active\" type=\"button\">Neural Denoise: ON</button>\n"
+         "          <button id=\"btn-voice-run\" class=\"btn btn-sm\" type=\"button\" disabled data-on=\"Voice Test: ON\" data-off=\"Voice Test: OFF\">Voice Test: OFF</button>\n"
+         "          <button id=\"btn-voice-mon\" class=\"btn btn-sm\" type=\"button\" disabled data-on=\"Monitor: ON\" data-off=\"Monitor: OFF\">Monitor: OFF</button>\n"
+         "          <button id=\"btn-neural-ns\" class=\"btn btn-sm active\" type=\"button\" data-on=\"Neural Denoise: ON\" data-off=\"Neural Denoise: OFF\">Neural Denoise: ON</button>\n"
          "        </div>\n"
          "      </div>\n"
          "      <div class=\"fx-stack\">\n"
          "        <div class=\"toggle-row\">\n"
-         "          <label class=\"check-label\"><input id=\"t-ns\" type=\"checkbox\" checked> W8 Noise Suppressor</label>\n"
+         "          <label class=\"check-label\"><input id=\"t-ns\" data-group=\"ns\" type=\"checkbox\" checked> W8 Noise Suppressor</label>\n"
          "          <label class=\"check-label\"><input id=\"t-aec\" type=\"checkbox\" checked> W9 Dual-Filter AEC</label>\n"
          "          <label class=\"check-label\"><input id=\"t-vad\" type=\"checkbox\" checked> W7 &amp; Neural RNN-VAD</label>\n"
-         "          <label class=\"inline-range\">NS Level <input id=\"p-ns-level\" type=\"range\" min=\"0\" max=\"3\" step=\"1\" value=\"2\"></label>\n"
+         "          <label class=\"inline-range\">NS Level <input id=\"p-ns-level\" data-group=\"ns\" type=\"range\" min=\"0\" max=\"3\" step=\"1\" value=\"2\"></label>\n"
          "        </div>\n"
          "        <div class=\"ir-row\">\n"
          "          <span>RFC 6716 Opus Audition (Worker Wasm):</span>\n"
@@ -209,6 +292,7 @@
          "    <span><a href=\"../\">Alien Home</a> | <a href=\"../desktop/\">AlienOS Desktop</a> | <a href=\"../games/\">AlienGames</a></span>\n"
          "  </footer>\n"
          "\n"
+         (audio-graph)
          "  <script type=\"module\" src=\"./studio_app.mjs\"></script>\n"
          "</body>\n"
          "</html>\n"))

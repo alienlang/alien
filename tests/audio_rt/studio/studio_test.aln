@@ -826,13 +826,73 @@
     "assert(Math.abs(app.computeRms(mbuf) - 0.25) < 1e-6, 'core retry recovery');\n"
     "console.log('[OK] studio_core_wasm: 0-import ' + wasmBytes.length + 'B, conv375=' + cvMs.toFixed(1) + 'ms, spans/diff/zero-leak/swap/manifest/retry verified');\n"))
 
+;; Emit Part 3 of the Node.js verification harness: `studio_control_plan` / `studio_meter_frame` parity with
+;; reference formulas, and consistency of the `data-*` bindings and routing table in the generated page.
+(def- studio-control-plan-node-src () -> str
+  (cat
+    "const near = (got, want, m) => assert(JSON.stringify(got.length) === JSON.stringify(want.length) && want.every((r, i) => r.every((v, k) => Math.abs(got[i][k] - v) < 1e-9)), m + ': ' + JSON.stringify(got));\n"
+    "const P = (t, id, v) => [0, t, id, v], R = (n, v) => [1, n, 0, v];\n"
+    "const cl = (v, lo, hi) => Math.max(lo, Math.min(hi, v));\n"
+    "near(app.controlPlan('synth', 2400, 0.3), [P(0, 128, cl(Math.tan(Math.PI * 2400 / 48000), 0.01, 1.5)), P(0, 133, cl(1 / (0.3 * 48000 * 0.05), 1e-4, 1))], 'synth plan');\n"
+    "for (const off of [0, 1]) {\n"
+    "  near(app.controlPlan('chorus', 1.2, 4, 0.5, off), [P(11, 0, 1.2), P(11, 1, 4), P(11, 4, off ? 0 : 0.5)], 'chorus plan');\n"
+    "  near(app.controlPlan('pitch', 1.45, 0, 0, off), [P(9, 0, off ? 1 : 1.45)], 'pitch plan');\n"
+    "  near(app.controlPlan('mbcomp', 0.7, 0.33, 0, off), [0, 5, 10].flatMap((b) => [P(10, b, 0.33), P(10, b + 1, 1 + 0.7 * 7), P(10, b + 4, 1 + 0.7 * 1.2)]).concat([R(2, off), R(3, 1 - off)]), 'mbcomp plan');\n"
+    "  near(app.controlPlan('reverb', 0.5, 0.6, 0.44, off), [P(2, 0, 0.5), P(2, 1, 0.6), P(2, 2, 0.44), P(2, 3, 0), R(4, off ? 0 : 0.44)], 'reverb plan');\n"
+    "  near(app.controlPlan('convmix', 0.51, 0, 0, off), [R(5, off ? 0 : 0.51)], 'convmix plan');\n"
+    "  near(app.controlPlan('ladder', 900, 2.5, 0, off), [R(6, off), R(7, 1 - off), P(16, 0, 900), P(16, 1, 2.5)], 'ladder plan');\n"
+    "  near(app.controlPlan('tape', 4.1, 0, 0, off), [R(8, off), R(9, 1 - off), P(17, 0, 4.1)], 'tape plan');\n"
+    "  near(app.controlPlan('gran', 0.56, 0, 0, off), [R(10, 1 - (off ? 0 : 0.56) * 0.5), R(11, off ? 0 : 0.56)], 'gran plan');\n"
+    "  near(app.controlPlan('shimmer', 0.66, 0, 0, off), [R(12, off ? 0 : 0.66)], 'shimmer plan');\n"
+    "  for (let az = -180; az <= 180; az += 7.5) near(app.controlPlan('hrtf', az, 0, 0, off), [P(8, 0, ((Math.round((az + 180) / 15) % 24) + 24) % 24), R(0, off), R(1, 1 - off)], 'hrtf plan az=' + az);\n"
+    "}\n"
+    "near(app.controlPlan('ns', 1, 3), [P(4, 0, 3)], 'ns on'); near(app.controlPlan('ns', 0, 3), [P(4, 0, 0)], 'ns off');\n"
+    "near(app.controlPlan('wt', 5.5), [P(14, 16, 5.5)], 'wt plan');\n"
+    "for (let f = 0; f < 16; f++) {\n"
+    "  const test = f & 1, mic = f & 2, mon = f & 4 ? 0.35 : 0, neural = f & 8;\n"
+    "  near(app.controlPlan('voice', 0, 0, 0, f), [R(13, test && !mic ? 0.85 : 0), R(14, test || mic ? 0.35 : 0), R(16, neural ? mon : 0), R(15, neural ? 0 : mon)], 'voice plan f=' + f);\n"
+    "}\n"
+    "const nv = (t, n, midi, dt, gate) => [P(t, midi % n, dt), P(t, n + (midi % n), gate)];\n"
+    "for (const midi of [0, 60, 67, 74, 127]) {\n"
+    "  const dt = cl((440 * Math.pow(2, (midi - 69) / 12)) / 48000, 1e-5, 0.45);\n"
+    "  near(app.controlPlan('note', midi, 0, 0, 1), [...nv(0, 64, midi, dt, 0), ...nv(13, 8, midi, dt, 0), ...nv(14, 8, midi, dt, 0)], 'note off reaches all synths ' + midi);\n"
+    "  [[0, 64], [13, 8], [14, 8]].forEach(([t, n], src) => near(app.controlPlan('note', midi, 1.7, 0, src), nv(t, n, midi, dt, 1), 'note on source ' + src));\n"
+    "}\n"
+    "throws(() => app.controlPlan('bogus'), 'unknown control group fails closed');\n"
+    "throws(() => app.controlPlan('synth', NaN, 1), 'non-finite control value fails closed');\n"
+    "const db = app.computeDbReduction(0.5, 0.1), dn = app.computeDbReduction(0.1, 0.05);\n"
+    "near([app.meterFrame(7, 0.5, 2, 0.5, 0.1, 0.05)], [[50, 100, db / 55 * 100, dn / 30 * 100, db, dn]], 'meter frame');\n"
+    "near([app.meterFrame(0, 0.5, 2, 0.5, 0.1, 0.05)], [[0, 0, 0, 0, 0, 0]], 'meters disabled');\n"
+    "near([app.meterFrame(1, NaN, -1, 0.5, 0.1, 0.05)], [[0, 0, 0, 0, 0, 0]], 'meter non-finite VAD');\n"
+    "// Out-of-domain finite control inputs must fail closed (-1) without writing to the output buffer.\n"
+    "const ce2 = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {}).exports; ce2.alien_lib_init();\n"
+    "const sp = Number(ce2.alien_wasm_alloc(512)), sv = new Uint8Array(ce2.memory.buffer, sp, 512); sv.fill(0xa5);\n"
+    "for (const args of [[0n, 9e307, 0.3, 0, 0n, 48000], [0n, 1e307, 0.3, 0, 0n, 1e-10], [4n, 5e307, 0.3, 0, 0n, 48000], [3n, 1e30, 0, 0, 0n, 48000], [3n, -1.73e19, 0, 0, 0n, 48000], [14n, 1e30, 1, 0, 0n, 48000], [14n, -1.16e18, 1, 0, 0n, 48000]]) {\n"
+    "  assert(Number(ce2.studio_control_plan(...args, sp, 512n)) === -1, 'out-of-domain rejected: ' + args.join(','));\n"
+    "  assert(new Uint8Array(ce2.memory.buffer, sp, 512).every((b) => b === 0xa5), 'out buffer untouched on reject');\n"
+    "}\n"
+    "ce2.alien_wasm_free(sp, 512);\n"
+    "// Every data-* binding and routing-table endpoint in the generated page resolves.\n"
+    "const page = fs.readFileSync(path.join(sdir, 'index.html'), 'utf8');\n"
+    "const attr = (n) => [...page.matchAll(new RegExp(' ' + n + '=\"([^\"]*)\"', 'g'))].map((m) => m[1]);\n"
+    "for (const g of attr('data-group').concat(attr('data-push').join(' ').split(' ').filter((g) => g !== 'eq'))) app.controlPlan(g);\n"
+    "for (const k of attr('data-badge').join(' ').split(' ')) assert(app.STUDIO_MODULE_KEYS.includes(k), 'badge key ' + k);\n"
+    "const nodes = attr('data-nodes')[0].split(' ').map((n) => n.split(':')[0]), known = new Set([...nodes, ...app.STUDIO_MODULE_KEYS, 'out']);\n"
+    "assert(new Set(nodes).size === nodes.length && nodes.every((n) => !app.STUDIO_MODULE_KEYS.includes(n)), 'routing node names unique');\n"
+    "const edges = attr('data-edges')[0].split(' ');\n"
+    "for (const e of edges) for (const end of e.split(':')[0].split('>')) assert(known.has(end.split('.')[0]), 'routing endpoint ' + e);\n"
+    "for (const k of app.STUDIO_MODULE_KEYS) assert(edges.some((e) => e.includes('>' + k) || e.startsWith(k + '>')), 'module routed: ' + k);\n"
+    "assert(attr('data-midi').length === 14 && attr('data-key').length === 13 && attr('data-freq').length === 8 && attr('data-note').length === 16, 'static control counts');\n"
+    "console.log('[OK] studio_control_plan: param/ramp/note/meter parity + page bindings + routing table verified');\n"))
+
 ;; Verify the built `studio_core.wasm` and `studio_app.mjs` contracts live in Node.js.
 (def- test-studio-core-wasm ((tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
   (if-some (node-bin (sh/which "node"))
     (if (equal node-bin "")
       (progn (print "[SKIP] studio_test: node not found on PATH for studio_core_wasm check") 0)
       (let* ((hp (sh/path-join tdir "studio_core_verify.mjs"))
-             (_w (write-file hp (cat (studio-core-dsp-node-src sdir) (studio-core-resilience-node-src))))
+             (_w (write-file hp (cat (studio-core-dsp-node-src sdir) (studio-core-resilience-node-src)
+                                 (studio-control-plan-node-src))))
              (rn (sh/exec-cmd (list node-bin hp) ""))
              (on (s/trim (at rn 1)))
              (en (s/trim (at rn 2))))

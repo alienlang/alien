@@ -2,7 +2,8 @@
 ;;; engine for AlienAudio DSP Studio (0 Wasm imports, compiled via `--target wasm32-web --lib`).
 ;;; Owns Jury-stable EQ biquad design, Schur-Cohn admissibility, 256-point radix-2 FFT,
 ;;; 8x256 band-limited wavetable atlas, 4x(nParts*132) partitioned convolver IR synthesis,
-;;; 24-dir spherical-head binaural HRTF atlas synthesis, RMS/dB metering, and demo PCM chord synth.
+;;; 24-dir spherical-head binaural HRTF atlas synthesis, RMS/dB metering, demo PCM chord synth, and the
+;;; studio control plan (UI slider/bypass/note state -> worklet parameter and gain-ramp records).
 
 (import ml.math_pure :as m)
 
@@ -28,7 +29,7 @@
     (if ok 1 0)))
 
 ;; Write 5 f64 biquad coefficients into linear memory at `out-ptr + off`.
-(def- wr-biquad5 ((out-ptr any) (off i64) (b0 f64) (b1 f64) (b2 f64) (a1 f64) (a2 f64)) -> i64 !ffi
+(def- wr-biquad5 ((out-ptr int) (off i64) (b0 f64) (b1 f64) (b2 f64) (a1 f64) (a2 f64)) -> i64 !ffi
   (ffi-write-f64 out-ptr off b0)
   (ffi-write-f64 out-ptr (fx+ off 8) b1)
   (ffi-write-f64 out-ptr (fx+ off 16) b2)
@@ -37,7 +38,7 @@
   0)
 
 ;; Compute Jury-stable 5-coeff EQ biquad into `out-ptr + off` (sanitizing bad/non-finite args to unity).
-(def- peaking-coeffs-at ((freq f64) (sr f64) (gain-db f64) (q f64) (out-ptr any) (off i64)) -> i64 !ffi
+(def- peaking-coeffs-at ((freq f64) (sr f64) (gain-db f64) (q f64) (out-ptr int) (off i64)) -> i64 !ffi
   (let ((pi 3.141592653589793) (ln10 2.302585092994046))
     (if (or (not (f64-finite-p freq)) (not (f64-finite-p sr))
             (not (f64-finite-p gain-db)) (not (f64-finite-p q))
@@ -76,11 +77,11 @@
 
 ;; Verify caller-supplied Wasm exchange pointer and byte span against required byte count.
 ;; Callers must allocate buffers via `alien_wasm_alloc(bytes)` and release via `alien_wasm_free(ptr, bytes)`.
-(def- span-ok? ((ptr any) (avail i64) (need i64)) -> bool
+(def- span-ok? ((ptr int) (avail i64) (need i64)) -> bool
   (and (not (ffi-ptr-null? ptr)) (fx> need 0) (fx>= avail need) (fx<= avail 2147483647)))
 
 ;; Exported entry: compute 5-coeff peaking EQ (40 bytes) into `out-ptr` with strict bounds checks.
-(def studio-peaking-coeffs ((freq f64) (sr f64) (gain-db f64) (q f64) (out-ptr any) (out-bytes i64)) -> i64 !ffi
+(def studio-peaking-coeffs ((freq f64) (sr f64) (gain-db f64) (q f64) (out-ptr int) (out-bytes i64)) -> i64 !ffi
   (if (or (not (span-ok? out-ptr out-bytes 40))
           (not (f64-finite-p freq)) (not (f64-finite-p sr))
           (not (f64-finite-p gain-db)) (not (f64-finite-p q))
@@ -93,7 +94,7 @@
   (case i (0 60.0) (1 170.0) (2 350.0) (3 1000.0) (4 2500.0) (5 5000.0) (6 10000.0) (else 14000.0)))
 
 ;; Fill all 8 EQ bands (40 f64s) into `out-ptr` reading optional `gains-ptr`.
-(def- eq-bank-loop ((gains-ptr any) (has-g i64) (sr f64) (out-ptr any) (i i64)) -> i64 !ffi
+(def- eq-bank-loop ((gains-ptr int) (has-g i64) (sr f64) (out-ptr int) (i i64)) -> i64 !ffi
   (if (fx>= i 8)
     0
     (let* ((g (if (and (not (fx= has-g 0)) (not (ffi-ptr-null? gains-ptr)))
@@ -103,8 +104,8 @@
       (eq-bank-loop gains-ptr has-g sr out-ptr (fx+ i 1)))))
 
 ;; Exported entry: build 40-coeff Float64 biquad8 bank image (320 bytes) at `out-ptr`.
-(def studio-eq-bank ((gains-ptr any) (gains-bytes i64) (has-g i64) (sr f64)
-                     (out-ptr any) (out-bytes i64)) -> i64 !ffi
+(def studio-eq-bank ((gains-ptr int) (gains-bytes i64) (has-g i64) (sr f64)
+                     (out-ptr int) (out-bytes i64)) -> i64 !ffi
   (if (or (not (span-ok? out-ptr out-bytes 320))
           (not (f64-finite-p sr)) (not (f64> sr 0.0))
           (and (not (fx= has-g 0)) (not (span-ok? gains-ptr gains-bytes 64))))
@@ -167,7 +168,7 @@
   (fft256-stages (fft256-bitrev z 0) 2))
 
 ;; Load `(re-ptr, im-ptr)` (256 f64 each) into interleaved 512-element `!f64-vec`.
-(def- load-cplx256 ((re-ptr any) (im-ptr any) (i i64) (dst !f64-vec)) -> !f64-vec !ffi
+(def- load-cplx256 ((re-ptr int) (im-ptr int) (i i64) (dst !f64-vec)) -> !f64-vec !ffi
   (if (fx>= i 256)
     dst
     (let* ((k (fxshl i 1)) (o (fx* i 8))
@@ -176,7 +177,7 @@
       (load-cplx256 re-ptr im-ptr (fx+ i 1) d2))))
 
 ;; Store interleaved 512-element `f64-vec` back into `(re-ptr, im-ptr)`.
-(def- store-cplx256 ((re-ptr any) (im-ptr any) (src f64-vec) (i i64)) -> i64 !ffi
+(def- store-cplx256 ((re-ptr int) (im-ptr int) (src f64-vec) (i i64)) -> i64 !ffi
   (if (fx>= i 256)
     0
     (let ((k (fxshl i 1)) (o (fx* i 8)))
@@ -185,7 +186,7 @@
       (store-cplx256 re-ptr im-ptr src (fx+ i 1)))))
 
 ;; Exported entry: in-place 256-point forward FFT over linear-memory `(re-ptr, im-ptr)` (2048 B each).
-(def studio-fft256 ((re-ptr any) (re-bytes i64) (im-ptr any) (im-bytes i64)) -> i64 !ffi
+(def studio-fft256 ((re-ptr int) (re-bytes i64) (im-ptr int) (im-bytes i64)) -> i64 !ffi
   (if (or (not (span-ok? re-ptr re-bytes 2048)) (not (span-ok? im-ptr im-bytes 2048)))
     -1
     (let* (((z0 !f64-vec) (load-cplx256 re-ptr im-ptr 0 (f64-vec-make 512 0.0)))
@@ -206,7 +207,7 @@
       (wt-harm-sum f ph (fx+ h 1) max-h (if (f64= w 0.0) acc (f64+ acc (f64* w (m/sin (f64* (f64 h) ph)))))))))
 
 ;; Fill wavetable atlas samples `idx = 0..2047` into `out-f32-ptr`.
-(def- wt-fill-loop ((out-ptr any) (f i64) (i i64)) -> i64 !ffi
+(def- wt-fill-loop ((out-ptr int) (f i64) (i i64)) -> i64 !ffi
   (cond
     ((fx>= f 8) 0)
     ((fx>= i 256) (wt-fill-loop out-ptr (fx+ f 1) 0))
@@ -217,11 +218,11 @@
        (wt-fill-loop out-ptr f (fx+ i 1))))))
 
 ;; Exported entry: fill 2048-float (8192-byte) band-limited wavetable atlas into `out-ptr`.
-(def studio-build-wavetable ((out-ptr any) (out-bytes i64)) -> i64 !ffi
+(def studio-build-wavetable ((out-ptr int) (out-bytes i64)) -> i64 !ffi
   (if (not (span-ok? out-ptr out-bytes 8192)) -1 (wt-fill-loop out-ptr 0 0)))
 
 ;; Pack 129 FFT bins from interleaved linear `z` for partition `p` into transposed linear memory.
-(def- pack-part-bins ((out-ptr any) (re-off i64) (im-off i64) (n-parts i64) (p i64)
+(def- pack-part-bins ((out-ptr int) (re-off i64) (im-off i64) (n-parts i64) (p i64)
                       (z !f64-vec) (j i64)) -> !f64-vec !ffi
   (if (fx>= j 33)
     z
@@ -230,7 +231,7 @@
       (pack-part-bins out-ptr re-off im-off n-parts p z1 (fx+ j 1)))))
 
 ;; Pack up to 4 lanes of bin group `j` (`k <= 128`, zeroing imaginary DC/Nyquist).
-(def- pack-part-lanes ((out-ptr any) (re-off i64) (im-off i64) (joff i64) (k0 i64)
+(def- pack-part-lanes ((out-ptr int) (re-off i64) (im-off i64) (joff i64) (k0 i64)
                        (z !f64-vec) (ln i64)) -> !f64-vec !ffi
   (if (fx>= ln 4)
     z
@@ -252,7 +253,7 @@
       (load-part128-z src base stride (fx+ i 1) z1))))
 
 ;; FFT and transpose-pack all `n-parts` partitions of `src` (strided by `stride`, starting at `ch-off`).
-(def- pack-chan-parts ((src f64-vec) (ch-off i64) (stride i64) (out-ptr any) (re-off i64) (im-off i64)
+(def- pack-chan-parts ((src f64-vec) (ch-off i64) (stride i64) (out-ptr int) (re-off i64) (im-off i64)
                        (n-parts i64) (p i64) (z !f64-vec)) -> !f64-vec !ffi
   (if (fx>= p n-parts)
     z
@@ -292,7 +293,7 @@
 
 ;; Exported entry: synthesize 4 transposed convolver KTables (`4 * n-parts * 132` f32s) at `out-ptr`.
 ;; `kind-id`: 0 = hall, 1 = plate, 2 = chamber. Fails closed (`-1`) on invalid bounds or short `out-bytes`.
-(def studio-build-convolver ((kind-id i64) (sr f64) (n-parts i64) (out-ptr any) (out-bytes i64)) -> i64 !ffi
+(def studio-build-convolver ((kind-id i64) (sr f64) (n-parts i64) (out-ptr int) (out-bytes i64)) -> i64 !ffi
   (if (or (fx< kind-id 0) (fx> kind-id 2) (fx<= n-parts 0) (fx> n-parts 2048)
           (not (f64-finite-p sr)) (not (f64> sr 0.0))
           (not (span-ok? out-ptr out-bytes (fx* (fx* n-parts 528) 4))))
@@ -340,7 +341,7 @@
       (hrtf-shadow-pass (f64-vec-set v i y) (fx+ i 1) tlen inv a y))))
 
 ;; Synthesize and pack all `n-dirs` directions of the spherical-head HRTF atlas into `out-ptr`.
-(def- hrtf-dir-loop ((out-ptr any) (d i64) (n-dirs i64) (n-parts i64) (sr f64)
+(def- hrtf-dir-loop ((out-ptr int) (d i64) (n-dirs i64) (n-parts i64) (sr f64)
                      (cos-el f64) (base-dly f64) (z !f64-vec)) -> i64 !ffi
   (if (fx>= d n-dirs)
     0
@@ -367,7 +368,7 @@
 
 ;; Exported entry: build `n-dirs * n-parts * 528` float HRTF atlas at `out-ptr` with span check.
 (def studio-build-hrtf ((n-dirs i64) (n-parts i64) (sr f64) (elev-deg f64)
-                        (out-ptr any) (out-bytes i64)) -> i64 !ffi
+                        (out-ptr int) (out-bytes i64)) -> i64 !ffi
   (if (or (fx<= n-dirs 0) (fx> n-dirs 128) (fx<= n-parts 0) (fx> n-parts 64)
           (not (f64-finite-p sr)) (not (f64> sr 0.0)) (not (f64-finite-p elev-deg)))
     -1
@@ -384,14 +385,14 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Accumulate squared finite f32 samples at `in-ptr[0..n)`.
-(def- rms-loop ((in-ptr any) (i i64) (n i64) (acc f64)) -> f64 !ffi
+(def- rms-loop ((in-ptr int) (i i64) (n i64) (acc f64)) -> f64 !ffi
   (if (fx>= i n)
     acc
     (let ((v (ffi-read-f32 in-ptr (fx* i 4))))
       (rms-loop in-ptr (fx+ i 1) n (if (f64-finite-p v) (f64+ acc (f64* v v)) acc)))))
 
 ;; Exported entry: compute RMS of `n` f32 samples at `in-ptr` (returns `-1.0` on null/short span).
-(def studio-compute-rms ((in-ptr any) (in-bytes i64) (n i64)) -> f64 !ffi
+(def studio-compute-rms ((in-ptr int) (in-bytes i64) (n i64)) -> f64 !ffi
   (if (or (fx<= n 0) (fx> n 16777216) (not (span-ok? in-ptr in-bytes (fx* n 4))))
     -1.0
     (f64sqrt (f64/ (rms-loop in-ptr 0 n 0.0) (f64 n)))))
@@ -406,7 +407,7 @@
       (f64-clamp db 0.0 60.0))))
 
 ;; Write little-endian signed 16-bit clamped sample at `ptr + off`.
-(def- wr-i16-clamped ((ptr any) (off i64) (v f64)) -> i64 !ffi
+(def- wr-i16-clamped ((ptr int) (off i64) (v f64)) -> i64 !ffi
   (let* ((cl (f64-clamp v -32767.0 32767.0))
          (iv (f64->int (if (not (f64< cl 0.0)) (f64+ cl 0.5) (f64- cl 0.5))))
          (u (fxand iv 65535)))
@@ -415,7 +416,7 @@
     0))
 
 ;; Synthesize `frames` stereo Cmaj7 demo PCM16 samples into `out-ptr`.
-(def- demo-pcm-loop ((out-ptr any) (i i64) (frames i64) (sr f64)) -> i64 !ffi
+(def- demo-pcm-loop ((out-ptr int) (i i64) (frames i64) (sr f64)) -> i64 !ffi
   (if (fx>= i frames)
     0
     (let* ((t0 (f64/ (f64 i) sr))
@@ -434,12 +435,174 @@
       (demo-pcm-loop out-ptr (fx+ i 1) frames sr))))
 
 ;; Exported entry: synthesize `frames` stereo Int16 demo chord samples at `out-ptr` with span check.
-(def studio-synth-demo-pcm ((out-ptr any) (frames i64) (sr f64) (out-bytes i64)) -> i64 !ffi
+(def studio-synth-demo-pcm ((out-ptr int) (frames i64) (sr f64) (out-bytes i64)) -> i64 !ffi
   (if (or (fx<= frames 0) (fx> frames 2880000)
           (not (span-ok? out-ptr out-bytes (fx* frames 4)))
           (not (f64-finite-p sr)) (not (f64> sr 0.0)))
     -1
     (demo-pcm-loop out-ptr 0 frames sr)))
+
+;; ---------------------------------------------------------------------------
+;; Control Plan: slider/bypass/note state -> worklet param and gain-ramp records
+;; ---------------------------------------------------------------------------
+;; A record is 4 f64s `(kind target id value)`. Kind 0 is a worklet param whose target indexes
+;; `STUDIO_MODULE_KEYS`; kind 1 is a gain ramp whose target indexes `RAMP_NODES` (studio_app.mjs).
+
+;; Write record `n` into `out` and return the next record index.
+(def- plan-rec ((out int) (n i64) (kind f64) (target i64) (id i64) (v f64)) -> i64 !ffi
+  (let ((o (fx* n 32)))
+    (ffi-write-f64 out o kind)
+    (ffi-write-f64 out (fx+ o 8) (f64 target))
+    (ffi-write-f64 out (fx+ o 16) (f64 id))
+    (ffi-write-f64 out (fx+ o 24) v)
+    (fx+ n 1)))
+
+;; Append a param record for module index `target`.
+(def- plan-param ((out int) (n i64) (target i64) (id i64) (v f64)) -> i64 !ffi
+  (plan-rec out n 0.0 target id v))
+
+;; Append a gain-ramp record for node index `node`.
+(def- plan-ramp ((out int) (n i64) (node i64) (v f64)) -> i64 !ffi
+  (plan-rec out n 1.0 node 0 v))
+
+;; Append the dry/wet crossfade pair `(node, node + 1)`: a bypassed effect passes only the dry path.
+(def- plan-xfade ((out int) (n i64) (node i64) (off bool)) -> i64 !ffi
+  (plan-ramp out (plan-ramp out n node (if off 1.0 0.0)) (fx+ node 1) (if off 0.0 1.0)))
+
+;; Append `(threshold ratio makeup)` for each of the 3 compressor bands starting at param `b`.
+(def- plan-comp-bands ((out int) (n i64) (b i64) (thr f64) (rat f64) (mk f64)) -> i64 !ffi
+  (if (fx> b 10)
+    n
+    (let* ((n1 (plan-param out n 10 b thr))
+           (n2 (plan-param out n1 10 (fx+ b 1) rat))
+           (n3 (plan-param out n2 10 (fx+ b 4) mk)))
+      (plan-comp-bands out n3 (fx+ b 5) thr rat mk))))
+
+;; Synth64 cutoff (bilinear `tan` coefficient) and per-sample release rate.
+(def- plan-synth ((out int) (cutoff f64) (release f64) (sr f64)) -> i64 !ffi
+  (if (or (f64< cutoff 0.0) (f64> cutoff 1.0e9) (f64< sr 1.0) (f64> sr 1.0e9) (f64< release 0.0) (f64> release 1.0e9))
+    -1
+    (let* ((w (f64* 3.141592653589793 (f64/ cutoff sr)))
+           (cw (m/cos w))
+           (tan-w (if (f64= cw 0.0) 1.5 (f64/ (m/sin w) cw)))
+           (g (f64-clamp tan-w 0.01 1.5))
+           (den (f64* (f64* release sr) 0.05))
+           (rel (if (not (f64> den 0.0)) 1.0 (f64-clamp (f64/ 1.0 den) 1.0e-4 1.0))))
+      (if (or (not (f64-finite-p w)) (not (f64-finite-p g)) (not (f64-finite-p rel)))
+        -1
+        (plan-param out (plan-param out 0 0 128 g) 0 133 rel)))))
+
+;; Binaural azimuth degrees -> one of 24 HRTF directions, plus the dry/wet crossfade.
+(def- plan-hrtf ((out int) (az f64) (off bool)) -> i64 !ffi
+  (if (or (f64< az -1.0e6) (f64> az 1.0e6))
+    -1
+    (let* ((dir (f64->int (f64-floor (f64+ (f64/ (f64+ az 180.0) 15.0) 0.5))))
+           (wrapped (fxmod (fx+ (fxmod dir 24) 24) 24)))
+      (plan-xfade out (plan-param out 0 8 0 (f64 wrapped)) 0 off))))
+
+;; 3-band compressor drive/threshold mapping, plus the dry/wet crossfade.
+(def- plan-mbcomp ((out int) (drive f64) (thr f64) (off bool)) -> i64 !ffi
+  (let* ((rat (f64+ 1.0 (f64* drive 7.0)))
+         (mk (f64+ 1.0 (f64* drive 1.2))))
+    (if (or (not (f64-finite-p rat)) (not (f64-finite-p mk)))
+      -1
+      (let ((n (plan-comp-bands out 0 0 thr rat mk)))
+        (plan-xfade out n 2 off)))))
+
+;; Freeverb room/damp/wet params and its send gain.
+(def- plan-reverb ((out int) (room f64) (damp f64) (wet f64) (off bool)) -> i64 !ffi
+  (let* ((n1 (plan-param out 0 2 0 room))
+         (n2 (plan-param out n1 2 1 damp))
+         (n3 (plan-param out n2 2 2 wet))
+         (n4 (plan-param out n3 2 3 0.0)))
+    (plan-ramp out n4 4 (if off 0.0 wet))))
+
+;; Granular cloud crossfade: the dry path keeps at least half level.
+(def- plan-gran ((out int) (mix f64) (off bool)) -> i64 !ffi
+  (let ((gm (if off 0.0 mix)))
+    (plan-ramp out (plan-ramp out 0 10 (f64- 1.0 (f64* gm 0.5))) 11 gm)))
+
+;; Voice Lab gains. `flags`: 1 = test voice, 2 = live mic, 4 = monitor, 8 = neural denoise.
+(def- plan-voice ((out int) (flags i64)) -> i64 !ffi
+  (let* ((test (not (fx= (fxand flags 1) 0)))
+         (mic (not (fx= (fxand flags 2) 0)))
+         (mon (if (fx= (fxand flags 4) 0) 0.0 0.35))
+         (neural (not (fx= (fxand flags 8) 0)))
+         (n1 (plan-ramp out 0 13 (if (and test (not mic)) 0.85 0.0)))
+         (n2 (plan-ramp out n1 14 (if (or test mic) 0.35 0.0)))
+         (n3 (plan-ramp out n2 16 (if neural mon 0.0))))
+    (plan-ramp out n3 15 (if neural 0.0 mon))))
+
+;; Append `(phase-increment, gate)` for `midi` on a voice bank of `voices` slots in module `target`.
+(def- plan-voice-note ((out int) (n i64) (target i64) (voices i64) (midi i64) (dt f64) (gate f64)) -> i64 !ffi
+  (let ((v (fxmod (fx+ (fxmod midi voices) voices) voices)))
+    (plan-param out (plan-param out n target v dt) target (fx+ voices v) gate)))
+
+;; Note on/off routing: release reaches all three synths; attack only the active source (0/1/2).
+(def- plan-note ((out int) (midi f64) (velocity f64) (source i64) (sr f64)) -> i64 !ffi
+  (if (or (f64< midi -1000.0) (f64> midi 1000.0) (f64< sr 1.0) (f64> sr 1.0e9))
+    -1
+    (let* ((hz (f64* 440.0 (m/exp (f64* (f64/ (f64- midi 69.0) 12.0) 0.6931471805599453))))
+           (dt (f64-clamp (f64/ hz sr) 1.0e-5 0.45))
+           (gate (if (f64> velocity 0.0) (if (f64< velocity 1.0) velocity 1.0) 0.0))
+           (k (f64->int midi)))
+      (cond
+        ((not (f64-finite-p dt)) -1)
+        ((f64= gate 0.0)
+         (let* ((n1 (plan-voice-note out 0 0 64 k dt gate))
+                (n2 (plan-voice-note out n1 13 8 k dt gate)))
+           (plan-voice-note out n2 14 8 k dt gate)))
+        ((fx= source 1) (plan-voice-note out 0 13 8 k dt gate))
+        ((fx= source 2) (plan-voice-note out 0 14 8 k dt gate))
+        (t (plan-voice-note out 0 0 64 k dt gate))))))
+
+;; Exported entry: emit the records for control `group` (index in `CONTROL_GROUPS`) from slider values
+;; `a b c`. `flags` is the bypass bit for effect groups, the Voice Lab bits, or the note source.
+;; Returns the record count, or -1 on a bad group, span, non-finite/out-of-domain control, or sample rate.
+(def studio-control-plan ((group i64) (a f64) (b f64) (c f64) (flags i64) (sr f64)
+                          (out int) (out-bytes i64)) -> i64 !ffi
+  (if (or (not (span-ok? out out-bytes 512)) (not (f64-finite-p sr)) (not (f64> sr 0.0))
+          (not (f64-finite-p a)) (not (f64-finite-p b)) (not (f64-finite-p c)))
+    -1
+    (let ((off (not (fx= (fxand flags 1) 0))))
+      (case group
+        (0 (plan-synth out a b sr))
+        (1 (plan-param out (plan-param out (plan-param out 0 11 0 a) 11 1 b) 11 4 (if off 0.0 c)))
+        (2 (plan-param out 0 9 0 (if off 1.0 a)))
+        (3 (plan-hrtf out a off))
+        (4 (plan-mbcomp out a b off))
+        (5 (plan-reverb out a b c off))
+        (6 (plan-ramp out 0 5 (if off 0.0 a)))
+        (7 (plan-param out 0 4 0 (if (f64= a 0.0) 0.0 b)))
+        (8 (plan-param out (plan-param out (plan-xfade out 0 6 off) 16 0 a) 16 1 b))
+        (9 (plan-param out (plan-xfade out 0 8 off) 17 0 a))
+        (10 (plan-gran out a off))
+        (11 (plan-ramp out 0 12 (if off 0.0 a)))
+        (12 (plan-param out 0 14 16 a))
+        (13 (plan-voice out flags))
+        (14 (plan-note out a b flags sr))
+        (else -1)))))
+
+;; Clamp a VAD probability to `[0, 1]`, reading non-finite or disabled meters as 0.
+(def- meter-prob ((v f64) (on bool)) -> f64
+  (if (and on (f64-finite-p v)) (f64-clamp v 0.0 1.0) 0.0))
+
+;; Exported entry: Voice Lab meter frame as 6 f64s: bar percentages (RNN-VAD, W7 VAD, ERLE of 55 dB,
+;; NS of 30 dB) then the ERLE and NS dB readouts. `flags`: 1 = VAD, 2 = AEC, 4 = NS enabled.
+(def studio-meter-frame ((flags i64) (rnn f64) (w7 f64) (pre f64) (post f64) (denoised f64)
+                         (out int) (out-bytes i64)) -> i64 !ffi
+  (if (not (span-ok? out out-bytes 48))
+    -1
+    (let* ((vad-on (not (fx= (fxand flags 1) 0)))
+           (erle (if (fx= (fxand flags 2) 0) 0.0 (studio-compute-db-red pre post)))
+           (ns-db (if (fx= (fxand flags 4) 0) 0.0 (studio-compute-db-red post denoised))))
+      (ffi-write-f64 out 0 (f64* (meter-prob rnn vad-on) 100.0))
+      (ffi-write-f64 out 8 (f64* (meter-prob w7 vad-on) 100.0))
+      (ffi-write-f64 out 16 (f64* (f64/ erle 55.0) 100.0))
+      (ffi-write-f64 out 24 (f64* (f64/ ns-db 30.0) 100.0))
+      (ffi-write-f64 out 32 erle)
+      (ffi-write-f64 out 40 ns-db)
+      0)))
 
 (export-c "studio_biquad_admissible" studio-biquad-admissible
           ((b0 f64) (b1 f64) (b2 f64) (a1 f64) (a2 f64)) -> i64)
@@ -457,3 +620,7 @@
 (export-c "studio_compute_rms" studio-compute-rms ((in-ptr c-ptr) (in-bytes i64) (n i64)) -> f64)
 (export-c "studio_compute_db_red" studio-compute-db-red ((pre-rms f64) (post-rms f64)) -> f64)
 (export-c "studio_synth_demo_pcm" studio-synth-demo-pcm ((out-ptr c-ptr) (frames i64) (sr f64) (out-bytes i64)) -> i64)
+(export-c "studio_control_plan" studio-control-plan
+          ((group i64) (a f64) (b f64) (c f64) (flags i64) (sr f64) (out c-ptr) (out-bytes i64)) -> i64)
+(export-c "studio_meter_frame" studio-meter-frame
+          ((flags i64) (rnn f64) (w7 f64) (pre f64) (post f64) (denoised f64) (out c-ptr) (out-bytes i64)) -> i64)
