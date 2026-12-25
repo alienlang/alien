@@ -8,7 +8,7 @@
 
 # AlienMVC User Guide (`mvc`)
 
-**AlienMVC ([`lib/mvc/`](../lib/mvc/), 58 modules)** is a compile-time universal MVC framework across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS. It builds directly on [AlienWeb](web.md), [AlienDB](db.md), [AlienTouch](touch.md), [AlienOS](os.md), and [ACR](acr.md):
+**AlienMVC ([`lib/mvc/`](../lib/mvc/), 59 modules)** is a compile-time universal MVC framework across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS. It builds directly on [AlienWeb](web.md), [AlienDB](db.md), [AlienTouch](touch.md), [AlienOS](os.md), and [ACR](acr.md):
 
 - **Compile-time macros**: hygienic macros (`defschema`, `defmodel`, `defmigration`, `defview`, `deflayout`, `deflive`, `defcontroller`, `defroutes`, `defapp`, `defadmin`, `defauth-tables`, `defauth`) expand into monomorphic `--strict-types` Alien code with zero runtime reflection, zero raw-HTML escape hatches, and zero external dependencies.
 - **Compact application code**: on the matched feature-parity Multi-User Board benchmark ([`bench/web/mvc/`](../bench/web/mvc/README.md)), AlienMVC expresses the complete application in **211 LOC**, **2.1x smaller** than manual Raw AlienWeb (`437 LOC`), **2.4x smaller** than Go (`509 LOC`), and **1.9x smaller** than Bun/Node.js (`396 LOC`) and Python (`393 LOC`).

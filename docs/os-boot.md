@@ -346,7 +346,7 @@ Run `./build/alien-run --lib-dir lib bench/alien_os/warm_kvm/run_warm_kvm_bench.
   - Standalone `warm_kvm_bench` ready reset to `ps`: **134.1-136.1 us** (vs `linux_posix_spawn` **190.3 us**)
   - Integrated `kvm_boot` ready reset: **52.6-53.1 us**
   - Integrated `kvm_boot` pre-banner to banner / ready reset to `ps`: **170.4-174.8 us** / **189.0 us**
-  - Note: local `make test-os-boot` runs leave committed `boot_results.json` and [`bench/alien_os/warm_kvm/results.json`](../bench/alien_os/warm_kvm/results.json) untouched; the E2E suite checks samples, metadata, and witnesses rather than host-dependent thresholds.
+  - Note: local runs of the [boot E2E suite](../tests/os/boot/run_os_boot_test.aln) leave committed `boot_results.json` and [`bench/alien_os/warm_kvm/results.json`](../bench/alien_os/warm_kvm/results.json) untouched; the E2E suite checks samples, metadata, and witnesses rather than host-dependent thresholds.
 
 ### Ring-3 syscall and moved-page workloads (`--bench-user`)
 

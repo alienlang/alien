@@ -35,7 +35,13 @@ There is no SQL execution engine and no PostgreSQL wire protocol; SQL text exist
 
 For full architectural rationale, binary format layouts, and formal proof tables, see the [AlienDB Design Specification](designs/db/alien-db-design.md).
 
-**AlienDB Pay-For-What-You-Use Architecture** (`64` `lib/db/*.aln` modules · `42,248 LOC` · `64/64` `--strict-types -O2`: `27` core/lite + `37` opt-in, plus `55` `lib/db_mobile/*.aln` mobile storage modules · `44,444 LOC`; AlienQL only, SQL is rendered, never executed):
+**AlienDB Pay-For-What-You-Use Architecture:**
+
+- `lib/db/` has 64 modules (41,736 lines). All compile with `--strict-types -O2`.
+  - 27 core and lite modules.
+  - 37 opt-in modules.
+- `lib/db_mobile/` has 61 mobile storage modules (46,567 lines).
+- AlienDB executes AlienQL. It renders SQL for export only.
 
 <blockquote>
 
@@ -98,7 +104,11 @@ Linked only when imported (opt-in modules import core, never the reverse):
 
 - **In-memory & columnar OLTP/OLAP:** Beats SQLite 3, PostgreSQL 17.2, DuckDB, RocksDB, LMDB, and LevelDB across primary-key lookup, secondary index scans, bulk load, and columnar aggregation ([`bench/db/results.json`](../bench/db/results.json)).
 - **Larger-than-RAM 4 KiB Pager & WAL:**
-  - 10M-row WAL-logged pool: **5,197 ms** vs RocksDB 9.7.3 `14,569 ms` (**2.80x** faster); 10M no-WAL `mmap`: **2,792 ms** vs LMDB `4,526 ms` (**1.62x**, `7/7` sweep).
+  - **10M-row WAL-logged pool load:** **5,197 ms** vs RocksDB 9.7.3 `14,569 ms` (**2.80x** faster)
+  - **10M-row no-WAL `mmap` vs LMDB** (leads on 5 of 7 recorded medians):
+    - Load: **2,792 ms** vs `4,526 ms` (**1.62x** faster)
+    - Index equality (Active WIP loss): `178.8` vs `172.8 ms`
+    - Scan (Active WIP loss): `34.2` vs `33.5 ms`
   - `wal_fast` matched-durability KV WAL: **2/2 `#1`** vs LevelDB 1.23 (`1.847` vs `2.612 ms` unbuffered `SIGKILL`-safe; `5,243` vs `5,730 ms` `fdatasync`).
 - **Networked & Distributed Clusters (`ALNR` v1 RPC):** Sweeps PostgreSQL 17.2 `8/8`, scales to **95.3k-262.9k ops/s** across 8 shards, and streams live Zero-ETL HTAP deltas into [AlienDW](dw.md) in **1.46 ms** E2E (`202.8x` faster than full rebuild).
 - **Compact Embedding & Verification:** **`32.6 KiB`** gzip `embed_lite_wasm` (`10.08x` smaller than `sql.js`), **434** public Lean 4.36.0 proofs (`0 sorry`, including 68 over `alien-lean`-extracted code), and 12,100 ChaosDisk trials. Full 7-database methodology and per-workload tables live in **[`docs/db-internals.md`](db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)**.
@@ -355,7 +365,7 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
   - Every candidate is re-checked against the pk's current location (and, for inexact prefix buckets, against the stored value), so entries left by an overwrite or delete never match.
 - **Durability**:
   - Changes are staged in the WAL and become durable at `pschema-commit` (in sync mode the heap is `fdatasync`ed before the WAL); every update orders its steps (new index entries, the pk entry, then old entries) so any crash prefix only leaves entries the location check filters.
-  - Covered by [`tests/db/storage/w10_storage_floors_test.aln`](../tests/db/storage/w10_storage_floors_test.aln); scales to **10M rows in a 16 MiB pool** (`168 MiB` VmHWM, [section 11](db-internals.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3)).
+  - Covered by [`tests/db/storage/w10_storage_floors_test.aln`](../tests/db/storage/w10_storage_floors_test.aln); scales to **10M rows in a 16 MiB pool** (`158 MiB` VmHWM, [section 11](db-internals.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3)).
 - **Covering indexes**: `pschema-add-covering-index` keeps an index exact under every put, batch (overwrites and repeated pks) and delete, so a query skips the per-candidate primary lookup.
   - A dirty marker (pager key `-1`) is staged before the first change after each commit and reset at every commit point; an open that finds it set rebuilds the covering slots.
 
@@ -365,7 +375,10 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 - **Coherence**: a page resident in the pool is always read from its frame (it may be newer than the file); a non-resident page is current in `pager.db`, because an eviction writes a dirty page before it leaves the pool.
 - **Safety**: every mapped page passed its magic, page id, layout and CRC32C check when it was first mapped; headers and child page ids are rechecked before use, so a mapped page can never steer a read outside the mapping.
 - **Fallback**: a page past the mapped length, a bad header, or a failed `fd-mmap-ro` (for example `-ENOSYS` on the Apple PAL) falls back to the pool path, which also reports any error. Writes always go through the 16 MiB pool; `pager-mmap-remap` picks up growth after commits.
-- **Cost**: the mapping trades memory for read speed (`618-621 MiB` VmHWM for inline tables at 10M rows vs `168 MiB` in pool mode). Covered by [`tests/db/storage/w11_pager_mmap_test.aln`](../tests/db/storage/w11_pager_mmap_test.aln).
+- **Cost**: the mapping trades memory for read speed. VmHWM at 10M rows:
+  - Inline tables with `mmap`: `574-594 MiB`
+  - Pool mode: `158 MiB`
+- **Tests**: covered by [`tests/db/storage/w11_pager_mmap_test.aln`](../tests/db/storage/w11_pager_mmap_test.aln).
 
 ### 3-Tier `WalWriter` Durability (`db.wal`)
 

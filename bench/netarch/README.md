@@ -147,47 +147,67 @@ To sanitize the C baseline, build with `-O1 -g -fsanitize=address,undefined -fno
 
 ## Recorded results
 
-Alien had the lowest median wall time on all six workloads. The geometric mean against the faster of C and Go on each workload was **1.926x**. DNS remains Active WIP: the relative order changes with the statistic.
+Relative wall-time gains against the faster of C and Go on each workload:
 
-- [Nine rotated rounds](results.json) ran on CPU 100 of an AMD EPYC Genoa host. Both hardware threads were at least 98% idle during the three-second preflight. One-minute load moved from `8.73` to `9.59` during timing.
-- All 27 arms passed their full-output SHA-256 checks before timing. Toolchains: Alien `-O2 --strict-types`, GCC 15.2.1 `-O2`, Go 1.27.4, Node v24.19.0 and Python 3.12.15. Node has no archive arm. C sanitizer runtimes were unavailable, so the sanitizer check was skipped.
-- DNS median wall time favors Alien (`1.297x`), but Alien finished first against C in only three of nine rounds. The median of the nine paired C/Alien ratios is `0.983x`. The C median rose from `18.271 ms` in the previous capture to `23.660 ms` here; the overlapping samples do not establish a consistent win.
-- TAR allocated `38,230,792 B` in the separate allocation check. This is not peak RSS.
+- **Geometric mean:** **1.813x** faster.
+- **ZIP DEFLATE:** **4.237x** faster than Go.
+- **ASN.1:** **3.379x** faster than C.
+- **ZIP store** (Active WIP): **1.441x** faster than C.
+- **TAR:** **1.302x** faster than C.
+- **HTTP/1:** **1.252x** faster than C by median wall time. The ranges overlap (Active WIP).
+- **DNS** (Active WIP): **1.055x** faster than C.
+
+Alien had the lowest median on all six workloads. It beat C and Go in every paired round except one DNS round and one HTTP/1 round, both won by C.
+
+### Active WIP and limits
+
+- **DNS is a narrow lead.** Alien beat C in eight of nine rounds, with a median paired ratio of `1.073x`. The sample ranges overlap. In the [previous capture](https://github.com/alienlang/alien/blob/d94edcea989/bench/netarch/results.json), Alien won only three of nine rounds and the median paired ratio was `0.983x`. One better capture does not settle the comparison.
+- **ZIP store was slower than in the previous capture.** The Alien median rose `10.1%`, from `29.320 ms` to `32.271 ms`, while the C median fell `0.8%`. The lead over C narrowed from `1.599x` to `1.441x`. Alien CPU time also rose `9.8%`. The cause is not established.
+- **ASN.1 and TAR also had higher Alien medians.** ASN.1 rose `5.3%` and TAR rose `4.4%`. Their C medians rose `1.3%` and `2.8%`. The sample ranges overlap between captures.
+- **The geometric mean fell from `1.926x` to `1.813x`.** Most of that change comes from DNS, where the C median fell from `23.660 ms` to `18.751 ms`.
+- **Comparisons between captures are not controlled.** They used different source revisions and logical CPUs, and their rounds were not interleaved. They neither prove nor rule out a code regression.
+
+### Capture details
+
+- [Nine rotated rounds](results.json) ran at [`b64d66d1927`](https://github.com/alienlang/alien/commit/b64d66d19270f259223b36dd0ad72f732b60d1e6) on CPU 144 of a shared 166-CPU AMD EPYC Genoa host. Both hardware threads were at least 98% idle during the three-second preflight. A check just after timing found them `91.7%` and `96.0%` idle, so background activity during the run cannot be ruled out. One-minute load moved from `8.10` to `9.88` during timing.
+- All 27 arms matched the expected full-output SHA-256 before timing. The workloads, input hashes and output hashes match the previous capture.
+- Toolchains: Alien `-O2 --strict-types`, GCC 15.2.1 `-O2`, Go 1.27.4, Node v24.19.0 and Python 3.12.15. Node has no archive arm. This run had no Alien reference arm. C sanitizer runtimes were unavailable, so the sanitizer check was skipped.
+- TAR allocated `38,230,808 B` in the separate allocation check. This is not peak RSS.
 
 ### Wall times by workload
 
-Times are medians with the full range in brackets. Ratios divide the rival median by the Alien median. The capture predates later DEFLATE changes; it is not a controlled before-and-after comparison.
+Times are medians with the full range in brackets. Ratios divide the rival median by the Alien median.
 
 - **`dns`** (Active WIP):
-  - Alien: `18.237 ms` [17.734-29.509].
-  - C: `23.660 ms` [17.116-27.950] (Alien `1.297x`).
-  - Go: `50.227 ms` [45.274-77.994] (Alien `2.754x`).
-  - Node: `301.259 ms` [296.633-529.991] (Alien `16.519x`).
-  - Python: `508.610 ms` [491.275-820.536] (Alien `27.889x`).
+  - vs C: **1.055x** faster (`18.751 ms` [17.999-24.408]).
+  - vs Go: **2.590x** faster (`46.043 ms` [44.585-47.880]).
+  - vs Node: **16.775x** faster (`298.246 ms` [292.698-306.527]).
+  - vs Python: **27.624x** faster (`491.126 ms` [484.440-497.932]).
+  - Alien time: `17.779 ms` [16.342-20.374].
 - **`asn1`**:
-  - Alien: `21.055 ms` [18.374-22.206].
-  - C: `73.944 ms` [72.763-75.271] (Alien `3.512x`).
-  - Go: `274.134 ms` [266.930-292.918] (Alien `13.020x`).
-  - Node: `438.372 ms` [430.967-446.018] (Alien `20.820x`).
-  - Python: `483.113 ms` [477.221-490.173] (Alien `22.945x`).
+  - vs C: **3.379x** faster (`74.881 ms` [73.390-75.251]).
+  - vs Go: **12.729x** faster (`282.094 ms` [278.854-293.533]).
+  - vs Node: **19.853x** faster (`439.967 ms` [434.420-446.661]).
+  - vs Python: **21.946x** faster (`486.347 ms` [473.412-491.890]).
+  - Alien time: `22.162 ms` [19.881-24.047].
 - **`http1`**:
-  - Alien: `10.244 ms` [9.263-10.979].
-  - C: `12.719 ms` [11.453-12.950] (Alien `1.242x`).
-  - Go: `102.033 ms` [90.299-110.687] (Alien `9.960x`).
-  - Node: `202.708 ms` [192.124-208.162] (Alien `19.788x`).
-  - Python: `589.716 ms` [587.358-597.524] (Alien `57.566x`).
+  - vs C: **1.252x** faster (`12.483 ms` [11.751-13.388]).
+  - vs Go: **9.544x** faster (`95.175 ms` [94.079-100.704]).
+  - vs Node: **19.729x** faster (`196.747 ms` [193.200-206.706]).
+  - vs Python: **59.681x** faster (`595.158 ms` [590.775-604.619]).
+  - Alien time: `9.972 ms` [9.610-11.866].
 - **`tar`**:
-  - Alien: `17.770 ms` [16.906-19.281].
-  - C: `23.486 ms` [22.477-26.433] (Alien `1.322x`).
-  - Go: `40.816 ms` [39.191-45.747] (Alien `2.297x`).
-  - Python: `96.356 ms` [93.468-99.188] (Alien `5.422x`).
-- **`zip-store`**:
-  - Alien: `29.320 ms` [28.663-30.630].
-  - C: `46.881 ms` [45.529-49.029] (Alien `1.599x`).
-  - Go: `47.727 ms` [45.101-51.729] (Alien `1.628x`).
-  - Python: `89.392 ms` [87.364-92.116] (Alien `3.049x`).
+  - vs C: **1.302x** faster (`24.148 ms` [21.262-26.735]).
+  - vs Go: **2.232x** faster (`41.384 ms` [38.684-47.889]).
+  - vs Python: **5.181x** faster (`96.089 ms` [92.377-103.426]).
+  - Alien time: `18.545 ms` [17.942-19.686].
+- **`zip-store`** (Active WIP):
+  - vs C: **1.441x** faster (`46.488 ms` [45.441-51.093]).
+  - vs Go: **1.517x** faster (`48.952 ms` [47.090-54.586]).
+  - vs Python: **2.828x** faster (`91.262 ms` [86.906-100.279]).
+  - Alien time: `32.271 ms` [30.369-35.271].
 - **`zip-deflate`**:
-  - Alien: `59.003 ms` [57.984-61.326].
-  - C: `282.462 ms` [280.058-284.082] (Alien `4.787x`).
-  - Go: `251.570 ms` [239.934-258.209] (Alien `4.264x`).
-  - Python: `352.095 ms` [348.720-355.371] (Alien `5.967x`).
+  - vs C: **4.808x** faster (`283.410 ms` [280.657-300.103]).
+  - vs Go: **4.237x** faster (`249.776 ms` [242.841-258.940]).
+  - vs Python: **6.048x** faster (`356.499 ms` [351.330-386.840]).
+  - Alien time: `58.945 ms` [56.242-61.486].

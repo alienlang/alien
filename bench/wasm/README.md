@@ -2,11 +2,11 @@
 
 Run from the repository root after building the native tools. This Linux suite measures Alien `wasm` against the same Wasm32 bytes in Node/V8 and, optionally, wazero's compiler engine. An independent C reference verifies the checksum of every timed sample, including the native Rust arm when `rustc` is installed. No network RPC is involved: `cold-rpc` models validating, instantiating and calling one tiny module in a new process; `reused-rpc` calls the same export 5,000 times on one instance. Native C and Rust do not compile or instantiate Wasm and are included as lower bounds, not equivalent cold compiles.
 
-- **`mix`:** 2 × 1,000,000 rounds of i32 add, rotate and xor
-- **`memory`:** 40 × 8,192 word transforms, a Wasm `memory.copy` and a word scan
+- **`mix`:** 2 x 1,000,000 rounds of i32 add, rotate and xor
+- **`memory`:** 40 x 8,192 word transforms, a Wasm `memory.copy` and a word scan
 - **`recursive`:** 3 calls to Fibonacci(27) with both direct and typed indirect recursion
 - **`tail-recursive`:** 2 sums of 100,000 integers using `return_call` (wazero 1.10.1 skips this opcode)
-- **`float`:** 2 × 250,000 iterations of f32 and f64 recurrence, checksummed as bits
+- **`float`:** 2 x 250,000 iterations of f32 and f64 recurrence, checksummed as bits
 - **`cold-rpc`:** Compile + instantiate + one `triple(42)`
 - **`reused-rpc`:** Compile + instantiate + 5,000 `triple(42)` calls
 
@@ -45,34 +45,127 @@ Fuel has no V8 equivalent. The pure tests separately sweep every budget through 
 
 ## Recorded results against Node V8 and wazero
 
-Alien leads on all seven wall-time medians and all seven in-process medians against Node V8, and on all six supported workloads against wazero. The [results](results.json) include 11 rotated rounds on logical CPU 104 under symmetric transparent hugepage settings (`THP_enabled=1`). One-minute load went from `20.58` to `20.13`. All 34 measured arms matched their reference checksums. The run used the library and fixed-point compiler at `88ea3d251e7` (incorporating Pass-8 Wasm32 VM optimizations from `72235f0d6bf`; earlier commit `49a0852002` removed DP memoization, the closed-form tail loop, and period skipping).
+Alien has the faster median on all seven workloads against Node V8 and on all six supported workloads against wazero, both in process and by wall time. Native C and Rust still lead several kernels (**Active WIP**).
 
-- Node v24.19.0 (all seven workloads) and wazero v1.10.1 (six workloads; `tail-recursive` skipped because wazero lacks `return_call`) were measured alongside Alien.
-- GCC 15.2.1 (`-O3`) and Rust 1.100.0 (`-C opt-level=3`) run equivalent native kernels without a Wasm engine. Native C leads Alien on six in-process medians (all except `recursive`) and on three wall medians (`memory`, `float`, `reused-rpc`); Alien leads native C on wall time for `mix`, `recursive`, `tail-recursive`, and `cold-rpc`.
-- Across all Alien arms, wall medians stayed within 8.2% of the corresponding minimums (`med/min <= 1.082`). The largest Alien wall range was `reused-rpc`: `1.482 ms` maximum vs `0.970 ms` median. The runner does not retain in-process ranges.
+- **At a Glance** (geometric means, rival median divided by Alien median):
+  - Node V8, in process: **3.848x** faster.
+  - Node V8, wall time including startup: **35.285x** faster.
+  - wazero, in process: **2.985x** faster.
+  - wazero, wall time: **3.672x** faster.
 
-Speedups divide the rival median by the Alien median. The [stdlib summary](../stdlib_summary.json) uses wall time, not `inside_ns`. Compared with the previous `d52dde88f4` capture on the same host (CPU `12 -> 104`, `2.904x` in-process, `31.078x` wall, `float` `0.907x`), Node V8 in-process medians stayed within 1.5% on five of seven workloads (`mix` `-1.52%`, `tail-recursive` `+4.1%`) while all seven Alien in-process medians improved. Wall time on `cold-rpc` moved from `0.561 ms` to `0.623 ms` (`+11.0%`, ratio `72.35x -> 64.43x`), and `mix`/`recursive`/`reused-rpc` wall medians moved `+0.7%..+3.2%`, reflecting the CPU-pin and load shift (a same-host interleaved A/B between `72235f0d6b^` and `88ea3d251e` on CPU 46 improved `cold-rpc` wall `0.684 -> 0.648 ms` and confirmed clear in-process gains on `float` `3.272 -> 1.704 ms` `1.921x`, `tail-recursive` `0.429 -> 0.143 ms` `2.996x`, `memory` `0.847 -> 0.703 ms` `1.205x`, and `reused-rpc` `0.392 -> 0.361 ms` `1.086x`, with ~`3%` on `cold-rpc` and `0.4-0.5%` noise-level deltas on `mix`/`recursive`).
+The [stdlib summary](../stdlib_summary.json) uses wall time, not `inside_ns`.
 
-- **In process vs Node V8, excluding startup: 4.093x geometric mean (`7/7 #1`).**
-  - `mix`: Alien `2.224 ms` vs Node `7.455 ms` (`3.351x`).
-  - `memory`: Alien `0.686 ms` vs Node `1.949 ms` (`2.842x`).
-  - `recursive`: Alien `0.772 ms` vs Node `5.078 ms` (`6.576x`).
-  - `tail-recursive`: Alien `0.138 ms` vs Node `1.370 ms` (`9.931x`; 8x-unrolled `tail2-pos-go`).
-  - `float`: Alien `1.668 ms` vs Node `3.006 ms` (`1.803x`; 8x-unrolled IEEE-754 RNE `f32-fma`).
-  - `cold-rpc`: Alien `0.037 ms` vs Node `0.253 ms` (`6.843x`).
-  - `reused-rpc`: Alien `0.357 ms` vs Node `0.897 ms` (`2.509x`).
+### Node V8
 
-- **Wall time vs Node V8, including startup: 34.100x geometric mean (`7/7 #1`).**
-  - `mix`: Alien `2.859 ms` vs Node `47.752 ms` (`16.703x`).
-  - `memory`: Alien `1.331 ms` vs Node `43.742 ms` (`32.872x`).
-  - `recursive`: Alien `1.385 ms` vs Node `46.549 ms` (`33.603x`).
-  - `tail-recursive`: Alien `0.746 ms` vs Node `42.267 ms` (`56.649x`).
-  - `float`: Alien `2.404 ms` vs Node `44.710 ms` (`18.597x`).
-  - `cold-rpc`: Alien `0.623 ms` vs Node `40.123 ms` (`64.431x`).
-  - `reused-rpc`: Alien `0.970 ms` vs Node `41.537 ms` (`42.807x`).
+- **In process, excluding startup (`7/7`):**
+  - `mix`: Alien `2.212 ms` vs Node `7.400 ms` (`3.345x`).
+  - `memory`: Alien `0.658 ms` vs Node `1.805 ms` (`2.744x`).
+  - `recursive`: Alien `0.777 ms` vs Node `4.950 ms` (`6.371x`).
+  - `tail-recursive`: Alien `0.149 ms` vs Node `1.312 ms` (`8.779x`).
+  - `float`: Alien `1.602 ms` vs Node `2.898 ms` (`1.809x`).
+  - `cold-rpc`: Alien `44.58 us` vs Node `0.234 ms` (`5.239x`).
+  - `reused-rpc`: Alien `0.333 ms` vs Node `0.855 ms` (`2.567x`).
+- **Wall time, including startup (`7/7`):**
+  - `mix`: Alien `2.729 ms` vs Node `45.300 ms` (`16.600x`).
+  - `memory`: Alien `1.234 ms` vs Node `40.437 ms` (`32.757x`).
+  - `recursive`: Alien `1.304 ms` vs Node `43.053 ms` (`33.009x`).
+  - `tail-recursive`: Alien `0.661 ms` vs Node `39.383 ms` (`59.578x`).
+  - `float`: Alien `2.171 ms` vs Node `41.407 ms` (`19.069x`).
+  - `cold-rpc`: Alien `0.547 ms` vs Node `38.507 ms` (`70.383x`).
+  - `reused-rpc`: Alien `0.857 ms` vs Node `40.666 ms` (`47.445x`).
 
-- **Against wazero v1.10.1 (`6/6 #1`, `tail-recursive` unsupported by wazero):** **2.900x** in-process geometric mean (`mix` `1.390x`, `memory` `2.840x`, `recursive` `10.359x`, `float` `1.140x`, `cold-rpc` `9.529x`, `reused-rpc` `1.340x`) and **3.535x** wall-time geometric mean (`1.940x` to `8.026x`).
+### wazero
+
+wazero's compiler engine does not support `return_call`, so `tail-recursive` is skipped.
+
+- **In process (`6/6`):**
+  - `mix`: Alien `2.212 ms` vs wazero `3.115 ms` (`1.408x`).
+  - `memory`: Alien `0.658 ms` vs wazero `1.681 ms` (`2.555x`).
+  - `recursive`: Alien `0.777 ms` vs wazero `8.027 ms` (`10.331x`).
+  - `float`: Alien `1.602 ms` vs wazero `1.898 ms` (`1.185x`).
+  - `cold-rpc`: Alien `44.58 us` vs wazero `0.430 ms` (`9.645x`).
+  - `reused-rpc`: Alien `0.333 ms` vs wazero `0.554 ms` (`1.664x`).
+- **Wall time (`6/6`):**
+  - `mix`: Alien `2.729 ms` vs wazero `5.574 ms` (`2.043x`).
+  - `memory`: Alien `1.234 ms` vs wazero `4.396 ms` (`3.561x`).
+  - `recursive`: Alien `1.304 ms` vs wazero `10.640 ms` (`8.157x`).
+  - `float`: Alien `2.171 ms` vs wazero `4.426 ms` (`2.038x`).
+  - `cold-rpc`: Alien `0.547 ms` vs wazero `3.011 ms` (`5.504x`).
+  - `reused-rpc`: Alien `0.857 ms` vs wazero `3.156 ms` (`3.682x`).
+
+### Native C and Rust kernels
+
+These are lower bounds. They run equivalent [C](baseline.c) and [Rust](baseline.rs) kernels and never parse, validate, compile or instantiate Wasm. They are not part of the engine comparison above. A ratio below `1x` means the native kernel is faster.
+
+- **C, in process:** Alien leads only `recursive` (**Active WIP** on the other six).
+  - `mix`: Alien `2.212 ms` vs C `2.092 ms` (`0.946x`).
+  - `memory`: Alien `0.658 ms` vs C `0.123 ms` (`0.187x`).
+  - `recursive`: Alien `0.777 ms` vs C `2.022 ms` (`2.602x`).
+  - `tail-recursive`: Alien `0.149 ms` vs C `17.19 us` (`0.115x`).
+  - `float`: Alien `1.602 ms` vs C `1.044 ms` (`0.652x`).
+  - `cold-rpc`: Alien `44.58 us` vs C `140 ns` (`0.003x`).
+  - `reused-rpc`: Alien `0.333 ms` vs C `8.65 us` (`0.026x`).
+- **C, wall time:** Alien leads four of seven. `memory`, `float` and `reused-rpc` trail (**Active WIP**).
+  - `mix`: Alien `2.729 ms` vs C `2.803 ms` (`1.027x`).
+  - `memory`: Alien `1.234 ms` vs C `0.795 ms` (`0.644x`).
+  - `recursive`: Alien `1.304 ms` vs C `2.719 ms` (`2.085x`).
+  - `tail-recursive`: Alien `0.661 ms` vs C `0.694 ms` (`1.050x`).
+  - `float`: Alien `2.171 ms` vs C `1.739 ms` (`0.801x`).
+  - `cold-rpc`: Alien `0.547 ms` vs C `0.677 ms` (`1.237x`).
+  - `reused-rpc`: Alien `0.857 ms` vs C `0.675 ms` (`0.787x`).
+  - The `mix` and `tail-recursive` leads are narrow and their sample ranges overlap (**Active WIP**).
+- **Rust, in process:** Alien leads `mix` and `recursive` (**Active WIP** on the other five).
+  - `mix`: Alien `2.212 ms` vs Rust `3.388 ms` (`1.532x`).
+  - `memory`: Alien `0.658 ms` vs Rust `92.84 us` (`0.141x`).
+  - `recursive`: Alien `0.777 ms` vs Rust `3.057 ms` (`3.935x`).
+  - `tail-recursive`: Alien `0.149 ms` vs Rust `441 ns` (`0.003x`).
+  - `float`: Alien `1.602 ms` vs Rust `1.046 ms` (`0.653x`).
+  - `cold-rpc`: Alien `44.58 us` vs Rust `430 ns` (`0.010x`).
+  - `reused-rpc`: Alien `0.333 ms` vs Rust `9.02 us` (`0.027x`).
+  - Rust's `tail-recursive` time is too short to execute every iteration, so it does not measure the same loop work.
+- **Rust, wall time:** Alien leads five of seven. `memory` and `float` trail (**Active WIP**).
+  - `mix`: Alien `2.729 ms` vs Rust `4.227 ms` (`1.549x`).
+  - `memory`: Alien `1.234 ms` vs Rust `0.959 ms` (`0.777x`).
+  - `recursive`: Alien `1.304 ms` vs Rust `3.919 ms` (`3.004x`).
+  - `tail-recursive`: Alien `0.661 ms` vs Rust `0.836 ms` (`1.264x`).
+  - `float`: Alien `2.171 ms` vs Rust `1.903 ms` (`0.876x`).
+  - `cold-rpc`: Alien `0.547 ms` vs Rust `0.863 ms` (`1.577x`).
+  - `reused-rpc`: Alien `0.857 ms` vs Rust `0.871 ms` (`1.017x`).
+  - The `reused-rpc` lead is narrow. Its ranges overlap, as do those for `float` (**Active WIP**).
+
+### Changes since the previous capture
+
+The [previous capture](https://github.com/alienlang/alien/blob/720c00b60e5bd6d45d2c413e1eca1edc2c0560b7/bench/wasm/results.json) ran on CPU 104, with one-minute load near 20. This one used CPU 112 with load near 9. It is not an interleaved A/B, so these differences do not isolate code changes.
+
+- **Regressions (Active WIP):**
+  - Node V8 in-process geometric mean: `4.093x` to `3.848x`.
+  - `cold-rpc` in process: `37.01 us` to `44.58 us` (`+20.5%`). The Node ratio fell from `6.843x` to `5.239x`.
+  - `tail-recursive` in process: `0.138 ms` to `0.149 ms` (`+8.3%`). The Node ratio fell from `9.931x` to `8.779x`.
+  - `recursive` in process: `0.772 ms` to `0.777 ms` (`+0.6%`). The Node ratio fell from `6.576x` to `6.371x`.
+  - `memory` against Node in process: `2.842x` to `2.744x`. Alien ran `4.0%` faster, but Node improved by `7.4%`.
+  - `memory` against wazero in process: `2.840x` to `2.555x`.
+- **Improvements:**
+  - Node V8 wall-time geometric mean: `34.100x` to `35.285x`.
+  - wazero geometric means: `2.900x` to `2.985x` in process and `3.535x` to `3.672x` by wall time.
+  - All seven Alien wall medians fell by `4.5%` to `12.1%`. Every rival wall median also fell, so part of this reflects the quieter host.
+
+### Measurement conditions
+
+- **Source:** the compiler, library, benchmark and wazero wrapper come from [`b64d66d1927`](https://github.com/alienlang/alien/commit/b64d66d19270f259223b36dd0ad72f732b60d1e6). [`results.json`](results.json) does not record a source SHA.
+- **Sampling:** 11 rotated rounds per workload. All 34 measured arms matched the native C reference checksum on every sample.
+- **CPU selection:** CPU 112 was 98.7% idle and its sibling CPU 113 was 99.3% idle over a three-second sample before the run. This does not measure contention during timing. An earlier window was rejected before timing because no CPU pair qualified.
+- **Load:** the one-minute average moved from 9.43 to 9.32 during timing on a shared 166-CPU host.
+- **Noise:**
+  - Six Alien wall medians are within `6.5%` of their minimums. `tail-recursive` is `15.1%` above its minimum.
+  - The largest Alien outlier is `memory`: `1.732 ms` maximum against a `1.234 ms` median (`40.3%` above).
+  - No Alien wall range overlaps a Node or wazero range.
+  - The runner does not retain individual samples or in-process ranges, so in-process noise is unknown.
+- **Tools:**
+  - Node v24.19.0.
+  - wazero v1.10.1, built with Go 1.27.4.
+  - GCC 15.2.1 (`-O3`).
+  - Rust 1.100.0 (`-C opt-level=3`).
 
 ## What the interpreter optimizes
 
-The [`--caps none` interpreter](../../lib/wasm_exec.aln) recognizes constant rotates, memory loops, simple RPC exports and recursive call patterns. It unrolls shallow branches of binary recursion rather than replacing the call tree with a bottom-up recurrence. Loops may be unrolled or vectorized (`tail2-pos-go` adds eight terms per pass and wraps once per eight; `run-mem-store-loop!` fills memory via SIMD doubling), but no path uses a closed form, memoization, or period skipping. The floating-point loop batches steps with `f32-fma` but evaluates every step, even when values repeat. These fixtures exercise specialized paths as well as generic dispatch.
+The [`--caps none` interpreter](../../lib/wasm_exec.aln) recognizes constant rotates, memory loops, simple RPC exports and recursive call patterns. It unrolls shallow branches of binary recursion rather than replacing the call tree with a bottom-up recurrence. Loops may be unrolled or vectorized (`tail2-pos-go` adds 16 terms per pass and wraps once per 16; `run-mem-store-loop!` writes large spans in SIMD tiles of 256 or 512 words), but no path uses a closed form, memoization, or period skipping. The floating-point loop batches steps with `f32-fma` but evaluates every step, even when values repeat. These fixtures exercise specialized paths as well as generic dispatch.

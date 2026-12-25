@@ -1,15 +1,317 @@
 {
-  "c_sanitizer": "CLEAN (rope + rga, exit 0)",
+  "c_sanitizer": "SKIP (no sanitizer compiler)",
   "cpu": "AMD EPYC-Genoa Processor",
-  "cpu_pin": "47",
+  "cpu_pin": "90",
   "reps": 7,
   "schema": 1,
   "suite": "rope_crdt",
   "timing_method": "in-process kernel ms + GNU time wall/CPU/RSS (rotated interleaved rounds)",
-  "tool_versions": {"alien":"-O2 --strict-types","c":"gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)","go":"go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64","node":"v24.19.0","python":"Python 3.12.16"},
-  "uptime": "08:49:08 up 7 days,  2:06,  0 users,  load average: 87.93, 91.43, 91.93",
+  "tool_versions": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "go": "go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64",
+    "node": "v24.19.0",
+    "python": "Python 3.12.15"
+  },
+  "uptime": "10:24:54 up 20 days, 16:29,  6 users,  load average: 6.83, 8.18, 10.28",
   "workloads": [
-    {"arms":[{"arm":"Alien -O2","cpu_ms":70.0,"kernel_ms":74.736531,"kernel_ms_samples":[71.091273,73.391683,73.739398,74.736531,77.640492,78.039804,78.410303],"peak_rss_mib":46.5,"sha256":"d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985","sha256_check":"EXACT","vs_alien":"1.00x","wall_ms":84.216712,"wall_ms_samples":[80.663751,83.297014,83.116262,84.216712,87.378152,87.968422,88.538292]},{"arm":"C -O3 -march=native","cpu_ms":140.0,"kernel_ms":137.773,"kernel_ms_samples":[137.829,136.181,137.773,136.142,144.426,138.853,137.353],"peak_rss_mib":15.02734375,"sha256":"d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985","sha256_check":"EXACT","vs_alien":"1.84x","wall_ms":152.760251,"wall_ms_samples":[152.760251,151.439258,152.612598,151.065044,158.842536,153.823275,153.161598]},{"arm":"Go","cpu_ms":210.0,"kernel_ms":211.999,"kernel_ms_samples":[211.999,199.221,197.117,196.983,221.626,214.491,238.646],"peak_rss_mib":37.546875,"sha256":"d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985","sha256_check":"EXACT","vs_alien":"2.84x","wall_ms":222.644122,"wall_ms_samples":[222.644122,210.885063,207.721271,208.825556,232.720813,225.300259,250.434704]},{"arm":"Node.js","cpu_ms":490.0,"kernel_ms":433.273,"kernel_ms_samples":[413.023,407.127,418.952,433.273,436.439,442.057,468.015],"peak_rss_mib":132.98046875,"sha256":"d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985","sha256_check":"EXACT","vs_alien":"5.80x","wall_ms":510.204842,"wall_ms_samples":[493.73782,484.057458,497.461497,511.727517,519.694146,510.204842,544.964778]},{"arm":"Python","cpu_ms":1750.0,"kernel_ms":1658.683,"kernel_ms_samples":[1604.12,1605.53,1640.476,1664.482,1705.895,1658.683,1709.348],"peak_rss_mib":33.14453125,"sha256":"d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985","sha256_check":"EXACT","vs_alien":"22.19x","wall_ms":1781.248759,"wall_ms_samples":[1728.538556,1728.506327,1764.704714,1796.176889,1835.453549,1781.248759,1844.325122]}],"description":"Workload 1: 100,000 random edits on a ~1 MiB UTF-8 document (persistent rope)","load_after":"84.56 90.40 91.58 62/40808 3632217","load_before":"87.93 91.43 91.93 60/40474 3623920","sha256":"d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985","workload":"rope"},
-    {"arms":[{"arm":"Alien -O2","cpu_ms":50.0,"kernel_ms":60.145351,"kernel_ms_samples":[60.898767,59.089047,60.789912,60.145351,59.317942,64.70545,57.322351],"peak_rss_mib":48.0,"sha256":"606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4","sha256_check":"EXACT","vs_alien":"1.00x","wall_ms":65.35616,"wall_ms_samples":[66.187375,64.60698,66.033022,65.35616,64.419578,69.875118,62.752653]},{"arm":"C -O3 -march=native","cpu_ms":60.0,"kernel_ms":63.459,"kernel_ms_samples":[63.623,61.278,65.417,61.97,63.459,67.555,62.18],"peak_rss_mib":13.52734375,"sha256":"606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4","sha256_check":"EXACT","vs_alien":"1.06x","wall_ms":68.110196,"wall_ms_samples":[68.110196,66.151611,70.309693,66.920761,68.598031,72.173485,66.967762]},{"arm":"Go","cpu_ms":320.0,"kernel_ms":330.291,"kernel_ms_samples":[338.04,326.53,333.461,331.744,325.764,330.291,297.822],"peak_rss_mib":34.546875,"sha256":"606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4","sha256_check":"EXACT","vs_alien":"5.49x","wall_ms":336.600037,"wall_ms_samples":[344.519091,332.845262,340.0036,338.261844,332.741396,336.600037,304.277747]},{"arm":"Node.js","cpu_ms":760.0,"kernel_ms":675.414,"kernel_ms_samples":[671.891,709.23,693.275,700.341,675.414,664.258,659.154],"peak_rss_mib":210.5078125,"sha256":"606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4","sha256_check":"EXACT","vs_alien":"11.23x","wall_ms":777.195591,"wall_ms_samples":[766.284132,804.504277,777.195591,788.790723,757.845881,799.412486,721.882761]},{"arm":"Python","cpu_ms":2500.0,"kernel_ms":2438.281,"kernel_ms_samples":[2387.192,2505.214,2438.281,2660.759,2386.699,2230.04,2475.513],"peak_rss_mib":51.15234375,"sha256":"606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4","sha256_check":"EXACT","vs_alien":"40.54x","wall_ms":2525.218979,"wall_ms_samples":[2465.323537,2590.359756,2525.218979,2745.462069,2478.027531,2311.660584,2556.121116]}],"description":"Workload 2: 50,000 collaborative edits, 3 RGA replicas, out-of-order delivery","load_after":"79.36 88.58 90.94 66/40505 3644698","load_before":"84.56 90.40 91.58 61/40808 3632217","sha256":"606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4","workload":"rga"}
+    {
+      "arms": [
+        {
+          "arm": "Alien -O2",
+          "cpu_ms": 80.0,
+          "kernel_ms": 80.085942,
+          "kernel_ms_samples": [
+            80.085942,
+            79.314946,
+            79.875365,
+            80.108196,
+            80.516343,
+            79.851999,
+            83.635131
+          ],
+          "peak_rss_mib": 46.55078125,
+          "sha256": "d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985",
+          "sha256_check": "EXACT",
+          "vs_alien": "1.00x",
+          "wall_ms": 90.56203,
+          "wall_ms_samples": [
+            90.56203,
+            89.272549,
+            91.605698,
+            90.452864,
+            90.961233,
+            90.256287,
+            95.543144
+          ]
+        },
+        {
+          "arm": "C -O3 -march=native",
+          "cpu_ms": 140.0,
+          "kernel_ms": 146.051,
+          "kernel_ms_samples": [
+            145.308,
+            145.601,
+            146.07,
+            146.051,
+            145.994,
+            146.193,
+            146.101
+          ],
+          "peak_rss_mib": 15.60546875,
+          "sha256": "d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985",
+          "sha256_check": "EXACT",
+          "vs_alien": "1.82x",
+          "wall_ms": 161.539774,
+          "wall_ms_samples": [
+            163.820294,
+            161.539774,
+            161.671194,
+            161.423478,
+            161.226421,
+            161.388065,
+            161.923405
+          ]
+        },
+        {
+          "arm": "Go",
+          "cpu_ms": 220.0,
+          "kernel_ms": 228.116,
+          "kernel_ms_samples": [
+            235.92,
+            222.179,
+            238.911,
+            228.116,
+            231.694,
+            226.4,
+            224.585
+          ],
+          "peak_rss_mib": 40.203125,
+          "sha256": "d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985",
+          "sha256_check": "EXACT",
+          "vs_alien": "2.85x",
+          "wall_ms": 239.81654,
+          "wall_ms_samples": [
+            247.770542,
+            236.956263,
+            249.722534,
+            239.81654,
+            243.595066,
+            238.006893,
+            239.67097
+          ]
+        },
+        {
+          "arm": "Node.js",
+          "cpu_ms": 530.0,
+          "kernel_ms": 462.835,
+          "kernel_ms_samples": [
+            454.63,
+            462.835,
+            464.532,
+            463.448,
+            462.54,
+            462.607,
+            466.205
+          ],
+          "peak_rss_mib": 133.078125,
+          "sha256": "d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985",
+          "sha256_check": "EXACT",
+          "vs_alien": "5.78x",
+          "wall_ms": 547.124491,
+          "wall_ms_samples": [
+            536.158073,
+            543.514961,
+            547.124491,
+            550.007492,
+            550.99709,
+            546.725018,
+            548.937395
+          ]
+        },
+        {
+          "arm": "Python",
+          "cpu_ms": 1890.0,
+          "kernel_ms": 1786.39,
+          "kernel_ms_samples": [
+            1756.574,
+            1848.21,
+            1760.933,
+            1795.8,
+            1776.82,
+            1820.928,
+            1786.39
+          ],
+          "peak_rss_mib": 32.6484375,
+          "sha256": "d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985",
+          "sha256_check": "EXACT",
+          "vs_alien": "22.31x",
+          "wall_ms": 1921.985755,
+          "wall_ms_samples": [
+            1888.553685,
+            1982.117234,
+            1892.444019,
+            1929.595847,
+            1913.424084,
+            1955.323403,
+            1921.985755
+          ]
+        }
+      ],
+      "description": "Workload 1: 100,000 random edits on a ~1 MiB UTF-8 document (persistent rope)",
+      "load_after": "6.55 8.03 10.18 7/48097 1961566",
+      "load_before": "6.83 8.18 10.28 5/48105 1958293",
+      "sha256": "d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985",
+      "workload": "rope"
+    },
+    {
+      "arms": [
+        {
+          "arm": "Alien -O2",
+          "cpu_ms": 50.0,
+          "kernel_ms": 60.629792,
+          "kernel_ms_samples": [
+            60.463972,
+            61.939232,
+            60.629792,
+            60.851988,
+            59.695248,
+            62.917372,
+            60.325502
+          ],
+          "peak_rss_mib": 33.71875,
+          "sha256": "606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4",
+          "sha256_check": "EXACT",
+          "vs_alien": "1.00x",
+          "wall_ms": 66.507222,
+          "wall_ms_samples": [
+            66.352017,
+            67.160081,
+            65.719061,
+            66.090412,
+            66.876611,
+            68.842464,
+            66.507222
+          ]
+        },
+        {
+          "arm": "C -O3 -march=native",
+          "cpu_ms": 60.0,
+          "kernel_ms": 70.353,
+          "kernel_ms_samples": [
+            70.536,
+            69.92,
+            69.327,
+            70.244,
+            71.293,
+            76.208,
+            70.353
+          ],
+          "peak_rss_mib": 13.01171875,
+          "sha256": "606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4",
+          "sha256_check": "EXACT",
+          "vs_alien": "1.16x",
+          "wall_ms": 75.362629,
+          "wall_ms_samples": [
+            75.092379,
+            75.182996,
+            74.374112,
+            75.742222,
+            76.676345,
+            81.130183,
+            75.362629
+          ]
+        },
+        {
+          "arm": "Go",
+          "cpu_ms": 490.0,
+          "kernel_ms": 502.958,
+          "kernel_ms_samples": [
+            482.154,
+            483.248,
+            516.187,
+            470.445,
+            537.153,
+            515.817,
+            502.958
+          ],
+          "peak_rss_mib": 36.3125,
+          "sha256": "606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4",
+          "sha256_check": "EXACT",
+          "vs_alien": "8.30x",
+          "wall_ms": 511.094892,
+          "wall_ms_samples": [
+            489.965921,
+            491.22851,
+            523.850696,
+            478.278762,
+            544.577689,
+            523.031497,
+            511.094892
+          ]
+        },
+        {
+          "arm": "Node.js",
+          "cpu_ms": 850.0,
+          "kernel_ms": 777.795,
+          "kernel_ms_samples": [
+            772.641,
+            777.795,
+            759.28,
+            778.128,
+            784.279,
+            800.912,
+            756.493
+          ],
+          "peak_rss_mib": 237.42578125,
+          "sha256": "606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4",
+          "sha256_check": "EXACT",
+          "vs_alien": "12.83x",
+          "wall_ms": 880.56943,
+          "wall_ms_samples": [
+            870.404693,
+            880.56943,
+            900.374868,
+            881.905911,
+            875.70435,
+            897.084961,
+            845.993909
+          ]
+        },
+        {
+          "arm": "Python",
+          "cpu_ms": 2530.0,
+          "kernel_ms": 2491.395,
+          "kernel_ms_samples": [
+            2542.813,
+            2491.395,
+            2474.266,
+            2514.217,
+            2433.789,
+            2524.185,
+            2479.32
+          ],
+          "peak_rss_mib": 50.80078125,
+          "sha256": "606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4",
+          "sha256_check": "EXACT",
+          "vs_alien": "41.09x",
+          "wall_ms": 2581.951637,
+          "wall_ms_samples": [
+            2639.535502,
+            2581.951637,
+            2557.422402,
+            2600.76795,
+            2521.394305,
+            2624.454619,
+            2570.433904
+          ]
+        }
+      ],
+      "description": "Workload 2: 50,000 collaborative edits, 3 RGA replicas, out-of-order delivery",
+      "load_after": "7.67 8.17 10.16 7/48720 1967780",
+      "load_before": "6.55 8.03 10.18 7/48097 1961566",
+      "sha256": "606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4",
+      "workload": "rga"
+    }
   ]
 }

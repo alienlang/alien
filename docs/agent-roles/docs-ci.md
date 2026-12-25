@@ -4,6 +4,8 @@ Follow [root rules](../../AGENTS.md), the [writing guide](../writing-style-guide
 
 ## Write for Developers
 
+- Keep code examples at 78 columns or fewer. Wrap long signatures and put `where` clauses on their own lines. Put each `let` or `let_par` binding on a separate line. Indent nested UI trees and long calls vertically. Apply the same rule to Alien-H, canonical Alien and rendered examples. Preserve strings, syntax and behavior; label rewrapped output and check it against its source.
+
 - Start reports with **At a Glance**: relative gains only, then absolute measurements, matched baselines and limitations below. Link every cited commit to its GitHub commit page, never a bare hash. Keep README and user guides timeless: no hashes, sprint dates, wave or round labels. Put history in the [changelog](../CHANGELOG.md) and `docs/changelog/YYYY-MM-DD.md`.
 - Put tested quickstarts, API workflows, real examples and deployment steps first. Show headline benchmarks, Light/Dark visuals and real demos near the top. Link first mentions to exact sources or anchors. Move ABI, bytecode, wire details and proof inventories into bidirectionally linked `docs/<pillar>-internals.md` appendices. Avoid single-rival sections, opcode lists and bug lists in README.
 - Keep public specs, proposals, roadmaps, benchmark analyses and audits canonical in GitHub. Use `docs/designs/<domain>/<kebab>.md` or `docs/reports/<kebab>.md`, indexed from the [docs directory](../README.md). Keep review notes concise in trailers, PR reviews or docs. Update the style guide when preferences change.

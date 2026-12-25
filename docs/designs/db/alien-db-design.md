@@ -684,7 +684,7 @@ All benchmarks run on quiet hardware with alternating arm order, explicit warmup
 
 </blockquote>
 
-Full methodology, every arm, and honest gaps: [User Guide §11](../../db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware). Every number below comes from `bench/db/results/` (the mTLS pool: `bench/db/results_mtls_pool_w12.json`); ratios are OSS time (or TPS) over AlienDB's, and rows that Wave 15 did not rerun keep their Wave 11 to 14 values.
+Full methodology, every arm, and honest gaps: [User Guide Section 11](../../db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware). Every number below comes from `bench/db/results/` (the mTLS pool: `bench/db/results_mtls_pool_w12.json`); ratios are OSS time (or TPS) over AlienDB's, and rows that Wave 15 did not rerun keep their Wave 11 to 14 values.
 
 - **`ALNR` v1 TPCB vs PostgreSQL 17.2, `fsync` + `async`, 1/4/8/16 clients, 72 verified trials (`results_alnr_vs_pg17`)**
   - **AlienDB (AlienQL):** **14,322.9 TPS** at 16c `fsync`, **84,579.2** at 16c `async`

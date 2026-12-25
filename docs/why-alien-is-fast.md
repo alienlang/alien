@@ -610,12 +610,14 @@ Low-level compiler and kernel tuning normally stalls when subtle miscompilations
 
 ### Core benchmark gaps
 
-Alien leads on 34 of 34 suite averages in the [standard library summary](../bench/stdlib_summary.json), but not on every workload. Three of 161 workload medians trail the fastest eligible native rival. DNS also has inconsistent results across paired rounds. All four remain **Active WIP (optimization in progress)**. Ratios are rival time divided by Alien time; below `1.00x` means the rival is faster.
+Alien leads on 34 of 34 suite averages in the [standard library summary](../bench/stdlib_summary.json). Two of 161 workload medians trail the fastest eligible native rival. Some leads are narrow or vary between captures. Ratios divide rival time by Alien time; below `1.00x` means the rival is faster.
 
-- [CSV](../bench/xlang/README.md#core-workloads): `0.991x` vs C by process wall time. The harness keeps no spread, so the small gap is uncertain.
-- [WebSocket](../bench/h2_ws/README.md): `0.990x` vs Rust by process wall time. Alien won four of nine rounds.
-- [Network and archive round trips](../bench/netarch/README.md), DNS: `1.297x` by separate medians, but `0.983x` by median paired ratio. Alien beats C in only three of nine rounds. Alien leads `libarchive` on TAR and both ZIP workloads.
-- [Sparse matrix-vector multiplication](../bench/scicomp/README.md), eight cores: `0.820x` vs C with OpenMP.
+- [CSV](../bench/xlang/README.md#core-workloads) now leads C at `1.236x` by wall time, up from `0.991x`.
+- [WebSocket](../bench/h2_ws/README.md): `1.049x` vs Rust by wall time. Alien won eight of nine rounds, but the ranges overlap (Active WIP).
+- [DNS](../bench/netarch/README.md): `1.055x` vs C by separate medians and `1.073x` by median paired ratio. Alien won eight of nine rounds, up from three in the previous capture. The ranges still overlap.
+- [ZIP store](../bench/netarch/README.md): Alien still led C, but its median time rose 10.1% while C's fell 0.8%. The cause is unknown (Active WIP).
+- [Sparse matrix-vector multiplication](../bench/scicomp/README.md), eight workers: `0.820x` vs C with OpenMP (Active WIP).
+- [Zstandard, 64 KiB pages](../bench/zstd/README.md): `0.9945x` vs C using a reused buffer. Alien trailed in all seven rounds (Active WIP).
 
 The aggregate uses each suite's selected metric. It does not always compare the same number of cores:
 
@@ -624,7 +626,11 @@ The aggregate uses each suite's selected metric. It does not always compare the 
   - Eight logical CPUs (72-79): `2.287x` geometric mean, `11/11` wins in the recorded run. The [run notes](../bench/parquet/README.md) report three wins in four runs for `zstd:i`, which trails on minimum time (`0.974x`). Both `zstd:i` variability and `dict:all` scaling remain Active WIP.
   - One core (CPU 72): `1.491x` geometric mean, `9/11` wins. Both Zstd projections remain Active WIP.
 - [FFT and linear algebra](../bench/linalg_fft/README.md): Alien leads on all 11 matched workloads against native rivals (`3.633x` geomean). Against NumPy 2.5.5 it leads cleanly on seven (`1.416x` geomean, flipping real FFT and LU solve; `gemm_256_8c` edges the co-run median for `8/11` raw medians but remains slower than NumPy's prior `0.208 ms` capture, so all four dense GEMMs remain Active WIP / parity against OpenBLAS).
-- [Wasm](../bench/wasm/README.md): the summary uses wall time including startup (`34.100x` vs Node V8). In process, Alien also leads on all `7/7` workloads (`4.093x` geometric mean vs Node V8, `float` `1.803x`) and `6/6` supported workloads vs wazero v1.10.1 (`2.900x` in process, `3.535x` wall).
+- [Wasm](../bench/wasm/README.md): the aggregate includes process startup. Cold RPC took 20.5% longer in process than in the previous capture (Active WIP).
+  - Node V8, seven workloads: `35.285x` by wall time.
+  - Node V8: `3.848x` in process, with all seven medians ahead.
+  - wazero v1.10.1, six supported workloads: `3.672x` by wall time.
+  - wazero: `2.985x` in process.
 
 ### Further comparisons and tradeoffs
 
@@ -644,9 +650,9 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     **2.57x** OCaml), `DeltaBlue` (`6.12 ms`, **1.04x** C11 / **1.22x** C++ / **1.64x** Rust / **3.18x**
     OCaml), and `Richards` (`3.58 ms`, **1.02x** C11 / **1.04x** C++ / **2.09x** OCaml).
 - **[Cross-language benchmarks](../bench/xlang/README.md):** Each capture includes process startup and input reads.
-  - [Core workloads](../bench/xlang/results.json): Alien had the lowest median on seven of eight workloads in seven rotated rounds on CPU 66. CSV narrowly trailed C. The [largest slowdown](../bench/xlang/README.md#changes-since-the-previous-core-run) was Base64, which took 41% longer than in the previous capture (Active WIP).
-  - [Unicode](../bench/xlang/results_unicode.json): Alien led ICU 67.1 on all six workloads with a **2.555x** geometric mean in 11 rounds on CPU 12.
-  - [Frame decode](../bench/xlang/README.md#frame-decode-results): LZ4 JSON was near parity, and Zstandard trailed on JSON at all three levels (Active WIP).
+  - [Core workloads](../bench/xlang/results.json): Alien led on all eight medians. CSV moved ahead of C, but [regex slowed 24.5%](../bench/xlang/README.md#changes-since-the-previous-core-run) between captures (Active WIP).
+  - [Unicode](../bench/xlang/results_unicode.json): Alien led ICU 67.1 on all six workloads with a **2.757x** geometric mean in 11 rounds on CPU 38.
+  - [Frame decode](../bench/xlang/README.md#frame-decode-results): Alien trailed on three JSON rows (LZ4 level 1 and Zstandard levels 3 and 19, Active WIP).
 - **Irregular pointer-chasing and data-dependent indirect indices:**
   - **Certified CDCL SAT
     ([`bench/sat`](https://github.com/alienlang/alien-sci/blob/main/bench/sat/README.md)) &
@@ -661,7 +667,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     - **Other suite geometric means against the fastest eligible native rival per workload:**
       - [JSON Schema](../bench/jsonschema/results.json): `1.329x`.
       - [Datalog](../bench/datalog/results.json): `4.114x`.
-      - [Ropes and CRDTs](../bench/rope_crdt/results.json): `1.395x`.
+      - [Ropes and CRDTs](../bench/rope_crdt/results.json): `1.455x` for the kernels. RGA widened its lead because C slowed more. Alien used more peak memory on both workloads (Active WIP).
       - [Vector search](../bench/ann/README.md): `1.944x` (`1.875x` on a companion scattered-core run; `c_sanitizers: true`).
         - Decisive `#1` margins on `4/5` workloads; `exact_8c` is a statistical tie with Rust across both Genoa runs (pooled medians `5.014` vs `5.036 ms`, `63%` pair wins; Rust had the lower single-run min on the scattered run).
       - [Graph analytics](../bench/graph_analytics/README.md): `2.977x`.
@@ -670,16 +676,23 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       - [Queries and diffs](../bench/query/README.md): `2.105x`.
         - Including the faster GNU diff patch on `diff-20pct` gives `2.058x`. The patch reconstructs the target, but its bytes differ from Alien's output.
         - JSONPath slowed from `21.67 ms` to `46.85 ms` between captures, despite retaining the lowest median.
-      - [Regex, CSV and templates](../bench/regcsv/README.md): `3.000x`. Python was faster than every native rival on `regex-cap`; including it gives `2.728x` against the fastest rival per workload.
-      - [Wire formats](../bench/wire/README.md): `1.463x`.
-      - [HTTP/2 and WebSocket](../bench/h2_ws/README.md): `1.073x` by wall time, compared with `1.747x` for the codecs alone. WebSocket wall time trails Rust by 1.0%, with overlapping ranges (Active WIP).
+      - [Regex, CSV and templates](../bench/regcsv/README.md): `3.268x` against the fastest native rival.
+        - Against the fastest rival in any language: `2.980x`. Python beat every native rival on `regex-cap`.
+        - Peak resident memory still exceeds C and Rust on `regex-scan` and `regex-cap` (Active WIP).
+      - [Wire formats](../bench/wire/README.md): `1.242x`. Alien led all four workload medians, but MessagePack and CBOR both took about 40% longer than in the previous capture (Active WIP).
+      - [HTTP/2 and WebSocket](../bench/h2_ws/README.md): `1.115x` by process wall time and `1.993x` for the codecs alone.
       - [HTML5](../bench/html5/README.md): `2.058x` (`2.221x` on a companion 7-round run; `c_sanitizers: pass`). `query` ranges are now disjoint from C, while `parse` is now a near-tie (`1.029x` median, down from `1.148x`).
+      - [Raster](../bench/raster/README.md), Bezier scene on CPU 44:
+        - Kernel: `1.456x` vs C. Alien's time rose 5.6% between captures (Active WIP).
+        - Wall: `1.637x` vs C. Alien's time rose 4.9% (Active WIP).
+        - C slowed more, so these wider leads do not mean Alien got faster.
+        - Peak memory: Alien used `3.0x` the memory of C (Active WIP).
       - [Raft](../bench/raft/README.md): `1.469x` vs Go for the `commit100k` kernel. Alien took `55.96 ms` in the kernel and `174.18 ms` end to end.
       - [Bzip2 and XZ](../bench/bzip2_xz/README.md): `1.950x` vs the system tools, including shell redirection. The prior run used a different host and huge-page policy.
       - [Text formatting](../bench/textfmt/README.md): `1.577x` by wall time. The host and huge-page policy changed between captures.
         - The in-process speedup fell from `1.949x` to `1.766x`.
         - Alien peak resident memory rose by `16%` to `60%` across workloads.
-    - **Sanitizer coverage:** The recorded query, HTTP/2, regex/CSV, Raft and text formatting runs skipped C sanitizer checks because the runtimes were unavailable (vector search and HTML5 now pass ASan+UBSan+LSan). The Bzip2 and XZ suite uses system binaries instead of compiling a C baseline.
+    - **Sanitizer coverage:** The recorded query, HTTP/2, regex/CSV, network and archive, raster, rope, Raft and text formatting runs skipped C sanitizer checks because the runtimes were unavailable (vector search and HTML5 now pass ASan+UBSan+LSan). The Bzip2 and XZ suite uses system binaries instead of compiling a C baseline.
     - **[Hashes and sketches](../bench/hash_sketch/README.md):** Alien has the lowest median on all six workloads in the recorded run. XXH32 and SHA-256 are near-ties.
     - **Additional suite results and per-suite sanitizer checks (core +
       [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci) domain suites):** `bpe` (`3/3 #1`,
@@ -885,9 +898,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       [`1.57x` C], `em` `126.51` [`2.05x` C], all 18 arms `med/min <= 1.079`), `textidx` (`4/4 #1`, CPU 96:
       `sais` `34.35` [`1.12x` C / `1.18x` Rust], `fm` `44.60` [`1.34x` Rust / `1.36x` Go / `1.59x` C],
       `myers48` `1.78` [`1.59x` Rust / `1.64x` C], `myers128` `1.79` [`2.08x` Rust / `2.44x` C], all 24 arms
-      `med/min <= 1.056`), `raster` (`2/2 #1`, CPU 96: `bezier_1024_500_kernel` `68.2` [`1.26x` C `86.1` /
-      `1.97x` Go `134.3`], `bezier_1024_500_wall` `75.3` [`1.42x` C `107.3`], all 10 arms
-      `med/min <= 1.085`), `cosmo_star` (`3/3 #1`, CPU 158: `catalog` `29.38` vs Rust `57.33` [`1.95x`] / C
+      `med/min <= 1.056`), `cosmo_star` (`3/3 #1`, CPU 158: `catalog` `29.38` vs Rust `57.33` [`1.95x`] / C
       `67.02 ms` [`2.28x`], `stars` `36.34` vs Rust `36.53` [`1.01x`] / C `42.67 ms` [`1.17x`], `spectrum`
       `5.99` vs C `7.84 ms` [`1.31x`], all 18 arms `med/min <= 1.047`), `quant` (`3/3 #1` across both 1c &
       8c, CPU 144 / 144-151: `asian` 1c `219.5` [`1.79x` C] / 8c `43.9` [`1.48x` C], `psor` 1c `21.4`

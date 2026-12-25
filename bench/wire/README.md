@@ -46,38 +46,52 @@ Every arm must match the pinned full SHA-256 of the output before it is timed. T
 
 ## Recorded results
 
-[Median wall times](results.json) in milliseconds. CPU 9, 11 rounds. These timings predate the latest CBOR, MessagePack and Protobuf codec changes. The one-minute load was about 64 to 65. The raw samples show substantial variation; compare the medians rather than treating a single run as representative.
-
-Alien has the lowest median on all 4 workloads among the implementations measured. Its geometric mean speedup over the fastest available C, Rust or Go baseline per workload is **1.463x**.
-
-- **`protobuf`**:
-  - Alien: 4.503 ms.
-  - C: 6.682 ms.
-  - Rust: 5.514 ms.
-  - Go: 11.143 ms.
-  - Node.js: 150.444 ms.
-  - Python: 116.966 ms.
-- **`msgpack`**:
-  - Alien: 3.816 ms.
-  - C: 5.648 ms.
-  - Rust: 6.013 ms.
-  - Go: 9.179 ms.
-  - Node.js: 165.883 ms.
-  - Python: 93.943 ms.
-- **`cbor`**:
-  - Alien: 3.727 ms.
-  - C: 6.048 ms.
-  - Rust: 6.060 ms.
-  - Go: 9.369 ms.
-  - Node.js: 171.711 ms.
-  - Python: 106.974 ms.
-- **`cbor-det`**:
-  - Alien: 3.585 ms.
-  - C: 5.861 ms.
-  - Rust: 5.581 ms.
-  - Go: 8.938 ms.
-  - Node.js: 162.738 ms.
-  - Python: 101.065 ms.
+- **Run:**
+  - [Median wall times and raw samples](results.json), CPU 22, 11 rounds.
+  - Compiler tools built at [`b64d66d1927`](https://github.com/alienlang/alien/commit/b64d66d19270f259223b36dd0ad72f732b60d1e6); run from `f30143751c`, with identical compiler and wire sources.
+  - One-minute load was 7.23 at the start and 9.76 at the end.
+  - All six arms ran. The optional before arm was omitted.
+- **Summary:**
+  - Alien has the lowest median on all 4 workloads among the implementations measured.
+  - Geometric mean speedup over the fastest C, Rust or Go baseline per workload: **1.242x** (previous record: 1.463x).
+- **Active WIP (regressions from the previous record):**
+  - Alien medians are higher on all 4 workloads:
+    - `protobuf`: 4.503 to 4.577 ms (+1.6%).
+    - `msgpack`: 3.816 to 5.469 ms (+43.3%).
+    - `cbor`: 3.727 to 5.197 ms (+39.4%).
+    - `cbor-det`: 3.585 to 4.441 ms (+23.9%).
+  - Cause is not isolated. CPU, load, codec sources, and Rust and Go patch versions differ from the previous run (CPU 9, load about 64 to 65).
+  - Raw samples vary (`cbor-det` Alien: 4.053 to 14.396 ms), so treat small differences with caution.
+  - MessagePack and CBOR times overlap both C and Rust. Deterministic CBOR overlaps C, Rust and Go.
+- **Median wall times:**
+  - **`protobuf`:**
+    - Alien: 4.577 ms.
+    - C: 6.667 ms.
+    - Rust: 5.453 ms.
+    - Go: 11.267 ms.
+    - Node.js: 132.888 ms.
+    - Python: 118.117 ms.
+  - **`msgpack`:**
+    - Alien: 5.469 ms.
+    - C: 6.481 ms.
+    - Rust: 6.372 ms.
+    - Go: 10.308 ms.
+    - Node.js: 167.532 ms.
+    - Python: 101.320 ms.
+  - **`cbor`:**
+    - Alien: 5.197 ms.
+    - C: 6.266 ms.
+    - Rust: 6.337 ms.
+    - Go: 9.907 ms.
+    - Node.js: 164.095 ms.
+    - Python: 111.769 ms.
+  - **`cbor-det`:**
+    - Alien: 4.441 ms.
+    - C: 6.412 ms.
+    - Rust: 6.310 ms.
+    - Go: 10.820 ms.
+    - Node.js: 161.459 ms.
+    - Python: 110.795 ms.
 
 Set `ALIEN_OUT_JSON=bench/wire/results.json` or pass `--out-json bench/wire/results.json` to regenerate [`results.json`](results.json) directly from `./bench/wire/run.aln`.
 

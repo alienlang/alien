@@ -30,5 +30,14 @@ Compiler self-size ranks below compile and runtime speed. Its [narrow rebaseline
 
 ## Keep Evidence Current
 
+- Add each `bench/<suite>/` to the sorted [coverage manifest](../../bench/perf_guard/coverage_manifest.sexp) exactly once. Run `make check-perf-guard-coverage` to check the binding, not just the name. Missing, duplicate and stale entries fail. New suites have [three options](../../bench/perf_guard/README.md#benchmark-coverage-gate-make-check-perf-guard-coverage):
+  - Use `catalog` when the guard builds a source in the suite. Identify that tracked source and its budgeted workload. A line count alone is not coverage.
+  - Otherwise use `history` for a validated time series or `stdlib-rollup` for a measured suite in the standard library summary. A skipped suite does not qualify.
+  - For example, `multicore` uses history. `aarch64` uses a compiled target for size; its native speed measurements still require Arm hardware.
+- Distinguish the [configured size tolerances](../../bench/perf_guard/budgets.json) from permission to raise a budget. The per-change gate is tighter than the cumulative default:
+  - `size_loc`: 5% per change, 10% cumulative for tracked Alien source lines, including `.aln` and `.als`.
+  - `size`: 2% per change, 5% cumulative for emitted binaries, sections and templates.
+  - `size_non_aln`: 0.2% per change, 2% cumulative before absolute limits. Keep convertible non-Alien code at zero net growth. Absolute limits override percentages; ratchet savings down.
+
 - On every win rerun the owning suite quietly with matched inputs, threads and warmups. Commit fresh `bench/**/results*.json`, regenerated charts, guides and coordinated README updates together. Never edit generated blocks manually. Ratchet gains with `make check-perf-guard RATCHET=1`. Never widen tolerance or drop a metric to pass.
 - Maintain append-only, commit-indexed [history](../../bench/history/README.md) in `bench/history/*.jsonl`. Record on benchmark refresh and performance sweeps. Compare both the previous snapshot and historical best on matched hosts. Update trend charts. Flag any lost lead immediately. Bisect and assign fixes for strict size, memory and allocation rows at 3% (single step or versus all-time best) and for relaxed rows at 5% single step or 8% versus all-time best.

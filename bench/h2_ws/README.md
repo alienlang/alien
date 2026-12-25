@@ -16,32 +16,38 @@ The runner checks the C comparator under ASan and UBSan when the runtimes are av
 
 ## Recorded results
 
-- **1.747x** geometric mean for codec time against the fastest native rival on each workload.
-- **1.073x** geometric mean for process wall time, including startup and input handling.
-- **One loss:** WebSocket wall time trails Rust by 1.0% (Active WIP).
+- **1.993x** geometric mean for codec time against the fastest native rival on each workload.
+- **1.115x** geometric mean for process wall time, including startup and input handling.
+- **No median losses:** Alien leads every rival on both metrics. The smallest lead is WebSocket wall time, 1.049x vs Rust with overlapping ranges (Active WIP).
 
-[All 18 arms](results.json) matched the reference outputs at [`35e30cb8c5c`](https://github.com/alienlang/alien/commit/35e30cb8c5c250ab4c3e6a8e7ab20df3b97c93e8). Nine rotated rounds ran on CPU 30 of a shared 166-CPU AMD EPYC Genoa host. Toolchains: GCC 15.2.1, Rust 1.100.0, Go 1.27.4, Node v24.19.0 and Python 3.12.15. The sanitizer runtimes were unavailable, so the C sanitizer check was skipped.
+[All 18 arms](results.json) matched the reference outputs with the compiler built at [`b64d66d1927`](https://github.com/alienlang/alien/commit/b64d66d19270f259223b36dd0ad72f732b60d1e6) and the library at [`f30143751cb`](https://github.com/alienlang/alien/commit/f30143751cb835e379f132047af4e91d838eff92). Compiler sources are identical at both commits. Nine rotated rounds ran on CPU 108 of a shared 166-CPU AMD EPYC Genoa host. Toolchains: GCC 15.2.1, Rust 1.100.0, Go 1.27.4, Node v24.19.0 and Python 3.12.15. The sanitizer runtimes were unavailable, so the C sanitizer check was skipped.
 
-Both hardware threads of the core were at least 98% idle over the three-second preflight. One-minute load then rose from 19.28 to 33.14 during the run, and idle time was not sampled again. Treat small margins with caution.
+Both hardware threads of the core were at least 98% idle over the three-second preflight. One-minute load then rose from 5.61 to 7.02 during the run, and idle time was not sampled again. Treat small margins with caution.
 
-Each bullet compares medians with the fastest native rival. Brackets give the full sample range, not a confidence interval.
+Each bullet compares medians with the fastest native rival for that metric. Brackets give the full sample range, not a confidence interval. Alien won all nine rounds unless noted.
 
 - **`hpack`**
-  - Codec: 61.42 ms [60.76-81.76] vs C 67.18 ms [66.79-68.22] (1.094x). The ranges overlap because of one slow Alien round; Alien won the other eight.
-  - Wall: 62.71 ms [61.82-84.36] vs C 68.15 ms [67.73-69.44] (1.087x). The same slow round makes these ranges overlap.
+  - Codec: 61.32 ms [60.23-63.60] vs C 67.50 ms [67.08-68.21] (1.101x).
+  - Wall: 62.18 ms [61.00-64.44] vs C 68.36 ms [67.97-69.20] (1.099x).
 - **`h2frames`**
-  - Codec: 3.66 ms [3.45-5.03] vs Rust 6.59 ms [6.48-7.28] (1.803x).
-  - Wall: 15.98 ms [14.80-17.55] vs Rust 18.32 ms [17.70-20.71] (1.146x).
+  - Codec: 2.27 ms [2.16-2.87] vs C 5.32 ms [5.09-6.30] (2.343x). Alien's range spans 32% of its median.
+  - Wall: 13.06 ms [12.48-13.53] vs Rust 15.71 ms [15.06-16.84] (1.203x).
 - **`ws`**
-  - Codec: 23.45 ms [22.83-29.88] vs Rust 63.39 ms [61.85-69.30] (2.703x).
-  - Wall: 109.04 ms [101.43-123.45] vs Rust 107.99 ms [104.27-118.45] (0.990x, Active WIP). The ranges overlap, and Alien won four of nine rounds.
+  - Codec: 18.62 ms [17.28-19.40] vs Rust 57.17 ms [54.17-59.98] (3.070x).
+  - Wall: 91.64 ms [88.14-99.33] vs Rust 96.08 ms [93.61-104.70] (1.049x). The ranges overlap, and Alien won eight of nine rounds.
 
 ### Change from the previous capture
 
-The [previous capture](https://github.com/alienlang/alien/blob/731268cc2b8/bench/h2_ws/results.json) ran on CPU 8 with one-minute load near 10.5. The HTTP/2 frame codec has also changed since then, so these two runs cannot separate a code regression from host load.
+The [previous capture](https://github.com/alienlang/alien/blob/8b2e101f61f/bench/h2_ws/results.json) ran on CPU 30 while one-minute load rose from 19.28 to 33.14. The compiler and HTTP/2 frame codec have also changed since then, and most rival medians fell too, so these two runs cannot separate code gains from lower host load.
 
-- **`h2frames` codec, Alien:** the median rose 48%, from 2.47 ms to 3.66 ms (Active WIP).
-- **`h2frames` codec, C:** the median rose 11%, from 6.13 ms to 6.78 ms.
-- **`h2frames` codec, Rust:** the median rose 5%, from 6.26 ms to 6.59 ms. Rust replaced C as the fastest rival.
-- **`ws` codec, Alien:** the median rose 23%, from 19.10 ms to 23.45 ms (Active WIP).
-- **`ws` codec, Rust:** the median rose 9%, from 58.32 ms to 63.39 ms.
+- **`h2frames` codec, Alien:** the median fell 38%, from 3.66 ms to 2.27 ms.
+- **`h2frames` codec, C:** the median fell 22%, from 6.78 ms to 5.32 ms. C replaced Rust as the fastest rival.
+- **`h2frames` codec, Rust:** the median fell 18%, from 6.59 ms to 5.40 ms.
+- **`ws` codec, Alien:** the median fell 21%, from 23.45 ms to 18.62 ms.
+- **`ws` codec, Rust:** the median fell 10%, from 63.39 ms to 57.17 ms.
+- **`ws` wall, Alien:** the median fell 16%, from 109.04 ms to 91.64 ms.
+- **`ws` wall, Rust:** the median fell 11%, from 107.99 ms to 96.08 ms.
+- **`hpack` codec vs Rust:** the lead narrowed from 1.278x to 1.259x.
+- **`hpack` codec vs Go:** the lead narrowed from 1.949x to 1.855x.
+
+No Alien median rose on either metric.

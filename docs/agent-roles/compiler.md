@@ -27,6 +27,8 @@ Port callers with [shipped capabilities](../alien-s.md#current-capabilities-and-
 
 ## Guard Compile Time
 
+- When adding a benchmark, [register its regression coverage](perf.md#keep-evidence-current) and run `make check-perf-guard-coverage`. Track emitted code (`size`) separately from Alien source lines (`size_loc`). Neither allowance changes the non-Alien code freeze, absolute limits or the rebaseline requirements below.
+
 - Keep heavy passes, debug data, self-tests and irrelevant targets off `-O0`/`-O1`. Permit a small `-O2` compile cost only for a material measured runtime win under the [framework](../tradeoff-framework.md). Remove quadratic walks, repeated CFG, dominator or HAMT builds, ungated scans and needless allocations first.
 - Rebaseline only eligible compiler self-size and pure tool metrics in a separate three-family reviewed `Perf-Budget-Raise:` commit using `compiler-size-policy:`. Compare matched pre-growth baselines. Require zero fast-profile or runtime regression, no lost leads, at most +0.10% `-O2` compile cost, size caps and fixed point. Never hide unrelated failures. Exclude runtime templates, user outputs and non-Alien tools. Pure `.aln` test growth is allowed.
 
