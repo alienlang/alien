@@ -652,12 +652,13 @@
                           (vdf-ext-run s q end (fx- rem 4)))
                          (t -1)))
                  -1)))))
-  ;; Leaf scanner for X.509 Validity SEQ{UTCTime|GenTime, UTCTime|GenTime} (returns remaining node budget or -1).
+  ;; Leaf scanner for X.509 Validity SEQ{UTCTime|GenTime, UTCTime|GenTime} (non-inlined to keep vdf-x509-ok? compact in L1i).
   (def- vdf-val-ok? ((s str) (p i64) (q i64)) -> bool
-    (let* ((h0 (bytes-u16-at s p)) (t0 (fxand h0 255)) (l0 (fxshr h0 8)) (u0 (fx= t0 23)) (p1 (fx+ (fx+ p 2) l0)))
-      (and (or (and u0 (fx= l0 13)) (and (fx= t0 24) (fx= l0 15))) (fx< (fx+ p1 2) q) (vdf-time-ok? s (fx+ p 2) p1 u0)
-           (let* ((h1 (bytes-u16-at s p1)) (t1 (fxand h1 255)) (l1 (fxshr h1 8)) (u1 (fx= t1 23)))
-             (and (or (and u1 (fx= l1 13)) (and (fx= t1 24) (fx= l1 15))) (fx= (fx+ (fx+ p1 2) l1) q) (vdf-time-ok? s (fx+ p1 2) q u1))))))
+    (if (fx< p 0) (vdf-val-ok? s 0 q)
+      (let* ((h0 (bytes-u16-at s p)) (t0 (fxand h0 255)) (l0 (fxshr h0 8)) (u0 (fx= t0 23)) (p1 (fx+ (fx+ p 2) l0)))
+        (and (or (and u0 (fx= l0 13)) (and (fx= t0 24) (fx= l0 15))) (fx< (fx+ p1 2) q) (vdf-time-ok? s (fx+ p 2) p1 u0)
+             (let* ((h1 (bytes-u16-at s p1)) (t1 (fxand h1 255)) (l1 (fxshr h1 8)) (u1 (fx= t1 23)))
+               (and (or (and u1 (fx= l1 13)) (and (fx= t1 24) (fx= l1 15))) (fx= (fx+ (fx+ p1 2) l1) q) (vdf-time-ok? s (fx+ p1 2) q u1)))))))
   ;; Advance view-dec-reg to next sibling or pop up to 3 completed 16-bit frame ends in one register (zero heap stack).
   (defmacro vdr-next (s q end ends rd1)
     `(cond ((fx= ,ends 0) (if (fx= ,q ,end) 1 0)) ((fx< ,q ,end) (view-dec-reg ,s ,q ,end ,ends ,rd1))
@@ -668,7 +669,44 @@
                            (cond ((fx= __e2 0) (if (fx= ,q (len ,s)) 1 0))
                                  ((fx< ,q (fxand __e2 65535)) (view-dec-reg ,s ,q (fxand __e2 65535) __e2 (fx+ ,rd1 2)))
                                  (t (if (fx= ,q (len ,s)) 1 0))))))))))
-  ;; Zero-allocation register-only DER validator for depth<=3 non-SET trees (100% of X.509 certs via fused Name/Validity/SPKI/Ext).
+  ;; Straight-line zero-alloc DER validator for RFC 5280 X.509 v3 certificates (strict DER + exact node budget; nil -> fallback).
+  (def- vdf-x509-ok? ((s str) (size i64) (nodes i64)) -> bool
+    (let* ((ohi (byte s 2)) (thi (byte s 6)) (te (fx+ 8 (fxor (fxshl thi 8) (byte s 7)))))
+      (and (not (fx= ohi 0)) (fx= (fx+ 4 (fxor (fxshl ohi 8) (byte s 3))) size) (fx= (bytes-u16-at s 4) 33328)
+           (not (fx= thi 0)) (fx<= (fx+ te 10) size) (fx= (bytes-u32-at s 8) 16909216) (fx>= nodes 17)
+           (let* ((sh (bytes-u16-at s 13)) (sl (fxshr sh 8)) (p2 (fx+ 15 sl)) (p3 (fx+ p2 7)))
+             (and (fx= (fxand sh 255) 2) (fx> sl 0) (fx< sl 128) (fx<= (fx+ p3 13) te)
+                  (or (fx= sl 1)
+                      (let* ((w2 (bytes-u16-at s 15)) (x0 (fxand w2 255)) (x1 (fxshr w2 8)))
+                        (not (or (and (fx= x0 0) (fx< x1 128)) (and (fx= x0 255) (fx>= x1 128))))))
+                  (fx= (bytes-u32-at s p2) 50726192) (fx= (fxand (bytes-u32-at s (fx+ p2 4)) 8421504) 0)
+                  (let* ((ih (bytes-u16-at s p3)) (il (fxshr ih 8)) (p4 (fx+ (fx+ p3 2) il))
+                         (r1 (if (and (fx= (fxand ih 255) 48) (fx>= il 11) (fx< il 128) (fx<= p4 te)) (vdf-rdn-run s (fx+ p3 2) p4 (fx- nodes 8)) -1)))
+                    (and (fx>= r1 3) (fx<= (fx+ p4 32) te)
+                         (let* ((vh (bytes-u16-at s p4)) (vl (fxshr vh 8)) (p5 (fx+ (fx+ p4 2) vl)))
+                           (and (fx= (fxand vh 255) 48) (or (fx= vl 30) (fx= vl 32) (fx= vl 34)) (fx<= (fx+ p5 13) te) (vdf-val-ok? s (fx+ p4 2) p5)
+                                (let* ((uh (bytes-u16-at s p5)) (ul (fxshr uh 8)) (p6 (fx+ (fx+ p5 2) ul))
+                                       (r2 (if (and (fx= (fxand uh 255) 48) (fx>= ul 11) (fx< ul 128) (fx<= p6 te)) (vdf-rdn-run s (fx+ p5 2) p6 (fx- r1 4)) -1)))
+                                  (and (fx>= r2 4) (fx<= (fx+ p6 12) te)
+                                       (let* ((kh (bytes-u16-at s p6)) (kl (fxshr kh 8)) (p7 (fx+ (fx+ p6 2) kl)) (kw4 (bytes-u32-at s (fx+ p6 6))))
+                                         (and (fx= (fxand kh 255) 48) (fx>= kl 10) (fx< kl 128) (fx<= p7 te) (fx= (bytes-u32-at s (fx+ p6 2)) 50726192)
+                                              (fx= (fxand kw4 8421504) 0) (fx= (fxshr kw4 24) 3) (fx= (byte s (fx+ p6 10)) (fx- kl 9))
+                                              (let ((pad (byte s (fx+ p6 11)))) (and (fx<= pad 7) (or (fx= pad 0) (and (fx> kl 10) (fx= (fxand (byte s (fx- p7 1)) (fx- (fxshl 1 pad) 1)) 0)))))
+                                              (let ((r3 (cond
+                                                          ((fx= p7 te) (fx- r2 4))
+                                                          ((fx<= (fx+ p7 13) te)
+                                                           (let* ((eh (bytes-u16-at s p7)) (el (fxshr eh 8)))
+                                                             (if (and (fx= (fxand eh 255) 163) (fx>= el 11) (fx< el 128) (fx= (fx+ (fx+ p7 2) el) te)
+                                                                      (fx= (bytes-u16-at s (fx+ p7 2)) (fxor 48 (fxshl (fx- el 2) 8))))
+                                                               (vdf-ext-run s (fx+ p7 4) te (fx- r2 6)) -1)))
+                                                          (t -1))))
+                                                (and (fx>= r3 3)
+                                                     (let* ((ow4 (bytes-u32-at s (fx+ te 4))) (sl2 (byte s (fx+ te 8))))
+                                                       (and (fx= (bytes-u32-at s te) 50726192) (fx= (fxand ow4 8421504) 0) (fx= (fxshr ow4 24) 3)
+                                                            (fx> sl2 0) (fx< sl2 128) (fx= (fx+ (fx+ te 9) sl2) size)
+                                                            (let ((pad (byte s (fx+ te 9))))
+                                                              (and (fx<= pad 7) (or (fx= pad 0) (and (fx> sl2 1) (fx= (fxand (byte s (fx- size 1)) (fx- (fxshl 1 pad) 1)) 0))))))))))))))))))))))
+  ;; Zero-allocation register-only DER validator for general depth<=3 non-SET trees (fallback for non-X.509 DER).
   ;; ends packs up to three 16-bit frame ends (e0 | e1<<16 | e2<<32); rem-d packs rem_depth(0..15) | rem_nodes(16..59).
   ;; Returns 1=valid, 0=invalid, 2=fallback to view-dec-loop (depth>3, SET, long-len primitive, empty constructed, high tag).
   (def- view-dec-reg ((s str) (p i64) (end i64) (ends i64) (rem-d i64)) -> i64
@@ -692,50 +730,18 @@
                       (and (fx= b 3) (fx> lb 0)
                            (let ((pad (byte s body)))
                              (and (fx<= pad 7)
-                                  (or (fx= pad 0) (and (fx> lb 1) (fx= (fxand (byte s (fx- q 1)) (fx- (fxshl 1 pad) 1)) 0))))))
-                      (and (or (fx= b 12) (fx= b 22)) (vdf-ascii-ok? s body q lb))
-                      (and (fx= b 19) (fx= lb 2)
-                           (let ((lut (PRINTABLE-LUT)) (w2 (bytes-u16-at s body)))
-                             (not (fx= (fxand (fxand (byte lut (fxand w2 255)) (byte lut (fxshr w2 8))) 1) 0))))
-                      (and (fx= b 1) (fx= lb 1) (let ((vb (byte s body))) (or (fx= vb 0) (fx= vb 255))))
-                      (and (fx= b 23) (fx= lb 13) (vdf-time-ok? s body q t))
-                      (and (fx= b 24) (fx= lb 15) (vdf-time-ok? s body q nil)))
+                                  (or (fx= pad 0) (and (fx> lb 1) (fx= (fxand (byte s (fx- q 1)) (fx- (fxshl 1 pad) 1)) 0)))))))
                   (vdr-next s q end ends (fx- rem-d 65536)))
                  ((and (fx< b 31) (fx= (fxand (fxshr 136901850878 b) 1) 0)) 0)
                  (t 2))))
             ((and (fx< lb 128) (fx> lb 0)
                   (or (fx= b 48) (and (fx>= b 64) (not (fx= (fxand b 32) 0)) (not (fx= (fxand b 31) 31)))))
              (let ((body (fx+ p 2)) (q (fx+ (fx+ p 2) lb)))
-               (if (fx> q end) 0
-                 (let ((nrem
-                         (if (fx= ends 0) -1
-                           (case b
-                             (48
-                              (cond
-                                ((and (fx= lb 5) (fx>= rem 2) (fx>= d 2) (fx= (bytes-u16-at s body) 774)
-                                      (let ((w2 (bytes-u16-at s (fx+ body 2))))
-                                        (fx= (fxand (fxor w2 (fxor (fxshr w2 8) (byte s (fx+ body 4)))) 128) 0))) (fx- rem 2))
-                                ((and (fx>= lb 11) (fx>= d 4) (fx= (byte s body) 49)) (vdf-rdn-run s body q (fx- rem 1)))
-                                ((and (or (fx= lb 30) (fx= lb 32) (fx= lb 34)) (fx>= rem 3) (fx>= d 2) (vdf-val-ok? s body q)) (fx- rem 3))
-                                ((and (fx>= lb 10) (fx>= rem 4) (fx>= d 3) (fx= (bytes-u32-at s body) 50726192)
-                                      (let ((w4 (bytes-u32-at s (fx+ body 4))))
-                                        (and (fx= (fxand w4 8421504) 0) (fx= (fxshr w4 24) 3) (fx= (byte s (fx+ body 8)) (fx- lb 9))
-                                             (let ((pad (byte s (fx+ body 9))))
-                                               (and (fx<= pad 7) (or (fx= pad 0) (and (fx> lb 10) (fx= (fxand (byte s (fx- q 1)) (fx- (fxshl 1 pad) 1)) 0)))))))) (fx- rem 4))
-                                ((and (fx>= lb 7) (fx>= rem 3) (fx>= d 2) (fx= (bytes-u16-at s body) 774)
-                                      (let ((w4 (bytes-u32-at s (fx+ body 2))))
-                                        (and (fx= (fxand w4 8421504) 0) (fx= (fxshr w4 24) 4) (fx= (byte s (fx+ body 6)) (fx- lb 7))))) (fx- rem 3))
-                                (t -1)))
-                             (160 (if (and (fx= lb 3) (fx>= rem 2) (fx>= d 2) (fx= (bytes-u16-at s body) 258)) (fx- rem 2) -1))
-                             (163 (if (and (fx>= lb 11) (fx>= rem 5) (fx>= d 4)
-                                           (fx= (bytes-u16-at s body) (fxor 48 (fxshl (fx- lb 2) 8))))
-                                    (vdf-ext-run s (fx+ body 2) q (fx- rem 2)) -1))
-                             (else -1)))))
-                   (cond
-                     ((fx>= nrem 0) (vdr-next s q end ends (fxor d (fxshl nrem 16))))
-                     ((and (fx= ends 0) (not (fx= q end))) 0)
-                     ((or (fx<= d 1) (fx>= ends 4294967296)) 2)
-                     (t (view-dec-reg s body q (fxor q (fxshl ends 16)) (fx- rem-d 65537))))))))
+               (cond
+                 ((fx> q end) 0)
+                 ((and (fx= ends 0) (not (fx= q end))) 0)
+                 ((or (fx<= d 1) (fx>= ends 4294967296)) 2)
+                 (t (view-dec-reg s body q (fxor q (fxshl ends 16)) (fx- rem-d 65537))))))
             ((and (fx= b 48) (or (fx= lb 129) (fx= lb 130)))
              (let* ((body (if (fx= lb 129) (fx+ p 3) (fx+ p 4)))
                     (nlen
@@ -818,13 +824,15 @@
                                         ((s3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set s2 sp neo) (fx+ sp 1) p1) (fx+ sp 2) -1)))
                                    (view-dec-loop s s3 body neo (fx- spl1 262141)))))
                              (vdl-close s s1 p1 q spl1)))))))))))))
-  ;; Shared DER validator: tries zero-alloc register-only view-dec-reg first, else falls back to i32-vec view-dec-loop.
+  ;; Shared DER validator: tries straight-line X.509 v3 validator, then zero-alloc view-dec-reg, else i32-vec view-dec-loop.
   (def- view-dec-check ((s str) (size i64) (depth i64) (nodes i64)) -> i64
-    (let ((rc0 (if (fx<= depth 65535) (view-dec-reg s 0 size 0 (fxor depth (fxshl nodes 16))) 2)))
-      (if (fx= rc0 2)
-        (view-dec-loop s (i32-vec-make 28 0) 0 size
-          (fxor 4 (fxor (fxshl (fx+ 4 (fx* depth 3)) 9) (fxshl nodes 18))))
-        rc0)))
+    (if (and (fx>= size 64) (fx>= depth 6) (fx= (bytes-u16-at s 0) 33328) (vdf-x509-ok? s size nodes))
+      1
+      (let ((rc0 (if (fx<= depth 65535) (view-dec-reg s 0 size 0 (fxor depth (fxshl nodes 16))) 2)))
+        (if (fx= rc0 2)
+          (view-dec-loop s (i32-vec-make 28 0) 0 size
+            (fxor 4 (fxor (fxshl (fx+ 4 (fx* depth 3)) 9) (fxshl nodes 18))))
+          rc0))))
   ;; Decode into a zero-copy DerView for standard short-tag DER <= 65535 B, falling back to decode-bounded otherwise.
   (def- decode-fast ((s str) (size i64) (depth i64) (nodes i64) (fields bool)) -> (r/Option DerVal)
     (if (or fields (fx<= size 1) (fx> size 65535) (fx<= depth 0) (fx<= nodes 0))

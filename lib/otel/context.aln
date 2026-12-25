@@ -426,6 +426,7 @@
              (tp-decode-lut hdr remote)))))))
 
   ;; Parse a W3C traceparent header directly into a 26-byte binary OtelCtx preserving all 8 trace-flags bits.
+  ;; Syntactic res/Ok / res/Err returns on every arm enable return-value SROA (zero Result heap alloc on W6 hot path).
   (def otel-traceparent-to-ctx ((hdr str) (remote bool)) -> (res/Result str str)
     (let ((ctx (tp-to-ctx-raw hdr remote)))
       (if (fx= (len ctx) 26)
@@ -433,11 +434,13 @@
         (match (otel-parse-traceparent hdr)
           ((res/Err e) (res/Err e))
           ((res/Ok tp)
-           (otel-ctx-from-hex
-             (oteltraceparent-trace-id tp)
-             (oteltraceparent-parent-id tp)
-             (oteltraceparent-trace-flags tp)
-             remote))))))
+           (match (otel-ctx-from-hex
+                    (oteltraceparent-trace-id tp)
+                    (oteltraceparent-parent-id tp)
+                    (oteltraceparent-trace-flags tp)
+                    remote)
+             ((res/Ok c) (res/Ok c))
+             ((res/Err e) (res/Err e))))))))
 
   ;; Fast direct 26-byte binary OtelCtx -> 55-byte canonical version-00 W3C traceparent formatter returning "" on error.
   ;; Inline u64/u56 pushes using HEX2-LUT (8 stores, zero byte splits, zero movabs, 1 write-barrier check).

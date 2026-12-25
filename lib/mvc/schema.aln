@@ -366,12 +366,19 @@
                                    (fxor (fx- (fxxor w 572662306) 16843009)
                                          (fx- (fxxor w 1549556828) 16843009)))
                              2155905152)))
-              (if (and (fx= m 0) (fx= (byte s (fx+ nxt 4)) 34))
-                (let (((sb3 !strbuf) (strbuf-push-u64! sb2 (u64-or (fxor 8796 (fxshl w 16)) (u64-shl 8796 48)))))
-                  (if (fx= rem 5) sb3
-                    (let ((b5 (byte s (fx+ nxt 5))))
-                      (if (and (fx>= b5 32) (fx< b5 128) (not (fx= b5 34)) (not (fx= b5 92)))
-                        (strbuf-push-byte! sb3 b5) (push-json-tail-short! sb3 s (fx+ nxt 5) hi)))))
+              (if (fx= m 0)
+                (let ((b4 (byte s (fx+ nxt 4))))
+                  (cond
+                    ((fx= b4 34)
+                     (let (((sb3 !strbuf) (strbuf-push-u64! sb2 (u64-or (fxor 8796 (fxshl w 16)) (u64-shl 8796 48)))))
+                       (if (fx= rem 5) sb3
+                         (let ((b5 (byte s (fx+ nxt 5))))
+                           (if (and (fx>= b5 32) (fx< b5 128) (not (fx= b5 34)) (not (fx= b5 92)))
+                             (strbuf-push-byte! sb3 b5) (push-json-tail-short! sb3 s (fx+ nxt 5) hi))))))
+                    ((and (fx= rem 6) (fx= (byte s (fx+ nxt 5)) 34)
+                          (fx>= b4 32) (fx< b4 128) (not (fx= b4 92)))
+                     (strbuf-push-u16! (strbuf-push-u56! sb2 (fxor (fxor 8796 (fxshl w 16)) (fxshl b4 48))) 8796))
+                    (t (push-json-tail-short! (strbuf-push-u16! sb2 8796) s nxt hi))))
                 (push-json-tail-short! (strbuf-push-u16! sb2 8796) s nxt hi)))
             (let (((sb3 !strbuf) (if (fx= bj 34) (strbuf-push-u16! sb2 8796) (push-json-esc-byte! sb2 bj))))
               (cond
@@ -726,56 +733,80 @@
                        (t 'mvc.schema/mvc__row-bool))))
         (cons (list rd r i) (gen-row-reads (cdr cols) r (+ i 1))))))
 
-  ;; Generate offset bindings ((mvc_o0 (bytes-u32-at s (+ p 16))) ...) for packed-><name> fast path.
-  (def- gen-packed-offs (cols s p i)
-    (if (null cols) nil
-      (cons (list (mksym "mvc_o" (str i)) `(bytes-u32-at ,s (fx+ ,p ,(+ 16 (* 4 i)))))
-            (gen-packed-offs (cdr cols) s p (+ i 1)))))
-
   ;; Helper: fold a non-empty list of i64 expressions via fxor into a single branchless bitmask.
-  (def- fxor-all (xs)
-    (if (null (cdr xs)) (car xs) `(fxor ,(car xs) ,(fxor-all (cdr xs)))))
+  (def- fxor-all (xs) (if (null (cdr xs)) (car xs) `(fxor ,(car xs) ,(fxor-all (cdr xs)))))
 
-  ;; Collect non-negative checks for pre-bound str lengths mvc_l<i> (any -1 sets sign bit in bitwise OR).
-  (def- packed-str-len-syms (cols i acc)
+  ;; Single O(K) tail-recursive reverse scan returning (min-data . suf-fixed) where suf-fixed[i] is the exact fixed byte width
+  ;; of cols[i..] (i64=9, bool=2) or -1 if any str exists in cols[i..], and min-data sums minimum serialized bytes (str=5).
+  (def- packed-suf-scan (rcols min-acc suf acc)
+    (if (null rcols) (cons min-acc acc)
+      (let* ((ty (col-type (car rcols))) (w (cond ((eq ty 'i64) 9) ((eq ty 'bool) 2) (t -1)))
+             (nsuf (if (and (>= suf 0) (> w 0)) (+ suf w) -1)))
+        (packed-suf-scan (cdr rcols) (+ min-acc (if (> w 0) w 5)) nsuf (cons nsuf acc)))))
+
+  ;; Constant-fold (anchor + delta) offset expression so derived column offsets emit single base+disp arithmetic.
+  (def- off-add (e k)
+    (cond ((= k 0) e)
+          ((and (pairp e) (eq (car e) 'fx+) (fixnump (nth 2 e))) (off-add (nth 1 e) (+ (nth 2 e) k)))
+          ((and (pairp e) (eq (car e) 'fx-) (fixnump (nth 2 e))) (off-add (nth 1 e) (- k (nth 2 e))))
+          ((> k 0) `(fx+ ,e ,k)) (t `(fx- ,e ,(- 0 k)))))
+
+  ;; Coalesce adjacent u32-bounded fixed offset checks (off-p safe? . exp) into u64 compares (halves offset-table loads/checks).
+  (def- packed-pair-checks (raw acc)
     (cond
-      ((null cols) acc)
-      ((eq (col-type (car cols)) 'str) (packed-str-len-syms (cdr cols) (+ i 1) (cons (mksym "mvc_l" (str i)) acc)))
-      (t (packed-str-len-syms (cdr cols) (+ i 1) acc))))
+      ((null raw) (reverse acc))
+      ((and (pairp (cdr raw)) (fixnump (car (car raw))) (fixnump (car (car (cdr raw))))
+            (car (cdr (car raw))) (car (cdr (car (cdr raw)))) (= (+ (car (car raw)) 4) (car (car (cdr raw)))))
+       (let ((a (car raw)) (b (car (cdr raw))))
+         (packed-pair-checks (cdr (cdr raw))
+           (cons `(u64= (bytes-u64-at mvc_s (fx+ mvc_p ,(car a))) (u64-or ,(cdr (cdr a)) (u64-shl ,(cdr (cdr b)) 32))) acc))))
+      ((fixnump (car (car raw)))
+       (packed-pair-checks (cdr raw) (cons `(fx= (bytes-u32-at mvc_s (fx+ mvc_p ,(car (car raw)))) ,(cdr (cdr (car raw)))) acc)))
+      (t (packed-pair-checks (cdr raw) (cons (cdr (cdr (car raw))) acc)))))
 
-  ;; Collect contiguous offset mismatch terms ((fxxor mvc_o<i> exp<i>) ... (fxxor exp_end end)).
-  (def- packed-off-diffs (cols exp end i acc)
+  ;; Single O(K) tail-recursive pass planning anchor-relative offsets: returns (exprs binds off-checks min-data).
+  (def- packed-col-plan-go (cols sufs i anchor delta exprs binds checks min-data)
     (if (null cols)
-      (reverse (cons `(fxxor ,exp ,end) acc))
-      (let* ((ty (col-type (car cols)))
-             (o (mksym "mvc_o" (str i)))
-             (nxt (cond ((eq ty 'i64) `(fx+ ,o 9))
-                        ((eq ty 'str) `(fx+ ,o (fx+ 5 ,(mksym "mvc_l" (str i)))))
-                        (t `(fx+ ,o 2)))))
-        (packed-off-diffs (cdr cols) nxt end (+ i 1) (cons `(fxxor ,o ,exp) acc)))))
+      (let ((c1 (if (and (not (null anchor)) (not (eq anchor 'mvc_end)))
+                  (cons (cons 'e (cons nil `(fx= ,(off-add anchor delta) mvc_end))) checks) checks)))
+        (list (reverse exprs) (reverse binds) (packed-pair-checks (reverse c1) nil) min-data))
+      (let* ((ty (col-type (car cols))) (sz (cond ((eq ty 'i64) 9) ((eq ty 'bool) 2) (t -1))) (off-p (+ 16 (* 4 i))))
+        (if (not (null anchor))
+          (let ((e (off-add anchor delta)) (safe? (or (eq anchor 'mvc_hdr) (eq anchor 'mvc_end))))
+            (packed-col-plan-go (cdr cols) (cdr sufs) (+ i 1) (if (> sz 0) anchor nil) (if (> sz 0) (+ delta sz) 0)
+              (cons e exprs) binds (cons (cons off-p (cons safe? e)) checks) min-data))
+          (let ((tf (car sufs)))
+            (if (>= tf 0)
+              (packed-col-plan-go (cdr cols) (cdr sufs) (+ i 1) 'mvc_end (+ (- 0 tf) sz)
+                (cons (off-add 'mvc_end (- 0 tf)) exprs) binds (cons (cons off-p (cons t (off-add 'mvc_end (- 0 tf)))) checks) min-data)
+              (let ((sym (mksym "mvc_o" (str i))))
+                (packed-col-plan-go (cdr cols) (cdr sufs) (+ i 1) (if (> sz 0) sym nil) (if (> sz 0) sz 0)
+                  (cons sym exprs) (cons (list sym `(bytes-u32-at mvc_s (fx+ mvc_p ,off-p))) binds) checks min-data))))))))
+  (def- packed-col-plan (cols)
+    (let ((sf (packed-suf-scan (reverse cols) 0 0 nil)))
+      (packed-col-plan-go cols (cdr sf) 0 'mvc_hdr 0 nil nil nil (car sf))))
 
-  ;; Collect tag + i64-fixnum-range + bool-range mismatch terms (evaluated ONLY after offsets are proven in bounds).
-  (def- packed-tag-diffs (cols s i acc)
-    (if (null cols)
-      (reverse acc)
-      (let* ((ty (col-type (car cols)))
-             (o (mksym "mvc_o" (str i)))
-             (terms (cond
-                      ((eq ty 'i64)
-                       (list `(fxxor (byte ,s ,o) 1) `(fxand (fx+ (byte ,s (fx+ ,o 8)) 16) 224)))
-                      ((eq ty 'str) (list `(fxxor (byte ,s ,o) 3)))
-                      (t (list `(fxxor (byte ,s ,o) 4) `(fxand (byte ,s (fx+ ,o 1)) -2))))))
-        (packed-tag-diffs (cdr cols) s (+ i 1) (append terms acc)))))
+  ;; Collect non-negative str gap expressions (next_off - (o + 5)) and tag+len+range checks in O(K) lockstep over cols/exprs.
+  (def- packed-str-gaps (cols exprs acc)
+    (cond ((null cols) (reverse acc))
+          ((eq (col-type (car cols)) 'str)
+           (let ((nxt (if (null (cdr exprs)) 'mvc_end (car (cdr exprs)))))
+             (packed-str-gaps (cdr cols) (cdr exprs) (cons `(fx- ,nxt ,(off-add (car exprs) 5)) acc))))
+          (t (packed-str-gaps (cdr cols) (cdr exprs) acc))))
+  (def- packed-tag-diffs (cols s exprs i acc)
+    (if (null cols) (reverse acc)
+      (let* ((ty (col-type (car cols))) (o (car exprs)) (nxt (if (null (cdr exprs)) 'mvc_end (car (cdr exprs))))
+             (acc1 (cond ((and (= i 0) (eq ty 'i64)) (cons `(fxxor (byte ,s ,o) 1) acc))
+                         ((eq ty 'i64) (cons `(fxand (fx+ (byte ,s ,(off-add o 8)) 16) 224) (cons `(fxxor (byte ,s ,o) 1) acc)))
+                         ((eq ty 'str) (cons `(fxxor (bytes-u32-at ,s ,(off-add o 1)) (fx- ,nxt ,(off-add o 5))) (cons `(fxxor (byte ,s ,o) 3) acc)))
+                         (t (cons `(fxand (byte ,s ,(off-add o 1)) -2) (cons `(fxxor (byte ,s ,o) 4) acc))))))
+        (packed-tag-diffs (cdr cols) s (cdr exprs) (+ i 1) acc1))))
 
-  ;; Branch-fused strict contiguous inline validation checks: (1) all str lens >= 0 & all offsets exact,
-  ;; (2) all column tags & fixnum/bool byte ranges exact (2 branches total instead of 30, 100% mathematically equivalent).
-  (def- gen-packed-checks-fast (cols s hdr end i)
-    (let ((lsyms (packed-str-len-syms cols i nil))
-          (odiffs (packed-off-diffs cols hdr end i nil))
-          (tdiffs (packed-tag-diffs cols s i nil)))
-      (if (null lsyms)
-        (list `(fx= ,(fxor-all odiffs) 0) `(fx= ,(fxor-all tdiffs) 0))
-        (list `(fx>= ,(fxor-all lsyms) 0) `(fx= ,(fxor-all odiffs) 0) `(fx= ,(fxor-all tdiffs) 0)))))
+  ;; Branch-fused contiguous inline validation using anchor-relative offsets + paired u64 checks + bit-exact u64 PK match.
+  (def- gen-packed-checks-fast (cols s exprs checks)
+    (let ((gaps (packed-str-gaps cols exprs nil)) (tdiffs (packed-tag-diffs cols s exprs 0 nil)))
+      (append checks (if (null gaps) nil (list `(fx>= ,(fxor-all gaps) 0)))
+        (list `(fx= ,(fxor-all tdiffs) 0) `(u64= (bytes-u64-at ,s ,(off-add (car exprs) 1)) (bytes-u64-at ,s mvc_p))))))
 
   ;; Positional column readers via mvc__pk-* for fallback schemas whose column 0 is not i64.
   (def- gen-packed-reads (cols s p i)
@@ -786,18 +817,14 @@
                        (t (quote mvc.schema/mvc__pk-bool)))))
         (cons (list rd s p i) (gen-packed-reads (cdr cols) s p (+ i 1))))))
 
-  ;; Direct field read expressions using already-validated offset bindings mvc_o<i> and pre-bound str lengths mvc_l<i>.
-  (def- gen-packed-direct-reads (cols s i)
-    (if (null cols)
-      nil
-      (let* ((ty (col-type (car cols)))
-             (o (mksym "mvc_o" (str i)))
-             (rd (cond
-                   ((eq ty 'i64) `(bytes-i64-at ,s (fx+ ,o 1)))
-                   ((eq ty 'str)
-                    `(let ((mvc_lo (fx+ ,o 5))) (sub ,s mvc_lo (fx+ mvc_lo ,(mksym "mvc_l" (str i))))))
-                   (t `(fx= (byte ,s (fx+ ,o 1)) 1)))))
-        (cons rd (gen-packed-direct-reads (cdr cols) s (+ i 1))))))
+  ;; Direct field read expressions in O(K) lockstep using already-validated anchor-relative offset expressions.
+  (def- gen-packed-direct-reads (cols s exprs i acc)
+    (if (null cols) (reverse acc)
+      (let* ((ty (col-type (car cols))) (o (car exprs)) (nxt (if (null (cdr exprs)) 'mvc_end (car (cdr exprs))))
+             (rd (cond ((eq ty 'i64) `(bytes-i64-at ,s ,(if (= i 0) 'mvc_p (off-add o 1))))
+                       ((eq ty 'str) `(sub ,s ,(off-add o 5) ,nxt))
+                       (t `(fx= (byte ,s ,(off-add o 1)) 1)))))
+        (gen-packed-direct-reads (cdr cols) s (cdr exprs) (+ i 1) (cons rd acc)))))
 
   ;; mvc.rowpack column tag digit string (1 int, 3 text, 4 bool), in column order.
   (def- packed-tags (cols)
@@ -980,16 +1007,6 @@
          (json-binds n (cdr cols) x (+ i 1) nil is-str
            (cons (list (list (mksym "mvc_sb" (str (+ i 1))) '!strbuf) (list w prev prefix (acc-call n c x))) acc))))))
 
-  ;; Generate length bindings ((mvc_l<i> (bytes-u32-at s (fx+ mvc_o<i> 1))) ...) for str columns without offset wrap.
-  (def- gen-packed-str-lens (cols s i)
-    (if (null cols)
-      nil
-      (let ((rest (gen-packed-str-lens (cdr cols) s (+ i 1))))
-        (if (eq (col-type (car cols)) 'str)
-          (let ((o (mksym "mvc_o" (str i))))
-            (cons (list (mksym "mvc_l" (str i)) `(if (fx<= ,o (fx- mvc_end 5)) (bytes-u32-at ,s (fx+ ,o 1)) -1)) rest))
-          rest))))
-
   ;; Macro-time helper: emit min-push inline strbuf-push-u64!/u56!/u32!/u16!/byte! for compile-time ASCII literal s[i..n).
   (def- emit-push-lit-le (s i k)
     (if (= k 1) (byte s i) (+ (byte s i) (* 256 (emit-push-lit-le s (+ i 1) (- k 1))))))
@@ -1007,19 +1024,16 @@
         ((>= rem 2) (emit-push-const-str `(strbuf-push-u16! ,sb ,(emit-push-lit-le s i 2)) s (+ i 2) n))
         (t `(strbuf-push-byte! ,sb ,(byte s i))))))
 
-  ;; Build let* bindings streaming every exposed column from validated packed-row offsets mvc_o<col-i>, fusing str closing quotes.
+  ;; Build let* bindings streaming every exposed column from validated anchor-relative offsets exprs, fusing str closing quotes.
   ;; When row-first-sym is non-nil, emits inline min-push u64/u56/u32/u16/byte prefixes + fuses prev-row close into row-sep ("}" or "\"}").
   ;; Returns (bindings . (count . last-was-str)).
-  (def- packed-json-binds (cols s col-i sb-i first prev-str row-first-sym row-close-pfx acc)
+  (def- packed-json-binds (cols s exprs col-i sb-i first prev-str row-first-sym row-close-pfx acc)
     (cond
       ((null cols) (cons (reverse acc) (cons sb-i prev-str)))
-      ((not (col-expose (car cols))) (packed-json-binds (cdr cols) s (+ col-i 1) sb-i first prev-str row-first-sym row-close-pfx acc))
+      ((not (col-expose (car cols))) (packed-json-binds (cdr cols) s (cdr exprs) (+ col-i 1) sb-i first prev-str row-first-sym row-close-pfx acc))
       (t
-       (let* ((c (car cols))
-              (ty (col-type c))
-              (is-str (eq ty 'str))
-              (o (mksym "mvc_o" (str col-i)))
-              (lsym (mksym "mvc_l" (str col-i)))
+       (let* ((c (car cols)) (ty (col-type c)) (is-str (eq ty 'str))
+              (o (car exprs)) (nxt (if (null (cdr exprs)) 'mvc_end (car (cdr exprs))))
               (prev (mksym "mvc_sb" (str sb-i)))
               (tail (cat (col-str c) (if is-str "\":\"" "\":")))
               (lit-s (cat (cond (first "{\"") (prev-str "\",\"") (t ",\"")) tail))
@@ -1028,41 +1042,31 @@
                   ((null row-first-sym) prev)
                   (first
                    (let ((s-f (cat "{\"" tail)) (s-n (cat row-close-pfx ",{\"" tail)))
-                     `(if ,row-first-sym
-                        ,(emit-push-const-str prev s-f 0 (len s-f))
-                        ,(emit-push-const-str prev s-n 0 (len s-n)))))
+                     `(if ,row-first-sym ,(emit-push-const-str prev s-f 0 (len s-f)) ,(emit-push-const-str prev s-n 0 (len s-n)))))
                   (t (emit-push-const-str prev lit-s 0 (len lit-s)))))
+              (iv-expr `(bytes-i64-at ,s ,(if (= col-i 0) 'mvc_p (off-add o 1))))
               (expr (cond
                       ((eq ty 'i64)
-                       (cond
-                         ((null row-first-sym)
-                          `(mvc.schema/mvc__jv-i64! ,prev ,lit-s (bytes-i64-at ,s (fx+ ,o 1))))
-                         (first
-                          `(let ((mvc_iv (bytes-i64-at ,s (fx+ ,o 1))) ((mvc_sbp !strbuf) ,sb-pfx))
-                             (cond
-                               ((and (fx>= mvc_iv 0) (fx< mvc_iv 10)) (strbuf-push-byte! mvc_sbp (fx+ 48 mvc_iv)))
-                               ((and (fx>= mvc_iv 10) (fx< mvc_iv 100)) (strbuf-push-u16! mvc_sbp ,(emit-dec2-expr 'mvc_iv)))
-                               (t (mvc.schema/mvc__jv-i64-val! mvc_sbp mvc_iv)))))
-                         (t (emit-push-i64-fused prev lit-s `(bytes-i64-at ,s (fx+ ,o 1))))))
+                       (cond ((null row-first-sym) `(mvc.schema/mvc__jv-i64! ,prev ,lit-s ,iv-expr))
+                             (first `(let ((mvc_iv ,iv-expr) ((mvc_sbp !strbuf) ,sb-pfx))
+                                       (cond ((and (fx>= mvc_iv 0) (fx< mvc_iv 10)) (strbuf-push-byte! mvc_sbp (fx+ 48 mvc_iv)))
+                                             ((and (fx>= mvc_iv 10) (fx< mvc_iv 100)) (strbuf-push-u16! mvc_sbp ,(emit-dec2-expr 'mvc_iv)))
+                                             (t (mvc.schema/mvc__jv-i64-val! mvc_sbp mvc_iv)))))
+                             (t (emit-push-i64-fused prev lit-s iv-expr))))
                       (is-str
                        (if (null row-first-sym)
-                         `(let ((mvc_lo (fx+ ,o 5)))
-                            (mvc.schema/mvc__jv-str-slice-open! ,prev ,lit-s ,s mvc_lo (fx+ mvc_lo ,lsym)))
-                         `(let* ((mvc_lo (fx+ ,o 5)) (mvc_hi (fx+ mvc_lo ,lsym)) ((mvc_sbp !strbuf) ,sb-pfx))
-                            (if (fx= ,lsym 0)
-                              mvc_sbp
+                         `(mvc.schema/mvc__jv-str-slice-open! ,prev ,lit-s ,s ,(off-add o 5) ,nxt)
+                         `(let* ((mvc_lo ,(off-add o 5)) (mvc_hi ,nxt) ((mvc_sbp !strbuf) ,sb-pfx))
+                            (if (fx= mvc_lo mvc_hi) mvc_sbp
                               (let ((mvc_j0 (bytes-find-json-special ,s mvc_lo mvc_hi)))
-                                (if (fx>= mvc_j0 mvc_hi)
-                                  (strbuf-push-slice! mvc_sbp ,s mvc_lo mvc_hi)
+                                (if (fx>= mvc_j0 mvc_hi) (strbuf-push-slice! mvc_sbp ,s mvc_lo mvc_hi)
                                   (mvc.schema/mvc__jv-str-slice-esc! mvc_sbp ,s mvc_lo mvc_hi mvc_j0)))))))
                       (t
-                       (if (null row-first-sym)
-                         `(mvc.schema/mvc__jv-bool! ,prev ,lit-s (fx= (byte ,s (fx+ ,o 1)) 1))
+                       (if (null row-first-sym) `(mvc.schema/mvc__jv-bool! ,prev ,lit-s (fx= (byte ,s ,(off-add o 1)) 1))
                          `(let (((mvc_sbp !strbuf) ,sb-pfx))
-                            (if (fx= (byte ,s (fx+ ,o 1)) 1)
-                              (strbuf-push-u32! mvc_sbp 1702195828)
+                            (if (fx= (byte ,s ,(off-add o 1)) 1) (strbuf-push-u32! mvc_sbp 1702195828)
                               (strbuf-push-byte! (strbuf-push-u32! mvc_sbp 1936482662) 101))))))))
-         (packed-json-binds (cdr cols) s (+ col-i 1) (+ sb-i 1) nil is-str row-first-sym row-close-pfx
+         (packed-json-binds (cdr cols) s (cdr exprs) (+ col-i 1) (+ sb-i 1) nil is-str row-first-sym row-close-pfx
            (cons (list (list (mksym "mvc_sb" (str (+ sb-i 1))) '!strbuf) expr) acc))))))
 
   ;; Macro-time helper: 2-digit (0..99) and 4-digit (0..9999) ASCII encoders via DEC-PAIRS (4-cycle L1d hit, zero idiv).
@@ -1118,24 +1122,21 @@
               (val-max (cond ((eq ty 'i64) 20) ((eq ty 'bool) 5) (t 0))))
          (packed-json-fixed-upper (cdr cols) nil is-str (+ acc pfx-max val-max))))))
 
-  ;; Conservative O(1) upper bound expression summing (fx* 6 mvc_l<i>) across exposed str columns.
-  (def- packed-json-str-upper-expr (cols col-i acc)
-    (cond
-      ((null cols) acc)
-      ((and (col-expose (car cols)) (eq (col-type (car cols)) 'str))
-       (let ((term `(fx* 6 ,(mksym "mvc_l" (str col-i)))))
-         (packed-json-str-upper-expr (cdr cols) (+ col-i 1) (if (null acc) term `(fx+ ,acc ,term)))))
-      (t (packed-json-str-upper-expr (cdr cols) (+ col-i 1) acc))))
+  ;; True iff cols contains at least one exposed str column (O(K) tail-recursive).
+  (def- packed-has-exposed-str? (cols)
+    (cond ((null cols) nil)
+          ((and (col-expose (car cols)) (eq (col-type (car cols)) 'str)) t)
+          (t (packed-has-exposed-str? (cdr cols)))))
 
-  ;; Exact non-throwing remaining-budget chain across every exposed column (only executed near the 64 MiB limit).
-  (def- packed-json-exact-rem-expr (cols s col-i first prev-str first-sym rem-expr)
+  ;; Exact non-throwing remaining-budget chain across every exposed column in O(K) lockstep (near 64 MiB limit).
+  (def- packed-json-exact-rem-expr (cols s exprs col-i first prev-str first-sym rem-expr)
     (cond
       ((null cols) rem-expr)
       ((not (col-expose (car cols)))
-       (packed-json-exact-rem-expr (cdr cols) s (+ col-i 1) first prev-str first-sym rem-expr))
+       (packed-json-exact-rem-expr (cdr cols) s (cdr exprs) (+ col-i 1) first prev-str first-sym rem-expr))
       (t
        (let* ((c (car cols)) (ty (col-type c)) (is-str (eq ty 'str))
-              (o (mksym "mvc_o" (str col-i))) (lsym (mksym "mvc_l" (str col-i)))
+              (o (car exprs)) (nxt (if (null (cdr exprs)) 'mvc_end (car (cdr exprs))))
               (tail-len (+ (len (col-str c)) (if is-str 3 2)))
               (pfx-len (if first `(if ,first-sym ,(+ 2 tail-len) ,(+ 3 tail-len)) (+ (if prev-str 3 2) tail-len)))
               (next-rem
@@ -1143,17 +1144,16 @@
                   ((eq ty 'i64)
                    `(let ((mvc_r ,rem-expr))
                       (if (fx< mvc_r 0) -1
-                        (fx- mvc_r (fx+ ,pfx-len (mvc.schema/mvc__json-i64-len (bytes-i64-at ,s (fx+ ,o 1))))))))
+                        (fx- mvc_r (fx+ ,pfx-len (mvc.schema/mvc__json-i64-len (bytes-i64-at ,s ,(if (= col-i 0) 'mvc_p (off-add o 1)))))))))
                   (is-str
                    `(let ((mvc_r ,rem-expr))
                       (if (fx< mvc_r 0) -1
-                        (let ((mvc_lo (fx+ ,o 5)))
-                          (mvc.schema/mvc__json-esc-rem ,s mvc_lo (fx+ mvc_lo ,lsym) (fx- mvc_r ,pfx-len))))))
+                        (mvc.schema/mvc__json-esc-rem ,s ,(off-add o 5) ,nxt (fx- mvc_r ,pfx-len)))))
                   (t
                    `(let ((mvc_r ,rem-expr))
                       (if (fx< mvc_r 0) -1
-                        (fx- mvc_r (fx+ ,pfx-len (if (fx= (byte ,s (fx+ ,o 1)) 1) 4 5)))))))))
-         (packed-json-exact-rem-expr (cdr cols) s (+ col-i 1) nil is-str first-sym next-rem)))))
+                        (fx- mvc_r (fx+ ,pfx-len (if (fx= (byte ,s ,(off-add o 1)) 1) 4 5)))))))))
+         (packed-json-exact-rem-expr (cdr cols) s (cdr exprs) (+ col-i 1) nil is-str first-sym next-rem)))))
 
   ;; Close a JSON object buffer after the last exposed column (32034 = '"}' as little-endian u16 when last was str).
   (def- json-close-expr (cnt last-str)
@@ -1197,31 +1197,27 @@
        (let ((mvc_e0 (bytes-u32-at ,s (fx+ ,p 12))))
          (if (and (fx> mvc_e0 ,p) (fx<= mvc_e0 ,slen)) mvc_e0 -1))))
 
-  ;; Macro-time helper: shared inline packed-row header/offset/tag/PK fast validation skeleton.
-  (def- emit-packed-fast-check (cols extra-fail ok-expr err-expr)
-    `(if (or ,@extra-fail (fx< (fx- mvc_end mvc_p) ,(+ 16 (* 4 (len cols))))
-             (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
-             (not (fx= (fxand (fx+ (byte mvc_s (fx+ mvc_p 7)) 16) 224) 0)))
-       ,err-expr
-       (let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
-              ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0)
-              ,@(gen-packed-str-lens cols 'mvc_s 0))
-         (if (and ,@(gen-packed-checks-fast cols 'mvc_s 'mvc_hdr 'mvc_end 0)
-                  (fx= (bytes-i64-at mvc_s (fx+ mvc_o0 1)) (bytes-i64-at mvc_s mvc_p)))
-           ,ok-expr
-           ,err-expr))))
+  ;; Macro-time helper: shared inline packed-row header/offset/tag/PK fast validation skeleton using anchor-relative plan.
+  (def- emit-packed-fast-check (cols plan extra-fail ok-expr err-expr)
+    (let ((exprs (nth 0 plan)) (binds (nth 1 plan)) (checks (nth 2 plan)) (min-data (nth 3 plan)))
+      `(if (or ,@extra-fail (fx< (fx- mvc_end mvc_p) ,(+ 16 (* 4 (len cols)) min-data))
+               (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
+               (not (fx= (fxand (fx+ (byte mvc_s (fx+ mvc_p 7)) 16) 224) 0)))
+         ,err-expr
+         (let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols))))) ,@binds)
+           (if (and ,@(gen-packed-checks-fast cols 'mvc_s exprs checks)) ,ok-expr ,err-expr)))))
 
   ;; Generate monomorphic batch packed-row decoder packed-><n>-decode-rows for zero-funcall list/group chunk decoding.
-  (def- gen-packed-decode-rows (name n cols)
+  (def- gen-packed-decode-rows (name n cols plan)
     `(def ,(mksym "packed->" n "-decode-rows") ((mvc_s str) (mvc_p i64) (mvc_k i64) (mvc_acc (list ,name)))
          -> (result/Result (pair (list ,name) i64) mvc.core/RepoErr)
        (if (fx<= mvc_k 0) (result/Ok (cons mvc_acc mvc_p))
          (let* ((mvc_slen (len mvc_s)) (mvc_end ,(emit-packed-end-expr 'mvc_s 'mvc_p 'mvc_slen)))
            (if (fx< mvc_end 0) (result/Err (mvc.core/RepoErrInternal "truncated packed row"))
              ,(if (and (pairp cols) (eq (col-type (car cols)) 'i64))
-                (emit-packed-fast-check cols nil
+                (emit-packed-fast-check cols plan nil
                   `(,(mksym "packed->" n "-decode-rows") mvc_s mvc_end (fx- mvc_k 1)
-                     (cons (,(mksym "make-" n) ,@(gen-packed-direct-reads cols 'mvc_s 0)) mvc_acc))
+                     (cons (,(mksym "make-" n) ,@(gen-packed-direct-reads cols 'mvc_s (nth 0 plan) 0 nil)) mvc_acc))
                   `(let ((mvc_em (mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
                      (result/Err (mvc.core/RepoErrDecode (if (equal mvc_em "") "rowpack: malformed row" mvc_em)))))
                 `(let ((mvc_why (mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
@@ -1231,20 +1227,21 @@
                      (result/Err (mvc.core/RepoErrDecode mvc_why))))))))))
 
   ;; Generate packed-><n>-row-fits?, packed-><n>-rows-json-go!, packed-><n>-rows-json!, and packed-><n>-chunks-json.
-  (def- gen-packed-rows-json (n cols)
+  (def- gen-packed-rows-json (n cols plan)
     (let* ((fast-pk (and (pairp cols) (eq (col-type (car cols)) 'i64)))
+           (exprs (nth 0 plan)) (binds (nth 1 plan))
            (rlast-str (last-exposed-is-str cols nil))
-           (rjb (if fast-pk (packed-json-binds cols 'mvc_s 0 0 t nil '(fx= (fxand mvc_fl 1) 1) (if rlast-str "\"}" "}") nil) nil))
+           (rjb (if fast-pk (packed-json-binds cols 'mvc_s exprs 0 0 t nil '(fx= (fxand mvc_fl 1) 1) (if rlast-str "\"}" "}") nil) nil))
            (rcnt (if fast-pk (car (cdr rjb)) 0)) (rfuse (and fast-pk (> rcnt 0)))
            (rfixed-hi (if fast-pk (packed-json-fixed-upper cols t nil 0) 64))
-           (rstr-hi (if fast-pk (packed-json-str-upper-expr cols 0 nil) nil))
-           (rfast-hi (if (null rstr-hi) rfixed-hi `(fx+ ,rfixed-hi (fx* 6 (fx- mvc_end mvc_hdr)))))
+           (rhas-str (and fast-pk (packed-has-exposed-str? cols)))
+           (rfast-hi (if (not rhas-str) rfixed-hi `(fx+ ,rfixed-hi (fx* 6 (fx- mvc_end mvc_hdr)))))
            (rend-close-sz (cond ((not rfuse) 1) (rlast-str 3) (t 2)))
            (rclose-len (cond ((not rfuse) '(if (fx= (fxand mvc_fl 1) 1) 2 3))
                              (rlast-str '(if (fx= (fxand mvc_fl 1) 1) 2 4))
                              (t '(if (fx= (fxand mvc_fl 1) 1) 1 2))))
            (rexact-rem (if (= rcnt 0) `(fx- mvc_rem ,rclose-len)
-                         `(let ((mvc_r1 ,(packed-json-exact-rem-expr cols 'mvc_s 0 t nil '(fx= (fxand mvc_fl 1) 1) 'mvc_rem)))
+                         `(let ((mvc_r1 ,(packed-json-exact-rem-expr cols 'mvc_s exprs 0 t nil '(fx= (fxand mvc_fl 1) 1) 'mvc_rem)))
                             (if (fx< mvc_r1 0) -1 (fx- mvc_r1 ,rclose-len)))))
            (rbody (cond ((not fast-pk) nil)
                         ((= rcnt 0) '(strbuf-push-str! mvc_sb0 (if (fx= (fxand mvc_fl 1) 1) "{}" ",{}")))
@@ -1253,8 +1250,7 @@
                        '(mvc.schema/mvc__json-finish! mvc_sb0 1 nil))))
       `((def- ,(mksym "packed->" n "-row-fits?") ((mvc_s str) (mvc_p i64) (mvc_end i64) (mvc_fl i64) (mvc_rem i64)) -> bool
           ,(if fast-pk
-             `(let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
-                     ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0) ,@(gen-packed-str-lens cols 'mvc_s 0))
+             `(let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols))))) ,@binds)
                 (or (fx<= ,rfast-hi mvc_rem) (fx>= ,rexact-rem 0)))
              t))
         (def- ,(mksym "packed->" n "-rows-json-go!") ((mvc_sb0 !strbuf) (mvc_s str) (mvc_p i64) (mvc_k i64)
@@ -1282,7 +1278,7 @@
               (let ((mvc_end ,(emit-packed-end-expr 'mvc_s 'mvc_p 'mvc_slen)))
                 (if (fx< mvc_end 0) (result/Err (mvc.core/RepoErrInternal "truncated packed row"))
                   ,(if fast-pk
-                     (emit-packed-fast-check cols nil
+                     (emit-packed-fast-check cols plan nil
                        `(if (or (fx>= mvc_fl 2)
                                 (,(mksym "packed->" n "-row-fits?") mvc_s mvc_p mvc_end mvc_fl (fx- 67108863 (strbuf-len mvc_sb0))))
                           (let (((mvc_sb_next !strbuf) ,rbody))
@@ -1327,7 +1323,8 @@
 
   ;; Metadata, codec and permit definitions.
   (def- gen-meta (name n tid ver cols us)
-    (let ((pkc (car cols)) (pc-ks (permitted-names cols 'create)) (pu-ks (permitted-names cols 'update)))
+    (let ((pkc (car cols)) (pc-ks (permitted-names cols 'create)) (pu-ks (permitted-names cols 'update))
+          (plan (packed-col-plan cols)))
       `((def ,(mksym n "-table-id") () -> i64 ,tid)
         (def ,(mksym n "-pk-auto-p") () -> bool ,(if (col-auto pkc) t nil))
         (def ,(mksym n "-schema") () -> db.types/TableSchema
@@ -1342,25 +1339,25 @@
         (def ,(mksym "packed->" n) ((mvc_s str) (mvc_p i64)) -> (result/Result ,name str)
           ,(if (and (pairp cols) (eq (col-type (car cols)) 'i64))
              `(let* ((mvc_slen (len mvc_s)) (mvc_end ,(emit-packed-end-expr 'mvc_s 'mvc_p 'mvc_slen)))
-                ,(emit-packed-fast-check cols '((fx< mvc_end 0))
-                   `(result/Ok (,(mksym "make-" n) ,@(gen-packed-direct-reads cols 'mvc_s 0)))
+                ,(emit-packed-fast-check cols plan '((fx< mvc_end 0))
+                   `(result/Ok (,(mksym "make-" n) ,@(gen-packed-direct-reads cols 'mvc_s (nth 0 plan) 0 nil)))
                    `(mvc.schema/mvc__pk-err mvc_s mvc_p ,(packed-tags cols))))
              `(let ((mvc_why (mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
                 (if (equal mvc_why "") (result/Ok (,(mksym "make-" n) ,@(gen-packed-reads cols 'mvc_s 'mvc_p 0)))
                   (result/Err mvc_why)))))
-        ,(gen-packed-decode-rows name n cols)
+        ,(gen-packed-decode-rows name n cols plan)
         (def ,(mksym "packed->" n "-json-at!") ((mvc_sb0 !strbuf) (mvc_s str) (mvc_p i64) (mvc_end i64)) -> !strbuf
           ,(if (and (pairp cols) (eq (col-type (car cols)) 'i64))
-             (let* ((pjb (packed-json-binds cols 'mvc_s 0 0 t nil nil "" nil))
+             (let* ((pjb (packed-json-binds cols 'mvc_s (nth 0 plan) 0 0 t nil nil "" nil))
                     (pcnt (car (cdr pjb))) (plast-str (cdr (cdr pjb)))
                     (pbody (if (= pcnt 0) '(strbuf-push-str! mvc_sb0 "{}") `(let* ,(car pjb) ,(json-close-expr pcnt plast-str)))))
-               (emit-packed-fast-check cols '((fx< mvc_p 0) (fx< mvc_end 0) (fx> mvc_end (len mvc_s))) pbody 'mvc_sb0))
+               (emit-packed-fast-check cols plan '((fx< mvc_p 0) (fx< mvc_end 0) (fx> mvc_end (len mvc_s))) pbody 'mvc_sb0))
              `(let ((mvc_why (mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
                 (if (equal mvc_why "") (,(mksym n "->json!") mvc_sb0 (,(mksym "make-" n) ,@(gen-packed-reads cols 'mvc_s 'mvc_p 0)))
                   mvc_sb0))))
         (def ,(mksym "packed->" n "-json!") ((mvc_sb0 !strbuf) (mvc_s str) (mvc_p i64)) -> !strbuf
           (,(mksym "packed->" n "-json-at!") mvc_sb0 mvc_s mvc_p (mvc.rowpack/rowpack-row-next mvc_s mvc_p)))
-        ,@(gen-packed-rows-json n cols)
+        ,@(gen-packed-rows-json n cols plan)
         (def ,(mksym n "-permit-create") ((mvc_raw mvc.core/RawParams))
             -> (result/Result mvc.core/PermittedParams mvc.core/ParamErr) ,(emit-permit-call 'mvc_raw pc-ks))
         (def ,(mksym n "-permit-update") ((mvc_raw mvc.core/RawParams))
