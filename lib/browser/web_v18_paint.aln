@@ -1,5 +1,5 @@
 ;;; lib/browser/web_v18_paint.aln -- Perf Wave 12: 256x256 Exact Tile Cache, DPR-Scaled Blur Reach,
-;;; Integral-Row Scroll Shift Planner, and 4-Pixel Unrolled Opaque/Alpha Span Fills.
+;;; Integral-Row Scroll Shift Planner, and Doubling-Copy Opaque / Four-Lane Alpha Span Fills.
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32 + Native ARM64 clean.
 
 (module browser.web_v18_paint
@@ -116,32 +116,43 @@
                               (old-sy i64) (new-sy i64) (dpr-q4 i64) (bh i64)) -> ScrollPlanV18
     (r18/v18-scroll-shift-plan same-env has-overlay has-bg-fixed reach old-sy new-sy dpr-q4 bh))
 
-  ;; --- 4-Pixel Unrolled Word-Wide (u32) Opaque & Straight-Alpha Span Writers ---
+  ;; --- Doubling-Copy Opaque & 2-Pixel Four-Lane Straight-Alpha Span Writers ---
   (def- pack-le-rgba ((r i64) (g i64) (b i64) (a i64)) -> i64 (fxor (fxand r 255) (fxor (fxshl (fxand g 255) 8)
                 (fxor (fxshl (fxand b 255) 16) (fxshl (fxand a 255) 24)))))
-  (def- fill-span-4! ((buf !u8-vec) (off i64) (end4 i64) (px i64)) -> !u8-vec (if (fx>= off end4) buf
-      (let* (((b0 !u8-vec) (u8-vec-set-u32 buf off px)) ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ off 4) px))
-             ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx+ off 8) px)) ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx+ off 12) px)))
-        (fill-span-4! b3 (fx+ off 16) end4 px))))
-  (def- fill-span-1! ((buf !u8-vec) (off i64) (end i64) (px i64)) -> !u8-vec (if (fx>= off end) buf
-      (fill-span-1! (u8-vec-set-u32 buf off px) (fx+ off 4) end px)))
-  ;; Fill RGBA span `[x0, x1)` on row `y` of a `bw`-wide buffer using a 4-pixel unrolled u32 loop + tail.
+  ;; Double the filled prefix `[off, off + have)` until `want` bytes hold the same pixel word.
+  (def- fill-span-go! ((buf !u8-vec) (off i64) (have i64) (want i64)) -> !u8-vec
+    (if (fx>= have want) buf
+      (let ((step (_cu/imin have (fx- want have))))
+        (fill-span-go! (u8-vec-copy buf (fx+ off have) buf off step) off (fx+ have step) want))))
+  ;; Fill RGBA span `[x0, x1)` on row `y` of a `bw`-wide buffer using a one seed word plus doubling copies.
   ;; Enforces backing dimensions `1..2560 x 1..1600` before multiplication (zero overflow).
   (def v18-fill-span-rgba! ((buf !u8-vec) (bw i64) (bh i64) (y i64) (x0 i64) (x1 i64)
                             (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
     (if (or (fx<= bw 0) (fx> bw 2560) (fx<= bh 0) (fx> bh 1600) (fx< y 0) (fx>= y bh)) buf (let* ((ax0 (_cu/clampi x0 0 bw))
              (ax1 (_cu/clampi x1 0 bw)) (cnt (fx- ax1 ax0)))
-        (if (or (fx<= cnt 0) (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2))) buf (let* ((off0 (fxshl (fx+ (fx* y bw) ax0) 2))
-                 (end (fx+ off0 (fxshl cnt 2))) (end4 (fx+ off0 (fxshl (fxand cnt -4) 2))) (px (pack-le-rgba r g b a))
-                 ((b1 !u8-vec) (fill-span-4! buf off0 end4 px))) (fill-span-1! b1 end4 end px))))))
+        (if (or (fx<= cnt 0) (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2))) buf
+          (let ((off0 (fxshl (fx+ (fx* y bw) ax0) 2)))
+            (fill-span-go! (u8-vec-set-u32 buf off0 (pack-le-rgba r g b a)) off0 4 (fxshl cnt 2)))))))
   ;; Fast division-free opaque-dst straight-alpha span loop for RGB in [0, 255] (exact bit-for-bit match to (t+127)/255).
-  (def- blend-span-fast! ((buf !u8-vec) (off i64) (end i64) (rc i64) (gc i64) (bc i64) (inv i64)) -> !u8-vec
-    (if (fx>= off end) buf
-      (let* ((tr (fx+ rc (fx* (u8-vec-ref buf off) inv))) (dr (fxshr (fx+ tr (fxshr tr 8)) 8))
-             (tg (fx+ gc (fx* (u8-vec-ref buf (fx+ off 1)) inv))) (dg (fxshr (fx+ tg (fxshr tg 8)) 8))
-             (tb (fx+ bc (fx* (u8-vec-ref buf (fx+ off 2)) inv))) (db (fxshr (fx+ tb (fxshr tb 8)) 8))
-             (px (fxor dr (fxor (fxshl dg 8) (fxor (fxshl db 16) 4278190080)))))
-        (blend-span-fast! (u8-vec-set-u32 buf off px) (fx+ off 4) end rc gc bc inv))))
+  ;; `rb` packs the premultiplied red and blue lanes, `gc` the green lane; pixel pairs share one 64-bit store.
+  (def- blend-span-fast! ((buf !u8-vec) (off i64) (end i64) (rb i64) (gc i64) (inv i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ off 8) end)
+       (let* ((p (u8-vec-u64-at buf off))
+              (l0 (u64+ (u64* rb 4294967297) (u64* (u64-and p 71777214294589695) inv)))
+              (l1 (u64+ (u64* gc 4294967297) (u64* (u64-and (u64-shr p 8) 71777214294589695) inv))))
+         (blend-span-fast!
+           (u8-vec-set-u64 buf off
+             (u64-or (u64-and (u64-shr (u64+ l0 (u64-and (u64-shr l0 8) 71777214294589695)) 8) 71777214294589695)
+               (u64-or (u64-and (u64+ l1 (u64-and (u64-shr l1 8) 71777214294589695)) 280375465148160)
+                       (u64-shl 1095216660735 24))))
+           (fx+ off 8) end rb gc inv)))
+      ((fx< off end)
+       (let* ((p (u8-vec-u32-at buf off)) (l0 (fx+ rb (fx* (fxand p 16711935) inv))) (l1 (fx+ gc (fx* (fxand (fxshr p 8) 255) inv))))
+         (u8-vec-set-u32 buf off
+           (fxor (fxand (fxshr (fx+ l0 (fxand (fxshr l0 8) 16711935)) 8) 16711935)
+                 (fxor (fxand (fx+ l1 (fxshr l1 8)) 65280) 4278190080)))))
+      (t buf)))
   ;; Cold fallback straight-alpha pixel blender preserving exact division behavior for out-of-range RGB channels.
   (def- blend-px! ((buf !u8-vec) (off i64) (sr i64) (sg i64) (sb i64) (sa i64) (inv i64)) -> !u8-vec
     (let* ((dr (lim/lim-fxd (fx+ (fx+ (fx* sr sa) (fx* (u8-vec-ref buf off) inv)) 127) 255))
@@ -160,7 +171,7 @@
            (if (or (fx<= cnt 0) (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2))) buf
              (let* ((off0 (fxshl (fx+ (fx* y bw) ax0) 2)) (end (fx+ off0 (fxshl cnt 2))) (inv (fx- 255 aa)))
                (if (and (fx>= r 0) (fx<= r 255) (fx>= g 0) (fx<= g 255) (fx>= b 0) (fx<= b 255))
-                 (blend-span-fast! buf off0 end (fx+ (fx* r aa) 128) (fx+ (fx* g aa) 128) (fx+ (fx* b aa) 128) inv)
+                 (blend-span-fast! buf off0 end (fx+ (fx* (fx+ r (fxshl b 16)) aa) 8388736) (fx+ (fx* g aa) 128) inv)
                  (blend-span-go! buf off0 end r g b aa inv)))))))))
   ;; Normalize four per-corner circular radii (re-exported from `browser.web_v18_rrect`).
   (def v18-norm-radii-p ((x i64) (y i64) (bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64)) -> PaintRRectV18

@@ -19,6 +19,7 @@
   (import browser.layout :as lay)
   (import browser.paint :as pt)
   (import browser.glyph_atlas :as ga)
+  (import browser.paint_fx :as fx)
 
   ;; ===========================================================================
   ;; 1. Zero-Cap Native Inline <svg> Rendering -> Verified BitmapAsset
@@ -79,30 +80,30 @@
                      (nb (fxshr (fx+ (fx* bb aa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 8)))
                 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng) (fx+ off 2) nb) (fx+ off 3) 255))))))))
 
-  ;; Replacing (non-blending) clear of full canvas for C2Clear (correctly clears alpha=0 & translucent backgrounds!).
-  (def- c2-clear-loop! ((buf !u8-vec) (off i64) (end i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
-    (if (fx>= off end)
-      buf
-      (let* (((b1 !u8-vec) (u8-vec-set buf off rr))
-             ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) gg))
-             ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) bb))
-             ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) aa)))
-        (c2-clear-loop! b4 (fx+ off 4) end rr gg bb aa))))
 
+  ;; Replacing (non-blending) clear of the full canvas for C2Clear (correctly clears alpha=0 & translucent backgrounds!).
   (def- c2-clear-buf! ((buf !u8-vec) (w i64) (h i64) (rgba i64)) -> !u8-vec
-    (c2-clear-loop! buf 0 (fxshl (fx* w h) 2)
-      (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
-      (fxand (fxshr rgba 8) 255) (fxand rgba 255)))
+    (let* ((px (fx* w h)) (cpx (if (fx< px 16384) px 16384))
+           (chunk (fx/make-rgba-span cpx (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
+                    (fxand (fxshr rgba 8) 255) (fxand rgba 255))))
+      (fx/bulk-copy-chunks! buf 0 (fxshl px 2) chunk (len chunk))))
 
-  (def- c2-rect-row! ((buf !u8-vec) (w i64) (h i64) (x i64) (x1 i64) (y i64) (rgba i64)) -> !u8-vec
-    (if (fx>= x x1) buf (c2-rect-row! (blend-px! buf w h x y rgba) w h (fx+ x 1) x1 y rgba)))
+  ;; Row fallback of c2-rect! for canvases wider or taller than the 16384 px blitter envelope.
+  (def- c2-rect-rows! ((buf !u8-vec) (w i64) (x0 i64) (y i64) (x1 i64) (y1 i64) (rgba i64)) -> !u8-vec
+    (if (fx>= y y1) buf
+      (c2-rect-rows!
+        (fx/fill-row-px! buf (fxshl (fx+ (fx* y w) x0) 2) (fx- x1 x0) (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
+          (fxand (fxshr rgba 8) 255) (fxand rgba 255))
+        w x0 (fx+ y 1) x1 y1 rgba)))
 
+  ;; Clipped source-over rectangle [x0, x1) x [y, y1) on the shared span kernels.
   (def- c2-rect! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y i64) (x1 i64) (y1 i64) (rgba i64)) -> !u8-vec
     (let* ((ax0 (if (fx< x0 0) 0 x0)) (ax1 (if (fx> x1 w) w x1))
            (ay0 (if (fx< y 0) 0 y)) (ay1 (if (fx> y1 h) h y1)))
-      (if (or (fx>= ax0 ax1) (fx>= ay0 ay1))
-        buf
-        (c2-rect! (c2-rect-row! buf w h ax0 ax1 ay0 rgba) w h ax0 (fx+ ay0 1) ax1 ay1 rgba))))
+      (cond
+        ((or (fx>= ax0 ax1) (fx>= ay0 ay1) (fx= (fxand rgba 255) 0)) buf)
+        ((and (fx<= w 16384) (fx<= h 16384)) (fx/fill-rect-buf! buf w h (r/clip-full w h) ax0 ay0 ax1 ay1 rgba))
+        (t (c2-rect-rows! buf w ax0 ay0 ax1 ay1 rgba)))))
 
   ;; Clamped pixel-area estimate for cumulative Canvas2D pixel-work metering (blocks C2BoxShadow CPU DoS!).
   (def- clamped-area ((w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> i64
@@ -113,30 +114,48 @@
   (def- lerp-chan ((a i64) (b i64) (num i64) (den i64)) -> i64
     (if (fx<= den 0) a (fx+ a (fx/ (fx* (fx- b a) num) den))))
 
+  ;; Exact interpolated channel for any extent: `lerp-chan` while `255 * num` fits a fixnum, long division beyond that.
+  (def- lerp-step ((a i64) (b i64) (num i64) (den i64)) -> i64
+    (if (fx<= num 4503599627370495) (lerp-chan a b num den) (fx/lerp-u8 a b num den 0)))
+
   (def- lerp-rgba ((c0 i64) (c1 i64) (num i64) (den i64)) -> i64
     (let* ((r0 (fxand (fxshr c0 24) 255)) (g0 (fxand (fxshr c0 16) 255))
            (b0 (fxand (fxshr c0 8) 255)) (a0 (fxand c0 255))
            (r1 (fxand (fxshr c1 24) 255)) (g1 (fxand (fxshr c1 16) 255))
            (b1 (fxand (fxshr c1 8) 255)) (a1 (fxand c1 255))
-           (rr (lerp-chan r0 r1 num den)) (gg (lerp-chan g0 g1 num den))
-           (bb (lerp-chan b0 b1 num den)) (aa (lerp-chan a0 a1 num den)))
+           (rr (lerp-step r0 r1 num den)) (gg (lerp-step g0 g1 num den))
+           (bb (lerp-step b0 b1 num den)) (aa (lerp-step a0 a1 num den)))
       (fxor (fxshl rr 24) (fxor (fxshl gg 16) (fxor (fxshl bb 8) aa)))))
 
-  (def- c2-grad-v! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
-                    (row i64) (c0 i64) (c1 i64)) -> !u8-vec
-    (if (fx>= row rh)
-      buf
-      (let* ((col (lerp-rgba c0 c1 row (if (fx> rh 1) (fx- rh 1) 1)))
-             ((b1 !u8-vec) (c2-rect! buf w h x0 (fx+ y0 row) (fx+ x0 rw) (fx+ (fx+ y0 row) 1) col)))
-        (c2-grad-v! b1 w h x0 y0 rw rh (fx+ row 1) c0 c1))))
+  ;; Far edge `o + d` of a span, saturated at the largest fixnum; an empty span ends where it starts.
+  (def- span-end ((o i64) (d i64)) -> i64
+    (let ((e (fx+ o d))) (cond ((fx<= d 0) o) ((fx< e o) 1152921504606846975) (t e))))
 
-  (def- c2-grad-h! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
-                    (col-i i64) (c0 i64) (c1 i64)) -> !u8-vec
-    (if (fx>= col-i rw)
-      buf
-      (let* ((col (lerp-rgba c0 c1 col-i (if (fx> rw 1) (fx- rw 1) 1)))
-             ((b1 !u8-vec) (c2-rect! buf w h (fx+ x0 col-i) y0 (fx+ (fx+ x0 col-i) 1) (fx+ y0 rh) col)))
-        (c2-grad-h! b1 w h x0 y0 rw rh (fx+ col-i 1) c0 c1))))
+  ;; Paint visible 1 px gradient rows or columns [i, hi) of [x0, x1) x [y0, y1); the ramp starts at `o` and ends `den` later.
+  (def- c2-grad-steps! ((buf !u8-vec) (w i64) (h i64) (i i64) (hi i64) (o i64) (den i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+                        (c0 i64) (c1 i64) (horiz bool)) -> !u8-vec
+    (if (fx>= i hi) buf
+      (let* ((c (lerp-rgba c0 c1 (fx- i o) den)) (j (fx+ i 1))
+             ((b1 !u8-vec) (if horiz (c2-rect! buf w h i y0 j y1 c) (c2-rect! buf w h x0 i x1 j c))))
+        (c2-grad-steps! b1 w h j hi o den x0 y0 x1 y1 c0 c1 horiz))))
+
+  ;; Clipped 2-stop gradient whose ramp spans the full rectangle even when part of it lies outside the canvas.
+  ;; Rectangles that miss the canvas are rejected by comparison, so no origin is ever negated.
+  (def- c2-grad! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (c0 i64) (c1 i64) (horiz bool)) -> !u8-vec
+    (cond
+      ((fx= (clamped-area w h x0 y0 x1 y1) 0) buf)
+      ((and horiz (fx<= w 16384) (fx<= h 16384)) (fx/paint-hgrad! buf w h (r/clip-full w h) x0 y0 x1 y1 c0 c1 0))
+      (t (let* ((o (if horiz x0 y0)) (e (if horiz x1 y1)) (n (if horiz w h)) (d (fx- (fx- e o) 1)))
+           (c2-grad-steps! buf w h (if (fx< o 0) 0 o) (if (fx> e n) n e) o (if (fx< d 1) 1 d) x0 y0 x1 y1 c0 c1 horiz)))))
+
+  ;; Rectangle stroke from four disjoint edges, so translucent corners composite exactly once.
+  (def- c2-stroke! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64) (bw i64) (rgba i64)) -> !u8-vec
+    (if (or (fx<= rw 0) (fx<= rh 0)) buf
+      (let* ((x1 (fx+ x rw)) (y1 (fx+ y rh)) (t0 (if (fx< bw 1) 1 bw)) (tx (if (fx> t0 rw) rw t0)) (ty (if (fx> t0 rh) rh t0))
+             (ya (fx+ y ty)) (yb (if (fx> (fx- y1 ty) ya) (fx- y1 ty) ya)) (xa (fx+ x tx)) (xb (if (fx> (fx- x1 tx) xa) (fx- x1 tx) xa))
+             ((b1 !u8-vec) (c2-rect! buf w h x y x1 ya rgba)) ((b2 !u8-vec) (c2-rect! b1 w h x yb x1 y1 rgba))
+             ((b3 !u8-vec) (c2-rect! b2 w h x ya xa yb rgba)))
+        (c2-rect! b3 w h xb ya x1 yb rgba))))
 
   ;; Soft multi-ring drop shadow (bounded to blur <= 16 rings).
   (def- c2-shadow-rings! ((buf !u8-vec) (w i64) (h i64) (sx i64) (sy i64) (sw i64) (sh i64)
@@ -153,19 +172,10 @@
     (if (fx> dy rad)
       buf
       (let* ((rem (fx- (fx* rad rad) (fx* dy dy)))
-             (dx (c2-isqrt rem 0 rad))
+             (dx (fx/isqrt rem))
              ((b1 !u8-vec) (c2-rect! buf w h (fx- cx dx) (fx+ cy dy) (fx+ (fx+ cx dx) 1) (fx+ (fx+ cy dy) 1) rgba)))
         (c2-circle-loop! b1 w h cx cy rad (fx+ dy 1) rgba))))
 
-  (def- c2-isqrt ((n i64) (lo i64) (hi i64)) -> i64
-    (if (fx> lo hi)
-      hi
-      (let* ((mid (fxshr (fx+ lo hi) 1))
-             (sq (fx* mid mid)))
-        (cond
-          ((fx= sq n) mid)
-          ((fx< sq n) (c2-isqrt n (fx+ mid 1) hi))
-          (t (c2-isqrt n lo (fx- mid 1)))))))
 
   (def- c2-line-loop! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (dx i64) (dy i64)
                        (sx i64) (sy i64) (err i64) (steps i64) (rgba i64)) -> !u8-vec
@@ -200,7 +210,7 @@
               (d0 (if (or (fx< dx 0) (fx> dx 4096)) 4096 dx))
               (d1 (if (or (fx< dy 0) (fx> dy 4096)) 4096 dy)))
          (fx+ (if (fx> d0 d1) d0 d1) 1)))
-      ((C2LinearGrad x y rw rh _ _ _) (clamped-area w h x y (fx+ x rw) (fx+ y rh)))
+      ((C2LinearGrad x y rw rh _ _ _) (clamped-area w h x y (span-end x rw) (span-end y rh)))
       ((C2BoxShadow x y rw rh dx dy blur rgba)
        (if (fx= (fxand rgba 255) 0) 1
          (let ((bl (cond ((fx< blur 0) 0) ((fx> blur 16) 16) (t blur))))
@@ -222,16 +232,7 @@
                   (match cmd
                     ((C2Clear rgba) (c2-clear-buf! buf w h rgba))
                     ((C2FillRect x y rw rh rgba) (c2-rect! buf w h x y (fx+ x rw) (fx+ y rh) rgba))
-                    ((C2StrokeRect x y rw rh bw rgba)
-                     (if (or (fx<= rw 0) (fx<= rh 0))
-                       buf
-                       (let* ((t0 (let* ((v (if (fx< bw 1) 1 bw))
-                                         (v1 (if (fx> v rw) rw v)))
-                                    (if (fx> v1 rh) rh v1)))
-                              ((a1 !u8-vec) (c2-rect! buf w h x y (fx+ x rw) (fx+ y t0) rgba))
-                              ((a2 !u8-vec) (c2-rect! a1 w h x (fx- (fx+ y rh) t0) (fx+ x rw) (fx+ y rh) rgba))
-                              ((a3 !u8-vec) (c2-rect! a2 w h x y (fx+ x t0) (fx+ y rh) rgba)))
-                         (c2-rect! a3 w h (fx- (fx+ x rw) t0) y (fx+ x rw) (fx+ y rh) rgba))))
+                    ((C2StrokeRect x y rw rh bw rgba) (c2-stroke! buf w h x y rw rh bw rgba))
                     ((C2FillCircle cx cy rad rgba)
                       (let ((rc
                               (cond
@@ -248,13 +249,7 @@
                             (sy (if (fx< y0 y1) 1 -1))
                             (steps (let ((s (fx+ (if (fx> adx ady) adx ady) 1))) (if (fx> s 4096) 4096 s))))
                        (c2-line-loop! buf w h x0 y0 adx (fx- 0 ady) sx sy (fx- adx ady) steps rgba)))
-                    ((C2LinearGrad x y rw rh c0 c1 horiz)
-                      (let ((rwc (if (fx> rw w) w rw))
-                            (rhc (if (fx> rh h) h rh)))
-                        (cond
-                          ((or (fx<= rwc 0) (fx<= rhc 0)) buf)
-                          (horiz (c2-grad-h! buf w h x y rwc rhc 0 c0 c1))
-                          (t (c2-grad-v! buf w h x y rwc rhc 0 c0 c1)))))
+                    ((C2LinearGrad x y rw rh c0 c1 horiz) (c2-grad! buf w h x y (span-end x rw) (span-end y rh) c0 c1 horiz))
                     ((C2BoxShadow x y rw rh dx dy blur rgba)
                      (let ((ba (fxand rgba 255)))
                        (if (or (fx= ba 0) (fx<= rw 0) (fx<= rh 0))
