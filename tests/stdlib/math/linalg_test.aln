@@ -1265,6 +1265,87 @@
       (assert-true (f64< (f64-vec-ref ss 2) 1.0e-240) "hh tall svd s2")
       t)))
 
+;; Overwrites every 7th entry with -0.0 and every 11th with the least subnormal so bit checks see sign and denormal loss.
+(def- plant-odd-bits ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n)
+    v
+    (plant-odd-bits
+      (cond ((fx= (fxmod i 7) 3) (f64-vec-set v i -0.0)) ((fx= (fxmod i 11) 5) (f64-vec-set v i 5.0e-324)) (t v))
+      (fx+ i 1) n)))
+
+;; Verifies dst[c*m + r] and src[r*n + c] have identical IEEE-754 bits from flat position i on.
+(def- transposed-bits? ((src f64-vec) (dst f64-vec) (m i64) (n i64) (i i64)) -> bool
+  (if (fx>= i (fx* m n))
+    t
+    (let ((r (fx/ i n)) (c (fxmod i n)))
+      (if (u64= (f64->bits (f64-vec-ref src i)) (f64->bits (f64-vec-ref dst (fx+ (fx* c m) r))))
+        (transposed-bits? src dst m n (fx+ i 1))
+        nil))))
+
+;; Checks mat-transpose bit for bit on every m x n below lim: 4x4 blocks, edge rows and columns, and the 32-wide tile seam.
+(def- test-transpose-shapes ((m i64) (n i64) (lim i64)) -> bool
+  (cond
+    ((fx>= m lim) t)
+    ((fx>= n lim) (test-transpose-shapes (fx+ m 1) 1 lim))
+    (t
+     (let* ((tot (fx* m n))
+            (d (plant-odd-bits (f64-vec-scale (gen-vec tot (fx+ (fx* m 41) n)) 1.0) 0 tot))
+            (tr (ok-m (la/mat-transpose (ok-m (la/mat-new m n d) "tr in")) "tr")))
+       (assert-true (transposed-bits? d (la/matrix-data tr) m n 0) (cat "transpose bits " (str m) "x" (str n)))
+       (test-transpose-shapes m (fx+ n 1) lim)))))
+
+;; Reference ordered row sum for the mat-vec checks.
+(def- ordered-dot ((a f64-vec) (x f64-vec) (off i64) (j i64) (n i64) (acc f64)) -> f64
+  (if (fx>= j n)
+    acc
+    (ordered-dot a x off (fx+ j 1) n (f64+ acc (f64* (f64-vec-ref a (fx+ off j)) (f64-vec-ref x j))))))
+
+;; Compares 3 x n mat-vec-mul with the ordered sum for each width up to lim: within rounding at unit scale, and exactly when
+;; entries near 1e150 put overflow in reach and force ordered evaluation.
+(def- test-matvec-widths ((n i64) (lim i64)) -> bool
+  (if (fx>= n lim)
+    t
+    (let* ((a (gen-vec (fx* 3 n) (fx+ n 51))) (x (gen-vec n (fx+ n 52)))
+           (y (ok-v (la/mat-vec-mul (ok-m (la/mat-new 3 n a) "mv a") x) "mv"))
+           (ab (f64-vec-scale a 1.0e150)) (xb (f64-vec-scale x 1.0e152))
+           (yb (ok-v (la/mat-vec-mul (ok-m (la/mat-new 3 n ab) "mv ab") xb) "mv big")))
+      (assert-true (f64< (lc/f64-abs (f64- (f64-vec-ref y 2) (ordered-dot a x (fx* 2 n) 0 n 0.0))) (f64* 1.0e-14 (f64 n)))
+        (cat "mat-vec width " (str n)))
+      (assert-true (u64= (f64->bits (f64-vec-ref yb 2)) (f64->bits (ordered-dot ab xb (fx* 2 n) 0 n 0.0)))
+        (cat "mat-vec ordered width " (str n)))
+      (test-matvec-widths (fx+ n 1) lim))))
+
+;; Builds a 1 x n row of zeros with hi at columns 0 and 1 and lo at columns p and p+1.
+(def- cancel-row ((n i64) (p i64) (hi f64) (lo f64)) -> la/Matrix
+  (let ((z (f64-vec-set (f64-vec-set (f64-vec-make n 0.0) 0 hi) 1 hi)))
+    (ok-m (la/mat-new 1 n (f64-vec-set (f64-vec-set z p lo) (fx+ p 1) lo)) "cancel row")))
+
+;; Requires the ordered overflow error; split lanes would cancel hi against lo and report Ok 0.0.
+(def- assert-mv-overflow ((a la/Matrix) (x f64-vec) (msg str)) -> bool
+  (match (la/mat-vec-mul a x)
+    ((r/Err e) (assert-true (equal e "linalg: overflow in mat-vec-mul") (cat msg ": " e)))
+    ((r/Ok _y) (error (cat "linalg_test FAIL (expected overflow): " msg)))))
+
+;; Checks one cancelling row with the huge entries in the matrix, then with the same entries in the vector.
+(def- check-mv-cancel ((n i64) (p i64) (hi f64) (msg str)) -> bool
+  (let ((a (cancel-row n p hi (f64- 0.0 hi))) (ones (f64-vec-make n 1.0)))
+    (assert-mv-overflow a ones (cat "huge A, " msg))
+    (assert-mv-overflow (ok-m (la/mat-new 1 n ones) "ones") (la/matrix-data a) (cat "huge x, " msg))))
+
+;; Alternates +1e308 and -1e308: ordered prefixes stay finite while every split lane sum overflows.
+(def- alternating-huge ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (alternating-huge (f64-vec-set v i (if (fx= (fxand i 1) 0) 1.0e308 -1.0e308)) (fx+ i 1) n)))
+
+;; Verifies mat-vec-mul keeps ordered overflow semantics in both directions, at lane boundaries and in the scalar tail.
+(def- test-matvec-overflow () -> bool
+  (let ((alt (ok-m (la/mat-new 1 32 (alternating-huge (f64-vec-make 32 0.0) 0 32)) "alt")))
+    (check-mv-cancel 16 8 1.0e308 "+inf then cancel")
+    (check-mv-cancel 16 8 -1.0e308 "-inf then cancel")
+    (check-mv-cancel 35 33 1.0e308 "+inf cancel in tail")
+    (check-mv-cancel 35 33 -1.0e308 "-inf cancel in tail")
+    (assert-true (f64= (f64-vec-ref (ok-v (la/mat-vec-mul alt (f64-vec-make 32 1.0)) "mv alt") 0) 0.0) "mv alternating stays Ok")
+    (assert-err (la/mat-vec-mul alt (f64-vec-set (f64-vec-make 32 1.0) 20 (f64/ 1.0 0.0))) "mv Inf in x")))
+
 ;; Runs all num.linalg tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -1295,4 +1376,7 @@
     (test-wasm-no-tail-call-stack)
     (test-svd-small-singular-subspace)
     (test-hypot-ieee-and-61bit-wrap)
+    (test-transpose-shapes 1 1 38)
+    (test-matvec-widths 1 70)
+    (test-matvec-overflow)
     "ALL_TESTS_PASSED"))
