@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Moved the [AlienTouch](touch.md) hot-reload patch reader, bytecode writer and State-migration schema walkers from C
+  to freestanding Typed Alien-S. This removes 363 lines of C, cuts native reload code by 9% to 19%, and makes the dev
+  web engine smaller. Release builds are byte-identical. An embedded C11 oracle checks the new code on random and
+  corrupted patches and schemas.
 - Moved the 13 pure 59-bit integer arithmetic, shift, bitwise and ordered-comparison VM opcodes (`vm_arith`)
   out of `ext/touch/core/am_vm.c` into the hidden Typed Alien-S leaf `am_vm_s_arith` in
   `ext/touch/core/am_vm_leaf_s.aln` (`size.ext_touch.loc` `-26` LOC, `-1,135` C bytes; unrelated Pure Alien

@@ -1,4 +1,5 @@
-;;; AlienTouch Dev-Only Reload Auth Typed Alien-S leaf (`lib/touch/am_core_reload_leaf_s.aln`).
+;;; AlienTouch dev-only hot-reload Typed Alien-S leaf (`lib/touch/am_core_reload_leaf_s.aln`): the reload handshake,
+;;; the AMDP patch walk and rebuilt-AMBC writer, and the AMSD descriptor walks of State migration.
 ;;; Freestanding zero-GC C-ABI (`--alien-s --hidden`, 0 UND, STV_HIDDEN / N_PEXT).
 ;;; Linked ONLY into non-release builds that compile `ext/touch/core/am_reload.c`;
 ;;; omitted completely from `-DALIEN_TOUCH_RELEASE` / `-DALIEN_TOUCH_AOT_ONLY` links.
@@ -62,3 +63,229 @@
           (set! ign (call-leaf rl_wr_le auth 48 seq 8))
           (if (not (ptr-null? meta)) (ptr-put-i64! meta 0 seq)) (return 0))))
     (return -1)))
+
+;; AMDP plan shared with am_reload.c: the eleven words am_reload_s_base fills, then the patch cursor and totals. C
+;; appends the per-function patch offset table (0 = keep the base function) right after the last word.
+(struct-layout AmReloadPlan
+  (const_count u32)
+  (str_count u32)
+  (fn_count u32)
+  (span_words u32)
+  (str_pool_bytes u32)
+  (str_entries_off u32)
+  (str_bytes_off u32)
+  (fn_table_off u32)
+  (code_off u32)
+  (desc_len u32)
+  (desc_off u32)
+  (new_consts u32)
+  (new_strs u32)
+  (growth u32)
+  (pos u32)
+  (str_idx u32)
+  (fixed_size u32)
+  (words u32))
+
+;; Resumable AMDP walk over a zeroed plan. The first call checks the header (magic, version, zero flags and reserved
+;; half-word), before the base is parsed. Later calls return each new string's body offset for the caller's UTF-8
+;; check (plan.pos is its end), then 0 with plan.fixed_size = the output size without code. Malformed input gives -1.
+(def am_reload_s_next ((p (slice u8)) (pl (ptr u32 mut))) -> i64
+  (if (< (len p) 84) (return -1))
+  (let ((pos i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan pos) 2)))
+        (i i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan str_idx) 2)))
+        (nc i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan new_consts) 2)))
+        (ns i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan new_strs) 2)))
+        (grow i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan growth) 2))))
+    (if (= pos 0)
+      (progn
+        (if (or (!= (load-u64 p 0) 5641620801) (!= (load-u16 p 82) 0)) (return -1))
+        (ptr-put-u32! pl (shr (offsetof AmReloadPlan pos) 2) 84)
+        (return 0)))
+    (let ((consts i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan const_count) 2)))
+          (strs i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan str_count) 2)))
+          (fns i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan fn_count) 2)))
+          (pool i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan str_pool_bytes) 2))))
+      (if (= pos 84)
+        (progn
+          (set! nc (load-u32 p 72))
+          (set! ns (load-u32 p 76))
+          (if (or (> (load-u16 p 80) fns) (> (+ nc consts) 65536) (> (+ ns strs) 65536)) (return -1))
+          (ptr-put-u32! pl (shr (offsetof AmReloadPlan new_consts) 2) nc)
+          (ptr-put-u32! pl (shr (offsetof AmReloadPlan new_strs) 2) ns)
+          (set! pos (+ 84 (* nc 12)))
+          (ptr-put-u32! pl (shr (offsetof AmReloadPlan pos) 2) pos)))
+      ;; Growth is checked before the next string, so an oversized pool wins over a later malformed string.
+      (if (or (> pos (len p)) (> grow 2097152)) (return -1))
+      (if (< i ns)
+        (progn
+          (set! pos (+ pos 4))
+          (if (> pos (len p)) (return -1))
+          (let* ((sl i64 (load-u32 p (- pos 4))) (end i64 (+ pos sl)))
+            (if (or (> sl 65535) (> end (len p))) (return -1))
+            (ptr-put-u32! pl (shr (offsetof AmReloadPlan pos) 2) (bit-and end 4294967295))
+            (ptr-put-u32! pl (shr (offsetof AmReloadPlan str_idx) 2) (bit-and (+ i 1) 4294967295))
+            (ptr-put-u32! pl (shr (offsetof AmReloadPlan growth) 2) (bit-and (+ grow sl) 4294967295)))
+          (return pos)))
+      (set! pool (+ pool grow))
+      ;; Header, pool and descriptor size words, and the digest take 88 bytes. Every term is far below 2^32.
+      (ptr-put-u32! pl (shr (offsetof AmReloadPlan fixed_size) 2)
+        (bit-and (+ (+ (* 12 (+ (+ consts nc) fns)) (shl (+ strs ns) 3))
+                    (+ (bit-and (+ pool 3) -4)
+                       (+ (ptr-load-u32 pl (shr (offsetof AmReloadPlan desc_len) 2)) 88)))
+          4294967295))
+      (return (if (> pool 2097152) -1 0)))))
+
+;; Bounds-checked section copy, eight bytes at a time; returns the output offset after the copied bytes.
+(def- rl_copy ((out (slice u8 mut)) (o i64) (src (slice u8)) (s i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (if (>= (- n i) 8)
+        (progn
+          (put-u64! out (+ o i) (load-u64 src (+ s i)))
+          (set! i (+ i 8)))
+        (progn
+          (put! out (+ o i) (at src (+ s i)))
+          (set! i (+ i 1)))))
+    (return (+ o n))))
+
+;; Write the validated rebuilt AMBC up to its digest and return the bytes written, or -1 for a span too short to hold
+;; the headers. Every slice access is bounds-checked, so a bad plan traps instead of writing outside `out`.
+(def am_reload_s_emit ((out (slice u8 mut)) (base (slice u8)) (p (slice u8)) (pl (ptr u32))) -> i64
+  (if (or (< (len out) 48) (< (len base) 48) (< (len p) 84)) (return -1))
+  (let* ((bc i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan const_count) 2)))
+         (nc i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan new_consts) 2)))
+         (bs i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan str_count) 2)))
+         (ns i64 (+ bs (ptr-load-u32 pl (shr (offsetof AmReloadPlan new_strs) 2))))
+         (nf i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan fn_count) 2)))
+         (dl i64 (ptr-load-u32 pl (shr (offsetof AmReloadPlan desc_len) 2)))
+         (sp i64 (+ 84 (* nc 12))) (i i64 bs) (pc i64 0)
+         (o i64 (call-leaf rl_copy out (call-leaf rl_copy out 0 base 0 (+ 48 (* bc 12))) p 84 (* nc 12)))
+         (pool i64 (+ (+ o 4) (shl ns 3)))
+         (e i64 (call-leaf rl_copy out (+ o 4) base (ptr-load-u32 pl (shr (offsetof AmReloadPlan str_entries_off) 2))
+                  (shl bs 3)))
+         (c i64 (call-leaf rl_copy out pool base (ptr-load-u32 pl (shr (offsetof AmReloadPlan str_bytes_off) 2))
+                  (ptr-load-u32 pl (shr (offsetof AmReloadPlan str_pool_bytes) 2)))))
+    (put-u32! out 8 (bit-and (+ (len out) 32) 4294967295))
+    (put-u64! out 24 (bit-or (+ bc nc) (shl ns 32)))
+    (put-u32! out 44 (ptr-load-u32 pl (shr (offsetof AmReloadPlan words) 2)))
+    ;; Each new string adds one (offset, length) entry and its bytes at the end of the pool.
+    (while (< i ns)
+      (let ((n i64 (load-u32 p sp)))
+        (put-u64! out e (bit-or (- c pool) (shl n 32)))
+        (set! c (call-leaf rl_copy out c p (+ sp 4) n))
+        (set! sp (+ (+ sp 4) n)))
+      (set! e (+ e 8))
+      (set! i (+ i 1)))
+    (put-u32! out o (bit-and (- c pool) 4294967295))
+    ;; Zero the pool padding; the function table overwrites any excess.
+    (put-u32! out c 0)
+    (set! e (bit-and (+ c 3) -4))
+    (set! c (call-leaf rl_copy out e base (ptr-load-u32 pl (shr (offsetof AmReloadPlan fn_table_off) 2)) (* nf 12)))
+    (set! i 0)
+    ;; Rebase each copied (start, end) span; the words and limits come from the patch when the plan names one.
+    (while (< i nf)
+      (let* ((pm i64 (ptr-load-u32 pl (+ (shr (sizeof AmReloadPlan) 2) i))) (to i64 (+ e (* i 12)))
+             (n i64 (load-u64 out to)) (s i64 (bit-and n 4294967295)))
+        (if (= pm 0)
+          (progn
+            (set! n (- (shr n 32) s))
+            (set! c (call-leaf rl_copy out c base
+                      (+ (ptr-load-u32 pl (shr (offsetof AmReloadPlan code_off) 2)) (shl s 2)) (shl n 2))))
+          (progn
+            (set! n (load-u32 p (+ pm 8)))
+            (put-u32! out (+ to 8) (load-u32 p (+ pm 2)))
+            (set! c (call-leaf rl_copy out c p (+ pm 12) (shl n 2)))))
+        (put-u64! out to (bit-or pc (shl (+ pc n) 32)))
+        (set! pc (+ pc n)))
+      (set! i (+ i 1)))
+    (put-u32! out c dl)
+    (return (call-leaf rl_copy out (+ c 4) base (ptr-load-u32 pl (shr (offsetof AmReloadPlan desc_off) 2)) dl))))
+
+;; 32-bit FNV-1a hash of a State field name.
+(def am_reload_s_hash ((s (slice u8))) -> i64
+  (let ((h i64 2166136261) (i i64 0))
+    (while (< i (len s))
+      (set! h (bit-and (* (bit-xor h (at s i)) 16777619) 4294967295))
+      (set! i (+ i 1)))
+    (return h)))
+
+;; Offset after the length-prefixed AMSD name at `pos`, or -1. A failed offset stays failed.
+(def am_reload_s_skip_name ((d (slice u8)) (pos i64)) -> i64
+  (if (or (< pos 0) (> pos (- (len d) 2))) (return -1))
+  (let ((next i64 (+ (+ pos 2) (load-u16 d pos))))
+    (return (if (> next (len d)) -1 next))))
+
+;; Offset after the AMSD type expression at `pos`, or -1 when malformed or nested past 80 list/vec tags.
+(def am_reload_s_skip_texpr ((d (slice u8)) (pos i64)) -> i64
+  (let ((p i64 pos))
+    (if (< p 0) (return -1))
+    (while (and (< p (len d)) (< (- p pos) 80))
+      (let ((tag i64 (at d p)))
+        (set! p (+ p 1))
+        (if (= tag 8) (return (if (> p (- (len d) 2)) -1 (+ p 2))))
+        (if (<= tag 3) (return p))
+        (if (> tag 5) (return -1))))
+    (return -1)))
+
+;; Does the AMSD name at `pos` equal `nm`? (1 or 0; a malformed name never matches.)
+(def am_reload_s_name_eq ((d (slice u8)) (pos i64) (nm (slice u8))) -> i64
+  (let ((p i64 (call-leaf am_reload_s_skip_name d pos)) (n i64 (len nm)))
+    (if (or (< p 0) (!= (- (- p pos) 2) n)) (return 0))
+    (while (> n 0)
+      (set! n (- n 1))
+      (set! p (- p 1))
+      (if (!= (at d p) (at nm n)) (return 0)))
+    (return 1)))
+
+;; Constructor of the type at `pos`, packed as height << 49 | field count << 33 | constructor << 17 | fields offset.
+;; With (len nm) < 0 picks the default: least height, then field count, then order (constructor 0 when every height is
+;; infinite). A height is one more than the greatest height of the referenced field types (`hs`), or 127 past 64.
+;; Otherwise finds the one named `nm` and returns at its header, with height 0 and its fields unread, so a caller can
+;; reject a wrong arity in O(1). A struct is its own only constructor. Returns 0 for none and -1 if malformed.
+(def am_reload_s_ctor ((d (slice u8)) (pos i64) (nm (slice u8)) (hs (slice u8))) -> i64
+  (if (or (< pos 0) (>= pos (len d))) (return -1))
+  (let ((k i64 (- (at d pos) 6)) (p i64 (+ pos 1)) (c i64 0) (cc i64 1) (best i64 0))
+    (if (u> k 1) (return -1))
+    ;; Step -1 reads the constructor count of an ADT; both headers are a name and a u16 count.
+    (set! c (- 0 k))
+    (while (< c cc)
+      (let ((q i64 (call-leaf am_reload_s_skip_name d p)) (name i64 p) (h i64 0))
+        (if (or (< q 0) (> q (- (len d) 2))) (return -1))
+        (set! p (+ q 2))
+        (let* ((n i64 (load-u16 d q)) (i i64 n) (key i64 (bit-or (shl n 33) (bit-or (shl c 17) p))))
+          (if (< c 0)
+            (set! cc n)
+            (progn
+              (if (and (>= (len nm) 0) (= (call-leaf am_reload_s_name_eq d name nm) 1)) (return key))
+              (while (> i 0)
+                (if (= k 0) (set! p (call-leaf am_reload_s_skip_name d p)))
+                (set! q p)
+                (set! p (call-leaf am_reload_s_skip_texpr d q))
+                (if (< p 0) (return -1))
+                (if (= (at d q) 8)
+                  (let* ((id i64 (load-u16 d (- p 2))) (r i64 (if (< id (len hs)) (at hs id) 127)))
+                    (if (> r h) (set! h r))))
+                (set! i (- i 1)))
+              (set! h (if (< h 64) (+ h 1) 127))
+              (set! key (bit-or key (shl h 49)))
+              (if (or (= c 0) (and (< h 127) (< key best))) (set! best key))))))
+      (set! c (+ c 1)))
+    (return (if (< (len nm) 0) best 0))))
+
+;; Lower the default tree heights `hs` of all types (all 127 on entry) to their fixed point in at most 64 rounds. `nm`
+;; must be the negative-length span that selects default constructors. Returns 0, or -1 if a type is malformed.
+(def am_reload_s_heights ((d (slice u8)) (types (ptr u32)) (hs (slice u8 mut)) (nm (slice u8))) -> i64
+  (let ((round i64 64) (i i64 0) (changed i64 0))
+    (while (> round 0)
+      (if (< i (len hs))
+        (let* ((key i64 (call-leaf am_reload_s_ctor d (ptr-load-u32 types i) nm hs)) (h i64 (shr key 49)))
+          (if (< key 0) (return -1))
+          (if (and (!= key 0) (< h (at hs i)))
+            (progn (put! hs i (bit-and h 127)) (set! changed 1)))
+          (set! i (+ i 1)))
+        (progn
+          (if (= changed 0) (return 0))
+          (set! changed 0)
+          (set! i 0)
+          (set! round (- round 1)))))
+    (return 0)))

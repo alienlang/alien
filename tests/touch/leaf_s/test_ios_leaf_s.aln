@@ -10,10 +10,11 @@
 (import ios_uikit_leaf_s_fixtures_c :as ufxc)
 (import ios_leaf_s_common)
 
-;; Release links never carry the dev-only AMDP patch-validation leaf.
+;; Release links never carry the two dev-only reload leaves.
 (def- drop-reload-leaf ((ps (list str))) -> (list str)
   (cond ((null ps) nil)
-        ((s/ends-with (car ps) "/am_reload_leaf_s_host.o") (drop-reload-leaf (cdr ps)))
+        ((or (s/ends-with (car ps) "/am_reload_leaf_s_host.o") (s/ends-with (car ps) "/am_core_reload_leaf_s_host.o"))
+         (drop-reload-leaf (cdr ps)))
         (t (cons (car ps) (drop-reload-leaf (cdr ps))))))
 
 ;; Build -shared -fPIC .so in one iOS reconciler build mode and verify 0 JUMP_SLOT & 0 exported am_ios_s_*.
