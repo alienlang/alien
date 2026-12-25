@@ -334,9 +334,9 @@
     (print "[PASS] desktop_dsp_bench: all checks passed")
     0))
 
-;; Repository root: three levels above this script, or the working directory for a directly executed binary.
+;; Repository root: four levels above this script, or the working directory for a directly executed binary.
 (def- repo-root ((script str)) -> str !fs-ro
-  (if (equal script "") (or (sh/cwd) ".") (sh/dirname (sh/dirname (sh/dirname script)))))
+  (if (equal script "") (or (sh/cwd) ".") (sh/dirname (sh/dirname (sh/dirname (sh/dirname script))))))
 
 ;; Parse and validate the command line, locate inputs and run the bench.
 (def- start ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)

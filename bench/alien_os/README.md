@@ -27,15 +27,15 @@ The driver writes `results.json` and `bench-os.svg` into `WORK`. JSON schema 2 r
 
 ### SDK before/after benchmark
 
-[`sdk.aln`](sdk.aln) interleaves native and Wasm32 samples from two staged library trees and checks that each sample completes the same number of cycles (100 by default). Run `./build/alien-run --lib-dir lib bench/alien_os/os_ref/sdk.aln --base-rev HEAD --rounds 5 --cpu 28` from the repository root on a host with an idle CPU 28, or substitute another allowed CPU. `--base-lib DIR` overrides the revision; `--base-lib` and `--cand-lib` each take the directory containing the library modules directly. This runner does not change the published JSON.
+[`sdk.aln`](os_ref/sdk.aln) interleaves native and Wasm32 samples from two staged library trees and checks that each sample completes the same number of cycles (100 by default). Run `./build/alien-run --lib-dir lib bench/alien_os/os_ref/sdk.aln --base-rev HEAD --rounds 5 --cpu 28` from the repository root on a host with an idle CPU 28, or substitute another allowed CPU. `--base-lib DIR` overrides the revision; `--base-lib` and `--cand-lib` each take the directory containing the library modules directly. This runner does not change the published JSON.
 
 ### VFS and service microbenchmark
 
-[`vfs.aln`](vfs.aln) measures manifest initialization, existing-file CAS and directory listing on a full 256-file reference VFS, plus direct service dispatch and replay. Compile it with `./build/alien -O2 --lib-dir lib --file bench/alien_os/os_ref/vfs.aln --out-elf "$WORK/vfs"`, then run `taskset -c 2 "$WORK/vfs"` on an idle CPU. It prints five elapsed times in nanoseconds, in that order, followed by five checked digests. For before/after comparisons, alternate fresh processes and report the median for each operation.
+[`vfs.aln`](os_ref/vfs.aln) measures manifest initialization, existing-file CAS and directory listing on a full 256-file reference VFS, plus direct service dispatch and replay. Compile it with `./build/alien -O2 --lib-dir lib --file bench/alien_os/os_ref/vfs.aln --out-elf "$WORK/vfs"`, then run `taskset -c 2 "$WORK/vfs"` on an idle CPU. It prints five elapsed times in nanoseconds, in that order, followed by five checked digests. For before/after comparisons, alternate fresh processes and report the median for each operation.
 
 ### Desktop audio DSP benchmark
 
-[`desktop_dsp_bench.aln`](desktop_dsp_bench.aln) times the desktop audio kernel on V8 (limits per 128-sample block: `150 us` p50, `250 us` p99) and verifies its bands, the meter mailbox, captured PCM and the 44.1 to 48 kHz resampler. Fixtures, limits, verdicts and the report are Alien. [`desktop_dsp_bench.mjs`](desktop_dsp_bench.mjs) only runs the kernel, the shipped AudioWorklet modules and optional Playwright Chromium, and returns raw observations.
+[`desktop_dsp_bench.aln`](wasm/desktop_dsp_bench.aln) times the desktop audio kernel on V8 (limits per 128-sample block: `150 us` p50, `250 us` p99) and verifies its bands, the meter mailbox, captured PCM and the 44.1 to 48 kHz resampler. Fixtures, limits, verdicts and the report are Alien. [`desktop_dsp_bench.mjs`](desktop_dsp_bench.mjs) only runs the kernel, the shipped AudioWorklet modules and optional Playwright Chromium, and returns raw observations.
 
 Each rate runs 100 warmup blocks and 1,000 timed blocks. Timing restarts the one-second fixture at its first block without resetting the kernel, so 564 timed blocks carry signal at 48 kHz and 519 at 44.1 kHz. The runner checks the energy of every block the kernel received against that sequence.
 
@@ -51,7 +51,7 @@ Each rate runs 100 warmup blocks and 1,000 timed blocks. Timing restarts the one
 
 ### Boot, package and keystore Wasm32 benchmark
 
-[`bpk_bench_wasm.aln`](bpk_bench_wasm.aln) prints one JSON report, the `wasm32` part of [`bpk_results.json`](bpk_results.json). `make bench-alienboot` runs the same code.
+[`bpk_bench_wasm.aln`](wasm/bpk_bench_wasm.aln) prints one JSON report, the `wasm32` part of [`bpk_results.json`](bpk_results.json). `make bench-alienboot` runs the same code.
 
 ```sh
 ./build/alien --target wasm32-web --lib -O2 --wasm-compact --wasm-strip --lib-dir lib \
@@ -63,7 +63,7 @@ Each rate runs 100 warmup blocks and 1,000 timed blocks. Timing restarts the one
 - **Timing:** five operations share 10 warmup rounds and then run interleaved, forward in even rounds and backward in odd ones. After them, `node:crypto` verifies the same 256 KiB blob tree and an Ed25519 signature on a fixed key from RFC 8032.
 - **Statistics:** 25 or 40 samples per operation. Percentile `p` is the sample of rank `floor((n - 1) * p / 100)`. A time outside 0 to 300 s or a median of 0 ns is an error.
 - **Exit status:** 0 on success, 1 on a failed check, 2 on a bad command line. `--self-test` runs the controls of the pure modules, which also run before every `bpk_bench_wasm.aln` benchmark.
-- **Files:** [`bpk_wasm_input.aln`](bpk_wasm_input.aln) (command line), [`bpk_wasm_object.aln`](bpk_wasm_object.aln) (module audit), [`bpk_wasm_plan.aln`](bpk_wasm_plan.aln) (engine job and exact checks), [`bpk_wasm_report.aln`](bpk_wasm_report.aln) (statistics and JSON) and [`bpk_wasm_selftest.aln`](bpk_wasm_selftest.aln) are pure (`--caps none`). [`bpk_wasm_run.aln`](bpk_wasm_run.aln) holds the effects. [`bpk_bench_wasm.mjs`](bpk_bench_wasm.mjs) is the only JavaScript. It runs one job and writes raw words.
+- **Files:** [`bpk_wasm_input.aln`](wasm/bpk_wasm_input.aln) (command line), [`bpk_wasm_object.aln`](wasm/bpk_wasm_object.aln) (module audit), [`bpk_wasm_plan.aln`](wasm/bpk_wasm_plan.aln) (engine job and exact checks), [`bpk_wasm_report.aln`](wasm/bpk_wasm_report.aln) (statistics and JSON) and [`bpk_wasm_selftest.aln`](wasm/bpk_wasm_selftest.aln) are pure (`--caps none`). [`bpk_wasm_run.aln`](wasm/bpk_wasm_run.aln) holds the effects. [`bpk_bench_wasm.mjs`](bpk_bench_wasm.mjs) is the only JavaScript. It runs one job and writes raw words.
 - [`run_os_bpk_bench_wasm_test.aln`](../../tests/os/boot/run_os_bpk_bench_wasm_test.aln) (in `make test-os-wasm`) compares reports and timed work with the JavaScript program that this one replaced, and plants faults in the module, the bridge and the engine's results.
 
 ### Measurements
@@ -77,7 +77,7 @@ Each rate runs 100 warmup blocks and 1,000 timed blocks. Timing restarts the one
 
 ### Charted AArch64 run under QEMU user mode
 
-The `qemu-*` workloads in [`results.json`](results/results.json) ran as **AArch64 ELFs under QEMU 11.0.3 on the same x86-64 host**, not on AArch64 hardware. The C guest controls were built statically with Clang 23.1.3 and LLD. Guest `mmap`/`getpid` use the freestanding `page`/`syscall` modes in [`layer0.c`](layer0.c); the native rows use the glibc-linked [`baseline.c`](rivals/baseline.c). The six Linux/C pthread arms across guest ping-pong, fan-out and recovery were skipped because the AArch64 cross GCC with static Linux libc was unavailable. No x86-64 timings were substituted. QEMU translates instructions and forwards guest Linux system calls to the host. The guest/host ratio is not an architecture speedup.
+The `qemu-*` workloads in [`results.json`](results/results.json) ran as **AArch64 ELFs under QEMU 11.0.3 on the same x86-64 host**, not on AArch64 hardware. The C guest controls were built statically with Clang 23.1.3 and LLD. Guest `mmap`/`getpid` use the freestanding `page`/`syscall` modes in [`layer0.c`](layer0_elf/layer0.c); the native rows use the glibc-linked [`baseline.c`](rivals/baseline.c). The six Linux/C pthread arms across guest ping-pong, fan-out and recovery were skipped because the AArch64 cross GCC with static Linux libc was unavailable. No x86-64 timings were substituted. QEMU translates instructions and forwards guest Linux system calls to the host. The guest/host ratio is not an architecture speedup.
 
 ### W9-2 Layer-0 and SDK rerun
 

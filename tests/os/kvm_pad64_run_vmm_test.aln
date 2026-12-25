@@ -399,7 +399,7 @@
          (_ (write-file drv-src adapted))
          ;; Moving the driver into scratch removes its implicit sibling search path for os_kvm_samples.
          (dbr (sh/exec-timeout 300 nil
-                (list "./build/alien" "-O1" "--lib-dir" "lib" "--lib-dir" "bench/alien_os"
+                (list "./build/alien" "-O1" "--lib-dir" "lib" "--lib-dir" "bench/alien_os/kvm"
                       "--file" drv-src "--out-elf" drv-bin) ""))
          (_ (check (fx= (at dbr 0) 0) (cat "compile run_vmm_drv: " (at dbr 1) (at dbr 2))))
          (rr (sh/exec-timeout 180 nil (list drv-bin prod-bin work) "")))

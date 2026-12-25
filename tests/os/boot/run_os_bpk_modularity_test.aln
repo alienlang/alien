@@ -1035,7 +1035,7 @@
                      "tests/run_os_vboot_*" "tests/run_os_keystore*" "tests/run_os_stage1_*" "tests/run_os_init_*"
                      "tests/os/run_os_boot_*" "tests/os/run_os_bpk_*" "tests/os/run_os_vboot_*" "tests/os/run_os_keystore*"
                      "tests/os/run_os_stage1_*" "tests/os/run_os_init_*" "tests/os/boot/*"
-                     "bench/alien_os/bpk_*" "bench/alien_os/run_bpk_bench.aln" "bench/verify/os/OsBoot*"
+                     "bench/alien_os/bpk_*" "bench/alien_os/wasm/bpk_*" "bench/alien_os/run_bpk_bench.aln" "bench/verify/os/OsBoot*"
                      "bench/verify/os/OsKeystoreSafety.lean" "bench/verify/os/OsInitSafety.lean"
                      "bench/verify/os/AlienOsBootCert.lean" "bench/verify/os/run_boot_protocol_model_check.aln"
                      "bench/verify/os/boot_protocol_model_evidence.json"

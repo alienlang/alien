@@ -4584,7 +4584,7 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 # Run AlienOS Boot, Packages & Keystore native x86-64 -O2, Wasm32 & KVM Stage 1 benchmarks and regenerate bpk_results.json + SVGs.
 bench-alienboot: build/alien-compiler build/alien build/alien-run build/alien-ir-verify build/alien-pkg
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib bench/alien_os/run_bpk_bench.aln
+	build/alien-run --lib-dir lib --lib-dir bench/alien_os/wasm bench/alien_os/run_bpk_bench.aln
 
 # Verify the HW-HAL Proven Device Access Lean 4 proofs (bench/verify/os/{OsDevAccessExtracted,OsDevAccessSafety}.lean:
 # 0-drift re-extraction from lib/os/dev_access.aln, H1..H27 inventory, static gate, lean -DwarningAsError=true,
@@ -4651,7 +4651,7 @@ test-os-wasm: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib examples/alien_os/test_os_fuzz.aln; \
 	build/alien-run --lib-dir lib examples/alien_os/test_os_wasm.aln; \
-	build/alien-run --lib-dir lib --lib-dir bench/alien_os tests/os/boot/run_os_bpk_bench_wasm_test.aln; \
+	build/alien-run --lib-dir lib --lib-dir bench/alien_os/wasm tests/os/boot/run_os_bpk_bench_wasm_test.aln; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	build/alien-run --lib-dir lib examples/alien_os/build_os_wasm.aln --out-dir "$$d"; \
 	if command -v node >/dev/null 2>&1; then ALIEN_OS_DIST="$$d" build/alien-run --lib-dir lib tests/web/os_wasm_e2e_test.aln; else echo "[SKIP] tests/web/os_wasm_e2e_test.aln: node not found"; fi
