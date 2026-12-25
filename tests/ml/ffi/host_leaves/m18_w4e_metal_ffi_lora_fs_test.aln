@@ -228,6 +228,286 @@
       "(def main () -> i64 (!io !ffi) (test-metal-leaves!) (test-jba-sm90-fb128!) (test-cuda-ops-leaves!) 0)")
     "\n"))
 
+;; C11 expected-value tables for the Metal wire schema, status, Vulkan plan and copy-extent leaves.
+(def- metal-policy-c-src () -> str
+  (string-join
+    (list
+      "static int mtl_schema(void) {"
+      "  const int narg[] = {9, 7, 6, 7, 6, 9, 4, 4, 13, 4, 6, 3, 5, 1};"
+      "  const int dst[] = {2, 2, 3, 3, 2, 3, 1, 2, 3, 2, 2, 1, 1, 0};"
+      "  for (int op = 0; op < 14; ++op) {"
+      "    uint64_t schema = (uint64_t)w4e_as_mtl_wire_schema(op);"
+      "    if (schema >> 52 != (uint64_t)dst[op]) return 33;"
+      "    for (int i = 0; i < 13; ++i) {"
+      "      uint64_t kind = (schema >> (i * 4)) & 15u;"
+      "      if (i < narg[op] ? (kind == 0 || kind > 9) : kind != 0) return 34;"
+      "    }"
+      "  }"
+      "  if (w4e_as_mtl_wire_schema(-1) != -1 || w4e_as_mtl_wire_schema(14) != -1) return 35;"
+      "  if (w4e_as_mtl_status_class(-6, 0) != 2 || w4e_as_mtl_status_class(-6, 1) != 5 ||"
+      "      w4e_as_mtl_status_class(-2, 0) != 1 || w4e_as_mtl_status_class(-7, 1) != 1 ||"
+      "      w4e_as_mtl_status_class(-3, 1) != 3 || w4e_as_mtl_status_class(-1, 0) != 4) return 36;"
+      "  return 0;"
+      "}"
+      "/* Expected plan for each verb, then the reverse cast: Vulkan op, 3 counts, 3 offsets, m n k g b h hkv cap. */"
+      "static const uint64_t vk_want[14][15] = {"
+      "  {5, 101, 103, 107, 0, 0, 0, 3, 5, 7, 0, 0, 0, 0, 0},     /* GEMM: M N K */"
+      "  {6, 101, 103, 107, 0, 0, 0, 0, 3, 5, 0, 0, 0, 0, 0},     /* GEMV: N K */"
+      "  {7, 101, 103, 107, 0, 0, 0, 0, 3, 5, 0, 0, 0, 0, 0},     /* Q8_0_GEMV: N K */"
+      "  {9, 101, 103, 107, 0, 0, 0, 0, 3, 5, 7, 0, 0, 0, 0},     /* Q4_G32_GEMV: N K group */"
+      "  {2, 101, 103, 107, 0, 0, 0, 3, 5, 0, 0, 0, 0, 0, 0},     /* RMSNORM: rows D */"
+      "  {4, 101, 103, 103, 0, 2, 2, 3, 7, 5, 0, 0, 0, 0, 0},     /* ROPE: rows D S, table offset */"
+      "  {3, 101, 103, 107, 0, 0, 0, 3, 5, 0, 0, 0, 0, 0, 0},     /* SOFTMAX: rows D */"
+      "  {1, 101, 3, 107, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0},       /* SWIGLU: n */"
+      "  {10, 101, 103, 103, 0, 0, 0, 11, 13, 19, 0, 3, 5, 7, 17}, /* SDPA: Sq Sk D, B H Hkv Skcap */"
+      "  {0, 101, 3, 107, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0},       /* ADD: n */"
+      "  {8, 101, 103, 107, 0, 0, 0, 3, 5, 7, 2, 0, 0, 0, 0},     /* EMBED: T D V id-kind */"
+      "  {11, 3, 103, 107, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0},      /* CAST f32 -> f16 */"
+      "  {13, 101, 103, 107, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},    /* COPY */"
+      "  {12, 3, 103, 107, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0}};     /* CAST f16 -> f32 */"
+      "static int mtl_vk_plan(void) {"
+      "  const uint64_t dims[7] = {3, 5, 7, 11, 13, 17, 19};"
+      "  const uint8_t *p = (const uint8_t *)dims;"
+      "  uint64_t job[14], fill[14];"
+      "  memset(fill, 0xa5, sizeof(fill));"
+      "  for (int row = 0; row < 14; ++row) {"
+      "    uint64_t plan[6] = {101, 103, 107, 109, row == 13 ? 0 : 2, 0};"
+      "    memcpy(job, fill, sizeof(job));"
+      "    int64_t vk = w4e_as_mtl_vk_plan(row == 13 ? 11 : row, p, 56, (const uint8_t *)plan, 48, (uint8_t *)job, 112);"
+      "    if (vk != (int64_t)vk_want[row][0] || memcmp(job, vk_want[row] + 1, sizeof(job))) {"
+      "      fprintf(stderr, \"vk_plan row %d mismatch\\n\", row);"
+      "      return 41;"
+      "    }"
+      "  }"
+      "  /* A rejected request leaves the job untouched. */"
+      "  const uint64_t plan[6] = {101, 103, 107, 109, 2, 0};"
+      "  const uint8_t *q = (const uint8_t *)plan;"
+      "  uint8_t *o = (uint8_t *)job;"
+      "  memcpy(job, fill, sizeof(job));"
+      "  if (w4e_as_mtl_vk_plan(-1, p, 56, q, 48, o, 112) >= 0 || w4e_as_mtl_vk_plan(13, p, 56, q, 48, o, 112) >= 0 ||"
+      "      w4e_as_mtl_vk_plan(5, p, 55, q, 48, o, 112) >= 0 || w4e_as_mtl_vk_plan(5, p, 56, q, 47, o, 112) >= 0 ||"
+      "      w4e_as_mtl_vk_plan(5, p, 56, q, 48, o, 111) >= 0 || w4e_as_mtl_vk_plan(5, NULL, 56, q, 48, o, 112) >= 0 ||"
+      "      w4e_as_mtl_vk_plan(5, p, 56, NULL, 48, o, 112) >= 0 || w4e_as_mtl_vk_plan(5, p, 56, q, 48, NULL, 112) >= 0 ||"
+      "      memcmp(job, fill, sizeof(job))) return 42;"
+      "  return 0;"
+      "}"
+      "static int mtl_copy_extents(void) {"
+      "  /* RtMetalCopy3D: n0 n1 | n2 | src_off s0 s1 | dst_off s0 s1. */"
+      "  uint64_t c[8] = {UINT64_C(2) << 32 | 2, 3, 1, 10, 4, 2, 11, 3}, ext[2] = {0};"
+      "  const uint8_t *cp = (const uint8_t *)c;"
+      "  uint8_t *o = (uint8_t *)ext;"
+      "  if (w4e_as_mtl_copy_extents(cp, 64, 18, 19, o, 16) != 0 || ext[0] != 18 || ext[1] != 19) return 37;"
+      "  /* Exact bounds, negative element counts, short or null slices. Outputs stay untouched. */"
+      "  if (w4e_as_mtl_copy_extents(cp, 64, 17, 19, o, 16) != -2 || w4e_as_mtl_copy_extents(cp, 64, 18, 18, o, 16) != -2 ||"
+      "      w4e_as_mtl_copy_extents(cp, 64, -1, 19, o, 16) != -2 || w4e_as_mtl_copy_extents(cp, 64, 18, -1, o, 16) != -2 ||"
+      "      w4e_as_mtl_copy_extents(cp, 64, INT64_MIN, 19, o, 16) != -2 ||"
+      "      w4e_as_mtl_copy_extents(cp, 64, 18, INT64_MIN, o, 16) != -2 ||"
+      "      w4e_as_mtl_copy_extents(cp, 63, 18, 19, o, 16) != -2 || w4e_as_mtl_copy_extents(cp, 64, 18, 19, o, 15) != -2 ||"
+      "      w4e_as_mtl_copy_extents(NULL, 64, 18, 19, o, 16) != -2 || w4e_as_mtl_copy_extents(cp, 64, 18, 19, NULL, 16) != -2) return 38;"
+      "  c[7] = 2; /* destination rows overlap */"
+      "  if (w4e_as_mtl_copy_extents(cp, 64, 18, 19, o, 16) != -2) return 39;"
+      "  c[7] = 3; c[2] = UINT64_MAX;"
+      "  if (w4e_as_mtl_copy_extents(cp, 64, 18, 19, o, 16) != -7) return 40;"
+      "  c[1] = 0; /* an empty copy is a no-op, but negative extents still fail */"
+      "  if (w4e_as_mtl_copy_extents(cp, 64, 0, 0, o, 16) != 1 || w4e_as_mtl_copy_extents(cp, 64, -1, 0, o, 16) != -2 ||"
+      "      w4e_as_mtl_copy_extents(cp, 64, 0, -1, o, 16) != -2 || ext[0] != 18 || ext[1] != 19) return 43;"
+      "  return 0;"
+      "}")
+    "\n"))
+
+;; Production rt_metal_dispatch.h harness, part 1: daemon hooks, a recording Vulkan backend and a wire-line runner.
+(def- dispatch-c-hooks () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include \"rt_common.h\""
+      "#include <math.h>"
+      "#include \"rt_vulkan_dispatch.h\""
+      "#include \"rt_metal_dispatch.h\""
+      "/* Daemon hooks that rt_metal_dispatch.h declares but these verbs never reach. */"
+      "static void send_err(int f, uint64_t r, int o, const char *c, const char *m) { (void)f; (void)r; (void)o; (void)c; (void)m; }"
+      "static void send_ok(int f, uint64_t r, const char *p) { (void)f; (void)r; (void)p; }"
+      "static void send_ok_u64(int f, uint64_t r, uint64_t v) { (void)f; (void)r; (void)v; }"
+      "static bool resolve_ref(RtState *s, const char *t, bool b, const uint64_t *r, int c, uint64_t *o, char *e, char *m, size_t z) {"
+      "  (void)s; (void)t; (void)b; (void)r; (void)c; (void)o; (void)e; (void)m; (void)z; return false;"
+      "}"
+      "static int rt_alloc_slot(RtState *s, RtDtype d, int64_t n, uint64_t *o, char *e, size_t z) {"
+      "  (void)s; (void)d; (void)n; (void)o; (void)e; (void)z; return -1;"
+      "}"
+      "static void rt_free_slot_idx(RtState *s, int i) { (void)s; (void)i; }"
+      "/* Recording Vulkan backend: keeps the job that the production dispatcher built. */"
+      "static RtVulkanJob g_job;"
+      "static int g_jobs;"
+      "static RtVulkanStatus g_status;"
+      "RtVulkanStatus rt_vulkan_run_job(RtVulkanCtx *c, const RtVulkanJob *j) { (void)c; g_job = *j; ++g_jobs; return g_status; }"
+      "const char *rt_vulkan_last_error(const RtVulkanCtx *c) { (void)c; return \"mock\"; }"
+      "RtVulkanStatus rt_vulkan_info(const RtVulkanCtx *c, RtVulkanInfo *i) { (void)c; memset(i, 0, sizeof(*i)); return RT_VULKAN_OK; }"
+      "#define CHK(ok, ...) do { if (!(ok)) { fprintf(stderr, \"FAIL: \" __VA_ARGS__); fputc('\\n', stderr); exit(1); } } while (0)"
+      "enum { NSLOT = 9, NELEM = 512 };"
+      "static RtState *g_st;"
+      "static uint64_t g_mem[NSLOT][NELEM];"
+      "static uint64_t g_out;"
+      "static char g_code[32], g_msg[256];"
+      "/* @1..@4 f32, @5 u8, @6 i32, @7 f16, @8 f64 (never a legal operand). */"
+      "static void reset(bool vulkan) {"
+      "  static const RtDtype dt[NSLOT] = {DT_F32, DT_F32, DT_F32, DT_F32, DT_F32, DT_U8, DT_I32, DT_F16, DT_F64};"
+      "  memset(g_mem, 0, sizeof(g_mem));"
+      "  memset(&g_job, 0, sizeof(g_job));"
+      "  g_jobs = 0;"
+      "  g_status = RT_VULKAN_OK;"
+      "  g_st->vulkan = vulkan ? (struct RtVulkanCtx *)(void *)g_mem : NULL;"
+      "  for (int i = 1; i < NSLOT; ++i)"
+      "    g_st->slots[i] = (RtSlot){.in_use = true, .gen = 1, .dtype = dt[i], .numel = NELEM,"
+      "                              .nbytes = NELEM * rt_dtype_size(dt[i]), .host_ptr = g_mem[i]};"
+      "}"
+      "/* Runs one wire line through rt_mtl_exec_verb. swap >= 0 replaces the swap-th @operand with @8. */"
+      "static bool run(const char *line, int swap) {"
+      "  char buf[256], hs[4][24], *tok[16], *save = NULL;"
+      "  int n = 0, nh = 0;"
+      "  snprintf(buf, sizeof(buf), \"%s\", line);"
+      "  for (char *t = strtok_r(buf, \" \", &save); t && n < 16; t = strtok_r(NULL, \" \", &save)) {"
+      "    if (*t == '@') {"
+      "      snprintf(hs[nh], sizeof(hs[nh]), \"%\" PRIu64, rt_make_handle(nh == swap ? 8 : t[1] - '0', 1));"
+      "      t = hs[nh++];"
+      "    }"
+      "    tok[n++] = t;"
+      "  }"
+      "  RtMtlErr e = {g_code, g_msg, sizeof(g_msg)};"
+      "  g_out = 0;"
+      "  g_code[0] = g_msg[0] = 0;"
+      "  return rt_mtl_exec_verb(g_st, tok[0], tok + 1, n - 1, &g_out, &e);"
+      "}"
+      "static void reject(const char *line, const char *why) {"
+      "  uint64_t before[NSLOT][NELEM];"
+      "  memcpy(before, g_mem, sizeof(before));"
+      "  g_jobs = 0;"
+      "  CHK(!run(line, -1) && !strcmp(g_code, \"ERR_INVALID_ARG\") && strstr(g_msg, why), \"%s: want '%s', got %s '%s'\", line, why, g_code, g_msg);"
+      "  CHK(g_jobs == 0 && !memcmp(before, g_mem, sizeof(before)), \"%s: rejected verb had effects\", line);"
+      "}")
+    "\n"))
+
+;; Production harness, part 2: the exact Vulkan job for every verb, plus dtype rejection for every operand.
+(def- dispatch-c-jobs () -> str
+  (string-join
+    (list
+      "typedef struct {"
+      "  const char *line;"
+      "  int op, in[3][3], out, out_bytes; /* in: slot, byte offset, bytes */"
+      "  uint32_t dim[8];                  /* m n k g b h h_kv kv_cap */"
+      "  bool ta, tb;"
+      "  float scalar;"
+      "} Row;"
+      "static const Row rows[] = {"
+      "  {\"GEMM f32 @1 @2 @3 3 5 7 1 0\", RT_VK_GEMM, {{1, 0, 84}, {2, 0, 140}}, 3, 60, {3, 5, 7}, true, false, 0},"
+      "  {\"GEMM f32 @1 @2 @3 3 5 7 0 1\", RT_VK_GEMM, {{1, 0, 84}, {2, 0, 140}}, 3, 60, {3, 5, 7}, false, true, 0},"
+      "  {\"GEMV f32 @1 @2 @3 5 7 1\", RT_VK_GEMV, {{1, 0, 28}, {2, 0, 140}}, 3, 20, {0, 5, 7}, false, true, 0},"
+      "  {\"GEMV f32 @1 @2 @3 5 7 0\", RT_VK_GEMV, {{1, 0, 28}, {2, 0, 140}}, 3, 20, {0, 5, 7}, false, false, 0},"
+      "  {\"Q8_0_GEMV @1 @5 @2 @3 5 7\", RT_VK_Q8_GEMV, {{1, 0, 28}, {5, 0, 35}, {2, 0, 20}}, 3, 20, {0, 5, 7}, false, false, 0},"
+      "  {\"Q4_G32_GEMV @1 @5 @2 @3 5 8 4\", RT_VK_Q4_GEMV, {{1, 0, 32}, {5, 0, 20}, {2, 0, 40}}, 3, 20, {0, 5, 8, 4}, false, false, 0},"
+      "  {\"RMSNORM @1 @2 @3 3 5 0.5\", RT_VK_RMSNORM, {{1, 0, 60}, {2, 0, 20}}, 3, 60, {3, 5}, false, false, 0.5f},"
+      "  {\"RMSNORM @1 0 @3 3 5 0.5\", RT_VK_RMSNORM, {{1, 0, 60}}, 3, 60, {3, 5}, false, false, 0.5f},"
+      "  {\"ROPE @1 @2 @3 @4 6 3 4 2 1\", RT_VK_ROPE, {{1, 0, 96}, {2, 16, 24}, {3, 16, 24}}, 4, 96, {6, 4, 3}, false, true, 0},"
+      "  {\"SOFTMAX @1 @2 3 5\", RT_VK_SOFTMAX, {{1, 0, 60}}, 2, 60, {3, 5}, false, false, 0},"
+      "  {\"SWIGLU @1 @2 @3 9\", RT_VK_SWIGLU, {{1, 0, 36}, {2, 0, 36}}, 3, 36, {0, 9}, false, false, 0},"
+      "  {\"SDPA @1 @2 @3 @4 2 4 2 3 5 7 6 0.25 1\", RT_VK_SDPA, {{1, 0, 576}, {2, 0, 672}, {3, 0, 672}}, 4, 576, {3, 5, 6, 0, 2, 4, 2, 7}, false, true, 0.25f},"
+      "  {\"ADD @1 @2 @3 9\", RT_VK_ADD, {{1, 0, 36}, {2, 0, 36}}, 3, 36, {0, 9}, false, false, 0},"
+      "  {\"EMBED @1 @6 @2 3 5 7\", RT_VK_EMBED, {{1, 0, 140}, {6, 0, 12}}, 2, 60, {3, 5, 7, RT_VULKAN_ID_I32}, false, false, 0},"
+      "  {\"CAST @1 @7 9\", RT_VK_CAST_F32_F16, {{1, 0, 36}}, 7, 18, {0, 9}, false, false, 0},"
+      "  {\"CAST @7 @1 9\", RT_VK_CAST_F16_F32, {{7, 0, 18}}, 1, 36, {0, 9}, false, false, 0},"
+      "  {\"COPY @1 @2 2 3 4 1 20 5 2 25 6\", RT_VK_COPY_STRIDED, {{1, 0, 140}}, 2, 172, {0}, false, false, 0}};"
+      "static void vulkan_jobs(void) {"
+      "  for (size_t r = 0; r < sizeof(rows) / sizeof(rows[0]); ++r) {"
+      "    const Row *w = &rows[r];"
+      "    reset(true);"
+      "    CHK(run(w->line, -1) && g_jobs == 1, \"%s: %s %s\", w->line, g_code, g_msg);"
+      "    const RtVulkanJob *j = &g_job;"
+      "    CHK(j->op == (RtVulkanOp)w->op, \"%s: op %d\", w->line, (int)j->op);"
+      "    for (int i = 0; i < 3; ++i) {"
+      "      const char *base = (const char *)g_mem[w->in[i][0]];"
+      "      bool on = w->in[i][0] != 0;"
+      "      CHK(j->in[i].present == on && j->in[i].bytes == (size_t)w->in[i][2] &&"
+      "          j->in[i].data == (on ? base + w->in[i][1] : NULL), \"%s: input %d\", w->line, i);"
+      "    }"
+      "    CHK(g_out == rt_make_handle(w->out, 1) && j->out == g_mem[w->out] && j->out_bytes == (size_t)w->out_bytes, \"%s: output\", w->line);"
+      "    const uint32_t d[8] = {j->m, j->n, j->k, j->g, j->b, j->h, j->h_kv, j->kv_cap};"
+      "    CHK(!memcmp(d, w->dim, sizeof(d)), \"%s: dims %u %u %u %u %u %u %u %u\", w->line, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);"
+      "    CHK(j->ta == w->ta && j->tb == w->tb, \"%s: flags %d %d\", w->line, j->ta, j->tb);"
+      "    CHK((w->op == RT_VK_SDPA ? j->scale : j->eps) == w->scalar, \"%s: scalar\", w->line);"
+      "    /* No verb takes an f64 operand, whichever slot it lands in. */"
+      "    int nh = 0;"
+      "    for (const char *s = w->line; *s; ++s) nh += *s == '@';"
+      "    for (int i = 0; i < nh; ++i) {"
+      "      g_jobs = 0;"
+      "      CHK(!run(w->line, i) && !strcmp(g_code, \"ERR_INVALID_ARG\") && g_jobs == 0, \"%s: accepted f64 operand %d\", w->line, i);"
+      "    }"
+      "  }"
+      "  const RtVulkanCopy3D *c = &g_job.copy; /* COPY is the last row */"
+      "  CHK(c->n0 == 2 && c->n1 == 3 && c->n2 == 4 && c->src_off == 1 && c->src_s0 == 20 && c->src_s1 == 5 &&"
+      "      c->dst_off == 2 && c->dst_s0 == 25 && c->dst_s1 == 6, \"COPY descriptor\");"
+      "  static const struct { RtVulkanStatus status; const char *code; } err[] = {"
+      "    {RT_VULKAN_ERR_INVALID_ARG, \"ERR_INVALID_ARG\"}, {RT_VULKAN_ERR_OVERFLOW, \"ERR_INVALID_ARG\"},"
+      "    {RT_VULKAN_ERR_OOM, \"ERR_OOM\"}, {RT_VULKAN_ERR_BAD_HANDLE, \"ERR_VULKAN\"}, {RT_VULKAN_ERR_EXEC, \"ERR_VULKAN\"}};"
+      "  for (size_t i = 0; i < sizeof(err) / sizeof(err[0]); ++i) {"
+      "    g_status = err[i].status;"
+      "    CHK(!run(\"ADD @1 @2 @3 9\", -1) && !strcmp(g_code, err[i].code), \"status %d -> %s\", (int)g_status, g_code);"
+      "  }"
+      "}")
+    "\n"))
+
+;; Production harness, part 3: rejected verbs have no effect, and CPU copy / transpose results are exact.
+(def- dispatch-c-main () -> str
+  (string-join
+    (list
+      "static void rejections(bool vulkan) {"
+      "  reset(vulkan);"
+      "  /* Quantized weights must be u8, even when the slot is large enough. */"
+      "  reject(\"Q8_0_GEMV @1 @2 @3 @4 5 7\", \"wrong dtype\");"
+      "  reject(\"Q8_0_GEMV @1 @6 @3 @4 5 7\", \"wrong dtype\");"
+      "  reject(\"Q8_0_GEMV @1 @7 @3 @4 5 7\", \"wrong dtype\");"
+      "  reject(\"Q4_G32_GEMV @1 @2 @3 @4 5 8 4\", \"wrong dtype\");"
+      "  reject(\"GEMM f32 @7 @2 @3 2 2 2 0 0\", \"wrong dtype\");"
+      "  reject(\"COPY @1 @1 1 1 4 0 0 0 8 0 0\", \"must not alias\");"
+      "  reject(\"COPY @1 @2 1 1 513 0 0 0 0 0 0\", \"out of bounds\");"
+      "  reject(\"COPY @1 @2 1 2 4 0 0 4 0 0 3\", \"overlapping (-2)\");"
+      "  g_st->slots[1].numel = -1;"
+      "  reject(\"COPY @1 @2 1 1 4 0 0 0 0 0 0\", \"out of bounds or overlapping (-2)\");"
+      "  g_st->slots[1].numel = NELEM;"
+      "  g_st->slots[2].numel = -1;"
+      "  reject(\"COPY @1 @2 1 1 4 0 0 0 0 0 0\", \"out of bounds or overlapping (-2)\");"
+      "  reject(\"COPY @1 @2 0 1 4 0 0 0 0 0 0\", \"out of bounds or overlapping (-2)\");"
+      "}"
+      "static void cpu_verbs(void) {"
+      "  reset(false);"
+      "  uint32_t *src = (uint32_t *)g_mem[1], *dst = (uint32_t *)g_mem[2], want[2 * NELEM];"
+      "  /* NaN payloads survive, and holes between destination rows keep their old bytes. */"
+      "  for (uint32_t i = 0; i < 2 * NELEM; ++i) { src[i] = 0x7fa00000u + i; dst[i] = want[i] = 0xdead0000u + i; }"
+      "  for (int i = 0; i < 2; ++i) for (int j = 0; j < 3; ++j) for (int k = 0; k < 4; ++k)"
+      "    want[2 + i * 25 + j * 6 + k] = src[1 + i * 20 + j * 5 + k];"
+      "  CHK(run(\"COPY @1 @2 2 3 4 1 20 5 2 25 6\", -1) && g_out == rt_make_handle(2, 1) && !memcmp(dst, want, sizeof(want)), \"CPU COPY: %s\", g_msg);"
+      "  CHK(run(\"COPY @1 @2 2 0 4 1 20 5 2 25 6\", -1) && !memcmp(dst, want, sizeof(want)), \"CPU empty COPY\");"
+      "  memcpy(want + 100, src, NELEM / 2 * sizeof(*src));"
+      "  CHK(run(\"COPY @1 @2 1 1 256 0 0 0 100 0 0\", -1) && !memcmp(dst, want, sizeof(want)), \"CPU single-row COPY\");"
+      "  /* y = a B and y = a B^T differ for a non-symmetric B. */"
+      "  memcpy(g_mem[1], (const float[]){1, 2}, 8);"
+      "  memcpy(g_mem[2], (const float[]){1, 2, 3, 4}, 16);"
+      "  const float *y = (const float *)g_mem[3];"
+      "  CHK(run(\"GEMV f32 @1 @2 @3 2 2 0\", -1) && y[0] == 7 && y[1] == 10, \"CPU GEMV\");"
+      "  CHK(run(\"GEMV f32 @1 @2 @3 2 2 1\", -1) && y[0] == 5 && y[1] == 11, \"CPU GEMV transposed\");"
+      "  CHK(g_jobs == 0, \"CPU session reached Vulkan\");"
+      "}"
+      "int main(void) {"
+      "  g_st = (RtState *)calloc(1, sizeof(*g_st));"
+      "  CHK(g_st != NULL, \"alloc\");"
+      "  vulkan_jobs();"
+      "  rejections(true);"
+      "  rejections(false);"
+      "  cpu_verbs();"
+      "  free(g_st);"
+      "  puts(\"W4E_DISPATCH_OK\");"
+      "  return 0;"
+      "}")
+    "\n"))
+
 ;; C11 parity + Clang trapping alignment/UBSan probe (exhaustive 65,536 f16<->f32 parity + unaligned +1B safety).
 (def- ubsan-parity-c-src () -> str
   (string-join
@@ -237,6 +517,10 @@
       "#include <stdint.h>"
       "#include <stdio.h>"
       "#include <string.h>"
+      "extern int64_t w4e_as_mtl_wire_schema(int64_t op);"
+      "extern int64_t w4e_as_mtl_status_class(int64_t status, int64_t vulkan);"
+      "extern int64_t w4e_as_mtl_copy_extents(const uint8_t *s, int64_t sl, int64_t src, int64_t dst, uint8_t *o, int64_t ol);"
+      "extern int64_t w4e_as_mtl_vk_plan(int64_t op, const uint8_t *p, int64_t pl, const uint8_t *s, int64_t sl, uint8_t *o, int64_t ol);"
       "extern int64_t w4e_as_mtl_cpu_cast(const uint8_t *s, int64_t sl, uint8_t *d, int64_t dl, int64_t n, int64_t to16);"
       "extern int64_t w4e_as_mtl_cpu_embed4(const uint8_t *t, int64_t tl, const uint8_t *i, int64_t il, uint8_t *o, int64_t ol);"
       "extern int64_t w4e_as_mtl_cpu_embed8(const uint8_t *t, int64_t tl, const uint8_t *i, int64_t il, uint8_t *o, int64_t ol);"
@@ -248,7 +532,10 @@
       "extern int64_t w4e_as_fb128_plan_bf16(const uint8_t *r, int64_t rl, uint8_t *o, int64_t ol);"
       "extern int64_t rs_as_put_hex8(int64_t v, uint8_t *d, int64_t dl, int64_t pos);"
       "extern int64_t rs_as_emb_name(const uint8_t *p, int64_t pl, uint8_t *d, int64_t dl);"
+      (metal-policy-c-src)
       "int main(void) {"
+      "  int policy = mtl_schema(); if (!policy) policy = mtl_vk_plan(); if (!policy) policy = mtl_copy_extents();"
+      "  if (policy) return policy;"
       "  /* 1. Exhaustive 65,536-value f16 -> f32 and f32 -> f16 bit-exact parity vs rt_common.h */"
       "  static uint16_t all_h[65536], rt_h[65536];"
       "  static float all_f[65536];"
@@ -561,6 +848,38 @@
               t
               (progn (print-err (cat "[FAIL] Clang trapping UBSan parity run failed: " (at rr 2))) nil))))))))
 
+;; Runs the production dispatcher with a recording Vulkan backend under Clang trapping UBSan, then Valgrind Memcheck.
+(def- run-dispatch-mock! ((cc str) (tmp str) (o1 str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((csrc (sh/path-join tmp "w4e_dispatch.c"))
+         (_w (write-file csrc (cat (dispatch-c-hooks) "\n" (dispatch-c-jobs) "\n" (dispatch-c-main) "\n")))
+         (cmn (rb/emit-ptx-overlays-into "." tmp "common"))
+         (w5a (if (eq (car cmn) 'ok) (rb/emit-ptx-overlays-into "." tmp "w5a") cmn))
+         (clang (sh/which "clang"))
+         (vg (sh/which "valgrind"))
+         (build! (lambda ((c str) (exe str) (san (list str)))
+                   (sh/exec-cmd (append (list c "-std=c11" "-O2" "-g" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
+                                              "-Wno-unused-function" "-DALIEN_ML_WITH_VULKAN" "-DALIEN_ML_HAVE_W4E_LEAVES"
+                                              "-Iext/ml" csrc o1)
+                                        san (cdr cmn) (cdr w5a) (list "-o" exe "-lm"))
+                                "")))
+         (plain (sh/path-join tmp "w4e_dispatch"))
+         (ubsan (sh/path-join tmp "w4e_dispatch_ubsan"))
+         (ok-p (lambda ((r (vec any))) (and (fx= (at r 0) 0) (s/contains (str (at r 1)) "W4E_DISPATCH_OK")))))
+    (if (not (eq (car w5a) 'ok))
+      (progn (print-err (cat "[FAIL] dispatcher leaves: " (str (cdr w5a)))) nil)
+      (let* ((bp (build! cc plain nil))
+             (rp (cond ((not (fx= (at bp 0) 0)) bp)
+                       ((null vg) (sh/exec-cmd (list plain) ""))
+                       (t (sh/exec-cmd (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" plain) ""))))
+             (bu (if (null clang) nil
+                   (build! (str clang) ubsan (list "-fsanitize=undefined,alignment" "-fsanitize-trap=undefined,alignment"))))
+             (ru (cond ((null bu) nil) ((fx= (at bu 0) 0) (sh/exec-cmd (list ubsan) "")) (t bu))))
+        (if (null vg) (print "[SKIP] dispatcher Valgrind Memcheck: valgrind not found (plain run)") nil)
+        (if (null clang) (print "[SKIP] dispatcher Clang trapping UBSan: clang not found") nil)
+        (if (and (ok-p rp) (or (null ru) (ok-p ru)))
+          (progn (print "[PASS] Production Metal dispatcher: 17 exact Vulkan jobs, operand dtypes, rejections without effects, CPU copy") t)
+          (progn (print-err (cat "[FAIL] production Metal dispatcher: " (at rp 2) (if (null ru) "" (str (at ru 2))))) nil))))))
+
 ;; Verifies plain-C (no W4E leaves) rt_sm90_dim_idx D=64/128/192/256 parity, explicit Metal rejection
 ;; without W4E, and emit-ptx-overlays "metal-msl" W4E leaf inclusion.
 (def- verify-r2-plain-c-and-msl! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
@@ -688,6 +1007,7 @@
                   (if (and (verify-symbol-hygiene! (str cc) ar al tmp o1 o2 ors)
                            (verify-ptx-compile-fail! (str cc) tmp)
                            (run-clang-ubsan-parity! tmp o1 o2 ors)
+                           (run-dispatch-mock! (str cc) tmp o1)
                            (verify-r2-plain-c-and-msl! (str cc) tmp))
                     (progn (print "M18_W4E_METAL_FFI_LORA_FS_OK") 0)
                     1))))))))))

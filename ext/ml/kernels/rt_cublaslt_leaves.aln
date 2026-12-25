@@ -1207,6 +1207,44 @@
           (set! i (+ i 1)))
         (return 1)))))
 
+;; Protocol and driver feedback decisions shared by the production cuBLASLt shims.
+(def xa-lt-dispatch-src ()
+  '(
+    ;; Clamp an advisory driver count before consuming the fixed-capacity output array.
+    (def lt_as_query_count ((n i64) (cap i64)) -> i64
+      (if (or (<= n 0) (<= cap 0)) (return 0))
+      (return (if (> n cap) cap n)))
+
+    ;; Reserve the zero-workspace retry for the accumulation path and NOT_SUPPORTED only.
+    (def lt_as_matmul_retry ((acc i64) (status i64) (ws i64) (has_fallback i64)) -> i64
+      (return (if (and (!= acc 0) (= status 15) (!= ws 0) (!= has_fallback 0)) 1 0)))
+
+    ;; Immediate timing is permitted only outside deterministic/no-stall mode (unless explicitly prepared).
+    (def lt_as_tune_now ((det i64) (prepare i64) (no_stall i64) (dry i64) (hits i64)) -> i64
+      (return (if (and (= det 0) (or (!= prepare 0) (and (= no_stall 0) (or (!= dry 0) (<= hits 1))))) 1 0)))
+
+    ;; Return (first token index << 8) | token count, or zero for an unrecognized prefix or arity.
+    (def lt_as_wire_tokens ((verb (slice u8)) (ntoks i64)) -> i64
+      (if (or (< (len verb) 3) (>= (len verb) 32) (slice-null? verb)) (return 0))
+      (if (or (!= (at verb 0) 76) (!= (at verb 1) 84) (!= (at verb 2) 95)) (return 0))
+      (if (= ntoks 14) (return (if (and (>= (len verb) 11) (= (at verb 8) 65)) 2053 1797)))
+      (return (if (or (= ntoks 4) (= ntoks 5)) (+ 768 (- ntoks 3)) 0)))
+
+    ;; Strip redundant zeroes without accepting signs or punctuation that the typed parser would reject.
+    ;; Leave the output untouched on failure; the normalized token is at most 24 bytes, including '-'.
+    (def lt_as_wire_token ((tok (slice u8)) (out (slice u8 mut)) (pos i64)) -> i64
+      (if (or (<= (len tok) 0) (< pos 0) (> pos (len out)) (slice-null? tok) (slice-null? out)) (return -1))
+      (let* ((minus i64 (if (= (at tok 0) 45) 1 0)) (start i64 minus) (end i64 (len tok)))
+        (while (and (< start (- end 1)) (= (at tok start) 48))
+          (let ((next i64 (at tok (+ start 1))))
+            (if (or (< next 48) (> next 57)) (break)))
+          (set! start (+ start 1)))
+        (let ((n i64 (+ (- end start) minus)))
+          (if (or (> n 24) (> n (- (len out) pos))) (return -1))
+          (if (= minus 1) (put! out pos 45))
+          (slice-memmove! out (+ pos minus) tok start (- end start))
+          (return (+ pos n)))))))
+
 ;; Bind generic cache algorithms to the pinned production layouts. No pointer escapes the caller.
 (def xa-lt-table-src ()
   '(

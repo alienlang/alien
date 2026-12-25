@@ -147,6 +147,81 @@
             (return (bit-or (shl 7 8) 3)))) ;; Q4_G32_GEMV
         (return -1)))
 
+    ;; Argument schema in token order (low nibble first), with destination slot in bits 52..53.
+    ;; Kinds: f32, dynamic dtype, u8, any, optional f32 slot; extent, flag, float, dtype token.
+    (def w4e_as_mtl_wire_schema ((op i64)) -> i64
+      (if (= op 0) (return 0x20000776662229)) ;; GEMM
+      (if (= op 1) (return 0x20000007662229)) ;; GEMV
+      (if (= op 2) (return 0x30000000661131)) ;; Q8
+      (if (= op 3) (return 0x30000006661131)) ;; Q4
+      (if (= op 4) (return 0x20000000866151)) ;; RMSNorm
+      (if (= op 5) (return 0x30000766661111)) ;; RoPE
+      (if (= op 6) (return 0x10000000006611)) ;; softmax
+      (if (or (= op 7) (= op 9)) (return 0x20000000006111)) ;; SwiGLU / add
+      (if (= op 8) (return 0x37866666661111)) ;; SDPA
+      (if (= op 10) (return 0x20000000666141)) ;; embed
+      (if (= op 11) (return 0x10000000000644)) ;; cast
+      (if (= op 12) (return 0x10000000066611)) ;; copy: u64 strides follow the fixed header
+      (if (= op 13) (return 7)) ;; simdgroup
+      (return -1))
+
+    ;; Classifies backend status without conflating a stale Metal handle with Vulkan failures.
+    (def w4e_as_mtl_status_class ((status i64) (vulkan i64)) -> i64
+      (if (= status 0) (return 0))
+      (if (or (= status -2) (= status -7)) (return 1))
+      (if (= status -3) (return 3))
+      (if (= vulkan 0)
+        (let ()
+          (if (= status -6) (return 2))
+          (if (= status -1) (return 4))))
+      (return 5))
+
+    ;; Returns the two checked, exclusive element extents for a nonempty copy.
+    (def w4e_as_mtl_copy_extents ((c (slice u8)) (src_elems i64) (dst_elems i64) (out (slice u8 mut))) -> i64
+      (if (or (< src_elems 0) (< dst_elems 0) (< (len c) 64) (< (len out) 16)
+              (slice-null? c) (slice-null? out)) (return -2))
+      (let ((rc i64 (call-leaf w4e_as_mtl_copy3d_check c src_elems dst_elems)))
+        (if (!= rc 0) (return rc)))
+      (let ((n0 i64 (field-get MtlCopy3D n0 c 0)) (n1 i64 (field-get MtlCopy3D n1 c 0))
+            (n2 i64 (field-get MtlCopy3D n2 c 0)))
+        (if (or (= n0 0) (= n1 0) (= n2 0)) (return 1))
+        (put-u64! out 0 (+ (+ (field-get MtlCopy3D src_off c 0) (* (- n0 1) (field-get MtlCopy3D src_s0 c 0)))
+                             (+ (* (- n1 1) (field-get MtlCopy3D src_s1 c 0)) n2)))
+        (put-u64! out 8 (+ (+ (field-get MtlCopy3D dst_off c 0) (* (- n0 1) (field-get MtlCopy3D dst_s0 c 0)))
+                             (+ (* (- n1 1) (field-get MtlCopy3D dst_s1 c 0)) n2)))
+        (return 0)))
+
+    ;; Maps a validated W4E plan to Vulkan operation ID, lengths, offsets and scalar dimensions.
+    ;; Output is 3 element counts, 3 element offsets, and 8 scalar words (m,n,k,g,b,h,hkv,cap).
+    (def w4e_as_mtl_vk_plan ((op i64) (p (slice u8)) (plan (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< op 0) (> op 12) (< (len p) 56) (< (len plan) 48) (< (len out) 112)
+              (slice-null? p) (slice-null? plan) (slice-null? out)) (return -1))
+      (let ((x i64 (load-u64 p 0)) (y i64 (load-u64 p 8)) (z i64 (load-u64 p 16))
+            (a i64 (field-get MtlPlanOut n_a plan 0)) (b i64 (field-get MtlPlanOut n_b plan 0))
+            (c i64 (field-get MtlPlanOut n_c plan 0)) (aux i64 (field-get MtlPlanOut aux0 plan 0))
+            (m i64 0) (n i64 0) (k i64 0) (g i64 0) (ob i64 0) (oc i64 0) (vk i64 -1))
+        (if (= op 0) (let () (set! vk 5) (set! m x) (set! n y) (set! k z))) ;; GEMM
+        (if (= op 1) (let () (set! vk 6) (set! n x) (set! k y))) ;; GEMV
+        (if (= op 2) (let () (set! vk 7) (set! n x) (set! k y))) ;; Q8
+        (if (= op 3) (let () (set! vk 9) (set! n x) (set! k y) (set! g z))) ;; Q4
+        (if (= op 4) (let () (set! vk 2) (set! m x) (set! n y))) ;; RMSNorm
+        (if (= op 5) (let () (set! vk 4) (set! m x) (set! n z) (set! k y)
+                            (set! c b) (set! ob aux) (set! oc aux))) ;; RoPE
+        (if (= op 6) (let () (set! vk 3) (set! m x) (set! n y))) ;; softmax
+        (if (= op 7) (let () (set! vk 1) (set! n x) (set! b x))) ;; SwiGLU
+        (if (= op 8) (let () (set! vk 10) (set! c b) (set! m (load-u64 p 24))
+                            (set! n (load-u64 p 32)) (set! k (load-u64 p 48)))) ;; SDPA
+        (if (= op 9) (let () (set! vk 0) (set! n x) (set! b x))) ;; add
+        (if (= op 10) (let () (set! vk 8) (set! m x) (set! n y) (set! k z) (set! g aux))) ;; embed
+        (if (= op 11) (let () (set! vk (if (!= aux 0) 11 12)) (set! n x) (set! a x))) ;; cast
+        (if (= op 12) (set! vk 13)) ;; copy
+        (put-u64! out 0 a) (put-u64! out 8 b) (put-u64! out 16 c)
+        (put-u64! out 24 0) (put-u64! out 32 ob) (put-u64! out 40 oc)
+        (put-u64! out 48 m) (put-u64! out 56 n) (put-u64! out 64 k) (put-u64! out 72 g)
+        (put-u64! out 80 (if (= op 8) x 0)) (put-u64! out 88 (if (= op 8) y 0))
+        (put-u64! out 96 (if (= op 8) z 0)) (put-u64! out 104 (if (= op 8) (load-u64 p 40) 0))
+        (return vk)))
+
     ;; Validates T token IDs (kind: 0=U32, 1=I32, 2=I64) in [0, vocab). Returns 1 valid, 0 invalid.
     (def w4e_as_mtl_embed_ids_ok ((ids (slice u8)) (t_cnt i64) (vocab i64) (kind i64)) -> i64
       (if (< t_cnt 0) (return 0))
