@@ -1,6 +1,6 @@
 ;;; tests/ml/ffi/host_leaves/m18_c7a_rt_lib_cabi_test.aln
 ;;; Pure-Alien C-ABI differential, regression, hostile-slice, and 512-round fuzz suite
-;;; for all 16 freestanding Typed Alien-S leaves in ext/ml/kernels/rt_lib_ffi_leaves.aln
+;;; for all 20 freestanding Typed Alien-S leaves in ext/ml/kernels/rt_lib_ffi_leaves.aln
 ;;; plus shared decimal formatter/parser parity via ext/ml/kernels/rt_common_leaves.aln.
 ;;;
 ;;; Compiled with `build/alien -O2 --out-obj` and linked directly against rt_lib_ffi_leaves.o
@@ -21,6 +21,14 @@
 (extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
 (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
 
+(extern-c lf-plan-slots "c7a_ffi_plan_slots"
+  ((slots c-ptr) (sn i64) (base c-ptr) (epoch i64) (hs c-ptr) (hn i64) (out c-ptr) (on i64)
+   (n i64) (mode i64) (cu i64) (seen i64)) -> i64)
+(extern-c lf-dl-slots "c7a_ffi_download_slots"
+  ((slots c-ptr) (sn i64) (base c-ptr) (epoch i64) (hs c-ptr) (hn i64) (out c-ptr) (on i64)
+   (n i64) (dst c-ptr) (dn i64) (caps c-ptr) (cn i64) (sizes c-ptr) (zn i64)) -> i64)
+(extern-c lf-finish-refs "c7a_ffi_finish_refs" ((iv c-ptr) (bytes i64)) -> i64)
+(extern-c lf-survivors "c7a_ffi_patch_survivors" ((mask c-ptr) (n i64) (hit c-ptr) (hn i64)) -> i64)
 (extern-c lf-code-status "c7a_ffi_code_status" ((s c-ptr) (n i64) (is-gpu i64)) -> i64)
 (extern-c lf-backend-kind "c7a_ffi_backend_kind" ((s c-ptr) (n i64)) -> i64)
 (extern-c lf-shm-verb "c7a_ffi_shm_verb_kind" ((s c-ptr) (n i64) (out c-ptr) (on i64)) -> i64)
@@ -1269,6 +1277,105 @@
     (c-free sh) (c-free ctxs) (c-free pe) (c-free exp)
     t))
 
+;; Exercise slot lookup side effects and the first failure on pairs of live or stale handles.
+(def- slot-pair! ((slots int) (hs int) (out int) (dst int) (cap int) (sz int) (i i64)) -> bool (!io !ffi)
+  (let* ((flag (lambda ((m i64)) (if (fx= (fxand i m) 0) 0 1)))
+         (cu (funcall flag 1)) (stale (fx= (funcall flag 2) 1)) (optim (funcall flag 4))
+         (kv (funcall flag 8)) (mm (funcall flag 16)) (wr (funcall flag 32)) (ro (funcall flag 64))
+         (small (fx= (funcall flag 128) 1)) (missing (fx= (funcall flag 256) 1))
+         (bad (or stale (fx= optim 1)))
+         (blocked (or (fx= kv 1) (fx= ro 1) (and (fx= mm 1) (fx= wr 0))))
+         (tag (fx+ i 1)))
+    (c-memset slots 0 (u64 672))
+    (ffi-write-u8 slots 224 1) (ffi-write-u64 slots 232 (u64 1)) (ffi-write-u64 slots 256 (u64 16))
+    (ffi-write-u8 slots 448 1) (ffi-write-u64 slots 456 (u64 2)) (ffi-write-u64 slots 480 (u64 32))
+    (ffi-write-u8 slots 496 cu) (ffi-write-u8 slots 497 kv) (ffi-write-u8 slots 500 mm)
+    (ffi-write-u8 slots 501 wr) (ffi-write-u8 slots 502 ro) (ffi-write-u8 slots 504 optim)
+    (ffi-write-i64 hs 0 32769) (ffi-write-i64 hs 8 (if stale 32770 65538))
+    (ffi-write-i64 cap 0 16) (ffi-write-i64 cap 8 (if small 31 -1))
+    (ffi-write-i64 dst 0 1) (ffi-write-i64 dst 8 (if missing 0 1))
+    (c-memset sz 0 (u64 16)) (c-memset out 0 (u64 16))
+    (let ((rc (lf-dl-slots slots 672 slots -1 hs 16 out 16 2 dst 16 cap 16 sz 16)))
+      (chk! "download stale > capacity > NULL" (fx= rc (cond (bad -5) (small -6) (missing -7) (t cu))))
+      (chk! "download prefix and failing size"
+            (and (fx= (ffi-read-i64 sz 0) 16) (fx= (ffi-read-i64 sz 8) (if bad 0 32))
+                 (= (ffi-read-i64 out 0) (+ slots 224)) (= (ffi-read-i64 out 8) (if bad 0 (+ slots 448)))))
+      (chk! "CUDA epoch before optim rejection" (fx= (ffi-read-i64 slots 608) (if (and (not stale) (fx= cu 1)) -1 0))))
+    (chk! "plan reuse ownership > backend"
+          (fx= (lf-plan-slots slots 672 slots 0 hs 16 out 16 2 2 0 tag)
+               (cond (bad 10) (blocked 11) ((fx= cu 1) 12) (t 0))))
+    (chk! "reuse stamps successful prefix only"
+          (and (fx= (ffi-read-u32 slots 444) tag)
+               (fx= (ffi-read-u32 slots 668) (if (or bad blocked (fx= cu 1)) 0 tag))))
+    (chk! "epoch zero becomes one" (fx= (ffi-read-i64 slots 608) (if (and (not stale) (fx= cu 1)) 1 0)))
+    (chk! "plan input ignores writability" (fx= (lf-plan-slots slots 672 slots 7 hs 16 out 16 2 0 0 0) (if bad 10 0)))
+    (chk! "fresh output resolution" (fx= (lf-plan-slots slots 672 slots 7 hs 16 out 16 2 1 0 0) (if bad 10 0)))
+    (ffi-write-i64 hs 8 32769)
+    (chk! "duplicate output" (fx= (lf-plan-slots slots 672 slots 0 hs 16 out 16 2 2 0 (fx+ tag 1)) 13))
+    (ffi-write-i64 hs 8 -1)
+    (chk! "negative output" (fx= (lf-plan-slots slots 672 slots 0 hs 16 out 16 2 2 0 (fx+ tag 2)) 9))))
+
+;; Expand and read back four one-byte booleans in the order used by the patch planner.
+(def- mask-bits! ((p int) (bits i64) (j i64)) -> bool !ffi
+  (if (fx= j 4) t
+    (progn (ffi-write-u8 p j (fxand (fxshr bits j) 1)) (mask-bits! p bits (fx+ j 1)))))
+
+;; Verify all four bytes, including candidates beyond a second survivor.
+(def- mask-matches ((p int) (bits i64) (j i64)) -> bool !ffi
+  (or (fx= j 4) (and (fx= (ffi-read-u8 p j) (fxand (fxshr bits j) 1)) (mask-matches p bits (fx+ j 1)))))
+
+;; All pairs of four-bit masks, plus inclusive-end saturation at the top of the address space.
+(def- range-case! ((iv int) (mask int) (hit int) (i i64)) -> bool (!io !ffi)
+  (let* ((m (fxand i 15)) (h (fxand (fxshr i 4) 15)) (left (fxand m (fx- 15 h)))
+         (expected (cond ((fx= left 0) -1) ((fx= left 1) 0) ((fx= left 2) 1) ((fx= left 4) 2) ((fx= left 8) 3) (t -2))))
+    (mask-bits! mask m 0)
+    (mask-bits! hit h 0)
+    (chk! "survivor index" (fx= (lf-survivors mask 4 hit 4) expected))
+    (chk! "repeat without overlap bitmap" (fx= (lf-survivors mask 4 0 0) expected))
+    (chk! "filtered mask" (mask-matches mask left 0))
+    (ffi-write-i64 iv 0 -256) (ffi-write-i64 iv 8 i) (ffi-write-i64 iv 16 123)
+    (ffi-write-i64 iv 24 20) (ffi-write-i64 iv 32 -1) (ffi-write-i64 iv 40 456)
+    (chk! "finish intervals" (and (fx= (lf-finish-refs iv 48) 0)
+                                  (fx= (ffi-read-i64 iv 8) (cond ((fx= i 0) -256) ((fx>= i 256) -1) (t (fx- i 257))))
+                                  (fx= (ffi-read-i64 iv 16) 123) (fx= (ffi-read-i64 iv 32) -1) (fx= (ffi-read-i64 iv 40) 456)))))
+
+;; Reuse the same backing memory to expose any stale stamps or mask bytes.
+(def- batch-loop! ((slots int) (hs int) (out int) (dst int) (cap int) (sz int) (i i64)) -> bool (!io !ffi)
+  (if (fx= i 512) t
+    (progn
+      (slot-pair! slots hs out dst cap sz i)
+      (range-case! slots hs out i)
+      (batch-loop! slots hs out dst cap sz (fx+ i 1)))))
+
+;; Reject short argument slices without publishing partial results or touching invalid pointers.
+(def- test-slot-batches! () -> bool (!io !ffi)
+  (let ((slots (c-calloc (u64 3) (u64 224))) (hs (c-calloc (u64 2) (u64 8)))
+        (out (c-calloc (u64 2) (u64 8))) (dst (c-calloc (u64 2) (u64 8)))
+        (cap (c-calloc (u64 2) (u64 8))) (sz (c-calloc (u64 2) (u64 8))))
+    (batch-loop! slots hs out dst cap sz 0)
+    ;; Make the reserved slot and generation look live so only the sentinel checks reject them.
+    (c-memset slots 0 (u64 672))
+    (ffi-write-u8 slots 0 1) (ffi-write-i64 slots 8 1) (ffi-write-u8 slots 224 1)
+    (ffi-write-i64 hs 0 32768)
+    (chk! "slot zero" (fx= (lf-plan-slots slots 672 slots 1 hs 8 out 8 1 0 0 0) 2))
+    (ffi-write-i64 hs 0 1)
+    (chk! "generation zero" (fx= (lf-dl-slots slots 672 slots 1 hs 8 out 8 1 dst 8 cap 8 0 0) -1))
+    (ffi-write-i64 slots 232 281474976710656)
+    (ffi-write-u64 hs 0 (u64-or (u64-shl (u64 1) 63) (u64 1)))
+    (chk! "unsigned handle generation and slot extent"
+          (and (fx= (lf-plan-slots slots 447 slots 1 hs 8 out 8 1 1 0 0) 2)
+               (fx= (lf-plan-slots slots 448 slots 1 hs 8 out 8 1 1 0 0) 0)
+               (fx= (lf-plan-slots slots 448 slots 1 hs 8 out 8 1 0 0 0) 1)
+               (fx= (lf-dl-slots slots 448 slots 1 hs 8 out 8 1 dst 8 cap 8 0 0) 0)
+               (= (ffi-read-i64 out 0) (+ slots 224))))
+    (chk! "short slot arrays" (and (fx= (lf-plan-slots slots 672 slots 1 hs 15 out 16 2 0 0 0) -1)
+                                  (fx= (lf-dl-slots slots 672 slots 1 hs 16 out 16 2 dst 16 cap 15 sz 16) -4)
+                                  (fx= (lf-dl-slots slots 672 slots 1 hs 16 out 16 2 dst 16 cap 16 sz 15) -4)))
+    (chk! "bad intervals" (and (fx= (lf-finish-refs slots 47) -1) (fx= (lf-finish-refs 0 24) -1)
+                               (fx= (lf-survivors hs 4 out 3) -1) (fx= (lf-survivors 0 4 0 0) -1)))
+    (c-free slots) (c-free hs) (c-free out) (c-free dst) (c-free cap) (c-free sz)
+    t))
+
 ;; Entry point running unit, formatter boundary, DLPack descriptor, pinned integrity, and 512-round fuzz suites.
 (def xa-cli-main () -> i64 (!io !ffi)
   (test-all-16-unit-and-hostile!)
@@ -1277,5 +1384,6 @@
   (test-dlpack-descriptors!)
   (test-pinned-record-integrity!)
   (fuzz-all-16-leaves!)
-  (print "GATE3_ALL_16_OK")
+  (test-slot-batches!)
+  (print "GATE3_ALL_20_OK")
   0)
