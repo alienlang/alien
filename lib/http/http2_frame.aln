@@ -173,15 +173,17 @@
     (let ((w (u64->i64 (u64-shr (u64-bswap (u64-or (fxand v 4294967295) 0)) 32))))
       (if (fixnump w) w 0)))
 
-  ;; Inline macro pushing a 9-octet RFC 9113 frame header directly into !strbuf sb (single bswap + 2 stores, 0 calls, 0 allocs).
+  ;; Inline macro pushing a 9-octet RFC 9113 frame header directly into !strbuf sb (0 shifts/bswap for sid=0 const headers).
   (defmacro h2-push-header-into (sb n ty fl sid)
-    `(let* ((n# (fxand ,n 16777215))
-            (ty# (fxand ,ty 255))
-            (fl# (fxand ,fl 255))
-            (s# (fxand ,sid 2147483647))
-            (w0# (u64-bswap (u64-or (u64-shl (u64-or (fxor (fxshl n# 8) ty#) 0) 32)
-                                    (u64-or (fxor (fxshl fl# 24) (fxshr s# 8)) 0)))))
-       (strbuf-push-byte! (strbuf-push-u64! ,sb w0#) (fxand s# 255))))
+    (if (and (fixnump n) (fixnump ty) (fixnump fl) (fixnump sid) (fx= sid 0))
+      (let* ((nv (fxand n 16777215))
+             (w0 (fxor (fxor (fxshr nv 16) (fxshl (fxand (fxshr nv 8) 255) 8))
+                       (fxor (fxor (fxshl (fxand nv 255) 16) (fxshl (fxand ty 255) 24)) (fxshl (fxand fl 255) 32)))))
+        `(strbuf-push-byte! (strbuf-push-u64! ,sb (u64-or ,w0 0)) 0))
+      `(let* ((n# (fxand ,n 16777215)) (ty# (fxand ,ty 255)) (fl# (fxand ,fl 255)) (s# (fxand ,sid 2147483647))
+              (w0# (u64-bswap (u64-or (u64-shl (u64-or (fxor (fxshl n# 8) ty#) 0) 32)
+                                      (u64-or (fxor (fxshl fl# 24) (fxshr s# 8)) 0)))))
+         (strbuf-push-byte! (strbuf-push-u64! ,sb w0#) (fxand s# 255)))))
 
   ;; Inline macro pushing a 13-octet RFC 9113 WINDOW_UPDATE frame directly into !strbuf sb (3 stores: u64 + byte + u32, 0 calls).
   (defmacro h2-push-window-update-into (sb sid inc)
@@ -517,7 +519,7 @@
           (t (check-settings-span-conn s (fx+ p 6) end (or conn-on (and (fx= id 8) (fx= v 1)))))))))
 
   ;; Validates all 6-octet SETTINGS entries in s[p..end), returning 0 when all valid or the first error code.
-  (def h2-check-settings-span ((s str) (p i64) (end i64)) -> i64
+  (def- h2-check-settings-span ((s str) (p i64) (end i64)) -> i64
     (bind ((c i64) (_on bool)) (check-settings-span-conn s p end nil) c))
 
   ;; Cold non-DATA/non-HEADERS RFC 9113 frame validator returning (values tag sid ps pl aux next) in registers.
@@ -547,6 +549,16 @@
              (cond
                ((not (fx= sid 0)) (values -3 0 0 0 1 0))
                ((fx= (fxand fl 1) 1) (if (fx= n 0) (values tag 0 p 0 0 next) (values -3 0 0 0 6 0)))
+               ((fx= n 0) (values tag 0 p 0 0 next))
+               ((fx= n 6)
+                (let ((c (setting-err-code (bytes-u16be-at buf p) (bytes-u32be-at buf (fx+ p 2)))))
+                  (if (fx> c 0) (values -3 0 0 0 c 0) (values tag 0 p 6 0 next))))
+               ((fx= n 12)
+                (let* ((id0 (bytes-u16be-at buf p)) (v0 (bytes-u32be-at buf (fx+ p 2))) (c0 (setting-err-code id0 v0))
+                       (id1 (bytes-u16be-at buf (fx+ p 6))) (v1 (bytes-u32be-at buf (fx+ p 8))) (c1 (setting-err-code id1 v1)))
+                  (cond ((fx> c0 0) (values -3 0 0 0 c0 0)) ((fx> c1 0) (values -3 0 0 0 c1 0))
+                        ((and (fx= id0 8) (fx= v0 1) (fx= id1 8) (fx= v1 0)) (values -3 0 0 0 1 0))
+                        (t (values tag 0 p 12 0 next)))))
                ((not (fx= (fx* (fxshr (fx* n 715827883) 32) 6) n)) (values -3 0 0 0 6 0))
                (t (let ((c (h2-check-settings-span buf p next)))
                     (if (fx> c 0) (values -3 0 0 0 c 0) (values tag 0 p n 0 next))))))
@@ -591,7 +603,7 @@
                         `(let* ((fl0# (u64->i64 (u64-and (u64-shr h1# 32) 255))) (,fl-v (if (fixnump fl0#) fl0# 0))) ,body)
                         `(let ((,fl-v 0)) ,body))))
            (bind-sid (lambda (body) `(let* ((sid0# (u64->i64 (u64-and h1# 2147483647))) (,sid-v (if (fixnump sid0#) sid0# 0))) ,body)))
-           (err-branch (lambda (code-e) (bind-fl `(let ((,ps-v 0) (,pl-v 0) (,aux-v ,code-e) (,next-v (fx+ p# n#))) ,on-err))))
+           (err-branch (lambda (code-e) (bind-fl `(let ((,ps-v 0) (,pl-v 0) (,aux-v ,code-e) (,next-v nx#)) ,on-err))))
            (hdr-aux (if (used? used? aux-v on-headers)
                       `(if (fx>= n# (fx+ pbit# 4))
                          (fxor (fxand (fx- 0 prbit#) (fxand (bytes-u32be-at b# (fx+ p# pbit#)) 2147483647)) (fx- prbit# 1)) -1)
@@ -599,10 +611,10 @@
            (hdr-body (if (used? used? pl-v on-headers)
                        `(let ((pad# (if (not (fx= n# 0)) (fxand (fx- 0 pbit#) (byte b# p#)) 0)))
                           (if (fx> (fx+ hdr# pad#) n#) ,(err-branch 1)
-                            ,(bind-fl `(let ((,ps-v (fx+ p# hdr#)) (,pl-v (fx- (fx- n# hdr#) pad#)) (,aux-v ,hdr-aux) (,next-v (fx+ p# n#))) ,on-headers))))
+                            ,(bind-fl `(let ((,ps-v (fx+ p# hdr#)) (,pl-v (fx- (fx- n# hdr#) pad#)) (,aux-v ,hdr-aux) (,next-v nx#)) ,on-headers))))
                        `(if (and (not (fx= n# 0)) (fx> (fx+ hdr# (fxand (fx- 0 pbit#) (byte b# p#))) n#))
                           ,(err-branch 1)
-                          ,(bind-fl `(let ((,ps-v (fx+ p# hdr#)) (,pl-v 0) (,aux-v ,hdr-aux) (,next-v (fx+ p# n#))) ,on-headers)))))
+                          ,(bind-fl `(let ((,ps-v (fx+ p# hdr#)) (,pl-v 0) (,aux-v ,hdr-aux) (,next-v nx#)) ,on-headers)))))
            (rst-aux (if (used? used? aux-v on-noop) `(bytes-u32be-at b# p#) 0)))
       `(let* ((b# ,buf) (o# ,off) (bl# ,blen) (al# (len b#)) (mf# ,mfs)
               (bl9# (fx- bl# 9)) (inv# (fxor (fxor bl# (fx- al# bl#)) bl9#)) (rem# (fx- bl9# o#)))
@@ -613,22 +625,21 @@
              ((fx= o# bl#) ,on-eof)
              (t ,on-need-more))
            (let* ((p# (fx+ o# 9)) (h0# (bytes-u32be-at b# o#))
-                  (h1# (u64-bswap (bytes-u64-at b# (fx+ o# 1)))) (n# (fxshr h0# 8)))
+                  (h1# (u64-bswap (bytes-u64-at b# (fx+ o# 1)))) (n# (fxshr h0# 8)) (nx# (fx+ p# n#)))
              (cond
                ((fx> n# mf#)
                 ,(bind-sid (bind-fl `(let ((,ty-v (fxand h0# 255)) (,ps-v 0) (,pl-v 0) (,aux-v 6) (,next-v 0)) ,on-err))))
-               ((fx> (fx+ p# n#) bl#) ,on-need-more)
+               ((fx> nx# bl#) ,on-need-more)
                (t
                 (case (fxand h0# 255)
                   ((0)
                    ,(bind-sid
                       `(let* ((,ty-v 0) (pb0# (u64->i64 (u64-and (u64-shr h1# 35) 1))) (pbit# (if (fixnump pb0#) pb0# 0)))
-                         (cond
-                           ((fx= ,sid-v 0) ,(err-branch 1))
-                           ((fx= n# 0) (if (fx= pbit# 1) ,(err-branch 6) ,(bind-fl `(let ((,ps-v p#) (,pl-v 0) (,aux-v 0) (,next-v (fx+ p# n#))) ,on-data))))
-                           (t (let ((pad# (fxand (fx- 0 pbit#) (fx+ 1 (byte b# p#)))))
-                                (if (fx> pad# n#) ,(err-branch 1)
-                                  ,(bind-fl `(let ((,ps-v (fx+ p# pbit#)) (,pl-v (fx- n# pad#)) (,aux-v n#) (,next-v (fx+ p# n#))) ,on-data)))))))))
+                         (if (fx= ,sid-v 0)
+                           ,(err-branch 1)
+                           (let ((pad# (if (fx= n# 0) (fxshl pbit# 8) (fxand (fx- 0 pbit#) (fx+ 1 (byte b# p#))))))
+                             (if (fx> pad# n#) ,(err-branch `(if (fx= n# 0) 6 1))
+                               ,(bind-fl `(let ((,ps-v (fx+ p# pbit#)) (,pl-v (fx- n# pad#)) (,aux-v n#) (,next-v nx#)) ,on-data))))))))
                   ((1)
                    ,(bind-sid
                       `(let* ((,ty-v 1) (pb0# (u64->i64 (u64-and (u64-shr h1# 35) 1))) (pr0# (u64->i64 (u64-and (u64-shr h1# 37) 1)))
@@ -649,7 +660,7 @@
                                (t ,(bind-fl `(let ((,ps-v p#) (,pl-v 4) (,aux-v ,rst-aux) (,next-v (fx+ p# 4))) ,on-noop)))))))
                   ((4 5 7)
                    ,(bind-sid (bind-fl `(let* ((ty0# (u64->i64 (u64-and (u64-shr h1# 40) 255)))
-                                               (,ty-v (if (fixnump ty0#) ty0# 0)) (,ps-v p#) (,pl-v n#) (,aux-v 0) (,next-v (fx+ p# n#))) ,on-rare))))
+                                               (,ty-v (if (fixnump ty0#) ty0# 0)) (,ps-v p#) (,pl-v n#) (,aux-v 0) (,next-v nx#)) ,on-rare))))
                   ((6)
                    ,(bind-sid
                       `(let ((,ty-v 6))
@@ -666,10 +677,10 @@
                   ((9)
                    ,(bind-sid
                       `(let ((,ty-v 9))
-                         (if (fx= ,sid-v 0) ,(err-branch 1) ,(bind-fl `(let ((,ps-v p#) (,pl-v n#) (,aux-v 0) (,next-v (fx+ p# n#))) ,on-noop))))))
+                         (if (fx= ,sid-v 0) ,(err-branch 1) ,(bind-fl `(let ((,ps-v p#) (,pl-v n#) (,aux-v 0) (,next-v nx#)) ,on-noop))))))
                   (else
                    ,(bind-sid (bind-fl `(let* ((ty0# (u64->i64 (u64-and (u64-shr h1# 40) 255)))
-                                               (,ty-v (if (fixnump ty0#) ty0# 0)) (,ps-v p#) (,pl-v n#) (,aux-v 0) (,next-v (fx+ p# n#))) ,on-noop))))))))))))
+                                               (,ty-v (if (fixnump ty0#) ty0# 0)) (,ps-v p#) (,pl-v n#) (,aux-v 0) (,next-v nx#)) ,on-noop))))))))))))
 
   ;; Copy s[off..off+n) into a fresh u8-vec without slicing an intermediate string.
   (def- copy-slice-u8 ((s str) (off i64) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec

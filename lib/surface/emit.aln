@@ -22,7 +22,7 @@
     (if (fx> a b) a b))
 
   ;; Returns packed slot-10 metadata word: depth[0..19] | dirty[20] | has-cmt[21] | flat-len[22..29] | fl-valid[30] | no-flat[31].
-  (def- emit-node-meta ((node any)) -> i64
+  (def- emit-node-meta ((node (vec any))) -> i64
     (if (fx> (vec-len node) 10) (vec-ref node 10) 1))
 
   ;; Returns the cached O(1) S-expression nesting depth of an EmitNode (masks out metadata flag bits).
@@ -364,16 +364,16 @@
 
   ;; True iff k is one of the five valid ALMAP1 row kinds D/L/C/U/N.
   (def- valid-kind-p ((k str)) -> bool
-    (and (fx= (len k) 1)
+    (and (fx= (string-length k) 1)
          (let ((b (byte k 0)))
            (or (fx= b 68) (fx= b 76) (fx= b 67) (fx= b 85) (fx= b 78)))))
 
   ;; True iff 1-based position (l, c) is valid in line index idx.
-  (def- valid-pos-p ((idx any) (l i64) (c i64)) -> bool
+  (def- valid-pos-p ((idx (vec any)) (l i64) (c i64)) -> bool
     (let ((cnt (vec-ref idx 2)))
       (and (fx>= l 1) (fx<= l cnt) (fx<= l 1073741824)
            (fx>= c 1) (fx<= c 1073741824)
-           (fx<= c (fx+ (vec-ref (vec-ref idx 1) (fx- l 1)) 1)))))
+           (let (((lens (vec i64)) (vec-ref idx 1))) (fx<= c (fx+ (vec-ref lens (fx- l 1)) 1))))))
 
   ;; True iff s contains at least one byte other than CR/LF.
   (def- has-non-nl-p ((s str) (i i64) (n i64)) -> bool
@@ -385,7 +385,7 @@
           (has-non-nl-p s (fx+ i 1) n)))))
 
   ;; True iff emitting node will produce strictly positive generated width.
-  (def- node-nonempty-p ((node any)) -> bool
+  (def- node-nonempty-p ((node (vec any))) -> bool
     (let ((k (vec-ref node 0))
           (p (vec-ref node 1)))
       (cond
@@ -395,16 +395,16 @@
         (t t))))
 
   ;; True iff 1-based span `(l0, c0) < (l1, c1)` is valid inside line index `idx` (single-line 1-lookup fast path).
-  (def- valid-span-p ((idx any) (l0 i64) (c0 i64) (l1 i64) (c1 i64)) -> bool
+  (def- valid-span-p ((idx (vec any)) (l0 i64) (c0 i64) (l1 i64) (c1 i64)) -> bool
     (if (and (fx= l0 l1) (fx< c0 c1))
       (let ((cnt (vec-ref idx 2)))
         (and (fx>= l0 1) (fx<= l0 cnt) (fx<= l0 1073741824)
              (fx>= c0 1) (fx<= c1 1073741824)
-             (fx<= c1 (fx+ (vec-ref (vec-ref idx 1) (fx- l0 1)) 1))))
+             (let (((lens (vec i64)) (vec-ref idx 1))) (fx<= c1 (fx+ (vec-ref lens (fx- l0 1)) 1)))))
       (and (span-lt l0 c0 l1 c1) (valid-pos-p idx l0 c0) (valid-pos-p idx l1 c1))))
 
   ;; True iff node has a valid map-kind, valid positive .alh span in src-idx, and positive emitted width.
-  (def- want-row-p ((node any) (src-idx any)) -> bool
+  (def- want-row-p ((node (vec any)) (src-idx any)) -> bool
     (and (not (null src-idx))
          (let (((mk str) (vec-ref node 6))) (valid-kind-p mk))
          (valid-span-p src-idx (vec-ref node 2) (vec-ref node 3) (vec-ref node 4) (vec-ref node 5))
@@ -422,22 +422,22 @@
            (let ((sep (if (null (cdr items)) 0 1)))
              (list-flat-len (cdr items) (fx+ acc (fx+ w sep)) budget)))))))
 
-  ;; O(1) cached flat width lookup for comment-free EmitNodes (bit 30 == 1 && bit 21 == 0 guarantees zero stale comment
-  ;; mutation from attach/strip passes); commented or uncached nodes use O(1) lead/trail check + bounded fallback.
-  (def- node-flat-len ((node any) (budget i64)) -> i64
-    (cond
-      ((fx< budget 0) (fx+ budget 1))
-      ((fx= (fxand (emit-node-meta node) 1075838976) 1073741824)
-       (let ((fl (fxand (fxshr (emit-node-meta node) 22) 255)))
-         (cond
-           ((fx< fl 255) fl)
-           ((fx< budget 255) (fx+ budget 1))
-           (t (node-flat-len-slow node budget)))))
-      ((or (not (null (vec-ref node 8))) (not (null (vec-ref node 9)))) (fx+ budget 1))
-      (t (node-flat-len-slow node budget))))
+  ;; O(1) cached flat width lookup for comment-free EmitNodes (single meta load, typed `node`).
+  (def- node-flat-len ((node (vec any)) (budget i64)) -> i64
+    (if (fx< budget 0) (fx+ budget 1)
+      (let ((m (emit-node-meta node)))
+        (cond
+          ((fx= (fxand m 1075838976) 1073741824)
+           (let ((fl (fxand (fxshr m 22) 255)))
+             (cond
+               ((fx< fl 255) fl)
+               ((fx< budget 255) (fx+ budget 1))
+               (t (node-flat-len-slow node budget)))))
+          ((or (not (null (vec-ref node 8))) (not (null (vec-ref node 9)))) (fx+ budget 1))
+          (t (node-flat-len-slow node budget))))))
 
   ;; Full bounded fallback flat width estimate (used only for uncached nodes or budgets >= 255).
-  (def- node-flat-len-slow ((node any) (budget i64)) -> i64
+  (def- node-flat-len-slow ((node (vec any)) (budget i64)) -> i64
     (cond
       ((fx< budget 0) (fx+ budget 1))
       ((or (not (null (vec-ref node 8))) (not (null (vec-ref node 9)))) (fx+ budget 1))
@@ -494,8 +494,8 @@
                 (and (fx> (len s) 1) (fx= (byte s 0) 33)))))
         (t nil))))
 
-  ;; Emits a proven flat comment-free EmitNode directly into affine !strbuf (`sb` first, zero out-of-line u16/u32 calls).
-  (def- emit-flat-node-sb ((sb !strbuf) (node any)) -> !strbuf
+  ;; Emits a proven flat comment-free EmitNode directly into affine !strbuf (`sb` first, typed `node`).
+  (def- emit-flat-node-sb ((sb !strbuf) (node (vec any))) -> !strbuf
     (let ((k (vec-ref node 0)))
       (cond
         ((eq k 'atom)
@@ -527,7 +527,7 @@
   (def- emit-flat-list-sb ((sb !strbuf) (items (list any)) (first bool)) -> !strbuf
     (if (null items)
       sb
-      (let ((nd (car items)))
+      (let (((nd (vec any)) (car items)))
         (if (eq (vec-ref nd 0) 'atom)
           (let* (((p str) (vec-ref nd 1))
                  (pn (string-length p))
@@ -550,35 +550,36 @@
             (emit-flat-list-sb s2 (cdr items) nil))
           (emit-flat-list-sb (emit-flat-node-sb (if first sb (strbuf-push-byte! sb 32)) nd) (cdr items) nil)))))
 
-  ;; Appends one ALMAP1 MapRow for `nd` on single line `(sl, sc..ec)` into `(ip, rows)` if valid.
-  (def- push-flat-row ((nd any) (mk str) (sl i64) (sc i64) (ec i64) (sidx any) (ip i64) (rows list)) -> (values i64 list)
-    (if (and (fx= (string-length mk) 1) (valid-kind-p mk)
-             (valid-span-p sidx (vec-ref nd 2) (vec-ref nd 3) (vec-ref nd 4) (vec-ref nd 5)))
-      (let ((row (smap/mk-map-row (fx- (fxand ip 268435455) 1) sl sc sl ec
-                                  (vec-ref nd 2) (vec-ref nd 3) (vec-ref nd 4) (vec-ref nd 5) mk (vec-ref nd 7))))
-        (values (fx+ ip 268435456) (cons (cons (fxshr ip 28) row) rows)))
-      (values ip rows)))
+  ;; Appends one ALMAP1 MapRow for `nd` on single line `(sl, sc..ec)` into `(ip, rows)` in 6 GPRs (zero TLS spill).
+  (def- push-flat-row ((nd (vec any)) (sl i64) (sc-ec i64) (sidx (vec any)) (ip i64) (rows list)) -> (values i64 list)
+    (let (((mk str) (vec-ref nd 6)))
+      (if (and (valid-kind-p mk)
+               (valid-span-p sidx (vec-ref nd 2) (vec-ref nd 3) (vec-ref nd 4) (vec-ref nd 5)))
+        (let ((row (smap/mk-map-row (fx- (fxand ip 268435455) 1) sl (fxand sc-ec 268435455) sl (fxshr sc-ec 28)
+                                    (vec-ref nd 2) (vec-ref nd 3) (vec-ref nd 4) (vec-ref nd 5) mk (vec-ref nd 7))))
+          (values (fx+ ip 268435456) (cons (cons (fxshr ip 28) row) rows)))
+        (values ip rows))))
 
   ;; Records ALMAP1 MapRows for a proven flat comment-free EmitNode at `(sl, sc)` with zero EmitState or chunk allocations.
-  (def- record-flat-node-rows ((node any) (sl i64) (sc i64) (sidx any) (ip i64) (rows list)) -> (values i64 i64 list)
+  (def- record-flat-node-rows ((node (vec any)) (sl i64) (sc i64) (sidx (vec any)) (ip i64) (rows list)) -> (values i64 i64 list)
     (let ((k (vec-ref node 0)) ((mk str) (vec-ref node 6)))
       (if (eq k 'atom)
         (let* (((p str) (vec-ref node 1)) (pn (string-length p)) (ec (fx+ sc pn)))
-          (if (fx> pn 0)
-            (bind ((ip1 i64) (r1 list)) (push-flat-row node mk sl sc ec sidx ip rows) (values ec ip1 r1))
+          (if (and (fx> pn 0) (fx= (string-length mk) 1))
+            (bind ((ip1 i64) (r1 list)) (push-flat-row node sl (pk-pair sc ec) sidx ip rows) (values ec ip1 r1))
             (values ec ip rows)))
         (let* ((p (vec-ref node 1))
-               (want (and (fx= (string-length mk) 1) (valid-kind-p mk)
+               (want (and (valid-kind-p mk)
                           (valid-span-p sidx (vec-ref node 2) (vec-ref node 3) (vec-ref node 4) (vec-ref node 5))))
                (saved-par (fx- (fxand ip 268435455) 1)) (my-idx (fxshr ip 28))
                (ip-in (if want (pk-pair (fx+ my-idx 1) (fx+ my-idx 1)) ip)))
           (bind ((ec i64) (ip1 i64) (rows1 list))
                 (cond
-                  ((eq k 'list) (bind ((c1 i64) (ip2 i64) (r2 list)) (record-flat-list-rows p t sl (fx+ sc 1) sidx ip-in rows) (values (fx+ c1 1) ip2 r2)))
+                  ((eq k 'list) (bind ((c1 i64) (ip2 i64) (r2 list)) (record-flat-list-rows p (fxor (fxshl sl 1) 1) (fx+ sc 1) sidx ip-in rows) (values (fx+ c1 1) ip2 r2)))
                   ((eq k 'quote) (record-flat-node-rows p sl (fx+ sc 1) sidx ip-in rows))
-                  ((eq k 'vec) (bind ((c1 i64) (ip2 i64) (r2 list)) (record-flat-list-rows p t sl (fx+ sc 2) sidx ip-in rows) (values (fx+ c1 1) ip2 r2)))
+                  ((eq k 'vec) (bind ((c1 i64) (ip2 i64) (r2 list)) (record-flat-list-rows p (fxor (fxshl sl 1) 1) (fx+ sc 2) sidx ip-in rows) (values (fx+ c1 1) ip2 r2)))
                   ((eq k 'dotted)
-                   (bind ((c1 i64) (ip2 i64) (r2 list)) (record-flat-list-rows (car p) t sl (fx+ sc 1) sidx ip-in rows)
+                   (bind ((c1 i64) (ip2 i64) (r2 list)) (record-flat-list-rows (car p) (fxor (fxshl sl 1) 1) (fx+ sc 1) sidx ip-in rows)
                      (bind ((c2 i64) (ip3 i64) (r3 list)) (record-flat-node-rows (cdr p) sl (fx+ c1 3) sidx ip2 r2) (values (fx+ c2 1) ip3 r3))))
                   (t (values sc ip-in rows)))
             (if want
@@ -586,24 +587,24 @@
                 (values ec (pk-pair (fx+ saved-par 1) (fxshr ip1 28)) (cons (cons my-idx row) rows1)))
               (values ec ip1 rows1)))))))
 
-  ;; Walks a flat comment-free EmitNode list recording exact ALMAP1 MapRows on line `sl` (inlines hot `'atom` items).
-  (def- record-flat-list-rows ((items (list any)) (first bool) (sl i64) (col i64) (sidx any)
+  ;; 6-GPR flat comment-free list MapRow walker (`slf = (sl << 1) | first`, zero TLS spills, typed `nd`).
+  (def- record-flat-list-rows ((items (list any)) (slf i64) (col i64) (sidx (vec any))
                                (ip i64) (rows list)) -> (values i64 i64 list)
     (if (null items)
       (values col ip rows)
-      (let ((nd (car items)) (sc (if first col (fx+ col 1))))
+      (let* (((nd (vec any)) (car items)) (sl (fxshr slf 1)) (sc (if (fx= (fxand slf 1) 0) (fx+ col 1) col)) (slf0 (fxand slf -2)))
         (if (eq (vec-ref nd 0) 'atom)
           (let* (((p str) (vec-ref nd 1)) (pn (string-length p)) (ec (fx+ sc pn)) ((mk str) (vec-ref nd 6)))
             (if (and (fx> pn 0) (fx= (string-length mk) 1))
-              (bind ((ip1 i64) (r1 list)) (push-flat-row nd mk sl sc ec sidx ip rows)
-                (record-flat-list-rows (cdr items) nil sl ec sidx ip1 r1))
-              (record-flat-list-rows (cdr items) nil sl ec sidx ip rows)))
+              (bind ((ip1 i64) (r1 list)) (push-flat-row nd sl (pk-pair sc ec) sidx ip rows)
+                (record-flat-list-rows (cdr items) slf0 ec sidx ip1 r1))
+              (record-flat-list-rows (cdr items) slf0 ec sidx ip rows)))
           (bind ((c1 i64) (ip1 i64) (r1 list)) (record-flat-node-rows nd sl sc sidx ip rows)
-            (record-flat-list-rows (cdr items) nil sl c1 sidx ip1 r1))))))
+            (record-flat-list-rows (cdr items) slf0 c1 sidx ip1 r1))))))
 
   ;; Fuses optional leading space + flat commentless atom + ALMAP1 MapRow into 1 inline 8-word EmitState alloc.
-  (def- emit-flat-atom-fast ((node any) (p str) (add-sp bool) (st EmitState)) -> EmitState
-    (let* ((pn (len p))
+  (def- emit-flat-atom-fast ((node (vec any)) (p str) (add-sp bool) (st EmitState)) -> EmitState
+    (let* ((pn (string-length p))
            (pp (emitstate-pos-pk st))
            (l (fxand pp 268435455))
            (c0 (fxand (fxshr pp 28) 268435455))
@@ -613,9 +614,10 @@
            (ch1 (if (fx= pn 0) ch0 (cons p ch0)))
            (nb1 (fx+ (emitstate-nbytes st) (fx+ pn (if add-sp 1 0))))
            (src-idx (emitstate-src-idx st))
-           (mk (vec-ref node 6)))
+           ((mk str) (vec-ref node 6)))
       (cond
-        ((and (not (null src-idx)) (fx> (len mk) 0) (want-row-p node src-idx))
+        ((and (not (null src-idx)) (fx> pn 0) (valid-kind-p mk)
+              (valid-span-p src-idx (vec-ref node 2) (vec-ref node 3) (vec-ref node 4) (vec-ref node 5)))
          (let* ((ip (emitstate-idx-pk st))
                 (par (fx- (fxand ip 268435455) 1))
                 (ni (fxshr ip 28))
@@ -635,7 +637,7 @@
                            (rows list) (ip i64) (prev-pk i64) (src-idx any)) -> EmitState
     (if (null items)
       (make-emitstate lc prev-pk ip rows src-idx chunks nb)
-      (let* ((nd (car items))
+      (let* (((nd (vec any)) (car items))
              (first (not (fx= (fxand ikf 1) 0)))
              (indent (fxand (fxshr ikf 1) 65535))
              (l (fxand lc 268435455))
@@ -681,7 +683,7 @@
   (def- emit-inline-items ((items (list any)) (first bool) (indent i64) (kmax i64) (st EmitState)) -> EmitState
     (if (null items)
       st
-      (let ((nd (car items)))
+      (let (((nd (vec any)) (car items)))
         (if (and (eq (vec-ref nd 0) 'atom) (null (vec-ref nd 8)) (null (vec-ref nd 9))
                  (or (not first) (fx> (es-col st) 1) (fx= indent 0))
                  (atom-flat-p (vec-ref nd 1)))
@@ -754,7 +756,7 @@
                         (emitstate-chunks st) (emitstate-nbytes st)))))
 
   ;; Closes a MapRow reservation on st, prepending (my-idx . row) in O(1) without HAMT allocation.
-  (def- close-row ((want bool) (node any) (saved-par i64) (my-idx i64) (sl i64) (sc i64) (st EmitState)) -> EmitState
+  (def- close-row ((want bool) (node (vec any)) (saved-par i64) (my-idx i64) (sl i64) (sc i64) (st EmitState)) -> EmitState
     (if (not want)
       st
       (let* ((cl (es-line st))
@@ -793,7 +795,7 @@
       (if (fx= e n) s (sub s 0 e))))
 
   ;; Emits a let/let*/par-let bindings list with aligned multi-line formatting when > 1 binding.
-  (def- emit-let-bindings ((bnd-node any) (indent i64) (st EmitState)) -> EmitState
+  (def- emit-let-bindings ((bnd-node (vec any)) (indent i64) (st EmitState)) -> EmitState
     (if (or (not (eq (vec-ref bnd-node 0) 'list))
             (null (vec-ref bnd-node 1))
             (null (cdr (vec-ref bnd-node 1)))
@@ -887,7 +889,7 @@
             (and (fx< (bytes-find-byte s 0 10) 0) (fx< (bytes-find-byte s 0 13) 0)))))))
 
   ;; Emits the syntactic payload of an EmitNode (without leading/trailing comments or row bookkeeping).
-  (def- emit-node-body ((node any) (indent i64) (kmax i64) (st EmitState)) -> EmitState
+  (def- emit-node-body ((node (vec any)) (indent i64) (kmax i64) (st EmitState)) -> EmitState
     (let ((k (vec-ref node 0))
           (p (vec-ref node 1)))
       (cond
@@ -936,7 +938,7 @@
       (t (emit-trail-one trail indent st))))
 
   ;; Emits one EmitNode with plain commentless atom fast path, raw boundary safety, and ALMAP1 row recording.
-  (def- emit-node ((node any) (indent i64) (kmax i64) (st EmitState)) -> EmitState
+  (def- emit-node ((node (vec any)) (indent i64) (kmax i64) (st EmitState)) -> EmitState
     (let* ((lead (vec-ref node 8))
            (trail (vec-ref node 9))
            (k (vec-ref node 0))
@@ -1151,19 +1153,19 @@
   (def emit-node-str ((node any)) -> str
     (state-to-str (emit-node node 0 0 (mk-state nil))))
 
-  ;; Emits one EmitNode directly into affine !strbuf without line-wrapping, EmitState, or chunk-list overhead.
+  ;; Emits one EmitNode directly into affine !strbuf (`sb` arg 0 -> `__pwf`, typed `node`, zero COW/barrier checks).
   ;; Preserves exact S-expression tokens and raw boundary newlines for round-trip AST/syntax verification.
-  (def- emit-compact-node ((node any) (sb !strbuf)) -> !strbuf
+  (def- emit-compact-node ((sb !strbuf) (node (vec any))) -> !strbuf
     (let ((k (vec-ref node 0)) (p (vec-ref node 1)))
       (cond
-        ((eq k 'atom) (if (fx= (len p) 1) (strbuf-push-byte! sb (byte p 0)) (strbuf-push-str! sb p)))
-        ((eq k 'list) (strbuf-push-byte! (emit-compact-list p t (strbuf-push-byte! sb 40)) 41))
-        ((eq k 'quote) (emit-compact-node p (strbuf-push-byte! sb 39)))
-        ((eq k 'vec) (strbuf-push-byte! (emit-compact-list p t (strbuf-push-u16! sb 10275)) 41))
+        ((eq k 'atom) (let (((s str) p)) (if (fx= (string-length s) 1) (strbuf-push-byte! sb (byte s 0)) (strbuf-push-str! sb s))))
+        ((eq k 'list) (strbuf-push-byte! (emit-compact-list (strbuf-push-byte! sb 40) p t) 41))
+        ((eq k 'quote) (emit-compact-node (strbuf-push-byte! sb 39) p))
+        ((eq k 'vec) (strbuf-push-byte! (emit-compact-list (strbuf-push-u16! sb 10275) p t) 41))
         ((eq k 'dotted)
-         (let* (((s1 !strbuf) (emit-compact-list (car p) t (strbuf-push-byte! sb 40)))
+         (let* (((s1 !strbuf) (emit-compact-list (strbuf-push-byte! sb 40) (car p) t))
                 ((s2 !strbuf) (strbuf-push-str! s1 " . ")))
-           (strbuf-push-byte! (emit-compact-node (cdr p) s2) 41)))
+           (strbuf-push-byte! (emit-compact-node s2 (cdr p)) 41)))
         ((eq k 'raw)
          (let* (((s0 !strbuf) (if (and (vec-ref p 2) (fx= (strbuf-len sb) 0)) (strbuf-push-byte! sb 10) sb))
                 (raw-str (strip-trailing-cr (vec-ref p 0)))
@@ -1172,35 +1174,34 @@
            (if (vec-ref p 1) (strbuf-push-byte! s1 10) s1)))
         (t sb))))
 
-  ;; Emits a list of EmitNodes space-separated directly into affine !strbuf (inlining hot 'atom elements).
-  (def- emit-compact-list ((items (list any)) (first bool) (sb !strbuf)) -> !strbuf
-    (if (null items)
-      sb
-      (let* ((nd (car items))
-             (k (vec-ref nd 0)))
+  ;; Emits a list of EmitNodes space-separated directly into affine !strbuf (`sb` arg 0 -> `__pwf`, inline 1..4B atoms).
+  (def- emit-compact-list ((sb !strbuf) (items (list any)) (first bool)) -> !strbuf
+    (if (null items) sb
+      (let* (((nd (vec any)) (car items)) (k (vec-ref nd 0)))
         (cond
           ((eq k 'atom)
-           (let* ((p (vec-ref nd 1))
-                  ((s1 !strbuf) (if first sb (strbuf-push-byte! sb 32)))
-                  ((s2 !strbuf) (if (fx= (len p) 1) (strbuf-push-byte! s1 (byte p 0)) (strbuf-push-str! s1 p))))
-             (emit-compact-list (cdr items) nil s2)))
-          ((eq k 'cmt) (emit-compact-list (cdr items) first sb))
-          (t
-           (let (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 32))))
-             (emit-compact-list (cdr items) nil (emit-compact-node nd s1))))))))
+           (let* (((p str) (vec-ref nd 1)) (pn (string-length p))
+                  ((s2 !strbuf)
+                   (cond (first (cond ((fx= pn 1) (strbuf-push-byte! sb (byte p 0))) ((fx= pn 2) (strbuf-push-u16! sb (bytes-u16-at p 0)))
+                                      ((fx= pn 4) (strbuf-push-u32! sb (bytes-u32-at p 0))) ((fx= pn 0) sb) (t (strbuf-push-str! sb p))))
+                         ((fx= pn 1) (strbuf-push-u16! sb (fxor 32 (fxshl (byte p 0) 8))))
+                         ((fx= pn 2) (strbuf-push-u16! (strbuf-push-byte! sb 32) (bytes-u16-at p 0)))
+                         ((fx= pn 4) (strbuf-push-u32! (strbuf-push-byte! sb 32) (bytes-u32-at p 0)))
+                         (t (strbuf-push-str! (strbuf-push-byte! sb 32) p)))))
+             (emit-compact-list s2 (cdr items) nil)))
+          ((eq k 'cmt) (emit-compact-list sb (cdr items) first))
+          (t (emit-compact-list (emit-compact-node (if first sb (strbuf-push-byte! sb 32)) nd) (cdr items) nil))))))
 
-  ;; Emits top-level EmitNodes separated by newlines directly into affine !strbuf.
-  (def- emit-compact-top ((items (list any)) (sb !strbuf)) -> !strbuf
-    (if (null items)
-      sb
-      (let ((nd (car items)))
-        (if (eq (vec-ref nd 0) 'cmt)
-          (emit-compact-top (cdr items) sb)
-          (emit-compact-top (cdr items) (strbuf-push-byte! (emit-compact-node nd sb) 10))))))
+  ;; Emits top-level EmitNodes separated by newlines directly into affine !strbuf (`sb` arg 0 -> `__pwf`).
+  (def- emit-compact-top ((sb !strbuf) (items (list any))) -> !strbuf
+    (if (null items) sb
+      (let (((nd (vec any)) (car items)))
+        (if (eq (vec-ref nd 0) 'cmt) (emit-compact-top sb (cdr items))
+          (emit-compact-top (strbuf-push-byte! (emit-compact-node sb nd) 10) (cdr items))))))
 
   ;; Compact single-pass !strbuf emitter for one EmitNode (used by subtree-local AST verification fallback).
   (def emit-node-compact-str ((nd any)) -> str
-    (strbuf-to-str (emit-compact-node nd (strbuf-new 128))))
+    (strbuf-to-str (emit-compact-node (strbuf-new 128) nd)))
 
   ;; Compact single-pass !strbuf emitter for syntax/AST round-trip verification (zero EmitState/chunk-list/reverse allocs).
   (def emit-doc-compact-str ((doc any) (cap-hint i64)) -> str
@@ -1209,7 +1210,7 @@
            (cap (if (fx< cap-hint 128) 128 cap-hint))
            ((s0 !strbuf) (strbuf-new cap))
            ((s1 !strbuf) (if (fx> (len shebang) 0) (strbuf-push-byte! (strbuf-push-str! s0 shebang) 10) s0)))
-      (strbuf-to-str (emit-compact-top top-items s1))))
+      (strbuf-to-str (emit-compact-top s1 top-items))))
 
   ;; Emits an EmitDoc into a finalized EmitState (shared by emit-doc-str and emit-program).
   (def- emit-doc-state ((doc any) (src-idx any)) -> EmitState

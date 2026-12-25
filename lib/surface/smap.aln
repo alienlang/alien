@@ -304,23 +304,20 @@
          (values nil 0 pos)))
       (t (parse-uint-loop s pos n 0 0))))
 
-  ;; Parses a required leading space followed by a non-negative ALMAP1 decimal integer (fast 1..3-digit inline path, returns -1 on error).
+  ;; Parses a required leading space followed by a non-negative ALMAP1 decimal integer (fast 1..4-digit inline path, returns -1 on error).
   (def- parse-sp-uint ((s str) (pos i64) (n i64)) -> (values i64 i64)
     (let ((i (fx+ pos 1)))
       (if (and (fx< i n) (fx= (byte s pos) 32))
         (let ((d0 (fx- (byte s i) 48)))
           (if (or (fx< d0 0) (fx> d0 9)) (values 0 -1)
-            (let ((i1 (fx+ i 1)))
-              (if (fx>= i1 n) (values d0 i1)
-                (let ((d1 (fx- (byte s i1) 48)))
-                  (if (or (fx< d1 0) (fx> d1 9)) (values d0 i1)
-                    (let ((v1 (fx+ (fx* d0 10) d1)) (i2 (fx+ i1 1)))
-                      (if (fx>= i2 n) (values v1 i2)
-                        (let ((d2 (fx- (byte s i2) 48)))
-                          (if (or (fx< d2 0) (fx> d2 9)) (values v1 i2)
-                            (bind ((ok bool) (v i64) (p1 i64))
-                                  (parse-uint-loop s (fx+ i2 1) n (fx+ (fx* v1 10) d2) 3)
-                              (if ok (values v p1) (values 0 -1)))))))))))))
+            (let* ((i1 (fx+ i 1)) (d1 (if (fx< i1 n) (fx- (byte s i1) 48) -1)))
+              (if (or (fx< d1 0) (fx> d1 9)) (values d0 i1)
+                (let* ((v1 (fx+ (fx* d0 10) d1)) (i2 (fx+ i1 1)) (d2 (if (fx< i2 n) (fx- (byte s i2) 48) -1)))
+                  (if (or (fx< d2 0) (fx> d2 9)) (values v1 i2)
+                    (let* ((v2 (fx+ (fx* v1 10) d2)) (i3 (fx+ i2 1)) (d3 (if (fx< i3 n) (fx- (byte s i3) 48) -1)))
+                      (if (or (fx< d3 0) (fx> d3 9)) (values v2 i3)
+                        (bind ((ok bool) (v i64) (p1 i64)) (parse-uint-loop s (fx+ i3 1) n (fx+ (fx* v2 10) d3) 4)
+                          (if ok (values v p1) (values 0 -1)))))))))))
         (values 0 -1))))
 
   ;; Expects a single ASCII space byte at pos in s[0..n), returning (fx+ pos 1) or -1.
@@ -368,10 +365,10 @@
   (def- copy-i64-vec! ((dst !i64-vec) (src &i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) dst (copy-i64-vec! (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) n)))
 
-  ;; Parses one `M ...` row directly from text[pos..lend) with zero line/list/nums-vec/kind-str allocations.
+  ;; Parses one `M ...` row directly from text[pos..lend): returns MapRow vec on ok or error str (zero wrapper vec alloc).
   (def- parse-m-raw ((text str) (pos i64) (lend i64)) -> any
     (bind ((ok0 bool) (par i64) (p0 i64)) (parse-int-at text pos lend t)
-      (if (not ok0) (vec 'err "malformed M row coordinates")
+      (if (not ok0) "malformed M row coordinates"
         (bind ((gl0 i64) (p1 i64)) (parse-sp-uint text p0 lend)
           (bind ((gc0 i64) (p2 i64)) (if (fx>= p1 0) (parse-sp-uint text p1 lend) (values 0 -1))
             (bind ((gl1 i64) (p3 i64)) (if (fx>= p2 0) (parse-sp-uint text p2 lend) (values 0 -1))
@@ -380,41 +377,51 @@
                   (bind ((ac0 i64) (p6 i64)) (if (fx>= p5 0) (parse-sp-uint text p5 lend) (values 0 -1))
                     (bind ((al1 i64) (p7 i64)) (if (fx>= p6 0) (parse-sp-uint text p6 lend) (values 0 -1))
                       (bind ((ac1 i64) (p8 i64)) (if (fx>= p7 0) (parse-sp-uint text p7 lend) (values 0 -1))
-                        (if (fx< p8 0) (vec 'err "malformed M row coordinates")
+                        (if (fx< p8 0) "malformed M row coordinates"
                           (let* ((kpos (expect-sp text p8 lend))
                                  (spos (if (and (fx>= kpos 0) (fx< (fx+ kpos 1) lend)) (expect-sp text (fx+ kpos 1) lend) -1)))
-                            (if (fx< spos 0) (vec 'err "malformed M row kind/symbol separator")
+                            (if (fx< spos 0) "malformed M row kind/symbol separator"
                               (let ((kind (intern-kind-byte (byte text kpos))))
                                 (bind ((ok bool) (sym str) (p9 i64)) (parse-qstr-at text spos lend)
                                   (cond
-                                    ((or (not ok) (not (fx= p9 lend))) (vec 'err "malformed M row symbol string"))
-                                    ((fx= (len kind) 0) (vec 'err (cat "invalid M row kind: " (sub text kpos (fx+ kpos 1)))))
-                                    (t (vec 'ok (mk-map-row par gl0 gc0 gl1 gc1 al0 ac0 al1 ac1 kind sym))))))))))))))))))))
+                                    ((or (not ok) (not (fx= p9 lend))) "malformed M row symbol string")
+                                    ((fx= (len kind) 0) (cat "invalid M row kind: " (sub text kpos (fx+ kpos 1))))
+                                    (t (mk-map-row par gl0 gc0 gl1 gc1 al0 ac0 al1 ac1 kind sym)))))))))))))))))))
 
-  ;; Validates M-row tree invariants (bounds, positive width, monotonic order, parent nesting, disjoint siblings)
-  ;; using O(1) direct `rvec` and `sib` array lookups (zero HAMT lookups, zero cons allocations).
-  (def- check-m-row-fast ((row any) (row-idx i64) (prev-row any) (par-row any) (sib-l i64) (sib-c i64)
-                          (src-idx any) (gen-idx any)) -> (? str)
+  ;; Fast typed span bounds check on pre-unpacked line-length vector `lens` & line count `cnt` (1 lookup when l0 == l1).
+  (def- span-in-bounds-p ((lens (vec i64)) (cnt i64) (l0 i64) (c0 i64) (l1 i64) (c1 i64)) -> bool
+    (if (fx= l0 l1)
+      (and (fx>= l0 1) (fx<= l0 cnt) (fx<= l0 1073741824)
+           (fx>= c0 1) (fx<= c1 1073741824) (fx<= c1 (fx+ (vec-ref lens (fx- l0 1)) 1)))
+      (and (fx>= l0 1) (fx<= l1 cnt) (fx<= l1 1073741824)
+           (fx>= c0 1) (fx<= c0 1073741824) (fx<= c0 (fx+ (vec-ref lens (fx- l0 1)) 1))
+           (fx>= c1 1) (fx<= c1 1073741824) (fx<= c1 (fx+ (vec-ref lens (fx- l1 1)) 1)))))
+
+  ;; Validates M-row tree invariants using typed `(vec any)` rows and pre-unpacked `ctx` line-length vectors (zero `at`).
+  (def- check-m-row-fast ((row (vec any)) (row-idx i64) (prev-row any) (par-row any) (sib-l i64) (sib-c i64)
+                          (ctx (vec any))) -> (? str)
     (let ((par (vec-ref row 0)) (gl0 (vec-ref row 1)) (gc0 (vec-ref row 2)) (gl1 (vec-ref row 3)) (gc1 (vec-ref row 4))
           (al0 (vec-ref row 5)) (ac0 (vec-ref row 6)) (al1 (vec-ref row 7)) (ac1 (vec-ref row 8)))
       (cond
         ((or (not (span-lt gl0 gc0 gl1 gc1)) (not (span-lt al0 ac0 al1 ac1)))
          "M row must have strictly positive width on both aln and al spans")
-        ((or (not (valid-pos-p gen-idx gl0 gc0)) (not (valid-pos-p gen-idx gl1 gc1)))
+        ((not (span-in-bounds-p (vec-ref ctx 7) (vec-ref ctx 8) gl0 gc0 gl1 gc1))
          "M row aln span out of generated file bounds")
-        ((or (not (valid-pos-p src-idx al0 ac0)) (not (valid-pos-p src-idx al1 ac1)))
+        ((not (span-in-bounds-p (vec-ref ctx 5) (vec-ref ctx 6) al0 ac0 al1 ac1))
          "M row al span out of source file bounds")
         ((and (not (fx= par -1)) (or (fx< par 0) (fx>= par row-idx)))
          "M row parent_idx out of range")
         ((and (not (null prev-row))
-              (not (or (span-lt (vec-ref prev-row 1) (vec-ref prev-row 2) gl0 gc0)
-                       (and (fx= (vec-ref prev-row 1) gl0) (fx= (vec-ref prev-row 2) gc0)
-                            (span-le gl1 gc1 (vec-ref prev-row 3) (vec-ref prev-row 4))))))
+              (let (((pr (vec any)) prev-row))
+                (not (or (span-lt (vec-ref pr 1) (vec-ref pr 2) gl0 gc0)
+                         (and (fx= (vec-ref pr 1) gl0) (fx= (vec-ref pr 2) gc0)
+                              (span-le gl1 gc1 (vec-ref pr 3) (vec-ref pr 4)))))))
          "M rows violate monotonic start / descending end order")
         ((and (fx>= par 0)
               (or (null par-row)
-                  (not (span-le (vec-ref par-row 1) (vec-ref par-row 2) gl0 gc0))
-                  (not (span-le gl1 gc1 (vec-ref par-row 3) (vec-ref par-row 4)))))
+                  (let (((pa (vec any)) par-row))
+                    (or (not (span-le (vec-ref pa 1) (vec-ref pa 2) gl0 gc0))
+                        (not (span-le gl1 gc1 (vec-ref pa 3) (vec-ref pa 4)))))))
          "M row child span not contained in parent span")
         ((and (fx> sib-l 0) (not (span-le sib-l sib-c gl0 gc0)))
          "M row overlaps or precedes previous sibling")
@@ -479,123 +486,110 @@
           ((not (equal (at hdr 5) want-ssha)) (vec 'err "src_sha256 mismatch"))
           (t (vec 'ok hdr))))
 
-  ;; Prepends row index idx onto k's reversed (cnt . list) bucket in m and tracks newly seen keys.
-  (def- push-idx-rev ((m any) (keys (list str)) (k str) (idx i64)) -> (values any (list str))
-    (let ((cur (get m k)))
-      (if (null cur) (values (put m k (cons 1 (cons idx nil))) (cons k keys))
-        (values (put m k (cons (fx+ (car cur) 1) (cons idx (cdr cur)))) keys))))
-
-  ;; Freezes each reversed (cnt . list) bucket in rev-m into an ascending (vec i64) in O(total entries).
-  (def- freeze-idx-map ((keys (list str)) (rev-m any) (out-m any)) -> any
+  ;; Freezes each reversed (cnt . list) bucket in rev-m into an ascending (vec i64) via affine `!map` FBIP (`out-m` arg 0).
+  (def- freeze-idx-map ((out-m (!map str any)) (keys (list str)) (rev-m (map str any))) -> (map str any)
     (if (null keys) out-m
       (let* ((k (car keys)) (pair (get rev-m k)) (cnt (car pair)) (lst (cdr pair))
              (v (fill-rev-i64 (cdr lst) (vec-make cnt (car lst)) (fx- cnt 2))))
-        (freeze-idx-map (cdr keys) rev-m (put out-m k v)))))
+        (freeze-idx-map (put out-m k v) (cdr keys) rev-m))))
 
-  ;; Accumulates decl/loop idx (dmap + byte-prefix dtrie) and reversed C/U row-index buckets in one O(M) pre-order pass.
-  ;; Dispatches on interned kind byte to skip `ascii-lower` on `"N"` rows entirely.
-  (def- build-row-indices-loop ((rows (vec any)) (i i64) (n i64) (dmap any) (dtrie any)
-                                (cmap any) (ckeys (list str))
-                                (umap any) (ukeys (list str))) -> (values any any any any)
+  ;; Accumulates decl/loop idx (`dmap` + `dtrie`) and reversed C/U buckets in one O(M) pass using affine `!map` FBIP.
+  (def- build-row-indices-loop ((dmap (!map str any)) (cmap (!map str any)) (umap (!map str any))
+                                (rows (vec any)) (i i64) (n i64) (dtrie any)
+                                (ckeys (list str)) (ukeys (list str))) -> (values any any any any)
     (if (fx>= i n)
       (values dmap
-              (freeze-idx-map ckeys cmap (make-map))
-              (freeze-idx-map ukeys umap (make-map))
+              (freeze-idx-map (map) ckeys cmap)
+              (freeze-idx-map (map) ukeys umap)
               dtrie)
-      (let* ((r (vec-ref rows i))
+      (let* (((r (vec any)) (vec-ref rows i))
              ((kind str) (vec-ref r 9))
-             (kb (if (fx= (len kind) 1) (byte kind 0) 0)))
+             (kb (if (fx= (string-length kind) 1) (byte kind 0) 0)))
         (case kb
           ((68 76)
            (let* ((lsym (ascii-lower (vec-ref r 10)))
-                  (nd (if (has dmap lsym) (put dmap lsym -2) (put dmap lsym i)))
-                  (nt (if (fx> (len lsym) 0) (ltrie-insert-loop dtrie lsym 0 (len lsym) t nil) dtrie)))
-             (build-row-indices-loop rows (fx+ i 1) n nd nt cmap ckeys umap ukeys)))
+                  (nt (if (fx> (string-length lsym) 0) (ltrie-insert-loop dtrie lsym 0 (string-length lsym) t nil) dtrie)))
+             (if (has dmap lsym)
+               (build-row-indices-loop (put dmap lsym -2) cmap umap rows (fx+ i 1) n nt ckeys ukeys)
+               (build-row-indices-loop (put dmap lsym i) cmap umap rows (fx+ i 1) n nt ckeys ukeys))))
           ((67)
-           (bind ((nc any) (nck (list str))) (push-idx-rev cmap ckeys (ascii-lower (vec-ref r 10)) i)
-             (build-row-indices-loop rows (fx+ i 1) n dmap dtrie nc nck umap ukeys)))
+           (let* ((lk (ascii-lower (vec-ref r 10))) (cur (get cmap lk)))
+             (if (null cur)
+               (build-row-indices-loop dmap (put cmap lk (cons 1 (cons i nil))) umap rows (fx+ i 1) n dtrie (cons lk ckeys) ukeys)
+               (build-row-indices-loop dmap (put cmap lk (cons (fx+ (car cur) 1) (cons i (cdr cur)))) umap rows (fx+ i 1) n dtrie ckeys ukeys))))
           ((85)
-           (bind ((nu any) (nuk (list str))) (push-idx-rev umap ukeys (ascii-lower (vec-ref r 10)) i)
-             (build-row-indices-loop rows (fx+ i 1) n dmap dtrie cmap ckeys nu nuk)))
-          (else (build-row-indices-loop rows (fx+ i 1) n dmap dtrie cmap ckeys umap ukeys))))))
+           (let* ((lk (ascii-lower (vec-ref r 10))) (cur (get umap lk)))
+             (if (null cur)
+               (build-row-indices-loop dmap cmap (put umap lk (cons 1 (cons i nil))) rows (fx+ i 1) n dtrie ckeys (cons lk ukeys))
+               (build-row-indices-loop dmap cmap (put umap lk (cons (fx+ (car cur) 1) (cons i (cdr cur)))) rows (fx+ i 1) n dtrie ckeys ukeys))))
+          (else (build-row-indices-loop dmap cmap umap rows (fx+ i 1) n dtrie ckeys ukeys))))))
 
   ;; Builds HAMT indices (decl-idx, sym-c-idx, sym-u-idx, decl-trie) with sorted row-index vectors in O(M) time.
   (def- build-row-indices ((rows (vec any)) (n i64)) -> (values any any any any)
-    (build-row-indices-loop rows 0 n (make-map) (vec (make-map) nil) (make-map) nil (make-map) nil))
+    (let (((d0 (!map str any)) (map)) ((c0 (!map str any)) (map)) ((u0 (!map str any)) (map)))
+      (build-row-indices-loop d0 c0 u0 rows 0 n (vec (make-map) nil) nil nil)))
 
-  ;; Tail-recursive ALMAP1 body parser validating loop records and M rows in one O(N) pass using affine
-  ;; `rvec` (`(!vec any)` arg 0 -> `__pwf`) and `sib` (`!i64-vec` paired `(gl1, gc1)` per `par+1`): zero HAMTs!
-  (def- parse-map-loop ((rvec (!vec any)) (sib !i64-vec) (text str) (pos i64) (n i64) (hdr any) (phase i64)
-                        (loops (list any)) (lcnt i64) (lseen any) (rcnt i64) (prev-row any)
-                        (src-idx any) (gen-idx any)) -> any
-    (if (fx>= pos n)
-      (let* ((lvec (if (fx= lcnt 0) (vec) (fill-rev-any (cdr loops) (vec-make lcnt (car loops)) (fx- lcnt 2))))
-             ((rf (vec any))
-               (cond
-                 ((fx= rcnt 0) (vec))
-                 ((fx= rcnt (len rvec)) rvec)
-                 (t (copy-vec-any! (vec-make rcnt nil) rvec 0 rcnt))))
-             (sm (mk-source-map (at hdr 2) (at hdr 3) (at hdr 4) (at hdr 5) lvec rf)))
-        (bind ((didx any) (cidx any) (uidx any) (dtrie any)) (build-row-indices rf rcnt)
-          (vec 'ok (vec sm src-idx gen-idx didx cidx uidx dtrie))))
-      (let* ((lf (find-lf text pos n))
-             (has-nl (fx< lf n))
-             (lend (if (and has-nl (fx> lf pos) (fx= (byte text (fx- lf 1)) 13)) (fx- lf 1) lf))
-             (llen (fx- lend pos))
-             (next (if has-nl (fx+ lf 1) n)))
-        (cond
-          ((and (fx>= llen 2) (fx= (byte text pos) 77) (fx= (byte text (fx+ pos 1)) 32))
-           (let ((mr (parse-m-raw text (fx+ pos 2) lend)))
-             (if (eq (vec-ref mr 0) 'err)
-               mr
-               (let* ((row (vec-ref mr 1))
-                      (par (vec-ref row 0))
-                      (par-ok (and (fx>= par 0) (fx< par rcnt)))
-                      (par-row (if par-ok (vec-ref rvec par) nil))
-                      (sp (fxshl (fx+ par 1) 1))
-                      (sib-ok (and (fx>= par -1) (fx< par rcnt)))
-                      (sib-l (if sib-ok (i64-vec-ref sib sp) 0))
-                      (sib-c (if sib-ok (i64-vec-ref sib (fx+ sp 1)) 0))
-                      (cerr (check-m-row-fast row rcnt prev-row par-row sib-l sib-c src-idx gen-idx)))
-                 (if (not (null cerr))
-                   (vec 'err cerr)
-                   (let* ((rcap (len rvec))
-                          ((rv1 (!vec any)) (if (fx< rcnt rcap) rvec (copy-vec-any! (vec-make (fxshl rcap 1) nil) rvec 0 rcnt)))
-                          (scap (i64-vec-len sib))
-                          ((sb1 !i64-vec) (if (fx< (fxshl (fx+ rcnt 2) 1) scap) sib
-                                            (copy-i64-vec! (i64-vec-make (fxshl scap 1) 0) sib 0 scap))))
-                     (parse-map-loop (put rv1 rcnt row)
+  ;; Parses leading `loop ` records before the first M row, returning (values err-or-nil next-pos lvec).
+  (def- parse-loops-loop ((text str) (pos i64) (n i64) (src-idx any) (loops (list any)) (lcnt i64) (lseen any))
+      -> (values (? str) i64 (vec any))
+    (let* ((lf (if (fx< pos n) (find-lf text pos n) n)) (has-nl (fx< lf n))
+           (lend (if (and has-nl (fx> lf pos) (fx= (byte text (fx- lf 1)) 13)) (fx- lf 1) lf)))
+      (if (and (fx< pos n) (fx>= (fx- lend pos) 5) (string-eq-at text pos "loop "))
+        (let ((lr (parse-loop-line (sub text pos lend) src-idx lseen)))
+          (if (eq (at lr 0) 'err) (values (at lr 1) pos (vec))
+            (let ((rec (at lr 1)))
+              (parse-loops-loop text (if has-nl (fx+ lf 1) n) n src-idx (cons rec loops) (fx+ lcnt 1)
+                                (put lseen (ascii-lower (at rec 0)) t)))))
+        (values nil pos (if (fx= lcnt 0) (vec) (fill-rev-any (cdr loops) (vec-make lcnt (car loops)) (fx- lcnt 2)))))))
+
+  ;; Tight 7-arg `__pwf` ALMAP1 M-row validator (`rvec` arg 0, zero loop-header branching, 1 TLS arg instead of 8).
+  (def- parse-m-loop ((rvec (!vec any)) (sib !i64-vec) (text str) (pos i64) (rcnt i64) (prev-row any) (ctx (vec any))) -> any
+    (let ((n (vec-ref ctx 0)))
+      (if (fx>= pos n)
+        (let* (((rf (vec any)) (cond ((fx= rcnt 0) (vec)) ((fx= rcnt (len rvec)) rvec) (t (copy-vec-any! (vec-make rcnt nil) rvec 0 rcnt))))
+               ((hdr (vec any)) (vec-ref ctx 1))
+               (sm (mk-source-map (vec-ref hdr 2) (vec-ref hdr 3) (vec-ref hdr 4) (vec-ref hdr 5) (vec-ref ctx 4) rf)))
+          (bind ((didx any) (cidx any) (uidx any) (dtrie any)) (build-row-indices rf rcnt)
+            (vec 'ok (vec sm (vec-ref ctx 2) (vec-ref ctx 3) didx cidx uidx dtrie))))
+        (let* ((lf (find-lf text pos n)) (has-nl (fx< lf n))
+               (lend (if (and has-nl (fx> lf pos) (fx= (byte text (fx- lf 1)) 13)) (fx- lf 1) lf))
+               (llen (fx- lend pos)) (next (if has-nl (fx+ lf 1) n)))
+          (cond
+            ((and (fx>= llen 2) (fx= (byte text pos) 77) (fx= (byte text (fx+ pos 1)) 32))
+             (let ((mr (parse-m-raw text (fx+ pos 2) lend)))
+               (if (stringp mr) (vec 'err mr)
+                 (let* (((row (vec any)) mr) (par (vec-ref row 0))
+                        (par-row (if (and (fx>= par 0) (fx< par rcnt)) (vec-ref rvec par) nil))
+                        (sp (fxshl (fx+ par 1) 1)) (sib-ok (and (fx>= par -1) (fx< par rcnt)))
+                        (sib-l (if sib-ok (i64-vec-ref sib sp) 0)) (sib-c (if sib-ok (i64-vec-ref sib (fx+ sp 1)) 0))
+                        (cerr (check-m-row-fast row rcnt prev-row par-row sib-l sib-c ctx)))
+                   (if (not (null cerr)) (vec 'err cerr)
+                     (let* ((rcap (len rvec)) (scap (i64-vec-len sib))
+                            ((rv1 (!vec any)) (if (fx< rcnt rcap) rvec (copy-vec-any! (vec-make (fxshl rcap 1) nil) rvec 0 rcnt)))
+                            ((sb1 !i64-vec) (if (fx< (fxshl (fx+ rcnt 2) 1) scap) sib
+                                              (copy-i64-vec! (i64-vec-make (fxshl scap 1) 0) sib 0 scap))))
+                       (parse-m-loop (put rv1 rcnt row)
                                      (i64-vec-set (i64-vec-set sb1 sp (vec-ref row 3)) (fx+ sp 1) (vec-ref row 4))
-                                     text next n hdr 2 loops lcnt lseen (fx+ rcnt 1) row src-idx gen-idx)))))))
-          ((and (fx>= llen 5) (string-eq-at text pos "loop "))
-           (if (fx= phase 2)
-             (vec 'err "loop record after M rows")
-             (let ((lr (parse-loop-line (sub text pos lend) src-idx lseen)))
-               (if (eq (at lr 0) 'err)
-                 lr
-                 (let ((rec (at lr 1)))
-                   (parse-map-loop rvec sib text next n hdr phase (cons rec loops) (fx+ lcnt 1)
-                                   (put lseen (ascii-lower (at rec 0)) t) rcnt prev-row src-idx gen-idx))))))
-          (t (vec 'err "unexpected record after ALMAP1 headers"))))))
+                                     text next (fx+ rcnt 1) row ctx)))))))
+            ((and (fx>= llen 5) (string-eq-at text pos "loop ")) (vec 'err "loop record after M rows"))
+            (t (vec 'err "unexpected record after ALMAP1 headers")))))))
 
   ;; Parses and strictly validates an ALMAP1 map against both generated and original source snapshots.
   (def parse-and-validate-map ((map-text str) (gen-bytes str) (src-bytes str)) -> any
     (let ((hr (parse-map-headers-raw map-text)))
-      (if (eq (at hr 0) 'err)
-        hr
-        (let* ((hdr (at hr 1))
-               (body-pos (at hr 2))
-               (want-gsha (sha256-hex gen-bytes))
-               (want-ssha (sha256-hex src-bytes))
-               (hv (verify-headers hdr want-gsha want-ssha)))
-          (if (eq (at hv 0) 'err)
-            hv
-            (let* ((src-idx (build-line-index src-bytes))
-                   (gen-idx (build-line-index gen-bytes))
-                   (est (fx+ 64 (fxshr (len map-text) 5))))
-              (parse-map-loop (vec-make est nil) (i64-vec-make (fxshl (fx+ est 2) 1) 0)
-                              map-text body-pos (len map-text) hdr 1 nil 0 (make-map) 0 nil
-                              src-idx gen-idx)))))))
+      (if (eq (at hr 0) 'err) hr
+        (let* ((hdr (at hr 1)) (body-pos (at hr 2))
+               (hv (verify-headers hdr (sha256-hex gen-bytes) (sha256-hex src-bytes))))
+          (if (eq (at hv 0) 'err) hv
+            (let* ((n (string-length map-text)) ((src-idx (vec any)) (build-line-index src-bytes))
+                   ((gen-idx (vec any)) (build-line-index gen-bytes)))
+              (bind ((lerr (? str)) (mpos i64) (lvec (vec any)))
+                    (parse-loops-loop map-text body-pos n src-idx nil 0 (make-map))
+                (if (not (null lerr)) (vec 'err lerr)
+                  (let* ((est (fx+ 64 (fxshr n 5)))
+                         (ctx (vec n hdr src-idx gen-idx lvec (vec-ref src-idx 1) (vec-ref src-idx 2)
+                                   (vec-ref gen-idx 1) (vec-ref gen-idx 2))))
+                    (parse-m-loop (vec-make est nil) (i64-vec-make (fxshl (fx+ est 2) 1) 0) map-text mpos 0 nil ctx))))))))))
 
   ;; ---- O(log M + depth) span & line-only lookup ----
 
