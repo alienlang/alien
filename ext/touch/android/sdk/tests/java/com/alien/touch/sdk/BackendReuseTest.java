@@ -24,6 +24,9 @@ import android.widget.TextView;
 import com.alien.touch.AlienGestureClassifier;
 import com.alien.touch.AlienViewBackend.MeasuredSize;
 import com.alien.touch.AmProtocol;
+import com.alien.touch.sdk.AndroidViewTypes.NodeRecord;
+import com.alien.touch.sdk.AndroidViewTypes.RoundRectOutlineProvider;
+import java.util.IdentityHashMap;
 
 /** Exercises recycling against Android's real View, RenderNode and TextView implementations. */
 public final class BackendReuseTest extends Instrumentation {
@@ -78,8 +81,7 @@ public final class BackendReuseTest extends Instrumentation {
     }
 
     private void testTextAndFrame(Context context) {
-        backend.createView(1, AmProtocol.VIEW_TEXT);
-        TextView text = (TextView) backend.getMountedView(1);
+        TextView text = (TextView) mount(1, AmProtocol.VIEW_TEXT);
         int viewId = text.getId();
         int gravity = text.getGravity();
         int maxLines = text.getMaxLines();
@@ -114,22 +116,18 @@ public final class BackendReuseTest extends Instrumentation {
         backend.setPropInt(1, AmProtocol.PROP_FONT_SIZE_Q4, 500);
         check(text.getTextSize() == backend.fontQ4ToPx(500), "same Q4 size must use new scale");
         backend.destroyView(1);
-        backend.createView(2, AmProtocol.VIEW_TEXT);
-        check(backend.getMountedView(2) == text && text.getId() == viewId, "reuse the view and ID");
-        backend.createView(3, AmProtocol.VIEW_TEXT);
-        check(backend.getMountedView(3).getId() != viewId, "simultaneous views have unique IDs");
+        check(mount(2, AmProtocol.VIEW_TEXT) == text && text.getId() == viewId, "reuse the view and ID");
+        check(mount(3, AmProtocol.VIEW_TEXT).getId() != viewId, "unique live IDs");
         check(text.length() == 0 && text.getCurrentTextColor() == Color.BLACK
             && text.getTextSize() == backend.fontQ4ToPx(224) && text.getTypeface() == face
             && text.getGravity() == gravity && text.getMaxLines() == maxLines, "restore text defaults");
         check(text.getTag() == null && text.isEnabled() && text.getAlpha() == 1f
             && text.getRotation() == 0f && text.getScaleX() == 1f && text.getScaleY() == 1f
             && !text.isPivotSet(), "restore common defaults and implicit pivot");
-        /* Lazy-pivot verification: untransformed view never pins an explicit pivot on setFrame;
-         * activating scale/rotate AFTER setFrame lazily centers the pivot on demand. */
         backend.setFrame(2, 0, 0, 320, 160);
-        check(!text.isPivotSet(), "lazy-pivot skips explicit setPivot on untransformed view");
+        check(!text.isPivotSet(), "implicit pivot before transform");
         backend.setPropInt(2, AmProtocol.PROP_SCALE_Q8, 512);
-        check(text.isPivotSet(), "lazy-pivot materializes explicit pivot when scale activates");
+        check(text.isPivotSet(), "scale sets the pivot");
         checkPivot(text);
         backend.destroyView(2);
         backend.destroyView(3);
@@ -143,10 +141,9 @@ public final class BackendReuseTest extends Instrumentation {
     }
 
     private void testButton() {
-        backend.createView(1, AmProtocol.VIEW_BUTTON);
-        TextView button = (TextView) backend.getMountedView(1);
-        check(button.getStateListAnimator() == null, "PooledButton disables StateListAnimator once at construction");
-        android.graphics.drawable.Drawable bg = button.getBackground();
+        TextView button = (TextView) mount(1, AmProtocol.VIEW_BUTTON);
+        check(button.getStateListAnimator() == null, "no initial state animator");
+        Drawable bg = button.getBackground();
         android.content.res.ColorStateList colors = button.getTextColors();
         int lines = button.getMaxLines();
         int gravity = button.getGravity();
@@ -168,8 +165,7 @@ public final class BackendReuseTest extends Instrumentation {
         backend.setPropInt(1, AmProtocol.PROP_TEXT_ALIGN, 2);
         backend.bindEvent(1, AmProtocol.EV_TAP, 0, 1);
         backend.destroyView(1);
-        backend.createView(2, AmProtocol.VIEW_BUTTON);
-        check(backend.getMountedView(2) == button && button.getBackground() == bg
+        check(mount(2, AmProtocol.VIEW_BUTTON) == button && button.getBackground() == bg
             && button.getTextColors() == colors && button.getTypeface() == defaultFace
             && button.getPaint().isFakeBoldText() == defaultFakeBold
             && button.getMaxLines() == lines
@@ -177,42 +173,31 @@ public final class BackendReuseTest extends Instrumentation {
             && button.getTranslationZ() == translationZ, "restore themed button");
         int themed = button.getCurrentTextColor();
         backend.setPropInt(2, AmProtocol.PROP_FG_RGBA, (themed << 8) | (themed >>> 24));
-        check(!button.getTextColors().isStateful(), "explicit color equal to the themed color replaces the state list");
-        backend.setPropInt(2, AmProtocol.PROP_FONT_SIZE_Q4, 320);
-        backend.setPropInt(2, AmProtocol.PROP_FONT_SIZE_Q4, 320);
-        backend.setPropInt(2, AmProtocol.PROP_MAX_LINES, 2);
-        backend.setPropInt(2, AmProtocol.PROP_MAX_LINES, 2);
-        backend.setPropInt(2, AmProtocol.PROP_TEXT_ALIGN, 1);
-        backend.setPropInt(2, AmProtocol.PROP_TEXT_ALIGN, 1);
+        check(!button.getTextColors().isStateful(), "same explicit color replaces state list");
+        for (int i = 0; i < 2; i++) {
+            backend.setPropInt(2, AmProtocol.PROP_FONT_SIZE_Q4, 320);
+            backend.setPropInt(2, AmProtocol.PROP_MAX_LINES, 2);
+            backend.setPropInt(2, AmProtocol.PROP_TEXT_ALIGN, 1);
+        }
         check(button.getTextSize() == backend.fontQ4ToPx(320) && button.getMaxLines() == 2,
             "PooledButton prop dedup preserves applied typography");
         backend.destroyView(2);
 
-        // Verify buttonPool capacity (>= 64, up to MAX_VIEW_POOL=96) avoids overflow on multi-button dense rows.
-        final int denseCount = 64;
-        View[] dense = new View[denseCount];
-        for (int i = 0; i < denseCount; i++) {
-            backend.createView(100 + i, AmProtocol.VIEW_BUTTON);
-            dense[i] = backend.getMountedView(100 + i);
+        View[] dense = new View[64];
+        for (int i = 0; i < dense.length; i++) dense[i] = mount(100 + i, AmProtocol.VIEW_BUTTON);
+        for (int i = 0; i < dense.length; i++) backend.destroyView(100 + i);
+        for (int i = 0; i < dense.length; i++) {
+            check(mount(200 + i, AmProtocol.VIEW_BUTTON) == dense[dense.length - 1 - i], "64-button LIFO");
         }
-        for (int i = 0; i < denseCount; i++) {
-            backend.destroyView(100 + i);
-        }
-        for (int i = 0; i < denseCount; i++) {
-            backend.createView(200 + i, AmProtocol.VIEW_BUTTON);
-            check(backend.getMountedView(200 + i) == dense[denseCount - 1 - i],
-                "buttonPool recycles 64 simultaneous buttons without overflow");
-        }
-        for (int i = 0; i < denseCount; i++) {
-            backend.destroyView(200 + i);
-        }
+        for (int i = 0; i < dense.length; i++) backend.destroyView(200 + i);
     }
 
     private void testImageAndLayoutGroup() {
-        backend.createView(1, AmProtocol.VIEW_IMAGE);
-        ImageView image = (ImageView) backend.getMountedView(1);
+        ImageView image = (ImageView) mount(1, AmProtocol.VIEW_IMAGE);
         backend.setPropString(1, AmProtocol.PROP_ASSET_ID, "android:drawable/ic_menu_add");
-        check(image.getDrawable() != null, "loaded a framework drawable");
+        check(image.getDrawable() == null, "reject qualified resources");
+        AndroidViewTypes.setNodeImageResource(backend.node(1), android.R.drawable.ic_menu_add);
+        check(image.getDrawable() != null, "framework drawable");
         backend.setPropString(1, AmProtocol.PROP_ASSET_ID, "icon:missing");
         backend.setPropInt(1, AmProtocol.PROP_FG_RGBA, 0xff0000ff);
         backend.setPropInt(1, AmProtocol.PROP_RADIUS_Q4, 96);
@@ -224,10 +209,9 @@ public final class BackendReuseTest extends Instrumentation {
             && image.getDrawable() == null && !image.getClipToOutline(), "reset image and icon record");
         backend.destroyView(2);
 
-        backend.createView(1, AmProtocol.VIEW_BOX);
-        backend.createView(2, AmProtocol.VIEW_TEXT);
+        AlienLayoutViewGroup box = (AlienLayoutViewGroup) mount(1, AmProtocol.VIEW_BOX);
+        TextView child = (TextView) mount(2, AmProtocol.VIEW_TEXT);
         backend.insertChild(1, 2, 0);
-        AlienLayoutViewGroup box = (AlienLayoutViewGroup) backend.getMountedView(1);
         backend.setPropInt(1, AmProtocol.PROP_CLIP, 1);
         backend.setPropInt(1, AmProtocol.PROP_CLIP, 0);
         check(!box.getClipToOutline() && box.getOutlineProvider() == ViewOutlineProvider.BOUNDS,
@@ -235,8 +219,7 @@ public final class BackendReuseTest extends Instrumentation {
         backend.setPropInt(1, AmProtocol.PROP_CLIP, 1);
         backend.setPropInt(2, AmProtocol.PROP_FG_RGBA, 0x000000ff);
         backend.setPropString(1, AmProtocol.PROP_A11Y_ROLE, "chrome:chip_active");
-        TextView child = (TextView) backend.getMountedView(2);
-        check(child.getCurrentTextColor() != Color.BLACK, "chrome set a custom tint");
+        check(child.getCurrentTextColor() != Color.BLACK, "chrome tint");
         backend.setPropInt(2, AmProtocol.PROP_FG_RGBA, 0x000000ff);
         check(child.getCurrentTextColor() == Color.BLACK, "explicit color restores pre-tint color after chrome");
         backend.setPropString(1, AmProtocol.PROP_A11Y_ROLE, "chrome:card");
@@ -245,8 +228,7 @@ public final class BackendReuseTest extends Instrumentation {
         backend.removeChild(1, 2);
         backend.destroyView(2);
         backend.destroyView(1);
-        backend.createView(3, AmProtocol.VIEW_HSTACK);
-        check(backend.getMountedView(3) == box && box.getElevation() == 0f
+        check(mount(3, AmProtocol.VIEW_HSTACK) == box && box.getElevation() == 0f
             && box.getZ() == 0f && box.getBackground() == null
             && box.getOutlineProvider() == ViewOutlineProvider.BACKGROUND && !box.getClipToOutline()
             && !box.getClipChildren() && !box.getClipToPadding() && box.getSurfaceHeightPx() == -1
@@ -255,185 +237,147 @@ public final class BackendReuseTest extends Instrumentation {
         backend.destroyView(3);
     }
 
+    private static NodeRecord addImage(FrameLayout group, IdentityHashMap<View, NodeRecord> index, boolean icon) {
+        ImageView view = new ImageView(group.getContext());
+        NodeRecord rec = new NodeRecord(view, AmProtocol.VIEW_IMAGE);
+        rec.isIcon = icon;
+        index.put(view, rec);
+        group.addView(view);
+        return rec;
+    }
+
+    private static boolean dirtyTint(NodeRecord rec) {
+        return (rec.dirtyFlags & AndroidViewTypes.DIRTY_IMAGE_TINT) != 0;
+    }
+
     /** Use the same identity index as the backend, including an untracked child. */
     private void testChromeImageTintRestore(Context context) {
         FrameLayout group = new FrameLayout(context);
-        java.util.IdentityHashMap<View, AndroidViewTypes.NodeRecord> map = new java.util.IdentityHashMap<>();
-
-        /* Tracked icon without authored fgColor: tint sets DIRTY_IMAGE_TINT, restore clears both. */
-        ImageView iconNoFg = new ImageView(context);
-        AndroidViewTypes.NodeRecord recNoFg =
-            new AndroidViewTypes.NodeRecord(iconNoFg, AmProtocol.VIEW_IMAGE);
-        recNoFg.isIcon = true;
-        map.put(iconNoFg, recNoFg);
-        group.addView(iconNoFg);
-
-        /* Tracked icon with authored fgColor: restore re-applies authored color and keeps DIRTY_IMAGE_TINT. */
-        ImageView iconAuthored = new ImageView(context);
-        AndroidViewTypes.NodeRecord recAuthored =
-            new AndroidViewTypes.NodeRecord(iconAuthored, AmProtocol.VIEW_IMAGE);
-        recAuthored.isIcon = true;
-        recAuthored.hasFgColor = true;
-        recAuthored.fgColorArgb = 0xFF112233;
-        map.put(iconAuthored, recAuthored);
-        group.addView(iconAuthored);
-
-        /* Tracked non-icon photo: M3 chrome tint skips it completely. */
-        ImageView photo = new ImageView(context);
-        AndroidViewTypes.NodeRecord recPhoto =
-            new AndroidViewTypes.NodeRecord(photo, AmProtocol.VIEW_IMAGE);
-        recPhoto.isIcon = false;
-        map.put(photo, recPhoto);
-        group.addView(photo);
-
-        /* Untracked ImageView: tint and clear fallback work without a NodeRecord. */
+        IdentityHashMap<View, NodeRecord> map = new IdentityHashMap<>();
+        NodeRecord plain = addImage(group, map, true);
+        NodeRecord authored = addImage(group, map, true);
+        authored.hasFgColor = true;
+        authored.fgColorArgb = 0xFF112233;
+        NodeRecord photo = addImage(group, map, false);
         ImageView untracked = new ImageView(context);
         group.addView(untracked);
 
         AndroidViewChromeStyle.walkChrome(group, 0xFF1D192B, AndroidViewTypes.M3_TINT_LIGHT, map, null, 1,
             null, 0L, null, 0L, false);
-        check(iconNoFg.getImageTintList() == AndroidViewTypes.M3_TINT_LIGHT
-            && (recNoFg.dirtyFlags & AndroidViewTypes.DIRTY_IMAGE_TINT) != 0,
-            "M3 tint sets M3_TINT_LIGHT and DIRTY_IMAGE_TINT on tracked icon");
-        check(iconAuthored.getImageTintList() == AndroidViewTypes.M3_TINT_LIGHT
-            && (recAuthored.dirtyFlags & AndroidViewTypes.DIRTY_IMAGE_TINT) != 0,
-            "M3 tint overrides tracked authored icon and sets DIRTY_IMAGE_TINT");
-        check(photo.getImageTintList() == null
-            && (recPhoto.dirtyFlags & AndroidViewTypes.DIRTY_IMAGE_TINT) == 0,
-            "M3 tint leaves tracked non-icon photo untinted");
-        check(untracked.getImageTintList() == AndroidViewTypes.M3_TINT_LIGHT,
-            "M3 tint applies to untracked ImageView");
+        for (NodeRecord r : new NodeRecord[]{plain, authored}) {
+            check(((ImageView) r.view).getImageTintList() == AndroidViewTypes.M3_TINT_LIGHT && dirtyTint(r),
+                "chrome overrides icon tint");
+        }
+        ImageView image = (ImageView) photo.view;
+        check(image.getImageTintList() == null && !dirtyTint(photo), "skip photo");
+        check(untracked.getImageTintList() == AndroidViewTypes.M3_TINT_LIGHT, "tint untracked");
 
         AndroidViewChromeStyle.clearM3ChildTints(group, map);
-        check(iconNoFg.getImageTintList() == null
-            && (recNoFg.dirtyFlags & AndroidViewTypes.DIRTY_IMAGE_TINT) == 0,
-            "restoreM3ViewColor clears imageTintList and DIRTY_IMAGE_TINT on tracked icon");
-        check(iconAuthored.getImageTintList() != null
-            && iconAuthored.getImageTintList().getDefaultColor() == 0xFF112233
-            && (recAuthored.dirtyFlags & AndroidViewTypes.DIRTY_IMAGE_TINT) != 0,
-            "restoreM3ViewColor restores authored icon tint and retains DIRTY_IMAGE_TINT");
-        check(photo.getImageTintList() == null
-            && (recPhoto.dirtyFlags & AndroidViewTypes.DIRTY_IMAGE_TINT) == 0,
-            "restoreM3ViewColor leaves tracked non-icon photo untinted");
-        check(untracked.getImageTintList() == null,
-            "restoreM3ViewColor clears untracked ImageView tint via fallback path");
+        check(((ImageView) plain.view).getImageTintList() == null && !dirtyTint(plain), "clear icon");
+        ImageView icon = (ImageView) authored.view;
+        check(icon.getImageTintList() != null && icon.getImageTintList().getDefaultColor() == 0xFF112233
+            && dirtyTint(authored), "restore authored tint");
+        check(image.getImageTintList() == null && !dirtyTint(photo), "photo stays untinted");
+        check(untracked.getImageTintList() == null, "clear untracked");
 
-        /* End-to-end backend check: late icon: assignment inside active chrome gets tinted, and clearing clears it. */
         backend.createView(410, AmProtocol.VIEW_BOX);
-        backend.createView(411, AmProtocol.VIEW_IMAGE);
+        ImageView mountedIcon = (ImageView) mount(411, AmProtocol.VIEW_IMAGE);
         backend.insertChild(410, 411, 0);
-        ImageView mountedIcon = (ImageView) backend.getMountedView(411);
         backend.beginApplyBatch();
         backend.setPropString(410, AmProtocol.PROP_A11Y_ROLE, "chrome:chip_active");
         backend.setPropString(411, AmProtocol.PROP_ASSET_ID, "icon:heart");
         backend.endApplyBatch();
         backend.onCommitPublished(1L, 0L, 1L);
         check(mountedIcon.getImageTintList() == AndroidViewTypes.M3_TINT_LIGHT,
-            "chrome:chip_active tints mounted icon ImageView at commit when icon: arrives after role");
+            "tint icon assigned after active role");
         backend.beginApplyBatch();
         backend.setPropString(410, AmProtocol.PROP_A11Y_ROLE, "chrome:chip");
         backend.endApplyBatch();
         backend.onCommitPublished(1L, 0L, 2L);
-        check(mountedIcon.getImageTintList() == null,
-            "clearing chrome:chip_active clears mounted icon ImageView tint");
+        check(mountedIcon.getImageTintList() == null, "inactive chip clears tint");
         backend.removeChild(410, 411);
         backend.destroyView(411);
         backend.destroyView(410);
     }
 
+    private View mount(int id, int kind) {
+        backend.createView(id, kind);
+        return backend.getMountedView(id);
+    }
+
     private void testBackgroundPoolingAndBatching() {
-        /* 1. Solid-rect setBackgroundColor fast path (ColorDrawable, no GradientDrawable) + pool reuse. */
-        backend.createView(500, AmProtocol.VIEW_BOX);
-        View box = backend.getMountedView(500);
+        View box = mount(500, AmProtocol.VIEW_BOX);
         backend.setPropInt(500, AmProtocol.PROP_BG_RGBA, 0x112233ff);
         check(box.getBackground() instanceof ColorDrawable
             && ((ColorDrawable) box.getBackground()).getColor() == 0xFF112233,
-            "solid-rect background uses lightweight ColorDrawable fast path");
+            "solid background fast path");
         backend.setPropInt(500, AmProtocol.PROP_RADIUS_Q4, 128);
         Drawable grad1 = box.getBackground();
-        check(grad1 instanceof GradientDrawable, "rounded background switches to GradientDrawable");
+        check(grad1 instanceof GradientDrawable, "rounded background");
         backend.setPropInt(500, AmProtocol.PROP_RADIUS_Q4, 0);
-        check(box.getBackground() instanceof ColorDrawable,
-            "clearing radius returns to solid ColorDrawable and recycles GradientDrawable");
+        check(box.getBackground() instanceof ColorDrawable, "clear radius");
         backend.destroyView(500);
 
-        /* Recycled GradientDrawable is reused across nodes with zero fresh allocation. */
-        backend.createView(501, AmProtocol.VIEW_BOX);
-        View box2 = backend.getMountedView(501);
+        View box2 = mount(501, AmProtocol.VIEW_BOX);
         backend.setPropInt(501, AmProtocol.PROP_BG_RGBA, 0x445566ff);
         backend.setPropInt(501, AmProtocol.PROP_RADIUS_Q4, 64);
-        check(box2.getBackground() == grad1, "GradientDrawable pooled and reused across nodes");
+        check(box2.getBackground() == grad1, "reuse gradient");
         backend.destroyView(501);
 
-        /* 2. RoundRectOutlineProvider pooling across rounded ImageViews & radius-clear recycle. */
-        backend.createView(502, AmProtocol.VIEW_IMAGE);
-        ImageView img1 = (ImageView) backend.getMountedView(502);
+        ImageView img1 = (ImageView) mount(502, AmProtocol.VIEW_IMAGE);
         backend.setPropInt(502, AmProtocol.PROP_RADIUS_Q4, 96);
         ViewOutlineProvider op1 = img1.getOutlineProvider();
-        check(op1 instanceof AndroidViewTypes.RoundRectOutlineProvider, "rounded image gets RoundRectOutlineProvider");
-        /* Clearing radius on a no-bg ImageView detaches/recycles RoundRectOutlineProvider and disables clipToOutline. */
+        check(op1 instanceof RoundRectOutlineProvider, "round image");
         backend.setPropInt(502, AmProtocol.PROP_RADIUS_Q4, 0);
         check(!img1.getClipToOutline() && img1.getOutlineProvider() == ViewOutlineProvider.BACKGROUND,
-            "clearing radius on no-bg ImageView detaches RoundRectOutlineProvider and disables clipToOutline");
-        backend.createView(503, AmProtocol.VIEW_IMAGE);
-        ImageView img2 = (ImageView) backend.getMountedView(503);
+            "clear image radius without fill");
+        ImageView img2 = (ImageView) mount(503, AmProtocol.VIEW_IMAGE);
         backend.setPropInt(503, AmProtocol.PROP_RADIUS_Q4, 160);
-        check(img2.getOutlineProvider() == op1 && img2.getClipToOutline(),
-            "RoundRectOutlineProvider recycled on radius clear and reused across rounded views");
-        /* Clearing radius on a bg-colored ImageView also detaches and recycles RoundRectOutlineProvider. */
+        check(img2.getOutlineProvider() == op1 && img2.getClipToOutline(), "reuse rounded outline");
         backend.setPropInt(503, AmProtocol.PROP_BG_RGBA, 0x112233ff);
         backend.unsetProp(503, AmProtocol.PROP_RADIUS_Q4);
         check(!img2.getClipToOutline() && img2.getOutlineProvider() == ViewOutlineProvider.BACKGROUND,
-            "unsetting radius on bg-colored ImageView detaches RoundRectOutlineProvider");
+            "clear image radius with fill");
         backend.destroyView(502);
         backend.destroyView(503);
 
-        /* 2b. Leaving chrome:card on a clipped box detaches RoundRectOutlineProvider and preserves BOUNDS clip. */
-        backend.createView(511, AmProtocol.VIEW_BOX);
-        View cardBox = backend.getMountedView(511);
+        View cardBox = mount(511, AmProtocol.VIEW_BOX);
         backend.beginApplyBatch();
         backend.setPropString(511, AmProtocol.PROP_A11Y_ROLE, "chrome:card");
         backend.setPropInt(511, AmProtocol.PROP_CLIP, 1);
         backend.endApplyBatch();
-        check(cardBox.getOutlineProvider() instanceof AndroidViewTypes.RoundRectOutlineProvider
-            && cardBox.getClipToOutline(), "chrome:card gets rounded outline");
+        check(cardBox.getOutlineProvider() instanceof RoundRectOutlineProvider && cardBox.getClipToOutline(),
+            "round card");
         backend.setPropString(511, AmProtocol.PROP_A11Y_ROLE, "");
         check(cardBox.getOutlineProvider() == ViewOutlineProvider.BOUNDS && cardBox.getClipToOutline(),
-            "leaving chrome:card restores BOUNDS clipToOutline when PROP_CLIP=1");
+            "card removal restores bounds clip");
         backend.destroyView(511);
 
-        /* 3. Coalesced dirty-background batch flush defers until endApplyBatch(). */
-        backend.createView(504, AmProtocol.VIEW_BOX);
-        View batched = backend.getMountedView(504);
+        View batched = mount(504, AmProtocol.VIEW_BOX);
         backend.beginApplyBatch();
         backend.setPropInt(504, AmProtocol.PROP_BG_RGBA, 0xabcdefFF);
         backend.setPropInt(504, AmProtocol.PROP_RADIUS_Q4, 128);
         backend.setPropInt(504, AmProtocol.PROP_BORDER_W_Q4, 16);
         backend.setPropInt(504, AmProtocol.PROP_BORDER_RGBA, 0x102030ff);
-        check(batched.getBackground() == null, "batched background writes are deferred until endApplyBatch");
+        check(batched.getBackground() == null, "defer fill");
         backend.endApplyBatch();
-        check(batched.getBackground() instanceof GradientDrawable,
-            "endApplyBatch flushes coalesced rounded bordered background once");
+        check(batched.getBackground() instanceof GradientDrawable, "flush fill");
         backend.destroyView(504);
 
-        /* 3b. Abort inside a batch flushes staged background writes so View and NodeRecord stay in sync. */
-        backend.createView(508, AmProtocol.VIEW_BOX);
-        View aborted = backend.getMountedView(508);
+        View aborted = mount(508, AmProtocol.VIEW_BOX);
         backend.beginApplyBatch();
         backend.setPropInt(508, AmProtocol.PROP_BG_RGBA, 0x224466ff);
         backend.onCandidateAborted();
         check(aborted.getBackground() instanceof ColorDrawable
             && ((ColorDrawable) aborted.getBackground()).getColor() == 0xFF224466,
-            "onCandidateAborted flushes staged background so subsequent identical writes stay consistent");
+            "abort flushes fill");
         backend.setPropInt(508, AmProtocol.PROP_BG_RGBA, 0x224466ff);
         check(((ColorDrawable) aborted.getBackground()).getColor() == 0xFF224466,
-            "re-applying same color after abort preserves solid ColorDrawable");
+            "repeat fill after abort");
         backend.destroyView(508);
 
-        /* 3c. Theme flip via chrome:root recolors chrome:nav inside a batch. */
         backend.createView(509, AmProtocol.VIEW_BOX);
-        backend.createView(510, AmProtocol.VIEW_BOX);
-        View navView = backend.getMountedView(510);
+        View navView = mount(510, AmProtocol.VIEW_BOX);
         backend.beginApplyBatch();
         backend.setPropString(509, AmProtocol.PROP_A11Y_ROLE, "chrome:root");
         backend.setPropInt(509, AmProtocol.PROP_BG_RGBA, 0xffffffff);
@@ -444,51 +388,45 @@ public final class BackendReuseTest extends Instrumentation {
         backend.setPropInt(509, AmProtocol.PROP_BG_RGBA, 0x000000ff);
         backend.endApplyBatch();
         int darkNav = ((ColorDrawable) navView.getBackground()).getColor();
-        check(lightNav != darkNav && darkNav == 0xFF141218,
-            "chrome:root theme flip recolors chrome:nav through coalesced batch flush");
+        check(lightNav != darkNav && darkNav == 0xFF141218, "theme flip recolors nav");
         backend.destroyView(510);
         backend.destroyView(509);
 
-        /* 4. Ordinary box with positive radius + PROP_CLIP=1 keeps BOUNDS clipToOutline. */
-        backend.createView(507, AmProtocol.VIEW_BOX);
-        View clippedBox = backend.getMountedView(507);
+        View clippedBox = mount(507, AmProtocol.VIEW_BOX);
         backend.beginApplyBatch();
         backend.setPropInt(507, AmProtocol.PROP_RADIUS_Q4, 96);
         backend.setPropInt(507, AmProtocol.PROP_CLIP, 1);
+        backend.setPropInt(507, AmProtocol.PROP_BORDER_W_Q4, 16);
         backend.endApplyBatch();
-        check(clippedBox.getClipToOutline() && clippedBox.getOutlineProvider() == ViewOutlineProvider.BOUNDS,
-            "ordinary rounded box with PROP_CLIP=1 keeps BOUNDS clipToOutline");
+        check(clippedBox.getClipToOutline() && clippedBox.getOutlineProvider() instanceof RoundRectOutlineProvider
+            && clippedBox.getForeground() instanceof GradientDrawable,
+            "rounded clip with foreground stroke");
         backend.destroyView(507);
+        check(clippedBox.getForeground() == null && !clippedBox.getClipToOutline(), "reset rounded border");
 
-        /* 5. In-place AlienLayoutParams updates real laid-out child bounds on both move & resize. */
-        backend.createView(505, AmProtocol.VIEW_BOX);
-        backend.createView(506, AmProtocol.VIEW_SPACER);
+        AlienLayoutViewGroup parent = (AlienLayoutViewGroup) mount(505, AmProtocol.VIEW_BOX);
+        View child = mount(506, AmProtocol.VIEW_SPACER);
         backend.insertChild(505, 506, 0);
-        AlienLayoutViewGroup parent = (AlienLayoutViewGroup) backend.getMountedView(505);
-        View child = backend.getMountedView(506);
         backend.setFrame(506, 16, 32, 160, 80);
-        parent.measure(View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
-                       View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY));
+        int exact = View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY);
+        parent.measure(exact, exact);
         parent.layout(0, 0, 1000, 1000);
         android.view.ViewGroup.LayoutParams lp1 = child.getLayoutParams();
         check(lp1 instanceof AlienLayoutViewGroup.AlienLayoutParams, "child gets AlienLayoutParams");
-        /* Position-only update uses offsetLeftAndRight/offsetTopAndBottom immediately without reallocation. */
         backend.setFrame(506, 48, 64, 160, 80);
         check(child.getLayoutParams() == lp1
             && child.getLeft() == backend.q4ToPx(48) && child.getTop() == backend.q4ToPx(64)
             && child.getWidth() == backend.q4ToPx(160) && child.getHeight() == backend.q4ToPx(80),
-            "position-only update shifts laid-out child bounds in place");
-        /* Resize mutates AlienLayoutParams in place and requests layout so next measure/layout updates bounds. */
+            "move without resize");
         backend.setFrame(506, 64, 80, 320, 120);
         check(child.getLayoutParams() == lp1 && child.isLayoutRequested(),
-            "resize mutates AlienLayoutParams in place and schedules layout");
-        parent.measure(View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
-                       View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY));
+            "in-place resize requests layout");
+        parent.measure(exact, exact);
         parent.layout(0, 0, 1000, 1000);
         check(child.getLeft() == backend.q4ToPx(64) && child.getTop() == backend.q4ToPx(80)
             && child.getMeasuredWidth() == backend.q4ToPx(320) && child.getMeasuredHeight() == backend.q4ToPx(120)
             && child.getWidth() == backend.q4ToPx(320) && child.getHeight() == backend.q4ToPx(120),
-            "in-place AlienLayoutParams resize produces exact measured & laid-out child bounds");
+            "resize measures and lays out exact bounds");
         backend.removeChild(505, 506);
         backend.destroyView(506);
         backend.destroyView(505);
@@ -519,11 +457,10 @@ public final class BackendReuseTest extends Instrumentation {
         backend.setProfile(AmProtocol.PROFILE_WAVE3_V1);
         backend.setTapListener((node, handler, epoch) -> taps++);
         backend.setLongPressListener((node, handler, epoch) -> longPresses++);
-        backend.createView(1, AmProtocol.VIEW_SPACER);
+        View old = mount(1, AmProtocol.VIEW_SPACER);
         backend.setPropString(1, AmProtocol.PROP_A11Y_LABEL, "old label");
         backend.bindEvent(1, AmProtocol.EV_TAP, 7, 1);
         backend.bindEvent(1, AmProtocol.EV_LONG_PRESS, 9, 1);
-        View old = backend.getMountedView(1);
         long now = SystemClock.uptimeMillis();
         MotionEvent down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 1f, 1f, 0);
         old.dispatchTouchEvent(down);
@@ -531,15 +468,12 @@ public final class BackendReuseTest extends Instrumentation {
         backend.setFrame(1, 0, 0, 320, 160);
         backend.setPropInt(1, AmProtocol.PROP_ANIM_DURATION_MS, 300);
         backend.setPropInt(1, AmProtocol.PROP_TRANSLATE_X_Q4, 160);
-        backend.setPropInt(1, AmProtocol.PROP_OPACITY_Q8, 128);
-        backend.setPropInt(1, AmProtocol.PROP_OPACITY_Q8, 255);
-        backend.setPropInt(1, AmProtocol.PROP_OPACITY_Q8, 96);
+        for (int alpha : new int[]{128, 255, 96}) backend.setPropInt(1, AmProtocol.PROP_OPACITY_Q8, alpha);
         backend.setPropInt(1, AmProtocol.PROP_A11Y_TRAITS, AmProtocol.A11Y_TRAIT_HIDDEN);
         check(old.getContentDescription() == null && old.getAccessibilityDelegate() == null,
             "hiding clears the old accessibility metadata immediately");
         backend.destroyView(1);
-        backend.createView(1, AmProtocol.VIEW_SPACER);
-        reused = backend.getMountedView(1);
+        reused = mount(1, AmProtocol.VIEW_SPACER);
         check(reused == old && !reused.performClick() && !reused.isPressed()
             && reused.getContentDescription() == null && reused.getAccessibilityDelegate() == null
             && reused.getImportantForAccessibility() == View.IMPORTANT_FOR_ACCESSIBILITY_AUTO,

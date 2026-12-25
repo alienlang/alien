@@ -201,6 +201,15 @@ final class AndroidViewChromeStyle {
         }
     }
 
+    // Android draws backgrounds before children and image content. Keep their stroke in a separate foreground.
+    static void clearBorder(NodeRecord rec, AndroidViewTypes.ViewPool pool) {
+        GradientDrawable old = rec.borderDrawable;
+        if (old == null) return;
+        rec.borderDrawable = null;
+        if (rec.view.getForeground() == old) rec.view.setForeground(null);
+        if (pool != null) pool.recycleBgDrawable(old);
+    }
+
     static void applyBackground(NodeRecord rec, AndroidViewTypes.ViewPool pool) {
         int inFlags = (rec.bgDrawable != null ? 2 : 0)
             | (rec.view instanceof ImageView ? 4 : 0)
@@ -212,6 +221,7 @@ final class AndroidViewChromeStyle {
         float rad = Float.intBitsToFloat((int) out[2]);
         int bw = (int) out[3];
         int bc = (int) out[4];
+        if (act != 0 && (act != 3 || bw == 0)) clearBorder(rec, pool);
         if (act == 1 || act == 2) {
             GradientDrawable old = rec.bgDrawable;
             rec.bgDrawable = null;
@@ -232,12 +242,18 @@ final class AndroidViewChromeStyle {
             }
             d.setColor(bgColor);
             d.setCornerRadius(rad);
-            d.setStroke(bw, bc);
-            if (newlyBound) {
-                rec.view.setBackground(d);
-            } else {
-                rec.view.invalidate();
-            }
+            if (bw > 0 && (rec.view instanceof ViewGroup || rec.view instanceof ImageView)) {
+                d.setStroke(0, 0);
+                GradientDrawable edge = rec.borderDrawable;
+                if (edge == null) edge = pool != null ? pool.obtainBgDrawable() : new GradientDrawable();
+                edge.setColor(0);
+                edge.setCornerRadius(rad);
+                edge.setStroke(bw, bc);
+                rec.borderDrawable = edge;
+                if (rec.view.getForeground() != edge) rec.view.setForeground(edge);
+            } else d.setStroke(bw, bc);
+            if (newlyBound) rec.view.setBackground(d);
+            else rec.view.invalidate();
         }
         applyRoundedClip(rec, pool);
     }

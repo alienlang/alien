@@ -109,6 +109,9 @@ public final class AlienTouchHost implements AutoCloseable {
     private boolean canDispatchBackendEvent() { return !turnInProgress && !applyInProgress && !closed; }
 
     private void installBackendListeners() {
+        backend.setNativeEventListener((id, h, code, a, b, payload, ep) -> {
+            if (canDispatchBackendEvent()) sendNativeEvent(id, h, code, a, b, payload, ep);
+        });
         backend.setTapListener((id, h, ep) -> { if (canDispatchBackendEvent()) sendTap(id, h, ep); });
         backend.setScrollListener((id, h, y, vh, vel, ep, gen, inc) -> {
             if (canDispatchBackendEvent()) sendScroll(id, h, y, vh, vel, ep, gen, inc);
@@ -125,6 +128,7 @@ public final class AlienTouchHost implements AutoCloseable {
     }
 
     private void clearBackendListeners() {
+        backend.setNativeEventListener(null);
         backend.setTapListener(null);
         backend.setScrollListener(null);
         backend.setTextChangeListener(null);

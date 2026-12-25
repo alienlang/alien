@@ -2,6 +2,10 @@ package com.alien.touch;
 
 /** Platform view backend abstraction driven by AlienViewReconciler Pass 2. */
 public interface AlienViewBackend {
+    interface NativeEventListener {
+        void onNativeEvent(long nodeId, long handlerId, int eventCode, int arg1U, int arg2, String payload, long epoch);
+    }
+    default void setNativeEventListener(NativeEventListener listener) {}
     interface TapListener          { void onTap(long nodeId, long handlerId, long viewEpoch); }
     interface ScrollListener       { void onScroll(long nodeId, long handlerId, long scrollYQ4, int viewportHQ4, int velocityQ4, long viewEpoch, long scrollGen, long bindIncarnation); }
     interface TextChangeListener   { void onTextChange(long nodeId, long handlerId, String newText, long viewEpoch); }

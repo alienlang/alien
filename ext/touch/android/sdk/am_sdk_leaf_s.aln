@@ -338,7 +338,8 @@
     (ptr-put-i64! out 0 dirty)
     (if (!= (bit-and in_flags 1) 0)
       (let* ((cf i64 (call-leaf am_sdk_s_chrome_flags role))
-             (uses_rc i64 (if (or (!= (bit-and in_flags 4) 0) (!= (bit-and cf 32) 0)) 1 0))
+             ;; A group with PROP_CLIP owns the same rounded outline as images and rounded chrome.
+             (uses_rc i64 (bit-or (bit-and dirty 512) (bit-or (bit-and in_flags 4) (bit-and cf 32))))
              (eff_rad i64 (if (!= uses_rc 0) rad_bits 0))
              (app_rad i64 (bit-and (ptr-load-i64 st 11) 4294967295)))
         (if (= eff_rad app_rad) (return 0))
@@ -1064,13 +1065,17 @@
   (if (= op 4)
     (progn
       (if (or (ptr-null? data) (<= data_len 0)) (return 0))
-      (let ((i i64 0))
+      ;; Segment state: 0 empty, 1 dot, 2 dot-dot, 3 ordinary. Reject C0, DEL and UTF-8 C1 controls.
+      (let ((i i64 0) (seg i64 0) (prev i64 0))
         (while (< i data_len)
           (let ((c i64 (ptr-load-u8 data i)))
-            (if (or (= c 47) (= c 92)) (return 0))
-            (if (and (= c 46) (< (+ i 1) data_len) (= (ptr-load-u8 data (+ i 1)) 46)) (return 0)))
+            (if (or (< c 32) (= c 127) (= c 92) (= c 58) (and (= prev 194) (>= c 128) (< c 160))) (return 0))
+            (if (= c 47)
+              (progn (if (< seg 3) (return 0)) (set! seg 0))
+              (set! seg (if (and (= c 46) (< seg 2)) (+ seg 1) 3)))
+            (set! prev c))
           (set! i (+ i 1)))
-        (return 1))))
+        (return (if (= seg 3) 1 0)))))
   (if (= op 5)
     (progn
       (if (or (ptr-null? data) (ptr-null? out) (<= data_len 2)) (return 0))
@@ -2026,8 +2031,9 @@
     (if (< slot 0)
       (progn
         (if (= version 0) (return -1))
-        ;; 3 scroll, 4 change, 5/6 toggle off/on, 7/8 clear tap (clean/dirty), 9 bind tap.
+        ;; 3 scroll, 4 change, 5/6 toggle off/on, 7/8 clear tap (clean/dirty), 9 bind tap, 10 native.
         (let ((action i64 (cond
+                           ((= kind 18) 10)
                            ((= kind 2) (if (!= handler 0) 9 (if (!= (bit-and flags 4) 0) 8 7)))
                            ((= kind 5) (if (!= handler 0) 6 5))
                            ((and (= kind 6) (!= (bit-and flags 1) 0)) 3)

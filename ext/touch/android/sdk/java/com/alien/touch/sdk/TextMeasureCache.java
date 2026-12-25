@@ -16,6 +16,7 @@ final class TextMeasureCache {
     private static final int CAPACITY = WAYS * BUCKETS;
 
     static final int NODE_WORDS = 36;
+    static final int DIRTY_GROUP_CLIP = 1 << 9;
     static final int TCACHE_WORDS = 3328;
 
     static final int NS_KIND = 0;
@@ -78,6 +79,14 @@ final class TextMeasureCache {
         long[] binds = new long[BIND_WORDS];
         if (gestureOp(binds, 6, 11, 1, 1, 0, 1, null) != 258 || gestureOp(binds, 8, 0, 0, 0, 0, 0, null) != 256) {
             throw new UnsatisfiedLinkError("Incompatible SDK bind plan");
+        }
+        long[] group = new long[NODE_WORDS];
+        group[NS_FLAGS] = NF_HAS_RAD;
+        group[9] = Float.floatToRawIntBits(1f);
+        if (gestureOp(binds, 6, 18, 1, 1, 0, 1, null) != 266
+                || imgAssetOp(utf8("folder/name"), 4, 0, 0, 0, null) != 1
+                || bgClipPlan(group, DIRTY_GROUP_CLIP, 1, new long[5]) != 1) {
+            throw new UnsatisfiedLinkError("Incompatible SDK native, asset or clip plan");
         }
         // A nested active tab must prune its subtree, not restore it or return an untagged zero.
         if (scalarOp(6, 10, 2, 4, 0, 0) != 256) {
