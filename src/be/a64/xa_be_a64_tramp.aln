@@ -803,13 +803,18 @@
           (xa-be-a64-par-fused-chunk-loop (cdr hfuncs) data-kinds funs top-fn prof sv-m fn-lbl-map data-map bclo-tbl
             (xa-be-a64-cmod-reset-code new-mod) nsst target
             jit1 nb-seen nb-acc (car rr) (cdr rr)))))))
-;; Append cross-chunk pure private `def-` candidates `mod-priv` as slot 10 of each fused chunk task vector entry.
-(def- xa-be-a64-fused-tasks-add-priv (tasks (idx i64) (n i64) mod-priv)
-  (if (or (null mod-priv) (fx>= idx n))
+;; Append per-chunk `(cons hot priv-cands)` (apportioning `mod-budget` proportionally to each chunk's hot-loop share
+;; with reserved hot floor `fl` and remainder `pool` so `sum(rooms) <= mod-budget`) as slot 10 of each task vector entry.
+(def- xa-be-a64-fused-tasks-add-priv (tasks (idx i64) (n i64) hot-base priv-cands dm (mod-budget i64) (tot-hw i64) (fl i64) (pool i64) (nchunks i64))
+  (if (or (and (null hot-base) (null priv-cands)) (fx>= idx n))
     tasks
-    (xa-be-a64-fused-tasks-add-priv
-      (vec-set tasks idx (xa-append-fast (vec-ref tasks idx) (list mod-priv)))
-      (fx+ idx 1) n mod-priv)))
+    (let* ((t0 (vec-ref tasks idx))
+           (hot (if (null hot-base) nil
+                  (list (nth 0 hot-base) (nth 1 hot-base) (nth 2 hot-base)
+                    (xa-be-a64-chunk-room (nth 3 t0) dm mod-budget tot-hw fl pool nchunks)))))
+      (xa-be-a64-fused-tasks-add-priv
+        (vec-set tasks idx (xa-append-fast t0 (list (cons hot priv-cands))))
+        (fx+ idx 1) n hot-base priv-cands dm mod-budget tot-hw fl pool nchunks))))
 ;; Filter scanned AST `defs` to small, cap-free, 1-return module-local `def-` helpers eligible for cross-chunk inlining.
 (def- xa-be-a64-small-priv-defs (defs locals acc)
   (if (null defs)
@@ -845,6 +850,93 @@
               (if (fx= (map-len pc) 0)
                 nil
                 (cons pc (xa-be-a64-filter-pc-fns pfns pc nil))))))))))
+;; Adds the functions of `fn-sigs` that the unquoted AST `x` and the pending ASTs `st` name to the set `acc`.
+(def- xa-be-a64-ast-callees (x st fn-sigs acc)
+  (if (and (pairp x) (not (eq (car x) 'quote))) (xa-be-a64-ast-callees (car x) (cons (cdr x) st) fn-sigs acc)
+    (let* ((s (if (symbolp x) (symbol-to-string x) nil)) (a (if (and s (xa-sb-has-p s fn-sigs)) (put acc s t) acc)))
+      (if (null st) a (xa-be-a64-ast-callees (car st) (cdr st) fn-sigs a)))))
+;; AST twin of `xa-air-ipa-loop-depths` over the whole module: call depth (0..6) below the nearest self-recursive def.
+(def- xa-be-a64-ast-loop-depths (ds defs fn-sigs k m)
+  (cond ((pairp ds)
+         (let* ((nm (nth 0 (car ds))) (hit (or (fx= k 0) (equal (get m nm) (fx- k 1))))
+                (cs (if hit (xa-be-a64-ast-callees (nth 4 (car ds)) nil fn-sigs (map)) nil)))
+           (xa-be-a64-ast-loop-depths (cdr ds) defs fn-sigs k
+             (cond ((not hit) m) ((fx= k 0) (if (has cs nm) (put m nm 0) m))
+                   (t (map-fold (lambda (a c _t) (if (has a c) a (put a c k))) m cs))))))
+        ((fx>= k 6) m) (t (xa-be-a64-ast-loop-depths defs defs fn-sigs (fx+ k 1) m))))
+;; Return-signature map `nm -> rets` for all scanned AST defs (matching `xa-air-l-lower-def`).
+(def- xa-be-a64-defs-rets-map (defs fn-sigs acc)
+  (if (null defs) acc
+    (let* ((d (car defs)) (nm (nth 0 d)) (rcc (xa-air-l-rcc-of nm fn-sigs))
+           (rets (if (and (not (null rcc)) (equal (cdr rcc) "f64"))
+                   '("f64")
+                   (xa-air-l-n-vals (xa-air-l-retcnt-capacity (nth 2 d)) nil))))
+      (xa-be-a64-defs-rets-map (cdr defs) fn-sigs (put acc nm rets)))))
+;; Sum bounded AST expression weights (`<= 512` per def) across unique module defs.
+(def- xa-be-a64-defs-weight (defs (acc i64)) -> i64
+  (if (null defs) acc
+    (xa-be-a64-defs-weight (cdr defs) (fx+ acc (xa-air-expr-weight-loop (list (nth 4 (car defs))) 1 512)))))
+;; Hot-loop weight of `defs` under loop-depth map `dm` (depth 0 = 7, ..., depth 6 = 1; cold = 0).
+(def- xa-be-a64-defs-hot-w (defs dm (acc i64)) -> i64
+  (if (null defs) acc
+    (let ((nm (nth 0 (car defs))))
+      (xa-be-a64-defs-hot-w (cdr defs) dm (if (has dm nm) (fx+ acc (fx- 7 (get dm nm))) acc)))))
+;; Total module-wide AIR-H instruction growth budget computed once from unique module AST weight `w-mod`:
+;; 64K for medium modules, tapering down to a 4K cap on huge streamed modules so ELF objects stay safely under 64 MiB.
+(def- xa-be-a64-fused-mod-budget ((w-mod i64)) -> i64
+  (let ((n-est (fxshl w-mod 1)))
+    (if (fx<= n-est 655360)
+      (let* ((r (fx- 655360 n-est)) (r1 (if (fx> r 65536) 65536 r)))
+        (if (fx> r1 16384) r1 16384))
+      (let ((b (fx/ 10737418240 n-est)))
+        (if (fx> b 4096) b 4096)))))
+;; Count fused worker tasks in `tasks[idx..n)` whose `chunk-defs` have positive hot-loop weight under `dm`.
+(def- xa-be-a64-count-hot-chunks (tasks (idx i64) (n i64) dm (acc i64)) -> i64
+  (if (fx>= idx n) acc
+    (xa-be-a64-count-hot-chunks tasks (fx+ idx 1) n dm
+      (if (fx> (xa-be-a64-defs-hot-w (nth 3 (vec-ref tasks idx)) dm 0) 0) (fx+ acc 1) acc))))
+;; Reserve a per-hot-chunk floor `fl <= 64` for `nhot` hot chunks within `mod-budget`, returning `(cons fl pool)`
+;; with `fl * nhot + pool = mod-budget` so `sum(chunk-rooms) <= mod-budget` always holds.
+(def- xa-be-a64-chunk-floor-pool ((mod-budget i64) (nhot i64))
+  (if (or (fx<= mod-budget 0) (fx<= nhot 0)) (cons 0 0)
+    (let* ((f0 (fx/ mod-budget nhot)) (fl (if (fx< f0 64) f0 64)))
+      (cons fl (fx- mod-budget (fx* fl nhot))))))
+;; Apportion `mod-budget` to `chunk-defs` using hot floor `fl` and proportional remainder `pool` of `tot-hw`
+;; (or equal shares across `nchunks` when loop-free), strictly guaranteeing `sum(chunk-rooms) <= mod-budget`.
+(def- xa-be-a64-chunk-room (chunk-defs dm (mod-budget i64) (tot-hw i64) (fl i64) (pool i64) (nchunks i64)) -> i64
+  (cond
+    ((fx<= mod-budget 0) 0)
+    ((fx> tot-hw 0)
+     (let ((hw (xa-be-a64-defs-hot-w chunk-defs dm 0)))
+       (if (fx<= hw 0) 0 (fx+ fl (fx/ (fx* pool hw) tot-hw)))))
+    (t (fx/ mod-budget nchunks))))
+;; Lower non-recursive small defs of `dm` (depth `> 0`) once and retain strictly read-only, data-free, `keep-frames`-safe
+;; inline-eligible callees in a candidate map `nm -> fn`.
+(def- xa-be-a64-hot-small-fns (defs dm st0 dk-pack mod-rets acc)
+  (if (null defs) acc
+    (let* ((d (car defs)) (nm (nth 0 d))
+           (r (if (and (has dm nm) (fx> (get dm nm) 0) (fx< (xa-air-expr-weight-loop (list (nth 4 d)) 1 180) 180))
+                (xa-air-l-lower-def d st0) nil))
+           (fn (if (and r (not (xa-air-err-p (car r))) (null (xa-air-l-st-lifted (cdr r))) (null (xa-air-l-st-datarev (cdr r))))
+                 (cdr (car r)) nil))
+           (ok (and (not (null fn))
+                    (xa-air-opt-h-inline-callee-ok-pack-p fn dk-pack)
+                    (let ((bs (xa-air-fn-blocks fn)))
+                      (xa-air-opt-h-inline-tc-rets-match-p bs 0 (vec-len bs) (xa-air-fn-rets fn) mod-rets)))))
+      (xa-be-a64-hot-small-fns (cdr defs) dm st0 dk-pack mod-rets (if ok (put acc nm fn) acc)))))
+;; Remove this chunk's own function names from read-only foreign candidate map `cm` so own functions are re-screened freshly.
+(def- xa-be-a64-drop-own-cands (funcs cm)
+  (if (null funcs) cm
+    (let ((nm (xa-air-fn-name (car funcs))))
+      (xa-be-a64-drop-own-cands (cdr funcs) (if (has cm nm) (del cm nm) cm)))))
+;; Inline strictly into this chunk's own `funcs` within its apportioned growth room, loops first, seeding `cand-map` /
+;; `rets-map` with read-only foreign candidates from `hot` `(list dm hot-cands mod-rets room)` under `'keep-frames t`.
+(def- xa-be-a64-inline-hot-chunk-on (funcs dk hot on-p)
+  (let ((room (nth 3 hot)))
+    (if (fx<= room 0)
+      (xa-on-ret funcs nil on-p)
+      (let* ((dk1 (put (put (put dk 'keep-frames t) 'air-max (fx+ (xa-air-m4b-fns-insts funcs 0) room)) 'air-hot (nth 0 hot))))
+        (xa-air-opt-h-inline-local-ext-on funcs dk1 (nth 2 hot) (xa-be-a64-drop-own-cands funcs (nth 1 hot)) on-p)))))
 ;; Worker entry point for large programs (>=64 defs): lowers AST defs through AIR to a packed AArch64 chunk
 ;; and streams runtime shaker references, builtin closure refs, and JIT usage flags incrementally.
 (def xa-be-a64-par-fused-chunk (task)
@@ -873,10 +965,11 @@
              (rp (if (and (xa-cmod-o2-p m0a0) (not (xa-cmod-opt-size-p m0a0)))
                    (xa-air-opt-h-inline-priv-chunk-on
                      (xa-air-l-tag-mod-locals hfuncs0 m0a0 top-fn nil)
-                     (put data-kinds 'keep-frames t) mod-priv on-p)
+                     (put data-kinds 'keep-frames t) (cdr mod-priv) on-p)
                    (xa-on-ret hfuncs0 nil on-p)))
-             (hfuncs (xa-on-v rp on-p))
-             (m0a (if (and on-p (not (null (xa-on-e rp on-p)))) (xa-on-cmod-add-ev m0a0 (xa-on-e rp on-p)) m0a0))
+             (rh (if (car mod-priv) (xa-be-a64-inline-hot-chunk-on (xa-on-v rp on-p) (put data-kinds 'keep-frames t) (car mod-priv) on-p) (xa-on-ret (xa-on-v rp on-p) nil on-p)))
+             (hfuncs (xa-on-v rh on-p)) (ev (xa-on-cat (xa-on-e rp on-p) (xa-on-e rh on-p)))
+             (m0a (if (and on-p (not (null ev))) (xa-on-cmod-add-ev m0a0 ev) m0a0))
              (objpfx (cat "_c" (cat (str k) "_")))
              (fn-lbl-map (xa-air-reg-lifted-lams-pfx-loop hfuncs fn-lbl-map0 objpfx 0))
              (m0 (xa-be-a64-cmod-set-data m0a
@@ -1325,8 +1418,9 @@
            (bs (xa-be-a64-obj-pvec-bytes (nth 0 pl) (nth 0 cr) apple-p)))
       (xa-be-a64-obj-encode-chunks (cdr placed) oenv apple-p (cons bs b-acc)
         (nth 1 cr) (nth 2 cr) (nth 3 cr) (nth 4 cr) (nth 5 cr)))))
-;; Emit a relocatable AArch64 ObjBundle from laid-out RT prefix IR `rt-code0` plus packed user code chunks `user-chunks`.
-(def- xa-be-a64-emit-obj-bundle-chunks (rt-code0 user-chunks data-forms0 bss-size0 global-defs tgt-desc opts)
+;; Emit a relocatable AArch64 ObjBundle from RT prefix IR `rt-code0`, packed user chunks `user-chunks`, and trailing
+;; `init-code0` (`xa_init_program`, placed last so `rt_print_backtrace` symbolizes all user frames below it).
+(def- xa-be-a64-emit-obj-bundle-chunks (rt-code0 user-chunks init-code0 data-forms0 bss-size0 global-defs tgt-desc opts)
   (let* ((dsplit (xa-rt-bss-split data-forms0 'lbl 'zeros))
          (data-forms (car dsplit))
          (ubss-sz (cadr dsplit))
@@ -1334,6 +1428,7 @@
          (bss-size (fx+ ubss-base ubss-sz))
          (qs-set (xa-be-a64-qs-roots-set data-forms nil (map)))
          (rt-code (if (fx> (map-len qs-set) 0) (xa-be-a64-qs-rewrite-obj-code rt-code0 qs-set nil) rt-code0))
+         (init-code (if (fx> (map-len qs-set) 0) (xa-be-a64-qs-rewrite-obj-code init-code0 qs-set nil) init-code0))
          (cinfo (xa-be-a64-layout-code-fixpoint rt-code 0 0))
          (rt-end0 (nth 0 cinfo))
          (rt-pad (xa-be-a64-align-pad rt-end0 32))
@@ -1341,8 +1436,13 @@
          (w-rt (nth 2 cinfo))
          (rt-tdefs (xa-be-a64-obj-collect-defs w-rt 'text (nth 1 cinfo) 'func (map) nil))
          (pl (xa-be-a64-obj-place-chunks user-chunks rt-end (nth 1 cinfo) (map) nil nil))
-         (text-lbls (nth 1 pl))
+         (u-end (nth 0 pl))
+         (iinfo (xa-be-a64-layout-code-fixpoint init-code u-end 0))
+         (w-init (nth 2 iinfo))
+         (text-lbls (map-fold (lambda (m k v) (if (has m k) (error (cat "Duplicate AArch64 label: " (str k))) (put m k v)))
+                      (nth 1 pl) (nth 1 iinfo)))
          (u-tdefs (nth 2 pl))
+         (init-tdefs (xa-be-a64-obj-collect-defs w-init 'text (nth 1 iinfo) 'func (map) nil))
          (placed (nth 3 pl))
          (dlay (xa-be-a64-layout-loop data-forms 0 0 nil (map)))
          (data-lbls (cdr dlay))
@@ -1351,16 +1451,19 @@
          (bss-pairs (cons (cons "xa_bss_base" 0) extra-bss))
          (bss-lbls (xa-o2-fwd-alist-to-map bss-pairs (map)))
          (apple-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc)))
-         (rt-res (xa-be-a64-obj-encode-code w-rt 0 text-lbls data-lbls bss-lbls (map) (or apple-p (xa-tgt-alienos-p tgt-desc)) nil nil nil))
+         (no-svc-p (or apple-p (xa-tgt-alienos-p tgt-desc)))
+         (rt-res (xa-be-a64-obj-encode-code w-rt 0 text-lbls data-lbls bss-lbls (map) no-svc-p nil nil nil))
          (rt-pad-b (if (fx> rt-pad 0) (xa-obj-chunks-str (xa-be-a64-push-nops-enc (fxshr rt-pad 2) nil)) ""))
          (ext-set0 (xa-obj-x64-str-set (nth 2 rt-res) (map)))
          (oenv (vec text-lbls data-lbls bss-lbls qs-set))
          (uc-res (xa-be-a64-obj-encode-chunks placed oenv apple-p nil (reverse (nth 1 rt-res)) ext-set0 (reverse (nth 2 rt-res)) (map) nil))
-         (text-bytes (bytes-concat (cons (nth 0 rt-res) (cons rt-pad-b (nth 0 uc-res)))))
-         (all-exts (reverse (nth 3 uc-res)))
-         (dres (xa-be-a64-obj-encode-data data-forms 0 text-lbls data-lbls bss-lbls (nth 2 uc-res) nil nil))
+         (init-res (xa-be-a64-obj-encode-code w-init u-end text-lbls data-lbls bss-lbls (nth 2 uc-res) no-svc-p nil (nth 1 uc-res) (nth 3 uc-res)))
+         (text-bytes (bytes-concat (cons (nth 0 rt-res) (cons rt-pad-b (xa-append-fast (nth 0 uc-res) (list (nth 0 init-res)))))))
+         (all-exts (nth 2 init-res))
+         (ext-set-all (xa-obj-x64-str-set all-exts (map)))
+         (dres (xa-be-a64-obj-encode-data data-forms 0 text-lbls data-lbls bss-lbls ext-set-all nil nil))
          (data-bytes (car dres))
-         (tmap (xa-obj-map-num-trelocs (reverse (nth 1 uc-res)) text-lbls data-lbls (map) nil nil))
+         (tmap (xa-obj-map-num-trelocs (nth 1 init-res) text-lbls data-lbls (map) nil nil))
          (dmap (xa-obj-map-num-drelocs (cdr dres) text-lbls data-lbls (nth 2 tmap) (nth 1 tmap) nil))
          (d-defs (if (xa-be-a64-has-a32-p data-forms)
                    (xa-be-a64-obj-collect-defs data-forms 'data data-lbls 'obj (map) nil)
@@ -1368,11 +1471,12 @@
          (b-defs (xa-be-a64-obj-collect-bss-defs bss-pairs (map) nil))
          (local-defs (xa-append-fast rt-tdefs
                        (xa-append-fast u-tdefs
-                         (xa-append-fast d-defs
-                           (xa-append-fast b-defs
-                             (xa-append-fast (reverse (nth 1 dmap)) (reverse (nth 4 uc-res))))))))
+                         (xa-append-fast init-tdefs
+                           (xa-append-fast d-defs
+                             (xa-append-fast b-defs
+                               (xa-append-fast (reverse (nth 1 dmap)) (reverse (nth 4 uc-res)))))))))
          (resolved-globals (xa-obj-apply-hidden tgt-desc (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil)))
-         (pad-ends (if apple-p (xa-be-a64-collect-pad-ends w-rt 0 nil) nil))
+         (pad-ends (if apple-p (xa-append-fast (xa-be-a64-collect-pad-ends w-rt 0 nil) (xa-be-a64-collect-pad-ends w-init u-end nil)) nil))
          (bundle (xa-obj-mk-bundle "aarch64" (xa-tgt-os tgt-desc) (xa-tgt-obj-fmt tgt-desc)
                    nil "" (xa-be-a64-obj-opt opts 'minos 0) (xa-be-a64-obj-opt opts 'sdk 0)
                    text-bytes data-bytes bss-size (nth 0 tmap) (nth 0 dmap) local-defs resolved-globals all-exts)))
@@ -1388,26 +1492,45 @@
          (fn-lbl-mapp0 (xa-air-add-scan-def-lbls sr fn-lbl-map0))
          (fn-lbl-mapp (if on-p (put fn-lbl-mapp0 '__on-p t) fn-lbl-mapp0))
          (fn-sigs (nth 0 (cdr sr)))
-         (d-sp (xa-air-split-top-defs (nth 1 (cdr sr)) top-fn nil nil))
+         (all-defs (nth 1 (cdr sr)))
+         (d-sp (xa-air-split-top-defs all-defs top-fn nil nil))
          (defs (car d-sp))
          (top-defs (cdr d-sp))
          (n-defs (xa-list-len defs))
          (nworkers 8)
+         (nchunks (if (null top-defs) nworkers (fx+ nworkers 1)))
          (qd (/ n-defs nworkers))
          (rd (mod n-defs nworkers))
          (cmodp (xa-par-preintern-loop (xa-cmod-xcmtops cmod0) (xa-par-preintern-defuns (xa-cmod-xcmfunord cmod0) cmod0)))
          (cmodw (xa-be-a64-cmod-chunk-init cmodp 0))
          (id0 (xa-cmod-xcmid cmodp))
          (sv-m (xa-be-a64-compute-ast-sv-lbls defs fn-sigs fn-lbl-mapp))
-         (mod-priv (xa-be-a64-collect-priv-cands defs cmodp fn-sigs top-fn))
-         (tasks (xa-be-a64-fused-tasks-add-priv
-                  (xa-be-a64-split-fused-chunks-loop defs 0 nworkers qd rd id0 cmodw fn-sigs fn-lbl-mapp top-fn nil sv-m nil)
-                  0 nworkers mod-priv))
+         (dm (if (xa-air-m4b-no-inline-p cmod0 nil) nil (xa-be-a64-ast-loop-depths all-defs all-defs fn-sigs 0 (map))))
+         (mod-rets (if dm (xa-be-a64-defs-rets-map all-defs fn-sigs (map)) nil))
+         (hot-base (if dm
+                     (list dm
+                       (xa-be-a64-hot-small-fns all-defs dm
+                         (xa-air-l-st-set-opts (xa-air-l-mk-st fn-sigs (map) nil 0) t nil nil top-fn)
+                         (xa-air-opt-sroa-inl-kinds-pack (put (map) 'keep-frames t)) mod-rets (map))
+                       mod-rets)
+                     nil))
+         (mod-budget (if dm (xa-be-a64-fused-mod-budget (xa-be-a64-defs-weight all-defs 0)) 0))
+         (tot-hw (if dm (xa-be-a64-defs-hot-w all-defs dm 0) 0))
+         (priv-cands (xa-be-a64-collect-priv-cands defs cmodp fn-sigs top-fn))
+         (raw-tasks (xa-be-a64-split-fused-chunks-loop defs 0 nworkers qd rd id0 cmodw fn-sigs fn-lbl-mapp top-fn nil sv-m nil))
+         (nhot0 (if (and dm (fx> tot-hw 0)) (xa-be-a64-count-hot-chunks raw-tasks 0 nworkers dm 0) 0))
+         (nhot (if (and dm (fx> tot-hw 0) (not (null top-defs)) (fx> (xa-be-a64-defs-hot-w top-defs dm 0) 0)) (fx+ nhot0 1) nhot0))
+         (fp (xa-be-a64-chunk-floor-pool mod-budget nhot))
+         (tasks (xa-be-a64-fused-tasks-add-priv raw-tasks 0 nworkers hot-base priv-cands dm mod-budget tot-hw (car fp) (cdr fp) nchunks))
          (res-vec (pmap-vec xa-be-a64-par-fused-chunk tasks))
+         (top-hot (if (null hot-base) nil
+                    (list (nth 0 hot-base) (nth 1 hot-base) (nth 2 hot-base)
+                      (xa-be-a64-chunk-room top-defs dm mod-budget tot-hw (car fp) (cdr fp) nchunks))))
+         (top-priv (if (and (null top-hot) (null priv-cands)) nil (cons top-hot priv-cands)))
          (top-res (if (null top-defs) nil
                     (xa-be-a64-par-fused-chunk
                       (list nworkers (+ id0 (* (+ nworkers 1) 10000000)) (* (+ nworkers 1) 1000000)
-                            top-defs cmodw fn-sigs fn-lbl-mapp top-fn nil sv-m mod-priv))))
+                            top-defs cmodw fn-sigs fn-lbl-mapp top-fn nil sv-m top-priv))))
          (new-id (+ id0 (* (+ nworkers 2) 10000000)))
          (mres (xa-be-a64-par-merge-fused-res res-vec 0 nworkers cmodp new-id nil nil nil nil
                  (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
@@ -1435,7 +1558,7 @@
                         (xa-obj-a64-jit-roots-otel uses-jit-p otel-p
                           (xa-obj-a64-darwin-main-roots apple-p nil
                             (xa-obj-rt-roots-for-opts cmod2 nil nil (not uses-jit-p) nil ir-refs bclo-flbls)))))
-         (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots nil nil nil nil cmod2 nil)))
+         (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots nil nil nil nil cmod2 t)))
          (link-mode (if uses-jit-p nil (cons 'compact obj-alts)))
          (raw (xa-air-rt-shaken-raw-from-refs-opts td-o u-refs0 extra-roots link-mode nil))
          (rt-mod-data (nth 0 raw))
@@ -1462,7 +1585,7 @@
                         (xa-be-a64-merge-bclos (xa-air-l-cwh-only-dm (map-keys t-refs) bclo-tbl nil)
                           (xa-air-rt-bclo-refs-from-fn-lists nil rt-mod-data modf bclo-tbl)))))
          (code-refs (if uses-jit-p nil (xa-be-a64-add-bclo-flbls bclo-refs bclo-tbl (xa-obj-a64-collect-ref-lbls init-ir pre-init-refs))))
-         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data-shaken-fns-opts modf code-refs nil nil nil) nil))
+         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data-shaken-fns-opts modf code-refs nil nil t) nil))
          (pre-refs (if uses-jit-p nil (xa-obj-a64-collect-ref-lbls udata code-refs)))
          (tramp-base (xa-append-fast
                        (xa-obj-a64-rt-tramps-shaken (or apple-p (xa-tgt-android-p td) (xa-tgt-alienos-p td)) nil uses-jit-p
@@ -1475,7 +1598,7 @@
          (stub-refs (if uses-jit-p nil (xa-obj-a64-collect-ref-lbls pthr-ir (xa-obj-a64-collect-ref-lbls tramp-base pre-refs))))
          (cstubs (if uses-jit-p nil (xa-obj-a64-compact-stubs-live-m obj-alts rt-names-m stub-refs (map) nil)))
          (tramp-ir (xa-append-fast tramp-base cstubs))
-         (rt-code (xa-obj-flatten-irs-rev (list entry-ir tramp-ir pthr-ir (xa-obj-flatten-irs-rev rt-irs nil) init-ir) nil))
+         (rt-code (xa-obj-flatten-irs-rev (list entry-ir tramp-ir pthr-ir (xa-obj-flatten-irs-rev rt-irs nil)) nil))
          (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
          (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
                      (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil td-o minos) rt-data-pal)))
@@ -1485,7 +1608,7 @@
          (data-all (xa-append-fast (car rt-split) udata))
          (opts (list (cons 'lib-p nil) (cons 'lib-pfx "") (cons 'minos (xa-obj-parse-ver minos))
                      (cons 'sdk (xa-obj-parse-ver sdk)) (cons 'bss-lbls (cddr rt-split))))
-         (bundle (xa-obj-mark-ro-ok (xa-be-a64-emit-obj-bundle-chunks rt-code (xa-append-fast u-chunks top-chunks)
+         (bundle (xa-obj-mark-ro-ok (xa-be-a64-emit-obj-bundle-chunks rt-code (xa-append-fast u-chunks top-chunks) init-ir
                                       data-all (cadr rt-split) '("main") td opts)))
          (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) (xa-obj-allowed-exts-td nil td)))
          ;; Fused builds have no debug or shared-runtime post-pass. Stream Mach-O without flattening its regions.
@@ -1499,6 +1622,7 @@
 ;; (`xa-be-a64-collect-priv-cands`, non-shaking so cross-chunk callers keep linking cleanly). `< 4096`-def `-O2` objects
 ;; keep the full whole-module pipeline.
 ;; Returns `(cons 'ok obj-bytes)`, `(cons 'cmod cmod0)` (reusing already-prepared `cmod0` on fallback), or `nil`.
+;; Size is measured on the prepared `cmod0`: one top-level `(module ...)` form can hold thousands of defs.
 ;; Fused parallel AArch64 object build with optional inline opt-notes (`on-p`).
 (def xa-be-a64-obj-try-fused-on (forms td lib-p has-hdr-p pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract on-p) (!io !fs-ro !try !jit)
   (let* ((fs-p (and (pairp o2) (eq (car o2) 'fs)))
@@ -1507,8 +1631,7 @@
          (td8 (if (fx> (xa-list-len td) 8) (nth 8 td) nil)))
     (if (not (and (xa-tgt-a64-p td) (not lib-p) (not has-hdr-p) (not check-p) (not fs-p)
                   (or (null o2-real) (eq o2-real t))
-                  (not (xa-tgt-shared-rt-p td)) (null td8)
-                  (fx>= (xa-list-len forms) min-f)))
+                  (not (xa-tgt-shared-rt-p td)) (null td8)))
       nil
       (let* ((mt-opts (xa-mt-opts-mk-cli td t nil pfx minos sdk (xa-be-a64-cli-lse-p)))
              (cmod0 (xa-xao-cmod-fp-contract-mode

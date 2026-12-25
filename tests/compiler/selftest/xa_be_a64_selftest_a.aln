@@ -2623,3 +2623,96 @@
                      (equal (xa-be-a64-peephole-core-sv-bp3 h3-fsrx -64 nil nil nil nil nil nil -8) h3-fsrx)
                      (equal (xa-be-a64-promote-local-spills h3-pls -64 nil nil) h3-pls))))
     (and h1-ok h2-ok h3-ok)))
+
+;; Build `n` renamed clones of AIR function `w0` (`"w_0"`..`"w_{n-1}"`) prepended to `acc`.
+(def- xa-sweep33-clone-air-fns (w0 (i i64) (n i64) acc)
+  (if (fx>= i n) acc
+    (xa-sweep33-clone-air-fns w0 (fx+ i 1) n (cons (cons 'air-fn (cons (cat "w_" (str i)) (cdr (cdr w0)))) acc))))
+
+;; True when AIR function `fn` has no direct `call` to `callee`.
+(def- xa-sweep33-no-call-p (fn (callee str)) -> bool
+  (let* ((bs (xa-air-fn-blocks fn)) (cs (xa-air-ipa-loop-call-blks bs 0 (vec-len bs) (map))))
+    (not (has cs callee))))
+
+;; Lookup AIR function named `nm` in `fns`.
+(def- xa-sweep33-find-fn (fns (nm str))
+  (cond ((null fns) nil) ((equal (xa-air-fn-name (car fns)) nm) (car fns)) (t (xa-sweep33-find-fn (cdr fns) nm))))
+
+;; Pin both `tailcall` and `tailcall.u` depth propagation (`xa-air-ipa-loop-depths`) and budgeted priority inlining:
+;; cold bloaters precede `twork`/`tuwork` under an 8-inst budget so `twork` and `tuwork` inline `leaf` ONLY via depth 2.
+(def xa-sweep33-obj-tc-depths ()
+  (let* ((cold (lambda ((k i64)) -> str
+                 (cat "(func cold_" (str k) " ((x i64)) -> (i64) (attrs (effects 0)) (block e ((x i64)) "
+                      "(= (a i64) (call (sym leaf) x)) (= (b i64) (call (sym leaf) a)) (ret b))) ")))
+         (txt (cat "(air-module m "
+                   "(func sink ((x i64)) -> (i64) (attrs (effects read write) noinline) (block e ((x i64)) (ret x))) "
+                   "(func leaf ((x i64)) -> (i64) (attrs (effects 0)) (block e ((x i64)) "
+                   "(= (a i64) (l.add x (i 1))) (= (b i64) (l.add a (i 2))) (= (c i64) (l.add b (i 3))) (= (d i64) (l.add c (i 4))) (ret d))) "
+                   (cold 0) (cold 1) (cold 2) (cold 3) (cold 4)
+                   "(func hot ((x i64)) -> (i64) (attrs (effects read write)) "
+                   "(block e ((x i64)) (jump lp x)) "
+                   "(block lp ((i i64)) (attrs loop-header) (= (a i64) (call (sym tfwd) i)) (= (b i64) (call (sym tufwd) a)) "
+                   "(= (c b1) (l.lt b (i 10))) (br c lp ex)) (block ex () (ret b))) "
+                   "(func tfwd ((x i64)) -> (i64) (attrs (effects read write)) (block e ((x i64)) (= (s i64) (call (sym sink) x)) (tailcall (sym twork) s))) "
+                   "(func tufwd ((x i64)) -> (i64) (attrs (effects read write)) (block e ((x i64)) (= (s i64) (call (sym sink) x)) (tailcall.u (sym tuwork) s))) "
+                   "(func twork ((x i64)) -> (i64) (attrs (effects read write)) (block e ((x i64)) (= (s i64) (call (sym sink) x)) (= (r i64) (call (sym leaf) s)) (ret r))) "
+                   "(func tuwork ((x i64)) -> (i64) (attrs (effects read write)) (block e ((x i64)) (= (s i64) (call (sym sink) x)) (= (r i64) (call (sym leaf) s)) (ret r))))"))
+         (pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((fns (xa-air-mod-funcs (cdr pr)))
+             (dm (xa-air-ipa-loop-depths fns fns 0 (map)))
+             (ceil (fx+ (xa-air-m4b-fns-insts fns 0) 8))
+             (out (xa-on-v (xa-air-opt-h-inline-local-fns-on fns (put (put (map) 'keep-frames t) 'air-max ceil) nil) nil))
+             (tw (xa-sweep33-find-fn out "twork")) (tuw (xa-sweep33-find-fn out "tuwork")))
+        (list (get dm "twork") (get dm "tuwork")
+              (and (not (null tw)) (xa-sweep33-no-call-p tw "leaf"))
+              (and (not (null tuw)) (xa-sweep33-no-call-p tuw "leaf")))))))
+
+;; Build `n` chained `l.add` AIR instructions for `xa-sweep33-obj-devirt-cap`.
+(def- xa-sweep33-add-chain ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (xa-sweep33-add-chain (fx+ i 1) n
+      (cat acc "(= (v" (str (fx+ i 1)) " i64) (l.add " (if (fx= i 0) "x" (cat "v" (str i))) " (i 1))) "))))
+
+;; Pin budgeted inlining + tail-call devirtualization ceiling on 23,000 cold tail-wrappers (`post <= ceil`).
+(def xa-sweep33-obj-devirt-cap ()
+  (let* ((adds (xa-sweep33-add-chain 0 30 ""))
+         (txt (cat "(air-module m "
+                   "(func leaf ((x i64)) -> (i64) (attrs (effects 0)) (block e ((x i64)) (= (r i64) (l.add x (i 1))) (ret r))) "
+                   "(func w0 ((x i64)) -> (i64) (attrs (effects 0)) (block e ((x i64)) " adds "(tailcall (sym leaf) v30))))"))
+         (pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((fs0 (xa-air-mod-funcs (cdr pr)))
+             (leaf (car fs0)) (w0 (nth 1 fs0))
+             (fns (cons leaf (xa-sweep33-clone-air-fns w0 0 23000 nil)))
+             (pre (xa-air-m4b-fns-insts fns 0))
+             (ceil (xa-air-opt-h-inline-max fns 1))
+             (out (xa-on-v (xa-air-opt-h-inline-local-fns-on fns (put (put (map) 'keep-frames t) 'air-max ceil) nil) nil))
+             (post (xa-air-m4b-fns-insts out 0)))
+        (list pre post ceil (fx<= post ceil))))))
+
+;; Build `n` dummy AST def entries named `nm` for `xa-be-a64-chunk-room` weight testing.
+(def- xa-sweep33-mk-defs ((nm str) (n i64) acc)
+  (if (fx<= n 0) acc (xa-sweep33-mk-defs nm (fx- n 1) (cons (list nm) acc))))
+
+;; Pin AArch64 proportional chunk room shares strictly `sum(rooms) <= mod-budget` across skewed hot chunks.
+(def xa-sweep33-obj-a64-room-cap ()
+  (let* ((dm (put (put (map) "h0" 0) "h6" 6))
+         (c-big (xa-append-fast (xa-sweep33-mk-defs "h0" 1428 nil) (xa-sweep33-mk-defs "h6" 3 nil)))
+         (c-one (xa-sweep33-mk-defs "h6" 1 nil))
+         (fp1 (xa-be-a64-chunk-floor-pool 4096 2))
+         (r1a (xa-be-a64-chunk-room c-big dm 4096 10000 (car fp1) (cdr fp1) 8))
+         (r1b (xa-be-a64-chunk-room c-one dm 4096 10000 (car fp1) (cdr fp1) 8))
+         (s1 (fx+ r1a r1b))
+         (c-big2 (xa-append-fast (xa-sweep33-mk-defs "h0" 1427 nil) (xa-sweep33-mk-defs "h6" 3 nil)))
+         (fp2 (xa-be-a64-chunk-floor-pool 4096 9))
+         (r2a (xa-be-a64-chunk-room c-big2 dm 4096 10000 (car fp2) (cdr fp2) 9))
+         (r2b (xa-be-a64-chunk-room c-one dm 4096 10000 (car fp2) (cdr fp2) 9))
+         (s2 (fx+ r2a (fx* 8 r2b)))
+         (fp3 (xa-be-a64-chunk-floor-pool 100 4))
+         (r3a (xa-be-a64-chunk-room (xa-sweep33-mk-defs "h0" 1 nil) dm 100 10 (car fp3) (cdr fp3) 8))
+         (r3b (xa-be-a64-chunk-room c-one dm 100 10 (car fp3) (cdr fp3) 8))
+         (s3 (fx+ r3a (fx* 3 r3b))))
+    (list (and (fx<= s1 4096) (fx>= r1a 64) (fx>= r1b 64)) s1
+          (and (fx<= s2 4096) (fx>= r2a 64) (fx>= r2b 64)) s2
+          (and (fx<= s3 100) (fx>= r3a 25) (fx>= r3b 25)) s3)))

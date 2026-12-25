@@ -1097,7 +1097,7 @@
     (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))
 ;; AIR-H instruction count of `fn`, the thin budget's size measure (blocks cost nothing there: the straight-line blocks
 ;; an inlined site leaves behind are merged or fall through after legalization).
-(def- xa-air-m4b-fn-insts (fn)
+(def xa-air-m4b-fn-insts (fn)
   (let ((bs (xa-air-fn-blocks fn))) (xa-air-opt-h-inline-count-insts-blks bs 0 (vec-len bs) 0)))
 ;; Summed AIR-H instruction count of `fns`.
 (def xa-air-m4b-fns-insts (fns acc)

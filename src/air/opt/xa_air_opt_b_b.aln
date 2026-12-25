@@ -2910,3 +2910,52 @@
   (if (fx= (map-len ro) 0) ro
     (let ((st (xa-air-ptw-ro-tag-scan fns ro ro (map) nil)))
       (if (null (nth 2 st)) (nth 0 st) (xa-air-ptw-ro-tag-bfs (nth 2 st) (nth 1 st) (nth 0 st))))))
+;; AIR-H instruction ceiling of `fns`, one of `k` equal chunks of a module, under `-O1` inlining: 96K added instructions
+;; for normal modules, capping at 16K for huge (>= 4096-fn) modules and tapering to 1/32 of a 256K+ module.
+(def xa-air-opt-h-inline-max (fns k)
+  (let* ((n0 (xa-air-m4b-fns-insts fns 0)) (n (fx* n0 k))
+         (cap (if (fx>= (fx* (xa-list-len fns) k) 4096) 16384 98304))
+         (r (fx- 262144 n)) (r1 (if (fx> r cap) cap r)) (lo (fxshr n 5)))
+    (fx+ n0 (fx/ (if (fx> r1 lo) r1 lo) k))))
+;; Direct `call`/`call.u` callees of `insts[i..n)` added to `acc`.
+(def- xa-air-ipa-loop-call-insts (insts (i i64) (n i64) acc)
+  (if (fx>= i n) acc
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
+      (xa-air-ipa-loop-call-insts insts (fx+ i 1) n
+        (if (and (or (equal op "call") (equal op "call.u")) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+          (put acc (str (xa-air-v-op-arg1 (car args))) t) acc)))))
+;; Direct `call`/`call.u`/`tailcall`/`tailcall.u` callees of `blocks[b..nb)` added to `acc`.
+(def- xa-air-ipa-loop-call-blks (blocks (b i64) (nb i64) acc)
+  (if (fx>= b nb) acc
+    (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
+           (a1 (xa-air-ipa-loop-call-insts insts 0 (vec-len insts) acc))
+           (term (xa-air-blk-term blk)) (top (if (null term) "" (str (xa-air-term-op term))))
+           (targs (if (null term) nil (xa-air-term-args term)))
+           (a2 (if (and (or (equal top "tailcall") (equal top "tailcall.u")) (pairp targs)
+                        (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+                 (put a1 (str (xa-air-v-op-arg1 (car targs))) t) a1)))
+      (xa-air-ipa-loop-call-blks blocks (fx+ b 1) nb a2))))
+;; Call depth (0..6) of the functions of `fns` below the nearest loop, absent when cold: the order a tight budget serves.
+(def xa-air-ipa-loop-depths (fs fns k m)
+  (cond ((pairp fs)
+         (let* ((nm (xa-air-fn-name (car fs))) (bs (xa-air-fn-blocks (car fs))) (nb (vec-len bs)))
+           (xa-air-ipa-loop-depths (cdr fs) fns k
+             (cond ((fx= k 0) (if (xa-air-ptw-has-loop-p bs 0 nb) (put m nm 0) m)) ((not (equal (get m nm) (fx- k 1))) m)
+                   (t (map-fold (lambda (a c _t) (if (has a c) a (put a c k))) m (xa-air-ipa-loop-call-blks bs 0 nb (map))))))))
+        ((fx>= k 6) m) (t (xa-air-ipa-loop-depths fns fns (fx+ k 1) m))))
+;; Inline into the callers at loop depth `k` of `dm`, charging each caller's full delta from pre-pass `fns` through
+;; devirtualized `dfns` and inlining against `room`, keeping pre-pass `fn` when over budget; rejected growth costs
+;; ceil(d/8) to bound pass work.
+(def xa-air-opt-h-inline-room-loop (dfns0 dfns orig fns cands fix-m dm k room acc chg snap on-p ev)
+  (if (null fns)
+    (let ((out (if chg (reverse acc) orig)))
+      (if (or (fx>= k 7) (fx<= room 0)) (xa-on-ret out ev on-p)
+        (xa-air-opt-h-inline-room-loop dfns0 dfns0 out out cands fix-m dm (fx+ k 1) room nil nil snap on-p ev)))
+    (let* ((fn (car fns)) (dfn (car dfns)) (nm (xa-air-fn-name fn)) (hit (fx= k (if (has dm nm) (get dm nm) 7)))
+           (try-p (and hit (fx> room 0)))
+           (r (if try-p (xa-air-opt-h-inline-fn-on dfn cands fix-m on-p) (xa-on-ret fn nil on-p)))
+           (nf (xa-on-v r on-p)) (d (if (eq nf fn) 0 (fx- (xa-air-m4b-fn-insts nf) (xa-air-m4b-fn-insts fn))))
+           (ok (and try-p (fx<= d room))) (f1 (if ok nf fn))
+           (cost (cond (ok d) ((and try-p (fx> d 0)) (fxshr (fx+ d 7) 3)) (t 0))))
+      (xa-air-opt-h-inline-room-loop dfns0 (cdr dfns) orig (cdr fns) cands fix-m dm k (fx- room cost) (cons f1 acc) (or chg (not (eq f1 fn))) snap on-p
+        (if (and on-p ok (not (eq nf dfn))) (xa-on-emit-spliced-ks (map-keys (xa-on-e r on-p)) nm (map) snap ev) ev)))))

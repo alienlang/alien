@@ -1160,8 +1160,10 @@
                    (xa-be-x64-outline-mvclr-ret-skip rt-irs u-irs mv-skip nil)))
          (exp-sp (if lib-p (xa-obj-x64-split-cz-exp exp-ir) (cons exp-ir nil)))
          (exp-nc (car exp-sp))
-         (cz-irs (cdr exp-sp))
-         (u-stream-irs (if lib-p (xa-append-fast (nth 1 mv-res) cz-irs) nil))
+         ;; `--lib` and very large programs encode user code one function at a time instead of as one instruction list. A
+         ;; program's `xa_init_program` stays last: backtraces symbolize the return addresses below it.
+         (cz-irs (cdr exp-sp)) (stream-p (or lib-p (fx>= (xa-list-len u-irs) 4096)))
+         (u-stream-irs (if stream-p (append (nth 1 mv-res) cz-irs (if lib-p nil (list (xa-norm-insts init-ir)))) nil))
          (u-res (if (null u-stream-irs)
                   (list 0 nil nil nil)
                   (xa-obj-x64-stream-user-irs u-stream-irs u-modes 0 nil nil)))
@@ -1171,10 +1173,8 @@
          (u-roots (nth 3 u-res))
          (u-align (if (fx> u-pos 0) (xa-obj-x64-align-mask-irs u-stream-irs 15) 0))
          (code-all (xa-obj-flatten-irs-rev
-                     (list entry-ir cb-enter-ir exp-nc cb-ir (xa-append-fast tramp-base cstubs) pthr-ir
-                           (xa-obj-flatten-irs-rev (nth 0 mv-res) nil)
-                           (if lib-p nil (xa-obj-flatten-irs-rev (nth 1 mv-res) nil))
-                           (nth 2 mv-res) init-ir)
+                     (append (list entry-ir cb-enter-ir exp-nc cb-ir (xa-append-fast tramp-base cstubs) pthr-ir)
+                             (nth 0 mv-res) (if stream-p nil (nth 1 mv-res)) (list (nth 2 mv-res) (if (eq stream-p lib-p) init-ir nil)))
                      nil))
          (ncode (xa-norm-insts code-all))
          (live-lbls (xa-obj-x64-collect-ref-lbls ncode
