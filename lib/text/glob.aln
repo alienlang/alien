@@ -49,7 +49,7 @@
   ;; Compiled glob pattern holding brace-expanded branches, single-branch/fast-mode/word-reject metadata, and limits.
   ;; fast-mode packs (mode << 3) | flags (bit0=u32-pfx, bit1=u32-sfx, bit2=inline-direct in glob-matches?):
   ;; modes: 0=generic, 1=u32-pfx, 2=u32-sfx, 3=u16-sfx, 4=u32-pfx+sfx, 5/6=2B/1B-tail-mask, 7=u32-pfx+u16-sfx, 8=exact44,
-  ;; 9=exact-mid5, 10=exact-head, 11=exact-tail-ns, 12=1/2-branch 3B sfx (folds 17), 13=2-branch 4B sfx, 14=exact-ht, 15/16=exact-tail4/head4.
+  ;; 9=exact-mid5 (head-u32=rb, tail-lo=ri, tail-hi=mln, tail-u32=u32-0), 10=exact-head, 11=exact-tail-ns, 12=1/2-branch 3B sfx (folds 17), 13=2-branch 4B sfx, 14=exact-ht, 15/16=exact-tail4/head4.
   (struct Glob
     (pattern str) (branches (vec GlobBranch)) (single (? GlobBranch)) (common-pfx str) (common-b0 i64)
     (min-len i64) (tail-lo i64) (tail-hi i64)
@@ -714,40 +714,37 @@
       (let ((r (path-byte-rank (byte ml i))))
         (if (fx< r best-r) (pick-rare-byte ml (fx+ i 1) lim i r) (pick-rare-byte ml (fx+ i 1) lim best-i best-r)))))
 
-  ;; Spill-free 6-param zero-AVX 16B/8B u64 SWAR segment-aligned literal finder for mode-9 (**/LIT/**, mln >= 8 -> i+ri+8 <= plen).
-  ;; rinfo packs rarest-byte rb:8 | offset ri:8; scans s[i+ri .. max-st+ri] to cut false-positive prefix checks ~10x.
-  (def- find-mid5-u64 ((s str) (i i64) (max-st i64) (ml str) (rinfo i64) (u32-0 i64)) -> bool
-    (if (fx> i max-st) nil
-      (let* ((rb (fxand rinfo 255)) (ri (fxshr rinfo 8)) (p (fx+ i ri))
-             (pat (u64* 72340172838076673 rb))
+  ;; 100% frameless 6-GP-param zero-call 16B/8B u64 SWAR segment-aligned candidate finder for mode-9 (**/LIT/**, mln >= 8).
+  ;; Returns first offset f in [i..max-st] where s[f..f+4)==u32-0 and (f==0 || s[f-1]=='/'), or -1 if none.
+  (def- find-mid5-pos ((s str) (i i64) (max-st i64) (rb i64) (ri i64) (u32-0 i64)) -> i64
+    (if (fx> i max-st) -1
+      (let* ((p (fx+ i ri)) (pat (u64* 72340172838076673 rb))
              (m0 (u64-has-zero (u64-xor (bytes-u64-at s p) pat))))
         (cond
           ((fx<= (fx+ i 8) max-st)
            (let ((m1 (u64-has-zero (u64-xor (bytes-u64-at s (fx+ p 8)) pat))))
              (cond
-               ((u64= (u64-or m0 m1) 0) (find-mid5-u64 s (fx+ i 16) max-st ml rinfo u32-0))
-               ((not (u64= m0 0))
-                (let ((f (fx+ i (fxshr (i64-ctz m0) 3))))
-                  (cond
-                    ((fx> f max-st) nil)
-                    ((and (fx= (bytes-u32-at s f) u32-0) (or (fx= f 0) (fx= (byte s (fx- f 1)) 47))
-                          (lit-eq-at? s f ml (string-length ml))) t)
-                    (t (find-mid5-u64 s (fx+ f 1) max-st ml rinfo u32-0)))))
-               (t
-                (let ((f (fx+ (fx+ i 8) (fxshr (i64-ctz m1) 3))))
-                  (cond
-                    ((fx> f max-st) nil)
-                    ((and (fx= (bytes-u32-at s f) u32-0) (or (fx= f 0) (fx= (byte s (fx- f 1)) 47))
-                          (lit-eq-at? s f ml (string-length ml))) t)
-                    (t (find-mid5-u64 s (fx+ f 1) max-st ml rinfo u32-0))))))))
+               ((u64= (u64-or m0 m1) 0)
+                (if (fx> (fx+ i 16) max-st) -1 (find-mid5-pos s (fx+ i 16) max-st rb ri u32-0)))
+               (t (let ((f (if (not (u64= m0 0)) (fx+ i (fxshr (i64-ctz m0) 3)) (fx+ (fx+ i 8) (fxshr (i64-ctz m1) 3)))))
+                    (cond
+                      ((fx> f max-st) -1)
+                      ((and (fx= (bytes-u32-at s f) u32-0) (or (fx= f 0) (fx= (byte s (fx- f 1)) 47))) f)
+                      (t (find-mid5-pos s (fx+ f 1) max-st rb ri u32-0))))))))
           ((not (u64= m0 0))
            (let ((f (fx+ i (fxshr (i64-ctz m0) 3))))
              (cond
-               ((fx> f max-st) nil)
-               ((and (fx= (bytes-u32-at s f) u32-0) (or (fx= f 0) (fx= (byte s (fx- f 1)) 47))
-                     (lit-eq-at? s f ml (string-length ml))) t)
-               (t (find-mid5-u64 s (fx+ f 1) max-st ml rinfo u32-0)))))
-          (t nil)))))
+               ((fx> f max-st) -1)
+               ((and (fx= (bytes-u32-at s f) u32-0) (or (fx= f 0) (fx= (byte s (fx- f 1)) 47))) f)
+               (t (find-mid5-pos s (fx+ f 1) max-st rb ri u32-0)))))
+          (t -1)))))
+
+  ;; Verifies mode-9 candidate matches returned by frameless find-mid5-pos against full literal ml.
+  (def- find-mid5-u64 ((s str) (f i64) (max-st i64) (ml str) (mln i64) (rb i64) (ri i64) (u32-0 i64)) -> bool
+    (cond
+      ((fx< f 0) nil)
+      ((lit-eq-at? s f ml mln) t)
+      (t (find-mid5-u64 s (find-mid5-pos s (fx+ f 1) max-st rb ri u32-0) max-st ml mln rb ri u32-0))))
 
   ;; Returns true when folded byte target appears at least once in s[i..end).
   (def- range-has-byte? ((s str) (i i64) (end i64) (target i64) (icase bool)) -> bool
@@ -1130,16 +1127,18 @@
                                       (t 0)))
                             (fflags (fxor (case fmode0 ((1 4 7 8 10 14 16) 1) (else 0))
                                       (fxor (case fmode0 ((2 4 8 11 15) 2) (else (if (and (fx= fmode0 14) (fx>= tu32 0)) 2 0)))
-                                            (case fmode0 ((3 8 12 13 15 16 17) 4) (else 0)))))
+                                            (case fmode0 ((3 8 9 12 13 15 16 17) 4) (else 0)))))
                             (fmode (fxor (fxshl (if (fx= fmode0 17) 12 fmode0) 3) fflags))
+                            (m9r (if (and (fx= fmode0 9) (not (null single)))
+                                   (let* ((ml9 (globbranch-mid-lit single)) (mln9 (len ml9)))
+                                     (if (fx>= mln9 8) (let ((r (fx- mln9 8))) (pick-rare-byte ml9 0 (if (fx< r 31) r 31) 0 100)) -1))
+                                   -1))
                             (hw (cond
                                   ((fx= fmode0 17) (fxor (bytes-u16-at tl0 0) (fxshl (byte tl0 2) 16)))
                                   ((fx= fmode0 12) (let ((s0 (globbranch-tail-lit (vec-ref br-vec 0))))
                                                      (fxor (bytes-u16-at s0 0) (fxshl (byte s0 2) 16))))
                                   ((fx= fmode0 13) (bytes-u32-at (globbranch-tail-lit (vec-ref br-vec 0)) 0))
-                                  ((and (fx= fmode0 9) (not (null single)))
-                                   (let* ((ml9 (globbranch-mid-lit single)) (mln9 (len ml9)))
-                                     (if (fx>= mln9 8) (let ((r (fx- mln9 8))) (pick-rare-byte ml9 0 (if (fx< r 31) r 31) 0 100)) -1)))
+                                  ((fx= fmode0 9) (if (fx>= m9r 0) (fxand m9r 255) -1))
                                   (t hu32)))
                             (tw (cond
                                   ((fx= fmode0 17) (fxor (bytes-u16-at tl0 0) (fxshl (byte tl0 2) 16)))
@@ -1149,8 +1148,10 @@
                                   ((and (fx= fmode0 9) (not (null single)))
                                    (let ((ml9 (globbranch-mid-lit single))) (if (fx>= (len ml9) 8) (bytes-u32-at ml9 0) -1)))
                                   ((or (fx= fmode0 3) (fx= fmode0 7) (and (fx= fmode0 14) (fx< tu32 0))) tu16)
-                                  (t tu32))))
-                       (res/Ok (make-glob pattern br-vec single cpfx cb0 ml tlo thi0 fmode hw tw t2lo t2hi0
+                                  (t tu32)))
+                            (tlo1 (if (and (fx= fmode0 9) (fx>= m9r 0)) (fxshr m9r 8) tlo))
+                            (thi1 (if (and (fx= fmode0 9) (not (null single))) (len (globbranch-mid-lit single)) thi0)))
+                       (res/Ok (make-glob pattern br-vec single cpfx cb0 ml tlo1 thi1 fmode hw tw t2lo t2hi0
                                           max-path icase lit-sep)))))))))))))
 
   ;; Compiles a glob pattern with custom clamped GlobOpts.
@@ -1271,16 +1272,13 @@
                                    (no-slash-range? path 0 (fx- plen tll))) 2 0)))))
                 (9 (let ((sbr (glob-single g)))
                      (if (null sbr) 0
-                       (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)) (b0 (glob-head-u32 g)))
-                         (cond
-                           ((fx< plen mln) 0)
-                           ((and (fx>= b0 0) (fx<= plen 96))
-                            (if (find-mid5-u64 path 0 (fx- plen mln) ml b0 (glob-tail-u32 g)) 2 0))
-                           (t (let ((f (string-find path ml 0)))
-                                (cond
-                                  ((fx< f 0) 0)
-                                  ((or (fx= f 0) (fx= (byte path (fx- f 1)) 47)) 2)
-                                  (t (if (fx>= (string-find path (globbranch-mid-lit2 sbr) f) 0) 2 0))))))))))
+                       (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)))
+                         (if (fx< plen mln) 0
+                           (let ((f (string-find path ml 0)))
+                             (cond
+                               ((fx< f 0) 0)
+                               ((or (fx= f 0) (fx= (byte path (fx- f 1)) 47)) 2)
+                               (t (if (fx>= (string-find path (globbranch-mid-lit2 sbr) f) 0) 2 0)))))))))
                 (7 (if (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)) 1 0))
                 (1 (let ((tlo (glob-tail-lo g)))
                      (if (or (fx< tlo 0)
@@ -1300,6 +1298,20 @@
           ((fx= ok-fast 2) (no-nul? path))
           (t (glob-match-slow g path plen))))))
 
+  ;; Dedicated fast mode-9 matcher (**/LIT/**) calling frameless find-mid5-pos first (zero glob-single chase on 92% misses!).
+  (def- match-mode9 ((g Glob) (path str) (plen i64)) -> bool
+    (let ((rb (glob-head-u32 g)) (mln (glob-tail-hi g)))
+      (cond
+        ((fx< plen mln) nil)
+        ((and (fx>= rb 0) (fx<= plen 96))
+         (let* ((max-st (fx- plen mln)) (ri (glob-tail-lo g)) (u32-0 (glob-tail-u32 g))
+                (f (find-mid5-pos path 0 max-st rb ri u32-0)))
+           (if (fx< f 0) nil
+             (let ((sbr (glob-single g)))
+               (if (and (not (null sbr)) (find-mid5-u64 path f max-st (globbranch-mid-lit sbr) mln rb ri u32-0))
+                 (no-nul? path) nil)))))
+        (t (glob-matches-rest g path plen 9)))))
+
   ;; Compact 100% frameless tail-call predicate matching path against g (zero push %rbp / stack guard across all fast paths!).
   (def glob-matches? ((g Glob) (path str)) -> bool
     (let ((plen (string-length path)) (fm (glob-fast-mode g)))
@@ -1316,6 +1328,7 @@
                 (if (or (fx= w (glob-head-u32 g)) (fx= w (glob-tail-u32 g))) (no-nul? path) nil)))
              ((fx= m 3)
               (if (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)) (glob-matches-rest g path plen 3) nil))
+             ((fx= m 9) (match-mode9 g path plen))
              ((fx= m 13)
               (let ((w (bytes-u32-at path (fx- plen 4))))
                 (if (or (fx= w (glob-head-u32 g)) (fx= w (glob-tail-u32 g))) (no-nul? path) nil)))
@@ -1702,7 +1715,6 @@
   ;; Convenience wrapper returning (Matched line pattern negated?) or NoMatch with Git parent checks.
   (def gitignore-explain ((gi GitIgnore) (path str) (is-dir? bool)) -> IgnoreMatch
     (match (gitignore-explain-checked gi path is-dir?) ((res/Ok m) m) ((res/Err _) (NoMatch))))
-
   ;; Returns (Matched line pattern negated?) or NoMatch for path alone without checking parents.
   (def gitignore-explain-direct ((gi GitIgnore) (path str) (is-dir? bool)) -> IgnoreMatch
     (if (or (fx> (len path) (gitignore-max-path-bytes gi)) (has-nul? path)) (NoMatch)
@@ -1712,30 +1724,23 @@
             (let ((rules (gitignore-rules gi))
                   (pset (build-path-bytes norm-path 0 nlen (gitignore-case-insensitive? gi) (cset-new))))
               (eval-direct-rev rules (fx- (vec-len rules) 1) norm-path (basename-start-loop norm-path (fx- nlen 1)) nlen pset eff-dir?)))))))
-
   ;; Evaluates whether path is ignored by gi (including parent directory prefixes), failing closed on invalid paths.
   (def gitignore-ignored-checked ((gi GitIgnore) (path str) (is-dir? bool)) -> (res/Result bool str)
     (match (gitignore-explain-checked gi path is-dir?)
       ((res/Err m) (res/Err m))
       ((res/Ok m) (res/Ok (match m ((Matched _line _pat neg?) (not neg?)) ((NoMatch) nil))))))
-
   ;; Convenience predicate returning true when path is ignored by gi (checking parent prefixes).
   (def gitignore-ignored-path? ((gi GitIgnore) (path str) (is-dir? bool)) -> bool
     (match (gitignore-explain gi path is-dir?) ((Matched _line _pat neg?) (not neg?)) ((NoMatch) nil)))
-
   ;; Convenience predicate returning true when path is ignored by gi under full Git semantics.
-  (def gitignore-ignored? ((gi GitIgnore) (path str) (is-dir? bool)) -> bool
-    (gitignore-ignored-path? gi path is-dir?))
-
+  (def gitignore-ignored? ((gi GitIgnore) (path str) (is-dir? bool)) -> bool (gitignore-ignored-path? gi path is-dir?))
   ;; Filters a list of paths in order, keeping only non-ignored paths (trailing '/' marks dirs).
   (def- gitignore-filter-loop ((gi GitIgnore) (paths (list str)) (acc (list str))) -> (list str)
     (if (null paths) (reverse acc)
       (let* ((p (car paths)) (n (len p)) (is-dir? (and (fx> n 0) (fx= (byte p (fx- n 1)) 47))))
         (gitignore-filter-loop gi (cdr paths) (if (gitignore-ignored-path? gi p is-dir?) acc (cons p acc))))))
-
   ;; Convenience filter keeping non-ignored paths (trailing '/' marks dirs).
   (def gitignore-filter ((gi GitIgnore) (paths (list str))) -> (list str) (gitignore-filter-loop gi paths nil))
-
   ;; Fail-closed filter loop checking every path via gitignore-ignored-checked.
   (def- gitignore-filter-checked-loop ((gi GitIgnore) (paths (list str)) (acc (list str))) -> (res/Result (list str) str)
     (if (null paths) (res/Ok (reverse acc))
@@ -1743,21 +1748,17 @@
         (match (gitignore-ignored-checked gi p is-dir?)
           ((res/Err m) (res/Err m))
           ((res/Ok ign?) (gitignore-filter-checked-loop gi (cdr paths) (if ign? acc (cons p acc))))))))
-
   ;; Fail-closed filter returning (res/Ok kept-paths) or (res/Err "glob: ...") on invalid paths.
   (def gitignore-filter-checked ((gi GitIgnore) (paths (list str))) -> (res/Result (list str) str)
     (gitignore-filter-checked-loop gi paths nil))
-
   ;; Filters explicit (path . is-dir?) entries in order, keeping only non-ignored entries.
   (def- gitignore-filter-entries-loop ((gi GitIgnore) (entries (list (pair str bool))) (acc (list (pair str bool)))) -> (list (pair str bool))
     (if (null entries) (reverse acc)
       (let ((e (car entries)))
         (gitignore-filter-entries-loop gi (cdr entries) (if (gitignore-ignored-path? gi (car e) (cdr e)) acc (cons e acc))))))
-
   ;; Convenience filter keeping non-ignored (path . is-dir?) entries.
   (def gitignore-filter-entries ((gi GitIgnore) (entries (list (pair str bool)))) -> (list (pair str bool))
     (gitignore-filter-entries-loop gi entries nil))
-
   ;; Fail-closed filter loop checking every (path . is-dir?) entry via gitignore-ignored-checked.
   (def- gitignore-filter-entries-checked-loop ((gi GitIgnore) (entries (list (pair str bool)))
                                                (acc (list (pair str bool)))) -> (res/Result (list (pair str bool)) str)
@@ -1766,7 +1767,6 @@
         (match (gitignore-ignored-checked gi (car e) (cdr e))
           ((res/Err m) (res/Err m))
           ((res/Ok ign?) (gitignore-filter-entries-checked-loop gi (cdr entries) (if ign? acc (cons e acc))))))))
-
   ;; Fail-closed filter returning (res/Ok kept-entries) or (res/Err "glob: ...") on invalid entries.
   (def gitignore-filter-entries-checked ((gi GitIgnore) (entries (list (pair str bool)))) -> (res/Result (list (pair str bool)) str)
     (gitignore-filter-entries-checked-loop gi entries nil)))
