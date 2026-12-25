@@ -1402,21 +1402,35 @@
 (def- mk-dir! ((d str)) -> str (!io !fs-ro !exec)
   (progn (check! (cat "mkdir " d) (fx= (at (sh/exec-timeout 15 nil (list "mkdir" "-p" d) "") 0) 0)) d))
 
+;; These probes are not recursive recipes. An inherited jobserver warning can print -w directory banners
+;; before --no-print-directory takes effect, and MAKEFLAGS can re-export command-line cache bypasses.
+(def- make-probe-env ((env (list (pair str (? str))))) -> (list (pair str (? str)))
+  (cons (cons "MAKEFLAGS" nil) (cons (cons "GNUMAKEFLAGS" nil) (cons (cons "MFLAGS" nil) env))))
+
+;; Enable only the private script and module caches for the dry runs and their controls.
+;; Clearing global bypasses must not reactivate the caller's macro or stdlib caches.
+(def- cache-probe-env ((cache str) (modc (? str)) (scratch str)) -> (list (pair str (? str)))
+  (make-probe-env
+    (list (cons "NO_CACHE" nil) (cons "ALIEN_NO_MOD_CACHE" nil) (cons "ALIEN_NO_DERIVED_CACHE" nil) (cons "ALIEN_SCRIPT_NO_CACHE" nil)
+          (cons "ALIEN_NO_MACRO_CACHE" "1") (cons "ALIEN_NO_STDLIB_CACHE" "1")
+          (cons "ALIEN_SCRIPT_CACHE" cache) (cons "ALIEN_MOD_CACHE" modc) (cons "TMPDIR" scratch))))
+
 ;; Sol M1 on the staged real tree: `make -j1 clean all` in ONE invocation exits 0 and recreates .moe_eng_deps.stamp (the parse-time
 ;; publish is deleted by clean); a second `make all` is a STRICT no-op (Sol L1): no recompile or relink, no temp file anywhere
 ;; (the private TMPDIR and the tree directory keep their mtime and ctime), and the aliases, products, and stamp keep both mtime and
 ;; ctime; `make -n all` neither modifies the stamp nor leaves a temp file. Leaves the tree fully built for the checks that follow.
 (def- verify-clean-all ((moe str)) -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((stamp (sh/path-join moe ".moe_eng_deps.stamp"))
-         (ca (sh/exec-timeout 600 nil (append (list "make" "-j1" "-C" moe "clean" "all") (make-overrides)) ""))
+         (tmpd (mk-dir! (sh/path-join (sh/dirname moe) "noop_tmp")))
+         (env (cache-probe-env (sh/path-join (sh/dirname moe) "noop_scripts") nil tmpd))
+         (ca (sh/exec-timeout 600 env (append (list "make" "-j1" "-C" moe "clean" "all") (make-overrides)) ""))
          (_ck (check! (cat "`make -j1 clean all` exits 0 in one invocation: " (at ca 1) (at ca 2)) (fx= (at ca 0) 0)))
          (built (sh/file-p stamp)) (_o (backdate! (list stamp)))
-         (tmpd (mk-dir! (sh/path-join (sh/dirname moe) "noop_tmp")))
          (watch (list moe tmpd stamp (sh/path-join moe "amoe_host_engine.o") (sh/path-join moe "libalien_moe.so")
                       (sh/path-join moe "libalien_moe.a") (sh/path-join moe "libalien_moe_dual.so")
                       (sh/path-join moe "libalien_moe_dual.a")))
          (s0 (stat-mc watch)) (_z (sh/exec-timeout 5 nil (list "sleep" "0.1") ""))
-         (again (sh/exec-timeout 120 (list (cons "TMPDIR" tmpd)) (append (list "make" "-C" moe "all") (make-overrides)) ""))
+         (again (sh/exec-timeout 120 env (append (list "make" "-C" moe "all") (make-overrides)) ""))
          (s1 (stat-mc watch))
          (m-again (nth 1 (sys-stat stamp)))
          (dry (sh/exec-timeout 120 nil (append (list "make" "-n" "-C" moe "all") (make-overrides)) ""))
@@ -1435,7 +1449,7 @@
 ;; Runs `make` with the flags/goals in what in dir d (the staged Makefile plus real toolchain overrides), the script cache at
 ;; cache, the compiler module cache (ALIEN_MOD_CACHE) at modc, and a private TMPDIR; returns the exec result.
 (def- cold-make ((d str) (cache str) (modc str) (scratch str) (what (list str))) -> any (!io !fs-ro !exec)
-  (sh/exec-timeout 120 (list (cons "ALIEN_SCRIPT_CACHE" cache) (cons "ALIEN_MOD_CACHE" modc) (cons "TMPDIR" scratch))
+  (sh/exec-timeout 120 (cache-probe-env cache modc scratch)
                    (append (list "make" "-C" d) what (make-overrides)) ""))
 
 ;; Sol M1 (cold read-only caches): the parse-time walk of `make -n` / `make -q` must neither need nor touch ANY cache. The walker runs
@@ -1473,10 +1487,10 @@
          (same (and (equal s0 s1) (equal (ls-a cold) l0) (equal (ls-a ro1) l1) (equal (ls-a par) lp) (equal (ls-a mo1) lm1)
                     (equal (ls-a mw) lmw) (equal (ls-a scratch) "")))
          (top (ls-a dir))
-         (ctl (sh/exec-in-dir cold (list (cons "ALIEN_SCRIPT_CACHE" ro2) (cons "TMPDIR" scratch))
+         (ctl (sh/exec-in-dir cold (cache-probe-env ro2 nil scratch)
                 (list (sh/path-join (sh/cwd) "build/alien-run") "--lib-dir" (sh/path-join (sh/cwd) "lib") "moe_deps.aln"
                       (sh/path-join (sh/cwd) "lib") "amoe_host_engine.aln") ""))
-         (ctl2 (sh/exec-in-dir cold (list (cons "ALIEN_SCRIPT_CACHE" ro2) (cons "ALIEN_MOD_CACHE" cmod) (cons "TMPDIR" scratch))
+         (ctl2 (sh/exec-in-dir cold (cache-probe-env ro2 cmod scratch)
                  (list (sh/path-join (sh/cwd) "build/alien-run") "--no-cache" "--lib-dir" (sh/path-join (sh/cwd) "lib") "moe_deps.aln"
                        (sh/path-join (sh/cwd) "lib") "amoe_host_engine.aln") ""))
          (_r (sh/exec-timeout 15 nil (list "chmod" "755" ro1 par mo1) "")))
@@ -1512,10 +1526,11 @@
     (check! (cat "the fresh writable ALIEN_MOD_CACHE stayed empty after every `make -n` / `make -q` above, got `" (ls-a mw) "`")
             (and (equal lmw "") (equal (ls-a mw) "")))
     (check! "negative control: the cached runner cannot use the uncreatable script cache path (or it would write there)"
-            (or (equal uid "0") (not (fx= (at ctl 0) 0)) (not (equal (ls-a par) lp))))
+            (or (equal uid "0") (and (fx= (at ctl 0) 1) (has? (at ctl 2) (cat "failed to create cache directory: " ro2)))))
     (check! (cat "negative control: `alien-run --no-cache` ALONE still lets the compiler populate a fresh writable ALIEN_MOD_CACHE "
                  "(so ALIEN_SCRIPT_NO_CACHE=1 is what keeps the dry runs clean): " (at ctl2 2) "`" (ls-a cmod) "`")
-            (or (equal uid "0") (not (equal (ls-a cmod) ""))))
+            (and (fx= (at ctl2 0) 0) (has? (at ctl2 1) "amoe_host_engine.aln")
+                 (or (equal uid "0") (has? (ls-a cmod) ".mc1"))))
     0))
 
 ;; `make clean` after a real build removes every product, including the leaf builder's `moe_plan_leaves.o.sha256` sidecar (an untracked
@@ -1573,16 +1588,23 @@
   (cat "int cudaFree(void *); int cudaStreamCreateWithFlags(void **, unsigned);\n"
        "int main(void){void *s=0; cudaFree(0); return cudaStreamCreateWithFlags(&s,1);}\n"))
 
+;; Read one flags line from the real recipe, never a Make diagnostic or a partial result.
+(def- harness-flags ((moe str) (sd str) (name str)) -> str (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 60 (make-probe-env nil)
+              (list "make" "-s" "--no-print-directory" "-C" moe (cat "print-var-" name) (cat "CUDA_LIB=" sd) "CUDA_LIBS=") ""))
+         (flags (sx/trim (at r 1))))
+    (check! (cat "read Makefile " name ": " (at r 1) (at r 2))
+            (and (fx= (at r 0) 0) (not (equal flags "")) (not (has? flags "\n"))))
+    flags))
+
 ;; Proves test_zero_alloc links libcudart (flags come from the REAL Makefile variable) while libalien_moe.so/.a never do.
 (def- verify-harness-cudart ((dir str) (moe str) (cc str)) -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((sd (sh/path-join dir "stub_cudart")) (_m (sh/exec-timeout 15 nil (list "mkdir" "-p" sd) ""))
          (stub-c (sh/path-join sd "stub.c")) (probe-c (sh/path-join sd "probe.c"))
          (_w1 (write-file stub-c (stub-cudart-src))) (_w2 (write-file probe-c (cudart-probe-src)))
          (r-st (sh/exec-timeout 60 nil (list cc "-shared" "-fPIC" "-Wl,-soname,libcudart.so" stub-c "-o" (sh/path-join sd "libcudart.so")) ""))
-         (mk-za (sh/exec-timeout 60 nil (list "make" "-s" "-C" moe "print-var-ZERO_ALLOC_LDLIBS" (cat "CUDA_LIB=" sd) "CUDA_LIBS=") ""))
-         (mk-gl (sh/exec-timeout 60 nil (list "make" "-s" "-C" moe "print-var-GPU_LDLIBS" (cat "CUDA_LIB=" sd) "CUDA_LIBS=") ""))
-         (mk-src (read-file (sh/path-join moe "Makefile")))
-         (za-flags (sx/trim (at mk-za 1))) (gl-flags (sx/trim (at mk-gl 1))))
+         (za-flags (harness-flags moe sd "ZERO_ALLOC_LDLIBS")) (gl-flags (harness-flags moe sd "GPU_LDLIBS"))
+         (mk-src (read-file (sh/path-join moe "Makefile"))))
     (check! (cat "build stub libcudart.so: " (at r-st 2)) (fx= (at r-st 0) 0))
     (check! "Makefile links test_zero_alloc with $(ZERO_ALLOC_LDLIBS)" (has? mk-src "-o \"$$td/test_zero_alloc\" $(ZERO_ALLOC_LDLIBS)"))
     (check! "ZERO_ALLOC_LDLIBS carries -lcudart plus the CUDA_LIB search path" (and (has? za-flags "-lcudart") (has? za-flags sd)))
