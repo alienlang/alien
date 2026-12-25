@@ -12,7 +12,7 @@ Canonical live doc: [`../audio-dsp.md`](../audio-dsp.md)
 - [`alien-audio-dsp-phase2-design.md`](audio/alien-audio-dsp-phase2-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md`)
 - [`alien-audio-dsp-phase3-design.md`](audio/alien-audio-dsp-phase3-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md`)
 
-## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 32 docs)
+## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 33 docs)
 
 Canonical live doc: [`../internals.md`](../internals.md)
 
@@ -32,6 +32,7 @@ Canonical live doc: [`../internals.md`](../internals.md)
 - [`alien-pgo-design.md`](compiler/alien-pgo-design.md) (formerly `docs/ALIEN-PGO-DESIGN.md`)
 - [`alien-s-freestanding-lean-design.md`](compiler/alien-s-freestanding-lean-design.md) (formerly `docs/ALIEN-S-FREESTANDING-LEAN-DESIGN.md`)
 - [`alien-s-phase3-zero-c.md`](compiler/alien-s-phase3-zero-c.md) (Typed Alien-S Phase 3: stack addresses, FP `call-fn-ptr`, mutable `.bss`/`.data` statics, wide/ML SIMD, `--allow-syscall`, `-Os` ergonomics, and `--allow-priv-isa` kernel/ELF extensions)
+- [`alien-s-phase3-s3-8-os-unlockers.md`](compiler/alien-s-phase3-s3-8-os-unlockers.md) (Typed Alien-S Phase 3, S3-8: array fields, writable trap and `SYSCALL` entry, stack pivots, x86 boot stubs, FPU state transfer, and PCM conversions that unlock the remaining AlienOS and audio C and assembly)
 - [`alien-surface-syntax-design.md`](compiler/alien-surface-syntax-design.md) (Alien-H for humans: standalone Pure-Alien `.alh` <-> `.aln` surface syntax, `ALMAP1` source-mapped diagnostics, Wasm32 playground API, and CLI hook)
 - [`alien-trust-oracle-design.md`](compiler/alien-trust-oracle-design.md) (formerly `docs/ALIEN-TRUST-ORACLE-DESIGN.md`)
 - [`alien-tv-design.md`](compiler/alien-tv-design.md) (formerly `docs/ALIEN-TV-DESIGN.md`)
