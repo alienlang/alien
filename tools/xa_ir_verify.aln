@@ -1212,7 +1212,7 @@
   (case op
     ((cmp-i cmp-i12 cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 cmp-sp cmn-i cmn-i12 cmn-r
       tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr
-      adds-i adds-i12 adds-r subs-i subs-i12 subs-r fcmp-d fcmp-s ccmp-i) t)
+      adds-i adds-i12 adds-r subs-i subs-i12 subs-r fcmp-d fcmp-d0 fcmp-s fcmp-s0 ccmp-i) t)
     (else nil)))
 
 ;; True when AArch64 `op` reads NZCV condition flags.

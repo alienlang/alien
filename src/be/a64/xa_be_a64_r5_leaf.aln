@@ -1253,8 +1253,9 @@
       str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb stp-off
       str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq stp-d-off stp-q-off
       ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
-      fcmp-d fcmp-s fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-dx scvtf-dx
+      fcmp-d fcmp-d0 fcmp-s fcmp-s0 fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-dx scvtf-dx
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd
+      v-fmul-d2e v-fmul-s4e v-fmul-s2e
       ret brk nop yield dmb-ish dmb-osh dmb-ishld dmb-oshld dsb-ish dsb-ishst dsb-sy isb) t)
     (else nil)))
 
@@ -1761,8 +1762,9 @@
         ((case op ((b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
                     cmp-i cmn-i cmp-i12 cmn-i12 cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr ccmp-i
                     tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr nop ret brk yield
-                    fcmp-d fcmp-s fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-dx scvtf-dx
-                    fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd) t) (else nil))
+                    fcmp-d fcmp-d0 fcmp-s fcmp-s0 fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-dx scvtf-dx
+                    fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd
+                    v-fmul-d2e v-fmul-s4e v-fmul-s2e) t) (else nil))
          (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min st rm-mask (cons ins acc) chg))
         ;; Any other store to `x29` or `sp` (`31`), atomic/exclusive store, unknown opcode, or write to `x29` clears `fm`.
         ((or (and (case op ((stur-x str-x stur-w str-w stur-h str-h stur-b str-b stur-d str-d stur-s str-s stur-q str-q
@@ -2463,7 +2465,7 @@
            (xa-be-a64-pp-x16-sxtw-loop rest ref-m nil nil (cons ins acc))))
         ((case op ((bl blr b b-far br ret brk svc hvc smc raw-u32) t) (else nil))
          (xa-be-a64-pp-x16-sxtw-loop rest ref-m nil nil (cons ins acc)))
-        ((case op ((bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far cmp-i cmp-i12 cmn-i cmn-i12 cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr fcmp-d fcmp-s ccmp-i) t) (else nil))
+        ((case op ((bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far cmp-i cmp-i12 cmn-i cmn-i12 cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr fcmp-d fcmp-d0 fcmp-s fcmp-s0 ccmp-i) t) (else nil))
          (xa-be-a64-pp-x16-sxtw-loop rest ref-m cur-key sx-pr (cons ins acc)))
         (t
          (let* ((ud (if (and (null cur-key) (null sx-pr)) 0 (xa-be-a64-peep-live-ud ins 477630463 477626369 nil)))

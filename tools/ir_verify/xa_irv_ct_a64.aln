@@ -800,9 +800,9 @@
 ;; Floating-point scalar/vector mnemonics (variable latency on subnormals and division: a sink on secrets).
 (def xca-float-op-p (op) -> bool
   (case op
-    ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d scvtf-dx fcvtzs-xd
-      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-      v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h
+    ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d scvtf-dx fcvtzs-xd
+      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fcvt-ds fcvt-sd fcvt-sh fcvt-hs
+      v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h
       v-fcvtn-h v-fcvtn2-h v-faddp-d) t)
     (else nil)))
 
@@ -832,7 +832,10 @@
          (a3 (nth 3 ins))
          (a4 (nth 4 ins))
          (ok (case op
-               (v-movi0 (and (fx= al 2) (xca-reg-ok-p a1)))
+               ((v-movi0 fcmp-d0 fcmp-s0) (and (fx= al 2) (xca-reg-ok-p a1)))
+               (v-fmul-d2e (and (fx= al 5) (xca-reg-ok-p a1) (xca-reg-ok-p a2) (xca-reg-ok-p a3) (xca-v-lane-p 64 a4)))
+               ((v-fmul-s4e v-fmul-s2e)
+                (and (fx= al 5) (xca-reg-ok-p a1) (xca-reg-ok-p a2) (xca-imm-ok-p a3 0 15) (xca-v-lane-p 32 a4)))
                ((v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si) (and (fx= al 3) (xca-reg-ok-p a1) (xca-imm-ok-p a2 0 255)))
                ((fmov-dd fmov-ss fmov-dx fmov-sx fmov-xd fmov-xs scvtf-dx fcvtzs-xd
                  fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fsqrt-s fneg-s fabs-s fcvt-ds fcvt-sd fcvt-sh fcvt-hs fcmp-d fcmp-s
@@ -881,10 +884,11 @@
       (v-dup-gpr (list (nth 3 ins)))
       ((v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1 v-sdot-s4) (list (xca-v (nth 1 ins)) (xca-v (nth 2 ins)) (xca-v (nth 3 ins))))
       ((v-sha1su1 v-sha256su0 v-fcvtn2-h v-ins-b1-8) (list (xca-v (nth 1 ins)) (xca-v (nth 2 ins))))
-      ((fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s fcsel-d fcsel-s v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-zip1-d v-zip2-d v-tbl1-16b)
+      ((fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s fcsel-d fcsel-s v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-zip1-d v-zip2-d v-tbl1-16b v-fmul-d2e v-fmul-s4e v-fmul-s2e)
        (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins))))
       ((fmadd-d fmsub-d fmadd-s fmsub-s) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
       ((fcmp-d fcmp-s) (list (xca-v (nth 1 ins)) (xca-v (nth 2 ins))))
+      ((fcmp-d0 fcmp-s0) (list (xca-v (nth 1 ins))))
       ((fmov-dx fmov-sx scvtf-dx) (list (nth 2 ins)))
       ((v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si) nil)
       (else (list (xca-v (nth 2 ins)))))))
@@ -894,7 +898,7 @@
   (let ((op (car ins)))
     (case op
       (v-eor (xca-v (nth (if (fx= (xav-list-len ins) 4) 1 2) ins)))
-      ((fcmp-d fcmp-s) -1)
+      ((fcmp-d fcmp-d0 fcmp-s fcmp-s0) -1)
       ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s) (nth 1 ins))
       ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-orr v-and v-bsl v-fadd v-fsub v-fmul v-fmla v-fmls v-fcmeq v-fcmgt v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv
         v-dup-gpr v-dup-elt v-fdiv v-fsqrt) (xca-v (nth 2 ins)))

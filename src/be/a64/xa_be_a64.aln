@@ -651,6 +651,7 @@
     (frintz-d (xa-be-a64-dproc2-word 509984768 a1 a2 0))
     (fmadd-d (xa-be-a64-dproc3-word 524288000 a1 a2 a3 a4))
     (fcmp-d (xa-be-a64-dproc2-word 509616128 0 a1 a2))
+    (fcmp-d0 (xa-be-a64-dproc2-word 509616136 0 a1 0))
     ;; fcsel Dd, Dn, Dm, cond (0x1E600C00): Dd = cond ? Dn : Dm, reading the NZCV of a preceding fcmp.
     (fcsel-d (xa-be-a64-u32 (fxor (xa-be-a64-dproc2-word 509611008 a1 a2 a3) (fxshl (xa-be-a64-cc-code a4) 12))))
     (fmov-dd (xa-be-a64-dproc2-word 509624320 a1 a2 0))
@@ -666,6 +667,7 @@
     (fneg-s (xa-be-a64-dproc2-word 505495552 a1 a2 0)) (fabs-s (xa-be-a64-dproc2-word 505462784 a1 a2 0))
     (fmadd-s (xa-be-a64-dproc3-word 520093696 a1 a2 a3 a4))
     (fcmp-s (xa-be-a64-dproc2-word 505421824 0 a1 a2))
+    (fcmp-s0 (xa-be-a64-dproc2-word 505421832 0 a1 0))
     (fcsel-s (xa-be-a64-u32 (fxor (xa-be-a64-dproc2-word 505416704 a1 a2 a3) (fxshl (xa-be-a64-cc-code a4) 12))))
     (fmov-ss (xa-be-a64-dproc2-word 505430016 a1 a2 0))
     (fmov-sx (xa-be-a64-dproc2-word 505872384 a1 a2 0))
@@ -826,6 +828,14 @@
     ;; (v-zip2-d vd vn vm) = ZIP2 Vd.2D (= {Vn.D[1], Vm.D[1]}).
     (v-zip1-s4 (xa-be-a64-dproc2-word 1317025792 a1 a2 a3)) (v-zip2-s4 (xa-be-a64-dproc2-word 1317042176 a1 a2 a3))
     (v-zip2-d (xa-be-a64-dproc2-word 1321236480 a1 a2 a3))
+    ;; NEON indexed FP multiply: (v-fmul-d2e vd vn vm idx) idx in 0..1; (v-fmul-{s4e,s2e} vd vn vm idx) vm in 0..15, idx in 0..3.
+    (v-fmul-d2e (xa-be-a64-dproc2-word (fxor 1338019840 (fxshl (xa-be-a64-chk-u a4 1 "fmul d2 idx") 11)) a1 a2 a3))
+    (v-fmul-s4e
+     (let ((rm (xa-be-a64-chk-u a3 15 "fmul s4 rm")) (ix (xa-be-a64-chk-u a4 3 "fmul s4 idx")))
+       (xa-be-a64-dproc2-word (fxor 1333825536 (fxor (fxshl (fxand ix 1) 21) (fxshl (fxshr ix 1) 11))) a1 a2 rm)))
+    (v-fmul-s2e
+     (let ((rm (xa-be-a64-chk-u a3 15 "fmul s2 rm")) (ix (xa-be-a64-chk-u a4 3 "fmul s2 idx")))
+       (xa-be-a64-dproc2-word (fxor 260083712 (fxor (fxshl (fxand ix 1) 21) (fxshl (fxshr ix 1) 11))) a1 a2 rm)))
     ;; 64-bit add with carry: (adcs xd xn xm) sets flags, (adc xd xn xm) does not.
     (adcs (xa-be-a64-dproc2-word 3120562176 a1 a2 a3))
     (adc (xa-be-a64-dproc2-word 2583691264 a1 a2 a3))
@@ -2731,14 +2741,14 @@
         ((stp-pre) (let ((b (nth 3 ins))) (or (equal b 29) (equal b 31))))
         ((str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq stp-d-off stp-q-off
           ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
-          fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d
+          fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d
           fmov-dd fmov-dx scvtf-dx fmov-di fmov-si
-          fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
+          fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
           v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d
           v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
-          v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32
+          v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32
           v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
-          v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4
+          v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b
           v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt) nil)
         (else (let ((d (nth 1 ins))) (or (equal d 29) (equal d 31))))))))
 ;; Rewrite raw callee-saved `x23..x25` restore off `x29` to SP-relative `[sp, #sp_off]` (`0 <= sp_off <= 128`), else nil.

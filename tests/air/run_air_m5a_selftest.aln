@@ -1081,7 +1081,7 @@
 
 ;; Case functions of tests/air_m5a_neon/neon_exec.aln and their output word counts, in "nexp" order.
 (def- neon-cases ()
-  (list (vec "c_press" 62) (vec "c_int" 74) (vec "c_flt" 30)))
+  (list (vec "c_press" 62) (vec "c_int" 74) (vec "c_flt" 30) (vec "c_fmul_elt" 12)))
 
 ;; Raw compare forms for output words k..n-1 of one case: word k of the stack buffer against "nexp" word eoff/8 + k,
 ;; with x19 = its 1-based global index (the exit code on mismatch).
@@ -1112,7 +1112,10 @@
       (list "(label \"_start\")\n(sub-i 31 31 4095)\n(sub-i 31 31 1)\n(add-i 28 31 2048)\n"
             "(adr 20 \"nin\")\n(adr 21 \"nexp\")\n")
       (neon-driver-cases cases 0 1 0 nil)
-      (list "(movz 0 0)\n(b \"exit\")\n(label \"fail\")\n(add-i 0 19 0)\n(label \"exit\")\n(movz 8 93)\n(svc 0)\n"))))
+      (list "(movz 19 250)\n(add-i 5 20 616)\n(ldr-q 0 5 0)\n(ldr-s 1 5 20)\n(v-fmul-s2e 0 0 1 0)\n"
+            "(str-q 0 31 0)\n(ldr-x 3 31 8)\n(cbnz 3 \"fail\")\n"
+            "(movz 19 251)\n(ldr-x 3 31 0)\n(ldr-x 4 21 1376)\n(cmp-r 3 4)\n(bcond \"ne\" \"fail\")\n"
+            "(movz 0 0)\n(b \"exit\")\n(label \"fail\")\n(add-i 0 19 0)\n(label \"exit\")\n(movz 8 93)\n(svc 0)\n"))))
 
 ;; Compile one NEON fixture variant with xa-be-a64-emit-air-raw-elf and run it under qemu-aarch64 (exit 0 = pass).
 (def- neon-exec-one (w comp qemu name src) (!io !fs !exec)

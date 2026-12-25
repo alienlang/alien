@@ -417,12 +417,14 @@
       ((case op
          ((str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq
            ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq stp-d-off ldp-d-off stp-q-off ldp-q-off
-           fcmp-d fcmp-s fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-di fmov-si fmov-dx scvtf-dx
+           fcmp-d fcmp-d0 fcmp-s fcmp-s0 fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-di fmov-si fmov-dx scvtf-dx
            fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-           v-mov v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
-           v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
-           v-orr v-and v-eor v-bsl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt
-           v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8)
+           cnt-8b addv-8b v-mov v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+           v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
+           v-orr v-and v-eor v-bsl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt v-dup-s v-dup-d
+           v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-sxtl v-addp-d v-faddp-d v-rev32
+           v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4
+           v-zip1-d v-zip2-d v-tbl1-16b v-ins-b1-8)
           t)
          (else nil))
        copy-m)
@@ -817,13 +819,21 @@
                                 ldrsh-rx ldr-rb ldrsb-rx str-rx str-rw str-rh str-rb
                                 ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq) t) (else nil))
                      (or (equal r3 29) (equal r3 30))))))
-         ((fmov-di fmov-si v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
-           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s fmov-ss fcvt-ds fcvt-sd fcvt-sh fcvt-hs)
+         ((fmov-di fmov-si v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d fmov-dd
+           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fcvt-ds fcvt-sd fcvt-sh fcvt-hs
+           cnt-8b addv-8b v-mov v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+           v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
+           v-orr v-and v-eor v-bsl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-elt v-dup-s v-dup-d
+           v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-sxtl v-addp-d v-faddp-d v-rev32
+           v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4
+           v-zip1-d v-zip2-d v-tbl1-16b v-ins-b1-8)
           nil)
+         ((stp-d-off ldp-d-off stp-q-off ldp-q-off v-dup-gpr) (or (equal (nth 3 ins) 29) (equal (nth 3 ins) 30)))
          ((ldr-d ldur-d str-d stur-d ldr-s ldur-s str-s stur-s ldr-q ldur-q str-q stur-q)
           (or (equal (nth 2 ins) 29) (equal (nth 2 ins) 30)))
          ((fmov-dx fmov-sx scvtf-dx) (or (equal (nth 2 ins) 29) (equal (nth 2 ins) 30)))
-         ((fmov-xd fmov-xs fcvtzs-xd) (or (equal (nth 1 ins) 29) (equal (nth 1 ins) 30)))
+         ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
+          (or (equal (nth 1 ins) 29) (equal (nth 1 ins) 30)))
          (else (xa-be-a64-peep-args-has-fp-lr-p (cdr ins))))))))
 ;; Scan `xs` for pure zero-call leaf frame elision: exactly one `stp x29,x30; mov x29,sp` prologue (with optional
 ;; empty 16B `sub sp,#16; stur xzr,[x29,#-8]`), matching `ldp x29,x30` epilogue(s), and zero calls or fp/lr/sp uses.
@@ -2478,11 +2488,13 @@
     (cond
       ((and (xa-be-a64-peep-single-gpr-def-p op) (numberp (nth 1 ins)) (fx< (nth 1 ins) 29)) (cat "x" (str (nth 1 ins))))
       ((member op '(fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fmov-dd fmov-dx scvtf-dx fcsel-d ldr-d ldur-d fmov-di fmov-si
-                    fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd ldr-s ldur-s
-                    ldr-q ldur-q ldr-rd ldr-rs ldr-rq cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d
-                    v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8 v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2))
+                    fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs ldr-s ldur-s
+                    ldr-q ldur-q ldr-rd ldr-rs ldr-rq cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-sxtl v-addp-d v-faddp-d v-rev32
+                    v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4
+                    v-zip1-d v-zip2-d v-tbl1-16b v-fmul-d2e v-fmul-s4e v-fmul-s2e v-ins-b1-8 v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2))
        (cat "d" (str (nth 1 ins))))
-      ((member op '(v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr
+      ((eq op 'v-eor) (cat "d" (str (if (numberp (nth 1 ins)) (nth 1 ins) (nth 2 ins)))))
+      ((member op '(v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fmls v-fcmeq v-fcmgt v-orr
                     v-and v-bsl v-addv v-sminv v-smaxv v-dup-gpr v-ushr v-usra v-sshr v-shl v-dup-elt v-fdiv v-fsqrt))
        (cat "d" (str (nth 2 ins))))
       (t ""))))

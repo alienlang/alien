@@ -1600,7 +1600,7 @@
 (def- xav-t2-a64-nowrite-op-p (op) -> bool
   (case op
     ((str-x str-d stur-x stur-d str-w str-h str-b str-q stur-q stp-off stp-d-off stp-pre stp-q-off
-      cmp-r cmp-i cmn-i tst-i tst-r fcmp-d fcmp-s b bcond cbz cbnz tbz tbnz ret br nop dmb dsb isb svc) t)
+      cmp-r cmp-i cmn-i tst-i tst-r fcmp-d fcmp-d0 fcmp-s fcmp-s0 b bcond cbz cbnz tbz tbnz ret br nop dmb dsb isb svc) t)
     (else nil)))
 
 ;; Fallback AArch64 token invalidation: uses exact `xav-a64-fp-dest-mask` for all FP/SIMD ops (including `fsqrt-d`)

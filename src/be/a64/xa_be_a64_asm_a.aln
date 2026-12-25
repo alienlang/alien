@@ -301,7 +301,7 @@
     ((cmp-i cmn-i cmp-i12 cmn-i12 cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr
       tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr
       adds-i subs-i adds-i12 subs-i12 adds-r subs-r
-      fcmp-d fcmp-s bl blr ret svc brk)
+      fcmp-d fcmp-d0 fcmp-s fcmp-s0 bl blr ret svc brk)
      t)
     (else nil)))
 
@@ -692,14 +692,14 @@
       nop yield clrex dmb-ish dmb-osh dmb-ishld dmb-oshld dsb-ish dsb-ishst dsb-sy isb
       mrs-cntvct mrs-tpidr mrs-ctr-el0 mrs-sysreg
       fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s
-      fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd fmov-di fmov-si
-      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s fmov-ss fcvt-ds fcvt-sd fcvt-sh fcvt-hs
+      fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d fmov-dd fmov-di fmov-si
+      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fcvt-ds fcvt-sd fcvt-sh fcvt-hs
       v-mov v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
-      v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
+      v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
       v-orr v-and v-eor v-bsl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-elt
       v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-sxtl
       v-addp-d v-faddp-d v-dup-s v-dup-d cnt-8b addv-8b v-rev32
-      v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4)
+      v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b)
      t)
     ((cmn-i cmp-i12 cmn-i12 ccmp-i tst-bm0 adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl)
      (not (fx= (nth 1 ins) d)))
@@ -778,20 +778,73 @@
         (cons (car ins) (cons rd2 (cdr (cdr ins))))
         nil))))
 
-;; True when `ins` unconditionally overwrites scalar FP register `d` without reading it.
-(def- xa-be-a64-peep-kills-fpr-p (ins d)
+;; True when `ins` unconditionally overwrites FP/NEON register `d` without reading it.
+(def xa-be-a64-peep-kills-fpr-p (ins d)
   (let ((op (car ins)))
     (case op
-      ((fmov-di fmov-si v-fmov-s4 v-fmov-d2 fmov-dx fmov-sx scvtf-dx ldr-d ldur-d ldr-s ldur-s) (equal (nth 1 ins) d))
-      ((fmov-dd fmov-ss fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fsqrt-s fneg-s fabs-s fcvt-ds fcvt-sd)
+      ((fmov-di fmov-si v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-dx fmov-sx scvtf-dx
+        ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq) (equal (nth 1 ins) d))
+      ((ldp-d-off ldp-q-off) (or (equal (nth 1 ins) d) (equal (nth 2 ins) d)))
+      (v-dup-gpr (equal (nth 2 ins) d))
+      ((fmov-dd fmov-ss fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fsqrt-s fneg-s fabs-s fcvt-ds fcvt-sd fcvt-sh fcvt-hs
+        v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-rev32
+        v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 cnt-8b addv-8b)
        (and (equal (nth 1 ins) d) (not (equal (nth 2 ins) d))))
-      ((fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s)
+      ((fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s fcsel-d fcsel-s
+        v-zip1-d v-zip2-d v-tbl1-16b v-fmul-d2e v-fmul-s4e v-fmul-s2e v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4)
        (and (equal (nth 1 ins) d) (not (equal (nth 2 ins) d)) (not (equal (nth 3 ins) d))))
       ((fmadd-d fmsub-d fmadd-s fmsub-s)
        (and (equal (nth 1 ins) d) (not (equal (nth 2 ins) d)) (not (equal (nth 3 ins) d)) (not (equal (nth 4 ins) d))))
+      ((v-dup-elt v-fsqrt v-ushr v-sshr v-shl v-addv v-sminv v-smaxv)
+       (and (equal (nth 2 ins) d) (not (equal (nth 3 ins) d))))
+      ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+        v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt v-orr v-and)
+       (and (equal (nth 2 ins) d) (not (equal (nth 3 ins) d)) (not (equal (nth 4 ins) d))))
       (else nil))))
 
-;; Retarget pure FP producer `(fop rd ...)` directly into `rd2` when followed by `(fmov-dd/ss rd2 rd)` and `rd` is immediately killed.
+;; True when straight-line `ins` definitely does not read FP/NEON register `d` (fails closed on branches/calls/unknown ops).
+(def- xa-be-a64-peep-not-reads-fpr-p (ins d)
+  (let ((op (car ins)))
+    (case op
+      ((mov-rr movz movn movk add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
+        add-r sub-r adds-r subs-r add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
+        and-r orr-r eor-r bic-r orn-r and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
+        and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 ubfm sbfm ror-i32 ror-i64 mvn-r mvn-w neg-r clz rbit rev rev32
+        mul madd msub smulh umulh sdiv udiv udiv32 lslv lsrv asrv rorv rorv32
+        cmp-i cmn-i cmp-i12 cmn-i12 cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr ccmp-i
+        tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr cset csel csinc csinv csneg adr-lbl adr-lbl-add adr-ldr-x adrp-lbl adrp-add-lbl adrp-ldr-lbl
+        ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
+        ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldp-off
+        str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb stp-off nop
+        ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
+        fmov-di fmov-si v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-dx fmov-sx scvtf-dx v-dup-gpr) t)
+      ((str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq fcmp-d0 fcmp-s0) (not (equal (nth 1 ins) d)))
+      ((stp-d-off stp-q-off fcmp-d fcmp-s) (and (not (equal (nth 1 ins) d)) (not (equal (nth 2 ins) d))))
+      ((fmov-dd fmov-ss fmov-xd fmov-xs fcvtzs-xd fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fsqrt-s fneg-s fabs-s
+        fcvt-ds fcvt-sd fcvt-sh fcvt-hs v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-sxtl v-addp-d v-faddp-d
+        v-dup-s v-dup-d v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s v-rev32
+        v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 cnt-8b addv-8b)
+       (not (equal (nth 2 ins) d)))
+      ((fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s fcsel-d fcsel-s
+        v-zip1-d v-zip2-d v-tbl1-16b v-fmul-d2e v-fmul-s4e v-fmul-s2e v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4)
+       (and (not (equal (nth 2 ins) d)) (not (equal (nth 3 ins) d))))
+      ((fmadd-d fmsub-d fmadd-s fmsub-s)
+       (and (not (equal (nth 2 ins) d)) (not (equal (nth 3 ins) d)) (not (equal (nth 4 ins) d))))
+      ((v-dup-elt v-fsqrt v-ushr v-sshr v-shl v-addv v-sminv v-smaxv) (not (equal (nth 3 ins) d)))
+      ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+        v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt v-orr v-and)
+       (and (not (equal (nth 3 ins) d)) (not (equal (nth 4 ins) d))))
+      (else nil))))
+
+;; Prove FP/NEON register `d` is overwritten before being read within `fuel` straight-line instructions.
+(def xa-be-a64-peep-fpr-dead-in-p (xs d fuel)
+  (cond
+    ((or (null xs) (fx<= fuel 0)) nil)
+    ((xa-be-a64-peep-kills-fpr-p (car xs) d) t)
+    ((xa-be-a64-peep-not-reads-fpr-p (car xs) d) (xa-be-a64-peep-fpr-dead-in-p (cdr xs) d (fx- fuel 1)))
+    (t nil)))
+
+;; Retarget pure FP producer `(fop rd ...)` directly into `rd2` when followed by `(fmov-dd/ss rd2 rd)` and `rd` is dead.
 (def xa-be-a64-peep-try-fp-retarget (ins r1)
   (if (not (and (pairp r1) (pairp (cdr r1))))
     nil
@@ -804,9 +857,30 @@
       (if (not ok-mv)
         nil
         (let ((rd (nth 1 ins)) (rd2 (nth 1 mv)) (ms (nth 2 mv)))
-          (if (and (equal ms rd) (not (equal rd2 rd)) (xa-be-a64-peep-kills-fpr-p (car (cdr r1)) rd))
+          (if (and (equal ms rd) (not (equal rd2 rd)) (xa-be-a64-peep-fpr-dead-in-p (cdr r1) rd 8))
             (cons op (cons rd2 (cdr (cdr ins))))
             nil))))))
+
+;; Retarget pure NEON producer directly into `rd2` when followed by `(v-mov rd2 rd)` and `rd` is dead in the suffix.
+(def xa-be-a64-peep-try-v-retarget (ins r1)
+  (if (not (and (pairp r1) (pairp (cdr r1)) (eq (car (car r1)) 'v-mov)))
+    nil
+    (let* ((op (car ins)) (mv (car r1)) (rd2 (nth 1 mv)) (ms (nth 2 mv))
+           (at1 (case op ((v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-sxtl
+                           v-zip1-d v-zip2-d v-tbl1-16b v-fmul-d2e v-fmul-s4e v-fmul-s2e v-rev32
+                           v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2) t)
+                  (else nil)))
+           (at2 (if at1 nil
+                  (case op ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+                             v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fcmeq v-fcmgt v-orr v-and
+                             v-ushr v-sshr v-shl v-dup-elt v-dup-gpr) t)
+                    (else nil)))))
+      (cond
+        ((and at1 (equal ms (nth 1 ins)) (not (equal rd2 ms)) (xa-be-a64-peep-fpr-dead-in-p (cdr r1) ms 8))
+         (cons op (cons rd2 (cdr (cdr ins)))))
+        ((and at2 (equal ms (nth 2 ins)) (not (equal rd2 ms)) (xa-be-a64-peep-fpr-dead-in-p (cdr r1) ms 8))
+         (cons op (cons (nth 1 ins) (cons rd2 (cdr (cdr (cdr ins)))))))
+        (t nil)))))
 
 ;; Fold two consecutive `add-i`/`sub-i` instructions writing GPR `d < 29` when their combined delta fits in `[-4095, 4095]`.
 (def xa-be-a64-peep-fold-add-add (ins ins1)
@@ -1445,17 +1519,87 @@
          ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
            str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-d stur-d str-s stur-s str-q stur-q
            str-rx str-rw str-rh str-rb str-rd str-rs str-rq stp-off stp-d-off stp-q-off
-           v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt
+           cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+           v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt
            v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-dup-elt v-dup-gpr
-           v-dup-s v-dup-d v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8
-           fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmov-dd fmov-ss
-           fcvt-ds fcvt-sd cmp-r cmp-i cmn-i cmp-i12 cmn-i12 tst-r tst-bm fcmp-d fcmp-s) t)
+           v-dup-s v-dup-d v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-sxtl v-rev32
+           v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4
+           v-zip1-d v-zip2-d v-tbl1-16b v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-ins-b1-8
+           fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcsel-d
+           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-dd fmov-ss fmov-di fmov-si fmov-dx fmov-sx scvtf-dx
+           fcvt-ds fcvt-sd fcvt-sh fcvt-hs cmp-r cmp-i cmn-i cmp-i12 cmn-i12 tst-r tst-bm fcmp-d fcmp-d0 fcmp-s fcmp-s0) t)
          (else nil))
        m)
       (t (map)))))
 
-;; Pair adjacent `ldr-rq`/`str-rq` at `[rn, rm0]` and `[rn, rm0 + 16]` into `add-r x16, rn, rm0` + `ldp-q-off`/`stp-q-off`.
-(def- xa-be-a64-peep-try-pair-rq (i0 i1 a16)
+;; Advance tracked `(rn . boff)` currently held in `x16` across one non-paired instruction `ins` (nil on clobber/branch).
+(def- xa-be-a64-peep-x16pr-step (ins x16pr)
+  (if (null x16pr)
+    nil
+    (let ((op (car ins)) (rn (car x16pr)) (bo (cdr x16pr)))
+      (cond
+        ((xa-be-a64-peep-single-gpr-def-p op)
+         (let ((d (nth 1 ins))) (if (or (equal d 16) (equal d rn) (equal d bo)) nil x16pr)))
+        ((eq op 'ldp-off)
+         (let ((d1 (nth 1 ins)) (d2 (nth 2 ins)))
+           (if (or (equal d1 16) (equal d1 rn) (equal d1 bo) (equal d2 16) (equal d2 rn) (equal d2 bo)) nil x16pr)))
+        ((case op
+           ((bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
+             ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
+             str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-d stur-d str-s stur-s str-q stur-q
+             str-rx str-rw str-rh str-rb str-rd str-rs str-rq stp-off stp-d-off stp-q-off
+             cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+             v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt
+             v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-dup-elt v-dup-gpr
+             v-dup-s v-dup-d v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-sxtl v-rev32
+             v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4
+             v-zip1-d v-zip2-d v-tbl1-16b v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-ins-b1-8
+             fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcsel-d
+             fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-dd fmov-ss fmov-di fmov-si fmov-dx fmov-sx scvtf-dx
+             fcvt-ds fcvt-sd fcvt-sh fcvt-hs cmp-r cmp-i cmn-i cmp-i12 cmn-i12 tst-r tst-bm fcmp-d fcmp-d0 fcmp-s fcmp-s0) t)
+           (else nil))
+         x16pr)
+        (t nil)))))
+
+;; Prove GPR `d` is overwritten (or caller-saved scratch reaching `ret`) in straight-line `xs` before any `bl`/`b`/`lbl`.
+(def- xa-be-a64-peep-gpr-dead-nobl-p (xs d fuel)
+  (cond
+    ((or (null xs) (fx<= fuel 0)) nil)
+    (t
+     (let* ((ins (car xs)) (op (car ins)))
+       (cond
+         ((eq op 'lbl) nil)
+         ((xa-be-a64-peep-kills-gpr-p ins d) t)
+         ((and (eq op 'ret) (fx>= d 12) (fx<= d 17)) t)
+         ((xa-be-a64-peep-not-reads-gpr-p ins d) (xa-be-a64-peep-gpr-dead-nobl-p (cdr xs) d (fx- fuel 1)))
+         (t nil))))))
+
+;; Pair 3-insn `(ldr-rq/str-rq rt0 rn rm0 0); (add-i rm1 rm0 16); (ldr-rq/str-rq rt1 rn rm1 0)` into `ldp-q-off`/`stp-q-off`,
+;; dropping `(add-i rm1 ...)` when `rm1` is dead in `tail3` (never across `bl`) and reusing live `x16pr == (rn . rm0)`.
+(def- xa-be-a64-peep-try-pair-rq3 (i0 i1 i2 tail3 x16pr can-clob)
+  (let ((op0 (car i0)) (op1 (car i1)) (op2 (car i2)))
+    (if (not (and (eq op0 op2) (or (eq op0 'ldr-rq) (eq op0 'str-rq)) (fx= (nth 4 i0) 0) (fx= (nth 4 i2) 0)
+                  (eq op1 'add-i) (equal (nth 3 i1) 16)))
+      nil
+      (let* ((ld-p (eq op0 'ldr-rq))
+             (rt0 (nth 1 i0)) (rn0 (nth 2 i0)) (rm0 (nth 3 i0))
+             (rm1 (nth 1 i1)) (rs1 (nth 2 i1))
+             (rt1 (nth 1 i2)) (rn1 (nth 2 i2)) (rm2 (nth 3 i2))
+             (reuse-p (and (pairp x16pr) (fx= (car x16pr) rn0) (fx= (cdr x16pr) rm0))))
+        (if (and (fx= rs1 rm0) (fx= rm2 rm1) (fx= rn0 rn1) (not (fx= rm1 rn0)) (not (fx= rm1 rm0))
+                 (or reuse-p can-clob) (fx>= rn0 0) (fx< rn0 28) (not (fx= rn0 16)) (not (fx= rn0 17))
+                 (fx>= rm0 0) (fx< rm0 28) (not (fx= rm0 16)) (not (fx= rm0 17))
+                 (fx>= rm1 0) (fx< rm1 28) (not (fx= rm1 16)) (not (fx= rm1 17))
+                 (or (not ld-p) (not (fx= rt0 rt1))))
+          (let* ((p-ins (list (if ld-p 'ldp-q-off 'stp-q-off) rt0 rt1 16 0))
+                 (core (if reuse-p (list p-ins) (list (list 'add-r 16 rn0 rm0) p-ins)))
+                 (rm1-dead (xa-be-a64-peep-gpr-dead-nobl-p tail3 rm1 16)))
+            (cons (cons rn0 rm0) (cons (not rm1-dead) (if rm1-dead core (cons i1 core)))))
+          nil)))))
+
+;; Pair adjacent `ldr-rq`/`str-rq` at `[rn, rm0]` and `[rn, rm0 + 16]` into `(add-r 16 rn0 boff)` + `ldp-q-off`/`stp-q-off`,
+;; omitting `(add-r 16 ...)` when `x16pr` proves `x16` already holds `rn0 + boff`. Returns `(cons new-x16pr insns)` or nil.
+(def- xa-be-a64-peep-try-pair-rq (i0 i1 a16 x16pr can-clob)
   (let ((op0 (car i0)) (op1 (car i1)))
     (if (not (and (eq op0 op1) (or (eq op0 'ldr-rq) (eq op0 'str-rq)) (fx= (nth 4 i0) 0) (fx= (nth 4 i1) 0)))
       nil
@@ -1466,28 +1610,37 @@
              (rev (and (not fwd) (has a16 rm0) (equal (get a16 rm0) rm1)))
              (boff (if fwd rm0 rm1))
              (rlo (if fwd rt0 rt1))
-             (rhi (if fwd rt1 rt0)))
-        (if (and (or fwd rev) (fx= rn0 rn1) (fx< rn0 28) (not (fx= rn0 16)) (not (fx= rn0 17)) (fx< boff 28)
-                 (not (fx= boff 16)) (not (fx= boff 17)) (or (not ld-p) (not (fx= rt0 rt1))))
-          (list (list 'add-r 16 rn0 boff) (list (if ld-p 'ldp-q-off 'stp-q-off) rlo rhi 16 0))
+             (rhi (if fwd rt1 rt0))
+             (reuse-p (and (pairp x16pr) (fx= (car x16pr) rn0) (fx= (cdr x16pr) boff))))
+        (if (and (or fwd rev) (or reuse-p can-clob) (fx= rn0 rn1) (fx< rn0 28) (not (fx= rn0 16)) (not (fx= rn0 17))
+                 (fx< boff 28) (not (fx= boff 16)) (not (fx= boff 17)) (or (not ld-p) (not (fx= rt0 rt1))))
+          (let ((p-ins (list (if ld-p 'ldp-q-off 'stp-q-off) rlo rhi 16 0)))
+            (cons (cons rn0 boff) (if reuse-p (list p-ins) (list (list 'add-r 16 rn0 boff) p-ins))))
           nil)))))
 
 ;; Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`),
-;; only when scratch `x16` is proven dead in the suffix (never clobbering live `x16`).
-(def- xa-be-a64-peep-pair-rq-loop (xs a16 x16-ok acc)
+;; reusing live `x16 == rn + boff` when available and otherwise requiring `x16` proven dead without reaching `bl`/ext-`b`.
+(def- xa-be-a64-peep-pair-rq-loop (xs a16 x16-ab x16pr acc)
   (if (null xs)
     (reverse acc)
     (let* ((i0 (car xs))
            (r1 (cdr xs))
+           (is-rq (or (eq (car i0) 'ldr-rq) (eq (car i0) 'str-rq)))
            (tail (if (pairp r1) (cdr r1) nil))
-           (pr (if (and (pairp r1)
-                        (or (xa-be-a64-peep-gpr-dead-in-p tail 16 16)
-                            (xa-be-a64-peep-x16-dead-tail-p tail x16-ok 16)))
-                 (xa-be-a64-peep-try-pair-rq i0 (car r1) a16)
-                 nil)))
+           (can-clob (and is-rq (pairp r1) (xa-be-a64-peep-x16-dead-nobl-p tail x16-ab 128)))
+           (pr (if (and is-rq (pairp r1)) (xa-be-a64-peep-try-pair-rq i0 (car r1) a16 x16pr can-clob) nil)))
       (if (not (null pr))
-        (xa-be-a64-peep-pair-rq-loop tail a16 x16-ok (xa-rev-prepend pr acc))
-        (xa-be-a64-peep-pair-rq-loop r1 (xa-be-a64-peep-a16-step i0 a16) x16-ok (cons i0 acc))))))
+        (xa-be-a64-peep-pair-rq-loop tail a16 x16-ab (car pr) (xa-rev-prepend (cdr pr) acc))
+        (let* ((tail3 (if (pairp tail) (cdr tail) nil))
+               (can-clob3 (and is-rq (pairp tail) (eq (car (car r1)) 'add-i)
+                               (xa-be-a64-peep-x16-dead-nobl-p tail3 x16-ab 128)))
+               (pr3 (if (and is-rq (pairp tail) (eq (car (car r1)) 'add-i))
+                      (xa-be-a64-peep-try-pair-rq3 i0 (car r1) (car tail) tail3 x16pr can-clob3)
+                      nil)))
+          (if (not (null pr3))
+            (xa-be-a64-peep-pair-rq-loop tail3 (if (car (cdr pr3)) (xa-be-a64-peep-a16-step (car r1) a16) a16)
+              x16-ab (car pr3) (xa-rev-prepend (cdr (cdr pr3)) acc))
+            (xa-be-a64-peep-pair-rq-loop r1 (xa-be-a64-peep-a16-step i0 a16) x16-ab (xa-be-a64-peep-x16pr-step i0 x16pr) (cons i0 acc))))))))
 
 ;; True when `ins` is safe to cross while scanning straight-line prologue stores for a dead-init `[x29, off]` overwrite.
 (def- xa-be-a64-peep-fpinit-cross-p (ins off)
@@ -1906,7 +2059,7 @@
                     (let ((r3 (xa-be-a64-peep-pair-ldst-loop-chg r2 r2 fp-only x16-ok x17-ok)))
                       (if (null r3) r2 r3))))))
          (xs3 (if (and (not fp-only) (xa-be-a64-peep-has-rq-p xs2))
-                (xa-be-a64-peep-pair-rq-loop xs2 (map) (not (xa-be-a64-peep-x16-ue-p xs2 nil)) nil)
+                (xa-be-a64-peep-pair-rq-loop xs2 (map) (xa-be-a64-peep-x16-nobl-info xs2) nil nil)
                 xs2))
          (xs4 (if (and (not fp-only) (null acc)) (xa-be-a64-peep-fold-dead-fp-init xs3 nil) xs3)))
     (if (and (not fp-only) (null acc)) (xa-be-a64-peep-merge-epilogues-bp xs4 bp-lbls) xs4)))
@@ -2107,11 +2260,11 @@
         dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr msr-sysreg
         cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i cmp-sp
         tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
-        fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd fmov-dx scvtf-dx
-        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd
+        fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d fmov-dd fmov-dx scvtf-dx
+        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd
         fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
         ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
-        cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl
+        cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl
         v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b
         v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si
         align8 align16 align32 zeros bytes u64 u64-lbl addr)
@@ -2291,11 +2444,11 @@
         ((adr-str-x msr-tpidr msr-sysreg) (if (fx= (cadr ins) 29) t (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
         ((fmov-dx fmov-sx scvtf-dx) (if (fx= (nth 2 ins) 29) t (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
         (v-dup-gpr (if (fx= (nth 3 ins) 29) t (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
-        ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
-          fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s fmov-ss fcvt-ds fcvt-sd
+        ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d fmov-dd
+          fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fcvt-ds fcvt-sd
           fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
           ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
-          cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl
+          cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl
           v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b
           v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si)
          (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm))

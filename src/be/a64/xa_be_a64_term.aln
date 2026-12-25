@@ -1462,7 +1462,7 @@
                  (xa-be-a64-emit-cmp-flags-cc (xa-be-a64-cmp-op-cc (nth 1 m)) nil
                    (nth 0 a0s) (nth 1 a0s) loc-map vmap fr data-map st)
                  (let ((fr0 (xa-be-a64-emit-fcmp-flags a0s valtbl loc-map vmap fr data-map st)))
-                   (cons (nth 1 m) (cdr fr0)))))
+                   (cons (xa-be-a64-fcmp-single-cc (car fr0)) (cdr fr0)))))
          (eff-cc (car cres))
          (st1 (cdr cres)))
     (if (or (eq kt 'f64) (eq kt 'f32))
@@ -2664,6 +2664,19 @@
                 (nth 3 ins)))
        errs
        (cons (cat "invalid NEON lane-move operand at #" (str idx)) errs)))
+    ((fcmp-d0 fcmp-s0)
+     (if (xa-be-a64-chk-reg31-p (nth 1 ins)) errs (cons (cat "invalid fcmp0 operand at #" (str idx)) errs)))
+    (v-fmul-d2e
+     (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-reg31-p (nth 2 ins))
+              (xa-be-a64-chk-reg31-p (nth 3 ins)) (xa-be-a64-chk-v-lane-p 64 (nth 4 ins)))
+       errs
+       (cons (cat "invalid NEON fmul-d2e operand at #" (str idx)) errs)))
+    ((v-fmul-s4e v-fmul-s2e)
+     (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-reg31-p (nth 2 ins))
+              (xa-be-a64-chk-fx-p (nth 3 ins)) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 15)
+              (xa-be-a64-chk-v-lane-p 32 (nth 4 ins)))
+       errs
+       (cons (cat "invalid NEON fmul-se operand at #" (str idx)) errs)))
     (v-movi0
      (if (xa-be-a64-chk-reg31-p (nth 1 ins)) errs (cons (cat "invalid NEON movi operand at #" (str idx)) errs)))
     ((fmov-di fmov-si v-movi-b16 v-fmov-s4 v-fmov-d2)

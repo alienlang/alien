@@ -278,6 +278,109 @@
 ;; Check whether `x16` is ever upward-exposed (read before written) after any label in `xs`.
 (def xa-be-a64-peep-x16-ue-p (xs in-blk) (xa-be-a64-peep-reg-ue-p xs 16 in-blk))
 
+;; Collect every `(lbl L)` defined in `xs` into a map `L -> t`.
+(def- xa-be-a64-peep-x16-nobl-all-lbls (xs m)
+  (if (null xs)
+    m
+    (let ((ins (car xs)))
+      (xa-be-a64-peep-x16-nobl-all-lbls (cdr xs) (if (eq (car ins) 'lbl) (put m (nth 1 ins) t) m)))))
+
+;; Scan `xs` into per-label summaries `(L self-bad . succs)` for `x16` reachability, failing closed on `bl`/`blr`/`br`/ext-`b`/reads.
+(def- xa-be-a64-peep-x16-nobl-scan (xs all-m cur done sbad succs acc)
+  (if (null xs)
+    (if (null cur) acc (cons (cons cur (cons sbad succs)) acc))
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((eq op 'lbl)
+         (let* ((l2 (nth 1 ins))
+                (acc1 (if (null cur) acc
+                        (cons (cons cur (cons sbad (if (or done sbad) succs (cons l2 succs)))) acc))))
+           (xa-be-a64-peep-x16-nobl-scan r1 all-m l2 nil nil nil acc1)))
+        ((or (null cur) done) (xa-be-a64-peep-x16-nobl-scan r1 all-m cur t sbad succs acc))
+        ((or (xa-be-a64-peep-kills-gpr-p ins 16) (eq op 'ret) (eq op 'brk))
+         (xa-be-a64-peep-x16-nobl-scan r1 all-m cur t sbad succs acc))
+        ((or (eq op 'b) (eq op 'b-far))
+         (let ((t0 (nth 1 ins)))
+           (if (has all-m t0)
+             (xa-be-a64-peep-x16-nobl-scan r1 all-m cur t sbad (cons t0 succs) acc)
+             (xa-be-a64-peep-x16-nobl-scan r1 all-m cur t t succs acc))))
+        ((or (eq op 'bcond) (eq op 'bcond-far))
+         (let ((t0 (nth 2 ins)))
+           (if (has all-m t0)
+             (xa-be-a64-peep-x16-nobl-scan r1 all-m cur nil sbad (cons t0 succs) acc)
+             (xa-be-a64-peep-x16-nobl-scan r1 all-m cur t t succs acc))))
+        ((or (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far)
+             (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far))
+         (let ((t0 (nth (if (or (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far)) 3 2) ins)))
+           (if (or (equal (nth 1 ins) 16) (not (has all-m t0)))
+             (xa-be-a64-peep-x16-nobl-scan r1 all-m cur t t succs acc)
+             (xa-be-a64-peep-x16-nobl-scan r1 all-m cur nil sbad (cons t0 succs) acc))))
+        ((xa-be-a64-peep-not-reads-gpr-p ins 16) (xa-be-a64-peep-x16-nobl-scan r1 all-m cur nil sbad succs acc))
+        (t (xa-be-a64-peep-x16-nobl-scan r1 all-m cur t t succs acc))))))
+
+;; Add reverse CFG edges `s -> l` for each `s` in `ss` into `rev-m`.
+(def- xa-be-a64-peep-x16-nobl-add-rev (l ss rev-m)
+  (if (null ss)
+    rev-m
+    (let ((s (car ss)))
+      (xa-be-a64-peep-x16-nobl-add-rev l (cdr ss) (put rev-m s (cons l (get rev-m s)))))))
+
+;; Seed `(list rev-m bad-m wl)` from scanned block summaries `blks` in `O(V + E)`.
+(def- xa-be-a64-peep-x16-nobl-seed (blks rev-m bad-m wl)
+  (if (null blks)
+    (list rev-m bad-m wl)
+    (let* ((b (car blks)) (l (car b)) (sbad (cadr b)) (ss (cddr b)))
+      (if sbad
+        (if (has bad-m l)
+          (xa-be-a64-peep-x16-nobl-seed (cdr blks) rev-m bad-m wl)
+          (xa-be-a64-peep-x16-nobl-seed (cdr blks) rev-m (put bad-m l t) (cons l wl)))
+        (xa-be-a64-peep-x16-nobl-seed (cdr blks) (xa-be-a64-peep-x16-nobl-add-rev l ss rev-m) bad-m wl)))))
+
+;; Push every predecessor in `ps` not yet in `bad-m` onto `wl` and mark it in `bad-m`.
+(def- xa-be-a64-peep-x16-nobl-push (ps bad-m wl)
+  (if (null ps)
+    (cons bad-m wl)
+    (let ((p (car ps)))
+      (if (has bad-m p)
+        (xa-be-a64-peep-x16-nobl-push (cdr ps) bad-m wl)
+        (xa-be-a64-peep-x16-nobl-push (cdr ps) (put bad-m p t) (cons p wl))))))
+
+;; Propagate `x16`-unsafe labels backward along `rev-m` in `O(V + E)` via worklist `wl`.
+(def- xa-be-a64-peep-x16-nobl-wl (wl rev-m bad-m)
+  (if (null wl)
+    bad-m
+    (let ((bw (xa-be-a64-peep-x16-nobl-push (get rev-m (car wl)) bad-m (cdr wl))))
+      (xa-be-a64-peep-x16-nobl-wl (cdr bw) rev-m (car bw)))))
+
+;; Build `(cons all-lbls bad-lbls)` proving which local labels cannot reach a read of `x16`, `bl`/`blr`/`br`, or ext `b`.
+(def xa-be-a64-peep-x16-nobl-info (xs)
+  (let* ((all-m (xa-be-a64-peep-x16-nobl-all-lbls xs (map)))
+         (blks (xa-be-a64-peep-x16-nobl-scan xs all-m nil nil nil nil nil))
+         (sd (xa-be-a64-peep-x16-nobl-seed blks (map) (map) nil)))
+    (cons all-m (xa-be-a64-peep-x16-nobl-wl (nth 2 sd) (nth 0 sd) (nth 1 sd)))))
+
+;; Prove `x16` is dead in `xs` (all paths reach an explicit kill of `x16` or `ret`/`brk` before any `bl`/`blr`/`br`/ext-`b`/read).
+(def xa-be-a64-peep-x16-dead-nobl-p (xs ab fuel)
+  (cond
+    ((null xs) t)
+    ((fx<= fuel 0) nil)
+    (t
+     (let* ((ins (car xs)) (op (car ins)) (all-m (car ab)) (bad-m (cdr ab)))
+       (cond
+         ((or (xa-be-a64-peep-kills-gpr-p ins 16) (eq op 'ret) (eq op 'brk)) t)
+         ((eq op 'lbl) (not (has bad-m (nth 1 ins))))
+         ((or (eq op 'b) (eq op 'b-far)) (and (has all-m (nth 1 ins)) (not (has bad-m (nth 1 ins)))))
+         ((or (eq op 'bcond) (eq op 'bcond-far))
+          (and (has all-m (nth 2 ins)) (not (has bad-m (nth 2 ins)))
+               (xa-be-a64-peep-x16-dead-nobl-p (cdr xs) ab (fx- fuel 1))))
+         ((or (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far)
+              (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far))
+          (let ((t0 (nth (if (or (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far)) 3 2) ins)))
+            (and (not (equal (nth 1 ins) 16)) (has all-m t0) (not (has bad-m t0))
+                 (xa-be-a64-peep-x16-dead-nobl-p (cdr xs) ab (fx- fuel 1)))))
+         ((xa-be-a64-peep-not-reads-gpr-p ins 16) (xa-be-a64-peep-x16-dead-nobl-p (cdr xs) ab (fx- fuel 1)))
+         (t nil))))))
+
 ;; Prove `x16` is dead in straight-line `tail` (assuming `x16-ok-p` proves `x16` is never upward-exposed at any label).
 (def xa-be-a64-peep-x16-dead-tail-p (xs x16-ok-p fuel)
   (cond
@@ -1025,7 +1128,7 @@
           (xa-be-a64-peep-run-r6-g3 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))
          ((add-i sub-i ubfm sbfm)
           (xa-be-a64-peep-run-r6-g4 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))
-         ((ldur-x stur-x and-bm mul and-bm0 ldur-q stur-q cmp-sp cmp-r-asr63 ccmp-i fcmp-d fcmp-s)
+         ((ldur-x stur-x and-bm mul and-bm0 ldur-q stur-q cmp-sp cmp-r-asr63 ccmp-i fcmp-d fcmp-d0 fcmp-s fcmp-s0)
           (xa-be-a64-peep-run-r6-g5 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))
          ((ldr-x bl ret adr-lbl adr-ldr-x cset csel sub-r orr-r and-r eor-r movk adr-lbl-add ldr-rx ldr-w ldur-w ldr-b ldur-b)
           (xa-be-a64-peep-run-r6-g7 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))
@@ -1580,7 +1683,7 @@
                      (qsm1 (cons (cons off rt) qsm0)))
                 (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m nil qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))))
          (t (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m nil nil ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))))
-    ((cmp-sp cmp-r-asr63 ccmp-i fcmp-d fcmp-s)
+    ((cmp-sp cmp-r-asr63 ccmp-i fcmp-d fcmp-d0 fcmp-s fcmp-s0)
      (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt nil mvclr-p edge-m (cons ins acc)))
     (else (xa-be-a64-peep-run-r6-g6 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))))
 
@@ -1607,34 +1710,105 @@
             ((and (eq op 'fmov-dx) (eq arr 'd2)) (list 'v-dup-gpr 'd2 rd src))
             (t nil)))))))
 
-;; Dispatch group 6 of `xa-be-a64-peep-run-r6` covering the `bcond-far cbz-far cbnz-far tbz-far tb...` through `add-r add-r-lsl` arms, split out to
-;; respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g7`.
-(def- xa-be-a64-peep-run-r6-g6 (cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p (edge-m !map) acc ins r1 op slot-m qslot-m fpd1)
+;; Fuse `(v-movi0 rd)` with a following zero-compare (`fcmp-d/s a rd` when `rd` is dead) or redundant `(v-dup-elt arr rd rd 0)`
+;; (including across one intervening `fmov-di/si` on another register so the next `fmov-di + dup` can fuse to `v-fmov`).
+(def- xa-be-a64-peep-try-movi0-fuse (ins r1)
+  (if (not (pairp r1))
+    nil
+    (let* ((rd (nth 1 ins)) (nx (car r1)) (nop (car nx)) (tail (cdr r1)))
+      (cond
+        ((and (or (eq nop 'fcmp-d) (eq nop 'fcmp-s)) (equal (nth 2 nx) rd) (not (equal (nth 1 nx) rd))
+              (xa-be-a64-peep-fpr-dead-in-p tail rd 12))
+         (cons (list (if (eq nop 'fcmp-d) 'fcmp-d0 'fcmp-s0) (nth 1 nx)) tail))
+        ((and (eq nop 'v-dup-elt) (equal (nth 2 nx) rd) (equal (nth 3 nx) rd) (equal (nth 4 nx) 0))
+         (cons ins tail))
+        ((and (or (eq nop 'fmov-di) (eq nop 'fmov-si)) (not (equal (nth 1 nx) rd)) (pairp tail)
+              (eq (car (car tail)) 'v-dup-elt) (equal (nth 2 (car tail)) rd) (equal (nth 3 (car tail)) rd)
+              (equal (nth 4 (car tail)) 0))
+         (cons ins (cons nx (cdr tail))))
+        (t nil)))))
+
+;; Fuse `(v-dup-elt arr vt vs idx); (v-fmul arr vd vn vt)` into single-instruction indexed `v-fmul-{d2e,s4e,s2e}`
+;; preserving exact `(vn, vs[idx])` IEEE-754 operand and NaN-payload order whenever `vt` is overwritten or dead.
+(def- xa-be-a64-peep-try-dup-fmul (ins r1)
+  (if (not (pairp r1))
+    nil
+    (let* ((arr (nth 1 ins)) (vt (nth 2 ins)) (vs (nth 3 ins)) (ix (nth 4 ins))
+           (nx (car r1)))
+      (if (not (and (pairp nx) (eq (car nx) 'v-fmul) (eq (nth 1 nx) arr)
+                    (or (eq arr 'd2) (and (or (eq arr 's4) (eq arr 's2)) (fx<= vs 15)))))
+        nil
+        (let ((vd (nth 2 nx)) (vn (nth 3 nx)) (vm (nth 4 nx)))
+          (if (and (fx= vm vt) (not (fx= vn vt))
+                   (or (fx= vd vt) (xa-be-a64-peep-fpr-dead-in-p (cdr r1) vt 48)))
+            (list (case arr (d2 'v-fmul-d2e) (s4 'v-fmul-s4e) (else 'v-fmul-s2e)) vd vn vs ix)
+            nil))))))
+
+;; FP/NEON dispatch helper for `xa-be-a64-peep-run-r6-g6` (keeps both dispatchers well below the 150-LOC function cap).
+(def- xa-be-a64-peep-run-r6-fp (cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p (edge-m !map) acc ins r1 op slot-m qslot-m fpd1)
   (case op
-    ((bcond-far cbz-far cbnz-far tbz-far tbnz-far)
-     (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))
     ((fmov-dx fmov-sx fmov-di fmov-si)
      (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 1 ins) qslot-m nil)))
            (fd (xa-be-a64-peep-try-fmov-dup ins r1)))
        (if (not (null fd))
          (xa-be-a64-peep-run-r6-u (cdr r1) cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons fd acc))
          (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))))
+    (v-movi0
+     (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 1 ins) qslot-m nil)))
+           (mf (xa-be-a64-peep-try-movi0-fuse ins r1)))
+       (if (not (null mf))
+         (let ((m0 (car mf)) (m-tail (cdr mf)))
+           (if (or (eq (car m0) 'fcmp-d0) (eq (car m0) 'fcmp-s0))
+             (xa-be-a64-peep-run-r6-u m-tail cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt nil mvclr-p edge-m (cons m0 acc))
+             (xa-be-a64-peep-run-r6-u m-tail cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons m0 acc))))
+         (let ((vr (xa-be-a64-peep-try-v-retarget ins r1)))
+           (if (not (null vr))
+             (xa-be-a64-peep-run-r6-u (cons vr (cdr r1)) cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m acc)
+             (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))))))
+    (v-mov
+     (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 1 ins) qslot-m nil))))
+       (if (equal (nth 1 ins) (nth 2 ins))
+         (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m acc)
+         (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))))
     ((ldr-d ldur-d ldr-s ldur-s ldr-q ldr-rd ldr-rs ldr-rq
       fcsel-d fcsel-s scvtf-dx
       fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
-      cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2
-      v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b)
-     (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 1 ins) qslot-m nil))))
-       (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))
+      cnt-8b addv-8b v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi-b16 v-fmov-s4 v-fmov-d2
+      v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b v-fmul-d2e v-fmul-s4e v-fmul-s2e)
+     (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 1 ins) qslot-m nil)))
+           (vr (xa-be-a64-peep-try-v-retarget ins r1)))
+       (if (not (null vr))
+         (xa-be-a64-peep-run-r6-u (cons vr (cdr r1)) cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m acc)
+         (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))))
+    (v-dup-elt
+     (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 2 ins) qslot-m nil)))
+           (df (xa-be-a64-peep-try-dup-fmul ins r1)))
+       (if (not (null df))
+         (xa-be-a64-peep-run-r6-u (cons df (cdr r1)) cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m acc)
+         (let ((vr (xa-be-a64-peep-try-v-retarget ins r1)))
+           (if (not (null vr))
+             (xa-be-a64-peep-run-r6-u (cons vr (cdr r1)) cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m acc)
+             (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))))))
     ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
-      v-eor v-bsl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt)
+      v-eor v-bsl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr)
      (let* ((vd (if (and (eq op 'v-eor) (numberp (nth 1 ins))) (nth 1 ins) (nth 2 ins)))
-            (qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg vd qslot-m nil))))
-       (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))
+            (qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg vd qslot-m nil)))
+            (vr (xa-be-a64-peep-try-v-retarget ins r1)))
+       (if (not (null vr))
+         (xa-be-a64-peep-run-r6-u (cons vr (cdr r1)) cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m acc)
+         (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))))
     ((ldp-d-off ldp-q-off)
      (let* ((qsm0 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 1 ins) qslot-m nil)))
             (qsm1 (if (null qsm0) nil (xa-be-a64-peep-al-del-slot-reg (nth 2 ins) qsm0 nil))))
        (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))
+    (else (xa-be-a64-peep-run-r6-g7 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))))
+
+;; Dispatch group 6 of `xa-be-a64-peep-run-r6` covering the `bcond-far cbz-far cbnz-far tbz-far tb...` through `add-r add-r-lsl` arms, split out to
+;; respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-fp` / `xa-be-a64-peep-run-r6-g7`.
+(def- xa-be-a64-peep-run-r6-g6 (cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p (edge-m !map) acc ins r1 op slot-m qslot-m fpd1)
+  (case op
+    ((bcond-far cbz-far cbnz-far tbz-far tbnz-far)
+     (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))
     (ldp-off
      (let* ((r0 (nth 1 ins))
             (r2 (nth 2 ins))
@@ -1739,7 +1913,7 @@
                     (kt1 (xa-be-a64-peep-kt-for-op op ins d kt (vec-ref cfg 7)))
                     (cs1 (xa-be-a64-peep-csig-kill d cmp-sig)))
                (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 cm1 am1 sm1 qsm1 em1 kt1 cs1 mvclr-p edge-m (cons ins acc))))))))
-    (else (xa-be-a64-peep-run-r6-g7 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))))
+    (else (xa-be-a64-peep-run-r6-fp cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))))
 
 ;; Dispatch group 7 of `xa-be-a64-peep-run-r6` covering the `movk add-i12 sub-i12 adds-i subs-i ad...` through `bl` arms, split out to
 ;; respect the function size cap; it also holds the original fallback.
@@ -2063,11 +2237,11 @@
       ldsetal-x ldsetal-w ldclral-x ldclral-w)
      (fxor (fxor (xa-be-a64-peep-gbit (cadr ins)) (xa-be-a64-peep-gbit (nth 3 ins)))
        (fxshl (xa-be-a64-peep-gbit (nth 2 ins)) 29)))
-    ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
-      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s fmov-ss fcvt-ds fcvt-sd
+    ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d fmov-dd
+      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fcvt-ds fcvt-sd
       fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
       cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si
-      v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
+      v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
       v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b
       v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-elt)
      0)

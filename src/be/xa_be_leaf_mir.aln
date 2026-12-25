@@ -273,7 +273,7 @@
     (if (not (symbolp op)) t
       (case op
         ((bl blr) t)
-        ((lbl nop ret b bcond fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmov-dd fcvt-ds fcvt-sd fmadd-d fmsub-d fcmp-d fcsel-d v-movi0 fmov-di v-rev32 v-and v-orr v-eor v-add v-sub) nil)
+        ((lbl nop ret b bcond fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmov-dd fcvt-ds fcvt-sd fmadd-d fmsub-d fcmp-d fcmp-d0 fcmp-s0 fcsel-d v-movi0 fmov-di v-rev32 v-and v-orr v-eor v-add v-sub) nil)
         ((cbz cbnz tbz tbnz cmp-i cmn-i cmp-i12 cmn-i12 tst-bm tst-bm0 movz movn movk cset adr-ldr-x adr-lbl-add fmov-xd fcvtzs-xd)
          (xa-be-leaf-a64-fp-sp-p (nth 1 ins)))
         ((ccmp-i) (xa-be-leaf-a64-fp-p (nth 1 ins)))
@@ -350,7 +350,7 @@
   (let ((op (if (pairp ins) (car ins) nil)))
     (if (not (symbolp op)) t
       (case op
-        ((lbl nop b bcond fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmov-dd fcvt-ds fcvt-sd fmadd-d fmsub-d fcmp-d fcsel-d
+        ((lbl nop b bcond fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmov-dd fcvt-ds fcvt-sd fmadd-d fmsub-d fcmp-d fcmp-d0 fcmp-s0 fcsel-d
           v-movi0 fmov-di movz movn cset adr-ldr-x adr-lbl-add fmov-xd fcvtzs-xd) nil)
         ((ret) (or (and (fx>= r 0) (fx<= r 7)) (and (fx>= r 19) (fx<= r 30))))
         ((movk cbz cbnz tbz tbnz cmp-i cmn-i cmp-i12 cmn-i12 tst-bm tst-bm0 ccmp-i) (equal (nth 1 ins) r))

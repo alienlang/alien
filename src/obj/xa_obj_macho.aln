@@ -2881,13 +2881,13 @@
 (def xa-fs-a64-op-fp-ext-p (op)
   (case op
     ((fmov-dx fmov-xd fmov-sx fmov-xs fmov-dd fmov-ss fmov-di fmov-si
-      fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fcmp-d fcsel-d
-      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcsel-s
+      fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fcmp-d fcmp-d0 fcsel-d
+      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcmp-s0 fcsel-s
       fcvt-ds fcvt-sd scvtf-dx fcvtzs-xd
       ldr-d str-d ldur-d stur-d ldr-rd str-rd stp-d-off ldp-d-off
       ldr-s str-s ldur-s stur-s ldr-rs str-rs
       ldr-q str-q ldur-q stur-q ldr-rq str-rq stp-q-off ldp-q-off
-      cnt-8b addv-8b v-add v-sub v-mul v-fadd v-fsub v-fmul v-fdiv v-fsqrt
+      cnt-8b addv-8b v-add v-sub v-mul v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt
       v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-orr v-and v-eor v-bsl v-mov
       v-cmeq v-cmgt v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d v-addp-d
       v-addv v-sminv v-smaxv v-dup-elt v-dup-gpr v-dup-s v-dup-d
@@ -2899,9 +2899,9 @@
 (def xa-fs-a64-fp-gpr-ops (ins)
   (let ((op (car ins)))
     (case op
-      ((fmov-dd fmov-ss fmov-di fmov-si fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fcmp-d fcsel-d
-        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcsel-s fcvt-ds fcvt-sd
-        cnt-8b addv-8b v-add v-sub v-mul v-fadd v-fsub v-fmul v-fdiv v-fsqrt
+      ((fmov-dd fmov-ss fmov-di fmov-si fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fcmp-d fcmp-d0 fcsel-d
+        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcmp-s0 fcsel-s fcvt-ds fcvt-sd
+        cnt-8b addv-8b v-add v-sub v-mul v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt
         v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-orr v-and v-eor v-bsl v-mov
         v-cmeq v-cmgt v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d v-addp-d
         v-addv v-sminv v-smaxv v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-zip1-d v-zip2-d) nil)

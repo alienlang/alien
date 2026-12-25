@@ -458,8 +458,8 @@
       ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
       adr-lbl adr-lbl-add adr-ldr-x
       fmov-dd fmov-ss fmov-dx fmov-xd fmov-sx fmov-xs fmov-di fmov-si scvtf-dx fcvtzs-xd fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-      fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d
-      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s
+      fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d
+      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s
       dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-sy dsb-ish dsb-ishst isb yield clrex
       b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far ret brk)
      t)
@@ -2266,8 +2266,8 @@
         mul smulh umulh madd msub sdiv udiv udiv32 clz rbit rev rev32 crc32cb crc32ch crc32cw crc32cx
         csel csinc csinv csneg cset movz movn movk adr-lbl adr-lbl-add adr-ldr-x adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl
         fmov-dd fmov-ss fmov-dx fmov-xd fmov-sx fmov-xs fmov-di fmov-si scvtf-dx fcvtzs-xd fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-        fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d
-        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s cnt-8b addv-8b
+        fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d
+        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s cnt-8b addv-8b
         dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-sy dsb-ish dsb-ishst isb yield clrex svc
         mrs-sysreg msr-sysreg dc-cvac dc-civac dc-ivac ic-ivau tlbi-aside1is tlbi-vae1is msr-daifset msr-daifclr)
        nil)
