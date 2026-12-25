@@ -380,7 +380,7 @@ export class AlienDBWorkerHost {
           pendingQueue: [], pendingHead: 0, pendingCancelTokens: new Map(), running: false, subscriptions: new Map(),
           trapped: false, draining: false, drainPromise: null, closing: false, closePromise: null, closed: false,
           sealed: Boolean(sealSt), sealBridge: null, sealKr: 0n, sealLogs: [], ...sealSt,
-          activeLogSeq: seq, lastSeq: seq, walDeferred: false,
+          activeLogSeq: seq, lastSeq: seq, walDeferred: C.walDeferred(),
           activeLogSalt: sealSt?.activeLogSalt ?? new Uint8Array(sealSt ? 24 : 0), activeLogOffset: sealSt ? 100n : 0n,
         };
         this._openDbs.set(dbId, rec);
@@ -553,12 +553,13 @@ export class AlienDBWorkerHost {
     }
     db.running = false;
   }
-  _execEngine(db, op, body) {
+  _execEngine(db, op, body, wal) {
     if (db.trapped || db.closed || !db.bridge) throw dbErr('handle-poisoned', 'handle closed');
     const r = db.bridge.exec(op, body, { throwOnError: false });
     if (r.status !== 0) {
       const c = C.errorCodeFromStatus(r.status);
       if (c === 'storage-full' || c === 'maintenance-required') this.adapter.invalidateSpaceSample();
+      if (wal && C.walDeferred(wal, r.status)) return void (db.walDeferred = true);
       throw dbErr(c, typeof r.body === 'string' ? r.body : `engine ${r.status}`, r.status);
     }
     return r.body;
@@ -624,25 +625,23 @@ export class AlienDBWorkerHost {
         ledger.set(log, ledger.get(db.activeLogName)); ledger.delete(db.activeLogName);
         db.activeLogName = log; db.activeLogSeq = db.lastSeq; db.activeLogOffset = db.sealed ? 100n : 0n;
       }
-      db.manifestGeneration = gen; db.walDeferred = false;
+      db.manifestGeneration = gen; db.walDeferred = C.walDeferred();
       return pub[0];
     } catch (e) { this._tryDel(db, id, inc, OP.MANIFEST_FAILED, [gen]); throw e; }
   }
-  // Fence first; rotation failure keeps acknowledged writes (12 logs defer, 16 MiB cap). fb is sampled after it.
   async _stageRequest(db, op, args) {
-    const act = C.walAction(db.activeLogOffset, op);
+    const act = C.walAction(db.activeLogOffset, op, db.walDeferred);
     const sampled = async () => (typeof args === 'function' ? args(await this.adapter.sampleFreeSpace()) : args);
-    if (act === 1 || (act && !db.walDeferred)) {
+    if (act) {
       if (act !== 1 && act !== 2) throw dbErr('unsupported-platform', 'WAL planner');
       const plan = C.need(C.wcCtl(55, [BigInt(act), db.lastSeq]), 'capacity-exceeded', 'WAL sequence');
       if (act === 2) await this._flushActive(db);
-      const req = plan.concat([this._randomBytes(8)]); let out;
-      try { out = this._execEngine(db, OP.MAINTAIN, act === 1 ? (await sampled()).concat(req) : req); }
-      catch (e) { if (act !== 2 || e.code !== 'maintenance-required') throw e; db.walDeferred = true; }
+      const req = plan.concat([this._randomBytes(8)]);
+      const out = this._execEngine(db, OP.MAINTAIN, act === 1 ? (await sampled()).concat(req) : req, act);
       if (act === 1) { db.lastSeq = plan[1]; return out; }
       if (out) { db.lastSeq = plan[1]; await this._publish(db, out[2], out[3], out[4], out[0], out[1]); }
     }
-    return this._execEngine(db, op, await sampled());
+    return this._execEngine(db, op, await sampled()); // Sample after rotation.
   }
   async _pumpStage(db, id, inc, lsn, fr, flush) {
     const ln = db.activeLogName;

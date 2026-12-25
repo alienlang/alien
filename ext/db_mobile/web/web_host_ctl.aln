@@ -8,6 +8,7 @@
   (import web_host_rpc :as wr)
   (import web_host_opfs :as wo)
   (import db.types :as dbt)
+  (import db_mobile.web_host_state :as wal)
 
   ;; Share the foreign-pointer load lowering instead of emitting it at every control-wire read site.
   (def- read-u8 ((ptr int) (off i64)) -> i64 !ffi (ffi-read-u8 ptr off))
@@ -642,7 +643,7 @@
               (kv-bool out cap p (K "endRec") (fx= (read-u32 sc 16) 1))))))))
 
   ;; Legacy op 0 still reports the actual version so old hosts fail closed.
-  (defmacro ctl-abi () 16)
+  (defmacro ctl-abi () 17)
 
   ;; Dispatch ops 0..10 (ABI probe, strings, enums, scalar queries, ADML frame check).
   (def- ctl-lo ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
@@ -1178,7 +1179,8 @@
     (cond
       ((fx= kind 4) (if (fx= a (ctl-abi)) (ctl-abi) -1))
       ((fx= kind 5) (ctl-io-plan a b))
-      ((fx= kind 8) (ws/web-wal-action a b))
+      ((or (fx= kind 8) (fx= kind 9)) (wal/wal-action a b (fx= kind 9)))
+      ((fx= kind 10) (wal/wal-deferred a (fx= (wc/web-error-code-id b) 15)))
       (t (wc/web-proto-query kind a b))))
 
   ;; A valid read-plan reply exactly matches the plan recomputed from the original request bytes.
