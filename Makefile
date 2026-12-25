@@ -2382,7 +2382,7 @@ verify-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-le
 	build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean
 
 # Run AlienDW warehouse regression suite.
-test-dw: build/alien-compiler build/alien build/alien-run
+test-dw: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln dw
 
 # Run AlienTouch consolidated mobile/Wasm/AOT test suite (including opt-in AlienTouch Kit).

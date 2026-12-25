@@ -11,6 +11,7 @@
 ;;;                         keep-alive mTLS pool + FD stability) + embed_lite_wasm / embed_wasm staging atomicity.
 
 (import result :as r)
+(import sh :as sh)
 (import db.types :as dt)
 (import db.store :as st)
 (import db.branch :as br)
@@ -654,7 +655,8 @@
 
 ;; Wait briefly for server session sockets to close after client disconnect.
 (def- fds-settle ((lim i64) (tries i64)) -> i64 (!fs-ro !actors)
-  (let ((n (len (sys-readdir "/proc/self/fd"))))
+  (let ((n (len (or (sys-readdir "/proc/self/fd") (sys-readdir "/dev/fd")
+                    (error "cannot count open descriptors")))))
     (if (or (fx<= n lim) (fx<= tries 0)) n (let ((_ (nap 40))) (fds-settle lim (fx- tries 1))))))
 
 ;; Initialize an empty DiskDb directory for the mTLS ALNR server adapter.
@@ -826,14 +828,23 @@
     "  process.stdout.write(instance.exports.c8_wasm_run(seed, n).toString() + '\\n');\n"
     "}).catch(err => { console.error(err); process.exit(1); });\n"))
 
-;; Compile and execute the 200-trial embed_lite_wasm wasm32 probe in a disposable mktemp directory.
-(def- run-swarm5-wasm ((rng i64) (n i64) (tal Tally)) -> (pair i64 Tally) (!io !fs !fs-ro !exec)
-  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "w12-c8-wasm.XXXXXXXX") ""))
+;; Take the first executable regular node in an absolute PATH entry, else ask sh/which. Group-writable
+;; directories (Homebrew) are accepted. PATH is walked here because dash's command -v can report a
+;; non-executable file.
+(def- find-node () -> (? str) (!fs-ro !exec)
+  (let* ((walk (cat "IFS=:; set -f; for d in $PATH; do case $d in /*) p=$d/node; "
+                    "[ -f \"$p\" ] && [ -x \"$p\" ] && printf %s \"$p\" && exit 0;; esac; done; exit 1"))
+         (probe (sh/exec-cmd (list "/bin/sh" "-c" walk) "")))
+    (if (fx= (at probe 0) 0) (at probe 1) (sh/which "node"))))
+
+;; Always build the wasm32 probe, even without a host for the 200 execution trials.
+(def- run-swarm5-wasm ((rng i64) (node (? str)) (tal Tally))
+    -> (pair i64 Tally) (!io !fs !fs-ro !exec)
+  (let* ((n (if (null node) 0 200))
+         (mk (sys-exec (list "mktemp" "-d" "-t" "w12-c8-wasm.XXXXXXXX") ""))
          ((out str) (at mk 1)))
     (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2))
-      (progn
-        (print "  [FAIL] wasm-probe mktemp -d failed")
-        (cons (rng-next rng) (make-tally (tally-pass tal) (fx+ (tally-fail tal) n))))
+      (error "wasm-probe mktemp -d failed")
       (let* ((wdir (sub out 0 (fx- (len out) 1)))
              (src-path (cat wdir "/c8_wasm.aln"))
              (wasm-path (cat wdir "/c8_wasm.wasm"))
@@ -842,11 +853,12 @@
              (_w2 (write-file js-path (wasm-runner-js)))
              (bc (sys-exec (list "build/alien" "--target" "wasm32" "--strict-types" "-O2" "--lib"
                                  "--out-obj" wasm-path "--lib-dir" "lib" "--file" src-path) ""))
-             (passed (if (not (fx= (at bc 0) 0))
-                       (progn
-                         (print (cat "  [FAIL] wasm32 probe compile: " (at bc 1) " " (at bc 2)))
-                         0)
-                       (let* ((nr (sys-exec (list "/usr/local/bin/node" js-path wasm-path (str rng) (str n)) ""))
+             (passed (cond
+                      ((not (fx= (at bc 0) 0)) -1)
+                      ((null node) (print "[SKIP] wasm32 probe: node not found") 0)
+                      (t
+                       (let* ((args (list node js-path wasm-path (str rng) (str n)))
+                              (nr (sys-exec args ""))
                               (nout (at nr 1)))
                          (if (not (fx= (at nr 0) 0))
                            (progn
@@ -855,11 +867,11 @@
                            (let ((p (parse-nonneg-i64 nout 0 (len nout) 0 nil)))
                              (if (or (fx< p 0) (fx> p n))
                                (progn (print (cat "  [FAIL] wasm32 probe bad count: " nout)) 0)
-                               p))))))
+                               p)))))))
              (rm (sys-exec (list "rm" "-rf" "--" wdir) ""))
              (clean-p (and (fx= (at rm 0) 0) (null (sys-lstat wdir))))
-             (ok-cnt (if clean-p passed 0)))
-        (if (not clean-p) (print (cat "  [FAIL] wasm32 probe cleanup failed: " wdir)) nil)
+             (ok-cnt (if clean-p passed (error (cat "wasm32 probe cleanup failed: " wdir)))))
+        (if (fx< passed 0) (error (cat "wasm32 compile: " (at bc 1) " " (at bc 2))) nil)
         (if (fx< ok-cnt n)
           (print (cat "  [FAIL] wasm32 probe passed " (str ok-cnt) "/" (str n)))
           nil)
@@ -872,7 +884,8 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Execute all 5 swarms and report exact per-swarm and total pass/fail counts.
-(def- run-all-swarms ((exe str) (base str)) -> Tally (!io !fs !fs-ro !actors !try !exec)
+(def- run-all-swarms ((exe str) (base str) (node (? str)))
+    -> Tally (!io !fs !fs-ro !actors !try !exec)
   (let* ((s1 (swarm1-loop base 0 25 123456789 (make-tally 0 0)))
          (_p1 (print (cat "  Swarm 1 (wal_fast):        " (str (tally-pass (cdr s1))) "/"
                           (str (fx+ (tally-pass (cdr s1)) (tally-fail (cdr s1)))) " PASS")))
@@ -886,7 +899,7 @@
          (_p4 (print (cat "  Swarm 4 (dw_live_bridge):  " (str (tally-pass (cdr s4))) "/"
                           (str (fx+ (tally-pass (cdr s4)) (tally-fail (cdr s4)))) " PASS")))
          (s5a (run-swarm5-cluster exe base (car s4) (make-tally 0 0)))
-         (s5b (run-swarm5-wasm (car s5a) 200 (cdr s5a)))
+         (s5b (run-swarm5-wasm (car s5a) node (cdr s5a)))
          (_p5 (print (cat "  Swarm 5 (dist+mTLS+wasm):  " (str (tally-pass (cdr s5b))) "/"
                           (str (fx+ (tally-pass (cdr s5b)) (tally-fail (cdr s5b)))) " PASS")))
          (tot (tally-sum (cdr s1) (tally-sum (cdr s2) (tally-sum (cdr s3) (tally-sum (cdr s4) (cdr s5b)))))))
@@ -894,12 +907,13 @@
 
 ;; Own temporary scratch dir, clean up all shard processes and files, and fail closed on any error.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
-  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "w12-chaos-c8.XXXXXXXX") ""))
+  (let* ((exe (car (sys-argv))) (node (find-node))
+         (mk (sys-exec (list "mktemp" "-d" "-t" "w12-chaos-c8.XXXXXXXX") ""))
          ((out str) (at mk 1)))
     (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2))
       (error "mktemp -d failed")
       (let* ((base (sub out 0 (fx- (len out) 1)))
-             (res (r/from-try (xa-try (lambda () -> Tally (run-all-swarms (sys-readlink "/proc/self/exe") base)))))
+             (res (r/from-try (xa-try (lambda () -> Tally (run-all-swarms exe base node)))))
              (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) ""))))
              (_n (nap 150))
              (left (da/dist-alnr-lingering base))
@@ -911,7 +925,7 @@
                   (p (tally-pass tot)) (f (tally-fail tot)) (total (fx+ p f)))
              (print (cat "[SUMMARY] " (str p) "/" (str total) " PASS, " (str f) " failures (lingering="
                          (str left) ")"))
-             (if (and clean-ok (fx= f 0) (fx>= p 2500)) 0 1))))))))
+             (if (and clean-ok (fx= f 0) (fx>= p (if (null node) 2300 2500))) 0 1))))))))
 
 ;; Entry point shared by the chaos driver and spawned acr_dist_alnr shard children.
 (def main () -> i64 (!fs !fs-ro !io !actors !try !exec)

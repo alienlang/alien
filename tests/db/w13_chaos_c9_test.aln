@@ -7,6 +7,7 @@
 ;;;   Swarm 5 (600 trials): live rf=3 rolling membership (REMOVE/ADD_REPLICA, OP_SNAP_CHUNK rejoin, kill -9, promote).
 
 (import result :as res)
+(import sh :as sh)
 (import acr_net :as net)
 (import db.types :as dbt)
 (import db.store :as st)
@@ -407,8 +408,17 @@
       (s2-parse-node-out out (if (fx>= nl 0) (fx+ nl 1) (len out)) (fx+ idx 1) n
         (tally-add tal ok (cat "s2-wasm32-" (str idx)))))))
 
-;; Compile and execute the 200 real wasm32 --lib trials under /usr/local/bin/node.
-(def- s2-run-wasm32 ((base str) (tal Tally)) -> Tally (!fs !io !exec)
+;; Take the first executable regular node in an absolute PATH entry, else ask sh/which. Group-writable
+;; directories (Homebrew) are accepted. PATH is walked here because dash's command -v can report a
+;; non-executable file.
+(def- find-node () -> (? str) (!fs-ro !exec)
+  (let* ((walk (cat "IFS=:; set -f; for d in $PATH; do case $d in /*) p=$d/node; "
+                    "[ -f \"$p\" ] && [ -x \"$p\" ] && printf %s \"$p\" && exit 0;; esac; done; exit 1"))
+         (probe (sh/exec-cmd (list "/bin/sh" "-c" walk) "")))
+    (if (fx= (at probe 0) 0) (at probe 1) (sh/which "node"))))
+
+;; Always compile the wasm32 driver, even without a host for the 200 execution trials.
+(def- s2-run-wasm32 ((base str) (node (? str)) (tal Tally)) -> Tally (!fs !io !exec)
   (let* ((dir (cat base "/s2_wasm"))
          (_m (sys-exec (list "mkdir" "-p" dir) ""))
          (aln (cat dir "/driver.aln")) (wasm (cat dir "/driver.wasm")) (cjs (cat dir "/run.cjs"))
@@ -416,17 +426,19 @@
          (_w2 (write-file cjs (s2-node-runner-src)))
          (c (sys-exec (list "build/alien" "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib"
                             "--target" "wasm32" "--file" aln "--lib" "--out-obj" wasm) "")))
-    (if (not (fx= (at c 0) 0))
-      (error (cat "s2 wasm32 compile failed: " (at c 2)))
-      (let ((nr (sys-exec (list "/usr/local/bin/node" cjs wasm) "")))
-        (if (not (fx= (at nr 0) 0))
-          (error (cat "s2 node wasm32 exec failed: " (at nr 2)))
-          (s2-parse-node-out (at nr 1) 0 0 200 tal))))))
+    (cond
+      ((not (fx= (at c 0) 0)) (error (cat "s2 wasm32 compile failed: " (at c 2))))
+      ((null node) (print "[SKIP] s2-wasm32: node not found") tal)
+      (t
+       (let ((nr (sys-exec (list node cjs wasm) "")))
+         (if (not (fx= (at nr 0) 0))
+           (error (cat "s2 node wasm32 exec failed: " (at nr 2)))
+           (s2-parse-node-out (at nr 1) 0 0 200 tal)))))))
 
 ;; Execute Swarm 2 (600 trials): 400 native embed_wasm_wal + 200 real wasm32 via Node.
-(def- run-swarm2 ((base str)) -> Tally (!fs !io !exec)
+(def- run-swarm2 ((base str) (node (? str))) -> Tally (!fs !io !exec)
   (let ((t1 (s2-native-loop (s2-template) 0 20 23007 (make-tally 0 0))))
-    (s2-run-wasm32 base t1)))
+    (s2-run-wasm32 base node t1)))
 
 ;; ---------------------------------------------------------------------------
 ;; Swarm 3 (600 trials): dw_htap_delta Live Zero-ETL HTAP
@@ -830,11 +842,14 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Run all 5 chaos swarms and print per-swarm timings; returns combined Tally.
-(def- run-all-swarms ((exe str) (base str)) -> Tally (!fs !fs-ro !io !actors !try !exec)
+(def- run-all-swarms ((exe str) (base str) (node (? str)))
+    -> Tally (!fs !fs-ro !io !actors !try !exec)
   (let* ((a0 (net/acr-monotonic-ns)) (s1 (run-swarm1 base))
          (_1 (print (cat "[SWARM 1] pager_wb/nowal/mmap: " (str (tally-pass s1)) "/600 PASS (" (str (elapsed-ms a0)) " ms)")))
-         (a1 (net/acr-monotonic-ns)) (s2 (run-swarm2 base))
-         (_2 (print (cat "[SWARM 2] embed_wasm_wal native+wasm32: " (str (tally-pass s2)) "/600 PASS (" (str (elapsed-ms a1)) " ms)")))
+         (a1 (net/acr-monotonic-ns)) (s2 (run-swarm2 base node))
+         (_2 (print (cat "[SWARM 2] embed_wasm_wal: " (str (tally-pass s2))
+                         (if (null node) "/400" "/600")
+                         " PASS (" (str (elapsed-ms a1)) " ms)")))
          (a2 (net/acr-monotonic-ns)) (s3 (run-swarm3))
          (_3 (print (cat "[SWARM 3] dw_htap_delta Zero-ETL HTAP: " (str (tally-pass s3)) "/600 PASS (" (str (elapsed-ms a2)) " ms)")))
          (a3 (net/acr-monotonic-ns)) (s4 (run-swarm4 exe base))
@@ -845,11 +860,13 @@
 
 ;; Own the scratch directory, guarantee pkill + rm -rf cleanup, and report final summary.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
-  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "alndb-w13-c9.XXXXXXXX") "")) ((out str) (at mk 1)))
+  (let* ((exe (car (sys-argv))) (node (find-node))
+         (mk (sys-exec (list "mktemp" "-d" "-t" "alndb-w13-c9.XXXXXXXX") ""))
+         ((out str) (at mk 1)))
     (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2))
       (error "mktemp -d failed")
       (let* ((base (sub out 0 (fx- (len out) 1)))
-             (r (res/from-try (xa-try (lambda () -> Tally (run-all-swarms (sys-readlink "/proc/self/exe") base)))))
+             (r (res/from-try (xa-try (lambda () -> Tally (run-all-swarms exe base node)))))
              (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) ""))))
              (_n (nap 200))
              (left (da/dist-alnr-lingering base))
@@ -860,7 +877,7 @@
            (let* ((p (tally-pass tot)) (f (tally-fail tot)) (total (fx+ p f))
                   (clean (and (fx= left 0) (fx= (at rm 0) 0) (null (sys-lstat base)))))
              (print (cat "[SUMMARY] " (str p) "/" (str total) " PASS, " (str f) " failures (lingering=" (str left) ")"))
-             (if (and (fx= p 3000) (fx= f 0) clean) 0 1))))))))
+             (if (and (fx= p (if (null node) 2800 3000)) (fx= f 0) clean) 0 1))))))))
 
 ;; Share one binary between the chaos suite driver and spawned --dan-node shard processes.
 (def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
