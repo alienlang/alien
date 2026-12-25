@@ -38,16 +38,20 @@ Compile the driver once with `build/alien-run -O2 --build-only bench/xlang/drive
 
 ## Comparison snapshot
 
-[`results.json`](results.json) records 11 interleaved pinned rounds (`taskset -c 161`, system `cc` GCC 11.5.0 `-O3`) across all 8 core workloads (`--only json,regex,sha256,hmac,base64,deflate,csv,url --reps 11`). Alien ranks **#1 on 8 of 8 core workloads (100% sweep)**:
+The [eight core workloads](results.json) and [six Unicode workloads](results_unicode.json) come from separate historical runs. Both predate later library changes and do not measure the current source. Each row compares Alien's median process wall time with the lowest median among the measured rivals. Ratios use unrounded times. The [codec-only decode rows](#zstandard-and-lz4-decode-rows) are separate.
 
-- **`json`:** **Alien 95.68 ms (#1)** vs Node 187.69 ms, C `-O3` 202.50 ms, Python 362.21 ms, Go 475.12 ms (**1.96x** vs Node, **2.12x** vs C)
-- **`regex`:** **Alien 3.16 ms (#1)** vs Go 9.83 ms, C `-O3` 19.48 ms, Python 32.84 ms, Node 49.33 ms (**3.11x** vs Go, **6.16x** vs C)
-- **`sha256`:** **Alien 3.79 ms (#1)** vs Go 4.97 ms, C `-O3` 13.16 ms, Python 28.42 ms, Node 45.73 ms (**1.31x** vs Go, **3.47x** vs C)
-- **`hmac`:** **Alien 3.79 ms (#1)** vs Go 4.69 ms, C `-O3` 13.25 ms, Python 28.85 ms, Node 44.35 ms (**1.24x** vs Go, **3.49x** vs C)
-- **`base64`:** **Alien 4.75 ms (#1)** vs C `-O3` 6.69 ms, Rust 9.15 ms, Go 11.78 ms, Python 39.07 ms (**1.41x** vs C, **1.93x** vs Rust)
-- **`deflate`:** **Alien 34.48 ms (#1)** vs Go 83.89 ms, Node 111.82 ms, Python 173.72 ms, Erlang 350.09 ms (**2.43x** vs Go, **3.24x** vs Node)
-- **`csv`:** **Alien 3.06 ms (#1)** vs C `-O3` 3.19 ms, Rust 4.63 ms, Go 13.46 ms, Python 58.70 ms (**1.04x** vs C, **1.51x** vs Rust)
-- **`url`:** **Alien 6.95 ms (#1)** vs C `-O3` 10.33 ms, Go 42.71 ms, Node 114.44 ms, Python 388.63 ms (**1.49x** vs C, **6.15x** vs Go)
+### Core workloads
+
+The core run recorded seven interleaved rounds on CPU 36 under high host load. The one-minute load average fell from `85.45` to `78.75`. Alien had the lowest median on all eight workloads.
+
+- `json`: **66.59 ms** vs C `161.74 ms` (`2.43x`).
+- `regex`: **2.28 ms** vs Go `10.35 ms` (`4.54x`).
+- `sha256`: **2.79 ms** vs Go `4.18 ms` (`1.50x`).
+- `hmac`: **2.70 ms** vs Go `4.23 ms` (`1.56x`).
+- `base64`: **4.19 ms** vs C `5.26 ms` (`1.26x`).
+- `deflate`: **21.52 ms** vs Go `68.45 ms` (`3.18x`).
+- `csv`: **2.51 ms** vs C `2.83 ms` (`1.13x`).
+- `url`: **5.56 ms** vs C `8.09 ms` (`1.46x`).
 
 ### DEFLATE follow-up
 
@@ -55,16 +59,18 @@ Separate codec-only L6 runs (excluding process startup and file I/O) measured ab
 
 ### Unicode rows
 
-[`results_unicode.json`](results_unicode.json) records 11 interleaved pinned rounds (`taskset -c 161`, system `cc` GCC 11.5.0) of the six Unicode workloads (`--only nfc,nfc-from-nfd,nfd,casefold,upper,graphemes --reps 11`). Alien ranks **#1 on 6 of 6 Unicode workloads (100% sweep)** against `C + ICU`, completing a **14 of 14 (100%) `#1` sweep** across every `bench/xlang` workload:
+The Unicode run recorded 11 interleaved rounds with an allowed CPU range of `0-165`, not a single-CPU pin. Alien had the lowest median on all six workloads. The geometric mean against ICU 67.1 was **2.353x**. The optional Go `x/text` and Rust crate baselines were unavailable; the standard Rust `upper` comparison is included in the JSON.
 
-- **`nfc`:** **Alien 6.67 ms (#1)** vs C + ICU 12.86 ms, Python 44.30 ms, Node 63.57 ms (**1.93x** vs ICU)
-- **`nfc-from-nfd`:** **Alien 15.62 ms (#1)** vs C + ICU 26.30 ms, Node 78.36 ms, Python 170.65 ms (**1.68x** vs ICU)
-- **`nfd`:** **Alien 14.46 ms (#1)** vs C + ICU 21.65 ms, Python 66.72 ms, Node 74.55 ms (**1.50x** vs ICU)
-- **`casefold`:** **Alien 8.91 ms (#1)** vs C + ICU 13.05 ms, Python 56.89 ms (**1.46x** vs ICU)
-- **`upper`:** **Alien 11.46 ms (#1)** vs C + ICU 20.01 ms, Rust 39.91 ms, Python 58.11 ms, Node 76.60 ms (**1.75x** vs ICU)
-- **`graphemes`:** **Alien 10.99 ms (#1)** vs C + ICU 74.85 ms (**6.81x** vs ICU)
+- `nfc`: **6.02 ms** vs ICU `12.50 ms` (`2.08x`).
+- `nfc-from-nfd`: **12.39 ms** vs ICU `25.04 ms` (`2.02x`).
+- `nfd`: **12.14 ms** vs ICU `20.82 ms` (`1.71x`).
+- `casefold`: **8.29 ms** vs ICU `13.07 ms` (`1.58x`).
+- `upper`: **8.19 ms** vs ICU `19.24 ms` (`2.35x`).
+- `graphemes`: **11.30 ms** vs ICU `72.00 ms` (`6.37x`).
 
-Process times include startup, the input read and page faults, which were slow on that host (about 6 us each), so an arm's memory footprint shows up in its time: Alien's case folding touched 17 MiB against ICU's 10 MiB. Library-only cost, measured in-process as user cycles per operation (k runs minus a zero-run baseline, minimum of 7 interleaved rounds) on the 1 MiB mixed corpus of `tests/stdlib/text/unicode_scale_test.aln`, in millions of cycles:
+### Historical library-only measurements
+
+These earlier measurements use a different 1 MiB mixed corpus from [`unicode_scale_test.aln`](../../tests/stdlib/text/unicode_scale_test.aln). They report millions of user cycles per operation inside the process, not the process wall times above. Each result is the minimum of seven interleaved rounds after subtracting a zero-run baseline.
 
 - **NFC of NFC text:**
   - **Alien before:** 5.36
@@ -113,7 +119,7 @@ Process times include startup, the input read and page faults, which were slow o
   - **ICU 67:** 44.80
   - **Rust crates / std:** 38.56
 
-"Before" is `unicode` as first merged. Each operation reads UTF-8 one 32-bit word at a time and tests two-, three- and four-byte sequences straight from the word against generated bit sets. NFC, `nfc?` and grapheme counting therefore lead ICU, the Rust crates and Go, and `nfc?` leads CPython, whose C code walks a fixed-width code point array. Uppercasing is bound by one string-builder call per changed code point, because Alien has no bulk ASCII uppercase primitive. Recomposition (`nfc-from-nfd`) still runs the general segment path.
+"Before" refers to the initial Unicode implementation. These historical cycle counts do not describe the current implementation or establish a ranking on the larger corpus.
 
 ## Zstandard and LZ4 decode rows
 
