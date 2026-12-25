@@ -29,14 +29,11 @@
     (oh-assert (fx= (nth 0 r) 0) label (cat (nth 1 r) (nth 2 r)))
     (oh-rstrip (nth 1 r))))
 
-;; Commit one Markdown fixture on a fresh branch and check check-oss-hygiene.aln rc.
+;; Compare each fixture with the same seed, regardless of previous document contents.
 (def- oh-check-case ((root str) (repo str) (base-sha str) (name str)
                      (md str) (want-rc i64)) -> bool (!fs !exec)
-  (let* ((_co (oh-git repo (list "checkout" "-q" "-B" (cat "c-" name) base-sha)
-                      (cat "co " name)))
-         (_wf (write-file (cat repo "/doc.md") md))
-         (_ad (oh-git repo (list "add" "doc.md") (cat "add " name)))
-         (_cm (oh-git repo (list "commit" "-q" "-m" (cat "case " name))
+  (let* ((_wf (write-file (cat repo "/doc.md") md))
+         (_cm (oh-git repo (list "commit" "-q" "--allow-empty" "-m" name "--" "doc.md")
                       (cat "commit " name)))
          (runner (cat root "/build/alien-run"))
          (libdir (cat root "/lib"))
@@ -201,6 +198,260 @@
       (cat q120 "| a | b |\n" q120 "|---|---|\n") 1)
     t))
 
+;; Run the cached gate from the fixture root. Require table diagnostics, not just exit 1.
+;; --file prints one fixed line, so compare it exactly.
+(def- oh-gate ((repo str) (bin str) (args (list str)) (want str)) -> bool !exec
+  (let* ((cmd "cd \"$1\" && shift && exec \"$@\"")
+         (r (oh-exec (append (list "/bin/sh" "-c" cmd "_" repo bin) args)))
+         (ok (equal want "[PASS]"))
+         (line (cond (ok "[PASS] TABLES=0\n") ((fx= (byte want 0) 84) (cat "[FAIL] " want "\n"))
+                 (t (cat want "\n")))))
+    (oh-assert (and (fx= (at r 0) (if ok 0 1))
+                    (if (equal (car args) "--file") (equal (at r 1) line)
+                      (fx>= (string-find (at r 1) want 0) 0)))
+      (str args) (cat "expected " want ": " (at r 1) (at r 2)))))
+
+;; Check the file before committing and replace it after commit to pin OID-only range reads.
+(def- oh-doc ((repo str) (bin str) (path str) (md str) (file str) (diff str))
+    -> bool (!fs !exec)
+  (write-file (cat repo "/" path) md)
+  (oh-gate repo bin (list "--file" path) file)
+  (oh-git repo (list "add" "--" path) path)
+  (oh-git repo (list "commit" "-q" "-m" "doc fixture") path)
+  (write-file (cat repo "/" path) (if (equal diff "[PASS]") "<table>" "plain"))
+  (oh-gate repo bin (list "HEAD^..HEAD") diff))
+
+;; Truncate one committed blob. Its header stays readable, so git diff still succeeds for a
+;; path marked binary and only reading the content fails. The check must then fail closed.
+(def- oh-truncated ((repo str) (bin str) (path str) (rev str)) -> bool (!fs !exec)
+  (let ((body (oh-rep "line\n" 400 "")))
+    (write-file (cat repo "/" path) body)
+    (oh-git repo (list "add" path) path)
+    (oh-git repo (list "commit" "-q" "-m" "whole") path)
+    (write-file (cat repo "/" path) (cat body "more\n"))
+    (oh-git repo (list "add" path) path)
+    (oh-git repo (list "commit" "-q" "-m" "longer") path)
+    (oh-gate repo bin (list "HEAD^..HEAD") "BINARY=1")
+    (let* ((oid (oh-git repo (list "rev-parse" (cat rev ":" path)) rev))
+           (cmd "cd \"$1/.git/objects\" && head -c 24 \"$2\" > cut && mv -f cut \"$2\"")
+           (file (cat (sub oid 0 2) "/" (sub oid 2 (len oid))))
+           (r (oh-exec (list "/bin/sh" "-c" cmd "_" repo file))))
+      (oh-assert (fx= (at r 0) 0) "truncate" (at r 2))
+      (oh-gate repo bin (list "HEAD^..HEAD") "blob scan failed"))))
+
+;; An unreadable blob or an unparsable document must fail the check, not read as empty.
+(def- oh-fault-cases ((repo str) (bin str)) -> bool (!fs !exec)
+  (oh-doc repo bin "deep.html" (oh-rep "<div>" 600 "") "[FAIL] file scan" "blob scan failed")
+  (oh-doc repo bin "deep.html" "plain\n" "[PASS]" "blob scan failed")
+  (write-file (cat repo "/.git/info/attributes") "* -diff\n")
+  (oh-truncated repo bin "base.md" "HEAD^")
+  (oh-truncated repo bin "head.txt" "HEAD"))
+
+;; Marker mutations deliberately preserve the original table bytes in several cases.
+(def- oh-bad-icons ((repo str) (bin str) (cases (list str))) -> bool (!fs !exec)
+  (if (null cases) t
+    (progn
+      (oh-doc repo bin "README.md" (car cases) "TABLES=1" "TABLES=1")
+      (oh-bad-icons repo bin (cdr cases)))))
+
+;; Locate the start of the proof-count line without embedding its non-ASCII bullet.
+(def- oh-line-start ((s str) (i i64)) -> i64
+  (if (or (fx= i 0) (fx= (byte s (fx- i 1)) 10)) i (oh-line-start s (fx- i 1))))
+
+;; Build an icon table whose row hides the text s in an image attribute.
+(def- oh-attr-icon ((s str)) -> str
+  (cat "<!-- README-ICON-TABLE:START -->\n<table><tr><td><img src='i' title='" s
+       "'></td><td>2</td></tr></table>\n<!-- README-ICON-TABLE:END -->\n"))
+
+;; Hide each closer in an icon row, bare and below its opener with a later table. An HTML
+;; block opened before START must not swallow that table. It has no pipe, because the doc gate
+;; already rejects every separator line that contains one.
+(def- oh-closer-docs ((pairs (list (list str))) (acc (list str))) -> (list str)
+  (if (null pairs) acc
+    (let ((icon (oh-attr-icon (cadr (car pairs)))))
+      (oh-closer-docs (cdr pairs)
+        (cons icon (cons (cat (car (car pairs)) "\n" icon "\nCol\n:--:\n") acc))))))
+
+;; Build a README whose text cell holds the given lines.
+(def- oh-readme ((lines str)) -> str
+  (cat "<!-- README-ICON-TABLE:START -->\n<table><tr><td><img src='i'></td><td>\n"
+       lines "</td></tr></table>\n<!-- README-ICON-TABLE:END -->\n"))
+
+;; Commit the old README, then check the new one. Only range mode reports non-ASCII text.
+(def- oh-refresh ((repo str) (bin str) (old str) (new str) (want str)) -> bool (!fs !exec)
+  (write-file (cat repo "/README.md") old)
+  (oh-git repo (list "add" "README.md") "old README")
+  (oh-git repo (list "commit" "-q" "--allow-empty" "-m" "old README") "old README")
+  (oh-doc repo bin "README.md" new "[PASS]" want))
+
+;; Only a count refresh on one existing proof line may keep its bullet.
+(def- oh-proof-cases ((repo str) (bin str)) -> bool (!fs !exec)
+  (let* ((ok "[PASS]") (bad "NON_ASCII=1") (dot (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 162)))
+         (acute (cat (bytes-byte 195) (bytes-byte 169))) (suffix "</strong> public Lean proofs.\n")
+         (line (lambda ((n str)) (cat dot " y <strong>" n suffix))) (x (cat dot " x<br>\n"))
+         (old (oh-readme (cat x (line "3,239")))) (two (cat (line "3,239") (line "3,240"))))
+    (oh-refresh repo bin old (oh-readme (cat x (line "4,239"))) ok)
+    (oh-refresh repo bin (cat "\n" old) (cat "\n" (oh-readme (cat x (line "13,240")))) ok)
+    ;; Credit must survive other Markdown files on either side of README.md.
+    (write-file (cat repo "/README.md") old)
+    (oh-git repo (list "add" "README.md") "neighbours base")
+    (oh-git repo (list "commit" "-q" "-m" "neighbours base") "neighbours base")
+    (write-file (cat repo "/A.md") "first\n")
+    (write-file (cat repo "/z.md") "last\n")
+    (oh-git repo (list "add" "A.md" "z.md") "neighbours")
+    (oh-doc repo bin "README.md" (oh-readme (cat x (line "3,240"))) ok ok)
+    (oh-refresh repo bin old (oh-readme (cat dot " x" acute "<br>\n" (line "3,239"))) bad)
+    (oh-refresh repo bin old (oh-readme (cat dot " x" acute "<br>\n" (line "3,240"))) bad)
+    (oh-refresh repo bin old (oh-readme (cat x dot " y" acute " <strong>3,240" suffix)) bad)
+    (oh-refresh repo bin old (oh-readme (cat x (line "3,240") (line "3,240"))) bad)
+    (oh-refresh repo bin old (oh-readme (cat x (line "3,240") (line "3,239"))) bad)
+    (oh-refresh repo bin old (oh-readme (cat x (bytes-byte 227) (sub (line "3,240") 1 (len (line "3,240"))))) bad)
+    (oh-refresh repo bin old (oh-readme (cat x (line "3,24x"))) bad)
+    (oh-refresh repo bin (oh-readme (cat dot " ab 123" suffix))
+      (oh-readme (cat dot " ab 124" suffix)) bad)
+    (oh-refresh repo bin (oh-readme (cat dot " <strong>123</strong> public Lean proofs!\n"))
+      (oh-readme (cat dot " <strong>124</strong> public Lean proofs!\n")) bad)
+    (oh-refresh repo bin (oh-readme (line "12x")) (oh-readme (line "13x")) bad)
+    (oh-refresh repo bin (cat old "\nA|B\n-|-\n") (oh-readme (cat x (line "3,240"))) bad)
+    ;; An invalid base earns no credit, even when only its first row is wrong.
+    (oh-refresh repo bin (cat (sub old 0 (string-find old "<table>" 0)) "    "
+                              (sub old (string-find old "<table>" 0) (len old)))
+      (oh-readme (cat x (line "3,240"))) bad)
+    ;; An uncredited line stays uncredited however often it repeats.
+    (oh-refresh repo bin old (oh-readme (cat x (line "3,240") (line "3,240") (line "3,240")))
+      "NON_ASCII=2")
+    ;; A rename has no base README, so its count refresh gets no credit.
+    (write-file (cat repo "/README.md") "plain\n")
+    (write-file (cat repo "/old.md") old)
+    (oh-git repo (list "add" "README.md" "old.md") "rename base")
+    (oh-git repo (list "commit" "-q" "-m" "rename base") "rename base")
+    (oh-git repo (list "rm" "-q" "README.md") "drop README")
+    (oh-git repo (list "commit" "-q" "-m" "drop README") "drop README")
+    (oh-git repo (list "mv" "old.md" "README.md") "rename")
+    (oh-doc repo bin "README.md" (oh-readme (cat x (line "3,240"))) ok bad)
+    ;; The second proof line moves up, so git reports no added README line for it. Its
+    ;; unused credit must not pardon the same line in another file.
+    (write-file (cat repo "/README.md") (oh-readme two))
+    (oh-git repo (list "add" "README.md") "two counts")
+    (oh-git repo (list "commit" "-q" "-m" "two counts") "two counts")
+    (write-file (cat repo "/A.txt") (line "3,240"))
+    (oh-git repo (list "add" "A.txt") "other file")
+    (oh-doc repo bin "README.md" (oh-readme (cat (line "3,240") "plain\n")) ok bad)
+    (oh-doc repo bin "docs.md" (line "3,239") ok bad)
+    (oh-doc repo bin "docs.md" (line "3,240") ok bad)))
+
+;; Exercise both an addition and a modification, and keep the real non-ASCII bullet in place.
+(def- oh-icon-cases ((root str) (repo str) (bin str)) -> bool (!fs !exec)
+  (let* ((path "README.md") (ok "[PASS]") (bad "TABLES=1")
+         (start "<!-- README-ICON-TABLE:START -->\n")
+         (end "<!-- README-ICON-TABLE:END -->\n")
+         (img "<td><img src='icon.svg'></td>") (cell "<td>2</td>")
+         (row (cat "<tr>" img cell "</tr>")) (tbl (cat "<table>" row "</table>\n"))
+         (icon (cat start tbl end)) (pipe "\nA|B\n-|-\n")
+         (real (read-file (cat root "/README.md")))
+         (k (string-find real " KVM domains" 0))
+         (suffix "</strong> public Lean proofs.")
+         (i (if (fx>= k 0) (string-find real suffix k) -1))
+         (j (if (fx>= i 0) (string-find real suffix (fx+ i 1)) -1))
+         (_found (oh-assert (fx>= j 0) path "missing OS or browser proof count"))
+         (left (sub real 0 i)) (right (sub real i (len real)))
+         (copy (cat left "1" suffix "\n" (sub real (oh-line-start real i) (len real)))))
+    (oh-doc repo bin path icon ok ok)
+    (oh-doc repo bin path (cat "\n" icon) ok ok)
+    (oh-doc repo bin "docs.md" "A\n:--:\n" "TABLES=1" "TABLES=1")
+    (oh-doc repo bin "docs.md" "\n    <table>\n" ok ok)
+    (oh-doc repo bin "docs.md" (cat "/ho" "me/x\n") ok "STRICT_IP_HITS=1 ")
+    (oh-gate repo bin (list "--file" "./README.md") "[FAIL] file scan")
+    (oh-gate repo bin (list "--file" (cat repo "/README.md")) "[FAIL] file scan")
+    (oh-doc repo bin path real ok "NON_ASCII=")
+    (oh-doc repo bin path copy ok "NON_ASCII=1")
+    (oh-doc repo bin path real ok ok)
+    (oh-doc repo bin path (cat left "1" right) ok ok)
+    (oh-doc repo bin path (cat left "2" (sub real i j) "3" (sub real j (len real))) ok ok)
+    (oh-doc repo bin path (cat left (bytes-byte 195) (bytes-byte 169) right) ok "NON_ASCII=1")
+    (oh-doc repo bin path (cat start "<TABLE>" row row "</TABLE>\n" end) ok ok)
+    (oh-doc repo bin path
+      (cat start "<table id='a--b'>" row "</table>\n" end) ok ok)
+    (oh-doc repo bin path
+      (cat start "<table>\n<tr><td><a href='#x'><picture><source srcset='d'/><source srcset='l'>"
+           "x<img src='i'/>x</picture></a></td><td><strong>s</strong><br><br/><code>c</code>"
+           "<em>e</em><span>n</span>\n-\n</td></tr></table>\n" end " \t\neadme-icon-table\n") ok ok)
+    (oh-doc repo bin path icon ok ok)
+    (oh-bad-icons repo bin
+      (list (cat start tbl) (cat end tbl start) (cat tbl end) (cat icon end)
+            (cat start icon) (cat icon icon) (cat "extra" icon) (cat " " icon)
+            (cat "<!-- README-ICON-TABLE:START --> extra\n" tbl end)
+            (cat "<!-- README-ICON-TABLE:START2 -->\n" tbl end)
+            (cat start tbl "<!-- README-ICON-TABLE:END -->!\n")
+            (cat icon "<!-- readme-icon-table:end -->\n")
+            (cat tbl icon) (cat icon "\n<TaBlE\n class=x>") (cat pipe icon) (cat icon pipe)
+            (cat start pipe tbl end) (cat start tbl tbl end) (cat start end)
+            (cat icon "Col\n:--:\nval\n") (cat start tbl "Col\n:--:\nval\n" end)
+            (cat start "<table><tr>" img "<td>\n\nCol\n:--:\nval\n</td></tr></table>\n" end)
+            (cat start "<table><tr>" img "<!-- <a title=\" -->\n<td colspan=2>x</td>\n"
+                 "<!-- \"> --></tr></table>\n" end)
+            (cat start tbl "<!-- note -->\n" end) (cat start "<table>" row "<!--\nx</table>\n" end)
+            (cat icon "\nCol\n:--:\n") (cat "Col\n:--:\n\n" icon)
+            (cat icon "```\n\nCol\n:--:\n```\n") (cat icon "<pre>\n\nCol\n:--:\n")
+            (cat start "    <table><tr>" img "<td>\n> Col\n> :--:\n</td></tr></table>\n" end)
+            (cat start "<table>\n\n" row "</table>\n" end)
+            (cat start "<table>\n \t\n" row "</table>\n" end)
+            (cat start "<table><tr>" img "<td>\n:--:\n</td></tr></table>\n" end)
+            (cat start "<table><tr><td><img src='i'><img src='i'></td>" cell "</tr></table>\n" end)
+            (cat start "<table><tr>" img "<td><b>2</b></td></tr></table>\n" end)
+            (cat start "<table><tr>" img "<td><div>2</div></td></tr></table>\n" end)
+            (cat start "<table><tr>" img "<td><script>2</script></td></tr></table>\n" end)
+            (cat start "<table><tr><td><td>2</td></tr></table>\n" end)
+            (cat start "<table><tr><td>2</td></tr></table>\n" end)
+            (cat start "<table><br>" row "</table>\n" end)
+            (cat start "<table><tr>" img "<td><a href=>2</a></td></tr></table>\n" end)
+            (cat start "<table><tr>" img "<td><a href=>2</a></td></tr></table> \n" end)
+            (cat start tbl "<\n" end) (cat start tbl "</\n" end)
+            (cat start tbl "junk\n" end) (cat icon "\n<span title='<table>'>x</span>\n")
+            (cat start "<table>" tbl "</table>\n" end) (cat start "<table>" row "\n" end)
+            (cat start "<table><tr>" cell cell "</tr></table>\n" end)
+            (cat start "<table><tr>" img cell cell "</tr></table>\n" end)
+            (cat start "<table><tr>" img "<td CoLsPaN=2>x</td></tr></table>\n" end)
+            (cat start "<table><tr>" img "<td\nrowspan=2>x</td></tr></table>\n" end)
+            (cat start "<table><thead><th>X</th></thead>" row "</table>\n" end)
+            (cat start "<table><tr>" img "<tr>" img cell "</tr></table>\n" end)
+            (cat start "<table><tr>" img cell "</table>\n" end)
+            (cat start "<table><tr>" img "<td>x</tr></table>\n" end)
+            (cat start tbl "<!-- open\n" end) (cat start tbl "<a href='\n" end)
+            (cat start "<table/>" row "</table>\n" end)
+            (cat icon "\n```html\n<table>\n```\n") (cat icon "\n`<table>`\n") (cat icon "x\n") tbl pipe))
+    (oh-bad-icons repo bin
+      (oh-closer-docs
+        (list (list "<?" "?>") (list "<pre>" "</pre>") (list "<script>" "</script>")
+              (list "<style>" "</style>") (list "<textarea>" "</textarea>")
+              (list "<PRE>" "</PRE>") (list "<Script>" "</SCRIPT>") (list "<STYLE>" "</Style>")
+              (list "<TextArea>" "</TEXTAREA>") (list "<![cdata[" "]]>")
+              (list "<![CDATA[" "]]>") (list "<!--" "-->")) nil))
+    (oh-proof-cases repo bin)
+    (oh-doc repo bin path "plain\n" ok ok)
+    (oh-exec (list "mkdir" (cat repo "/docs")))
+    (oh-doc repo bin "docs/foo.md" icon bad bad)
+    (oh-doc repo bin "docs/README.md" icon bad bad)
+    (write-file (cat repo "/docs/README.md") icon)
+    (oh-gate (cat repo "/docs") bin (list "--file" path) bad)
+    (oh-gate repo bin (list "--file" "docs") "[FAIL] file scan")
+    (oh-git repo (list "config" "diff.relative" "true") "relative diffs")
+    (oh-gate (cat repo "/docs") bin (list "HEAD^..HEAD") bad)
+    (oh-doc repo bin "README.md.bak" icon bad bad)
+    (oh-gate repo bin (list "--file" path "extra") "[FAIL] file scan")
+    (oh-doc repo bin "docs/test.html" tbl bad bad)
+    (oh-doc repo bin "docs/pipe.html" pipe ok ok)
+    (oh-doc repo bin "docs/code.html" (cat "    " tbl) bad bad)
+    (oh-doc repo bin "docs/note.txt" (cat pipe "\n" tbl) "TABLES=2" ok)
+    (oh-doc repo bin "docs/test.html" (cat "text\n" tbl) bad ok)
+    (oh-exec (list "ln" "-s" path (cat repo "/link.md")))
+    (oh-gate repo bin (list "--file" "link.md") "[FAIL] file scan")
+    (oh-exec (list "ln" "-sf" "<table>" (cat repo "/link.md")))
+    (oh-git repo (list "add" "link.md") "symlink")
+    (oh-git repo (list "commit" "-q" "-m" "symlink") "symlink")
+    (oh-gate repo bin (list "HEAD^..HEAD") ok)
+    (oh-fault-cases repo bin)))
+
 ;; Run --selftest and all table-scanner regression suites against check-oss-hygiene.aln.
 (def- run-all-cases ((root str) (repo str) (base str)) -> bool (!fs !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -212,7 +463,10 @@
     (run-cdata-and-lrd-cases root repo base)
     (run-empty-list-cases root repo base)
     (run-empty-list-ws-cases root repo base)
-    (run-deep-list-cases root repo base)))
+    (run-deep-list-cases root repo base)
+    (let ((r (oh-exec (list runner "--build-only" "--lib-dir" libdir script))))
+      (oh-assert (fx= (at r 0) 0) "build gate" (at r 2))
+      (oh-icon-cases root repo (oh-rstrip (at r 1))))))
 
 ;; Run all check-oss-hygiene.aln table-scanner regression checks in a scratch git repo.
 (def main () -> str (!io !fs !exec !try)
@@ -225,8 +479,8 @@
                  (oh-git repo (list "init" "-q") "git init")
                  (oh-git repo (list "config" "user.email" "t@example.com") "git email")
                  (oh-git repo (list "config" "user.name" "Test") "git name")
-                 (write-file (cat repo "/init.txt") "seed\n")
-                 (oh-git repo (list "add" "init.txt") "git add seed")
+                 (write-file (cat repo "/doc.md") "seed\n")
+                 (oh-git repo (list "add" "doc.md") "git add seed")
                  (oh-git repo (list "commit" "-q" "-m" "seed") "git commit seed")
                  (let ((base (oh-git repo (list "rev-parse" "HEAD") "rev-parse")))
                    (run-all-cases root repo base)
