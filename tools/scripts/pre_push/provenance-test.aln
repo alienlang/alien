@@ -1,0 +1,337 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/pre_push/provenance-test.aln -- Live temp-Git provenance-gate, freeze,
+;;; staged ci-coverage, and non_aln_scope regression helper run by check_pre_push --self-test.
+;;; Usage: provenance-test.aln REPO_CWD ALIEN_RUN GATE_LIB GATE_SCRIPT
+(import sh :as sh)
+(import str :as s)
+(import non_aln_scope :as nas)
+
+;; Trimmed stdout of one git command in temp self-test repo td.
+(def- st-git ((td str) (args (list str))) -> str !exec
+  (s/trim (at (sh/exec-cmd (append (list "git" "-c" "core.hooksPath=/dev/null" "-C" td) args)
+                           "")
+              1)))
+
+;; Commit everything in td and return the new HEAD SHA.
+(def- st-snap ((td str) (msg str)) -> str !exec
+  (progn
+    (st-git td (list "add" "-A"))
+    (st-git td (list "commit" "-q" "-m" msg))
+    (st-git td (list "rev-parse" "HEAD"))))
+
+;; Write txt to relative path rel inside td, commit with msg, and return new HEAD SHA.
+(def- st-edit ((td str) (rel str) (txt str) (msg str)) -> str (!fs !fs-ro !exec !try)
+  (progn
+    (sh/write-atomic (cat td "/" rel) txt nil)
+    (st-snap td msg)))
+
+;; Uppercase ASCII letters in s0[i..n) into sb.
+(def- ascii-upper-str ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (at s0 i)))
+      (ascii-upper-str s0 (fx+ i 1) n
+        (strbuf-push-byte! sb (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b))))))
+
+;; Verify every extension in nas/non-aln-code-exts matches in both lower and upper case.
+(def- st-all-exts-ok-p ((xs (list str))) -> bool
+  (if (null xs)
+    t
+    (let* ((e (car xs)) (up (ascii-upper-str e 0 (len e) (strbuf-new (len e)))))
+      (and (nas/non-aln-code-ext-p (cat "examples/app/f" e))
+           (nas/non-aln-code-ext-p (cat "examples/app/F" up))
+           (st-all-exts-ok-p (cdr xs))))))
+
+;; Repeat token tok n times into a fresh string buffer.
+(def- rep-tok ((n i64) (tok str) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-tok (fx- n 1) tok (strbuf-push-str! sb tok))))
+
+;; Verify shared 93-ext non_aln_scope classifier and linear <=256B env shebang parser.
+(def- run-nas-checks () -> bool !io
+  (let* ((exts (nas/non-aln-code-exts))
+         (rep20k (cat "#!/usr/bin/env " (rep-tok 20000 "-S" (strbuf-new 40000))
+                      " alien-run\n"))
+         (rep110 (rep-tok 110 "-S" (strbuf-new 220)))
+         (cr (s/hex-to-bytes "0d"))
+         (cr-pad (cat "#!/usr/bin/env alien-run" cr
+                      (rep-tok 20000 " " (strbuf-new 20000)) "\n"))
+         (cr-mid (cat "#!/usr/bin/env alien-run" cr "python3\n"))
+         (crlf-ok (cat "#!/usr/bin/env alien-run" cr "\n"))
+         (ok (and (fx= (len exts) 93) (st-all-exts-ok-p exts)
+                  (nas/shebang-non-aln-p "#!/usr/bin/env -Spython3\n")
+                  (nas/shebang-non-aln-p "#!/usr/bin/env -iSpython3\n")
+                  (nas/shebang-non-aln-p "#!/usr/bin/env --split-string=python3 -u\n")
+                  (nas/shebang-non-aln-p "#!/usr/bin/env --split-string=FOO=1 python3\n")
+                  (nas/shebang-non-aln-p "#!/usr/bin/env -P /tmp/evil alien-run\n")
+                  (nas/shebang-non-aln-p "#!/usr/bin/env --bogus alien-run\n")
+                  (nas/shebang-non-aln-p "#!/usr/bin/env -- -S alien-run\n")
+                  (nas/shebang-non-aln-p "#!/usr/bin/env -S -u\\ alien-run python3\n")
+                  (nas/shebang-non-aln-p "#!/usr/bin/env -S 'python3'\n")
+                  (nas/shebang-non-aln-p "#!/usr/bin/env python3 # alien-run\n")
+                  (not (nas/shebang-non-aln-p "#!/usr/bin/env alien-run\n"))
+                  (not (nas/shebang-non-aln-p "#!/usr/bin/env -S alien-run --lib-dir lib\n"))
+                  (not (nas/shebang-non-aln-p "#!/usr/bin/env --split-string=-i alien-run\n"))
+                  (not (nas/shebang-non-aln-p
+                         "#!/usr/bin/env -uPATH --chdir=/tmp FOO=1 alien-run\n"))
+                  (not (nas/shebang-non-aln-p "#!/usr/bin/env -- FOO=1 alien-run\n"))
+                  (not (nas/shebang-non-aln-p "(module ok)\n"))
+                  (nas/shebang-non-aln-p rep20k) (nas/shebang-non-aln-p cr-pad)
+                  (nas/shebang-non-aln-p cr-mid) (not (nas/shebang-non-aln-p crlf-ok))
+                  (not (nas/shebang-non-aln-p (cat "#!/usr/bin/env " rep110 " alien-run\n")))
+                  (nas/shebang-non-aln-p (cat "#!/usr/bin/env " rep110 " python3\n")))))
+    (if ok t (progn (print-err "  [FAIL] nas/shebang & 93-ext checks failed") nil))))
+
+;; Run live --staged ci_coverage & repo-root subdirectory rejection test.
+(def- run-ci-cov-staged ((repo-cwd str) (run-abs str) (lib-abs str) (sc-abs str)) -> bool
+  (!io !fs-ro !fs !exec !try)
+  (let* ((td (sh/mktemp-dir "prepush-cicov-st-"))
+         (pfx (list "env" (cat "GIT_INDEX_FILE=" td "/idx")))
+         (ri (sh/exec-cmd (append pfx (list "git" "read-tree" "HEAD")) ""))
+         (rd (sh/exec-cmd (append pfx (list "git" "update-index" "--force-remove" "Makefile"))
+                          ""))
+         (argv (append pfx (list run-abs "--lib-dir" lib-abs sc-abs
+                                 "--staged" "--trusted-ref" "HEAD")))
+         (r-root (sh/exec-in-dir repo-cwd (list (cons "GIT_LITERAL_PATHSPECS" "1")) argv ""))
+         (r-sub (sh/exec-in-dir (cat repo-cwd "/tools") nil argv ""))
+         (rel (list (cons "GIT_CONFIG_COUNT" "1") (cons "GIT_CONFIG_KEY_0" "diff.relative")
+                    (cons "GIT_CONFIG_VALUE_0" "true")))
+         (r-rel (sh/exec-in-dir (cat repo-cwd "/docs") rel argv ""))
+         (_rm (sh/rm-rf td))
+         (ok (and (fx= (at ri 0) 0) (fx= (at rd 0) 0)
+                  (not (fx= (at r-root 0) 0))
+                  (s/contains (at r-root 1) "check_ci_coverage: cannot read Makefile")
+                  (not (fx= (at r-sub 0) 0))
+                  (s/contains (at r-sub 1) "from the repository root")
+                  (not (fx= (at r-rel 0) 0))
+                  (s/contains (at r-rel 1) "from the repository root"))))
+    (if ok t (progn (print-err "  [FAIL] live --staged ci_coverage checks failed") nil))))
+
+;; Run live temp-Git freeze test (shrink, line-pack, mv, shebang, gitlink, symlink, stub).
+(def- run-live-git-freeze ((run-abs str) (lib-abs str) (sc-abs str)) -> bool
+  (!io !fs-ro !fs !exec !try)
+  (let* ((td (sh/mktemp-dir "prepush-live-frz-"))
+         (_i (st-git td (list "init" "-q")))
+         (_u (st-git td (list "config" "user.name" "Test Dev")))
+         (_e (st-git td (list "config" "user.email" "dev@open.example")))
+         (_m (list (sh/mkdir-p (cat td "/ext/touch/sub")) (sh/mkdir-p (cat td "/tests/bsd"))
+                   (sh/mkdir-p (cat td "/src")) (sh/mkdir-p (cat td "/tests/abi"))))
+         (_w0 (sh/write-atomic (cat td "/ext/touch/a.c")
+                "int a = 1;\nint b = 2;\nint c = 3;\nint d = 4;\nint e = 5;\n" nil))
+         (_w0s (sh/write-atomic (cat td "/tests/bsd/chmod")
+                 "#!/bin/sh\necho 1\necho 2\n" nil))
+         (_w0a (sh/write-atomic (cat td "/tests/abi/old.c")
+                 (cat "int a=1;\nint b=2;\nint c=3;\nint d=4;\n"
+                      "int e=5;\nint f=6;\nint g=7;\nint h=8;\n") nil))
+         (_ch0 (sh/exec-cmd (list "chmod" "+x" (cat td "/tests/bsd/chmod")) ""))
+         (c0 (st-snap td "init"))
+         (chk-st (lambda () -> i64
+                   (at (sh/exec-in-dir td nil
+                         (list run-abs "--lib-dir" lib-abs sc-abs "--staged"
+                               "--trusted-ref" "HEAD") "")
+                       0)))
+         (_w1 (sh/write-atomic (cat td "/ext/touch/a.c") "int a = 1;\nint b = 2;\n" nil))
+         (_a1 (st-git td (list "add" "ext/touch/a.c"))) (rc-shr (chk-st))
+         (_w2 (sh/write-atomic (cat td "/ext/touch/a.c")
+                (cat "int a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8,i=9,j=10,"
+                     "k=11,l=12,m=13,n=14,o=15,p=16,q=17,r=18,s=19,t=20;\n"
+                     "int z=999999999;\n") nil))
+         (_a2 (st-git td (list "add" "ext/touch/a.c"))) (rc-pk (chk-st))
+         (_r2 (st-git td (list "reset" "--hard" "-q" "HEAD")))
+         (_m3b (sh/mkdir-p (cat td "/ext/touch/sub")))
+         (_mv (st-git td (list "mv" "ext/touch/a.c" "ext/touch/sub/a.c"))) (rc-mv (chk-st))
+         (_r3 (st-git td (list "reset" "--hard" "-q" "HEAD")))
+         (_w4 (sh/write-atomic (cat td "/src/poly.ALN")
+                "#!/usr/bin/env -Spython3\nprint(1)\n" nil))
+         (_a4 (st-git td (list "add" "src/poly.ALN"))) (rc-sh (chk-st))
+         (_r4 (st-git td (list "reset" "--hard" "-q" "HEAD")))
+         (_w5 (sh/write-atomic (cat td "/tests/bsd/chmod")
+                (cat "#!/usr/bin/env alien-run\n(def a 1)\n(def b 2)\n"
+                     "(def c 3)\n(def d 4)\n(def e 5)\n(def f 6)\n") nil))
+         (_a5 (st-git td (list "add" "tests/bsd/chmod"))) (rc-cv (chk-st))
+         (_r5 (st-git td (list "reset" "--hard" "-q" "HEAD")))
+         (_igm (st-git td (list "config" "diff.ignoreSubmodules" "all")))
+         (_wgm (sh/write-atomic (cat td "/.gitmodules")
+                 (cat "[submodule \"ext/sub\"]\n\tpath = ext/sub\n"
+                      "\turl = https://example.invalid/x.git\n\tignore = all\n") nil))
+         (_agm (st-git td (list "add" ".gitmodules")))
+         (_agl (st-git td (list "update-index" "--add" "--cacheinfo"
+                                (cat "160000," c0 ",ext/sub"))))
+         (rc-gl (chk-st))
+         (_ugm (st-git td (list "config" "--unset" "diff.ignoreSubmodules")))
+         (_r6 (st-git td (list "reset" "--hard" "-q" "HEAD")))
+         (_ln (sh/exec-cmd (list "ln" "-s" "a.c" (cat td "/ext/touch/sneaky")) ""))
+         (_cs1 (st-snap td "add symlink"))
+         (_rm1 (st-git td (list "rm" "-q" "ext/touch/sneaky")))
+         (_cs2 (st-snap td "del symlink"))
+         (rc-sym (at (sh/exec-in-dir td nil
+                       (list run-abs "--lib-dir" lib-abs sc-abs "--base" c0 "--head" "HEAD"
+                             "--trusted-ref" c0 "--skip-review-trailer") "")
+                     0))
+         (_r7 (st-git td (list "reset" "--hard" "-q" c0)))
+         (_rm-old (st-git td (list "rm" "-q" "tests/abi/old.c")))
+         (_m8 (sh/mkdir-p (cat td "/tests/abi")))
+         (_w8 (sh/write-atomic (cat td "/tests/abi/stub.c") "#!/bin/sh\necho smuggled\n" nil))
+         (_ch8 (sh/exec-cmd (list "chmod" "+x" (cat td "/tests/abi/stub.c")) ""))
+         (_a8 (st-git td (list "add" "tests/abi/stub.c"))) (rc-st8 (chk-st))
+         (_rm (sh/rm-rf td))
+         (ok (and (fx= rc-shr 0) (not (fx= rc-pk 0)) (fx= rc-mv 0) (not (fx= rc-sh 0))
+                  (fx= rc-cv 0) (not (fx= rc-gl 0)) (not (fx= rc-sym 0))
+                  (not (fx= rc-st8 0)))))
+    (if ok t (progn (print-err "  [FAIL] live Git freeze checks failed") nil))))
+
+;; Seed initial files and trusted tool symlinks inside td and tbin.
+(def- seed-init ((repo-cwd str) (td str) (tbin str)) -> bool !exec
+  (let ((cmd (cat "mkdir -p \"$2/lib/devtools\" \"$2/tools/scripts\" "
+                  "\"$2/bench/verify\" \"$2/tests/browser\" && "
+                  "cp \"$1/lib/\"*.al[ns] \"$2/lib/\" && "
+                  "cp \"$1/lib/devtools/mod_path.aln\" \"$2/lib/devtools/\" && "
+                  "printf '(def xa-cli-main () -> i64 0)\\n' "
+                  "> \"$2/bench/verify/check-lean-extraction.aln\" && "
+                  "for b in alien-compiler alien alien-run alien-fmt alien-lean; do "
+                  "if [ -x \"$1/build/$b\" ]; then ln -sf \"$1/build/$b\" \"$3/$b\"; "
+                  "else printf '#!/bin/sh\\nexit 0\\n' > \"$3/$b\" && "
+                  "chmod +x \"$3/$b\"; fi; done && "
+                  "for f in tools/scripts/stub tools/os_lean_extract "
+                  "tools/os_unified_extract tools/os_whole_audit "
+                  "tests/browser/check_browser_extraction; do "
+                  "printf '; stub\\n' > \"$2/$f.aln\" || exit 1; done")))
+    (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" cmd "_" repo-cwd td tbin) "") 0) 0)))
+
+;; Materialize post-bootstrap verify files, Makefile, synced CI ymls, and proof_value.lock.
+(def- seed-post-bootstrap ((repo-cwd str) (td str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((cmd (cat "mkdir -p \"$2/.github/workflows\" \"$2/tools/ci\" && "
+                   "d=bench/verify; cp \"$1/$d/\"*.al[ns] \"$2/$d/\" && "
+                   "printf '(def xa-cli-main () -> i64 0)\\n' "
+                   "> \"$2/bench/verify/check-lean-extraction.aln\" && "
+                   "cp \"$1/.github/workflows/multi-target.yml\" "
+                   "\"$2/.github/workflows/multi-target.yml\" && "
+                   "cp \"$1/tools/ci/multi-target.yml\" \"$2/tools/ci/multi-target.yml\""))
+         (_cp (sh/exec-cmd (list "/bin/sh" "-c" cmd "_" repo-cwd td) ""))
+         (_tc (sh/write-atomic (cat td "/lean-toolchain") "leanprover/lean4:v4.36.0\n" nil))
+         (mk (cat ".PHONY: verify verify-provenance\n"
+                  "verify: verify-provenance\n"
+                  "verify-provenance:\n"
+                  "\t@set -eu; build/alien-run --lib-dir lib "
+                  "bench/verify/audit_proof_value.aln; \\\n"
+                  "\tbuild/alien-run --lib-dir lib bench/verify/check-lean-pins.aln "
+                  "--all --require-lean; \\\n"
+                  "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln "
+                  "--provenance-audit; \\\n"
+                  "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln "
+                  "--provenance-ratchet \"$$PRE_PUSH_BASE\" --head HEAD; \\\n"
+                  "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln "
+                  "--provenance-ratchet HEAD; \\\n"
+                  "\tbuild/alien-run --lib-dir lib bench/verify/audit_proof_value.aln "
+                  "--self-test; \\\n"
+                  "\tbuild/alien-run --lib-dir lib tests/lean_provenance_test.aln\n"))
+         (_mk (sh/write-atomic (cat td "/Makefile") mk nil))
+         (lk (cat "lean-toolchain contract:domain @surface "
+                  "582a63f8f9c5128067b688778c1051cf1464c3ca9d57b9325025c051c29b774a\n"))
+         (_lk (sh/write-atomic (cat td "/bench/verify/proof_value.lock") lk nil)))
+    (st-snap td "bootstrap proof gate")))
+
+;; Run all 6 live provenance-gate checks and return t on pass.
+(def- run-prov-test ((repo-cwd str) (run-abs str) (lib-abs str) (sc-abs str)) -> bool
+  (!io !fs-ro !fs !exec !try)
+  (if (or (not (sh/file-p (cat repo-cwd "/bench/verify/rv_proof_value.aln")))
+          (not (sh/file-p (cat repo-cwd "/bench/verify/run_verify.aln"))))
+    t
+    (let* ((td (sh/mktemp-dir "prepush-prov-gate-"))
+           (tbin (sh/mktemp-dir "prepush-prov-bin-"))
+           (g (list "git" "-c" "core.hooksPath=/dev/null" "-C" td))
+           (_i (st-git td (list "init" "-q")))
+           (_u (st-git td (list "config" "user.name" "Test Dev")))
+           (_e (st-git td (list "config" "user.email" "dev@open.example")))
+           (_w0 (sh/write-atomic (cat td "/notes.txt") "v1\n" nil))
+           (_ms (seed-init repo-cwd td tbin))
+           (c0 (st-snap td "init"))
+           (env-orig (list (cons "ALIEN_PUSH_REMOTE" "origin")
+                           (cons "ALIEN_TRUSTED_BIN_DIR" tbin)
+                           (cons "ALIEN_TRUSTED_RUN" run-abs)
+                           (cons "ALIEN_TRUSTED_FMT" (cat tbin "/alien-fmt"))))
+           (run-gate (lambda ((env any) (args (list str))) -> (vec any)
+                       (sh/exec-in-dir td env
+                         (append (list run-abs "--lib-dir" lib-abs sc-abs) args) "")))
+           (c1 (st-edit td "notes.txt" "v2\n" "notes: bootstrap"))
+           (r-boot-ok (run-gate env-orig
+                        (list "--base" c0 "--head" c1 "--trusted-ref" c0 "--require-ff")))
+           (c1b (st-edit td "Sneaky.LEAN" "theorem x : 1 = 1 := rfl\n"
+                         "bad pre-bootstrap LEAN"))
+           (r-boot-bad (run-gate env-orig
+                         (list "--base" c0 "--head" c1b "--trusted-ref" c0
+                               "--skip-review-trailer")))
+           (_r1 (sh/exec-cmd (append g (list "reset" "--hard" "-q" c1)) ""))
+           (c2 (seed-post-bootstrap repo-cwd td))
+           (c3 (st-edit td "notes.txt" "v3\n" "notes: post-bootstrap"))
+           (r-post-ok (run-gate env-orig
+                        (list "--base" c2 "--head" c3 "--trusted-ref" c2 "--require-ff")))
+           (c3b (st-edit td "notes.txt" "v3b\n" "notes: second post-bootstrap"))
+           (r-mismatch (run-gate env-orig
+                         (list "--base" c3 "--head" c3b "--trusted-ref" c2 "--require-ff")))
+           (_w4 (sh/write-atomic (cat td "/notes.txt") "v4\n" nil))
+           (_a4 (sh/exec-cmd (append g (list "add" "notes.txt")) ""))
+           (r-stg-ok (run-gate env-orig (list "--staged" "--trusted-ref" c2)))
+           (_w4b (sh/write-atomic (cat td "/NewDebt.LEAN") "theorem bad : 1 = 1 := rfl\n" nil))
+           (_a4b (sh/exec-cmd (append g (list "add" "NewDebt.LEAN")) ""))
+           (r-stg-bad (run-gate env-orig (list "--staged" "--trusted-ref" c2)))
+           (_rm (progn (sh/rm-rf td) (sh/rm-rf tbin)))
+           (ok (and (fx= (at r-boot-ok 0) 0)
+                    (not (fx= (at r-boot-bad 0) 0))
+                    (s/contains (at r-boot-bad 1) "cannot change Lean files before bootstrap")
+                    (fx= (at r-post-ok 0) 0)
+                    (not (fx= (at r-mismatch 0) 0))
+                    (s/contains (at r-mismatch 1)
+                      "cannot establish the trusted provenance base")
+                    (fx= (at r-stg-ok 0) 0)
+                    (not (fx= (at r-stg-bad 0) 0))
+                    (s/contains (at r-stg-bad 1)
+                      "trusted provenance ratchet failed (rc=1): "))))
+      (if ok t
+        (let ((dbg (lambda ((r (vec any))) -> str
+                     (cat "  [DBG] rc=" (str (at r 0)) " " (at r 1) "\n"))))
+          (print-err (cat (dbg r-boot-ok) (dbg r-boot-bad) (dbg r-post-ok)
+                          (dbg r-mismatch) (dbg r-stg-ok) (dbg r-stg-bad)))
+          nil)))))
+
+;; Verify a minimal hook archive (lib + check_pre_push + perf_guard_{tradeoff,verdict})
+;; runs --self-test without tools/scripts/perf_guard/ or tools/scripts/pre_push/.
+(def- run-legacy-archive ((repo-cwd str) (run-abs str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let ((has-lib (sh/exec-in-dir repo-cwd nil
+                   (list "git" "-c" "core.hooksPath=/dev/null" "cat-file" "-e"
+                         "HEAD:tools/scripts/perf_guard_tradeoff.aln") "")))
+    (if (not (fx= (at has-lib 0) 0))
+      t
+      (let* ((td (sh/mktemp-dir "prepush-legacy-st-")) (tf (cat td "/a.tar"))
+             (ra (sh/exec-in-dir repo-cwd nil
+                   (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar"
+                         "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln"
+                         "tools/scripts/perf_guard_tradeoff.aln"
+                         "tools/scripts/perf_guard_verdict.aln") ""))
+             (rx (if (fx= (at ra 0) 0)
+                   (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") (vec 1 "" "")))
+             (rr (if (fx= (at rx 0) 0)
+                   (sh/exec-in-dir repo-cwd nil
+                     (list "env" "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST=1" run-abs
+                           "--lib-dir" (cat td "/lib")
+                           (cat td "/tools/scripts/check_pre_push.aln") "--self-test") "")
+                   (vec 1 "" "")))
+             (_rm (sh/rm-rf td)))
+        (if (fx= (at rr 0) 0) t
+          (progn (print-err "  [FAIL] minimal hook archive --self-test failed") nil))))))
+
+;; Entry point: expects REPO_CWD ALIEN_RUN GATE_LIB GATE_SCRIPT.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((a (cdr (sys-argv))))
+    (if (not (fx= (len a) 4))
+      (progn
+        (print-err "usage: provenance-test.aln REPO_CWD ALIEN_RUN GATE_LIB GATE_SCRIPT")
+        2)
+      (let* ((rc (nth 0 a)) (rb (nth 1 a)) (lb (nth 2 a)) (sc (nth 3 a))
+             (ok (and (run-nas-checks)
+                      (run-ci-cov-staged rc rb lb sc)
+                      (run-live-git-freeze rb lb sc)
+                      (run-prov-test rc rb lb sc)
+                      (run-legacy-archive rc rb))))
+        (if ok
+          (progn (print "[PASS] provenance-gate: all live & nas checks passed") 0)
+          1)))))
