@@ -255,7 +255,7 @@
           (h5-inherited-attr doc m (nd m nid 2) attr (fx- hops 1))))))
   ;; Split lowercase language tag/range `s[i..n)` on `'-'` into non-empty subtags.
   (def- lang-subtags ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n) (reverse acc)
+    (if (fx>= i n) (lim/lim-rv acc)
       (let* ((d (_cu/find-char s i n 45)) (e (if (fx< d 0) n d)))
         (lang-subtags s (fx+ e 1) n (cons (sub s i e) acc)))))
   ;; RFC 4647 sec. 3.3.2 Extended Filtering match of element subtags `cs` against language range subtags `rs` (`first?=t` at primary subtag).
@@ -328,18 +328,18 @@
             (sc-intern-rev (cdr rev) nid sc1 (cons (cons (fx+ (fxshl nid 3) cb) cp) acc)))))))
   ;; Intern every comma-separated arm of `CompiledSel` into `sc`.
   (def- intern-arms ((arms CompiledSel) (sc SibCache) (acc CompiledSel)) -> (values CompiledSel SibCache)
-    (if (null arms) (values (reverse acc) sc)
-      (bind (a1 sc1) (sc-intern-rev (reverse (car arms)) 0 sc nil)
+    (if (null arms) (values (lim/lim-rv acc) sc)
+      (bind (a1 sc1) (sc-intern-rev (lim/lim-rv (car arms)) 0 sc nil)
         (intern-arms (cdr arms) sc1 (cons a1 acc)))))
   ;; Intern selector suffix chains into `sc`; returned suffix IDs are valid only with the returned `SibCache`.
   (def h5-intern-sel ((cs CompiledSel) (sc SibCache)) -> (pair CompiledSel SibCache)
     (bind (cs1 sc1) (intern-arms cs sc nil) (cons cs1 sc1)))
   ;; Clear cached suffix IDs from combinator tags in part list `ps`.
   (def- strip-parts ((ps (list (pair i64 str))) (acc (list (pair i64 str)))) -> (list (pair i64 str))
-    (if (null ps) (reverse acc) (strip-parts (cdr ps) (cons (cons (fxand (pt-tg ps) 7) (pt-cp ps)) acc))))
+    (if (null ps) (lim/lim-rv acc) (strip-parts (cdr ps) (cons (cons (fxand (pt-tg ps) 7) (pt-cp ps)) acc))))
   ;; Clear cached suffix IDs from every arm in `CompiledSel`.
   (def- strip-arms ((cs CompiledSel) (acc CompiledSel)) -> CompiledSel
-    (if (null cs) (reverse acc)
+    (if (null cs) (lim/lim-rv acc)
       (let ((a (car cs))) (strip-arms (cdr cs) (cons (if (or (null a) (fx= (fxshr (pt-tg a) 3) 0)) a (strip-parts a nil)) acc)))))
   ;; Strip SibCache-specific suffix IDs from `cs` so it is safe to evaluate against a fresh SibCache.
   (def h5-strip-sel ((cs CompiledSel)) -> CompiledSel (strip-arms cs nil))
@@ -396,7 +396,7 @@
                        (fwd? bool) (depth i64) (rem i64) (sc SibCache)) -> (values bool i64 SibCache)
     (let* ((need? (fx= (fxshr (pt-tg parts) 3) 0)) (rem0 (if need? (fx- rem (len parts)) rem)))
       (if (fx<= rem0 0) (values nil 0 sc)
-        (bind (ps0 sc0) (if need? (sc-intern-rev (reverse parts) 0 sc nil) (values parts sc))
+        (bind (ps0 sc0) (if need? (sc-intern-rev (lim/lim-rv parts) 0 sc nil) (values parts sc))
           (bind (e0 rem1 sc1) (h5-sib-get cx par ps0 fwd? depth rem0 sc0 nil)
             (let ((m (selctx-m cx)))
               (values (and (fx> e0 0) (let ((ne (nd m nid 8)) (ee (nd m e0 8))) (if fwd? (fx> ne ee) (fx< ne ee)))) rem1 sc1)))))))
@@ -745,7 +745,7 @@
   ;; Single-pass filter dropping any comma-separated ruleset group sharing `decls` pointer `d0` with an invalid selector arm (CSS2.1 §4.1.7).
   (def- filter-grp-go ((crs (list css/CssRule)) (d0 (list css/CssDecl)) (ok? bool) (acc0 (list css/CssRule)) (kept (list css/CssRule))) -> (list css/CssRule)
     (if (null crs)
-      (reverse (if ok? kept acc0))
+      (lim/lim-rv (if ok? kept acc0))
       (let* ((r (car crs)) (d (css/cssrule-decls r)) (same? (eq d d0))
              (a0 (if (or same? (not ok?)) acc0 kept)) (ok0 (if same? ok? t)) (k0 (if same? kept a0))
              (sel (css/cssrule-selector r)) (v? (v16-selector-valid? sel))
@@ -761,7 +761,7 @@
     (let* ((cm (find-top-comma s i n 0)) (arm (trim-arm s i cm n)) (an (len arm)))
       (if (or (fx= an 0) (not (sel-arm-valid-go arm 0 an 2 0))) nil
         (let ((acc1 (cons (parse-complex-go arm 0 an 0 nil) acc)))
-          (if (fx< cm 0) (reverse acc1) (compile-sel-arms s (fx+ cm 1) n acc1))))))
+          (if (fx< cm 0) (lim/lim-rv acc1) (compile-sel-arms s (fx+ cm 1) n acc1))))))
   ;; Validate and compile a CSS selector list once (`<= 2048 B`) for repeated node matching.
   (def v16-compile-selector ((sel str)) -> (? CompiledSel)
     (let ((tr (css/css-trim sel))) (if (or (fx= (len tr) 0) (fx> (len tr) 2048)) nil (compile-sel-arms tr 0 (len tr) nil))))
@@ -783,7 +783,7 @@
   (def- h5-query-go ((cx SelCtx) (cs CompiledSel) (ord i64-vec) (k i64) (olen i64) (all? bool)
                      (rem i64) (sc SibCache) (acc (list i64))) -> (pair (res/Result (list i64) str) i64)
     (cond ((fx<= rem 0) (cons (res/Err "ERR_CSS: selector query work budget exceeded") 0))
-          ((fx>= k olen) (cons (res/Ok (reverse acc)) rem))
+          ((fx>= k olen) (cons (res/Ok (lim/lim-rv acc)) rem))
           (t (let ((nid (fxshr (lim/lim-iv-r ord k) 20)))
                (bind (hit r1 sc1) (match-compiled-go? cx nid cs 0 (fx- rem 1) sc)
                  (h5-query-go cx cs ord (if (and hit (not all?)) olen (fx+ k 3)) olen all? r1 sc1 (if hit (cons nid acc) acc)))))))

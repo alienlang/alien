@@ -89,7 +89,7 @@
   ;; Normalized uniform corner radius for box `(x0, y0, w, h)` with requested radius `r0`.
   (def- box-norm-rad ((_x0 i64) (_y0 i64) (w i64) (h i64) (r0 i64)) -> i64
     (p18/v18-norm-rad-u w h r0))
-  ;; True when `b`'s matrix is a pure identity translation to its CSS `(x, y)` (matches `paint-box-fields!` device-pixel rasterizer).
+  ;; True when `b`'s matrix is a pure identity translation to its CSS `(x, y)`.
   (def- box-axis-aligned? ((b PresentedBoxV17)) -> bool
     (let ((m (presentedboxv17data-mat b)))
       (and (mat-ident-2x2? m) (fx= (w16fx/mat2d-tx m) (fxshl (presentedboxv17data-x b) 16))

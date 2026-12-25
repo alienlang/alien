@@ -210,10 +210,6 @@
             ((se? enc "br") (decode-brotli-bytes raw-body eff-max))
             (t (res/Err (cat "ERR_ENCODING: unsupported Content-Encoding " enc))))))))
 
-  ;; Decode an HTTP body under explicit BrowserLimits (case-insensitive identity, gzip, deflate, zstd, br).
-  (def- decode-http-body-limits ((encoding str) (raw-body str) (limits lim/BrowserLimits)) -> (res/Result str str)
-    (decode-content-encoding encoding raw-body limits))
-
   ;; Decode an HTTP body under default BrowserLimits (case-insensitive identity, gzip, deflate, zstd, br).
   (def- decode-http-body ((encoding str) (raw-body str)) -> (res/Result str str)
     (decode-content-encoding encoding raw-body (lim/browser-default-limits))))

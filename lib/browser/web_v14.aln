@@ -18,7 +18,6 @@
   (def- (tl a) ((xs (list a))) -> (list a) (if (eq xs "") (tl xs) (cdr xs)))
   (def- (ka a b) ((p (pair a b))) -> a (if (eq p "") (ka p) (car p)))
   (def- (kd a b) ((p (pair a b))) -> b (if (eq p "") (kd p) (cdr p)))
-  (def- (rv a) ((xs (list a))) -> (list a) (if (eq xs "") (rv xs) (reverse xs)))
   ;; Pre-guarded wrapper over Lean-verified `sec-transform-sticky-ok` (fails closed without trapping).
   (def- v14-transform-sticky-guard? ((sticky-depth i64)) -> bool
     (and (fx>= 0 -1000000) (fx<= 0 1000000) (fx>= 0 -1000000) (fx<= 0 1000000)
@@ -120,13 +119,11 @@
   (if (fx= q 0) 0 (let* ((aq (_cu/imin (_cu/iabs q) 6000000000)) (m (fx* 100 (lim/lim-fxd (fx+ (fx* (fx+ (fx* aq 2) 1) 10000) 65536) 131072)))) (if (fx< q 0) (fx- 0 m) m))))
  (num? 0)
  (t (let ((px (w17/v17-eval-css-len-px s vw vh rf em 16 nil -65536 65536))) (if (fx= px (w17/CSS-MATH-NONE)) 0 (fx* px 1000000))))))))))
-  ;; Safe indexed lookup into short transform arg list `xs` returning `""` when out of bounds.
-  (def- la ((xs (list str)) (k i64)) -> str (cond ((null xs) "") ((fx= k 0) (hd xs)) (t (la (tl xs) (fx- k 1)))))
   ;; Overflow-safe micro product `(u * k) / 10^6` clamped to `[-10^12, 10^12]` (`0 <= u <= 10^12`, `|k| <= 10^11`).
   (def- tr-mm ((u i64) (k i64)) -> i64
     (_cu/clampi (fx+ (fx* (lim/lim-fxd u 1000000) k) (lim/lim-fxd (fx* (lim/lim-fxmod u 1000000) k) 1000000)) -1000000000000 1000000000000))
   ;; Evaluate `<number>` argument `k` in micro units.
-  (def- tr-num ((args (list str)) (k i64)) -> i64 (tr-ev (la args k) 100 100 -1 16))
+  (def- tr-num ((args (list str)) (k i64)) -> i64 (tr-ev (lim/lim-nth-s args k "") 100 100 -1 16))
   ;; Chain state `st`: `[0]` = remaining `perspective()` distance (`0` = none), `[1..3]` = signed outer axis of local X/Y/Z,
   ;; `[4..6]` = unsigned micro scale and `[7..9]` = micro px translation along outer X/Y/Z, `[10..11]` = residual micro-% translation along outer X/Y when `bw`/`bh < 0`.
   ;; Scale local axis `k` by `f` (preserving sign on `st[k]` so `matrix(-1,0,0,-1,0,0)` / `scale(-1)` matches `rotate(180deg)` for subsequent translates and descendants).
@@ -170,7 +167,7 @@
   ;; Apply `rotate3d()` about the single non-zero axis among `k..3` (oblique axes are not modeled).
   (def- st-rot3 ((args (list str)) (st !i64-vec) (k i64)) -> !i64-vec
     (if (fx> k 3) st
-      (let ((q (udeg-q (c4/c4-angle-udeg (la args 3)))) (v (tr-num args (fx- k 1))))
+      (let ((q (udeg-q (c4/c4-angle-udeg (lim/lim-nth-s args 3 "")))) (v (tr-num args (fx- k 1))))
         (cond ((fx= v 0) (st-rot3 args st (fx+ k 1)))
               ((and (or (fx> k 1) (fx= (tr-num args 1) 0)) (or (fx> k 2) (fx= (tr-num args 2) 0))) (st-turn (if (or (fx>= v 0) (fx<= q 0)) q (fx- 4 q)) st k))
               (t st)))))
@@ -193,7 +190,7 @@
     (let ((ax (fxand fk 3)) (g (fxshr fk 2)))
       (cond ((fx<= g 1)
              (let ((xs (if (and (fx= fk 4) (null (tl args))) (cons (hd args) args) args)))
-               (st-each (rv xs) st (if (fx= ax 0) (len xs) ax) g vw vh em rw rh)))
+               (st-each (lim/lim-rv xs) st (if (fx= ax 0) (len xs) ax) g vw vh em rw rh)))
             ((fx= fk 12) (st-rot3 args st 1))
             ((fx= g 3) (st-turn (udeg-q (c4/c4-angle-udeg (hd args))) st ax))
             ((fx= fk 16) (st-mat st args 2))
@@ -235,12 +232,12 @@
       (if (fx= (len s) 0) (values dx0 dy0)
         (let* ((ts (css/css-value-tokens-cap s 4)) (nt (len ts)))
           (if (or (fx< nt 1) (fx> nt 3)) (values dx0 dy0)
-            (let* ((t0 (hd ts)) (t1 (la ts 1))
+            (let* ((t0 (hd ts)) (t1 (lim/lim-nth-s ts 1 ""))
                    (k1 (if (fx>= nt 2) (c4/c4-ori-kw t1) -1)) (k0 (c4/c4-ori-kw t0))
                    (sw? (parse-tr-origin-sw? k1 nt k0))
                    (oy2 (if (and (fx= nt 1) (fx< k0 4)) bh (ori-axis-2 (if (or (fx= nt 1) sw?) t0 t1) bh t vw vh em)))
                    (ox2 (if (and (fx= nt 1) (fx>= k0 4)) bw (ori-axis-2 (if sw? t1 t0) bw nil vw vh em))))
-              (if (or (not (or (fx< nt 3) (c4/c4-tr-arg-ok? (la ts 2) 3))) (fx= ox2 -999999999) (fx= oy2 -999999999)) (values dx0 dy0)
+              (if (or (not (or (fx< nt 3) (c4/c4-tr-arg-ok? (lim/lim-nth-s ts 2 "") 3))) (fx= ox2 -999999999) (fx= oy2 -999999999)) (values dx0 dy0)
                 (values (fx+ (fx* 2 ox) ox2) (fx+ (fx* 2 oy) oy2)))))))))
   ;; `sw?` step of `parse-tr-origin`, kept out of line for code size.
   (def- parse-tr-origin-sw? ((k1 i64) (nt i64) (k0 i64)) -> bool
@@ -311,7 +308,7 @@
   ;; Split an unbroken token into UTF-8-safe chunks of at most `max-chars` codepoints (max 64 chunks).
   (def- word-break-go ((s str) (i i64) (n i64) (mc i64) (acc (list str)) (cnt i64)) -> (list str)
     (if (or (fx>= i n) (fx>= cnt 64))
-      (rv acc)
+      (lim/lim-rv acc)
       (let* ((e (v14-utf8-prefix-end s i n mc))
              (e1 (if (fx<= e i) (kd (w17/v17-cp-next s i n)) e)))
         (word-break-go s e1 n mc (cons (sub s i e1) acc) (fx+ cnt 1)))))

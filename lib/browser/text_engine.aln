@@ -177,10 +177,6 @@
         nil
         (let ((base-rtl (text-base-dir-rtl? s)))
           (bidi-runs-go s 0 n base-rtl 0 base-rtl nil nil)))))
-  ;; Return runs in visual left-to-right painting order (reverses logical order for RTL paragraphs).
-  (def- text-bidi-visual-runs ((s str)) -> (list BidiRun)
-    (let ((runs (text-bidi-runs s)))
-      (if (text-base-dir-rtl? s) (reverse runs) runs)))
   ;; 3. True O(N) UAX #14-Aware Unicode Line Breaking & Overflow-Safe Measurement
   ;; Clamp font size & display columns BEFORE multiplying to prevent 61-bit fixnum wrap!
   (def- text-measure-unicode-q4 ((s str) (font-sz-q4 i64) (font (? ttf/TtfFont))) -> i64

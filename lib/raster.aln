@@ -159,13 +159,13 @@
   ;; ClipRect constructor.
   (def make-cliprect ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> ClipRect (sc/make-cliprect x0 y0 x1 y1))
   ;; Clip left bound.
-  (def cliprect-x0 ((c ClipRect)) -> i64 (sc/cliprect-x0 c))
+  (def cliprect-x0 ((c ClipRect)) -> i64 (let ((v (sc/cliprect-x0 c))) v))
   ;; Clip top bound.
-  (def cliprect-y0 ((c ClipRect)) -> i64 (sc/cliprect-y0 c))
+  (def cliprect-y0 ((c ClipRect)) -> i64 (let ((v (sc/cliprect-y0 c))) v))
   ;; Clip right bound (exclusive).
-  (def cliprect-x1 ((c ClipRect)) -> i64 (sc/cliprect-x1 c))
+  (def cliprect-x1 ((c ClipRect)) -> i64 (let ((v (sc/cliprect-x1 c))) v))
   ;; Clip bottom bound (exclusive).
-  (def cliprect-y1 ((c ClipRect)) -> i64 (sc/cliprect-y1 c))
+  (def cliprect-y1 ((c ClipRect)) -> i64 (let ((v (sc/cliprect-y1 c))) v))
   ;; Constructs a ClipRect.
   (def clip-rect ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> ClipRect (sc/clip-rect x0 y0 x1 y1))
   ;; Full-canvas ClipRect [0, w) x [0, h).

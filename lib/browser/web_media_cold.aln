@@ -2,7 +2,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, zero image/SVG decoder imports.
 
 (module browser.web_media_cold
-  (export WEB-INLINE-DATA-URI-CAP InlineMediaDesc inlinemediadesc-key inlinemediadesc-kind inlinemediadesc-nid inlinemediadesc-payload web-h5-enum-inline-media web-h5-has-inline-media? web-h5-subresources-json web-encode-form-get-url web-blit-image-clipped! web-blit-image-styled! web-json-escape web-jarr-go web-url-scheme-code)
+  (export WEB-INLINE-DATA-URI-CAP InlineMediaDesc inlinemediadesc-key inlinemediadesc-kind inlinemediadesc-nid inlinemediadesc-payload web-h5-enum-inline-media web-h5-has-inline-media? web-h5-subresources-json web-encode-form-get-url web-blit-image-clipped! web-blit-image-styled! web-blit-image-px! web-json-escape web-jarr-go web-url-scheme-code)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -95,7 +95,7 @@
                (sr (if (and (fx>= kind 0) (fx<= kind 2)) (h5-attr-str doc nid (if (fx= kind 0) "href" "src")) ""))
                (inl? (or (fx= kind 3) (and (fx= kind 1) (is-admitted-data-img? sr))))
                (st1 (cons (if inl? (fxor vst0 65536) vst0) (if (or (fx< kind 0) inl?) bkts (bkt-add bkts kind base caps sr))))
-               (st2 (if go? (h5-sub-loop doc (h5/html-children doc nid)
+               (st2 (if go? (h5-sub-loop doc (lim/lim-rv (h5/html-children-rev doc nid))
                               (fxor (fx+ depth 1) (if (or (fx> df 65535) (and html-ns? (fx= tk 2))) 65536 0))
                               base caps st1) st1)))
           (h5-sub-loop doc (lim/lim-kd cs) df base caps st2)))))
@@ -108,10 +108,10 @@
       (h5-sub-loop doc (list (h5/html-document doc)) 0 base caps (cons 0 (vec-make 3 (cons nil (cons 0 (map))))))))
   ;; Parse HTML under subresource/inline-media limits.
   (def- h5-parse-sub ((raw-html str)) -> (res/Result h5/HtmlDoc str)
-    (h5/html-parse-opts-std raw-html (h5/html-limits-i64 2097152 128 16384 256 2097152)))
+    (h5/html-parse-std-i64 raw-html 2097152 128 16384 256))
   ;; Append JSON array of reversed URL list `xs` onto `sb` after prefix `pfx` (`]` closed).
   (def- push-bkt-json! ((sb !strbuf) (pfx str) (xs (list str))) -> !strbuf
-    (jarr-sb! (reverse xs) t (pb! (strbuf-push-str! sb pfx) 91)))
+    (jarr-sb! (lim/lim-rv xs) t (pb! (strbuf-push-str! sb pfx) 91)))
   ;; Discover and audit external stylesheet, image, and audio subresource URLs in `raw-html` as JSON.
   (def web-h5-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64) (max-aud i64)) -> str
     (let ((bp (parse-base-url base-url)))
@@ -142,12 +142,12 @@
                    ((lim/lim-se? tg "svg")
                     (h5-enum-loop doc rest depth stk cap (fx+ (fx+ st0 4294967296) 281474976710656)
                       (cons (make-inlinemediadesc (cat "iseq:" (lim/lim-i64->str si)) "svg" nid si "") items)))
-                   (t (let ((kids (h5/html-children doc nid)))
+                   (t (let ((kids (lim/lim-rv (h5/html-children-rev doc nid))))
                         (if (null kids) (h5-enum-loop doc rest depth stk cap st0 items)
                           (h5-enum-loop doc kids (fx+ depth 1) (if (null rest) stk (cons (cons rest depth) stk)) cap st0 items))))))))))))
   ;; Enumerate up to `max-items` inline `data:image/*` and `<svg>` descriptors in document order.
   (def web-h5-enum-inline-media ((doc h5/HtmlDoc) (max-items i64)) -> (list InlineMediaDesc)
-    (reverse (h5-enum-loop doc (list (h5/html-document doc)) 0 nil (_cu/clampi max-items 0 64) 0 nil)))
+    (lim/lim-rv (h5-enum-loop doc (list (h5/html-document doc)) 0 nil (_cu/clampi max-items 0 64) 0 nil)))
   ;; Fast cold detector reusing the exact same subresource walker (zero duplicate HtmlDoc walker in cold Wasm32).
   (def web-h5-has-inline-media? ((raw-html str)) -> bool
     (match (h5-parse-sub raw-html) ((res/Err _) nil) ((res/Ok doc) (fx> (lim/lim-ka (h5-sub-run doc nil nil 0 0 0)) 65535))))
@@ -223,16 +223,20 @@
         (blit-styled-rows! b1 w src bw bh x0 y0 rw rh cx0 cx1 (fx+ dy 1) dy1 op rad))))
   ;; True when `(a, b)` are both in `[1..hi]`.
   (def- dims-ok? ((a i64) (b i64) (hi i64)) -> bool (and (fx> a 0) (fx<= a hi) (fx> b 0) (fx<= b hi)))
-  ;; Blit RGBA `BitmapAsset` scaled to `(x0, y0, rw, rh)` with opacity `op`, corner radius `rad0`, and `clip`.
+  ;; `web-blit-image-px!` for callers holding a raster `ClipRect`.
   (def web-blit-image-styled! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
                                (bm pt/BitmapAsset) (op i64) (rad0 i64) (clip r/ClipRect)) -> !u8-vec
+    (web-blit-image-px! buf w h x0 y0 rw rh bm op rad0 (pt/clip->px clip)))
+  ;; Blit RGBA `BitmapAsset` scaled to `(x0, y0, rw, rh)` with opacity `op`, corner radius `rad0`, and `clip`.
+  (def web-blit-image-px! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
+                               (bm pt/BitmapAsset) (op i64) (rad0 i64) (clip pt/PxClip)) -> !u8-vec
     (let ((bw (pt/bitmapasset-w bm)) (bh (pt/bitmapasset-h bm)) (src (pt/bitmapasset-rgba bm)))
       (if (or (fx<= op 0) (not (dims-ok? w h 16384)) (not (dims-ok? rw rh 65536)) (not (dims-ok? bw bh 16384))
               (fx< (u8-vec-len buf) (fxshl (fx* w h) 2)) (fx< (u8-vec-len src) (fxshl (fx* bw bh) 2))) buf
-        (let ((cx0 (_cu/imax x0 (_cu/clampi (r/cliprect-x0 clip) 0 w))) (cy0 (_cu/imax y0 (_cu/clampi (r/cliprect-y0 clip) 0 h)))
-              (cx1 (_cu/imin (fx+ x0 rw) (_cu/clampi (r/cliprect-x1 clip) 0 w))) (cy1 (_cu/imin (fx+ y0 rh) (_cu/clampi (r/cliprect-y1 clip) 0 h))))
+        (let ((cx0 (_cu/imax x0 (_cu/clampi (pt/pxclip-x0 clip) 0 w))) (cy0 (_cu/imax y0 (_cu/clampi (pt/pxclip-y0 clip) 0 h)))
+              (cx1 (_cu/imin (fx+ x0 rw) (_cu/clampi (pt/pxclip-x1 clip) 0 w))) (cy1 (_cu/imin (fx+ y0 rh) (_cu/clampi (pt/pxclip-y1 clip) 0 h))))
           (if (or (fx>= cx0 cx1) (fx>= cy0 cy1)) buf
             (blit-styled-rows! buf w src bw bh x0 y0 rw rh cx0 cx1 cy0 cy1 (_cu/clampi op 0 255) (_cu/imin rad0 (fxshr (_cu/imin rw rh) 1))))))))
   ;; Blit RGBA `BitmapAsset` clipped to full `(w x h)` framebuffer at full opacity.
   (def web-blit-image-clipped! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64) (bm pt/BitmapAsset)) -> !u8-vec
-    (web-blit-image-styled! buf w h x0 y0 rw rh bm 255 0 (r/make-cliprect 0 0 w h))))
+    (web-blit-image-px! buf w h x0 y0 rw rh bm 255 0 (pt/px-clip 0 0 w h))))

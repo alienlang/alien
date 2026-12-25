@@ -282,7 +282,7 @@
   ;; Pops foreign elements until the current node ends the breakout, then reprocesses with the insertion mode rules.
   (def- breakout ((m !i64-vec)) -> !i64-vec
     (let ((cur (d/stack-top m)))
-      (if (or (fx<= (d/reg m sp) 1) (breakout-stop? (at m cur) (d/nd-tag m cur)))
+      (if (or (fx<= (d/reg m sp) 1) (breakout-stop? (i64-vec-ref m cur) (d/nd-tag m cur)))
         (let ((mode (d/reg m mode))) (d/set-use m mode))
         (breakout (d/pop-open m)))))
 

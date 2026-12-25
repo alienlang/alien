@@ -134,7 +134,7 @@
 
 ;; Return lightweight zero-os_ref V15 runtime capability & security metadata JSON.
 (def- browser-web-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
-  (write-out "{\"ok\":true,\"version\":\"18.0\",\"domains\":20,\"objects\":47,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":850,\"lean4_theorems_total\":871,\"security_assertions\":1729,\"wasm_tier\":\"4-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"css_v16\":true,\"css_v17\":true,\"css_v18\":true,\"bidi_v18\":true,\"js_sched_v18\":true,\"webauthn_v18\":true,\"imgdec_sandbox_64m\":true,\"atomic_present_v18\":true,\"presented_frame\":true,\"canvas2d_cap\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
+  (write-out "{\"ok\":true,\"version\":\"18.0\",\"domains\":20,\"objects\":47,\"objects_v2\":60,\"lean4_theorems\":850,\"security_assertions\":1729,\"wasm_tier\":\"4-tier-lazy\",\"anet_v2_manifest\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"imgdec_sandbox_64m\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
              out-buf out-cap))
 
 (export-c "browser_audit_url_json" browser-audit-url-json ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
@@ -410,7 +410,7 @@
         (if (not (wb/jsstateenv-ok env)) -1
           (let* ((fvs0 (gm st 36)) (add (wb/jsstateenv-st env)) (m (wb/wb-merge-safe-form-vals (lim/lim-mkeys-s add) add fvs0 (len fvs0) 0)))
             (commit-st (sp2 st 36 (lim/lim-ka m) 38 t))
-            (lim/lim-kd m)))))))
+            (cdr m)))))))
 
 ;; V12/V17 bounded live Find-in-Page tagged with `content_rev` & `frame_id`.
 (def- browser-web-find-v12-json ((q-ptr any) (q-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi

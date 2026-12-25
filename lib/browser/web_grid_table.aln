@@ -18,8 +18,6 @@
   (def- (ka a b) ((p (pair a b))) -> a (if (eq p "") (ka p) (car p)))
   (def- (kd a b) ((p (pair a b))) -> b (if (eq p "") (kd p) (cdr p)))
   (def- (tail-of a) ((xs (list a))) -> (list a) (if (eq xs "") (tail-of xs) (cdr xs)))
-  ;; Share the result check when finalizing reversed layout accumulators.
-  (def- (finish-list a) ((xs (list a))) -> (list a) (if (eq xs "") (finish-list xs) (reverse xs)))
   ;; Read a nonempty token stream with the string guard shared across scanners.
   (def- token ((xs (list str))) -> str (car xs))
   ;; Check the element type once at the common layout item boundary.
@@ -120,7 +118,7 @@
       (if (fx= x (w17/CSS-MATH-NONE)) -99999 x)))
   ;; --- Real CSS Grid track parser & solver (`repeat(N, 1fr)` / mixed `px` + `fr` + `%`) ---
   ;; Split a grid template/area string into top-level tokens (separating compact `[name]20px[name]`, `0x1F` comment boundaries & balanced parens; capped at `rem` tokens).
-  (def- split-grid-toks ((n i64) (s str) (i i64) (acc (list str)) (rem i64)) -> (list str) (if (fx<= rem 0) (finish-list acc) (let ((a (css/css-sep-trim-l s i n))) (if (fx>= a n) (finish-list acc)
+  (def- split-grid-toks ((n i64) (s str) (i i64) (acc (list str)) (rem i64)) -> (list str) (if (fx<= rem 0) (lim/lim-rv acc) (let ((a (css/css-sep-trim-l s i n))) (if (fx>= a n) (lim/lim-rv acc)
           (let ((e (scan-grid-tok-end s a a n 0))) (split-grid-toks n s e (cons (sub s a e) acc) (fx- rem 1)))))))
   ;; End index of one top-level grid track or `[line-name]` token (spaces inside parens/brackets stay attached; `[...]` and `0x1F` split cleanly).
   (def- scan-grid-tok-end ((s str) (a i64) (i i64) (n i64) (depth i64)) -> i64 (if (fx>= i n) i (let ((b (lim/lim-b-at s i))) (cond ((and (fx= depth 0) (or (and (or (fx= b 91) (fx= b 34) (fx= b 39)) (fx> i a)) (css/css-sep? b))) i)
@@ -165,7 +163,7 @@
         (glanes-pk-stats (tail-of pks) (if (and (fx= k 2) (not fx-min?)) (fx+ ac 1) ac) (if (or (fx= k 0) fx-min?) (fx+ fs v) fs)))))
   ;; Expand token list into packed `GridTrack` list (`its` non-nil enables `grid-lanes` intrinsic auto-repeat, prepending `-9` when triggered; `vw`: `-1` col, `>=0` row, `-2` iar-col, `-3` iar-row).
   (def- parse-tracks-go ((toks0 (list str)) (all-toks (list str)) (its (list (pair lh/LegacyNode ws/Sty))) (vars (map str str)) (fs i64) (cw i64) (vw i64) (vh i64) (gap i64) (dep i64) (iar? bool) (acc (list i64))) -> (list i64)
-    (if (or (null toks0) (fx>= (len acc) 64)) (let ((r (finish-list acc))) (if iar? (cons -9 r) r)) (let* ((tk (ws/trim (token toks0))) (rp (parse-repeat-tok tk all-toks vars fs cw vh gap dep (if (fx>= vw 0) 2 1))) (gl? (fx<= vw -2))
+    (if (or (null toks0) (fx>= (len acc) 64)) (let ((r (lim/lim-rv acc))) (if iar? (cons -9 r) r)) (let* ((tk (ws/trim (token toks0))) (rp (parse-repeat-tok tk all-toks vars fs cw vh gap dep (if (fx>= vw 0) 2 1))) (gl? (fx<= vw -2))
              (rpk (ka rp)) (rc (repeat-count rpk)) (af? (flagged? rpk 256)) (au-rep? (and gl? (fx>= rpk 128))) (axis (if gl? -1 vw))
              (sub (if (fx> rc 0) (parse-tracks-go (kd rp) (kd rp) nil vars fs cw axis vh gap 1 nil nil) nil)) (st (if au-rep? (glanes-pk-stats sub 0 0) 0)) (acnt (fxand st 255)) (fsum (fxshr st 8))
              (hit? (and au-rep? (or (fx> acnt 0) af?))) (rc1 (if (fx= acnt 0) rc (let ((ucnt (len sub)) (op (sum-tok-mins 0 all-toks vars fs cw vh 0 0)))
@@ -368,7 +366,7 @@
   ;; True when any direct child is a complex block/table container.
   (def has-complex-child? ((ns (list lh/LegacyNode))) -> bool (cond ((null ns) nil) ((ws/tg-in3? (lh/legacynode-tag (ka ns)) 137439215616 551903297536 524320) t) (t (has-complex-child? (tail-of ns)))))
   ;; Preferred flex widths plus their proportional share of free space (safe on non-positive sg0 or short gs).
-  (def flex-grow-go ((ps (list i64)) (gs (list i64)) (free i64) (sg0 i64) (acc (list i64))) -> (list i64) (cond ((null ps) (finish-list acc)) ((or (fx<= sg0 0) (null gs)) (flex-grow-go (tail-of ps) gs free sg0 (cons (first-i ps) acc)))
+  (def flex-grow-go ((ps (list i64)) (gs (list i64)) (free i64) (sg0 i64) (acc (list i64))) -> (list i64) (cond ((null ps) (lim/lim-rv acc)) ((or (fx<= sg0 0) (null gs)) (flex-grow-go (tail-of ps) gs free sg0 (cons (first-i ps) acc)))
           (t (flex-grow-go (tail-of ps) (tail-of gs) free sg0 (cons (fx+ (first-i ps) (lim/lim-fxd (fx* free (first-i gs)) sg0)) acc)))))
   ;; True when style carries an explicit `width`/`flex-basis` (px or `%`).
   (def has-expl-w? ((st ws/Sty)) -> bool (and (ws/sty-has-box st) (or (fx>= (pref-w st) 0) (fx> (pct-w st) 0) (has-basis? st))))
@@ -423,7 +421,7 @@
   (def flex-auto-mc ((its (list (pair lh/LegacyNode ws/Sty))) (n i64)) -> i64 (if (null its) n (let ((st (style-of its)))
         (flex-auto-mc (tail-of its) (fx+ n (fx+ (if (fx= (ws/g0 "ml" st) (ws/AUTO)) 1 0) (if (fx= (ws/g0 "mr" st) (ws/AUTO)) 1 0)))))))
   ;; Flex widths scaled to fit room (at least 24 px each; safe on non-positive tot).
-  (def flex-shrink-go ((ps (list i64)) (room i64) (tot i64) (acc (list i64))) -> (list i64) (cond ((null ps) (finish-list acc)) ((fx<= tot 0) (flex-shrink-go (tail-of ps) room tot (cons (ws/imax 24 (first-i ps)) acc)))
+  (def flex-shrink-go ((ps (list i64)) (room i64) (tot i64) (acc (list i64))) -> (list i64) (cond ((null ps) (lim/lim-rv acc)) ((fx<= tot 0) (flex-shrink-go (tail-of ps) room tot (cons (ws/imax 24 (first-i ps)) acc)))
           (t (flex-shrink-go (tail-of ps) room tot (cons (ws/imax 24 (lim/lim-fxd (fx* (first-i ps) room) tot)) acc)))))
   ;; True when a flex row needs post-pass alignment/stretch (`center`, `end`, `stretch`, auto cross margins, or multi-item `normal`).
   (def- flex-needs-rowh-go ((its (list (pair lh/LegacyNode ws/Sty))) (ns? bool)) -> bool (cond ((null its) nil) ((let* ((s (style-of its)) (a (fxand (align-self s) 7)))
@@ -447,7 +445,7 @@
   ;; Encode a fixed grid row track `(px << 3) | 4 | mode | (ai << 26) | (ji << 30)`.
   (def- enc-row ((px i64) (mode i64) (ai i64) (ji i64)) -> i64 (fxor (fx+ (fxshl px 3) (fx+ 4 mode)) (fxor (fxshl (fxand ai 15) 26) (fxshl (fxand ji 15) 30))))
   ;; Encode packed row track list into `(px << 3) | 4 | mode | (af << 25) | (ai << 26) | (ji << 30)` or negative (`-1073741824` for `fr`, else `-(1 + (min<<1) + af)` for `auto`).
-  (def- tracks->srh ((ts (list i64)) (mode i64) (ai i64) (ji i64) (acc (list i64))) -> (list i64) (if (null ts) (finish-list acc) (let* ((x (first-i ts)) (k (fxand x 3)) (val (fxshr x 3)) (af? (flagged? x 4))) (tracks->srh (tail-of ts) mode ai ji
+  (def- tracks->srh ((ts (list i64)) (mode i64) (ai i64) (ji i64) (acc (list i64))) -> (list i64) (if (null ts) (lim/lim-rv acc) (let* ((x (first-i ts)) (k (fxand x 3)) (val (fxshr x 3)) (af? (flagged? x 4))) (tracks->srh (tail-of ts) mode ai ji
           (cons (cond ((fx= k 0) (fxor (enc-row val mode ai ji) (if af? 33554432 0))) ((fx= k 1) -1073741824) (t (fx- -1 (fxor (fxshl val 1) (if af? 1 0))))) acc)))))
   ;; Encode resolved `(vec i64)` row heights into `(h << 3) | 4 | mode | (ai << 26) | (ji << 30)`.
   (def- hs->srh ((out (!vec i64)) (hs (vec i64)) (i i64) (n i64) (mode i64) (ai i64) (ji i64)) -> (vec i64) (if (fx>= i n) out (hs->srh (vec-set out i (enc-row (ws/vi hs i) mode ai ji)) hs (fx+ i 1) n mode ai ji)))
@@ -561,21 +559,21 @@
   ;; True when persisted js-state has any entry other than "t:dark".
   (def has-js-state? ((ks (list str))) -> bool (cond ((null ks) nil) ((not (lim/lim-se? "t:dark" (token ks))) t) (t (has-js-state? (tail-of ks)))))
   ;; Fast ignored-tag counter for static pages with zero JS.
-  (def count-ignored ((ns (list lh/LegacyNode)) (acc i64)) -> i64 (if (null ns) acc (let* ((nd (ka ns)) (tg (lh/legacynode-tag nd)) (c? (lim/lim-se? "#text" tg))) (count-ignored (if c? (tail-of ns) (if (ws/skip-tag? tg) (tail-of ns) (lim/lim-rev-cat (finish-list (lh/legacynode-children nd)) (tail-of ns)))) (if c? acc (fx+ acc (if (ws/ignored-tag? tg) 1 0)))))))
+  (def count-ignored ((ns (list lh/LegacyNode)) (acc i64)) -> i64 (if (null ns) acc (let* ((nd (ka ns)) (tg (lh/legacynode-tag nd)) (c? (lim/lim-se? "#text" tg))) (count-ignored (if c? (tail-of ns) (if (ws/skip-tag? tg) (tail-of ns) (lim/lim-rev-cat (lim/lim-rv (lh/legacynode-children nd)) (tail-of ns)))) (if c? acc (fx+ acc (if (ws/ignored-tag? tg) 1 0)))))))
   ;; True when any inline script in ss contains non-whitespace bytes.
   (def has-nonempty-scripts? ((ss (list str))) -> bool (cond ((null ss) nil) ((fx> (len (ws/trim (token ss))) 0) t) (t (has-nonempty-scripts? (tail-of ss)))))
   ;; Keep `td`, `th`, or `display: table-cell` (`tdsp == 5`) items of a table row.
-  (def- table-cells-go ((its (list (pair lh/LegacyNode ws/Sty))) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty)) (if (null its) (finish-list acc) (let* ((it (item-of its)) (tg (lh/legacynode-tag (item-node it))))
+  (def- table-cells-go ((its (list (pair lh/LegacyNode ws/Sty))) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty)) (if (null its) (lim/lim-rv acc) (let* ((it (item-of its)) (tg (lh/legacynode-tag (item-node it))))
         (table-cells-go (tail-of its) (if (or (lim/lim-se? "td" tg) (lim/lim-se? "th" tg) (fx= (ws/g0 "tdsp" (item-style it)) 5)) (cons it acc) acc)))))
   ;; Extract `(colspan . rowspan)` pairs for one table row.
-  (def table-row-spans ((cells (list (pair lh/LegacyNode ws/Sty))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64)) (if (null cells) (finish-list acc) (let ((nd (ka (ka cells))))
+  (def table-row-spans ((cells (list (pair lh/LegacyNode ws/Sty))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64)) (if (null cells) (lim/lim-rv acc) (let ((nd (ka (ka cells))))
         (table-row-spans (tail-of cells) (cons (cons (cell-span nil "colspan" nd) (cell-span t "rowspan" nd)) acc)))))
   ;; First k (node . style) items.
-  (def take-node-sty ((xs (list (pair lh/LegacyNode ws/Sty))) (k i64) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty)) (finish-list (ka (lim/lim-split-rev xs k acc))))
+  (def take-node-sty ((xs (list (pair lh/LegacyNode ws/Sty))) (k i64) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty)) (lim/lim-rv (ka (lim/lim-split-rev xs k acc))))
   ;; (node . style) items after the first k.
   (def drop-node-sty ((xs (list (pair lh/LegacyNode ws/Sty))) (k i64)) -> (list (pair lh/LegacyNode ws/Sty)) (kd (lim/lim-split-rev xs k nil)))
   ;; flex-grow factors of (node . style) items.
-  (def map-flex-grow ((its (list (pair lh/LegacyNode ws/Sty))) (acc (list i64))) -> (list i64) (if (null its) (finish-list acc) (map-flex-grow (tail-of its) (cons (ws/sg (style-of its) "grow" 0) acc))))
+  (def map-flex-grow ((its (list (pair lh/LegacyNode ws/Sty))) (acc (list i64))) -> (list i64) (if (null its) (lim/lim-rv acc) (map-flex-grow (tail-of its) (cons (ws/sg (style-of its) "grow" 0) acc))))
   ;; Diff attribute maps for one DOM node key.
   (def diff-attrs-map ((k str) (a0 (map str str)) (a1 (map str str)) (ks (list str)) (acc (map str str))) -> (map str str) (if (null ks) acc (let ((ak (token ks))) (diff-attrs-map k a0 a1 (tail-of ks)
                         (if (lim/lim-se? (ws/gs a0 ak) (ws/gs a1 ak)) acc (ws/ps acc (cat (cat (cat "a:" k) (bytes-byte 1)) ak) (ws/gs a1 ak)))))))
@@ -585,7 +583,7 @@
   ;; Lightweight DOM key collector (node-id -> key) for applying pre-computed JS overlays without importing js_vm.
   (def walk-dom-keys-nojs ((hdoc (? h5/HtmlDoc)) (has-oc? bool) (ns (list lh/LegacyNode)) (keys (map i64 str)) (cnt i64)) -> (pair (map i64 str) i64) (if (null ns) (cons keys cnt) (let* ((tg (lh/legacynode-tag (ka ns))))
         (if (lim/lim-se? "#text" tg) (walk-dom-keys-nojs hdoc has-oc? (tail-of ns) keys cnt) (let* ((nid (lh/legacynode-dom-id (ka ns))) (key (walk-dom-keys-nojs-key cnt ns tg has-oc? hdoc nid)) (hk? (fx> (len key) 0)))
-            (walk-dom-keys-nojs hdoc has-oc? (if (ws/skip-tag? tg) (tail-of ns) (lim/lim-rev-cat (finish-list (lh/legacynode-children (ka ns))) (tail-of ns))) (if hk? (put keys nid key) keys) (if hk? (fx+ cnt 1) cnt)))))))
+            (walk-dom-keys-nojs hdoc has-oc? (if (ws/skip-tag? tg) (tail-of ns) (lim/lim-rev-cat (lim/lim-rv (lh/legacynode-children (ka ns))) (tail-of ns))) (if hk? (put keys nid key) keys) (if hk? (fx+ cnt 1) cnt)))))))
   ;; `key` step of `walk-dom-keys-nojs`, kept out of line for code size.
   (def- walk-dom-keys-nojs-key ((cnt i64) (ns (list lh/LegacyNode)) (tg str) (has-oc? bool) (hdoc (? h5/HtmlDoc)) (nid i64)) -> str
     (if (fx>= cnt 4000) "" (let* ((attrs (lh/legacynode-attrs (ka ns))) (idv (ws/trim (ws/gs attrs "id")))) (cond ((fx> (len idv) 0) idv) ((lim/lim-se? "body" tg) "__body") ((or (and has-oc? (fx> (len (raw-attr hdoc nid "onclick")) 0)) (lim/lim-se? "button" tg) (lim/lim-se? "input" tg) (ws/hs attrs "class")) (cat "__n" (lim/lim-i64->str nid))) (t "")))))
@@ -636,7 +634,7 @@
   (def hstart? ((items (list (pair lh/LegacyNode ws/Sty)))) -> bool (and (not (null items)) (let ((e0 (item-of items))) (or (hitem? e0) (and (ib-elem? e0) (let ((nx (skip-ws-items (tail-of items)))) (and (not (null nx)) (ib-elem? (item-of nx)))))))))
   ;; Copy of nd whose children are the visible (styled, non-`display:none`) item nodes, for intrinsic sizing.
   (def vis-node ((nd lh/LegacyNode) (its (list (pair lh/LegacyNode ws/Sty)))) -> lh/LegacyNode
-    (lh/make-legacynode (lh/legacynode-tag nd) (lh/legacynode-attrs nd) (lh/legacynode-text nd) (finish-list (vis-nodes-go its nil)) (lh/legacynode-dom-id nd)))
+    (lh/make-legacynode (lh/legacynode-tag nd) (lh/legacynode-attrs nd) (lh/legacynode-text nd) (lim/lim-rv (vis-nodes-go its nil)) (lh/legacynode-dom-id nd)))
   ;; In-flow visible nodes of items, reversed (skips `fixed`/`absolute` and `opacity: 0` dropdown children).
   (def- vis-nodes-go ((its (list (pair lh/LegacyNode ws/Sty))) (acc (list lh/LegacyNode))) -> (list lh/LegacyNode) (if (null its) acc (let* ((it (item-of its))) (vis-nodes-go (tail-of its) (if (and (not (lim/lim-se? (lh/legacynode-tag (item-node it)) "#text")) (or (oof? (item-style it)) (fx= (ws/sg (item-style it) "op" 255) 0))) acc (cons (item-node it) acc))))))
   ;; Synthetic wrapping flex-container style for a run: zero gaps, top-aligned, right-aligned when all floats are right.
@@ -669,7 +667,7 @@
         (ford-merge (cons (ka (if la a b)) acc) (if la (tail-of a) a) (if la b (tail-of b)) oof0?))))
   ;; Clear declared `width`/`wp`/`pwintr` on row-flex items with intrinsic `flex-basis` (`fb = -2`: `content|max-content|min-content|fit-content`), encoding specified content width in `fb = -3 - cw0` when `min-width` is auto (CSS Flexbox §4.5, honoring `box-sizing: border-box`), leaving non-flex elements (e.g. table cells) untouched.
   (def- flex-clr-ifb-go ((acc (list (pair lh/LegacyNode ws/Sty))) (its (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty))
-    (if (null its) (finish-list acc)
+    (if (null its) (lim/lim-rv acc)
       (let* ((st (item-style (item-of its))) (w0 (pref-w st)) (cw0 (flex-clr-ifb-go-cw0 w0 st))
              (s1 (if (fx= (basis st) -2) (let ((s (ws/sp (sp2 "w" st "wp" -1 0) "pwintr" 0))) (if (and (fx>= cw0 0) (not (has-min-w? st))) (ws/sp s "fb" (fx- -3 cw0)) s)) st)))
         (flex-clr-ifb-go (cons (if (eq s1 st) (item-of its) (cons (item-node (item-of its)) s1)) acc) (tail-of its)))))
@@ -683,7 +681,7 @@
     (let ((xs (flex-sort-order its))) (if (flex-has-ifb? xs) (flex-clr-ifb-go nil xs) xs)))
   ;; Give stretched `aspect-ratio` items of a single-line row aligned by `ai` the container's height `h` before widths are measured (CSS Flexbox section 9.8).
   (def- flex-ar-go ((its (list (pair lh/LegacyNode ws/Sty))) (h i64) (ai i64) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty))
-    (if (null its) (finish-list acc)
+    (if (null its) (lim/lim-rv acc)
       (let* ((s (item-style (item-of its))))
         (flex-ar-go (tail-of its) h ai (cons (if (and (has-ar? s) (auto-w? s) (flex-item-style-str?-arg (fxand (align-self s) 7) ai)) (cons (item-node (item-of its)) (ws/sp (stretch-h t "h" s h h nil) "hx" 0)) (item-of its)) acc)))))
   ;; Apply `flex-ar-go` when single-line row container `st` has the definite height `h`.
@@ -705,13 +703,13 @@
                  (if (or (fx= n 0) (fx> (fxand (fxshr (kd (grid-place-all its st n 1 cw vh gap "")) 20) 2097151) n)) -1 (fixed-tracks-w ts gap (fx- 0 gap))))))))
   ;; O(N log N) stable merge sort of items by CSS `order`.
   (def- ford-msort ((xs (list (pair lh/LegacyNode ws/Sty))) (n i64) (oof0? bool)) -> (list (pair lh/LegacyNode ws/Sty))
-    (if (fx<= n 1) xs (let* ((h (fxshr n 1)) (sp (lim/lim-split-rev xs h nil))) (ford-merge nil (ford-msort (finish-list (ka sp)) h oof0?) (ford-msort (kd sp) (fx- n h) oof0?) oof0?))))
+    (if (fx<= n 1) xs (let* ((h (fxshr n 1)) (sp (lim/lim-split-rev xs h nil))) (ford-merge nil (ford-msort (lim/lim-rv (ka sp)) h oof0?) (ford-msort (kd sp) (fx- n h) oof0?) oof0?))))
   ;; Stably sort in-flow items by CSS `order`.
   (def flex-sort-order ((its (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty)) (if (has-ord? nil its) (ford-msort its (len its) nil) its))
   ;; Stably sort mixed in-flow + OOF items by effective CSS `order` (OOF = 0).
   (def flex-sort-eff-order ((its (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty)) (if (has-ord? t its) (ford-msort its (len its) t) its))
   ;; Normalize column-flex item `flex-basis`, blockify inline elements (CSS Flexbox §4), and tag `"fi" = 2`.
-  (def- flex-col-basis ((acc (list (pair lh/LegacyNode ws/Sty))) (indef? bool) (its (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty)) (if (null its) (finish-list acc)
+  (def- flex-col-basis ((acc (list (pair lh/LegacyNode ws/Sty))) (indef? bool) (its (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty)) (if (null its) (lim/lim-rv acc)
       (let* ((it (item-of its)) (s0 (item-style it))) (if (oof? s0) (flex-col-basis (cons it acc) indef? (tail-of its))
           (let* ((nd (item-node it)) (blk? (and (fx= (ws/sty-disp s0) 1) (not (lim/lim-se? "#text" (lh/legacynode-tag nd)))))
                  (s (ws/sp (if blk? (ws/sp s0 "disp" 0) s0) "fi" 2)) (gr (grow-factor s)) (fsh (shrink-factor s))
@@ -721,7 +719,7 @@
   (def- flex-col-basis-nh ((fb i64) (gr i64) (fsh i64) (indef? bool) (s ws/Sty)) -> i64
     (cond ((fx< fb 0) -2) ((and (fx= gr 0) (fx= fsh 0)) fb) ((and indef? (fx= fb 0) (or (fx> gr 0) (fx> fsh 0)) (fx>= (pref-h s) 0)) -1) (t -2)))
   ;; Reorder children of a `flex-direction: column`/`column-reverse` container by `order` (and reverse for column-reverse).
-  (def flex-col-order ((its (list (pair lh/LegacyNode ws/Sty))) (st ws/Sty)) -> (list (pair lh/LegacyNode ws/Sty)) (if (not (fx= (ws/sty-disp st) 3)) its (let* ((s (flex-sort-order its)) (s1 (if (fx= (direction st) 3) (finish-list s) s)))
+  (def flex-col-order ((its (list (pair lh/LegacyNode ws/Sty))) (st ws/Sty)) -> (list (pair lh/LegacyNode ws/Sty)) (if (not (fx= (ws/sty-disp st) 3)) its (let* ((s (flex-sort-order its)) (s1 (if (fx= (direction st) 3) (lim/lim-rv s) s)))
         (flex-col-basis nil (and (auto-h? st) (fx< (ws/g1 "minh" st) 0) (fx= (ws/g0 "minhp" st) 0)) s1))))
   ;; Write one in-flow column-flex item's §9.7 state into stride-10 `!i32-vec` `v` at `k` (stores `ib` at `k+2`, `hyp` at `k+5`).
   (def- fcs-item! ((nd lh/LegacyNode) (s ws/Sty) (cbh i64) (k i64) (v !i32-vec)) -> !i32-vec (let* ((bb (bb? s)) (pv (box-padv s)) (mv (box-m2 s "mt" "mb")) (mn0 (rd-h s 1 cbh)) (sh0 (rd-h s 0 cbh)) (dfb (rd-h s 3 cbh))
@@ -749,7 +747,7 @@
                  (gfl1 (fx+ (fxor gfl (fxor bits (if (fx> (lim/lim-i32-r v1 (fx+ k 6)) 0) 2 0))) (if (fx= p9 -3) 8 0))))
             (fcs-fill! orig (tail-of its) cbh rgap (fx+ ni 1) (fx+ hs (lim/lim-i32-r v1 (fx+ k 5))) (fx+ sum0 (lim/lim-i32-r v1 k)) gfl1 v1))))))
   ;; Apply column-flex solved heights (`md`: 0=cap-only, 1=fb-only, 2=full) and optional single-auto-shrink `max-height` cap `capr`.
-  (def- fcs-apply ((acc (list (pair lh/LegacyNode ws/Sty))) (its (list (pair lh/LegacyNode ws/Sty))) (v i32-vec) (idx i64) (md i64) (capr i64)) -> (list (pair lh/LegacyNode ws/Sty)) (if (null its) (finish-list acc) (let* ((it (item-of its)) (s (item-style it)))
+  (def- fcs-apply ((acc (list (pair lh/LegacyNode ws/Sty))) (its (list (pair lh/LegacyNode ws/Sty))) (v i32-vec) (idx i64) (md i64) (capr i64)) -> (list (pair lh/LegacyNode ws/Sty)) (if (null its) (lim/lim-rv acc) (let* ((it (item-of its)) (s (item-style it)))
         (if (oof? s) (fcs-apply (cons it acc) (tail-of its) v idx md capr) (let* ((k (fx* idx 10)) (pvb (lim/lim-i32-r v (fx+ k 9)))) (fcs-apply (cons (fcs-apply-arg pvb capr v k s it md) acc) (tail-of its) v (fx+ idx 1) md capr))))))
   ;; `arg` step of `fcs-apply`, kept out of line for code size.
   (def- fcs-apply-arg ((pvb i64) (capr i64) (v i32-vec) (k i64) (s ws/Sty) (it (pair lh/LegacyNode ws/Sty)) (md i64)) -> (pair lh/LegacyNode ws/Sty)
@@ -774,7 +772,7 @@
               ((fx= (fxand jc -2) 4) (fx+ ix (lim/lim-fxd (ws/pos0 raw) 2))) ((fx= jc 3) (fx+ ix free)) (t ix)))))
   ;; Split `items` into `(in-flow . out-of-flow)` preserving DOM order so flex rows and grids never allocate tracks/gaps to out-of-flow children.
   (def split-oof ((its (list (pair lh/LegacyNode ws/Sty))) (inf (list (pair lh/LegacyNode ws/Sty))) (oof (list (pair lh/LegacyNode ws/Sty)))) -> (pair (list (pair lh/LegacyNode ws/Sty)) (list (pair lh/LegacyNode ws/Sty)))
-    (if (null its) (cons (finish-list inf) (finish-list oof)) (let* ((it (item-of its)) (o? (oof? (item-style it)))) (split-oof (tail-of its) (if o? inf (cons it inf)) (if o? (cons it oof) oof)))))
+    (if (null its) (cons (lim/lim-rv inf) (lim/lim-rv oof)) (let* ((it (item-of its)) (o? (oof? (item-style it)))) (split-oof (tail-of its) (if o? inf (cons it inf)) (if o? (cons it oof) oof)))))
   ;; Add non-auto CSS margin `mk` to a resolved `position: absolute` inset `v` (CSS 2.1 §10.3.7 / §10.6.4).
   (def abs-inset-m ((st ws/Sty) (v i64) (mk str)) -> i64 (if (fx= v -9999) -9999 (fx+ v (margin mk st))))
   ;; Classify abspos dependence on auto-height CB (`0` none, `1` pure `bottom:<px>`, `2` `%` height/top/bottom).
@@ -835,7 +833,7 @@
   (def flex-jc ((st ws/Sty) (rtl bool)) -> i64 (let* ((jcr (ws/g0 "jc" st)) (jc (fxand jcr 7)) (sf (fxand jcr 8))) (fxor sf (cond ((not rtl) jc) ((fx= jc 0) 3) ((fx= jc 3) 0) (t jc)))))
   ;; --- CSS Grid named areas (`grid-template-areas`), `grid-area`, `grid-column` and `grid-template` placement ---
   ;; Quoted row strings of a `grid-template-areas` / `grid-template` value, in order.
-  (def- quoted-strs ((n i64) (s str) (i i64) (acc (list str))) -> (list str) (if (fx>= i n) (finish-list acc) (let ((c (lim/lim-b-at s i))) (if (or (fx= c 34) (fx= c 39)) (let* ((e0 (bytes-find-byte s (fx+ i 1) c)) (e (if (fx< e0 0) n e0)))
+  (def- quoted-strs ((n i64) (s str) (i i64) (acc (list str))) -> (list str) (if (fx>= i n) (lim/lim-rv acc) (let ((c (lim/lim-b-at s i))) (if (or (fx= c 34) (fx= c 39)) (let* ((e0 (bytes-find-byte s (fx+ i 1) c)) (e (if (fx< e0 0) n e0)))
             (quoted-strs n s (fx+ e 1) (cons (sub s (fx+ i 1) e) acc))) (quoted-strs n s (fx+ i 1) acc)))))
   ;; Record each case-sensitive named cell of one area row as packed `c0|(c1<<10)|(r0<<20)|(r1<<30)` in `(map str i64)`; `.` cells stay empty.
   (def- area-row ((ws0 (list str)) (r i64) (m (map str i64)) (c i64)) -> (map str i64) (if (or (null ws0) (fx>= c 64)) m (let* ((nm (token ws0)) (dot? (fx= (lim/lim-b-at nm 0) 46)) (o (if dot? -1 (ws/gi m nm -1)))
@@ -913,7 +911,7 @@
   ;; Pack resolved placement `(r1, c1, cspan, rspan)` into one non-negative fixnum.
   (def- pack-gpl ((r i64) (c i64) (sp i64) (rsp i64)) -> i64 (fxor (ws/clampi r 0 1048575) (fxor (fxshl (ws/clampi c 0 63) 20) (fxor (fxshl (ws/clampi sp 1 64) 27) (fxshl (ws/clampi rsp 1 63) 34)))))
   ;; Fast O(N) packed placements for pure 1x1 auto-placed grids (`col-flow?` fills rows `0..nrows-1` before advancing `c`).
-  (def- gfast-pls ((c i64) (n i64) (cols i64) (nrows i64) (col-flow? bool) (r i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) (finish-list acc) (let ((w? (if col-flow? (fx>= (fx+ r 1) nrows) (fx>= (fx+ c 1) cols))))
+  (def- gfast-pls ((c i64) (n i64) (cols i64) (nrows i64) (col-flow? bool) (r i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) (lim/lim-rv acc) (let ((w? (if col-flow? (fx>= (fx+ r 1) nrows) (fx>= (fx+ c 1) cols))))
         (gfast-pls (gfast-pls-arg col-flow? w? c) (fx- n 1) cols nrows col-flow? (if col-flow? (if w? 0 (fx+ r 1)) (if w? (fx+ r 1) r)) (cons (pack-gpl r c 1 1) acc)))))
   ;; `arg` step of `gfast-pls`, kept out of line for code size.
   (def- gfast-pls-arg ((col-flow? bool) (w? bool) (c i64)) -> i64
@@ -968,11 +966,11 @@
   (def- glanes-hist-occ ((occ i64) (hist (list i64))) -> i64 (if (null hist) occ (let* ((hr (first-i hist)) (c (field hr 43 63)))
         (glanes-hist-occ (fxor occ (if (fx< c 60) (fxshl (fx- (fxshl 1 (ws/imin (field hr 49 63) (fx- 60 c))) 1) c) 0)) (tail-of hist)))))
   ;; Unified `auto-fit` track pass (`asz < 0`: prune dead tracks from `pks`; `asz >= 0`: expand `cws` with `0` for dead tracks and `asz` floor for `auto`).
-  (def- glanes-af-pass ((i i64) (pks (list i64)) (occ i64) (cws (vec i64)) (j i64) (asz i64) (acc (list i64))) -> (list i64) (if (null pks) (finish-list acc)
+  (def- glanes-af-pass ((i i64) (pks (list i64)) (occ i64) (cws (vec i64)) (j i64) (asz i64) (acc (list i64))) -> (list i64) (if (null pks) (lim/lim-rv acc)
       (let* ((x (first-i pks)) (d? (and (fx>= occ 0) (flagged? x 4) (fx< i 60) (fx= (fxand occ (fxshl 1 i)) 0))) (pr? (fx< asz 0)))
         (glanes-af-pass (fx+ i 1) (tail-of pks) occ cws (if (or pr? d?) j (fx+ j 1)) asz (if (and pr? d?) acc (cons (cond (pr? x) (d? 0) (t (let ((w0 (ws/vi cws j))) (if (and (fx> asz 0) (fx= (fxand x 3) 2) (fx< w0 asz)) asz w0)))) acc))))))
   ;; Pack `est_w` into bits 41..56 of each `pls` entry for implicit `grid-auto-flow: column` column sizing in `grid-col-pos`.
-  (def- tag-pls-w ((pls (list i64)) (its (list (pair lh/LegacyNode ws/Sty))) (cw i64) (acc (list i64))) -> (list i64) (if (or (null pls) (null its)) (finish-list acc) (let* ((w (glanes-est-w t cw (style-of its) -1)))
+  (def- tag-pls-w ((pls (list i64)) (its (list (pair lh/LegacyNode ws/Sty))) (cw i64) (acc (list i64))) -> (list i64) (if (or (null pls) (null its)) (lim/lim-rv acc) (let* ((w (glanes-est-w t cw (style-of its) -1)))
         (tag-pls-w (tail-of pls) (tail-of its) cw (cons (if (fx> w 0) (fxor (fxshl (ws/clampi w 0 65535) 41) (first-i pls)) (first-i pls)) acc)))))
   ;; Try intrinsic/auto-fit repeat pre-resolution on one axis (`raw`, `ref`, `gap`, `row?`), returning resolved sizes or `nil`.
   (def- glanes-try-iar ((raw str) (its (list (pair lh/LegacyNode ws/Sty))) (st ws/Sty) (areas (map str i64)) (ref i64) (p-ref i64) (vh i64) (gap i64) (row? bool)) -> (list i64) (let ((rl (tlo raw)))
@@ -1021,7 +1019,7 @@
              (est0 (cond (afm? 1) (row? (glanes-est-w nil (ws/pos0 bound) ist -1)) (t (glanes-est-h ist bound)))) (auto? (fx< est0 0)) (est (if auto? (glanes-auto-est (item-node (item-of its)) ist row?) est0))) (glanes-sim-fwd (glanes-commit gs (fxor (fxor (fxshl 4096 41) (if auto? (fxshl 1 54) 0)) (fxand (glanes-choose-slot gs st ist afm? est) 2199023255551)) est est) (tail-of its) st bound afm?))))
   ;; Tag reversed `hist` with `(hrec . idx)` (`idx = n-1..0`), setting `has-bf?` if any bit-58 `bf?` entry exists.
   (def- gh-zip ((idx i64) (xs (list i64)) (acc (list (pair i64 i64))) (bf? bool)) -> (pair bool (list (pair i64 i64)))
-    (if (null xs) (cons bf? (finish-list acc)) (let ((h (first-i xs))) (gh-zip (fx- idx 1) (tail-of xs) (cons (cons h idx) acc) (or bf? (fx> (field h 58 1) 0))))))
+    (if (null xs) (cons bf? (lim/lim-rv acc)) (let ((h (first-i xs))) (gh-zip (fx- idx 1) (tail-of xs) (cons (cons h idx) acc) (or bf? (fx> (field h 58 1) 0))))))
   ;; The reversed input is already in descending index order, so stable ties need no index check.
   (def- gh-y ((xs (list (pair i64 i64)))) -> i64 (fxand (ka (ka xs)) 16777215))
   ;; Stable merge by descending stacking-axis position.
@@ -1031,7 +1029,7 @@
         (gh-merge (if la (tail-of a) a) (if la b (tail-of b)) (cons (ka (if la a b)) acc)))))
   ;; O(N log N) merge sort of `(hrec . idx)` by `yo` descending.
   (def- gh-msort ((xs (list (pair i64 i64))) (n i64)) -> (list (pair i64 i64))
-    (if (fx<= n 1) xs (let* ((h (fxshr n 1)) (sp (lim/lim-split-rev xs h nil))) (gh-merge (gh-msort (finish-list (ka sp)) h) (gh-msort (kd sp) (fx- n h)) nil))))
+    (if (fx<= n 1) xs (let* ((h (fxshr n 1)) (sp (lim/lim-split-rev xs h nil))) (gh-merge (gh-msort (lim/lim-rv (ka sp)) h) (gh-msort (kd sp) (fx- n h)) nil))))
   ;; Realized stacking-axis content extent across `cur` minus trailing `sgap`.
   (def- glanes-ch ((cur (vec i64)) (sgap i64)) -> i64 (let ((mx (glanes-win-ext (len cur) cur 0 0 nil))) (if (fx> mx 0) (ws/pos0 (fx- mx sgap)) 0)))
   ;; Unified reverse ceiling pass over `yo`-descending `(hrec . idx)` into `!i64-vec` `out` (`rfl`: `1=plan, 2=row, 4=fr, 8=sal, 16=dn`).
@@ -1052,7 +1050,7 @@
   (def- glanes-rev-pass ((hist (list i64)) (H i64) (sgap i64) (rfl i64) (off i64) (lim-v (vec i64))) -> (list i64)
     (let* ((n (len hist)) (zp (gh-zip (fx- n 1) hist nil nil)) (ord (if (ka zp) (gh-msort (kd zp) n) (kd zp)))
            (ov (glanes-rev-go! ord H sgap off rfl (i64-vec-make n 0) lim-v)) (fwd (fv->list ov nil (fx- n 1))))
-      (if (flagged? rfl 1) fwd (finish-list fwd))))
+      (if (flagged? rfl 1) fwd (lim/lim-rv fwd))))
   ;; Pack `(gap, rgap, ac)` into `GlanesState.gaps`.
   (def- glanes-pk-gaps ((ac i64) (gap i64) (rgap i64)) -> i64
     (fxor (fxor (fxshl (ws/clampi rgap 0 8191) 13) (fxshl ac 26)) (ws/clampi gap 0 8191)))
@@ -1099,7 +1097,7 @@
             ((and (fx> sn 0) (not (fx= ei 0))) (let* ((e0 (gplan-line ei cols)) (c0 (ws/clampi (fx- e0 sn) 0 maxc))) (cons c0 (ws/clampi (if (fx> e0 c0) (fx- e0 c0) 1) 1 (at-least-one (fx- cols c0)))))) (t (cons -1 sn)))))
   ;; Build legacy `(col0 span new-row)` placement tuples across `its`.
   (def- gplan-go ((its (list (pair lh/LegacyNode ws/Sty))) (cols i64) (acc (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
-    (if (null its) (finish-list acc) (let* ((gc (ws/trim (ws/gv " __v19_gc" (style-of its)))) (sl (bytes-find-byte gc 0 47)) (cs (if (fx= (len gc) 0) (cons -1 0) (gplan-cs (ws/trim (if (fx< sl 0) gc (sub gc 0 sl))) (if (fx< sl 0) "" (ws/trim (sub gc (fx+ sl 1) (len gc)))) cols)))) (gplan-go (tail-of its) cols (cons (vec (ka cs) (kd cs) 0) acc)))))
+    (if (null its) (lim/lim-rv acc) (let* ((gc (ws/trim (ws/gv " __v19_gc" (style-of its)))) (sl (bytes-find-byte gc 0 47)) (cs (if (fx= (len gc) 0) (cons -1 0) (gplan-cs (ws/trim (if (fx< sl 0) gc (sub gc 0 sl))) (if (fx< sl 0) "" (ws/trim (sub gc (fx+ sl 1) (len gc)))) cols)))) (gplan-go (tail-of its) cols (cons (vec (ka cs) (kd cs) 0) acc)))))
   ;; Grid placement plan compatibility helper for unit callers.
   (def grid-plan ((its (list (pair lh/LegacyNode ws/Sty))) (st ws/Sty) (cols i64)) -> (pair (list (pair lh/LegacyNode ws/Sty)) (list (tuple i64 i64 i64))) (cons its (gplan-go its cols nil)))
   ;; Resolve one grid slot from plan head and cursor `c`: `(wrap 0/1, col0, span)`.
@@ -1233,7 +1231,7 @@
   (def- glanes-add-opens ((cur (vec i64)) (k i64) (e i64) (base i64) (opens (list i64)) (cnt i64)) -> (list i64) (if (or (fx>= k e) (fx>= cnt 64)) opens (let ((ck (ws/vi cur k))) (glanes-add-opens cur (fx+ k 1) e base
           (if (fx< ck base) (cons (pk-open k ck base) opens) opens) (if (fx< ck base) (fx+ cnt 1) cnt)))))
   ;; Consume `[y0, y1)` from openings in lanes `[c0, c1)`, splitting any remaining prefix/suffix (capped at 64 entries).
-  (def- glanes-cut-opens ((opens (list i64)) (c0 i64) (c1 i64) (y0 i64) (y1 i64) (rem i64) (acc (list i64))) -> (list i64) (if (or (null opens) (fx<= rem 0)) (finish-list acc)
+  (def- glanes-cut-opens ((opens (list i64)) (c0 i64) (c1 i64) (y0 i64) (y1 i64) (rem i64) (acc (list i64))) -> (list i64) (if (or (null opens) (fx<= rem 0)) (lim/lim-rv acc)
       (let* ((op (first-i opens)) (k (fxand op 1023)) (os (field op 10 1048575)) (oe (fxshr op 30))) (if (or (fx< k c0) (fx>= k c1) (fx>= os y1) (fx<= oe y0)) (glanes-cut-opens (tail-of opens) c0 c1 y0 y1 (fx- rem 1) (cons op acc))
           (let* ((p? (fx< os y0)) (a1 (if p? (cons (pk-open k os y0) acc) acc)) (r1 (if p? (fx- rem 1) rem))
                  (s? (and (fx> oe y1) (fx> r1 0))) (a2 (if s? (cons (pk-open k y1 oe) a1) a1)) (r2 (if s? (fx- r1 1) r1)))

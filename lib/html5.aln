@@ -3,10 +3,10 @@
 ;;; checked before allocation and malformed or hostile input yields Err, never a raise.
 (module html5
   (export HtmlLimits HtmlDoc htmldoc-quirks htmllimits-bytes htmllimits-depth htmllimits-nodes htmllimits-attrs
-    htmllimits-output html-default-limits html-limits html-parse html-parse-opts html-parse-opts-std
+    htmllimits-output html-default-limits html-limits html-parse html-parse-opts html-parse-opts-std html-parse-std-i64 html-parse-serialized
     html-parse-fragment html-parse-fragment-opts html-serialize html-serialize-opts html-inner-html html-outer-html
     html-document html-root-element html-node? html-node-kind html-tag-name html-namespace html-attr html-attrs
-    html-attr-names html-children html-element-children html-descendants html-parent html-prev-sibling html-next-sibling html-text html-text-content
+    html-attr-names html-children html-children-rev html-element-children html-descendants html-parent html-prev-sibling html-next-sibling html-text html-text-content
     html-elements html-node-count html-doc-mem html-doc-src html-doc-strs html-doc-strarr html-doc-ctags html-doc-names html-doc-order
     html-doc-order-raw html-doc-order-len html-doc-tidx
     html-class-bits html-id-bits html-tag-bit
@@ -1419,20 +1419,32 @@
            (heap0 (d/reg m2 heap)))
       (fp-loop s m2 pool ord 0 heap0 docid 0 0 1 0 st0)))
 
-  ;; Standard WHATWG tree-builder path over normalized source `s` (shared by `html-parse-opts-std` and `html-parse-opts`).
-  (def- html-parse-std-go ((s str) (n i64) (ld i64) (ln i64) (la i64)) -> (res/Result HtmlDoc str)
-    (let* (((m !i64-vec) (d/mem-new (tok/tok-arena-estimate s ln 18) ld ln la (heap-cap))) ((m1 !i64-vec) (d/node-new m 0 0 0)) (docid (d/reg m1 tmp0)) ((m2 !i64-vec) (d/set-reg m1 doc docid)))
+  ;; Standard WHATWG tree-builder path over normalized source `s` (shared by `html-parse-opts-std` and `html-parse-opts`), with an arena of `est` words.
+  (def- html-parse-std-go ((s str) (n i64) (ld i64) (ln i64) (la i64) (est i64)) -> (res/Result HtmlDoc str)
+    (let* (((m !i64-vec) (d/mem-new est ld ln la (heap-cap))) ((m1 !i64-vec) (d/node-new m 0 0 0)) (docid (d/reg m1 tmp0)) ((m2 !i64-vec) (d/set-reg m1 doc docid)))
       (match (step s n m2 (d/make-parsesrc s (strs0)) (d/strarr-empty) (make-map) 0 nil) ((res/Err e) (res/Err e)) ((res/Ok out) (match out ((OutDoc d) (res/Ok d)) ((OutRaw _) (res/Err "html5: internal parse error")))))))
-  ;; Parses a complete document using the canonical WHATWG tree builder (omits the speculative fast-path clone for compact Wasm32 builds).
+  ;; Parses a complete document using the canonical WHATWG tree builder (omits the speculative fast-path clone for compact Wasm32 builds)
+  ;; under i64 caps clamped like `html-limits-i64`, so callers need not link the `HtmlLimits` record.
+  (def html-parse-std-i64 ((src str) (bytes i64) (depth i64) (nodes i64) (attrs i64)) -> (res/Result HtmlDoc str)
+    (if (fx> (len src) (clamp-i64 bytes 0 67108864)) (res/Err "html5: input exceeds max-bytes")
+      (let ((s (tok/tok-normalize src)) (ln (clamp-i64 nodes 1 2000000))) (html-parse-std-go s (len s) (clamp-i64 depth 1 100000) ln (clamp-i64 attrs 0 4096) (tok/tok-arena-estimate s ln 18)))))
+  ;; `html-parse-std-i64` under the default caps for markup written by a serializer. Its explicit tags need about nine arena words each,
+  ;; so the arena is sized like the fast path of `html-parse-opts` (plus the doctype word), and like the standard one where that path
+  ;; declines the source (NUL or 32 MiB). It still grows on demand.
+  (def html-parse-serialized ((src str)) -> (res/Result HtmlDoc str)
+    (if (fx> (len src) 67108864) (res/Err "html5: input exceeds max-bytes")
+      (let* ((s (tok/tok-normalize src)) (n (len s)) (lim (html-default-limits)) (ln (htmllimits-nodes lim))
+             (std? (or (fx>= n 33554000) (fx>= (bytes-find-byte s 0 0) 0))) (est (tok/tok-arena-estimate s ln (if std? 18 9))))
+        (html-parse-std-go s n (htmllimits-depth lim) ln (htmllimits-attrs lim) (if std? est (fx+ est (fx+ (fxshr est 7) 1)))))))
+  ;; `html-parse-std-i64` under a caller-built `HtmlLimits`.
   (def html-parse-opts-std ((src str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
-    (if (fx> (len src) (htmllimits-bytes lim)) (res/Err "html5: input exceeds max-bytes")
-      (let ((s (tok/tok-normalize src))) (html-parse-std-go s (len s) (htmllimits-depth lim) (htmllimits-nodes lim) (htmllimits-attrs lim)))))
+    (html-parse-std-i64 src (htmllimits-bytes lim) (htmllimits-depth lim) (htmllimits-nodes lim) (htmllimits-attrs lim)))
   ;; Parses a complete document under limits (single-pass fast path with seamless WHATWG fallback).
   (def html-parse-opts ((src str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
     (if (fx> (len src) (htmllimits-bytes lim)) (res/Err "html5: input exceeds max-bytes")
       (let* ((s (tok/tok-normalize src)) (n (len s)) (ld (htmllimits-depth lim)) (ln (htmllimits-nodes lim)) (la (htmllimits-attrs lim))
              (fast? (and (fx>= n 15) (fx< n 33554000) (fx= (byte s 0) 60) (fx= (byte s 1) 33) (fx>= ln 8) (fx>= ld 4) (fx< (bytes-find-byte s 0 0) 0))))
-        (if fast? (html-parse-opts-fast s n ld ln la) (html-parse-std-go s n ld ln la)))))
+        (if fast? (html-parse-opts-fast s n ld ln la) (html-parse-std-go s n ld ln la (tok/tok-arena-estimate s ln 18))))))
 
   ;; Parses a complete document under the default limits.
   (def (html-parse a) ((src a)) -> (res/Result HtmlDoc str)
@@ -1605,17 +1617,19 @@
   (def html-prev-sibling ((doc HtmlDoc) (id int)) -> i64 (let ((n (node-id doc id))) (if (fx>= n 0) (d/nd-get (htmldoc-mem doc) n prev) -1)))
   ;; Next sibling of a node in O(1) without allocating a child list, or -1.
   (def html-next-sibling ((doc HtmlDoc) (id int)) -> i64 (let ((n (node-id doc id))) (if (fx>= n 0) (d/nd-get (htmldoc-mem doc) n next) -1)))
-  ;; Collects the children from c onward (reverse accumulation), keeping elements only when elems? holds.
+  ;; Collects the children from c onward in reverse order, keeping elements only when elems? holds.
   (def- kids ((m i64-vec) (c i64) (elems? bool) (acc (list i64))) -> (list i64)
-    (if (fx< c 0) (rv acc)
+    (if (fx< c 0) acc
       (kids m (d/nd-get m c next) elems? (if (or (not elems?) (fx= (d/nd-kind m c) 1)) (cons c acc) acc))))
-  ;; Shared child-list lookup for `html-children` and `html-element-children`.
+  ;; Shared reversed child-list lookup for `html-children`, `html-children-rev` and `html-element-children`.
   (def- node-kids ((doc HtmlDoc) (id int) (elems? bool)) -> (list i64)
     (let ((n (node-id doc id))) (if (fx>= n 0) (let ((m (htmldoc-mem doc))) (if (fx<= (d/nd-kind m n) 1) (kids m (d/nd-get m n first) elems? nil) nil)) nil)))
   ;; Returns the child nodes of a node in order.
-  (def html-children ((doc HtmlDoc) (id int)) -> (list i64) (node-kids doc id nil))
+  (def html-children ((doc HtmlDoc) (id int)) -> (list i64) (let ((ks (node-kids doc id nil))) (if (null ks) ks (rv ks))))
+  ;; Returns the child nodes of a node in reverse order, without the final reversal of `html-children`.
+  (def html-children-rev ((doc HtmlDoc) (id int)) -> (list i64) (node-kids doc id nil))
   ;; Returns the element children of a node in order.
-  (def html-element-children ((doc HtmlDoc) (id int)) -> (list i64) (node-kids doc id t))
+  (def html-element-children ((doc HtmlDoc) (id int)) -> (list i64) (let ((ks (node-kids doc id t))) (if (null ks) ks (rv ks))))
 
   ;; Preorder walk of id's subtree collecting nodes (elements only when elems? holds), excluding id itself.
   (def- walk-collect ((m i64-vec) (root i64) (cur i64) (elems? bool) (acc (list i64))) -> (list i64)

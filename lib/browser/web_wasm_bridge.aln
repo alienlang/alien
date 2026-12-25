@@ -23,7 +23,6 @@
   (import browser.web_v18_rrect :as p18)
   (def- (ka a b) ((p (pair a b))) -> a (if (eq p "") (ka p) (car p)))
   (def- (kd a b) ((p (pair a b))) -> b (if (eq p "") (kd p) (cdr p)))
-  (def- (rv a) ((xs (list a))) -> (list a) (if (eq xs "") (rv xs) (reverse xs)))
   ;; True when `v` lies in inclusive `[lo, hi]`.
   (def wb-in-rng? ((v i64) (lo i64) (hi i64)) -> bool (and (fx>= v lo) (fx<= v hi)))
   ;; Out-of-line monomorphic 2D lookup on per-strip FX drop table `(vec u8-vec)`.
@@ -85,7 +84,7 @@
         (if (or (fx= b 44) (fx= b 125) (fx= b 93) (_cu/ws? b)) i (jskip-prim s (fx+ i 1) n)))))
   ;; Skip one JSON value starting at `s[i0, n)` returning next index or `-1`.
   (def- jskip-val ((s str) (i0 i64) (n i64)) -> i64 (let ((i (jskip-ws s i0 n))) (if (fx>= i n) -1
-        (let ((b (lim/lim-b-at s i))) (cond ((fx= b 34) (kd (jread-str s i n)))
+        (let ((b (lim/lim-b-at s i))) (cond ((fx= b 34) (cdr (jread-str s i n)))
             ((or (fx= b 123) (fx= b 91)) (jscan-bal s (fx+ i 1) n (if (fx= b 123) 125 93) 1 0 nil nil))
             (t (jskip-prim s i n)))))))
   ;; Insert JS state key/value `k -> v` plus normalized `d:`/`a:` aliases into `acc`.
@@ -112,7 +111,7 @@
                    (jparse-str-map-go s sn n (if is-s (put-norm-kv acc (ka kv) (ka vp)) acc))))))))))
   ;; Parse JSON array of strings returning `(list . next-i)`.
   (def- jparse-str-list-go ((s str) (i0 i64) (n i64) (acc (list str))) -> (pair (list str) i64) (let ((i (jskip-ws s i0 n)))
-      (cond ((fx>= i n) (cons nil -1)) ((fx= (lim/lim-b-at s i) 93) (cons (rv acc) (fx+ i 1)))
+      (cond ((fx>= i n) (cons nil -1)) ((fx= (lim/lim-b-at s i) 93) (cons (lim/lim-rv acc) (fx+ i 1)))
         (t (let* ((is-s (fx= (lim/lim-b-at s i) 34)) (vp (if is-s (jread-str s i n) (cons "" (jskip-val s i n))))
                   (sn (jsep-next s (kd vp) n 93))) (if (fx< sn 0) (cons nil -1)
                (jparse-str-list-go s sn n (if is-s (cons (ka vp) acc) acc))))))))
@@ -132,7 +131,7 @@
                  (if (fx< sn 0) (cons v1 -1) (jparse-cdesc-obj s sn n v1)))))))))
   ;; Parse JSON array of up to 8 canvas descriptors returning `(list . next-i)`.
   (def- jparse-canv-list-go ((s str) (i0 i64) (n i64) (acc (list CanvasDesc))) -> (pair (list CanvasDesc) i64)
-    (let ((i (jskip-ws s i0 n))) (cond ((fx>= i n) (cons nil -1)) ((fx= (lim/lim-b-at s i) 93) (cons (rv acc) (fx+ i 1)))
+    (let ((i (jskip-ws s i0 n))) (cond ((fx>= i n) (cons nil -1)) ((fx= (lim/lim-b-at s i) 93) (cons (lim/lim-rv acc) (fx+ i 1)))
         ((not (fx= (lim/lim-b-at s i) 123)) (cons nil -1))
         (t (let* ((cp (jparse-cdesc-obj s (fx+ i 1) n (lim/lim-iv-s! (i64-vec-make 5 0) 0 -1))) (sn (jsep-next s (kd cp) n 93)))
              (if (fx< sn 0) (cons nil -1) (jparse-canv-list-go s sn n (if (fx< (len acc) 8) (cons (ka cp) acc) acc))))))))

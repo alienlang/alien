@@ -331,10 +331,6 @@
            (ttl (html-esc (rdr/readersummary-title rs))))
       (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "<!DOCTYPE html><html><head><title>" ttl) " - Reader</title><style>") "body{background:") bg) ";color:") fg) ";font-size:18px;line-height:1.65;max-width:700px;margin:0 auto;padding:28px 20px;}") ".meta{color:") muted) ";font-size:13px;margin-bottom:20px;}pre{background:") cbg) ";padding:12px;border-radius:6px;}") "</style></head><body><article><h1>") ttl) "</h1><p class=\"meta\">") (str wc)) " words | ") (str mins)) " min read</p>") body) "</article></body></html>")))
 
-  ;; Extract distraction-free Reader Mode HTML for `pg` by reusing `lib/browser/reader.aln`.
-  (def- web-reader-mode-html ((pg we/WebPage) (dark? bool) (limits lim/BrowserLimits)) -> str
-    (summary-to-reader-html (extract-reader-summary pg dark? limits) dark?))
-
   ;; Extract distraction-free Reader Mode JSON (`title`, `word_count`, `est_read_sec`, `est_read_min`,
   ;; `heading_count`, `para_count`, `aml`, `html`) for `pg` by reusing `lib/browser/reader.aln`.
   (def web-reader-mode-json ((pg we/WebPage) (dark? bool) (limits lim/BrowserLimits)) -> str

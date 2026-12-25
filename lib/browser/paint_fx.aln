@@ -38,9 +38,6 @@
     (let ((x0 (mx (r/cliprect-x0 a) (r/cliprect-x0 b))) (y0 (mx (r/cliprect-y0 a) (r/cliprect-y0 b)))
           (x1 (mn (r/cliprect-x1 a) (r/cliprect-x1 b))) (y1 (mn (r/cliprect-y1 a) (r/cliprect-y1 b))))
       (if (or (fx>= x0 x1) (fx>= y0 y1)) (r/clip-rect 0 0 0 0) (r/clip-rect x0 y0 x1 y1))))
-  ;; Unpack u32 0xRRGGBBAA into a raster Color value.
-  (def- unpack-color ((c i64)) -> r/Color
-    (r/rgba (fxand (fxshr c 24) 255) (fxand (fxshr c 16) 255) (fxand (fxshr c 8) 255) (fxand c 255)))
   ;; Build an exact (rw * 4)-byte RGBA row string for native memcpy blits in ONE exact-size allocation
   ;; (4 seed bytes + a distance-4 overlapping back-reference copy, no doubling intermediates; bounded <= 65536 px).
   (def make-rgba-span ((rw i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> str (if (or (fx<= rw 0) (fx> rw 65536)) ""

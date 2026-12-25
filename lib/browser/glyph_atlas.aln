@@ -7,7 +7,7 @@
 ;;;   3. Dark/Light prefers-color-scheme semantic ThemePalette tokens and form/selection helpers.
 
 (module browser.glyph_atlas
-  (export make-glyph3x5-lut make-text-spans make-text-pat8-sc2 make-text-pat64-sc2 draw-text-fast-buf! draw-text-fast-spans-buf! draw-text-pat8-sc2! draw-text-pat8-sc2-range! draw-text-pat64-sc2! draw-text-pat64-sc2-range! AtlasGlyph GlyphAtlas glyphatlas-count glyph-atlas-new glyph-atlas-lookup glyph-atlas-warm-ascii glyph-atlas-warm-text glyph-atlas-warm-metrics glyph-atlas-ensure-text glyph-atlas-covers-text? glyph-atlas-draw-text! glyph-atlas-draw-text-fallback! glyph-atlas-measure-q4 ThemePalette themepalette-bg themepalette-surface themepalette-fg themepalette-accent themepalette-border themepalette-selection themepalette-focus theme-dark theme-light)
+  (export draw-text-fast-xy! glyph-atlas-draw-xy! make-glyph3x5-lut make-text-spans make-text-pat8-sc2 make-text-pat64-sc2 draw-text-fast-buf! draw-text-fast-spans-buf! draw-text-pat8-sc2! draw-text-pat8-sc2-range! draw-text-pat64-sc2! draw-text-pat64-sc2-range! AtlasGlyph GlyphAtlas glyphatlas-count glyph-atlas-new glyph-atlas-lookup glyph-atlas-warm-ascii glyph-atlas-warm-text glyph-atlas-warm-metrics glyph-atlas-ensure-text glyph-atlas-covers-text? glyph-atlas-draw-text! glyph-atlas-draw-text-fallback! glyph-atlas-measure-q4 ThemePalette themepalette-bg themepalette-surface themepalette-fg themepalette-accent themepalette-border themepalette-selection themepalette-focus theme-dark theme-light)
 
   (import result :as res)
   (import raster_scan :as r)
@@ -321,18 +321,23 @@
                  ((b4 !u8-vec) (if (fx= p4 0) b3 (blit-3bit-2d! b3 y4 stride sc scb p4 sp1 sp2 sp3))))
             (draw-str-spans-int! b4 (fx+ base advb) stride rstep advb sc scb ro txt (fx+ i 1) n sp1 sp2 sp3))))))
 
-  ;; Validate framebuffer dimensions + clip rect; returns packed `cx0 | (cy0<<15) | (cx1<<30) | (cy1<<45)` or `-1`.
-  (def- fb-clip-pk ((blen i64) (w i64) (h i64) (clip r/ClipRect) (rgba i64) (tlen i64)) -> i64
-    (if (or (fx<= w 0) (fx<= h 0) (fx> w 16384) (fx> h 16384) (fx< blen (fxshl (fx* w h) 2))
+  ;; Body shared by `fb-clip-pk` and `fb-xy-pk`: the edges are read only once the framebuffer, text length and alpha are valid.
+  (defmacro fb-pk-m (x0 y0 x1 y1)
+    `(if (or (fx<= w 0) (fx<= h 0) (fx> w 16384) (fx> h 16384) (fx< blen (fxshl (fx* w h) 2))
             (fx<= tlen 0) (fx= (fxand rgba 255) 0)) -1
-      (let ((cx0 (clamp-i (r/cliprect-x0 clip) 0 w)) (cy0 (clamp-i (r/cliprect-y0 clip) 0 h))
-            (cy1 (clamp-i (r/cliprect-y1 clip) 0 h)) (cx1 (clamp-i (r/cliprect-x1 clip) 0 w)))
+      (let ((cx0 (clamp-i ,x0 0 w)) (cy0 (clamp-i ,y0 0 h)) (cy1 (clamp-i ,y1 0 h)) (cx1 (clamp-i ,x1 0 w)))
         (if (and (fx< cx0 cx1) (fx< cy0 cy1)) (fxor cx0 (fxor (fxshl cy0 15) (fxor (fxshl cx1 30) (fxshl cy1 45))))
           -1))))
+  ;; Validate framebuffer dimensions + clip rect; returns packed `cx0 | (cy0<<15) | (cx1<<30) | (cy1<<45)` or `-1`.
+  (def- fb-clip-pk ((blen i64) (w i64) (h i64) (clip r/ClipRect) (rgba i64) (tlen i64)) -> i64
+    (fb-pk-m (r/cliprect-x0 clip) (r/cliprect-y0 clip) (r/cliprect-x1 clip) (r/cliprect-y1 clip)))
+  ;; `fb-clip-pk` for the clip `[x0, x1) x [y0, y1)`.
+  (def- fb-xy-pk ((blen i64) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rgba i64) (tlen i64)) -> i64
+    (fb-pk-m x0 y0 x1 y1))
 
-  ;; Shared 3x5 clip/bounds guard returning packed `cx0|(cy0<<15)|(cx1<<30)|(cy1<<45)` if visible, else `-1`.
-  (def- fast-text-vis-pk ((blen i64) (w i64) (h i64) (clip r/ClipRect) (rgba i64) (n i64) (x i64) (y i64) (sc i64)) -> i64
-    (let ((cpk (if (and (fx<= sc 64) (fx> sc 0)) (fb-clip-pk blen w h clip rgba n) -1)))
+  ;; Shared 3x5 bounds guard on an `fb-clip-pk` word, returning packed `cx0|(cy0<<15)|(cx1<<30)|(cy1<<45)` if visible, else `-1`.
+  (def- fast-text-vis-pk ((cpk0 i64) (n i64) (x i64) (y i64) (sc i64)) -> i64
+    (let ((cpk (if (and (fx<= sc 64) (fx> sc 0)) cpk0 -1)))
       (if (fx< cpk 0) -1
         (let (
               (adv (fx* sc 4)) (gh (fx* sc 5)))
@@ -342,21 +347,28 @@
   ;; Clipped 3x5 bitmap string renderer using 128-entry LUT (guards `sc` in `[1, 64]`; never references span blitter).
   (def- draw-text-fast-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (lut i64-vec)
                             (txt str) (x i64) (y i64) (sc i64) (rgba i64)) -> !u8-vec
-    (let* ((n (len txt)) (cpk (fast-text-vis-pk (u8-vec-len buf) w h clip rgba n x y sc)))
+    (let ((cpk (fb-clip-pk (u8-vec-len buf) w h clip rgba (len txt)))) (draw-text-fast-cpk! buf w cpk txt x y sc rgba)))
+  ;; `draw-text-fast-buf!` under a caller-computed `fb-clip-pk` word (`-1` draws nothing).
+  (def- draw-text-fast-cpk! ((buf !u8-vec) (w i64) (cpk0 i64) (txt str) (x i64) (y i64) (sc i64) (rgba i64)) -> !u8-vec
+    (let* ((n (len txt)) (cpk (fast-text-vis-pk cpk0 n x y sc)))
       (if (fx< cpk 0) buf
         (draw-str-mixed! buf w (fxand cpk 32767) (fxand (fxshr cpk 15) 32767) (fxand (fxshr cpk 30) 32767) (fxshr cpk 45)
           sc (fx* sc 3) (fx* sc 4) (g3x5-ro) txt 0 n x y
           (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand 255 (fxshr rgba 8)) (fxand rgba 255)))))
+
+  ;; `draw-text-fast-buf!` clipped to `[x0, x1) x [y0, y1)`.
+  (def draw-text-fast-xy! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (txt str) (x i64) (y i64) (sc i64) (rgba i64)) -> !u8-vec
+    (let ((cpk (fb-xy-pk (u8-vec-len buf) w h x0 y0 x1 y1 rgba (len txt)))) (draw-text-fast-cpk! buf w cpk txt x y sc rgba)))
 
   ;; Clipped 3x5 bitmap string renderer reusing pre-built `(sp1 sp2 sp3)` spans (`sc` in `[1, 64]`).
   (def- draw-text-fast-spans-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (lut i64-vec)
                                   (txt str) (x i64) (y i64) (sc i64) (rgba i64)
                                   (sp1 str) (sp2 str) (sp3 str)) -> !u8-vec
     (let* ((n (len txt)) (aa (fxand rgba 255)) (scb (fxshl sc 2))
-           (cpk (fast-text-vis-pk (u8-vec-len buf) w h clip rgba n x y sc)))
+           (cpk (fast-text-vis-pk (fb-clip-pk (u8-vec-len buf) w h clip rgba n) n x y sc)))
       (cond
         ((fx< cpk 0) buf)
-        ((not (fx= aa 255)) (draw-text-fast-buf! buf w h clip lut txt x y sc rgba))
+        ((not (fx= aa 255)) (draw-text-fast-cpk! buf w cpk txt x y sc rgba))
         ((not (and (fx= (len sp1) scb) (fx= (len sp2) (fxshl scb 1)) (fx= (len sp3) (fx* scb 3)))) buf)
         (t (let ((cx0 (fxand cpk 32767)) (cy0 (fxand (fxshr cpk 15) 32767))
                  (cx1 (fxand (fxshr cpk 30) 32767)) (cy1 (fxshr cpk 45))
@@ -719,26 +731,30 @@
   ;; Draw UTF-8 text along baseline `(x-q4, y-q4)` using O(1) ASCII table + TrueType atlas + on-the-fly fallback.
   (def- atlas-draw-loop! ((buf !u8-vec) (w i64) (cpk i64) (at0 GlyphAtlas) (avec (vec (? AtlasGlyph))) (has-avec bool) (font ttf/TtfFont) (px i64) (upem i64) (txt str) (i i64) (n i64) (pen-q4 i64) (base-y i64) (prev-gid i64) (rgba i64) (rem-fb i64)) -> !u8-vec (if (or (fx>= (fxshr pen-q4 4) (fxand (fxshr cpk 30) 32767)) (fx>= i n)) buf (let* ((b0 (lim/lim-b-at txt i)) (ag-fast (if (and (fx>= b0 32) has-avec (fx<= b0 126)) (ag-at avec (fx- b0 32)) nil))  (cp-p (if (fx< b0 128) nil (utf8-next-cp txt i n))) (ch (if (null cp-p) b0 (lim/lim-ka cp-p))) (ni (if (null cp-p) (fx+ i 1) (lim/lim-kd cp-p))) (gid (if (not (null ag-fast)) (atlasglyph-gid ag-fast) (ttf/ttf-glyph-id font ch))) (p1 (ga-pen-kern font prev-gid gid px upem pen-q4)) (ag (if (not (null ag-fast)) ag-fast (glyph-atlas-lookup at0 gid px))) (adv (if (not (null ag)) (atlasglyph-adv-q4 ag) (glyph-advance-fallback-q4 font gid px upem))) (do-fb? (and (not (fx= ch 32)) (fx> rem-fb 0) (null ag))) (ag1 (if do-fb? (let* ((gw0 (clamp-i (fx+ (fxshr adv 4) (fx+ (fxshr px 1) 6)) 12 512)) (gh0 (clamp-i (fx+ (fx+ (fxshr px 1) 6) px) 16 512))) (raster-compact-glyph font gid gw0 gh0 (clamp-i (fx+ px 2) 8 (fx- gh0 4)) px adv)) ag)) ((b1 !u8-vec) (if (null ag1) buf (blit-ag-at! buf w cpk p1 base-y ag1 rgba)))) (atlas-draw-loop! b1 w cpk at0 avec has-avec font px upem txt ni n (fx+ p1 adv) base-y gid rgba (if (not do-fb?) rem-fb (fx- rem-fb 1))))))
 
-  ;; Shared TrueType atlas + fallback text draw helper parameterized by pixel-size range and fallback glyph cap.
-  (def- atlas-draw-text-core! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str) (x-q4 i64) (y-q4 i64) (rgba i64) (min-px i64) (max-px i64) (max-fb i64)) -> !u8-vec
-    (let* ((e0 (len txt))
-           (cpk (if (and (fx>= px min-px) (fx<= px max-px)) (fb-clip-pk (u8-vec-len buf) w h clip rgba e0) -1)))
-      (if (fx>= cpk 0) (let* ((av0 (ga-ag at0 px)) (avec (if (null av0) (vec) av0))) (atlas-draw-loop! buf w cpk at0 avec (fx= (len avec) 95) font px (ttf/ttf-units-per-em font) txt 0 e0 x-q4 (fxshr y-q4 4) -1 rgba max-fb)) buf)))
+  ;; TrueType atlas + fallback text under a caller-computed `fb-clip-pk` word (`-1` draws nothing).
+  (def- glyph-atlas-draw-cpk! ((buf !u8-vec) (w i64) (cpk i64) (at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str) (x-q4 i64) (y-q4 i64) (rgba i64) (max-fb i64)) -> !u8-vec
+    (if (fx< cpk 0) buf
+      (let* ((e0 (len txt)) (av0 (ga-ag at0 px)) (avec (if (null av0) (vec) av0))) (atlas-draw-loop! buf w cpk at0 avec (fx= (len avec) 95) font px (ttf/ttf-units-per-em font) txt 0 e0 x-q4 (fxshr y-q4 4) -1 rgba max-fb))))
 
+  ;; `glyph-atlas-draw-text!` clipped to `[x0, x1) x [y0, y1)`.
+  (def glyph-atlas-draw-xy! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str)
+                             (x-q4 i64) (y-q4 i64) (rgba i64)) -> !u8-vec
+    (let ((cpk (if (and (fx>= px 6) (fx<= px 96)) (fb-xy-pk (u8-vec-len buf) w h x0 y0 x1 y1 rgba (len txt)) -1)))
+      (glyph-atlas-draw-cpk! buf w cpk at0 font px txt x-q4 y-q4 rgba 64)))
   ;; Render text with TrueType kerning using pre-cached anti-aliased GlyphAtlas coverage masks
   ;; with O(1) ASCII table lookup and on-the-fly TrueType fallback for uncached px sizes or codepoints.
   (def- glyph-atlas-draw-text! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
                                (at0 GlyphAtlas) (font ttf/TtfFont) (px i64)
                                (txt str) (x-q4 i64) (y-q4 i64) (rgba i64)) -> !u8-vec
-    (atlas-draw-text-core! buf w h clip at0 font px txt x-q4 y-q4 rgba 6 96 64))
+    (let ((cpk (if (and (fx>= px 6) (fx<= px 96)) (fb-clip-pk (u8-vec-len buf) w h clip rgba (len txt)) -1)))
+      (glyph-atlas-draw-cpk! buf w cpk at0 font px txt x-q4 y-q4 rgba 64)))
 
   ;; Full-range TrueType text rasterizer (1..256 px, up to 4096 fallback glyphs/run) for uncached or large-size runs.
   (def- glyph-atlas-draw-text-fallback! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
                                         (at0 GlyphAtlas) (font ttf/TtfFont) (px i64)
                                         (txt str) (x-q4 i64) (y-q4 i64) (rgba i64)) -> !u8-vec
-    (let ((px1 (if (fx> px 256) 256 px))
-          (mfb (let ((n (len txt))) (if (fx> n 4096) 4096 n))))
-      (atlas-draw-text-core! buf w h clip at0 font px1 txt x-q4 y-q4 rgba 1 256 mfb)))
+    (let* ((n (len txt)) (cpk (if (fx< px 1) -1 (fb-clip-pk (u8-vec-len buf) w h clip rgba n))))
+      (glyph-atlas-draw-cpk! buf w cpk at0 font (if (fx> px 256) 256 px) txt x-q4 y-q4 rgba (if (fx> n 4096) 4096 n))))
 
   ;; Measure exact kerning-aware horizontal width in Q4 fixed-point using O(1) ASCII table + TrueType fallback.
   (def- atlas-measure-loop ((at0 GlyphAtlas) (avec (vec (? AtlasGlyph))) (has-avec bool) (font ttf/TtfFont) (px i64) (upem i64)

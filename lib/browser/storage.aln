@@ -68,8 +68,6 @@
     (storage BrowserStorage)
     (cache nc/HttpCache)
     (cookies nc/CookieJar))
-  (def- origin-store-p ((x OriginStore)) -> bool (originstore-p x))
-  (def- browser-storage-p ((x BrowserStorage)) -> bool (browserstorage-p x))
   ;; Create an empty browser storage profile.
   (def storage-new () -> BrowserStorage
     (make-browserstorage (map) (map) 0 nil nil))
@@ -98,14 +96,6 @@
   ;; Verify CAP_STORAGE bit in caller capability bitmask.
   (def- has-storage-cap? ((cap-mask i64)) -> bool
     (fx> (fxand cap-mask (lim/CAP-STORAGE)) 0))
-  ;; Look up partition used bytes (0 if partition absent).
-  (def- storage-partition-used-bytes ((st BrowserStorage) (top-site u/Origin) (frame-origin u/Origin)) -> i64
-    (match (storage-partition-key top-site frame-origin)
-      ((res/Err _e) 0)
-      ((res/Ok pk)
-       (if (has (browserstorage-partitions st) pk)
-         (originstore-used-bytes (get (browserstorage-partitions st) pk))
-         0))))
   ;; Count active storage partitions.
   (def storage-partition-count ((st BrowserStorage)) -> i64
     (len (browserstorage-partitions st)))
@@ -300,20 +290,6 @@
                      (t1c (if (fx< t1 0) 0 t1)))
                 (res/Ok (make-browserstorage (del parts pk) (release-site st pk (originstore-used-bytes os) 1) t1c
                           (browserstorage-bookmarks st) (browserstorage-history st)))))))))))
-  ;; List sorted keys in (top-site, frame-origin) partition.
-  (def- storage-kv-keys ((st BrowserStorage) (top-site u/Origin) (frame-origin u/Origin)
-                        (cap-mask i64)) -> (res/Result (list str) str)
-    (cond
-      ((not (has-storage-cap? cap-mask))
-       (res/Err "ERR_CAP_STORAGE: CAP_STORAGE capability required"))
-      (t
-       (match (storage-partition-key top-site frame-origin)
-         ((res/Err e) (res/Err e))
-         ((res/Ok pk)
-          (let ((parts (browserstorage-partitions st)))
-            (if (not (has parts pk))
-              (res/Ok nil)
-              (res/Ok (map-keys (originstore-kv (get parts pk)))))))))))
   ;; ===========================================================================
   ;; Bookmarks & Omnibox History (strict sec_url validation)
   ;; ===========================================================================
@@ -364,11 +340,6 @@
                        (let ((t0 (clamp-ts now-ms))) (if (fx< t0 0) 0 t0)))))
              (res/Ok (make-browserstorage (browserstorage-partitions st) (browserstorage-sites st) (browserstorage-total-bytes st)
                        (cons bm cleaned) (browserstorage-history st)))))))))
-  ;; Remove bookmark by canonicalized URL (normalizes input URL via validate-nav-url when possible).
-  (def- storage-bookmark-remove ((st BrowserStorage) (url str)) -> BrowserStorage
-    (let ((target (match (validate-nav-url url) ((res/Ok c) c) ((res/Err _) url))))
-      (make-browserstorage (browserstorage-partitions st) (browserstorage-sites st) (browserstorage-total-bytes st)
-        (drop-bookmark-url (browserstorage-bookmarks st) target) (browserstorage-history st))))
   ;; List bookmarks (optionally filtered by folder; empty folder returns all).
   (def storage-bookmark-list ((st BrowserStorage) (folder str)) -> (list Bookmark)
     (if (fx= (len folder) 0)
