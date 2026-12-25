@@ -324,13 +324,12 @@
       (not (zc/zstd-valid? host-ck 0 77 8 134217728 1048576 16)))))
 
 ;; Spin zero-alloc encode + validate for `n` iterations reusing `buf` and `meta`.
-(def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+(def- spin-zero-alloc ((i i64) (n i64) (sz i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
   (if (fx>= i n)
     meta
-    (let* ((sz (zc/zstd-encode-raw-size (u8-vec-len src)))
-           ((b1 !u8-vec) (zc/zstd-encode-raw-into src 0 (u8-vec-len src) buf 0))
+    (let* (((b1 !u8-vec) (zc/zstd-encode-raw-into src 0 (u8-vec-len src) buf 0))
            ((m1 !i64-vec) (zc/zstd-validate-into b1 0 sz 8 1048576 1048576 16 meta)))
-      (spin-zero-alloc (fx+ i 1) n src b1 m1))))
+      (spin-zero-alloc (fx+ i 1) n sz src b1 m1))))
 
 ;; Zero-alloc GC-stats probe entrypoint (`n` iterations of zstd raw encode + validate reuse).
 (def gc-probe ((n i64)) -> i64
@@ -338,7 +337,7 @@
          (sz (zc/zstd-encode-raw-size 256))
          ((buf !u8-vec) (u8-vec-make sz 170))
          ((meta !i64-vec) (zc/zstd-meta-new))
-         ((m1 !i64-vec) (spin-zero-alloc 0 n src buf meta)))
+         ((m1 !i64-vec) (spin-zero-alloc 0 n sz src buf meta)))
     (zc/zstd-meta-rc m1)))
 
 ;; Main test suite entry point.
