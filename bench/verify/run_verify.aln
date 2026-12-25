@@ -3752,23 +3752,23 @@
     (vec "SshCheckedExtracted" 'extracted-typed "bench/verify/ssh_checked/SshCheckedExtracted.lean"
          "lib/ssh_checked.aln"
          "@manifest:bench/verify/ssh_checked/ssh_roots.txt")
-    (vec "ElfCheckedExtracted" 'extracted "bench/verify/elf_checked/ElfCheckedExtracted.lean"
+    (vec "ElfCheckedExtracted" 'extracted-typed "bench/verify/elf_checked/ElfCheckedExtracted.lean"
          "lib/elf_checked.aln"
          "@manifest:bench/verify/elf_checked/elf_roots.txt")
     (vec "PngCheckedExtracted" 'extracted-typed "bench/verify/png_checked/PngCheckedExtracted.lean"
          "lib/png_checked.aln"
          "@manifest:bench/verify/png_checked/png_roots.txt")
-    (vec "TarCheckedExtracted" 'extracted "bench/verify/tar_checked/TarCheckedExtracted.lean"
+    (vec "TarCheckedExtracted" 'extracted-typed "bench/verify/tar_checked/TarCheckedExtracted.lean"
          "lib/tar_checked.aln"
          "@manifest:bench/verify/tar_checked/tar_roots.txt")))
 
 ;; Checked codec extractions (ZipChecked through NetPktChecked) plus ML-DSA, Privacy, and P-256 bridges.
 (def rv-modules-checked-codecs-b ()
   (list
-    (vec "ZipCheckedExtracted" 'extracted "bench/verify/zip_checked/ZipCheckedExtracted.lean"
+    (vec "ZipCheckedExtracted" 'extracted-typed "bench/verify/zip_checked/ZipCheckedExtracted.lean"
          "lib/zip_checked.aln"
          "@manifest:bench/verify/zip_checked/zip_roots.txt")
-    (vec "GzipCheckedExtracted" 'extracted "bench/verify/gzip_checked/GzipCheckedExtracted.lean"
+    (vec "GzipCheckedExtracted" 'extracted-typed "bench/verify/gzip_checked/GzipCheckedExtracted.lean"
          "lib/gzip_checked.aln"
          "@manifest:bench/verify/gzip_checked/gzip_roots.txt")
     (vec "GifCheckedExtracted" 'extracted-typed "bench/verify/gif_checked/GifCheckedExtracted.lean"
@@ -3783,10 +3783,10 @@
     (vec "WebpCheckedExtracted" 'extracted-typed "bench/verify/webp_checked/WebpCheckedExtracted.lean"
          "lib/webp_checked.aln"
          "@manifest:bench/verify/webp_checked/webp_roots.txt")
-    (vec "ZstdCheckedExtracted" 'extracted "bench/verify/zstd_checked/ZstdCheckedExtracted.lean"
+    (vec "ZstdCheckedExtracted" 'extracted-typed "bench/verify/zstd_checked/ZstdCheckedExtracted.lean"
          "lib/zstd_checked.aln"
          "@manifest:bench/verify/zstd_checked/zstd_roots.txt")
-    (vec "Lz4CheckedExtracted" 'extracted "bench/verify/lz4_checked/Lz4CheckedExtracted.lean"
+    (vec "Lz4CheckedExtracted" 'extracted-typed "bench/verify/lz4_checked/Lz4CheckedExtracted.lean"
          "lib/lz4_checked.aln"
          "@manifest:bench/verify/lz4_checked/lz4_roots.txt")
     (vec "FlacCheckedExtracted" 'extracted-typed "bench/verify/flac_checked/FlacCheckedExtracted.lean"
@@ -3795,22 +3795,22 @@
     (vec "JpegCheckedExtracted" 'extracted-typed "bench/verify/jpeg_checked/JpegCheckedExtracted.lean"
          "lib/jpeg_checked.aln"
          "@manifest:bench/verify/jpeg_checked/jpeg_roots.txt")
-    (vec "Bzip2CheckedExtracted" 'extracted "bench/verify/bzip2_checked/Bzip2CheckedExtracted.lean"
+    (vec "Bzip2CheckedExtracted" 'extracted-typed "bench/verify/bzip2_checked/Bzip2CheckedExtracted.lean"
          "lib/bzip2_checked.aln"
          "@manifest:bench/verify/bzip2_checked/bzip2_roots.txt")
-    (vec "XzCheckedExtracted" 'extracted "bench/verify/xz_checked/XzCheckedExtracted.lean"
+    (vec "XzCheckedExtracted" 'extracted-typed "bench/verify/xz_checked/XzCheckedExtracted.lean"
          "lib/xz_checked.aln"
          "@manifest:bench/verify/xz_checked/xz_roots.txt")
     (vec "TtfCheckedExtracted" 'extracted-typed "bench/verify/ttf_checked/TtfCheckedExtracted.lean"
          "lib/ttf_checked.aln"
          "@manifest:bench/verify/ttf_checked/ttf_roots.txt")
-    (vec "PeCheckedExtracted" 'extracted "bench/verify/pe_checked/PeCheckedExtracted.lean"
+    (vec "PeCheckedExtracted" 'extracted-typed "bench/verify/pe_checked/PeCheckedExtracted.lean"
          "lib/pe_checked.aln"
          "@manifest:bench/verify/pe_checked/pe_roots.txt")
-    (vec "SnappyCheckedExtracted" 'extracted "bench/verify/snappy_checked/SnappyCheckedExtracted.lean"
+    (vec "SnappyCheckedExtracted" 'extracted-typed "bench/verify/snappy_checked/SnappyCheckedExtracted.lean"
          "lib/snappy_checked.aln"
          "@manifest:bench/verify/snappy_checked/snappy_roots.txt")
-    (vec "MachoCheckedExtracted" 'extracted "bench/verify/macho_checked/MachoCheckedExtracted.lean"
+    (vec "MachoCheckedExtracted" 'extracted-typed "bench/verify/macho_checked/MachoCheckedExtracted.lean"
          "lib/macho_checked.aln"
          "@manifest:bench/verify/macho_checked/macho_roots.txt")
     (vec "SqliteCheckedExtracted" 'extracted-typed "bench/verify/sqlite_checked/SqliteCheckedExtracted.lean"

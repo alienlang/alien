@@ -5,6 +5,7 @@
   (roots-file "bench/verify/elf_checked/elf_roots.txt")
   (roots-module "ElfCheckedExtracted")
   (extracted-mod "ElfCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/elf_checked/ElfCheckedProof.lean")
   (mutants (
     ("E01_flags_const_8" "elf64_flags_bounds_exact"
@@ -47,7 +48,7 @@
       "(= (get-u8 buf (+ pos 6)) 1)" "(= (get-u8 buf (+ pos 6)) 2)")
     ("E24_ident_pad15_1" "witness_err_neg2_truncated_and_bad_ident" "(= (get-u8 buf (+ pos 15)) 0)" "(= (get-u8 buf (+ pos 15)) 1)")
     ("E25_e_type_allow_et_rel_always" "witness_err_neg3_bad_type_machine_version"
-      "(or (= e-type 2) (= e-type 3) (and (= e-type 1) (bit-set? flags 2)))" "(or (= e-type 2) (= e-type 3) (= e-type 1))")
+      "(or (= e-type 2) (= e-type 3) (and (= e-type 1) (bit-set? flags 2)))" "(or (= e-type 2) (= e-type 3) (and (= e-type 1) (or (bit-set? flags 2) t)))")
     ("E26_e_machine_allow_x86" "witness_err_neg3_bad_type_machine_version"
       "(or (= e-machine 62) (= e-machine 183) (= e-machine 243))"
       "(or (= e-machine 3) (= e-machine 62) (= e-machine 183) (= e-machine 243))")

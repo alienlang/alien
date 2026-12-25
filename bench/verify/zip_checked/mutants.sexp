@@ -4,6 +4,7 @@
   (roots-file "bench/verify/zip_checked/zip_roots.txt")
   (roots-module "ZipCheckedExtracted")
   (extracted-mod "ZipCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/zip_checked/ZipCheckedProof.lean")
   (mutants (
     ("Z01_flags_lo_m1" "zip_flags_bounds_exact" "(and (>= flags 0) (<= flags 31))" "(and (>= flags -1) (<= flags 31))")
@@ -164,7 +165,7 @@
       "((not (entry-name-safe? buf (+ cabs 46) nlen comp uncomp)) (meta-fail meta -11))")
     ("Z73_unix_symlink_always_ok" "zip_gpbf_and_unix_mode_gates" "((= ftype 40960) (flag-set? flags 16))" "((= ftype 40960) t)")
     ("Z74_unix_special_mode_allow" "zip_gpbf_and_unix_mode_gates"
-      "((= ftype 40960) (flag-set? flags 16))\n        (t nil))))" "((= ftype 40960) (flag-set? flags 16))\n        (t t))))")
+      "((= ftype 40960) (flag-set? flags 16))\n        (t nil))))" "((= ftype 40960) (flag-set? flags 16))\n        (t (not nil)))))")
     ("Z75_unix_mode_err_neg10" "witness_err_neg11_unix_symlink_and_special"
       "((not (unix-mode-ok? ext-attr flags)) (meta-fail meta -11))" "((not (unix-mode-ok? ext-attr flags)) (meta-fail meta -10))")
     ("Z76_symlink_feature_bit_drop" "witness_err_neg11_unix_symlink_and_special"

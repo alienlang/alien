@@ -4,6 +4,7 @@
   (roots-file "bench/verify/gzip_checked/gzip_roots.txt")
   (roots-module "GzipCheckedExtracted")
   (extracted-mod "GzipCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/gzip_checked/GzipCheckedProof.lean")
   (mutants (
     ("G01_flags_allow_neg1" "gzip_flags_bounds_and_word_ranges_universal"

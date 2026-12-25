@@ -4,6 +4,7 @@
   (roots-file "bench/verify/bzip2_checked/bzip2_roots.txt")
   (roots-module "Bzip2CheckedExtracted")
   (extracted-mod "Bzip2CheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/bzip2_checked/Bzip2CheckedProof.lean")
   (mutants (
     ("B01_flags_allow_8" "bzip2_flags_valid_iff_universal" "(and (>= flags 0) (<= flags 7))" "(and (>= flags 0) (<= flags 8))")

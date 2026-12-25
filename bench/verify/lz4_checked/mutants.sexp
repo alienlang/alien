@@ -4,6 +4,7 @@
   (roots-file "bench/verify/lz4_checked/lz4_roots.txt")
   (roots-module "Lz4CheckedExtracted")
   (extracted-mod "Lz4CheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/lz4_checked/Lz4CheckedProof.lean")
   (mutants (
     ("M01_flags_allow_neg1" "lz4_flags_and_bounds_exact_universal"

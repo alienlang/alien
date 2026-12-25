@@ -4,6 +4,7 @@
   (roots-file "bench/verify/macho_checked/macho_roots.txt")
   (roots-module "MachoCheckedExtracted")
   (extracted-mod "MachoCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/macho_checked/MachoCheckedProof.lean")
   (mutants (
     ("M01_flags_allow_neg1" "macho_flags_valid_iff_and_bits" "(and (>= flags 0) (<= flags 15))" "(and (>= flags -1) (<= flags 15))")
@@ -19,10 +20,10 @@
     ("M09_has_magic_min_3" "macho_has_magic_iff" "(>= (- end pos) 4)" "(>= (- end pos) 3)")
     ("M10_has_magic_drop_be" "macho_has_magic_iff"
       "(or (is-macho64-le? buf pos)\n             (is-macho64-be? buf pos)\n             (is-fat-magic? buf pos))"
-      "(or (is-macho64-le? buf pos)\n             nil\n             (is-fat-magic? buf pos))")
+      "(or (is-macho64-le? buf pos)\n             (is-fat-magic? buf pos))")
     ("M11_has_magic_drop_fat" "macho_has_magic_iff"
       "(or (is-macho64-le? buf pos)\n             (is-macho64-be? buf pos)\n             (is-fat-magic? buf pos))"
-      "(or (is-macho64-le? buf pos)\n             (is-macho64-be? buf pos)\n             nil)")
+      "(or (is-macho64-le? buf pos)\n             (is-macho64-be? buf pos))")
     ("M12_meta_rc_short_0" "clear_short_meta_clears_all_slots"
       "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))" "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0))")
     ("M13_short_meta_skip_slot0" "clear_short_meta_clears_all_slots"
