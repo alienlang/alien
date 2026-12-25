@@ -60,3 +60,4 @@ mqtt-checked|roots|bench/verify/mqtt_checked/mqtt_roots.txt|typed
 parquet-checked|roots|bench/verify/parquet_checked/parquet_roots.txt|typed
 ebml-checked|roots|bench/verify/ebml_checked/ebml_roots.txt|typed
 ml-mobile-typed|roots|bench/verify/ml_mobile/typed_roots.txt|typed
+resp-checked|roots|bench/verify/resp_checked/resp_roots.txt|typed

@@ -1,0 +1,387 @@
+;;; Redis / Valkey RESP2 and RESP3 fixed-length framing. No inline commands,
+;;; streamed lengths, command execution or interpretation of error payloads.
+;;; Flags: 1 RESP3, 2 nonempty array of non-null bulks only, 4 no push,
+;;; 8 no errors, 16 strict UTF-8 text (no DEL or C0 except horizontal tab).
+;;; Wire byte, frame and node budgets cover the entire slice. Depth counts
+;;; aggregate headers (including empty ones); scalars and legacy nulls use 0.
+;;; A push is legal only as a top-level frame or as the value of top-level attributes.
+;;; Errors: -1 arguments, -2 incomplete, -3 type/version, -4 number/length,
+;;; -5 syntax, -6 bytes, -7 frames, -8 nodes, -9 depth, -10 policy, -11 text.
+(module resp_checked
+  (export resp-meta-new resp-meta-rc resp-meta-frames resp-meta-consumed resp-meta-type
+          resp-meta-nodes resp-meta-depth resp-meta-bulk-bytes resp-meta-attributes
+          resp-validate-into resp-validate resp-encode-simple-string resp-encode-error
+          resp-encode-int resp-encode-bulk resp-encode-null-bulk resp-encode-array-header
+          resp-encode-cmd-1 resp-encode-cmd-2 resp-encode-cmd-3 resp-encode-resp3-null
+          resp-encode-resp3-bool resp-encode-resp3-verbatim)
+
+  ;; Allocate the caller-owned transaction record once.
+  (def resp-meta-new () -> !i64-vec (i64-vec-make 8 0))
+
+  ;; A short record has no readable fields.
+  (def- field ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= (i64-vec-len m) 8) (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total metadata update, including for short caller records.
+  (def- store ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Prevent negative-index normalization on malformed input.
+  (def- load ((b &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len b))) (u8-vec-ref b i) -1))
+
+  ;; Only write octets to valid output indices.
+  (def- write-byte ((b !u8-vec) (i i64) (v i64)) -> !u8-vec
+    (if (and (>= i 0) (< i (u8-vec-len b)) (>= v 0) (<= v 255)) (u8-vec-set b i v) b))
+
+  ;; Status of the last validation.
+  (def resp-meta-rc ((m &i64-vec)) -> i64 (field m 0))
+
+  ;; Fully committed top-level frames.
+  (def resp-meta-frames ((m &i64-vec)) -> i64 (field m 1))
+
+  ;; Prefix length relative to the requested offset.
+  (def resp-meta-consumed ((m &i64-vec)) -> i64 (field m 2))
+
+  ;; First tag of the last complete frame, or zero.
+  (def resp-meta-type ((m &i64-vec)) -> i64 (field m 3))
+
+  ;; Include aggregate headers and attributed values.
+  (def resp-meta-nodes ((m &i64-vec)) -> i64 (field m 4))
+
+  ;; Peak aggregate nesting in the prefix.
+  (def resp-meta-depth ((m &i64-vec)) -> i64 (field m 5))
+
+  ;; Count all length-delimited payload bytes, including verbatim tags.
+  (def resp-meta-bulk-bytes ((m &i64-vec)) -> i64 (field m 6))
+
+  ;; Count attributes, never inline commands.
+  (def resp-meta-attributes ((m &i64-vec)) -> i64 (field m 7))
+
+  ;; Write the whole record at a transaction boundary, leaving spare capacity alone.
+  (def- record ((m !i64-vec) (rc i64) (k i64) (used i64) (tag i64) (nodes i64)
+                (peak i64) (bulk i64) (attrs i64)) -> !i64-vec
+    (store (store (store (store
+      (store (store (store (store m 0 rc) 1 k) 2 used) 3 tag)
+      4 nodes) 5 peak) 6 bulk) 7 attrs))
+
+  ;; Missing lookahead never matches a wire byte.
+  (def- peek ((b &u8-vec) (p i64) (e i64)) -> i64 (if (< p e) (load b p) -1))
+
+  ;; Locate the first line break; the caller checks the complete delimiter.
+  (def- line ((b &u8-vec) (p i64) (left i64)) -> i64
+    (requires (>= left 0))
+    (decreases left)
+    (if (<= left 0) p
+      (let ((c (load b p)))
+        (if (or (= c 13) (= c 10)) p (line b (+ p 1) (- left 1))))))
+
+  ;; Distinguish a missing suffix from a wrong byte already on the wire.
+  (def- delimiter ((b &u8-vec) (p i64) (e i64)) -> i64
+    (cond ((>= p e) -2) ((not (= (load b p) 13)) -5)
+          ((>= (+ p 1) e) -2) ((not (= (load b (+ p 1)) 10)) -5) (t 0)))
+
+  ;; Single-byte range test, including out-of-span lookahead.
+  (def- between ((c i64) (lo i64) (hi i64)) -> bool (and (>= c lo) (<= c hi)))
+
+  ;; RFC 3629 lead-specific second byte ranges exclude overlongs, surrogates and > U+10FFFF.
+  (def- width ((a i64) (b i64) (c i64) (d i64)) -> i64
+    (cond
+      ((or (= a 9) (between a 32 126)) 1)
+      ((and (between a 194 223) (between b 128 191)) 2)
+      ((and (between a 224 239) (between b (if (= a 224) 160 128) (if (= a 237) 159 191))
+            (between c 128 191)) 3)
+      ((and (between a 240 244) (between b (if (= a 240) 144 128) (if (= a 244) 143 191))
+            (between c 128 191) (between d 128 191)) 4)
+      (t 0)))
+
+  ;; Do not let a continuation byte come from the delimiter or next frame.
+  (def- text? ((b &u8-vec) (p i64) (e i64) (left i64)) -> bool
+    (requires (>= left 0))
+    (decreases left)
+    (cond ((>= p e) (= p e)) ((<= left 0) nil)
+          (t (let ((n (width (peek b p e) (peek b (+ p 1) e) (peek b (+ p 2) e) (peek b (+ p 3) e))))
+               (and (> n 0) (text? b (+ p n) e (- left 1)))))))
+
+  ;; A format identifier is exactly three printable bytes before the colon.
+  (def- format? ((b &u8-vec) (p i64)) -> bool
+    (and (between (load b p) 32 126) (between (load b (+ p 1)) 32 126)
+         (between (load b (+ p 2)) 32 126)))
+
+  ;; Skip at most one optional numeric sign.
+  (def- signed-start ((b &u8-vec) (p i64) (e i64)) -> i64
+    (let ((c (peek b p e))) (if (or (= c 43) (= c 45)) (+ p 1) p)))
+
+  ;; Consume a maximal decimal run without interpreting its magnitude.
+  (def- digits ((b &u8-vec) (p i64) (left i64)) -> i64
+    (requires (>= left 0))
+    (decreases left)
+    (cond
+      ((<= left 0) p)
+      ((between (load b p) 48 57) (digits b (+ p 1) (- left 1)))
+      (t p)))
+
+  ;; Reject an empty mantissa, fraction or exponent.
+  (def- run ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (>= p e) -1 (let ((q (digits b p (- e p)))) (if (= q p) -1 q))))
+
+  ;; Exact lowercase inf, -inf and nan, otherwise decimal scientific notation.
+  (def- double? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (let* ((q (signed-start b p e)) (i (run b q e)))
+      (if (< i 0)
+        (and (= (- e q) 3)
+             (let ((a (load b q)) (c (load b (+ q 1))) (d (load b (+ q 2))))
+               (or (and (not (= (load b p) 43)) (= a 105) (= c 110) (= d 102))
+                   (and (= q p) (= a 110) (= c 97) (= d 110)))))
+        (let ((j (if (= (peek b i e) 46) (run b (+ i 1) e) i)))
+          (or (= j e) (and (>= j 0) (or (= (peek b j e) 69) (= (peek b j e) 101))
+                           (= (run b (signed-start b (+ j 1) e) e) e)))))))
+
+  ;; Check before multiplying; even malicious lengths never promote a fixnum.
+  (def- unsigned ((b &u8-vec) (p i64) (acc i64) (left i64)) -> i64
+    (requires (>= left 0))
+    (decreases left)
+    (if (<= left 0) acc
+      (let ((d (- (load b p) 48)))
+        (if (or (< d 0) (> d 9) (> acc 115292150460684697) (and (= acc 115292150460684697) (> d 5)))
+          -4 (unsigned b (+ p 1) (+ (* acc 10) d) (- left 1))))))
+
+  ;; Split off the units digit: floor(2^63 / 10) fits a tagged fixnum.
+  (def- integer? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (let ((q (signed-start b p e)))
+      (and (< q e)
+           (let ((hi (unsigned b q 0 (- (- e q) 1))) (d (- (load b (- e 1)) 48)))
+             (and (>= hi 0) (between d 0 9)
+                  (or (< hi 922337203685477580)
+                      (and (= hi 922337203685477580) (<= d (if (= (load b p) 45) 8 7)))))))))
+
+  ;; Only the literal -1 on dollar and star denotes a legacy null.
+  (def- length-code ((b &u8-vec) (p i64) (e i64) (tag i64)) -> i64
+    (cond ((>= p e) -4)
+          ((and (or (= tag 36) (= tag 42)) (= (- e p) 2) (= (load b p) 45)
+                (= (load b (+ p 1)) 49)) -1)
+          (t (unsigned b p 0 (- e p)))))
+
+  ;; Policy bits are independent, even on a nested error or push.
+  (def- enabled? ((f i64) (mask i64)) -> bool (not (= (fxand f mask) 0)))
+
+  ;; Match known tags before enforcing command shape. Unknown bytes never enter inline mode.
+  ;; Out-of-band data cannot be an element, key, value or attribute entry, whatever the flags.
+  (def- policy ((tag i64) (f i64) (depth i64) (top bool)) -> i64
+    (let ((legacy (or (= tag 43) (= tag 45) (= tag 58) (= tag 36) (= tag 42)))
+          (modern (or (= tag 95) (= tag 35) (= tag 44) (= tag 40) (= tag 33)
+                      (= tag 61) (= tag 37) (= tag 126) (= tag 124) (= tag 62))))
+      (cond ((not (or legacy (and modern (enabled? f 1)))) -3)
+            ((and (enabled? f 2) (not (= tag (if (= depth 0) 42 36)))) -10)
+            ((and (enabled? f 4) (= tag 62)) -10)
+            ((and (enabled? f 8) (or (= tag 45) (= tag 33))) -10)
+            ((and (= tag 62) (not top)) -5)
+            (t 0))))
+
+  ;; Validate an uncounted scalar, not including its tag or CRLF.
+  (def- scalar ((b &u8-vec) (p i64) (e i64) (tag i64) (f i64)) -> i64
+    (cond ((> p e) -2) ((= tag 95) (if (= p e) 0 -5))
+          ((= tag 35) (if (and (= (- e p) 1) (or (= (peek b p e) 116) (= (peek b p e) 102))) 0 -5))
+          ((= tag 44) (if (double? b p e) 0 -4))
+          ((= tag 40) (if (= (run b (signed-start b p e) e) e) 0 -4))
+          ((= tag 58) (if (integer? b p e) 0 -4))
+          ((and (enabled? f 16) (not (text? b p e (- e p)))) -11)
+          (t 0)))
+
+  ;; A counted body skips binary bytes and checks exactly its own trailing delimiter.
+  (def- blob ((b &u8-vec) (p i64) (e i64) (tag i64) (n i64) (f i64) (limit i64)) -> i64
+    (cond ((< n 0) -4) ((> n limit) -6) ((and (= tag 61) (< n 4)) -5) ((> n (- e p)) -2)
+          ((and (= tag 61) (or (not (format? b p)) (not (= (load b (+ p 3)) 58)))) -5)
+          ((and (not (= tag 36)) (enabled? f 16) (not (text? b p (+ p n) n))) -11)
+          (t (delimiter b (+ p n) e))))
+
+  ;; Reserve both sides of a pair and the attribute's mandatory value before doubling.
+  (def- children ((tag i64) (n i64) (room i64)) -> i64
+    (let ((extra (if (= tag 124) 1 0)))
+      (cond ((or (= tag 37) (= tag 124))
+             (if (or (< room extra) (> n (/ (- room extra) 2))) -8 (+ (* n 2) extra)))
+            ((> n room) -8) (t n))))
+
+  ;; During a transaction slots 0 and 3 carry the absolute cursor and child count.
+  (def- advance ((m !i64-vec) (next i64) (kids i64) (dep i64) (bytes i64) (tag i64)) -> !i64-vec
+    (let ((k (field m 1)) (used (field m 2)) (nodes (field m 4)) (peak (field m 5))
+          (bulk (field m 6)) (attrs (field m 7)))
+      (record m next k used kids (+ nodes 1) (if (> dep peak) dep peak)
+              (+ bulk bytes) (+ attrs (if (= tag 124) 1 0)))))
+
+  ;; One counted header: reject illegal nulls and empty commands before descending.
+  (def- counted ((b &u8-vec) (q i64) (e i64) (tag i64) (n i64) (f i64) (limit i64)
+                 (room i64) (dep i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((< n -1) (store m 0 -4))
+      ((and (enabled? f 2) (or (= n -1) (and (= tag 42) (= n 0)))) (store m 0 -10))
+      ((= n -1) (advance m q 0 dep 0 tag))
+      ((or (= tag 36) (= tag 33) (= tag 61))
+       (let ((err (blob b q e tag n f limit)))
+         (if (< err 0) (store m 0 err) (advance m (+ (+ q n) 2) 0 dep n tag))))
+      ((>= dep md) (store m 0 -9))
+      (t (let ((kids (children tag n room)))
+           (if (< kids 0) (store m 0 kids) (advance m q kids (+ dep 1) 0 tag))))))
+
+  ;; Process exactly one header and any attached scalar payload.
+  (def- node ((b &u8-vec) (p i64) (e i64) (f i64) (limit i64) (mn i64)
+              (md i64) (dep i64) (top bool) (m !i64-vec)) -> !i64-vec
+    (cond ((>= p e) (store m 0 -2))
+          ((>= (field m 4) mn) (store m 0 -8))
+          (t (let* ((tag (load b p)) (check (policy tag f dep top)) (start (+ p 1)))
+               (if (< check 0) (store m 0 check)
+                 (let* ((stop (line b start (- e start))) (term (delimiter b stop e)))
+                   (cond ((< term 0) (store m 0 term))
+                         ((or (= tag 36) (= tag 42) (= tag 33) (= tag 61) (= tag 37)
+                              (= tag 126) (= tag 124) (= tag 62))
+                          (counted b (+ stop 2) e tag (length-code b start stop tag) f limit
+                                   (- (- mn (field m 4)) 1) dep md m))
+                         (t (let ((err (scalar b start stop tag f)))
+                              (if (< err 0) (store m 0 err) (advance m (+ stop 2) 0 dep 0 tag)))))))))))
+
+  ;; Siblings and final children are tail calls. Bound live sibling continuations
+  ;; separately to protect the native stack even with a hostile caller depth cap.
+  ;; `top` says whether the last pending sibling is a top-level frame: attributes
+  ;; hand that position to their own last child, every other parent withdraws it.
+  (def- walk ((b &u8-vec) (p i64) (e i64) (f i64) (limit i64) (mn i64) (md i64) (dep i64)
+              (pending i64) (saved i64) (top bool) (m !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (cond ((< p 0) m) ((<= fuel 0) (store m 0 -2))
+      (t (let* (((a !i64-vec) (node b p e f limit mn md dep (and top (= pending 1)) m)) (q (field a 0)) (kids (field a 3)))
+        (cond ((< q 0) a)
+              ((= kids 0) (if (= pending 1) a (walk b q e f limit mn md dep (- pending 1) saved top a (- fuel 1))))
+              ((= pending 1) (walk b q e f limit mn md (+ dep 1) kids saved (and top (= (load b p) 124)) a (- fuel 1)))
+              ((>= saved 512) (store a 0 -9))
+              (t (let* (((z !i64-vec) (walk b q e f limit mn md (+ dep 1) kids (+ saved 1) nil a (- fuel 1)))
+                        (r (field z 0)))
+                   (walk b r e f limit mn md dep (- pending 1) saved top z (- fuel 1)))))))))
+
+  ;; Restore every prefix field on failure. A budget-clipped truncation is a byte error.
+  (def- finish ((m !i64-vec) (rc i64) (clipped bool) (off i64) (tag i64) (k i64) (used i64)
+                (last i64) (nodes i64) (peak i64) (bulk i64) (attrs i64)) -> !i64-vec
+    (if (< rc 0)
+      (record m (if (and clipped (= rc -2)) -6 rc) k used last nodes peak bulk attrs)
+      (let ((count (field m 4)) (high (field m 5)) (size (field m 6)) (num (field m 7)))
+        (record m 0 (+ k 1) (- rc off) tag count high size num))))
+
+  ;; Snapshot counters as scalars before lending the record to the frame scanner.
+  (def- pipeline ((b &u8-vec) (off i64) (p i64) (e i64) (clipped bool) (f i64) (limit i64)
+                  (mf i64) (mn i64) (md i64) (m !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (cond ((>= p e) (if clipped (store m 0 -6) m))
+          ((>= (field m 1) mf) (store m 0 -7))
+          ((<= fuel 0) (store m 0 -2))
+          (t (let* ((k (field m 1)) (used (field m 2)) (last (field m 3)) (nodes (field m 4))
+                    (peak (field m 5)) (bulk (field m 6)) (attrs (field m 7))
+                    ((a !i64-vec) (walk b p e f limit mn md 0 1 0 t m fuel)) (q (field a 0))
+                    ((z !i64-vec) (finish a q clipped off (load b p) k used last nodes peak bulk attrs)))
+               (if (< q 0) z (pipeline b off q e clipped f limit mf mn md z (- fuel 1)))))))
+
+  ;; Check all public arguments before subtraction or input access.
+  (def- valid? ((n i64) (off i64) (end i64) (flags i64) (mb i64) (mf i64) (mn i64) (md i64)) -> bool
+    (and (>= off 0) (>= end off) (<= end n) (>= flags 0) (<= flags 31)
+         (>= mb 0) (>= mf 0) (>= mn 0) (>= md 0)))
+
+  ;; Validate a possibly empty pipeline, reusing eight slots without heap allocation.
+  (def resp-validate-into ((b &u8-vec) (off i64) (end i64) (flags i64) (max-bytes i64)
+                           (max-frames i64) (max-nodes i64) (max-depth i64) (m !i64-vec)) -> !i64-vec
+    (cond ((< (i64-vec-len m) 8) (if (= (i64-vec-len m) 0) m (store m 0 -1)))
+          ((not (valid? (u8-vec-len b) off end flags max-bytes max-frames max-nodes max-depth))
+           (record m -1 0 0 0 0 0 0 0))
+          (t (let* ((clipped (< max-bytes (- end off))) (e (if clipped (+ off max-bytes) end)))
+               (pipeline b off off e clipped flags max-bytes max-frames max-nodes max-depth
+                         (record m 0 0 0 0 0 0 0 0) (- e off))))))
+
+  ;; One-shot validation for callers that do not maintain a reusable record.
+  (def resp-validate ((b &u8-vec) (off i64) (end i64) (flags i64) (max-bytes i64)
+                      (max-frames i64) (max-nodes i64) (max-depth i64)) -> !i64-vec
+    (resp-validate-into b off end flags max-bytes max-frames max-nodes max-depth (resp-meta-new)))
+
+  ;; Copy one borrowed vector into a fresh output at the given displacement.
+  (def- copy ((b &u8-vec) (out !u8-vec) (p i64) (i i64) (left i64)) -> !u8-vec
+    (requires (>= left 0))
+    (decreases left)
+    (if (<= left 0) out
+      (copy b (write-byte out p (load b i)) (+ p 1) (+ i 1) (- left 1))))
+
+  ;; Join nonempty wire fragments. Propagate the empty failure sentinel on overflow.
+  (def- join ((a &u8-vec) (b &u8-vec)) -> !u8-vec
+    (let* ((n (u8-vec-len a))
+           (k (u8-vec-len b))
+           (total (+ n k)))
+      (if (and (> n 0) (> k 0) (>= total 0) (<= total 268435456)) (copy b (copy a (u8-vec-make total 0) 0 0 n) n 0 k) (u8-vec-make 0 0))))
+
+  ;; One wire octet.
+  (def- octet ((c i64)) -> !u8-vec (if (and (>= c 0) (<= c 255)) (u8-vec-make 1 c) (u8-vec-make 0 0)))
+
+  ;; Narrow only decimal remainders to the runtime's byte-vector input type.
+  (def- digit ((x int)) -> !u8-vec
+    (octet (case x (0 48) (1 49) (2 50) (3 51) (4 52) (5 53) (6 54) (7 55) (8 56) (else 57))))
+
+  ;; Common CRLF suffix.
+  (def- crlf () -> !u8-vec (write-byte (u8-vec-make 2 13) 1 10))
+
+  ;; An empty payload still has a terminator.
+  (def- terminated ((b &u8-vec)) -> !u8-vec (if (= (u8-vec-len b) 0) (crlf) (join b (crlf))))
+
+  ;; Wrap a validated line payload in its type and delimiter.
+  (def- wrap ((tag i64) (b &u8-vec)) -> !u8-vec (join (octet tag) (terminated b)))
+
+  ;; Emit an unsigned magnitude, most significant digit first (at most 19 digits).
+  (def- decimal ((x int) (fuel i64)) -> !u8-vec
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (cond ((<= fuel 0) (digit x)) ((< x 10) (digit x))
+          (t (join (decimal (/ x 10) (- fuel 1)) (digit (mod x 10))))))
+
+  ;; Exact integer arithmetic is required: the runtime's i64 fixnum has only 61 bits.
+  (def- header ((tag i64) (x int)) -> !u8-vec
+    (wrap tag (if (< x 0) (join (octet 45) (decimal (- 0 x) 18)) (decimal x 18))))
+
+  ;; Neither CR nor LF may escape into the next frame.
+  (def- simple ((tag i64) (b &u8-vec)) -> !u8-vec
+    (if (= (line b 0 (u8-vec-len b)) (u8-vec-len b)) (wrap tag b) (u8-vec-make 0 0)))
+
+  ;; Preserve all non-delimiter bytes.
+  (def resp-encode-simple-string ((b &u8-vec)) -> !u8-vec (simple 43 b))
+
+  ;; Single-line RESP error, not a blob error.
+  (def resp-encode-error ((b &u8-vec)) -> !u8-vec (simple 45 b))
+
+  ;; Reject mathematical integers outside the signed wire range.
+  (def resp-encode-int ((x int)) -> !u8-vec
+    (if (or (< x -9223372036854775808) (> x 9223372036854775807)) (u8-vec-make 0 0) (header 58 x)))
+
+  ;; Length counts octets, not characters.
+  (def resp-encode-bulk ((b &u8-vec)) -> !u8-vec (join (header 36 (u8-vec-len b)) (terminated b)))
+
+  ;; Legacy null bulk is not the empty bulk.
+  (def resp-encode-null-bulk () -> !u8-vec (header 36 -1))
+
+  ;; Allow the legacy null array, but no other negative count.
+  (def resp-encode-array-header ((n i64)) -> !u8-vec
+    (if (< n -1) (u8-vec-make 0 0) (header 42 n)))
+
+  ;; One bulk argument, normally the command name.
+  (def resp-encode-cmd-1 ((a &u8-vec)) -> !u8-vec (join (header 42 1) (resp-encode-bulk a)))
+
+  ;; Command name and one argument.
+  (def resp-encode-cmd-2 ((a &u8-vec) (b &u8-vec)) -> !u8-vec
+    (join (header 42 2) (join (resp-encode-bulk a) (resp-encode-bulk b))))
+
+  ;; Command name and two arguments in caller order.
+  (def resp-encode-cmd-3 ((a &u8-vec) (b &u8-vec) (c &u8-vec)) -> !u8-vec
+    (join (header 42 3) (join (resp-encode-bulk a) (join (resp-encode-bulk b) (resp-encode-bulk c)))))
+
+  ;; RESP3 null has no payload.
+  (def resp-encode-resp3-null () -> !u8-vec (join (octet 95) (crlf)))
+
+  ;; Emit only lowercase boolean tokens.
+  (def resp-encode-resp3-bool ((v bool)) -> !u8-vec (wrap 35 (octet (if v 116 102))))
+
+  ;; The length covers the three-byte format, colon and all content bytes.
+  (def resp-encode-resp3-verbatim ((fmt &u8-vec) (b &u8-vec)) -> !u8-vec
+    (if (and (= (u8-vec-len fmt) 3) (format? fmt 0))
+      (join (header 61 (+ 4 (u8-vec-len b))) (join fmt (wrap 58 b))) (u8-vec-make 0 0))))

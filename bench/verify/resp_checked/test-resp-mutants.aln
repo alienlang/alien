@@ -1,0 +1,1049 @@
+#!/usr/bin/env alien-run
+;;; Checked RESP: generated trees, prefix replay and real production substitutions.
+;;; The full proof is the positive control. Each negative check isolates the exact
+;;; pinned declaration to prevent cascade errors, preserving source line numbers.
+(import sh :as sh)
+(import str :as s)
+(import resp_checked :as r)
+
+;; Advance a reproducible 32-bit xorshift state.
+(def- step ((x i64)) -> i64
+  (let* ((a (fxxor x (fxand (fxshl x 13) 4294967295))) (b (fxxor a (fxshr a 17))))
+    (fxxor b (fxand (fxshl b 5) 4294967295))))
+
+;; Write a short framing literal into reusable storage.
+(def- put-lit ((b !u8-vec) (p i64) (s str) (i i64)) -> !u8-vec
+  (if (>= i (len s)) b (put-lit (u8-vec-set b (+ p i) (byte s i)) p s (+ i 1))))
+
+;; Payloads are unconstrained, including delimiters, NUL and invalid text.
+(def- noise ((b !u8-vec) (p i64) (n i64) (x i64)) -> !u8-vec
+  (if (<= n 0) b (noise (u8-vec-set b p (fxand x 255)) (+ p 1) (- n 1) (step x))))
+
+;; Generate one complete prefix and a second frame with two children (three for attributes).
+;; Mode 10 nests a push in the aggregate; mode 11 puts one in the attributed top-level position.
+(def- sample ((b !u8-vec) (o i64) (tag i64) (n i64) (mode i64) (x i64)) -> !u8-vec
+  (let* (((a !u8-vec) (put-lit b o "+P\r\n*2\r\n$0\r\n" 0))
+         ((c !u8-vec) (u8-vec-set (u8-vec-set a (+ o 4) tag) (+ o 5) (if (or (= tag 37) (= tag 124)) 49 50)))
+         ((d !u8-vec) (noise (u8-vec-set c (+ o 9) (+ 48 n)) (+ o 12) n x))
+         (p (+ (+ o 12) n))
+         ((z !u8-vec) (put-lit d p "\r\n#t\r\n_\r\n" 0)))
+    (case mode (1 (u8-vec-set z (+ p 3) 84)) (2 (u8-vec-set z p 0)) (10 (put-lit z (+ p 2) ">0" 0))
+      (11 (put-lit z (+ p 6) ">0\r\n" 0)) (else z))))
+
+;; Independently predict the complete record or the original four-byte prefix.
+(def- structured ((left i64) (x i64) (b !u8-vec) (m !i64-vec)) -> i64
+  (if (<= left 0) 0
+    (let* ((o (fxand x 7)) (n (mod (fxshr x 3) 10)) (mode (mod (fxshr x 8) 12))
+           (tag (case (mod (fxshr x 16) 5) (0 42) (1 37) (2 126) (3 62) (else 124)))
+           (attr (if (= tag 124) 1 0)) (outer (if (and (= mode 11) (= attr 1)) 1 0)) (size (+ (+ (+ 18 n) (* 3 attr)) outer))
+           (flags (case mode (7 0) (8 29) (else 17)))
+           (end (- (+ o size) (if (= mode 3) 1 0)))
+           (rc (case mode (1 -5) (2 -5) (3 -2) (4 -6) (5 -7) (6 -8) (7 -3)
+                 (8 (if (= tag 62) -10 0)) (9 -9) (10 -5) (else 0)))
+           ((a !u8-vec) (sample b o tag n mode (step x)))
+           ((z !i64-vec) (r/resp-validate-into a o end flags (if (= mode 4) (- size 1) size)
+                           (if (= mode 5) 1 2) (if (= mode 6) 3 (+ 4 attr)) (if (= mode 9) 0 (+ 1 outer)) m))
+           (ok (= rc 0)))
+      (if (and (= (r/resp-meta-rc z) rc) (= (r/resp-meta-frames z) (if ok 2 1))
+               (= (r/resp-meta-consumed z) (if ok size 4)) (= (r/resp-meta-type z) (if ok tag 43))
+               (= (r/resp-meta-nodes z) (if ok (+ 4 attr) 1)) (= (r/resp-meta-depth z) (if ok (+ 1 outer) 0))
+               (= (r/resp-meta-bulk-bytes z) (if ok n 0)) (= (r/resp-meta-attributes z) (if ok attr 0)))
+        (structured (- left 1) (step x) a z) x))))
+
+;; Compare every committed field after replaying exactly the reported raw prefix.
+(def- replay? ((a &i64-vec) (z &i64-vec) (i i64)) -> bool
+  (or (= i 8) (and (= (i64-vec-ref a i) (i64-vec-ref z i)) (replay? a z (+ i 1)))))
+
+;; Random byte sweep with independently varying offsets, lengths and flags.
+(def- raw ((left i64) (x i64) (b !u8-vec)) -> i64
+  (if (<= left 0) 0
+    (let* ((n (fxand x 127)) (o (fxand (fxshr x 8) 15)) (f (fxand (fxshr x 12) 31))
+           ((a !u8-vec) (noise b o n (step x)))
+           (m (r/resp-validate a o (+ o n) f 140 15 32 7)) (rc (r/resp-meta-rc m)) (k (r/resp-meta-consumed m)))
+      (if (and (>= rc -11) (<= rc 0) (>= k 0) (if (= rc 0) (= k n) (< k n))
+               (let ((z (r/resp-validate a o (+ o k) f 140 15 32 7)))
+                 (and (= (r/resp-meta-rc z) 0) (replay? m z 1))))
+        (raw (- left 1) (step (step x)) a) x))))
+
+;; Return a reproducible first failing PRNG state.
+(def- fuzz () -> bool !io
+  (let ((x (structured 500000 314159265 (u8-vec-make 64 0) (r/resp-meta-new)))
+        (y (raw 10000 271828183 (u8-vec-make 144 0))))
+    (if (and (= x 0) (= y 0)) (progn (print "[PASS] 500000 structured + 10000 raw; 0 violations") t)
+      (progn (print-err (cat "[FAIL] RESP fuzz states: " (str x) " / " (str y))) nil))))
+
+;; Case-insensitive process, compiler, resource and placeholder exclusions.
+(def- exclusions () -> (list str)
+  (list "unknown module" "unknown identifier" "unknownidentifier" "unknown constant" "no such file"
+        "maxheartbeats" "heartbeat" "deterministic timeout" "timeout" "timed out" "deep recursion"
+        "maxrecdepth" "maximum recursion" "excessive memory" "not enough memory" "memory exhausted"
+        "cannot allocate memory" "memory limit exceeded" "out of memory" "std::bad_alloc" "stack overflow"
+        "interrupted" "aborting" "aborted" "segmentation fault" "segfault" "killed" "maximum number of steps"
+        "no space left on device" "bus error" "sigkill" "internal panic" "illegal instruction" "permission denied"
+        "too many open files" "disk quota exceeded" "terminated" "sorry" "oom" "warning:" "warning(" "linter."
+        "sigsegv" "sigbus" "sigabrt" "sigxcpu" "resource temporarily unavailable" "failed to create thread"
+        "stack space exceeded" "llvm error:" "panic at" "uncaught exception:"))
+
+;; Scan the whole stream, not merely the line that would earn credit.
+(def- clean? ((s0 str) (xs (list str))) -> bool
+  (or (null xs) (and (not (s/contains s0 (car xs))) (clean? s0 (cdr xs)))))
+
+;; Decimal diagnostic coordinates are nonempty, unsigned and bounded before conversion.
+(def- number-end ((ln str) (i i64)) -> i64
+  (if (and (< i (len ln)) (>= (byte ln i) 48) (<= (byte ln i) 57)) (number-end ln (+ i 1)) i))
+
+;; Accept only a fully closed nonempty dotted Lean diagnostic name.
+(def- name-end ((ln str) (i i64) (seen bool)) -> i64
+  (if (>= i (len ln)) -1
+    (let ((c (byte ln i)))
+      (cond ((and seen (string-eq-at ln i "): ")) (+ i 3))
+            ((and seen (= c 46)) (name-end ln (+ i 1) nil))
+            ((or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (= c 95)
+                 (and seen (>= c 48) (<= c 57))) (name-end ln (+ i 1) t)) (t -1)))))
+
+;; Failures of a quantified proof script, beyond those of a closed decision.
+(def- script-failure? ((ln str) (i i64)) -> bool
+  (or (string-eq-at ln i "Tactic `rewrite` failed: Did not find an occurrence of the pattern")
+      (string-eq-at ln i "Tactic `rfl` failed: The left-hand side") (string-eq-at ln i "`grind` failed")
+      (string-eq-at ln i "omega could not prove the goal:") (string-eq-at ln i "Application type mismatch: The argument")
+      (string-eq-at ln i "Tactic `apply` failed: could not unify the conclusion of")))
+
+;; Only a proof failure, never a parser, name-resolution or elaborator setup error.
+(def- header? ((ln str) (pfx str) (lo i64) (hi i64) (quantified bool)) -> bool
+  (and (s/starts-with ln pfx)
+       (let* ((i (len pfx)) (j (number-end ln i)) (k (number-end ln (+ j 1)))
+              (msg (cond ((string-eq-at ln k ": error: ") (+ k 9))
+                         ((string-eq-at ln k ": error(") (name-end ln (+ k 8) nil)) (t -1))))
+         (and (> j i) (<= (- j i) 8) (< j (len ln)) (= (byte ln j) 58) (> k (+ j 1))
+              (>= (int (sub ln i j)) lo) (<= (int (sub ln i j)) hi) (> msg 0)
+              (or (string-eq-at ln msg "Tactic `decide` proved that the proposition")
+                  (string-eq-at ln msg "Tactic `decide` failed to reduce")
+                  (string-eq-at ln msg "unsolved goals") (string-eq-at ln msg "Type mismatch")
+                  (and quantified (script-failure? ln msg)))
+              (< (string-find ln ": error" msg) 0)))))
+
+;; An off-target diagnostic in either order invalidates the whole run.
+(def- hits? ((lines (list str)) (pfx str) (lo i64) (hi i64) (quantified bool) (hit bool)) -> bool
+  (if (null lines) hit
+    (let ((ln (car lines)))
+      (cond ((header? ln pfx lo hi quantified) (hits? (cdr lines) pfx lo hi quantified t))
+            ((or (s/starts-with ln pfx) (s/contains ln "error:") (s/contains ln "error(")
+                 (s/contains ln ": error") (s/contains ln ": info:")) nil)
+            (t (hits? (cdr lines) pfx lo hi quantified hit))))))
+
+;; Require exactly one diagnostic channel and ordinary Lean proof rejection status.
+(def- pinned-kill? ((rc i64) (out str) (err str) (pfx str) (lo i64) (hi i64) (quantified bool)) -> bool
+  (and (= rc 1) (> lo 0) (>= hi lo) (or (= (len err) 0) (= (len out) 0))
+       (let ((s0 (if (= (len out) 0) err out)))
+         (and (clean? (bytes-ascii-downcase s0) (exclusions)) (hits? (s/split-lines s0) pfx lo hi quantified nil)))))
+
+;; Closed decisions admit only the four closed failure kinds.
+(def- direct-kill? ((rc i64) (out str) (err str) (pfx str) (lo i64) (hi i64)) -> bool
+  (pinned-kill? rc out err pfx lo hi nil))
+
+;; Crash and resource markers as printed, independent of the exclusion list they must hit.
+(def- crash-markers () -> (list str)
+  (list "SIGSEGV" "SIGBUS" "SIGABRT" "SIGXCPU" "SIGKILL" "Resource temporarily unavailable" "failed to create thread"
+        "stack space exceeded" "Stack overflow detected. Aborting." "LLVM ERROR: out of memory" "LLVM ERROR: x" "PANIC at Lean.f"
+        "INTERNAL PANIC: x" "uncaught exception: x" "Segmentation fault" "Bus error" "Killed" "std::bad_alloc"
+        "(deterministic) timeout" "maximum recursion depth has been reached"))
+
+;; Exercise every marker after and before a real-looking hit, in either channel and any letter case.
+(def- rejects? ((xs (list str)) (hit str) (pfx str)) -> bool
+  (or (null xs)
+      (and (direct-kill? 1 hit "" pfx 5 5) (direct-kill? 1 "" hit pfx 5 5)
+           (not (direct-kill? 1 hit (car xs) pfx 5 5))
+           (not (direct-kill? 1 (cat hit (car xs)) "" pfx 5 5))
+           (not (direct-kill? 1 "" (cat hit (car xs)) pfx 5 5))
+           (not (direct-kill? 1 (cat hit (bytes-ascii-downcase (car xs))) "" pfx 5 5))
+           (not (direct-kill? 1 "" (cat (car xs) "\n" hit) pfx 5 5)) (rejects? (cdr xs) hit pfx))))
+
+;; Compiled controls run even in fuzz-only mode.
+(def- controls? () -> bool
+  (let ((hit "P:5:1: error: unsolved goals\n"))
+    (and (direct-kill? 1 hit "" "P:" 5 5) (direct-kill? 1 "" "P:5:0: error(lean.typeMismatch): Type mismatch" "P:" 5 5)
+         (not (direct-kill? 0 hit "" "P:" 5 5)) (not (direct-kill? 2 hit "" "P:" 5 5))
+         (not (direct-kill? 124 hit "" "P:" 5 5)) (not (direct-kill? 137 hit "" "P:" 5 5))
+         (rejects? (exclusions) hit "P:")
+         (rejects? (list "Q:5:1: error: unsolved goals" "P:4:1: error: unsolved goals" "P:6:0: error: unsolved goals"
+                         "P:5:1: warning: example: error: unsolved goals" "P:5:1: error(foo: unsolved goals"
+                         "P:5:1: error(lean.unknownIdentifier): Unknown identifier unsolved goals"
+                         "P:5:: error: unsolved goals" "P:5:1: error(): unsolved goals" "P:5:1x: error: unsolved goals"
+                         "P:5:1: info: example: error: unsolved goals" "`sorry`" "'sorry'" "sorryAx" "INTERNAL PANIC") hit "P:")
+         (rejects? (crash-markers) "RespCheckedProof.lean:5:1: error: unsolved goals\n" "RespCheckedProof.lean:")
+         (trap-controls?)
+         (script-controls? (list "Tactic `rewrite` failed: Did not find an occurrence of the pattern" "`grind` failed"
+                                 "Tactic `rfl` failed: The left-hand side" "omega could not prove the goal:"
+                                 "Application type mismatch: The argument"
+                                 "Tactic `apply` failed: could not unify the conclusion of `f`")))))
+
+;; The checked 61-bit range error raised by the language runtime, raised in `unsigned` itself.
+(def- overflow-head () -> str
+  (cat "LispError: i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\n"
+       "Backtrace:\n  at resp_checked/unsigned\n"))
+
+;; The only edits that let the decimal accumulator outgrow a fixnum. R169 and R170 tighten the same
+;; guard, so they must fail an assertion like every other edit.
+(def- weakened-guard? ((label str)) -> bool
+  (not (null (member label (list "R164_overflow_guard" "R165_overflow_guard" "R166_overflow_guard"
+                                 "R167_overflow_guard" "R168_overflow_guard")))))
+
+;; Outer stack frames only: one `  at name` per line up to a final line break.
+(def- frames? ((lines (list str))) -> bool
+  (and (pairp lines)
+       (let ((ln (car lines)))
+         (if (null (cdr lines)) (= (len ln) 0)
+           (and (s/starts-with ln "  at ") (> (len ln) 5) (< (string-find ln " " 5) 0) (frames? (cdr lines)))))))
+
+;; Those five edits cannot reach an assertion: the next multiplication is a checked runtime error.
+(def- trap? ((label str) (rc i64) (out str) (err str)) -> bool
+  (let* ((head (overflow-head)) (n (len head)))
+    (and (weakened-guard? label) (= rc 1) (s/starts-with err head)
+         (frames? (s/split-str (sub err n (len err)) "\n")) (not (s/contains out "RESP_"))
+         (not (s/contains out "ALL_TESTS_PASSED")) (clean? (bytes-ascii-downcase (cat out "\n" err)) (exclusions)))))
+
+;; Each edit in `ids` must be denied the overflow exception even with a perfect diagnostic.
+(def- denied? ((ids (list str)) (err str)) -> bool
+  (or (null ids) (and (not (trap? (car ids) 1 "" err)) (denied? (cdr ids) err))))
+
+;; Every weakened guard is excused by the exact diagnostic, and by nothing else.
+(def- excused? ((ids (list str)) (err str)) -> bool
+  (or (null ids) (and (trap? (car ids) 1 "Built a.out\n" err) (excused? (cdr ids) err))))
+
+;; One rejected input per conjunct of `trap?`, so dropping any of them fails the gate. The diagnostic is
+;; spelled out here instead of being derived from the pattern under test.
+(def- trap-controls? () -> bool
+  (let* ((first "LispError: i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\nBacktrace:\n")
+         (head (cat first "  at resp_checked/unsigned\n")) (good (cat head "  at resp_checked/node\n  at main\n")) (id "R164_overflow_guard"))
+    (and (excused? (list id "R165_overflow_guard" "R166_overflow_guard" "R167_overflow_guard" "R168_overflow_guard") good)
+         (denied? (list "R169_overflow_guard" "R170_overflow_guard" "R147_number_edges" "R164" "overflow_guard" "") good)
+         (denied? (list id) (cat first "  at resp_checked/children\n  at resp_checked/unsigned\n"))
+         (denied? (list id) (cat first "  at main\n  at resp_checked/unsigned\n"))
+         (denied? (list id) (cat first "note: x\n  at resp_checked/unsigned\n"))
+         (denied? (list id) (cat "note: x\n" good)) (denied? (list id) (cat good "note: x\n"))
+         (denied? (list id) (cat head "unrelated\n")) (denied? (list id) (cat head "  at main x\n"))
+         (denied? (list id) (cat head "  at main")) (denied? (list id) (sub head 0 (- (len head) 1)))
+         (denied? (list id) "LispError: out of memory\nBacktrace:\n  at resp_checked/unsigned\n  at main\n")
+         (denied? (list id) (cat (sub good 0 40) (sub good 41 (len good))))
+         (not (trap? id 0 "" good)) (not (trap? id 139 "" good)) (not (trap? id 1 "RESP_ASSERT numeric" good))
+         (not (trap? id 1 "ALL_TESTS_PASSED" good)) (not (trap? id 1 "Segmentation fault" good)))))
+
+;; The wider failure kinds count for quantified claims only, and only as whole diagnostics.
+(def- script-controls? ((xs (list str))) -> bool
+  (or (null xs)
+      (let ((hit (cat "P:5:1: error: " (car xs) "\n")))
+        (and (pinned-kill? 1 hit "" "P:" 5 5 t) (not (pinned-kill? 1 hit "" "P:" 5 5 nil)) (not (pinned-kill? 1 hit "" "P:" 6 9 t))
+             (not (pinned-kill? 1 (cat hit "P:5:1: error: Unknown identifier `x`\n") "" "P:" 5 5 t))
+             (not (pinned-kill? 1 (cat hit "(deterministic) timeout") "" "P:" 5 5 t)) (script-controls? (cdr xs))))))
+
+;; Production substitutions for version_tags.
+(def- version-tags () -> (list (list str))
+  (list
+    (list "R001_version_tags" "resp_checked.aln" "version_tags" "tag 43)" "tag 0)")
+    (list "R002_version_tags" "resp_checked.aln" "version_tags" "45) (= tag 58" "0) (= tag 58")
+    (list "R003_version_tags" "resp_checked.aln" "version_tags" "(= tag 58) (=" "(= tag 0) (=")
+    (list "R004_version_tags" "resp_checked.aln" "version_tags" "58) (= tag 36) (= tag" "58) (= tag 0) (= tag")
+    (list "R005_version_tags" "resp_checked.aln" "version_tags" "= tag 42)))" "= tag 0)))")
+    (list "R006_version_tags" "resp_checked.aln" "version_tags" "(= tag 95) (=" "(= tag 0) (=")
+    (list "R007_version_tags" "resp_checked.aln" "version_tags" "(= tag 35) (=" "(= tag 0) (=")
+    (list "R008_version_tags" "resp_checked.aln" "version_tags" "(= tag 44) (=" "(= tag 0) (=")
+    (list "R009_version_tags" "resp_checked.aln" "version_tags" "(= tag 40) (=" "(= tag 0) (=")
+    (list "R010_version_tags" "resp_checked.aln" "version_tags" "33)\n" "0)\n")
+    (list "R011_version_tags" "resp_checked.aln" "version_tags" "  (= tag 61) (= tag" "  (= tag 0) (= tag")
+    (list "R012_version_tags" "resp_checked.aln" "version_tags" "61) (= tag 37) (= tag" "61) (= tag 0) (= tag")
+    (list "R013_version_tags" "resp_checked.aln" "version_tags" "37) (= tag 126) (= tag" "37) (= tag 0) (= tag")
+    (list "R014_version_tags" "resp_checked.aln" "version_tags" "= tag 126) (= tag 124) (= tag 62)))" "= tag 126) (= tag 0) (= tag 62)))")
+    (list "R015_version_tags" "resp_checked.aln" "version_tags" "62))))" "0))))")))
+
+;; Production substitutions for policy_matrix.
+(def- policy-matrix () -> (list (list str))
+  (list
+    (list "R016_policy_matrix" "resp_checked.aln" "policy_matrix" "enabled? f 1)" "enabled? f 0)")
+    (list "R017_policy_matrix" "resp_checked.aln" "policy_matrix" "and (enabled? f 2) (not" "and (enabled? f 0) (not")
+    (list "R018_policy_matrix" "resp_checked.aln" "policy_matrix" "enabled? f 4)" "enabled? f 0)")
+    (list "R019_policy_matrix" "resp_checked.aln" "policy_matrix" "enabled? f 8)" "enabled? f 0)")
+    (list "R020_policy_matrix" "resp_checked.aln" "policy_matrix" "(= depth 0)" "(= depth 1)")
+    (list "R021_policy_matrix" "resp_checked.aln" "policy_matrix" "42 36" "42 35")
+    (list "R259_policy_matrix" "resp_checked.aln" "policy_matrix" "(= tag 62)) -10)" "(>= tag 62)) -10)")
+    (list "R260_policy_matrix" "resp_checked.aln" "policy_matrix" "(or (= tag 45) (= tag 33))) -10)" "(or (>= tag 45) (= tag 33))) -10)")))
+
+;; Production substitutions for utf8_edges.
+(def- utf8-edges () -> (list (list str))
+  (list
+    (list "R022_utf8_edges" "resp_checked.aln" "utf8_edges" "a 9" "a 8")
+    (list "R023_utf8_edges" "resp_checked.aln" "utf8_edges" "a 32 126))" "a 33 126))")
+    (list "R024_utf8_edges" "resp_checked.aln" "utf8_edges" "a 32 126))" "a 32 125))")
+    (list "R025_utf8_edges" "resp_checked.aln" "utf8_edges" "194 223" "195 223")
+    (list "R026_utf8_edges" "resp_checked.aln" "utf8_edges" "194 223" "194 222")
+    (list "R027_utf8_edges" "resp_checked.aln" "utf8_edges" "128 191)) 2" "129 191)) 2")
+    (list "R028_utf8_edges" "resp_checked.aln" "utf8_edges" "128 191)) 2" "128 190)) 2")
+    (list "R029_utf8_edges" "resp_checked.aln" "utf8_edges" "224 239" "225 239")
+    (list "R030_utf8_edges" "resp_checked.aln" "utf8_edges" "224 239" "224 238")
+    (list "R031_utf8_edges" "resp_checked.aln" "utf8_edges" "160 128" "159 128")
+    (list "R032_utf8_edges" "resp_checked.aln" "utf8_edges" "159 191" "160 191")
+    (list "R033_utf8_edges" "resp_checked.aln" "utf8_edges" "240 244" "241 244")
+    (list "R034_utf8_edges" "resp_checked.aln" "utf8_edges" "240 244" "240 243")
+    (list "R035_utf8_edges" "resp_checked.aln" "utf8_edges" "144 128" "143 128")
+    (list "R036_utf8_edges" "resp_checked.aln" "utf8_edges" "143 191" "144 191")
+    (list "R037_utf8_edges" "resp_checked.aln" "utf8_edges" "191)) 4" "190)) 4")
+    (list "R245_utf8_edges" "resp_checked.aln" "utf8_edges" "c 128 191)) 3" "c 128 192)) 3")
+    (list "R246_utf8_edges" "resp_checked.aln" "utf8_edges" "c 128 191)) 3" "c 127 191)) 3")
+    (list "R247_utf8_edges" "resp_checked.aln" "utf8_edges" "c 128 191) (between d" "c 128 192) (between d")
+    (list "R248_utf8_edges" "resp_checked.aln" "utf8_edges" "c 128 191) (between d" "c 127 191) (between d")
+    (list "R249_utf8_edges" "resp_checked.aln" "utf8_edges" "d 128 191)) 4" "d 128 192)) 4")
+    (list "R250_utf8_edges" "resp_checked.aln" "utf8_edges" "d 128 191)) 4" "d 127 191)) 4")
+    (list "R251_utf8_edges" "resp_checked.aln" "utf8_edges" "160 128)" "160 129)")
+    (list "R252_utf8_edges" "resp_checked.aln" "utf8_edges" "160 128)" "160 127)")
+    (list "R253_utf8_edges" "resp_checked.aln" "utf8_edges" "144 128)" "144 129)")
+    (list "R254_utf8_edges" "resp_checked.aln" "utf8_edges" "144 128)" "144 127)")
+    (list "R255_utf8_edges" "resp_checked.aln" "utf8_edges" "159 191)" "159 192)")
+    (list "R256_utf8_edges" "resp_checked.aln" "utf8_edges" "143 191)" "143 192)")
+    (list "R267_utf8_edges" "resp_checked.aln" "utf8_edges" "(between a 224 239)" "(between a 0 239)")
+    (list "R268_utf8_edges" "resp_checked.aln" "utf8_edges" "(between a 224 239)" "(between a a 239)")
+    (list "R269_utf8_edges" "resp_checked.aln" "utf8_edges" "(between a 240 244)" "(between a 0 244)")
+    (list "R270_utf8_edges" "resp_checked.aln" "utf8_edges" "(between a 240 244)" "(between a a 244)")))
+
+;; Production substitutions for crlf_edges.
+(def- crlf-edges () -> (list (list str))
+  (list
+    (list "R038_crlf_edges" "resp_checked.aln" "crlf_edges" ">= p e) -2) " ">= p e) -5) ")
+    (list "R039_crlf_edges" "resp_checked.aln" "crlf_edges" "p) 13" "p) 12")
+    (list "R040_crlf_edges" "resp_checked.aln" "crlf_edges" "1) e) -2" "1) e) -5")
+    (list "R041_crlf_edges" "resp_checked.aln" "crlf_edges" "1)) 10" "1)) 11")))
+
+;; Production substitutions for scalar_tokens.
+(def- scalar-tokens () -> (list (list str))
+  (list
+    (list "R042_scalar_tokens" "resp_checked.aln" "scalar_tokens" "if (= p e) 0" "if (< p e) 0")
+    (list "R043_scalar_tokens" "resp_checked.aln" "scalar_tokens" "(- e p) 1" "(- e p) 2")
+    (list "R044_scalar_tokens" "resp_checked.aln" "scalar_tokens" "e) 116" "e) 117")
+    (list "R045_scalar_tokens" "resp_checked.aln" "scalar_tokens" "e) 102" "e) 103")
+    (list "R046_scalar_tokens" "resp_checked.aln" "scalar_tokens" "((= tag 44) (if" "((= tag 0) (if")
+    (list "R047_scalar_tokens" "resp_checked.aln" "scalar_tokens" "((= tag 40) (if" "((= tag 0) (if")
+    (list "R048_scalar_tokens" "resp_checked.aln" "scalar_tokens" "((= tag 58) (if" "((= tag 0) (if")
+    (list "R049_scalar_tokens" "resp_checked.aln" "scalar_tokens" "and (enabled? f 16) (not" "and (enabled? f 0) (not")))
+
+;; Production substitutions for double_tokens.
+(def- double-tokens () -> (list (list str))
+  (list
+    (list "R050_double_tokens" "resp_checked.aln" "double_tokens" "a 105" "a 106")
+    (list "R051_double_tokens" "resp_checked.aln" "double_tokens" "d 102" "d 101")
+    (list "R052_double_tokens" "resp_checked.aln" "double_tokens" "p) 43" "p) 44")
+    (list "R053_double_tokens" "resp_checked.aln" "double_tokens" "a 110" "a 111")
+    (list "R054_double_tokens" "resp_checked.aln" "double_tokens" "c 97" "c 98")
+    (list "R055_double_tokens" "resp_checked.aln" "double_tokens" "d 110" "d 111")
+    (list "R056_double_tokens" "resp_checked.aln" "double_tokens" "e) 46" "e) 47")
+    (list "R057_double_tokens" "resp_checked.aln" "double_tokens" "e) 69" "e) 70")
+    (list "R058_double_tokens" "resp_checked.aln" "double_tokens" "e) 101" "e) 102")))
+
+;; Production substitutions for length_tokens.
+(def- length-tokens () -> (list (list str))
+  (list
+    (list "R059_length_tokens" "resp_checked.aln" "length_tokens" "and (or (= tag 36) (= tag" "and (or (= tag 33) (= tag")
+    (list "R060_length_tokens" "resp_checked.aln" "length_tokens" "(= tag 42)) " "(= tag 33)) ")
+    (list "R061_length_tokens" "resp_checked.aln" "length_tokens" "e p) 2" "e p) 3")
+    (list "R062_length_tokens" "resp_checked.aln" "length_tokens" "2) (= (load b p) 45)" "2) (= (load b p) 46)")
+    (list "R063_length_tokens" "resp_checked.aln" "length_tokens" "1)) 49" "1)) 50")))
+
+;; Production substitutions for blob_edges.
+(def- blob-edges () -> (list (list str))
+  (list
+    (list "R064_blob_edges" "resp_checked.aln" "blob_edges" "n limit) -6" "n limit) -2")
+    (list "R065_blob_edges" "resp_checked.aln" "blob_edges" "e p)) -2" "e p)) -5")
+    (list "R066_blob_edges" "resp_checked.aln" "blob_edges" "< n 4" "< n 5")
+    (list "R067_blob_edges" "resp_checked.aln" "blob_edges" "3)) 58" "3)) 59")
+    (list "R068_blob_edges" "resp_checked.aln" "blob_edges" "= tag 36))" "= tag 33))")
+    (list "R069_blob_edges" "resp_checked.aln" "blob_edges" ") (enabled? f 16) (not" ") (enabled? f 0) (not")))
+
+;; Production substitutions for pair_edges.
+(def- pair-edges () -> (list (list str))
+  (list
+    (list "R070_pair_edges" "resp_checked.aln" "pair_edges" "extra (if (= tag 124) 1 0)))" "extra (if (= tag 124) 0 0)))")
+    (list "R071_pair_edges" "resp_checked.aln" "pair_edges" "or (= tag 37) (= tag" "or (= tag 38) (= tag")
+    (list "R072_pair_edges" "resp_checked.aln" "pair_edges" "extra) 2" "extra) 3")
+    (list "R073_pair_edges" "resp_checked.aln" "pair_edges" "(* n 2)" "(* n 1)")
+    (list "R074_pair_edges" "resp_checked.aln" "pair_edges" "n room) -8" "n room) -4")))
+
+;; Production substitutions for argument_edges.
+(def- argument-edges () -> (list (list str))
+  (list
+    (list "R075_argument_edges" "resp_checked.aln" "argument_edges" "off 0" "off -1")
+    (list "R076_argument_edges" "resp_checked.aln" "argument_edges" "(>= end off)" "(> end off)")
+    (list "R077_argument_edges" "resp_checked.aln" "argument_edges" "end n" "end (+ n 1)")
+    (list "R078_argument_edges" "resp_checked.aln" "argument_edges" "flags 0" "flags -1")
+    (list "R079_argument_edges" "resp_checked.aln" "argument_edges" "flags 31" "flags 32")
+    (list "R080_argument_edges" "resp_checked.aln" "argument_edges" "(>= mb 0)" "(> mb 0)")
+    (list "R081_argument_edges" "resp_checked.aln" "argument_edges" "mf 0" "mf -1")
+    (list "R082_argument_edges" "resp_checked.aln" "argument_edges" "mn 0" "mn -1")
+    (list "R083_argument_edges" "resp_checked.aln" "argument_edges" ">= md 0)" ">= md -1)")))
+
+;; Production substitutions for rollback_edges.
+(def- rollback-edges () -> (list (list str))
+  (list
+    (list "R084_rollback_edges" "resp_checked.aln" "rollback_edges" "rc) k used last nodes peak bulk attrs" "rc) 0 used last nodes peak bulk attrs")
+    (list "R085_rollback_edges" "resp_checked.aln" "rollback_edges" "rc) k used last nodes peak bulk attrs" "rc) k 0 last nodes peak bulk attrs")
+    (list "R086_rollback_edges" "resp_checked.aln" "rollback_edges" "rc) k used last nodes peak bulk attrs" "rc) k used 0 nodes peak bulk attrs")
+    (list "R087_rollback_edges" "resp_checked.aln" "rollback_edges" "rc) k used last nodes peak bulk attrs" "rc) k used last 0 peak bulk attrs")
+    (list "R088_rollback_edges" "resp_checked.aln" "rollback_edges" "rc) k used last nodes peak bulk attrs" "rc) k used last nodes 0 bulk attrs")
+    (list "R089_rollback_edges" "resp_checked.aln" "rollback_edges" "rc) k used last nodes peak bulk attrs" "rc) k used last nodes peak 0 attrs")
+    (list "R090_rollback_edges" "resp_checked.aln" "rollback_edges" "rc) k used last nodes peak bulk attrs" "rc) k used last nodes peak bulk 0")))
+
+;; Production substitutions for wire_goldens.
+(def- wire-goldens () -> (list (list str))
+  (list
+    (list "R091_wire_goldens" "resp_checked.aln" "wire_goldens" "simple 43 b" "simple 45 b")
+    (list "R092_wire_goldens" "resp_checked.aln" "wire_goldens" "simple 45 b" "simple 43 b")
+    (list "R093_wire_goldens" "resp_checked.aln" "wire_goldens" "header 58 x" "header 59 x")
+    (list "R094_wire_goldens" "resp_checked.aln" "wire_goldens" "header 42 n" "header 43 n")
+    (list "R095_wire_goldens" "resp_checked.aln" "wire_goldens" "header 36 (u8-vec-len" "header 37 (u8-vec-len")
+    (list "R096_wire_goldens" "resp_checked.aln" "wire_goldens" "header 36 -1" "header 36 0")
+    (list "R097_wire_goldens" "resp_checked.aln" "wire_goldens" "octet 95" "octet 94")
+    (list "R098_wire_goldens" "resp_checked.aln" "wire_goldens" "v 116 102" "v 117 102")
+    (list "R099_wire_goldens" "resp_checked.aln" "wire_goldens" "v 116 102" "v 116 103")
+    (list "R100_wire_goldens" "resp_checked.aln" "wire_goldens" "header 61 (+ 4" "header 61 (+ 3")
+    (list "R257_wire_goldens" "resp_checked.aln" "wire_goldens" "(= (u8-vec-len fmt) 3)" "(>= (u8-vec-len fmt) 3)")
+    (list "R258_wire_goldens" "resp_checked.aln" "wire_goldens" "(u8-vec-len b))) (join fmt" "(u8-vec-len fmt))) (join fmt")))
+
+;; Production substitutions for push_context.
+(def- push-context () -> (list (list str))
+  (list
+    (list "R101_push_context" "resp_checked.aln" "push_context" "(and (= tag 62) (not top)) -5)" "(and (= tag 62) (not top)) 0)")
+    (list "R102_push_context" "resp_checked.aln" "push_context" "(and (= tag 62) (not top)) -5)" "(and (= tag 62) (not top)) -10)")
+    (list "R103_push_context" "resp_checked.aln" "push_context" "(and (= tag 62) (not top)) -5)" "(and (= tag 62) top) -5)")
+    (list "R104_push_context" "resp_checked.aln" "push_context" "(and (= tag 62) (not top)) -5)" "(and (= tag 62) (> depth 0)) -5)")
+    (list "R105_push_context" "resp_checked.aln" "push_context" "(and top (= pending 1)) m)" "top m)")
+    (list "R106_push_context" "resp_checked.aln" "push_context" "(and top (= pending 1)) m)" "(= pending 1) m)")
+    (list "R107_push_context" "resp_checked.aln" "push_context" "(and top (= (load b p) 124)) a" "top a")
+    (list "R108_push_context" "resp_checked.aln" "push_context" "(and top (= (load b p) 124)) a" "nil a")
+    (list "R109_push_context" "resp_checked.aln" "push_context" "(and top (= (load b p) 124)) a" "(= (load b p) 124) a")
+    (list "R110_push_context" "resp_checked.aln" "push_context" "(+ saved 1) nil a" "(+ saved 1) t a")
+    (list "R111_push_context" "resp_checked.aln" "push_context" "(+ saved 1) nil a" "(+ saved 1) top a")
+    (list "R112_push_context" "resp_checked.aln" "push_context" "(- pending 1) saved top a" "(- pending 1) saved nil a")
+    (list "R113_push_context" "resp_checked.aln" "push_context" "(- pending 1) saved top z" "(- pending 1) saved nil z")
+    (list "R114_push_context" "resp_checked.aln" "push_context" "0 1 0 t m fuel" "0 1 0 nil m fuel")))
+
+;; Production substitutions for saved_edges.
+(def- saved-edges () -> (list (list str))
+  (list
+    (list "R115_saved_edges" "resp_checked.aln" "saved_edges" "(>= saved 512)" "(>= saved 511)")
+    (list "R116_saved_edges" "resp_checked.aln" "saved_edges" "(>= saved 512)" "(>= saved 513)")
+    (list "R117_saved_edges" "resp_checked.aln" "saved_edges" "(>= saved 512)" "nil")
+    (list "R118_saved_edges" "resp_checked.aln" "saved_edges" "(+ saved 1) nil" "saved nil")
+    (list "R119_saved_edges" "resp_checked.aln" "saved_edges" "(+ saved 1) nil" "(+ saved 2) nil")
+    (list "R120_saved_edges" "resp_checked.aln" "saved_edges" "(+ saved 1) nil" "1 nil")
+    (list "R121_saved_edges" "resp_checked.aln" "saved_edges" "kids saved (and" "kids 0 (and")
+    (list "R122_saved_edges" "resp_checked.aln" "saved_edges" "kids saved (and" "kids (+ saved 1) (and")
+    (list "R123_saved_edges" "resp_checked.aln" "saved_edges" "(- pending 1) saved top a" "(- pending 1) 0 top a")
+    (list "R124_saved_edges" "resp_checked.aln" "saved_edges" "(- pending 1) saved top a" "(- pending 1) (+ saved 1) top a")
+    (list "R125_saved_edges" "resp_checked.aln" "saved_edges" "(- pending 1) saved top z" "(- pending 1) 0 top z")
+    (list "R126_saved_edges" "resp_checked.aln" "saved_edges" "(- pending 1) saved top z" "(- pending 1) (+ saved 1) top z")
+    (list "R127_saved_edges" "resp_checked.aln" "saved_edges" "(store a 0 -9)" "(store a 0 -8)")))
+
+;; Production substitutions for number_edges.
+(def- number-edges () -> (list (list str))
+  (list
+    (list "R128_number_edges" "resp_checked.aln" "number_edges" "(= c 43) (= c 45)" "(<= c 43) (= c 45)")
+    (list "R129_number_edges" "resp_checked.aln" "number_edges" "(= c 43) (= c 45)" "(= c 43) (<= c 45)")
+    (list "R130_number_edges" "resp_checked.aln" "number_edges" "(+ p 1) p)))" "(+ p 2) p)))")
+    (list "R131_number_edges" "resp_checked.aln" "number_edges" "48 57) (digits" "48 58) (digits")
+    (list "R132_number_edges" "resp_checked.aln" "number_edges" "48 57) (digits" "47 57) (digits")
+    (list "R133_number_edges" "resp_checked.aln" "number_edges" "48 57) (digits" "49 57) (digits")
+    (list "R134_number_edges" "resp_checked.aln" "number_edges" "48 57) (digits" "48 56) (digits")
+    (list "R135_number_edges" "resp_checked.aln" "number_edges" "(= q p) -1 q" "(= q p) e q")
+    (list "R136_number_edges" "resp_checked.aln" "number_edges" "(= (- e q) 3)" "(>= (- e q) 3)")
+    (list "R137_number_edges" "resp_checked.aln" "number_edges" "(= a 105)" "(<= a 105)")
+    (list "R138_number_edges" "resp_checked.aln" "number_edges" "(= c 110)" "(>= c 110)")
+    (list "R139_number_edges" "resp_checked.aln" "number_edges" "(= d 102)" "(<= d 102)")
+    (list "R140_number_edges" "resp_checked.aln" "number_edges" "(= a 110)" "(>= a 110)")
+    (list "R141_number_edges" "resp_checked.aln" "number_edges" "(= c 97)" "(>= c 97)")
+    (list "R142_number_edges" "resp_checked.aln" "number_edges" "(= d 110)" "(<= d 110)")
+    (list "R143_number_edges" "resp_checked.aln" "number_edges" "(= (peek b i e) 46)" "(>= (peek b i e) 46)")
+    (list "R144_number_edges" "resp_checked.aln" "number_edges" "(= (peek b j e) 69)" "(<= (peek b j e) 69)")
+    (list "R145_number_edges" "resp_checked.aln" "number_edges" "(= (peek b j e) 101)" "(>= (peek b j e) 101)")
+    (list "R146_number_edges" "resp_checked.aln" "number_edges" "(= (run b (signed-start b (+ j 1) e) e) e)" "(<= (run b (signed-start b (+ j 1) e) e) e)")
+    (list "R147_number_edges" "resp_checked.aln" "number_edges" "(> d 9)" "(> d 10)")
+    (list "R148_number_edges" "resp_checked.aln" "number_edges" "(< d 0)" "(< d -1)")
+    (list "R149_number_edges" "resp_checked.aln" "number_edges" "(* acc 10)" "(* acc 9)")
+    (list "R150_number_edges" "resp_checked.aln" "number_edges" "(+ (* acc 10) d)" "(* acc 10)")
+    (list "R151_number_edges" "resp_checked.aln" "number_edges" "(- (- e q) 1)" "(- (- e q) 0)")
+    (list "R152_number_edges" "resp_checked.aln" "number_edges" "(between d 0 9)" "(between d 0 10)")
+    (list "R153_number_edges" "resp_checked.aln" "number_edges" "(between d 0 9)" "(between d -1 9)")
+    (list "R154_number_edges" "resp_checked.aln" "number_edges" "(< hi 922337203685477580)" "(<= hi 922337203685477580)")
+    (list "R155_number_edges" "resp_checked.aln" "number_edges" "(= hi 922337203685477580)" "(= hi 922337203685477581)")
+    (list "R156_number_edges" "resp_checked.aln" "number_edges" "8 7)" "9 7)")
+    (list "R157_number_edges" "resp_checked.aln" "number_edges" "8 7)" "8 8)")
+    (list "R158_number_edges" "resp_checked.aln" "number_edges" "8 7)" "7 7)")
+    (list "R159_number_edges" "resp_checked.aln" "number_edges" "(= (load b p) 45) 8" "(<= (load b p) 45) 8")
+    (list "R160_number_edges" "resp_checked.aln" "number_edges" "(= (- e p) 2)" "(>= (- e p) 2)")
+    (list "R161_number_edges" "resp_checked.aln" "number_edges" "2) (= (load b p) 45)" "2) (>= (load b p) 45)")
+    (list "R162_number_edges" "resp_checked.aln" "number_edges" "(= (load b (+ p 1)) 49)" "(<= (load b (+ p 1)) 49)")
+    (list "R163_number_edges" "resp_checked.aln" "number_edges" "(advance m q 0 dep 0 tag)" "(advance m q 1 dep 0 tag)")))
+
+;; Production substitutions for overflow_guard.
+(def- overflow-guard () -> (list (list str))
+  (list
+    (list "R164_overflow_guard" "resp_checked.aln" "overflow_guard" "(> acc 115292150460684697)" "(> acc 115292150460684698)")
+    (list "R165_overflow_guard" "resp_checked.aln" "overflow_guard" "(> acc 115292150460684697)" "nil")
+    (list "R166_overflow_guard" "resp_checked.aln" "overflow_guard" "(= acc 115292150460684697)" "(= acc 115292150460684698)")
+    (list "R167_overflow_guard" "resp_checked.aln" "overflow_guard" "(> d 5)" "(> d 6)")
+    (list "R168_overflow_guard" "resp_checked.aln" "overflow_guard" "(and (= acc 115292150460684697) (> d 5))" "nil")
+    (list "R169_overflow_guard" "resp_checked.aln" "overflow_guard" "(> acc 115292150460684697)" "(>= acc 115292150460684697)")
+    (list "R170_overflow_guard" "resp_checked.aln" "overflow_guard" "(> d 5)" "(> d 4)")))
+
+;; Production substitutions for text_edges.
+(def- text-edges () -> (list (list str))
+  (list
+    (list "R171_text_edges" "resp_checked.aln" "text_edges" "(= (peek b p e) 116)" "(>= (peek b p e) 116)")
+    (list "R172_text_edges" "resp_checked.aln" "text_edges" "(= (peek b p e) 102)" "(<= (peek b p e) 102)")
+    (list "R173_text_edges" "resp_checked.aln" "text_edges" "(between (load b p) 32 126) (" "(between (load b p) 31 126) (")
+    (list "R174_text_edges" "resp_checked.aln" "text_edges" "(between (load b p) 32 126) (" "(between (load b p) 32 127) (")
+    (list "R175_text_edges" "resp_checked.aln" "text_edges" "(between (load b p) 32 126) (" "(between (load b p) 9 126) (")
+    (list "R176_text_edges" "resp_checked.aln" "text_edges" "(between (load b p) 32 126) (" "(between (load b p) 33 126) (")
+    (list "R177_text_edges" "resp_checked.aln" "text_edges" "(load b (+ p 1)) 32 126" "(load b (+ p 1)) 31 126")
+    (list "R178_text_edges" "resp_checked.aln" "text_edges" "(load b (+ p 1)) 32 126" "(load b (+ p 1)) 32 127")
+    (list "R179_text_edges" "resp_checked.aln" "text_edges" "(load b (+ p 2)) 32 126" "(load b (+ p 2)) 31 126")
+    (list "R180_text_edges" "resp_checked.aln" "text_edges" "(load b (+ p 2)) 32 126" "(load b (+ p 2)) 32 125")
+    (list "R181_text_edges" "resp_checked.aln" "text_edges" "(text? b (+ p n) e" "(text? b (+ p 1) e")
+    (list "R182_text_edges" "resp_checked.aln" "text_edges" "(peek b (+ p 2) e)" "(peek b (+ p 1) e)")
+    (list "R183_text_edges" "resp_checked.aln" "text_edges" "(peek b (+ p 3) e)" "(peek b (+ p 2) e)")
+    (list "R184_text_edges" "resp_checked.aln" "text_edges" "(and (> n 0) (text?" "(or (> n 0) (text?")
+    (list "R185_text_edges" "resp_checked.aln" "text_edges" "(enabled? f 16) (not (text? b p e" "(enabled? f 17) (not (text? b p e")
+    (list "R186_text_edges" "resp_checked.aln" "text_edges" "(enabled? f 16) (not (text? b p e" "(enabled? f 15) (not (text? b p e")
+    (list "R187_text_edges" "resp_checked.aln" "text_edges" "(enabled? f 16) (not (text? b p (" "(enabled? f 17) (not (text? b p (")
+    (list "R188_text_edges" "resp_checked.aln" "text_edges" "(text? b p (+ p n) n)" "(text? b p (+ p n) 3)")
+    (list "R189_text_edges" "resp_checked.aln" "text_edges" "(text? b p (+ p n) n)" "(text? b p (- (+ p n) 1) n)")
+    (list "R190_text_edges" "resp_checked.aln" "text_edges" "(< n 4)" "(< n 3)")
+    (list "R261_text_edges" "resp_checked.aln" "text_edges" "(and (enabled? f 16) (not (text? b p e (- e p))))" "(and (= tag 43) (enabled? f 16) (not (text? b p e (- e p))))")))
+
+;; Production substitutions for counter_edges.
+(def- counter-edges () -> (list (list str))
+  (list
+    (list "R191_counter_edges" "resp_checked.aln" "counter_edges" "(if (> dep peak) dep peak)" "dep")
+    (list "R192_counter_edges" "resp_checked.aln" "counter_edges" "(if (> dep peak) dep peak)" "peak")
+    (list "R193_counter_edges" "resp_checked.aln" "counter_edges" "(+ nodes 1)" "nodes")
+    (list "R194_counter_edges" "resp_checked.aln" "counter_edges" "(+ nodes 1)" "(+ nodes 2)")
+    (list "R195_counter_edges" "resp_checked.aln" "counter_edges" "(+ bulk bytes)" "bytes")
+    (list "R196_counter_edges" "resp_checked.aln" "counter_edges" "(+ bulk bytes)" "bulk")
+    (list "R197_counter_edges" "resp_checked.aln" "counter_edges" "(+ attrs (if (= tag 124) 1 0))" "(if (= tag 124) 1 0)")
+    (list "R198_counter_edges" "resp_checked.aln" "counter_edges" "(+ attrs (if (= tag 124) 1 0))" "(+ attrs (if (>= tag 124) 1 0))")
+    (list "R199_counter_edges" "resp_checked.aln" "counter_edges" "(peak (field m 5))\n          (bulk" "(peak (field m 6))\n          (bulk")
+    (list "R200_counter_edges" "resp_checked.aln" "counter_edges" "(peak (field m 5)) (bulk (field m 6)) (attrs (field m 7))\n" "(peak (field m 6)) (bulk (field m 6)) (attrs (field m 7))\n")
+    (list "R201_counter_edges" "resp_checked.aln" "counter_edges" "(peak (field m 5)) (bulk (field m 6)) (attrs (field m 7))\n" "(peak (field m 5)) (bulk (field m 5)) (attrs (field m 7))\n")
+    (list "R202_counter_edges" "resp_checked.aln" "counter_edges" "(peak (field m 5)) (bulk (field m 6)) (attrs (field m 7))\n" "(peak (field m 5)) (bulk (field m 6)) (attrs (field m 6))\n")
+    (list "R203_counter_edges" "resp_checked.aln" "counter_edges" "(+ k 1) (- rc off)" "k (- rc off)")
+    (list "R204_counter_edges" "resp_checked.aln" "counter_edges" "tag count high size num" "0 count high size num")
+    (list "R205_counter_edges" "resp_checked.aln" "counter_edges" "tag count high size num" "tag count 0 size num")
+    (list "R206_counter_edges" "resp_checked.aln" "counter_edges" "tag count high size num" "tag count high 0 num")
+    (list "R207_counter_edges" "resp_checked.aln" "counter_edges" "tag count high size num" "tag count high size 0")
+    (list "R208_counter_edges" "resp_checked.aln" "counter_edges" "(+ (+ q n) 2) 0 dep n tag" "(+ (+ q n) 2) 0 dep 0 tag")
+    (list "R209_counter_edges" "resp_checked.aln" "counter_edges" "(advance m q kids (+ dep 1) 0 tag)" "(advance m q kids dep 0 tag)")
+    (list "R210_counter_edges" "resp_checked.aln" "counter_edges" "md (+ dep 1) kids saved" "md dep kids saved")
+    (list "R211_counter_edges" "resp_checked.aln" "counter_edges" "md (+ dep 1) kids (+ saved" "md dep kids (+ saved")
+    (list "R212_counter_edges" "resp_checked.aln" "counter_edges" "pipeline b off q e" "pipeline b q q e")
+    (list "R263_counter_edges" "resp_checked.aln" "counter_edges" "(advance m q 0 dep 0 tag)" "(advance m q dep dep 0 tag)")
+    (list "R264_counter_edges" "resp_checked.aln" "counter_edges" "(advance m q 0 dep 0 tag)" "(advance m q dep 0 0 tag)")
+    (list "R265_counter_edges" "resp_checked.aln" "counter_edges" "(advance m q 0 dep 0 tag)" "(advance m q 0 dep dep tag)")
+    (list "R266_counter_edges" "resp_checked.aln" "counter_edges" "(advance m q 0 dep 0 tag)" "(advance m q 0 0 dep tag)")))
+
+;; Production substitutions for budget_edges.
+(def- budget-edges () -> (list (list str))
+  (list
+    (list "R213_budget_edges" "resp_checked.aln" "budget_edges" "(>= (field m 4) mn)" "(> (field m 4) mn)")
+    (list "R214_budget_edges" "resp_checked.aln" "budget_edges" "((>= p e) (store m 0 -2))" "((>= p e) (store m 0 -5))")
+    (list "R215_budget_edges" "resp_checked.aln" "budget_edges" "(- (- mn (field m 4)) 1)" "(- mn (field m 4))")
+    (list "R216_budget_edges" "resp_checked.aln" "budget_edges" "(- (- mn (field m 4)) 1)" "(- (- mn (field m 5)) 1)")
+    (list "R217_budget_edges" "resp_checked.aln" "budget_edges" "(+ stop 2) 0 dep 0 tag" "(+ stop 1) 0 dep 0 tag")
+    (list "R218_budget_edges" "resp_checked.aln" "budget_edges" "counted b (+ stop 2)" "counted b (+ stop 1)")
+    (list "R219_budget_edges" "resp_checked.aln" "budget_edges" "(>= dep md)" "(> dep md)")
+    (list "R220_budget_edges" "resp_checked.aln" "budget_edges" "(< n -1) (store m 0 -4)" "(< n -1) (store m 0 -5)")
+    (list "R221_budget_edges" "resp_checked.aln" "budget_edges" "(or (= n -1) (and (= tag 42) (= n 0)))" "(and (= tag 42) (= n 0))")
+    (list "R222_budget_edges" "resp_checked.aln" "budget_edges" "(or (= n -1) (and (= tag 42) (= n 0)))" "(= n -1)")
+    (list "R223_budget_edges" "resp_checked.aln" "budget_edges" "(> n limit)" "(> n e)")
+    (list "R224_budget_edges" "resp_checked.aln" "budget_edges" "(> n room)" "(>= n room)")
+    (list "R225_budget_edges" "resp_checked.aln" "budget_edges" "(= pending 1) a (walk" "(= pending 2) a (walk")
+    (list "R226_budget_edges" "resp_checked.aln" "budget_edges" "(- pending 1) saved top a" "(- pending 2) saved top a")
+    (list "R227_budget_edges" "resp_checked.aln" "budget_edges" "f limit mn md 0 1 0 t" "f e mn md 0 1 0 t")
+    (list "R228_budget_edges" "resp_checked.aln" "budget_edges" "md 0 1 0 t" "md 1 1 0 t")
+    (list "R229_budget_edges" "resp_checked.aln" "budget_edges" "md 0 1 0 t" "md 0 2 0 t")
+    (list "R230_budget_edges" "resp_checked.aln" "budget_edges" "(>= (field m 1) mf)" "(> (field m 1) mf)")
+    (list "R231_budget_edges" "resp_checked.aln" "budget_edges" "(if clipped (store m 0 -6) m)" "m")
+    (list "R232_budget_edges" "resp_checked.aln" "budget_edges" "pipeline b off q e clipped" "pipeline b off q e nil")
+    (list "R233_budget_edges" "resp_checked.aln" "budget_edges" "(and clipped (= rc -2))" "clipped")
+    (list "R234_budget_edges" "resp_checked.aln" "budget_edges" "(and clipped (= rc -2))" "nil")
+    (list "R235_budget_edges" "resp_checked.aln" "budget_edges" "(< max-bytes (- end off))" "(<= max-bytes (- end off))")
+    (list "R236_budget_edges" "resp_checked.aln" "budget_edges" "(< max-bytes (- end off))" "(< max-bytes end)")
+    (list "R262_budget_edges" "resp_checked.aln" "budget_edges" "(and (enabled? f 2) (or (= n -1)" "(and (= f 2) (or (= n -1)")))
+
+;; Production substitutions for join_edges.
+(def- join-edges () -> (list (list str))
+  (list
+    (list "R237_join_edges" "resp_checked.aln" "join_edges" "n) n 0 k)" "n) 0 0 k)")
+    (list "R238_join_edges" "resp_checked.aln" "join_edges" "n) n 0 k)" "n) n 1 k)")
+    (list "R239_join_edges" "resp_checked.aln" "join_edges" "n) n 0 k)" "n) n 0 n)")
+    (list "R240_join_edges" "resp_checked.aln" "join_edges" "0 0 n) n" "0 1 n) n")
+    (list "R241_join_edges" "resp_checked.aln" "join_edges" "0 0 n) n" "1 0 n) n")
+    (list "R242_join_edges" "resp_checked.aln" "join_edges" "(total (+ n k))" "(total (+ n n))")
+    (list "R243_join_edges" "resp_checked.aln" "join_edges" "(+ i 1) (- left 1)" "i (- left 1)")
+    (list "R244_join_edges" "resp_checked.aln" "join_edges" "(+ p 1) (+ i 1)" "(+ p 2) (+ i 1)")))
+
+;; A tactic script refuting a universal claim from one concrete instance of it.
+(def- at-point ((instance str)) -> str (cat "intro h\n  have x := " instance "\n  revert x\n  decide +kernel"))
+
+;; A 513th live continuation contradicts every constructor of the grammar at a non-final aggregate.
+(def- walk-refutation () -> str
+  (cat "intro h\n"
+       "  have t := h [42,49,13,10,95,13,10,95,13,10] [0,0,0,0,0,0,0,0] 0 10 1 9 9 9 0 2 512 9 false (by decide +kernel) (by decide +kernel) (by decide +kernel)\n"
+       "  have kids : forall top, Not (resp_checked_field_typed (resp_checked_node_typed [42,49,13,10,95,13,10,95,13,10] 0 10 1 9 9 9 0 top [0,0,0,0,0,0,0,0]) 3 = 0) := by decide +kernel\n"
+       "  generalize two : (2 : Int) = k at t\n"
+       "  generalize full : (512 : Int) = s at t\n"
+       "  cases t with\n"
+       "  | leaf => omega\n"
+       "  | last => omega\n"
+       "  | next _ eq _ zero _ => rw [eq] at zero; exact kids _ zero\n"
+       "  | nest _ _ _ _ room _ _ => omega"))
+
+;; No derivation from the zero record over an empty slice can report a committed frame.
+(def- prefix-refutation () -> str
+  (cat "intro h\n"
+       "  have t := h [] 0 0 0 0 0 0 0 (by decide +kernel)\n"
+       "  have frames : forall m z, m = [0,0,0,0,0,0,0,0] -> Prefix [] 0 0 0 0 0 0 0 0 m z -> z[1]? = some 0 := by\n"
+       "    intro m z eq p\n"
+       "    cases p with\n"
+       "    | done => rw [eq]; rfl\n"
+       "    | fail _ => cases eq; rfl\n"
+       "    | commit cap _ _ => cases eq; omega\n"
+       "  exact absurd (frames _ _ rfl t) (by decide +kernel)"))
+
+;; Universal encoder equalities. The sixth column refutes the quantified statement on the mutant.
+(def- encoder-claims () -> (list (list str))
+  (list
+    (list "R271_join_image" "resp_checked.aln" "join_image" "(<= total 268435456)" "(<= total 8)"
+      (at-point "h [1,2,3,4,5,6,7,8] [9]"))
+    (list "R272_integer_image" "resp_checked.aln" "integer_image" "(< x -9223372036854775808)" "(<= x -9223372036854775808)"
+      (at-point "h (-9223372036854775808)"))
+    (list "R273_integer_value" "resp_checked.aln" "integer_value" "((< x 10) (digit x))" "((<= x 10) (digit x))"
+      (at-point "h 10 (by decide +kernel) 18 (by decide +kernel) (by decide +kernel)"))
+    (list "R274_array_image" "resp_checked.aln" "array_image" "(if (< n -1) (u8-vec-make 0 0)" "(if (< n 0) (u8-vec-make 0 0)"
+      (at-point "h (-1) (by decide +kernel)"))
+    (list "R275_simple_images" "resp_checked.aln" "simple_images" "(wrap tag b)" "(wrap 43 b)"
+      (at-point "h [65]"))
+    (list "R276_simple_images" "resp_checked.aln" "simple_images" "(wrap tag b)" "(wrap 45 b)"
+      (at-point "h [65]"))
+    (list "R277_bulk_image" "resp_checked.aln" "bulk_image" "(header 36 (u8-vec-len b)) (terminated b)" "(header 36 (+ (u8-vec-len b) 1)) (terminated b)"
+      (at-point "h [0] (by decide +kernel)"))
+    (list "R278_command_images" "resp_checked.aln" "command_images" "(header 42 1)" "(header 42 2)"
+      (at-point "h [1] [2] [3] (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "R279_command_images" "resp_checked.aln" "command_images" "(join (resp-encode-bulk a) (resp-encode-bulk b))" "(join (resp-encode-bulk b) (resp-encode-bulk a))"
+      (at-point "h [1] [2] [3] (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "R280_command_images" "resp_checked.aln" "command_images" "(join (resp-encode-bulk b) (resp-encode-bulk c))" "(join (resp-encode-bulk c) (resp-encode-bulk b))"
+      (at-point "h [1] [2] [3] (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "R281_null_and_boolean_images" "resp_checked.aln" "null_and_boolean_images" "(header 36 -1)" "(header 42 -1)"
+      (at-point "h true"))
+    (list "R282_null_and_boolean_images" "resp_checked.aln" "null_and_boolean_images" "(join (octet 95) (crlf))" "(octet 95)"
+      (at-point "h true"))
+    (list "R283_null_and_boolean_images" "resp_checked.aln" "null_and_boolean_images" "(octet (if v 116 102))" "(octet (if v 102 116))"
+      (at-point "h true"))
+    (list "R284_verbatim_image" "resp_checked.aln" "verbatim_image" "(join fmt (wrap 58 b))" "(join fmt (wrap 59 b))"
+      (at-point "h [116,120,116] [65] (by decide +kernel)"))))
+
+;; Universal validator, policy and traversal claims, plus the closed end-to-end truncation record.
+(def- validator-claims () -> (list (list str))
+  (list
+    (list "R285_policy_sound" "resp_checked.aln" "policy_sound" "(or legacy (and modern (enabled? f 1)))" "(or legacy modern)"
+      (at-point "h 95 0 0 true (by decide +kernel)"))
+    (list "R286_policy_sound" "resp_checked.aln" "policy_sound" "(if (= depth 0) 42 36)" "(if (= depth 0) 42 42)"
+      (at-point "h 42 2 1 false (by decide +kernel)"))
+    (list "R287_policy_sound" "resp_checked.aln" "policy_sound" "(and (enabled? f 4) (= tag 62))" "(and (enabled? f 4) (= tag 61))"
+      (at-point "h 62 5 0 true (by decide +kernel)"))
+    (list "R288_policy_sound" "resp_checked.aln" "policy_sound" "(or (= tag 45) (= tag 33))) -10)" "(or (= tag 45) (= tag 45))) -10)"
+      (at-point "h 33 9 0 true (by decide +kernel)"))
+    (list "R289_policy_sound" "resp_checked.aln" "policy_sound" "(and (= tag 62) (not top)) -5)" "(and (= tag 62) (not top) (= depth 1)) -5)"
+      (at-point "h 62 1 2 false (by decide +kernel)"))
+    (list "R290_arguments_iff" "resp_checked.aln" "arguments_iff" "(>= mf 0)" "t"
+      (at-point "h 0 0 0 0 0 (-1) 0 0"))
+    (list "R291_invalid_arguments" "resp_checked.aln" "invalid_arguments" "(record m -1 0 0 0 0 0 0 0)" "(record m -1 1 0 0 0 0 0 0)"
+      (at-point "h [] 0 1 0 0 0 0 0 (by decide +kernel)"))
+    (list "R292_delimiter_sound" "resp_checked.aln" "delimiter_sound" "((not (= (load b (+ p 1)) 10)) -5)" "((= (load b (+ p 1)) 13) -5)"
+      (at-point "h [13,0] 0 2 (by decide +kernel)"))
+    (list "R293_blob_sound" "resp_checked.aln" "blob_sound" "(t (delimiter b (+ p n) e))" "(t 0)"
+      (at-point "h [0] 0 1 36 1 0 8 (by decide +kernel)"))
+    (list "R294_child_budget" "resp_checked.aln" "child_budget" "(+ (* n 2) extra)" "(* n 2)"
+      (at-point "h 124 1 3 (by decide +kernel) (by decide +kernel)"))
+    (list "R295_node_sound" "resp_checked.aln" "node_sound" "(if (< check 0) (store m 0 check)" "(if (< check -3) (store m 0 check)"
+      (at-point "h [95,13,10] [0,0,0,0,0,0,0,0] 0 3 0 9 9 9 0 true (by decide +kernel)"))
+    (list "R296_walk_sound" "resp_checked.aln" "walk_sound" "(>= saved 512)" "(>= saved 514)"
+      (walk-refutation))
+    (list "R297_continuation_step" "resp_checked.aln" "continuation_step" "(walk b r e f limit mn md dep" "(walk b r e f limit mn md (+ dep 1)"
+      (at-point "h [42,49,13,10,95,13,10,42,48,13,10] [0,0,0,0,0,0,0,0] 0 11 1 9 9 9 0 2 0 9 false (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "R298_continuation_step" "resp_checked.aln" "continuation_step" "(store a 0 -9)" "(store a 0 -2)"
+      (at-point "h [42,49,13,10,95,13,10,42,48,13,10] [0,0,0,0,0,0,0,0] 0 11 1 9 9 9 0 2 512 9 false (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "R299_inner_push_rejected" "resp_checked.aln" "inner_push_rejected" "(policy tag f dep top)" "(policy tag f dep t)"
+      (at-point "h [62,48,13,10] [0,0,0,0,0,0,0,0] 0 4 1 9 9 9 1 1 0 4 false (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "R300_inner_push_rejected" "resp_checked.aln" "inner_push_rejected" "(and top (= pending 1)) m)" "(or top (= pending 1)) m)"
+      (at-point "h [62,48,13,10] [0,0,0,0,0,0,0,0] 0 4 1 9 9 9 1 1 0 4 false (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "R301_prefix_rollback" "resp_checked.aln" "prefix_rollback" "(= rc -2)) -6 rc)" "(= rc -2)) -2 rc)"
+      (at-point "h [0,0,0,0,0,0,0,0] (by decide +kernel) (-2) 0 0 0 0 0 0 0 0 0 true (by decide +kernel)"))
+    (list "R302_prefix_rollback" "resp_checked.aln" "prefix_rollback" "rc) k used last nodes peak bulk attrs" "rc) k used tag nodes peak bulk attrs"
+      (at-point "h [0,0,0,0,0,0,0,0] (by decide +kernel) (-2) 0 1 0 0 0 0 0 0 0 true (by decide +kernel)"))
+    (list "R303_validate_sound" "resp_checked.aln" "validate_sound" "(record m 0 0 0 0 0 0 0 0)" "(record m 0 1 0 0 0 0 0 0)"
+      (prefix-refutation))
+    (list "R304_integer_range" "resp_checked.aln" "integer_range" "(and (>= hi 0) (between d 0 9)" "(and (between d 0 9)"
+      (at-point "h [57,32,49] 0 3 (by decide +kernel)"))
+    (list "R305_late_truncation" "resp_checked.aln" "late_truncation" "(resp-validate-into b off end flags max-bytes max-frames max-nodes max-depth (resp-meta-new))" "(resp-validate-into b off end 0 max-bytes max-frames max-nodes max-depth (resp-meta-new))")))
+
+;; Join the per-theorem catalogs in order.
+(def- concat ((xs (list (list (list str))))) -> (list (list str))
+  (if (null xs) nil (append (car xs) (concat (cdr xs)))))
+
+;; Keep the mutation order deterministic across job counts.
+(def- resp-mutants () -> (list (list str))
+  (concat
+    (list (argument-edges) (rollback-edges) (wire-goldens) (version-tags) (policy-matrix)
+          (utf8-edges) (crlf-edges) (scalar-tokens) (double-tokens) (length-tokens)
+          (blob-edges) (pair-edges) (push-context) (saved-edges) (number-edges)
+          (overflow-guard) (text-edges) (counter-edges) (budget-edges) (join-edges)
+          (encoder-claims) (validator-claims))))
+
+;; Replace the unique occurrence of `needle` in `haystack`; returns `(nil . haystack)` if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for `mod-name` in `bench/verify/resp_checked/resp_roots.txt`.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Return true when `t0` starts a new top-level Lean declaration or boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ") (s/starts-with t0 "set_option ")
+      (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier end index starting at `i`.
+(def- scan-ident-end ((st str) (i i64)) -> i64
+  (if (fx>= i (len st))
+    i
+    (let ((c (byte st i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end st (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed `[start . end]` span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed `[start . end]` line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Return the pinned expected mutant catalog size (305).
+(def- expected-mutant-count () -> i64 305)
+
+;; Every public companion theorem must be the target of at least one edit (43).
+(def- expected-theorem-count () -> i64 43)
+
+;; Check for duplicate mutant IDs in O(M) via `(map str bool)`.
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+;; Check for duplicate `(file, needle, repl)` edit pairs in O(M) via `(map str bool)`.
+(def- find-dup-edit ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (key (cat (nth 1 m) (cat "\n<<<\n" (cat (nth 3 m) (cat "\n>>>\n" (nth 4 m)))))))
+      (if (not (null (get seen key))) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
+
+;; Count unique targeted public theorems across `ms` in O(M) via `(map str bool)`.
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 2 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+;; Return the first target theorem missing from the public theorem index, or `""` if all exist.
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+;; Return the first mutant ID whose edit needle fails to match uniquely in `src`, or `""` if all match.
+(def- find-bad-needle ((ms (list (list str))) (src str)) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (needle (nth 3 m))
+           (repl (nth 4 m)))
+      (bind ((ok bool) (_out str)) (replace-unique src needle repl)
+        (if ok (find-bad-needle (cdr ms) src) (car m))))))
+
+;; Validate mutant catalog cardinality, uniqueness, public theorem coverage, and unique edit needles.
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))
+                               (src str)) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (ut (count-unique-targets ms (make-map) 0))
+        (exp-t (expected-theorem-count))
+        (dup (find-dup-id ms (make-map)))
+        (dup-e (find-dup-edit ms (make-map)))
+        (miss (find-missing-target ms thm-idx))
+        (bad-n (find-bad-needle ms src)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] resp mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((not (fx= ut exp-t))
+       (progn (print-err (cat "[FAIL] resp mutants: expected " (str exp-t) " unique public theorems, found " (str ut))) nil))
+      ((fx> (len dup) 0)
+       (progn (print-err (cat "[FAIL] resp mutants: duplicate mutant id " dup)) nil))
+      ((fx> (len dup-e) 0)
+       (progn (print-err (cat "[FAIL] resp mutants: duplicate mutant edit on " dup-e)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] resp mutants: target theorem not public in proof file: " miss)) nil))
+      ((fx> (len bad-n) 0)
+       (progn (print-err (cat "[FAIL] resp mutants: needle not unique in lib/resp_checked.aln: " bad-n)) nil))
+      (t t))))
+
+;; Parse `--lean <path>` CLI argument or fall back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Clamp parallel job count to `1..2`.
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 2) 2) (t j)))
+
+;; Parse `--jobs <N>` CLI argument or `RESP_MUTANT_JOBS` env var (default 2).
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "RESP_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 2)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+
+;; Return true iff `flag` appears in CLI `args`.
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Precompile shared `.olean` files once and verify unmutated `RespCheckedProof.lean` compiles cleanly.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((lp (cat "LEAN_PATH=" base-dir))
+         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean")
+                                "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "RespCheckedExtracted.olean")
+                                  "bench/verify/resp_checked/RespCheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true" proof-file) "")
+               r2)))
+    (if (fx= (at r3 0) 0)
+      (progn (print "[PASS] positive control: unmutated RespCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+
+;; Name declared by a public or private theorem line, or the empty string.
+(def- theorem-name ((ln str)) -> str
+  (let ((i (cond ((s/starts-with ln "theorem ") 8) ((s/starts-with ln "private theorem ") 16) (t 0))))
+    (if (= i 0) "" (sub ln i (scan-ident-end ln i)))))
+
+;; Split into declarations, last first, each with its lines reversed. Anything but a theorem is unnamed.
+(def- blocks ((xs (list str)) (name str) (cur (list str)) (acc (list (pair str (list str))))) -> (list (pair str (list str)))
+  (cond ((or (null xs) (s/starts-with (car xs) "#print axioms ")) (cons (cons name cur) acc))
+        ((thm-boundary-line? (car xs)) (blocks (cdr xs) (theorem-name (car xs)) (list (car xs)) (cons (cons name cur) acc)))
+        (t (blocks (cdr xs) name (cons (car xs) cur) acc))))
+
+;; Bytes that extend a Lean identifier.
+(def- ident-byte? ((c i64)) -> bool
+  (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (= c 95) (= c 39)))
+
+;; Whole-identifier occurrence at or after `i`.
+(def- mentions? ((text str) (name str) (i i64)) -> bool
+  (let* ((p (string-find text name i)) (q (+ p (len name))))
+    (and (>= p 0)
+         (or (and (or (= p 0) (not (ident-byte? (byte text (- p 1))))) (or (>= q (len text)) (not (ident-byte? (byte text q)))))
+             (mentions? text name (+ p 1))))))
+
+;; Move reversed lines to the front of `acc`, optionally blanked to preserve line numbers.
+(def- lay ((xs (list str)) (keep bool) (acc (list str))) -> (list str)
+  (if (null xs) acc (lay (cdr xs) keep (cons (if keep (car xs) "") acc))))
+
+;; Walk back from the target. Keep definitions and exactly the theorems its proof transitively names, so
+;; a diagnostic on the target line span is neither a cascade nor a failure of an unrelated claim.
+(def- isolate ((bs (list (pair str (list str)))) (target str) (need str) (acc (list str))) -> str
+  (if (null bs) (string-join acc "\n")
+    (let* ((name (car (car bs))) (xs (cdr (car bs))) (hit (equal name target)))
+      (if (and (= (len need) 0) (not hit)) (isolate (cdr bs) target need acc)
+        (let ((keep (or hit (= (len name) 0) (mentions? need name 0))))
+          (isolate (cdr bs) target (if (and keep (> (len name) 0)) (cat need "\n" (string-join xs "\n")) need)
+                   (lay xs keep acc)))))))
+
+;; First colon outside every bracket: the end of the theorem's binders.
+(def- colon ((text str) (i i64) (depth i64)) -> i64
+  (if (>= i (len text)) -1
+    (let ((c (byte text i)))
+      (cond ((or (= c 40) (= c 91) (= c 123)) (colon text (+ i 1) (+ depth 1)))
+            ((or (= c 41) (= c 93) (= c 125)) (colon text (+ i 1) (- depth 1)))
+            ((and (= c 58) (= depth 0)) i) (t (colon text (+ i 1) depth))))))
+
+;; Require a separate kernel proof of the negated statement too, quantifiers included. In particular,
+;; a failed tactic or stuck reduction alone can never count as a semantic kill.
+(def- counterexample ((root str) (target str) (proof str) (script str)) -> bool (!fs !try)
+  (let* ((decl (cat "\ntheorem " target " ")) (i (string-find proof decl 0)) (b (+ i (len decl)))
+         (c (if (< i 0) -1 (colon proof b 0))) (e (if (< c 0) -1 (string-find proof " := by" c))))
+    (and (> e 0)
+         (let ((binders (s/trim (sub proof b c))))
+           (sh/write-atomic (sh/path-join root "Counterexample.lean")
+             (cat (sub proof 0 (+ i 1)) "set_option linter.unusedVariables false in\ntheorem " target " : Not (" (if (= (len binders) 0) "" (cat "forall " binders ", "))
+                  (sub proof (+ c 1) e) ") := by\n  " script "\n") 420)))))
+
+;; Closed regression theorems are decidable; quantified claims carry an explicit refutation script.
+(def- refutation ((m (list str))) -> str (if (= (length m) 6) (nth 5 m) "decide +kernel"))
+
+;; Store an independent module and proof per worker. No shared mutable compiler input.
+(def- prepare ((dir str) (ms (list (list str))) (src str) (decls (list (pair str (list str))))) -> bool (!fs !try)
+  (or (null ms)
+      (let* ((m (car ms)) (root (sh/path-join dir (car m)))
+             (pin (isolate decls (nth 2 m) "" nil)))
+        (bind ((ok bool) (body str)) (replace-unique src (nth 3 m) (nth 4 m))
+          (and ok (sh/mkdir-p root) (sh/write-atomic (sh/path-join root "resp_checked.aln") body 420)
+               (sh/write-atomic (sh/path-join root "RespCheckedProof.lean") pin 420)
+               (counterexample root (nth 2 m) pin (refutation m))
+               (prepare dir (cdr ms) src decls))))))
+
+;; Compile and execute the same unit suite for each edited module. Keep all Lean
+;; dependencies on the isolated path, with the mutant's own module first.
+(def- jobs-for ((dir str) (base str) (ms (list (list str))) (lean str) (roots str) (phase i64))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms) nil
+    (let* ((label (car (car ms))) (root (sh/path-join dir label))
+           (entry (sh/path-join root "resp_checked.aln")) (exp (sh/path-join root "expanded.aln"))
+           (ext (sh/path-join root "RespCheckedExtracted.lean")) (ol (sh/path-join root "RespCheckedExtracted.olean"))
+           (proof (sh/path-join root "RespCheckedProof.lean"))
+           (lp (list (cons "LEAN_PATH" (cat root ":" base))))
+           (cmd (case phase
+                  (0 (list "./build/alien" "--lib-dir" root "--file" "tests/stdlib/checked/resp_checked_test.aln" "--run" "main"))
+                  (1 (list "./build/alien" "--expand-macros" "--lib-dir" root "--file" entry "--out" exp))
+                  (2 (list "./build/alien-lean" "--file" exp "--roots" roots "--module" "RespCheckedExtracted"
+                           "--typed" "--import-prelude" "--out" ext))
+                  (3 (list lean "-j1" "-R" root "-DwarningAsError=true" "-o" ol ext))
+                  (4 (list lean "-j1" "-DwarningAsError=true" (sh/path-join root "Counterexample.lean")))
+                  (else (list lean "-j1" "-DwarningAsError=true" proof)))))
+      (cons (vec label cmd lp nil 120) (jobs-for dir base (cdr ms) lean roots phase)))))
+
+;; A runtime assertion (or the pinned checked overflow) is mandatory. Crashes and setup errors fail closed.
+(def- check-batch ((dir str) (ms (list (list str))) (idx (map str (pair i64 i64))) (phase i64)
+                   (rs (list (tuple str i64 str str i64)))) -> bool !io
+  (if (or (null ms) (null rs)) (and (null ms) (null rs))
+    (let* ((m (car ms)) (label (car m)) (u (car rs)) (rc (at u 1)) (out (at u 2)) (err (at u 3))
+           (target (nth 2 m)) (span (find-thm-span idx target))
+           (pfx (cat (sh/path-join dir label) "/RespCheckedProof.lean:"))
+           (ok (and (equal (at u 0) label)
+                    (case phase
+                      (0 (or (and (= rc 0) (s/contains out "RESP_ASSERT ") (not (s/contains out "ALL_TESTS_PASSED")))
+                             (trap? label rc out err)))
+                      (5 (pinned-kill? rc out err pfx (car span) (cdr span) (= (length m) 6)))
+                      (else (= rc 0))))))
+      (if ok
+        (progn (if (= phase 5) (print-err (cat "[PASS] " label " runtime + Lean KILLED in " target " rc=1")) nil)
+               (check-batch dir (cdr ms) idx phase (cdr rs)))
+        (progn (print-err (cat "[FAIL] " label " phase=" (str phase) " rc=" (str rc) " " out err)) nil)))))
+
+;; Never run proof classification unless runtime, expansion, extraction and compilation succeeded.
+(def- phases ((dir str) (base str) (ms (list (list str))) (lean str) (roots str) (phase i64)
+              (idx (map str (pair i64 i64))) (workers i64)) -> bool (!io !fs !exec !actors !try)
+  (or (> phase 5)
+      (and (check-batch dir ms idx phase (sh/run-parallel workers (jobs-for dir base ms lean roots phase)))
+           (phases dir base ms lean roots (+ phase 1) idx workers))))
+
+;; Destroy each batch immediately; peak temporary disk use is independent of catalog size.
+(def- batches ((base str) (ms (list (list str))) (src str) (decls (list (pair str (list str)))) (idx (map str (pair i64 i64)))
+               (lean str) (roots str) (workers i64)) -> bool (!io !fs !exec !actors !try)
+  (or (null ms)
+      (let* ((pair (and (= workers 2) (pairp (cdr ms))))
+             (batch (if pair (list (car ms) (cadr ms)) (list (car ms)))))
+        (and (sh/with-temp-dir "resp-batch"
+               (lambda ((dir str))
+                 (and (prepare dir batch src decls) (phases dir base batch lean roots 0 idx workers))))
+             (batches base (if pair (cddr ms) (cdr ms)) src decls idx lean roots workers)))))
+
+;; Compile a genuine negative control and reject its error outside the pinned span.
+(def- negative ((base str) (lean str)) -> bool (!fs !exec !try)
+  (let ((file (sh/path-join base "Control.lean")))
+    (and (sh/write-atomic file "import RespCheckedExtracted\ntheorem respNegativeControl : 1 = 2 := by decide +kernel\n" 420)
+         (let* ((z (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base) lean "-j1" file) "")) (pfx (cat file ":")))
+           (and (direct-kill? (at z 0) (at z 1) (at z 2) pfx 2 2)
+                (not (direct-kill? (at z 0) (at z 1) (at z 2) pfx 3 4)))))))
+
+;; Require a passing runtime baseline as well as the unmutated full Lean proof.
+(def- suite ((lean str) (workers i64)) -> bool (!io !fs !exec !actors !try)
+  (let* ((proof "bench/verify/resp_checked/RespCheckedProof.lean") (lines (s/split-lines (sh/read-file-or proof "")))
+         (idx (index-thm-spans lines)) (ms (resp-mutants)) (src (sh/read-file-or "lib/resp_checked.aln" ""))
+         (roots (find-manifest-roots (s/split-lines (sh/read-file-or "bench/verify/resp_checked/resp_roots.txt" ""))
+                                     "RespCheckedExtracted"))
+         (z (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "tests/stdlib/checked/resp_checked_test.aln" "--run" "main") "")))
+    (and (= (at z 0) 0) (s/contains (at z 1) "RESP_CHECKED_OK ALL_TESTS_PASSED")
+         (> (len roots) 0) (validate-mutant-catalog ms idx src)
+         (sh/with-temp-dir "resp-control"
+           (lambda ((base str))
+             (and (build-positive-control lean base proof) (negative base lean)
+                  (batches base ms src (blocks lines "" nil nil) idx lean roots workers)))))))
+
+;; The standard gate always runs all 510000 fuzz inputs and the whole catalog.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond ((not (controls?)) (progn (print-err "[FAIL] classifier self-controls") 1))
+          ((not (fuzz)) 1) ((has-flag? args "--fuzz-only") 0)
+          ((not (suite (parse-lean-arg args) (parse-jobs-arg args))) (progn (print-err "[FAIL] RESP mutation gate") 1))
+          (t (progn (let ((n (str (expected-mutant-count))))
+                    (print (cat "[PASS] " n "/" n " runtime + target-pinned Lean kills (rc=1); 0 timeouts or infrastructure failures"))) 0)))))

@@ -1,0 +1,281 @@
+;;; RESP2/RESP3 byte-exact vectors, policy composition and transaction boundaries.
+(import resp_checked :as r)
+
+;; Strings here are wire literals; copy bytes without any Unicode conversion.
+(def- fill ((s str) (b !u8-vec) (i i64)) -> !u8-vec
+  (if (>= i (len s)) b (fill s (u8-vec-set b i (byte s i)) (+ i 1))))
+
+;; Borrowable input for fixed goldens.
+(def- wire ((s str)) -> u8-vec (fill s (u8-vec-make (len s) 0) 0))
+
+;; Validate all bytes, with ample budgets except where explicitly tested.
+(def- code ((b &u8-vec) (flags i64)) -> i64
+  (r/resp-meta-rc (r/resp-validate b 0 (u8-vec-len b) flags 4096 256 256 64)))
+
+;; Each fixture checks the exact error class, not just rejection.
+(def- cases ((f i64) (want i64) (xs (list str))) -> bool
+  (or (null xs) (and (= (code (wire (car xs)) f) want) (cases f want (cdr xs)))))
+
+;; Legacy types, CRLF boundaries, signed extremes and noncanonical lengths.
+(def- legacy () -> bool
+  (and (cases 0 0 (list "" "+\r\n" "+OK\r\n-ERR\r\n" ":+1\r\n" ":0\r\n" ":-0\r\n" ":-9223372036854775808\r\n"
+                        ":9223372036854775807\r\n" ":0000000000000000000000001\r\n" "$0\r\n\r\n" "$-1\r\n"
+                        "*-1\r\n" "*0\r\n" "*2\r\n$1\r\nx\r\n*1\r\n:1\r\n"))
+       (cases 0 -2 (list "+" "-ERR\r" "$3\r\na" "$1\r\na\r" "*1\r\n" "*2\r\n:1\r\n"))
+       (cases 0 -3 (list "POST / HTTP/1.1\r\n" "Host: a\r\n" "PING\r\n" "\r\n" ";0\r\n"))
+       (cases 0 -4 (list ":\r\n" ":-\r\n" ":+\r\n" ":1a\r\n" ":/\r\n" ":1:\r\n" ":9 1\r\n"
+                         ":9223372036854775808\r\n" ":-9223372036854775809\r\n" ":9223372036854775810\r\n"
+                         "$-2\r\n" "*-2\r\n" "$-01\r\n" "$+1\r\na\r\n" "$\r\n" "*?\r\n" "$1152921504606846976\r\n"
+                         "$999999999999999999999999\r\n"))
+       (cases 0 -5 (list "+a\nb\r\n" "-a\rb\r\n" "$1\r\nAX\n" "$1\r\nA\rX"))
+       (cases 0 -6 (list "$4097\r\n" "$1152921504606846975\r\n"))))
+
+;; Every modern tag is version-gated, including inside a legacy array.
+(def- modern () -> bool
+  (let ((xs (list "_\r\n" "#t\r\n" "#f\r\n" ",0\r\n" "(+999999999999999999999\r\n" "!0\r\n\r\n"
+                  "=4\r\ntxt:\r\n" "%1\r\n+a\r\n:1\r\n" "~1\r\n_\r\n" "|0\r\n_\r\n" ">0\r\n" "*1\r\n_\r\n")))
+    (and (cases 0 -3 xs) (cases 1 0 xs)
+         (cases 1 0 (list "$-1\r\n*-1\r\n" ",inf\r\n" ",-inf\r\n" ",nan\r\n" ",+12.25E-2\r\n" ",-1e+7\r\n"
+                          "(-123\r\n" "(0\r\n" "|1\r\n+k\r\n:0\r\n|0\r\n>1\r\n+x\r\n"))
+         (cases 1 -2 (list "|0\r\n" "|1\r\n+a\r\n+b\r\n" "%1\r\n+a\r\n" "~1\r\n" ">1\r\n" "!2\r\nx"))
+         (cases 1 -4 (list ",+inf\r\n" ",-nan\r\n" ",NaN\r\n" ",.5\r\n" ",1.\r\n" ",1e\r\n" ",1e+\r\n" ", 1\r\n"
+                           ",1x\r\n" "(\r\n" "(-\r\n" "(1a\r\n" "!-1\r\n" "=-1\r\n" "%-1\r\n" "~-1\r\n" "|-1\r\n" ">-1\r\n"))
+         (cases 1 -5 (list "_a\r\n" "#\r\n" "#T\r\n" "#tt\r\n" "=3\r\ntxt\r\n" "=4\r\ntxt.\r\n" "=4\r\nt\tx:\r\n")))))
+
+;; Every one of the 32 flag words rejects a nested push: version before command and push policies before position.
+(def- nested ((f i64)) -> bool
+  (or (= f 32)
+      (and (cases f (cond ((= (fxand f 1) 0) -3) ((= (fxand f 6) 0) -5) (t -10))
+                  (list "*1\r\n>0\r\n" "%1\r\n>0\r\n_\r\n" "~1\r\n>0\r\n" ">1\r\n>0\r\n" "|1\r\n>0\r\n+v\r\n_\r\n"))
+           (nested (+ f 1)))))
+
+;; Command mode refuses a null argument and an empty command under any other policy bits.
+(def- commands ((fs (list i64))) -> bool
+  (or (null fs) (and (cases (car fs) -10 (list "*1\r\n$-1\r\n" "*0\r\n" "*-1\r\n")) (cases (car fs) 0 (list "*1\r\n$0\r\n\r\n"))
+                     (commands (cdr fs)))))
+
+;; Test individual flags and mixed policy words on nested and top-level data.
+(def- policies () -> bool
+  (and (nested 0) (commands (list 2 3 6 7 10 11 14 15 18 19 22 23 26 27 30 31))
+       (= (code (u8-vec-from-list (list 45 1 13 10)) 16) -11) (= (code (u8-vec-from-list (list 45 1 13 10)) 17) -11)
+       (= (code (u8-vec-from-list (list 45 1 13 10)) 1) 0) (cases 2 0 (list "*1\r\n$0\r\n\r\n" "*1\r\n$4\r\nPING\r\n"))
+       (cases 2 -10 (list "*0\r\n" "*-1\r\n" "*1\r\n$-1\r\n" "*1\r\n+a\r\n" "*1\r\n*0\r\n" "$1\r\nx\r\n"))
+       (cases 4 -3 (list ">0\r\n")) (cases 5 -10 (list ">0\r\n" "*1\r\n>0\r\n"))
+       (cases 5 0 (list "_\r\n" "~0\r\n" "|0\r\n_\r\n" "-e\r\n" "!0\r\n\r\n" "=4\r\ntxt:\r\n"))
+       (cases 9 0 (list "_\r\n" ":0\r\n" ">0\r\n" "+a\r\n" "$0\r\n\r\n" "=4\r\ntxt:\r\n")) (cases 8 -10 (list "-ERR\r\n")) (cases 9 -10 (list "!1\r\nx\r\n" "*1\r\n-e\r\n"))
+       (cases 16 0 (list "+a\tb\r\n")) (cases 17 -11 (list "!1\r\n\n\r\n" "=5\r\ntxt:\r\r\n"))
+       (cases 19 0 (list "*1\r\n$1\r\n\n\r\n")) (cases 19 -10 (list "_\r\n" "*1\r\n#t\r\n"))
+       (cases 29 -10 (list "|0\r\n>0\r\n" "!0\r\n\r\n" "-a\r\n")) (cases 29 0 (list "#t\r\n"))))
+
+;; Build a simple string around arbitrary high and control bytes.
+(def- utf ((xs (list i64)) (want i64)) -> bool
+  (let ((b (u8-vec-from-list (cons 43 (append xs (list 13 10))))))
+    (and (= (code b 0) 0) (= (code b 1) 0) (= (code b 16) want) (= (code b 17) want))))
+
+;; Lead, continuation, truncation and scalar-value boundaries.
+(def- unicode () -> bool
+  (and (utf (list 9 32 126 194 128 223 191 224 160 128 237 159 191 239 191 191) 0)
+       (utf (list 240 144 128 128 244 143 191 191) 0)
+       (utf (list 0) -11) (utf (list 31) -11) (utf (list 127) -11) (utf (list 128) -11)
+       (utf (list 193 128 128) -11) (utf (list 192 128 128 128) -11) (utf (list 193 191) -11) (utf (list 194 127) -11) (utf (list 194 192) -11)
+       (utf (list 224 159 191) -11) (utf (list 237 160 128) -11) (utf (list 225 128 127) -11)
+       (utf (list 240 143 191 191) -11) (utf (list 244 144 128 128) -11) (utf (list 245 128 128 128) -11)
+       (utf (list 241 128 128) -11) (utf (list 241 128 128 127) -11) (utf (list 255) -11)
+       (utf (list 225 128 192) -11) (utf (list 244 128 192 128) -11) (utf (list 244 128 127 128) -11)
+       (utf (list 225 127 128) -11) (utf (list 225 192 128) -11) (utf (list 241 127 128 128) -11) (utf (list 241 192 128 128) -11)
+       (utf (list 241 128 128 192) -11) (utf (list 225 128 128 225 191 191 238 128 191 236 191 128) 0)
+       (utf (list 241 128 128 128 241 191 191 191 243 128 191 128) 0) (cases 1 0 (list "!1\r\n\n\r\n" "=5\r\ntxt:\n\r\n"))
+       (cases 17 0 (list "=4\r\ntxt:\r\n" "=7\r\ntxt:a\tb\r\n")) (cases 17 -11 (list "=5\r\ntxt:\n\r\n"))))
+
+;; One empty verbatim frame with an arbitrary format identifier.
+(def- tagged ((a i64) (b i64) (c i64) (want i64)) -> bool
+  (= (code (u8-vec-from-list (list 61 52 13 10 a b c 58 13 10)) 1) want))
+
+;; Every length and number is maximal munch: no whitespace, colon digits, near-miss tokens or wrapped counts.
+(def- numeric () -> bool
+  (and (cases 1 -6 (list "$1152921504606846975\r\n" "$1152921504606846970\r\n" "$1152921504606846966\r\n"))
+       (cases 1 -4 (list ":\t8\r\n" ":,8\r\n" "(1:\r\n" "(/1\r\n" "(1+\r\n" ",ixf\r\n" ",inx\r\n" ",xnf\r\n" ",xan\r\n"
+                         ",nxn\r\n" ",nax\r\n" ",infx\r\n" ",in\r\n" ",1x5\r\n" ",1D2\r\n" ",1F2\r\n" ",1d2\r\n" ",1f2\r\n" ",1/5\r\n"
+                         ",1-5\r\n" ",1e5x\r\n" ",1.5x\r\n" ",1.x\r\n" ",e5\r\n" ",-\r\n" ",\r\n"
+                         ",hnf\r\n" ",iaf\r\n" ",ina\r\n" ",aan\r\n" ",nAn\r\n" ",naa\r\n" ":+9223372036854775808\r\n"
+                         "$:\r\n0123456789\r\n" "$/\r\n" "$1152921504606846980\r\n" "$1152921504606846976\r\n"
+                         "$2305843009213693953\r\nx\r\n" "$-19\r\n" "$-0\r\n" "$-1x\r\n" "*-1x\r\n" "*-0\r\n" "*-19\r\n" "$ 1\r\nx\r\n"
+                         ":9223372036854775808\r\n" ":99999999999999999999\r\n" ":-\r\n" ":1-\r\n" ":1\t\r\n"))
+       (cases 1 0 (list "(0123456789\r\n" ",0123456789.0123456789e0123456789\r\n" ",1E+2\r\n" ",1E2\r\n" ",1.5\r\n" "$11\r\nhello world\r\n" "$09\r\n123456789\r\n"
+                        ":-9223372036854775808\r\n" ":9223372036854775799\r\n"))
+       (cases 1 -5 (list "#F\r\n" "#z\r\n" "#e\r\n" "#s\r\n" "=4\r\n\txt:\r\n" "=4\r\nt\tt:\r\n" "=4\r\ntx\t:\r\n" "=0\r\n\r\n" "=3\r\nt" "=4\r\ntxt."))
+       (tagged 31 32 32 -5) (tagged 32 31 32 -5) (tagged 32 32 31 -5) (tagged 127 126 126 -5) (tagged 126 127 126 -5)
+       (tagged 126 126 127 -5) (tagged 32 126 32 0) (tagged 126 32 126 0) (cases 1 -2 (list "=4\r\ntx" "=4\r\ntxt:" "$2\r\na"))
+       (cases 1 -5 (list "$1\r\nabc" "$0\r\nab" "*1\r\n$1\r\nab\r\n"))))
+
+;; Repeat a wire fragment, front to back.
+(def- rep ((s str) (n i64) (acc str)) -> str (if (<= n 0) acc (rep s (- n 1) (cat acc s))))
+
+;; Match consecutive record slots against their expected values.
+(def- slots ((m &i64-vec) (i i64) (want (list i64))) -> bool
+  (or (null want) (and (= (i64-vec-ref m i) (car want)) (slots m (+ i 1) (cdr want)))))
+
+;; Compare every metadata slot, not only the status, with ample stack and node budgets.
+(def- meta ((s str) (f i64) (want (list i64))) -> bool
+  (let ((b (wire s)))
+    (slots (r/resp-validate b 0 (u8-vec-len b) f 65536 256 4096 4096) 0 want)))
+
+;; Out-of-band data belongs to the top level or to a chain of top-level attributes.
+(def- pushes () -> bool
+  (and (cases 1 -5 (list "*1\r\n>1\r\n+x\r\n" "*1\r\n>2\r\n+message\r\n+x\r\n" "%1\r\n+k\r\n>1\r\n+x\r\n" "%1\r\n>0\r\n+v\r\n"
+                         "~1\r\n>1\r\n+x\r\n" ">1\r\n>1\r\n+x\r\n" ">1\r\n>0\r\n" "*2\r\n>0\r\n_\r\n" "*2\r\n_\r\n>0\r\n"
+                         "|1\r\n+k\r\n>1\r\n+x\r\n_\r\n" "|1\r\n>0\r\n+v\r\n_\r\n" "*1\r\n|0\r\n>0\r\n" ">1\r\n|0\r\n>0\r\n"
+                         "|1\r\n|0\r\n>0\r\n+v\r\n_\r\n" "|0\r\n*1\r\n>0\r\n" "|0\r\n%1\r\n+k\r\n>0\r\n" "|1\r\n+k\r\n*1\r\n>0\r\n_\r\n"
+                         "*2\r\n*1\r\n_\r\n>0\r\n" "*1\r\n>1\r\n"))
+       (cases 0 -3 (list "*1\r\n>0\r\n")) (cases 5 -10 (list "*1\r\n>1\r\n+x\r\n" "|0\r\n>1\r\n+x\r\n"))
+       (cases 1 0 (list ">0\r\n" ">1\r\n+x\r\n" "|0\r\n>1\r\n+x\r\n" "|0\r\n|0\r\n>1\r\n+x\r\n" "|1\r\n+k\r\n+v\r\n>1\r\n+x\r\n"
+                        "|1\r\n*1\r\n_\r\n~1\r\n_\r\n>1\r\n+x\r\n" ">1\r\n|0\r\n*0\r\n" "*0\r\n>0\r\n|0\r\n>0\r\n>0\r\n"))
+       (meta "+OK\r\n%1\r\n+k\r\n>1\r\n+x\r\n" 1 (list -5 1 5 43 1 0 0 0))
+       (meta "|0\r\n>1\r\n+x\r\n" 1 (list 0 1 12 124 3 2 0 1))))
+
+;; A final child needs no continuation: 513 two-element headers keep 512 siblings live, 514 keep 513.
+(def- continuations () -> bool
+  (let ((pairs (rep "*2\r\n" 512 "")) (mixed (rep "*3\r\n*1\r\n_\r\n" 512 "")) (nulls (rep "_\r\n" 513 "")))
+    (and (meta (cat pairs "*1\r\n" nulls) 1 (list 0 1 3591 42 1026 513 0 0))
+         (meta (cat pairs "*2\r\n" nulls "_\r\n") 1 (list 0 1 3594 42 1027 513 0 0))
+         (meta (cat pairs "*2\r\n*1\r\n" nulls "_\r\n") 1 (list -9 0 0 0 0 0 0 0))
+         (meta (cat "+a\r\n" pairs "*2\r\n*2\r\n" nulls "_\r\n_\r\n") 1 (list -9 1 4 43 1 0 0 0))
+         (meta (cat mixed nulls) 1 (list 0 1 7171 42 2049 513 0 0))
+         (meta (cat mixed "*3\r\n*1\r\n_\r\n" nulls "_\r\n") 1 (list -9 0 0 0 0 0 0 0))
+         (meta (cat pairs "*1\r\n_\r\n*2\r\n*1\r\n" nulls) 1 (list 0 1 3602 42 1029 514 0 0))
+         (meta (cat (rep "*2\r\n" 511 "") "*3\r\n_\r\n*2\r\n_\r\n*2\r\n*1\r\n" nulls) 1 (list -9 0 0 0 0 0 0 0))
+         (meta (cat (rep "*2\r\n_\r\n" 600 "") "*2\r\n*1\r\n_\r\n_\r\n") 1 (list 0 1 4214 42 1204 602 0 0))
+         (meta (cat (rep "*1\r\n" 1200 "") "_\r\n") 1 (list 0 1 4803 42 1201 1200 0 0)))))
+
+;; Peaks, nodes, payload bytes and attributes accumulate over frames and never track only the latest header.
+(def- counters () -> bool
+  (and (meta "*1\r\n*0\r\n*0\r\n" 1 (list 0 2 12 42 3 2 0 0))
+       (meta "*2\r\n*1\r\n_\r\n*0\r\n*1\r\n_\r\n" 1 (list 0 2 22 42 6 2 0 0))
+       (meta "$1\r\na\r\n$1\r\nb\r\n" 0 (list 0 2 14 36 2 0 2 0)) (meta "|0\r\n|0\r\n_\r\n" 1 (list 0 1 11 124 3 2 0 2))
+       (meta "*2\r\n$3\r\nabc\r\n=5\r\ntxt:d\r\n!2\r\nef\r\n" 1 (list 0 2 32 33 4 1 10 0))
+       (meta "*1\r\n$-1\r\n" 0 (list 0 1 9 42 2 1 0 0)) (meta "*1\r\n$-1\r\n" 1 (list 0 1 9 42 2 1 0 0))
+       (meta "*1\r\n*1\r\n$-1\r\n" 0 (list 0 1 13 42 3 2 0 0)) (meta "*1\r\n*1\r\n$-1\r\n" 1 (list 0 1 13 42 3 2 0 0))
+       (meta "$-1\r\n*-1\r\n" 0 (list 0 2 10 42 2 0 0 0)) (meta "~0\r\n" 1 (list 0 1 4 126 1 1 0 0))
+       (meta "|1\r\n+k\r\n*1\r\n*0\r\n$7\r\nabcdefg\r\n*1\r\n%1\r\n$1\r\nx\r\n#q\r\n" 1 (list -5 1 29 124 5 3 7 1))
+       (= (r/resp-meta-rc (r/resp-validate (wire "~0\r\n_\r\n") 0 7 1 7 2 1 9)) -8)
+       (= (r/resp-meta-rc (r/resp-validate (wire "~0\r\n_\r\n") 0 7 1 7 2 2 9)) 0)))
+
+;; All 241 bytes that are not type tags stay unknown in either protocol version.
+(def- unknown-tags ((c i64)) -> bool
+  (or (> c 255)
+      (and (or (member c (list 33 35 36 37 40 42 43 44 45 58 61 62 95 124 126))
+               (let ((b (u8-vec-from-list (list c 48 13 10)))) (and (= (code b 0) -3) (= (code b 31) -3))))
+           (unknown-tags (+ c 1)))))
+
+;; A count just over the span but below the absolute end is a byte error at every traversal position.
+(def- oversized () -> bool
+  (let ((at (lambda ((s str)) (r/resp-meta-rc (r/resp-validate (wire (cat "########" s)) 8 (+ 8 (len s)) 1 (len s) 9 99 9)))))
+    (and (= (at "$5\r\n") -6) (= (at "$4\r\n") -2) (= (at "_\r\n$8\r\n") -6) (= (at "*1\r\n$9\r\n") -6)
+         (= (at "*2\r\n_\r\n!13\r\n") -6) (= (at "*2\r\n*1\r\n$14\r\n") -6) (= (at "*2\r\n*1\r\n_\r\n$17\r\n") -6))))
+
+;; Node budgets charge the header first, then reserve every announced child before reading it.
+(def- reservations () -> bool
+  (let ((at (lambda ((s str) (mn i64)) (r/resp-meta-rc (r/resp-validate (wire s) 0 (len s) 1 99 9 mn 9)))))
+    (and (= (at "*2\r\n_\r\n_\r\n" 3) 0) (= (at "*2\r\n" 2) -8) (= (at "*2\r\n" 3) -2) (= (at "+a\r\n*1\r\n" 2) -8)
+         (= (at "|0\r\n" 1) -8) (= (at "|0\r\n" 2) -2) (= (at "%1\r\n" 2) -8) (= (at "|1\r\n" 3) -8) (= (at "|1\r\n" 4) -2)
+         (= (at "%200\r\n" 256) -8) (= (at "|200\r\n" 256) -8))))
+
+;; Fill a record so that no two slots agree.
+(def- ramp ((m !i64-vec) (i i64)) -> !i64-vec (if (= i 8) m (ramp (i64-vec-set m i (+ 10 i)) (+ i 1))))
+
+;; Accessors read distinct slots, and a short record is only marked, never read or overrun.
+(def- records () -> bool
+  (let* ((m (ramp (i64-vec-make 8 0) 0))
+         (z (r/resp-validate-into (wire "+") 0 1 0 1 1 1 1 (i64-vec-make 7 5))) (e (r/resp-validate-into (wire "+") 0 1 0 1 1 1 1 (i64-vec-make 0 0)))
+         (late (r/resp-validate (wire "##+OK\r\n?\r\n+x\r\n") 2 14 1 9 9 9 9)))
+    (and (= (r/resp-meta-rc m) 10) (= (r/resp-meta-frames m) 11) (= (r/resp-meta-consumed m) 12) (= (r/resp-meta-type m) 13)
+         (= (r/resp-meta-nodes m) 14) (= (r/resp-meta-depth m) 15) (= (r/resp-meta-bulk-bytes m) 16) (= (r/resp-meta-attributes m) 17)
+         (= (r/resp-meta-rc z) -1) (= (r/resp-meta-nodes z) -1) (slots z 0 (list -1 5 5 5 5 5 5)) (= (i64-vec-ref (r/resp-validate-into (wire "+") 0 1 0 1 1 1 1 (i64-vec-make 1 5)) 0) -1)
+         (= (i64-vec-len e) 0)
+         (slots late 0 (list -3 1 5 43 1 0 0 0)) (slots (r/resp-meta-new) 0 (list 0 0 0 0 0 0 0 0)) (= (i64-vec-len (r/resp-meta-new)) 8))))
+
+;; Invalid arguments must clear stale committed metadata.
+(def- bad ((o i64) (e i64) (f i64) (mb i64) (mf i64) (mn i64) (md i64)) -> bool
+  (let ((m (r/resp-validate-into (wire "+X\r\n") o e f mb mf mn md (i64-vec-make 8 17))))
+    (slots m 0 (list -1 0 0 0 0 0 0 0))))
+
+;; Check all caps at zero and exactly sufficient, including large pair counts.
+(def- limits () -> bool
+  (let ((b (wire "%1\r\n_\r\n_\r\n")))
+    (and (unknown-tags 0) (oversized) (reservations) (records) (bad -1 4 0 4 1 1 1) (bad 1 0 0 4 1 1 1) (bad 0 5 0 4 1 1 1)
+         (bad 0 4 -1 4 1 1 1) (bad 0 4 32 4 1 1 1) (bad 0 4 0 -1 1 1 1)
+         (bad 0 4 0 4 -1 1 1) (bad 0 4 0 4 1 -1 1) (bad 0 4 0 4 1 1 -1)
+         (= (r/resp-meta-rc (r/resp-validate b 0 0 31 0 0 0 0)) 0)
+         (= (r/resp-meta-rc (r/resp-validate b 0 10 1 10 1 3 1)) 0)
+         (= (r/resp-meta-rc (r/resp-validate b 0 10 1 9 1 3 1)) -6)
+         (= (r/resp-meta-rc (r/resp-validate b 0 10 1 10 0 3 1)) -7)
+         (= (r/resp-meta-rc (r/resp-validate b 0 10 1 10 1 0 1)) -8)
+         (= (r/resp-meta-rc (r/resp-validate b 0 10 1 10 1 2 1)) -8)
+         (= (r/resp-meta-rc (r/resp-validate b 0 10 1 10 1 3 0)) -9)
+         (cases 1 -8 (list "%1152921504606846975\r\n" "|128\r\n" "*256\r\n"))
+         (= (r/resp-meta-rc (r/resp-validate-into b 0 10 1 10 1 3 1 (i64-vec-make 7 1))) -1))))
+
+;; Preserve all seven fields across late failure after counters have advanced.
+(def- rollback ((suffix str) (want i64) (mb i64) (mf i64) (mn i64) (md i64)) -> bool
+  (let* ((s (cat "x+OK\r\n|0\r\n$1\r\ny\r\n" suffix))
+         (m (r/resp-validate-into (wire s) 1 (len s) 17 mb mf mn md (i64-vec-make 9 77))))
+    (and (= (r/resp-meta-rc m) want) (= (r/resp-meta-frames m) 2) (= (r/resp-meta-consumed m) 16)
+         (= (r/resp-meta-type m) 124) (= (r/resp-meta-nodes m) 3) (= (r/resp-meta-depth m) 1)
+         (= (r/resp-meta-bulk-bytes m) 1) (= (r/resp-meta-attributes m) 1) (= (i64-vec-ref m 8) 77))))
+
+;; Stop on the very first error; never scan ahead for a recoverable frame.
+(def- transactions () -> bool
+  (and (rollback "" 0 16 2 3 1) (rollback "|0\r\n*2\r\n$2\r\nab\r\n:bad\r\n" -4 99 9 99 9)
+       (rollback "*2\r\n*1\r\n+x\r\n_\r" -2 99 9 99 9) (rollback "?\r\n" -3 99 9 99 9)
+       (rollback "_\r\n" -6 16 9 99 9) (rollback "_\r\n" -7 99 2 99 9)
+       (rollback "_\r\n" -8 99 9 3 9) (rollback "|0\r\n*0\r\n" -9 99 9 99 1)))
+
+;; Compare octets, not vector identity or a decoded/re-encoded string.
+(def- same ((a &u8-vec) (b &u8-vec) (i i64)) -> bool
+  (and (= (u8-vec-len a) (u8-vec-len b))
+       (or (>= i (u8-vec-len a)) (and (= (u8-vec-ref a i) (u8-vec-ref b i)) (same a b (+ i 1))))))
+
+;; Golden image equality also requires acceptance as a complete pipeline.
+(def- golden ((a &u8-vec) (s str)) -> bool (and (same a (wire s) 0) (= (code a 1) 0)))
+
+;; Exercise binary payloads, range errors and every public encoder.
+(def- encoders () -> bool
+  (let ((a (wire "SET")) (k (wire "k")) (v (wire "v")) (bin (u8-vec-from-list (list 0 13 10 255))))
+    (and (golden (r/resp-encode-simple-string a) "+SET\r\n") (golden (r/resp-encode-error k) "-k\r\n")
+         (same (r/resp-encode-simple-string (u8-vec-from-list (list 255))) (u8-vec-from-list (list 43 255 13 10)) 0)
+         (golden (r/resp-encode-simple-string (wire "a\nb")) "") (golden (r/resp-encode-error (wire "\r")) "")
+         (golden (r/resp-encode-int 0) ":0\r\n") (golden (r/resp-encode-int 10) ":10\r\n") (golden (r/resp-encode-int 1234567890) ":1234567890\r\n")
+         (golden (r/resp-encode-int -9223372036854775808) ":-9223372036854775808\r\n")
+         (golden (r/resp-encode-int 9223372036854775807) ":9223372036854775807\r\n")
+         (golden (r/resp-encode-int -9223372036854775809) "") (golden (r/resp-encode-int 9223372036854775808) "")
+         (same (r/resp-encode-bulk bin) (u8-vec-from-list (list 36 52 13 10 0 13 10 255 13 10)) 0)
+         (= (code (r/resp-encode-bulk bin) 17) 0) (golden (r/resp-encode-bulk (wire "")) "$0\r\n\r\n")
+         (golden (r/resp-encode-null-bulk) "$-1\r\n") (golden (r/resp-encode-array-header -1) "*-1\r\n")
+         (golden (r/resp-encode-array-header -2) "") (same (r/resp-encode-array-header 12) (wire "*12\r\n") 0)
+         (golden (r/resp-encode-cmd-1 a) "*1\r\n$3\r\nSET\r\n")
+         (golden (r/resp-encode-cmd-2 a k) "*2\r\n$3\r\nSET\r\n$1\r\nk\r\n")
+         (golden (r/resp-encode-cmd-3 a k v) "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
+         (= (code (r/resp-encode-cmd-3 a k bin) 19) 0)
+         (golden (r/resp-encode-resp3-null) "_\r\n") (golden (r/resp-encode-resp3-bool t) "#t\r\n")
+         (golden (r/resp-encode-resp3-bool nil) "#f\r\n") (golden (r/resp-encode-resp3-verbatim a v) "=5\r\nSET:v\r\n")
+         (golden (r/resp-encode-resp3-verbatim k v) "") (golden (r/resp-encode-resp3-verbatim (wire "tx\n") k) "")
+         (golden (r/resp-encode-resp3-verbatim (wire "txtt") v) "") (golden (r/resp-encode-resp3-verbatim (wire "txt") (wire "")) "=4\r\ntxt:\r\n"))))
+
+;; Steady-state probe includes branching, strict UTF-8, full-width integer and rollback.
+(def- spin ((b &u8-vec) (n i64) (m !i64-vec)) -> i64
+  (if (<= n 0) (r/resp-meta-frames m)
+    (spin b (- n 1) (r/resp-validate-into b 0 (u8-vec-len b) 17 4096 8 32 8 m))))
+
+;; Compare --gc-stats at two equal-width iteration counts.
+(def gc-probe ((n i64)) -> i64
+  (spin (wire "*2\r\n*1\r\n+hi\r\n:9223372036854775807\r\n|0\r\n$1\r\nx\r\n*2\r\n_\r\n#X\r\n") n (r/resp-meta-new)))
+
+;; Mutants must produce an explicit failed assertion, not a process or compiler failure.
+(def main () -> str
+  (cond ((not (pushes)) "RESP_ASSERT pushes") ((not (continuations)) "RESP_ASSERT continuations")
+        ((not (numeric)) "RESP_ASSERT numeric") ((not (counters)) "RESP_ASSERT counters")
+        ((not (legacy)) "RESP_ASSERT legacy") ((not (modern)) "RESP_ASSERT modern")
+        ((not (policies)) "RESP_ASSERT policies") ((not (unicode)) "RESP_ASSERT unicode")
+        ((not (limits)) "RESP_ASSERT limits") ((not (transactions)) "RESP_ASSERT transactions")
+        ((not (encoders)) "RESP_ASSERT encoders") ((not (= (gc-probe 100) 2)) "RESP_ASSERT reuse")
+        (t "RESP_CHECKED_OK ALL_TESTS_PASSED")))

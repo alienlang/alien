@@ -3853,6 +3853,9 @@
     (vec "ParquetCheckedExtracted" 'extracted-typed "bench/verify/parquet_checked/ParquetCheckedExtracted.lean"
          "lib/parquet_checked.aln"
          "@manifest:bench/verify/parquet_checked/parquet_roots.txt")
+    (vec "RespCheckedExtracted" 'extracted-typed "bench/verify/resp_checked/RespCheckedExtracted.lean"
+         "lib/resp_checked.aln"
+         "@manifest:bench/verify/resp_checked/resp_roots.txt")
     (vec "EbmlCheckedExtracted" 'extracted-typed "bench/verify/ebml_checked/EbmlCheckedExtracted.lean"
          "lib/ebml_checked.aln"
          "@manifest:bench/verify/ebml_checked/ebml_roots.txt")
@@ -12423,6 +12426,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict parquet_checked Init-only allowlist")))
          ((null (member "ParquetCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import ParquetCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "RespCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "RespCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict resp_checked Init-only allowlist")))
+         ((null (member "RespCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import RespCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "EbmlCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
