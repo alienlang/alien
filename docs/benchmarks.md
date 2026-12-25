@@ -15,6 +15,7 @@ Also includes stack suites (**AlienDB**, **AlienWeb** + TechEmpower HTTP+DB, **A
 2. [Compile Time](#2-compile-time)
 3. [Runtime Comparison](#3-runtime-comparison)
 4. [Concurrency Comparison (`--acr`, 6 Languages)](#4-concurrency-comparison---acr-6-languages)
+   - [4.1 Native ARM64 & Multicore Scaling](#41-native-arm64--multicore-scaling)
 5. [Alien-ML Benchmarks (vs. PyTorch & Quantized Inference)](#5-alien-ml-benchmarks-vs-pytorch--quantized-inference)
    - [5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard](#51-nvidia-a100-80gb-60-cell-llama-3-inference-scorecard)
    - [5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard](#52-192-vcpu-amd-epyc-genoa-scale-llm-inference-scorecard)
@@ -355,6 +356,160 @@ The separate [protocol and scale scorecard](../bench/acr/proto_bench/README.md) 
 - **Resumed TLS 1.3 / Raft (#1 clean sweep):** **7,603.21 req/s** (**1.58x** Go `4,801.06`, **12,328** vs `14,764 KiB` RSS) and **135,967.91 commits/s** (**1.43x** Go `94,872.99`, **1.61x** Erlang `84,541.94`) at `5,280 KiB` RSS.
 - **500,000 live actors:** **399.69 ms** total wall time (**2.00x** faster than Node.js, **2.18x** Go).
 - **500,000 live actors, peak memory:** **0.57 KiB/actor** (**2.45x** less than Node.js, **5.04x** Go).
+
+### 4.1 Native ARM64 & Multicore Scaling
+
+Unless noted, each speedup compares eight workers with one worker of the same Alien program on the same host.
+These runs include no C, Rust or Go baseline, so they support no ranking against other languages.
+
+**At a Glance (one to eight workers):**
+
+- AlienDB sharded scan on Linux ARM64: **7.08x** faster.
+- AlienDB sharded scan on Apple ARM64: **5.85x** faster.
+- AlienDB sharded scan on x86-64: **7.56x** faster.
+- Parquet decode on Linux ARM64: **4.23x** faster.
+- Parquet decode on Apple ARM64: **3.85x** faster.
+- Parquet decode on x86-64: **3.77x** faster.
+- Large vector returns, nested forks and high-cardinality group-by miss their targets on all three hosts (Active WIP).
+
+**Host profiles:**
+
+- **x86-64** ([raw JSON](../bench/multicore/results.json)): shared AMD EPYC Genoa VM with 83 visible physical cores.
+- **Linux ARM64** ([raw JSON](../bench/multicore/results_linux_a64.json)): Arm Neoverse V2 (CPU part `0xd4f`) with 72 logical CPUs.
+- **Apple ARM64** ([raw JSON](../bench/multicore/results_a64.json)): virtualized Apple M4 Pro with 13 logical CPUs.
+
+Each host met 9 of the 13 eight-worker targets. Compare scaling ratios within a host, not milliseconds between hosts.
+The x86-64 run times 42 batches per repetition and the ARM64 runs time seven. The source revisions also differ.
+
+<details>
+<summary>All 13 workloads: eight-worker speedup on each host</summary>
+
+Active WIP marks a miss against the Linux scaling targets in [`floors.json`](../bench/multicore/floors.json).
+For Apple ARM64 those targets are only a reference, because macOS may mix performance and efficiency cores.
+
+- **Parallel fold, compute-bound (`par_pfold`):**
+  - x86-64: **8.07x**
+  - Linux ARM64: **7.69x**
+  - Apple ARM64: **7.60x**
+- **List map, compute-bound (`par_pmap_compute`):**
+  - x86-64: **7.79x**
+  - Linux ARM64: **6.74x**
+  - Apple ARM64: **7.48x**
+- **Vector map, compute-bound (`par_pmap_vec_compute`):**
+  - x86-64: **7.91x**
+  - Linux ARM64: **5.14x**
+  - Apple ARM64: **7.54x**
+- **Eight-way fork (`par_let_flat_8`):**
+  - x86-64: **7.85x**
+  - Linux ARM64: **5.14x**
+  - Apple ARM64: **7.54x**
+- **Actor request and reply (`acr_worker_throughput`):**
+  - x86-64: **6.96x**
+  - Linux ARM64: **7.67x**
+  - Apple ARM64: **6.96x**
+- **AlienDB 32-shard scan (`db_multi_shard`):**
+  - x86-64: **7.56x**
+  - Linux ARM64: **7.08x**
+  - Apple ARM64: **5.85x**
+- **Parquet Snappy decode (`parquet_par_read`):**
+  - x86-64: **3.77x**
+  - Linux ARM64: **4.23x**
+  - Apple ARM64: **3.85x**
+- **AlienDW filtered aggregate (`dw_q1`):**
+  - x86-64: **3.86x**
+  - Linux ARM64: **3.83x**
+  - Apple ARM64: **2.18x** (Active WIP)
+- **AlienDW 64-key group-by (`dw_q2`):**
+  - x86-64: **5.85x**
+  - Linux ARM64: **5.03x**
+  - Apple ARM64: **3.83x**
+- **AlienDW star join (`dw_q4`):**
+  - x86-64: **3.21x** (Active WIP)
+  - Linux ARM64: **2.63x** (Active WIP)
+  - Apple ARM64: **3.62x**
+- **AlienDW 50,000-key group-by with Top-20 (`dw_q3`):**
+  - x86-64: **2.82x** (Active WIP)
+  - Linux ARM64: **2.03x** (Active WIP)
+  - Apple ARM64: **1.20x** (Active WIP)
+- **Nested four-by-two fork (`par_let_nested_4x2`):**
+  - x86-64: **3.97x** (Active WIP)
+  - Linux ARM64: **4.00x** (Active WIP)
+  - Apple ARM64: **3.72x** (Active WIP)
+- **512 KiB vector returns (`par_pmap_vec_large_ret`):**
+  - x86-64: **2.38x** (Active WIP)
+  - Linux ARM64: **1.70x** (Active WIP)
+  - Apple ARM64: **2.10x** (Active WIP)
+
+</details>
+
+**Selected timings from the separate ARM64 application suite, one to eight workers** ([Linux JSON](../bench/aarch64/results_linux_a64.json), [Apple JSON](../bench/aarch64/results_a64.json)):
+
+- **TPC-H-style Q1 over a Parquet file:**
+  - Linux ARM64: **5.44x** (`63.437` to `11.654 ms`). The eight-worker p95 is `45.605 ms`.
+  - Apple ARM64: **3.47x** (`31.575` to `9.101 ms`).
+- **TPC-H-style Q6 over a Parquet file:**
+  - Linux ARM64: **3.79x** (`6.426` to `1.696 ms`).
+  - Apple ARM64: **3.46x** (`3.264` to `0.943 ms`).
+- **AlienDB range reads over eight in-memory shards:**
+  - Linux ARM64: **7.12x** (`2.583` to `0.363 ms`).
+  - Apple ARM64: **4.51x** (`0.848` to `0.188 ms`).
+
+**Where application scaling falls short (Active WIP):**
+
+The application suite times different jobs from the multicore suite. Its eight-way fork is not the multicore suite's `par_let_flat_8`. The pruned Parquet cases gain little from adding workers beyond four.
+
+- **Eight-way fork (`par_let_compute_8`):**
+  - Linux ARM64: **1.96x**
+  - Apple ARM64: **1.52x**
+- **Four-way fork (`par_let_compute_4`):**
+  - Linux ARM64: **1.92x**
+  - Apple ARM64: **1.36x**
+- **Pruned Parquet scan (`PQ2_PRUNED_5PCT`):**
+  - Linux ARM64: **2.27x**
+  - Apple ARM64: **1.92x**
+- **Pruned Zstandard Parquet scan (`PQ5_ZSTD_PRUNED`):**
+  - Linux ARM64: **1.58x**
+  - Apple ARM64: **1.37x**
+- **AlienDW Q1 (`dw_q1`):**
+  - Linux ARM64: **4.09x**
+  - Apple ARM64: **1.46x**
+
+**ARM64 slowdowns at eight workers (Active WIP):**
+
+- **Fan-out to 2,048 actors** ([Linux JSON](../bench/aarch64/results_linux_acr_a64.json), [Apple JSON](../bench/aarch64/results_acr_a64.json)):
+  - Apple ARM64: **17.0x** slower (`1.159` to `19.732 ms`).
+  - Linux ARM64: **1.68x** slower (`4.658` to `7.831 ms`).
+- **AlienDW Top-20 group-by over a 131,072-key range:**
+  - Apple ARM64: **2.88x** slower (`0.572` to `1.647 ms`).
+  - Linux ARM64 gains only **1.33x** (`2.403` to `1.803 ms`).
+- **AlienDW 50,000-key group-by, four to eight workers on Apple ARM64:**
+  - [Multicore suite](../bench/multicore/results_a64.json), `dw_q3`: eight workers take **1.37x** as long as four (`132.747` to `181.643 ms`).
+  - [Application suite](../bench/aarch64/results_a64.json), `dw_q3_50k`: the shorter run improves from `0.352` to `0.321 ms`.
+- **Eight 400 KiB vector returns:**
+  - Apple ARM64: **1.35x** slower (`0.300` to `0.406 ms`).
+  - Linux ARM64: no gain (`0.371` to `0.372 ms`).
+- **Eight 64 KiB vector returns:**
+  - Apple ARM64: **3.37x** slower (`0.035` to `0.118 ms`).
+  - Linux ARM64: **1.60x** slower (`0.027` to `0.043 ms`).
+- **Eight 4 KiB vector returns:**
+  - Apple ARM64: **15.7x** slower (`0.003` to `0.047 ms`). This clock ticks in microseconds, so the ratio is approximate.
+  - Linux ARM64: **6.09x** slower (`0.003` to `0.018 ms`).
+
+**How to read these results:**
+
+- Every row checks that all worker counts return the same result. The ARM64 timings are native, not QEMU.
+- The multicore suite uses medians of seven repetitions. The ARM64 application suite uses medians of 21 trials.
+- x86-64 runs were confined to distinct physical cores. The ARM64 files record neither CPU placement nor active threads.
+- Linux ARM64 was noisier: 9 of its 39 medians exceed the fastest repetition by over 8%, versus none on the other hosts.
+- The x86-64 run failed its own check because `dw_q3` missed the four-worker floor then in force ([details](../bench/multicore/README.md#recorded-run)).
+- The ARM64 runs predate the current [result handoff](internals.md#zero-copy-borrowed-fork-join-parallelism), so vector-return rows need a rerun (Active WIP).
+- We omit the ARM64 application suite's `pfold` and Linux `db_pk` ratios. At **11x** to **27x** they far exceed the worker count, so they do not measure scaling alone.
+
+**Methods:**
+
+- [Multicore suite](../bench/multicore/README.md). The checked-in runner supports only Linux x86-64.
+- [ARM64 application suite](../bench/aarch64/bench_mc_scaling.aln).
+- [ARM64 actor fan-out](../bench/aarch64/bench_mc_acr.aln).
 
 ---
 
@@ -1242,13 +1397,120 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     - Provisional offline-host PyTorch captures (`benchmark_status: "provisional_offline_host_pytorch"`, quarantined pending rerun against a pinned public PyPI PyTorch wheel on an internet-connected GPU host):
       - Hopper RecSys ([`results_h100_recsys.json`](../bench/ml/results/results_h100_recsys.json)): **43/43 WIN (100.0%)**, `0` ties, `0` Active WIP (`32` cells `>= 1.03x`, `11` cells `1.00x-1.03x`).
       - Pure-Alien A100 core ML kernels ([`results_a100_p1b_pure_aln.json`](../bench/ml/results/results_a100_p1b_pure_aln.json)): **51/54 WIN**, `3` ties, `0` Active WIP; Hopper PR1 ops ([`results_h100_pr1_ops.json`](../bench/ml/results_h100_pr1_ops.json)): **23/24 WIN**, `1` tie, `0` Active WIP.
+  - **[AlienDW-GPU Pure-Alien `.aln -> PTX` matrix](designs/ml/alien-dw-pure-aln-gpu-design.md) (A100 `sm_80` and H100 `sm_90`, provisional):**
+    - At a Glance (relative gains across both GPUs):
+      - vs CUB 12.8 filters: **1.15x-1.87x** faster.
+      - vs CUB 12.8 radix sort: near parity, **1.3%-4.2%** faster.
+      - vs CUB 12.8 TPC-H Q6: **1.77x-1.98x** faster.
+      - vs PyTorch joins: **1.89x-4.09x** faster.
+      - vs hand-written PyTorch group-by with five aggregates: **1.60x-79.57x** faster.
+      - vs FAISS GPU exact `FP32` search: **2.44x-11.16x** faster.
+      - vs FAISS GPU exact `FP16` search: **2.69x-3.70x** faster.
+      - vs FAISS GPU IVF-PQ at equal Recall@10: **1.37x-3.61x** faster.
+      - vs FAISS GPU CAGRA on A100: **1.15x slower** by median latency, at higher recall (Active WIP).
+    - Scope and limits:
+      - Raw data: [A100 JSON](../bench/dw/results_a100_dw_pure_aln.json) and [H100 JSON](../bench/dw/results_h100_dw_pure_aln.json); [harness](../bench/dw/bench_dw_gpu_rivals_pt_faiss.py) and [Alien benchmark](../bench/dw/bench_dw_gpu_pure_aln.aln).
+      - Both captures are marked `provisional_offline_host_pytorch`.
+      - Each GPU has 27 scored cells with the paired 95% CI above parity, plus one graph ANN comparison that is not scored.
+      - Times are medians over all samples. Speed ratios (other than graph ANN, labeled separately) are paired block geometric means of rival/Alien time, so they can differ from the quotient of the two medians.
+      - PyTorch rivals are tensor code written in the harness, not a database engine. These captures do not measure cuDF.
+      - Sample counts per block vary from 2 to 30; see `samples_per_block` in the JSON.
+      - Exact `FP16`, exact cosine and graph ANN have different `index_sha256` values on the two GPUs, so do not treat those cells as a same-fixture A100-to-H100 comparison.
+      - IVF-PQ Recall@10 is low (`0.166` L2, `0.101` inner product) for both engines, so it does not describe a high-recall operating point.
+      - Graph ANN searches the same graph with different algorithms. Its recall gate only requires Alien not to trail by more than `0.005`; recall is not matched, despite the JSON label `MATCHED_RECALL_COMPARISON`.
+    - Measured medians (Alien vs rival):
+      - Filter 100M `i32`, 50% selected, vs CUB 12.8:
+        - A100: `0.511 ms` vs `0.811 ms`, **1.58x** faster
+        - H100: `0.338 ms` vs `0.511 ms`, **1.51x** faster
+      - Filter 100M `i32`, 10% selected, vs CUB 12.8:
+        - A100: `0.416 ms` vs `0.777 ms`, **1.87x** faster
+        - H100: `0.273 ms` vs `0.484 ms`, **1.77x** faster
+      - Filter 50M `f64`, 50% selected, vs CUB 12.8:
+        - A100: `0.416 ms` vs `0.524 ms`, **1.26x** faster
+        - H100: `0.289 ms` vs `0.331 ms`, **1.15x** faster
+      - Filter 50M nullable `i32`, vs CUB 12.8:
+        - A100: `0.273 ms` vs `0.412 ms`, **1.51x** faster
+        - H100: `0.181 ms` vs `0.262 ms`, **1.44x** faster
+      - Radix sort 50M `u32` pairs, vs CUB 12.8:
+        - A100: `2.662 ms` vs `2.701 ms`, **1.3%** faster
+        - H100: `1.936 ms` vs `1.999 ms`, **3.3%** faster
+      - Radix sort 25M `u64` pairs, vs CUB 12.8:
+        - A100: `5.052 ms` vs `5.153 ms`, **1.9%** faster
+        - H100: `3.557 ms` vs `3.706 ms`, **4.2%** faster
+      - Radix sort 50M `f32`/`u32` pairs, vs CUB 12.8:
+        - A100: `2.580 ms` vs `2.655 ms`, **2.6%** faster
+        - H100: `1.872 ms` vs `1.911 ms`, **2.1%** faster
+      - Top-64 of 10M `f32`, vs PyTorch:
+        - A100: `0.247 ms` vs `0.432 ms`, **1.73x** faster
+        - H100: `0.164 ms` vs `0.256 ms`, **1.56x** faster
+      - Inner join 60M x 1M, vs PyTorch sort/search:
+        - A100: `3.667 ms` vs `8.563 ms`, **2.33x** faster
+        - H100: `1.924 ms` vs `5.484 ms`, **2.85x** faster
+      - Left outer join 60M x 1M, vs PyTorch sort/search:
+        - A100: `3.712 ms` vs `8.546 ms`, **2.30x** faster
+        - H100: `1.956 ms` vs `5.593 ms`, **2.86x** faster
+      - Semi join 60M x 1M, vs PyTorch sort/search:
+        - A100: `2.525 ms` vs `7.720 ms`, **3.05x** faster
+        - H100: `1.478 ms` vs `4.874 ms`, **3.30x** faster
+      - Inner join 60M x 15M, vs PyTorch sort/search:
+        - A100: `8.695 ms` vs `35.535 ms`, **4.09x** faster
+        - H100: `6.521 ms` vs `12.332 ms`, **1.89x** faster
+      - Group-by 100M `f64`, 16 groups, vs PyTorch:
+        - A100: `4.930 ms` vs `268.145 ms`, **54.38x** faster
+        - H100: `2.560 ms` vs `138.088 ms`, **54.15x** faster
+      - Group-by 100M, 100K Zipf groups, vs PyTorch:
+        - A100: `19.996 ms` vs `187.305 ms`, **9.37x** faster
+        - H100: `14.915 ms` vs `82.844 ms`, **5.56x** faster
+      - Group-by 50M, 10M groups, vs PyTorch:
+        - A100: `25.124 ms` vs `130.148 ms`, **5.18x** faster
+        - H100: `19.066 ms` vs `30.484 ms`, **1.60x** faster
+      - Multi-aggregate group-by 50M `i64`, 16 groups, vs PyTorch:
+        - A100: `2.472 ms` vs `175.308 ms`, **70.94x** faster
+        - H100: `1.284 ms` vs `102.145 ms`, **79.57x** faster
+      - TPC-H Q6 60M, vs CUB 12.8:
+        - A100: `0.810 ms` vs `1.431 ms`, **1.77x** faster
+        - H100: `0.542 ms` vs `1.072 ms`, **1.98x** faster
+      - TPC-H Q1 60M, vs PyTorch:
+        - A100: `5.547 ms` vs `239.722 ms`, **43.19x** faster
+        - H100: `3.322 ms` vs `189.063 ms`, **56.92x** faster
+      - TPC-H Q9 60M, vs PyTorch:
+        - A100: `4.651 ms` vs `27.960 ms`, **6.01x** faster
+        - H100: `2.623 ms` vs `21.379 ms`, **8.15x** faster
+      - Jagged-feature preprocessing 1M, vs PyTorch:
+        - A100: `0.489 ms` vs `3.496 ms`, **7.14x** faster
+        - H100: `0.291 ms` vs `2.666 ms`, **9.16x** faster
+      - DLPack zero-copy pipe, vs PyTorch:
+        - A100: `0.095 ms` vs `0.168 ms`, **1.78x** faster
+        - H100: `0.070 ms` vs `0.126 ms`, **1.80x** faster
+      - Exact L2 `FP32`, 1M x 128, Q=1, vs FAISS GPU:
+        - A100: `0.713 ms` vs `4.655 ms`, **6.52x** faster; Recall@10 `1.000` vs `1.000`
+        - H100: `0.331 ms` vs `3.698 ms`, **11.16x** faster; Recall@10 `1.000` vs `1.000`
+      - Exact L2 `FP32`, 1M x 128, Q=64, vs FAISS GPU:
+        - A100: `2.213 ms` vs `5.401 ms`, **2.44x** faster; Recall@10 `1.000` vs `1.000`
+        - H100: `0.932 ms` vs `4.086 ms`, **4.38x** faster; Recall@10 `1.000` vs `1.000`
+      - Exact L2 `FP16`, 1M x 128, Q=1024, vs FAISS GPU:
+        - A100: `8.178 ms` vs `21.986 ms`, **2.69x** faster; Recall@10 `1.000` vs `0.999609`
+        - H100: `5.047 ms` vs `19.719 ms`, **3.70x** faster; Recall@10 `1.000` vs `0.999902`
+      - Exact cosine `BF16`, 980K x 768, Q=64, vs PyTorch:
+        - A100: `2.038 ms` vs `3.552 ms`, **1.75x** faster; Recall@10 `1.000` vs `0.990625`
+        - H100: `1.277 ms` vs `2.422 ms`, **1.89x** faster; Recall@10 `1.000` vs `0.995313`
+      - IVF-PQ L2, 1M x 128, Q=64, vs FAISS GPU:
+        - A100: `0.340 ms` vs `0.499 ms`, **1.48x** faster; Recall@10 `0.165625` vs `0.165625`
+        - H100: `0.184 ms` vs `0.251 ms`, **1.37x** faster; Recall@10 `0.165625` vs `0.165625`
+      - IVF-PQ inner product, 1M x 128, Q=1024, vs FAISS GPU:
+        - A100: `0.921 ms` vs `2.751 ms`, **2.98x** faster; Recall@10 `0.100879` vs `0.100879`
+        - H100: `0.454 ms` vs `1.639 ms`, **3.61x** faster; Recall@10 `0.100879` vs `0.100879`
+      - Graph ANN, 1M x 128, Q=64, vs FAISS GPU CAGRA (not scored):
+        - A100: `0.537 ms` vs `0.465 ms`, Alien **1.15x slower** by medians (paired rival/Alien `0.867`, 95% CI `0.854-0.884`); Recall@10 `0.298438` vs `0.195312` (Active WIP)
+        - H100: `0.421 ms` vs `1.143 ms`, Alien 2.72x faster by medians (paired `3.32x`, wide 95% CI `1.93-5.70`); Recall@10 `0.309375` vs `0.185938`
   - **[`AlienDW-GPU`](designs/ml/alien-dw-gpu-design.md) (`sm_80`+`sm_90a`, `0` `.cu`/`.cuh` files, `76/76`
     0-spill PTX 7.8/8.5, `16/16` Gate-M split-alloc `compute-sanitizer` runs clean, `0/0/0/0` Layer-1+CUPTI
     Gate-Z in unified 3/3 cold-process passing runs per GPU, `78` public / `157` total Lean 4 proofs in
     [`bench/verify/dw_gpu/`](../bench/verify/dw_gpu/)):** In live CUB rival ABBA (`B=20`, `ITERS=30`,
     [`bench_dw_gpu_abba.cu`](../bench/dw/gpu/bench_dw_gpu_abba.cu); V1 verifies exact IDs and `<= 1e-4`
     normalized score error while the live suite verifies `max_delta == 0` canonical `fmaf` bit-exactness),
-    the Pure-Alien engine sweeps **8/8 (`100% #1`, all rows `BEATS_RIVAL_CI95`)** across both architectures:
+    an earlier four-workload capture (distinct from the 28-cell matrix above, with no raw JSON checked in for
+    these figures) reported `BEATS_RIVAL_CI95` on each row:
     **4/4** on A100 MIG `3g.20gb` (`R1` Filter 100M **1.16x** [`0.931` vs `1.084 ms`], `R4` GroupBy 100M
     **4.05x** [`4.874` vs `19.735 ms`; `3.01x-4.81x` across reruns], `R5` TPC-H Q6 60M **1.50x** [`0.875` vs
     `1.314 ms`], `V1` Exact FP32 1Mx128 Q1 **1.15x** [`0.830` vs `0.953 ms`]) and **4/4** on Hopper H100
@@ -1259,8 +1521,15 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     exact vector search) and Hopper H100 (`CI_lo >= 1.0106x`, `1.393x` 5-row general / `1.401x` 6-row
     geomean, up to `2.62x` on exact vector search and `1.76x` on radix sort). Pre-port CUDA C++ FAISS-GPU
     baselines ([`A100`](../bench/dw/gpu/results_a100_sm80.json) /
-    [`H100`](../bench/dw/gpu/results_h100_sm90a.json)) recorded **11.32x** FAISS exact FP32 on H100
-    (`0.331 ms`) and **1.83x** FP16 Q1024; FAISS-GPU re-certification via rewired
+    [`H100`](../bench/dw/gpu/results_h100_sm90a.json)) are historical and recorded these relative results:
+    - vs FAISS exact FP32 on A100: **9.88x** faster.
+    - vs FAISS exact FP32 on H100: **11.32x** faster (`0.331 ms`).
+    - vs FAISS FP16 Q1024 on A100: **1.39x** faster.
+    - vs FAISS FP16 Q1024 on H100: **1.83x** faster.
+    - vs CUB filter and TPC-H Q6 on both GPUs: slower in that pre-port engine; the 28-cell matrix above
+      supersedes it.
+
+    FAISS-GPU re-certification via rewired
     [`bench_dw_gpu_vs_faiss.cu`](../bench/dw/gpu/bench_dw_gpu_vs_faiss.cu) is tracked in Section 10 of
     [`alien-dw-gpu-design.md`](designs/ml/alien-dw-gpu-design.md).
   - **[`AlienServe-Scale TP=2`](designs/ml/alien-serve-scale-design.md) (`2x A100-80GB`, zero-NCCL P2P +
@@ -2002,8 +2271,8 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 
 Generated by [`bench/gen_stdlib_verif_charts.aln`](../bench/gen_stdlib_verif_charts.aln) from
 [`bench/stdlib_summary.json`](../bench/stdlib_summary.json) (equal-suite geometric mean of
-`rival_time / alien_time` across **38** of 44 checked-in non-pillar core `bench/*/results.json` stdlib
-suites, with 6 skipped schemas, plus exact geometric means of dedicated production C/C++ library suites;
+`rival_time / alien_time` across **38** of 45 checked-in non-pillar core `bench/*/results.json` stdlib
+suites, with 7 skipped schemas, plus exact geometric means of dedicated production C/C++ library suites;
 the 112 scientific and engineering suites live in
 [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):
 
@@ -2013,21 +2282,26 @@ the 112 scientific and engineering suites live in
 </p>
 
 - **Language baselines (equal-suite geometric mean):**
-  - Fastest eligible native rival per workload: **2.118x** suite geomean (**2.143x** workload geomean). Alien leads on `34/34` suite averages and `159/161` workloads. See [the two trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
+  - Fastest eligible native rival per workload: **2.116x** suite geomean (**2.142x** workload geomean). Alien leads on `34/34` suite averages and `159/161` workloads. See [the two trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
     - [Network and archive round trips](../bench/netarch/README.md): Alien leads on five of six medians. TAR leads `libarchive` (`1.261x`); DNS trails C (`0.955x`, Active WIP).
-  - C and native command-line tools: **2.164x** (`34/34` suites, `147/149` workloads, `2.194x` workload geomean).
+  - C and native command-line tools: **2.163x** (`34/34` suites, `147/149` workloads, `2.194x` workload geomean).
     - The C group includes the [Bzip2 and XZ command-line tools](../bench/bzip2_xz/README.md). The [query suite](../bench/query/README.md) scores `2.105x` with exact hashes and `2.058x` when the faster valid GNU diff patch on `diff-20pct` is included.
-  - Rust `-O`: **2.293x** (`20/20` suites, `87/87` workloads, `2.448x` workload geomean).
-  - Go: **4.022x** (`32/32` suites, `140/140` workloads, `4.218x` workload geomean).
-  - Node V8: **12.262x** (`30/30` suites, `126/126` workloads, `12.851x` workload geomean).
+  - Rust `-O`: **2.292x** (`20/20` suites, `87/87` workloads, `2.447x` workload geomean).
+  - Go: **4.020x** (`32/32` suites, `140/140` workloads, `4.216x` workload geomean).
+  - Node V8: **12.252x** (`30/30` suites, `126/126` workloads, `12.843x` workload geomean).
     - The Wasm component uses wall time, including Node startup. It does not measure steady-state execution alone.
-  - Python and its libraries: **20.620x** (`35/35` suites, `156/159` raw medians in `stdlib_summary.json`, `15.347x` workload geomean; in [FFT and linear algebra](../bench/linalg_fft/README.md), Alien leads NumPy cleanly on `7/11` workloads, with `gemm_256_8c` at parity/Active WIP alongside the other three dense GEMMs against OpenBLAS; giving every rival across all refreshed suites its faster old-or-new time moves headline geomeans by `< 1%`: `2.118x -> 2.115x` best native, `20.620x -> 20.466x` Python).
+  - Python and its libraries: **20.611x** across suites.
+    - Alien leads on `35/35` suite averages and `156/159` raw workload medians. The workload geometric mean is `15.343x`.
+    - In [FFT and linear algebra](../bench/linalg_fft/README.md), Alien leads NumPy cleanly on `7/11` workloads. All four dense GEMMs remain Active WIP against OpenBLAS, including `gemm_256_8c`, a narrow lead treated as parity.
 - **Production library baselines:**
   - OpenSSL `3.5.9`: **1.56x** across 27 workloads.
   - Image codecs: **1.43x** in the [stdlib summary](../bench/stdlib_summary.json) across 23 [exploratory rows](../bench/media/results.json). The [media guide](../bench/media/README.md) reports its matched-arm comparison separately.
   - `libyuv`: **1.24x** across five 1080p camera stages.
   - `JUCE 8.0.6`: **1.73x** across four M4 Pro audio graphs.
-  - C `libicu`: **2.35x** across six Unicode 16.0 operations.
+  - [ICU 67.1](../bench/xlang/README.md#unicode-rows): **2.61x** across six Unicode workloads.
+  - [Frame decoding](../bench/xlang/README.md#frame-decode-results) includes process startup and is separate from the standard library aggregate:
+    - LZ4: **1.061x** vs `liblz4`, with JSON near parity (Active WIP).
+    - Zstandard: **0.902x** vs `libzstd`, trailing on all three JSON inputs and two binary inputs (Active WIP).
 
 - **Certified CDCL SAT
   ([`bench/sat/`](https://github.com/alienlang/alien-sci/blob/main/bench/sat/README.md),
@@ -2475,7 +2749,7 @@ Erlang's `38 KB` `.beam` artifact is bytecode requiring the full BEAM VM rather 
 
 ## 8. AlienBrowser Benchmarks (AML vs Legacy & 5-Engine Scorecard)
 
-Measured across 12 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card / ~1,000-node interactive page, `1280x720` RGBA; full baselines in [`bench/browser/README.md`](../bench/browser/README.md)):
+The [Linux benchmarks](../bench/browser/README.md) use a 200-card page and a `1280x720` RGBA surface on AMD EPYC Genoa. The five-engine scorecard covers 12 interleaved rounds. A separate 60-run test compares binary AML with HTML inside AlienBrowser.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-1-light.svg"><img src="assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
@@ -2489,19 +2763,26 @@ Measured across 12 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-car
   - Rust: `242 us` and `32 us`.
   - Bun JSC: `1,341 us` and `106 us`.
   - Node V8: `1,720 us` and `207 us`.
-- **Binary AML vs legacy HTML in AlienBrowser:** Binary AML parses faster, but layout, paint and first-frame latency remain **Active WIP (optimization in progress)**. Phases are measured separately.
-  - Parse and audit: `22 us` vs `50 us`.
-  - Layout: `39 us` vs `19 us`.
-  - Paint: `108 us` vs `90 us`.
-  - Cold first frame: `212 us` vs `180 us`.
+- **Binary AML vs HTML in AlienBrowser:** The runner checks identical commands and pixels before timing. Each stage is timed separately.
+  - First visible frame: **156 us** vs `181 us` (**1.16x faster**). Binary AML finished first in all 60 pairs.
+  - Scope: a fresh document from memory in a warm process. Only visible content is drawn. This excludes network fetch, startup and full session loading.
+  - Decode or parse and audit: `22 us` vs `48 us`, including CSS processing and a grid adapter on the HTML path.
+  - Grid layout: `23 us` for both.
+  - Reused-buffer paint: `91 us` vs `92 us` (parity).
+  - Gzipped page: `1,246 B` vs `929 B` (**Active WIP (optimization in progress)**).
+  - Text AML parse and audit (unpaired): `76 us` vs `48 us` for HTML (**Active WIP (optimization in progress)**).
 - **Tab recycle:** The 20-domain AlienOS reference model recycles an idle slot in `9 us` and drains a loaded slot in `15 us`. Process and VM teardown are different operations.
-- **Sandboxed reactive updates:** `AMLV1` takes `54 ns` and `JBC` takes `86 ns`. Node V8 takes `289 ns` and Bun JSC takes `488 ns`. The native C and Rust loops are not sandboxed.
+- **Sandboxed reactive updates (12-round scorecard):** The native C and Rust loops are not sandboxed.
+  - AlienBrowser: `54 ns` for `AMLV1` vs `86 ns` for `JBC`.
+  - Node V8: `289 ns`.
+  - Bun JSC: `488 ns`.
 - **Earlier device tests:** The [virtual Apple M4 Pro comparison](../bench/browser/README.md) measures time to first render against `WKWebView`, not the Linux AML-vs-HTML workload.
 - **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB):
   - **AlienBrowser (`-O2`):** **3.27 ms** (`3,083 us` H3 + `191 us` frame = `3,274 us`, H3 loopback snapshot)
   - **Result:** Full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame
-- **Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile):
-  - **AlienBrowser (`-O2`):** **1 us** layout / **8 us** E2E (**125,000 live DOM+pixel updates/sec**)
+- **`AMLP1` update (60-run test):** The **7 us** estimate adds two separate measurements, not one end-to-end update.
+  - Apply a `30 B` heading patch and update layout: `1 us`.
+  - Repaint one dirty tile after a click: `6 us`.
 - **7 Stripped Zero-Import Wasm32 Profiles & Native Mobile AOT:**
   - **[Wasm32 modules](../bench/browser/results.json)** (`gzip -9 -n`, zero imports, excluding fonts and demo content):
     - Lean Web: `312.9 KiB`.

@@ -28,7 +28,7 @@ It runs **two document tiers** over one shared, formally verified security core 
 
 ## Benchmarks: AML vs Legacy & 5-Engine Scorecard
 
-The [Linux results](../bench/browser/results.json) report 12 pinned rounds on a 192-vCPU AMD EPYC Genoa host. The interactive page has 200 cards (about 1,000 nodes) and a `1280x720` RGBA surface. See the [benchmark guide](../bench/browser/README.md) for all five engines and the separate device tests.
+The [Linux results](../bench/browser/results.json) separate the 12-round five-engine scorecard from a later 60-run comparison of AML and HTML on AMD EPYC Genoa. See the [benchmark guide](../bench/browser/README.md) for the protocols and separate device tests.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-1-light.svg"><img src="assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
@@ -39,19 +39,27 @@ The [Linux results](../bench/browser/results.json) report 12 pinned rounds on a 
 
 ### AML-Native vs Legacy Web (Same 200-Card Interactive Page)
 
-- **Wire Size (raw):**
-  - **AML Binary (`.amlb` v2 / `AMLP1`):** **5,748 B** (`AMLP1`: **30 B**)
-  - **AML Text (`.aml`):** 18,478 B
-  - **Legacy (`HTML5+CSS4+JS`):** 20,041 B
-  - **AML Advantage:** **3.49x smaller** than HTML+CSS
-- **Parse and security audit:** Binary AML took `22 us`, compared with `50 us` for legacy HTML and `161 us` for text AML.
-- **Layout, paint and cold load:** Binary AML trails the legacy path on all three measures (**Active WIP**). The independent phase medians do not add up to an end-to-end measurement.
-  - Grid layout: `39 us` vs `19 us`.
-  - Full-fidelity paint: `108 us` vs `90 us`.
-  - Cold first frame: `212 us` vs `180 us`.
-- **Live updates:** A `30 B` patch took `1 us` through incremental layout and `8 us` through repaint. The dirty tile alone took `7 us`.
-- **Tab recycling:** The `os.ref` model took `9 us` to recycle an idle slot and `15 us` to drain and recycle a slot with two queued frames. The other engines measure process or VM teardown, not slot recycling.
-- **Reactive handler:** `AMLV1` took `54 ns`, `JBC` took `86 ns` and the AST interpreter took `76 us`. The [five-engine comparison](benchmarks.md#8-alienbrowser-benchmarks-aml-vs-legacy--5-engine-scorecard) separates sandboxed execution from native loops.
+The runner checks that both paths produce identical drawing commands and `1280x720` RGBA pixels. The timed HTML adapter restores the five-column grid. HTML starts with a static click count; AML evaluates a binding.
+
+- **First visible frame:** Binary AML takes **156 us** vs `181 us` for HTML (**1.16x faster**) across 60 paired runs.
+  - Each load starts with a fresh document in memory and a warm process. It draws only the viewport, not a full `BrowserSession` load.
+  - The runner times the frame directly, not by adding the stage medians.
+- **Separate stages (binary AML vs HTML):**
+  - Decode or parse and audit: `22 us` vs `48 us`.
+  - Grid layout: `23 us` for both.
+  - Reused-buffer paint: `91 us` vs `92 us` (parity).
+  - Text AML parse and audit (unpaired): `76 us` vs `48 us` for HTML (**Active WIP (optimization in progress)**).
+- **Wire size:**
+  - Raw `.amlb` v2: **5,748 B** vs `20,097 B` for HTML and CSS (**3.50x smaller**).
+  - Gzipped `.amlb` v2: `1,246 B` vs `929 B` for HTML and CSS (**Active WIP (optimization in progress)**).
+  - Text `.aml`: `18,478 B` raw, `910 B` gzipped.
+- **Live updates:** The **7 us** estimate combines separate operations, not a timed end-to-end update.
+  - Applying a `30 B` `AMLP1` heading patch and updating layout takes `1 us`.
+  - Repainting one dirty tile after a click takes `6 us`.
+- **Reactive handlers (unpaired):**
+  - `AMLV1`: `60 ns` vs `94 ns` for `JBC`.
+  - The AST interpreter takes `92 us` on the same loop.
+- **Tab recycling ([earlier five-engine scorecard](benchmarks.md#8-alienbrowser-benchmarks-aml-vs-legacy--5-engine-scorecard)):** The `os.ref` model took `9 us` to recycle an idle slot and `15 us` to drain and recycle a slot with two queued frames. The other engines measure process or VM teardown, not slot recycling.
 
 ---
 
@@ -63,11 +71,11 @@ The [Linux results](../bench/browser/results.json) report 12 pinned rounds on a 
   - **Web Security Policies:** Fetch CORS/preflight + CORP + W3C SRI `sha256`, monotonic CSP Level 3 + `nosniff` + downgrade-safe `Referrer-Policy`, one-shot `CAP_DOWNLOAD` quarantine, and zero ambient authority (`(caps none)` grants zero network, cookies, or storage).
 - **AML (`.amlb` v2 / `AMLP1`) & Legacy:**
   - **Pure Modules (`--caps none --strict-types`):** [`aml_ast.aln`](../lib/browser/aml_ast.aln), [`aml_sexp.aln`](../lib/browser/aml_sexp.aln), [`aml_parse.aln`](../lib/browser/aml_parse.aln), [`aml_bin_enc.aln`](../lib/browser/aml_bin_enc.aln), [`aml_bin.aln`](../lib/browser/aml_bin.aln), [`aml_patch.aln`](../lib/browser/aml_patch.aln), [`aml_style.aln`](../lib/browser/aml_style.aln), [`css_parse.aln`](../lib/browser/css_parse.aln), [`legacy_html.aln`](../lib/browser/legacy_html.aln)
-  - **Binary Format & Streaming:** Canonical `.amlb` v1/v2 binary slab (fused decode+audit in `22 us`) and `30 B` `AMLP1` live-patch streaming with strict capability non-escalation.
+  - **Binary Format & Streaming:** Canonical `.amlb` v1/v2 binary slab (`22 us` for v2 decode followed by the full security audit) and `30 B` `AMLP1` live-patch streaming with strict capability non-escalation.
   - **Legacy Sanitization:** XSS-sanitized HTML5 and CSS4 (`flex-wrap`, `sticky`/`fixed`, `@media`, GET/POST forms).
 - **Sandboxed Execution:**
   - **Pure Modules (`--caps none --strict-types`):** [`aml_vm.aln`](../lib/browser/aml_vm.aln), `js_vm.aln`, `js_compile.aln`, [`wasm_plugin.aln`](../lib/browser/wasm_plugin.aln)
-  - **Formal & Runtime Guarantees:** O(N) static bytecode verifier, transactional `AMLV1` rollback, flat-register `JBC` JS compiler with Lean-verified O(1) `OP-LOOP-ADD1` closed-form fusion (`86 ns` JBC / `54 ns` AMLV1), bounded JS Array methods + `CAP_STORAGE`-mediated `localStorage`, `CAP_WASM` zero-import sandbox
+  - **Formal & Runtime Guarantees:** O(N) static bytecode verifier, transactional `AMLV1` rollback, flat-register `JBC` JS compiler with Lean-verified O(1) `OP-LOOP-ADD1` closed-form fusion (`86 ns` JBC vs `54 ns` AMLV1 in the earlier five-engine scorecard), bounded JS Array methods + `CAP_STORAGE`-mediated `localStorage`, `CAP_WASM` zero-import sandbox
 - **Layout, Text, Paint, A11y & Media:**
   - **Pure Modules (`--caps none --strict-types`):** `layout.aln`,
     [`text_engine.aln`](../lib/browser/text_engine.aln), [`paint.aln`](../lib/browser/paint.aln),

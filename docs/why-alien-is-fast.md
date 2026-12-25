@@ -456,11 +456,18 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 
 - **3-tier lazy zero-import Wasm32 & zero-overdraw rendering:**
   - The [Lean Web module](../bench/browser/results.json) is `312.9 KiB` gzipped (`730.7 KiB` raw). It has no imports and loads the image decoder separately.
-  - Binary AML decode and audit take `22 us`, including CRC-32 checks. An incremental `AMLP1` layout takes `1 us`.
-  - `BandTemplate` zero-overdraw compositor + lazy `GlyphAtlas`; strip-scroll back-buffer blitting in 1 MiB scoped-arena strips + `quiesce-nursery` (**0.00 MB** soak drift); flat-register `JBC` JS loop fusion (**86 ns**).
+  - Binary AML decode and audit, including CRC-32 checks, take `22 us` vs `48 us` for HTML parsing, CSS processing and audit.
+  - Applying an `AMLP1` heading patch and updating layout takes `1 us`.
+  - `BandTemplate` zero-overdraw compositor + lazy `GlyphAtlas`; strip-scroll back-buffer blitting in 1 MiB scoped-arena strips + `quiesce-nursery` (**0.00 MB** soak drift).
 - **Verified results ([`bench/browser/results.json`](../bench/browser/results.json)):**
-  - Full-fidelity 720p paint: **108 us** with a reused buffer (`2.15x` C11, `2.24x` Rust). A dirty tile takes **7 us**.
-  - Within AlienBrowser, binary AML trails legacy HTML on layout, paint and the cold first frame (`212 us` vs `180 us`, Active WIP). See the [phase breakdown](benchmarks.md#8-alienbrowser-benchmarks-aml-vs-legacy--5-engine-scorecard).
+  - [Matched first frame](benchmarks.md#8-alienbrowser-benchmarks-aml-vs-legacy--5-engine-scorecard): binary AML takes **156 us** vs `181 us` for HTML (**1.16x faster**). Both draw the same viewport from memory in a warm process, not a full session load.
+  - Both paths lay out the same grid in `23 us`.
+  - Painting identical pixels takes `91 us` vs `92 us` (parity).
+  - Earlier five-engine scorecard, full-fidelity 720p paint with a reused buffer: **108 us**.
+    - **2.15x** faster than C11.
+    - **2.24x** faster than Rust.
+    - Dirty-tile repaint: **7 us**.
+    - Flat-register `JBC` reactive loop with fusion: **86 ns**.
   - Virtual Apple M4 Pro host, 72 paired ABBA trials vs `WKWebView` (all 6/6 pages): **72/72** cold wins (**21.1x-23.2x**
     faster) and **72/72** warm wins (**1.80x-2.24x** faster, `4.55-5.14 ms` vs `8.60-10.53 ms`);
     physical Samsung Galaxy S23 (Snapdragon 8 Gen 2, Android 17 `arm64-v8a` 16 KiB-aligned Bionic PIE)
@@ -623,9 +630,10 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     (`12.28 ms`, **1.12x** C11 / **1.88x** OCaml), `Queens` (`6.08 ms`, **1.09x** C11 / **1.37x** Rust /
     **2.57x** OCaml), `DeltaBlue` (`6.12 ms`, **1.04x** C11 / **1.22x** C++ / **1.64x** Rust / **3.18x**
     OCaml), and `Richards` (`3.58 ms`, **1.02x** C11 / **1.04x** C++ / **2.09x** OCaml).
-- **[Cross-language benchmarks](../bench/xlang/README.md):** These historical measurements include process startup and input reads. Both runs predate later library changes and do not measure the current source.
-  - [Core workloads](../bench/xlang/results.json): Alien had the lowest median on all eight. The seven-round run used CPU 36 under high host load.
-  - [Unicode](../bench/xlang/results_unicode.json): Alien led ICU 67.1 on six workloads with a **2.353x** geometric mean. The 11-round run allowed CPUs 0-165 rather than pinning to one CPU.
+- **[Cross-language benchmarks](../bench/xlang/README.md):** Each capture includes process startup and input reads.
+  - [Historical core workloads](../bench/xlang/results.json): Alien had the lowest median on all eight. The seven-round run used CPU 36 under high host load and predates later library changes.
+  - [Unicode](../bench/xlang/results_unicode.json): Alien led ICU 67.1 on all six workloads with a **2.605x** geometric mean in 11 rounds on CPU 100.
+  - [Frame decode](../bench/xlang/README.md#frame-decode-results): LZ4 JSON was near parity, and Zstandard trailed on JSON at all three levels (Active WIP).
 - **Irregular pointer-chasing and data-dependent indirect indices:**
   - **Certified CDCL SAT
     ([`bench/sat`](https://github.com/alienlang/alien-sci/blob/main/bench/sat/README.md)) &
@@ -635,8 +643,8 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     **1.48x** faster than Go `138.27 ms`, **2.77x** Node.js `259.11 ms`, **47.06x** Python `4,399.12 ms`),
     and on AMD EPYC Genoa [`bench/u64`](../bench/u64/results.json) (GCC 15.2.1 / Clang 23.1.3 `-O3 -march=x86-64-v3`, 7
     interleaved trials on CPU 172, with a separate three-trial reference run), Alien leads both compilers on all six medians. See the [individual kernel results](benchmarks.md).
-  - **Core stdlib & SciComp domain suites (`bench/*/results.json`, 44 checked-in non-pillar core suites; 112 scientific and engineering suites live in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci); *Active WIP*):**
-    - **Aggregated core coverage:** The [generator](../bench/gen_stdlib_summary.aln) includes 38 of the 44 non-pillar suites. See the [language breakdown](benchmarks.md) and [workload exceptions](#core-benchmark-gaps).
+  - **Core stdlib & SciComp domain suites (`bench/*/results.json`, 45 checked-in non-pillar core suites; 112 scientific and engineering suites live in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci); *Active WIP*):**
+    - **Aggregated core coverage:** The [generator](../bench/gen_stdlib_summary.aln) includes 38 of the 45 non-pillar suites. See the [language breakdown](benchmarks.md) and [workload exceptions](#core-benchmark-gaps).
     - **Other suite geometric means against the fastest eligible native rival per workload:**
       - [JSON Schema](../bench/jsonschema/results.json): `1.329x`.
       - [Datalog](../bench/datalog/results.json): `4.114x`.
@@ -651,7 +659,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
         - JSONPath slowed from `21.67 ms` to `46.85 ms` between captures, despite retaining the lowest median.
       - [Regex, CSV and templates](../bench/regcsv/README.md): `2.310x`.
       - [Wire formats](../bench/wire/README.md): `1.463x`.
-      - [HTTP/2 and WebSocket](../bench/h2_ws/README.md): `1.160x` by wall time, compared with `2.082x` for the codecs alone.
+      - [HTTP/2 and WebSocket](../bench/h2_ws/README.md): `1.136x` by wall time, compared with `2.021x` for the codecs alone. WebSocket wall times overlap with Rust (Active WIP).
       - [HTML5](../bench/html5/README.md): `2.012x`. The Alien and C timing ranges overlap on `query`.
       - [Raft](../bench/raft/README.md): `1.469x` vs Go for the `commit100k` kernel. Alien took `55.96 ms` in the kernel and `174.18 ms` end to end.
       - [Bzip2 and XZ](../bench/bzip2_xz/README.md): `1.950x` vs the system tools, including shell redirection. The prior run used a different host and huge-page policy.
