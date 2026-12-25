@@ -4,7 +4,8 @@
           mul-div limit-of tighten-below delta-bp fmt-bp median row-limit budget-of profile-metrics load-budgets budgets-from-text validate-budgets emit-budgets
           build-rows make-row scale-budget scale-limit median-scale-id mc-t1-p verdict-at gate1-limit ratchet-value load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage baseline-examples-scope-err has-ext-loc-metric-p shared-ext-loc-metric-p baseline-ext-scope-err
           check-budget-diff check-budget-diff-files check-workloads check-workloads-meta check-workloads-complete check-orphans strict-check
-          ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet scan-cat-reg-strs empty-cat-bkts catalog-reg-enrolls-id-p catalog-scan-self-test)
+          ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet scan-cat-reg-strs empty-cat-bkts catalog-reg-enrolls-id-p catalog-scan-self-test
+          cov-any-trigger-p cov-push-deletion-errs cov-gate-errs cov-check-gate cov-run-self-test)
   (import sh :as sh)
   (import str :as s)
   (import sjson :as js)
@@ -912,4 +913,155 @@
                                        path tmp expect (at tools 2) (at tools 3) (at tools 4)) ""))) (progn (if (sh/exists-p tmp) (sh/rm-rf tmp) nil) (at r 0)))))))
   ;; Shell body for swap-budgets: verifies non-symlink and expected digest using explicit tool paths before mv.
   (def- swap-shim () -> str
-    "f=$1; n=$2; e=$3; sha=$4; cut=$5; mv=$6; if [ -L \"$f\" ]; then exit 4; fi; if [ -e \"$f\" ]; then [ -f \"$f\" ] || exit 4; h=$(\"$sha\" < \"$f\" | \"$cut\" -d' ' -f1); else h=MISSING; fi; [ \"$h\" = \"$e\" ] || exit 3; \"$mv\" -f -- \"$n\" \"$f\""))
+    "f=$1; n=$2; e=$3; sha=$4; cut=$5; mv=$6; if [ -L \"$f\" ]; then exit 4; fi; if [ -e \"$f\" ]; then [ -f \"$f\" ] || exit 4; h=$(\"$sha\" < \"$f\" | \"$cut\" -d' ' -f1); else h=MISSING; fi; [ \"$h\" = \"$e\" ] || exit 3; \"$mv\" -f -- \"$n\" \"$f\"")
+  ;; ===========================================================================
+  ;; Benchmark coverage pre-commit / pre-push hook policy (fail-closed)
+  ;; ===========================================================================
+  ;; Benchmark coverage gate files whose deletion is always rejected.
+  (def- cov-protected-paths () -> (list str)
+    (list "bench/perf_guard/coverage_manifest.sexp" "tools/scripts/check_perf_guard_coverage.aln"
+          "tools/scripts/perf_guard/coverage.aln" "tools/scripts/perf_guard_verdict.aln"))
+  ;; True when any changed path in `paths` can affect bench/<suite>/ coverage, including the 7 non-bench/ frozen-shared workload sources and verdict hook module (zero overhead on unrelated edits).
+  (def cov-any-trigger-p ((paths (list str))) -> bool
+    (cond
+      ((null paths) nil)
+      ((or (s/starts-with (car paths) "bench/")
+           (member-str (car paths)
+             (list "bench/perf_guard/coverage_manifest.sexp" "tools/scripts/perf_guard/catalog.aln"
+                   "tools/scripts/perf_guard/coverage.aln" "tools/scripts/check_perf_guard_coverage.aln"
+                   "tools/scripts/perf_guard_verdict.aln"
+                   "examples/audio_rt/studio/opus_audition_wasm.aln" "lib/db_mobile/profile_core_native.aln"
+                   "examples/games/hyperion_3d/hyperion_3d_wasm.aln" "lib/ml_mobile/kernels_q8.aln"
+                   "examples/alienpic/playground/backend_wasm.aln" "examples/alienpic/mvc/touch_app.aln"
+                   "examples/web/starter_api.aln")))
+       t)
+      (t (cov-any-trigger-p (cdr paths)))))
+  ;; Prepend one error per protected coverage gate path found in `dels`.
+  (def- cov-del-loop ((prot (list str)) (dels (list str)) (errs (list str))) -> (list str)
+    (if (null prot) errs
+      (cov-del-loop (cdr prot) dels (if (member-str (car prot) dels) (cons (cat "forbidden deletion of " (car prot)) errs) errs))))
+  ;; Reject deletion of any benchmark coverage manifest or gate file, prepending errors onto `errs`.
+  (def cov-push-deletion-errs ((dels (list str)) (errs (list str))) -> (list str) (cov-del-loop (cov-protected-paths) dels errs))
+  ;; Collect `"  - "` diagnostic lines from `check_perf_guard_coverage.aln` stderr, newest first.
+  (def- cov-diag-loop ((lines (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null lines) acc)
+      ((s/starts-with (car lines) "  - ")
+       (cov-diag-loop (cdr lines) (cons (cat "perf-guard-coverage: " (sub (car lines) 4 (len (car lines)))) acc)))
+      (t (cov-diag-loop (cdr lines) acc))))
+  ;; Turn one trusted `check_perf_guard_coverage.aln` run into errors; only exit 0, one complete PASS line matching `label`, and no failure output pass.
+  (def cov-gate-errs ((label str) (rc i64) (out str) (err str)) -> (list str)
+    (let ((diags (cov-diag-loop (s/split-lines err) nil)) (pfx (cat "[PASS] check_perf_guard_coverage (" label "): ")))
+      (cond
+        ((pairp diags) diags)
+        ((and (fx= rc 0) (s/starts-with out pfx) (fx> (len out) (len pfx))
+              (fx>= (at out (len pfx)) 48) (fx<= (at out (len pfx)) 57)
+              (s/contains out " bench directories: catalog=") (s/ends-with out "\n")
+              (fx= (string-find out "\n" 0) (fx- (len out) 1)) (not (s/contains err "[FAIL]")))
+         nil)
+        (t (list (cat "perf-guard-coverage: trusted gate failed (exit " (str rc) "): " (s/trim (cat out "\n" err))))))))
+  ;; Classify one git path listing result as `"present"`, `"absent"`, or `"error"`.
+  (def- cov-listing-state ((r (vec any))) -> str
+    (cond ((not (fx= (at r 0) 0)) "error") ((fx> (len (s/trim (at r 1))) 0) "present") (t "absent")))
+  ;; State of `path` in staged index (`rev == ""`) or commit `rev`: `"present"`, `"absent"`, or `"error"`.
+  (def- cov-path-state ((rev str) (path str)) -> str (!io !fs-ro !exec !try)
+    (cov-listing-state
+      (sh/exec-cmd (if (fx> (len rev) 0)
+                     (list "git" "-c" "core.hooksPath=/dev/null" "ls-tree" "--" rev path)
+                     (list "git" "-c" "core.hooksPath=/dev/null" "ls-files" "--cached" "--" path)) "")))
+  ;; Resolves trusted `alien-run` executable path (honoring ALIEN_TRUSTED_RUN installed outside working tree).
+  (def- cov-resolve-run ((repo-cwd str)) -> str (!io !fs-ro !exec !try)
+    (let ((env-r (sh/getenv-or "ALIEN_TRUSTED_RUN" "")))
+      (cond ((and (fx> (len env-r) 0) (sh/exec-p env-r)) env-r)
+            ((sh/exec-p (cat repo-cwd "/build/alien-run")) (cat repo-cwd "/build/alien-run")) (t "alien-run"))))
+  ;; Constructs isolated PATH for trusted coverage gate execution.
+  (def- cov-trusted-path ((repo-cwd str) (run-abs str)) -> str (!io !exec !try)
+    (let ((tdir (sh/getenv-or "ALIEN_TRUSTED_BIN_DIR" "")))
+      (if (fx> (len tdir) 0) (cat tdir ":/usr/bin:/bin")
+        (cat (sh/dirname run-abs) ":" repo-cwd "/build:" (sh/getenv-or "PATH" "/usr/bin:/bin")))))
+  ;; Extracts trusted `lib/*.aln`, `check_perf_guard_coverage.aln`, and `perf_guard/coverage.aln` from `trusted-sha` into a private 0700 temp dir and runs the gate against `--staged` or `--rev <rev>`.
+  (def- cov-run-trusted ((trusted-sha str) (rev str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let ((td (sh/mktemp-dir "prepush-cov-")))
+      (if (not (stringp td)) (vec 1 "" "cannot create a temporary directory (check TMPDIR)")
+        (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 "."))
+               (run-abs (cov-resolve-run repo-cwd)) (path-val (cov-trusted-path repo-cwd run-abs))
+               (tf (cat td "/trusted.tar")) (sc "tools/scripts/check_perf_guard_coverage.aln")
+               (aenv (list (cons "GIT_LITERAL_PATHSPECS" nil) (cons "GIT_GLOB_PATHSPECS" nil)
+                           (cons "GIT_NOGLOB_PATHSPECS" nil) (cons "GIT_ICASE_PATHSPECS" nil)))
+               (ra (sh/exec-env aenv (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf
+                                           trusted-sha "--" ":(glob)lib/*.aln" sc "tools/scripts/perf_guard/coverage.aln") ""))
+               (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") ra))
+               (args (if (fx= (len rev) 0) (list "--staged") (list "--rev" rev)))
+               (rr (if (fx= (at rx 0) 0)
+                     (sh/exec-in-dir repo-cwd (list (cons "PATH" path-val))
+                                     (append (list run-abs "--lib-dir" (cat td "/lib") (cat td "/" sc)) args) "")
+                     (vec 1 "" (cat "cannot archive " sc " from trusted ref " trusted-sha " (run 'git fetch origin'): " (at rx 2)))))
+               (_rm (sh/rm-rf td)))
+          rr))))
+  ;; Fail-closed benchmark coverage gate over staged index (`rev == ""`) or committed tree `rev`, running the gate strictly from `trusted-sha` (never candidate working tree or `<head>`). Also triggers on any deletion or move (`del-paths` non-empty) so moving or removing any bound workload source anywhere in the repo cannot bypass coverage.
+  (def cov-check-gate ((trusted-sha str) (rev str) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+    (let ((e0 (cov-push-deletion-errs del-paths errs))
+          (mf "bench/perf_guard/coverage_manifest.sexp") (sc "tools/scripts/check_perf_guard_coverage.aln"))
+      (if (not (or (pairp del-paths) (cov-any-trigger-p all-paths))) e0
+        (let ((st-mf (cov-path-state rev mf)) (st-tr-mf (cov-path-state trusted-sha mf)) (st-tr-sc (cov-path-state trusted-sha sc)))
+          (cond
+            ((or (equal st-mf "error") (equal st-tr-mf "error") (equal st-tr-sc "error"))
+             (cons "perf-guard-coverage: git cannot inspect coverage manifest or trusted gate (fail-closed)" e0))
+            ((and (equal st-mf "absent") (equal st-tr-mf "absent") (equal st-tr-sc "absent")) e0)
+            ((equal st-tr-sc "absent")
+             (cons "perf-guard-coverage: missing tools/scripts/check_perf_guard_coverage.aln on trusted ref (fail-closed)" e0))
+            ((equal st-mf "absent")
+             (cons "perf-guard-coverage: missing bench/perf_guard/coverage_manifest.sexp (fail-closed; rebase onto origin/main)" e0))
+            (t (let ((rr (cov-run-trusted trusted-sha rev)))
+                 (append (cov-gate-errs (if (fx= (len rev) 0) "staged" rev) (at rr 0) (at rr 1) (at rr 2)) e0))))))))
+  ;; True when trusted coverage gate reached a verdict (pass or violations) rather than failing to run, inspect, or locate manifest/gate files.
+  (def- cov-ran-p ((errs (list str))) -> bool
+    (cond
+      ((null errs) t)
+      ((or (s/starts-with (car errs) "perf-guard-coverage: trusted gate failed")
+           (s/starts-with (car errs) "perf-guard-coverage: git cannot inspect")
+           (s/starts-with (car errs) "perf-guard-coverage: missing "))
+       nil)
+      (t (cov-ran-p (cdr errs)))))
+  ;; Self-test of benchmark coverage hook policy, output parser, and trusted-snapshot runs against `head` and the index.
+  (def cov-run-self-test ((head str)) -> bool (!io !fs-ro !fs !exec !try)
+    (let* ((ok "[PASS] check_perf_guard_coverage (staged): 73 bench directories: catalog=21 (6 runtime)\n")
+           (z "0000000000000000000000000000000000000000") (mt "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+           (b (list "bench/zstd/z.c")) (pl (list "lib/str.aln"))
+           (miss-tr (cov-check-gate mt head nil b nil))
+           (miss-mf (cov-check-gate head mt nil b nil))
+           (rl (sh/exec-cmd (list "/usr/bin/env" "GIT_LITERAL_PATHSPECS=1" "/usr/bin/env" "-u" "GIT_LITERAL_PATHSPECS" "-u" "GIT_GLOB_PATHSPECS"
+                                  "-u" "GIT_NOGLOB_PATHSPECS" "-u" "GIT_ICASE_PATHSPECS" "git" "-c" "core.hooksPath=/dev/null" "ls-files" "--" ":(glob)lib/*.aln") "")))
+      (and (cov-any-trigger-p (list "docs/a.md" "bench/foo/a.aln"))
+           (cov-any-trigger-p (list "bench/perf_guard/coverage_manifest.sexp"))
+           (cov-any-trigger-p (list "tools/scripts/perf_guard/catalog.aln"))
+           (cov-any-trigger-p (list "tools/scripts/perf_guard/coverage.aln"))
+           (cov-any-trigger-p (list "tools/scripts/check_perf_guard_coverage.aln"))
+           (cov-any-trigger-p (list "tools/scripts/perf_guard_verdict.aln"))
+           (cov-any-trigger-p (list "examples/web/starter_api.aln"))
+           (cov-any-trigger-p (list "lib/db_mobile/profile_core_native.aln"))
+           (not (cov-any-trigger-p (list "docs/a.md" "lib/str.aln" "tools/scripts/perf_guard/bloat.aln")))
+           (null (cov-push-deletion-errs (list "bench/other/a.aln") nil))
+           (fx= (len (cov-push-deletion-errs (cov-protected-paths) nil)) 4)
+           (null (cov-gate-errs "staged" 0 ok ""))
+           (fx= (len (cov-gate-errs "staged" 0 "" "")) 1)
+           (fx= (len (cov-gate-errs "staged" 1 ok "")) 1)
+           (fx= (len (cov-gate-errs "abc" 0 ok "")) 1)
+           (fx= (len (cov-gate-errs "staged" 0 "[PASS] check_perf_guard_coverage (staged): x bench directories: catalog=1\n" "")) 1)
+           (fx= (len (cov-gate-errs "staged" 0 (cat ok ok) "")) 1)
+           (fx= (len (cov-gate-errs "staged" 0 ok "[FAIL] x\n")) 1)
+           (fx= (len (cov-gate-errs "staged" 0 ok "  - a\n")) 1)
+           (equal (cov-gate-errs "staged" 1 "" "[FAIL] x:\n  - a\n  - b\n") (list "perf-guard-coverage: b" "perf-guard-coverage: a"))
+           (not (cov-ran-p (list "perf-guard-coverage: git cannot inspect x")))
+           (not (cov-ran-p (list "perf-guard-coverage: missing x")))
+           (cov-ran-p (cov-check-gate head head nil b nil))
+           (cov-ran-p (cov-check-gate head "" nil b nil))
+           (cov-ran-p (cov-check-gate head head pl pl nil))
+           (pairp (cov-check-gate head mt pl pl nil))
+           (pairp miss-mf) (s/contains (car miss-mf) "rebase onto origin/main")
+           (pairp miss-tr) (s/contains (car miss-tr) "missing tools/scripts/check_perf_guard_coverage.aln on trusted ref")
+           (pairp (cov-check-gate z head nil b nil))
+           (pairp (cov-check-gate head z nil b nil))
+           (null (cov-check-gate mt mt nil b nil))
+           (null (cov-check-gate z head nil pl nil))
+           (fx= (at rl 0) 0) (fx> (len (at rl 1)) 0)))))

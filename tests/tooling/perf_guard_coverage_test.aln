@@ -200,17 +200,150 @@
     (->> (chk (null errs) (cat "live manifest: " (string-join errs " | ")) fails)
       (chk (null un) (cat "remove unused names from the frozen lists in tools/scripts/perf_guard/coverage.aln: " (string-join un " "))))))
 
+;; Environment for invoking check_pre_push.aln against a scratch repo with pinned trusted binaries.
+(def- pre-push-env ((root str)) -> (list (pair str (? str)))
+  (append (git-env)
+          (list (cons "ALIEN_TRUSTED_BIN_DIR" (sh/path-join root "build"))
+                (cons "ALIEN_TRUSTED_RUN" (sh/path-join root "build/alien-run"))
+                (cons "ALIEN_TRUSTED_FMT" (sh/path-join root "build/alien-fmt")))))
+
+;; Runs check_pre_push.aln in scratch repo `td` and asserts exit code `rc` and substring `want`.
+(def- expect-pre-push ((root str) (td str) (args (list str)) (rc i64) (want str) (label str) (fails i64)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-in-dir td (pre-push-env root)
+              (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                            (sh/path-join root "tools/scripts/check_pre_push.aln")) args) ""))
+         (out (cat (at r 1) (at r 2))))
+    (chk (and (fx= (at r 0) rc) (fx>= (string-find out want 0) 0)) (cat label ": exit " (str (at r 0)) ", output: " out) fails)))
+
+;; Resets scratch repo `td` cleanly back to commit `base`.
+(def- reset-base ((td str) (base str)) -> str !exec
+  (progn (git-ok td (list "reset" "-q" "--hard" base)) (git-ok td (list "clean" "-fdq"))))
+
+;; Commits all changes in `td` with message `msg` and returns the new 40-hex commit SHA.
+(def- commit-all ((td str) (msg str)) -> str !exec
+  (progn (git-ok td (list "add" "-A")) (git-ok td (list "commit" "-q" "-m" msg)) (sub (git-ok td (list "rev-parse" "HEAD")) 0 40)))
+
+;; Fixture manifest with `extra` suite entries and shared `web` binding for hook-repo deletion/move tests.
+(def- hook-manifest ((extra str)) -> str
+  (cat "(perf-guard-coverage (version 1) (infra \"history\" \"perf_guard\" \"verify\") (suites\n" extra
+       "(\"awfy\" catalog \"runtime.awfy_\" \"bench/perf_guard/awfy/Queens.aln\")\n(\"rattle\" history \"rattle\")\n"
+       "(\"web\" catalog \"compile.app_web_starter_\" \"examples/web/starter_api.aln\")\n(\"zstd\" stdlib-rollup)))\n"))
+
+;; Seeds an isolated git repository carrying trusted lib/ + coverage gate scripts + a non-bench/ shared workload source, returning its base SHA.
+(def- seed-hook-repo ((root str) (td str)) -> str (!fs !exec)
+  (let* ((_sh (run-ok (list "/bin/sh" "-c"
+                        "set -eu; r=\"$1\"; d=\"$2\"; mkdir -p \"$d/lib/devtools\" \"$d/tools/scripts/perf_guard\"; cp \"$r\"/lib/*.aln \"$d/lib/\"; cp \"$r/lib/devtools/ci_coverage.aln\" \"$d/lib/devtools/\"; cp \"$r/tools/scripts/check_perf_guard_coverage.aln\" \"$d/tools/scripts/\"; cp \"$r/tools/scripts/perf_guard_verdict.aln\" \"$d/tools/scripts/\"; cp \"$r/tools/scripts/perf_guard/coverage.aln\" \"$d/tools/scripts/perf_guard/\""
+                        "_" root td)))
+         (_w (list (wr td (cov/manifest-path) (hook-manifest ""))
+                   (wr td (cov/budgets-path) (budgets ",\"compile.app_web_starter_x64.insns\":3"))
+                   (wr td (cov/catalog-path) (catalog " (vec \"app_web_starter_x64\" \"quick\" \"examples/web/starter_api.aln\" \"-O1\" \"x86-64-linux\" \"elf\" nil)"))
+                   (wr td (cov/history-path) "{\"kind\":\"suites_summary\",\"suite\":\"rattle\",\"sha\":\"ce27fb97cf\",\"awfy_geomean_vs_gcc\":1.2}\n")
+                   (wr td (cov/rollup-path) "{\"per_suite\":{\"zstd\":{\"workloads\":1}},\"suites_skipped_schema\":[]}\n")
+                   (wr td "bench/perf_guard/awfy/Queens.aln" ";; q\n") (wr td "bench/perf_guard/domain.aln" ";; d\n")
+                   (wr td "bench/verify/A.lean" "-- a\n") (wr td "bench/awfy/a.aln" ";; a\n")
+                   (wr td "bench/rattle/r.aln" ";; r\n") (wr td "bench/web/w.aln" ";; w\n")
+                   (wr td "bench/zstd/z.c" "/* z */\n") (wr td "examples/web/starter_api.aln" ";; starter\n")
+                   (wr td "lib/plain.aln" ";; plain\n") (wr td "lib/extra.aln" ";; extra\n")
+                   (wr td "ext/ml/keep.txt" "ok\n") (wr td "tools/os_lean_extract.aln" ";; stub\n")
+                   (wr td "tools/os_unified_extract.aln" ";; stub\n") (wr td "tools/os_whole_audit.aln" ";; stub\n")
+                   (wr td "tools/scripts/sync-doc-links.aln" "(def xa-cli-main () -> i64 0)\n")
+                   (wr td "tests/browser/check_browser_extraction.aln" ";; stub\n")))
+         (_i (git-ok td (list "init" "-q"))))
+    (commit-all td "seed trusted hook repo")))
+
+;; Verifies one protected path requires unanimous 3-LLM review (fails with 1-LLM, passes with 3-LLM).
+(def- test-3llm-one ((root str) (td str) (base str) (rel str) (body str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((r1 "Reviewed-By: claude-opus-5-6 (0C/0H/0M)")
+         (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)")
+         (_0 (reset-base td base)) (_w1 (wr td rel body))
+         (c1 (commit-all td (cat "touch " rel "\n\n" r1)))
+         (f1 (expect-pre-push root td (list "--base" base "--head" c1 "--trusted-ref" base) 1 "3-LLM scope requires exact designated panel" (cat "1-LLM rejected on " rel) fails))
+         (_1 (reset-base td base)) (_w2 (wr td rel body))
+         (c3 (commit-all td (cat "touch " rel "\n\n" r3))))
+    (expect-pre-push root td (list "--base" base "--head" c3 "--trusted-ref" base) 0 "[PASS] check_pre_push" (cat "3-LLM accepted on " rel) f1)))
+
+;; End-to-end R2 hook tests: non-bench/ shared workload move/delete, unrelated file delete, perf_guard_verdict.aln deletion protection, and GIT_LITERAL_PATHSPECS=1.
+(def- test-pre-push-hook-r2 ((root str) (td str) (base str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((r1 "Reviewed-By: claude-opus-5-6 (0C/0H/0M)")
+         (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)")
+         (ws "examples/web/starter_api.aln") (vd "tools/scripts/perf_guard_verdict.aln")
+         (want-ws (cat "not a tracked regular file: " ws)) (want-vd (cat "forbidden deletion of " vd))
+         ;; (e1) Staged git rm of non-bench/ bound workload source fails closed:
+         (_0 (reset-base td base)) (_rm1 (git-ok td (list "rm" "-q" ws)))
+         (f1 (expect-pre-push root td (list "--staged" "--trusted-ref" base) 1 want-ws "staged rm of non-bench bound source blocked" fails))
+         ;; (e2) Committed git mv of non-bench/ bound workload source fails closed:
+         (_1 (reset-base td base)) (_mv1 (git-ok td (list "mv" ws "examples/web/moved_api.aln")))
+         (cmv (commit-all td (cat "move shared source\n\n" r3)))
+         (f2 (expect-pre-push root td (list "--base" base "--head" cmv "--trusted-ref" base) 1 want-ws "committed mv of non-bench bound source blocked" f1))
+         ;; (f) Unrelated file deletion passes on both --staged and <base>..<head>:
+         (_2 (reset-base td base)) (_rm2 (git-ok td (list "rm" "-q" "lib/extra.aln")))
+         (f3 (expect-pre-push root td (list "--staged" "--trusted-ref" base) 0 "[PASS] check_pre_push" "staged unrelated delete passes" f2))
+         (cdel (commit-all td (cat "drop unused extra\n\n" r1)))
+         (f4 (expect-pre-push root td (list "--base" base "--head" cdel "--trusted-ref" base) 0 "[PASS] check_pre_push" "committed unrelated delete passes" f3))
+         ;; (g) Deleting tools/scripts/perf_guard_verdict.aln blocked on both --staged and <base>..<head>:
+         (_3 (reset-base td base)) (_rm3 (git-ok td (list "rm" "-q" vd)))
+         (f5 (expect-pre-push root td (list "--staged" "--trusted-ref" base) 1 want-vd "staged rm of perf_guard_verdict.aln blocked" f4))
+         (cvd (commit-all td (cat "drop verdict\n\n" r3)))
+         (f6 (expect-pre-push root td (list "--base" base "--head" cvd "--trusted-ref" base) 1 want-vd "committed rm of perf_guard_verdict.aln blocked" f5))
+         ;; (h) Trusted-ref coverage archive succeeds even when GIT_LITERAL_PATHSPECS=1 is set in the caller env:
+         (_4 (reset-base td base)) (_w4 (wr td (cov/manifest-path) (cat ";; lit\n" (hook-manifest ""))))
+         (clit (commit-all td (cat "literal pathspecs\n\n" r3)))
+         (rl (sh/exec-in-dir td (append (pre-push-env root) (list (cons "GIT_LITERAL_PATHSPECS" "1")))
+               (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                     (sh/path-join root "tools/scripts/check_pre_push.aln") "--base" base "--head" clit "--trusted-ref" base) ""))
+         (out (cat (at rl 1) (at rl 2))))
+    (chk (and (fx= (at rl 0) 0) (fx>= (string-find out "[PASS] check_pre_push" 0) 0))
+         (cat "GIT_LITERAL_PATHSPECS=1 pre-push run: exit " (str (at rl 0)) ", output: " out) f6)))
+
+;; End-to-end tests of check_pre_push.aln trusted-ref coverage gate: self-bypass resistance, 3-LLM scope, bound suite, unrelated edit, and staged guards.
+(def- test-pre-push-hook ((root str) (fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (sh/with-temp-dir "pg-cov-hook-"
+    (lambda ((td str)) -> i64
+      (let* ((r1 "Reviewed-By: claude-opus-5-6 (0C/0H/0M)")
+             (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)")
+             (base (seed-hook-repo root td))
+             (sc "tools/scripts/check_perf_guard_coverage.aln") (eng "tools/scripts/perf_guard/coverage.aln")
+             (sc-txt (read-file (sh/path-join td sc))) (eng-txt (read-file (sh/path-join td eng)))
+             ;; (a) Self-bypass attack: add unmapped bench/rogue/ AND stub BOTH coverage scripts in <head> -> trusted ref STILL blocks!
+             (_wa (list (wr td "bench/rogue/x.aln" ";; rogue\n")
+                        (wr td sc "(def xa-cli-main () -> i64 0)\n")
+                        (wr td eng "(module perf_guard.coverage (export run-self-test) (def run-self-test () -> i64 0))\n")))
+             (ca (commit-all td (cat "rogue suite + bypass\n\n" r3)))
+             (f1 (expect-pre-push root td (list "--base" base "--head" ca "--trusted-ref" base) 1 "perf-guard-coverage: bench/rogue/ has no entry" "self-bypass blocked by trusted ref" fails))
+             ;; (b) All 3 coverage gate files require unanimous 3-LLM Reviewed-By:
+             (f2 (->> (test-3llm-one root td base (cov/manifest-path) (cat ";; touch\n" (hook-manifest "")) f1)
+                   (test-3llm-one root td base sc (cat sc-txt ";; touch\n"))
+                   (test-3llm-one root td base eng (cat eng-txt ";; touch\n"))))
+             ;; (c1) Properly bound new suite passes check_pre_push:
+             (_r1 (reset-base td base))
+             (_wc1 (list (wr td "bench/aaa/g.aln" ";; good\n")
+                         (wr td (cov/rollup-path) "{\"per_suite\":{\"aaa\":{\"workloads\":1},\"zstd\":{\"workloads\":1}},\"suites_skipped_schema\":[]}\n")
+                         (wr td (cov/manifest-path) (hook-manifest "(\"aaa\" stdlib-rollup)\n"))))
+             (cc1 (commit-all td (cat "add bound suite\n\n" r3)))
+             (f3 (expect-pre-push root td (list "--base" base "--head" cc1 "--trusted-ref" base) 0 "[PASS] check_pre_push" "properly bound suite passes pre-push" f2))
+             ;; (c2) Unrelated lib/ edit passes with 1-LLM review and zero coverage failure:
+             (_r2 (reset-base td base)) (_wc2 (wr td "lib/plain.aln" ";; updated\n"))
+             (cc2 (commit-all td (cat "plain edit\n\n" r1)))
+             (f4 (expect-pre-push root td (list "--base" base "--head" cc2 "--trusted-ref" base) 0 "[PASS] check_pre_push" "unrelated lib edit passes pre-push" f3))
+             ;; (d) Staged unmapped suite and staged manifest deletion both fail closed:
+             (_r3 (reset-base td base)) (_wd1 (wr td "bench/rogue_st/x.aln" ";; st\n")) (_ad1 (git-ok td (list "add" "bench/rogue_st/x.aln")))
+             (f5 (expect-pre-push root td (list "--staged" "--trusted-ref" base) 1 "perf-guard-coverage: bench/rogue_st/ has no entry" "staged unmapped suite blocked" f4))
+             (_r4 (reset-base td base)) (_rm (git-ok td (list "rm" "-q" (cov/manifest-path))))
+             (f6 (expect-pre-push root td (list "--staged" "--trusted-ref" base) 1 "forbidden deletion of bench/perf_guard/coverage_manifest.sexp" "staged manifest deletion blocked" f5)))
+        (test-pre-push-hook-r2 root td base f6)))))
+
 ;; Runs every group in one scratch repository and returns the number of failures.
 (def- run-all () -> i64 (!io !fs-ro !fs !exec !try)
   (let ((root (sh/abs-path ".")))
     (if (not (sh/exec-p (sh/path-join root "build/alien-run"))) (chk nil "build/alien-run not found; run from the repository root" 0)
       (let ((f1 (->> (chk (fx= (cov/run-self-test) 0) "engine self-test" 0) test-frozen-lists
                   (expect root root nil 0 "[PASS] check_perf_guard_coverage (fs)" "this repository"))))
-        (sh/with-temp-dir "pg-cov-test"
-          (lambda ((td str)) -> i64
-            (progn (seed-repo td)
-              (->> (test-clean root td f1) (test-source-file root td) (test-hidden-suite root td) (test-intent-to-add root td) (test-ignored-submodule root td) (test-unmerged root td)
-                (test-new-suite root td) (test-removed root td)))))))))
+        (test-pre-push-hook root
+          (sh/with-temp-dir "pg-cov-test"
+            (lambda ((td str)) -> i64
+              (progn (seed-repo td)
+                (->> (test-clean root td f1) (test-source-file root td) (test-hidden-suite root td) (test-intent-to-add root td) (test-ignored-submodule root td) (test-unmerged root td)
+                  (test-new-suite root td) (test-removed root td))))))))))
 
 ;; Entry point for tests/run_pkg_test.aln and --run main.
 (def main () -> str (!io !fs-ro !fs !exec !try)
