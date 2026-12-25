@@ -18,7 +18,7 @@
 ;;;      (`bsf r10, rax; cmove r10, r11`) no longer marks its function as reading r10 as a closure environment ("root
 ;;;      entrypoint reads r10"), and a `vec-len` that may see a raw struct (a newtype over a vector) kept in a
 ;;;      callee-saved register across an allocating call is a provable fixnum, not an R1 violation
-;;;      (tests/regress/t20-t24/t24_papercuts_borrow_plain_ok.aln in lane 3).
+;;;      (tests/regress/t20-t24/borrow_and_quasiquote/t24_papercuts_borrow_plain_ok.aln in lane 3).
 ;;;   6. --ct-check Level B thread control block (x86-64 and AArch64 MIR): a secret fixnum in an extra-argument slot
 ;;;      stays secret when it is read back through a TCB pointer (gs:[0] plus an offset, x28 with an index register)
 ;;;      after a public store created the "tcb" region, and an unaligned or partial load straddling the slot joins its

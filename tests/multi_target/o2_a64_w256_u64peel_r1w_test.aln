@@ -1080,7 +1080,7 @@
            (f2 (if (sh/exec-p irv)
                  (let ((ivx (sh/exec-cmd (list irv "--compiler" comp "--file" src-p) ""))
                        (iva (sh/exec-cmd (list irv "--compiler" comp "--arch" "aarch64" "--file" src-p) ""))
-                       (ivb (sh/exec-cmd (list irv "--compiler" comp "--arch" "aarch64" "--file" "tests/regress/r1-r10/r1w_br_tag0_sarmul_test.aln") "")))
+                       (ivb (sh/exec-cmd (list irv "--compiler" comp "--arch" "aarch64" "--file" "tests/regress/r1-r10/guards_and_tag_folds/r1w_br_tag0_sarmul_test.aln") "")))
                    (fx+ (ck-detail (fx= (at ivx 0) 0) "C3 alien-ir-verify x86-64 (register loop + spilled-param R1)" (cat (at ivx 1) (at ivx 2)))
                         (fx+ (ck-detail (fx= (at iva 0) 0) "C3 alien-ir-verify aarch64" (cat (at iva 1) (at iva 2)))
                              (ck-detail (fx= (at ivb 0) 0) "C3 alien-ir-verify aarch64 r1w_br_tag0_sarmul_test (csneg/and-8 R1)" (cat (at ivb 1) (at ivb 2))))))

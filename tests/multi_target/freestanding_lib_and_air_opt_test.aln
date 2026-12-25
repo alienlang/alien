@@ -4985,8 +4985,8 @@
          (ru1 (compiler-call "xa-be-x64-uarch-post" (cat "(" up-out " " fr-s " nil)")))
          (ru2 (compiler-call "xa-be-x64-uarch-post" (cat "(" up-in " " fr-s " nil)")))
          (ru3 (compiler-call "xa-be-x64-uarch-post" (cat "(" up-ds " " fr-s " nil)")))
-         ;; (6) Multi-target E2E on `tests/regress/r16-r94/r17_untag_select_non_tag0_fixword.aln` across x64 -O0/-O1/-O2 --verify-ir/GC64K, a64 -O2, WASI -O2!
-         (f-aln "tests/regress/r16-r94/r17_untag_select_non_tag0_fixword.aln")
+         ;; (6) Multi-target E2E on `tests/regress/r16-r94/air_passes_and_f64/r17_untag_select_non_tag0_fixword.aln` across x64 -O0/-O1/-O2 --verify-ir/GC64K, a64 -O2, WASI -O2!
+         (f-aln "tests/regress/r16-r94/air_passes_and_f64/r17_untag_select_non_tag0_fixword.aln")
          (b0 (cat work "/fw_o0")) (b1 (cat work "/fw_o1")) (b2 (cat work "/fw_o2"))
          (ba (cat work "/fw_a64")) (bw (cat work "/fw.wasm")) (wjs (cat work "/fw_wasi.mjs"))
          (c0 (sh/exec-cmd (list "build/alien" "-O0" "--file" f-aln "--out-elf" b0) ""))
@@ -6664,13 +6664,13 @@
 ;; Entry-block l.sar hoisting unit + AArch64 IR-verify regression:
 ;; runs the direct AIR-L pass selftest (`xa-air-opt-r5ai-eb-sar-selftest`) covering exact post-def splice,
 ;; `(fix)`-param scoping, duplicate suppression, shift-amount, cold/pwf-cold skip, multi-def, purity, and backedge,
-;; plus standalone `alien-ir-verify --arch aarch64` on `tests/regress/r1-r10/r5ai_eb_sar_tag_guard_a64_parity.aln`.
+;; plus standalone `alien-ir-verify --arch aarch64` on `tests/regress/r1-r10/air_and_receive_guards/r5ai_eb_sar_tag_guard_a64_parity.aln`.
 (def- run-r5ai-eb-sar-hoist-tests () -> i64 (!io !fs-ro !exec)
   (let* ((comp (tk/resolve-selftest-compiler))
          (st (sh/exec-cmd (list comp "--call" "xa-air-opt-r5ai-eb-sar-selftest") ""))
          (st-ok (and (fx= (at st 0) 0) (equal (s/trim (at st 1)) "nil")))
          (irv (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" "aarch64" "--file"
-                                 "tests/regress/r1-r10/r5ai_eb_sar_tag_guard_a64_parity.aln") ""))
+                                 "tests/regress/r1-r10/air_and_receive_guards/r5ai_eb_sar_tag_guard_a64_parity.aln") ""))
          (irv-ok (and (fx= (at irv 0) 0) (s/contains (at irv 1) "IR-VERIFY PASS"))))
     (report-check (and st-ok irv-ok) "[PASS] r5ai entry-block l.sar hoist: 10 AIR-L pass invariants + AArch64 IR-verify on r5ai_eb_sar_tag_guard_a64_parity"
       (cat "[FAIL] r5ai entry-block l.sar hoist: st=" (str (at st 0)) ":" (s/trim (at st 1))

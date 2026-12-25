@@ -856,7 +856,7 @@
          (c2 (if (car c1) (run-out (list alien "-O2" "--verify-ir" "--file" p "--bin" b2) "lsd -O2") c1))
          (cs (if (car c2) (run-out (list alien "-Os" "--verify-ir" "--file" p "--bin" bs) "lsd -Os") c2))
          (ca (if (car cs) (run-out (list alien "-O2" "--emit-air-l" "--file" p "--out" al) "lsd airl") cs))
-         (cr (if (car ca) (run-out (list alien "-O2" "--emit-air-l" "--file" "tests/regress/r16-r94/r16_slp_op261_wrslow_soundness.aln" "--out" al-r16) "r16 airl") ca))
+         (cr (if (car ca) (run-out (list alien "-O2" "--emit-air-l" "--file" "tests/regress/r16-r94/loop_bce_and_vectorize/r16_slp_op261_wrslow_soundness.aln" "--out" al-r16) "r16 airl") ca))
          (r1 (if (car cr) (run-out (list b1 "--call" "lsd/main") "lsd run -O1") cr))
          (r2 (if (car r1) (run-out (list b2 "--call" "lsd/main") "lsd run -O2") r1))
          (rs (if (car r2) (run-out (list bs "--call" "lsd/main") "lsd run -Os") r2)))

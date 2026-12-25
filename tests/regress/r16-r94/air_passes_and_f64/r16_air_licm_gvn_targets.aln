@@ -5,7 +5,7 @@
 ;; must produce an x86-64 COFF object (machine 0x8664).
 
 ;; Path of the kernel case.
-(def- case-path () -> str "tests/regress/r16-r94/r16_air_licm_gvn.aln")
+(def- case-path () -> str "tests/regress/r16-r94/air_passes_and_f64/r16_air_licm_gvn.aln")
 
 ;; First line of `s`.
 (def- first-line ((s str)) -> str
@@ -30,7 +30,7 @@
 
 ;; Runs the two ACR builds and the Windows x64 build.
 (def main () -> (list bool) (!io !fs !exec)
-  (let* ((exp (first-line (read-file "tests/regress/r16-r94/r16_air_licm_gvn.expected")))
+  (let* ((exp (first-line (read-file "tests/regress/r16-r94/air_passes_and_f64/r16_air_licm_gvn.expected")))
          (tag (str (sys-time-ns)))
          (pfx (cat "/tmp/alien_r16_licm_gvn_" tag)))
     (list (acr-p "-O1" (cat pfx "_acr1") exp) (acr-p "-O2" (cat pfx "_acr2") exp) (win64-p (cat pfx "_w64.obj")))))

@@ -83,7 +83,7 @@
 ;; Entry point: `(emitted fast fused)` for `alien --emit-air-l -O2` of this file.
 (def main () (!io !exec)
   (let* ((t0 (sys-time-ns))
-         (src "tests/regress/r16-r94/r16_fmm_lin_dag_budget.aln")
+         (src "tests/regress/r16-r94/loop_bce_and_vectorize/r16_fmm_lin_dag_budget.aln")
          (r (sys-exec (list "./build/alien" "--file" src "--emit-air-l" "-O2") ""))
          (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
          (txt (nth 1 r)))

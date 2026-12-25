@@ -1829,7 +1829,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   slot or root register across a safepoint passes. AArch64 relies on the target-neutral lowering and
   allocator that the x86-64 MIR verifier checks, on MIR inspection and on 64 KiB-heap runs under
   `qemu-aarch64`: before the variable fixnum product fix,
-  [`tests/regress/r16-r94/r16_air_gcroot_r1_slowpath.aln`](../tests/regress/r16-r94/r16_air_gcroot_r1_slowpath.aln)
+  [`tests/regress/r16-r94/air_passes_and_f64/r16_air_gcroot_r1_slowpath.aln`](../tests/regress/r16-r94/air_passes_and_f64/r16_air_gcroot_r1_slowpath.aln)
   stored a raw word times a fact-trusted fixnum into a GC slot on both targets, and only the x86-64 check
   rejected it.
 - **`alien-ir-verify --arch aarch64` frame-pointer provenance**: the AArch64 MIR verifier tracks the stack,
