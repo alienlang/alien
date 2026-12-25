@@ -62,15 +62,15 @@
                (next-id (fx+ (if (fx= prev-id 0) 900000 prev-id) 1))
                (tagged (put (put row "event_id" next-id) "_epoch" cur-ep))
                (is-acct (equal table "account_events"))
-               (a-raw (j/jget-vec cur "accountDeltas" (vec)))
-               (e-raw (j/jget-vec cur "engagementDeltas" (vec)))
+               (a-raw (sk/vv cur "accountDeltas"))
+               (e-raw (sk/vv cur "engagementDeltas"))
                (a-pr (filter-epoch-lp a-raw 0 cur-ep nil 0))
                (e-pr (filter-epoch-lp e-raw 0 cur-ep nil 0))
                (a-next (if is-acct (take-newest (cons tagged (car a-pr)) max-rows nil 0) (take-newest (car a-pr) max-rows nil 0)))
                (e-next (if is-acct (take-newest (car e-pr) max-rows nil 0) (take-newest (cons tagged (car e-pr)) max-rows nil 0)))
                (next-st (put (put (put (put (put (map)
                           "resetEpoch" cur-ep)
-                          "stateRev" (fx+ (j/jget-int cur "stateRev" 0) 1))
+                          "stateRev" (fx+ (sk/vi cur "stateRev") 1))
                           "nextEventId" next-id)
                           "accountDeltas" a-next)
                           "engagementDeltas" e-next)))
@@ -79,7 +79,7 @@
   ;; Compute reset delta store state with bumped resetEpoch and stateRev.
   (def wh-delta-reset ((cur (map str any))) -> (map str any)
     (let* ((ep (j/jget-int cur "resetEpoch" 1))
-           (rev (j/jget-int cur "stateRev" 0))
+           (rev (sk/vi cur "stateRev"))
            (nid (j/jget-int cur "nextEventId" 900000)))
       (put (put (put (put (put (map)
         "resetEpoch" (fx+ ep 1))
@@ -91,9 +91,9 @@
   ;; Filter persisted Warehouse delta store state to its current epoch.
   (def wh-delta-filter ((st (map str any)) (max-rows i64)) -> (map str any)
     (let* ((ep (j/jget-int st "resetEpoch" 1))
-           (rev (j/jget-int st "stateRev" 0))
-           (acct (keep-epoch-tail (j/jget-vec st "accountDeltas" (vec)) ep max-rows))
-           (eng (keep-epoch-tail (j/jget-vec st "engagementDeltas" (vec)) ep max-rows)))
+           (rev (sk/vi st "stateRev"))
+           (acct (keep-epoch-tail (sk/vv st "accountDeltas") ep max-rows))
+           (eng (keep-epoch-tail (sk/vv st "engagementDeltas") ep max-rows)))
       (put (put (put (put (sk/ok1
         "resetEpoch" ep) "stateRev" rev)
         "accountDeltas" acct) "engagementDeltas" eng)
@@ -101,11 +101,11 @@
 
   ;; 3-tuple admission check (workerGen, resetEpoch, catalogRev) for Warehouse worker replies.
   (def wh-admit-reply ((msg (map str any)) (entry (map str any))) -> bool
-    (and (fx= (j/jget-int msg "workerGen" 0) (j/jget-int entry "expectWorkerGen" -1))
-         (or (not (j/jget-bool entry "checkEpoch" nil))
-             (fx= (j/jget-int msg "resetEpoch" 0) (j/jget-int entry "expectEpoch" -1)))
-         (or (not (j/jget-bool entry "checkRev" nil))
-             (fx= (j/jget-int msg "catalogRev" 0) (j/jget-int entry "expectCatalogRev" -1)))))
+    (and (fx= (sk/vi msg "workerGen") (j/jget-int entry "expectWorkerGen" -1))
+         (or (not (sk/vb entry "checkEpoch"))
+             (fx= (sk/vi msg "resetEpoch") (j/jget-int entry "expectEpoch" -1)))
+         (or (not (sk/vb entry "checkRev"))
+             (fx= (sk/vi msg "catalogRev") (j/jget-int entry "expectCatalogRev" -1)))))
 
   ;; Map ALNDW1 table name to catalog base64 field name (or "" if unsupported).
   (def wh-table-field ((table str)) -> str
@@ -121,11 +121,11 @@
 
   ;; Build the 8 AlienDB MVCC inspector card [key, val] pairs.
   (def app-db-cards ((stats (map str any)) (ckpt-b i64) (wal-b i64)) -> (vec any)
-    (vec (vec "MVCC tx_id" (cat "#" (str (j/jget-int stats "tx_id" 0))))
-         (vec "Posts" (str (j/jget-int stats "posts" 0)))
-         (vec "Comments" (str (j/jget-int stats "comments" 0)))
-         (vec "Total Likes" (str (j/jget-int stats "total_likes" 0)))
-         (vec "AlienGraph Edges" (str (j/jget-int stats "graph_bookmarks" 0)))
+    (vec (vec "MVCC tx_id" (cat "#" (str (sk/vi stats "tx_id"))))
+         (vec "Posts" (str (sk/vi stats "posts")))
+         (vec "Comments" (str (sk/vi stats "comments")))
+         (vec "Total Likes" (str (sk/vi stats "total_likes")))
+         (vec "AlienGraph Edges" (str (sk/vi stats "graph_bookmarks")))
          (vec "ADBC Ckpt" (cat (str ckpt-b) " B"))
          (vec "ADBW WAL" (cat (str wal-b) " B"))
          (vec "like_step" (cat "+" (str (j/jget-int stats "like_step" 1))))))
@@ -235,8 +235,8 @@
     (if (fx>= i (len scores))
       m
       (let* ((s (at scores i))
-             (pid (str (j/jget-int s "id" 0)))
-             (sc (j/jget-int s "score_pm" 0)))
+             (pid (str (sk/vi s "id")))
+             (sc (sk/vi s "score_pm")))
         (scores-to-map scores (fx+ i 1) (put m pid sc)))))
 
   ;; Build vector of (score . post) pairs in O(N).
@@ -244,7 +244,7 @@
     (if (fx>= i n)
       out
       (let* ((p (at posts i))
-             (sc (j/jget-int smap (str (j/jget-int p "id" 0)) 0)))
+             (sc (sk/vi smap (str (sk/vi p "id")))))
         (build-scored-lp posts (fx+ i 1) n smap (put out i (cons sc p))))))
 
   ;; Merge two descending sorted runs src[i..mid) and src[mid..hi) into dst[k..hi) stably (tail-recursive).
@@ -302,7 +302,7 @@
   ;; Format Alien-ML evaluation summary banner text.
   (def app-ml-eval-line ((ev (map str any))) -> str
     (let ((md (sk/mdot)))
-      (cat "arch=" (j/jget-str ev "arch" "")
+      (cat "arch=" (sk/vs ev "arch")
            " " md " Eng AUC=" (sk/fmt-f3 (j/jget-f64 ev "eng_auc" 0.0))
            " (base " (sk/fmt-f3 (j/jget-f64 ev "base_eng_auc" 0.0)) ")"
            " " md " Vir AUC=" (sk/fmt-f3 (j/jget-f64 ev "vir_auc" 0.0))
@@ -317,9 +317,9 @@
   ;; Format AlienDW Warehouse summary stats line.
   (def app-wh-stats-line ((sum (map str any)) (delta-cnt i64) (reset-ep i64)) -> str
     (let ((md (sk/mdot)))
-      (cat "users=" (str (j/jget-int sum "users_rows" 0))
-           " " md " acct=" (str (j/jget-int sum "account_rows" 0))
-           " " md " eng=" (str (j/jget-int sum "engagement_rows" 0))
+      (cat "users=" (str (sk/vi sum "users_rows"))
+           " " md " acct=" (str (sk/vi sum "account_rows"))
+           " " md " eng=" (str (sk/vi sum "engagement_rows"))
            " " md " deltas=+" (str delta-cnt) " (epoch=" (str reset-ep) ")")))
 
   ;; Lookup world index (0..6) for All/Europa/Mars/Kepler/Pandora/Titan/Gliese.
@@ -416,21 +416,21 @@
   ;; Build an AlienQL result table (+ export-only rendered SQL details) or error line as DOM view-tree nodes.
   (def app-table-tree ((parsed (map str any))) -> (map str any)
     (sk/ok1
-         "kids" (if (j/jget-bool parsed "ok" nil)
+         "kids" (if (sk/vb parsed "ok")
                   (table-ok-trees parsed)
                   (vec (vt/tnode "div" "" (cat "AlienQL error: " (j/jget-str parsed "error" "undefined")) (vec))))))
 
   ;; Build the result table plus (when rendered_sql is present) the export-only rendered SQL details node.
   (def- table-ok-trees ((parsed (map str any))) -> (vec any)
-    (let* ((cols (j/jget-vec parsed "cols" (vec)))
-           (rows (j/jget-vec parsed "rows" (vec)))
-           (sql (j/jget-str parsed "rendered_sql" ""))
+    (let* ((cols (sk/vv parsed "cols"))
+           (rows (sk/vv parsed "rows"))
+           (sql (sk/vs parsed "rendered_sql"))
            (thead (vt/tnode "thead" "" nil (vec (vt/tnode "tr" "" nil (table-lp cols nil 0 (vec-make (len cols) nil))))))
            (tbl (vt/tnode "table" "pg-sql-table" nil
                           (vec thead (vt/tnode "tbody" "" nil (table-lp rows t 0 (vec-make (len rows) nil)))))))
       (if (equal sql "")
         (vec tbl)
-        (let ((meta (app-table-meta (j/jget-vec parsed "rendered_params" (vec)) (j/jget-str parsed "explain" ""))))
+        (let ((meta (app-table-meta (sk/vv parsed "rendered_params") (sk/vs parsed "explain"))))
           (vec tbl
                (vt/tnode "details" "pg-sql-export" nil
                          (sk/list-vec
@@ -440,7 +440,7 @@
 
   ;; Clamp ML training hyperparameters from model.aln config and format start log line.
   (def app-ml-train-plan ((cfg (map str any)) (tr-rows i64)) -> (map str any)
-    (let* ((arch (j/jget-str cfg "arch" ""))
+    (let* ((arch (sk/vs cfg "arch"))
            (opt (j/jget-str cfg "optimizer" "adamw"))
            (lr (j/jget-f64 cfg "lr" 0.035))
            (max-tr (sk/clamp-i (let ((r (j/jget-int cfg "train_rows" 480))) (if (fx= r 0) 480 r)) 100 1200))
@@ -478,11 +478,11 @@
 
   ;; Format validated model.aln configuration log line.
   (def app-ml-config-line ((cfg (map str any))) -> str
-    (cat "Validated model.aln: arch=" (j/jget-str cfg "arch" "")
-         ", hidden=" (j/encode (j/jget-vec cfg "hidden_dims" (vec)))
+    (cat "Validated model.aln: arch=" (sk/vs cfg "arch")
+         ", hidden=" (j/encode (sk/vv cfg "hidden_dims"))
          ", lr=" (str (j/jget-f64 cfg "lr" 0.0))
-         ", opt=" (j/jget-str cfg "optimizer" "")
-         ", steps=" (str (j/jget-int cfg "steps" 0))
+         ", opt=" (sk/vs cfg "optimizer")
+         ", steps=" (str (sk/vi cfg "steps"))
          ". Click \"Train in Browser\" to train fresh weights!"))
 
   ;; Format AlienAI Q&A log line with rounded ms and tokens/sec telemetry.
@@ -508,9 +508,9 @@
 
   ;; Restored share link plan: string tab sources to adopt, target tab / inspector / workspace, and syntax ("al" or "").
   (def app-share-restore-plan ((shared (map str any))) -> (map str any)
-    (let ((tab (j/jget-str shared "tab" "")))
-      (put (put (put (put (sk/ok1 "tab" tab) "ws" (j/jget-str shared "ws" "")) "insp" (tab-insp tab))
-                "syn" (j/jget-str shared "syn" ""))
+    (let ((tab (sk/vs shared "tab")))
+      (put (put (put (put (sk/ok1 "tab" tab) "ws" (sk/vs shared "ws")) "insp" (tab-insp tab))
+                "syn" (sk/vs shared "syn"))
            "files" (vfs-files-lp shared (vfs-tabs) nil (map)))))
 
   ;; Return tab execution metadata (framed-RO block, canonical VFS path, file label, busy message, inspector).
@@ -613,7 +613,7 @@
 
   ;; One mount: append (or prepend) the view trees under key k of m into DOM host id, wiring button clicks to JS act.
   (def- mount ((m (map str any)) (host str) (at str) (act str) (k str)) -> (map str any)
-    (put (put (put (put (map) "host" host) "at" at) "act" act) "kids" (j/jget-vec m k (vec))))
+    (put (put (put (put (map) "host" host) "at" at) "act" act) "kids" (sk/vv m k)))
 
   ;; Attach the ordered host mount plan (which static control trees go into which Workbench element) to m.
   (def- static-mounts ((m (map str any))) -> (map str any)

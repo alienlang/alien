@@ -1,7 +1,7 @@
 // examples/alienpic/playground/web/playground_packs.mjs
 // Thin browser Fetch + Cache API + WebCrypto SHA-256 pack loader over Pure-Alien pg_packs_core.aln.
 
-import { base64ToBytes, bytesToBase64 } from "./playground_wasm_rt.mjs";
+import { base64ToBytes, bytesToBase64, readStreamBounded } from "./playground_wasm_rt.mjs";
 import { pgCoreCall, pgRunScript } from "./playground_core_bridge.mjs";
 export { base64ToBytes, bytesToBase64 };
 
@@ -13,20 +13,7 @@ async function readResponseBounded(resp, maxBytes, onProgress = null) {
   const cl = Number(resp.headers?.get?.("content-length") || 0);
   if (cl > cap) { try { await resp.body?.cancel?.(); } catch {} throw new Error(`Pack content-length (${cl} B) exceeds cap (${cap} B)`); }
   if (resp.body?.getReader) {
-    const reader = resp.body.getReader(), chunks = [];
-    let received = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        received += value.length;
-        if (received > cap) { await reader.cancel(); throw new Error(`Pack stream exceeded byte cap (${cap} B)`); }
-        chunks.push(value); onProgress?.(received, cap);
-      }
-    } finally { try { reader.releaseLock(); } catch {} }
-    const bytes = new Uint8Array(received);
-    for (let i = 0, off = 0; i < chunks.length; off += chunks[i++].length) bytes.set(chunks[i], off);
-    return bytes;
+    return readStreamBounded(resp.body, cap, `Pack stream exceeded byte cap (${cap} B)`, onProgress);
   }
   const bytes = new Uint8Array(await resp.arrayBuffer());
   if (bytes.length > cap) throw new Error(`Pack size (${bytes.length} B) exceeds cap (${cap} B)`);
@@ -55,21 +42,14 @@ export function createPackManager({
   cachesImpl = typeof caches !== "undefined" ? caches : null,
 } = {}) {
   const memCache = new Map();
-  let manifest = null, manifestPromise = null;
+  let manifest = null; // in-flight or loaded (a failed load may be retried)
 
-  async function loadManifest() {
-    if (manifest) return manifest;
-    if (manifestPromise) return manifestPromise;
+  const loadManifest = () => (manifest ??= (async () => {
     if (!fetchImpl) throw new Error("fetch unavailable");
-    manifestPromise = (async () => {
-      try {
-        const r = await fetchImpl(`${packsBase}manifest.json`, { cache: "no-cache" });
-        if (!r.ok) throw new Error(`HTTP ${r.status} loading packs/manifest.json`);
-        return (manifest = await r.json());
-      } finally { manifestPromise = null; }
-    })();
-    return manifestPromise;
-  }
+    const r = await fetchImpl(`${packsBase}manifest.json`, { cache: "no-cache" });
+    if (!r.ok) throw new Error(`HTTP ${r.status} loading packs/manifest.json`);
+    return r.json();
+  })().catch((e) => { manifest = null; throw e; }));
 
   /** Run the Pure-Alien "pack_load" flow: manifest plan, memory hit, Cache API hit, then network (all verified). */
   async function loadPack(key, opts = {}) {
@@ -119,12 +99,13 @@ export function createPackManager({
   async function readLocalImportFile(file, kind) {
     const abFn = file?.arrayBuffer;
     if (!file || typeof abFn !== "function") throw new Error("Invalid file selection.");
-    const fname = String(file.name || ""), fsize = Number(file.size || 0), fkind = String(kind || ""), ro = Boolean(framedReadOnly);
-    const v = pgCoreCall("pack_validate_import", { name: fname, size: fsize, kind: fkind, framedReadOnly: ro });
-    if (!v.ok) throw new Error(v.error);
+    const fname = String(file.name || ""), admit = (size) => { // Pure-Alien name / kind / byte cap / framed lockout
+      const v = pgCoreCall("pack_validate_import", { name: fname, size, kind: String(kind || ""), framedReadOnly: Boolean(framedReadOnly) });
+      if (!v.ok) throw new Error(v.error);
+    };
+    admit(Number(file.size || 0)); // the claimed size, then the bytes actually read
     const bytes = new Uint8Array(await abFn.call(file));
-    const v2 = pgCoreCall("pack_validate_import", { name: fname, size: bytes.length, kind: fkind, framedReadOnly: ro });
-    if (!v2.ok) throw new Error(v2.error);
+    admit(bytes.length);
     return { name: fname, bytes, sha256: await sha256Hex(bytes) };
   }
 

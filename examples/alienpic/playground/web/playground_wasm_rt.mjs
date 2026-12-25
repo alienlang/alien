@@ -1,5 +1,5 @@
 // examples/alienpic/playground/web/playground_wasm_rt.mjs
-// Shared fail-closed Wasm32 host runtime, Trusted Types bridge, and Worker harness.
+// Shared fail-closed Wasm32 host runtime, Trusted Types bridge, Worker harness, IndexedDB KV, and stream reader.
 
 const TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const ALLOWED_WORKERS = new Set(["playground_wh_worker.mjs", "playground_ml_worker.mjs", "playground_llm_worker.mjs"]);
@@ -49,6 +49,22 @@ export function allocWasmRegion(memory, alloc, n, label, p2 = 0, l2 = 0) {
   return p;
 }
 
+/** Run invoke(outPtr, BigInt(cap)) over a fresh out region; when grows(rc), retry once at the exact -1 - rc bytes it asks
+ *  for (at most maxCap). Returns { ptr, cap, rc }; a throw leaves the regions for the caller to recycle. */
+export function invokeResizable({ memory, alien_wasm_alloc: alloc, alien_wasm_free: free }, invoke, {
+  label, cap, maxCap, grows, inPtr = 0, inLen = 0,
+}) {
+  const run = (n, tag) => {
+    const ptr = allocWasmRegion(memory, alloc, n, `${label}.${tag}`, inPtr, inLen);
+    return { ptr, cap: n, rc: Number(invoke(ptr, BigInt(n))) };
+  };
+  const first = run(cap, "out"), need = -first.rc - 1;
+  if (!grows(first.rc)) return first;
+  if (!Number.isSafeInteger(need) || need <= cap || need > maxCap) throw new Error(`${label}: invalid resize cap=${need}`);
+  free(first.ptr, cap);
+  return run(need, "resize");
+}
+
 /** Read a bounded NUL-terminated UTF-8 error string from Wasm linear memory. */
 export function readWasmCString(memory, ptr, maxBytes = 4096) {
   if (!memory || !(memory.buffer instanceof ArrayBuffer)) return "";
@@ -95,6 +111,112 @@ export function attachWorkerLoop(handler, errExtra = () => ({}), ready = Promise
   self.onmessage = (ev) => (q = q.then(() => run(ev)).catch((e) => console.error(e)));
 }
 
+/** Correlated request/reply RPC over a module Worker. A Worker error or terminate() rejects every inflight call;
+ *  admit(reply, ctx) filters stale replies (the call keeps waiting). */
+export function createWorkerRpc(worker, admit = () => true) {
+  const inflight = new Map();
+  let nextId = 1, dead = null;
+  const close = (err) => {
+    dead ||= err;
+    for (const [id, p] of [...inflight]) { inflight.delete(id); p.reject(err); }
+  };
+  worker.onmessage = (ev) => {
+    const m = ev.data || {}, p = inflight.get(m.id);
+    if (p && admit(m, p.ctx)) { inflight.delete(m.id); p.resolve(m); }
+  };
+  worker.onerror = (e) => close(new Error(e?.message || "Worker error"));
+  return {
+    isDead: () => dead !== null,
+    call(payload, transfer = [], { ctx = null, timeoutMs = 0, timeoutCode = "" } = {}) {
+      if (dead) return Promise.reject(dead);
+      const id = nextId++;
+      let timer;
+      return new Promise((resolve, reject) => {
+        inflight.set(id, { resolve, reject, ctx });
+        const late = () => {
+          inflight.delete(id);
+          const e = new Error(`Worker operation ${payload.type} timed out after ${timeoutMs} ms`);
+          if (timeoutCode) e.code = timeoutCode;
+          reject(e);
+        };
+        if (Number.isFinite(timeoutMs) && timeoutMs > 0) timer = setTimeout(late, timeoutMs);
+        worker.postMessage({ ...payload, id }, transfer);
+      }).finally(() => { clearTimeout(timer); inflight.delete(id); });
+    },
+    terminate(why = "Worker terminated", props = {}) { close(Object.assign(new Error(why), props)); try { worker.terminate(); } catch {} },
+  };
+}
+
+/** One-store IndexedDB KV (an in-memory Map when mem or without IndexedDB): tx(mode, fn) runs the callback-style
+ *  fn(store, setResult) inside one transaction; a throw in it aborts the transaction and rejects tx with that error. */
+export function openKv(dbName, storeName, mem = false) {
+  if (mem || typeof indexedDB === "undefined") {
+    let m = new Map();
+    return async (_mode, fn) => {
+      const work = new Map(m);
+      let out = null;
+      const store = { get: (k, cb) => cb(work.get(k)), put: (k, v) => void work.set(k, v),
+        clear: () => work.clear(), each: (cb) => work.forEach((v, k) => cb(k, v)) };
+      fn(store, (v) => { out = v; });
+      m = work;
+      return out;
+    };
+  }
+  const openDb = () => new Promise((res, rej) => {
+    const req = indexedDB.open(dbName, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(storeName)) req.result.createObjectStore(storeName);
+    };
+    req.onsuccess = () => res(req.result);
+    req.onerror = () => rej(req.error || new Error("IndexedDB open failed"));
+  });
+  return async (mode, fn) => {
+    const db = await openDb();
+    return new Promise((res, rej) => {
+      let tx, s;
+      try { tx = db.transaction(storeName, mode); s = tx.objectStore(storeName); }
+      catch (e) { db.close(); rej(e); return; }
+      let out = null, err = null;
+      const end = (f) => () => { db.close(); f(); };
+      const run = (f, ...a) => { try { f(...a); } catch (e) { err = e; tx.abort(); } };
+      const on = (req, cb) => { req.onsuccess = () => run(cb, req.result); };
+      tx.oncomplete = end(() => res(out));
+      tx.onabort = tx.onerror = end(() => rej(err || tx.error || new Error("IndexedDB transaction failed")));
+      run(fn, { get: (k, cb) => on(s.get(k), cb), put: (k, v) => void s.put(v, k), clear: () => void s.clear(),
+        each: (cb) => on(s.openCursor(), (c) => { if (c) { cb(c.key, c.value); c.continue(); } }) },
+      (v) => { out = v; });
+    });
+  };
+}
+
+/** Drain a ReadableStream into one Uint8Array of at most cap bytes (over cap: cancel it, then throw tooBig). */
+export async function readStreamBounded(stream, cap, tooBig, onProgress = null) {
+  if (!Number.isSafeInteger(cap) || cap < 0) throw new Error(tooBig);
+  const reader = stream.getReader(), chunks = [];
+  let n = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        const out = new Uint8Array(n);
+        for (let off = 0, i = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].byteLength; }
+        return out;
+      }
+      if (!ArrayBuffer.isView(value)) throw new Error("Invalid stream chunk");
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      n += bytes.byteLength;
+      if (n > cap) throw new Error(tooBig);
+      chunks.push(bytes);
+      onProgress?.(n, cap);
+    }
+  } catch (e) {
+    reader.cancel().catch(() => {});
+    throw e;
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+}
+
 function validateWorkerHref(urlStr, expectedBaseUrl) {
   const base = new URL(String(expectedBaseUrl || "")), u = new URL(String(urlStr || ""), base);
   if (u.protocol !== "https:" && u.protocol !== "http:" && u.protocol !== "file:") throw new Error(`Worker protocol rejected: ${u.protocol}`);
@@ -117,6 +239,10 @@ export function createTrustedWorkerUrl(relPath, baseUrl) {
   }
   return workerPolicy ? workerPolicy.createScriptURL(u.href, String(baseUrl || "")) : u;
 }
+
+/** RPC over an allowlisted same-directory module Worker (rel: "./playground_*_worker.mjs"). */
+export const spawnWorkerRpc = (rel, admit) =>
+  createWorkerRpc(new Worker(createTrustedWorkerUrl(rel, import.meta.url), { type: "module" }), admit);
 
 function ssrHtml(h) {
   const s = String(h || "");
@@ -170,18 +296,12 @@ export function createStatelessWasmCaller({
         inPtr = allocWasmRegion(memory, alloc, inAlloc, `${L}.in`);
         if (inLen > 0) new Uint8Array(memory.buffer, inPtr, inLen).set(inBytes);
       }
-      outPtr = allocWasmRegion(memory, alloc, cap, `${L}.out`, inPtr, inAlloc);
-      const invoke = () => Number(hasIn ? cur[fnName](inPtr, BigInt(inLen), outPtr, BigInt(cap)) : cur[fnName](outPtr, BigInt(cap)));
-      let rc = invoke();
-      if (hasErrSentinel ? (rc <= -2 && rc > -1000000) : (rc <= -2)) {
-        const nextCap = -rc - 1;
-        if (!Number.isSafeInteger(nextCap) || nextCap <= cap || nextCap > maxResizeBytes) throw new Error(`${label}.${fnName}: invalid resize cap=${nextCap}`);
-        free(outPtr, cap);
-        outPtr = 0;
-        cap = nextCap;
-        outPtr = allocWasmRegion(memory, alloc, cap, `${L}.resize`, inPtr, inAlloc);
-        rc = invoke();
-      }
+      const o = invokeResizable(cur, (p, n) => (hasIn ? cur[fnName](inPtr, BigInt(inLen), p, n) : cur[fnName](p, n)), {
+        label: L, cap, maxCap: maxResizeBytes, inPtr, inLen: inAlloc,
+        grows: (r) => r <= -2 && !(hasErrSentinel && r <= -1000000),
+      });
+      const { rc } = o;
+      [outPtr, cap] = [o.ptr, o.cap];
       if (rc > 0 || (rc === 0 && !treatZeroAsError)) {
         if (!Number.isSafeInteger(rc) || rc > cap) throw new Error(`${label}.${fnName}: output length out of bounds rc=${rc} cap=${cap}`);
         assertWasmRegion(memory, outPtr, rc, `${L}.ret`);

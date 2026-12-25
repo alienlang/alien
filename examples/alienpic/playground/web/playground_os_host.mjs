@@ -2,7 +2,7 @@
 // Thin alien_os.wasm broker (Section 10.2 ABI: os_k_boot / os_k_exec / os_k_read) over Pure-Alien pg_os_core.aln
 // plans and pg_os_script.aln step machines (gates, CAS VFS, approvals, crash/respawn, IPC, reboot, proofs, shell).
 
-import { allocWasmRegion, assertWasmRegion, compileWasmModule, readWasmCString } from "./playground_wasm_rt.mjs";
+import { allocWasmRegion, assertWasmRegion, compileWasmModule, invokeResizable, readWasmCString } from "./playground_wasm_rt.mjs";
 import { pgCoreCall, pgRunScript, pgRunScriptSync } from "./playground_core_bridge.mjs";
 
 const TE = new TextEncoder(), TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -36,36 +36,32 @@ function allocOsBytes(cur, bytes, label) {
 }
 
 function callOsOut(cur, label, inBuf, invoke) {
-  const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = cur;
-  const reg = (n, tag) => allocWasmRegion(memory, alloc, n, `${label}.${tag}`, inBuf?.ptr, inBuf?.allocLen);
-  let cap = 16384, outPtr = reg(cap, "out");
-  let rc = Number(invoke(cur, outPtr, cap));
-  if (rc <= -17) {
-    const nextCap = -rc - 1;
-    if (!Number.isSafeInteger(nextCap) || nextCap <= cap || nextCap > OS_MAX_RESIZE_BYTES) throw new Error(`ERR_${label.toUpperCase()}: invalid resize cap=${nextCap}`);
-    free(outPtr, cap);
-    cap = nextCap;
-    outPtr = reg(cap, "resize");
-    rc = Number(invoke(cur, outPtr, cap));
-  }
+  const { memory, alien_wasm_free: free } = cur, err = `ERR_${label.toUpperCase()}`;
+  const { ptr, cap, rc } = invokeResizable(cur, invoke, { label: err, cap: 16384, maxCap: OS_MAX_RESIZE_BYTES,
+    grows: (r) => r <= -17, inPtr: inBuf?.ptr, inLen: inBuf?.allocLen });
   if (!Number.isSafeInteger(rc) || rc <= 0 || rc > cap) {
     const d = typeof cur.alien_last_error === "function" ? readWasmCString(memory, cur.alien_last_error()) : "";
-    throw new Error(`ERR_${label.toUpperCase()}: failed rc=${rc}${d ? ` (${d})` : ""}`);
+    throw new Error(`${err}: failed rc=${rc}${d ? ` (${d})` : ""}`);
   }
-  assertWasmRegion(memory, outPtr, rc, `${label}.ret`);
-  const parsed = JSON.parse(TD.decode(new Uint8Array(memory.buffer, outPtr, rc)));
-  free(outPtr, cap); if (inBuf?.ptr) free(inBuf.ptr, inBuf.allocLen);
+  assertWasmRegion(memory, ptr, rc, `${label}.ret`);
+  const parsed = JSON.parse(TD.decode(new Uint8Array(memory.buffer, ptr, rc)));
+  free(ptr, cap); if (inBuf?.ptr) free(inBuf.ptr, inBuf.allocLen);
   return parsed;
 }
 
 function createOsKernelRuntime(st) {
   const callOsBoot = (bId, flags, manStr) => {
-    const b = TE.encode(manStr), inBuf = b.length > 0 ? allocOsBytes(st.exp, b, "os.boot.in") : { ptr: 0, len: 0, allocLen: 0 };
-    return callOsOut(st.exp, "boot", inBuf, (cur, op, cap) => cur.os_k_boot(BigInt(bId), BigInt(flags), inBuf.ptr, BigInt(inBuf.len), op, BigInt(cap)));
+    const cur = st.exp, inBuf = allocOsBytes(cur, TE.encode(manStr), "os.boot.in");
+    return callOsOut(cur, "boot", inBuf, (out, cap) => cur.os_k_boot(BigInt(bId), BigInt(flags), inBuf.ptr, BigInt(inBuf.len), out, cap));
   };
-  const callOsRead = (reqId) => callOsOut(st.exp, "read", null, (cur, op, cap) => cur.os_k_read(BigInt(reqId), op, BigInt(cap)));
+  const callOsRead = (reqId, cur = st.exp) => callOsOut(cur, "read", null, (out, cap) => cur.os_k_read(BigInt(reqId), out, cap));
+  /** Drop all per-boot host state, then adopt the replacement boot in patch. */
+  const adoptBoot = (patch) => {
+    st.defaultSlotIds.clear(); st.ipcHistory.length = 0;
+    Object.assign(st, { principals: {}, slotIndex: new Map(), cachedSnapshot: null }, patch);
+  };
   const haltKernel = (reason) => {
-    st.exp = null; st.kernelFaulted = true; st.principals = {}; st.slotIndex = new Map(); st.defaultSlotIds.clear(); st.cachedSnapshot = null;
+    adoptBoot({ exp: null, kernelFaulted: true });
     try { st.onBootChange?.({ bootId: st.bootId, reason, faulted: true }); } catch {}
   };
   const findSlot = (dom, obj, reqRights = 0) => {
@@ -82,9 +78,7 @@ function createOsKernelRuntime(st) {
       const booted = callOsBoot(st.bootId, (st.roLatched && !defer) ? 1 : 0, st.manifestText);
       const err = `ERR_TRAP_RECOVERY: AlienOS kernel failed re-boot: ${booted.error || reason}`;
       if (!booted.ok) return { ok: false, error: err };
-      Object.assign(st, { bootId: Number(booted.boot_id || st.bootId), principals: booted.principals || {},
-        slotIndex: new Map(), cachedSnapshot: null });
-      st.defaultSlotIds.clear(); st.ipcHistory.length = 0;
+      adoptBoot({ bootId: Number(booted.boot_id || st.bootId), principals: booted.principals || {} });
       return { ok: true, defer };
     } catch (e) { return { ok: false, error: errText(e) }; }
   }
@@ -136,7 +130,7 @@ function createOsKernelRuntime(st) {
     return st.cachedSnapshot || { boot_id: st.bootId, tick: 0, framed_ro: st.roLatched, domains: {}, objects: {},
       caps: {}, frames: {}, vfs_files: [], vfs_redacted: true, ipc: [], audit: [] };
   }
-  return { callOsBoot, haltKernel, findSlot, rewasm, execRaw, execAs, refreshSnapshot };
+  return { callOsBoot, adoptBoot, haltKernel, findSlot, rewasm, execRaw, execAs, refreshSnapshot };
 }
 
 /** Drive Pure-Alien pg_os_script step machines: the host runs each requested slot/exec/host step. */
@@ -163,10 +157,8 @@ function createOsScripts(st, rt) {
       const r = exec("init", "reboot", [next]);
       if (!r.ok || st.kernelFaulted) return { ok: false, error: r.error || "ERR_REBOOT" };
       const target = Number(r.output?.boot_id || next);
-      Object.assign(st, { bootId: target, principals: r.output?.principals || {}, slotIndex: new Map(),
-        cachedSnapshot: null });
-      st.ipcHistory.length = 0;
-      for (const set of [st.opRevokedObjs, st.opRevokedSlots, st.defaultSlotIds]) set.clear();
+      rt.adoptBoot({ bootId: target, principals: r.output?.principals || {} });
+      st.opRevokedObjs.clear(); st.opRevokedSlots.clear();
       return { ok: true, target };
     },
     // Kernel acknowledgments and their durable host bookkeeping commit atomically in one host step.
@@ -448,11 +440,9 @@ export async function createAlienOsHost({
   const bootResp = rt.callOsBoot(st.bootId, HOST_FRAMED_RO ? 1 : 0, st.manifestText);
   if (!bootResp?.ok) throw new Error(`ERR_BOOT: ${bootResp?.error || "AlienOS boot failed"}`);
   st.principals = bootResp.principals || {};
-  try { for (const cid of Object.keys(rt.refreshSnapshot({ notify: false, strict: true })?.caps || {})) st.defaultSlotIds.add(cid); }
-  catch {
-    if (!st.kernelFaulted && st.bootId > 1 && st.cachedSnapshot) { st.defaultSlotIds.clear(); for (const cid of Object.keys(st.cachedSnapshot.caps || {})) st.defaultSlotIds.add(cid); }
-    else { st.exp = null; st.kernelFaulted = true; st.principals = {}; st.slotIndex = new Map(); st.defaultSlotIds.clear(); st.cachedSnapshot = null; }
-  }
+  try { rt.refreshSnapshot({ notify: false, strict: true }); }
+  catch { if (st.kernelFaulted || st.bootId <= 1 || !st.cachedSnapshot) rt.adoptBoot({ exp: null, kernelFaulted: true }); } // else recovered
+  st.defaultSlotIds = new Set(Object.keys(st.cachedSnapshot?.caps || {}));
   return {
     getBootId: () => st.bootId, isFramedReadOnly: () => st.roLatched,
     getWasmStats: () => ({ trapRecoveryCount: st.trapRecoveryCount, kernelFaulted: st.kernelFaulted, memoryBytes: st.exp?.memory ? st.exp.memory.buffer.byteLength : 0 }),

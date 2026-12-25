@@ -2,7 +2,7 @@
 ;;; host scripts (pg_os_script, pg_app_script, pg_host_script): continuations, host-result accessors, and JSON helpers.
 
 (module pg_step_kit
-  (export k-step k-done done-err done-ok0 ok-map ok1 fail-map err-map r-ok r-err r-get r-out r-str vs vi vf as-i64 num-or
+  (export k-step k-done done-err done-ok0 ok-map ok1 fail-map err-map r-ok r-err r-get r-out r-str vs vi vb vm vv vf as-i64 num-or
           list-vec rev-vec vec-push js-str js-fixed1 ms1 refused-p st2 mdot fmt-f1 fmt-f2 fmt-f3 clamp-i join-vec
           digit-p to-i32 rev-onto ascii-lower)
   (import sjson :as j)
@@ -38,11 +38,11 @@
     (k-done (err-map msg)))
 
   ;; True iff host result r is an object with ok=true.
-  (def r-ok ((r any)) -> bool (and (mapp r) (j/jget-bool r "ok" nil)))
+  (def r-ok ((r any)) -> bool (and (mapp r) (vb r "ok")))
 
   ;; Host result error string (JS `r.error || dflt` semantics).
   (def r-err ((r any) (dflt str)) -> str
-    (let ((e (if (mapp r) (j/jget-str r "error" "") "")))
+    (let ((e (if (mapp r) (vs r "error") "")))
       (if (fx= (len e) 0) dflt e)))
 
   ;; Host result field key (JSON null when absent or r is not an object).
@@ -56,10 +56,19 @@
   (def r-str ((r any)) -> str (if (stringp r) r ""))
 
   ;; String variable key of script state v.
-  (def vs ((v (map str any)) (key str)) -> str (j/jget-str v key ""))
+  (def vs ((v any) (key str)) -> str (j/jget-str v key ""))
 
   ;; Integer variable key of script state v.
-  (def vi ((v (map str any)) (key str)) -> i64 (j/jget-int v key 0))
+  (def vi ((v any) (key str)) -> i64 (j/jget-int v key 0))
+
+  ;; Boolean variable key of script state v (absent or non-boolean: false).
+  (def vb ((v any) (key str)) -> bool (j/jget-bool v key nil))
+
+  ;; JSON object variable key of script state v ({} when absent).
+  (def vm ((v any) (key str)) -> (map str any) (j/jget-map v key (map)))
+
+  ;; JSON array variable key of script state v ([] when absent).
+  (def vv ((v any) (key str)) -> (vec any) (j/jget-vec v key (vec)))
 
   ;; Host value x as an i64 fixnum, or dflt for anything else.
   (def as-i64 ((x any) (dflt i64)) -> i64 (if (fixnump x) x dflt))

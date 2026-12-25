@@ -94,7 +94,7 @@
     (cond
       ((fx= pc 100) (k-step 101 v (s-exec "init" "cap_revoke" (vec (vs v "os") "slot"))))
       ((fx= pc 101) (k-step 102 v (s-refresh)))
-      ((j/jget-bool v "withSlot" nil)
+      ((vb v "withSlot")
        (k-done (put (err-map (vs v "err")) "oneShotSlot" (vs v "os"))))
       (t (done-err (vs v "err")))))
 
@@ -141,7 +141,7 @@
          (let ((slot (r-str res)))
            (if (fx= (len slot) 0)
              (done-err (cat "ERR_REVOKED: " dom " has no valid o_vfs slot"))
-             (k-step 3 v (s-exec dom (vs v "op") (vec-cons slot (j/jget-vec v "args" (vec))))))))
+             (k-step 3 v (s-exec dom (vs v "op") (vec-cons slot (vv v "args")))))))
         ((r-ok res) (done-ok (vs v "key") (r-out res)))
         (t (done-err (r-err res ""))))))
 
@@ -150,7 +150,7 @@
     (let ((ub (get-or v "useBootId" nil)))
       (k-step 3 v (s-exec (vs v "dom") "fs_write"
                     (vec (vs v "slot") (vs v "path") (vs v "content") (as-i64 ub boot) rev
-                         (j/json-bool (j/jget-bool v "create" nil)))))))
+                         (j/json-bool (vb v "create")))))))
 
   ;; True iff optional fence field key is absent/null or an exact integer (anything else fails closed).
   (def- fence-ok-p ((v (map str any)) (key str)) -> bool
@@ -167,7 +167,7 @@
          (let ((slot (r-str res)))
            (cond
              ((fx= (len slot) 0) (done-err (cat "ERR_REVOKED: " dom " has no valid o_vfs W slot")))
-             ((and (not (fixnump er)) (not (j/jget-bool v "create" nil)))
+             ((and (not (fixnump er)) (not (vb v "create")))
               (k-step 2 (put v "slot" slot) (s-exec dom "fs_stat" (vec slot (vs v "path")))))
              (t (vfs-write-exec (put v "slot" slot) (as-i64 er 0) boot)))))
         ((fx= pc 2)
@@ -207,7 +207,7 @@
   (def- any-op-revoked-p ((ks (list str)) (objs (map str any))) -> bool
     (cond
       ((null ks) nil)
-      ((j/jget-bool (get objs (car ks)) "revoked_by_op" nil) t)
+      ((vb (get objs (car ks)) "revoked_by_op") t)
       (t (any-op-revoked-p (cdr ks) objs))))
 
   ;; Restore missing default capabilities via init (reboots instead when any object epoch was op-revoked).
@@ -220,12 +220,12 @@
       ((fx= pc 1) (k-step 2 (put v "revObjs" (as-i64 res 0)) (vec "snap")))
       ((fx= pc 2)
        (let* ((snap (if (mapp res) res (map)))
-              (objs (j/jget-map snap "objects" (map))))
+              (objs (vm snap "objects")))
          (if (or (fx> (vi v "revObjs") 0) (any-op-revoked-p (map-keys objs) objs))
            (k-step 10 v (vec "reboot"))
-           (let ((plan (osc/os-plan-restore-defaults (osc/os-default-caps) (j/jget-map snap "caps" (map)))))
-             (k-step 3 v (vec "mintAll" (j/jget-vec plan "toMint" (vec))))))))
-      ((fx= pc 3) (k-step 9 (put (put v "minted" (j/jget-int res "minted" 0)) "firstErr" (j/jget-str res "firstErr" "")) (s-refresh)))
+           (let ((plan (osc/os-plan-restore-defaults (osc/os-default-caps) (vm snap "caps"))))
+             (k-step 3 v (vec "mintAll" (vv plan "toMint")))))))
+      ((fx= pc 3) (k-step 9 (put (put v "minted" (vi res "minted")) "firstErr" (vs res "firstErr")) (s-refresh)))
       ((fx= pc 9)
        (let ((minted (vi v "minted")) (fe (vs v "firstErr")))
          (if (and (fx= minted 0) (fx> (len fe) 0))
@@ -407,10 +407,10 @@
       ((fx= pc 0) (k-step 1 v (vec "snap")))
       ((fx= pc 1)
        (let ((sh (osc/shell-dispatch (vs v "line") (if (mapp res) res (map)) ro)))
-         (if (j/jget-bool sh "done" nil)
-           (k-done (put (put (map) "ok" (j/json-bool (j/jget-bool sh "ok" nil))) "output" (j/jget-str sh "output" "")))
-           (let* ((argv (j/jget-vec sh "argv" (vec)))
-                  (cmd (j/jget-str sh "cmd" ""))
+         (if (vb sh "done")
+           (k-done (put (put (map) "ok" (j/json-bool (vb sh "ok"))) "output" (vs sh "output")))
+           (let* ((argv (vv sh "argv"))
+                  (cmd (vs sh "cmd"))
                   (a1 (if (fx> (len argv) 1) (str (at argv 1)) "")))
              ;; argv[2..] joined with single spaces is the VFS write payload
              (sh-action (put (put (put v "cmd" cmd) "a1" a1) "rest" (join-vec argv 2 " ")) cmd)))))
@@ -438,8 +438,8 @@
 
   ;; Canonical capability identity key "owner|obj|rights|prefix".
   (def- cap-key ((c any)) -> str
-    (cat (j/jget-str c "owner" "") "|" (j/jget-str c "obj" "") "|" (str (j/jget-int c "rights" 0)) "|"
-         (j/jget-str c "prefix" "")))
+    (cat (vs c "owner") "|" (vs c "obj") "|" (str (vi c "rights")) "|"
+         (vs c "prefix")))
 
   ;; Set of canonical default-grant capability keys.
   (def- default-keys ((dc (vec any)) (i i64) (m (map str bool))) -> (map str bool)
@@ -447,7 +447,7 @@
 
   ;; True iff capability c is a valid, unflagged default grant (by canonical key).
   (def- default-grant-p ((c any) (dkeys (map str bool))) -> bool
-    (and (mapp c) (j/jget-bool c "valid" nil) (fx= (fxand (j/jget-int c "flags" 0) 1) 0) (has dkeys (cap-key c))))
+    (and (mapp c) (vb c "valid") (fx= (fxand (vi c "flags") 1) 0) (has dkeys (cap-key c))))
 
   ;; Collect respawned default-grant slot ids owned by dom from snapshot caps in O(C).
   (def- dom-default-slots ((ks (list str)) (caps (map str any)) (dom str) (dkeys (map str bool)) (acc (list any))) -> (vec any)
@@ -455,7 +455,7 @@
       (list-vec acc)
       (let ((c (get caps (car ks))))
         (dom-default-slots (cdr ks) caps dom dkeys
-          (if (and (default-grant-p c dkeys) (equal (j/jget-str c "owner" "") dom)) (cons (j/jget-str c "id" "") acc) acc)))))
+          (if (and (default-grant-p c dkeys) (equal (vs c "owner") dom)) (cons (vs c "id") acc) acc)))))
 
   ;; Finish with {ok: false, outcome, error}.
   (def- done-outcome ((outcome str) (msg str)) -> (map str any)
@@ -468,8 +468,8 @@
       ((fx= pc 51) (k-step 52 (if (r-ok res) v (put v "failDenied" (r-err res "ERR_DOMAIN_FAIL"))) (s-refresh)))
       ((fx> (len (vs v "failDenied")) 0)
        (done-outcome "UNSETTLED" (cat "ERR_CRASH_UNSETTLED: domain_fail denied (" (vs v "failDenied") ") after: " (vs v "err"))))
-      ((j/jget-bool v "plain" nil) (done-err (vs v "err")))
-      ((j/jget-bool v "rebootAware" nil) (done-outcome (if (moved-p v boot) "REBOOTED" "FAILED") (vs v "err")))
+      ((vb v "plain") (done-err (vs v "err")))
+      ((vb v "rebootAware") (done-outcome (if (moved-p v boot) "REBOOTED" "FAILED") (vs v "err")))
       (t (done-outcome "FAILED" (vs v "err")))))
 
   ;; Fail crash_dom after a host respawn callback threw error e during phase.
@@ -496,7 +496,7 @@
             (crash-fail 50 (put (put v "err" (cat "ERR_RESPAWN_SNAPSHOT: " (r-err res ""))) "plain" (j/json-true)) boot nil))
            ((not (r-ok res)) (done-err (cat "ERR_RESPAWN_SNAPSHOT: " (r-err res ""))))
            ((or flt (moved-p v boot)) (done-err "ERR_REBOOTED: kernel faulted or rebooted during final respawn snapshot"))
-           (t (let ((caps (j/jget-map (r-get res "snap") "caps" (map))))
+           (t (let ((caps (vm (r-get res "snap") "caps")))
                 ;; principal publication and default-slot registration commit together in one host step
                 (k-step 13 v (vec "principal" dom (r-out fin)
                                   (dom-default-slots (map-keys caps) caps dom (default-keys (osc/os-default-caps) 0 (map)) nil)))))))
@@ -510,7 +510,7 @@
 
   ;; Plan the still-valid capability slots matching durable op_revoked keys (optionally for one domain).
   (def- re-revoke-ids ((snap any) (keys (vec any)) (dom str)) -> (vec any)
-    (j/jget-vec (osc/os-plan-re-revokes (j/jget-map snap "caps" (map)) keys dom) "slotIds" (vec)))
+    (vv (osc/os-plan-re-revokes (vm snap "caps") keys dom) "slotIds"))
 
   ;; Durably re-apply operator slot revocations (op_revoked keys) after respawn or trap recovery and verify them.
   (def- sc-durable ((pc i64) (v (map str any)) (res any) (boot i64) (nested bool)) -> (map str any)
@@ -525,15 +525,15 @@
          (cond
            ((not (r-ok res)) (done-err (r-err res "")))
            (moved (done-err "pre-slot-revoke snapshot invalidated"))
-           (t (k-step 3 v (vec "revokeSlots" (re-revoke-ids (r-get res "snap") (j/jget-vec v "keys" (vec)) (vs v "dom"))
+           (t (k-step 3 v (vec "revokeSlots" (re-revoke-ids (r-get res "snap") (vv v "keys") (vs v "dom"))
                                (vi v "expect"))))))
         ((fx= pc 3)
          (if (or (not (r-ok res)) moved)
-           (done-err (cat "re-revoke slot " (j/jget-str res "cid" "") " failed: " (r-err res "ERR_REVOKE")))
+           (done-err (cat "re-revoke slot " (vs res "cid") " failed: " (r-err res "ERR_REVOKE")))
            (k-step 4 v (vec "snapStrict" (j/json-false)))))
         ((not (r-ok res)) (done-err (r-err res "")))
         (moved (done-err "post-slot-revoke verification snapshot invalidated"))
-        (t (let ((remain (re-revoke-ids (r-get res "snap") (j/jget-vec v "keys" (vec)) (vs v "dom"))))
+        (t (let ((remain (re-revoke-ids (r-get res "snap") (vv v "keys") (vs v "dom"))))
              (if (fx> (len remain) 0)
                (done-err (cat "revoked durable slot(s) remained valid: " (join-vec remain 0 ",")))
                (done-ok0)))))))
@@ -550,18 +550,18 @@
         ((fx= pc 1) (if (r-ok res) (k-step 2 (put (put v "defer" (r-get res "defer")) "boot1" boot) (vec "snapStrict" (j/json-false))) (recover-fail v (r-err res reason))))
         ((fx= pc 2)
          (if (r-ok res)
-           (k-step 3 v (vec "addDefSlots" (list-vec (map-keys (j/jget-map (r-get res "snap") "caps" (map))))))
+           (k-step 3 v (vec "addDefSlots" (list-vec (map-keys (vm (r-get res "snap") "caps")))))
            (recover-fail v (r-err res ""))))
         ((fx= pc 3) (if nested (recover-fail v (cat "snapshot trapped during recovery (" reason ")")) (k-step 6 v (vec "revokeObjs"))))
-        ((and (fx= pc 6) (j/jget-bool res "missing" nil))
-         (recover-fail v (cat "missing init revoke slot to re-revoke " (j/jget-str res "obj" ""))))
+        ((and (fx= pc 6) (vb res "missing"))
+         (recover-fail v (cat "missing init revoke slot to re-revoke " (vs res "obj"))))
         ((and (fx= pc 6) (or (not (r-ok res)) nested))
-         (recover-fail v (cat "re-revoke " (j/jget-str res "obj" "") " failed during recovery: " (r-err res "trapped"))))
+         (recover-fail v (cat "re-revoke " (vs res "obj") " failed during recovery: " (r-err res "trapped"))))
         ((fx= pc 6) (k-step 7 v (s-run "durable" (put (put (map) "dom" "") "expect" (vi v "boot1")))))
         ((fx= pc 7)
          (cond
            ((not (r-ok res)) (recover-fail v (r-err res "")))
-           ((j/jget-bool v "defer" nil) (k-step 8 v (s-exec "init" "latch_ro" (vec))))
+           ((vb v "defer") (k-step 8 v (s-exec "init" "latch_ro" (vec))))
            (t (k-step 9 v (vec "snapStrict" (j/json-false))))))
         ((fx= pc 8)
          (if (or (not (r-ok res)) nested)
@@ -602,7 +602,7 @@
            (t (k-step 21 v (s-exec d "cap_inspect" (vec (cat "c" (str i))))))))
         ((fx= pc 21)
          (let ((o (r-out res)))
-           (if (and (r-ok res) (equal (j/jget-str o "obj" "") "o_sysinfo") (j/jget-bool o "valid" nil))
+           (if (and (r-ok res) (equal (vs o "obj") "o_sysinfo") (vb o "valid"))
              (k-step 22 v (vec "learnSys" d (cat "c" (str i)) (r-get o "rights")))
              (snap-learn 24 v nil))))
         ((fx= pc 22) (k-step 23 v (s-slot d "o_sysinfo" 1)))
@@ -625,8 +625,8 @@
         ((and (fx= pc 31) (fx> (len (r-str res)) 0)) (snap-page (put (put v "dom" "kernel") "slot" (r-str res)) table))
         ((fx= pc 31) (snap-table (note-err nx "ERR_REVOKED: no sysinfo slot")))
         ((not (r-ok res)) (snap-table (note-err nx (r-err res "ERR_SNAPSHOT"))))
-        ((or (fx= (len (j/jget-str res "next" "")) 0) (fx>= (vi v "page") 128)) (snap-table nx))
-        (t (snap-page (put v "cursor" (j/jget-str res "next" "")) table)))))
+        ((or (fx= (len (vs res "next")) 0) (fx>= (vi v "page") 128)) (snap-table nx))
+        (t (snap-page (put v "cursor" (vs res "next")) table)))))
 
   ;; Request the next page of table at v.cursor.
   (def- snap-page ((v (map str any)) (table str)) -> (map str any)
@@ -640,7 +640,7 @@
 
   ;; Snapshot tail: strictness + boot fence, slot index, shell VFS redaction, normalized build.
   (def- snap-tail ((pc i64) (v (map str any)) (res any) (boot i64) (flt bool)) -> (map str any)
-    (let ((strict (j/jget-bool v "strict" nil)))
+    (let ((strict (vb v "strict")))
       (cond
         ((fx= pc 40)
          (let ((v2 (if (r-ok res) (put v "tick" (fx/ (as-i64 (r-out res) 0) 1000000)) (note-err (put v "tick" 1) (r-err res "ERR_CLOCK")))))
@@ -657,7 +657,7 @@
         ((and (fx= pc 43) (or flt (not (fx= boot (vi v "boot0"))))) (snap-fence strict ""))
         ((fx= pc 43)
          (let* ((o (r-out res))
-                (red (not (and (r-ok res) (j/jget-bool o "valid" nil) (fx> (fxand (j/jget-int o "rights" 0) 1) 0)))))
+                (red (not (and (r-ok res) (vb o "valid") (fx> (fxand (vi o "rights") 1) 0)))))
            (k-step 44 v (vec "build" (vi v "tick") (j/json-bool red)))))
         ((r-ok res) (done-ok0))
         (strict (k-done (put (fail-map) "throw" (r-err res "ERR_OS_SNAPSHOT: failed to build AlienOS snapshot"))))
@@ -690,7 +690,7 @@
         ((fx= pc 4)
          (let* ((g (num-or (get-or v "dgen" nil) (fx+ (as-i64 res 1) 1)))
                 (v2 (put v "newGen" g)))
-           (if (equal (j/jget-str (r-out (get-or v "begin" nil)) "outcome" "") "FAILED")
+           (if (equal (vs (r-out (get-or v "begin" nil)) "outcome") "FAILED")
              (done-outcome "FAILED" (cat "Domain " dom " transitioned to FAILED"))
              (k-step 5 v2 (vec "phase" "crash" g)))))
         ((and (fx<= pc 8) (fx> (len (r-str res)) 0)) (crash-phase-fail v (r-str res) boot (if (fx= pc 5) "crash" "recover")))
@@ -701,7 +701,7 @@
          (let ((rec (get-or v "rec" nil)))
            (cond
              ((not (r-ok rec)) (done-err (r-err rec "ERR_RECOVERY")))
-             ((equal (j/jget-str (r-out rec) "outcome" "") "FAILED")
+             ((equal (vs (r-out rec) "outcome") "FAILED")
               (done-outcome "FAILED" (cat "Domain " dom " exhausted restart budget -> FAILED")))
              (t (k-step 8 v (vec "phase" "recover" (vi v "newGen")))))))
         ((and (fx= pc 8) (moved-p v boot)) (done-err "ERR_REBOOTED: kernel rebooted before finish_respawn"))
@@ -713,14 +713,14 @@
   ;; Verify a post-revoke snapshot: the slot is gone, and a rebooted default grant was durably re-revoked.
   (def- revoke-verify ((v (map str any)) (snap any) (boot i64) (flt bool)) -> (map str any)
     (let* ((cid (vs v "cid"))
-           (caps (j/jget-map snap "caps" (map)))
+           (caps (vm snap "caps"))
            (key (vs v "key")))
       (cond
         (flt (done-err "ERR_KERNEL_FAULTED: kernel faulted while verifying slot revocation"))
-        ((and (not (moved-p v boot)) (j/jget-bool (get-or caps cid nil) "valid" nil))
+        ((and (not (moved-p v boot)) (vb (get-or caps cid nil) "valid"))
          (done-err (cat "ERR_REVOKE_VERIFY: revoked slot " cid " remained valid")))
-        ((and (moved-p v boot) (j/jget-bool v "isDef" nil)
-              (fx> (len (j/jget-vec (osc/os-plan-re-revokes caps (vec key) "") "slotIds" (vec))) 0))
+        ((and (moved-p v boot) (vb v "isDef")
+              (fx> (len (vv (osc/os-plan-re-revokes caps (vec key) "") "slotIds")) 0))
          (done-err (cat "ERR_REVOKE_VERIFY: revoked default grant " key " verification failed (remained valid)")))
         (t (done-ok "message" (cat "Revoked capability slot " cid))))))
 
@@ -739,7 +739,7 @@
                                "def0" (j/json-bool (default-grant-p c (default-keys (osc/os-default-caps) 0 (map)))))
                         (vec "isDefSlot" cid))))))
         ((fx= pc 2)
-         (let ((def (and (j/jget-bool v "def0" nil) (eq res (j/json-true)))))
+         (let ((def (and (vb v "def0") (eq res (j/json-true)))))
            (k-step 3 (put v "isDef" (j/json-bool def)) (vec "execRevokeSlot" cid (vs v "key") (j/json-bool def) (vi v "boot0")))))
         ((fx= pc 3)
          (if (or (not (r-ok res)) flt (moved-p v boot))
@@ -781,7 +781,7 @@
              (flt (reboot-faulted kf))
              ((not (mapp snap)) (k-step 4 (put v "err" kf) (vec "halt" "reboot_faulted")))
              ((not (fx= boot (vi v "target"))) (reboot-recovered boot))
-             (t (k-step 5 v (vec "addDefSlots" (list-vec (map-keys (j/jget-map snap "caps" (map))))))))))
+             (t (k-step 5 v (vec "addDefSlots" (list-vec (map-keys (vm snap "caps")))))))))
         ((fx= pc 4) (reboot-faulted (vs v "err")))
         ((fx= pc 5) (k-step 6 v (vec "bootPublish" "reboot")))
         (t (k-done (put (ok1 "bootId" boot)
@@ -805,8 +805,8 @@
   (def- xfer-abort ((pc i64) (v (map str any)) (boot i64) (flt bool)) -> (map str any)
     (cond
       ((fx= pc 61)
-       (if (or (j/jget-bool v "noRefresh" nil) flt (moved-p v boot)) (xfer-abort 62 v boot flt) (k-step 62 v (s-refresh))))
-      ((j/jget-bool v "rethrow" nil) (xfer-rethrow))
+       (if (or (vb v "noRefresh") flt (moved-p v boot)) (xfer-abort 62 v boot flt) (k-step 62 v (s-refresh))))
+      ((vb v "rethrow") (xfer-rethrow))
       (t (xfer-throw (vs v "err")))))
 
   ;; Receive the committed frame on dst, verify its frame id, and release it to the host callback.
@@ -884,8 +884,8 @@
         ((fx= pc 8) (xfer-discard v))
         ((fx= pc 9)
          (let ((out (r-out res)))
-           (if (or (not (r-ok res)) (not (equal (j/jget-str out "outcome" "") "committed")))
-             (xfer-discard (put v "err" (let ((e (j/jget-str out "error" ""))) (if (fx> (len e) 0) e (r-err res "ERR_QUARANTINED")))))
+           (if (or (not (r-ok res)) (not (equal (vs out "outcome") "committed")))
+             (xfer-discard (put v "err" (let ((e (vs out "error"))) (if (fx> (len e) 0) e (r-err res "ERR_QUARANTINED")))))
              (let ((bl (vi v "byteLen")))
                (k-step 11 (put v "seq" (r-get out "seq"))
                        (vec "ipcHist" (put (put (put (put (put (put (map) "seq" (r-get out "seq")) "src" src) "dst" dst)
@@ -923,9 +923,9 @@
   ;; Start ({name, args, live}) or resume ({k, res, live}) an AlienOS host script (live = boot/latch/fault view).
   (def os-script-step ((req (map str any))) -> (map str any)
     (let* ((resume (mapp (get-or req "k" nil)))
-           (k (j/jget-map req "k" (map)))
-           (v (if resume (j/jget-map k "v" (map)) (put (j/jget-map req "args" (map)) "$s" (j/jget-str req "name" ""))))
-           (live (j/jget-map req "live" (map))))
-      (route (j/jget-str v "$s" "") (if resume (j/jget-int k "pc" 0) 0) v (get-or req "res" nil)
-             (j/jget-int live "bootId" 1) (j/jget-bool live "roLatched" nil) (j/jget-bool live "faulted" nil)
-             (j/jget-bool live "nested" nil)))))
+           (k (vm req "k"))
+           (v (if resume (vm k "v") (put (vm req "args") "$s" (vs req "name"))))
+           (live (vm req "live")))
+      (route (vs v "$s") (if resume (vi k "pc") 0) v (get-or req "res" nil)
+             (j/jget-int live "bootId" 1) (vb live "roLatched") (vb live "faulted")
+             (vb live "nested")))))

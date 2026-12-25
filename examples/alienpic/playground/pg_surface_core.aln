@@ -73,7 +73,7 @@
   ;; Format `prefix file.alh:L:C: body` from alien_h_map_errors json-diag output (msg unchanged when unmapped).
   (def ah-fmt ((tab str) (msg str) (json str)) -> str
     (let* ((dec (j/decode json))
-           (notes (if (and (eq (car dec) 'ok) (mapp (cdr dec))) (j/jget-vec (cdr dec) "notes" (vec)) (vec)))
+           (notes (if (and (eq (car dec) 'ok) (mapp (cdr dec))) (sk/vv (cdr dec) "notes") (vec)))
            (use (note-loc notes "note: first use at " 0))
            (decl (note-loc notes "note: declared at " 0))
            (loc (if (equal use "") decl use))
@@ -118,10 +118,10 @@
 
   ;; Single JSON op for the editor: kinds tab, toggle, stock, pack, fmt, syntax, from_fail, ok, load_fail.
   (def ah-msg ((req (map str any))) -> (map str any)
-    (let* ((kind (j/jget-str req "kind" ""))
+    (let* ((kind (sk/vs req "kind"))
            (tab (j/jget-str req "tab" "ui"))
-           (msg (j/jget-str req "msg" ""))
-           (err (j/jget-str req "err" ""))
+           (msg (sk/vs req "msg"))
+           (err (sk/vs req "err"))
            (base (sk/ok-map)))
       (cond
         ((equal kind "tab") (put base "al" (j/json-bool (ah-tab-p tab))))
@@ -130,9 +130,9 @@
            (put base "kids" (vec (syn-btn "aln" "S-expr (.aln)" syn) (syn-btn "al" "Alien-H (.alh)" syn)))))
         ((equal kind "stock") (ah-stock tab msg))
         ((equal kind "pack")
-         (put base "b64u" (pack-map-errors (j/jget-str req "map" "") (j/jget-str req "gen" "") (j/jget-str req "src" "")
-                                           (j/jget-str req "diag" ""))))
-        ((equal kind "fmt") (put base "text" (ah-fmt tab msg (j/jget-str req "json" ""))))
+         (put base "b64u" (pack-map-errors (sk/vs req "map") (sk/vs req "gen") (sk/vs req "src")
+                                           (sk/vs req "diag"))))
+        ((equal kind "fmt") (put base "text" (ah-fmt tab msg (sk/vs req "json"))))
         ((equal kind "syntax") (put base "text" (syntax-msg tab err)))
         ((equal kind "from_fail")
          (put base "text" (cat "Cannot show " (ah-file tab ".aln") " as Alien-H (.alh): " (s/trim err)

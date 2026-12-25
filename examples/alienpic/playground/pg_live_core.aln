@@ -50,19 +50,19 @@
            (raw-au (j/jget-str post "author" "@nova"))
            (c-au (osc/clamp-utf8 (clean-author-lp raw-au 0 (len raw-au) (strbuf-new (len raw-au))) 120))
            (author (if (fx> (len c-au) 0) c-au "@nova"))
-           (raw-cap (j/jget-str post "caption" ""))
+           (raw-cap (sk/vs post "caption"))
            (caption (osc/clamp-utf8 (clean-caption-lp raw-cap 0 (len raw-cap) (strbuf-new (len raw-cap))) 3500))
            (plen (len photo))
            (alen (len author))
-           (w32 (sk/to-i32 (j/jget-int post "world_idx" 0)))
+           (w32 (sk/to-i32 (sk/vi post "world_idx")))
            (w (fxmod (if (fx< w32 0) (fx- 0 w32) w32) 6))
            (sv (let ((v (get-or post "saved" nil)))
                  (if (or (eq v '__sjson_true) (and (integerp v) (not (= (int v) 0)))) 1 0)))
-           (cmts (sk/clamp-i (sk/to-i32 (j/jget-int post "comments" 0)) 0 63))
-           (pid (sk/clamp-i (sk/to-i32 (j/jget-int post "id" 0)) 0 2097151))
+           (cmts (sk/clamp-i (sk/to-i32 (sk/vi post "comments")) 0 63))
+           (pid (sk/clamp-i (sk/to-i32 (sk/vi post "id")) 0 2097151))
            (a0 (fx+ 2000000 (fx+ (fx* plen 1000) alen)))
            (a1 (fx+ (fx* pid 1024) (fx+ (fx* cmts 16) (fx+ (fx* sv 8) w))))
-           (a2 (sk/clamp-i (sk/to-i32 (j/jget-int post "likes" 0)) -2147483648 2147483647)))
+           (a2 (sk/clamp-i (sk/to-i32 (sk/vi post "likes")) -2147483648 2147483647)))
       (put (put (put (put (map) "a0" a0) "a1" a1) "a2" a2) "str" (cat photo author caption))))
 
   ;; Pick the first candidate boundary not occurring in world, caption, or photo-bytes.
@@ -136,7 +136,7 @@
     (if (fx>= i (len rows))
       mx
       (let* ((r (at rows i))
-             (e (if (mapp r) (j/jget-int r "exposures" 0) 0)))
+             (e (if (mapp r) (sk/vi r "exposures") 0)))
         (max-exposures rows (fx+ i 1) (if (fx> e mx) e mx)))))
 
   ;; Append bar-chart SVG elements for funnel rows 0..min(6, len).
@@ -144,11 +144,11 @@
     (if (fx>= idx lim)
       (sk/rev-vec acc cnt)
       (let* ((row (at rows idx))
-             (world (j/jget-str row "world" ""))
+             (world (sk/vs row "world"))
              (wlbl (osc/clamp-utf8 world 8))
-             (exp-n (j/jget-int row "exposures" 0))
-             (eng-n (j/jget-int row "engaged" 0))
-             (sav-n (j/jget-int row "saved" 0))
+             (exp-n (sk/vi row "exposures"))
+             (eng-n (sk/vi row "engaged"))
+             (sav-n (sk/vi row "saved"))
              (y (fx+ 22 (fx* idx 21)))
              (exp-w (let ((w (f64* (f64/ (f64 exp-n) max-exp) 190.0))) (if (f64< w 2.0) 2.0 w)))
              (eng-w (let ((w (f64* (f64/ (f64 eng-n) max-exp) 190.0))) (if (f64< w 1.0) 1.0 w)))
@@ -215,7 +215,7 @@
                                                 "fill" "#5EEAD4")
                                   nil))
                       (e8 (mono-text 34 146 "#2DD4BF" 10
-                                     (cat "Step " (str (j/jget-int last "step" 0)) ": loss=" (sk/fmt-f3 ll) " " md
+                                     (cat "Step " (str (sk/vi last "step")) ": loss=" (sk/fmt-f3 ll) " " md
                                           " val_auc=" (sk/fmt-f3 la)))))
                  (sk/rev-vec (cons e8 (cons e7 (cons e6 (cons e5 base-acc)))) 9))))
            (attrs (put (put (put (put (map) "class" "pg-svg-chart") "viewBox" "0 0 310 152")
@@ -239,13 +239,13 @@
       (cons acc cnt)
       (let* ((p (at posts i))
              (pk (pack-feed-item-event p))
-             (ev1 (vec (j/jget-int pk "a0" 0) (j/jget-int pk "a1" 0) (j/jget-int pk "a2" 0) (j/jget-str pk "str" "")))
-             (pid-k (str (j/jget-int p "id" 0)))
+             (ev1 (vec (sk/vi pk "a0") (sk/vi pk "a1") (sk/vi pk "a2") (sk/vs pk "str")))
+             (pid-k (str (sk/vi p "id")))
              (acc1 (cons ev1 acc))
              (cnt1 (fx+ cnt 1)))
         (if (and has-sc (has scores pid-k))
           (feed-ev-loop posts (fx+ i 1) n scores has-sc
-            (cons (vec 6000000 i (sk/to-i32 (j/jget-int scores pid-k 0)) "") acc1)
+            (cons (vec 6000000 i (sk/to-i32 (sk/vi scores pid-k)) "") acc1)
             (fx+ cnt1 1))
           (feed-ev-loop posts (fx+ i 1) n scores has-sc acc1 cnt1)))))
 
@@ -422,7 +422,7 @@
       out
       (let ((c (if (mapp (at xs i)) (at xs i) (map))))
         (cmt-lp xs (fx+ i 1)
-                (put out i (vt/tnode "div" "ap-wc-cmt" (cat (j/jget-str c "author" "") ": " (j/jget-str c "body" "")) (vec)))))))
+                (put out i (vt/tnode "div" "ap-wc-cmt" (cat (sk/vs c "author") ": " (sk/vs c "body")) (vec)))))))
 
   ;; Build world-card comment nodes (or the empty-state hint when there are none).
   (def live-comment-trees ((xs (vec any))) -> (map str any)
@@ -437,17 +437,17 @@
       out
       (let ((e (if (mapp (at elems i)) (at elems i) (map))))
         (svg-kids-lp elems (fx+ i 1)
-                     (put out i (put (put (vt/tnode (j/jget-str e "tag" "") "" (get-or e "text" nil) (vec)) "ns" "http://www.w3.org/2000/svg")
-                                     "attrs" (j/jget-map e "attrs" (map))))))))
+                     (put out i (put (put (vt/tnode (sk/vs e "tag") "" (get-or e "text" nil) (vec)) "ns" "http://www.w3.org/2000/svg")
+                                     "attrs" (sk/vm e "attrs")))))))
 
   ;; Attach the buildTree view tree (SVG chart with its class lifted out of attrs, or the empty-state div) to a chart spec.
   (def svg-spec-tree ((spec (map str any))) -> (map str any)
-    (if (j/jget-bool spec "empty" nil)
-      (put spec "tree" (vt/tnode "div" "" (j/jget-str spec "emptyText" "") (vec)))
-      (let* ((elems (j/jget-vec spec "elems" (vec)))
-             (attrs (j/jget-map spec "attrs" (map)))
+    (if (sk/vb spec "empty")
+      (put spec "tree" (vt/tnode "div" "" (sk/vs spec "emptyText") (vec)))
+      (let* ((elems (sk/vv spec "elems"))
+             (attrs (sk/vm spec "attrs"))
              (kids (svg-kids-lp elems 0 (vec-make (len elems) nil))))
-        (put spec "tree" (put (put (vt/tnode "svg" (j/jget-str attrs "class" "") nil kids) "ns" "http://www.w3.org/2000/svg")
+        (put spec "tree" (put (put (vt/tnode "svg" (sk/vs attrs "class") nil kids) "ns" "http://www.w3.org/2000/svg")
                               "attrs" (del attrs "class"))))))
 
   ;; Upload composer status for a POST /api/posts reply: a 201 must carry integer id and tx_id (then the VM sync event
