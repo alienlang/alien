@@ -170,59 +170,6 @@
            s
            (cat s ".0"))))))
   ;; Two-level O(N) string accumulator flushing 64-chunk blocks without re-copying prior blocks.
-  (data EmitAcc
-    (EmitOk (blocks (list str)) (chunks (list str)) (ccount i64) (nbytes i64))
-    (EmitErr (msg str)))
-  ;; Creates an empty O(N) EmitAcc.
-  (def- emit-init () -> EmitAcc
-    (EmitOk nil nil 0 0))
-  ;; Appends chunk onto acc in O(1) amortized time, flushing every 64 small chunks into blocks.
-  (def- emit-push ((acc EmitAcc) (chunk str) (max-bytes i64)) -> EmitAcc
-    (match acc
-      ((EmitErr msg) (EmitErr msg))
-      ((EmitOk blocks chunks cc nbytes)
-       (let ((clen (len chunk)))
-         (cond
-           ((fx= clen 0) acc)
-           ((fx> clen (fx- max-bytes nbytes))
-            (EmitErr "yaml: emitted output exceeds max-bytes"))
-           (t
-            (let ((next-chunks (cons chunk chunks))
-                  (next-cc (fx+ cc 1))
-                  (next-bytes (fx+ nbytes clen)))
-              (if (fx>= next-cc 64)
-                (EmitOk (cons (bytes-concat (reverse next-chunks)) blocks) nil 0 next-bytes)
-                (EmitOk blocks next-chunks next-cc next-bytes)))))))))
-  ;; Finalizes an EmitAcc into a single string Result with one O(N) join across blocks.
-  (def- emit-finish ((acc EmitAcc)) -> (res/Result str str)
-    (match acc
-      ((EmitErr msg) (res/Err msg))
-      ((EmitOk blocks chunks _cc _nb)
-       (let ((all-blocks
-               (cond
-                 ((null chunks) blocks)
-                 ((null (cdr chunks)) (cons (car chunks) blocks))
-                 (t (cons (bytes-concat (reverse chunks)) blocks)))))
-         (cond
-           ((null all-blocks) (res/Ok ""))
-           ((null (cdr all-blocks)) (res/Ok (car all-blocks)))
-           (t (res/Ok (bytes-concat (reverse all-blocks)))))))))
-  ;; Builds an ASCII space indentation string of length n via doubling.
-  (def- make-spaces-loop ((chunk str) (k i64) (acc (list str))) -> str
-    (cond
-      ((fx<= k 0) (bytes-concat acc))
-      ((fx= k 1) (bytes-concat (cons chunk acc)))
-      ((fx= (fxand k 1) 1) (make-spaces-loop (cat chunk chunk) (fxshr k 1) (cons chunk acc)))
-      (t (make-spaces-loop (cat chunk chunk) (fxshr k 1) acc))))
-  ;; Returns a string containing n ASCII spaces.
-  (def- make-spaces ((n i64)) -> str
-    (cond
-      ((fx<= n 0) "")
-      ((fx= n 2) "  ")
-      ((fx= n 4) "    ")
-      ((fx= n 6) "      ")
-      ((fx= n 8) "        ")
-      (t (make-spaces-loop " " n nil))))
   ;; Scans s[i..n) checking whether every byte is safe inside an unquoted YAML 1.2 plain scalar.
   (def- plain-body-safe? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
@@ -356,11 +303,6 @@
                            (let ((b2 (byte s (fx+ stop 2)))) (or (fx= b2 190) (fx= b2 191))))
                       (quoted-yaml-len s (fx+ stop 3) n (fx+ acc1 6) rem))
                      (t (quoted-yaml-len s (fx+ stop ulen) n (fx+ acc1 ulen) rem)))))))))))))
-  ;; Returns remaining output bytes allowed in acc under max-b, or -1 if acc already failed.
-  (def- emit-remaining ((acc EmitAcc) (max-b i64)) -> i64
-    (match acc
-      ((EmitErr _) -1)
-      ((EmitOk _ _ _ nb) (fx- max-b nb))))
   ;; Formats a validated UTF-8 string as plain or double-quoted, enforcing remaining byte budget before allocating.
   (def- emit-yaml-str ((s str) (as-key? bool) (rem i64)) -> (res/Result str str)
     (cond
@@ -457,18 +399,6 @@
                 ((or (fx= b 34) (fx= b 92) (fx= b 8) (fx= b 12) (fx= b 10) (fx= b 13) (fx= b 9))
                  (quoted-json-len s (fx+ j 1) n (fx+ acc1 2) rem))
                 (t (quoted-json-len s (fx+ j 1) n (fx+ acc1 6) rem))))))))))
-  ;; Formats a validated UTF-8 JSON string enforcing remaining output budget before allocating strbuf.
-  (def- emit-json-str-checked ((s str) (acc EmitAcc) (max-b i64)) -> EmitAcc
-    (match acc
-      ((EmitErr msg) (EmitErr msg))
-      (_
-       (if (not (jscan/valid-utf8-p s))
-         (EmitErr "yaml: invalid UTF-8 string for JSON")
-         (let* ((rem (emit-remaining acc max-b))
-                (need (quoted-json-len s 0 (len s) 2 rem)))
-           (if (fx< need 0)
-             (EmitErr "yaml: emitted output exceeds max-bytes")
-             (emit-push acc (quote-json-loop! s 0 (len s) (strbuf-push-byte! (strbuf-new need) 34)) max-b)))))))
   ;; ---------------------------------------------------------------------------
   ;; Zero-allocation slice scalar classifiers, key interner, and fast scanners
   ;; ---------------------------------------------------------------------------
@@ -711,22 +641,6 @@
                 ((fx= clen 0) (let ((st (sub s lo hi))) (values st h (put kc h st))))
                 (t (intern-slot-probe s lo hi slen (if (fx>= (fx+ h 1) 120) 0 (fx+ h 1)) 1 kc))))
             (values (sub s lo hi) -1 kc))))))
-  ;; Direct-mapped string interner for values returning (values str kc1).
-  (def- intern-slice ((s str) (lo i64) (hi i64) (kc (vec str))) -> (values str (vec str))
-    (bind (st _slot kc1) (intern-slot s lo hi kc) (values st kc1)))
-  ;; First-write-wins 128-slot short-value interner (stringp-refined, never evicts established enum strings).
-  (def- intern-val-fw ((s str) (lo i64) (hi i64) (vc (vec str))) -> (values str (vec str))
-    (let ((slen (fx- hi lo)))
-      (if (or (fx<= slen 0) (fx> slen 24))
-        (values (sub s lo hi) vc)
-        (let* ((h (hash-slice-128 s lo hi)) (cached (at vc h)))
-          (if (stringp cached)
-            (let ((clen (len cached)))
-              (cond
-                ((and (fx= clen slen) (slice-eq-fast? s lo hi cached slen)) (values cached vc))
-                ((fx= clen 0) (let ((st (sub s lo hi))) (values st (put vc h st))))
-                (t (values (sub s lo hi) vc))))
-            (values (sub s lo hi) vc))))))
   ;; Fused identifier key scan + 120-slot first-write-wins key interner directly from s[p..n) without prior EOL scan.
   ;; Returns (values col key slot kc1); col = -1 on non-identifier/Core-Schema-bool/null key.
   (def- scan-and-intern-key ((s str) (p i64) (n i64) (kc (vec str))) -> (values i64 str i64 (vec str))
@@ -990,19 +904,14 @@
            (if (fx= (fxand __pk1 1) 1)
              (let ((__ub (u64-and __pw2 255))) (if (fixnump __ub) (strbuf-push-byte! ,sb __ub) ,sb))
              ,sb)))))
-  ;; Inlined 8B->16B SWAR double-quoted escape loop (sb param 0, in-word escape decode, zero u64 boxing, zero-copy freeze).
+  ;; Inlined 8B SWAR double-quoted escape loop (sb param 0, in-word escape decode, zero discarded w1 load, zero-copy freeze).
   (def- scan-fast-dq-sb ((sb !strbuf) (s str) (p i64) (n i64)) -> (values str i64)
     (cond
       ((fx<= (fx+ p 8) n)
        (let* ((w0 (bytes-u64-at s p))
               (m0 (dq-spec-u64 w0)))
          (if (u64= m0 0)
-           (let (((s1 !strbuf) (strbuf-push-u64! sb w0)) (p1 (fx+ p 8)))
-             (if (fx<= (fx+ p1 8) n)
-               (let ((w1 (bytes-u64-at s p1)))
-                 (if (u64= (dq-spec-u64 w1) 0) (scan-fast-dq-sb (strbuf-push-u64! s1 w1) s (fx+ p 16) n)
-                   (scan-fast-dq-sb s1 s p1 n)))
-               (scan-fast-dq-sb s1 s p1 n)))
+           (scan-fast-dq-sb (strbuf-push-u64! sb w0) s (fx+ p 8) n)
            (let* ((tz (i64-ctz m0)) (sh (fxand tz -8)) (k (fxshr tz 3)) (b (u64-and (u64-shr w0 sh) 255)))
              (cond
                ((u64= b 34) (values (strbuf-to-str (if (fx= k 0) sb (push-u64-k-dq! sb w0 k))) (fx+ (fx+ p k) 1)))
@@ -1311,19 +1220,6 @@
   ;; Normalizes CR/CRLF line breaks in s[start..n) to LF in one SIMD pass so CRLF YAML hits the fast parser.
   (def- normalize-cr-to-lf ((s str) (start i64) (n i64)) -> str
     (norm-cr-loop s start n (strbuf-new (fx- n start))))
-  ;; Inline O(1) fast indent match for map-indent in {0, 2, 4, 6} when line at ls starts an identifier key; returns p or -1.
-  (def- fast-line-at-indent ((s str) (ls i64) (n i64) (ind i64)) -> i64
-    (let ((p (fx+ ls ind)))
-      (cond
-        ((fx>= p n) -1)
-        ((case ind
-           (4 (fx= (bytes-u32-at s ls) 538976288))
-           (2 (fx= (bytes-u16-at s ls) 8224))
-           (6 (and (fx= (bytes-u32-at s ls) 538976288) (fx= (bytes-u16-at s (fx+ ls 4)) 8224)))
-           (0 t)
-           (else nil))
-         (let ((b (byte s p))) (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)) p -1)))
-        (t -1))))
   ;; Inline O(1) fast indent match for block sequence `- ` at seq-indent in {0, 2, 4, 6}; returns dash pos p or -1.
   (def- fast-seq-at-indent ((s str) (ls i64) (n i64) (ind i64)) -> i64
     (let ((p (fx+ ls ind)))
