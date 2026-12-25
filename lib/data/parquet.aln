@@ -741,47 +741,6 @@
   (defmacro decompress-page-into (s codec q e raw sc)
     `(if (fx= ,codec 1) (snappy/decompress-into-u8! ,s ,q ,e ,raw ,sc) (z4/block-decompress-into-u8! ,s ,q ,e ,raw ,sc)))
 
-  ;; Streams required PLAIN INT64 pages directly into chunk-wide !i64-vec out using ONE reusable scratch !u8-vec.
-  ;; Returns empty !i64-vec on any decode mismatch.
-  (def- stream-plain-ints ((s str) (codec i64) (xs (list p/PlainSpan)) (base i64)
-                           (scratch !u8-vec) (out !i64-vec)) -> !i64-vec
-    (if (null xs) out
-      (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
-             (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)))
-        (if (not (p/plainspan-comp sp))
-          (stream-plain-ints s codec (cdr xs) (fx+ base pn) scratch (v/str-to-i64-into! s q out base pn))
-          (let (((sc1 !u8-vec) (decompress-page-into s codec q e raw scratch)))
-            (if (fx= (u8-vec-len sc1) 0) (i64-vec-make 0 0)
-              (let (((o2 !i64-vec) (v/u8-to-i64-into! sc1 out base pn)))
-                (stream-plain-ints s codec (cdr xs) (fx+ base pn) sc1 o2))))))))
-
-  ;; Streams required PLAIN INT32 pages directly into native chunk-wide !i32-vec out using ONE reusable scratch !u8-vec.
-  ;; Returns empty i32-vec on any decode mismatch.
-  (def- stream-plain-i32 ((s str) (codec i64) (xs (list p/PlainSpan)) (base i64)
-                          (scratch !u8-vec) (out !i32-vec)) -> i32-vec
-    (if (null xs) (let ((done out)) done)
-      (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
-             (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)))
-        (if (not (p/plainspan-comp sp))
-          (stream-plain-i32 s codec (cdr xs) (fx+ base pn) scratch (v/str-to-i32v-into! s q out base pn))
-          (let (((sc1 !u8-vec) (decompress-page-into s codec q e raw scratch)))
-            (if (fx= (u8-vec-len sc1) 0) (i32-vec-make 0 0)
-              (let (((o2 !i32-vec) (v/u8-to-i32v-into! sc1 out base pn)))
-                (stream-plain-i32 s codec (cdr xs) (fx+ base pn) sc1 o2))))))))
-
-  ;; Streams required PLAIN DOUBLE pages directly into chunk-wide !f64-vec out using ONE reusable scratch !u8-vec.
-  (def- stream-plain-doubles ((s str) (codec i64) (xs (list p/PlainSpan)) (base i64)
-                              (scratch !u8-vec) (out !f64-vec)) -> !f64-vec
-    (if (null xs) out
-      (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
-             (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)))
-        (if (not (p/plainspan-comp sp))
-          (stream-plain-doubles s codec (cdr xs) (fx+ base pn) scratch (v/str-to-f64-into! s q out base pn))
-          (let (((sc1 !u8-vec) (decompress-page-into s codec q e raw scratch)))
-            (if (fx= (u8-vec-len sc1) 0) (f64-vec-make 0 0.0)
-              (let (((o2 !f64-vec) (v/u8-to-f64-into! sc1 out base pn)))
-                (stream-plain-doubles s codec (cdr xs) (fx+ base pn) sc1 o2))))))))
-
   ;; Appends one decoded BYTE_ARRAY page's prefixed Seg onto segs; returns nil on truncated PLAIN payload.
   (defmacro push-bytes-page-seg (pg q e base pn empty segs)
     `(match (by/plain-seg ,pg ,q ,e ,base ,pn ,empty 0 t)
@@ -929,7 +888,7 @@
                        (bytes-to-i32-vec s (p/plainspan-q (car spans)) n)
                        (let (((sc !u8-vec) (if (fx= codec 0) (u8-vec-make 0 0)
                                              (ensure-page-scratch-for (u8-vec-make 0 0) codec mx))))
-                         (stream-plain-i32 s codec spans 0 sc (i32-vec-make n 0))))))
+                         (v/stream-plain-i32 s spans 0 sc (i32-vec-make n 0))))))
                (if (fx= (len iv) 0) nil
                  (cons (make-column leaf g n empty empty (v/I32s iv) 0 (m/chunk-stats c) rows tab) nbg))))
             ((fx= ty 2)
@@ -938,7 +897,7 @@
                        (bytes-to-i64-vec s (p/plainspan-q (car spans)) n)
                        (let* (((sc !u8-vec) (if (fx= codec 0) (u8-vec-make 0 0)
                                               (ensure-page-scratch-for (u8-vec-make 0 0) codec mx)))
-                              ((done !i64-vec) (stream-plain-ints s codec spans 0 sc (i64-vec-make n 0))))
+                              ((done !i64-vec) (v/stream-plain-ints s spans 0 sc (i64-vec-make n 0))))
                          done))))
                (if (fx= (len iv) 0) nil
                  (cons (make-column leaf g n empty empty (v/Ints iv) 0 (m/chunk-stats c) rows tab) nbg))))
@@ -949,7 +908,7 @@
                    (cons (make-column leaf g n empty empty (v/Floats fv (map)) 0 (m/chunk-stats c) rows tab) nbg)))
                (let* (((sc !u8-vec) (if (fx= codec 0) (u8-vec-make 0 0)
                                       (ensure-page-scratch-for (u8-vec-make 0 0) codec mx)))
-                      ((fv !f64-vec) (stream-plain-doubles s codec spans 0 sc (f64-vec-make n 0.0))))
+                      ((fv !f64-vec) (v/stream-plain-doubles s spans 0 sc (f64-vec-make n 0.0))))
                  (if (fx= (f64-vec-len fv) 0) nil
                    (cons (make-column leaf g n empty empty (finish-f64! fv tab -1 0 0 0 (make-map)) 0 (m/chunk-stats c) rows tab) nbg)))))
             (t
@@ -1286,20 +1245,13 @@
                    (_ nil)))))
             (_ nil))))))
 
-  ;; Pre-plans and charges all PLAIN/SNAPPY chunks before any slab allocation (shaken from read-selected).
-  (def- prep-plain-slab ((s str) (cs (list m/Chunk)) (bg p/Budget) (acc (list p/PlainPlan))) -> (? (pair (list p/PlainPlan) p/Budget))
-    (if (null cs) (cons (reverse acc) bg)
-      (let* ((c (car cs)) (codec (m/chunk-codec c)) (pl (if (fx<= codec 1) (fast-plain-plan s c bg) nil)))
-        (if (null pl) nil (prep-plain-slab s (cdr cs) (p/plainplan-budget pl) (cons pl acc))))))
-
-  ;; Decodes pre-planned, pre-charged required PLAIN/SNAPPY INT64/DOUBLE chunks into one contiguous slab (shaken from read-selected).
-  (def- fill-plain-slab ((s str) (cs (list m/Chunk)) (pls (list p/PlainPlan)) (ty i64) (tab f64-vec) (off i64) (iout !i64-vec) (fout !f64-vec)) -> (? v/Vals)
-    (if (null cs) (if (fx= ty 2) (v/Ints iout) (finish-f64! fout tab -1 0 0 0 (make-map)))
-      (let* ((c (car cs)) (pl (car pls)) (cnt (m/chunk-count c)) (codec (m/chunk-codec c)) (spans (p/plainplan-spans pl))
-             ((sc !u8-vec) (if (fx= codec 0) (u8-vec-make 0 0) (ensure-page-scratch-for (u8-vec-make 0 0) codec (p/plainplan-max-raw pl)))))
-        (if (fx= ty 2)
-          (let (((iv !i64-vec) (stream-plain-ints s codec spans off sc iout))) (if (fx= (i64-vec-len iv) 0) nil (fill-plain-slab s (cdr cs) (cdr pls) ty tab (fx+ off cnt) iv fout)))
-          (let (((fv !f64-vec) (stream-plain-doubles s codec spans off sc fout))) (if (fx= (f64-vec-len fv) 0) nil (fill-plain-slab s (cdr cs) (cdr pls) ty tab (fx+ off cnt) iout fv)))))))
+  ;; Decodes one pre-planned, pre-charged required PLAIN/SNAPPY/LZ4_RAW INT64/DOUBLE slab reusing ONE scratch !u8-vec across all chunks.
+  (def- fill-plain-slab ((s str) (pl p/PlainPlan) (ty i64) (tab f64-vec) (iout !i64-vec) (fout !f64-vec)) -> (? v/Vals)
+    (let* ((spans (p/plainplan-spans pl)) (mx (p/plainplan-max-raw pl))
+           ((sc !u8-vec) (if (fx= mx 0) (u8-vec-make 0 0) (u8-vec-make (fx+ mx 64) 0))))
+      (if (fx= ty 2)
+        (let (((iv !i64-vec) (v/stream-plain-ints s spans 0 sc iout))) (if (fx= (i64-vec-len iv) 0) nil (v/Ints iv)))
+        (let (((fv !f64-vec) (v/stream-plain-doubles s spans 0 sc fout))) (if (fx= (f64-vec-len fv) 0) nil (finish-f64! fv tab -1 0 0 0 (make-map)))))))
 
   ;; Collects chunks of leaf li across gs if eligible for a >=12 MiB T=1 multi-RG dictionary slab, returning (cons tot chunks).
   (def- dict-slab-chunks ((f m/File) (gs (list i64)) (li i64) (vmax i64) (tot i64) (acc (list m/Chunk))) -> (? (pair i64 (list m/Chunk)))
@@ -1440,45 +1392,18 @@
   ;; Slim worker payload for read-parallel: omits leaf/stats/pow2/Budget; `subs` holds per-chunk fallback only if a grouped slab declines.
   (struct ParCol (count i64) (defs (? i64-vec)) (reps (? i64-vec)) (values v/Vals) (mask (vec bool)) (subs (list ParCol)))
 
-  ;; Strips references to the whole file string s from borrowed segments before returning from a pmap-vec worker.
-  (def- detach-segs-loop ((gs (vec by/Seg)) (s str) (i i64) (n i64) (sg (!vec by/Seg)) (mk (!vec bool)))
-    -> (pair (vec by/Seg) (vec bool))
-    (if (fx>= i n) (cons sg mk)
-      (let* ((g (at gs i)) (b (eq (by/seg-data g) s)))
-        (detach-segs-loop gs s (fx+ i 1) n
-                          (vec-set sg i (if b (by/make-seg (by/seg-base g) (by/seg-count g) "" (by/seg-offsets g) (by/seg-prefixed g)) g))
-                          (vec-set mk i b)))))
-
-  ;; Detaches borrowed segments into affine vectors in one pass.
-  (def- detach-segs ((gs (vec by/Seg)) (s str)) -> (pair (vec by/Seg) (vec bool))
-    (let ((n (len gs)))
-      (if (fx= n 0) (cons gs (vec))
-        (detach-segs-loop gs s 0 n (vec-make n (at gs 0)) (vec-make n nil)))))
-
-  ;; Restores the shared file string s into borrowed segments on the calling thread in O(pages) time.
-  (def- reattach-segs-loop ((gs (vec by/Seg)) (mk (vec bool)) (s str) (i i64) (n i64) (out (!vec by/Seg))) -> (vec by/Seg)
-    (if (fx>= i n) out
-      (let ((g (at gs i)))
-        (reattach-segs-loop gs mk s (fx+ i 1) n
-                            (vec-set out i (if (at mk i) (by/make-seg (by/seg-base g) (by/seg-count g) s (by/seg-offsets g) (by/seg-prefixed g)) g))))))
-
-  ;; Reattaches borrowed segments into an affine vector in one pass.
-  (def- reattach-segs ((gs (vec by/Seg)) (mk (vec bool)) (s str)) -> (vec by/Seg)
-    (let ((n (len gs)))
-      (if (fx= n 0) gs (reattach-segs-loop gs mk s 0 n (vec-make n (at gs 0))))))
-
   ;; Detaches file-string borrows and strips caller-known metadata (leaf/stats/pow2) before returning from pmap-vec.
   (def- detach-col ((col Column) (s str)) -> ParCol
     (let* ((d (column-defs col)) (rp (column-reps col)) (vs (column-raw-vals col))
            (do (if (fx= (len d) 0) nil d)) (ro (if (fx= (len rp) 0) nil rp)) (cnt (column-count col)))
       (match vs
         ((v/Bytes gs)
-         (let ((p (detach-segs gs s)))
+         (let ((p (by/detach-segs gs s)))
            (make-parcol cnt do ro (v/Bytes (car p)) (cdr p) nil)))
         ((v/Dict ix dv)
          (match dv
            ((v/Bytes gs)
-            (let ((p (detach-segs gs s)))
+            (let ((p (by/detach-segs gs s)))
               (make-parcol cnt do ro (v/Dict ix (v/Bytes (car p))) (cdr p) nil)))
            (_ (make-parcol cnt do ro vs (vec) nil))))
         (_ (make-parcol cnt do ro vs (vec) nil)))))
@@ -1489,10 +1414,10 @@
            (d (parcol-defs pc)) (rp (parcol-reps pc))
            (vs (if (fx= (len mk) 0) vs0
                  (match vs0
-                   ((v/Bytes gs) (v/Bytes (reattach-segs gs mk s)))
+                   ((v/Bytes gs) (v/Bytes (by/reattach-segs gs mk s)))
                    ((v/Dict ix dv)
                     (match dv
-                      ((v/Bytes gs) (v/Dict ix (v/Bytes (reattach-segs gs mk s))))
+                      ((v/Bytes gs) (v/Dict ix (v/Bytes (by/reattach-segs gs mk s))))
                       (_ vs0)))
                    (_ vs0)))))
       (make-column (m/chunk-leaf ch) (task-group t1) (parcol-count pc)
@@ -1505,10 +1430,11 @@
       (let* ((c (task-chunk (at tasks i))) (ty (m/leaf-type (m/chunk-leaf c))))
         (count-los-tasks tasks (fx+ i 1) n (if (and (or (fx= ty 2) (fx= ty 5)) (fx>= (m/chunk-count c) 131072)) (fx+ acc 1) acc)))))
 
-  ;; True when chunk c is a required >=1 MiB UNCOMPRESSED/SNAPPY INT64/DOUBLE chunk eligible for parallel THP slab grouping.
+  ;; True when chunk c is a required >=1 MiB UNCOMPRESSED/SNAPPY/LZ4_RAW INT64/DOUBLE chunk eligible for THP slab grouping.
   (def- par-slab-elig? ((c m/Chunk)) -> bool
     (let* ((lf (m/chunk-leaf c)) (ty (m/leaf-type lf)) (cd (m/chunk-codec c)))
-      (and (or (fx= ty 2) (fx= ty 5)) (fx= (m/leaf-def lf) 0) (fx= (m/leaf-rep lf) 0) (fx<= cd 1) (fx>= (m/chunk-count c) 131072))))
+      (and (or (fx= ty 2) (fx= ty 5)) (fx= (m/leaf-def lf) 0) (fx= (m/leaf-rep lf) 0)
+           (or (fx<= cd 1) (fx= cd 7)) (fx>= (m/chunk-count c) 131072))))
 
   ;; Takes up to rem consecutive row-group task indices for column ci while total entries <= 1048576 (<= 8 MiB THP worker slab).
   (def- take-par-slab ((tasks (vec Task)) (gi i64) (gcnt i64) (ci i64) (ncols i64) (rem i64) (tot i64) (acc (list i64))) -> (list i64)
@@ -1517,38 +1443,29 @@
         (if (or (not (par-slab-elig? c)) (fx> (fx+ tot cnt) 1048576)) (reverse acc)
           (take-par-slab tasks (fx+ gi 1) gcnt ci ncols (fx- rem 1) (fx+ tot cnt) (cons idx acc))))))
 
-  ;; Groups >=1 MiB required INT64/DOUBLE PLAIN/SNAPPY/DICT tasks by K=2 (1-col, 2.8 MiB) or K=4 (multi-col, 5.6 MiB) for 2 MiB THP.
+  ;; Groups >=1 MiB required INT64/DOUBLE PLAIN/SNAPPY/LZ4_RAW/DICT tasks by K=2 (1-col, >=2 MiB) or K=4 (multi-col, >=4 MiB) for 2 MiB THP.
   (def- pack-par-jobs ((tasks (vec Task)) (gi i64) (gcnt i64) (ci i64) (ncols i64) (st i64) (acc (list (list i64)))) -> (vec (list i64))
     (cond ((fx>= ci ncols) (apply vec (reverse acc)))
           ((fx>= gi gcnt) (pack-par-jobs tasks 0 gcnt (fx+ ci 1) ncols st acc))
           (t (let* ((idx (fx+ (fx* gi ncols) ci))
-                    (grp (if (and (fx>= gcnt 8) (par-slab-elig? (task-chunk (at tasks idx)))) (take-par-slab tasks gi gcnt ci ncols st 0 nil) nil))
+                    (grp (if (and (fx>= gcnt 8) (par-slab-elig? (task-chunk (at tasks idx))))
+                           (take-par-slab tasks gi gcnt ci ncols st 0 nil) nil))
                     (gl (len grp)))
                (if (fx>= gl 2) (pack-par-jobs tasks (fx+ gi gl) gcnt ci ncols st (cons grp acc))
                  (pack-par-jobs tasks (fx+ gi 1) gcnt ci ncols st (cons (list idx) acc)))))))
 
-  ;; LPT scheduling weight of a parallel job (sum of chunk raw weights, +25% on ZSTD DOUBLE).
-  (def- job-lpt-w ((tasks (vec Task)) (ks (list i64)) (acc i64)) -> i64
-    (if (null ks) acc
-      (let* ((ch (task-chunk (at tasks (car ks)))) (raw (m/chunk-raw-size ch))
-             (w (if (and (fx= (m/chunk-codec ch) 6) (fx= (m/leaf-type (m/chunk-leaf ch)) 5) (fx> raw 0) (fx<= raw 576460752303423487))
-                  (fx+ raw (fxshr raw 2)) raw)))
-        (job-lpt-w tasks (cdr ks) (fx+ acc (if (fx> w 0) w 0))))))
+  ;; Extracts the m/Chunk vector from tasks[i..n) for LPT job weighting.
+  (def- task-chunks ((tasks (vec Task)) (i i64) (n i64) (out (!vec m/Chunk))) -> (vec m/Chunk)
+    (if (fx>= i n) (let (((done (vec m/Chunk)) out)) done)
+      (task-chunks tasks (fx+ i 1) n (vec-set out i (task-chunk (at tasks i))))))
 
-  ;; Shifts smaller-weight job indices right during LPT insertion sort (for nj <= 128).
-  (def- lpt-shift ((tasks (vec Task)) (jobs (vec (list i64))) (ord (!vec i64)) (j i64) (idx i64) (w i64)) -> (!vec i64)
-    (if (fx< j 0) (vec-set ord 0 idx)
-      (let ((cur (vec-ref ord j)))
-        (if (fx< (job-lpt-w tasks (at jobs cur) 0) w) (lpt-shift tasks jobs (vec-set ord (fx+ j 1) cur) (fx- j 1) idx w)
-          (vec-set ord (fx+ j 1) idx)))))
-
-  ;; Initializes ord[0..m) = 0..m-1 and sorts [0..nj) by descending LPT work weight (when nj in 2..128).
-  (def- lpt-sort ((tasks (vec Task)) (jobs (vec (list i64))) (ord (!vec i64)) (i i64) (m i64) (nj i64) (phase i64)) -> (vec i64)
-    (cond ((fx= phase 0) (cond ((fx< i m) (lpt-sort tasks jobs (vec-set ord i i) (fx+ i 1) m nj 0))
-                               ((and (fx> nj 1) (fx<= nj 128)) (lpt-sort tasks jobs ord 1 m nj 1))
-                               (t (let (((done (vec i64)) ord)) done))))
-          ((fx>= i nj) (let (((done (vec i64)) ord)) done))
-          (t (let ((idx (vec-ref ord i))) (lpt-sort tasks jobs (lpt-shift tasks jobs ord (fx- i 1) idx (job-lpt-w tasks (at jobs idx) 0)) (fx+ i 1) m nj 1)))))
+  ;; Returns job order ord[0..m): sorted descending by saturating LPT weight when nj <= 126, else identity [0..m)
+  ;; so pmap-vec contiguous range chunking above 126 tasks never packs all large jobs onto worker 0.
+  (def- lpt-sort ((tasks (vec Task)) (jobs (vec (list i64))) (m i64) (nj i64)) -> (vec i64)
+    (if (fx<= nj 126)
+      (let ((n (len tasks)))
+        (v/lpt-sort-jobs (task-chunks tasks 0 n (vec-make n (task-chunk (at tasks 0)))) jobs m nj))
+      (v/id-order m)))
 
   ;; Decodes each chunk of a declined grouped job individually, tagging any error with its exact original task index.
   (def- decode-job-fallback ((s str) (tasks (vec Task)) (ks (list i64)) (tab f64-vec) (coal-s bool) (acc (list ParCol))) -> (r/Result ParCol (pair i64 str))
@@ -1558,11 +1475,12 @@
           ((r/Err e) (r/Err (cons k0 e)))
           ((r/Ok st) (decode-job-fallback s tasks (cdr ks) tab coal-s (cons (detach-col (car st) s) acc)))))))
 
-  ;; Collects chunks, total entries, and summed Budget for a grouped parallel slab job.
+  ;; Collects chunks, total entries, and summed Budget for a parallel slab job ks.
   (def- job-slab-prep ((tasks (vec Task)) (ks (list i64)) (tot i64) (br i64) (bp i64) (bv i64) (cs (list m/Chunk))) -> (values i64 p/Budget (list m/Chunk))
     (if (null ks) (values tot (p/make-budget br bp bv) (reverse cs))
       (let* ((t1 (at tasks (car ks))) (c (task-chunk t1)) (b (task-budget t1)))
-        (job-slab-prep tasks (cdr ks) (fx+ tot (m/chunk-count c)) (fx+ br (p/budget-raw b)) (fx+ bp (p/budget-pages b)) (fx+ bv (p/budget-values b)) (cons c cs)))))
+        (job-slab-prep tasks (cdr ks) (fx+ tot (m/chunk-count c))
+                       (fx+ br (p/budget-raw b)) (fx+ bp (p/budget-pages b)) (fx+ bv (p/budget-values b)) (cons c cs)))))
 
   ;; Places one job's decoded Column(s) (1-RG, grouped THP slab slice, or fallback subs) into flat grid[0..n).
   (def- place-job-cols ((tasks (vec Task)) (ks (list i64)) (pc ParCol) (subs (list ParCol)) (off i64) (s str) (tab f64-vec) (empty i64-vec) (grid (!vec (? Column)))) -> (!vec (? Column))
@@ -1598,32 +1516,150 @@
             (if (or (fx= g cur) (fx< cur 0)) (emit-par-batches f tasks grid (fx+ i 1) n g (cons col cols) out)
               (emit-par-batches f tasks grid (fx+ i 1) n g (list col) (cons (make-batch cur (group-rows f cur) (apply vec (reverse cols))) out))))))))
 
+  ;; Checks whether all tasks in [i..n) are homogeneous required INT64/INT32 chunks with fast-PLAIN codecs (0/1/7, may mix);
+  ;; returns (values ty max-cnt) or (-1 0) on any ineligible task.
+  (def- leaf-plain-scan ((tasks (vec Task)) (i i64) (n i64) (ty i64) (tot i64) (mx i64)) -> (values i64 i64)
+    (if (fx>= i n) (if (fx> tot 0) (values ty mx) (values -1 0))
+      (let* ((c (task-chunk (at tasks i))) (lf (m/chunk-leaf c)) (cd (m/chunk-codec c)) (cnt (m/chunk-count c)))
+        (if (and (fx= (m/leaf-type lf) ty) (fx= (m/leaf-def lf) 0) (fx= (m/leaf-rep lf) 0)
+                 (fx< (m/chunk-dict c) 0) (or (fx= cd 0) (fx= cd 1) (fx= cd 7))
+                 (fx> cnt 0) (fx<= cnt 1048576) (fx<= cnt (fx- 8388608 tot)))
+          (leaf-plain-scan tasks (fx+ i 1) n ty (fx+ tot cnt) (if (fx> cnt mx) cnt mx))
+          (values -1 0)))))
+
+  ;; Pre-scans all n standalone tasks into PlainPlans BEFORE pmap-vec (<=64 pages/chunk, <=1024 total caller pages).
+  (def- prep-1chunk-plans ((s str) (tasks (vec Task)) (tw i64) (i i64) (n i64) (prem i64) (acc (list p/PlainPlan))) -> (? (vec p/PlainPlan))
+    (cond
+      ((fx>= i n) (apply vec (reverse acc)))
+      ((fx<= prem 0) nil)
+      (t (let* ((t1 (at tasks i)) (c (task-chunk t1)) (b0 (task-budget t1))
+                (bp0 (p/budget-pages b0)) (cap (if (fx< prem 64) prem 64))
+                (bg (if (fx<= bp0 cap) b0 (p/make-budget (p/budget-raw b0) cap (p/budget-values b0))))
+                (pl (p/scan-plain-plan s c bg tw)))
+           (if (or (null pl) (and (fx= (m/chunk-codec c) 7) (fx> (p/plainplan-max-raw pl) 16777216))) nil
+             (let ((used (fx- (p/budget-pages bg) (p/budget-pages (p/plainplan-budget pl)))))
+               (prep-1chunk-plans s tasks tw (fx+ i 1) n (fx- prem used) (cons pl acc))))))))
+
+  ;; Pre-scans and budget-charges ALL nj grouped/LPT jobs on the caller BEFORE pmap-vec (<=1024 total caller pages).
+  (def- prep-leaf-plans ((s str) (tasks (vec Task)) (jobs (vec (list i64))) (ord (vec i64)) (tw i64)
+                         (j i64) (nj i64) (prem i64) (acc (list p/PlainPlan))) -> (? (vec p/PlainPlan))
+    (cond
+      ((fx>= j nj) (apply vec (reverse acc)))
+      ((fx<= prem 0) nil)
+      (t (bind ((_tot i64) (bg0 p/Budget) (cs (list m/Chunk))) (job-slab-prep tasks (at jobs (at ord j)) 0 0 0 0 nil)
+           (let* ((bp0 (p/budget-pages bg0)) (lim (if (null (cdr cs)) 64 256))
+                  (jcap (if (fx< prem lim) prem lim)) (bp (if (fx<= bp0 jcap) bp0 jcap))
+                  (bg (p/make-budget (p/budget-raw bg0) bp (p/budget-values bg0)))
+                  (pl (p/scan-plain-list s cs tw bg 1048576 0 0 nil nil)))
+             (if (null pl) nil
+               (let ((used (fx- bp (p/budget-pages (p/plainplan-budget pl)))))
+                 (prep-leaf-plans s tasks jobs ord tw (fx+ j 1) nj (fx- prem used) (cons pl acc)))))))))
+
+  ;; Populates grid[0..n) with zero-copy slices from raw i64-vec / i32-vec job results (nil if any job failed decompression).
+  (def- fill-leaf-grid ((tasks (vec Task)) (jobs (vec (list i64))) (ord (vec i64)) (ri (vec (? i64-vec))) (r3 (vec (? i32-vec)))
+                        (ty i64) (j i64) (nj i64) (ks (list i64)) (vs (? v/Vals)) (off i64)
+                        (tab f64-vec) (empty i64-vec) (grid (!vec (? Column)))) -> (? (vec (? Column)))
+    (cond
+      ((and (pairp ks) (not (null vs)))
+       (let* ((k (car ks)) (t1 (at tasks k)) (ch (task-chunk t1)) (cnt (m/chunk-count ch)))
+         (fill-leaf-grid tasks jobs ord ri r3 ty j nj (cdr ks) vs (fx+ off cnt) tab empty
+                         (vec-set grid k (make-column (m/chunk-leaf ch) (task-group t1) cnt empty empty vs off (m/chunk-stats ch) (task-rows t1) tab)))))
+      ((fx>= j nj) (let (((done (vec (? Column))) grid)) done))
+      (t (let ((v1 (if (fx= ty 2) (let ((v (at ri j))) (if (null v) nil (v/Ints v))) (let ((v (at r3 j))) (if (null v) nil (v/I32s v))))))
+           (if (null v1) nil
+             (fill-leaf-grid tasks jobs ord ri r3 ty (fx+ j 1) nj
+                             (if (fx= (len jobs) 0) (list (at ord j)) (at jobs (at ord j))) v1 0 tab empty grid))))))
+
+  ;; Populates grid[0..n) from LPT-bucketed standalone i64-vec / i32-vec results (off=0 zero-copy column-values).
+  (def- fill-bkt-grid ((tasks (vec Task)) (bkts (vec (list i64))) (bi (vec (vec i64-vec))) (b3 (vec (vec i32-vec)))
+                       (ty i64) (b i64) (nb i64) (ks (list i64)) (oi i64)
+                       (tab f64-vec) (empty i64-vec) (grid (!vec (? Column)))) -> (? (vec (? Column)))
+    (cond
+      ((pairp ks)
+       (let* ((k (car ks)) (t1 (at tasks k)) (ch (task-chunk t1))
+              (vs (if (fx= ty 2) (v/Ints (at (at bi (fx- b 1)) oi)) (v/I32s (at (at b3 (fx- b 1)) oi)))))
+         (fill-bkt-grid tasks bkts bi b3 ty b nb (cdr ks) (fx+ oi 1) tab empty
+                        (vec-set grid k (make-column (m/chunk-leaf ch) (task-group t1) (m/chunk-count ch) empty empty vs 0 (m/chunk-stats ch) (task-rows t1) tab)))))
+      ((fx>= b nb) (let (((done (vec (? Column))) grid)) done))
+      (t (let* ((nks (at bkts b)) (blen (if (fx= ty 2) (len (at bi b)) (len (at b3 b)))))
+           (if (not (fx= blen (len nks))) nil
+             (fill-bkt-grid tasks bkts bi b3 ty (fx+ b 1) nb nks 0 tab empty grid))))))
+
+  ;; Runs 16 LPT-packed scratch-reusing buckets over standalone <1 MiB plans (n > 16), returning standalone off=0 Columns.
+  (def- run-leaf-buckets ((f m/File) (tasks (vec Task)) (plans (vec p/PlainPlan)) (ty i64) (n i64)) -> (? (vec (? Column)))
+    (let* ((s (m/file-bytes f)) (nb 16) (bkts (v/pack-lpt-buckets plans n nb))
+           (bpls (v/bkts-to-plans plans bkts 0 nb (vec-make nb nil)))
+           (bi (if (fx= ty 2) (pmap-vec (lambda ((pls (list p/PlainPlan))) -> (vec i64-vec) (v/decode-bkt-i64-plans s pls)) bpls) (vec)))
+           (b3 (if (fx= ty 1) (pmap-vec (lambda ((pls (list p/PlainPlan))) -> (vec i32-vec) (v/decode-bkt-i32-plans s pls)) bpls) (vec))))
+      (fill-bkt-grid tasks bkts bi b3 ty 0 nb nil 0 (m/file-pow2 f) (i64-vec-make 0 0) (vec-make n nil))))
+
+  ;; Fast raw-leaf pmap-vec path for homogeneous required INT64/INT32 PLAIN/SNAPPY/LZ4_RAW chunks: preserves Pass-15
+  ;; >=2 MiB INT64 THP slabs, keeps INT32 & <1 MiB chunks standalone (off=0 zero-copy column-values) with LPT scheduling,
+  ;; and uses 16-bucket packing only for small chunks (<=64 KiB/chunk) or n > 126 so medium chunks return raw leaves directly.
+  (def- try-parallel-leaf ((f m/File) (tasks (vec Task)) (n i64) (gcnt i64)) -> (? (r/Result (list Batch) str))
+    (if (fx< n 4)
+      nil
+      (let* ((c0 (task-chunk (at tasks 0)))
+             (ty0 (m/leaf-type (m/chunk-leaf c0))))
+        (if (not (or (fx= ty0 2) (fx= ty0 1)))
+          nil
+          (bind ((ty i64) (mx-cnt i64)) (leaf-plain-scan tasks 0 n ty0 0 0)
+            (if (fx< ty 0)
+              nil
+              (let* ((s (m/file-bytes f))
+                     (tw (if (fx= ty 2) 8 4)))
+                (cond
+                  ((or (fx= ty 1) (fx< mx-cnt 131072))
+                   (let ((plans (prep-1chunk-plans s tasks tw 0 n 1024 nil)))
+                     (if (null plans) nil
+                       (let ((grid (if (and (fx> n 16) (or (fx<= (fx* mx-cnt tw) 65536) (fx> n 126)))
+                                     (run-leaf-buckets f tasks plans ty n)
+                                     (let* ((ord (v/sort-plans-desc plans n))
+                                            (opls (v/reorder-plans plans ord 0 n (vec-make n (at plans 0))))
+                                            (ri (if (fx= ty 2) (pmap-vec (lambda ((pl p/PlainPlan)) -> (? i64-vec) (v/decode-plan-i64 s pl)) opls) (vec)))
+                                            (r3 (if (fx= ty 1) (pmap-vec (lambda ((pl p/PlainPlan)) -> (? i32-vec) (v/decode-plan-i32 s pl)) opls) (vec))))
+                                       (fill-leaf-grid tasks (vec) ord ri r3 ty 0 n nil nil 0 (m/file-pow2 f) (i64-vec-make 0 0) (vec-make n nil))))))
+                         (if (null grid) nil (emit-par-batches f tasks grid 0 n -1 nil nil))))))
+                  ((fx> n 126) nil)
+                  (t
+                   (let* ((ncols (if (fx> gcnt 0) (fx/ n gcnt) n))
+                          (jobs (pack-par-jobs tasks 0 gcnt 0 ncols (if (fx= ncols 1) 2 4) nil)) (nj (len jobs))
+                          (ord (lpt-sort tasks jobs nj nj))
+                          (plans (prep-leaf-plans s tasks jobs ord tw 0 nj 1024 nil)))
+                     (if (null plans) nil
+                       (let* ((ri (pmap-vec (lambda ((pl p/PlainPlan)) -> (? i64-vec) (v/decode-plan-i64 s pl)) plans))
+                              (grid (fill-leaf-grid tasks jobs ord ri (vec) ty 0 nj nil nil 0 (m/file-pow2 f) (i64-vec-make 0 0) (vec-make n nil))))
+                         (if (null grid) nil (emit-par-batches f tasks grid 0 n -1 nil nil))))))))))))))
+
   ;; Runs all tasks on the worker pool in LPT descending-size order with pre-charged multi-RG THP slabs & adaptive ZSTD coalescing.
   (def- parallel-batches ((f m/File) (tasks (vec Task)) (n i64) (gcnt i64)) -> (r/Result (list Batch) str)
-    (let* ((s (m/file-bytes f)) (tab (m/file-pow2 f))
-           (ncols (if (fx> gcnt 0) (fx/ n gcnt) n)) (coal-s (fx<= (count-los-tasks tasks 0 n 0) 16))
-           (jobs (pack-par-jobs tasks 0 gcnt 0 ncols (if (fx= ncols 1) 2 4) nil)) (nj (len jobs))
-           (m (if (fx< nj 4) 4 nj)) (ord (lpt-sort tasks jobs (vec-make m 0) 0 m nj 0))
-           (rs (pmap-vec (lambda ((k i64)) -> (r/Result ParCol (pair i64 str))
-                           (if (fx>= k nj) (r/Err (cons n ""))
-                             (let ((ks (at jobs k)))
-                               (if (null (cdr ks))
-                                 (let* ((k0 (car ks)) (t1 (at tasks k0)))
-                                   (match (decode-step-ex s (task-chunk t1) (task-group t1) (task-rows t1) (task-budget t1) tab coal-s)
-                                     ((r/Err e) (r/Err (cons k0 e))) ((r/Ok st1) (r/Ok (detach-col (car st1) s)))))
-                                 (bind ((tot i64) (bg p/Budget) (cs (list m/Chunk))) (job-slab-prep tasks ks 0 0 0 0 nil)
-                                   (let* ((ty (m/leaf-type (m/chunk-leaf (car cs)))) (pp (prep-plain-slab s cs bg nil))
-                                          (dp (if (null pp) (prep-dict-slab s cs bg nil) nil))
-                                          (sv (cond
-                                                ((not (null pp))
-                                                 (fill-plain-slab s cs (car pp) ty tab 0 (if (fx= ty 2) (i64-vec-make tot 0) (i64-vec-make 0 0)) (if (fx= ty 5) (f64-vec-make tot 0.0) (f64-vec-make 0 0.0))))
-                                                ((not (null dp))
-                                                 (fill-dict-slab cs (car dp) ty tab 0 (if (fx= ty 2) (i64-vec-make tot 0) (i64-vec-make 0 0)) (if (fx= ty 5) (f64-vec-make tot 0.0) (f64-vec-make 0 0.0))))
-                                                (t nil))))
-                                     (if (not (null sv)) (r/Ok (make-parcol tot nil nil sv (vec) nil)) (decode-job-fallback s tasks ks tab coal-s nil))))))))
-                         ord)))
-      (let-result ((grid (fill-par-grid tasks jobs ord rs 0 nj n n "" s tab (i64-vec-make 0 0) (vec-make n nil))))
-        (emit-par-batches f tasks grid 0 n -1 nil nil))))
+    (let ((fast (try-parallel-leaf f tasks n gcnt)))
+      (if (not (null fast)) fast
+        (let* ((s (m/file-bytes f)) (tab (m/file-pow2 f))
+               (ncols (if (fx> gcnt 0) (fx/ n gcnt) n)) (coal-s (fx<= (count-los-tasks tasks 0 n 0) 16))
+               (jobs (pack-par-jobs tasks 0 gcnt 0 ncols (if (fx= ncols 1) 2 4) nil)) (nj (len jobs))
+               (m (if (fx< nj 4) 4 nj)) (ord (lpt-sort tasks jobs m nj))
+               (rs (pmap-vec (lambda ((k i64)) -> (r/Result ParCol (pair i64 str))
+                               (if (fx>= k nj) (r/Err (cons n ""))
+                                 (let ((ks (at jobs k)))
+                                   (if (null (cdr ks))
+                                     (let* ((k0 (car ks)) (t1 (at tasks k0)))
+                                       (match (decode-step-ex s (task-chunk t1) (task-group t1) (task-rows t1) (task-budget t1) tab coal-s)
+                                         ((r/Err e) (r/Err (cons k0 e))) ((r/Ok st1) (r/Ok (detach-col (car st1) s)))))
+                                     (bind ((tot i64) (bg p/Budget) (cs (list m/Chunk))) (job-slab-prep tasks ks 0 0 0 0 nil)
+                                       (let* ((ty (m/leaf-type (m/chunk-leaf (car cs))))
+                                              (pp (if (or (fx= ty 2) (fx= ty 5)) (p/scan-plain-list s cs 8 bg 1048576 0 0 nil nil) nil))
+                                              (dp (if (null pp) (prep-dict-slab s cs bg nil) nil))
+                                              (sv (cond
+                                                    ((not (null pp))
+                                                     (fill-plain-slab s pp ty tab (if (fx= ty 2) (i64-vec-make tot 0) (i64-vec-make 0 0)) (if (fx= ty 5) (f64-vec-make tot 0.0) (f64-vec-make 0 0.0))))
+                                                    ((not (null dp))
+                                                     (fill-dict-slab cs (car dp) ty tab 0 (if (fx= ty 2) (i64-vec-make tot 0) (i64-vec-make 0 0)) (if (fx= ty 5) (f64-vec-make tot 0.0) (f64-vec-make 0 0.0))))
+                                                    (t nil))))
+                                         (if (not (null sv)) (r/Ok (make-parcol tot nil nil sv (vec) nil)) (decode-job-fallback s tasks ks tab coal-s nil))))))))
+                             ord)))
+          (let-result ((grid (fill-par-grid tasks jobs ord rs 0 nj n n "" s tab (i64-vec-make 0 0) (vec-make n nil))))
+            (emit-par-batches f tasks grid 0 n -1 nil nil))))))
 
   ;; Batches with no columns, one per selected group.
   (def- map-empty ((f m/File) (gs (list i64)) (out (list Batch))) -> (list Batch)

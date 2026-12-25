@@ -6,6 +6,27 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Accelerated `data.parquet/read-parallel` multi-core scaling on homogeneous required INT64/INT32 PLAIN/SNAPPY/LZ4_RAW
+  workloads (interleaved x86-64 CPUs 64-79 vs `49f5515d0af`; warm `parquet_par_read` `2x16x16,384` Snappy INT64:
+  T8 `-2.09%`, T16 `-7.22%`, default-16 `-2.75%` on 15x3 reps and T16 `-1.03%` / default-16 `-2.09%` on 15x5 reps;
+  warm 15-rep 8x `read + column-values`: small `2x32x4,096` Snappy INT64 T8 `-6.68%`, mixed `16 SNAPPY + 16 raw` 30k
+  INT64 T8 `-7.01%` / default-16 `-7.60%`, `32x30k` LZ4_RAW INT64 T8 `-6.89%` / T16 `-7.34%`, `2x` skew
+  `8x60k + 24x30k` Snappy INT64 T8 `-8.25%` / T16 `-5.33%`, Pass-15 `8x163,840` Snappy INT64 THP slabs T8 `-11.29%`,
+  128-job `8x65,536 + 120x4,096` Snappy INT64 T8 `-50.67%` / T16 `-42.56%`; cold first-read fresh-process
+  `read + column-values`: 128-job T8 `-65.71%` / T16 `-46.44%`, mixed `16 SNAPPY + 16 raw` 30k T8 `-6.74%` / T16
+  `-4.06%`, `32x30k` LZ4_RAW T8 `-5.84%` / T16 `-4.76%`, `8x163,840` THP slabs T8 `-17.99%`, and `0.98x-1.04x` cold &
+  warm parity across `> 126`-job 136/161/184/208-group INT64/DOUBLE fallback shapes; tradeoff on small-chunk buckets
+  `64x4,096` / `32x8,192`: ~4-20% faster warm vs ~0-10% / ~75-120 us slower cold first-read at T16) via caller-side
+  pre-planning (`prep-1chunk-plans`/`prep-leaf-plans`, zero wasted worker decode on decline, capped at `<= 64` pages on
+  standalone jobs, `<= 256` pages across grouped INT64 slab jobs, and `<= 1,024` pages caller-wide), per-span codec
+  `{0,1,7}` dispatch in `PlainSpan` and `data.parquet_pages/scan-plain-list` (with fail-closed
+  `decompress-plain-span`), saturating 61-bit LPT weighting and O(n log n) heapsort (`sat-add-fx`, `chunk-lpt-w`,
+  `job-lpt-w`, `sort-weights-desc`, `lpt-sort-jobs`, `pack-lpt-buckets`, with `lpt-sort`/`lpt-sort-jobs` gated to
+  `nj <= 126` so `pmap-vec` contiguous chunking above 126 tasks preserves original job order), direct LPT-ordered
+  raw-leaf `pmap-vec` for medium/large standalone chunks (`n <= 126`) with 16-bucket scratch-reusing packing gated to
+  small chunks (`<= 64 KiB/chunk`) or `n > 126` (keeping `< 1 MiB` and all INT32 chunks `column-val-off == 0`,
+  zero-copy `column-values`), and Pass-15 `>= 2 MiB` THP slab preservation for `>= 1 MiB` INT64 chunks (`+0 B`
+  byte-identical on `app_dw_x64`, `1,112,048 B`).
 - Accelerated AlienDB `ColSegment` filtered and unfiltered aggregations (`db-col-sum-where-ge` and `db-col-sum-i64` in
   `lib/db/store.aln`) with `< 128`-row frameless scalar dispatch, single-pass fused per-group non-trapping raw-64-bit
   validity proofs (`col-sum-ge-pos-2x` pure-leaf 2x sign-bit-checked filtered scan and `col-sum-u64-4x` 4x biased

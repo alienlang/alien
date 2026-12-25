@@ -19,9 +19,9 @@
           DictPage dictpage-buf dictpage-start dictpage-end dictpage-count dictpage-enc
           Scan scan-pages scan-dict scan-budget scan-entries
           SnappyPlain snappyplain-buf snappyplain-entries snappyplain-raw-tot snappyplain-budget try-snappy-plain-chunk
-          PlainSpan plainspan-q plainspan-e plainspan-raw plainspan-n plainspan-boff plainspan-comp
+          PlainSpan plainspan-q plainspan-e plainspan-raw plainspan-n plainspan-boff plainspan-codec plainspan-comp
           PlainPlan plainplan-spans plainplan-entries plainplan-raw-tot plainplan-max-raw plainplan-budget
-          scan-plain-plan scan-col-slab
+          scan-plain-plan scan-plain-list scan-col-slab decompress-plain-span
           scan-chunk fill-levels levels-scan-ok? codec-name)
   (import macros :only (let-result))
 
@@ -288,8 +288,11 @@
         (if (and (fx> n 0) (fx< (i64-vec-ref v (page-base pi)) 0)) v
           (fill-levels (cdr ps) rep mx v)))))
 
-  ;; One validated required PLAIN data page span (V1 or V2, compressed or uncompressed) for zero-alloc streaming decode.
-  (struct PlainSpan (q i64) (e i64) (raw i64) (n i64) (boff i64) (comp bool))
+  ;; One validated required PLAIN data page span (V1 or V2, codec=0 uncompressed or 1/6/7 compressed) for zero-alloc streaming decode.
+  (struct PlainSpan (q i64) (e i64) (raw i64) (n i64) (boff i64) (codec i64))
+
+  ;; True when span sp carries a compressed page payload (codec != 0).
+  (def plainspan-comp ((sp PlainSpan)) -> bool (not (fx= (plainspan-codec sp) 0)))
 
   ;; Validated chunk-wide required PLAIN page plan (supports UNCOMPRESSED, SNAPPY, ZSTD, and LZ4_RAW).
   (struct PlainPlan (spans (list PlainSpan)) (entries i64) (raw-tot i64) (max-raw i64) (budget Budget))
@@ -477,8 +480,8 @@
              (if (or (fx> raw (w/string-limit)) (not size-ok) (not tw-ok) (fx> (fx+ inf-tot inf) rmax))
                nil
                (scan-plain-lp s e end cnt tw codec pmax rmax (fx+ entries n) (fx+ pages 1)
-                              (fx+ raw-tot raw) (fx+ inf-tot inf) (if (fx> raw mx-raw) raw mx-raw)
-                              (cons (make-plainspan q e raw n raw-tot is-comp) acc)))))))))
+                              (fx+ raw-tot raw) (fx+ inf-tot inf) (if (and is-comp (fx> raw mx-raw)) raw mx-raw)
+                              (cons (make-plainspan q e raw n raw-tot (if is-comp codec 0)) acc)))))))))
 
   ;; Pre-scans a required PLAIN chunk (codecs 0 UNCOMPRESSED, 1 SNAPPY, 6 ZSTD, 7 LZ4_RAW) with zero Thrift AST allocation;
   ;; returns nil on any non-PLAIN, nullable, CRC, dictionary, high-ratio bomb, or malformed page so caller falls back.
@@ -587,6 +590,27 @@
                                   (make-budget (fx- (budget-raw bg) (sphdrs-need res))
                                                (fx- (budget-pages bg) (sphdrs-pages res))
                                                (fx- (budget-values bg) cnt))))))))))
+
+  ;; Decompresses one compressed PlainSpan payload s[q..e) into reusable affine scratch !u8-vec (codec 1 Snappy, 7 LZ4_RAW).
+  (def decompress-plain-span ((s str) (codec i64) (q i64) (e i64) (raw i64) (sc !u8-vec)) -> !u8-vec
+    (cond
+      ((fx= codec 1) (snappy/decompress-into-u8! s q e raw sc))
+      ((fx= codec 7) (z4/block-decompress-into-u8! s q e raw sc))
+      (t (u8-vec-make 0 0))))
+
+  ;; Pre-scans and flattens a required PLAIN chunk list (codecs in 0/1/7, may mix across chunks) under budget bg and entry cap vmax.
+  (def scan-plain-list ((s str) (cs (list m/Chunk)) (tw i64) (bg Budget) (vmax i64)
+                        (tot i64) (mx i64) (sp-xs (list PlainSpan)) (spans (list PlainSpan))) -> (? PlainPlan)
+    (cond
+      ((pairp sp-xs) (scan-plain-list s cs tw bg vmax tot mx (cdr sp-xs) (cons (car sp-xs) spans)))
+      ((null cs) (if (and (fx> tot 0) (fx<= tot vmax)) (make-plainplan (reverse spans) tot (fx* tot tw) mx bg) nil))
+      (t (let* ((c (car cs)) (cd (m/chunk-codec c))
+                (pl (if (or (fx= cd 0) (fx= cd 1) (fx= cd 7)) (scan-plain-plan s c bg tw) nil)))
+           (if (or (null pl) (fx> (plainplan-entries pl) (fx- vmax tot))
+                   (and (fx= cd 7) (fx> (plainplan-max-raw pl) 16777216))) nil
+             (let ((pmx (plainplan-max-raw pl)))
+               (scan-plain-list s (cdr cs) tw (plainplan-budget pl) vmax (fx+ tot (plainplan-entries pl))
+                                (if (fx> pmx mx) pmx mx) (plainplan-spans pl) spans)))))))
 
   ;; Pre-scans a multi-row-group required-PLAIN numeric column into one contiguous PlainPlan when total bytes >= 12 MiB.
   ;; Pass mx=-2 on entry (codec=1 allows Snappy), mx=-1 (pre-sums total entries), mx>=0 (scans pages & prepends spans).
