@@ -14,7 +14,8 @@
     mvc-rate-test-kill-supervisor! mvc-rate-test-kill-gate! mvc-rate-test-stall-shard!
     mvc-rate-test-actor-alive-p mvc-rate-test-shard-checks mvc-rate-test-shard-peak-mbox
     mvc-rate-test-gate-active-stats mvc-rate-test-slot-ctl-stats mvc-rate-test-reply-alive-p
-    mvc-rate-test-slot-call-pid mvc-rate-test-bind-fail-no-leak)
+    mvc-rate-test-slot-call-pid mvc-rate-test-bind-fail-no-leak mvc-rate-test-down-no-leak
+    mvc-rate-test-parked-gate)
 
   (import result :as res)
   (import web.ratelimit_core :as rlc)
@@ -385,16 +386,24 @@
       (and (pid-alive-p (at (mvcgateactors-calls a) idx))
            (pid-alive-p (at (mvcgateactors-ctls a) idx)))))
 
-  ;; Permanently retire slot idx and send best-effort MvcRateStop to both halves.
+  ;; Permanently retire slot idx, release its active permit, and send best-effort MvcRateStop to both halves.
+  ;; A stopped or dead slot-ctl never sends MvcRateFree, so the permit must be dropped here or it leaks forever.
   (def- gate-retire-slot ((st MvcGateState) (idx i64)) -> MvcGateState (!actors !try)
-    (if (has (mvcgatestate-retired st) idx)
+    (if (and (has (mvcgatestate-retired st) idx) (not (has (mvcgatestate-active st) idx)))
       st
       (let ((a (mvcgatestate-actors st)))
         (safe-send (at (mvcgateactors-calls a) idx) (app/MvcRateStop 0))
         (safe-send (at (mvcgateactors-ctls a) idx) (app/MvcRateStop 0))
-        (make-mvcgatestate a (mvcgatestate-pool st) (mvcgatestate-active st)
+        (make-mvcgatestate a (mvcgatestate-pool st) (del (mvcgatestate-active st) idx)
           (put (mvcgatestate-retired st) idx t) (mvcgatestate-live-shards st)
           (mvcgatestate-next-bind st) (mvcgatestate-peak-active st)))))
+
+  ;; Retire active slots with a dead half in one unordered O(K) pass (K <= 256). Runs only once the supervisor is dead and
+  ;; no MvcRateDown can arrive.
+  (def- gate-reap-orphans ((st MvcGateState)) -> MvcGateState (!actors !try)
+    (map-fold (lambda ((acc MvcGateState) (idx i64) (_b i64)) -> MvcGateState
+                (if (slot-both-alive-p acc idx) acc (gate-retire-slot acc idx)))
+      st (mvcgatestate-active st)))
 
   ;; Pop the first free slot whose both halves pass pid-alive-p, permanently retiring any dead slot encountered.
   (def- gate-pop-live-slot ((st MvcGateState)) -> (pair (? i64) MvcGateState) (!actors !try)
@@ -484,8 +493,9 @@
          (safe-send (mvcgateactors-sup a) (MvcSupStop))
          t)
         ((app/MvcRateQuery rto)
-         (safe-send rto (cons (len (mvcgatestate-active st)) (mvcgatestate-peak-active st)))
-         (gate-loop st))
+         (let ((st1 (if (pid-alive-p (mvcgateactors-sup a)) st (gate-reap-orphans st))))
+           (safe-send rto (cons (len (mvcgatestate-active st1)) (mvcgatestate-peak-active st1)))
+           (gate-loop st1)))
         ((app/MvcRateAsk ref d caller) (gate-loop (gate-handle-ask st ref d caller)))
         ((app/MvcRateFree idx b) (gate-loop (gate-handle-free st idx b)))
         ((app/MvcRateDown role idx)
@@ -778,4 +788,51 @@
         (has (mvcgatestate-retired st1) 0)
         (not (has (mvcgatestate-retired st-live1) 0))
         (not (null popped))
-        (fx= (car popped) 0)))))
+        (fx= (car popped) 0))))
+
+  ;; Spawn one fake slot half that ignores binds and only waits for MvcRateStop (30 s cap if a test fails midway).
+  (def- spawn-parked-half () -> (pid app/MvcRateMsg) (!io !actors)
+    (spawn (lambda () -> bool (recv-match ((app/MvcRateStop _) t) ((:after 30000) t))) nil))
+
+  ;; Spawn n parked slot halves.
+  (def- spawn-parked-halves ((n i64) (acc (list (pid app/MvcRateMsg)))) -> (vec (pid app/MvcRateMsg)) (!io !actors)
+    (if (fx<= n 0) (ca/list-to-vec acc) (spawn-parked-halves (fx- n 1) (cons (spawn-parked-half) acc))))
+
+  ;; Test hook: run the real gate-loop over n parked slots and an idle supervisor. Binds never expire and no MvcRateDown
+  ;; is sent on its own, so the test alone decides every down, free and count without timing races.
+  (def mvc-rate-test-parked-gate ((n i64)) -> MvcRateGateHandle (!io !actors !try)
+    (let* ((calls (spawn-parked-halves n nil)) (ctls (spawn-parked-halves n nil))
+           ((shards (vec (pid MvcShardMsg))) (ca/list-to-vec nil))
+           ((sup-p (pid MvcSupMsg)) (spawn (lambda () -> bool (recv-match ((MvcSupStop) t) ((:after 30000) t))) nil))
+           (st (make-mvcgatestate (make-mvcgateactors 250 shards calls ctls sup-p)
+                 (ca/make-intqueue (ca/iota-list 0 n nil) nil) (map) (map) 1 1 0))
+           ((gate (pid app/MvcRateMsg)) (spawn (lambda () -> bool (gate-loop st)) nil)))
+      (make-mvcrategatehandle gate sup-p shards calls ctls)))
+
+  ;; Deterministic test hook: bind slot 0, kill one half, then retire it exactly as gate-loop does for MvcRateDown. True iff
+  ;; the permit was held, is released on retirement, and neither a delayed MvcRateFree nor a repeated retire requeues slot 0.
+  (def mvc-rate-test-down-no-leak ((kill-ctl bool)) -> bool (!io !actors !try)
+    (let* ((call-p (spawn-parked-half)) (ctl-p (spawn-parked-half)) (victim (if kill-ctl ctl-p call-p))
+           ((sh-p (pid MvcShardMsg)) (self)) ((sup-p (pid MvcSupMsg)) (self)) ((caller (pid app/MvcRateReply)) (self))
+           (now (net/acr-monotonic-ns))
+           (a (make-mvcgateactors 50 (vec sh-p) (vec call-p) (vec ctl-p) sup-p))
+           (st1 (gate-bind-slot (make-mvcgatestate a (ca/make-intqueue nil nil) (map) (map) 1 1 0)
+                  0 778 now (fx+ now 50000000) caller))
+           (b (recv-match ((app/MvcRateBound r b1 _ _ _) :when (fx= r 778) b1) ((:after 500) -1)))
+           (_kill (sup/exit-actor victim 'kill))
+           (dead (await-msg-dead victim 200))
+           (st2 (gate-retire-slot st1 0))
+           (st3 (gate-retire-slot (gate-handle-free st2 0 b) 0))
+           ;; Defensive case: idx already in retired while still active must also release the permit.
+           (st4 (gate-retire-slot (make-mvcgatestate a (mvcgatestate-pool st1) (mvcgatestate-active st1)
+                                    (put (map) 0 t) 1 2 1) 0)))
+      (and dead
+        (equal (get (mvcgatestate-active st1) 0) b)
+        (fx= (len (mvcgatestate-active st2)) 0)
+        (has (mvcgatestate-retired st2) 0)
+        (fx= (len (mvcgatestate-active st3)) 0)
+        (has (mvcgatestate-retired st3) 0)
+        (null (ca/iq-pop (mvcgatestate-pool st3)))
+        (fx= (len (mvcgatestate-active st4)) 0)
+        (await-msg-dead call-p 200)
+        (await-msg-dead ctl-p 200)))))
