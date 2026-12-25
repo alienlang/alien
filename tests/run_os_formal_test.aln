@@ -658,7 +658,8 @@
           (vec k4 "((and (fx= fl 5) (= va 65536))")
           (vec k4 "((fx= fl 6)")
           (vec "bench/alien_os/density/kvm_guest.ld" "ASSERT(k4_bss_page_end <= 0x200000,")
-          (vec "bench/alien_os/density/kvm_host.c" "l->bss_start < l->bss_page_end && l->bss_page_end <= K4_SAMPLES &&"))))
+          (vec "bench/alien_os/density/kvm_host_leaves.aln"
+               "((or (u>= text_end bss) (u>= bss bss_top) (u> bss_top 0x200000)) 256)"))))
 
 ;; Pin T24's actual K3/K4 return guards and the per-profile supervisor entry flag clears.
 (def- x64-entry-anchors () -> (list (vec str))
@@ -938,31 +939,84 @@
 
 ;; Pin T33's pre-KVM loader order and the checked alignment, span, and entry guards.
 (def- pre-kvm-elf-anchors () -> (list (vec str))
-  (let ((k4 "bench/alien_os/density/kvm_host.c") (abi "bench/alien_os/density/kvm_abi.h")
+  (let ((k4 "bench/alien_os/density/kvm_host_leaves.aln") (main "bench/alien_os/density/kvm_host_main.aln")
+        (sys "bench/alien_os/density/kvm_host_sys.aln") (abi "bench/alien_os/density/kvm_abi.h")
         (boot "examples/alien_os/boot_x64/boot_elf_s.aln") (loader "examples/alien_os/boot_x64/kvm_boot_elf.h"))
-    (list (vec k4 "const bool elf_ok = opts->kernel_path ? k4_elf_load_file(opts->kernel_path, &g->img, &elf_err) : k4_elf_load_embedded(&g->img, &elf_err); if (!elf_ok) { fprintf(stderr, \"kvm_host: cannot load ELF64 guest kernel: %s\\n\", elf_err ? elf_err : \"invalid ELF64 image\"); guest_close(g); exit(EXIT_FAILURE); } g->kvm = open(opts->kvm_dev, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);")
-          (vec k4 "if (ph.p_offset > size || ph.p_filesz > size - ph.p_offset)")
-          (vec k4 "if (ph.p_type != PT_LOAD) continue; if (ph.p_filesz > ph.p_memsz)")
-          (vec k4 "if ((ph.p_flags & ~(uint32_t)(PF_R | PF_W | PF_X)) != 0u)")
-          (vec k4 "if ((ph.p_flags & (PF_W | PF_X)) == (PF_W | PF_X))")
-          (vec k4 "if ((ph.p_flags & PF_R) == 0u)")
-          (vec k4 "if (ph.p_memsz == 0u)")
-          (vec k4 "if (ph.p_align < K4_PAGE || (ph.p_align & (ph.p_align - 1u)) != 0u)")
-          (vec k4 "if (((ph.p_offset ^ ph.p_vaddr) & (ph.p_align - 1u)) != 0u)")
-          (vec k4 "const uint64_t addr = ph.p_paddr; if (ph.p_vaddr != addr)")
+    (list (vec main "(let ((id i64 (call-leaf k4h_elf_validate img layout embedded image))) (if (!= id 0) (call-leaf k4h_bad_kernel io id)) (return (call-leaf k4h_session io ram run img)))")
+          (vec main "(let ((mode i64 (field-get K4Host mode io 0)) (n i64 0)) (call-leaf k4h_open io ram run img)")
+          (vec sys "(let* ((kvm i64 (linux-syscall 257 -100 addr 0x80902 0))")
+          (vec k4 "((or (u> off (len buf)) (u> filesz (- (len buf) off))) 214)")
+          (vec k4 "((!= type 1) -1) ((u> filesz memsz) 216)")
+          (vec k4 "((!= (bit-and flags -8) 0) 217)")
+          (vec k4 "((= (bit-and flags 3) 3) 218)")
+          (vec k4 "((= (bit-and flags 4) 0) 219)")
+          (vec k4 "((= memsz 0) 220)")
+          (vec k4 "((or (u< align 4096) (!= (bit-and align (- align 1)) 0)) 221)")
+          (vec k4 "((!= (bit-and (bit-xor off (field-get Phdr vaddr buf o)) (- align 1)) 0) 222)")
+          (vec k4 "((!= (field-get Phdr vaddr buf o) addr) 223)")
+          (vec main (cat "(let ((size i64 (call-leaf k4h_read_kernel io))) (slice-sub file elf 0 size) (return (call-leaf "
+                         "k4h_boot io ram run file layout 0))))"))
+          (vec main "(return (call-leaf k4h_boot io ram run emb layout 1))")
+          (vec sys (cat "(def- k4h_read_kernel ((io (slice u8 mut))) -> i64 (let ((fd i64 (linux-syscall 257 -100 "
+                        "(field-get K4Host kernel io 0) 0x80800 0))) (if (< fd 0) (call-leaf k4h_bad_kernel io 201)) (let* "
+                        "((type i64 (call-leaf k4h_file_type io fd)) (size i64 (field-get Stat size io (offsetof K4Host "
+                        "stat))) (done i64 0) (r i64 1)) (if (or (!= type 0x8000) (< size 64) (> size 0x2100000)) "
+                        "(call-leaf k4h_bad_file io fd 202)) (while (and (< done size) (!= r 0)) (set! r (linux-syscall 0 "
+                        "fd (+ (field-get K4Host elf_addr io 0) done) (- size done))) (if (= r -4) (continue)) (if (< r 0) "
+                        "(call-leaf k4h_bad_file io fd 204)) (set! done (+ done r)))"))
+          (vec sys (cat "(set! r (linux-syscall 0 fd (call-leaf k4h_addr io (offsetof K4Host eof_byte)) 1))) (call-leaf "
+                        "k4h_close_fd fd) (if (or (!= done size) (!= r 0)) (call-leaf k4h_bad_kernel io 205)) (return "
+                        "size))))"))
+          (vec sys (cat "(def- k4h_bad_file ((io (slice u8 mut)) (fd i64) (id i64)) -> i64 (call-leaf k4h_close_fd fd) "
+                        "(return (call-leaf k4h_bad_kernel io id)))"))
+          (vec sys (cat "(def- k4h_bad_kernel ((io (slice u8 mut)) (id i64)) -> i64 (slice-sub line io 4096 4096) (let ((p "
+                        "i64 (call-leaf k4h_put_msg line (call-leaf k4h_begin line) 109))) (put-u16! line p 0x203a) "
+                        "(return (call-leaf k4h_die io (call-leaf k4h_put_msg line (+ p 2) id) 1))))"))
+          (vec sys (cat "(def- k4h_die ((io (slice u8 mut)) (pos i64) (code i64)) -> i64 (slice-sub line io 4096 4096) "
+                        "(put! line pos 10) (call-leaf k4h_write 2 (call-leaf k4h_addr io 4096) (+ pos 1)) (call-leaf "
+                        "k4h_close io) (return (call-leaf k4h_exit code)))"))
+          (vec sys (cat "(def- k4h_exit ((code i64)) -> i64 (while (= 1 1) (let ((_e i64 (linux-syscall 231 code))) (set! "
+                        "_e 0))) (return 0))"))
+          (vec sys "(call-leaf k4h_open_kvm io) (call-leaf k4h_create_vm io)")
+          (vec k4 (cat "(def k4h_elf_validate ((buf (slice u8)) (linked (slice u8)) (embedded i64) (image (slice u8 "
+                       "mut))) -> i64 (let ((s i64 (call-leaf k4h_elf_segments buf image))) (if (!= s 0) (return s))) "
+                       "(let ((l i64 (call-leaf k4h_elf_layout buf image))) (if (!= l 0) (return l))) (if (and (!= "
+                       "embedded 0) (!= (slice-memcmp image 0 linked 0 (sizeof K4Layout)) 0)) (return 247)) (return "
+                       "(call-leaf k4h_layout_check image)))"))
+          (vec k4 (cat "(def- k4h_elf_phdr ((buf (slice u8)) (o i64)) -> i64 (let* ((type i64 (field-get Phdr type buf "
+                       "o)) (flags i64 (field-get Phdr flags buf o)) (off i64 (field-get Phdr offset buf o)) (addr i64 "
+                       "(field-get Phdr paddr buf o)) (filesz i64 (field-get Phdr filesz buf o)) (memsz i64 (field-get "
+                       "Phdr memsz buf o)) (align i64 (field-get Phdr align buf o))) (return (cond ((or (u> off (len "
+                       "buf)) (u> filesz (- (len buf) off))) 214)"))
+          (vec k4 "(def- k4h_page_up ((v i64)) -> i64 (return (bit-and (+ v 4095) -4096)))")
+          (vec k4 (cat "(def- k4h_elf_span ((image (slice u8 mut)) (n i64) (buf (slice u8)) (o i64)) -> i64 (let* ((lo "
+                       "i64 (field-get Phdr paddr buf o)) (hi i64 (+ lo (field-get Phdr memsz buf o))) (flags i64 "
+                       "(field-get Phdr flags buf o)) (pg_lo i64 (bit-and lo -4096)) (pg_hi i64 (call-leaf k4h_page_up "
+                       "hi)) (new i64 (+ (sizeof K4Layout) (* n (sizeof K4Span)))) (s i64 (sizeof K4Layout))) (while (< s "
+                       "new) (if (and (u< lo (field-get K4Span hi image s)) (u< (field-get K4Span lo image s) hi)) "
+                       "(return 228)) (if (and (u< pg_lo (field-get K4Span pg_hi image s)) (u< (field-get K4Span pg_lo "
+                       "image s) pg_hi) (!= (bit-and (bit-xor flags (field-get K4Span flags image s)) 3) 0)) (return "
+                       "229)) (set! s (+ s (sizeof K4Span)))) (field-put! K4Span lo image new lo) (field-put! K4Span hi "
+                       "image new hi) (field-put! K4Span file_hi image new (+ lo (field-get Phdr filesz buf o))) "
+                       "(field-put! K4Span pg_lo image new pg_lo) (field-put! K4Span pg_hi image new pg_hi) (field-put! "
+                       "K4Span off image new (field-get Phdr offset buf o)) (field-put! K4Span flags image new flags) "
+                       "(return (if (or (= flags 5) (= flags 6)) 0 230))))"))
+          (vec k4 (cat "(def- k4h_span_at ((image (slice u8)) (flags i64)) -> i64 (let ((first i64 (sizeof K4Layout))) "
+                       "(return (if (= (field-get K4Span flags image first) flags) first (+ first (sizeof K4Span))))))"))
+          (vec k4 (cat "(let* ((o i64 (+ phoff (* i (sizeof Phdr)))) (rc i64 (call-leaf k4h_elf_phdr buf o))) (if (> rc "
+                       "0) (return rc)) (if (= rc 0) (let ((sc i64 (call-leaf k4h_elf_span image n buf o)) (lo i64 "
+                       "(field-get Phdr paddr buf o))) (if (!= sc 0) (return sc)) (if (= (field-get Phdr flags buf o) 5) "
+                       "(progn (set! rx (+ rx 1)) (if (and (u>= entry lo) (u< entry (+ lo (field-get Phdr filesz buf "
+                       "o)))) (set! covered 1)))) (set! n (+ n 1))))) (set! i (+ i 1)))"))
           (vec abi "#define K4_PAGE 4096 #define K4_RAM (32 * 1024 * 1024)")
           (vec abi "#define K4_ENTRY 0x10000")
           (vec abi "#define K4_SAMPLES 0x200000")
-          (vec k4 "if (addr < K4_PAGE)")
-          (vec k4 "if (addr >= K4_RAM || ph.p_memsz > K4_RAM - addr)")
-          (vec k4 "if (addr < K4_ENTRY)")
-          (vec k4 "const uint64_t end = addr + ph.p_memsz; if (end > K4_SAMPLES)")
-          (vec k4 "const uint64_t pg_lo = addr & ~(uint64_t)(K4_PAGE - 1u); const uint64_t pg_hi = align_up_page(end);")
-          (vec k4 "if (addr < prev->hi && prev->lo < end)")
-          (vec k4 "if (pg_lo < prev->pg_hi && prev->pg_lo < pg_hi && ((ph.p_flags ^ prev->flags) & (PF_W | PF_X)) != 0u)")
-          (vec k4 "if (ph.p_flags == (PF_R | PF_X)) { rx_idx = nspans; ++rx_count; if (eh.e_entry >= addr && eh.e_entry < addr + ph.p_filesz) entry_covered = true; }")
-          (vec k4 "if (!entry_covered) { *err = \"entry point not covered by file-backed executable PT_LOAD\";")
-          (vec k4 "if (rx_count != 1u || rw_count != 1u || nspans != 2u || out->spans[rx_idx].lo != K4_ENTRY || out->spans[rx_idx].pg_hi > out->spans[rw_idx].pg_lo)")
+          (vec k4 "((u< addr 4096) 224)")
+          (vec k4 "((or (u>= addr 0x2000000) (u> memsz (- 0x2000000 addr))) 225)")
+          (vec k4 "((u< addr 0x10000) 226)")
+          (vec k4 "((u> (+ addr memsz) 0x200000) 227)")
+          (vec k4 "(if (= covered 0) (return 231))")
+          (vec k4 "(if (or (!= rx 1) (!= n 2)) (return 233)) (let ((x i64 (call-leaf k4h_span_at image 5)) (w i64 (call-leaf k4h_span_at image 6))) (return (if (or (!= (field-get K4Span lo image x) 0x10000) (u> (field-get K4Span pg_hi image x) (field-get K4Span pg_lo image w))) 233 0)))")
           (vec loader "int64_t rc = boot_elf_validate((const uint8_t *)phdrs, sizeof phdrs, eh.e_phnum, file_size, ram_size, entry, eh.e_entry, (uint8_t *)rw, sizeof rw); if (rc == 0) {")
           (vec boot "(if (!= entry elf_entry) (return 1))")
           (vec boot "(if (!= addr (field-get BootPhdr vaddr phdrs off)) (return 5))")
@@ -979,18 +1033,31 @@
 
 ;; Pin T34's host read gate, configured FMASK, and common 32-vector stub prologue.
 (def- k4-io-entry-anchors () -> (list (vec str))
-  (let ((policy "bench/alien_os/density/kvm_policy.h") (host "bench/alien_os/density/kvm_host.c")
+  (let ((policy "bench/alien_os/density/kvm_host_leaves.aln") (host "bench/alien_os/density/kvm_host_main.aln")
         (abi "bench/alien_os/density/kvm_abi.h") (guest "bench/alien_os/density/kvm_guest.c")
         (asm "bench/alien_os/density/kvm_guest.S"))
     (list (vec abi "#define K4_PORT 0xe9")
-          (vec policy "return port == (uint16_t)K4_PORT && dir == KVM_EXIT_IO_OUT && size == 1u && count == 1u;")
-          (vec policy "if (!run || map_size < sizeof(*run)) return 0; if (run->io.size == 0u || run->io.count == 0u) return 0;")
-          (vec policy "const uint64_t off = run->io.data_offset; const uint64_t bytes = (uint64_t)run->io.size * (uint64_t)run->io.count;")
-          (vec policy "return off >= sizeof(*run) && off <= map_size && bytes <= (uint64_t)map_size - off;")
-          (vec host "static _Noreturn void guest_fatal(struct guest *g, const char *what) {")
-          (vec host "fputs(\")\\n\", stderr); guest_close(g); exit(EXIT_FAILURE); } static void guest_run(")
-          (vec host "if (r->exit_reason != KVM_EXIT_IO) guest_fatal(g, \"expected guest status I/O\"); if (!k4_io_allowed(r->io.port, r->io.direction, r->io.size, r->io.count)) {")
-          (vec host "guest_fatal(g, \"disallowed I/O access width or count\"); } if (!k4_io_payload_valid(r, g->run_size)) guest_fatal(g, \"kvm_run I/O payload out of bounds\"); const unsigned char status = ((const unsigned char *)r)[r->io.data_offset];")
+          (vec host "(put! line p 41) (return (call-leaf k4h_die io (+ p 1) 1))")
+          (vec policy (cat "(def k4h_io_policy ((port i64) (dir i64) (size i64) (count i64)) -> i64 (return (cond ((!= port "
+                           "0xe9) 401) ((!= dir 1) 402) ((or (!= size 1) (!= count 1)) 403) (t 0))))"))
+          (vec policy (cat "(def k4h_io_payload_ok ((map_size i64) (off i64) (size i64) (count i64)) -> i64 (if (or (< "
+                           "map_size 2352) (= size 0) (= count 0) (u< off 2352) (u> off map_size)) (return 0)) (return (if "
+                           "(u<= (* (bit-and size 255) (bit-and count 0xffffffff)) (- map_size off)) 1 0)))"))
+          (vec host (cat "(def- k4h_status ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8))) -> i64 (if (!= "
+                         "(field-get KvmRun exit_reason run 0) 2) (call-leaf k4h_guest_fail io ram run 406)) (let* ((size "
+                         "i64 (field-get KvmRun io_size run 0)) (count i64 (field-get KvmRun io_count run 0)) (off i64 "
+                         "(field-get KvmRun io_offset run 0)) (port i64 (field-get KvmRun io_port run 0)) (bad i64 "
+                         "(call-leaf k4h_io_policy port (field-get KvmRun io_dir run 0) size count))) (if (!= bad 0) "
+                         "(call-leaf k4h_guest_fail io ram run bad)) (if (= (call-leaf k4h_io_payload_ok (field-get K4Host "
+                         "run_size io 0) off size count) 0) (call-leaf k4h_guest_fail io ram run 404)) (let ((status i64 "
+                         "(at run off))) (if (or (= status 3) (!= (field-get K4Shared error ram 0x1000) 0)) (call-leaf "
+                         "k4h_guest_fail io ram run 407)) (if (!= (field-get K4Shared mode ram 0x1000) (field-get K4Host "
+                         "mode io 0)) (call-leaf k4h_guest_fail io ram run 408)) (return status))))"))
+          (vec host (cat "(def- k4h_guest_fail ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (id i64)) -> i64 "
+                         "(slice-sub line io 4096 4096) (return (call-leaf k4h_guest_die io ram run (call-leaf k4h_put_msg "
+                         "line (call-leaf k4h_begin line) id))))"))
+          (vec host (cat "(call-leaf k4h_enter io) (if (!= timed 0) (set! stop_ns (call-leaf k4h_now_ns io))) (set! status "
+                         "(call-leaf k4h_status io ram run))"))
           (vec abi "#define K4_FMASK_VALUE UINT64_C(0x57700)")
           (vec guest "wrmsr(K4_MSR_LSTAR, (uintptr_t)k4_user_syscall);")
           (vec guest "wrmsr(K4_MSR_FMASK, K4_FMASK_VALUE);")
@@ -1116,7 +1183,7 @@
 ;; Require all pins; accept reflowed fixtures and reject absent or weakened guards.
 (def- anchor-self-test () -> bool
   (let* ((as (model-anchors)) (texts (claim-texts (reflow-anchors as nil) (map))))
-    (and (fx= (len as) 362)
+    (and (fx= (len as) 373)
          (null (anchor-errs as texts nil))
          (fx= (length (anchor-errs as (map) nil)) (length as))
          (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_policy.aln"
@@ -1143,12 +1210,34 @@
            "(bit-and pte 0x8000000000000002)" "(bit-and pte 2)")
          (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/kvm_boot_policy.aln"
            "(u<= bytes (- map_size off))" "(u<= bytes map_size)")
-         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host.c"
-           "if (!elf_ok)" "if (!elf_ok && false)")
-         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host.c"
-           "if (ph.p_flags == (PF_R | PF_X))" "if (ph.p_flags == PF_R)")
-         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host.c"
-           "guest_fatal(g, \"disallowed I/O access width or count\");" "return;")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_main.aln"
+           "(if (!= id 0)" "(if (= id -1)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_leaves.aln"
+           "(if (= (field-get Phdr flags buf o) 5)" "(if (= (field-get Phdr flags buf o) 4)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_main.aln"
+           "(call-leaf k4h_guest_fail io ram run bad)" "(return 0)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_main.aln"
+           "(count i64 (field-get KvmRun io_count run 0))" "(count i64 1)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_main.aln"
+           "(call-leaf k4h_io_policy port" "(call-leaf k4h_io_policy_x port")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_main.aln"
+           "(call-leaf k4h_io_payload_ok (field-get" "(call-leaf k4h_io_payload_x (field-get")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_main.aln"
+           "(call-leaf k4h_bad_kernel io id)" "(call-leaf k4h_bad_kernel_x io id)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_sys.aln"
+           "(call-leaf k4h_die io (call-leaf k4h_put_msg line (+ p 2) id) 1)" "(call-leaf k4h_put_msg line (+ p 2) id)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_sys.aln"
+           "(call-leaf k4h_exit code)" "(return code)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_leaves.aln"
+           "(call-leaf k4h_elf_span image n buf o)" "(call-leaf k4h_elf_span_x image n buf o)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_leaves.aln"
+           "(rc i64 (call-leaf k4h_elf_phdr buf o))" "(rc i64 -1)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_leaves.aln"
+           "(if (!= sc 0) (return sc))" "(if (= sc -1) (return sc))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_leaves.aln"
+           "(memsz i64 (field-get Phdr memsz buf o))" "(memsz i64 (field-get Phdr filesz buf o))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_leaves.aln"
+           "(hi i64 (+ lo (field-get Phdr memsz buf o)))" "(hi i64 (+ lo (field-get Phdr filesz buf o)))")
          (rejects-anchor-mutation-p as texts "lib/os/ref_ipc.aln"
            "(frame-quota-err st dom 1)" "\"\"")
          (rejects-anchor-mutation-p as texts "lib/os/ref_ipc.aln"

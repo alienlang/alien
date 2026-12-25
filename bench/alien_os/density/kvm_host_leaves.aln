@@ -1,0 +1,644 @@
+;;; Pure Typed Alien-S leaves of the K4 KVM host: text, CLI words, port and mapping policy, ELF64 checks, statistics.
+;;; kvm_build.aln concatenates kvm_host_leaves.aln, kvm_host_sys.aln and kvm_host_main.aln into one freestanding module
+;;; (--allow-syscall --allow-static-mut, strict-unpriv MIR and object verified); kvm_host.c is its process boundary.
+;;;
+;;; Constants mirror kvm_abi.h and the Linux UAPI; tests/os/run_os_density_test.aln pins every one of them in C:
+;;;   RAM 0x2000000, SHARED 0x1000, PML4 0x2000, PDPT 0x3000, PD 0x4000, GDT 0x5000, DOMAIN_ROOTS 0x6000 (0x2000 bytes),
+;;;   PT0 0x8000, ENTRY 0x10000, USER_CODE_PAGE 0x11000, SAMPLES 0x200000 and RESPONSES 0x280000 (0x62000 bytes each),
+;;;   IRQ_TOP 0x3e0000, STACK_TOP 0x400000, FIRST_FREE 0x410000, heap 0x1770000 (density, storm) or 0x18000 (RPC).
+;;;   Modes: 0 probe, 1 density_1000, 2 rpc_pipeline, 3 fault_storm_100, 4 witness, 5 io_test.
+
+(struct-layout K4Layout
+  (magic u64) (version u64) (entry u64) (user_page u64) (user_end u64) (text_end u64)
+  (image_end u64) (bss_start u64) (bss_end u64) (bss_page_end u64) (syscall_entry u64))
+
+(struct-layout K4Shared
+  (mode u64) (error u64) (detail u64) (allocated_kib u64) (elapsed_cycles u64) (checksum u64)
+  (recovered u64) (healthy u64) (cr3_loads u64) (map_count u64)
+  (gpa0 u64) (size0 u64) (gpa1 u64) (size1 u64) (gpa2 u64) (size2 u64) (gpa3 u64) (size3 u64)
+  (io_case u64) (idt_vectors u64) (dirty_traps u64) (flag_leaks u64) (cr4_features u64) (umip_gp u64) (umip_vec u64))
+
+;; Prefix of struct kvm_run up to the KVM_EXIT_IO record; the other exit records share its offset 32.
+(struct-layout KvmRun
+  (irq_window u8) (immediate_exit u8) (pad0 u16) (pad1 u32) (exit_reason u32) (pad2 u32) (cr8 u64) (apic_base u64)
+  (io_dir u8) (io_size u8) (io_port u16) (io_count u32) (io_offset u64))
+
+(struct-layout Ehdr
+  (ident u64) (ident_hi u64) (type u16) (machine u16) (version u32) (entry u64) (phoff u64) (shoff u64) (flags u32)
+  (ehsize u16) (phentsize u16) (phnum u16) (shentsize u16) (shnum u16) (shstrndx u16))
+
+(struct-layout Phdr
+  (type u32) (flags u32) (offset u64) (vaddr u64) (paddr u64) (filesz u64) (memsz u64) (align u64))
+
+(struct-layout Shdr
+  (name u32) (type u32) (flags u64) (addr u64) (offset u64) (size u64) (link u32) (info u32) (align u64) (entsize u64))
+
+;; One validated PT_LOAD: byte range, end of its file bytes, page range, file offset, permissions. A K4Image is the
+;; layout metadata followed by up to 64 spans (3,672 bytes); a valid kernel has exactly two, RX and RW.
+(struct-layout K4Span (lo u64) (hi u64) (file_hi u64) (pg_lo u64) (pg_hi u64) (off u64) (flags u64))
+
+;; Guest range mapping state: static and heap request seen, end of the mapped heap, page-aligned .bss.
+(struct-layout K4Map (static_done u64) (heap_done u64) (heap_end u64) (bss_start u64) (bss_size u64))
+
+;; Every host message as "id text", so that a leaf passes a small integer instead of a .rodata address.
+(const-bytes K4H_MSGS "101 sigaction SIGUSR1
+102 pthread_sigmask SIGUSR1 failed
+103 cannot start watchdog thread
+104 guest run timed out
+105 write benchmark result
+106 CLOCK_MONOTONIC_RAW
+107 pthread_sigmask query
+108 pthread_sigmask SIG_UNBLOCK
+109 cannot load ELF64 guest kernel
+110 invalid host buffer sizes
+111 watchdog clock error: clock_gettime
+112 watchdog clock error: clock_nanosleep
+201 cannot open kernel ELF image
+202 kernel image is not a regular file of a plausible size
+204 read error on kernel ELF image
+205 short or concurrent-growth read on kernel ELF image
+206 embedded guest ELF image is empty
+207 embedded guest layout metadata size mismatch
+210 kernel image is empty or outside plausible ELF64 size
+211 invalid ELF64 header (expected ELF64 LSB x86-64 ET_EXEC)
+212 bad ELF64 program header count
+213 ELF64 program header table out of bounds
+214 ELF64 phdr file span out of bounds
+215 unexpected PT_INTERP/PT_DYNAMIC/PT_TLS segment
+216 PT_LOAD filesz > memsz
+217 PT_LOAD has unsupported p_flags bits
+218 W+X PT_LOAD segment
+219 PT_LOAD without PF_R
+220 empty PT_LOAD segment
+221 PT_LOAD p_align is not a power of two >= 4096
+222 PT_LOAD p_offset not congruent to p_vaddr modulo p_align
+223 PT_LOAD not identity-linked (p_vaddr != p_paddr)
+224 PT_LOAD below page 0x1000
+225 PT_LOAD out of guest RAM
+226 PT_LOAD overlaps reserved low control pages
+227 PT_LOAD overlaps reserved sample/stack/heap region
+228 overlapping PT_LOAD segments
+229 PT_LOAD segments with conflicting W/X share a 4 KiB page
+230 PT_LOAD has unexpected permission combination (expected RX or RW)
+231 entry point not covered by file-backed executable PT_LOAD
+232 ELF64 e_entry mismatch (expected 0x10000)
+233 invalid K4 RX/RW PT_LOAD segment layout
+240 missing or invalid ELF64 section headers for .k4_layout
+241 ELF64 section header table out of bounds
+242 invalid ELF64 .shstrtab section
+243 unterminated ELF64 section name in .shstrtab
+244 duplicate .k4_layout metadata section
+245 invalid .k4_layout metadata section bounds or size
+246 missing .k4_layout metadata section
+247 embedded .k4_layout disagrees with host .rodata layout metadata
+250 invalid guest layout metadata header
+251 guest entry or user page mismatch
+252 guest user code page outside file-backed RX segment
+253 guest W^X text boundary does not match RX segment
+254 guest RW segment does not match linker image end
+255 guest BSS metadata invalid or misaligned with RW segment
+256 guest layout violates ascending region order
+257 guest SYSCALL entry outside verified supervisor text
+301 /dev/kvm unavailable
+302 open /dev/kvm unavailable
+303 open /dev/kvm
+304 KVM device is not a character device
+305 KVM_GET_API_VERSION unavailable
+306 KVM_GET_API_VERSION
+307 KVM API version mismatch
+308 KVM_CREATE_VM unavailable
+309 KVM_CREATE_VM
+310 KVM_CHECK_EXTENSION(KVM_CAP_SET_TSS_ADDR)
+311 KVM_SET_TSS_ADDR
+312 KVM_CREATE_VCPU
+313 KVM_GET_VCPU_MMAP_SIZE
+314 KVM_GET_VCPU_MMAP_SIZE: kvm_run mapping too small
+315 KVM_GET_VCPU_MMAP_SIZE: kvm_run mapping too large
+316 mmap kvm_run
+317 mmap guest RAM
+318 MADV_NOHUGEPAGE for guest RAM
+319 KVM_SET_USER_MEMORY_REGION
+320 invalid range for host zero validation
+321 fresh anonymous guest memory failed zero invariant
+322 KVM_SET_CPUID2
+323 KVM guest CPUID lacks required SMEP/SMAP
+324 KVM_GET_SUPPORTED_CPUID
+325 KVM_GET_SUPPORTED_CPUID: more than 4096 entries
+326 KVM_GET_SREGS
+327 KVM_SET_SREGS
+328 KVM_SET_REGS
+329 KVM_CHECK_EXTENSION(KVM_CAP_GET_TSC_KHZ)
+330 KVM guest TSC frequency query unavailable
+331 KVM host TSC is unstable
+332 KVM_GET_TSC_KHZ
+333 KVM_GET_TSC_KHZ: nonpositive guest frequency
+340 KVM_CHECK_EXTENSION(KVM_CAP_CHECK_EXTENSION_VM)
+341 KVM_CHECK_EXTENSION(KVM_CAP_PRE_FAULT_MEMORY)
+342 KVM_PRE_FAULT_MEMORY: invalid guest range
+343 KVM_PRE_FAULT_MEMORY: unexpected ioctl return value
+344 KVM_PRE_FAULT_MEMORY: malformed flags or padding update
+345 KVM_PRE_FAULT_MEMORY: malformed progress update
+346 KVM_PRE_FAULT_MEMORY: zero progress on success
+347 KVM_PRE_FAULT_MEMORY: progress step bound exceeded
+348 KVM_PRE_FAULT_MEMORY: progress reported with unsupported error
+349 KVM_PRE_FAULT_MEMORY
+350 invalid guest populate range
+351 MADV_POPULATE_WRITE
+352 prefault state on does not match prefaulted byte count
+353 prefault state unsupported recorded prefaulted bytes
+354 prefault state partial recorded complete prefault coverage
+401 access to an unmodeled I/O port
+402 disallowed I/O port direction
+403 disallowed I/O access width or count
+404 kvm_run I/O payload out of bounds
+405 KVM_RUN
+406 expected guest status I/O
+407 guest reported failure
+408 guest changed benchmark mode
+409 unexpected guest status
+410  (expected
+420 mode must not request range mapping
+421 invalid guest range mapping count
+422 repeated static guest mapping request
+423 repeated heap guest mapping request
+424 invalid or overlapping guest mapping range
+425 mixed static and heap guest mapping request
+426 invalid or out-of-bounds guest heap mapping request
+427 disallowed static guest mapping range
+430  (KVM exit=
+431 , guest error=
+432 , detail=
+433 , rip=
+434 , hardware_reason=
+435 , suberror=
+436 , mmio_addr=
+437 , port=
+438 , direction=
+439 , size=
+440 , count=
+501 open /proc/self/smaps_rollup
+502 read /proc/self/smaps_rollup
+503 close /proc/self/smaps_rollup
+504 /proc/self/smaps_rollup: invalid PSS/RSS
+505 mincore guest memory at READY
+506 guest time overflows nanosecond output
+510 READY boot
+511 PML4
+512 PDPT
+513 PD
+514 PT0
+515 PT
+516 roots
+518 READY domain
+521 unexpected mapping or flags
+522 private frame outside aligned guest heap
+523 aliased private frame
+524 READY guest code/rodata modified in guest RAM
+525 linked user code frame is outside verified supervisor RX text
+530 KVM_GET_MSRS for SYSCALL/SYSENTER attestation
+531 KVM_GET_MSRS returned incomplete SYSCALL/SYSENTER MSR set
+532 IA32_STAR mismatch at READY/PROBE
+533 IA32_LSTAR mismatch at READY/PROBE
+534 IA32_CSTAR must remain zero
+535 IA32_FMASK mismatch at READY/PROBE
+536 IA32_SYSENTER MSRs must remain zero
+537 unexpected vCPU paging or CR4 protection state
+540 READY CR3 domain loads: got
+541 WARM CR3 domain loads: got
+542 DONE CR3 domain loads: got
+543 , expected
+550 probe/witness mode must not map guest ranges
+551 guest IDT did not attest all 32 architectural exception vectors
+552 Ring-3 AC/DF flag-leak witness failed
+553 guest CR4 feature attestation mismatch
+554 Ring-3 UMIP witness did not observe sgdt -> #GP (vector=13)
+555 unexpected UMIP witness state when host CPU lacks UMIP
+560 invalid guest allocation count at READY
+561 guest heap mapping mismatch at READY
+562 guest range mapping mismatch in rpc_pipeline
+563 unexpected CR3 domain load count in rpc_pipeline
+564 unexpected 50,000-request RPC checksum
+565 zero or missing RPC latency sample
+566 sum of RPC latencies exceeds the enclosing elapsed time
+567 guest range mapping mismatch in fault_storm_100
+568 unexpected CR3 domain load count in fault_storm_100
+569 invalid fault-storm result
+570 io_test guest unexpectedly completed without policy abort
+580 unsupported
+581 on
+582 partial
+590 ok
+591 witness ok idt_vectors=
+592  dirty_traps=
+593  flag_leaks=
+594  umip=
+595  umip_gp=
+596  umip_vec=
+597  smep=
+598  smap=
+")
+
+;; Linux errno texts from 0 in the words of glibc strerror (C locale), split by | or newline; an empty one has no text.
+(const-bytes K4H_ERRNO "Success|Operation not permitted|No such file or directory|No such process
+Interrupted system call|Input/output error|No such device or address|Argument list too long|Exec format error
+Bad file descriptor|No child processes|Resource temporarily unavailable|Cannot allocate memory|Permission denied
+Bad address|Block device required|Device or resource busy|File exists|Invalid cross-device link|No such device
+Not a directory|Is a directory|Invalid argument|Too many open files in system|Too many open files|Inappropriate ioctl for device
+Text file busy|File too large|No space left on device|Illegal seek|Read-only file system|Too many links|Broken pipe
+Numerical argument out of domain|Numerical result out of range|Resource deadlock avoided|File name too long
+No locks available|Function not implemented|Directory not empty|Too many levels of symbolic links|
+No message of desired type|Identifier removed|Channel number out of range|Level 2 not synchronized|Level 3 halted
+Level 3 reset|Link number out of range|Protocol driver not attached|No CSI structure available|Level 2 halted
+Invalid exchange|Invalid request descriptor|Exchange full|No anode|Invalid request code|Invalid slot|
+Bad font file format|Device not a stream|No data available|Timer expired|Out of streams resources
+Machine is not on the network|Package not installed|Object is remote|Link has been severed|Advertise error
+Srmount error|Communication error on send|Protocol error|Multihop attempted|RFS specific error|Bad message
+Value too large for defined data type|Name not unique on network|File descriptor in bad state|Remote address changed
+Can not access a needed shared library|Accessing a corrupted shared library|.lib section in a.out corrupted
+Attempting to link in too many shared libraries|Cannot exec a shared library directly
+Invalid or incomplete multibyte or wide character|Interrupted system call should be restarted|Streams pipe error
+Too many users|Socket operation on non-socket|Destination address required|Message too long
+Protocol wrong type for socket|Protocol not available|Protocol not supported|Socket type not supported
+Operation not supported|Protocol family not supported|Address family not supported by protocol|Address already in use
+Cannot assign requested address|Network is down|Network is unreachable|Network dropped connection on reset
+Software caused connection abort|Connection reset by peer|No buffer space available
+Transport endpoint is already connected|Transport endpoint is not connected
+Cannot send after transport endpoint shutdown|Too many references: cannot splice|Connection timed out
+Connection refused|Host is down|No route to host|Operation already in progress|Operation now in progress
+Stale file handle|Structure needs cleaning|Not a XENIX named type file|No XENIX semaphores available
+Is a named type file|Remote I/O error|Disk quota exceeded|No medium found|Wrong medium type|Operation canceled
+Required key not available|Key has expired|Key has been revoked|Key was rejected by service|Owner died
+State not recoverable|Operation not possible due to RF-kill|Memory page has hardware error")
+
+;; Benchmark modes and options, in the order of their numbers.
+(const-bytes K4H_MODES "probe density_1000 rpc_pipeline fault_storm_100 witness io_test")
+(const-bytes K4H_OPTS "--kernel --kvm-dev --io-case --timeout")
+
+;; ---- Text ----
+
+;; Copies src into out at pos, cut off at the end of out; returns the new position.
+(def- k4h_put ((out (slice u8 mut)) (pos i64) (src (slice u8))) -> i64
+  (let ((i i64 0) (p i64 pos))
+    (while (and (< i (len src)) (< p (len out)))
+      (put! out p (at src i))
+      (set! i (+ i 1))
+      (set! p (+ p 1)))
+    (return p)))
+
+;; Writes unsigned v in decimal into out at pos; returns the new position.
+(def- k4h_put_dec ((out (slice u8 mut)) (pos i64) (v i64)) -> i64
+  (let ((n i64 1) (q i64 (udiv v 10)))
+    (while (!= q 0)
+      (set! n (+ n 1))
+      (set! q (udiv q 10)))
+    (let ((i i64 (- (+ pos n) 1)) (x i64 v))
+      (while (>= i pos)
+        (put! out i (+ 48 (urem x 10)))
+        (set! x (udiv x 10))
+        (set! i (- i 1))))
+    (return (+ pos n))))
+
+;; Writes v as printf %#x does (0x and lowercase digits, plain 0 for zero) into out at pos; returns the new position.
+(def- k4h_put_hex ((out (slice u8 mut)) (pos i64) (v i64)) -> i64
+  (let ((p i64 pos) (sh i64 (- 60 (bit-and (clz v) -4))))
+    (if (= v 0) (progn (put! out p 48) (return (+ p 1))))
+    (put-u16! out p 0x7830)
+    (set! p (+ p 2))
+    (while (>= sh 0)
+      (let ((d i64 (bit-and (shr v sh) 15)))
+        (put! out p (if (< d 10) (+ 48 d) (+ 87 d))))
+      (set! p (+ p 1))
+      (set! sh (- sh 4)))
+    (return p)))
+
+;; Appends the K4H_MSGS text with this id to out at pos; returns the new position.
+(def k4h_put_msg ((out (slice u8 mut)) (pos i64) (id i64)) -> i64
+  (let ((i i64 0) (n i64 (len K4H_MSGS)) (p i64 pos))
+    (while (< (+ i 4) n)
+      (let ((key i64 (- (+ (+ (* (at K4H_MSGS i) 100) (* (at K4H_MSGS (+ i 1)) 10)) (at K4H_MSGS (+ i 2))) 5328))
+            (c i64 0))
+        (set! i (+ i 4))
+        (while (and (< i n) (!= c 10))
+          (set! c (at K4H_MSGS i))
+          (if (and (= key id) (!= c 10) (< p (len out))) (progn (put! out p c) (set! p (+ p 1))))
+          (set! i (+ i 1)))
+        (if (= key id) (return p))))
+    (return p)))
+
+;; Appends message id, a space and unsigned v to out at pos; returns the new position.
+(def- k4h_put_num ((out (slice u8 mut)) (pos i64) (id i64) (v i64)) -> i64
+  (let ((p i64 (call-leaf k4h_put_msg out pos id)))
+    (put! out p 32)
+    (return (call-leaf k4h_put_dec out (+ p 1) v))))
+
+;; Appends message id (ending in "=") and unsigned v to out at pos; returns the new position.
+(def- k4h_put_field ((out (slice u8 mut)) (pos i64) (id i64) (v i64)) -> i64
+  (return (call-leaf k4h_put_dec out (call-leaf k4h_put_msg out pos id) v)))
+
+;; Appends glibc's strerror text of errno e to out at pos; returns the new position.
+(def k4h_put_errno ((out (slice u8 mut)) (pos i64) (e i64)) -> i64
+  (let ((i i64 0) (k i64 0) (p i64 pos))
+    (while (and (< i (len K4H_ERRNO)) (<= k e))
+      (let ((c i64 (at K4H_ERRNO i)))
+        (if (or (= c 10) (= c 124))
+          (set! k (+ k 1))
+          (if (and (= k e) (< p (len out))) (progn (put! out p c) (set! p (+ p 1))))))
+      (set! i (+ i 1)))
+    (if (> p pos) (return p))
+    (return (call-leaf k4h_put_dec out (call-leaf k4h_put out pos (bytes "Unknown error ")) e))))
+
+;; ---- Command line, port and mapping policy ----
+
+;; Position of word s in the space-separated table tbl, or -1.
+(def- k4h_word ((tbl (slice u8)) (s (slice u8))) -> i64
+  (let ((i i64 0) (k i64 0) (n i64 (len tbl)))
+    (while (< i n)
+      (let ((b i64 i) (same i64 1))
+        (while (and (< i n) (!= (at tbl i) 32))
+          (if (or (>= (- i b) (len s)) (!= (at s (- i b)) (at tbl i))) (set! same 0))
+          (set! i (+ i 1)))
+        (if (and (= same 1) (= (- i b) (len s))) (return k)))
+      (set! i (+ i 1))
+      (set! k (+ k 1)))
+    (return -1)))
+
+;; Number of option s (1 --kernel, 2 --kvm-dev, 3 --io-case, 4 --timeout), or 0.
+(def- k4h_opt_id ((s (slice u8))) -> i64 (return (+ (call-leaf k4h_word K4H_OPTS s) 1)))
+
+;; Benchmark mode named s, or -1.
+(def- k4h_mode_id ((s (slice u8))) -> i64 (return (call-leaf k4h_word K4H_MODES s)))
+
+;; 1 unless s is empty or looks like an option (--kernel --kvm-dev), else 0.
+(def k4h_path_ok ((s (slice u8))) -> i64
+  (if (<= (len s) 0) (return 0))
+  (return (if (and (>= (len s) 2) (= (at s 0) 45) (= (at s 1) 45)) 0 1)))
+
+;; Strict unsigned decimal s in lo..hi (0 <= lo, hi <= 2^48), or -1 on a sign, space, other junk or overflow.
+(def k4h_parse_dec ((s (slice u8)) (lo i64) (hi i64)) -> i64
+  (let ((i i64 0) (v i64 0))
+    (while (< i (len s))
+      (let ((d i64 (- (at s i) 48)))
+        (if (or (< d 0) (> d 9)) (return -1))
+        (set! v (+ (* v 10) d)))
+      (if (> v hi) (return -1))
+      (set! i (+ i 1)))
+    (return (if (or (= i 0) (< v lo)) -1 v))))
+
+;; Fail-closed port policy: 0 for the only modeled access, a scalar one-byte OUT to 0xe9, else the message id.
+(def k4h_io_policy ((port i64) (dir i64) (size i64) (count i64)) -> i64
+  (return
+    (cond
+      ((!= port 0xe9) 401)
+      ((!= dir 1) 402)
+      ((or (!= size 1) (!= count 1)) 403)
+      (t 0))))
+
+;; 1 when size * count payload bytes at off lie behind struct kvm_run (2352 bytes) in a map_size mapping, else 0.
+(def k4h_io_payload_ok ((map_size i64) (off i64) (size i64) (count i64)) -> i64
+  (if (or (< map_size 2352) (= size 0) (= count 0) (u< off 2352) (u> off map_size)) (return 0))
+  (return (if (u<= (* (bit-and size 255) (bit-and count 0xffffffff)) (- map_size off)) 1 0)))
+
+;; 0 when [gpa, gpa + size) is a nonempty page-aligned range of guest RAM, else 1.
+(def- k4h_bad_range ((gpa i64) (size i64)) -> i64
+  (if (or (= size 0) (!= (bit-and (bit-or gpa size) 4095) 0)) (return 1))
+  (return (if (or (u> gpa 0x2000000) (u> size (- 0x2000000 gpa))) 1 0)))
+
+;; 1 when mode may ask for exactly this static range: .bss, IRQ stack page, domain roots (density), RPC buffers (rpc).
+(def- k4h_static_range_ok ((mode i64) (gpa i64) (size i64) (st (slice u8))) -> i64
+  (return
+    (if (or (and (= gpa (field-get K4Map bss_start st 0)) (= size (field-get K4Map bss_size st 0)))
+            (and (= gpa 0x3df000) (= size 4096))
+            (and (= mode 1) (= gpa 0x6000) (= size 0x2000))
+            (and (= mode 2) (= size 0x62000) (or (= gpa 0x200000) (= gpa 0x280000))))
+      1 0)))
+
+;; Checks the guest's request to map count {gpa, size} ranges against state st (K4Map) before any is populated.
+;; Returns the new heap end, 0 for a static request, or the negated message id.
+(def k4h_map_policy ((mode i64) (ranges (slice u8)) (count i64) (st (slice u8))) -> i64
+  (if (or (< mode 1) (> mode 3)) (return -420))
+  (if (or (< count 1) (> count 4)) (return -421))
+  (let ((heap i64 (if (u>= (load-u64 ranges 0) 0x410000) 1 0))
+        (limit i64 (if (= mode 2) 0x428000 0x1b80000))
+        (heap_end i64 (field-get K4Map heap_end st 0))
+        (prev i64 0) (i i64 0))
+    (if (and (= heap 0) (!= (field-get K4Map static_done st 0) 0)) (return -422))
+    (if (and (= heap 1) (!= (field-get K4Map heap_done st 0) 0)) (return -423))
+    (while (and (< i 4) (< i count))
+      (let* ((o i64 (shl i 4)) (gpa i64 (load-u64 ranges o)) (size i64 (load-u64 ranges (+ o 8)))
+             (end i64 (+ gpa size)))
+        (if (or (!= (call-leaf k4h_bad_range gpa size) 0) (u< gpa prev)) (return -424))
+        (if (!= heap (if (u>= gpa 0x410000) 1 0)) (return -425))
+        (if (= heap 1)
+          (progn
+            (if (or (!= gpa heap_end) (u> end limit)) (return -426))
+            (set! heap_end end))
+          (if (= (call-leaf k4h_static_range_ok mode gpa size st) 0) (return -427)))
+        (set! prev end))
+      (set! i (+ i 1)))
+    (return (if (= heap 1) heap_end 0))))
+
+;; ---- ELF64 kernel validation: every leaf returns 0 or the message id of the first violated rule ----
+
+(def- k4h_page_up ((v i64)) -> i64 (return (bit-and (+ v 4095) -4096)))
+
+;; Checks the program header at offset o of buf. Returns -1 for an acceptable header other than PT_LOAD.
+(def- k4h_elf_phdr ((buf (slice u8)) (o i64)) -> i64
+  (let* ((type i64 (field-get Phdr type buf o)) (flags i64 (field-get Phdr flags buf o))
+         (off i64 (field-get Phdr offset buf o)) (addr i64 (field-get Phdr paddr buf o))
+         (filesz i64 (field-get Phdr filesz buf o)) (memsz i64 (field-get Phdr memsz buf o))
+         (align i64 (field-get Phdr align buf o)))
+    (return
+      (cond
+        ((or (u> off (len buf)) (u> filesz (- (len buf) off))) 214)
+        ((or (= type 3) (= type 2) (= type 7) (= type 5)) 215)
+        ((!= type 1) -1)
+        ((u> filesz memsz) 216)
+        ((!= (bit-and flags -8) 0) 217)
+        ((= (bit-and flags 3) 3) 218)
+        ((= (bit-and flags 4) 0) 219)
+        ((= memsz 0) 220)
+        ((or (u< align 4096) (!= (bit-and align (- align 1)) 0)) 221)
+        ((!= (bit-and (bit-xor off (field-get Phdr vaddr buf o)) (- align 1)) 0) 222)
+        ((!= (field-get Phdr vaddr buf o) addr) 223)
+        ((u< addr 4096) 224)
+        ((or (u>= addr 0x2000000) (u> memsz (- 0x2000000 addr))) 225)
+        ((u< addr 0x10000) 226)
+        ((u> (+ addr memsz) 0x200000) 227)
+        (t 0)))))
+
+;; Records the PT_LOAD at offset o of buf as span n after checking it against the spans before it and the RX/RW rule.
+(def- k4h_elf_span ((image (slice u8 mut)) (n i64) (buf (slice u8)) (o i64)) -> i64
+  (let* ((lo i64 (field-get Phdr paddr buf o)) (hi i64 (+ lo (field-get Phdr memsz buf o)))
+         (flags i64 (field-get Phdr flags buf o)) (pg_lo i64 (bit-and lo -4096)) (pg_hi i64 (call-leaf k4h_page_up hi))
+         (new i64 (+ (sizeof K4Layout) (* n (sizeof K4Span)))) (s i64 (sizeof K4Layout)))
+    (while (< s new)
+      (if (and (u< lo (field-get K4Span hi image s)) (u< (field-get K4Span lo image s) hi)) (return 228))
+      (if (and (u< pg_lo (field-get K4Span pg_hi image s)) (u< (field-get K4Span pg_lo image s) pg_hi)
+               (!= (bit-and (bit-xor flags (field-get K4Span flags image s)) 3) 0))
+        (return 229))
+      (set! s (+ s (sizeof K4Span))))
+    (field-put! K4Span lo image new lo)
+    (field-put! K4Span hi image new hi)
+    (field-put! K4Span file_hi image new (+ lo (field-get Phdr filesz buf o)))
+    (field-put! K4Span pg_lo image new pg_lo)
+    (field-put! K4Span pg_hi image new pg_hi)
+    (field-put! K4Span off image new (field-get Phdr offset buf o))
+    (field-put! K4Span flags image new flags)
+    (return (if (or (= flags 5) (= flags 6)) 0 230))))
+
+;; Offset in a two-segment image of its RX (flags 5) or RW (flags 6) span.
+(def- k4h_span_at ((image (slice u8)) (flags i64)) -> i64
+  (let ((first i64 (sizeof K4Layout)))
+    (return (if (= (field-get K4Span flags image first) flags) first (+ first (sizeof K4Span))))))
+
+;; Checks the ELF header and all program headers of buf and fills the spans of image.
+(def- k4h_elf_segments ((buf (slice u8)) (image (slice u8 mut))) -> i64
+  (if (or (< (len buf) (sizeof Ehdr)) (> (len buf) 0x2100000)) (return 210))
+  (if (or (!= (bit-and (field-get Ehdr ident buf 0) 0xffffffffffffff) 0x010102464c457f)
+          (!= (field-get Ehdr version buf 0) 1) (!= (field-get Ehdr type buf 0) 2)
+          (!= (field-get Ehdr machine buf 0) 62) (!= (field-get Ehdr ehsize buf 0) (sizeof Ehdr))
+          (!= (field-get Ehdr phentsize buf 0) (sizeof Phdr)))
+    (return 211))
+  (let ((phnum i64 (field-get Ehdr phnum buf 0)) (phoff i64 (field-get Ehdr phoff buf 0))
+        (entry i64 (field-get Ehdr entry buf 0)) (i i64 0) (n i64 0) (rx i64 0) (covered i64 0))
+    (if (or (= phnum 0) (> phnum 64)) (return 212))
+    (if (or (u< phoff (sizeof Ehdr)) (u> phoff (len buf)) (u> (* phnum (sizeof Phdr)) (- (len buf) phoff)))
+      (return 213))
+    (while (< i phnum)
+      (let* ((o i64 (+ phoff (* i (sizeof Phdr)))) (rc i64 (call-leaf k4h_elf_phdr buf o)))
+        (if (> rc 0) (return rc))
+        (if (= rc 0)
+          (let ((sc i64 (call-leaf k4h_elf_span image n buf o)) (lo i64 (field-get Phdr paddr buf o)))
+            (if (!= sc 0) (return sc))
+            (if (= (field-get Phdr flags buf o) 5)
+              (progn
+                (set! rx (+ rx 1))
+                (if (and (u>= entry lo) (u< entry (+ lo (field-get Phdr filesz buf o)))) (set! covered 1))))
+            (set! n (+ n 1)))))
+      (set! i (+ i 1)))
+    (if (= covered 0) (return 231))
+    (if (!= entry 0x10000) (return 232))
+    (if (or (!= rx 1) (!= n 2)) (return 233))
+    (let ((x i64 (call-leaf k4h_span_at image 5)) (w i64 (call-leaf k4h_span_at image 6)))
+      (return
+        (if (or (!= (field-get K4Span lo image x) 0x10000)
+                (u> (field-get K4Span pg_hi image x) (field-get K4Span pg_lo image w)))
+          233 0)))))
+
+;; 1 when the NUL-terminated name at the start of tab is .k4_layout, 0 for another name, -1 without a terminator.
+(def- k4h_layout_name ((tab (slice u8))) -> i64
+  (let ((i i64 0))
+    (while (and (< i (len tab)) (!= (at tab i) 0)) (set! i (+ i 1)))
+    (if (>= i (len tab)) (return -1))
+    ;; ".k4_layo" "ut" as little-endian words
+    (return (if (and (= i 10) (= (load-u64 tab 0) 0x6f79616c5f346b2e) (= (load-u16 tab 8) 0x7475)) 1 0))))
+
+;; Copies the only .k4_layout section of buf (a validated ELF header) into image.
+(def- k4h_elf_layout ((buf (slice u8)) (image (slice u8 mut))) -> i64
+  (let ((shoff i64 (field-get Ehdr shoff buf 0)) (shnum i64 (field-get Ehdr shnum buf 0))
+        (strndx i64 (field-get Ehdr shstrndx buf 0)) (n i64 (len buf)) (i i64 0) (found i64 0))
+    (if (or (= shnum 0) (!= (field-get Ehdr shentsize buf 0) (sizeof Shdr)) (>= strndx shnum)) (return 240))
+    (if (or (u< shoff (sizeof Ehdr)) (u> shoff n) (u> (* shnum (sizeof Shdr)) (- n shoff))) (return 241))
+    (let* ((so i64 (+ shoff (* strndx (sizeof Shdr))))
+           (toff i64 (field-get Shdr offset buf so)) (tlen i64 (field-get Shdr size buf so)))
+      (if (or (!= (field-get Shdr type buf so) 3) (u> toff n) (= tlen 0) (u> tlen (- n toff))) (return 242))
+      (while (< i shnum)
+        (let* ((o i64 (+ shoff (* i (sizeof Shdr)))) (name i64 (field-get Shdr name buf o)))
+          (if (< name tlen)
+            (progn
+              (slice-sub tab buf (+ toff name) (- tlen name))
+              (let ((hit i64 (call-leaf k4h_layout_name tab)) (off i64 (field-get Shdr offset buf o)))
+                (if (< hit 0) (return 243))
+                (if (= hit 1)
+                  (progn
+                    (if (= found 1) (return 244))
+                    (if (or (!= (field-get Shdr type buf o) 1) (!= (field-get Shdr size buf o) (sizeof K4Layout))
+                            (u> off n) (u> (sizeof K4Layout) (- n off)))
+                      (return 245))
+                    (slice-memcpy! image 0 buf off (sizeof K4Layout))
+                    (set! found 1)))))))
+        (set! i (+ i 1))))
+    (return (if (= found 1) 0 246))))
+
+;; Checks the layout metadata against the RX and RW segments: exact W^X and .bss boundaries, ascending regions
+;; (domain roots, PT0, entry, user page, text end, .bss, samples; the regions above are constant) and SYSCALL entry.
+(def- k4h_layout_check ((image (slice u8))) -> i64
+  (let* ((x i64 (call-leaf k4h_span_at image 5)) (w i64 (call-leaf k4h_span_at image 6))
+         (user i64 (field-get K4Layout user_page image 0)) (user_end i64 (field-get K4Layout user_end image 0))
+         (text_end i64 (field-get K4Layout text_end image 0)) (image_end i64 (field-get K4Layout image_end image 0))
+         (bss i64 (field-get K4Layout bss_start image 0)) (bss_end i64 (field-get K4Layout bss_end image 0))
+         (bss_top i64 (field-get K4Layout bss_page_end image 0)) (sysent i64 (field-get K4Layout syscall_entry image 0))
+         (rx_file i64 (field-get K4Span file_hi image x)) (rw_file i64 (field-get K4Span file_hi image w)))
+    (return
+      (cond
+        ((or (!= (field-get K4Layout magic image 0) 0x4b344c41594f5554) (!= (field-get K4Layout version image 0) 3))
+         250)
+        ((or (!= (field-get K4Layout entry image 0) 0x10000) (!= user 0x11000)) 251)
+        ((or (u<= user_end user) (u> (- user_end user) 4096) (u< user (field-get K4Span lo image x))
+             (u> user_end rx_file))
+         252)
+        ((or (!= (bit-and text_end 4095) 0) (!= text_end (field-get K4Span pg_hi image x)) (u< text_end (+ user 4096))
+             (u>= text_end image_end))
+         253)
+        ((or (!= (field-get K4Span lo image w) text_end) (!= image_end rw_file)
+             (u<= image_end (field-get K4Span lo image w)))
+         254)
+        ((or (!= (bit-and bss 4095) 0) (!= bss (call-leaf k4h_page_up rw_file)) (u<= bss_end bss) (u> bss_end 0x200000)
+             (!= (bit-and bss_top 4095) 0) (!= bss_top (call-leaf k4h_page_up bss_end))
+             (!= bss_top (field-get K4Span pg_hi image w)))
+         255)
+        ((or (u>= text_end bss) (u>= bss bss_top) (u> bss_top 0x200000)) 256)
+        ((or (u< sysent (+ user 4096)) (u>= sysent rx_file)) 257)
+        (t 0)))))
+
+;; Validates a complete kernel file and fills image. The layout of an embedded kernel must equal the linked copy.
+(def k4h_elf_validate ((buf (slice u8)) (linked (slice u8)) (embedded i64) (image (slice u8 mut))) -> i64
+  (let ((s i64 (call-leaf k4h_elf_segments buf image)))
+    (if (!= s 0) (return s)))
+  (let ((l i64 (call-leaf k4h_elf_layout buf image)))
+    (if (!= l 0) (return l)))
+  (if (and (!= embedded 0) (!= (slice-memcmp image 0 linked 0 (sizeof K4Layout)) 0)) (return 247))
+  (return (call-leaf k4h_layout_check image)))
+
+;; ---- Statistics ----
+
+;; Value in kB of the line "key <number> kB" of smaps_rollup text, or -1 without such a line.
+(def k4h_smaps_kib ((text (slice u8)) (key (slice u8))) -> i64
+  (let ((i i64 0) (n i64 (len text)) (m i64 (len key)))
+    (while (< i n)
+      (let ((j i64 0) (v i64 0) (digits i64 0))
+        (while (and (< j m) (< (+ i j) n) (= (at text (+ i j)) (at key j))) (set! j (+ j 1)))
+        (if (= j m)
+          (progn
+            (set! i (+ i m))
+            (while (and (< i n) (= (at text i) 32)) (set! i (+ i 1)))
+            (while (and (< i n) (>= (at text i) 48) (<= (at text i) 57) (< digits 18))
+              (set! v (+ (* v 10) (- (at text i) 48)))
+              (set! digits (+ digits 1))
+              (set! i (+ i 1)))
+            (if (and (> digits 0) (<= (+ i 4) n) (= (load-u32 text i) 0x0a426b20)) (return v)))))
+      (while (and (< i n) (!= (at text i) 10)) (set! i (+ i 1)))
+      (set! i (+ i 1)))
+    (return -1)))
+
+;; 1 when cycles at khz (1..2^31) exceed 2^64 - 1 nanoseconds, else 0.
+(def k4h_ns_overflow ((cycles i64) (khz i64)) -> i64
+  (return (if (u>= (umulh cycles 1000000) khz) 1 0)))
+
+;; Exact floor(cycles * 1000000 / khz) for a value k4h_ns_overflow accepts: two 32-bit long-division steps.
+(def k4h_cycles_ns ((cycles i64) (khz i64)) -> i64
+  (let* ((lo i64 (* cycles 1000000))
+         (a i64 (bit-or (shl (umulh cycles 1000000) 32) (shr lo 32)))
+         (b i64 (bit-or (shl (urem a khz) 32) (bit-and lo 0xffffffff))))
+    (return (+ (shl (udiv a khz) 32) (udiv b khz)))))
+
+;; k-th smallest (from 1) of the u64 samples in xs: the least v with at least k samples <= v, by binary search on v.
+(def k4h_rank ((xs (slice u8)) (k i64)) -> i64
+  (let ((lo i64 0) (hi i64 -1))
+    (while (!= lo hi)
+      (let ((mid i64 (+ lo (shr (- hi lo) 1))) (count i64 0) (i i64 0))
+        (while (<= (+ i 8) (len xs))
+          (if (u<= (load-u64 xs i) mid) (set! count (+ count 1)))
+          (set! i (+ i 8)))
+        (if (>= count k) (set! hi mid) (set! lo (+ mid 1)))))
+    (return lo)))

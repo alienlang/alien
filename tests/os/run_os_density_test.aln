@@ -136,6 +136,364 @@
          (report ok "kvm_build.aln stale-artifact cleanup (regular files + dangling symlink + blocker)"
                  (if ok "failed closed with zero surviving stale files" (s/trim (at r 2)))))))))
 
+;; Longest line of a text in bytes.
+(def- max-col ((lines (list str)) (m i64)) -> i64
+  (if (null lines) m (max-col (cdr lines) (if (fx> (len (car lines)) m) (len (car lines)) m))))
+
+;; Verify the Typed Alien-S VMM object again (strict-unpriv, no undefined symbols) and the size of its C boundary.
+(def- check-host-boundary ((work str)) -> sym (!fs-ro !exec !io)
+  (let* ((obj (cat work "/kvm_host.o"))
+         (v (sh/exec-timeout 60 nil
+              (list "./build/alien-ir-verify" "--strict-unpriv" "--allow-syscall" "--allow-static-mut" "--target"
+                    "x86-64-linux" "--air-file" (cat work "/kvm_host.mir") "--obj-file" obj) nil))
+         (nm (sh/exec-timeout 30 nil (list "nm" "-u" obj) nil))
+         (out (s/trim (cat (at v 1) (at v 2))))
+         (c (s/split-lines (s/trim (read-file "bench/alien_os/density/kvm_host.c"))))
+         (loc (length c)) (col (max-col c 0)))
+    (report (and (fx= (at v 0) 0) (s/starts-with out "IR-VERIFY PASS (") (fx>= (ifield out "mir_fns") 100)
+                 (fx= (at nm 0) 0) (equal (s/trim (at nm 1)) "") (fx<= loc 65) (fx<= col 120))
+            "K4 Typed Alien-S host (--strict-unpriv MIR + object, 0 undefined symbols, C boundary <= 65 lines)"
+            (cat "kvm_host.c " (str loc) " lines, max column " (str col) ", undefined [" (s/trim (at nm 1)) "], " out))))
+
+;; Kernel and K4 ABI values that kvm_host_*.aln spells as literals: (C expression . literal).
+(def- host-literals () -> (list pair)
+  '(("KVM_GET_API_VERSION" . "0xae00") ("KVM_CREATE_VM" . "0xae01") ("KVM_CHECK_EXTENSION" . "0xae03")
+    ("KVM_GET_VCPU_MMAP_SIZE" . "0xae04") ("KVM_CREATE_VCPU" . "0xae41") ("KVM_SET_TSS_ADDR" . "0xae47")
+    ("KVM_RUN" . "0xae80") ("KVM_GET_TSC_KHZ" . "0xaea3") ("KVM_SET_USER_MEMORY_REGION" . "0x4020ae46")
+    ("KVM_GET_SUPPORTED_CPUID" . "0xc008ae05") ("KVM_SET_CPUID2" . "0x4008ae90") ("KVM_GET_SREGS" . "0x8138ae83")
+    ("KVM_SET_SREGS" . "0x4138ae84") ("KVM_GET_REGS" . "0x8090ae81") ("KVM_SET_REGS" . "0x4090ae82")
+    ("KVM_SET_SIGNAL_MASK" . "0x4004ae8b") ("KVM_GET_MSRS" . "0xc008ae88") ("KVM_PRE_FAULT_MEMORY" . "0xc040aed5")
+    ("O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY" . "0x80902") ("O_RDONLY | O_CLOEXEC | O_NONBLOCK" . "0x80800")
+    ("MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED" . "0x32") ("MAP_SHARED | MAP_FIXED" . "0x11")
+    ("sizeof(struct kvm_run)" . "2352") ("K4_PORT" . "0xe9") ("K4_RAM" . "0x2000000") ("K4_SHARED" . "0x1000")
+    ("K4_PML4" . "0x2000") ("K4_PDPT | 3" . "0x3003") ("K4_PD | 3" . "0x4003") ("K4_GDT" . "0x5000")
+    ("K4_DOMAIN_ROOTS" . "0x6000") ("K4_PT0" . "0x8000") ("K4_ENTRY" . "0x10000") ("K4_USER_CODE_PAGE" . "0x11000")
+    ("K4_SAMPLES" . "0x200000") ("K4_RESPONSES" . "0x280000") ("K4_RPC_BUF_BYTES" . "0x62000")
+    ("K4_IRQ_TOP - K4_PAGE" . "0x3df000") ("K4_STACK_TOP" . "0x400000") ("K4_FIRST_FREE" . "0x410000")
+    ("K4_FIRST_FREE + K4_HEAP_MAX_RPC_BYTES" . "0x428000") ("K4_NRPC * sizeof(uint64_t)" . "400000")
+    ("K4_FIRST_FREE + K4_HEAP_MAX_DENSITY_BYTES" . "0x1b80000") ("K4_LAYOUT_MAGIC" . "0x4b344c41594f5554")
+    ("K4_STAR_VALUE" . "0x0010000800000000") ("K4_FMASK_VALUE" . "0x57700") ("K4_NDOMAIN * K4_DOMAIN_PAGES * 4" . "24000")
+    ("K4_CR4_SMEP | K4_CR4_SMAP | 0x620" . "0x300620") ("K4_CR4_UMIP" . "0x800")
+    ("K4_MSR_STAR" . "0xc0000081") ("K4_MSR_SYSENTER_CS - 4" . "0x170")
+    ("1 + K4_RPC_DOMAINS + 3 + K4_NRPC * 5" . "250008") ("1 + 3 * K4_NDOMAIN + 2 * K4_NFAULT" . "3201")))
+
+;; Linux system call numbers used by kvm_host_*.aln: (C name . number).
+(def- host-syscalls () -> (list pair)
+  '(("read" . "0") ("write" . "1") ("close" . "3") ("fstat" . "5") ("mmap" . "9") ("munmap" . "11") ("ioctl" . "16")
+    ("rt_sigprocmask" . "14") ("writev" . "20") ("sched_yield" . "24") ("mincore" . "27") ("madvise" . "28")
+    ("getpid" . "39") ("rt_sigtimedwait" . "128") ("gettid" . "186") ("clock_gettime" . "228")
+    ("clock_nanosleep" . "230") ("exit_group" . "231") ("tgkill" . "234") ("openat" . "257")))
+
+;; Source fragments of kvm_host_*.aln with every constant whose literal is too short to be found on its own, marked as
+;; {C expression=literal}: the ABI summary, system call arguments, errno values, ELF64, control registers, guest protocol.
+(def- host-marked () -> (list str)
+  '("RAM {K4_RAM=0x2000000}, SHARED {K4_SHARED=0x1000}, PML4 {K4_PML4=0x2000}, PDPT {K4_PDPT=0x3000}, PD {K4_PD=0x4000}, "
+    "GDT {K4_GDT=0x5000}, DOMAIN_ROOTS {K4_DOMAIN_ROOTS=0x6000} ({K4_DOMAIN_ROOTS_BYTES=0x2000} bytes)"
+    "PT0 {K4_PT0=0x8000}, ENTRY {K4_ENTRY=0x10000}, USER_CODE_PAGE {K4_USER_CODE_PAGE=0x11000}, "
+    "SAMPLES {K4_SAMPLES=0x200000} and RESPONSES {K4_RESPONSES=0x280000} ({K4_RPC_BUF_BYTES=0x62000} bytes each)"
+    "IRQ_TOP {K4_IRQ_TOP=0x3e0000}, STACK_TOP {K4_STACK_TOP=0x400000}, FIRST_FREE {K4_FIRST_FREE=0x410000}, "
+    "heap {K4_HEAP_MAX_DENSITY_BYTES=0x1770000} (density, storm) or {K4_HEAP_MAX_RPC_BYTES=0x18000} (RPC)."
+    "Modes: {K4_PROBE=0} probe, {K4_DENSITY=1} density_1000, {K4_RPC=2} rpc_pipeline, {K4_STORM=3} fault_storm_100, "
+    "{K4_WITNESS=4} witness, {K4_IO_TEST=5} io_test."
+    "\"probe density_1000 rpc_pipeline fault_storm_100 witness io_test\""
+    "(= size {K4_DOMAIN_ROOTS_BYTES=0x2000})" "{K4_PT0 | 3=0x8003})" "{K4_USER_CODE_PAGE | 5=0x11005}"
+    "io ram {K4_STACK_TOP - K4_PAGE=0x3ff000} {K4_PAGE=4096})" "(u> addr {K4_RAM - K4_PAGE=0x1fff000})"
+    "(> (len buf) {K4_RAM + 0x100000=0x2100000})" "(!= (len elf) {K4_RAM + 0x100000=0x2100000})"
+    "(> size {K4_RAM + 0x100000=0x2100000})" "(u< text_end {K4_USER_CODE_PAGE + K4_PAGE=0x12000})"
+    "(call-leaf k4h_vm io 0xae03 {KVM_CAP_PRE_FAULT_MEMORY=236})" "(call-leaf k4h_kvm io 0xae03 {KVM_CAP_PRE_FAULT_MEMORY=236})"
+    "(call-leaf k4h_kvm io 0xae03 {KVM_CAP_SET_TSS_ADDR=4})" "(call-leaf k4h_kvm io 0xae03 {KVM_CAP_GET_TSC_KHZ=61})"
+    "(call-leaf k4h_kvm io 0xae03 {KVM_CAP_CHECK_EXTENSION_VM=105})" "(!= api {KVM_API_VERSION=12})"
+    "(field-get KvmRun exit_reason run 0) {KVM_EXIT_IO=2})" "((!= dir {KVM_EXIT_IO_OUT=1}) 402)"
+    "((= reason {KVM_EXIT_FAIL_ENTRY=9})" "((= reason {KVM_EXIT_INTERNAL_ERROR=17})" "((= reason {KVM_EXIT_MMIO=6})"
+    "((!= reason {KVM_EXIT_IO=2})" "(field-get K4Layout version image 0) {K4_LAYOUT_VERSION=3})"
+    "(linux-syscall 28 addr 0x2000000 {MADV_NOHUGEPAGE=15})"
+    "(linux-syscall 28 (+ (field-get K4Host ram_addr io 0) gpa) size {MADV_POPULATE_WRITE=23})"
+    "(linux-syscall 9 addr 0x2000000 {PROT_READ | PROT_WRITE=3} 0x32 -1 0)"
+    "(linux-syscall 9 (field-get K4Host run_addr io 0) n {PROT_READ | PROT_WRITE=3} 0x11 vcpu 0)"
+    "(linux-syscall 228 {CLOCK_MONOTONIC_RAW=4} (call-leaf k4h_addr io ts))" "(linux-syscall 228 {CLOCK_MONOTONIC=1} addr)"
+    "(linux-syscall 230 {CLOCK_MONOTONIC=1} {TIMER_ABSTIME=1} addr 0)"
+    "(linux-syscall 257 {AT_FDCWD=-100} (field-get K4Host kernel io 0) 0x80800 0)"
+    "(linux-syscall 257 {AT_FDCWD=-100} addr 0x80902 0)"
+    "(linux-syscall 257 {AT_FDCWD=-100} (call-leaf k4h_addr io (offsetof K4Host path0)) {O_RDONLY | O_CLOEXEC=0x80000} 0)"
+    "(bit-and (field-get Stat mode io st) {S_IFMT=0xf000})" "(!= type {S_IFREG=0x8000})"
+    "(call-leaf k4h_file_type io kvm) {S_IFCHR=0x2000})"
+    "(linux-syscall 14 {SIG_SETMASK=2} 0 (call-leaf k4h_addr io set) {(_NSIG - 1) / 8=8})"
+    "(call-leaf k4h_sigusr1 io {SIG_BLOCK=0})" "(call-leaf k4h_sigusr1 io {SIG_UNBLOCK=1})"
+    "(field-put! K4Host sigset io 0 {1 << (SIGUSR1 - 1)=512})" "(put-u64! io set {1 << (SIGUSR1 - 1)=512})"
+    "(bit-and (load-u64 io set) {~(1 << (SIGUSR1 - 1))=-513})" "(field-get K4Host main_tid io 0) {SIGUSR1=10})"
+    "(if (= r {-EINTR=-4}) (continue)) (if (<= r 0) (return (if (= r 0) {EIO=5} (- 0 r))))"
+    "(set! r {-EINTR=-4}) (while (= r {-EINTR=-4}) (set! r (linux-syscall 230 "
+    "(if (= r {-EINTR=-4}) (continue)) (if (< r 0) (call-leaf k4h_bad_file "
+    "(set! r {-EINTR=-4}) (while (= r {-EINTR=-4}) (set! r (linux-syscall 0 "
+    "(let ((r i64 {-EINTR=-4}) (kick i64 0)" "(while (= r {-EINTR=-4}) (if (!= (atomic-load-acq-u32 "
+    "(if (= r {-EINTR=-4}) (progn (put-u64! io set 512)" "(r i64 {-E2BIG=-7}))" "(while (and (= r {-E2BIG=-7})"
+    "(if (= r {-E2BIG=-7}) (call-leaf k4h_stop io 325 " "(!= e {EINVAL=22})) (call-leaf k4h_stop io 318 "
+    "(if (= e {EIO=5}) (call-leaf k4h_no_kvm io 331 332 {EIO=5} 1))"
+    "(if (or (= e {ENOSYS=38}) (= e {EOPNOTSUPP=95})) (return 0))" "(if (or (= e {ENOSYS=38}) (= e {EOPNOTSUPP=95})) (progn"
+    "(!= e {EINTR=4}) (!= e {EAGAIN=11})) (call-leaf k4h_stop io 349 " "(let ((e i64 {EINTR=4})" "(while (= e {EINTR=4})"
+    "(!= e {EINVAL=22}) (!= e {ENOSYS=38})) (call-leaf k4h_stop io 351 "
+    "(or (= e {ENOENT=2}) (= e {ENODEV=19}) (= e {ENXIO=6}) (= e {EACCES=13}) (= e {EPERM=1}) (= e {EISDIR=21}) (= e {ENOTDIR=20}))"
+    "(or (= e {ENODEV=19}) (= e {ENXIO=6}) (= e {EOPNOTSUPP=95}) (= e {EBUSY=16}) (= e {EACCES=13}) (= e {EPERM=1}) (= e {ENOTTY=25}))"
+    "(if (or (= e {ENOTTY=25}) (= e {EINVAL=22})) (call-leaf k4h_stop io 305 "
+    "(or (= type {PT_INTERP=3}) (= type {PT_DYNAMIC=2}) (= type {PT_TLS=7}) (= type {PT_SHLIB=5}))" "((!= type {PT_LOAD=1}) -1)"
+    "((!= (bit-and flags {~(PF_R | PF_W | PF_X)=-8}) 0) 217)" "((= (bit-and flags {PF_W | PF_X=3}) {PF_W | PF_X=3}) 218)"
+    "((= (bit-and flags {PF_R=4}) 0) 219)" "(if (or (= flags {PF_R | PF_X=5}) (= flags {PF_R | PF_W=6})) 0 230)"
+    "(if (= (field-get Phdr flags buf o) {PF_R | PF_X=5})" "(x i64 (call-leaf k4h_span_at image {PF_R | PF_X=5}))"
+    "(w i64 (call-leaf k4h_span_at image {PF_R | PF_W=6}))" "(field-get Ehdr version buf 0) {EV_CURRENT=1})"
+    "(field-get Ehdr type buf 0) {ET_EXEC=2})" "(field-get Ehdr machine buf 0) {EM_X86_64=62})"
+    "{ELFMAG0 | ELFMAG1 << 8 | ELFMAG2 << 16 | ELFMAG3 << 24 | (ELFCLASS64 | ELFDATA2LSB << 8 | EV_CURRENT << 16) * (1ll << 32)=0x010102464c457f})"
+    "(field-get Shdr type buf so) {SHT_STRTAB=3})" "(field-get Shdr type buf o) {SHT_PROGBITS=1})"
+    "io s {X86_CR0_PG | X86_CR0_WP | X86_CR0_NE | X86_CR0_ET | X86_CR0_MP | X86_CR0_PE=0x80010033})"
+    "(bit-or {X86_CR4_PAE | X86_CR4_OSFXSR | X86_CR4_OSXMMEXCPT | X86_CR4_SMEP | X86_CR4_SMAP=0x300620} "
+    "{X86_CR0_PG | X86_CR0_WP=0x80010000})" "{X86_CR4_PAE | X86_CR4_UMIP | X86_CR4_SMEP | X86_CR4_SMAP=0x300820})"
+    "(bit-or cr4 {X86_CR4_LA57 | X86_CR4_PCIDE=0x21000})" "(field-put! KvmRegs rflags io r {X86_EFLAGS_FIXED=2})"
+    "(bit-and (field-get K4Host feats io 0) {K4_FEAT_SMEP | K4_FEAT_SMAP=3})" "(bit-and feats {K4_FEAT_UMIP=4})"
+    "(if (= mode {K4_IO_TEST=5}) 1 0)" "((= mode {K4_DENSITY=1}) (set! n (call-leaf k4h_density "
+    "((= mode {K4_RPC=2}) (set! n (call-leaf k4h_rpc " "((= mode {K4_STORM=3}) (set! n (call-leaf k4h_storm "
+    "(call-leaf k4h_run_guest io ram run {K4_READY=1} 1)" "(call-leaf k4h_run_guest io ram run {K4_WARM_DONE=4} 0)"
+    "(call-leaf k4h_run_guest io ram run {K4_DONE=2} 1)" "(= status {K4_FAIL=3})" "(!= status {K4_MAP_RANGES=5})"
+    "(> count {K4_MAX_MAP_RANGES=4})) (return -421)"))
+
+;; Kernel and K4 records behind the struct-layouts: (C type, prefix of the generated macros, fields). "=" pins the size,
+;; and a field named differently in C is given as c-name:name.
+(def- host-layouts () -> (list (list str))
+  '(("struct k4_shared" "k4shared"
+     "= mode error detail allocated_kib elapsed_cycles checksum recovered healthy cr3_domain_loads:cr3_loads map_count
+      map_ranges[0].gpa:gpa0 map_ranges[0].size:size0 map_ranges[1].gpa:gpa1 map_ranges[1].size:size1 map_ranges[2].gpa:gpa2
+      map_ranges[2].size:size2 map_ranges[3].gpa:gpa3 map_ranges[3].size:size3 io_case idt_vectors dirty_traps flag_leaks
+      cr4_features umip_gp umip_vec")
+    ("struct k4_guest_layout" "k4layout"
+     "= magic version entry user_page user_end text_end image_end bss_start bss_end bss_page_end syscall_entry")
+    ("struct kvm_run" "kvmrun"
+     "immediate_exit exit_reason cr8 apic_base io.direction:io_dir io.size:io_size io.port:io_port io.count:io_count
+      io.data_offset:io_offset")
+    ("struct kvm_segment" "kvmsegment" "= base limit selector type present dpl db s l g avl unusable")
+    ("struct kvm_sregs" "kvmsregs"
+     "= cs ds es fs gs ss tr ldt gdt.base:gdt_base gdt.limit:gdt_limit idt.base:idt_base idt.limit:idt_limit cr0 cr2 cr3 cr4
+      cr8 efer apic_base interrupt_bitmap:irq0")
+    ("struct kvm_regs" "kvmregs" "= rax rbx rcx rdx rsi rdi rsp rbp r8 r9 r10 r11 r12 r13 r14 r15 rip rflags")
+    ("struct kvm_msrs" "kvmmsrs" "nmsrs:count entries:star_at") ("struct kvm_signal_mask" "kvmsigmask" "len sigset:lo")
+    ("struct kvm_userspace_memory_region" "kvmregion" "= slot guest_phys_addr:gpa memory_size:size userspace_addr:addr")
+    ("struct kvm_pre_fault_memory" "kvmprefault" "= gpa size flags padding:pad0")
+    ("struct stat" "stat"
+     "= st_dev:dev st_ino:ino st_nlink:nlink st_mode:mode st_uid:uid st_gid:gid st_rdev:rdev st_size:size st_blksize:blksize
+      st_blocks:blocks st_atim:atime st_mtim:mtime st_ctim:ctime")
+    ("struct timespec" "timespec" "= tv_sec:sec tv_nsec:nsec") ("struct iovec" "iovec" "= iov_base:addr iov_len:size")
+    ("Elf64_Ehdr" "ehdr"
+     "= e_ident:ident e_type:type e_machine:machine e_version:version e_entry:entry e_phoff:phoff e_shoff:shoff e_flags:flags
+      e_ehsize:ehsize e_phentsize:phentsize e_phnum:phnum e_shentsize:shentsize e_shnum:shnum e_shstrndx:shstrndx")
+    ("Elf64_Phdr" "phdr"
+     "= p_type:type p_flags:flags p_offset:offset p_vaddr:vaddr p_paddr:paddr p_filesz:filesz p_memsz:memsz p_align:align")
+    ("Elf64_Shdr" "shdr"
+     "= sh_name:name sh_type:type sh_flags:flags sh_addr:addr sh_offset:offset sh_size:size sh_link:link sh_info:info
+      sh_addralign:align sh_entsize:entsize")))
+
+;; Static assertions for the fields of one record of host-layouts.
+(def- field-asserts ((ctype str) (pre str) (fields (list str)) (acc str)) -> str
+  (if (null fields) acc
+    (let* ((f (car fields)) (p (s/split-char f ":")) (c (car p)) (m (if (null (cdr p)) c (cadr p))))
+      (field-asserts ctype pre (cdr fields)
+        (cat acc "_Static_assert("
+             (if (equal f "=") (cat "sizeof(" ctype ") == " pre "_SIZEOF")
+               (cat "offsetof(" ctype ", " c ") == " pre "_OFF_" m))
+             ", \"" pre " " m "\");\n")))))
+
+;; Static assertions for all records of host-layouts.
+(def- layout-asserts ((ls (list (list str))) (acc str)) -> str
+  (if (null ls) acc
+    (let ((l (car ls)))
+      (layout-asserts (cdr ls) (field-asserts (nth 0 l) (nth 1 l) (s/split-ws (nth 2 l)) acc)))))
+
+;; Assertions for the constants in the "{"-separated parts of a marked fragment, whose text without marks is frag so far.
+;; Fails the compilation unless src, with single spaces, contains that text.
+(def- marked-frag ((parts (list str)) (src str) (frag str) (acc str)) -> str
+  (if (null parts)
+    (if (s/contains src frag) acc (cat acc "#error host source no longer contains: " frag "\n"))
+    (let* ((p (s/split-char (car parts) "}")) (m (s/split-char (car p) "=")) (lit (cadr m)))
+      (marked-frag (cdr parts) src (cat frag lit (cadr p))
+        (cat acc "_Static_assert((uint64_t)(" (car m) ") == (uint64_t)(" lit "), \"" (car m) "\");\n")))))
+
+;; Assertions for all marked fragments.
+(def- marked-asserts ((ms (list str)) (src str) (acc str)) -> str
+  (if (null ms) acc
+    (let ((parts (s/split-char (car ms) "{")))
+      (marked-asserts (cdr ms) src (marked-frag (cdr parts) src (car parts) acc)))))
+
+;; Turn (C expression . literal) pairs into static assertions, checking that src uses each literal after pre.
+(def- pin-asserts ((pins (list pair)) (src str) (pre str) (c-pre str) (acc str)) -> str
+  (if (null pins) acc
+    (let* ((lit (cdr (car pins))) (used (cat pre lit)))
+      (pin-asserts (cdr pins) src pre c-pre
+        (cat acc (if (or (s/contains src (cat used " ")) (s/contains src (cat used ")"))) "" "#error unused literal\n")
+             "_Static_assert((uint64_t)(" c-pre (car (car pins)) ") == " lit ", \"" (car (car pins)) "\");\n")))))
+
+;; C side of the host leaf test: union members of kvm_run and table entries read at literal offsets, then the exported
+;; leaves against kvm_policy.h, strerror, 128-bit arithmetic and a sorted copy.
+(def- host-unit-c () -> str
+  (cat "#define AT(t, f, m) _Static_assert(offsetof(struct t, f) == m, #m);\n"
+       "#define SZ(t, m) _Static_assert(sizeof(struct t) == m, #m);\n"
+       "AT(kvm_run, mmio.phys_addr, 32) AT(kvm_run, fail_entry.hardware_entry_failure_reason, 32)\n"
+       "AT(kvm_run, internal.suberror, 32) SZ(kvm_msr_entry, 16) AT(kvm_msr_entry, data, 8) AT(kvm_cpuid2, entries, 8)\n"
+       "SZ(kvm_cpuid_entry2, 40) AT(kvm_cpuid_entry2, function, 0) AT(kvm_cpuid_entry2, index, 4)\n"
+       "AT(kvm_cpuid_entry2, ebx, 16) AT(kvm_cpuid_entry2, ecx, 20) SZ(k4_map_range, 16)\n"
+       "#define CHECK(c) do { if (!(c)) { printf(\"line %d: %s\\n\", __LINE__, #c); return 1; } } while (0)\n"
+       "#define S(x) (const uint8_t *)(x), (int64_t)strlen(x)\n"
+       "static int cmp(const void *a, const void *b) {\n"
+       "  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return (x > y) - (x < y); }\n"
+       "int main(void) {\n  static struct kvm_run run; static uint64_t xs[999], sorted[999]; uint8_t out[128]; char want[128];\n"
+       "  for (unsigned p = 0; p < 65536; ++p)\n    for (unsigned k = 0; k < 36; ++k) {\n"
+       "      unsigned d = k % 3, z = k / 3 % 3, n = k / 9;\n"
+       "      CHECK((k4h_io_policy(p, d, z, n) == 0) == k4_io_allowed((uint16_t)p, (uint8_t)d, (uint8_t)z, n)); }\n"
+       "  CHECK(k4h_io_policy(K4_PORT, KVM_EXIT_IO_OUT, 1, 1) == 0 && k4h_io_policy(K4_PORT, KVM_EXIT_IO_OUT, 1, 2) == 403);\n"
+       "  const uint64_t offs[] = {0, 2351, 2352, 2353, 2415, 2416, 4096, 8191, 8192, 1ull << 63, ~0ull};\n"
+       "  const uint32_t cnt[] = {0, 1, 2, 16, 64, 1u << 31, ~0u};\n"
+       "  for (unsigned i = 0; i < 11 * 7 * 5 * 11; ++i) {\n"
+       "    run.io.data_offset = offs[i % 11]; run.io.count = cnt[i / 11 % 7]; run.io.size = \"\\0\\1\\2\\4\\377\"[i / 77 % 5];\n"
+       "    uint64_t size = offs[i / 385]; if (size > 8192) continue;\n"
+       "    CHECK(k4h_io_payload_ok((int64_t)size, (int64_t)run.io.data_offset, run.io.size, run.io.count) ==\n"
+       "          k4_io_payload_valid(&run, size)); }\n"
+       "  const char *const text[] = {\"\", \"0\", \"3\", \"4\", \"007\", \"3600\", \"3601\", \"-1\", \"+1\", \" 1\", \"1 \", \"1x\", \"/\", \":\",\n"
+       "    \"18446744073709551617\", \"99999999999999999999999\", \"-\", \"--\", \"--kernel\", \"-x\", \"a\"};\n"
+       "  for (unsigned i = 0; i < 21; ++i) {\n    uint64_t v; const char *s = text[i];\n"
+       "    CHECK(k4h_path_ok(S(s)) == k4_path_arg_valid(s));\n"
+       "    CHECK(k4h_parse_dec(S(s), 0, 3) == (k4_parse_u64_range(s, 0, 3, &v) ? (int64_t)v : -1));\n"
+       "    CHECK(k4h_parse_dec(S(s), 1, 3600) == (k4_parse_u64_range(s, 1, 3600, &v) ? (int64_t)v : -1)); }\n"
+       "#define MAP(m, n) k4h_map_policy(m, (uint8_t *)r, sizeof r, n, (uint8_t *)st, sizeof st)\n"
+       "  uint64_t st[5] = {0, 0, 0x410000, 0x17000, 0x1f000}, r[8] = {0x410000, 0x18000};\n"
+       "  CHECK(MAP(2, 1) == 0x428000 && MAP(0, 1) == -420 && MAP(4, 1) == -420 && MAP(1, 0) == -421 && MAP(1, 5) == -421);\n"
+       "  r[1] = 0x19000; CHECK(MAP(2, 1) == -426 && MAP(1, 1) == 0x429000 && MAP(3, 1) == 0x429000);\n"
+       "  r[1] = 0x1771000; CHECK(MAP(1, 1) == -426); r[1] = 0x18001; CHECK(MAP(2, 1) == -424);\n"
+       "  r[0] = 0x200000; r[1] = 0x62000; CHECK(MAP(2, 1) == 0 && MAP(1, 1) == -427);\n"
+       "  r[0] = 0x6000; r[1] = 0x2000; CHECK(MAP(1, 1) == 0 && MAP(2, 1) == -427 && MAP(3, 1) == -427);\n"
+       "  r[0] = r[2] = 0x17000; r[1] = r[3] = 0x1f000; CHECK(MAP(3, 1) == 0 && MAP(3, 2) == -424);\n"
+       "  r[2] = 0x3df000; r[3] = 4096; CHECK(MAP(3, 2) == 0); r[2] = 0x410000; CHECK(MAP(3, 2) == -425);\n"
+       "  st[0] = st[1] = 1; CHECK(MAP(3, 1) == -422); r[0] = 0x410000; CHECK(MAP(3, 1) == -423);\n"
+       "  for (int e = 0; e < 200; ++e) {\n    int n = snprintf(want, sizeof want, \"%s\", strerror(e));\n"
+       "    CHECK(k4h_put_errno(out, sizeof out, 0, e) == n && memcmp(out, want, (size_t)n) == 0); }\n"
+       "  uint64_t x = 88172645463325252ull;\n  for (int i = 0; i < 100000; ++i) {\n"
+       "    x ^= x << 13; x ^= x >> 7; x ^= x << 17; xs[i % 999] = x >> (i % 50);\n"
+       "    int64_t c = (int64_t)(x >> (i % 64)), khz = (int64_t)(x * 31 >> 33) + 1;\n"
+       "    __uint128_t ns = (__uint128_t)(uint64_t)c * 1000000 / (uint64_t)khz;\n"
+       "    CHECK(k4h_ns_overflow(c, khz) == (ns > UINT64_MAX));\n"
+       "    CHECK(ns > UINT64_MAX || (uint64_t)k4h_cycles_ns(c, khz) == (uint64_t)ns); }\n"
+       "  memcpy(sorted, xs, sizeof xs); qsort(sorted, 999, 8, cmp);\n"
+       "  for (int k = 1; k <= 999; ++k) CHECK((uint64_t)k4h_rank((uint8_t *)xs, sizeof xs, k) == sorted[k - 1]);\n"
+       "  CHECK(k4h_smaps_kib(S(\"0-1 [rollup]\\nRss:   12 kB\\nPss:  345 kB\\nPss_Dirty: 6 kB\\n\"), S(\"Pss:\")) == 345);\n"
+       "  CHECK(k4h_smaps_kib(S(\"Pss: 7 MB\\nPss:\\n\"), S(\"Pss:\")) == -1);\n"
+       "  puts(\"K4-HOST-UNIT PASS\");\n  return 0;\n}\n"))
+
+;; Headers of the C tests. Values that older kernel or libc headers lack are defined as in the current UAPI.
+(def- host-c-prelude () -> str
+  (cat "#define _GNU_SOURCE\n#include <elf.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <signal.h>\n"
+       "#include <stdio.h>\n#include <stdlib.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <sys/syscall.h>\n"
+       "#include <sys/uio.h>\n#include <time.h>\n#include <asm/processor-flags.h>\n"
+       "#include \"kvm_policy.h\"\n#include \"kvm_host.h\"\n"
+       "#ifndef KVM_CAP_PRE_FAULT_MEMORY\n#define KVM_CAP_PRE_FAULT_MEMORY 236\n#endif\n"
+       "#ifndef KVM_PRE_FAULT_MEMORY\nstruct kvm_pre_fault_memory { __u64 gpa, size, flags, padding[5]; };\n"
+       "#define KVM_PRE_FAULT_MEMORY _IOWR(KVMIO, 0xd5, struct kvm_pre_fault_memory)\n#endif\n"
+       "#ifndef MADV_POPULATE_WRITE\n#define MADV_POPULATE_WRITE 23\n#endif\n"))
+
+;; Compile C test c with kvm_host.o into work/exe, run it with args, and require exactly the output want.
+(def- run-host-c ((work str) (name str) (exe str) (c str) (args (list str)) (want str)) -> sym (!fs-ro !exec !io)
+  (let* ((bin (cat work "/" exe))
+         (b (sh/exec-timeout 60 nil
+              (list "gcc" "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ibench/alien_os/density" (cat "-I" work)
+                    "-x" "c" "-" "-x" "none" (cat work "/kvm_host.o") "-o" bin) c)))
+    (if (not (fx= (at b 0) 0)) (report nil name (cat "build failed: " (at b 2)))
+      (let ((r (sh/exec-timeout 60 nil (cons bin args) nil)))
+        (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) name (s/trim (cat (at r 1) (at r 2))))))))
+
+;; Pin constants and layouts to the kernel headers and kvm_abi.h, and compare the exported leaves with their C models.
+(def- check-host-unit ((work str)) -> sym (!fs-ro !exec !io)
+  (let* ((src (read-file (cat work "/kvm_host_all.aln"))) (flat (string-join (s/split-ws src) " ")))
+    (run-host-c work "K4 host leaves vs UAPI and kvm_abi.h pins, kvm_policy.h, strerror" "host-unit"
+                (cat (host-c-prelude) (pin-asserts (host-literals) src " " "" "")
+                     (pin-asserts (host-syscalls) src "(linux-syscall " "SYS_" "") (marked-asserts (host-marked) flat "")
+                     (layout-asserts (host-layouts) "") (host-unit-c))
+                nil "K4-HOST-UNIT PASS")))
+
+;; C test that runs the exported entry points in child processes under a seccomp filter. Every ioctl traps into a scripted
+;; KVM (no /dev/kvm needed) whose KVM_RUN returns a prepared exit record, one system call can be denied with EPERM, and
+;; exit_group traps to report the exit code, the timed_out flag and the number of descriptors still open.
+(def- host-exit-c () -> str
+  (cat "#include <linux/filter.h>\n#include <linux/seccomp.h>\n#include <sys/prctl.h>\n#include <sys/time.h>\n"
+       "#include <sys/wait.h>\n#include <ucontext.h>\n#include <unistd.h>\n"
+       "#define A(x) (int64_t)(uintptr_t)(x)\n#define B(x) x, (int64_t)sizeof(x)\n"
+       "static _Alignas(K4_PAGE) uint8_t io[49 * K4_PAGE], ram[K4_RAM], run[16 * K4_PAGE], elf[K4_RAM + 0x100000];\n"
+       "static struct kvm_run next = {.exit_reason = KVM_EXIT_IO};\n"
+       "static int base, status, map_size;\n"
+       "static int fds(void) { int n = 0; for (int i = 0; i < 1024; ++i) n += fcntl(i, F_GETFD) >= 0; return n; }\n"
+       "static void on_alarm(int sig) { (void)sig; }\n"
+       "static void on_trap(int sig, siginfo_t *si, void *ctx) {\n  (void)sig;\n"
+       "  greg_t *g = ((ucontext_t *)ctx)->uc_mcontext.gregs; struct kvm_cpuid2 *cpuid = (void *)g[REG_RDX]; long r = 0;\n"
+       "  if (si->si_syscall == SYS_exit_group) {\n"
+       "    dprintf(2, \"exit=%d timed_out=%d fds=%d\\n\", (int)g[REG_RDI], io[k4host_OFF_timed_out], fds() - base);\n"
+       "    syscall(SYS_exit, 0); }\n"
+       "  switch ((uint64_t)g[REG_RSI]) {\n"
+       "  case KVM_GET_API_VERSION: r = KVM_API_VERSION; break;\n"
+       "  case KVM_CREATE_VM: case KVM_CREATE_VCPU: r = memfd_create(\"k4\", 0); if (ftruncate((int)r, 8192)) abort(); break;\n"
+       "  case KVM_GET_VCPU_MMAP_SIZE: r = map_size; break;\n"
+       "  case KVM_GET_SUPPORTED_CPUID: cpuid->nent = 1;\n"
+       "    cpuid->entries[0] = (struct kvm_cpuid_entry2){.function = 7, .ebx = 1u << 7 | 1u << 20}; break;\n"
+       "  case KVM_RUN: memcpy(run, &next, sizeof next); run[4096] = (uint8_t)status; break; }\n"
+       "  g[REG_RAX] = r; }\n"
+       "static void child(const char *kernel, unsigned deny) {\n"
+       "  struct sock_filter f[] = {BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),\n"
+       "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, deny, 0, 1), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),\n"
+       "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 1, 0), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_exit_group, 0, 1),\n"
+       "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};\n"
+       "  const struct sock_fprog prog = {sizeof f / sizeof *f, f};\n"
+       "  const struct sigaction trap = {.sa_sigaction = on_trap, .sa_flags = SA_SIGINFO}, alarm = {.sa_handler = on_alarm};\n"
+       "  const struct itimerval tick = {{0, 10000}, {0, 10000}};\n"
+       "  const char *const args[] = {\"t\", \"--kvm-dev\", \"/dev/null\", \"--kernel\", kernel, \"witness\"};\n"
+       "  sigaction(SIGSYS, &trap, NULL); sigaction(SIGALRM, &alarm, NULL); base = fds();\n"
+       "  k4h_init(B(io), A(io), A(ram), A(run), A(elf));\n"
+       "  for (int i = 0; kernel && i < 6; ++i) k4h_arg(B(io), i, (const uint8_t *)args[i], (int64_t)strlen(args[i]), A(args[i]));\n"
+       "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)) _exit(9);\n"
+       "  if (kernel) k4h_main(B(io), B(ram), B(run), B(elf), NULL, 0, NULL, 0, 0);\n"
+       "  io[k4host_OFF_timeout] = 1; setitimer(ITIMER_REAL, &tick, NULL); k4h_watchdog(B(io), B(run)); }\n"
+       "static int check(const char *kernel, unsigned deny, const char *want) {\n"
+       "  static int id; int p[2], st = 0; char got[1024]; size_t n = 0; ssize_t r;\n"
+       "  if (pipe(p)) return 1;\n  const pid_t pid = fork();\n"
+       "  if (pid == 0) { dup2(p[1], 2); close(p[0]); close(p[1]); child(kernel, deny); _exit(8); }\n"
+       "  close(p[1]); while ((r = read(p[0], got + n, sizeof got - 1 - n)) > 0) n += (size_t)r;\n"
+       "  got[n] = 0; close(p[0]); waitpid(pid, &st, 0); ++id;\n"
+       "  if (st == 0 && strcmp(got, want) == 0) return 0;\n"
+       "  printf(\"case %d: status %#x, got: %s\", id, st, got); return 1; }\n"
+       "#define ELF_FAIL \"kvm_host: cannot load ELF64 guest kernel: \"\n"
+       "#define EXIT(code, late) \"\\nexit=\" #code \" timed_out=\" #late \" fds=0\\n\"\n"
+       "#define IO_FAIL(why, z, n) \"kvm_host: \" why \" (KVM exit=2, guest error=0, detail=0, rip=0x10000, port=0xe9, \" \\\n"
+       "  \"direction=1, size=\" #z \", count=\" #n \")\" EXIT(1, 0)\n"
+       "static int check_io(const char *kernel, uint8_t size, uint32_t count, uint64_t off, const char *want) {\n"
+       "  next.io.direction = KVM_EXIT_IO_OUT; next.io.port = K4_PORT; next.io.size = size; next.io.count = count;\n"
+       "  next.io.data_offset = off; return check(kernel, ~0u, want); }\n"
+       "int main(int argc, char **argv) {\n  if (argc != 2) return 2;\n  const char *const k = argv[1]; struct timespec a, b;\n"
+       ;; Watchdog: a clock error is a host failure (exit 1, no timeout); EINTR every 10 ms neither ends nor fails the sleep.
+       "  int bad = check(NULL, SYS_clock_gettime,\n"
+       "    \"kvm_host: watchdog clock error: clock_gettime: Operation not permitted\" EXIT(1, 0));\n"
+       "  bad |= check(NULL, SYS_clock_nanosleep,\n"
+       "    \"kvm_host: watchdog clock error: clock_nanosleep: Operation not permitted\" EXIT(1, 0));\n"
+       "  clock_gettime(CLOCK_MONOTONIC, &a); bad |= check(NULL, ~0u, \"kvm_host: guest run timed out\" EXIT(124, 1));\n"
+       "  clock_gettime(CLOCK_MONOTONIC, &b);\n"
+       "  if ((b.tv_sec - a.tv_sec) * 1000000000 + b.tv_nsec - a.tv_nsec < 2000000000) { puts(\"early timeout\"); bad = 1; }\n"
+       ;; Descriptors: every failure after open closes the kernel file, and a failed mmap-size query the vCPU.
+       "  bad |= check(\"/dev/null\", ~0u, ELF_FAIL \"kernel image is not a regular file of a plausible size\" EXIT(1, 0));\n"
+       "  bad |= check(\"/proc/self/cmdline\", ~0u, ELF_FAIL \"kernel image is not a regular file of a plausible size\" EXIT(1, 0));\n"
+       "  bad |= check(k, SYS_read, ELF_FAIL \"read error on kernel ELF image\" EXIT(1, 0));\n"
+       "  map_size = -EIO; bad |= check(k, ~0u, \"kvm_host: KVM_GET_VCPU_MMAP_SIZE: Input/output error\" EXIT(1, 0));\n"
+       ;; Port exits as KVM_RUN returns them: only one single-byte item reaches the status check (3 is the guest's failure).
+       "  map_size = 8192; status = K4_FAIL;\n"
+       "  bad |= check_io(k, 1, 1, 4096, IO_FAIL(\"guest reported failure\", 1, 1));\n"
+       "  bad |= check_io(k, 1, 2, 4096, IO_FAIL(\"disallowed I/O access width or count\", 1, 2));\n"
+       "  bad |= check_io(k, 2, 1, 4096, IO_FAIL(\"disallowed I/O access width or count\", 2, 1));\n"
+       "  bad |= check_io(k, 1, 1, 8192, IO_FAIL(\"kvm_run I/O payload out of bounds\", 1, 1));\n"
+       "  if (!bad) puts(\"K4-HOST-EXIT PASS\");\n  return bad;\n}\n"))
+
+;; Check the watchdog's clock errors, descriptor cleanup and the dispatch of port exits, io_count > 1 included.
+(def- check-host-exits ((work str)) -> sym (!fs-ro !exec !io)
+  (run-host-c work "K4 host exits under a scripted KVM (watchdog clock errors, descriptor cleanup, io_count > 1)" "host-exit"
+              (cat (host-c-prelude) (host-exit-c)) (list (cat work "/kvm_guest.elf")) "K4-HOST-EXIT PASS"))
+
 ;; Emit, compile, and run the Typed Alien-S C ABI negative security test against the emitted K4 leaves.
 (def- check-leaves-c-abi ((work str)) -> sym (!fs-ro !exec !io)
   (let ((gcc (sh/which "gcc")))
@@ -378,6 +736,33 @@
               "live KVM --kernel kvm_guest.elf validated ELF64 boot parity"
               (if (and (fx= (at rk 0) 0) (equal kline wline)) kline (cat "rc=" (str (at rk 0)) " " (s/trim (at rk 2))))))))
 
+;; Boot kvm_guest.elf with its first instructions replaced: machine code, expected exit code and start of stderr.
+(def- bad-guest-cases () -> (list (vec any))
+  (list (vec (cat (bytes-byte 235) (bytes-byte 254)) 124 "kvm_host: guest run timed out\n")
+        (vec (cat (bytes-byte 176) (bytes-byte 7) (bytes-byte 230) (bytes-byte 233)) 1
+             "kvm_host: unexpected guest status 7 (expected 1) (KVM exit=2, guest error=0, detail=0, rip=0x1")
+        (vec (cat (bytes-byte 176) (bytes-byte 3) (bytes-byte 230) (bytes-byte 233)) 1
+             "kvm_host: guest reported failure (KVM exit=2, ")
+        (vec (cat (bytes-byte 15) (bytes-byte 11)) 1 "kvm_host: expected guest status I/O (KVM exit=8, ")))
+
+;; Return "" when every bad guest is stopped as expected, or the first unexpected outcome.
+(def- run-bad-guests ((work str) (raw str) (off i64) (cases (list (vec any)))) -> str (!fs-ro !fs !exec)
+  (if (null cases) ""
+    (let* ((c (car cases)) (path (cat work "/bad-guest.elf"))
+           (_ (write-file path (patch-bytes raw off (at c 0))))
+           (r (sh/exec-timeout 20 nil (list (cat work "/kvm-density") "--timeout" "1" "--kernel" path "density_1000")
+                              nil)))
+      (if (and (fx= (at r 0) (at c 1)) (equal (at r 1) "") (s/starts-with (at r 2) (at c 2)))
+        (run-bad-guests work raw off (cdr cases))
+        (cat "want \"" (at c 2) "\": rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
+
+;; Verify that the watchdog stops a hung guest with exit code 124, and that bad status bytes and crashes fail the run.
+(def- check-live-bad-guests ((work str)) -> sym (!fs-ro !fs !exec !io)
+  (let* ((raw (read-file (cat work "/kvm_guest.elf"))) (p0 (find-phdr raw (u32-le raw 32) 0 (u16-le raw 56) 1 0))
+         (why (run-bad-guests work raw (u32-le raw (fx+ p0 8)) (bad-guest-cases))))
+    (report (equal why "") "live KVM hung guest (--timeout, exit 124), bad status bytes and triple fault"
+            (if (equal why "") "4/4 bad guests stopped" why))))
+
 ;; Parse a list of whitespace-separated decimal numbers into a vector of ints, or nil on error.
 (def- parse-nums ((parts (list str)) (acc (list int))) -> (? (vec int))
   (if (null parts) (apply vec (reverse acc))
@@ -425,12 +810,15 @@
                      (list (check-mir-gate work b-out)
                            (check-stale-cleanup work)
                            (check-policy-unit work "K4")
+                           (check-host-boundary work)
+                           (check-host-unit work)
+                           (check-host-exits work)
                            (check-leaves-c-abi work)
                            (check-malformed-elfs work)
                            (check-cli-args work))
                      (check-no-kvm-77 work)))
              (kvm (if (kvm-available-p)
-                    (append (list (check-live-io-policy work))
+                    (append (list (check-live-io-policy work) (check-live-bad-guests work))
                             (check-live-witnesses work)
                             (check-live-k4-parity work))
                     (list (if require-kvm

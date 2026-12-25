@@ -1,0 +1,575 @@
+;;; Typed Alien-S control flow of the K4 host: command line, run loop, READY audit, workloads and entry points.
+;;; Concatenated after kvm_host_leaves.aln and kvm_host_sys.aln by kvm_build.aln (same flags and verification).
+;;; kvm_host.c calls k4h_init, k4h_arg for each argument, k4h_args_end, k4h_signals and k4h_main, which exits.
+
+;; ---- Command line ----
+
+(def- k4h_put_usage ((line (slice u8 mut))) -> i64
+  (return (call-leaf k4h_put line 0 (bytes "Usage:  [--kernel ELF] [--kvm-dev PATH] [--timeout 1..3600] [--io-case 0..3]
+          probe|witness|density_1000|rpc_pipeline|fault_storm_100|io_test
+"))))
+
+(def- k4h_put_prog ((line (slice u8 mut)) (pos i64)) -> i64 (return (call-leaf k4h_put line pos (bytes "kvm-density"))))
+
+;; Prints the usage text around the program name (kvm-density without an argv[0]) in one writev, exits with 2.
+(def- k4h_usage ((io (slice u8 mut))) -> i64
+  (slice-sub line io 4096 4096)
+  (let* ((n i64 (call-leaf k4h_put_usage line)) (text i64 (call-leaf k4h_addr io 4096))
+         (v0 i64 (offsetof K4Host iov0)) (v1 i64 (offsetof K4Host iov1)) (v2 i64 (offsetof K4Host iov2)))
+    (field-put! Iovec addr io v0 text)
+    (field-put! Iovec size io v0 7)
+    (field-put! Iovec addr io v1 (field-get K4Host prog io 0))
+    (field-put! Iovec size io v1 (field-get K4Host prog_len io 0))
+    (if (= (field-get K4Host prog io 0) 0)
+      (progn
+        (field-put! Iovec addr io v1 (+ text n))
+        (field-put! Iovec size io v1 (- (call-leaf k4h_put_prog line n) n))))
+    (field-put! Iovec addr io v2 (+ text 7))
+    (field-put! Iovec size io v2 (- n 7))
+    (let ((_w i64 (linux-syscall 20 2 (call-leaf k4h_addr io v0) 3))) (set! _w 0))
+    (return (call-leaf k4h_exit 2))))
+
+;; 1 when option opt (k4h_opt_id) already has a value, else 0.
+(def- k4h_option_set ((io (slice u8)) (opt i64)) -> i64
+  (return
+    (cond
+      ((= opt 1) (if (!= (field-get K4Host kernel io 0) 0) 1 0))
+      ((= opt 2) (if (!= (field-get K4Host kvm_dev io 0) 0) 1 0))
+      ((= opt 3) (if (>= (field-get K4Host io_case io 0) 0) 1 0))
+      (t (if (!= (field-get K4Host timeout io 0) 0) 1 0)))))
+
+;; Stores value s, a string at address addr, of option opt.
+(def- k4h_option ((io (slice u8 mut)) (opt i64) (s (slice u8)) (addr i64)) -> i64
+  (let ((n i64 (cond ((= opt 3) (call-leaf k4h_parse_dec s 0 3))
+                     ((= opt 4) (call-leaf k4h_parse_dec s 1 3600))
+                     (t (- (call-leaf k4h_path_ok s) 1)))))
+    (if (< n 0) (call-leaf k4h_usage io))
+    (cond
+      ((= opt 1) (field-put! K4Host kernel io 0 addr))
+      ((= opt 2) (field-put! K4Host kvm_dev io 0 addr))
+      ((= opt 3) (field-put! K4Host io_case io 0 n))
+      (t (field-put! K4Host timeout io 0 n)))
+    (return 0)))
+
+;; Takes argument i, the string s at address addr. Exits with the usage text on an unknown or repeated option, a bad
+;; value, and an unknown or second mode.
+(def k4h_arg ((io (slice u8 mut)) (i i64) (s (slice u8)) (addr i64)) -> i64
+  (if (= i 0)
+    (progn (field-put! K4Host prog io 0 addr) (field-put! K4Host prog_len io 0 (len s)) (return 0)))
+  (let ((pending i64 (field-get K4Host pending io 0)) (opt i64 (call-leaf k4h_opt_id s)))
+    (cond
+      ((!= pending 0)
+       (field-put! K4Host pending io 0 0)
+       (call-leaf k4h_option io pending s addr))
+      ((!= opt 0)
+       (if (!= (call-leaf k4h_option_set io opt) 0) (call-leaf k4h_usage io))
+       (field-put! K4Host pending io 0 opt))
+      (t
+       (let ((mode i64 (call-leaf k4h_mode_id s)))
+         (if (or (< mode 0) (>= (field-get K4Host mode io 0) 0)) (call-leaf k4h_usage io))
+         (field-put! K4Host mode io 0 mode))))
+    (return 0)))
+
+;; Checks the command line as a whole: complete, with a mode, and with --io-case exactly for io_test. Returns the
+;; watchdog timeout in seconds, 0 for none.
+(def k4h_args_end ((io (slice u8 mut))) -> i64
+  (let ((mode i64 (field-get K4Host mode io 0)))
+    (if (or (!= (field-get K4Host pending io 0) 0) (< mode 0) (!= (if (= mode 5) 1 0) (call-leaf k4h_option_set io 3)))
+      (call-leaf k4h_usage io))
+    (return (field-get K4Host timeout io 0))))
+
+;; ---- Guest failures ----
+
+;; Appends message id and v as %#x to out at pos; returns the new position.
+(def- k4h_put_hexfield ((out (slice u8 mut)) (pos i64) (id i64) (v i64)) -> i64
+  (return (call-leaf k4h_put_hex out (call-leaf k4h_put_msg out pos id) v)))
+
+;; Appends what the exit record in run says about exit reason 9 (failed entry), 17 (internal error), 6 (MMIO), 2 (I/O).
+(def- k4h_put_exit ((out (slice u8 mut)) (pos i64) (run (slice u8)) (reason i64)) -> i64
+  (cond
+    ((= reason 9) (return (call-leaf k4h_put_hexfield out pos 434 (load-u64 run 32))))
+    ((= reason 17) (return (call-leaf k4h_put_field out pos 435 (load-u32 run 32))))
+    ((= reason 6) (return (call-leaf k4h_put_hexfield out pos 436 (load-u64 run 32))))
+    ((!= reason 2) (return pos)))
+  (let ((p i64 (call-leaf k4h_put_hexfield out pos 437 (field-get KvmRun io_port run 0))))
+    (set! p (call-leaf k4h_put_field out p 438 (field-get KvmRun io_dir run 0)))
+    (set! p (call-leaf k4h_put_field out p 439 (field-get KvmRun io_size run 0)))
+    (return (call-leaf k4h_put_field out p 440 (field-get KvmRun io_count run 0)))))
+
+;; Completes the text line, which holds the program name and the reason up to pos, with the vCPU state; exits with 1.
+(def- k4h_guest_die ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (pos i64)) -> i64
+  (slice-sub line io 4096 4096)
+  (let* ((r i64 (offsetof K4Host regs)) (reason i64 (field-get KvmRun exit_reason run 0))
+         (p i64 (call-leaf k4h_put_field line pos 430 reason)))
+    (set! p (call-leaf k4h_put_field line p 431 (field-get K4Shared error ram 0x1000)))
+    (set! p (call-leaf k4h_put_hexfield line p 432 (field-get K4Shared detail ram 0x1000)))
+    (if (= (call-leaf k4h_vcpu io 0x8090ae81 (call-leaf k4h_addr io r)) 0)
+      (set! p (call-leaf k4h_put_hexfield line p 433 (field-get KvmRegs rip io r))))
+    (set! p (call-leaf k4h_put_exit line p run reason))
+    (put! line p 41)
+    (return (call-leaf k4h_die io (+ p 1) 1))))
+
+;; Reports message id with the vCPU state and exits with 1.
+(def- k4h_guest_fail ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (id i64)) -> i64
+  (slice-sub line io 4096 4096)
+  (return (call-leaf k4h_guest_die io ram run (call-leaf k4h_put_msg line (call-leaf k4h_begin line) id))))
+
+;; Reports "<id> <got><want_id> <want>" with the vCPU state and exits with 1.
+(def- k4h_mismatch ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (id i64) (got i64) (want_id i64) (want i64))
+  -> i64
+  (slice-sub line io 4096 4096)
+  (let ((p i64 (call-leaf k4h_put_num line (call-leaf k4h_begin line) id got)))
+    (set! p (call-leaf k4h_put_num line p want_id want))
+    (if (= want_id 410) (progn (put! line p 41) (set! p (+ p 1))))
+    (return (call-leaf k4h_guest_die io ram run p))))
+
+;; ---- Run loop ----
+
+;; Serves the guest's request to back up to four ranges with host pages. The ranges are copied before they are checked.
+(def- k4h_map_ranges ((io (slice u8 mut)) (ram (slice u8 mut)) (run (slice u8))) -> i64
+  (let ((count i64 (field-get K4Shared map_count ram 0x1000)) (m i64 (offsetof K4Host map)) (i i64 0))
+    (slice-memcpy! io (offsetof K4Host gpa0) ram (+ 0x1000 (offsetof K4Shared gpa0)) 64)
+    (slice-sub ranges io (offsetof K4Host gpa0) 64)
+    (slice-sub map io m (sizeof K4Map))
+    (let ((heap_end i64 (call-leaf k4h_map_policy (field-get K4Host mode io 0) ranges count map)))
+      (if (< heap_end 0) (call-leaf k4h_guest_fail io ram run (- 0 heap_end)))
+      (while (< i count)
+        (call-leaf k4h_populate io ram (load-u64 ranges (shl i 4)) (load-u64 ranges (+ (shl i 4) 8)))
+        (set! i (+ i 1)))
+      (if (> heap_end 0)
+        (progn (field-put! K4Map heap_end io m heap_end) (field-put! K4Map heap_done io m 1))
+        (field-put! K4Map static_done io m 1)))
+    (field-put! K4Shared map_count ram 0x1000 0)
+    (return 0)))
+
+;; Checks a returned KVM_RUN against the port policy and the guest's own error word; returns the status byte.
+(def- k4h_status ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8))) -> i64
+  (if (!= (field-get KvmRun exit_reason run 0) 2) (call-leaf k4h_guest_fail io ram run 406))
+  (let* ((size i64 (field-get KvmRun io_size run 0)) (count i64 (field-get KvmRun io_count run 0))
+         (off i64 (field-get KvmRun io_offset run 0))
+         (port i64 (field-get KvmRun io_port run 0))
+         (bad i64 (call-leaf k4h_io_policy port (field-get KvmRun io_dir run 0) size count)))
+    (if (!= bad 0) (call-leaf k4h_guest_fail io ram run bad))
+    (if (= (call-leaf k4h_io_payload_ok (field-get K4Host run_size io 0) off size count) 0)
+      (call-leaf k4h_guest_fail io ram run 404))
+    (let ((status i64 (at run off)))
+      (if (or (= status 3) (!= (field-get K4Shared error ram 0x1000) 0)) (call-leaf k4h_guest_fail io ram run 407))
+      (if (!= (field-get K4Shared mode ram 0x1000) (field-get K4Host mode io 0))
+        (call-leaf k4h_guest_fail io ram run 408))
+      (return status))))
+
+;; One KVM_RUN. A kick interrupts it: SIGUSR1 is consumed, and the vCPU restarts unless the timeout was reached. An
+;; interruption without a pending SIGUSR1 (a job-control stop) fails the run, whose timings would be meaningless.
+(def- k4h_enter ((io (slice u8 mut))) -> i64
+  (let ((r i64 -4) (kick i64 0) (set i64 (offsetof K4Host sigset)))
+    (while (= r -4)
+      (if (!= (atomic-load-acq-u32 io (offsetof K4Host timed_out)) 0) (call-leaf k4h_stop io 104 0 124))
+      (call-leaf k4h_check io kick 405)
+      (set! r (call-leaf k4h_vcpu io 0xae80 0))
+      (if (= r -4)
+        (progn
+          (put-u64! io set 512)
+          (set! kick (linux-syscall 128 (call-leaf k4h_addr io set) 0
+                                    (call-leaf k4h_addr io (offsetof K4Host zero)) 8)))))
+    (return (call-leaf k4h_check io r 405))))
+
+;; Runs the guest until it reports status want (1 ready, 2 done, 4 warm sweep done), serving mapping requests, which
+;; density_1000 may only make before READY. Returns the time of the last exit when timed is 1, else 0.
+(def- k4h_run_guest ((io (slice u8 mut)) (ram (slice u8 mut)) (run (slice u8)) (want i64) (timed i64)) -> i64
+  (let ((mode i64 (field-get K4Host mode io 0)) (status i64 0) (stop_ns i64 0))
+    (while (!= status want)
+      (call-leaf k4h_enter io)
+      (if (!= timed 0) (set! stop_ns (call-leaf k4h_now_ns io)))
+      (set! status (call-leaf k4h_status io ram run))
+      (cond
+        ((= status want) (break))
+        ((or (!= status 5) (< mode 1) (> mode 3) (and (= mode 1) (!= want 1)))
+         (call-leaf k4h_mismatch io ram run 409 status 410 want)))
+      (call-leaf k4h_map_ranges io ram run))
+    (return stop_ns)))
+
+;; ---- Machine state attestation ----
+
+;; Asks for MSR number index in entry i of the MSR record; its data is poisoned before the read.
+(def- k4h_msr ((io (slice u8 mut)) (i i64) (index i64)) -> i64
+  (let ((o i64 (+ (+ (offsetof K4Host msrs) (offsetof KvmMsrs star_at)) (shl i 4))))
+    (put-u64! io o index)
+    (put-u64! io (+ o 8) -1)
+    (return 0)))
+
+;; The SYSCALL MSRs still hold the kernel's exact entry state, and CSTAR and SYSENTER are disarmed.
+(def- k4h_audit_msrs ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8))) -> i64
+  (let ((m i64 (offsetof K4Host msrs)) (i i64 0))
+    (field-put! KvmMsrs count io m 7)
+    ;; STAR, LSTAR, CSTAR, FMASK, then SYSENTER_CS, _ESP, _EIP
+    (while (< i 7)
+      (call-leaf k4h_msr io i (if (< i 4) (+ 0xc0000081 i) (+ 0x170 i)))
+      (set! i (+ i 1)))
+    (if (!= (call-leaf k4h_check io (call-leaf k4h_vcpu io 0xc008ae88 (call-leaf k4h_addr io m)) 530) 7)
+      (call-leaf k4h_guest_fail io ram run 531))
+    (if (!= (field-get KvmMsrs star io m) 0x0010000800000000) (call-leaf k4h_guest_fail io ram run 532))
+    (if (!= (field-get KvmMsrs lstar io m) (field-get K4Layout syscall_entry io 8192))
+      (call-leaf k4h_guest_fail io ram run 533))
+    (if (!= (field-get KvmMsrs cstar io m) 0) (call-leaf k4h_guest_fail io ram run 534))
+    (if (!= (field-get KvmMsrs fmask io m) 0x57700) (call-leaf k4h_guest_fail io ram run 535))
+    (if (or (!= (field-get KvmMsrs cs io m) 0) (!= (field-get KvmMsrs esp io m) 0) (!= (field-get KvmMsrs eip io m) 0))
+      (call-leaf k4h_guest_fail io ram run 536))
+    (return 0)))
+
+;; Paging with WP, NXE and SMEP/SMAP/UMIP is still on, with 4-level tables, no PCID, the boot CR3 and ring-0 selectors.
+;; The record still holds the state set at boot, so it is cleared before the read.
+(def- k4h_audit_cpu ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8))) -> i64
+  (let ((s i64 (offsetof K4Host sregs)) (cr4 i64 (bit-and (call-leaf k4h_cr4 io) 0x300820)))
+    (slice-memset! io s 0 (sizeof KvmSregs))
+    (call-leaf k4h_check io (call-leaf k4h_vcpu io 0x8138ae83 (call-leaf k4h_addr io s)) 326)
+    (if (or (!= (bit-and (field-get KvmSregs cr0 io s) 0x80010000) 0x80010000)
+            (!= (bit-and (field-get KvmSregs cr4 io s) (bit-or cr4 0x21000)) cr4)
+            (!= (bit-and (field-get KvmSregs efer io s) 0xd01) 0xd01) (!= (field-get KvmSregs cr3 io s) 0x2000)
+            (!= (field-get KvmSegment selector io (+ s (offsetof KvmSregs cs))) 0x08)
+            (!= (field-get KvmSegment selector io (+ s (offsetof KvmSregs ss))) 0x10))
+      (call-leaf k4h_guest_fail io ram run 537)))
+  (return (call-leaf k4h_audit_msrs io ram run)))
+
+;; Checks what the guest reported after its probe or witness run: 32 exception vectors, no flag leaks, CR4, UMIP trap.
+(def- k4h_audit_witness ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8))) -> i64
+  (let ((m i64 (offsetof K4Host map)) (feats i64 (field-get K4Host feats io 0))
+        (gp i64 (field-get K4Shared umip_gp ram 0x1000)) (vec i64 (field-get K4Shared umip_vec ram 0x1000)))
+    (if (or (!= (field-get K4Map static_done io m) 0) (!= (field-get K4Map heap_done io m) 0)
+            (!= (field-get K4Map heap_end io m) 0x410000))
+      (call-leaf k4h_guest_fail io ram run 550))
+    (call-leaf k4h_audit_prefault io)
+    (call-leaf k4h_audit_cpu io ram run)
+    (if (!= (field-get K4Shared idt_vectors ram 0x1000) 32) (call-leaf k4h_guest_fail io ram run 551))
+    (if (or (!= (field-get K4Shared dirty_traps ram 0x1000) 3) (!= (field-get K4Shared flag_leaks ram 0x1000) 0))
+      (call-leaf k4h_guest_fail io ram run 552))
+    (if (!= (bit-and (field-get K4Shared cr4_features ram 0x1000) feats) feats)
+      (call-leaf k4h_guest_fail io ram run 553))
+    (if (= (bit-and feats 4) 0)
+      (if (or (!= gp 0) (!= vec 0)) (call-leaf k4h_guest_fail io ram run 555))
+      (if (or (!= gp 1) (!= vec 13)) (call-leaf k4h_guest_fail io ram run 554)))
+    (return 0)))
+
+;; ---- READY audit: the stopped vCPU's page tables are one snapshot ----
+
+;; Reports "READY boot|domain d TABLE[slot]=value: reason" for table and reason message ids; d = 1000 is the boot map.
+(def- k4h_ready_fail ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (d i64) (table i64) (slot i64) (value i64)
+                      (reason i64)) -> i64
+  (slice-sub line io 4096 4096)
+  (let ((p i64 (call-leaf k4h_begin line)))
+    (if (= d 1000) (set! p (call-leaf k4h_put_msg line p 510)) (set! p (call-leaf k4h_put_num line p 518 d)))
+    (put! line p 32)
+    (set! p (call-leaf k4h_put_msg line (+ p 1) table))
+    (put! line p 91)
+    (set! p (call-leaf k4h_put_dec line (+ p 1) slot))
+    (put-u16! line p 0x3d5d)
+    (set! p (call-leaf k4h_put_hex line (+ p 2) value))
+    (put-u16! line p 0x203a)
+    (return (call-leaf k4h_guest_die io ram run (call-leaf k4h_put_msg line (+ p 2) reason)))))
+
+;; Checks slot of the table page at base: exactly want, apart from the accessed (0x20) and dirty (0x40) bits in hw.
+(def- k4h_entry ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (d i64) (table i64) (base i64) (slot i64)
+                 (want i64) (hw i64)) -> i64
+  (let ((v i64 (load-u64 ram (+ base (shl slot 3)))))
+    (if (!= (bit-and v (bit-not hw)) want) (call-leaf k4h_ready_fail io ram run d table slot v 521))
+    (return 0)))
+
+;; Checks that every slot from first on is empty.
+(def- k4h_empty_tail ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (d i64) (table i64) (base i64) (first i64))
+  -> i64
+  (let ((slot i64 first))
+    (while (< slot 512)
+      (call-leaf k4h_entry io ram run d table base slot 0 0)
+      (set! slot (+ slot 1)))
+    (return 0)))
+
+;; Claims the page at addr for domain d: an aligned heap frame that no domain owns yet. Returns addr.
+(def- k4h_claim ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (d i64) (table i64) (slot i64) (addr i64)) -> i64
+  (if (or (!= (bit-and addr 4095) 0) (u< addr 0x410000) (u> addr 0x1fff000))
+    (call-leaf k4h_ready_fail io ram run d table slot addr 522))
+  (slice-sub seen io 20480 8192)
+  (if (!= (at seen (shr addr 12)) 0) (call-leaf k4h_ready_fail io ram run d table slot addr 523))
+  (put! seen (shr addr 12) 1)
+  (return addr))
+
+;; Checks an entry that points to a private frame with exactly these flags, and claims the frame. Returns its address.
+(def- k4h_private ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (d i64) (table i64) (base i64) (slot i64)
+                   (flags i64) (hw i64)) -> i64
+  (let ((addr i64 (bit-and (load-u64 ram (+ base (shl slot 3))) 0x000ffffffffff000)))
+    (call-leaf k4h_entry io ram run d table base slot (bit-or addr flags) hw)
+    (return (call-leaf k4h_claim io ram run d table slot addr))))
+
+;; Checks that the boot tables still hold the W^X map that k4h_boot_tables wrote.
+(def- k4h_audit_boot_map ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (text_end i64)) -> i64
+  (let ((slot i64 1))
+    (call-leaf k4h_entry io ram run 1000 511 0x2000 0 0x3003 0x20)
+    (call-leaf k4h_empty_tail io ram run 1000 511 0x2000 1)
+    (call-leaf k4h_entry io ram run 1000 512 0x3000 0 0x4003 0x20)
+    (call-leaf k4h_empty_tail io ram run 1000 512 0x3000 1)
+    (call-leaf k4h_entry io ram run 1000 513 0x4000 0 0x8003 0x20)
+    (call-leaf k4h_entry io ram run 1000 514 0x8000 0 0 0)
+    (while (< slot 512)
+      (let ((a i64 (shl slot 12)))
+        (if (and (>= a 0x10000) (u< a text_end))
+          (call-leaf k4h_entry io ram run 1000 514 0x8000 slot (bit-or a 1) 0x20)
+          (call-leaf k4h_entry io ram run 1000 514 0x8000 slot (bit-or a 0x8000000000000003) 0x60)))
+      (set! slot (+ slot 1)))
+    (set! slot 1)
+    (while (< slot 16)
+      (call-leaf k4h_entry io ram run 1000 513 0x4000 slot (bit-or (shl slot 21) 0x8000000000000083) 0x60)
+      (set! slot (+ slot 1)))
+    (return (call-leaf k4h_empty_tail io ram run 1000 513 0x4000 16))))
+
+;; 1 when guest code and rodata still equal the RX span of the image, zero-padded to text_end, else 0.
+(def- k4h_text_intact ((ram (slice u8)) (img (slice u8)) (image (slice u8)) (text_end i64)) -> i64
+  (let* ((s i64 (call-leaf k4h_span_at image 5)) (i i64 (field-get K4Span file_hi image s)) (n i64 (- i 0x10000)))
+    (while (< i text_end)
+      (if (!= (at ram i) 0) (return 0))
+      (set! i (+ i 1)))
+    (return (if (= (slice-memcmp ram 0x10000 img (field-get K4Span off image s) n) 0) 1 0))))
+
+;; Checks domain d below the PML4 at root: the shared supervisor map, one private PDPT, PD and PT, the shared read-only
+;; code page and two private writable NX pages, and nothing else.
+(def- k4h_audit_domain ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (d i64) (root i64)) -> i64
+  (let ((pml4 i64 (call-leaf k4h_claim io ram run d 516 d root)))
+    (call-leaf k4h_entry io ram run d 511 pml4 0 0x3003 0x20)
+    (let ((pdpt i64 (call-leaf k4h_private io ram run d 511 pml4 1 7 0x20)))
+      (call-leaf k4h_empty_tail io ram run d 511 pml4 2)
+      (let ((pd i64 (call-leaf k4h_private io ram run d 512 pdpt 0 7 0x20)))
+        (call-leaf k4h_empty_tail io ram run d 512 pdpt 1)
+        (let ((pt i64 (call-leaf k4h_private io ram run d 513 pd 0 7 0x20)))
+          (call-leaf k4h_empty_tail io ram run d 513 pd 1)
+          (call-leaf k4h_entry io ram run d 515 pt 0 0x11005 0x20)
+          (call-leaf k4h_private io ram run d 515 pt 1 0x8000000000000007 0x60)
+          (call-leaf k4h_private io ram run d 515 pt 2 0x8000000000000007 0x60)
+          (return (call-leaf k4h_empty_tail io ram run d 515 pt 3)))))))
+
+;; Attests the CPU state, walks the boot map and all 1,000 domain roots, and compares the kernel text.
+(def- k4h_audit_ready ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (img (slice u8))) -> i64
+  (slice-sub image io 8192 4096)
+  (let ((text_end i64 (field-get K4Layout text_end image 0)) (d i64 0))
+    (call-leaf k4h_audit_cpu io ram run)
+    (if (u< text_end 0x12000) (call-leaf k4h_guest_fail io ram run 525))
+    (call-leaf k4h_audit_boot_map io ram run text_end)
+    (if (= (call-leaf k4h_text_intact ram img image text_end) 0) (call-leaf k4h_guest_fail io ram run 524))
+    (while (< d 1000)
+      (call-leaf k4h_audit_domain io ram run d (load-u64 ram (+ 0x6000 (shl d 3))))
+      (set! d (+ d 1)))
+    (return 0)))
+
+;; ---- Workloads: each leaves its result in the main thread's text line and returns the length ----
+
+(def- k4h_put_rollup ((path (slice u8 mut))) -> i64
+  (return (call-leaf k4h_put path 0 (bytes "/proc/self/smaps_rollup"))))
+
+(def- k4h_pss ((text (slice u8))) -> i64 (return (call-leaf k4h_smaps_kib text (bytes "Pss:"))))
+(def- k4h_rss ((text (slice u8))) -> i64 (return (call-leaf k4h_smaps_kib text (bytes "Rss:"))))
+
+;; Memory footprint of this process in KiB: PSS << 32 | RSS.
+(def- k4h_rollup ((io (slice u8 mut))) -> i64
+  (slice-sub path io (offsetof K4Host path0) 32)
+  (put! path (call-leaf k4h_put_rollup path) 0)
+  (let ((fd i64 (linux-syscall 257 -100 (call-leaf k4h_addr io (offsetof K4Host path0)) 0x80000 0))
+        (n i64 0) (r i64 1))
+    (call-leaf k4h_check io fd 501)
+    (while (and (> r 0) (< n 4096))
+      (set! r (linux-syscall 0 fd (call-leaf k4h_addr io (+ 28672 n)) (- 4096 n)))
+      (if (< r 0) (progn (call-leaf k4h_close_fd fd) (call-leaf k4h_check io r 502)))
+      (set! n (+ n r)))
+    (call-leaf k4h_check io (call-leaf k4h_close_fd fd) 503)
+    (slice-sub text io 28672 4096)
+    (let ((pss i64 (call-leaf k4h_pss text)) (rss i64 (call-leaf k4h_rss text)))
+      (if (or (<= pss 0) (> pss rss) (> rss 0x7fffffff)) (call-leaf k4h_stop io 504 0 1))
+      (return (bit-or (shl pss 32) rss)))))
+
+;; Guest RAM backed by host pages, in KiB.
+(def- k4h_resident ((io (slice u8 mut))) -> i64
+  (let ((ram i64 (field-get K4Host ram_addr io 0)) (i i64 12288) (pages i64 0))
+    (call-leaf k4h_check io (linux-syscall 27 ram 0x2000000 (call-leaf k4h_addr io i)) 505)
+    (while (< i 20480)
+      (set! pages (+ pages (bit-and (at io i) 1)))
+      (set! i (+ i 1)))
+    (return (shl pages 2))))
+
+;; One protection probe plus one CR3 load per domain and sweep; id names the phase in the report. Returns the count.
+(def- k4h_loads ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (sweeps i64) (id i64)) -> i64
+  (let ((loads i64 (field-get K4Shared cr3_loads ram 0x1000)) (want i64 (+ (* sweeps 1000) 1)))
+    (if (!= loads want) (call-leaf k4h_mismatch io ram run id loads 543 want))
+    (return loads)))
+
+;; Stops with message id unless the guest mapped its static ranges and its heap up to heap_end, and the prefault state
+;; is consistent.
+(def- k4h_audit_maps ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (heap_end i64) (id i64)) -> i64
+  (let ((m i64 (offsetof K4Host map)))
+    (if (or (= (field-get K4Map static_done io m) 0) (= (field-get K4Map heap_done io m) 0)
+            (!= (field-get K4Map heap_end io m) heap_end))
+      (call-leaf k4h_guest_fail io ram run id))
+    (return (call-leaf k4h_audit_prefault io))))
+
+;; Writes v and a separator (space or newline) into line at pos; returns the new position.
+(def- k4h_put_value ((line (slice u8 mut)) (pos i64) (v i64) (sep i64)) -> i64
+  (let ((p i64 (call-leaf k4h_put_dec line pos v)))
+    (put! line p sep)
+    (return (+ p 1))))
+
+;; 1,000 live domains: launch time, one untimed and one timed ping sweep, footprint at READY. The footprint is taken
+;; before the audit, which could otherwise fault pages in.
+(def- k4h_density ((io (slice u8 mut)) (ram (slice u8 mut)) (run (slice u8)) (img (slice u8))) -> i64
+  (slice-sub line io 4096 4096)
+  (let* ((ready i64 (call-leaf k4h_run_guest io ram run 1 1)) (mem i64 (call-leaf k4h_rollup io))
+         (resident i64 (call-leaf k4h_resident io)) (allocated i64 (field-get K4Shared allocated_kib ram 0x1000)))
+    (if (or (!= allocated 24000) (> allocated resident)) (call-leaf k4h_guest_fail io ram run 560))
+    (call-leaf k4h_audit_maps io ram run 0x1b80000 561)
+    (call-leaf k4h_loads io ram run 1 540)
+    (call-leaf k4h_audit_ready io ram run img)
+    (call-leaf k4h_run_guest io ram run 4 0)
+    (call-leaf k4h_loads io ram run 2 541)
+    (let* ((ping i64 (call-leaf k4h_now_ns io)) (done i64 (call-leaf k4h_run_guest io ram run 2 1))
+           (loads i64 (call-leaf k4h_loads io ram run 3 542)) (pss i64 (shr mem 32)) (rss i64 (bit-and mem 0xffffffff))
+           (p i64 (call-leaf k4h_put_value line 0 (- ready (field-get K4Host launch_ns io 0)) 32)))
+      (set! p (call-leaf k4h_put_value line p (- done ping) 32))
+      (set! p (call-leaf k4h_put_value line p pss 32))
+      (set! p (call-leaf k4h_put_value line p rss 32))
+      (set! p (call-leaf k4h_put_value line p pss 32))
+      (set! p (call-leaf k4h_put_value line p rss 32))
+      (set! p (call-leaf k4h_put_value line p resident 32))
+      (set! p (call-leaf k4h_put_value line p loads 32))
+      (set! p (call-leaf k4h_put_msg line p (+ 580 (field-get K4Host prefault io 0))))
+      (put! line p 10)
+      (return (+ p 1)))))
+
+;; Converts guest TSC cycles to nanoseconds with the guest's own frequency.
+(def- k4h_guest_ns ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (cycles i64)) -> i64
+  (let ((khz i64 (field-get K4Host tsc_khz io 0)))
+    (if (!= (call-leaf k4h_ns_overflow cycles khz) 0) (call-leaf k4h_guest_fail io ram run 506))
+    (return (call-leaf k4h_cycles_ns cycles khz))))
+
+;; Checks the 50,000 latency samples: none missing, and their sum within the enclosing time cycles.
+(def- k4h_audit_samples ((io (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (samples (slice u8)) (cycles i64)) -> i64
+  (let ((i i64 0) (total i64 0) (wrapped i64 0))
+    (while (< i (len samples))
+      (let ((v i64 (load-u64 samples i)))
+        (if (= v 0) (call-leaf k4h_guest_fail io ram run 565))
+        (set! total (+ total v))
+        (if (u< total v) (set! wrapped 1)))
+      (set! i (+ i 8)))
+    (if (or (!= wrapped 0) (u> total cycles)) (call-leaf k4h_guest_fail io ram run 566))
+    (return 0)))
+
+;; 50,000 requests through four domains: total time, median and 99th percentile latency, reply checksum. The
+;; percentiles are nearest-rank and computed after the last guest exit.
+(def- k4h_rpc ((io (slice u8 mut)) (ram (slice u8 mut)) (run (slice u8))) -> i64
+  (slice-sub line io 4096 4096)
+  (call-leaf k4h_run_guest io ram run 2 0)
+  (call-leaf k4h_audit_maps io ram run 0x428000 562)
+  (if (!= (field-get K4Shared cr3_loads ram 0x1000) 250008) (call-leaf k4h_guest_fail io ram run 563))
+  (let ((checksum i64 (field-get K4Shared checksum ram 0x1000))
+        (cycles i64 (field-get K4Shared elapsed_cycles ram 0x1000)))
+    (if (!= checksum 27347974960210088) (call-leaf k4h_guest_fail io ram run 564))
+    (slice-sub samples ram 0x200000 400000)
+    (call-leaf k4h_audit_samples io ram run samples cycles)
+    (let ((p i64 (call-leaf k4h_put_value line 0 (call-leaf k4h_guest_ns io ram run cycles) 32))
+          (p50 i64 (call-leaf k4h_guest_ns io ram run (call-leaf k4h_rank samples 25000)))
+          (p99 i64 (call-leaf k4h_guest_ns io ram run (call-leaf k4h_rank samples 49500))))
+      (set! p (call-leaf k4h_put_value line p p50 32))
+      (set! p (call-leaf k4h_put_value line p p99 32))
+      (return (call-leaf k4h_put_value line p checksum 10)))))
+
+;; 100 of 1,000 domains fault and are replaced: recovery time, domains recovered, untouched domains still healthy.
+(def- k4h_storm ((io (slice u8 mut)) (ram (slice u8 mut)) (run (slice u8))) -> i64
+  (slice-sub line io 4096 4096)
+  (call-leaf k4h_run_guest io ram run 2 0)
+  (call-leaf k4h_audit_maps io ram run 0x1b80000 567)
+  (if (!= (field-get K4Shared cr3_loads ram 0x1000) 3201) (call-leaf k4h_guest_fail io ram run 568))
+  (let ((cycles i64 (field-get K4Shared elapsed_cycles ram 0x1000))
+        (recovered i64 (field-get K4Shared recovered ram 0x1000))
+        (healthy i64 (field-get K4Shared healthy ram 0x1000)))
+    (if (or (!= recovered 100) (!= healthy 900) (= cycles 0)) (call-leaf k4h_guest_fail io ram run 569))
+    (let ((p i64 (call-leaf k4h_put_value line 0 (call-leaf k4h_guest_ns io ram run cycles) 32)))
+      (set! p (call-leaf k4h_put_value line p recovered 32))
+      (return (call-leaf k4h_put_value line p healthy 10)))))
+
+;; Report of what the guest's own protection checks saw; returns the position of its end.
+(def- k4h_put_witness ((line (slice u8 mut)) (ram (slice u8)) (feats i64)) -> i64
+  (let ((p i64 (call-leaf k4h_put_field line 0 591 (field-get K4Shared idt_vectors ram 0x1000))))
+    (set! p (call-leaf k4h_put_field line p 592 (field-get K4Shared dirty_traps ram 0x1000)))
+    (set! p (call-leaf k4h_put_field line p 593 (field-get K4Shared flag_leaks ram 0x1000)))
+    (set! p (call-leaf k4h_put_field line p 594 (shr feats 2)))
+    (set! p (call-leaf k4h_put_field line p 595 (field-get K4Shared umip_gp ram 0x1000)))
+    (set! p (call-leaf k4h_put_field line p 596 (field-get K4Shared umip_vec ram 0x1000)))
+    (set! p (call-leaf k4h_put_field line p 597 (bit-and feats 1)))
+    (return (call-leaf k4h_put_field line p 598 (bit-and (shr feats 1) 1)))))
+
+;; Preflight check (mode 0, prints ok, also needs a guest TSC frequency) or full witness report (mode 4).
+(def- k4h_witness ((io (slice u8 mut)) (ram (slice u8 mut)) (run (slice u8))) -> i64
+  (slice-sub line io 4096 4096)
+  (call-leaf k4h_run_guest io ram run 2 0)
+  (call-leaf k4h_audit_witness io ram run)
+  (let ((p i64 0))
+    (if (= (field-get K4Host mode io 0) 0)
+      (progn (call-leaf k4h_guest_tsc io) (set! p (call-leaf k4h_put_msg line 0 590)))
+      (set! p (call-leaf k4h_put_witness line ram (field-get K4Host feats io 0))))
+    (put! line p 10)
+    (return (+ p 1))))
+
+;; ---- Entry points ----
+
+;; Starts from the zeroed arena io at address io_addr, with the addresses of the buffers later passed to k4h_main.
+(def k4h_init ((io (slice u8 mut)) (io_addr i64) (ram_addr i64) (run_addr i64) (elf_addr i64)) -> i64
+  (field-put! K4Host io_addr io 0 io_addr)
+  (field-put! K4Host ram_addr io 0 ram_addr)
+  (field-put! K4Host run_addr io 0 run_addr)
+  (field-put! K4Host elf_addr io 0 elf_addr)
+  (field-put! K4Host mode io 0 -1)
+  (field-put! K4Host io_case io 0 -1)
+  (field-put! K4Host kvm io 0 -1)
+  (field-put! K4Host vm io 0 -1)
+  (field-put! K4Host vcpu io 0 -1)
+  (return 0))
+
+;; Continues after sigaction for SIGUSR1 returned errno e: blocks the signal and records the thread to kick.
+(def k4h_signals ((io (slice u8 mut)) (e i64)) -> i64
+  (if (!= e 0) (call-leaf k4h_stop io 101 e 1))
+  (field-put! K4Host main_tid io 0 (linux-syscall 186))
+  (if (!= (call-leaf k4h_sigusr1 io 0) 0) (call-leaf k4h_stop io 102 0 1))
+  (return 0))
+
+;; Runs the selected workload in a VM around the validated image, tears the VM down, prints the result and exits.
+(def- k4h_session ((io (slice u8 mut)) (ram (slice u8 mut)) (run (slice u8 mut)) (img (slice u8))) -> i64
+  (let ((mode i64 (field-get K4Host mode io 0)) (n i64 0))
+    (call-leaf k4h_open io ram run img)
+    (if (or (= mode 2) (= mode 3)) (call-leaf k4h_guest_tsc io))
+    (cond
+      ((= mode 1) (set! n (call-leaf k4h_density io ram run img)))
+      ((= mode 2) (set! n (call-leaf k4h_rpc io ram run)))
+      ((= mode 3) (set! n (call-leaf k4h_storm io ram run)))
+      ((= mode 5)
+       (call-leaf k4h_run_guest io ram run 2 0)
+       (call-leaf k4h_guest_fail io ram run 570))
+      (t (set! n (call-leaf k4h_witness io ram run))))
+    (call-leaf k4h_close io)
+    (let ((e i64 (call-leaf k4h_write 1 (call-leaf k4h_addr io 4096) n)))
+      (if (!= e 0) (call-leaf k4h_stop io 105 e 1)))
+    (return (call-leaf k4h_exit 0))))
+
+;; Validates the kernel file img (embedded 1: also against its linked layout) before /dev/kvm is opened, then runs it.
+(def- k4h_boot ((io (slice u8 mut)) (ram (slice u8 mut)) (run (slice u8 mut)) (img (slice u8)) (layout (slice u8))
+                (embedded i64)) -> i64
+  (slice-sub image io 8192 4096)
+  (let ((id i64 (call-leaf k4h_elf_validate img layout embedded image)))
+    (if (!= id 0) (call-leaf k4h_bad_kernel io id))
+    (return (call-leaf k4h_session io ram run img))))
+
+;; Runs the --kernel file, or the embedded kernel emb with its linked layout metadata. thread_err is the result of
+;; pthread_create for the watchdog. Never returns.
+(def k4h_main ((io (slice u8 mut)) (ram (slice u8 mut)) (run (slice u8 mut)) (elf (slice u8 mut)) (emb (slice u8))
+               (layout (slice u8)) (thread_err i64)) -> i64
+  (if (!= thread_err 0) (call-leaf k4h_stop io 103 0 1))
+  (if (or (!= (len ram) 0x2000000) (!= (len elf) 0x2100000) (< (len run) 4096)) (call-leaf k4h_stop io 110 0 1))
+  (if (= (field-get K4Host mode io 0) 1) (field-put! K4Host launch_ns io 0 (call-leaf k4h_now_ns io)))
+  (if (!= (field-get K4Host kernel io 0) 0)
+    (let ((size i64 (call-leaf k4h_read_kernel io)))
+      (slice-sub file elf 0 size)
+      (return (call-leaf k4h_boot io ram run file layout 0))))
+  (if (<= (len emb) 0) (call-leaf k4h_bad_kernel io 206))
+  (if (!= (len layout) (sizeof K4Layout)) (call-leaf k4h_bad_kernel io 207))
+  (return (call-leaf k4h_boot io ram run emb layout 1)))

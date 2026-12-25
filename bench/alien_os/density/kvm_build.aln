@@ -10,7 +10,8 @@
 (def- k4-outputs () -> (list str)
   (list "kvm_emit.aln" "kvm_emit" "kvm_leaves_x64.mir" "kvm_leaves_a64.mir" "kvm_leaves.elf"
         "kvm_leaves.elf.map" "kvm_leaves.S" "kvm_guest_start.o" "kvm_guest_c.o" "kvm_leaves.o"
-        "kvm_guest.elf" "kvm_layout.bin" "kvm_embedded_guest.S" "kvm-density"))
+        "kvm_guest.elf" "kvm_layout.bin" "kvm_embedded_guest.S" "kvm_host_all.aln" "kvm_host.mir" "kvm_host.o"
+        "kvm_host.h" "kvm-density"))
 
 ;; Exact sorted inventory of the 9 Verified-MIR K4 leaves emitted for both x86-64 and AArch64.
 (def- expected-leaves () -> (list str)
@@ -247,6 +248,18 @@
                             "--set-section-flags" ".k4_layout=alloc,load,contents"
                             "kvm_guest.elf" "kvm_layout.bin")))))
 
+;; Compile the Typed Alien-S VMM modules as one unit and verify its MIR and object under --strict-unpriv.
+(def- host-leaves ((work str) (src str) (alien str) (verifier str)) -> bool (!fs-ro !fs !exec !io)
+  (write-file (cat work "/kvm_host_all.aln")
+    (cat (read-file (cat src "/kvm_host_leaves.aln")) "\n" (read-file (cat src "/kvm_host_sys.aln")) "\n"
+         (read-file (cat src "/kvm_host_main.aln"))))
+  (let ((flags '("--target" "x86-64-linux" "--allow-syscall" "--allow-static-mut")))
+    (and (run-ok work (append (list alien "--alien-s" "-O2" "--file" "kvm_host_all.aln" "--out-obj" "kvm_host.o"
+                                    "--emit-mir" "kvm_host.mir" "--emit-header" "kvm_host.h")
+                              flags))
+         (run-ok work (append (list verifier "--strict-unpriv" "--air-file" "kvm_host.mir" "--obj-file" "kvm_host.o")
+                              flags)))))
+
 ;; Bundle the validated guest ELF64 and linker layout metadata in host .rodata with zero extra runtime files.
 (def- host ((work str) (src str) (gcc str)) -> bool (!fs-ro !fs !exec !io)
   (write-file (cat work "/kvm_embedded_guest.S")
@@ -255,8 +268,8 @@
          "k4_guest_elf_start:\n.incbin \"kvm_guest.elf\"\nk4_guest_elf_end:\n"
          ".balign 8\nk4_guest_layout:\n.incbin \"kvm_layout.bin\"\nk4_guest_layout_end:\n"
          ".section .note.GNU-stack,\"\",@progbits\n"))
-  (run-ok work (list gcc "-m64" "-O2" "-std=gnu11" "-Wall" "-Wextra" "-Werror" "-I" src
-                     (cat src "/kvm_host.c") "kvm_embedded_guest.S" "-o" "kvm-density")))
+  (run-ok work (list gcc "-m64" "-O2" "-std=gnu11" "-Wall" "-Wextra" "-Werror" "-pthread" "-I" src "-I" work
+                     (cat src "/kvm_host.c") "kvm_host.o" "kvm_embedded_guest.S" "-o" "kvm-density")))
 
 ;; Resolve a work directory argument to an absolute path.
 (def- abs-work ((path str)) -> str !fs-ro
@@ -266,15 +279,18 @@
 (def- build-clean ((work str)) -> i64 (!fs-ro !fs !exec !io)
   (let ((gcc (sh/which "gcc")) (ld (sh/which "ld")) (objcopy (sh/which "objcopy"))
         (compiler (sh/realpath-existing "./build/alien-compiler"))
+        (alien (sh/realpath-existing "./build/alien"))
         (verifier (sh/realpath-existing "./build/alien-ir-verify"))
         (src (sh/realpath-existing "bench/alien_os/density")))
     (cond
       ((not (rm-stale work (k4-outputs) t)) 1)
-      ((not (and gcc ld objcopy src compiler (sh/exec-p compiler)))
-       (print-err "[SKIP] KVM build: gcc, ld, objcopy or alien-compiler not found") 2)
+      ((not (and gcc ld objcopy src compiler (sh/exec-p compiler) alien (sh/exec-p alien)))
+       (print-err "[SKIP] KVM build: gcc, ld, objcopy, alien-compiler or alien not found") 2)
       ((not (and verifier (sh/exec-p verifier)))
        (print-err "FAIL: MIR gate: K4 KVM build requires executable ./build/alien-ir-verify") 1)
-      ((and (emitter work compiler verifier src) (guest work src gcc ld objcopy) (host work src gcc)) 0)
+      ((and (emitter work compiler verifier src) (guest work src gcc ld objcopy) (host-leaves work src alien verifier)
+            (host work src gcc))
+       0)
       (t (rm-stale work (k4-outputs) t) 1))))
 
 ;; Dispatch either gate-only `--check-mir WORKDIR [VERIFIER]` or a full gated scratch build.
