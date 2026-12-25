@@ -1,19 +1,649 @@
 {
   "cpu": "AMD EPYC-Genoa Processor",
-  "cpu_affinity": "36",
+  "cpu_affinity": "26",
   "reps": 7,
   "schema": 1,
   "timing_method": "wait4",
-  "uptime_end": "18:42:33 up 6 days, 11:14,  1 user,  load average: 78.75, 82.51, 89.47",
-  "uptime_start": "18:42:11 up 6 days, 11:13,  1 user,  load average: 85.45, 83.83, 90.07",
+  "uptime_end": "23:13:12 up 20 days,  5:17,  6 users,  load average: 9.21, 11.26, 10.77",
+  "uptime_start": "23:12:23 up 20 days,  5:16,  6 users,  load average: 10.39, 11.75, 10.89",
   "workloads": [
-    {"arms":[{"arm":"alien","compressed_bytes":0,"cpu_us":65790,"max_rss_kib":78372,"runs":7,"version":"-O2","wall_ns":66589127},{"arm":"c","compressed_bytes":0,"cpu_us":160116,"max_rss_kib":139776,"runs":7,"version":"cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)","wall_ns":161736808},{"arm":"go","compressed_bytes":0,"cpu_us":443893,"max_rss_kib":159844,"runs":7,"version":"go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64","wall_ns":448463004},{"arm":"node","compressed_bytes":0,"cpu_us":165841,"max_rss_kib":129096,"runs":7,"version":"v24.19.0","wall_ns":170428754},{"arm":"python","compressed_bytes":0,"cpu_us":320941,"max_rss_kib":120692,"runs":7,"version":"Python 3.9.25","wall_ns":324078581}],"input_bytes":11392155,"input_sha256":"99cdc22d1d448e76679e77578b646bc67646acfa52c98a6a3a8edda27dfe30eb","output_sha256":"e97dc188c93c4da9fb13b657a10f17e779e5ca7208e25f032770126f6f29466a","sample_signature":"11195547:5b3a62655b6c732275222261633a2c6474696562726b3a2c647476226c63755b22226576226c657022613a73695d756570226135226e7d656c2e747436226e5d","skips":[{"arm":"c-icu","reason":"not implemented by this baseline"},{"arm":"go-xtext","reason":"golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"},{"arm":"rust","reason":"not implemented by this baseline"},{"arm":"rust-crates","reason":"crate sources not in $ALIEN_XLANG_RUST_CRATES"},{"arm":"erlang","reason":"erl not found"}],"workload":"json"},
-    {"arms":[{"arm":"alien","compressed_bytes":0,"cpu_us":2129,"max_rss_kib":4640,"runs":7,"version":"-O2","wall_ns":2278565},{"arm":"c","compressed_bytes":0,"cpu_us":16706,"max_rss_kib":4660,"runs":7,"version":"cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)","wall_ns":16960691},{"arm":"go","compressed_bytes":0,"cpu_us":9270,"max_rss_kib":4652,"runs":7,"version":"go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64","wall_ns":10352418},{"arm":"node","compressed_bytes":0,"cpu_us":48964,"max_rss_kib":59096,"runs":7,"version":"v24.19.0","wall_ns":50096149},{"arm":"python","compressed_bytes":0,"cpu_us":34448,"max_rss_kib":15468,"runs":7,"version":"Python 3.9.25","wall_ns":35210447}],"input_bytes":3211290,"input_sha256":"008c04ea4ba56693a3d72a27ca7af2cbd4cbfcf85e8fd8bd9164d9842877b391","output_sha256":"f7d350c4d59cdfe5b13e6c2886b303d96408cd6d281dc35dc4f7adf92f1638f8","sample_signature":"11738:390a3835333636313833313337363130333237333a313537353234303139350a3739383233353a3733327c36373a3834300a3931333139303a3337313739367c","skips":[{"arm":"c-icu","reason":"not implemented by this baseline"},{"arm":"go-xtext","reason":"golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"},{"arm":"rust","reason":"not implemented by this baseline"},{"arm":"rust-crates","reason":"crate sources not in $ALIEN_XLANG_RUST_CRATES"},{"arm":"erlang","reason":"erl not found"}],"workload":"regex"},
-    {"arms":[{"arm":"alien","compressed_bytes":0,"cpu_us":2638,"max_rss_kib":1536,"runs":7,"version":"-O2","wall_ns":2794113},{"arm":"c","compressed_bytes":0,"cpu_us":11477,"max_rss_kib":1536,"runs":7,"version":"cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)","wall_ns":11775604},{"arm":"go","compressed_bytes":0,"cpu_us":3637,"max_rss_kib":3116,"runs":7,"version":"go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64","wall_ns":4181884},{"arm":"node","compressed_bytes":0,"cpu_us":45864,"max_rss_kib":52952,"runs":7,"version":"v24.19.0","wall_ns":46784716},{"arm":"python","compressed_bytes":0,"cpu_us":27612,"max_rss_kib":13904,"runs":7,"version":"Python 3.9.25","wall_ns":28154768}],"input_bytes":2097153,"input_sha256":"4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c","output_sha256":"e9686b6c33a944d5356101f2f7035043f5f066ab0f9aad8704156b26713c1d24","sample_signature":"64:34666361653430326434323364623766633261616536393337323364656438333537343135393963373133643130343162333836323062636634633039613263","skips":[{"arm":"c-icu","reason":"not implemented by this baseline"},{"arm":"go-xtext","reason":"golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"},{"arm":"rust","reason":"not implemented by this baseline"},{"arm":"rust-crates","reason":"crate sources not in $ALIEN_XLANG_RUST_CRATES"},{"arm":"erlang","reason":"erl not found"}],"workload":"sha256"},
-    {"arms":[{"arm":"alien","compressed_bytes":0,"cpu_us":2571,"max_rss_kib":1536,"runs":7,"version":"-O2","wall_ns":2704188},{"arm":"c","compressed_bytes":0,"cpu_us":11556,"max_rss_kib":1536,"runs":7,"version":"cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)","wall_ns":11904549},{"arm":"go","compressed_bytes":0,"cpu_us":3704,"max_rss_kib":3116,"runs":7,"version":"go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64","wall_ns":4229377},{"arm":"node","compressed_bytes":0,"cpu_us":42225,"max_rss_kib":52952,"runs":7,"version":"v24.19.0","wall_ns":43139893},{"arm":"python","compressed_bytes":0,"cpu_us":28487,"max_rss_kib":13904,"runs":7,"version":"Python 3.9.25","wall_ns":29202138}],"input_bytes":2097153,"input_sha256":"4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c","output_sha256":"a17c028f45261a14fc0d6034118abf0c87c8542c2fe4b0703983df2781d4e46a","sample_signature":"64:30336139633239343636386131623732383261313637316337643031663433636435653966313236376237343961623933306465663831626139643130613032","skips":[{"arm":"c-icu","reason":"not implemented by this baseline"},{"arm":"go-xtext","reason":"golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"},{"arm":"rust","reason":"not implemented by this baseline"},{"arm":"rust-crates","reason":"crate sources not in $ALIEN_XLANG_RUST_CRATES"},{"arm":"erlang","reason":"erl not found"}],"workload":"hmac"},
-    {"arms":[{"arm":"alien","compressed_bytes":0,"cpu_us":4023,"max_rss_kib":6144,"runs":7,"version":"-O2","wall_ns":4189757},{"arm":"c","compressed_bytes":0,"cpu_us":5096,"max_rss_kib":6144,"runs":7,"version":"cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)","wall_ns":5258198},{"arm":"go","compressed_bytes":0,"cpu_us":9527,"max_rss_kib":13868,"runs":7,"version":"go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64","wall_ns":10165186},{"arm":"rust","compressed_bytes":0,"cpu_us":6787,"max_rss_kib":7700,"runs":7,"version":"rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)","wall_ns":7077671},{"arm":"node","compressed_bytes":0,"cpu_us":41828,"max_rss_kib":60624,"runs":7,"version":"v24.19.0","wall_ns":43333743},{"arm":"python","compressed_bytes":0,"cpu_us":37020,"max_rss_kib":18512,"runs":7,"version":"Python 3.9.25","wall_ns":37880121}],"input_bytes":2097153,"input_sha256":"4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c","output_sha256":"21b6fd743d441ee65ae1f2b5ed2a8e2ef6c2f120ce57eea35d04adad347612a9","sample_signature":"2796204:736f6b68645a7a445368784143597a4b68376f5a4b377355396d503468564647484934644e3970614b626c76364541414141414167676767676744444444442f","skips":[{"arm":"c-icu","reason":"not implemented by this baseline"},{"arm":"go-xtext","reason":"golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"},{"arm":"rust-crates","reason":"crate sources not in $ALIEN_XLANG_RUST_CRATES"},{"arm":"erlang","reason":"erl not found"}],"workload":"base64"},
-    {"arms":[{"arm":"alien","compressed_bytes":1446593,"cpu_us":21077,"max_rss_kib":10788,"runs":7,"version":"-O2","wall_ns":21523000},{"arm":"go","compressed_bytes":1572895,"cpu_us":67445,"max_rss_kib":13868,"runs":7,"version":"go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64","wall_ns":68449130},{"arm":"node","compressed_bytes":1582315,"cpu_us":98690,"max_rss_kib":62100,"runs":7,"version":"v24.19.0","wall_ns":99826508},{"arm":"python","compressed_bytes":1449060,"cpu_us":151665,"max_rss_kib":18512,"runs":7,"version":"Python 3.9.25","wall_ns":153318247}],"input_bytes":2097153,"input_sha256":"4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c","output_sha256":"4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c","sample_signature":"2097153:b1a2938475665748291f150b00f6ece246f7a8590abb6c1df69a3ee18529cc7075808c97a3afbac6919ba5afbac4ced8010101020202020200000000000000ff","skips":[{"arm":"c","reason":"not implemented by this baseline"},{"arm":"c-icu","reason":"not implemented by this baseline"},{"arm":"go-xtext","reason":"golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"},{"arm":"rust","reason":"not implemented by this baseline"},{"arm":"rust-crates","reason":"crate sources not in $ALIEN_XLANG_RUST_CRATES"},{"arm":"erlang","reason":"erl not found"}],"workload":"deflate"},
-    {"arms":[{"arm":"alien","compressed_bytes":0,"cpu_us":2357,"max_rss_kib":4644,"runs":7,"version":"-O2","wall_ns":2511436},{"arm":"c","compressed_bytes":0,"cpu_us":2674,"max_rss_kib":1536,"runs":7,"version":"cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)","wall_ns":2828394},{"arm":"go","compressed_bytes":0,"cpu_us":11917,"max_rss_kib":10796,"runs":7,"version":"go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64","wall_ns":13303958},{"arm":"rust","compressed_bytes":0,"cpu_us":3158,"max_rss_kib":3092,"runs":7,"version":"rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)","wall_ns":3287887},{"arm":"python","compressed_bytes":0,"cpu_us":58409,"max_rss_kib":30800,"runs":7,"version":"Python 3.9.25","wall_ns":60087053}],"input_bytes":1444148,"input_sha256":"d950d174fd4e70d3bf2b9c9b1caa14dc03b0263dd1f7e6c3e3b1598c6612f29e","output_sha256":"50fe2a8ad150fe50a92c9d43bc4a899c9a79335d4e7f624a154d5ae78dcf2e79","sample_signature":"12628:331f0a611e631f6f7672376c637420651f302c68682222220a0a6c6c656565767665656c6c6c202032321f1f1f616172727272726969767665656564641f1f1e","skips":[{"arm":"c-icu","reason":"not implemented by this baseline"},{"arm":"go-xtext","reason":"golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"},{"arm":"rust-crates","reason":"crate sources not in $ALIEN_XLANG_RUST_CRATES"},{"arm":"node","reason":"not implemented by this baseline"},{"arm":"erlang","reason":"erl not found"}],"workload":"csv"},
-    {"arms":[{"arm":"alien","compressed_bytes":0,"cpu_us":5371,"max_rss_kib":6144,"runs":7,"version":"-O2","wall_ns":5555336},{"arm":"c","compressed_bytes":0,"cpu_us":7792,"max_rss_kib":6196,"runs":7,"version":"cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)","wall_ns":8088174},{"arm":"go","compressed_bytes":0,"cpu_us":34346,"max_rss_kib":16940,"runs":7,"version":"go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64","wall_ns":35965966},{"arm":"node","compressed_bytes":0,"cpu_us":118932,"max_rss_kib":82072,"runs":7,"version":"v24.19.0","wall_ns":120454649},{"arm":"python","compressed_bytes":0,"cpu_us":338933,"max_rss_kib":23120,"runs":7,"version":"Python 3.9.25","wall_ns":341847852}],"input_bytes":2577562,"input_sha256":"be78a7a0b507be5f74f8189cabaceb2a1158096cca815c49beed09b7dc2c180c","output_sha256":"26a05e560676a9da97f5b63cfd58a180676c6eaa5d73fbac2e0e0cb3e862a597","sample_signature":"1987738:686470732372643638707023722f333a7070656d713a742f6f742e316c707070746565346d753a74696f7474393f70702f742378342f753a3a696d7474333f0a","skips":[{"arm":"c-icu","reason":"not implemented by this baseline"},{"arm":"go-xtext","reason":"golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"},{"arm":"rust","reason":"not implemented by this baseline"},{"arm":"rust-crates","reason":"crate sources not in $ALIEN_XLANG_RUST_CRATES"},{"arm":"erlang","reason":"erl not found"}],"workload":"url"}
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 54768,
+          "max_rss_kib": 78516,
+          "runs": 7,
+          "version": "-O2",
+          "wall_ns": 57239783
+        },
+        {
+          "arm": "c",
+          "compressed_bytes": 0,
+          "cpu_us": 202561,
+          "max_rss_kib": 142100,
+          "runs": 7,
+          "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
+          "wall_ns": 205544705
+        },
+        {
+          "arm": "go",
+          "compressed_bytes": 0,
+          "cpu_us": 452592,
+          "max_rss_kib": 147476,
+          "runs": 7,
+          "version": "go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64",
+          "wall_ns": 460768829
+        },
+        {
+          "arm": "node",
+          "compressed_bytes": 0,
+          "cpu_us": 181000,
+          "max_rss_kib": 130012,
+          "runs": 7,
+          "version": "v24.19.0",
+          "wall_ns": 183603731
+        },
+        {
+          "arm": "python",
+          "compressed_bytes": 0,
+          "cpu_us": 335916,
+          "max_rss_kib": 120552,
+          "runs": 7,
+          "version": "Python 3.9.25",
+          "wall_ns": 340675726
+        }
+      ],
+      "input_bytes": 11392155,
+      "input_sha256": "99cdc22d1d448e76679e77578b646bc67646acfa52c98a6a3a8edda27dfe30eb",
+      "output_sha256": "e97dc188c93c4da9fb13b657a10f17e779e5ca7208e25f032770126f6f29466a",
+      "sample_signature": "11195547:5b3a62655b6c732275222261633a2c6474696562726b3a2c647476226c63755b22226576226c657022613a73695d756570226135226e7d656c2e747436226e5d",
+      "skips": [
+        {
+          "arm": "c-icu",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-xtext",
+          "reason": "golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"
+        },
+        {
+          "arm": "rust",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "rust-crates",
+          "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
+        },
+        {
+          "arm": "erlang",
+          "reason": "OTP json not found (requires OTP 27+)"
+        }
+      ],
+      "workload": "json"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 1953,
+          "max_rss_kib": 5500,
+          "runs": 7,
+          "version": "-O2",
+          "wall_ns": 2120670
+        },
+        {
+          "arm": "c",
+          "compressed_bytes": 0,
+          "cpu_us": 18526,
+          "max_rss_kib": 3988,
+          "runs": 7,
+          "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
+          "wall_ns": 19068476
+        },
+        {
+          "arm": "go",
+          "compressed_bytes": 0,
+          "cpu_us": 8997,
+          "max_rss_kib": 5372,
+          "runs": 7,
+          "version": "go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64",
+          "wall_ns": 9787627
+        },
+        {
+          "arm": "node",
+          "compressed_bytes": 0,
+          "cpu_us": 47401,
+          "max_rss_kib": 59092,
+          "runs": 7,
+          "version": "v24.19.0",
+          "wall_ns": 48268963
+        },
+        {
+          "arm": "python",
+          "compressed_bytes": 0,
+          "cpu_us": 32220,
+          "max_rss_kib": 16152,
+          "runs": 7,
+          "version": "Python 3.9.25",
+          "wall_ns": 33023373
+        },
+        {
+          "arm": "erlang",
+          "compressed_bytes": 0,
+          "cpu_us": 183777,
+          "max_rss_kib": 56296,
+          "runs": 7,
+          "version": "OTP 26",
+          "wall_ns": 191018174
+        }
+      ],
+      "input_bytes": 3211290,
+      "input_sha256": "008c04ea4ba56693a3d72a27ca7af2cbd4cbfcf85e8fd8bd9164d9842877b391",
+      "output_sha256": "f7d350c4d59cdfe5b13e6c2886b303d96408cd6d281dc35dc4f7adf92f1638f8",
+      "sample_signature": "11738:390a3835333636313833313337363130333237333a313537353234303139350a3739383233353a3733327c36373a3834300a3931333139303a3337313739367c",
+      "skips": [
+        {
+          "arm": "c-icu",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-xtext",
+          "reason": "golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"
+        },
+        {
+          "arm": "rust",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "rust-crates",
+          "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
+        }
+      ],
+      "workload": "regex"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 2558,
+          "max_rss_kib": 4144,
+          "runs": 7,
+          "version": "-O2",
+          "wall_ns": 2734960
+        },
+        {
+          "arm": "c",
+          "compressed_bytes": 0,
+          "cpu_us": 12363,
+          "max_rss_kib": 2660,
+          "runs": 7,
+          "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
+          "wall_ns": 12654146
+        },
+        {
+          "arm": "go",
+          "compressed_bytes": 0,
+          "cpu_us": 3646,
+          "max_rss_kib": 4044,
+          "runs": 7,
+          "version": "go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64",
+          "wall_ns": 4062430
+        },
+        {
+          "arm": "node",
+          "compressed_bytes": 0,
+          "cpu_us": 42952,
+          "max_rss_kib": 55080,
+          "runs": 7,
+          "version": "v24.19.0",
+          "wall_ns": 44019499
+        },
+        {
+          "arm": "python",
+          "compressed_bytes": 0,
+          "cpu_us": 26962,
+          "max_rss_kib": 14816,
+          "runs": 7,
+          "version": "Python 3.9.25",
+          "wall_ns": 27625671
+        },
+        {
+          "arm": "erlang",
+          "compressed_bytes": 0,
+          "cpu_us": 190109,
+          "max_rss_kib": 60500,
+          "runs": 7,
+          "version": "OTP 26",
+          "wall_ns": 193497779
+        }
+      ],
+      "input_bytes": 2097153,
+      "input_sha256": "4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c",
+      "output_sha256": "e9686b6c33a944d5356101f2f7035043f5f066ab0f9aad8704156b26713c1d24",
+      "sample_signature": "64:34666361653430326434323364623766633261616536393337323364656438333537343135393963373133643130343162333836323062636634633039613263",
+      "skips": [
+        {
+          "arm": "c-icu",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-xtext",
+          "reason": "golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"
+        },
+        {
+          "arm": "rust",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "rust-crates",
+          "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
+        }
+      ],
+      "workload": "sha256"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 2578,
+          "max_rss_kib": 4144,
+          "runs": 7,
+          "version": "-O2",
+          "wall_ns": 2769614
+        },
+        {
+          "arm": "c",
+          "compressed_bytes": 0,
+          "cpu_us": 12470,
+          "max_rss_kib": 2660,
+          "runs": 7,
+          "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
+          "wall_ns": 12900179
+        },
+        {
+          "arm": "go",
+          "compressed_bytes": 0,
+          "cpu_us": 3687,
+          "max_rss_kib": 4044,
+          "runs": 7,
+          "version": "go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64",
+          "wall_ns": 4246028
+        },
+        {
+          "arm": "node",
+          "compressed_bytes": 0,
+          "cpu_us": 43838,
+          "max_rss_kib": 55116,
+          "runs": 7,
+          "version": "v24.19.0",
+          "wall_ns": 45416193
+        },
+        {
+          "arm": "python",
+          "compressed_bytes": 0,
+          "cpu_us": 27260,
+          "max_rss_kib": 14832,
+          "runs": 7,
+          "version": "Python 3.9.25",
+          "wall_ns": 28031756
+        },
+        {
+          "arm": "erlang",
+          "compressed_bytes": 0,
+          "cpu_us": 189951,
+          "max_rss_kib": 60492,
+          "runs": 7,
+          "version": "OTP 26",
+          "wall_ns": 193806345
+        }
+      ],
+      "input_bytes": 2097153,
+      "input_sha256": "4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c",
+      "output_sha256": "a17c028f45261a14fc0d6034118abf0c87c8542c2fe4b0703983df2781d4e46a",
+      "sample_signature": "64:30336139633239343636386131623732383261313637316337643031663433636435653966313236376237343961623933306465663831626139643130613032",
+      "skips": [
+        {
+          "arm": "c-icu",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-xtext",
+          "reason": "golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"
+        },
+        {
+          "arm": "rust",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "rust-crates",
+          "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
+        }
+      ],
+      "workload": "hmac"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 3448,
+          "max_rss_kib": 8280,
+          "runs": 7,
+          "version": "-O2",
+          "wall_ns": 3622954
+        },
+        {
+          "arm": "c",
+          "compressed_bytes": 0,
+          "cpu_us": 5921,
+          "max_rss_kib": 6640,
+          "runs": 7,
+          "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
+          "wall_ns": 6144051
+        },
+        {
+          "arm": "go",
+          "compressed_bytes": 0,
+          "cpu_us": 10495,
+          "max_rss_kib": 16004,
+          "runs": 7,
+          "version": "go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64",
+          "wall_ns": 11376292
+        },
+        {
+          "arm": "rust",
+          "compressed_bytes": 0,
+          "cpu_us": 8346,
+          "max_rss_kib": 8000,
+          "runs": 7,
+          "version": "rustc 1.100.0 (0ef1bc386 2026-11-09) (Red Hat 1.100.0-1.el9)",
+          "wall_ns": 8665368
+        },
+        {
+          "arm": "node",
+          "compressed_bytes": 0,
+          "cpu_us": 44651,
+          "max_rss_kib": 60404,
+          "runs": 7,
+          "version": "v24.19.0",
+          "wall_ns": 46049924
+        },
+        {
+          "arm": "python",
+          "compressed_bytes": 0,
+          "cpu_us": 37866,
+          "max_rss_kib": 20116,
+          "runs": 7,
+          "version": "Python 3.9.25",
+          "wall_ns": 38645524
+        },
+        {
+          "arm": "erlang",
+          "compressed_bytes": 0,
+          "cpu_us": 184249,
+          "max_rss_kib": 58956,
+          "runs": 7,
+          "version": "OTP 26",
+          "wall_ns": 190971154
+        }
+      ],
+      "input_bytes": 2097153,
+      "input_sha256": "4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c",
+      "output_sha256": "21b6fd743d441ee65ae1f2b5ed2a8e2ef6c2f120ce57eea35d04adad347612a9",
+      "sample_signature": "2796204:736f6b68645a7a445368784143597a4b68376f5a4b377355396d503468564647484934644e3970614b626c76364541414141414167676767676744444444442f",
+      "skips": [
+        {
+          "arm": "c-icu",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-xtext",
+          "reason": "golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"
+        },
+        {
+          "arm": "rust-crates",
+          "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
+        }
+      ],
+      "workload": "base64"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 1446593,
+          "cpu_us": 19427,
+          "max_rss_kib": 11320,
+          "runs": 7,
+          "version": "-O2",
+          "wall_ns": 20045216
+        },
+        {
+          "arm": "go",
+          "compressed_bytes": 1572895,
+          "cpu_us": 69477,
+          "max_rss_kib": 14676,
+          "runs": 7,
+          "version": "go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64",
+          "wall_ns": 71418698
+        },
+        {
+          "arm": "node",
+          "compressed_bytes": 1582315,
+          "cpu_us": 101910,
+          "max_rss_kib": 61748,
+          "runs": 7,
+          "version": "v24.19.0",
+          "wall_ns": 104028495
+        },
+        {
+          "arm": "python",
+          "compressed_bytes": 1449060,
+          "cpu_us": 164947,
+          "max_rss_kib": 18816,
+          "runs": 7,
+          "version": "Python 3.9.25",
+          "wall_ns": 167082048
+        },
+        {
+          "arm": "erlang",
+          "compressed_bytes": 1449060,
+          "cpu_us": 306780,
+          "max_rss_kib": 58952,
+          "runs": 7,
+          "version": "OTP 26",
+          "wall_ns": 311556123
+        }
+      ],
+      "input_bytes": 2097153,
+      "input_sha256": "4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c",
+      "output_sha256": "4fcae402d423db7fc2aae693723ded835741599c713d1041b38620bcf4c09a2c",
+      "sample_signature": "2097153:b1a2938475665748291f150b00f6ece246f7a8590abb6c1df69a3ee18529cc7075808c97a3afbac6919ba5afbac4ced8010101020202020200000000000000ff",
+      "skips": [
+        {
+          "arm": "c",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "c-icu",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-xtext",
+          "reason": "golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"
+        },
+        {
+          "arm": "rust",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "rust-crates",
+          "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
+        }
+      ],
+      "workload": "deflate"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 2124,
+          "max_rss_kib": 4276,
+          "runs": 7,
+          "version": "-O2",
+          "wall_ns": 2294664
+        },
+        {
+          "arm": "c",
+          "compressed_bytes": 0,
+          "cpu_us": 2773,
+          "max_rss_kib": 3988,
+          "runs": 7,
+          "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
+          "wall_ns": 2925558
+        },
+        {
+          "arm": "go",
+          "compressed_bytes": 0,
+          "cpu_us": 12527,
+          "max_rss_kib": 10692,
+          "runs": 7,
+          "version": "go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64",
+          "wall_ns": 13593008
+        },
+        {
+          "arm": "rust",
+          "compressed_bytes": 0,
+          "cpu_us": 3868,
+          "max_rss_kib": 4016,
+          "runs": 7,
+          "version": "rustc 1.100.0 (0ef1bc386 2026-11-09) (Red Hat 1.100.0-1.el9)",
+          "wall_ns": 4159628
+        },
+        {
+          "arm": "python",
+          "compressed_bytes": 0,
+          "cpu_us": 57848,
+          "max_rss_kib": 32088,
+          "runs": 7,
+          "version": "Python 3.9.25",
+          "wall_ns": 59090645
+        }
+      ],
+      "input_bytes": 1444148,
+      "input_sha256": "d950d174fd4e70d3bf2b9c9b1caa14dc03b0263dd1f7e6c3e3b1598c6612f29e",
+      "output_sha256": "50fe2a8ad150fe50a92c9d43bc4a899c9a79335d4e7f624a154d5ae78dcf2e79",
+      "sample_signature": "12628:331f0a611e631f6f7672376c637420651f302c68682222220a0a6c6c656565767665656c6c6c202032321f1f1f616172727272726969767665656564641f1f1e",
+      "skips": [
+        {
+          "arm": "c-icu",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-xtext",
+          "reason": "golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"
+        },
+        {
+          "arm": "rust-crates",
+          "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
+        },
+        {
+          "arm": "node",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "erlang",
+          "reason": "not implemented by this baseline"
+        }
+      ],
+      "workload": "csv"
+    },
+    {
+      "arms": [
+        {
+          "arm": "alien",
+          "compressed_bytes": 0,
+          "cpu_us": 4821,
+          "max_rss_kib": 7520,
+          "runs": 7,
+          "version": "-O2",
+          "wall_ns": 5080240
+        },
+        {
+          "arm": "c",
+          "compressed_bytes": 0,
+          "cpu_us": 9314,
+          "max_rss_kib": 5316,
+          "runs": 7,
+          "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
+          "wall_ns": 9665532
+        },
+        {
+          "arm": "go",
+          "compressed_bytes": 0,
+          "cpu_us": 40917,
+          "max_rss_kib": 18660,
+          "runs": 7,
+          "version": "go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64",
+          "wall_ns": 42639449
+        },
+        {
+          "arm": "node",
+          "compressed_bytes": 0,
+          "cpu_us": 117579,
+          "max_rss_kib": 80400,
+          "runs": 7,
+          "version": "v24.19.0",
+          "wall_ns": 119973232
+        },
+        {
+          "arm": "python",
+          "compressed_bytes": 0,
+          "cpu_us": 376079,
+          "max_rss_kib": 23196,
+          "runs": 7,
+          "version": "Python 3.9.25",
+          "wall_ns": 380564521
+        },
+        {
+          "arm": "erlang",
+          "compressed_bytes": 0,
+          "cpu_us": 2245047,
+          "max_rss_kib": 88700,
+          "runs": 7,
+          "version": "OTP 26",
+          "wall_ns": 2272189663
+        }
+      ],
+      "input_bytes": 2577562,
+      "input_sha256": "be78a7a0b507be5f74f8189cabaceb2a1158096cca815c49beed09b7dc2c180c",
+      "output_sha256": "26a05e560676a9da97f5b63cfd58a180676c6eaa5d73fbac2e0e0cb3e862a597",
+      "sample_signature": "1987738:686470732372643638707023722f333a7070656d713a742f6f742e316c707070746565346d753a74696f7474393f70702f742378342f753a3a696d7474333f0a",
+      "skips": [
+        {
+          "arm": "c-icu",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "go-xtext",
+          "reason": "golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE"
+        },
+        {
+          "arm": "rust",
+          "reason": "not implemented by this baseline"
+        },
+        {
+          "arm": "rust-crates",
+          "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
+        }
+      ],
+      "workload": "url"
+    }
   ]
 }

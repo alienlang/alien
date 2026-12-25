@@ -366,10 +366,10 @@ These runs include no C, Rust or Go baseline, so they support no ranking against
 
 - AlienDB sharded scan on Linux ARM64: **7.08x** faster.
 - AlienDB sharded scan on Apple ARM64: **5.85x** faster.
-- AlienDB sharded scan on x86-64: **7.56x** faster.
+- AlienDB sharded scan on x86-64: **7.44x** faster.
 - Parquet decode on Linux ARM64: **4.23x** faster.
 - Parquet decode on Apple ARM64: **3.85x** faster.
-- Parquet decode on x86-64: **3.77x** faster.
+- Parquet decode on x86-64: **4.04x** faster.
 - Large vector returns, nested forks and high-cardinality group-by miss their targets on all three hosts (Active WIP).
 
 **Host profiles:**
@@ -388,55 +388,55 @@ Active WIP marks a miss against the Linux scaling targets in [`floors.json`](../
 For Apple ARM64 those targets are only a reference, because macOS may mix performance and efficiency cores.
 
 - **Parallel fold, compute-bound (`par_pfold`):**
-  - x86-64: **8.07x**
+  - x86-64: **8.08x**
   - Linux ARM64: **7.69x**
   - Apple ARM64: **7.60x**
 - **List map, compute-bound (`par_pmap_compute`):**
-  - x86-64: **7.79x**
+  - x86-64: **7.81x**
   - Linux ARM64: **6.74x**
   - Apple ARM64: **7.48x**
 - **Vector map, compute-bound (`par_pmap_vec_compute`):**
-  - x86-64: **7.91x**
+  - x86-64: **7.80x**
   - Linux ARM64: **5.14x**
   - Apple ARM64: **7.54x**
 - **Eight-way fork (`par_let_flat_8`):**
-  - x86-64: **7.85x**
+  - x86-64: **7.88x**
   - Linux ARM64: **5.14x**
   - Apple ARM64: **7.54x**
 - **Actor request and reply (`acr_worker_throughput`):**
-  - x86-64: **6.96x**
+  - x86-64: **7.03x**
   - Linux ARM64: **7.67x**
   - Apple ARM64: **6.96x**
 - **AlienDB 32-shard scan (`db_multi_shard`):**
-  - x86-64: **7.56x**
+  - x86-64: **7.44x**
   - Linux ARM64: **7.08x**
   - Apple ARM64: **5.85x**
 - **Parquet Snappy decode (`parquet_par_read`):**
-  - x86-64: **3.77x**
+  - x86-64: **4.04x**
   - Linux ARM64: **4.23x**
   - Apple ARM64: **3.85x**
 - **AlienDW filtered aggregate (`dw_q1`):**
-  - x86-64: **3.86x**
+  - x86-64: **3.51x**
   - Linux ARM64: **3.83x**
   - Apple ARM64: **2.18x** (Active WIP)
 - **AlienDW 64-key group-by (`dw_q2`):**
-  - x86-64: **5.85x**
+  - x86-64: **5.30x**
   - Linux ARM64: **5.03x**
   - Apple ARM64: **3.83x**
 - **AlienDW star join (`dw_q4`):**
-  - x86-64: **3.21x** (Active WIP)
+  - x86-64: **3.07x** (Active WIP)
   - Linux ARM64: **2.63x** (Active WIP)
   - Apple ARM64: **3.62x**
 - **AlienDW 50,000-key group-by with Top-20 (`dw_q3`):**
-  - x86-64: **2.82x** (Active WIP)
+  - x86-64: **3.06x** (Active WIP)
   - Linux ARM64: **2.03x** (Active WIP)
   - Apple ARM64: **1.20x** (Active WIP)
 - **Nested four-by-two fork (`par_let_nested_4x2`):**
-  - x86-64: **3.97x** (Active WIP)
+  - x86-64: **4.00x** (Active WIP)
   - Linux ARM64: **4.00x** (Active WIP)
   - Apple ARM64: **3.72x** (Active WIP)
 - **512 KiB vector returns (`par_pmap_vec_large_ret`):**
-  - x86-64: **2.38x** (Active WIP)
+  - x86-64: **2.56x** (Active WIP)
   - Linux ARM64: **1.70x** (Active WIP)
   - Apple ARM64: **2.10x** (Active WIP)
 
@@ -501,7 +501,9 @@ The application suite times different jobs from the multicore suite. Its eight-w
 - The multicore suite uses medians of seven repetitions. The ARM64 application suite uses medians of 21 trials.
 - x86-64 runs were confined to distinct physical cores. The ARM64 files record neither CPU placement nor active threads.
 - Linux ARM64 was noisier: 9 of its 39 medians exceed the fastest repetition by over 8%, versus none on the other hosts.
-- The x86-64 run failed its own check because `dw_q3` missed the four-worker floor then in force ([details](../bench/multicore/README.md#recorded-run)).
+- The [x86-64 run](../bench/multicore/README.md#recorded-run) passed all 26 regression floors. Some of those floors are less demanding than the scaling targets.
+  - `dw_q3` reached **1.76x** at four workers, above its `1.53x` floor but below its `2.20x` target. At eight workers, its batch timings varied widely (upper quartile `1.87x` the lower quartile).
+  - The 512 KiB vector-return workload uses deferred copying, not the zero-copy path for returns of at least 1 MiB. Its eight-worker speedup remains below the `3.50x` target.
 - The ARM64 runs predate the current [result handoff](internals.md#zero-copy-borrowed-fork-join-parallelism), so vector-return rows need a rerun (Active WIP).
 - We omit the ARM64 application suite's `pfold` and Linux `db_pk` ratios. At **11x** to **27x** they far exceed the worker count, so they do not measure scaling alone.
 
@@ -1719,20 +1721,36 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
   measuring `0.990x-1.004x` on 3-block interleaved H100 BF16 ABBA across W1-W4 and `0.986x` on H100 FP8 W1
   against the pinned pre-port CUDA C++ binary (full multi-arm PyTorch/torchao JSON refresh tracked as
   follow-up).
-- **Zero-Cost OpenTelemetry ([`otel.md`](otel.md),
-  [`bench/otel/results.json`](../bench/otel/results.json)):** `#1` vs C++ and Go on `--no-otel` disabled
-  path (**1.79 ns/op**, `0 B` binary delta), SDK-disabled (**0.70 ns/span**, **2.47x** C++), active
-  AlwaysOff span (**7.00 ns/span**, `0 B` heap), lossless 1M 1T ring (**331.1 ns/span**, **1.10x** C++ /
-  **1.88x** Go), lossless 8T 3a-sweep (**40.1 ns/span** at `p=320`, tying C++ `40.4 ns/span` and **1.75x**
-  Go `70.4 ns/span` at `p=560`), saturated ring (**75.2 ns/span**, **1.18x** C++ / **2.19x** Go),
-  OTLP/Protobuf v1.3.2 512-span batch encode (**23.11 us/b** byte-identical SHA-256, **1.21x** C++
-  `27.92 us/b` / **2.78x** Go `64.26 us/b`), and HTTP/1.1 throughput across all three modes (**433.3k** off
-  = **1.18x** C++, **409.0k** 1% = **1.21x** C++ / `+5.62%` delta, **387.2k req/s** 100% = **1.07x** C++ /
-  **2.02x** Go); beats Go on W7a RSS (**89.1 MiB** = **3.13x** lower than Go `279.1 MiB`), W7b RSS (**30.3
-  MiB** vs Go `34.6 MiB`), and W7b resume (**639.9 ns** = **1.25x** Go `798.9 ns`), with proven ceilings on
-  W4 (**184.5 ns/op**, **1.51x** Go, vs C++ `150.9 ns/op`, mandatory header-injection re-validation +
-  immutability) and W7 vs single-threaded C++20 stackless coroutines, backed by **214** public (**249**
-  total) Lean 4 proofs (`make verify-otel`).
+- **OpenTelemetry ([guide](otel.md), [full results](../bench/otel/README.md),
+  [`results.json`](../bench/otel/results.json); median of 5 runs):**
+  - **Disabled tracing:** `1.14x` faster than C++ and `1.15x` faster than Go, tied with Rust.
+  - **Disabled binary-size delta:** `0 B`.
+  - **SDK disabled:** `1.20x` faster than C++ and `2.25x` faster than Go. Alien's earlier `0.70 ns/span` did not
+    reproduce; it now measures `1.73` (Active WIP).
+  - **Sampled out:** `1.15x` faster than C++. The `1.03x` lead over Go is too close to call.
+  - **Lossless, one producer:** `1.37x` faster than Go. The `1.02x` lead over C++ is too close to call.
+  - **Lossless, eight producers:** `1.42x` faster than Go, each at its own fastest lossless pace. The `1.02x` lead
+    over C++ is too close to call.
+  - **Matched load, eight producers:** Alien and C++ kept up in all five trials. Go dropped spans in four of five,
+    so it has no valid timing.
+  - **Full ring:** `1.16x` faster than C++ and `2.00x` faster than Go.
+  - **W3C round trip (Active WIP):** `1.3%` slower than C++ and `1.76x` faster than Go.
+  - **OTLP batch encode:** `1.66x` faster than C++ and `4.00x` faster than Go. C++ took `37.03 us`, up from `27.92`
+    in the previous capture; against that figure the lead is `1.25x`.
+  - **HTTP throughput, tracing off:** `1.34x` C++ and `2.03x` Go.
+  - **HTTP throughput, 1% sampling:** `1.11x` C++ and `1.74x` Go.
+  - **HTTP throughput, 100% sampling:** `1.66x` Go. The `1.046x` lead over C++ is just below the `1.05x` clear-win threshold.
+  - **HTTP p50 (Active WIP):** higher than C++ in all three modes.
+  - **HTTP p99 at 100% sampling (Active WIP):** higher than C++.
+  - **Parked-actor memory:** `3.81x` less than Go.
+  - **Actor wake time (Active WIP):** `1.09x` faster than Go in this run, but slower than Go's previous result.
+  - **Open-span total memory:** `1.14x` less than Go.
+  - **Open-span added memory (Active WIP):** `3.02 KiB` per span vs `2.79 KiB` for Go.
+  - **Open-span resume time:** `1.24x` faster than Go.
+  - **Lean 4 proofs:** **214** public (**249** total), checked by `make verify-otel`.
+  - **Slower rivals:** many C++ and Go results are 16-66% slower than in the previous capture. The previous C++ HTTP
+    throughput was above Alien's current result in all three modes ([prior figures](../bench/otel/README.md#how-to-read-this-run)).
+  - **CPU budget:** the HTTP server and load generator each had 8 logical CPUs (4 physical cores with SMT).
 
 ### Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW
 
@@ -2020,11 +2038,26 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - `net-broker-admit` (`S0..S1` O(1) hash-map request and name-gate admission, `-O2`): **440.27 ns** p50 (`535.01 ns` p99) vs C11 `620.64 ns` (**1.41x**) and structural-sharing `Rc<HashMap>` Rust `984.48 ns` (**2.24x**).
     - Comparative AlienNet v3 suites (fail-closed 3-round median pinned runs; [`bench/os_net/results.json`](../bench/os_net/results.json), [Suite README](../bench/os_net/README.md); 12 optional rival baselines unavailable on capture host, including `lwIP`, `smoltcp`, `rust_httparse`, `rust_h2`, `go_x_net_http2`, `rust_h3`, `mbedTLS`, and `rustls`):
       - Userspace IPv4/TCP ring on pre-accepted `WireRing` slot (`64 / 1,220 B`, live authority refresh, RFC 5961 + RX copy + 40 B ACK): **10.02M / 10.09M seg/s** (`0.060 / 0.060 us` p50, **11,744.7 MiB/s** at 1,220 B; optional `lwIP` / `smoltcp` unavailable on capture host).
-      - In-broker provenance loopback (`SINK=8`, identical general `key56` + `qb + plen <= 65536` steady-state fast path + payload copy across Alien, C11, and Rust, `20,000` ops = 2,000 x 10 batched): **51.47M msg/s** at 1,220 B (**59,879.8 MiB/s**, `0.015 us` p50, **#1** over C11 `-O3` `46.85M` [**1.10x**] and Rust `-O3` `45.85M` [**1.12x**]) and **94.81M msg/s** at 64 B (`0.007 us` p50, **1.42x** Rust `-O3` `66.87M`; trails C11 `-O3` `96.91M`, `0.98x` against its out-of-line step and about `0.91x` with that step inlined as Alien's is, `Active WIP (optimization in progress)`).
+      - In-broker provenance loopback: 20,000 operations in ten batches of 2,000 (`SINK=8`). All arms use the same `key56` and `qb + plen <= 65536` fast path and copy the payload. Alien inlines its step; the ranked C11 and Rust binaries do not.
+        - 1,220 B: **51.47M msg/s** (`59,879.8 MiB/s`, `0.015 us` p50).
+          - **1.10x** vs C11 `-O3` (`46.85M msg/s`).
+          - **1.12x** vs Rust `-O3` (`45.85M msg/s`).
+        - 64 B: **94.81M msg/s** (`0.007 us` p50, Active WIP).
+          - **0.98x** vs C11 `-O3` (`96.91M msg/s`).
+          - **1.42x** vs Rust `-O3` (`66.87M msg/s`).
+        - [Separate 100-round check](../bench/os_net/results.json) with all steps inlined, using paired throughput ratios:
+          - 1,220 B vs C11: **1.06x**.
+          - 1,220 B vs Rust: **1.12x**.
+          - 64 B vs C11: **0.88x** (Active WIP).
+          - 64 B vs Rust: **1.39x**.
       - Matched HTTP/1.1 12-header codec **1.37M ops/s** (`0.601 us` p50, **11.37x** faster than Go `net/http` `120.5k ops/s`, **#1**).
       - Matched HTTP/1.1 12-header zero-alloc response span parser **3.92M ops/s** (`0.220 us` p50, `0.221 us` p99, **1.33x** faster than C11 `llhttp` `2.95M ops/s` / `0.291 us` p50 / `0.551 us` p99, **#1**).
       - Matched HTTP/2 12-header HPACK Huffman + 16 KiB DATA **394.3k ops/s** (**6,160.9 MiB/s**, `2.444 us` p50, **1.36x** faster than C11 `nghttp2` `290.0k ops/s` / `4,530.7 MiB/s`, **#1**).
-        - This capture predates the single-pass Huffman encoder. A separate build showed two timing clusters and a typical `1.25x` lead, not a new suite result.
+        - The ranked capture predates the single-pass Huffman encoder. A [separate check](../bench/os_net/README.md) ran 240 pinned, interleaved rounds on a shared host with the newer codec.
+          - Median paired throughput ratio: **1.38x** vs nghttp2. The ratio uses pairs, not the quotient of the two overall medians.
+          - Median paired p50 speedup: **1.39x**.
+          - Alien: `380.7k ops/s` median, with 64 rounds in the slow cluster.
+          - nghttp2: `269.4k ops/s` median, with 78 rounds in the slow cluster.
       - Standalone HTTP/3 + static non-Huffman QPACK `705.0k ops/s` (`11,015.2 MiB/s`, `1.252 us` p50, unranked vs `ls-qpack` Huffman+history `399.2k ops/s` / `2.384 us` p50).
       - Matched 16 KiB TLS 1.3 record seal-only **13,938.7 MiB/s** (`1.041 us` p50, **1.59x** faster than OpenSSL 3.5.10 BIO `8,767.3 MiB/s` / `1.743 us`, **#1**; wrapper `0.049 us`) and 16 KiB record seal + open **7,067.2 MiB/s** (`2.083 us` p50, **1.58x** faster than OpenSSL 3.5.10 BIO `4,485.7 MiB/s` / `3.405 us`, **#1**).
       - Matched live pure sans-I/O QUIC v1 1-RTT 1,200 B payload client-seal + advancing 4 B PN +
@@ -2282,16 +2315,16 @@ the 112 scientific and engineering suites live in
 </p>
 
 - **Language baselines (equal-suite geometric mean):**
-  - Fastest eligible native rival per workload: **2.116x** suite geomean (**2.142x** workload geomean). Alien leads on `34/34` suite averages and `159/161` workloads. See [the two trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
-    - [Network and archive round trips](../bench/netarch/README.md): Alien leads on five of six medians. TAR leads `libarchive` (`1.261x`); DNS trails C (`0.955x`, Active WIP).
-  - C and native command-line tools: **2.163x** (`34/34` suites, `147/149` workloads, `2.194x` workload geomean).
+  - Fastest eligible native rival per workload: **2.137x** suite geomean (**2.172x** workload geomean). Alien leads on `34/34` suite averages and `160/161` workload medians. See [the sparse matrix loss, DNS uncertainty and mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
+    - [Network and archive round trips](../bench/netarch/README.md): Alien leads on all six medians, but DNS beats C in only three of nine paired rounds (Active WIP).
+  - C and native command-line tools: **2.188x** (`34/34` suites, `148/149` workload medians, `2.231x` workload geomean).
     - The C group includes the [Bzip2 and XZ command-line tools](../bench/bzip2_xz/README.md). The [query suite](../bench/query/README.md) scores `2.105x` with exact hashes and `2.058x` when the faster valid GNU diff patch on `diff-20pct` is included.
-  - Rust `-O`: **2.292x** (`20/20` suites, `87/87` workloads, `2.447x` workload geomean).
-  - Go: **4.020x** (`32/32` suites, `140/140` workloads, `4.216x` workload geomean).
-  - Node V8: **12.252x** (`30/30` suites, `126/126` workloads, `12.843x` workload geomean).
+  - Rust `-O`: **2.330x** (`20/20` suites, `87/87` workloads, `2.466x` workload geomean).
+  - Go: **4.052x** (`32/32` suites, `140/140` workloads, `4.270x` workload geomean).
+  - Node V8: **12.324x** (`30/30` suites, `126/126` workloads, `12.935x` workload geomean).
     - The Wasm component uses wall time, including Node startup. It does not measure steady-state execution alone.
-  - Python and its libraries: **20.611x** across suites.
-    - Alien leads on `35/35` suite averages and `156/159` raw workload medians. The workload geometric mean is `15.343x`.
+  - Python and its libraries: **20.749x** across suites.
+    - Alien leads on `35/35` suite averages and `156/159` raw workload medians. The workload geometric mean is `15.497x`.
     - In [FFT and linear algebra](../bench/linalg_fft/README.md), Alien leads NumPy cleanly on `7/11` workloads. All four dense GEMMs remain Active WIP against OpenBLAS, including `gemm_256_8c`, a narrow lead treated as parity.
 - **Production library baselines:**
   - OpenSSL `3.5.9`: **1.56x** across 27 workloads.

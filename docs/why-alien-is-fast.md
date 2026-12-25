@@ -422,10 +422,12 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
       - **1.12x** vs Rust `-O3` (`45.85M msg/s`).
     - In-broker loopback 64 B: **94.81M msg/s**:
       - **1.42x** vs Rust `-O3` (`66.87M msg/s`).
-      - `0.98x` vs out-of-line C11 `-O3` (`96.91M msg/s`; about `0.91x` with the C11 step inlined, `Active WIP (optimization in progress)`).
+      - `0.98x` vs out-of-line C11 `-O3` (`96.91M msg/s`, Active WIP).
+      - `0.88x` vs inlined C11 in a [separate 100-round check](../bench/os_net/results.json) (Active WIP).
     - Matched HTTP/1.1 12-header codec: **1.37M ops/s** (**11.37x** faster than Go `net/http`, **#1**).
     - Matched HTTP/1.1 zero-alloc response span parse: **3.92M ops/s** (**1.33x** faster than C11 `llhttp`, **#1**).
-    - Matched HTTP/2 HPACK Huffman and 16 KiB DATA: **394.3k ops/s** (`1.36x` nghttp2). A later toolchain check typically measured `1.25x`. Both predate the single-pass Huffman encoder.
+    - Matched HTTP/2 HPACK Huffman and 16 KiB DATA: **394.3k ops/s** (`1.36x` nghttp2). This ranked result predates the single-pass Huffman encoder.
+      - A [separate check](../bench/os_net/results.json) with the single-pass encoder measured **1.38x** the throughput of nghttp2 (median paired ratio over 240 interleaved rounds).
     - Standalone HTTP/3 + static non-Huffman QPACK: `705.0k ops/s` (`11,015.2 MiB/s`, unranked vs `ls-qpack` Huffman+history `399.2k`).
     - Matched 16 KiB TLS 1.3 record seal-only: **13,938.7 MiB/s** (**1.59x** faster than OpenSSL `3.5.10` BIO, **#1**).
     - Matched 16 KiB TLS 1.3 record seal + open: **7,067.2 MiB/s** (**1.58x** faster than OpenSSL `3.5.10` BIO, **#1**).
@@ -599,9 +601,9 @@ Low-level compiler and kernel tuning normally stalls when subtle miscompilations
 
 ### Core benchmark gaps
 
-Alien leads on 34 of 34 suite averages in the [standard library summary](../bench/stdlib_summary.json), but not on every workload. These two of 161 comparisons trail the fastest eligible native rival and remain **Active WIP (optimization in progress)**. Ratios are rival time divided by Alien time; below `1.00x` means the rival is faster.
+Alien leads on 34 of 34 suite averages in the [standard library summary](../bench/stdlib_summary.json), but not on every workload. Of 161 comparisons, one trails the fastest eligible native rival by median time. A second has inconsistent results across paired rounds. Both remain **Active WIP (optimization in progress)**. Ratios are rival time divided by Alien time; below `1.00x` means the rival is faster.
 
-- [Network and archive round trips](../bench/netarch/README.md), DNS: `0.955x` vs C. The wall-time ranges overlap. Alien leads `libarchive` on TAR and both ZIP workloads.
+- [Network and archive round trips](../bench/netarch/README.md), DNS: `1.297x` by separate medians, but `0.983x` by median paired ratio. Alien beats C in only three of nine rounds. Alien leads `libarchive` on TAR and both ZIP workloads.
 - [Sparse matrix-vector multiplication](../bench/scicomp/README.md), eight cores: `0.820x` vs C with OpenMP.
 
 The aggregate uses each suite's selected metric. It does not always compare the same number of cores:
@@ -631,7 +633,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     **2.57x** OCaml), `DeltaBlue` (`6.12 ms`, **1.04x** C11 / **1.22x** C++ / **1.64x** Rust / **3.18x**
     OCaml), and `Richards` (`3.58 ms`, **1.02x** C11 / **1.04x** C++ / **2.09x** OCaml).
 - **[Cross-language benchmarks](../bench/xlang/README.md):** Each capture includes process startup and input reads.
-  - [Historical core workloads](../bench/xlang/results.json): Alien had the lowest median on all eight. The seven-round run used CPU 36 under high host load and predates later library changes.
+  - [Core workloads](../bench/xlang/results.json): Alien had the lowest median on all eight in seven rotated rounds on CPU 26. Base64 took `3.62 ms` vs `6.14 ms` for C.
   - [Unicode](../bench/xlang/results_unicode.json): Alien led ICU 67.1 on all six workloads with a **2.605x** geometric mean in 11 rounds on CPU 100.
   - [Frame decode](../bench/xlang/README.md#frame-decode-results): LZ4 JSON was near parity, and Zstandard trailed on JSON at all three levels (Active WIP).
 - **Irregular pointer-chasing and data-dependent indirect indices:**
@@ -1097,22 +1099,26 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     clear-win threshold; `1.17x` C `-O2` `405.37`], `parallel_batch` **49.38 ms** [`1.54x` C `-O2` `76.01`,
     `1.89x` Go `93.35`], `eval_symbolic` **10.65 ms** [`1.64x` C `-O2` `17.46`, `2.20x` Rust `23.46`,
     `2.79x` Go `29.76`], and `live_codegen` linked JIT **45.00 ms** [`1.24x` Node `55.81`]).
-  - **OpenTelemetry ([`bench/otel/results.json`](../bench/otel/results.json)):** Alien leads `#1` vs C++20
-    `-O3 -march=native` and Go on `w1` compile-time disabled (`1.79` vs C++ `2.04` / Go `2.05 ns/op`, `0 B`
-    binary delta), `w2a` SDK-disabled (`0.70` vs C++ `1.73` / Go `3.24 ns`), `w2b` AlwaysOff + W3C
-    propagation (`7.00` vs C++ `7.26` / Go `7.45 ns`, `0 B` heap), `w3a_1t` lossless 1M SPSC (`331.1` vs C++
-    `364.2` / Go `621.4 ns/span`), `w3a_8t` lossless 8T 3a-sweep (`40.1` vs C++ `40.4 ns/span` at `p=320`,
-    `1.75x` Go `70.4 ns/span` at `p=560`), `w3b_sat` saturated ring (`75.2` vs C++ `88.9` / Go `164.4 ns`),
-    `w5` 512-span OTLP/Protobuf v1.3.2 batch encode (`23.11` vs C++ `27.92` / Go `64.26 us/b`,
-    byte-identical SHA-256), and `w6` HTTP/1.1 throughput across all 3 modes (`433.3k` / `409.0k` /
-    `387.2k req/s` vs C++ `368.4k` / `339.0k` / `360.4k` and Go `208.6k` / `205.7k` / `191.9k`, `+5.62%` 1%
-    delta vs C++ `+7.98%`). Alien also beats Go on `w7a` 100k actor RSS (`89.1 MiB` / `0.90 KiB/actor` vs Go
-    `279.1 MiB`), `w7b` 10k open-span RSS (`30.3 MiB` vs Go `34.6 MiB`), and `w7b` resume (`639.9` vs Go
-    `798.9 ns`); `w4` W3C round-trip (`184.5` vs C++ `150.9 ns/op`, `1.51x` Go) is a proven
-    security-contract & immutability ceiling (`~52.6 ns/op` mandatory format re-validation), `w7a`/`w7b` vs
-    single-threaded C++20 stackless coroutines (`16.4 MiB` / `3.76 ns`, `12.2 MiB` / `48.5 ns`) reflect
-    preemptive actor scheduling vs raw coroutine handles, and `w6` 100% `p50`/`p99` + `w7a` wake latency vs
-    Go (`526.8` vs `301.7 ns`) remain **Active WIP (optimization in progress)**.
+  - **OpenTelemetry ([`bench/otel/results.json`](../bench/otel/results.json), median of 5 runs):**
+    - **Compile-time erasure:** disabled tracing adds `0 B` to the binary. The loop runs `1.14x` faster than C++ and
+      `1.15x` faster than Go, tied with Rust.
+    - **Single-buffer OTLP encoding:** `1.66x` faster than C++ and `4.00x` faster than Go, with byte-identical
+      output. C++ took `37.03 us`, up from `27.92` in the previous capture; against that figure the lead is `1.25x`.
+    - **Full ring:** `1.16x` faster than C++ and `2.00x` faster than Go.
+    - **Lossless spans:** `1.37x` faster than Go with one producer. The `1.02x` lead over C++ is too close to call.
+    - **Fully traced HTTP throughput:** `1.66x` Go. The `1.046x` lead over C++ is just below the `1.05x` clear-win threshold,
+      and C++ was faster in the previous capture than Alien is now.
+    - **Compact parked actors:** `3.81x` less memory than Go at 100,000 actors.
+    - **W3C round trip (Active WIP):** `1.3%` slower than C++ and `1.76x` faster than Go. Alien revalidates headers
+      before sending them. An earlier profile put that check at `~52.6 ns/op`.
+    - **HTTP p50 vs C++ (Active WIP):** higher in all three modes.
+    - **HTTP p99 vs C++ (Active WIP):** higher at 100% sampling.
+    - **Actor wake time vs Go (Active WIP):** `1.09x` faster in this run, but slower than Go's previous result.
+    - **Added memory per open span vs Go (Active WIP):** `3.02 KiB` vs `2.79 KiB`.
+    - **C++ coroutines:** use less memory and resume faster than Alien actors. They run on one thread without a
+      scheduler, mailboxes or per-actor heaps.
+    - **Reading the ratios:** many C++ and Go results are 16-66% slower than in the previous capture. See the
+      [full results and prior figures](../bench/otel/README.md#how-to-read-this-run).
   - **AWFY ([`bench/awfy/fairness_results.json`](../bench/awfy/fairness_results.json),
     `Active WIP (optimization in progress)`):** Alien leads **13/14** against both Clang 23.1.3 `-O3`
     (**1.744x** geomean; **11/11** classic **1.975x**; **7/7** scalar **1.535x**) and GCC 15.2.1 `-O3` (**1.663x** geomean;
@@ -1203,7 +1209,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
   - **Resolved (AlienNet v3 HTTP/1.1 span parse, HTTP/2 HPACK Huffman, TLS 1.3 16K seal / seal + open, QUIC
     v1 1-RTT, 1,220 B loopback & 9/9 `#1` AlienNet broker/S2 suite):** Flipped HTTP/1.1 span parse to **#1**
     (**3.92M ops/s**, **1.33x** `llhttp`), HTTP/2 HPACK Huffman + 16 KiB DATA to **#1** (**394.3k ops/s** /
-    **6,160.9 MiB/s**, **1.36x** `nghttp2`; typically `1.25x` in a later check, both before the single-pass Huffman refactor), TLS 1.3 16 KiB record seal / seal + open to **#1** (**13,938.7
+    **6,160.9 MiB/s**, **1.36x** `nghttp2`; `1.38x` median paired throughput in a separate single-pass Huffman check), TLS 1.3 16 KiB record seal / seal + open to **#1** (**13,938.7
     / 7,067.2 MiB/s**, **1.59x / 1.58x** OpenSSL 3.5.10 BIO), QUIC v1 1-RTT 1,200 B to **#1** (**2.07M
     ops/s** / **2,365.6 MiB/s**, **1.12x** OpenSSL 3.5.10 EVP with exact SHA-256 parity), 1,220 B in-broker
     loopback to **#1** (**51.47M msg/s** / **59,879.8 MiB/s** vs C11 `46.85M` [**1.10x**] and Rust `45.85M`
@@ -1211,8 +1217,8 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     ([`bench/alien_os/aliennet_results.json`](../bench/alien_os/aliennet_results.json)) to **#1** (**440.27
     ns** vs C11 `620.64 ns` [**1.41x**] and Rust `984.48 ns` [**2.24x**], completing **9/9 `#1` vs C11 and
     9/9 `#1` vs Rust**). Remaining **WIP (optimization in progress)**: AlienNet 20,000-op batched 64 B
-    loopback (`94.81M msg/s` = **1.42x** Rust `66.87M`, `0.98x` vs C11 `96.91M`, about
-    `0.91x` with the C11 step inlined), AlienFS hosted native ELF
+    loopback (`94.81M msg/s` = **1.42x** Rust `66.87M`, `0.98x` vs C11 `96.91M`,
+    `0.88x` with the C11 step inlined in a separate paired check), AlienFS hosted native ELF
     `.text` footprint targets (`footprint.{t0,t1,t1_enc}.{target_met,target_text_met}: false`) and Wasm32
     `T0` gz9 footprint target (`footprint.t0.target_gz_met: false` at `+12.37 KiB` vs `12 KiB`, while `t1` and
     `t1_enc` pass for `2/3` met), and Capstone quiet-window re-capture
