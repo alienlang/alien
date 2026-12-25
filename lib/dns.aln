@@ -1336,7 +1336,7 @@
                            ((fx> wlen 255) (values nil -1))
                            ((and (not (null c0)) (fx<= plen 7) (fx>= wlen 7)
                                  (fx<= (fx+ rstart 7) (string-length wire))
-                                 (let ((cw (as-str (box-slot c0 1))))
+                                 (let ((cw (dnsname-wire c0)))
                                    (and (fx= (string-length cw) wlen)
                                         (fx= (fxand (fxxor (bytes-u56-at cw 0) (bytes-u56-at wire rstart))
                                                     (fx- (fxshl 1 (fxshl plen 3)) 1)) 0))))
@@ -1603,29 +1603,31 @@
   ;; @opt-hot Single-copy RFC 1035 DnsName validator calling unboxed valid-owner-wire (zero trampoline).
   (def- (get-valid-owner a) ((nm a)) -> str
     (if (not (dnsname-p nm)) "" (let ((raw (box-slot nm 1))) (if (stringp raw) (valid-owner-wire (as-str raw)) ""))))
-  ;; Cold fallback for get-valid-rel when QNAME length is outside 8..24 B (keeps get-valid-rel call-free on fast path).
-  (def- get-valid-rel-cold ((w str) (i1 i64) (q0-w str)) -> str
-    (if (string-eq-at w i1 q0-w) w (valid-owner-wire w)))
-  ;; Out-of-line 1-label+q0 suffix validator (branchless u64 for 8..24B QNAMEs, cold tail fallback).
+  ;; Cold fallback for get-valid-rel when QNAME length is outside 16..24 B (2-arg so hot path stays frameless).
+  (def- get-valid-rel-cold ((w str) (q0-w str)) -> str
+    (let* ((wn (string-length w)) (ql (string-length q0-w)) (b0 (byte w 0)) (i1 (fx+ 1 b0)))
+      (if (and (fx> ql 0) (fx> b0 0) (fx<= b0 63) (fx= wn (fx+ i1 ql)) (string-eq-at w i1 q0-w))
+        w (valid-owner-wire w))))
+  ;; Out-of-line frameless 1-label+q0 suffix validator (short-circuit u64= for 16..24B QNAMEs, cold fallback).
   (def- (get-valid-rel a) ((nm a) (q0-w str)) -> str
-    (if (not (dnsname-p nm)) ""
+    (if (not (dnsname-p nm))
+      ""
       (let ((raw (box-slot nm 1)))
-        (if (not (stringp raw)) ""
-          (let* ((w (as-str raw)) (wn (string-length w)) (ql (string-length q0-w)))
-            (if (or (fx<= wn 0) (fx> wn 255)) ""
-              (let ((b0 (byte w 0)))
-                (if (and (fx> b0 0) (fx<= b0 63) (fx> ql 0) (fx= wn (fx+ (fx+ 1 b0) ql)))
-                  (let ((i1 (fx+ 1 b0)))
-                    (cond
-                      ((and (fx>= ql 16) (fx<= ql 24))
-                       (if (u64= (u64-or (u64-xor (bytes-u64-at w i1) (bytes-u64-at q0-w 0))
-                                         (u64-or (u64-xor (bytes-u64-at w (fx+ i1 8)) (bytes-u64-at q0-w 8))
-                                                 (u64-xor (bytes-u64-at w (fx- wn 8)) (bytes-u64-at q0-w (fx- ql 8))))) 0) w (valid-owner-wire w)))
-                      ((and (fx>= ql 8) (fx< ql 16))
-                       (if (u64= (u64-or (u64-xor (bytes-u64-at w i1) (bytes-u64-at q0-w 0))
-                                         (u64-xor (bytes-u64-at w (fx- wn 8)) (bytes-u64-at q0-w (fx- ql 8)))) 0) w (valid-owner-wire w)))
-                      (t (get-valid-rel-cold w i1 q0-w))))
-                  (valid-owner-wire w)))))))))
+        (if (not (stringp raw))
+          ""
+          (let* ((w (as-str raw))
+                 (wn (string-length w))
+                 (ql (string-length q0-w)))
+            (cond
+              ((or (fx<= wn 0) (fx> wn 255)) "")
+              ((and (fx>= ql 16) (fx<= ql 24))
+               (let ((b0 (byte w 0)))
+                 (if (and (fx> b0 0) (fx<= b0 63) (fx= wn (fx+ (fx+ 1 b0) ql))
+                          (u64= (bytes-u64-at w (fx- wn 8)) (bytes-u64-at q0-w (fx- ql 8)))
+                          (u64= (bytes-u64-at w (fx- wn 16)) (bytes-u64-at q0-w (fx- ql 16)))
+                          (u64= (bytes-u64-at w (fx- wn ql)) (bytes-u64-at q0-w 0)))
+                   w (valid-owner-wire w))))
+              (t (get-valid-rel-cold w q0-w))))))))
   ;; @opt-hot L1i-compact OPT (41) validator+emitter (shared 7B w0 push, 1x4B & 0-opt fast paths, cold multi/var-TLV).
   (def- (emit-opt-body a b) ((nm-raw a) (rd-raw b) (rtrc i64) (tt i64) (avail i64) (sb !strbuf)) -> !strbuf
     (let ((avail1 (fx- avail 11)))
@@ -1777,15 +1779,13 @@
                                                                               (strbuf-push-str! (strbuf-push-byte! s3 l1) a1)))))))
                                                 (t (let* ((pre2 (strbuf-len s2)) ((s3 !strbuf) (emit-txt-rare-cold 16 rd-raw avail1 s2)) (sl3 (strbuf-len s3)))
                                                      (if (fx< sl3 12) s3 (emit-plain-rrs tl (fx- (fx+ avail1 2) (fx- sl3 pre2)) fr1 q0-nm q0-w s3))))))))
-                                      (6 (let* ((last-rr (and (null tl) (fx= (fxand fr1 65535) 0)))
-                                                (pre2 (if last-rr 0 (strbuf-len s2)))
-                                                ((s3 !strbuf) (emit-soa-body rd-raw avail1 q0-nm q0-w s2)))
-                                           (if last-rr s3
-                                             (let ((sl3 (strbuf-len s3)))
-                                               (if (fx< sl3 12) s3 (emit-plain-rrs tl (fx- (fx+ avail1 2) (fx- sl3 pre2)) fr1 q0-nm q0-w s3))))))
                                       (else
-                                       (let* ((pre2 (strbuf-len s2)) ((s3 !strbuf) (emit-txt-rare-cold rt rd-raw avail1 s2)) (sl3 (strbuf-len s3)))
-                                         (if (fx< sl3 12) s3 (emit-plain-rrs tl (fx- (fx+ avail1 2) (fx- sl3 pre2)) fr1 q0-nm q0-w s3)))))))))))))))))))))
+                                       (let* ((pre2 (strbuf-len s2))
+                                              ((s3 !strbuf) (if (fx= rt 6) (emit-soa-body rd-raw avail1 q0-nm q0-w s2)
+                                                              (emit-txt-rare-cold rt rd-raw avail1 s2)))
+                                              (sl3 (strbuf-len s3)))
+                                         (if (or (fx< sl3 12) (and (null tl) (fx= (fxand fr1 65535) 0))) s3
+                                           (emit-plain-rrs tl (fx- (fx+ avail1 2) (fx- sl3 pre2)) fr1 q0-nm q0-w s3)))))))))))))))))))))
   ;; Single-pass validate+emit question loop returning linear !strbuf (strictly self-tail-recursive).
   (def- (emit-plain-qs a) ((xs a) (cnt-want i64) (cur-cap i64) (sb !strbuf)) -> !strbuf
     (let ((cnt (fxand cnt-want 65535)) (want (fxshr cnt-want 16)))
@@ -1831,10 +1831,10 @@
                           ((s1 !strbuf) (if q0-fast (put-be32 (strbuf-push-str! s0 q0-w) q0-qtqc)
                                           (emit-plain-qs qs-raw (fxshl qd 16) (fxor 12 (fxshl cap 24)) s0)))
                           (l1 (if q0-fast q0-nxt (strbuf-len s1))))
-                     (if (fx< l1 12) (strbuf-to-str s1)
+                     (if (fx< l1 12) (if (fx= l1 0) "" (dns-root-wire))
                        (let* (((s2 !strbuf) (if (and (fx= an 0) (null an-raw)) s1 (emit-plain-rrs an-raw (fx- cap l1) an q0-nm q0-w s1)))
                               (l2 (strbuf-len s2)))
-                         (if (fx< l2 12) (strbuf-to-str s2)
+                         (if (fx< l2 12) (if (fx= l2 0) "" (dns-root-wire))
                            (let* (((s3 !strbuf)
                                    (cond
                                      ((and (fx= ns 0) (null ns-raw)) s2)
@@ -1852,7 +1852,8 @@
                                      (t (emit-plain-rrs ns-raw (fx- cap l2) ns q0-nm q0-w s2))))
                                   (l3 (strbuf-len s3)))
                              (cond
-                               ((or (fx< l3 12) (and (fx= ar 0) (null ar-raw))) (strbuf-to-str s3))
+                               ((fx< l3 12) (if (fx= l3 0) "" (dns-root-wire)))
+                               ((and (fx= ar 0) (null ar-raw)) (strbuf-to-str s3))
                                ((and (fx= ar 1) (pairp ar-raw) (null (pair-tl ar-raw)) (dnsrr-p (pair-hd ar-raw)))
                                 (let* (((hv (vec str)) (cast (pair-hd ar-raw)))
                                        (rtrc-v (cast (vec-ref hv 2))) (tt-v (cast (vec-ref hv 3))))

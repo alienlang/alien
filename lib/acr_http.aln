@@ -887,63 +887,40 @@
             ((serve-response fd resp t head-p wr-tmo) cache)
             (t nil))))))
 
-  ;; Inline 7-byte SWAR visible non-space ASCII test [33..126]: proves both RFC 9112 non-CTL and zero OWS in one check.
-  (def- vis-nosp-word7-p ((w i64)) -> bool
-    (let ((high 36170086419038336))
-      (and (fx= (fxand w high) 0) (fx= (fxand (fx- (fxor w high) 9325100404908321) high) high)
-           (fx= (fxand (fx+ w 282578800148737) high) 0))))
-
-  ;; Inline 7-byte SWAR visible ASCII test [32..126] (private to acr_http for closed-world inlining in memo-extract-slow).
+  ;; Inline 7-byte SWAR visible ASCII test [32..126] (private to acr_http for closed-world inlining in conn-serve-memo).
   (def- vis-word7-p ((w i64)) -> bool
     (let ((high 36170086419038336))
       (and (fx= (fxand w high) 0) (fx= (fxand (fx- (fxor w high) 9042521604759584) high) high)
            (fx= (fxand (fx+ w 282578800148737) high) 0))))
 
   ;; Serve the first single-header-delta request after try-delta-step succeeds, then enter the unpacked memo loop.
-  (def- (conn-serve-delta-enter v !e u r) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
-                                           (rem-reqs i64) (nwire str) (nreq (map sym u)) (nhdrs HttpHeaders)
-                                           (memo DeltaMemo) (head-p bool) (want i64) (rd-tmo i64) (wr-tmo i64)
-                                           (cache WireCache) (cwire str) (cwlen i64) (cresp r))
-                                          -> sym (!io !actors !e)
-    (let* ((resp (handler (if (fx= 0 1) 'req nreq)))
-           (wlen (string-length nwire))
-           (suflen (at memo 3))
-           (wel (fx- wlen suflen))
-           (wtail7 (if (fx>= wel 7) (bytes-u56-at nwire (fx- wel 7)) -1)))
-      (if (and (not (null cresp)) (eq resp cresp))
-        (if-some (nw (__acr_rt_tcp_write fd cwire wr-tmo))
-          (if (fx= nw cwlen)
-            (conn-serve-memo fd handler cfg (fx- rem-reqs 1) nwire wlen wtail7 nreq nhdrs
-              (at memo 0) (at memo 1) (at memo 2) suflen (at memo 4) head-p want rd-tmo wr-tmo
-              cache cwire cwlen cresp)
-            'done)
-          'done)
-        (if-some (nc (serve-keep-alive-miss fd resp head-p wr-tmo cache))
-          (conn-serve-memo fd handler cfg (fx- rem-reqs 1) nwire wlen wtail7 nreq nhdrs
-            (at memo 0) (at memo 1) (at memo 2) suflen (at memo 4) head-p want rd-tmo wr-tmo
-            nc (at nc 3) (at nc 4) (if (eq head-p (at nc 5)) (at nc 7) nil))
-          'done))))
+  (def- (conn-serve-delta-enter v !e u) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
+                                         (rem-reqs i64) (nwire str) (nreq (map sym u)) (nhdrs HttpHeaders)
+                                         (memo DeltaMemo) (head-p bool) (want i64) (rd-tmo i64) (wr-tmo i64)
+                                         (cache WireCache))
+                                        -> sym (!io !actors !e)
+    (if-some (nc (serve-keep-alive fd handler (if (fx= 0 1) 'req nreq) head-p wr-tmo cache))
+      (let* ((wlen (string-length nwire))
+             (suflen (at memo 3))
+             (wel (fx- wlen suflen))
+             (wtail7 (if (fx>= wel 7) (bytes-u56-at nwire (fx- wel 7)) -1)))
+        (conn-serve-memo fd handler cfg (fx- rem-reqs 1) nwire wlen wtail7 nreq nhdrs
+          (at memo 0) (at memo 1) (at memo 2) suflen (at memo 4) head-p want rd-tmo wr-tmo
+          nc (at nc 3) (at nc 4) (if (eq head-p (at nc 5)) (at nc 7) nil)))
+      'done))
 
   ;; Cold fallback for conn-serve-memo when the inline 7-byte SWAR fast path sees OWS, obs-text, long values or CTLs.
   (def- memo-extract-slow ((chunk str) (vlo0 i64) (nel i64)) -> (? str)
-    (let ((vl (fx- nel vlo0)))
-      (if (not (cond
-                 ((fx<= vl 0) t)
-                 ((and (fx>= vl 8) (fx<= vl 14))
-                  (if (and (vis-word7-p (bytes-u56-at chunk vlo0))
-                           (vis-word7-p (bytes-u56-at chunk (fx- nel 7))))
-                    t (http-no-ctl-p chunk vlo0 nel)))
-                 ((and (fx<= vl 7) (fx>= nel 7) (vis-word7-p (bytes-u56-at chunk (fx- nel 7)))) t)
-                 (t (http-no-ctl-p chunk vlo0 nel))))
-        nil
-        (let* ((v1 (fx+ vlo0 1))
-               (vlo (if (and (fx< vlo0 nel) (fx<= (byte chunk vlo0) 32))
-                      (if (and (fx= (byte chunk vlo0) 32) (fx< v1 nel) (fx> (byte chunk v1) 32))
-                        v1 (http-trim-left chunk vlo0 nel))
-                      vlo0))
-               (vhi (if (and (fx> nel vlo) (fx<= (byte chunk (fx- nel 1)) 32))
-                      (http-trim-right chunk vlo nel) nel)))
-          (if (fx< vlo vhi) (sub chunk vlo vhi) "")))))
+    (if (and (fx> nel vlo0) (not (http-no-ctl-p chunk vlo0 nel)))
+      nil
+      (let* ((v1 (fx+ vlo0 1))
+             (vlo (if (and (fx< vlo0 nel) (fx<= (byte chunk vlo0) 32))
+                    (if (and (fx= (byte chunk vlo0) 32) (fx< v1 nel) (fx> (byte chunk v1) 32))
+                      v1 (http-trim-left chunk vlo0 nel))
+                    vlo0))
+             (vhi (if (and (fx> nel vlo) (fx<= (byte chunk (fx- nel 1)) 32))
+                    (http-trim-right chunk vlo nel) nel)))
+        (if (fx< vlo vhi) (sub chunk vlo vhi) ""))))
 
   ;; Unpacked direct keep-alive loop for single-header-delta GET/HEAD requests; runs handlers outside any arena so
   ;; large FBIP vectors keep in-place updates and fresh dynamic responses never trigger old-gen arena evacuation.
@@ -962,26 +939,37 @@
             ((fx= cn 0) 'eof)
             ((fx<= rem-reqs 1)
              (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache (make-prev-req (if (fx= 0 1) 'req req) wire)))
-            ((or (fx> cn 256) (fx< nel vlo0)
-                 (not (string-eq-at chunk nel suf)) (not (string-eq-at chunk 0 pre)))
-             (bind ((st i64) (nreq (map sym u)) (nhdrs HttpHeaders) (nmemo (? DeltaMemo)))
-                   (try-delta-step chunk wire req hdrs key)
-               (if (and (fx= st 2) (not (null nmemo)))
-                 (conn-serve-delta-enter fd handler cfg rem-reqs chunk nreq nhdrs nmemo head-p want rd-tmo wr-tmo
-                   cache cwire cwlen cresp)
-                 (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache (make-prev-req (if (fx= 0 1) 'req req) wire)))))
             (t
-             (let* ((has-t7 (fx>= nel 7))
-                    (tail7 (if has-t7 (bytes-u56-at chunk (fx- nel 7)) -1))
-                    (same-val
-                      (and (fx= cn wlen)
-                           (or (fx= vlo0 nel)
-                               (and (if (and has-t7 (fx>= wtail7 0))
-                                      (fx= tail7 wtail7)
-                                      (fx= (byte chunk (fx- nel 1)) (byte wire (fx- nel 1))))
-                                    (fx= (http-common-prefix-len chunk wire vlo0 nel) nel))))))
-               (if same-val
-                 (let ((resp (handler (if (fx= 0 1) 'req req))))
+             (let ((req-out
+                     (if (or (fx> cn 256) (fx< nel vlo0)
+                             (not (string-eq-at chunk nel suf)) (not (string-eq-at chunk 0 pre)))
+                       nil
+                       (let* ((has-t7 (fx>= nel 7))
+                              (tail7 (if has-t7 (bytes-u56-at chunk (fx- nel 7)) -1))
+                              (same-val
+                                (and (fx= cn wlen)
+                                     (or (fx= vlo0 nel)
+                                         (and (if (and has-t7 (fx>= wtail7 0))
+                                                (fx= tail7 wtail7)
+                                                (fx= (byte chunk (fx- nel 1)) (byte wire (fx- nel 1))))
+                                              (fx= (http-common-prefix-len chunk wire vlo0 nel) nel))))))
+                         (if same-val req
+                           (let* ((vl (fx- nel vlo0))
+                                  (val (if (and (fx> vl 0) (fx<= vl 8) has-t7 (vis-word7-p tail7)
+                                                (fx> (fxshr tail7 48) 32)
+                                                (let ((b0 (byte chunk vlo0))) (and (fx> b0 32) (fx<= b0 126))))
+                                         (sub chunk vlo0 nel)
+                                         (memo-extract-slow chunk vlo0 nel))))
+                             (if (null val) nil
+                               (map-put req ':headers (if (fx= 0 1) (get req ':headers) (map-put hdrs key val))))))))))
+               (if (null req-out)
+                 (bind ((st i64) (nreq (map sym u)) (nhdrs HttpHeaders) (nmemo (? DeltaMemo)))
+                       (try-delta-step chunk wire req hdrs key)
+                   (if (and (fx= st 2) (not (null nmemo)))
+                     (conn-serve-delta-enter fd handler cfg rem-reqs chunk nreq nhdrs nmemo head-p want rd-tmo wr-tmo
+                       cache)
+                     (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache (make-prev-req (if (fx= 0 1) 'req req) wire))))
+                 (let ((resp (handler (if (fx= 0 1) 'req req-out))))
                    (if (and (not (null cresp)) (eq resp cresp))
                      (if-some (nw (__acr_rt_tcp_write fd cwire wr-tmo))
                        (if (fx= nw cwlen)
@@ -993,38 +981,7 @@
                        (conn-serve-memo fd handler cfg (fx- rem-reqs 1) wire wlen wtail7 req hdrs
                          pre suf vlo0 suflen key head-p want rd-tmo wr-tmo
                          nc (at nc 3) (at nc 4) (if (eq head-p (at nc 5)) (at nc 7) nil))
-                       'done)))
-                 (let* ((vl (fx- nel vlo0))
-                        (val (cond
-                               ((and (fx>= vl 8) (fx<= vl 14) has-t7
-                                     (vis-nosp-word7-p (bytes-u56-at chunk vlo0))
-                                     (vis-nosp-word7-p tail7))
-                                (sub chunk vlo0 nel))
-                               ((and (fx> vl 0) (fx<= vl 7) has-t7 (vis-nosp-word7-p tail7))
-                                (sub chunk vlo0 nel))
-                               (t (memo-extract-slow chunk vlo0 nel)))))
-                   (if (null val)
-                     (bind ((st i64) (nreq (map sym u)) (nhdrs HttpHeaders) (nmemo (? DeltaMemo)))
-                           (try-delta-step chunk wire req hdrs key)
-                       (if (and (fx= st 2) (not (null nmemo)))
-                         (conn-serve-delta-enter fd handler cfg rem-reqs chunk nreq nhdrs nmemo head-p want rd-tmo wr-tmo
-                           cache cwire cwlen cresp)
-                         (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache (make-prev-req (if (fx= 0 1) 'req req) wire))))
-                     (let* ((nhdrs (map-put hdrs key val))
-                            (nreq (map-put req ':headers (if (fx= 0 1) (get req ':headers) nhdrs)))
-                            (resp (handler (if (fx= 0 1) 'req nreq))))
-                       (if (and (not (null cresp)) (eq resp cresp))
-                         (if-some (nw (__acr_rt_tcp_write fd cwire wr-tmo))
-                           (if (fx= nw cwlen)
-                             (conn-serve-memo fd handler cfg (fx- rem-reqs 1) wire wlen wtail7 req hdrs
-                               pre suf vlo0 suflen key head-p want rd-tmo wr-tmo cache cwire cwlen cresp)
-                             'done)
-                           'done)
-                         (if-some (nc (serve-keep-alive-miss fd resp head-p wr-tmo cache))
-                           (conn-serve-memo fd handler cfg (fx- rem-reqs 1) wire wlen wtail7 req hdrs
-                             pre suf vlo0 suflen key head-p want rd-tmo wr-tmo
-                             nc (at nc 3) (at nc 4) (if (eq head-p (at nc 5)) (at nc 7) nil))
-                           'done)))))))))))))
+                       'done)))))))))))
 
   ;; Direct keep-alive loop for byte-identical GET/HEAD requests; promotes to conn-serve-memo on a single non-framing
   ;; header delta, or falls back to conn-serve-loop on any other frame without opening an arena around user handlers.
@@ -1046,7 +1003,7 @@
                    (try-delta-step chunk wire req hdrs "")
                (if (and (fx= st 2) (not (null nmemo)))
                  (conn-serve-delta-enter fd handler cfg rem-reqs chunk nreq nhdrs nmemo head-p want rd-tmo wr-tmo
-                   cache cwire cwlen cresp)
+                   cache)
                  (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache (make-prev-req (if (fx= 0 1) 'req req) wire)))))
             (t
              (let ((resp (handler (if (fx= 0 1) 'req req))))
