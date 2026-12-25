@@ -1059,6 +1059,122 @@
        (capped-ok "heap-dense-128m-bloom" "134217728") (capped-ok "heap-dense-128m-ff32" "134217728")
        (capped-ok "heap-dense-128m-fullk" "134217728")))
 
+;; Build 4-column Q1 schema (ts i64, reg i32, amt f64, qty i32).
+(def- q1-schema () -> s/DwSchema
+  (th/schema-or-die "q1edge"
+    (list (s/make-dwcoldef "ts" (s/DwTsUs) nil)
+          (s/make-dwcoldef "reg" (s/DwI32) nil)
+          (s/make-dwcoldef "amt" (s/DwF64) nil)
+          (s/make-dwcoldef "qty" (s/DwI32) nil))
+    "q1 edge schema"))
+
+;; Build one Q1 chunk from explicit column vectors and optional amt NULL bitmap.
+(def- q1-mk-chunk ((n i64) (ts i64-vec) (reg i32-vec) (amt f64-vec) (abm (? i64-vec)) (qty i32-vec)) -> c/DwChunk
+  (c/make-dwchunk n
+    (s/dw-pvec-from-list (list (c/ChunkI64 ts nil) (c/ChunkI32 reg nil) (c/ChunkF64 amt abm) (c/ChunkI32 qty nil)))))
+
+;; Build one 19-row Q1 chunk with amounts [1.0, 1e16, 1.0 x 17] for tail-mask + Dekker rounding test.
+(def- q1-dekker-chunk ((reg i64)) -> c/DwChunk
+  (let* ((a0 (s/dw-make-f64-vec-mut 19 1.0))
+         (a1 (f64-vec-set a0 1 10000000000000000.0)))
+    (q1-mk-chunk 19 (i64-vec-make 19 100) (i32-vec-make 19 reg) a1 nil (i32-vec-make 19 1))))
+
+;; Build one 1-row Q1 chunk with a single amount for merge-overflow test.
+(def- q1-one-chunk ((ts i64) (reg i64) (amt f64) (qty i64)) -> c/DwChunk
+  (q1-mk-chunk 1 (i64-vec-make 1 ts) (i32-vec-make 1 reg) (s/dw-make-f64-vec 1 amt) nil (i32-vec-make 1 qty)))
+
+;; Check Q1 tuple equality including NaN-equals-NaN.
+(def- q1-res-eq ((a (tuple i64 f64 i64)) (b (tuple i64 f64 i64))) -> bool
+  (let ((sa (vec-ref a 1)) (sb (vec-ref b 1)))
+    (and (fx= (vec-ref a 0) (vec-ref b 0))
+         (fx= (vec-ref a 2) (vec-ref b 2))
+         (or (and (not (f64= sa sa)) (not (f64= sb sb))) (f64= sa sb)))))
+
+;; Test Q1 mutants: (a) negative dwchunk-rows, (b) 19-row tail-mask + Dekker rounding, (c) merge overflow -> NaN,
+;; (d) cross-stripe NULL/NaN/Inf fallback + signed i32 extrema + short mask tail + Q2 multi-stripe binary search.
+(def- test-q1-edge-mutants () -> bool !actors
+  (let* ((sc (q1-schema)) (empty-sbbf (i64-vec-make 0 0))
+         ;; (a) Negative dwchunk-rows (-1) terminates and returns count 0.
+         (ch1 (q1-one-chunk 100 1 5.0 2))
+         (st1 (c/dw-stripe-from-chunks empty-sbbf sc (pvec-push (pvec-empty) ch1) 0))
+         (ch-neg (c/make-dwchunk -1 (c/dwchunk-cols ch1)))
+         (st-neg (c/make-dwstripe 0 (pvec-push (pvec-empty) ch-neg) (c/dwstripe-zones st1)
+                                  (c/dwstripe-blooms st1) (c/dwstripe-dict-modes st1)))
+         (tbl-neg (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st-neg)))
+         (neg-t1 (ep/dw-par-q1 tbl-neg 0 1 2 3 0 200 1 1.0 1))
+         (neg-t2 (ep/dw-par-q1 tbl-neg 0 1 2 3 0 200 1 1.0 2))
+         (ok-a (and (fx= (vec-ref neg-t1 0) 0) (f64= (vec-ref neg-t1 1) 0.0) (fx= (vec-ref neg-t1 2) 0)
+                    (q1-res-eq neg-t1 neg-t2)))
+         ;; (b) Tail-mask len mod 32 in 17..24 + Dekker FastTwoSum: two 19-row chunks -> count 38, exact 2e16+36.
+         (dc (q1-dekker-chunk 1))
+         (st-dk (c/dw-stripe-from-chunks empty-sbbf sc (pvec-push (pvec-push (pvec-empty) dc) dc) 0))
+         (tbl-dk (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st-dk)))
+         (dk-t1 (ep/dw-par-q1 tbl-dk 0 1 2 3 0 200 1 0.5 1))
+         (dk-t2 (ep/dw-par-q1 tbl-dk 0 1 2 3 0 200 1 0.5 2))
+         (ok-b (and (fx= (vec-ref dk-t1 0) 38) (f64= (vec-ref dk-t1 1) 20000000000000036.0) (fx= (vec-ref dk-t1 2) 38)
+                    (q1-res-eq dk-t1 dk-t2)))
+         ;; (c) Merge overflow + finite-threshold overflow -> NaN at T=1 and T=2.
+         (ov-p (q1-one-chunk 100 1 1.7e308 1)) (ov-n (q1-one-chunk 100 1 -1.7e308 1))
+         (ov-chs (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) ov-p) ov-p) ov-n) ov-n) ov-n))
+         (st-ov (c/dw-stripe-from-chunks empty-sbbf sc ov-chs 0))
+         (tbl-ov (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st-ov)))
+         (ov-t1 (ep/dw-par-q1 tbl-ov 0 1 2 3 0 200 1 -1.75e308 1))
+         (ov-t2 (ep/dw-par-q1 tbl-ov 0 1 2 3 0 200 1 -1.75e308 2))
+         (ok-c (and (fx= (vec-ref ov-t1 0) 5) (not (f64= (vec-ref ov-t1 1) (vec-ref ov-t1 1))) (fx= (vec-ref ov-t1 2) 5)
+                    (q1-res-eq ov-t1 ov-t2)))
+         ;; (d) Cross-stripe worker range with NULL/NaN/Inf fallback + signed i32 extrema + short mask tail.
+         (i32-min -2147483648) (i32-max 2147483647)
+         (r0 (i32-vec-set (i32-vec-set (i32-vec-make 5 i32-max) 0 i32-min) 4 i32-min))
+         (a0 (f64-vec-set (s/dw-make-f64-vec-mut 5 2.5) 0 3.0))
+         (s0 (c/dw-stripe-from-chunks empty-sbbf sc
+               (pvec-push (pvec-push (pvec-empty) (q1-mk-chunk 5 (i64-vec-make 5 100) r0 a0 nil (i32-vec-make 5 1)))
+                          (q1-mk-chunk 5 (i64-vec-make 5 100) r0 a0 nil (i32-vec-make 5 2))) 0))
+         ;; Stripe 1: interior non-null i32-max finite (fast prefix before slow stripe 2).
+         (s1 (c/dw-stripe-from-chunks empty-sbbf sc
+               (pvec-push (pvec-push (pvec-empty) (q1-one-chunk 100 i32-max 10.0 3))
+                          (q1-one-chunk 100 i32-max 20.0 4)) 0))
+         ;; Stripe 2: NULL bitmap (bit 0 invalid, bit 1 valid +Inf, bit 2 valid 7.0) + NaN chunk.
+         (am2 (f64-vec-set (f64-vec-set (s/dw-make-f64-vec-mut 3 7.0) 0 99.0) 1 (f64/ 1.0 0.0)))
+         (ch2a (q1-mk-chunk 3 (i64-vec-make 3 100) (i32-vec-make 3 i32-max) am2 (i64-vec-make 1 6) (i32-vec-make 3 5)))
+         (ch2b (q1-one-chunk 100 i32-min (f64/ 0.0 0.0) 1))
+         (s2 (c/dw-stripe-from-chunks empty-sbbf sc (pvec-push (pvec-push (pvec-empty) ch2a) ch2b) 0))
+         ;; Stripe 3: boundary ts (50..250) with short 11-row mask tail + Stripe 4 pruned + Stripe 5 interior.
+         (ts3 (i64-vec-set (i64-vec-set (i64-vec-make 11 100) 0 50) 10 250))
+         (s3 (c/dw-stripe-from-chunks empty-sbbf sc
+               (pvec-push (pvec-empty) (q1-mk-chunk 11 ts3 (i32-vec-make 11 i32-max)
+                                                   (s/dw-make-f64-vec 11 1.5) nil (i32-vec-make 11 1))) 0))
+         (s4 (c/dw-stripe-from-chunks empty-sbbf sc (pvec-push (pvec-empty) (q1-one-chunk 999 i32-max 5.0 1)) 0))
+         (s5 (c/dw-stripe-from-chunks empty-sbbf sc
+               (pvec-push (pvec-push (pvec-empty) (q1-one-chunk 100 i32-max 4.0 2))
+                          (q1-one-chunk 100 i32-min 8.0 3)) 0))
+         (tbl-d (c/dw-table-from-stripes sc
+                  (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) s0) s1) s2) s3) s4) s5)))
+         ;; Query I32_MIN (hits NaN in stripe 2 + short tail in stripe 0 + interior in stripe 5).
+         (mn-1 (ep/dw-par-q1 tbl-d 0 1 2 3 80 200 i32-min 1.0 1))
+         (mn-2 (ep/dw-par-q1 tbl-d 0 1 2 3 80 200 i32-min 1.0 2))
+         (mn-4 (ep/dw-par-q1 tbl-d 0 1 2 3 80 200 i32-min 1.0 4))
+         ;; Query I32_MAX (hits fast stripes 0,1 -> NULL/+Inf stripe 2 -> boundary stripe 3 -> interior stripe 5).
+         (mx-1 (ep/dw-par-q1 tbl-d 0 1 2 3 80 200 i32-max 1.0 1))
+         (mx-2 (ep/dw-par-q1 tbl-d 0 1 2 3 80 200 i32-max 1.0 2))
+         (mx-4 (ep/dw-par-q1 tbl-d 0 1 2 3 80 200 i32-max 1.0 4))
+         ;; Out-of-i32-range reg-v must return empty.
+         (oob-1 (ep/dw-par-q1 tbl-d 0 1 2 3 80 200 2147483648 1.0 2))
+         ;; Multi-stripe Q2 binary-search parity across T=1, 2, 4.
+         (q2-1 (ep/dw-par-q2 tbl-d 3 2 8 1))
+         (q2-2 (ep/dw-par-q2 tbl-d 3 2 8 2))
+         (q2-4 (ep/dw-par-q2 tbl-d 3 2 8 4))
+         (ok-q2 (and (fx= (i64-vec-ref (car q2-1) 1) (i64-vec-ref (car q2-2) 1))
+                     (fx= (i64-vec-ref (car q2-1) 1) (i64-vec-ref (car q2-4) 1))
+                     (fx= (i64-vec-ref (car q2-1) 2) (i64-vec-ref (car q2-4) 2))
+                     (fx= (i64-vec-ref (car q2-1) 5) (i64-vec-ref (car q2-4) 5))))
+         (ok-d (and (fx= (vec-ref mn-1 0) 6) (not (f64= (vec-ref mn-1 1) (vec-ref mn-1 1)))
+                    (q1-res-eq mn-1 mn-2) (q1-res-eq mn-1 mn-4)
+                    (fx= (vec-ref mx-1 0) 20) (f64= (vec-ref mx-1 1) (f64/ 1.0 0.0))
+                    (q1-res-eq mx-1 mx-2) (q1-res-eq mx-1 mx-4)
+                    (fx= (vec-ref oob-1 0) 0) (f64= (vec-ref oob-1 1) 0.0) (fx= (vec-ref oob-1 2) 0)
+                    ok-q2)))
+    (and ok-a ok-b ok-c ok-d)))
+
 ;; Run fresh-process bounded-worker checks for w=2 and w=3.
 (def- test-threads () -> bool (!io !exec)
   (and (subproc-ok "threads-w2" "268435456" "THR_OK")
@@ -1145,19 +1261,20 @@
          (large-k (test-large-k sbbf cfg))
          (stripes (test-stripes sbbf cfg))
          (threads (test-threads))
+         (q1-edges (test-q1-edge-mutants))
          ;; 12. Nullable chunks of one, several and partial windows, then under a capped heap.
          (nulls (and (nulls-ok 72 2048 268435456 (widths)) (nulls-ok 30 6000 268435456 (widths))
                      (nulls-ok 72 2048 8388608 (widths)) (nulls-ok 30 6000 8388608 (widths))
                      (nulls-ok 30 6000 1048576 (widths)) (test-heap)))
          (all-ok (and ok-empty ok-sm ok-md ok-few ok-neg ok-t2 ok-t2-ovf ok-hi ok-negk
                       ok-bigk ok-ns many top tiles groups q4-lut specials config wrap limits
-                      large-k stripes threads nulls)))
+                      large-k stripes threads q1-edges nulls)))
     (print "empty=" ok-empty " sm=" ok-sm " md=" ok-md " few=" ok-few
            " neg=" ok-neg " t2=" ok-t2 " t2_ovf=" ok-t2-ovf " hi=" ok-hi " negk=" ok-negk
            " bigk=" ok-bigk " nostrict=" ok-ns " many=" many " top=" top " tiles=" tiles
            " groups=" groups " q4_lut=" q4-lut " specials=" specials " config=" config
            " wrap=" wrap " limits=" limits " large_k=" large-k " stripes=" stripes
-           " threads=" threads " nulls=" nulls)
+           " threads=" threads " q1_edges=" q1-edges " nulls=" nulls)
     (if all-ok
       (progn (print "DW_PAR_Q3_OK ALL_TESTS_PASSED") 0)
       (error "DW_PAR_Q3_FAIL"))))

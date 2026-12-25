@@ -765,6 +765,20 @@
   (def db-col-sum-i64 ((seg ColSegment)) -> (res/Result (pair i64 i64) dbt/DbErr)
     (let ((vals (colsegment-i64s seg))) (col-sum-checked-loop vals (colsegment-valid seg) 0 (i64-vec-len vals) 0 0)))
 
+  ;; @opt-hot Filtered checked sum+count for thresh >= 0 (v >= 0 -> no underflow possible, single overflow guard, guarded versioned hot loop).
+  (def- col-sum-ge-pos ((vals i64-vec) (valid i64-vec) (i i64) (n i64) (thresh i64) (acc i64) (cnt i64))
+                       -> (res/Result (pair i64 i64) dbt/DbErr)
+    (cond
+      ((fx>= i n) (res/Ok (cons acc cnt)))
+      ((fx= (i64-vec-ref valid i) 1)
+       (let ((v (i64-vec-ref vals i)))
+         (if (fx>= v thresh)
+           (if (fx> acc (fx- 1152921504606846975 v))
+             (dbt/db-err-range "i61 addition overflow")
+             (col-sum-ge-pos vals valid (fx+ i 1) n thresh (fx+ acc v) (fx+ cnt 1)))
+           (col-sum-ge-pos vals valid (fx+ i 1) n thresh acc cnt))))
+      (t (col-sum-ge-pos vals valid (fx+ i 1) n thresh acc cnt))))
+
   ;; @opt-hot Filtered checked sum+count of rows where column value >= threshold over packed i64-vec.
   (def- col-sum-ge-loop ((vals i64-vec) (valid i64-vec) (i i64) (n i64) (thresh i64) (acc i64) (cnt i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
     (cond
@@ -781,8 +795,10 @@
 
   ;; Compute checked (sum . count) for all non-null entries >= threshold in ColSegment.
   (def db-col-sum-where-ge ((seg ColSegment) (thresh i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
-    (let ((vals (colsegment-i64s seg)))
-      (col-sum-ge-loop vals (colsegment-valid seg) 0 (i64-vec-len vals) thresh 0 0)))
+    (let ((vals (colsegment-i64s seg)) (valid (colsegment-valid seg)))
+      (if (fx>= thresh 0)
+        (col-sum-ge-pos vals valid 0 (i64-vec-len vals) thresh 0 0)
+        (col-sum-ge-loop vals valid 0 (i64-vec-len vals) thresh 0 0))))
 
   ;; == 5. Transactions: Single-Writer Serializable & First-Committer-Wins SI ==
 

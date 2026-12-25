@@ -19,12 +19,6 @@
 
   ;; == 1. Canonical Chunk Slicing & Balanced Worker Ranges (W <= 64) ==
 
-  ;; Collect tagged (chunk . flag) pairs of one stripe into acc.
-  (def- collect-tagged-chunks ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (flag i64)
-                               (acc (pvec (pair c/DwChunk i64)))) -> (pvec (pair c/DwChunk i64))
-    (if (fx>= ci nc) acc
-      (collect-tagged-chunks chs (fx+ ci 1) nc flag (pvec-push acc (cons (pvec-ref chs ci) flag)))))
-
   ;; Collect chunks [ci..) of chs, then those of stripes [si..), into acc.
   (def- all-table-chunks ((stripes (pvec c/DwStripe)) (si i64) (chs (pvec c/DwChunk)) (ci i64)
                           (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
@@ -32,23 +26,6 @@
       ((fx< ci (pvec-len chs)) (all-table-chunks stripes si chs (fx+ ci 1) (pvec-push acc (pvec-ref chs ci))))
       ((fx>= si (pvec-len stripes)) acc)
       (t (all-table-chunks stripes (fx+ si 1) (c/dwstripe-chunks (pvec-ref stripes si)) 0 acc))))
-
-  ;; Collect Q1 surviving (chunk . flags) pairs across stripes: bit 0 = interior ts, bit 1 = no-nan amt.
-  (def- q1-surviving-chunks ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (ts-c i64) (reg-c i64)
-                             (amt-c i64) (t0 i64) (t1 i64) (reg-v i64) (min-amt f64)
-                             (acc (pvec (pair c/DwChunk i64)))) -> (pvec (pair c/DwChunk i64))
-    (if (fx>= si ns) acc
-      (let* ((st (pvec-ref stripes si)) (zms (c/dwstripe-zones st)) (zt (pvec-ref zms ts-c)) (za (pvec-ref zms amt-c))
-             (keep (and (c/dw-zone-may-match zt (c/ZmBetween) (s/DwValI64 t0) (s/DwValI64 t1))
-                        (c/dw-zone-may-match (pvec-ref zms reg-c) (c/ZmEq) (s/DwValI32 reg-v) (s/DwValNull))
-                        (c/dw-zone-may-match za (c/ZmGt) (s/DwValF64 min-amt) (s/DwValNull)))))
-        (if keep
-          (let* ((chs (c/dwstripe-chunks st))
-                 (fl (fxor (match zt ((c/IntZone mn mx nn nl _) (if (and (fx> nn 0) (fx= nl 0) (>= mn t0) (<= mx t1)) 1 0)) (_ 0))
-                           (match za ((c/FltZone _ _ _ nl nan-c _) (if (and (fx= nl 0) (fx= nan-c 0)) 2 0)) (_ 0)))))
-            (q1-surviving-chunks stripes (fx+ si 1) ns ts-c reg-c amt-c t0 t1 reg-v min-amt
-                                 (collect-tagged-chunks chs 0 (pvec-len chs) fl acc)))
-          (q1-surviving-chunks stripes (fx+ si 1) ns ts-c reg-c amt-c t0 t1 reg-v min-amt acc)))))
 
   ;; Build W balanced [start . end) chunk ranges covering [0..total) in ascending order.
   (def- make-worker-ranges ((total i64) (w i64) (i i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
@@ -82,27 +59,70 @@
                          (job-run f xs (fx+ (car rg) 0) (fx- (cdr rg) (car rg)) nil))
                        (make-worker-ranges n w 0 nil)))))))
 
-  ;; == 2. Parallel Q1 (Shares exec_agg Interior/Boundary TwoSum & SafeNeumaier Loops!) ==
+  ;; == 2. Parallel Q1 (Shares exec_agg AVX2-Mask Dekker TwoSum & SafeNeumaier Loops!) ==
 
-  ;; Compute per-chunk SafeNeumaier partials for chunks [ci..hi) via shared ea/dw-q1-eval-chunk.
-  (def- par-q1-worker-range ((chs (pvec (pair c/DwChunk i64))) (ci i64) (hi i64) (cfg ea/Q1Cfg)
-                             (acc (list (tuple i64 s/SafeNeumaier i64)))) -> (list (tuple i64 s/SafeNeumaier i64))
-    (if (fx>= ci hi) (reverse acc)
-      (let* ((pr (pvec-ref chs ci)) (fl (cdr pr))
-             (r (ea/dw-q1-eval-chunk (car pr) (not (fx= (fxand fl 1) 0)) (not (fx= (fxand fl 2) 0)) cfg)))
-        (par-q1-worker-range chs (fx+ ci 1) hi cfg (cons r acc)))))
+  ;; Fill flat vec backwards from reversed list xs[0..i] into out (0 pvec radix-tree overhead).
+  (def- (rev-list->vec a) ((xs (list a)) (i i64) (out (!vec a))) -> (vec a)
+    (if (or (null xs) (fx< i 0)) out (rev-list->vec (cdr xs) (fx- i 1) (vec-set out i (car xs)))))
 
-  ;; Fold all worker partial lists in ascending chunk order 0..M-1 (exact T=1 == T=W parity).
-  (def- fold-q1-workers ((ws (list (list (tuple i64 s/SafeNeumaier i64))))
-                         (ps (list (tuple i64 s/SafeNeumaier i64)))
-                         (cnt i64) (sn s/SafeNeumaier) (sq i64) (tnm str)) -> (tuple i64 f64 i64)
+  ;; Collect Q1 surviving (stripe, chunk-start, flags, za) tuples into a flat vec without flattening chunks.
+  (def- q1-surviving-stripes ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (ts-c i64) (reg-c i64)
+                              (amt-c i64) (t0 i64) (t1 i64) (reg-v i64) (min-amt f64) (tot i64) (k i64)
+                              (acc (list (tuple c/DwStripe i64 i64 c/DwZoneMap))))
+                             -> (pair (vec (tuple c/DwStripe i64 i64 c/DwZoneMap)) i64)
+    (if (fx>= si ns)
+      (at (vec (cons (if (null acc) (vec) (rev-list->vec acc (fx- k 1) (vec-make k (car acc)))) tot)) 0)
+      (let* ((st (pvec-ref stripes si)) (zms (c/dwstripe-zones st))
+             (zt (pvec-ref zms ts-c)) (za (pvec-ref zms amt-c))
+             (keep (and (c/dw-zone-may-match zt (c/ZmBetween) (s/DwValI64 t0) (s/DwValI64 t1))
+                        (c/dw-zone-may-match (pvec-ref zms reg-c) (c/ZmEq) (s/DwValI32 reg-v) (s/DwValNull))
+                        (c/dw-zone-may-match za (c/ZmGt) (s/DwValF64 min-amt) (s/DwValNull)))))
+        (if keep
+          (let* ((nc (pvec-len (c/dwstripe-chunks st)))
+                 (fl (fxor (match zt ((c/IntZone mn mx nn nl _) (if (and (fx> nn 0) (fx= nl 0) (>= mn t0) (<= mx t1)) 1 0)) (_ 0))
+                           (match za ((c/FltZone _ _ _ nl nan-c _) (if (and (fx= nl 0) (fx= nan-c 0)) 2 0)) (_ 0)))))
+            (if (fx> nc 0)
+              (q1-surviving-stripes stripes (fx+ si 1) ns ts-c reg-c amt-c t0 t1 reg-v min-amt
+                                    (fx+ tot nc) (fx+ k 1) (cons (vec st tot fl za) acc))
+              (q1-surviving-stripes stripes (fx+ si 1) ns ts-c reg-c amt-c t0 t1 reg-v min-amt tot k acc)))
+          (q1-surviving-stripes stripes (fx+ si 1) ns ts-c reg-c amt-c t0 t1 reg-v min-amt tot k acc)))))
+
+  ;; Binary search [lo..hi] for the surviving Q1 stripe containing global chunk index ci (O(log S)).
+  (def- q1-find-stripe ((sts (vec (tuple c/DwStripe i64 i64 c/DwZoneMap))) (lo i64) (hi i64) (ci i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fx+ lo (fxshr (fx+ (fx- hi lo) 1) 1))))
+        (if (fx<= (vec-ref (vec-ref sts mid) 1) ci)
+          (q1-find-stripe sts mid hi ci)
+          (q1-find-stripe sts lo (fx- mid 1) ci)))))
+
+  ;; Worker range driver packing fast chunk (sum, comp) pairs into out[0..2m), switching to ascending tail list on SafeNeumaier fallback.
+  (def- q1-range-fast ((sts (vec (tuple c/DwStripe i64 i64 c/DwZoneMap))) (si i64)
+                       (chs (pvec c/DwChunk)) (li i64) (fl i64) (za (? c/DwZoneMap)) (rem i64)
+                       (cfg ea/Q1Cfg) (cnt i64) (sq i64) (m i64) (out !f64-vec)
+                       (tail (list (tuple i64 s/SafeNeumaier i64))))
+                      -> (tuple i64 f64-vec i64 i64 (list (tuple i64 s/SafeNeumaier i64)))
     (cond
-      ((not (null ps))
-       (let* ((p0 (car ps)) (cc (vec-ref p0 0)))
-         (fold-q1-workers ws (cdr ps) (fx+ cnt cc) (if (fx> cc 0) (s/dw-sn-merge-ni sn (vec-ref p0 1) tnm) sn)
-                          (fx+ sq (vec-ref p0 2)) tnm)))
-      ((null ws) (let ((fv (s/dw-sn-finalize sn))) (vec cnt (if (null fv) 0.0 fv) sq)))
-      (t (fold-q1-workers (cdr ws) (car ws) cnt sn sq tnm))))
+      ((fx<= rem 0) (at (vec (vec cnt out m sq (reverse tail))) 0))
+      ((fx< li (pvec-len chs))
+       (let* ((r (ea/dw-q1-eval-chunk (pvec-ref chs li) (not (fx= (fxand fl 1) 0)) za cfg))
+              (cc (vec-ref r 0)) (rsn (vec-ref r 4)) (sq1 (vec-ref r 3)))
+         (cond
+           ((fx= cc 0)
+            (q1-range-fast sts si chs (fx+ li 1) fl za (fx- rem 1) cfg cnt (fx+ sq sq1) m out tail))
+           ((and (null tail) (null rsn))
+            (let* ((p (fxshl m 1))
+                   ((o1 !f64-vec) (f64-vec-set out p (vec-ref r 1)))
+                   ((o2 !f64-vec) (f64-vec-set o1 (fx+ p 1) (vec-ref r 2))))
+              (q1-range-fast sts si chs (fx+ li 1) fl za (fx- rem 1) cfg
+                             (fx+ cnt cc) (fx+ sq sq1) (fx+ m 1) o2 nil)))
+           (t
+            (let ((csn (if (null rsn) (s/make-safeneumaier (vec-ref r 1) (vec-ref r 2) 0 0 nil cc) rsn)))
+              (q1-range-fast sts si chs (fx+ li 1) fl za (fx- rem 1) cfg
+                             cnt sq m out (cons (vec cc csn sq1) tail)))))))
+      ((fx>= si (vec-len sts)) (at (vec (vec cnt out m sq (reverse tail))) 0))
+      (t (let ((e (vec-ref sts si)))
+           (q1-range-fast sts (fx+ si 1) (c/dwstripe-chunks (vec-ref e 0)) 0 (vec-ref e 2) (vec-ref e 3)
+                          rem cfg cnt sq m out tail)))))
 
   ;; Execute Q1 across W worker threads via pmap with exact T=1 == T=W ascending fold.
   (def dw-par-q1 ((tbl c/DwTable) (ts-c i64) (reg-c i64) (amt-c i64) (qty-c i64)
@@ -110,15 +130,21 @@
     (let ((w (cond ((fx< threads 1) 1) ((fx> threads 64) 64) (t threads))))
       (if (fx= w 1) (ea/dw-exec-q1-vectorized tbl ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt)
         (let* ((tnm (s/dwschema-name (c/dwtable-schema tbl))) (sts (c/dwtable-stripes tbl))
-               (chs (q1-surviving-chunks sts 0 (pvec-len sts) ts-c reg-c amt-c t0 t1 reg-v min-amt (pvec-empty)))
-               (nc (pvec-len chs)) (fast-min (and (f64= (f64- min-amt min-amt) 0.0) (not (f64= min-amt 0.0))))
-               (cfg (ea/make-q1cfg ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt fast-min tnm)))
+               (fast-min (and (f64= (f64- min-amt min-amt) 0.0) (not (f64= min-amt 0.0))))
+               (cfg (ea/make-q1cfg ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt fast-min tnm))
+               (sp (q1-surviving-stripes sts 0 (pvec-len sts) ts-c reg-c amt-c t0 t1 reg-v min-amt 0 0 nil))
+               (sst (car sp)) (ns (vec-len sst)) (nc (cdr sp)))
           (if (fx= nc 0) (vec 0 0.0 0)
-            (fold-q1-workers
-              (pmap (lambda ((rg (pair i64 i64))) -> (list (tuple i64 s/SafeNeumaier i64))
-                      (par-q1-worker-range chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) cfg nil))
+            (ea/dw-q1-fold-workers
+              (pmap (lambda ((rg (pair i64 i64)))
+                      -> (tuple i64 f64-vec i64 i64 (list (tuple i64 s/SafeNeumaier i64)))
+                      (let* ((lo (fx+ (car rg) 0)) (hi (fx+ (cdr rg) 0)) (n (fx- hi lo))
+                             (s0 (q1-find-stripe sst 0 (fx- ns 1) lo)) (e0 (vec-ref sst s0))
+                             (c0 (c/dwstripe-chunks (vec-ref e0 0))) (off0 (fx- lo (vec-ref e0 1))))
+                        (q1-range-fast sst (fx+ s0 1) c0 off0 (vec-ref e0 2) (vec-ref e0 3) n cfg 0 0 0
+                                       (s/dw-make-f64-vec-mut (fxshl n 1) 0.0) nil)))
                     (make-worker-ranges nc w 0 nil))
-              nil 0 (s/dw-sn-zero) 0 tnm))))))
+              tnm))))))
 
   ;; == 3. Parallel Q2 Low-Card DirectArray Group-By (Bounds & NULL-Bitmap Safe!) ==
 
@@ -137,14 +163,25 @@
     (if (null ps) (ea/dw-unpack-inter acc cap)
       (fold-inter (cdr ps) cap (par-merge-f64 acc (car ps) 0 (fxshl cap 1)))))
 
-  ;; Collect Q2 chunks tagged 1 when stripe zone map proves key in [0..cap-1] with 0 NULLs.
-  (def- q2-tagged-chunks ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (key-c i64) (cap i64)
-                          (acc (pvec (pair c/DwChunk i64)))) -> (pvec (pair c/DwChunk i64))
-    (if (fx>= si ns) acc
-      (let* ((st (pvec-ref stripes si)) (chs (c/dwstripe-chunks st)) (hi (fx- cap 1))
+  ;; Collect Q2 stripes as (stripe, chunk-start, ok) into a flat vec without flattening chunks; ok=1 proves key in [0..cap-1], 0 NULLs.
+  (def- q2-tagged-stripes ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (key-c i64) (cap i64) (tot i64) (k i64)
+                           (acc (list (tuple c/DwStripe i64 i64)))) -> (pair (vec (tuple c/DwStripe i64 i64)) i64)
+    (if (fx>= si ns)
+      (at (vec (cons (if (null acc) (vec) (rev-list->vec acc (fx- k 1) (vec-make k (car acc)))) tot)) 0)
+      (let* ((st (pvec-ref stripes si)) (nc (pvec-len (c/dwstripe-chunks st))) (hi (fx- cap 1))
              (ok (match (pvec-ref (c/dwstripe-zones st) key-c)
                    ((c/IntZone mn mx nn nl _) (if (and (fx> nn 0) (fx= nl 0) (>= mn 0) (<= mx hi)) 1 0)) (_ 0))))
-        (q2-tagged-chunks stripes (fx+ si 1) ns key-c cap (collect-tagged-chunks chs 0 (pvec-len chs) ok acc)))))
+        (if (fx> nc 0)
+          (q2-tagged-stripes stripes (fx+ si 1) ns key-c cap (fx+ tot nc) (fx+ k 1) (cons (vec st tot ok) acc))
+          (q2-tagged-stripes stripes (fx+ si 1) ns key-c cap tot k acc)))))
+
+  ;; Binary search [lo..hi] for the tagged Q2 stripe containing global chunk index ci (O(log S)).
+  (def- q2-find-stripe ((sts (vec (tuple c/DwStripe i64 i64))) (lo i64) (hi i64) (ci i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fx+ lo (fxshr (fx+ (fx- hi lo) 1) 1))))
+        (if (fx<= (vec-ref (vec-ref sts mid) 1) ci)
+          (q2-find-stripe sts mid hi ci)
+          (q2-find-stripe sts lo (fx- mid 1) ci)))))
 
   ;; Pure PTW-eligible single-pass interleaved Q2 worker leaf (exact for <= 2^52 rows).
   (def- pq2-leaf-inter ((kv i32-vec) (av f64-vec) (i i64) (n i64) (acc !f64-vec)) -> !f64-vec
@@ -169,20 +206,25 @@
            (pq2-leaf-chk kv kbm av abm (fx+ i 1) n cap acc))))
       (t (pq2-leaf-chk kv kbm av abm (fx+ i 1) n cap acc))))
 
-  ;; Worker range driver for Q2 using single interleaved !f64-vec (non-acyclic avoids 2x inlining).
-  (def- par-q2-worker-inter ((chs (pvec (pair c/DwChunk i64))) (ci i64) (hi i64) (key-c i64)
-                             (amt-c i64) (cap i64) (acc !f64-vec)) -> f64-vec
+  ;; Worker range driver for Q2 walking tagged stripes directly (compact 8-param loop avoids -O2 clone bloat).
+  (def- par-q2-worker-inter ((sts (vec (tuple c/DwStripe i64 i64))) (si i64)
+                             (chs (pvec c/DwChunk)) (li i64) (ok i64) (rem i64)
+                             (kac (tuple i64 i64 i64)) (acc !f64-vec)) -> f64-vec
     (cond
-      ((fx< (pvec-len chs) 0) (par-q2-worker-inter chs ci hi key-c amt-c cap acc))
-      ((fx>= ci hi) acc)
-      (t (let* ((pr (pvec-ref chs ci)) (ch (car pr)) (cols (c/dwchunk-cols ch))
-                (kc (pvec-ref cols key-c)) (ac (pvec-ref cols amt-c))
-                (kbm (c/dw-col-valid kc)) (abm (c/dw-col-valid ac))
-                (kv (match kc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
-                (av (match ac ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0)))) (nr (c/dwchunk-rows ch))
-                ((acc1 !f64-vec) (if (and (fx= (cdr pr) 1) (null kbm) (null abm))
-                                   (pq2-leaf-inter kv av 0 nr acc) (pq2-leaf-chk kv kbm av abm 0 nr cap acc))))
-           (par-q2-worker-inter chs (fx+ ci 1) hi key-c amt-c cap acc1)))))
+      ((fx< si -1) (par-q2-worker-inter sts si chs li ok rem kac acc))
+      ((fx<= rem 0) acc)
+      ((fx< li (pvec-len chs))
+       (let* ((ch (pvec-ref chs li)) (cols (c/dwchunk-cols ch))
+              (kc (pvec-ref cols (vec-ref kac 0))) (ac (pvec-ref cols (vec-ref kac 1)))
+              (kbm (c/dw-col-valid kc)) (abm (c/dw-col-valid ac))
+              (kv (match kc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
+              (av (match ac ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0)))) (nr (c/dwchunk-rows ch))
+              ((acc1 !f64-vec) (if (and (fx= ok 1) (null kbm) (null abm))
+                                 (pq2-leaf-inter kv av 0 nr acc) (pq2-leaf-chk kv kbm av abm 0 nr (vec-ref kac 2) acc))))
+         (par-q2-worker-inter sts si chs (fx+ li 1) ok (fx- rem 1) kac acc1)))
+      ((fx>= si (vec-len sts)) acc)
+      (t (let ((e (vec-ref sts si)))
+           (par-q2-worker-inter sts (fx+ si 1) (c/dwstripe-chunks (vec-ref e 0)) 0 (vec-ref e 2) rem kac acc)))))
 
   ;; Fold lane DirectArray partials in ascending lane order into ONE affine pair.
   (def- fold-q2-workers ((ps (list (pair i64-vec f64-vec))) (cap i64) (tc !i64-vec) (ts !f64-vec)) -> (pair i64-vec f64-vec)
@@ -192,12 +234,12 @@
         (fold-q2-workers (cdr ps) cap tc1 ts1))))
 
   ;; Cold single-fn i64 fallback for Q2 when total-rows > 2^52.
-  (def- pq2-i64-run ((chs (pvec (pair c/DwChunk i64))) (ci i64) (nc i64) (key-c i64) (amt-c i64) (cap i64)
+  (def- pq2-i64-run ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (key-c i64) (amt-c i64) (cap i64)
                      (kv i32-vec) (kbm (? i64-vec)) (av f64-vec) (abm (? i64-vec)) (i i64) (n i64)
                      (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
     (if (fx>= i n)
       (if (fx>= ci nc) (cons cnts sums)
-        (let* ((ch (car (pvec-ref chs ci))) (cols (c/dwchunk-cols ch)) (kc (pvec-ref cols key-c)) (ac (pvec-ref cols amt-c))
+        (let* ((ch (pvec-ref chs ci)) (cols (c/dwchunk-cols ch)) (kc (pvec-ref cols key-c)) (ac (pvec-ref cols amt-c))
                (nkv (match kc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
                (nav (match ac ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0)))))
           (pq2-i64-run chs (fx+ ci 1) nc key-c amt-c cap nkv (c/dw-col-valid kc) nav (c/dw-col-valid ac) 0
@@ -212,17 +254,23 @@
   ;; Private worker for parallel Q2 DirectArray group-by (opaque return avoids __fx cloning).
   (def- par-q2-impl ((tbl c/DwTable) (key-c i64) (amt-c i64) (cap i64) (threads i64)) -> (pair i64-vec f64-vec) (!actors)
     (let* ((w (cond ((fx< threads 1) 1) ((fx> threads 64) 64) (t threads))) (stripes (c/dwtable-stripes tbl))
-           (chs (q2-tagged-chunks stripes 0 (pvec-len stripes) key-c cap (pvec-empty))) (nc (pvec-len chs)))
+           (sp (q2-tagged-stripes stripes 0 (pvec-len stripes) key-c cap 0 0 nil))
+           (sts (car sp)) (ns (vec-len sts)) (nc (cdr sp)))
       (cond
         ((or (fx<= cap 0) (fx= nc 0))
          (let ((n (if (fx> cap 0) cap 0))) (at (vec (cons (i64-vec-make n 0) (s/dw-make-f64-vec n 0.0))) 0)))
         ((fx> (c/dwtable-total-rows tbl) 4503599627370496)
-         (pq2-i64-run chs 0 nc key-c amt-c cap (i32-vec-make 0 0) nil (s/dw-make-f64-vec 0 0.0) nil 0 0
-                      (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0)))
-        (t (let* ((n2 (fxshl cap 1))
+         (let ((chs (all-table-chunks stripes 0 (pvec-empty) 0 (pvec-empty))))
+           (pq2-i64-run chs 0 (pvec-len chs) key-c amt-c cap (i32-vec-make 0 0) nil
+                        (s/dw-make-f64-vec 0 0.0) nil 0 0 (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0))))
+        (t (let* ((n2 (fxshl cap 1)) (kac (vec key-c amt-c cap))
                   (ps (map-jobs w (lambda ((rg (pair i64 i64))) -> f64-vec
-                                    (par-q2-worker-inter chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c cap
-                                                         (s/dw-make-f64-vec-mut n2 0.0)))
+                                    (let* ((lo (fx+ (car rg) 0)) (hi (fx+ (cdr rg) 0))
+                                           (s0 (q2-find-stripe sts 0 (fx- ns 1) lo)) (e0 (vec-ref sts s0))
+                                           (c0 (c/dwstripe-chunks (vec-ref e0 0))))
+                                      (par-q2-worker-inter sts (fx+ s0 1) c0 (fx- lo (vec-ref e0 1))
+                                                           (vec-ref e0 2) (fx- hi lo) kac
+                                                           (s/dw-make-f64-vec-mut n2 0.0))))
                                 (lane-ranges nc tbl cap))))
              (if (and ps (null (cdr ps))) (ea/dw-unpack-inter (car ps) cap)
                (fold-inter ps cap (s/dw-make-f64-vec-mut n2 0.0))))))))
