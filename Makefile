@@ -2463,6 +2463,7 @@ PURE_ALN_GPU_RUN_SH = _pg_flags="$(PURE_ALN_GPU_FLAGS)"; if [ -n "$(PURE_ALN_GPU
 
 test-ml-cpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify $(if $(filter 1,$(ML_CAN_BUILD_ML_RT_LIB)),ml-runtime)
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) $(ML_TEST_SUITE)
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; build/alien-run --lib-dir lib --lib-dir bench/ml/xform --lib-dir tests/ml/xform tests/ml/xform/run_decode_xform_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	out=$$(build/alien --lib-dir lib -O1 --file tests/ml/llm/m15_model_detect_and_size_test.aln --run main 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
 	printf '%s\n' "$$out" | grep -v '^\[PASS\]' || true; \

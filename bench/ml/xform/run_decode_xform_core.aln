@@ -1,0 +1,306 @@
+;;; bench/ml/xform/run_decode_xform_core.aln -- Pure half of the KV-cache decode benchmark driver.
+;;; Settings and their checks, the schedule, the argument vector of every child, and the filter for displayed lines.
+;;; Compiles with --caps none. run_decode_xform.aln performs the effects.
+
+(module run_decode_xform_core
+  (export StrList StrMap script-name checkout-files setting-names Cli Help Bad Settings parse-args help-text
+          Plan plan-wt plan-data plan-out plan-iters plan-configs plan-pn-configs plan-skip-ref plan-python plan-bin
+          plan-lock plan-cuda-libs plan-for join tools-wanted Tools make-tools runs log-dir search-path children-env
+          gpu-env ref-argv compile-argv run-argv check-argv visible limit-admits output-admits)
+  (import result :as res)
+
+  (type StrList (list str))
+  (type StrMap (map str str))
+
+  ;; File name of the driver, for messages and for finding its checkout.
+  (def script-name () -> str "run_decode_xform.aln")
+
+  ;; Files that identify a checkout, relative to its root.
+  (def checkout-files () -> StrList
+    (list "bench/ml/xform/decode_ref_pt.py" "bench/ml/xform/bench_decode_xform.aln"))
+
+  ;; ---- Settings ----
+
+  ;; Every option with the environment variable of the same meaning.
+  (def- options () -> (list (pair str str))
+    (list (cons "--wt" "WT") (cons "--data" "DATA") (cons "--out" "OUT") (cons "--iters" "ITERS")
+          (cons "--configs" "CONFIGS") (cons "--pn-configs" "PN_CONFIGS") (cons "--skip-ref" "SKIP_REF")
+          (cons "--python3" "PYTHON3") (cons "--bin" "BIN") (cons "--lock" "LOCK") (cons "--cuda-libs" "CUDA_LIBS")))
+
+  ;; Prepend the variables of options to a list.
+  (def- add-variables ((known (list (pair str str))) (acc StrList)) -> StrList
+    (if (null known) acc (add-variables (cdr known) (cons (cdr (car known)) acc))))
+
+  ;; Environment variables that the driver reads.
+  (def setting-names () -> StrList
+    (add-variables (options) (list "PATH" "TMPDIR" "ALIEN_SCRIPT_PATH")))
+
+  ;; Result of a command line: a request for help, an error, or settings by variable name.
+  (data Cli (Help) (Bad (msg str)) (Settings (given StrMap)))
+
+  ;; Variable that an option sets, or nil for an unknown option.
+  (def- variable-of ((flag str) (known (list (pair str str)))) -> (? str)
+    (cond ((null known) nil)
+          ((equal (car (car known)) flag) (cdr (car known)))
+          (t (variable-of flag (cdr known)))))
+
+  ;; Collect "--name VALUE" and "--name=VALUE". An error anywhere wins over help.
+  (def- scan-args ((args StrList) (given StrMap) (wants-help bool)) -> Cli
+    (if (null args)
+      (if wants-help (Help) (Settings given))
+      (let* ((arg (car args))
+             (eq-at (string-find arg "=" 0))
+             (flag (if (fx< eq-at 0) arg (sub arg 0 eq-at)))
+             (variable (variable-of flag (options))))
+        (cond
+          ((or (equal arg "--help") (equal arg "-h")) (scan-args (cdr args) given t))
+          ((null variable) (Bad (cat "unknown argument " (format-sexp arg))))
+          ((has given variable) (Bad (cat "repeated option " flag)))
+          ((fx>= eq-at 0) (scan-args (cdr args) (put given variable (sub arg (fx+ eq-at 1) (len arg))) wants-help))
+          ((or (null (cdr args)) (string-eq-at (car (cdr args)) 0 "--")) (Bad (cat "missing value of " flag)))
+          (t (scan-args (cdr (cdr args)) (put given variable (car (cdr args))) wants-help))))))
+
+  ;; Parse the arguments after the program name.
+  (def parse-args ((args StrList)) -> Cli
+    (scan-args args (map) nil))
+
+  ;; Help text.
+  (def help-text () -> str
+    (cat "usage: " (script-name) " [--help] [--NAME VALUE | --NAME=VALUE]...\n\n"
+         "Benchmark KV-cache decode of the fused kernels on GPU 0: write PyTorch reference data, compile\n"
+         "bench_decode_xform.aln, run each config, and check the logits against the reference data.\n\n"
+         "An option wins over the environment variable in parentheses. An empty variable counts as unset.\n"
+         "TMP is $TMPDIR, or /tmp when that is unset. Empty entries of PATH are skipped; use . for the working\n"
+         "directory.\n\n"
+         "  --wt DIR          (WT) checkout with a built build/alien and build/alien-ml-rt; default: the one around\n"
+         "                    this script, the working directory or this program\n"
+         "  --data DIR        (DATA) reference data; default TMP/alien-swarm/s2-work/decode_data\n"
+         "  --out DIR         (OUT) logits, results and log.txt of each run; default TMP/alien-swarm/s2-work/decode_out;\n"
+         "                    no part of the path may be a symbolic link\n"
+         "  --iters N         (ITERS) timed iterations, 0 to 2147483647; default 30\n"
+         "  --configs LIST    (CONFIGS) blank-separated configs; default \"gpt2_16 gpt2_128 llama3_16 llama3_128\"\n"
+         "  --pn-configs LIST (PN_CONFIGS) configs to repeat with perturbed norms; default \"gpt2_16 llama3_16\";\n"
+         "                    a blank list disables these runs\n"
+         "  --skip-ref 0|1    (SKIP_REF) 1 reuses existing reference data; default 0\n"
+         "  --python3 PROGRAM (PYTHON3) Python with PyTorch; default TMP/torch_python\n"
+         "  --bin FILE        (BIN) compiled benchmark; default TMP/out_bin_s2_dec_bench\n"
+         "  --lock FILE       (LOCK) lock held while a child uses the GPU; default TMP/alien-swarm/gpu0.lock\n"
+         "  --cuda-libs DIR   (CUDA_LIBS) LD_LIBRARY_PATH of the children; default TMP/cuda_libs\n\n"
+         "exit status: 0 success; 1 a failed run, check or write; 2 a bad setting or missing tool; otherwise that of\n"
+         "the failed reference or compile step\n"))
+
+  ;; Checked settings. Paths can be passed to other programs without being taken for options.
+  (struct Plan (wt str) (data str) (out str) (iters str) (configs StrList) (pn-configs StrList) (skip-ref bool)
+               (python str) (bin str) (lock str) (cuda-libs str))
+
+  ;; Path below a directory.
+  (def join ((dir str) (rel str)) -> str
+    (if (fx= (byte dir (fx- (len dir) 1)) 47) (cat dir rel) (cat dir "/" rel)))
+
+  ;; Value of a setting: the option, else the variable unless empty, else the default.
+  (def- value-of ((given StrMap) (env StrMap) (name str) (default str)) -> str
+    (if (has given name)
+      (map-get-or given name "")
+      (let ((v (map-get-or env name ""))) (if (equal v "") default v))))
+
+  ;; Path that no program takes for an option.
+  (def- plain-path ((path str)) -> str
+    (if (string-eq-at path 0 "-") (cat "./" path) path))
+
+  ;; Program to start by path. Unlike a name to look up in PATH, it has a slash.
+  (def- program-path ((path str)) -> str
+    (if (fx< (string-find path "/" 0) 0) (cat "./" path) path))
+
+  ;; True when all bytes from column i are decimal digits.
+  (def- digits-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (digits-p s (fx+ i 1)))))
+
+  ;; True for 1 to 20 decimal digits, enough for any unsigned 64-bit number, with a value of at most limit.
+  (def- count-p ((s str) (limit int)) -> bool
+    (and (fx> (len s) 0) (fx<= (len s) 20) (digits-p s 0) (<= (string-to-number s) limit)))
+
+  ;; True for a byte that separates words in the shell.
+  (def- blank-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 10)))
+
+  ;; Words from column i. from is the start of the current word, or -1 between words.
+  (def- words ((s str) (i i64) (from i64) (acc StrList)) -> StrList
+    (cond
+      ((fx>= i (len s)) (reverse (if (fx< from 0) acc (cons (sub s from i) acc))))
+      ((blank-p (byte s i)) (words s (fx+ i 1) -1 (if (fx< from 0) acc (cons (sub s from i) acc))))
+      (t (words s (fx+ i 1) (if (fx< from 0) i from) acc))))
+
+  ;; True when all bytes from column i are ASCII letters, digits, "_", "-" or ".".
+  (def- name-bytes-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((c (byte s i)))
+          (and (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57))
+                   (fx= c 95) (fx= c 45) (fx= c 46))
+               (name-bytes-p s (fx+ i 1))))))
+
+  ;; Name of a config without the suffix of its perturbed-norm run.
+  (def- base-name ((run str)) -> str
+    (let ((n (fx- (len run) 3)))
+      (if (and (fx>= n 0) (string-eq-at run n "_pn")) (sub run 0 n) run)))
+
+  ;; True for a config name that is one path component, one CSV field and no option.
+  (def- config-p ((s str)) -> bool
+    (and (not (equal (base-name s) "")) (name-bytes-p s 0) (fx< (string-find s ".." 0) 0)
+         (not (string-eq-at s 0 "-")) (not (string-eq-at s 0 "."))))
+
+  ;; First name that is no config, or nil.
+  (def- bad-config ((names StrList)) -> (? str)
+    (cond ((null names) nil) ((config-p (car names)) (bad-config (cdr names))) (t (car names))))
+
+  ;; First path setting that is empty or holds a NUL byte, or nil.
+  (def- bad-path ((paths (list (pair str str)))) -> (? str)
+    (cond ((null paths) nil)
+          ((or (equal (cdr (car paths)) "") (fx>= (bytes-find-byte (cdr (car paths)) 0 0) 0)) (car (car paths)))
+          (t (bad-path (cdr paths)))))
+
+  ;; Merge options, environment and defaults, and check them. checkout is the checkout found around the driver, if any.
+  (def plan-for ((given StrMap) (env StrMap) (checkout (? str))) -> (res/Result Plan str)
+    (let* ((tmp (value-of (map) env "TMPDIR" "/tmp"))
+           (setting (lambda ((name str) (default str)) -> str (value-of given env name default)))
+           (wt (setting "WT" (if (null checkout) "" checkout)))
+           (data (setting "DATA" (join tmp "alien-swarm/s2-work/decode_data")))
+           (out (setting "OUT" (join tmp "alien-swarm/s2-work/decode_out")))
+           (iters (setting "ITERS" "30"))
+           (configs (words (setting "CONFIGS" "gpt2_16 gpt2_128 llama3_16 llama3_128") 0 -1 nil))
+           (pn (words (setting "PN_CONFIGS" "gpt2_16 llama3_16") 0 -1 nil))
+           (skip (setting "SKIP_REF" "0"))
+           (python (setting "PYTHON3" (join tmp "torch_python")))
+           (bin (setting "BIN" (join tmp "out_bin_s2_dec_bench")))
+           (lock (setting "LOCK" (join tmp "alien-swarm/gpu0.lock")))
+           (libs (setting "CUDA_LIBS" (join tmp "cuda_libs")))
+           (path (bad-path (list (cons "WT" wt) (cons "DATA" data) (cons "OUT" out) (cons "PYTHON3" python)
+                                 (cons "BIN" bin) (cons "LOCK" lock) (cons "CUDA_LIBS" libs))))
+           (config (bad-config (append configs pn))))
+      (cond
+        ((and (null checkout) (equal wt "") (not (has given "WT")))
+         (res/Err "no Alien checkout around this script, the working directory or this program; set WT"))
+        ((not (null path)) (res/Err (cat path " must be a non-empty path")))
+        ((not (count-p iters 2147483647))
+         (res/Err (cat "ITERS must be an integer from 0 to 2147483647, not " (format-sexp iters))))
+        ((not (or (equal skip "0") (equal skip "1")))
+         (res/Err (cat "SKIP_REF must be 0 or 1, not " (format-sexp skip))))
+        ((not (null config)) (res/Err (cat "invalid config name " (format-sexp config))))
+        ((and (null configs) (null pn)) (res/Err "CONFIGS and PN_CONFIGS name no config"))
+        (t (res/Ok (make-plan (plain-path wt) (plain-path data) (plain-path out) iters configs pn (equal skip "1")
+                              python (program-path bin) (plain-path lock) libs))))))
+
+  ;; ---- Schedule ----
+
+  ;; Append the names of the perturbed-norm runs of configs to a reversed list, and return it in order.
+  (def- add-perturbed ((configs StrList) (acc StrList)) -> StrList
+    (if (null configs) (reverse acc) (add-perturbed (cdr configs) (cons (cat (car configs) "_pn") acc))))
+
+  ;; Runs in order: every config, then the perturbed-norm variants.
+  (def runs ((p Plan)) -> StrList
+    (add-perturbed (plan-pn-configs p) (reverse (plan-configs p))))
+
+  ;; Directory of the logits, result and log of a run.
+  (def log-dir ((p Plan) (run str)) -> str
+    (join (plan-out p) run))
+
+  ;; ---- Children ----
+
+  ;; Absolute or relative paths of the programs that the children need.
+  (struct Tools (python str) (alien str) (runtime str) (flock str))
+
+  ;; Programs to look for, in the order of the fields of Tools. Names without a slash are looked up in search-path.
+  (def tools-wanted ((p Plan)) -> StrList
+    (list (plan-python p) (join (plan-wt p) "build/alien") (join (plan-wt p) "build/alien-ml-rt") "flock"))
+
+  ;; PATH of the children: the tools of the checkout and of CUDA come before the inherited entries.
+  (def search-path ((p Plan) (inherited str)) -> str
+    (cat (join (plan-wt p) "build") ":/usr/local/cuda/bin" (if (equal inherited "") "" (cat ":" inherited))))
+
+  ;; Environment of all children.
+  (def children-env ((p Plan) (inherited str)) -> (list (pair str (? str)))
+    (list (cons "LD_LIBRARY_PATH" (plan-cuda-libs p)) (cons "PATH" (search-path p inherited))))
+
+  ;; Environment of a child that uses the GPU.
+  (def gpu-env ((p Plan) (inherited str)) -> (list (pair str (? str)))
+    (cons (cons "CUDA_VISIBLE_DEVICES" "0") (children-env p inherited)))
+
+  ;; File of the benchmark directory.
+  (def- source ((p Plan) (name str)) -> str
+    (join (plan-wt p) (cat "bench/ml/xform/" name)))
+
+  ;; Write the reference data of configs, with perturbed norms if asked, under the GPU lock.
+  (def ref-argv ((p Plan) (tools Tools) (configs StrList) (perturb bool)) -> StrList
+    (append (list (tools-flock tools) (plan-lock p) (tools-python tools) (source p "decode_ref_pt.py")
+                  "--configs" (string-join configs ",") "--out" (plan-data p))
+            (if perturb (list "--perturb-norms") nil)))
+
+  ;; Compile the benchmark.
+  (def compile-argv ((p Plan) (tools Tools)) -> StrList
+    (list (tools-alien tools) "--file" (source p "bench_decode_xform.aln") "--lib-dir" (join (plan-wt p) "lib")
+          "--bin" (plan-bin p) "-O2"))
+
+  ;; Run one config under the GPU lock, with the runtime of the same checkout.
+  (def run-argv ((p Plan) (tools Tools) (run str)) -> StrList
+    (list (tools-flock tools) (plan-lock p) (plan-bin p) "--call" "main" "--" (base-name run)
+          (join (plan-data p) run) (plan-iters p) (log-dir p run) (tools-runtime tools)))
+
+  ;; Check the logits of all runs on the CPU and print the summary.
+  (def check-argv ((p Plan) (tools Tools)) -> StrList
+    (list (tools-python tools) (source p "decode_ref_pt.py") "--out" (plan-data p) "--check" (plan-out p)
+          "--configs" (string-join (runs p) ",")))
+
+  ;; ---- Output ----
+
+  ;; Chunks of whole lines that do not start with RESULT. i is the start of a line and from that of the current chunk.
+  (def- kept ((log str) (i i64) (from i64) (acc StrList)) -> str
+    (if (fx>= i (len log))
+      (bytes-concat (reverse (if (fx< from i) (cons (sub log from i) acc) acc)))
+      (let* ((nl (string-find log "\n" i)) (next (if (fx< nl 0) (len log) (fx+ nl 1))))
+        (if (string-eq-at log i "RESULT")
+          (kept log next next (if (fx< from i) (cons (sub log from i) acc) acc))
+          (kept log next from acc)))))
+
+  ;; Lines of a log to display, as grep -v '^RESULT' prints them: a last line without a newline gets one. Empty only
+  ;; when there is no such line.
+  (def visible ((log str)) -> str
+    (let* ((text (kept log 0 0 nil)) (n (len text)))
+      (if (or (fx= n 0) (fx= (byte text (fx- n 1)) 10)) text (cat text "\n"))))
+
+  ;; True when the soft limit in column i of /proc/self/limits admits a file of size bytes. With a finite limit above
+  ;; 2^63 - 1, Linux ends a process at its first write to a file, so such a limit admits nothing.
+  (def- soft-admits ((limits str) (i i64) (size int)) -> bool
+    (cond
+      ((fx>= i (len limits)) nil)
+      ((fx= (byte limits i) 32) (soft-admits limits (fx+ i 1) size))
+      ((string-eq-at limits i "unlimited ") t)
+      (t (let* ((end (string-find limits " " i)) (limit (if (fx> end i) (sub limits i end) "")))
+           (and (count-p limit 9223372036854775807) (>= (string-to-number limit) size))))))
+
+  ;; True when RLIMIT_FSIZE, as listed in /proc/self/limits, admits a file of size bytes.
+  (def limit-admits ((limits str) (size int)) -> bool
+    (let ((i (string-find limits "Max file size" 0)))
+      (and (fx>= i 0) (soft-admits limits (fx+ i 13) size))))
+
+  ;; Value of the line of /proc/self/fdinfo/N that starts with label, or "" without such a complete line.
+  (def- info-field ((info str) (label str) (i i64)) -> str
+    (let ((end (string-find info "\n" i)))
+      (cond ((fx< end 0) "")
+            ((string-eq-at info i label) (sub info (fx+ i (len label)) end))
+            (t (info-field info label (fx+ end 1))))))
+
+  ;; True when all bytes from column i are octal digits.
+  (def- octal-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx>= (byte s i) 48) (fx<= (byte s i) 55) (octal-p s (fx+ i 1)))))
+
+  ;; True when octal open flags contain O_APPEND (02000), which is a bit of the fourth digit from the end.
+  (def- append-p ((flags str)) -> bool
+    (let ((i (fx- (len flags) 4))) (and (fx>= i 0) (fx= (fxand (byte flags i) 2) 2))))
+
+  ;; True when RLIMIT_FSIZE admits a write of count bytes to an open file of size bytes. info is /proc/self/fdinfo/N. The
+  ;; bytes go to the end of the file with O_APPEND, and else to its position, where they may replace old ones. Nothing is
+  ;; admitted without a position and flags.
+  (def output-admits ((limits str) (info str) (size int) (count int)) -> bool
+    (let ((pos (info-field info "pos:\t" 0)) (flags (info-field info "flags:\t" 0)))
+      (and (count-p pos 9223372036854775807) (not (equal flags "")) (octal-p flags 0)
+           (limit-admits limits (+ (if (append-p flags) size (string-to-number pos)) count)))))
+)

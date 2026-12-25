@@ -5,7 +5,7 @@ pack, through the Alien client `lib/ml/cuda_xform_ops.aln`.
 
 - **`parity_xform_pt.py`, `parity_xform.aln`:** Per-kernel fwd/bwd parity against PyTorch (f32 `< 1e-5`, bf16 `< 5e-3`)
 - **`gpt4l_ref_pt.py`, `bench_gpt4l_xform.aln`:** GPT-4L training step (fwd + bwd + clip + AdamW in one CUDA Graph), loss and parameter parity against PyTorch, timing
-- **`decode_ref_pt.py`, `bench_decode_xform.aln`, `run_decode_xform.sh`:** GPT-2 / Llama-3 KV-cache decode with a static per-token CUDA Graph, logits parity, timing
+- **`decode_ref_pt.py`, `bench_decode_xform.aln`, `run_decode_xform.aln`:** GPT-2 / Llama-3 KV-cache decode with a static per-token CUDA Graph, logits parity, timing
 
 Environment used on the A100 host:
 
@@ -32,8 +32,24 @@ norm statistics, softmax inputs, logits and loss stay in f32.
 KV-cache decode (prefill 8 tokens, then N teacher-forced steps, each step one static CUDA Graph):
 
 ```bash
-bench/ml/xform/run_decode_xform.sh        # PyTorch reference data, Alien runs, logits parity table
+# PyTorch reference data, Alien runs, logits parity table
+build/alien-run --lib-dir lib --lib-dir bench/ml/xform bench/ml/xform/run_decode_xform.aln
 ```
+
+`--help` lists all settings. Each one is an option and an environment variable, for example `--iters 10` or `ITERS=10`.
+
+- **Checkout:** `WT`, or else the checkout that contains the script.
+- **Other paths:** below `TMPDIR`, or `/tmp` when that is unset. Programs that share GPU 0 must use the same `LOCK` file.
+- **Reference data:** `SKIP_REF=1` reuses it.
+- **Perturbed norms:** `PN_CONFIGS=" "` disables these runs. An empty variable selects the default, as for all settings.
+- **Output:** `OUT/<run>/log.txt` holds the complete output of a run. No directory in the path may be a symbolic link.
+- **File size limit:** A write to a log, stdout or stderr that would exceed `RLIMIT_FSIZE` is skipped, so later runs and
+  the parity check still happen. Any lost output makes the exit status 1. `alien-run` writes the output of the driver at
+  its end and applies the same rule to all of it at once.
+- **Programs:** The driver looks up names in `PATH` after `$WT/build` and `/usr/local/cuda/bin`. It skips empty entries
+  on purpose, where a shell would search the current directory, so that no program there runs by accident. Add `.` to
+  `PATH` to search the current directory.
+- **Tests:** `make test-ml-cpu` checks the driver without a GPU or Python.
 
 ## Results (NVIDIA A100-SXM4-80GB, PyTorch 2.17 with TF32 off, single-GPU locked run)
 

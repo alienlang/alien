@@ -1,0 +1,777 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/xform/run_decode_xform_test.aln -- Regression suite of bench/ml/xform/run_decode_xform.aln:
+;;;   - the pure checks of run_decode_xform_core_checks.aln, which also compile with --caps none
+;;;   - all steps with programs that stand in for Python, the compiler, the benchmark and flock. Each reports its exact
+;;;     arguments and environment. The driver runs compiled and through alien-run, below a path with a blank, "'" and "="
+;;;   - reused reference data, blank config lists, defaults, the search for the checkout and for programs, missing and
+;;;     unusable programs, missing directories, and malformed settings
+;;;   - failures of each step, and links, special files, size limits and write errors at the logs, stdout and stderr, where
+;;;     alien-run handles its own stdout and stderr in the same way
+;;; Every case compares the exit status, stdout and stderr exactly. No GPU or Python is needed.
+;;; Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/xform --lib-dir tests/ml/xform tests/ml/xform/run_decode_xform_test.aln
+(import run_decode_xform_core_checks :as checks)
+(import sh :as sh)
+
+(type StrList (list str))
+(type EnvPairs (list (pair str (? str))))
+(type Result (tuple i64 str str))
+
+;; Root of the test files, with a checkout in co, programs in bin and the working directory work, the command under test
+;; and its environment.
+(struct Ctx (root str) (cmd StrList) (env EnvPairs))
+
+;; ---- Helpers ----
+
+;; Raise with a label at the first failed check.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "run_decode_xform: " label))))
+
+;; Run a tool that prepares a case. Its failure is a failure of the test.
+(def- tool! ((argv StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") ": " (at r 2)))))
+
+;; Path below the test directory.
+(def- in-root ((c Ctx) (rel str)) -> str
+  (cat (ctx-root c) "/" rel))
+
+;; Same context with words in front of the command.
+(def- under ((c Ctx) (words StrList)) -> Ctx
+  (make-ctx (ctx-root c) (append words (ctx-cmd c)) (ctx-env c)))
+
+;; Same context with more environment variables. Later ones win.
+(def- with-env ((c Ctx) (more EnvPairs)) -> Ctx
+  (make-ctx (ctx-root c) (ctx-cmd c) (append (ctx-env c) more)))
+
+;; Same context with one more environment variable.
+(def- setting ((c Ctx) (name str) (value str)) -> Ctx
+  (with-env c (list (cons name value))))
+
+;; Run the command in a directory with umask 022. The time limit ends a program that waits for a FIFO.
+(def- invoke ((c Ctx) (cwd str) (args StrList)) -> Result !exec
+  (sh/exec-in-dir cwd (ctx-env c)
+    (append (list "timeout" "-k" "2" "120" "/bin/sh" "-c" "umask 022; exec \"$@\"" "sh") (append (ctx-cmd c) args)) ""))
+
+;; Run the command in work and compare its exit status and both outputs exactly.
+(def- expect ((c Ctx) (label str) (args StrList) (rc i64) (out str) (err str)) -> bool !exec
+  (let ((r (invoke c (in-root c "work") args)))
+    (require (and (fx= (at r 0) rc) (equal (at r 1) out) (equal (at r 2) err))
+             (cat label ": status " (str (at r 0)) " instead of " (str rc) "\nstdout:\n" (at r 1) "\ninstead of:\n" out
+                  "\nstderr:\n" (at r 2) "\ninstead of:\n" err))))
+
+;; Same context with the working directory dir.
+(def- at-dir ((c Ctx) (dir str)) -> Ctx
+  (under c (list "sh" "-c" "cd -- \"$1\"; shift; exec \"$@\"" "sh" dir)))
+
+;; True when the tests run as root, possibly of a user namespace.
+(def- root-user-p () -> bool !exec
+  (equal (at (sh/exec-cmd (list "id" "-u") "") 1) "0\n"))
+
+;; Message of the driver.
+(def- msg ((text str)) -> str
+  (cat "run_decode_xform.aln: " text "\n"))
+
+;; ---- Stand-ins ----
+
+;; Start of the stand-ins that report their name, environment and arguments on stderr.
+(def- report-sh ((name str)) -> str
+  (cat "#!/bin/sh\nset -eu\n"
+       "printf '%s' \"" name " gpu=${CUDA_VISIBLE_DEVICES-none} libs=$LD_LIBRARY_PATH path=$PATH\" >&2\n"
+       "printf ' [%s]' \"$@\" >&2\necho >&2\n"))
+
+;; End of the stand-ins that print $text and exit with $rc. MOCK_QUIET suppresses the text. The step that MOCK_LONG names
+;; prints 40 blanks instead.
+(def- answer-sh () -> str
+  (cat "if [ \"${MOCK_LONG:-}\" = \"$step\" ]; then printf '%40s\\n' ''; elif [ -z \"${MOCK_QUIET:-}\" ]; then echo \"$text\"; fi\n"
+       "exit \"$rc\"\n"))
+
+;; Python for decode_ref_pt.py. MOCK_REF, MOCK_PN and MOCK_CHECK are exit statuses.
+(def- python-sh () -> str
+  (cat (report-sh "python")
+       "case \" $* \" in\n"
+       "  *' --check '*) step=check text='| run | parity |' rc=${MOCK_CHECK:-0};;\n"
+       "  *' --perturb-norms '*) step=pn text='perturbed reference' rc=${MOCK_PN:-0};;\n"
+       "  *) step=ref text=reference rc=${MOCK_REF:-0};;\n"
+       "esac\n"
+       (answer-sh)))
+
+;; Compiler. It copies MOCK_BIN, if set, to the path after --bin and exits with MOCK_COMPILE.
+(def- alien-sh () -> str
+  (cat (report-sh "alien")
+       "[ -z \"${MOCK_BIN:-}\" ] || /bin/cp -- \"$MOCK_BIN\" \"$6\"\n"
+       "step=compile text=built rc=${MOCK_COMPILE:-0}\n"
+       (answer-sh)))
+
+;; Lock. Like the real one, it creates the file but not its directory.
+(def- flock-sh () -> str
+  "#!/bin/sh\nset -eu\necho \"flock [$1]\" >&2\n: >>\"$1\"\nshift\nexec \"$@\"\n")
+
+;; Compiled benchmark. MOCK_RUN names a run and what goes wrong in it.
+(def- bench-sh () -> str
+  (cat (report-sh "bench")
+       "run=${5##*/}\n"
+       "case \"${MOCK_RUN:-}\" in\n"
+       "  \"$run:results\") echo 'RESULT {}'; exit 0;;\n"
+       "  \"$run:nothing\") exit 0;;\n"
+       "  \"$run:link\") /bin/ln -sf -- \"$MOCK_VICTIM\" \"$7/log.txt\";;\n"
+       "esac\n"
+       "printf '=== %s ===\\n  RESULT inside a line\\nRESULT {\"config\":\"%s\"}\\n\\nlast line of %s' \"$run\" \"$4\" \"$run\"\n"
+       "case \"${MOCK_RUN:-}\" in\n"
+       "  \"$run:fail\") exit 3;;\n"
+       "  \"$run:kill\") kill -s KILL \"$$\";;\n"
+       "esac\n"))
+
+;; Output of a run, whose last line has no newline.
+(def- log-text ((run str) (config str)) -> str
+  (cat "=== " run " ===\n  RESULT inside a line\nRESULT {\"config\":\"" config "\"}\n\nlast line of " run))
+
+;; Lines of that output that the driver displays.
+(def- shown ((run str)) -> str
+  (cat "=== " run " ===\n  RESULT inside a line\n\nlast line of " run "\n"))
+
+;; Write an executable file.
+(def- write-program! ((path str) (text str)) -> bool (!fs !exec)
+  (progn (write-file path text) (tool! (list "chmod" "755" "--" path))))
+
+;; Create the checkout and the stand-ins.
+(def- setup! ((c Ctx)) -> bool (!fs !exec)
+  (progn
+    (tool! (list "mkdir" "-p" "--" (in-root c "co/build") (in-root c "co/bench/ml/xform") (in-root c "bin") (in-root c "work")))
+    (write-file (in-root c "co/bench/ml/xform/decode_ref_pt.py") "")
+    (write-file (in-root c "co/bench/ml/xform/bench_decode_xform.aln") "")
+    (write-program! (in-root c "co/build/alien") (alien-sh))
+    (write-program! (in-root c "co/build/alien-ml-rt") "#!/bin/sh\n")
+    (write-program! (in-root c "bin/python3") (python-sh))
+    (write-program! (in-root c "bin/flock") (flock-sh))
+    (write-program! (in-root c "bench-source") (bench-sh))))
+
+;; ---- Expected reports ----
+
+;; Report of a stand-in. gpu tells whether the child is limited to GPU 0.
+(def- report ((c Ctx) (name str) (gpu bool) (args StrList)) -> str
+  (cat name " gpu=" (if gpu "0" "none") " libs=" (in-root c "libs") " path=" (in-root c "co") "/build:/usr/local/cuda/bin:"
+       (in-root c "bin") ":/usr/bin:/bin [" (string-join args "] [") "]\n"))
+
+;; Report of the lock.
+(def- lock ((c Ctx)) -> str
+  (cat "flock [" (in-root c "gpu.lock") "]\n"))
+
+;; Report of a step that writes reference data.
+(def- ref-report ((c Ctx) (configs str) (perturb bool)) -> str
+  (cat (lock c)
+       (report c "python" t
+         (append (list (in-root c "co/bench/ml/xform/decode_ref_pt.py") "--configs" configs "--out" (in-root c "data"))
+                 (if perturb (list "--perturb-norms") nil)))))
+
+;; Report of the compilation.
+(def- compile-report ((c Ctx)) -> str
+  (report c "alien" nil
+    (list "--file" (in-root c "co/bench/ml/xform/bench_decode_xform.aln") "--lib-dir" (in-root c "co/lib")
+          "--bin" (in-root c "bench") "-O2")))
+
+;; Report of a run.
+(def- run-report ((c Ctx) (run str) (config str)) -> str
+  (cat (lock c)
+       (report c "bench" t
+         (list "--call" "main" "--" config (in-root c (cat "data/" run)) "4" (in-root c (cat "out/" run))
+               (in-root c "co/build/alien-ml-rt")))))
+
+;; Report of the final check.
+(def- check-report ((c Ctx) (runs str)) -> str
+  (report c "python" nil
+    (list (in-root c "co/bench/ml/xform/decode_ref_pt.py") "--out" (in-root c "data") "--check" (in-root c "out") "--configs" runs)))
+
+;; Reports of the short schedule a, b, a_pn without reference data, with a message behind that of one run.
+(def- short-report ((c Ctx) (run str) (message str)) -> str
+  (cat (compile-report c) (run-report c "a" "a") (if (equal run "a") message "")
+       (run-report c "b" "b") (if (equal run "b") message "")
+       (run-report c "a_pn" "a") (if (equal run "a_pn") message "") (check-report c "a,b,a_pn")))
+
+;; Summary of the final check.
+(def- table () -> str "| run | parity |\n")
+
+;; Displayed output of the short schedule without reference data.
+(def- short-output () -> str
+  (cat "built\n" (shown "a") (shown "b") (shown "a_pn") (table)))
+
+;; ---- Logs ----
+
+;; Require that the directory of a run holds only its log, a regular file of mode 0644 with the given text.
+(def- check-log ((c Ctx) (run str) (text str)) -> bool !fs-ro
+  (let* ((dir (in-root c (cat "out/" run))) (path (cat dir "/log.txt")) (st (sys-lstat path)))
+    (require (equal (sys-readdir-result dir) (list "log.txt")) (cat "files of " dir))
+    (require (and (not (null st)) (fx= (nth 2 st) 33188)) (cat "mode of " path))
+    (require (equal (read-file path) text) (cat "content of " path))))
+
+;; Remove all outputs of the driver.
+(def- reset! ((c Ctx)) -> bool !exec
+  (tool! (list "rm" "-rf" "--" (in-root c "out") (in-root c "bench"))))
+
+;; Check the logs of the short schedule and remove all outputs.
+(def- check-logs! ((c Ctx)) -> bool (!fs-ro !exec)
+  (progn (check-log c "a" (log-text "a" "a")) (check-log c "b" (log-text "b" "b")) (check-log c "a_pn" (log-text "a_pn" "a"))
+         (reset! c)))
+
+;; Require status 2 and one message, and that no step has started.
+(def- refuses ((c Ctx) (label str) (args StrList) (err str)) -> bool (!fs-ro !exec)
+  (progn (expect c label args 2 "" (msg err))
+         (require (and (null (sys-lstat (in-root c "out"))) (null (sys-lstat (in-root c "bench")))) (cat label ": started"))))
+
+;; ---- Schedules ----
+
+;; All steps with the default schedule of six runs, through environment variables.
+(def- check-pipeline ((c Ctx)) -> bool (!fs-ro !exec)
+  (let ((d (with-env c (list (cons "CONFIGS" nil) (cons "PN_CONFIGS" nil)))) (all "gpt2_16,gpt2_128,llama3_16,llama3_128"))
+    (expect d "default schedule" nil 0
+      (cat "reference\nperturbed reference\nbuilt\n" (shown "gpt2_16") (shown "gpt2_128") (shown "llama3_16") (shown "llama3_128")
+           (shown "gpt2_16_pn") (shown "llama3_16_pn") (table))
+      (cat (ref-report c all nil) (ref-report c "gpt2_16,llama3_16" t) (compile-report c)
+           (run-report c "gpt2_16" "gpt2_16") (run-report c "gpt2_128" "gpt2_128") (run-report c "llama3_16" "llama3_16")
+           (run-report c "llama3_128" "llama3_128") (run-report c "gpt2_16_pn" "gpt2_16") (run-report c "llama3_16_pn" "llama3_16")
+           (check-report c (cat all ",gpt2_16_pn,llama3_16_pn"))))
+    (check-log c "gpt2_16" (log-text "gpt2_16" "gpt2_16"))
+    (check-log c "gpt2_128" (log-text "gpt2_128" "gpt2_128"))
+    (check-log c "llama3_16" (log-text "llama3_16" "llama3_16"))
+    (check-log c "llama3_128" (log-text "llama3_128" "llama3_128"))
+    (check-log c "gpt2_16_pn" (log-text "gpt2_16_pn" "gpt2_16"))
+    (check-log c "llama3_16_pn" (log-text "llama3_16_pn" "llama3_16"))
+    (reset! c)))
+
+;; The short schedule with options, which win over malformed variables, and again with the logs of the first time there.
+(def- check-options ((c Ctx)) -> bool (!fs-ro !exec)
+  (let* ((d (with-env c (list (cons "WT" "x") (cons "DATA" "x") (cons "OUT" "x") (cons "ITERS" "x") (cons "CONFIGS" "/")
+                              (cons "PN_CONFIGS" "/") (cons "SKIP_REF" "x") (cons "PYTHON3" "x") (cons "BIN" "x")
+                              (cons "LOCK" "x") (cons "CUDA_LIBS" "x"))))
+         (args (list "--wt" (in-root c "co") (cat "--data=" (in-root c "data")) "--out" (in-root c "out") "--iters=4"
+                     "--configs" "a b" "--pn-configs=a" "--skip-ref" "1" "--python3" "python3" "--bin" (in-root c "bench")
+                     "--lock" (in-root c "gpu.lock") "--cuda-libs" (in-root c "libs"))))
+    (expect d "options" args 0 (short-output) (short-report c "" ""))
+    (expect d "options again" args 0 (short-output) (short-report c "" ""))
+    (check-logs! c)))
+
+;; Reused reference data, and blank lists, which name no config and need no step.
+(def- check-lists ((c Ctx)) -> bool (!fs-ro !exec)
+  (let ((only-a (cat "reference\nbuilt\n" (shown "a") (table)))
+        (reports (cat (ref-report c "a" nil) (compile-report c) (run-report c "a" "a") (check-report c "a"))))
+    (expect (setting c "SKIP_REF" "1") "SKIP_REF=1" nil 0 (short-output) (short-report c "" ""))
+    (check-logs! c)
+    (expect (with-env c (list (cons "CONFIGS" "a") (cons "PN_CONFIGS" " "))) "blank PN_CONFIGS" nil 0 only-a reports)
+    (check-log c "a" (log-text "a" "a"))
+    (reset! c)
+    (expect (setting c "CONFIGS" "a") "empty --pn-configs" (list "--pn-configs" "") 0 only-a reports)
+    (require (equal (sys-readdir-result (in-root c "out")) (list "a")) "no perturbed-norm run")
+    (reset! c)
+    (expect (setting c "CONFIGS" " ") "blank CONFIGS" nil 0 (cat "perturbed reference\nbuilt\n" (shown "a_pn") (table))
+      (cat (ref-report c "a" t) (compile-report c) (run-report c "a_pn" "a") (check-report c "a_pn")))
+    (check-log c "a_pn" (log-text "a_pn" "a"))
+    (reset! c)))
+
+;; Defaults below TMPDIR, the checkout around the working directory, and the real flock.
+(def- check-defaults ((c Ctx)) -> bool (!fs !exec)
+  (let* ((tmp (in-root c "tmp dir"))
+         (d (with-env c (list (cons "WT" nil) (cons "DATA" nil) (cons "OUT" "") (cons "PYTHON3" nil) (cons "BIN" nil)
+                              (cons "LOCK" nil) (cons "CUDA_LIBS" nil) (cons "ITERS" nil) (cons "CONFIGS" "a")
+                              (cons "PN_CONFIGS" " ") (cons "TMPDIR" tmp) (cons "PATH" "/usr/bin:/bin"))))
+         (co (in-root c "co")) (work (cat tmp "/alien-swarm/s2-work")) (ref (cat co "/bench/ml/xform/decode_ref_pt.py"))
+         ;; TMPDIR may be in a checkout, so the driver starts in "/" and cannot find its own path.
+         (lost (under (at-dir d "/") (list "strace" "--quiet=all" "-o" "/dev/null" "-P" "/proc/self/exe"
+                                           "-e" "inject=readlink,readlinkat:error=ENOENT")))
+         (none "no Alien checkout around this script, the working directory or this program; set WT")
+         (head (lambda ((name str) (gpu str)) -> str
+                 (cat name " gpu=" gpu " libs=" tmp "/cuda_libs path=" co "/build:/usr/local/cuda/bin:/usr/bin:/bin ["))))
+    (tool! (list "mkdir" "--" tmp))
+    (write-program! (cat tmp "/torch_python") (python-sh))
+    (let ((r (invoke d (cat co "/bench/ml") nil))
+          (err (cat (head "python" "0") ref "] [--configs] [a] [--out] [" work "/decode_data]\n"
+                    (head "alien" "none") "--file] [" co "/bench/ml/xform/bench_decode_xform.aln] [--lib-dir] [" co
+                    "/lib] [--bin] [" tmp "/out_bin_s2_dec_bench] [-O2]\n"
+                    (head "bench" "0") "--call] [main] [--] [a] [" work "/decode_data/a] [30] [" work "/decode_out/a] ["
+                    co "/build/alien-ml-rt]\n"
+                    (head "python" "none") ref "] [--out] [" work "/decode_data] [--check] [" work "/decode_out] [--configs] [a]\n")))
+      (require (equal r (vec 0 (cat "reference\nbuilt\n" (shown "a") (table)) err))
+               (cat "defaults: status " (str (at r 0)) "\nstdout:\n" (at r 1) "\nstderr:\n" (at r 2) "\ninstead of:\n" err)))
+    (require (equal (read-file (cat work "/decode_out/a/log.txt")) (log-text "a" "a")) "default log")
+    (require (sh/file-p (cat tmp "/alien-swarm/gpu0.lock")) "lock file of flock")
+    (refuses lost "no checkout" nil none)
+    (refuses (setting lost "ALIEN_SCRIPT_PATH" (cat co "/bench/ml/xform/other.aln")) "checkout of another script" nil none)
+    (refuses (with-env d (list (cons "ALIEN_SCRIPT_PATH" (cat co "/bench/ml/xform/run_decode_xform.aln")) (cons "PYTHON3" "no-such-python")))
+      "checkout of this script" nil "missing tool: no-such-python")
+    (tool! (list "rm" "-rf" "--" tmp))))
+
+;; The checkout around the script wins over that around the working directory, which wins over that around the program.
+;; Without WT, the driver finds the only usable checkout or names the missing compiler of another one.
+(def- check-checkouts ((c Ctx) (elf str)) -> bool (!fs !exec)
+  (let* ((co (in-root c "co")) (co2 (in-root c "co2")) (half (cat co "/half")) (z (cat co "/build/z")) (rel "/bench/ml/xform")
+         (d (with-env c (list (cons "WT" nil) (cons "SKIP_REF" "1"))))
+         (inner (make-ctx (ctx-root d) (list (cat z "/cli")) (ctx-env d)))
+         (finds (lambda ((x Ctx) (label str)) -> bool
+                  (progn (expect x label nil 0 (short-output) (short-report c "" "")) (check-logs! c))))
+         (other (cat "missing tool: " co2 "/build/alien")))
+    (tool! (list "mkdir" "-p" "--" z (cat co2 rel) (cat half rel) (cat half "/half" rel)))
+    (tool! (list "cp" "--" elf (cat z "/cli")))
+    ;; Each half holds only one of the two files of a checkout.
+    (tool! (list "touch" "--" (cat co2 rel "/decode_ref_pt.py") (cat co2 rel "/bench_decode_xform.aln") (cat half rel "/decode_ref_pt.py")
+                 (cat half "/half" rel "/bench_decode_xform.aln")))
+    (finds (setting (at-dir d co2) "ALIEN_SCRIPT_PATH" (cat co rel "/run_decode_xform.aln")) "script before working directory")
+    (refuses (at-dir d co2) "working directory" nil other)
+    (refuses (at-dir inner co2) "working directory before program" nil other)
+    (finds (at-dir inner "/") "program")
+    (finds (at-dir d (cat half "/half")) "incomplete checkouts")
+    (tool! (list "rm" "-rf" "--" z co2 half))))
+
+;; Missing directories of the compiled benchmark and of the lock are created.
+(def- check-parents ((c Ctx)) -> bool (!fs-ro !exec)
+  (let ((r (invoke (with-env c (list (cons "SKIP_REF" "1") (cons "BIN" (in-root c "new-bin/x/bench"))
+                                     (cons "LOCK" (in-root c "new-lock/y/gpu.lock")))) (in-root c "work") nil)))
+    (require (and (fx= (at r 0) 0) (equal (at r 1) (short-output))) (cat "missing directories of BIN and LOCK: " (at r 2)))
+    (check-logs! c)
+    (tool! (list "rm" "-r" "--" (in-root c "new-bin") (in-root c "new-lock")))))
+
+;; ---- Programs and settings ----
+
+;; Require that the driver misses a program below the test directory and ends before any step.
+(def- misses ((c Ctx) (rel str) (label str)) -> bool (!fs-ro !exec)
+  (refuses c (cat rel " " label) nil (cat "missing tool: " (in-root c rel))))
+
+;; Require the same with the result of a command in place of the program.
+(def- misses-as ((c Ctx) (rel str) (argv StrList)) -> bool (!fs-ro !exec)
+  (progn (tool! (append argv (list "--" (in-root c rel)))) (misses c rel (string-join argv " "))
+         (tool! (list "rm" "-rf" "--" (in-root c rel)))))
+
+;; Put things that cannot run in place of a program.
+(def- check-unusable ((c Ctx) (rel str)) -> bool (!fs-ro !exec)
+  (let ((path (in-root c rel)))
+    (tool! (list "chmod" "600" "--" path))
+    (misses c rel "with mode 0600")
+    (tool! (list "chmod" "601" "--" path))
+    ;; The owner may not execute this one, although others may. Only root may.
+    (if (not (root-user-p)) (misses c rel "with mode 0601"))
+    (tool! (list "chmod" "755" "--" path))
+    (tool! (list "mv" "-T" "--" path (cat path ".kept")))
+    (misses c rel "missing")
+    (misses-as c rel (list "mkdir"))
+    (misses-as c rel (list "ln" "-s" "nowhere"))
+    (misses-as c rel (list "ln" "-s" (sh/basename path)))
+    (misses-as c rel (list "mkfifo" "-m" "755"))
+    (tool! (list "ln" "-s" "--" (cat (sh/basename path) ".kept") path))
+    (expect (setting c "SKIP_REF" "1") (cat rel " as a link to a program") nil 0 (short-output) (short-report c "" ""))
+    (reset! c)
+    (tool! (list "mv" "-T" "--" (cat path ".kept") path))))
+
+;; Programs given by path, and the search for names in PATH, which passes over what cannot run.
+(def- check-programs ((c Ctx)) -> bool (!fs !exec)
+  (let* ((flock (in-root c "bin/flock")) (bad (in-root c "bad")) (path (cat ":" bad "::" (in-root c "bin") ":/usr/bin:/bin"))
+         (only-bin (setting c "PATH" (in-root c "bin"))))
+    (check-unusable c "co/build/alien")
+    (check-unusable c "co/build/alien-ml-rt")
+    (check-unusable (setting c "PYTHON3" (in-root c "bin/python3")) "bin/python3")
+    (refuses (setting c "PYTHON3" "no-such-python") "unknown name" nil "missing tool: no-such-python")
+    (tool! (list "chmod" "644" "--" flock))
+    (refuses only-bin "flock with mode 0644" nil "missing tool: flock")
+    (tool! (list "chmod" "755" "--" flock))
+    (refuses (with-env only-bin (list (cons "PATH" (in-root c "work")) (cons "PYTHON3" (in-root c "bin/python3")))) "flock missing"
+      nil "missing tool: flock")
+    (tool! (list "mkdir" "-p" "--" (cat bad "/python3")))
+    (write-file (cat bad "/flock") (flock-sh))
+    (let ((r (invoke (with-env c (list (cons "PATH" path) (cons "SKIP_REF" "1"))) (in-root c "work") nil)))
+      (require (and (fx= (at r 0) 0) (equal (at r 1) (short-output))) (cat "unusable entries in PATH: " (at r 2))))
+    (check-logs! c)))
+
+;; Empty entries of PATH do not mean the working directory, but "." does. The tools of the checkout come first.
+(def- check-path ((c Ctx)) -> bool (!fs !exec)
+  (let* ((tools (in-root c "tools")) (rest (cat (in-root c "bin") ":/usr/bin:/bin"))
+         (d (setting c "PYTHON3" "xform-py"))
+         (starts (lambda ((path str) (status str)) -> bool
+                   (expect (setting d "PATH" path) (cat "PATH=" path) nil (int status) ""
+                     (cat (lock c) (msg (cat "reference data failed with status " status)))))))
+    (tool! (list "mkdir" "--" tools))
+    (write-program! (in-root c "work/xform-py") "#!/bin/sh\nexit 41\n")
+    (write-program! (cat tools "/xform-py") "#!/bin/sh\nexit 42\n")
+    (refuses (setting d "PATH" (cat rest ":")) "empty last entry of PATH" nil "missing tool: xform-py")
+    (starts (cat ":" tools ":" rest) "42")
+    (starts (cat ".:" tools ":" rest) "41")
+    (tool! (list "rm" "-r" "--" tools (in-root c "work/xform-py")))
+    (tool! (list "mv" "--" (in-root c "bin/flock") (in-root c "co/build/flock")))
+    (expect (setting c "SKIP_REF" "1") "flock of the checkout" nil 0 (short-output) (short-report c "" ""))
+    (tool! (list "mv" "--" (in-root c "co/build/flock") (in-root c "bin/flock")))
+    (check-logs! c)))
+
+;; Malformed command lines and settings start nothing, and help needs no valid setting.
+(def- check-settings ((c Ctx)) -> bool (!fs-ro !exec)
+  (let ((bad (lambda ((name str) (value str) (err str)) -> bool (refuses (setting c name value) (cat name "=" value) nil err))))
+    (refuses c "unknown option" (list "--bogus") "unknown argument \"--bogus\"; see --help")
+    (refuses c "missing value" (list "--iters") "missing value of --iters; see --help")
+    (refuses c "repeated option" (list "--iters" "1" "--iters=1") "repeated option --iters; see --help")
+    (refuses c "empty path" (list "--out" "") "OUT must be a non-empty path")
+    (bad "ITERS" "-1" "ITERS must be an integer from 0 to 2147483647, not \"-1\"")
+    (bad "ITERS" "99999999999999999999" "ITERS must be an integer from 0 to 2147483647, not \"99999999999999999999\"")
+    (bad "SKIP_REF" "yes" "SKIP_REF must be 0 or 1, not \"yes\"")
+    (bad "CONFIGS" "a ../../escape" "invalid config name \"../../escape\"")
+    (bad "PN_CONFIGS" "/abs" "invalid config name \"/abs\"")
+    (let ((r (invoke (setting c "ITERS" "x") "/" (list "--help"))))
+      (require (and (fx= (at r 0) 0) (string-eq-at (at r 1) 0 "usage: run_decode_xform.aln [--help]") (equal (at r 2) "")) "help"))))
+
+;; ---- Failures ----
+
+;; A failed reference or compile step ends the driver with the status of that step.
+(def- check-step-failures ((c Ctx)) -> bool !exec
+  (let ((refs (cat (ref-report c "a,b" nil) (ref-report c "a" t))))
+    (expect (setting c "MOCK_REF" "5") "failed reference data" nil 5 "reference\n"
+      (cat (ref-report c "a,b" nil) (msg "reference data failed with status 5")))
+    (expect (setting c "MOCK_PN" "6") "failed perturbed-norm reference data" nil 6 "reference\nperturbed reference\n"
+      (cat refs (msg "perturbed-norm reference data failed with status 6")))
+    (expect (setting c "MOCK_COMPILE" "7") "failed compilation" nil 7 "reference\nperturbed reference\nbuilt\n"
+      (cat refs (compile-report c) (msg "compilation failed with status 7")))
+    (reset! c)))
+
+;; A failed run or check does not stop the others, and makes the status 1.
+(def- check-run-failures ((c Ctx)) -> bool (!fs-ro !exec)
+  (let* ((d (setting c "SKIP_REF" "1"))
+         (failing (lambda ((run str) (what str) (out str) (text str)) -> bool
+                    (expect (setting d "MOCK_RUN" (cat run ":" what)) (cat run " " what) nil 1 out
+                      (short-report c run (msg (cat "run " run text)))))))
+    (failing "a" "fail" (short-output) " failed with status 3")
+    (check-logs! c)
+    (failing "a_pn" "kill" (short-output) " failed with status 137")
+    (check-logs! c)
+    (failing "b" "results" (cat "built\n" (shown "a") (shown "a_pn") (table)) " printed no lines to show")
+    (check-log c "b" "RESULT {}\n")
+    (failing "b" "nothing" (cat "built\n" (shown "a") (shown "a_pn") (table)) " printed no lines to show")
+    (check-log c "b" "")
+    (reset! c)
+    (expect (setting d "MOCK_CHECK" "9") "failed check" nil 1 (short-output)
+      (cat (short-report c "" "") (msg "check failed with status 9")))
+    (check-logs! c)
+    (expect (with-env d (list (cons "MOCK_CHECK" "9") (cons "MOCK_RUN" "b:fail"))) "failed run and check" nil 1 (short-output)
+      (cat (short-report c "b" (msg "run b failed with status 3")) (msg "check failed with status 9")))
+    (check-logs! c)))
+
+;; Links and special files in place of a log or of a directory above it are refused before any step and stay unchanged.
+(def- check-links ((c Ctx) (victim str)) -> bool (!fs-ro !exec)
+  (let* ((other (in-root c "other")) (out (in-root c "out")) (log (cat out "/b/log.txt"))
+         (special (lambda ((path str) (argv StrList) (err str)) -> bool
+                    (progn
+                      (tool! (list "mkdir" "-p" "--" (sh/dirname path)))
+                      (tool! (append argv (list path)))
+                      (let ((st (sys-lstat path)))
+                        (expect c (cat (string-join argv " ") " " path) nil 1 "" (msg err))
+                        (require (equal (sys-lstat path) st) (cat "changed: " path)))
+                      (reset! c))))
+         (not-dir (lambda ((path str)) -> str
+                    (cat "cannot open or create " path " (errno 20); every part of the path must be a directory and not a link")))
+         (not-file (cat "not a regular file: " log)))
+    (tool! (list "mkdir" "--" other))
+    (special log (list "ln" "-s" "--" victim) not-file)
+    (special log (list "ln" "-s" "--" "nowhere") not-file)
+    (special log (list "ln" "-s" "--" "log.txt") not-file)
+    (special log (list "mkdir" "--") not-file)
+    (special log (list "mkfifo" "--") not-file)
+    (special (cat out "/b") (list "ln" "-s" "--" other) (not-dir (cat out "/b")))
+    (special (cat out "/b") (list "touch" "--") (not-dir (cat out "/b")))
+    (special out (list "ln" "-s" "--" other) (not-dir (cat out "/a")))
+    (tool! (list "ln" "-s" "--" other (in-root c "above")))
+    (expect (setting c "OUT" (in-root c "above/out")) "link above OUT" nil 1 "" (msg (not-dir (in-root c "above/out/a"))))
+    (expect (setting c "OUT" (in-root c "above/../out")) "link and .." nil 1 "" (msg (not-dir (in-root c "above/../out/a"))))
+    (require (null (sys-readdir-result other)) "wrote through a link")))
+
+;; A directory that cannot be created is reported with the error of that attempt. Root needs its power over permissions
+;; taken away for this.
+(def- check-read-only ((c Ctx)) -> bool !exec
+  (let ((dir (in-root c "read-only")))
+    (tool! (list "mkdir" "-m" "555" "--" dir))
+    (expect (under (setting c "OUT" (cat dir "/out")) (if (root-user-p) (list "setpriv" "--bounding-set=-dac_override") nil))
+      "read-only parent of OUT" nil 1 "" (msg (cat "cannot open or create " dir "/out/a (errno 13)")))
+    ;; Another process creates the directory first, so the driver tries to open it again, and then it is gone.
+    (expect (under c (list "strace" "--quiet=all" "-o" "/dev/null" "-e" "inject=mkdirat:error=EEXIST"))
+      "directory of another process" nil 1 "" (msg (cat "cannot open or create " (in-root c "out/a") " (errno 2)")))
+    (tool! (list "rmdir" "--" dir))))
+
+;; A log is replaced, not overwritten, so another name of the old file keeps its text. A link that appears during a run
+;; is not followed. OUT may be relative.
+(def- check-replacement ((c Ctx) (victim str)) -> bool (!fs-ro !exec)
+  (let ((d (setting c "SKIP_REF" "1")) (log (in-root c "out/a/log.txt")))
+    (tool! (list "mkdir" "-p" "--" (in-root c "out/a")))
+    (tool! (list "ln" "--" victim log))
+    (expect d "hard link" nil 0 (short-output) (short-report c "" ""))
+    (require (equal (read-file victim) "untouched") "text of a linked log")
+    (check-logs! c)
+    (expect (with-env d (list (cons "MOCK_RUN" "a:link") (cons "MOCK_VICTIM" victim))) "link during a run" nil 1 (short-output)
+      (short-report c "a" (msg (cat "run a: not a regular file: " log))))
+    (require (and (equal (read-file victim) "untouched") (equal (sys-readlink log) victim)) "link during a run")
+    (reset! c)
+    (let ((r (invoke (setting d "OUT" "..//./out") (in-root c "work") nil)))
+      (require (and (fx= (at r 0) 0) (equal (at r 1) (short-output))) (cat "relative OUT: " (at r 2))))
+    (check-logs! c)))
+
+;; Run a with a log "untouched" from before, under a command that lets the driver fail to write the new one, or not if
+;; err is "". The old log must stay, with no other file next to it, and the check still runs. The stand-ins write no
+;; file, because a size limit applies to them too.
+(def- write-case ((c Ctx) (label str) (words StrList) (err str)) -> bool (!fs !exec)
+  (let ((d (with-env c (list (cons "SKIP_REF" "1") (cons "CONFIGS" "a") (cons "PN_CONFIGS" " ") (cons "MOCK_BIN" nil))))
+        (written (equal err "")))
+    (tool! (list "mkdir" "-p" "--" (in-root c "out/a")))
+    (write-file (in-root c "out/a/log.txt") "untouched")
+    (tool! (list "chmod" "644" "--" (in-root c "out/a/log.txt")))
+    (write-program! (in-root c "bench") (bench-sh))
+    (expect (under d words) label nil (if written 0 1) (cat "built\n" (shown "a") (table))
+      (cat (compile-report c) (run-report c "a" "a") (if written "" (msg (cat "run a: " err))) (check-report c "a")))
+    (check-log c "a" (if written (log-text "a" "a") "untouched"))
+    (reset! c)))
+
+;; Soft file size limits, limits that cannot be read, and failed system calls of the driver.
+(def- check-writes ((c Ctx)) -> bool (!fs !exec)
+  (let* ((size (len (log-text "a" "a")))
+         (exceeds "log exceeds the file size limit")
+         (failed (cat "cannot write " (in-root c "out/a/log.txt")))
+         (limited (lambda ((limit str) (err str)) -> bool
+                    (write-case c (cat "limit " limit) (list "prlimit" (cat "--fsize=" limit ":") "--") err)))
+         (injected (lambda ((words StrList) (err str)) -> bool
+                     (write-case c (string-join words " ") (append (list "strace" "--quiet=all" "-o" "/dev/null") words) err))))
+    (limited "0" exceeds)
+    (limited (str (fx- size 1)) exceeds)
+    (limited (str size) "")
+    (limited "9223372036854775807" "")
+    (limited "9223372036854775808" exceeds)
+    (limited "18446744073709551614" exceeds)
+    (injected (list "-P" "/proc/self/limits" "-e" "inject=openat,stat,statx,newfstatat:error=ENOENT") "cannot read the file size limit")
+    (write-case c "umask 0" (list "sh" "-c" "umask 0; exec \"$@\"" "sh") "")
+    (injected (list "-e" "inject=pwrite64:error=ENOSPC") failed)
+    (injected (list "-e" "inject=pwrite64:retval=0") failed)
+    (injected (list "-e" "inject=fdatasync:error=EIO") failed)
+    (injected (list "-e" "inject=renameat2:error=EACCES") failed)))
+
+;; While the driver waits for fdatasync, a link to the victim, symbolic with the flag -sf and hard with -f, takes the name
+;; of its new file. The driver must neither publish nor remove it. Status 99 reports that it did.
+(def- check-substitution ((c Ctx) (victim str) (flag str)) -> bool (!fs !exec)
+  (let ((dir (in-root c "out/a"))
+        (script (cat "dir=$1 victim=$2 flag=$3; shift 3; \"$@\" & "
+                     "until tmp=$(compgen -G \"$dir/.log.txt.*\"); do kill -0 \"$!\" || exit 98; sleep 0.01; done; "
+                     "ln \"$flag\" -- \"$victim\" \"$tmp\"; rc=0; wait \"$!\" || rc=$?; "
+                     "[ \"$tmp\" -ef \"$victim\" ] || exit 99; rm -- \"$tmp\"; exit \"$rc\"")))
+    (write-case c (cat "ln " flag)
+      (list "bash" "-c" script "bash" dir victim flag "strace" "--quiet=all" "-o" "/dev/null" "-e" "inject=fdatasync:delay_enter=3000000")
+      (cat "cannot write " dir "/log.txt"))))
+
+;; Stdout or stderr that accepts no byte. All steps still happen, all logs are complete, and the status is 1.
+(def- check-stdout ((c Ctx) (label str) (words StrList)) -> bool (!fs-ro !exec)
+  (let* ((lost (msg "cannot write to standard output")) (d (setting c "SKIP_REF" "1"))
+         (runs (cat (run-report c "a" "a") lost (run-report c "b" "b") lost (run-report c "a_pn" "a") lost (check-report c "a,b,a_pn") lost)))
+    (expect (under c words) (cat label " for all steps") nil 1 ""
+      (cat (ref-report c "a,b" nil) lost (ref-report c "a" t) lost (compile-report c) lost runs))
+    (check-logs! c)
+    (expect (under (setting c "MOCK_COMPILE" "7") words) (cat label " and failed compilation") nil 7 ""
+      (cat (ref-report c "a,b" nil) lost (ref-report c "a" t) lost (compile-report c) lost (msg "compilation failed with status 7")))
+    (reset! c)
+    (expect (under d words) (cat label " without reference data") nil 1 "" (cat (compile-report c) lost runs))
+    (check-logs! c)
+    (expect (under c words) (cat label " for help") (list "--help") 1 "" lost)))
+
+;; Stderr that accepts no byte, for the driver and for alien-run, which writes the reports itself.
+(def- check-stderr ((c Ctx) (script Ctx)) -> bool (!fs-ro !exec)
+  (let ((full (list "sh" "-c" "exec \"$@\" 2>/dev/full" "sh"))
+        (closed (list "sh" "-c" "exec \"$@\" 2>&-" "sh")))
+    (expect (under (setting c "SKIP_REF" "1") full) "full device as stderr" nil 1 (short-output) "")
+    (check-logs! c)
+    (expect (under (setting script "SKIP_REF" "1") full) "full device as stderr of alien-run" nil 1 (short-output) "")
+    (check-logs! c)
+    (expect (under (setting c "SKIP_REF" "1") closed) "closed stderr" nil 1 (short-output) "")
+    (check-logs! c)
+    (expect (under (setting script "SKIP_REF" "1") closed) "closed stderr of alien-run" nil 1 (short-output) "")
+    (check-logs! c)))
+
+;; Send an output of a command to a file. op is the redirection.
+(def- into ((op str) (file str)) -> StrList
+  (list "sh" "-c" (cat "file=$1; shift; exec \"$@\" " op "\"$file\"") "sh" file))
+
+;; Line of 33 bytes that a run of these cases prints.
+(def- padded ((run str)) -> str
+  (cat run "                               \n"))
+
+;; Check the logs of runs that print one such line.
+(def- check-padded-logs ((c Ctx) (runs StrList)) -> bool !fs-ro
+  (or (null runs) (progn (check-log c (car runs) (padded (car runs))) (check-padded-logs c (cdr runs)))))
+
+;; Runs with logs of 33 bytes, a file size limit of 33 and one output in a file that holds text before. words start the
+;; command. A write over the limit must not end it: it finishes all runs, logs and the check. The file must then hold kept.
+(def- check-limited ((c Ctx) (words StrList) (runs StrList) (op str) (text str) (rc i64) (out str) (err str) (kept str)) -> bool (!fs !exec)
+  (let ((file (in-root c "output")) (label (cat "file size limit for " op " after " (str (len text)) " bytes"))
+        (d (with-env (setting c "CONFIGS" (string-join runs " ")) (list (cons "SKIP_REF" "1") (cons "PN_CONFIGS" " ") (cons "MOCK_BIN" nil)))))
+    (write-program! (in-root c "bench") "#!/bin/sh\nprintf '%-32s\\n' \"${5##*/}\"\n")
+    (write-file file text)
+    (expect (under d (append (list "prlimit" "--fsize=33:" "--") (append (into op file) words))) label nil rc out err)
+    (require (equal (read-file file) kept) (cat label ": " (read-file file)))
+    (check-padded-logs c runs)
+    (tool! (list "rm" "--" file))
+    (reset! c)))
+
+;; Only the output of one step before the runs is too long for the file size limit. The status is still 1 at the end.
+(def- check-early-loss ((c Ctx) (step str)) -> bool (!fs !exec)
+  (let* ((file (in-root c "output")) (lost (lambda ((name str)) -> str (if (equal name step) (msg "cannot write to standard output") "")))
+         (d (with-env (setting c "MOCK_LONG" step) (list (cons "CONFIGS" "a") (cons "MOCK_BIN" nil) (cons "MOCK_QUIET" "1")))))
+    (write-program! (in-root c "bench") "#!/bin/sh\necho \"${5##*/}\"\n")
+    (expect (under d (append (list "prlimit" "--fsize=33:" "--") (into ">" file))) (cat "long output of " step) nil 1 ""
+      (cat (ref-report c "a" nil) (lost "ref") (ref-report c "a" t) (lost "pn") (compile-report c) (lost "compile")
+           (lock c) (lock c) (check-report c "a,a_pn")))
+    (require (equal (read-file file) "a\na_pn\n") (cat "long output of " step ": " (read-file file)))
+    (check-log c "a" "a\n")
+    (check-log c "a_pn" "a_pn\n")
+    (tool! (list "rm" "--" file))
+    (reset! c)))
+
+;; Command that makes every fstat of the output file fail in the next program, but not in its children.
+(def- without-fstat ((c Ctx)) -> StrList
+  (list "strace" "--quiet=all" "-o" "/dev/null" "-P" (in-root c "output") "-e" "inject=fstat,newfstatat,statx:error=EACCES"))
+
+;; Regular files as stdout or stderr of the driver, with a file size limit or without information about it.
+(def- check-output-files ((c Ctx)) -> bool (!fs !exec)
+  (let* ((q (setting c "MOCK_QUIET" "1")) (abc (list "a" "b" "c")) (file (in-root c "output"))
+         (lost (msg "cannot write to standard output")) (check (check-report c "a,b,c")) (compile (compile-report c))
+         (none (cat compile (lock c) lost (lock c) lost (lock c) lost check))
+         (lines (cat (padded "a") (padded "b") (padded "c")))
+         (unreadable (lambda ((path str)) -> bool
+                       (progn
+                         (expect (under c (append (into ">" file) (list "strace" "--quiet=all" "-o" "/dev/null" "-P" path
+                                                                        "-e" "inject=openat,stat,statx,newfstatat:error=ENOENT")))
+                           (cat "help without " path) (list "--help") 1 "" lost)
+                         (require (equal (read-file file) "") (cat "output without " path))))))
+    (check-limited q nil abc ">" "" 1 "" (cat compile (lock c) (lock c) lost (lock c) lost check) (padded "a"))
+    (check-limited q nil abc ">>" "" 1 "" (cat compile (lock c) (lock c) lost (lock c) lost check) (padded "a"))
+    (check-limited q nil abc ">>" "x" 1 "" none "x")
+    ;; The compiler prints a line that is lost, but it succeeds.
+    (check-limited c nil abc ">>" (padded "z") 1 "" (cat compile lost (lock c) lost (lock c) lost (lock c) lost check lost) (padded "z"))
+    (check-early-loss c "ref")
+    (check-early-loss c "pn")
+    (check-early-loss c "compile")
+    ;; Every report is longer than the limit.
+    (check-limited q nil abc "2>" "" 1 lines "" "")
+    ;; The line of the only run replaces the old one.
+    (check-limited q nil (list "a") "1<>" (padded "z") 0 "" (cat compile (lock c) (check-report c "a")) (padded "a"))
+    (check-limited q nil abc "1<>" (padded "z") 1 "" (cat compile (lock c) (lock c) lost (lock c) lost check) (padded "a"))
+    (check-limited q (without-fstat c) abc ">" "" 1 "" none "")
+    (check-limited q (without-fstat c) abc "2>" "" 1 lines "" "")
+    (unreadable "/proc/self/limits")
+    (unreadable "/proc/self/fdinfo/1")
+    (tool! (list "rm" "--" file))))
+
+;; The same files as stdout or stderr of alien-run. The driver then writes to pipes and loses nothing, and alien-run
+;; writes all of its output at once or not at all.
+(def- check-runner-files ((c Ctx)) -> bool (!fs !exec)
+  (let* ((q (setting c "MOCK_QUIET" "1")) (abc (list "a" "b" "c")) (file (in-root c "output"))
+         (all (cat (compile-report c) (lock c) (lock c) (lock c) (check-report c "a,b,c")))
+         (failure "alien-run: error: Cannot write to stdout\n")
+         (lost (cat all failure))
+         (only (cat (compile-report c) (lock c) (check-report c "a")))
+         (only-lost (cat only failure))
+         (lines (cat (padded "a") (padded "b") (padded "c")))
+         (hidden (lambda ((path str)) -> StrList
+                   (list "strace" "--quiet=all" "-o" "/dev/null" "-P" path "-e" "inject=openat,stat,statx,newfstatat:error=ENOENT"))))
+    (check-limited q nil abc ">" "" 1 "" lost "")
+    (check-limited q nil abc ">>" "" 1 "" lost "")
+    (check-limited q nil abc ">>" "x" 1 "" lost "x")
+    (check-limited q nil (list "a") ">>" "x" 1 "" only-lost "x")
+    (check-limited c nil abc ">>" (padded "z") 1 "" lost (padded "z"))
+    (check-limited q nil abc "2>" "" 1 lines "" "")
+    (check-limited q nil (list "a") "1<>" (padded "z") 0 "" only (padded "a"))
+    (check-limited q nil (list "a") ">>" "" 0 "" only (padded "a"))
+    (check-limited q (without-fstat c) abc ">" "" 1 "" lost "")
+    (check-limited q (without-fstat c) abc "2>" "" 1 lines "" "")
+    (check-limited q (hidden "/proc/self/limits") abc ">" "" 1 "" lost "")
+    (check-limited q (hidden "/proc/self/fdinfo/1") (list "a") ">" "" 1 "" only-lost "")
+    ;; Without a limit, output reaches a file whose type is unknown.
+    (expect (under (setting c "SKIP_REF" "1") (append (into ">" file) (without-fstat c))) "alien-run without fstat" nil 0 ""
+      (short-report c "" ""))
+    (require (equal (read-file file) (short-output)) "output of alien-run without fstat")
+    (check-logs! c)
+    (tool! (list "rm" "--" file))))
+
+;; Files that alien-run writes to its cache are subject to the limit too. It refuses to compile, but runs a compiled driver
+;; even when the hint file for the next start is missing and too long to be written.
+(def- check-runner-cache ((c Ctx)) -> bool (!fs !exec)
+  (let* ((cache (in-root c "cache")) (d (setting (setting c "MOCK_QUIET" "1") "ALIEN_SCRIPT_CACHE" cache))
+         (r (invoke (under d (list "prlimit" "--fsize=33:" "--")) (in-root c "work") (list "--help"))))
+    (require (and (fx= (at r 0) 1) (equal (at r 1) "") (string-eq-at (at r 2) 0 "alien-run: error: cannot stage "))
+             (cat "compilation with a file size limit: status " (str (at r 0)) "\n" (at r 2)))
+    (require (fx= (at (invoke d (in-root c "work") (list "--help")) 0) 0) "compilation without a file size limit")
+    (tool! (list "sh" "-c" "rm -- \"$1\"/.hint-*" "sh" cache))
+    (check-limited d nil (list "a") ">" "" 0 "" (cat (compile-report c) (lock c) (check-report c "a")) (padded "a"))
+    (tool! (list "sh" "-c" "for f in \"$1\"/.hint-* \"$1\"/.tmp.*; do [ ! -e \"$f\" ] || exit 1; done" "sh" cache))
+    (tool! (list "rm" "-r" "--" cache))))
+
+;; A working directory below one that cannot be searched. WT names the checkout, so the driver does not need it. Root
+;; needs its power over permissions taken away for this.
+(def- check-unsearchable ((c Ctx) (modes StrList)) -> bool (!fs-ro !exec)
+  (if (null modes)
+    t
+    (let* ((dir (in-root c "closed")) (label (cat "working directory below mode " (car modes)))
+           (drop (if (root-user-p) (list "setpriv" "--bounding-set=-dac_override,-dac_read_search") nil))
+           (words (append (list "sh" "-c" "cd -- \"$1/in\" && chmod \"$2\" -- \"$1\" && shift 2 && exec \"$@\"" "sh" dir (car modes)) drop)))
+      (tool! (list "mkdir" "-p" "--" (cat dir "/in")))
+      (require (not (fx= (at (sh/exec-cmd (append words (list "ls" "-d" "--" (cat dir "/in"))) "") 0) 0)) (cat label " can be searched"))
+      (tool! (list "chmod" "755" "--" dir))
+      (expect (under (setting c "SKIP_REF" "1") words) label nil 0 (short-output) (short-report c "" ""))
+      (check-logs! c)
+      (tool! (list "chmod" "755" "--" dir))
+      (tool! (list "rm" "-r" "--" dir))
+      (check-unsearchable c (cdr modes)))))
+
+;; ---- Entry ----
+
+;; Environment of all cases: a short schedule, the stand-ins without faults, and nothing from an outer alien-run.
+(def- base-env ((root str)) -> EnvPairs
+  (list (cons "LC_ALL" "C") (cons "ALIEN_SCRIPT_PATH" nil) (cons "CUDA_VISIBLE_DEVICES" nil) (cons "LD_LIBRARY_PATH" "/nowhere")
+        (cons "PATH" (cat root "/bin:/usr/bin:/bin")) (cons "WT" (cat root "/co")) (cons "DATA" (cat root "/data"))
+        (cons "OUT" (cat root "/out")) (cons "ITERS" "4") (cons "CONFIGS" "a b") (cons "PN_CONFIGS" "a") (cons "SKIP_REF" nil)
+        (cons "PYTHON3" "python3") (cons "BIN" (cat root "/bench")) (cons "LOCK" (cat root "/gpu.lock"))
+        (cons "CUDA_LIBS" (cat root "/libs")) (cons "MOCK_BIN" (cat root "/bench-source")) (cons "MOCK_REF" nil) (cons "MOCK_PN" nil)
+        (cons "MOCK_COMPILE" nil) (cons "MOCK_RUN" nil) (cons "MOCK_CHECK" nil) (cons "MOCK_QUIET" nil) (cons "MOCK_LONG" nil)))
+
+;; Compile the driver, create the stand-ins and check all cases.
+(def- exercise ((repo str) (tmp str)) -> bool (!fs !exec)
+  (let* ((root (cat tmp "/it's a=b")) (elf (cat tmp "/run_decode_xform")) (victim (cat root "/victim"))
+         (src (cat repo "/bench/ml/xform/run_decode_xform.aln"))
+         (libs (list "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/ml/xform")))
+         (c (make-ctx root (list elf) (base-env root)))
+         (script (make-ctx root (append (list (cat repo "/build/alien-run")) (append libs (list src))) (base-env root))))
+    (tool! (append (list (cat repo "/build/alien")) (append libs (list "--strict-types" "-O2" "--verify-ir" "--file" src "--bin" elf))))
+    (setup! c)
+    (write-file victim "untouched")
+    (check-pipeline c)
+    (check-pipeline script)
+    (check-options c)
+    (check-options script)
+    ;; Python is looked up first, so this message shows that the driver found the checkout of its script.
+    (refuses (with-env script (list (cons "WT" nil) (cons "PYTHON3" "no-such-python"))) "checkout of the script" nil
+      "missing tool: no-such-python")
+    (check-lists c)
+    (check-defaults c)
+    (check-checkouts c elf)
+    (check-parents c)
+    (check-programs c)
+    (check-path c)
+    (check-settings c)
+    (check-step-failures c)
+    (check-run-failures c)
+    (check-links c victim)
+    (check-read-only c)
+    (check-replacement c victim)
+    (check-writes c)
+    (check-substitution c victim "-sf")
+    (check-substitution c victim "-f")
+    (check-stdout c "full device" (list "sh" "-c" "exec \"$@\" >/dev/full" "sh"))
+    (check-stdout c "closed pipe" (list "bash" "-c" "exec > >(exit 0); wait \"$!\"; exec \"$@\"" "bash"))
+    (check-stderr c script)
+    (check-output-files c)
+    (check-runner-files script)
+    (check-runner-cache script)
+    (check-unsearchable c (list "000" "600" "444"))
+    (require (equal (read-file victim) "untouched") "victim")))
+
+;; Run the pure checks and all cases. A missing tool is a failure, not a skipped case. The temporary directory is
+;; resolved first, because the driver refuses links.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((repo (sh/cwd)))
+    (if (and (not (null repo)) (checks/core-checks)
+             (sh/with-temp-dir "xform" (lambda ((dir str)) -> bool (exercise repo (sh/realpath-existing dir)))))
+      (progn (print "RUN_DECODE_XFORM_ALL_PASSED") 0)
+      1)))
