@@ -684,15 +684,15 @@
   ;; Normalize any map returned by an untyped/legacy handler into HttpHandlerOut (defaulting missing
   ;; :headers to an empty map, dropping unknown extra keys, and ignoring a falsy :streamed nil).
   (def- (normalize-handler-map v) ((res (map sym v))) -> HttpHandlerOut
-    (if (and (has res ':streamed) (not (null (get res ':streamed))))
+    (if (not (null (get res ':streamed)))
       (map ':streamed t
-           ':keep-alive (and (has res ':keep-alive) (not (null (get res ':keep-alive))))
+           ':keep-alive (not (null (get res ':keep-alive)))
            ':ok (if (has res ':ok) (not (null (get res ':ok))) t))
-      (let* ((s0 (if (has res ':status) (get res ':status) 200))
+      (let* ((s0 (get res ':status))
              (status (if (and (fixnump s0) (fx>= s0 100) (fx<= s0 999)) s0 200))
-             (h0 (if (has res ':headers) (get res ':headers) nil))
+             (h0 (get res ':headers))
              (hdrs (if (mapp h0) (coerce-resp-hdrs h0) (map)))
-             (b0 (if (has res ':body) (get res ':body) ""))
+             (b0 (get res ':body))
              (body (if (stringp b0) b0 "")))
         (map ':status status ':headers hdrs ':body body))))
 
@@ -887,11 +887,11 @@
             ((serve-response fd resp t head-p wr-tmo) cache)
             (t nil))))))
 
-  ;; Inline 7-byte SWAR visible ASCII test [32..126] (private to acr_http for closed-world inlining in conn-serve-memo).
+  ;; Inline 7-byte SWAR visible ASCII test: bytes 0..5 in [32..126] and top byte 6 in [33..126] (2 tests, 0 trailing-OWS branch).
   (def- vis-word7-p ((w i64)) -> bool
     (let ((high 36170086419038336))
-      (and (fx= (fxand w high) 0) (fx= (fxand (fx- (fxor w high) 9042521604759584) high) high)
-           (fx= (fxand (fx+ w 282578800148737) high) 0))))
+      (and (fx= (fxand (fxor w (fx+ w 282578800148737)) high) 0)
+           (fx= (fxand (fx- (fxor w high) 9323996581470240) high) high))))
 
   ;; Serve the first single-header-delta request after try-delta-step succeeds, then enter the unpacked memo loop.
   (def- (conn-serve-delta-enter v !e u) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
@@ -900,11 +900,9 @@
                                          (cache WireCache))
                                         -> sym (!io !actors !e)
     (if-some (nc (serve-keep-alive fd handler (if (fx= 0 1) 'req nreq) head-p wr-tmo cache))
-      (let* ((wlen (string-length nwire))
-             (suflen (at memo 3))
-             (wel (fx- wlen suflen))
-             (wtail7 (if (fx>= wel 7) (bytes-u56-at nwire (fx- wel 7)) -1)))
-        (conn-serve-memo fd handler cfg (fx- rem-reqs 1) nwire wlen wtail7 nreq nhdrs
+      (let* ((suflen (at memo 3))
+             (wel (fx- (string-length nwire) suflen)))
+        (conn-serve-memo fd handler cfg (fx- rem-reqs 1) nwire (bytes-u56-at nwire (fx- wel 7)) nreq nhdrs
           (at memo 0) (at memo 1) (at memo 2) suflen (at memo 4) head-p want rd-tmo wr-tmo
           nc (at nc 3) (at nc 4) (if (eq head-p (at nc 5)) (at nc 7) nil)))
       'done))
@@ -922,10 +920,9 @@
                     (http-trim-right chunk vlo nel) nel)))
         (if (fx< vlo vhi) (sub chunk vlo vhi) ""))))
 
-  ;; Unpacked direct keep-alive loop for single-header-delta GET/HEAD requests; runs handlers outside any arena so
-  ;; large FBIP vectors keep in-place updates and fresh dynamic responses never trigger old-gen arena evacuation.
+  ;; L1i-compact direct keep-alive loop for single-header-delta GET/HEAD requests (tail7-first repeat check, 2-test SWAR).
   (def- (conn-serve-memo v !e u r) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
-                                    (rem-reqs i64) (wire str) (wlen i64) (wtail7 i64) (req (map sym u)) (hdrs HttpHeaders)
+                                    (rem-reqs i64) (wire str) (wtail7 i64) (req (map sym u)) (hdrs HttpHeaders)
                                     (pre str) (suf str) (vlo0 i64) (suflen i64) (key str)
                                     (head-p bool) (want i64) (rd-tmo i64) (wr-tmo i64)
                                     (cache WireCache) (cwire str) (cwlen i64) (cresp r))
@@ -944,19 +941,12 @@
                      (if (or (fx> cn 256) (fx< nel vlo0)
                              (not (string-eq-at chunk nel suf)) (not (string-eq-at chunk 0 pre)))
                        nil
-                       (let* ((has-t7 (fx>= nel 7))
-                              (tail7 (if has-t7 (bytes-u56-at chunk (fx- nel 7)) -1))
-                              (same-val
-                                (and (fx= cn wlen)
-                                     (or (fx= vlo0 nel)
-                                         (and (if (and has-t7 (fx>= wtail7 0))
-                                                (fx= tail7 wtail7)
-                                                (fx= (byte chunk (fx- nel 1)) (byte wire (fx- nel 1))))
-                                              (fx= (http-common-prefix-len chunk wire vlo0 nel) nel))))))
-                         (if same-val req
+                       (let ((tail7 (bytes-u56-at chunk (fx- nel 7))))
+                         (if (and (fx= tail7 wtail7) (fx= cn (string-length wire))
+                                  (or (fx= vlo0 nel) (fx= (http-common-prefix-len chunk wire vlo0 nel) nel)))
+                           req
                            (let* ((vl (fx- nel vlo0))
-                                  (val (if (and (fx> vl 0) (fx<= vl 8) has-t7 (vis-word7-p tail7)
-                                                (fx> (fxshr tail7 48) 32)
+                                  (val (if (and (fx> vl 0) (fx<= vl 8) (vis-word7-p tail7)
                                                 (let ((b0 (byte chunk vlo0))) (and (fx> b0 32) (fx<= b0 126))))
                                          (sub chunk vlo0 nel)
                                          (memo-extract-slow chunk vlo0 nel))))
@@ -970,15 +960,15 @@
                        cache)
                      (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache (make-prev-req (if (fx= 0 1) 'req req) wire))))
                  (let ((resp (handler (if (fx= 0 1) 'req req-out))))
-                   (if (and (not (null cresp)) (eq resp cresp))
+                   (if (and (eq resp cresp) (not (null cresp)))
                      (if-some (nw (__acr_rt_tcp_write fd cwire wr-tmo))
                        (if (fx= nw cwlen)
-                         (conn-serve-memo fd handler cfg (fx- rem-reqs 1) wire wlen wtail7 req hdrs
+                         (conn-serve-memo fd handler cfg (fx- rem-reqs 1) wire wtail7 req hdrs
                            pre suf vlo0 suflen key head-p want rd-tmo wr-tmo cache cwire cwlen cresp)
                          'done)
                        'done)
                      (if-some (nc (serve-keep-alive-miss fd resp head-p wr-tmo cache))
-                       (conn-serve-memo fd handler cfg (fx- rem-reqs 1) wire wlen wtail7 req hdrs
+                       (conn-serve-memo fd handler cfg (fx- rem-reqs 1) wire wtail7 req hdrs
                          pre suf vlo0 suflen key head-p want rd-tmo wr-tmo
                          nc (at nc 3) (at nc 4) (if (eq head-p (at nc 5)) (at nc 7) nil))
                        'done)))))))))))
@@ -1007,7 +997,7 @@
                  (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache (make-prev-req (if (fx= 0 1) 'req req) wire)))))
             (t
              (let ((resp (handler (if (fx= 0 1) 'req req))))
-               (if (and (not (null cresp)) (eq resp cresp))
+               (if (and (eq resp cresp) (not (null cresp)))
                  (if-some (nw (__acr_rt_tcp_write fd cwire wr-tmo))
                    (if (fx= nw cwlen)
                      (conn-serve-exact fd handler cfg (fx- rem-reqs 1) wire wlen req hdrs head-p want rd-tmo wr-tmo
@@ -1437,33 +1427,33 @@
                      (req (https-bind-req req0 ka me gate epoch))
                      (head-p (equal method "HEAD"))
                      (resp (handler req))
-                     (streamed (and (mapp resp) (has resp ':streamed) (not (null (get resp ':streamed))))))
+                     (streamed (and (mapp resp) (not (null (get resp ':streamed))))))
                 (if streamed
                   ;; Streamed response marker: ask gate for final TLSConnection and advance its epoch.
                   (let ((closed (https-close-gate me gate epoch cfg c1)))
                     (if (eq (at closed 0) 'done)
                       (when-some (cf (at closed 1))
-                        (if (and ka (at closed 2) (has resp ':keep-alive) (not (null (get resp ':keep-alive))))
+                        (if (and ka (at closed 2) (not (null (get resp ':keep-alive))))
                           (https-conn-serve-loop cfd cf next-buf handler cfg (fx- rem-reqs 1) gate (fx+ epoch 1))
                           cf))
                       nil))
                   ;; Plain or invalid response: c1's single-owner runtime epoch fails closed if handler claimed a stream.
                   (let* ((valid (mapp resp))
-                         (s0 (if (and valid (has resp ':status)) (get resp ':status) 200))
+                         (s0 (if valid (get resp ':status) 200))
                          (status
                            (cond
                              ((not valid) 500)
                              ((and (fixnump s0) (fx>= s0 100) (fx<= s0 999))
                               s0)
                              (t 200)))
-                         (h0 (if (and valid (has resp ':headers)) (get resp ':headers) nil))
+                         (h0 (if valid (get resp ':headers) nil))
                          (hdrs
                            (cond
                              ((not valid)
                               (map "content-type" "text/plain; charset=utf-8"))
                              ((mapp h0) (coerce-resp-hdrs h0))
                              (t (map))))
-                         (b0 (if (and valid (has resp ':body)) (get resp ':body) ""))
+                         (b0 (if valid (get resp ':body) ""))
                          (body
                            (cond
                              ((not valid) "Invalid Handler Response")
