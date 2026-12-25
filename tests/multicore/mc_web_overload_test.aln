@@ -1,0 +1,559 @@
+;;; build/alien --acr --lib-dir lib --file tests/multicore/mc_web_overload_test.aln \
+;;;   --bin /tmp/mc-web
+;;; ALIEN_ACR_WORKERS=4 ALIEN_ACR_DIRTY_WORKERS=2 timeout 20 /tmp/mc-web -- --expect-width 4
+;;; Set MC_STRESS=1 for the heavier run.
+(import mc_common :as mc)
+(import web.h1 :as h)
+(import web.types :as wt)
+(import acr_net :as net)
+(import acr_http :as http)
+(import acr_h2 :as h2)
+(import acr_quic :as q)
+
+;; Fail closed, including inside workers (the parent requires every completion).
+(def- check ((ok bool) (why str)) -> bool (if ok t (error why)))
+
+;; Produce a nonuniform body spanning many transport writes.
+(def- grow ((s str) (n i64)) -> str
+  (if (fx= n 0) s (grow (cat s s) (fx- n 1))))
+
+;; Encode both client and pipeline index so repeats cannot replace missing replies.
+(def- path ((id i64) (k i64)) -> str (cat "/" (str id) "/" (str k)))
+
+;; Each body is long enough to fill a small TX ring by itself.
+(def- payload ((p str)) -> str (cat p ":" (grow "ab8" 10)))
+
+;; Exact lengths and CRCs, plus direct byte comparison even on checksum collisions.
+(def- intact ((body str) (want str)) -> bool
+  (and (fx= (len body) (len want))
+       (fx= (crc32-ieee-str 0 body 0 (len body)) (crc32-ieee-str 0 want 0 (len want)))
+       (equal body want)))
+
+;; Independent canonical headers for both transports. Reject duplicate or extra framing.
+(def- head ((n i64) (web bool) (last bool)) -> str
+  (cat "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n"
+    (if web "x-content-type-options: nosniff\r\n" "") "content-length: " (str n)
+    "\r\nconnection: " (if last "close" "keep-alive") "\r\n\r\n"))
+
+;; Walk by independently predicted lengths. Require the entire stream, including EOF.
+(def- valid ((s str) (off i64) (id i64) (k i64) (depth i64) (web bool)) -> bool
+  (if (fx= k depth) (fx= off (len s))
+    (let* ((b (payload (path id k))) (next (fx+ k 1))
+           (hdr (head (len b) web (and (not web) (fx= next depth))))
+           (start (fx+ off (len hdr))) (end (fx+ start (len b))))
+      (and (fx<= end (len s)) (string-eq-at s off hdr) (intact (sub s start end) b)
+           (valid s end id next depth web)))))
+
+;; Kill a one-byte cut, a missing middle response and a same-length substitution.
+(def- oracle-check () -> bool
+  (let* ((a (payload (path 1 0))) (b (payload (path 1 1))) (c (payload (path 1 2)))
+         (hdr (head (len a) t nil)) (ok (cat hdr a hdr b hdr c)))
+    (check (valid ok 0 1 0 3 t) "oracle rejects control")
+    (check (not (valid (sub ok 0 (fx- (len ok) 1)) 0 1 0 3 t)) "missed cut")
+    (check (not (valid (cat hdr a hdr c) 0 1 0 3 t)) "missed drop")
+    (check (not (valid (cat hdr a hdr a hdr c) 0 1 0 3 t)) "missed duplicate")))
+
+;; One contiguous pipeline. Only the live TCP suite requests a close at its end.
+(def- pipeline ((id i64) (n i64) (close bool) (acc (list str))) -> str
+  (if (fx= n 0) (bytes-concat acc)
+    (let ((p (path id (fx- n 1))))
+      (pipeline id (fx- n 1) nil
+        (cons (cat "GET " p " HTTP/1.1\r\nHost: h\r\n"
+                (if close "Connection: close\r\n" "") "\r\n") acc)))))
+
+;; A real H1Conn per simulated transport. Retain slices, not a growing concatenation.
+(struct Peer (conn h/H1Conn) (rx str) (off i64) (tx (list str)))
+
+;; Keep responses deterministic across retries of safe requests.
+(def- serve ((rq wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+  (wt/resp-text 200 (payload (wt/webreq-path rq))))
+
+;; A zero-length write asks for the currently advertised window.
+(def- writer ((room i64)) -> (fn (str i64 i64) i64)
+  (lambda ((_s str) (_off i64) (n i64)) -> i64
+    (if (or (fx= n 0) (fx> n room)) room n)))
+
+;; One worker owns a credit account shared by all its connections.
+(def- credit () -> h/H1Credit (h/make-h1credit 81920 0 8192 0 0 0 0))
+
+;; Create simultaneous unadmitted peers, even when there is no slot left.
+(def- peers ((n i64) (depth i64) (opts h/H1Opts) (xs (pvec Peer))) -> (pvec Peer)
+  (let ((i (pvec-len xs)))
+    (if (fx= i n) xs
+      (let ((c (h/web-h1-conn-new 0 i 1 "local" 0 opts)))
+        (peers n depth opts (pvec-push xs (make-peer c (pipeline i depth nil nil) 0 nil)))))))
+
+;; Stall every reader initially, then keep twelve blocked while fast ones finish.
+(def- window ((i i64) (r i64)) -> i64
+  (cond ((fx< r 3) 0) ((fx>= i 12) 8192) ((fx< r 24) 0) (t 79)))
+
+;; Drive one fair turn. Never consume a byte the engine did not acknowledge.
+(def- turn ((p Peer) (i i64) (r i64) (cr h/H1Credit) (opts h/H1Opts))
+           -> h/H1StepRes (!try !dyn)
+  (let* ((off (peer-off p)) (rx (peer-rx p)) (room (window i r))
+         ;; Bodies below 4 KiB use one span. Drain old TX before the next head.
+         (n (if (fx> (h/h1conn-tx-pending-bytes (peer-conn p)) 0) 0
+              (fx- (fx+ 4 (string-find rx "\r\n\r\n" off)) off)))
+         (sr (h/web-h1-conn-step (peer-conn p) cr opts rx off n
+               nil (fx* r 10000) 0 serve (writer room))))
+    (check (not (h/h1stepres-closed sr)) "premature H1 close")
+    (check (fx<= (len (h/h1stepres-tx-out sr)) room)
+      (cat "H1 overran window: " (str i) "/" (str r) " n=" (str n)))
+    (check (fx<= (h/h1credit-used-bytes (h/h1stepres-credit sr))
+             (h/h1credit-budget-bytes cr)) "H1 over budget")
+    sr))
+
+;; Both admission and response queue exhaustion must occur, not just high occupancy.
+(def- pump ((xs (pvec Peer)) (i i64) (r i64) (depth i64) (opts h/H1Opts)
+            (cr h/H1Credit) (denied bool) (parked bool) (left i64)) -> bool (!try !dyn)
+  (cond
+    ((fx= left 0) (check (and denied parked (equal cr (credit))) "credit or coverage"))
+    ((fx> r (fx* depth 256)) (error (cat "H1 livelock: " (str left))))
+    ((fx= i (pvec-len xs)) (pump xs 0 (fx+ r 1) depth opts cr denied parked left))
+    (t (let* ((p (pvec-ref xs i)) (j (fx+ i 1)))
+         (if (h/h1conn-closed-p (peer-conn p))
+           (pump xs j r depth opts cr denied parked left)
+           (let* ((sr (turn p i r cr opts)) (c (h/h1stepres-conn sr))
+                  (cr1 (h/h1stepres-credit sr)) (tx (h/h1stepres-tx-out sr))
+                  (out (if (fx= (len tx) 0) (peer-tx p) (cons tx (peer-tx p))))
+                  (off (fx+ (peer-off p) (h/h1stepres-consumed sr)))
+                  (done (and (fx= off (len (peer-rx p)))
+                             (fx= (h/h1conn-tx-pending-bytes c) 0))))
+             (check (or (fx< i 12) (fx< r 24)) "fast peer blocked behind stalled reader")
+             (if done
+               (let ((end (h/web-h1-conn-release-credit c cr1)))
+                 (check (valid (bytes-concat (reverse out)) 0 i 0 depth t) "H1 pipeline")
+                 (pump (pvec-set xs i (make-peer (car end) "" 0 nil)) j r depth opts
+                   (cdr end) denied parked (fx- left 1)))
+               (pump (pvec-set xs i (make-peer c (peer-rx p) off out)) j r depth opts cr1
+                 (or denied (not (h/h1conn-admitted c)))
+                 (or parked (h/h1conn-parked-p c)) left))))))))
+
+;; Hard resets while holding RX and TX must return every byte exactly once.
+(def- abort-probe ((opts h/H1Opts) (rq str) (tx bool)) -> bool (!try !dyn)
+  (let* ((c (h/web-h1-conn-new 0 1 1 "local" 0 opts))
+         (sr (h/web-h1-conn-step c (credit) opts rq 0 (len rq) nil 1 0 serve (writer 7)))
+         (mid (h/h1stepres-conn sr)) (cr (h/h1stepres-credit sr))
+         (end (h/web-h1-conn-release-credit mid cr)))
+    (check (and (fx> (h/h1credit-used-bytes cr) 0)
+                (if tx (fx> (h/h1conn-tx-pending-bytes mid) 0)
+                  (fx> (h/h1credit-body-bytes cr) 0))) "reset did not interrupt work")
+    (check (and (equal (cdr end) (credit))
+                (equal end (h/web-h1-conn-release-credit (car end) (cdr end))))
+      "reset leaked credit")))
+
+;; With no control reserve, only the first accepted byte turns a clean close into RST.
+(def- cut-control ((opts h/H1Opts) (room i64)) -> bool (!try !dyn)
+  (let* ((cr (h/make-h1credit 81920 0 8192 8192 0 0 0))
+         (c (h/web-h1-conn-new 0 1 1 "local" 0 opts)) (bad "BAD\r\n\r\n")
+         (sr (h/web-h1-conn-step c cr opts bad 0 (len bad) nil 1 0 serve (writer room))))
+    (check (and (h/h1stepres-closed sr) (equal cr (h/h1stepres-credit sr))
+                (fx= room (len (h/h1stepres-tx-out sr)))
+                (eq (h/h1conn-aborted-p (h/h1stepres-conn sr)) (fx= room 1)))
+      "cut control reply: wrong FIN/RST")))
+
+;; Trickle a head one byte every 200 ms of virtual time. No byte may extend the deadline.
+(def- trickle ((c h/H1Conn) (cr h/H1Credit) (opts h/H1Opts) (rx str) (i i64))
+              -> (pair h/H1Conn h/H1Credit) (!try !dyn)
+  (if (fx= i (len rx)) (cons c cr)
+    (let ((sr (h/web-h1-conn-step c cr opts rx i 1 nil (fx* i 200000000) 0 serve (writer 8192))))
+      (check (and (not (h/h1stepres-closed sr)) (fx= (h/h1stepres-consumed sr) 1)
+                  (equal (h/h1stepres-tx-out sr) "")) "slow head answered early")
+      (trickle (h/h1stepres-conn sr) (h/h1stepres-credit sr) opts rx (fx+ i 1)))))
+
+;; A slowloris peer keeps its slot until exactly 5 s, then gets one 408 and frees all credit.
+(def- slow-head ((opts h/H1Opts)) -> bool (!try !dyn)
+  (let* ((end (trickle (h/web-h1-conn-new 0 1 1 "local" 0 opts) (credit) opts
+                "GET / HTTP/1.1\r\nHost:" 0))
+         (c (car end)) (cr (cdr end))
+         (early (h/web-h1-conn-check-timeouts c cr opts 4999999999 (writer 8192)))
+         (late (h/web-h1-conn-check-timeouts c cr opts 5000000000 (writer 8192))))
+    (check (and (not (h/h1stepres-closed early)) (equal (h/h1stepres-tx-out early) ""))
+      "slow head evicted early")
+    (check (and (h/h1stepres-closed late)
+                (string-eq-at (h/h1stepres-tx-out late) 0 "HTTP/1.1 408 "))
+      "slow head not evicted")
+    (check (equal (h/h1stepres-credit late) (credit)) "slow head leaked credit")))
+
+;; Four shards run 10,000 simulated reset cycles in stress mode, alternating RX and TX. They step
+;; the H1 engine in memory and open no sockets. The live TCP resets are in tcp below.
+(def- churn ((opts h/H1Opts) (pairs i64)) -> bool (!try !dyn)
+  (if (fx= pairs 0) t
+    (progn
+      (abort-probe opts "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 100\r\n\r\na" nil)
+      (abort-probe opts (pipeline 1 2 nil nil) t)
+      (churn opts (fx- pairs 1)))))
+
+;; Run independent shards on the ACR schedulers.
+(def- shard ((parent pid) (depth i64)) -> bool (!actors !try !dyn)
+  (let ((opts (h/make-h1opts 100 5000 30000 30000 8192 4096 8192 t t)))
+    (cut-control opts 0)
+    (cut-control opts 1)
+    (slow-head opts)
+    (churn opts (if (fx> depth 4) 1250 1))
+    (pump (peers 80 depth opts (pvec-empty)) 0 0 depth opts (credit) nil nil 80)
+    (send parent 'shard)))
+
+;; Write one complete pipeline or deliberately split a request byte by byte.
+(def- write-rx ((fd i64) (rx str) (i i64) (split bool)) -> bool !io
+  (if (fx= i (len rx)) t
+    (let* ((end (if split (fx+ i 1) (len rx)))
+           (n (net/acr-tcp-write-opt fd (sub rx i end) 3000)))
+      (check (and (not (null n)) (fx= n (fx- end i))) "short TCP write")
+      (write-rx fd rx end split))))
+
+;; Bound accumulation even if a server never closes or loops on the last request.
+(def- read-eof ((fd i64) (chunk i64) (left i64) (acc (list str))) -> str !io
+  (let ((s (net/acr-tcp-read-opt fd chunk 3000)))
+    (cond ((null s) (error "TCP read timeout"))
+          ((fx= (len s) 0) (bytes-concat (reverse acc)))
+          ((fx> (len s) left) (error "extra TCP data"))
+          (t (read-eof fd chunk (fx- left (len s)) (cons s acc))))))
+
+;; A single dedicated non-reader exceeds even large loopback buffers (48 MiB total).
+(def- bulk-body ((p str)) -> str (cat p ":" (grow "q9" 19)))
+
+;; Bound memory by collecting at most one bulk response before validation.
+(def- read-n ((fd i64) (left i64) (acc (list str))) -> str !io
+  (if (fx= left 0) (bytes-concat (reverse acc))
+    (let ((s (net/acr-tcp-read-opt fd (if (fx< left 65536) left 65536) 3000)))
+      (if (or (null s) (fx= (len s) 0)) (error "short bulk read")
+        (read-n fd (fx- left (len s)) (cons s acc))))))
+
+;; Never let an oversized or missing reply shift the wire oracle for the next one.
+(def- drain-bulk ((fd i64) (i i64)) -> bool !io
+  (if (fx= i 48) (check (equal (net/acr-tcp-read-opt fd 1 3000) "") "bulk EOF")
+    (let* ((b (bulk-body (path 0 i))) (hdr (head (len b) nil (fx= i 47))))
+      (check (equal (read-n fd (len hdr) nil) hdr) "bulk headers")
+      (check (intact (read-n fd (len b) nil) b) "bulk body")
+      (drain-bulk fd (fx+ i 1)))))
+
+;; All sockets rendezvous before sending. Fast clients finish before slow readers resume.
+(def- client ((me pid) (port i64) (id i64) (depth i64) (sample bool))
+    -> bool (!actors !io !fs !fs-ro)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)) (slow (fx< id 24)))
+    (if (null fd) (error "TCP connect")
+      (progn
+        (if sample (mc/participant me) t)
+        (send me 'ready)
+        (recv-match ('go t) ((:after 15000) (error "start barrier")))
+        (cond
+          ((fx< id 0)
+           (if (fx= (fxand id 1) 0)
+             (write-rx fd "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 9\r\n\r\nx" 0 nil)
+             (progn (write-rx fd (pipeline id depth t nil) 0 nil)
+               (check (equal (net/acr-tcp-read-opt fd 1 3000) "H") "no partial TX"))))
+          ((fx= id 0)
+           (write-rx fd (pipeline id 48 t nil) 0 nil)
+           (send me 'waiting)
+           (recv-match ('read t) ((:after 20000) (error "bulk release")))
+           (drain-bulk fd 0))
+          (t (write-rx fd (pipeline id depth t nil) 0 (fx= (fxmod id 31) 0))
+             (if slow
+               (progn (send me 'waiting)
+                 (recv-match ('read t) ((:after 20000) (error "slow release")))) t)
+             (let ((s (read-eof fd (if slow 41 16384) (fx* depth 4608) nil)))
+               (check (valid s 0 id 0 depth nil) (cat "TCP pipeline " (str id))))))
+        (net/acr-tcp-close fd)
+        (send me (if (and slow (fx>= id 0)) 'slow 'fast))))))
+
+;; Observe actual dispatch at both ends of the blocked connection's request queue.
+(def- reply ((me pid) (req http/HttpReq)) -> http/HttpResp !actors
+  (let ((p (get req ':path)))
+    (cond ((equal p "/0/0") (send me 'bulk-start))
+          ((equal p "/0/47") (send me 'bulk-end)) (t nil))
+    (http/acr-http-text 200 (if (string-eq-at p 0 "/0/") (bulk-body p) (payload p)))))
+
+;; Spawn a contiguous cohort, retaining pids for the two reader gates.
+(def- cohort ((i i64) (end i64) (port i64) (depth i64) (sample bool) (xs (list pid)))
+             -> (list pid) (!io !actors !fs !fs-ro)
+  (if (fx= i end) xs
+    (let ((p (spawn client (list (self) port i depth sample))))
+      (cohort (fx+ i 1) end port depth sample (cons p xs)))))
+
+;; Wake waiting peers, failing on a dead recipient.
+(def- release ((ps (list pid)) (tag sym)) -> bool !actors
+  (if (null ps) t
+    (progn (check (send (car ps) tag) "dead peer") (release (cdr ps) tag))))
+
+;; No count can be made up with replies from another phase.
+(def- await ((n i64) (tag sym)) -> bool !actors
+  (if (fx= n 0) t
+    (progn
+      (recv-match (x :when (eq x tag) t)
+        ((:after 15000) (error (cat "missing " (str tag) ": " (str n)))))
+      (await (fx- n 1) tag))))
+
+;; Ignore lazy scheduler eventfds and count only descriptors backed by sockets.
+(def- sockets ((names (list str)) (n i64)) -> i64 !fs-ro
+  (if (null names) n
+    (let ((s (sys-readlink (cat "/proc/self/fd/" (car names)))))
+      (sockets (cdr names) (if (and (stringp s) (string-eq-at s 0 "socket:"))
+                             (fx+ n 1) n)))))
+
+;; Fail closed on procfs errors. The live cohort also checks the counter goes up.
+(def- socket-count () -> i64 !fs-ro
+  (let ((names (sys-readdir "/proc/self/fd")))
+    (if (null names) (error "missing fd directory") (sockets names 0))))
+
+;; Wait up to five seconds for closed sockets to disappear. More than limit is a leak.
+(def- drained ((limit i64) (tries i64)) -> bool (!actors !fs-ro)
+  (cond ((fx<= (socket-count) limit) t)
+        ((fx= tries 0) (error "socket leak"))
+        (t (recv-match ((:after 50) t)) (drained limit (fx- tries 1)))))
+
+;; Keep a 24-connection steady load, then add a 10x spike plus 8 interrupted sockets.
+(def- tcp ((c mc/Cell) (depth i64) (base i64)) -> bool (!io !actors !dyn !fs !fs-ro)
+  (let* ((me (self))
+         (s (http/acr-http-start 0 (lambda ((rq http/HttpReq)) (reply me rq)) (map)))
+         (port (http/acr-http-port s))
+         (_ (check (fx> port 0) "HTTP start"))
+         (slow (cohort 0 24 port depth t nil)))
+    (await 24 'ready)
+    (mc/participation c 24 (map))
+    (check (fx>= (socket-count) (fx+ base 24)) "socket counter missed clients")
+    (release slow 'go)
+    (await 24 'waiting)
+    (await 1 'bulk-start)
+    (let ((fast (cohort 24 264 port depth nil (cohort -8 0 port depth nil nil))))
+      (await 248 'ready)
+      (release fast 'go)
+      (await 248 'fast)
+      (recv-match ('bulk-end (error "no TCP backpressure")) ((:after 0) t))
+      (release slow 'read)
+      (await 1 'bulk-end)
+      (await 24 'slow)
+      (check (http/acr-http-stop s) "HTTP stop"))))
+
+;; Stall inside a head (even id) or a body. The server must hold the connection for its whole
+;; read timeout. Then a stalled head gets a bare EOF and a stalled body one 400 and EOF. Report
+;; when the first sign of eviction arrived.
+(def- stalled ((me pid) (port i64) (id i64)) -> bool (!actors !io)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+    (if (null fd) (error "stalled connect")
+      (let ((t0 (sys-time-ns)) (head-p (fx= (fxand id 1) 0)))
+        (write-rx fd (if head-p "GET / HTTP/1.1\r\nHost:"
+                       "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 9\r\n\r\nx") 0 nil)
+        (send me 'stalled)
+        (let* ((got (or (net/acr-tcp-read-opt fd 4096 3000) (error "stalled peer never evicted")))
+               (t1 (sys-time-ns)))
+          (check (fx>= (fx- t1 t0) 900000000) "stalled peer evicted early")
+          (check (if head-p (equal got "")
+                   (string-eq-at (cat got (read-eof fd 4096 4096 nil)) 0 "HTTP/1.1 400 "))
+            "eviction reply")
+          (net/acr-tcp-close fd)
+          (send me (list 'evicted t1)))))))
+
+;; Start a contiguous cohort of stalled peers.
+(def- stall-all ((n i64) (port i64)) -> bool (!actors !io)
+  (if (fx= n 0) t
+    (progn (spawn stalled (list (self) port n)) (stall-all (fx- n 1) port))))
+
+;; Every eviction must come after the healthy client finished, so all n peers were still held
+;; open while it was served. Serving it only once they are gone fails here.
+(def- outlasted ((n i64) (served i64)) -> bool !actors
+  (if (fx= n 0) t
+    (progn
+      (recv-match ((list 'evicted at-ns)
+                   (check (fx> at-ns served) "healthy peer not served while slowloris peers were held"))
+        ((:after 5000) (error (cat "missing eviction: " (str n)))))
+      (outlasted (fx- n 1) served))))
+
+;; Sixteen slowloris peers cannot keep a healthy client out of a server with a 1 s timeout.
+(def- slowloris () -> bool (!io !actors !dyn)
+  (let* ((s (http/acr-http-start 0
+              (lambda ((rq http/HttpReq)) (http/acr-http-text 200 (payload (get rq ':path))))
+              (map ':read-timeout-ms 1000)))
+         (port (http/acr-http-port s)))
+    (check (fx> port 0) "slowloris start")
+    (stall-all 16 port)
+    (await 16 'stalled)
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+      (if (null fd) (error "healthy connect")
+        (progn
+          (write-rx fd (pipeline 9 4 t nil) 0 nil)
+          (check (valid (read-eof fd 16384 18432 nil) 0 9 0 4 nil) "healthy peer")
+          (outlasted 16 (sys-time-ns))
+          (net/acr-tcp-close fd))))
+    (check (http/acr-http-stop s) "slowloris stop")))
+
+;; Report t or the error itself, so the parent names the failed check without waiting for a timeout.
+(def- slowloris-job ((parent pid)) -> bool (!io !actors !try !dyn)
+  (send parent (list 'slowloris (at (xa-try (lambda () (slowloris))) 1))))
+
+;; Check every proper prefix of a bounded DATA frame before its final byte arrives.
+(def- fragments ((wire str) (i i64)) -> bool
+  (match (h2/acr-h2-decode-frame (sub wire 0 i) 16384)
+    ((h2/H2FrameNeedMore) (and (fx< i (len wire)) (fragments wire (fx+ i 1))))
+    ((h2/H2FrameOk f extra)
+     (and (fx= i (len wire)) (equal extra "") (fx= (h2/h2frame-stream-id f) 3)
+          (equal (h2/h2frame-payload f) "fragment")))
+    (_ nil)))
+
+;; Echo upload bytes, explicitly declaring the response length.
+(def- echo ((me pid) (rq h2/H2ReqMap)) -> h2/H2RespMap !actors
+  (let ((b (h2/acr-h2-req-body rq)))
+    (if (equal (h2/acr-h2-req-path rq) "/cancel")
+      (progn (send me (list 'blocked (self)))
+        (recv-match ('resume (send me 'resumed)) ((:after 10000) (error "H2 gate")))) t)
+    (h2/acr-h2-response 200 (map "content-length" (str (len b))) b)))
+
+;; Pipeline multiplexed streams above the initial connection window, collect in reverse.
+(def- mux ((c h2/H2Client) (n i64) (acc (list (pair h2/H2StreamHandle str)))
+           (cut bool) (hash i64)) -> i64 !actors
+  (cond
+    ((fx> n 0)
+     (let* ((b (payload (path n n))) (a (h2/acr-h2-request-async c "POST" "/" (map) b)))
+       (mux c (fx- n 1) (cons (cons a b) acc) cut hash)))
+    ((null acc) hash)
+    (t (let* ((a (car (car acc))) (b (cdr (car acc))))
+         (match (h2/acr-h2-await a 4000)
+           ((h2/H2Ok status hs got sid _)
+            (check (and (fx= status 200) (fx= sid (h2/h2streamhandle-stream-id a))
+                        (equal (get hs "content-length") (str (len b)))) "H2 framing")
+            (mc/check (intact (if cut (sub got 0 (fx- (len got) 1)) got) b) "H2 payload")
+            (mux c 0 (cdr acc) nil (crc32-ieee-str hash got 0 (len got))))
+           (_ (error "H2 stream dropped")))))))
+
+;; A cancelled stream must not stall the other streams on the same connection.
+(def- http2 ((n i64) (cut bool)) -> i64 (!io !actors !dyn)
+  (check (fragments (h2/acr-h2-encode-frame 0 1 3 "fragment") 0) "H2 prefix")
+  (let* ((me (self)) (s (h2/acr-h2-start 0 (lambda ((r h2/H2ReqMap)) (echo me r)))))
+    (if (null s) (error "H2 start")
+      (let ((c (h2/acr-h2-connect "127.0.0.1" (h2/acr-h2-port s))))
+        (if (null c) (error "H2 connect")
+          (let* ((a (h2/acr-h2-request-async c "GET" "/cancel" (map) ""))
+                 (sid (h2/h2streamhandle-stream-id a))
+                 (held (recv-match ((list 'blocked p) p)
+                         ((:after 3000) (error "H2 handler never started")))))
+            (monitor held)
+            (check (and (fx> sid 0) (h2/acr-h2-reset-stream c sid 8)) "RST_STREAM")
+            (check (not (h2/acr-h2-reset-stream c sid 8)) "cancelled handle retained")
+            ;; Complete a sibling before releasing the handler. With only one other
+            ;; stream, a small, unreset handler would be pooled, never retired here.
+            (mux c 1 nil nil 0)
+            (send held 'resume)
+            (await 1 'resumed)
+            (mc/check (recv-match
+                        ((list 'down who why) :when (equal who held) (eq why 'normal))
+                        ((:after 3000) nil)) "H2 peer reset")
+            (let ((hash (mux c n nil cut 0)))
+              (check (h2/acr-h2-close c) "H2 close")
+              (check (h2/acr-h2-stop s) "H2 stop")
+              hash)))))))
+
+;; Poll instead of parking in quic-stream-recv: credit returned by a parked read is only sent at
+;; the connection's next event, which can be the read timeout when the sender is out of credit.
+(def- poll ((c q/QuicConn) (sid i64) (tries i64)) -> (pair str bool) (!io !actors)
+  (let ((r (or (q/quic-stream-recv c sid 0) (error "QUIC reset"))))
+    (cond ((or (cdr r) (fx> (len (car r)) 0)) r)
+          ((fx= tries 0) (error "QUIC stalled"))
+          (t (recv-match ((:after 1) t)) (poll c sid (fx- tries 1))))))
+
+;; Check the stream incrementally, including FIN at exactly the expected length.
+(def- receive-all ((c q/QuicConn) (sid i64) (want str) (off i64) (acc (list str)))
+                  -> bool (!io !actors)
+  (let* ((r (poll c sid 3000)) (s (car r)) (end (fx+ off (len s))) (chunks (cons s acc)))
+    (check (and (fx<= end (len want)) (string-eq-at want off s)) "QUIC corruption")
+    (if (cdr r) (check (intact (bytes-concat (reverse chunks)) want) "QUIC cut")
+      (receive-all c sid want end chunks))))
+
+;; A live connection always answers.
+(def- stats ((c q/QuicConn)) -> q/QuicStats (!io !actors)
+  (or (q/quic-stats c) (error "QUIC stats")))
+
+;; Wait until the sender is quiet: nothing is in flight and no packet left for 5 ms. The sender
+;; drops a stream once its FIN is sent, so exactly want open streams means the payload is still
+;; waiting for credit. An idle sender that already finished fails.
+(def- exhausted ((c q/QuicConn) (want i64) (last i64) (tries i64) (why str)) -> bool (!io !actors)
+  (let* ((st (stats c)) (sent (q/quicstats-sent st)))
+    (cond
+      ((and (fx= (q/quicstats-bif st) 0) (fx= sent last))
+       (check (fx= (q/quicstats-streams st) want) why))
+      ((fx= tries 0) (error "QUIC sender never went quiet"))
+      (t (recv-match ((:after 5) t)) (exhausted c want sent (fx- tries 1) why)))))
+
+;; Run both 16 KiB / 8 KiB receive windows dry before returning any credit. After a reset, the
+;; slow stream stalls on its own window while a fast one finishes. The 6 KiB wide body fits its
+;; stream window, so only the 5 KiB left on the connection can hold it back. Reading frees both.
+(def- quic-load ((c q/QuicConn) (s q/QuicConn) (n i64)) -> bool (!io !actors)
+  (let* ((rst (q/quic-open-send c t "prefix" nil))
+         (a (q/quic-accept-stream s 3000)) (big (grow "xyz" n)))
+    (check (and (fx>= rst 0) (fx= a rst)
+                (equal (q/quic-stream-recv s a 3000) (cons "prefix" nil))
+                (q/quic-stream-reset c rst 7) (null (q/quic-stream-recv s a 3000)))
+      "QUIC reset not observed by peer")
+    (let* ((slow (q/quic-open-send c t "slow" t)) (b (q/quic-accept-stream s 3000)))
+      (check (and (fx>= slow 0) (fx= b slow) (receive-all s b "slow" 0 nil)) "QUIC slow")
+      (let* ((open (q/quicstats-streams (stats s))) (_ (check (q/quic-stream-send s b big t) "QUIC slow reply"))
+             (_x (exhausted s open -1 600 "QUIC stream window never exhausted"))
+             (fast (q/quic-open-send c t "f" nil)) (d (q/quic-accept-stream s 3000))
+             (body (payload "/fast")))
+        (check (and (fx>= fast 0) (fx= d fast) (q/quic-stream-send c fast "ast" t)
+                    (receive-all s d "fast" 0 nil) (q/quic-stream-send s d body t))
+          "QUIC fast")
+        (receive-all c fast body 0 nil)
+        (let* ((wide (q/quic-open-send c t "wide" t)) (e (q/quic-accept-stream s 3000))
+               (full (grow "wider." 10)))
+          (check (and (fx>= wide 0) (fx= e wide) (receive-all s e "wide" 0 nil)
+                      (q/quic-stream-send s e full t)) "QUIC wide")
+          (exhausted s (fx+ open 1) -1 600 "QUIC connection window never exhausted")
+          (receive-all c slow big 0 nil)
+          (receive-all c wide full 0 nil)
+          (check (fx= (q/quicstats-streams (stats s)) (fx- open 1)) "QUIC streams left after credit"))))))
+
+;; Exercise real loopback QUIC. Even the default 48 KiB body is three connection windows long,
+;; so it cannot finish without MAX_DATA updates.
+(def- quic ((n i64)) -> bool (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity)) (cfg (q/quic-client-config (q/quicidentity-pub id) "mc"))
+         (l (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "mc"))))
+    (if (null l) (error "QUIC listen")
+      (let* ((c (q/quic-connect "127.0.0.1" (q/quic-listener-port l)
+                  (q/quic-config-with-windows cfg 16384 8192) 4000))
+             (s (q/quic-accept l 4000)))
+        (if (or (null c) (null s)) (error "QUIC connect")
+          (progn
+            (quic-load c s n)
+            (check (q/quic-close c 0 "done") "QUIC close")
+            (check (q/quic-listener-close l) "QUIC shutdown")))))))
+
+;; Linux reports the process high-water mark in KiB.
+(def- peak () -> i64 !fs-ro
+  (let* ((s (read-file "/proc/self/status")) (p (string-find s "VmHWM:" 0))
+         (end (string-find s " kB" (fx+ p 6))))
+    (check (and (fx>= p 0) (fx> end p)) "missing peak RSS")
+    (int (wt/trim-ows (sub s (fx+ p 6) end)))))
+
+;; Require all schedulers' results before accepting the resource bounds.
+(def- body ((c mc/Cell)) -> (pair i64 i64) (!actors !io !fs !fs-ro !try !dyn)
+  (let* ((stress (mc/cell-stress c)) (depth (if stress 8 4))
+         (base (socket-count))
+         (streams (fx+ (if stress 64 24) (mc/blend (mc/cell-seed c) 0 8))))
+    (oracle-check)
+    (mc/mark c "tcp-and-credits")
+    (spawn shard (list (self) depth))
+    (spawn shard (list (self) depth))
+    (spawn shard (list (self) depth))
+    (spawn shard (list (self) depth))
+    ;; Count the schedulers before live sockets can start additional reactor threads.
+    (let ((seen (mc/witness c 5)))
+      (tcp c depth base)
+      (await 4 'shard)
+      (mc/mark c "slowloris-and-http2")
+      (spawn slowloris-job (list (self)))
+      (let ((hash (http2 streams (equal (mc/cell-fault c) "cut"))))
+        (recv-match ((list 'slowloris r) (check (eq r t) (str r)))
+          ((:after 20000) (error "slowloris stalled")))
+        (mc/mark c "socket-drain")
+        (drained base 100)
+        (mc/mark c "quic")
+        (quic (if stress 17 14))
+        ;; A closed QUIC client keeps its one UDP socket for three seconds. Only stress waits.
+        (drained (if stress base (fx+ base 1)) 100)
+        (let ((kb (peak)))
+          (check (and (fx> kb 0) (fx< kb 524288)) "RSS exceeded 512 MiB"))
+        (cons hash seen)))))
+
+;; Use the affinity cap for live load even though ACR can oversubscribe the host.
+(def xa-cli-main () -> i64 (!actors !io !fs !fs-ro !exec !try !dyn)
+  (mc/run "web_overload" (mc/pool-limit) body))

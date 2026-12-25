@@ -3,6 +3,7 @@
 ;; Worker closures share the pure helpers. Only the cell lifecycle below has effects.
 (module mc_common
   (export step burn mix digest indices same check blend pool-limit acr-limit skip-line witness
+          acr-suite-p participant participation
           Cell cell-width cell-seed cell-stress cell-fault mark run)
   (import sh)
   (import str :as s)
@@ -79,6 +80,29 @@
              (cat "requested " (str w) "+" (str extra) " threads, observed " (str n)))
       n))
 
+  ;; Report the scheduler thread that runs this actor. The direct descriptor calls stay on it:
+  ;; read-file would name a dirty I/O helper instead.
+  (def participant ((parent pid)) -> bool (!actors !fs !fs-ro)
+    (let ((fd (fd-open "/proc/thread-self/stat" 0 0)))
+      (check (fx>= fd 0) "open worker stat")
+      (let* ((text (fd-pread fd 64 0)) (rc (fd-close fd)) (end (string-find text " " 0)))
+        (check (and (fx= rc 0) (fx> end 0)) "read worker stat")
+        (send parent (list 'participant (int (sub text 0 end)))))))
+
+  ;; Join left reports. A run wider than one thread must have used at least two schedulers.
+  (def participation ((c Cell) (left i64) (seen (map i64 bool))) -> bool (!actors !io !fs)
+    (if (fx= left 0)
+      (let ((n (len seen)) (w (cell-width c)))
+        (mark c (cat "participants-" (str n)))
+        (check (and (fx<= n w) (fx>= n (if (fx= w 1) 1 2))) "worker participation"))
+      (let ((tid (recv-match ((list 'participant id) id) ((:after 5000) -1))))
+        (check (fx> tid 0) "missing participant")
+        (participation c (fx- left 1) (put seen tid t)))))
+
+  ;; Suites built with --acr. Their width is ALIEN_ACR_WORKERS and they own fixed I/O threads.
+  (def acr-suite-p ((suite str)) -> bool
+    (or (equal suite "acr") (equal suite "web_overload") (equal suite "chaos_contention")))
+
   ;; Missing variables select a serial, seed 1 run. Malformed ones are errors.
   (def- number ((env (map str str)) (name str)) -> i64
     (let ((n (s/parse-pos-int (get-or env name "1"))))
@@ -92,7 +116,7 @@
 
   ;; Read the environment once, before the pool or any actor has started.
   (def- open-cell ((suite str)) -> Cell (!io !exec)
-    (let* ((width (if (equal suite "acr") "ALIEN_ACR_WORKERS" "ALIEN_POOL_MAX_WORKERS"))
+    (let* ((width (if (acr-suite-p suite) "ALIEN_ACR_WORKERS" "ALIEN_POOL_MAX_WORKERS"))
            (env (sh/getenv-many
                  (list width "ALIEN_MC_SEED" "MC_STRESS" "MC_FAULT"
                        "MC_CHECKPOINT"))))

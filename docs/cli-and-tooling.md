@@ -188,13 +188,17 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make test-ml-vulkan`:** Runs the Alien-ML Vulkan compute and runtime tests (`m13_vulkan_ml_test.aln`, `p8_vulkan_rt_test.aln`).
 - **`make test-acr`:** Runs the [strict x86-64 ACR suite](../tests/acr/run-acr-tests.aln), covering green-actor scheduling, supervision, structured parallelism, HTTP/SSE, UDP/IPv6/DNS, non-blocking I/O, distributed nodes, TLS 1.3/HTTPS, WebSockets, gRPC/H2/QUIC, QoS, hot reload, stock parity, fail-closed CLI rejections, and scale.
 - **`make test-acr-a64`:** Runs the [AArch64 ACR suite](../tests/acr/run-acr-a64-tests.aln). The runner finds `qemu-aarch64` in `/usr/bin`, `/bin`, `/usr/local/bin`, then `PATH`; override with `make test-acr-a64 QEMU_AARCH64=<path>` (or `--qemu <path>`).
-- **`make test-multicore`:** Runs the pure-Alien [multi-core parity suite](../tests/multicore/run_multicore_tests.aln) (about 7 seconds on 16 CPUs): fork-join, `--acr` actors, a 64 KiB nursery, and AlienDW/AlienDB must return byte-identical results at 1, 2, 4, 8, and 16 threads.
-  - Each run proves its exact thread count, and the runner checks that count again. With 16 or more CPUs all 20 runs execute (`20 passed, 0 skipped`).
-  - With fewer CPUs, wider fork-join, nursery, and AlienDW/AlienDB runs print `[SKIP]` and are counted in the summary. Actors still run at every width.
-  - Hosts without `/proc/self/task`, such as macOS, run nothing: every suite prints `[SKIP]` at every width (`0 passed, 20 skipped`), and so do the fault controls and `--scaling-check`. macOS support also needs program arguments and environment variables to reach native binaries, which the Darwin startup code does not provide yet.
-  - Six fault controls corrupt one result each, at a width that already passed, and must fail in the named check. A hung child is killed, and its last checkpoint, width, and seed are printed.
+- **`make test-multicore`:** Runs the pure-Alien [multi-core parity and resilience suite](../tests/multicore/run_multicore_tests.aln) (about 18 seconds on 16 CPUs): six suites must return byte-identical results at 1, 2, 4, 8, and 16 threads.
+  - Parity covers fork-join, `--acr` actors, a 64 KiB nursery, and AlienDW/AlienDB.
+  - [Web overload](../tests/multicore/mc_web_overload_test.aln) sends loopback HTTP/1.1 connection storms with stalled readers, slowloris peers and resets. A healthy client must be served while every slowloris peer is still connected. It also checks HTTP/2 cancellation, QUIC senders that run out of stream and connection credit and then resume, and socket cleanup.
+    - The live TCP storm opens 272 real loopback connections, 8 of them dropped partway. The 10,000 reset cycles in `--stress` are separate and simulated: they step the HTTP/1.1 engine in memory and open no sockets.
+  - [Chaos and contention](../tests/multicore/mc_chaos_contention_test.aln) runs failing fork-join jobs under allocation pressure, real out-of-memory recovery in a child process with a 4 MiB heap cap, supervisor restart storms, contended counters, and WAL recovery after a torn header and a corrupted block.
+  - Each run proves its exact thread count, and the runner checks that count again. With 16 or more CPUs all 30 runs execute (`30 passed, 0 skipped`).
+  - With fewer CPUs, wider runs print `[SKIP]` and are counted in the summary. Only the actor parity suite still runs at every width.
+  - Hosts without `/proc/self/task`, such as macOS, run nothing: every suite prints `[SKIP]` at every width (`0 passed, 30 skipped`), and so do the fault controls and `--scaling-check`. macOS support also needs program arguments and environment variables to reach native binaries, which the Darwin startup code does not provide yet.
+  - Eight fault controls, at least one per suite, corrupt one result each, at a width that already passed, and must fail in the named check. A hung child is killed, and its last checkpoint, width, and seed are printed.
   - A timeout (240 seconds) or Ctrl-C stops every child process and removes the temporary files.
-  - `MULTICORE_ARGS=--stress` runs five heavier waves (100 runs, about 16 seconds), and `MULTICORE_ARGS=--scaling-check` runs a CPU speedup check instead. `ALIEN_MC_SEED=<n>` selects other inputs. GNU `timeout` or `gtimeout` is required.
+  - `MULTICORE_ARGS=--stress` runs five heavier waves (150 runs, about 2 minutes), and `MULTICORE_ARGS=--scaling-check` runs a CPU speedup check instead. `ALIEN_MC_SEED=<n>` selects other inputs. GNU `timeout` or `gtimeout` is required.
 - **`make bench-acr`:** Runs the head-to-head [ACR vs. stock OS-thread benchmarks](../bench/acr/run_acr_bench.aln). Requires GNU `/usr/bin/time` and a host that can create at least 1,001 OS threads for the stock fan-out arm.
 - **`make check`:** Runs the consolidated full verification gate (`test` + `examples` + `test-db-mobile` + full domain `verify` + `stage0-smoke` in one run, non-mutating with `UPDATE_BENCH_DOCS=0`, zero duplicate work).
 - **`make fuzz`:** Runs the pure-Alien differential fuzzer (`alien-fuzz`) with the live Lean 4 oracle.
@@ -3041,7 +3045,7 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Runner / Behavior:** `tests/os/run_os_unified_a64_test.aln --require-a64-user` (AlienOS Unified AArch64 Tier-1 `--strict-unpriv` MIR verification, byte-for-byte provenance, bit-for-bit x86-64 vs `qemu-aarch64` leaf parity, Tier-2 freestanding `EM_AARCH64` compile gate, and `A64-T8` honest gating)
   - **Parallelism & Tier Knobs:** `--require-a64-user`, `--require-a64-qemu`, `--require-a64-kvm`
 - **`make test-multicore`:**
-  - **Runner / Behavior:** `tests/multicore/run_multicore_tests.aln` (exact multi-core parity, thread-count witnesses, per-suite fault controls, and a watchdog control)
+  - **Runner / Behavior:** `tests/multicore/run_multicore_tests.aln` (exact multi-core parity, web overload, chaos and contention, thread-count witnesses, per-suite fault controls, and a watchdog control)
   - **Parallelism & Tier Knobs:** `MULTICORE_ARGS='--stress | --scaling-check | --jobs N'`, `ALIEN_MC_SEED=<n>`
 - **`make test-sanitizers`:**
   - **Runner / Behavior:** `tests/tooling/run_sanitizers_test.aln` (`-Wall -Wextra -Werror` + ASan+UBSan, trapping UBSan, and Valgrind on `stage0_vm.c`, AlienTouch C11 core, `ext/ml_mobile/`, and `ext/db_mobile/core/`)

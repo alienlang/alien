@@ -1474,6 +1474,10 @@
     (t (mc-stale (cdr paths) files
                  (cons (cat "registered path '" (car paths) "' is not a regular file") acc)))))
 
+;; Suites that must stay in the manifest, so deleting a file together with its entry still fails.
+(def- mc-required () -> (list str)
+  (list "tests/multicore/mc_web_overload_test.aln" "tests/multicore/mc_chaos_contention_test.aln"))
+
 ;; Every tests/multicore/**/{test_*,*_test}.aln must be a (suites) manifest entry reachable from the runner's
 ;; entry point. A path in a comment, a message, an extra field or an unused function is not wiring. The runner is
 ;; read only when it is a regular file, so a FIFO cannot block the audit.
@@ -1492,7 +1496,8 @@
             (append (at ex 3) (cdr man)
                     (mc-unlisted (map-keys reg) (car man) nil)
                     (mc-stale (map-keys (car man)) (mlm-set (car wt) (make-map)) nil)
-                    (mc-unwired (car wt) (car man) nil)))
+                    (mc-unwired (map-keys (mlm-set (mc-required) (mlm-set (car wt) (make-map))))
+                                (car man) nil)))
           (list (cat "tests/multicore/run_multicore_tests.aln " (at ex 2))))))))
 
 ;; `make test-multicore` must be one phony rule with exactly the pinned recipe: a watchdog that fails closed when no
