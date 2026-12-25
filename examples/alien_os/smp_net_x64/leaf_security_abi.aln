@@ -15,14 +15,14 @@
           net-len net-q net-buf net-frame-max net-rx-max vnet-hdr-sz g-net
           net-rxd net-rxa net-rxu net-txd net-txa net-txu net-rxb net-txb
           h-base h-rxlast h-rxav h-txav h-mac h-ip
-          c-tx c-echo c-txfull c-kick c-nokick
+          c-tx c-echo c-rpc c-dother c-txfull c-kick c-nokick
           net-pt net-caps net-objs
           vm-magic vm-version vm-device-id vm-dev-feat vm-qnum-max vm-qnotify vm-status vm-qdesc
           st-len max-cpus st-dom st-cpu st-stop
           d-state d-aff d-cpu d-runs d-migr d-fvec
           p-cur p-last p-ticks p-idle ds-runnable ds-running ds-faulted
           ctx-bytes mbox-len mb-seq mb-apic mb-others
-          wf-ip-opt rpc-stop
+          wf-ip-opt wf-bcast rpc-stop
           lid-pte-encode lid-obj-init lid-obj-revoke-all lid-cap-mint lid-cap-check
           lid-cap-revoke-slot lid-net-poll lid-csum-add lid-csum-fold lid-vnet-init
           lid-vnet-reset lid-sched-tick lid-sched-fault lid-lapic-eoi lid-lapic-timer
@@ -118,7 +118,7 @@
   ;; Leaf ID for tlb_ack.
   (def lid-tlb-ack () -> i64 20)
 
-  ;; SMP + VirtIO-Net layout constants mirroring smp_net.h.
+  ;; SMP + VirtIO-Net layout constants shared by both twins (net_emit.aln, smp_net.h).
   (def g-net () -> i64 25165824)
   ;; Net region byte length (0x43000).
   (def net-len () -> i64 274432)
@@ -164,6 +164,10 @@
   (def c-tx () -> i64 136)
   ;; UDP echo counter offset.
   (def c-echo () -> i64 152)
+  ;; RPC request counter offset.
+  (def c-rpc () -> i64 168)
+  ;; Dropped-as-other frame counter offset.
+  (def c-dother () -> i64 200)
   ;; TX-ring-full drop counter offset.
   (def c-txfull () -> i64 208)
   ;; Doorbell kick counter offset.
@@ -242,6 +246,8 @@
   (def mb-others () -> i64 24)
   ;; Wire-frame IP option flag.
   (def wf-ip-opt () -> i64 8)
+  ;; Wire-frame broadcast destination MAC flag.
+  (def wf-bcast () -> i64 32)
   ;; RPC stop opcode.
   (def rpc-stop () -> i64 32767)
 
@@ -394,7 +400,7 @@
   (def rnd-get ((st int)) -> int !ffi (ffi-read-u64 st 32))
   ;; Set xorshift64 RNG seed.
   (def rnd-set ((st int) (v int)) -> bool !ffi (ffi-write-u64 st 32 (u64 v)) t)
-  ;; Advance xorshift64 RNG identically to leaf_security_test.c rnd().
+  ;; Advance xorshift64 RNG (shifts 13, 7, 17).
   (def rnd ((st int)) -> int !ffi
     (let* ((x (ffi-read-u64 st 32))
            (x (u64-xor x (u64-shl x 13)))
@@ -493,7 +499,7 @@
           (any acc)
           (t -1)))))
 
-  ;; Return the ordered list of 21 leaf symbol names matching wrapper layout and C shim IDs.
+  ;; Return the ordered list of 21 leaf symbol names in lid-* order.
   (def- leaf-names () -> (list str)
     (list "pte_encode" "obj_init" "obj_revoke_all" "cap_mint" "cap_check" "cap_revoke_slot"
           "net_poll" "csum_add" "csum_fold" "vnet_init" "vnet_reset" "sched_tick"
@@ -634,7 +640,7 @@
               (ffi-free-buf offs 168)
               ok))))))
 
-  ;; Initialize guest-private net region rings and service capabilities identically to net_setup().
+  ;; Initialize guest-private net region rings and service capabilities.
   (def- net-setup-rings ((n int) (base i64) (i i64)) -> bool !ffi
     (if (fx>= i (net-q)) t
       (progn
@@ -705,7 +711,7 @@
   ;; Compute UDP/IPv4 ones-complement checksum with 0 -> 0xffff mapping.
   (def w-udp-csum ((ip int) (udp int) (ulen i64)) -> i64 !ffi (fr/w-udp-csum ip udp ulen))
 
-  ;; Build a UDP/IPv4 Ethernet frame from host to guest matching wire_frames.h w_udp_frame().
+  ;; Build a UDP/IPv4 Ethernet frame from host to guest.
   ;; Note: leaf_security state stores ipid at st+24 while kvm_smp_net_frames stores it at st+0.
   (def w-udp-frame ((st int) (f int) (sport i64) (dport i64) (pl int) (n i64) (flags i64)) -> i64 !ffi
     (fr/w-udp-frame (ffi-ptr-add st 24) f sport dport pl n flags))
@@ -714,6 +720,6 @@
   (def w-arp-frame ((f int) (target-guest bool)) -> i64 !ffi
     (fr/w-arp-frame f (if target-guest 15 2)))
 
-  ;; Build an ARPC request packet matching wire_frames.h w_rpc().
+  ;; Build an ARPC request packet.
   (def w-rpc ((b int) (op i64) (id int) (a int) (bb int) (extra int) (en i64)) -> i64 !ffi
     (fr/w-rpc b op (as-fx (u64-and (u64 id) 4294967295)) a bb extra en)))

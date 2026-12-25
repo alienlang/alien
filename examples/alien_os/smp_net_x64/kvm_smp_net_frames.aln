@@ -8,7 +8,7 @@
           wf-bad-ip wf-bad-udp wf-no-udp-csum wf-ip-opt wf-frag wf-bcast wf-bad-mac wf-long-tot
           rpc-stop)
 
-  ;; Fault-injection flag constants matching wire_frames.h.
+  ;; Fault-injection flags: corrupt the IPv4 header checksum.
   (def wf-bad-ip () -> i64 1)
   ;; Fault flag: corrupt UDP checksum.
   (def wf-bad-udp () -> i64 2)
@@ -24,7 +24,7 @@
   (def wf-bad-mac () -> i64 64)
   ;; Fault flag: add 64 bytes to IPv4 total length past frame end.
   (def wf-long-tot () -> i64 128)
-  ;; RPC_STOP opcode from smp_net.h.
+  ;; RPC_STOP opcode.
   (def rpc-stop () -> i64 32767)
 
   ;; Convert int to fixnum i64 safely.
@@ -126,7 +126,7 @@
     (and (fx= (ffi-read-u8 p off) 10) (fx= (ffi-read-u8 p (fx+ off 1)) 0)
          (fx= (ffi-read-u8 p (fx+ off 2)) 2) (fx= (ffi-read-u8 p (fx+ off 3)) last)))
 
-  ;; Build UDP/IPv4 Ethernet frame from host to guest matching wire_frames.h w_udp_frame().
+  ;; Build UDP/IPv4 Ethernet frame from host to guest.
   ;; st[0] holds the monotonic 16-bit IP identification counter.
   (def w-udp-frame ((st int) (f int) (sport i64) (dport i64) (pl int) (n i64) (flags i64)) -> i64 !ffi
     (let* ((ihl (if (not (fx= (fxand flags 8) 0)) 24 20))
@@ -182,7 +182,7 @@
     (put-ip4 f 38 target-last)
     42)
 
-  ;; Build an ARPC request packet at b matching wire_frames.h w_rpc().
+  ;; Build an ARPC request packet at b.
   (def w-rpc ((b int) (op i64) (id i64) (a int) (bb int) (extra int) (en i64)) -> i64 !ffi
     (ffi-write-bytes b 4 "ARPC")
     (w-be16 b 4 op)

@@ -618,7 +618,8 @@
         (boot-ld "examples/alien_os/boot_x64/kvm_boot_elf.aln")
         (boot-warm "examples/alien_os/boot_x64/kvm_boot_warm.aln")
         (smp "examples/alien_os/smp_net_x64/kvm_smp_net_policy.aln")
-        (smp-h "examples/alien_os/smp_net_x64/smp_net.h")
+        (smp-vmm "examples/alien_os/smp_net_x64/kvm_smp_net_vmm.aln")
+        (smp-k0 "examples/alien_os/smp_net_x64/smp_ring0_emit.aln")
         (k1 "bench/alien_os/kvm/kvm_vmm_load.aln")
         (k1-p "bench/alien_os/kvm/kvm_policy.aln")
         (k1-b "bench/alien_os/kvm/kvm_vmm_bench.aln")
@@ -647,12 +648,10 @@
           (vec smp "(end i64 (+ a memsz)) (first i64 (bit-and a -4096)) (limit i64 (bit-and (+ end 4095) -4096))")
           (vec smp (cat "(if (and (u< first (field-get LoadSpan pg_hi spans p)) (u< (field-get LoadSpan pg_lo spans p) limit) "
                         "(!= (bit-and (bit-xor flags (field-get LoadSpan flags spans p)) 3) 0)) (return 1))"))
-          (vec smp-h "#define G_DOM_POOL 0x1000000ull")
-          (vec smp-h "#define G_DOM_POOL_END 0x1800000ull")
-          (vec smp-h "#define G_NET 0x1800000ull")
-          (vec smp-h "#define NET_LEN 0x43000")
-          (vec smp-h "#define G_PVH_INFO 0x6000ull")
-          (vec smp-h "#define G_PVH_END 0x7000ull")
+          (vec smp-k0 "(set-buf-addr 3 16777216 528384) (set-buf-addr 4 25165824 274432)")
+          (vec smp-vmm "((and (< ppa 28672) (> (+ ppa pmsz) 24576)) \"PT_LOAD overlaps the PVH start_info page\")")
+          (vec smp-vmm "((< ppa 4096) \"PT_LOAD below page 0x1000\") ((not (= pva ppa)) \"PT_LOAD not identity-linked (p_vaddr != p_paddr)\")")
+          (vec smp-vmm "(let* ((p-info (ffi-ptr-add ram 24576))")
           (vec k1 (cat "(def- k1_flags_ok ((flags i64)) -> i64 (return (if (or (= flags 4) (= flags 5) (= flags 6)) 1 "
                        "0)))"))
           (vec k1 (cat "(def- k1_load_err ((f i64) (off i64) (va i64) (addr i64) (fsz i64) (msz i64) (align i64) (prev "
@@ -1057,15 +1056,16 @@
 
 ;; Pin T28's aperture, single fetches, fault tests, packet gates, and sticky status transition.
 (def- vnet-safety-anchors () -> (list (vec str))
-  (let ((h "examples/alien_os/smp_net_x64/kvm_smp_net.c")
+  (let ((dev "examples/alien_os/smp_net_x64/kvm_smp_net_device.aln")
         (vn "examples/alien_os/smp_net_x64/vmm_vnet_leaves.aln")
-        (threads "examples/alien_os/smp_net_x64/kvm_smp_net_threads.aln")
-        (smp-h "examples/alien_os/smp_net_x64/smp_net.h"))
-    (list (vec smp-h "#define NET_DMA_OFF 0x1000")
-          (vec smp-h "#define NET_LEN 0x43000 #define NET_DMA_OFF 0x1000")
-          (vec h "_Static_assert(G_NET + NET_LEN <= G_RAM_SIZE,")
-          (vec "examples/alien_os/smp_net_x64/kvm_smp_net_main.aln" "(c-init-vnet vnet (ffi-ptr-add ram 25165824) 25165824 fd0 poll)")
-          (vec h "vnet_init_dev(v, net + NET_DMA_OFF, net_gpa + NET_DMA_OFF, NET_LEN - NET_DMA_OFF, fd, poll_mode);")
+        (kvm "examples/alien_os/smp_net_x64/kvm_smp_net_kvm.aln")
+        (threads "examples/alien_os/smp_net_x64/kvm_smp_net_threads.aln"))
+    (list (vec kvm "(ffi-write-u64 mreg 8 0) (ffi-write-u64 mreg 16 67108864) (ffi-write-u64 mreg 24 ram)")
+          (vec kvm "(let ((ram (c-mmap 0 67108864 3 16418 -1 0)))")
+          (vec "examples/alien_os/smp_net_x64/kvm_smp_net_main.aln" "(c-vnet-init vnet 1968 vnet (ffi-ptr-add ram 25165824) 25165824 (fxor (fxand fd0 4294967295) (fxshl poll 32)))")
+          (vec dev "(call-leaf ksn_vnet_init v self (+ net 0x1000) (+ gpa 0x1000) (- 0x43000 0x1000) fd_poll)")
+          (vec dev "(return (call-leaf vnet_aln_init_dev v dma base size fd_poll))")
+          (vec dev "(put-u32! v 0 0) (put-u64! v 8 self)")
           (vec vn (cat "(def vnet_aln_gpa_ok ((v (slice u8 mut)) (a i64) (n i64)) -> i64 "
                        "(let* ((base i64 (load-u64 v 48)) (dsz i64 (load-u64 v 56))) "
                        "(if (u< a base) (return 0)) (let* ((off i64 (- a base))) (if (or (u> off dsz) (u> n (- dsz off))) (return 0) (return 1)))"))
@@ -1076,21 +1076,43 @@
           (vec vn "(aidx i64 (mmio-load-u16 dma (+ avail 2)))) (fence-acq) (set! count (bit-and (- aidx (load-u16 v (+ q 32))) 65535))")
           (vec vn "(if (u> count (load-u32 v q)) (return (call-leaf vnet_aln_fail v (if (= qi 1) 1 4))))")
           (vec vn "(return (mmio-load-u16 dma (+ avail (+ 4 (* 2 slot)))))")
-          (vec h (cat "tx.left = UINT16_MAX; for (int sent = 0;; ++sent) { "
-                      "int64_t n = vnet_aln_tx_next(v, sizeof *v, v->dma, v->dma_size, &tx, sizeof tx); "
-                      "if (n <= 0 || vnet_ext_call(v, 6, (uintptr_t)tx.data, n, tx.head, 0) != 0) return sent;"))
-          (vec vn "(count i64 (call-leaf vnet_aln_batch v dma 1 (load-u16 tx 1528)))) (if (= count 0) (progn (atomic-store-rel-u32! v 200 0) (return 0)))")
+          (vec dev (cat "(put-u16! v 1928 65535) (let ((sent i64 0)) (while (= 1 1) "
+                        "(let ((n i64 (call-leaf vnet_aln_tx_next v dma))) (if (<= n 0) (return sent)) "
+                        "(let ((rc i64 (call-leaf vnet_send v (- n 12)))) "
+                        "(if (!= (call-leaf vnet_aln_tx_done v dma (load-u16 v 1926) rc) 1) (return sent))))"))
+          (vec vn "(put-u64! v 40 dma_ptr) (put-u64! v 48 dma_base) (put-u64! v 56 dma_size)")
+          (vec threads "(def- dma-of ((vnet-p int)) -> int !ffi (ffi-read-u64 vnet-p 40))")
+          (vec threads "(vcpu-loop cpu vcpu-fd run run-sz st-p vnet-p (dma-of vnet-p) kicks zts)")
+          (vec threads "(rx-loop st-p vnet-p (dma-of vnet-p) vfd verr f pfd ts)")
+          (vec threads "(poll-loop st-p vnet-p (dma-of vnet-p) vfd f 0 0)")
+          (vec threads "(= (c-vnet-mmio vnet-p 1968 dma 270336 run run-sz) 0)")
+          (vec threads "(c-vnet-tx vnet-p 1968 dma 270336)")
+          (vec threads "(rx-deliver-loop f n (now-ns ts) ts st-p vnet-p dma)")
+          (vec threads "(sr (as-fx (c-vnet-poll vnet-p 1968 dma 270336 f n1)))")
+          (vec dev (cat "(if (and (= (atomic-load-acq-u32 v 0) 0) (= (atomic-cas-u32! v 0 0 1) 0)) (return 0)) "
+                        "(set! spins (+ spins 1)))) (while (!= (atomic-xchg-u32! v 0 2) 0) "
+                        "(let ((woken i64 (linux-syscall 202 (load-u64 v 8) 128 2 0)))"))
+          (vec dev "(if (= (atomic-xchg-u32! v 0 0) 2) (return (linux-syscall 202 (load-u64 v 8) 129 1)))")
+          (vec dev (cat "(if (= r n) (return 1)) (if (or (= r -11) (= r -105)) (return 0)) "
+                        "(if (!= r -4) (return -1))"))
+          (vec dev "(linux-syscall 44 (load-u32 v 64) (+ (load-u64 v 8) 412) n 64 0 0)")
+          (vec vn (cat "(if (= sent 0) (progn (atomic-store-rel-u32! v 200 1) (return 0))) "
+                       "(if (< sent 0) (return (call-leaf vnet_aln_fail v 12))) "
+                       "(if (< (call-leaf vnet_aln_ring_op v dma 1 head) 0) (return (call-leaf vnet_aln_fail v 13))) (return 1)"))
+          (vec vn "(if (!= (bit-and (bit-xor dma_ptr dma_base) 4095) 0) (return (call-leaf vnet_aln_fail v 9)))")
+          (vec vn "(let ((hdr i64 (call-leaf vnet_aln_tx_hdr_ok v total))) (if (< hdr 0) (return (call-leaf vnet_aln_fail v (- 9 hdr)))))")
+          (vec vn "(count i64 (call-leaf vnet_aln_batch v dma 1 (load-u16 v 1928)))) (if (= count 0) (progn (atomic-store-rel-u32! v 200 0) (return 0)))")
           (vec vn (cat "(let* ((head i64 (call-leaf vnet_aln_head v dma 144)) (idx i64 head) (total i64 0) "
                        "(base i64 (load-u64 v 48)) (desc i64 (- (load-u64 v 152) base))) (while (= 1 1) "
-                       "(if (< (call-leaf vnet_aln_tx_visit v seen idx) 0) (return (call-leaf vnet_aln_fail v 2))) "
+                       "(if (< (call-leaf vnet_aln_tx_visit v idx) 0) (return (call-leaf vnet_aln_fail v 2))) "
                        "(slice-sub d dma (+ desc (* 16 idx)) 16) "
                        "(let* ((addr i64 (mmio-load-u64 d 0)) (n i64 (mmio-load-u32 d 8)) "
                        "(flags i64 (mmio-load-u16 d 12)) (next i64 (mmio-load-u16 d 14)) "
                        "(check i64 (bit-or (shl flags 32) (- 1526 total)))) "
                        "(if (or (= (call-leaf vnet_aln_gpa_ok v addr n) 0) (!= (call-leaf vnet_aln_tx_chk v addr n check) 0)) "
-                       "(return (call-leaf vnet_aln_fail v 3))) (slice-memcpy! tx total dma (- addr base) n)"))
-          (vec vn "(put-u16! tx 1526 head) (put-u16! tx 1528 (- count 1))")
-          (vec h "return (int)vnet_aln_rx(v, sizeof *v, v->dma, v->dma_size, frame, n);")
+                       "(return (call-leaf vnet_aln_fail v 3))) (slice-memcpy! v (+ 400 total) dma (- addr base) n)"))
+          (vec vn "(put-u16! v 1926 head) (put-u16! v 1928 (- count 1))")
+          (vec dev "(call-leaf vnet_lock v) (let ((rc i64 (call-leaf vnet_aln_rx v dma frame))) (call-leaf vnet_unlock v) (return rc))")
           (vec vn (cat "(if (or (slice-null? frame) (= (len frame) 0) (u> (len frame) 1514)) "
                        "(progn (atomic-xadd-u64! v 384 1) (return -1)))"))
           (vec vn "(if (= (call-leaf vnet_aln_batch v dma 0 65535) 0) (return 0))")
@@ -1105,13 +1127,17 @@
                        "(return (call-leaf vnet_aln_fail v 6))) (put-u64! dma dst 0)"))
           (vec vn "(slice-memcpy! dma (+ dst 12) frame 0 (len frame)) (if (< (call-leaf vnet_aln_push_used v dma head need) 0)")
           (vec vn "(fence-rel) (mmio-put-u16! dma (+ uoff 2) nuidx)")
-          (vec vn "(if (u<= why 3) (atomic-store-rel-u32! v 200 0)) (put-u32! v 72 (bit-or (load-u32 v 72) 64)) (if (!= (atomic-cas-u32! v 196 0 1) 0)")
+          (vec vn "(if (or (u<= why 3) (u>= why 10)) (atomic-store-rel-u32! v 200 0)) (put-u32! v 72 (bit-or (load-u32 v 72) 64)) (if (!= (atomic-cas-u32! v 196 0 1) 0)")
           (vec vn "(atomic-store-rel-u32! v 192 1)")
           (vec vn "(return (if (and (= val 1) (= (load-u32 v 68) 0)) 1 0))")
-          (vec h "int rc = (int)vnet_aln_write(v, sizeof *v, v->dma, v->dma_size, off, val); if (rc == 1) { vnet_tx_drain(v); return 0; }")
-          (vec threads "(c-mutex-lock vnet-p) (c-tx vnet-p) (c-mutex-unlock vnet-p)")
-          (vec threads "(c-mutex-lock vnet-p) (let ((rrc (as-fx (c-rx vnet-p f n)))) (c-mutex-unlock vnet-p)")
-          (vec threads "(c-mutex-lock v) (let* ((rrc (if (fx= have 0) 0 (as-fx (c-rx v f n)))) (sent (as-fx (c-tx v)))) (c-mutex-unlock v)")
+          (vec dev (cat "(set! rc (call-leaf vnet_aln_write v dma off (load-u32 run 40))) "
+                        "(if (= rc 1) (progn (call-leaf vnet_drain v dma) (set! rc 0))))) (call-leaf vnet_unlock v) (return rc)))"))
+          (vec dev (cat "(let ((off i64 (- (load-u64 run 32) 0xd0000000)) (rc i64 0)) (if (or (!= (load-u32 run 48) 4) "
+                        "(!= (bit-and off 3) 0) (u>= off 512)) (return -1)) (call-leaf vnet_lock v)"))
+          (vec dev "(call-leaf vnet_lock v) (let ((sent i64 (call-leaf vnet_drain v dma))) (call-leaf vnet_unlock v) (return sent))")
+          (vec threads "(let ((rrc (as-fx (c-vnet-rx vnet-p 1968 dma 270336 f n))))")
+          (vec dev (cat "(call-leaf vnet_lock v) (let* ((rx i64 (if (= (len frame) 0) 0 (call-leaf vnet_aln_rx v dma frame))) "
+                        "(sent i64 (call-leaf vnet_drain v dma))) (call-leaf vnet_unlock v)"))
           (vec vn "(if (= off 112) (progn (if (= val 0) (progn (slice-memset! v 72 0 112)")
           (vec vn "(atomic-store-rel-u32! v 200 0) (return 0))) (let* ((sticky i64 (bit-and (load-u32 v 72) 64)) (next i64 (call-leaf vnet_aln_status_next v val sticky)))")
           (vec vn "(prev i64 (bit-and (load-u32 v 72) 143)) (next i64 (bit-or v32 st32))")
@@ -1126,8 +1152,8 @@
         (loader "examples/alien_os/boot_x64/kvm_boot_elf.aln")
         (warm "examples/alien_os/boot_x64/kvm_boot_warm.aln")
         (smp "examples/alien_os/smp_net_x64/kvm_smp_net_policy.aln")
-        (threads "examples/alien_os/smp_net_x64/kvm_smp_net_threads.aln")
-        (smp-h "examples/alien_os/smp_net_x64/smp_net.h"))
+        (hal "examples/alien_os/smp_net_x64/smp_hal_isa.aln")
+        (threads "examples/alien_os/smp_net_x64/kvm_smp_net_threads.aln"))
     (list (vec warm "(and (fx> start 28672) (fx<= end 8380416) (fx< start end) (fx= (fxand (fxor start end) 4095) 0))")
           (vec vmm "(ffi-write-u64 p-map 0 0) (ffi-write-u64 p-map 8 8388608) (ffi-write-i32 p-map 16 1)")
           (vec warm "((not (u64-eq-lh ram 28672 0 0)) (print-err \"kvm_boot: warm reset leaked a slot 1 guest canary before replay\") nil)")
@@ -1145,15 +1171,16 @@
           (vec h "(if (= (call-leaf boot_payload_ok size count off (len run)) 0) (return -2))")
           (vec h "(put-u64! evt 32 (+ base off))")
           (vec vmm "(c-io-event run (ffi-read-u64 vm 32) run (ffi-read-i32 vm 76) (ffi-read-u8 vm 80) evt 48 mmio-seen)")
-          (vec smp-h "#define G_SHUTDOWN_PORT 0x604")
+          (vec hal "(x64-out16! 1540 (if (!= failure 0) 8193 8192))")
           (vec smp (cat "(static-buf vm 392 :align 64 :export) (static-buf opt 32 :align 16 :export) "
-                        "(static-buf com1 1024 :align 64 :export) (static-buf vnet 400 :align 64 :export) "
+                        "(static-buf com1 1024 :align 64 :export) (static-buf vnet 1968 :align 64 :export) "
                         "(static-buf kimg 3608 :align 64 :export)"))
           (vec smp "(if (or (u> dir 1) (and (!= width 1) (!= width 2) (!= width 4)) (= count 0) (u> count 0xffffffff)) (return -1))")
           (vec smp "(let ((total i64 (* width count))) (if (or (< extent 2352) (u< off 2352) (u> off extent) (u> total (- extent off))) (return -2)))")
-          (vec "examples/alien_os/smp_net_x64/kvm_smp_net.c"
-            "__builtin_memcpy(snapshot, &io, sizeof io); return ksn_io_policy(io.direction, io.size, io.port, io.count, io.data_offset, extent);")
-          (vec threads (cat "(action (c-io-policy run extent snapshot)) (dir (ffi-read-u8 snapshot 0)) (width (ffi-read-u8 snapshot 1)) "
+          (vec smp (cat "(put-u64! snapshot 0 (mmio-load-u64 run 32)) (put-u64! snapshot 8 (mmio-load-u64 run 40)) "
+                        "(return (call-leaf ksn_io_policy (at snapshot 0) (at snapshot 1) (load-u16 snapshot 2) "
+                        "(load-u32 snapshot 4) (load-u64 snapshot 8) (len run)))"))
+          (vec threads (cat "(action (c-io-policy run extent snapshot 16)) (dir (ffi-read-u8 snapshot 0)) (width (ffi-read-u8 snapshot 1)) "
                             "(port (ffi-read-u16 snapshot 2)) (count (ffi-read-u32 snapshot 4)) (off (ffi-read-u64 snapshot 8))) (cond "
                             "((= action 1) (shutdown-io (ffi-ptr-add run off))) ((= action 2) (com1-io port dir (ffi-ptr-add run off) width count))"))
           (vec smp "(if (= port 0x604) (return (if (and (= dir 1) (= width 2) (= count 1)) 1 -3)))")
@@ -1538,7 +1565,7 @@
 ;; Require all pins; accept reflowed fixtures and reject absent or weakened guards.
 (def- anchor-self-test () -> bool
   (let* ((as (model-anchors)) (texts (claim-texts (reflow-anchors as nil) (map))))
-    (and (fx= (len as) 435)
+    (and (fx= (len as) 451)
          (null (anchor-errs as texts nil))
          (fx= (length (anchor-errs as (map) nil)) (length as))
          (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_policy.aln"
@@ -1547,6 +1574,18 @@
            "(fence-acq)" "(fence-rel)")
          (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/vmm_vnet_leaves.aln"
            "(dsz i64 (load-u64 v 56))" "(dsz i64 (load-u64 v 48))")
+         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.aln"
+           "(- 0x43000 0x1000)" "0x43000")
+         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.aln"
+           "(u>= off 512)" "(u>= off 4096)")
+         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_threads.aln"
+           "(ffi-read-u64 vnet-p 40)" "(ffi-read-u64 vnet-p 48)")
+         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.aln"
+           "(put-u64! v 8 self)" "(put-u64! v 8 dma)")
+         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.aln"
+           "(set! rc 0))))) (call-leaf vnet_unlock v)" "(set! rc 0)))))")
+         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.aln"
+           "(atomic-xchg-u32! v 0 2)" "(atomic-xchg-u32! v 0 1)")
          (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_threads.aln"
            "(vm-finish-str 1 (cond ((= action -1)" "(vm-finish-str 0 (cond ((= action -1)")
          (rejects-anchor-mutation-p as texts "lib/os/service.aln"

@@ -42,12 +42,12 @@
         "smp-hal-isa.x64.airdump" "smp-hal-isa.o"
         "kvm-vmm-leaves.elf" "kvm-vmm-leaves.elf.map" "kvm-vmm-leaves.S"
         "kvm-vmm-leaves.x64.airdump" "kvm-vmm-leaves.a64.airdump" "kvm-vmm-leaves.o"
-        "vmm-vnet-leaves.elf" "vmm-vnet-leaves.elf.map" "vmm-vnet-leaves.S"
+        "vmm-vnet-leaves.elf" "vmm-vnet-leaves.elf.aln" "vmm-vnet-leaves.elf.map" "vmm-vnet-leaves.S"
         "vmm-vnet-leaves.x64.airdump" "vmm-vnet-leaves.a64.airdump" "vmm-vnet-leaves.o"
         "smp_kernel.airdump" "smp_guest_abi_all.aln" "smp_guest_abi.o" "smp_guest_abi"
-        "ksn_policy.o" "ksn_policy.airdump" "ksn_policy.h"
+        "ksn_host.aln" "ksn_host.o" "ksn_host.airdump" "ksn_layout"
         "smp_kernel.o" "smp-kcore.o" "net_c.o" "smp_entry.o" "smpnet-aos.elf" "smpnet-c.elf"
-        "kvm_smp_net_aln.o" "ksn_host_shim.o" "smp-host-vmm-entry.o" "smp-host-vmm.bin"
+        "kvm_smp_net_aln.o" "ksn_host_shim.o"
         "kvm_smp_net" "net_linux" "leaf_bench_aln.o" "leaf_bench_shim.o" "leaf_bench_aln"))
 
 ;; Unlinks regular files and dangling symlinks across all outputs (sys-lstat, so a dangling link is seen),
@@ -347,18 +347,27 @@
         "-m64" "-mno-red-zone" "-mgeneral-regs-only" "-mno-sse" "-mno-sse2" "-mno-mmx" "-mno-80387"
         "-fno-asynchronous-unwind-tables"))
 
-;; The ELF writer and the independent verifier must agree on each new static object.
-;; Grant privileged instructions only to the isolated guest entry module.
+;; The ELF writer and the independent verifier must agree on each new static object. Grant privileged
+;; instructions only to the isolated guest entry module and Linux system calls only to the host module.
 (def- build-static ((work str) (file str) (stem str) (guest bool)) -> bool (!fs-ro !exec !io)
   (let* ((obj (cat work "/" stem ".o"))
          (mir (cat work "/" stem ".airdump"))
          (flags (append (list "--allow-static-mut" "--target" (if guest "x86-64-none" "x86-64-linux"))
-                  (if guest (list "--allow-priv-isa") nil))))
+                  (list (if guest "--allow-priv-isa" "--allow-syscall")))))
     (and (run-ok (append (list "build/alien" "--alien-s" "-O2" "--verify-ir" "--trap-mode" "inline") flags
-                    (if guest nil (list "--emit-struct-defs" "--emit-header" (cat work "/ksn_policy.h")))
-                    (list "--file" (src file) "--out-obj" obj "--emit-mir" mir)) 120)
+                    (list "--file" file "--out-obj" obj "--emit-mir" mir)) 120)
          (run-ok (append (list "build/alien-ir-verify" "--strict-unpriv") flags
                     (list "--air-file" mir "--obj-file" obj)) 120))))
+
+;; One host object: VirtIO leaves as emitted for the MIR gate, admission policy with its storage, and the device.
+(def- build-host-module ((work str) (cc str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((all (cat work "/ksn_host.aln")) (probe (cat work "/ksn_layout")))
+    (write-file all (cat (read-file (cat work "/vmm-vnet-leaves.elf.aln")) "\n"
+                         (read-file (src "kvm_smp_net_policy.aln")) "\n"
+                         (read-file (src "kvm_smp_net_device.aln"))))
+    (and (build-static work all "ksn_host" nil)
+         (run-ok (list cc "-Wl,--defsym=main=ksn_layout_check" (cat work "/ksn_host.o") "-o" probe) 30)
+         (run-ok (list probe) 10))))
 
 ;; Run the production layout writers against typed hardware records outside the guest.
 (def- check-guest-abi ((work str) (cc str)) -> bool (!fs-ro !fs !io !exec)
@@ -368,8 +377,7 @@
     (write-file combined (cat (read-file (src "smp_kernel_leaves.aln")) "\n"
                               (read-file (src "smp_kernel_leaves_2.aln")) "\n"
                               (read-file (src "smp_guest_abi.aln"))))
-    (and (run-ok (append (list cc) (kflags) (list "-fsyntax-only" (src "smp_kernel.c"))) 30)
-         (run-ok (list "build/alien" "--target" "x86-64-none" "--allow-static-mut" "-O2" "--verify-ir" "--file" combined
+    (and (run-ok (list "build/alien" "--target" "x86-64-none" "--allow-static-mut" "-O2" "--verify-ir" "--file" combined
                        "--quoted-def" "xa-sk-hw-src,xa-sk2-leaves-a-src,xa-sk-dom-src,xa-smp-guest-abi-src" "--out-obj" obj) 120)
          (run-ok (list cc "-no-pie" "-Wl,--defsym=main=guest_abi_check" obj "-o" probe) 30)
          (run-ok (list probe) 10))))
@@ -390,7 +398,7 @@
     (if (fx> (len hal-err) 0)
       (progn (print-err (cat "FAIL: sk/hal MIR gate: " hal-err)) nil)
       (and (check-guest-abi work cc)
-           (build-static work "smp_guest_entry.aln" "smp_kernel" t)
+           (build-static work (src "smp_guest_entry.aln") "smp_kernel" t)
            (sr0/emit-smp-kcore-obj (cat work "/smp-kcore.o"))
            (run-ok (append (list cc "-O3") (kflags) (list "-c" (src "net_c.c") "-o" (cat work "/net_c.o"))) 120)
            (run-ok (list cc "-m64" "-c" (src "smp_entry.S") "-o" (cat work "/smp_entry.o")) 120)
@@ -414,35 +422,34 @@
                                       (cat work "/smp-kernel-leaves-2.o") (cat work "/smp-hal-isa.o")))
                    120)))))
 
-;; Host programs: the multi-vCPU Pure-Alien VMM + freestanding VMM/VirtIO leaves + thin C shims and Linux baselines.
-(def- build-host ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !fs !io !exec)
+;; Host programs: the multi-vCPU Pure-Alien VMM over freestanding VMM/VirtIO leaves, the leaf bench, and the
+;; Linux C baselines. The host ABI literals and the C twin's header are pinned before anything links.
+(def- build-host ((work str) (cc str) (as str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((aln-o (cat work "/kvm_smp_net_aln.o"))
          (ksn-shim-o (cat work "/ksn_host_shim.o"))
-         (sv-entry-o (cat work "/smp-host-vmm-entry.o"))
          (vmm-o (cat work "/kvm-vmm-leaves.o"))
          (vnet-o (cat work "/vmm-vnet-leaves.o"))
          (vmm-err (verify-dump "build/alien-ir-verify" (cat work "/kvm-vmm-leaves.x64.airdump") t 14 "vmm x86-64"))
          (vmma-err (if (fx> (len vmm-err) 0) vmm-err
                      (verify-dump "build/alien-ir-verify" (cat work "/kvm-vmm-leaves.a64.airdump") t 22 "vmm AArch64")))
          (vnx-err (if (fx> (len vmma-err) 0) vmma-err
-                    (verify-dump "build/alien-ir-verify" (cat work "/vmm-vnet-leaves.x64.airdump") t 29 "vnet x86-64")))
+                    (verify-dump "build/alien-ir-verify" (cat work "/vmm-vnet-leaves.x64.airdump") t 26 "vnet x86-64")))
          (vna-err (if (fx> (len vnx-err) 0) vnx-err
-                    (verify-dump "build/alien-ir-verify" (cat work "/vmm-vnet-leaves.a64.airdump") t 32 "vnet AArch64"))))
+                    (verify-dump "build/alien-ir-verify" (cat work "/vmm-vnet-leaves.a64.airdump") t 26 "vnet AArch64"))))
     (if (fx> (len vna-err) 0)
       (progn (print-err (cat "FAIL: vmm/vnet MIR gate: " vna-err)) nil)
-      (and (run-ok (list as "--64" "-I" work "-o" vmm-o (cat work "/kvm-vmm-leaves.S")) 120)
+      (and (run-ok (list "build/alien-run" "--lib-dir" "lib" "examples/alien_os/check_uapi_pins.aln" "smp-net"
+                         "-include" (src "smp_net.h"))
+                   60)
+           (run-ok (list as "--64" "-I" work "-o" vmm-o (cat work "/kvm-vmm-leaves.S")) 120)
            (run-ok (list as "--64" "-I" work "-o" vnet-o (cat work "/vmm-vnet-leaves.S")) 120)
-           (sh0/emit-smp-host-vmm-entry-obj sv-entry-o)
-           (run-ok (list ld "-m" "elf_x86_64" "--oformat=binary" "-Ttext=0"
-                         sv-entry-o vnet-o "-o" (cat work "/smp-host-vmm.bin"))
-                   120)
            (run-ok (list "build/alien" "--lib" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/smp_net_x64"
                          "--out-obj" aln-o "--file" (src "kvm_smp_net_main.aln"))
                    120)
            (sh0/emit-ksn-host-shim-obj ksn-shim-o)
-           (build-static work "kvm_smp_net_policy.aln" "ksn_policy" nil)
-           (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" aln-o ksn-shim-o
-                         vmm-o vnet-o (cat work "/ksn_policy.o") "-iquote" work (src "kvm_smp_net.c") "-lm" "-o" (cat work "/kvm_smp_net"))
+           (build-host-module work cc)
+           (run-ok (list cc "-pthread" aln-o ksn-shim-o vmm-o (cat work "/ksn_host.o") "-lm"
+                         "-o" (cat work "/kvm_smp_net"))
                    120)
            (run-ok (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "-pthread" (src "net_linux.c")
                          "-o" (cat work "/net_linux"))
@@ -450,7 +457,6 @@
            (run-ok (list "build/alien" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/smp_net_x64"
                          "--out-obj" (cat work "/leaf_bench_aln.o") "--file" (src "leaf_bench_main.aln"))
                    120)
-           (run-ok (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" (src "leaf_bench.c")) 30)
            (sh0/emit-leaf-bench-shim-obj (cat work "/leaf_bench_shim.o"))
            (run-ok (list cc "-no-pie" (cat work "/leaf_bench_aln.o") (cat work "/leaf_bench_shim.o")
                          (cat work "/net_c.o") vmm-o "-pthread" "-lm" "-o" (cat work "/leaf_bench_aln"))
@@ -486,7 +492,7 @@
       ((not ld) (print "[SKIP] smp-net build: ld not found") 77)
       ((not (sh/sys-which "timeout")) (print "[SKIP] smp-net build: timeout not found") 77)
       ((and (build-leaves work mode) (report-gate work "build/alien-ir-verify")
-            (build-guests work cc as ld) (build-host work cc as ld))
+            (build-guests work cc as ld) (build-host work cc as))
        0)
       (t (rm-stale work (outputs) t) 1))))
 

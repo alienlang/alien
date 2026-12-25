@@ -8,7 +8,7 @@ Machine-checked **Init-only Lean 4.36.0** formal verification suite for the Alie
   - **Hand-written Init-only proof suite** (`bench/verify/os/*.lean`, 6 modules): **215 public theorems** (**389 total** including 174 `private` helpers), covering **38/38 headline invariants**, with `0 sorry`, `0 sorryAx`, and `0` warnings.
   - **Exact declaration enforcement:** the gate enforces exact counts, requires all headline names and the public T23..T26, T27..T30, T31..T34, and T35..T38 witnesses, and matches all **215/215** public declarations to their `#print axioms` reports by name and order.
   - **Drift checks:** the runner verifies 16 inventory claims across this guide, the OS [design](designs/os/alien-os-design.md), [API](os.md), [example README](../examples/alien_os/README.md), and broader proof summaries.
-  - **Implementation anchors:** the runner requires 435 whitespace-normalized source fragments covering T19..T38; the T35..T38 pins quote whole definitions or guards with their neighbors, never test assertions. These pins catch source edits; they do not establish binary refinement.
+  - **Implementation anchors:** the runner requires 451 whitespace-normalized source fragments covering T19..T38; the T35..T38 pins quote whole definitions or guards with their neighbors, never test assertions. These pins catch source edits; they do not establish binary refinement.
   - **Direct Alien-to-Lean extraction** ([`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln)):
     - **22 pure (`--caps none`) contracts** discharged by **22 contract theorems** (`0 sorry`) via `build/alien --verify`.
     - **231 VCs / 169 kernel certificates** via `build/alien --verify-native`.
@@ -215,7 +215,7 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - Every admitted RX/TX descriptor byte lies in `[net_base + 0x1000, net_base + 0x43000)`, and the offset-first aperture check uses the same captured address and length as packet access.
   - A malformed descriptor or ring fault latches `DEVICE_NEEDS_RESET` and the host's `broken` flag; nonreset status writes preserve the latch, subsequent processing touches no guest RAM while set, and a status-zero reset clears device status without clearing the host flag.
 - **T29 ([`kvm_io_policy_hybrid_partition_sound`](../bench/verify/os/KernelInvariants.lean#L4185)):**
-  - Boot's [`boot_port_allowed`](../examples/alien_os/boot_x64/kvm_boot_policy.aln#L3) and SMP+Net's [`handle_io`](../examples/alien_os/smp_net_x64/kvm_smp_net.c#L235) admit only COM1 (byte-wide, plus boot's negotiated THR extension with DLAB clear) and a single 16-bit ACPI OUT.
+  - Boot's [`boot_port_allowed`](../examples/alien_os/boot_x64/kvm_boot_policy.aln#L3) and SMP+Net's [`ksn_io_exit`](../examples/alien_os/smp_net_x64/kvm_smp_net_policy.aln#L99) admit only COM1 (byte-wide, plus boot's negotiated THR extension with DLAB clear) and a single 16-bit ACPI OUT.
   - Widened `uint64_t` multiplication (`count` in boot, `size` in SMP+Net) prevents overflow and keeps payloads past the `kvm_run` header within its mmap.
   - The hybrid slot check guarantees a page-aligned, nonempty, pairwise-disjoint partition of `[0, 8 MiB)`, with two dirty-logged ranges flanking the hot RW slot.
 - **T30 ([`snapshot_delegation_forest_epochs_sound`](../bench/verify/os/KernelInvariants.lean#L4337)):**

@@ -1,12 +1,12 @@
 ;;; Structured negative security parity test groups for leaf_security_test.aln:
 ;;; S1 object epochs, S1 capabilities, PTE/csum-fold, short/negative slices,
 ;;; corrupted VirtIO rings, vnet bring-up, scheduler cursors, TLB shootdown,
-;;; and all 22 fork/SIGILL ud2 trap-parity probes.
+;;; all 22 fork/SIGILL ud2 trap-parity probes, net_poll budget/HTTP/RPC edges and broadcast-MAC demux.
 
 (module leaf_security_groups
   (import leaf_security_abi :as a)
   (export grp-objects grp-caps grp-pte grp-slices grp-rings
-          grp-vnet grp-sched grp-tlb grp-traps)
+          grp-vnet grp-sched grp-tlb grp-traps grp-net-edges grp-bcast)
 
   ;; Record one assertion outcome and report failure details on mismatch.
   (def- expect ((st int) (grp str) (impl i64) (ok bool) (msg str)) -> bool (!io !ffi)
@@ -161,7 +161,7 @@
       (ffi-free-buf zero 32)
       (grp-caps-forged st g impl b)))
 
-  ;; Reference 64-bit checksum fold matching fold_ref() in leaf_security_test.c.
+  ;; Reference 64-bit checksum fold.
   (def- fold-ref ((s int)) -> int
     (let* ((u (u64 s))
            (x (u64+ (u64-and u 4294967295) (u64-shr u 32)))
@@ -373,7 +373,7 @@
               (vec mg 2 1 41 (a/g-net) -9)
               (vec mg 2 1 41 9223372036854771712 -9)))))
 
-  ;; Populate scheduler table and trap frame identically to sched_setup().
+  ;; Populate scheduler table and trap frame.
   (def- fill-frame ((fr int) (k i64)) -> bool !ffi
     (if (fx>= k (a/ctx-bytes)) t
       (progn (a/p8 fr k (fxand (fx+ (fx* k 7) 3) 255)) (fill-frame fr (fx+ k 1)))))
@@ -499,4 +499,104 @@
       (a/net-setup st g impl b)
       (a/put-used (a/b-net b) 0 0 echo elen (fx+ 12 elen))
       (a/p16 (a/b-net b) (fx+ (a/net-rxu) 2) 1)
-      (trap-loop st g impl b 0))))
+      (trap-loop st g impl b 0)))
+
+  ;; Set up a fresh net region with frame f[0..fl) in its first used RX slot.
+  (def- stage-frame ((st int) (g str) (impl i64) (b (vec int)) (f int) (fl i64)) -> bool (!io !ffi)
+    (a/net-setup st g impl b)
+    (a/put-used (a/b-net b) 0 0 f fl (fx+ 12 fl))
+    (a/p16 (a/b-net b) (fx+ (a/net-rxu) 2) 1))
+
+  ;; One recorded net_poll call with the given budget.
+  (def- poll ((b (vec int)) (impl i64) (budget int)) -> int !ffi
+    (rec-call b impl (a/lid-net-poll) (a/b-mmio b) 512 (a/b-net b) (a/net-len) budget 0))
+
+  ;; Requests to port 80 must each get one reply starting with `want` (strict CRLF HTTP/1.0 and HTTP/1.1).
+  (def- check-http ((st int) (g str) (impl i64) (b (vec int)) (f int) (pl int) (want str) (reqs (list str)))
+    -> bool (!io !ffi)
+    (if (null reqs) t
+      (let* ((q (car reqs)) (n (len q)) (net (a/b-net b)))
+        (ffi-write-bytes pl n q)
+        (stage-frame st g impl b f (a/w-udp-frame st f 40000 80 pl n 0))
+        (expect st g impl
+          (and (= (poll b impl 32) 1) (fx>= (a/g32 net (fx+ (a/net-txd) 8)) (fx+ 54 (len want)))
+               (equal (ffi-read-str (ffi-ptr-add net (fx+ (a/net-txb) 54)) (len want)) want))
+          (cat want " reply to " (str q)))
+        (check-http st g impl b f pl want (cdr reqs)))))
+
+  ;; Malformed op=1 requests (bad magic or short) count as RPC and are dropped without a reply.
+  (def- check-bad-rpc ((st int) (g str) (impl i64) (b (vec int)) (f int) (rpc int) (lens (list i64)))
+    -> bool (!io !ffi)
+    (if (null lens) t
+      (let ((net (a/b-net b)))
+        (stage-frame st g impl b f (a/w-udp-frame st f 40000 9000 rpc (car lens) 0))
+        (expect st g impl
+          (and (= (poll b impl 32) 1) (= (a/g64 net (a/c-rpc)) 1) (= (a/g64 net (a/c-dother)) 1)
+               (= (a/g64 net (a/c-tx)) 0) (= (a/g64 net (a/h-txav)) 0))
+          (cat "malformed RPC of " (str (car lens)) " bytes dropped"))
+        (check-bad-rpc st g impl b f rpc (cdr lens)))))
+
+  ;; A budget <= 0 returns 0 and leaves the region untouched, even at a misaligned base.
+  (def- check-budgets ((st int) (g str) (impl i64) (b (vec int)) (snap int) (budgets (list int))) -> bool (!io !ffi)
+    (if (null budgets) t
+      (progn
+        (expect st g impl (and (= (poll b impl (car budgets)) 0) (not (a/mem-diff? snap (a/b-net b) (a/net-len))))
+          (cat "budget " (str (car budgets)) " is a no-op"))
+        (check-budgets st g impl b snap (cdr budgets)))))
+
+  ;; Budget probes at net base offsets off..3; the aligned case then delivers its frame with budget 32.
+  (def- check-budget-bases ((st int) (g str) (impl i64) (b (vec int)) (f int) (pl int) (snap int) (off i64))
+    -> bool (!io !ffi)
+    (if (fx> off 3) t
+      (let* ((bo (vec-set b 0 (ffi-ptr-add (a/b-net b) off))) (net (a/b-net bo)))
+        (stage-frame st g impl bo f (a/w-udp-frame st f 40000 7 pl 2 0))
+        (ffi-memcpy snap net (a/net-len))
+        (check-budgets st g impl bo snap (list -1 0 (a/i64-min)))
+        (if (fx= off 0)
+          (expect st g impl (and (= (poll bo impl 32) 1) (= (a/g64 net (a/h-rxlast)) 1)) "budget 32 delivers")
+          nil)
+        (check-budget-bases st g impl b f pl snap (fx+ off 1)))))
+
+  ;; Group 10: net_poll budget <= 0, strict HTTP request lines and RPC op=1 framing.
+  (def grp-net-edges ((st int) (impl i64) (b (vec int))) -> bool (!io !ffi)
+    (let ((g "net-edges") (f (ffi-alloc-buf 2048)) (pl (ffi-alloc-buf 64)) (want (ffi-alloc-buf 64))
+          (snap (ffi-alloc-buf (a/net-len))) (net (a/b-net b)))
+      (a/p64 st 24 0) ;; both implementations must see the same IP ids
+      (ffi-write-bytes pl 2 "hi")
+      (check-budget-bases st g impl b f pl snap 0)
+      (check-http st g impl b f pl "HTTP/1.0 400"
+        (list "GET /a HTTP/1." "GET /a HTTP/1.9\r\n\r\n" "GET /a HTTP/1.10\r\n\r\n" "GET /a HTTP/1.1x\r\n\r\n"
+              "GET /a HTTP/1.01" "GET /a HTTP/1.1" "GET /a HTTP/1.1\n" "GET /a HTTP/1.1\r"))
+      (check-http st g impl b f pl "HTTP/1.0 200"
+        (list "GET /a HTTP/1.0\r\n" "GET /a HTTP/1.1\r\n" "GET /a HTTP/1.1\r\n\r\n"))
+      (a/w-rpc pl 1 7 10 32 0 0)
+      (check-bad-rpc st g impl b f pl (list 27 6 0))
+      (a/p8 pl 0 88)
+      (check-bad-rpc st g impl b f pl (list 28))
+      (a/w-rpc pl 1 7 10 32 0 0)
+      (a/w-rpc want 1 7 42 0 0 0)
+      (a/p8 want 4 128)
+      (stage-frame st g impl b f (a/w-udp-frame st f 40000 9000 pl 28 0))
+      (expect st g impl (and (= (poll b impl 32) 1) (= (a/g64 net (a/c-rpc)) 1) (= (a/g64 net (a/c-dother)) 0)
+                             (= (a/g64 net (a/c-tx)) 1) (fx= (a/g32 net (fx+ (a/net-txd) 8)) 82)
+                             (not (a/mem-diff? (ffi-ptr-add net (fx+ (a/net-txb) 54)) want 28))) "RPC add reply")
+      (ffi-free-buf snap (a/net-len)) (ffi-free-buf want 64) (ffi-free-buf pl 64) (ffi-free-buf f 2048)
+      t))
+
+  ;; Group 11, case k: UDP to the guest MAC (0,1), UDP broadcast (2,3) or ARP (4,5); odd k gives the device the
+  ;; broadcast MAC itself. Broadcast IPv4 is dropped as "other" even then.
+  (def grp-bcast ((st int) (impl i64) (b (vec int)) (k i64)) -> bool (!io !ffi)
+    (let* ((g (cat "net-bcast-" (str k))) (f (ffi-alloc-buf 128)) (pl (ffi-alloc-buf 16)) (net (a/b-net b))
+           (_ (a/p64 st 24 0))
+           (_ (ffi-write-bytes pl 2 "hi"))
+           (fl (if (fx>= k 4) (a/w-arp-frame f t)
+                 (a/w-udp-frame st f 40000 7 pl 2 (if (fx>= k 2) (a/wf-bcast) 0)))))
+      (stage-frame st g impl b f fl)
+      (if (fx= (fxand k 1) 1) (ffi-memset (ffi-ptr-add net (a/h-mac)) 255 6) nil)
+      (let ((r (poll b impl 32)))
+        (if (fx= k 3)
+          (expect st g impl (and (= r 1) (= (a/g64 net (a/h-txav)) 0) (= (a/g64 net (a/c-dother)) 1))
+            "broadcast IPv4 dropped as other")
+          nil))
+      (ffi-free-buf pl 16) (ffi-free-buf f 128)
+      t)))

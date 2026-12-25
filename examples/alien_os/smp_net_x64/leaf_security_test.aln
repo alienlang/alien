@@ -22,7 +22,9 @@
 (def- run-group ((st int) (name str) (kind i64) (echo int) (elen i64)) -> bool (!io !ffi)
   (let* ((f0 (a/state-fail st))
          (b0 (a/bufs-new))
-         (b1 (a/bufs-new)))
+         (b1 (a/bufs-new))
+         ;; Announced first so that a trap names its group.
+         (_ (print (cat "SEC-RUN " name))))
     (cond
       ((fx= kind 0) (g/grp-objects st 0 b0) (g/grp-objects st 1 b1))
       ((fx= kind 1) (g/grp-caps st 0 b0) (g/grp-caps st 1 b1))
@@ -32,7 +34,9 @@
       ((fx= kind 5) (g/grp-vnet st 0 b0) (g/grp-vnet st 1 b1))
       ((fx= kind 6) (g/grp-sched st 0 b0) (g/grp-sched st 1 b1))
       ((fx= kind 7) (g/grp-tlb st 0 b0) (g/grp-tlb st 1 b1))
-      (t            (g/grp-traps st 0 b0 echo elen) (g/grp-traps st 1 b1 echo elen)))
+      ((fx= kind 8) (g/grp-traps st 0 b0 echo elen) (g/grp-traps st 1 b1 echo elen))
+      ((fx= kind 9) (g/grp-net-edges st 0 b0) (g/grp-net-edges st 1 b1))
+      (t (g/grp-bcast st 0 b0 (fx- kind 10)) (g/grp-bcast st 1 b1 (fx- kind 10))))
     (let ((diff (a/bufs-diff b0 b1)))
       (a/state-inc-checks st)
       (if (fx> (len diff) 0)
@@ -45,7 +49,12 @@
       nil)
     t))
 
-;; Pick a hot boundary i64 or small index matching pick_i64() in leaf_security_test.c.
+;; Run broadcast-MAC demux cases k..5, each on fresh memory so both twins must leave identical regions.
+(def- run-bcast ((st int) (echo int) (elen i64) (k i64)) -> bool (!io !ffi)
+  (if (fx> k 5) t
+    (progn (run-group st (cat "net-bcast-" (str k)) (fx+ 10 k) echo elen) (run-bcast st echo elen (fx+ k 1)))))
+
+;; Pick a hot boundary i64 or small index.
 (def- pick-i64 ((st int) (hot (vec int))) -> int !ffi
   (if (= (u64-and (a/rnd st) 1) 1)
     (at hot (as-fx (u64-rem (a/rnd st) 15)))
@@ -315,7 +324,7 @@
     (a/bufs-free b0) (a/bufs-free b1)
     t))
 
-;; CLI entry point: map Alien-S blob, run all 9 parity groups + seeded fuzz, and exit 0/1/2.
+;; CLI entry point: map Alien-S blob, run all 11 parity groups + seeded fuzz, and exit 0/1/2.
 (def main () -> i64 (!fs-ro !io !ffi !try)
   (let* ((args (cdr (sys-argv)))
          (argc (len args)))
@@ -344,6 +353,8 @@
              (run-group st "scheduler-cursors" 6 echo elen)
              (run-group st "tlb-shootdown" 7 echo elen)
              (run-group st "trap-parity" 8 echo elen)
+             (run-group st "net-edges" 9 echo elen)
+             (run-bcast st echo elen 0)
              (run-fuzz st iters)
              (let ((fails (a/state-fail st))
                    (checks (a/state-checks st))

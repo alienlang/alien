@@ -4,7 +4,7 @@
 
 (module smp_host_emit
   (import smp_x64_asm :as a)
-  (export emit-leaf-bench-shim-obj emit-ksn-host-shim-obj emit-smp-host-vmm-entry-obj)
+  (export emit-leaf-bench-shim-obj emit-ksn-host-shim-obj)
 
   ;; Emit leaf_bench_shim.o: lb_timed_call5, lb_call5, lb_call6, lb_c_fn.
   (def emit-leaf-bench-shim-obj ((out-path str)) -> bool !fs
@@ -49,95 +49,14 @@
            (syms (reverse (a/push-exp-syms exps (at lnk 2) (len tx) (a/push-ext-syms ext s0)))))
       (a/write-elf-obj out-path tx "" 0 1 rt syms 1)))
 
-  ;; Init and send errors use five 48-byte NUL-terminated messages.
-  (def- vnet-fail-insns () -> (list any)
-    (list ;; vnet_fail_msg(rbx=Vnet*, eax=msg_idx 0..4): sets NEEDS_RESET, claims err_claimed, copies 48B, broken=1
-          (a/lbl "vnet_fail_msg")
-          (a/bs (list 128 75 72 64                            ;; v->status |= VNET_S_NEEDS_RESET
-                      186 1 0 0 0 135 147 196 0 0 0 133 210)) ;; xchg %edx, 196(%rbx); test %edx,%edx
-          (a/x-jne "vfm_done")
-          (a/bs (list 72 107 192 48))                         ;; imul $48, %rax, %rax
-          (a/rel32 (list 72 141 53) "vnet_err_tbl")           ;; lea vnet_err_tbl(%rip), %rsi
-          (a/bs (list 72 1 198 72 141 187 204 0 0 0           ;; rsi += rax; rdi = v->err(204)
-                      185 48 0 0 0 243 164                    ;; rep movsb (48B NUL-terminated)
-                      199 131 192 0 0 0 1 0 0 0))             ;; v->broken = 1 (release on x86 TSO)
-          (a/lbl "vfm_done") (a/bs (list 195))
-          (a/lbl "vnet_err_tbl")
-          (bytes-concat
-            (list (cat "tx: runt frame" (a/zero-bytes 34))
-                  (cat "tx: unsupported virtio_net_hdr flags" (a/zero-bytes 12))
-                  (cat "tx: send on the wire socket failed" (a/zero-bytes 14))
-                  (cat "tx: used ring update failed" (a/zero-bytes 21))
-                  (cat "DMA aperture host mapping is not page-congruent" (a/zero-bytes 1))))))
-
-  ;; Shared VirtIO-Net TX send/backoff/ring-complete handler (op=6 of vnet_ext_call).
-  (def- vnet-tx-send-insns ((sm (map str i64))) -> (list any)
-    (list (a/lbl "vec_6")
-          (a/bs (list 72 131 254 6)) (a/x-jne "vec_bad")
-          (a/bs (list 83 85 65 84 65 85 65 86
-                      72 137 251 72 137 213 73 137 204 69 137 197
-                      72 137 215 190 246 5 0 0 72 137 202))
-          (a/x-call-sym (get sm "vnet_aln_tx_hdr_ok"))
-          (a/bs (list 72 133 192)) (a/x-jl "sts_fail")
-          (a/bs (list 77 141 116 36 244))
-          (a/lbl "sts_slp")
-          (a/bs (list 139 123 64 72 141 117 12 76 137 242
-                      65 186 64 0 0 0 69 49 192 69 49 201))
-          (a/x-mov-imm32 184 44) (a/bs (list 15 5))
-          (a/bs (list 72 131 248 252)) (a/x-je "sts_slp")
-          (a/bs (list 72 131 248 245)) (a/x-je "sts_bo")
-          (a/bs (list 72 131 248 151)) (a/x-je "sts_bo")
-          (a/bs (list 76 57 240)) (a/x-jne "sts_e3")
-          (a/bs (list 72 137 223 190 144 1 0 0 72 139 83 40 72 139 75 56
-                      65 184 1 0 0 0 69 137 233))
-          (a/x-call-sym (get sm "vnet_aln_ring_op"))
-          (a/bs (list 72 133 192)) (a/x-jl "sts_e4")
-          (a/bs (list 49 192)) (a/x-jmp "sts_ret")
-          (a/lbl "sts_bo")
-          (a/bs (list 199 131 200 0 0 0 1 0 0 0 184 1 0 0 0)) (a/x-jmp "sts_ret")
-          (a/lbl "sts_e3") (a/bs (list 72 199 192 253 255 255 255)) (a/x-jmp "sts_fail")
-          (a/lbl "sts_e4") (a/bs (list 72 199 192 252 255 255 255))
-          (a/lbl "sts_fail")
-          (a/bs (list 72 247 216 72 255 200 199 131 200 0 0 0 0 0 0 0))
-          (a/rel32 (list 232) "vnet_fail_msg")
-          (a/bs (list 72 199 192 255 255 255 255))
-          (a/lbl "sts_ret")
-          (a/bs (list 65 94 65 93 65 92 93 91 195))))
-
-  ;; Shared unified VirtIO-Net host bridge vnet_ext_call(v, op, a0, a1, a2, a3).
-  ;; Ops: 0..4=reg_op 5=init_dev 6=tx_send. Descriptor walks now stay in Typed Alien-S.
-  (def- vnet-bridge-insns ((sm (map str i64))) -> (list any)
-    (append
-      (list (a/lbl "vnet_ext_call")
-            (a/bs (list 72 131 254 4)) (a/x-ja "vec_5")
-            (a/bs (list 73 137 200 72 137 209 72 137 242 190 144 1 0 0))
-            (a/x-jmp-sym (get sm "vnet_aln_reg_op"))
-            (a/lbl "vec_5")
-            (a/bs (list 72 131 254 5)) (a/x-jne "vec_6")
-            (a/bs (list 83 72 137 251 190 144 1 0 0))
-            (a/x-call-sym (get sm "vnet_aln_init_dev"))
-            (a/bs (list 72 133 192)) (a/x-je "vec_ok1")
-            (a/bs (list 184 4 0 0 0)) (a/rel32 (list 232) "vnet_fail_msg")
-            (a/bs (list 72 199 192 255 255 255 255 91 195))
-            (a/lbl "vec_ok1") (a/bs (list 49 192 91 195)))
-      (append
-        (vnet-tx-send-insns sm)
-        (append
-          (list (a/lbl "vec_bad") (a/bs (list 72 199 192 255 255 255 255 195)))
-          (vnet-fail-insns)))))
-
-  ;; Emit ksn_host_shim.o: non-anchored syscall, signal, atomic, pthread, ptr-table, vnet, and main shims.
+  ;; Emit ksn_host_shim.o: non-anchored syscall, signal, atomic, pthread, ptr-table, vnet flag, and main shims.
   (def emit-ksn-host-shim-obj ((out-path str)) -> bool !fs
-    (let* ((ext (list "open" "ioctl" "sigaction" "pthread_mutex_lock" "pthread_mutex_unlock"
-                      "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown"
+    (let* ((ext (list "open" "ioctl" "sigaction" "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown"
                       "ksn_aln_main" "ksn_aln_thr_entry"
-                      "vm" "opt" "com1" "kimg" "vnet" "vnet_write_reg"
-                      "vnet_aln_reg_op" "vnet_aln_ring_op" "vnet_aln_init_dev"
-                      "vnet_aln_tx_hdr_ok"))
+                      "vm" "opt" "com1" "kimg" "vnet"))
            (sm (a/build-sym-map ext 2 (map)))
            ;; sym 1 = .text section (on_kick at +0, ksn_thr_entry via label)
-           (insns (append
-                    (list ;; on_kick(sig) at .text+0
+           (insns (list ;; on_kick(sig) at .text+0
                           (a/lbl "on_kick") (a/bs (list 195))
                           ;; ksn_open2(path, flags)
                           (a/lbl "ksn_open2") (a/bs (list 49 192)) (a/x-jmp-sym (get sm "open"))
@@ -154,33 +73,6 @@
                           (a/bs (list 72 139 4 248 72 133 192)) (a/x-je "sim_r")
                           (a/bs (list 198 64 1 1))
                           (a/lbl "sim_r") (a/bs (list 195))
-                          ;; ksn_vnet_mmio(i=edi): validate/lock/dispatch kvm_run[i]->mmio
-                          (a/lbl "ksn_vnet_mmio")
-                          (a/bs (list 131 255 4)) (a/x-jae "vm_bad")
-                          (a/bs (list 83 85 65 84 137 248))
-                          (a/x-lea-rip-sym-off 72 21 (get sm "vm") 24)
-                          (a/bs (list 72 139 28 194 131 123 48 4)) (a/x-jne "vm_pbad")
-                          (a/bs (list 72 139 107 32 184 0 0 0 208 72 41 197 64 246 197 3))
-                          (a/x-jne "vm_pbad")
-                          (a/bs (list 72 129 253 0 2 0 0)) (a/x-jae "vm_pbad")
-                          (a/x-lea-rip-sym 72 61 (get sm "vnet"))
-                          (a/x-call-sym (get sm "pthread_mutex_lock"))
-                          (a/bs (list 128 123 52 0)) (a/x-je "vm_rd")
-                          (a/x-lea-rip-sym 72 61 (get sm "vnet"))
-                          (a/bs (list 72 137 238 139 83 40))
-                          (a/x-call-sym (get sm "vnet_write_reg"))
-                          (a/bs (list 65 137 196)) (a/x-jmp "vm_unl")
-                          (a/lbl "vm_rd")
-                          (a/x-lea-rip-sym 72 61 (get sm "vnet"))
-                          (a/bs (list 190 144 1 0 0 186 2 0 0 0 72 137 233 69 49 192))
-                          (a/x-call-sym (get sm "vnet_aln_reg_op"))
-                          (a/bs (list 137 67 40 69 49 228))
-                          (a/lbl "vm_unl")
-                          (a/x-lea-rip-sym 72 61 (get sm "vnet"))
-                          (a/x-call-sym (get sm "pthread_mutex_unlock"))
-                          (a/bs (list 68 137 224 65 92 93 91 195))
-                          (a/lbl "vm_pbad") (a/bs (list 184 255 255 255 255 65 92 93 91 195))
-                          (a/lbl "vm_bad") (a/bs (list 184 255 255 255 255 195))
                           ;; ksn_vnet_flag(which=edi): 0 -> broken(+192), nonzero -> tx_pending(+200)
                           (a/lbl "ksn_vnet_flag")
                           (a/bs (list 133 255)) (a/x-jne "vf_tx")
@@ -229,44 +121,13 @@
                           (a/x-call-sym (get sm "alien_lib_shutdown"))
                           (a/bs (list 137 216 72 131 196 8 93 91 195))
                           (a/lbl "m_e1")
-                          (a/x-mov-imm32 184 1) (a/bs (list 72 131 196 8 93 91 195)))
-                    (vnet-bridge-insns sm)))
+                          (a/x-mov-imm32 184 1) (a/bs (list 72 131 196 8 93 91 195))))
            (lnk (a/asm-link insns))
            (tx (str (at lnk 0)))
            (rt (str (at lnk 1)))
            (exps (list "ksn_open2" "ksn_ioctl_u64" "ksn_ioctl_ptr" "ksn_pause"
-                       "ksn_set_imex" "ksn_vnet_mmio" "ksn_vnet_flag" "ksn_init_signals"
-                       "ksn_get_ptrs" "main" "vnet_ext_call"))
+                       "ksn_set_imex" "ksn_vnet_flag" "ksn_init_signals"
+                       "ksn_get_ptrs" "main"))
            (s0 (list (vec "" 0 3 1 0 0) (vec "" 0 0 0 0 0)))
            (syms (reverse (a/push-exp-syms exps (at lnk 2) (len tx) (a/push-ext-syms ext s0)))))
-      (a/write-elf-obj out-path tx "" 0 1 rt syms 2)))
-
-  ;; Emit one 8-byte jump-table slot (jmp rel32 + 3 NOPs).
-  (def- sv-jslot ((dst str)) -> (list any)
-    (list (a/x-jmp dst) (a/bs (list 144 144 144))))
-
-  ;; Emit smp-host-vmm-entry.o for linking with vmm-vnet-leaves.o into smp-host-vmm.bin.
-  (def emit-smp-host-vmm-entry-obj ((out-path str)) -> bool !fs
-    (let* ((ext (list "vnet_aln_reg_op" "vnet_aln_ring_op" "vnet_aln_init_dev"
-                      "vnet_aln_tx_hdr_ok" "wf_udp_frame_s" "wf_arp_frame_s"))
-           (sm (a/build-sym-map ext 2 (map)))
-           (hdr (append (list (a/lbl "_start") (cat "SVMM" (a/u32le 1)))
-                  (append (sv-jslot "sv_wf_udp")
-                    (append (sv-jslot "sv_wf_arp")
-                      (sv-jslot "vnet_ext_call")))))
-           (body (append
-                   (list ;; sv_wf_udp(f=rdi, sp_dp=rsi, pl=rdx, n=rcx, id_fl=r8)
-                         (a/lbl "sv_wf_udp")
-                         (a/bs (list 77 137 193 73 137 240 190 0 8 0 0))
-                         (a/x-jmp-sym (get sm "wf_udp_frame_s"))
-                         ;; sv_wf_arp(f=rdi, tip=rsi)
-                         (a/lbl "sv_wf_arp")
-                         (a/bs (list 72 137 242 190 42 0 0 0 185 4 0 0 0))
-                         (a/x-jmp-sym (get sm "wf_arp_frame_s")))
-                   (vnet-bridge-insns sm)))
-           (lnk (a/asm-link (append hdr body)))
-           (tx (str (at lnk 0)))
-           (rt (str (at lnk 1)))
-           (s0 (list (vec "" 0 3 1 0 0) (vec "" 0 0 0 0 0)))
-           (syms (reverse (cons (vec "_start" 1 2 1 0 (len tx)) (a/push-ext-syms ext s0)))))
       (a/write-elf-obj out-path tx "" 0 1 rt syms 2))))

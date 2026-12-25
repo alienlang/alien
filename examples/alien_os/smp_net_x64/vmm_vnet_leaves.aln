@@ -1,5 +1,5 @@
 ;;; examples/alien_os/smp_net_x64/vmm_vnet_leaves.aln -- Freestanding dual-arch (x86-64 + AArch64)
-;;; --strict-unpriv Typed Alien-S leaves for vmm_vnet.h VirtIO-MMIO v2 device emulation:
+;;; --strict-unpriv Typed Alien-S leaves for kvm_smp_net_device.aln's VirtIO-MMIO v2 device:
 ;;; ring placement, pairwise disjointness, GPA aperture check, MMIO register read/write,
 ;;; status transitions, single-fetch descriptor walks and atomic ring and error publication.
 ;;; The caller holds Vnet.lock from the first device access through TX send or RX completion.
@@ -235,16 +235,16 @@
       (if (= op 2) (return (call-leaf vnet_aln_push_used v dma (shr a0 32) (bit-and a0 4294967295))))
       (return -1))
 
-    ;; Bounds-check TX descriptor index idx against q[1].num and mark vis[idx] (returns -1 on OOB/cycle).
-    (def vnet_aln_tx_visit ((v (slice u8 mut)) (vis (slice u8 mut)) (idx i64)) -> i64
-      (if (or (< (len v) 400) (< (len vis) 32)) (return -1))
+    ;; Bounds-check TX descriptor index idx against q[1].num and mark visited[idx] (returns -1 on OOB/cycle).
+    (def vnet_aln_tx_visit ((v (slice u8 mut)) (idx i64)) -> i64
+      (if (< (len v) 1968) (return -1))
       (let* ((qnum i64 (load-u32 v 144)))
         (if (or (u>= idx qnum) (u>= idx 256)) (return -1))
-        (let* ((w i64 (shl (shr idx 6) 3))
+        (let* ((w i64 (+ 1936 (shl (shr idx 6) 3)))
                (bit i64 (shl 1 (bit-and idx 63)))
-               (cur i64 (load-u64 vis w)))
+               (cur i64 (load-u64 v w)))
           (if (!= (bit-and cur bit) 0) (return -1))
-          (put-u64! vis w (bit-or cur bit))
+          (put-u64! v w (bit-or cur bit))
           (return 0))))
 
     ;; Validate TX descriptor length, flags (NEXT only), remaining buffer room, and ring disjointness.
@@ -265,120 +265,22 @@
         (if (!= (call-leaf vnet_aln_overlaps_rings v addr dlen) 0) (return -1))
         (return 0)))))
 
-;; Freestanding Typed Alien-S Vnet init, TX header validation, and Ethernet/ARP/UDP frame leaves.
+;; TX header admission for one gathered frame.
 (def xa-vnet-wire-src ()
-  '(;; Zero Vnet fields past mutex[0..40) and initialize DMA aperture, socket fd, poll_mode, and MAC.
-    ;; Returns 1 if host mapping is not page-congruent with dma_base, 0 otherwise, -1 if slice too small.
-    (def vnet_aln_init_dev ((v (slice u8 mut)) (dma_ptr i64) (dma_base i64)
-                            (dma_size i64) (fd_poll i64)) -> i64
-      (if (< (len v) 400) (return -1))
-      (let* ((i i64 40))
-        (while (< i 400)
-          (put-u64! v i 0)
-          (set! i (+ i 8))))
-      (put-u64! v 40 dma_ptr)
-      (put-u64! v 48 dma_base)
-      (put-u64! v 56 dma_size)
-      (put-u32! v 64 (bit-and fd_poll 4294967295))
-      (put-u32! v 68 (shr fd_poll 32))
-      ;; GUEST_MAC_BYTES = 0x52, 0x54, 0x00, 0x12, 0x34, 0x56
-      (put-u8! v 184 82)
-      (put-u8! v 185 84)
-      (put-u8! v 186 0)
-      (put-u8! v 187 18)
-      (put-u8! v 188 52)
-      (put-u8! v 189 86)
-      (return (if (!= (bit-and (bit-xor dma_ptr dma_base) 4095) 0) 1 0)))
-
-    ;; Validate TX virtio_net_hdr + Ethernet minimum length: 0 ok, -1 runt, -2 bad hdr flags.
-    (def vnet_aln_tx_hdr_ok ((buf (slice u8 mut)) (total i64)) -> i64
-      (if (or (u< total 26) (u< (len buf) 2)) (return -1))
-      (if (or (!= (load-u8 buf 0) 0) (!= (load-u8 buf 1) 0)) (return -2))
-      (return 0))
-
-    ;; Accumulate big-endian 16-bit Internet checksum over p[off..off+n).
-    (def wf_sum ((p (slice u8 mut)) (off i64) (n i64) (s i64)) -> i64
-      (if (or (u> off (len p)) (u> n (- (len p) off))) (return 0))
-      (let* ((i i64 0) (acc i64 s))
-        (while (< (+ i 1) n)
-          (set! acc (+ acc (bit-or (shl (load-u8 p (+ off i)) 8) (load-u8 p (+ off (+ i 1))))))
-          (set! i (+ i 2)))
-        (if (!= (bit-and n 1) 0)
-          (set! acc (+ acc (shl (load-u8 p (+ off (- n 1))) 8))))
-        (return acc)))
-
-    ;; Fold 32-bit checksum sum into 16 bits.
-    (def wf_fold ((s i64)) -> i64
-      (let* ((x i64 s))
-        (while (!= (shr x 16) 0)
-          (set! x (+ (bit-and x 65535) (shr x 16))))
-        (return (bit-and x 65535))))
-
-    ;; Build host->guest UDP/IPv4 Ethernet frame into f; sp_dp=(sport<<16)|dport, id_fl=(ip_id<<32)|flags.
-    (def wf_udp_frame_s ((f (slice u8 mut)) (pl (slice u8 mut)) (sp_dp i64) (id_fl i64)) -> i64
-      (let* ((n i64 (len pl))
-             (fl i64 (bit-and id_fl 4294967295))
-             (ipid i64 (bit-and (shr id_fl 32) 65535))
-             (sport i64 (bit-and (shr sp_dp 16) 65535))
-             (dport i64 (bit-and sp_dp 65535))
-             (bc i64 (if (!= (bit-and fl 32) 0) 1 0)))
-        (if (or (u> n 1472) (u< (len f) (+ 42 n))) (return 0))
-        ;; Dst MAC (broadcast or guest 52:54:00:12:34:56) and Src MAC (host 02:00:00:00:00:02)
-        (put-u8! f 0 (if (!= bc 0) 255 82)) (put-u8! f 1 (if (!= bc 0) 255 84))
-        (put-u8! f 2 (if (!= bc 0) 255 0))  (put-u8! f 3 (if (!= bc 0) 255 18))
-        (put-u8! f 4 (if (!= bc 0) 255 52)) (put-u8! f 5 (if (!= bc 0) 255 86))
-        (put-u8! f 6 2) (put-u8! f 7 0) (put-u8! f 8 0) (put-u8! f 9 0) (put-u8! f 10 0) (put-u8! f 11 2)
-        (put-u8! f 12 8) (put-u8! f 13 0)
-        ;; IPv4 header at f[14..34)
-        (let* ((i i64 14))
-          (while (< i 34) (put-u8! f i 0) (set! i (+ i 1))))
-        (let* ((iplen i64 (+ 28 n)) (ulen i64 (+ 8 n)))
-          (put-u8! f 14 69)
-          (put-u8! f 16 (shr iplen 8)) (put-u8! f 17 (bit-and iplen 255))
-          (put-u8! f 18 (shr ipid 8))  (put-u8! f 19 (bit-and ipid 255))
-          (put-u8! f 20 64) (put-u8! f 22 64) (put-u8! f 23 17)
-          ;; Host IP 10.0.2.2 -> Guest IP 10.0.2.15
-          (put-u8! f 26 10) (put-u8! f 27 0) (put-u8! f 28 2) (put-u8! f 29 2)
-          (put-u8! f 30 10) (put-u8! f 31 0) (put-u8! f 32 2) (put-u8! f 33 15)
-          (let* ((ics i64 (bit-and (bit-not (call-leaf wf_fold (call-leaf wf_sum f 14 20 0))) 65535)))
-            (put-u8! f 24 (shr ics 8)) (put-u8! f 25 (bit-and ics 255)))
-          ;; UDP header at f[34..42) + payload at f[42..42+n)
-          (put-u8! f 34 (shr sport 8)) (put-u8! f 35 (bit-and sport 255))
-          (put-u8! f 36 (shr dport 8)) (put-u8! f 37 (bit-and dport 255))
-          (put-u8! f 38 (shr ulen 8))  (put-u8! f 39 (bit-and ulen 255))
-          (put-u8! f 40 0) (put-u8! f 41 0)
-          (let* ((k i64 0))
-            (while (< k n) (put-u8! f (+ 42 k) (load-u8 pl k)) (set! k (+ k 1))))
-          (let* ((ps i64 (+ (+ (call-leaf wf_sum f 26 8 0) 17) ulen))
-                 (uc0 i64 (bit-and (bit-not (call-leaf wf_fold (call-leaf wf_sum f 34 ulen ps))) 65535))
-                 (uc i64 (if (= uc0 0) 65535 uc0)))
-            (put-u8! f 40 (shr uc 8)) (put-u8! f 41 (bit-and uc 255)))
-          (return (+ 42 n)))))
-
-    ;; Build 42-byte host->broadcast ARP request frame for 4-byte target IP tip into f.
-    (def wf_arp_frame_s ((f (slice u8 mut)) (tip (slice u8 mut))) -> i64
-      (if (or (< (len f) 42) (< (len tip) 4)) (return 0))
-      (put-u8! f 0 255) (put-u8! f 1 255) (put-u8! f 2 255)
-      (put-u8! f 3 255) (put-u8! f 4 255) (put-u8! f 5 255)
-      (put-u8! f 6 2) (put-u8! f 7 0) (put-u8! f 8 0) (put-u8! f 9 0) (put-u8! f 10 0) (put-u8! f 11 2)
-      (put-u8! f 12 8) (put-u8! f 13 6)
-      (put-u8! f 14 0) (put-u8! f 15 1) (put-u8! f 16 8) (put-u8! f 17 0)
-      (put-u8! f 18 6) (put-u8! f 19 4) (put-u8! f 20 0) (put-u8! f 21 1)
-      (put-u8! f 22 2) (put-u8! f 23 0) (put-u8! f 24 0) (put-u8! f 25 0) (put-u8! f 26 0) (put-u8! f 27 2)
-      (put-u8! f 28 10) (put-u8! f 29 0) (put-u8! f 30 2) (put-u8! f 31 2)
-      (put-u8! f 32 0) (put-u8! f 33 0) (put-u8! f 34 0) (put-u8! f 35 0) (put-u8! f 36 0) (put-u8! f 37 0)
-      (put-u8! f 38 (load-u8 tip 0)) (put-u8! f 39 (load-u8 tip 1))
-      (put-u8! f 40 (load-u8 tip 2)) (put-u8! f 41 (load-u8 tip 3))
-      (return 42))))
+  '(;; Validate TX virtio_net_hdr + Ethernet minimum length: 0 ok, -1 runt, -2 bad hdr flags.
+    (def vnet_aln_tx_hdr_ok ((v (slice u8 mut)) (total i64)) -> i64
+      (if (or (u< total 26) (< (len v) 1968)) (return -1))
+      (if (!= (load-u16 v 400) 0) (return -2))
+      (return 0))))
 
 ;; Failure and batch state shared by RX and TX. Diagnostic literals expand to immediate stores.
 (def xa-vnet-device-src ()
   (xa-sn-subst
     '(;; Claim only the first diagnostic; reset clears status, never the host-side fault latch.
       (def vnet_aln_fail ((v (slice u8 mut)) (why i64)) -> i64
-        (if (u<= why 3) (atomic-store-rel-u32! v 200 0))
+        (if (or (u<= why 3) (u>= why 10)) (atomic-store-rel-u32! v 200 0))
         (put-u32! v 72 (bit-or (load-u32 v 72) 64))
-        (if (!= (atomic-cas-u32! v 196 0 1) 0) (return (if (= why 8) -1 0)))
+        (if (!= (atomic-cas-u32! v 196 0 1) 0) (return (if (or (= why 8) (= why 9)) -1 0)))
         (slice-memset! v 204 0 48)
         (cond
           ((= why 1) (put-str! v 204 "tx: avail index ran past the ring"))
@@ -388,9 +290,38 @@
           ((= why 5) (put-str! v 204 "rx: bad descriptor index"))
           ((= why 6) (put-str! v 204 "rx: bad receive buffer"))
           ((= why 7) (put-str! v 204 "rx: used ring update failed"))
-          (else (put-str! v 204 "mmio: used ring flags update failed")))
+          ((= why 8) (put-str! v 204 "mmio: used ring flags update failed"))
+          ((= why 9) (put-str! v 204 "DMA aperture host mapping is not page-congruent"))
+          ((= why 10) (put-str! v 204 "tx: runt frame"))
+          ((= why 11) (put-str! v 204 "tx: unsupported virtio_net_hdr flags"))
+          ((= why 12) (put-str! v 204 "tx: send on the wire socket failed"))
+          (else (put-str! v 204 "tx: used ring update failed")))
         (atomic-store-rel-u32! v 192 1)
-        (return (if (= why 8) -1 0)))
+        (return (if (or (= why 8) (= why 9)) -1 0)))
+
+      ;; Zero Vnet fields past the lock area [0..40) and initialize DMA aperture, socket fd, poll_mode, and MAC.
+      ;; A host mapping that is not page-congruent with dma_base starts out broken.
+      (def vnet_aln_init_dev ((v (slice u8 mut)) (dma_ptr i64) (dma_base i64)
+                              (dma_size i64) (fd_poll i64)) -> i64
+        (if (< (len v) 400) (return -1))
+        (let* ((i i64 40))
+          (while (< i 400)
+            (put-u64! v i 0)
+            (set! i (+ i 8))))
+        (put-u64! v 40 dma_ptr)
+        (put-u64! v 48 dma_base)
+        (put-u64! v 56 dma_size)
+        (put-u32! v 64 (bit-and fd_poll 4294967295))
+        (put-u32! v 68 (shr fd_poll 32))
+        ;; GUEST_MAC_BYTES = 0x52, 0x54, 0x00, 0x12, 0x34, 0x56
+        (put-u8! v 184 82)
+        (put-u8! v 185 84)
+        (put-u8! v 186 0)
+        (put-u8! v 187 18)
+        (put-u8! v 188 52)
+        (put-u8! v 189 86)
+        (if (!= (bit-and (bit-xor dma_ptr dma_base) 4095) 0) (return (call-leaf vnet_aln_fail v 9)))
+        (return 0))
 
       ;; Exported for the host aperture probe. No host pointer arithmetic before the bounds check.
       (def vnet_aln_gpa ((v (slice u8 mut)) (addr i64) (n i64)) -> i64
@@ -422,19 +353,17 @@
 
 ;; Gather exactly one private frame per call across the host's send boundary.
 (def xa-vnet-tx-src ()
-  '(;; TX scratch: data[1526], head:u16, left:u16, padding, visited[4]:u64.
-    ;; Keep the bitmap in the caller's scratch so no stack pointer crosses a leaf call.
-    (def vnet_aln_tx_next ((v (slice u8 mut)) (dma (slice u8 mut)) (tx (slice u8 mut))) -> i64
-      (if (or (< (len v) 400) (< (len tx) 1568)) (return 0))
-      (let* ((count i64 (call-leaf vnet_aln_batch v dma 1 (load-u16 tx 1528))))
+  '(;; TX snapshot in the device's own storage: data[1526] at 400, head:u16 1926, left:u16 1928, visited[4]:u64 1936.
+    (def vnet_aln_tx_next ((v (slice u8 mut)) (dma (slice u8 mut))) -> i64
+      (if (< (len v) 1968) (return 0))
+      (let* ((count i64 (call-leaf vnet_aln_batch v dma 1 (load-u16 v 1928))))
         (if (= count 0) (progn (atomic-store-rel-u32! v 200 0) (return 0)))
-        (slice-sub seen tx 1536 32)
-        (slice-memset! seen 0 0 32)
+        (slice-memset! v 1936 0 32)
         (let* ((head i64 (call-leaf vnet_aln_head v dma 144))
                (idx i64 head) (total i64 0)
                (base i64 (load-u64 v 48)) (desc i64 (- (load-u64 v 152) base)))
           (while (= 1 1)
-            (if (< (call-leaf vnet_aln_tx_visit v seen idx) 0)
+            (if (< (call-leaf vnet_aln_tx_visit v idx) 0)
               (return (call-leaf vnet_aln_fail v 2)))
             (slice-sub d dma (+ desc (* 16 idx)) 16)
             (let* ((addr i64 (mmio-load-u64 d 0)) (n i64 (mmio-load-u32 d 8))
@@ -443,13 +372,24 @@
               (if (or (= (call-leaf vnet_aln_gpa_ok v addr n) 0)
                       (!= (call-leaf vnet_aln_tx_chk v addr n check) 0))
                 (return (call-leaf vnet_aln_fail v 3)))
-              (slice-memcpy! tx total dma (- addr base) n)
+              (slice-memcpy! v (+ 400 total) dma (- addr base) n)
               (set! total (+ total n))
               (if (= (bit-and flags 1) 0) (break))
               (set! idx next)))
-          (put-u16! tx 1526 head)
-          (put-u16! tx 1528 (- count 1))
-          (return total))))))
+          (let ((hdr i64 (call-leaf vnet_aln_tx_hdr_ok v total)))
+            (if (< hdr 0) (return (call-leaf vnet_aln_fail v (- 9 hdr)))))
+          (put-u16! v 1926 head)
+          (put-u16! v 1928 (- count 1))
+          (return total))))
+
+    ;; Close the send boundary for the frame at `head`: 0 = socket full (keep it queued and pending),
+    ;; negative = send error, positive = sent. Returns 1 only when the next frame may follow.
+    (def vnet_aln_tx_done ((v (slice u8 mut)) (dma (slice u8 mut)) (head i64) (sent i64)) -> i64
+      (if (< (len v) 400) (return 0))
+      (if (= sent 0) (progn (atomic-store-rel-u32! v 200 1) (return 0)))
+      (if (< sent 0) (return (call-leaf vnet_aln_fail v 12)))
+      (if (< (call-leaf vnet_aln_ring_op v dma 1 head) 0) (return (call-leaf vnet_aln_fail v 13)))
+      (return 1))))
 
 ;; RX publication and VirtIO-MMIO writes for the locked host device.
 (def xa-vnet-rx-mmio-src ()
@@ -505,17 +445,19 @@
           (return (call-leaf vnet_aln_fail v 8)))
         (return 0)))))
 
-;; Combined freestanding VirtIO-MMIO v2 + wire-frame leaf source list.
+;; Combined freestanding VirtIO-MMIO v2 leaf source list.
 (def xa-vnet-leaves-src ()
   (append (xa-vnet-ring-src) (xa-vnet-mmio-src) (xa-vnet-op-src) (xa-vnet-wire-src)
           (xa-vnet-device-src) (xa-vnet-tx-src) (xa-vnet-rx-mmio-src)))
 
 ;; Public exported ABI symbols of vmm-vnet-leaves.o.
 (def xa-vnet-exports ()
-  '("vnet_aln_reg_op" "vnet_aln_ring_op" "vnet_aln_init_dev"
-    "vnet_aln_tx_hdr_ok" "vnet_aln_tx_visit" "vnet_aln_tx_chk" "vnet_aln_rx_chk"
-    "vnet_aln_gpa" "vnet_aln_tx_next" "vnet_aln_rx" "vnet_aln_write"
-    "wf_udp_frame_s" "wf_arp_frame_s"))
+  '("vnet_aln_reg_op" "vnet_aln_ring_op" "vnet_aln_init_dev" "vnet_aln_gpa" "vnet_aln_tx_next"
+    "vnet_aln_tx_done" "vnet_aln_rx" "vnet_aln_write"))
+
+;; One source line per leaf form.
+(def xa-sn-src-text (forms acc)
+  (if (null forms) (bytes-concat (reverse acc)) (xa-sn-src-text (cdr forms) (cons "\n" (cons (str (car forms)) acc)))))
 
 ;; Compiles, AIR-verifies, optimizes, and emits vmm-vnet-leaves.elf, wrapper, map, and x86-64 MIR dump.
 (def xa-sn-emit-vnet (raw wrapper dump) !fs-rw
@@ -534,6 +476,8 @@
     (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
     (write-file (cat raw ".map") (xa-sn-leaf-map routines tbl base ""))
     (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
+    ;; The same leaves as plain module source: kvm_smp_net compiles them with its host device module.
+    (write-file (cat raw ".aln") (xa-sn-src-text (xa-vnet-leaves-src) nil))
     (write-file wrapper
       (xa-sn-asm-symbols-at (xa-vnet-exports) "vmm_vnet_leaves" tbl base size
         (cat ".section .text.alien_vnet,\"ax\",@progbits\n.balign 16\nvmm_vnet_leaves:\n"

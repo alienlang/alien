@@ -33,6 +33,7 @@
     (struct-layout GuestPvh
       (magic u32) (version u32) (flags u32) (nr_modules u32) (modlist_paddr u64)
       (cmdline_paddr u64) (rsdp_paddr u64) (memmap_paddr u64) (memmap_entries u32) (reserved u32))
+    (struct-layout GuestMemmap (addr u64) (size u64) (type u32) (reserved u32))
     (struct-layout GuestFrame
       (r15 u64) (r14 u64) (r13 u64) (r12 u64) (r11 u64) (r10 u64) (r9 u64) (r8 u64)
       (rbp u64) (rdi u64) (rsi u64) (rdx u64) (rcx u64) (rbx u64) (rax u64)
@@ -102,6 +103,8 @@
     ;; The two SWAPGS tests use CS after two and zero normalization words, respectively.
     (def guest_abi_check () -> i64
       (if (or (!= (offsetof GuestPvh magic) 0) (!= (offsetof GuestPvh cmdline_paddr) 24)
+              (!= (offsetof GuestPvh memmap_paddr) 40) (!= (offsetof GuestPvh memmap_entries) 48)
+              (!= (sizeof GuestMemmap) 24) (!= (offsetof GuestMemmap size) 8) (!= (offsetof GuestMemmap type) 16)
               (!= (sizeof GuestPvh) 56) (!= (sizeof GuestFrame) 176)
               (!= (offsetof GuestFrame r15) 0) (!= (offsetof GuestFrame rax) 112)
               (!= (offsetof GuestFrame vector) 120) (!= (offsetof GuestFrame err) 128)

@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; examples/alien_os/check_uapi_pins.aln -- Compile-time Linux KVM/POSIX/libtpms ABI pins for the Pure-Alien
 ;;; KVM VMMs, whose sources spell UAPI struct offsets and constants as literals. Every build path (desktop_hw
-;;; builder, boot_x64 builder, Stage 1 KVM test, and BPK bench) runs this against the host C headers before linking a VMM.
-;;; Usage: check_uapi_pins.aln <stage1|desktop|boot> [cc-flag ...]
+;;; builder, boot_x64 and smp_net_x64 builders, Stage 1 KVM test, and BPK bench) runs this against the host C headers
+;;; before linking a VMM. smp-net also pins the layout header of its external C twin, passed as `-include smp_net.h`.
+;;; Usage: check_uapi_pins.aln <stage1|desktop|boot|smp-net> [cc-flag ...]
 
 (import sh :as sh)
 
@@ -123,6 +124,52 @@
           "offsetof(struct stat,st_size)==48" "S_IFMT==61440" "S_IFCHR==8192" "S_IFREG==32768" "EPERM==1" "ENXIO==6"
           "E2BIG==7" "EACCES==13" "ENODEV==19" "ENOTDIR==20" "EISDIR==21" "ENOTTY==25" "ENOSYS==38" "EUSERS==87")))
 
+;; Extra literals of smp_net_x64/{kvm_smp_net_*,kvm_vmm_leaves,leaf_bench_main,leaf_security_abi}.aln. The pthread
+;; sizes fix the mutex and barrier extents inside the vm and com1 storage of kvm_smp_net_policy.aln.
+(def- smp-net-host-pins () -> (list str)
+  (list "sizeof(pthread_barrier_t)==32" "sizeof(cpu_set_t)==128" "CPU_SETSIZE==1024" "sizeof(Elf64_Ehdr)==64"
+        "sizeof(Elf64_Phdr)==56" "PT_LOAD==1" "PT_DYNAMIC==2" "PT_INTERP==3" "PT_NOTE==4" "PT_TLS==7"
+        "PT_GNU_STACK==1685382481u" "PF_R==4" "(PF_W|PF_X)==3" "S_IFCHR==8192"
+        "(O_RDONLY|O_CLOEXEC|O_NONBLOCK)==526336" "(O_RDWR|O_CLOEXEC|O_NONBLOCK|O_NOCTTY)==526594"
+        "(MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE)==16418" "MAP_PRIVATE==2" "(PROT_READ|PROT_EXEC)==5"
+        "(SOCK_DGRAM|SOCK_CLOEXEC)==524290" "SO_SNDBUF==7" "SO_RCVBUF==8" "MSG_DONTWAIT==64" "ENOBUFS==105"
+        "EPERM==1" "ENXIO==6" "E2BIG==7" "ENOMEM==12" "EACCES==13" "ENODEV==19" "ENOTDIR==20" "EISDIR==21"
+        "ENOTTY==25" "SIG_UNBLOCK==1" "SIGUSR1==10" "SIGILL==4" "SA_SIGINFO==4" "PR_SET_DUMPABLE==4"
+        "offsetof(struct sigaction,sa_sigaction)==0" "offsetof(struct sigaction,sa_flags)==136"
+        "offsetof(siginfo_t,si_addr)==16" "KVM_SET_TSS_ADDR==44615ul" "KVM_GET_TSC_KHZ==44707ul"
+        "KVM_GET_REGS==2156965505ul" "KVM_CAP_IRQCHIP==0" "KVM_EXIT_SHUTDOWN==8"
+        "__builtin_types_compatible_p(__typeof__(ioctl(0,0ul)),int)"
+        "sizeof(((struct kvm_run*)0)->io)==16" "offsetof(struct kvm_userspace_memory_region,slot)==0"
+        "offsetof(struct kvm_userspace_memory_region,flags)==4"
+        "offsetof(struct kvm_userspace_memory_region,guest_phys_addr)==8"
+        "offsetof(struct kvm_userspace_memory_region,memory_size)==16"
+        "offsetof(struct kvm_userspace_memory_region,userspace_addr)==24"
+        "offsetof(struct kvm_cpuid2,nent)==0" "offsetof(struct kvm_cpuid2,entries)==8"
+        "offsetof(struct kvm_cpuid_entry2,function)==0" "offsetof(struct kvm_cpuid_entry2,edx)==24"
+        "offsetof(struct kvm_segment,limit)==8" "offsetof(struct kvm_segment,selector)==12"
+        "offsetof(struct kvm_segment,type)==14" "offsetof(struct kvm_segment,present)==15"
+        "offsetof(struct kvm_segment,db)==17" "offsetof(struct kvm_segment,s)==18"
+        "offsetof(struct kvm_segment,g)==20" "offsetof(struct kvm_sregs,tr)==144"
+        "offsetof(struct kvm_regs,rbx)==8" "SYS_sendto==44" "SYS_futex==202"
+        "sizeof(pthread_attr_t)<=64" "FUTEX_WAIT_PRIVATE==128" "FUTEX_WAKE_PRIVATE==129"))
+
+;; Macros of the C -O3 twin's smp_net.h that the Alien-S leaves and the shared Ring-0 kernel also use by value.
+(def- smp-net-twin-pins () -> (list str)
+  (list "ST_LEN==8192" "ST_ND==16" "ST_CPU(0)==4096" "ST_CPU(1)==4352" "ST_STOP==6144" "P_CUR==0" "P_LAST==8"
+        "P_TICKS==16" "P_SWITCH==24" "P_IDLE==32" "P_CR2==40" "P_CTX==80" "D_AFF==4" "D_CPU==8" "D_RUNS==16"
+        "D_PREEMPT==24" "D_MIGR==32" "D_FVEC==48" "D_FCPU==52" "D_FCR2==56" "D_FRIP==64" "D_FERR==72" "D_CTX==80"
+        "DS_RUNNABLE==1" "DS_RUNNING==2" "DS_FAULTED==3" "CTX_BYTES==176" "NET_LEN==274432" "NET_Q==64"
+        "NET_BUF==2048" "NET_FRAME_MAX==1514" "NET_RX_MAX==1526" "NET_RXD==4096" "NET_RXA==5120" "NET_RXU==6144"
+        "NET_TXD==8192" "NET_TXA==9216" "NET_TXU==10240" "NET_RXB==12288" "NET_TXB==143360" "NET_PT==256"
+        "NET_CAPS==512" "NET_OBJS==768" "H_BASE==0" "H_RXLAST==8" "H_RXAV==16" "H_TXAV==24" "H_IPID==56" "H_STOP==64" "H_MAC==40" "H_IP==48" "C_RX==128" "C_TX==136"
+        "C_ARP==144" "C_ECHO==152" "C_HTTP==160" "C_RPC==168" "C_DETH==176" "C_DCSUM==184" "C_DCAP==192"
+        "C_DOTHER==200" "C_TXFULL==208" "C_KICK==216" "C_NOKICK==224" "C_DPORT==232" "SVC_ECHO==1" "SVC_HTTP==2"
+        "SVC_RPC==3" "RPC_STOP==32767" "VM_MAGIC==0" "VM_VERSION==4" "VM_DEVICE_ID==8" "VM_DEV_FEAT==16"
+        "VM_DEV_FEAT_SEL==20" "VM_DRV_FEAT==32" "VM_DRV_FEAT_SEL==36" "VM_QUEUE_SEL==48" "VM_QUEUE_NUM_MAX==52"
+        "VM_QUEUE_NUM==56" "VM_QUEUE_READY==68" "VM_QUEUE_NOTIFY==80" "VM_STATUS==112" "VM_QUEUE_DESC==128"
+        "VM_QUEUE_DRIVER==144" "VM_QUEUE_DEVICE==160" "VM_CONFIG_GEN==252" "VM_CONFIG==256" "VIRTIO_NET_HDR_SIZE==12" "MB_SEQ==0" "MB_VA==8"
+        "MB_APIC==16" "MB_OTHERS==24" "MB_ACK(3)==256" "MBOX_LEN==512"))
+
 ;; Render `#include` lines.
 (def- inc-lines ((hs (list str)) (acc (list str))) -> str
   (if (null hs)
@@ -161,4 +208,7 @@
       ((equal vmm "desktop") (check-pins (desktop-pins) nil (cdr args)))
       ((equal vmm "boot")
        (check-pins (boot-pins) (list "elf.h" "linux/virtio_config.h" "sched.h" "spawn.h" "termios.h") (cdr args)))
-      (t (progn (print-err "usage: check_uapi_pins.aln <stage1|desktop|boot> [cc-flag ...]") 2)))))
+      ((equal vmm "smp-net")
+       (check-pins (append (desktop-pins) (smp-net-host-pins) (smp-net-twin-pins))
+         (list "elf.h" "linux/futex.h" "sched.h" "sys/prctl.h") (cdr args)))
+      (t (progn (print-err "usage: check_uapi_pins.aln <stage1|desktop|boot|smp-net> [cc-flag ...]") 2)))))
