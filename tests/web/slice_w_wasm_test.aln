@@ -934,7 +934,27 @@
       (chk (s/contains (at rr 2) problem) (cat "audit stderr missing '" problem "': " (at rr 2)))
       (chk (not (sh/exists-p dest)) "reject-output must not exist"))))
 
-;; Run all 9 audit rejection checks on mutated release Wasm binaries.
+;; Both layout rows have four distinct digests. Reverse only the later row so the first pins the
+;; toolchain: every digest still matches individually but no Clang column matches the module.
+(def- check-mixed-columns ((tmp str) (bytes str)) -> bool (!fs !fs-ro !exec)
+  (let* ((name (if (fx> (debug-function-id bytes "lay_assign_h") (debug-function-id bytes "lay_intrinsic"))
+                 "lay_assign_h" "lay_intrinsic"))
+         (src (read-file "ext/touch/web/build_wasm.aln"))
+         (main (string-find src "(def xa-cli-main " 0))
+         (script (cat tmp "/mixed-columns.aln"))
+         (problem (cat "changed linked recursion witness: " name)))
+    (chk (fx> main 0) "build_wasm entry point")
+    ;; Reuse the already audited release binary, replacing only the proof input and build CLI.
+    (write-file script
+      (cat (s/replace-all (sub src 0 main) "(linked-witnesses dev)"
+             (cat "(let ((rows (linked-witnesses dev)) (key \"" name "\")) (put rows key (reverse (get rows key))))"))
+           ";; Audit the release module without rebuilding it.\n"
+           "(def xa-cli-main () -> i64 (!io !fs-ro) (audit (read-file (cadr (sys-argv))) nil) 0)\n"))
+    (let ((rr (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" script (cat tmp "/alien_touch_vm.wasm")) "")))
+      (chk (not (fx= (at rr 0) 0)) "audit must reject mixed Clang witness columns")
+      (chk (s/contains (at rr 2) problem) (cat "mixed-column audit stderr missing '" problem "': " (at rr 2))))))
+
+;; Check the mixed-toolchain witness set and all nine mutated release Wasm binaries.
 (def- check-audit-rejections ((node-bin str) (tmp str) (bytes str)) -> bool (!fs !fs-ro !exec)
   (let* ((out-id (at (export-entry bytes "am_wasm_out_ptr") 0))
          (lay (debug-function-id bytes "lay_fill"))
@@ -949,6 +969,7 @@
          (ce (export-entry bytes "am_wasm_commit"))
          (es (find-section bytes 7))
          (wrong-sig (cat (sub bytes (at es 1) (at ce 1)) (cat (enc-uleb step-id) (sub bytes (at ce 2) (at es 2))))))
+    (check-mixed-columns tmp bytes)
     (expect-audit-rejection node-bin tmp (replace-body bytes out-id (self-call out-id 0)) "unaudited recursive edge: am_wasm_out_ptr")
     (expect-audit-rejection node-bin tmp (replace-body bytes lay (self-call lay (function-arity bytes lay))) "changed linked recursion witness: lay_fill")
     (expect-audit-rejection node-bin tmp (replace-body bytes intrinsic (bytes-of (list 0 65 0 11)))
