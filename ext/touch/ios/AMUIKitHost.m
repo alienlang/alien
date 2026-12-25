@@ -1,7 +1,5 @@
 /* Real UIKit backend. ALIEN_TOUCH_IOS_SHIM deliberately precedes __APPLE__. */
 #if defined(ALIEN_TOUCH_IOS_SHIM)
-/* The Linux cross-object check deliberately has no Apple or host-libc headers.
- */
 int am_uikit_host_ios_shim_object(void) { return 0; }
 
 #elif defined(__APPLE__)
@@ -12,12 +10,10 @@ int am_uikit_host_ios_shim_object(void) { return 0; }
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-/* am_ios_reconciler.c pins the complete AmIosPresentation ABI for both the producer and nav_plan / pres_plan. */
+_Static_assert(AM_EFF_TIMER == 1 && AM_EFF_HAPTIC == 3, "AMEF kinds");
 _Static_assert(AM_ANIM_CURVE_LINEAR == 0 && AM_ANIM_CURVE_EASE_IN_OUT == 1 && AM_ANIM_CURVE_SPRING_SNAPPY == 2 &&
                AM_ANIM_CURVE_SPRING_BOUNCY == 3 && AM_PRES_NAV == 1 && AM_EFF_NATIVE == 6 && AM_AMEF_HDR_SIZE == 16U,
                "am_uikit_s_* mirrored wire enums");
-/* am_uikit_s_ui_enum / text_rev / pres_layout / pres_plan / sf_symbol (template weights) / img_src (content modes)
- * mirror these UIKit + wire values. */
 _Static_assert(NSTextAlignmentLeft == 0 && NSTextAlignmentCenter == 1 && NSTextAlignmentRight == 2 &&
                UIViewContentModeScaleToFill == 0 && UIViewContentModeScaleAspectFit == 1 &&
                UIViewContentModeScaleAspectFill == 2 && UIKeyboardTypeDefault == 0 && UIKeyboardTypeNumberPad == 4 &&
@@ -37,8 +33,7 @@ _Static_assert(NSTextAlignmentLeft == 0 && NSTextAlignmentCenter == 1 && NSTextA
                AM_GEST_PHASE_END == 2 && AM_GEST_PHASE_CANCEL == 3 && AM_PRES_SHEET == 2 && AM_PRES_ALERT == 3 &&
                AM_ROLLOVER_LIMIT == 0xFFFFFF00U && AM_EVENT_BUF_MAX_BYTES - AM_AMEV_HDR_SIZE - AM_AMEV_REC_HDR_SIZE ==
                1048512U, "am_uikit_s_* mirrored UIKit enums");
-/* am_uikit_s_hero_geom reads AmHeroRect as float[6] {x, y, w, h, radius, opacity}; am_uikit_s_anim_out reads
- * AmAnimOut as u32[3] {node_id, kind | fmt << 8 | settled << 16 | slot << 24, i32 value} and AmAnimHandle as u16. */
+/* Leaf views: AmHeroRect f32[6], AmAnimOut u32[3], AmAnimHandle u16[2]. */
 #define AMH_F(T, f, o, ty) (offsetof(T, f) == (o) && _Generic(((T *)0)->f, ty: 1, default: 0))
 _Static_assert(sizeof(AmHeroRect) == 24U && AMH_F(AmHeroRect, x, 0U, float) && AMH_F(AmHeroRect, y, 4U, float) &&
                AMH_F(AmHeroRect, w, 8U, float) && AMH_F(AmHeroRect, h, 12U, float) &&
@@ -55,25 +50,20 @@ _Static_assert(sizeof(AmAnimOut) == 12U && _Alignof(AmAnimOut) >= _Alignof(uint3
                AM_ANIM_PROP_TRANSLATE_Y_Q4 == 25 && AM_ANIM_PROP_ROTATE_Q4 == 26 &&
                AM_ANIM_PROP_HERO_PROGRESS_Q8 == 32, "am_uikit_s_anim_out AmAnimOut / AmAnimHandle ABI");
 #undef AMH_F
-/* am_uikit_s_bind / bound_fire mirror these AM_EV_* control and recognizer events. */
 _Static_assert(AM_EV_TAP == 2 && AM_EV_LONG_PRESS == 3 && AM_EV_TEXT_CHANGE == 4 && AM_EV_SCROLL == 6 &&
                AM_EV_SWIPE == 11 && AM_EV_REFRESH == 12 &&
                AM_EV_PINCH == 15 && AM_EV_PAN == 16 && AM_EV_DOUBLE_TAP == 17 && AM_EV_KIND_MAX_UI == 18,
                "am_uikit_s_gesture_* mirrored AM_EV_* events");
-/* n->_gr recognizer slots (0 tap .. 8 swipe; gesture_fire 9 button, 10 refresh control) and n->_ls state words
- * (am_ios_reconciler.c pins the AmIosListWindow layout that am_uikit_s_list_state / list_window read as i64[9]). */
+/* Recognizer slots and list state indices shared with the leaves. */
 enum { AMG_SLOTS = 9, AMG_BUTTON = 9, AMG_REFRESH = 10 };
 enum { AMP_LABEL = 1, AMP_IMAGE, AMP_BOX }; /* am_uikit_s_kind_bits_v2 reuse pool codes (bits 1..2) */
 enum { AML_PARKED, AML_BASE, AML_CONTENT_H, AML_LIST_ID, AML_INC, AML_GEN, AML_JUMP, AML_WIN_JUMP, AML_COMMITTED,
        AML_N };
-/* am_uikit_s_kind_bits_v2 / view_slot and am_uikit_s_ui_enum(6) mirror AmViewKind and AM_SHEET_DETENT_*. */
 _Static_assert(AM_VIEW_BOX == 0 && AM_VIEW_VSTACK == 1 && AM_VIEW_HSTACK == 2 && AM_VIEW_ZSTACK == 3 &&
                AM_VIEW_TEXT == 4 && AM_VIEW_BUTTON == 5 && AM_VIEW_TEXT_FIELD == 6 && AM_VIEW_IMAGE == 7 &&
                AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 && AM_VIEW_TOGGLE == 10 && AM_VIEW_SPACER == 11 &&
                AM_VIEW_NATIVE == 12 && AM_SHEET_DETENT_LARGE == 0 && AM_SHEET_DETENT_MEDIUM == 1 &&
                AM_SHEET_DETENT_MEDIUM_AND_LARGE == 2, "am_uikit_s_kind_bits_v2 / ui_enum(6) mirrored enums");
-/* am_uikit_s_prop_state slots are the AM_PROP_* ids 1..32 (repeat skip 1..8, z 9, transform 23..26 = anim_out xf);
- * am_uikit_s_prop_write selects the UIKit setter and payload. */
 _Static_assert(AM_PROP_BG_RGBA == 1 && AM_PROP_FG_RGBA == 2 && AM_PROP_FONT_SIZE_Q4 == 3 &&
                AM_PROP_FONT_WEIGHT == 4 && AM_PROP_RADIUS_Q4 == 5 && AM_PROP_BORDER_W_Q4 == 6 &&
                AM_PROP_BORDER_RGBA == 7 && AM_PROP_OPACITY_Q8 == 8 && AM_PROP_Z_INDEX == 9 &&
@@ -94,14 +84,12 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4, int32_t r
 }
 
 static CGFloat pt(int32_t q4) { return (CGFloat)q4 / 16.0; }
-/* CGFloat -> saturating Q4 llround lives in the Typed Alien-S leaf (CGFloat is double on LP64). */
 static int32_t q4(CGFloat x) { return (int32_t)am_uikit_s_q4(x); }
 static UIColor *color(int32_t rgba) {
   static int32_t cacheKeys[64];
   static UIColor *cacheVals[64];
   int64_t slot = am_uikit_s_rgba_unit(rgba, NULL);
-  if (cacheVals[slot] && cacheKeys[slot] == rgba)
-    return cacheVals[slot];
+  if (cacheVals[slot] && cacheKeys[slot] == rgba) return cacheVals[slot];
   double ch[4]; /* Typed Alien-S: unit RGBA channels on cache miss */
   am_uikit_s_rgba_unit(rgba, ch);
   UIColor *c = [UIColor colorWithRed:ch[0] green:ch[1] blue:ch[2] alpha:ch[3]];
@@ -120,8 +108,7 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, copy) AMNativeViewUpdateBlock updateBlock;
 @property(nonatomic, copy) AMNativeViewDestroyBlock destroyBlock;
 @end
-@implementation AMUIKitNativeFactory
-@end
+@implementation AMUIKitNativeFactory @end
 
 /* The text styling accessors that UILabel and UITextField share. */
 @protocol AMTextStyle
@@ -133,13 +120,17 @@ static UIFontWeight weight(int32_t w) {
 @interface AMUIKitNode : NSObject {
 @public
   uint32_t _handlers[AM_EV_KIND_MAX_UI + 1];
-  uint32_t _ps[AM_PROP_FOCUSED + 1]; /* am_uikit_s_prop_state: has-mask + last AM_PROP_* 1..32 values */
-  int64_t _ls[AML_N];                /* am_uikit_s_list_state: parked, logical base, content h, window ids */
-  UIGestureRecognizer *_gr[AMG_SLOTS]; /* am_uikit_s_gesture_bind slots: tap, double tap, pinch, pan, long, 4 swipe */
-  uint32_t _tx[3];                     /* am_uikit_s_text_state: local edit rev, last applied rev, pending rev */
+  uint32_t _ps[AM_PROP_FOCUSED + 1]; /* has-mask, then values */
+  int64_t _ls[AML_N];
+  UIGestureRecognizer *_gr[AMG_SLOTS]; /* tap, double tap, pinch, pan, long, 4 swipes */
+  uint32_t _tx[3]; /* local, applied and pending revisions */
   CGFloat _pinchStartScale;
   uint64_t _appTransformGen;
   BOOL _appTransformAnimating;
+  UIAccessibilityTraits _intrinsic, _role;
+  NSString *_label;
+  uint32_t _bindings, _activeChildren;
+  BOOL _active;
 }
 @property(nonatomic) uint32_t nodeId;
 @property(nonatomic) AmViewKind kind;
@@ -152,7 +143,6 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) BOOL hasAppliedInitialFrame;
 @property(nonatomic, strong) NSString *pendingText;
 @property(nonatomic, strong) UIRefreshControl *refreshControl;
-@property(nonatomic) BOOL desiredFocused;
 @property(nonatomic, copy) NSString *imagePlaceholder;
 @property(atomic) uint64_t imageRequestGen;
 @property(nonatomic, strong) NSURLSessionDataTask *imageTask;
@@ -169,24 +159,24 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, strong) UIColor *fgColor;
 @property(nonatomic) BOOL chromeTinted;
 @end
-@implementation AMUIKitNode
-@end
-/* n->_ps reads: PS_HAS(n, p) = AM_PROP_* p committed at least once, PS_VAL(n, p) = its last i32 value. */
+@implementation AMUIKitNode @end
 #define PS_HAS(n, p) (((n)->_ps[0] >> ((p) - 1)) & 1U)
 #define PS_VAL(n, p) ((int32_t)(n)->_ps[p])
 
 @interface AMUIKitViewController () <UITextFieldDelegate, UIScrollViewDelegate> {
 @package
   AMUIKitNodeMap _nodes;
+  NSUInteger _effectBatches;
+  __weak AMUIKitNode *_pendingFocus;
   AmAnimEngine _animEngine;
   AmAnimHandle _animSlotHandles[AM_ANIM_MAX_SLOTS];
-  int64_t _animSt[2]; /* Typed Alien-S am_uikit_s_anim_slot / anim_out: {hero slot mask, pre-settle handle} */
+  int64_t _animSt[2]; /* hero slot mask, pre-settle handle */
   AmHeroRect _animHeroFrom[AM_ANIM_MAX_SLOTS];
   AmHeroRect _animHeroTo[AM_ANIM_MAX_SLOTS];
   CFTimeInterval _animLastTs;
-  int64_t _scrollSt[3]; /* Typed Alien-S am_uikit_s_scroll_sample: {last sample epoch, sample seq, clamped y} */
-  NSMutableArray *_pools[AMP_BOX + 1]; /* reuse pools by am_uikit_s_kind_bits_v2 pool code (AMP_*) */
-  /* Per modalViews entry: screen id (am_uikit_s_pres_plan old ids) and pushing view epoch. */
+  int64_t _scrollSt[3]; /* epoch, sample seq, clamped y */
+  NSMutableArray *_pools[AMP_BOX + 1];
+  /* Screen id and pushing epoch per modal. */
   uint32_t _presIds[AM_IOS_MAX_PRESENT_DEPTH], _presEpochs[AM_IOS_MAX_PRESENT_DEPTH];
 }
 @property(nonatomic, strong) CADisplayLink *animDisplayLink;
@@ -207,8 +197,7 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) BOOL suppressAnimations;
 @property(nonatomic) BOOL themeSwitching;
 @property(nonatomic) int32_t displayScaleQ4;
-/* ui_measure caches: packed (fid, fw, fs) -> attribute bag (scaled UIFont), measure key -> packed size.
- * contentSizeCategoryDidChange: flushes both. */
+/* Both caches depend on Dynamic Type. */
 @property(nonatomic, strong) NSCache<NSNumber *, NSDictionary<NSAttributedStringKey, id> *> *measureAttrCache;
 @property(nonatomic, strong) NSCache<NSString *, NSNumber *> *measureSizeCache;
 #if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
@@ -231,8 +220,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLReques
   (void)session; (void)task; (void)response;
   NSURL *u = request.URL;
   NSData *ud = [u.absoluteString dataUsingEncoding:NSUTF8StringEncoding];
-  /* am_ios_valid_image_uri admits only bundle:// keys and https://<lowercase LDH host>/<[A-Za-z0-9_.-] segments> (no
-   * ":@?#%"), so a Typed Alien-S route 5 (https fetch) redirect has no port, user, password, query or fragment. */
+  /* Require the same HTTPS route and host allowlist on redirects. */
   BOOL ok = ud && am_ios_valid_image_uri(ud.bytes, ud.length) &&
             (am_uikit_s_img_src(ud.bytes, (int64_t)ud.length, 5, 0) & 7) == 5 && u.host &&
             [self.controller.allowedImageHostSet containsObject:u.host];
@@ -280,15 +268,11 @@ static void applyPendingText(AMUIKitViewController *vc, AMUIKitNode *n) {
   if (n.kind != AM_VIEW_TEXT_FIELD || n.pendingText == nil)
     return;
   UITextField *tf = (UITextField *)n.view;
-  /* Typed Alien-S revision plan: 0 nothing pending, 1 active IME marked text defers the replacement (commit only),
-   * 2 commit, 3 write + commit; revisions update only after the UIKit write (op 2). */
+  /* Marked text defers the write, not the commit. */
   int64_t ta = am_uikit_s_text_state(n->_tx, 1, tf.markedTextRange != nil);
-  if (ta == 3)
-    withSuppressedCallbacks(vc, ^{ tf.text = n.pendingText; });
-  if (ta > 0)
-    n.committedText = n.pendingText;
-  if (ta < 2)
-    return;
+  if (ta == 3) withSuppressedCallbacks(vc, ^{ tf.text = n.pendingText; });
+  if (ta > 0) n.committedText = n.pendingText;
+  if (ta < 2) return;
   (void)am_uikit_s_text_state(n->_tx, 2, ta);
   n.pendingText = nil;
 }
@@ -351,13 +335,11 @@ static BOOL hostAllowsMotion(AMUIKitViewController *vc) {
   return !vc.suppressAnimations && !am_ios_host_is_bulk_update(vc.alienHost) &&
          !am_ios_host_is_full_reset(vc.alienHost);
 }
-/* Apply now or in the planned animator, then run the optional completion. */
 static void applyVisualProps(AMUIKitViewController *vc, AMUIKitNode *n, dispatch_block_t changes, BOOL isColorOrAlpha,
                              dispatch_block_t completion) {
   int32_t ms = PS_VAL(n, AM_PROP_ANIM_DURATION_MS);
   BOOL skip = vc.themeSwitching || !hostAllowsMotion(vc) || !n.hasAppliedInitialFrame || ms <= 0;
-  /* Typed Alien-S plan: 0 immediate, 1 spring, 2 linear, 3 ease-in-out; ap = {dur_s, stiffness, damping}.
-   * Immediate updates never query the reduce-motion accessibility setting. */
+  /* ap = {duration, stiffness, damping} */
   double ap[3] = {0};
   int64_t mode = am_uikit_s_anim_plan(ms, PS_VAL(n, AM_PROP_ANIM_CURVE),
       (skip ? 1 : 0) | (isColorOrAlpha ? 2 : 0) | (!skip && UIAccessibilityIsReduceMotionEnabled() ? 4 : 0), ap);
@@ -375,11 +357,7 @@ static void applyVisualProps(AMUIKitViewController *vc, AMUIKitNode *n, dispatch
         initWithAnimationCurve:mode == 2 ? UIViewAnimationCurveLinear : UIViewAnimationCurveEaseInOut];
   UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc] initWithDuration:ap[0] timingParameters:tp];
   [anim addAnimations:changes];
-  if (completion)
-    [anim addCompletion:^(UIViewAnimatingPosition pos) {
-      (void)pos;
-      completion();
-    }];
+  if (completion) [anim addCompletion:^(UIViewAnimatingPosition pos) { (void)pos; completion(); }];
   [anim startAnimation];
 }
 
@@ -405,7 +383,6 @@ static void applyTransform(AMUIKitViewController *vc, AMUIKitNode *n) {
   });
 }
 
-/* Cancels n's remote image fetch and bumps its request generation, so every pending decode / apply goes stale. */
 static uint64_t cancelImageLoad(AMUIKitViewController *vc, AMUIKitNode *n) {
   [n.imageTask cancel];
   n.imageTask = nil;
@@ -424,6 +401,19 @@ static void dropModals(AMUIKitViewController *vc, NSUInteger keep) {
     vc->_presEpochs[vc.modalViews.count] = 0;
   }
 }
+static void detachNode(AMUIKitViewController *vc, AMUIKitNode *n) {
+  UIView *v = n.view;
+  if (vc->_pendingFocus == n) vc->_pendingFocus = nil;
+  if (n.kind == AM_VIEW_TEXT_FIELD) ((UITextField *)v).delegate = nil;
+  if ([v isKindOfClass:UIScrollView.class]) ((UIScrollView *)v).delegate = nil;
+  if (v.isFirstResponder) [v resignFirstResponder];
+  objc_setAssociatedObject(v, &nodeIdKey, nil, OBJC_ASSOCIATION_ASSIGN);
+  if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(vc, n);
+  (void)cancelImageLoad(vc, n);
+  [n.refreshControl endRefreshing];
+  [n.blurView removeFromSuperview];
+  [v removeFromSuperview];
+}
 static int ui_reset(void *c) {
   AMUIKitViewController *v = VC(c);
   BOOL wasSuppressed = v.suppressCallbacks;
@@ -433,16 +423,10 @@ static int ui_reset(void *c) {
   am_anim_init(&v->_animEngine);
   (void)am_uikit_s_anim_slot((uint16_t *)(void *)v->_animSlotHandles, v->_animSt, NULL, 0); /* all invalid */
   AMUIKitNode *n;
-  for (uint32_t i = 0; (n = node_map_next(&v->_nodes, &i));) {
-    if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(v, n);
-    n.desiredFocused = NO;
-    (void)cancelImageLoad(v, n);
-    [n.view removeFromSuperview];
-  }
+  for (uint32_t i = 0; (n = node_map_next(&v->_nodes, &i));) detachNode(v, n);
   dropModals(v, 0);
   node_map_clear(&v->_nodes);
-  for (int k = AMP_LABEL; k <= AMP_BOX; ++k)
-    [v->_pools[k] removeAllObjects];
+  for (int k = AMP_LABEL; k <= AMP_BOX; ++k) [v->_pools[k] removeAllObjects];
   v.rootNodeView = nil;
   v.suppressAnimations = NO;
   v.suppressCallbacks = wasSuppressed;
@@ -451,40 +435,58 @@ static int ui_reset(void *c) {
 static void resetPooledView(UIView *v, int64_t pool) {
   v.gestureRecognizers = nil;
   if (pool == AMP_IMAGE) ((UIImageView *)v).image = nil;
-  if (pool == AMP_LABEL) ((UILabel *)v).text = nil; /* also clears attributedText */
-  if (!CGAffineTransformIsIdentity(v.transform)) v.transform = CGAffineTransformIdentity;
-  if (v.alpha != 1.0) v.alpha = 1.0;
-  if (v.hidden) v.hidden = NO;
-  if (!v.userInteractionEnabled) v.userInteractionEnabled = YES;
-  v.backgroundColor = nil;
-  if (v.opaque) v.opaque = NO;
-  if (v.clipsToBounds) v.clipsToBounds = NO;
+  if (pool == AMP_LABEL) ((UILabel *)v).text = nil;
+  v.transform = CGAffineTransformIdentity;
+  v.alpha = 1; v.hidden = v.opaque = v.clipsToBounds = NO;
+  v.userInteractionEnabled = pool == AMP_BOX;
+  v.backgroundColor = v.tintColor = nil;
+  v.tag = 0; v.frame = CGRectZero; v.autoresizingMask = UIViewAutoresizingNone;
   CALayer *ly = v.layer;
-  if (ly.animationKeys.count > 0) [ly removeAllAnimations];
-  if (ly.backgroundColor != NULL) ly.backgroundColor = NULL;
-  BOOL clearedContents = (ly.contents != nil);
-  if (clearedContents) ly.contents = nil;
-  if (ly.cornerRadius != 0.0) ly.cornerRadius = 0.0;
-  if (ly.cornerCurve != kCACornerCurveCircular)
-    ly.cornerCurve = kCACornerCurveCircular;
-  if (ly.borderWidth != 0.0) ly.borderWidth = 0.0;
-  if (ly.borderColor != NULL) ly.borderColor = NULL;
-  if (ly.shadowOpacity != 0.0f) ly.shadowOpacity = 0.0f;
-  if (ly.shadowRadius != 0.0) ly.shadowRadius = 0.0;
-  if (!CGSizeEqualToSize(ly.shadowOffset, CGSizeZero)) ly.shadowOffset = CGSizeZero;
-  if (ly.zPosition != 0.0) ly.zPosition = 0.0;
-  v.isAccessibilityElement = NO;
-  v.accessibilityElementsHidden = NO;
-  v.accessibilityLabel = nil;
-  v.accessibilityHint = nil;
-  v.accessibilityValue = nil;
-  v.accessibilityIdentifier = nil;
+  BOOL redraw = pool == AMP_BOX && ly.contents;
+  ly.contents = nil; ly.backgroundColor = ly.borderColor = NULL;
+  ly.cornerRadius = ly.borderWidth = ly.zPosition = 0;
+  ly.cornerCurve = kCACornerCurveCircular;
+  ly.shadowOpacity = ly.shadowRadius = 0; ly.shadowOffset = CGSizeZero;
+  ly.shadowColor = NULL; ly.shadowPath = NULL; ly.mask = nil;
+  [ly removeAllAnimations];
+  v.isAccessibilityElement = v.accessibilityElementsHidden = v.accessibilityViewIsModal = NO;
+  v.accessibilityLabel = v.accessibilityHint = v.accessibilityValue = v.accessibilityIdentifier = nil;
   v.accessibilityTraits = UIAccessibilityTraitNone;
-  if (!CGRectEqualToRect(v.frame, CGRectZero)) v.frame = CGRectZero;
-  if (clearedContents && pool == AMP_BOX)
-    [v setNeedsDisplay];
+  if (redraw) [v setNeedsDisplay];
 }
-/* Newest pooled view (ui_destroy refills each pool up to 64; a nil pool is empty), else a fresh cls instance. */
+/* Update ancestors only when subtree activity changes. Never rescan siblings on insert or rebind. */
+static void syncAccessibility(AMUIKitNode *n) {
+  for (; n; n = n.parent) {
+    UIView *v = n.view;
+    int32_t mask = PS_VAL(n, AM_PROP_A11Y_TRAITS);
+    BOOL tap = (n->_bindings & (1U << AM_EV_TAP)) != 0;
+    UIAccessibilityTraits role = n->_role ?: (tap ? UIAccessibilityTraitButton : 0), base = n->_intrinsic;
+    if (role) base &= ~(UIAccessibilityTraitStaticText | UIAccessibilityTraitButton | UIAccessibilityTraitLink |
+                        UIAccessibilityTraitImage | UIAccessibilityTraitHeader | UIAccessibilityTraitSearchField);
+    base |= role;
+    if ((PS_HAS(n, AM_PROP_ENABLED) && !PS_VAL(n, AM_PROP_ENABLED)) ||
+        ([v isKindOfClass:UIControl.class] && !((UIControl *)v).enabled)) base |= UIAccessibilityTraitNotEnabled;
+    v.accessibilityTraits = am_uikit_s_a11y_traits(base, mask, UIAccessibilityTraitHeader,
+                                                  UIAccessibilityTraitSelected, 0);
+    v.accessibilityElementsHidden = (mask & 4) != 0;
+    NSString *name = n->_label;
+    if (tap && !name && !n->_activeChildren && n.children.count == 1) {
+      AMUIKitNode *child = n.children.firstObject;
+      if (child.kind == AM_VIEW_TEXT && !child.view.accessibilityElementsHidden) name = ((UILabel *)child.view).text;
+    }
+    int semantic = name.length ? (n.isIcon && !n->_role ? 1 : 2) : (n->_role ? 3 : 0);
+    int64_t plan = am_uikit_s_element(n.kind, mask, n.children.count, n->_activeChildren, semantic, n->_bindings);
+    v.isAccessibilityElement = plan & 1;
+    v.accessibilityLabel = (plan & 1) && name.length ? name : n->_label;
+    BOOL active = (plan & 2) != 0;
+    if (active == n->_active) break;
+    n->_active = active;
+    AMUIKitNode *parent = n.parent;
+    if (!parent) break;
+    if (active) ++parent->_activeChildren;
+    else --parent->_activeChildren;
+  }
+}
 static id popPooled(NSMutableArray *pool, Class cls) {
   id x = pool.lastObject;
   if (x) [pool removeLastObject];
@@ -492,11 +494,8 @@ static id popPooled(NSMutableArray *pool, Class cls) {
 }
 static int ui_create(void *c, uint32_t id, AmViewKind k) {
   AMUIKitViewController *vc = VC(c);
-  if (!id || N(vc, id))
-    return AM_ERR_INVALID;
-  if (!node_map_reserve_insert(&vc->_nodes))
-    return AM_ERR_OOM;
-  /* Kind plan: class bits 4..6, pool bits 7..8, bit 9 parked, bit 0 font. Only buttons need a factory. */
+  if (!id || N(vc, id)) return AM_ERR_INVALID;
+  if (!node_map_reserve_insert(&vc->_nodes)) return AM_ERR_OOM;
   int64_t cp = am_uikit_s_kind_bits_v2(k);
   Class cls[7] = {UIView.class, UILabel.class, UIButton.class, UITextField.class, UISwitch.class,
                   UIImageView.class, UIScrollView.class};
@@ -525,7 +524,6 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
     [(UISwitch *)v addTarget:vc action:@selector(controlChanged:) forControlEvents:UIControlEventValueChanged];
     break;
   case 5:
-    v.tintColor = nil;
     v.contentMode = UIViewContentModeScaleAspectFit;
     break;
   case 6:
@@ -534,11 +532,12 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
     break;
   }
   AMUIKitNode *n = [AMUIKitNode new];
-  n.nodeId = id;
-  n.kind = k;
+  n.nodeId = id; n.kind = k; n.view = v;
   (void)am_uikit_s_list_state(n->_ls, 0, NULL, (cp & 512) != 0, 0, 0);
-  n.view = v;
-  (void)am_uikit_s_prop_state(n->_ps, 1, 0, 0); /* am_prop_i32_default (enabled, font, scale), nav tx 2, no has bits */
+  (void)am_uikit_s_prop_state(n->_ps, 1, 0, 0);
+  n->_intrinsic = k == AM_VIEW_TEXT ? UIAccessibilityTraitStaticText : k == AM_VIEW_IMAGE ? UIAccessibilityTraitImage :
+                  v.accessibilityTraits & ~UIAccessibilityTraitNotEnabled;
+  syncAccessibility(n);
   n.mountGen = ++vc.nextMountGen;
   n.committedText = @"";
   node_map_add(&vc->_nodes, id, n);
@@ -549,18 +548,9 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
 static int ui_destroy(void *c, uint32_t id) {
   AMUIKitViewController *v = VC(c);
   AMUIKitNode *n = N(v, id);
-  if (!n)
-    return AM_ERR_INVALID;
-  if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(v, n);
-  n.desiredFocused = NO;
-  (void)cancelImageLoad(v, n);
-  if (n.refreshControl) { [n.refreshControl endRefreshing]; n.refreshControl = nil; }
-  if (n.blurView) { [n.blurView removeFromSuperview]; n.blurView = nil; }
-  [n.view removeFromSuperview];
+  if (!n) return AM_ERR_INVALID;
+  detachNode(v, n);
   if (v.rootNodeView == n.view) v.rootNodeView = nil;
-  objc_setAssociatedObject(n.view, &nodeIdKey, nil, OBJC_ASSOCIATION_ASSIGN);
-  /* Typed Alien-S reuse pool (1 label, 2 image, 3 plain box; ui_create made n.view that exact class): a childless,
-   * role-free view refills it (up to 64) once resetPooledView has cleared it for that pool. */
   int64_t pool = (am_uikit_s_kind_bits_v2(n.kind) >> 1) & 3;
   NSMutableArray *pl = v->_pools[pool]; /* nil for pool 0 */
   if (pl && pl.count < 64 && n.view.subviews.count == 0 && n.chromeRole.length == 0) {
@@ -576,11 +566,9 @@ static int ui_root(void *c, uint32_t id) {
   AMUIKitViewController *v = VC(c);
   [v.rootNodeView removeFromSuperview];
   v.rootNodeView = nil;
-  if (!id)
-    return AM_OK;
+  if (!id) return AM_OK;
   AMUIKitNode *n = N(v, id);
-  if (!n)
-    return AM_ERR_INVALID;
+  if (!n) return AM_ERR_INVALID;
   v.rootNodeView = n.view;
   [v.view insertSubview:n.view atIndex:0];
   applyFrame(v, n);
@@ -591,58 +579,51 @@ static int ui_root(void *c, uint32_t id) {
  * Move only the affected view, relative to Alien siblings, never decoration. */
 static void ui_place(AMUIKitNode *p, AMUIKitNode *child, NSUInteger at) {
   NSUInteger cnt = p.children.count;
-  /* Typed Alien-S z neighbours zp = {before idx, before z, after idx, after z, child z} (-1 = none): all-zero z keeps
-   * the logical at - 1 / at + 1 siblings, else every sibling folds in by AM_PROP_Z_INDEX. */
+  /* zp = {before idx, before z, after idx, after z, child z} */
   int64_t zp[5] = {-1, 0, -1, 0, PS_VAL(child, AM_PROP_Z_INDEX)};
   (void)am_uikit_s_z_place(zp, (int64_t)at, -1, 0, p.nonzeroChildZCount ? 0 : (int64_t)cnt);
   for (NSUInteger i = 0; p.nonzeroChildZCount && i < cnt; ++i)
     (void)am_uikit_s_z_place(zp, (int64_t)at, (int64_t)i, PS_VAL(p.children[i], AM_PROP_Z_INDEX), (int64_t)cnt);
   AMUIKitNode *before = zp[0] >= 0 && (uint64_t)zp[0] < cnt ? p.children[(NSUInteger)zp[0]] : nil;
   AMUIKitNode *after = zp[2] >= 0 && (uint64_t)zp[2] < cnt ? p.children[(NSUInteger)zp[2]] : nil;
-  if (after)
-    [p.view insertSubview:child.view belowSubview:after.view];
-  else if (before)
-    [p.view insertSubview:child.view aboveSubview:before.view];
-  else if (child.view.superview != p.view)
-    [p.view addSubview:child.view];
+  if (after) [p.view insertSubview:child.view belowSubview:after.view];
+  else if (before) [p.view insertSubview:child.view aboveSubview:before.view];
+  else if (child.view.superview != p.view) [p.view addSubview:child.view];
 }
 static int ui_insert(void *c, uint32_t p, uint32_t id, uint32_t at) {
   AMUIKitViewController *v = VC(c);
   AMUIKitNode *a = N(v, p), *b = N(v, id);
-  if (!a || !b || at > a.children.count)
-    return AM_ERR_INVALID;
-  if (!a.children)
-    a.children = [NSMutableArray new];
+  if (!a || !b || at > a.children.count) return AM_ERR_INVALID;
+  if (!a.children) a.children = [NSMutableArray new];
   [a.children insertObject:b atIndex:at];
   b.parent = a;
+  a->_activeChildren += b->_active;
+  syncAccessibility(a);
   a.nonzeroChildZCount += PS_VAL(b, AM_PROP_Z_INDEX) != 0;
   ui_place(a, b, at);
   UIColor *chromeTint = activeTintedChromeColorForNode(b);
-  if (chromeTint)
-    applyTintedChromeColor(v, b, chromeTint);
-  if (b.presentationContent)
-    applyFrame(v, b);
+  if (chromeTint) applyTintedChromeColor(v, b, chromeTint);
+  if (b.presentationContent) applyFrame(v, b);
   return AM_OK;
 }
 static int ui_remove(void *c, uint32_t p, uint32_t id) {
   AMUIKitViewController *v = VC(c);
   AMUIKitNode *a = N(v, p), *b = N(v, id);
-  if (!a || !b || b.view.superview != a.view)
-    return AM_ERR_INVALID;
+  if (!a || !b || b.view.superview != a.view) return AM_ERR_INVALID;
   [a.children removeObjectIdenticalTo:b];
+  a->_activeChildren -= b->_active;
+  syncAccessibility(a);
   a.nonzeroChildZCount -= PS_VAL(b, AM_PROP_Z_INDEX) != 0;
   BOOL wasInTintedChrome = !(b.chromeBits & AMC_TINTED) && activeTintedChromeColorForNode(a) != nil;
   b.parent = nil;
   [b.view removeFromSuperview];
-  if (wasInTintedChrome)
-    restoreTintedChromeSubtree(v, b);
+  if (wasInTintedChrome) restoreTintedChromeSubtree(v, b);
   return AM_OK;
 }
 static int ui_move(void *c, uint32_t p, uint32_t id, uint32_t at) {
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *a = N(vc, p), *b = N(vc, id);
-  if (!a || !b || b.view.superview != a.view || at >= a.children.count)
-    return AM_ERR_INVALID;
+  if (!a || !b || b.view.superview != a.view || at >= a.children.count) return AM_ERR_INVALID;
   if (a.children[at] != b) {
     [a.children removeObjectIdenticalTo:b];
     [a.children insertObject:b atIndex:at];
@@ -653,8 +634,7 @@ static int ui_move(void *c, uint32_t p, uint32_t id, uint32_t at) {
 static int ui_frame(void *c, uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h) {
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *n = N(vc, id);
-  if (!n)
-    return AM_ERR_INVALID;
+  if (!n) return AM_ERR_INVALID;
   CGRect next = CGRectMake(pt(x), pt(y), pt(w), pt(h));
   BOOL needsChromeSync = n.blurView != nil || (!n.chromeTinted && (n.chromeBits & AMC_TINTED));
   if (n.hasAppliedInitialFrame && !n.presentationContent && !needsChromeSync && CGRectEqualToRect(n.layoutFrame, next))
@@ -670,30 +650,28 @@ static int ui_frame(void *c, uint32_t id, int32_t x, int32_t y, int32_t w, int32
   });
   return AM_OK;
 }
-/* Snapshot before UIKit can detach the field. The weak retry cannot resign or retry again. */
-static void focusIfDesired(AMUIKitNode *n, BOOL direct) {
+/* Only the latest request survives late binding, attachment or a user-initiated focus transfer. */
+static void focusIfDesired(AMUIKitViewController *vc, AMUIKitNode *n, BOOL direct) {
+  if (!vc || !n || (!direct && vc->_pendingFocus != n)) return;
   UITextField *tf = (UITextField *)n.view;
-  BOOL want = n.desiredFocused, visible = want && tf.window;
-  BOOL first = (want ? visible : direct) && tf.isFirstResponder;
-  int64_t action = am_uikit_s_focus(want, direct, visible, first);
+  BOOL want = PS_VAL(n, AM_PROP_FOCUSED), visible = tf.window && tf.enabled;
+  int64_t action = am_uikit_s_focus(want, direct, visible, tf.isFirstResponder);
+  if (want) vc->_pendingFocus = tf.isFirstResponder ? nil : n;
+  else if (vc->_pendingFocus == n) vc->_pendingFocus = nil;
   if (action == 1) [tf resignFirstResponder];
-  else if (action == 2) [tf becomeFirstResponder];
-  else if (action == 3) {
+  if (action == 2 && [tf becomeFirstResponder] && vc->_pendingFocus == n) vc->_pendingFocus = nil;
+  if (direct && vc->_pendingFocus == n) {
     __weak AMUIKitNode *wn = n;
-    dispatch_async(dispatch_get_main_queue(), ^{ focusIfDesired(wn, NO); });
+    __weak AMUIKitViewController *owner = vc;
+    dispatch_async(dispatch_get_main_queue(), ^{ focusIfDesired(owner, wn, NO); });
   }
-}
-/* Apply a role or update traits in place, preserving UIKit's unrelated flags. */
-static void setTraits(UIView *v, UIAccessibilityTraits base, int32_t mask, int64_t mode) {
-  v.accessibilityTraits = (UIAccessibilityTraits)am_uikit_s_a11y_traits((int64_t)base, mask,
-      (int64_t)UIAccessibilityTraitHeader, (int64_t)UIAccessibilityTraitSelected, mode);
 }
 static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *n = N(vc, id);
   if (!n) return AM_ERR_INVALID;
   UIView *v = n.view;
-  /* Commit before routing. Only repeated background / opacity (ps 2) need an animation query. */
+  if (p == AM_PROP_FOCUSED && x && PS_VAL(n, AM_PROP_FOCUSED)) return AM_OK;
   int64_t ps = am_uikit_s_prop_state(n->_ps, 0, p, x);
   int64_t r = am_uikit_s_prop_write(p, x, n.kind, n.chromeBits, ps | (ps == 2 && v.layer.animationKeys.count ? 16 : 0) |
                                     (n.isIcon ? 32 : 0) | (n->_handlers[AM_EV_TEXT_CHANGE] ? 64 : 0) |
@@ -738,6 +716,8 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   else if (op == AM_PROP_ENABLED) {
     if (alt) ((UIControl *)v).enabled = b;
     else v.userInteractionEnabled = b;
+    syncAccessibility(n);
+    if (b && n.kind == AM_VIEW_TEXT_FIELD) focusIfDesired(vc, n, NO);
   } else if (op == AM_PROP_CLIP)
     v.clipsToBounds = b;
   else if (op == AM_PROP_TEXT_REV) {
@@ -763,17 +743,15 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   } else if (op == AM_PROP_RETURN_KEY)
     ((UITextField *)v).returnKeyType = (UIReturnKeyType)arg;
   else if (op == AM_PROP_FOCUSED) {
-    n.desiredFocused = b;
-    focusIfDesired(n, YES);
+    focusIfDesired(vc, n, YES);
   } else if (op == AM_PROP_NAV_TRANSITION) {
     if (v.superview && [vc.modalViews containsObject:v.superview]) v.superview.tag = arg;
   } else if (op == AM_PROP_REFRESHING) {
     if (b) [n.refreshControl beginRefreshing];
     else [n.refreshControl endRefreshing];
   } else if (op == AM_PROP_A11Y_TRAITS) {
-    setTraits(v, v.accessibilityTraits, x, 1);
-    v.accessibilityElementsHidden = b;
-    if (b) v.isAccessibilityElement = NO;
+    syncAccessibility(n);
+    if (n.kind == AM_VIEW_TEXT && n.parent.children.count == 1) syncAccessibility(n.parent);
   }
   vc.suppressCallbacks = wasSuppressed;
   return AM_OK;
@@ -781,13 +759,10 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
 static NSString *S(const uint8_t *s, uint16_t n) {
   return n ? [[NSString alloc] initWithBytes:s length:n encoding:NSUTF8StringEncoding] ?: @"" : @"";
 }
-/* n while it is still vc's live image node owning request generation gen, else nil (a stale async image apply). */
 static AMUIKitNode *imageGenOwner(AMUIKitViewController *vc, AMUIKitNode *n, uint64_t gen) {
   return n && N(vc, n.nodeId) == n && n.kind == AM_VIEW_IMAGE && n.imageRequestGen == gen ? n : nil;
 }
-/* Off-main bundled JPEG/PNG decode into photoAssetCache(); the main-queue apply runs only while node n still owns
- * its current image request generation (placeholder applies fill an empty, non-icon view for the same key).
- * Returns NO when the bundle has no such resource. */
+/* Apply only to the original request. Placeholders also require an empty, non-icon view for the same key. */
 static BOOL decodeBundledOffMain(AMUIKitViewController *vc, AMUIKitNode *n, NSString *key, BOOL placeholder) {
   NSString *bp = bundledPhotoPath(key);
   if (!bp) return NO;
@@ -832,15 +807,11 @@ static int64_t applyCachedPhoto(UIImageView *iv, NSString *k, BOOL tryNamed, BOO
   if (write) iv.image = hit;
   return hit ? (write ? 2 : 1) : 0;
 }
-/* Shows n's bundled placeholder (none for an icon): a cache or imageNamed hit now, else the view clears while
- * decodeBundledOffMain decodes it off main (applied only into a still-empty view). */
 static void showPlaceholder(AMUIKitViewController *vc, AMUIKitNode *n, UIImageView *iv) {
   NSString *k = n.isIcon ? nil : n.imagePlaceholder;
   if (!applyCachedPhoto(iv, k, YES, YES) && k.length)
     (void)decodeBundledOffMain(vc, n, k, YES);
 }
-/* Bundled asset `key` (non-empty; the caller cancelled the previous load): a photoAssetCache() hit, else UIImage
- * imageNamed when tryNamed, else the placeholder while decodeBundledOffMain decodes the asset off main. */
 static void loadBundledImageOffMain(AMUIKitViewController *vc, AMUIKitNode *n,
                                     UIImageView *iv, NSString *assetKey, BOOL tryNamed) {
   int64_t hit = applyCachedPhoto(iv, assetKey, tryNamed, NO);
@@ -896,8 +867,7 @@ static void fetchRemoteImage(AMUIKitViewController *vc, AMUIKitNode *n, UIImageV
 static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s, uint16_t z) {
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *n = N(vc, id);
-  if (!n)
-    return AM_ERR_INVALID;
+  if (!n) return AM_ERR_INVALID;
   NSString *x = S(s, z);
   /* (b, bl) = the UTF-8 bytes of x for the leaf routes: S() drops one leading BOM, and invalid UTF-8 decodes to @"". */
   int bom = z >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF ? 3 : 0;
@@ -907,8 +877,10 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s, uint16_t z
     int64_t ts = am_uikit_s_view_slot(n.kind, 0, 3); /* Typed Alien-S applyFont targets: 1 button, 2 label, 3 field */
     UILabel *lb = ts == 2 ? (UILabel *)n.view : nil;
     UIButton *btn = ts == 1 ? (UIButton *)n.view : nil;
-    if (lb && ![lb.text isEqualToString:x]) /* a nil text never equals x */
+    if (lb && ![lb.text isEqualToString:x]) {
       lb.text = x;
+      if (n.parent.children.count == 1) syncAccessibility(n.parent);
+    }
     if (btn && ![[btn titleForState:UIControlStateNormal] isEqualToString:x])
       [UIView performWithoutAnimation:^{
         [btn setTitle:x forState:UIControlStateNormal];
@@ -924,14 +896,12 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s, uint16_t z
     if (!((UIImageView *)n.view).image)
       showPlaceholder(vc, n, (UIImageView *)n.view);
   } else if ((p == AM_PROP_ASSET_ID || p == AM_PROP_IMAGE_URI) && n.kind == AM_VIEW_IMAGE) {
-    /* Every source write cancels the remote fetch and bumps the request generation, so any in-flight bundled asset or
-     * placeholder decode / apply goes stale, also when an empty URI keeps an icon. */
+    /* Invalidate even a placeholder decode when an empty URI keeps an icon. */
     uint64_t reqGen = cancelImageLoad(vc, n);
     BOOL uri = p == AM_PROP_IMAGE_URI;
     int64_t f = (uri ? 1 : 0) | (n.isIcon ? 2 : 0) | (uri && am_ios_valid_image_uri(b, bl) ? 4 : 0) |
                 (PS_HAS(n, AM_PROP_IMAGE_FIT) ? 8 : 0);
-    /* Typed Alien-S route: 0 keep, 1 icon, 2 / 3 bundled asset (2 tries imageNamed), 4 placeholder, 5 https fetch |
-     * 8 set the content mode (bits 4..5) and clip unless an icon | key offset << 8 (icon name / bundle key). */
+    /* route | set mode << 3 | mode << 4 | ASCII key offset << 8 */
     int64_t r = am_uikit_s_img_src(b, bl, f, PS_VAL(n, AM_PROP_IMAGE_FIT));
     if (r <= 0)
       return AM_OK;
@@ -939,6 +909,7 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s, uint16_t z
     uint16_t off = (uint16_t)(r >> 8);
     NSString *key = off ? [x substringFromIndex:off] : x; /* ASCII icon: / bundle:// prefix: off bytes == off units */
     n.isIcon = (r & 7) == 1;
+    if (n->_label) syncAccessibility(n);
     if ((r & 8) && iv.contentMode != (UIViewContentMode)((r >> 4) & 3))
       iv.contentMode = (UIViewContentMode)((r >> 4) & 3);
     if ((r & 8) && iv.clipsToBounds == n.isIcon)
@@ -963,22 +934,24 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s, uint16_t z
       fetchRemoteImage(vc, n, iv, x, reqGen);
       break;
     }
-  } else if (p == AM_PROP_A11Y_LABEL)
-    n.view.accessibilityLabel = x;
-  else if (p == AM_PROP_A11Y_ROLE) {
+  } else if (p == AM_PROP_A11Y_LABEL) {
+    n->_label = x.length ? x : nil;
+    syncAccessibility(n);
+  } else if (p == AM_PROP_A11Y_ROLE) {
+    n->_role = 0;
     if ([x hasPrefix:@"chrome:"]) {
       applyChromeRole(vc, n, x, b, bl);
     } else {
       clearChromeRole(vc, n);
-      const UIAccessibilityTraits rt[7] = {UIAccessibilityTraitNone, UIAccessibilityTraitButton,
+      const UIAccessibilityTraits rt[] = {UIAccessibilityTraitNone, UIAccessibilityTraitButton,
           UIAccessibilityTraitImage, UIAccessibilityTraitHeader, UIAccessibilityTraitLink,
-          UIAccessibilityTraitStaticText, UIAccessibilityTraitUpdatesFrequently};
+          UIAccessibilityTraitStaticText, UIAccessibilityTraitUpdatesFrequently, UIAccessibilityTraitSearchField};
       int64_t row = am_uikit_s_a11y_role(b, bl); /* ASCII 4..11 B roles only */
-      setTraits(n.view, rt[row], PS_VAL(n, AM_PROP_A11Y_TRAITS), 0);
+      n->_role = rt[row];
     }
-  }
-  else if (p == AM_PROP_TEST_ID)
-    n.view.accessibilityIdentifier = x;
+    syncAccessibility(n);
+  } else if (p == AM_PROP_TEST_ID)
+    n.view.accessibilityIdentifier = x.length ? x : nil;
   else if (p == AM_PROP_NATIVE_KIND && n.kind == AM_VIEW_NATIVE) {
     n.nativeKind = x;
     mountNativeHostedViewIfReady(vc, n);
@@ -1008,11 +981,12 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *n = N(vc, id);
   if (!n || ev > AM_EV_KIND_MAX_UI || !am_profile_event_bindable(AM_PROFILE_UI_V1, n.kind, ev)) return AM_ERR_INVALID;
-  n->_handlers[ev] = hd;
-  (void)ep; /* the reconciler checks every event's view epoch (am_ios_s_event_op); no per-binding copy */
-  /* Control action or slot | count << 4 | class << 8 | peer + 1 << 12 | 0x10000 peer waits. */
-  double gc[7]; /* taps, long-press duration and movement, four swipe directions */
+  (void)ep;
+  double gc[7];
   int64_t gb = am_uikit_s_bind(ev, n.kind, hd, n->_ps, ev == AM_EV_REFRESH && n.refreshControl, gc);
+  n->_handlers[ev] = hd;
+  if (hd && (ev != AM_EV_TAP || gb > 0)) n->_bindings |= 1U << ev;
+  else n->_bindings &= ~(1U << ev);
   if (gb == 1)
     (void)am_uikit_s_list_state(n->_ls, 1, NULL, (int64_t)incarnation, gen, jump);
   else if (gb == 2 || gb == 3) {
@@ -1054,6 +1028,8 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
       n->_gr[s] = g;
     }
   }
+  syncAccessibility(n);
+  if (gb == 5) focusIfDesired(vc, n, NO);
   return AM_OK;
 }
 static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
@@ -1078,8 +1054,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
     _displayScaleQ4 = AM_SCALE_Q4_MIN;
     _measureAttrCache = newCache(128, @"com.alien.touch.ui_measure.attrs"); /* a few dozen font variants at most */
     _measureSizeCache = newCache(256, @"com.alien.touch.ui_measure.sizes");
-    for (int k = AMP_LABEL; k <= AMP_BOX; ++k)
-      _pools[k] = [NSMutableArray arrayWithCapacity:64];
+    for (int k = AMP_LABEL; k <= AMP_BOX; ++k) _pools[k] = [NSMutableArray arrayWithCapacity:64];
     AMUIKitOps o = am_uikit_host_ops();
     _alienHost = am_ios_host_create_with_config_profile(profile, mask, &o, (__bridge void *)self,
                                                         cfg ? cfg : &AM_SLAB_MAX);
@@ -1101,9 +1076,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 - (BOOL)handleDeepLinkURL:(NSURL *)url {
   NSString *host = url.host; /* nil for a nil url; a nil allowlist admits no host */
   if (!_alienHost || !host || ![_allowedDeepLinkHostSet containsObject:host]) return NO;
-  /* Validate raw absoluteString so NSURL.path cannot percent-decode or canonicalize (sec. A.5.4): the Alien-S route
-   * admits only "https://" + the exact allowlisted host (no ?#%@:\ after it) and returns the path offset (0: "/").
-   * O(1) gate before UTF-8: the route is <= 2048 UTF-8 B (>= its UTF-16 units). */
+  /* Bound UTF-16 units before UTF-8 conversion. NSURL.path would decode the route. */
   NSString *raw = url.absoluteString;
   NSData *rd = raw.length <= 8U + 2048U + host.length ? [raw dataUsingEncoding:NSUTF8StringEncoding] : nil;
   const uint8_t *rb = rd.bytes;
@@ -1122,9 +1095,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
                         update:(AMNativeViewUpdateBlock)updateBlock destroy:(AMNativeViewDestroyBlock)destroyBlock {
   if (!kind.length || !createBlock) return;
   AMUIKitNativeFactory *f = [AMUIKitNativeFactory new];
-  f.createBlock = createBlock;
-  f.updateBlock = updateBlock;
-  f.destroyBlock = destroyBlock;
+  f.createBlock = createBlock; f.updateBlock = updateBlock; f.destroyBlock = destroyBlock;
   _nativeViewFactories[kind] = f;
 }
 - (void)registerNativeEffectService:(NSString *)serviceId handler:(AMNativeEffectHandlerBlock)handler {
@@ -1160,7 +1131,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
       }];
       return;
     }
-    AMUIKitViewController *strongSelf = weakSelf; /* alive: dispatchCommittedEffects runs this handler */
+    AMUIKitViewController *strongSelf = weakSelf;
     NSMutableArray *items = [NSMutableArray new];
     if (args.has_text) [items addObject:S(args.text, (uint16_t)args.text_len)]; /* validated UTF-8 */
     if (args.has_url) {
@@ -1170,9 +1141,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
     UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:items
                                                                        applicationActivities:nil];
     avc.completionWithItemsHandler = ^(UIActivityType at, BOOL completed, NSArray *ri, NSError *e2) {
-      (void)at;
-      (void)ri;
-      (void)e2;
+      (void)at; (void)ri; (void)e2;
       done(completed ? AM_OK : AM_ERR_CANCELLED, @"");
     };
     UIPopoverPresentationController *pop = avc.popoverPresentationController;
@@ -1187,20 +1156,70 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   for (NSString *svc in @[ @"native.clipboard", @"native.open_url", @"native.share" ])
     [self registerNativeEffectService:svc handler:h];
 }
+/* Ack each snapshot before callbacks. Queue nested batches FIFO without recursing or blocking the next commit. */
 - (void)dispatchCommittedEffects {
   const uint8_t *ef = NULL;
   uint32_t len = 0;
-  if (am_ios_host_read_effects(_alienHost, &ef, &len) != AM_OK || len <= AM_AMEF_HDR_SIZE)
-    return;
+  if (am_ios_host_read_effects(_alienHost, &ef, &len) != AM_OK || !ef || !len) return;
   NSData *copy = [NSData dataWithBytes:ef length:len];
-  if (am_ios_host_ack_effects(_alienHost) != AM_OK) return;
-  const uint8_t *b = (const uint8_t *)copy.bytes;
-  int64_t ec[7] = {0}; /* Alien-S cursor: pos (0 = AMEF header), eid, payload, svc len, plen, records left, epoch */
+  if (!copy || am_ios_host_ack_effects(_alienHost) != AM_OK || len <= AM_AMEF_HDR_SIZE) return;
+  __weak AMUIKitViewController *owner = self;
+  dispatch_block_t run = ^{
+    AMUIKitViewController *vc = owner;
+    if (!vc) return;
+    @try { [vc dispatchBatch:copy]; } @finally { --vc->_effectBatches; }
+  };
+  if (++_effectBatches == 1) run();
+  else dispatch_async(dispatch_get_main_queue(), run);
+}
+/* A reentrant turn needs a queue hop with owned bytes. Only a failed turn needs quarantine. */
+static void deliverReceipt(AMUIKitViewController *vc, int kind, uint32_t eid, uint32_t epoch,
+                           int32_t status, NSData *data, uint16_t len, int flags, unsigned retries) {
+  AmIosHost *h = vc.alienHost;
+  while (h && epoch == am_app_committed_code_epoch(am_ios_host_app(h))) {
+    int rc;
+    if (!flags && kind == AM_EV_EFFECT_RESULT)
+      rc = am_ios_host_send_effect_result(h, eid, status, epoch, data.bytes, len, 0);
+    else {
+      uint8_t ev[AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE];
+      int64_t hdr[] = {flags, am_ios_host_view_epoch(h), am_ios_host_frame_seq(h), 1};
+      int64_t rec[] = {kind, 0, 0, 0, 0, eid, 0, epoch, 0, 0};
+      if (am_ios_s_amev_write(ev, sizeof ev, NULL, 0, hdr, rec) != sizeof ev) return;
+      rc = am_ios_host_step_raw(h, ev, sizeof ev);
+    }
+    if (rc == AM_ERR_BUSY) {
+      __weak AMUIKitViewController *owner = vc;
+      if (retries) dispatch_async(dispatch_get_main_queue(), ^{
+        deliverReceipt(owner, kind, eid, epoch, status, data, len, flags, retries - 1);
+      });
+      return;
+    }
+    if (rc == AM_OK || flags) { [vc dispatchCommittedEffects]; return; }
+    flags = AM_EV_FLAG_QUARANTINE_ASYNC;
+  }
+}
+- (void)dispatchBatch:(NSData *)copy {
+  const uint8_t *b = copy.bytes;
+  int64_t ec[7] = {0}, er;
   __weak AMUIKitViewController *weakSelf = self;
-  int64_t er;
   while ((er = am_uikit_s_amef_next(b, (int64_t)copy.length, ec)) >= 0) {
-    if (er == 0) continue;
+    if (!er) continue;
     uint32_t eid = (uint32_t)ec[1], codeEpoch = (uint32_t)ec[6];
+    if (codeEpoch != am_app_committed_code_epoch(am_ios_host_app(_alienHost))) break;
+    if (er == 2 || er == 4) { /* HTTP / storage are unsupported, but their pending slot needs a receipt. */
+      int32_t deny = er == 4 ? AM_ERR_POLICY_DENIED : 0;
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ec[3] * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        deliverReceipt(weakSelf, deny ? AM_EV_EFFECT_RESULT : AM_EV_TIMER, eid, codeEpoch, deny, nil, 0, 0, 3);
+      });
+      continue;
+    }
+    if (er == 3) {
+      const UIImpactFeedbackStyle styles[] = {UIImpactFeedbackStyleLight, UIImpactFeedbackStyleMedium,
+                                             UIImpactFeedbackStyleHeavy};
+      if (ec[3] == 3) [[UISelectionFeedbackGenerator new] selectionChanged];
+      else [[[UIImpactFeedbackGenerator alloc] initWithStyle:styles[ec[3]]] impactOccurred];
+      continue;
+    }
     const uint8_t *p = b + ec[2];
     NSUInteger lf = (NSUInteger)ec[3], plen = (NSUInteger)ec[4];
     NSString *svc = [[NSString alloc] initWithBytes:p length:lf encoding:NSUTF8StringEncoding];
@@ -1211,15 +1230,18 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
       onMain(^{
         if (completed) return;
         completed = YES;
-        AMUIKitViewController *strongSelf = weakSelf;
-        NSData *dd = [(detail ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
-        uint16_t dlen = (uint16_t)am_uikit_s_utf8_clamp(dd.bytes, (int64_t)dd.length, UINT16_MAX);
-        (void)am_ios_host_send_effect_result(strongSelf.alienHost, eid, status, codeEpoch, dd.bytes, dlen, 0);
+        NSData *d = [detail dataUsingEncoding:NSUTF8StringEncoding];
+        uint16_t len = (uint16_t)am_uikit_s_utf8_clamp(d.bytes, (int64_t)d.length, UINT16_MAX);
+        deliverReceipt(weakSelf, AM_EV_EFFECT_RESULT, eid, codeEpoch, status, d, len, 0, 3);
       });
     };
-    if (h) h(eid, svc, body ?: @"", done);
-    else done(AM_ERR_POLICY_DENIED, @"unregistered service");
+    if (h) h(eid, svc, body ?: @"", done); else done(AM_ERR_POLICY_DENIED, @"unregistered service");
   }
+}
+- (void)textFieldDidBeginEditing:(UITextField *)field { (void)field; _pendingFocus = nil; }
+- (void)viewDidAppear:(BOOL)animated {
+  [super viewDidAppear:animated];
+  focusIfDesired(self, _pendingFocus, NO);
 }
 - (void)viewDidLoad {
   [super viewDidLoad];
@@ -1231,7 +1253,6 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 }
 #ifndef ALIEN_TOUCH_AOT_ONLY
 - (int)loadBytecodeData:(NSData *)d {
-  /* NULL host: AM_ERR_INVALID; else off the owner thread: AM_ERR_THREAD; else an empty module: AM_ERR_INVALID. */
   return am_ios_host_load_bytecode(_alienHost, d.bytes, d.length);
 }
 #endif
@@ -1300,15 +1321,9 @@ static int reloadBytes(AMUIKitViewController *vc, NSData *d, int (^load)(void)) 
   [_devErrorHudLabel removeFromSuperview];
   _devErrorHudLabel = nil;
 }
-- (int)startGestureTape {
-  return am_ios_host_tape_start(_alienHost);
-}
-- (void)stopGestureTape {
-  (void)am_ios_host_tape_stop(_alienHost);
-}
-- (uint32_t)gestureTapeCount {
-  return am_ios_host_tape_count(_alienHost);
-}
+- (int)startGestureTape { return am_ios_host_tape_start(_alienHost); }
+- (void)stopGestureTape { (void)am_ios_host_tape_stop(_alienHost); }
+- (uint32_t)gestureTapeCount { return am_ios_host_tape_count(_alienHost); }
 - (int)hotReloadReplayTapeWithBytecodeData:(NSData *)d flags:(uint32_t)flags {
   if (!_alienHost || !d.length) return AM_ERR_INVALID;
   AmTapeReplayReport rep = {.failed_turn_idx = -1};
@@ -1339,8 +1354,7 @@ static int reloadBytes(AMUIKitViewController *vc, NSData *d, int (^load)(void)) 
 - (int)sendViewportRequestReset:(BOOL)reset {
   assertMain(@"Alien viewport");
   UIView *view = self.viewIfLoaded;
-  if (!_alienHost || !view.window || view.bounds.size.width <= 0)
-    return AM_ERR_INVALID;
+  if (!_alienHost || !view.window || view.bounds.size.width <= 0) return AM_ERR_INVALID;
   UIEdgeInsets x = view.safeAreaInsets;
   /* Typed Alien-S batch Q4: {width, height, top, bottom, left, right, keyboard, display scale}. */
   const double pts[8] = {view.bounds.size.width, view.bounds.size.height, x.top, x.bottom, x.left, x.right,
@@ -1348,37 +1362,31 @@ static int reloadBytes(AMUIKitViewController *vc, NSData *d, int (^load)(void)) 
   int32_t q[8] = {0};
   (void)am_uikit_s_q4_vec(pts, (uint32_t *)(void *)q, 8);
   _displayScaleQ4 = MAX(AM_SCALE_Q4_MIN, q[7]);
-  if (_uiProfile == AM_PROFILE_WAVE3_V1) {
-    int rc = am_ios_host_send_viewport_insets(_alienHost, q[0], q[1], q[2], q[3], q[4], q[5], q[6], _displayScaleQ4,
-                                              reset, 0);
-    if (rc == AM_OK) (void)am_ios_host_drain_deep_link(_alienHost, 0);
-    return rc;
-  }
-  return (reset ? am_ios_host_send_viewport_reset : am_ios_host_send_viewport)(_alienHost, q[0], q[1], q[2], q[3],
-                                                                               _displayScaleQ4);
+  BOOL insets = _uiProfile == AM_PROFILE_WAVE3_V1;
+  int rc = insets ? am_ios_host_send_viewport_insets(_alienHost, q[0], q[1], q[2], q[3], q[4], q[5], q[6],
+                                                    _displayScaleQ4, reset, 0)
+                  : (reset ? am_ios_host_send_viewport_reset : am_ios_host_send_viewport)(
+                        _alienHost, q[0], q[1], q[2], q[3], _displayScaleQ4);
+  [self dispatchCommittedEffects];
+  if (insets && rc == AM_OK && am_ios_host_drain_deep_link(_alienHost, 0) == AM_OK) [self dispatchCommittedEffects];
+  return rc;
 }
 - (void)viewDidLayoutSubviews {
   [super viewDidLayoutSubviews];
   int r = [self sendViewportRequestReset:NO];
-  if (r != AM_OK && r != AM_ERR_INVALID)
-    NSLog(@"Alien viewport: %d", r);
+  if (r != AM_OK && r != AM_ERR_INVALID) NSLog(@"Alien viewport: %d", r);
 }
 - (void)contentSizeCategoryDidChange:(NSNotification *)notification {
   (void)notification;
   assertMain(@"Dynamic Type");
-  /* Every scaled font changes: flush the attribute bags (pre-scaled UIFont) before applyFont and ui_measure. */
   [_measureAttrCache removeAllObjects];
   [_measureSizeCache removeAllObjects];
-  /* A Dynamic Type event ends any style transition: clear a stuck themeSwitching latch (e.g. a zombie VC). */
   _themeSwitching = NO;
   AMUIKitNode *n;
-  for (uint32_t i = 0; (n = node_map_next(&_nodes, &i));)
-    applyFont(self, n);
+  for (uint32_t i = 0; (n = node_map_next(&_nodes, &i));) applyFont(self, n);
   int r = am_ios_host_invalidate_measure_env(_alienHost);
-  if (r == AM_OK)
-    r = [self sendViewportRequestReset:YES];
-  if (r != AM_OK)
-    NSLog(@"Alien Dynamic Type reset: %d", r);
+  if (r == AM_OK) r = [self sendViewportRequestReset:YES];
+  if (r != AM_OK) NSLog(@"Alien Dynamic Type reset: %d", r);
 }
 /* Typed Alien-S press feedback (phase 0 touch down, 1 touch up, 2 tap pop): alpha, immediate and animated scale. */
 static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase) {
@@ -1400,14 +1408,9 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase) {
     [UIView animateWithDuration:o[3] delay:0 options:opt | UIViewAnimationOptionCurveEaseOut
                      animations:^{ v.transform = t; } completion:nil];
 }
-- (void)buttonTouchDown:(UIButton *)b {
-  pressFeedback(b, nodeForView(self, b), 0);
-}
-- (void)buttonTouchUp:(UIButton *)b {
-  pressFeedback(b, nodeForView(self, b), 1);
-}
-/* Every n->_gr recognizer slot (0 tap .. 8 swipe), the button TouchUpInside target and the UIRefreshControl fire
- * here: the Typed Alien-S plan returns handler << 24 | tap pop << 16 | AM_EV_* and quantized event args q. */
+- (void)buttonTouchDown:(UIButton *)b { pressFeedback(b, nodeForView(self, b), 0); }
+- (void)buttonTouchUp:(UIButton *)b { pressFeedback(b, nodeForView(self, b), 1); }
+/* Gesture plan: handler << 24 | tap pop << 16 | event. */
 - (void)touchFired:(id)sender {
   assertMain(@"Alien touch");
   UIGestureRecognizer *g = [sender isKindOfClass:UIGestureRecognizer.class] ? (UIGestureRecognizer *)sender : nil;
@@ -1428,10 +1431,7 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase) {
   int32_t q[4]; /* AM_EV_* record args a0, a1, a2, a4 */
   int64_t ev = am_uikit_s_bound_fire(k, g.state, gv, (uint32_t *)(void *)q, n->_handlers);
   n->_pinchStartScale = gv[7]; /* a pinch begin captures the clamped start scale */
-  if (!ev) {
-    [rc endRefreshing];
-    return;
-  }
+  if (!ev) { [rc endRefreshing]; return; }
   (void)am_ios_host_send_gesture(_alienHost, (uint8_t)ev, n.nodeId, (uint32_t)(ev >> 24), viewEpoch(self), q, 0);
   [self dispatchCommittedEffects];
   if ((ev & 0x10000) && N(self, n.nodeId) == n && n.view == tapped) pressFeedback(tapped, n, 2);
@@ -1465,14 +1465,13 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase) {
     rc = am_ios_host_send_text_change(_alienHost, n.nodeId, hd, viewEpoch(self), (uint32_t)rev,
                                       d.bytes, (uint16_t)d.length, 0);
   }
-  if (N(self, n.nodeId) != n) return; /* The edit remounted the field, or Pass 2 reset the host. */
   if (rc == AM_OK) {
-    /* An accepted edit need not echo TEXT/TEXT_REV in the patch. */
-    n.committedText = f.text ?: @"";
+    if (N(self, n.nodeId) == n) n.committedText = f.text ?: @"";
     [self dispatchCommittedEffects];
     return;
   }
-  n->_tx[0] = oldRev; /* rejected, oversized (0) or rollover (-1) edit: restore the committed text */
+  if (N(self, n.nodeId) != n) return;
+  n->_tx[0] = oldRev;
   withSuppressedCallbacks(self, ^{ f.text = n.committedText ?: @""; });
   if (rev < 0 && (rc = [self sendViewportRequestReset:YES]) != AM_OK)
     NSLog(@"Alien text revision reset: %d", rc);
@@ -1492,18 +1491,15 @@ static bool pendingScroll(AmIosHost *host, uint32_t node, int64_t *y) {
   int32_t h = q4(s.bounds.size.height);
   if (n.kind == AM_VIEW_LAZY_LIST && (n->_ls[AML_PARKED] || h <= 0)) return;
   if (!retry) y = am_uikit_s_list_state(n->_ls, 6, NULL, q4(s.contentOffset.y), 0, 0);
-  /* Typed Alien-S: per-epoch seq (rollover -> viewport reset), _scrollSt[2] = clamp(y, 0, max(0, content - h)). */
   uint32_t ep = viewEpoch(self);
   int64_t seq = am_uikit_s_scroll_sample(_scrollSt, ep, y, n->_ls[AML_CONTENT_H], h);
-  if (seq < 0) {
-    (void)[self sendViewportRequestReset:YES];
-    return;
-  }
+  if (seq < 0) { (void)[self sendViewportRequestReset:YES]; return; }
   /* Lazy windows still need scroll samples when there is no app handler. */
   int rc = am_ios_host_send_scroll_provenance(_alienHost, n.nodeId, n->_handlers[AM_EV_SCROLL], ep,
       (uint64_t)n->_ls[AML_INC], (uint32_t)n->_ls[AML_GEN], (uint32_t)n->_ls[AML_JUMP], (uint32_t)seq,
       _scrollSt[2], h, 0, 0);
-  if (rc == AM_ERR_BUSY || N(self, n.nodeId) != n) return; /* In-flight patch or reset owns this view. */
+  if (rc == AM_OK) [self dispatchCommittedEffects];
+  if (rc == AM_ERR_BUSY || N(self, n.nodeId) != n) return;
   if (rc != AM_OK) snapScroll(self, n, s, n->_ls[AML_COMMITTED], NULL);
   else if (!pendingScroll(_alienHost, n.nodeId, NULL)) /* Re-read the native offset after a possible jump. */
     (void)am_uikit_s_list_state(n->_ls, 5, NULL, q4(s.contentOffset.y), q4(s.bounds.size.height), 0);

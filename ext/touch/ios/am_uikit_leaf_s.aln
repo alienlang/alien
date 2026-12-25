@@ -195,10 +195,37 @@
   (return (bit-or (bit-or (at b off) (shl (at b (+ off 1)) 8))
                   (bit-or (shl (at b (+ off 2)) 16) (shl (at b (+ off 3)) 24)))))
 
-;; AMEF record cursor: cur[7] = {in/out pos, eid, payload pos, service len, payload len, records left, code epoch};
+;; Match TouchKit: trim JSON whitespace, accept up to eight decimal digits, clamp at one day.
+;; Invalid timers still need an asynchronous zero-delay receipt to retire their pending id.
+(def- am_uikit_timer_ms ((b (slice u8)) (p i64) (n i64)) -> i64
+  (let ((i i64 0) (digits i64 0) (ms i64 0) (tail i64 0))
+    (while (< i n)
+      (let ((c i64 (at b (+ p i))))
+        (cond
+          ((or (= c 32) (= c 9) (= c 10) (= c 13)) (if (> digits 0) (set! tail 1)))
+          ((or (!= tail 0) (< c 48) (> c 57) (>= digits 8)) (return 0))
+          (t (set! digits (+ digits 1)) (set! ms (+ (* ms 10) (- c 48))))))
+      (set! i (+ i 1)))
+    (return (if (> ms 86400000) 86400000 ms))))
+
+;; Exact ASCII styles: light (also the TouchKit fallback), medium, heavy, selection.
+(def- am_uikit_haptic ((b (slice u8)) (p i64) (n i64)) -> i64
+  (if (and (!= n 5) (!= n 6) (!= n 9)) (return 0))
+  (let ((i i64 0) (word i64 0))
+    (while (and (< i n) (< i 8))
+      (set! word (bit-or word (shl (at b (+ p i)) (* 8 i))))
+      (set! i (+ i 1)))
+    (cond
+      ((and (= n 6) (= word 120351046788461)) (return 1))
+      ((and (= n 5) (= word 521677137256)) (return 2))
+      ((and (= n 9) (= word 8028075781016806771) (= (at b (+ p 8)) 110)) (return 3))
+      (t (return 0)))))
+
+;; AMEF record cursor: cur[7] = {in/out pos, eid, payload pos, argument, payload len, records left, code epoch};
 ;; pos 0 first reads the 16 B AMEF header (records left = u32 count at +12, code epoch = u32 at +8, pos 16). Each call
 ;; spends one record of the count; record = u32 eid, u8 kind, u8 pad, u16 plen (LE). Returns 1 for AM_EFF_NATIVE (6)
-;; with a "svc\nbody" LF, 0 skip, -1 end (no record left) / truncated.
+;; with a "svc\nbody" LF (argument = service length), 2 timer (ms), 3 haptic (style), 4 unsupported HTTP / storage
+;; (argument 0; the host denies it), 0 skip, -1 end / truncated.
 (def am_uikit_s_amef_next ((b (slice u8)) (cur (ptr i64 mut))) -> i64
   (if (or (slice-null? b) (ptr-null? cur)) (return -1))
   (let ((n i64 (len b)) (pos i64 (ptr-load-i64 cur 0)) (lf i64 0))
@@ -211,7 +238,7 @@
         (set! pos 16)))
     (if (<= (ptr-load-i64 cur 5) 0) (return -1))
     (ptr-put-i64! cur 5 (- (ptr-load-i64 cur 5) 1))
-    (if (or (< pos 0) (> pos n) (> 8 (- n pos))) (return -1))
+    (if (or (< pos 16) (> pos n) (> 8 (- n pos))) (return -1))
     (let* ((eid i64 (call-leaf am_uikit_rd_u32 b pos))
            (kind i64 (at b (+ pos 4)))
            (plen i64 (bit-or (at b (+ pos 6)) (shl (at b (+ pos 7)) 8)))
@@ -221,6 +248,12 @@
       (ptr-put-i64! cur 1 eid)
       (ptr-put-i64! cur 2 p)
       (ptr-put-i64! cur 4 plen)
+      (if (= kind 1)
+        (progn (ptr-put-i64! cur 3 (call-leaf am_uikit_timer_ms b p plen)) (return 2)))
+      (if (= kind 3)
+        (progn (ptr-put-i64! cur 3 (call-leaf am_uikit_haptic b p plen)) (return 3)))
+      (if (or (= kind 4) (= kind 5))
+        (progn (ptr-put-i64! cur 3 0) (return 4)))
       (if (!= kind 6) (return 0))
       (while (and (< lf plen) (!= (at b (+ p lf)) 10)) (set! lf (+ lf 1)))
       (ptr-put-i64! cur 3 lf)
@@ -304,7 +337,7 @@
     (return (bit-and (+ base 2) 4294967294))))
 
 ;; Non-chrome `a11y_role` -> trait row: 1 button, 2 image, 3 header, 4 link, 5 text, 6 progress/progressbar
-;; (UIAccessibilityTraitUpdatesFrequently), 0 none. NULL or > 11 bytes -> 0. Words are little-endian ASCII.
+;; (UpdatesFrequently), 7 search, 0 none. NULL or > 11 bytes -> 0. Words are little-endian ASCII.
 (def am_uikit_s_a11y_role ((s (slice u8))) -> i64
   (let ((n i64 (len s)) (w0 i64 0) (w1 i64 0) (i i64 0))
     (if (or (slice-null? s) (< n 4) (> n 11)) (return 0))
@@ -321,7 +354,21 @@
       ((and (= n 4) (= w0 1954047348)) (return 5))
       ((and (= n 8) (= w0 8319104478719472240)) (return 6))
       ((and (= n 11) (= w0 8319104478719472240) (= w1 7496034)) (return 6))
+      ((and (= n 6) (= w0 114776330036595)) (return 7))
       (t (return 0)))))
+
+;; Bit 0: VoiceOver stop. Bit 1: protect this subtree from grouping by an ancestor. Semantic 1 is a passive
+;; icon label, 2 an independent name, 3 a role without a name. Binding bit 2 requires a UIKit tap route.
+(def am_uikit_s_element ((kind i64) (mask i64) (children i64) (has_interactive_child i64)
+                        (semantic i64) (bindings i64)) -> i64
+  (if (!= (bit-and mask 4) 0) (return 0))
+  (if (or (!= has_interactive_child 0) (= kind 8) (= kind 9) (= kind 12)) (return 2))
+  (if (or (= kind 5) (= kind 6) (= kind 10)) (return 3))
+  (if (!= (bit-and bindings 4) 0)
+    (return (if (or (= children 0) (= semantic 1) (= semantic 2)) 3 2)))
+  (let ((active i64 (if (or (!= bindings 0) (>= semantic 2) (!= (bit-and mask 3) 0)) 2 0)))
+    (if (and (= children 0) (or (= kind 4) (!= semantic 0))) (return (+ active 1)))
+    (return active)))
 
 ;; UIAccessibilityTraits header/selected merge (trait bits passed by the caller: UIKit exports them as variables).
 ;; mode 0 ORs mask bit 0 -> hdr, bit 1 -> sel; mode 1 sets or clears each in that order. Returns the new traits.
