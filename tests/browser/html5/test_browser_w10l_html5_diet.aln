@@ -1,0 +1,364 @@
+;;; tests/browser/html5/test_browser_w10l_html5_diet.aln -- Golden differential suite for the HTML5 reference decoders, the parser's
+;;; fast path and the event-loop timer heap. The digests were recorded from the implementation these modules had before their
+;;; numeric decoder, short-tail matcher, cold reference step, name scan, attribute retry and heap storage were rewritten.
+;;; Group 1 covers all 2,125 named references through every decoder; the exact checks require both parsers to agree.
+;;; Compile & run:
+;;;   ./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/html5/test_browser_w10l_html5_diet.aln --bin /tmp/tw10l && /tmp/tw10l --call main
+
+(import result :as res)
+(import html5 :as h5)
+(import html5_dom :as d)
+(import html5_ent :as ent)
+(import browser.limits :as lim)
+(import browser.js_vm :as js)
+(import browser.js_sched_v18 :as sch)
+
+;; Fold a signed integer into a 32-bit FNV-1a digest (low and high halves).
+(def- dg ((h i64) (v i64)) -> i64
+  (let ((a (fxand (fx* (fxxor h (fxand v 4294967295)) 16777619) 4294967295)))
+    (fxand (fx* (fxxor a (fxand (fxshr v 32) 268435455)) 16777619) 4294967295)))
+(def- dg-bytes ((h i64) (s str) (i i64)) -> i64
+  (if (fx>= i (len s)) h (dg-bytes (fxand (fx* (fxxor h (byte s i)) 16777619) 4294967295) s (fx+ i 1))))
+(def- dg-str ((h i64) (s str)) -> i64 (dg-bytes (dg h (len s)) s 0))
+
+;; Repeat s k times.
+(def- rep ((sb !strbuf) (s str) (k i64)) -> !strbuf (if (fx<= k 0) sb (rep (strbuf-push-str! sb s) s (fx- k 1))))
+(def- reps ((s str) (k i64)) -> str (strbuf-to-str (rep (strbuf-new (fx+ 16 (fx* (len s) k))) s k)))
+
+;; Every named reference of the WHATWG table in byte order.
+(def- names-1 () -> str
+  "AElig AMP Aacute Abreve Acirc Acy Afr Agrave Alpha Amacr And Aogon Aopf ApplyFunction Aring Ascr Assign Atilde Auml Backslash Barv Barwed Bcy Because
+     Bernoullis Beta Bfr Bopf Breve Bscr Bumpeq CHcy COPY Cacute Cap CapitalDifferentialD Cayleys Ccaron Ccedil Ccirc Cconint Cdot Cedilla CenterDot Cfr
+     Chi CircleDot CircleMinus CirclePlus CircleTimes ClockwiseContourIntegral CloseCurlyDoubleQuote CloseCurlyQuote Colon Colone Congruent Conint
+     ContourIntegral Copf Coproduct CounterClockwiseContourIntegral Cross Cscr Cup CupCap DD DDotrahd DJcy DScy DZcy Dagger Darr Dashv Dcaron Dcy Del Delta
+     Dfr DiacriticalAcute DiacriticalDot DiacriticalDoubleAcute DiacriticalGrave DiacriticalTilde Diamond DifferentialD Dopf Dot DotDot DotEqual
+     DoubleContourIntegral DoubleDot DoubleDownArrow DoubleLeftArrow DoubleLeftRightArrow DoubleLeftTee DoubleLongLeftArrow DoubleLongLeftRightArrow
+     DoubleLongRightArrow DoubleRightArrow DoubleRightTee DoubleUpArrow DoubleUpDownArrow DoubleVerticalBar DownArrow DownArrowBar DownArrowUpArrow
+     DownBreve DownLeftRightVector DownLeftTeeVector DownLeftVector DownLeftVectorBar DownRightTeeVector DownRightVector DownRightVectorBar DownTee
+     DownTeeArrow Downarrow Dscr Dstrok ENG ETH Eacute Ecaron Ecirc Ecy Edot Efr Egrave Element Emacr EmptySmallSquare EmptyVerySmallSquare Eogon Eopf
+     Epsilon Equal EqualTilde Equilibrium Escr Esim Eta Euml Exists ExponentialE Fcy Ffr FilledSmallSquare FilledVerySmallSquare Fopf ForAll Fouriertrf
+     Fscr GJcy GT Gamma Gammad Gbreve Gcedil Gcirc Gcy Gdot Gfr Gg Gopf GreaterEqual GreaterEqualLess GreaterFullEqual GreaterGreater GreaterLess
+     GreaterSlantEqual GreaterTilde Gscr Gt HARDcy Hacek Hat Hcirc Hfr HilbertSpace Hopf HorizontalLine Hscr Hstrok HumpDownHump HumpEqual IEcy IJlig IOcy
+     Iacute Icirc Icy Idot Ifr Igrave Im Imacr ImaginaryI Implies Int Integral Intersection InvisibleComma InvisibleTimes Iogon Iopf Iota Iscr Itilde Iukcy
+     Iuml Jcirc Jcy Jfr Jopf Jscr Jsercy Jukcy KHcy KJcy Kappa Kcedil Kcy Kfr Kopf Kscr LJcy LT Lacute Lambda Lang Laplacetrf Larr Lcaron Lcedil Lcy
+     LeftAngleBracket LeftArrow LeftArrowBar LeftArrowRightArrow LeftCeiling LeftDoubleBracket LeftDownTeeVector LeftDownVector LeftDownVectorBar LeftFloor
+     LeftRightArrow LeftRightVector LeftTee LeftTeeArrow LeftTeeVector LeftTriangle LeftTriangleBar LeftTriangleEqual LeftUpDownVector LeftUpTeeVector
+     LeftUpVector LeftUpVectorBar LeftVector LeftVectorBar Leftarrow Leftrightarrow LessEqualGreater LessFullEqual LessGreater LessLess LessSlantEqual
+     LessTilde Lfr Ll Lleftarrow Lmidot LongLeftArrow LongLeftRightArrow LongRightArrow Longleftarrow Longleftrightarrow Longrightarrow Lopf LowerLeftArrow
+     LowerRightArrow Lscr Lsh Lstrok Lt Map Mcy MediumSpace Mellintrf Mfr MinusPlus Mopf Mscr Mu NJcy Nacute Ncaron Ncedil Ncy NegativeMediumSpace
+     NegativeThickSpace NegativeThinSpace NegativeVeryThinSpace NestedGreaterGreater NestedLessLess NewLine Nfr NoBreak NonBreakingSpace Nopf Not
+     NotCongruent NotCupCap NotDoubleVerticalBar NotElement NotEqual NotEqualTilde NotExists NotGreater NotGreaterEqual NotGreaterFullEqual
+     NotGreaterGreater NotGreaterLess NotGreaterSlantEqual NotGreaterTilde NotHumpDownHump NotHumpEqual NotLeftTriangle NotLeftTriangleBar
+     NotLeftTriangleEqual NotLess NotLessEqual NotLessGreater NotLessLess NotLessSlantEqual NotLessTilde NotNestedGreaterGreater NotNestedLessLess
+     NotPrecedes NotPrecedesEqual NotPrecedesSlantEqual NotReverseElement NotRightTriangle NotRightTriangleBar NotRightTriangleEqual NotSquareSubset
+     NotSquareSubsetEqual NotSquareSuperset NotSquareSupersetEqual NotSubset NotSubsetEqual NotSucceeds NotSucceedsEqual NotSucceedsSlantEqual
+     NotSucceedsTilde NotSuperset NotSupersetEqual NotTilde NotTildeEqual NotTildeFullEqual NotTildeTilde NotVerticalBar Nscr Ntilde Nu OElig Oacute Ocirc
+     Ocy Odblac Ofr Ograve Omacr Omega Omicron Oopf OpenCurlyDoubleQuote OpenCurlyQuote Or Oscr Oslash Otilde Otimes Ouml OverBar OverBrace OverBracket
+     OverParenthesis PartialD Pcy Pfr Phi Pi PlusMinus Poincareplane Popf Pr Precedes PrecedesEqual PrecedesSlantEqual PrecedesTilde Prime Product
+     Proportion Proportional Pscr Psi QUOT Qfr Qopf Qscr RBarr REG Racute Rang Rarr Rarrtl Rcaron Rcedil Rcy Re ReverseElement ReverseEquilibrium
+     ReverseUpEquilibrium Rfr Rho RightAngleBracket RightArrow RightArrowBar RightArrowLeftArrow RightCeiling RightDoubleBracket RightDownTeeVector
+     RightDownVector RightDownVectorBar RightFloor RightTee RightTeeArrow RightTeeVector RightTriangle RightTriangleBar RightTriangleEqual
+     RightUpDownVector RightUpTeeVector RightUpVector RightUpVectorBar RightVector RightVectorBar Rightarrow Ropf RoundImplies Rrightarrow Rscr Rsh
+     RuleDelayed SHCHcy SHcy SOFTcy Sacute Sc Scaron Scedil Scirc Scy Sfr ShortDownArrow ShortLeftArrow ShortRightArrow ShortUpArrow Sigma SmallCircle Sopf
+     Sqrt Square SquareIntersection SquareSubset SquareSubsetEqual SquareSuperset SquareSupersetEqual SquareUnion Sscr Star Sub Subset SubsetEqual Succeeds
+     SucceedsEqual SucceedsSlantEqual SucceedsTilde SuchThat Sum Sup Superset SupersetEqual Supset THORN TRADE TSHcy TScy Tab Tau Tcaron Tcedil Tcy Tfr
+     Therefore Theta ThickSpace ThinSpace Tilde TildeEqual TildeFullEqual TildeTilde Topf TripleDot Tscr Tstrok Uacute Uarr Uarrocir Ubrcy Ubreve Ucirc Ucy
+     Udblac Ufr Ugrave Umacr UnderBar UnderBrace UnderBracket UnderParenthesis Union UnionPlus Uogon Uopf UpArrow UpArrowBar UpArrowDownArrow UpDownArrow
+     UpEquilibrium UpTee UpTeeArrow Uparrow Updownarrow UpperLeftArrow UpperRightArrow Upsi Upsilon Uring Uscr Utilde Uuml VDash Vbar Vcy Vdash Vdashl Vee
+     Verbar Vert VerticalBar VerticalLine VerticalSeparator VerticalTilde VeryThinSpace Vfr Vopf Vscr Vvdash Wcirc Wedge Wfr Wopf Wscr Xfr Xi Xopf Xscr
+     YAcy YIcy YUcy Yacute Ycirc Ycy Yfr Yopf Yscr Yuml ZHcy Zacute Zcaron Zcy Zdot ZeroWidthSpace Zeta Zfr Zopf Zscr aacute abreve ac acE acd acirc acute
+     acy aelig af afr agrave alefsym aleph alpha amacr amalg amp and andand andd andslope andv ang ange angle angmsd angmsdaa angmsdab angmsdac angmsdad
+     angmsdae angmsdaf angmsdag angmsdah angrt angrtvb angrtvbd angsph angst angzarr aogon aopf ap apE apacir ape apid apos approx approxeq aring ascr ast
+     asymp asympeq atilde auml awconint awint bNot backcong backepsilon backprime backsim backsimeq barvee barwed barwedge bbrk bbrktbrk bcong bcy bdquo
+     becaus because bemptyv bepsi bernou beta beth between bfr bigcap bigcirc bigcup bigodot bigoplus bigotimes bigsqcup bigstar bigtriangledown
+     bigtriangleup biguplus bigvee bigwedge bkarow blacklozenge blacksquare blacktriangle blacktriangledown blacktriangleleft blacktriangleright blank
+     blk12 blk14 blk34 block bne bnequiv bnot bopf bot bottom bowtie boxDL boxDR boxDl boxDr boxH boxHD boxHU boxHd boxHu boxUL boxUR boxUl boxUr boxV
+     boxVH boxVL boxVR boxVh boxVl boxVr boxbox boxdL boxdR boxdl boxdr boxh boxhD boxhU boxhd boxhu boxminus boxplus boxtimes boxuL boxuR boxul boxur boxv
+     boxvH boxvL boxvR boxvh boxvl boxvr bprime breve brvbar bscr bsemi bsim bsime bsol bsolb bsolhsub bull bullet bump bumpE bumpe bumpeq cacute cap
+     capand capbrcup capcap capcup capdot caps caret caron ccaps ccaron ccedil ccirc ccups ccupssm cdot cedil cemptyv cent centerdot cfr chcy check
+     checkmark chi cir cirE circ circeq circlearrowleft circlearrowright circledR circledS circledast circledcirc circleddash cire cirfnint cirmid cirscir
+     clubs clubsuit colon colone coloneq comma commat comp compfn complement complexes cong congdot conint copf coprod copy copysr crarr cross cscr csub
+     csube csup csupe ctdot cudarrl cudarrr cuepr cuesc cularr cularrp cup cupbrcap cupcap cupcup cupdot cupor cups curarr curarrm curlyeqprec curlyeqsucc
+     curlyvee curlywedge curren curvearrowleft curvearrowright cuvee cuwed cwconint cwint cylcty dArr dHar dagger daleth darr dash dashv dbkarow dblac
+     dcaron dcy dd ddagger ddarr ddotseq deg delta demptyv dfisht dfr dharl dharr diam diamond diamondsuit diams die digamma disin div divide divideontimes
+     divonx djcy dlcorn dlcrop dollar dopf dot doteq doteqdot dotminus dotplus dotsquare doublebarwedge downarrow downdownarrows downharpoonleft
+     downharpoonright drbkarow drcorn drcrop dscr dscy dsol dstrok dtdot dtri dtrif duarr duhar dwangle dzcy dzigrarr eDDot eDot eacute easter ecaron ecir
+     ecirc ecolon ecy edot ee efDot efr eg egrave egs egsdot el elinters ell els elsdot emacr empty emptyset emptyv emsp emsp13 emsp14 eng ensp eogon eopf
+     epar eparsl eplus epsi epsilon epsiv eqcirc eqcolon eqsim eqslantgtr eqslantless equals equest equiv equivDD eqvparsl erDot erarr escr esdot esim eta
+     eth euml euro excl exist expectation exponentiale fallingdotseq fcy female ffilig fflig ffllig ffr filig fjlig flat fllig fltns fnof fopf forall fork
+     forkv fpartint frac12 frac13 frac14 frac15 frac16 frac18 frac23 frac25 frac34 frac35 frac38 frac45 frac56 frac58 frac78 frasl frown fscr gE gEl gacute
+     gamma gammad gap gbreve gcirc gcy gdot ge gel geq geqq geqslant ges gescc gesdot gesdoto gesdotol gesl gesles gfr gg ggg gimel gjcy gl glE gla glj gnE
+     gnap")
+(def- names-2 () -> str
+  "gnapprox gne gneq gneqq gnsim gopf grave gscr gsim gsime gsiml gt gtcc gtcir gtdot gtlPar gtquest gtrapprox gtrarr gtrdot gtreqless gtreqqless gtrless
+     gtrsim gvertneqq gvnE hArr hairsp half hamilt hardcy harr harrcir harrw hbar hcirc hearts heartsuit hellip hercon hfr hksearow hkswarow hoarr homtht
+     hookleftarrow hookrightarrow hopf horbar hscr hslash hstrok hybull hyphen iacute ic icirc icy iecy iexcl iff ifr igrave ii iiiint iiint iinfin iiota
+     ijlig imacr image imagline imagpart imath imof imped in incare infin infintie inodot int intcal integers intercal intlarhk intprod iocy iogon iopf
+     iota iprod iquest iscr isin isinE isindot isins isinsv isinv it itilde iukcy iuml jcirc jcy jfr jmath jopf jscr jsercy jukcy kappa kappav kcedil kcy
+     kfr kgreen khcy kjcy kopf kscr lAarr lArr lAtail lBarr lE lEg lHar lacute laemptyv lagran lambda lang langd langle lap laquo larr larrb larrbfs larrfs
+     larrhk larrlp larrpl larrsim larrtl lat latail late lates lbarr lbbrk lbrace lbrack lbrke lbrksld lbrkslu lcaron lcedil lceil lcub lcy ldca ldquo
+     ldquor ldrdhar ldrushar ldsh le leftarrow leftarrowtail leftharpoondown leftharpoonup leftleftarrows leftrightarrow leftrightarrows leftrightharpoons
+     leftrightsquigarrow leftthreetimes leg leq leqq leqslant les lescc lesdot lesdoto lesdotor lesg lesges lessapprox lessdot lesseqgtr lesseqqgtr lessgtr
+     lesssim lfisht lfloor lfr lg lgE lhard lharu lharul lhblk ljcy ll llarr llcorner llhard lltri lmidot lmoust lmoustache lnE lnap lnapprox lne lneq
+     lneqq lnsim loang loarr lobrk longleftarrow longleftrightarrow longmapsto longrightarrow looparrowleft looparrowright lopar lopf loplus lotimes lowast
+     lowbar loz lozenge lozf lpar lparlt lrarr lrcorner lrhar lrhard lrm lrtri lsaquo lscr lsh lsim lsime lsimg lsqb lsquo lsquor lstrok lt ltcc ltcir
+     ltdot lthree ltimes ltlarr ltquest ltrPar ltri ltrie ltrif lurdshar luruhar lvertneqq lvnE mDDot macr male malt maltese map mapsto mapstodown
+     mapstoleft mapstoup marker mcomma mcy mdash measuredangle mfr mho micro mid midast midcir middot minus minusb minusd minusdu mlcp mldr mnplus models
+     mopf mp mscr mstpos mu multimap mumap nGg nGt nGtv nLeftarrow nLeftrightarrow nLl nLt nLtv nRightarrow nVDash nVdash nabla nacute nang nap napE napid
+     napos napprox natur natural naturals nbsp nbump nbumpe ncap ncaron ncedil ncong ncongdot ncup ncy ndash ne neArr nearhk nearr nearrow nedot nequiv
+     nesear nesim nexist nexists nfr ngE nge ngeq ngeqq ngeqslant nges ngsim ngt ngtr nhArr nharr nhpar ni nis nisd niv njcy nlArr nlE nlarr nldr nle
+     nleftarrow nleftrightarrow nleq nleqq nleqslant nles nless nlsim nlt nltri nltrie nmid nopf not notin notinE notindot notinva notinvb notinvc notni
+     notniva notnivb notnivc npar nparallel nparsl npart npolint npr nprcue npre nprec npreceq nrArr nrarr nrarrc nrarrw nrightarrow nrtri nrtrie nsc
+     nsccue nsce nscr nshortmid nshortparallel nsim nsime nsimeq nsmid nspar nsqsube nsqsupe nsub nsubE nsube nsubset nsubseteq nsubseteqq nsucc nsucceq
+     nsup nsupE nsupe nsupset nsupseteq nsupseteqq ntgl ntilde ntlg ntriangleleft ntrianglelefteq ntriangleright ntrianglerighteq nu num numero numsp
+     nvDash nvHarr nvap nvdash nvge nvgt nvinfin nvlArr nvle nvlt nvltrie nvrArr nvrtrie nvsim nwArr nwarhk nwarr nwarrow nwnear oS oacute oast ocir ocirc
+     ocy odash odblac odiv odot odsold oelig ofcir ofr ogon ograve ogt ohbar ohm oint olarr olcir olcross oline olt omacr omega omicron omid ominus oopf
+     opar operp oplus or orarr ord order orderof ordf ordm origof oror orslope orv oscr oslash osol otilde otimes otimesas ouml ovbar par para parallel
+     parsim parsl part pcy percnt period permil perp pertenk pfr phi phiv phmmat phone pi pitchfork piv planck planckh plankv plus plusacir plusb pluscir
+     plusdo plusdu pluse plusmn plussim plustwo pm pointint popf pound pr prE prap prcue pre prec precapprox preccurlyeq preceq precnapprox precneqq
+     precnsim precsim prime primes prnE prnap prnsim prod profalar profline profsurf prop propto prsim prurel pscr psi puncsp qfr qint qopf qprime qscr
+     quaternions quatint quest questeq quot rAarr rArr rAtail rBarr rHar race racute radic raemptyv rang rangd range rangle raquo rarr rarrap rarrb rarrbfs
+     rarrc rarrfs rarrhk rarrlp rarrpl rarrsim rarrtl rarrw ratail ratio rationals rbarr rbbrk rbrace rbrack rbrke rbrksld rbrkslu rcaron rcedil rceil rcub
+     rcy rdca rdldhar rdquo rdquor rdsh real realine realpart reals rect reg rfisht rfloor rfr rhard rharu rharul rho rhov rightarrow rightarrowtail
+     rightharpoondown rightharpoonup rightleftarrows rightleftharpoons rightrightarrows rightsquigarrow rightthreetimes ring risingdotseq rlarr rlhar rlm
+     rmoust rmoustache rnmid roang roarr robrk ropar ropf roplus rotimes rpar rpargt rppolint rrarr rsaquo rscr rsh rsqb rsquo rsquor rthree rtimes rtri
+     rtrie rtrif rtriltri ruluhar rx sacute sbquo sc scE scap scaron sccue sce scedil scirc scnE scnap scnsim scpolint scsim scy sdot sdotb sdote seArr
+     searhk searr searrow sect semi seswar setminus setmn sext sfr sfrown sharp shchcy shcy shortmid shortparallel shy sigma sigmaf sigmav sim simdot sime
+     simeq simg simgE siml simlE simne simplus simrarr slarr smallsetminus smashp smeparsl smid smile smt smte smtes softcy sol solb solbar sopf spades
+     spadesuit spar sqcap sqcaps sqcup sqcups sqsub sqsube sqsubset sqsubseteq sqsup sqsupe sqsupset sqsupseteq squ square squarf squf srarr sscr ssetmn
+     ssmile sstarf star starf straightepsilon straightphi strns sub subE subdot sube subedot submult subnE subne subplus subrarr subset subseteq subseteqq
+     subsetneq subsetneqq subsim subsub subsup succ succapprox succcurlyeq succeq succnapprox succneqq succnsim succsim sum sung sup sup1 sup2 sup3 supE
+     supdot supdsub supe supedot suphsol suphsub suplarr supmult supnE supne supplus supset supseteq supseteqq supsetneq supsetneqq supsim supsub supsup
+     swArr swarhk swarr swarrow swnwar szlig target tau tbrk tcaron tcedil tcy tdot telrec tfr there4 therefore theta thetasym thetav thickapprox thicksim
+     thinsp thkap thksim thorn tilde times timesb timesbar timesd tint toea top topbot topcir topf topfork tosa tprime trade triangle triangledown
+     triangleleft trianglelefteq triangleq triangleright trianglerighteq tridot trie triminus triplus trisb tritime trpezium tscr tscy tshcy tstrok twixt
+     twoheadleftarrow twoheadrightarrow uArr uHar uacute uarr ubrcy ubreve ucirc ucy udarr udblac udhar ufisht ufr ugrave uharl uharr uhblk ulcorn ulcorner
+     ulcrop ultri umacr uml uogon uopf uparrow updownarrow upharpoonleft upharpoonright uplus upsi upsih upsilon upuparrows urcorn urcorner urcrop uring
+     urtri uscr utdot utilde utri utrif uuarr uuml uwangle vArr vBar vBarv vDash vangrt varepsilon varkappa varnothing varphi varpi varpropto varr varrho
+     varsigma varsubsetneq varsubsetneqq varsupsetneq varsupsetneqq vartheta vartriangleleft vartriangleright vcy vdash vee veebar veeeq vellip verbar vert
+     vfr vltri vnsub vnsup vopf vprop vrtri vscr vsubnE vsubne vsupnE vsupne vzigzag wcirc wedbar wedge wedgeq weierp wfr wopf wp wr wreath wscr xcap xcirc
+     xcup xdtri xfr xhArr xharr xi xlArr xlarr xmap xnis xodot xopf xoplus xotime xrArr xrarr xscr xsqcup xuplus xutri xvee xwedge yacute yacy ycirc ycy
+     yen yfr yicy yopf yscr yucy yuml zacute zcaron zcy zdot zeetrf zeta zfr zhcy zigrarr zopf zscr zwj zwnj")
+
+;; Pool bytes [8..end) and the end offset a u8-vec decoder left in its first word.
+(def- dg-pool ((h i64) (v u8-vec)) -> i64 (let ((e (u8-vec-u32-at v 0))) (dg-str (dg h e) (bytes-from-tvec v 8 (fx- e 8)))))
+(def- pool () -> !u8-vec (u8-vec-set-u32 (u8-vec-make 4096 0) 0 8))
+
+;; Fold s[i..b) through every decoder; attr selects the attribute rule. `amp` is the first `&`.
+(def- dg-dec ((h i64) (s str) (i i64) (b i64) (attr bool)) -> i64
+  (let* ((k (bytes-find-byte-in s i b 38)) (amp (if (fx< k 0) i k))
+         (h1 (dg-str h (ent/html-decode-refs-i64 s i b attr)))
+         (h2 (dg-str h1 (strbuf-to-str (ent/html-decode-into-buf (strbuf-new 64) s i b k attr))))
+         (h3 (dg-pool h2 (ent/html-decode-into-u8 (pool) s i b k attr)))
+         (h4 (dg-pool h3 (ent/html-decode-into-u8-fast (pool) 8 s i b attr)))
+         (h5 (dg-str h4 (strbuf-to-str (ent/html-decode-esc-into-buf (strbuf-new 64) s i b k attr 2 100000))))
+         ((u !u8-vec) (ent/html-decode-until-lt (pool) s i amp b)) (lt (u8-vec-u32-at u 4)))
+    (dg-pool (dg h5 lt) u)))
+
+;; Fold each space-separated name in xs[i..) in the forms `&x;`, `&x`, `&x=`, `&xz;` with and without room behind it.
+(def- dg-names ((h i64) (xs str) (i i64)) -> i64
+  (if (fx>= i (len xs)) h
+    (let* ((k (bytes-find-byte xs i 32)) (nl (bytes-find-byte xs i 10)) (n (len xs))
+           (e (let ((a (if (fx< k 0) n k))) (if (and (fx>= nl 0) (fx< nl a)) nl a))) (nm (sub xs i e)))
+      (if (fx= e i) (dg-names h xs (fx+ i 1))
+        (let* ((s (cat "ab&" (cat nm (cat ";|&" (cat nm (cat "=&" (cat nm (cat "z;<&" (cat nm ";"))))))))) (ln (len s))
+               (h1 (dg-dec (dg-dec h s 0 ln t) s 0 ln nil)) (h2 (dg-dec h1 s 2 (fx+ 4 (fx- e i)) nil))
+               (h3 (bind (c1 c2 used) (ent/html-entity-match s 3 ln) (dg (dg (dg h2 c1) c2) used))))
+          (dg-names h3 xs (fx+ e 1)))))))
+
+;; Numeric references around every boundary of the scalar range, the C1 remap, digit counts and malformed digits.
+(def- nums () -> (list str)
+  (list "0" "1" "9" "00" "09" "38" "60" "127" "128" "129" "150" "159" "160" "255" "2047" "2048" "8217" "8364" "55295" "55296" "57343"
+        "57344" "65533" "65535" "65536" "99999" "128512" "999999" "1114111" "1114112" "0000065" "00000000128512" "99999999999999999999"
+        "" "x" "a" "4a" "1x" "x0" "x9" "x26" "X3C" "x7f" "x80" "x9F" "xa0" "x7FF" "x800" "x2019" "xD7FF" "xd800" "xDFFF" "xE000" "xFFFF"
+        "x10000" "x1F600" "x1f600" "x10FFFF" "x110000" "xFFFFFF" "x0000041" "x00000000000041" "xg" "x1g" "x:" "x@" "x/" "x`" "xG" ":" "/"))
+(def- dg-nums ((h i64) (xs (list str))) -> i64
+  (if (null xs) h
+    (let* ((s (cat "&#" (cat (car xs) (cat ";q&#" (cat (car xs) (cat " &#" (cat (car xs) ";"))))))) (n (len s)))
+      (dg-nums (dg-cuts (dg-dec (dg-dec h s 0 n t) (cat s "<tail of text>") 0 n nil) s 1) (cdr xs)))))
+
+;; Fold every prefix s[0..b), both as the end of the source and as a slice of it.
+(def- dg-cuts ((h i64) (s str) (b i64)) -> i64
+  (if (fx> b (len s)) h (dg-cuts (dg-dec (dg-dec h s 0 b t) (sub s 0 b) 0 b nil) s (fx+ b 1))))
+
+;; Slices that start and end inside runs of the hot references.
+(def- hot () -> str "a&lt;&gt;&amp;&quot;&apos;&nbsp;&copy;&mdash;&ndash;&ldquo;&rdquo;&lsquo;&rsquo;&hellip;&hellip&nGt;&nLt;&nGt;&bne;&acE;&#8217;&#x1F600;&#128512;&lt")
+(def- dg-slices ((h i64) (i i64) (b i64)) -> i64
+  (let ((s (hot)))
+    (cond ((fx>= i (len s)) h) ((fx> b (len s)) (dg-slices h (fx+ i 1) (fx+ i 2))) (t (dg-slices (dg-dec h s i b (fx= (fxand b 1) 0)) i (fx+ b 1))))))
+
+;; Documents that leave and re-enter the fast path at references in attribute values, raw text and leaf text.
+(def- docs () -> (list str)
+  (let ((p "<!DOCTYPE html><html><head><title>T &amp; &hellip; &notin; x</title></head><body>"))
+    (list (cat p "<a href=\"/a?x=1&amp;y=2\">l</a><p title=\"&lt;&#x41;&gt;\">x</p>")
+          (cat p "<a class=\"k j\" href=\"?a&amp;b\" title=\"&eacute;&copy;\" alt=\"&#8217;\" rel=\"q\">l &lt; m</a>")
+          (cat p "<a href=\"&amp;\" class=\"p q\" id=\"i&amp;j\">t</a><a class=\"a&amp;b\" href=\"x\">u</a>")
+          (cat p "<a href=\"&amp;1\" title=\"&amp;2\" alt=\"&amp;3\" rel=\"&amp;4\" src=\"&amp;5\" type=\"&amp;6\" width=\"&amp;7\" height=\"&amp;8\">z</a>")
+          (cat p "<a href=\"&amp;1\" title=\"dup\" href=\"&amp;2\">z</a><img src=\"a&amp;b\" alt=\"&quot;\"><br><input type=\"t&amp;u\" value=\"&ampx=1\">")
+          (cat p "<ul><li>a &amp; b</li><li>&bne;</li><li>&notanentity; &amp</li></ul><p>&amp;<b>&lt;</b>&gt;</p>tail &copy")
+          (cat p "<textarea>&lt;b&gt;</textarea><script>a &amp;&amp; b</script><style>&lt;</style><title>&amp;</title>")
+          (cat p "<article><h1>&mdash;</h1><table><tbody><tr><td title=\"&amp;\">&nbsp;</td></tr></tbody></table></article><form action=\"?a&amp;b\"><button type=\"b&amp;\">&times;</button></form>")
+          (cat p (reps "<p title=\"a&amp;b\">x &amp; y &hellip; z</p>\n" 6000)) (cat p (cat "<p title=\"" (cat (reps "&amp;abc" 9000) "\">x</p>")))
+          (cat p (cat "<p>" (cat (reps "&eacute;abcdefgh &nGt; " 6000) "</p>"))) (cat "<title>" (cat (reps "&amp;xyz" 8000) "</title><p>q"))
+          (cat p (reps "<a href=\"&amp;\" class=\"c d\"><i>&lt;</i></a>" 300)))))
+(def- ser ((r (res/Result h5/HtmlDoc str))) -> str
+  (match r ((res/Err e) (cat "E:" e))
+    ((res/Ok d) (cat (str (h5/html-node-count d)) (cat " " (match (h5/html-serialize d) ((res/Ok s) s) ((res/Err e) (cat "S:" e))))))))
+(def- dg-docs ((h i64) (xs (list str))) -> i64
+  (if (null xs) h (dg-docs (dg-str h (ser (h5/html-parse-opts (car xs) (h5/html-default-limits)))) (cdr xs))))
+;; Number of documents on which the fast-path parser and the standard one differ.
+(def- parser-diffs ((xs (list str)) (k i64)) -> i64
+  (if (null xs) k
+    (let ((l (h5/html-default-limits)))
+      (parser-diffs (cdr xs) (if (equal (ser (h5/html-parse-opts (car xs) l)) (ser (h5/html-parse-opts-std (car xs) l))) k (fx+ k 1))))))
+
+;; Exact fast-path vs standard-parser parity check on one body fragment wrapped in a complete HTML5 document.
+(def- doc-wrap ((body str)) -> str (cat "<!DOCTYPE html><html><head><title>T</title></head><body>" (cat body "</body></html>")))
+(def- same-doc? ((body str)) -> bool
+  (let ((s (doc-wrap body)) (l (h5/html-default-limits)))
+    (equal (ser (h5/html-parse-opts s l)) (ser (h5/html-parse-opts-std s l)))))
+
+;; Regression 1 (C1): 2nd..7th entity attribute pool overflow + cross-node href integrity across pool-boundary pads.
+(def- reg-attr-pads ((pad i64) (fails i64)) -> i64
+  (if (fx> pad 240) fails
+    (let* ((a "<a title=\"one &amp; abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\" href=\"https://good.example/safe?a=1&amp;b=abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\">z</a>")
+           (body (cat "<p>&amp;" (cat (reps "q" pad) (cat "</p>" (cat (reps a 200) (cat "<p>" (cat (reps "&amp; [javascript:evil()//other] " 1400) "</p>"))))))))
+      (reg-attr-pads (fx+ pad 20) (if (same-doc? body) fails (fx+ fails 1))))))
+
+(def- reg-attr-overflow () -> i64
+  (let* ((big (reps "abcdefgh" 2000))
+         (xs (list (doc-wrap (cat "<p data-a=\"&amp;\" title=\"&amp;" (cat big "\">x</p>")))
+                   (doc-wrap (cat "<a data-a=\"&amp;1\" title=\"&amp;2\" alt=\"&amp;3\" rel=\"&amp;4\" src=\"&amp;5\" type=\"&amp;6\" href=\"&amp;" (cat big "\">z</a>")))
+                   (doc-wrap (cat "<a class=\"k j\" data-a=\"&amp;1\" title=\"&amp;" (cat big "\" alt=\"&lt;3\">z</a>")))
+                   (doc-wrap (reps "<a href=\"/p?a=1&amp;b=2\" title=\"x &amp; y &quot;z&quot;\" alt=\"&lt;\">l</a>" 2000)))))
+    (fx+ (parser-diffs xs 0) (reg-attr-pads 0 0))))
+
+;; Regression 2 (H1): entity attr + new class (fp-class-fill clobber) / id / RCDATA + pool overflow.
+(def- reg-class-overflow () -> i64
+  (let* ((tail (reps "abcdefgh &amp; " 4000))
+         (xs (list (doc-wrap (cat "<p title=\"&amp;\" class=\"zz yy\">t &lt; " (cat tail "</p>")))
+                   (doc-wrap (cat "<p title=\"&amp;\" id=\"zz\">t &lt; " (cat tail "</p>")))
+                   (doc-wrap (cat "<title title=\"&amp;\">t &lt; " (cat tail "</title><p>k</p>"))))))
+    (parser-diffs xs 0)))
+
+;; Regression 3 (C3/H3): long numeric references straddling the 61-bit (used+1)<<42 boundary (262,140..262,150 & 524,284 zeros).
+(def- reg-long-num-range ((k i64) (fails i64)) -> i64
+  (if (fx> k 262150) fails
+    (let* ((r (cat "x&#" (cat (reps "0" k) "65;yz")))
+           (ok-t (same-doc? (cat "<p>" (cat r "</p>"))))
+           (ok-a (same-doc? (cat "<p title=\"" (cat r "\">k</p>")))))
+      (reg-long-num-range (fx+ k 1) (fx+ fails (fx+ (if ok-t 0 1) (if ok-a 0 1)))))))
+
+(def- reg-long-num () -> i64
+  (let* ((r524 (cat "x&#" (cat (reps "0" 524284) "65;yz"))) (n524 (len r524))
+         (r262 (cat "x&#" (cat (reps "0" 262145) "65;yz")))
+         ((v !u8-vec) (ent/html-decode-into-u8 (pool) r524 0 n524 1 nil))
+         (u8-len (fx- (u8-vec-u32-at v 0) 8))
+         (u8-ok (and (fx= u8-len 4) (equal (bytes-from-tvec v 8 4) "xAyz")))
+         (refs-ok (equal (ent/html-decode-refs-i64 r524 0 n524 nil) "xAyz"))
+         (t524 (same-doc? (cat "<p>" (cat r524 "</p>"))))
+         (a524 (same-doc? (cat "<p title=\"" (cat r524 "\">k</p>"))))
+         (back (same-doc? (cat "<p>" (cat (reps "abcd" 100000) (cat "</p><p>" (cat r262 "</p>")))))))
+    (fx+ (reg-long-num-range 262140 0)
+         (fx+ (if u8-ok 0 1) (fx+ (if refs-ok 0 1) (fx+ (if t524 0 1) (fx+ (if a524 0 1) (if back 0 1))))))))
+
+;; Verify the pool-cap bailout DOM (`256` filler `<p>` + `<div><b>q</b><p title="&amp;ttt...">&amp;aaa...</p><i>z</i></div>`)
+;; and that the frozen entity pool retains zero unreachable bytes from the abandoned tag (`pool_used == tag-start-p0`).
+(def- check-cap-dom ((r (res/Result h5/HtmlDoc str)) (expect-nodes i64) (expect-len i64) (expect-title i64) (tag-start-p0 i64)) -> i64
+  (match r ((res/Err _) 1)
+    ((res/Ok d)
+     (let* ((sa (h5/html-doc-strarr d))
+            (ps (if (fx> (d/strarr-len sa) 2) (d/strarr-ref sa 2) ""))
+            (pool-ok (and (fx> (d/strarr-len sa) 3) (fx= (len ps) tag-start-p0) (fx= (bytes-u32-at ps 0) tag-start-p0)))
+            (rt (h5/html-root-element d)) (kids (h5/html-element-children d rt))
+            (bd (if (fx= (length kids) 2) (car (cdr kids)) -1))
+            (dk (if (fx>= bd 0) (h5/html-element-children d bd) nil))
+            (dv (if (fx= (length dk) 257) (car (reverse dk)) -1))
+            (cs (if (fx>= dv 0) (h5/html-element-children d dv) nil)))
+       (if (not (and pool-ok (fx= (h5/html-node-count d) expect-nodes) (fx= (length cs) 3))) 1
+         (let* ((nb (car cs)) (np (car (cdr cs))) (ni (car (cdr (cdr cs))))
+                (pk (h5/html-children d np))
+                (pt (if (fx= (length pk) 1) (h5/html-text d (car pk)) ""))
+                (tv (match (h5/html-attr d np "title") ((res/Some v) v) ((res/None) ""))))
+           (if (and (equal (h5/html-tag-name d nb) "b") (equal (h5/html-text-content d nb) "q")
+                    (equal (h5/html-tag-name d np) "p") (fx= (len pt) expect-len)
+                    (fx= (byte pt 0) 38) (fx= (byte pt 1) 97) (fx= (byte pt (fx- expect-len 1)) 97)
+                    (fx= (len tv) expect-title) (fx= (byte tv 0) 38) (fx= (byte tv (fx- expect-title 1)) 116)
+                    (equal (h5/html-tag-name d ni) "i") (equal (h5/html-text-content d ni) "z"))
+             0 1)))))))
+
+;; Regression 4 (C2/M1): >16 MiB pool-cap bailout on a tag with a decoded entity attr + overflowing leaf text (256 x 64 KiB
+;; chunks fill the pool to 16 MiB - 3.8 KiB; a 2 KiB entity title fits, then a 4 KiB leaf text with &amp; triggers
+;; fp-exit -> fp-bail -> fp-reset-tree, and pool[0..plen) must roll back to tag_start_p0 with zero unreachable bytes).
+(def- reg-pool-cap-leaf () -> i64
+  (let* ((chunk (cat "<p>&amp;" (cat (reps "aaaaaaaaaaaaaaaa" 4095) "</p>")))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 16800000) "<!DOCTYPE html><html><head><title>T</title></head><body>"))
+         ((sb1 !strbuf) (rep sb0 chunk 256))
+         ((sb2 !strbuf) (strbuf-push-str! (rep (strbuf-push-str! sb1 "<div><b>q</b><p title=\"&amp;") "t" 2000) "\">&amp;"))
+         ((sb3 !strbuf) (strbuf-push-str! (rep sb2 "aaaaaaaaaaaaaaaa" 256) "</p><i>z</i></div>"))
+         (s (strbuf-to-str (strbuf-push-str! sb3 "</body></html>")))
+         (l (h5/html-limits-i64 67108864 512 600 64 67108864)))
+    (check-cap-dom (h5/html-parse-opts s l) 526 4097 2001 (fx+ 8 (fx* 256 65521)))))
+
+;; Assert fast-path/std parity and exact retained entity-pool byte count (len(strs[2]) == u32_at(strs[2], 0) == expect-plen).
+(def- check-retained-pool ((body str) (expect-plen i64) (expect-fast? bool)) -> i64
+  (let* ((s (doc-wrap body)) (l (h5/html-default-limits)) (r (h5/html-parse-opts s l)))
+    (match r ((res/Err _) 1)
+      ((res/Ok doc)
+       (let* ((sa (h5/html-doc-strarr doc)) (slen (d/strarr-len sa))
+              (ps (if (fx> slen 2) (d/strarr-ref sa 2) ""))
+              (mode-ok (if expect-fast? (fx= slen 3) (fx> slen 3))))
+         (if (and mode-ok (fx= (len ps) expect-plen) (fx= (bytes-u32-at ps 0) expect-plen)
+                  (equal (ser r) (ser (h5/html-parse-opts-std s l))))
+           0 1))))))
+
+;; Regression 5 (R3 M1): multi-entity-attribute pool growth (attr+attr, attr+leaf, attr+RCDATA) and direct bailout after
+;; first entity attr must roll back to the tag-start pool offset and leave zero unreachable bytes in the entity pool.
+(def- reg-retained-pool () -> i64
+  (let* ((t6 (reps "t" 6000)) (h24 (reps "h" 24000)) (exp-30 (fx+ 8 (fx+ 6001 24001))))
+    (fx+ (check-retained-pool (cat "<a title=\"&amp;" (cat t6 (cat "\" href=\"&amp;" (cat h24 "\">ok</a>")))) exp-30 t)
+         (fx+ (check-retained-pool (cat "<p title=\"&amp;" (cat t6 (cat "\">&amp;" (cat h24 "</p>")))) exp-30 t)
+              (fx+ (check-retained-pool (cat "<title title=\"&amp;" (cat t6 (cat "\">&amp;" (cat h24 "</title><p>k</p>")))) exp-30 t)
+                   (check-retained-pool (cat "<p>&amp;seed</p><a title=\"&amp;" (cat t6 "\" id=\"x&amp;y\">ok</a>")) 13 nil))))))
+
+(def- run-r2-regressions () -> i64
+  (fx+ (reg-attr-overflow) (fx+ (reg-class-overflow) (fx+ (reg-long-num) (fx+ (reg-pool-cap-leaf) (reg-retained-pool))))))
+
+;; Timer heap: k timers with seeded delays, every third cancelled, drained in three steps; the callbacks log their number.
+(def- timers ((ev sch/EventLoopV18) (st i64) (k i64)) -> sch/EventLoopV18
+  (if (fx<= k 0) ev
+    (match (sch/v18-sched-set-timeout ev (cat "t=t*7%1000003+" (cat (str k) ";")) (fxmod (fxshr st 8) 40) (if (fx= (fxmod k 11) 0) 9 0))
+      ((res/Err _) ev)
+      ((res/Ok p) (timers (if (fx= (fxmod k 3) 0) (sch/v18-sched-clear-timer (cdr p) (car p)) (cdr p)) (fxand (fx+ (fx* st 1103515245) 12345) 2147483647) (fx- k 1))))))
+(def- dg-drain ((h i64) (ev sch/EventLoopV18) (r js/JsRealm) (k i64)) -> i64
+  (if (fx<= k 0) h
+    (match (sch/v18-sched-drain (sch/v18-sched-advance-ms ev 14) r (lim/browser-default-limits) nil)
+      ((res/Err p) (dg-str h (cdr p)))
+      ((res/Ok p)
+       (let ((e (car p)))
+         (dg-drain (dg-str (dg (dg (dg h (sch/eventloopv18-steps-used e)) (len (sch/eventloopv18-timers e))) (sch/eventloopv18-queued-bytes e))
+                     (js/js-val-to-str (get-or (js/jsrealm-vars (cdr p)) "t" (js/JUndef)))) e (cdr p) (fx- k 1)))))))
+(def- dg-timers ((h i64) (seed i64)) -> i64
+  (if (fx> seed 60) h
+    (match (sch/v18-sched-eval (sch/v18-sched-new "https://a.test" "https://a.test" nil nil) "var t=1;" (js/js-realm-new (map)) (lim/browser-default-limits) nil)
+      ((res/Err p) (dg-str h (cdr p)))
+      ((res/Ok p) (dg-timers (dg-drain h (timers (car p) (fx* seed 7919) (fx+ 1 seed)) (cdr p) 4) (fx+ seed 1))))))
+
+(def- goldens () -> (vec i64) (vec 3656959972 1395210932 1923874441 1397917787 1262904099 3887328747))
+(def- group ((g i64)) -> i64
+  (let ((h0 2166136261))
+    (case g
+      ((0) (dg-names h0 (names-1) 0)) ((1) (dg-names h0 (names-2) 0)) ((2) (dg-nums h0 (nums)))
+      ((3) (dg-slices h0 0 1)) ((4) (dg-docs h0 (docs))) (else (dg-timers h0 1)))))
+(def- run-groups ((g i64) (fails i64)) -> i64 !io
+  (if (fx>= g (len (goldens))) fails
+    (let ((d (group g)))
+      (if (fx= d (at (goldens) g)) (run-groups (fx+ g 1) fails)
+        (progn (print (cat "[FAIL] " (at (vec "names-1" "names-2" "numeric" "slices" "documents" "timers") g) " digest " (str d) "\n")) (run-groups (fx+ g 1) (fx+ fails 1)))))))
+
+(def main () -> i64 !io
+  (let ((fails (run-groups 0 0)) (diffs (parser-diffs (docs) 0)) (regs (run-r2-regressions)))
+    (print (cat "test_browser_w10l_html5_diet: " (str (fx- (len (goldens)) fails)) "/" (str (len (goldens))) " digest groups match, "
+                (str (fx- (length (docs)) diffs)) "/" (str (length (docs))) " documents parse alike on both paths, "
+                (str regs) " r2 regression failures\n"))
+    (fx+ fails (fx+ diffs regs))))

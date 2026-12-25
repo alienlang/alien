@@ -28,8 +28,8 @@
   (struct TimerTaskV18 (id i64) (due-ms i64) (interval-ms i64) (src str) (canceled bool) (nesting i64)
     (nav-seq i64) (realm-inc i64))
 
-  ;; Binary min-heap over TimerTaskV18 ordered by `(due-ms asc, id asc)` backed by persistent `pvec`.
-  (struct TimerHeapV18 (arr (pvec TimerTaskV18)) (sz i64))
+  ;; Binary min-heap over TimerTaskV18 ordered by `(due-ms asc, id asc)`: heap index -> task, and the element count.
+  (struct TimerHeapV18 (arr (map i64 TimerTaskV18)) (sz i64))
 
   ;; Okasaki two-list FIFO queue with O(1) tracked length.
   (struct StrQueueV18 (front (list str)) (back (list str)) (qlen i64))
@@ -66,38 +66,36 @@
              (fx< (timertaskv18-id a) (timertaskv18-id b)))))
 
   ;; Empty TimerHeapV18 constructor.
-  (def- th-empty () -> TimerHeapV18 (make-timerheapv18 (pvec-empty) 0))
+  (def- th-empty () -> TimerHeapV18 (make-timerheapv18 (map) 0))
 
   ;; Tail-recursive sift-up restoring the min-heap invariant after inserting `x` at index `i`.
-  (def- th-sift-up ((arr (pvec TimerTaskV18)) (i i64) (x TimerTaskV18)) -> (pvec TimerTaskV18)
+  (def- th-sift-up ((arr (map i64 TimerTaskV18)) (i i64) (x TimerTaskV18)) -> (map i64 TimerTaskV18)
     (if (fx<= i 0)
-      (pvec-set arr 0 x)
+      (put arr 0 x)
       (let* ((p (fxshr (fx- i 1) 1))
-             (pv (pvec-ref arr p)))
+             (pv (get arr p)))
         (if (timer-less? x pv)
-          (th-sift-up (pvec-set arr i pv) p x)
-          (pvec-set arr i x)))))
+          (th-sift-up (put arr i pv) p x)
+          (put arr i x)))))
 
   ;; Insert `x` into `h` in O(log N) time.
   (def- th-push ((h TimerHeapV18) (x TimerTaskV18)) -> TimerHeapV18
-    (let* ((arr (timerheapv18-arr h))
-           (sz (timerheapv18-sz h))
-           (arr1 (if (fx< sz (pvec-len arr)) (pvec-set arr sz x) (pvec-push arr x))))
-      (make-timerheapv18 (th-sift-up arr1 sz x) (fx+ sz 1))))
+    (let ((sz (timerheapv18-sz h)))
+      (make-timerheapv18 (th-sift-up (timerheapv18-arr h) sz x) (fx+ sz 1))))
 
   ;; Tail-recursive sift-down restoring the min-heap invariant for `x` placed at index `i`.
-  (def- th-sift-down ((arr (pvec TimerTaskV18)) (sz i64) (i i64) (x TimerTaskV18)) -> (pvec TimerTaskV18)
+  (def- th-sift-down ((arr (map i64 TimerTaskV18)) (sz i64) (i i64) (x TimerTaskV18)) -> (map i64 TimerTaskV18)
     (let ((l (fx+ (fxshl i 1) 1)))
       (if (fx>= l sz)
-        (pvec-set arr i x)
+        (put arr i x)
         (let* ((r (fx+ l 1))
-               (lv (pvec-ref arr l))
-               (use-r (and (fx< r sz) (timer-less? (pvec-ref arr r) lv)))
+               (lv (get arr l))
+               (use-r (and (fx< r sz) (timer-less? (get arr r) lv)))
                (c (if use-r r l))
-               (cv (if use-r (pvec-ref arr r) lv)))
+               (cv (if use-r (get arr r) lv)))
           (if (timer-less? cv x)
-            (th-sift-down (pvec-set arr i cv) sz c x)
-            (pvec-set arr i x))))))
+            (th-sift-down (put arr i cv) sz c x)
+            (put arr i x))))))
 
   ;; Remove the root minimum element from a non-empty TimerHeapV18 in O(log N) time.
   (def- th-pop-min ((h TimerHeapV18)) -> TimerHeapV18
@@ -105,7 +103,7 @@
           (arr (timerheapv18-arr h)))
       (if (fx<= sz1 0)
         (make-timerheapv18 arr 0)
-        (make-timerheapv18 (th-sift-down arr sz1 0 (pvec-ref arr sz1)) sz1))))
+        (make-timerheapv18 (th-sift-down arr sz1 0 (get arr sz1)) sz1))))
 
   ;; Rebuild a compact TimerHeapV18 from active timers when canceled tombstones exceed threshold.
   (def- th-rebuild ((ta (map i64 TimerTaskV18))) -> TimerHeapV18
@@ -417,7 +415,7 @@
   (def- pop-ready-timer ((ta (map i64 TimerTaskV18)) (th TimerHeapV18) (now i64)) -> (tuple (? TimerTaskV18) (map i64 TimerTaskV18) TimerHeapV18)
     (if (or (fx= (len ta) 0) (fx<= (timerheapv18-sz th) 0))
       (vec nil ta (if (fx= (len ta) 0) (th-empty) th))
-      (let* ((top (pvec-ref (timerheapv18-arr th) 0))
+      (let* ((top (get (timerheapv18-arr th) 0))
              (tid (timertaskv18-id top)))
         (cond
           ((or (timertaskv18-canceled top)

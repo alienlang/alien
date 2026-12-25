@@ -464,11 +464,17 @@ zscr:1D4CF zwj:200D zwnj:200C")
           (let* ((d (ent-tok-dict)) (sp (ent-dict-span d 0 (fx- b 1))) (di (fxshr sp 16)) (dl (fxand sp 65535)))
             (and (fx<= (fx+ k dl) ln) (ent-eq? d di s (fx+ i k) dl 0) (ent-eq-tok? tb (fx+ off 1) end s i ln (fx+ k dl))))))))
 
+  ;; Offset of the space that ends the name at tb[p..), seven bytes at a time: name bytes are ASCII, so nothing before that
+  ;; space sets a high bit, and the deltas after the names keep the reads in range.
+  (def- name-end ((tb str) (p i64)) -> i64
+    (let* ((x (fxxor (bytes-u56-at tb p) 9042521604759584)) (h (fxand (fx- x 282578800148737) 36170086419038336)))
+      (if (fx= h 0) (name-end tb (fx+ p 7)) (fx+ p (fxshr (i64-ctz h) 3)))))
+
   ;; Zero-alloc search among the space-delimited token-encoded names `tb[pos..hi)` for first byte `c0` followed by
   ;; `s[i+1..i+r)`, returning its 0-based ordinal or `-1`.
   (def- find-ent-idx ((tb str) (pos i64) (hi i64) (idx i64) (s str) (i i64) (r i64) (c0 i64)) -> i64
     (if (fx>= pos hi) -1
-      (let ((e (bytes-find-byte-in tb pos hi 32)))
+      (let ((e (name-end tb pos)))
         (if (and (fx= (b-at tb pos) c0) (ent-eq-tok? tb (fx+ pos 1) e s (fx+ i 1) (fx- r 1) 0)) idx
           (find-ent-idx tb (fx+ e 1) hi (fx+ idx 1) s i r c0)))))
 
@@ -1109,160 +1115,47 @@ zscr:1D4CF zwj:200D zwnj:200C")
                            (fxor (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 16)
                                  (fxshl (fxor 128 (fxand cp 63)) 24))))))))
 
-  ;; Inline 1-byte hex nibble value (0..15), or -1 if non-hex.
-  (defmacro hex-nib! (c)
-    `(cond ((and (fx>= ,c 48) (fx<= ,c 57)) (fx- ,c 48))
-           ((and (fx>= ,c 97) (fx<= ,c 102)) (fx- ,c 87))
-           ((and (fx>= ,c 65) (fx<= ,c 70)) (fx- ,c 55))
-           (t -1)))
-
-  ;; Inline 1-step hex accumulator macro for branchless-call straight-line 1..6-digit `&#x...;` decoding.
-  (defmacro hex-step! (w rem acc n next)
-    `(if (fx<= ,rem 0) -1
-       (let ((hs--c (fxand ,w 255)))
-         (if (fx= hs--c 59)
-           (if (and (fx> ,n 0) (fx> ,acc 0) (fx<= ,acc 1114111) (or (fx< ,acc 55296) (fx> ,acc 57343))
-                    (or (fx< ,acc 128) (fx> ,acc 159)))
-             (fxor (fxshl (fx+ ,n 4) 24) ,acc) -1)
-           (let ((hs--d (hex-nib! hs--c)))
-             (if (fx< hs--d 0) -1 ,next))))))
-
-  ;; Non-recursive straight-line 1..6-digit hex numeric ref decoder from bytes-u56-at (ZERO call overhead for `&#x...;`!).
-  (def- fast-hex-w7 ((w i64) (rem i64)) -> i64
-    (hex-step! w rem 0 0
-      (let ((w1 (fxshr w 8)) (r1 (fx- rem 1)) (a1 hs--d))
-        (hex-step! w1 r1 a1 1
-          (let ((w2 (fxshr w1 8)) (r2 (fx- r1 1)) (a2 (fxor (fxshl a1 4) hs--d)))
-            (hex-step! w2 r2 a2 2
-              (let ((w3 (fxshr w2 8)) (r3 (fx- r2 1)) (a3 (fxor (fxshl a2 4) hs--d)))
-                (hex-step! w3 r3 a3 3
-                  (let ((w4 (fxshr w3 8)) (r4 (fx- r3 1)) (a4 (fxor (fxshl a3 4) hs--d)))
-                    (hex-step! w4 r4 a4 4
-                      (let ((w5 (fxshr w4 8)) (r5 (fx- r4 1)) (a5 (fxor (fxshl a4 4) hs--d)))
-                        (hex-step! w5 r5 a5 5
-                          (let ((w6 (fxshr w5 8)) (r6 (fx- r5 1)) (a6 (fxor (fxshl a5 4) hs--d)))
-                            (hex-step! w6 r6 a6 6 -1))))))))))))))
-
-  ;; Straight-line 1..6-digit decimal ref decoder from bytes-u56-at (no macro bloat; zero b-at calls for `&#8217;`!).
-  (def- fast-dec-w7 ((w i64) (rem i64)) -> i64
-    (let ((c0 (fxand w 255)))
-      (if (or (fx<= rem 0) (fx< c0 48) (fx> c0 57)) -1
-        (let ((a1 (fx- c0 48)) (c1 (fxand (fxshr w 8) 255)))
-          (cond
-            ((fx<= rem 1) -1)
-            ((fx= c1 59) (if (fx> a1 0) (fxor 67108864 a1) -1))
-            ((or (fx< c1 48) (fx> c1 57)) -1)
-            (t (let ((a2 (fx+ (fx* a1 10) (fx- c1 48))) (c2 (fxand (fxshr w 16) 255)))
-                 (cond
-                   ((fx<= rem 2) -1)
-                   ((fx= c2 59) (if (fx> a2 0) (fxor 83886080 a2) -1))
-                   ((or (fx< c2 48) (fx> c2 57)) -1)
-                   (t (let ((a3 (fx+ (fx* a2 10) (fx- c2 48))) (c3 (fxand (fxshr w 24) 255)))
-                        (cond
-                          ((fx<= rem 3) -1)
-                          ((fx= c3 59) (if (and (fx> a3 0) (or (fx< a3 128) (fx> a3 159))) (fxor 100663296 a3) -1))
-                          ((or (fx< c3 48) (fx> c3 57)) -1)
-                          (t (let ((a4 (fx+ (fx* a3 10) (fx- c3 48))) (c4 (fxand (fxshr w 32) 255)))
-                               (cond
-                                 ((fx<= rem 4) -1)
-                                 ((fx= c4 59) (if (and (fx> a4 0) (or (fx< a4 128) (fx> a4 159))) (fxor 117440512 a4) -1))
-                                 ((or (fx< c4 48) (fx> c4 57)) -1)
-                                 (t (let ((a5 (fx+ (fx* a4 10) (fx- c4 48))) (c5 (fxand (fxshr w 40) 255)))
-                                      (cond
-                                        ((fx<= rem 5) -1)
-                                        ((fx= c5 59) (if (and (fx> a5 0) (or (fx< a5 128) (fx> a5 159)) (or (fx< a5 55296) (fx> a5 57343))) (fxor 134217728 a5) -1))
-                                        ((or (fx< c5 48) (fx> c5 57)) -1)
-                                        (t (let ((a6 (fx+ (fx* a5 10) (fx- c5 48))) (c6 (fxshr w 48)))
-                                             (if (and (fx> rem 6) (fx= c6 59) (fx> a6 0) (fx<= a6 1114111)
-                                                      (or (fx< a6 128) (fx> a6 159)) (or (fx< a6 55296) (fx> a6 57343)))
-                                               (fxor 150994944 a6) -1))))))))))))))))))))
-
-  ;; Fast numeric ref decoder using already-loaded w7 = bytes-u56-at(s, j+1) (ZERO reload for 1..5-digit decimal `&#8217;`!).
-  ;; Returns `(adv << 36) | (ulen << 32) | utf8_le`, or 0 for fallback.
-  (def- fast-num-u8 ((s str) (j i64) (b i64) (w7 i64) (er i64)) -> i64
-    (let ((p2 (fx+ j 2)))
-      (if (fx>= p2 b)
-        0
-        (let* ((c2 (fxand (fxshr w7 8) 255))
-               (pk
-                 (cond
-                   ((fx= (fxor c2 32) 120)
-                    (if (fx<= (fx+ j 10) (len s))
-                      (let ((hw (fast-hex-w7 (bytes-u56-at s (fx+ j 3)) (fx- b (fx+ j 3)))))
-                        (if (fx>= hw 0) (fxor (fxshl (fx+ j (fxshr hw 24)) 24) (fxand hw 16777215))
-                          (fast-hex-ref s (fx+ p2 1) b 0)))
-                      (fast-hex-ref s (fx+ p2 1) b 0)))
-                   ((and (fx>= c2 48) (fx<= c2 57))
-                    (let* ((dw0 (fast-dec-w7 (fxshr w7 8) (if (fx< (fx- er 1) 6) (fx- er 1) 6)))
-                           (dw
-                             (cond
-                               ((fx>= dw0 0) dw0)
-                               ((fx<= (fx+ j 9) (len s))
-                                (fast-dec-w7 (bytes-u56-at s p2) (fx- b p2)))
-                               (t -1))))
-                      (if (fx>= dw 0) (fxor (fxshl (fx+ j (fxshr dw 24)) 24) (fxand dw 16777215))
-                        (fast-dec-ref s p2 b 0))))
-                   (t -1)))
-               (adv (if (fx< pk 0) -1 (fx- (fxshr pk 24) j))))
-          (if (or (fx< adv 0) (fx>= adv 16777216)) 0 (fxor (fxshl adv 36) (cp->utf8-le-len (fxand pk 16777215))))))))
-
-  ;; Dense 18-slot jump-table matcher (separates `#` 35 from `a..r` 97..114 for O(1) indirect jump instead of binary search!).
-  (def- fast-ent-w7-u8 ((s str) (j i64) (b i64)) -> i64
-    (let* ((w7 (bytes-u56-at s (fx+ j 1)))
-           (er (fx- b (fx+ j 1)))
-           (c0 (fxand w7 255)))
+  ;; Decodes the digits of a numeric reference and its `;` from the 7 bytes in w, of which rem are in range: returns
+  ;; `((digits + 1) << 24) | scalar`, or -1 for anything the general decoder has to look at.
+  (def- num-w7 ((w i64) (rem i64) (n i64) (acc i64) (radix i64)) -> i64
+    (let ((c (fxand w 255)))
       (cond
-        ((fx= c0 35) (fast-num-u8 s j b w7 er))
-        ((fx>= er 7) (fast-ent-w7-checked s j b))
+        ((fx>= n rem) -1)
+        ((fx= c 59)
+         (if (and (fx> acc 0) (fx<= acc 1114111) (or (fx< acc 128) (fx> acc 159)) (or (fx< acc 55296) (fx> acc 57343)))
+           (fxor (fxshl (fx+ n 1) 24) acc) -1))
         (t
-         (case c0
-           ((97) (cond ((and (fx>= er 4) (fx= (fxand w7 4294967295) (lit-le "amp;"))) (ent-pk4 5 1 38 0 0))
-                       ((and (fx>= er 5) (fx= (fxand w7 1099511627775) (lit-le "apos;"))) (ent-pk4 6 1 39 0 0))
-                       (t 0)))
-           ((99) (if (and (fx>= er 5) (fx= (fxand w7 1099511627775) (lit-le "copy;"))) (ent-pk4 6 2 194 169 0) 0))
-           ((103) (if (and (fx>= er 3) (fx= (fxand w7 16777215) (lit-le "gt;"))) (ent-pk4 4 1 62 0 0) 0))
-           ((108) (cond ((and (fx>= er 3) (fx= (fxand w7 16777215) (lit-le "lt;"))) (ent-pk4 4 1 60 0 0))
-                        ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "ldquo;"))) (ent-pk4 7 3 226 128 156))
-                        ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "lsquo;"))) (ent-pk4 7 3 226 128 152))
-                        (t 0)))
-           ((109) (if (and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "mdash;"))) (ent-pk4 7 3 226 128 148) 0))
-           ((110) (cond ((and (fx>= er 5) (fx= (fxand w7 1099511627775) (lit-le "nbsp;"))) (ent-pk4 6 2 194 160 0))
-                        ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "ndash;"))) (ent-pk4 7 3 226 128 147))
-                        (t 0)))
-           ((113) (if (and (fx>= er 5) (fx= (fxand w7 1099511627775) (lit-le "quot;"))) (ent-pk4 6 1 34 0 0) 0))
-           ((114) (cond ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "rdquo;"))) (ent-pk4 7 3 226 128 157))
-                        ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "rsquo;"))) (ent-pk4 7 3 226 128 153))
-                        (t 0)))
-           (else 0))))))
+         (let ((d
+                 (cond
+                   ((fx<= c 57) (fx- c 48))
+                   ((fx= radix 16) (digit c 16))
+                   (t -1))))
+           (if (or (fx< d 0) (fx>= n 6)) -1 (num-w7 (fxshr w 8) rem (fx+ n 1) (fx+ (fx* acc radix) d) radix)))))))
 
-  ;; Cold non-acyclic single-step fallback for decode-u8-lt-loop/decode-u8-loop (keeps 3 KiB of cold code OUT of hot L1i!).
-  ;; Strictly zero-alloc PTW (__pwf)-eligible single-step cold entity decoder covering all 2,231 WHATWG named entities
-  ;; (1- and 2-codepoint), numeric refs, attribute legacy boundaries, and literal `&` without pair allocation.
-  ;; Stores new pool offset p1 in dst[0..4) and next source offset nx in dst[4..8).
+  ;; Numeric reference at j whose bytes from j + 1 are in w7: `(adv << 36) | (ulen << 32) | utf8_le`, or 0 for the cold path.
+  (def- fast-num-u8 ((s str) (j i64) (b i64) (w7 i64)) -> i64
+    (let* ((hex (fx= (fxand (fxshr w7 8) 223) 88)) (k (if hex 3 2)) (q (fx+ j k))
+           (pk (if (fx> (fx+ q 7) (len s)) -1 (num-w7 (bytes-u56-at s q) (fx- b q) 0 0 (if hex 16 10)))))
+      (if (fx< pk 0) 0 (fxor (fxshl (fx+ k (fxshr pk 24)) 36) (cp->utf8-le-len (fxand pk 16777215))))))
+
+  ;; Matches a hot named or numeric reference at j that must close before b; needs j + 8 <= len(s). The word it reads may run
+  ;; past b, so a match counts only when its advance stays inside.
+  (def- fast-ent-w7-u8 ((s str) (j i64) (b i64)) -> i64
+    (let ((pk (fast-ent-w7-checked s j b)))
+      (if (fx> (fx+ j (fxshr pk 36)) b) 0 pk)))
+
+  ;; Decodes the reference at the `&` at j, or copies the `&`, for every case the fast matchers leave: all named references
+  ;; (1 and 2 scalars), numeric ones, and the attribute rule. Writes up to 8 bytes at p without allocating, then the new pool
+  ;; offset in dst[0..4) and the next source offset in dst[4..8).
   (def- u8-cold-step ((dst !u8-vec) (p i64) (s str) (j i64) (b i64) (attr bool)) -> !u8-vec
     (if (fx< p 0) (u8-cold-step dst 0 s j b attr)
-      (let* ((p1 (fx+ j 1)) (c (if (fx< p1 b) (b-at s p1) -1)))
-        (cond
-          ((fx= c 35)
-           (let* ((nr (numeric-ref s (fx+ j 2) b)) (used (fxand nr 4294967295)))
-             (if (fx= used 0)
-               (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set dst p 38) 0 (fx+ p 1)) 4 p1)
-               (let ((u (cp->utf8-le-len (fxshr nr 32))))
-                 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 dst p (fxand u 4294967295)) 0 (fx+ p (fxshr u 32))) 4 (fx+ (fx+ j 2) used))))))
-          ((alnum? c)
-           (let* ((er (entity-match s p1 b)) (used (fxshr er 42)) (nx (fx+ p1 used)))
-             (if (or (fx= used 0)
-                     (and attr (not (fx= (b-at s (fx- nx 1)) 59)) (fx< nx b)
-                          (let ((d (b-at s nx))) (or (fx= d 61) (alnum? d)))))
-               (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set dst p 38) 0 (fx+ p 1)) 4 p1)
-               (let* ((c1 (fxand er 2097151)) (c2 (fxand (fxshr er 21) 2097151))
-                      (u1 (cp->utf8-le-len c1)) (l1 (fxshr u1 32))
-                      ((d1 !u8-vec) (u8-vec-set-u32 dst p (fxand u1 4294967295))))
-                 (if (fx= c2 0)
-                   (u8-vec-set-u32 (u8-vec-set-u32 d1 0 (fx+ p l1)) 4 nx)
-                   (let ((u2 (cp->utf8-le-len c2)))
-                     (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 d1 (fx+ p l1) (fxand u2 4294967295)) 0 (fx+ (fx+ p l1) (fxshr u2 32))) 4 nx)))))))
-          (t (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set dst p 38) 0 (fx+ p 1)) 4 p1))))))
+      (let* ((j1 (fx+ j 1)) (num (if (and (fx< j1 b) (fx= (b-at s j1) 35)) (numeric-ref s (fx+ j 2) b) 0))
+             (er (if (fx> num 0) (fxshr num 32) (name-ref s j b attr)))
+             (nx (if (fx> num 0) (fx+ (fx+ j 2) (fxand num 4294967295)) (fx+ j1 (fxshr er 42))))
+             (u1 (cp->utf8-le-len (if (fx= er 0) 38 (fxand er 2097151)))) (c2 (fxand (fxshr er 21) 2097151)) (p1 (fx+ p (fxshr u1 32)))
+             (u2 (if (fx= c2 0) 0 (cp->utf8-le-len c2))))
+        (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 dst p (fxand u1 4294967295)) p1 (fxand u2 4294967295))
+                          0 (fx+ p1 (fxshr u2 32))) 4 nx))))
 
   ;; Zero-alloc byte-at-a-time tail used when fewer than 7 bytes remain in source string s (stores final p in dst[0..4)).
   (def- decode-u8-tail ((dst !u8-vec) (p i64) (s str) (i i64) (b i64) (attr bool)) -> !u8-vec
@@ -1394,10 +1287,11 @@ zscr:1D4CF zwj:200D zwnj:200C")
                 (p1 (u8-vec-u32-at d1 0)) (nx1 (u8-vec-u32-at d1 4)))
            (decode-u8-lt-tail d1 p1 s nx1 n)))))
 
-  ;; Fast named+numeric entity matcher when caller already proved `j + 8 <= n` (er >= 7; zero er checks on named arm).
+  ;; Fast named and numeric entity matcher; needs `j + 8 <= len(s)`. Named matches do not check the slice end n, so a caller
+  ;; with `j + 8 > n` has to compare the advance itself (fast-ent-w7-u8).
   (def- fast-ent-w7-checked ((s str) (j i64) (n i64)) -> i64
     (let* ((w7 (bytes-u56-at s (fx+ j 1))) (c0 (fxand w7 255)))
-      (if (fx= c0 35) (fast-num-u8 s j n w7 (fx- n (fx+ j 1)))
+      (if (fx= c0 35) (fast-num-u8 s j n w7)
         (case c0
           ((97) (cond ((fx= (fxand w7 4294967295) (lit-le "amp;")) (ent-pk4 5 1 38 0 0))
                       ((fx= (fxand w7 1099511627775) (lit-le "apos;")) (ent-pk4 6 1 39 0 0))
