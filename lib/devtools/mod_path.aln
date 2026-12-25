@@ -1,0 +1,320 @@
+;;; lib/devtools/mod_path.aln -- From a module name to its file: the one lookup every tool and audit shares.
+;;;
+;;; Module `a.b_c` lives at `a/b_c.aln`. In a library root that holds the marker file `TOPIC-FOLDERS`, it may instead
+;;; live in one topic folder of its package, `a/<topic>_mods/b_c.aln`. The folder is not part of the name. A topic is a
+;;; lowercase letter, then lowercase letters, digits or `_`, so a shell glob, any file system and this lookup agree.
+;;;
+;;; - The entry directory comes first, by exact path only. Then every library root is settled, in order.
+;;; - A refused path, an I/O error or an ambiguity in ANY library root ends the search, even after a hit.
+;;; - The lookup never reads a module. Callers check `(module ...)` with their own reader, as at an exact path.
+;;; - A `Search` indexes each package's topic folders once. Open a new one per invocation or request, never keep it.
+(module devtools.mod_path
+  (export Lookup Found Absent Ambiguous Refused IoError Search open-search find-module stop-text
+          module-file locate locate-all locate-in package-files library-files marked-p flat-path topic-p)
+
+  ;; Outcome of one lookup. `Absent` carries a package path that exists but is not a directory, or "".
+  (data Lookup (Found (path str)) (Absent (blocked str)) (Ambiguous (why str)) (Refused (why str)) (IoError (why str)))
+
+  ;; A library root: `Found dir` once validated, and whether its marker opts in to topic folders.
+  (struct Root (state Lookup) (topics bool))
+
+  ;; Topic files of one package, `leaf name -> paths`, or the reason the package cannot be searched.
+  (struct Pkg (bad (? Lookup)) (files (map str (list str))))
+
+  ;; One invocation's search state; `idx` maps a package directory to its index.
+  (struct Search (entry Root) (libs (list Root)) (idx (map str Pkg)))
+
+  ;; Extension of a module file: the one place to change if modules get a second extension. `leaf-file` names the file to
+  ;; look for. `module-stem` is what two files of one module share, or "" for another kind of file, so m.aln and a second
+  ;; kind of m would be duplicates.
+  (def- module-ext () -> str ".aln")
+  (def- leaf-file ((segs (list str))) -> str (cat (last-of segs) (module-ext)))
+  (def- module-stem ((leaf str)) -> str
+    (let ((n (fx- (len leaf) (len (module-ext))))) (if (and (fx> n 0) (equal (string-downcase (sub leaf n (len leaf))) (module-ext))) (sub leaf 0 n) "")))
+
+  (def- join ((d str) (n str)) -> str (if (fx= (at d -1) 47) (cat d n) (cat d "/" n)))
+
+  ;; File kind bits of path p without following a link, or 0 when absent. Raises on any other error.
+  (def- kind ((p str)) -> i64 !fs-ro
+    (let ((st (sys-lstat p))) (if (null st) 0 (fxand (nth 2 st) 61440))))
+
+  ;; Split s at byte b.
+  (def- split ((s str) (b i64) (i i64) (acc (list str))) -> (list str)
+    (let ((j (bytes-find-byte s i b)))
+      (if (fx< j 0) (reverse (cons (sub s i (len s)) acc)) (split s b (fx+ j 1) (cons (sub s i j) acc)))))
+
+  (def- word-p ((e str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (let ((c (at e i))) (and (or (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (and (fx>= c 48) (fx<= c 57))) (word-p e (fx+ i 1) n)))))
+
+  ;; True for a name with the reserved suffix `_mods`.
+  (def- reserved-p ((e str)) -> bool (let ((n (len e))) (and (fx>= n 5) (string-eq-at e (fx- n 5) "_mods"))))
+
+  ;; True for a valid topic folder name. Any other name with the reserved suffix is refused in an opted-in root.
+  (def topic-p ((e str)) -> bool
+    (let ((n (len e))) (and (fx> n 5) (reserved-p e) (fx>= (at e 0) 97) (fx<= (at e 0) 122) (word-p e 0 n))))
+
+  ;; Where macOS itself links p (/tmp and /var into a real /private), or "". Linux, which has /proc/self, has no exception.
+  (def- os-link ((p str)) -> str !fs-ro
+    (let ((to (if (member p (list "/tmp" "/var")) (sys-readlink p) nil)) (real (cat "/private" p)))
+      (if (and (stringp to) (or (equal to (cat "private" p)) (equal to real))
+               (fx= (kind "/proc/self") 0) (fx= (kind "/private") 16384) (fx= (kind real) 16384)) real "")))
+
+  ;; First symlink on the way to a root, checking each component before a `..` can pop it, or "".
+  (def- link-in ((segs (list str)) (stk (list str)) (abs bool)) -> str !fs-ro
+    (if (null segs) ""
+      (let ((s (car segs)) (up (if (null stk) "" (car stk))))
+        (cond
+          ((or (equal s "") (equal s ".")) (link-in (cdr segs) stk abs))
+          ((and (equal s "..") (or abs (not (or (null stk) (equal up "..") (and (fx> (len up) 3) (equal (sub up -3 (len up)) "/.."))))))
+           (link-in (cdr segs) (if (null stk) nil (cdr stk)) abs))
+          (t
+           (let ((p (if (null stk) (if abs (cat "/" s) s) (cat up "/" s))))
+             (if (not (fx= (kind p) 40960)) (link-in (cdr segs) (cons p stk) abs)
+               (let ((os (if (and abs (null stk)) (os-link p) "")))
+                 (if (equal os "") p (link-in (cdr segs) (list os) abs))))))))))
+
+  ;; Classify a module file without following links.
+  (def- probe ((p str)) -> Lookup !fs-ro
+    (let ((k (kind p)))
+      (cond
+        ((fx= k 0) (Absent ""))
+        ((fx= k 40960) (Refused (cat "Security error: refusing symlinked module path: " p)))
+        ((fx= k 32768) (Found p))
+        (t (Refused (cat "Security error: module path is not a regular file: " p))))))
+
+  ;; Validate one root. Only library roots may opt in; an unknown marker version is refused.
+  (def- check-root ((dir0 str) (lib bool)) -> Root !fs-ro
+    (let ((dir (sub dir0 0 (trimmed-len dir0 (len dir0)))))
+      (cond
+        ((fx= (len dir) 0) (make-root (Absent "") nil))
+        ((has-ctrl-p dir 0) (make-root (Refused (cat "Security error: invalid search root: " dir)) nil))
+        (t
+         (let ((link (link-in (split dir 47 0 nil) nil (fx= (at dir 0) 47))))
+           (cond
+             ((not (equal link "")) (make-root (Refused (cat "Security error: refusing symlinked module path: " link)) nil))
+             ((not (fx= (kind dir) 16384)) (make-root (Absent "") nil))
+             ((not lib) (make-root (Found dir) nil))
+             (t
+              (match (probe (join dir "TOPIC-FOLDERS"))
+                ((Absent _) (make-root (Found dir) nil))
+                ((Found p)
+                 (if (marker-p (car (split (read-file p) 10 0 nil))) (make-root (Found dir) t)
+                   (make-root (Refused (cat "Module error: unsupported topic folder marker, update the Alien tools: " p)) nil)))
+                (r (make-root r nil))))))))))
+
+  ;; First line of a supported marker; a Windows checkout may end it with a carriage return.
+  (def- marker-p ((l str)) -> bool (or (equal l "alien-topic-folders 1") (equal l "alien-topic-folders 1\r")))
+
+  ;; Length of s without trailing slashes, keeping a lone "/".
+  (def- trimmed-len ((s str) (n i64)) -> i64
+    (if (and (fx> n 1) (fx= (at s (fx- n 1)) 47)) (trimmed-len s (fx- n 1)) n))
+
+  (def- has-ctrl-p ((s str) (i i64)) -> bool
+    (and (fx< i (len s)) (or (fx< (at s i) 32) (fx= (at s i) 127) (has-ctrl-p s (fx+ i 1)))))
+
+  ;; Walk the package part of a module path: `Found dir`, or why it stops.
+  (def- package-dir ((dir str) (segs (list str))) -> Lookup !fs-ro
+    (if (null (cdr segs)) (Found dir)
+      (let* ((p (join dir (car segs))) (k (kind p)))
+        (cond
+          ((fx= k 0) (Absent ""))
+          ((fx= k 40960) (Refused (cat "Security error: refusing symlinked module path: " p)))
+          ((fx= k 16384) (package-dir p (cdr segs)))
+          (t (Absent p))))))
+
+  (def- unreadable ((d str) (rc str)) -> Pkg
+    (make-pkg (IoError (cat "Module error: cannot read directory " d " (error " rc ")")) (map)))
+
+  (def- add-files ((dir str) (names (list str)) (m (map str (list str)))) -> (map str (list str))
+    (if (null names) m (add-files dir (cdr names) (put m (car names) (cons (join dir (car names)) (get-or m (car names) nil))))))
+
+  ;; Index every topic folder among `names`; a linked, special or unreadable one spoils the package.
+  (def- index-topics ((dir str) (names (list str)) (m (map str (list str)))) -> Pkg !fs-ro
+    (cond
+      ((null names) (make-pkg nil m))
+      ((not (reserved-p (car names))) (index-topics dir (cdr names) m))
+      ((not (topic-p (car names))) (make-pkg (Refused (cat "Module error: invalid topic folder name: " (join dir (car names)))) (map)))
+      (t
+       (let ((d (join dir (car names))))
+         (if (not (fx= (kind d) 16384))
+           (make-pkg (Refused (cat "Security error: topic folder is not a real directory: " d)) (map))
+           (let ((es (sys-readdir-result d)))
+             (if (numberp es) (unreadable d (str es)) (index-topics dir (cdr names) (add-files d es m)))))))))
+
+  (def- index-package ((dir str)) -> Pkg !fs-ro
+    (let ((es (sys-readdir-result dir))) (if (numberp es) (unreadable dir (str es)) (index-topics dir es (map)))))
+
+  ;; Resolve file `leaf` of an indexed package.
+  (def- in-topics ((k Pkg) (leaf str)) -> Lookup !fs-ro
+    (let ((hits (get-or (pkg-files k) leaf nil)) (bad (pkg-bad k)))
+      (cond
+        (bad bad)
+        ((null hits) (Absent ""))
+        ((null (cdr hits)) (probe (car hits)))
+        (t (Ambiguous (cat "Module error: two topic folders hold the same module file: " (string-join (in-order (car hits) (cadr hits)) " and ")))))))
+
+  (def- before-p ((a str) (b str) (i i64)) -> bool
+    (cond ((or (fx>= i (len a)) (fx>= i (len b))) (fx< (len a) (len b))) ((fx= (at a i) (at b i)) (before-p a b (fx+ i 1))) (t (fx< (at a i) (at b i)))))
+
+  ;; Two paths in a fixed order, so the message does not depend on the directory order.
+  (def- in-order ((a str) (b str)) -> (list str) (if (before-p a b 0) (list a b) (list b a)))
+
+  ;; Settle one root completely.
+  (def- settle ((r Root) (segs (list str)) (leaf str) (idx (map str Pkg))) -> (pair (map str Pkg) Lookup) !fs-ro
+    (match (root-state r)
+      ((Found dir)
+       (match (package-dir dir segs)
+         ((Found d)
+          (match (probe (join d leaf))
+            ((Absent b)
+             (if (not (root-topics r)) (cons idx (Absent b))
+               (let ((k (if (has idx d) (get idx d) (index-package d))))
+                 (cons (put idx d k) (in-topics k leaf)))))
+            (x (cons idx x))))
+         (x (cons idx x))))
+      (x (cons idx x))))
+
+  ;; Settle every library root: any stop wins, else the first hit. With several roots a blocked package is a stop.
+  (def- settle-all ((rs (list Root)) (segs (list str)) (leaf str) (multi bool) (idx (map str Pkg)) (hit Lookup))
+      -> (pair (map str Pkg) Lookup) !fs-ro
+    (if (null rs) (cons idx hit)
+      (let* ((r (settle (car rs) segs leaf idx)) (i (car r)))
+        (match (cdr r)
+          ((Found p) (settle-all (cdr rs) segs leaf multi i (match hit ((Absent _) (Found p)) (h h))))
+          ((Absent b)
+           (if (and multi (fx> (len b) 0)) (cons i (Refused (cat "Security error: package path is not a directory: " b)))
+             (settle-all (cdr rs) segs leaf multi i hit)))
+          (stop (cons i stop))))))
+
+  ;; Path segments of a module name, or nil when one is empty or holds a slash.
+  (def- name-segs ((name str)) -> (list str)
+    (let ((segs (split name 46 0 nil)))
+      (if (or (member "" segs) (fx>= (bytes-find-byte name 0 47) 0) (has-ctrl-p name 0)) nil segs)))
+
+  (def- last-of ((xs (list str))) -> str (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
+
+  (def- open-root ((dir str) (lib bool)) -> Root (!fs-ro !try)
+    (let ((r (xa-try (lambda () (check-root dir lib)))))
+      (if (eq (at r 0) 'ok) (at r 1) (make-root (IoError (cat "Module error: cannot inspect search root " dir)) nil))))
+
+  (def- open-roots ((dirs (list str))) -> (list Root) (!fs-ro !try)
+    (if (null dirs) nil (cons (open-root (car dirs) t) (open-roots (cdr dirs)))))
+
+  ;; Start a search for one invocation: the entry directory ("" for none) and the library roots in order.
+  (def open-search ((entry str) (libs (list str))) -> Search (!fs-ro !try)
+    (make-search (open-root entry nil) (open-roots libs) (map)))
+
+  (def- find-raw ((s Search) (segs (list str)) (leaf str)) -> (pair (map str Pkg) Lookup) !fs-ro
+    (let ((e (settle (search-entry s) segs leaf (search-idx s))))
+      (match (cdr e)
+        ((Absent _) (settle-all (search-libs s) segs leaf (pairp (cdr (search-libs s))) (search-idx s) (Absent "")))
+        (_ e))))
+
+  ;; Find module `name`, returning the search to use for the next name.
+  (def find-module ((s Search) (name str)) -> (pair Search Lookup) (!fs-ro !try)
+    (let ((segs (name-segs name)))
+      (if (null segs) (cons s (Refused (cat "Security error: invalid module name: " name)))
+        (let ((r (xa-try (lambda () (find-raw s segs (leaf-file segs))))))
+          (if (eq (at r 0) 'ok) (cons (make-search (search-entry s) (search-libs s) (car (at r 1))) (cdr (at r 1)))
+            (cons s (IoError (cat "Module error: cannot inspect the path of module '" name "'"))))))))
+
+  ;; Error text of a lookup that must stop the caller, or nil for `Found` and `Absent`.
+  (def stop-text ((r Lookup)) -> (? str)
+    (match r ((Ambiguous w) w) ((Refused w) w) ((IoError w) w) (_ nil)))
+
+  ;; --- For audits, which read one library root and may simply fail ---
+
+  ;; Path of a lookup, nil when absent; raises on anything that must stop.
+  (def- path-or-raise ((r Lookup)) -> (? str)
+    (match r ((Found p) p) ((Absent _) nil) (x (error (or (stop-text x) "")))))
+
+  ;; File of module `name` in library root `lib`, or nil when there is none. Raises on refusal, I/O error or ambiguity.
+  (def module-file ((lib str) (name str)) -> (? str) !fs-ro
+    (let ((segs (name-segs name)))
+      (if (null segs) (error (cat "invalid module name: " name))
+        (path-or-raise (cdr (settle (check-root lib t) segs (leaf-file segs) (map)))))))
+
+  (def- cut-leaf ((p str) (i i64)) -> i64 (if (or (fx< i 0) (fx= (at p i) 47)) i (cut-leaf p (fx- i 1))))
+
+  ;; Repository path `rel` (flat, such as lib/a/b.aln) as checkout `root` stores it today, by the rules of `find-module`
+  ;; for the root `lib/`. Returns `rel` when there is no such file, or when it is not under lib/, so the caller's own read
+  ;; reports it. Raises on refusal, I/O error or ambiguity.
+  (def locate ((root str) (rel str)) -> str !fs-ro (car (locate-all root (list rel))))
+
+  ;; `locate` for many paths, listing each package once.
+  (def locate-all ((root str) (rels (list str))) -> (list str) !fs-ro
+    (let ((base (join root ""))) (locate-under base "lib/" (check-root (cat base "lib") t) rels (map) nil)))
+
+  ;; `locate` for a path relative to library root `lib`, such as a/b.aln.
+  (def locate-in ((lib str) (rel str)) -> str !fs-ro (car (locate-under (join lib "") "" (check-root lib t) (list rel) (map) nil)))
+
+  (def- locate-under ((base str) (pre str) (lib Root) (rels (list str)) (idx (map str Pkg)) (acc (list str))) -> (list str) !fs-ro
+    (if (null rels) (reverse acc)
+      (let* ((rel (car rels)) (segs (if (string-eq-at rel 0 pre) (split (sub rel (len pre) (len rel)) 47 0 nil) nil)))
+        (if (or (null segs) (member "" segs)) (locate-under base pre lib (cdr rels) idx (cons rel acc))
+          (let* ((r (settle lib segs (last-of segs) idx)) (p (path-or-raise (cdr r))))
+            (locate-under base pre lib (cdr rels) (car r) (cons (if p (sub p (len base) (len p)) rel) acc)))))))
+
+  (def- package-names ((dir str) (pre str)) -> (list str) !fs-ro
+    (let ((es (sys-readdir-result dir)))
+      (if (or (numberp es) (not (fx= (kind dir) 16384))) (error (cat "Module error: cannot read directory " dir))
+        (with-prefix pre es))))
+
+  (def- with-prefix ((pre str) (es (list str))) -> (list str) (if (null es) nil (cons (cat pre (car es)) (with-prefix pre (cdr es)))))
+
+  ;; Library root that `dir` belongs to: the nearest folder named lib on the way up, or `dir` itself.
+  (def- root-above ((dir str) (at-dir str)) -> str
+    (let ((i (cut-leaf at-dir (fx- (len at-dir) 1))))
+      (cond ((equal (sub at-dir (fx+ i 1) (len at-dir)) "lib") at-dir) ((fx<= i 0) dir) (t (root-above dir (sub at-dir 0 i))))))
+
+  ;; True when library root `lib` has a valid marker of its own. Raises on a bad one.
+  (def marked-p ((lib str)) -> bool !fs-ro
+    (let* ((r (check-root lib t)) (why (stop-text (root-state r)))) (if why (error why) (root-topics r))))
+
+  (def- check-reals ((dir str) (es (list str))) -> bool !fs-ro
+    (cond ((null es) t) ((fx= (at (car es) 0) 46) (check-reals dir (cdr es)))
+          (t (match (probe (join dir (car es))) ((Found _) (check-reals dir (cdr es))) (x (error (or (stop-text x) "")))))))
+
+  (def- topic-entries ((dir str) (es (list str)) (acc (list str))) -> (list str) !fs-ro
+    (cond
+      ((null es) acc)
+      ((not (reserved-p (car es))) (topic-entries dir (cdr es) acc))
+      ((not (topic-p (car es))) (error (cat "Module error: invalid topic folder name: " (join dir (car es)))))
+      (t (let* ((d (join dir (car es))) (fs (package-names d "")) (_ (check-reals d fs)))
+           (topic-entries dir (cdr es) (append (with-prefix (cat (car es) "/") fs) acc))))))
+
+  ;; Entries of package directory `dir`, then the files of its topic folders as `<topic>_mods/<file>`. Raises when a topic
+  ;; folder is linked, unreadable or misnamed, holds anything but regular files, or when its library root has no marker.
+  (def package-files ((dir str)) -> (list str) !fs-ro
+    (list-package dir (marked-p (root-above dir dir))))
+
+  (def- list-package ((dir str) (marked bool)) -> (list str) !fs-ro
+    (let* ((es (package-names dir "")) (ts (topic-entries dir es nil)))
+      (if (and (pairp ts) (not marked)) (error (cat "Module error: topic folders without a TOPIC-FOLDERS marker: " dir))
+        (append es ts))))
+
+  ;; Every file below library root `lib`, relative to it, without hidden ones. Raises unless each module has one file: a
+  ;; topic file must not also exist at its exact path or in a second topic folder. Module files and folders have lowercase
+  ;; names, because on macOS and Windows M.aln answers for module m. Raises too on a bad marker, even while there is no
+  ;; topic folder, on what `package-files` refuses and on any link.
+  (def library-files ((lib str)) -> (list str) !fs-ro (walk-package lib (marked-p lib) "" nil))
+
+  (def- walk-package ((lib str) (marked bool) (pre str) (acc (list str))) -> (list str) !fs-ro
+    (let ((d (if (equal pre "") lib (join lib (sub pre 0 (fx- (len pre) 1)))))) (walk-entries lib marked pre d (list-package d marked) (map) acc)))
+
+  (def- walk-entries ((lib str) (marked bool) (pre str) (dir str) (es (list str)) (seen (map str str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null es) acc
+      (let* ((e (car es)) (p (join dir e)) (leaf (sub e (fx+ (cut-leaf e (fx- (len e) 1)) 1) (len e))) (m (module-stem leaf)) (k (kind p)))
+        (cond
+          ((or (topic-p e) (fx= (at leaf 0) 46)) (walk-entries lib marked pre dir (cdr es) seen acc))
+          ((and (or (fx= k 16384) (fx> (len m) 0)) (not (equal (string-downcase leaf) leaf)))
+           (error (cat "Module error: a module file or folder needs a lowercase name: " p)))
+          ((and (fx> (len m) 0) (has seen m)) (error (cat "Module error: two files hold one library module: " (string-join (in-order (join dir (get seen m)) p) " and "))))
+          ((fx= k 16384) (walk-entries lib marked pre dir (cdr es) seen (walk-package lib marked (cat pre e "/") acc)))
+          ((fx= k 32768) (walk-entries lib marked pre dir (cdr es) (if (fx> (len m) 0) (put seen m e) seen) (cons (cat pre e) acc)))
+          (t (error (cat "Security error: not a regular file or directory: " p)))))))
+
+  ;; Path without its topic folder: lib/a/t_mods/b.aln -> lib/a/b.aln. Other paths are unchanged.
+  (def flat-path ((p str)) -> str
+    (let* ((i (cut-leaf p (fx- (len p) 1))) (j (if (fx< i 0) -1 (cut-leaf p (fx- i 1)))))
+      (if (and (fx>= i 0) (topic-p (sub p (fx+ j 1) i))) (cat (sub p 0 (fx+ j 1)) (sub p (fx+ i 1) (len p))) p))))

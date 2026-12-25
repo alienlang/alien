@@ -88,8 +88,8 @@ EVAL_MODULES := tools/eval/xa_eval_scope.aln tools/eval/xa_eval_core.aln tools/e
 AIR_EVAL_MODULES := $(addprefix tools/air_eval/xa_air_eval_,core.aln mem.aln exec.aln builtins.aln t21.aln selftest.aln) tools/xa_air_eval.aln
 # alien-run source shards, in concatenation order: utilities/portability/discovery/cache-keys core, binary cache +
 # compile/exec + CLI parsing + self-test suite, then the tools/xa_run.aln CLI driver.
-RUN_MODULES := $(addprefix tools/run/xa_run_,core.aln exec.aln) tools/xa_run.aln
-OPT_MODULES := $(addprefix tools/opt/xa_opt_,core.aln pure.aln laws_verify.aln egraph.aln rewrite.aln lean.aln selftest_a.aln selftest_b.aln selftest_t12.aln t15.aln t18b.aln t21.aln t21a.aln selftest_t15.aln t18.aln selftest_t18.aln selftest_t18b.aln selftest_t21.aln selftest_t21a.aln guard.aln) tools/xa_opt.aln
+RUN_MODULES := lib/devtools/mod_path.aln $(addprefix tools/run/xa_run_,core.aln exec.aln) tools/xa_run.aln
+OPT_MODULES := lib/devtools/mod_path.aln $(addprefix tools/opt/xa_opt_,core.aln pure.aln laws_verify.aln egraph.aln rewrite.aln lean.aln selftest_a.aln selftest_b.aln selftest_t12.aln t15.aln t18b.aln t21.aln t21a.aln selftest_t15.aln t18.aln selftest_t18.aln selftest_t18b.aln selftest_t21.aln selftest_t21a.aln guard.aln) tools/xa_opt.aln
 T9C_MODULES := $(addprefix tools/t9c/xa_t9c_,types.aln audit.aln)
 VERIFY_MODULES := $(addprefix tools/verify/xa_verify_,parse.aln t12.aln t15.aln t18.aln t18a.aln t18b.aln t21.aln t21c.aln t21a.aln audit.aln kernel.aln vc.aln vc_eval.aln traits.aln t9c_raw.aln equiv.aln) $(addprefix tests/tools/verify/xa_verify_,selftest.aln t12_selftest.aln t15_selftest.aln t18_selftest.aln t18a_selftest.aln t18b_selftest.aln t21_selftest.aln t21c_selftest.aln t21a_selftest.aln) tools/xa_verify.aln
 VERIFY_MODULES := $(T9C_MODULES) $(VERIFY_MODULES)
@@ -101,7 +101,7 @@ FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover
 IR_VERIFY_MODULES := lib/result.aln lib/wasm_checked.aln lib/elf_checked.aln tools/ir_verify/xa_irv_core.aln tools/ir_verify/xa_irv_fs_atomics.aln tools/ir_verify/xa_ir_verify_r2_03.aln $(addprefix tools/ir_verify/xa_irv_,dataflow.aln encoder.aln air.aln mir.aln mir_step.aln mir_policy.aln mir_interproc.aln a64.aln a64_csp.aln a64_csp_b.aln a64_csp_bind.aln a64_tier2.aln a64_frame.aln a64_frame_b.aln a64_hof.aln ct_air.aln ct.aln ct_a64.aln ct_zc.aln ct_leaf.aln ct_leaf_a64.aln ct_leaf_shim.aln fs_p3.aln) $(addprefix tests/ir_verify/xa_irv_,tests_neg_a.aln tests_neg_b.aln tests_neg_c.aln tests_policy.aln tests_nhr.aln tests_a64.aln tests_a64_b.aln tests_a64_csp.aln) $(addprefix tools/ir_verify/xa_irv_,elf_bind.aln fpre_t2.aln fpre.aln fs_priv.aln fs_priv_b.aln) $(addprefix tests/ir_verify/xa_irv_,tests_sip.aln tests_leaf.aln tests_a64_hof.aln) tools/ir_verify/xa_irv_fs_static.aln tools/ir_verify/xa_irv_fs_static_obj.aln tests/ir_verify/xa_irv_tests_fs_static.aln tools/ir_verify/xa_irv_validators.aln tests/ir_verify/xa_irv_tests_validators.aln tools/ir_verify/xa_irv_wasm_fs.aln tools/ir_verify/xa_irv_wasm_fs_br.aln tests/ir_verify/xa_irv_tests_wasm_fs.aln tools/ir_verify/xa_irv_selftest.aln tools/xa_ir_verify.aln
 # alien CLI source shards, in concatenation order: core/parsing, daemon/JIT, compile/eval-fast, import/macro bundler,
 # verification/pruner/streams, then the tools/xa_cli.aln driver.
-CLI_MODULES := tools/common/xa_make_scan.aln $(addprefix tools/alien_cli/xa_cli_,core.aln freestanding.aln warn_unreach.aln opt_notes.aln daemon_jit.aln compile.aln compile_b.aln bundle.aln verify.aln) tools/xa_cli.aln
+CLI_MODULES := lib/devtools/mod_path.aln tools/common/xa_make_scan.aln $(addprefix tools/alien_cli/xa_cli_,core.aln freestanding.aln warn_unreach.aln opt_notes.aln daemon_jit.aln compile.aln compile_b.aln bundle.aln verify.aln) tools/xa_cli.aln
 # self-test source shards, in concatenation order: core/helpers, phase 0 scaffolding, phases 1-8,
 # phases 9-13, phases 14-15, phases 16-17, phases 18+, then the tools/xa_self_test.aln CLI driver.
 SELF_TEST_MODULES := tools/common/xa_make_scan.aln $(addprefix tools/self_test/xa_st_,core.aln phase0.aln phases1_8.aln phases9_13.aln phases14_15.aln phases16_17.aln phases18plus.aln t21c.aln t21a.aln) tools/xa_self_test.aln
@@ -710,14 +710,14 @@ build/alien-run: build/xa_run_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 # The CLI resolves the sibling manifest import for both native and direct script runs.
-RUNNER_SRCS := tools/xa_run_tests.aln tools/xa_run_tests_lib.aln \
+RUNNER_SRCS := tools/xa_run_tests.aln lib/devtools/mod_path.aln tools/xa_run_tests_lib.aln \
 	lib/str.aln lib/cli.aln lib/sh.aln lib/testkit.aln
 build/alien-runner: $(RUNNER_SRCS) build/alien $(compiler-prereq) | build
 	@$(call cached-tool,alien-runner,$(RUNNER_SRCS) build/alien,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" --file tools/xa_run_tests.aln --bin "$$staging/tool")
 
 # Use the normal import resolver and include the CLI's transitive library inputs in the cache key.
-MVC_CLI_SRCS := tools/mvc/alien_mvc.aln lib/result.aln lib/sh.aln lib/str.aln \
+MVC_CLI_SRCS := tools/mvc/alien_mvc.aln lib/devtools/mod_path.aln lib/result.aln lib/sh.aln lib/str.aln \
 	lib/mvc/schema.aln lib/mvc/core.aln lib/mvc/changeset.aln lib/db/types.aln \
 	lib/json.aln lib/json_scan.aln lib/regex.aln lib/regex_syntax.aln lib/regex_dfa.aln \
 	lib/touch/fe_builtins.aln lib/touch/fe_sexpr.aln lib/touch/codec.aln lib/touch/proto_ids.aln
@@ -739,7 +739,7 @@ build/alien-pkg: $(PKG_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --shake --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
 
 # Native compiled Translation Validation (`--verify-compile`) driver tool.
-TV_CLI_SRCS := tools/tv/alien_tv_driver.aln tools/tv/tv_snap_conv.aln tools/tv/tv_native_bind.aln \
+TV_CLI_SRCS := tools/tv/alien_tv_driver.aln lib/devtools/mod_path.aln tools/tv/tv_snap_conv.aln tools/tv/tv_native_bind.aln \
 	tools/tv/tv_elf_obj_bind.aln tools/tv/tv_elf_obj_arch.aln tools/tv/tv_elf_obj_abi.aln tools/tv/tv_elf_obj_a64_abi.aln tools/tv/tv_wasm_validate.aln \
 	tools/tv/tv_witness_s1.aln tools/tv/tv_witness_s2.aln tools/tv/tv_witness_s3.aln \
 	lib/str.aln lib/sh.aln lib/result.aln lib/crypto.aln lib/crypto_hash.aln \
@@ -2494,11 +2494,13 @@ MLM_HOST_ERR := $(if $(filter unsupported,$(MLM_FS_TARGET)),ml-mobile-runtime un
 MLM_FS_FORMAT := $(if $(DARWIN_HOST),macho64,elf64)
 MLM_FP_TARGET := $(if $(DARWIN_HOST),aarch64-apple-darwin,$(MLM_FS_TARGET))
 MLM_FP_LEAVES := math sample scalar vision speech
+# Where the ml_mobile_*_native.aln leaves live: lib/ or one of its topic folders.
+MLM_LEAF_DIR := $(dir $(firstword $(wildcard lib/ml_mobile_math_native.aln lib/*_mods/ml_mobile_math_native.aln)))
 MLM_FS_MINOS := $(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),)
 MLM_WT_TARGET := $(if $(DARWIN_HOST),aarch64-apple-none,$(MLM_FS_TARGET))
 define MLM_WT_BUILD
 	build/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
-		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file lib/ml_mobile_$(1)_native.aln \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_LEAF_DIR)ml_mobile_$(1)_native.aln \
 		--quoted-def xa-mlm-$(1)-$(2)-src --out-obj $(MLM_BUILD)/$(1)_native.o
 endef
 MLM_ISA :=
@@ -2566,7 +2568,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(wildcard $(MLM_DIR)/*.h) lib/ml_mobile/open_native.aln lib/ml_mobile/metal_native.aln \
 	lib/ml_mobile_host_native.aln lib/ml_mobile_metal_native.aln $(MLM_DIR)/ampk_view_s.aln \
 	$(MLM_DIR)/ampk_plan_s.aln $(MLM_DIR)/ampk_scalar_s.aln \
-	$(MLM_FP_LEAVES:%=lib/ml_mobile_%_native.aln) \
+	$(MLM_FP_LEAVES:%=$(MLM_LEAF_DIR)ml_mobile_%_native.aln) \
 	lib/ml_mobile_tok_native.aln lib/ml_mobile_whisper_native.aln lib/ml_mobile_xxh64_native.aln \
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
@@ -2598,7 +2600,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(MLM_FS_MINOS) --visibility hidden --optimize-size --allow-fp-simd --out $(MLM_BUILD)/ampk_scalar_s.o
 	for u in $(MLM_FP_LEAVES); do \
 		build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
-			$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file lib/ml_mobile_$${u}_native.aln \
+			$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_LEAF_DIR)ml_mobile_$${u}_native.aln \
 			--quoted-def xa-mlm-$$u-e10-src --out-obj $(MLM_BUILD)/$${u}_e10_native.o || exit 1; \
 	done
 	$(call MLM_WT_BUILD,tok,e9)
@@ -5075,10 +5077,10 @@ ALN_TOOLS_COMPILER ?= build/alien
 ALN_TOOLS_BACKEND ?=
 ALN_TOOL_NAMES := aln_ckpt_tool aln_scorecard_report aln_recsys_runner
 ALN_TOOL_BINS := $(addprefix build/aln/,$(ALN_TOOL_NAMES))
-ALN_TOOL_LIBS := $(wildcard lib/*.aln lib/*.als) lib/ml/math_pure.aln
+ALN_TOOL_LIBS := $(wildcard lib/*.aln lib/*.als lib/*_mods/*.aln lib/*_mods/*.als) lib/ml/math_pure.aln
 # The model server is an ACR HTTP front plus an engine process that links the in-process ML runtime.
 ALN_SERVE_BINS := build/aln/aln_serve_daemon build/aln/aln_serve_engine
-ALN_SERVE_LIBS := $(wildcard lib/*.aln lib/*.als lib/ml/*.aln lib/ml/*.als)
+ALN_SERVE_LIBS := $(wildcard lib/*.aln lib/*.als lib/*_mods/*.aln lib/*_mods/*.als lib/ml/*.aln lib/ml/*.als lib/ml/*_mods/*.aln lib/ml/*_mods/*.als)
 ALN_TOOLS_RECSYS ?= $(ML_RT_BUILD)/alien-recsys-e2e
 
 .PHONY: build-aln-tools test-aln-tools

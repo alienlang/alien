@@ -1,0 +1,345 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/topic_folders_test.aln -- One table of module lookups, run against every tool that follows imports
+;;;
+;;; Each case lays out two library roots and an entry directory, then imports module `m` (or `pkg.m`). alien, alien-run,
+;;; alien-opt, alien-mvc, alien-tv, the language server and the audit helper must all pick the same file or all stop.
+;;; Usage: [BUILD=build] ./tests/tooling/topic_folders_test.aln
+
+(import devtools.mod_path :as mp)
+(import sh :as sh)
+(import str :as s)
+
+;; One lookup. Files are (kind path arg): text, link, fifo, dir, or deny (mode 000, applied last). Roots `a` and `b` get
+;; the marker unless `plain` names them. `want` is the value the program prints, or how it must stop.
+(struct Case (name str) (mod str) (plain (list str)) (files (list (list str))) (want str))
+
+(def- marker () -> str "alien-topic-folders 1\n")
+
+;; Module text whose `v` returns `val`; its docblock carries the same value for the language server.
+(def- src ((mod str) (val str)) -> str (cat "(module " mod "\n  (export v)\n  ;; doc-" val "\n  (def v () -> str \"" val "\"))\n"))
+
+(def- file ((path str) (val str)) -> (list str) (list "text" path (src "m" val)))
+(def- raw ((path str) (text str)) -> (list str) (list "text" path text))
+
+(def- header-cases () -> (list Case)
+  (list
+    (make-case "header: uppercase" "m" nil (list (raw "a/x_mods/m.aln" "(MODULE M (export v)\n ;; doc-1\n (def v () -> str \"1\"))\n") (file "b/m.aln" "2")) "1")
+    (make-case "header: space after the parenthesis" "m" nil (list (raw "a/x_mods/m.aln" "( module m (export v)\n ;; doc-1\n (def v () -> str \"1\"))\n") (file "b/m.aln" "2")) "1")
+    (make-case "header: comment before the name" "m" nil (list (raw "a/x_mods/m.aln" ";; (module other\n(module ;note\n m (export v)\n ;; doc-1\n (def v () -> str \"1\"))\n") (file "b/m.aln" "2")) "1")
+    (make-case "header: second module of the file" "m" nil (list (raw "a/x_mods/m.aln" (cat "(module m_first (export w) (def w () -> i64 0))\n" (src "m" "1"))) (file "b/m.aln" "2")) "1")
+    (make-case "header: another module stops, naming the file" "m" nil (list (raw "a/x_mods/m.aln" (src "other" "1")) (file "b/m.aln" "2")) "declare")
+    (make-case "header: name only in a comment stops" "m" nil (list (raw "a/x_mods/m.aln" ";; (module m\n(module other (def v () 1))\n")) "declare")))
+
+(def- lookup-cases () -> (list Case)
+  (list
+    (make-case "exact path" "m" nil (list (file "a/m.aln" "1")) "1")
+    (make-case "topic folder" "m" nil (list (file "a/x_mods/m.aln" "1")) "1")
+    (make-case "topic folder of a package" "pkg.m" nil (list (raw "a/pkg/x_mods/m.aln" (src "pkg.m" "1"))) "1")
+    (make-case "a root without the marker is unchanged" "m" (list "a") (list (file "a/backup_mods/m.aln" "1") (file "b/m.aln" "2")) "2")
+    (make-case "exact path before topic folder" "m" nil (list (file "a/m.aln" "1") (file "a/x_mods/m.aln" "2")) "1")
+    (make-case "first root wins, topic before exact" "m" nil (list (file "a/x_mods/m.aln" "1") (file "b/m.aln" "2")) "1")
+    (make-case "second root, topic folder" "m" nil (list (file "a/other.aln" "0") (file "b/x_mods/m.aln" "2")) "2")
+    (make-case "entry directory first" "m" nil (list (file "e/m.aln" "9") (file "a/x_mods/m.aln" "1")) "9")
+    (make-case "entry directory has no topic folders" "m" nil (list (raw "e/TOPIC-FOLDERS" (marker)) (file "e/x_mods/m.aln" "9") (file "a/x_mods/m.aln" "1")) "1")
+    (make-case "marker line ending in a carriage return" "m" (list "a") (list (raw "a/TOPIC-FOLDERS" "alien-topic-folders 1\r\nx\r\n") (file "a/x_mods/m.aln" "1")) "1")
+    (make-case "topic folders do not nest" "m" nil (list (file "a/x_mods/y_mods/m.aln" "1")) "missing")
+    (make-case "absent everywhere" "m" nil (list (file "a/other.aln" "0")) "missing")))
+
+(def- stop-cases () -> (list Case)
+  (list
+    (make-case "two topic folders" "m" nil (list (file "a/x_mods/m.aln" "1") (file "a/y_mods/m.aln" "2")) "two topic folders")
+    (make-case "two topic folders in a later root" "m" nil (list (file "a/m.aln" "1") (file "b/x_mods/m.aln" "2") (file "b/y_mods/m.aln" "3")) "two topic folders")
+    (make-case "hidden topic folder" "m" nil (list (file "a/.x_mods/m.aln" "1") (file "b/m.aln" "2")) "invalid topic folder name")
+    (make-case "uppercase topic folder" "m" nil (list (file "a/X_mods/m.aln" "1") (file "b/m.aln" "2")) "invalid topic folder name")
+    (make-case "linked topic file" "m" nil (list (file "real/m.aln" "1") (list "link" "a/x_mods/m.aln" "real/m.aln") (file "b/m.aln" "2")) "refusing symlinked")
+    (make-case "linked topic file beside a real one" "m" nil (list (file "real/m.aln" "1") (list "link" "a/x_mods/m.aln" "real/m.aln") (file "a/y_mods/m.aln" "2")) "two topic folders")
+    (make-case "linked topic folder" "m" nil (list (file "real/m.aln" "1") (list "link" "a/x_mods" "real") (file "b/m.aln" "2")) "not a real directory")
+    (make-case "linked topic folder beside a match" "m" nil (list (file "real/z.aln" "1") (list "link" "a/x_mods" "real") (file "a/y_mods/m.aln" "2")) "not a real directory")
+    (make-case "plain file named like a topic folder" "m" nil (list (raw "a/x_mods" "x\n") (file "b/m.aln" "2")) "not a real directory")
+    (make-case "named pipe as topic file" "m" nil (list (list "fifo" "a/x_mods/m.aln" "") (file "b/m.aln" "2")) "not a regular file")
+    (make-case "directory as topic file" "m" nil (list (list "dir" "a/x_mods/m.aln" "") (file "b/m.aln" "2")) "not a regular file")
+    (make-case "linked package directory" "pkg.m" nil (list (raw "real/x_mods/m.aln" (src "pkg.m" "1")) (list "link" "a/pkg" "real") (raw "b/pkg/m.aln" (src "pkg.m" "2"))) "refusing symlinked")
+    (make-case "linked package directory in a later root" "pkg.m" nil (list (raw "a/pkg/m.aln" (src "pkg.m" "1")) (list "link" "b/pkg" "real") (raw "real/m.aln" (src "pkg.m" "2"))) "refusing symlinked")
+    (make-case "linked root" "m" (list "a") (list (file "real/m.aln" "1") (list "link" "a" "real") (file "b/m.aln" "2")) "refusing symlinked")
+    (make-case "linked marker" "m" (list "a") (list (raw "real/T" (marker)) (list "link" "a/TOPIC-FOLDERS" "real/T") (file "a/m.aln" "1")) "refusing symlinked")
+    (make-case "unknown marker version" "m" (list "a") (list (raw "a/TOPIC-FOLDERS" "alien-topic-folders 2\n") (file "a/m.aln" "1")) "unsupported topic folder marker")
+    (make-case "unreadable marker" "m" (list "a") (list (raw "a/TOPIC-FOLDERS" (marker)) (file "a/m.aln" "1") (list "deny" "a/TOPIC-FOLDERS" "")) "cannot inspect")
+    (make-case "unreadable topic folder" "m" nil (list (file "a/x_mods/m.aln" "1") (file "a/y_mods/z.aln" "0") (list "deny" "a/y_mods" "")) "cannot read directory")
+    (make-case "unreadable package directory" "pkg.m" nil (list (raw "a/pkg/x_mods/m.aln" (src "pkg.m" "1")) (raw "b/pkg/m.aln" (src "pkg.m" "2")) (list "deny" "a/pkg" "")) "cannot inspect")
+    (make-case "unreadable file" "m" nil (list (file "a/x_mods/m.aln" "1") (file "b/m.aln" "2") (list "deny" "a/x_mods/m.aln" "")) "unreadable")
+    (make-case "unreadable second copy" "m" nil (list (file "a/x_mods/m.aln" "1") (file "a/y_mods/m.aln" "2") (list "deny" "a/x_mods/m.aln" "")) "two topic folders")
+    (make-case "file where a package belongs" "pkg.m" nil (list (raw "a/pkg" "x\n") (raw "b/pkg/m.aln" (src "pkg.m" "2"))) "not a directory")))
+
+;; Lay out one fixture entry under dir t0.
+(def- lay ((t0 str) (f (list str))) -> bool (!fs !exec !try)
+  (let* ((p (sh/path-join t0 (nth 1 f))) (arg (nth 2 f)) (k (car f)) (_d (sh/mkdir-p (sh/dirname p))))
+    (cond
+      ((equal k "text") (progn (write-file p arg) t))
+      ((equal k "dir") (sh/mkdir-p p))
+      ((equal k "link") (fx= (at (sh/exec-cmd (list "ln" "-s" (sh/path-join t0 arg) p) "") 0) 0))
+      ((equal k "fifo") (fx= (at (sh/exec-cmd (list "mkfifo" p) "") 0) 0))
+      (t (fx= (at (sh/exec-cmd (list "chmod" "000" p) "") 0) 0)))))
+
+(def- lay-all ((t0 str) (fs (list (list str))) (deny bool)) -> bool (!fs !exec !try)
+  (or (null fs) (and (or (not (eq (equal (car (car fs)) "deny") deny)) (lay t0 (car fs))) (lay-all t0 (cdr fs) deny))))
+
+(def- entry-text ((mod str)) -> str
+  (cat "(import " mod " :as q)\n(def main () -> str (q/v))\n(def xa-cli-main () -> i64 !io (progn (print (q/v)) 0))\n"))
+
+(def- text-of (r) -> str (cat (at r 1) (at r 2)))
+
+;; First of `keys` in text, else `other`.
+(def- classify ((text str) (keys (list str)) (other str)) -> str
+  (cond ((null keys) other) ((s/contains text (car keys)) (car keys)) (t (classify text (cdr keys) other))))
+
+(def- stops () -> (list str)
+  (list "two topic folders" "invalid topic folder name" "not a real directory" "not a regular file" "refusing symlinked" "unsupported topic folder marker"
+        "cannot read directory" "cannot inspect" "not a directory"))
+
+;; Normalize a failed run: a stop reason, `declare`, `unreadable`, `missing`, or the raw text.
+(def- failure ((text str)) -> str
+  (let ((k (classify text (stops) "")))
+    (cond
+      ((fx> (len k) 0) k)
+      ((or (s/contains text "must declare (module") (s/contains text "must contain exactly one (module")) "declare")
+      ((or (s/contains text "cannot read") (s/contains text "File I/O error")) "unreadable")
+      ((s/contains text "not found") "missing")
+      (t text))))
+
+(def- roots-of ((t0 str)) -> (list str) (list "--lib-dir" (sh/path-join t0 "a") "--lib-dir" (sh/path-join t0 "b")))
+
+(def- env-clean () -> (list any)
+  (list (cons "ALIEN_STDLIB_CACHE" nil) (cons "ALIEN_MOD_CACHE" nil) (cons "NO_CACHE" nil)))
+
+(def- run-alien ((bin str) (t0 str)) -> str !exec
+  (let ((r (sh/exec-env (env-clean) (append (list (cat bin "/alien") "--file" (sh/path-join t0 "e/main.aln") "--run" "xa-cli-main") (roots-of t0)) "")))
+    (if (fx= (at r 0) 0) (car (reverse (s/split-lines (s/trim (at r 1))))) (failure (text-of r)))))
+
+(def- run-script ((bin str) (t0 str)) -> str !exec
+  (let ((r (sh/exec-env (env-clean) (append (list (cat bin "/alien-run") "--cache-dir" (sh/path-join t0 "rc")) (append (roots-of t0) (list (sh/path-join t0 "e/main.aln")))) "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) (failure (text-of r)))))
+
+;; alien-opt prints no value. A missing module only makes it keep the program unchanged, so success reads as "ok".
+(def- run-opt ((bin str) (t0 str)) -> str !exec
+  (let ((r (sh/exec-env (env-clean) (append (list (cat bin "/alien-opt") "--file" (sh/path-join t0 "e/main.aln") "--out" (sh/path-join t0 "opt.aln")) (roots-of t0)) "")))
+    (if (fx= (at r 0) 0) "ok" (failure (text-of r)))))
+
+;; alien-mvc has one library root. Its audit reaches its own prelude, absent here, only after resolving module m.
+(def- run-mvc ((bin str) (t0 str)) -> str !exec
+  (let* ((r (sh/exec-env (cons (cons "ALIEN_MVC_LIB_DIR" (sh/path-join t0 "a")) (env-clean))
+              (list (cat bin "/alien-mvc") "gen" "openapi" "--file" (sh/path-join t0 "e/main.aln")) ""))
+         (text (text-of r)))
+    (if (s/contains text "module not found: mvc.openapi") "ok" (failure text))))
+
+(def- frame ((body str)) -> str (cat "Content-Length: " (str (len body)) "\r\n\r\n" body))
+
+;; Hover over the call of q/v in the entry: the docblock names the file the server loaded.
+(def- run-lsp ((lsp str) (t0 str)) -> str (!fs !exec !try)
+  (let* ((q "\"") (main (sh/path-join t0 "e/main.aln")) (text (s/replace-all (s/replace-all (read-file main) "\"" "\\\"") "\n" "\\n"))
+         (doc (cat "\"textDocument\":{\"uri\":\"file://" main q))
+         (msgs (cat (frame (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{},\"rootUri\":null,\"initializationOptions\":{\"libDir\":\"" t0 "/a\"}}}"))
+                    (frame "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+                    (frame (cat "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{" doc ",\"languageId\":\"alien\",\"version\":1,\"text\":\"" text "\"}}}"))
+                    (frame (cat "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{" doc "},\"position\":{\"line\":1,\"character\":23}}}"))
+                    (frame "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\",\"params\":null}")
+                    (frame "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}")))
+         (in (sh/path-join t0 "lsp.in")) (_w (write-file in msgs))
+         (r (sh/exec-timeout 60 nil (list lsp "--replay" in) ""))
+         (i (string-find (at r 1) "doc-" 0)))
+    (if (fx>= i 0) (sub (at r 1) (fx+ i 4) (fx+ i 5)) (failure (cat (at r 2) (if (s/contains (at r 2) "error") "" " not found"))))))
+
+;; Two open documents import `m`. The second has its own m.aln beside it, so each hover must name its own file. With `edited`,
+;; the library file is open too, with unsaved text: only the document that means that file sees it.
+(def- two-docs ((lsp str) (top str) (edited bool) (want str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((t0 (sh/path-join top (if edited "docs2" "docs"))) (text "(import m :as q)\\n(def main () -> str (q/v))\\n")
+         (_l (lay-all t0 (list (raw "a/TOPIC-FOLDERS" (marker)) (file "a/x_mods/m.aln" "1") (raw "e1/main.aln" "") (file "e2/m.aln" "2")) nil))
+         (doc (lambda ((e str)) -> str (cat "\"textDocument\":{\"uri\":\"file://" t0 "/" e "/main.aln\"")))
+         (open (lambda ((e str)) -> str (frame (cat "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{" (funcall doc e) ",\"languageId\":\"alien\",\"version\":1,\"text\":\"" text "\"}}}"))))
+         (hover (lambda ((e str)) -> str (frame (cat "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{" (funcall doc e) "},\"position\":{\"line\":1,\"character\":23}}}"))))
+         (in (sh/path-join t0 "lsp.in"))
+         (_w (write-file in (cat (frame (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{},\"rootUri\":null,\"initializationOptions\":{\"libDir\":\"" t0 "/a\"}}}"))
+                              (frame "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+                              (if edited (frame (cat "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file://" t0 "/a/x_mods/m.aln\",\"languageId\":\"alien\",\"version\":1,\"text\":\"(module m (export v)\\n ;; doc-7\\n (def v () -> str \\\"7\\\"))\\n\"}}}")) "")
+                              (funcall open "e1") (funcall open "e2") (funcall hover "e1") (funcall hover "e2") (funcall hover "e1")
+                              (frame "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\",\"params\":null}") (frame "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}"))))
+         (out (at (sh/exec-timeout 60 nil (list lsp "--replay" in) "") 1))
+         (got (string-join (after-docs out 0) " ")))
+    (check "language server" (make-case "two documents with their own m" "m" nil nil "") got want fails)))
+
+;; The character after each `doc-` of text.
+(def- after-docs ((text str) (i i64)) -> (list str)
+  (let ((j (string-find text "doc-" i))) (if (fx< j 0) nil (cons (sub text (fx+ j 4) (fx+ j 5)) (after-docs text (fx+ j 5))))))
+
+;; alien-tv resolves only its own trusted closure, below the checkout that holds its binary. Give it one whose driver
+;; imports the module and whose lib/ is root a.
+(def- run-tv ((bin str) (t0 str) (mod str)) -> str (!fs !exec !try)
+  (let* ((p (lambda ((f str)) -> str (sh/path-join t0 f)))
+         (_l (lay-all t0 (list (raw "tools/tv/alien_tv_driver.aln" (cat "(import " mod " :as q)\n")) (raw "bench/verify/run_verify.aln" "(def x () 1)\n") (raw "build/alien" "") (raw "bench/verify/tv/TvCompose.lean" "")) nil))
+         (_c (sh/exec-cmd (list "cp" (cat bin "/alien-tv") (funcall p "build/alien-tv")) ""))
+         (_r (sys-rename (funcall p "a") (funcall p "lib")))
+         (r (sh/exec-cmd (list (funcall p "build/alien-tv") "--print-tcb-closure") ""))
+         (_b (sys-rename (funcall p "lib") (funcall p "a"))) (text (text-of r)))
+    (cond ((fx= (at r 0) 0) (if (s/contains text "/m.aln") "ok" text))
+          ((s/contains text "failed parsing") "unreadable")
+          (t (let ((w (failure text))) (if (equal w text) (if (s/contains text "unresolved TCB import") "missing" text) w))))))
+
+;; The helper audits call, on root a alone.
+(def- run-audit ((t0 str) (mod str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (mp/module-file (sh/path-join t0 "a") mod)))))
+    (cond ((not (eq (at r 0) 'ok)) (failure (str (at r 1)))) ((null (at r 1)) "missing") (t "ok"))))
+
+(def- check ((tool str) (c Case) (got str) (want str) (fails i64)) -> i64 !io
+  (if (equal got want) fails
+    (progn (print (cat "[FAIL] " tool ": " (case-name c) ": want " want ", got " got)) (fx+ fails 1))))
+
+;; True when some file of the case is under root b, which one-root tools never see.
+(def- uses-b-p ((fs (list (list str)))) -> bool
+  (and (pairp fs) (or (s/starts-with (nth 1 (car fs)) "b/") (equal (nth 1 (car fs)) "b") (uses-b-p (cdr fs)))))
+
+(def- value-p ((w str)) -> bool (fx= (len w) 1))
+
+;; What a one-root tool must do: root b is out of sight, so a case that only b decides is skipped with "".
+(def- one-root ((c Case)) -> str
+  (let ((w (case-want c)) (n (case-name c)))
+    (cond
+      ((s/contains n "later root") "")
+      ((s/contains n "second root") "missing")
+      ((and (equal (case-plain c) (list "a")) (equal w "2")) "missing")
+      ((s/contains n "where a package belongs") "missing")
+      (t w))))
+
+(def- run-case ((bin str) (lsp str) (top str) (i i64) (c Case) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((t0 (sh/path-join top (str i)))
+         (plain (case-plain c))
+         (mark (lambda ((r str)) -> (list str) (if (member r plain) (list "text" (cat "keep/" r) "") (list "text" (cat r "/TOPIC-FOLDERS") (marker)))))
+         (base (list (list "text" "e/main.aln" (entry-text (case-mod c))) (funcall mark "a") (funcall mark "b")))
+         (ok (and (lay-all t0 base nil) (lay-all t0 (case-files c) nil) (or (uses-b-p (case-files c)) (sh/mkdir-p (sh/path-join t0 "b"))) (lay-all t0 (case-files c) t)))
+         (w (case-want c))
+         (one (one-root c))
+         (soft (if (or (value-p w) (equal w "missing")) "ok" w))
+         (one-soft (if (value-p one) "ok" one))
+         (multi (s/contains (case-name c) "second module"))
+         (f0 (if ok fails (progn (print (cat "[FAIL] fixture: " (case-name c))) (fx+ fails 1))))
+         (f1 (check "alien" c (run-alien bin t0) w f0))
+         (f2 (check "alien-run" c (run-script bin t0) w f1))
+         (f3 (check "alien-run, warm" c (run-script bin t0) w f2))
+         (f4 (check "alien-opt" c (run-opt bin t0) soft f3))
+         (f5 (if (or (equal one "") multi) f4 (check "alien-mvc" c (run-mvc bin t0) one-soft f4)))
+         (audit
+           (cond
+             ((or (equal one "declare") (equal one "unreadable") (s/contains (case-name c) "entry directory first"))
+              "ok")
+             ((equal one "cannot inspect") "unreadable")
+             (t one-soft)))
+         (f6 (if (equal one "") f5 (check "audit helper" c (run-audit t0 (case-mod c)) audit f5)))
+         (f6b (if (or (equal one "") (s/contains (case-name c) "entry directory")) f6
+                (check "alien-tv" c (run-tv bin t0 (case-mod c)) (cond ((equal one "declare") "ok") ((s/contains (case-name c) "where a package belongs") w) (t one-soft)) f6)))
+         (f7 (if (or (equal one "") (equal w "declare")) f6b
+               (check "language server" c (run-lsp lsp t0) (if (equal one "unreadable") "missing" one) f6b))))
+    (progn (sh/exec-cmd (list "chmod" "-R" "u+rwX" t0) "") f7)))
+
+;; The cases that deny no file.
+(def- readable ((cs (list Case))) -> (list Case)
+  (cond ((null cs) nil) ((denies-p (case-files (car cs))) (readable (cdr cs))) (t (cons (car cs) (readable (cdr cs))))))
+
+(def- denies-p ((fs (list (list str)))) -> bool (and (pairp fs) (or (equal (car (car fs)) "deny") (denies-p (cdr fs)))))
+
+(def- run-cases ((bin str) (lsp str) (top str) (i i64) (cs (list Case)) (fails i64)) -> i64 (!io !fs !exec !try)
+  (if (null cs) fails (run-cases bin lsp top (fx+ i 1) (cdr cs) (run-case bin lsp top i (car cs) fails))))
+
+;; A warm alien-run follows a file between folders and sees a later edit.
+(def- moves ((bin str) (top str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((t0 (sh/path-join top "mv")) (c (make-case "a moved file, then an edit" "m" nil nil "1")) (d (sh/path-join t0 "a/"))
+         (_l (lay-all t0 (list (raw "e/main.aln" (entry-text "m")) (raw "a/TOPIC-FOLDERS" (marker)) (raw "b/x" "") (file "a/m.aln" "1") (raw "a/y_mods/z" "")) nil))
+         (f1 (check "alien-run" c (run-script bin t0) "1" fails))
+         (_m (sh/mkdir-p (cat d "x_mods"))) (_r (sys-rename (cat d "m.aln") (cat d "x_mods/m.aln")))
+         (f2 (check "alien-run" c (run-script bin t0) "1" f1))
+         (_n (sys-rename (cat d "x_mods/m.aln") (cat d "y_mods/m.aln")))
+         (f3 (check "alien-run" c (run-script bin t0) "1" f2))
+         (_e (write-file (cat d "y_mods/m.aln") (src "m" "5"))))
+    (check "alien-run" c (run-script bin t0) "5" f3)))
+
+;; One search lists a package once, so it does not see a folder added later. The next search does.
+(def- index-life ((top str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((t0 (sh/path-join top "ix")) (a (sh/path-join t0 "a"))
+         (_l (lay-all t0 (list (raw "a/TOPIC-FOLDERS" (marker)) (file "a/x_mods/m.aln" "1")) nil))
+         (r1 (mp/find-module (mp/open-search "" (list a)) "m")) (_l2 (lay t0 (file "a/y_mods/m.aln" "2")))
+         (r2 (mp/find-module (car r1) "m")) (r3 (mp/find-module (mp/open-search "" (list a)) "m"))
+         (found (lambda ((r mp/Lookup)) -> bool (match r ((mp/Found _) t) (_ nil)))))
+    (if (and (funcall found (cdr r1)) (funcall found (cdr r2)) (not (null (mp/stop-text (cdr r3))))) fails
+      (progn (print "[FAIL] a search must index each package once, and only for itself") (fx+ fails 1)))))
+
+;; One helper call on checkout t0, as text.
+(def- audit-op ((op sym) (t0 str)) -> str !fs-ro
+  (cond ((eq op 'at) (mp/locate t0 "lib/p/m.aln"))
+        ((eq op 'ls) (cat "n=" (str (length (mp/package-files (sh/path-join t0 "lib/p"))))))
+        ((eq op 'in) (mp/locate-in (sh/path-join t0 "lib") "p/m.aln"))
+        (t (cat "n=" (str (length (mp/library-files (sh/path-join t0 "lib"))))))))
+
+;; What the audit helpers answer for a checkout with these files: the located path, or how they stop.
+(def- audit-case ((top str) (i i64) (name str) (mark bool) (files (list (list str))) (op sym) (want str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((t0 (sh/path-join top (cat "au" (str i)))) (_m (if mark (lay t0 (raw "lib/TOPIC-FOLDERS" (marker))) t)) (_l (lay-all t0 files nil))
+         (r (xa-try (lambda () (audit-op op t0)))) (got (if (eq (at r 0) 'ok) (at r 1) (str (at r 1)))))
+    (if (s/contains got want) fails (progn (print (cat "[FAIL] audit helpers: " name ": want " want ", got " got)) (fx+ fails 1)))))
+
+(def- audits ((top str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let ((m (file "lib/p/x_mods/m.aln" "1")))
+    (->> fails
+      (audit-case top 1 "locate finds a topic file" t (list m) 'at "lib/p/x_mods/m.aln")
+      (audit-case top 14 "locate-in takes a path below the library" t (list m) 'in "p/x_mods/m.aln")
+      (audit-case top 2 "locate ignores a root without the marker" nil (list m) 'at "lib/p/m.aln")
+      (audit-case top 3 "locate refuses a linked file" t (list (file "o/m.aln" "1") (list "link" "lib/p/m.aln" "o/m.aln")) 'at "refusing symlinked")
+      (audit-case top 4 "locate refuses a linked package" t (list (file "o/x_mods/m.aln" "1") (list "link" "lib/p" "o")) 'at "refusing symlinked")
+      (audit-case top 5 "package listing counts topic files" t (list m (file "lib/p/n.aln" "2")) 'ls "n=3")
+      (audit-case top 6 "package listing needs the marker" nil (list m) 'ls "without a TOPIC-FOLDERS marker")
+      (audit-case top 7 "package listing refuses a linked file" t (list (file "o/m.aln" "1") (list "link" "lib/p/x_mods/m.aln" "o/m.aln")) 'ls "refusing symlinked")
+      (audit-case top 8 "library with one file per module" t (list m (file "lib/m.aln" "2")) 'all "n=3")
+      (audit-case top 9 "exact path and topic folder" t (list m (file "lib/p/m.aln" "2")) 'all "two files hold one library module")
+      (audit-case top 10 "two topic folders" t (list m (file "lib/p/y_mods/m.aln" "2")) 'all "two files hold one library module")
+      (audit-case top 11 "library without the marker" nil (list m) 'all "without a TOPIC-FOLDERS marker")
+      (audit-case top 12 "misnamed topic folder" t (list (file "lib/p/X_mods/m.aln" "1")) 'all "invalid topic folder name")
+      (audit-case top 15 "unsupported marker without any topic folder" nil (list (raw "lib/TOPIC-FOLDERS" "alien-topic-folders 2\n") (file "lib/p/m.aln" "1")) 'all "unsupported topic folder marker")
+      (audit-case top 16 "marker above the library" nil (list (raw "TOPIC-FOLDERS" (marker)) m) 'all "without a TOPIC-FOLDERS marker")
+      (audit-case top 17 "package listing ignores a marker above the library" nil (list (raw "TOPIC-FOLDERS" (marker)) m) 'ls "without a TOPIC-FOLDERS marker")
+      (audit-case top 20 "marker in a package of an unmarked library" nil (list (raw "lib/p/TOPIC-FOLDERS" (marker)) m) 'all "without a TOPIC-FOLDERS marker")
+      (audit-case top 21 "package listing ignores a marker of its own" nil (list (raw "lib/p/TOPIC-FOLDERS" (marker)) m) 'ls "without a TOPIC-FOLDERS marker")
+      (audit-case top 18 "module file with an uppercase letter" t (list m (file "lib/p/M.aln" "2")) 'all "needs a lowercase name")
+      (audit-case top 19 "extension with an uppercase letter" t (list m (file "lib/p/m.ALN" "2")) 'all "needs a lowercase name")
+      (audit-case top 22 "folder with an uppercase letter" t (list (file "lib/P/m.aln" "1")) 'all "needs a lowercase name")
+      (audit-case top 23 "other files may share a name or be hidden" t (list m (raw "lib/README.md" "r") (raw "lib/z_mods/README.md" "r") (raw "lib/p/x_mods/README.md" "r") (raw "lib/z_mods/.DS_Store" "d") (list "link" "lib/z_mods/.#m.aln" "gone") (list "link" "lib/.#n.aln" "gone")) 'all "n=5")
+      (audit-case top 13 "folder inside a topic folder" t (list (file "lib/p/x_mods/q/m.aln" "1")) 'all "not a regular file"))))
+
+;; Output of the README layout audit on checkout t0.
+(def- readme-run ((bin str) (t0 str)) -> str !exec
+  (text-of (sh/exec-cmd (list (cat bin "/alien-run") "--lib-dir" "lib" "tools/scripts/sync-doc-links.aln" "--root" t0 "--check") "")))
+
+;; The README layout audit skips only real topic folders of a marked lib/.
+(def- readme-audit ((bin str) (top str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((t0 (sh/path-join top "rd"))
+         (_l (lay-all t0 (list (raw "README.md" "# R\n[d](docs/README.md)\n") (raw "docs/README.md" "# D\n") (raw "lib/t_mods/x" "") (raw "ext/t_mods/x" "") (list "link" "lib/s_mods" "ext")) nil))
+         (_v2 (lay t0 (raw "lib/TOPIC-FOLDERS" "alien-topic-folders 2\n"))) (a (readme-run bin t0)) (_m (lay t0 (raw "lib/TOPIC-FOLDERS" (marker)))) (b (readme-run bin t0)) (lib "'lib/t_mods/' is not documented") (ext "'ext/t_mods/' is not documented") (lnk "[SYMLINK] lib/s_mods"))
+    (if (and (s/contains a lib) (s/contains a ext) (s/contains a lnk) (not (s/contains b lib)) (s/contains b ext) (s/contains b lnk)) fails
+      (progn (print (cat "[FAIL] README layout audit: " a b)) (fx+ fails 1)))))
+
+;; Path helpers that audits use.
+(def- helpers ((fails i64)) -> i64 (!io !fs-ro)
+  (let ((ok (and (equal (mp/flat-path "lib/a/t_mods/b.aln") "lib/a/b.aln") (equal (mp/flat-path "lib/_mods/x.aln") "lib/_mods/x.aln")
+                 (equal (mp/flat-path "lib/str.aln") "lib/str.aln") (equal (mp/locate "." "lib/str.aln") "lib/str.aln")
+                 (equal (mp/locate "." "lib/no_such.aln") "lib/no_such.aln") (mp/topic-p "a_mods") (mp/topic-p "a1_b_mods") (not (mp/topic-p "_mods"))
+                 (not (mp/topic-p ".a_mods")) (not (mp/topic-p "1a_mods")) (not (mp/topic-p "a-b_mods")) (not (mp/topic-p "Aa_mods")))))
+    (if ok fails (progn (print "[FAIL] path helpers") (fx+ fails 1)))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((bin (or (sh/realpath (let ((v (sh/getenv "BUILD"))) (if (and (stringp v) (fx> (len v) 0)) v "build"))) ""))
+         (tmp (or (sh/realpath (or (sh/mktemp-dir "topics") "")) ""))
+         (root-user (equal (s/trim (at (sh/exec-cmd (list "id" "-u") "") 1)) "0"))
+         (b (sh/exec-cmd (list (cat bin "/alien-run") "--lib-dir" "lib" "--build-only" "tools/scripts/alien-lsp.aln") ""))
+         (lsp (s/trim (at b 1))))
+    (cond
+      ((or (equal bin "") (equal tmp "") (not (fx= (at b 0) 0))) (progn (print-err (cat "FAIL: setup: " (text-of b))) 1))
+      (t
+       (let* ((all (append (lookup-cases) (append (header-cases) (stop-cases)))) (cases (if root-user (readable all) all)) ; root reads every file
+              (f (helpers (readme-audit bin tmp (audits tmp (two-docs lsp tmp t "7 2 7" (two-docs lsp tmp nil "1 2 1" (index-life tmp (moves bin tmp (run-cases bin lsp tmp 0 cases 0))))))))))
+         (sh/rm-rf tmp)
+         (print (cat (if (fx= f 0) "[PASS]" "[FAIL]") " topic_folders_test: " (str (len cases)) " cases, 8 tool modes, " (str f) " failures"))
+         (if (fx= f 0) 0 1))))))

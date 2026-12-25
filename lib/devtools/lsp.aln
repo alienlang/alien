@@ -27,7 +27,7 @@
           index-agree index-nforms index-source index-lookup
           BDoc bdoc-name bdoc-sig bdoc-cap bdoc-desc bdoc-kind core-bdocs parse-api-docs
           Server server-new server-state server-enc server-root server-lib server-lib-opt server-strict server-caps server-doc-text
-          server-doc-count server-with-lib server-with-api-docs server-add-module server-missing-module
+          server-doc-count server-with-lib server-with-api-docs server-add-module server-missing-module server-with-dir
           Cmd CCheck CFmt CLoad CExit Out out-srv out-msgs out-cmds
           server-handle server-check-done server-format-done request-id error-response
           check-argv fmt-argv compiler-diag-json session-run oneshot-json)
@@ -99,9 +99,9 @@
 
   ;; Server state: lifecycle (0 before initialize, 1 running, 2 after shutdown), position encoding (8, 16 or 32),
   ;; open documents and loaded modules, modules known missing, builtin docs, workspace root, libDir option,
-  ;; resolved library dir, check options (strict types, caps list, check on change).
+  ;; resolved library dir, check options (strict types, caps list, check on change), folder of the served document.
   (struct Server (st i64) (enc i64) (docs (map str Doc)) (mods (map str Lmod)) (missing (map str bool))
-    (bdocs (map str BDoc)) (root str) (lib-opt str) (lib str) (strict bool) (caps str) (on-change bool))
+    (bdocs (map str BDoc)) (root str) (lib-opt str) (lib str) (strict bool) (caps str) (on-change bool) (dir str))
 
   ;; Command for the imperative shell: run a compiler check, run alien-fmt for a pending formatting request, load an
   ;; imported module (relative path, importing document directory) or exit with a status.
@@ -962,7 +962,7 @@
 
   ;; Fresh server: uninitialized, UTF-16 positions, embedded docs, compiler checks on change.
   (def server-new () -> Server
-    (make-server 0 16 (map) (map) (map) (bdocs-put (map) (core-bdocs)) "" "" "" nil "" t))
+    (make-server 0 16 (map) (map) (map) (bdocs-put (map) (core-bdocs)) "" "" "" nil "" t "*"))
 
   ;; Lifecycle state: 0 before initialize, 1 running, 2 after shutdown.
   (def server-state ((srv Server)) -> i64
@@ -982,15 +982,19 @@
   (def server-with-api-docs ((srv Server) (text str)) -> Server
     (server-with-bdocs srv (bdocs-put (server-bdocs srv) (parse-api-docs text))))
 
+  ;; Key of module m for a document of folder dir, which decides the file an import names. Folder "*" stands for every folder.
+  (def- mod-key ((srv Server) (dir str) (m str)) -> str (if (equal dir "*") (cat "*\n" m) (cat dir "\n" (server-lib srv) "\n" m)))
+  (def- server-for ((srv Server) (d Doc)) -> Server (server-with-dir srv (dir-of (doc-path d))))
+
   ;; Server with an imported module indexed from its file text (path is absolute) in O(1).
   (def server-add-module ((srv Server) (m str) (p str) (text str)) -> Server
-    (let ((ls (line-starts text)))
-      (server-with-missing (server-with-mods srv (put (server-mods srv) m (make-lmod m (path-to-uri p) text ls (index-text-ls text ls))))
-                           (del (server-missing srv) m))))
+    (let ((ls (line-starts text)) (k (mod-key srv (server-dir srv) m)))
+      (server-with-missing (server-with-mods srv (put (server-mods srv) k (make-lmod m (path-to-uri p) text ls (index-text-ls text ls))))
+                           (del (server-missing srv) k))))
 
   ;; Server remembering that a module could not be found (no further load commands for it).
   (def server-missing-module ((srv Server) (m str)) -> Server
-    (server-with-missing srv (put (server-missing srv) m t)))
+    (server-with-missing srv (put (server-missing srv) (mod-key srv (server-dir srv) m) t)))
 
   ;; Open document by URI.
   (def- doc-get ((srv Server) (uri str)) -> (r/Option Doc)
@@ -1000,26 +1004,28 @@
   (def- doc-owner ((d Doc)) -> str
     (let ((m (index-mod (doc-idx d)))) (if (fx> (len m) 0) m (doc-uri d))))
 
-  ;; Open document declaring module m, as a module view.
-  (def- open-module ((srv Server) (m str) (uris (list str))) -> (r/Option Lmod)
-    (if (null uris)
-      (r/None)
+  (def- doc-lmod ((m str) (d Doc)) -> Lmod (make-lmod m (doc-uri d) (doc-text d) (doc-ls d) (doc-idx d)))
+  ;; First open document, as a view of module m, that declares m (uri "") or is the file `uri`. An editor may escape more
+  ;; characters than path-to-uri does, so its decoded path counts too.
+  (def- open-module ((srv Server) (m str) (uri str) (uris (list str))) -> (r/Option Lmod)
+    (if (null uris) (r/None)
       (match (doc-get srv (car uris))
         ((r/Some d)
-         (if (equal (index-mod (doc-idx d)) m)
-           (r/Some (make-lmod m (doc-uri d) (doc-text d) (doc-ls d) (doc-idx d)))
-           (open-module srv m (cdr uris))))
-        (_ (open-module srv m (cdr uris))))))
+         (if (if (equal uri "") (equal (index-mod (doc-idx d)) m) (or (equal (doc-uri d) uri) (equal (path-to-uri (doc-path d)) uri)))
+           (r/Some (doc-lmod m d)) (open-module srv m uri (cdr uris))))
+        (_ (open-module srv m uri (cdr uris))))))
 
-  ;; Module m: an open document declaring it, else the copy loaded from disk.
+  ;; Module m as the served document sees it: the file that its folder and the library decide, with the text of that file's
+  ;; open document. Before the file is known, an open document that declares m.
   (def- find-module ((srv Server) (m str)) -> (r/Option Lmod)
-    (match (open-module srv m (map-keys (server-docs srv)))
-      ((r/Some x) (r/Some x))
-      (_ (r/map-get-opt (server-mods srv) m))))
+    (let* ((dk (mod-key srv (server-dir srv) m)) (mods (server-mods srv)) (k (if (has mods dk) dk (mod-key srv "*" m))) (ds (map-keys (server-docs srv))))
+      (cond ((and (has mods k) (or (equal k dk) (not (has (server-missing srv) dk))))
+             (let ((x (get mods k))) (match (open-module srv m (lmod-uri x) ds) ((r/Some o) (r/Some o)) (_ (r/Some x)))))
+            ((has (server-missing srv) dk) (r/None)) (t (open-module srv m "" ds)))))
 
-  ;; Document view of a loaded module (for reference scans).
-  (def- lmod-doc ((m Lmod)) -> Doc
-    (make-doc (lmod-uri m) "" 0 (lmod-text m) (lmod-ls m) (lmod-idx m) nil nil))
+  ;; Document view of a loaded module (for reference scans). Its imports resolve from dir, the folder it was loaded for.
+  (def- lmod-doc ((m Lmod) (dir str)) -> Doc
+    (make-doc (lmod-uri m) (cat dir "/.") 0 (lmod-text m) (lmod-ls m) (lmod-idx m) nil nil))
 
   ;; ---------------------------------------------------------------------------
   ;; JSON-RPC and LSP message builders
@@ -1144,8 +1150,9 @@
 
   ;; Resolves the symbol name at offset off of document d: qualified import, local binder, document definition,
   ;; unqualified import, imported module name, then builtin docs.
-  (def- resolve ((srv Server) (d Doc) (name str) (off i64)) -> Res
-    (let ((slash (string-find name "/" 0))
+  (def- resolve ((srv0 Server) (d Doc) (name str) (off i64)) -> Res
+    (let ((srv (server-for srv0 d))
+          (slash (string-find name "/" 0))
           (idx (doc-idx d)))
       (if (and (fx> slash 0) (fx< slash (fx- (len name) 1)))
         (resolve-qualified srv d name slash)
@@ -1169,7 +1176,7 @@
   ;; Identity of a resolution for reference matching.
   (def- res-key ((x Res)) -> str
     (match x
-      ((RDef d owner _ _ _) (cat "def:" owner "#" (def-name d)))
+      ((RDef d owner uri _ _) (cat "def:" uri "#" owner "#" (def-name d)))
       ((RLocal lb nm) (cat "local:" (str (lb-s lb)) ":" nm))
       ((RBuiltin b) (cat "builtin:" (bdoc-name b)))
       ((RModule m _) (cat "module:" m))
@@ -1294,12 +1301,12 @@
            (idx (index-text-ls text ls)))
       (make-doc uri (match (uri-to-path uri) ((r/Ok p) p) (_ "")) ver text ls idx (syntax-diags text idx) nil)))
 
-  ;; Load commands for a document's imports that are neither loaded, open, known missing nor already queued.
+  ;; Load commands for a document's imports that are neither loaded, known missing nor already queued.
   (def- load-cmds ((srv Server) (d Doc) (imps (list Imp)) (seen (map str bool)) (acc (list Cmd))) -> (list Cmd)
     (if (null imps)
       (reverse acc)
       (let ((m (imp-mod (car imps))))
-        (if (or (has seen m) (has (server-missing srv) m) (r/some-p (find-module srv m)))
+        (if (or (has seen m) (has (server-missing srv) (mod-key srv (server-dir srv) m)) (has (server-mods srv) (mod-key srv "*" m)) (has (server-mods srv) (mod-key srv (server-dir srv) m)))
           (load-cmds srv d (cdr imps) seen acc)
           (let ((rel (module-rel-path m)))
             (if (null rel)
@@ -1310,7 +1317,7 @@
   ;; (skipping the compiler check while reader syntax errors are present to avoid duplicate diagnostics).
   (def- doc-updated ((srv Server) (d Doc) (check bool)) -> Step
     (let* ((srv2 (server-with-docs srv (put (server-docs srv) (doc-uri d) d)))
-           (loads (load-cmds srv2 d (index-imps (doc-idx d)) (map) nil))
+           (loads (load-cmds (server-for srv2 d) d (index-imps (doc-idx d)) (map) nil))
            (run-chk (and check (fx= (len (index-err (doc-idx d))) 0))))
       (make-step srv2 "" (list (publish srv2 d))
                  (if run-chk (append loads (list (CCheck (doc-uri d) (doc-ver d) (doc-path d) (doc-text d)))) loads))))
@@ -1394,7 +1401,7 @@
            (srv2 (make-server 1 enc (server-docs srv) (server-mods srv) (server-missing srv) (server-bdocs srv) (init-root p)
                               (if (safe-abs-dir-p lib-opt) lib-opt "")
                               (server-lib srv) (jget-bool opts "strictTypes" nil) (safe-caps (jget-str opts "caps" ""))
-                              (jget-bool opts "checkOnChange" t))))
+                              (jget-bool opts "checkOnChange" t) (server-dir srv))))
       (st-resp srv2 id (init-result enc))))
 
   ;; textDocument/didOpen.
@@ -1560,7 +1567,7 @@
         (refs-all srv (cdr docs) key name lo hi
           (if (null cs) acc
             (refs-keep srv d key name (res-key (resolve srv d name -1)) cs (span-poss (doc-text d) (doc-ls d) cs tok-s tok-e (server-enc srv))
-              (if (qual-name-p name) nil (forms-binders (index-forms idx) (patctx-fn (make-patctx (index-names idx) srv (index-imps idx))) name cs tok-s)) (map) acc))))))
+              (if (qual-name-p name) nil (forms-binders (index-forms idx) (patctx-fn (make-patctx (index-names idx) (server-for srv d) (index-imps idx))) name cs tok-s)) (map) acc))))))
 
   ;; Tokens from index i starting within [lo, hi] spelled name or alias/name (no bare "/name"), in order; monomorphic.
   (def- tok-cands ((toks (vec Tok)) (name str) (lo i64) (hi i64) (i i64) (acc (list Tok))) -> (list Tok)
@@ -1587,19 +1594,14 @@
         (refs-keep srv d key name gk (cdr cs) (cdr ps) (if (null bs) nil (cdr bs)) (cdr km)
           (if (equal (car km) key) (cons (json-obj "uri" (JStr (doc-uri d)) "range" (json-obj "start" (pos-json (car (car ps))) "end" (pos-json (cdr (car ps))))) acc) acc)))))
 
-  ;; Collects open-document module set and overlays them (first URI wins, matching open-module) onto mods in O(D).
-  (def- open-mods ((docs (list Doc)) (open (map str bool)) (mods (map str Lmod))) -> (pair (map str bool) (map str Lmod))
-    (if (null docs)
-      (cons open mods)
-      (let* ((d (car docs)) (m (index-mod (doc-idx d))))
-        (if (and (fx> (len m) 0) (not (has open m)))
-          (open-mods (cdr docs) (put open m t) (put mods m (make-lmod m (doc-uri d) (doc-text d) (doc-ls d) (doc-idx d))))
-          (open-mods (cdr docs) open mods)))))
+  ;; Files of the open documents, as a set of URIs.
+  (def- open-uris ((docs (list Doc)) (acc (map str bool))) -> (map str bool)
+    (if (null docs) acc (open-uris (cdr docs) (put (put acc (path-to-uri (doc-path (car docs))) t) (doc-uri (car docs)) t))))
 
   ;; Documents searched for references or workspace symbols: open docs plus non-open loaded modules in O(D + M).
   (def- search-docs ((srv Server)) -> (list Doc)
     (let ((ds (doc-list srv (map-keys (server-docs srv)) nil)))
-      (append ds (mod-docs srv (map-keys (server-mods srv)) (car (open-mods ds (map) (map))) nil))))
+      (append ds (mod-docs srv (map-keys (server-mods srv)) (open-uris ds (map)) nil))))
 
   ;; Open documents in URI order.
   (def- doc-list ((srv Server) (ks (list str)) (acc (list Doc))) -> (list Doc)
@@ -1607,13 +1609,13 @@
       (reverse acc)
       (doc-list srv (cdr ks) (match (doc-get srv (car ks)) ((r/Some d) (cons d acc)) (_ acc)))))
 
-  ;; Document views of loaded modules that are not open.
+  ;; Document views of loaded modules that are not open, each file once.
   (def- mod-docs ((srv Server) (ks (list str)) (open (map str bool)) (acc (list Doc))) -> (list Doc)
     (if (null ks)
       (reverse acc)
-      (mod-docs srv (cdr ks) open
+      (mod-docs srv (cdr ks) (match (r/map-get-opt (server-mods srv) (car ks)) ((r/Some m) (put open (lmod-uri m) t)) (_ open))
         (match (r/map-get-opt (server-mods srv) (car ks))
-          ((r/Some m) (if (has open (car ks)) acc (cons (lmod-doc m) acc)))
+          ((r/Some m) (if (has open (lmod-uri m)) acc (cons (lmod-doc m (sub (car ks) 0 (string-find (car ks) "\n" 0))) acc)))
           (_ acc)))))
 
   ;; Removes the location equal to decl (by URI and encoded start position) from locs.
@@ -1637,12 +1639,10 @@
                      (key (res-key x))
                      (incl (jget-bool (jmember p "context") "includeDeclaration" t))
                      (ds (match x ((RDef _ _ _ _ _) (doc-list srv (map-keys (server-docs srv)) nil)) ((RBuiltin _) (doc-list srv (map-keys (server-docs srv)) nil)) (_ nil)))
-                     (om (if (null ds) (cons (map) (server-mods srv)) (open-mods ds (map) (server-mods srv))))
-                     (rsrv (if (null ds) srv (server-with-docs (server-with-mods srv (cdr om)) (map))))
                      (locs (match x
                              ((RLocal lb nm) (reverse (refs-all srv (list d) key nm (lb-ss lb) (lb-se lb) nil)))
-                             ((RDef df _ _ _ _) (reverse (refs-all rsrv (append ds (mod-docs srv (map-keys (server-mods srv)) (car om) nil)) key (def-name df) 0 -1 nil)))
-                             ((RBuiltin b) (reverse (refs-all rsrv ds key (bdoc-name b) 0 -1 nil)))
+                             ((RDef df _ _ _ _) (reverse (refs-all srv (append ds (mod-docs srv (map-keys (server-mods srv)) (open-uris ds (map)) nil)) key (def-name df) 0 -1 nil)))
+                             ((RBuiltin b) (reverse (refs-all srv ds key (bdoc-name b) 0 -1 nil)))
                              (_ nil)))
                      (decl (res-location srv d x)))
                 (st-resp srv id (JArr (if (or incl (match decl ((JNull) t) (_ nil)))
@@ -1723,11 +1723,11 @@
                 (ps (prefix-start text off))
                 (pfx (string-downcase (sub text ps off)))
                 (idx (doc-idx d))
-                (locals (match (form-at (index-forms idx) off) ((r/Some f) (locals-at f (patctx-fn (make-patctx (index-names idx) srv (index-imps idx))) off 0 nil)) (_ nil)))
+                (locals (match (form-at (index-forms idx) off) ((r/Some f) (locals-at f (patctx-fn (make-patctx (index-names idx) (server-for srv d) (index-imps idx))) off 0 nil)) (_ nil)))
                 (acc0 (cons (map) nil))
                 (acc1 (cands-locals locals pfx acc0))
                 (acc2 (cands-defs (names-defs (index-names idx) (map-keys (index-names idx)) nil) "" "1" pfx acc1))
-                (acc3 (cands-imports srv (index-imps idx) pfx acc2))
+                (acc3 (cands-imports (server-for srv d) (index-imps idx) pfx acc2))
                 (acc4 (cands-bdocs (server-bdocs srv) (map-keys (server-bdocs srv)) pfx acc3))
                 (cs (reverse (cdr acc4)))
                 (limit 300))

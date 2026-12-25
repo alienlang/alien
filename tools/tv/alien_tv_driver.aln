@@ -3,6 +3,7 @@
 ;;; executable-realpath-only root, umask-safe cleanup, symlink-safe exclusive `--tv-emit-cert` full bundle
 ;;; written pre-publish, exact-buffer atomic commit, unconditional Lean 4.36.0 certification.
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import crypto :as cr)
@@ -218,24 +219,17 @@
       (cons nil (cat "failed parsing TCB source file: " path))
       (walk-import-forms (at pr 1) nil))))
 
-(def- mod-to-rel-path ((m str)) -> str
-  (string-join (s/split-char m ".") "/"))
+;; Search for one file's imports: its directory, then the driver, verifier and library roots, by the lookup every tool shares.
+(def- tcb-search ((root str) (cur-file str)) -> mp/Search (!fs-ro !try)
+  (mp/open-search (sh/dirname cur-file) (list (sh/path-join root "tools/tv") (sh/path-join root "bench/verify") (sh/path-join root "lib"))))
 
-(def- resolve-mod-path ((root str) (cur-file str) (m str)) -> (? str) (!fs-ro !try)
-  (let* ((rel (mod-to-rel-path m))
-         (cdir (sh/dirname cur-file))
-         (p0 (sh/path-join cdir (cat rel ".aln")))
-         (p1 (sh/path-join root (cat "tools/tv/" rel ".aln")))
-         (p2 (sh/path-join root (cat "bench/verify/" rel ".aln")))
-         (p3 (sh/path-join root (cat "lib/" rel ".aln"))))
-    (cond ((sh/file-p p0) p0) ((sh/file-p p1) p1) ((sh/file-p p2) p2) ((sh/file-p p3) p3) (t nil))))
-
-(def- push-resolved-mods ((root str) (cur-file str) (imps (list str)) (work (list str))) -> any (!fs-ro !try)
+(def- push-resolved-mods ((root str) (cur-file str) (srch mp/Search) (imps (list str)) (work (list str))) -> any (!fs-ro !try)
   (if (null imps) (cons t work)
-    (let* ((m (car imps)) (rp (resolve-mod-path root cur-file m)))
-      (if (null rp)
-        (cons nil (cat "unresolved TCB import '" m "' in " (rel-from-root root cur-file)))
-        (push-resolved-mods root cur-file (cdr imps) (cons rp work))))))
+    (let* ((m (car imps)) (f (mp/find-module srch m)))
+      (match (cdr f)
+        ((mp/Found p) (push-resolved-mods root cur-file (car f) (cdr imps) (cons p work)))
+        (r (cons nil (cat "unresolved TCB import '" m "' in " (rel-from-root root cur-file)
+                          (let ((why (mp/stop-text r))) (if why (cat ": " why) "")))))))))
 
 (def- canon-path-f ((p str)) -> str (!exec !try)
   (let ((r (sh/exec-cmd (list "/usr/bin/readlink" "-f" "--" p) "")))
@@ -266,7 +260,7 @@
          (let* ((seen1 (put seen p t))
                 (ir (parse-file-imports p)))
            (if (not (car ir)) ir
-             (let ((nr (push-resolved-mods root p (cdr ir) (cdr work))))
+             (let ((nr (push-resolved-mods root p (tcb-search root p) (cdr ir) (cdr work))))
                (if (not (car nr)) nr
                  (collect-tcb-dfs root canon-root (cdr nr) seen1 (cons p acc)))))))))))
 
@@ -295,7 +289,7 @@
         "lib/sh.aln" "lib/str.aln" "lib/crypto.aln" "lib/crypto_scalar25519.aln"
         "lib/crypto_field25519.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_hash.aln"
         "lib/result.aln" "lib/cli.aln" "lib/sjson.aln"
-        "lib/json_scan.aln" "lib/macros.aln" "lib/internal_util.aln"))
+        "lib/json_scan.aln" "lib/macros.aln" "lib/internal_util.aln" "lib/devtools/mod_path.aln"))
 
 (def- rel-list ((root str) (xs (list str)) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc) (rel-list root (cdr xs) (cons (rel-from-root root (car xs)) acc))))

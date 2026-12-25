@@ -1,0 +1,4 @@
+alien-topic-folders 1
+
+Modules in this library may live in topic folders: a.b_c is a/b_c.aln or a/<topic>_mods/b_c.aln.
+The folder is not part of the module name. Tools that do not know this file cannot use moved modules.

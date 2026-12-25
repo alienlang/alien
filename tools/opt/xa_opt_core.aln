@@ -9,6 +9,8 @@
 ;;; Section 1: Pure Macros, I/O, String, Integer, Path & List Utilities
 ;;; ============================================================================
 
+(import devtools.mod_path :as mp)
+
 ;; Hygienic Result short-circuiting binders for (cons t val) / (cons nil err).
 (defmacro xao-let-ok (bnds &rest body)
   (if (null bnds)

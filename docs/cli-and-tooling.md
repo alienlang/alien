@@ -1954,6 +1954,9 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--lib-dir <dir>` or `--lib-dir=<dir>`:** Additional trusted search root for `(import ...)` modules. Repeatable; both spellings can be mixed.
   - **`--verify-compile`:** accepts only the space-separated `--lib-dir <dir>` spelling; `--lib-dir=<dir>` is rejected.
   - **Search order:** the entry file's directory first, then each `--lib-dir` root from left to right. The first match wins.
+  - **Topic folders:** a root with the marker file `TOPIC-FOLDERS` (first line `alien-topic-folders 1`) may group a
+    package's files. Module `a.b_c` is then found at `a/b_c.aln` or, when that is absent, at `a/<topic>_mods/b_c.aln`.
+    The folder is not part of the name. The entry directory and roots without the marker have no topic folders.
   - **Repeated roots:** the same root (ignoring trailing slashes) counts once, at its first position. Roots are compared as written, so `a` and `./a` count as two.
   - **Missing module:** the error names the entry directory and every searched root in order.
   - **Fail closed:** every root must be an existing directory with no control characters or symlinked path
@@ -1961,7 +1964,8 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
     non-regular module path under any of them is a `Security error:`, even if an earlier root also provides
     the module. With two or more distinct roots, a file or other non-directory where a package directory
     belongs under any of them is a `Security error:` too. With one root, and in the entry directory, it
-    counts as not found.
+    counts as not found. An unreadable path, two topic folders that hold the same module file, a linked topic folder and
+    an unknown marker version stop the search under any root as well. Every tool that follows imports uses this lookup.
   - **Caches and reports:** caches key on the resolved module sources, so changing the order cannot reuse a stale artifact. With more than one distinct root, `--stdlib-cache` takes its typed raw-compile bypass. `--opt-notes` treats imports under any root as library code.
 - **`--xao-cache <dir>`:** Incremental `.xao` object cache via `alien-link`.
 - **`--auto-xao`:** Auto incremental `.xao` cache in `<entry_dir>/.alien_xao_cache`. Cannot be combined with `--aln-manifest`.
