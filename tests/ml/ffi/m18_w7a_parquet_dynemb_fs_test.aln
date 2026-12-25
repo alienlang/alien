@@ -4,11 +4,11 @@
 ;;; rt_parquet_wire_leaves.aln, rt_parquet_arrow_leaves.aln) covering ext/ml/rt_dyn_emb.h and
 ;;; ext/ml/rt_parquet_ops.h:
 ;;;   1. Cross-arch build + alien-ir-verify --strict-unpriv on host ELF64 + AArch64 ELF64 + AArch64 Mach-O64.
-;;;   2. Strict symbol hygiene (exit-code checked, exact 38 GLOBAL HIDDEN exports = 16 de_as_ + 11 pq_as_ +
-;;;      11 pqa_as_, 0 UND, 0 leaked dynsyms in libalien_ml_rt.so/.dylib, ELF & Darwin Mach-O aware).
+;;;   2. Strict symbol hygiene (46 GLOBAL HIDDEN exports = 16 de_as_ + 11 pq_as_ + 3 pqw_ + 16 pqa_,
+;;;      0 UND, 0 leaked dynsyms in libalien_ml_rt.so/.dylib, ELF & Darwin Mach-O aware).
 ;;;   3. Fail-closed #ifndef ALIEN_ML_HAVE_W7A_LEAVES #error guards on both C headers.
 ;;;   4. C11 differential & adversarial oracle (GCC -fstack-protector-all, Clang trapping-UBSan, Valgrind
-;;;      Memcheck 0 errors/0 leaks) exercising ALL 38 leaves including checked-in Parquet V1/V2/Dict/Snappy/
+;;;      Memcheck 0 errors/0 leaks) exercising all 46 leaves including checked-in Parquet V1/V2/Dict/Snappy/
 ;;;      CRC32/List fixtures, checked-in Arrow File/Stream fixtures, PT_MAP bit-63 varint rejection, Arrow
 ;;;      OPEN vs READ_BATCH parse-timing parity, LFU sift-up & sift-down + per_row=36 parity, BWD error
 ;;;      precedence + 12B/bucket dedup, and direct C-ABI out-of-range fail-closed checks (zero SIGILL).
@@ -117,23 +117,28 @@
                   (chk! (cat "missing W7A pqa_as_match_verb in " so) (s/contains all-out "pqa_as_match_verb"))
                   (chk! (cat "leaked de_as_ in " so) (not (s/contains out "de_as_")))
                   (chk! (cat "leaked pq_as_ in " so) (not (s/contains out "pq_as_")))
-                  (chk! (cat "leaked pqa_as_ in " so) (not (s/contains out "pqa_as_"))))
+                  (chk! (cat "missing page decoder in " so) (s/contains all-out "pqw_decode_page"))
+                  (chk! (cat "missing batch planner in " so) (s/contains all-out "pqa_batch_plan"))
+                  (chk! (cat "leaked pqw_ in " so) (not (s/contains out "pqw_")))
+                  (chk! (cat "leaked pqa_ in " so) (not (s/contains out "pqa_"))))
            (progn (print (cat "[PASS] Shared-library leak audit: fresh, W7A present, 0 leaked dynsyms in " so)) t)
            nil))))))
 
-;; Verifies strict symbol hygiene across host AND AArch64 ELF64 objects (16+11+11 = 38 HIDDEN, 0 UND) + .so leak check.
+;; Verifies strict symbol hygiene across host AND AArch64 ELF64 objects (16+14+16 = 46 HIDDEN, 0 UND) + .so leak check.
 (def- verify-symbol-hygiene! ((odir str) (od-a64 str)) -> bool (!io !fs-ro !exec)
   (let ((darwin (darwin-p)))
     (if (and (verify-one-obj-hygiene! (sh/path-join odir "rt_dyn_emb_leaves.o") "de_as_" 16 darwin)
              (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_wire_leaves.o") "pq_as_" 11 darwin)
-             (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_arrow_leaves.o") "pqa_as_" 11 darwin)
+             (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_wire_leaves.o") "pqw_" 3 darwin)
+             (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_arrow_leaves.o") "pqa_" 16 darwin)
              (if darwin
                t
                (and (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_dyn_emb_leaves.o") "de_as_" 16 nil)
                     (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_wire_leaves.o") "pq_as_" 11 nil)
-                    (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_arrow_leaves.o") "pqa_as_" 11 nil)))
+                    (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_wire_leaves.o") "pqw_" 3 nil)
+                    (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_arrow_leaves.o") "pqa_" 16 nil)))
              (verify-so-zero-leaks! darwin))
-      (progn (print "[PASS] Symbol hygiene: 0 UND, 38 GLOBAL HIDDEN exports (16+11+11) across host & AArch64 ELF64") t)
+      (progn (print "[PASS] Symbol hygiene: 0 UND, 46 GLOBAL HIDDEN exports (16+14+16) across host & AArch64 ELF64") t)
       nil)))
 
 ;; Verifies both rt_dyn_emb.h and rt_parquet_ops.h fail closed with #error without -DALIEN_ML_HAVE_W7A_LEAVES.
@@ -223,6 +228,16 @@
       "extern int64_t pq_as_index_group_chunks(const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t);"
       "extern int64_t pq_as_parse_chunk(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pq_as_parse_page_hdr(const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "#define RO const void *, int64_t"
+      "#define RW void *, int64_t"
+      "extern int64_t pqw_page_extent(RO, int64_t, RW);"
+      "extern int64_t pqw_page_body(RO, RO, RO, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t pqw_decode_page(RW, RO, RO, RO, RO, RW, RW, RW);"
+      "extern int64_t pqa_project_column(RO, RO, RW);"
+      "extern int64_t pqa_record_views(RO, RO, RO, RO, RW);"
+      "extern int64_t pqa_batch_plan(RO, RO, RO, int64_t, int64_t, int64_t, RW);"
+      "extern int64_t pqa_csr_plan(RO, RW, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t pqa_csr_bytes(RO, RO, int64_t, RO, RW);"
       "extern int64_t pqa_as_arrow_parse_msg(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t pqa_as_arrow_parse_schema(const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pqa_as_arrow_parse_footer(const uint8_t *, int64_t, uint8_t *, int64_t);"
@@ -392,6 +407,11 @@
       "      size_t poff = (size_t)(cw.dict >= 0 ? cw.dict : cw.data);"
       "      memset(&pw, 0, sizeof(pw));"
       "      assert(pq_as_parse_page_hdr(f + poff, (int64_t)(n - 8 - mlen - poff), (uint8_t *)&pw, sizeof(pw)) == 1);"
+      "      int64_t extent = (int64_t)pw.head_len + pw.compressed; PqPageWork cut = {0};"
+      "      assert(pqw_page_extent(f + poff, pw.head_len - 1, extent, &cut, sizeof(cut)) == 0);"
+      "      assert(pqw_page_extent(f + poff, pw.head_len, extent, &pw, sizeof(pw)) == extent);"
+      "      assert(pqw_page_extent(f + poff, pw.head_len, extent - 1, &pw, sizeof(pw)) == -1);"
+      "      assert(pqw_page_body(f + poff + pw.head_len, pw.compressed, &pw, sizeof(pw), &cw.codec, 64, poff, 0, 0, 0, 0) >= 0);"
       "    }"
       "    free(gd); free(fw); free(f);"
       "  }"
@@ -404,6 +424,105 @@
       "    assert(pq_as_parse_footer_meta(f + n - 8 - mlen, (int64_t)mlen, (uint8_t *)fw, sizeof(*fw)) == 5);"
       "    free(fw); free(f);"
       "  }"
+      "}")
+    "\n"))
+
+;; Exercise the real page continuation ABI across both allocation yields and the compact batch/CSR endpoints.
+(def- window-cabi () -> str
+  (string-join
+    (list
+      "static void test_window(void) {"
+      "  uint64_t page[89] = {3, 7, 7, 1, 0, 0, 2, 1, 0, UINT64_C(4)<<32}, *q = page + 12;"
+      "  const uint8_t level[] = {2, 0}, str[] = {1,0,0,0,42};"
+      "  uint64_t list[1] = {0}, offsets[2] = {0,1}; uint8_t data[1] = {42};"
+      "  q[0] = 5; q[1] = q[5] = q[7] = q[8] = 1; q[14] = 8;"
+      "  #define STEP(n,ls,cap) pqw_decode_page(page,n,level,2,str,5,NULL,0,NULL,0,NULL,0,offsets,8,ls,cap)"
+      "  assert(STEP(-1,NULL,0)==1 && STEP(711,NULL,0)==1 && STEP(712,NULL,8)==1);"
+      "  assert(STEP(712,NULL,0)==-2 && q[12]==0); q[15]=8;"
+      "  assert(STEP(712,list,8)==-1 && q[16]==4 && q[17]==1 && q[12]==1);"
+      "  q[13]=1; q[14]=16;"
+      "  assert(pqw_decode_page(page,712,level,2,str,5,NULL,0,NULL,0,data,1,offsets,16,list,8)==0);"
+      "  assert(q[10]==1 && q[12]==1 && q[19]==1 && q[15]==8);"
+      "  memset(q,0,224); q[0]=1; q[2]=q[5]=1; page[5]=2; page[6]=0; page[4]=99;"
+      "  assert(STEP(712,NULL,0)==8); page[4]=0; q[18]=0;"
+      "  assert(STEP(712,NULL,0)==9); page[5]=3; q[18]=0; assert(STEP(712,NULL,0)==1);"
+      "  q[18]=1; q[19]=UINT64_C(1)<<63; q[27]=4; assert(STEP(712,NULL,0)==1);"
+      "  q[19]=0; q[27]=UINT64_MAX; assert(STEP(712,NULL,0)==1);"
+      "  /* Optional strings: no nulls use the required-column path (-4); a null stays per cell and reports 9. */"
+      "  const uint8_t all[] = {2, 1}; memset(q,0,224); q[0]=5; q[2]=q[5]=q[7]=q[8]=1; page[5]=2;"
+      "  assert(pqw_decode_page(page,712,all,2,str,5,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==-4 && q[20]==0 && q[10]==0);"
+      "  /* Packed levels are never scanned ahead: the first bad value fails with the definition cursor still at one id. */"
+      "  const uint8_t deep[] = {5,255,255}; q[18]=0; q[5]=q[7]=q[8]=page[3]=page[7]=16; page[5]=3;"
+      "  assert(pqw_decode_page(page,712,deep,3,str,3,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==1 && page[56]==15);"
+      "  q[5]=q[7]=q[8]=page[3]=page[7]=1; page[5]=2;"
+      "  q[18]=0; assert(STEP(712,NULL,0)==9);"
+      "  /* A V1 level prefix longer than the value slice must fail before any cursor is handed out. */"
+      "  const uint8_t v1[] = {2,0,0,0,2,1}; q[18]=0; page[5]=3; page[9]=UINT64_C(2)<<32;"
+      "  assert(pqw_decode_page(page,712,v1,6,v1,2,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==1);"
+      "  q[18]=0; assert(pqw_decode_page(page,712,v1,6,v1,6,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==-4 && q[20]==6);"
+      "  page[9]=UINT64_C(4)<<32;"
+      "  #undef STEP"
+      "  /* Eight 97-byte list strings: seven deferred copies fill the batch, the eighth lands in the next call. */"
+      "  const uint8_t eight[] = {16, 0}; static uint8_t text[808], sink[776]; uint64_t ends[9] = {0}, starts[8];"
+      "  for (int i=0;i<8;++i) { text[i*101]=97; memset(text+i*101+4,i+1,97); }"
+      "  memset(q,0,224); q[0]=5; q[1]=1; q[5]=q[7]=q[8]=8; q[14]=8; page[3]=page[7]=8; page[5]=0; page[6]=2;"
+      "  #define BATCH() pqw_decode_page(page,712,eight,2,text,808,NULL,0,NULL,0,sink,776,ends,72,starts,64)"
+      "  #define FLUSH(src) for (uint64_t k=0;k<page[88];++k) memcpy(sink+page[67+3*k],(src)+page[68+3*k],page[69+3*k])"
+      "  assert(BATCH()==-5 && page[88]==7 && page[67]==0 && page[68]==4 && page[85]==582 && page[86]==610 && page[87]==97); FLUSH(text);"
+      "  assert(BATCH()==0 && page[88]==1 && page[67]==679 && page[68]==711 && q[13]==776 && ends[8]==776 && starts[7]==7); FLUSH(text);"
+      "  for (int i=0;i<776;++i) assert(sink[i]==i/97+1);"
+      "  #undef BATCH"
+      "  /* Dictionary pages: 24 packed 3-bit ids span the in-place reader and its tail, and resume after one growth yield. */"
+      "  const uint8_t ids[] = {3,7,0x88,0xc6,0xfa,0x88,0xc6,0xfa,0x88,0xc6,0xfa}, runs[] = {1,16,1};"
+      "  uint32_t dict[8], out[24] = {0}; for (int i=0;i<8;++i) dict[i]=(uint32_t)i*10+7;"
+      "  #define GATHER(dn,cap) pqw_decode_page(page,712,NULL,0,ids,11,dict,dn,NULL,0,out,cap,NULL,0,NULL,0)"
+      "  memset(q,0,224); q[0]=q[4]=1; q[5]=q[7]=q[8]=24; page[3]=page[7]=24; page[4]=8; page[5]=page[6]=0;"
+      "  assert(GATHER(32,40)==-1 && q[13]==40 && q[16]==8 && q[17]==4 && q[19]==11);"
+      "  memcpy((uint8_t *)out+q[13],(uint8_t *)dict+q[16],q[17]); q[13]+=q[17];"
+      "  assert(GATHER(32,96)==0 && q[13]==96 && q[12]==24 && q[10]==24);"
+      "  for (int i=0;i<24;++i) assert(out[i]==(uint32_t)(i%8)*10+7);"
+      "  q[18]=q[10]=q[12]=q[13]=0; assert(GATHER(28,96)==1);"
+      "  /* A corrupted packed run past the input, or a row past the limit, must return an error instead of trapping. */"
+      "  const uint64_t bad_run[] = {11,11,3,12,24,0,0,24,UINT64_C(1)<<32|3};"
+      "  q[19]=q[10]=q[21]=q[23]=q[13]=0; memcpy(page+58,bad_run,72); assert(GATHER(32,96)==1);"
+      "  page[61]=UINT64_C(1)<<60; page[62]=page[65]=24; assert(GATHER(32,96)==1);"
+      "  q[10]=25; page[61]=8; assert(GATHER(32,96)==1);"
+      "  #undef GATHER"
+      "  /* Repeated string ids batch their copies too; a value past the dictionary bytes is rejected. */"
+      "  uint64_t word[3] = {0,1,98}; memset(sink,0,776);"
+      "  #define REPEAT(dn) pqw_decode_page(page,712,NULL,0,runs,3,text+3,dn,word,24,sink,776,ends,72,NULL,0)"
+      "  memset(q,0,224); q[0]=5; q[4]=1; q[5]=q[7]=q[8]=8; q[9]=4096; q[14]=8; page[3]=page[7]=8;"
+      "  assert(REPEAT(98)==-5 && page[88]==7 && page[68]==1 && page[69]==97); FLUSH(text+3);"
+      "  assert(REPEAT(98)==0 && page[88]==1 && q[13]==776 && ends[8]==776); FLUSH(text+3);"
+      "  for (int i=0;i<776;++i) assert(sink[i]==1);"
+      "  q[18]=q[10]=q[12]=q[13]=0; q[14]=8; assert(REPEAT(97)==1);"
+      "  #undef REPEAT"
+      "  #undef FLUSH"
+      "  page[4]=0;"
+      "  /* A 64 MiB + 1 raw size is a page limit error, not a request for more input. */"
+      "  const uint8_t big[] = {0x15,0,0x15,0x82,0x80,0x80,0x40,0x15,0,0x2c,0x15,2,0x15,0,0x15,6,0x15,6,0,0};"
+      "  uint64_t work[89] = {0}; assert(pqw_page_extent(big,sizeof(big),sizeof(big),work,712)==-13);"
+      "  uint64_t chunk[8]={1,0,1}; page[1]=UINT64_MAX;"
+      "  assert(pqw_page_body(NULL,0,page,96,chunk,64,0,0,0,0,0)==-1);"
+      "  page[1]=page[5]=0; chunk[2]=UINT64_MAX; assert(pqw_page_body(NULL,0,page,96,chunk,64,0,0,0,0,0)==-1);"
+      "  PqColDesc col = {.type_id=1}; PqaProjOut proj = {0}; uint64_t plan[5];"
+      "  uint64_t groups[] = {0,0,0,0,0,90000,0,0};"
+      "  assert(pqa_project_column(\"0,dense\",7,&col,96,&proj,104)==0 && proj.mode==1);"
+      "  assert(pqa_project_column(NULL,7,&col,96,&proj,104)==1);"
+      "  assert(pqa_batch_plan(groups,64,&col,96,&proj,104,65535,10,0,plan,40)==1 && plan[2]==1 && plan[3]==1);"
+      "  assert(plan[0]==65535 && plan[1]==1 && plan[4]==8388608);"
+      "  assert(pqa_batch_plan(groups,64,&col,96,&proj,104,90000,10,1,plan,40)==-1);"
+      "  /* 64 string projections over 63 distinct columns: the duplicate must not shrink the cache share. */"
+      "  static PqColDesc wide[64]; static PqaProjOut many[64];"
+      "  for (int i=0;i<64;++i) { wide[i].type_id=5; many[i].col=(uint64_t)(i%63); many[i].mode=5; }"
+      "  assert(pqa_batch_plan(groups,64,wide,sizeof(wide),many,sizeof(many),0,10,0,plan,40)==1);"
+      "  assert(plan[2]==10 && plan[3]==0 && plan[4]==(64u<<20)/63);"
+      "  groups[0]=UINT64_MAX; groups[1]=10; assert(pqa_batch_plan(groups,32,&col,96,&proj,104,0,1,0,plan,40)==-1);"
+      "  uint64_t csr[12]={0,0,1,0,0,0,5,0,0,0,17,97}, v;"
+      "  assert(pqa_csr_plan(NULL,0,csr,96,1,1,8,16)==1 && csr[9]==1);"
+      "  assert(pqa_csr_bytes(data,1,offsets,16,8,csr+5,56,&v,8)==1 && v==ref_mur32(data,1,17)%97);"
+      "  offsets[1]=2; assert(pqa_csr_bytes(data,1,offsets,16,8,csr+5,56,&v,8)==0);"
+      "  csr[1]=INT64_MAX; assert(pqa_csr_plan(NULL,0,csr,96,1,1,8,16)==-1);"
       "}")
     "\n"))
 
@@ -431,6 +550,9 @@
       "    vw->req = (PqaViewsReq){mw.nodes_off, mw.nodes_len, mw.bufs_off, mw.bufs_len, sw->ncols, mw.rows, 0, 0};"
       "    for (uint64_t ci = 0; ci < sw->ncols; ++ci) vw->cols[ci] = (PqaColMini){sw->cols[ci].type_id, sw->cols[ci].list_w, sw->cols[ci].depth, sw->cols[ci].arrow_null, sw->cols[ci].bits};"
       "    assert(pqa_as_arrow_validate_views(mp + moff, (int64_t)mlen, f + boff + bml, (int64_t)bbl, (uint8_t *)vw, sizeof(*vw)) == 0);"
+      "    PqaViewsWork direct = {0};"
+      "    assert(pqa_record_views(mp + moff, mlen, f + boff + bml, bbl, sw->cols, sw->ncols * 96, &mw, sizeof(mw), &direct, sizeof(direct)) == 0);"
+      "    assert(!memcmp(vw->views, direct.views, sw->ncols * sizeof(*vw->views)));"
       "    /* M2 parse-timing regression: corrupt nodes vector in RecordBatch -> parse_msg still rec_status==0 (nodes_off==-1), validate_views rejects */"
       "    if (fi == 0 && mw.nodes_off >= 4) {"
       "      uint8_t *mut_m = (uint8_t *)malloc(mlen); assert(mut_m); memcpy(mut_m, mp + moff, mlen);"
@@ -491,7 +613,7 @@
       "  assert(pqa_as_match_verb((const uint8_t *)\"PARQUET_READ_BATCH\", 18) == 4);"
       "  assert(pqa_as_match_verb((const uint8_t *)\"ARROW_OPEN\", 10) == 5);"
       "}"
-      "int main(void) { test_dyn_emb(); test_parquet_wire(); test_arrow_and_proj(); printf(\"W7A_ORACLE_OK\\n\"); return 0; }")
+      "int main(void) { test_dyn_emb(); test_parquet_wire(); test_arrow_and_proj(); test_window(); printf(\"W7A_ORACLE_OK\\n\"); return 0; }")
     "\n"))
 
 ;; Compiles and executes the C11 differential oracle with GCC, Clang trapping-UBSan, and Valgrind Memcheck.
@@ -502,7 +624,7 @@
                      (sh/path-join odir "rt_parquet_wire_leaves.o")
                      (sh/path-join odir "rt_parquet_arrow_leaves.o")))
          (_w (write-file csrc (cat (w7a-oracle-part1) "\n" (w7a-oracle-part2) "\n"
-                                   (w7a-oracle-part3) "\n" (w7a-oracle-part4) "\n")))
+                                   (w7a-oracle-part3) "\n" (window-cabi) "\n" (w7a-oracle-part4) "\n")))
          (rc (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-g" "-fstack-protector-all" "-Wall" "-Wextra" "-Werror" csrc)
                                   objs (list "-o" exe "-lm")) ""))
          (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list exe) "") rc)))
@@ -511,7 +633,7 @@
                         (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7A_ORACLE_OK")))))
       nil
       (progn
-        (print "[PASS] Wave 7A C differential oracle (all 38 leaves, Parquet/Arrow corpora, H2/M2/L1/fail-closed)")
+        (print "[PASS] Wave 7A C differential oracle (all 46 leaves, Parquet/Arrow corpora, H2/M2/L1/fail-closed)")
         (let* ((clang (sh/which "clang"))
                (uexe (sh/path-join tmp "w7a_oracle_ubsan"))
                (uok (if (not (stringp clang))
