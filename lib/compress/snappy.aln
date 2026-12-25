@@ -314,7 +314,7 @@
                (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (u8-vec-make 0 0)
                  (replay-u8-tail s (fx+ p 5) end (copy-match-slow out o d k) (fx+ o k) n)))))))))
 
-  ;; Branchless 5-param Snappy tag validator: single u32 load + inline tag==254 arm + unified LUT (0 opt fallbacks, O(1) Wasm32 stack!).
+  ;; Branchless 5-param Snappy tag validator spliced into enter-check-fast! (0-BCE, 0 LICM fallbacks, O(1) Wasm32 stack!).
   (def- check-fast-loop ((s str) (p i64) (limp i64) (o i64) (limo i64)) -> i64
     (if (or (fx< p 0) (fx> p limp) (fx< o 0) (fx> o limo))
       (fxor p (fxshl o 28))
@@ -336,6 +336,14 @@
                          (np (fx+ p (fx+ (fx+ (fxand (fxshr tag 2) (fxshr (fx- kind 1) 59)) 2) (fxshr kind 1)))))
                     (check-fast-loop s np limp (fx+ o (fxand e 127)) limo))))))))))
 
+  ;; Non-recursive entry wrapper proving direct SSA ipa-ub bounds on s (limp <= sn-65) for 0-BCE check-fast-loop.
+  (def- enter-check-fast! ((s str) (p i64) (limp i64) (o i64) (limo i64)) -> i64
+    (let ((sn (len s)))
+      (if (and (fx>= sn 65) (fx>= limp 0) (fx< limp 134217728) (fx<= limp (fx- sn 65))
+               (fx>= limo 0) (fx< limo 134217728) (fx>= p 0) (fx<= p limp) (fx>= o 0) (fx<= o limo))
+        (check-fast-loop s p limp o limo)
+        (fxor p (fxshl o 28)))))
+
   ;; Re-walks a block (or pre-validates >1 MiB >4x blocks before allocation) to name the first violation:
   ;; returns 0 when valid, or -1 invalid literal, -2 invalid copy, -3 short output, -4 trailing bytes.
   (def- check ((s str) (p i64) (end i64) (o i64) (n i64)) -> i64
@@ -345,7 +353,7 @@
         ((and (fx>= limp 0) (fx< limp 134217728) (fx<= limp (fx- (len s) 65))
               (fx>= limo 0) (fx< limo 134217728) (fx>= p 0) (fx<= p limp) (fx>= o 0) (fx<= o limo)
               (not (slow-tag? s p limp)))
-         (let ((st (check-fast-loop s p limp o limo)))
+         (let ((st (enter-check-fast! s p limp o limo)))
            (if (fx< st 0) st (check s (fxand st 268435455) end (fxshr st 28) n))))
         ((fx= p end) (if (fx= o n) 0 -3))
         ((fx= o n) -4)
@@ -460,11 +468,6 @@
   ;; Decodes up to Alien's hard string limit.
   (def decompress ((s str)) -> (r/Result str str) (decompress-limit s (w/string-limit)))
 
-  ;; Exact libsnappy 13-bit 4-byte u16 ring-offset hash byte offset from low 32 bits of u64 (0..16382, stride 2 -> 8192 entries in 16 KiB L1d!).
-  (defmacro snap-hash-u64 (w64)
-    `(let ((h# (u64-and (u64-shr (u64* (u64-and ,w64 4294967295) 506832829) 18) 16382)))
-       (if (fixnump h#) h# 0)))
-
   ;; Exact libsnappy 13-bit 4-byte u16 ring-offset hash byte offset from i64 u32 word (0..16382, stride 2 -> 8192 entries in 16 KiB L1d!).
   (defmacro snap-hash-off16 (w32)
     `(fxand (fxshr (fx* ,w32 506832829) 18) 16382))
@@ -555,24 +558,25 @@
            ((b3 !u8-vec) (u8-vec-set-u32 b2 16392 op)))
       (u8-vec-set-u32 b3 16396 d)))
 
-  ;; Inline 48-byte XOR+CTZ forward match extension reusing x0 = s[ref..+8) ^ s[p..+8) (0-BCE, compact Wasm32!).
-  (defmacro snap-ext48-x0 (s ref p x0)
-    `(if (not (u64= ,x0 0))
-       (ctz-byte ,x0)
-       (let ((x1# (u64-xor (bytes-u64-at ,s (fx+ ,ref 8)) (bytes-u64-at ,s (fx+ ,p 8)))))
-         (if (not (u64= x1# 0))
-           (fx+ 8 (ctz-byte x1#))
-           (let ((x2# (u64-xor (bytes-u64-at ,s (fx+ ,ref 16)) (bytes-u64-at ,s (fx+ ,p 16)))))
-             (if (not (u64= x2# 0))
-               (fx+ 16 (ctz-byte x2#))
-               (let ((x3# (u64-xor (bytes-u64-at ,s (fx+ ,ref 24)) (bytes-u64-at ,s (fx+ ,p 24)))))
-                 (if (not (u64= x3# 0))
-                   (fx+ 24 (ctz-byte x3#))
-                   (let ((x4# (u64-xor (bytes-u64-at ,s (fx+ ,ref 32)) (bytes-u64-at ,s (fx+ ,p 32)))))
-                     (if (not (u64= x4# 0))
-                       (fx+ 32 (ctz-byte x4#))
-                       (let ((x5# (u64-xor (bytes-u64-at ,s (fx+ ,ref 40)) (bytes-u64-at ,s (fx+ ,p 40)))))
-                         (if (not (u64= x5# 0)) (fx+ 40 (ctz-byte x5#)) -1))))))))))))
+  ;; Inline +4-offset 52-byte XOR+CTZ forward match extension (4..51, or -1 if >= 52): 4..11B matches finish in ONE u64 XOR!
+  (defmacro snap-ext52-4 (s ref p)
+    `(let ((x0# (u64-xor (bytes-u64-at ,s (fx+ ,ref 4)) (bytes-u64-at ,s (fx+ ,p 4)))))
+       (if (not (u64= x0# 0))
+         (fx+ 4 (ctz-byte x0#))
+         (let ((x1# (u64-xor (bytes-u64-at ,s (fx+ ,ref 12)) (bytes-u64-at ,s (fx+ ,p 12)))))
+           (if (not (u64= x1# 0))
+             (fx+ 12 (ctz-byte x1#))
+             (let ((x2# (u64-xor (bytes-u64-at ,s (fx+ ,ref 20)) (bytes-u64-at ,s (fx+ ,p 20)))))
+               (if (not (u64= x2# 0))
+                 (fx+ 20 (ctz-byte x2#))
+                 (let ((x3# (u64-xor (bytes-u64-at ,s (fx+ ,ref 28)) (bytes-u64-at ,s (fx+ ,p 28)))))
+                   (if (not (u64= x3# 0))
+                     (fx+ 28 (ctz-byte x3#))
+                     (let ((x4# (u64-xor (bytes-u64-at ,s (fx+ ,ref 36)) (bytes-u64-at ,s (fx+ ,p 36)))))
+                       (if (not (u64= x4# 0))
+                         (fx+ 36 (ctz-byte x4#))
+                         (let ((x5# (u64-xor (bytes-u64-at ,s (fx+ ,ref 44)) (bytes-u64-at ,s (fx+ ,p 44)))))
+                           (if (not (u64= x5# 0)) (fx+ 44 (ctz-byte x5#)) -1)))))))))))))
 
   ;; 32B/iter XOR+CTZ mismatch offset (0..31, or -1 if all 32 bytes match) for Snappy long-match continuation (0-BCE!).
   (defmacro snap-long32-off (s rc c)
@@ -593,16 +597,16 @@
        (fxxor w2# (fxand (fxxor w1# w2#) ,m))))
 
   ;; Leaf call-free PWF-hoisted Snappy encoder over single unified !u8-vec buf (100% spliced into enter-snap-enc! -> full uiv2 + 0-BCE!).
-  ;; 13-bit 8192-entry u16 ring-offset table in 16 KiB buf[0..16384), straight fallthrough on hot path,
-  ;; zero-miss-cost p<0 32B/iter long-match loop, inline 48B ext, separate zero-lit 0-BCE fast path, and fused tag+7B literal store!
+  ;; 13-bit 8192-entry u16 ring-offset table in 16 KiB buf[0..16384), u32 miss compare, +4-offset 52B ext,
+  ;; 0-BCE p<0 32B/iter long-match loop, separate zero-lit 0-BCE fast path, and inline 1..31B literal copy!
   (def- scan-enc-fast! ((s str) (p i64) (lit i64) (snb i64) (flim i64) (olim i64) (op i64) (buf !u8-vec)) -> !u8-vec
     (if (or (fx< p 0) (fx> p flim))
       (if (fx>= p 0)
         (exit-snap! buf p lit op 0)
-        ;; Zero-miss-cost 32B/iter long-match continuation: c = -1 - p, ms = lit, d = snb (>0); invariant: c - ms <= 67.
+        ;; Zero-miss-cost 0-BCE 32B/iter long-match continuation: c = -1 - p, ms = lit, d = snb (>0); invariant: c - ms <= 67.
         (let* ((c (fx- -1 p))
                (rc (fx- c snb)))
-          (if (or (fx> c flim) (fx< rc 0) (fx> rc flim) (fx< op 16448) (fx> op olim))
+          (if (or (fx< c 0) (fx> c flim) (fx< rc 0) (fx> rc flim) (fx< op 16448) (fx> op olim))
             (let ((k (fx- c lit)))
               (if (fx<= k 64)
                 (exit-snap! (u8-vec-set-u32 buf op (fxor (fx- (fxshl k 2) 2) (fxshl snb 8))) c c (fx+ op 3) 0)
@@ -623,46 +627,50 @@
                     (let (((b1 !u8-vec) (u8-vec-set-u32 buf op (fxor 238 (fxshl snb 8)))))
                       (scan-enc-fast! s ec ec 32 flim olim (fx+ op 6)
                         (u8-vec-set-u32 b1 (fx+ op 3) (fxor (fx- (fxshl (fx- k 60) 2) 2) (fxshl snb 8))))))))))))
-      (let* ((w64 (bytes-u64-at s p))
-             (toff (snap-hash-u64 w64))
+      (let* ((w32 (bytes-u32-at s p))
+             (toff (snap-hash-off16 w32))
              (lo16 (u8-vec-u16-at buf toff))
              ((b1 !u8-vec) (u8-vec-set-u16 buf toff p))
              (d (fxand (fx- p lo16) 65535))
              (ref (fx- p d)))
-        (if (and (fx> d 0) (fx>= ref 0) (fx<= ref flim))
-          (let ((x0 (u64-xor (bytes-u64-at s ref) w64)))
-            (if (u64= (u64-and x0 4294967295) 0)
-              (let ((k (snap-ext48-x0 s ref p x0)))
-                (if (fx= p lit)
-                  (cond
-                    ((or (fx< op 16448) (fx> op olim))
-                     (exit-snap! b1 p lit op d))
-                    ((fx< k 0)
-                     (scan-enc-fast! s (fx- -1 (fx+ p 48)) p d flim olim op b1))
-                    (t
-                     (let* ((m (fxand (fxshr (fx- k 12) 40) (fxshr (fx- d 2048) 40)))
-                            (cw (snap-copy-word-m d k m))
-                            ((b2 !u8-vec) (u8-vec-set-u32 b1 op cw))
-                            (nx (fx+ p k)))
-                       (scan-enc-fast! s nx nx 32 flim olim (fx+ (fx+ op 3) m) b2))))
-                  (let ((ln (fx- p lit)))
-                    (if (or (fx< ln 0) (fx> ln 15) (fx< op 16448) (fx> op olim) (fx< lit 0) (fx> lit flim))
-                      (exit-snap! b1 p lit op d)
-                      (let* ((tag (fxshl (fx- ln 1) 2))
-                             ((b2 !u8-vec)
-                              (if (fx<= ln 7)
-                                (u8-vec-set-u64 b1 op (u64-or tag (u64-shl (bytes-u64-at s lit) 8)))
-                                (let (((ba !u8-vec) (u8-vec-set-u64 b1 op (u64-or tag (u64-shl (bytes-u64-at s lit) 8)))))
-                                  (u8-vec-set-u64 ba (fx+ op 8) (bytes-u64-at s (fx+ lit 7))))))
-                             (op1 (fx+ (fx+ op 1) ln)))
-                        (if (fx< k 0)
-                          (scan-enc-fast! s (fx- -1 (fx+ p 48)) p d flim olim op1 b2)
-                          (let* ((m (fxand (fxshr (fx- k 12) 40) (fxshr (fx- d 2048) 40)))
-                                 (cw (snap-copy-word-m d k m))
-                                 ((b3 !u8-vec) (u8-vec-set-u32 b2 op1 cw))
-                                 (nx (fx+ p k)))
-                            (scan-enc-fast! s nx nx 32 flim olim (fx+ (fx+ op1 3) m) b3))))))))
-              (scan-enc-fast! s (fx+ p (fxshr snb 5)) lit (fx+ snb 1) flim olim op b1)))
+        (if (and (fx> d 0) (fx>= ref 0) (fx<= ref flim) (fx= (bytes-u32-at s ref) w32))
+          (let ((k (snap-ext52-4 s ref p)))
+            (if (fx= p lit)
+              (cond
+                ((or (fx< op 16448) (fx> op olim))
+                 (exit-snap! b1 p lit op d))
+                ((fx< k 0)
+                 (scan-enc-fast! s (fx- -1 (fx+ p 52)) p d flim olim op b1))
+                (t
+                 (let* ((m (fxand (fxshr (fx- k 12) 40) (fxshr (fx- d 2048) 40)))
+                        (cw (snap-copy-word-m d k m))
+                        ((b2 !u8-vec) (u8-vec-set-u32 b1 op cw))
+                        (nx (fx+ p k)))
+                   (scan-enc-fast! s nx nx 32 flim olim (fx+ (fx+ op 3) m) b2))))
+              (let ((ln (fx- p lit)))
+                (if (or (fx< ln 0) (fx> ln 31) (fx< op 16448) (fx> op olim) (fx< lit 0) (fx> lit flim))
+                  (exit-snap! b1 p lit op d)
+                  (let* ((tag (fxshl (fx- ln 1) 2))
+                         ((b2 !u8-vec)
+                          (cond
+                            ((fx<= ln 7)
+                             (u8-vec-set-u64 b1 op (u64-or tag (u64-shl (bytes-u64-at s lit) 8))))
+                            ((fx<= ln 15)
+                             (let (((ba !u8-vec) (u8-vec-set-u64 b1 op (u64-or tag (u64-shl (bytes-u64-at s lit) 8)))))
+                               (u8-vec-set-u64 ba (fx+ op 8) (bytes-u64-at s (fx+ lit 7)))))
+                            (t
+                             (let* (((ba !u8-vec) (u8-vec-set-u64 b1 op (u64-or tag (u64-shl (bytes-u64-at s lit) 8))))
+                                    ((bb !u8-vec) (u8-vec-set-u64 ba (fx+ op 8) (bytes-u64-at s (fx+ lit 7))))
+                                    ((bc !u8-vec) (u8-vec-set-u64 bb (fx+ op 16) (bytes-u64-at s (fx+ lit 15)))))
+                               (if (fx<= ln 23) bc (u8-vec-set-u64 bc (fx+ op 24) (bytes-u64-at s (fx+ lit 23))))))))
+                         (op1 (fx+ (fx+ op 1) ln)))
+                    (if (fx< k 0)
+                      (scan-enc-fast! s (fx- -1 (fx+ p 52)) p d flim olim op1 b2)
+                      (let* ((m (fxand (fxshr (fx- k 12) 40) (fxshr (fx- d 2048) 40)))
+                             (cw (snap-copy-word-m d k m))
+                             ((b3 !u8-vec) (u8-vec-set-u32 b2 op1 cw))
+                             (nx (fx+ p k)))
+                        (scan-enc-fast! s nx nx 32 flim olim (fx+ (fx+ op1 3) m) b3))))))))
           (scan-enc-fast! s (fx+ p (fxshr snb 5)) lit (fx+ snb 1) flim olim op b1)))))
 
   ;; Non-recursive entry wrapper proving full ipa-ub & uiv2 bounds on s (flim <= len-64) and buf (len >= 16576, olim <= len-128).
