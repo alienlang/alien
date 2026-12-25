@@ -417,8 +417,8 @@
                         (border BorderMode)) -> u8-vec
     (if (and (fx= r 9) (eq border 'clamp) (fx> h 20))
       (let ((hy0 (fx- y0 9)))
-        (gauss-r9-s264-go src w h 0 (c/min-i64 256 w) y0 y0 y1 hy0 (fx+ hy0 (fx+ 18 (c/min-i64 32 (fx- y1 y0)))) 0 0 kh
-          (f64-vec-make 274 0.0) (f64-vec-make 13200 0.0) (f64-vec-make 264 0.0) (u8-vec-make (fx* (fx- y1 y0) w) 0)))
+        (gauss-r9-s264-go src w h 0 (c/min-i64 256 w) y0 y0 y1 hy0 (fx+ hy0 (fx+ 18 (c/min-i64 64 (fx- y1 y0)))) 0 0 kh
+          (f64-vec-make 274 0.0) (f64-vec-make 21648 0.0) (f64-vec-make 264 0.0) (u8-vec-make (fx* (fx- y1 y0) w) 0)))
       (let* ((all-fit (and (fx> r 0) (fx>= r h)))
              (slots (if all-fit h (fx+ (fxshl r 1) 1)))
              (step (choose-ring-cw w slots)))
@@ -1059,20 +1059,17 @@
              (mg2 (f64+ (f64* gx gx) (f64* gy gy))))
         (canny-sobel-row (f64-vec-set mbuf (fx+ mo x) mg2) bbuf r0 r1 r2 mo (fx+ x 1) w1))))
 
-  ;; Module-private (zero f64 boxing) bitmask of lanes i in [0, cnt) (cnt <= 56) with mbuf[base+i] >= thr.
-  (def- canny-ge-mask ((mbuf &f64-vec) (base i64) (i i64) (cnt i64) (thr f64) (acc i64)) -> i64
+  ;; Module-private (zero f64 boxing) bitmask of lanes i in [0, cnt) (cnt <= 56) with mbuf[base+i] < thr (eliminates vcmpeqpd+vpxor!).
+  (def- canny-lt-mask ((mbuf &f64-vec) (base i64) (i i64) (cnt i64) (thr f64) (acc i64)) -> i64
     (if (fx>= i cnt) acc
-      (canny-ge-mask mbuf base (fx+ i 1) cnt thr
-        (if (not (f64< (f64-vec-ref mbuf (fx+ base i)) thr)) (fxor acc (fxshl 1 i)) acc))))
+      (canny-lt-mask mbuf base (fx+ i 1) cnt thr
+        (if (f64< (f64-vec-ref mbuf (fx+ base i)) thr) (fxor acc (fxshl 1 i)) acc))))
 
-  ;; Sparse bit-drain 4-direction NMS with dst at param 0 (PWF hoists writable probe ONCE!) and unused low2 dropped.
+  ;; Sparse bit-drain 4-direction NMS using branchless gx^2/gy^2 sector tests (zero abs branches!) and dst at param 0 (PWF!).
   (def- canny-nms-bits ((dst !u8-vec) (bbuf &f64-vec) (br0 i64) (br1 i64) (br2 i64) (mbuf &f64-vec)
                         (ru i64) (rc i64) (rd i64) (doff i64) (x0 i64) (mask i64) (high2 f64)) -> !u8-vec
-    (if (fx= mask 0)
-      dst
-      (let* ((tz (i64-ctz mask))
-             (nmask (fxand mask (fx- mask 1)))
-             (x (fx+ x0 tz))
+    (if (fx= mask 0) dst
+      (let* ((tz (i64-ctz mask)) (nmask (fxand mask (fx- mask 1))) (x (fx+ x0 tz))
              (v (f64-vec-ref mbuf (fx+ rc x))))
         (if (not (f64> v 0.0))
           (canny-nms-bits dst bbuf br0 br1 br2 mbuf ru rc rd doff x0 nmask high2)
@@ -1082,22 +1079,17 @@
                  (bl (f64-vec-ref bbuf (fx+ br2 xm))) (bc (f64-vec-ref bbuf (fx+ br2 x))) (br (f64-vec-ref bbuf (fx+ br2 xp)))
                  (gx (f64+ (f64+ (f64- tr tl) (f64- br bl)) (f64* 2.0 (f64- mr ml))))
                  (gy (f64+ (f64+ (f64- bl tl) (f64- br tr)) (f64* 2.0 (f64- bc tc))))
-                 (ax (if (f64< gx 0.0) (f64- 0.0 gx) gx))
-                 (ay (if (f64< gy 0.0) (f64- 0.0 gy) gy))
+                 (gx2 (f64* gx gx)) (gy2 (f64* gy gy))
                  (keep
                    (cond
-                     ((not (f64> ay (f64* 0.41421356237309505 ax)))
-                      (and (not (f64< v (f64-vec-ref mbuf (fx+ rc xm))))
-                           (not (f64< v (f64-vec-ref mbuf (fx+ rc xp))))))
-                     ((not (f64< ay (f64* 2.414213562373095 ax)))
-                      (and (not (f64< v (f64-vec-ref mbuf (fx+ ru x))))
-                           (not (f64< v (f64-vec-ref mbuf (fx+ rd x))))))
+                     ((not (f64> gy2 (f64* 0.1715728752538099 gx2)))
+                      (and (not (f64< v (f64-vec-ref mbuf (fx+ rc xm)))) (not (f64< v (f64-vec-ref mbuf (fx+ rc xp))))))
+                     ((not (f64< gy2 (f64* 5.82842712474619 gx2)))
+                      (and (not (f64< v (f64-vec-ref mbuf (fx+ ru x)))) (not (f64< v (f64-vec-ref mbuf (fx+ rd x))))))
                      ((f64> (f64* gx gy) 0.0)
-                      (and (not (f64< v (f64-vec-ref mbuf (fx+ ru xm))))
-                           (not (f64< v (f64-vec-ref mbuf (fx+ rd xp))))))
+                      (and (not (f64< v (f64-vec-ref mbuf (fx+ ru xm)))) (not (f64< v (f64-vec-ref mbuf (fx+ rd xp))))))
                      (t
-                      (and (not (f64< v (f64-vec-ref mbuf (fx+ ru xp))))
-                           (not (f64< v (f64-vec-ref mbuf (fx+ rd xm)))))))))
+                      (and (not (f64< v (f64-vec-ref mbuf (fx+ ru xp)))) (not (f64< v (f64-vec-ref mbuf (fx+ rd xm)))))))))
             (canny-nms-bits (if keep (u8-vec-set dst (fx+ doff x) (if (not (f64< v high2)) 255 128)) dst)
                             bbuf br0 br1 br2 mbuf ru rc rd doff x0 nmask high2))))))
 
@@ -1106,15 +1098,13 @@
                        (ru i64) (rc i64) (rd i64) (doff i64) (x i64) (w1 i64)
                        (low2 f64) (high2 f64)) -> !u8-vec
     (if (fx>= x w1) dst
-      (let* ((rem (fx- w1 x))
-             (cnt (if (fx< rem 56) rem 56))
-             (xe (fx+ x cnt))
-             (mask (canny-ge-mask mbuf (fx+ rc x) 0 cnt low2 0)))
+      (let* ((rem (fx- w1 x)) (cnt (if (fx< rem 56) rem 56)) (xe (fx+ x cnt))
+             (mask (fxxor (fx- (fxshl 1 cnt) 1) (canny-lt-mask mbuf (fx+ rc x) 0 cnt low2 0))))
         (canny-nms-row
           (if (fx= mask 0) dst (canny-nms-bits dst bbuf br0 br1 br2 mbuf ru rc rd doff x mask high2))
           bbuf br0 br1 br2 mbuf ru rc rd doff xe w1 low2 high2))))
 
-  ;; Strictly self-tail-recursive streaming Canny frontend using L1d-padded ring stride rst.
+  ;; Strictly self-tail-recursive streaming Canny frontend using L1d-padded ring stride rst (4-slot mbuf -> fxand 3!).
   (def- canny-stream-go ((src u8-vec) (w i64) (rst i64) (h i64) (y0 i64) (y i64) (yb i64)
                          (hn i64) (bn i64) (mn i64) (all-fit bool) (slots i64) (kh f64-vec) (r i64)
                          (low2 f64) (high2 f64) (rbuf !f64-vec) (hbuf !f64-vec) (bbuf !f64-vec)
@@ -1131,7 +1121,7 @@
                  (canny-stream-go src w rst h y0 y yb (fx+ hn 1) bn mn all-fit slots kh r low2 high2 r1 h1 bbuf mbuf dst))
                (let (((b1 !f64-vec) (vconv-sym-row-st hbuf bbuf (fx* (fxand bn 3) rst) w rst bn h slots 0 'clamp kh r)))
                  (canny-stream-go src w rst h y0 y yb hn (fx+ bn 1) mn all-fit slots kh r low2 high2 rbuf hbuf b1 mbuf dst))))
-           (let* ((mo (fx* (fxmod mn 3) rst))
+           (let* ((mo (fx* (fxand mn 3) rst))
                   ((m1 !f64-vec)
                    (if (or (fx<= mn 0) (fx>= mn (fx- h 1)))
                      (c/fill-f64-span mbuf mo (fx+ mo w) 0.0)
@@ -1141,7 +1131,7 @@
              (canny-stream-go src w rst h y0 y yb hn bn (fx+ mn 1) all-fit slots kh r low2 high2 rbuf hbuf bbuf m1 dst)))))
       (t
        (let (((d1 !u8-vec) (canny-nms-row dst bbuf (fx* (fxand (fx- y 1) 3) rst) (fx* (fxand y 3) rst) (fx* (fxand (fx+ y 1) 3) rst)
-                             mbuf (fx* (fxmod (fx- y 1) 3) rst) (fx* (fxmod y 3) rst) (fx* (fxmod (fx+ y 1) 3) rst)
+                             mbuf (fx* (fxand (fx- y 1) 3) rst) (fx* (fxand y 3) rst) (fx* (fxand (fx+ y 1) 3) rst)
                              (fx* (fx- y y0) w) 1 (fx- w 1) low2 high2)))
          (canny-stream-go src w rst h y0 (fx+ y 1) yb hn bn mn all-fit slots kh r low2 high2 rbuf hbuf bbuf mbuf d1)))))
 
@@ -1182,7 +1172,7 @@
                    (hn0 (if all-fit 0 (c/max-i64 0 (fx- bn0 r)))))
               (canny-stream-go src w rst h y0 ya yb hn0 bn0 (fx- ya 1) all-fit slots kh r low2 high2
                                (f64-vec-make (fx+ w (fxshl r 1)) 0.0) (f64-vec-make (fx* slots rst) 0.0)
-                               (f64-vec-make (fxshl rst 2) 0.0) (f64-vec-make (fx* 3 rst) 0.0) dst))
+                               (f64-vec-make (fxshl rst 2) 0.0) (f64-vec-make (fxshl rst 2) 0.0) dst))
             (let* ((by0 (c/max-i64 0 (fx- ya 2)))
                    (by1 (c/min-i64 h (fx+ yb 2)))
                    (blur (gauss-strip-f64 src w h by0 by1 kh r 'clamp)))
@@ -1552,16 +1542,24 @@
   (def vision-median-par ((g GrayImg) (radius i64)) -> (res/Result GrayImg str)
     (median-impl g radius (c/vision-default-limits) t))
 
-  ;; L1d-batched r=9 ('clamp) u8 Gaussian blur at fixed stride 264 reusing c/vconv-sym10-s264-row (compact Wasm32!).
+  ;; 8-wide ZMM in-buffer row copy v[dst..dst+n) = v[src..src+n) (reuses clamped top/bottom border rows).
+  (def- copy-row-f64! ((v !f64-vec) (src i64) (dst i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (copy-row-f64! (f64-vec-set v (fx+ dst i) (f64-vec-ref v (fx+ src i))) src dst (fx+ i 1) n)))
+
+  ;; L1d/L2-batched r=9 ('clamp) u8 Gaussian blur at fixed stride 264 (64-row batch + clamped border-row copy reuse!).
   (def- gauss-r9-s264-go ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (y0 i64) (y i64) (y1 i64)
                           (hy i64) (h-end i64) (hslot i64) (vs i64) (kh f64-vec)
                           (rbuf !f64-vec) (hbuf !f64-vec) (vrow !f64-vec) (dst !u8-vec)) -> !u8-vec
     (cond
       ((fx< hy h-end)
-       (let* ((cy (c/clamp-i64 hy 0 (fx- h 1)))
-              ((r1 !f64-vec) (c/pad-u8-row-f64 src (fx* cy w) w x0 cw 9 'clamp rbuf))
-              ((h1 !f64-vec) (hconv-sym-row-at r1 0 hbuf (fx* hslot 264) cw kh 9)))
-         (gauss-r9-s264-go src w h x0 cw y0 y y1 (fx+ hy 1) h-end (fx+ hslot 1) vs kh r1 h1 vrow dst)))
+       (if (and (fx> hslot 0) (or (fx<= hy 0) (fx>= hy h)))
+         (let* ((ho (fx* hslot 264)) ((h1 !f64-vec) (copy-row-f64! hbuf (fx- ho 264) ho 0 cw)))
+           (gauss-r9-s264-go src w h x0 cw y0 y y1 (fx+ hy 1) h-end (fx+ hslot 1) vs kh rbuf h1 vrow dst))
+         (let* ((cy (c/clamp-i64 hy 0 (fx- h 1)))
+                ((r1 !f64-vec) (c/pad-u8-row-f64 src (fx* cy w) w x0 cw 9 'clamp rbuf))
+                ((h1 !f64-vec) (hconv-sym-row-at r1 0 hbuf (fx* hslot 264) cw kh 9)))
+           (gauss-r9-s264-go src w h x0 cw y0 y y1 (fx+ hy 1) h-end (fx+ hslot 1) vs kh r1 h1 vrow dst))))
       ((fx< vs (fx- hslot 18))
        (let* (((v1 !f64-vec) (c/vconv-sym10-s264-row vrow hbuf kh (fx+ 2376 (fx* vs 264)) cw))
               ((v2 !f64-vec) (c/clamp-quant-row! v1 cw))
@@ -1571,9 +1569,9 @@
        (let ((nx0 (fx+ x0 cw)))
          (if (fx>= nx0 w) dst
            (let* ((ncw (c/min-i64 256 (fx- w nx0))) (hy0 (fx- y0 9)))
-             (gauss-r9-s264-go src w h nx0 ncw y0 y0 y1 hy0 (fx+ hy0 (fx+ 18 (c/min-i64 32 (fx- y1 y0)))) 0 0
+             (gauss-r9-s264-go src w h nx0 ncw y0 y0 y1 hy0 (fx+ hy0 (fx+ 18 (c/min-i64 64 (fx- y1 y0)))) 0 0
                                kh rbuf hbuf vrow dst)))))
       (t
-       (let* ((ncnt (c/min-i64 32 (fx- y1 y)))
+       (let* ((ncnt (c/min-i64 64 (fx- y1 y)))
               ((h1 !f64-vec) (c/shift-f64-fwd! hbuf (fx* vs 264) 0 4752)))
          (gauss-r9-s264-go src w h x0 cw y0 y y1 hy (fx+ hy ncnt) 18 0 kh rbuf h1 vrow dst))))))

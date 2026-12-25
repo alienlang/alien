@@ -48,7 +48,7 @@
   (defmacro bloom-has? (w mask) `(u64= (u64-and ,w ,mask) ,mask))
   (defmacro u64-lo (w mask) `(let ((ul--v (u64-and ,w ,mask))) (if (fixnump ul--v) ul--v 0)))
   (defmacro u64-bf (w sh mask) `(let ((ub--v (u64-and (u64-shr ,w ,sh) ,mask))) (if (fixnump ub--v) ub--v 0)))
-  (defmacro sw-tagged? (sw) `(u64< (u64- -2 ,sw) 72057594037927936))
+  (defmacro sw-tagged? (sw) `(not (u64= (u64-shr (u64+ ,sw 1) 63) 0)))
   ;; Fast unboxed u64 i64-vec-ref node accessors private to css_selector hot loops (zero rt_b_at, zero imul/jo!).
   (defmacro m-kind (m id) `(u64-lo (i64-vec-ref ,m ,id) 15))
   (defmacro m-ns (m id) `(u64-bf (i64-vec-ref ,m ,id) 4 3))
@@ -467,15 +467,14 @@
                           (ok (and (fx= (bytes-u32-at hs a1) 1935764579) (fx= (byte hs (fx+ a1 4)) 115))))
                      (if ok r (attr-scan-class m s strs (fx+ r 3) (fx- cnt 1)))))
                  (attr-scan-class m s strs (fx+ r 3) (fx- cnt 1)))))))))
-  ;; Multi-token class matcher (n > lw): checks first/last space-delimited token then narrows has-token-cs-loop bounds.
+  ;; Multi-token class matcher (n > lw): short-circuits left token before reading right space, then narrows loop bounds.
   (def- class-match-multi? ((s str) (a i64) (b i64) (nm str) (w i64) (wm i64)) -> bool
-    (let* ((lw (len nm)) (sl (fx= (byte s (fx+ a lw)) 32)) (sr (fx= (byte s (fx- (fx- b lw) 1)) 32)))
-      (cond
-        ((and sl (prefix-eq-cs-inline? s a nm lw w wm)) t)
-        ((and sr (prefix-eq-cs-inline? s (fx- b lw) nm lw w wm)) t)
-        (t (let ((a1 (if sl (fx+ (fx+ a lw) 1) a))
-                 (b1 (if sr (fx- (fx- b lw) 1) b)))
-             (and (fx<= (fx+ a1 lw) b1) (has-token-cs-loop s a1 b1 nm w wm)))))))
+    (let* ((lw (len nm)) (sl (fx= (byte s (fx+ a lw)) 32)))
+      (if (and sl (prefix-eq-cs-inline? s a nm lw w wm)) t
+        (let ((sr (fx= (byte s (fx- (fx- b lw) 1)) 32)))
+          (if (and sr (prefix-eq-cs-inline? s (fx- b lw) nm lw w wm)) t
+            (let ((a1 (if sl (fx+ (fx+ a lw) 1) a)) (b1 (if sr (fx- (fx- b lw) 1) b)))
+              (and (fx<= (fx+ a1 lw) b1) (has-token-cs-loop s a1 b1 nm w wm))))))))
   ;; Lean 6-arg zero-TLS-spill unboxed u64 standard-mode class matcher (3-attr sw0/sw1/sw2 unroll, single prefix-eq expansion!).
   (def- class-match? ((cx Ctx) (m i64-vec) (e i64) (nm str) (w i64) (wm i64)) -> bool
     (if (ctx-quirks cx)
@@ -1379,17 +1378,10 @@
   ;; Evaluates one candidate element e against Scan1 descriptor q (evaluates zero-string-touch structural chains BEFORE subject class/attr!).
   (def- scan1-eval ((q Scan1) (e i64) (steps i64)) -> i64
     (if (scan1-flat? q)
-      (let ((cx (scan1-cx q))
-            (m (scan1-m q))
-            (bp (scan1-bp q))
-            (rest (scan1-rest q))
-            (combs (scan1-combs q)))
+      (let ((cx (scan1-cx q)) (m (scan1-m q)) (bp (scan1-bp q)) (rest (scan1-rest q)) (combs (scan1-combs q)))
         (if (and (scan1-cheap-r? q) (not (null rest)) (not (null (bp-xs bp))))
           (let ((w (flat-chain-match cx m rest combs e (fx+ steps 1))))
-            (cond
-              ((not (fx= (pk-code w) 0)) w)
-              ((xs-match-c? cx m (bp-xs bp) e -1) w)
-              (t (pk 1 (pk-steps w)))))
+            (cond ((not (fx= (pk-code w) 0)) w) ((xs-match-c? cx m (bp-xs bp) e -1) w) (t (pk 1 (pk-steps w)))))
           (parts-match-flat cx m bp rest combs e steps)))
       (parts-match (scan1-cx q) (scan1-m q) (scan1-bp q) (scan1-rest q) (scan1-combs q) e -1 -1 steps)))
   ;; Direct tag-only / universal scan over packed stride-3 [id<<20|tag, cls, anc] order vector.
@@ -1515,26 +1507,21 @@
   ;; 6-arg unboxed-u64 reverse-chain Bloom skip loop over tidx (scoped range fallback).
   (def- tidx-next-hit ((order i64-vec) (tidx i32-vec) (ei1 i64) (fe i64) (fb i64) (anc i64)) -> i64
     (if (fx= (fxand fe 33554431) 0)
-      (let ((end (fxshr fe 25)))
-        (cond
-          ((fx< (fx- ei1 1) end) (tidx-next-hit-doc order tidx ei1 fb anc))
-          ((fx<= ei1 0) 0)
-          (t
-           (tidx-next-hit order tidx (i32-vec-ref tidx (fx+ 160 (fx- ei1 1))) fe fb anc))))
+      (cond ((fx< (fx- ei1 1) (fxshr fe 25)) (tidx-next-hit-doc order tidx ei1 fb anc))
+            ((fx<= ei1 0) 0)
+            (t (tidx-next-hit order tidx (i32-vec-ref tidx (fx+ 160 (fx- ei1 1))) fe fb anc)))
       (let ((from (fxand fe 33554431)))
         (if (fx<= ei1 from) 0
-          (let ((ei (fx- ei1 1)) (end (fxshr fe 25)))
-            (if (fx>= ei end)
+          (let ((ei (fx- ei1 1)))
+            (if (fx>= ei (fxshr fe 25))
               (tidx-next-hit order tidx (i32-vec-ref tidx (fx+ 160 ei)) fe fb anc)
               (let ((k (fx+ (fxshl ei 1) ei)))
                 (if (or (and (not (fx= fb 0)) (not (bloom-has? (i64-vec-ref order (fx+ k 1)) fb)))
                         (and (not (fx= anc 0)) (not (bloom-has? (i64-vec-ref order (fx+ k 2)) anc))))
-                  (tidx-next-hit order tidx (i32-vec-ref tidx (fx+ 160 ei)) fe fb anc)
-                  ei1))))))))
-  ;; Self-tail-recursive whole-doc single-attribute tidx scan: all invariant typed params hoisted once at entry!
-  ;; Zero per-iteration struct field loads, zero i64-vec/str/fixnum type guards on the backedge!
+                  (tidx-next-hit order tidx (i32-vec-ref tidx (fx+ 160 ei)) fe fb anc) ei1))))))))
+  ;; Self-tail-recursive whole-doc single-attribute tidx scan: packs fl=(lw<<16)|(ci<<8)|(op<<1)|neg (4 fewer TLS spills; supports op=6!).
   (def- scan-tidx-attr-go ((cx Ctx) (m i64-vec) (s str) (sp AttrSpec) (order i64-vec) (tidx i32-vec)
-                           (nsw i64) (op i64) (ci i64) (v str) (lw i64) (vw i64) (vm i64) (neg? bool)
+                           (nsw i64) (fl i64) (v str) (vw i64) (vm i64)
                            (ei1 i64) (acc (list i64)) (steps i64)) -> (values (list i64) i64)
     (cond
       ((fx<= ei1 0) (values acc steps))
@@ -1554,35 +1541,35 @@
                                            ((sw-tagged? sw1)
                                             (if (fx= cnt 2) -1
                                               (let ((sw2 (i64-vec-ref m (fx+ y 6))))
-                                                (cond
-                                                  ((u64= sw2 nsw) (fx+ y 6))
-                                                  ((sw-tagged? sw2) (if (fx= cnt 3) -1 (attr-scan-fast m (fx+ y 9) (fx- cnt 3) nsw)))
-                                                  (t -2)))))
+                                                (cond ((u64= sw2 nsw) (fx+ y 6))
+                                                      ((sw-tagged? sw2) (if (fx= cnt 3) -1 (attr-scan-fast m (fx+ y 9) (fx- cnt 3) nsw)))
+                                                      (t -2)))))
                                            (t -2)))))
                                     (t -2))))
                          (cond
                            ((fx= r0 -1) nil)
                            ((fx= r0 -2) (attr-match-slow? cx m e sp))
-                           (t (let* ((vwd (i64-vec-ref m (fx+ r0 2)))
-                                     (a (u64-lo vwd 268435455)) (b (u64-bf vwd 28 268435455)) (n (fx- b a))
-                                     (pos (cond
-                                            ((fx= op 1) (if (fx= n lw) a -1))
-                                            ((fx= op 4) (if (and (fx> lw 0) (fx<= lw n)) a -1))
-                                            ((fx= op 5) (if (and (fx> lw 0) (fx<= lw n)) (fx- b lw) -1))
-                                            (t (if (or (fx= n lw) (and (fx> n lw) (fx= (byte s (fx+ a lw)) 45))) a -1)))))
-                                (and (fx>= pos 0)
-                                     (or (prefix-eq-cs-inline? s pos v lw vw vm)
-                                         (and (fx= op 1) (not (fx= ci 0))
-                                              (or (fx= ci 1) (fx= (m-ns m e) 0))
-                                              (ascii-eq-at? s a (attrspec-val-lc sp) 0 lw))))))))))
-                (keep (if neg? (not hit) hit)))
-           (scan-tidx-attr-go cx m s sp order tidx nsw op ci v lw vw vm neg? prev (if keep (cons e acc) acc) (fx+ steps 1))))))
+                           (t (let* ((vwd (i64-vec-ref m (fx+ r0 2))) (a (u64-lo vwd 268435455)) (b (u64-bf vwd 28 268435455))
+                                     (n (fx- b a)) (op (fxand (fxshr fl 1) 15)) (lw (fxshr fl 16)))
+                                (if (fx= op 6)
+                                  (and (fx> lw 0) (fx<= lw n) (contains-cs? s a (fx- b lw) v lw vw vm (byte v 0)))
+                                  (let ((pos (cond
+                                               ((fx= op 1) (if (fx= n lw) a -1))
+                                               ((fx= op 4) (if (and (fx> lw 0) (fx<= lw n)) a -1))
+                                               ((fx= op 5) (if (and (fx> lw 0) (fx<= lw n)) (fx- b lw) -1))
+                                               (t (if (or (fx= n lw) (and (fx> n lw) (fx= (byte s (fx+ a lw)) 45))) a -1)))))
+                                    (and (fx>= pos 0)
+                                         (or (prefix-eq-cs-inline? s pos v lw vw vm)
+                                             (let ((ci (fxand (fxshr fl 8) 3)))
+                                               (and (fx= op 1) (not (fx= ci 0)) (or (fx= ci 1) (fx= (m-ns m e) 0))
+                                                    (ascii-eq-at? s a (attrspec-val-lc sp) 0 lw)))))))))))))
+                (keep (if (fx= (fxand fl 1) 1) (not hit) hit)))
+           (scan-tidx-attr-go cx m s sp order tidx nsw fl v vw vm prev (if keep (cons e acc) acc) (fx+ steps 1))))))
   ;; Entry wrapper unpacking AttrScan once before scan-tidx-attr-go.
-  (def- scan-tidx-attr ((as AttrScan) (order i64-vec) (tidx i32-vec) (ei1 i64) (acc (list i64)) (steps i64))
-    -> (values (list i64) i64)
-    (scan-tidx-attr-go (attrscan-cx as) (attrscan-m as) (attrscan-s as) (attrscan-sp as) order tidx
-      (attrscan-nsw as) (attrscan-op as) (attrscan-ci as) (attrscan-v as) (attrscan-lw as)
-      (attrscan-vw as) (attrscan-vm as) (attrscan-neg? as) ei1 acc steps))
+  (def- scan-tidx-attr ((as AttrScan) (order i64-vec) (tidx i32-vec) (ei1 i64) (acc (list i64)) (steps i64)) -> (values (list i64) i64)
+    (let ((fl (fxor (fxshl (attrscan-lw as) 16) (fxor (fxshl (attrscan-ci as) 8) (fxor (fxshl (attrscan-op as) 1) (if (attrscan-neg? as) 1 0))))))
+      (scan-tidx-attr-go (attrscan-cx as) (attrscan-m as) (attrscan-s as) (attrscan-sp as) order tidx
+        (attrscan-nsw as) fl (attrscan-v as) (attrscan-vw as) (attrscan-vm as) ei1 acc steps)))
   ;; Self-tail-recursive reverse-chain per-tag scan over tidx with ALL loop-invariant typed fields hoisted once at entry!
   (def- scan-tidx-go ((q Scan1) (cx Ctx) (m i64-vec) (order i64-vec) (tidx i32-vec)
                       (xs (list BS)) (rest (list BP)) (combs (list i64)) (fb i64) (anc i64)
@@ -1761,15 +1748,16 @@
                  (has-anc-id? m a prev-a (m-idx m prev-a)))
           (values nil nil)
           (collect-direct-kids m (cdr ps) a fneed (push-elem-kids m (m-first m a) acc))))))
-  ;; Builds an AttrScan if xs is a single hoistable 1..7B-name BAttr/BNotAttr (op in {1,3,4,5}, ci==0 or op==1), else nil.
+  ;; Builds an AttrScan if xs is a single hoistable 1..7B-name BAttr/BNotAttr (op in {1,3,4,5,6}, ci==0 or op==1), else nil.
   (def- try-attr-scan ((cx Ctx) (m i64-vec) (xs (list BS))) -> (? AttrScan)
     (if (or (null xs) (not (null (cdr xs)))) nil
       (let* ((neg? (match (car xs) ((BNotAttr _) t) (_ nil)))
              (sp (match (car xs) ((BAttr p) p) ((BNotAttr p) p) (_ nil))))
         (if (null sp) nil
           (let ((nsw (attrspec-nsw sp)) (op (attrspec-op sp)) (ci (attrspec-ci sp)))
-            (if (and (fx< nsw 0) (or (fx= op 1) (fx= op 3) (fx= op 4) (fx= op 5))
-                     (or (fx= ci 0) (fx= op 1)))
+            (if (and (fx< nsw 0)
+                     (or (and (or (fx= op 1) (fx= op 3) (fx= op 4) (fx= op 5)) (or (fx= ci 0) (fx= op 1)))
+                         (and (fx= op 6) (fx= ci 0) (null (attrspec-lps sp)))))
               (let ((v (attrspec-val sp)))
                 (make-attrscan cx m (ctx-s cx) sp nsw op ci v (len v) (attrspec-vw sp) (attrspec-vm sp) neg?))
               nil))))))
@@ -1884,25 +1872,49 @@
   (def- merge-ids-loop ((m i64-vec) (xs (list i64)) (ys (list i64)) (acc (list i64))) -> (list i64)
     (cond ((null xs) ys) ((null ys) xs)
           (t (let ((x (car xs)) (y (car ys))) (merge-ids-go m x (m-idx m x) (cdr xs) y (m-idx m y) (cdr ys) acc)))))
+  ;; Lockstep reverse-doc-order merge-scan for 2-branch tag unions sharing identical ancestor chains (zero merge-ids-loop, shared pc!).
+  (def- scan-tidx-pair-go ((cx Ctx) (m i64-vec) (order i64-vec) (tidx i32-vec) (rest (list BP)) (combs (list i64))
+                           (anc i64) (pc i64) (a1 i64) (b1 i64) (acc (list i64)) (steps i64)) -> (list i64)
+    (cond
+      ((and (fx<= a1 0) (fx<= b1 0)) acc) ((fx> steps (default-budget)) (list -1))
+      (t (let* ((use-a (fx> a1 b1)) (ei (fx- (if use-a a1 b1) 1))
+                (nx0 (i32-vec-ref tidx (fx+ 160 ei))) (nx (if (fx= anc 0) nx0 (tidx-next-anc order tidx nx0 anc)))
+                (na (if use-a nx a1)) (nb (if use-a b1 nx))
+                (e (u64-bf (i64-vec-ref order (fx+ (fxshl ei 1) ei)) 20 1099511627775)) (mp (m-parent m e)))
+           (if (and (fx>= mp 0) (fx= mp (fxshr pc 1)))
+             (scan-tidx-pair-go cx m order tidx rest combs anc pc na nb (if (fx= (fxand pc 1) 1) (cons e acc) acc) (fx+ steps 2))
+             (let* ((w (flat-chain-match cx m rest combs e (fx+ steps 1))) (st (pk-steps w)) (ok (if (fx= (pk-code w) 0) 1 0))
+                    (npc (if (and (fx>= mp 0) (fx= (m-kind m mp) 1)) (fxor (fxshl mp 1) ok) -2)))
+               (if (fx> st (default-budget)) (list -1)
+                 (scan-tidx-pair-go cx m order tidx rest combs anc npc na nb (if (fx= ok 1) (cons e acc) acc) st))))))))
   ;; Evaluates a multi-branch selector list for querySelectorAll sharing one cumulative step budget across branches.
   (def- run-union ((cx Ctx) (m i64-vec) (order i64-vec) (tidx i32-vec) (cs (list BC))
                    (from i64) (end i64) (n i64) (acc (list i64)) (steps i64)) -> (list i64)
+    (if (and (null acc) (fx= from 0) (fx= end n) (fx> (len tidx) 160) (not (null cs)) (not (null (cdr cs))) (null (cddr cs)))
+      (let* ((c1 (car cs)) (c2 (cadr cs)) (ft1 (bc-ftag c1)) (ft2 (bc-ftag c2)) (r1 (cdr (bc-parts c1))) (cb1 (bc-combs c1)))
+        (if (and (fx> ft1 0) (fx< ft1 160) (fx> ft2 0) (fx< ft2 160) (not (fx= ft1 ft2)) (fx= (bc-fbits c1) 0) (fx= (bc-fbits c2) 0)
+                 (null (bp-xs (car (bc-parts c1)))) (null (bp-xs (car (bc-parts c2)))) (not (null r1)) (fx<= (car cb1) 1)
+                 (flat-bc? c1) (flat-bc? c2) (equal cb1 (bc-combs c2)) (equal r1 (cdr (bc-parts c2))))
+          (let* ((anc (bc-anc c1)) (h1 (i32-vec-ref tidx ft1)) (h2 (i32-vec-ref tidx ft2)))
+            (scan-tidx-pair-go cx m order tidx r1 cb1 anc -2 (if (fx= anc 0) h1 (tidx-next-anc order tidx h1 anc))
+              (if (fx= anc 0) h2 (tidx-next-anc order tidx h2 anc)) nil steps))
+          (run-union-loop cx m order tidx cs from end n acc steps)))
+      (run-union-loop cx m order tidx cs from end n acc steps)))
+  ;; Fallback loop for general multi-branch selector lists.
+  (def- run-union-loop ((cx Ctx) (m i64-vec) (order i64-vec) (tidx i32-vec) (cs (list BC))
+                        (from i64) (end i64) (n i64) (acc (list i64)) (steps i64)) -> (list i64)
     (if (null cs) acc
       (bind (ys st1) (run-one-bc cx m order tidx (car cs) from end n t steps)
-        (cond
-          ((and (not (null ys)) (fx< (car ys) 0)) ys)
-          ((fx> st1 (default-budget)) (list -1))
-          ((null acc) (run-union cx m order tidx (cdr cs) from end n ys st1))
-          ((null ys) (run-union cx m order tidx (cdr cs) from end n acc st1))
-          (t (run-union cx m order tidx (cdr cs) from end n (merge-ids-loop m acc ys nil) st1))))))
+        (cond ((and (not (null ys)) (fx< (car ys) 0)) ys) ((fx> st1 (default-budget)) (list -1))
+              ((null acc) (run-union-loop cx m order tidx (cdr cs) from end n ys st1))
+              ((null ys) (run-union-loop cx m order tidx (cdr cs) from end n acc st1))
+              (t (run-union-loop cx m order tidx (cdr cs) from end n (merge-ids-loop m acc ys nil) st1))))))
   ;; Zero-spill 8-param single-selector scan for combined tag + bloom + anc prefilter.
-  (def- scan1 ((q Scan1) (order i64-vec) (pt i64) (fb i64) (k i64) (end3 i64) (acc (list i64)) (steps i64))
-    -> (values (list i64) i64)
+  (def- scan1 ((q Scan1) (order i64-vec) (pt i64) (fb i64) (k i64) (end3 i64) (acc (list i64)) (steps i64)) -> (values (list i64) i64)
     (if (fx>= k end3) (values acc steps)
       (let ((w0 (at order k)) (anc (scan1-anc q)))
         (cond
-          ((not (and (or (fx= (scan1-ft q) -3) (fx= (fxand w0 1048575) pt))
-                     (fx= (fxand (at order (fx+ k 1)) fb) fb)
+          ((not (and (or (fx= (scan1-ft q) -3) (fx= (fxand w0 1048575) pt)) (fx= (fxand (at order (fx+ k 1)) fb) fb)
                      (or (fx= anc 0) (fx= (fxand (at order (fx+ k 2)) anc) anc))
                      (or (not (scan1-hi? q)) (fx= (d/nd-tag (scan1-m q) (fxshr w0 20)) (scan1-ft q)))))
            (scan1 q order pt fb (fx+ k 3) end3 acc steps))
@@ -1914,45 +1926,34 @@
                      (t (values (list e) st)))))))))
   ;; Tests candidate elements order[k..end3) (stride 3) against a selector list using preloaded tag/bloom/anc.
   (def- scan ((cx Ctx) (m i64-vec) (cs (list BC)) (order i64-vec) (k i64) (end3 i64) (all? bool) (acc (list i64)) (steps i64)) -> (list i64)
-    (cond
-      ((fx>= k end3) acc)
-      ((fx> steps (default-budget)) (cons -1 acc))
-      (t (let* ((w0 (at order k)) (e (fxshr w0 20)) (pt (fxand w0 1048575))
-                (tag (if (fx= pt 1048575) (d/nd-tag m e) pt))
-                (cls (at order (fx+ k 1))) (eanc (at order (fx+ k 2)))
-                (w (list-match-tc cx m cs e tag cls eanc steps)))
-           (cond ((fx= (pk-code w) 0) (scan cx m cs order (fx+ k 3) end3 all? acc (pk-steps w)))
-                 (all? (scan cx m cs order (fx+ k 3) end3 all? (cons e acc) (pk-steps w)))
-                 (t (list e)))))))
+    (cond ((fx>= k end3) acc) ((fx> steps (default-budget)) (cons -1 acc))
+          (t (let* ((w0 (at order k)) (e (fxshr w0 20)) (pt (fxand w0 1048575))
+                    (tag (if (fx= pt 1048575) (d/nd-tag m e) pt))
+                    (w (list-match-tc cx m cs e tag (at order (fx+ k 1)) (at order (fx+ k 2)) steps)))
+               (cond ((fx= (pk-code w) 0) (scan cx m cs order (fx+ k 3) end3 all? acc (pk-steps w)))
+                     (all? (scan cx m cs order (fx+ k 3) end3 all? (cons e acc) (pk-steps w)))
+                     (t (list e)))))))
   ;; Drops complex selectors where any compound requires a tag that does not occur in the document.
   (def- drop-dead ((cs (list BC)) (acc (list BC))) -> (list BC)
     (if (null cs) (reverse acc) (drop-dead (cdr cs) (if (bc-dead (car cs)) acc (cons (car cs) acc)))))
   ;; Runs a parsed selector over element positions [from, end) of the document's L2-compact element index (stride 3).
   (def- run-query ((doc h/HtmlDoc) (sel cp/CssSelector) (scope i64) (from i64) (end i64) (all? bool)) -> (res/Result (list i64) str)
-    (let* ((cs (bind-list doc (cp/cssselector-list sel) nil))
-           (live (drop-dead cs nil)))
+    (let ((live (drop-dead (bind-list doc (cp/cssselector-list sel) nil) nil)))
       (if (null live) (res/Ok nil)
-        (let* ((cx (query-ctx doc sel live scope))
-               (m (ctx-m cx)) (order (h/html-doc-order-raw doc)) (tidx (h/html-doc-tidx doc))
-               (n (fx/ (h/html-doc-order-len doc) 3))
-               (res-xs
-                 (cond
-                   ((null (cdr live))
-                    (bind (xs _st) (run-one-bc cx m order tidx (car live) from end n all? 0) xs))
-                   (all? (run-union cx m order tidx live from end n nil 0))
-                   (t (let ((r (scan cx m live order (fx* from 3) (fx* end 3) nil nil 0)))
-                        (if (and (not (null r)) (fx< (car r) 0)) r (reverse r)))))))
-          (if (and (not (null res-xs)) (fx< (car res-xs) 0))
-            (res/Err "css: query exceeded its work budget")
-            (res/Ok res-xs))))))
+        (let* ((cx (query-ctx doc sel live scope)) (m (ctx-m cx)) (order (h/html-doc-order-raw doc))
+               (tidx (h/html-doc-tidx doc)) (n (fx/ (h/html-doc-order-len doc) 3))
+               (res-xs (cond ((null (cdr live)) (bind (xs _st) (run-one-bc cx m order tidx (car live) from end n all? 0) xs))
+                             (all? (run-union cx m order tidx live from end n nil 0))
+                             (t (let ((r (scan cx m live order (fx* from 3) (fx* end 3) nil nil 0)))
+                                  (if (and (not (null r)) (fx< (car r) 0)) r (reverse r)))))))
+          (if (and (not (null res-xs)) (fx< (car res-xs) 0)) (res/Err "css: query exceeded its work budget") (res/Ok res-xs))))))
   ;; Returns every element of doc matching sel, in document order.
   (def css-select ((doc h/HtmlDoc) (sel cp/CssSelector)) -> (res/Result (list i64) str)
     (run-query doc sel (h/html-root-element doc) 0 (fx/ (h/html-doc-order-len doc) 3) t))
   ;; Returns the first matching element in document order, or -1.
   (def css-select-first ((doc h/HtmlDoc) (sel cp/CssSelector)) -> (res/Result i64 str)
     (match (run-query doc sel (h/html-root-element doc) 0 (fx/ (h/html-doc-order-len doc) 3) nil)
-      ((res/Ok xs) (res/Ok (if (null xs) -1 (car xs))))
-      ((res/Err e) (res/Err e))))
+      ((res/Ok xs) (res/Ok (if (null xs) -1 (car xs)))) ((res/Err e) (res/Err e))))
   ;; Returns the first position in the element order vector whose document index is at least k (binary search).
   (def- lower-bound ((m i64-vec) (order i64-vec) (lo i64) (hi i64) (k i64)) -> i64
     (if (fx>= lo hi) lo
@@ -1960,14 +1961,11 @@
         (if (fx< (d/nd-get m (fxshr (at order (fx* mid 3)) 20) idx) k) (lower-bound m order (fx+ mid 1) hi k) (lower-bound m order lo mid k)))))
   ;; Returns the first element node in preorder starting at cur, or -1 (skips compact text/comment nodes lacking idx).
   (def- next-elem-pre ((m i64-vec) (cur i64)) -> i64
-    (cond ((fx< cur 0) -1)
-          ((fx= (d/nd-kind m cur) 1) cur)
-          (t (next-elem-pre m (pre-next m cur -1)))))
+    (cond ((fx< cur 0) -1) ((fx= (d/nd-kind m cur) 1) cur) (t (next-elem-pre m (pre-next m cur -1)))))
   ;; Returns the matching descendants of node (querySelectorAll on an element; :scope is node).
   (def css-select-within ((doc h/HtmlDoc) (handle int) (sel cp/CssSelector)) -> (res/Result (list i64) str)
     (if (not (and (fixnump handle) (h/html-node? doc handle))) (res/Err "css: invalid node handle")
-      (let* ((node (if (fixnump handle) handle -1))
-             (m (h/html-doc-mem doc)))
+      (let* ((node (if (fixnump handle) handle -1)) (m (h/html-doc-mem doc)))
         (if (fx> (d/nd-kind m node) 1) (res/Ok nil)
           (let* ((order (h/html-doc-order-raw doc)) (n (fx/ (h/html-doc-order-len doc) 3))
                  (start (lower-bound m order 0 n (fx+ (d/nd-get m node idx) 1)))

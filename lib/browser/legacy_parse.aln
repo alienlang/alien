@@ -18,21 +18,9 @@
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
   (import browser.web_v17 :as w17)
-  (struct LegacyNode
-    (tag str)
-    (attrs (map str str))
-    (text str)
-    (children (list LegacyNode))
-    (dom-id i64))
+  (struct LegacyNode (tag str) (attrs (map str str)) (text str) (children (list LegacyNode)) (dom-id i64))
   ;; Parsed legacy document with extracted styles, inline scripts, security audit metadata, and raw HtmlDoc.
-  (struct LegacyDoc
-    (title str)
-    (root LegacyNode)
-    (styles (list str))
-    (scripts (list str))
-    (blocked-sinks (list str))
-    (external-urls (list str))
-    (raw-doc (? h5/HtmlDoc)))
+  (struct LegacyDoc (title str) (root LegacyNode) (styles (list str)) (scripts (list str)) (blocked-sinks (list str)) (external-urls (list str)) (raw-doc (? h5/HtmlDoc)))
   ;; Constant inputs of one walk: document, arena, depth and node ceilings, forgiving flag, shared empty attribute map.
   (struct WalkCtx (doc h5/HtmlDoc) (m i64-vec) (ps d/ParseSrc) (md i64) (mn i64) (forg bool) (empty-m (map str str)))
   ;; Open element: tag name, attributes, arena handle, and the reversed siblings collected before it.
@@ -120,76 +108,48 @@
         (d/nd-get m (h5/html-document doc) first) 1 0 nil (vec-make 4 nil) "" nil)))
   ;; --- Perf Wave 10: Fast-Path Well-Formed HTML5 Direct Parser (100% AST-exact; instant fallback to WHATWG html5 on any edge case) ---
   (def- fp-skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (fx< i n)
-      (let ((b (byte s i)))
-        (if (or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 12)) (fp-skip-ws s (fx+ i 1) n) i))
-      i))
+    (if (fx< i n) (let ((b (byte s i))) (if (or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 12)) (fp-skip-ws s (fx+ i 1) n) i)) i))
   (def- fp-tag-end ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) n
-      (let ((b (byte s i)))
-        (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)))
-          (fp-tag-end s (fx+ i 1) n) i))))
+    (if (fx>= i n) n (let ((b (byte s i))) (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))) (fp-tag-end s (fx+ i 1) n) i))))
   (def- fp-attr-end ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) n
-      (let ((b (byte s i)))
-        (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
-          (fp-attr-end s (fx+ i 1) n) i))))
+    (if (fx>= i n) n (let ((b (byte s i))) (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45)) (fp-attr-end s (fx+ i 1) n) i))))
   ;; Zero-alloc ASCII case-insensitive match of s[i..i+plen) against lowercase ASCII literal pat.
   (def- fp-ci-eq-at? ((s str) (i i64) (pat str) (k i64) (plen i64)) -> bool
     (cond
       ((fx>= k plen) t)
-      ((let ((b (byte s (fx+ i k))) (p (byte pat k)))
-         (or (fx= b p) (and (fx>= p 97) (fx<= p 122) (fx= (fxor b 32) p))))
+      ((let ((b (byte s (fx+ i k))) (p (byte pat k))) (or (fx= b p) (and (fx>= p 97) (fx<= p 122) (fx= (fxor b 32) p))))
        (fp-ci-eq-at? s i pat (fx+ k 1) plen))
       (t nil)))
-  (def- fp-trim-r ((s str) (i i64) (lo i64)) -> i64
-    (if (and (fx> i lo) (_cu/ws?-2 (byte s (fx- i 1)))) (fp-trim-r s (fx- i 1) lo) i))
+  (def- fp-trim-r ((s str) (i i64) (lo i64)) -> i64 (if (and (fx> i lo) (_cu/ws?-2 (byte s (fx- i 1)))) (fp-trim-r s (fx- i 1) lo) i))
   ;; True when ASCII byte b may start a plain CSS identifier (a-z, A-Z, _).
-  (def- fp-css-id-start? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
+  (def- fp-css-id-start? ((b i64)) -> bool (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
   ;; True when every byte in s[i, end) is a plain ASCII CSS identifier continuation character.
   (def- fp-css-id-ok? ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end) t
-      (let ((b (byte s i)))
-        (if (or (fp-css-id-start? b) (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
-          (fp-css-id-ok? s (fx+ i 1) end) nil))))
+    (if (fx>= i end) t (let ((b (byte s i))) (if (or (fp-css-id-start? b) (and (fx>= b 48) (fx<= b 57)) (fx= b 45)) (fp-css-id-ok? s (fx+ i 1) end) nil))))
   ;; True when s[i, end) is a valid plain ASCII CSS identifier per CSS Syntax 4.3.10.
   (def- fp-css-ident-ok? ((s str) (i i64) (end i64)) -> bool
     (and (fx< i end)
          (let ((b0 (byte s i)))
            (if (fx= b0 45)
-             (and (fx< (fx+ i 1) end)
-                  (let ((b1 (byte s (fx+ i 1))))
-                    (and (or (fp-css-id-start? b1) (fx= b1 45)) (fp-css-id-ok? s (fx+ i 2) end))))
+             (and (fx< (fx+ i 1) end) (let ((b1 (byte s (fx+ i 1)))) (and (or (fp-css-id-start? b1) (fx= b1 45)) (fp-css-id-ok? s (fx+ i 2) end))))
              (and (fp-css-id-start? b0) (fp-css-id-ok? s (fx+ i 1) end))))))
   ;; Exact single-atom selector grammar matching `rules-simple-only?` (CSS Syntax 4.3.10 ASCII idents; rejects comments/nesting).
   (def- fp-css-atom-ok? ((s str) (i i64) (end i64)) -> bool
-    (let* ((a (fp-skip-ws s i end))
-           (b (fp-trim-r s end a)))
-      (cond
-        ((fx>= a b) nil)
-        ((and (fx= (fx- b a) 1) (fx= (byte s a) 42)) t)
-        (t
-         (let ((st (if (or (fx= (byte s a) 46) (fx= (byte s a) 35)) (fx+ a 1) a)))
-           (fp-css-ident-ok? s st b))))))
+    (let* ((a (fp-skip-ws s i end)) (b (fp-trim-r s end a)))
+      (cond ((fx>= a b) nil) ((and (fx= (fx- b a) 1) (fx= (byte s a) 42)) t)
+            (t (fp-css-ident-ok? s (if (or (fx= (byte s a) 46) (fx= (byte s a) 35)) (fx+ a 1) a) b)))))
   ;; True iff stylesheet css[i, n) contains only flat simple-atom rules (bails on CSS comments `/*` or nested `{`).
   (def- fp-css-simple-only? ((css str) (i i64) (n i64) (in-blk bool) (q i64) (sel-st i64)) -> bool
-    (if (fx>= i n)
-      (and (not in-blk) (fx= q 0) (fx>= (fp-skip-ws css sel-st n) n))
+    (if (fx>= i n) (and (not in-blk) (fx= q 0) (fx>= (fp-skip-ws css sel-st n) n))
       (let ((b (byte css i)))
         (cond
           ((not (fx= q 0))
-           (if (and (fx= b 92) (fx< (fx+ i 1) n))
-             (fp-css-simple-only? css (fx+ i 2) n t q sel-st)
+           (if (and (fx= b 92) (fx< (fx+ i 1) n)) (fp-css-simple-only? css (fx+ i 2) n t q sel-st)
              (fp-css-simple-only? css (fx+ i 1) n t (if (fx= b q) 0 q) sel-st)))
           ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte css (fx+ i 1)) 42)) nil)
-          (in-blk
-           (cond
-             ((fx= b 123) nil)
-             ((fx= b 125) (fp-css-simple-only? css (fx+ i 1) n nil 0 (fx+ i 1)))
-             (t (fp-css-simple-only? css (fx+ i 1) n t (if (or (fx= b 34) (fx= b 39)) b 0) sel-st))))
-          ((fx= b 123)
-           (if (fp-css-atom-ok? css sel-st i) (fp-css-simple-only? css (fx+ i 1) n t 0 (fx+ i 1)) nil))
+          (in-blk (cond ((fx= b 123) nil) ((fx= b 125) (fp-css-simple-only? css (fx+ i 1) n nil 0 (fx+ i 1)))
+                        (t (fp-css-simple-only? css (fx+ i 1) n t (if (or (fx= b 34) (fx= b 39)) b 0) sel-st))))
+          ((fx= b 123) (if (fp-css-atom-ok? css sel-st i) (fp-css-simple-only? css (fx+ i 1) n t 0 (fx+ i 1)) nil))
           (t (fp-css-simple-only? css (fx+ i 1) n nil 0 sel-st))))))
   ;; Zero-alloc tag interning returning unboxed `(values tag flags)` where flags packs:
   ;; bit0=safe-fast-tag?, bit1=void?, bit2=style?, bit3=title?, bit4=html|head|body?, bits5..8=anc-bit(a=1,p=2,li=4,h1..6=8).
@@ -284,31 +244,19 @@
   (def- fp-fail () -> FpRes (make-fpres nil 0 nil 0 nil "" nil))
   ;; SIMD chunked scan to next `<` in `s[i, n)`, failing closed (`-1`) if `&` appears in `[i, lt)` (skips `&` scan when doc has no `&`).
   (def- fp-text-end ((s str) (i i64) (n i64) (no-amp? bool)) -> i64
-    (if (fx>= i n)
-      n
-      (let* ((lt0 (fp-find-char s i n 60))
-             (lt (if (fx< lt0 0) n lt0)))
-        (cond
-          (no-amp? lt)
-          ((fx>= (fp-find-char s i lt 38) 0) -1)
-          (t lt)))))
+    (if (fx>= i n) n (let* ((lt0 (fp-find-char s i n 60)) (lt (if (fx< lt0 0) n lt0)))
+                       (cond (no-amp? lt) ((fx>= (fp-find-char s i lt 38) 0) -1) (t lt)))))
   ;; Zero-alloc inline byte-range equality for short tags/classes (1..4 B via word load; >=5 B via string-eq-at).
   (def- fp-eq-at? ((s str) (pos i64) (pat str) (plen i64)) -> bool
-    (cond
-      ((fx= plen 1) (fx= (byte s pos) (byte pat 0)))
-      ((fx= plen 2) (fx= (bytes-u16-at s pos) (bytes-u16-at pat 0)))
-      ((fx= plen 3) (and (fx= (bytes-u16-at s pos) (bytes-u16-at pat 0)) (fx= (byte s (fx+ pos 2)) (byte pat 2))))
-      ((fx= plen 4) (fx= (bytes-u32-at s pos) (bytes-u32-at pat 0)))
-      (t (string-eq-at s pos pat))))
+    (cond ((fx= plen 1) (fx= (byte s pos) (byte pat 0)))
+          ((fx= plen 2) (fx= (bytes-u16-at s pos) (bytes-u16-at pat 0)))
+          ((fx= plen 3) (and (fx= (bytes-u16-at s pos) (bytes-u16-at pat 0)) (fx= (byte s (fx+ pos 2)) (byte pat 2))))
+          ((fx= plen 4) (fx= (bytes-u32-at s pos) (bytes-u32-at pat 0)))
+          (t (string-eq-at s pos pat))))
   ;; Fast inline `<` search in s[i, n) (single 4096-byte SIMD chunk fast path, fallback to fp-find-char).
   (def- fp-find-lt ((s str) (i i64) (n i64)) -> i64
-    (let* ((e0 (fx+ i 4096))
-           (e (if (fx< e0 n) e0 n))
-           (p (bytes-find-byte-in s i e 60)))
-      (cond
-        ((fx>= p 0) p)
-        ((fx< e n) (fp-find-char s e n 60))
-        (t n))))
+    (let* ((e0 (fx+ i 4096)) (e (if (fx< e0 n) e0 n)) (p (bytes-find-byte-in s i e 60)))
+      (cond ((fx>= p 0) p) ((fx< e n) (fp-find-char s e n 60)) (t n))))
   ;; Try parsing one clean zero-attr single-text element `<tg>text</tg>` at s[i..n) when no-amp? is true and anc==0.
   ;; Returns `(values el-or-nil next-pos)` assigning nid to element and nid+1 to its #text child.
   (def- fp-try-stext-el ((s str) (i i64) (n i64) (empty-m (map str str)) (nid i64)) -> (values (? LegacyNode) i64)
@@ -368,18 +316,9 @@
                  (and (not (fx= (fxand anc 8) 0)) (not (fx= (fxand fl 256) 0)))))))
   ;; Fast 0/1/2-element reverse avoiding rt_b_reverse on common 2-child card containers.
   (def- fp-rev-nodes ((xs (list LegacyNode))) -> (list LegacyNode)
-    (cond
-      ((or (null xs) (null (cdr xs))) xs)
-      ((null (cdr (cdr xs))) (list (car (cdr xs)) (car xs)))
-      (t (reverse xs))))
+    (cond ((or (null xs) (null (cdr xs))) xs) ((null (cdr (cdr xs))) (list (car (cdr xs)) (car xs))) (t (reverse xs))))
   ;; Explicit heap frame for O(1)-stack fast-path HTML5 parsing on Wasm32 --wasm-no-tail-call.
-  (struct FpFrame
-    (tag str)
-    (attrs (map str str))
-    (nid i64)
-    (parent-tag str)
-    (parent-anc i64)
-    (parent-nodes (list LegacyNode)))
+  (struct FpFrame (tag str) (attrs (map str str)) (nid i64) (parent-tag str) (parent-anc i64) (parent-nodes (list LegacyNode)))
   ;; Invariant fast-path parser context `(tuple max-d max-n empty-m no-amp?)` (zero extra top-level struct defs).
   (type FpCtx (tuple i64 i64 (map str str) bool))
   ;; Zero-call 8-byte unboxed-u64 SWAR scan for first `<` (0x3C) in s[p..p+8); returns exact offset or -1.
@@ -394,9 +333,8 @@
       -> (values i64 i64 (list LegacyNode))
     (let ((n (fxshr n-cls4 32)) (cls4 (fxand n-cls4 4294967295)))
       (if (or (fx>= (fx+ i 28) n) (fx> (fx+ cnt 5) max-n)
-              (not (fx= (bytes-u56-at s i) 30508288561472572))
-              (not (fx= (bytes-u56-at s (fx+ i 5)) 9637715274460259))
-              (not (fx= (bytes-u32-at s (fx+ i 12)) cls4))
+              (not (u64= (bytes-u64-at s i) (u64-or 1986618428 (u64-shl 1634493216 32))))
+              (not (u64= (bytes-u64-at s (fx+ i 8)) (u64-or 574452595 (u64-shl cls4 32))))
               (not (fx= (fxand (bytes-u56-at s (fx+ i 16)) 281474976710655) 68390513032738))
               (fx= (byte s (fx+ i 22)) 60))
         (values i cnt nodes)
@@ -643,16 +581,12 @@
   ;; Value of the decimal (base 10) or hex (base 16) digits s[i, e), saturating at 1114112 (decoded as U+FFFD by
   ;; `push-cp` per WHATWG HTML5), or -1 when a non-digit byte appears.
   (def- num-ref-val ((s str) (i i64) (e i64) (base i64) (acc i64)) -> i64
-    (if (fx>= i e)
-      acc
+    (if (fx>= i e) acc
       (let* ((b (lim/lim-b-at s i))
              (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
                       ((and (fx= base 16) (fx>= b 97) (fx<= b 102)) (fx- b 87))
-                      ((and (fx= base 16) (fx>= b 65) (fx<= b 70)) (fx- b 55))
-                      (t -1))))
-        (if (fx< d 0)
-          -1
-          (num-ref-val s (fx+ i 1) e base (if (fx> acc 1114111) 1114112 (fx+ (fx* acc base) d)))))))
+                      ((and (fx= base 16) (fx>= b 65) (fx<= b 70)) (fx- b 55)) (t -1))))
+        (if (fx< d 0) -1 (num-ref-val s (fx+ i 1) e base (if (fx> acc 1114111) 1114112 (fx+ (fx* acc base) d)))))))
   ;; Decoded code point of the character reference whose body is s[a, e) (between `&` and `;`), or -1.
   (def- ref-cp ((s str) (a i64) (e i64)) -> i64
     (cond
@@ -660,83 +594,56 @@
       ((and (fx= (lim/lim-b-at s a) 35) (fx< (fx+ a 1) e) (or (fx= (lim/lim-b-at s (fx+ a 1)) 120) (fx= (lim/lim-b-at s (fx+ a 1)) 88)))
        (if (fx< (fx+ a 2) e) (num-ref-val s (fx+ a 2) e 16 0) -1))
       ((fx= (lim/lim-b-at s a) 35) (if (fx< (fx+ a 1) e) (num-ref-val s (fx+ a 1) e 10 0) -1))
-      ((fx> (fx- e a) 8) -1)
-      (t (named-entity-cp (sub s a e)))))
-  ;; Index of the `;` ending a character reference starting at i (byte after `&`), bounded to 32 bytes for numeric
-  ;; references (leading zeros / large values) and 10 bytes for named entities, or -1.
+      ((fx> (fx- e a) 8) -1) (t (named-entity-cp (sub s a e)))))
+  ;; Index of the `;` ending a character reference starting at i (byte after `&`), bounded to 32 bytes (numeric) / 10 (named), or -1.
   (def- ref-end ((s str) (i i64) (n i64) (k i64) (lim i64)) -> i64
-    (cond
-      ((or (fx>= i n) (fx> k lim)) -1)
-      ((fx= (lim/lim-b-at s i) 59) i)
-      ((or (_cu/ws? (lim/lim-b-at s i)) (fx= (lim/lim-b-at s i) 38) (fx= (lim/lim-b-at s i) 60)) -1)
-      (t (ref-end s (fx+ i 1) n (fx+ k 1) lim))))
+    (cond ((or (fx>= i n) (fx> k lim)) -1) ((fx= (lim/lim-b-at s i) 59) i)
+          ((or (_cu/ws? (lim/lim-b-at s i)) (fx= (lim/lim-b-at s i) 38) (fx= (lim/lim-b-at s i) 60)) -1)
+          (t (ref-end s (fx+ i 1) n (fx+ k 1) lim))))
   ;; Character-reference decoding loop of `legacy-decode-entities` (bulk-copies literal spans between `&` bytes).
   (def- decode-ents-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
+    (if (fx>= i n) (strbuf-to-str sb)
       (let ((amp (_cu/find-char s i n 38)))
-        (if (fx< amp 0)
-          (strbuf-to-str (strbuf-push-slice! sb s i n))
+        (if (fx< amp 0) (strbuf-to-str (strbuf-push-slice! sb s i n))
           (let* (((sb1 !strbuf) (if (fx> amp i) (strbuf-push-slice! sb s i amp) sb))
                  (num? (and (fx< (fx+ amp 1) n) (fx= (lim/lim-b-at s (fx+ amp 1)) 35)))
-                 (e (ref-end s (fx+ amp 1) n 0 (if num? 32 10)))
-                 (cp (if (fx< e 0) -1 (ref-cp s (fx+ amp 1) e))))
-            (if (fx< cp 0)
-              (decode-ents-go s (fx+ amp 1) n (strbuf-push-byte! sb1 38))
+                 (e (ref-end s (fx+ amp 1) n 0 (if num? 32 10))) (cp (if (fx< e 0) -1 (ref-cp s (fx+ amp 1) e))))
+            (if (fx< cp 0) (decode-ents-go s (fx+ amp 1) n (strbuf-push-byte! sb1 38))
               (decode-ents-go s (fx+ e 1) n (push-cp sb1 cp))))))))
-  ;; Decode common named (`&amp;`, `&nbsp;`, `&mdash;`, `&rarr;`, ...) and numeric (`&#39;`, `&#x41;`) HTML
-  ;; character references in raw text; unknown or malformed references are kept verbatim (never fails).
+  ;; Decode common named (`&amp;`, `&nbsp;`, `&mdash;`, `&rarr;`, ...) and numeric (`&#39;`, `&#x41;`) HTML references (never fails).
   (def legacy-decode-entities ((s str)) -> str
     (if (fx< (_cu/find-char s 0 (len s) 38) 0) s (decode-ents-go s 0 (len s) (strbuf-new (len s)))))
   ;; Fallback LegacyDoc holding one body text node for input the html5 parser rejects.
   (def- fallback-text-doc ((raw str)) -> LegacyDoc
-    (let* ((em (map))
-           (txt (if (fx> (len raw) 65536) (sub raw 0 65536) raw))
-           (tnode (make-legacynode "#text" em txt nil 3))
-           (body (make-legacynode "body" em "" (list tnode) 2))
+    (let* ((em (map)) (txt (if (fx> (len raw) 65536) (sub raw 0 65536) raw))
+           (tnode (make-legacynode "#text" em txt nil 3)) (body (make-legacynode "body" em "" (list tnode) 2))
            (root (make-legacynode "document" em "" (list body) 1)))
       (make-legacydoc "" root nil nil nil nil nil)))
-  ;; Parse with html5 under forgiving caps derived from lims (2x max_depth up to 256, 4x max_nodes up to 65,536),
-  ;; retrying on shorter prefixes of an oversized document.
+  ;; Parse with html5 under forgiving caps derived from lims (2x max_depth up to 256, 4x max_nodes up to 65,536).
   (def- forgiving-h5 ((raw str) (lims lim/BrowserLimits) (tries i64)) -> (? h5/HtmlDoc)
     (let ((hlim (h5/html-limits-i64 (fx+ (len raw) 16) (_cu/imin 256 (fx* (lim/browserlimits-max-depth lims) 2))
                                 (_cu/imin 65536 (fx* (lim/browserlimits-max-nodes lims) 4)) 256 (fx+ (len raw) 16))))
       (match (h5/html-parse-opts-std raw hlim)
         ((res/Ok d) d)
-        ((res/Err _)
-         (if (or (fx<= tries 0) (fx< (len raw) 64)) nil (forgiving-h5 (sub raw 0 (lim/lim-fxd (len raw) 2)) lims (fx- tries 1)))))))
-  ;; Forgiving real-world HTML parse that NEVER fails: input past max_doc_bytes is cut, subtrees past max_depth and
-  ;; nodes past max_nodes are dropped instead of erroring, and html5-rejected input degrades to plain text.
+        ((res/Err _) (if (or (fx<= tries 0) (fx< (len raw) 64)) nil (forgiving-h5 (sub raw 0 (lim/lim-fxd (len raw) 2)) lims (fx- tries 1)))))))
+  ;; Forgiving real-world HTML parse that NEVER fails: caps input/depth/nodes and degrades rejected input to plain text.
   (def legacy-parse-html-forgiving ((raw0 str) (limits lim/BrowserLimits)) -> LegacyDoc
-    (let* ((lims (lim/browser-clamp-limits limits))
-           (mx (lim/browserlimits-max-doc-bytes lims))
-           (raw (if (fx> (len raw0) mx) (sub raw0 0 mx) raw0))
-           (hdoc (forgiving-h5 raw lims 3)))
-      (if (null hdoc)
-        (fallback-text-doc raw)
+    (let* ((lims (lim/browser-clamp-limits limits)) (mx (lim/browserlimits-max-doc-bytes lims))
+           (raw (if (fx> (len raw0) mx) (sub raw0 0 mx) raw0)) (hdoc (forgiving-h5 raw lims 3)))
+      (if (null hdoc) (fallback-text-doc raw)
         (match (walk-doc hdoc lims t) ((res/Err _) (fallback-text-doc raw)) ((res/Ok d) d)))))
   ;; Explicit heap frame for O(1)-stack pre-order unique dom-id assignment on Wasm32.
-  (struct UniqFrame
-    (tag str)
-    (attrs (map str str))
-    (text str)
-    (did i64)
-    (rem (list LegacyNode))
-    (rev-kids (list LegacyNode)))
+  (struct UniqFrame (tag str) (attrs (map str str)) (text str) (did i64) (rem (list LegacyNode)) (rev-kids (list LegacyNode)))
   ;; Build a UniqFrame for node `nd` at pre-order id `did`.
   (def- make-uniq-frame ((nd LegacyNode) (did i64)) -> UniqFrame
-    (make-uniqframe (legacynode-tag nd) (legacynode-attrs nd) (legacynode-text nd)
-      did (legacynode-children nd) nil))
+    (make-uniqframe (legacynode-tag nd) (legacynode-attrs nd) (legacynode-text nd) did (legacynode-children nd) nil))
   ;; O(1)-stack iterative pre-order dom-id >= 1 normalizer (exact 1:1 numbering with recursive pre-order).
   (def- assign-uniq-loop ((stk (list UniqFrame)) (nxt i64)) -> LegacyNode
-    (let* ((fr (lim/lim-ka stk))
-           (rst (lim/lim-kd stk))
-           (rem (uniqframe-rem fr)))
+    (let* ((fr (lim/lim-ka stk)) (rst (lim/lim-kd stk)) (rem (uniqframe-rem fr)))
       (if (null rem)
         (let ((built (make-legacynode (uniqframe-tag fr) (uniqframe-attrs fr) (uniqframe-text fr)
                        (lim/lim-rv (uniqframe-rev-kids fr)) (uniqframe-did fr))))
-          (if (null rst)
-            built
+          (if (null rst) built
             (let* ((pfr (lim/lim-ka rst))
                    (pfr1 (make-uniqframe (uniqframe-tag pfr) (uniqframe-attrs pfr) (uniqframe-text pfr)
                            (uniqframe-did pfr) (uniqframe-rem pfr) (cons built (uniqframe-rev-kids pfr)))))
@@ -746,8 +653,7 @@
                       (uniqframe-did fr) (lim/lim-kd rem) (uniqframe-rev-kids fr))))
           (assign-uniq-loop (cons (make-uniq-frame c nxt) (cons fr1 rst)) (fx+ nxt 1))))))
   ;; Assign unique positive pre-order dom-id >= 1 to every node in a LegacyNode tree (O(1) call stack).
-  (def normalize-legacy-dom-ids ((root LegacyNode)) -> LegacyNode
-    (assign-uniq-loop (list (make-uniq-frame root 1)) 2))
+  (def normalize-legacy-dom-ids ((root LegacyNode)) -> LegacyNode (assign-uniq-loop (list (make-uniq-frame root 1)) 2))
   ;; Self-tail batch loop scanning consecutive homogeneous 2-child cards sharing `(a-tg, a-map, wt0, wt1, emp, tx1)`.
   ;; Zero cross-module calls and zero per-card HAMT len checks; returns `(values rem-after rev-tx0s)`.
   (def- scan-cards-2-go ((rem (list LegacyNode)) (acc (list str)) (a-tg str) (a-map (map str str))
