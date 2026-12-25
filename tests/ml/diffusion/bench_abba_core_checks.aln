@@ -1,0 +1,675 @@
+;;; tests/ml/diffusion/bench_abba_core_checks.aln -- Capability-free pure tests of bench_abba_core
+;;; Compiles cleanly with: --strict-types --caps none -O2 --verify-ir
+;;; Covers:
+;;;   - O(n) linear-time selection on 40,000 sorted, reverse-sorted, all-equal, and sawtooth inputs
+;;;   - SplitMix64 bootstrap-conditional-ci95 (0-sample, 1-sample, deterministic N-sample fast/full paths)
+;;;   - IEEE-754 -0.0 -> +0.0 normalization and exact ties-to-even decimal rounding
+;;;   - Strict CLI parser (exit-2 errors, duplicates, dash-leading values, overflows, --help validation)
+;;;   - Alien stdout, PyTorch worker JSON (dup-key / huge-int rejection), and ldd CUDA closure parsers
+;;;   - WorkloadRow verdicts, W5Report, valid-out-path-p, and shallow-compact JSON round-trip
+
+(module bench_abba_core_checks
+  (import bench_abba_core :as core)
+  (import result :as res)
+  (import sjson :as j)
+  (export checks big-int make-musser-killer-20k)
+
+  (type StrList (list str))
+  (type F64List (list f64))
+
+  (def- req ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "bench_abba_core_checks FAIL: " label))))
+
+  (def- approx ((a f64) (b f64) (eps f64)) -> bool
+    (let ((d (f64- a b)))
+      (and (f64> d (f64- 0.0 eps)) (f64< d eps))))
+
+  ;; Repeat s n times into a single string.
+  (def- repeat-str ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (repeat-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; 310-digit bare integer exceeding binary64 range (~1e309).
+  (def big-int () -> str
+    (cat "1" (repeat-str "0" 309 (strbuf-new 320))))
+
+  ;; ---- -0.0 Normalization & Rounding ----
+
+  (def- check-rounding-and-negzero () -> bool
+    (let* ((nz (f64- 0.0 0.0))
+           (negz (f64* -1.0 0.0)))
+      (req (= (f64->bits (core/norm-zero negz)) 0) "norm-zero clears -0.0 sign bit")
+      (req (= (f64->bits (core/norm-zero nz)) 0) "norm-zero preserves +0.0")
+      (req (equal (core/fmt-rounded-f64 negz 2) "0.0") "fmt-rounded-f64(-0.0, 2) == 0.0")
+      (req (equal (core/fmt-rounded-f64 -0.0001 2) "0.0") "fmt-rounded-f64(-0.0001, 2) == 0.0 (no -0.0)")
+      (req (= (f64->bits (core/round-f64 -0.0001 2)) 0) "round-f64(-0.0001, 2) == +0.0")
+      ;; Ties to even:
+      (req (equal (core/fmt-rounded-f64 0.5 0) "0.0") "ties-to-even 0.5 -> 0")
+      (req (equal (core/fmt-rounded-f64 1.5 0) "2.0") "ties-to-even 1.5 -> 2")
+      (req (equal (core/fmt-rounded-f64 2.5 0) "2.0") "ties-to-even 2.5 -> 2")
+      (req (equal (core/fmt-rounded-f64 3.5 0) "4.0") "ties-to-even 3.5 -> 4")
+      (req (equal (core/fmt-rounded-f64 2.675 2) "2.67") "exact binary64 2.675 < 2.675 -> 2.67")
+      (req (equal (core/fmt-rounded-f64 135.80 2) "135.8") "trims trailing decimal zeros")
+      (req (equal (core/fmt-rounded-f64 265.0 2) "265.0") "keeps one fractional digit .0")
+      (req (equal (core/fmt-rounded-f64 1.07354 4) "1.0735") "4-decimal rounding")
+      (req (equal (core/fmt-rounded-f64 -12.345 2) "-12.35") "negative rounding")
+      ;; Arbitrary places (0, 1, 6, 7, 8) including dynamic zero-padding beyond 6 digits:
+      (req (equal (core/fmt-rounded-f64 1.25 1) "1.2") "places=1 ties-to-even")
+      (req (equal (core/fmt-rounded-f64 0.000001 6) "0.000001") "places=6 zero-pad")
+      (req (equal (core/fmt-rounded-f64 0.0000001 7) "0.0000001") "places=7 zero-pad")
+      (req (equal (core/fmt-rounded-f64 0.00000001 8) "0.00000001") "places=8 zero-pad")
+      (req (equal (core/fmt-rounded-f64 1.00000012 8) "1.00000012") "places=8 mixed")
+      (req (approx (core/round-f64 0.00000012 8) 0.00000012 1e-15) "round-f64 places=8")
+      ;; fmt-fixed-f64 fixed decimal padding (places = 0, 1, 2, 6, 7, 8):
+      (req (equal (core/fmt-fixed-f64 12.6 0 nil) "13") "fmt-fixed-f64 places=0")
+      (req (equal (core/fmt-fixed-f64 120.0 1 nil) "120.0") "fmt-fixed-f64 places=1")
+      (req (equal (core/fmt-fixed-f64 120.0 2 nil) "120.00") "fmt-fixed-f64 places=2 trailing zeros")
+      (req (equal (core/fmt-fixed-f64 10.0 2 t) "+10.00") "fmt-fixed-f64 plus sign")
+      (req (equal (core/fmt-fixed-f64 negz 2 nil) "0.00") "fmt-fixed-f64 -0.0 -> 0.00")
+      (req (equal (core/fmt-fixed-f64 0.000001 6 nil) "0.000001") "fmt-fixed-f64 places=6")
+      (req (equal (core/fmt-fixed-f64 0.0000001 7 nil) "0.0000001") "fmt-fixed-f64 places=7")
+      (req (equal (core/fmt-fixed-f64 0.0000001 8 nil) "0.00000010") "fmt-fixed-f64 places=8")
+      t))
+
+  ;; ---- Strict RFC 3629 UTF-8 Validation, Sanitization & Character-Boundary Truncation ----
+
+  (def- check-utf8 () -> bool
+    (let* ((e-acute (cat (bytes-byte 195) (bytes-byte 169)))
+           (euro (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+           (rocket (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 154) (bytes-byte 128)))
+           (bad-cont (bytes-byte 128))
+           (bad-overlong2 (cat (bytes-byte 192) (bytes-byte 175)))
+           (bad-overlong3 (cat (bytes-byte 224) (bytes-byte 128) (bytes-byte 175)))
+           (bad-surr (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+           (bad-over4 (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))
+           (bad-trunc (cat (bytes-byte 226) (bytes-byte 130)))
+           (bad-ff (bytes-byte 255)))
+      (req (core/valid-utf8-p "") "empty UTF-8 valid")
+      (req (core/valid-utf8-p "NVIDIA A100-SXM4-80GB") "ASCII UTF-8 valid")
+      (req (core/valid-utf8-p (cat "ok-" e-acute "-" euro "-" rocket)) "2/3/4-byte UTF-8 valid")
+      (req (not (core/valid-utf8-p bad-cont)) "reject lone continuation")
+      (req (not (core/valid-utf8-p bad-overlong2)) "reject 2-byte overlong")
+      (req (not (core/valid-utf8-p bad-overlong3)) "reject 3-byte overlong")
+      (req (not (core/valid-utf8-p bad-surr)) "reject UTF-16 surrogate")
+      (req (not (core/valid-utf8-p bad-over4)) "reject >U+10FFFF")
+      (req (not (core/valid-utf8-p bad-trunc)) "reject truncated 3-byte")
+      (req (not (core/valid-utf8-p bad-ff)) "reject 0xFF")
+      ;; Sanitization replaces invalid bytes with '?'
+      (req (equal (core/sanitize-utf8 (cat "ab" bad-ff bad-cont "cd")) "ab??cd") "sanitize invalid bytes to ?")
+      ;; Boundary-safe truncation NEVER splits a 3-byte or 4-byte codepoint across byte 200!
+      (let* ((p199 (repeat-str "a" 199 (strbuf-new 200)))
+             (t3 (core/sanitize-trunc-utf8 (cat p199 euro "tail") 200))
+             (p197 (repeat-str "a" 197 (strbuf-new 200)))
+             (t4-cut (core/sanitize-trunc-utf8 (cat p197 rocket "tail") 200))
+             (p196 (repeat-str "a" 196 (strbuf-new 200)))
+             (t4-fit (core/sanitize-trunc-utf8 (cat p196 rocket "tail") 200))
+             (tmix (core/sanitize-trunc-utf8 (cat p197 bad-ff euro) 200)))
+        (req (and (fx= (len t3) 199) (core/valid-utf8-p t3)) "trunc 200 never splits 3-byte euro")
+        (req (and (fx= (len t4-cut) 197) (core/valid-utf8-p t4-cut)) "trunc 200 never splits 4-byte rocket")
+        (req (and (fx= (len t4-fit) 200) (core/valid-utf8-p t4-fit)) "trunc 200 keeps fitting 4-byte rocket")
+        (req (and (fx= (len tmix) 198) (core/valid-utf8-p tmix) (equal (sub tmix 197 198) "?")) "trunc + sanitize invalid + euro")
+        (req (eq (car (j/decode (j/encode t3))) 'ok) "truncated t3 encodes cleanly via sjson")
+        (req (eq (car (j/decode (j/encode t4-fit))) 'ok) "truncated t4-fit encodes cleanly via sjson")
+        (req (eq (car (j/decode (j/encode tmix))) 'ok) "sanitized tmix encodes cleanly via sjson"))
+      t))
+
+  ;; ---- Exhaustive /proc/self/limits & /proc/self/fdinfo/<fd> Pure Parser Checks ----
+
+  (def- limits-bad-p ((s str)) -> bool
+    (match (core/parse-fsize-limit s)
+      ((core/FsizeBad) t)
+      (else nil)))
+
+  (def- limits-unlim-p ((s str)) -> bool
+    (match (core/parse-fsize-limit s)
+      ((core/FsizeUnlimited) t)
+      (else nil)))
+
+  (def- limits-eq-p ((s str) (want int)) -> bool
+    (match (core/parse-fsize-limit s)
+      ((core/FsizeBytes v) (= v want))
+      (else nil)))
+
+  (def- check-proc-parsers () -> bool
+    (let ((hdr "Limit                     Soft Limit           Hard Limit           Units     \n"))
+      ;; Valid limits rows (including unsigned 64-bit rlim_t up to 2^64-2 = 18446744073709551614)
+      (req (limits-unlim-p (cat hdr "Max file size             unlimited            unlimited            bytes     \n"))
+           "limits canonical unlimited")
+      (req (limits-unlim-p "Max file size\tunlimited\tunlimited\tbytes\n") "limits tab-separated unlimited")
+      (req (limits-eq-p (cat hdr "Max file size             64                   unlimited            bytes     \n") 64)
+           "limits finite 64")
+      (req (limits-eq-p "Max file size 0 0 bytes\n" 0) "limits finite 0/0")
+      (req (limits-eq-p "Max file size 4096 9223372036854775808 bytes\n" 4096) "limits hard=2^63 > INT64_MAX")
+      (req (limits-eq-p "Max file size 9223372036854775808 unlimited bytes\n" 9223372036854775808)
+           "limits soft=2^63 unlimited hard")
+      (req (limits-eq-p "Max file size 9223372036854775808 18446744073709551614 bytes\n" 9223372036854775808)
+           "limits soft=2^63 hard=2^64-2")
+      (req (limits-eq-p "Max file size 18446744073709551614 18446744073709551614 bytes\n" 18446744073709551614)
+           "limits exact UINT64_MAX-1 soft and hard")
+      ;; Fixnum overflow boundary: 115292150460684697 * 10 + 9 = 1152921504606846979 > 2^60 - 1!
+      (req (limits-eq-p "Max file size             1152921504606846979  unlimited            bytes\n" 1152921504606846979)
+           "limits exact 1152921504606846979 (no fixnum overflow)")
+      (req (limits-eq-p "Max file size             9223372036854775807  unlimited            bytes\n" 9223372036854775807)
+           "limits exact INT64_MAX")
+      ;; Rejected limits rows (RLIM_INFINITY=2^64-1 overflow, soft > hard, unlimited soft / finite hard, indented duplicates)
+      (req (limits-bad-p "") "limits empty")
+      (req (limits-bad-p hdr) "limits missing Max file size")
+      (req (limits-bad-p "Max file size             18446744073709551615 unlimited            bytes\n")
+           "limits reject soft=UINT64_MAX (RLIM_INFINITY prints as unlimited)")
+      (req (limits-bad-p "Max file size             100                  18446744073709551615 bytes\n")
+           "limits reject hard=UINT64_MAX (RLIM_INFINITY prints as unlimited)")
+      (req (limits-bad-p "Max file size             100                  18446744073709551616 bytes\n")
+           "limits reject hard >= 2^64")
+      (req (limits-bad-p "Max file size             10000                1                    bytes\n")
+           "limits reject soft > hard (10000 > 1)")
+      (req (limits-bad-p "Max file size             9223372036854775808  4096                 bytes\n")
+           "limits reject soft > hard (2^63 > 4096)")
+      (req (limits-bad-p "Max file size             unlimited            64                   bytes\n")
+           "limits reject unlimited soft with finite hard")
+      (req (limits-bad-p "Max file size             unlimited            18446744073709551614 bytes\n")
+           "limits reject unlimited soft with finite u64 hard")
+      (req (limits-bad-p "Max file size             unlimited_garbage    unlimited            bytes\n")
+           "limits reject unlimited_garbage")
+      (req (limits-bad-p "Max file size             100                  unlimited\n")
+           "limits reject missing units")
+      (req (limits-bad-p "Max file size             100\n") "limits reject missing hard/units")
+      (req (limits-bad-p "Max file size             100                  unlimited            kbytes\n")
+           "limits reject wrong units")
+      (req (limits-bad-p "Max file size             100                  unlimited            bytes extra\n")
+           "limits reject trailing garbage")
+      (req (limits-bad-p "Max file size             100                  unlimited            bytes")
+           "limits reject missing trailing LF")
+      (req (limits-bad-p " Max file size            unlimited            unlimited            bytes\n")
+           "limits reject non-column-0")
+      (req (limits-bad-p (cat "Max file size 100 unlimited bytes\n"
+                              "Max file size 200 unlimited bytes\n"))
+           "limits reject duplicate Max file size")
+      (req (limits-bad-p (cat "Max file size 100 unlimited bytes\n"
+                              "  Max file size 200 unlimited bytes\n"))
+           "limits reject indented duplicate after canonical row")
+      (req (limits-bad-p (cat "  Max file size 200 unlimited bytes\n"
+                              "Max file size 100 unlimited bytes\n"))
+           "limits reject indented duplicate before canonical row")
+      (req (limits-bad-p (cat "Max file size 100 unlimited bytes\n"
+                              "\tMax file size 200 unlimited bytes"))
+           "limits reject unterminated indented duplicate")
+      (req (limits-bad-p (cat "Max file size bad\n"
+                              "Max file size unlimited unlimited bytes\n"))
+           "limits reject malformed row before valid row")
+      (req (limits-bad-p "Max file size_extra 100 unlimited bytes\n")
+           "limits reject missing whitespace after label")
+      (req (core/limit-admits-size "Max file size 100 unlimited bytes\n" 100) "limit-admits exact")
+      (req (not (core/limit-admits-size "Max file size 100 unlimited bytes\n" 101)) "limit-admits +1 rejected")
+      (req (core/limit-admits-size "Max file size 4096 9223372036854775808 bytes\n" 4096) "limit-admits u64 hard")
+      (req (core/limit-admits-size "Max file size 9223372036854775807 18446744073709551614 bytes\n" 4096)
+           "limit-admits INT64_MAX soft with u64 hard=2^64-2")
+      ;; Linux VFS casts finite soft RLIMIT_FSIZE > INT64_MAX to negative loff_t (SIGXFSZ on write -> fail closed)
+      (req (not (core/limit-admits-size "Max file size 9223372036854775808 18446744073709551614 bytes\n" 1))
+           "limit-admits refuses finite soft > INT64_MAX to prevent Linux VFS loff_t SIGXFSZ")
+      (req (not (core/limit-admits-size "Max file size 18446744073709551614 18446744073709551614 bytes\n" 1))
+           "limit-admits refuses finite soft=2^64-2 to prevent Linux VFS loff_t SIGXFSZ")
+      ;; Valid fdinfo (Linux 32-bit unsigned octal flags <= 037777777777 / 0xFFFFFFFF)
+      (let ((fi1 (core/parse-fdinfo "pos:\t0\nflags:\t0100001\nmnt_id:\t1\n"))
+            (fi2 (core/parse-fdinfo "pos:\t1152921504606846979\nflags:\t0102001\n"))
+            (fi3 (core/parse-fdinfo "pos:\t9223372036854775807\nflags:\t037777777777\n")))
+        (req (and (not (null fi1)) (= (core/fdinfo-pos fi1) 0) (not (core/fdinfo-append fi1))) "fdinfo non-append")
+        (req (and (not (null fi2)) (= (core/fdinfo-pos fi2) 1152921504606846979) (core/fdinfo-append fi2))
+             "fdinfo exact 1152921504606846979 + O_APPEND")
+        (req (and (not (null fi3)) (= (core/fdinfo-pos fi3) 9223372036854775807) (core/fdinfo-append fi3))
+             "fdinfo INT64_MAX pos + UINT32_MAX octal flags (037777777777)"))
+      ;; Rejected fdinfo (including malformed/indented line BEFORE canonical line and > 32-bit flags!)
+      (req (null (core/parse-fdinfo "pos: 0\npos:\t0\nflags:\t0100001\n"))
+           "fdinfo reject malformed pos: before canonical pos:")
+      (req (null (core/parse-fdinfo "flags: 0100001\npos:\t0\nflags:\t0100001\n"))
+           "fdinfo reject malformed flags: before canonical flags:")
+      (req (null (core/parse-fdinfo " pos:\t0\npos:\t0\nflags:\t0100001\n"))
+           "fdinfo reject indented pos: before canonical pos:")
+      (req (null (core/parse-fdinfo " flags:\t0100001\npos:\t0\nflags:\t0100001\n"))
+           "fdinfo reject indented flags: before canonical flags:")
+      (req (null (core/parse-fdinfo "pos:\t0\npos:\t0\nflags:\t0100001\n")) "fdinfo reject duplicate pos:")
+      (req (null (core/parse-fdinfo "pos:\t0\nflags:\t0100001\nflags:\t0100001\n")) "fdinfo reject duplicate flags:")
+      (req (null (core/parse-fdinfo "pos:\t0\nflags:\t0100001")) "fdinfo reject unterminated flags:")
+      (req (null (core/parse-fdinfo "flags:\t0100001\npos:\t0")) "fdinfo reject unterminated pos:")
+      (req (null (core/parse-fdinfo "pos:\t0 \nflags:\t0100001\n")) "fdinfo reject trailing space on pos:")
+      (req (null (core/parse-fdinfo "pos:\t9223372036854775808\nflags:\t0100001\n")) "fdinfo reject pos > INT64_MAX")
+      (req (null (core/parse-fdinfo "pos:\t0\nflags:\t0108001\n")) "fdinfo reject non-octal digit 8")
+      (req (null (core/parse-fdinfo "pos:\t0\nflags:\t040000000000\n")) "fdinfo reject flags > UINT32_MAX (0x100000000)")
+      (req (null (core/parse-fdinfo "pos:\t0\nflags:\t01777777777777777777777\n")) "fdinfo reject 64-bit octal flags")
+      (req (null (core/parse-fdinfo "pos:\t0\n")) "fdinfo reject missing flags:")
+      (req (null (core/parse-fdinfo "flags:\t0100001\n")) "fdinfo reject missing pos:")
+      ;; fdinfo-admits-write O_APPEND vs non-append exact boundary checks
+      (let ((lim1000 "Max file size 1000 unlimited bytes\n")
+            (fi-app "pos:\t0\nflags:\t0102001\n")
+            (fi-rw  "pos:\t0\nflags:\t0100002\n"))
+        ;; limit (1000) > nbytes (600), but O_APPEND fsize (500) + nbytes (600) = 1100 > 1000!
+        (req (not (core/fdinfo-admits-write lim1000 fi-app 500 600)) "fdinfo O_APPEND rejects fsize+n > limit")
+        (req (core/fdinfo-admits-write lim1000 fi-app 400 600) "fdinfo O_APPEND admits fsize+n == limit")
+        ;; Non-append overwrite at pos=0 on 1000-byte file with nbytes=600 -> admitted!
+        (req (core/fdinfo-admits-write lim1000 fi-rw 1000 600) "fdinfo non-append overwrite at pos=0 admitted")
+        (req (not (core/fdinfo-admits-write lim1000 "pos:\t500\nflags:\t0100002\n" 500 501))
+             "fdinfo non-append rejects pos+n > limit"))
+      t))
+
+  ;; ---- Linear-Time Selection (including 40,000 sorted / reverse / equal / sawtooth) ----
+
+  (def- make-sorted-40k ((i i64) (acc F64List)) -> F64List
+    (if (fx< i 0) acc (make-sorted-40k (fx- i 1) (cons (f64 i) acc))))
+
+  (def- make-rev-40k ((i i64) (n i64) (acc F64List)) -> F64List
+    (if (fx>= i n) acc (make-rev-40k (fx+ i 1) n (cons (f64 i) acc))))
+
+  (def- make-equal-40k ((n i64) (v f64) (acc F64List)) -> F64List
+    (if (fx<= n 0) acc (make-equal-40k (fx- n 1) v (cons v acc))))
+
+  (def- make-saw-40k ((i i64) (acc F64List)) -> F64List
+    (if (fx< i 0) acc
+      (let ((v (if (fx= (fxand i 1) 0) (f64 (fxshr i 1)) (f64 (fx+ 20000 (fxshr i 1))))))
+        (make-saw-40k (fx- i 1) (cons v acc)))))
+
+  ;; Exact O(n) adversarial Musser median-of-3 killer permutation of 0..19999 for 3-way part3-select.
+  ;; Forces ~55.6M visits (quadratic blowup) without the 4*n introselect fallback budget, while
+  ;; triggering BFPRT fallback and finishing in < 50 ms when the budget is intact.
+  (def- musser-killer-20k-loop ((i i64) (next-big i64) (acc F64List)) -> F64List
+    (cond
+      ((fx>= i 20000) (reverse acc))
+      ((and (fx< i 9993) (fx= (fxmod i 3) 0))
+       (musser-killer-20k-loop (fx+ i 1) next-big (cons (f64 (fxshl (fx/ i 3) 1)) acc)))
+      ((and (fx>= i 10000) (fx< i 16662) (fx= (fxand i 1) 0))
+       (musser-killer-20k-loop (fx+ i 1) next-big (cons (f64 (fx+ (fx- i 10000) 1)) acc)))
+      (t
+       (musser-killer-20k-loop (fx+ i 1) (fx+ next-big 1) (cons (f64 next-big) acc)))))
+
+  (def make-musser-killer-20k () -> F64List
+    (musser-killer-20k-loop 0 6662 nil))
+
+  (def- check-selection () -> bool
+    ;; Small & edge cases
+    (req (f64= (core/median-f64 nil) 0.0) "empty median == 0.0")
+    (req (= (f64->bits (core/median-f64 (list (f64* -1.0 0.0)))) 0) "single -0.0 normalized to +0.0")
+    (req (f64= (core/median-f64 (list 7.0)) 7.0) "1-elem median")
+    (req (f64= (core/median-f64 (list 10.0 20.0)) 15.0) "2-elem median")
+    (req (f64= (core/median-f64 (list 30.0 10.0 20.0)) 20.0) "3-elem median")
+    (req (approx (core/percentile-f64 (list 10.0 20.0 30.0 40.0) 25.0) 17.5 1e-12) "p25 linear interp")
+    (req (approx (core/percentile-f64 (list 10.0 20.0 30.0 40.0) 75.0) 32.5 1e-12) "p75 linear interp")
+    (req (approx (core/percentile-f64 (list 10.0 20.0 30.0 40.0) 95.0) 38.5 1e-12) "p95 linear interp")
+    (let ((st (core/stats-of (list 30.0 40.0 10.0 20.0))))
+      (req (f64= (core/stats-median-ms st) 25.0) "stats median")
+      (req (f64= (core/stats-min-ms st) 10.0) "stats min (unsorted, elem 0 != min)")
+      (req (f64= (core/stats-iqr-ms st) 15.0) "stats iqr")
+      (req (f64= (core/stats-p95-ms st) 38.5) "stats p95"))
+    (req (fx= (core/median-pos-i64 (list 0 0)) 0) "median-pos-i64 all zero")
+    (req (fx= (core/median-pos-i64 (list 1410 0 1200)) 1305) "median-pos-i64 skips zeros")
+    ;; Even-length n=20 unsorted median (kills dropped min-slice-f64 mutant!)
+    (let ((n20 (list 20.0 1.0 19.0 2.0 18.0 3.0 17.0 4.0 16.0 5.0
+                     15.0 6.0 14.0 7.0 13.0 8.0 12.0 9.0 11.0 10.0)))
+      (req (approx (core/median-f64 n20) 10.5 1e-12) "n=20 unsorted even median == 10.5"))
+    ;; Adversarial Musser median-of-3 killer (n=20,000 exact permutation of 0..19999)
+    (let ((mus20 (make-musser-killer-20k)))
+      (req (fx= (len mus20) 20000) "20k Musser killer length")
+      (req (f64= (core/select-kth-f64 mus20 10000) 10000.0) "20k Musser killer k=10000")
+      (req (approx (core/median-f64 mus20) 9999.5 1e-9) "20k Musser killer median"))
+    ;; 40,000-element linear-time stress (must complete fast and exact!)
+    (let* ((s40 (make-sorted-40k 39999 nil))
+           (r40 (make-rev-40k 0 40000 nil))
+           (e40 (make-equal-40k 40000 42.5 nil))
+           (w40 (make-saw-40k 39999 nil)))
+      (req (f64= (core/select-kth-f64 s40 0) 0.0) "40k sorted k=0")
+      (req (f64= (core/select-kth-f64 s40 19999) 19999.0) "40k sorted k=19999")
+      (req (f64= (core/select-kth-f64 s40 39999) 39999.0) "40k sorted k=39999")
+      (req (approx (core/median-f64 s40) 19999.5 1e-9) "40k sorted median")
+      (req (approx (core/median-f64 r40) 19999.5 1e-9) "40k reverse median")
+      (req (f64= (core/median-f64 e40) 42.5) "40k all-equal median")
+      (req (approx (core/median-f64 w40) 19999.5 1e-9) "40k sawtooth median")
+      (let ((st40 (core/stats-of s40)))
+        (req (approx (core/stats-median-ms st40) 19999.5 1e-6) "40k stats median")
+        (req (f64= (core/stats-min-ms st40) 0.0) "40k stats min")
+        (req (approx (core/stats-iqr-ms st40) 19999.5 1e-2) "40k stats iqr")
+        (req (approx (core/stats-p95-ms st40) 37999.05 1e-2) "40k stats p95"))
+      t))
+
+  ;; ---- SplitMix64 Bootstrap CI95 ----
+
+  (def- check-bootstrap () -> bool
+    ;; 0-sample fast path
+    (let ((z1 (core/bootstrap-conditional-ci95 nil (list (list 10.0)) 100 2026))
+          (z2 (core/bootstrap-conditional-ci95 (list (list 10.0)) (list nil) 100 2026))
+          (z3 (core/bootstrap-conditional-ci95 (list (list 10.0)) (list (list 20.0)) 0 2026)))
+      (req (and (f64= (car z1) 0.0) (f64= (cdr z1) 0.0)) "0-sample alien -> (0,0)")
+      (req (and (f64= (car z2) 0.0) (f64= (cdr z2) 0.0)) "0-sample pt -> (0,0)")
+      (req (and (f64= (car z3) 0.0) (f64= (cdr z3) 0.0)) "0 n-boot -> (0,0)"))
+    ;; 1-sample fast path
+    (let ((one (core/bootstrap-conditional-ci95 (list (list 100.0)) (list (list 250.0)) 4000 2026)))
+      (req (and (approx (car one) 2.5 1e-12) (approx (cdr one) 2.5 1e-12)) "1-sample -> (2.5, 2.5)"))
+    ;; N-sample determinism, independently verified literal SplitMix64 golden bounds (2.5/97.5),
+    ;; seed sensitivity, independent block/arm RNG advancement, full block index range, and block stratification
+    (let* ((a-blks (list (list 90.0 95.0 100.0 110.0 120.0) (list 92.0 98.0 104.0 112.0 130.0)))
+           (b-blks (list (list 110.0 120.0 130.0 145.0 160.0) (list 115.0 125.0 135.0 150.0 175.0)))
+           (ci1 (core/bootstrap-conditional-ci95 a-blks b-blks 200 2026))
+           (ci2 (core/bootstrap-conditional-ci95 a-blks b-blks 200 2026))
+           (ci3 (core/bootstrap-conditional-ci95 a-blks b-blks 200 9999))
+           ;; Block-stratified exact invariance: 3x10 + 3x100 vs 3x20 + 3x200 MUST always yield exact (2.0, 2.0)
+           (strat (core/bootstrap-conditional-ci95
+                    (list (list 10.0 10.0 10.0) (list 100.0 100.0 100.0))
+                    (list (list 20.0 20.0 20.0) (list 200.0 200.0 200.0)) 100 2026)))
+      (req (and (f64= (car ci1) (car ci2)) (f64= (cdr ci1) (cdr ci2))) "bootstrap deterministic for same seed")
+      (req (and (approx (car ci1) 1.0712632275132274 1e-9)
+                (approx (cdr ci1) 1.5026534577561594 1e-9))
+           "bootstrap exact literal SplitMix64 golden CI95 (seed=2026)")
+      (req (and (approx (car ci3) 1.1057291666666667 1e-9)
+                (approx (cdr ci3) 1.5151515151515151 1e-9))
+           "bootstrap exact literal SplitMix64 golden CI95 (seed=9999)")
+      (req (or (not (f64= (car ci1) (car ci3))) (not (f64= (cdr ci1) (cdr ci3))))
+           "bootstrap output changes with seed")
+      (req (and (approx (car strat) 2.0 1e-12) (approx (cdr strat) 2.0 1e-12))
+           "bootstrap strictly stratifies draws within each block")
+      t))
+
+  ;; ---- Canonical Workloads & CLI Parser Checks ----
+
+  (def- check-wl-eq ((w core/Workload) (id str) (arch str) (h i64) (wi i64) (b i64) (steps i64) (sched str)) -> bool
+    (req (and (equal (core/workload-id w) id)
+              (equal (core/workload-arch w) arch)
+              (fx= (core/workload-h w) h)
+              (fx= (core/workload-w w) wi)
+              (fx= (core/workload-b w) b)
+              (fx= (core/workload-steps w) steps)
+              (equal (core/workload-sched w) sched))
+         (cat "canonical workload mismatch for " id)))
+
+  (def- expect-bad-cli ((args StrList) (label str)) -> bool
+    (match (core/parse-args args)
+      ((core/Bad _msg) t)
+      (else (error (cat "bench_abba_core_checks FAIL: expected Bad CLI for " label)))))
+
+  (def- check-cli () -> bool
+    ;; All 6 canonical workload specs pinned exactly
+    (let ((ws (core/canonical-workloads)))
+      (req (fx= (len ws) 6) "exactly 6 canonical workloads")
+      (check-wl-eq (nth 0 ws) "dit_256_b1_dpm25" "dit" 256 256 1 25 "dpm2m")
+      (check-wl-eq (nth 1 ws) "dit_256_b4_dpm25" "dit" 256 256 4 25 "dpm2m")
+      (check-wl-eq (nth 2 ws) "dit_256_b1_ddim50" "dit" 256 256 1 50 "ddim")
+      (check-wl-eq (nth 3 ws) "flux_512_b1_8" "flux" 512 512 1 8 "euler")
+      (check-wl-eq (nth 4 ws) "flux_1024_b1_8" "flux" 1024 1024 1 8 "euler")
+      (check-wl-eq (nth 5 ws) "flux_1024_b1_28" "flux" 1024 1024 1 28 "euler"))
+    ;; All 18 CLI defaults pinned exactly
+    (match (core/parse-args nil)
+      ((core/Run a)
+       (req (equal (core/args-cli a) "ext/ml/diffusion/build/alien-diffusion") "default cli")
+       (req (equal (core/args-dit-dir a) "models/DiT-XL-2-256") "default dit-dir")
+       (req (equal (core/args-flux-dir a) "models/flux.1-lite-8B-alpha") "default flux-dir")
+       (req (equal (core/args-out-json a) "bench/ml/diffusion/results.json") "default out-json")
+       (req (equal (core/args-python a) "python3") "default python")
+       (req (equal (core/args-worker a) "bench/ml/diffusion/bench_abba.py") "default worker")
+       (req (equal (core/args-ldd a) "ldd") "default ldd")
+       (req (fx= (core/args-warmup a) 3) "default warmup")
+       (req (fx= (core/args-iters-per-block a) 10) "default iters-per-block")
+       (req (fx= (core/args-n-boot a) 4000) "default n-boot")
+       (req (fx= (core/args-seed a) 2026) "default seed")
+       (req (fx= (core/args-timeout a) 1800) "default timeout")
+       (req (equal (core/args-only a) "") "default only")
+       (req (core/args-probe-max-autotune a) "default probe-max-autotune ON")
+       (req (not (core/args-measure-w5 a)) "default measure-w5 OFF")
+       (req (not (core/args-no-nvml a)) "default no-nvml OFF")
+       (req (equal (core/args-cond-dir a) "") "default cond-dir")
+       (req (equal (core/args-device-arch a) "NVIDIA A100-SXM4-80GB (PG509-210)") "default device-arch"))
+      (else (error "expected Run for empty args")))
+    ;; Valid overrides + alias --out
+    (match (core/parse-args (list "--out" "/dev/shm/x.json" "--warmup=1" "--iters-per-block" "2"
+                                  "--no-probe-max-autotune" "--measure-w5" "--no-nvml"
+                                  "--only" "dit_256_b1_dpm25,flux_512_b1_8"))
+      ((core/Run a)
+       (req (equal (core/args-out-json a) "/dev/shm/x.json") "--out alias")
+       (req (fx= (core/args-warmup a) 1) "--warmup=1")
+       (req (fx= (core/args-iters-per-block a) 2) "--iters-per-block 2")
+       (req (not (core/args-probe-max-autotune a)) "--no-probe-max-autotune")
+       (req (core/args-measure-w5 a) "--measure-w5")
+       (req (core/args-no-nvml a) "--no-nvml"))
+      (else (error "expected Run for valid overrides")))
+    ;; Valid --help
+    (match (core/parse-args (list "--help")) ((core/Help) t) (else (error "expected Help")))
+    (match (core/parse-args (list "-h")) ((core/Help) t) (else (error "expected Help -h")))
+    ;; Reject malformed, duplicate, overflow, dash-leading, and --help masking errors
+    (expect-bad-cli (list "--bogus") "unknown flag")
+    (expect-bad-cli (list "positional") "positional arg")
+    (expect-bad-cli (list "--") "bare --")
+    (expect-bad-cli (list "-h" "--help") "duplicate -h/--help")
+    (expect-bad-cli (list "--help" "--bogus") "--help with unknown flag")
+    (expect-bad-cli (list "--help" "--warmup" "abc") "--help with bad int")
+    (expect-bad-cli (list "--help=1") "switch with inline value")
+    (expect-bad-cli (list "--measure-w5=true") "--measure-w5 with inline value")
+    (expect-bad-cli (list "--out" "a.json" "--out-json" "b.json") "duplicate --out/--out-json")
+    (expect-bad-cli (list "--probe-max-autotune" "--no-probe-max-autotune") "conflicting probe flags")
+    (expect-bad-cli (list "--warmup" "1" "--warmup" "2") "duplicate --warmup")
+    (expect-bad-cli (list "--cli") "missing value")
+    (expect-bad-cli (list "--cli" "-foo") "dash-leading value")
+    (expect-bad-cli (list "--out-json" "--measure-w5") "option swallowed as value")
+    (expect-bad-cli (list "--warmup" "-1") "negative int")
+    (expect-bad-cli (list "--warmup" "99999999999999999999999") "overflow int")
+    (expect-bad-cli (list "--iters-per-block" "0") "zero iters")
+    (expect-bad-cli (list "--n-boot" "0") "zero n-boot")
+    (expect-bad-cli (list "--timeout" "0") "zero timeout")
+    (expect-bad-cli (list "--only" ",,,") "comma-only --only")
+    (expect-bad-cli (list "--only" "unknown_id") "unknown workload ID")
+    (expect-bad-cli (list "--cli=") "empty inline value")
+    (expect-bad-cli (list "--cli=-dash") "inline dash-leading value")
+    (expect-bad-cli (list "--cli=-dash" "--help") "inline dash-leading value with --help")
+    (expect-bad-cli (list "--out-json" "bad/" "--help") "trailing slash --out-json with --help")
+    (expect-bad-cli (list "--out-json" "a/b/." "--help") "dot leaf --out-json with --help")
+    (expect-bad-cli (list "--out-json" "a/b/.." "--help") "dotdot leaf --out-json with --help")
+    (expect-bad-cli (list "--out-json" "a\nb.json") "LF in --out-json")
+    (expect-bad-cli (list "--out-json" "a\rb.json") "CR in --out-json")
+    (expect-bad-cli (list "--cond-dir" "bad\ndir") "LF in --cond-dir")
+    (expect-bad-cli (list "--device-arch" (cat "bad" (bytes-byte 255))) "invalid UTF-8 --device-arch")
+    (expect-bad-cli (list "--device-arch" (cat "bad" (bytes-byte 255)) "--help") "invalid UTF-8 --device-arch with --help")
+    (expect-bad-cli (list "--worker" (cat "w" (bytes-byte 128))) "invalid UTF-8 --worker")
+    (expect-bad-cli (list "--cli" (cat "c" (bytes-byte 254))) "invalid UTF-8 --cli")
+    ;; valid-out-path-p
+    (req (core/valid-out-path-p "out.json") "valid relative out")
+    (req (core/valid-out-path-p "a/b/out.json") "valid nested out")
+    (req (core/valid-out-path-p "/dev/shm/out.json") "valid abs out")
+    (req (not (core/valid-out-path-p "")) "reject empty out")
+    (req (not (core/valid-out-path-p "dir/")) "reject trailing slash")
+    (req (not (core/valid-out-path-p ".")) "reject .")
+    (req (not (core/valid-out-path-p "..")) "reject ..")
+    (req (not (core/valid-out-path-p "a/b/.")) "reject a/b/.")
+    (req (not (core/valid-out-path-p "a/b/..")) "reject a/b/..")
+    (req (not (core/valid-out-path-p "a\nb.json")) "reject LF in out")
+    (req (not (core/valid-out-path-p "a\rb.json")) "reject CR in out")
+    (req (not (core/valid-out-path-p (cat "a" (bytes-byte 255) ".json"))) "reject invalid UTF-8 in out")
+    t)
+
+  ;; ---- Subprocess Parsers & Strict JSON Rejection ----
+
+  (def- check-parsers () -> bool
+    ;; Alien stdout without trailing newline before \nNVML_SAMPLE_JSON= (Neon L1)
+    (match (core/parse-alien-output "graph_nodes=12572 median_ms=135.86 iters_ms=135.80,135.92,135.86\nNVML_SAMPLE_JSON={\"nvml_peak_gib\":2.16,\"sm_clock_mhz\":1410,\"nvml_samples\":50}\n" t)
+      ((res/Ok b)
+       (req (fx= (core/alienblock-graph-nodes b) 12572) "alien graph_nodes")
+       (req (approx (core/alienblock-median-ms b) 135.86 1e-9) "alien median_ms")
+       (req (fx= (len (core/alienblock-times-ms b)) 3) "alien times len")
+       (req (approx (core/alienblock-nvml-peak-gib b) 2.16 1e-9) "alien nvml gib")
+       (req (fx= (core/alienblock-sm-clock-mhz b) 1410) "alien sm clock"))
+      ((res/Err e) (error (cat "parse-alien-output failed: " e))))
+    ;; Symmetric external NVML_SAMPLE_JSON for PyTorch worker (Opus M1)
+    (match (core/parse-pt-worker-output "PT_WORKER_JSON={\"times_ms\":[120.0,121.0],\"compile_mode\":\"reduce-overhead\",\"compile_ok\":true,\"torch_peak_gib\":2.3,\"flash_sdp\":true}\n\nNVML_SAMPLE_JSON={\"nvml_peak_gib\":2.45,\"sm_clock_mhz\":1200,\"nvml_samples\":33}\n" t)
+      ((res/Ok pb)
+       (req (approx (core/ptblock-nvml-peak-gib pb) 2.45 1e-9) "pt external nvml gib")
+       (req (fx= (core/ptblock-sm-clock-mhz pb) 1200) "pt external nvml sm clock")
+       (req (fx= (core/ptblock-nvml-samples pb) 33) "pt external nvml samples"))
+      ((res/Err e) (error (cat "parse-pt-worker-output external NVML failed: " e))))
+    ;; Missing median_ms -> Err
+    (match (core/parse-alien-output "iters_ms=10.0,20.0\n" nil)
+      ((res/Err _e) t)
+      ((res/Ok _b) (error "expected Err on missing median_ms")))
+    ;; Missing required NVML -> Err (for BOTH Alien and PyTorch worker!)
+    (match (core/parse-alien-output "median_ms=10.0 iters_ms=10.0\n" t)
+      ((res/Err _e) t)
+      ((res/Ok _b) (error "expected Err on missing NVML in Alien output")))
+    (match (core/parse-pt-worker-output "PT_WORKER_JSON={\"times_ms\":[1.0],\"compile_mode\":\"none\",\"compile_ok\":false,\"torch_peak_gib\":1.0,\"flash_sdp\":true}\n" t)
+      ((res/Err _e) t)
+      ((res/Ok _b) (error "expected Err on missing required NVML in PT output")))
+    ;; Zero and negative timings rejected in BOTH Alien and PyTorch worker!
+    (match (core/parse-alien-output "median_ms=10.0 iters_ms=0.0,10.0\n" nil)
+      ((res/Err _e) t)
+      ((res/Ok _b) (error "expected Err on zero iters_ms in Alien output")))
+    (match (core/parse-pt-worker-output "PT_WORKER_JSON={\"times_ms\":[0.0,1.0],\"compile_mode\":\"none\",\"compile_ok\":false,\"torch_peak_gib\":1.0,\"flash_sdp\":true}\n" nil)
+      ((res/Err _e) t)
+      ((res/Ok _b) (error "expected Err on zero times_ms in PT output")))
+    (match (core/parse-pt-worker-output "PT_WORKER_JSON={\"times_ms\":[-1.0,1.0],\"compile_mode\":\"none\",\"compile_ok\":false,\"torch_peak_gib\":1.0,\"flash_sdp\":true}\n" nil)
+      ((res/Err _e) t)
+      ((res/Ok _b) (error "expected Err on negative times_ms in PT output")))
+    ;; Last matching prefixed line wins (not first!) for BOTH NVML_SAMPLE_JSON and PT_WORKER_JSON
+    (match (core/parse-alien-output
+             (cat "NVML_SAMPLE_JSON={\"nvml_peak_gib\":9.99,\"sm_clock_mhz\":100,\"nvml_samples\":1}\n"
+                  "graph_nodes=10 median_ms=50.0 iters_ms=50.0\n"
+                  "NVML_SAMPLE_JSON={\"nvml_peak_gib\":2.16,\"sm_clock_mhz\":1410,\"nvml_samples\":50}\n")
+             t)
+      ((res/Ok b)
+       (req (and (approx (core/alienblock-nvml-peak-gib b) 2.16 1e-9)
+                 (fx= (core/alienblock-sm-clock-mhz b) 1410))
+            "last NVML_SAMPLE_JSON line wins"))
+      ((res/Err e) (error (cat "last-line NVML parse failed: " e))))
+    (match (core/parse-pt-worker-output
+             (cat "PT_WORKER_JSON={\"times_ms\":[999.0],\"compile_mode\":\"none\",\"compile_ok\":false,\"torch_peak_gib\":9.0,\"flash_sdp\":false}\n"
+                  "PT_WORKER_JSON={\"times_ms\":[42.0],\"compile_mode\":\"reduce-overhead\",\"compile_ok\":true,\"torch_peak_gib\":1.5,\"flash_sdp\":true}\n")
+             nil)
+      ((res/Ok pb)
+       (req (and (approx (car (core/ptblock-times-ms pb)) 42.0 1e-9)
+                 (equal (core/ptblock-compile-mode pb) "reduce-overhead")
+                 (core/ptblock-flash-sdp pb))
+            "last PT_WORKER_JSON line wins"))
+      ((res/Err e) (error (cat "last-line PT parse failed: " e))))
+    ;; Duplicate JSON key in PT_WORKER_JSON -> Err
+    (match (core/parse-pt-worker-output "PT_WORKER_JSON={\"times_ms\":[1.0],\"times_ms\":[2.0],\"compile_mode\":\"none\",\"compile_ok\":false,\"torch_peak_gib\":1.0,\"flash_sdp\":true}\n" nil)
+      ((res/Err _e) t)
+      ((res/Ok _b) (error "expected Err on duplicate JSON key")))
+    ;; Overflowing bare int in PT_WORKER_JSON -> Err
+    (match (core/parse-pt-worker-output (cat "PT_WORKER_JSON={\"times_ms\":[1.0],\"compile_mode\":\"none\",\"compile_ok\":false,\"torch_peak_gib\":1.0,\"flash_sdp\":true,\"huge\":" (big-int) "}\n") nil)
+      ((res/Err _e) t)
+      ((res/Ok _b) (error "expected Err on overflowing bare int")))
+    ;; ldd CUDA (both libcu* AND libnv*) & libpython parser
+    (let* ((ldd-txt (cat "\tlinux-vdso.so.1 (0x00007fff)\n"
+                         "\tlibcudart.so.13 => /usr/local/cuda/lib64/libcudart.so.13 (0x7f00)\n"
+                         "\tlibcublasLt.so.13 => /usr/local/cuda/lib64/libcublasLt.so.13 (0x7f01)\n"
+                         "\tlibnvrtc.so.12 => /usr/local/cuda/lib64/libnvrtc.so.12 (0x7f04)\n"
+                         "\tlibpython3.12.so.1.0 => /usr/lib64/libpython3.12.so.1.0 (0x7f02)\n"
+                         "\tlibc.so.6 => /lib64/libc.so.6 (0x7f03)\n"))
+           (cu (core/parse-ldd-cuda-paths ldd-txt))
+           (py (core/parse-ldd-libpython-paths ldd-txt)))
+      (req (fx= (len cu) 3) "ldd found 3 cuda libs (libcu* + libnv*)")
+      (req (equal (nth 0 cu) "/usr/local/cuda/lib64/libcudart.so.13") "ldd cudart path")
+      (req (equal (nth 1 cu) "/usr/local/cuda/lib64/libcublasLt.so.13") "ldd cublasLt path")
+      (req (equal (nth 2 cu) "/usr/local/cuda/lib64/libnvrtc.so.12") "ldd libnvrtc path")
+      (req (fx= (len py) 1) "ldd found 1 libpython")
+      (req (equal (car py) "/usr/lib64/libpython3.12.so.1.0") "ldd libpython path"))
+    t)
+
+  ;; ---- Row Verdict & Shallow-Compact JSON Round-Trip ----
+
+  (def- check-row-and-json () -> bool
+    (let* ((w (car (core/canonical-workloads)))
+           ;; Distinct NVML peaks across ae1/ae2/ac1/ac2/e1/e2/c1/c2 and distinct SM clocks across alien/eager/compile!
+           (ae1 (core/make-alienblock (list 135.8 135.9 135.85) 135.85 12572 2.12 1410 50))
+           (ae2 (core/make-alienblock (list 135.82 135.88 135.86) 135.86 12572 2.22 1410 50))
+           (e1  (core/make-ptblock (list 1150.0 1156.0 1160.0) "none" nil 2.2 t 2.31 1140 50))
+           (e2  (core/make-ptblock (list 1155.0 1158.0 1162.0) "none" nil 2.2 t 2.37 1140 50))
+           (ac1 (core/make-alienblock (list 135.9 135.95 135.94) 135.94 12572 2.16 1410 50))
+           (ac2 (core/make-alienblock (list 135.84 135.86 135.88) 135.86 12572 2.15 1410 50))
+           (c1  (core/make-ptblock (list 145.7 145.8 145.9) "max-autotune" t 2.3 t 2.40 1260 50))
+           (c2  (core/make-ptblock (list 146.0 146.1 146.04) "max-autotune" t 2.3 t 2.49 1260 50))
+           (probe (core/make-compileprobe t 155.54 t 145.96 ""))
+           (row (core/build-workload-row w "max-autotune" probe ae1 e1 e2 ae2 ac1 c1 c2 ac2 500 2026))
+           (w5 (core/build-w5-report 3397386 509044326 (list "libcudart.so.13" "libcublasLt.so.13")
+                                     (core/make-ptfootprint 2411294720 4463992832 15 57)
+                                     9.02 11.54 9.34 80.88))
+           (doc (core/make-resultdoc "NVIDIA PG509-210" "NVIDIA A100-SXM4-80GB (PG509-210)"
+                                     "2.16.0+cu132" "0.43.0" (core/format-protocol 10 3 nil) (list row) w5))
+           (txt (core/format-compact-json doc))
+           (dec (j/decode txt))
+           (proto-nvml (core/format-protocol 10 3 nil))
+           (proto-no-nvml (core/format-protocol 10 3 t))
+           (w5-banner (core/format-w5-summary w5)))
+      (req (equal (core/workloadrow-verdict-compile row) "observed_faster_both_blocks") "verdict observed_faster_both_blocks")
+      (req (approx (core/workloadrow-alien-ms row) 135.89 1e-6) "golden row alien_ms")
+      (req (approx (core/workloadrow-pytorch-eager-ms row) 1157.0 1e-6) "golden row pytorch_eager_ms")
+      (req (approx (core/workloadrow-pytorch-compile-ms row) 145.95 1e-6) "golden row pytorch_compile_ms")
+      (req (approx (core/workloadrow-speedup-vs-eager row) 8.516 1e-6) "golden row speedup_vs_eager")
+      (req (approx (core/workloadrow-speedup-vs-compile row) 1.074 1e-6) "golden row speedup_vs_compile")
+      (req (eq (car dec) 'ok) "compact JSON parses cleanly with strict sjson/decode")
+      (req (fx< (string-find txt "-0.0" 0) 0) "compact JSON has zero -0.0")
+      (req (fx>= (string-find txt "\n  \"workloads\": [\n    {\"id\":\"dit_256_b1_dpm25\"" 0) 0) "compact 1-line workload row")
+      ;; Pin ALL distinct NVML, clock, IQR, graph_nodes, flash_sdp, and observed_faster_eager JSON keys & values!
+      (req (fx>= (string-find txt "\"alien_graph_nodes\":12572," 0) 0) "exact alien_graph_nodes JSON key/val")
+      (req (fx>= (string-find txt "\"alien_nvml_peak_gib\":2.22," 0) 0) "exact alien_nvml_peak_gib max across ae1/ae2/ac1/ac2")
+      (req (fx>= (string-find txt "\"alien_active_sm_clock_mhz\":1410," 0) 0) "exact alien_active_sm_clock_mhz")
+      (req (fx>= (string-find txt "\"pytorch_eager_iqr_ms\":4.25," 0) 0) "exact pytorch_eager_iqr_ms (distinct from compile)")
+      (req (fx>= (string-find txt "\"pytorch_eager_nvml_peak_gib\":2.37," 0) 0) "exact pytorch_eager_nvml_peak_gib")
+      (req (fx>= (string-find txt "\"pytorch_eager_active_sm_clock_mhz\":1140," 0) 0) "exact pytorch_eager_active_sm_clock_mhz")
+      (req (fx>= (string-find txt "\"pytorch_compile_nvml_peak_gib\":2.49," 0) 0) "exact pytorch_compile_nvml_peak_gib max(c1,c2)")
+      (req (fx>= (string-find txt "\"pytorch_compile_active_sm_clock_mhz\":1260," 0) 0) "exact pytorch_compile_active_sm_clock_mhz")
+      (req (fx>= (string-find txt "\"pytorch_flash_sdp_enabled\":true," 0) 0) "exact pytorch_flash_sdp_enabled true")
+      (req (fx>= (string-find txt "\"observed_faster_eager\":true," 0) 0) "exact observed_faster_eager true")
+      (req (fx>= (string-find txt "\n  \"w5_cold_start_and_footprint\": {" 0) 0) "compact 1-line w5 object")
+      (req (fx>= (string-find txt "\"footprint_reduction_excl_cuda_x\":709.8" 0) 0) "golden W5 excl-CUDA reduction")
+      (req (fx>= (string-find txt "\"footprint_reduction_incl_cuda_x\":8.7" 0) 0) "golden W5 incl-CUDA reduction")
+      (req (fx>= (string-find txt "\"cold_start_det_vs_eager_speedup_x\":1.28" 0) 0) "golden W5 det-vs-eager speedup")
+      (req (fx>= (string-find txt "\"cold_start_autotune_vs_compile_speedup_x\":8.66" 0) 0) "golden W5 auto-vs-compile speedup")
+      (req (fx>= (string-find proto-nvml "1 kHz per-process NVML" 0) 0) "protocol mentions 1 kHz NVML when enabled")
+      (req (and (fx< (string-find proto-no-nvml "1 kHz" 0) 0)
+                (fx>= (string-find proto-no-nvml "NVML polling disabled (--no-nvml)" 0) 0))
+           "protocol accurately reflects --no-nvml")
+      (req (fx>= (string-find w5-banner "\n=== W5 Cold-Start & Footprint ===\n  {" 0) 0) "W5 stdout banner matches HEAD^")
+      ;; Verdict & boolean boundary cases (kills block1-only, block2-only, CI>1.0, observed_slower, obs_faster_eager, flash_sdp):
+      ;; 1a) Only block 0 faster (block 0 much faster, block 1 slower -> overall CI > 1.0, NOT both blocks!)
+      (let* ((one-ac1 (core/make-alienblock (list 50.0 51.0 52.0) 51.0 100 2.0 1410 10))
+             (one-ac2 (core/make-alienblock (list 105.0 106.0 107.0) 106.0 100 2.0 1410 10))
+             (one-c1  (core/make-ptblock (list 100.0 101.0 102.0) "reduce-overhead" t 2.2 t 2.3 1200 10))
+             (one-c2  (core/make-ptblock (list 100.0 101.0 102.0) "reduce-overhead" t 2.2 t 2.3 1200 10))
+             (r-one1 (core/build-workload-row w "reduce-overhead" probe ae1 e1 e2 ae2 one-ac1 one-c1 one-c2 one-ac2 500 2026))
+             ;; 1b) Only block 1 faster (block 0 slower, block 1 much faster -> overall CI > 1.0, NOT both blocks!)
+             (r-one2 (core/build-workload-row w "reduce-overhead" probe ae1 e1 e2 ae2 one-ac2 one-c1 one-c2 one-ac1 500 2026))
+             ;; 2) Both blocks faster (medians 100 < 101 in both blocks), BUT wide variance -> CI crosses 1.0!
+             (cr-ac1 (core/make-alienblock (list 90.0 100.0 120.0) 100.0 100 2.0 1410 10))
+             (cr-ac2 (core/make-alienblock (list 90.0 100.0 120.0) 100.0 100 2.0 1410 10))
+             (cr-c1  (core/make-ptblock (list 85.0 101.0 115.0) "reduce-overhead" t 2.2 t 2.3 1200 10))
+             (cr-c2  (core/make-ptblock (list 85.0 101.0 115.0) "reduce-overhead" t 2.2 t 2.3 1200 10))
+             (r-cross (core/build-workload-row w "reduce-overhead" probe ae1 e1 e2 ae2 cr-ac1 cr-c1 cr-c2 cr-ac2 500 2026))
+             ;; 3) PyTorch faster on BOTH eager and compile, with flash_sdp=false -> observed_slower + observed_faster_eager=false + flash_sdp=false!
+             (sl-ae1 (core/make-alienblock (list 200.0 202.0 204.0) 202.0 100 2.0 1410 10))
+             (sl-ae2 (core/make-alienblock (list 206.0 208.0 210.0) 208.0 100 2.0 1410 10))
+             (sl-e1  (core/make-ptblock (list 100.0 102.0 104.0) "none" nil 2.2 nil 2.3 1140 10))
+             (sl-e2  (core/make-ptblock (list 106.0 108.0 110.0) "none" nil 2.2 nil 2.3 1140 10))
+             (sl-ac1 (core/make-alienblock (list 130.0 132.0 134.0) 132.0 100 2.0 1410 10))
+             (sl-ac2 (core/make-alienblock (list 136.0 138.0 140.0) 138.0 100 2.0 1410 10))
+             (sl-c1  (core/make-ptblock (list 100.0 102.0 104.0) "reduce-overhead" t 2.2 nil 2.3 1200 10))
+             (sl-c2  (core/make-ptblock (list 106.0 108.0 110.0) "reduce-overhead" t 2.2 nil 2.3 1200 10))
+             (r-slow (core/build-workload-row w "reduce-overhead" probe sl-ae1 sl-e1 sl-e2 sl-ae2 sl-ac1 sl-c1 sl-c2 sl-ac2 500 2026))
+             (slow-txt (core/format-compact-json
+                         (core/make-resultdoc "dev" "arch" "t" "d" "p" (list r-slow) nil))))
+        (req (and (not (equal (core/workloadrow-verdict-compile r-one1) "observed_faster_both_blocks"))
+                  (equal (core/workloadrow-verdict-compile r-one1) "unresolved_active_wip"))
+             "verdict boundary: only block 0 faster -> unresolved_active_wip")
+        (req (and (not (equal (core/workloadrow-verdict-compile r-one2) "observed_faster_both_blocks"))
+                  (equal (core/workloadrow-verdict-compile r-one2) "unresolved_active_wip"))
+             "verdict boundary: only block 1 faster -> unresolved_active_wip")
+        (req (and (not (equal (core/workloadrow-verdict-compile r-cross) "observed_faster_both_blocks"))
+                  (equal (core/workloadrow-verdict-compile r-cross) "unresolved_active_wip"))
+             "verdict boundary: both blocks faster but CI crosses 1.0 -> unresolved_active_wip")
+        (req (and (not (equal (core/workloadrow-verdict-compile r-slow) "observed_faster_both_blocks"))
+                  (equal (core/workloadrow-verdict-compile r-slow) "observed_slower"))
+             "verdict boundary: PyTorch faster -> observed_slower")
+        (req (fx>= (string-find slow-txt "\"observed_faster_eager\":false," 0) 0)
+             "observed_faster_eager == false when eager is faster")
+        (req (fx>= (string-find slow-txt "\"pytorch_flash_sdp_enabled\":false," 0) 0)
+             "pytorch_flash_sdp_enabled == false serialized accurately"))
+      t))
+
+  (def checks () -> bool
+    (check-rounding-and-negzero)
+    (check-utf8)
+    (check-proc-parsers)
+    (check-selection)
+    (check-bootstrap)
+    (check-cli)
+    (check-parsers)
+    (check-row-and-json)
+    t))

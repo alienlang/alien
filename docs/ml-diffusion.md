@@ -168,8 +168,12 @@ For full architectural contracts, invariants, and proof specifications, see [ALI
 
 ## Gate B True A-B-B-A Benchmark Results (1x NVIDIA A100-SXM4-80GB)
 
-Measured on a single dedicated NVIDIA A100-SXM4-80GB (NVML product name: `NVIDIA PG509-210`) with
-[`bench/ml/diffusion/bench_abba.py`](../bench/ml/diffusion/bench_abba.py): true isolated-subprocess A-B-B-A
+Measured on a single dedicated NVIDIA A100-SXM4-80GB (NVML product name: `NVIDIA PG509-210`). The Gate B
+harness is orchestrated in pure Alien by
+[`bench/ml/diffusion/bench_abba.aln`](../bench/ml/diffusion/bench_abba.aln) and its `--caps none` pure core
+[`bench/ml/diffusion/bench_abba_core.aln`](../bench/ml/diffusion/bench_abba_core.aln) (with
+[`bench/ml/diffusion/bench_abba.py`](../bench/ml/diffusion/bench_abba.py) kept as the minimal
+PyTorch/diffusers rival worker and 1 kHz NVML sampler): true isolated-subprocess A-B-B-A
 order per comparator (`A1 -> B1 -> B2 -> A2`, 10 measured iterations per half-block = 20 total measured
 iterations per arm, warmup 3), identical `.safetensors` initial latent `z0`, stock
 `diffusers.FlowMatchEulerDiscreteScheduler` with `set_timesteps` hoisted outside `run_once()` (only
@@ -241,8 +245,13 @@ workloads:
 # Formal Lean 4 proofs (wired into make verify)
 make verify-diffusion
 
-# Full CPU verification: host UBSan/Valgrind + Pure-Alien Wave 1 & Wave 3 + Lean + 6-case slab diff
+# Full CPU verification: manifest & ABBA harness suites + host UBSan/Valgrind + Pure-Alien Wave 1 & Wave 3 + Lean + 6-case slab diff
 make check-diffusion
+
+# Run Gate B true A-B-B-A benchmark harness (Pure-Alien orchestrator + minimal PyTorch rival worker)
+./build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion bench/ml/diffusion/bench_abba.aln \
+  --cli ext/ml/diffusion/build/alien-diffusion --dit-dir models/DiT-XL-2-256 \
+  --flux-dir models/flux.1-lite-8B-alpha --out-json bench/ml/diffusion/results.json --measure-w5
 
 # GPU build (NVIDIA A100 sm_80 / H100 sm_90a, includes 0-spill PTX check)
 make -C ext/ml/diffusion gpu-all

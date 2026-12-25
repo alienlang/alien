@@ -1,0 +1,1983 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/diffusion/bench_abba.aln -- Pure-Alien Gate B True A-B-B-A Benchmark Runner
+;;; Compiles cleanly with: --strict-types -O2 --verify-ir
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion \
+;;;     bench/ml/diffusion/bench_abba.aln [options]
+;;;
+;;; Security & systems guarantees:
+;;;   - Zero shell interpolation (pure-Alien `--_abba-exec` session launcher, zero `/bin/sh -c` trampoline),
+;;;     zero pgrep/pkill/killall, zero uncaught getcwd (safe in 000/600/444 cwd parent)
+;;;   - Effective X_OK check (sys-eaccess-x-status) on all external binaries
+;;;   - Private FD-relative mode-0700 scratch directories verified by (dev, ino) and registered with watchdog
+;;;   - Bounded child execution in dedicated setsid session with detached Pure-Alien parent-death watchdog
+;;;     (kills -<pgid> + /proc ppid/pgrp/sid/token tree immediately on exit, timeout, SIGINT, SIGTERM, SIGKILL,
+;;;     or external timeout, while timing W5 cold-start strictly around child execution before teardown)
+;;;   - Atomic 0644 --out-json publication with up-front non-symlink/writability precheck, RLIMIT_FSIZE guard,
+;;;     unwind-protect commit-guarded temp cleanup, and trusted single-writer output directory contract
+;;;   - Checked stdout/stderr writes with pure --caps none /proc/self/limits + /proc/self/fdinfo/<fd> guards
+;;; Exit status: 0 success, 1 runtime/I/O error, 2 malformed command line.
+
+(import bench_abba_core :as core)
+(import result :as res)
+(import result_io :as rio)
+
+(type StrList (list str))
+(type EnvList (list str))
+
+;; Strictly typed wrapper over sys-exec's 3-element list (rc out err).
+(struct RawExec (rc i64) (out str) (err str))
+
+(def- exec-raw ((argv StrList)) -> RawExec !exec
+  (let ((r (sys-exec argv "")))
+    (make-rawexec (car r) (cadr r) (car (cddr r)))))
+
+(data WorkerMsg (WorkOk (r RawExec) (elapsed-ns i64)) (WorkErr (msg str)))
+(data ChildMsg
+  (ChildDone (r RawExec) (pgid i64) (pstart i64) (got-x bool) (elapsed-ns i64))
+  (ChildFail (msg str) (pgid i64) (pstart i64)))
+(data WdMsg (WdLine (line str)) (WdEof))
+
+;; ---- Basic helpers ----
+
+(def- regular-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+(def- dir-mode-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 16384))
+
+(def- errno-str ((r i64)) -> str
+  (cat "errno " (str (fx- 0 r))))
+
+(def- trim-nl-end ((s str) (n i64)) -> i64
+  (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10))
+    (trim-nl-end s (fx- n 1))
+    n))
+
+(def- chomp-nls ((s str)) -> str
+  (sub s 0 (trim-nl-end s (len s))))
+
+(def- starts-with ((s str) (pfx str)) -> bool
+  (and (fx>= (len s) (len pfx)) (string-eq-at s 0 pfx)))
+
+(def- ends-with ((s str) (sfx str)) -> bool
+  (let ((ns (len s)) (nf (len sfx)))
+    (and (fx>= ns nf) (string-eq-at s (fx- ns nf) sfx))))
+
+(def- last-byte-idx ((s str) (b i64) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte s i) b) i)
+    (t (last-byte-idx s b (fx- i 1)))))
+
+(def- path-basename ((p str)) -> str
+  (let* ((n (len p))
+         (i (last-byte-idx p 47 (fx- n 1))))
+    (if (fx< i 0) p (sub p (fx+ i 1) n))))
+
+(def- path-dirname ((p str)) -> str
+  (let* ((n (len p))
+         (i (last-byte-idx p 47 (fx- n 1))))
+    (cond
+      ((fx< i 0) ".")
+      ((fx= i 0) "/")
+      (t (sub p 0 i)))))
+
+(def- join-path ((dir str) (rel str)) -> str
+  (if (or (equal dir "") (fx= (byte dir (fx- (len dir) 1)) 47))
+    (cat dir rel)
+    (cat dir "/" rel)))
+
+;; Hex-encode random bytes from sys-random-bytes (zero subprocesses, zero cwd dependency).
+(def- hex-encode-loop ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte raw i))
+           (hi (byte "0123456789abcdef" (fxshr b 4)))
+           (lo (byte "0123456789abcdef" (fxand b 15)))
+           ((s1 !strbuf) (strbuf-push-byte! sb hi))
+           ((s2 !strbuf) (strbuf-push-byte! s1 lo)))
+      (hex-encode-loop raw (fx+ i 1) n s2))))
+
+(def- hex-nibble ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    (t -1)))
+
+(def- hex-decode-into ((hex str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= (fx+ i 1) n)
+    sb
+    (let ((hi (hex-nibble (byte hex i)))
+          (lo (hex-nibble (byte hex (fx+ i 1)))))
+      (if (or (fx< hi 0) (fx< lo 0))
+        sb
+        (hex-decode-into hex (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
+
+(def- rand-hex ((nbytes i64)) -> str !fs-ro
+  (let ((raw (sys-random-bytes nbytes)))
+    (hex-encode-loop raw 0 (len raw) (strbuf-new (fxshl nbytes 1)))))
+
+;; ---- RLIMIT_FSIZE & /proc/self/fdinfo/<fd> Checked Stdout/Stderr (delegated to pure core) ----
+
+;; True on macOS, which has no /proc: its SystemVersion.plist exists and /proc/self is ENOENT.
+(def- macos-p () -> bool !fs-ro
+  (let ((st (fd-fstatat -100 "/System/Library/CoreServices/SystemVersion.plist" 1)))
+    (and (equal (fd-fstatat -100 "/proc/self" 1) -2) (vecp st) (regular-p (at st 3)))))
+
+;; True when RLIMIT_FSIZE admits creating a new file of `size` bytes from offset 0.
+(def- size-admitted ((size i64)) -> bool (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file "/proc/self/limits")))
+    ((res/Ok txt) (core/limit-admits-size txt size))
+    ((res/Err _e) (macos-p))))
+
+;; Check whether writing `nbytes` to open `fd` is safe against SIGXFSZ (153).
+;; Fail-closed on closed/unstatable fd, malformed/unreadable /proc/self/limits (unless macOS),
+;; or malformed/missing /proc/self/fdinfo/<fd> fields.
+(def- fd-admits-write ((fd i64) (nbytes i64)) -> bool (!fs-ro !try)
+  (let ((st (fd-fstat fd)))
+    (cond
+      ((not (vecp st)) nil)
+      ((not (regular-p (at st 3))) t)
+      (t
+       (match (rio/try-result (lambda () -> str (read-file "/proc/self/limits")))
+         ((res/Err _e) (macos-p))
+         ((res/Ok limits)
+          (match (core/parse-fsize-limit limits)
+            ((core/FsizeBad) nil)
+            ((core/FsizeUnlimited) t)
+            ((core/FsizeBytes _lim)
+             (match (rio/try-result (lambda () -> str (read-file (cat "/proc/self/fdinfo/" (str fd)))))
+               ((res/Err _e) nil)
+               ((res/Ok info) (core/fdinfo-admits-write limits info (at st 4) nbytes)))))))))))
+
+;; Checked write to fd (1 = stdout, 2 = stderr) with regular-file RLIMIT_FSIZE/SIGXFSZ guard.
+(def- write-fd-checked ((fd i64) (text str)) -> bool (!fs !try)
+  (let ((n (len text)))
+    (if (not (fd-admits-write fd n))
+      nil
+      (match (rio/try-result (lambda () -> i64 (fd-write-append fd text)))
+        ((res/Ok wrote) (fx= wrote n))
+        ((res/Err _e) nil)))))
+
+(def- say-err ((msg str)) -> bool (!fs !try)
+  (write-fd-checked 2 (cat (chomp-nls msg) "\n")))
+
+(def- say-out ((msg str)) -> bool (!fs !try)
+  (if (write-fd-checked 1 (cat msg "\n"))
+    t
+    (progn
+      (say-err "ERROR: cannot write to standard output")
+      nil)))
+
+;; ---- Environment & Effective X_OK Binary Resolution (ZERO sh -c) ----
+
+(def- get-env ((name str)) -> (? str) (!exec !try)
+  (match (rio/try-result (lambda () -> RawExec (exec-raw (list "/usr/bin/printenv" name))))
+    ((res/Err _e) nil)
+    ((res/Ok r)
+     (if (fx= (rawexec-rc r) 0)
+       (let* ((s (rawexec-out r)) (n (len s)))
+         (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s))
+       nil))))
+
+(def- split-colon-loop ((s str) (i i64) (n i64) (acc StrList)) -> StrList
+  (let ((j (bytes-find-byte s i 58)))
+    (if (fx< j 0)
+      (reverse (cons (sub s i n) acc))
+      (split-colon-loop s (fx+ j 1) n (cons (sub s i j) acc)))))
+
+(def- split-path-env ((s str)) -> StrList
+  (if (fx= (len s) 0) nil (split-colon-loop s 0 (len s) nil)))
+
+;; Effective X_OK check: prefers sys-eaccess-x-status (faccessat2 AT_EACCESS); falls back to test -x on ENOSYS/EPERM.
+(def- eaccess-x-p ((path str)) -> bool (!fs-ro !exec !try)
+  (let ((st (sys-stat path)))
+    (if (or (null st) (not (regular-p (nth 2 st))))
+      nil
+      (let ((es (sys-eaccess-x-status path)))
+        (cond
+          ((fx= es 1) t)
+          ((fx= es 0) nil)
+          (t (match (rio/try-result (lambda () -> RawExec (exec-raw (list "/usr/bin/test" "-x" path))))
+               ((res/Ok r) (fx= (rawexec-rc r) 0))
+               ((res/Err _e) nil))))))))
+
+(def- find-in-path ((name str) (dirs StrList)) -> (? str) (!fs-ro !exec !try)
+  (if (null dirs)
+    nil
+    (let* ((d (car dirs))
+           (cand (join-path (if (equal d "") "." d) name)))
+      (if (eaccess-x-p cand) cand (find-in-path name (cdr dirs))))))
+
+;; Resolve an external binary and verify effective X_OK regular file.
+(def- resolve-exec-bin ((spec str)) -> (? str) (!fs-ro !exec !try)
+  (cond
+    ((or (equal spec "") (fx>= (bytes-find-byte spec 0 0) 0)) nil)
+    ((fx>= (bytes-find-byte spec 0 47) 0)
+     (if (eaccess-x-p spec) spec nil))
+    (t
+     (let* ((pv (get-env "PATH"))
+            (dirs (split-path-env (if (or (null pv) (equal pv "")) "/usr/bin:/bin:/usr/local/bin" pv))))
+       (find-in-path spec dirs)))))
+
+(def- require-exec-bin ((label str) (spec str)) -> str (!fs-ro !exec !try)
+  (let ((hit (resolve-exec-bin spec)))
+    (if (null hit)
+      (error (cat "ERROR: " label " is not an executable file: " spec))
+      hit)))
+
+;; ---- FD-Relative Private Mode-0700 Scratch Directory (unsearchable cwd parent safe!) ----
+
+(def- same-dev-ino ((fd i64) (pfd i64) (name str)) -> bool !fs-ro
+  (let ((a (fd-fstat fd)) (b (fd-fstatat pfd name 1)))
+    (and (vecp a) (vecp b) (= (at a 0) (at b 0)) (= (at a 1) (at b 1)))))
+
+;; Recursively unlink all entries inside an open directory descriptor without following symlinks.
+(def- rm-entries-fd ((dfd i64) (names StrList)) -> bool !fs
+  (if (null names)
+    t
+    (let ((nm (car names)))
+      (if (or (equal nm ".") (equal nm ".."))
+        (rm-entries-fd dfd (cdr names))
+        (let ((st (fd-fstatat dfd nm 1)))
+          (if (and (vecp st) (dir-mode-p (at st 3)))
+            (let ((subfd (fd-openat dfd nm 576 0)))
+              (if (fx>= subfd 0)
+                (unwind-protect
+                  (let ((sub-names (fd-readdir subfd)))
+                    (if (not (fixnump sub-names)) (rm-entries-fd subfd sub-names) nil))
+                  (fd-close subfd))
+                nil)
+              (fd-unlinkat dfd nm 512))
+            (fd-unlinkat dfd nm 0))
+          (rm-entries-fd dfd (cdr names)))))))
+
+(struct PrivDir (pfd i64) (dfd i64) (name str) (path str) (dev int) (ino int))
+
+(def- create-priv-dir-try ((base str) (pfd i64) (pfx str) (tries i64)) -> PrivDir !fs
+  (if (fx<= tries 0)
+    (error (cat "ERROR: cannot create private 0700 directory under " base))
+    (let* ((name (cat pfx "." (rand-hex 12)))
+           (rc (fd-mkdirat pfd name 448)))
+      (cond
+        ((fx= rc -17) (create-priv-dir-try base pfd pfx (fx- tries 1)))
+        ((fx< rc 0) (error (cat "ERROR: cannot mkdir private temp dir in " base " (" (errno-str rc) ")")))
+        (t
+         (let ((dfd (fd-openat pfd name 576 0)))
+           (if (fx< dfd 0)
+             (error (cat "ERROR: cannot open private temp dir in " base " (" (errno-str dfd) ")"))
+             (let ((st (fd-fstat dfd)))
+               (if (and (vecp st) (dir-mode-p (at st 3))
+                        (fx= (fxand (at st 3) 63) 0)
+                        (same-dev-ino dfd pfd name))
+                 (make-privdir pfd dfd name (join-path base name) (at st 0) (at st 1))
+                 (progn
+                   (fd-close dfd)
+                   (error (cat "ERROR: private temp dir failed (dev,ino)/0700 verification in " base))))))))))))
+
+(def- cleanup-priv-dir ((pd PrivDir)) -> bool !fs
+  (let ((pfd (privdir-pfd pd)) (dfd (privdir-dfd pd)) (name (privdir-name pd)))
+    (unwind-protect
+      (progn
+        (let ((entries (fd-readdir dfd)))
+          (if (not (fixnump entries)) (rm-entries-fd dfd entries) nil))
+        (if (same-dev-ino dfd pfd name) (fd-unlinkat pfd name 512) 0)
+        t)
+      (progn (fd-close dfd) (fd-close pfd)))))
+
+;; Remove a tracked private directory by path ONLY if its live (dev, ino) still matches what was registered.
+(def- cleanup-tracked-dir! ((path str) (dev int) (ino int)) -> bool (!fs !try)
+  (let* ((parent (path-dirname path))
+         (leaf (path-basename path))
+         (pfd (fd-open parent 576 0)))
+    (if (fx< pfd 0)
+      nil
+      (unwind-protect
+        (let ((dfd (fd-openat pfd leaf 576 0)))
+          (if (fx< dfd 0)
+            nil
+            (unwind-protect
+              (let ((st (fd-fstat dfd)))
+                (if (and (vecp st) (dir-mode-p (at st 3)) (= (at st 0) dev) (= (at st 1) ino)
+                         (same-dev-ino dfd pfd leaf))
+                  (progn
+                    (let ((entries (fd-readdir dfd)))
+                      (if (not (fixnump entries)) (rm-entries-fd dfd entries) nil))
+                    (if (same-dev-ino dfd pfd leaf) (fd-unlinkat pfd leaf 512) 0)
+                    t)
+                  nil))
+              (fd-close dfd))))
+        (fd-close pfd)))))
+
+;; ---- Bounded Child Execution with setsid, Detached Parent-Death Watchdog & /proc Teardown ----
+
+(struct ProcInfo (pid i64) (ppid i64) (pgrp i64) (sid i64) (start i64) (dead bool))
+(type ProcList (list ProcInfo))
+
+(def- split-ws-loop ((s str) (i i64) (n i64) (acc StrList)) -> StrList
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((or (fx= (byte s i) 32) (fx= (byte s i) 10) (fx= (byte s i) 9))
+     (split-ws-loop s (fx+ i 1) n acc))
+    (t
+     (let* ((j1 (bytes-find-byte s i 32))
+            (j2 (bytes-find-byte s i 10))
+            (j (cond ((and (fx>= j1 0) (fx>= j2 0)) (if (fx< j1 j2) j1 j2))
+                     ((fx>= j1 0) j1)
+                     ((fx>= j2 0) j2)
+                     (t n))))
+       (split-ws-loop s (fx+ j 1) n (cons (sub s i j) acc))))))
+
+(def- digits-only-p ((s str) (i i64) (n i64)) -> bool
+  (or (fx>= i n) (let ((b (byte s i))) (and (fx>= b 48) (fx<= b 57) (digits-only-p s (fx+ i 1) n)))))
+
+(def- parse-proc-stat ((txt str)) -> (? ProcInfo)
+  (let* ((n (len txt))
+         (rp (last-byte-idx txt 41 (fx- n 1))))
+    (if (fx< rp 2)
+      nil
+      (let* ((lp (bytes-find-byte txt 0 40))
+             (pid-s (if (fx> lp 1) (sub txt 0 (fx- lp 1)) ""))
+             (rest (split-ws-loop txt (fx+ rp 1) n nil)))
+        (if (or (equal pid-s "") (not (digits-only-p pid-s 0 (len pid-s))) (fx< (len rest) 20))
+          nil
+          (let ((state (car rest))
+                (ppid-s (nth 1 rest))
+                (pgrp-s (nth 2 rest))
+                (sid-s (nth 3 rest))
+                (start-s (nth 19 rest)))
+            (if (and (digits-only-p ppid-s 0 (len ppid-s))
+                     (digits-only-p pgrp-s 0 (len pgrp-s))
+                     (digits-only-p sid-s 0 (len sid-s))
+                     (digits-only-p start-s 0 (len start-s)))
+              (make-procinfo (int pid-s) (int ppid-s) (int pgrp-s) (int sid-s) (int start-s)
+                             (or (equal state "Z") (equal state "X") (equal state "x")))
+              nil)))))))
+
+(def- read-proc-file-cap ((path str) (cap i64)) -> str (!fs !try)
+  (let ((fd (fd-open path 128 0)))
+    (if (fx< fd 0)
+      ""
+      (match (rio/try-result (lambda () -> str (unwind-protect (fd-pread fd cap 0) (fd-close fd))))
+        ((res/Ok s) s)
+        ((res/Err _e) "")))))
+
+(def- get-proc-info ((pid i64)) -> (? ProcInfo) (!fs !try)
+  (if (fx<= pid 0) nil (parse-proc-stat (read-proc-file-cap (cat "/proc/" (str pid) "/stat") 4096))))
+
+(def- self-proc-info () -> ProcInfo (!fs !try)
+  (let ((p (parse-proc-stat (read-proc-file-cap "/proc/self/stat" 4096))))
+    (if (null p) (make-procinfo 0 0 0 0 0 nil) p)))
+
+(def- proc-alive-p ((p ProcInfo)) -> bool (!fs !try)
+  (let ((now (get-proc-info (procinfo-pid p))))
+    (and (not (null now)) (fx= (procinfo-start now) (procinfo-start p)) (not (procinfo-dead now)))))
+
+;; Exact NUL-delimited environment entry check in /proc/<pid>/environ.
+(def- env-has-entry-from ((env-bytes str) (needle str) (from i64)) -> bool
+  (let ((p (string-find env-bytes needle from)))
+    (if (fx< p 0)
+      nil
+      (let* ((end (fx+ p (len needle)))
+             (ok-l (or (fx= p 0) (fx= (byte env-bytes (fx- p 1)) 0)))
+             (ok-r (or (fx= end (len env-bytes)) (fx= (byte env-bytes end) 0))))
+        (if (and ok-l ok-r) t (env-has-entry-from env-bytes needle (fx+ p 1)))))))
+
+(def- proc-has-token ((pid i64) (needle str)) -> bool (!fs !try)
+  (if (equal needle "")
+    nil
+    (let ((eb (read-proc-file-cap (cat "/proc/" (str pid) "/environ") 262144)))
+      (if (fx= (len eb) 0) nil (env-has-entry-from eb needle 0)))))
+
+(def- collect-proc-rows ((names StrList) (me i64) (excl i64) (acc ProcList)) -> ProcList (!fs !try)
+  (if (null names)
+    acc
+    (let ((nm (car names)))
+      (if (and (fx> (len nm) 0) (fx<= (len nm) 9) (digits-only-p nm 0 (len nm)))
+        (let ((pid (int nm)))
+          (if (or (fx= pid me) (and (fx> excl 0) (fx= pid excl)))
+            (collect-proc-rows (cdr names) me excl acc)
+            (let ((pi (get-proc-info pid)))
+              (collect-proc-rows (cdr names) me excl (if (null pi) acc (cons pi acc))))))
+        (collect-proc-rows (cdr names) me excl acc)))))
+
+;; Match process identity strictly by BOTH pid AND starttime (field 22 of /proc/<pid>/stat).
+(def- proc-in-list-exact ((p ProcInfo) (ps ProcList)) -> bool
+  (cond
+    ((null ps) nil)
+    ((and (fx= (procinfo-pid p) (procinfo-pid (car ps)))
+          (fx= (procinfo-start p) (procinfo-start (car ps))))
+     t)
+    (t (proc-in-list-exact p (cdr ps)))))
+
+(def- find-proc-in-rows ((pid i64) (rows ProcList)) -> (? ProcInfo)
+  (cond
+    ((null rows) nil)
+    ((fx= pid (procinfo-pid (car rows))) (car rows))
+    (t (find-proc-in-rows pid (cdr rows)))))
+
+(def- union-procs ((xs ProcList) (ys ProcList)) -> ProcList
+  (cond
+    ((null xs) ys)
+    ((proc-in-list-exact (car xs) ys) (union-procs (cdr xs) ys))
+    (t (union-procs (cdr xs) (cons (car xs) ys)))))
+
+;; Re-verify that p's exact (pid, starttime) is still present in /proc (live or zombie, still
+;; pinning its pid/pgrp/sid in the kernel) and return its refreshed ProcInfo, or nil if reaped/recycled.
+(def- proc-present-now ((p ProcInfo)) -> (? ProcInfo) (!fs !try)
+  (let ((cur (get-proc-info (procinfo-pid p))))
+    (if (and (not (null cur)) (fx= (procinfo-start cur) (procinfo-start p)))
+      cur
+      nil)))
+
+;; Keep ONLY roots whose exact (pid, starttime) is currently present in /proc (never establishing new
+;; ownership from a missing/reaped root's numeric PGID/SID alone), refreshing each kept root's live
+;; ProcInfo and recording any observed PID reuse in `reused`.
+(def- resolve-present-roots ((roots ProcList) (rows ProcList) (reused (map i64 bool))
+                             (acc ProcList)) -> (pair ProcList (map i64 bool)) (!fs !try)
+  (if (null roots)
+    (cons (reverse acc) reused)
+    (let* ((r (car roots))
+           (rpid (procinfo-pid r))
+           (rstart (procinfo-start r))
+           (in-snap (find-proc-in-rows rpid rows))
+           (snap-reused (and (not (null in-snap)) (not (fx= (procinfo-start in-snap) rstart))))
+           (live-now (if snap-reused nil (get-proc-info rpid)))
+           (now-reused (and (not (null live-now)) (not (fx= (procinfo-start live-now) rstart)))))
+      (cond
+        ((or snap-reused now-reused)
+         (resolve-present-roots (cdr roots) rows (put reused rpid t) acc))
+        ((and (not (null live-now)) (fx= (procinfo-start live-now) rstart))
+         (resolve-present-roots (cdr roots) rows reused (cons live-now acc)))
+        (t
+         (resolve-present-roots (cdr roots) rows reused acc))))))
+
+;; Record any PID from unpruned owned-roots that now appears in `rows` with a different starttime.
+(def- record-reused-owned ((owned ProcList) (rows ProcList) (reused (map i64 bool))) -> (map i64 bool)
+  (if (null owned)
+    reused
+    (let* ((r (car owned))
+           (rpid (procinfo-pid r))
+           (cur (find-proc-in-rows rpid rows)))
+      (if (and (not (null cur)) (not (fx= (procinfo-start cur) (procinfo-start r))))
+        (record-reused-owned (cdr owned) rows (put reused rpid t))
+        (record-reused-owned (cdr owned) rows reused)))))
+
+;; True iff p belongs to any currently-present root by ppid, pgrp, OR sid (never matching our own pgrp/sid).
+(def- belongs-to-any ((p ProcInfo) (roots ProcList) (min-start i64) (my-pgrp i64) (my-sid i64)) -> bool
+  (if (null roots)
+    nil
+    (let* ((r (car roots))
+           (rpid (procinfo-pid r))
+           (rpgrp (procinfo-pgrp r))
+           (rsid (procinfo-sid r))
+           (pstart (procinfo-start p))
+           (matched
+             (or (and (fx>= pstart (procinfo-start r)) (fx= (procinfo-ppid p) rpid))
+                 (and (fx>= pstart min-start)
+                      (or (and (fx> rpid 1) (not (fx= rpid my-pgrp)) (fx= (procinfo-pgrp p) rpid))
+                          (and (fx> rpid 1) (not (fx= rpid my-sid)) (fx= (procinfo-sid p) rpid))
+                          (and (fx> rpgrp 1) (not (fx= rpgrp my-pgrp)) (fx= (procinfo-pgrp p) rpgrp))
+                          (and (fx> rsid 1) (not (fx= rsid my-sid)) (fx= (procinfo-sid p) rsid)))))))
+      (if matched t (belongs-to-any p (cdr roots) min-start my-pgrp my-sid)))))
+
+(def- grow-tree-step ((todo ProcList) (found ProcList) (left ProcList) (pre-kids ProcList)
+                      (min-start i64) (my-pgrp i64) (my-sid i64)) -> (pair ProcList ProcList) (!fs !try)
+  (cond
+    ((null todo) (cons found left))
+    ((or (proc-in-list-exact (car todo) found) (proc-in-list-exact (car todo) pre-kids))
+     (grow-tree-step (cdr todo) found left pre-kids min-start my-pgrp my-sid))
+    ((belongs-to-any (car todo) found min-start my-pgrp my-sid)
+     (let ((now (proc-present-now (car todo))))
+       (if (null now)
+         (grow-tree-step (cdr todo) found left pre-kids min-start my-pgrp my-sid)
+         (grow-tree-step (cdr todo) (cons now found) left pre-kids min-start my-pgrp my-sid))))
+    (t (grow-tree-step (cdr todo) found (cons (car todo) left) pre-kids min-start my-pgrp my-sid))))
+
+(def- close-proc-tree ((todo ProcList) (found ProcList) (pre-kids ProcList)
+                       (min-start i64) (my-pgrp i64) (my-sid i64)) -> ProcList (!fs !try)
+  (let* ((step (grow-tree-step todo found nil pre-kids min-start my-pgrp my-sid))
+         (grown (car step)))
+    (if (fx= (len grown) (len found))
+      grown
+      (close-proc-tree (cdr step) grown pre-kids min-start my-pgrp my-sid))))
+
+;; Direct children of parent-pid spawned at or after min-start, excluding pre-existing children from before exec.
+(def- filter-direct ((rows ProcList) (parent-pid i64) (min-start i64) (pre-kids ProcList)
+                     (want-dead bool) (acc ProcList)) -> ProcList
+  (if (null rows)
+    acc
+    (let ((p (car rows)))
+      (if (and (fx= (procinfo-ppid p) parent-pid)
+               (fx>= (procinfo-start p) min-start)
+               (eq (procinfo-dead p) want-dead)
+               (not (proc-in-list-exact p pre-kids)))
+        (filter-direct (cdr rows) parent-pid min-start pre-kids want-dead (cons p acc))
+        (filter-direct (cdr rows) parent-pid min-start pre-kids want-dead acc)))))
+
+;; Snapshot any direct children that already existed before bench_abba launched workers (e.g. `sleep 60 & exec bench_abba`).
+(def- snapshot-pre-kids ((me ProcInfo)) -> ProcList (!fs !try)
+  (let ((entries (sys-readdir-result "/proc"))
+        (mypid (procinfo-pid me)))
+    (if (or (fixnump entries) (fx<= mypid 0))
+      nil
+      (let ((rows (collect-proc-rows entries mypid 0 nil)))
+        (append (filter-direct rows mypid 0 nil nil nil)
+                (filter-direct rows mypid 0 nil t nil))))))
+
+(def- filter-token-live ((rows ProcList) (min-start i64) (needle1 str) (needle2 str) (acc ProcList)) -> ProcList (!fs !try)
+  (if (null rows)
+    acc
+    (let ((p (car rows)))
+      (if (and (not (procinfo-dead p))
+               (fx>= (procinfo-start p) min-start)
+               (or (proc-has-token (procinfo-pid p) needle1)
+                   (proc-has-token (procinfo-pid p) needle2)))
+        (filter-token-live (cdr rows) min-start needle1 needle2 (cons p acc))
+        (filter-token-live (cdr rows) min-start needle1 needle2 acc)))))
+
+(def- filter-live-verified ((ps ProcList) (acc StrList)) -> StrList (!fs !try)
+  (if (null ps)
+    acc
+    (let* ((p (car ps))
+           (pid (procinfo-pid p))
+           (now (get-proc-info pid)))
+      (if (and (fx> pid 1) (not (null now)) (fx= (procinfo-start now) (procinfo-start p)) (not (procinfo-dead now)))
+        (filter-live-verified (cdr ps) (cons (str pid) acc))
+        (filter-live-verified (cdr ps) acc)))))
+
+;; Send canonical POSIX signal (`kill -s TERM --` / `kill -s KILL --`) to verified live PIDs (ZERO pkill!).
+(def- signal-procs! ((kill-bin str) (sig str) (ps ProcList)) -> bool (!fs !exec !try)
+  (let ((pids (filter-live-verified ps nil)))
+    (if (null pids)
+      nil
+      (progn
+        (rio/try-result (lambda () -> RawExec (exec-raw (append (list kill-bin "-s" sig "--") pids))))
+        t))))
+
+;; Send signal to a dedicated process group (-<pgid>), NEVER signalling our own pgrp or pid <= 1.
+;; Returns t iff kill succeeded (at least one process existed in -<pgid>).
+(def- signal-pgrp! ((kill-bin str) (sig str) (pgid i64) (my-pid i64) (my-pgrp i64)) -> bool (!exec !try)
+  (if (or (fx<= pgid 1) (fx= pgid my-pid) (fx= pgid my-pgrp))
+    nil
+    (match (rio/try-result (lambda () -> RawExec (exec-raw (list kill-bin "-s" sig "--" (cat "-" (str pgid))))))
+      ((res/Ok r) (fx= (rawexec-rc r) 0))
+      ((res/Err _e) nil))))
+
+;; Park the calling actor for ms milliseconds without consuming queued mailbox messages.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Identity-checked process-group SIGKILL: sends `kill -s KILL -- -<pgid>` ONLY when `/proc/<pgid>/stat`
+;; is currently present with exact `(pid, starttime)` in `owned-roots` (live or unreaped zombie pinning its PGID).
+;; Retries only while the exact same leader remains LIVE (never signalling an absent/recycled leader or looping on zombies!).
+(def- kill-pgrp-fast! ((kill-bin str) (pgid i64) (owned-roots ProcList)
+                       (my-pid i64) (my-pgrp i64) (tries i64)) -> bool (!fs !exec !try !actors)
+  (if (or (fx<= tries 0) (fx<= pgid 1) (fx= pgid my-pid) (fx= pgid my-pgrp))
+    t
+    (let ((cur (get-proc-info pgid)))
+      (cond
+        ((or (null cur) (not (proc-in-list-exact cur owned-roots))) t)
+        ((not (signal-pgrp! kill-bin "KILL" pgid my-pid my-pgrp)) t)
+        ((or (procinfo-dead cur) (fx<= tries 1)) t)
+        (t
+         (progn
+           (sleep-ms 15)
+           (kill-pgrp-fast! kill-bin pgid owned-roots my-pid my-pgrp (fx- tries 1))))))))
+
+;; Verify pgid is currently present in /proc (live or unreaped zombie still pinning its pid/pgrp/sid)
+;; with exact (pid, starttime) in unpruned owned-roots. NEVER returns true when /proc/<pgid>/stat is absent!
+(def- pgid-safe-p ((pgid i64) (me ProcInfo) (owned-roots ProcList) (reused (map i64 bool))) -> bool (!fs !try)
+  (if (or (fx<= pgid 1) (fx= pgid (procinfo-pid me)) (fx= pgid (procinfo-pgrp me)) (has reused pgid))
+    nil
+    (let ((cur (get-proc-info pgid)))
+      (and (not (null cur)) (proc-in-list-exact cur owned-roots)))))
+
+;; Collect unique non-self process groups from verified LIVE ProcList members still in that pgrp and signal each -<pgrp>.
+;; Because Linux forbids reusing pgrp g while any member p is alive in g, verifying exact (pid, starttime, pgrp) prevents reuse.
+(def- signal-tree-pgrps! ((kill-bin str) (sig str) (ps ProcList) (my-pid i64) (my-pgrp i64)
+                          (done (map i64 bool))) -> bool (!fs !exec !try)
+  (if (null ps)
+    t
+    (let* ((p (car ps))
+           (g (procinfo-pgrp p))
+           (now (get-proc-info (procinfo-pid p)))
+           (still-in-g (and (not (null now))
+                            (fx= (procinfo-start now) (procinfo-start p))
+                            (not (procinfo-dead now))
+                            (fx= (procinfo-pgrp now) g))))
+      (if (or (fx<= g 1) (fx= g my-pid) (fx= g my-pgrp) (has done g) (not still-in-g))
+        (signal-tree-pgrps! kill-bin sig (cdr ps) my-pid my-pgrp done)
+        (progn
+          (signal-pgrp! kill-bin sig g my-pid my-pgrp)
+          (signal-tree-pgrps! kill-bin sig (cdr ps) my-pid my-pgrp (put done g t)))))))
+
+(struct ScanRes
+  (dir-live ProcList)
+  (dir-zomb ProcList)
+  (targets ProcList)
+  (next-roots ProcList)
+  (next-owned ProcList)
+  (reused (map i64 bool)))
+
+;; Snapshot /proc and find all currently present processes belonging to this child run (by token +
+;; live ppid/pgrp/sid closure). Missing/reaped roots are dropped BEFORE closure so a dead root's
+;; numeric PGID/SID can NEVER claim a recycled process group, while already-verified live descendants
+;; stay owned and original (pid, starttime) records are retained in next-owned alongside reused PIDs.
+(def- scan-run-targets ((me ProcInfo) (wd-pid i64) (pre-kids ProcList) (needle1 str) (needle2 str)
+                        (seen-roots ProcList) (owned-roots ProcList)
+                        (reused (map i64 bool))) -> ScanRes (!fs !try)
+  (let ((entries (sys-readdir-result "/proc")))
+    (if (fixnump entries)
+      (make-scanres nil nil nil nil owned-roots reused)
+      (let* ((mypid (procinfo-pid me))
+             (mypgrp (procinfo-pgrp me))
+             (mysid (procinfo-sid me))
+             (mystart (procinfo-start me))
+             (rows (collect-proc-rows entries mypid wd-pid nil))
+             (dir-live (filter-direct rows mypid mystart pre-kids nil nil))
+             (dir-zomb (filter-direct rows mypid mystart pre-kids t nil))
+             (tok-live (filter-token-live rows mystart needle1 needle2 nil))
+             (fresh-roots (union-procs dir-live (union-procs dir-zomb tok-live)))
+             (pr1 (resolve-present-roots (union-procs seen-roots fresh-roots) rows reused nil))
+             (live-roots (car pr1))
+             (reused1 (record-reused-owned owned-roots rows (cdr pr1)))
+             (closed (close-proc-tree rows live-roots pre-kids mystart mypgrp mysid))
+             (next-owned (union-procs owned-roots (union-procs fresh-roots closed))))
+        (make-scanres dir-live dir-zomb closed closed next-owned reused1)))))
+
+;; Tear down all live processes in the child's tree/session/pgrp/token group.
+(def- teardown-run! ((kill-bin str) (me ProcInfo) (wd-pid i64) (pre-kids ProcList) (needle1 str) (needle2 str)
+                     (seen-roots ProcList) (owned-roots ProcList) (reused (map i64 bool))
+                     (pgid i64) (grace bool)) -> bool (!fs !exec !try !actors)
+  (let* ((mypid (procinfo-pid me))
+         (mypgrp (procinfo-pgrp me))
+         (snap (scan-run-targets me wd-pid pre-kids needle1 needle2 seen-roots owned-roots reused))
+         (targets (scanres-targets snap))
+         (live-roots (scanres-next-roots snap))
+         (owned1 (scanres-next-owned snap))
+         (reused1 (scanres-reused snap))
+         (pg-ok (pgid-safe-p pgid me owned1 reused1)))
+    (if grace
+      (progn
+        (if pg-ok (signal-pgrp! kill-bin "TERM" pgid mypid mypgrp) nil)
+        (signal-tree-pgrps! kill-bin "TERM" targets mypid mypgrp (map))
+        (signal-procs! kill-bin "TERM" targets)
+        (sleep-ms 150)
+        (let* ((snap2 (scan-run-targets me wd-pid pre-kids needle1 needle2 live-roots owned1 reused1))
+               (t2 (scanres-targets snap2))
+               (owned2 (scanres-next-owned snap2))
+               (reused2 (scanres-reused snap2)))
+          (if (pgid-safe-p pgid me owned2 reused2) (kill-pgrp-fast! kill-bin pgid owned2 mypid mypgrp 20) nil)
+          (signal-tree-pgrps! kill-bin "KILL" t2 mypid mypgrp (map))
+          (signal-procs! kill-bin "KILL" t2)))
+      (progn
+        (if pg-ok (kill-pgrp-fast! kill-bin pgid owned1 mypid mypgrp 20) nil)
+        (signal-tree-pgrps! kill-bin "KILL" targets mypid mypgrp (map))
+        (signal-procs! kill-bin "KILL" targets)))))
+
+;; ---- Detached Pure-Alien Parent-Death Watchdog ----
+
+(struct TrackedDir (path str) (dev int) (ino int))
+(struct Watchdog (handle i64) (pid i64) (run-tok str))
+
+(def- wd-send-sync! ((wd Watchdog) (line str)) -> bool (!exec !try)
+  (let ((h (watchdog-handle wd)))
+    (if (fx< h 0)
+      nil
+      (match (rio/try-result (lambda () -> bool
+               (progn (proc-write h (cat line "\n")) (not (null (proc-read-line h))))))
+        ((res/Ok ok) ok)
+        ((res/Err _e) nil)))))
+
+(def- wd-send-async! ((wd Watchdog) (line str)) -> bool (!exec !try)
+  (let ((h (watchdog-handle wd)))
+    (if (fx< h 0)
+      nil
+      (match (rio/try-result (lambda () -> bool (progn (proc-write h (cat line "\n")) t)))
+        ((res/Ok ok) ok)
+        ((res/Err _e) nil)))))
+
+(def- wd-stdin-reader ((target (pid WdMsg))) -> bool (!io !try !actors)
+  (match (rio/try-result (lambda () -> (? str) (read-line)))
+    ((res/Ok line)
+     (if (null line)
+       (progn (send target (WdEof)) t)
+       (progn (send target (WdLine line)) (wd-stdin-reader target))))
+    ((res/Err _e) (send target (WdEof)) t)))
+
+(def- wd-wait-dead ((p ProcInfo) (tries i64)) -> bool (!fs !try !actors)
+  (if (or (fx<= tries 0) (not (proc-alive-p p)))
+    t
+    (progn (sleep-ms 25) (wd-wait-dead p (fx- tries 1)))))
+
+(def- wd-kill-pgids! ((kill-bin str) (pgids ProcList) (me ProcInfo)
+                      (reused (map i64 bool))) -> (map i64 bool) (!fs !exec !try !actors)
+  (if (null pgids)
+    reused
+    (let* ((p (car pgids))
+           (pid (procinfo-pid p))
+           (cur (get-proc-info pid)))
+      (cond
+        ((null cur)
+         (wd-kill-pgids! kill-bin (cdr pgids) me reused))
+        ((fx= (procinfo-start cur) (procinfo-start p))
+         (kill-pgrp-fast! kill-bin pid (list p) (procinfo-pid me) (procinfo-pgrp me) 15)
+         (wd-kill-pgids! kill-bin (cdr pgids) me reused))
+        (t
+         (wd-kill-pgids! kill-bin (cdr pgids) me (put reused pid t)))))))
+
+(def- wd-sweep-loop ((kill-bin str) (me ProcInfo) (runner-start i64)
+                     (tok-env str) (run-env str) (reg-pgids ProcList)
+                     (seen-roots ProcList) (owned-roots ProcList)
+                     (reused (map i64 bool)) (tries i64)) -> bool (!fs !exec !try !actors)
+  (if (fx<= tries 0)
+    t
+    (let* ((mypid (procinfo-pid me))
+           (mypgrp (procinfo-pgrp me))
+           (mysid (procinfo-sid me))
+           (entries (sys-readdir-result "/proc"))
+           (rows (if (fixnump entries) nil (collect-proc-rows entries mypid 0 nil)))
+           (pr-pg (resolve-present-roots reg-pgids rows reused nil))
+           (live-pgids (car pr-pg))
+           (reused1 (cdr pr-pg))
+           (tok-live (filter-token-live rows runner-start tok-env run-env nil))
+           (pr-sr (resolve-present-roots (union-procs seen-roots tok-live) rows reused1 nil))
+           (live-seen (car pr-sr))
+           (reused2 (record-reused-owned owned-roots rows (cdr pr-sr)))
+           (roots (union-procs live-pgids live-seen))
+           (targets (close-proc-tree rows roots nil runner-start mypgrp mysid))
+           (next-owned (union-procs owned-roots (union-procs tok-live targets)))
+           (reused3 (wd-kill-pgids! kill-bin live-pgids me reused2))
+           (live-pids (filter-live-verified targets nil)))
+      (signal-tree-pgrps! kill-bin "KILL" targets mypid mypgrp (map))
+      (if (null live-pids)
+        t
+        (progn
+          (rio/try-result (lambda () -> RawExec (exec-raw (append (list kill-bin "-s" "KILL" "--") live-pids))))
+          (sleep-ms 30)
+          (wd-sweep-loop kill-bin me runner-start tok-env run-env live-pgids
+                         targets next-owned reused3 (fx- tries 1)))))))
+
+(def- wd-clean-dirs! ((dirs (list TrackedDir))) -> bool (!fs !try)
+  (if (null dirs)
+    t
+    (let ((td (car dirs)))
+      (cleanup-tracked-dir! (trackeddir-path td) (trackeddir-dev td) (trackeddir-ino td))
+      (wd-clean-dirs! (cdr dirs)))))
+
+(def- wd-emergency-cleanup! ((runner ProcInfo) (kill-bin str) (run-tok str)
+                             (active-tok str) (pgids ProcList) (dirs (list TrackedDir))) -> i64 (!fs !exec !try !actors)
+  (let ((me (self-proc-info))
+        (tok-env (if (equal active-tok "") "" (cat "ALIEN_ABBA_TOKEN=" active-tok)))
+        (run-env (cat "ALIEN_ABBA_RUN=" run-tok)))
+    (if (proc-alive-p runner)
+      (progn
+        (signal-procs! kill-bin "KILL" (list runner))
+        (wd-wait-dead runner 80))
+      nil)
+    (wd-sweep-loop kill-bin me (procinfo-start runner) tok-env run-env pgids pgids pgids (map) 20)
+    (wd-clean-dirs! dirs)
+    0))
+
+(def- remove-tracked-dir ((path str) (dirs (list TrackedDir)) (acc (list TrackedDir))) -> (list TrackedDir)
+  (cond
+    ((null dirs) (reverse acc))
+    ((equal (trackeddir-path (car dirs)) path) (remove-tracked-dir path (cdr dirs) acc))
+    (t (remove-tracked-dir path (cdr dirs) (cons (car dirs) acc)))))
+
+(def- wd-loop ((runner ProcInfo) (outer (? ProcInfo)) (kill-bin str) (run-tok str)
+               (active-tok str) (pgids ProcList) (dirs (list TrackedDir))) -> i64 (!io !fs !exec !try !actors)
+  (let (((got (? (pair sym WdMsg))) (recv-timeout 50)))
+    (if (null got)
+      (if (and (proc-alive-p runner) (or (null outer) (proc-alive-p outer)))
+        (wd-loop runner outer kill-bin run-tok active-tok pgids dirs)
+        (wd-emergency-cleanup! runner kill-bin run-tok active-tok pgids dirs))
+      (match (cdr got)
+        ((WdEof) (wd-emergency-cleanup! runner kill-bin run-tok active-tok pgids dirs))
+        ((WdLine line)
+         (cond
+           ((equal line "DONE") 0)
+           ((starts-with line "ARM ")
+            (let ((tok (sub line 4 (len line))))
+              (rio/try-result (lambda () -> bool (write-stdout "OK\n")))
+              (wd-loop runner outer kill-bin run-tok tok nil dirs)))
+           ((starts-with line "PGID ")
+            (let ((ws (split-ws-loop (sub line 5 (len line)) 0 (fx- (len line) 5) nil)))
+              (if (and (fx= (len ws) 2)
+                       (digits-only-p (car ws) 0 (len (car ws)))
+                       (digits-only-p (cadr ws) 0 (len (cadr ws))))
+                (let* ((p (int (car ws)))
+                       (ps (int (cadr ws)))
+                       (pi (make-procinfo p (procinfo-pid runner) p p ps nil)))
+                  (wd-loop runner outer kill-bin run-tok active-tok (union-procs (list pi) pgids) dirs))
+                (wd-loop runner outer kill-bin run-tok active-tok pgids dirs))))
+           ((equal line "DISARM")
+            (rio/try-result (lambda () -> bool (write-stdout "OK\n")))
+            (wd-loop runner outer kill-bin run-tok "" nil dirs))
+           ((starts-with line "DIR ")
+            ;; Format: DIR <dev> <ino> <path>
+            (let* ((rest (sub line 4 (len line)))
+                   (sp1 (bytes-find-byte rest 0 32))
+                   (sp2 (if (fx> sp1 0) (bytes-find-byte rest (fx+ sp1 1) 32) -1)))
+              (rio/try-result (lambda () -> bool (write-stdout "OK\n")))
+              (if (and (fx> sp1 0) (fx> sp2 (fx+ sp1 1)))
+                (let ((ds (sub rest 0 sp1))
+                      (is (sub rest (fx+ sp1 1) sp2))
+                      (pth (sub rest (fx+ sp2 1) (len rest))))
+                  (if (and (digits-only-p ds 0 (len ds)) (digits-only-p is 0 (len is)) (fx> (len pth) 0))
+                    (wd-loop runner outer kill-bin run-tok active-tok pgids
+                             (cons (make-trackeddir pth (string-to-number ds) (string-to-number is)) dirs))
+                    (wd-loop runner outer kill-bin run-tok active-tok pgids dirs)))
+                (wd-loop runner outer kill-bin run-tok active-tok pgids dirs))))
+           ((starts-with line "UNDIR ")
+            (let ((pth (sub line 6 (len line))))
+              (rio/try-result (lambda () -> bool (write-stdout "OK\n")))
+              (wd-loop runner outer kill-bin run-tok active-tok pgids (remove-tracked-dir pth dirs nil))))
+           (t (wd-loop runner outer kill-bin run-tok active-tok pgids dirs))))))))
+
+;; Internal detached watchdog entrypoint; rejects any invocation whose real parent != runner-pid/start.
+(def- maybe-run-watchdog ((raw-args StrList)) -> (? i64) (!io !fs !exec !try !actors)
+  (if (not (and (fx= (len raw-args) 7) (equal (car raw-args) "--_abba-watchdog")))
+    nil
+    (let ((rpid-s (nth 1 raw-args))
+          (rstart-s (nth 2 raw-args))
+          (opid-s (nth 3 raw-args))
+          (ostart-s (nth 4 raw-args))
+          (kill-bin (nth 5 raw-args))
+          (run-tok (nth 6 raw-args)))
+      (if (not (and (fx> (len rpid-s) 0) (digits-only-p rpid-s 0 (len rpid-s))
+                    (fx> (len rstart-s) 0) (digits-only-p rstart-s 0 (len rstart-s))
+                    (fx> (len opid-s) 0) (digits-only-p opid-s 0 (len opid-s))
+                    (fx> (len ostart-s) 0) (digits-only-p ostart-s 0 (len ostart-s))
+                    (fx> (len run-tok) 0)))
+        nil
+        (let* ((me (self-proc-info))
+               (rpid (int rpid-s))
+               (rstart (int rstart-s))
+               (opid (int opid-s))
+               (ostart (int ostart-s))
+               (rinfo (get-proc-info rpid)))
+          (if (or (not (fx= (procinfo-ppid me) rpid)) (null rinfo) (not (fx= (procinfo-start rinfo) rstart)))
+            nil
+            (progn
+              ;; Detach inherited stderr immediately so caller stderr pipes / 2> files are never held open!
+              (fd-close 2)
+              (fd-open "/dev/null" 1 0)
+              (rio/try-result (lambda () -> bool (write-stdout (cat "READY " (str (procinfo-pid me)) "\n"))))
+              (let* ((outer (if (fx> opid 0) (make-procinfo opid 0 0 0 ostart nil) nil))
+                     ((wd-self (pid WdMsg)) (self)))
+                (spawn (lambda () -> bool (wd-stdin-reader wd-self)) nil)
+                (wd-loop rinfo outer kill-bin run-tok "" nil nil)))))))))
+
+(def- list-drop ((xs StrList) (n i64)) -> StrList
+  (if (or (fx<= n 0) (null xs)) xs (list-drop (cdr xs) (fx- n 1))))
+
+(def- write-fd1-all ((s str)) -> bool (!fs !try)
+  (if (fx= (len s) 0)
+    t
+    (match (rio/try-result (lambda () -> i64 (fd-write-append 1 s)))
+      ((res/Ok w)
+       (cond
+         ((fx<= w 0) nil)
+         ((fx>= w (len s)) t)
+         (t (write-fd1-all (sub s w (len s))))))
+      ((res/Err _e) nil))))
+
+(def- emit-hex-chunks ((tag str) (raw str) (off i64)) -> bool (!fs !try)
+  (let ((n (len raw)))
+    (if (fx>= off n)
+      t
+      (let* ((end (if (fx< (fx+ off 16384) n) (fx+ off 16384) n))
+             (chunk (sub raw off end))
+             (hex (hex-encode-loop chunk 0 (len chunk) (strbuf-new (fxshl (len chunk) 1)))))
+        (if (write-fd1-all (cat tag hex "\n"))
+          (emit-hex-chunks tag raw end)
+          nil)))))
+
+;; Clean up live descendants holding stdout/stderr pipes open after our direct child became a zombie.
+;; Runs strictly inside our live setsid session (PID=PGID=SID=me) so PGID/SID cannot be recycled.
+(def- child-exec-reap-pipe-holders! ((me ProcInfo) (kill-bin str) (tok-env str) (seen ProcList)) -> (pair bool ProcList) (!fs !exec !try)
+  (let ((entries (sys-readdir-result "/proc")))
+    (if (fixnump entries)
+      (cons nil seen)
+      (let* ((mypid (procinfo-pid me))
+             (mypgrp (procinfo-pgrp me))
+             (mystart (procinfo-start me))
+             (rows (collect-proc-rows entries mypid 0 nil))
+             (dir-live (filter-direct rows mypid mystart nil nil nil))
+             (dir-zomb (filter-direct rows mypid mystart nil t nil))
+             (stuck (and (null dir-live) (not (null dir-zomb))))
+             (tok-live (if stuck (filter-token-live rows mystart tok-env "" nil) nil))
+             (live-seen (car (resolve-present-roots seen rows (map) nil)))
+             (roots (union-procs dir-live (union-procs dir-zomb (union-procs tok-live live-seen))))
+             (targets (close-proc-tree rows roots nil mystart 0 0)))
+        (if stuck
+          (progn
+            (signal-tree-pgrps! kill-bin "KILL" targets mypid mypgrp (map))
+            (signal-procs! kill-bin "KILL" targets)
+            (cons t targets))
+          (cons nil targets))))))
+
+(def- child-exec-wait ((me ProcInfo) (kill-bin str) (tok-env str) (seen ProcList) (poll-ms i64)) -> i64 (!fs !exec !try !actors)
+  (let (((got (? (pair sym WorkerMsg))) (recv-timeout poll-ms)))
+    (if (not (null got))
+      (match (cdr got)
+        ((WorkOk r el)
+         (emit-hex-chunks "O " (rawexec-out r) 0)
+         (emit-hex-chunks "E " (rawexec-err r) 0)
+         (write-fd1-all (cat "X " (str (rawexec-rc r)) " " (str el) "\n"))
+         0)
+        ((WorkErr e)
+         (emit-hex-chunks "F " e 0)
+         1))
+      (let ((sr (child-exec-reap-pipe-holders! me kill-bin tok-env seen)))
+        (child-exec-wait me kill-bin tok-env (cdr sr) (if (car sr) 50 150))))))
+
+(def- fifo-mode-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 4096))
+
+(def- parse-octal-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 55))
+        (parse-octal-loop s (fx+ i 1) n (fx+ (fxshl acc 3) (fx- b 48)))
+        -1))))
+
+;; Extract the octal `flags:\t<oct>\n` integer from `/proc/<pid>/fdinfo/<fd>`, or -1 if missing/malformed.
+(def- fdinfo-flags-from ((txt str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let* ((nl (bytes-find-byte txt i 10))
+           (end (if (fx< nl 0) n nl)))
+      (cond
+        ((and (fx>= (fx- end i) 8)
+              (string-eq-at txt i "flags:\t")
+              (fx<= (fx- end (fx+ i 7)) 12))
+         (parse-octal-loop txt (fx+ i 7) end 0))
+        ((fx< nl 0) -1)
+        (t (fdinfo-flags-from txt (fx+ nl 1) n))))))
+
+;; True iff `/proc/self/exe` and `/proc/<rpid>/exe` resolve to the exact same regular-file (dev, ino)
+;; (works even if the executable was unlinked mid-run).
+(def- same-exe-p ((rpid i64)) -> bool !fs-ro
+  (let ((st1 (fd-fstatat -100 "/proc/self/exe" 0))
+        (st2 (fd-fstatat -100 (cat "/proc/" (str rpid) "/exe") 0)))
+    (and (vecp st1) (vecp st2)
+         (regular-p (at st1 3)) (regular-p (at st2 3))
+         (= (at st1 0) (at st2 0))
+         (= (at st1 1) (at st2 1)))))
+
+;; True iff `/proc/<rpid>/cmdline` is readable and its argv[1] is NOT an internal helper flag.
+(def- runner-not-helper-p ((rpid i64)) -> bool (!fs !try)
+  (let* ((cmd (read-proc-file-cap (cat "/proc/" (str rpid) "/cmdline") 4096))
+         (n (len cmd)))
+    (if (fx<= n 0)
+      nil
+      (let ((z0 (bytes-find-byte cmd 0 0)))
+        (if (or (fx< z0 0) (fx>= (fx+ z0 1) n))
+          (fx< n 4096)
+          (let* ((z1 (bytes-find-byte cmd (fx+ z0 1) 0))
+                 (arg1 (sub cmd (fx+ z0 1) (if (fx< z1 0) n z1))))
+            (and (not (equal arg1 "--_abba-exec"))
+                 (not (equal arg1 "--_abba-watchdog")))))))))
+
+;; Verify exact `(rpid, rstart)` is a live ancestor of `cur` within `hops` parent links,
+;; enforcing monotonic `starttime` (`parent.start <= child.start`) at every link to defeat PID reuse.
+(def- ancestor-of-p ((cur ProcInfo) (rpid i64) (rstart i64) (hops i64)) -> bool (!fs !try)
+  (let ((ppid (procinfo-ppid cur)))
+    (if (or (fx<= hops 0) (fx<= ppid 0) (fx= ppid (procinfo-pid cur)))
+      nil
+      (let ((pinfo (get-proc-info ppid)))
+        (cond
+          ((or (null pinfo) (procinfo-dead pinfo) (fx> (procinfo-start pinfo) (procinfo-start cur)))
+           nil)
+          ((and (fx= ppid rpid) (fx= (procinfo-start pinfo) rstart))
+           t)
+          (t (ancestor-of-p pinfo rpid rstart (fx- hops 1))))))))
+
+;; True iff `/proc/<rpid>/fd/` holds an open `O_RDONLY|O_CLOEXEC` read end of our exact stdout kernel pipe.
+(def- runner-has-pipe-fd-loop ((rpid-s str) (pipe-id str) (fds StrList)) -> bool (!fs !try)
+  (if (null fds)
+    nil
+    (let ((fn (car fds)))
+      (if (and (fx> (len fn) 0) (fx<= (len fn) 9) (digits-only-p fn 0 (len fn)))
+        (let ((tgt (sys-readlink (cat "/proc/" rpid-s "/fd/" fn))))
+          (if (and (not (null tgt)) (equal tgt pipe-id))
+            (let* ((fi (read-proc-file-cap (cat "/proc/" rpid-s "/fdinfo/" fn) 4096))
+                   (fv (fdinfo-flags-from fi 0 (len fi))))
+              (if (and (fx>= fv 0) (fx= (fxand fv 3) 0) (not (fx= (fxand fv 524288) 0)))
+                t
+                (runner-has-pipe-fd-loop rpid-s pipe-id (cdr fds))))
+            (runner-has-pipe-fd-loop rpid-s pipe-id (cdr fds))))
+        (runner-has-pipe-fd-loop rpid-s pipe-id (cdr fds))))))
+
+(def- runner-owns-stdout-pipe-p ((rpid i64)) -> bool (!fs !try)
+  (let* ((st1 (fd-fstat 1))
+         (p1 (sys-readlink "/proc/self/fd/1"))
+         (fi1 (read-proc-file-cap "/proc/self/fdinfo/1" 4096))
+         (fv1 (fdinfo-flags-from fi1 0 (len fi1))))
+    (if (or (not (vecp st1)) (not (fifo-mode-p (at st1 3)))
+            (null p1) (not (starts-with p1 "pipe:["))
+            (fx< fv1 0) (not (fx= (fxand fv1 3) 1)))
+      nil
+      (let* ((rpid-s (str rpid))
+             (fds (sys-readdir-result (cat "/proc/" rpid-s "/fd"))))
+        (if (fixnump fds)
+          nil
+          (runner-has-pipe-fd-loop rpid-s p1 fds))))))
+
+;; Internal session-isolated child executor (`--_abba-exec`): runs in its own setsid session as a direct
+;; `proc-spawn` child of the runner so its exact `(pid, starttime)` stays pinned in `/proc/<pid>/stat`
+;; (live or unreaped zombie) until AFTER the runner completes verified `-<pgid>` teardown and calls `proc-wait`.
+;; Authenticates the runner via live `(pid, starttime)`, identical `/proc/<pid>/exe` inode, non-helper
+;; `/proc/<pid>/cmdline`, monotonic-starttime `/proc` ancestor chain, runner-owned `O_RDONLY|O_CLOEXEC`
+;; stdout pipe in `/proc/<pid>/fd`, and matching `ALIEN_ABBA_TOKEN`.
+(def- maybe-run-child-exec ((raw-args StrList)) -> (? i64) (!io !fs !exec !try !actors)
+  (if (not (and (fx>= (len raw-args) 7)
+                (equal (car raw-args) "--_abba-exec")
+                (equal (nth 5 raw-args) "--")))
+    nil
+    (let ((rpid-s (nth 1 raw-args))
+          (rstart-s (nth 2 raw-args))
+          (tok (nth 3 raw-args))
+          (kill-bin (nth 4 raw-args))
+          (child-argv (list-drop raw-args 6)))
+      (if (not (and (fx> (len rpid-s) 0) (fx<= (len rpid-s) 9) (digits-only-p rpid-s 0 (len rpid-s))
+                    (fx> (len rstart-s) 0) (fx<= (len rstart-s) 18) (digits-only-p rstart-s 0 (len rstart-s))
+                    (fx> (len tok) 0) (fx> (len kill-bin) 0) (not (null child-argv))))
+        nil
+        (let* ((me (self-proc-info))
+               (rpid (int rpid-s))
+               (rstart (int rstart-s))
+               (rinfo (get-proc-info rpid)))
+          (if (or (fx<= (procinfo-pid me) 0)
+                  (fx= rpid (procinfo-pid me))
+                  (null rinfo)
+                  (not (fx= (procinfo-start rinfo) rstart))
+                  (procinfo-dead rinfo)
+                  (not (same-exe-p rpid))
+                  (not (runner-not-helper-p rpid))
+                  (not (ancestor-of-p me rpid rstart 4))
+                  (not (runner-owns-stdout-pipe-p rpid))
+                  (not (proc-has-token (procinfo-pid me) (cat "ALIEN_ABBA_TOKEN=" tok))))
+            nil
+            (progn
+              (fd-close 2)
+              (fd-open "/dev/null" 1 0)
+              (write-fd1-all (cat "P " (str (procinfo-pid me)) " " (str (procinfo-start me)) "\n"))
+              (let (((parent (pid WorkerMsg)) (self)))
+                (spawn (lambda () -> bool
+                         (let* ((ct0 (sys-time-ns))
+                                (xr (rio/try-result (lambda () -> RawExec (exec-raw child-argv))))
+                                (ct1 (sys-time-ns))
+                                (el (if (fx< ct1 ct0) 0 (fx- ct1 ct0))))
+                           (match xr
+                             ((res/Ok r) (send parent (WorkOk r el)) t)
+                             ((res/Err e) (send parent (WorkErr e)) t))))
+                       nil)
+                (child-exec-wait me kill-bin (cat "ALIEN_ABBA_TOKEN=" tok) nil 30)))))))))
+
+(struct ExecTools (env-bin str) (kill-bin str) (setsid-bin str) (self-exe str) (wd Watchdog) (pre-kids ProcList))
+
+;; Resolve required setsid binary for session isolation; fails closed if absent from PATH (and standard /usr/bin:/bin when PATH is empty).
+(def- require-setsid-bin () -> str (!fs-ro !exec !try)
+  (let ((hit (resolve-exec-bin "setsid")))
+    (if (null hit)
+      (error "ERROR: setsid is required for session isolation but was not found as an executable binary in PATH")
+      hit)))
+
+(def- discover-exec-tools ((pre-kids ProcList)) -> ExecTools (!fs-ro !exec !try)
+  (make-exectools
+    (require-exec-bin "env" "/usr/bin/env")
+    (require-exec-bin "kill" "kill")
+    (require-setsid-bin)
+    ""
+    (make-watchdog -1 0 (rand-hex 12))
+    pre-kids))
+
+;; Only monitor parent process as `outer` when genuinely running as an alien-run script child
+;; (self /proc/self/exe basename is "script" under --no-cache or starts with "script-" when cached,
+;; AND parent /proc/<ppid>/exe is "alien-run"), never when a compiled ELF merely inherits ALIEN_SCRIPT_PATH.
+(def- alien-run-parent ((me ProcInfo) (self-exe str)) -> (? ProcInfo) (!fs !exec !try)
+  (let ((as-path (get-env "ALIEN_SCRIPT_PATH"))
+        (sbase (path-basename self-exe)))
+    (if (or (null as-path)
+            (equal as-path "")
+            (not (or (equal sbase "script")
+                     (starts-with sbase "script ")
+                     (starts-with sbase "script-"))))
+      nil
+      (let* ((ppid (procinfo-ppid me))
+             (pexe (if (fx> ppid 1) (sys-readlink (cat "/proc/" (str ppid) "/exe")) nil))
+             (pbase (if (null pexe) "" (path-basename pexe))))
+        (if (or (equal pbase "alien-run") (starts-with pbase "alien-run "))
+          (get-proc-info ppid)
+          nil)))))
+
+;; Start detached Pure-Alien parent-death watchdog (in its own setsid session) and attach it to tools.
+;; Fails closed with an error (exit 1, 0 workers launched) if /proc/self/exe is unlinked/inaccessible
+;; or the watchdog fails to spawn and emit READY.
+(def- start-watchdog! ((tools ExecTools)) -> ExecTools (!fs !exec !try)
+  (let* ((exe (sys-readlink "/proc/self/exe"))
+         (me (self-proc-info))
+         (run-tok (watchdog-run-tok (exectools-wd tools))))
+    (if (or (null exe) (equal exe "") (ends-with exe " (deleted)") (not (eaccess-x-p exe)) (fx<= (procinfo-pid me) 0))
+      (error (cat "ERROR: failed to start parent-death watchdog: self executable is unavailable or unlinked ("
+                  (if (null exe) "nil" exe) ")"))
+      (let* ((outer (alien-run-parent me exe))
+             (opid (if (null outer) 0 (procinfo-pid outer)))
+             (ostart (if (null outer) 0 (procinfo-start outer)))
+             (base-cmd (list exe "--_abba-watchdog"
+                             (str (procinfo-pid me)) (str (procinfo-start me))
+                             (str opid) (str ostart)
+                             (exectools-kill-bin tools) run-tok))
+             (cmd (append (list (exectools-setsid-bin tools) "--") base-cmd)))
+        (match (rio/try-result (lambda () -> i64 (proc-spawn cmd)))
+          ((res/Err e)
+           (error (cat "ERROR: failed to spawn parent-death watchdog: " e)))
+          ((res/Ok h)
+           (let* ((ready (match (rio/try-result (lambda () -> (? str) (proc-read-line h)))
+                           ((res/Ok ln) ln)
+                           ((res/Err _e) nil)))
+                  (wd-pid (if (and (not (null ready)) (starts-with ready "READY "))
+                            (let ((ps (sub ready 6 (len ready))))
+                              (if (and (fx> (len ps) 0) (fx<= (len ps) 9) (digits-only-p ps 0 (len ps)))
+                                (int ps)
+                                0))
+                            0)))
+             (if (fx> wd-pid 0)
+               (make-exectools (exectools-env-bin tools) (exectools-kill-bin tools)
+                               (exectools-setsid-bin tools) exe
+                               (make-watchdog h wd-pid run-tok)
+                               (exectools-pre-kids tools))
+               (progn
+                 (rio/try-result (lambda () -> i64 (proc-wait h)))
+                 (error "ERROR: parent-death watchdog failed to start (missing READY handshake)"))))))))))
+
+(def- stop-watchdog! ((tools ExecTools)) -> bool (!fs !exec !try !actors)
+  (let* ((wd (exectools-wd tools))
+         (h (watchdog-handle wd))
+         (wd-pid (watchdog-pid wd))
+         (me (self-proc-info))
+         (run-env (cat "ALIEN_ABBA_RUN=" (watchdog-run-tok wd))))
+    ;; One bounded run-token sweep at shutdown catches any escaped setsid daemon from fast children
+    ;; while explicitly excluding our own watchdog PID and pre-existing background jobs.
+    (let* ((snap (scan-run-targets me wd-pid (exectools-pre-kids tools) run-env "" nil nil (map)))
+           (targets (scanres-targets snap)))
+      (if (not (null targets))
+        (progn
+          (signal-tree-pgrps! (exectools-kill-bin tools) "KILL" targets (procinfo-pid me) (procinfo-pgrp me) (map))
+          (signal-procs! (exectools-kill-bin tools) "KILL" targets))
+        nil))
+    (if (fx>= h 0)
+      (progn
+        (rio/try-result (lambda () -> bool (progn (proc-write h "DONE\n") t)))
+        (rio/try-result (lambda () -> i64 (proc-wait h)))
+        t)
+      t)))
+
+;; Run body with a fresh private mode-0700 directory under $TMPDIR (or /tmp), registered with watchdog. Never calls getcwd!
+(def- (with-private-dir a !e) ((tools ExecTools) (pfx str) (body (fn (str) a !e))) -> a (!fs !exec !try !e)
+  (let* ((tv (get-env "TMPDIR"))
+         (base (if (or (null tv) (equal tv "")) "/tmp" tv))
+         (pfd (fd-open base 512 0)))
+    (if (fx< pfd 0)
+      (error (cat "ERROR: cannot open temp parent directory " base " (" (errno-str pfd) ")"))
+      (let* ((pd (match (rio/try-result (lambda () -> PrivDir (create-priv-dir-try base pfd pfx 8)))
+                   ((res/Ok d) d)
+                   ((res/Err e) (fd-close pfd) (error e))))
+             (wd (exectools-wd tools)))
+        (wd-send-sync! wd (cat "DIR " (str (privdir-dev pd)) " " (str (privdir-ino pd)) " " (privdir-path pd)))
+        (unwind-protect
+          (funcall body (privdir-path pd))
+          (progn
+            (cleanup-priv-dir pd)
+            (wd-send-sync! wd (cat "UNDIR " (privdir-path pd)))))))))
+
+;; Result of bounded child execution (elapsed-ns measures ONLY child execution, before teardown).
+(struct ChildRes (rc i64) (stdout str) (stderr str) (timed-out bool) (elapsed-ns i64))
+
+(struct ChildPipeRes
+  (ok bool)
+  (rc i64)
+  (out str)
+  (err str)
+  (pgid i64)
+  (pstart i64)
+  (got-x bool)
+  (fail-msg str)
+  (exec-ns i64))
+
+(def- signed-digits-p ((s str)) -> bool
+  (let ((n (len s)))
+    (cond
+      ((fx<= n 0) nil)
+      ((fx= (byte s 0) 45) (and (fx> n 1) (fx<= n 10) (digits-only-p s 1 n)))
+      (t (and (fx<= n 9) (digits-only-p s 0 n))))))
+
+(def- read-child-pipe ((h i64) (pgid i64) (pstart i64) (out-sb !strbuf) (err-sb !strbuf)
+                       (rc i64) (got-x bool) (fail-msg str) (ens i64)) -> ChildPipeRes (!exec !try)
+  (match (rio/try-result (lambda () -> (? str) (proc-read-line h)))
+    ((res/Err e)
+     (let ((_o (strbuf-to-str out-sb)) (_e (strbuf-to-str err-sb)))
+       (make-childpiperes nil 1 "" "" pgid pstart nil e 0)))
+    ((res/Ok line)
+      (cond
+        ((null line)
+         (make-childpiperes (equal fail-msg "") rc (strbuf-to-str out-sb) (strbuf-to-str err-sb) pgid pstart got-x fail-msg ens))
+        ((starts-with line "P ")
+         (let ((ws (split-ws-loop (sub line 2 (len line)) 0 (fx- (len line) 2) nil)))
+           (if (and (fx= (len ws) 2)
+                    (fx> (len (car ws)) 0) (fx<= (len (car ws)) 9) (digits-only-p (car ws) 0 (len (car ws)))
+                    (fx> (len (cadr ws)) 0) (fx<= (len (cadr ws)) 18) (digits-only-p (cadr ws) 0 (len (cadr ws))))
+             (read-child-pipe h (int (car ws)) (int (cadr ws)) out-sb err-sb rc got-x fail-msg ens)
+             (read-child-pipe h pgid pstart out-sb err-sb rc got-x fail-msg ens))))
+        ((starts-with line "O ")
+         (read-child-pipe h pgid pstart (hex-decode-into line 2 (len line) out-sb) err-sb rc got-x fail-msg ens))
+        ((starts-with line "E ")
+         (read-child-pipe h pgid pstart out-sb (hex-decode-into line 2 (len line) err-sb) rc got-x fail-msg ens))
+        ((starts-with line "X ")
+         (let* ((ws (split-ws-loop line 2 (len line) nil))
+                (ns-s (if (fx= (len ws) 2) (cadr ws) "")))
+           (if (and (fx= (len ws) 2) (signed-digits-p (car ws))
+                    (fx> (len ns-s) 0) (fx<= (len ns-s) 18) (digits-only-p ns-s 0 (len ns-s)))
+             (read-child-pipe h pgid pstart out-sb err-sb (int (car ws)) t fail-msg (int ns-s))
+             (read-child-pipe h pgid pstart out-sb err-sb 1 nil fail-msg ens))))
+        ((starts-with line "F ")
+         (let ((emsg (strbuf-to-str (hex-decode-into line 2 (len line) (strbuf-new (len line))))))
+           (read-child-pipe h pgid pstart out-sb err-sb 1 nil emsg ens)))
+        (t (read-child-pipe h pgid pstart out-sb err-sb rc got-x fail-msg ens))))))
+
+(def- report-new-pgids! ((wd Watchdog) (dir-live ProcList) (reported (map i64 bool))) -> (map i64 bool) (!exec !try)
+  (if (null dir-live)
+    reported
+    (let* ((p (car dir-live))
+           (pid (procinfo-pid p)))
+      (if (has reported pid)
+        (report-new-pgids! wd (cdr dir-live) reported)
+        (progn
+          (wd-send-async! wd (cat "PGID " (str pid) " " (str (procinfo-start p))))
+          (report-new-pgids! wd (cdr dir-live) (put reported pid t)))))))
+
+;; Monitor loop waiting on child pipe reader actor while enforcing deadline, reporting PGIDs to watchdog,
+;; persisting PID-reuse-pruned tree into seen-roots alongside unpruned owned-roots and reused PIDs,
+;; and reaping the direct `proc-spawn` handle ONLY AFTER verified `-<pgid>` / `/proc` teardown completes.
+(def- monitor-child ((tools ExecTools) (me ProcInfo) (tok-env str) (h i64) (launch-t0 i64) (deadline-ns i64)
+                     (seen-roots ProcList) (owned-roots ProcList) (reused (map i64 bool))
+                     (reported (map i64 bool)) (timed-out bool) (poll-ms i64)) -> ChildRes (!io !fs !exec !try !actors)
+  (let* ((kill-bin (exectools-kill-bin tools))
+         (wd (exectools-wd tools))
+         (wd-pid (watchdog-pid wd))
+         (pre-kids (exectools-pre-kids tools))
+         ((got (? (pair sym ChildMsg))) (recv-timeout poll-ms)))
+    (cond
+      ((not (null got))
+       (match (cdr got)
+         ((ChildDone r pgid pstart got-x elapsed-ns)
+           (let* ((mypid (procinfo-pid me))
+                  (mypgrp (procinfo-pgrp me))
+                  (owned1 (if (and (fx> pgid 1) (fx> pstart 0))
+                            (union-procs (list (make-procinfo pgid mypid pgid pgid pstart nil)) owned-roots)
+                            owned-roots)))
+             ;; Fast O(1) identity-verified process-group kill runs BEFORE proc-wait reaps our direct child!
+             (if (pgid-safe-p pgid me owned1 reused)
+               (kill-pgrp-fast! kill-bin pgid owned1 mypid mypgrp 20)
+               nil)
+             ;; If we tracked multi-poll descendants, timed out, or had no verified pgid, also run verified /proc sweep.
+             (if (or (not (null seen-roots)) timed-out (fx<= pgid 1))
+               (teardown-run! kill-bin me wd-pid pre-kids tok-env "" seen-roots owned1 reused pgid nil)
+               nil)
+             (let* ((reap-rc (match (rio/try-result (lambda () -> i64 (proc-wait h)))
+                               ((res/Ok wrc) wrc)
+                               ((res/Err _e) 1)))
+                    (final-rc
+                      (cond
+                        (got-x (rawexec-rc r))
+                        ((fx= reap-rc 0) 1)
+                        (t reap-rc))))
+               (wd-send-sync! wd "DISARM")
+               (make-childres final-rc (rawexec-out r) (rawexec-err r) timed-out elapsed-ns))))
+         ((ChildFail e pgid pstart)
+          (let ((owned1 (if (and (fx> pgid 1) (fx> pstart 0))
+                          (union-procs (list (make-procinfo pgid (procinfo-pid me) pgid pgid pstart nil)) owned-roots)
+                          owned-roots)))
+            (teardown-run! kill-bin me wd-pid pre-kids tok-env "" seen-roots owned1 reused pgid nil)
+            (rio/try-result (lambda () -> i64 (proc-wait h)))
+            (wd-send-sync! wd "DISARM")
+            (error (cat "ERROR: child execution failed: " e))))))
+      (t
+       (let* ((now (sys-time-ns))
+              (snap (scan-run-targets me wd-pid pre-kids tok-env "" seen-roots owned-roots reused))
+              (dir-live (scanres-dir-live snap))
+              (dir-zomb (scanres-dir-zomb snap))
+              (all-tree (scanres-targets snap))
+              ;; Replace seen-roots with the PID-reuse-pruned tree while retaining unpruned owned-roots!
+              (next-roots (scanres-next-roots snap))
+              (next-owned (scanres-next-owned snap))
+              (next-reused (scanres-reused snap))
+              (next-rep (report-new-pgids! wd dir-live reported))
+              (lead-pgid (cond
+                           ((not (null dir-live)) (procinfo-pgrp (car dir-live)))
+                           ((not (null dir-zomb)) (procinfo-pgrp (car dir-zomb)))
+                           (t 0))))
+         (cond
+           ((and (not timed-out) (fx>= now deadline-ns))
+            (teardown-run! kill-bin me wd-pid pre-kids tok-env "" next-roots next-owned next-reused lead-pgid t)
+            (monitor-child tools me tok-env h launch-t0 (fx+ now 5000000000) next-roots next-owned next-reused next-rep t 50))
+           ((and timed-out (fx>= now deadline-ns))
+            (teardown-run! kill-bin me wd-pid pre-kids tok-env "" next-roots next-owned next-reused lead-pgid nil)
+            (rio/try-result (lambda () -> i64 (proc-wait h)))
+            (wd-send-sync! wd "DISARM")
+            (make-childres 124 "" "child process timed out" t (fx- now launch-t0)))
+           ;; Direct child already exited (zombie), while a descendant still holds pipe open!
+           ((and (null dir-live) (not (null dir-zomb)))
+            (if (pgid-safe-p lead-pgid me next-owned next-reused)
+              (kill-pgrp-fast! kill-bin lead-pgid next-owned (procinfo-pid me) (procinfo-pgrp me) 15)
+              nil)
+            (signal-tree-pgrps! kill-bin "KILL" all-tree (procinfo-pid me) (procinfo-pgrp me) (map))
+            (signal-procs! kill-bin "KILL" all-tree)
+            (monitor-child tools me tok-env h launch-t0 deadline-ns next-roots next-owned next-reused next-rep timed-out 50))
+           (t
+            (monitor-child tools me tok-env h launch-t0 deadline-ns next-roots next-owned next-reused next-rep timed-out 150))))))))
+
+;; Execute argv with optional extra env vars (KEY=VAL), bounded by timeout-secs, directly in its own setsid session
+;; via `proc-spawn` + pure-Alien `--_abba-exec` (keeps session leader pinned in `/proc` until verified teardown!).
+(def- run-child-bounded ((tools ExecTools) (argv StrList) (extra-env EnvList) (timeout-secs i64)) -> ChildRes (!io !fs !exec !try !actors)
+  (let* ((tok (rand-hex 12))
+         (tok-env (cat "ALIEN_ABBA_TOKEN=" tok))
+         (wd (exectools-wd tools))
+         (run-env (cat "ALIEN_ABBA_RUN=" (watchdog-run-tok wd)))
+         (me (self-proc-info))
+         (exec-wrap (list (cat "/proc/" (str (procinfo-pid me)) "/exe") "--_abba-exec"
+                          (str (procinfo-pid me)) (str (procinfo-start me))
+                          tok (exectools-kill-bin tools) "--"))
+         (cmd1 (append exec-wrap argv))
+         (cmd2 (append (list (exectools-setsid-bin tools) "--") cmd1))
+         (env-prefix (append (list (exectools-env-bin tools)
+                                   "-u" "SHELLOPTS" "-u" "BASHOPTS" "-u" "ENV" "-u" "BASH_ENV"
+                                   tok-env run-env)
+                             extra-env))
+         (full-argv (append env-prefix cmd2))
+         ((parent (pid ChildMsg)) (self)))
+    (wd-send-sync! wd (cat "ARM " tok))
+    (let* ((launch-t0 (sys-time-ns))
+           (deadline-ns (fx+ launch-t0 (fx* timeout-secs 1000000000))))
+      (match (rio/try-result (lambda () -> i64 (proc-spawn full-argv)))
+        ((res/Err e)
+         (wd-send-sync! wd "DISARM")
+         (error (cat "ERROR: child execution failed: " e)))
+        ((res/Ok h)
+         (spawn (lambda () -> bool
+                  (let* ((pr (read-child-pipe h 0 0 (strbuf-new 256) (strbuf-new 256) 1 nil "" 0))
+                         (ct1 (sys-time-ns)))
+                    (if (childpiperes-ok pr)
+                      (send parent (ChildDone (make-rawexec (childpiperes-rc pr) (childpiperes-out pr) (childpiperes-err pr))
+                                              (childpiperes-pgid pr) (childpiperes-pstart pr)
+                                              (childpiperes-got-x pr)
+                                              (if (childpiperes-got-x pr) (childpiperes-exec-ns pr) (fx- ct1 launch-t0))))
+                      (send parent (ChildFail (childpiperes-fail-msg pr) (childpiperes-pgid pr) (childpiperes-pstart pr))))
+                    t))
+                nil)
+         (monitor-child tools me tok-env h launch-t0 deadline-ns nil nil (map) (map) nil 30))))))
+
+;; ---- Atomic 0644 --out-json Publication (Commit-Point Semantics, Trusted Single-Writer Dir Contract) ----
+;; Contract: every ancestor directory of --out-json must be readable and non-symlink; because renameat2
+;; operates on directory names, the output directory must be a trusted single-writer directory (not shared
+;; with hostile concurrent writers).
+
+;; Probe writability of an open directory via a 0-byte O_CREAT|O_EXCL|O_NOFOLLOW probe (safe under RLIMIT_FSIZE=0).
+(def- probe-dir-writable ((dir i64)) -> (? str) !fs
+  (let* ((probe (cat ".bench_abba_probe." (rand-hex 12)))
+         (fd (fd-openat dir probe 77 384)))
+    (if (fx< fd 0)
+      (errno-str fd)
+      (progn
+        (unwind-protect
+          (if (same-dev-ino fd dir probe) (fd-unlinkat dir probe 0) 0)
+          (fd-close fd))
+        nil))))
+
+;; Walk EXISTING ancestor directories of path without creating any directories.
+;; Returns (cons deepest-existing-dirfd reached-final-parent-p), or (cons -errno nil) on symlink/non-dir/EACCES.
+(def- walk-existing-parents ((dir i64) (path str) (i i64)) -> (pair i64 bool) !fs
+  (let ((slash (bytes-find-byte path i 47)))
+    (cond
+      ((fx< dir 0) (cons dir nil))
+      ((fx< slash 0) (cons dir t))
+      ((fx= slash i) (walk-existing-parents dir path (fx+ i 1)))
+      (t
+       (let* ((seg (sub path i slash))
+              (next (fd-openat dir seg 576 0)))
+         (cond
+           ;; Missing intermediate dir: keep deepest existing ancestor open without mkdir!
+           ((fx= next -2) (cons dir nil))
+           ((fx< next 0) (fd-close dir) (cons next nil))
+           (t (fd-close dir) (walk-existing-parents next path (fx+ slash 1)))))))))
+
+;; Up-front validation of --out-json BEFORE launching any GPU child (creates ZERO parent directories!).
+(def- precheck-out-path ((path str)) -> bool !fs
+  (if (not (core/valid-out-path-p path))
+    (error (cat "ERROR: cannot write " path " (not a regular file path): must not end in '/', '.', or '..'"))
+    (let* ((root (if (fx= (byte path 0) 47) "/" "."))
+           (walked (walk-existing-parents (fd-open root 576 0) path 0))
+           (dir (car walked))
+           (at-parent (cdr walked)))
+      (if (fx< dir 0)
+        (error (cat "ERROR: cannot write " path " (cannot open ancestor directory, " (errno-str dir) "): ancestors must be readable non-symlink directories"))
+        (let ((cause
+                (unwind-protect
+                  (or (if at-parent (check-leaf-target dir (path-basename path)) nil)
+                      (probe-dir-writable dir))
+                  (fd-close dir))))
+          (if (null cause)
+            t
+            (error (cat "ERROR: cannot write " path " (" cause "): must be a new or regular file in a writable non-symlink directory"))))))))
+
+;; Walk and create missing parent directories linearly using fd-openat(..., 576, 0).
+;; Rejects symlinks at every component and never collapses symlink/.. lexically.
+(def- walk-create-parents ((dir i64) (path str) (i i64)) -> i64 !fs
+  (let ((slash (bytes-find-byte path i 47)))
+    (cond
+      ((or (fx< dir 0) (fx< slash 0)) dir)
+      ((fx= slash i) (walk-create-parents dir path (fx+ i 1)))
+      (t
+       (let* ((seg (sub path i slash))
+              (next1 (fd-openat dir seg 576 0))
+              (next (if (and (fx= next1 -2) (not (equal seg ".")) (not (equal seg "..")))
+                      (let ((mrc (fd-mkdirat dir seg 493)))
+                        (if (or (fx= mrc 0) (fx= mrc -17))
+                          (fd-openat dir seg 576 0)
+                          mrc))
+                      next1)))
+         (fd-close dir)
+         (walk-create-parents next path (fx+ slash 1)))))))
+
+;; Write all bytes via fd-pwrite at offset 0 and fsync; returns cause string or nil.
+(def- write-and-sync ((fd i64) (text str)) -> (? str) !fs
+  (let ((n (fd-pwrite fd text 0)))
+    (cond
+      ((fx< n 0) (errno-str n))
+      ((fx< n (len text)) "incomplete write")
+      (t (let ((sr (fd-fsync fd)))
+           (if (fx< sr 0) (errno-str sr) nil))))))
+
+;; Check leaf is absent (ENOENT) or regular non-symlink; returns cause or nil.
+(def- check-leaf-target ((dir i64) (leaf str)) -> (? str) !fs-ro
+  (let ((st (fd-fstatat dir leaf 1)))
+    (cond
+      ((equal st -2) nil)
+      ((not (vecp st)) (errno-str st))
+      ((regular-p (at st 3)) nil)
+      (t "not a regular file"))))
+
+;; Publish text under leaf in pinned trusted single-writer directory dir with mode 0644 (420)
+;; and commit-guarded same-dev-ino temp cleanup inside unwind-protect.
+(def- publish-in-dir ((dir i64) (leaf str) (text str)) -> (? str) (!fs !try)
+  (let ((leaf-err (check-leaf-target dir leaf)))
+    (if (not (null leaf-err))
+      leaf-err
+      (let* ((tmp (cat ".bench_abba." (rand-hex 12)))
+             (fd (fd-openat dir tmp 77 420)))
+        (if (fx< fd 0)
+          (errno-str fd)
+          (unwind-protect
+            (let ((r (rio/try-result
+                       (lambda () -> (? str)
+                         (or (write-and-sync fd text)
+                             (check-leaf-target dir leaf)
+                             (if (not (same-dev-ino fd dir tmp))
+                               "temporary file was replaced"
+                               (let ((rr (fd-renameat2 dir tmp dir leaf 0)))
+                                 (if (fx< rr 0) (errno-str rr) nil))))))))
+              (match r
+                ((res/Ok cause)
+                 (if (null cause)
+                   ;; Commit point passed! Best-effort dir fsync on open dirfd; never roll back committed leaf.
+                   (progn (rio/try-result (lambda () -> i64 (fd-fsync dir))) nil)
+                   (progn
+                     (if (same-dev-ino fd dir tmp) (fd-unlinkat dir tmp 0) 0)
+                     cause)))
+                ((res/Err e)
+                 (if (same-dev-ino fd dir tmp) (fd-unlinkat dir tmp 0) 0)
+                 e)))
+            (fd-close fd)))))))
+
+;; Atomically publish text to path (0644 less umask).
+;; Validates syntax (trailing '/', '.', '..') and RLIMIT_FSIZE BEFORE walking or creating any parent dir!
+(def- publish-atomic ((path str) (text str)) -> bool (!fs !try)
+  (cond
+    ((not (core/valid-out-path-p path))
+     (error (cat "ERROR: cannot write " path " (not a regular file path): must not end in '/', '.', or '..'")))
+    ((not (size-admitted (len text)))
+     (error (cat "ERROR: file size limit is unknown or too small for " path)))
+    (t
+     (let* ((root (if (fx= (byte path 0) 47) "/" "."))
+            (dir (walk-create-parents (fd-open root 576 0) path 0)))
+       (if (fx< dir 0)
+         (error (cat "ERROR: cannot write " path " (cannot open its directory, " (errno-str dir) ")"))
+         (let ((cause (unwind-protect (publish-in-dir dir (path-basename path) text) (fd-close dir))))
+           (if (null cause)
+             t
+             (error (cat "ERROR: cannot write " path " (" cause "): must be a new or regular file with non-symlink readable ancestors")))))))))
+
+;; ---- Page-Cache Prewarm & Inode-Deduplicated ldd / Footprint Measurement ----
+
+;; Drain an open regular file in 4 MiB chunks inside with-arena to warm OS page cache.
+;; Propagates read errors and unexpected short reads instead of silently skipping.
+(def- prewarm-fd-loop ((fd i64) (off i64) (sz i64) (fpath str)) -> bool (!fs-ro !try)
+  (if (fx>= off sz)
+    t
+    (let* ((rem (fx- sz off))
+           (want (if (fx< rem 4194304) rem 4194304)))
+      (match (rio/try-result (lambda () -> i64 (with-arena (len (fd-pread fd want off)))))
+        ((res/Err e) (error (cat "ERROR: failed to read checkpoint file during prewarm: " fpath ": " e)))
+        ((res/Ok got)
+         (if (fx<= got 0)
+           (error (cat "ERROR: unexpected EOF while prewarming checkpoint file: " fpath))
+           (prewarm-fd-loop fd (fx+ off got) sz fpath)))))))
+
+(def- prewarm-ext-p ((name str)) -> bool
+  (or (ends-with name ".safetensors") (ends-with name ".bin") (ends-with name ".json")))
+
+;; Walk checkpoint directory tree, following file symlinks (e.g. HuggingFace snapshot blobs),
+;; deduplicating reads by target (dev, ino), and failing on any unreadable weight file or subdir.
+(def- prewarm-entries-fd ((dfd i64) (cur-path str) (names StrList) (seen (map str bool))) -> (map str bool) (!fs !try)
+  (if (null names)
+    seen
+    (let ((nm (car names)))
+      (if (or (equal nm ".") (equal nm ".."))
+        (prewarm-entries-fd dfd cur-path (cdr names) seen)
+        (let* ((fpath (join-path cur-path nm))
+               (lst (fd-fstatat dfd nm 1))
+               (next-seen
+                 (cond
+                   ((not (vecp lst))
+                    (error (cat "ERROR: cannot stat checkpoint entry for prewarm: " fpath " (" (errno-str lst) ")")))
+                   ((dir-mode-p (at lst 3))
+                    (let ((sfd (fd-openat dfd nm 576 0)))
+                      (if (fx< sfd 0)
+                        (error (cat "ERROR: cannot open checkpoint subdirectory for prewarm: " fpath " (" (errno-str sfd) ")"))
+                        (unwind-protect
+                          (let ((subs (fd-readdir sfd)))
+                            (if (fixnump subs)
+                              (error (cat "ERROR: cannot read checkpoint subdirectory for prewarm: " fpath " (" (errno-str subs) ")"))
+                              (prewarm-entries-fd sfd fpath subs seen)))
+                          (fd-close sfd)))))
+                   ((prewarm-ext-p nm)
+                    ;; 384 = O_RDONLY | O_NONBLOCK | REGONLY: follows file symlinks safely while rejecting dirs/FIFOs.
+                    (let ((ffd (fd-openat dfd nm 384 0)))
+                      (if (fx< ffd 0)
+                        (error (cat "ERROR: cannot open checkpoint weight file for prewarm: " fpath " (" (errno-str ffd) ")"))
+                        (unwind-protect
+                          (let ((fst (fd-fstat ffd)))
+                            (if (or (not (vecp fst)) (not (regular-p (at fst 3))))
+                              (error (cat "ERROR: checkpoint weight entry is not a regular file: " fpath))
+                              (let ((key (cat (str (at fst 0)) ":" (str (at fst 1)))))
+                                (if (has seen key)
+                                  seen
+                                  (progn
+                                    (prewarm-fd-loop ffd 0 (at fst 4) fpath)
+                                    (put seen key t))))))
+                          (fd-close ffd)))))
+                   (t seen))))
+          (prewarm-entries-fd dfd cur-path (cdr names) next-seen))))))
+
+(def- prewarm-dir-page-cache ((root str)) -> bool (!fs !try)
+  (let ((dfd (fd-open root 512 0)))
+    (if (fx< dfd 0)
+      (error (cat "ERROR: cannot open checkpoint directory for page-cache prewarm: " root " (" (errno-str dfd) ")"))
+      (unwind-protect
+        (let ((entries (fd-readdir dfd)))
+          (if (fixnump entries)
+            (error (cat "ERROR: cannot read checkpoint directory for page-cache prewarm: " root " (" (errno-str entries) ")"))
+            (progn (prewarm-entries-fd dfd root entries (map)) t)))
+        (fd-close dfd)))))
+
+;; Stat regular file (following symlinks, as ldd/maps report .so symlinks) and add its size if (dev, ino) is unseen.
+(struct InodeAcc (seen (map str bool)) (total i64) (names StrList))
+
+;; Resolve final symlink target basename (bounded 32 hops) for clean soname reporting.
+(def- resolve-link-name ((path str) (hops i64)) -> str (!fs-ro !try)
+  (if (fx<= hops 0)
+    (path-basename path)
+    (let ((tgt (sys-readlink path)))
+      (if (null tgt)
+        (path-basename path)
+        (let ((next (if (starts-with tgt "/") tgt (join-path (path-dirname path) tgt))))
+          (resolve-link-name next (fx- hops 1)))))))
+
+(def- add-file-dedup ((path str) (acc InodeAcc) (record-name bool)) -> InodeAcc (!fs !try)
+  ;; 384 = O_RDONLY | O_NONBLOCK | REGONLY (follows .so symlinks safely while rejecting FIFOs/dirs).
+  (let ((fd (fd-open path 384 0)))
+    (if (fx< fd 0)
+      acc
+      (let ((st (unwind-protect (fd-fstat fd) (fd-close fd))))
+        (if (or (not (vecp st)) (not (regular-p (at st 3))))
+          acc
+          (let ((key (cat (str (at st 0)) ":" (str (at st 1)))))
+            (if (has (inodeacc-seen acc) key)
+              acc
+              (make-inodeacc (put (inodeacc-seen acc) key t)
+                             (fx+ (inodeacc-total acc) (at st 4))
+                             (if record-name (cons (resolve-link-name path 32) (inodeacc-names acc))
+                               (inodeacc-names acc))))))))))
+
+(def- add-files-dedup ((paths StrList) (acc InodeAcc) (record-name bool)) -> InodeAcc (!fs !try)
+  (if (null paths)
+    acc
+    (add-files-dedup (cdr paths) (add-file-dedup (car paths) acc record-name) record-name)))
+
+(def- has-substr-in-list ((xs StrList) (sub-s str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((fx>= (string-find (car xs) sub-s 0) 0) t)
+    (t (has-substr-in-list (cdr xs) sub-s))))
+
+(def- run-ldd-paths ((tools ExecTools) (ldd-bin str) (target str) (is-cuda bool) (timeout-s i64)) -> StrList (!io !fs !exec !try !actors)
+  (let ((r (run-child-bounded tools (list ldd-bin target) nil timeout-s)))
+    (cond
+      ((or (childres-timed-out r) (not (fx= (childres-rc r) 0)))
+       (error (cat "ERROR: ldd failed on " target " (rc=" (str (childres-rc r)) "): " (chomp-nls (childres-stderr r)))))
+      (is-cuda (core/parse-ldd-cuda-paths (childres-stdout r)))
+      (t (core/parse-ldd-libpython-paths (childres-stdout r))))))
+
+(def- regular-file-size ((path str)) -> i64 (!fs !try)
+  (let ((fd (fd-open path 384 0)))
+    (if (fx< fd 0)
+      (error (cat "ERROR: W5 footprint requires readable regular file: " path " (" (errno-str fd) ")"))
+      (let ((st (unwind-protect (fd-fstat fd) (fd-close fd))))
+        (if (and (vecp st) (regular-p (at st 3)))
+          (at st 4)
+          (error (cat "ERROR: W5 footprint requires regular file: " path)))))))
+
+;; ---- Isolated Subprocess Runners (AlienDiffusion, PyTorch Worker, W5) ----
+
+(def- alien-bench-argv ((cli-bin str) (model-dir str) (w core/Workload) (cond-path str)
+                         (warmup i64) (iters i64)) -> StrList
+  (let ((base (list cli-bin
+                    "--model" model-dir
+                    "--arch" (core/workload-arch w)
+                    "--height" (str (core/workload-h w))
+                    "--width" (str (core/workload-w w))
+                    "--batch" (str (core/workload-b w))
+                    "--steps" (str (core/workload-steps w))
+                    "--scheduler" (core/workload-sched w)
+                    "--autotune" "--bench" "--bench-include-rgb8"
+                    "--warmup" (str warmup)
+                    "--iters" (str iters))))
+    (if (equal (core/workload-arch w) "flux")
+      (append base (list "--no-text-encoders" "--cond" cond-path "--txt-len" "512"))
+      (append base (list "--class-id" "207" "--cfg" "4.0" "--cond" cond-path)))))
+
+(def- run-alien-block ((tools ExecTools) (cli-bin str) (py-bin str) (worker str) (no-nvml bool)
+                       (model-dir str) (w core/Workload) (cond-path str)
+                       (warmup i64) (iters i64) (timeout-s i64)) -> core/AlienBlock (!io !fs !exec !try !actors)
+  (let* ((cmd0 (alien-bench-argv cli-bin model-dir w cond-path warmup iters))
+         (cmd (if no-nvml cmd0 (append (list py-bin worker "--nvml-sample" "--") cmd0)))
+         (r (run-child-bounded tools cmd nil timeout-s)))
+    (cond
+      ((childres-timed-out r) (error (cat "ERROR: AlienDiffusion timed out after " (str timeout-s) "s")))
+      ((not (fx= (childres-rc r) 0))
+       (error (cat "ERROR: AlienDiffusion failed (" (str (childres-rc r)) "): "
+                   (chomp-nls (childres-stderr r)) " " (chomp-nls (childres-stdout r)))))
+      (t
+       (match (core/parse-alien-output (childres-stdout r) (not no-nvml))
+         ((res/Err e) (error (cat "ERROR: " e)))
+         ((res/Ok blk) blk))))))
+
+(def- run-pt-block ((tools ExecTools) (py-bin str) (worker str) (no-nvml bool)
+                    (model-dir str) (w core/Workload) (cond-path str)
+                    (compile-mode str) (warmup i64) (iters i64) (timeout-s i64)) -> core/PtBlock (!io !fs !exec !try !actors)
+  ;; Symmetric with run-alien-block: wrap PyTorch worker with the EXACT same external --nvml-sample -- helper!
+  (let* ((cmd0 (list py-bin worker "--worker-pt"
+                     "--model-dir" model-dir
+                     "--arch" (core/workload-arch w)
+                     "--height" (str (core/workload-h w))
+                     "--width" (str (core/workload-w w))
+                     "--batch" (str (core/workload-b w))
+                     "--steps" (str (core/workload-steps w))
+                     "--sched" (core/workload-sched w)
+                     "--cond" cond-path
+                     "--compile-mode" compile-mode
+                     "--warmup" (str warmup)
+                     "--iters" (str iters)))
+         (cmd (if no-nvml cmd0 (append (list py-bin worker "--nvml-sample" "--") cmd0)))
+         (r (run-child-bounded tools cmd nil timeout-s)))
+    (cond
+      ((childres-timed-out r) (error (cat "ERROR: PyTorch worker (" compile-mode ") timed out after " (str timeout-s) "s")))
+      ((not (fx= (childres-rc r) 0))
+       (error (cat "ERROR: PyTorch worker (" compile-mode ") failed (" (str (childres-rc r)) "): "
+                   (chomp-nls (childres-stderr r)) " " (chomp-nls (childres-stdout r)))))
+      (t
+       (match (core/parse-pt-worker-output (childres-stdout r) (not no-nvml))
+         ((res/Err e) (error (cat "ERROR: " e)))
+         ((res/Ok blk) blk))))))
+
+(def- query-pt-info ((tools ExecTools) (py-bin str) (worker str) (timeout-s i64)) -> core/PtInfo (!io !fs !exec !try !actors)
+  (let ((r (run-child-bounded tools (list py-bin worker "--worker-info") nil timeout-s)))
+    (if (or (childres-timed-out r) (not (fx= (childres-rc r) 0)))
+      (error (cat "ERROR: PyTorch --worker-info failed (" (str (childres-rc r)) "): " (chomp-nls (childres-stderr r))))
+      (match (core/parse-pt-info-output (childres-stdout r))
+        ((res/Err e) (error (cat "ERROR: " e)))
+        ((res/Ok info) info)))))
+
+(def- ensure-matched-cond ((tools ExecTools) (py-bin str) (worker str) (cond-dir str)
+                           (w core/Workload) (timeout-s i64)) -> str (!io !fs !exec !try !actors)
+  (let* ((cond-path (join-path cond-dir (cat "abba_cond_" (core/workload-id w) ".safetensors")))
+         (cmd (list py-bin worker "--make-cond"
+                    "--arch" (core/workload-arch w)
+                    "--height" (str (core/workload-h w))
+                    "--width" (str (core/workload-w w))
+                    "--batch" (str (core/workload-b w))
+                    "--cond" cond-path))
+         (r (run-child-bounded tools cmd nil timeout-s)))
+    (if (or (childres-timed-out r) (not (fx= (childres-rc r) 0)))
+      (error (cat "ERROR: --make-cond failed (" (str (childres-rc r)) "): " (chomp-nls (childres-stderr r))))
+      cond-path)))
+
+(def- make-cold-cache-env ((td str)) -> EnvList
+  (list (cat "TORCHINDUCTOR_CACHE_DIR=" (join-path td "inductor"))
+        (cat "TRITON_CACHE_DIR=" (join-path td "triton"))
+        (cat "CUDA_CACHE_PATH=" (join-path td "cuda"))
+        "TORCHINDUCTOR_FX_GRAPH_CACHE=0"))
+
+;; Measure ONLY child execution wall time (elapsed-ns captured immediately on child exit, BEFORE teardown!).
+(def- time-cold-cmd ((tools ExecTools) (label str) (argv StrList) (extra-env EnvList) (timeout-s i64)) -> f64 (!io !fs !exec !try !actors)
+  (let ((r (run-child-bounded tools argv extra-env timeout-s)))
+    (if (or (childres-timed-out r) (not (fx= (childres-rc r) 0)))
+      (error (cat "ERROR: W5 cold-start " label " failed (" (str (childres-rc r)) "): " (chomp-nls (childres-stderr r))))
+      (f64/ (f64 (childres-elapsed-ns r)) 1000000000.0))))
+
+(def- measure-pt-footprint ((tools ExecTools) (py-bin str) (worker str) (ldd-bin str) (timeout-s i64)) -> core/PtFootprint (!io !fs !exec !try !actors)
+  (let ((r (run-child-bounded tools (list py-bin worker "--w5-pt-footprint") nil timeout-s)))
+    (if (or (childres-timed-out r) (not (fx= (childres-rc r) 0)))
+      (error (cat "ERROR: PyTorch --w5-pt-footprint failed (" (str (childres-rc r)) "): " (chomp-nls (childres-stderr r))))
+      (let ((out (childres-stdout r)))
+        ;; Support both PT_W5_PATHS_JSON (real worker, Alien performs ldd + inode dedup) and PT_W5_FOOTPRINT_JSON.
+        (match (core/parse-w5-pt-paths-output out)
+          ((res/Ok pp)
+           (let* ((exe (core/ptfootprintpaths-exe pp))
+                  (libpy (run-ldd-paths tools ldd-bin exe nil timeout-s))
+                  (acc0 (add-file-dedup exe (make-inodeacc (map) 0 nil) nil))
+                  (acc1 (add-files-dedup libpy acc0 nil))
+                  (acc-a (add-files-dedup (core/ptfootprintpaths-pkg-files pp) acc1 nil))
+                  (acc-b (add-files-dedup (core/ptfootprintpaths-cuda-files pp)
+                                          (make-inodeacc (inodeacc-seen acc-a) 0 nil) t)))
+             (if (fx<= (inodeacc-total acc-b) 0)
+               (error "ERROR: No readable CUDA toolkit .so files mapped in PyTorch process")
+               (core/make-ptfootprint (inodeacc-total acc-a)
+                                      (fx+ (inodeacc-total acc-a) (inodeacc-total acc-b))
+                                      (len (core/sort-strings-unique (inodeacc-names acc-b)))
+                                      (core/ptfootprintpaths-pkg-count pp)))))
+          ((res/Err _e1)
+           (match (core/parse-w5-pt-footprint-output out)
+             ((res/Ok fp) fp)
+             ((res/Err e2) (error (cat "ERROR: " e2))))))))))
+
+(def- measure-w5 ((tools ExecTools) (cli-bin str) (py-bin str) (worker str) (ldd-bin str)
+                  (dit-dir str) (timeout-s i64)) -> core/W5Report (!io !fs !exec !try !actors)
+  (let* ((so-path (join-path (path-dirname cli-bin) "libalien_diffusion_cuda.so"))
+         (alien-no-cuda (fx+ (regular-file-size cli-bin) (regular-file-size so-path)))
+         (p1 (run-ldd-paths tools ldd-bin cli-bin t timeout-s))
+         (p2 (run-ldd-paths tools ldd-bin so-path t timeout-s))
+         (acc (add-files-dedup (append p1 p2) (make-inodeacc (map) 0 nil) t))
+         (resolved (core/sort-strings-unique (inodeacc-names acc))))
+    (if (or (not (has-substr-in-list resolved "cudart"))
+            (not (has-substr-in-list resolved "cublasLt")))
+      (error (cat "ERROR: W5 ldd failed to resolve libcudart/libcublasLt: " (string-join resolved ", ")))
+      nil)
+    (let ((pt-fp (measure-pt-footprint tools py-bin worker ldd-bin timeout-s)))
+      (prewarm-dir-page-cache dit-dir)
+      (let* ((alien-det-s
+               (with-private-dir tools "ad_w5_a" (lambda ((td str)) -> f64
+                 (time-cold-cmd tools "alien-det"
+                   (list cli-bin "--model" dit-dir "--arch" "dit" "--height" "256" "--width" "256"
+                         "--batch" "1" "--steps" "25" "--scheduler" "dpm2m" "--class-id" "207"
+                         "--no-graph" "--out" (join-path td "w5_cold_alien_det.png"))
+                   (make-cold-cache-env td) timeout-s))))
+             (pt-eager-s
+               (with-private-dir tools "ad_w5_b" (lambda ((td str)) -> f64
+                 (time-cold-cmd tools "pt-eager"
+                   (list py-bin worker "--w5-pt-cold" "--model-dir" dit-dir
+                         "--compile-mode" "none" "--out-png" (join-path td "w5_cold_pt_eager.png"))
+                   (make-cold-cache-env td) timeout-s))))
+             (alien-auto-s
+               (with-private-dir tools "ad_w5_c" (lambda ((td str)) -> f64
+                 (time-cold-cmd tools "alien-auto"
+                   (list cli-bin "--model" dit-dir "--arch" "dit" "--height" "256" "--width" "256"
+                         "--batch" "1" "--steps" "25" "--scheduler" "dpm2m" "--class-id" "207"
+                         "--autotune" "--out" (join-path td "w5_cold_alien_auto.png"))
+                   (make-cold-cache-env td) timeout-s))))
+             (pt-comp-s
+               (with-private-dir tools "ad_w5_d" (lambda ((td str)) -> f64
+                 (time-cold-cmd tools "pt-compile"
+                   (list py-bin worker "--w5-pt-cold" "--model-dir" dit-dir
+                         "--compile-mode" "reduce-overhead" "--out-png" (join-path td "w5_cold_pt_compile.png"))
+                   (make-cold-cache-env td) timeout-s)))))
+        (core/build-w5-report alien-no-cuda (inodeacc-total acc) resolved pt-fp
+                              alien-det-s pt-eager-s alien-auto-s pt-comp-s)))))
+
+;; ---- Full A-B-B-A Workload Loop ----
+
+(def- run-one-workload ((tools ExecTools) (a core/Args) (cli-bin str) (py-bin str)
+                        (cond-dir str) (w core/Workload)) -> core/WorkloadRow (!io !fs !exec !try !actors)
+  (let* ((mdir (if (equal (core/workload-arch w) "dit") (core/args-dit-dir a) (core/args-flux-dir a)))
+         (worker (core/args-worker a))
+         (no-nvml (core/args-no-nvml a))
+         (warmup (core/args-warmup a))
+         (iters (core/args-iters-per-block a))
+         (to-s (core/args-timeout a))
+         (cond-path (ensure-matched-cond tools py-bin worker cond-dir w to-s)))
+    (if (not (say-out (cat "\n=== True A-B-B-A Workload: " (core/workload-id w)
+                           " (2x" (str iters) "=" (str (fx* 2 iters)) " iters/arm) ===")))
+      (error "stdout write failed")
+      nil)
+    ;; Optional max-autotune vs reduce-overhead compile probe
+    (let* ((probe-pair
+             (if (core/args-probe-max-autotune a)
+               (let* ((p-ro (run-pt-block tools py-bin worker no-nvml mdir w cond-path "reduce-overhead" 2 3 to-s))
+                      (ro-med (core/median-f64 (core/ptblock-times-ms p-ro)))
+                      (ma-res (rio/try-result (lambda () -> core/PtBlock
+                                (run-pt-block tools py-bin worker no-nvml mdir w cond-path "max-autotune" 2 3 to-s)))))
+                 (match ma-res
+                   ((res/Ok p-ma)
+                    (let* ((ma-med (core/median-f64 (core/ptblock-times-ms p-ma)))
+                           (chosen (if (f64< ma-med ro-med) "max-autotune" "reduce-overhead"))
+                           (pr (core/make-compileprobe t (core/round-f64 ro-med 2) t (core/round-f64 ma-med 2) "")))
+                      (if (not (say-out (cat "  [Compile Probe] reduce-overhead=" (core/fmt-fixed-f64 ro-med 2 nil)
+                                             " ms vs max-autotune=" (core/fmt-fixed-f64 ma-med 2 nil)
+                                             " ms -> selected " chosen)))
+                        (error "stdout write failed")
+                        nil)
+                      (cons chosen pr)))
+                   ((res/Err e)
+                    (let ((pr (core/make-compileprobe t (core/round-f64 ro-med 2) nil 0.0
+                                                      (core/sanitize-trunc-utf8 (chomp-nls e) 200))))
+                      (if (not (say-out (cat "  [Compile Probe] reduce-overhead=" (core/fmt-fixed-f64 ro-med 2 nil)
+                                             " ms vs max-autotune=ERR -> selected reduce-overhead")))
+                        (error "stdout write failed")
+                        nil)
+                      (cons "reduce-overhead" pr)))))
+               (cons "reduce-overhead" (core/make-compileprobe nil 0.0 nil 0.0 ""))))
+           (chosen (car probe-pair))
+           (probe (cdr probe-pair))
+           ;; Pair 1: A1 -> E1 -> E2 -> A2
+           (ae1 (run-alien-block tools cli-bin py-bin worker no-nvml mdir w cond-path warmup iters to-s))
+           (e1  (run-pt-block tools py-bin worker no-nvml mdir w cond-path "none" warmup iters to-s))
+           (e2  (run-pt-block tools py-bin worker no-nvml mdir w cond-path "none" warmup iters to-s))
+           (ae2 (run-alien-block tools cli-bin py-bin worker no-nvml mdir w cond-path warmup iters to-s))
+           ;; Pair 2: A1 -> C1 -> C2 -> A2
+           (ac1 (run-alien-block tools cli-bin py-bin worker no-nvml mdir w cond-path warmup iters to-s))
+           (c1  (run-pt-block tools py-bin worker no-nvml mdir w cond-path chosen warmup iters to-s))
+           (c2  (run-pt-block tools py-bin worker no-nvml mdir w cond-path chosen warmup iters to-s))
+           (ac2 (run-alien-block tools cli-bin py-bin worker no-nvml mdir w cond-path warmup iters to-s))
+           (row (core/build-workload-row w chosen probe ae1 e1 e2 ae2 ac1 c1 c2 ac2
+                                         (core/args-n-boot a) (core/args-seed a))))
+      (if (not (say-out (core/format-workload-summary row)))
+        (error "stdout write failed")
+        nil)
+      row)))
+
+(def- run-workloads-loop ((tools ExecTools) (a core/Args) (cli-bin str) (py-bin str)
+                          (cond-dir str) (ws (list core/Workload))
+                          (acc (list core/WorkloadRow))) -> (list core/WorkloadRow) (!io !fs !exec !try !actors)
+  (if (null ws)
+    (reverse acc)
+    (let ((row (run-one-workload tools a cli-bin py-bin cond-dir (car ws))))
+      (run-workloads-loop tools a cli-bin py-bin cond-dir (cdr ws) (cons row acc)))))
+
+;; Verify stdout (fd 1) is open BEFORE opening any files/pipes, then reserve closed fd 0 / fd 2
+;; onto /dev/null so internal proc-spawn pipes and file opens can NEVER alias fd 0, 1, or 2.
+(def- guard-stdio-fds! () -> bool !fs
+  (if (not (vecp (fd-fstat 1)))
+    (error "ERROR: cannot write to standard output")
+    (let* ((r0 (if (vecp (fd-fstat 0)) 0 (fd-open "/dev/null" 0 0)))
+           (r2 (if (vecp (fd-fstat 2)) 2 (fd-open "/dev/null" 1 0))))
+      (if (or (fx< r0 0) (fx< r2 0))
+        (error "ERROR: cannot reserve closed stdio descriptor via /dev/null")
+        t))))
+
+(def- run-all ((a core/Args)) -> i64 (!io !fs !exec !try !actors)
+  (let* (;; Verify stdout is open and reserve closed stdin/stderr BEFORE opening any file/dir or spawning watchdog!
+         (_chk-stdio (guard-stdio-fds!))
+         ;; Snapshot pre-existing direct children (e.g. `sleep 60 & exec bench_abba`) so teardown never kills them.
+         (pre-kids (snapshot-pre-kids (self-proc-info)))
+         (out-path (core/args-out-json a))
+         ;; Validate --out-json non-symlink ancestors, leaf target, and writability BEFORE launching any GPU child!
+         (_chk-out (precheck-out-path out-path))
+         (tools0 (discover-exec-tools pre-kids))
+         (cli-bin (require-exec-bin "--cli" (core/args-cli a)))
+         (py-bin (require-exec-bin "--python" (core/args-python a)))
+         (worker (core/args-worker a))
+         ;; Open --worker with 448 (O_NOFOLLOW | O_NONBLOCK | REGONLY).
+         (_chk-w (let ((wfd (fd-open worker 448 0)))
+                   (if (fx< wfd 0)
+                     (error (cat "ERROR: --worker is not a readable non-symlink regular file: " worker " (" (errno-str wfd) ")"))
+                     (fd-close wfd))))
+         ;; Validate --cond-dir with 576 (O_NOFOLLOW | O_DIRECTORY) up front when given.
+         (_chk-cd (if (not (equal (core/args-cond-dir a) ""))
+                    (let ((cfd (fd-open (core/args-cond-dir a) 576 0)))
+                      (if (fx< cfd 0)
+                        (error (cat "ERROR: --cond-dir is not an existing non-symlink directory: "
+                                    (core/args-cond-dir a) " (" (errno-str cfd) ")"))
+                        (fd-close cfd)))
+                    0))
+         (ldd-bin (if (core/args-measure-w5 a) (require-exec-bin "--ldd" (core/args-ldd a)) ""))
+         (ws (match (core/select-workloads (core/args-only a))
+               ((res/Ok xs) xs)
+               ((res/Err e) (error (cat "ERROR: " e)))))
+         (tools (start-watchdog! tools0)))
+    (unwind-protect
+      (let* ((info (query-pt-info tools py-bin worker (core/args-timeout a)))
+             (rows (if (not (equal (core/args-cond-dir a) ""))
+                     (run-workloads-loop tools a cli-bin py-bin (core/args-cond-dir a) ws nil)
+                     (with-private-dir tools "ad_abba_cond" (lambda ((td str)) -> (list core/WorkloadRow)
+                       (run-workloads-loop tools a cli-bin py-bin td ws nil)))))
+             (w5 (if (core/args-measure-w5 a)
+                   (measure-w5 tools cli-bin py-bin worker ldd-bin (core/args-dit-dir a) (core/args-timeout a))
+                   nil))
+             (_w5-banner
+               (if (and (not (null w5))
+                     (not (say-out (core/format-w5-summary w5))))
+                 (error "stdout write failed")
+                 nil))
+             (doc (core/make-resultdoc
+                    (core/ptinfo-device-nvml-name info)
+                    (core/args-device-arch a)
+                    (core/ptinfo-torch info)
+                    (core/ptinfo-diffusers info)
+                    (core/format-protocol (core/args-iters-per-block a) (core/args-warmup a) (core/args-no-nvml a))
+                    rows w5))
+             (json-text (core/format-compact-json doc)))
+        (publish-atomic out-path json-text)
+        (if (say-out (cat "\n[OK] Wrote True A-B-B-A Gate B results -> " out-path)) 0 1))
+      (stop-watchdog! tools))))
+
+;; ---- Entry Point ----
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+  (let* ((raw-args (cdr (sys-argv)))
+         (wd-rc (maybe-run-watchdog raw-args)))
+    (if (not (null wd-rc))
+      wd-rc
+      (let ((ce-rc (maybe-run-child-exec raw-args)))
+        (if (not (null ce-rc))
+          ce-rc
+          (match (core/parse-args raw-args)
+            ((core/Help) (if (say-out (core/help-text)) 0 1))
+            ((core/Bad msg)
+             (say-err (cat (core/usage-text) "\nbench_abba.aln: error: " msg))
+             2)
+            ((core/Run a)
+             (match (rio/try-result (lambda () -> i64 (run-all a)))
+               ((res/Ok rc) rc)
+               ((res/Err e)
+                (let ((clean (chomp-nls e)))
+                  (if (not (equal clean "stdout write failed"))
+                    (say-err clean)
+                    nil))
+                1)))))))))
