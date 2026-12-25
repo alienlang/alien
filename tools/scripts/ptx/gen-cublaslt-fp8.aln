@@ -85,8 +85,9 @@
                       (xa-try
                         (lambda ()
                           (let ((res (sh/exec-env (list (cons "TMPDIR" td))
-                                                  (list (str ar) "--lib-dir" lib-dir emit-script
-                                                        "--out-dir" td "--only" "fp8") "")))
+                                                  (list (str ar) "--lib-dir" lib-dir
+                                                        "--lib-dir" (sh/path-join root "ext/ml/kernels")
+                                                        emit-script "--out-dir" td "--only" "fp8") "")))
                             (if (fx= (at res 0) 0)
                               (sh/read-file-or (sh/path-join td "rt_cublaslt_fp8_ptx.h") nil)
                               (progn

@@ -354,11 +354,65 @@
        "          }\n"
        "}\n\n"))
 
+
+;; Collects relative header/source entries across ext/ml and every configured header folder in tools/ml/header_dirs.txt
+;; into a map basename -> full-path.
+(def- add-ml-dir-files ((dir str) (ents (list str)) (only-h bool) (m (map str str))) -> (map str str)
+  (if (null ents) m
+    (let ((e (car ents)))
+      (if (if only-h (s/ends-with e ".h") (or (s/ends-with e ".h") (equal e "alien_ml_rt.c")))
+        (add-ml-dir-files dir (cdr ents) only-h (put m e (sh/path-join dir e)))
+        (add-ml-dir-files dir (cdr ents) only-h m)))))
+
+(def- collect-ml-file-map ((dirs (list str)) (first bool) (m (map str str))) -> (map str str) !fs-ro
+  (if (null dirs) m
+    (let ((d (car dirs)))
+      (collect-ml-file-map (cdr dirs) nil
+                           (add-ml-dir-files d (s/sort-strings (sys-readdir d)) (not first) m)))))
+
+(def- ml-file-map-keys ((m (map str str))) -> (list str)
+  (s/sort-strings (map-fold (lambda ((ks (list str)) (k str) (_v str)) -> (list str) (cons k ks)) nil m)))
+
+;; Scan all mapped ext/ml headers plus alien_ml_rt.c for file-scope char array symbols.
+(def- discover-char-array-syms-map ((fmap (map str str)) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null names)
+    (reverse acc)
+    (let ((name (car names)))
+      (if (and (has fmap name) (or (s/ends-with name ".h") (equal name "alien_ml_rt.c")))
+        (discover-char-array-syms-map fmap (cdr names)
+                                      (extract-c-char-arrays-lines (s/split-lines (read-file (get fmap name))) acc))
+        (discover-char-array-syms-map fmap (cdr names) acc)))))
+
+;; Return every mapped ext/ml file reachable from work through quoted includes across ext/ml and header folders.
+(def- reachable-includes-map ((fmap (map str str)) (work (list str)) (seen (list str))) -> (list str) !fs-ro
+  (if (null work)
+    seen
+    (let ((name (car work)))
+      (if (or (not (null (member name seen))) (not (has fmap name)))
+        (reachable-includes-map fmap (cdr work) seen)
+        (reachable-includes-map fmap (append (local-includes-lines (s/split-lines (read-file (get fmap name))) nil)
+                                             (cdr work))
+                                (cons name seen))))))
+
+;; Group file-scope char arrays of mapped standalone headers outside the alien_ml_rt.c include closure.
+(def- standalone-array-groups-map ((fmap (map str str)) (names (list str)) (reach (list str))
+                                   (acc (list (pair str (list str))))) -> (list (pair str (list str))) !fs-ro
+  (if (null names)
+    (reverse acc)
+    (let ((name (car names)))
+      (if (or (not (s/ends-with name ".h")) (not (null (member name reach))) (not (has fmap name)))
+        (standalone-array-groups-map fmap (cdr names) reach acc)
+        (let ((syms (reverse (extract-c-char-arrays-lines
+                               (s/split-lines (read-file (get fmap name))) nil))))
+          (standalone-array-groups-map fmap (cdr names) reach
+                                       (if (null syms) acc (cons (cons name syms) acc))))))))
+
 ;; Return the C11 compile-and-link command shared by every PTX extractor, so the runtime and
 ;; standalone extractors always link the same libm, libdl and pthread set and see generated PTX overlays.
-(def- extractor-cc-cmd ((cc str) (c-path str) (bin-path str) (ptx-dir str) (w2f (list str))) -> (list str)
-  (append (list cc "-std=c11" "-O0" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml" c-path)
-          (append w2f (list "-o" bin-path "-lm" "-ldl" "-lpthread"))))
+(def- extractor-cc-cmd ((cc str) (c-path str) (bin-path str) (ptx-dir str) (w2f (list str))) -> (list str) !fs-ro
+  (append (list cc "-std=c11" "-O0" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml")
+          (append (rb/ml-header-inc-flags ".")
+                  (cons c-path (append w2f (list "-o" bin-path "-lm" "-ldl" "-lpthread"))))))
 
 ;; Build the C11 extractor source that includes only ext/ml/alien_ml_rt.c and writes every embedded
 ;; and generated PTX module of its include closure; standalone headers get their own extractors.
@@ -843,8 +897,9 @@
   (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))
          (_chk (if (null ar) (error "gate2_builtin_ptx: alien-run not found for emit_ml_ptx.aln") nil))
          (res (sh/exec-env (list (cons "TMPDIR" tmp-dir))
-                           (list (str ar) "--lib-dir" "lib"
-                                 "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir) "")))
+                           (append (list (str ar) "--lib-dir" "lib")
+                                   (rb/ml-kernel-mod-lib-flags ".")
+                                   (list "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir)) "")))
     (if (fx= (at res 0) 0)
       t
       (error (cat "emit_ml_ptx.aln failed in gate2_builtin_ptx: " (at res 2))))))
@@ -858,10 +913,11 @@
 
 ;; Gate 2: Extract every embedded + generated PTX module via C11 and verify sm_80/sm_89/sm_90 0-spill and 0-stack.
 (def- test-gate2-builtin-ptx () -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((entries (s/sort-strings (sys-readdir "ext/ml")))
-         (reach (reachable-includes-loop "ext/ml" (list "alien_ml_rt.c") nil))
-         (cands (discover-char-array-syms-loop "ext/ml" (reachable-entries entries reach nil) nil))
-         (standalone (standalone-array-groups "ext/ml" entries reach nil))
+  (let* ((fmap (collect-ml-file-map (rb/ml-header-dirs ".") t (make-map)))
+         (entries (ml-file-map-keys fmap))
+         (reach (reachable-includes-map fmap (list "alien_ml_rt.c") nil))
+         (cands (discover-char-array-syms-map fmap (reachable-entries entries reach nil) nil))
+         (standalone (standalone-array-groups-map fmap entries reach nil))
          (_u (check-unique-groups standalone cands))
          (cc (find-cc-exe)))
     (if (null cc)

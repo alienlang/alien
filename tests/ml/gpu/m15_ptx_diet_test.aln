@@ -121,7 +121,7 @@
 (def- repack! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((stage (sh/path-join tmp "stage"))
          (_mk (sh/mkdir-p stage))
-         (cp-r (sh/exec-cmd (list "/bin/sh" "-c" "cp ext/ml/*.h ext/ml/*.c ext/ml/*.m \"$1\"/" "--" stage) ""))
+         (cp-r (sh/exec-cmd (list "/bin/sh" "-c" "cp ext/ml/*.h ext/ml/*.c ext/ml/*.m \"$1\"/; if [ -f tools/ml/header_dirs.txt ]; then while IFS= read -r d; do [ -n \"$d\" ] && [ -d \"ext/ml/$d\" ] && cp ext/ml/\"$d\"/*.h \"$1\"/; done < tools/ml/header_dirs.txt; fi" "--" stage) ""))
          (_cp (check! (cat "stage ext/ml sources: " (at cp-r 2)) (fx= (at cp-r 0) 0)))
          (hsoc-c (sh/path-join stage "rt_cuda_hopper_soc_ptx.c"))
          (hr (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
@@ -152,7 +152,7 @@
     t))
 
 ;; Builds the freestanding Typed Alien-S CRC-32 & LZMA + Wave 10B PTX-codec leaf objects into tmp.
-(def- build-codec-leaf! ((tmp str)) -> (list str) (!io !exec)
+(def- build-codec-leaf! ((tmp str)) -> (list str) (!io !fs-ro !exec)
   (let* ((obj (sh/path-join tmp "rt_ptx_codec_leaves.o"))
          (w10b (sh/path-join tmp "rt_w10b_path_cluster_leaves_a.o"))
          (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
@@ -160,7 +160,7 @@
                                "--out" obj "--alien" "build/alien" "--verifier" "build/alien-ir-verify") ""))
          (_c1 (check! (cat "build rt_ptx_codec_leaves.o: " (at r 1) (at r 2)) (fx= (at r 0) 0)))
          (r2 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                "--src" "ext/ml/kernels/rt_w10b_path_cluster_leaves_a.aln"
+                                "--src" (rb/resolve-kernel-file "." "rt_w10b_path_cluster_leaves_a.aln")
                                 "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln" "--quoted-def" "auto"
                                 "--visibility" "hidden" "--out" w10b "--alien" "build/alien"
                                 "--verifier" "build/alien-ir-verify") ""))
@@ -168,11 +168,11 @@
     (list obj w10b)))
 
 ;; Compiles ext/ml/test_rt_ptx_codec.c linked against leaf-objs with cc and flags into out; returns "" or output.
-(def- build-codec-test ((cc str) (flags (list str)) (leaf-objs (list str)) (out str)) -> str (!exec)
+(def- build-codec-test ((cc str) (flags (list str)) (leaf-objs (list str)) (out str)) -> str (!fs-ro !exec)
   (let ((r (sh/exec-cmd (append (cons cc (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
-                                                       "-fno-fast-math" "-rdynamic" "-Iext/ml"
-                                                       "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES")
-                                                 flags))
+                                                       "-fno-fast-math" "-rdynamic" "-Iext/ml")
+                                                 (append (rb/ml-header-inc-flags ".")
+                                                         (cons "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" flags))))
                                 (append (list "ext/ml/test_rt_ptx_codec.c")
                                         (append leaf-objs (list "-o" out "-pthread" "-ldl"))))
                         "")))
@@ -361,7 +361,7 @@
     (test-valgrind! ccs tmp leaf-objs corpus)))
 
 ;; Builds the codec test with the first compiler that accepts flags; returns the binary path or "".
-(def- first-build ((ccs (list str)) (flags (list str)) (leaf-objs (list str)) (out str)) -> str (!exec)
+(def- first-build ((ccs (list str)) (flags (list str)) (leaf-objs (list str)) (out str)) -> str (!fs-ro !exec)
   (cond ((null ccs) "")
         ((fx= (len (build-codec-test (car ccs) flags leaf-objs out)) 0) out)
         (t (first-build (cdr ccs) flags leaf-objs out))))

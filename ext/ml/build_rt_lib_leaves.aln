@@ -403,6 +403,48 @@
                      (maybe-file-sha256 ar))))
     (s/bytes-to-hex (sha256 (string-join parts ":")))))
 
+
+;; Reads safe subfolder names from <repo>/tools/ml/kernel_dirs.txt.
+(def- read-ksubdirs ((repo str)) -> (list str) !fs-ro
+  (let ((fp (sh/path-join repo "tools/ml/kernel_dirs.txt")))
+    (if (not (reg-stat-p (sys-lstat fp)))
+      nil
+      (keep-safe-ksubdirs (s/split-lines (read-file fp)) nil))))
+
+(def- keep-safe-ksubdirs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((d (s/trim (car xs))))
+      (if (and (fx> (len d) 0) (not (s/starts-with d "#")) (not (equal d "."))
+               (not (equal d "..")) (not (s/contains d "/")))
+        (keep-safe-ksubdirs (cdr xs) (cons d acc))
+        (keep-safe-ksubdirs (cdr xs) acc)))))
+
+;; Locates kernel file fname under kdir or any subfolder listed in tools/ml/kernel_dirs.txt, refusing symlinks/ambiguity.
+(def- find-kdir-hits ((kdir str) (subs (list str)) (fname str) (acc (list str))) -> (list str) !fs-ro
+  (if (null subs) (reverse acc)
+    (let* ((d (sh/path-join kdir (car subs)))
+           (dst (sys-lstat d))
+           (cand (sh/path-join d fname))
+           (st (sys-lstat cand)))
+      (cond
+        ((symlink-stat-p dst) (error (cat "build_rt_lib_leaves: symlinked kernel dir refused: " d)))
+        ((null st) (find-kdir-hits kdir (cdr subs) fname acc))
+        ((symlink-stat-p st) (error (cat "build_rt_lib_leaves: symlinked leaf source refused: " cand)))
+        ((reg-stat-p st) (find-kdir-hits kdir (cdr subs) fname (cons cand acc)))
+        (t (find-kdir-hits kdir (cdr subs) fname acc))))))
+
+(def- resolve-kfile ((repo str) (kdir str) (fname str)) -> str !fs-ro
+  (let* ((direct (sh/path-join kdir fname))
+         (st (sys-lstat direct)))
+    (cond
+      ((symlink-stat-p st) direct)
+      ((reg-stat-p st) direct)
+      (t (let ((hits (find-kdir-hits kdir (read-ksubdirs repo) fname nil)))
+           (cond
+             ((null hits) direct)
+             ((null (cdr hits)) (car hits))
+             (t (error (cat "build_rt_lib_leaves: ambiguous kernel file " fname)))))))))
+
 ;; Refuse non-regular siblings even on a warm W3A archive hit.
 (def- w3a-part-sha ((dir str) (name str)) -> str !fs-ro
   (let ((p (sh/path-join dir name)))
@@ -430,7 +472,7 @@
         (and (eq (at tr 0) 'ok) (at tr 1))))))
 
 ;; Validates Wave 3 leaf sources/destinations and collects compile jobs plus (dst . stamp) pairs for verified staging.
-(def- plan-w3-jobs! ((specs (list (pair str str))) (kdir str) (out-dir str) (ar str) (lib-dir str)
+(def- plan-w3-jobs! ((repo str) (specs (list (pair str str))) (kdir str) (out-dir str) (ar str) (lib-dir str)
                      (builder str) (prelude str) (w3-tgt str) (w3-fmt str) (tc-sha str)
                      (alien str) (comp str) (verifier str)
                      (jobs (list any)) (objs (list str)) (stamps (list (pair str str))))
@@ -440,7 +482,7 @@
     (let* ((sp (car specs))
            (nm (car sp))
            (qd (cdr sp))
-           (src (sh/path-join kdir (cat nm ".aln")))
+           (src (resolve-kfile repo kdir (cat nm ".aln")))
            (dst (sh/path-join out-dir (cat nm ".o")))
            (src-st (sys-lstat src))
            (dst-st (sys-lstat dst)))
@@ -452,7 +494,7 @@
         (t
          (let ((stamp (w3-input-stamp src qd tc-sha)))
            (if (w3-obj-fresh-p dst stamp)
-             (plan-w3-jobs! (cdr specs) kdir out-dir ar lib-dir builder prelude w3-tgt w3-fmt tc-sha
+             (plan-w3-jobs! repo (cdr specs) kdir out-dir ar lib-dir builder prelude w3-tgt w3-fmt tc-sha
                             alien comp verifier jobs (cons dst objs) (cons (cons dst stamp) stamps))
              (let ((job (vec nm
                              (list ar "--lib-dir" lib-dir builder "--visibility" "hidden"
@@ -461,7 +503,7 @@
                                    "--out" dst "--alien" alien "--compiler" comp
                                    "--verifier" verifier "--stamp-key" stamp)
                              (list (cons "TMPDIR" out-dir)) nil 300)))
-               (plan-w3-jobs! (cdr specs) kdir out-dir ar lib-dir builder prelude w3-tgt w3-fmt tc-sha
+               (plan-w3-jobs! repo (cdr specs) kdir out-dir ar lib-dir builder prelude w3-tgt w3-fmt tc-sha
                               alien comp verifier (cons job jobs) (cons dst objs) (cons (cons dst stamp) stamps))))))))))
 
 ;; Checks parallel job results, returning nil and printing stderr on the first failure.
@@ -586,7 +628,7 @@
        (print-err (cat "build_rt_lib_leaves: missing or symlinked prelude: " prelude)) nil)
       (t
        (let* ((tc-sha (w3-toolchain-sha alien comp verifier ar builder prelude w3-tgt w3-fmt))
-              (plan (plan-w3-jobs! specs kdir out-dir ar lib-dir builder prelude w3-tgt w3-fmt tc-sha
+              (plan (plan-w3-jobs! (sh/dirname (sh/dirname (sh/dirname kdir))) specs kdir out-dir ar lib-dir builder prelude w3-tgt w3-fmt tc-sha
                                    alien comp verifier nil nil nil)))
          (if (not (equal (at plan 0) "ok"))
            (progn (print-err (cat "build_rt_lib_leaves: " (at plan 1))) nil)
@@ -767,7 +809,7 @@
                                 (progn (print-err (cat "build_rt_lib_leaves: " (cdr bt))) 1))
                                ((and (check-leaf-imports! kdir only-leaf)
                                      (compile-leaf! alien lib-dir out-dir (cdr bt)
-                                                    (sh/path-join kdir (cat only-leaf ".aln"))
+                                                    (resolve-kfile repo kdir (cat only-leaf ".aln"))
                                                     (sh/path-join out-dir (cat only-leaf ".o"))))
                                 0)
                                (t 1)))
@@ -777,12 +819,12 @@
                                                (if (not (eq (car bt) 'ok))
                                                  (progn (print-err (cat "build_rt_lib_leaves: " (cdr bt))) nil)
                                                  (let ((target (cdr bt)))
-                                                   (and (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dlpack_leaves.aln")
+                                                   (and (compile-leaf! alien lib-dir out-dir target (resolve-kfile repo kdir "rt_dlpack_leaves.aln")
                                                                        (sh/path-join out-dir "rt_dlpack_leaves.o"))
-                                                        (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dw_stream_leaves.aln")
+                                                        (compile-leaf! alien lib-dir out-dir target (resolve-kfile repo kdir "rt_dw_stream_leaves.aln")
                                                                        (sh/path-join out-dir "rt_dw_stream_leaves.o"))
                                                         (if with-hsoc
-                                                          (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_hopper_soc_leaves.aln")
+                                                          (compile-leaf! alien lib-dir out-dir target (resolve-kfile repo kdir "rt_hopper_soc_leaves.aln")
                                                                          (sh/path-join out-dir "rt_hopper_soc_leaves.o"))
                                                           t)))))))
                                   (ok-w3 (and ok-base

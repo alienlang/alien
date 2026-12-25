@@ -350,6 +350,35 @@
            (let ((wh (sh/which "alien-run")))
              (if (and (stringp wh) (exec-file-ok-p wh)) wh nil))))))))
 
+
+;; Splits text lines into safe non-empty folder segments (skipping comments) ending with "_mods".
+(def- split-mod-dirs-loop ((s str) (i i64) (n i64) (kdir str) (acc (list str))) -> (list str) !fs-ro
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((nl (bytes-find-byte s i 10))
+           (e (if (fx< nl 0) n nl))
+           (raw (sub s i e))
+           (rlen (len raw))
+           (d (if (and (fx> rlen 0) (fx= (byte raw (fx- rlen 1)) 13)) (sub raw 0 (fx- rlen 1)) raw))
+           (dlen (len d))
+           (nxt (if (fx< nl 0) n (fx+ nl 1))))
+      (if (and (fx>= dlen 5) (equal (sub d (fx- dlen 5) dlen) "_mods") (not (fx= (byte d 0) 35)))
+        (let ((full (sh/path-join kdir d)))
+          (if (sh/dir-p full)
+            (split-mod-dirs-loop s nxt n kdir (cons full (cons "--lib-dir" acc)))
+            (split-mod-dirs-loop s nxt n kdir acc)))
+        (split-mod-dirs-loop s nxt n kdir acc)))))
+
+;; Extra --lib-dir flags for emit_ml_ptx_w3e.aln from tools/ml/kernel_dirs.txt (or --lib-dir kdir once TOPIC-FOLDERS exists).
+(def- w3e-kernel-lib-flags ((root str) (kdir str)) -> (list str) (!fs-ro !try)
+  (if (sh/file-p (sh/path-join kdir "TOPIC-FOLDERS"))
+    (list "--lib-dir" kdir)
+    (let ((kf (sh/path-join root "tools/ml/kernel_dirs.txt")))
+      (if (not (sh/file-p kf))
+        nil
+        (let ((txt (sh/read-file-or kf "")))
+          (split-mod-dirs-loop txt 0 (len txt) kdir nil))))))
+
 ;; Delegates P2-W3E overlay emission to sibling emit_ml_ptx_w3e.aln fail-closed.
 (def- run-w3e-subrunner ((dir str) (only str) (explicit-lib (? str))) -> bool (!io !fs-ro !exec !try)
   (let* ((raw-script (sh/getenv "ALIEN_SCRIPT_PATH"))
@@ -374,7 +403,9 @@
        (progn (print-err (cat "emit_ml_ptx: missing or non-regular sub-runner: " w3e-script)) nil))
       (t
        (let ((res (sh/exec-env (list (cons "ALIEN_RUN" ar) (cons "ALIEN_LIB_DIR" lib-dir))
-                               (list ar "--lib-dir" lib-dir w3e-script "--out-dir" dir "--only" w3e-only) "")))
+                               (append (list ar "--lib-dir" lib-dir)
+                                       (w3e-kernel-lib-flags root kdir)
+                                       (list w3e-script "--out-dir" dir "--only" w3e-only)) "")))
          (if (fx= (at res 0) 0)
            t
            (progn

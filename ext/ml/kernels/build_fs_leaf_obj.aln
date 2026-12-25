@@ -1127,11 +1127,30 @@
         (list "ext/ml/kernels/w5a_llama3_dist_leaves.aln" "xa-w5a-llama3-dist-leaves-src" "w5a_llama3_dist_leaves.o")
         (list "ext/ml/kernels/w5a_metal_dw_recsys_leaves.aln" "xa-w5a-metal-dw-recsys-leaves-src" "w5a_metal_dw_recsys_leaves.o")))
 
+
+;; Reads safe subfolder names from <repo>/tools/ml/kernel_dirs.txt and resolves ext/ml/kernels/<file>.
+(def- filter-kdirs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (let ((d (s/trim (car xs))))
+    (filter-kdirs (cdr xs) (if (and (fx> (len d) 0) (not (s/starts-with d "#")) (not (equal d ".")) (not (equal d "..")) (not (s/contains d "/"))) (cons d acc) acc)))))
+(def- read-kernel-subdirs ((repo str)) -> (list str) !fs-ro
+  (let ((fp (sh/path-join repo "tools/ml/kernel_dirs.txt"))) (if (sh/file-p fp) (filter-kdirs (s/split-lines (read-file fp)) nil) nil)))
+(def- refuse-symlink-ksubdirs! ((kdir str) (subs (list str))) -> i64 !fs-ro
+  (if (null subs) 0 (let ((d (sh/path-join kdir (car subs)))) (if (symlink-path-p d) (error (cat "build_fs_leaf_obj: symlinked kernel subfolder refused: " d)) (refuse-symlink-ksubdirs! kdir (cdr subs))))))
+(def- find-kfile-hits ((kdir str) (subs (list str)) (bn str) (acc (list str))) -> (list str) !fs-ro
+  (if (null subs) (reverse acc) (let* ((cand (sh/path-join (sh/path-join kdir (car subs)) bn)) (st (sys-lstat cand)))
+    (cond ((null st) (find-kfile-hits kdir (cdr subs) bn acc)) ((symlink-path-p cand) (error (cat "build_fs_leaf_obj: symlinked kernel file refused: " cand)))
+          ((sh/file-p cand) (find-kfile-hits kdir (cdr subs) bn (cons cand acc))) (t (find-kfile-hits kdir (cdr subs) bn acc))))))
+(def- resolve-kernel-rel ((repo str) (rel str)) -> str !fs-ro
+  (let ((direct (sh/path-join repo rel))) (cond ((symlink-path-p direct) (error (cat "build_fs_leaf_obj: symlinked leaf source refused: " direct))) ((sh/file-p direct) direct)
+    ((s/starts-with rel "ext/ml/kernels/") (let ((hits (find-kfile-hits (sh/path-join repo "ext/ml/kernels") (read-kernel-subdirs repo) (sh/basename rel) nil)))
+      (cond ((null hits) direct) ((null (cdr hits)) (car hits)) (t (error (cat "build_fs_leaf_obj: ambiguous kernel leaf " (sh/basename rel)))))))
+    (t direct))))
+
 ;; Verifies all Wave 5A leaf sources exist under repo before compiling, failing closed on the first missing path.
 (def- check-w5a-sources! ((repo str) (specs (list (list str)))) -> i64 (!fs-ro)
   (if (null specs)
     0
-    (let ((p (sh/path-join repo (nth 0 (car specs)))))
+    (let ((p (resolve-kernel-rel repo (nth 0 (car specs)))))
       (if (sh/file-p p)
         (check-w5a-sources! repo (cdr specs))
         (error (cat "build_fs_leaf_obj: missing W5A leaf source: " p))))))
@@ -1786,10 +1805,10 @@
   (if (null rem)
     (reverse acc)
     (let* ((sp (car rem))
-           (src (sh/path-join repo (nth 0 sp)))
+           (src (resolve-kernel-rel repo (nth 0 sp)))
            (out (sh/path-join out-dir (nth 2 sp)))
            (pre-rel (if (fx>= (length sp) 4) (nth 3 sp) ""))
-           (pre (if (fx> (len pre-rel) 0) (sh/path-join repo pre-rel) ""))
+           (pre (if (fx> (len pre-rel) 0) (resolve-kernel-rel repo pre-rel) ""))
            (sp-fp (or allow-fp-simd (and (fx>= (length sp) 5) (equal (nth 4 sp) "fp-simd")))))
       (build-one-leaf! src (nth 1 sp) out pre "" alien comp verifier tgt fmt hidden sp-fp
                        plat-id minos-opt minos-u32 meta-key no-cache "-O2")
@@ -1842,7 +1861,7 @@
     (refuse-symlink-ancestors! p3 256)
     (if (or (symlink-path-p repo) (symlink-path-p p1) (symlink-path-p p2) (symlink-path-p p3))
       (error (cat "build_fs_leaf_obj: symlinked kernel source tree refused under: " repo))
-      0)))
+      (refuse-symlink-ksubdirs! p3 (read-kernel-subdirs repo)))))
 
 ;; True iff path p contains any ".." component segment.
 (def- has-dotdot-seg-p ((p str)) -> bool

@@ -11,6 +11,7 @@
 (import sjson :as j)
 (import cli :as cli)
 (import sh :as sh)
+(import ml.runtime_build :as rb)
 (import fs_safe :as fs-safe)
 (import ptx_common :as pc)
 
@@ -217,18 +218,19 @@
 
 ;; Extracts the composed RT_CUDA_PLAN_RECSYS_PTX array by preprocessing ext/ml/rt_cuda_plan_ops.h with the
 ;; generated overlay directory (-DALIEN_ML_HAVE_GENERATED_PTX) and fails closed if the array is absent.
-(def- extract-plan-recsys-overlay ((ext-ml-dir str) (td str) (cc-bin str)) -> (list (tuple str str str)) (!exec)
+(def- extract-plan-recsys-overlay ((ext-ml-dir str) (td str) (cc-bin str)) -> (list (tuple str str str)) (!fs-ro !exec)
   (let* ((src (cat "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n"
                    "#include \"rt_common.h\"\n"
                    "#include \"rt_cuda_tbe_fast.h\"\n"
                    "#include \"rt_cuda_hstu_fast.h\"\n"
                    "#include \"rt_cuda_topk_fast.h\"\n"
                    "#include \"rt_cuda_plan_ops.h\"\n"))
-         (res (sh/exec-cmd (list cc-bin "-E" "-P" "-x" "c"
+         (res (sh/exec-cmd (append (list cc-bin "-E" "-P" "-x" "c"
                                  "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
                                  "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
                                  "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES"
-                                 (cat "-I" td) (cat "-I" ext-ml-dir) "-")
+                                 (cat "-I" td) (cat "-I" ext-ml-dir))
+                                (append (rb/ml-header-inc-flags (sh/dirname (sh/dirname ext-ml-dir))) (list "-")))
                            src)))
     (if (not (fx= (at res 0) 0))
       (error (cat "audit-all-ptx-sass: preprocessing rt_cuda_plan_ops.h failed: " (at res 2)))
@@ -273,8 +275,9 @@
                          (lambda ()
                            (let* ((lib-dir (sh/path-join repo-root "lib"))
                                   (res (sh/exec-env (list (cons "TMPDIR" td))
-                                                    (list (str ar) "--lib-dir" lib-dir emit-script
-                                                          "--out-dir" td) "")))
+                                                    (append (list (str ar) "--lib-dir" lib-dir)
+                                                            (rb/ml-kernel-mod-lib-flags repo-root)
+                                                            (list emit-script "--out-dir" td)) "")))
                              (if (not (fx= (at res 0) 0))
                                (error (cat "emit_ml_ptx.aln failed: " (at res 2)))
                                (let* ((ents (sys-readdir td))

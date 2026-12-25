@@ -8,11 +8,111 @@
   (import sh :as sh)
   (import san_probe :as sp)
   (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into w2-leaf-flags build-w5a-leaves w5a-leaf-flags
-          build-c1-leaf-objs c1-leaf-flags compute-rt-src-hash rt-lib-inputs cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
+          build-c1-leaf-objs c1-leaf-flags compute-rt-src-hash rt-lib-inputs cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves
+          ml-header-dirs ml-header-inc-flags ml-kernel-dirs ml-kernel-mod-lib-flags resolve-kernel-file)
 
   ;; True iff directory entry e is a runtime *.{c,h,m} source.
   (def- c-source-ext-p ((e str)) -> bool
     (or (s/ends-with e ".c") (s/ends-with e ".h") (s/ends-with e ".m")))
+
+  ;; True iff a layout directory name is a safe single path segment (no '/', no '.'/'..', non-empty).
+  (def- safe-layout-seg-p ((d str)) -> bool
+    (and (fx> (len d) 0) (not (equal d ".")) (not (equal d ".."))
+         (not (s/contains d "/")) (not (s/contains d "\\")) (not (s/starts-with d "#"))))
+
+  ;; Reads one-per-line subfolder names from repo-root/rel-list, skipping blank lines and '#' comments.
+  (def- read-layout-dirs ((repo-root str) (rel-list str)) -> (list str) !fs-ro
+    (let ((fp (sh/path-join repo-root rel-list)))
+      (if (not (regular-file-p fp))
+        nil
+        (keep-if safe-layout-seg-p
+          (map-strs (lambda ((ln str)) -> str (s/trim ln)) (s/split-lines (read-file fp))) nil))))
+
+  ;; Returns ext/ml plus every existing real header subfolder listed in tools/ml/header_dirs.txt.
+  (def ml-header-dirs ((repo-root str)) -> (list str) !fs-ro
+    (let* ((base (sh/path-join repo-root "ext/ml"))
+           (subs (read-layout-dirs repo-root "tools/ml/header_dirs.txt"))
+           (paths (map-strs (lambda ((d str)) -> str (sh/path-join base d)) subs)))
+      (cons base (keep-if real-dir-p paths nil))))
+
+  ;; Returns -I flags for ext/ml and every existing header subfolder listed in tools/ml/header_dirs.txt.
+  (def ml-header-inc-flags ((repo-root str)) -> (list str) !fs-ro
+    (map-strs (lambda ((d str)) -> str (cat "-I" d)) (ml-header-dirs repo-root)))
+
+  ;; Returns ext/ml/kernels plus every existing real kernel subfolder listed in tools/ml/kernel_dirs.txt.
+  (def ml-kernel-dirs ((repo-root str)) -> (list str) !fs-ro
+    (let* ((base (sh/path-join repo-root "ext/ml/kernels"))
+           (subs (read-layout-dirs repo-root "tools/ml/kernel_dirs.txt"))
+           (paths (map-strs (lambda ((d str)) -> str (sh/path-join base d)) subs)))
+      (cons base (keep-if real-dir-p paths nil))))
+
+  ;; Expands directory list ds into repeatable ("--lib-dir" d ...) CLI flags.
+  (def- expand-lib-dir-flags ((ds (list str)) (acc (list str))) -> (list str)
+    (if (null ds) (reverse acc)
+      (expand-lib-dir-flags (cdr ds) (cons (car ds) (cons "--lib-dir" acc)))))
+
+  ;; Returns --lib-dir flags for ext/ml/kernels emitter modules: once TOPIC-FOLDERS exists under ext/ml/kernels
+  ;; passes only --lib-dir ext/ml/kernels, otherwise passes each existing *_mods folder from tools/ml/kernel_dirs.txt.
+  (def ml-kernel-mod-lib-flags ((repo-root str)) -> (list str) !fs-ro
+    (let* ((kdir (sh/path-join repo-root "ext/ml/kernels"))
+           (marker (sh/path-join kdir "TOPIC-FOLDERS")))
+      (if (regular-file-p marker)
+        (list "--lib-dir" kdir)
+        (let* ((subs (keep-if (lambda ((d str)) -> bool (s/ends-with d "_mods"))
+                              (read-layout-dirs repo-root "tools/ml/kernel_dirs.txt") nil))
+               (paths (keep-if real-dir-p (map-strs (lambda ((d str)) -> str (sh/path-join kdir d)) subs) nil)))
+          (expand-lib-dir-flags paths nil)))))
+
+  ;; Locates kernel file fname under ext/ml/kernels or any subfolder in tools/ml/kernel_dirs.txt, refusing
+  ;; symlinks and duplicate hits across subfolders. Falls back to ext/ml/kernels/fname when absent.
+  (def- find-kernel-hits ((dirs (list str)) (fname str) (acc (list str))) -> (list str) !fs-ro
+    (if (null dirs) (reverse acc)
+      (let* ((cand (sh/path-join (car dirs) fname))
+             (st (sys-lstat cand)))
+        (cond
+          ((null st) (find-kernel-hits (cdr dirs) fname acc))
+          ((regular-file-p cand) (find-kernel-hits (cdr dirs) fname (cons cand acc)))
+          (t (error (cat "resolve-kernel-file: symlink or non-regular file refused: " cand)))))))
+
+  (def resolve-kernel-file ((repo-root str) (fname str)) -> str !fs-ro
+    (let ((hits (find-kernel-hits (ml-kernel-dirs repo-root) fname nil)))
+      (cond
+        ((null hits) (sh/path-join (sh/path-join repo-root "ext/ml/kernels") fname))
+        ((null (cdr hits)) (car hits))
+        (t (error (cat "resolve-kernel-file: ambiguous kernel file " fname ": " (car hits) " and " (car (cdr hits))))))))
+
+  ;; Collects (basename . full-path) entries across dirs matching pred into a map, failing closed on duplicate basenames.
+  (def- collect-dir-entries ((dir str) (entries (list str)) (pred (fn (str) bool)) (m (map str str))) -> (map str str) !fs-ro
+    (if (null entries) m
+      (let ((e (car entries)))
+        (if (pred e)
+          (let ((full (sh/path-join dir e)))
+            (if (has m e)
+              (error (cat "compute-rt-src-hash: duplicate filename across runtime folders: " e))
+              (collect-dir-entries dir (cdr entries) pred (put m e full))))
+          (collect-dir-entries dir (cdr entries) pred m)))))
+
+  (def- collect-multi-dir-map ((dirs (list str)) (pred (fn (str) bool)) (m (map str str))) -> (map str str) !fs-ro
+    (if (null dirs) m
+      (let ((d (car dirs)))
+        (if (real-dir-p d)
+          (collect-multi-dir-map (cdr dirs) pred (collect-dir-entries d (sys-readdir d) pred m))
+          (collect-multi-dir-map (cdr dirs) pred m)))))
+
+  ;; Hashes each sorted logical name in names via path-map with key prefix pfx.
+  (def- hash-mapped-sources ((path-map (map str str)) (pfx str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null names) (reverse acc)
+      (let* ((nm (car names))
+             (e (hash-file-entry (cat pfx nm) (get path-map nm))))
+        (hash-mapped-sources path-map pfx (cdr names) (if (stringp e) (cons (str e) acc) acc)))))
+
+  ;; Collects all keys of a (map str str) as a list.
+  (def- map-str-keys ((m (map str str))) -> (list str)
+    (map-fold (lambda ((ks (list str)) (k str) (_v str)) -> (list str) (cons k ks)) nil m))
+
+  ;; True iff directory entry e is a kernel .aln or .als source.
+  (def- aln-source-ext-p ((e str)) -> bool
+    (or (s/ends-with e ".aln") (s/ends-with e ".als")))
 
   ;; Hashes a single file into a manifest entry "key:len:sha256", or nil if missing.
   (def- hash-file-entry ((key str) (fpath str)) -> (? str) !fs-ro
@@ -156,10 +256,15 @@
   ;; W1C CPU leaf recipe (a leaf flag change rebuilds the daemon that links the leaf), and host ISA.
   (def compute-rt-src-hash ((repo-root str) (src-dir str) (asan-p bool) (gen-ptx-p bool)
                             (gen-spirv-p bool) (gen-msl-p bool)) -> str (!fs-ro !exec)
-    (let* ((entries (sys-readdir src-dir))
-           (c-h-files (s/sort-strings (keep-if c-source-ext-p entries nil)))
+    (let* ((hdr-subs (read-layout-dirs repo-root "tools/ml/header_dirs.txt"))
+           (src-dirs (cons src-dir (map-strs (lambda ((d str)) -> str (sh/path-join src-dir d)) hdr-subs)))
+           (c-h-map (collect-multi-dir-map src-dirs c-source-ext-p (make-map)))
+           (c-h-files (s/sort-strings (map-str-keys c-h-map)))
            (kdir (sh/path-join src-dir "kernels"))
-           (k-files (if (sh/dir-p kdir) (s/sort-strings (keep-if (lambda ((e str)) -> bool (s/ends-with e ".aln")) (sys-readdir kdir) nil)) nil))
+           (k-subs (read-layout-dirs repo-root "tools/ml/kernel_dirs.txt"))
+           (k-dirs (if (sh/dir-p kdir) (cons kdir (map-strs (lambda ((d str)) -> str (sh/path-join kdir d)) k-subs)) nil))
+           (k-map (collect-multi-dir-map k-dirs aln-source-ext-p (make-map)))
+           (k-files (s/sort-strings (map-str-keys k-map)))
            (lib-deps (rt-lib-inputs gen-ptx-p))
            (mode-tag (cat (if asan-p
                             "rt-v6:asan=1:no-recover:-march=native-ffp-contract=off"
@@ -169,8 +274,8 @@
                           (if gen-msl-p ":gen_msl=1:" ":gen_msl=0:")
                           (cpu-leaf-recipe) ":" (host-isa-tag)))
            (parts (cons mode-tag
-                        (append (hash-rt-sources-loop src-dir "" c-h-files nil)
-                                (hash-rt-sources-loop kdir "kernels/" k-files nil)
+                        (append (hash-mapped-sources c-h-map "" c-h-files nil)
+                                (hash-mapped-sources k-map "kernels/" k-files nil)
                                 (hash-lib-deps repo-root lib-deps)
                                 (leaf-tool-entries (leaf-toolchain repo-root))))))
       (s/bytes-to-hex (sha256 (string-join parts "\n")))))
@@ -347,13 +452,13 @@
         (exec-leaf-builder repo-root lib-dir ptx-dir args (cat "emit-ptx-overlays: " tag) ar (str ral) (str vf)))))
 
   ;; Computes preprocessor + leaf link flags for overlay selector only inside ptx-dir.
-  (def- overlay-flags ((only str) (ptx-dir str) (spv-o (? str)) (w2-flags (list str))) -> (list str)
+  (def- overlay-flags ((repo-root str) (only str) (ptx-dir str) (spv-o (? str)) (w2-flags (list str))) -> (list str) !fs-ro
     (let* ((d-ptx (if (or (equal only "vulkan-spirv") (equal only "metal-msl") (equal only "shaders"))
                     nil (list "-DALIEN_ML_HAVE_GENERATED_PTX")))
            (d-spv (if (stringp spv-o) (list "-DALIEN_ML_HAVE_GENERATED_SPIRV") nil))
            (d-msl (if (msl-selector-p only) (list "-DALIEN_ML_HAVE_GENERATED_MSL") nil))
            (o-spv (if (stringp spv-o) (list (str spv-o)) nil)))
-      (append d-ptx d-spv d-msl (list (cat "-I" ptx-dir)) o-spv w2-flags)))
+      (append d-ptx d-spv d-msl (list (cat "-I" ptx-dir)) (ml-header-inc-flags repo-root) o-spv w2-flags)))
 
   ;; True iff overlay selector only emits the generated Metal MSL header.
   (def- msl-selector-p ((only str)) -> bool
@@ -389,12 +494,14 @@
                    (cond
                      ((not (eq (car cpu) 'ok)) cpu)
                      ((and (member "-DALIEN_ML_HAVE_W3A_LEAVES" lflags)
-                           (sh/file-p (sh/path-join repo-root "ext/ml/kernels/rt_st_bulkio_leaves.aln"))
+                           (sh/file-p (resolve-kernel-file repo-root "rt_st_bulkio_leaves.aln"))
                            (null (member (sh/path-join ptx-dir "rt_st_bulkio_leaves.o") lflags)))
                       (cons 'err "ML leaves: missing SafeTensors/BulkIO object"))
-                     (leaf-only-p (cons 'ok lflags))
+                     (leaf-only-p (cons 'ok (append (ml-header-inc-flags repo-root) lflags)))
                      (t
-                      (let* ((argv (append (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir)
+                      (let* ((argv (append (list (str ar) "--lib-dir" lib-dir)
+                                           (ml-kernel-mod-lib-flags repo-root)
+                                           (list emit-script "--out-dir" ptx-dir)
                                            (if (or (fx= (len only) 0) (equal only "all")) nil (list "--only" only))))
                              (res (sh/exec-env (list (cons "TMPDIR" ptx-dir) (cons "ALIEN_RUN" (str ar))
                                                     (cons "ALIEN_LIB_DIR" lib-dir)) argv ""))
@@ -408,7 +515,7 @@
                           (t
                            (let* ((lo (if (null spv-o) (cons 'ok nil)
                                         (run-leaf-builder repo-root (str ar) lib-dir ptx-dir
-                                          (list "--src" (sh/path-join repo-root "ext/ml/kernels/vulkan_spirv_leaves.aln")
+                                          (list "--src" (resolve-kernel-file repo-root "vulkan_spirv_leaves.aln")
                                                 "--quoted-def" "xa-vulkan-spirv-leaves-src" "--out" (str spv-o))
                                           "vulkan_spirv_leaves.o")))
                                   ;; Only a generated-MSL overlay on Darwin links the C1 leaves of ext/ml/rt_metal_ops.m.
@@ -416,7 +523,7 @@
                                              ((and (msl-selector-p only) (darwin-host-p)) (c1-leaf-flags-in repo-root))
                                              (t (cons 'ok nil)))))
                              (if (not (eq (car mtl) 'ok)) mtl
-                               (cons 'ok (overlay-flags only ptx-dir spv-o (append lflags (cdr mtl))))))))))))))))))))
+                               (cons 'ok (overlay-flags repo-root only ptx-dir spv-o (append lflags (cdr mtl))))))))))))))))))))
 
   ;; Unwraps (ok . x) to x, or raises the message of (err . msg) prefixed by who.
   (def- ok-or-raise ((who str) (r (pair sym any))) -> any
@@ -489,10 +596,15 @@
         (t "x86-64-linux"))))
 
   ;; Key over the target, the exact compile flags string, the tool content entries and the content of the leaf sources.
+  (def- hash-kernel-stems ((repo-root str) (files (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null files) (reverse acc)
+      (let ((e (hash-file-entry (car files) (resolve-kernel-file repo-root (car files)))))
+        (hash-kernel-stems repo-root (cdr files) (if (stringp e) (cons (str e) acc) acc)))))
+
   (def- cpu-leaf-key-of ((repo-root str) (tgt str) (tools (list str))) -> str !fs-ro
     (let* ((files (map-strs (lambda ((stem str)) -> str (cat stem ".aln")) (rt-ops-leaf-stems)))
            (parts (append (list (cpu-leaf-recipe) (cat "target:" tgt)) tools
-                          (hash-rt-sources-loop (sh/path-join repo-root "ext/ml/kernels") "" files nil))))
+                          (hash-kernel-stems repo-root files nil))))
       (s/bytes-to-hex (sha256 (string-join parts "\n")))))
 
   ;; Cache key of the W1C CPU leaf objects for repo-root and target tgt: SHA-256 over the target, the exact compile flags and
@@ -502,19 +614,19 @@
     (cpu-leaf-key-of repo-root tgt (leaf-tool-entries (leaf-toolchain repo-root))))
 
   ;; Compiles each leaf stem with the resolved compiler al for tgt into out-dir; returns (ok . nil) or (err . msg).
-  (def- build-plain-leaves-loop ((al str) (tgt str) (kdir str) (out-dir str) (names (list str)))
+  (def- build-plain-leaves-loop ((al str) (tgt str) (repo-root str) (out-dir str) (names (list str)))
     -> (pair sym any) (!fs !fs-ro !exec)
     (if (null names)
       (cons 'ok nil)
       (let* ((stem (car names))
              (obj (sh/path-join out-dir (cat stem ".o")))
              (res (sh/exec-cmd (append (cons al (cpu-leaf-compile-flags))
-                                       (list "--target" tgt "--out-obj" obj "--file" (sh/path-join kdir (cat stem ".aln")))) "")))
+                                       (list "--target" tgt "--out-obj" obj "--file" (resolve-kernel-file repo-root (cat stem ".aln")))) "")))
         (cond
           ((not (fx= (at res 0) 0)) (cons 'err (cat "cpu-leaf-link-flags: " stem " failed: " (at res 2))))
           ((null (leaf-obj-digest obj 4))
            (cons 'err (cat "cpu-leaf-link-flags: " stem " is not a regular ELF/Mach-O object: " obj)))
-          (t (build-plain-leaves-loop al tgt kdir out-dir (cdr names)))))))
+          (t (build-plain-leaves-loop al tgt repo-root out-dir (cdr names)))))))
 
   ;; (ok . dir) iff the published leaf cache directory dir may be used: a real non-symlink directory whose regular file sidecar
   ;; equals (digest dir), the digest text recomputed from its objects (nil = a missing or bad object). Else (err . reason).
@@ -565,7 +677,7 @@
         (t
          (cpu-leaf-flags-of (publish-leaf-dir final "MANIFEST" rt-ops-leaf-manifest "cpu-leaf-link-flags"
            (lambda ((tmp str)) -> (pair sym any)
-             (build-plain-leaves-loop (str (at tc 1)) tgt (sh/path-join repo-root "ext/ml/kernels") tmp (rt-ops-leaf-stems)))))))))
+             (build-plain-leaves-loop (str (at tc 1)) tgt repo-root tmp (rt-ops-leaf-stems)))))))))
 
   ;; True iff every directory above path, up to "." or "/", is a real non-symlink directory: the rule build_fs_leaf_obj.aln
   ;; applies to a cold build, checked here so a warm cache hit obeys it too. More than depth levels fail closed.
@@ -575,8 +687,8 @@
           (and (fx> depth 0) (real-dir-p d) (real-ancestors-p d (fx- depth 1))))))
 
   ;; True iff every C1 leaf input under kdir is a regular non-symlink file reached through no symlinked directory.
-  (def- c1-leaf-sources-safe-p ((kdir str)) -> bool !fs-ro
-    (let ((src (sh/path-join kdir "rt_vk_metal_leaves.aln")))
+  (def- c1-leaf-sources-safe-p ((repo-root str) (kdir str)) -> bool !fs-ro
+    (let ((src (resolve-kernel-file repo-root "rt_vk_metal_leaves.aln")))
       (and (real-ancestors-p src 256) (regular-file-p src) (regular-file-p (sh/path-join kdir "build_fs_leaf_obj.aln")))))
 
   ;; Builds the C1 Metal leaf object into out-dir: (ok . ("-DALIEN_ML_HAVE_C1_METAL_LEAVES" rt_vk_metal_leaves.o)).
@@ -590,13 +702,13 @@
            (vk-o (sh/path-join (if (null ptx-dir) out-dir (str ptx-dir)) "rt_vk_metal_leaves.o")))
       (cond
         ((null ptx-dir) (cons 'err (cat "build-c1-leaf-objs: out-dir missing, symlinked, or invalid: " out-dir)))
-        ((not (c1-leaf-sources-safe-p kdir))
+        ((not (c1-leaf-sources-safe-p repo-root kdir))
          (cons 'err "build-c1-leaf-objs: symlinked or non-regular C1 leaf source under ext/ml/kernels"))
         ((or (null (at tc 0)) (null (at tc 1)) (null (at tc 2)) (null (at tc 3)))
          (cons 'err "build-c1-leaf-objs: alien-run, alien, alien-compiler and alien-ir-verify required for the C1 Metal leaves"))
         (t
          (let ((r (exec-leaf-builder repo-root (sh/path-join repo-root "lib") (str ptx-dir)
-                    (list "--src" (sh/path-join kdir "rt_vk_metal_leaves.aln") "--quoted-def" "auto" "--out" vk-o "--compiler" (str (at tc 3)))
+                    (list "--src" (resolve-kernel-file repo-root "rt_vk_metal_leaves.aln") "--quoted-def" "auto" "--out" vk-o "--compiler" (str (at tc 3)))
                     "build-c1-leaf-objs: C1 Metal leaf" (str (at tc 0)) (str (at tc 1)) (str (at tc 2)))))
            (if (eq (car r) 'ok) (cons 'ok (list "-DALIEN_ML_HAVE_C1_METAL_LEAVES" vk-o)) r))))))
 
@@ -609,9 +721,9 @@
 
   ;; Content-addressed cache key: the leaf sources, the resolved leaf toolchain tc (the exact binaries build-c1-leaf-objs-in
   ;; runs), and the host OS/arch of the object.
-  (def- c1-leaf-cache-key ((kdir str) (tc any)) -> str (!fs-ro !exec)
+  (def- c1-leaf-cache-key ((repo-root str) (tc any)) -> str (!fs-ro !exec)
     (let ((parts (append (list "c1-metal-leaf-cache-v2" (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
-                         (hash-rt-sources-loop kdir "" (list "build_fs_leaf_obj.aln" "rt_vk_metal_leaves.aln") nil) (leaf-tool-entries tc))))
+                         (hash-kernel-stems repo-root (list "build_fs_leaf_obj.aln" "rt_vk_metal_leaves.aln") nil) (leaf-tool-entries tc))))
       (s/bytes-to-hex (sha256 (string-join parts "\n")))))
 
   ;; Polls for the exclusive flock of open file fd, at most tries times 0.1 s apart; nil when it stays held or is unsupported.
@@ -650,12 +762,12 @@
   (def- c1-leaf-flags-in ((repo-root str)) -> (pair sym any) (!fs !fs-ro !exec)
     (let ((kdir (sh/path-join repo-root "ext/ml/kernels")) (root (sh/path-join repo-root "ext/ml/build")))
       (cond
-        ((null (sys-lstat (sh/path-join kdir "rt_vk_metal_leaves.aln"))) (cons 'ok nil))
-        ((not (c1-leaf-sources-safe-p kdir)) (cons 'err "c1-leaf-flags: symlinked or non-regular C1 leaf source under ext/ml/kernels"))
+        ((null (sys-lstat (resolve-kernel-file repo-root "rt_vk_metal_leaves.aln"))) (cons 'ok nil))
+        ((not (c1-leaf-sources-safe-p repo-root kdir)) (cons 'err "c1-leaf-flags: symlinked or non-regular C1 leaf source under ext/ml/kernels"))
         ((not (and (sh/mkdir-p root) (real-dir-p root)))
          (cons 'err "c1-leaf-flags: ext/ml/build cannot be created, is symlinked, or is not a directory"))
         (t
-         (let* ((tc (leaf-toolchain repo-root)) (name (cat ".c1-leaves-" (sub (c1-leaf-cache-key kdir tc) 0 16)))
+         (let* ((tc (leaf-toolchain repo-root)) (name (cat ".c1-leaves-" (sub (c1-leaf-cache-key repo-root tc) 0 16)))
                 (r (c1-leaf-ensure repo-root tc (sh/path-join root name))))
            (if (not (eq (car r) 'ok)) r
              (cons 'ok (list "-DALIEN_ML_HAVE_C1_METAL_LEAVES" (sh/path-join (sh/abs-path root) (cat name "/rt_vk_metal_leaves.o"))))))))))
@@ -684,8 +796,7 @@
 
   ;; True when repo-root carries every W1C leaf source; a tree older than the CPU leaves (a benchmark base) has none to link.
   (def- cpu-leaf-sources-p ((repo-root str)) -> bool !fs-ro
-    (let ((kdir (sh/path-join repo-root "ext/ml/kernels")))
-      (null (keep-if (lambda ((stem str)) -> bool (not (sh/file-p (sh/path-join kdir (cat stem ".aln"))))) (rt-ops-leaf-stems) nil))))
+    (null (keep-if (lambda ((stem str)) -> bool (not (sh/file-p (resolve-kernel-file repo-root (cat stem ".aln"))))) (rt-ops-leaf-stems) nil)))
 
   ;; Every -DALIEN_ML_HAVE_*_LEAVES guard (the W1C rt_ops leaves plus Wave 1B/2/3/4/5A/7A/7B/7C/8A/8B/8C/8E/8F/9A/9B/9C/9D/C7C/W6-Plan/7-CPU-Fused/7-PostPTX-CUDA/7-RT/7-TBE-ANN/7-DLPack-Feat/10-Hopper-Flash/C7B/8D-NCCL-TP-EP/11-CUDA-Dist-Graph/10A-D/C7A/C8B)
   ;; that selects the extern leaf declarations over the abort() stubs in rt_*.h. Every translation unit that includes
@@ -713,7 +824,7 @@
   ;; Only the object paths of every freestanding leaf (for a separate link step that has no C source argument).
   ;; Raises on a leaf build failure so a harness never links without the CPU verbs.
   (def cpu-leaf-objs ((repo-root str)) -> (list str) (!fs !fs-ro !exec)
-    (keep-if (lambda ((f str)) -> bool (not (s/starts-with f "-D"))) (ok-or-raise "cpu-leaf-objs: " (all-leaf-flags repo-root)) nil))
+    (keep-if (lambda ((f str)) -> bool (and (not (s/starts-with f "-D")) (not (s/starts-with f "-I")))) (ok-or-raise "cpu-leaf-objs: " (all-leaf-flags repo-root)) nil))
 
   ;; Drops the object-file paths (*.o) from an overlay flag list, keeping the -D/-I flags. Overlay emitters append the host
   ;; leaf objects to their flags, so a -c / -S / -E compile (gcc refuses -o with several files) and any cross-target or
@@ -752,7 +863,9 @@
     (let* ((root (argv-repo-root argv))
            (r (cond
                 ((null root) (cons 'err "cannot locate the repo root (ext/ml/alien_ml_rt.c) from the C source or the cwd"))
-                ((argv-has-any-p argv (wave-leaf-guards)) (cpu-leaf-link-flags (str root)))
+                ((argv-has-any-p argv (wave-leaf-guards))
+                 (let ((cf (cpu-leaf-link-flags (str root))))
+                   (if (eq (car cf) 'ok) (cons 'ok (append (ml-header-inc-flags (str root)) (cdr cf))) cf)))
                 (t (all-leaf-flags (str root))))))
       (unwired-flags (ok-or-raise "with-cpu-leaves: " r) argv)))
 
@@ -793,7 +906,10 @@
   (def with-cpu-leaves (argv) (!fs !fs-ro !exec)
     (cond
       ((null (first-c-source argv)) argv)
-      ((argv-has-any-p argv (list "-c" "-E" "-S" "-fsyntax-only")) (splice-after-first-c argv (unwired-flags (cpu-leaf-defs) argv) nil))
+      ((argv-has-any-p argv (list "-c" "-E" "-S" "-fsyntax-only"))
+       (let* ((root (argv-repo-root argv))
+              (inc (if (stringp root) (ml-header-inc-flags (str root)) nil)))
+         (splice-after-first-c argv (unwired-flags (append inc (cpu-leaf-defs)) argv) nil)))
       (t (splice-after-first-c argv (missing-leaf-flags argv) nil))))
 
   ;; Emits Pure-Alien PTX overlays (all or a specific --only selector) into a canonicalized private temp dir.

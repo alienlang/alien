@@ -1754,8 +1754,9 @@
 ;; Classifies a production PTX file path + source into its Phase 1/2 provenance class and wave.
 (def- classify-ptx-file ((rel str) (src str)) -> (pair str str)
   (cond
-    ((or (equal rel "ext/ml/rt_cuda_flash_fa4_sm100.h")
-         (equal rel "ext/ml/rt_cuda_flash_fa4_cg2_sm100.h"))
+    ((and (s/starts-with rel "ext/ml/")
+          (or (equal (sh/basename rel) "rt_cuda_flash_fa4_sm100.h")
+              (equal (sh/basename rel) "rt_cuda_flash_fa4_cg2_sm100.h")))
      (cons "class_e_blackwell_sm100f" "P2-W14"))
     ((or (fx>= (string-find src "$L__BB" 0) 0)
          (fx>= (string-find src "_param_0" 0) 0)

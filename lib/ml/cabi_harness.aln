@@ -7,6 +7,7 @@
 (module ml.cabi_harness
   (import fs_safe :as fs-safe)
   (import sh :as sh)
+  (import ml.runtime_build :as rb)
   (import str :as s)
   (export WordsRes WordsOk WordsErr
           CcRes CcOk CcMissing CcErr
@@ -275,9 +276,15 @@
   (def- emit-overlay-loop ((arun str) (tmp str) (dir str) (sels (list str))) -> bool (!io !fs !fs-ro !exec !try)
     (if (null sels)
       t
-      (let ((r (sh/exec-env (list (cons "TMPDIR" tmp))
-                            (list arun "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
-                                  "--out-dir" dir "--only" (car sels)) "")))
+      (let* ((rr
+               (cond
+                 ((sh/file-p "ext/ml/alien_ml_rt.c") ".")
+                 ((sh/file-p "../../ext/ml/alien_ml_rt.c") "../..")
+                 (t ".")))
+             (r (sh/exec-env (list (cons "TMPDIR" tmp))
+                             (append (list arun "--lib-dir" "lib")
+                                     (rb/ml-kernel-mod-lib-flags rr)
+                                     (list (sh/path-join rr "ext/ml/kernels/emit_ml_ptx.aln") "--out-dir" dir "--only" (car sels))) "")))
         (if (fx= (at r 0) 0)
           (emit-overlay-loop arun tmp dir (cdr sels))
           (progn (print-err (cat "[FAIL] emit " (car sels) " PTX overlay (rc=" (str (at r 0)) "): " (at r 2))) nil)))))
@@ -300,12 +307,16 @@
   (def compile-and-link-cabi! ((cc-cmd (list str)) (alien str) (lib-dir str)
                                (shim-c str) (shim-o str) (cabi-aln str) (cabi-o str) (cabi-bin str)
                                (cppflags (list str)) (cflags (list str)) (ldflags (list str)) (ldlibs (list str))
-                               (extra-cc-flags (list str)) (extra-srcs (list str)) (link-libs (list str)))
-      -> bool (!io !fs !fs-ro !exec !try)
+                               (extra-cc-flags (list str)) (extra-srcs (list str)) (link-libs (list str))) -> bool (!io !fs !fs-ro !exec !try)
     (let* ((eff-cf (if (null cflags) (list "-O2") cflags))
            (target (host-target))
+           (rr
+             (cond
+               ((sh/file-p "ext/ml/alien_ml_rt.c") ".")
+               ((sh/file-p "../../ext/ml/alien_ml_rt.c") "../..")
+               (t ".")))
            (shim-cmd (append cc-cmd
-                             (append cppflags
+                             (append (append cppflags (rb/ml-header-inc-flags rr))
                                      (append eff-cf
                                              (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
                                                            "-Wall" "-Wextra" "-Werror")

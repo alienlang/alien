@@ -552,16 +552,22 @@
   ;; Returns 3 when `src` starts with a UTF-8 BOM.
   (def bom-len ((src str)) -> i64
     (if (and (fx>= (len src) 3) (fx= (byte src 0) 239) (fx= (byte src 1) 187) (fx= (byte src 2) 191)) 3 0))
-  ;; Resolves a local `#include` path honoring delimiter kind (quoted searches current dir first, angled searches root).
+  ;; Probes normalized include path c-root under each configured runtime header folder listed in dirs.
+  (def- resolve-in-hdr-dirs ((c-root str) (dirs (list str)) (file-map (map str str))) -> str
+    (if (null dirs) ""
+      (let* ((d (car dirs)) (cand (if (fx= (len d) 0) c-root (cat d "/" c-root))))
+        (if (has file-map cand) cand (resolve-in-hdr-dirs c-root (cdr dirs) file-map)))))
+  ;; Resolves a local `#include` path honoring delimiter kind (quoted searches current dir, root, then configured header folders).
   (def resolve-inc-path-ex ((cur-rel str) (inc str) (angled-p bool) (file-map (map str str))) -> str
     (if (or (fx= (len inc) 0) (fx= (map-len file-map) 0)) "" (let* ((dir (rel-dirname cur-rel (fx- (len cur-rel) 1)))
              (full (if (fx= (len dir) 0) inc (cat dir "/" inc)))
              (c-sib (norm-path-segs full 0 (len full) nil))
-             (c-root (norm-path-segs inc 0 (len inc) nil)))
-        (cond (angled-p (cond ((has file-map c-root) c-root) ((has file-map c-sib) c-sib) (t "")))
+             (c-root (norm-path-segs inc 0 (len inc) nil))
+             (hdirs (if (has file-map "/hdr-dirs") (s/split-lines (get file-map "/hdr-dirs")) nil)))
+        (cond (angled-p (cond ((has file-map c-root) c-root) ((has file-map c-sib) c-sib) (t (resolve-in-hdr-dirs c-root hdirs file-map))))
           ((has file-map c-sib) c-sib)
           ((has file-map c-root) c-root)
-          (t "")))))
+          (t (resolve-in-hdr-dirs c-root hdirs file-map))))))
   ;; True when the remainder of the current preprocessing line from `p` holds only hws/comments until EOL/EOF.
   (def pp-line-empty-p ((src str) (p i64) (n i64)) -> bool (let ((i (skip-pp-hws src p n))) (cond ((fx>= i n) t)
         ((or (fx= (byte src i) 10) (fx= (byte src i) 13)) t)

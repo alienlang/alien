@@ -1,0 +1,4 @@
+alien-topic-folders 1
+
+Modules in this kernel root may live in topic folders: m is m.aln or <topic>_mods/m.aln.
+The folder is not part of the module name. Tools that do not know this file cannot use moved modules.

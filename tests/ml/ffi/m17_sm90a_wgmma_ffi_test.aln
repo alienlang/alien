@@ -651,7 +651,7 @@
   (let* ((src (sh/path-join tmp "dense_bshd_guards.c"))
          (bin (sh/path-join tmp "dense_bshd_guards"))
          (_w (write-file src (dense-bshd-guard-probe-src)))
-         (in-ext (sh/file-p "rt_cuda_sm90a_wgmma.h"))
+         (in-ext (sh/file-p "alien_ml_rt.c"))
          (root (if in-ext "../.." "."))
          (w4e-o (sh/path-join ptx-dir "rt_w4e_metal_ffi_leaves.o"))
          (w10-o (sh/path-join ptx-dir "rt_w10_wgmma_leaves.o"))
@@ -688,9 +688,10 @@
                                                             "-DALIEN_ML_HAVE_W4E_LEAVES"
                                                             "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"
                                                             (cat "-I" ptx-dir) inc-ml)
-                                                      (append ldf
+                                                      (append (rt-build/ml-header-inc-flags root)
+                                                              (append ldf
                                                               (append (list src w4e-o w10-o "-o" bin "-lm")
-                                                                      ldlibs))))))))
+                                                                      ldlibs)))))))))
          (ok1 (and ok-w4e ok-w10 (run-step! "build dense_bshd_attn host guard probe" cmd nil nil))))
     (and ok1 (run-step! "run dense_bshd_attn host guard probe" (list bin) nil t))))
 

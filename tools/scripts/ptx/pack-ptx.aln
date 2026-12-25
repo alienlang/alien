@@ -582,34 +582,71 @@
         (at r 1)
         (error (cat "cannot read " path))))))
 
+
+;; Safe single-segment directory name check for tools/ml/header_dirs.txt.
+(def- safe-hdr-seg-p ((d str)) -> bool
+  (and (fx> (len d) 0) (not (equal d ".")) (not (equal d ".."))
+       (not (s/contains d "/")) (not (s/starts-with d "#"))))
+
+;; Reads header subfolder names from tools/ml/header_dirs.txt relative to src (../../tools/ml/header_dirs.txt)
+;; or cwd when those subfolders actually exist under src (no-op for flat staging directories).
+(def- find-hdr-subdirs ((src str)) -> (list str) (!fs-ro !try)
+  (let* ((c1 (sh/path-join (sh/dirname (sh/dirname src)) "tools/ml/header_dirs.txt"))
+         (c2 "tools/ml/header_dirs.txt")
+         (fp (cond ((reg-file-p c1) c1) ((reg-file-p c2) c2) (t ""))))
+    (if (fx= (len fp) 0) nil
+      (keep-existing-hdr-subdirs src (s/split-lines (read-reg-file fp)) nil))))
+
+(def- keep-existing-hdr-subdirs ((src str) (lines (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null lines) (reverse acc)
+    (let ((d (s/trim (car lines))))
+      (if (and (safe-hdr-seg-p d) (sh/dir-p (sh/path-join src d)))
+        (keep-existing-hdr-subdirs src (cdr lines) (cons d acc))
+        (keep-existing-hdr-subdirs src (cdr lines) acc)))))
+
+;; Builds map basename -> source-file-path across src and any existing header subfolders (refusing duplicate basenames).
+(def- add-dir-sources ((dir str) (names (list str)) (only-h bool) (m any)) -> any
+  (if (null names) m
+    (let ((nm (car names)))
+      (if (if only-h (s/ends-with nm ".h") (overlay-file-p nm))
+        (if (has m nm)
+          (error (cat "pack-ptx: duplicate source basename across header folders: " nm))
+          (add-dir-sources dir (cdr names) only-h (put m nm (sh/path-join dir nm))))
+        (add-dir-sources dir (cdr names) only-h m)))))
+
+(def- collect-src-map ((src str) (subs (list str)) (m any)) -> any (!fs-ro)
+  (if (null subs) m
+    (let ((d (sh/path-join src (car subs))))
+      (collect-src-map src (cdr subs) (add-dir-sources d (s/sort-strings (sys-readdir d)) t m)))))
+
 ;; Runs the use scan over every runtime source file.
-(def- scan-all-uses ((src str) (names (list str)) (cand any) (bad any)) -> any (!fs-ro !try)
+(def- scan-all-uses ((src-map any) (names (list str)) (cand any) (bad any)) -> any (!fs-ro !try)
   (if (null names) bad
-    (scan-all-uses src (cdr names) cand
+    (scan-all-uses src-map (cdr names) cand
                    (if (runtime-file-p (car names))
-                     (scan-uses (read-reg-file (sh/path-join src (car names))) (car names) 0 cand bad)
+                     (scan-uses (read-reg-file (get src-map (car names))) (car names) 0 cand bad)
                      bad))))
 
 ;; Plans the packing: returns (packed skipped) where packed is a list of (name file orig-bytes blob start end) and
 ;; skipped a list of (name reason).
-(def- plan ((src str) (cand any) (ks (list any)) (bad any) (prop i64) (texts any) (pk (list any)) (sk (list any)))
+(def- plan ((src-map any) (cand any) (ks (list any)) (bad any) (prop i64) (texts any) (pk (list any)) (sk (list any)))
   -> (list any) (!fs-ro !try)
   (if (null ks) (list (reverse pk) (reverse sk))
     (let* ((nm (car ks)) (v (get cand nm)) (file (car v)) (bytes (cdr v))
            (text (map-get-or texts file nil))
-           (src-p (sh/path-join src file))
-           (txt (if (null text) (if (reg-file-p src-p) (read-reg-file src-p) "") text))
+           (src-p (map-get-or src-map file ""))
+           (txt (if (null text) (if (and (fx> (len src-p) 0) (reg-file-p src-p)) (read-reg-file src-p) "") text))
            (texts1 (put texts file txt)))
       (cond
-        ((has bad nm) (plan src cand (cdr ks) bad prop texts1 pk (cons (list nm (get bad nm)) sk)))
-        ((fx= (len txt) 0) (plan src cand (cdr ks) bad prop texts1 pk (cons (list nm (cat "source " file " not found")) sk)))
+        ((has bad nm) (plan src-map cand (cdr ks) bad prop texts1 pk (cons (list nm (get bad nm)) sk)))
+        ((fx= (len txt) 0) (plan src-map cand (cdr ks) bad prop texts1 pk (cons (list nm (cat "source " file " not found")) sk)))
         (t (let ((fd (find-decl txt nm)))
              (if (fx< (car fd) 0)
-               (plan src cand (cdr ks) bad prop texts1 pk (cons (list nm (cdr fd)) sk))
+               (plan src-map cand (cdr ks) bad prop texts1 pk (cons (list nm (cdr fd)) sk))
                (let ((pb (pack-blob nm bytes prop)))
                  (if (eq (car pb) 'err)
                    (error (cat "pack-ptx: " (cdr pb)))
-                   (plan src cand (cdr ks) bad prop texts1
+                   (plan src-map cand (cdr ks) bad prop texts1
                          (cons (list nm file bytes (cdr pb) (car fd) (cdr fd)) pk) sk))))))))))
 
 ;; Groups packed entries into a map file -> sorted edit list (each replaces the whole declaration through its ';').
@@ -645,16 +682,16 @@
       (t t))))
 
 ;; Writes the overlay copy of every source file.
-(def- write-overlay ((src str) (out str) (names (list str)) (edits any) (n i64)) -> i64 (!fs !fs-ro !try)
+(def- write-overlay ((src-map any) (out str) (names (list str)) (edits any) (n i64)) -> i64 (!fs !fs-ro !try)
   (if (null names) n
     (let ((nm (car names)))
       (if (not (overlay-file-p nm))
-        (write-overlay src out (cdr names) edits n)
-        (let* ((text (read-reg-file (sh/path-join src nm))) (es (map-get-or edits nm nil))
+        (write-overlay src-map out (cdr names) edits n)
+        (let* ((text (read-reg-file (get src-map nm))) (es (map-get-or edits nm nil))
                (new0 (if (null es) text (apply-edits text es 0 (strbuf-new (len text)))))
                (new (if (equal nm "alien_ml_rt.c") (cat "#include \"rt_ptxz_pool.h\"\n" new0) new0)))
           (write-if-changed (sh/path-join out nm) new)
-          (write-overlay src out (cdr names) edits (fx+ n 1)))))))
+          (write-overlay src-map out (cdr names) edits (fx+ n 1)))))))
 
 ;; Deletes overlay sources in out that no longer exist in src (the generated pool header is kept).
 (def- prune-overlay ((out str) (names (list str)) (srcs any) (n i64)) -> i64 (!fs-ro !exec)
@@ -755,14 +792,16 @@
        (let* ((scans (scan-pres (get m 'pre) nil))
               (all (merge-scans scans (map)))
               (cand (ptx-cands all (map-keys all) min (map)))
-              (names (s/sort-strings (sys-readdir src)))
-              (bad (scan-all-uses src names cand (map)))
-              (pl (plan src cand (s/sort-strings (map-keys cand)) bad prop (map) nil nil))
+              (src-map0 (add-dir-sources src (s/sort-strings (sys-readdir src)) nil (map)))
+              (src-map (collect-src-map src (find-hdr-subdirs src) src-map0))
+              (names (s/sort-strings (map-keys src-map)))
+              (bad (scan-all-uses src-map names cand (map)))
+              (pl (plan src-map cand (s/sort-strings (map-keys cand)) bad prop (map) nil nil))
               (pk (nth 0 pl)) (sk (nth 1 pl)) (offs (offsets pk 0 nil)))
          (sh/mkdir-p out)
          (prune-overlay out (sys-readdir out) (name-set names (map)) 0)
          (write-if-changed (sh/path-join out "rt_ptxz_pool.h") (pool-header pk offs))
-         (write-overlay src out names (edits-by-file pk offs (map)) 0)
+         (write-overlay src-map out names (edits-by-file pk offs (map)) 0)
          (write-if-changed (sh/path-join out "MANIFEST.txt") (manifest pk sk))
          (if (has m 'corpus) (progn (sh/mkdir-p (get m 'corpus)) (write-corpus (get m 'corpus) pk nil)) nil)
          (let ((orig (sum-len pk 2 0)) (comp (sum-len pk 3 0)))

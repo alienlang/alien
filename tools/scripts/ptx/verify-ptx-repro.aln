@@ -9,6 +9,7 @@
 (import str :as s)
 (import cli :as cli)
 (import sh :as sh)
+(import ml.runtime_build :as rb)
 (import ptx_common :as pc)
 
 ;; ===========================================================================
@@ -516,12 +517,22 @@
 ;; Verification Modes (--check-pins-only, --only/--write, default)
 ;; ===========================================================================
 
+
+;; Resolves an ext/ml header filename across ext/ml and configured header subfolders in tools/ml/header_dirs.txt.
+(def- find-ml-header-in ((dirs (list str)) (fname str)) -> str !fs-ro
+  (if (null dirs) ""
+    (let ((cand (sh/path-join (car dirs) fname)))
+      (if (sh/file-p cand) cand (find-ml-header-in (cdr dirs) fname)))))
+(def- resolve-ml-header ((repo str) (fname str)) -> str !fs-ro
+  (let ((hit (find-ml-header-in (rb/ml-header-dirs repo) fname)))
+    (if (fx> (len hit) 0) hit (sh/path-join (sh/path-join repo "ext/ml") fname))))
+
 ;; Verifies one PTX_ONLY entry against its pinned SHA-256 digest and prints [PASS]/[FAIL].
 (def- verify-one-pin ((repo str) (pin (tuple str str str))) -> bool (!io !fs-ro !exec)
   (let* ((stem (at pin 0))
          (sym-name (at pin 1))
          (want (at pin 2))
-         (path (sh/path-join (sh/path-join repo "ext/ml") (cat stem ".h")))
+         (path (resolve-ml-header repo (cat stem ".h")))
          (fname (cat stem ".h")))
     (if (not (sh/file-p path))
       (progn (print (cat "[FAIL] " stem ": generator-backed header missing")) nil)
@@ -604,7 +615,7 @@
 ;; Verifies (or rewrites when do-write is true) a single generator header under xa-try error isolation.
 (def- check-single-header ((repo str) (stem str) (compiler str) (do-write bool) (nvcc (? str)))
     -> i64 (!io !fs-ro !fs !exec !try)
-  (let ((path (sh/path-join (sh/path-join repo "ext/ml") (cat stem ".h")))
+  (let ((path (resolve-ml-header repo (cat stem ".h")))
         (fname (cat stem ".h")))
     (if (not (sh/file-p path))
       (progn (print (cat "[FAIL] " stem ": generator-backed header missing")) 1)
@@ -662,7 +673,7 @@
   (if (null gens)
     (if failed 1 0)
     (let* ((stem (car (car gens)))
-           (path (sh/path-join (sh/path-join repo "ext/ml") (cat stem ".h"))))
+           (path (resolve-ml-header repo (cat stem ".h"))))
       (if (not (sh/file-p path))
         (progn
           (print (cat "[FAIL] " stem ": generator-backed header missing"))

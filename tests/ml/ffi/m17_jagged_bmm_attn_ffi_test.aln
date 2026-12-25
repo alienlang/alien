@@ -7,6 +7,7 @@
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
+(import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (keep-non-flags))
 
 ;; Thin static-inline ABI forwarder exposing ext/ml/rt_cuda_jagged_bmm_attn.h functions to Alien.
@@ -67,7 +68,7 @@
   (let ((tmp (ch/canonical-temp-dir raw-tmp)))
     (if (null tmp)
       (progn (print-err (cat "[FAIL] m17_jagged_bmm_attn_ffi_test: cannot canonicalize temp dir: " raw-tmp)) nil)
-      (let* ((in-ext (sh/file-p "rt_cuda_jagged_bmm_attn.h"))
+      (let* ((in-ext (sh/file-p "alien_ml_rt.c"))
              (root (if in-ext "../.." "."))
              (lib-dir (sh/path-join root "lib"))
              (inc-ml (if in-ext "-I." "-Iext/ml"))
@@ -79,7 +80,7 @@
              (ok-ptx (if has-ptx
                        t
                        (let ((r (sh/exec-env (list (cons "TMPDIR" tmp))
-                                             (list arun "--lib-dir" lib-dir emit-aln "--out-dir" ptx-dir "--only" "jagged-bmm-attn") "")))
+                                             (append (list arun "--lib-dir" lib-dir) (rb/ml-kernel-mod-lib-flags root) (list emit-aln "--out-dir" ptx-dir "--only" "jagged-bmm-attn")) "")))
                          (if (fx= (at r 0) 0)
                            t
                            (progn (print-err (cat "[FAIL] emit jagged-bmm-attn PTX: " (at r 2))) nil)))))

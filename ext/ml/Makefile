@@ -6,6 +6,10 @@ ALIEN ?= ../../build/alien
 ALIEN_RUN ?= ../../build/alien-run
 ALIEN_IR_VERIFY ?= ../../build/alien-ir-verify
 W4_FLAGS := -DALIEN_ML_HAVE_W4A_LEAVES -DALIEN_ML_HAVE_W4B_LEAVES -DALIEN_ML_HAVE_W4C_LEAVES
+HDR_SUBDIRS := $(strip $(shell [ -f ../../tools/ml/header_dirs.txt ] && awk 'NF' ../../tools/ml/header_dirs.txt))
+HDR_INC_FLAGS := -I. $(addprefix -I,$(HDR_SUBDIRS))
+K_MOD_SUBDIRS := $(filter %_mods,$(strip $(shell [ -f ../../tools/ml/kernel_dirs.txt ] && awk 'NF' ../../tools/ml/kernel_dirs.txt)))
+K_LIB_FLAGS := $(if $(wildcard kernels/TOPIC-FOLDERS),--lib-dir kernels,$(addprefix --lib-dir kernels/,$(K_MOD_SUBDIRS)))
 W4_BUILD_SH = TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_fs_leaf_obj.aln --batch w4-batch1 --repo ../.. --out-dir "$$d" --archive "$$d/libml_w4.a" --alien "$(ALIEN)" --verifier "$(ALIEN_IR_VERIFY)" >/dev/null
 
 # The freestanding W1C CPU leaf object (built by the top-level Makefile) that every directly compiled alien_ml_rt_lib.c needs.
@@ -26,14 +30,14 @@ test-bmm-ex: cpu-leaves
 	if [ "$$(uname -s)" != Linux ]; then printf '[SKIP] BMM_EX mock CUDA requires Linux\n'; exit 0; fi; \
 	if [ ! -x "$(ALIEN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] BMM_EX: %s/%s not found (build alien first)\n' '$(ALIEN)' '$(ALIEN_RUN)'; exit 0; fi; \
 	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
-	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
+	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib $(K_LIB_FLAGS) kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --with-hsoc; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --leaf mock_libcublas_fs; \
 	w2f=$$(TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_fs_leaf_obj.aln --batch-w2 w2 --repo-root ../.. --out-dir "$$d" --alien "$(ALIEN)" --verifier "$(ALIEN_IR_VERIFY)"); \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --leaf mock_libcuda_fs; \
 	$(W4_BUILD_SH); \
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(CPU_LEAF_DEFS) -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_GENERATED_PTX $(W4_FLAGS) -I"$$d" -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(CPU_LEAF_DEFS) -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_GENERATED_PTX $(W4_FLAGS) -I"$$d" $(HDR_INC_FLAGS) -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c "$$d/rt_dlpack_leaves.o" "$$d/rt_dw_stream_leaves.o" "$$d/rt_hopper_soc_leaves.o" $$w2f $(CPU_LEAF_OBJS) "$$d/libml_w4.a" -Wl,--exclude-libs,libml_w4.a -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c "$$d/mock_libcuda_fs.o" -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
@@ -65,14 +69,14 @@ test-pinned-async-lt: cpu-leaves
 	if [ "$$(uname -s)" != Linux ]; then printf '[SKIP] pinned-async-lt mock CUDA requires Linux\n'; exit 0; fi; \
 	if [ ! -x "$(ALIEN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] pinned-async-lt: %s/%s not found (build alien first)\n' '$(ALIEN)' '$(ALIEN_RUN)'; exit 0; fi; \
 	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
-	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
+	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib $(K_LIB_FLAGS) kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --with-hsoc; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --leaf mock_libcublas_fs; \
 	w2f=$$(TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_fs_leaf_obj.aln --batch-w2 w2 --repo-root ../.. --out-dir "$$d" --alien "$(ALIEN)" --verifier "$(ALIEN_IR_VERIFY)"); \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --leaf mock_libcuda_fs; \
 	$(W4_BUILD_SH); \
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(CPU_LEAF_DEFS) -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_GENERATED_PTX $(W4_FLAGS) -I"$$d" -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(CPU_LEAF_DEFS) -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_GENERATED_PTX $(W4_FLAGS) -I"$$d" $(HDR_INC_FLAGS) -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c "$$d/rt_dlpack_leaves.o" "$$d/rt_dw_stream_leaves.o" "$$d/rt_hopper_soc_leaves.o" $$w2f $(CPU_LEAF_OBJS) "$$d/libml_w4.a" -Wl,--exclude-libs,libml_w4.a -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_MOCK_WITH_HOST_ALLOC -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c "$$d/mock_libcuda_fs.o" -o "$$d/libmock_cuda.so" -ldl -lm $(LDLIBS); \
@@ -94,13 +98,13 @@ test-sm90a-wgmma: cpu-leaves
 	if [ ! -x "$(ALIEN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] sm90a-wgmma: %s/%s not found (build alien first)\n' '$(ALIEN)' '$(ALIEN_RUN)'; exit 0; fi; \
 	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
 	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib hopper/emit_hopper_soc_ptx.aln --emit-c "$$d/rt_cuda_hopper_soc_ptx.c"; \
-	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
+	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib $(K_LIB_FLAGS) kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --with-hsoc; \
 	w2f=$$(TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_fs_leaf_obj.aln --batch-w2 w2 --repo-root ../.. --out-dir "$$d" --alien "$(ALIEN)" --verifier "$(ALIEN_IR_VERIFY)"); \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --leaf mock_libcuda_fs; \
 	$(W4_BUILD_SH); \
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(CPU_LEAF_DEFS) -DALIEN_ML_WITH_HOPPER_SOC -DRT_HSOC_HAVE_GENERATED_PTX -DALIEN_ML_HAVE_GENERATED_PTX $(W4_FLAGS) -I"$$d" -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(CPU_LEAF_DEFS) -DALIEN_ML_WITH_HOPPER_SOC -DRT_HSOC_HAVE_GENERATED_PTX -DALIEN_ML_HAVE_GENERATED_PTX $(W4_FLAGS) -I"$$d" $(HDR_INC_FLAGS) -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c "$$d/rt_dlpack_leaves.o" "$$d/rt_dw_stream_leaves.o" "$$d/rt_hopper_soc_leaves.o" $$w2f $(CPU_LEAF_OBJS) "$$d/libml_w4.a" -Wl,--exclude-libs,libml_w4.a -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c "$$d/mock_libcuda_fs.o" -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
