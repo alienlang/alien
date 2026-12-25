@@ -200,7 +200,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **5.1x** fewer handwritten Lean 4 proof lines than C11
     - **53x** fewer manual hypotheses than C11
   - **271-module** compiler (**251** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,053 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,059 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
   - **Overall core stdlib ([`stdlib_summary.json`](bench/stdlib_summary.json), `34/34` native suites `#1`):**
     - **2.050x** geometric mean speedup over the fastest eligible native rival per workload (`min(C, Rust, Go)`)
     - **2.097x** vs C and native command-line tools
