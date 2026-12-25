@@ -1244,27 +1244,32 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - Validates source rules, required theorems (`voice_alloc_unique`, `voice_alloc_bounded`, `voice_alloc_steals_oldest`, 48 shared-model and 18 per-kernel theorems), frozen contracts (`AdspContract.txt` with 20 negatives; `AdspHelpersContract.txt` with 8 negatives; `AdspWave345Contract.txt` with 4 negatives; `AdspPhase2Contract.txt` with 4 negatives; `AdspPhase3Contract.txt` with 12 negatives), and runs `run_verify.aln --verify-acr-file` (**251 public** theorems: 151 + 27 + 23 + 31 Init-only + 19 `AlienPrelude`, 100% axiom-audited, rejecting `sorry`/dropped axioms/broken proofs, plus emitted zero-step, `SIf`, and deep straight-line certificate compilation). Fails closed without `lean`.
 - **`make verify-ml-mobile`:**
   - Runs [`bench/verify/ml_mobile/check_manifest.aln`](../bench/verify/ml_mobile/check_manifest.aln) on the
-    eight `ml_mobile` Lean 4 files (two typed extracts, two contracts and four proofs): verifies the pinned
+    ten `ml_mobile` Lean 4 files (three typed extracts, two contracts and five proofs): verifies the pinned
     Lean 4.36.0 version + commit in
     [`bench/verify/ml_mobile/theorems.txt`](../bench/verify/ml_mobile/theorems.txt) and byte-exact
     `alien-lean --typed --import-prelude` extraction freshness of
     [`verify_quant.aln`](../bench/verify/ml_mobile/verify_quant.aln),
     [`verify_layout.aln`](../bench/verify/ml_mobile/verify_layout.aln),
+    [`verify_control.aln`](../bench/verify/ml_mobile/verify_control.aln),
     [`verify_plan.aln`](../bench/verify/ml_mobile/verify_plan.aln), and
     [`verify_vision.aln`](../bench/verify/ml_mobile/verify_vision.aln) on single-read private snapshots.
     Run the vector checker with `build/alien-run --lib-dir lib --lib-dir bench/verify` so the runtime
     library takes precedence over verification-only contracts. Both pin checkers use the
     [shared Lean anchors](../bench/verify/verify_ml_anchors.aln) outside the runtime library.
   - Runs `run_verify.aln --verify-acr-file` with exact public-theorem counts (`0 sorry`, zero skipped proof steps
-    inside Lean, standard axioms only). Checks kernel-elaborated SHA-256 obligation-closure pins for all
-    **97 public / 144 total** theorems: 18 generated specifications, two representation bridges,
-    44 companion theorems in quantization and layout, 33 in plan and vision, and 47 private helpers.
-    All four proof files retain live pins. B13 and B17 keep their original manifest IDs across the module rename.
+    inside Lean, standard axioms only). The gate pins the kernel-elaborated SHA-256 closures of all
+    **131 public** theorems: 33 generated specifications, two representation bridges, 44 quantization and
+    layout proofs, 19 control proofs and 33 plan and vision proofs. The **178 total** include 47 private helpers.
+    All five proof files retain live pins. B13 and B17 keep their original manifest IDs across the module rename.
   - Replays quantization, layout and scratch vectors in both `Int` and `Int64`. Scratch checks call
     `per-thread-scratch` on the matching META prefix. The manifest runs 18 self-tests and requires `lean`.
-  - On Linux x86-64 and AArch64, Clang and `ld.lld` enable byte-exact KV writes and measured I8MM stack
-    bounds without GNU `ld`. Set `MLM_CLANG` and `LLD` or use Clang as `CC`. The checker also searches
-    `PATH` for unversioned tools and numbered drivers such as `clang-18` and `ld.lld-18`.
+  - [Control vectors](../bench/verify/ml_mobile/control_vectors.aln) compare fresh Lean results with Pure Alien
+    on 154 transitions, three traces and 53 boundaries. The native probe checks Whisper, BPE and sampling,
+    including byte-boundary suppression and heap ties. The self-test requires 28 native kills, one re-extracted
+    sampler limit kill and a clean replay.
+  - On Linux x86-64 and AArch64, Clang and `ld.lld` enable byte-exact KV writes, measured I8MM stack
+    bounds and native control replay without GNU `ld`. Set `MLM_CLANG` and `LLD` or use Clang as `CC`.
+    The checker searches `PATH` for unversioned tools and numbered drivers such as `clang-18` and `ld.lld-18`.
     Missing tools cause `[SKIP]` and `[PASS-WITH-SKIPS]` locally. To require the live checks as in
     `lean-verify` CI, run `make verify-ml-mobile MLM_REQUIRE_NATIVE=1` or pass `--require-native`
     to the vector checker. Compilation, linking and differential failures are never skips.
@@ -1344,7 +1349,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make check-ci-coverage`:** Runs [`tools/ci/check_ci_coverage.aln`](../tools/ci/check_ci_coverage.aln) (`--self-test` + live repo audit, `< 1 s`, engine in [`tools/ci/ci_coverage.aln`](../tools/ci/ci_coverage.aln), also run from the trusted ref by `check_pre_push.aln` and live in CI `core-and-mt`): fails closed on workflow mirror drift between `.github/workflows/multi-target.yml` and [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml), any `Makefile` `test-*` target neither invoked in CI nor audited in [`tools/ci/ci_test_allowlist.sexp`](../tools/ci/ci_test_allowlist.sexp), or any `tests/<domain>/` directory with `.aln` tests not exercised by a `Makefile` `test-*` target.
 - **`make check-lean-extraction`:** Runs
   [`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln) (`~5-10 s` full
-  parallel across 151 deterministic checks; `< 0.2 s` targeted; **zero `lean` binary required**).
+  parallel across 152 deterministic checks; `< 0.2 s` targeted; **zero `lean` binary required**).
   Uses only `build/alien`, `build/alien-lean`, and `build/alien-run` to verify byte-exact freshness of all
   `alien-lean` `*Extracted.lean` / `*Contracts.lean` files, Typed Alien-S / OS extractions,
   `AlienOsWholeSystemCert.lean`, `AdspCertificates.lean`, `AlienPicPrivacyCert.lean`, browser SHA-256/caller

@@ -1,2 +1,3 @@
 MlMobileQuantTypedExtracted|bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean|bench/verify/ml_mobile/verify_quant.aln|kv-row-index-bound,q4-xor-lo,q4-xor-hi,q4k-scale,q4k-min,q6k-signed,q8-acc-ok,smmla-acc-ok,relaxed-dot
 MlMobileLayoutTypedExtracted|bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean|bench/verify/ml_mobile/verify_layout.aln|scale-index-bound,interleave-idx,interleave-inv-r,interleave-inv-b,interleave-inv-i,thread-rg-begin,thread-rg-end,span-cover
+MlMobileControlTypedExtracted|bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean|bench/verify/ml_mobile/verify_control.aln|step,pairing,lower,upper,mask-byte,history-byte,parent,child,heap-end,pack,emit,limit,kept,better,finish

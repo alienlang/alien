@@ -1828,16 +1828,17 @@
          (print-err "[FAIL] Makefile verify-audio-rt: the recipe must be exactly the pinned fail-closed runner recipe")
          1)))))
 
-;; Verify that `make verify-ml-mobile` really runs the ml_mobile Lean manifest gate fail-closed over all 8 files:
+;; Verify that `make verify-ml-mobile` really runs the ml_mobile Lean manifest gate fail-closed over all 10 files:
 ;; no `.RECIPEPREFIX`, no indirect variable/eval rule naming the target, single definitions of `SCRIPT_CACHE_SH`
 ;; and `TOOL_PATH`, exactly one rule naming the target, and its recipe matches the pinned fail-closed recipe.
 (def- check-ml-mobile-recipe ((lines (list str))) -> i64 !io
-  (let ((want (cat " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
+  (let ((want (cat " \t@PATH=\"$(TOOL_PATH)\"; command -v lean >/dev/null 2>&1 || "
+                   "{ echo \"ERROR: lean not found in PATH\" >&2; exit 1; }"
+                   " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
                    " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-extraction.aln"
                    " --self-test; \\"
                    " \t./bench/verify/ml_mobile/check-ml-mobile-vectors.aln --check"
                    " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
-                   " \tcommand -v lean >/dev/null 2>&1 || { echo \"ERROR: lean not found in PATH\" >&2; exit 1; }; \\"
                    " \tnative=$$(./bench/verify/ml_mobile/check-ml-mobile-vectors.aln --native-flag); \\"
                    " \tcase \"$$native\" in ''|--require-native) ;; *) exit 1 ;; esac; \\"
                    " \t./bench/verify/ml_mobile/check-ml-mobile-vectors.aln --self-test $$native; \\"
@@ -1845,10 +1846,12 @@
                    " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check_manifest.aln $$native $$replay \\"
                    " \t  bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean \\"
                    " \t  bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean \\"
+                   " \t  bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean \\"
                    " \t  bench/verify/ml_mobile/MlMobilePlanContracts.lean \\"
                    " \t  bench/verify/ml_mobile/MlMobileVisionContracts.lean \\"
                    " \t  bench/verify/ml_mobile/MlMobileQuantProofs.lean \\"
                    " \t  bench/verify/ml_mobile/MlMobileLayoutProofs.lean \\"
+                   " \t  bench/verify/ml_mobile/MlMobileControlProofs.lean \\"
                    " \t  bench/verify/ml_mobile/MlMobilePlanProofs.lean \\"
                    " \t  bench/verify/ml_mobile/MlMobileVisionProofs.lean")))
     (cond

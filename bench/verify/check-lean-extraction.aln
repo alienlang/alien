@@ -451,10 +451,12 @@
     ;; The explicit root closure must reproduce the same bytes as each full-module direct check.
     (suite-entry "ml-mobile-typed" "roots" "typed"
       (list "bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean"
-            "bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean")
+            "bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean"
+            "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean")
       (list "bench/verify/ml_mobile/typed_roots.txt" "bench/verify/ml_mobile/verify_quant.aln"
-            "bench/verify/ml_mobile/verify_layout.aln")
-      (list "bench/verify/ml_mobile/MlMobileQuantProofs.lean" "bench/verify/ml_mobile/MlMobileLayoutProofs.lean"))
+            "bench/verify/ml_mobile/verify_layout.aln" "bench/verify/ml_mobile/verify_control.aln")
+      (list "bench/verify/ml_mobile/MlMobileQuantProofs.lean" "bench/verify/ml_mobile/MlMobileLayoutProofs.lean"
+            "bench/verify/ml_mobile/MlMobileControlProofs.lean"))
     (direct-entry "ml-mobile-quant" "bench/verify/ml_mobile/verify_quant.aln" "MlMobileQuantTypedExtracted"
       "bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean" t
       (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln"
@@ -470,6 +472,15 @@
       (list "bench/verify/ml_mobile/MlMobileLayoutProofs.lean")
       (cat "./build/alien-lean --file bench/verify/ml_mobile/verify_layout.aln --module MlMobileLayoutTypedExtracted"
            " --typed --import-prelude --out bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean")
+      "typed")
+    (direct-entry "ml-mobile-control" "bench/verify/ml_mobile/verify_control.aln" "MlMobileControlTypedExtracted"
+      "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean" t
+      (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln" "bench/verify/ml_mobile/check_manifest.aln"
+            "bench/verify/ml_mobile/control_vectors.aln" "bench/verify/ml_mobile/control_probe.aln"
+            "lib/ml_mobile_whisper_native.aln" "lib/ml_mobile_tok_native.aln" "lib/ml_mobile_sample_native.aln")
+      (list "bench/verify/ml_mobile/MlMobileControlProofs.lean")
+      (cat "./build/alien-lean --file bench/verify/ml_mobile/verify_control.aln --module MlMobileControlTypedExtracted"
+           " --typed --import-prelude --out bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean")
       "typed")
     (direct-entry "ml-mobile-plan" "bench/verify/ml_mobile/verify_plan.aln" "MlMobilePlanContracts"
       "bench/verify/ml_mobile/MlMobilePlanContracts.lean" t
@@ -2470,6 +2481,10 @@
      (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
                    (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
                    (cons "bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean" "MlMobileLayoutTypedExtracted"))))
+    ((equal p "bench/verify/ml_mobile/MlMobileControlProofs.lean")
+     (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                   (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
+                   (cons "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean" "MlMobileControlTypedExtracted"))))
     ((equal p "bench/verify/ml_mobile/MlMobileVisionProofs.lean")
      (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
                    (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")

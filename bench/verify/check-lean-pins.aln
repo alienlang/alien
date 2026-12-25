@@ -2809,11 +2809,13 @@
                 (cat "(def targets () (list \"bench/verify/ml_mobile/MlMobileLayoutProofs.lean\" "
                      "\"bench/verify/ml_mobile/MlMobilePlanProofs.lean\" "
                      "\"bench/verify/ml_mobile/MlMobileQuantProofs.lean\" "
+                     "\"bench/verify/ml_mobile/MlMobileControlProofs.lean\" "
                      "\"bench/verify/ml_mobile/MlMobileVisionProofs.lean\"))\n")))
          (a (mlm-fixtures repo root "Layout" (cases/layout) 0))
          (b (mlm-fixtures repo root "Plan" (cases/plan) a))
-         (c (mlm-fixtures repo root "Quant" (cases/quant) b)))
-    (mlm-fixtures repo root "Vision" (cases/vision) c)))
+         (c (mlm-fixtures repo root "Quant" (cases/quant) b))
+         (d (mlm-fixtures repo root "Control" (cases/control) c)))
+    (mlm-fixtures repo root "Vision" (cases/vision) d)))
 
 ;; Run built-in positive and negative tamper unit tests in an isolated temp directory.
 (def- run-self-test () -> i64 (!io !fs !fs-ro !exec)
@@ -2889,7 +2891,7 @@
              (f13 (fx+ f12 (fx+ (run-mlm-piece-selftests) (run-mlm-anchor-selftests tmp))))
              (_rm (sh/rm-rf tmp)))
         (if (fx= f13 0)
-          (progn (print "[PASS] check-lean-pins --self-test: 177/177 checks passed") 0)
+          (progn (print "[PASS] check-lean-pins --self-test: 183/183 checks passed") 0)
           (progn (print-err (cat "[FAIL] check-lean-pins --self-test: " (str f13) " failure(s)")) 1))))))
 
 ;; Parse CLI arguments into #(root expect-lean all-p st-p req-lean help-p paths err-msg).

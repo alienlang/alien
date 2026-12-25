@@ -1,6 +1,6 @@
 ;;; Shared mutations for the on-disk provenance checker and the in-memory differential checker.
 (module verify_ml_anchor_cases
-  (export layout plan quant vision)
+  (export layout plan quant vision control)
 
   ;; Replace the real definition, never append a second one. With masking or scoping disabled
   ;; the only apparent declaration must be complete, including a valid following command.
@@ -77,6 +77,18 @@
   (def quant () -> (list (vec str))
     (let ((upper "sumInt 8 (fun i => m i * bsum i) <= 2048256 :="))
       (list (vec "negated upper sum" upper (cat "-" upper) "q4-k-min-max missing from theorem q4_k_min_bound"))))
+
+  ;; Preserve the snippet in comments, nested binders or a proof while weakening the real bound.
+  (def control () -> (list (vec str))
+    (let ((h "(hn : n <= 65536)") (why "heap_edge.heap-slots missing from theorem heap_edge"))
+      (list (vec "heap comment and string" h (cat "(hn : n <= 65537) /- " h " -/ (_s : String := \"" h "\")") why)
+            (vec "heap nested binder" h (cat "(hn : n <= 65537) (f : forall " h ", True)") why)
+            (vec "heap proof decoy" h (cat "(hn : n <= 65537) : True := by\n  have fake " h " := hn") why)
+            (vec "sampler bound widened" "8*v <= 1073741824" "8*v <= 1073741824 * 2"
+              "sampler_capacity.heap-bytes missing from theorem sampler_capacity")
+            (vec "merge rank shifted" "rank < merges /\\ merges < 2147483648"
+              "rank < merges /\\ merges < 2147483648 + 1"
+              "merge_unpack.rank-bound missing from theorem merge_unpack"))))
 
   ;; All three axis constants share one complete statement, checked starting with axis-limit.
   (def vision () -> (list (vec str))

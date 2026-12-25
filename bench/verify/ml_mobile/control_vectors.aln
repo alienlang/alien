@@ -1,0 +1,295 @@
+;;; Differential bridge for the typed control contracts. No prebuilt oleans or native objects.
+(module control_vectors
+  (import crypto :as crypto)
+  (import verify_control :as vc)
+  (import ml_mobile.ref_sample :as rs)
+  (import sh :as sh)
+  (import str :as s)
+  (export run)
+
+  ;; Read once for both the closure digest and the native compiler.
+  (def- source ((path str)) -> str !fs-ro
+    (s/replace-all (s/replace-all (read-file path) "\r\n" "\n") "\r" "\n"))
+
+  ;; Independent rows: text, prev, SOT, language, transcribe, nots, EOT, reserved, timestamp, translate, vocab.
+  (def- grammar-row ((st i64) (m i64)) -> str
+    (cond
+      ((= st 0) (if (= m 0) "x14xxxxxxxx" "x12xxxxxxxx"))
+      ((= st 1) (if (= m 0) "1x4xxxxx1xx" "1x2xxxxx1xx"))
+      ((and (= m 1) (= st 2)) "xxx3xxxxxxx")
+      ((and (= m 1) (= st 3)) "xxxx4xxxx4x")
+      ((= st 4) "5xxxx56x5xx")
+      ((= st 5) "5xxxxx6x5xx")
+      (t "xxxxxxxxxxx")))
+
+  ;; Serialize the same validated results into the native transition table and the Lean oracle.
+  (def- transitions ((i i64) (acc (list str))) -> (list str)
+    (if (< i 0) acc
+      (let* ((m (/ i 77)) (st (mod (/ i 11) 7)) (k (mod i 11))
+             (c (byte (grammar-row st m) k)) (want (if (= c 120) 4294967295 (- c 48)))
+             (kind (cond ((= k 8) 0) ((= k 9) 4) ((= k 10) 7) (t k)))
+             (got (vc/step st kind m)))
+        (if (= got want) (transitions (- i 1) (cons (str got) acc)) nil))))
+
+  ;; Classified prefixes of the serialized multilingual stream in probe_whisper.
+  (def- trace ((ks (list i64)) (st i64)) -> i64
+    (if (null ks) st (trace (cdr ks) (vc/step st (car ks) 1))))
+
+  ;; Run identical folds in Lean, Pure Alien and native code, with independent final states.
+  (def- traces () -> (list (pair str int))
+    (list (cons "trace [2,3,4]" (trace (list 2 3 4) 0))
+          (cons "trace [2,3,4,5,0,6]" (trace (list 2 3 4 5 0 6) 0))
+          (cons "trace [2,3,4,5,0,6,0]" (trace (list 2 3 4 5 0 6 0) 0))))
+
+  ;; The two equal winners must both occur in the deterministic full-nucleus sweep.
+  (def- draws ((pos i64) (acc (list str))) -> (list str)
+    (if (< pos 0) acc
+      (let ((r (rs/sample-step (list 0.0 2.0 2.0 1.0) nil nil 1.0 2 1.0 0.0 1.0 0 0 pos 0)))
+        (if (and (= (car r) 0) (or (= (cdr r) 1) (= (cdr r) 2)))
+          (draws (- pos 1) (cons (str (cdr r)) acc)) nil))))
+
+  ;; Lean expressions and the corresponding live Pure Alien results. Include full-width packing,
+  ;; an exhausted timestamp interval, a dry run, the absent right child and the first illegal k.
+  (def- vectors () -> (list (pair str int))
+    (list (cons "pairing_typed 1 2 13 1 10" (vc/pairing 1 2 13 1 10))
+          (cons "pairing_typed 0 2 13 1 10" (vc/pairing 0 2 13 1 10))
+          (cons "pairing_typed 0 2 13 10 10" (vc/pairing 0 2 13 10 10))
+          (cons "pairing_typed 0 1 13 3 10" (vc/pairing 0 1 13 3 10))
+          (cons "pairing_typed 0 2 10 1 10" (vc/pairing 0 2 10 1 10))
+          (cons "pairing_typed 0 4 1 14 10" (vc/pairing 0 4 1 14 10))
+          (cons "lower_typed 10 13 16" (vc/lower 10 13 16))
+          (cons "lower_typed 10 14 16" (vc/lower 10 14 16))
+          (cons "lower_typed 10 10 16" (vc/lower 10 10 16))
+          (cons "lower_typed 10 17 16" (vc/lower 10 17 16))
+          (cons "upper_typed 10 2 0 16" (vc/upper 10 2 0 16))
+          (cons "upper_typed 10 2 2 16" (vc/upper 10 2 2 16))
+          (cons "upper_typed 10 0 0 16" (vc/upper 10 0 0 16))
+          (cons "upper_typed 10 2 4 16" (vc/upper 10 2 4 16))
+          (cons "mask_byte_typed 8 32" (vc/mask-byte 8 32))
+          (cons "history_byte_typed 2 3" (vc/history-byte 2 3))
+          (cons "parent_typed 3 4" (vc/parent 3 4))
+          (cons "child_typed 0 0" (vc/child 0 0))
+          (cons "child_typed 0 1" (vc/child 0 1))
+          (cons "heap_end_typed 65536" (vc/heap-end 65536))
+          ;; Validated-domain lookups: rank < merges with the same counts as the native table.
+          (cons "pack_typed 0 1 9" (vc/pack 0 1 9))
+          (cons "pack_typed 0 2 9" (vc/pack 0 2 9))
+          (cons "pack_typed 1 2 10" (vc/pack 1 2 10))
+          ;; Synthetic full-width stress: only the word representation is compared. The projection
+          ;; needs a large merge bound; the native raw load uses two records, not a validated model.
+          (cons "pack_typed 2147483646 2147483647 4294967295" (vc/pack 2147483646 2147483647 4294967295))
+          (cons "emit_typed 0 1 1 8" (vc/emit 0 1 1 8))
+          (cons "emit_typed 1 1 1 8" (vc/emit 1 1 1 8))
+          (cons "emit_typed 2 3 1 8" (vc/emit 2 3 1 8))
+          (cons "emit_typed 2 3 0 0" (vc/emit 2 3 0 0))
+          (cons "emit_typed 1 2 1 8" (vc/emit 1 2 1 8))
+          (cons "limit_typed 4 2 0" (vc/limit 4 2 0))
+          (cons "limit_typed 4 0 0" (vc/limit 4 0 0))
+          (cons "limit_typed 4 (-1) 0" (vc/limit 4 -1 0))
+          (cons "limit_typed 4 5 0" (vc/limit 4 5 0))
+          (cons "limit_typed 4 2 1" (vc/limit 4 2 1))
+          (cons "limit_typed 4 4 0" (vc/limit 4 4 0))
+          (cons "kept_typed 2 0 0" (vc/kept 2 0 0))
+          (cons "kept_typed 2 0 1" (vc/kept 2 0 1))
+          (cons "better_typed 2 3 2 2" (vc/better 2 3 2 2))
+          (cons "better_typed 2 1 2 2" (vc/better 2 1 2 2))
+          (cons "better_typed 2 2 2 1" (vc/better 2 2 2 1))
+          (cons "better_typed 1 3 0 0" (vc/better 1 3 0 0))
+          (cons "better_typed 0 0 1 3" (vc/better 0 0 1 3))
+          (cons "finish_typed 2 0 0" (vc/finish 2 0 0))
+          (cons "finish_typed (-1) 0 0" (vc/finish -1 0 0))
+          (cons "finish_typed 1 1 2" (vc/finish 1 1 2))))
+
+  ;; These extremes need no giant native buffers. Freeze independent answers in addition to Lean parity.
+  (def- extremes () -> (list (pair str int))
+    (list (cons "mask_byte_typed 262143 262144" (vc/mask-byte 262143 262144))
+          (cons "history_byte_typed 131072 131072" (vc/history-byte 131072 131072))
+          (cons "parent_typed 65535 65536" (vc/parent 65535 65536))
+          (cons "child_typed 32767 0" (vc/child 32767 0))
+          (cons "child_typed 32767 1" (vc/child 32767 1))
+          (cons "limit_typed 134217728 0 0" (vc/limit 134217728 0 0))
+          (cons "limit_typed 134217729 0 0" (vc/limit 134217729 0 0))
+          (cons "limit_typed 0 0 0" (vc/limit 0 0 0))))
+
+  ;; Keep Lean evaluation independent of the expected answers.
+  (def- render ((xs (list (pair str int))) (expr bool) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (let ((x (car xs)))
+        (render (cdr xs) expr (cons (if expr (cat "#eval verify_control_" (car x)) (str (cdr x))) acc)))))
+
+  ;; Turn contiguous rows of one projection into a named table in fixture order.
+  (def- projection-table ((name str) (rev (list str))) -> str
+    (if (null rev) ""
+      (cat " (const-table " name " (array i64 " (str (len rev)) ") (" (string-join (reverse rev) " ") "))")))
+
+  ;; Only emit decimal answers from Lean after exact agreement with the Pure evaluator.
+  ;; The negative fixture requires precisely one changed result, not just any disagreement.
+  (def- projection-tables ((xs (list (pair str int))) (ys (list str)) (mutant bool)
+                           (name str) (rev (list str)) (acc (list str))) -> (pair bool str)
+    (cond
+      ((and (null xs) (null ys))
+       (cons t (string-join (reverse (cons (projection-table name rev) acc)) "")))
+      ((or (null xs) (null ys)) (cons nil "wrong number of Lean projection results"))
+      (t (let* ((expr (car (car xs))) (key (car (s/split-ws expr))) (same (equal name key))
+                (want (if (and mutant (equal expr "limit_typed 4 2 0")) 4 (cdr (car xs)))))
+           (if (not (equal (car ys) (str want))) (cons nil (cat "Lean differential mismatch: " expr))
+             (projection-tables (cdr xs) (cdr ys) mutant key (cons (car ys) (if same rev nil))
+               (if same acc (cons (projection-table name rev) acc))))))))
+
+  ;; Only private, freshly compiled modules are visible to Lean. Fail on every warning.
+  (def- lean-run ((dir str) (lean str) (name str) (compile bool)) -> (pair bool str) !exec
+    (let* ((base (cat dir "/" name))
+           (argv (append (list lean "-j1" "-DwarningAsError=true" "-R" dir)
+                         (if compile (list "-o" (cat base ".olean")) nil) (list (cat base ".lean"))))
+           (r (sh/exec-in-dir "." (list (cons "LEAN_PATH" dir)) argv "")))
+      (if (= (at r 0) 0) (cons t (s/trim (at r 1))) (cons nil (cat "Lean " name ": " (at r 1) (at r 2))))))
+
+  ;; Compare exact output, not just the Lean process status, against all classified transitions and boundaries.
+  (def- lean-check ((dir str) (lean str) (pure str) (table (list str)) (mutant bool))
+    -> (pair bool str) (!fs !fs-ro !exec)
+    (let* ((mod "MlMobileControlTypedExtracted") (path (cat dir "/" mod ".lean"))
+           (_ (write-file (cat dir "/control.aln") pure))
+           (gen (sh/exec-cmd (list "build/alien-lean" "--file" (cat dir "/control.aln") "--module" mod
+                                   "--typed" "--import-prelude" "--out" path) ""))
+           (xs (vectors)) (ts (traces)) (edge (extremes))
+           (prefix (cat (string-join (append table (render (append ts edge) nil nil)) "\n") "\n"))
+           (driver (cat "import " mod "\nopen " mod "\n"
+                        "#eval show IO Unit from do\n  for i in [0:154] do\n"
+                        "    let k := i % 11\n"
+                        "    let kind := if k = 8 then 0 else if k = 9 then 4 else if k = 10 then 7 else k\n"
+                        "    IO.println (verify_control_step_typed ((i / 11) % 7) kind (i / 77))\n"
+                        "def verify_control_trace (ks : List Int) :=\n"
+                        "  ks.foldl (fun q k => verify_control_step_typed q k 1) 0\n"
+                        (string-join (render (append ts edge xs) t nil) "\n") "\n")))
+      (write-file (cat dir "/AlienPrelude.lean") (read-file "bench/verify/AlienPrelude.lean"))
+      (write-file (cat dir "/AlienTypedPrelude.lean") (read-file "bench/verify/AlienTypedPrelude.lean"))
+      (write-file (cat dir "/Vectors.lean") driver)
+      (cond
+        ((not (= (at gen 0) 0)) (cons nil (cat "control extraction failed: " (at gen 2))))
+        ((not (equal (render edge nil nil) (list "32767" "524284" "32767" "65535" "65536" "134217728" "-1" "-1")))
+         (cons nil "control extreme boundary mismatch"))
+        ((eq mutant (equal (read-file path) (read-file (cat "bench/verify/ml_mobile/" mod ".lean"))))
+         (cons nil "stale control contracts or unchanged mutant"))
+        (t (let* ((pre (if mutant (cons t "") (lean-run dir lean "AlienPrelude" t)))
+                  (typed (if (and (not mutant) (car pre)) (lean-run dir lean "AlienTypedPrelude" t) pre))
+                  (model (if (car typed) (lean-run dir lean mod t) typed))
+                  (out (if (car model) (lean-run dir lean "Vectors" nil) model)))
+             (cond
+               ((not (car out)) out)
+               ((not (s/starts-with (cdr out) prefix)) (cons nil "control Lean differential mismatch"))
+               (t (projection-tables xs (s/split-lines (sub (cdr out) (len prefix) (len (cdr out))))
+                    mutant "" nil nil))))))))
+
+  ;; Build the exact native bodies with a zero-libc entry. Compilation or link failure is never a mutant kill.
+  (def- probe ((dir str) (linker str) (target str) (src str) (want i64)) -> bool (!io !fs !exec)
+    (let* ((path (cat dir "/probe.aln")) (obj (cat dir "/probe.o")) (exe (cat dir "/probe"))
+           (_ (write-file path src))
+           (cc (sh/exec-cmd (list "build/alien" "--alien-s" "--target" target "--allow-fp-simd" "--allow-static-mut"
+                                  "--allow-syscall" "-Os" "--file" path "--quoted-def" "xa-mlm-control-src"
+                                  "--out-obj" obj) "")))
+      (if (not (= (at cc 0) 0)) (progn (print-err (cat (at cc 1) (at cc 2))) nil)
+        (let ((link (sh/exec-cmd (list linker "-static" "--threads=1" "-e" "probe" "-o" exe obj) "")))
+          (if (not (= (at link 0) 0)) (progn (print-err (cat (at link 1) (at link 2))) nil)
+            (let ((rc (at (sh/exec-cmd (list exe) "") 0)))
+              (if (= rc want) t
+                (progn (print-err (cat "control probe: got " (str rc) ", expected " (str want))) nil))))))))
+
+  ;; Each mutation names one unique production expression and the exact observable rejection.
+  (def- mutants () -> (list (vec any))
+    (list (vec "EOT" "(if (= tok eot) 6" "(if (= tok eot) 5" 11)
+          (vec "token at vocab" "(>= tok vocab)" "(> tok vocab)" 11)
+          (vec "ignore translate" "(= tok tl)" "(= tok tr)" 11)
+          (vec "grammar stride" "(set! to4 (+ to4 4))" "(set! to4 (+ to4 8))" 22)
+          (vec "blank mask byte" "(shr blank 3)" "(shr blank 2)" 68)
+          (vec "scan disabled" "(> i hdr-len)" "(< i hdr-len)" 3)
+          (vec "skip first timestamp" "(> i hdr-len)" "(> i (+ hdr-len 1))" 3)
+          (vec "history offset" "(ho i64 (shl (- i 1) 2))" "(ho i64 (shl i 2))" 3)
+          (vec "forward history" "(ho i64 (shl (- i 1) 2))" "(ho i64 (shl (+ hdr-len (- tlen i)) 2))" 5)
+          (vec "discard last-ts" "(set! last-ts ht)" "(set! last-ts 0)" 3)
+          (vec "single timestamp" "(>= slen 1)" "(>= slen 2)" 27)
+          (vec "first timestamp equality" "(>= (load-u32 hist h1) fts)" "(> (load-u32 hist h1) fts)" 29)
+          (vec "rank truncation" "(load-u64 sec (+ me 8))" "(load-u32 sec (+ me 8))" 39)
+          (vec "root parent" "(shr (- p 1) 1)" "0" 33)
+          (vec "skip left child" "(+ (shl p 1) 1)" "(+ (shl p 1) 2)" 54)
+          (vec "absent right child" "(< r hsz)" "(<= r hsz)" 54)
+          (vec "absent left child" "(>= l hsz)" "(> l hsz)" 55)
+          (vec "second token stride" "(oo i64 (shl cnt 2))" "(oo i64 (shl cnt 3))" 56)
+          (vec "emit capacity" "(>= cnt cap)" "(> cnt cap)" 36)
+          (vec "ignore top-k" "(if (> top_k 0) top_k vocab)" "vocab" 47)
+          (vec "zero top-k" "(if (> top_k 0) top_k vocab)" "(if (> top_k 0) top_k 1)" 57)
+          (vec "negative top-k" "(< top_k 0)" "(< top_k -1)" 58)
+          (vec "top-k at vocab" "(> top_k vocab)" "(>= top_k vocab)" 64)
+          (vec "right child tie" "(< iw ic1)" "(> iw ic1)" 65)
+          (vec "ignore top-p" "(f64-lt top_p 1.0)" "(f64-lt top_p 0.0)" 49)
+          (vec "exclusive crossing" "(f64-ge csum top_p)" "(f64-gt csum top_p)" 50)
+          (vec "heap tie" "(< id i0)" "(> id i0)" 51)
+          (vec "greedy tie" "(< id g_id)" "(> id g_id)" 44)))
+
+  ;; Mutate the leaf source only, never the oracle. Always start from pristine bytes.
+  (def- kill-all ((dir str) (linker str) (target str) (native str) (driver str) (xs (list (vec any))))
+    -> bool (!io !fs !exec)
+    (if (null xs) t
+      (let* ((x (car xs)) (name (at x 0)) (old (at x 1)) (i (string-find native old 0)))
+        (cond
+          ((or (< i 0) (>= (string-find native old (+ i 1)) 0))
+           (print-err (cat "missing or ambiguous mutation: " name)) nil)
+          ((not (probe dir linker target (cat (s/replace-all native old (at x 2)) driver) (at x 3)))
+           (print-err (cat "invalid or surviving mutant: " name)) nil)
+          (t (print (cat "[KILLED] " name " (exit " (str (at x 3)) ")"))
+             (kill-all dir linker target native driver (cdr xs)))))))
+
+  ;; Re-extract a private projection mutant, keeping the native leaves and independent oracle pristine.
+  ;; Exit 59 means the observed candidate count disagreed with the evaluated limit.
+  (def- reject-projection ((dir str) (lean str) (pure str) (table (list str)) (linker str) (target str)
+                           (prefix str) (driver str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((bad (s/replace-all pure "((> k 0) k)" "((> k 0) vocab)"))
+           (res (lean-check dir lean bad table t)))
+      (cond
+        ((not (car res)) (print-err (cdr res)) nil)
+        ((not (probe dir linker target (cat prefix (cdr res) driver) 59)) nil)
+        (t (print "[KILLED] projection limit 4 2 0: expected 4, native retained 2 (exit 59)") t))))
+
+  ;; Require specific observable changes on independent native mutations before replaying clean.
+  (def- native-check ((dir str) (native str) (table (list str)) (host (pair str str)) (self bool)
+                      (lean str) (pure str) (results str)) -> (pair bool str) (!io !fs !fs-ro !exec)
+    (let* ((linker (cdr host)) (target (car host))
+           (ts (render (traces) nil nil)) (ids (draws 15 nil)) (xs (mutants))
+           (driver (read-file "bench/verify/ml_mobile/control_probe.aln"))
+           (prefix (cat "\n(def- xa-mlm-expected () '((const-table transitions (array u32 154) ("
+                        (string-join table " ") ")) (const-table traces (array u32 3) (" (string-join ts " ")
+                        ")) (const-table draws (array u32 16) (" (string-join ids " ") "))"))
+           (tail (cat "))\n" (if (equal target "aarch64-linux")
+                              (s/replace-all driver "linux-syscall 60" "linux-syscall 93") driver)))
+           (suffix (cat prefix results tail))
+           (src (cat native suffix)))
+      (cond
+        ((not (and (equal ts (list "4" "6" "4294967295")) (= (len ids) 16)
+                   (s/contains (string-join ids "") "1") (s/contains (string-join ids "") "2")))
+         (cons nil "control trace or sampler oracle mismatch"))
+        ((equal linker "") (cons t "control Pure/Lean only"))
+        ((not (probe dir linker target src 0)) (cons nil "native control replay failed"))
+        ((not self) (cons t "native control replay"))
+        ((and (= (len xs) 28) (kill-all dir linker target native suffix xs)
+              (reject-projection dir lean pure table linker target (cat native prefix) tail)
+              (probe dir linker target src 0))
+         (cons t (cat "native control replay: " (str (len xs)) " native kills, 1 projection kill and clean replay")))
+        (t (cons nil "native control mutation or restoration failed")))))
+
+  ;; Recompute the source closure in a fixed order with unambiguous fixed-width digest boundaries.
+  (def run ((pin str) (host (pair str str)) (self bool)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+    (let* ((w (source "lib/ml_mobile_whisper_native.aln")) (b (source "lib/ml_mobile_tok_native.aln"))
+           (samp (source "lib/ml_mobile_sample_native.aln")) (pure (source "bench/verify/ml_mobile/verify_control.aln"))
+           (digest (crypto/sha256-hex (cat (crypto/sha256-hex w) (crypto/sha256-hex b)
+                                           (crypto/sha256-hex samp) (crypto/sha256-hex pure))))
+           (table (transitions 153 nil)) (lean (sh/find-lean)))
+      (cond
+        ((not (equal digest pin)) (cons nil (cat "control piece-sha256 mismatch: " digest)))
+        ((not (= (len table) 154)) (cons nil "control DFA mismatch"))
+        ((null lean) (cons nil "control vectors require Lean"))
+        (t (sh/with-temp-dir "mlm-control"
+             (lambda ((dir str))
+               (let ((res (lean-check dir lean pure table nil)))
+                 (if (not (car res)) res
+                   (progn (print (cat "[PASS] control Pure/Lean: 154 transitions, 3 traces, "
+                                      (str (+ (len (vectors)) (len (extremes)))) " boundaries"))
+                          (native-check dir (cat w "\n" b "\n" samp) table host self lean pure (cdr res))))))))))))

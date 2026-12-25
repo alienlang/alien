@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; bench/verify/ml_mobile/check-ml-mobile-extraction.aln -- Zero-lean byte-exact extraction freshness gate
-;;; for the four mechanically extracted ml_mobile Lean 4 contract files:
+;;; for the five mechanically extracted ml_mobile Lean 4 contract files:
 ;;;   - verify_quant.aln  -> MlMobileQuantTypedExtracted.lean
 ;;;   - verify_layout.aln -> MlMobileLayoutTypedExtracted.lean
+;;;   - verify_control.aln -> MlMobileControlTypedExtracted.lean
 ;;;   - verify_plan.aln   -> MlMobilePlanContracts.lean
 ;;;   - verify_vision.aln -> MlMobileVisionContracts.lean
 ;;;
@@ -28,6 +29,9 @@
     (list "bench/verify/ml_mobile/verify_layout.aln"
           "bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean"
           "MlMobileLayoutTypedExtracted")
+    (list "bench/verify/ml_mobile/verify_control.aln"
+          "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean"
+          "MlMobileControlTypedExtracted")
     (list "bench/verify/ml_mobile/verify_plan.aln"
           "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
           "MlMobilePlanContracts")
@@ -123,7 +127,7 @@
                  "differs from fresh alien-lean extraction")))
          (bad (fx+ ok-all (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))
     (if (fx= bad 0)
-      (print "[PASS] check-ml-mobile-extraction self-test: 4 live pairs + 5 negative fixtures passed (zero lean)")
+      (print "[PASS] check-ml-mobile-extraction self-test: 5 live pairs + 5 negative fixtures passed (zero lean)")
       nil)
     bad))
 
@@ -149,7 +153,7 @@
          (if (fx= bad 0)
            (progn
              (if (not self-t)
-               (print "[PASS] ml_mobile extraction: all 4 contract files byte-identical to fresh alien-lean (zero lean)")
+               (print "[PASS] ml_mobile extraction: all 5 contracts byte-identical to fresh alien-lean (zero lean)")
                nil)
              0)
            1))))))

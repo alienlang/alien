@@ -147,8 +147,8 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 ### 10.1 Proofs
 
 - **Extracted contracts:** In [`bench/verify/ml_mobile/`](../../../bench/verify/ml_mobile/),
-  `alien-lean --typed --import-prelude` translates `verify_{quant,layout}.aln` into
-  `MlMobile{Quant,Layout}TypedExtracted.lean` and `verify_{plan,vision}.aln` into
+  `alien-lean --typed --import-prelude` translates `verify_{quant,layout,control}.aln` into
+  `MlMobile{Quant,Layout,Control}TypedExtracted.lean` and `verify_{plan,vision}.aln` into
   `MlMobile{Plan,Vision}Contracts.lean`.
 - **Hand-written proofs:** `bench/verify/ml_mobile/MlMobile{Quant,Layout,Plan}Proofs.lean` cover nonlinear products, block sums and layout bijections.
   Quant and Layout import their paired typed contracts. The gate replays the same operands in the `Int` and
@@ -158,9 +158,21 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
   `i8mmPathStack` using conservative frame sizes from Clang's AArch64 `-fstack-usage` reports.
   These LLVM checks are mandatory in `lean-verify` CI and with `MLM_REQUIRE_NATIVE=1`. They cover the
   declared call paths, not arbitrary machine code.
-  - [`MlMobileVisionProofs.lean`](../../../bench/verify/ml_mobile/MlMobileVisionProofs.lean) imports `MlMobileVisionContracts` and its typed prelude to prove signed resize rounding and tensor bounds.
+  - [Control proofs](../../../bench/verify/ml_mobile/MlMobileControlProofs.lean) use 15 extracted projections
+    for Whisper grammar and timestamps, BPE heap and token bounds, and sampler capacity and ordering.
+    The 19 companion theorems cover score precedence, top-k selection and inclusive nucleus crossing.
+    The [replay](../../../bench/verify/ml_mobile/control_vectors.aln) checks 154 transitions, three traces and
+    53 boundary cases in Pure Alien and Lean. The probe checks blank suppression across a byte boundary and
+    distinguishes valid BPE ranks from a synthetic full-width load. With Clang and `ld.lld`, it rejects 28
+    native faults and one re-extracted sampler fault. It does not verify floating-point arithmetic.
+  - [Vision proofs](../../../bench/verify/ml_mobile/MlMobileVisionProofs.lean) import `MlMobileVisionContracts`
+    and its typed prelude to prove signed resize rounding and tensor bounds.
   - AArch64 and Wasm SIMD rows of at least 4 bytes use C `vi_vrow4_simd`, outside the `ampk_vis_e10_vrow` ring proof.
-- **Fail-closed gate (`make verify-ml-mobile`):** Requires `lean`, checks byte-exact extraction freshness and verifies `0 sorry` (zero skipped proof steps inside Lean). It audits `#print axioms _root_.<name>` across all 8 files against `bench/verify/ml_mobile/theorems.txt` via `./bench/verify/run_verify.aln --verify-acr-file`. Linux x86-64 requires native vision replay with the [Pure Alien ELF linker](../../../bench/alien_os/uk_web/uk_elf_link.aln).
+- **Fail-closed gate (`make verify-ml-mobile`):** Requires `lean`, checks byte-exact extraction freshness and
+  verifies `0 sorry` (zero skipped proof steps inside Lean). Across 10 files it audits 131 public theorems
+  (178 total including private helpers) against the [manifest](../../../bench/verify/ml_mobile/theorems.txt)
+  with `run_verify.aln --verify-acr-file`. Linux x86-64 requires native vision replay with the
+  [Pure Alien ELF linker](../../../bench/alien_os/uk_web/uk_elf_link.aln).
 - **Tests (`tests/ml_mobile/run_ml_mobile_tests.aln`, `--fast`/`--full`, parallel):**
   - Bit-exact kernels (`qemu-aarch64`), CPU feature dispatch (`cortex-a53`/`a76`), FP env save/restore, signed-zero checks, whole-model `prefill(n) == n x append` parity across `1..8` threads.
   - Plan/dataflow/nonfinite/alignment negatives, positive plans per model kind, Whisper prompt grammar & `P > 1`, state-machine poison/rollback, hostile package fuzzing + mutating files, Wasm memory ceiling/reuse, sampler/tokenizer/Metal oracles.
