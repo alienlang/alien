@@ -8,6 +8,7 @@
 (import sh :as sh)
 (import str :as s)
 (import jni_leaf_s_fixtures :as jf)
+(import jni_mutants :as mutants)
 
 ;; Walk upward from `dir` looking for `lib/db_mobile/adm_jni_leaf_s.aln`.
 (def- find-root-up ((dir (? str))) -> (? str) !fs-ro
@@ -959,9 +960,7 @@
     "  return 0;\n"
     "}\n"))
 
-;; Unit test C source part 8a: the Wave 13G adm_jni_s_valid_jstr verdict and the guarded bridge ident against the
-;; pre-13G copy_jstring_utf8 decision (strict UTF-8, then a non-empty name or the ident rules), exhaustively over every
-;; string of <= 2 bytes in modes -2..2 plus 1M random ident-biased strings up to 71 bytes.
+;; Compare string and identifier validation with the legacy UTF-8 oracle on exhaustive short and random longer inputs.
 (def- unit-c-part8-jstr () -> str
   (cat
     "/* Pre-Wave-13G adm_jni_s_valid_bridge_ident: 1..64 bytes of [0-9A-Za-z_-], plus '.' and ':' (no \"..\") for\n"
@@ -1500,10 +1499,8 @@
     "  CHK(adm_jni_s_open_pre(ub, 40, 3, 3, 1, -1, 0, 0, w) == -1, 135);\n"
     "  return 0;\n}\n\n"))
 
-;; Unit test C source part 5: Wave 12G adm_jni_s_seal_plan vs a legacy oracle of the pre-12G copy_jkey32 +
-;; seal-key copy decisions (built on the legacy_chk modes 1 and 2), edges, and a
-;; mock of the adm_jni.c key-copy routing (distinct key bytes) with region-copy failure cleanup; the wipe of the real
-;; production adm_jni.c key buffer on every injected copy failure is asserted by packaged_consumer_smoke_test.
+;; Check seal planning and key routing against the legacy oracle, including failed region-copy cleanup.
+;; The packaged consumer checks the production key-buffer wipe.
 (def- unit-c-part5 () -> str
   (cat
     (unit-c-part6)
@@ -1734,376 +1731,6 @@
     "  return 0;\n"
     "}\n"))
 
-;; adm_jni_s_seal_plan validation blocks as source text: the u60 id/floor check (at `ind` spaces) and the key checks.
-(def- seal-u60-src ((ind str)) -> str
-  (cat ind "(if (u> (bit-or group_id min_gen) 1152921504606846975)\n"
-       ind "  (return -1))\n"))
-;; adm_jni_s_seal_plan key-length checks as source text: corrupt (< -1) lengths, required did/ar, optional sy.
-(def- seal-keys-src () -> str
-  (cat "  (let ((did i64 (ptr-load-i64 lens 0)) (ar i64 (ptr-load-i64 lens 1)) (sy i64 (ptr-load-i64 lens 2)))\n"
-       "    (if (or (< did -1) (< ar -1) (< sy -1)) (return -1))\n"
-       "    (if (or (!= did 32) (!= ar 32)) (return -19))\n"
-       "    (if (and (> sy 0) (!= sy 32)) (return -19))\n"))
-
-;; Wave 12G/12N/12P shell-leaf mutants (find replace expected-exit diagnostic); each must die at its exact CHK id with
-;; its diagnostic as one complete stderr line. The u60 mutant moves the u60 check after the key checks (bad u60 + bad
-;; key gives -19); the Wave 12P mutants drop the create shell-pin bit, widen the sealed-op oversize map to creates,
-;; and loosen the create heap-budget check; the Wave 13V mutants drop the seal-key and response-buffer steps and
-;; misroute the scalar name copy and pin kind.
-(def- leaf-mutants () -> (list (vec str))
-  (list (vec "(513 513 512 513 537 585 518 551 643 907)" "(513 513 512 513 537 521 518 551 643 907)" "85"
-             "PLAN kind=5 got=521,-11,-11")
-        (vec "(513 513 512 513 537 585 518 551 643 907)" "(513 513 512 513 537 585 518 551 515 907)" "85"
-             "PLAN kind=8 got=515,-11,-2")
-        (vec "(513 513 512 513 537 585 518 551 643 907)" "(513 513 512 513 537 585 518 551 643 651)" "85"
-             "PLAN kind=9 got=651,-11,-2")
-        (vec "(513 513 512 513 537 585 518 551 643 907)" "(1 513 512 513 537 585 518 551 643 907)" "85"
-             "PLAN kind=0 got=1,-11,-2")
-        (vec "(= (bit-or kind 2) 3)" "(= kind 1)" "85" "PLAN kind=3 got=513,-11,-2")
-        (vec "(= (bit-or kind 2) 3)" "(= kind 3)" "85" "PLAN kind=1 got=513,-11,-2")
-        (vec "(if (u< (- kind 4) 4) -11 -2)" "(if (>= kind 4) -11 -2)" "85"
-             "PLAN kind=8 got=643,-11,-11")
-        (vec "(and (!= (bit-and fl 128) 0) (< x 0))" "(and (!= (bit-and fl 128) 0) (< x -1))" "120"
-             "BYTES PRE k=8 ol=0 ro=-9223372036854775808 x=-1 y=-9223372036854775808 got=0,0 want=-1,0")
-        (vec "(and (> sy 0) (!= sy 32))" "(and (> sy 1) (!= sy 32))" "140"
-             "SEAL MISMATCH lens=32,32,1 got=2 want=-19")
-        (vec "(or (!= did 32) (!= ar 32))" "(!= did 32)" "140" "SEAL MISMATCH lens=32,-1,-1 got=2 want=-19")
-        (vec (cat (seal-u60-src "  ") (seal-keys-src)) (cat (seal-keys-src) (seal-u60-src "    ")) "140"
-             "SEAL MISMATCH lens=-1,-1,-1 got=-19 want=-1")
-        (vec "(< sy -1)" "(< sy -2)" "145" "SEAL NEG case=0 got=2")
-        (vec "(< did -1)" "(< did -2)" "145" "SEAL NEG case=1 got=-19")
-        (vec "(< ar -1)" "(< ar -2)" "145" "SEAL NEG case=2 got=-19")
-        (vec "32886" "32822" "151"
-             (cat "CALL POST k=3 rc=-17 v=-9223372036854775808 w=0 got=0,9223372036854775807,-17,-17 "
-                  "want=0,9223372036854775807,-17,-16"))
-        (vec "(array u16 11) (33286 32768 32814 32886 32772 32772 82 0"
-             "(array u16 11) (33286 32768 32814 32886 32772 32772 82 32768" "150"
-             "CALL PRE k=7 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=0,0,128 want=0,0,0")
-        (vec "(or (< arg 1) (> arg 2))" "(or (< arg 1) (> arg 3))" "150"
-             "CALL PRE k=10 env=0 live=0 ol=-9223372036854775808 arg=3 got=0,0,0 want=-1,0,0")
-        (vec "(if (= kind 1) (if (!= arg 0) 1 0) arg)" "arg" "218" "")
-        (vec "(if (= kind 1) (if (!= arg 0) 1 0) arg)" "(if (!= arg 0) 1 0)" "219" "")
-        (vec "(if (and (!= arg 0) (!= kind 10)) 1 arg)" "arg" "220" "")
-        (vec "(and (!= arg 0) (!= kind 10))" "(!= kind 10)" "221" "")
-        (vec "(and (!= arg 0) (!= kind 10))" "(!= arg 0)" "222" "")
-        (vec "(!= has_env 0) (< out_len 0)" "(< out_len 0)" "150"
-             "CALL PRE k=4 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=-1,0,128 want=0,0,128")
-        (vec "(and (= kind 3) (< v 0))" "(and (= kind 3) (< v -1))" "151"
-             "CALL POST k=3 rc=-17 v=-1 w=0 got=0,-1,-17,-16 want=0,9223372036854775807,-17,-16")
-        (vec "(> raw 2147483647)" "(> raw 2147483648)" "228" "")
-        (vec "(< raw 0) -1" "(<= raw 0) -1" "225" "")
-        (vec "(< raw 0) -1" "(< raw 0) raw" "226" "")
-        (vec "(t raw)" "(t v)" "225" "")
-        (vec "(> raw 2147483647)" "(> raw 6)" "227" "")
-        (vec "(= kind 9) (u> w 2)" "(u> w 2)" "225" "")
-        (vec "(set! res (if (> raw 0) 1 0))" "(set! res (if (>= raw 0) 1 0))" "151"
-             (cat "CALL POST k=5 rc=0 v=-9223372036854775808 w=0 got=0,-9223372036854775808,1,1 "
-                  "want=0,-9223372036854775808,0,0"))
-        (vec "(if (= w 2) -1 w)" "w" "223" "")
-        (vec "(if (= w 2) -1 w)" "(if (!= w 0) -1 w)" "224" "")
-        (vec "(or (!= raw 0) (= kind 9)" "(or (= kind 9)" "151"
-             (cat "CALL POST k=0 rc=-17 v=-9223372036854775808 w=1 got=1,-9223372036854775808,-17,-17 "
-                  "want=0,-9223372036854775808,-17,-17"))
-        (vec "33286" "32774" "150"
-             "CALL PRE k=0 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=-1,0,128 want=-1,0,130")
-        (vec "33286" "518" "150"
-             "CALL PRE k=0 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=-1,0,2 want=-1,0,130")
-        (vec "(33286 32768" "(33286 0" "150"
-             "CALL PRE k=1 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=0,0,0 want=0,0,128")
-        (vec "82 0 182 4 5)" "82 0 182 4 4)" "150"
-             "CALL PRE k=10 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=0,0,0 want=-1,0,0")
-        (vec "  (ptr-put-i64! io 1 0)\n  (if (or (< kind 0)" "  (if (or (< kind 0)" "150"
-             "CALL PRE k=-2 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=-1,0,-7 want=-1,0,0")))
-
-;; Wave 13O adm_jni_s_open_pre mutants (same row shape as leaf-mutants; "" where the CHK id has no extra diagnostic):
-;; every option field, range check, status width, struct guard, and call-plan step.
-(def- open-leaf-mutants () -> (list (vec str))
-  (list (vec "size u 0 40)" "size u 0 24)" "89" "")
-        (vec "abi u 0 2)" "abi u 0 1)" "89" "")
-        (vec "rw u 0 (if (!= req_w 0) 1 0))" "rw u 0 req_w)" "92" "")
-        (vec "mmap u 0 mmap)" "mmap u 0 verify)" "90" "")
-        (vec "verify u 0 verify)" "verify u 0 fmt)" "90" "")
-        (vec "fmt u 0 fmt)" "fmt u 0 verify)" "90" "")
-        (vec "  (field-put! AdmJniOpenOpts defs u 0 0)\n" "" "91" "")
-        (vec "  (field-put! AdmJniOpenOpts defs_len u 0 0)\n" "" "91" "")
-        (vec "(or (u> mmap 2)" "(or (u> mmap 3)" "121" "OPEN PRE m=1 ol=0 mm=3 ve=0 fm=0 got=0,0 want=-1,0 same=0")
-        (vec "(u> verify 2) (u> fmt 2)" "(u> verify 3) (u> fmt 2)" "121"
-             "OPEN PRE m=1 ol=0 mm=0 ve=3 fm=0 got=0,0 want=-1,0 same=0")
-        (vec "(u> verify 2) (u> fmt 2)" "(u> verify 2) (u> fmt 3)" "121"
-             "OPEN PRE m=1 ol=0 mm=0 ve=0 fm=3 got=0,0 want=-1,0 same=0")
-        (vec "(if (!= mode 1)" "(if (!= mode 0)" "92" "")
-        (vec "(if (!= mode 1)" "(if (and (!= mode 1) (< out_len 2))" "217" "")
-        (vec "(and (= mode 3) (> out_len 0))" "(> out_len 0)" "217" "")
-        (vec "(< mode 1) (> mode 3)" "(< mode 1) (> mode 4)" "121"
-             (cat "OPEN PRE m=4 ol=3 mm=-9223372036854775808 ve=-9223372036854775808 "
-                  "fm=-9223372036854775808 got=-1,3 want=-1,0 same=1"))
-        (vec "(< mode 1) (> mode 3)" "(< mode 0) (> mode 3)" "121"
-             (cat "OPEN PRE m=0 ol=3 mm=-9223372036854775808 ve=-9223372036854775808 "
-                  "fm=-9223372036854775808 got=-1,3 want=-1,0 same=1"))
-        (vec "(or (slice-null? u) (< (len u) 40)" "(or (< (len u) 40)" "185" "NULL SLICE TRAP case=5")
-        (vec "(< (len u) 40)" "(< (len u) 41)" "88" "")
-        (vec "(if (= mode 3) 1410 1154)" "(if (= mode 2) 1410 1154)" "88" "")
-        (vec "(if (= mode 3) 1410 1154)" "1154" "121" "OPEN PLAN m=3 got=1154 want=1410")
-        (vec "(if (= mode 3) 1410 1154)" "(if (= mode 3) 1410 1152)" "88" "")
-        (vec "(if (= mode 3) 1410 1154)" "(if (= mode 3) 386 1154)" "121" "OPEN PLAN m=3 got=386 want=1410")))
-
-;; Wave 12X/13G lib-leaf mutants (find replace expected-exit diagnostic "lib"): the DFA UTF-8 validator's lead-byte
-;; classes, first-continuation ranges, range reset, continuation count, and truncation; the retired
-;; adm_jni_s_check_args modes; the UTF-8 and jstring slice-null? guards; the adm_jni_s_valid_jstr mode range,
-;; dispatch, empty-name, and UTF-8 rules; and the publish handle and owner order.
-(def- lib-leaf-mutants () -> (list (vec str))
-  (list (vec "((< c 194) (return 0))" "((< c 192) (return 0))" "160" "UTF8 n=2 b=c0,80,00,00 got=1 want=0" "lib")
-        (vec "(set! hi 159)" "(set! hi 160)" "161" "UTF8 n=3 b=ed,a0,80,00 got=1 want=0" "lib")
-        (vec "(set! lo 160)" "(set! lo 159)" "161" "UTF8 n=3 b=e0,9f,80,00 got=1 want=0" "lib")
-        (vec "(set! lo 144)" "(set! lo 143)" "162" "UTF8 n=4 b=f0,8f,80,80 got=1 want=0" "lib")
-        (vec "(set! hi 143)" "(set! hi 144)" "162" "UTF8 n=4 b=f4,90,80,80 got=1 want=0" "lib")
-        (vec "((< c 245)" "((< c 246)" "162" "UTF8 n=4 b=f5,80,80,80 got=1 want=0" "lib")
-        (vec "           (set! lo 128)\n" "" "161" "UTF8 n=3 b=e0,a0,80,00 got=0 want=1" "lib")
-        (vec "((= c 0) (return 0))" "((= c -1) (return 0))" "160" "UTF8 n=1 b=00,00,00,00 got=1 want=0" "lib")
-        (vec "((< c 224) (set! need 1))" "((< c 225) (set! need 1))" "160" "UTF8 n=2 b=e0,80,00,00 got=1 want=0"
-             "lib")
-        (vec "(return (if (= need 0) 1 0))" "(return 1)" "160" "UTF8 n=1 b=c2,00,00,00 got=1 want=0" "lib")
-        (vec "((> need 0)" "((> need 1)" "160" "UTF8 n=2 b=c2,01,00,00 got=1 want=0" "lib")
-        (vec "(if (= mode 11) (return" "(if (or (= mode 10) (= mode 11)) (return" "67" "RETIRED mode=10 got=0" "lib")
-        (vec "(or (!= mode 9) (>= b c))" "(>= b c)" "67" "RETIRED mode=0 got=0" "lib")
-        (vec "(or (slice-null? s) (< n 0))" "(< n 0)" "180" "NULL UTF8 n=0 got=1" "lib")
-        (vec "(or (slice-null? s) (<= n 0) (> n 64))" "(or (<= n 0) (> n 64))" "185" "NULL SLICE TRAP case=3" "lib")
-        (vec "(or (slice-null? s) (< mode -1) (> mode 1))" "(or (< mode -1) (> mode 1))" "187"
-             "NULL JSTR mode=-1 n=0 got=0" "lib")
-        (vec "(< mode -1)" "(< mode -2)" "165" "JSTR mode=-2 n=0 b=00,00 got=0 want=-1 ident=0,0" "lib")
-        (vec "(> mode 1)" "(> mode 2)" "165" "JSTR mode=2 n=0 b=00,00 got=0 want=-1 ident=0,0" "lib")
-        (vec "(if (>= mode 0) (return" "(if (> mode 0) (return" "165"
-             "JSTR mode=0 n=1 b=01,00 got=1 want=0 ident=0,0" "lib")
-        (vec "(and (> (len s) 0) (!= (call-leaf" "(and (>= (len s) 0) (!= (call-leaf" "165"
-             "JSTR mode=-1 n=0 b=00,00 got=1 want=0 ident=0,0" "lib")
-        (vec "(call-leaf adm_jni_s_valid_utf8_no_nul s) 0))" "(call-leaf adm_jni_s_valid_utf8_no_nul s) 2))" "165"
-             "JSTR mode=-1 n=1 b=00,00 got=1 want=0 ident=0,0" "lib")
-        (vec "(call-leaf adm_jni_s_publish st a1 a0 io)" "(call-leaf adm_jni_s_publish st a0 a1 io)" "170"
-             "SLOT MISMATCH i=2 op=3 got=0 want=0 same=0" "lib")))
-
-;; Force early and late frame bounds, a lost high handle bit, and each missed or misplaced cleanup store.
-(def- publish-mutants () -> (list (vec str))
-  (list (vec "(slice-null? frame)" "(= (len frame) -1)" "185" "NULL SLICE TRAP case=8")
-        (vec "(< (len frame) 44)" "(< (len frame) 43)" "73" "")
-        (vec "(< (len frame) 44)" "(<= (len frame) 44)" "74" "")
-        (vec "(!= handle 0)" "(= handle 0)" "74" "")
-        (vec "(!= handle 0)" "(> handle 129)" "74" "")
-        (vec "(!= handle 0)" "(and (!= handle 0) (<= handle 2147483647))" "74" "")
-        (vec "      (put-u64! frame 8 0)\n" "" "75" "")
-        (vec "(put-u64! frame 8 0)" "(put-u32! frame 8 0)" "75" "")
-        (vec "(put-u64! frame 8 0)" "(put-u64! frame 16 0)" "75" "")
-        (vec "(put-u32! frame 40 0)\n  (return -11)" "(put-u32! frame 40 0)\n  (return -16)" "76" "")
-        (vec "  (put-u32! frame 36 0)\n" "" "77" "")
-        (vec "  (put-u32! frame 40 0)\n" "" "77" "")
-        (vec "(put-u32! frame 36 0)" "(put-u32! frame 32 0)" "77" "")
-        (vec "(put-u32! frame 40 0)" "(put-u64! frame 8 0)" "77" "")))
-
-;; Preserve the request-length witnesses in the shell leaf and check both pin choices and both volatile loops.
-(def- pin-mutants () -> (list (vec str))
-  (list (vec "(req i64 (bit-and plan 1))" "(req i64 0)" "57" "REQ LEN n=0 plan=513 got=0 want=-1")
-        (vec "(req i64 (bit-and plan 1))" "(req i64 1)" "57" "REQ LEN n=0 plan=1154 got=-1 want=0")
-        (vec "(< n req)" "(<= n req)" "57" "REQ LEN n=1 plan=513 got=-1 want=0")
-        (vec "16777216 defs_max" "16777217 defs_max" "57" "REQ LEN n=16777217 plan=513 got=0 want=-1")
-        (vec "16777216 defs_max" "16777215 defs_max" "57" "REQ LEN n=16777216 plan=513 got=-1 want=0")
-        (vec "16777196 0" "16777216 0" "57" "REQ LEN n=16777197 plan=1154 got=0 want=-1")
-        (vec "16777196 0" "16777195 0" "57" "REQ LEN n=16777196 plan=1154 got=-1 want=0")
-        (vec "16777196 0" "16777196 1" "82" "")
-        (vec "(bit-and plan 1024)" "(bit-and plan 512)" "57" "REQ LEN n=1 plan=1154 got=-1 want=0")
-        (vec "(if (or (ptr-null? sizes)" "(if (ptr-null? sizes) (return 0))\n    (if (or (ptr-null? sizes)" "81" "")
-        (vec "(if (or (ptr-null? sizes)" "(if (= n -2) (return 6))\n    (if (or (ptr-null? sizes)" "84" "")
-        (vec "(ptr-put-u64! sizes 0 n)" "(ptr-put-u64! sizes 0 0)" "79" "")
-        (vec "(ptr-put-u64! sizes 0 n)" "(ptr-put-u64! sizes 2 n)" "78" "")
-        (vec "(bit-and plan 512)" "(bit-and plan 128)" "80" "")
-        (vec "4194304 0))" "4194303 0))" "80" "")
-        (vec "4194304 0))" "4194304 4194304))" "80" "")
-        (vec "(if (!= (bit-and plan 512) 0)" "(if (and (!= n 0) (!= (bit-and plan 512) 0))" "83" "")
-        (vec "(shr plan 7)" "(shr plan 8)" "248" "")
-        (vec "(- 6 (bit-and (shr plan 7) 1))" "5" "248" "")
-        (vec "(bit-and (shr plan 7) 1)" "(shr plan 7)" "248" "")
-        (vec "(slice-null? span)" "(= (len span) 99)" "185" "NULL SLICE TRAP case=7")
-        (vec "(<= (len span) 0)" "(<= (len span) 1)" "246" "")
-        (vec "      (mmio-put-u64! span i 0)\n" "" "247" "")
-        (vec "      (mmio-put-u8! span i 0)\n" "" "247" "")
-        (vec "(while (< i (len span))" "(while (< i (- (len span) 1))" "246" "")
-        (vec "(set! i (+ i 8))" "(set! i (+ i 16))" "246" "")
-        (vec "(= (bit-and (ptr-addr start) 7) 0)" "(= 0 0)" "254" "UNALIGNED WIPE TRAP off=1")
-        (vec "(bit-and (ptr-addr start) 7)" "(bit-and (ptr-addr start) 3)" "254" "UNALIGNED WIPE TRAP off=4")))
-
-;; Drop each length guard independently. A zero-length optional output is not a failed JNI read.
-(def- region-mutants () -> (list (vec str))
-  (list (vec "(<= a 0) (< b a)" "(< a 0) (< b a)" "66" "" "lib")
-        (vec "(< b a)" "(< b 0)" "210" "" "lib")
-        (vec "(>= b c)" "(> b c)" "66" "" "lib")
-        (vec "(< out_len 0) (return -1))\n    (if (> out_len 0)" "(< out_len -2) (return -1))\n    (if (> out_len 0)"
-             "211" "")
-        (vec "(> out_len 0) (ptr-put-i64! io 3 1)" "(>= out_len 0) (ptr-put-i64! io 3 1)" "212" "")
-        (vec "(< out_len 0) (return -1))\n  (if (>= out_len" "(< out_len -2) (return -1))\n  (if (>= out_len"
-             "214" "")
-        (vec "(>= out_len 3)" "(>= out_len 2)" "215" "")
-        (vec "(and (= mode 3) (> out_len 0))" "(= mode 3)" "216" "")))
-
-;; Pin distinct error, width, buffer, and wipe decisions to their first failing whitebox case.
-(def- post-mutants () -> (list (vec str))
-  (list (vec "(ptr-null? io) (return -1))\n  (let ((wipe" "(ptr-null? io) (return 0))\n  (let ((wipe" "190" "" "lib")
-        (vec "(!= rc 0) (return rc)" "(!= rc 0) (return -1)" "191" "" "lib")
-        (vec "(!= rc 0) (return rc)" "(< rc 0) (return rc)" "192" "" "lib")
-        (vec "(u> n 4194304)" "(u> n 4194305)" "193" "" "lib")
-        (vec "(u> n 4194304)" "(u>= n 4194304)" "194" "" "lib")
-        (vec "(u> n 4194304)" "(> n 4194304)" "195" "" "lib")
-        (vec "(and (!= n 0) (ptr-null? buf))" "(ptr-null? buf)" "196" "" "lib")
-        (vec "(ptr-null? buf)) (ptr-load-i64 io 1)" "(ptr-null? buf)) (ptr-load-i64 io 2)" "197" "" "lib")
-        (vec "(and (!= n 0) (ptr-null? buf))" "(= n 1)" "198" "" "lib")
-        (vec "(and (!= ran 0) (!= wipe 0))" "(!= wipe 0)" "199" "" "lib")
-        (vec "(!= wipe 0)) 4194304" "(!= wipe 0)) 4194303" "200" "" "lib")
-        (vec "(!= ran 0) (!= wipe 0)" "(!= ran 0) (!= n 0) (!= wipe 0)" "201" "" "lib")
-        (vec "(ptr-load-i64 io 0) 64" "(ptr-load-i64 io 0) 80" "202" "" "lib")
-        (vec "(u> n 4194304) (return (ptr-load-i64 io 2))" "(u> n 4194304) (return -2)" "203" "" "lib")
-        (vec "(!= rc 0) (return rc)" "(and (!= rc 0) (<= n 4194304)) (return rc)" "204" "" "lib")))
-
-;; Wave 13M handle-table mutants, first half (same row shape as lib-leaf-mutants): generation exhaustion and packing,
-;; handle lookup bounds and staleness, shell install, owner claims, publish guards and pin move, destroy, pin, unpin.
-(def- slot-leaf-mutants-a () -> (list (vec str))
-  (list (vec "(put-u64! st 4480 (+ g 1))" "(put-u64! st 4480 (if (= g 72057594037927935) 1 (+ g 1)))" "179"
-             "TABLE step=31 got=129" "lib")
-        (vec "    (if (u> g 72057594037927935) (return 0))\n" "" "179" "TABLE step=31 got=-9223372036854775807" "lib")
-        (vec "(u> g 72057594037927935)" "(u>= g 72057594037927935)" "179" "TABLE step=30 got=0" "lib")
-        (vec "(if (= h 0) (return -11))\n            (field-put! AdmJniShell" "(field-put! AdmJniShell" "179"
-             "TABLE step=32 got=0" "lib")
-        (vec "(if (= h 0) (return 0))\n                (field-put! AdmJniDb" "(field-put! AdmJniDb" "179"
-             "TABLE step=31 got=0" "lib")
-        (vec "(if (= g 0) (set! g 1))" "(if (= g 0) (set! g 2))" "173" "TABLE step=1 got=257" "lib")
-        (vec "(bit-or (shl g 7) (+ idx 1))" "(bit-or (shl g 7) idx)" "170"
-             "SLOT MISMATCH i=25 op=0 got=274877382656 want=274877382657 same=0" "lib")
-        (vec "(if (= (field-get AdmJniShell handle st off) h) off -1)" "off" "170"
-             "SLOT MISMATCH i=353 op=5 got=0 want=-1 same=0" "lib")
-        (vec "(!= (field-get AdmJniDb handle st off) h)" "(!= h h)" "170"
-             "SLOT MISMATCH i=28 op=2 got=1 want=-1 same=1" "lib")
-        (vec "(< off 384) (u> off 4416)" "(< off 384) (u>= off 4416)"
-             "170" "SLOT MISMATCH i=14976 op=2 got=-1 want=1 same=0" "lib")
-        (vec "(if (or (u>= i 16) (< (len st) 4496)) (return -1))" "(if (or (u>= i 15) (< (len st) 4496)) (return -1))"
-             "170" "SLOT MISMATCH i=334 op=5 got=-1 want=0 same=0" "lib")
-        (vec "(while (< i 16)" "(while (< i 15)" "170" "SLOT MISMATCH i=261 op=0 got=0 want=274877385744 same=0"
-             "lib")
-        (vec "(while (< i 64)" "(while (< i 63)" "170"
-             "SLOT MISMATCH i=14882 op=3 got=0 want=274877446464 same=0" "lib")
-        (vec "(and (= own 0) (!= last -1))" "(= own 0)" "175" "TABLE step=9 got=0" "lib")
-        (vec "(and (= own 0) (!= last -1))" "(!= last -1)" "170" "SLOT MISMATCH i=2 op=3 got=0 want=0 same=0" "lib")
-        (vec "        (put-u64! st 4488 own)))" "        (put-u64! st 4488 last)))" "170"
-             "SLOT MISMATCH i=9 op=3 got=0 want=0 same=0" "lib")
-        (vec "    (ptr-put-i64! io 1 own)\n" "" "170" "SLOT MISMATCH i=2 op=3 got=0 want=0 same=0" "lib")
-        (vec "(or (= own 0) (= dbh 0) (u> so 360))" "(or (= dbh 0) (u> so 360))" "175" "TABLE step=9 got=0" "lib")
-        (vec "(or (= own 0) (= dbh 0) (u> so 360))" "(or (= own 0) (u> so 360))" "170"
-             "SLOT MISMATCH i=55 op=3 got=274877383425 want=0 same=0" "lib")
-        (vec "        (if (= inf 0) (return 0))\n        (while" "        (if (= inf 0) (return 1))\n        (while"
-             "170" "SLOT MISMATCH i=49 op=3 got=1 want=0 same=1" "lib")
-        (vec "              (field-put! AdmJniDb resp st off 0)\n" "" "170"
-             "SLOT MISMATCH i=560 op=3 got=274877386884 want=274877386884 same=0" "lib")
-        (vec "(field-put! AdmJniShell in_flight st so (- inf 1))\n                (field-put! AdmJniShell open"
-             "(field-put! AdmJniShell open" "170"
-             "SLOT MISMATCH i=70 op=3 got=274877383809 want=274877383809 same=0" "lib")
-        (vec "(+ (field-get AdmJniShell open_dbs st so) 1)" "(+ (field-get AdmJniShell open_dbs st so) 2)" "170"
-             "SLOT MISMATCH i=70 op=3 got=274877383809 want=274877383809 same=0" "lib")
-        (vec "(or (!= inf 0) (!= (field-get AdmJniShell open_dbs st off) 0))" "(!= inf 0)" "170"
-             "SLOT MISMATCH i=117 op=4 got=0 want=-5 same=0" "lib")
-        (vec "(or (!= inf 0) (!= (field-get AdmJniShell open_dbs st off) 0))"
-             "(!= (field-get AdmJniShell open_dbs st off) 0)" "170" "SLOT MISMATCH i=3943 op=4 got=0 want=-5 same=0"
-             "lib")
-        (vec "          (field-put! AdmJniShell handle st off 0)\n" "" "170"
-             "SLOT MISMATCH i=50 op=4 got=0 want=0 same=0" "lib")
-        (vec "(if (= inf 4294967295) (return -1))" "(if (= inf 4294967295) (return 0))" "175" "TABLE step=11 got=0"
-             "lib")
-        (vec "      (ptr-put-i64! io 3 1)\n" "      (ptr-put-i64! io 3 0)\n" "170"
-             "SLOT MISMATCH i=48 op=5 got=0 want=0 same=0" "lib")
-        (vec "        (ptr-put-i64! io 1 0)\n" "" "170" "SLOT MISMATCH i=61 op=7 got=0 want=0 same=0" "lib")
-        (vec "        (field-put! AdmJniDb resp st off (ptr-load-i64 io 2))\n" "" "170"
-             "SLOT MISMATCH i=215 op=7 got=0 want=0 same=0" "lib")
-        (vec "AdmJniDb resp st off (ptr-load-i64 io 2))" "AdmJniDb resp st off (ptr-load-i64 io 1))" "170"
-             "SLOT MISMATCH i=215 op=7 got=0 want=0 same=0" "lib")
-        (vec "(set! shell (ptr-load-i64 io 3))" "(set! shell (if (= (ptr-load-i64 io 3) 0) 1 0))" "170"
-             "SLOT MISMATCH i=61 op=7 got=0 want=0 same=0" "lib")
-        (vec "        (if (= (ptr-load-i64 io 1) 0) (return 0))\n" ""
-             "170" "SLOT MISMATCH i=195 op=7 got=0 want=0 same=0" "lib")))
-
-;; Wave 13M handle-table mutants, second half: loss poll, unsigned loss merge, close begin and end, busy and owner
-;; checks, and the adm_jni_s_slot_op fail-closed entry and routing.
-(def- slot-leaf-mutants-b () -> (list (vec str))
-  (list (vec "(ptr-put-i64! io 0 lost)" "(ptr-put-i64! io 0 1)" "170"
-             "SLOT MISMATCH i=548 op=9 got=0 want=0 same=0" "lib")
-        (vec "(ptr-put-i64! io 0 lost)" "(ptr-put-i64! io 0 0)" "170"
-             "SLOT MISMATCH i=252 op=9 got=1 want=1 same=0" "lib")
-        (vec "(and (= lost 0) (= op 10))" "(= lost 0)" "170"
-             "SLOT MISMATCH i=548 op=9 got=0 want=0 same=0" "lib")
-        (vec "(and (= lost 0) (= op 10))" "(= lost -1)" "170"
-             "SLOT MISMATCH i=127 op=10 got=0 want=0 same=0" "lib")
-        (vec "(if (= lost 0) 0 (field-get AdmJniDb from st off))" "(field-get AdmJniDb from st off)" "170"
-             "SLOT MISMATCH i=548 op=9 got=0 want=0 same=0" "lib")
-        (vec "(if (= lost 0) 0 (field-get AdmJniDb to st off))" "(field-get AdmJniDb to st off)" "170"
-             "SLOT MISMATCH i=548 op=9 got=0 want=0 same=0" "lib")
-        (vec "    (field-put! AdmJniDb lost st off 0)\n" "" "170"
-             "SLOT MISMATCH i=266 op=3 got=274877385858 want=274877385858 same=0" "lib")
-        (vec "(if (u> a (field-get AdmJniDb from" "(if (> a (field-get AdmJniDb from" "170"
-             "SLOT MISMATCH i=1161 op=2 got=1 want=1 same=0" "lib")
-        (vec "(if (u< b (field-get AdmJniDb to" "(if (< b (field-get AdmJniDb to" "170"
-             "SLOT MISMATCH i=986 op=2 got=1 want=1 same=0" "lib")
-        (vec "          (if (!= (field-get AdmJniDb lost st off) 0)\n            (progn"
-             "          (if (>= (field-get AdmJniDb lost st off) 0)\n            (progn" "170"
-             "SLOT MISMATCH i=141 op=2 got=1 want=1 same=0" "lib")
-        (vec "          (field-put! AdmJniDb lost st off 1)\n" "" "170" "SLOT MISMATCH i=125 op=2 got=1 want=1 same=0"
-             "lib")
-        (vec "          (if (!= dbh 0) (return -1))\n" "" "170" "SLOT MISMATCH i=92 op=9 got=0 want=-1 same=0" "lib")
-        (vec "          (field-put! AdmJniDb handle st off 0)\n" "" "170"
-             "SLOT MISMATCH i=252 op=9 got=1 want=1 same=0" "lib")
-        (vec "(- (field-get AdmJniShell open_dbs st so) 1)" "(field-get AdmJniShell open_dbs st so)" "170"
-             "SLOT MISMATCH i=252 op=9 got=1 want=1 same=0" "lib")
-        (vec "      (if (= dbh 0) (return -1))\n" "" "170"
-             "SLOT MISMATCH i=175 op=10 got=1 want=-1 same=0" "lib")
-        (vec "(and (!= op 10) (!= (field-get AdmJniDb busy st off) 0))" "(!= (field-get AdmJniDb busy st off) 0)" "170"
-             "SLOT MISMATCH i=281 op=10 got=-5 want=1 same=0" "lib")
-        (vec "      (if (and (!= op 10) (!= (field-get AdmJniDb busy st off) 0)) (return -5))\n" "" "170"
-             "SLOT MISMATCH i=735 op=8 got=0 want=-5 same=0" "lib")
-        (vec "      (if (!= (field-get AdmJniDb owner st off) a1) (return -1))\n" "" "170"
-             "SLOT MISMATCH i=186 op=6 got=0 want=-1 same=0" "lib")
-        (vec "            (field-put! AdmJniDb ptr st off 0)\n" "" "170" "SLOT MISMATCH i=166 op=8 got=0 want=0 same=0"
-             "lib")
-        (vec "        (field-put! AdmJniDb busy st off 1)\n" "" "170" "SLOT MISMATCH i=162 op=6 got=0 want=0 same=0"
-             "lib")
-        (vec "(or (= op 1) (= op 7))" "(= op 7)" "170" "SLOT MISMATCH i=56 op=1 got=-1 want=0 same=1" "lib")
-        (vec "(or (slice-null? st) (< (len st) 4496)" "(or (< (len st) 4496)" "185"
-             "NULL SLICE TRAP case=2" "lib")
-        (vec "(< (len st) 4496) (and (!= op" "(< (len st) 4495) (and (!= op" "172" "SLOT EDGE op=7 short=0 nullio=-1"
-             "lib")
-        (vec "(u> op 10)" "(> op 10)" "170" "SLOT MISMATCH i=804 op=-1 got=0 want=-1 same=0" "lib")
-        (vec "(u> op 10)" "(u> op 11)" "170" "SLOT MISMATCH i=2634 op=11 got=-5 want=-1 same=1" "lib")
-        (vec "(and (!= op 1) (ptr-null? io))" "(ptr-null? io)" "170"
-             "SLOT MISMATCH i=2415 op=1 got=0 want=1476683898776923 same=1" "lib")
-        (vec "(or (= op 1) (= op 3))" "(= op 1)" "170"
-             "SLOT MISMATCH i=233 op=3 got=-1 want=0 same=1" "lib")
-        (vec "(or (= op 4) (= op 5) (!= shell 0))" "(or (= op 4) (!= shell 0))" "170"
-             "SLOT MISMATCH i=48 op=5 got=-1 want=0 same=0" "lib")))
-
-;; Pin the volatile store, both independent input bits, the cleanup tally and both stale unpin paths.
-(def- cleanup-mutants () -> (list (vec str))
-  (list (vec "  (secure-wipe! buf)\n" "" "233" "")
-        (vec "(slice-null? buf)" "(= (len buf) 99)" "185" "NULL SLICE TRAP case=6")
-        (vec "(<= (len buf) 0)" "(<= (len buf) 1)" "240" "")
-        (vec "(bit-and plan 16)" "(bit-and plan 32)" "235" "")
-        (vec "(bit-and plan 16)" "(bit-and plan 1)" "234" "")
-        (vec "(bit-and plan 256)" "(bit-and plan 128)" "236" "")
-        (vec "(bit-and plan 256)" "(bit-and plan 512)" "234" "")
-        (vec "(+ n (call-leaf adm_jni_s_wipe keys))" "(call-leaf adm_jni_s_wipe keys)" "237" "")
-        (vec "(< off 384) (u> off 4416)" "(< off 320) (u> off 4416)" "170"
-             "SLOT MISMATCH i=5 op=2 got=1 want=-1 same=0" "lib")
-        (vec "(or (= op 1) (= op 7))" "(= op 1)" "243" "" "lib")
-        (vec "(return (if (= op 7) 0 -1))" "(return -1)" "244" "" "lib")))
-
-;; Exact exits distinguish the migrated install outcomes and guard the new handle output.
-(def- install-mutants () -> (list (vec str))
-  (list (vec "(if (= sh 0) (return -16))" "(if (= sh 0) (return -11))" "25" "" "lib")
-        (vec "(ptr-put-i64! io 0 h)\n            (return 0)" "(ptr-put-i64! io 0 h)\n            (return -16)"
-             "26" "" "lib")
-        (vec "(set! i (+ i 1)))\n    (return -11)" "(set! i (+ i 1)))\n    (return -16)" "27" "" "lib")
-        (vec "(if (= h 0) (return -11))" "(if (= h 0) (return -16))" "28" "" "lib")))
-
 ;; True iff some complete untrimmed `\n`-delimited line in `lines` equals `want`, or with `digits` is exactly `want`
 ;; followed by one or more ASCII digits (the `UNIT FAIL <id> line <n>` form).
 (def- line-match-p ((lines (list str)) (want str) (digits bool)) -> bool
@@ -2115,10 +1742,7 @@
             (equal ln want))
           (line-match-p (cdr lines) want digits)))))
 
-;; Compile each mutant leaf (the shell leaf, or with a 5th "lib" element the lib leaf), relink the unit object with
-;; the other unmutated leaf object, and require a raw (never signal, which sys-exec reports as < 0) exit status ==
-;; CHK id plus complete stderr lines `UNIT FAIL <id> line <n>` and the exact mutant-specific diagnostic (unless "");
-;; returns 0 when every mutant is killed exactly, else -1.
+;; Relink one mutated leaf with its unmodified peer. Require the raw check ID, complete failure line and diagnostic.
 (def- run-leaf-mutants ((alien str) (cc str) (htgt str) (wd str) (unit-o str) (objs (vec str))
                         (leaves (vec str)) (ms (list (vec str))) (idx i64)) -> i64 (!io !fs !fs-ro !exec)
   (if (null ms)
@@ -2223,11 +1847,7 @@
                         (run-leaf-mutants (sh/path-join root "build/alien") cc htgt wd unit-o (vec obj obj2)
                                           (vec (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln")
                                                (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln"))
-                                          (append (publish-mutants) (pin-mutants) (cleanup-mutants)
-                                                  (slot-leaf-mutants-a) (slot-leaf-mutants-b)
-                                                  (region-mutants) (post-mutants) (leaf-mutants) (open-leaf-mutants)
-                                                  (lib-leaf-mutants) (install-mutants))
-                                          0)
+                                          (mutants/leaf-cases) 0)
                         -1)))
           (cond
             ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
