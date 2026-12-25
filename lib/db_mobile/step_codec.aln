@@ -23,6 +23,7 @@
     structs-to-mv segs-to-mv logs-to-mv mv-to-struct-entries)
 
   (import result :as res)
+  (import db_mobile.scalar :as sl)
   (import db.types :as dbt)
   (import db_mobile.proto :as pr)
   (import db_mobile.validate :as val)
@@ -922,7 +923,7 @@
             (if (fx> (fx+ p 4) end)
               (values off rem nil)
               (let* ((n (bytes-u32-at raw p)) (s0 (fx+ p 4)) (s1 (fx+ s0 n)) (bc (fast-blob-charge n)))
-                (if (or (fx> s1 end) (fx> bc rem) (and (fx= tag 5) (not (ascii-span-p raw s0 s1))))
+                (if (or (fx> s1 end) (fx> bc rem) (and (fx= tag 5) (not (sl/dbm-ascii-span-p raw s0 s1))))
                   (values off rem nil)
                   (fast-preflight-dbvals raw s1 end (fx+ i 1) ncols (fx- rem bc))))))
            (t (values off rem nil)))))))
@@ -976,18 +977,6 @@
                (values off nil)
                (fast-preflight-wops raw p2 end (fx+ i 1) n tid t pk rem2))))))))
 
-  ;; Word-at-a-time 7-bit ASCII check over raw[i..end) using 56-bit loads (7x faster than byte-by-byte).
-  ;; High-bit mask 0x80808080808080 = 36170086419038336 fits strictly in 61-bit fixnum.
-  (def- ascii-span-p ((raw str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx<= (fx+ i 7) end)
-       (if (fx= (fxand (bytes-u56-at raw i) 36170086419038336) 0)
-         (ascii-span-p raw (fx+ i 7) end)
-         nil))
-      ((fx>= i end) t)
-      ((fx>= (char-code-at raw i) 128) nil)
-      (t (ascii-span-p raw (fx+ i 1) end))))
-
   ;; Unified decode of ncols scalar Mv items from raw[off..end) into DbVal vec (with optional 1-pass budget/ASCII checks).
   (def- fast-dec-dbvals-u ((raw str) (off i64) (end i64) (i i64) (ncols i64) (rem i64) (chk bool)
                            (out (!vec dbt/DbVal))) -> (values (? (vec dbt/DbVal)) i64 i64)
@@ -1013,7 +1002,7 @@
               (values nil off rem)
               (let* ((n (bytes-u32-at raw p)) (s0 (fx+ p 4)) (s1 (fx+ s0 n))
                      (bc (if chk (fast-blob-charge n) 0)))
-                (if (and chk (or (fx> s1 end) (fx> bc rem) (and (fx= tag 5) (not (ascii-span-p raw s0 s1)))))
+                (if (and chk (or (fx> s1 end) (fx> bc rem) (and (fx= tag 5) (not (sl/dbm-ascii-span-p raw s0 s1)))))
                   (values nil off rem)
                   (let* ((s (sub raw s0 s1))
                          (dv (if (fx= tag 5) (dbt/DbText s) (dbt/DbBytes s))))
@@ -1031,7 +1020,7 @@
         (bind (v1 okv1) (cd/read-i61 raw (fx+ q 10))
           (let* ((sl (bytes-u32-at raw (fx+ q 19))) (s0 (fx+ q 23)) (s1 (fx+ s0 sl))
                  (bc (if chk (fast-blob-charge sl) 0)))
-            (if (and chk (or (not okv0) (not okv1) (fx> s1 end) (fx> bc rem) (not (ascii-span-p raw s0 s1))))
+            (if (and chk (or (not okv0) (not okv1) (fx> s1 end) (fx> bc rem) (not (sl/dbm-ascii-span-p raw s0 s1))))
               (values nil q rem)
               (values (vec (dbt/DbInt v0) (dbt/DbInt v1) (dbt/DbText (sub raw s0 s1))) s1 (fx- rem bc))))))
       (fast-dec-dbvals-u raw q end 0 nc rem chk (vec-make nc (dbt/DbNull)))))

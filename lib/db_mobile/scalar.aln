@@ -5,7 +5,7 @@
   (export
     DBM-U60-MAX DBM-I61-MIN
     dbm-u60-valid-p dbm-i61-valid-p dbm-f64-finite-p dbm-neg-zero-p
-    dbm-utf8-range-p dbm-utf8-valid-p
+    dbm-ascii-span-p dbm-utf8-range-p dbm-utf8-valid-p
     dbm-err dbm-rev-append dbm-str-mem-p dbm-cat3 dbm-append-u32)
 
   (import result :as res)
@@ -61,6 +61,20 @@
   ;; True when IEEE-754 f64 r is finite (neither NaN nor +/-Inf).
   (def dbm-f64-finite-p ((r f64)) -> bool
     (and (f64= r r) (f64= (f64- r r) 0.0)))
+
+  ;; Check interior fields seven bytes at a time using the high-bit mask 0x80808080808080.
+  (def- ascii-interior-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 7) end)
+       (and (fx= (fxand (bytes-u56-at s i) 36170086419038336) 0) (ascii-interior-p s (fx+ i 7) end)))
+      ((fx>= i end) t)
+      (t (and (fx< (at s i) 128) (ascii-interior-p s (fx+ i 1) end)))))
+
+  ;; Check a validated [i,end) field without copying. Bound the native finder's extra scan to one field length.
+  (def dbm-ascii-span-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx<= (fx- (len s) end) (fx- end i))
+      (fx>= (bytes-find-non-ascii s i) end)
+      (ascii-interior-p s i end)))
 
   ;; Strict RFC 3629 UTF-8 validation directly over validated slice raw[i..end) in strict O(end - i).
   ;; Fast-paths multibyte bytes directly, uses 4-byte SWAR on short ASCII runs and long-tail slices,

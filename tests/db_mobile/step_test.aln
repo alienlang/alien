@@ -1002,6 +1002,76 @@
          (chk "fast-4k-under-3072-budget-rejected" (fx= bud-code (sc/status-from-proto (pr/ProtoOverBudget))))
          (chk "fast-dup-pk-bad-tail-is-bad-req" (fx= bt-code (sc/STATUS-BAD-REQUEST))))))
 
+;; Replace raw[off..off+len(b)) with b and restore the trailing CRC32C of an ADMQ frame.
+(def- reframe ((raw str) (off i64) (b str)) -> str
+  (let ((body (cat (sub raw 0 off) (cat b (sub raw (fx+ off (len b)) (fx- (len raw) 4))))))
+    (cat body (bytes-u32 (bytes-crc32c body 0 (len body))))))
+
+;; Insert title through the raw fast path and the generic path; responses and subsequent reads must agree.
+(def- text-write-parity ((st loc/LocalState) (title str)) -> bool
+  (let* ((raw (enc-req (pr/OP-WRITE)
+                (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 7 title 3)))))
+                                (pr/MvInt 67108864)))))
+         (msg (match (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok m) m) ((res/Err _) (error "text decode"))))
+         (o-fast (loc/local-step-raw st raw))
+         (o-gen (loc/local-step-msg st msg))
+         (get-req (enc-req (pr/OP-GET) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 7)))))
+         (done (pr/MvList (vec (pr/MvInt 1))))
+         (read (lambda ((s0 loc/LocalState)) -> str
+                 (let* ((s1 (car (l-call s0 (pr/OP-PERSISTED) done)))
+                        (s2 (car (l-call s1 (pr/OP-FLUSHED) done))))
+                   (loc/local-stepout-resp (loc/local-step-raw s2 get-req)))))
+         (got (read (loc/local-stepout-state o-fast))))
+    (and (equal (loc/local-stepout-resp o-fast) (loc/local-stepout-resp o-gen))
+         (equal got (read (loc/local-stepout-state o-gen)))
+         (fx>= (string-find got title 0) 0))))
+
+;; Fast-path response status for frame raw.
+(def- text-frame-code ((st loc/LocalState) (raw str)) -> i64
+  (pr/msg-code (dec-resp (loc/local-stepout-resp (loc/local-step-raw st raw)))))
+
+;; Every proper prefix of an ADMQ frame fails the declared-length check.
+(def- text-prefixes-rejected ((st loc/LocalState) (raw str) (n i64)) -> bool
+  (or (fx< n 0)
+      (and (fx= (text-frame-code st (sub raw 0 n)) (sc/status-from-proto (pr/ProtoBadLength)))
+           (text-prefixes-rejected st raw (fx- n 1)))))
+
+;; Bodies cut to n bytes and re-sealed with a matching length and CRC32C still fail the inner bounds checks.
+(def- text-cuts-rejected ((st loc/LocalState) (raw str) (n i64)) -> bool
+  (or (fx< n 16)
+      (let ((body (cat (sub raw 0 8) (bytes-u32 (fx+ n 4)) (sub raw 12 n))))
+        (and (not (fx= (text-frame-code st (cat body (bytes-u32 (bytes-crc32c body 0 (len body))))) 0))
+             (text-cuts-rejected st raw (fx- n 1))))))
+
+;; Group 20: write fast-path text checks across empty, word-boundary, multibyte, malformed and truncated frames.
+(def- test-text-fast-path () -> bool
+  (let* ((st (car (l-call (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
+                    (create-body 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1 "saltT001" 1))))
+         (e-acute (cat (bytes-byte 195) (bytes-byte 169)))
+         (raw (enc-req (pr/OP-WRITE)
+                (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1)
+                                                               (note-row-mv 7 "ABCDEFGHIJKLMNOP" 3)))))
+                                (pr/MvInt 67108864)))))
+         (at0 (string-find raw "ABCDEFGHIJKLMNOP" 0))
+         (bad-utf8 (sc/status-from-proto (pr/ProtoBadUtf8))))
+    (and (chk "text-empty" (text-write-parity st ""))
+         (chk "text-ascii-6-7-8" (and (text-write-parity st "abcdef") (text-write-parity st "abcdefg")
+                                      (text-write-parity st "abcdefgh")))
+         (chk "text-ascii-long" (text-write-parity st "0123456789abcdef0123456789abcdef"))
+         (chk "text-utf8-head-mid-tail"
+              (and (text-write-parity st (cat e-acute "abcdefghijk")) (text-write-parity st (cat "abcdefg" e-acute "hij"))
+                   (text-write-parity st (cat "abcdefghijk" e-acute))))
+         (chk "text-bad-utf8-first-mid-last"
+              (and (fx> at0 0)
+                   (fx= (text-frame-code st (reframe raw at0 (bytes-byte 255))) bad-utf8)
+                   (fx= (text-frame-code st (reframe raw (fx+ at0 7) (bytes-byte 128))) bad-utf8)
+                   (fx= (text-frame-code st (reframe raw (fx+ at0 15) (bytes-byte 195))) bad-utf8)))
+         (chk "text-length-overrun"
+              (fx= (text-frame-code st (reframe raw (fx- at0 4) (bytes-u32 4096)))
+                   (sc/status-from-proto (pr/ProtoTruncated))))
+         (chk "text-frame-prefixes" (text-prefixes-rejected st raw (fx- (len raw) 1)))
+         (chk "text-frame-cuts" (text-cuts-rejected st raw (fx- (len raw) 5))))))
+
 ;; Build n synthetic DbRows in reverse order for checked range encoder bounds testing (tail-rec).
 (def- mk-many-dbrows ((i i64) (n i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
   (if (fx>= i n) acc (mk-many-dbrows (fx+ i 1) n (cons (dbt/make-dbrow i (vec (dbt/DbInt i))) acc))))
@@ -1440,4 +1510,5 @@
     ((not (test-patch-row-vals-linear)) 17)
     ((not (test-direct-write-ok-resp-parity)) 18)
     ((not (test-full-dur-out-of-order-flush)) 19)
+    ((not (test-text-fast-path)) 20)
     (t 0)))
