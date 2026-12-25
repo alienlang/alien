@@ -1,9 +1,7 @@
 ;;; src/comp/xa_comp_mod_lib_rt.aln -- Wave S8a: Pure-Leaf --lib Dead-GC Shaking & Shared-Runtime Multi-Module Linking
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
-;;; ============================================================================
 ;;; 1. Pillar A: Pure-Leaf --lib Qualification Predicate
-;;; ============================================================================
 
 ;; True when `cmod` has zero startup init work, zero interned symbols, zero BigInts, zero quotes, and zero globals.
 (def xa-lrt-cmod-no-init-p (cmod)
@@ -212,9 +210,7 @@
              (not (xa-obj-refs-use-eb-p u-refs0)) (xa-lrt-cmod-no-init-p cmod)) (let ((exp-map (xa-lrt-index-exp-ir exps exp-ir isa)))
         (if (xa-lrt-all-exps-pure-leaf-p exps cmod exp-map tags-m isa win64-p) exp-map nil)) nil)))
 
-;;; ============================================================================
 ;;; 2. Pillar A: Tiny Zero-GC Pure-Leaf Lifecycle & Slow-Handler Emitters
-;;; ============================================================================
 
 ;; Extract instructions strictly after the last branch to `slow-lbl` inside `entry-body` (nil if no slow branch seen).
 (def- xa-lrt-entry-tag-tail-loop (xs slow-lbl seen-br tail-rev)
@@ -635,9 +631,7 @@
          (_dup (xa-obj-a64-check-dup-labels data-all watch (xa-obj-a64-check-dup-labels code-all watch (map)))))
     (list code-all data-all 0 gdefs nil (xa-cmod-xcmdbg cmod) ext-syms)))
 
-;;; ============================================================================
 ;;; 3. Pillar B: Pure-Alien ELF64 & Mach-O64 Undefined `rt_*` Symbol Scanner
-;;; ============================================================================
 
 ;; Read unsigned little-endian `n`-byte integer (1..8) from byte string `b` at `off`.
 (def- xa-lrt-rd-le (b off i acc)
@@ -933,9 +927,7 @@
      (xa-lrt-split-commas s (fx+ i 1) (fx+ i 1) n (if (fx> i start) (cons (sub s start i) acc) acc)))
     (t (xa-lrt-split-commas s start (fx+ i 1) n acc))))
 
-;;; ============================================================================
 ;;; 4. Pillar B: Known Runtime Symbol Set & Shared-RT Module Compilation
-;;; ============================================================================
 
 ;; Insert every routine name and data label of raw runtime form list `forms` into map `m`.
 (def- xa-lrt-add-raw-forms (forms m)
@@ -1457,9 +1449,7 @@
          (allowed (xa-lrt-add-known-rt-syms tgt-desc (xa-obj-allowed-exts-td exts tgt-desc)))
          (_xchk (xa-obj-check-exts ext-syms allowed))) (list code-all data-all 0 gdefs nil (xa-cmod-xcmdbg modf) ext-syms allowed))))
 
-;;; ============================================================================
 ;;; 5. Pillar B: Shared Runtime Object Emission (`--emit-lib-rt` / `--rt-from`)
-;;; ============================================================================
 
 ;; Slice instructions starting at `(lbl-op start-lbl)` to end of list `ir`.
 (def- xa-lrt-slice-from (ir lbl-op start-lbl)
@@ -1875,9 +1865,7 @@
                  (extra (vec (cdr sp) (xa-cmod-xcmdbg modf) (xa-cmod-xcmfuns modf) (if (pairp tt) (car tt) nil))))
             (xa-obj-coff-emit-dbg (car sp) dbg extra)))) (xa-obj-emit-elf-with-dbg bundle modf tgt-desc))))
 
-;;; ============================================================================
 ;;; 6. Dead f64-Box DCE, Arena-Exit f64 Unboxing, Export-C f64 Unboxing & Zero-GC Shaking
-;;; ============================================================================
 
 ;; Strip `alloc-batch-*` attributes from an `l.alloc` attribute list when a sibling box in the same block is dropped.
 (def- xa-lrt-strip-batch (ats acc)

@@ -1,9 +1,7 @@
 ;;; xa_air_rt_w1_sys_gc.aln -- Wave 1 System 2-Gen/Remset GC & Arena Lifecycle (Part A)
 ;;; Pure vanilla Stage-0 English32 ALIEN (xa-air-rt-w1s-* prefix, zero non-tail self-recursion)
 
-;;; --------------------------------------------------------------------------
 ;;; Factored oversized Alien-S routine forms (shared-piece pattern)
-;;; --------------------------------------------------------------------------
 
 ;; Shared inline Cheney copy-or-forward AST form for a moving heap pointer `op` (header `chdr`, tag `tg`) stored
 ;; into `[dst-base + dst-off]`, updating `lpe` (end of last pointer-bearing promoted object) only on non-leaf copies
@@ -149,9 +147,7 @@
         (ret to_p)))))
 
 
-;;; ============================================================================
 ;;; Group 2A: Write Barrier, 2-Gen/Remset/Arena GC, Arena Lifecycle & Startup OS (Part A)
-;;; ============================================================================
 
 ;; Exact O(cap) zero-syscall remembered-set compaction (`rt_w1s_rem_compact`): uses the upper half `bp[cap..2*cap)`
 ;; as a <= 25%-load open-addressing hash table in one pass over `[lo, cnt)`, compacting live unique entries in place
@@ -1262,7 +1258,7 @@
       (and (!= hd 0) (or (>= cnt mcnt) (u> (+ tot b) cap))) ($x9
       (nxt (load i64 (i64->ptr hd) 0) eb (load i64 (i64->ptr hd) 8)) (store i64 (i64->ptr hd) 0 ev_h)
       ($x10 ev_h hd hd nxt cnt (- cnt 1) tot (- tot eb)))) ($x3 (i64->ptr a) 0 hd 8 b)
-      ($x10 cnt (+ cnt 1) tot (+ tot b) hd a)))) (progn ($x10 ev_h hd hd 0 cnt 0 tot 0)))) ($x3 p 8 cnt 16 tot 24 hd)) (store-rel i64 p 0 0)))
+      ($x10 cnt (+ cnt 1) tot (+ tot b) hd a)))) (progn ($x10 ev_h hd hd 0 cnt 0 tot 0)))) (store-rel i64 p 8 cnt) (store-rel i64 p 16 tot) (store i64 p 24 hd)) (store-rel i64 p 0 0)))
       ($x11 (!= res 0) ($x3 (i64->ptr res) 0 0 8 0) (ret res)) (while (!= ev_h 0) ($x9
       (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8)) (impl (apple (call-void \"rt_pal_munmap_raw\" ev_h eb)) (portable (sys-void munmap ev_h eb))) (set! res (+ res eb)) (set! ev_h nxt)))
       (if (or (== op 1) (== b 0)) (ret res)) (set! res (call \"rt_w1s_mmap_or_drain\" a))
@@ -1275,6 +1271,7 @@
 ;; [128]=no_prefault (separate read-mostly cache line set by rt_cli_env_telemetry when ALIEN_NO_PREFAULT=1, and by rt_lib_do_init in --lib builds).
 ;; cnt is strictly bounded (<=256, <=72 MiB single-thread/--lib/apple + 1 oversized slot <=128 MiB, <=193 MiB static multicore), so
 ;; O(1)-bounded traversal keeps rt_w1s_slab_pool_op compact for every compiled binary while eliminating mmap/munmap churn.
+;; [8]/[16] are store-released under the lock: the empty-pool probe and rt_w1s_gc_ring_trim load-acquire them unlocked.
 (def- xa-air-rt-w1s-slab-pool ()
   (append (xa-air-rt-w1s-slab-pool-noar)
   '(
@@ -1297,7 +1294,8 @@
       ($x8 (nxt (load i64 (i64->ptr cur) 0) eb (load i64 (i64->ptr cur) 8))
       ($x11 (and (u>= eb a) (u<= eb lim) (u< eb bb)) ($x10 bp prev bc cur bb eb) (if (== eb a) (break)))
       ($x10 prev cur cur nxt))) ($x11 (!= bc 0) ($x9 (bn (load i64 (i64->ptr bc) 0))
-      ($x13 bp (store i64 p 24 bn) (store i64 (i64->ptr bp) 0 bn)) ($x3 p 8 (- cnt 1) 16 (- tot bb)) (set! res bc))))
+      ($x13 bp (store i64 p 24 bn) (store i64 (i64->ptr bp) 0 bn)) (store-rel i64 p 8
+      (- cnt 1)) (store-rel i64 p 16 (- tot bb)) (set! res bc))))
       (if (== op 1) ($x9 (cap 75497472 mcnt 256) (impl (static (if
       (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0) (set! cap 202375168))) (portable (progn)))
       (if (u> b 134217728)
@@ -1310,8 +1308,10 @@
       (progn (store i64 (i64->ptr kt) 0 cur) ($x10 kt cur kcnt (+ kcnt 1) ktot (+ ktot eb))
       (set! kov (select big eb kov)))
       (progn (if (or (not big) (== kov 0)) (set! mcnt 0)) (store i64 (i64->ptr cur) 0 ev_h) (set! ev_h cur))))
-      (set! cur nxt))) (store i64 (i64->ptr kt) 0 0) ($x3 p 8 kcnt 16 ktot 24 a))))
-      (progn (set! ev_h hd) ($x3 p 8 0 16 0 24 0))))) (store-rel i64 p 0 0)))
+      (set! cur nxt))) (store i64 (i64->ptr kt) 0 0) (store-rel i64 p 8 kcnt)
+      (store-rel i64 p 16 ktot) (store i64 p 24 a))))
+      (progn (set! ev_h hd) (store-rel i64 p 8 0) (store-rel i64 p 16 0)
+      (store i64 p 24 0))))) (store-rel i64 p 0 0)))
       ($x11 (!= res 0) (store i64 (i64->ptr res) 0 (select (== op 3) (load i64 (i64->ptr res) 8) 0))
       (store i64 (i64->ptr res) 8 0) (ret res)) (while (!= ev_h 0) ($x9
       (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8)) (impl (apple (call-void \"rt_pal_munmap_raw\" ev_h eb)) (portable (sys-void munmap ev_h eb))) (set! res (+ res eb)) (set! ev_h nxt)))
@@ -1406,16 +1406,16 @@
                                   (portable (call-void "rt_w1s_thp_hint" m (and (+ totb 4151) -4096) -1)))))
                             (store i64 (i64->ptr m) (+ totb 48) 0))
                           (let ((mp ptr (i64->ptr m)) (fl i64 4))
-                            (if (!= sub 16) (progn (set! fl 6) (store i64 (i64->ptr (+ tc 73936)) 0 2)))
-                            ($x3 mp 0 bytes 8 1 32 0 40 0 48 (or (shl totb 8) (or sub fl)) 56 n))
+                            (if (!= sub 16) (set! fl 6))
+                            ($x3 mp 0 bytes 8 1 32 0 48 (or (shl totb 8) (or sub fl)) 56 n))
                           (if (!= (call "rt_w1s_los_reg" tc m totb 0) 0)
                             (set! out (or (+ m 48) fresh))))))))))
             (ret out)))))))
   )
 
 ;; Non-moving Large-Object Space (LOS) promotion helpers for pointer-free leaves (>= 256 KiB): slabs use the 64B-aligned
-;; xf-leaf layout ([bytes@0, refcnt@8, 0@16, pad@24..47, hdr|4@48, payload@64..., freeze_memo=0]) tracked in TC+69648
-;; so major GC marks in O(1) without copying, minor GC skips them, actor spawn/send shares them zero-copy, and
+;; xf-leaf layout ([bytes@0, refcnt@8, 0@16, pad@24..39, owner@40, hdr|4@48, payload@64..., freeze_memo=0]) tracked in
+;; TC+69648 so major GC marks in O(1) without copying, minor GC skips them, actor spawn/send shares them zero-copy, and
 ;; actor/lib teardown frees them. Distinguishes xf-leaf (m[16]==0) from SHARED_BIN subtag 144 (m[16]=hdr!=0).
 (def- xa-air-rt-w1s-los-routines ()
   (xa-air-rt-subst '_ (xa-air-rt-gc-form 1 'totb nil)
@@ -1456,7 +1456,8 @@
              (if (<= ntab 0) (progn (if (!= is_maj 2) (call-void "rt_w1s_slab_drop_tc" 0 m)) (ret 0)))
              ($x3 (i64->ptr ntab) 0 ncap 8 len)
              (if (!= tab 0)
-               (progn (memcpy (i64->ptr (+ ntab 16)) (i64->ptr (+ tab 16)) (shl len 3))
+               (let ((i i64 0))
+                 (while (< i len) (storex i64 (i64->ptr (+ ntab 16)) i 8 0 (loadx i64 (i64->ptr (+ tab 16)) i 8 0)) ($x23 i 1))
                  (call-void "rt_w1s_sbin_reindex" ntab len)
                  (let ((ob i64 (call "rt_w1s_sbin_bytes" cap)))
                    (impl (apple (call-void "rt_pal_munmap_raw" tab ob)) (portable (sys-void munmap tab ob))))))
@@ -1464,6 +1465,10 @@
              (set! slot (call "rt_w1s_sbin_slot" tab m))))
          (storex i64 (i64->ptr (+ tab 16)) len 8 0 (or m (and is_maj 1)))
          (store i64 (i64->ptr slot) 0 (+ len 1)) (store i64 (i64->ptr tab) 8 (+ len 1))
+         ;; Owner token m+40: the steal frame (TC+69632), else the TC. Fresh slabs have one hold; only
+         ;; rt_w1s_arena_slab_promote passes shared ones and clears the token itself.
+         (let ((sv i64 (load i64 (i64->ptr (+ tc 69632)) 0)))
+           (store i64 (i64->ptr m) 40 (select (== sv 0) tc sv)))
          (if (== (and is_maj 1) 0) _) (ret 1)))
      ;; Promote a surviving >= 256 KiB pointer-free leaf (str, u8/i32/f32/i64/f64-vec) during major GC into a non-moving
      ;; page-backed LOS slab. On ACR actors (TC+122888 != 0), keep i64-vec/f64-vec (sub 136/56) in old-gen so O(1)
@@ -1491,7 +1496,7 @@
                                 (if (!= (and raw 1) 0)
                                   (call-void "rt_w1s_thp_hint" m (and bytes -2097152) 0)))
                           (portable (progn)))
-                        (let ((mp ptr (i64->ptr m))) ($x3 mp 0 bytes 8 1 32 0 40 0))
+                        (let ((mp ptr (i64->ptr m))) ($x3 mp 0 bytes 8 1 32 0))
                         (if (!= (call "rt_w1s_los_reg" tc m totb 1) 0)
                           (let* ((nobj i64 (+ m 48)) (np ptr (i64->ptr nobj)))
                             (store i64 np 0 (or chdr 4))
@@ -1812,9 +1817,7 @@
 (def xa-air-rt-w1s-gc-arena-routines-lazy ()
   (xa-air-rt-w1n-lazy-list (xa-air-rt-w1s-gc-arena-raw) 'w2p nil nil))
 
-;;; ============================================================================
 ;;; Group 5: Adaptive Main Nursery (Soft Young-Space Limit)
-;;; ============================================================================
 
 ;; Returns the adaptive main-nursery routines: once the init prefix retires (rt_w1s_promote_init_prefix) the main
 ;; thread allocates in a soft prefix [ns, ns + soft) of its nursery that minor collections grow toward nursery-size
@@ -2213,9 +2216,9 @@
     ;; Shared O(1) arena-slab -> `TC+69648` LOS promotion + inward 64 KiB tail trim; returns `bytes` on success, `0` on OOM.
     (parse-s "rt_w1s_arena_slab_promote" ((tc i64) (cur i64)) (i64) (attrs noguard no-tc)
       "(routine \"rt_w1s_arena_slab_promote\" ((tc i64) (cur i64)) -> (i64) (attrs noguard no-tc)
-        (let* ((mp ptr (i64->ptr cur)) (bytes i64 (load i64 mp 0)) (totb i64 (shr (load i64 mp 48) 8)))
+        (let* ((mp ptr (i64->ptr cur)) (bytes i64 (load i64 mp 0)) (totb i64 (shr (load i64 mp 48) 8)) (rc i64 (load-acq i64 mp 8)))
           (if (== (call \"rt_w1s_los_reg\" tc cur totb 2) 0) (ret 0))
-          (store i64 mp 32 0)
+          (store i64 mp 32 0) (if (!= rc 1) (store i64 mp 40 0))
           (store i64 (i64->ptr (+ tc 73968)) 0 (- (load i64 (i64->ptr (+ tc 73968)) 0) bytes))
           (let ((need_b i64 (call \"rt_w1s_los_map_bytes\" (+ totb 56))))
             (if (u> bytes need_b)
@@ -2238,7 +2241,7 @@
                                (!= (call \"rt_w1s_arena_slab_promote\" tc cur) 0))
                         (set! keep 0)
                         (store i64 mp 32 4611686018427387904)))
-                    (progn (store i64 mp 32 0)
+                    (progn ($x3 mp 32 0 40 0)
                       (store i64 (i64->ptr (+ tc 73968)) 0 (- (load i64 (i64->ptr (+ tc 73968)) 0) bytes))
                       (call-void \"rt_w1s_slab_drop_tc\" tc cur) (set! keep 0))))
                 (if (!= keep 0)
@@ -2282,7 +2285,7 @@
                           (progn ($x3 mp 32 4611686018427387904 24 oh)
                             (set! ot (select (== ot 0) cur ot)) (set! oh cur))
                           (set! ad (+ ad pb)))))
-                    (progn (store i64 mp 32 0)
+                    (progn ($x3 mp 32 0 40 0)
                       (store i64 (i64->ptr (+ tc 73968)) 0 (- (load i64 (i64->ptr (+ tc 73968)) 0) bytes))
                       (call-void \"rt_w1s_slab_drop_tc\" tc cur)))
                   (set! cur nxt))))
@@ -2308,7 +2311,7 @@
             (store i64 (i64->ptr (+ tc 73960)) 0 0) (store i64 (i64->ptr (+ tc 73968)) 0 0)
             (while (!= cur 0)
               (let ((nxt i64 (load i64 (i64->ptr cur) 24)))
-                ($x3 (i64->ptr cur) 24 0 32 0)
+                ($x3 (i64->ptr cur) 24 0 32 0 40 0)
                 (call-void \"rt_w1s_los_drop\" cur) (set! cur nxt)))))))")
   ))
 

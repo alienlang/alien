@@ -1,0 +1,739 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/par_actor_lifecycle_test.aln
+;;; Pool, actor and large-object ownership regressions of the multicore runtime:
+;;;   (a) rt_x64_wr_slow, run against a synthetic TC and slab: a pointer-free LOS leaf is
+;;;       writable in place only for the heap named by its owner word (TC, or steal frame), and
+;;;       only a regular thread arms the inline fast path, which cannot see that word.
+;;;   (b) Pool start with the address space used up raises a catchable error, never leaves
+;;;       rt_pool_lock held, and the pool starts once memory is back.
+;;;   (c) Concurrent first use and growth of the pool from several actors.
+;;;   (d) A second node-listen fails and keeps the first listener and node id; a failed bind
+;;;       can be retried. After 300 closed connections with unread messages (over the 255
+;;;       static slots) none is lost, a fresh connection may still send a 16 MB first frame,
+;;;       and one connection still cannot queue more than 16 MiB unread. When the accept
+;;;       thread cannot start, node-listen leaves the process on node 0 and may be retried, and
+;;;       an actor polling (self) through 2000 such failures never sees a node id.
+;;;   (e) --lib: a watcher gets (down pid normal) when a monitored host thread detaches or
+;;;       exits, also when no memory can be mapped; every monitor on a failed spawn is
+;;;       answered; thread trim refuses a taken FFI handle; monitor works after a failed and
+;;;       retried alien_lib_init. A thread that polls (self) while pthread_create fails inside
+;;;       node-listen never sees a node id, and a frame sent before node-listen returns from a
+;;;       good pthread_create is delivered. alien_lib_shutdown stops an accept thread whose
+;;;       node-listen is still running in a spawned actor, and a connection reader that waits
+;;;       because 4096 unread one-byte frames already fill its 16 MiB cap.
+;;;   (f) AArch64 build and IR verification of the same runtime paths.
+;;; (b) to (f) run at -O1, at -O2 and at -O2 with a 64 KiB nursery. Build flags given on the
+;;; command line (for example -O1 --gc-size 65536) replace that matrix.
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+(import mt_test_helpers :only (first-line))
+
+;; True when ALIEN_NO_SKIP, ALIEN_STRICT_TESTS or CI demands errors instead of skips.
+(def- strict-no-skip-p () -> bool !exec
+  (let ((on (lambda ((v (? str))) -> bool
+              (and (stringp v) (fx> (len v) 0) (not (equal v "0"))))))
+    (or (on (sh/getenv "ALIEN_NO_SKIP")) (on (sh/getenv "ALIEN_STRICT_TESTS"))
+      (on (sh/getenv "CI")))))
+
+;; Run argv and return stdout, raising with its output on a non-zero exit.
+(def- run-ok ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0)
+      (nth 1 r)
+      (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
+
+;; Write src to <td>/<name>.aln, build it with flags and return the binary path.
+(def- build-elf ((alien str) (flags (list str)) (td str) (name str) (src str))
+  -> str (!fs !exec)
+  (let ((f (sh/path-join td (cat name ".aln"))) (bin (sh/path-join td name)))
+    (write-file f src)
+    (run-ok (cons alien (append flags (list "--file" f "--bin" bin))) (cat "compile " name))
+    bin))
+
+;; Shared secret of every node started here; node-listen refuses to run without one.
+(def- node-cookie () -> str "ALIEN_NODE_COOKIE=par-actor-lifecycle-cookie")
+
+;;; (a) Owner check of rt_x64_wr_slow.
+
+;; Driver over the raw leaf: gs points at a zero TC (r12), r13 is a slab whose object is r13+48
+;; with
+;; header hdr, refcount rc and owner word equal to TC+own-off (0: no owner). steal != 0 stores
+;; the
+;; steal frame r12+steal in TC+69632, nm is the TC's non-main word. Exits with r10 plus the inline
+;; fast-path word TC+73936 (2 when armed).
+(def- wr-driver ((rc i64) (own-off i64) (steal i64) (nm i64)) -> str
+  (cat "((\"label\" \"_start\") (\"sub-ri\" 4 200000) (\"mov-rr\" 12 4) (\"and-ri\" 12 "
+       "-4096)\n"
+       " (\"mov-rr\" 4 12) (\"mov-rr\" 13 12) (\"add-ri\" 13 98304)\n"
+       " (\"mov-ri\" 0 158) (\"mov-ri\" 7 4097) (\"mov-rr\" 6 12) (\"syscall\")\n"
+       " (\"mov-mr\" 12 0 12) (\"mov-ri\" 1 " (str nm) ") (\"mov-mr\" 12 272 1)\n"
+       " (\"mov-ri\" 1 " (str rc) ") (\"mov-mr\" 13 8 1)\n"
+       " (\"mov-ri\" 1 6286) (\"mov-mr\" 13 48 1) (\"mov-ri\" 1 1) (\"mov-mr\" 13 56 1)\n"
+       (if (fx< own-off 0) ""
+         (cat " (\"mov-rr\" 1 12) (\"add-ri\" 1 " (str own-off) ") (\"mov-mr\" 13 40 1)\n"))
+       (if (fx= steal 0) ""
+         (cat " (\"mov-rr\" 1 12) (\"add-ri\" 1 " (str steal) ") (\"mov-mr\" 12 69632 1)\n"))
+       " (\"mov-rr\" 10 13) (\"add-ri\" 10 48) (\"call\" \"rt_x64_wr_slow\")\n"
+       " (\"mov-rm\" 7 12 73936) (\"add-rr\" 7 10) (\"mov-ri\" 0 60) (\"syscall\")\n"))
+
+;; Print instruction list xs back to front (the compiler emits code reversed), one form per
+;; line.
+(def- code-text ((xs list) (acc str)) -> str
+  (if (null xs) acc (code-text (cdr xs) (cat (str (car xs)) "\n" acc))))
+
+;; Verdict of the shipped rt_x64_wr_slow (ar: arena-capable variant) for one ownership state,
+;; or -1.
+(def- wr-verdict ((sc str) (td str) (ar str) (rc i64) (own-off i64) (steal i64) (nm i64))
+  -> i64 (!fs !exec)
+  (let* ((f (sh/path-join td "wrs.aln"))
+         (elf (sh/path-join td "wrs"))
+         (leaf (run-ok (list sc "--call" "xa-air-m4b-tramp-wr-slow-onto" "--args"
+                             (cat "(nil " ar ")"))
+                       "emit rt_x64_wr_slow"))
+         (mod (cat "(air-module m (attrs privileged) "
+                   "(func pad ((x i64)) -> (i64) (attrs noguard) (block entry ((x i64))
+                     (ret x))))\n")))
+    (write-file f (cat mod (wr-driver rc own-off steal nm)
+                       (code-text (car (parse-lisp leaf)) "") ")\n()\n"))
+    (run-ok (list sc "--call" "xa-be-x64-emit-air-raw-elf" "--aln-file-arg" f "--out-elf" elf)
+            "assemble rt_x64_wr_slow driver")
+    (run-ok (list "/bin/chmod" "+x" elf) "chmod")
+    (nth 0 (sys-exec (list elf) ""))))
+
+;; Raise unless the verdict for one ownership state is want.
+(def- expect-wr ((sc str) (td str) (ar str) (rc i64) (own i64) (steal i64) (nm i64)
+                (want i64) (what str))
+  -> i64 (!fs !exec)
+  (let ((got (wr-verdict sc td ar rc own steal nm)))
+    (if (fx= got want) 0
+      (error (cat "rt_x64_wr_slow (arena=" ar "): " what ": got " (str got)
+                  ", want " (str want))))))
+
+;; Both variants: the owner writes in place; borrowed, shared and pre-steal leaves are copied.
+(def- check-wr-owner ((td str) (ars (list str))) -> i64 (!io !fs-ro !fs !exec)
+  (if (null ars)
+    (progn (print "PASS rt_x64_wr_slow owner check (7 states x 2 variants)") 0)
+    (let ((sc (tk/resolve-selftest-compiler)) (ar (car ars)))
+      (expect-wr sc td ar 1 0 0 0 3 "owner TC writes its exclusive leaf and arms")
+      (expect-wr sc td ar 1 0 0 2 1 "pool worker writes its leaf without arming")
+      (expect-wr sc td ar 2 0 0 0 0 "leaf with a second hold")
+      (expect-wr sc td ar 1 -1 0 0 0 "leaf without an owner")
+      (expect-wr sc td ar 1 64 0 2 0 "leaf borrowed from another TC")
+      (expect-wr sc td ar 1 0 4096 2 0 "submitter's own leaf while it steals")
+      (expect-wr sc td ar 1 4096 4096 2 1 "leaf allocated inside the steal frame")
+      (check-wr-owner td (cdr ars)))))
+
+;;; (b), (c) Pool start, growth and recovery.
+
+;; Shared program part: grab spawns idle actors until one fails for lack of address space, drop
+;; lets them go. Thread stacks, unlike garbage, come back without a collection, so this fills
+;; and frees any address-space cap at any nursery size.
+(def- src-hog () -> str
+  (cat "(def idle ((top pid)) -> i64 !actors (progn (recv) (send top 1) 0))\n"
+       "(def grab ((n i64) (acc (list pid))) -> (list pid) (!actors !try)\n"
+       "  (let ((r (xa-try (lambda () (spawn idle (list (self)))))))\n"
+       "    (if (or (fx<= n 0) (eq (at r 0) 'err)) acc\n"
+       "      (grab (fx- n 1) (cons (at r 1) acc)))))\n"
+       "(def drop ((ps (list pid))) -> i64 !actors\n"
+       "  (if (null ps) 0 (progn (send (car ps) 0) (recv) (drop (cdr ps)))))\n"))
+
+;; Fill the address space, start the pool, empty it and use the pool again.
+(def- src-pool-oom () -> str
+  (cat (src-hog)
+       "(def go () (!actors !try)\n"
+       "  (xa-try (lambda () (pmap (lambda (x) (+ x 1)) (list 1 2)))))\n"
+       "(def again ((n i64)) (!actors !try)\n"
+       "  (let ((r (go)))\n"
+       "    (if (or (fx<= n 0) (eq (at r 0) 'ok)) r\n"
+       "      (progn (recv-timeout 20) (again (fx- n 1))))))\n"
+       "(def main () (!io !actors !try)\n"
+       "  (let* ((ps (grab 1000 nil)) (a (str (at (go) 0))))\n"
+       "    (drop ps)\n"
+       "    (print (cat a \" then \" (str (again 100))))))\n"))
+
+;; At every address-space cap the pool start must fail, and work once the actors are gone.
+(def- check-pool-oom ((bin str) (kb i64) (stop i64) (n i64)) -> i64 (!io !exec)
+  (if (fx> kb stop)
+    (progn (print (cat "PASS pool start recovers from OOM (" (str n) " caps)")) 0)
+    (let ((r (sh/exec-ulimit-v kb (list "timeout" "30" bin "--call" "main") "")))
+      (if (and (fx= (at r 0) 0) (equal (first-line (at r 1)) "err then #(ok (2 3))"))
+        (check-pool-oom bin (fx+ kb 45000) stop (fx+ n 1))
+        (error (cat "pool OOM at ulimit -v " (str kb) ": rc=" (str (at r 0)) " "
+                    (at r 1) (at r 2)))))))
+
+;; Twelve actors race the first pool use with growing fan-outs, futures and forces.
+(def- src-pool-race () -> str
+  (cat "(def range ((i i64) (n i64) (acc (list i64))) -> (list i64)\n"
+       "  (if (>= i n) acc (range (+ i 1) n (cons i acc))))\n"
+       "(def sum ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum (cdr xs) (+ acc "
+       "(car xs)))))\n"
+       "(def work ((top pid) (id i64) (k i64) (acc i64)) -> i64 !actors\n"
+       "  (if (<= k 0) (progn (send top acc) 0)\n"
+       "    (let* ((n (+ 2 (mod (+ id k) 14))) (f (future (* n 2)))\n"
+       "           (s (sum (pmap (lambda (x) (* x x)) (range 0 n nil)) 0))\n"
+       "           (want (/ (* (- n 1) (* n (- (* 2 n) 1))) 6)))\n"
+       "      (work top id (- k 1) (+ acc (if (and (= s want) (= (force f) (* n 2))) 1 "
+       "0))))))\n"
+       "(def start ((top pid) (i i64)) -> i64 !actors\n"
+       "  (if (<= i 0) 0 (progn (spawn work (list top i 30 0)) (start top (- i 1)))))\n"
+       "(def gather ((n i64) (acc i64)) -> i64 !actors\n"
+       "  (if (<= n 0) acc (gather (- n 1) (+ acc (recv)))))\n"
+       "(def main () -> i64 !actors (progn (start (self) 12) (gather 12 0)))\n"))
+
+;; Repeat the cold-start race in fresh processes.
+(def- check-pool-race ((bin str) (left i64)) -> i64 (!io !exec)
+  (if (fx= left 0)
+    (progn (print "PASS concurrent pool start and growth (12 actors, 20 cold processes)") 0)
+    (let ((out (run-ok (list "timeout" "60" bin "--call" "main") "pool start race")))
+      (if (equal (first-line out) "360") (check-pool-race bin (fx- left 1))
+        (error (cat "pool start race: " out))))))
+
+;;; (d) node-listen and connection slots.
+
+;; Listener: retry after a failed bind, reject a second listen and keep the node id. Then let
+;; the client leave n unread messages behind on n connections, send one 16 MB frame on a fresh
+;; one and offer 200 frames of 1 MiB on another. Then drain the n messages, the 16 MB frame and
+;; the frames that got through. The second line holds the flood client's own report.
+(def- src-listener () -> str
+  (cat "(def try-listen ((id i64) (port i64)) -> str (!net !actors !try)\n"
+       "  (str (at (xa-try (lambda () (node-listen id port))) 0)))\n"
+       "(def size-of ((m any)) -> i64 (if (stringp m) (len m) m))\n"
+       "(def drain ((n i64) (acc i64)) -> i64 !actors\n"
+       "  (if (<= n 0) acc\n"
+       "    (let ((m (recv-timeout 5000)))\n"
+       "      (if (null m) -1 (drain (- n 1) (+ acc (size-of (cdr m))))))))\n"
+       "(def frames ((n i64)) -> i64 !actors\n"
+       "  (let ((m (recv-timeout 1000)))\n"
+       "    (if (null m) n (if (= (size-of (cdr m)) 1048576) (frames (+ n 1)) -1))))\n"
+       "(def client ((bin str) (port i64) (n i64) (sz i64) (k i64)) !exec\n"
+       "  (sys-exec (list \"timeout\" \"60\" bin \"--call\" \"main\" \"--args\"\n"
+       "    (cat \"(\" (str port) \" 1 \" (str n) \" \" (str sz) \" \" (str k) \")\")) \"\"))\n"
+       "(def main ((busy i64) (port i64) (cli str) (n i64)) (!io !net !actors !exec !try)\n"
+       "  (let* ((a (try-listen 5 busy)) (id0 (equal (self) (make-pid 0 1)))\n"
+       "         (b (try-listen 7 port)) (c (try-listen 9 0)) (d (try-listen 7 port))\n"
+       "         (id1 (equal (self) (make-pid 7 1)))\n"
+       "         (few (at (client cli port n 0 0) 0))\n"
+       "         (big (at (client cli port 0 16776000 1) 0))\n"
+       "         (flood (client cli port 0 1048576 200))\n"
+       "         (msgs (drain n 0)) (frame (drain 1 0)))\n"
+       "    (print (list a id0 b c d id1 few big msgs frame))\n"
+       "    (print (list (at flood 0) (frames 0) (car (parse-lisp (at flood 1)))))))\n"))
+
+;; Client: n short connections to node 7, each leaving one message for its actor lid, then up to
+;; k strings of sz bytes on one more connection. Returns how many of those send accepted and the
+;; error that stopped it.
+(def- src-client () -> str
+  (cat "(def go ((port i64) (lid i64) (n i64)) -> i64 (!net !actors)\n"
+       "  (if (<= n 0) 0\n"
+       "    (progn (node-connect 7 \"127.0.0.1\" port) (send (make-pid 7 lid) n)\n"
+       "      (go port lid (- n 1)))))\n"
+       "(def dup ((s str) (sz i64)) -> str\n"
+       "  (if (>= (len s) sz) (substring s 0 sz) (dup (cat s s) sz)))\n"
+       "(def flood ((s str) (lid i64) (k i64) (n i64)) (!net !actors !try)\n"
+       "  (if (<= k 0) (list n \"sent\")\n"
+       "    (let ((r (xa-try (lambda () (progn (send (make-pid 7 lid) s) 0)))))\n"
+       "      (if (eq (at r 0) 'ok) (flood s lid (- k 1) (+ n 1)) (list n (at r 1))))))\n"
+       "(def main ((port i64) (lid i64) (n i64) (sz i64) (k i64)) (!net !actors !try)\n"
+       "  (progn (go port lid n)\n"
+       "    (if (<= k 0) nil\n"
+       "      (progn (node-connect 7 \"127.0.0.1\" port) (flood (dup \"x\" sz) lid k 0)))))\n"))
+
+;; Process that holds a listening port so the first bind of the listener under test fails.
+(def- src-holder () -> str
+  (cat "(def pick ((p i64) (left i64)) -> i64 (!net !actors !try)\n"
+       "  (if (<= left 0) -1\n"
+       "    (if (eq (at (xa-try (lambda () (node-listen 3 p))) 0) 'ok) p (pick (+ p 1) (- "
+       "left 1)))))\n"
+       "(def main ((p i64) (lsn str) (cli str)) (!io !net !actors !exec !try)\n"
+       "  (let* ((busy (pick p 200)) (port (+ busy 1000))\n"
+       "         (r (sys-exec (list lsn \"--call\" \"main\" \"--args\"\n"
+       "              (cat \"(\" (str busy) \" \" (str port) \" \\\"\" cli \"\\\" 300)\")) "
+       "\"\")))\n"
+       "    (print (cat (nth 1 r) (nth 2 r)))))\n"))
+
+;; Largest TCP buffer the kernel may give one socket, from the third field of file.
+(def- tcp-buf-max ((file str)) -> i64 !fs-ro
+  (or (nth 2 (parse-lisp (read-file file))) 0))
+
+;; Check the flood report (rc frames (sent error)). Frames of 1 MiB are charged 1052672 bytes, so
+;; the 16 MiB cap queues exactly 15 of them. A sender must therefore get at least 15 through, and
+;; stop on its 1 s write deadline once the two socket buffers are full too.
+(def- check-flood ((r list)) -> i64 (!io !fs-ro)
+  (let* ((got (nth 1 r)) (sent (nth 0 (nth 2 r))) (why (nth 1 (nth 2 r)))
+         (bufs (fx+ (tcp-buf-max "/proc/sys/net/ipv4/tcp_rmem")
+                    (tcp-buf-max "/proc/sys/net/ipv4/tcp_wmem")))
+         (most (fx+ 16 (/ bufs 1048576))))
+    (if (and (fx= (nth 0 r) 0) (equal why "Actor network error") (fx>= got 15) (fx<= got sent)
+             (fx<= sent most) (fx< sent 200))
+      (progn (print (cat "PASS 16 MiB connection cap: send timed out after " (str sent)
+                         " frames of 1 MiB (15 to " (str most) "), " (str got) " delivered"))
+             0)
+      (error (cat "16 MiB connection cap: want (0 15..sent (15.." (str most)
+                  " \"Actor network error\")), got " (str r))))))
+
+;; Run holder -> listener -> client on a pid-derived port range.
+(def- check-listen ((alien str) (flags (list str)) (td str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((hold (build-elf alien flags td "holder" (src-holder)))
+         (lsn (build-elf alien flags td "listener" (src-listener)))
+         (cli (build-elf alien flags td "client" (src-client)))
+         (p (fx+ 21000 (mod (/ (sys-time-ns) 1000) 6000)))
+         (out (run-ok (list "/usr/bin/env" (node-cookie)
+                            "timeout" "90" hold "--call" "main" "--args"
+                            (cat "(" (str p) " \"" lsn "\" \"" cli "\")"))
+                      "node-listen")))
+    (if (equal (first-line out) "(\"err\" t \"ok\" \"err\" \"err\" t 0 0 45150 16776000)")
+      (progn (print (cat "PASS node-listen: bind retry, second listen rejected, 300 unread "
+                         "connections kept, 16 MB first frame"))
+             (check-flood (car (parse-lisp (nth 1 (s/split-lines out))))))
+      (error (cat "node-listen: " out)))))
+
+;; Listen on the first free port from p while the address space is full, then once it is free
+;; again. Prints both outcomes and whether the process was on node 0 and then on node 7.
+(def- src-listen-fail () -> str
+  (cat (src-hog)
+       "(def try-listen ((p i64) (n i64)) -> str (!net !actors !try)\n"
+       "  (if (eq (at (xa-try (lambda () (node-listen 7 p))) 0) 'ok) \"ok\"\n"
+       "    (if (fx<= n 0) \"err\" (try-listen (fx+ p 1) (fx- n 1)))))\n"
+       "(def again ((p i64) (n i64)) -> str (!net !actors !try)\n"
+       "  (let ((r (try-listen p 9)))\n"
+       "    (if (or (fx<= n 0) (equal r \"ok\")) r\n"
+       "      (progn (recv-timeout 20) (again p (fx- n 1))))))\n"
+       "(def main ((p i64) (tries i64)) (!io !net !actors !try)\n"
+       "  (let* ((ps (grab 1000 nil)) (a (try-listen p 9)) (id0 (equal (self) (make-pid 0 1))))\n"
+       "    (drop ps)\n"
+       "    (let ((b (if (equal a \"ok\") a (again p tries))))\n"
+       "      (print (list a id0 b (equal (self) (make-pid 7 1)))))))\n"))
+
+;; First output line of the listen-fail program bin after shell setup limit (a ulimit command).
+(def- listen-under ((bin str) (limit str) (tries i64)) -> str (!io !exec)
+  (let ((p (fx+ 28000 (mod (/ (sys-time-ns) 1000) 4000))))
+    (first-line
+      (run-ok (list "timeout" "30" "/bin/sh" "-c" (cat limit " && exec \"$@\"") "sh"
+                    "/usr/bin/env" (node-cookie) bin "--call" "main" "--args"
+                    (cat "(" (str p) " " (str tries) ")"))
+              (cat "node-listen under " limit)))))
+
+;; Sweep address-space caps. The accept-thread stack does not always fail to map (an actor needs
+;; more than it), but some cap must hit it, and each failure must leave node 0 and allow a retry.
+(def- check-listen-nomem ((bin str) (kb i64) (stop i64) (hits i64)) -> i64 (!io !exec)
+  (if (fx> kb stop)
+    (if (fx> hits 0)
+      (progn (print (cat "PASS node-listen without stack memory stays on node 0 (" (str hits)
+                         " caps hit it)"))
+             0)
+      (error "node-listen: no address-space cap failed the accept-thread stack"))
+    (let ((out (listen-under bin (cat "ulimit -v " (str kb)) 100)))
+      (cond
+        ((equal out "(\"err\" t \"ok\" t)") (check-listen-nomem bin (fx+ kb 700) stop (fx+ hits 1)))
+        ((equal out "(\"ok\" nil \"ok\" t)") (check-listen-nomem bin (fx+ kb 700) stop hits))
+        (t (error (cat "node-listen at ulimit -v " (str kb) ": " out)))))))
+
+;; An actor polls (self) while node-listen fails 2000 times: the process gives up its process slots
+;; (prlimit from a child) once the actor runs, so every thread start fails after bind and listen.
+;; Prints the failures, whether (self) ever changed, and whether the actor polled at all.
+(def- src-listen-watch () -> str
+  (cat "(def watch ((top pid) (me pid) (n i64)) -> i64 !actors\n"
+       "  (cond ((not (equal (self) me)) (progn (send top -1) 0))\n"
+       "        ((and (= (fxand n 255) 0) (not (null (recv-timeout 0)))) (progn (send top n) 0))\n"
+       "        (t (watch top me (fx+ n 1)))))\n"
+       "(def start ((top pid)) -> i64 !actors (progn (send top 0) (watch top (self) 1)))\n"
+       "(def fails ((p i64) (n i64) (acc i64)) -> i64 (!net !actors !try)\n"
+       "  (if (fx<= n 0) acc\n"
+       "    (fails p (fx- n 1)\n"
+       "      (fx+ acc (if (eq (at (xa-try (lambda () (node-listen 7 p))) 0) 'err) 1 0)))))\n"
+       "(def main ((p i64)) (!io !net !actors !exec !try)\n"
+       "  (let* ((w (spawn start (list (self)))) (_r (recv))\n"
+       "         (rc (nth 0 (sys-exec (list \"/bin/sh\" \"-c\"\n"
+       "                      \"exec prlimit --pid $PPID --nproc=1:1\") \"\")))\n"
+       "         (n (fails p 2000 0)))\n"
+       "    (progn (send w 1) (let ((polls (recv))) (print (list rc n (>= polls 0) (> polls 256)))))))\n"))
+
+;; Report a check that needs what, or fail when skips are not allowed.
+(def- skip-or-fail ((check str) (what str)) -> i64 (!io !exec)
+  (if (strict-no-skip-p)
+    (error (cat check " needs " what " under ALIEN_NO_SKIP=1"))
+    (progn (print (cat "[SKIP] " check ": needs " what)) 0)))
+
+;; Without a process slot the stack maps but the thread cannot start: still node 0, and no other
+;; actor may see node 7 in between, with the stock (watch) and the ACR runtime (acr).
+(def- check-listen-nothread ((bin str) (watch str) (acr str)) -> i64 (!io !fs-ro !exec)
+  (cond
+    ((equal (first-line (run-ok (list "id" "-u") "id")) "0")
+     (skip-or-fail "node-listen without a process slot" "a non-root user"))
+    ((null (sh/which "prlimit")) (skip-or-fail "node-listen without a process slot" "prlimit"))
+    (t (let ((out (listen-under bin "{ ulimit -u 1 2>/dev/null || ulimit -p 1; }" 0)))
+         (if (equal out "(\"err\" t \"err\" nil)")
+           (print "PASS node-listen without a process slot stays on node 0")
+           (error (cat "node-listen without a process slot: " out)))
+         (check-watch watch "stock")
+         (check-watch acr "ACR")))))
+
+;; Run the watcher program bin: 2000 failed calls, and (self) never changed while it was polled.
+(def- check-watch ((bin str) (what str)) -> i64 (!io !exec)
+  (let ((seen (first-line
+                (run-ok (list "timeout" "60" "/usr/bin/env" (node-cookie) bin "--call" "main"
+                              "--args"
+                              (cat "(" (str (fx+ 33000 (mod (/ (sys-time-ns) 1000) 4000))) ")"))
+                        (cat what " node-listen watcher")))))
+    (if (equal seen "(0 2000 t t)")
+      (progn (print (cat "PASS (self) never shows a node id in 2000 failed node-listen calls ("
+                         what ")"))
+             0)
+      (error (cat "(self) during a failing " what " node-listen: want (0 2000 t t), got "
+                  seen)))))
+
+;;; (e) --lib host threads.
+
+;; Exports of the --lib module driven by src-host.
+(def- src-lib () -> str
+  (cat "(def- self-touch () -> i64 !actors (if (pidp (self)) 1 0))\n"
+       "(def- down-code ((m any)) -> i64\n"
+       "  (if (null m) -1\n"
+       "    (if (and (pairp (cdr m)) (eq (cadr m) 'down) (eq (nth 3 m) 'normal)) 1 0)))\n"
+       "(def- wait-down ((ms i64)) -> i64 !actors (down-code (recv-timeout ms)))\n"
+       "(def- idle () -> i64 !actors 0)\n"
+       "(def- spawn-oks ((n i64) (ok i64)) -> i64 (!actors !try)\n"
+       "  (if (fx<= n 0) ok\n"
+       "    (let ((r (xa-try (lambda () (spawn idle nil)))))\n"
+       "      (spawn-oks (fx- n 1) (if (eq (at r 0) 'err) ok (fx+ ok 1))))))\n"
+       "(def- watch-ids ((lo i64) (hi i64)) -> i64 (!actors !net)\n"
+       "  (if (fx>= lo hi) 0 (progn (monitor (make-pid 0 lo)) (watch-ids (fx+ lo 1) hi))))\n"
+       "(def- count-downs ((n i64) (acc i64)) -> i64 !actors\n"
+       "  (if (or (fx<= n 0) (null (recv-timeout 300))) acc (count-downs (fx- n 1) (fx+ acc "
+       "1))))\n"
+       "(def- h-new () -> i64 !ffi (ffi-handle-new (list 1 2 3)))\n"
+       "(def- h-take ((h i64)) -> i64 !ffi (length (ffi-handle-take h)))\n"
+       "(def- h-put ((h i64)) -> i64 !ffi (ffi-handle-put h (list 4 5)))\n"
+       "(def- h-free ((h i64)) -> i64 !ffi (ffi-handle-free h))\n"
+       "(def- self-on ((node i64) (lid i64)) -> i64 (!actors !net)\n"
+       "  (if (equal (self) (make-pid node lid)) 1 0))\n"
+       "(def- node-up ((port i64)) -> i64 (!net !actors !try)\n"
+       "  (if (eq (at (xa-try (lambda () (node-listen 7 port))) 0) 'ok) 1 0))\n"
+       "(def- take-num ((ms i64)) -> i64 !actors\n"
+       "  (let ((m (recv-timeout ms))) (if (null m) -1 (cdr m))))\n"
+       "(def- listen-actor ((port i64)) -> i64 (!net !actors !try) (node-up port))\n"
+       "(def- spawn-listen ((port i64)) -> i64 (!net !actors !try)\n"
+       "  (progn (spawn listen-actor (list port)) 1))\n"
+       "(export-c \"spawn_listen\" spawn-listen ((port i64)) -> i64)\n"
+       "(export-c \"self_on\" self-on ((node i64) (lid i64)) -> i64)\n"
+       "(export-c \"node_up\" node-up ((port i64)) -> i64)\n"
+       "(export-c \"take_num\" take-num ((ms i64)) -> i64)\n"
+       "(export-c \"self_touch\" self-touch () -> i64)\n"
+       "(export-c \"wait_down\" wait-down ((ms i64)) -> i64)\n"
+       "(export-c \"spawn_oks\" spawn-oks ((n i64) (ok i64)) -> i64)\n"
+       "(export-c \"watch_ids\" watch-ids ((lo i64) (hi i64)) -> i64)\n"
+       "(export-c \"count_downs\" count-downs ((n i64) (acc i64)) -> i64)\n"
+       "(export-c \"h_new\" h-new () -> i64)\n"
+       "(export-c \"h_take\" h-take ((h i64)) -> i64)\n"
+       "(export-c \"h_put\" h-put ((h i64)) -> i64)\n"
+       "(export-c \"h_free\" h-free ((h i64)) -> i64)\n"))
+
+;; Minimal C-ABI caller, part 1: declarations and the detach/exit DOWN check.
+(def- src-host-a () -> str
+  (cat "#include <errno.h>\n#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
+       "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+       "#include <sys/resource.h>\n#include <time.h>\n#include <unistd.h>\n"
+       "extern int32_t alien_lib_init(void), alien_lib_thread_detach(void), "
+       "alien_lib_shutdown(void);\n"
+       "extern int64_t alien_lib_thread_trim(void), self_touch(void), wait_down(int64_t);\n"
+       "extern int64_t spawn_oks(int64_t, int64_t), watch_ids(int64_t, int64_t), "
+       "count_downs(int64_t, int64_t);\n"
+       "extern int64_t self_on(int64_t, int64_t), node_up(int64_t), take_num(int64_t);\n"
+       "extern int64_t spawn_listen(int64_t);\n"
+       "extern int64_t h_new(void), h_take(int64_t), h_put(int64_t), h_free(int64_t);\n"
+       "static pthread_barrier_t up, go;\n"
+       "static void *watched(void *exits) {  /* second lib thread: actor id 3 */\n"
+       "  self_touch(); pthread_barrier_wait(&up); pthread_barrier_wait(&go);\n"
+       "  if (!exits) alien_lib_thread_detach();\n"
+       "  return 0;\n}\n"
+       "static int down(void *exits) {\n"
+       "  int bad = 0; pthread_t t;\n"
+       "  if (alien_lib_init() != 0) return 1;\n"
+       "  self_touch();\n"
+       "  pthread_barrier_init(&up, 0, 2); pthread_barrier_init(&go, 0, 2);\n"
+       "  pthread_create(&t, 0, watched, exits); pthread_barrier_wait(&up);\n"
+       "  watch_ids(3, 4);\n"
+       "  if (wait_down(20) != -1) bad |= 2;\n"
+       "  pthread_barrier_wait(&go); pthread_join(t, 0);\n"
+       "  if (wait_down(2000) != 1) bad |= 4;\n"
+       "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) bad |= 8;\n"
+       "  return bad;\n}\n"))
+
+;; Minimal C-ABI caller, part 2: trim under a taken handle, and monitors racing failed spawns.
+(def- src-host-b () -> str
+  (cat "static int trim(void) {\n"
+       "  int bad = 0;\n"
+       "  if (alien_lib_init() != 0) return 1;\n"
+       "  int64_t h = h_new();\n"
+       "  if (alien_lib_thread_trim() < 0) bad |= 2;\n"
+       "  if (h_take(h) != 3 || alien_lib_thread_trim() != -1) bad |= 4;\n"
+       "  if (h_put(h) != 1 || alien_lib_thread_trim() < 0) bad |= 8;\n"
+       "  if (h_free(h) != 1 || alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) "
+       "bad |= 16;\n"
+       "  return bad;\n}\n"
+       "enum { TRIES = 4000, ROUNDS = 60 };\n"
+       "static void *spawner(void *ok) {\n"
+       "  pthread_barrier_wait(&go); *(int64_t *)ok = spawn_oks(TRIES, 0); "
+       "alien_lib_thread_detach();\n"
+       "  return 0;\n}\n"
+       "static int spawnfail(void) {\n"
+       "  struct rlimit rl = {1, 1}; int64_t ok = -1; pthread_t t;\n"
+       "  if (geteuid() == 0) return 77;  /* RLIMIT_NPROC does not bind root */\n"
+       "  if (alien_lib_init() != 0) return 1;\n"
+       "  self_touch(); pthread_barrier_init(&go, 0, 2); pthread_create(&t, 0, spawner, "
+       "&ok);\n"
+       "  if (setrlimit(RLIMIT_NPROC, &rl) != 0) return 2;\n"
+       "  pthread_barrier_wait(&go);\n"
+       "  for (int r = 0; r < ROUNDS; r++) watch_ids(3, 3 + TRIES);\n"
+       "  pthread_join(t, 0);\n"
+       "  int64_t want = (int64_t)ROUNDS * TRIES, got = count_downs(want, 0);\n"
+       "  if (ok != 0 || got != want) printf(\"spawned=%ld downs=%ld/%ld\\n\", (long)ok, "
+       "(long)got, (long)want);\n"
+       "  return ok != 0 || got != want;\n}\n"))
+
+;; Minimal C-ABI caller, part 3: DOWN delivery while no memory can be mapped.
+(def- src-host-c () -> str
+  (cat "static int downoom(void) {  /* 64 monitors, then a detach that cannot map memory */\n"
+       "  struct rlimit was, rl;\n"
+       "  pthread_t t; int64_t got;\n"
+       "  if (alien_lib_init() != 0) return 1;\n"
+       "  self_touch(); pthread_barrier_init(&up, 0, 2); pthread_barrier_init(&go, 0, 2);\n"
+       "  pthread_create(&t, 0, watched, 0); pthread_barrier_wait(&up);\n"
+       "  for (int i = 0; i < 64; i++) watch_ids(3, 4);\n"
+       "  if (getrlimit(RLIMIT_AS, &was) != 0) return 2;\n"
+       "  rl.rlim_cur = 1; rl.rlim_max = was.rlim_max;\n"
+       "  if (setrlimit(RLIMIT_AS, &rl) != 0) return 2;\n"
+       "  pthread_barrier_wait(&go); pthread_join(t, 0);\n"
+       "  if (setrlimit(RLIMIT_AS, &was) != 0) return 3;\n"
+       "  got = count_downs(65, 0);\n"
+       "  if (got != 64) printf(\"downs=%ld/64\\n\", (long)got);\n"
+       "  return got != 64;\n}\n"))
+
+;; Minimal C-ABI caller, part 4: the linker routes pthread_create here. While node-listen starts
+;; its accept thread, hold it there until another thread has polled (self) 2000 times: first with
+;; a failing pthread_create, then with a good one while a client already connects and sends. Linux
+;; --lib never sets rt_cli_envp, where node-listen reads its cookie, so the host does.
+(def- src-host-d () -> str
+  (cat "enum { PASS_THROUGH, FAIL, GOOD, STOP };\n"
+       "static _Atomic int mode, held, stop, off_zero; static _Atomic long polls;\n"
+       "static pthread_t lister; static const char *cli; static int port;\n"
+       "extern char **environ, **rt_cli_envp;\n"
+       "int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);\n"
+       "int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), "
+       "void *x) {\n"
+       "  int rc = mode == FAIL ? EAGAIN : __real_pthread_create(t, a, f, x);\n"
+       "  if (mode == STOP && !pthread_equal(pthread_self(), lister)) {\n"
+       "    held = 1; while (!stop) sched_yield();\n"
+       "    usleep(100000); return rc;  /* node-listen returns well inside shutdown */\n  }\n"
+       "  if (mode == PASS_THROUGH || mode == STOP || !pthread_equal(pthread_self(), lister)) return rc;\n"
+       "  held++;\n"
+       "  if (mode == GOOD) {\n"
+       "    char cmd[600];\n"
+       "    snprintf(cmd, sizeof cmd, \"'%s' --call main --args '(%d 2 1 0 0)' >/dev/null &\", "
+       "cli, port);\n"
+       "    if (system(cmd) != 0) abort();\n"
+       "    usleep(300000);\n  }\n"
+       "  for (long n = polls + 2000; polls < n;) sched_yield();\n"
+       "  return rc;\n}\n"
+       "static void *poller(void *arg) {  /* second lib thread: actor id 3 */\n"
+       "  while (!stop) { if (!self_on(0, 3)) off_zero = 1; polls++; }\n"
+       "  alien_lib_thread_detach();\n"
+       "  return arg;\n}\n"
+       "static int listenrace(void) {\n"
+       "  int bad = 0; pthread_t t;\n"
+       "  if (alien_lib_init() != 0) return 1;\n"
+       "  self_touch(); rt_cli_envp = environ; lister = pthread_self(); port = 32000 + getpid() % 700;\n"
+       "  if (pthread_create(&t, 0, poller, 0) != 0) return 2;\n"
+       "  while (polls < 10) sched_yield();\n"
+       "  mode = FAIL;  /* a taken port fails before pthread_create, so try the next one */\n"
+       "  for (int i = 0; i < 50 && !held; i++) if (node_up(++port) != 0) bad |= 4;\n"
+       "  if (held != 1) bad |= 8;\n"
+       "  if (off_zero || !self_on(0, 2)) bad |= 16;\n"
+       "  mode = GOOD;\n"
+       "  if (node_up(port) != 1 || held != 2) bad |= 32;\n"
+       "  mode = PASS_THROUGH;\n"
+       "  if (take_num(5000) != 1) bad |= 64;\n"
+       "  if (!self_on(7, 2)) bad |= 128;\n"
+       "  stop = 1; pthread_join(t, 0);\n"
+       "  if (bad) printf(\"bad=%d held=%d polls=%ld\\n\", bad, held, polls);\n"
+       "  return bad != 0;\n}\n"))
+
+;; Minimal C-ABI caller, part 5: shut down while a runtime thread is busy: an actor's node-listen
+;; that has started its accept thread but not returned (stoplisten), or a connection reader that
+;; cannot queue the 4097th frame (stopflood; rt_remote_pend counts the bytes queued so far). Both
+;; must succeed well before the 5 s limit of a stuck thread.
+(def- src-host-e () -> str
+  (cat "extern _Atomic long rt_remote_pend;\n"
+       "static int timed_shutdown(void) {\n"
+       "  struct timespec a, b;\n"
+       "  if (alien_lib_thread_detach() != 0) return 2;\n"
+       "  clock_gettime(CLOCK_MONOTONIC, &a); stop = 1;\n"
+       "  int rc = alien_lib_shutdown();\n"
+       "  clock_gettime(CLOCK_MONOTONIC, &b);\n"
+       "  long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;\n"
+       "  if (getenv(\"VERBOSE\") || rc != 0 || ms > 3000)\n"
+       "    printf(\"shutdown rc=%d after %ld ms\\n\", rc, ms);\n"
+       "  return rc != 0 || ms > 3000;\n}\n"
+       "static int stopflood(void) {\n"
+       "  char cmd[600]; int port = 32400 + getpid() % 300, up = 0;\n"
+       "  if (alien_lib_init() != 0) return 1;\n"
+       "  self_touch(); rt_cli_envp = environ;\n"
+       "  for (int i = 0; i < 50 && !up; i++) up = node_up(++port);\n"
+       "  snprintf(cmd, sizeof cmd, \"'%s' --call main --args '(%d 2 0 1 4097)' >/dev/null\", "
+       "cli, port);\n"
+       "  if (!up || system(cmd) != 0) return 2;\n"
+       "  for (int i = 0; i < 5000 && rt_remote_pend < 16777216; i++) usleep(1000);\n"
+       "  if (rt_remote_pend != 16777216) return 3;\n"
+       "  usleep(50000);  /* let the reader take the last header and start to wait */\n"
+       "  return timed_shutdown();\n}\n"
+       "static int stoplisten(void) {\n"
+       "  int port = 32700 + getpid() % 300;\n"
+       "  if (alien_lib_init() != 0) return 1;\n"
+       "  self_touch(); rt_cli_envp = environ; lister = pthread_self(); mode = STOP;\n"
+       "  for (int i = 0; i < 50 && !held; i++) {  /* a taken port ends the actor early */\n"
+       "    spawn_listen(port++);\n"
+       "    for (int j = 0; j < 200 && !held; j++) usleep(1000);\n  }\n"
+       "  return held ? timed_shutdown() : 2;\n}\n"
+       "int main(int argc, char **argv) {\n"
+       "  const char *m = argc > 1 ? argv[1] : \"\";\n"
+       "  cli = argc > 2 ? argv[2] : \"\";\n"
+       "  if (!strcmp(m, \"listenrace\")) return listenrace();\n"
+       "  if (!strcmp(m, \"stoplisten\")) return stoplisten();\n"
+       "  if (!strcmp(m, \"stopflood\")) return stopflood();\n"
+       "  return !strcmp(m, \"detach\") ? down(0) : !strcmp(m, \"exit\") ? down(&up)\n"
+       "       : !strcmp(m, \"trim\") ? trim() : !strcmp(m, \"spawnfail\") ? spawnfail()\n"
+       "       : !strcmp(m, \"downoom\") ? downoom() : 99;\n}\n"))
+
+;; Module whose top level monitors its own actor 8 times and then recurses too deep for a small
+;; stack, so initialization fails there and succeeds on a large one.
+(def- src-retry-lib () -> str
+  (cat "(def blow ((n i64)) -> i64 (if (fx<= n 0) 0 (fx- (fxand n 15) (blow (fx- n 1)))))\n"
+       "(def watch ((n i64)) -> i64 (!actors !net)\n"
+       "  (if (fx<= n 0) 0 (progn (monitor (self)) (watch (fx- n 1)))))\n"
+       "(watch 8)\n(blow 24000)\n"
+       "(def- watch-self ((n i64)) -> i64 (!actors !net) (progn (watch n) 1))\n"
+       "(export-c \"watch_self\" watch-self ((n i64)) -> i64)\n"))
+
+;; C caller of src-retry-lib: two failed inits on a 256 KiB stack, then a good one.
+(def- src-retry-host () -> str
+  (cat "#include <pthread.h>\n#include <stdint.h>\n#include <sys/mman.h>\n"
+       "extern int32_t alien_lib_init(void), alien_lib_thread_detach(void), "
+       "alien_lib_shutdown(void);\n"
+       "extern int64_t watch_self(int64_t);\n"
+       "static void *small(void *rc) { *(int *)rc = alien_lib_init(); return 0; }\n"
+       "int main(void) {\n"
+       "  for (int i = 0; i < 2; i++) {\n"
+       "    pthread_t t; pthread_attr_t a; int rc = 0;\n"
+       "    pthread_attr_init(&a); pthread_attr_setstacksize(&a, 262144);\n"
+       "    pthread_create(&t, &a, small, &rc); pthread_join(t, 0);\n"
+       "    if (rc == 0) return 2;\n"
+       "    for (int j = 0; j < 64; j++)  /* keep the freed perm slabs unmapped */\n"
+       "      mmap(0, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+       "  }\n"
+       "  if (alien_lib_init() != 0) return 3;\n"
+       "  if (watch_self(100) != 1) return 4;\n"
+       "  return alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0 ? 5 : 0;\n}\n"))
+
+;; Run each host mode with the TCP client's path; 77 is the host's own skip.
+(def- run-host-modes ((exe str) (cli str) (modes (list str))) -> i64 (!io !exec)
+  (if (null modes) 0
+    (let* ((r (sys-exec (list "/usr/bin/env" (node-cookie) "timeout" "100" exe (car modes) cli)
+                        "")) (rc (nth 0 r)))
+      (cond
+        ((fx= rc 0) (print (cat "PASS --lib host thread: " (car modes))))
+        ((and (fx= rc 77) (not (strict-no-skip-p)))
+         (print (cat "[SKIP] --lib host thread: " (car modes) ": needs a non-root user")))
+        (t (error (cat "--lib host thread " (car modes) ": rc=" (str rc) " "
+                       (nth 1 r) (nth 2 r)))))
+      (run-host-modes exe cli (cdr modes)))))
+
+;; Build module src as a --lib object, link it with the C caller host and return the program. Extra
+;; link flags ld also make rt_cli_envp and rt_remote_pend visible to the host.
+(def- build-lib ((alien str) (flags (list str)) (td str) (cc str) (ld (list str)) (tc str)
+                (src str) (host str))
+  -> str (!fs !exec)
+  (let ((f (sh/path-join td "life.aln")) (c (sh/path-join td "host.c"))
+        (o (sh/path-join td "life.o")) (exe (sh/path-join td "host")))
+    (write-file f src)
+    (write-file c host)
+    (run-ok (cons alien (append flags (list "--lib" (cat "--lib-tc=" tc) "--file" f
+                                            "--out-obj" o)))
+            (cat "compile --lib-tc=" tc))
+    (if (null ld) nil
+      (run-ok (list "objcopy" "--globalize-symbol=rt_cli_envp"
+                    "--globalize-symbol=rt_remote_pend" o) "objcopy"))
+    (run-ok (append (list cc "-O2" c o "-o" exe "-lpthread" "-lm") ld) "link host")
+    exe))
+
+;; Run every host mode for the default and tc-r15 thread-context modes.
+(def- check-lib-threads ((alien str) (flags (list str)) (td str) (cc str) (tcs (list str)))
+  -> i64 (!io !fs !exec)
+  (if (null tcs) 0
+    (progn
+      (run-host-modes
+        (build-lib alien flags td cc (list "-Wl,--wrap=pthread_create") (car tcs) (src-lib)
+                   (cat (src-host-a) (src-host-b) (src-host-c) (src-host-d) (src-host-e)))
+        (sh/path-join td "client")
+        (list "detach" "exit" "trim" "spawnfail" "downoom" "listenrace" "stoplisten" "stopflood"))
+      (run-host-modes
+        (build-lib alien flags td cc nil (car tcs) (src-retry-lib) (src-retry-host))
+        ""
+        (list "init-retry"))
+      (check-lib-threads alien flags td cc (cdr tcs)))))
+
+;;; Entry point.
+
+;; Build the same programs for AArch64 with IR verification, and run them under qemu when
+;; present.
+(def- check-a64 ((alien str) (flags (list str)) (td str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((f (sh/path-join td "race.aln")) (bin (sh/path-join td "race_a64"))
+        (q (sh/find-qemu-aarch64)))
+    (run-ok (cons alien (append flags (list "--target" "aarch64-linux" "--verify-ir" "--file" f
+                                            "--bin" bin)))
+            "compile aarch64 --verify-ir")
+    (cond
+      (q (let ((out (run-ok (list q bin "--call" "main") "aarch64 pool race")))
+           (if (equal (first-line out) "360") (print "PASS aarch64 pool start race")
+             (error (cat "aarch64 pool race: " out)))))
+      ((strict-no-skip-p)
+       (error "par_actor_lifecycle_test: qemu-aarch64 missing under ALIEN_NO_SKIP=1"))
+      (t (print "[SKIP] par_actor_lifecycle aarch64 run: qemu-aarch64 not found")))
+    0))
+
+;; Run groups (b) to (f) with every flag list of the matrix.
+(def- run-matrix ((alien str) (td str) (cc (? str)) (matrix (list (list str))))
+  -> i64 (!io !fs-ro !fs !exec)
+  (if (null matrix) 0
+    (let ((fl (car matrix)))
+      (print (cat "== " (str fl)))
+      (check-pool-oom (build-elf alien fl td "oom" (src-pool-oom)) 130000 400000 0)
+      (check-pool-race (build-elf alien fl td "race" (src-pool-race)) 20)
+      (check-listen alien fl td)
+      (let ((lf (build-elf alien fl td "listenfail" (src-listen-fail))))
+        (check-listen-nomem lf 130000 142000 0)
+        (check-listen-nothread lf (build-elf alien fl td "watch" (src-listen-watch))
+          (build-elf alien (cons "--acr" fl) td "watch-acr" (src-listen-watch))))
+      (cond
+        ((and cc (null (sh/which "objcopy")))
+         (skip-or-fail "par_actor_lifecycle --lib host threads" "objcopy"))
+        (cc (check-lib-threads alien fl td cc (list "gs" "r15")))
+        (t (skip-or-fail "par_actor_lifecycle --lib host threads" "cc")))
+      (check-a64 alien fl td)
+      (run-matrix alien td cc (cdr matrix)))))
+
+;; Run every group in one private directory.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((alien (sh/path-join (sys-getcwd) "build/alien"))
+        (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+        (flags (cdr (sys-argv))))
+    (sh/with-temp-dir "par-actor-lifecycle-"
+      (lambda ((td str)) -> i64
+        (check-wr-owner td (list "t" "nil"))
+        (run-matrix alien td cc
+          (if (null flags)
+            (list (list "-O1") (list "-O2") (list "-O2" "--gc-size" "65536"))
+            (list flags)))
+        (print "PASS par_actor_lifecycle_test: all checks verified")
+        0))))

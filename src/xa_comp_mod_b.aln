@@ -571,9 +571,7 @@
     (air-x64 (xa-be-x64-compile-jit-sandbox forms0 symalist jitvbase caps))
     (else (error "xa-jit-compile-sandbox: the JIT host runtime carries no architecture marker"))))
 
-;;; ============================================================================
 ;;; x86-64 JIT Link Helpers & Overlapped Demand Compile (xa-jit-compile, xa-jit-compile-demand)
-;;; ============================================================================
 
 ;; The first cell of `symalist` (or nil) whose entry name is a string matching BOTH length mask `lmask` and last-byte
 ;; mod-32 mask `cmask`. Walks the runtime alist in registers without string comparison or hashing while evaluating
@@ -859,9 +857,7 @@
                   (cons w p))))
          (if (eq (car r) 'whole) (xa-jit-x64-from-cmod full symalist jitvbase) (cdr r)))))))
 
-;;; ============================================================================
 ;;; Direct Host Macro Output Module Resolver (Shared by xa_comp_mod_macro)
-;;; ============================================================================
 
 ;; Bind one parameter spec `p` into lexical map `lex` (mirror of `__xam_bind_one`).
 (def xa-umac-fw-bind-one (p lex)
@@ -1102,9 +1098,7 @@
           (cons t ex)))
       (cons t ex))))
 
-;;; ============================================================================
 ;;; Bounded Direct Host Macro Builtins & Hygiene Output Verifier
-;;; ============================================================================
 
 ;; Add `__mg_<id>_*` symbol `x` to `am` when valid (generic `>=` handles bignum ids safely).
 (def- xa-umac-fw-mg-add (x am)
@@ -1393,9 +1387,7 @@
         (xa-umac-syms-in-next (cdr forms) cmap dups csym out)
         (xa-umac-syms-in-walk (cdr forms) cmap dups f nil csym out)))))
 
-;;; ============================================================================
 ;;; Secondary Affine IV & Downward-Counting Loop BCE Dispatch Helpers
-;;; ============================================================================
 
 ;; Pure unsigned `(rem quot st)` for `rd / c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts.
 (def xa-air-opt-loop-semit-udivrem (st rd (c i64) fx)
@@ -1616,9 +1608,7 @@
              (ok (if (null wc) nil (xa-air-opt-loop-all (car wc) (cdr wc) fx))))
         (if (null ok) nil (vec (car ok) (car sm) k (cdr ok)))))))
 
-;;; ============================================================================
 ;;; Single-Pass O(AST + N + G) Self-Tail Guard Partitioning (`xa-air-l-s1-*`)
-;;; ============================================================================
 
 ;; Build `(cons psyms pmap)` from parameter name strings `names` (`O(N)`).
 (def- xa-air-l-s1-build-pmap (names psyms pmap)
@@ -1730,9 +1720,7 @@
      (xa-air-l-s1-part-loop (cdr gs) vmap inv (cons (car gs) var)))
     (t (xa-air-l-s1-part-loop (cdr gs) vmap (cons (car gs) inv) var))))
 
-;;; ----------------------------------------------------------------------------
 ;;; Same-Block Proven-Fixnum `h.fx.sub`/`h.fx.add` CSE Across Calls
-;;; ----------------------------------------------------------------------------
 
 ;; Scan one block's instructions for repeated `(h.fx.sub/add x imm)` across calls, substituting duplicates.
 (def- xa-air-hfx-cse-insts (iv i n vt cimm seen sub chg acc)
@@ -1799,9 +1787,7 @@
                           (if (fx= (map-len sub) 0) bs1 (xa-air-opt-apply-subst-blks bs1 0 (vec-len bs1) sub nil)))))))))
       (xa-air-hfx-cse-fns (cdr fns) (cons nfn acc)))))
 
-;;; ----------------------------------------------------------------------------
 ;;; Cost-Model Profitability & Parameter Unboxing for Closed-World `_rmv` Workers
-;;; ----------------------------------------------------------------------------
 
 ;; True when block `iv[i..n)` contains any hot safepoint call.
 (def- xa-air-rmv-has-call-after-p (iv i n)
@@ -2926,11 +2912,12 @@
 
 ;; Emit shared x86-64 out-of-line slow half `rt_x64_wr_slow(r10=obj) -> r10=0|1` of `rt_w1d_vec_writable` (0 pushes,
 ;; clobbers only r10/r11/RFLAGS; works in both gs: and tc-r15 modes): checks sandbox 0|3, old-gen range, and exclusive
-;; non-frozen LOS slabs (`hdr & 4`, `refcnt == 1`, `freeze_memo == 0`). Outside with-arena, any thread (regular or
-;; pool worker) with an exclusive LOS hit self-heals TC+73936 = 2 for the inline loop fast path (pool scratch
-;; reset/exit clears TC+73936 = 0). When `ar-p` is non-nil (arenas/JIT/--lib), inside with-arena never arms
-;; TC+73936 and accepts vectors carrying the exact active per-activation arena epoch (TC+70112) at `+totb-8`; when
-;; `ar-p` is nil (standalone static executable without `rt_arena_enter`), fails closed whenever arena-base/depth != 0.
+;; non-frozen LOS slabs (`hdr & 4`, `refcnt == 1`, `freeze_memo == 0`). Outside with-arena the slab must also name the
+;; running heap as owner (`[obj-8]` == steal frame TC+69632, else TC), so a leaf another heap lends to a pool task stays
+;; read-only. A regular-thread (`non-main != 2`) exclusive LOS hit self-heals TC+73936 = 2 for the inline loop fast path,
+;; which sees no owner word, so pool workers never arm it. When `ar-p` is non-nil (arenas/JIT/--lib), inside with-arena
+;; never arms TC+73936 and accepts vectors carrying the exact active per-activation arena epoch (TC+70112) at `+totb-8`;
+;; when `ar-p` is nil (standalone static executable without `rt_arena_enter`), fails closed whenever arena-base/depth != 0.
 (def xa-air-m4b-tramp-wr-slow-onto (acc ar-p)
   (if (not ar-p)
     (xa-asm acc
@@ -2947,6 +2934,9 @@
       (mov-rm 10 11 -40) (cmp-ri 10 1) (jcc "ne" ".Lm4b_wrs_no")
       (mov-rm 10 11 0) (shr-ri 10 8) (add-rr 10 11)
       (mov-rm 10 10 0) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_no")
+      (mov-rgs 10 69632) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_own") (mov-rgs 10 0)
+      (label ".Lm4b_wrs_own") (cmp-rm 10 11 -8) (jcc "ne" ".Lm4b_wrs_no")
+      (mov-rgs 10 272) (cmp-ri 10 2) (jcc "e" ".Lm4b_wrs_yes")
       (mov-gsi64 73936 2)
       (label ".Lm4b_wrs_yes") (mov-ri 10 1) (ret)
       (label ".Lm4b_wrs_no") (xor-rr 10 10) (ret))
@@ -2967,6 +2957,9 @@
       (mov-rm 10 10 0) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_no")
       (mov-rgs 10 65488) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_archk")
       (mov-rgs 10 65496) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_archk")
+      (mov-rgs 10 69632) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_own") (mov-rgs 10 0)
+      (label ".Lm4b_wrs_own") (cmp-rm 10 11 -8) (jcc "ne" ".Lm4b_wrs_no")
+      (mov-rgs 10 272) (cmp-ri 10 2) (jcc "e" ".Lm4b_wrs_yes")
       (mov-gsi64 73936 2)
       (label ".Lm4b_wrs_yes") (mov-ri 10 1) (ret)
       (label ".Lm4b_wrs_no") (xor-rr 10 10) (ret)

@@ -185,17 +185,14 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
     MiB that healthy actors need. The empty-mailbox test counts the messages waiting in the mailbox (the
     quantity `ALIEN_ACR_MAX_MBOX` bounds). A message that an actor has already scanned and set aside during
     a selective receive is decoded into that actor's heap and its wire node is freed, so it no longer holds
-    any connection bytes and is not counted. The per-connection counter lives in a 255-slot table with a
-    13-bit generation, inherited from the shared transport. Each inbound connection prefers a slot with no
-    bytes still charged by an earlier connection; only when every free slot still has charged bytes is one
-    reused with a new generation, as the stock claim does, so connections that leave unread messages behind
-    never lock out new ones. If a slot is reused while an old message stays unread across 8,192 later reuses
-    of that slot, a late free of that message can undercount that one connection's counter, so its real
-    pending bytes can then exceed 16 MiB by that message's size; the global pending-byte budget (256 MiB, or
-    288 MiB) stays exact and unaffected. Only capacity overflow (message cap, byte budget, or a full mailbox
-    at delivery) is counted (`acr_node_ovf_drops`). The reader never sleeps and never closes the shared peer
-    connection (the former up to 2 s `nanosleep` retry, the 30 s reservation wait, and the teardown are
-    gone), so other actors behind the same link keep receiving in order.
+    any connection bytes and is not counted. Each inbound connection has its own exact counter, shared with
+    the stock transport. A counter is reused only after its connection has closed and every message it
+    queued is freed, so unread messages left behind by closed connections neither count against a new one
+    nor lock it out: past 255 counters, further ones come from a 1 MiB table mapped on first need. A
+    connection is refused only when that table cannot be mapped. Only capacity overflow (message cap, byte
+    budget, or a full mailbox at delivery) is counted (`acr_node_ovf_drops`). The reader never sleeps and
+    never closes the shared peer connection (the former up to 2 s `nanosleep` retry, the 30 s reservation
+    wait, and the teardown are gone), so other actors behind the same link keep receiving in order.
   - **Incarnation epochs:** after `node-listen`, the 32-bit pid node field is `(creation << 16) | node id`.
     The creation (1..65535) is drawn from `getrandom`, with a clock, pid, and counter fallback, and always
     differs from any earlier listener's creation in the same process. Peers learn it from HELLO, and node

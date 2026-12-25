@@ -759,7 +759,7 @@ Every `--lib` artifact exports 6 core lifecycle functions on all targets, plus 1
 uint32_t    <pfx>alien_abi_version(void);       /* Returns 1 */
 int32_t     <pfx>alien_lib_init(void);          /* 0 = ok, -1 = failed (transient OOM/stack-overflow retries; permanent errors latch) */
 int32_t     <pfx>alien_lib_thread_detach(void); /* 0 = ok, -1 = busy (reentrant/handles/ext-bytes) or TLS error */
-int64_t     <pfx>alien_lib_thread_trim(void);   /* Idle/memory-pressure trim: >= 0 advised bytes, -1 uninit/active/OOM (0 idle no-op on Win64) */
+int64_t     <pfx>alien_lib_thread_trim(void);   /* Idle/memory-pressure trim: >= 0 advised bytes, -1 uninit/active/taken FFI handle/OOM (0 idle no-op on Win64) */
 int32_t     <pfx>alien_lib_shutdown(void);      /* 0 = ok, -1 = active attached threads remain */
 const char *<pfx>alien_last_error(void);        /* Thread-local UTF-8 message or NULL */
 
@@ -833,7 +833,7 @@ The POSIX lifecycle details below apply to Linux and Apple. Win64 uses Windows T
   - Preserves `alien_last_error()` on successful calls; if an internal GC allocation fails, returns `-1` and records an OOM message.
   - Immediate next-trim probes fire on direct drops of LOS, `>= 64 KiB` old-gen, `>= 64 KiB` actor `sbin`, or `ext-bytes` roots backed by `>= 64 KiB`/LOS strings (with a different backing), and on `>= 64 KiB` map/vec shrinks (`>= 2048` map entries or `>= 8192` vec elements).
   - Wrapping a dropped value in a retaining cons is a 0-GC no-op; other pointer-bearing container drops and `< 64 KiB` old-gen leaf drops mark the thread dirty without resetting backoff (up to every 32 trims until a profitable probe, major GC, or threshold allocation resets it).
-  - Returns advised bytes `>= 0`, or `-1` if uninitialized, active/reentrant, or OOM. On Win64, returns `-1` if uninitialized or active and `0` when idle.
+  - Returns advised bytes `>= 0`, or `-1` if uninitialized, active/reentrant, holding a taken FFI handle, or OOM. On Win64, returns `-1` if uninitialized or active and `0` when idle.
 - **Host quiescence & `dlclose` contract:**
   - Before `<pfx>alien_lib_shutdown()` or `dlclose()`, the host **must quiesce** all concurrent calls into the library and join worker threads or call `<pfx>alien_lib_thread_detach()` on every calling thread.
   - `<pfx>alien_lib_shutdown()` returns `-1` (`EBUSY`) if any attached thread remains; otherwise it deletes `pthread_key_t`, unmaps permanent slabs, and destroys Darwin futex mutexes/condvars with zero leaks across `dlopen`/`dlclose` cycles.

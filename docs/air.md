@@ -211,7 +211,7 @@ Every target uses the same tagged-word model.
   The transfer image holds one reference per distinct leaf; receivers register their own holds before
   dropping the image. Major GC marks live holds and releases the others. These leaves can never be reused in
   place by FBIP. Capped receivers instead copy them into their own heap so they remain charged to the cap.
-- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/air/rt/xa_air_rt_core.aln#L326) and [`rt_rem_slot`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L256) both skip tags 0 and 7).
+- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/air/rt/xa_air_rt_core.aln#L326) and [`rt_rem_slot`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L252) both skip tags 0 and 7).
 
 ### 4.1 Representation types
 
@@ -576,7 +576,7 @@ Capabilities (§5.6) are tracked as a separate mask.
 - The AIR verifier re-checks caps containment after optimization **in addition to** the source checkers and the runtime mask in the TC `caps-mask` slot. A violation reports the `(src ID)` location as a normal compile error.
 - [`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return)/[`return-val`](language-guide.md#conditionals-branching--non-local-return-catch-return) is dynamically scoped across functions.
   - `h.catch.enter` opens a region whose handler is entered from abnormal edges (§3.3): every call in the region and any enclosed `h.catch-ret`.
-  - An unenclosed `h.catch-ret` is a `noreturn` terminator that jumps to [`rt_unwind_return`](../src/be/a64/xa_be_a64_prog_a.aln#L512) through TC `catch-top`. The handler edge is a safepoint with `move` and `hp` effects, because unwinding also unwinds arenas ([`rt_arena_unwind_to`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L312)).
+  - An unenclosed `h.catch-ret` is a `noreturn` terminator that jumps to [`rt_unwind_return`](../src/be/a64/xa_be_a64_prog_a.aln#L512) through TC `catch-top`. The handler edge is a safepoint with `move` and `hp` effects, because unwinding also unwinds arenas ([`rt_arena_unwind_to`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L308)).
   - Catch regions and `h.catch-ret` forward **multiple values** (`h.catch-ret` rewrites `mv-marker` to the target record's `sp`, and a tail-position catch adjusts `mv-marker` to the caller's post-return `sp`).
 - At region entry the catch frame saves **every callee-saved register** (root registers into GC slots, `rawsave`/`fpsave` into the raw area) and restores them on the handler edge, because unwound callees may have clobbered them without running their epilogues. Values live into the handler are spilled the same way: `val`s to GC slots, raw and float values to the raw area.
 - `hp`/`hl` are never restored from the catch record; the sandbox unwinder restores the lowered `hl`.
@@ -591,13 +591,13 @@ Capabilities (§5.6) are tracked as a separate mask.
 
 ### 6.1 Safepoints
 
-- **A safepoint is any op that may move or free objects or write hp/hl**: `l.alloc` slow paths, calls to routines that may GC, arena exit ([`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1097) evacuates and resets the heap pointer without a GC on the common young-fitting path, and may run a fail-open Path-B minor GC on outermost grown-nursery shrink or nursery-full fallback), [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), and sandbox entry/exit.
+- **A safepoint is any op that may move or free objects or write hp/hl**: `l.alloc` slow paths, calls to routines that may GC, arena exit ([`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1093) evacuates and resets the heap pointer without a GC on the common young-fitting path, and may run a fail-open Path-B minor GC on outermost grown-nursery shrink or nursery-full fallback), [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), and sandbox entry/exit.
 - **Arena exit** takes **all** result values `(v0..v(k-1) -> v0'..v(k-1)')` without relying on the dynamic
   `mv-marker`, so exact multiple values work inside
   [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena). It kills every other `val` defined
   inside the arena region, and no load (including token-free `l.load.imm`) may move across an arena exit or
   unwind edge. For single-value exits (`k == 1`),
-  [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1097) rewinds immediately on non-arena results or
+  [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1093) rewinds immediately on non-arena results or
   calls `rt_w1s_arena_exit_evac`, whose nursery-compacting evacuation (`rt_w1s_arena_evac_nur`) lays out the
   compacted return graph parents-first (reverse of bump allocation order) and defensively aborts to old-gen
   `rt_w1s_arena_evac_val` whenever it encounters any HAMT map (`hdr == 6312`), returning `2` on a root hit
@@ -702,7 +702,7 @@ The register allocator and frame builder implement R1-R4; the front end never th
 ### 6.4 Write barrier
 
 - The language is immutable, so barriers are needed only for in-place stores (FBIP self-stores, runtime routines) and non-young initialisation (§6.3). Lowered user code emits none.
-- `l.store.wb obj OFF v` lowers to the [`rt_rem_slot`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L256) barrier: store, set the arena dirty bit if needed (this check runs **before** the slot-in-nursery test), then record the slot address if `obj` is outside the nursery and `v` is a nursery pointer.
+- `l.store.wb obj OFF v` lowers to the [`rt_rem_slot`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L252) barrier: store, set the arena dirty bit if needed (this check runs **before** the slot-in-nursery test), then record the slot address if `obj` is outside the nursery and `v` is a nursery pointer.
 - It is elided only when `v` is known not to be a heap pointer, or when `obj` is `young` (which already
   excludes arena boundaries). Packed vector sets write only raw scalar lanes, which the GC does not trace,
   so they can also reuse writable old objects without a barrier. A flat `!vec` set reuses a vector in the
@@ -854,7 +854,7 @@ Instruction selection runs **before** register allocation and produces target MI
 - **`reserved`:** reload/cycle/veneer temps
 
 - At a safepoint or call, live `val`s are in `root` registers or GC slots, and live raws in `rawsave`/`fpsave` or the raw area (except across a cold safepoint, an `l.alloc` or on x86-64 and AArch64 a call in a `cold` block, whose slow path spills and reloads live caller-saved registers per the RA save plan; §6.3). Spill slots are typed and recycled; 16-byte SIMD raw slots are tracked separately. SIMD values always spill around calls (only the low 64 bits of AArch64 `d8..d15` are callee-saved).
-- Before `h.arena.exit`, the scrub plan zeroes every dead GC slot and root register that may hold an arena pointer (Section 6.1). The TC `mv-roots` are scanned by every collection but never cleared after a receive, so [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1097) resets them to `nil` before it can rewind the heap over the region.
+- Before `h.arena.exit`, the scrub plan zeroes every dead GC slot and root register that may hold an arena pointer (Section 6.1). The TC `mv-roots` are scanned by every collection but never cleared after a receive, so [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1093) resets them to `nil` before it can rewind the heap over the region.
 - **Loop-weighted spill costs and eviction:** every operand, block parameter and edge-copy end of a vreg
   costs its block's weight ([`xa-air-ra-compute-weights-tgt`](../src/air/xa_air_ra_alloc.aln#L963)): 1 in a
   cold block, else `10^(min(d, 4) + 1)` at natural-loop nesting depth `d`
@@ -1053,14 +1053,14 @@ Plain accesses are unordered between threads (like C11 relaxed, but with no tear
   6. refcount decrement → acq_rel before free
   7. `lock` ops used as full fences near futex wait/wake → RMW + `fence.sc`
   8. symbol interning: inserts run under [`rt_sym_lock`](../src/be/a64/xa_be_a64_prog_a.aln#L178) while lookups read the table lock-free -> `store.rel` publish and `load.acq` reads (never `load.vol`, which does not guarantee optimizer dependency preservation)
-  9. perm-heap objects ([`rt_perm_alloc`](../src/air/rt/xa_air_rt_w2_par_lock.aln#L31), frozen
+  9. perm-heap objects ([`rt_perm_alloc`](../src/air/rt/xa_air_rt_w2_par_lock.aln#L30), frozen
      [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes) arguments, a top-level `--jit-aln`
-     unit's constants frozen via [`rt_w2s_freeze_chain_gc`](../src/xa_air_rt_w2_sb.aln#L715) on first
-     [`rt_w2p_enter_multicore`](../src/air/rt/xa_air_rt_w2_par_lock.aln#L56) or via
-     [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L725) when already multicore) published to other
+     unit's constants frozen via [`rt_w2s_freeze_chain_gc`](../src/xa_air_rt_w2_sb.aln#L706) on first
+     [`rt_w2p_enter_multicore`](../src/air/rt/xa_air_rt_w2_par_lock.aln#L55) or via
+     [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L716) when already multicore) published to other
      threads -> release/acquire
   10. JIT code handed to another thread: the consumer runs `isb` (or `membarrier` SYNC_CORE) before executing it
-  11. error/sandbox lock release ([`rt_sb_unlock_locks`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L32)) unlocks [`rt_perm_lock`](../src/be/a64/xa_be_a64_prog_a.aln#L178), `rt_sym_lock` and both pool locks -> `store.rel`, and pool scratch-heap publication is ordered the same way
+  11. error/sandbox lock release ([`rt_sb_unlock_locks`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L28)) unlocks [`rt_perm_lock`](../src/be/a64/xa_be_a64_prog_a.aln#L178), `rt_sym_lock` and the pool locks (`TC+432` bits) -> `store.rel`, and pool scratch-heap publication is ordered the same way
 - JIT on AArch64: after writing code, `dc cvau` / `dsb ish` / `ic ivau` / `dsb ish` / `isb` over the range (line sizes from `CTR_EL0`, `l.icache.flush`), then the W^X `mprotect`.
 
 ---
@@ -2216,9 +2216,12 @@ Slot names and offsets are defined by `xa-air-tc-slot-info` in `src/air/xa_air.a
   by `rt_x64_wr_slow` on a verified regular-thread exclusive LOS hit when `arena-base == 0`,
   `arena-depth == 0`, `sandbox in {0, 3}`, and `non-main != 2`). Paired with object header bit 1 (`2`,
   combined with LOS bit 2 = `4` as `6`) on exclusively owned regular-thread packed-vector LOS slabs
-  (`rt_w1s_worker_slab_alloc`, cleared with `store-rel` before any refcount increment, exclusive hold
-  transfer, or freeze in `rt_w2p_xfer_pack_opt`, `rt_w2p_xf_val_slow`, `rt_w2p_sbin_register_tc`, and
-  `rt_w1s_freeze_xf_leaf`, and masked off perm/heap copies via `and hdr -7`). Hot `-O2` loop-bearing x86-64
+  (`rt_w1s_worker_slab_alloc`, cleared by a single CAS in `rt_w2p_los_share` before any refcount increment
+  or exclusive hold transfer in `rt_w2p_xfer_pack_opt`, `rt_w2p_xf_val_slow`, and
+  `rt_w2p_sbin_register_tc`, or with `store-rel` on freeze in `rt_w1s_freeze_xf_leaf`, and masked off
+  perm/heap copies via `and hdr -7`). Outside `with-arena`, `rt_x64_wr_slow` and the portable
+  `rt_w1d_vec_writable` also require the slab owner word (`m+40`) to equal the steal frame in `TC+69632`,
+  or the `TC` when it is `0`; `rt_w1s_los_reg` and a sole-hold adoption set it. Hot `-O2` loop-bearing x86-64
   `l.vec.writable` probes test `TC[73936] & [obj]` inline before falling through to `rt_x64_wr_slow`.
 - **`--lib` runtime transient init-error slot (raw TC offset):** 73984 (non-spoofable per-TC canonical
   transient message pointer `val->i64 msg`, cleared to `0` before every `rt_lib_run_init_on_tc` /

@@ -1,4 +1,3 @@
-;;; ============================================================================
 ;;; xa_air_rt_w1_data.aln - M4b Wave 1 Data Structures, Slices, Packed Vecs,
 ;;;                         Bytes & SHA-256/HMAC-SHA256 in Alien-S v2
 ;;;
@@ -9,11 +8,8 @@
 ;;; Exports:
 ;;;   (xa-air-rt-w1d-data)     -> list of Alien-S v2 (data ...) forms
 ;;;   (xa-air-rt-w1d-routines) -> list of Alien-S v2 (routine ...) forms
-;;; ============================================================================
 
-;;; ----------------------------------------------------------------------------
 ;;; Stage-0 Static Template Substituter (zero quasiquote codegen bloat)
-;;; ----------------------------------------------------------------------------
 
 ;; Look up `key` in parallel lists `keys`/`vals`, returning `(t . val)` or `nil`.
 (def- xa-air-rt-tmpl-lookup (key keys vals)
@@ -79,9 +75,7 @@
 ;; Direct 4-hole template substitution avoiding `(list ...)` allocation at the call site.
 (def xa-air-rt-tmpl-s4 (tmpl keys v0 v1 v2 v3) (xa-air-rt-tmpl-subst tmpl keys (list v0 v1 v2 v3)))
 
-;;; ----------------------------------------------------------------------------
 ;;; Stage-0 Static Table Builders (pure tail-recursive helpers)
-;;; ----------------------------------------------------------------------------
 
 ;; Builds the raw byte table of 256 pre-allocated 1-byte Alien string heap objects (255..0)
 ;; so rt_d_byte_strs serves zero-allocation single-byte strings for byte and slice indexing.
@@ -326,9 +320,7 @@
 (def xa-air-rt-w1d-concat-rev (rparts acc)
   (if (null rparts) acc (xa-air-rt-w1d-concat-rev (cdr rparts) (xa-append-fast (car rparts) acc))))
 
-;;; ----------------------------------------------------------------------------
 ;;; Public Export 1: Wave 1 Static Data Forms
-;;; ----------------------------------------------------------------------------
 
 ;; Exports Wave 1 Data static (data ...) forms: canonical empty HAMT map, 256 single-byte strings,
 ;; Static string/error/format messages shared by `xa-air-rt-w1d-data` and lazy MIR data selection.
@@ -359,9 +351,7 @@
             (xa-air-rt-w1d-blake2b-data) (xa-air-rt-w1d-sha1-data)
             (xa-air-rt-w1d-hmac-data) (xa-air-rt-w1d-modexp-data) (xa-air-rt-w1d-siv-data)))))
 
-;;; ----------------------------------------------------------------------------
 ;;; Routines Group A: Shared Errors, Nursery Check & Numeric/Index Helpers
-;;; ----------------------------------------------------------------------------
 
 ;; Table-driven builder for Group A error traps and val-returning noreturn error trampolines.
 (def- xa-air-rt-w1d-err-build-loop (specs acc)
@@ -480,6 +470,9 @@
       ($x8
         (ns (tc-load nursery-start) ab (tc-load arena-base) lo (if (u< ns ab) ab ns) ne (tc-load nursery-end))
         (ret (if (and (u>= obj lo) (u< obj ne)) 1 0))))
+    ;; A LOS slab outside with-arena is writable only by its owner heap (m+40): the active
+    ;; steal frame (TC+69632), else the TC. A leaf borrowed as a pool task input never matches,
+    ;; even on the submitter while it steals.
     (routine "rt_w1d_vec_writable" ((obj i64)) -> (i64)
       (attrs noguard wasm-unchecked)
       (impl
@@ -489,7 +482,7 @@
                  (lo i64 (select (u< ns ab) ab ns)) (ne i64 (tc-load nursery-end)))
             (if (u< (- obj lo) (- ne lo)) (ret 1))
             (impl (wasm32 (progn)) (portable (let ((sb i64 (tc-load sandbox))) (if (and (!= sb 0) (!= sb 3)) (ret 0)))))
-            (let ((p ptr (i64->ptr obj)) (os i64 (tc-load old-start)))
+            (let ((p ptr (i64->ptr obj)) (os i64 (tc-load old-start)) (na i64 (or ab (tc-load arena-depth))))
               (if (u>= (- obj os) (- (tc-load old-bump) os))
                 (impl
                   (wasm32 (ret 0))
@@ -498,8 +491,12 @@
                     (let ((h0 i64 (load i64 p 0)))
                       (if (or (== (and h0 4) 0) (!= (load-acq i64 p -40) 1)
                               (!= (load i64 (i64->ptr (+ obj (shr h0 8))) 0) 0))
-                        (ret 0))))))
-              (if (== (or ab (tc-load arena-depth)) 0) (ret 1))
+                        (ret 0))
+                      (if (== na 0)
+                        (let* ((tc i64 (tc-load base))
+                               (sv i64 (load i64 (i64->ptr (+ tc 69632)) 0)))
+                          (if (!= (load-acq i64 p -8) (if (== sv 0) tc sv)) (ret 0))))))))
+              (if (== na 0) (ret 1))
               (let ((ep i64 (tc-load arena-epoch)))
                 (if (== ep 0) (ret 0))
                 (let* ((hdr i64 (load i64 p 0)) (totb i64 (shr hdr 8))
@@ -521,9 +518,11 @@
                 (wasm32 (ret 0))
                 (portable
                   (if (!= (and obj 4095) 48) (ret 0))
-                  (let* ((p ptr (i64->ptr obj)) (h0 i64 (load i64 p 0)))
+                  (let* ((p ptr (i64->ptr obj)) (h0 i64 (load i64 p 0)) (tc i64 (tc-load base))
+                         (sv i64 (load i64 (i64->ptr (+ tc 69632)) 0)))
                     (ret (if (and (!= (and h0 4) 0) (== (load-acq i64 p -40) 1)
-                                  (== (load i64 (i64->ptr (+ obj (shr h0 8))) 0) 0)) 1 0))))))))))
+                                  (== (load i64 (i64->ptr (+ obj (shr h0 8))) 0) 0)
+                                  (== (load-acq i64 p -8) (if (== sv 0) tc sv))) 1 0))))))))))
     (routine "rt_w1d_arena_epoch_get" () -> (i64)
       (attrs noguard wasm-unchecked)
       (impl
@@ -731,9 +730,7 @@
 (def- xa-air-rt-w1d-helper-routines-lazy ()
   (xa-air-rt-w1d-helper-with (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-helper-part-02) 'w2p nil nil)))
 
-;;; ----------------------------------------------------------------------------
 ;;; Public Export 2: Wave 1 Routines
-;;; ----------------------------------------------------------------------------
 
 ;; Builds the 512-bit EVEX AVX-512 fast-path branch for float `xa-air-rt-w1d-x64-ew-routine` kernels (`f64`/`f32`, `w=32`).
 ;; Runs a 4x 64B/iter (256B/iter) ZMM main loop, a 1x 64B ZMM tail (0..3), and leaves the 0..1 YMM tail count in `k`.
@@ -1576,9 +1573,7 @@
       (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-simd-mask-f64-raw) 'w1d (xa-air-rt-w1d-bytes-ntbl) nil)
       (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-x64-simd-extra-raw) 'w2p nil nil))))
 
-;;; ----------------------------------------------------------------------------
 ;;; f64 beam blocks: f64-beam-reset / f64-beam-merge / f64-beam-pop / f64-beam-sort
-;;; ----------------------------------------------------------------------------
 ;;; A beam block at lane b of an f64-vec holds k (lane b), the candidate count cn (b+1) and capacity ccap (b+2), the
 ;;; result count rn (b+3), then k result pairs (key, payload) at b+4 whose first rn form a max-heap (worst result on
 ;;; top; the other entries are (1e300, -1) sentinels) and ccap candidate pairs at b+4+2k forming a min-heap: the

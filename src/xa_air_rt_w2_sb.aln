@@ -1,4 +1,3 @@
-;;; ============================================================================
 ;;; xa_air_rt_w2_sb.aln -- M4b Wave 2 Sandbox, Fuel, Seccomp & W^X JIT
 ;;;                        in Alien-S v2 (x86-64 & AArch64 Portable)
 ;;;
@@ -11,9 +10,7 @@
 ;;;   (xa-air-rt-w2s-data)     -> list of Alien-S v2 (data ...) forms
 ;;;   (xa-air-rt-w2s-routines) -> list of Alien-S v2 (routine ...) forms
 ;;;
-;;; ----------------------------------------------------------------------------
 ;;; Cross-Architecture Trampoline & Unwind Contract (xa_comp_mod.aln & xa_be_a64.aln)
-;;; ----------------------------------------------------------------------------
 ;;; 1. rt_jit_invoke_tramp(entry_ptr i64, argc i64, argv_ptr i64,
 ;;;                        sb_mode i64, fuel i64, mem_limit i64, caps_mask i64) -> (val)
 ;;;    - ABI (fixed-arity 7):
@@ -66,11 +63,9 @@
 ;;;    - rt_ux_fd_lock    : 8B spinlock word (shared with w1_sys, TC+432 bit 16)
 ;;;    - rt_pool_fut_lock : 8B spinlock word (shared with w2_par, TC+432 bit 32)
 ;;;    - rt_peer_lock     : 8B spinlock word (shared with w2_par, TC+432 bit 64)
-;;; ============================================================================
+;;;    - rt_pool_lock     : 8B spinlock word (shared with w2_par, TC+432 bit 128)
 
-;;; ----------------------------------------------------------------------------
 ;;; Stage-0 Helpers (xa-air-rt-w2s-*)
-;;; ----------------------------------------------------------------------------
 
 ;; Tail-recursively flattens reversed routine-group lists while preserving routine order.
 (def- xa-air-rt-w2s-concat-rev (rev-lists acc)
@@ -79,9 +74,7 @@
     (xa-air-rt-w2s-concat-rev (cdr rev-lists)
       (xa-obj-wasm-bs (reverse (car rev-lists)) acc))))
 
-;;; ----------------------------------------------------------------------------
 ;;; Public Export 1: Wave 2 Sandbox Static Data Forms
-;;; ----------------------------------------------------------------------------
 
 ;; Public export returning Wave 2 Sandbox static (data ...) forms: fuel/mem/stack/capability traps,
 ;; isolated-sandbox diagnostics, worker exec flags, and ok/err result tags.
@@ -99,9 +92,7 @@
 (data "rt_d_w2s_jit_cache" "bytes" (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))))
       reverse)))
 
-;;; ----------------------------------------------------------------------------
 ;;; Group 5: Self-Contained Bounded Wire Codec for Isolated Sandbox IPC
-;;; ----------------------------------------------------------------------------
 
 ;; Compact Wave 2 isolate codec routines (part 1).
 (def- xa-air-rt-w2s-ic-g-1 ()
@@ -818,9 +809,7 @@
 (def- xa-air-rt-w2s-qs-prefault-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w2s-qsp-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
-;;; ----------------------------------------------------------------------------
 ;;; Public Export 2: Wave 2 Sandbox Routine Forms
-;;; ----------------------------------------------------------------------------
 
 ;; Public export concatenating all Wave 2 Sandbox Alien-S v2 routine groups for AIR runtime assembly (eagerly expanded).
 (def xa-air-rt-w2s-routines ()

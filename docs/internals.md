@@ -67,7 +67,7 @@ The compiler source is organized into **271 modular `.aln` files** (251 core mod
   - **Responsibility:** AIR-H / AIR-L data structures, op/type/effect/trap tables (`call.ext`/`call.ext.raw`), 10-bit capability mask (`0..1023`), header kinds and TC slots, parser, canonical printer, verifier
 - **n/a:**
   - **Module:** [`src/air/xa_air_lower.aln`](../src/air/xa_air_lower.aln)
-  - **Responsibility:** AST -> AIR-H lowering (continuation machine), closed-world `def-` guard elision and the unboxed `f64` internal calling convention, `(pvec T)`, struct and ADT guards, [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1053) classification, interprocedural effect fixpoint, and AIR-H -> AIR-L legalization (including vector shape facts)
+  - **Responsibility:** AST -> AIR-H lowering (continuation machine), closed-world `def-` guard elision and the unboxed `f64` internal calling convention, `(pvec T)`, struct and ADT guards, [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1055) classification, interprocedural effect fixpoint, and AIR-H -> AIR-L legalization (including vector shape facts)
 - **n/a:**
   - **Module:** [`src/comp/xa_ffi_abi.aln`](../src/comp/xa_ffi_abi.aln)
   - **Responsibility:** `(export-c ...)` / `(extern-c ...)` parsing, closed v1 FFI type and ABI validation, `--lib-prefix` collision checks, and deterministic C99/C++ `--emit-header` generation
@@ -815,7 +815,7 @@ Alien has no mutable variables and no mutable globals. Because user values are s
   - When deep-copying into the perm heap (AOT `--gc-size 65536` fallback or JIT constant freezing), [`rt_w1s_freeze_val_nolock`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L1725) walks graphs iteratively with an explicit worklist in O(1) native stack.
 - A top-level `--jit-aln` unit builds its quote and bigint constants in the main heap at init;
   if the process is already multicore (parallel compile),
-  [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L725) freezes them into the perm heap before
+  [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L716) freezes them into the perm heap before
   top-level forms run, and otherwise the first `rt_w2p_enter_multicore` freezes them followed by one forced
   major GC (with `xa-try`'s `sandbox == 3` temporarily cleared across freeze and GC) so no actor, pool
   worker, or future can hold a constant that a main-thread GC moves.
@@ -850,9 +850,9 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 - **Main thread**: demand-paged **`32 MiB`** nursery (backed by an adaptive old generation via Cheney
   copying collection; `--gc-size` overrides it). Once the init prefix retires, the program allocates in a
   **soft `1 MiB` young space** at its base
-  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1830)) that each minor collection reuses
+  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1833)) that each minor collection reuses
   while survivors stay few, so a program with a small live set keeps a small resident set.
-  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1843) grows it after a costly
+  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1846) grows it after a costly
   collection: `4*surv + 6*stk >= cur` (heap survival `>= 1/4` of `cur`, or main stack bytes / 8 `>= 1/6`)
   doubles `cur`, jumping to the whole nursery only after proven sustained multi-collection survival (either
   no temporary lift with `cur >= 2 MiB`, `surv >= cur/4`, prior old live `prev_gl >= 512 KiB`, and either
@@ -867,8 +867,8 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   so repeated medium-buffer loops avoid GC churn without overshooting to `nursery-size`). Programs whose
   startup prefaults the nursery (compiler-sized static quote images of 64Ki+ cells, a large init program,
   or 4+ MiB of constants) prefault growth in a background helper
-  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1913)); on Linux x86-64/AArch64, bulk
-  virgin-page write population in [`rt_w1s_thp_hint`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L414)
+  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1916)); on Linux x86-64/AArch64, bulk
+  virgin-page write population in [`rt_w1s_thp_hint`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L410)
   inward-aligns to page granularity (4 KiB x86-64, 16 KiB AArch64) and honors `ALIEN_NO_PREFAULT=1` in O(1)
   via `rt_slab_pool+128` in static binaries (`--lib` objects do not read `ALIEN_NO_PREFAULT`). A compile run
   (`--out-elf` or `--out-elf-hex`, [`rt_w1s_compile_run_p`](../src/xa_air_rt_w1_sys.aln#L639)) starts with
@@ -889,7 +889,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   (`128 KiB..128 MiB`, strictly guarded by `m[16] == 0` so `SHARED_BIN` subtag-144 slabs are never pooled)
   are metadata-scrubbed and returned to a thread-safe bounded process reuse pool
   ([`rt_slab_pool`](../src/be/a64/xa_be_a64_prog_a.aln#L178) /
-  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1281): normal cap of 256 slabs /
+  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1278): normal cap of 256 slabs /
   `<= 72 MiB` single-threaded (and `--lib`/Apple), mixed cap `<= 128 MiB` when holding at most one oversized
   slab in `(36 MiB, 128 MiB]` with normal slabs always `<= 72 MiB`, or 256 slabs / `<= 193 MiB` static
   multicore when `rt_pool_nworkers > 0` (still capped at one oversized slab); supporting best-fit
@@ -911,7 +911,9 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   2 MiB-aligned Linux VMAs (x86-64 and AArch64) above `8 MiB + 16 KiB` with interior object-bounded
   `MADV_HUGEPAGE`, exact-object batched `MADV_POPULATE_WRITE` on fresh Linux x86-64/AArch64 regular-thread
   packed vectors `<= 68 MiB`, OS-zero elision on fresh `mmap`, header bit 1 + fail-closed `TC+73936` inline
-  FBIP writability checks, adaptive `max(24 MiB, (old_live + surviving_los) / 2)` / 128-slab major-GC
+  FBIP writability checks backed by an owner word at `m+40` (the `TC`, or the steal frame in `TC+69632`,
+  that alone holds the slab; `rt_w2p_los_share` clears it before a second hold exists, so a leaf borrowed as
+  a pool task input is copied on write, never updated in place), adaptive `max(24 MiB, (old_live + surviving_los) / 2)` / 128-slab major-GC
   pressure where
   `surviving_los = max(0, TC[69992] - TC[69704])` trading up to half of surviving LOS in dead slabs for
   fewer major GCs, and one non-fatal zero-mmap LOS-only sweep retry on `mmap` OOM for both regular threads
@@ -955,12 +957,12 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   and slices avoid copying large payloads. Only a collection drops a thread's holds on the binaries and
   future results it no longer references, and a thread that takes holds from off-heap images (task results,
   mailbox messages, spawn arguments) may allocate too little to ever collect. So before taking new holds,
-  [`rt_w2p_hold_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L201) runs a major collection once the
+  [`rt_w2p_hold_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L204) runs a major collection once the
   holds registered since the last sweep reach an adaptive 48-128 MiB (the bytes live after the last
   collection, clamped to that range) or 192 mappings. The mapping limit stays below the slab pool's 256-slab
   cap, so one sweep returns every dead slab for reuse. Heaps with a nursery under 1 MiB (`--gc-size 65536`)
   keep fixed limits of 128 MiB and 256 mappings.
-  [`rt_w2p_fut_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L199), which every future creation
+  [`rt_w2p_fut_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L202), which every future creation
   (stock and `--acr`) also runs, collects once the weak future table holds 64 entries and twice the
   survivors of its last major sweep. Tier-1 sandboxes skip both collections and only free the result images
   earlier sweeps deferred.
@@ -986,7 +988,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 
 - Symbol interning ([`rt_intern_buf`](../src/air/rt/xa_air_rt_core_str.aln#L260)) uses a **lock-free read-only hash table** (`65,536` native / `16,384` Wasm32 buckets) with **8-byte SWAR ASCII-lowercase** comparison and keyed `wymix` hashing ([`rt_hash_seed`](../src/be/a64/xa_be_a64_prog_a.aln#L178)).
   - Inserts run under `rt_sym_lock` and publish with release stores, so lock-free lookups on AArch64 see fully initialized symbols ([AIR §8](air.md#8-memory-model-and-atomics)).
-- Symbols interned into the young heap mark their bucket in a **young-symbol bitmap** after the table ([`rt_w2p_sym_young`](../src/air/rt/xa_air_rt_w2_par.aln#L1036)), so minor GC sweeps only marked buckets ([`rt_w2p_sym_sweep_table`](../src/air/rt/xa_air_rt_w2_par.aln#L1051)); major GC walks the whole table.
+- Symbols interned into the young heap mark their bucket in a **young-symbol bitmap** after the table ([`rt_w2p_sym_young`](../src/air/rt/xa_air_rt_w2_par.aln#L1046)), so minor GC sweeps only marked buckets ([`rt_w2p_sym_sweep_table`](../src/air/rt/xa_air_rt_w2_par.aln#L1061)); major GC walks the whole table.
 - Remote actor wire decoding enforces an **8 MiB remote-symbol quota** so untrusted or malformed peers cannot exhaust symbol table memory.
 
 ### Nestable `xa-try` Runtime Internals
@@ -1013,7 +1015,7 @@ Pure-by-default semantics unlock **zero-copy borrowed fork-join parallelism**:
 - Caller scratch-heap swap + [`with-arena`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) frame isolation keep worker allocations isolated while returning results cleanly to the caller.
 - Traps in parallel workers are reconciled with **deterministic lowest-index trap capture**.
 - **Per-context task output arenas**: each pool worker owns an open chunk in its thread context. The L0
-  stealing caller uses one in its scratch block. [`rt_w2p_poa_alloc`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L175)
+  stealing caller uses one in its scratch block. [`rt_w2p_poa_alloc`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L174)
   rounds each request including headers to 64 bytes. When it needs a new chunk, it requests 64 KiB, 256 KiB,
   1 MiB or 4 MiB from the transfer block cache for aligned requests up to 16 KiB, 64 KiB, 349504 bytes or
   1398080 bytes, respectively. An empty arena can start with a seeded 1 MiB chunk for a flat result up to
@@ -1029,14 +1031,14 @@ Pure-by-default semantics unlock **zero-copy borrowed fork-join parallelism**:
   16 KiB up to 1 MiB publishes a tagged pointer into its own heap instead of packing an image. Smaller leaves
   are packed into the result image, which measured faster at 8 to 12 KiB.
   - The worker keeps that heap frozen until the caller runs a copy job or releases the L0 lock, then resets it.
-    [`rt_w2p_pool_decode_par`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L179) keeps the lock, reserves
+    [`rt_w2p_pool_decode_par`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L182) keeps the lock, reserves
     one caller-heap block for all deferred leaves and copies each payload once. At 32 KiB or more in total, the
     workers do the copying. Only batches of 512 KiB or more may lift the caller's soft nursery, so small
     batches stay in its 1 MiB young space.
   - A trap in any task, or in the caller before the copy starts, just releases the lock. Workers then drop their
     leaves and nothing leaks.
   - The copy job itself must not trap: its workers read and write caller memory with no steal frame for an
-    unwinder to drain. [`rt_w2p_pool_run_copy`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L162) and all its callees
+    unwinder to drain. [`rt_w2p_pool_run_copy`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L165) and all its callees
     are `noguard`, so they run inside the stack reserve and always join the workers, even at the stack limit.
   - Zero-copy adoption applies to eligible typed numeric vectors of 1 MiB or more that a pool worker allocates
     directly in a non-moving LOS slab: the slab changes owner and no payload moves. Other leaves of 1 MiB to
@@ -1046,12 +1048,12 @@ Pure-by-default semantics unlock **zero-copy borrowed fork-join parallelism**:
 - **Parallel result decode**: after a `pmap`, `pmap-vec` or `par-let` job, when the reference-free result images
   hold at least 256 KiB, the pool has two or more workers and no heap cap is set, the caller reserves one heap block for all
   their payloads and a second L0 job copies and relocates every image into place across the pool
-  ([`rt_w2p_pool_decode_par`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L179)). The caller stores every placed
+  ([`rt_w2p_pool_decode_par`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L182)). The caller stores every placed
   value before it allocates again (nothing else roots the block), then decodes the remaining images (those
   holding shared leaves) one by one. This second job is the copy step of the deferred handoff above:
-  [`rt_w2p_pool_run_dec`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L169) runs all three primitives through one
+  [`rt_w2p_pool_run_dec`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L172) runs all three primitives through one
   decoder, which first copies deferred leaves, or else qualifying images.
-- **Idle-worker grace period**: a parked worker trims its dead heap with `MADV_DONTNEED` (and closes its output arena) only after 250 ms without a new job ([`rt_w2p_pool_park`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L137)), so back-to-back jobs no longer fault the trimmed huge pages back in on every call; an idle pool still returns its memory.
+- **Idle-worker grace period**: a parked worker trims its dead heap with `MADV_DONTNEED` (and closes its output arena) only after 250 ms without a new job ([`rt_w2p_pool_park`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L135)), so back-to-back jobs no longer fault the trimmed huge pages back in on every call; an idle pool still returns its memory.
 - **Primitives**:
   - [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes): parallel map over lists (powers the `parallel-batch` benchmark).
   - [`par-let`](api-reference.md#zero-capability-pure-concurrency): zero-annotation structured concurrency with 2-level nested divide-and-conquer, `!T` unique bindings, and direct Lean 4 extraction.
@@ -1160,7 +1162,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   models. Unprivileged AIR-L that abuses them can still forge a val.
 
 - **Tail calls from `struct`/`data`/`pvec` (or multi-value) return-guarded functions to unverified
-  callees**: [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1053) gives O(1)-stack tail calls on both
+  callees**: [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1055) gives O(1)-stack tail calls on both
   targets for all primitive return guards (`-> any`, `-> i64`, `-> f64`, `-> str`, `-> list`, `-> vec`,
   `-> map`, packed vectors, etc.), including dynamic `funcall`/`apply` and multi-value callees, and direct
   mutual `struct`/`data`/`pvec` tail recursion sharing the same guard also runs in O(1) stack.
@@ -1296,7 +1298,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
     `smmla`), `gap-wasm-relaxed-u4s8-dot` (Wasm32 `i32x4.relaxed_dot_i8x16_i7x16_add_s`, currently lowered
     via portable `v.sdot`), and `gap-runtime-dispatch-q8` (AArch64 runtime `AT_HWCAP` multi-versioning).
 - **Wasm32 `i32-vec` arena-spill FBIP copy-on-write memory growth (resolved)**:
-  [`rt_w1d_vec_writable`](../src/air/rt/xa_air_rt_w1_data.aln#L483) and its Wasm32 inline fast path
+  [`rt_w1d_vec_writable`](../src/air/rt/xa_air_rt_w1_data.aln#L476) and its Wasm32 inline fast path
   ([`xa-be-wasm-emit-call-inline`](../src/be/wasm/xa_be_wasm_cfg.aln#L1841)) now accept mutable thread-local
   old-space scalar packed vectors (`[old-start, old-bump)`) even when `arena-depth != 0` on single-threaded
   Wasm32 (every caller is a certified affine scalar-leaf mutation with zero GC pointers, while

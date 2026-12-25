@@ -1,4 +1,3 @@
-;;; ============================================================================
 ;;; xa_air_rt_w2_sb_iso.aln -- M4b Wave 2 Sandbox JIT + Guards (Shard 2 of 2)
 ;;;                            in Alien-S v2 (x86-64 & AArch64 Portable)
 ;;;
@@ -19,11 +18,8 @@
 ;;;   (xa-air-rt-w2s-guard-routines) -> list of Alien-S v2 (routine ...) forms
 ;;;   (xa-air-rt-w2s-jev-routines)   -> list of Alien-S v2 (routine ...) forms
 ;;;   (xa-air-rt-w2s-sb-routines)    -> list of Alien-S v2 (routine ...) forms
-;;; ============================================================================
 
-;;; ----------------------------------------------------------------------------
 ;;; Group 1: Sandbox Guards, Error Traps, Lock Unwind & Memory Budget
-;;; ----------------------------------------------------------------------------
 ;;; Uses shared tail-recursive template expander (xa-air-rt-w1n-expand-list) and symbol table (xa-air-rt-w1n-stmpl).
 
 ;; Compact Wave 2 sandbox guard routines (part 1).
@@ -34,8 +30,10 @@
   ))($x12 locks(progn($x12(and locks 1)($x48(sym-addr\"rt_perm_lock\")0 0))($x12(and locks 2)($x48(sym-addr
   \"rt_sym_lock\")0 0))($x12(and locks 4)($x48(sym-addr\"rt_pool_l0_lock\")0 0))($x12(and locks 8)($x48(
   sym-addr\"rt_pool_l1_lock\")0 0))($x12(and locks 16)($x48(sym-addr\"rt_ux_fd_lock\")0 0))($x12(and locks
-  32)($x48(sym-addr\"rt_pool_fut_lock\")0 0))($x12(and locks 64)($x48(sym-addr\"rt_peer_lock\")0 0))))($x45(
-  + tc 432)0 0)($x45(+ tc 440)0 0)($x45(+ tc 448)0 0)($x45(+ tc 456)0 0)($x45(+ tc 464)0 0)($x45(+ tc 472)0
+  32)($x48(sym-addr\"rt_pool_fut_lock\")0 0))($x12(and locks 64)($x48
+  (sym-addr\"rt_peer_lock\")0 0))($x12(
+  and locks 128)($x48(sym-addr\"rt_pool_lock\")0 0))))($x45(+ tc 432)0 0)($x45(+ tc 440)0 0)
+  ($x45(+ tc 448)0 0)($x45(+ tc 456)0 0)($x45(+ tc 464)0 0)($x45(+ tc 472)0
   0)($x45(+ tc 496)0 0)($x45(+ tc 504)0 0)($x45(+ tc 63400)0 0)($x45(+ tc 65528)0 0)($x9(jht($x6(+ tc 69728)
   0)jhsz($x6(+ tc 69736)0))($x45(+ tc 69728)0 0)($x45(+ tc 69736)0 0)($x50(+ tc 69744)0(nil))($x12 jht(
   sys-void munmap jht jhsz)))(tc-store is-major(if(<(tc-load remset-cap)0)1 0))
