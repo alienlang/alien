@@ -469,13 +469,14 @@
       (let* ((r (rpc/alnr-client-call fd op 99 body)) (_ (net/acr-tcp-close fd)))
         (if (or (null r) (fx= (len r) 0)) -1 (byte r 0))))))
 
-;; Encode a PREPARE / COMMIT_LA wire body with one or two writes.
+;; Encode a PREPARE / COMMIT_LA wire body with one write; prim is a group id, sent with tag 1.
 (def- prep-body-1 ((txid i64) (prim i64) (k i64) (ver i64) (val i64)) -> str
-  (cat (dn/dan-i61 txid) (dn/dan-i61 prim) (bytes-u32 1) (dn/dan-i61 k) (dn/dan-i61 ver) (dn/dan-i61 val)))
+  (cat (dn/dan-i61 txid) (dn/dan-i61 (dn/dan-prim-ref prim 1)) (bytes-u32 1) (dn/dan-i61 k)
+    (dn/dan-i61 ver) (dn/dan-i61 val)))
 
 ;; Encode a two-write PREPARE / COMMIT_LA wire body.
 (def- prep-body-2 ((txid i64) (prim i64) (k1 i64) (v1 i64) (val1 i64) (k2 i64) (v2 i64) (val2 i64)) -> str
-  (cat (dn/dan-i61 txid) (dn/dan-i61 prim) (bytes-u32 2)
+  (cat (dn/dan-i61 txid) (dn/dan-i61 (dn/dan-prim-ref prim 1)) (bytes-u32 2)
        (dn/dan-i61 k1) (dn/dan-i61 v1) (dn/dan-i61 val1)
        (dn/dan-i61 k2) (dn/dan-i61 v2) (dn/dan-i61 val2)))
 
@@ -499,7 +500,10 @@
     (check "2pc-h: TXSTATUS rejects wrapped alias txid" (fx= (raw-status p0 35 (dn/dan-i61 alias)) 2))
     (check "2pc-h: COMMIT rejects wrapped alias txid" (fx= (raw-status p0 33 (dn/dan-i61 alias)) 2))
     (check "2pc-h: ABORT rejects wrapped alias txid" (fx= (raw-status p0 34 (dn/dan-i61 alias)) 2))
-    (check "2pc-h: COMMIT rejects trailing bytes" (fx= (raw-status p0 33 (cat (dn/dan-i61 tx) (dn/dan-i61 0))) 2))
+    (check "2pc-h: COMMIT rejects trailing bytes"
+      (fx= (raw-status p0 33 (cat (dn/dan-i61 tx) (dn/dan-i61 1) (dn/dan-i61 0))) 2))
+    (check "2pc-h: COMMIT of another tag finds nothing"
+      (fx= (raw-status p0 33 (cat (dn/dan-i61 tx) (dn/dan-i61 0))) 1))
     (check "2pc-h: k0 still 100 after alias COMMIT" (equal (cdr (da/dist-alnr-get s3 k0)) (cons 100 1)))
     (check "2pc-h: ABORT prepared tx=1001 succeeds" (fx= (raw-status p0 34 (dn/dan-i61 tx)) 0))
     (check "2pc-h: late PREPARE after prepared ABORT rejected by tombstone"
