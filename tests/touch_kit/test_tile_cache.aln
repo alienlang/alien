@@ -1,0 +1,249 @@
+#!/usr/bin/env alien-run
+;;; Compare the directory with a scan-based model over a fixed key space, then load damaged shards.
+
+(import touch_kit.tile_cache :as tc)
+
+;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
+(def- chk ((ok bool) (msg str)) -> i64 !io (if ok 0 (progn (print-err (cat "[FAIL] test_tile_cache: " msg)) 1)))
+
+;; Next state of a 48-bit linear congruential generator.
+(def- rnd ((x i64)) -> i64 (fxand (fx+ (fx* (fxand x 16777215) 25214903917)
+  (fx+ 11 (fxshl (fxand (fx* (fxshr x 24) 1597) 16777215) 24))) 281474976710655))
+;; A number below n from a state.
+(def- pick ((x i64) (n i64)) -> i64 (fxmod (fxshr x 11) n))
+
+;; The model: one record per key, newest rules written the slow and obvious way.
+(struct M (bytes i64) (used i64) (pins i64))
+
+;; Bytes of all pinned records, or of all others.
+(def- sum ((m (map i64 M)) (pinned bool)) -> i64
+  (map-fold (lambda ((a i64) (_k i64) (x M)) -> i64 (if (equal pinned (fx> (m-pins x) 0)) (fx+ a (m-bytes x)) a)) 0 m))
+;; Key of the unpinned record used longest ago, the smaller key first, or -1.
+(def- oldest ((m (map i64 M))) -> i64
+  (car (map-fold (lambda ((a (pair i64 i64)) (k i64) (x M)) -> (pair i64 i64)
+                   (if (and (fx= (m-pins x) 0) (or (fx< (car a) 0) (fx< (m-used x) (cdr a))
+                     (and (fx= (m-used x) (cdr a)) (fx< k (car a))))) (cons k (m-used x)) a))
+                 (cons -1 0) m)))
+;; Drop the oldest record until the loose bytes are down to the goal.
+(def- shrink ((m (map i64 M)) (goal i64) (acc (list i64))) -> (pair (map i64 M) (list i64))
+  (if (fx<= (sum m nil) goal) (cons m (reverse acc))
+    (let ((k (oldest m))) (if (fx< k 0) (cons m (reverse acc)) (shrink (map-del m k) goal (cons k acc))))))
+;; What a cap does to the model: over it, shrink to nine tenths.
+(def- m-fit ((m (map i64 M)) (cap i64)) -> (pair (map i64 M) (list i64))
+  (if (fx<= (sum m nil) cap) (cons m nil) (shrink m (fx- cap (fx/ cap 10)) nil)))
+
+;; Same keys on both sides.
+(def- same? ((c tc/TileCache) (m (map i64 M))) -> bool
+  (and (fx= (tc/cache-count c) (map-len m)) (fx= (tc/cache-bytes c) (sum m nil))
+    (fx= (tc/cache-pinned-bytes c) (sum m t))
+       (map-fold (lambda ((ok bool) (k i64) (_x M)) -> bool (and ok (tc/cache-has? c k))) t m)))
+;; Write saved shards over those in the store.
+(def- merge-saves ((new (list (pair i64 str))) (store (map i64 str))) -> (map i64 str)
+  (if (null new) store (merge-saves (cdr new) (map-put store (car (car new)) (cdr (car new))))))
+;; The store as the list that cache-load takes.
+(def- as-list ((store (map i64 str))) -> (list (pair i64 str)) (map-fold
+  (lambda ((a (list (pair i64 str))) (k i64) (v str)) -> (list (pair i64 str)) (cons (cons k v) a)) nil store))
+
+;; Everything that has to agree: the cache, the model, and the shards an app would have stored.
+(struct St (c tc/TileCache) (m (map i64 M)) (store (map i64 str)) (x i64) (now i64) (bad i64))
+
+;; Put a tile on both sides and compare what has to go.
+(def- apply-put ((st St) (k i64) (b i64)) -> St
+  (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-put (st-c st) k b (st-now st))
+    (let* ((m (st-m st)) (old (map-get m k)) (pins (if (null old) 0 (m-pins old)))
+           (r (if (and (fx= pins 0) (fx> b (CAP))) (cons (map-del m k) (list k))
+                (m-fit (map-put m k (make-m b (st-now st) pins)) (CAP)))))
+      (st-with-bad (st-with-m (st-with-c st c) (car r)) (if (equal gone (cdr r)) (st-bad st) (fx+ (st-bad st) 1))))))
+;; Take an owner away on both sides and compare what has to go.
+(def- apply-unpin ((st St) (k i64)) -> St
+  (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-unpin (st-c st) k)
+    (let* ((m (st-m st)) (old (map-get m k))
+           (r (cond ((or (null old) (fx= (m-pins old) 0)) (cons m nil))
+                    ((and (fx= (m-pins old) 1) (fx> (m-bytes old) (CAP))) (cons (map-del m k) (list k)))
+                    (t (m-fit (map-put m k (m-with-pins old (fx- (m-pins old) 1))) (CAP))))))
+      (st-with-bad (st-with-m (st-with-c st c) (car r)) (if (equal gone (cdr r)) (st-bad st) (fx+ (st-bad st) 1))))))
+;; Cap of the random run, small enough that evictions are common.
+(def- CAP () -> i64 60000)
+
+;; One random operation. Saving happens now and then, as an app would do it.
+(def- step ((st0 St)) -> St
+  (let* ((a (rnd (st-x st0))) (b (rnd a)) (d (rnd b)) (op (pick a 100)) (k (fxor (fxshl (pick b 6) 48) (fxor
+    (fxshl (pick d 9) 24) (pick (rnd d) 13)))) (st (st-with-x (st-with-now st0 (fx+ (st-now st0) (pick d 2))) (rnd d)))
+         (m (st-m st)) (old (if (map-has m k) (map-get m k) nil)))
+    (cond
+      ((fx< op 45) (apply-put st k (fx+ 1 (pick (rnd (rnd d)) (if (fx= op 7) 90000 2500)))))
+      ((fx< op 75) (st-with-m (st-with-c st (tc/cache-hit (st-c st) k (st-now st)))
+        (if (or (null old) (fx<= (st-now st) (m-used old))) m (map-put m k (m-with-used old (st-now st))))))
+      ((fx< op 82) (st-with-m (st-with-c st (tc/cache-pin (st-c st) k 700 (st-now st)))
+        (map-put m k (if (null old) (make-m 700 (st-now st) 1) (m-with-pins old (fx+ (m-pins old) 1))))))
+      ((fx< op 90) (apply-unpin st k))
+      ((fx< op 93) (st-with-m (st-with-c st (tc/cache-drop (st-c st) k)) (map-del m k)))
+      (t (bind ((c tc/TileCache) (new (list (pair i64 str)))) (tc/cache-dirty (st-c st))
+        (st-with-store (st-with-c st c) (merge-saves new (st-store st))))))))
+;; n operations, with a full comparison at every 97th.
+(def- run ((st St) (n i64)) -> St
+  (if (fx= n 0) st
+    (let ((s1 (step st))) (run (if (and (fx= (fxmod n 97) 0) (not (same? (st-c s1) (st-m s1))))
+      (st-with-bad s1 (fx+ (st-bad s1) 1)) s1) (fx- n 1)))))
+
+;; Save what is left, load everything, and compare with the model.
+(def- reload-ok? ((st St)) -> bool
+  (bind ((_c tc/TileCache) (new (list (pair i64 str)))) (tc/cache-dirty (st-c st))
+    (bind ((c tc/TileCache) (gone (list i64)) (bad (list i64)))
+      (tc/cache-load (CAP) (as-list (merge-saves new (st-store st))))
+      (bind ((_c1 tc/TileCache) (first (list i64))) (tc/cache-put c 7 55000 (st-now st))
+        (and (null gone) (null bad) (same? c (st-m st))
+             (equal first (cdr (m-fit (map-put (st-m st) 7
+               (make-m 55000 (st-now st) (if (map-has (st-m st) 7) (m-pins (map-get (st-m st) 7)) 0))) (CAP)))))))))
+
+;; One-byte string. The shared test helpers read JSON as any, which --strict-types refuses.
+(def- byte-str ((b i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+;; One byte changed.
+(def- flip ((x str) (i i64)) -> str (cat (cat (sub x 0 i) (byte-str (fxxor (byte x i) 21))) (sub x (fx+ i 1) (len x))))
+;; Generate random bytes in one pass, optionally preserving the format signature.
+(def- noise ((x i64) (n i64) (sb !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str sb) (noise (rnd x) (fx- n 1) (strbuf-push-byte! sb (pick x 256)))))
+;; A shard cut short, with one byte changed, with one too many, or made of noise.
+(def- damage ((x i64) (b str)) -> str
+  (case (pick x 5)
+    (0 (sub b 0 (pick (rnd x) (len b))))
+    (1 (flip b (pick (rnd x) (len b))))
+    (2 (cat b (byte-str 0)))
+    (3 (noise (rnd x) (pick (rnd x) 90) (strbuf-push-str! (strbuf-new 94) "TKC1")))
+    (else (noise (rnd x) (pick (rnd x) 200) (strbuf-new 200)))))
+;; Damage one shard of a good directory, n times. It must be named, and all the others must load.
+(def- hurt ((xs (list (pair i64 str))) (x i64) (n i64) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (let* ((i (pick x (length xs))) (one (nth i xs))
+      (broken (map-put (merge-saves xs (map)) (car one) (damage (rnd x) (cdr one)))))
+      (bind ((c tc/TileCache) (_g (list i64)) (named (list i64))) (tc/cache-load 1000000000 (as-list broken))
+        (bind ((c0 tc/TileCache) (_g0 (list i64)) (_b0 (list i64)))
+          (tc/cache-load 1000000000 (as-list (map-del broken (car one))))
+          (hurt xs (rnd (rnd x)) (fx- n 1) (if (and (equal named (list (car one))) (fx= (tc/cache-count c)
+            (tc/cache-count c0)) (fx= (tc/cache-bytes c) (tc/cache-bytes c0))) bad (fx+ bad 1))))))))
+
+;; Edges: refusals, a cap of nothing, a tile larger than the cap, and a shard given twice.
+(def- edges () -> i64 !io
+  (let ((c0 (tc/cache-new 1000)))
+    (bind ((c1 tc/TileCache) (g1 (list i64))) (tc/cache-put c0 5 1001 1)
+      (bind ((c2 tc/TileCache) (g2 (list i64))) (tc/cache-put c0 -1 10 1)
+        (bind ((c3 tc/TileCache) (g3 (list i64))) (tc/cache-put (tc/cache-pin c0 9 5000 1) 5 1000 2)
+          (bind ((c4 tc/TileCache) (saved (list (pair i64 str)))) (tc/cache-dirty c3)
+            (bind ((c5 tc/TileCache) (_g5 (list i64)) (bad5 (list i64)))
+              (tc/cache-load 1000 (append saved (list (car saved))))
+              (bind ((_c6 tc/TileCache) (again (list (pair i64 str)))) (tc/cache-dirty c4)
+                (fx+ (chk (and (equal g1 (list 5)) (fx= (tc/cache-count c1) 0)) "a tile over the cap is refused")
+                     (fx+ (chk (and (equal g2 (list -1)) (fx= (tc/cache-count c2) 0)) "a negative key is refused")
+                          (fx+ (chk (and (null g3) (fx= (tc/cache-count c3) 2) (fx= (tc/cache-pinned-bytes c3) 5000))
+                            "a pinned tile does not count against the cap")
+                               (fx+ (chk (fx= (length bad5) 1) "a shard given twice is named once")
+                                    (fx+ (chk (fx= (tc/cache-count c5) 2) "its first copy counts")
+                                      (chk (null again) "nothing changed, nothing to save"))))))))))))))
+
+;; A tile used at the same or an earlier time than known is left alone, and an empty shard does not pass for another.
+(def- quiet () -> i64 !io
+  (bind ((c1 tc/TileCache) (_g (list i64))) (tc/cache-put (tc/cache-new 1000) 5 10 50)
+    (bind ((c2 tc/TileCache) (one (list (pair i64 str)))) (tc/cache-dirty c1)
+      (bind ((_c3 tc/TileCache) (again (list (pair i64 str))))
+        (tc/cache-dirty (tc/cache-hit (tc/cache-hit c2 5 50) 5 40))
+        (bind ((_c4 tc/TileCache) (empty (list (pair i64 str)))) (tc/cache-dirty (tc/cache-drop c2 5))
+          (bind ((_c5 tc/TileCache) (_g5 (list i64)) (bad (list i64)))
+            (tc/cache-load 1000 (list (cons (fxmod (fx+ (car (car empty)) 1) 64) (cdr (car empty)))))
+            (fx+ (chk (null again) "an old time changes nothing") (chk
+              (and (fx= (length one) 1) (fx= (length bad) 1)) "an empty shard under a wrong number is named"))))))))
+
+;; A saved deletion counts as a shard, even when a stale nonempty copy follows it.
+(def- deletion () -> i64 !io
+  (bind ((a tc/TileCache) (_gone (list i64))) (tc/cache-put (tc/cache-new 10) 0 1 0)
+    (bind ((b tc/TileCache) (old (list (pair i64 str)))) (tc/cache-dirty a)
+      (bind ((_c tc/TileCache) (empty (list (pair i64 str)))) (tc/cache-dirty (tc/cache-drop b 0))
+        (bind ((d tc/TileCache) (gone (list i64)) (bad (list i64))) (tc/cache-load 10 (append empty old))
+          (chk (and (equal bad (list 0)) (null gone) (fx= (tc/cache-count d) 0)) "stale shard revived deletion"))))))
+
+;; Equal timestamps break ties by key. Rejected writes must not discard a pinned body or unrelated tiles.
+(def- replacements () -> i64 !io
+  (bind ((a tc/TileCache) (_a (list i64))) (tc/cache-put (tc/cache-new 10) 5 5 1)
+    (bind ((b tc/TileCache) (_b (list i64))) (tc/cache-put a 3 5 1)
+      (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-put b 7 1 2)
+        (bind ((d tc/TileCache) (large (list i64))) (tc/cache-put c 7 11 3)
+          (bind ((p tc/TileCache) (invalid (list i64))) (tc/cache-put (tc/cache-pin d 9 20 4) 9 -1 5)
+            (bind ((u tc/TileCache) (released (list i64))) (tc/cache-unpin p 9)
+              (chk (and (equal gone (list 3)) (equal large (list 7)) (null invalid) (equal released (list 9))
+                        (fx= (tc/cache-pinned-bytes p) 20) (tc/cache-has? u 5) (fx= (tc/cache-count u) 1)
+                        (fx= (tc/cache-count b) 2) (tc/cache-has? b 3)) "heap order and snapshot isolation"))))))))
+
+;; Shard of a key, as the saved format defines it.
+(def- shard-of ((k i64)) -> i64
+  (let* ((a (fxxor k (fxshr k 24))) (b (fxxor a (fxxor (fxshr a 7) (fxshr a 13))))) (fxand (fxxor b (fxshr k 48)) 63)))
+;; Time of tile k out of n. Modes 0 and 1 fall and rise from shard to shard and key to key. Mode 2 is one of seven
+;; times, so that keys break most ties, and mode 3 is any time at all.
+(def- age-of ((mode i64) (k i64) (n i64)) -> i64
+  (let ((place (fx+ (fx* n (shard-of k)) k)))
+    (case mode (0 (fx- (fx* n 64) place)) (1 place) (2 (pick (rnd k) 7)) (else (pick (rnd k) 1000000)))))
+;; Store tiles 0 to n - 1 of one byte each. Every ninth one is pinned.
+(def- aged ((mode i64) (k i64) (n i64) (c tc/TileCache)) -> tc/TileCache
+  (cond ((fx= k n) c)
+        ((fx= (fxmod k 9) 0) (aged mode (fx+ k 1) n (tc/cache-pin c k 1 (age-of mode k n))))
+        (t (bind ((c1 tc/TileCache) (_g (list i64))) (tc/cache-put c k 1 (age-of mode k n))
+          (aged mode (fx+ k 1) n c1)))))
+;; Victims must come in the one order of time and then key, wherever they lay in the heap.
+(def- in-order? ((ks (list i64)) (mode i64) (n i64)) -> bool
+  (if (or (null ks) (null (cdr ks))) t
+    (let ((a (age-of mode (car ks) n)) (b (age-of mode (car (cdr ks)) n)))
+      (and (or (fx< a b) (and (fx= a b) (fx< (car ks) (car (cdr ks))))) (in-order? (cdr ks) mode n)))))
+;; Tiles used again go last, by the time of that use, which rises with the key.
+(def- rising? ((ks (list i64))) -> bool
+  (or (null ks) (null (cdr ks)) (and (fx< (car ks) (car (cdr ks))) (rising? (cdr ks)))))
+;; Use every seventh tile again after all others, drop every fifth, then push out all that is not pinned.
+(def- stirred ((k i64) (n i64) (now i64) (c tc/TileCache)) -> tc/TileCache
+  (cond ((fx>= k n) c)
+        ((fx= (fxmod k 5) 0) (stirred (fx+ k 1) n now (tc/cache-drop c k)))
+        ((fx= (fxmod k 7) 0) (stirred (fx+ k 1) n now (tc/cache-hit c k (fx+ now k))))
+        (t (stirred (fx+ k 1) n now c))))
+;; Tiles of a list, but for those used again. The latter must close the list in the order of their use.
+(def- not-again ((ks (list i64)) (acc (list i64)) (tail (list i64))) -> (pair (list i64) (list i64))
+  (cond ((null ks) (cons (reverse acc) (reverse tail)))
+        ((fx= (fxmod (car ks) 7) 0) (not-again (cdr ks) acc (cons (car ks) tail)))
+        (t (not-again (cdr ks) (if (null tail) (cons (car ks) acc) nil) tail))))
+;; Sizes of a loaded heap: empty, one, both sides of a full level, and large.
+(def- sizes () -> (list i64) (list 0 1 2 3 4 10 11 64 1000 5000))
+;; The heap that a load builds at once must drain in order, at once or after changes, for any size and order of times.
+(def- heaps ((mode i64) (ns (list i64)) (bad i64)) -> i64
+  (cond
+    ((fx> mode 3) bad)
+    ((null ns) (heaps (fx+ mode 1) (sizes) bad))
+    (t (let* ((n (car ns)) (pins (fx/ (fx+ n 8) 9)) (cap 1000000) (late (fx+ 1000000 (fx* n 64))))
+         (bind ((_c tc/TileCache) (saved (list (pair i64 str)))) (tc/cache-dirty (aged mode 0 n (tc/cache-new cap)))
+           (bind ((a tc/TileCache) (all (list i64)) (b1 (list i64))) (tc/cache-load 0 saved)
+             (bind ((b tc/TileCache) (none (list i64)) (b2 (list i64))) (tc/cache-load cap (reverse saved))
+               (bind ((e tc/TileCache) (rest (list i64)))
+                     (tc/cache-put (stirred 0 n late b) 9999999 cap (fx* 2 late))
+                 (let* ((parts (not-again (if (null rest) nil (upto-last rest nil)) nil nil)) (again (cdr parts)))
+                   (heaps mode (cdr ns)
+                     (if (and (null b1) (null b2) (null none) (in-order? all mode n) (fx= (length all) (fx- n pins))
+                              (fx= (tc/cache-count a) pins) (in-order? (car parts) mode n) (rising? again)
+                              (fx= (length (car parts)) (old-ones n 0 0)) (or (null rest) (fx= (tc/cache-bytes e) 0)))
+                       bad (fx+ bad 1))))))))))))
+;; All but the last of a list.
+(def- upto-last ((ks (list i64)) (acc (list i64))) -> (list i64)
+  (if (null (cdr ks)) (reverse acc) (upto-last (cdr ks) (cons (car ks) acc))))
+;; How many tiles below n are not pinned, dropped or used again.
+(def- old-ones ((n i64) (k i64) (acc i64)) -> i64
+  (if (fx= k n) acc
+    (old-ones n (fx+ k 1)
+      (if (or (fx= (fxmod k 9) 0) (fx= (fxmod k 5) 0) (fx= (fxmod k 7) 0)) acc (fx+ acc 1)))))
+
+;; Use a fixed workload in every compiler and collector mode.
+(def xa-cli-main () -> i64 !io
+  (let* ((n 60000) (st (run (make-st (tc/cache-new (CAP)) (map) (map) 20261224 1 0) n)))
+    (bind ((_c tc/TileCache) (new (list (pair i64 str)))) (tc/cache-dirty (st-c st))
+      (let* ((saved (as-list (merge-saves new (st-store st))))
+             (bad (fx+ (chk (fx= (st-bad st) 0) (cat (str (st-bad st)) " operations differ from the model"))
+                       (fx+ (chk (same? (st-c st) (st-m st)) "contents and totals at the end")
+                            (fx+ (chk (reload-ok? st) "a reload brings everything back") (fx+ (chk (fx= (hurt saved 77
+                              3000 0) 0) "damaged shards are named and skipped")
+                                (fx+ (fx+ (fx+ (deletion) (replacements)) (fx+ (quiet) (edges)))
+                                  (chk (fx= (heaps 0 (sizes) 0) 0) "a loaded heap drains out of order"))))))))
+        (print (if (fx= bad 0) (cat "[PASS] test_tile_cache (" (str n) " operations, "
+          (str (tc/cache-count (st-c st))) " tiles at the end, 3000 damaged directories)") "[FAIL] test_tile_cache"))
+        (if (fx= bad 0) 0 1)))))

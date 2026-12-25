@@ -19,7 +19,7 @@ Core AlienTouch (`lib/touch/`, `ext/touch/`) ships raw protocol primitives (`v-b
    - `0` edits to `src/`, `lib/touch/`, `ext/touch/` (only `Makefile` and `bench/verify/run_verify.aln` get test/proof wiring).
    - On the Section 8.1 matrix (`examples/hello_pure.aln`, `examples/touch/counter.aln`, `examples/touch/pulse_feed.aln` across `AMBC`, `aot_wasm32`, `aot_swift`, `aot_kotlin`, `aot_arm64`, plus all 16 `make tools` binaries), `touch_kit` adds **0** `lib/touch_kit/*` inputs to pre-strip manifests and **byte-identical stripped outputs** (`before_sha256 == after_sha256`, `delta == 0 B`).
    - Zero `make check-perf-guard` budget raises: `bench/perf_guard/budgets.json` `size.lib.loc` = `1,674,024`, `tolerance_bp.size = 200` (ceiling `1,707,504`); `lib/**/*.aln` measures `1,694,458` LOC (~1.22% over baseline; `13,046` LOC of shared band left).
-   - The 19 `lib/touch_kit/**/*.aln` files are capped at `<= 3,440 LOC` (`<= 3,500 LOC` hard ceiling, ~26% of the remaining band), `<= 600 LOC/file`, `<= 120 LOC/function`, enforced by a kit gate plus `make check-perf-guard`.
+   - The 19 core `lib/touch_kit/**/*.aln` files are capped at `<= 3,440 LOC` (`<= 3,500 LOC` hard ceiling, ~26% of the remaining band), `<= 600 LOC/file`, `<= 120 LOC/function`, enforced by a kit gate plus `make check-perf-guard`. The two modules of the opt-in add-on tier have their own caps (Section 2.4).
 2. **Pay-For-What-You-Import Modularity (Per Pipeline):** the standard pipeline (`lib/touch_kit/*.aln`, all 11 modules `--strict-types --caps none`) is leaf/near-leaf packages over `touch.proto_ids` and `touch_kit.kernel`, no umbrella import, no file/network I/O.
    - `MIR-Mob` apps compose only the `tk_*.aln` fragments they need via `touch_kit.bundle` into `inc-compile-modules`, `touch.aot_wasm32`, `touch.aot_swift`, or `touch.aot_kotlin`; unused fragments never reach parsing, bytecode, `.aot.wasm`, Swift, or Kotlin.
 3. **True Native Widget Projection with Separate Companion Host Adapters:** zero custom canvas drawing; everything projects through `AM_VIEW_*`, `AM_PRES_*`, the 11 verified `chrome:*` roles, and `AM_VIEW_NATIVE`. Host capabilities missing from stock `ext/touch/` live in the opt-in, separately budgeted **Companion Host Adapter Layer** `ext/touch_kit/{web,ios,android}/` (`0 B` for non-importers).
@@ -92,7 +92,9 @@ Acyclic, no umbrella module:
 ### 2.4 Reconciled File and LOC Budget (`<= 3,440 LOC < 3,500 LOC`)
 
 - Standard modules (11): `kernel` (`<= 325`), `theme` (`<= 180`), `icons` (`<= 160`), `nav` (`<= 335`), `sheet` (`<= 260`), `forms` (`<= 280`), `list` (`<= 255`), `media` (`<= 160`), `device` (`<= 260`), `data` (`<= 280`), `bundle` (`<= 210`). `MIR-Mob` (8, `<= 950 LOC` subtotal, `<= 155 LOC/file`): `lib/touch_kit/mob/tk_{theme,icons,nav,sheet,forms,list,media,device}.aln`.
-- **Grand total (`lib/touch_kit/**/*.aln`, 19 files): `<= 3,440 LOC` (`<= 3,500` hard, `<= 600 LOC/file`, `<= 120 LOC/fn`)**; measured `3,428 / 3,440` and `922 / 950` `MIR-Mob`, each cap enforced in `tests/touch_kit/test_zero_bloat.aln`.
+- **Core total (19 files, add-ons excluded): `<= 3,440 LOC` (`<= 3,500` hard, `<= 600 LOC/file`, `<= 120 LOC/fn`)**; measured `3,428 / 3,440` and `922 / 950` `MIR-Mob`, each cap enforced in `tests/touch_kit/test_zero_bloat.aln`.
+- **Opt-in add-on tier (2 files, `<= 770 LOC`):** [`map_canvas.aln`](map-canvas.md) (`<= 600`) and [`tile_cache.aln`](map-canvas.md#bound-the-persistent-store) (`<= 170`), standard Alien under `--strict-types --caps none`.
+  - Never charged to core headroom, and core never imports them: `0 B` delta on every default and core build. The per-file and per-function caps apply. `tests/touch_kit/test_zero_bloat.aln` checks both inventories and rejects any unlisted file.
 - Companion adapters (separate budgets): `ext/touch_kit/web/touch_kit_web.mjs` + `touch_kit.css` (readable core, no static import of `touch_kit_scroll.mjs`) `<= 30 KiB` (`30,720 B`) raw / `<= 10 KiB` (`10,240 B`) gz9.
   - `ext/touch_kit/web/touch_kit_scroll.mjs` (opt-in Mode 2, loaded only via `scrollFactory: createMode2ScrollController`) `<= 12 KiB` (`12,288 B`) raw / `<= 3.5 KiB` (`3,584 B`) gz9; `ext/touch_kit/ios/AMTouchKitAdapter.h` `<= 400 LOC`; `ext/touch_kit/android/TouchKitAndroidAdapter.java` `<= 400 LOC`.
 
@@ -245,7 +247,7 @@ Every `device-*` builder checks post-escape JSON `<= AM_NATIVE_EFF_BODY_MAX (8,1
 ### 8.1 Automated Zero-Bloat Gate (`tests/touch_kit/test_zero_bloat.aln`)
 
 - Before/after matrix (pre-strip manifests + stripped SHA-256): `examples/hello_pure.aln`, `examples/touch/counter.aln` and `examples/touch/pulse_feed.aln` (`AMBC`, `aot_wasm32`, `aot_swift`, `aot_kotlin`, `aot_arm64`), all 16 `make tools` binaries (`Makefile:475`); asserts `0` `lib/touch_kit/*` inputs and `before_sha256 == after_sha256` (`delta == 0 B`).
-- Kit LOC gate: `<= 3,440 LOC` over the 19 `lib/touch_kit/**/*.aln` files, `<= 600 LOC/file`, `<= 120 LOC/fn`, plus `make check-perf-guard` and `./build/alien-test --only 0`.
+- Kit LOC gate: `<= 3,440 LOC` over the 19 core files, separate caps for the 2 add-on files (`<= 600` and `<= 170`), `<= 600 LOC/file`, `<= 120 LOC/fn`, plus `make check-perf-guard` and `./build/alien-test --only 0`.
 - Web sizes reported separately (demo assets excluded): app `.aot.wasm` ladder (theme-only `<= 8 KiB`/`4 KiB`, nav+forms+list `<= 28 KiB`/`12 KiB`, showcase `<= 48 KiB`/`18 KiB`); core runtime/loader (`boot.mjs`, split `touch/web/*.mjs`, `alien_touch_core.wasm`); opt-in `ext/touch_kit/web/` (Section 2.4 budgets; measured core **29,320 B** raw (**28,064 B** JS + **1,256 B** CSS) / **10,211 B** gz9 (**9,688 B** + **523 B**), scroll **10,183 B** raw / **2,773 B** gz9).
 
 ### 8.2 Pinned Performance and Hot-Reload Methodology
