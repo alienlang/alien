@@ -934,7 +934,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   plus `T0`/`T1`/`T1-Enc` footprint deltas and five Typed Alien-S S2 data-plane leaves
   ([`alienfs_s2_leaves.aln`](../bench/alien_os/alienfs_s2_leaves.aln)) against GCC `-O3` baselines
   ([`alienfs_c_ref.c`](../bench/alien_os/alienfs_c_ref.c); exact parity, negative and tamper probes,
-  `alien-ir-verify --strict-unpriv` on x86-64 and AArch64; `--check` reruns this gate), refreshing
+  `alien-ir-verify --strict-unpriv` on x86-64 and AArch64; `--check` reruns this gate and compares each
+  recorded latency and Wasm32 size that has a budget with the budgets in the bench source, failing on any miss
+  and listing the open native `.text` misses), refreshing
   [`bench/alien_os/alienfs_results.json`](../bench/alien_os/alienfs_results.json) and
   `bench/alien_os/alienfs_bench_{light,dark}.svg`.
 - **`make verify-alienfs`:**

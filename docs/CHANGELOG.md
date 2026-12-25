@@ -171,6 +171,19 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Mobile ML tests now decode Wasm binaries directly to avoid runaway LLVM 18 output on Ubuntu 24.04.
   They also reject unsafe AArch64 helper calls and invalid file sizes without raising footprint limits.
 
+- Sped up [AlienFS](../bench/alien_os/README.md#alienfs--proven-access-make-bench-alienfs) replacement writes by `1.07x`.
+  They still trail SQLite3 WAL, at `0.80x` its speed instead of `0.74x`. These before and after figures are medians of
+  30 interleaved runs that are not in the results file.
+  - The entries trie keeps one node per run of single-child levels and resumes branch hashes from a saved SHA-256
+    state. Root hashes and the on-media format are unchanged.
+  - A superblock rollover still rescans both mirrors before it erases one. On RAM-backed stores with 4 KiB blocks
+    and more than two slots per mirror, it now leaves a scan cache once both new mirrors verify, so the next commit does
+    not rescan them. The median p99 falls from `17.4 us` to `14.5 us`.
+  - The replacement benchmark now runs 4,016 warm-up puts on both sides. With 16, page faults could double the
+    AlienFS result. Ratios from earlier captures are not comparable.
+  - `alienfs_bench.aln --check` judges recorded numbers against the budgets in its source, not stored pass flags.
+  - Native `os.*` `.text` is over 1% smaller in T1 and T1-Enc. All three native targets remain open.
+
 - Fixed GCC -O3 warnings in the [AlienTouch](touch.md) iOS reconciler and split its leaf tests from UIKit parity checks.
 
 - The [proof provenance gate](agents/proof-authoring.md) now lets a grandfathered Lean proof move to a new path when its

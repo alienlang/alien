@@ -755,11 +755,11 @@ Typed Alien-S powers real production data-plane and bare-metal OS leaves across 
   - `timepage_seqlock`: **2.08 ns** p50 (within 2% of C11 `-O3` `2.04 ns`, C leads).
 - **AlienFS storage & access leaves ([`bench/alien_os/alienfs_results.json`](../bench/alien_os/alienfs_results.json), five median leads vs GCC `-O3`, 40 Lean 4.36.0 proofs in [`AlienFsS2Proofs.lean`](../bench/verify/alien_s/AlienFsS2Proofs.lean)):**
   - Each figure is the median p50 of five repeats. Both sides used fresh processes. The p99 verdicts varied between captures, so these are not tail-latency claims.
-  - `cow_snapshot_pin`: **3.80 ns** vs C `4.30 ns` (**1.13x** faster).
-  - `os_acc_fs_allowed`: **9.11 ns** vs C `9.75 ns` (**1.07x** faster).
-  - `aoslog_frame_verify`: **81.07 ns** vs C `89.30 ns` (**1.10x** faster).
-  - `hot_log_append`: **7.55 ns** vs C `8.32 ns` (**1.10x** faster).
-  - `hot_log_read_4k`: **682.67 ns** vs C `688.83 ns` (less than 1% faster).
+  - `cow_snapshot_pin`: **4.58 ns** vs C `5.03 ns` (**1.10x** faster).
+  - `os_acc_fs_allowed`: **9.98 ns** vs C `10.88 ns` (**1.09x** faster).
+  - `aoslog_frame_verify`: **86.61 ns** vs C `97.03 ns` (**1.12x** faster).
+  - `hot_log_append`: **8.80 ns** vs C `10.20 ns` (**1.16x** faster).
+  - `hot_log_read_4k`: **711.22 ns** vs C `715.97 ns` (less than 1% faster).
 
 ---
 

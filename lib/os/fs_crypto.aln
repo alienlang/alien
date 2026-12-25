@@ -507,8 +507,8 @@
         ((or (fx<= sq cseq) (not is-enc) (aosk/os-fs-crypto-space-wiped-or-retired-p kt sid)) (res/Ok (cons acc fb0)))
         ((not (or (fx= rt 2) (fx= rt 3) (fx= rt 5) (fx= rt 6))) (cerr "ERR_CORRUPT: unsupported encrypted suffix record type"))
         ((has sel sid)
-         (let ((ro (auth-open-enc-cands rt sid pl su tier (list (get sel sid))))) (if (res/err-p ro) (cerr (res/err-err ro)) (res/Ok (cons acc fb0)))))
-        (t (let ((ro (if (not (has cands sid)) (cerr "ERR_CORRUPT: orphan encrypted suffix record has no AOSK slot") (auth-open-enc-cands rt sid pl su tier (get cands sid)))))
+         (let ((ro (auth-open-enc-cands rt sid pl su tier (list (get-or sel sid nil))))) (if (res/err-p ro) (cerr (res/err-err ro)) (res/Ok (cons acc fb0)))))
+        (t (let ((ro (if (not (has cands sid)) (cerr "ERR_CORRUPT: orphan encrypted suffix record has no AOSK slot") (auth-open-enc-cands rt sid pl su tier (get-or cands sid nil)))))
            (if (res/err-p ro) (cerr (res/err-err ro)) (res/Ok (cons (vec ck-id ck-pi ck-pt ck-tot ck-dn ws (put sel sid (res/ok-val ro)) ck-dec) fb0))))))))
   ;; Pass 1 segment scanner: streams [off..end) ONE frame at a time authenticating CRC + AEAD with ZERO state mutation.
   (def- stream-auth-seg-be ((be FsBackend) (m any) (off i64) (end i64) (mpl i64) (cseq i64) (dseq i64) (kt KeySlotTable) (su str) (tier i64) (cands (map i64 (list (pair KeySlot cs/GcmSiv256Key)))) (pseq i64) (pk i64) (acc (vec any))) -> (pair i64 (res/Result (pair i64 (vec any)) str))
@@ -724,9 +724,10 @@
   ;; True single-frame streaming Phase-1+Phase-2 Encrypted Mount returning (vec FsOutcome CryptoContext peak-frame-bytes 0).
   (def os-fs-crypto-mount-with-stats ((be FsBackend) (media any) (tier i64) (prev-boot-id i64) (boot-nonce str) (kek-root cs/GcmSiv256Key) (domains (map i64 acc/DomainState)) (boot-spaces (list prof/SpacePolicy)) (boot-grants (list prof/AppGrantSpec)) (boot-sealed (list prof/BootSealedSpec)) (boot-chunk i64)) -> (vec any) (mount-with-stats-impl be media tier prev-boot-id boot-nonce kek-root domains boot-spaces boot-grants boot-sealed boot-chunk))
   ;; Full Phase-2 Encrypted Mount & Reconciliation (Section 5.3 Steps A, B, C).
-  (def os-fs-crypto-mount ((be FsBackend) (media any) (tier i64) (prev-boot-id i64) (boot-nonce str) (kek-root cs/GcmSiv256Key) (domains (map i64 acc/DomainState)) (boot-spaces (list prof/SpacePolicy)) (boot-grants (list prof/AppGrantSpec)) (boot-sealed (list prof/BootSealedSpec)) (boot-chunk i64)) -> (res/Result (pair FsStore CryptoContext) str)
+  (def- mount-impl ((be FsBackend) (media any) (tier i64) (prev-boot-id i64) (boot-nonce str) (kek-root cs/GcmSiv256Key) (domains (map i64 acc/DomainState)) (boot-spaces (list prof/SpacePolicy)) (boot-grants (list prof/AppGrantSpec)) (boot-sealed (list prof/BootSealedSpec)) (boot-chunk i64)) -> (res/Result (pair FsStore CryptoContext) str)
     (let* ((v (mount-with-stats-impl be media tier prev-boot-id boot-nonce kek-root domains boot-spaces boot-grants boot-sealed boot-chunk)) (o (at v 0)))
       (if (os-fs-outcome-ok-p o) (res/Ok (cons (fsoutcome-store o) (at v 1))) (cerr (fsoutcome-err o)))))
+  (def os-fs-crypto-mount ((be FsBackend) (media any) (tier i64) (prev-boot-id i64) (boot-nonce str) (kek-root cs/GcmSiv256Key) (domains (map i64 acc/DomainState)) (boot-spaces (list prof/SpacePolicy)) (boot-grants (list prof/AppGrantSpec)) (boot-sealed (list prof/BootSealedSpec)) (boot-chunk i64)) -> (res/Result (pair FsStore CryptoContext) str) (mount-impl be media tier prev-boot-id boot-nonce kek-root domains boot-spaces boot-grants boot-sealed boot-chunk))
   ;; Resolve Space DEK for single-frame audit from CryptoContext.deks or by unwrapping KeySlotTable.
   (def- audit-dek-for-sid ((cc CryptoContext) (sid i64) (slots (list KeySlot))) -> (res/Result cs/GcmSiv256Key str)
     (cond ((has (cryptocontext-deks cc) sid) (res/Ok (get (cryptocontext-deks cc) sid)))
@@ -1454,7 +1455,7 @@
   ;; Re-encrypt visible entries for fork with unified clamping, sealed exclusion, and new_owner_dom class>=2 check.
   (def- fork-reencrypt-entries ((ids (list i64)) (src SpaceState) (st FsStore) (cc CryptoContext) (dom acc/DomainState) (cap-sinks i64) (fork-min-cls i64) (new-owner-dom i64) (dst-sid i64) (dst-dek cs/GcmSiv256Key) (ep i64) (ctr i64) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (lbls (map str i64)) (ops (list CommitOp)) (brecs (list LogRecord)) (nodes (list (pair str (pair i64 str))))) -> (res/Result (vec any) str)
     (if (null ids) (res/Ok (vec ents flrs lbls (reverse ops) (reverse brecs) (reverse nodes) ctr))
-      (let* ((oid (car ids)) (om (get (spacestate-entries src) oid)) (pf0 (if (has (spacestate-policy-floors src) oid) (get (spacestate-policy-floors src) oid) nil))
+      (let* ((oid (car ids)) (om (get (spacestate-entries src) oid)) (pf0 (if (has (spacestate-policy-floors src) oid) (get-or (spacestate-policy-floors src) oid nil) nil))
              (hwm (acc/domainstate-hwm-cls dom)) (fhwm (acc/domainstate-foreign-hwm dom)) (dsc (acc/domainstate-sinks-ceil dom))
              (c0 (if (fx> (objectmeta-conf-cls om) fork-min-cls) (objectmeta-conf-cls om) fork-min-cls))
              (c1 (if (and (not (null pf0)) (fx> (policyfloor-min-conf-cls pf0) c0)) (policyfloor-min-conf-cls pf0) c0))
@@ -1925,7 +1926,7 @@
                          (cs (spacestate-chunk-size sp2)) (has-hk (has (fsstore-hot-segments st2) hk))
                          (cur-len (if has-hk (len (hotsegment-buf (get (fsstore-hot-segments st2) hk))) (fxmod (objectmeta-size om2) cs)))
                          (need-seal (fx> (fx+ cur-len (fx+ 4 (len entry-bytes))) cs))
-                         (hs-chk (cond ((not need-seal) nil) (has-hk (get (fsstore-hot-segments st2) hk))
+                         (hs-chk (cond ((not need-seal) nil) (has-hk (get-or (fsstore-hot-segments st2) hk nil))
                                        (t (let ((rb (if (fx= cur-len 0) (res/Ok "") (os-fs-store-read-blob-range st2 (objectmeta-cid om2) cs (objectmeta-size om2) (fx- (objectmeta-size om2) cur-len) cur-len))))
                                             (if (res/err-p rb) nil (make-hotsegment space-id obj-id caller-dom 0 cap-slot nil (objectmeta-rev om2) 0 0 63 (res/ok-val rb) t 0 (objectmeta-size om2)))))))
                          (pre (if (or (null hs-chk) (aosk/os-fs-crypto-plain-hot-seal-fits-p st2 hs-chk t)) (cons (make-fsoutcome (FS-OUTCOME-OK) st2 0 "") cc2) (compact-exec st2 cc2))))

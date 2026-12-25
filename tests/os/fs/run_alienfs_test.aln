@@ -3093,6 +3093,26 @@
            (ok (and (equal h-inc h-ref) (equal h-blk h-ref) (equal h-bu h-ref))))
       (if (not ok) (cons nil pr) (check-trie-seq (cdr ids) (car pr) (cdr pr) (fx+ rev 1) del-p)))))
 
+;; Pick an object ID from pseudo-random r: dense, mid-range, high-nibble and mixed IDs, so runs split, merge and collapse at many depths.
+(def- trie-rand-id ((r i64)) -> i64
+  (let ((v (fxshr r 8)))
+    (fx+ 1 (case (fxand (fxshr r 3) 3)
+             (0 (fxand v 31)) (1 (fxand v 1023)) (2 (fxshl (fxand v 255) 40))
+             (t (fx+ (fxshl (fxand v 15) 28) (fxand (fxshr v 5) 63)))))))
+
+;; Count steps of a random PUT/DEL sequence after which the incremental root (runs and saved midstates) differs from the wire oracle.
+(def- trie-rand-diffs ((i i64) (n i64) (r i64) (es (map i64 ObjectMeta)) (tr EntriesTrie) (bad i64)) -> i64
+  (if (fx>= i n) bad
+    (let* ((r1 (fxand (fx+ (fx* r 1103515245) 12345) 2147483647)) (id (trie-rand-id r1))
+           (pr (if (fx= (fxand (fxshr r1 17) 3) 0) (cons (del es id) (os-fs-trie-del tr id 0)) (trie-put-step es tr id i))))
+      (trie-rand-diffs (fx+ i 1) n r1 (car pr) (cdr pr)
+                       (if (equal (entriestrie-h (cdr pr)) (ref-entries-root (car pr))) bad (fx+ bad 1))))))
+
+;; Total differences over `n` seeded 160-step sequences.
+(def- trie-rand-total ((k i64) (n i64) (bad i64)) -> i64
+  (if (fx>= k n) bad
+    (trie-rand-total (fx+ k 1) n (trie-rand-diffs 0 160 (fx+ 7 (fx* k 7919)) (map) (make-entriestrie (os-fs-empty-trie-cid) -1 nil) bad))))
+
 ;; Build a 2-commit log on media: Commit 1 PUTs oid=1 & oid=2 (one violating min_cls=1 when bad-idx != 0),
 ;; Commit 2 DELs oid=1 & oid=2 so end-of-mount state is valid and ONLY per-record replay floors catches Commit 1.
 (def- check-multi-op-replay-floors ((bad-idx i64)) -> bool
@@ -3156,7 +3176,7 @@
          (r-ovw (if (car r-ins) (check-trie-seq (list 1 16 281474976710657 4503599627370494) (car (cdr r-ins)) (cdr (cdr r-ins)) 50 nil) r-ins))
          (r-abs (if (car r-ovw) (check-trie-seq (list 999 42 4503599627370495) (car (cdr r-ovw)) (cdr (cdr r-ovw)) 90 t) r-ovw))
          (r-del (if (car r-abs) (check-trie-seq ids (car (cdr r-abs)) (cdr (cdr r-abs)) 100 t) r-abs))
-         (trie-ok (and golden-ok leaf-del-ok (car r-del) (equal (entriestrie-h (cdr (cdr r-del))) (os-fs-empty-trie-cid))))
+         (trie-ok (and golden-ok leaf-del-ok (fx= (trie-rand-total 0 20 0) 0) (car r-del) (equal (entriestrie-h (cdr (cdr r-del))) (os-fs-empty-trie-cid))))
          ;; 4. Live create/update/supervisor-seal/delete/erase + SnapCache + fast-log flush + bulk/inc tx-commit + remount!
          (be (nor-be-128)))
     (afs-let-caps ((st2 cs (fmt-space-root be 131072 "inc-b" "kernel" "app" "inc" 65536 32768 64 4 12288 4096))
