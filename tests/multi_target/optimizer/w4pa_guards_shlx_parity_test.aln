@@ -1,0 +1,848 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/optimizer/w4pa_guards_shlx_parity_test.aln -- Wave-4P-A multi-target parity & non-vacuous test:
+;;; -O2 pre-loop guard folding, owned-fact tz folding, catch-return/i32/dst-1 soundness, and x64 shl/shlx+and elision
+;;; across x86-64, AArch64, Wasm32, alien-ir-verify (--file + --image), and env fallbacks.
+;;; Usage: [ALIEN=...] [ALIEN_COMPILER=...] [IRV=...] ./tests/multi_target/optimizer/w4pa_guards_shlx_parity_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or join-path run-cmd))
+
+;; Fail closed immediately if `ok` is false, printing `msg`.
+(def- assert-ok ((ok bool) (msg str)) -> nil
+  (if ok nil (error msg)))
+
+;; Run command `argv` and fail closed with `label` if it exits non-zero.
+(def- must-run ((label str) (argv (list str))) -> str !exec
+  (let ((r (run-cmd argv)))
+    (if (car r) (cdr r) (error (cat label " failed: " (cdr r))))))
+
+;; Find `qemu-aarch64` or `qemu-aarch64-static` via PATH, else `""`.
+(def- find-qemu () -> str (!fs-ro !exec)
+  (let ((q (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static"))))
+    (if (and (stringp q) (fx> (len q) 0)) q "")))
+
+;; Build the Wave-4P-A differential, non-vacuous, and R2 soundness test corpus source (`with-cr` includes `catch-return`).
+(def- build-corpus ((with-cr bool)) -> str
+  (cat
+    "(def bm4-u ((i i64) (hi i64) (base i64) (tk &f32-vec) (b4 &f32-vec) (co i64)\n"
+    "            (m0 i64) (m1 i64) (m2 i64) (m3 i64)) -> (values i64 i64 i64 i64)\n"
+    "  (if (fx>= i hi) (values m0 m1 m2 m3)\n"
+    "    (let* ((a (f32-vec-ref tk i))\n"
+    "           (b (f32-vec-ref tk (fx+ i 128)))\n"
+    "           (p0 (f32-fma (f32-vec-ref b4 co) a b))\n"
+    "           (p1 (f32-fma (f32-vec-ref b4 (fx+ co 1)) a b))\n"
+    "           (p2 (f32-fma (f32-vec-ref b4 (fx+ co 2)) a b))\n"
+    "           (p3 (f32-fma (f32-vec-ref b4 (fx+ co 3)) a b))\n"
+    "           (bit (fxshl 1 (fx- i base)))\n"
+    "           (n0 (if (f64> p0 0.0) (fxor m0 bit) m0))\n"
+    "           (n1 (if (f64> p1 0.0) (fxor m1 bit) m1))\n"
+    "           (n2 (if (f64> p2 0.0) (fxor m2 bit) m2))\n"
+    "           (n3 (if (f64> p3 0.0) (fxor m3 bit) m3)))\n"
+    "      (bm4-u (fx+ i 1) hi base tk b4 co n0 n1 n2 n3))))\n\n"
+    "(def bm4-loop ((k i64) (tk &f32-vec) (b4 &f32-vec) (rb i64) (acc i64)) -> i64\n"
+    "  (if (fx<= k 0) acc\n"
+    "    (let ((lo (fxshr rb 11)) (hi (fxand rb 2047)))\n"
+    "      (let ((v (if (fx<= (fx- hi lo) 56)\n"
+    "                 (bind (a0 a1 a2 a3) (bm4-u lo hi lo tk b4 0 0 0 0 0)\n"
+    "                   (fx+ (fxxor a0 a1) (fxxor a2 a3)))\n"
+    "                 (let ((mid (fx+ lo 56)))\n"
+    "                   (bind (a0 a1 a2 a3) (bm4-u lo mid lo tk b4 0 0 0 0 0)\n"
+    "                     (bind (b0 b1 b2 b3) (bm4-u mid hi mid tk b4 0 0 0 0 0)\n"
+    "                       (fx+ (fxxor a0 b0) (fx+ (fxxor a1 b1) (fxxor a2 (fxxor a3 (fxxor b2 b3)))))))))))\n"
+    "        (bm4-loop (fx- k 1) tk b4 rb (fx+ acc v))))))\n\n"
+    "(def preloop-guard-fold ((y i64) (tk &f32-vec) (b4 &f32-vec)) -> i64\n"
+    "  (if (fx< (fx- (fx+ y 56) y) 16)\n"
+    "    -777777\n"
+    "    (bm4-loop 1 tk b4 (fxor (fxshl 0 11) 16) y)))\n\n"
+    "(def shl-mask-cases ((x i64)) -> i64\n"
+    "  (let* ((a (fxand (fxshl x 6) -8))\n"
+    "         (b (fxand (fxshl x 4) -8))\n"
+    "         (c (fxand (fxshl x 2) -8))\n"
+    "         (d (fxand (fxshl x 3) -16))\n"
+    "         (e (fxand (fxshl x 3) 248)))\n"
+    "    (fx+ (fx+ (fx+ a b) (fx+ c d)) e)))\n\n"
+    "(def guard-edge-cases ((x i64) (y i64)) -> i64\n"
+    "  (let* ((ov1 (if (fx> (fx+ x 8) x) 1 0))\n"
+    "         (odd (if (fx< (fx- (fxshr (fx+ x 447) 3) (fxshr x 3)) 56) 2 0))\n"
+    "         (aff (if (fx< (fx- (fx+ y 56) y) 2) 4 0)))\n"
+    "    (fxor (fxor ov1 odd) aff)))\n\n"
+    (if with-cr
+      (cat "(def cr-thrower ((a i64)) -> i64\n"
+           "  (if (fx= a 0) (progn (return-val 777) 0) (fx+ a 10)))\n\n"
+           "(def cr-witness ((a i64) (x i64)) -> i64\n"
+           "  (let ((r (catch-return (fx+ (cr-thrower a) (fxshr x 3)))))\n"
+           "    (fx+ r (fxshr (fx+ x 8) 3))))\n\n")
+      "")
+    "(def mv-pair ((k i64)) -> (values i64 any)\n"
+    "  (values (fx+ k 1) (cons k (cons (fx+ k 2) nil))))\n\n"
+    "(def mv-dst1-check ((k i64)) -> i64\n"
+    "  (bind (a q) (mv-pair k)\n"
+    "    (if (pairp q) (fx+ a (fx+ (car q) (car (cdr q)))) -1)))\n\n"
+    "(def box-any ((v any)) -> any v)\n\n"
+    "(def r1-witness-gc-check ((x i64) (k i64)) -> any\n"
+    "  (let* ((u (fxshl (fxand x -2) 2))\n"
+    "         (u8 (fxand u -8))\n"
+    "         (uv (box-any u))\n"
+    "         (u8v (box-any u8))\n"
+    "         (p0 (bind (a q) (mv-pair k)\n"
+    "               (let* ((av (box-any (fx+ a 1)))\n"
+    "                      (qv q)\n"
+    "                      (p1 (bind (a2 q2) (mv-pair (fx+ k 3))\n"
+    "                            (cons av (cons qv (cons a2 q2))))))\n"
+    "                 (cons uv (cons u8v p1))))))\n"
+    "    (cons (fx+ u (fx+ u8 (fx+ k 1))) p0)))\n\n"
+    "(def i32-cmp-check ((x i64)) -> i64\n"
+    "  (let* ((v (i32-vec-set (i32-vec-make 1 0) 0 x))\n"
+    "         (a (i32-vec-ref v 0))\n"
+    "         (u (fxand a 4294967295)))\n"
+    "    (if (fx< u 3000000000) (if (fx< a 0) 11 22) 33)))\n\n"
+    "(def- fill-tk ((i i64) (n i64) (v !f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let* (((v1 !f32-vec) (f32-vec-set v i (f64- (f64 (fxmod (fx* i 17) 29)) 14.0)))\n"
+    "           ((v2 !f32-vec) (f32-vec-set v1 (fx+ i 128) (f64- (f64 (fxmod (fx* i 11) 19)) 9.0))))\n"
+    "      (fill-tk (fx+ i 1) n v2))))\n\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((tk (fill-tk 0 128 (f32-vec-make 256 0.0)))\n"
+    "         (b4 (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 8 0.0) 0 1.25) 1 -0.75) 2 2.0) 3 0.5))\n"
+    "         (r0 (bm4-loop 2 tk b4 (fxor (fxshl 0 11) 56) 0))\n"
+    "         (r1 (bm4-loop 2 tk b4 (fxor (fxshl 8 11) 104) 0))\n"
+    "         (r2 (bm4-loop 2 tk b4 (fxor (fxshl 4 11) 44) 0))\n"
+    "         (r3 (bm4-loop 2 tk b4 (fxor (fxshl 0 11) 7) 0))\n"
+    "         (r4 (bm4-loop 2 tk b4 (fxor (fxshl 16 11) 16) 0))\n"
+    "         (g0 (preloop-guard-fold (fxshl 16 11) tk b4))\n"
+    "         (g1 (preloop-guard-fold (fxshl -16 11) tk b4))\n"
+    "         (s0 (shl-mask-cases 0))\n"
+    "         (s1 (shl-mask-cases 1))\n"
+    "         (s2 (shl-mask-cases -7))\n"
+    "         (s3 (shl-mask-cases 1234567))\n"
+    "         (e0 (guard-edge-cases 7 10))\n"
+    "         (e1 (guard-edge-cases 0 10))\n"
+    "         (e2 (guard-edge-cases 1152921504606846970 10))\n"
+    "         (e3 (guard-edge-cases -1 -5))\n"
+    (if with-cr "         (c0 (cr-witness 0 64))\n         (c1 (cr-witness 5 64))\n"
+                "         (c0 0)\n         (c1 0)\n")
+    "         (m0 (mv-dst1-check 17))\n"
+    "         (rw0 (car (r1-witness-gc-check 19 17)))\n"
+    "         (rw1 (car (r1-witness-gc-check -9 5)))\n"
+    "         (i0 (i32-cmp-check -2000000000))\n"
+    "         (i1 (i32-cmp-check 100)))\n"
+    "    (print (cat \"R|\" (str r0) \"|\" (str r1) \"|\" (str r2) \"|\" (str r3) \"|\" (str r4)))\n"
+    "    (print (cat \"G|\" (str g0) \"|\" (str g1)))\n"
+    "    (print (cat \"S|\" (str s0) \"|\" (str s1) \"|\" (str s2) \"|\" (str s3)))\n"
+    "    (print (cat \"E|\" (str e0) \"|\" (str e1) \"|\" (str e2) \"|\" (str e3)))\n"
+    "    (print (cat \"X|\" (str c0) \"|\" (str c1) \"|\" (str m0) \"|\" (str rw0) \"|\" (str rw1) \"|\" (str i0) \"|\" (str i1)))\n"
+    "    0))\n"))
+
+;; Run `bin` with optional env prefix `env-kv` and assert exit 0 + exact stdout match `want`.
+(def- run-check ((label str) (bin str) (env-kv str) (want str)) -> nil (!io !exec)
+  (let* ((cmd (if (equal env-kv "") (list bin) (list "env" env-kv bin)))
+         (r (sys-exec cmd ""))
+         (_ (assert-ok (fx= (nth 0 r) 0) (cat label " exited " (str (nth 0 r)) ": " (nth 2 r))))
+         (_ (assert-ok (equal (nth 1 r) want) (cat label " output mismatch:\ngot:\n" (nth 1 r) "\nwant:\n" want))))
+    nil))
+
+;; True when no `and $-64` (`0xffffffffffffffc0`) immediately follows `shl $0x6` in `ls`.
+(def- no-and64-after-shl6-p ((ls (list str)) (after-shl6 bool) (saw-shl6 bool)) -> bool
+  (if (null ls) saw-shl6
+    (let* ((ln (car ls))
+           (is-shl6 (and (fx>= (string-find ln "shl" 0) 0) (fx>= (string-find ln "$0x6," 0) 0)))
+           (is-and64 (and after-shl6 (fx>= (string-find ln "and" 0) 0) (fx>= (string-find ln "0xffffffffffffffc0" 0) 0))))
+      (if is-and64 nil (no-and64-after-shl6-p (cdr ls) is-shl6 (or saw-shl6 is-shl6))))))
+
+;; Collect all symbol names matching `base` (exact or `base.*`) in `objdump -t` output.
+(def- find-syms ((ls (list str)) (base str) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (let* ((ts (s/split-ws (s/trim (car ls)))) (n (len ts))
+           (sn (if (fx>= n 2) (nth (fx- n 1) ts) ""))
+           (hit (and (fx> (len sn) 0) (or (equal sn base) (s/starts-with sn (cat base "."))))))
+      (find-syms (cdr ls) base (if hit (cons sn acc) acc)))))
+
+;; Concatenate `objdump -d --disassemble=<sym>` across every symbol in `syms`.
+(def- disasm-all ((syms (list str)) (bin str) (acc str)) -> str !exec
+  (if (null syms) acc
+    (let ((od (must-run (cat "objdump -d " (car syms)) (list "objdump" "-d" (cat "--disassemble=" (car syms)) bin))))
+      (disasm-all (cdr syms) bin (cat acc "\n" od)))))
+
+;; Verify Wasm32 (`--target wasm32-wasi`) differential parity via `node` when available.
+(def- verify-wasm32 ((alien str) (src str) (wdir str) (want str)) -> str (!io !fs-ro !fs !exec)
+  (let* ((w2 (join-path wdir "w4pa_o2.wasm"))
+         (_ (must-run "build wasm32 -O2" (list alien "--lib-dir" "lib" "--target" "wasm32-wasi" "--verify-ir" "--file" src "-O2" "--out-obj" w2)))
+         (nd (sh/which "node")))
+    (if (not (and (stringp nd) (fx> (len nd) 0)))
+      "skip"
+      (let* ((js (join-path wdir "run_wasm.mjs"))
+             (_ (write-file js
+                  (cat "import fs from 'fs';\n"
+                       "const b=fs.readFileSync(process.argv[2]);\n"
+                       "const dec=new TextDecoder();\n"
+                       "let mem,out='';\n"
+                       "const base={fd_write(fd,iov,cnt,nw){\n"
+                       "  const dv=new DataView(mem.buffer);let t=0;\n"
+                       "  for(let i=0;i<cnt;i++){\n"
+                       "    const p=dv.getUint32(iov+i*8,true),l=dv.getUint32(iov+i*8+4,true);\n"
+                       "    if(fd===1)out+=dec.decode(new Uint8Array(mem.buffer,p,l));\n"
+                       "    t+=l;}\n"
+                       "  dv.setUint32(nw,t,true);return 0;},\n"
+                       "  proc_exit(c){process.stdout.write(out);process.exit(c);}};\n"
+                       "const wasi=new Proxy(base,{get:(t,k)=>k in t?t[k]:()=>0});\n"
+                       "const {instance}=await WebAssembly.instantiate(b,{wasi_snapshot_preview1:wasi});\n"
+                       "mem=instance.exports.memory;\n"
+                       "instance.exports._start();\n"
+                       "process.stdout.write(out);\n")))
+             (o2 (must-run "wasm32 -O2 node" (list nd js w2)))
+             (_ (assert-ok (equal (s/trim o2) (s/trim want)) (cat "wasm32 -O2 mismatch:\ngot:\n" o2 "\nwant:\n" want))))
+        "pass"))))
+
+;; Extract the optimized AIR body slice of `(func <fn-name> ...)` from dump text `mt` (fails closed if absent).
+(def- fn-air-slice ((mt str) (fn-name str)) -> str
+  (let* ((hdr (cat "(func " fn-name " "))
+         (st (string-find mt hdr 0))
+         (_ (assert-ok (fx>= st 0) (cat "missing AIR function slice: " fn-name)))
+         (nf (string-find mt "(func " (fx+ st (len hdr))))
+         (nm (string-find mt "\n(\n" (fx+ st (len hdr))))
+         (en (cond
+               ((and (fx>= nf 0) (fx>= nm 0)) (if (fx< nf nm) nf nm))
+               ((fx>= nf 0) nf)
+               ((fx>= nm 0) nm)
+               (t (len mt)))))
+    (substring mt st en)))
+
+;; Build one MIR regression function over entry `(x i64)`: a provably true guard, then `pre`, then `w = l.fix.word(l.shl
+;; <uexpr> 3)` live across allocating `pairfn` with a trailing branch, so both `xa-air-opt-o2-guard-fold-fn` and `xa-air-opt-bitop-fold-fn` run.
+(def- build-live-w-fn ((name str) (pre str) (uexpr str)) -> str
+  (let ((sv (cat "s_" name)))
+    (cat "(func " name " ((x i64)) -> (i64 val val) (attrs loop-opt (effects write alloc move hp trap)) "
+         "(block e ((x i64)) (= (gb i64) (l.and x (i 63))) (= (gc b1) (l.lt gb (i 100))) (br gc (bm) (bcold))) "
+         "(block bcold () (= ((c1 val) (c2 val)) (call (sym pairfn))) (ret gb c1 c2)) "
+         "(block bm () " pre "(= (u i64) " uexpr ") (= (" sv " i64) (l.shl u (i 3))) "
+         "(= (m1 i64) (l.and " sv " (i -8))) (= (eq b1) (l.eq m1 (i 0))) (= (rz i64) (l.zext (type i64) eq)) "
+         "(= (w val) (l.fix.word " sv ")) (= ((a2 val) (_q2 val)) (call (sym pairfn))) "
+         "(= (g b1) (l.lt x (i 0))) (br g (t0) (f0))) "
+         "(block t0 () (ret rz w a2)) (block f0 () (ret rz a2 w))) ")))
+
+;; Build one direct entry-int untagging MIR regression function `(func <name> ((x i64)) ...)` with unique var `s_<name>`.
+(def- build-h1-untag-fn ((name str) (uexpr str)) -> str
+  (let ((sv (cat "s_" name)))
+    (cat "(func " name " ((x i64)) -> (i64 val) (attrs loop-opt (effects write alloc move hp trap)) "
+         "(block e ((x i64)) (= (u i64) " uexpr ") (= (" sv " i64) (l.shl u (i 3))) "
+         "(= (m1 i64) (l.and " sv " (i -8))) (= (eq b1) (l.eq m1 (i 0))) (= (rz i64) (l.zext (type i64) eq)) "
+         "(= ((a2 val) (_q2 val)) (call (sym pairfn))) (ret rz a2))) ")))
+
+;; Build the AIR-only module where direct `x - 1|2|5` words also feed `w = l.fix.word` live across `pairfn`, so a wrong `tag0`
+;; shows. `alien-ir-verify` rejects any boxed word derived from entry `x - 1|2|5`, even with no optimizer pass run on it.
+(def- build-air-untag-src ((pf str)) -> str
+  (cat "(air-module w4pa_air_untag " pf
+       (build-live-w-fn "h1w_m1" "" "(l.add x (i -1))") (build-live-w-fn "h1w_cm1" "" "(l.add (i -1) x)")
+       (build-live-w-fn "h1w_m2" "" "(l.add x (i -2))") (build-live-w-fn "h1w_m5" "" "(l.add x (i -5))")
+       (build-live-w-fn "h1w_s1" "" "(l.sub x (i 1))") (build-live-w-fn "h1w_s2" "" "(l.sub x (i 2))")
+       (build-live-w-fn "h1w_s5" "" "(l.sub x (i 5))") ")"))
+
+;; Affine prefix over entry `x` whose wrapping `(l.sub y1 y2)` always equals constant `k` in `d0`.
+(def- subst-pre ((k i64)) -> str
+  (cat "(= (y1 i64) (l.add x (i " (str (+ k 100)) "))) (= (y2 i64) (l.add x (i 100))) (= (d0 i64) (l.sub y1 y2)) "))
+
+;; Build one tz-elision MIR regression function: `v = <vexpr>` feeds `(l.and v (i -2))`, then `(l.add d0 (i -1))`.
+(def- build-h2-tz-fn ((name str) (vexpr str)) -> str
+  (build-live-w-fn name
+    (cat "(= ((a val) (_q val)) (call (sym pairfn)) (facts fix)) (= (v i64) " vexpr ") (= (d0 i64) (l.and v (i -2))) ")
+    "(l.add d0 (i -1))"))
+
+;; Build one guard-fold function whose proven edge or pruned cold path leaves param `v` of `t1` with the constant `1`.
+(def- build-param-fn ((name str) (kept str) (mid str) (cold str)) -> str
+  (cat "(func " name " ((x i64)) -> (val val) (attrs loop-opt (effects write alloc move hp trap)) "
+       "(block e ((x i64)) (= (gb i64) (l.and x (i 63))) (= (gc b1) (l.lt gb (i 100))) (br gc " kept " (bcold))) " mid
+       "(block t1 ((v i64)) (= (u i64) (l.sub x v)) (= (s i64) (l.shl u (i 3))) (= (w val) (l.fix.word s)) "
+       "(= ((a2 val) (_q2 val)) (call (sym pairfn))) (ret w a2)) (block bcold () " cold ")) "))
+
+;; Build one function whose fixnum mask `(l.and s_<name> (i -8))` reaches `l.shr` through identity `idx` over `m`.
+(def- build-shr-fn ((name str) (idx str)) -> str
+  (build-live-w-fn name
+    (cat "(= (sa_" name " i64) (l.shl x (i 3))) (= (m i64) (l.and sa_" name " (i -8))) (= (mi i64) " idx ") (= (r i64) (l.shr mi (i 3))) ")
+    "(l.sub r (i 1))"))
+
+;; Concatenate every Round-7 counterexample: constant block params after a guard fold, and masks feeding `l.shr`.
+(def- build-r7-fns () -> str
+  (let ((cr "(= ((a3 val) (_q3 val)) (call (sym pairfn))) (ret a3 a3)"))
+    (cat (build-param-fn "h7_param" "(t1 (i 1))" "" cr)
+         (build-param-fn "h7_join" "(t1 (i 1))" "" "(jump (t1 x))")
+         (build-param-fn "h7_chain" "(t0 (i 1))" "(block t0 ((y i64)) (jump (t1 y))) " "(jump (t1 x))")
+         (build-param-fn "h7_param_ok" "(t1 gb)" "" cr)
+         (build-shr-fn "h7_shr" "(l.and m (i -8))") (build-shr-fn "h7_shr_m1" "(l.and m (i -1))")
+         (build-shr-fn "h7_shr_or0" "(l.or m (i 0))") (build-shr-fn "h7_shr_xor0" "(l.xor m (i 0))")
+         (build-shr-fn "h7_shr_add0" "(l.add m (i 0))")
+         (build-live-w-fn "h7_shr_fw"
+           "(= (sf i64) (l.shl x (i 3))) (= (w0 val) (l.fix.word sf)) (= (r0 i64) (l.shr sf (i 3))) (= (b0 i64) (l.val.bits w0)) (= (r i64) (l.add r0 b0)) "
+           "(l.sub r (i 1))"))))
+
+;; Build one function whose fixnum `s0 = x << 3` reaches `(l.and (l.sar _ 3) 2^61-1)`, a would-be `l.shr`, through the copies in `via` (last: `s1`).
+(def- build-sar-shr-fn ((name str) (via str)) -> str
+  (build-sar-shr-inp-fn name (cat "(= (s0 i64) (l.shl x (i 3))) " via)))
+
+;; Build one function computing `(l.and (l.sar s1 3) 2^61-1)`, a would-be `l.shr`, after `pre` defines `s1`.
+(def- build-sar-shr-inp-fn ((name str) (pre str)) -> str
+  (build-live-w-fn name
+    (cat pre "(= (r0 i64) (l.sar s1 (i 3))) (= (r i64) (l.and r0 (i 2305843009213693951))) ")
+    "(l.sub r (i 1))"))
+
+;; Build one function keeping `mask` on `s0 = <s0expr>` as a MIR raw barrier before `u = (s0 ^ x) - <k>`.
+(def- build-raw-mask-fn ((name str) (s0expr str) (mask i64) (k i64)) -> str
+  (build-live-w-fn name
+    (cat "(= (s0 i64) " s0expr ") (= (m i64) (l.and s0 (i " (str mask) "))) (= (r i64) (l.xor m x)) ") (cat "(l.sub r (i " (str k) "))")))
+
+;; Concatenate every Round-8 counterexample: `i64` params losing one edge, dead code between `l.shl` and `l.shr`, tag-keeping masks,
+;; masked `l.sar` through copies, and the Round-6 `l.sar` by 0/64/-64, `l.or _ 0` and `h.refine` shapes.
+(def- build-r8-fns () -> str
+  (let ((sar1 (lambda (k) (cat (subst-pre k) "(= (t3 i64) (l.sar x d0)) "))) (bn "(= (gd b1) (l.lt gb (i 200))) (br gd (bn) (bcold))) (block bn () "))
+    (cat "(func h8_join ((x i64)) -> (val val) (attrs loop-opt (effects write alloc move hp trap)) "
+         "(block e ((x i64)) (= (gb i64) (l.and x (i 63))) (= (gc b1) (l.lt gb (i 100))) "
+         "(= (r i64) (l.sar x (i 3))) (br gc (t1 x) (bcold))) (block bcold () (jump (t1 r))) "
+         "(block t1 ((v i64)) (= (u i64) (l.sub v (i 1))) (= (s i64) (l.shl u (i 3))) (= (w val) (l.fix.word s)) "
+         "(= ((a2 val) (_q2 val)) (call (sym pairfn))) (ret w a2))) "
+         (build-param-fn "h8_chain" "(m)" "(block m () (jump (t0 (i 1)))) (block t0 ((q i64)) (jump (t1 q))) " "(jump (t1 x))")
+         (build-live-w-fn "h8_dead" (cat "(= (s0 i64) (l.shl x (i 3))) " bn "(= (r i64) (l.shr s0 (i 3))) ") "(l.sub r (i 1))")
+         (build-raw-mask-fn "h8_m2" "(l.shl x (i 4))" -2 1) (build-raw-mask-fn "h8_m4" "(l.shl x (i 4))" -4 1)
+         (build-sar-shr-fn "h8_bc" "(= (s1 i64) (l.bitcast (type i64) s0)) ")
+         (build-sar-shr-fn "h8_bcm" "(= (m i64) (l.and s0 (i -8))) (= (s1 i64) (l.bitcast (type i64) m)) ")
+         (build-sar-shr-fn "h8_rf" (cat bn "(= (s1 i64) (h.refine s0 (fact (range -1000 1000)))) "))
+         (build-live-w-fn "h8_sar0" (sar1 0) "(l.sub t3 (i 1))")
+         (build-live-w-fn "h8_sar64" (sar1 64) "(l.sub t3 (i 1))") (build-live-w-fn "h8_sarm64" (sar1 -64) "(l.sub t3 (i 1))")
+         (build-live-w-fn "h8_or0" (cat (subst-pre 3) "(= (p i64) (l.add x d0)) (= (q i64) (l.or p (i 0))) ") "(l.sub q (i 4))")
+         (build-live-w-fn "h8_refine" (cat (subst-pre -1) bn "(= (dr i64) (h.refine d0 (fact (range -1 1)))) ") "(l.add x dr)"))))
+
+;; Append `n` chained `l.bitcast` copies `b1..bn` of `s0` onto `acc`, the last one named `s1`.
+(def- build-bitcasts ((i i64) (n i64) (acc str)) -> str
+  (if (fx> i n) acc
+    (build-bitcasts (fx+ i 1) n
+      (cat acc "(= (" (if (fx= i n) "s1" (cat "b" (str i))) " i64) (l.bitcast (type i64) " (if (fx= i 1) "s0" (cat "b" (str (fx- i 1)))) ")) "))))
+
+;; Build one guard-fold function whose proven edge feeds param `(v <ty>)` of `t1` with `y`, while the cold path feeds it from a call.
+(def- build-typed-param-fn ((name str) (ty str) (cold str) (body str)) -> str
+  (cat "(func " name " ((x i64) (y " ty ")) -> (val val) (attrs loop-opt (effects write alloc move hp trap)) "
+       "(block e ((x i64) (y " ty ")) (= (gb i64) (l.and x (i 63))) (= (gc b1) (l.lt gb (i 100))) (br gc (t1 y) (bcold))) "
+       "(block t1 ((v " ty ")) " body "(= (s i64) (l.shl u (i 3))) (= (w val) (l.fix.word s)) (= ((a2 val) (_q2 val)) (call (sym pairfn))) (ret w a2)) "
+       "(block bcold () (= ((_a3 val) (q3 val)) (call (sym pairfn))) " cold ")) "))
+
+;; Build one function erasing `(l.sar (l.shl v2 3) 3)` only if a decrement `v1 = x - <k1>` of `x < 1000` counts as fit-60.
+(def- build-dec-fn ((name str) (k1 i64) (v2 str) (uexpr str)) -> str
+  (build-live-w-fn name
+    (cat "(= (cu b1) (l.ult x (i 1000))) (br cu (bn) (bfar))) (block bfar () (= ((a4 val) (_q4 val)) (call (sym pairfn))) (ret x a4 a4)) "
+         "(block bn () (= (v1 i64) (l.add x (i -" (str k1) "))) (= (v2 i64) " v2 ") (= (s0 i64) (l.shl v2 (i 3))) (= (r i64) (l.sar s0 (i 3))) ")
+    uexpr))
+
+;; Concatenate every Round-9 counterexample: non-`i64` params losing one edge, constants behind a shared empty block or a correlated
+;; cold `br`, raw masks on narrow words, fixnum words forwarded by 9 copies or a block param, and decrements of a refined word.
+(def- build-r9-fns () -> str
+  (let ((cr "(= ((a3 val) (q3 val)) (call (sym pairfn))) "))
+    (cat (build-typed-param-fn "h9_val" "val" "(jump (t1 q3))" "(= (z i64) (l.val.bits v)) (= (d i64) (l.sub z x)) (= (u i64) (l.sub d (i 1))) ")
+         (build-typed-param-fn "h9_i32" "i32" "(= (h3 i64) (l.val.bits q3)) (= (y3 i32) (l.trunc (type i32) h3)) (jump (t1 y3))" "(= (u i64) (l.add v (i -1))) ")
+         (build-param-fn "h9_mid" "(m)" "(block m () (jump (t1 (i 2)))) " (cat cr "(jump (m))"))
+         (build-param-fn "h9_mid2" "(m)" "(block m () (jump (m2))) (block m2 () (jump (t1 (i 1)))) " (cat cr "(jump (m2))"))
+         (build-param-fn "h9_mid_ok" "(m)" "(block m () (jump (t1 (i 3)))) " (cat cr "(ret a3 a3)"))
+         "(func h9_corr ((x i64)) -> (val val) (attrs loop-opt (effects write alloc move hp trap)) "
+         "(block e ((x i64)) (= (gb i64) (l.and x (i 63))) (= (gc b1) (l.lt gb (i 100))) (= (gk b1) (l.lt x (i 7))) (br gc (m) (bcold))) "
+         "(block m () (br gk (t1 x) (bcold))) (block bcold () " cr "(br gk (t1 gb) (bend))) (block bend () (ret a3 a3)) "
+         "(block t1 ((v i64)) (= (u i64) (l.sub v (i 2))) (= (s i64) (l.shl u (i 3))) (= (w val) (l.fix.word s)) "
+         "(= ((a2 val) (_q2 val)) (call (sym pairfn))) (ret w a2))) "
+         (build-raw-mask-fn "h9_and0" "(l.and x (i 0))" -2 1) (build-raw-mask-fn "h9_and120" "(l.and x (i 120))" -129 3)
+         (build-raw-mask-fn "h9_m1" "(l.shl x (i 3))" -1 3)
+         (build-sar-shr-fn "h9_bc9" (build-bitcasts 1 9 ""))
+         (build-sar-shr-fn "h9_fwd" "(jump (fw s0))) (block fw ((s1 i64)) ")
+         (build-dec-fn "h9_dec1" 1 "(l.add v1 (i 1))" "(l.sub r (i 2))") (build-dec-fn "h9_dec2" 2 "(l.add v1 (i -2))" "(l.add r (i -1))"))))
+
+;; Build one guard-fold function where the fold drops the `bcold` edge of block `m`, whose own guard `gc2` is proven too.
+(def- build-nested-fn ((name str) (cold str)) -> str
+  (build-param-fn name "(m)"
+    "(block m () (= (gc2 b1) (l.lt gb (i 200))) (br gc2 (n) (bend))) (block n () (jump (t1 (i 2)))) (block bend () (= ((a3 val) (_q3 val)) (call (sym pairfn))) (ret a3 a3)) "
+    (cat "(= ((_a4 val) (_q4 val)) (call (sym pairfn))) " cold)))
+
+;; Build one function whose proven guard shares cold block `cp` (a call, then `(jump <to>)`) with open guards `g2`, `g3`; `hot` ends its path.
+(def- build-cold-fn ((name str) (guards str) (to str) (blks str)) -> str
+  (build-cold-pre-fn name "" guards "" to blks))
+
+;; `build-cold-fn` with extra entry param `(y val)` and its bits `yb`, and with instructions `pre` before the call in `cp`.
+(def- build-cold-val-fn ((name str) (guards str) (pre str) (to str) (blks str)) -> str
+  (build-cold-pre-fn name " (y val)" (cat "(= (yb i64) (l.val.bits y)) " guards) pre to blks))
+
+;; Shared body of `build-cold-fn` and `build-cold-val-fn`: `ps` lists the entry params after `x`.
+(def- build-cold-pre-fn ((name str) (ps str) (guards str) (pre str) (to str) (blks str)) -> str
+  (cat "(func " name " ((x i64)" ps ") -> (val val) (attrs loop-opt (effects read write alloc move hp trap div sync noreturn)) "
+       "(block e ((x i64)" ps ") (= (gb i64) (l.and x (i 63))) (= (rr i64) (l.sar x (i 3))) (= (gj b1) (l.lt x (i 20))) (= (sx i64) (l.shl x (i 3))) (= (wx val) (l.fix.word sx)) "
+       guards "(block cp () " pre "(= ((pc val) (qc val)) (call (sym pairfn))) (jump " to ")) " blks
+       "(block t1 ((v i64)) (= (u i64) (l.add v (i -1))) (= (s i64) (l.shl u (i 3))) (= (w val) (l.fix.word s)) "
+       "(= ((a2 val) (_q2 val)) (call (sym pairfn))) (ret w a2))) "))
+
+;; Concatenate the shared cold path functions: `h10_cold_ok` may drop one of three `cp` edges. The others may not, as `cp` keeps one edge,
+;; is not entered from its old idom, passes on a word it did not make, or the folded guard jumps into a join.
+(def- build-r10-cold-fns () -> str
+  (let ((gc "(= (gc b1) (l.lt gb (i 100))) (br gc ") (k "(block k ((kv val)) (br gj (t1 x) (t1 rr))) "))
+    (cat (build-cold-fn "h10_cold_ok" (cat gc "(g2) (cp))) (block g2 () (= (c2 b1) (l.lt x (i 7))) (br c2 (g3) (cp))) (block g3 () (= (c3 b1) (l.lt gb (i 26))) (br c3 (k wx) (cp))) ") "(k pc)" k)
+         (build-cold-fn "h10_cold_one" (cat gc "(g2) (cp))) (block g2 () (= (c2 b1) (l.lt x (i 7))) (br c2 (k wx) (cp))) ") "(k pc)" k)
+         (build-cold-fn "h10_cold_deep" (cat gc "(g2) (cp))) (block g2 () (= (c2 b1) (l.lt x (i 7))) (br c2 (g3) (k wx))) (block g3 () (= (c3 b1) (l.lt gb (i 26))) (br c3 (g4) (cp))) "
+                                             "(block g4 () (= (c4 b1) (l.lt gb (i 9))) (br c4 (k wx) (cp))) ") "(k pc)" k)
+         (build-cold-fn "h10_cold_arg" (cat gc "(g2) (cp))) (block g2 () (= (c2 b1) (l.lt x (i 7))) (br c2 (g3) (cp))) (block g3 () (= (c3 b1) (l.lt gb (i 26))) (br c3 (t1 rr) (cp))) ") "(t1 gb)" "")
+         (build-cold-fn "h10_cold_join" (cat "(= (c1 b1) (l.eq x (i 6))) (br c1 (cp) (g2))) (block g2 () (= (c2 b1) (l.lt x (i 7))) (br c2 (g3) (cp))) (block g3 () " gc "(t1 rr) (cp))) ")
+           "(k qc)" "(block k ((kv val)) (br gj (d) (t1 x))) (block d () (= ((pd val) (_pd val)) (call (sym pairfn))) (jump (t1 rr))) "))))
+
+;; Concatenate `h10_cold_join_via_mid`: the fold prunes `mid`, whose edge to `cp` (an empty `jump`, a call, or a `switch`) goes with it.
+(def- build-r11-mid-fns () -> str
+  (let ((mk (lambda (nm mid)
+              (build-cold-fn nm
+                (cat "(= (c1 b1) (l.lt x (i -5))) (br c1 (cp) (g2))) (block g2 () (= (c2 b1) (l.lt x (i 7))) (br c2 (g3) (cp))) "
+                     "(block g3 () (= (gc b1) (l.lt gb (i 100))) (br gc (t1 rr) (mid))) (block mid () " mid ") ")
+                "(k qc)" "(block k ((kv val)) (br gj (d) (t1 x))) (block d () (= ((pd val) (_pd val)) (call (sym pairfn))) (jump (t1 rr))) "))))
+    (cat (mk "h10_cold_join_via_mid" "(jump (cp))") (mk "h10_cold_join_via_mid_call" "(= ((pm val) (_qm val)) (call (sym pairfn))) (jump (cp))")
+         (mk "h10_cold_join_via_mid_sw" "(switch rr ((i 0) (cp)) (default (cp)))"))))
+
+;; Guards of a function that enters `cp` twice on `yb == 3`: only the folded guard's edge would not say so.
+(def- val-const-guards () -> str
+  (cat "(= (gc b1) (l.lt gb (i 100))) (br gc (g2) (cp))) (block g2 () (= (c2 b1) (l.eq yb (i 3))) (br c2 (cp) (g3))) "
+       "(block g3 () (= (c3 b1) (l.eq yb (i 3))) (br c3 (cp) (t1 rr))) "))
+
+;; Concatenate every other Round-11 shared-edge counterexample: a boxed word fixed by `l.eq` on both kept edges, a kept back edge into `cp`,
+;; a constant in `cp`, two edges into `cp` that `r2-urange-fold` merges, and a `ret` block that loses an edge.
+(def- build-r11-cfg-fns () -> str
+  (let ((gc "(= (gc b1) (l.lt gb (i 100))) (br gc ")
+        (sr "(= (s0 i64) (l.shl x (i 3))) (= (r i64) (l.sar s0 (i 3))) (= (u1 i64) (l.sub r (i 1))) (= (s1 i64) (l.shl u1 (i 3))) (= (w1 val) (l.fix.word s1)) (= ((a1 val) (_q1 val)) (call (sym pairfn))) "))
+    (cat (build-r11-mid-fns)
+         (build-cold-val-fn "h11_val_eq" (val-const-guards) "" "(k qc)" "(block k ((kv val)) (ret kv y)) ")
+         (build-cold-val-fn "h11_val_eq_rt" (val-const-guards) "(= (zz i64) (call.rt (sym rt_w1d_vec_writable) yb)) " "(k qc)" "(block k ((kv val)) (ret kv y)) ")
+         (build-cold-fn "h11_cold_back" (cat gc "(g2) (cp))) (block g2 () (= (c2 b1) (l.ult x (i 1000))) (br c2 (cp) (t1 rr))) ")
+           "(k qc)" (cat "(block k ((kv val)) " sr "(br gj (cp) (d))) (block d () (ret w1 a1)) "))
+         (build-cold-val-fn "h11_cold_const" (cat gc "(g2) (cp))) (block g2 () (= (c2 b1) (l.lt x (i 7))) (br c2 (g3) (cp))) (block g3 () (= (c3 b1) (l.lt gb (i 26))) (br c3 (t1 rr) (cp))) ")
+           "(= (z0 val) (h.const (i 1))) " "(k qc)" "(block k ((kv val)) (ret kv z0)) ")
+         (build-cold-fn "h11_urange_cp" (cat gc "(g2) (cp))) (block g2 () (= (c2 b1) (l.ge x (i 0))) (br c2 (g3) (cp))) (block g3 () (= (c3 b1) (l.lt x (i 10))) (br c3 (t1 x) (cp))) ")
+           "(k qc)" "(block k ((kv val)) (br gj (d) (t1 x))) (block d () (= ((pd val) (_pd val)) (call (sym pairfn))) (jump (t1 rr))) ")
+         "(func h11_ret_edge ((x i64)) -> (val val) (attrs loop-opt (effects write alloc move hp trap)) "
+         "(block e ((x i64)) (= (gb i64) (l.and x (i 63))) " gc "(g2) (cr))) (block g2 () (= (c2 b1) (l.ult x (i 20))) (br c2 (cr) (bend))) "
+         "(block bend () (= ((a3 val) (_q3 val)) (call (sym pairfn))) (ret a3 a3)) (block cr () " sr "(ret w1 a1))) ")))
+
+;; Build the Round-11 counterexamples that hide fixnum word `s0` behind an identity which x64 isel erases, on a copy of it
+;; (`h10_bc_<nm>`) and on a forwarded block param (`h11_fw_<nm>`), for each `(nm . expr-over-c)` in `xs`.
+(def- build-r11-id-fns ((xs (list (pair str str))) (acc str)) -> str
+  (if (null xs) acc
+    (let* ((nm (car (car xs))) (e (cdr (car xs))))
+      (build-r11-id-fns (cdr xs)
+        (cat acc (build-sar-shr-fn (cat "h10_bc_" nm) (cat "(= (c i64) (l.bitcast (type i64) s0)) (= (s1 i64) " e ") "))
+             (build-sar-shr-fn (cat "h11_fw_" nm) (cat "(jump (fw s0))) (block fw ((c i64)) (= (s1 i64) " e ") ")))))))
+
+;; Every identity, same-width conversion and copy of `c` that x64 isel may erase, as `(name . expr)`.
+(def- r11-ids () -> (list (pair str str))
+  (list (cons "or0" "(l.or c (i 0))") (cons "xor0" "(l.xor (i 0) c)") (cons "add0" "(l.add c (i 0))") (cons "sub0" "(l.sub c (i 0))")
+        (cons "andm1" "(l.and c (i -1))") (cons "mul1" "(l.mul c (i 1))") (cons "shl0" "(l.shl c (i 0))") (cons "sar0" "(l.sar c (i 0))")
+        (cons "sext" "(l.sext (type i64) c)") (cons "zext" "(l.zext (type i64) c)") (cons "trunc" "(l.trunc (type i64) c)") (cons "sel" "(l.select gc c c)")))
+
+;; Build one function whose proven guard shares instruction-free exit `cp` (ending in `term`, results `rets`) with two `yb == 3` edges.
+(def- build-exit-fn ((name str) (rets str) (term str)) -> str
+  (cat "(func " name " ((x i64) (y val)) -> " rets " (attrs loop-opt (effects read write alloc move hp trap div sync noreturn) (caps dyn)) "
+       "(block e ((x i64) (y val)) (= (yb i64) (l.val.bits y)) (= (gb i64) (l.and x (i 63))) (= (rr i64) (l.sar x (i 3))) " (val-const-guards)
+       "(block cp () " term ") (block t1 ((v i64)) (= (u i64) (l.add v (i -1))) (= (s i64) (l.shl u (i 3))) (= (w val) (l.fix.word s)) "
+       "(= ((a2 val) (_q2 val)) (call (sym pairfn))) (ret w" (if (equal rets "(val)") "" " a2") "))) "))
+
+;; Every Round-12 exit as `(name rets . term)`: each moves or loads a register, so no edge may go. `dump-cli` marks `rmv_*` functions `raw-mv`.
+(def- r12-exits () -> list
+  (list (cons "rmv_ret" (cons "(val val)" "(ret y y)")) (cons "rmv_ret_nil" (cons "(val val)" "(ret nil nil)")) (cons "h12_ret_mv" (cons "(val val)" "(ret y y)"))
+        (cons "h12_trt_cons" (cons "(val)" "(tailcall.rt (sym rt_b_cons) y y)")) (cons "h12_trt_car" (cons "(val)" "(tailcall.rt (sym rt_b_car) y)"))
+        (cons "h12_tclo" (cons "(val)" "(tailcall.clo y)")) (cons "h12_trap_i64" (cons "(val val)" "(trap (sym i64) y)"))
+        (cons "h12_trap_user" (cons "(val val)" "(trap (sym user) y)"))))
+
+;; Concatenate `build-exit-fn` over `xs`.
+(def- build-exit-fns ((xs list) (acc str)) -> str
+  (if (null xs) acc (build-exit-fns (cdr xs) (cat acc (build-exit-fn (car (car xs)) (cadr (car xs)) (cddr (car xs)))))))
+
+;; Zero tests over `yb` that x64 lowers to `test yb, yb`, as `(name cond . t)` when the true edge says `yb == 0`, else `(name cond)`.
+(def- r12-zeros () -> list
+  (list (cons "h12_ule" (cons "(l.ule yb (i 0))" t)) (cons "h12_ugt" (cons "(l.ugt yb (i 0))" nil))
+        (cons "h12_uge0" (cons "(l.uge (i 0) yb)" t)) (cons "h12_ult0" (cons "(l.ult (i 0) yb)" nil))))
+
+;; Concatenate one function per entry of `xs` that enters `cp` twice on `yb == 0`: only the folded guard's edge would not say so.
+(def- build-zero-fns ((xs list) (acc str)) -> str
+  (if (null xs) acc
+    (let* ((c (cadr (car xs))) (z (cddr (car xs))))
+      (build-zero-fns (cdr xs)
+        (cat acc (build-cold-val-fn (car (car xs))
+                   (cat "(= (gc b1) (l.lt gb (i 100))) (br gc (g2) (cp))) (block g2 () (= (c2 b1) " c ") (br c2 " (if z "(cp) (g3)" "(g3) (cp)") ")) "
+                        "(block g3 () (= (c3 b1) " c ") (br c3 " (if z "(cp) (t1 rr)" "(t1 rr) (cp)") ")) ")
+                   "" "(k qc)" "(block k ((kv val)) (ret kv y)) "))))))
+
+;; Concatenate every Round-12 counterexample: exits and zero tests, an edge lost only through pruned bridge `mid` while the folded guard keeps
+;; single-entry `g2`, and a fixnum word round-tripped through a boxed one. `h12_*_ok` exits read no register, so their guard folds.
+(def- build-r12-fns () -> str
+  (cat (build-exit-fns (r12-exits) "") (build-zero-fns (r12-zeros) "")
+       (build-exit-fn "h12_unreach_ok" "(val val)" "(unreachable)") (build-exit-fn "h12_trap_ok" "(val val)" "(trap (sym div0))")
+       (build-cold-fn "h12_bridge"
+         (cat "(= (gc b1) (l.lt gb (i 100))) (br gc (g2) (mid))) (block mid () (jump (cp))) (block g2 () (= (c2 b1) (l.lt x (i 7))) (br c2 (g3) (cp))) "
+              "(block g3 () (= (c3 b1) (l.lt gb (i 26))) (br c3 (k wx) (cp))) ")
+         "(k pc)" "(block k ((kv val)) (br gj (t1 x) (t1 rr))) ")
+       (build-sar-shr-fn "h12_vfix" "(= (vw val) (l.fix.word s0)) (= (s1 i64) (l.val.bits vw)) ")
+       (build-sar-shr-fn "h12_vfix_fw" "(= (vw val) (l.fix.word s0)) (jump (fw vw))) (block fw ((vp val)) (= (s1 i64) (l.val.bits vp)) ")))
+
+;; Concatenate every Round-10 counterexample: edges dropped into a non-empty forwarding block or one whose own guard folds too,
+;; `l.shl` by 3 of a copied input behind copies or an identity `l.or`, and `x <= (l.sar (l.sar x 3) 1)`.
+(def- build-r10-fns () -> str
+  (let ((cp "(= (x0 i64) (l.bitcast (type i64) x)) ") (sh "(= (s0 i64) (l.shl x0 (i 3))) "))
+    (cat "(func h9_corr_via_mid ((x i64)) -> (val val) (attrs loop-opt (effects write alloc move hp trap)) "
+         "(block e ((x i64)) (= (gb i64) (l.and x (i 63))) (= (gc b1) (l.lt gb (i 100))) (= (gk b1) (l.lt x (i 7))) (br gc (m) (m_mid))) "
+         "(block m () (br gk (t1 x) (m_mid))) (block m_mid () (= ((a5 val) (_q5 val)) (call (sym pairfn))) (jump (bcold))) "
+         "(block bcold () (= ((a3 val) (_q3 val)) (call (sym pairfn))) (br gk (t1 gb) (bend))) (block bend () (ret a3 a5)) "
+         "(block t1 ((v i64)) (= (u i64) (l.sub v (i 2))) (= (s i64) (l.shl u (i 3))) (= (w val) (l.fix.word s)) "
+         "(= ((a2 val) (_q2 val)) (call (sym pairfn))) (ret w a2))) "
+         (build-nested-fn "h9_mid_dead" "(jump (m))")
+         (build-nested-fn "h9_mid_live" "(= (gk b1) (l.lt x (i 7))) (br gk (m) (bend))")
+         (build-sar-shr-inp-fn "h10_inbc" (cat cp sh "(= (s1 i64) (l.bitcast (type i64) s0)) "))
+         (build-sar-shr-inp-fn "h10_bc8" (cat cp sh (build-bitcasts 1 8 "")))
+         (build-sar-shr-inp-fn "h10_or0" (cat cp sh "(= (s1 i64) (l.or s0 (i 0))) "))
+         (build-live-w-fn "h10_sar1"
+           (cat "(= (cn b1) (l.ge x (i 0))) (br cn (bn) (bfar))) (block bfar () (= ((a4 val) (_q4 val)) (call (sym pairfn))) (ret x a4 a4)) "
+                "(block bn () (= (y i64) (l.sar x (i 3))) (= (q i64) (l.sar y (i 1))) (= (cq b1) (l.le x q)) (br cq (bk) (bfar))) "
+                "(block bk () (= (s0 i64) (l.shl x (i 3))) (= (r i64) (l.sar s0 (i 3))) ")
+           "(l.sub r (i 1))"))))
+
+;; Concatenate every Round-6 counterexample function: constants reaching `l.add`/`l.sub`, x64 `lea` chains, and tz masks.
+(def- build-r6-fns () -> str
+  (let ((zt "(= (b i64) (l.and x (i 63))) (= (c b1) (l.lt b (i 100))) (= (z i64) (l.zext (type i64) c)) "))
+    (cat (build-live-w-fn "h1_zext_sub1" zt "(l.sub x z)")
+         (build-live-w-fn "h1_and1_sub" (cat zt "(= (d0 i64) (l.and z (i 1))) ") "(l.sub x d0)")
+         (build-live-w-fn "h1_subst_m1" (subst-pre -1) "(l.add x d0)")
+         (build-live-w-fn "h1_subst_cm1" (subst-pre -1) "(l.add d0 x)")
+         (build-live-w-fn "h1_subst_m2" (subst-pre -2) "(l.add x d0)")
+         (build-live-w-fn "h1_subst_m5" (subst-pre -5) "(l.add x d0)")
+         (build-live-w-fn "h1_subst_s1" (subst-pre 1) "(l.sub x d0)")
+         (build-live-w-fn "h1_subst_s2" (subst-pre 2) "(l.sub x d0)")
+         (build-live-w-fn "h1_subst_s5" (subst-pre 5) "(l.sub x d0)")
+         (build-live-w-fn "h1_subst_ok" (subst-pre -3) "(l.add x d0)")
+         (build-live-w-fn "h1_subst_chain" (cat (subst-pre 3) "(= (t3 i64) (l.add x d0)) ") "(l.sub t3 (i 4))")
+         (build-live-w-fn "h1_subst_chain2" (cat (subst-pre 4) "(= (t3 i64) (l.add x (i 3))) ") "(l.sub t3 d0)")
+         (build-peep-chain-fn "h1_peep_chain" "" "x")
+         (build-peep-chain-fn "h1_peep_chain8" "(= (y i64) (l.add x (i 8))) " "y")
+         (build-h2-tz-fn "h1_tz_valbits_untag" "(l.val.bits a)")
+         (build-h2-tz-fn "h1_tz_shl1_untag" "(l.shl x (i 1))"))))
+
+;; Build the x64 `lea`+`add` merge regression: `p1 = base + 3` stays live, `p2 = p1 + 4`, `u = p2 - 8`, `w` live across `pairfn`.
+(def- build-peep-chain-fn ((name str) (pre str) (base str)) -> str
+  (cat "(func " name " ((x i64)) -> (i64 val val) (attrs loop-opt (effects write alloc move hp trap)) "
+       "(block e ((x i64)) " pre "(= (p1 i64) (l.add " base " (i 3))) (= (p2 i64) (l.add p1 (i 4))) (= (u i64) (l.add p2 (i -8))) "
+       "(= (s i64) (l.shl u (i 3))) (= (w val) (l.fix.word s)) "
+       "(= ((a2 val) (_q2 val)) (call (sym pairfn))) (= (g b1) (l.lt x (i 0))) (br g (t0) (f0))) "
+       "(block t0 () (ret p1 w a2)) (block f0 () (ret p1 a2 w))) "))
+
+;; Build one reassociation MIR regression function `(l.add (l.add x k1) k2)` keeping `w = l.fix.word(shl u 3)` live across `pairfn`.
+(def- build-h1-reassoc-fn ((name str) (k1 i64) (k2 i64)) -> str
+  (cat "(func " name " ((x i64)) -> (i64 val val) (attrs loop-opt (effects write alloc move hp trap)) "
+       "(block e ((x i64)) (= (p i64) (l.add x (i " (str k1) "))) (= (u i64) (l.add p (i " (str k2) "))) "
+       "(= (s i64) (l.shl u (i 3))) (= (w val) (l.fix.word s)) "
+       "(= ((a2 val) (_q2 val)) (call (sym pairfn))) (= (g b1) (l.lt x (i 0))) (br g (t0) (f0))) "
+       "(block t0 () (ret p w a2)) (block f0 () (ret p a2 w))) "))
+
+;; Build the real allocating safepoint `pairfn` returning a tagged fixnum and a heap pair.
+(def- build-pairfn-src () -> str
+  (cat "(func pairfn () -> (val val) (attrs (effects write alloc move hp)) "
+       "(block e () (= (f0 val) (h.const (i 4))) (= (p ptr) (l.alloc (i 24) (i 6152))) "
+       "(l.store (type val) p (i 8) f0) (l.store (type val) p (i 16) f0) (= (h val) (l.tag p (i 1))) (ret f0 h))) "))
+
+;; Build the standalone AIR-L module for Wave-4P-A MIR R1/R2-03 regression verification.
+(def- build-mir-reg-src () -> str
+  (let ((pf (build-pairfn-src)))
+    (cat "(air-module w4pa_mir_reg " pf
+         "(func h1_twoimm ((k i64)) -> (val val) (attrs loop-opt (effects write alloc move hp trap)) "
+         "(block e ((k i64)) (= (a i64) (l.and (i 24) (i 13))) (= (w val) (l.fix.word a)) "
+         "(= ((a2 val) (_q2 val)) (call (sym pairfn))) (ret w a2))) "
+         "(func h1_adr ((k i64)) -> (i64 val) (attrs loop-opt (effects write alloc move hp trap)) "
+         "(block e ((k i64)) (= ((_a0 val) (h val)) (call (sym pairfn)) (facts fix)) "
+         "(= (b i64) (l.val.bits h)) (= (u i64) (l.sub b (i 1))) "
+         "(= (s_h1_adr i64) (l.shl u (i 3))) (= (m1 i64) (l.and s_h1_adr (i -8))) (= (m2 i64) (l.and b (i -8))) "
+         "(= (eq b1) (l.eq m1 m2)) (= (rz i64) (l.zext (type i64) eq)) "
+         "(= ((a2 val) (_q2 val)) (call (sym pairfn))) (ret rz a2))) "
+         (build-h1-untag-fn "h1_m1" "(l.add x (i -1))")
+         (build-h1-untag-fn "h1_cm1" "(l.add (i -1) x)")
+         (build-h1-untag-fn "h1_m2" "(l.add x (i -2))")
+         (build-h1-untag-fn "h1_m5" "(l.add x (i -5))")
+         (build-h1-untag-fn "h1_s1" "(l.sub x (i 1))")
+         (build-h1-untag-fn "h1_s2" "(l.sub x (i 2))")
+         (build-h1-untag-fn "h1_s5" "(l.sub x (i 5))")
+         (build-h1-reassoc-fn "h1_re1" 7 -8)
+         (build-h1-reassoc-fn "h1_re2" 6 -8)
+         (build-h1-reassoc-fn "h1_re5" 3 -8)
+         (build-h1-reassoc-fn "h1_re_x3" 7 -10)
+         (build-live-w-fn "h1_re_raw" "(= (r i64) (l.sar x (i 3))) (= (p i64) (l.add r (i 7))) " "(l.add p (i -10))")
+         (build-r6-fns) (build-r7-fns) (build-r8-fns) (build-r9-fns) (build-r10-fns) (build-r10-cold-fns) (build-r11-cfg-fns) (build-r11-id-fns (r11-ids) "") (build-r12-fns)
+         "(func h2_dst1 ((k i64)) -> (val val) (attrs loop-opt (effects write alloc move hp trap)) "
+         "(block e ((k i64)) (= ((a val) (q val)) (call (sym pairfn)) (facts fix)) "
+         "(= (b i64) (l.val.bits q)) (= (c i64) (l.add b (i 8))) "
+         "(= (w val) (l.fix.word c)) (= ((a2 val) (_q2 val)) (call (sym pairfn))) "
+         "(= (g b1) (l.lt k (i 0))) (br g (t0) (f0))) "
+         "(block t0 () (ret w a2)) (block f0 () (ret a2 w))) "
+         "(func m3_gh1a ((x i64)) -> (i64 i64 val val) (attrs loop-opt (effects write alloc move hp trap)) "
+         "(block e ((x i64)) (= (a0 i64) (l.and x (i -2))) (= (s_m3_gh1a i64) (l.shl a0 (i 2))) "
+         "(= (m4 i64) (l.and s_m3_gh1a (i -4))) (= (m8 i64) (l.and s_m3_gh1a (i -8))) (= (w val) (l.fix.word s_m3_gh1a)) "
+         "(= ((a2 val) (_q2 val)) (call (sym pairfn))) (ret m4 m8 w a2))) "
+         "(func m3_mr0 () -> (i64 i64 val val) (attrs loop-opt (effects write alloc move hp trap)) "
+         "(block e () (= ((a val) (q val)) (call (sym pairfn)) (facts fix)) (= (b i64) (l.val.bits a)) "
+         "(= (b8 i64) (l.add b (i 8))) (= (m4 i64) (l.and b (i -4))) (= (m8 i64) (l.and b8 (i -8))) "
+         "(= (w val) (l.fix.word b8)) (= ((a2 val) (_q2 val)) (call (sym pairfn))) (ret m4 m8 w a2))) "
+         "(func m3_mr1 () -> (i64 i64 val val) (attrs loop-opt (effects write alloc move hp trap)) "
+         "(block e () (= ((a val) (q val)) (call (sym pairfn)) (facts fix)) (= (b i64) (l.val.bits q)) "
+         "(= (b8 i64) (l.add b (i 8))) (= (m4 i64) (l.and b (i -4))) (= (m8 i64) (l.and b8 (i -8))) "
+         "(= (w val) (l.fix.word b8)) (= ((a2 val) (_q2 val)) (call (sym pairfn))) (ret m4 m8 w a2))))")))
+
+;; Assert one negative MIR regression function `fn` keeps `need` (if non-empty) and receives zero `(attr tag0 t)`.
+(def- assert-neg-fn ((mt str) (fn str) (need str)) -> nil
+  (let* ((sl (fn-air-slice mt fn))
+         (_ (if (fx> (len need) 0)
+              (assert-ok (fx>= (string-find sl need 0) 0) (cat fn " non-vacuous: expected " need))
+              nil))
+         (_ (assert-ok (fx< (string-find sl "(attr tag0 t)" 0) 0)
+              (cat fn " non-vacuous: must not receive tag0"))))
+    nil))
+
+;; Assert reassociation regression `fn` preserves `(l.add p (i -8))` and does not synthesize `(l.add x (i <forbid>))`.
+(def- assert-reassoc-fn ((mt str) (fn str) (forbid i64)) -> nil
+  (let* ((sl (fn-air-slice mt fn))
+         (_ (assert-ok (fx>= (string-find sl "(l.add p (i -8))" 0) 0)
+              (cat fn " non-vacuous: expected (l.add p (i -8)) preserved")))
+         (_ (assert-ok (fx< (string-find sl (cat "(l.add x (i " (str forbid) "))") 0) 0)
+              (cat fn " non-vacuous: must not synthesize untagging (l.add x (i " (str forbid) "))"))))
+    nil))
+
+;; Assert optimized AIR function `fn` contains `need`.
+(def- assert-has ((mt str) (fn str) (need str)) -> nil
+  (assert-ok (fx>= (string-find (fn-air-slice mt fn) need 0) 0) (cat fn " non-vacuous: expected " need)))
+
+;; Assert optimized AIR function `fn` does not contain `bad`.
+(def- assert-lacks ((mt str) (fn str) (bad str)) -> nil
+  (assert-ok (fx< (string-find (fn-air-slice mt fn) bad 0) 0) (cat fn ": must not contain " bad)))
+
+;; Assert each `(fn . inst)` in `xs` keeps `inst` unchanged although the leading guard of `fn` folded (`bcold` is gone).
+(def- assert-kept-insts ((mt str) (xs (list (pair str str)))) -> nil
+  (if (null xs) nil
+    (let* ((fn (car (car xs))) (_ (assert-has mt fn (cdr (car xs)))) (_ (assert-lacks mt fn "(block bcold")))
+      (assert-kept-insts mt (cdr xs)))))
+
+;; Assert every `(fn . inst)` in `xs` keeps both its proven leading guard and `inst`: the fold would change MIR value kinds.
+(def- assert-kept-guards ((mt str) (xs (list (pair str str)))) -> nil
+  (if (null xs) nil
+    (let* ((fn (car (car xs))) (_ (assert-has mt fn "(br gc ")) (_ (assert-has mt fn (cdr (car xs)))))
+      (assert-kept-guards mt (cdr xs)))))
+
+;; Assert the exact AIR outcome of every Round-6 and Round-7 counterexample: guards fold unless `l.shr` or a param forbids it, and `i64` instructions never change.
+(def- assert-r7-fns ((mt str)) -> nil
+  (let* ((_ (assert-kept-insts mt
+              (list (cons "h1_zext_sub1" "(l.sub x z)") (cons "h1_and1_sub" "(l.sub x z)") (cons "h1_subst_m1" "(l.sub y1 y2)")
+                    (cons "h1_subst_cm1" "(l.sub y1 y2)") (cons "h1_subst_m2" "(l.sub y1 y2)") (cons "h1_subst_m5" "(l.sub y1 y2)")
+                    (cons "h1_subst_s1" "(l.sub y1 y2)") (cons "h1_subst_s2" "(l.sub y1 y2)") (cons "h1_subst_s5" "(l.sub y1 y2)")
+                    (cons "h1_subst_ok" "(l.add x d0)") (cons "h1_subst_chain" "(l.add x d0)") (cons "h1_subst_chain2" "(l.sub t3 d0)")
+                    (cons "h1_re_raw" "(l.add p (i -10))") (cons "h1_tz_valbits_untag" "(l.and v (i -2))")
+                    (cons "h1_tz_shl1_untag" "(l.and v (i -2))") (cons "h7_param_ok" "(l.sub x v)"))))
+         (_ (assert-kept-guards mt
+              (list (cons "h7_shr" "(l.and sa_h7_shr (i -8))") (cons "h7_shr_m1" "(l.and sa_h7_shr_m1 (i -8))")
+                    (cons "h7_shr_or0" "(l.and sa_h7_shr_or0 (i -8))") (cons "h7_shr_xor0" "(l.and sa_h7_shr_xor0 (i -8))")
+                    (cons "h7_shr_add0" "(l.and sa_h7_shr_add0 (i -8))"))))
+         (_ (assert-has mt "h1_peep_chain" "(l.add p1 (i 4))"))
+         (_ (assert-has mt "h1_peep_chain8" "(l.add p1 (i 4))"))
+         (_ (assert-neg-fn mt "h7_shr_fw" "(l.fix.word sf)"))
+         (_ (assert-has mt "h7_param" "(br gc "))
+         (_ (assert-has mt "h7_join" "(br gc "))
+         (_ (assert-has mt "h7_chain" "(br gc ")))
+    nil))
+
+;; Assert the exact AIR outcome of every Round-8 counterexample.
+(def- assert-r8-fns ((mt str)) -> nil
+  (let* ((_ (assert-kept-guards mt
+              (list (cons "h8_join" "(l.sub v (i 1))") (cons "h8_chain" "(l.sub x v)") (cons "h8_dead" "(l.shr s0 (i 3))")
+                    (cons "h8_bc" "(l.sar s1 (i 3))") (cons "h8_bcm" "(l.and s0 (i -8))") (cons "h8_rf" "(l.sar s1 (i 3))"))))
+         (_ (assert-kept-insts mt
+              (list (cons "h8_m2" "(l.and s0 (i -2))") (cons "h8_m4" "(l.and s0 (i -4))") (cons "h8_sar0" "(l.sar x d0)")
+                    (cons "h8_sar64" "(l.sar x d0)") (cons "h8_sarm64" "(l.sar x d0)") (cons "h8_or0" "(l.or p (i 0))")
+                    (cons "h8_refine" "(h.refine d0 "))))
+         (_ (assert-lacks mt "h8_bc" "(l.shr ")) (_ (assert-lacks mt "h8_bcm" "(l.shr ")) (_ (assert-lacks mt "h8_rf" "(l.shr ")))
+    nil))
+
+;; Assert the exact AIR outcome of every Round-9 counterexample. `h9_mid_ok` folds without threading `m`.
+(def- assert-r9-fns ((mt str)) -> nil
+  (let* ((_ (assert-kept-guards mt
+              (list (cons "h9_val" "(l.sub d (i 1))") (cons "h9_i32" "(l.add v (i -1))") (cons "h9_mid" "(jump t1 (i 2))")
+                    (cons "h9_mid2" "(jump t1 (i 1))") (cons "h9_corr" "(l.sub v (i 2))") (cons "h9_bc9" "(l.sar s1 (i 3))") (cons "h9_fwd" "(l.sar s1 (i 3))"))))
+         (_ (assert-kept-insts mt
+              (list (cons "h9_mid_ok" "(jump t1 (i 3))") (cons "h9_mid_ok" "(block m ()") (cons "h9_and0" "(l.and s0 (i -2))")
+                    (cons "h9_and120" "(l.and s0 (i -129))") (cons "h9_m1" "(l.and s0 (i -1))")
+                    (cons "h9_dec1" "(l.sar s0 (i 3))") (cons "h9_dec2" "(l.sar s0 (i 3))"))))
+         (_ (assert-lacks mt "h9_bc9" "(l.shr ")) (_ (assert-lacks mt "h9_fwd" "(l.shr ")))
+    nil))
+
+;; Assert the exact AIR outcome of every Round-10 counterexample.
+(def- assert-r10-fns ((mt str)) -> nil
+  (let* ((_ (assert-kept-guards mt
+              (list (cons "h9_corr_via_mid" "(l.sub v (i 2))") (cons "h9_mid_dead" "(br gc2 ") (cons "h9_mid_live" "(br gc2 ")
+                    (cons "h10_inbc" "(l.sar s1 (i 3))") (cons "h10_bc8" "(l.sar s1 (i 3))") (cons "h10_or0" "(l.sar s1 (i 3))")
+                    (cons "h10_cold_one" "(block cp ()") (cons "h10_cold_deep" "(block cp ()") (cons "h10_cold_arg" "(block cp ()") (cons "h10_cold_join" "(block cp ()"))))
+         (_ (assert-lacks mt "h10_cold_ok" "(br gc ")) (_ (assert-has mt "h10_cold_ok" "(br c2 g3 cp)")) (_ (assert-has mt "h10_cold_ok" "(br c3 (k wx) cp)"))
+         (_ (assert-kept-insts mt (list (cons "h10_sar1" "(l.sar s0 (i 3))"))))
+         (_ (assert-lacks mt "h10_inbc" "(l.shr ")) (_ (assert-lacks mt "h10_bc8" "(l.shr ")) (_ (assert-lacks mt "h10_or0" "(l.shr ")))
+    nil))
+
+;; Assert each `h10_bc_*`/`h11_fw_*` function keeps its guard and its `l.sar`, and gains no `l.shr`.
+(def- assert-r11-ids ((mt str) (xs (list (pair str str)))) -> nil
+  (if (null xs) nil
+    (let* ((bc (cat "h10_bc_" (car (car xs)))) (fw (cat "h11_fw_" (car (car xs))))
+           (_ (assert-kept-guards mt (list (cons bc "(l.sar s1 (i 3))") (cons fw "(l.sar s1 (i 3))"))))
+           (_ (assert-lacks mt bc "(l.shr ")) (_ (assert-lacks mt fw "(l.shr ")))
+      (assert-r11-ids mt (cdr xs)))))
+
+;; Assert the exact AIR outcome of every Round-11 counterexample: no guard folds, and `h11_urange_cp` first merges its two range checks.
+(def- assert-r11-fns ((mt str)) -> nil
+  (let* ((_ (assert-kept-guards mt
+              (list (cons "h10_cold_join_via_mid" "(block mid ()") (cons "h10_cold_join_via_mid_call" "(block mid ()") (cons "h10_cold_join_via_mid_sw" "(block mid ()")
+                    (cons "h11_val_eq" "(l.eq yb (i 3))") (cons "h11_val_eq_rt" "(call.rt (sym rt_w1d_vec_writable) yb)") (cons "h11_cold_back" "(l.sar s0 (i 3))")
+                    (cons "h11_cold_const" "(h.const (i 1))") (cons "h11_urange_cp" "(l.ult x (i 10))") (cons "h11_ret_edge" "(l.sar s0 (i 3))"))))
+         (_ (assert-r11-ids mt (r11-ids))))
+    nil))
+
+;; Assert each `(name . _)` in `xs` keeps its guard and block `cp`.
+(def- assert-r12-kept ((mt str) (xs list)) -> nil
+  (if (null xs) nil
+    (let ((_ (assert-kept-guards mt (list (cons (car (car xs)) "(block cp ()")))))
+      (assert-r12-kept mt (cdr xs)))))
+
+;; Assert the exact AIR outcome of every Round-12 counterexample: only a guard that shares an exit which reads no register folds.
+(def- assert-r12-fns ((mt str)) -> nil
+  (let* ((_ (assert-r12-kept mt (r12-exits))) (_ (assert-r12-kept mt (r12-zeros)))
+         (_ (assert-has mt "rmv_ret" "raw-mv")) (_ (assert-has mt "rmv_ret_nil" "raw-mv"))
+         (_ (assert-lacks mt "h12_unreach_ok" "(br gc ")) (_ (assert-has mt "h12_unreach_ok" "(unreachable)"))
+         (_ (assert-lacks mt "h12_trap_ok" "(br gc ")) (_ (assert-has mt "h12_trap_ok" "(trap (sym div0))"))
+         (_ (assert-kept-guards mt (list (cons "h12_bridge" "(block mid ()") (cons "h12_vfix" "(l.sar s1 (i 3))") (cons "h12_vfix_fw" "(l.sar s1 (i 3))"))))
+         (_ (assert-lacks mt "h12_vfix" "(l.shr ")) (_ (assert-lacks mt "h12_vfix_fw" "(l.shr ")))
+    nil))
+
+;; Verify a fixnum word round-tripped through `l.i64.to.ptr` + `l.ptr.to.i64` gains no `l.shr`. `alien-ir-verify` rejects privileged
+;; AIR-L, so drop that section of the dump and check the strict `-O2` MIR alone. `h11_val_from` boxes `yb == 3` before the `cp` call.
+(def- verify-priv-ptr ((stcomp str) (irv str) (ap str) (mp str)) -> nil (!io !fs-ro !fs !exec)
+  (let* ((_ (write-file ap (cat "(air-module w4pa_mir_priv (attrs privileged) " (build-pairfn-src)
+                                (build-sar-shr-fn "h9_ptr" "(= (p ptr) (l.i64.to.ptr s0)) (= (s1 i64) (l.ptr.to.i64 p)) ")
+                                (build-sar-shr-fn "h11_ptr0" "(= (p ptr) (l.i64.to.ptr s0)) (= (p1 ptr) (l.ptr.add p (i 0))) (= (s1 i64) (l.ptr.to.i64 p1)) ")
+                                (build-sar-shr-fn "h12_vfrom" "(= (vw val) (l.val.from.i64 s0)) (= (s1 i64) (l.val.bits vw)) ")
+                                (build-cold-val-fn "h11_val_from" (val-const-guards) "(= (z0 val) (l.val.from.i64 yb)) " "(k qc)" "(block k ((kv val)) (ret kv z0)) ") ")")))
+         (_ (must-run "dump w4pa privileged ptr regression" (list stcomp "--call" "xa-be-x64-w4pa-opt-mir-dump-cli" "--" ap mp)))
+         (mt (read-file mp)) (_ (assert-has mt "h9_ptr" "(l.sar s1 (i 3))")) (_ (assert-lacks mt "h9_ptr" "(l.shr ")) (_ (assert-lacks mt "h11_ptr0" "(l.shr "))
+         (_ (assert-has mt "h12_vfrom" "(l.sar s1 (i 3))")) (_ (assert-lacks mt "h12_vfrom" "(l.shr "))
+         (_ (assert-kept-guards mt (list (cons "h11_val_from" "(l.val.from.i64 yb)"))))
+         (st (string-find mt "(air-module" 0)) (en (string-find mt "\n(\n" 0))
+         (_ (assert-ok (and (fx> st 0) (fx> en st)) "malformed privileged MIR dump"))
+         (_ (write-file mp (cat (substring mt 0 st) "nil" (substring mt en (len mt)))))
+         (_ (must-run "alien-ir-verify w4pa privileged ptr regression" (list irv "--air-file" mp))))
+    nil))
+
+;; Assert every AIR-only direct untagging function in `fns` keeps `(l.and s_<fn> (i -8))` and an unelided `l.fix.word`.
+(def- assert-air-untag ((mt str) (fns (list str))) -> nil
+  (if (null fns) nil
+    (let* ((fn (car fns)) (_ (assert-neg-fn mt fn (cat "(l.and s_" fn " (i -8))"))) (_ (assert-has mt fn (cat "(l.fix.word s_" fn ")"))))
+      (assert-air-untag mt (cdr fns)))))
+
+;; Verify standalone AIR-L -> Wave-4P-A opt -> x64 MIR regressions (H1, H2, M3, R5 untag) with `alien-ir-verify --air-file`.
+(def- verify-mir-regressions ((stcomp str) (irv str) (wdir str)) -> nil (!io !fs-ro !fs !exec)
+  (let* ((ap (join-path wdir "w4pa_mir_reg.air"))
+         (mp (join-path wdir "w4pa_mir_reg.dump"))
+         (_ (write-file ap (build-mir-reg-src)))
+         (_ (must-run "dump w4pa MIR regressions"
+              (list stcomp "--call" "xa-be-x64-w4pa-opt-mir-dump-cli" "--" ap mp)))
+         (mt (read-file mp))
+         (_ (assert-neg-fn mt "h1_twoimm" ""))
+         (_ (assert-neg-fn mt "h1_adr" "(l.and s_h1_adr (i -8))"))
+         (_ (assert-neg-fn mt "h1_m1" "(l.and s_h1_m1 (i -8))"))
+         (_ (assert-neg-fn mt "h1_cm1" "(l.and s_h1_cm1 (i -8))"))
+         (_ (assert-neg-fn mt "h1_m2" "(l.and s_h1_m2 (i -8))"))
+         (_ (assert-neg-fn mt "h1_m5" "(l.and s_h1_m5 (i -8))"))
+         (_ (assert-neg-fn mt "h1_s1" "(l.and s_h1_s1 (i -8))"))
+         (_ (assert-neg-fn mt "h1_s2" "(l.and s_h1_s2 (i -8))"))
+         (_ (assert-neg-fn mt "h1_s5" "(l.and s_h1_s5 (i -8))"))
+         (_ (assert-neg-fn mt "h2_dst1" ""))
+         (_ (assert-neg-fn mt "m3_gh1a" "(l.and s_m3_gh1a (i -8))"))
+         (_ (assert-neg-fn mt "m3_mr0" "(l.and b8 (i -8))"))
+         (_ (assert-neg-fn mt "m3_mr1" "(l.and b8 (i -8))"))
+         (_ (assert-reassoc-fn mt "h1_re1" -1))
+         (_ (assert-reassoc-fn mt "h1_re2" -2))
+         (_ (assert-reassoc-fn mt "h1_re5" -5))
+         (_ (assert-has mt "h1_re_x3" "(l.add p (i -10))"))
+         (_ (assert-r7-fns mt))
+         (_ (assert-r8-fns mt))
+         (_ (assert-r9-fns mt))
+         (_ (assert-r10-fns mt))
+         (_ (assert-r11-fns mt))
+         (_ (assert-r12-fns mt))
+         (_ (must-run "alien-ir-verify w4pa MIR regressions" (list irv "--air-file" mp)))
+         (_ (write-file ap (build-air-untag-src (build-pairfn-src))))
+         (_ (must-run "dump w4pa AIR untag regressions"
+              (list stcomp "--call" "xa-be-x64-w4pa-opt-mir-dump-cli" "--" ap mp)))
+         (_ (assert-air-untag (read-file mp) (list "h1w_m1" "h1w_cm1" "h1w_m2" "h1w_m5" "h1w_s1" "h1w_s2" "h1w_s5")))
+         (_ (verify-priv-ptr stcomp irv ap mp)))
+    nil))
+
+;; Entry point compiling and differentially verifying Wave-4P-A across opt levels, targets, and --image FPRE.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (alien (env-or "ALIEN" "./build/alien"))
+         (acomp (env-or "ALIEN_COMPILER" "./build/alien-compiler"))
+         (stcomp (env-or "ALIEN_SELFTEST" "./build/alien-compiler-selftest"))
+         (irv (env-or "IRV" "./build/alien-ir-verify"))
+         (wdir (if (pairp args) (car args) (cat "/tmp/w4pa_parity_" (str (sys-time-ns)))))
+         (_ (if (not (sys-eaccess-x wdir)) (sys-mkdir wdir) nil))
+         (src (join-path wdir "corpus.aln"))
+         (isrc (join-path wdir "img_corpus.aln"))
+         (_ (write-file src (build-corpus t)))
+         (_ (write-file isrc (build-corpus nil)))
+         (b0 (join-path wdir "bin_o0"))
+         (b1 (join-path wdir "bin_o1"))
+         (b2 (join-path wdir "bin_o2"))
+         (b2g (join-path wdir "bin_o2_g"))
+         (bs (join-path wdir "bin_os"))
+         (ba64 (join-path wdir "bin_a64"))
+         (ielf (join-path wdir "img_o2.elf"))
+         (idmp (join-path wdir "img_o2.dump"))
+         (ib0 (join-path wdir "img_o0"))
+         (_ (must-run "build -O0" (list alien "--lib-dir" "lib" "--file" src "-O0" "--bin" b0)))
+         (_ (must-run "build img -O0" (list alien "--lib-dir" "lib" "--file" isrc "-O0" "--bin" ib0)))
+         (_ (must-run "build -O1" (list alien "--lib-dir" "lib" "--file" src "-O1" "--bin" b1)))
+         (_ (must-run "build -O2 --verify-ir" (list alien "--lib-dir" "lib" "--file" src "-O2" "--verify-ir" "--bin" b2)))
+         (_ (must-run "build -O2 -g" (list alien "--lib-dir" "lib" "--file" src "-O2" "-g" "--bin" b2g)))
+         (_ (must-run "build -Os" (list alien "--lib-dir" "lib" "--file" src "-Os" "--bin" bs)))
+         (_ (must-run "alien-ir-verify --file" (list irv "--file" src)))
+         (_ (must-run "dump -O2 image"
+              (list acomp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" isrc "--arg" ielf "--arg" idmp "--args" "(t)")))
+         (_ (must-run "alien-ir-verify --image" (list irv "--air-file" idmp "--image" ielf)))
+         (_ (verify-mir-regressions stcomp irv wdir))
+         (ri (sys-exec (list ib0) ""))
+         (_ (assert-ok (fx= (nth 0 ri) 0) (cat "image -O0 failed: " (nth 2 ri))))
+         (iwant (nth 1 ri))
+         (r0 (sys-exec (list b0) ""))
+         (_ (assert-ok (fx= (nth 0 r0) 0) (cat "-O0 failed: " (nth 2 r0))))
+         (want (nth 1 r0))
+         (_ (run-check "-O1" b1 "" want))
+         (_ (run-check "-O2" b2 "" want))
+         (_ (run-check "-Os" bs "" want))
+         (_ (run-check "-O2 ALIEN_NO_BMI2=1" b2 "ALIEN_NO_BMI2=1" want))
+         (_ (run-check "-O2 ALIEN_NO_AVX2=1" b2 "ALIEN_NO_AVX2=1" want))
+         (st (must-run "objdump -t b2g" (list "objdump" "-t" b2g)))
+         (stls (s/split-lines st))
+         (syms (find-syms stls "bm4-u" nil))
+         (_ (assert-ok (pairp syms) "expected bm4-u symbol in -O2 -g binary"))
+         (od (disasm-all syms b2g ""))
+         (_ (assert-ok (fx>= (string-find od "shlx" 0) 0) "non-vacuous: expected BMI2 shlx in bm4-u"))
+         (gsyms (find-syms stls "preloop-guard-fold" nil))
+         (_ (assert-ok (pairp gsyms) "expected preloop-guard-fold symbol in -O2 -g binary"))
+         (gall (disasm-all gsyms b2g ""))
+         (_ (assert-ok (and (fx< (string-find gall "a10e78" 0) 0) (fx< (string-find gall "$0x1c0," 0) 0))
+              "non-vacuous: expected Piece 1 to fold affine (y+56)-y < 16 guard in preloop-guard-fold"))
+         (ssyms (find-syms stls "shl-mask-cases" nil))
+         (_ (assert-ok (pairp ssyms) "expected shl-mask-cases symbol in -O2 -g binary"))
+         (sod (disasm-all ssyms b2g ""))
+         (_ (assert-ok (no-and64-after-shl6-p (s/split-lines sod) nil nil)
+              "non-vacuous: expected shl $6 without redundant and $-64 in shl-mask-cases"))
+         (_ (must-run "build aarch64 -O2" (list alien "--lib-dir" "lib" "--target" "aarch64-linux" "--verify-ir" "--file" src "-O2" "--bin" ba64)))
+         (qemu (find-qemu))
+         (_ (if (not (equal qemu ""))
+              (let ((rq (sys-exec (list qemu ba64) "")))
+                (assert-ok (fx= (nth 0 rq) 0) (cat "aarch64 qemu failed: " (nth 2 rq)))
+                (assert-ok (equal (nth 1 rq) want) (cat "aarch64 parity mismatch:\n" (nth 1 rq))))
+              nil))
+         (w32 (verify-wasm32 alien isrc wdir iwant)))
+    (print (cat "OK w4pa_guards_shlx_parity_test (a64_qemu=" (if (equal qemu "") "skip" "pass") ", wasm32=" w32 ")"))
+    0))
