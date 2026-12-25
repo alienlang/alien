@@ -853,6 +853,34 @@
 (def- test-uring-builtins () -> bool (!io !fs !fs-ro !exec !try)
   (in-storage-scratch "uring" (lambda ((dir str)) (uring-builtin-cases dir))))
 
+;; True when a commit was refused as an I/O failure and the handle is still usable.
+(def- (refused-io-p a) ((r (stor/DiskTxnOut a))) -> bool
+  (match r ((stor/DiskTxnErr d (dbt/DbErrIo _)) (not (stor/diskdb-fenced-p d))) (_ nil)))
+
+;; Copy of db with its WAL at the hard ceiling, under mode and WAL descriptor fd.
+(def- full-wal-db ((db stor/DiskDb) (mode stor/DurabilityMode) (fd i64)) -> stor/DiskDb
+  (stor/make-diskdb (stor/diskdb-dir db) mode (stor/diskdb-epoch db) (wal/WAL-HARD-CEILING)
+    (stor/diskdb-ckpt-thresh db) (stor/diskdb-engine db) (stor/diskdb-crc-tbl db) fd
+    (stor/diskdb-lock-fd db) (stor/diskdb-wal-scratch db) (stor/diskdb-wal-alloc-end db)
+    (stor/diskdb-last-ckpt-err db)))
+
+;; Regression: every transactional commit path reports a full WAL as DbErrIo. A conflict-class
+;; error made an ALNR primary answer ABORT with status 3 (already committed), so the reaper
+;; committed the abandoned secondary prepare.
+(def- full-wal-cases ((db stor/DiskDb)) -> bool (!io !fs !try)
+  (let* ((row (account->dbrow (make-account 1 "full" 1 2)))
+         (body (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                 (match (st/db-txn-put tx 1 row)
+                   ((res/Ok x) (res/Ok (cons x t))) ((res/Err e) (res/Err e)))))
+         (d (full-wal-db db (stor/diskdb-mode db) (stor/diskdb-wal-fd db)))
+         (nofd (full-wal-db db (stor/DurableWalBuffered) -1)))
+    (and (chk "int-full-wal-io-put" (refused-io-p (stor/disk-db-put-row-fast d 1 row)))
+         (chk "int-full-wal-io-txn" (refused-io-p (stor/disk-db-exec-txn-checked d body)))
+         (chk "int-full-wal-io-batch"
+           (refused-io-p (stor/disk-db-exec-batch-checked d (list body body))))
+         (chk "int-full-wal-io-batch-path"
+           (refused-io-p (stor/disk-db-exec-batch-checked nofd (list body)))))))
+
 ;; 13. Test storage.aln integration (disk-db-read-ckpt-mmap and disk-db-exec-batch-uring) under dir.
 (def- storage-integration-cases ((dir str)) -> bool (!io !fs !fs-ro !try)
   (let* ((uuid "1234567890abcdef")
@@ -891,15 +919,13 @@
                    (uring-ok (match uring-r ((stor/DiskTxnOk _ n) (= n 4)) (_ nil)))
                    (d1f (match uring-r ((stor/DiskTxnOk dx _) dx) ((stor/DiskTxnErr dx _) dx)))
                    ;; Regression: uring batch enforces WAL-HARD-CEILING before writing without fencing.
-                   (ceil-db (stor/make-diskdb (stor/diskdb-dir d1f) (stor/diskdb-mode d1f) (stor/diskdb-epoch d1f)
-                              (wal/WAL-HARD-CEILING) (stor/diskdb-ckpt-thresh d1f) (stor/diskdb-engine d1f)
-                              (stor/diskdb-crc-tbl d1f) (stor/diskdb-wal-fd d1f) (stor/diskdb-lock-fd d1f)
-                              (stor/diskdb-wal-scratch d1f) (stor/diskdb-wal-alloc-end d1f)
-                              (stor/diskdb-last-ckpt-err d1f)))
-                   (ceil-r (stor/disk-db-exec-batch-uring ceil-db (list "OVER")))
+                   (ceil-r (stor/disk-db-exec-batch-uring
+                             (full-wal-db d1f (stor/diskdb-mode d1f) (stor/diskdb-wal-fd d1f))
+                             (list "OVER")))
                    (ceil-ok (match ceil-r ((stor/DiskTxnErr d2 (dbt/DbErrRange _)) (not (stor/diskdb-fenced-p d2))) (_ nil)))
+                   (full-ok (full-wal-cases d1f))
                    (_ (stor/disk-db-close d1f)))
-              (and (chk "int-fast-put-0lease-hist-empty" hist0-ok)
+              (and full-ok (chk "int-fast-put-0lease-hist-empty" hist0-ok)
                    (chk "int-fast-put-si-conflict" si-conflict-ok)
                    (chk "int-mmap-ckpt-read" mmap-ok)
                    (chk "int-uring-batch-write" uring-ok)
