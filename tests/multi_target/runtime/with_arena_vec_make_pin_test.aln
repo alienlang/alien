@@ -6,7 +6,7 @@
 ;;   2. x86-64 & AArch64 -O2 StorageArena build-tree inline 16B bump fill + static range/fact elision + cold rt_b_vec_make.
 ;;   3. x86-64 & AArch64 -Os and --acr StorageArena build-tree keep call-only rt_b_vec_make lowering.
 ;;   4. Standalone x86-64 & AArch64 alien-ir-verify pass on with_arena_vec_make_fastpath.aln and StorageArena.aln.
-;;   5. tests/regress/with_arena_vec_make_fastpath.aln passes at -O2, --gc-size 65536, --acr, and AArch64.
+;;   5. tests/regress/runtime/with_arena_vec_make_fastpath.aln passes at -O2, --gc-size 65536, --acr, and AArch64.
 ;;   6. Inline immediate-init vec-make allocations (n=0..24) retain exact header totb across 64KB GCs.
 
 (import mt_test_helpers :only (run-rc-combined))
@@ -337,7 +337,7 @@
          (_ (must-compile (list "build/alien" "--target" "aarch64-linux" "-O2" "--acr" "--file" sa "--out-obj" obj-a64-acr) "a64 --acr" all-tmp))
          (rc-x64 (pin-x64-disasm obj obj-os obj-acr))
          (rc-a64 (pin-a64-disasm obj-a64 obj-a64-os obj-a64-acr))
-         (reg "tests/regress/with_arena_vec_make_fastpath.aln")
+         (reg "tests/regress/runtime/with_arena_vec_make_fastpath.aln")
          (c2 (run-rc-combined (list "build/alien" "-O2" "--file" reg "--out-elf" bin)))
          (r1 (if (fx= (car c2) 0) (run-rc-combined (list bin)) (cons 1 (cdr c2))))
          (c3 (run-rc-combined (list "build/alien" "-O2" "--gc-size" "65536" "--file" reg "--out-elf" bin-gc)))
