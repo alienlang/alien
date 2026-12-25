@@ -407,9 +407,16 @@
   (def cb-dict-append ((dt (vec str)) (s str)) -> (vec str)
     (let ((n (vec-len dt))) (vec-set (cb-dict-copy dt 0 n (vec-make (fx+ n 1) "")) n s)))
 
-  ;; Packs bytes st[i..end) into a 56-bit unsigned little-endian fixnum (end - i <= 7).
-  (def- cb-pack-w ((st str) (i i64) (end i64) (sh i64) (acc i64)) -> i64
-    (if (fx>= i end) acc (cb-pack-w st (fx+ i 1) end (fx+ sh 8) (fxor acc (fxshl (byte st i) sh)))))
+  ;; Packs 1..14B string s[s0..s0+w) into a lossless (w0, w1) fixnum pair using inline word loads (0 byte loops!).
+  (def- cb-pack-2w ((s str) (s0 i64) (w i64)) -> (values i64 i64)
+    (cond
+      ((fx= w 4) (values (bytes-u32-at s s0) 0))
+      ((fx= w 7) (values (bytes-u56-at s s0) 0))
+      ((fx>= w 8) (values (bytes-u56-at s s0) (bytes-u56-at s (fx+ s0 (fx- w 7)))))
+      ((fx>= w 5) (values (bytes-u32-at s s0) (bytes-u32-at s (fx+ s0 (fx- w 4)))))
+      ((fx= w 2) (values (bytes-u16-at s s0) 0))
+      ((fx= w 1) (values (byte s s0) 0))
+      (t (values (bytes-u16-at s s0) (byte s (fx+ s0 2))))))
 
   ;; Full-byte hash over packed (w, w0, w1) for 1..14B strings into 512 slots (all 56 bits of w0 & w1 mixed!).
   (def- cb-cw2-hash ((w i64) (w0 i64) (w1 i64)) -> i64
@@ -462,21 +469,15 @@
     (let* ((w (string-length st))
            ((cw0 !i64-vec) (cb-cw3-put cw (cb-str-hash st 0 w w) 0 (fx+ code 1))))
       (if (or (fx< w 1) (fx> w 14) (fx>= (bytes-find-byte st 0 39) 0)) cw0
-        (let* ((w0 (cb-pack-w st 0 (if (fx< w 7) w 7) 0 0))
-               (w1 (if (fx> w 7) (cb-pack-w st 7 w 0 0) 0))
-               (b0 (byte st 0)) (b1 (if (fx> w 1) (byte st 1) 0)) (b2 (if (fx> w 2) (byte st 2) 0))
-               (hdr (fxor (fxshl code 8) w))
-               (s1 (fxand (fxxor (fx* b0 31) (fxxor b1 (fxshl b2 1))) 63)) (o1 (fx+ (fxshl s1 1) s1))
-               ((cw1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set cw0 o1 hdr) (fx+ o1 1) w0) (fx+ o1 2) w1)))
-          (cb-cw2-put cw1 (cb-cw2-hash w w0 w1) 0 hdr w0 w1)))))
+        (bind (w0 w1) (cb-pack-2w st 0 w)
+          (let* ((b0 (byte st 0)) (b1 (if (fx> w 1) (byte st 1) 0)) (hdr (fxor (fxshl code 8) w))
+                 (s1 (fxand (fxxor (fx* b0 31) b1) 63)) (o1 (fx+ (fxshl s1 1) s1))
+                 ((cw1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set cw0 o1 hdr) (fx+ o1 1) w0) (fx+ o1 2) w1)))
+            (cb-cw2-put cw1 (cb-cw2-hash w w0 w1) 0 hdr w0 w1))))))
 
   ;; Seeds 2240-word cwords cache from existing dictionary dt[i..n).
   (def cb-dict-seed-cw ((dt (vec str)) (i i64) (n i64) (cw !i64-vec)) -> !i64-vec
     (if (fx>= i n) cw (cb-dict-seed-cw dt (fx+ i 1) n (cb-cwords-put cw (at dt i) i))))
-
-  ;; Verifies s[j..end) matches little-endian packed bytes in w (1..7 bytes).
-  (def- cb-eq-w ((s str) (j i64) (end i64) (w i64)) -> bool
-    (cond ((fx>= j end) t) ((not (fx= (byte s j) (fxand w 255))) nil) (t (cb-eq-w s (fx+ j 1) end (fxshr w 8)))))
 
   ;; Secondary O(1) zero-alloc probe on primary-slot miss (handles 0B, 1B, shared-prefix/middle-diff 1..14B, and 15+B!).
   (def- cb-scan-qstr-sec ((s str) (s0 i64) (n i64) (sd (vec str)) (cw &i64-vec)) -> i64
@@ -484,36 +485,32 @@
       (let* ((ke (bytes-find-byte s s0 39)) (w (fx- ke s0)))
         (if (or (fx< ke 0) (and (fx< (fx+ ke 1) n) (fx= (byte s (fx+ ke 1)) 39))) -1
           (let ((code (if (and (fx>= w 1) (fx<= w 14))
-                        (let* ((w0 (cb-pack-w s s0 (if (fx< w 7) ke (fx+ s0 7)) 0 0))
-                               (w1 (if (fx> w 7) (cb-pack-w s (fx+ s0 7) ke 0 0) 0)))
-                          (cb-cw2-find cw (cb-cw2-hash w w0 w1) 0 w w0 w1))
+                        (bind (w0 w1) (cb-pack-2w s s0 w) (cb-cw2-find cw (cb-cw2-hash w w0 w1) 0 w w0 w1))
                         (cb-cw3-find cw sd s s0 w (cb-str-hash s s0 ke w) 0))))
             (if (fx>= code 0) (fxor (fxshl code 24) (fx+ ke 1)) -1))))))
 
-  ;; Fast quote-started lossless string -> dict-code probe (primary zero-loop 1..14B [0..63], secondary O(1) all lengths!).
+  ;; Fast quote-started lossless string -> dict-code probe (zero-loop word compares for 1..14B, O(1) secondary all lengths!).
   (def- cb-scan-qstr-code ((s str) (p0 i64) (n i64) (sd (vec str)) (cw &i64-vec)) -> i64
     (let ((p (if (and (fx< p0 n) (fx= (byte s p0) 39)) p0 (fi-ws s p0 n))))
-      (if (or (fx>= (fx+ p 1) n) (not (fx= (byte s p) 39))) -1
-        (let* ((s0 (fx+ p 1)) (b0 (byte s s0)))
+      (if (or (fx>= (fx+ p 2) n) (not (fx= (byte s p) 39))) -1
+        (let* ((s0 (fx+ p 1)) (q0 (bytes-u16-at s s0)) (b0 (fxand q0 255)))
           (if (fx= b0 39)
             (cb-scan-qstr-sec s s0 n sd cw)
-            (let* ((b1r (if (fx< (fx+ s0 1) n) (byte s (fx+ s0 1)) 39)) (b1 (if (fx= b1r 39) 0 b1r))
-                   (b2r (if (and (not (fx= b1r 39)) (fx< (fx+ s0 2) n)) (byte s (fx+ s0 2)) 39)) (b2 (if (fx= b2r 39) 0 b2r))
-                   (slot (fxand (fxxor (fx* b0 31) (fxxor b1 (fxshl b2 1))) 63)) (off (fx+ (fxshl slot 1) slot))
+            (let* ((b1r (fxshr q0 8)) (b1 (if (fx= b1r 39) 0 b1r))
+                   (slot (fxand (fxxor (fx* b0 31) b1) 63)) (off (fx+ (fxshl slot 1) slot))
                    (hdr (i64-vec-ref cw off)) (w (fxand hdr 255)) (ke (fx+ s0 w)))
               (if (or (fx< w 1) (fx>= ke n) (not (fx= (byte s ke) 39))
                       (and (fx< (fx+ ke 1) n) (fx= (byte s (fx+ ke 1)) 39)))
                 (cb-scan-qstr-sec s s0 n sd cw)
                 (let ((w0 (i64-vec-ref cw (fx+ off 1))))
                   (if (cond
-                        ((fx= w 4)
-                         (fx= (fxor b0 (fxor (fxshl b1r 8) (fxor (fxshl b2r 16) (fxshl (byte s (fx+ s0 3)) 24)))) w0))
-                        ((fx= w 2) (fx= (fxor b0 (fxshl b1r 8)) w0))
+                        ((fx= w 4) (fx= (bytes-u32-at s s0) w0))
+                        ((fx= w 7) (fx= (bytes-u56-at s s0) w0))
+                        ((fx>= w 8) (and (fx= (bytes-u56-at s s0) w0) (fx= (bytes-u56-at s (fx- ke 7)) (i64-vec-ref cw (fx+ off 2)))))
+                        ((fx>= w 5) (and (fx= (bytes-u32-at s s0) w0) (fx= (bytes-u32-at s (fx- ke 4)) (i64-vec-ref cw (fx+ off 2)))))
+                        ((fx= w 2) (fx= q0 w0))
                         ((fx= w 1) (fx= b0 w0))
-                        ((fx<= w 7) (and (fx= (fxor b0 (fxor (fxshl b1r 8) (fxshl b2r 16))) (fxand w0 16777215)) (cb-eq-w s (fx+ s0 3) ke (fxshr w0 24))))
-                        (t (and (fx= (fxor b0 (fxor (fxshl b1r 8) (fxshl b2r 16))) (fxand w0 16777215))
-                                (cb-eq-w s (fx+ s0 3) (fx+ s0 7) (fxshr w0 24))
-                                (cb-eq-w s (fx+ s0 7) ke (i64-vec-ref cw (fx+ off 2))))))
+                        (t (and (fx= q0 w0) (fx= (byte s (fx+ s0 2)) (i64-vec-ref cw (fx+ off 2))))))
                     (fxor (fxshl (fxshr hdr 8) 24) (fx+ ke 1))
                     (cb-scan-qstr-sec s s0 n sd cw))))))))))
 
@@ -584,58 +581,60 @@
   (def- (cb-pvec-take v) ((pv (pvec v)) (i i64) (k i64) (acc (pvec v))) -> (pvec v)
     (if (fx>= i k) acc (cb-pvec-take pv (fx+ i 1) k (pvec-push acc (pvec-ref pv i)))))
 
-  ;; Cold fallback for fi-u5-cc (handles whitespace after comma, EOF tail, and >=6-digit integers).
-  (def- fi-u5-cc-cold ((s str) (i0 i64) (n i64)) -> i64
-    (if (fx< n 0) (fi-u5-cc-cold s i0 0)
-      (let* ((i (fi-ws s i0 n)) (pk (fi-scan-u5-slow s i n)))
-        (if (fx< pk 0) -1 (let ((p (fxand pk 16777215))) (if (and (fx< p n) (fx= (byte s p) 44)) (fx+ pk 1) -1))))))
+  ;; Cold fallback for fi-u5-swar: skips leading whitespace (fast 1-space check), retries SWAR on 1..5-digit int, else full scan + comma.
+  (def- fi-u5-cc-cold-v ((s str) (i0 i64) (n i64)) -> (values i64 i64)
+    (if (fx< n 0) (fi-u5-cc-cold-v s i0 0)
+      (let ((i (if (and (fx< i0 n) (fx= (byte s i0) 32))
+                 (let ((j (fx+ i0 1))) (if (and (fx< j n) (fx> (byte s j) 32)) j (fi-ws s j n)))
+                 (fi-ws s i0 n))))
+        (bind (v p) (if (and (fx> i i0) (fx<= (fx+ i 7) n)) (fi-u5-swar s i) (values 0 -1))
+          (if (fx>= p 0) (values v p)
+            (let ((pk (fi-scan-u5-slow s i n)))
+              (if (fx< pk 0) (values -1 -1)
+                (let ((p0 (fxand pk 16777215)))
+                  (if (and (fx< p0 n) (fx= (byte s p0) 44)) (values (fxshr pk 24) (fx+ p0 1)) (values -1 -1))))))))))
 
-  ;; Zero-fi-ws fast comma-consuming 1..5-digit unsigned integer scanner: returns (val<<24)|pos_after_comma or -1.
-  (def- fi-u5-cc ((s str) (i i64) (n i64)) -> i64
-    (if (fx> (fx+ i 6) n) (fi-u5-cc-cold s i n)
-      (let ((d0 (fx- (byte s i) 48)))
-        (if (or (fx< d0 0) (fx> d0 9)) (if (fx<= (byte s i) 32) (fi-u5-cc-cold s i n) -1)
-          (let ((b1 (byte s (fx+ i 1))))
-            (cond
-              ((fx= b1 44) (fxor (fxshl d0 24) (fx+ i 2)))
-              ((and (fx>= b1 48) (fx<= b1 57))
-               (let ((a2 (fx+ (fx* d0 10) (fx- b1 48))) (b2 (byte s (fx+ i 2))))
-                 (cond
-                   ((fx= b2 44) (fxor (fxshl a2 24) (fx+ i 3)))
-                   ((and (fx>= b2 48) (fx<= b2 57))
-                    (let ((a3 (fx+ (fx* a2 10) (fx- b2 48))) (b3 (byte s (fx+ i 3))))
-                      (cond
-                        ((fx= b3 44) (fxor (fxshl a3 24) (fx+ i 4)))
-                        ((and (fx>= b3 48) (fx<= b3 57))
-                         (let ((a4 (fx+ (fx* a3 10) (fx- b3 48))) (b4 (byte s (fx+ i 4))))
-                           (cond
-                             ((fx= b4 44) (fxor (fxshl a4 24) (fx+ i 5)))
-                             ((and (fx>= b4 48) (fx<= b4 57))
-                              (let ((a5 (fx+ (fx* a4 10) (fx- b4 48))) (b5 (byte s (fx+ i 5))))
-                                (if (fx= b5 44) (fxor (fxshl a5 24) (fx+ i 6)) (fi-u5-cc-cold s i n))))
-                             (t -1))))
-                        (t -1))))
-                   (t -1))))
-              (t -1)))))))
+  ;; Pure leaf zero-call branchless SWAR 1..5-digit unsigned int + comma scanner (caller guarantees i+7 <= n!).
+  ;; Decouples next_pos (ready in 5c via tzcnt) from SWAR decimal multiply; returns (values 0 -1) on cold/whitespace/6+ digits.
+  (def- fi-u5-swar ((s str) (i i64)) -> (values i64 i64)
+    (let* ((w (bytes-u56-at s i))
+           (x (fxxor w 12433467206544428))
+           (m (fxand (fx- x 282578800148737) (fxand (fxxor -1 x) 36170086419038336))))
+      (if (fx= m 0) (values 0 -1)
+        (let ((k (fxshr (i64-ctz m) 3)))
+          (if (or (fx< k 1) (fx> k 5)) (values 0 -1)
+            (let* ((k8 (fxshl k 3)) (mk (fx- (fxshl 1 k8) 1)) (d (fx- w 13563782407139376))
+                   (bad (fxand (fxor (fx+ w 19780516010411590) (fxor d w)) (fxand 36170086419038336 mk))))
+              (if (not (fx= bad 0)) (values 0 -1)
+                (let* ((p (fxshl (fxand d mk) (fx- 40 k8)))
+                       (p4 (fxshr p 8))
+                       (u (fx+ (fx* (fxand p4 16711935) 10) (fxand (fxshr p4 8) 16711935))))
+                  (values (fx+ (fx* (fxand p 255) 10000) (fx+ (fx* (fxand u 65535) 100) (fxshr u 16))) (fx+ i (fx+ k 1)))))))))))
 
-  ;; Cold fallback for fi-dec2-cc (handles whitespace, >=1.0 reals, and EOF tail).
-  (def- fi-dec2-cc-cold ((s str) (i0 i64) (n i64)) -> i64
-    (if (fx< n 0) (fi-dec2-cc-cold s i0 0)
-      (let* ((i (fi-ws s i0 n)) (pk (fi-scan-dec2 s i n)))
-        (if (fx< pk 0) -1 (let ((p (fxand pk 16777215))) (if (and (fx< p n) (fx= (byte s p) 44)) (fx+ pk 1) -1))))))
+  ;; Cold fallback for fi-dec2-swar: skips leading whitespace, scans any dec2 real (including >= 1.0) + comma.
+  (def- fi-dec2-cc-cold-v ((s str) (i0 i64) (n i64) (htbl f64-vec)) -> (values f64 i64)
+    (if (fx< n 0) (fi-dec2-cc-cold-v s i0 0 htbl)
+      (let* ((i (if (and (fx< i0 n) (fx> (byte s i0) 32)) i0 (fi-ws s i0 n))) (pk (fi-scan-dec2 s i n)))
+        (if (fx< pk 0) (values 0.0 -1)
+          (let ((p0 (fxand pk 16777215)))
+            (if (and (fx< p0 n) (fx= (byte s p0) 44)) (values (fi-dec2-f64 pk htbl) (fx+ p0 1)) (values 0.0 -1)))))))
 
-  ;; Zero-fi-ws fast comma-consuming 0.d / 0.dd scanner (delegates whitespace & general dec2 to cold helper!).
-  (def- fi-dec2-cc ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx<= (fx+ i 5) n) (fx= (byte s i) 48) (fx= (byte s (fx+ i 1)) 46))
-      (let ((f1 (fx- (byte s (fx+ i 2)) 48)))
-        (if (or (fx< f1 0) (fx> f1 9)) -1
-          (let ((b3 (byte s (fx+ i 3))))
-            (cond
-              ((fx= b3 44) (fxor (fxshl f1 26) (fxor (fxshl 1 24) (fx+ i 4))))
-              ((and (fx>= b3 48) (fx<= b3 57) (fx= (byte s (fx+ i 4)) 44))
-               (fxor (fxshl (fx+ (fx* f1 10) (fx- b3 48)) 26) (fxor (fxshl 2 24) (fx+ i 5))))
-              (t -1)))))
-      (fi-dec2-cc-cold s i n)))
+  ;; Pure leaf zero-call 0.d / 0.dd + comma scanner (caller guarantees i+7 <= n!); returns (values 0.0 -1) on cold/>=1.0/ws.
+  (def- fi-dec2-swar ((s str) (i i64) (htbl f64-vec)) -> (values f64 i64)
+    (let ((w (bytes-u56-at s i)))
+      (if (not (fx= (fxand w 65535) 11824)) (values 0.0 -1)
+        (let ((f1 (fx- (fxand (fxshr w 16) 255) 48)))
+          (if (or (fx< f1 0) (fx> f1 9)) (values 0.0 -1)
+            (let ((b3 (fxand (fxshr w 24) 255)))
+              (cond
+                ((fx= b3 44) (values (f64-vec-ref htbl (fx* f1 10)) (fx+ i 4)))
+                ((and (fx>= b3 48) (fx<= b3 57) (fx= (fxand (fxshr w 32) 255) 44))
+                 (values (f64-vec-ref htbl (fx+ (fx* f1 10) (fx- b3 48))) (fx+ i 5)))
+                (t (values 0.0 -1)))))))))
+
+  ;; Non-inlined read-only rcw probe so cb-ins-6d / cb-ins-4d inline cb-scan-qstr-code only ONCE!
+  (def- cb-qstr-rcw ((s str) (i i64) (n i64) (sd (vec str)) (rcw i64-vec)) -> i64
+    (if (fx< n 0) (cb-qstr-rcw s i 0 sd rcw) (cb-scan-qstr-code s i n sd rcw)))
 
   ;; Comma + u5-integer / dec2-real scanners returning packed fixnum or -1.
   (def- cb-u5-c ((s str) (p i64) (n i64)) -> i64
@@ -712,43 +711,35 @@
   (def- cb-put-ch ((chs (pvec ColChunk)) (iv i64) (ch ColChunk)) -> (pvec ColChunk)
     (let ((ci (fxshr (fx- iv 1) 9))) (if (fx< ci (pvec-len chs)) (pvec-set chs ci ch) (pvec-push chs ch))))
 
-  ;; Cold outer state bundled out of per-row cb-ins-6d / cb-ins-4d / cb-ins-6r / cb-ins-4r inner loops (rcw = cached immutable cw!).
-  (struct CbInsCtx (tname str) (tn i64) (maxr i64) (chs (pvec ColChunk)) (shi0 i64) (ghi i64) (gnxt i64) (gcnts (list i64)) (sdict (vec str)) (rcw i64-vec))
+  ;; Cold outer state bundled out of per-row cb-ins-6d / cb-ins-4d / cb-ins-6r / cb-ins-4r inner loops (rcw = lazy-CoW read cache!).
+  (struct CbInsCtx (tname str) (tn i64) (maxr i64) (chs (pvec ColChunk)) (shi0 i64) (ghi i64) (gnxt i64) (gcnts (list i64)) (sdict (vec str)) (htbl f64-vec) (rcw i64-vec))
+
+  ;; Lazy copy-on-write helpers for the 2240-word string code cache (0-byte copy on append when no new string appears!).
+  (def- cb-cw-cow ((cw !i64-vec) (rcw i64-vec)) -> !i64-vec
+    (if (fx> (i64-vec-len cw) 0) cw (cb-copy-i64 rcw 0 2240 (i64-vec-make 2240 0))))
+  (def- cb-cw-out ((cw !i64-vec) (rcw i64-vec)) -> i64-vec
+    (if (fx> (i64-vec-len cw) 0) cw rcw))
 
   ;; Cold dict-add helper: returns (values code new-sd) or code=-1 when >255 distinct strings -> seamless raw ColBank!
   (def- cb-dict-intern ((sd (vec str)) (st str)) -> (values i64 (vec str))
     (let* ((nd (vec-len sd)) (id (cb-dict-find sd st 0 nd)))
       (cond ((fx>= id 0) (values id sd)) ((fx< nd 255) (values nd (cb-dict-append sd st))) (t (values -1 sd)))))
 
-  ;; Copy-on-first-write helper: clones cached read-only rcw into affine !i64-vec cw once per statement if cw is empty!
-  (def- cb-cw-cow ((cw !i64-vec) (rcw i64-vec) (st str) (code i64)) -> !i64-vec
-    (let (((w !i64-vec)
-            (cond
-              ((fx> (i64-vec-len cw) 0) cw)
-              ((fx= (i64-vec-len rcw) 2240)
-               (cb-copy-i64 rcw 0 2240 (i64-vec-make 2240 0)))
-              (t (i64-vec-make 2240 0)))))
-      (cb-cwords-put w st code)))
-
-  ;; Finalizes active cw (affine cw if written, else zero-copy cached rcw) for ColMat caching across statements.
-  (def- cb-cw-out ((cw !i64-vec) (rcw i64-vec)) -> i64-vec
-    (if (fx> (i64-vec-len cw) 0) cw rcw))
-
   ;; Raw-scols 6-col (I,I,I,I,R,T) ColBank inserter (seamless continuation after >255 distinct strings!).
-  (def- cb-ins-6r-edge ((ctx CbInsCtx) (htbl f64-vec) (sc (vec str)) (s str) (n i64) (p6 i64) (boff i64) (iv0 i64)
+  (def- cb-ins-6r-edge ((ctx CbInsCtx) (sc (vec str)) (s str) (n i64) (p6 i64) (boff i64) (iv0 i64)
                         (c0 !i64-vec) (c1 !i64-vec) (c2 !i64-vec) (c3 !i64-vec) (c4 !f64-vec) (cs5 (!vec str)))
                        -> (values ColBank i64 i64 (list i64) i64-vec)
-    (if (fx< p6 0) (cb-ins-6r-edge ctx htbl sc s n 0 boff iv0 c0 c1 c2 c3 c4 cs5)
+    (if (fx< p6 0) (cb-ins-6r-edge ctx sc s n 0 boff iv0 c0 c1 c2 c3 c4 cs5)
       (let* ((j0 (fx+ p6 1)) (j (if (and (fx< j0 n) (fx> (byte s j0) 32)) j0 (fi-ws s j0 n)))
-             (full (fx= boff 511)) (chs (cbinsctx-chs ctx)) (ecw (i64-vec-make 0 0)))
+             (full (fx= boff 511)) (chs (cbinsctx-chs ctx)) (htbl (cbinsctx-htbl ctx)) (ecw (i64-vec-make 0 0)))
         (cond
           ((and (fx< j n) (fx= (byte s j) 44))
            (let* ((j1 (fx+ j 1)) (j2 (if (and (fx< j1 n) (fx> (byte s j1) 32)) j1 (fi-ws s j1 n))))
              (if (and (fx< j2 n) (fx= (byte s j2) 40))
                (if full
-                 (cb-ins-6r (cbinsctx-with-chs ctx (cb-put-ch chs iv0 (cb-mk-ch6r c0 c1 c2 c3 c4 cs5 512))) htbl sc s n (fx+ j2 1) 0 iv0
+                 (cb-ins-6r (cbinsctx-with-chs ctx (cb-put-ch chs iv0 (cb-mk-ch6r c0 c1 c2 c3 c4 cs5 512))) sc s n (fx+ j2 1) 0 iv0
                             (i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (f64-vec-make 512 0.0) (vec-make 512 ""))
-                 (cb-ins-6r ctx htbl sc s n (fx+ j2 1) (fx+ boff 1) iv0 c0 c1 c2 c3 c4 cs5))
+                 (cb-ins-6r ctx sc s n (fx+ j2 1) (fx+ boff 1) iv0 c0 c1 c2 c3 c4 cs5))
                (values (cb-trim-bank (cb-shape-kinds 6) chs (cb-mk-ch6r c0 c1 c2 c3 c4 cs5 (fx+ boff 1)) (fxshr (fx- iv0 1) 9) (cbinsctx-ghi ctx))
                        (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) ecw))))
           ((or (fx>= j n) (fx= (byte s j) 59))
@@ -758,55 +749,70 @@
                ((fx>= ni 0)
                 (if full
                   (cb-ins-6r (make-cbinsctx (cbinsctx-tname ctx) (cbinsctx-tn ctx) (cbinsctx-maxr ctx)
-                               (cb-put-ch chs iv0 (cb-mk-ch6r c0 c1 c2 c3 c4 cs5 512)) iv0 iv0 nxt gc1 (vec) ecw)
-                             htbl sc s n ni 0 iv0 (i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (f64-vec-make 512 0.0) (vec-make 512 ""))
-                  (cb-ins-6r (make-cbinsctx (cbinsctx-tname ctx) (cbinsctx-tn ctx) (cbinsctx-maxr ctx) chs iv0 iv0 nxt gc1 (vec) ecw)
-                             htbl sc s n ni (fx+ boff 1) iv0 c0 c1 c2 c3 c4 cs5)))
+                               (cb-put-ch chs iv0 (cb-mk-ch6r c0 c1 c2 c3 c4 cs5 512)) iv0 iv0 nxt gc1 (vec) htbl ecw)
+                             sc s n ni 0 iv0 (i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (f64-vec-make 512 0.0) (vec-make 512 ""))
+                  (cb-ins-6r (make-cbinsctx (cbinsctx-tname ctx) (cbinsctx-tn ctx) (cbinsctx-maxr ctx) chs iv0 iv0 nxt gc1 (vec) htbl ecw)
+                             sc s n ni (fx+ boff 1) iv0 c0 c1 c2 c3 c4 cs5)))
                (full (values (make-colbank (cb-shape-kinds 6) (cb-put-ch chs iv0 (cb-mk-ch6r c0 c1 c2 c3 c4 cs5 512)) iv0) iv0 nxt gc1 ecw))
                (t (values (make-colbank (cb-shape-kinds 6) (cb-put-ch chs iv0 (cb-mk-ch6r c0 c1 c2 c3 c4 cs5 (fx+ boff 1))) iv0) iv0 nxt gc1 ecw)))))
           (t (values (cb-trim-bank (cb-shape-kinds 6) chs (cb-mk-ch6r c0 c1 c2 c3 c4 cs5 (fx+ boff 1)) (fxshr (fx- iv0 1) 9) (cbinsctx-ghi ctx))
                      (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) ecw))))))
 
-  ;; Fast raw-scols 6-col (I,I,I,I,R,T) ColBank INSERT loop (used once >255 distinct strings occur).
-  (def cb-ins-6r ((ctx CbInsCtx) (htbl f64-vec) (sc (vec str)) (s str) (n i64) (i i64) (boff i64) (hi i64)
-                  (c0 !i64-vec) (c1 !i64-vec) (c2 !i64-vec) (c3 !i64-vec) (c4 !f64-vec) (cs5 (!vec str)))
-                 -> (values ColBank i64 i64 (list i64) i64-vec)
-    (let* ((pk0 (fi-u5-cc s i n)) (iv0 (fxshr pk0 24))
-           (pk1 (if (or (fx< pk0 0) (not (fx= iv0 (fx+ hi 1))) (fx> iv0 (cbinsctx-maxr ctx))) -1 (fi-u5-cc s (fxand pk0 16777215) n)))
-           (pk2 (if (fx< pk1 0) -1 (fi-u5-cc s (fxand pk1 16777215) n)))
-           (pk3 (if (fx< pk2 0) -1 (fi-u5-cc s (fxand pk2 16777215) n)))
-           (pk4 (if (fx< pk3 0) -1 (fi-dec2-cc s (fxand pk3 16777215) n))))
-      (if (fx< pk4 0)
-        (values (cb-trim-bank (cb-shape-kinds 6) (cbinsctx-chs ctx) (cb-mk-ch6r c0 c1 c2 c3 c4 cs5 boff) (fxshr hi 9) (cbinsctx-ghi ctx))
-                (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0))
-        (bind (p6 str5 sc1) (cb-scan-str s (fx- (fxand pk4 16777215) 1) n sc)
-          (if (or (fx< p6 0) (fx>= p6 n) (not (fx= (byte s p6) 41)))
-            (values (cb-trim-bank (cb-shape-kinds 6) (cbinsctx-chs ctx) (cb-mk-ch6r c0 c1 c2 c3 c4 cs5 boff) (fxshr hi 9) (cbinsctx-ghi ctx))
-                    (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0))
-            (let* (((nc0 !i64-vec) (i64-vec-set c0 boff iv0)) ((nc1 !i64-vec) (i64-vec-set c1 boff (fxshr pk1 24)))
-                   ((nc2 !i64-vec) (i64-vec-set c2 boff (fxshr pk2 24))) ((nc3 !i64-vec) (i64-vec-set c3 boff (fxshr pk3 24)))
-                   ((nc4 !f64-vec) (f64-vec-set c4 boff (fi-dec2-f64 pk4 htbl))) ((ncs5 (!vec str)) (vec-set cs5 boff str5)))
-              (if (and (fx< boff 511) (fx< (fx+ p6 3) n) (fx= (byte s (fx+ p6 1)) 44) (fx= (byte s (fx+ p6 2)) 40))
-                (cb-ins-6r ctx htbl sc1 s n (fx+ p6 3) (fx+ boff 1) iv0 nc0 nc1 nc2 nc3 nc4 ncs5)
-                (cb-ins-6r-edge ctx htbl sc1 s n p6 boff iv0 nc0 nc1 nc2 nc3 nc4 ncs5))))))))
+  ;; Fast raw-scols 6-col (I,I,I,I,R,T) ColBank INSERT loop (inline SWAR + per-field cold fallback!).
+  (def cb-ins-6r ((ctx CbInsCtx) (sc (vec str)) (s str) (n i64) (i i64) (boff i64) (hi i64)
+                  (c0 !i64-vec) (c1 !i64-vec) (c2 !i64-vec) (c3 !i64-vec) (c4 !f64-vec) (cs5 (!vec str))) -> (values ColBank i64 i64 (list i64) i64-vec)
+    (bind (iv0 p1) (bind (v p) (if (fx<= (fx+ i 7) n) (fi-u5-swar s i) (values 0 -1)) (if (fx>= p 0) (values v p) (fi-u5-cc-cold-v s i n)))
+      (bind (iv1 p2)
+        (if (or (fx< p1 0) (not (fx= iv0 (fx+ hi 1))) (fx> iv0 (cbinsctx-maxr ctx))) (values 0 -1)
+          (bind (v p) (if (fx<= (fx+ p1 7) n) (fi-u5-swar s p1) (values 0 -1)) (if (fx>= p 0) (values v p) (fi-u5-cc-cold-v s p1 n))))
+        (bind (iv2 p3) (if (fx< p2 0) (values 0 -1)
+                         (bind (v p) (if (fx<= (fx+ p2 7) n) (fi-u5-swar s p2) (values 0 -1)) (if (fx>= p 0) (values v p) (fi-u5-cc-cold-v s p2 n))))
+          (bind (iv3 p4) (if (fx< p3 0) (values 0 -1)
+                           (bind (v p) (if (fx<= (fx+ p3 7) n) (fi-u5-swar s p3) (values 0 -1)) (if (fx>= p 0) (values v p) (fi-u5-cc-cold-v s p3 n))))
+            (bind (fv4 p5)
+              (if (fx< p4 0) (values 0.0 -1)
+                (let ((htbl (cbinsctx-htbl ctx)))
+                  (bind (v p) (if (fx<= (fx+ p4 7) n) (fi-dec2-swar s p4 htbl) (values 0.0 -1))
+                    (if (fx>= p 0) (values v p) (fi-dec2-cc-cold-v s p4 n htbl)))))
+              (if (fx< p5 0)
+                (values (cb-trim-bank (cb-shape-kinds 6) (cbinsctx-chs ctx) (cb-mk-ch6r c0 c1 c2 c3 c4 cs5 boff) (fxshr hi 9) (cbinsctx-ghi ctx))
+                        (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0))
+                (bind (p6 str5 sc1) (cb-scan-str s (fx- p5 1) n sc)
+                  (let ((p6w
+                          (cond
+                            ((and (fx>= p6 0) (fx< p6 n) (fx= (byte s p6) 41))
+                             p6)
+                            ((fx< p6 0) -1)
+                            (t (fi-ws s p6 n)))))
+                    (if (or (fx< p6w 0) (fx>= p6w n) (not (fx= (byte s p6w) 41)))
+                      (values (cb-trim-bank (cb-shape-kinds 6) (cbinsctx-chs ctx) (cb-mk-ch6r c0 c1 c2 c3 c4 cs5 boff) (fxshr hi 9) (cbinsctx-ghi ctx))
+                              (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0))
+                      (let* (((nc0 !i64-vec) (i64-vec-set c0 boff iv0)) ((nc1 !i64-vec) (i64-vec-set c1 boff iv1))
+                             ((nc2 !i64-vec) (i64-vec-set c2 boff iv2)) ((nc3 !i64-vec) (i64-vec-set c3 boff iv3))
+                             ((nc4 !f64-vec) (f64-vec-set c4 boff fv4)) ((ncs5 (!vec str)) (vec-set cs5 boff str5))
+                             (sep (if (and (fx< boff 511) (fx<= (fx+ p6w 4) n)) (bytes-u32-at s p6w) 0)))
+                        (cond
+                          ((fx= (fxand sep 16777215) 2632745) (cb-ins-6r ctx sc1 s n (fx+ p6w 3) (fx+ boff 1) iv0 nc0 nc1 nc2 nc3 nc4 ncs5))
+                          ((fx= sep 673197097) (cb-ins-6r ctx sc1 s n (fx+ p6w 4) (fx+ boff 1) iv0 nc0 nc1 nc2 nc3 nc4 ncs5))
+                          (t (cb-ins-6r-edge ctx sc1 s n p6w boff iv0 nc0 nc1 nc2 nc3 nc4 ncs5))))))))))))))
 
   ;; Raw-scols 4-col (ITII / ITRR) ColBank boundary handler (seamless continuation after >255 distinct strings!).
-  (def- cb-ins-4r-edge ((ctx CbInsCtx) (htbl f64-vec) (is-real bool) (sc (vec str)) (s str) (n i64) (p4 i64) (boff i64) (iv0 i64)
+  (def- cb-ins-4r-edge ((ctx CbInsCtx) (is-real bool) (sc (vec str)) (s str) (n i64) (p4 i64) (boff i64) (iv0 i64)
                         (c0 !i64-vec) (cs1 (!vec str)) (c2i !i64-vec) (c3i !i64-vec) (c2f !f64-vec) (c3f !f64-vec))
                        -> (values ColBank i64 i64 (list i64) i64-vec)
-    (if (fx< p4 0) (cb-ins-4r-edge ctx htbl is-real sc s n 0 boff iv0 c0 cs1 c2i c3i c2f c3f)
+    (if (fx< p4 0) (cb-ins-4r-edge ctx is-real sc s n 0 boff iv0 c0 cs1 c2i c3i c2f c3f)
       (let* ((j0 (fx+ p4 1)) (j (if (and (fx< j0 n) (fx> (byte s j0) 32)) j0 (fi-ws s j0 n)))
-             (full (fx= boff 511)) (chs (cbinsctx-chs ctx)) (sh (if is-real 42 41)) (ecw (i64-vec-make 0 0)))
+             (full (fx= boff 511)) (chs (cbinsctx-chs ctx)) (htbl (cbinsctx-htbl ctx)) (sh (if is-real 42 41)) (ecw (i64-vec-make 0 0)))
         (cond
           ((and (fx< j n) (fx= (byte s j) 44))
            (let* ((j1 (fx+ j 1)) (j2 (if (and (fx< j1 n) (fx> (byte s j1) 32)) j1 (fi-ws s j1 n))))
              (if (and (fx< j2 n) (fx= (byte s j2) 40))
                (if full
-                 (cb-ins-4r (cbinsctx-with-chs ctx (cb-put-ch chs iv0 (cb-mk-ch4r is-real c0 cs1 c2i c3i c2f c3f 512))) htbl is-real sc s n (fx+ j2 1) 0 iv0
+                 (cb-ins-4r (cbinsctx-with-chs ctx (cb-put-ch chs iv0 (cb-mk-ch4r is-real c0 cs1 c2i c3i c2f c3f 512))) is-real sc s n (fx+ j2 1) 0 iv0
                             (i64-vec-make 512 0) (vec-make 512 "") (if is-real (i64-vec-make 0 0) (i64-vec-make 512 0))
                             (if is-real (i64-vec-make 0 0) (i64-vec-make 512 0)) (if is-real (f64-vec-make 512 0.0) (f64-vec-make 0 0.0))
                             (if is-real (f64-vec-make 512 0.0) (f64-vec-make 0 0.0)))
-                 (cb-ins-4r ctx htbl is-real sc s n (fx+ j2 1) (fx+ boff 1) iv0 c0 cs1 c2i c3i c2f c3f))
+                 (cb-ins-4r ctx is-real sc s n (fx+ j2 1) (fx+ boff 1) iv0 c0 cs1 c2i c3i c2f c3f))
                (values (cb-trim-bank (cb-shape-kinds sh) chs (cb-mk-ch4r is-real c0 cs1 c2i c3i c2f c3f (fx+ boff 1)) (fxshr (fx- iv0 1) 9) (cbinsctx-ghi ctx))
                        (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) ecw))))
           ((or (fx>= j n) (fx= (byte s j) 59))
@@ -816,19 +822,19 @@
                ((fx>= ni 0)
                 (if full
                   (cb-ins-4r (make-cbinsctx (cbinsctx-tname ctx) (cbinsctx-tn ctx) (cbinsctx-maxr ctx)
-                               (cb-put-ch chs iv0 (cb-mk-ch4r is-real c0 cs1 c2i c3i c2f c3f 512)) iv0 iv0 nxt gc1 (vec) ecw)
-                             htbl is-real sc s n ni 0 iv0 (i64-vec-make 512 0) (vec-make 512 "") (if is-real (i64-vec-make 0 0) (i64-vec-make 512 0))
+                               (cb-put-ch chs iv0 (cb-mk-ch4r is-real c0 cs1 c2i c3i c2f c3f 512)) iv0 iv0 nxt gc1 (vec) htbl ecw)
+                             is-real sc s n ni 0 iv0 (i64-vec-make 512 0) (vec-make 512 "") (if is-real (i64-vec-make 0 0) (i64-vec-make 512 0))
                              (if is-real (i64-vec-make 0 0) (i64-vec-make 512 0)) (if is-real (f64-vec-make 512 0.0) (f64-vec-make 0 0.0))
                              (if is-real (f64-vec-make 512 0.0) (f64-vec-make 0 0.0)))
-                  (cb-ins-4r (make-cbinsctx (cbinsctx-tname ctx) (cbinsctx-tn ctx) (cbinsctx-maxr ctx) chs iv0 iv0 nxt gc1 (vec) ecw)
-                             htbl is-real sc s n ni (fx+ boff 1) iv0 c0 cs1 c2i c3i c2f c3f)))
+                  (cb-ins-4r (make-cbinsctx (cbinsctx-tname ctx) (cbinsctx-tn ctx) (cbinsctx-maxr ctx) chs iv0 iv0 nxt gc1 (vec) htbl ecw)
+                             is-real sc s n ni (fx+ boff 1) iv0 c0 cs1 c2i c3i c2f c3f)))
                (full (values (make-colbank (cb-shape-kinds sh) (cb-put-ch chs iv0 (cb-mk-ch4r is-real c0 cs1 c2i c3i c2f c3f 512)) iv0) iv0 nxt gc1 ecw))
                (t (values (make-colbank (cb-shape-kinds sh) (cb-put-ch chs iv0 (cb-mk-ch4r is-real c0 cs1 c2i c3i c2f c3f (fx+ boff 1))) iv0) iv0 nxt gc1 ecw)))))
           (t (values (cb-trim-bank (cb-shape-kinds sh) chs (cb-mk-ch4r is-real c0 cs1 c2i c3i c2f c3f (fx+ boff 1)) (fxshr (fx- iv0 1) 9) (cbinsctx-ghi ctx))
                      (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) ecw))))))
 
   ;; Fast raw-scols 4-col (ITII / ITRR) ColBank INSERT loop (used once >255 distinct strings occur).
-  (def cb-ins-4r ((ctx CbInsCtx) (htbl f64-vec) (is-real bool) (sc (vec str)) (s str) (n i64) (i i64) (boff i64) (hi i64)
+  (def cb-ins-4r ((ctx CbInsCtx) (is-real bool) (sc (vec str)) (s str) (n i64) (i i64) (boff i64) (hi i64)
                   (c0 !i64-vec) (cs1 (!vec str)) (c2i !i64-vec) (c3i !i64-vec) (c2f !f64-vec) (c3f !f64-vec))
                  -> (values ColBank i64 i64 (list i64) i64-vec)
     (let* ((sh (if is-real 42 41)) (pk0 (fi-scan-u5 s i n)) (iv0 (fxshr pk0 24)))
@@ -842,30 +848,30 @@
             (if (or (fx< p4 0) (fx>= p4 n) (not (fx= (byte s p4) 41)))
               (values (cb-trim-bank (cb-shape-kinds sh) (cbinsctx-chs ctx) (cb-mk-ch4r is-real c0 cs1 c2i c3i c2f c3f boff) (fxshr hi 9) (cbinsctx-ghi ctx))
                       (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0))
-              (let* (((nc0 !i64-vec) (i64-vec-set c0 boff iv0)) ((ncs1 (!vec str)) (vec-set cs1 boff str1))
+              (let* ((htbl (cbinsctx-htbl ctx)) ((nc0 !i64-vec) (i64-vec-set c0 boff iv0)) ((ncs1 (!vec str)) (vec-set cs1 boff str1))
                      ((nc2i !i64-vec) (if is-real c2i (i64-vec-set c2i boff (fxshr pk2 24))))
                      ((nc3i !i64-vec) (if is-real c3i (i64-vec-set c3i boff (fxshr pk3 24))))
                      ((nc2f !f64-vec) (if is-real (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) c2f))
                      ((nc3f !f64-vec) (if is-real (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl)) c3f)))
-                (if (and (fx< boff 511) (fx< (fx+ p4 3) n) (fx= (byte s (fx+ p4 1)) 44) (fx= (byte s (fx+ p4 2)) 40))
-                  (cb-ins-4r ctx htbl is-real sc1 s n (fx+ p4 3) (fx+ boff 1) iv0 nc0 ncs1 nc2i nc3i nc2f nc3f)
-                  (cb-ins-4r-edge ctx htbl is-real sc1 s n p4 boff iv0 nc0 ncs1 nc2i nc3i nc2f nc3f)))))))))
+                (if (and (fx< boff 511) (fx<= (fx+ p4 4) n) (fx= (fxand (bytes-u32-at s p4) 16777215) 2632745))
+                  (cb-ins-4r ctx is-real sc1 s n (fx+ p4 3) (fx+ boff 1) iv0 nc0 ncs1 nc2i nc3i nc2f nc3f)
+                  (cb-ins-4r-edge ctx is-real sc1 s n p4 boff iv0 nc0 ncs1 nc2i nc3i nc2f nc3f)))))))))
 
   ;; Cold chunk/statement boundary handler for cb-ins-6d (non-inlined so hot loop stays tiny in L1i!).
-  (def- cb-ins-6d-edge ((ctx CbInsCtx) (htbl f64-vec) (cw !i64-vec) (s str) (n i64) (p6 i64) (boff i64) (iv0 i64)
+  (def- cb-ins-6d-edge ((ctx CbInsCtx) (cw !i64-vec) (s str) (n i64) (p6 i64) (boff i64) (iv0 i64)
                         (c0 !i64-vec) (c1 !i64-vec) (c2 !i64-vec) (c3 !i64-vec) (c4 !f64-vec) (cd5 !u8-vec))
                        -> (values ColBank i64 i64 (list i64) i64-vec)
-    (if (fx< p6 0) (cb-ins-6d-edge ctx htbl cw s n 0 boff iv0 c0 c1 c2 c3 c4 cd5)
+    (if (fx< p6 0) (cb-ins-6d-edge ctx cw s n 0 boff iv0 c0 c1 c2 c3 c4 cd5)
       (let* ((j0 (fx+ p6 1)) (j (if (and (fx< j0 n) (fx> (byte s j0) 32)) j0 (fi-ws s j0 n)))
-             (full (fx= boff 511)) (chs (cbinsctx-chs ctx)) (sd (cbinsctx-sdict ctx)) (rcw (cbinsctx-rcw ctx)))
+             (full (fx= boff 511)) (chs (cbinsctx-chs ctx)) (sd (cbinsctx-sdict ctx)) (htbl (cbinsctx-htbl ctx)) (rcw (cbinsctx-rcw ctx)))
         (cond
           ((and (fx< j n) (fx= (byte s j) 44))
            (let* ((j1 (fx+ j 1)) (j2 (if (and (fx< j1 n) (fx> (byte s j1) 32)) j1 (fi-ws s j1 n))))
              (if (and (fx< j2 n) (fx= (byte s j2) 40))
                (if full
-                 (cb-ins-6d (cbinsctx-with-chs ctx (cb-put-ch chs iv0 (cb-mk-ch6d c0 c1 c2 c3 c4 cd5 sd 512))) htbl cw s n (fx+ j2 1) 0 iv0
+                 (cb-ins-6d (cbinsctx-with-chs ctx (cb-put-ch chs iv0 (cb-mk-ch6d c0 c1 c2 c3 c4 cd5 sd 512))) cw s n (fx+ j2 1) 0 iv0
                             (i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (f64-vec-make 512 0.0) (u8-vec-make 512 0))
-                 (cb-ins-6d ctx htbl cw s n (fx+ j2 1) (fx+ boff 1) iv0 c0 c1 c2 c3 c4 cd5))
+                 (cb-ins-6d ctx cw s n (fx+ j2 1) (fx+ boff 1) iv0 c0 c1 c2 c3 c4 cd5))
                (values (cb-trim-bank (cb-shape-kinds 6) chs (cb-mk-ch6d c0 c1 c2 c3 c4 cd5 sd (fx+ boff 1)) (fxshr (fx- iv0 1) 9) (cbinsctx-ghi ctx))
                        (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0)))))
           ((or (fx>= j n) (fx= (byte s j) 59))
@@ -875,83 +881,124 @@
                ((fx>= ni 0)
                 (if full
                   (cb-ins-6d (make-cbinsctx (cbinsctx-tname ctx) (cbinsctx-tn ctx) (cbinsctx-maxr ctx)
-                               (cb-put-ch chs iv0 (cb-mk-ch6d c0 c1 c2 c3 c4 cd5 sd 512)) iv0 iv0 nxt gc1 sd rcw)
-                             htbl cw s n ni 0 iv0 (i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (f64-vec-make 512 0.0) (u8-vec-make 512 0))
-                  (cb-ins-6d (make-cbinsctx (cbinsctx-tname ctx) (cbinsctx-tn ctx) (cbinsctx-maxr ctx) chs iv0 iv0 nxt gc1 sd rcw)
-                             htbl cw s n ni (fx+ boff 1) iv0 c0 c1 c2 c3 c4 cd5)))
+                               (cb-put-ch chs iv0 (cb-mk-ch6d c0 c1 c2 c3 c4 cd5 sd 512)) iv0 iv0 nxt gc1 sd htbl rcw)
+                             cw s n ni 0 iv0 (i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (f64-vec-make 512 0.0) (u8-vec-make 512 0))
+                  (cb-ins-6d (make-cbinsctx (cbinsctx-tname ctx) (cbinsctx-tn ctx) (cbinsctx-maxr ctx) chs iv0 iv0 nxt gc1 sd htbl rcw)
+                             cw s n ni (fx+ boff 1) iv0 c0 c1 c2 c3 c4 cd5)))
                (full (values (make-colbank (cb-shape-kinds 6) (cb-put-ch chs iv0 (cb-mk-ch6d c0 c1 c2 c3 c4 cd5 sd 512)) iv0) iv0 nxt gc1 (cb-cw-out cw rcw)))
                (t (values (make-colbank (cb-shape-kinds 6) (cb-put-ch chs iv0 (cb-mk-ch6d c0 c1 c2 c3 c4 cd5 sd (fx+ boff 1))) iv0) iv0 nxt gc1 (cb-cw-out cw rcw))))))
           (t (values (cb-trim-bank (cb-shape-kinds 6) chs (cb-mk-ch6d c0 c1 c2 c3 c4 cd5 sd (fx+ boff 1)) (fxshr (fx- iv0 1) 9) (cbinsctx-ghi ctx))
                      (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0)))))))
 
-  ;; Cold dict-miss / >255-overflow / syntax-bail handler for cb-ins-6d (on >255 distinct, seamlessly continues in raw ColBank!).
-  (def- cb-ins-6d-miss ((ctx CbInsCtx) (htbl f64-vec) (cw !i64-vec) (s str) (n i64) (boff i64) (hi i64)
-                        (pk0 i64) (pk1 i64) (pk2 i64) (pk3 i64) (pk4 i64) (pk5 i64)
-                        (c0 !i64-vec) (c1 !i64-vec) (c2 !i64-vec) (c3 !i64-vec) (c4 !f64-vec) (cd5 !u8-vec))
-                       -> (values ColBank i64 i64 (list i64) i64-vec)
-    (let ((rcw (cbinsctx-rcw ctx)))
-      (if (or (fx< pk4 0) (fx>= pk5 0))
-        (values (cb-trim-bank (cb-shape-kinds 6) (cbinsctx-chs ctx) (cb-mk-ch6d c0 c1 c2 c3 c4 cd5 (cbinsctx-sdict ctx) boff) (fxshr hi 9) (cbinsctx-ghi ctx))
-                (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0))
-        (bind (p6 str5) (cb-scan-raw-str s (fx- (fxand pk4 16777215) 1) n)
-          (if (or (fx< p6 0) (fx>= p6 n) (not (fx= (byte s p6) 41)))
-            (values (cb-trim-bank (cb-shape-kinds 6) (cbinsctx-chs ctx) (cb-mk-ch6d c0 c1 c2 c3 c4 cd5 (cbinsctx-sdict ctx) boff) (fxshr hi 9) (cbinsctx-ghi ctx))
-                    (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0))
-            (bind (code sd1) (cb-dict-intern (cbinsctx-sdict ctx) str5)
-              (if (fx< code 0)
-                (let (((cs5 (!vec str)) (vec-set (cb-mat-dcol cd5 sd1 0 boff (vec-make 512 "")) boff str5)))
-                  (cb-ins-6r-edge (cbinsctx-with-sdict ctx (vec)) htbl (vec-make 64 "") s n p6 boff (fxshr pk0 24)
-                    (i64-vec-set c0 boff (fxshr pk0 24)) (i64-vec-set c1 boff (fxshr pk1 24))
-                    (i64-vec-set c2 boff (fxshr pk2 24)) (i64-vec-set c3 boff (fxshr pk3 24))
-                    (f64-vec-set c4 boff (fi-dec2-f64 pk4 htbl)) cs5))
-                (cb-ins-6d-edge (cbinsctx-with-sdict ctx sd1) htbl (cb-cw-cow cw rcw str5 code) s n p6 boff (fxshr pk0 24)
-                  (i64-vec-set c0 boff (fxshr pk0 24)) (i64-vec-set c1 boff (fxshr pk1 24))
-                  (i64-vec-set c2 boff (fxshr pk2 24)) (i64-vec-set c3 boff (fxshr pk3 24))
-                  (f64-vec-set c4 boff (fi-dec2-f64 pk4 htbl)) (u8-vec-set cd5 boff code)))))))))
+  ;; General fast-fallback 6-col (I,I,I,I,R,T-dict) INSERT loop: handles lazy-CoW rcw (len(cw)==0), whitespace,
+  ;; >=6-digit ints, >=1.0 reals, O(1) zero-alloc dict hits, dict misses, and >255 overflow without bouncing back per row!
+  (def- cb-ins-6d-slow ((ctx CbInsCtx) (cw !i64-vec) (s str) (n i64) (i i64) (boff i64) (hi i64)
+                        (c0 !i64-vec) (c1 !i64-vec) (c2 !i64-vec) (c3 !i64-vec) (c4 !f64-vec) (cd5 !u8-vec)) -> (values ColBank i64 i64 (list i64) i64-vec)
+    (if (fx< n 0)
+      (cb-ins-6d-slow ctx cw s 0 i boff hi c0 c1 c2 c3 c4 cd5)
+      (bind (iv0 p1)
+        (bind (v p) (if (fx<= (fx+ i 7) n) (fi-u5-swar s i) (values 0 -1)) (if (fx>= p 0) (values v p) (fi-u5-cc-cold-v s i n)))
+        (bind (iv1 p2)
+          (if (or (fx< p1 0) (not (fx= iv0 (fx+ hi 1))) (fx> iv0 (cbinsctx-maxr ctx))) (values 0 -1)
+            (bind (v p) (if (fx<= (fx+ p1 7) n) (fi-u5-swar s p1) (values 0 -1)) (if (fx>= p 0) (values v p) (fi-u5-cc-cold-v s p1 n))))
+          (bind (iv2 p3)
+            (if (fx< p2 0) (values 0 -1)
+              (bind (v p) (if (fx<= (fx+ p2 7) n) (fi-u5-swar s p2) (values 0 -1)) (if (fx>= p 0) (values v p) (fi-u5-cc-cold-v s p2 n))))
+            (bind (iv3 p4)
+              (if (fx< p3 0) (values 0 -1)
+                (bind (v p) (if (fx<= (fx+ p3 7) n) (fi-u5-swar s p3) (values 0 -1)) (if (fx>= p 0) (values v p) (fi-u5-cc-cold-v s p3 n))))
+              (bind (fv4 p5)
+                (if (fx< p4 0) (values 0.0 -1)
+                  (let ((htbl (cbinsctx-htbl ctx)))
+                    (bind (v p) (if (fx<= (fx+ p4 7) n) (fi-dec2-swar s p4 htbl) (values 0.0 -1))
+                      (if (fx>= p 0) (values v p) (fi-dec2-cc-cold-v s p4 n htbl)))))
+                (if (fx< p5 0)
+                  (values (cb-trim-bank (cb-shape-kinds 6) (cbinsctx-chs ctx) (cb-mk-ch6d c0 c1 c2 c3 c4 cd5 (cbinsctx-sdict ctx) boff) (fxshr hi 9) (cbinsctx-ghi ctx))
+                          (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0))
+                  (let* ((p5s (if (and (fx< p5 n) (fx= (byte s p5) 39)) p5 (fi-ws s p5 n)))
+                         (sd0 (cbinsctx-sdict ctx))
+                         (pk5 (if (fx> (i64-vec-len cw) 0) (cb-scan-qstr-code s p5s n sd0 cw) (cb-qstr-rcw s p5s n sd0 (cbinsctx-rcw ctx)))))
+                    (if (fx>= pk5 0)
+                      (let* ((p6 (fxand pk5 16777215))
+                             (p6w (if (and (fx< p6 n) (fx= (byte s p6) 41)) p6 (fi-ws s p6 n)))
+                             (sep (if (and (fx< boff 511) (fx<= (fx+ p6w 4) n)) (bytes-u32-at s p6w) 0)))
+                        (cond
+                          ((fx= (fxand sep 16777215) 2632745)
+                           (cb-ins-6d-slow ctx cw s n (fx+ p6w 3) (fx+ boff 1) iv0
+                             (i64-vec-set c0 boff iv0) (i64-vec-set c1 boff iv1) (i64-vec-set c2 boff iv2)
+                             (i64-vec-set c3 boff iv3) (f64-vec-set c4 boff fv4) (u8-vec-set cd5 boff (fxshr pk5 24))))
+                          ((fx= sep 673197097)
+                           (cb-ins-6d-slow ctx cw s n (fx+ p6w 4) (fx+ boff 1) iv0
+                             (i64-vec-set c0 boff iv0) (i64-vec-set c1 boff iv1) (i64-vec-set c2 boff iv2)
+                             (i64-vec-set c3 boff iv3) (f64-vec-set c4 boff fv4) (u8-vec-set cd5 boff (fxshr pk5 24))))
+                          ((or (fx>= p6w n) (not (fx= (byte s p6w) 41)))
+                           (values (cb-trim-bank (cb-shape-kinds 6) (cbinsctx-chs ctx) (cb-mk-ch6d c0 c1 c2 c3 c4 cd5 sd0 boff) (fxshr hi 9) (cbinsctx-ghi ctx))
+                                   (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0)))
+                          (t
+                           (cb-ins-6d-edge ctx cw s n p6w boff iv0
+                             (i64-vec-set c0 boff iv0) (i64-vec-set c1 boff iv1) (i64-vec-set c2 boff iv2)
+                             (i64-vec-set c3 boff iv3) (f64-vec-set c4 boff fv4) (u8-vec-set cd5 boff (fxshr pk5 24))))))
+                      (bind (p6 str5) (cb-scan-raw-str s (fx- p5 1) n)
+                        (let ((p6w
+                                (cond
+                                  ((and (fx>= p6 0) (fx< p6 n) (fx= (byte s p6) 41))
+                                   p6)
+                                  ((fx< p6 0) -1)
+                                  (t (fi-ws s p6 n)))))
+                          (if (or (fx< p6w 0) (fx>= p6w n) (not (fx= (byte s p6w) 41)))
+                            (values (cb-trim-bank (cb-shape-kinds 6) (cbinsctx-chs ctx) (cb-mk-ch6d c0 c1 c2 c3 c4 cd5 sd0 boff) (fxshr hi 9) (cbinsctx-ghi ctx))
+                                    (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0))
+                            (bind (code sd1) (cb-dict-intern sd0 str5)
+                              (if (fx< code 0)
+                                (let (((cs5 (!vec str)) (vec-set (cb-mat-dcol cd5 sd1 0 boff (vec-make 512 "")) boff str5)))
+                                  (cb-ins-6r-edge (cbinsctx-with-sdict ctx (vec)) (vec-make 64 "") s n p6w boff iv0
+                                    (i64-vec-set c0 boff iv0) (i64-vec-set c1 boff iv1) (i64-vec-set c2 boff iv2)
+                                    (i64-vec-set c3 boff iv3) (f64-vec-set c4 boff fv4) cs5))
+                                (let (((cw1 !i64-vec) (if (not (eq sd1 sd0))
+                                                        (cb-cwords-put (cb-cw-cow cw (cbinsctx-rcw ctx)) str5 code) cw)))
+                                  (cb-ins-6d-edge (cbinsctx-with-sdict ctx sd1) cw1 s n p6w boff iv0
+                                    (i64-vec-set c0 boff iv0) (i64-vec-set c1 boff iv1) (i64-vec-set c2 boff iv2)
+                                    (i64-vec-set c3 boff iv3) (f64-vec-set c4 boff fv4) (u8-vec-set cd5 boff code))))))))))))))))))
 
-  ;; Zero-boxing, zero-GC-write-barrier 6-col (I,I,I,I,R,T-dict) INSERT inner loop (comma-fused, 2-level O(1) string probe!).
-  (def cb-ins-6d ((ctx CbInsCtx) (htbl f64-vec) (cw !i64-vec) (s str) (n i64) (i i64) (boff i64) (hi i64)
+  ;; Pure-leaf zero-spill, zero-boxing 6-col (I,I,I,I,R,T-dict) INSERT loop (0 non-tail calls on hot path!).
+  (def cb-ins-6d ((ctx CbInsCtx) (cw !i64-vec) (s str) (n i64) (i i64) (boff i64) (hi i64)
                   (c0 !i64-vec) (c1 !i64-vec) (c2 !i64-vec) (c3 !i64-vec) (c4 !f64-vec) (cd5 !u8-vec)) -> (values ColBank i64 i64 (list i64) i64-vec)
-    (let* ((pk0 (fi-u5-cc s i n))
-           (iv0 (fxshr pk0 24))
-           (pk1 (if (or (fx< pk0 0) (not (fx= iv0 (fx+ hi 1))) (fx> iv0 (cbinsctx-maxr ctx))) -1 (fi-u5-cc s (fxand pk0 16777215) n)))
-           (pk2 (if (fx< pk1 0) -1 (fi-u5-cc s (fxand pk1 16777215) n)))
-           (pk3 (if (fx< pk2 0) -1 (fi-u5-cc s (fxand pk2 16777215) n)))
-           (pk4 (if (fx< pk3 0) -1 (fi-dec2-cc s (fxand pk3 16777215) n)))
-           (pk5
-             (cond
-               ((fx< pk4 0) -1)
-               ((fx> (i64-vec-len cw) 0)
-                (cb-scan-qstr-code s (fxand pk4 16777215) n (cbinsctx-sdict ctx) cw))
-               (t
-                (cb-scan-qstr-code s (fxand pk4 16777215) n (cbinsctx-sdict ctx) (cbinsctx-rcw ctx)))))
-           (p6 (if (fx< pk5 0) -1 (fxand pk5 16777215))))
-      (if (or (fx< p6 0) (fx>= p6 n) (not (fx= (byte s p6) 41)))
-        (cb-ins-6d-miss ctx htbl cw s n boff hi pk0 pk1 pk2 pk3 pk4 pk5 c0 c1 c2 c3 c4 cd5)
-        (let* (((nc0 !i64-vec) (i64-vec-set c0 boff iv0)) ((nc1 !i64-vec) (i64-vec-set c1 boff (fxshr pk1 24)))
-               ((nc2 !i64-vec) (i64-vec-set c2 boff (fxshr pk2 24))) ((nc3 !i64-vec) (i64-vec-set c3 boff (fxshr pk3 24)))
-               ((nc4 !f64-vec) (f64-vec-set c4 boff (fi-dec2-f64 pk4 htbl))) ((ncd5 !u8-vec) (u8-vec-set cd5 boff (fxshr pk5 24))))
-          (if (and (fx< boff 511) (fx< (fx+ p6 3) n) (fx= (byte s (fx+ p6 1)) 44) (fx= (byte s (fx+ p6 2)) 40))
-            (cb-ins-6d ctx htbl cw s n (fx+ p6 3) (fx+ boff 1) iv0 nc0 nc1 nc2 nc3 nc4 ncd5)
-            (cb-ins-6d-edge ctx htbl cw s n p6 boff iv0 nc0 nc1 nc2 nc3 nc4 ncd5))))))
+    (bind (iv0 p1) (if (and (fx<= (fx+ i 40) n) (fx> (i64-vec-len cw) 0)) (fi-u5-swar s i) (values 0 -1))
+      (bind (iv1 p2) (if (or (fx< p1 0) (not (fx= iv0 (fx+ hi 1))) (fx> iv0 (cbinsctx-maxr ctx))) (values 0 -1) (fi-u5-swar s p1))
+        (bind (iv2 p3) (if (fx< p2 0) (values 0 -1) (fi-u5-swar s p2))
+          (bind (iv3 p4) (if (fx< p3 0) (values 0 -1) (fi-u5-swar s p3))
+            (bind (fv4 p5) (if (fx< p4 0) (values 0.0 -1) (fi-dec2-swar s p4 (cbinsctx-htbl ctx)))
+              (let* ((pk5 (if (fx< p5 0) -1 (cb-scan-qstr-code s p5 n (cbinsctx-sdict ctx) cw)))
+                     (p6 (if (fx< pk5 0) -1 (fxand pk5 16777215))))
+                (cond
+                  ((and (fx>= p6 0) (fx< boff 511) (fx<= (fx+ p6 4) n) (fx= (fxand (bytes-u32-at s p6) 16777215) 2632745))
+                   (cb-ins-6d ctx cw s n (fx+ p6 3) (fx+ boff 1) iv0
+                     (i64-vec-set c0 boff iv0) (i64-vec-set c1 boff iv1) (i64-vec-set c2 boff iv2)
+                     (i64-vec-set c3 boff iv3) (f64-vec-set c4 boff fv4) (u8-vec-set cd5 boff (fxshr pk5 24))))
+                  ((or (fx< p6 0) (fx>= p6 n) (not (fx= (byte s p6) 41)))
+                   (cb-ins-6d-slow ctx cw s n i boff hi c0 c1 c2 c3 c4 cd5))
+                  (t
+                   (cb-ins-6d-edge ctx cw s n p6 boff iv0
+                     (i64-vec-set c0 boff iv0) (i64-vec-set c1 boff iv1) (i64-vec-set c2 boff iv2)
+                     (i64-vec-set c3 boff iv3) (f64-vec-set c4 boff fv4) (u8-vec-set cd5 boff (fxshr pk5 24))))))))))))
 
   ;; Cold chunk/statement boundary handler for cb-ins-4d (is-real=nil -> ITII, is-real=t -> ITRR).
-  (def- cb-ins-4d-edge ((ctx CbInsCtx) (htbl f64-vec) (is-real bool) (cw !i64-vec) (s str) (n i64) (p4 i64) (boff i64) (iv0 i64)
+  (def- cb-ins-4d-edge ((ctx CbInsCtx) (is-real bool) (cw !i64-vec) (s str) (n i64) (p4 i64) (boff i64) (iv0 i64)
                         (c0 !i64-vec) (cd1 !u8-vec) (c2i !i64-vec) (c3i !i64-vec) (c2f !f64-vec) (c3f !f64-vec))
                        -> (values ColBank i64 i64 (list i64) i64-vec)
-    (if (fx< p4 0) (cb-ins-4d-edge ctx htbl is-real cw s n 0 boff iv0 c0 cd1 c2i c3i c2f c3f)
+    (if (fx< p4 0) (cb-ins-4d-edge ctx is-real cw s n 0 boff iv0 c0 cd1 c2i c3i c2f c3f)
       (let* ((j0 (fx+ p4 1)) (j (if (and (fx< j0 n) (fx> (byte s j0) 32)) j0 (fi-ws s j0 n)))
-             (full (fx= boff 511)) (chs (cbinsctx-chs ctx)) (sd (cbinsctx-sdict ctx)) (rcw (cbinsctx-rcw ctx)) (sh (if is-real 42 41)))
+             (full (fx= boff 511)) (chs (cbinsctx-chs ctx)) (sd (cbinsctx-sdict ctx)) (htbl (cbinsctx-htbl ctx)) (rcw (cbinsctx-rcw ctx)) (sh (if is-real 42 41)))
         (cond
           ((and (fx< j n) (fx= (byte s j) 44))
            (let* ((j1 (fx+ j 1)) (j2 (if (and (fx< j1 n) (fx> (byte s j1) 32)) j1 (fi-ws s j1 n))))
              (if (and (fx< j2 n) (fx= (byte s j2) 40))
                (if full
-                 (cb-ins-4d (cbinsctx-with-chs ctx (cb-put-ch chs iv0 (cb-mk-ch4d is-real c0 cd1 sd c2i c3i c2f c3f 512))) htbl is-real cw s n (fx+ j2 1) 0 iv0
+                 (cb-ins-4d (cbinsctx-with-chs ctx (cb-put-ch chs iv0 (cb-mk-ch4d is-real c0 cd1 sd c2i c3i c2f c3f 512))) is-real cw s n (fx+ j2 1) 0 iv0
                             (i64-vec-make 512 0) (u8-vec-make 512 0) (if is-real (i64-vec-make 0 0) (i64-vec-make 512 0))
                             (if is-real (i64-vec-make 0 0) (i64-vec-make 512 0)) (if is-real (f64-vec-make 512 0.0) (f64-vec-make 0 0.0))
                             (if is-real (f64-vec-make 512 0.0) (f64-vec-make 0 0.0)))
-                 (cb-ins-4d ctx htbl is-real cw s n (fx+ j2 1) (fx+ boff 1) iv0 c0 cd1 c2i c3i c2f c3f))
+                 (cb-ins-4d ctx is-real cw s n (fx+ j2 1) (fx+ boff 1) iv0 c0 cd1 c2i c3i c2f c3f))
                (values (cb-trim-bank (cb-shape-kinds sh) chs (cb-mk-ch4d is-real c0 cd1 sd c2i c3i c2f c3f (fx+ boff 1)) (fxshr (fx- iv0 1) 9) (cbinsctx-ghi ctx))
                        (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0)))))
           ((or (fx>= j n) (fx= (byte s j) 59))
@@ -961,71 +1008,124 @@
                ((fx>= ni 0)
                 (if full
                   (cb-ins-4d (make-cbinsctx (cbinsctx-tname ctx) (cbinsctx-tn ctx) (cbinsctx-maxr ctx)
-                               (cb-put-ch chs iv0 (cb-mk-ch4d is-real c0 cd1 sd c2i c3i c2f c3f 512)) iv0 iv0 nxt gc1 sd rcw)
-                             htbl is-real cw s n ni 0 iv0 (i64-vec-make 512 0) (u8-vec-make 512 0) (if is-real (i64-vec-make 0 0) (i64-vec-make 512 0))
+                               (cb-put-ch chs iv0 (cb-mk-ch4d is-real c0 cd1 sd c2i c3i c2f c3f 512)) iv0 iv0 nxt gc1 sd htbl rcw)
+                             is-real cw s n ni 0 iv0 (i64-vec-make 512 0) (u8-vec-make 512 0) (if is-real (i64-vec-make 0 0) (i64-vec-make 512 0))
                              (if is-real (i64-vec-make 0 0) (i64-vec-make 512 0)) (if is-real (f64-vec-make 512 0.0) (f64-vec-make 0 0.0))
                              (if is-real (f64-vec-make 512 0.0) (f64-vec-make 0 0.0)))
-                  (cb-ins-4d (make-cbinsctx (cbinsctx-tname ctx) (cbinsctx-tn ctx) (cbinsctx-maxr ctx) chs iv0 iv0 nxt gc1 sd rcw)
-                             htbl is-real cw s n ni (fx+ boff 1) iv0 c0 cd1 c2i c3i c2f c3f)))
+                  (cb-ins-4d (make-cbinsctx (cbinsctx-tname ctx) (cbinsctx-tn ctx) (cbinsctx-maxr ctx) chs iv0 iv0 nxt gc1 sd htbl rcw)
+                             is-real cw s n ni (fx+ boff 1) iv0 c0 cd1 c2i c3i c2f c3f)))
                (full (values (make-colbank (cb-shape-kinds sh) (cb-put-ch chs iv0 (cb-mk-ch4d is-real c0 cd1 sd c2i c3i c2f c3f 512)) iv0) iv0 nxt gc1 (cb-cw-out cw rcw)))
                (t (values (make-colbank (cb-shape-kinds sh) (cb-put-ch chs iv0 (cb-mk-ch4d is-real c0 cd1 sd c2i c3i c2f c3f (fx+ boff 1))) iv0) iv0 nxt gc1 (cb-cw-out cw rcw))))))
           (t (values (cb-trim-bank (cb-shape-kinds sh) chs (cb-mk-ch4d is-real c0 cd1 sd c2i c3i c2f c3f (fx+ boff 1)) (fxshr (fx- iv0 1) 9) (cbinsctx-ghi ctx))
                      (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0)))))))
 
-  ;; Cold dict-miss / >255-overflow / syntax-bail handler for cb-ins-4d (on >255 distinct, seamlessly continues in raw ColBank!).
-  (def- cb-ins-4d-miss ((ctx CbInsCtx) (htbl f64-vec) (is-real bool) (cw !i64-vec) (s str) (n i64) (boff i64) (hi i64)
-                        (pk0 i64) (pk1 i64) (c0 !i64-vec) (cd1 !u8-vec) (c2i !i64-vec) (c3i !i64-vec) (c2f !f64-vec) (c3f !f64-vec))
-                       -> (values ColBank i64 i64 (list i64) i64-vec)
-    (let ((sh (if is-real 42 41)) (rcw (cbinsctx-rcw ctx)))
-      (if (or (fx< pk0 0) (not (fx= (fxshr pk0 24) (fx+ hi 1))) (fx> (fxshr pk0 24) (cbinsctx-maxr ctx)) (fx>= pk1 0))
-        (values (cb-trim-bank (cb-shape-kinds sh) (cbinsctx-chs ctx) (cb-mk-ch4d is-real c0 cd1 (cbinsctx-sdict ctx) c2i c3i c2f c3f boff) (fxshr hi 9) (cbinsctx-ghi ctx))
-                (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0))
-        (bind (p2 str1) (cb-scan-raw-str s (fxand pk0 16777215) n)
-          (let* ((pk2 (cond ((fx< p2 0) -1) (is-real (cb-dec2-c s p2 n)) (t (cb-u5-c s p2 n))))
-                 (pk3 (cond ((fx< pk2 0) -1) (is-real (cb-dec2-c s (fxand pk2 16777215) n)) (t (cb-u5-c s (fxand pk2 16777215) n))))
-                 (p4 (if (fx< pk3 0) -1 (fxand pk3 16777215))))
-            (if (or (fx< p4 0) (fx>= p4 n) (not (fx= (byte s p4) 41)))
-              (values (cb-trim-bank (cb-shape-kinds sh) (cbinsctx-chs ctx) (cb-mk-ch4d is-real c0 cd1 (cbinsctx-sdict ctx) c2i c3i c2f c3f boff) (fxshr hi 9) (cbinsctx-ghi ctx))
-                      (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0))
-              (bind (code sd1) (cb-dict-intern (cbinsctx-sdict ctx) str1)
-                (if (fx< code 0)
-                  (let (((cs1 (!vec str)) (vec-set (cb-mat-dcol cd1 sd1 0 boff (vec-make 512 "")) boff str1)))
-                    (cb-ins-4r-edge (cbinsctx-with-sdict ctx (vec)) htbl is-real (vec-make 64 "") s n p4 boff (fxshr pk0 24)
-                      (i64-vec-set c0 boff (fxshr pk0 24)) cs1
-                      (if is-real c2i (i64-vec-set c2i boff (fxshr pk2 24))) (if is-real c3i (i64-vec-set c3i boff (fxshr pk3 24)))
-                      (if is-real (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) c2f) (if is-real (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl)) c3f)))
-                  (cb-ins-4d-edge (cbinsctx-with-sdict ctx sd1) htbl is-real (cb-cw-cow cw rcw str1 code) s n p4 boff (fxshr pk0 24)
-                    (i64-vec-set c0 boff (fxshr pk0 24)) (u8-vec-set cd1 boff code)
-                    (if is-real c2i (i64-vec-set c2i boff (fxshr pk2 24))) (if is-real c3i (i64-vec-set c3i boff (fxshr pk3 24)))
-                    (if is-real (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) c2f) (if is-real (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl)) c3f))))))))))
+  ;; General fast-fallback 4-col (ITII / ITRR) INSERT loop: handles lazy-CoW rcw, whitespace, >=6-digit ints,
+  ;; >=1.0 reals, O(1) zero-alloc dict hits, dict misses, and >255 overflow without bouncing back per row!
+  (def- cb-ins-4d-slow ((ctx CbInsCtx) (is-real bool) (cw !i64-vec) (s str) (n i64) (i i64) (boff i64) (hi i64)
+                        (c0 !i64-vec) (cd1 !u8-vec) (c2i !i64-vec) (c3i !i64-vec) (c2f !f64-vec) (c3f !f64-vec)) -> (values ColBank i64 i64 (list i64) i64-vec)
+    (if (fx< n 0)
+      (cb-ins-4d-slow ctx is-real cw s 0 i boff hi c0 cd1 c2i c3i c2f c3f)
+      (let ((sh (if is-real 42 41)) (htbl (cbinsctx-htbl ctx)) (sd0 (cbinsctx-sdict ctx)))
+        (bind (iv0 p1) (bind (v p) (if (fx<= (fx+ i 7) n) (fi-u5-swar s i) (values 0 -1)) (if (fx>= p 0) (values v p) (fi-u5-cc-cold-v s i n)))
+          (if (or (fx< p1 0) (not (fx= iv0 (fx+ hi 1))) (fx> iv0 (cbinsctx-maxr ctx)))
+            (values (cb-trim-bank (cb-shape-kinds sh) (cbinsctx-chs ctx) (cb-mk-ch4d is-real c0 cd1 sd0 c2i c3i c2f c3f boff) (fxshr hi 9) (cbinsctx-ghi ctx))
+                    (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0))
+            (let* ((p1s (if (and (fx< p1 n) (fx= (byte s p1) 39)) p1 (fi-ws s p1 n)))
+                   (pk1 (if (fx> (i64-vec-len cw) 0) (cb-scan-qstr-code s p1s n sd0 cw) (cb-qstr-rcw s p1s n sd0 (cbinsctx-rcw ctx)))))
+              (if (fx>= pk1 0)
+                (let* ((p2 (fxand pk1 16777215))
+                       (p2w (if (and (fx< p2 n) (fx= (byte s p2) 44)) p2 (fi-ws s p2 n)))
+                       (pk2 (cond ((or (fx>= p2w n) (not (fx= (byte s p2w) 44))) -1) (is-real (cb-dec2-c s p2w n)) (t (cb-u5-c s p2w n))))
+                       (p3 (if (fx< pk2 0) -1 (let ((q (fxand pk2 16777215))) (if (and (fx< q n) (fx= (byte s q) 44)) q (fi-ws s q n)))))
+                       (pk3 (cond ((fx< p3 0) -1) (is-real (cb-dec2-c s p3 n)) (t (cb-u5-c s p3 n))))
+                       (p4 (if (fx< pk3 0) -1 (let ((q (fxand pk3 16777215))) (if (and (fx< q n) (fx= (byte s q) 41)) q (fi-ws s q n)))))
+                       (sep (if (and (fx>= p4 0) (fx< boff 511) (fx<= (fx+ p4 4) n)) (bytes-u32-at s p4) 0)))
+                  (cond
+                    ((fx= (fxand sep 16777215) 2632745)
+                     (cb-ins-4d-slow ctx is-real cw s n (fx+ p4 3) (fx+ boff 1) iv0
+                       (i64-vec-set c0 boff iv0) (u8-vec-set cd1 boff (fxshr pk1 24))
+                       (if is-real c2i (i64-vec-set c2i boff (fxshr pk2 24))) (if is-real c3i (i64-vec-set c3i boff (fxshr pk3 24)))
+                       (if is-real (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) c2f) (if is-real (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl)) c3f)))
+                    ((fx= sep 673197097)
+                     (cb-ins-4d-slow ctx is-real cw s n (fx+ p4 4) (fx+ boff 1) iv0
+                       (i64-vec-set c0 boff iv0) (u8-vec-set cd1 boff (fxshr pk1 24))
+                       (if is-real c2i (i64-vec-set c2i boff (fxshr pk2 24))) (if is-real c3i (i64-vec-set c3i boff (fxshr pk3 24)))
+                       (if is-real (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) c2f) (if is-real (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl)) c3f)))
+                    ((or (fx< p4 0) (fx>= p4 n) (not (fx= (byte s p4) 41)))
+                     (values (cb-trim-bank (cb-shape-kinds sh) (cbinsctx-chs ctx) (cb-mk-ch4d is-real c0 cd1 sd0 c2i c3i c2f c3f boff) (fxshr hi 9) (cbinsctx-ghi ctx))
+                             (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0)))
+                    (t
+                     (cb-ins-4d-edge ctx is-real cw s n p4 boff iv0
+                       (i64-vec-set c0 boff iv0) (u8-vec-set cd1 boff (fxshr pk1 24))
+                       (if is-real c2i (i64-vec-set c2i boff (fxshr pk2 24))) (if is-real c3i (i64-vec-set c3i boff (fxshr pk3 24)))
+                       (if is-real (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) c2f) (if is-real (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl)) c3f)))))
+                (bind (p2 str1) (cb-scan-raw-str s (fx- p1 1) n)
+                  (let* ((p2w (cond ((and (fx>= p2 0) (fx< p2 n) (fx= (byte s p2) 44)) p2) ((fx< p2 0) -1) (t (fi-ws s p2 n))))
+                         (pk2 (cond ((fx< p2w 0) -1) (is-real (cb-dec2-c s p2w n)) (t (cb-u5-c s p2w n))))
+                         (p3 (if (fx< pk2 0) -1 (fi-ws s (fxand pk2 16777215) n)))
+                         (pk3 (cond ((fx< p3 0) -1) (is-real (cb-dec2-c s p3 n)) (t (cb-u5-c s p3 n))))
+                         (p4 (if (fx< pk3 0) -1 (fi-ws s (fxand pk3 16777215) n))))
+                    (if (or (fx< p4 0) (fx>= p4 n) (not (fx= (byte s p4) 41)))
+                      (values (cb-trim-bank (cb-shape-kinds sh) (cbinsctx-chs ctx) (cb-mk-ch4d is-real c0 cd1 sd0 c2i c3i c2f c3f boff) (fxshr hi 9) (cbinsctx-ghi ctx))
+                              (cbinsctx-ghi ctx) (cbinsctx-gnxt ctx) (cbinsctx-gcnts ctx) (i64-vec-make 0 0))
+                      (bind (code sd1) (cb-dict-intern sd0 str1)
+                        (if (fx< code 0)
+                          (let (((cs1 (!vec str)) (vec-set (cb-mat-dcol cd1 sd1 0 boff (vec-make 512 "")) boff str1)))
+                            (cb-ins-4r-edge (cbinsctx-with-sdict ctx (vec)) is-real (vec-make 64 "") s n p4 boff iv0
+                              (i64-vec-set c0 boff iv0) cs1
+                              (if is-real c2i (i64-vec-set c2i boff (fxshr pk2 24))) (if is-real c3i (i64-vec-set c3i boff (fxshr pk3 24)))
+                              (if is-real (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) c2f) (if is-real (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl)) c3f)))
+                          (let (((cw1 !i64-vec) (if (not (eq sd1 sd0))
+                                                  (cb-cwords-put (cb-cw-cow cw (cbinsctx-rcw ctx)) str1 code) cw)))
+                            (cb-ins-4d-edge (cbinsctx-with-sdict ctx sd1) is-real cw1 s n p4 boff iv0
+                              (i64-vec-set c0 boff iv0) (u8-vec-set cd1 boff code)
+                              (if is-real c2i (i64-vec-set c2i boff (fxshr pk2 24))) (if is-real c3i (i64-vec-set c3i boff (fxshr pk3 24)))
+                              (if is-real (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) c2f) (if is-real (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl)) c3f)))))))))))))))
 
-  ;; Zero-boxing, zero-GC-write-barrier 4-col (ITII / ITRR) dict-encoded INSERT inner loop.
-  (def cb-ins-4d ((ctx CbInsCtx) (htbl f64-vec) (is-real bool) (cw !i64-vec) (s str) (n i64) (i i64) (boff i64) (hi i64)
+  ;; Pure-leaf zero-spill, zero-boxing 4-col (ITII / ITRR) INSERT loop (0 non-tail calls on hot path!).
+  (def cb-ins-4d ((ctx CbInsCtx) (is-real bool) (cw !i64-vec) (s str) (n i64) (i i64) (boff i64) (hi i64)
                   (c0 !i64-vec) (cd1 !u8-vec) (c2i !i64-vec) (c3i !i64-vec) (c2f !f64-vec) (c3f !f64-vec)) -> (values ColBank i64 i64 (list i64) i64-vec)
-    (let* ((pk0 (fi-scan-u5 s i n))
-           (iv0 (fxshr pk0 24))
-           (pk1
-             (cond
-               ((or (fx< pk0 0) (not (fx= iv0 (fx+ hi 1))) (fx> iv0 (cbinsctx-maxr ctx)))
-                -1)
-               ((fx> (i64-vec-len cw) 0)
-                (cb-scan-str-code s (fxand pk0 16777215) n (cbinsctx-sdict ctx) cw))
-               (t
-                (cb-scan-str-code s (fxand pk0 16777215) n (cbinsctx-sdict ctx) (cbinsctx-rcw ctx)))))
-           (p2 (if (fx< pk1 0) -1 (fxand pk1 16777215)))
-           (pk2 (cond ((fx< p2 0) -1) (is-real (cb-dec2-c s p2 n)) (t (cb-u5-c s p2 n))))
-           (pk3 (cond ((fx< pk2 0) -1) (is-real (cb-dec2-c s (fxand pk2 16777215) n)) (t (cb-u5-c s (fxand pk2 16777215) n))))
-           (p4 (if (fx< pk3 0) -1 (fxand pk3 16777215))))
-      (if (or (fx< p4 0) (fx>= p4 n) (not (fx= (byte s p4) 41)))
-        (cb-ins-4d-miss ctx htbl is-real cw s n boff hi pk0 pk1 c0 cd1 c2i c3i c2f c3f)
-        (let* (((nc0 !i64-vec) (i64-vec-set c0 boff iv0)) ((ncd1 !u8-vec) (u8-vec-set cd1 boff (fxshr pk1 24)))
-               ((nc2i !i64-vec) (if is-real c2i (i64-vec-set c2i boff (fxshr pk2 24))))
-               ((nc3i !i64-vec) (if is-real c3i (i64-vec-set c3i boff (fxshr pk3 24))))
-               ((nc2f !f64-vec) (if is-real (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) c2f))
-               ((nc3f !f64-vec) (if is-real (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl)) c3f)))
-          (if (and (fx< boff 511) (fx< (fx+ p4 3) n) (fx= (byte s (fx+ p4 1)) 44) (fx= (byte s (fx+ p4 2)) 40))
-            (cb-ins-4d ctx htbl is-real cw s n (fx+ p4 3) (fx+ boff 1) iv0 nc0 ncd1 nc2i nc3i nc2f nc3f)
-            (cb-ins-4d-edge ctx htbl is-real cw s n p4 boff iv0 nc0 ncd1 nc2i nc3i nc2f nc3f))))))
+    (if (or (fx> (fx+ i 40) n) (fx= (i64-vec-len cw) 0))
+      (cb-ins-4d-slow ctx is-real cw s n i boff hi c0 cd1 c2i c3i c2f c3f)
+      (bind (iv0 p1) (fi-u5-swar s i)
+        (if (or (fx< p1 0) (not (fx= iv0 (fx+ hi 1))) (fx> iv0 (cbinsctx-maxr ctx)))
+          (cb-ins-4d-slow ctx is-real cw s n i boff hi c0 cd1 c2i c3i c2f c3f)
+          (let* ((pk1 (cb-scan-qstr-code s p1 n (cbinsctx-sdict ctx) cw))
+                 (p2 (if (fx< pk1 0) -1 (fxand pk1 16777215))))
+            (cond
+              ((or (fx< p2 0) (fx>= (fx+ p2 14) n) (not (fx= (byte s p2) 44)))
+               (cb-ins-4d-slow ctx is-real cw s n i boff hi c0 cd1 c2i c3i c2f c3f))
+              (is-real
+               (let* ((htbl (cbinsctx-htbl ctx))
+                      (pk2 (cb-dec2-c s p2 n))
+                      (pk3 (if (fx< pk2 0) -1 (cb-dec2-c s (fxand pk2 16777215) n)))
+                      (p4 (if (fx< pk3 0) -1 (fxand pk3 16777215))))
+                 (cond
+                   ((and (fx>= p4 0) (fx< boff 511) (fx<= (fx+ p4 4) n) (fx= (fxand (bytes-u32-at s p4) 16777215) 2632745))
+                    (cb-ins-4d ctx t cw s n (fx+ p4 3) (fx+ boff 1) iv0
+                      (i64-vec-set c0 boff iv0) (u8-vec-set cd1 boff (fxshr pk1 24)) c2i c3i
+                      (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl))))
+                   ((or (fx< p4 0) (fx>= p4 n) (not (fx= (byte s p4) 41)))
+                    (cb-ins-4d-slow ctx t cw s n i boff hi c0 cd1 c2i c3i c2f c3f))
+                   (t
+                    (cb-ins-4d-edge ctx t cw s n p4 boff iv0
+                      (i64-vec-set c0 boff iv0) (u8-vec-set cd1 boff (fxshr pk1 24)) c2i c3i
+                      (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl)))))))
+              (t
+               (bind (iv2 p3) (fi-u5-swar s (fx+ p2 1))
+                 (let* ((pk3 (if (fx< p3 0) -1 (fi-scan-u5 s p3 n)))
+                        (p4 (if (fx< pk3 0) -1 (fxand pk3 16777215))))
+                   (cond
+                     ((and (fx>= p4 0) (fx< boff 511) (fx<= (fx+ p4 4) n) (fx= (fxand (bytes-u32-at s p4) 16777215) 2632745))
+                      (cb-ins-4d ctx nil cw s n (fx+ p4 3) (fx+ boff 1) iv0
+                        (i64-vec-set c0 boff iv0) (u8-vec-set cd1 boff (fxshr pk1 24))
+                        (i64-vec-set c2i boff iv2) (i64-vec-set c3i boff (fxshr pk3 24)) c2f c3f))
+                     ((or (fx< p4 0) (fx>= p4 n) (not (fx= (byte s p4) 41)))
+                      (cb-ins-4d-slow ctx nil cw s n i boff hi c0 cd1 c2i c3i c2f c3f))
+                     (t
+                      (cb-ins-4d-edge ctx nil cw s n p4 boff iv0
+                        (i64-vec-set c0 boff iv0) (u8-vec-set cd1 boff (fxshr pk1 24))
+                        (i64-vec-set c2i boff iv2) (i64-vec-set c3i boff (fxshr pk3 24)) c2f c3f))))))))))))
 
   ;; Copies typed column slices for col-flatten-cb (u8-vec-copy for shared-dict dcols -> 8x smaller & 0 GC write barriers!).
   (def- flat-copy-iv ((src i64-vec) (i i64) (m i64) (off i64) (dst !i64-vec)) -> !i64-vec (if (fx>= i m) dst (flat-copy-iv src (fx+ i 1) m off (i64-vec-set dst (fx+ off i) (i64-vec-ref src i)))))
