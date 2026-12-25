@@ -1089,12 +1089,12 @@
                   (k (fxshr tz 3))
                   (b (u64-and (u64-shr w0 sh) 255)))
              (cond
-               ((u64= b 34) (values (strbuf-to-str (if (fx= k 0) sb (strbuf-push-slice! sb s p (fx+ p k)))) (fx+ (fx+ p k) 1)))
+               ((u64= b 34) (values (strbuf-to-str (if (fx= k 0) sb (push-u64-k-dq! sb w0 k))) (fx+ (fx+ p k) 1)))
                ((u64= b 92)
                 (let ((j1 (fx+ (fx+ p k) 1)))
                   (if (fx>= j1 n)
                     (values "" -1)
-                    (let* ((eb (if (fx< k 7) (let ((v (u64-and (u64-shr w0 (fx+ sh 8)) 255))) (if (fixnump v) v -1)) (byte s j1)))
+                    (let* ((eb (byte s j1))
                            (out (cond ((fx= eb 34) 34) ((fx= eb 92) 92) ((fx= eb 110) 10) ((fx= eb 116) 9) (t (dq-esc eb)))))
                       (cond
                         ((fx< out 0) (values "" -1))
@@ -1179,7 +1179,7 @@
              (let* ((w7 (bytes-u56-at s p)) (b6 (fxshr w7 48)))
                (and (fx= (fxand w7 281474976710655) 35322350018592)
                     (not (fx= b6 32)) (not (fx= b6 9)) (not (fx= b6 10)))))
-      (let ((nl (bytes-find-byte-in s (fx+ p 7) n 10)) (lit? (fx= cfb 33554438)))
+      (let* ((nl0 (bytes-find-byte s (fx+ p 7) 10)) (nl (if (or (fx< nl0 0) (fx>= nl0 n)) -1 nl0)) (lit? (fx= cfb 33554438)))
         (if (fx< nl 0)
           (values (strbuf-to-str (strbuf-push-slice! sb s (if lit? (fx+ p 6) (fx+ p 5)) n)) n)
           (scan-fast-bs-loop (strbuf-push-slice! sb s (if lit? (fx+ p 6) (fx+ p 5)) (if lit? (fx+ nl 1) nl)) s (fx+ nl 1) n cfb)))
@@ -1203,7 +1203,7 @@
                ((fx< ind cind) (values (strbuf-to-str (if (and folded? hasc?) (strbuf-push-byte! sb 10) sb)) p))
                ((and folded? (fx> ind cind)) (values "" -1))
                (t
-                (let* ((nl (bytes-find-byte-in s (fx+ sp 1) n 10))
+                (let* ((nl0 (bytes-find-byte s (fx+ sp 1) 10)) (nl (if (or (fx< nl0 0) (fx>= nl0 n)) -1 nl0))
                        ((s1 !strbuf)
                         (cond ((not hasc?) (push-nl-inline! sb blanks))
                               (folded? (if (fx= blanks 0) (strbuf-push-byte! sb 32) (push-nl-inline! sb blanks)))
@@ -1237,7 +1237,7 @@
                        (cind (fx- sp1 p1)))
                   (if (or (fx>= sp1 n) (fx= (byte s sp1) 10) (fx<= cind parent-indent) (fx>= cind 16777216) (fx= (byte s sp1) 9))
                     (values "" -1)
-                    (let* ((nl1 (bytes-find-byte-in s (fx+ sp1 1) n 10))
+                    (let* ((nl0 (bytes-find-byte s (fx+ sp1 1) 10)) (nl1 (if (or (fx< nl0 0) (fx>= nl0 n)) -1 nl0))
                            (end1
                              (cond
                                ((fx< nl1 0) n)
