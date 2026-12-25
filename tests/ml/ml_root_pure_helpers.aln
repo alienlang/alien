@@ -3,7 +3,12 @@
   (export
     abs-f64 assert-true b1 copy-f64-loop copy-row expect-all! expect-contains! f64-lines find-leaked-sym get-row
     has-flag? i32v-json opt-val patch-byte patch-bytes present rd-u16 rd-u32 read-cstr rep row-f64s row-i32s
-    slice-gu sort-f64s strict-flags strip-lead-us syms-to-map tsan-supp-src u16-le u32-le vec-add w4-dot)
+    slice-gu sort-f64s strict-flags strip-lead-us superseded-w3a? syms-to-map tsan-supp-src u16-le u32-le vec-add w4-dot)
+
+  ;; Incremental builds can leave standalone objects whose symbols now live in rt_st_bulkio_leaves.o.
+  (def superseded-w3a? ((name str)) -> bool
+    (or (equal name "rt_safetensors_parse_leaves.o") (equal name "rt_safetensors_leaves.o")
+        (equal name "rt_bulk_io_leaves.o")))
 
   ;; Absolute value.
   (def abs-f64 ((x f64)) -> f64

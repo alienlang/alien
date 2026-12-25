@@ -90,6 +90,9 @@
     (def stp_as_utf8_valid ((in (slice u8))) -> i64
       (let ((n i64 (len in)) (i i64 0))
         (if (< n 0) (return 0))
+        ;; ASCII runs need no per-byte decoder calls. Stop before the first non-ASCII block.
+        (while (and (>= (- n i) 8) (= (bit-and (load-u64 in i) 0x8080808080808080) 0))
+          (set! i (+ i 8)))
         (while (< i n)
           (let ((ul i64 (call-leaf stp_as_utf8_len in i)))
             (if (= ul 0) (return 0))
@@ -319,6 +322,17 @@
       (let ((p i64 (call-leaf stp_as_json_ws in pos)) (n i64 (len in)) (dlen i64 0) (w0 i64 0) (w1 i64 0))
         (if (or (>= p n) (!= (at in p) 34)) (return -1))
         (set! p (+ p 1))
+        ;; Accumulate a plain ASCII prefix directly. Leave quotes, escapes, control bytes
+        ;; and non-ASCII to the shared decoder, including its original error precedence.
+        (while (< p n)
+          (let ((c i64 (at in p)))
+            (if (or (< c 32) (>= c 128) (= c 34) (= c 92)) (break))
+            (if (= dlen 4096) (return -10))
+            (if (< dlen 8)
+              (set! w0 (bit-or w0 (shl c (shl dlen 3))))
+              (if (< dlen 16) (set! w1 (bit-or w1 (shl c (shl (- dlen 8) 3))))))
+            (set! dlen (+ dlen 1))
+            (set! p (+ p 1))))
         (while (< p n)
           (let ((u i64 (call-leaf stp_decode_unit in p)))
             (if (< u 0) (return u))
@@ -729,8 +743,11 @@
                   (field-put! StpTensorRec numel recs ro numel))))
             (put-u32! order (shl i 2) i)
             (set! i (+ i 1))))
-        ;; O(N log N) bottom-up iterative mergesort of order[0..nt) by (begin, end).
-        (let ((w i64 1) (tmp_base i64 (shl nt 2)))
+        ;; Already ordered files only need the linear tiling check. For an inversion,
+        ;; run the full stable mergesort (including empty extents tied at the same start).
+        (let ((w i64 1) (tmp_base i64 (shl nt 2)) (j i64 1))
+          (while (and (< j nt) (!= (call-leaf stp_off_le recs (- j 1) j) 0)) (set! j (+ j 1)))
+          (if (>= j nt) (set! w nt))
           (while (< w nt)
             (let ((lo i64 0))
               (while (< lo nt)

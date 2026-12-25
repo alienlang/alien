@@ -1,0 +1,415 @@
+;;; SafeTensors and MLB1 runtime adapters. The W3A builder joins these to the existing
+;;; codecs so the intermediate layouts stay private and call-leaf needs no relocations.
+;;; Addresses in records are integers, never dereferenced. Every access uses a caller slice.
+;;;
+;;; SafeTensors: u64 LE JSON length (2..100 MiB), UTF-8 header with whitespace padding,
+;;; then tensor data. Only __metadata__ (string map) and unique tensor names are allowed.
+;;; Tensor objects require exactly dtype, shape (rank <= 8), data_offsets; dimensions and
+;;; offsets are unsigned decimal. The prescan checks grammar and duplicate metadata. Pass
+;;; two checks products, exact byte spans and complete tiling, then indexes decoded names.
+;;; RPCs percent-decode names; #<i> uses header order. LIST returns total, next, then
+;;; i:name:DTYPE:dims:nbytes entries. INFO returns i, dtype, rank, dims, bytes, file offset.
+;;;
+;;; MLB1: LE magic and u32 count followed by 32-byte descriptors (u32 dtype, u32 zero,
+;;; u64 numel, u32 offset, u32 byte length, u64 handle). Payloads are ordered, aligned
+;;; to eight bytes and consume the frame exactly. Download padding is zero. New uploads
+;;; carry zero handles; in-place descriptors must resolve to distinct live targets.
+;;; Seal the arena before sharing, and use a private descriptor snapshot for both passes.
+
+;; Validate and materialize in the same allocation: StpTensorRec and RtStTensor have
+;; identical strides, shape and extent offsets. Publish pointers only after both sorts.
+(def xa-stio-header-src ()
+  '(
+    ;; Header order is often already lexicographic. Avoid mergesort only for strictly
+    ;; increasing names; otherwise let the general sorter rebuild the entire index.
+    (def- stio_index ((ts (slice u8)) (pool (slice u8)) (order (slice u8 mut)) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (< i n)
+          (if (and (!= i 0) (>= (call-leaf stp_cmp_rec_name ts pool (- i 1) i) 0))
+            (return (call-leaf stp_as_sort_dedup_names ts pool order)))
+          (put-u32! order (shl i 2) i)
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Second pass on the same immutable, prescanned header. diag = {code, index, data size, tensor count}.
+    ;; Return the positive diagnostic
+    ;; number on failure, or zero after replacing name offsets and narrowing dtype/rank.
+    (def stio_header ((h (slice u8)) (ts (slice u8 mut)) (pool (slice u8 mut)) (base i64)
+                      (order (slice u8 mut)) (diag (slice u8 mut))) -> i64
+      (if (< (len diag) 32) (return 72))
+      (let ((n i64 (load-u64 diag 24)))
+        (if (or (u> n 1048576) (<= (len h) 0) (> (len h) 104857600) (< (len pool) 1)
+                (!= (len ts) (* n 112)) (!= (len order) (* n 8)) (u< (+ base (len pool)) base)) (return 72))
+        (let ((r i64 (call-leaf stp_as_hdr_parse h ts pool)))
+          (if (< r 0) (return (neg r)))
+          (if (!= r n) (return 72)))
+        (let ((r i64 (call-leaf stp_as_hdr_validate_tile ts order diag)))
+          (if (< r 0) (return (neg r))))
+        (if (< (call-leaf stio_index ts pool order n) 0) (return 48))
+        (let ((o i64 0))
+          (while (< o (len ts))
+            (let ((dt i64 (field-get StpTensorRec dtype ts o)) (rk i64 (field-get StpTensorRec rank ts o)))
+              (put-u64! ts o (+ base (field-get StpTensorRec name_off ts o)))
+              (put-u64! ts (+ o 16) (bit-or dt (shl rk 8))))
+            (set! o (+ o 112))))
+        (return 0)))
+
+    ;; Stage the candidate in unused pool space. Never publish it in the hash table or
+    ;; advance the writer length until all growth and header-limit checks have succeeded.
+    (def stio_candidate ((idx (slice u8 mut)) (es (slice u8)) (pool (slice u8 mut)) (name (slice u8))
+                         (rec (slice u8 mut)) (handle i64)) -> i64
+      (let* ((l i64 (len name)) (p i64 (- (len pool) (+ l 1))) (tr i64 (- (len idx) 16)))
+        (if (or (<= l 0) (> l 4096) (< (len rec) 88) (< (len pool) (+ l 1)) (< (len es) 0)
+                (and (!= (len idx) 0) (< (len idx) 20))) (return -1))
+        (slice-memcpy! pool p name 0 l)
+        (put! pool (+ p l) 0)
+        (if (!= (len idx) 0)
+          (progn
+            (put-u64! idx tr p)
+            (put-u64! idx (+ tr 8) l)
+            (if (!= (call-leaf st_as_writer_find idx es pool) 0) (return -1))))
+        (field-put! StWriterEntry name_off rec 0 p)
+        (field-put! StWriterEntry handle rec 0 handle)
+        (return (call-leaf st_as_json_escaped_len name))))
+
+    ;; Decode a writer name directly from its prefix, never copying the possibly long shape.
+    ;; Rank 255 means infer from the slot, rank zero is an explicit scalar.
+    (def stio_spec ((tok (slice u8)) (rec (slice u8 mut)) (name (slice u8 mut))) -> i64
+      (if (or (<= (len tok) 0) (>= (len tok) 12800) (< (len rec) 88) (< (len name) 4097)) (return -1))
+      (let ((p i64 0))
+        (while (and (< p (len tok)) (!= (at tok p) 58)) (set! p (+ p 1)))
+        (field-put! StWriterEntry rank rec 0 255)
+        (if (< p (len tok))
+          (progn
+            (slice-sub dims tok (+ p 1) (- (len tok) (+ p 1)))
+            (if (< (call-leaf st_as_parse_shape_spec dims rec) 0) (return -1))))
+        (slice-sub key tok 0 p)
+        (slice-sub dst name 0 4097)
+        (let ((n i64 (call-leaf stp_as_pct_decode key dst)))
+          (if (or (<= n 0) (and (= n 12) (= (load-u64 dst 0) 7017841271895842655)
+                                  (= (load-u32 dst 8) 1600086388))) (return -1))
+          (slice-sub decoded dst 0 n)
+          (if (= (call-leaf stp_as_utf8_valid decoded) 0) (return -1))
+          (field-put! StWriterEntry name_len rec 0 n)
+          (return n))))))
+
+;; Search the sorted index without reconstructing a C string or reading a raw pointer.
+(def xa-stio-search-src ()
+  '(
+    ;; Compare long common prefixes eight bytes at a time. A differing word is ordered by
+    ;; its first differing byte in memory, not by its little-endian integer value.
+    (def- stio_find ((ts (slice u8)) (by (slice u8)) (pool (slice u8)) (base i64) (key (slice u8))) -> i64
+      (let ((n i64 (shr (len by) 2)) (lo i64 0) (hi i64 (shr (len by) 2)) (kl i64 (len key)))
+        (while (< lo hi)
+          (let* ((mid i64 (shr (+ lo hi) 1)) (i i64 (load-u32 by (shl mid 2))) (o i64 (* i 112)))
+            (if (>= i n) (return -1))
+            (let* ((addr i64 (load-u64 ts o)) (p i64 (- addr base)) (nl i64 (load-u32 ts (+ o 8)))
+                   (m i64 (if (< nl kl) nl kl)) (j i64 0) (c i64 (- nl kl)))
+              (if (or (u< addr base) (u> p (len pool)) (u> nl (- (len pool) p))) (return -1))
+              (while (<= (+ j 8) m)
+                (if (!= (load-u64 pool (+ p j)) (load-u64 key j)) (break))
+                (set! j (+ j 8)))
+              (while (< j m)
+                (let ((d i64 (- (at pool (+ p j)) (at key j))))
+                  (if (!= d 0) (progn (set! c d) (break))))
+                (set! j (+ j 1)))
+              (if (= c 0) (return i))
+              (if (< c 0) (set! lo (+ mid 1)) (set! hi mid)))))
+        (return -1)))
+
+    ;; A literal leading '#' selects header order. Percent-encoded '#' is part of a name.
+    (def- stio_key ((ts (slice u8)) (by (slice u8)) (pool (slice u8)) (base i64)
+                    (tok (slice u8)) (scratch (slice u8 mut))) -> i64
+      (let ((n i64 (shr (len by) 2)) (l i64 (len tok)))
+        (if (and (> l 0) (= (at tok 0) 35))
+          (let ((i i64 1) (v i64 0))
+            (if (= l 1) (return -1))
+            (while (< i l)
+              (let ((d i64 (- (at tok i) 48)))
+                (set! v (+ (* v 10) d))
+                (if (or (u> d 9) (>= v n)) (return -1)))
+              (set! i (+ i 1)))
+            (return v)))
+        (if (> l 12288) (return -1))
+        (let ((j i64 0))
+          (while (< j l)
+            (if (= (at tok j) 37)
+              (let ((nl i64 (call-leaf stp_as_pct_decode tok scratch)))
+                (if (< nl 0) (return -1))
+                (slice-sub decoded scratch 0 nl)
+                (return (call-leaf stio_find ts by pool base decoded))))
+            (set! j (+ j 1))))
+        (if (> l 4096) (return -1))
+        (return (call-leaf stio_find ts by pool base tok))))
+
+    ;; With a 40-byte result, split the optional quantization window and return RtStQuantSrc.
+    ;; As before a rank other than two is left for the quant planner to diagnose.
+    (def stio_lookup ((ts (slice u8)) (by (slice u8)) (pool (slice u8)) (base i64) (tok (slice u8))
+                      (scratch (slice u8 mut)) (q (slice u8 mut))) -> i64
+      (if (or (< (len tok) 0) (< (len pool) 0) (u> (len by) 4194304) (!= (bit-and (len by) 3) 0)
+              (!= (len ts) (* (shr (len by) 2) 112)) (!= (len scratch) 4097)) (return -1))
+      (if (= (len q) 0) (return (call-leaf stio_key ts by pool base tok scratch)))
+      (if (< (len q) 40) (return -1))
+      (local-buf qt 48)
+      (slice-memset! q 0 0 40)
+      (put-u32! q 0 4294967295)
+      (if (< (call-leaf st_as_parse_quant_tok tok qt) 0) (return -1))
+      (let ((l i64 (load-u64 qt 0)) (sliced i64 (load-u64 qt 8)))
+        (if (and (!= sliced 0) (> l 12288)) (return -1))
+        (slice-sub key tok 0 l)
+        (let* ((i i64 (call-leaf stio_key ts by pool base key scratch)) (o i64 (* i 112)))
+          (if (< i 0) (return -1))
+          (put-u32! q 0 i)
+          (if (!= (at ts (+ o 17)) 2) (return i))
+          (let ((r i64 (load-u64 ts (+ o 24))) (c i64 (load-u64 ts (+ o 32))))
+            (if (= sliced 0)
+              (progn (put-u64! q 16 r) (put-u64! q 32 c))
+              (progn
+                (if (< (call-leaf st_as_validate_quant_win r c (load-u64 qt 16) (load-u64 qt 24)
+                              (load-u64 qt 32) (load-u64 qt 40)) 0) (return -2))
+                (slice-memcpy! q 8 qt 16 32))))
+          (return i))))))
+
+;; Format from the live tensor array; no descriptor crosses the C boundary per entry.
+(def xa-stio-reply-src ()
+  '(
+    ;; The same trailer field holds the INFO file offset or the LIST space flag.
+    (def- stio_meta ((ts (slice u8)) (i i64) (aux i64) (m (slice u8 mut))) -> i64
+      (let* ((o i64 (* i 112)) (b i64 (load-u64 ts (+ o 96))) (e i64 (load-u64 ts (+ o 104))))
+        (if (u< e b) (return -1))
+        (put-u64! m 0 i)
+        (put-u32! m 8 (at ts (+ o 16)))
+        (put-u32! m 12 (at ts (+ o 17)))
+        (slice-memcpy! m 16 ts (+ o 24) 64)
+        (put-u64! m 80 (- e b))
+        (put-u64! m 88 aux)
+        (return 0)))
+
+    ;; Withhold the prefix until pagination has settled. Preserve the original conservative
+    ;; headroom and first-entry failure. Return -3-index for corrupt tensor metadata.
+    (def stio_list ((ts (slice u8)) (pool (slice u8)) (base i64) (n i64) (start i64) (limit i64)
+                    (out (slice u8 mut)) (m (slice u8 mut))) -> i64
+      (if (or (u> n 1048576) (< (len ts) (* n 112)) (< (len pool) 0) (< (len m) 96)) (return -1))
+      (let* ((b i64 (+ 25 (call-leaf st_u64_digits n))) (p i64 b) (i i64 start))
+        (if (<= (len out) b) (return -1))
+        (put! out p 0)
+        (while (and (u< i n) (u< (- i start) limit))
+          (let* ((o i64 (* i 112)) (addr i64 (load-u64 ts o)) (off i64 (- addr base)) (nl i64 (load-u32 ts (+ o 8))))
+            (if (or (u< addr base) (u> off (len pool)) (> nl 4096) (> nl (- (len pool) off))
+                    (< (call-leaf stio_meta ts i (- p b) m) 0)) (return (- -3 i)))
+            (slice-sub name pool off nl)
+            (slice-sub tail out p (- (len out) p))
+            (let ((w i64 (call-leaf st_as_fmt_list_entry name m tail)))
+              (if (< w 0) (progn (put! out p 0) (break)))
+              (set! p (+ p w))))
+          (set! i (+ i 1)))
+        (if (and (= i start) (u< start n) (!= limit 0)) (return -2))
+        (let ((k i64 (call-leaf st_put_u64_dec out 0 n)))
+          (put! out k 32)
+          (set! k (call-leaf st_put_u64_dec out (+ k 1) i))
+          (if (> p b)
+            (progn
+              (put! out k 32)
+              (set! k (+ k 1))
+              (slice-memmove! out k out b (- p b))
+              (set! k (+ k (- p b)))))
+          (put! out k 0)
+          (return k))))
+
+    ;; INFO consumes the same live record, without needing a separate slot request.
+    (def stio_info ((ts (slice u8)) (i i64) (off i64) (out (slice u8 mut)) (m (slice u8 mut))) -> i64
+      (if (or (< (len m) 96) (u>= i 1048576) (< (len ts) (* (+ i 1) 112)) (< (call-leaf stio_meta ts i off m) 0)) (return -1))
+      (return (call-leaf st_as_fmt_info m out)))))
+
+;; Fuse wire validation with slot resolution. No temporary BioSlotMeta[256], no second
+;; descriptor walk, and no reads from live SHM: the caller owns the private header snapshot.
+(def xa-stio-batch-src ()
+  '(
+    ;; Both directions resolve the generation before using an offset into the slot array.
+    (def- stio_slot ((slots (slice u8)) (h i64)) -> i64
+      (let* ((i i64 (bit-and h 32767)) (g i64 (shr h 15)) (o i64 (* 224 i)))
+        (if (or (= i 0) (= g 0) (= (at slots o) 0) (!= (load-u64 slots (+ o 8)) g)) (return -1))
+        (return o)))
+
+    ;; The 512-bucket table holds unique live slot numbers (zero is never a slot).
+    ;; For tiny batches use one 64-bit filter and only probe previous entries on collision.
+    (def- stio_duplicate ((b (slice u8 mut)) (i i64) (sl i64) (n i64) (seen i64)) -> i64
+      (if (<= n 16)
+        (let ((j i64 0))
+          (if (= (bit-and seen (shl 1 (bit-and sl 63))) 0) (return 0))
+          (while (< j i)
+            (if (= (bit-and (field-get BioEntry handle b (* j 56)) 32767) sl) (return 1))
+            (set! j (+ j 1)))
+          (return 0)))
+      (let ((hp i64 (call-leaf bio_hash9 sl)))
+        (while (= 1 1)
+          (let* ((p i64 (+ 14336 (shl hp 1))) (v i64 (load-u16 b p)))
+            (if (= v 0) (progn (put-u16! b p sl) (return 0)))
+            (if (= v sl) (return 1)))
+          (set! hp (bit-and (+ hp 1) 511)))
+        (return 1)))
+
+    ;; New uploads have no slot resolution or hash table. Keep this five-word ABI separate
+    ;; so even one-entry frames need neither a slot pointer nor an intermediate descriptor.
+    (def stio_new ((src (slice u8)) (total i64) (b (slice u8 mut))) -> i64
+      (let* ((n i64 (call-leaf bio_as_parse_header src total)) (end i64 (+ 8 (shl n 5))) (i i64 0))
+        (if (< n 0) (return n))
+        (if (< (len src) end) (return -3))
+        (if (< (len b) (* n 56)) (return -1))
+        (while (< i n)
+          (let* ((o i64 (* i 56)) (d i64 (+ 8 (shl i 5))) (p i64 (+ end (bit-and (neg end) 7)))
+                 (dt i64 (load-u64 src d)) (num i64 (load-u64 src (+ d 8))))
+            (if (u> dt 9) (return -4))
+            (let* ((shift i64 (bit-and (shr 0x0110332232 (shl dt 2)) 3)) (nb i64 (shl num shift)))
+              (if (u> num (shr 67108864 shift)) (return -5))
+              (set! end (+ p nb))
+              (if (or (u> p 4294967295) (!= (load-u64 src (+ d 16)) (bit-or p (shl nb 32))) (u> end total)) (return -6))
+              (if (!= (load-u64 src (+ d 24)) 0) (return -7))
+              (put-u64! b o 0)
+              (put-u64! b (+ o 8) 0)
+              (put-u64! b (+ o 16) 0)
+              (field-put! BioEntry numel b o num)
+              (field-put! BioEntry off b o p)
+              (field-put! BioEntry bytes b o nb)
+              (put-u64! b (+ o 48) dt)))
+          (set! i (+ i 1)))
+        (return (if (= end total) n -11))))
+
+    ;; mode 1=in-place upload, 2=download from a vector of handles. For
+    ;; download return frame size; for upload return descriptor count. Preserve wire errors.
+    (def stio_batch ((slots (slice u8)) (base i64) (src (slice u8)) (total i64) (mode i64) (b (slice u8 mut))) -> i64
+      (if (or (< (len slots) 7340032) (u< (+ base 7340032) base) (< (len b) 16384)
+              (u> (- mode 1) 1) (< (len src) 0)) (return -1))
+      (let ((n i64 0) (i i64 0) (seen i64 0))
+        (if (= mode 2)
+          (progn
+            (if (or (< (len src) 8) (> (len src) 2048) (!= (bit-and (len src) 7) 0)) (return -1))
+            (set! n (shr (len src) 3)))
+          (progn
+            (set! n (call-leaf bio_as_parse_header src total))
+            (if (< n 0) (return n))
+            (if (< (len src) (+ 8 (shl n 5))) (return -3))
+            (if (and (= mode 1) (> n 16)) (slice-memset! b 14336 0 1024))))
+        (let ((end i64 (+ 8 (shl n 5))))
+          (while (< i n)
+            (let* ((o i64 (* i 56)) (d i64 (+ 8 (shl i 5))) (p i64 (+ end (bit-and (neg end) 7)))
+                   (h i64 0) (nb i64 0) (dt i64 0) (num i64 0) (sid i64 0) (dev i64 0) (gpu i64 0))
+              (if (= mode 2)
+                (set! h (load-u64 src (shl i 3)))
+                (progn
+                  (set! dt (load-u32 src d))
+                  (if (or (> dt 9) (!= (load-u32 src (+ d 4)) 0)) (return -4))
+                  (set! num (load-u64 src (+ d 8)))
+                  ;; log2(dtype size) by nibble for the ten wire dtypes, low nibble first.
+                  (let ((shift i64 (bit-and (shr 0x0110332232 (shl dt 2)) 3)))
+                    (if (u> num (shr 67108864 shift)) (return -5))
+                    (set! nb (shl num shift)))
+                  (if (or (!= (load-u32 src (+ d 16)) p) (!= (load-u32 src (+ d 20)) nb)
+                          (u> (+ p nb) total)) (return -6))
+                  (set! h (load-u64 src (+ d 24)))))
+              (let ((s i64 (call-leaf stio_slot slots h)))
+                  (if (< s 0) (return (if (= mode 2) -2 -8)))
+                  (set! sid (+ base s))
+                  (set! dev (load-u64 slots (+ s 104)))
+                  (set! gpu (if (!= (at slots (+ s 48)) 0) 1 0))
+                  (if (= mode 2)
+                    (progn
+                      (set! nb (load-u64 slots (+ s 32)))
+                      (if (or (> p 67108864) (u> nb (- 67108864 p))) (return -3))
+                      (set! dt (load-u32 slots (+ s 20)))
+                      (set! num (load-u64 slots (+ s 24))))
+                    (progn
+                      (if (or (!= dt (load-u32 slots (+ s 20))) (!= num (load-u64 slots (+ s 24)))
+                              (!= nb (load-u64 slots (+ s 32))) (!= (at slots (+ s 49)) 0)
+                              (!= (at slots (+ s 52)) 0) (!= (at slots (+ s 54)) 0) (!= (at slots (+ s 56)) 0))
+                        (return -9))
+                      (if (!= (call-leaf stio_duplicate b i (bit-and h 32767) n seen) 0) (return -10))
+                      (set! seen (bit-or seen (shl 1 (bit-and h 63)))))))
+              (field-put! BioEntry slot_ptr b o sid)
+              (field-put! BioEntry dev_ptr b o dev)
+              (field-put! BioEntry handle b o h)
+              (field-put! BioEntry numel b o num)
+              (field-put! BioEntry off b o p)
+              (field-put! BioEntry bytes b o nb)
+              (field-put! BioEntry dt b o dt)
+              (field-put! BioEntry flags b o gpu)
+              (set! end (+ p nb)))
+            (set! i (+ i 1)))
+          (if (= mode 2) (return end))
+          (if (!= end total) (return -11))
+          (return n))))))
+
+;; Plan copy dependencies and graph output frames directly from the live arrays.
+(def xa-stio-dma-src ()
+  '(
+    ;; A shared upload commits by publishing the requested, strictly increasing LE ticket.
+    (def stio_ticket ((prefix (slice u8)) (ticket i64) (last i64)) -> i64
+      (return (if (and (>= (len prefix) 8) (u> ticket last) (= ticket (load-u64 prefix 0))) 1 0)))
+
+    ;; Retire old views before emitting the metadata and zeroing alignment gaps. Only the
+    ;; caller can authorize a DMA into the remaining payload of this sealed mapping.
+    (def stio_stamp ((arena (slice u8 mut)) (seq i64) (es (slice u8))) -> i64
+      (if (or (< (len arena) 8) (> (len arena) 67108872)) (return -1))
+      (put-u64! arena 0 seq)
+      (slice-sub frame arena 8 (- (len arena) 8))
+      (return (call-leaf bio_as_emit_metadata es frame)))
+
+    ;; Validate graph bindings before any submission. The second call only stamps the
+    ;; already checked slots once the caller has acquired the output arena.
+    (def stio_inputs ((slots (slice u8 mut)) (base i64) (hs (slice u8)) (ptrs (slice u8))
+                      (bound (slice u8)) (out (slice u8 mut)) (epoch i64)) -> i64
+      (let ((l i64 (len hs)) (k i64 0))
+        (if (or (< (len slots) 7340032) (u< (+ base 7340032) base) (u> l 32768) (!= (bit-and l 7) 0)
+                (< (len ptrs) l) (< (len bound) (shr l 3)) (< (len out) l)) (return -1))
+        (while (< k l)
+          (let ((s i64 (call-leaf stio_slot slots (load-u64 hs k))))
+            (if (or (< s 0) (!= (at slots (+ s 56)) 0) (= (at slots (+ s 48)) 0) (!= (at slots (+ s 52)) 0)
+                    (and (!= (at bound (shr k 3)) 0) (!= (load-u64 slots (+ s 104)) (load-u64 ptrs k)))) (return -1))
+            (put-u64! out k (+ base s)))
+          (set! k (+ k 8)))
+        (if (!= epoch 0)
+          (while (> k 0)
+            (set! k (- k 8))
+            ;; Never use a published pointer as an offset, even if an output aliases an epoch.
+            (put-u64! slots (+ (* 224 (bit-and (load-u64 hs k) 32767)) 160) epoch)))
+        (return (shr l 3))))
+
+    ;; Snapshot epochs before scheduling DMA. As in slot resolution, stale handles carry epoch zero.
+    (def stio_overlap ((slots (slice u8)) (es (slice u8)) (n i64) (buf i64) (any i64) (done i64)
+                       (pending (slice u8)) (cfg (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (< (len slots) 7340032) (u> n 256) (!= (len es) (* n 56)) (< (len cfg) 4128)
+              (u> (len pending) 2048) (!= (bit-and (len pending) 7) 0)) (return -1))
+      (put-u64! cfg 0 buf)
+      (put-u64! cfg 8 any)
+      (put-u64! cfg 16 done)
+      (put-u64! cfg 24 (shr (len pending) 3))
+      (slice-memcpy! cfg 32 pending 0 (len pending))
+      (let ((i i64 0))
+        (while (< i n)
+          (let ((s i64 (call-leaf stio_slot slots (field-get BioEntry handle es (* i 56)))))
+            (put-u64! cfg (+ 2080 (shl i 3)) (if (< s 0) 0 (load-u64 slots (+ s 160)))))
+          (set! i (+ i 1))))
+      (return (call-leaf bio_as_plan_h2d_overlap es cfg out)))
+
+    ;; A captured output has a synthetic handle and no live slot. Reject missing nonempty
+    ;; sources and arithmetic overflow before handing a plan to the device submission path.
+    (def stio_cg ((ptrs (slice u8)) (sizes (slice u8)) (nums (slice u8)) (types (slice u8))
+                  (es (slice u8 mut))) -> i64
+      (let* ((l i64 (len ptrs)) (n i64 (shr l 3)) (end i64 (+ 8 (shl n 5))) (i i64 0))
+        (if (or (< l 8) (> l 2048) (!= (bit-and l 7) 0) (< (len sizes) l) (< (len nums) l)
+                (< (len types) (shr l 1)) (< (len es) (* n 56))) (return -1))
+        (while (< i n)
+          (let* ((o i64 (* i 56)) (k i64 (shl i 3)) (p i64 (+ end (bit-and (neg end) 7)))
+                 (nb i64 (load-u64 sizes k)) (dp i64 (load-u64 ptrs k)))
+            (if (or (and (!= nb 0) (= dp 0)) (> p 67108864) (u> nb (- 67108864 p))) (return -1))
+            (field-put! BioEntry slot_ptr es o 1)
+            (field-put! BioEntry dev_ptr es o dp)
+            (field-put! BioEntry handle es o (shl (+ i 1) 15))
+            (field-put! BioEntry numel es o (load-u64 nums k))
+            (field-put! BioEntry off es o p)
+            (field-put! BioEntry bytes es o nb)
+            (field-put! BioEntry dt es o (load-u32 types (shl i 2)))
+            (field-put! BioEntry flags es o 1)
+            (set! end (+ p nb)))
+          (set! i (+ i 1)))
+        (return end)))))

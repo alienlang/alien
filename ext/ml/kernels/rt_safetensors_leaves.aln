@@ -475,12 +475,16 @@
           (set! i (+ i 1)))
         (return acc)))
 
+    ;; Exact division by ten via the high product with ceil(2^67 / 10), including UINT64_MAX.
+    (def- st_div10 ((x i64)) -> i64
+      (return (shr (umulh x 0xcccccccccccccccd) 3)))
+
     ;; Decimal digit count of unsigned 64-bit integer v (>= 1).
     (def- st_u64_digits ((v i64)) -> i64
       (if (= v 0) (return 1))
       (let ((d i64 0) (x i64 v))
         (while (!= x 0)
-          (set! x (call-leaf w3_udiv64 x 10))
+          (set! x (call-leaf st_div10 x))
           (set! d (+ d 1)))
         (return d)))
 
@@ -489,7 +493,7 @@
       (if (= v 0) (progn (put! out pos 48) (return (+ pos 1))))
       (let* ((d i64 (call-leaf st_u64_digits v)) (x i64 v) (k i64 (- d 1)))
         (while (>= k 0)
-          (let* ((q i64 (call-leaf w3_udiv64 x 10)) (r i64 (- x (* q 10))))
+          (let* ((q i64 (call-leaf st_div10 x)) (r i64 (- x (* q 10))))
             (put! out (+ pos k) (+ 48 r))
             (set! x q)
             (set! k (- k 1))))

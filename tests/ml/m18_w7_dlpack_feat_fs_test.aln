@@ -25,7 +25,7 @@
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_root_effect_helpers :only (find-tool))
-(import ml_root_pure_helpers :only (b1 find-leaked-sym patch-bytes rd-u16 rd-u32))
+(import ml_root_pure_helpers :only (b1 find-leaked-sym patch-bytes rd-u16 rd-u32 superseded-w3a?))
 
 ;; Asserts cond is true, raising a clear diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
@@ -1240,12 +1240,14 @@
     (reverse acc)
     (let ((nm (car names)))
       (collect-prebuilt-non-w7 (cdr names)
-                               (if (and (s/contains nm "_leaves") (s/ends-with nm ".o") (not (w7-dlpack-feat-obj-p nm)))
+                               (if (and (s/contains nm "_leaves") (s/ends-with nm ".o")
+                                        (not (superseded-w3a? nm)) (not (w7-dlpack-feat-obj-p nm)))
                                  (cons (sh/path-join "ext/ml/build" nm) acc) acc)))))
 
 ;; Resolves non-W7-DLPack leaf objects for Gate 4: reuses ext/ml/build/*_leaves.o when built, else builds into tmp.
 (def- resolve-gate4-deps! ((tmp str)) -> (list str) (!fs !fs-ro !exec)
-  (if (and (sh/file-p "ext/ml/build/rt_dlpack_leaves.o")
+  (if (and (sh/file-p "ext/ml/build/rt_st_bulkio_leaves.o")
+           (sh/file-p "ext/ml/build/rt_dlpack_leaves.o")
            (sh/file-p "ext/ml/build/rt_dw_stream_leaves.o")
            (sh/file-p "ext/ml/build/rt_w4e_cuda_ops_leaves.o")
            (sh/file-p "ext/ml/build/rt_w8e_io_ckpt_leaves_c.o")
@@ -1352,7 +1354,7 @@
                                                             dep-objs w7-objs
                                                             (list "-o" ubin "-pthread" "-ldl" "-lm")) nil nil nil)))
                      base-jobs))
-         (pres (sh/run-parallel 4 all-jobs)))
+         (pres (sh/run-parallel 2 all-jobs)))
     (check-par-results! pres)
     (check-prod-liveness-obj! o2-obj "o2" w7-all w5-all)
     (if x64 (check-prod-liveness-obj! nat-obj "o2_native" w7-all w5-all) nil)

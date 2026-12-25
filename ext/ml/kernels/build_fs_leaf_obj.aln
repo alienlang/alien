@@ -1017,6 +1017,18 @@
         (error (cat "build_fs_leaf_obj: auto-discovery found no (def xa-*-src ...) in " src))
         (string-join defs ",")))))
 
+;; W3A composes the three existing codecs and the runtime adapters in one relocation-free module.
+;; Keep the sibling names fixed, refuse symlinks and bind the exact joined source to the cache key.
+(def- w3a-part ((src str) (name str)) -> str !fs-ro
+  (let ((p (sh/path-join (sh/dirname src) name)))
+    (if (reg-stat-p (sys-lstat p)) (read-file p)
+      (error (cat "missing or symlinked W3A source: " p)))))
+
+;; The archive builder also fingerprints these sibling modules before consulting its outer cache.
+(def- w3a-source ((src str)) -> str !fs-ro
+  (cat (w3a-part src "rt_safetensors_parse_leaves.aln") "\n" (w3a-part src "rt_safetensors_leaves.aln") "\n"
+       (w3a-part src "rt_bulk_io_leaves.aln") "\n" (read-file src)))
+
 ;; Compiles, --strict-unpriv verifies, audits ELF64/Mach-O, and atomically publishes one leaf object + SHA-256 sidecar.
 ;; Reuses an existing regular out file ONLY when its sidecar cryptographically matches inputs, output bytes, and minos.
 (def- build-one-leaf! ((src str) (qdef-raw str) (out str) (prelude str) (stamp-key str)
@@ -1027,22 +1039,25 @@
     (error (cat "build_fs_leaf_obj: missing or symlinked freestanding leaf source refused: " src)))
   (if (and (fx> (len prelude) 0) (not (reg-stat-p (sys-lstat prelude))))
     (error (cat "build_fs_leaf_obj: missing or symlinked leaf prelude: " prelude)))
-  (let* ((qdef (resolve-quoted-def src qdef-raw))
+  (let* ((bundle (equal qdef-raw "w3a"))
+         (joined (if bundle (w3a-source src) ""))
+         (qdef (if bundle (string-join (collect-xa-src-defs (parse-lisp joined) nil) ",") (resolve-quoted-def src qdef-raw)))
          (sc-path (cat out ".sha256"))
          (_dc (progn (check-dest! out) (check-dest! sc-path)))
          (in-hash (if (fx> (len stamp-key) 0)
                     stamp-key
-                    (leaf-input-hash src qdef prelude hidden allow-fp-simd meta-key)))
+                    (leaf-input-hash src qdef prelude hidden allow-fp-simd
+                      (if bundle (cat meta-key ":" (s/bytes-to-hex (sha256 joined))) meta-key))))
          (sc-minos (if (fx> (len stamp-key) 0) "" minos-opt)))
     (if (and (not no-cache) (cache-hit-and-touch! out in-hash sc-minos allow-fp-simd))
       0
       (let* ((tok (s/bytes-to-hex (sys-random-bytes 8)))
              (has-pre (fx> (len prelude) 0))
-             (src-data (read-file src))
+             (src-data (if bundle joined (read-file src)))
              (sp (splice-fs-helpers-lines (s/split-lines src-data) nil nil))
-             (need-tmp (or has-pre (car sp)))
+             (need-tmp (or has-pre bundle (car sp)))
              (tmp-src (cat out ".tmp." tok ".src.aln"))
-             (eff-text (if has-pre (cat (read-file prelude) "\n" (if (car sp) (cdr sp) src-data)) (cdr sp)))
+             (eff-text (cat (if has-pre (cat (read-file prelude) "\n") "") (if (car sp) (cdr sp) src-data)))
              (eff-src (if need-tmp
                         (if (write-file tmp-src eff-text)
                           tmp-src
@@ -1126,15 +1141,7 @@
   (let* ((p "ext/ml/kernels/rt_w3_common_leaves.aln")
          (want-all (or (equal sel "w2") (equal sel "all") (equal sel "w3")))
          (a-specs (if (or want-all (equal sel "w3a"))
-                    (list (list "ext/ml/kernels/rt_safetensors_parse_leaves.aln"
-                                "xa-stp-layout-src,xa-stp-utf8-src,xa-stp-json-src,xa-stp-hdr-src,xa-stp-idx-src"
-                                "rt_safetensors_parse_leaves.o" p)
-                          (list "ext/ml/kernels/rt_safetensors_leaves.aln"
-                                "xa-st-layout-src,xa-st-core-src,xa-st-quant-src,xa-st-writer-src"
-                                "rt_safetensors_leaves.o" p)
-                          (list "ext/ml/kernels/rt_bulk_io_leaves.aln"
-                                "xa-bio-layout-src,xa-bio-wire-src,xa-bio-dma-src,xa-bio-proto-src"
-                                "rt_bulk_io_leaves.o" p))
+                    (list (list "ext/ml/kernels/rt_st_bulkio_leaves.aln" "w3a" "rt_st_bulkio_leaves.o" p))
                     nil))
          (b-specs (if (or want-all (equal sel "w3b"))
                     (list (list "ext/ml/kernels/rt_cublas_leaves.aln"
