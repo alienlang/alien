@@ -21,7 +21,7 @@
          (strict-rejects-p path diag (list "--target" "aarch64-linux" "-O2")))))
 
 ;; Path of the legitimate-builder control case.
-(def- control-path () -> str "tests/regress/opus_r16-r479/opus_r16_cons_eff_escape_builders_ok.aln")
+(def- control-path () -> str "tests/regress/opus_r16-r479/bottom_effect_escape/opus_r16_cons_eff_escape_builders_ok.aln")
 
 ;; `t` when `./build/alien --strict-types` with the `extra` flags builds the control and it prints 209.
 (def- strict-runs-p ((extra (list str))) -> bool !exec

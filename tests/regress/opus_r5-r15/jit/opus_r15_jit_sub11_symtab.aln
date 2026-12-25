@@ -58,7 +58,7 @@
 ;; Runs `r15y-nest-entry` of this file under --jit-aln with `pre` runtime flags; returns `(rc stdout)`.
 (def r15y-nest (pre) !exec
   (let ((r (sys-exec (append (cons "./build/alien-compiler" pre)
-                       (list "--jit-aln" "tests/regress/opus_r5-r15/opus_r15_jit_sub11_symtab.aln" "--call" "r15y-nest-entry" "--raw"))
+                       (list "--jit-aln" "tests/regress/opus_r5-r15/jit/opus_r15_jit_sub11_symtab.aln" "--call" "r15y-nest-entry" "--raw"))
              "")))
     (list (car r) (cadr r))))
 

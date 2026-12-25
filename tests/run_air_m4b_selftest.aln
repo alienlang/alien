@@ -3579,7 +3579,7 @@ send_wire_file \"done.bin\" 0
 ;; (clean LispError on bad ones, no heap dump or SIGSEGV) under m4b and a64 at -O1/-O2, and an f64 loop-header
 ;; parameter fed by a conditional edge is never unboxed ahead of the branch.
 (def- sec-18-export-def-guards (ctx pass) (!io !fs-ro !fs !exec)
-  (let* ((src "tests/regress/opus_topics/opus_p4_cw_export.aln")
+  (let* ((src "tests/regress/opus_topics/closed_world_guards/opus_p4_cw_export.aln")
          (probes (list (list (list "--call" "add1" "--args" "(\"bad\")") "LispError: Type error: expected i64, got string" nil)
                        (list (list "--call" "read-pt" "--args" "(0)") "LispError: Runtime type error" nil)
                        (list (list "--call" "add1" "--args" "(41)") "42" t)

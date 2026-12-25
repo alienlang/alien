@@ -2240,18 +2240,18 @@
 ;; call in one block must not be shared through a raw spill slot across the GC call (xa-air-opt-l-cse-imm64-fn), or
 ;; the fixnum its `l.and` builds is unprovable and its GC root count is rejected at -O2.
 (def xav-air-c64-path () -> str
-  "tests/regress/opus_r16-r479/opus_r107_c64_cse_call.aln")
+  "tests/regress/opus_r16-r479/codegen/opus_r107_c64_cse_call.aln")
 
 ;; Regression source shared with the runtime corpus: untyped higher-order functions whose -O2 closure dispatch goes
 ;; through an entry-block copy of the closure guarded only after the call block's label must prove the closure's arity
 ;; (xav-amir-lbl-pred-idx), or their recursive calls fail the call-clobber checks.
 (def xav-air-hof-path () -> str
-  "tests/regress/opus_r16-r479/opus_r107_hof_label_arity.aln")
+  "tests/regress/opus_r16-r479/codegen/opus_r107_hof_label_arity.aln")
 
 ;; Regression source shared with the runtime corpus: an -O2 jump table whose spilled index the peephole forwards into
 ;; `mov rax, r11` before comparing r11 must be bounded through that copy (xav-ubnd-copy-partner).
 (def xav-air-jtcopy-path () -> str
-  "tests/regress/opus_r16-r479/opus_r107_jtbl_index_copy.aln")
+  "tests/regress/opus_r16-r479/codegen/opus_r107_jtbl_index_copy.aln")
 
 ;; Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 (def xav-air-self-test-targets () -> xai-str-pair-list

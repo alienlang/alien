@@ -289,7 +289,7 @@
 
 ;; Compile fixtures and verify sizes, DWARF, huge compact quoted vector, and runtime execution on Node and Bun.
 (def- p4w-run ((dir str) (node-bin str) (bun-bin str) (dwarfdump str)) -> i64 (!io !fs !exec)
-  (let* ((r16-src (read-file "tests/regress/opus_r16-r479/opus_r16_static_quote_split_parts.aln"))
+  (let* ((r16-src (read-file "tests/regress/opus_r16-r479/codegen/opus_r16_static_quote_split_parts.aln"))
          (r16-idx (string-find r16-src "(def main ()" 0))
          (r16-wrap (cat (sub r16-src 0 r16-idx) "(def r16q-run ()"
                         (sub r16-src (+ r16-idx 12) (len r16-src))

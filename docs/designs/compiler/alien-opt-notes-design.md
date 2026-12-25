@@ -60,7 +60,7 @@ Covers all 5 hosted routes forwarding codegen flags verbatim: `m4b` (x86-64 nati
 ### CLI Flags
 
 - `--opt-notes`, `--opt-notes --json`, `--opt-notes-out <path>` (atomic `sys-rename` in destination parent, zero timestamps/PIDs).
-- `--opt-notes-fn <spec>` (repeatable; One-Reader `|...|` or comma-separated list, case-folded matching [`tests/regress/opus_r5-r15/opus_r15_parseaudit_rt_sym.aln`](../../../tests/regress/opus_r5-r15/opus_r15_parseaudit_rt_sym.aln)).
+- `--opt-notes-fn <spec>` (repeatable; One-Reader `|...|` or comma-separated list, case-folded matching [`tests/regress/opus_r5-r15/runtime/opus_r15_parseaudit_rt_sym.aln`](../../../tests/regress/opus_r5-r15/runtime/opus_r15_parseaudit_rt_sym.aln)).
 - `--opt-notes-pass <pass[,pass...]>` (closed set of 8 passes).
 - `--fail-on-opt-fallback` (exit `2` when `target_bailout_count > 0`; requires effective `-O2` and non-executing build).
 

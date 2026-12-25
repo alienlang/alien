@@ -605,7 +605,7 @@
 
 ;; Compile and verify `opus_r16_static_quote_split_parts.aln` on `aarch64-linux` (exact output + init ALLOC_BYTES).
 (def- check-split-parts ((alien str) (runner str) (wd str)) -> i64 (!io !exec !fs)
-  (let* ((fix "tests/regress/opus_r16-r479/opus_r16_static_quote_split_parts.aln")
+  (let* ((fix "tests/regress/opus_r16-r479/codegen/opus_r16_static_quote_split_parts.aln")
          (b1 (cat wd "/split_a64_o1"))
          (b2 (cat wd "/split_a64_o2"))
          (c1 (sh/exec-cmd (list alien "-O1" "--target" "aarch64-linux" "--file" fix "--bin" b1) ""))

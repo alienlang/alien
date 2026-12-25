@@ -65,7 +65,7 @@
 
 ;; Run the entry under --jit-aln with the default heap and with a 64 KiB heap.
 (def main () !exec
-  (let* ((cmd (list "./build/alien-compiler" "--jit-aln" "tests/regress/opus_r5-r15/opus_r15_jit_1shot_symcache.aln"
+  (let* ((cmd (list "./build/alien-compiler" "--jit-aln" "tests/regress/opus_r5-r15/jit/opus_r15_jit_1shot_symcache.aln"
                 "--call" "jc-entry" "--raw"))
          (r1 (sys-exec cmd ""))
          (r2 (sys-exec (cons "./build/alien-compiler" (cons "--gc-size" (cons "65536" (cdr cmd)))) "")))
