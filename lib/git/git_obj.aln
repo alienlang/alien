@@ -199,36 +199,29 @@
           -1
           (fxor (fxshl hi 32) lo)))))
 
-  ;; Local inline lowercase hex nibble encoder (avoids cross-module calls in tight OID loops).
+  ;; Local inline lowercase hex nibble encoder for odd trailing bytes.
   (def- hex-nib-fast ((v i64)) -> i64
     (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
 
-  ;; Local inline ASCII hex digit decoder (-1 on invalid byte; 2-branch case fold).
-  (def- hex-val-fast ((b i64)) -> i64
-    (let ((lo (fxor b 32)))
-      (cond
-        ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-        ((and (fx>= lo 97) (fx<= lo 102)) (fx- lo 87))
-        (t -1))))
+  ;; Branchless 64-bit SWAR encoder: converts 4 raw bytes (w32) into 8 lowercase ASCII hex bytes in one u64.
+  (defmacro swar-hex-enc4 (w32)
+    `(let* ((t1# (u64-or (u64-shl (fxand ,w32 4294901760) 16) (fxand ,w32 65535)))
+            (t2# (u64-or (u64-shl (u64-and t1# 280375465148160) 8) (u64-and t1# 1095216660735)))
+            (nibs# (u64-or (u64-and (u64-shr t2# 4) 1085102592571150095)
+                           (u64-shl (u64-and t2# 1085102592571150095) 8)))
+            (adj# (u64-shr (u64-and (u64+ nibs# 434041037028460038) 1157442765409226768) 4)))
+       (u64+ (u64+ nibs# 3472328296227680304) (u64* adj# 39))))
 
-  ;; Encode bytes s[i..n) as lowercase hex into sb, emitting 4 ASCII bytes per 2 raw bytes.
+  ;; Encode bytes s[i..n) as lowercase hex into sb, emitting 8 ASCII bytes per 4 raw bytes via branchless 64-bit SWAR.
   (def- oid-hex-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
     (cond
-      ((fx<= (fx+ i 2) n)
-       (let* ((w (bytes-u16-at s i))
-              (b0 (fxand w 255))
-              (b1 (fxshr w 8))
-              (c0 (hex-nib-fast (fxshr b0 4)))
-              (c1 (hex-nib-fast (fxand b0 15)))
-              (c2 (hex-nib-fast (fxshr b1 4)))
-              (c3 (hex-nib-fast (fxand b1 15)))
-              (u (fxor (fxor c0 (fxshl c1 8)) (fxor (fxshl c2 16) (fxshl c3 24)))))
-         (oid-hex-loop (strbuf-push-u32! sb u) s (fx+ i 2) n)))
+      ((fx<= (fx+ i 4) n)
+       (oid-hex-loop (strbuf-push-u64! sb (swar-hex-enc4 (bytes-u32-at s i))) s (fx+ i 4) n))
       ((fx< i n)
        (let* ((b (byte s i))
               (hi (hex-nib-fast (fxshr b 4)))
               (lo (hex-nib-fast (fxand b 15))))
-         (strbuf-push-u16! sb (fxor hi (fxshl lo 8)))))
+         (oid-hex-loop (strbuf-push-u16! sb (fxor hi (fxshl lo 8))) s (fx+ i 1) n)))
       (t sb)))
 
   ;; Append raw binary OID bytes encoded as lowercase hex directly into affine strbuf sb.
@@ -240,22 +233,30 @@
     (let ((n (len oid)))
       (if (fx> n 33554432) "" (strbuf-to-str (oid-hex-loop (strbuf-new (fxshl n 1)) oid 0 n)))))
 
-  ;; Decode 20 raw bytes from 40 ASCII hex characters at s[pos..pos+40) into sb, 4 raw bytes (8 hex chars) per step.
+  ;; Branchless 64-bit SWAR hex decoder: validates 8 ASCII hex bytes at s[pos..pos+8) and returns packed u32, or -1 on invalid byte.
+  (def- swar-hex-dec8 ((s str) (pos i64)) -> i64
+    (let* ((w (bytes-u64-at s pos))
+           (c80 9259542123273814144)
+           (lo (u64-or w 2314885530818453536))
+           (dm (u64-and (u64-and (u64+ w 5787213827046133840) (u64-not (u64+ w 5063812098665367110))) c80))
+           (lm (u64-and (u64-and (u64+ lo 2242545357980376863) (u64-not (u64+ lo 1808504320951916825))) c80)))
+      (if (and (u64= (u64-and w c80) 0) (u64= (u64-or dm lm) c80))
+        (let* ((nib (u64+ (u64-and w 1085102592571150095) (u64* (u64-shr lm 7) 9)))
+               (p1 (u64-or (u64-shl (u64-and nib 71777214294589695) 4)
+                           (u64-and (u64-shr nib 8) 71777214294589695)))
+               (p2 (u64-and (u64-or p1 (u64-shr p1 8)) 281470681808895))
+               (u (u64-and (u64-or p2 (u64-shr p2 16)) 4294967295)))
+          (if (fixnump u) u -1))
+        -1)))
+
+  ;; Decode 20 raw bytes from 40 ASCII hex characters at s[pos..pos+40) into sb via branchless 8-byte SWAR.
   (def- hex-span-loop ((sb !strbuf) (s str) (pos i64) (end i64)) -> (res/Result str str)
     (if (fx>= pos end)
       (res/Ok (strbuf-to-str sb))
-      (let* ((h0 (hex-val-fast (byte s pos))) (l0 (hex-val-fast (byte s (fx+ pos 1))))
-             (h1 (hex-val-fast (byte s (fx+ pos 2)))) (l1 (hex-val-fast (byte s (fx+ pos 3))))
-             (h2 (hex-val-fast (byte s (fx+ pos 4)))) (l2 (hex-val-fast (byte s (fx+ pos 5))))
-             (h3 (hex-val-fast (byte s (fx+ pos 6)))) (l3 (hex-val-fast (byte s (fx+ pos 7)))))
-        (if (fx< (fxor (fxor (fxor h0 l0) (fxor h1 l1)) (fxor (fxor h2 l2) (fxor h3 l3))) 0)
+      (let ((w (swar-hex-dec8 s pos)))
+        (if (fx< w 0)
           (res/Err "git: invalid hex oid")
-          (let* ((b0 (fxor (fxshl h0 4) l0))
-                 (b1 (fxor (fxshl h1 4) l1))
-                 (b2 (fxor (fxshl h2 4) l2))
-                 (b3 (fxor (fxshl h3 4) l3))
-                 (w (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
-            (hex-span-loop (strbuf-push-u32! sb w) s (fx+ pos 8) end))))))
+          (hex-span-loop (strbuf-push-u32! sb w) s (fx+ pos 8) end)))))
 
   ;; Decode a 40-character ASCII hex SHA-1 OID starting at s[start..start+40) without slicing s.
   (def oid-from-hex-span ((s str) (start i64)) -> (res/Result str str)
@@ -270,12 +271,12 @@
       (res/Err "git: hex oid must be 40 bytes")
       (oid-from-hex-span hex 0)))
 
-  ;; Check whether all bytes in hex[i..40) are valid ASCII hexadecimal digits.
+  ;; Check whether all 40 bytes in hex[i..40) are valid ASCII hexadecimal digits (8 bytes/step via SWAR).
   (def- hex-valid-loop ((hex str) (i i64)) -> bool
     (cond
       ((fx= i 40) t)
-      ((fx< (hex-val-fast (byte hex i)) 0) nil)
-      (t (hex-valid-loop hex (fx+ i 1)))))
+      ((fx< (swar-hex-dec8 hex i) 0) nil)
+      (t (hex-valid-loop hex (fx+ i 8)))))
 
   ;; Return true iff hex is a valid 40-character ASCII hexadecimal SHA-1 string.
   (def oid-hex-valid? ((hex str)) -> bool
@@ -620,46 +621,47 @@
              (nxt (if (fx< nl 0) n (fx+ nl 1))))
         (if (fx= eol pos)
           (finish-commit oid tree parents author committer enc gpg extras (sub data nxt n))
-          (let ((sp (bytes-find-byte-in data pos eol 32)))
-            (if (fx<= sp pos)
-              (res/Err "git: malformed commit header line")
-              (let ((klen (fx- sp pos))
-                    (vstart (fx+ sp 1)))
-                (cond
-                  ((and (fx= klen 4) (bytes-span-eq data pos "tree"))
-                   (cond
-                     ((fx> (len tree) 0) (res/Err "git: duplicate tree header in commit"))
-                     ((not (fx= (fx- eol vstart) 40)) (res/Err "git: invalid commit tree oid"))
-                     (t (match (oid-from-hex-span data vstart)
-                          ((res/Err m) (res/Err m))
-                          ((res/Ok toid) (commit-loop oid data nxt n toid parents author committer enc gpg extras))))))
-                  ((and (fx= klen 6) (bytes-span-eq data pos "parent"))
-                   (if (not (fx= (fx- eol vstart) 40))
-                     (res/Err "git: invalid commit parent oid")
-                     (match (oid-from-hex-span data vstart)
-                       ((res/Err m) (res/Err m))
-                       ((res/Ok poid)
-                        (commit-loop oid data nxt n tree (cons poid parents) author committer enc gpg extras)))))
-                  ((and (fx= klen 6) (bytes-span-eq data pos "author"))
-                   (match (parse-ident data vstart eol)
-                     ((res/Err m) (res/Err m))
-                     ((res/Ok id) (commit-loop oid data nxt n tree parents id committer enc gpg extras))))
-                  ((and (fx= klen 9) (bytes-span-eq data pos "committer"))
-                   (match (parse-ident data vstart eol)
-                     ((res/Err m) (res/Err m))
-                     ((res/Ok id) (commit-loop oid data nxt n tree parents author id enc gpg extras))))
-                  ((and (fx= klen 8) (bytes-span-eq data pos "encoding"))
-                   (commit-loop oid data nxt n tree parents author committer (sub data vstart eol) gpg extras))
-                  ((and (fx= klen 6) (bytes-span-eq data pos "gpgsig"))
-                   (let* (((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- eol vstart) 64)) data vstart eol))
-                          (pr (read-cont-lines data nxt n sb)))
-                     (commit-loop oid data (cdr pr) n tree parents author committer enc (car pr) extras)))
-                  (t
-                   (let* ((k (sub data pos sp))
-                          ((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- eol vstart) 32)) data vstart eol))
-                          (pr (read-cont-lines data nxt n sb)))
-                     (commit-loop oid data (cdr pr) n tree parents author committer enc gpg
-                                  (cons (cons k (car pr)) extras))))))))))))
+          (let ((llen (fx- eol pos)) (b0 (byte data pos)))
+            (cond
+              ((and (fx= b0 116) (fx>= llen 5) (string-eq-at data pos "tree "))
+               (cond
+                 ((fx> (len tree) 0) (res/Err "git: duplicate tree header in commit"))
+                 ((not (fx= llen 45)) (res/Err "git: invalid commit tree oid"))
+                 (t (match (oid-from-hex-span data (fx+ pos 5))
+                      ((res/Err m) (res/Err m))
+                      ((res/Ok toid) (commit-loop oid data nxt n toid parents author committer enc gpg extras))))))
+              ((and (fx= b0 112) (fx>= llen 7) (string-eq-at data pos "parent "))
+               (if (not (fx= llen 47))
+                 (res/Err "git: invalid commit parent oid")
+                 (match (oid-from-hex-span data (fx+ pos 7))
+                   ((res/Err m) (res/Err m))
+                   ((res/Ok poid)
+                    (commit-loop oid data nxt n tree (cons poid parents) author committer enc gpg extras)))))
+              ((and (fx= b0 97) (fx>= llen 7) (string-eq-at data pos "author "))
+               (match (parse-ident data (fx+ pos 7) eol)
+                 ((res/Err m) (res/Err m))
+                 ((res/Ok id) (commit-loop oid data nxt n tree parents id committer enc gpg extras))))
+              ((and (fx= b0 99) (fx>= llen 10) (string-eq-at data pos "committer "))
+               (match (parse-ident data (fx+ pos 10) eol)
+                 ((res/Err m) (res/Err m))
+                 ((res/Ok id) (commit-loop oid data nxt n tree parents author id enc gpg extras))))
+              (t (let ((sp (bytes-find-byte-in data pos eol 32)))
+                   (if (fx<= sp pos)
+                     (res/Err "git: malformed commit header line")
+                     (let ((klen (fx- sp pos)) (vstart (fx+ sp 1)))
+                       (cond
+                         ((and (fx= klen 8) (bytes-span-eq data pos "encoding"))
+                          (commit-loop oid data nxt n tree parents author committer (sub data vstart eol) gpg extras))
+                         ((and (fx= klen 6) (bytes-span-eq data pos "gpgsig"))
+                          (let* (((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- eol vstart) 64)) data vstart eol))
+                                 (pr (read-cont-lines data nxt n sb)))
+                            (commit-loop oid data (cdr pr) n tree parents author committer enc (car pr) extras)))
+                         (t
+                          (let* ((k (sub data pos sp))
+                                 ((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- eol vstart) 32)) data vstart eol))
+                                 (pr (read-cont-lines data nxt n sb)))
+                            (commit-loop oid data (cdr pr) n tree parents author committer enc gpg
+                                         (cons (cons k (car pr)) extras)))))))))))))))
 
   ;; Parse raw commit payload bytes into a GitCommitData record.
   (def parse-commit ((oid str) (data str)) -> (res/Result GitCommitData str)

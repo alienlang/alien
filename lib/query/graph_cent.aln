@@ -335,7 +335,7 @@
       (let ((a (f64-vec-ref cur i)) (b (f64-vec-ref nxt i)))
         (l1-tail cur nxt (fx+ i 1) n (f64+ d (f64- (if (f64> a b) a b) (if (f64< a b) a b)))))))
 
-  ;; Self-tail-recursive PageRank loop for n >= 64 using L1d-tiled scatter + early-exit L1 + exact f64-vec-sum mass.
+  ;; Self-tail-recursive PageRank loop for n >= 64 using L1d-tiled/deg8 scatter + early-exit L1 + exact per-step f64-vec-sum mass.
   (def- rank-iter-fast ((n i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (nxt !f64-vec) (scl !f64-vec))
     -> (r/Result Ranking str)
     (let* (((sc1 !f64-vec) (if (fx> (i32-vec-len (rankctx-tedges ctx)) 0) (rank-prep-scale! ctx n cur scl) scl))
@@ -1190,25 +1190,34 @@
     (if (fx>= p end) acc
       (bp-pull-1 (f64+ acc (f64-vec-ref buf (fx+ sk (fx* (i32-vec-ref adj p) 56)))) buf adj (fx+ p 1) end sk)))
 
-  ;; 6-GP-param 0-TLS Loop-BCE leaf summing two active lanes (k0, k0 + d1) across adj[p..end) (inactive buf lanes are +0.0).
-  (def- bp-pull-2 ((a0 f64) (a1 f64) (buf &f64-vec) (adj &i32-vec) (p i64) (end i64) (sk0 i64) (d1 i64)) -> (values f64 f64)
-    (if (fx>= p end) (values a0 a1)
-      (let ((base (fx+ sk0 (fx* (i32-vec-ref adj p) 56))))
-        (bp-pull-2 (f64+ a0 (f64-vec-ref buf base)) (f64+ a1 (f64-vec-ref buf (fx+ base d1)))
-          buf adj (fx+ p 1) end sk0 d1))))
+  ;; 6-GP-param 0-TLS 0-alloc Loop-BCE leaf summing 2 active lanes directly into row[k0], row[k0+d1] (skk=(k0<<24)|(d1<<18)|sk0).
+  (def- bp-pull-2! ((row !f64-vec) (a0 f64) (a1 f64) (buf &f64-vec) (adj &i32-vec)
+                    (p i64) (end i64) (skk i64)) -> !f64-vec
+    (let ((d1 (fxand (fxshr skk 18) 63)))
+      (if (fx>= p end)
+        (let ((k0 (fxshr skk 24)))
+          (f64-vec-set (f64-vec-set (f64-vec-set row k0 a0) (fx+ k0 d1) a1) 56 1.0))
+        (let ((base (fx+ (fxand skk 262143) (fx* (i32-vec-ref adj p) 56))))
+          (bp-pull-2! row (f64+ a0 (f64-vec-ref buf base)) (f64+ a1 (f64-vec-ref buf (fx+ base d1)))
+            buf adj (fx+ p 1) end skk)))))
 
-  ;; 6-GP-param 0-TLS Loop-BCE leaf summing 3 or 4 active lanes (k0 + 0, d1, d2, d3) across adj[p..end) (inactive buf lanes are +0.0).
-  (def- bp-pull-4 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (buf &f64-vec) (adj &i32-vec)
-                   (p i64) (end i64) (sk0 i64) (d123 i64)) -> (values f64 f64 f64 f64)
-    (if (fx>= p end) (values a0 a1 a2 a3)
-      (let ((base (fx+ sk0 (fx* (i32-vec-ref adj p) 56))))
-        (bp-pull-4 (f64+ a0 (f64-vec-ref buf base))
-                   (f64+ a1 (f64-vec-ref buf (fx+ base (fxand d123 63))))
-                   (f64+ a2 (f64-vec-ref buf (fx+ base (fxand (fxshr d123 6) 63))))
-                   (f64+ a3 (f64-vec-ref buf (fx+ base (fxshr d123 12))))
-                   buf adj (fx+ p 1) end sk0 d123))))
+  ;; 6-GP-param 0-TLS 0-alloc Loop-BCE leaf summing 3..4 active lanes directly into row (skk=(k0<<36)|(d3<<30)|(d2<<24)|(d1<<18)|sk0).
+  (def- bp-pull-4! ((row !f64-vec) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (buf &f64-vec) (adj &i32-vec)
+                    (p i64) (end i64) (skk i64)) -> !f64-vec
+    (let ((d1 (fxand (fxshr skk 18) 63)) (d2 (fxand (fxshr skk 24) 63)) (d3 (fxand (fxshr skk 30) 63)))
+      (if (fx>= p end)
+        (let ((k0 (fxshr skk 36)))
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set row k0 a0) (fx+ k0 d1) a1) (fx+ k0 d2) a2)
+                         (fx+ k0 d3) a3) 56 1.0))
+        (let ((base (fx+ (fxand skk 262143) (fx* (i32-vec-ref adj p) 56))))
+          (bp-pull-4! row
+            (f64+ a0 (f64-vec-ref buf base))
+            (f64+ a1 (f64-vec-ref buf (fx+ base d1)))
+            (f64+ a2 (f64-vec-ref buf (fx+ base d2)))
+            (f64+ a3 (f64-vec-ref buf (fx+ base d3)))
+            buf adj (fx+ p 1) end skk)))))
 
-  ;; Fills 1..4 active lanes of mask m into row via 0-TLS Loop-BCE leaves bp-pull-1/2/4 (sets row[56]=1.0).
+  ;; Fills 1..4 active lanes of mask m directly into row via 0-TLS 0-alloc Loop-BCE leaves bp-pull-1/2!/4! (sets row[56]=1.0).
   (def- bp-pull-sparse4! ((row !f64-vec) (buf &f64-vec) (adj &i32-vec) (lo i64) (hi i64) (src0 i64) (m i64)) -> !f64-vec
     (let* ((f1 (fxand m (fx- m 1))) (f2 (fxand f1 (fx- f1 1))))
       (cond
@@ -1216,19 +1225,19 @@
          (let ((k0 (i64-ctz m)))
            (f64-vec-set (f64-vec-set row k0 (bp-pull-1 0.0 buf adj lo hi (fx+ src0 k0))) 56 1.0)))
         ((fx= f2 0)
-         (let ((k0 (i64-ctz m)) (k1 (i64-ctz f1)))
-           (mv-let (s0 s1) (bp-pull-2 0.0 0.0 buf adj lo hi (fx+ src0 k0) (fx- k1 k0))
-             (f64-vec-set (f64-vec-set (f64-vec-set row k0 s0) k1 s1) 56 1.0))))
+         (let* ((k0 (i64-ctz m)) (k1 (i64-ctz f1))
+                (skk (fxor (fxshl k0 24) (fxor (fxshl (fx- k1 k0) 18) (fx+ src0 k0)))))
+           (bp-pull-2! row 0.0 0.0 buf adj lo hi skk)))
         (t
          (let* ((f3 (fxand f2 (fx- f2 1)))
                 (k0 (i64-ctz m)) (k1 (i64-ctz f1)) (k2 (i64-ctz f2))
                 (k3 (if (fx= f3 0) k2 (i64-ctz f3)))
-                (d123 (fxor (fxshl (fx- k3 k0) 12) (fxor (fxshl (fx- k2 k0) 6) (fx- k1 k0)))))
-           (mv-let (s0 s1 s2 s3) (bp-pull-4 0.0 0.0 0.0 0.0 buf adj lo hi (fx+ src0 k0) d123)
-             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set row k0 s0) k1 s1) k2 s2) k3 s3) 56 1.0)))))))
+                (skk (fxor (fxshl k0 36) (fxor (fxshl (fx- k3 k0) 30)
+                       (fxor (fxshl (fx- k2 k0) 24) (fxor (fxshl (fx- k1 k0) 18) (fx+ src0 k0)))))))
+           (bp-pull-4! row 0.0 0.0 0.0 0.0 buf adj lo hi skk))))))
 
   ;; Unified level sweeper for forward sigma (fwd=t) and reverse backprop/leaf init (fwd=nil; pull-base < 0 skips pull).
-  ;; For sparse masks popcnt(fv) <= 8 (~53% of vertex-layers), fills active row[k] lanes via 0-TLS Loop-BCE bp-pull-1/2/4!
+  ;; For sparse masks popcnt(fv) <= 8 (~53% of vertex-layers), fills active row[k] lanes via 0-alloc Loop-BCE bp-pull-1/2!/4!.
   (def- bp-lvl! ((buf !f64-vec) (row !f64-vec) (bm &i64-vec) (off &i32-vec) (adj &i32-vec)
                  (v i64) (n i64) (act-base i64) (pull-base i64) (src0 i64) (dst0 i64) (nb i64) (fwd bool)) -> !f64-vec
     (if (fx>= v n) buf
@@ -1240,21 +1249,19 @@
               (bp-lvl! (bp-rev-leaf! buf (fx+ dst0 vb) (fx+ sig0 vb) fv) row bm off adj
                 (fx+ v 1) n act-base pull-base src0 dst0 nb fwd)
               (let* ((lo (i32-vec-ref off v)) (hi (i32-vec-ref off (fx+ v 1)))
-                     (f1 (fxand fv (fx- fv 1))) (f2 (fxand f1 (fx- f1 1)))
-                     (f3 (fxand f2 (fx- f2 1))) (f4 (fxand f3 (fx- f3 1)))
-                     (f5 (fxand f4 (fx- f4 1))) (f6 (fxand f5 (fx- f5 1)))
-                     (f7 (fxand f6 (fx- f6 1))) (f8 (fxand f7 (fx- f7 1)))
+                     (pc (i64-popcnt fv))
                      (out0 (fx+ sig0 nb))
                      ((r1 !f64-vec)
                       (cond
-                        ((fx= f4 0) (bp-pull-sparse4! row buf adj lo hi src0 fv))
-                        ((fx= f8 0)
-                         (let* ((k0 (i64-ctz fv)) (k1 (i64-ctz f1)) (k2 (i64-ctz f2)) (k3 (i64-ctz f3))
-                                (d123 (fxor (fxshl (fx- k3 k0) 12) (fxor (fxshl (fx- k2 k0) 6) (fx- k1 k0)))))
-                           (mv-let (s0 s1 s2 s3) (bp-pull-4 0.0 0.0 0.0 0.0 buf adj lo hi (fx+ src0 k0) d123)
-                             (bp-pull-sparse4!
-                               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set row k0 s0) k1 s1) k2 s2) k3 s3)
-                               buf adj lo hi src0 f4))))
+                        ((fx<= pc 4) (bp-pull-sparse4! row buf adj lo hi src0 fv))
+                        ((fx<= pc 8)
+                         (let* ((f1 (fxand fv (fx- fv 1))) (f2 (fxand f1 (fx- f1 1)))
+                                (f3 (fxand f2 (fx- f2 1))) (f4 (fxand f3 (fx- f3 1)))
+                                (k0 (i64-ctz fv)) (k1 (i64-ctz f1)) (k2 (i64-ctz f2)) (k3 (i64-ctz f3))
+                                (skk (fxor (fxshl k0 36) (fxor (fxshl (fx- k3 k0) 30)
+                                       (fxor (fxshl (fx- k2 k0) 24) (fxor (fxshl (fx- k1 k0) 18) (fx+ src0 k0)))))))
+                           (bp-pull-sparse4! (bp-pull-4! row 0.0 0.0 0.0 0.0 buf adj lo hi skk)
+                             buf adj lo hi src0 f4)))
                         (t (bp-pull-u! row buf bm adj lo hi fv pull-base src0 0 0 0))))
                      (inited (f64> (f64-vec-ref r1 56) 0.5))
                      ((r2 !f64-vec) (if (and fwd (not inited)) (fill-const r1 0.0 0 56) r1))

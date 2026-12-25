@@ -32,20 +32,15 @@
   (struct LzCfg (src i32-vec) (w i64) (n i64) (chain i64) (max-rej i64) (max-d i64)
                 (hmask i64) (rmask i64) (cb i64) (is-pal bool) (lazy bool) (dlut str) (dmap str))
 
-  ;; Overflow-free 16-bit-split modulo-2^32 Fibonacci hash bucket in 0..1023 for ARGB word v.
+  ;; Overflow-free 1-multiply modulo-2^32 Fibonacci hash bucket in 0..1023 for ARGB word v (exact mod-2^32 via u64*).
   (def fib-hash-bucket ((v i64)) -> i64
-    (let* ((a (fxand v 4294967295))
-           (lo (fx* (fxand a 65535) 2654435761))
-           (hi (fxand (fx* (fxand (fxshr a 16) 65535) 2654435761) 65535))
-           (prod32 (fxand (fx+ lo (fxshl hi 16)) 4294967295)))
-      (fxshr prod32 22)))
+    (let ((b (u64-shr (u64-and (u64* (fxand v 4294967295) 2654435761) 4294967295) 22)))
+      (if (fixnump b) b 0)))
 
-  ;; Inline overflow-free modulo-2^32 VP8L color-cache hash (RFC 9649 Section 4.2.3).
+  ;; Inline overflow-free 1-multiply modulo-2^32 VP8L color-cache hash (RFC 9649 Section 4.2.3).
   (defmacro cc-hash (argb cb)
-    `(let ((a# (fxand ,argb 4294967295)) (b# ,cb))
-       (let* ((lo# (fx* (fxand a# 65535) 506832829))
-              (hi# (fxshl (fxand (fx* (fxand (fxshr a# 16) 65535) 506832829) 65535) 16)))
-         (fxshr (fxand (fx+ lo# hi#) 4294967295) (fx- 32 b#)))))
+    `(let ((b# (u64-shr (u64-and (u64* (fxand ,argb 4294967295) 506832829) 4294967295) (fx- 32 ,cb))))
+       (if (fixnump b#) b# 0)))
 
   ;; Branchless signed-byte cost min(b, 256 - b) for b in 0..255.
   (defmacro bcost (b)
@@ -174,14 +169,9 @@
              (idx (fxor (fxand mv 240) (fx- 15 (fxand mv 15)))))
         (dist-2d-inv! dmap (fx+ code 1) (u8-vec-set out idx code)))))
 
-  ;; Copies u8-vec[i..n) into !strbuf as a byte string.
-  (def- u8-to-str-go! ((u u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n) (strbuf-to-str sb) (u8-to-str-go! u (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref u i)))))
-
   ;; 128-entry static 2D distance LUT mapping (dy << 4) | (dx + 7) -> code in 1..120 (0 if absent).
   (def dist-2d-lut () -> str
-    (let ((u (dist-2d-inv! (dist-map-str) 1 (u8-vec-make 128 0))))
-      (u8-to-str-go! u 0 128 (strbuf-new 128))))
+    (bytes-from-tvec (dist-2d-inv! (dist-map-str) 1 (u8-vec-make 128 0)) 0 128))
 
   ;; Converts 1D distance d (1 <= d <= 1,048,456) to verified 2D plane code (1..120) or 1D code (d + 120).
   (def encode-dist ((d i64) (w i64) (dlut str) (dmap str)) -> i64
@@ -305,10 +295,14 @@
           (fxor (fxshl (fx+ steps 1) 10) slot)
           (pal-probe dict (fxand (fx+ slot 1) 1023) v32 (fx+ steps 1) lim)))))
 
-  ;; 4-GP-param Loop-BCE run-length scanner matching 2 pixels/iter via u8-vec-u64-at for palette runs (u == lu).
+  ;; 4-GP-param Loop-BCE run-length scanner matching 4 pixels/iter (16B) then 2 pixels/iter (8B) via u8-vec-u64-at.
   (def- pal-run-len ((raw u8-vec) (i i64) (lim i64) (lu i64)) -> i64
     (let ((lu64 (u64-or lu (u64-shl lu 32))))
       (cond
+        ((and (fx<= (fx+ i 4) lim)
+              (u64= (u8-vec-u64-at raw (fxshl i 2)) lu64)
+              (u64= (u8-vec-u64-at raw (fx+ (fxshl i 2) 8)) lu64))
+         (pal-run-len raw (fx+ i 4) lim lu))
         ((and (fx<= (fx+ i 2) lim) (u64= (u8-vec-u64-at raw (fxshl i 2)) lu64))
          (pal-run-len raw (fx+ i 2) lim lu))
         ((and (fx< i lim) (fx= (u8-vec-u32-at raw (fxshl i 2)) lu))
@@ -338,16 +332,15 @@
            (if (fx= u lu)
              (let ((lp (fxand (fxshr lpc 8) 2047)))
                (cond
-                 ((and (fx= lp 1) (fx>= rem 1) (fx>= mp-left 1))
-                  (let* ((bud (if (fx< rem mp-left) rem mp-left))
+                 ((and (fx>= rem lp) (fx>= mp-left lp))
+                  (let* ((m0 (if (fx< rem mp-left) rem mp-left))
+                         (bud (if (fx= lp 1) m0 (fx/ m0 lp)))
                          (lim (if (fx< (fx+ i bud) end) (fx+ i bud) end))
                          (i2 (pal-run-len raw (fx+ i 1) lim lu))
-                         (nrun (fx- i2 i)))
-                    (pal-scan-go! raw exact i2 end lu lpc (fx- mp-left nrun)
-                                  dict colors (pal-fill-idx! indices i i2 (fxand lpc 255)) (fx- rem nrun))))
-                 ((and (fx>= rem lp) (fx>= mp-left lp))
-                  (pal-scan-go! raw exact (fx+ i 1) end lu lpc (fx- mp-left lp)
-                                dict colors (u8-vec-set indices i (fxand lpc 255)) (fx- rem lp)))
+                         (nrun (fx- i2 i))
+                         (cost (if (fx= lp 1) nrun (fx* nrun lp))))
+                    (pal-scan-go! raw exact i2 end lu lpc (fx- mp-left cost)
+                                  dict colors (pal-fill-idx! indices i i2 (fxand lpc 255)) (fx- rem cost))))
                  ((fx<= rem mp-left) (make-palres -1 colors indices 0))
                  (t (make-palres 0 colors indices (fx- rem mp-left)))))
              (let* ((nv32 (if (and (not exact) (fx= (fxand u 4278190080) 0))
@@ -379,7 +372,7 @@
                                      (fxor (fxshl count 19) (fxor (fxshl tp 8) idx))
                                      (fx- mp-left tp) dict colors (u8-vec-set indices i idx) (fx- rem tp)))))))))))))
 
-  ;; Scans raw RGBA8 u8-vec directly for <= 256 unique ARGB words using 16-bit-split Fibonacci hash.
+  ;; Scans raw RGBA8 u8-vec directly for <= 256 unique ARGB words using 1-multiply modulo-2^32 Fibonacci hash.
   (def pal-loop ((raw u8-vec) (exact bool) (i i64) (n i64) (probes i64) (max-p i64) (dict !i64-vec)
                   (colors !i32-vec) (indices !u8-vec) (count i64) (rem i64)) -> PalRes
     (pal-scan-go! raw exact i n -1 (fxor (fxshl count 19) 256) (fx- max-p probes) dict colors indices rem))
@@ -433,11 +426,18 @@
       (let ((v (i32-vec-ref colors i)))
         (delta-pal-colors! colors (fx+ i 1) cnt v (i32-vec-set out i (sub-argb v prev))))))
 
-  ;; Fast 1:1 palette pixel packer for cnt > 16 (ppb == 1, bpp == 8): avoids 2D (x, y) loop and multiplies.
+  ;; Fast 1:1 palette pixel packer for cnt > 16 (ppb == 1, bpp == 8): 4-pixel u8-vec-u32-at batching cuts bounds checks 4x.
   (def- bundle-pal-1! ((src u8-vec) (i i64) (n i64) (out !i32-vec)) -> i32-vec
-    (if (fx>= i n)
-      out
-      (bundle-pal-1! src (fx+ i 1) n (i32-vec-set out i (fxor -16777216 (fxshl (u8-vec-ref src i) 8))))))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((w (u8-vec-u32-at src i))
+              ((o1 !i32-vec) (i32-vec-set out i (fxor -16777216 (fxshl (fxand w 255) 8))))
+              ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) (fxor -16777216 (fxand w 65280))))
+              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) (fxor -16777216 (fxand (fxshr w 8) 65280)))))
+         (bundle-pal-1! src (fx+ i 4) n (i32-vec-set o3 (fx+ i 3) (fxor -16777216 (fxand (fxshr w 16) 65280))))))
+      ((fx< i n)
+       (bundle-pal-1! src (fx+ i 1) n (i32-vec-set out i (fxor -16777216 (fxshl (u8-vec-ref src i) 8)))))
+      (t out)))
 
   ;; Packs palette indices into the green byte per RFC 9649 pixel bundling, restarting at each row boundary.
   (def bundle-pal! ((src u8-vec) (w i64) (h i64) (ppb i64) (bpp i64) (x i64) (y i64) (i i64) (k i64)
@@ -521,17 +521,15 @@
       (let ((i (fx* y w)))
         (pred-col0! src w (fx+ y 1) h (i32-vec-set out i (sub-argb-sg (i32-vec-ref src i) (i32-vec-ref src (fx- i w))))))))
 
-  ;; 8-pixel-unrolled all-opaque check on raw RGBA8 u8-vec (true iff every pixel has alpha == 255).
+  ;; 8-pixel-unrolled 64-bit all-opaque check on raw RGBA8 u8-vec (4 u64 loads instead of 8 u32 loads, 0xff000000ff000000).
   (def- raw-all-opaque? ((raw u8-vec) (o i64) (end i64)) -> bool
     (cond
       ((fx<= (fx+ o 32) end)
-       (if (fx>= (fxand (fxand (fxand (u8-vec-u32-at raw o) (u8-vec-u32-at raw (fx+ o 4)))
-                               (fxand (u8-vec-u32-at raw (fx+ o 8)) (u8-vec-u32-at raw (fx+ o 12))))
-                        (fxand (fxand (u8-vec-u32-at raw (fx+ o 16)) (u8-vec-u32-at raw (fx+ o 20)))
-                               (fxand (u8-vec-u32-at raw (fx+ o 24)) (u8-vec-u32-at raw (fx+ o 28)))))
-                 4278190080)
-         (raw-all-opaque? raw (fx+ o 32) end)
-         nil))
+       (let ((m 18374686483949813760))
+         (if (u64= (u64-and (u64-and (u64-and (u8-vec-u64-at raw o) (u8-vec-u64-at raw (fx+ o 8)))
+                                     (u64-and (u8-vec-u64-at raw (fx+ o 16)) (u8-vec-u64-at raw (fx+ o 24)))) m) m)
+           (raw-all-opaque? raw (fx+ o 32) end)
+           nil)))
       ((fx< o end)
        (if (fx>= (u8-vec-u32-at raw o) 4278190080) (raw-all-opaque? raw (fx+ o 4) end) nil))
       (t t)))
@@ -632,7 +630,7 @@
   (def- sub-rgba-sg ((u i64) (pr i64)) -> i64
     (let* ((da (fxand (fx- (fxshr u 24) (fxshr pr 24)) 255))
            (dg (fxand (fx- (fxshr u 8) (fxshr pr 8)) 255))
-           (dr (fxand (fx- (fx- (fxand u 255) (fxand pr 255)) dg) 255))
+           (dr (fxand (fx- (fx- u pr) dg) 255))
            (db (fxand (fx- (fx- (fxshr u 16) (fxshr pr 16)) dg) 255)))
       (fxor (fxshl (fx- (fxxor da 128) 128) 24) (fxor (fxshl dr 16) (fxor (fxshl dg 8) db)))))
 
@@ -640,7 +638,7 @@
   (defmacro sub-rgba-sg-op (u pr)
     `(let* ((u# ,u) (p# ,pr)
             (dg# (fxand (fx- (fxshr u# 8) (fxshr p# 8)) 255))
-            (dr# (fxand (fx- (fx- (fxand u# 255) (fxand p# 255)) dg#) 255))
+            (dr# (fxand (fx- (fx- u# p#) dg#) 255))
             (db# (fxand (fx- (fx- (fxshr u# 16) (fxshr p# 16)) dg#) 255)))
        (fxor (fxshl dr# 16) (fxor (fxshl dg# 8) db#))))
 
@@ -794,18 +792,17 @@
                    (else (mix-full l tu (u8-vec-u32-at raw (fx- (fx- o w4) 4)))))))
         (pred-apply-p0-raw-a-tile! raw w4 m (fx+ i 1) end geom (i32-vec-set out i (sub-rgba-sg u pr))))))
 
-  ;; 4-pixel-unrolled check: true iff every pixel in [x0-1..x1) x [y0-1..y1) has identical alpha byte a0 (bits 24..31).
+  ;; 4-pixel-unrolled 64-bit check: true iff every pixel in [x0-1..x1) x [y0-1..y1) has identical alpha byte a0 (bits 24..31).
   (def- tile-const-alpha? ((raw u8-vec) (o i64) (oend i64) (rstep4 i64) (cols4 i64) (rows i64) (a0 i64)) -> bool
     (cond
       ((fx<= (fx+ o 16) oend)
-       (if (fx= (fxand (fxor (fxor (fxxor (u8-vec-u32-at raw o) a0)
-                                   (fxxor (u8-vec-u32-at raw (fx+ o 4)) a0))
-                             (fxor (fxxor (u8-vec-u32-at raw (fx+ o 8)) a0)
-                                   (fxxor (u8-vec-u32-at raw (fx+ o 12)) a0)))
-                       4278190080)
-                0)
-         (tile-const-alpha? raw (fx+ o 16) oend rstep4 cols4 rows a0)
-         nil))
+       (let ((a64 (u64-or a0 (u64-shl a0 32))))
+         (if (u64= (u64-and (u64-or (u64-xor (u8-vec-u64-at raw o) a64)
+                                    (u64-xor (u8-vec-u64-at raw (fx+ o 8)) a64))
+                            18374686483949813760)
+                   0)
+           (tile-const-alpha? raw (fx+ o 16) oend rstep4 cols4 rows a0)
+           nil)))
       ((fx< o oend)
        (if (fx= (fxand (fxxor (u8-vec-u32-at raw o) a0) 4278190080) 0)
          (tile-const-alpha? raw (fx+ o 4) oend rstep4 cols4 rows a0)
@@ -1065,8 +1062,15 @@
       (lz-p0-op-loop! ht cfg src n2 0 5442 0)
       (lz-op-fail ht -1)))
 
+  ;; Inline 3-channel (G/R/B) masked histogram update for da == 0 pixels in alpha skip loop (batches ht[9240] += 2 once/pair).
+  (defmacro hist-a0-px (h px)
+    `(let* ((__p ,px)
+            ((__h1 !i32-vec) (inc-h31 ,h (fx+ 8192 (fxand (fxshr __p 8) 255))))
+            ((__h2 !i32-vec) (inc-h31 __h1 (fx+ 8728 (fxand (fxshr __p 16) 255)))))
+       (inc-h31 __h2 (fx+ 8984 (fxand __p 255)))))
+
   ;; Zero-call 5-GP-param Loop-BCE 2-pixel fast-skip leaf for sustained alpha miss streaks (miss >= 24, diff = ntok - i).
-  ;; Caller validated ht/src lengths, i >= 1, and lim = min(n2, tend - 1 - diff); writes stop i to ht[9536].
+  ;; Batches ht[9240] += 2 on da0==da1==0 pairs (95%+ of alpha pixels, cuts store-forwarding stall + 2 ESC checks).
   (def- lz-p0-alpha-skip! ((ht !i32-vec) (src i32-vec) (lim i64) (i i64) (diff i64)) -> !i32-vec
     (if (fx>= i lim)
       (i32-vec-set ht 9536 i)
@@ -1077,13 +1081,21 @@
              (hv (lz-hash3 q0 (fxxor px1 (fxshr px1 25)) px2 8191))
              (tag (fxand (fxxor q0 (fxshr px1 7)) 63))
              (e1 (i32-vec-ref ht hv)))
-        (if (and (not (fx= px0 -2147483648)) (not (fx= px1 -2147483648))
-                 (or (not (fx= px0 px1)) (not (fx= (i32-vec-ref src (fx- i 1)) px0)))
+        (if (and (or (not (fx= px0 px1)) (not (fx= (i32-vec-ref src (fx- i 1)) px0)))
                  (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
-          (let* ((pos (fx+ i diff))
-                 ((h1 !i32-vec) (i32-vec-set (hist-a-px (i32-vec-set ht hv (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647)) px0) pos px0))
-                 ((h2 !i32-vec) (i32-vec-set (hist-a-px h1 px1) (fx+ pos 1) px1)))
-            (lz-p0-alpha-skip! h2 src lim (fx+ i 2) diff))
+          (let ((pos (fx+ i diff))
+                (htval (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647)))
+            (cond
+              ((fx= (fxand (fxor px0 px1) -16777216) 0)
+               (let* (((h1 !i32-vec) (i32-vec-set (hist-a0-px (i32-vec-set ht hv htval) px0) pos px0))
+                      ((h2 !i32-vec) (i32-vec-set (hist-a0-px h1 px1) (fx+ pos 1) px1)))
+                 (lz-p0-alpha-skip! (i32-vec-set h2 9240 (fxand (fx+ (i32-vec-ref h2 9240) 2) 2147483647))
+                                    src lim (fx+ i 2) diff)))
+              ((and (not (fx= px0 -2147483648)) (not (fx= px1 -2147483648)))
+               (let* (((h1 !i32-vec) (i32-vec-set (hist-a-px (i32-vec-set ht hv htval) px0) pos px0))
+                      ((h2 !i32-vec) (i32-vec-set (hist-a-px h1 px1) (fx+ pos 1) px1)))
+                 (lz-p0-alpha-skip! h2 src lim (fx+ i 2) diff)))
+              (t (i32-vec-set ht 9536 i))))
           (i32-vec-set ht 9536 i)))))
 
   ;; Tail helper for final 0..2 pixels of merged-buffer lz-p0-alpha-fused! (ht = [0..9536) hh | [9536..9538) scratch | [9538..) tok).
@@ -1253,8 +1265,6 @@
                 (px1 (i32-vec-ref src (fx+ i 1)))
                 (hv (lz-hash px0 px1 (lzcfg-hmask cfg)))
                 (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
-                (e1 (i32-vec-ref head hv))
-                ((h1 !i32-vec) (i32-vec-set head hv (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647)))
                 (w (lzcfg-w cfg))
                 (rle? (and (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0) (fx= px0 px1)))
                 (up? (and (not rle?) (fx>= i w)
@@ -1263,8 +1273,11 @@
                 (cand (cond
                         (rle? (fx- i 1))
                         (up? (fx- i w))
-                        ((and (not (fx= e1 0)) (fx= (fxshr e1 25) tag)) (fx- (fxand e1 33554431) 1))
-                        (t -1))))
+                        (t (let ((e1 (i32-vec-ref head hv)))
+                             (if (and (not (fx= e1 0)) (fx= (fxshr e1 25) tag))
+                               (fx- (fxand e1 33554431) 1)
+                               -1)))))
+                ((h1 !i32-vec) (i32-vec-set head hv (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647))))
            (if (and (fx>= cand 0) (fx<= (fx- i cand) (lzcfg-max-d cfg))
                     (or rle? up? (and (fx= (i32-vec-ref src cand) px0) (fx= (i32-vec-ref src (fx+ cand 1)) px1))))
              (let* ((d (fx- i cand))
