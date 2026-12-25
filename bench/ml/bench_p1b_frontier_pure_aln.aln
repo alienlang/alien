@@ -1,0 +1,1406 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_p1b_frontier_pure_aln.aln -- Standalone Dual-Arch (A100 sm_80 +
+;;; Deep Hopper H100 sm_90a) Pure-Alien Paired ABBA Benchmark Harness, Gate N Parity,
+;;; Gate Z Interposer Check, 4-Record Provenance Verifier & Verbatim JSON Emitter
+;;; for Tier P1-B Wave 2 (Suites 1A, 1B, 2, 3, 4A, 4B).
+
+(import str :as s)
+(import sh :as sh)
+(import crypto :as cr)
+(import sjson :as sj)
+(import p1b_cuda_drv :as d)
+(import p1b_gate_z_ffi :as gz)
+(import bench_p1b_frontier_models :as bm)
+(import bench_p1b_frontier_train4b :as t4)
+
+(struct Worker (pid i64) (wfd i64) (rfd i64) (rbuf i64))
+
+(def- has-flag ((args (list str)) (f str)) -> bool
+  (cond ((null args) nil) ((equal (car args) f) t) (t (has-flag (cdr args) f))))
+
+(def- flag-val ((args (list str)) (pfx str) (defv str)) -> str
+  (cond ((null args) defv)
+        ((s/starts-with (car args) pfx) (sub (car args) (len pfx) (len (car args))))
+        (t (flag-val (cdr args) pfx defv))))
+
+(def- assert! ((who str) (ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "HARNESS FAIL [" who "]: " msg))))
+
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def- f64-max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+(def- f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+(def- bf16->f64 ((h i64)) -> f64 (f32-bits->f64 (fxshl (fxand h 65535) 16)))
+
+;; ---------------------------------------------------------------------------
+;; POSIX Pipe + Fork + Execv Persistent Worker IPC (strips LD_PRELOAD!)
+;; ---------------------------------------------------------------------------
+(def- put-cstr-go ((dst i64) (src str) (i i64)) -> i64 !ffi
+  (if (fx>= i (len src)) (progn (ffi-write-u8 dst i 0) 0)
+    (progn (ffi-write-u8 dst i (byte src i)) (put-cstr-go dst src (fx+ i 1)))))
+
+(def- spawn-worker ((bin-path str)) -> Worker (!io !ffi)
+  (let* ((p-in (d/d-calloc 16 1)) (p-out (d/d-calloc 16 1))
+         (_ (assert! "pipe1" (fx= (d/d-pipe p-in) 0) "pipe in failed"))
+         (_ (assert! "pipe2" (fx= (d/d-pipe p-out) 0) "pipe out failed"))
+         (in-r (d/read-i32 p-in 0)) (in-w (d/read-i32 p-in 4))
+         (out-r (d/read-i32 p-out 0)) (out-w (d/read-i32 p-out 4))
+         (_ (d/d-free p-in)) (_ (d/d-free p-out))
+         ;; Pre-allocate execv argv BEFORE fork() so child is 100% async-signal-safe (zero alloc between fork & exec!)
+         (argv (d/d-calloc 40 1))
+         (s0 (d/d-calloc 16 1)) (s1 (d/d-calloc 4 1)) (s2 (d/d-calloc 16 1)) (s3 (d/d-calloc (fx+ (len bin-path) 2) 1))
+         (_ (put-cstr-go s0 "/usr/bin/env" 0)) (_ (put-cstr-go s1 "-u" 0))
+         (_ (put-cstr-go s2 "LD_PRELOAD" 0)) (_ (put-cstr-go s3 bin-path 0))
+         (_ (d/write-u64 argv 0 s0)) (_ (d/write-u64 argv 8 s1))
+         (_ (d/write-u64 argv 16 s2)) (_ (d/write-u64 argv 24 s3)) (_ (d/write-u64 argv 32 0))
+         (pid (d/d-fork)))
+    (cond
+      ((fx< pid 0)
+       (progn (d/d-free argv) (d/d-free s0) (d/d-free s1) (d/d-free s2) (d/d-free s3) (error "fork failed")))
+      ((fx= pid 0)
+       (progn (d/d-dup2 in-r 0) (d/d-dup2 out-w 1)
+              (d/d-close in-r) (d/d-close in-w) (d/d-close out-r) (d/d-close out-w)
+              (d/d-execv "/usr/bin/env" argv) (d/d-exit 127) (make-worker 0 0 0 0)))
+      (t (progn (d/d-close in-r) (d/d-close out-w)
+                (d/d-free argv) (d/d-free s0) (d/d-free s1) (d/d-free s2) (d/d-free s3)
+                (make-worker pid in-w out-r (d/d-calloc 4096 1)))))))
+
+(def- poll-fd ((fd i64) (pfd i64) (events i64) (timeout-ms i64)) -> i64 !ffi
+  (progn (d/write-i32 pfd 0 fd) (d/write-i32 pfd 4 events) (d/d-poll pfd 1 timeout-ms)))
+
+(def- write-all-go ((w Worker) (fd i64) (buf i64) (off i64) (rem i64) (deadline-ns i64)) -> i64 !ffi
+  (if (fx<= rem 0) 0
+    (let* ((now (d/d-mono-ns (fx+ (worker-rbuf w) 128)))
+           (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+      (if (fx<= rem-ms 0)
+        (progn (kill-worker! w) (error "worker pipe write timeout"))
+        (let ((pr (poll-fd fd (fx+ (worker-rbuf w) 64) 4 rem-ms)))
+          (if (fx<= pr 0)
+            (progn (kill-worker! w) (error "worker pipe write poll timeout/error"))
+            (let ((n (d/d-write fd (fx+ buf off) rem)))
+              (if (fx<= n 0) (progn (kill-worker! w) (error "worker pipe write failed"))
+                (write-all-go w fd buf (fx+ off n) (fx- rem n) deadline-ns)))))))))
+
+(def- copy-str-to-buf ((buf i64) (src str) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 buf i (byte src i)) (copy-str-to-buf buf src (fx+ i 1) n))))
+
+;; Monotonic wall-clock deadline (600s TOTAL per response, never resets per byte!) + 4 MiB line cap
+(def- read-line-go ((fd i64) (rbuf i64) (deadline-ns i64) (sb any) (cnt i64)) -> str !ffi
+  (if (fx>= cnt 4194304) ""
+    (let* ((now (d/d-mono-ns (fx+ rbuf 128)))
+           (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+      (if (fx<= rem-ms 0) ""
+        (let ((pr (poll-fd fd (fx+ rbuf 64) 1 rem-ms)))
+          (if (fx<= pr 0) ""
+            (let ((n (d/d-read fd rbuf 1)))
+              (cond
+                ((fx<= n 0) (strbuf-to-str sb))
+                ((fx= (ffi-read-u8 rbuf 0) 10) (strbuf-to-str sb))
+                (t (read-line-go fd rbuf deadline-ns (strbuf-push-byte! sb (ffi-read-u8 rbuf 0)) (fx+ cnt 1)))))))))))
+
+(def- read-json-line ((w Worker) (deadline-ns i64)) -> str !ffi
+  (let ((ln (read-line-go (worker-rfd w) (worker-rbuf w) deadline-ns (strbuf-new 256) 0)))
+    (cond
+      ((equal ln "") (progn (kill-worker! w) (error "worker EOF or 600s wall-clock timeout while reading JSON response")))
+      ((s/starts-with ln "{") ln)
+      (t (read-json-line w deadline-ns)))))
+
+(def- worker-rpc ((w Worker) (payload str)) -> any (!io !ffi)
+  (let* ((msg (cat payload "\n")) (n (len msg))
+         (buf (d/d-calloc (fx+ n 1) 1))
+         (_ (copy-str-to-buf buf msg 0 n))
+         (t0 (d/d-mono-ns (fx+ (worker-rbuf w) 128)))
+         (_ (write-all-go w (worker-wfd w) buf 0 n (fx+ t0 60000000000)))
+         (_ (d/d-free buf))
+         (resp-s (read-json-line w (fx+ t0 600000000000)))
+         (dec (sj/decode resp-s)))
+    (if (eq (car dec) 'ok) (cdr dec) (progn (kill-worker! w) (error (cat "worker JSON decode error: " resp-s))))))
+
+(def- kill-worker! ((w Worker)) -> i64 !ffi
+  (let ((st (d/d-calloc 8 1)))
+    (d/d-close (worker-wfd w)) (d/d-close (worker-rfd w)) (d/d-free (worker-rbuf w))
+    (d/d-kill (worker-pid w) 15) (d/d-kill (worker-pid w) 9) (d/d-waitpid (worker-pid w) st 0) (d/d-free st) 0))
+
+;; ---------------------------------------------------------------------------
+;; Worst-Case O(n) Deterministic BFPRT Selection on Zero-GC C f64 Arrays
+;; ---------------------------------------------------------------------------
+(def- f64-at ((p i64) (i i64)) -> f64 !ffi (ffi-read-f64 p (fx* i 8)))
+(def- f64-set! ((p i64) (i i64) (x f64)) -> i64 !ffi (progn (ffi-write-f64 p (fx* i 8) x) 0))
+
+(def- v-swap! ((v i64) (i i64) (j i64)) -> i64 !ffi
+  (let ((t0 (f64-at v i))) (f64-set! v i (f64-at v j)) (f64-set! v j t0) 0))
+
+(def- ins-shift! ((v i64) (lo i64) (j i64) (x f64)) -> i64 !ffi
+  (if (or (fx< j lo) (f64<= (f64-at v j) x)) (f64-set! v (fx+ j 1) x)
+    (progn (f64-set! v (fx+ j 1) (f64-at v j)) (ins-shift! v lo (fx- j 1) x))))
+
+(def- ins-sort-sub! ((v i64) (lo i64) (hi i64) (i i64)) -> i64 !ffi
+  (if (fx> i hi) 0
+    (progn (ins-shift! v lo (fx- i 1) (f64-at v i)) (ins-sort-sub! v lo hi (fx+ i 1)))))
+
+(def- part3-go ((v i64) (piv f64) (lt i64) (i i64) (gt i64)) -> (vec i64) !ffi
+  (if (fx> i gt) (vec lt gt)
+    (let ((x (f64-at v i)))
+      (cond
+        ((f64< x piv) (progn (v-swap! v lt i) (part3-go v piv (fx+ lt 1) (fx+ i 1) gt)))
+        ((f64> x piv) (progn (v-swap! v i gt) (part3-go v piv lt i (fx- gt 1))))
+        (t (part3-go v piv lt (fx+ i 1) gt))))))
+
+(def- bfprt-med-go ((v i64) (lo i64) (hi i64) (g i64) (ng i64)) -> i64 !ffi
+  (if (fx>= g ng) 0
+    (let* ((a (fx+ lo (fx* g 5)))
+           (b (let ((b0 (fx+ a 4))) (if (fx> b0 hi) hi b0)))
+           (_ (ins-sort-sub! v a b (fx+ a 1)))
+           (mid (fx+ a (fx/ (fx- b a) 2))))
+      (v-swap! v (fx+ lo g) mid)
+      (bfprt-med-go v lo hi (fx+ g 1) ng))))
+
+(def- bfprt-select! ((v i64) (lo i64) (hi i64) (k i64)) -> f64 !ffi
+  (if (fx<= (fx- hi lo) 10)
+    (progn (ins-sort-sub! v lo hi (fx+ lo 1)) (f64-at v k))
+    (let* ((n (fx+ (fx- hi lo) 1))
+           (ng (fx/ (fx+ n 4) 5))
+           (_ (bfprt-med-go v lo hi 0 ng))
+           (piv (bfprt-select! v lo (fx+ lo (fx- ng 1)) (fx+ lo (fx/ ng 2))))
+           (p3 (part3-go v piv lo lo hi))
+           (lt (at p3 0)) (gt (at p3 1)))
+      (cond
+        ((fx< k lt) (bfprt-select! v lo (fx- lt 1) k))
+        ((fx> k gt) (bfprt-select! v (fx+ gt 1) hi k))
+        (t piv)))))
+
+;; Mulberry32 PRNG (full 32-bit avalanche, zero low-bit dependence) + unbiased Lemire index mapping.
+(def- smx-next ((s i64)) -> (vec i64)
+  (let* ((s1 (fxand (fx+ s 1831565813) 4294967295))
+         (z1 (fxand (fx* (fxxor s1 (fxshr s1 15)) (fxor s1 1)) 4294967295))
+         (z2 (fxand (fxxor z1 (fx+ z1 (fxand (fx* (fxxor z1 (fxshr z1 7)) (fxor z1 61)) 4294967295))) 4294967295))
+         (out (fxand (fxxor z2 (fxshr z2 14)) 4294967295)))
+    (vec out s1)))
+
+(def- lcg-next ((s i64)) -> i64
+  (fxand (fx+ (fx* (fxand s 2147483647) 1103515245) 12345) 2147483647))
+
+(def- boot-one-draw ((lrs (vec f64)) (nb i64) (i i64) (rng i64) (sum f64)) -> (vec any) !ffi
+  (if (fx>= i nb) (vec (d/d-exp (f64/ sum (f64 nb))) rng)
+    (let* ((r (smx-next rng)) (idx (fxshr (fx* (at r 0) nb) 32)))
+      (boot-one-draw lrs nb (fx+ i 1) (at r 1) (f64+ sum (at lrs idx))))))
+
+(def- boot-fill! ((lrs (vec f64)) (nb i64) (draws i64) (d-i i64) (n-boot i64) (rng i64)) -> i64 !ffi
+  (if (fx>= d-i n-boot) 0
+    (let ((r (boot-one-draw lrs nb 0 rng 0.0)))
+      (f64-set! draws d-i (at r 0))
+      (boot-fill! lrs nb draws (fx+ d-i 1) n-boot (at r 1)))))
+
+(def- vec-to-cbuf! ((v (vec f64)) (p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f64-set! p i (at v i)) (vec-to-cbuf! v p (fx+ i 1) n))))
+
+(def- vec-median ((v (vec f64)) (n i64)) -> f64 !ffi
+  (let* ((p (d/d-calloc (fx* n 8) 1)) (_ (vec-to-cbuf! v p 0 n))
+         (m (bfprt-select! p 0 (fx- n 1) (fx/ n 2))) (_ (d/d-free p)))
+    m))
+
+(def- compute-ci-rank ((draws i64) (n-boot i64) (alpha-adj f64)) -> (vec f64) !ffi
+  (let* ((tmp (d/d-calloc (fx* n-boot 8) 1))
+         (_ (d/d-memcpy tmp draws (fx* n-boot 8)))
+         (p-lo (f64/ alpha-adj 2.0))
+         (idx-lo (int (f64* p-lo (f64 (fx- n-boot 1)))))
+         (idx-hi (fx- (fx- n-boot 1) idx-lo))
+         (lo (bfprt-select! tmp 0 (fx- n-boot 1) idx-lo))
+         (hi (bfprt-select! tmp 0 (fx- n-boot 1) idx-hi))
+         (_ (d/d-free tmp)))
+    (vec lo hi)))
+
+;; ---------------------------------------------------------------------------
+;; Gate N Magnitude-Aware Parity + Per-Row Margin-Aware Argmax (STRICT < 0.02!)
+;; ---------------------------------------------------------------------------
+(def- read-f32-file ((path str) (nbytes i64)) -> i64 (!io !fs-ro !ffi)
+  (let* ((raw (read-file path))
+         (_ (assert! "PARITY-BYTES" (fx= (len raw) nbytes) (cat "byte mismatch on " path ": got=" (str (len raw)) " exp=" (str nbytes))))
+         (buf (d/d-calloc nbytes 1)))
+    (copy-str-to-buf buf raw 0 nbytes) buf))
+
+(def- gate-n-row-go ((h-aln i64) (h-ref i64) (base i64) (j i64) (vsz i64)
+                     (dot f64) (na f64) (nb f64) (ed f64) (ma f64) (mr f64)
+                     (am-a i64) (mv-a f64) (am-r i64) (mv-r f64) (nf i64)) -> (vec any) !ffi
+  (if (fx>= j vsz)
+    (let* ((ref-at-aln (d/read-f32 h-ref (fx* (fx+ base am-a) 4)))
+           (tie-margin (f64- mv-r ref-at-aln))
+           (am-ok (or (fx= am-a am-r) (f64< tie-margin 0.02))))
+      (vec dot na nb ed ma mr am-a am-r tie-margin nf am-ok))
+    (let* ((idx (fx+ base j))
+           (raw-a (ffi-read-u16 h-aln (fx* idx 2)))
+           (raw-b (d/read-i32 h-ref (fx* idx 4)))
+           (a (bf16->f64 raw-a)) (b (d/read-f32 h-ref (fx* idx 4)))
+           (nf1 (if (or (fx= (fxand raw-a 32640) 32640) (fx= (fxand raw-b 2139095040) 2139095040)) (fx+ nf 1) nf))
+           (df (f64- a b))
+           (am-a1 (if (f64> a mv-a) j am-a)) (mv-a1 (if (f64> a mv-a) a mv-a))
+           (am-r1 (if (f64> b mv-r) j am-r)) (mv-r1 (if (f64> b mv-r) b mv-r)))
+      (gate-n-row-go h-aln h-ref base (fx+ j 1) vsz (f64+ dot (f64* a b)) (f64+ na (f64* a a))
+                     (f64+ nb (f64* b b)) (f64+ ed (f64* df df)) (f64-max ma (f64-abs df))
+                     (f64-max mr (f64-abs b)) am-a1 mv-a1 am-r1 mv-r1 nf1))))
+
+(def- gate-n-batch-go ((h-aln i64) (h-ref i64) (r i64) (b i64) (vsz i64)
+                       (dot f64) (na f64) (nb f64) (ed f64) (ma f64) (mr f64)
+                       (am-ok-all bool) (max-mg f64) (nf i64) (la i64) (lr i64)) -> (vec any) !ffi
+  (if (fx>= r b)
+    (let* ((rn (d/d-sqrt nb)) (an (d/d-sqrt na))
+           (rel (if (f64> rn 1e-6) (f64/ (d/d-sqrt ed) rn) ma))
+           (cos (if (and (f64> rn 1e-6) (f64> an 1e-6)) (f64/ dot (f64* an rn)) 1.0))
+           (ma-lim (if (f64< rn 1e-6) 1e-4 (f64-max 0.05 (f64* 0.05 mr))))
+           (ok (and (fx= nf 0) (f64>= cos 0.998) (f64<= rel 0.05) (f64<= ma ma-lim) am-ok-all)))
+      (vec ok cos rel ma la lr max-mg nf))
+    (let* ((rr (gate-n-row-go h-aln h-ref (fx* r vsz) 0 vsz dot na nb ed ma mr 0 -1e30 0 -1e30 nf))
+           (mg (at rr 8)))
+      (gate-n-batch-go h-aln h-ref (fx+ r 1) b vsz (at rr 0) (at rr 1) (at rr 2) (at rr 3) (at rr 4) (at rr 5)
+                       (and am-ok-all (at rr 10)) (if (f64> mg max-mg) mg max-mg) (at rr 9) (at rr 6) (at rr 7)))))
+
+(def- gate-n-mid-go ((h-aln i64) (h-ref i64) (i i64) (n i64) (dot f64) (na f64) (nb f64) (ed f64) (nf i64)) -> (vec any) !ffi
+  (if (fx>= i n)
+    (let* ((rn (d/d-sqrt nb)) (an (d/d-sqrt na))
+           (rel (if (f64> rn 1e-6) (f64/ (d/d-sqrt ed) rn) (d/d-sqrt ed)))
+           (cos (if (and (f64> rn 1e-6) (f64> an 1e-6)) (f64/ dot (f64* an rn)) 1.0))
+           (ok (and (fx= nf 0) (f64>= cos 0.9995) (f64<= rel 0.01))))
+      (vec ok cos rel nf))
+    (let* ((raw-a (ffi-read-u16 h-aln (fx* i 2)))
+           (raw-b (d/read-i32 h-ref (fx* i 4)))
+           (a (bf16->f64 raw-a)) (b (d/read-f32 h-ref (fx* i 4)))
+           (nf1 (if (or (fx= (fxand raw-a 32640) 32640) (fx= (fxand raw-b 2139095040) 2139095040)) (fx+ nf 1) nf))
+           (df (f64- a b)))
+      (gate-n-mid-go h-aln h-ref (fx+ i 1) n (f64+ dot (f64* a b)) (f64+ na (f64* a a)) (f64+ nb (f64* b b)) (f64+ ed (f64* df df)) nf1))))
+
+(def- row-argmax-bf16 ((h-aln i64) (base i64) (i i64) (n i64) (bv f64) (bi i64)) -> i64 !ffi
+  (if (fx>= i n) bi
+    (let ((v (bf16->f64 (ffi-read-u16 h-aln (fx* (fx+ base i) 2)))))
+      (if (f64> v bv) (row-argmax-bf16 h-aln base (fx+ i 1) n v i) (row-argmax-bf16 h-aln base (fx+ i 1) n bv bi)))))
+
+(def- row-argmax-f32 ((h-ref i64) (base i64) (i i64) (n i64) (bv f64) (bi i64)) -> i64 !ffi
+  (if (fx>= i n) bi
+    (let ((v (d/read-f32 h-ref (fx* (fx+ base i) 4))))
+      (if (f64> v bv) (row-argmax-f32 h-ref base (fx+ i 1) n v i) (row-argmax-f32 h-ref base (fx+ i 1) n bv bi)))))
+
+(def- chk-dev-ids-row ((h-aln i64) (h-ids i64) (pt-row (vec any)) (h-ref i64) (si i64) (r i64) (b i64) (vsz i64)) -> bool !ffi
+  (if (fx>= r b) t
+    (let* ((ai (d/read-i32 h-ids (fx* (fx+ (fx* si b) r) 4)))
+           (pi (if (fx< r (len pt-row)) (int (at pt-row r)) -1))
+           (base (fx* r vsz))
+           (aa (row-argmax-bf16 h-aln base 0 vsz -1e38 -1))
+           (pa (row-argmax-f32 h-ref base 0 vsz -1e38 -1))
+           (a-ok (if (and (fx>= ai 0) (fx< ai vsz) (fx>= aa 0) (fx< aa vsz))
+                   (or (fx= ai aa) (f64<= (f64-abs (f64- (bf16->f64 (ffi-read-u16 h-aln (fx* (fx+ base aa) 2)))
+                                                         (bf16->f64 (ffi-read-u16 h-aln (fx* (fx+ base ai) 2))))) 1e-4))
+                   nil))
+           (p-ok (if (and (fx>= pi 0) (fx< pi vsz) (fx>= pa 0) (fx< pa vsz))
+                   (or (fx= pi pa) (f64<= (f64-abs (f64- (d/read-f32 h-ref (fx* (fx+ base pa) 4))
+                                                         (d/read-f32 h-ref (fx* (fx+ base pi) 4)))) 1e-4))
+                   nil))
+           (ok (if (and a-ok p-ok)
+                 (or (fx= ai pi)
+                     (f64< (f64-abs (f64- (d/read-f32 h-ref (fx* (fx+ base pi) 4))
+                                          (d/read-f32 h-ref (fx* (fx+ base ai) 4)))) 0.02))
+                 nil)))
+      (if ok (chk-dev-ids-row h-aln h-ids pt-row h-ref si (fx+ r 1) b vsz) nil))))
+
+;; Self-test proving chk-dev-ids-row rejects malformed IDs (-1, >=V) and non-finite rows without OOB host reads.
+(def- run-gate-n-self-test () -> i64 (!io !ffi)
+  (let* ((vsz 8)
+         (h-aln (d/d-calloc (fx* vsz 2) 1))
+         (h-ref (d/d-calloc (fx* vsz 4) 1))
+         (h-ids (d/d-calloc 4 1))
+         (_ (d/write-i32 h-ids 0 -1))
+         (r-neg (chk-dev-ids-row h-aln h-ids (vec 0) h-ref 0 0 1 vsz))
+         (_ (d/write-i32 h-ids 0 vsz))
+         (r-oob (chk-dev-ids-row h-aln h-ids (vec 0) h-ref 0 0 1 vsz))
+         (_ (d/write-i32 h-ids 0 0))
+         (r-pt-neg (chk-dev-ids-row h-aln h-ids (vec -1) h-ref 0 0 1 vsz))
+         (r-pt-oob (chk-dev-ids-row h-aln h-ids (vec vsz) h-ref 0 0 1 vsz))
+         ;; All-NaN row in h-ref (0x7FC00000 = 2143289344) -> row-argmax-f32 returns -1, gate-n-batch-go flags nf > 0.
+         (_ (d/write-i32 h-ref 0 2143289344))
+         (gn-nf (gate-n-batch-go h-aln h-ref 0 1 vsz 0.0 0.0 0.0 0.0 0.0 0.0 t 0.0 0 0 0))
+         (_ (d/d-free h-aln)) (_ (d/d-free h-ref)) (_ (d/d-free h-ids)))
+    (assert! "GN-SELF-NEG" (not r-neg) "negative Alien ID accepted")
+    (assert! "GN-SELF-OOB" (not r-oob) "OOB Alien ID accepted")
+    (assert! "GN-SELF-PNEG" (not r-pt-neg) "negative PT ID accepted")
+    (assert! "GN-SELF-POOB" (not r-pt-oob) "OOB PT ID accepted")
+    (assert! "GN-SELF-NAN" (and (not (at gn-nf 0)) (fx> (at gn-nf 7) 0)) "NaN row accepted")
+    (print "GATE_N_SELF_TEST_OK") 0))
+
+;; ---------------------------------------------------------------------------
+;; Fail-Closed Single-Record 4-Way Provenance Join ([BUILD], gate=S, gate=M, gate=R)
+;; ---------------------------------------------------------------------------
+(def- count-pfx-lines ((lines (list str)) (pfx str) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (count-pfx-lines (cdr lines) pfx (if (s/starts-with (car lines) pfx) (cons (car lines) acc) acc))))
+
+(def- kv-get ((line str) (key str)) -> str
+  (let* ((needle (cat " " key "="))
+         (ps (s/split-str line needle)))
+    (if (not (fx= (len ps) 2)) ""
+      (at (s/split-str (at ps 1) " ") 0))))
+
+(def- is-hex-go ((x str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((c (byte x i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+        (is-hex-go x (fx+ i 1) n) nil))))
+
+(def- is-hex-len ((x str) (n i64)) -> bool (and (fx= (len x) n) (is-hex-go x 0 n)))
+
+(def- file-sha256-opt ((path str)) -> str (!io !fs-ro)
+  (if (equal path "") "" (cr/sha256-hex (read-file path))))
+
+(def- find-mapped-lib-go ((lines (list str)) (needle str)) -> str
+  (if (null lines) ""
+    (let ((ln (car lines)))
+      (if (s/contains ln needle)
+        (let ((idx (s/index-of ln "/")))
+          (if (fx>= idx 0) (s/trim (sub ln idx (len ln))) ""))
+        (find-mapped-lib-go (cdr lines) needle)))))
+
+(def- gpu-name-norm ((g str)) -> str (s/replace-all g " " "_"))
+
+(def- realpath-opt ((path str)) -> str (!io !exec)
+  (if (equal path "") ""
+    (let ((r (sh/exec-cmd (list "readlink" "-f" path) nil)))
+      (if (fx= (at r 0) 0) (s/trim (at r 1)) path))))
+
+(def- verify-4way-provenance ((e bm/Eng) (build-log str) (gs-log str) (gm-log str) (gr-log str)
+                              (exp-base str) (worker-src str) (gz-so str) (w-live-sha str) (req-same-uuid bool)) -> (vec any) (!io !fs-ro !exec)
+  (if (or (equal build-log "") (equal gs-log "") (equal gm-log "") (equal gr-log "") (not (is-hex-len exp-base 40)))
+    (vec nil "provenance_logs_or_base_omitted" nil "" "" "" "" "" "" "" 1 "unverified")
+    (let* ((b-txt (read-file build-log)) (s-txt (read-file gs-log)) (m-txt (read-file gm-log)) (r-txt (read-file gr-log))
+           (bl (count-pfx-lines (s/split-lines b-txt) "[BUILD] " nil))
+           (sl (count-pfx-lines (s/split-lines s-txt) "[PROVENANCE] gate=S " nil))
+           (ml (count-pfx-lines (s/split-lines m-txt) "[PROVENANCE] gate=M " nil))
+           (rl (count-pfx-lines (s/split-lines r-txt) "[PROVENANCE] gate=R " nil))
+           (mk-ok (and (s/contains s-txt "P1B_FRONTIER_PTXAS_OK")
+                       (s/contains m-txt "P1B_FRONTIER_SANITIZERS_4X_OK")
+                       (s/contains r-txt "P1B_FRONTIER_GATE_R_OK"))))
+      (if (not (and mk-ok (fx= (len bl) 1) (fx= (len sl) 1) (fx= (len ml) 1) (fx= (len rl) 1)))
+        (vec nil (cat "record_count_or_marker_invalid: B=" (str (len bl)) " S=" (str (len sl)) " M=" (str (len ml)) " R=" (str (len rl))) nil "" "" "" "" "" "" "" 1 "unverified")
+        (let* ((b0 (car bl)) (s0 (car sl)) (m0 (car ml)) (r0 (car rl))
+               (c-b (kv-get b0 "commit")) (c-s (kv-get s0 "commit")) (c-m (kv-get m0 "commit")) (c-r (kv-get r0 "commit"))
+               (t-b (kv-get b0 "tree_sha256")) (t-s (kv-get s0 "tree_sha256")) (t-m (kv-get m0 "tree_sha256")) (t-r (kv-get r0 "tree_sha256"))
+               (comp-sha (kv-get b0 "compiler_sha256")) (c12v (kv-get b0 "cuda12_ver")) (c13v (kv-get b0 "cuda13_ver"))
+               (bc-ok (and (is-hex-len comp-sha 64) (not (equal c12v "")) (not (equal c13v ""))))
+               (d-ok (and (equal (kv-get b0 "dirty") "0") (equal (kv-get s0 "dirty") "0")
+                          (equal (kv-get m0 "dirty") "0") (equal (kv-get r0 "dirty") "0")))
+               (p-live (bm/eng-ptx-sha e))
+               (p-ok (and (is-hex-len p-live 64) (equal (kv-get b0 "ptx_sha256") p-live)
+                          (equal (kv-get s0 "ptx_sha256") p-live) (equal (kv-get m0 "ptx_sha256") p-live)))
+               ;; Join disk worker SHA-256, LIVE worker INFO SHA-256, [BUILD], and gate=S!
+               (w-disk (file-sha256-opt worker-src))
+               (w-ok (and (is-hex-len w-disk 64) (equal w-disk w-live-sha)
+                          (equal (kv-get b0 "worker_sha256") w-disk) (equal (kv-get s0 "worker_sha256") w-disk)))
+               (cb-b (kv-get b0 "cert_bin_sha256")) (cb-m (kv-get m0 "cert_bin_sha256"))
+               (cert-ok (and (is-hex-len cb-b 64) (equal cb-b cb-m)))
+               (self-sha (cr/sha256-hex (read-file "/proc/self/exe")))
+               (h-ok (and (is-hex-len self-sha 64) (equal (kv-get b0 "harness_bin_sha256") self-sha)))
+               ;; Verify ACTUAL loaded libgate_z_vlm.so realpath & SHA-256 in /proc/self/maps matches [BUILD] AND --gate-z-so!
+               (gz-map (find-mapped-lib-go (s/split-lines (read-file "/proc/self/maps")) "libgate_z_vlm.so"))
+               (gz-live (file-sha256-opt gz-map))
+               (gz-disk (file-sha256-opt gz-so))
+               (gz-b (kv-get b0 "gate_z_so_sha256"))
+               (gz-ok (and (not (equal gz-map "")) (equal (realpath-opt gz-map) (realpath-opt gz-so))
+                           (is-hex-len gz-live 64) (equal gz-b gz-live) (equal gz-disk gz-live)))
+               (s-ok (and (equal (kv-get s0 "dual_ptxas") "1") (equal (kv-get s0 "targets") "sm_80,sm_90,sm_90a")))
+               (arch-live (if (bm/eng-is-hopper e) "sm_90a" "sm_80"))
+               (vram-mb-live (str (fx/ (bm/eng-tot-vram e) 1048576)))
+               (same-uuid (equal (kv-get m0 "gpu_uuid") (bm/eng-gpu-uuid e)))
+               (gpu-ok (and (equal (kv-get m0 "arch") arch-live)
+                            (equal (kv-get m0 "gpu") (gpu-name-norm (bm/eng-gpu-name e)))
+                            (equal (kv-get m0 "driver_ver") (str (bm/eng-drv-ver e)))
+                            (equal (kv-get m0 "sm_count") (str (bm/eng-sm-cnt e)))
+                            (equal (kv-get m0 "bus_bits") (str (bm/eng-bus-w e)))
+                            (equal (kv-get m0 "total_vram_mb") vram-mb-live)
+                            (equal (kv-get m0 "sanitizers") "4x")
+                            (or (not req-same-uuid) same-uuid)))
+               (r-ok (and (equal (kv-get r0 "pure_aln_gpu_ok") "1") (equal (kv-get r0 "base_ref") exp-base)))
+               (c-ok (and (is-hex-len c-b 40) (equal c-b c-s) (equal c-b c-m) (equal c-b c-r)))
+               (t-ok (and (is-hex-len t-b 64) (equal t-b t-s) (equal t-b t-m) (equal t-b t-r)))
+               (all-ok (and bc-ok d-ok p-ok w-ok cert-ok h-ok gz-ok s-ok gpu-ok r-ok c-ok t-ok)))
+          (vec all-ok (if all-ok "verified" (cat "join_fail bc=" (str bc-ok) " d=" (str d-ok) " p=" (str p-ok) " w=" (str w-ok)
+                                                 " c=" (str cert-ok) " h=" (str h-ok) " gz=" (str gz-ok)
+                                                 " s=" (str s-ok) " g=" (str gpu-ok) " r=" (str r-ok)))
+               same-uuid w-disk c-b t-b comp-sha c12v c13v exp-base (if d-ok 0 1) (if gpu-ok "4x_unmasked_0_0" "unverified")))))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic Teacher-Forced Token Schedule + Alien Timed Cut (with Gate Z)
+;; ---------------------------------------------------------------------------
+(def- gen-tok-go ((i i64) (n i64) (vsz i64) (seed i64) (buf i64) (sb any)) -> str !ffi
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! sb "]"))
+    (let* ((r (lcg-next seed))
+           (tok (fxmod (fxshr r 7) vsz))
+           (_ (d/write-i32 buf (fx* i 4) tok))
+           (sb1 (if (fx= i 0) sb (strbuf-push-str! sb ","))))
+      (gen-tok-go (fx+ i 1) n vsz r buf (strbuf-push-str! sb1 (str tok))))))
+
+(def- gen-tokens! ((e bm/Eng) (sw bm/SWork) (vsz i64) (seed i64)) -> str !ffi
+  (let* ((n (if (fx> (bm/swork-s sw) 1) (fx* (bm/swork-b sw) (bm/swork-s sw))
+              (fx* (bm/swork-steps sw) (fx* (bm/swork-b sw) (bm/swork-s sw)))))
+         (hb (d/d-calloc (fx* n 4) 1))
+         (js (gen-tok-go 0 n vsz seed hb (strbuf-push-str! (strbuf-new (fx* n 8)) "[")))
+         (_ (d/cu-ok! "htok" (d/cu-htod (bm/swork-toks sw) hb (fx* n 4))))
+         (_ (d/d-free hb)))
+    js))
+
+(def- check-sfin-all ((buf i64) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx= (d/read-i32 buf (fx* i 4)) 1) (check-sfin-all buf (fx+ i 1) n))
+    (t nil)))
+
+;; Runs ONE timed Alien cut with exact per-cut order:
+;; (1) in-place state restore -> (2) 256 MiB L2 flush -> (3) sync -> arm Gate Z & sample free VRAM ->
+;; (4) ev0 -> (5) K steps (captured CUDAGraph or direct prefill) -> (6) ev1 -> (7) sync ->
+;; disarm Gate Z & check hook_sum==0 + free_vram_delta==0 -> (8) post-bracket full step_finite[0..K-1] scan!
+(def- run-direct-steps! ((e bm/Eng) (sl bm/Slab) (sw bm/SWork) (si i64) (steps i64)) -> i64 !ffi
+  (if (fx>= si steps) 0 (progn (bm/swork-run-step! e sl sw si) (run-direct-steps! e sl sw (fx+ si 1) steps))))
+
+(def- run-alien-cut! ((e bm/Eng) (sl bm/Slab) (sw bm/SWork) (salt i64) (use-gz bool)) -> (vec any) !ffi
+  (let* ((st (bm/eng-st e)) (sc (bm/eng-sc e)) (steps (bm/swork-steps sw))
+         (_ (bm/swork-reset! e sw))
+         (_ (bm/eng-l2-flush! e salt))
+         (_ (d/cu-ok! "sync_pre" (d/cu-st-sync st)))
+         (_ (d/cu-ok! "ctx_pre" (d/cu-ctx-sync)))
+         (ev0 (progn (d/cu-ok! "ev0" (d/cu-ev-new sc 0)) (d/read-u64 sc 0)))
+         (ev1 (progn (d/cu-ok! "ev1" (d/cu-ev-new sc 0)) (d/read-u64 sc 0)))
+         (fr0 (bm/eng-record-min-free! e))
+         (hk8 (d/d-calloc 64 1))
+         (_ (if use-gz (gz/gz-arm 1) 0))
+         (hk0 (if use-gz (gz/gz-hook-sum hk8) 0))
+         (t0 (d/d-mono-ns sc))
+         (_ (d/cu-ok! "rec0" (d/cu-ev-rec ev0 st)))
+         (_ (if (not (fx= (bm/swork-cg-exec sw) 0))
+              (bm/swork-replay-graph! e sw)
+              (run-direct-steps! e sl sw 0 steps)))
+         (_ (d/cu-ok! "rec1" (d/cu-ev-rec ev1 st)))
+         (_ (d/cu-ok! "sync_post" (d/cu-st-sync st)))
+         (_ (d/cu-ok! "ctx_post" (d/cu-ctx-sync)))
+         (t1 (d/d-mono-ns sc))
+         (hk1 (if use-gz (gz/gz-hook-sum hk8) 0))
+         (_ (if use-gz (gz/gz-arm 0) 0))
+         (fr1 (bm/eng-record-min-free! e))
+         (gpu-ms (d/drv-elapsed-ms ev0 ev1))
+         (wall-ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+         (_ (d/cu-ev-del ev0)) (_ (d/cu-ev-del ev1)) (_ (d/d-free hk8))
+         ;; Post-bracket step_finite[0..K-1] scan
+         (hsf (d/d-calloc (fx* steps 4) 1))
+         (_ (d/cu-ok! "dtoh_sf" (d/cu-dtoh hsf (bm/swork-sfin sw) (fx* steps 4))))
+         (fin-ok (check-sfin-all hsf 0 steps))
+         (_ (d/d-free hsf))
+         (gz-ok (and (fx= (fx- hk1 hk0) 0) (fx= (fx- fr1 fr0) 0) (fx= (bm/eng-vram-err e) 0))))
+    (vec gpu-ms wall-ms fin-ok gz-ok (fx- hk1 hk0) (fx- fr1 fr0))))
+
+;; Warmup helper (3 untimed cuts per arm)
+(def- warmup-loop! ((e bm/Eng) (sl bm/Slab) (sw bm/SWork) (w Worker) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n) 0
+    (progn
+      (run-alien-cut! e sl sw (fx+ 9000 i) nil)
+      (worker-rpc w "{\"cmd\":\"RUN_CUT\"}")
+      (warmup-loop! e sl sw w (fx+ i 1) n))))
+
+;; Seeded balanced 10 ABBA + 10 BAAB permutation (Fisher-Yates with LCG seed)
+(def- mk-sched-go ((i i64) (n-blk i64) (half i64) (acc (vec i64))) -> (vec i64)
+  (if (fx>= i n-blk) acc (mk-sched-go (fx+ i 1) n-blk half (vec-push acc (if (fx< i half) 1 0)))))
+
+(def- shf-sched-go ((v (vec i64)) (i i64) (s i64)) -> (vec i64)
+  (if (fx<= i 0) v
+    (let* ((r (lcg-next s)) (j (fxmod (fxshr r 7) (fx+ i 1)))
+           (ti (at v i)) (tj (at v j)))
+      (shf-sched-go (vec-set (vec-set v i tj) j ti) (fx- i 1) r))))
+
+(def- build-abba-sched ((n-blk i64) (seed i64)) -> (vec i64)
+  (shf-sched-go (mk-sched-go 0 n-blk (fx/ n-blk 2) (vec)) (fx- n-blk 1) seed))
+
+(def- vec-f64->json ((v (vec f64)) (i i64) (n i64) (sb any)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! sb "]"))
+    (let ((sb1 (if (fx= i 0) sb (strbuf-push-str! sb ","))))
+      (vec-f64->json v (fx+ i 1) n (strbuf-push-str! sb1 (str (at v i)))))))
+
+;; Paired 20-block seeded ABBA/BAAB loop returning (vec block-ratios alien-meds pt-meds valid-all max-pt-res)
+(def- abba-blocks-go ((e bm/Eng) (sl bm/Slab) (sw bm/SWork) (w Worker) (use-gz bool) (sched (vec i64))
+                      (b-i i64) (n-blk i64) (lrs (vec f64)) (a-ms (vec f64)) (p-ms (vec f64)) (ok-all bool) (mx-res i64)) -> (vec any) (!io !ffi)
+  (if (fx>= b-i n-blk) (vec lrs a-ms p-ms ok-all mx-res)
+    (let* ((is-abba (fx= (at sched b-i) 1))
+           (salt0 (fx+ 10000 (fx* b-i 4)))
+           (c1 (if is-abba (run-alien-cut! e sl sw salt0 use-gz) (worker-rpc w "{\"cmd\":\"RUN_CUT\"}")))
+           (c2 (if is-abba (worker-rpc w "{\"cmd\":\"RUN_CUT\"}") (run-alien-cut! e sl sw (fx+ salt0 1) use-gz)))
+           (c3 (if is-abba (worker-rpc w "{\"cmd\":\"RUN_CUT\"}") (run-alien-cut! e sl sw (fx+ salt0 2) use-gz)))
+           (c4 (if is-abba (run-alien-cut! e sl sw (fx+ salt0 3) use-gz) (worker-rpc w "{\"cmd\":\"RUN_CUT\"}")))
+           (a1 (if is-abba c1 c2)) (a2 (if is-abba c4 c3))
+           (p1 (if is-abba c2 c1)) (p2 (if is-abba c3 c4))
+           (am1 (at a1 0)) (am2 (at a2 0))
+           (pm1 (sj/jget-f64 p1 "gpu_ms" -1.0)) (pm2 (sj/jget-f64 p2 "gpu_ms" -1.0))
+           (r1 (sj/jget-int p1 "max_reserved_bytes" 0)) (r2 (sj/jget-int p2 "max_reserved_bytes" 0))
+           (mx1 (if (fx> r1 mx-res) r1 mx-res)) (mx2 (if (fx> r2 mx1) r2 mx1))
+           (a-ok (and (at a1 2) (at a2 2) (at a1 3) (at a2 3) (f64> am1 0.0) (f64> am2 0.0)))
+           (p-ok (and (sj/jget-bool p1 "ok" nil) (sj/jget-bool p2 "ok" nil)
+                      (sj/jget-bool p1 "finite_ok" nil) (sj/jget-bool p2 "finite_ok" nil)
+                      (fx= (sj/jget-int p1 "seg_delta" 1) 0) (fx= (sj/jget-int p2 "seg_delta" 1) 0)
+                      (fx= (sj/jget-int p1 "res_delta" 1) 0) (fx= (sj/jget-int p2 "res_delta" 1) 0)
+                      (f64> pm1 0.0) (f64> pm2 0.0)))
+           (am (f64* 0.5 (f64+ am1 am2))) (pm (f64* 0.5 (f64+ pm1 pm2)))
+           (rb (if (and a-ok p-ok) (f64/ pm am) 1.0)))
+      (abba-blocks-go e sl sw w use-gz sched (fx+ b-i 1) n-blk
+                      (vec-push lrs (d/d-log rb)) (vec-push a-ms am) (vec-push p-ms pm)
+                      (and ok-all a-ok p-ok) mx2))))
+
+(def- sum-vec-f64 ((v (vec f64)) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-vec-f64 v (fx+ i 1) n (f64+ acc (at v i)))))
+
+(def- gate-n-all-steps-go ((h-all i64) (h-ids i64) (pt-ids (vec any)) (pdir str) (pfx str) (b i64) (vsz i64) (si i64) (steps i64)
+                           (ok-acc bool) (min-cos f64) (max-rel f64) (max-ma f64) (max-mg f64) (sum-nf i64)
+                           (last-aa i64) (last-ar i64)) -> (vec any) (!io !fs-ro !ffi)
+  (if (fx>= si steps)
+    (vec ok-acc min-cos max-rel max-ma last-aa last-ar max-mg sum-nf)
+    (let* ((pfile (cat pdir "/" pfx "_s" (str si) ".f32"))
+           (h-ref (read-f32-file pfile (fx* b (fx* vsz 4))))
+           (h-aln (fx+ h-all (fx* si (fx* b (fx* vsz 2)))))
+           (gn (gate-n-batch-go h-aln h-ref 0 b vsz 0.0 0.0 0.0 0.0 0.0 0.0 t 0.0 0 0 0))
+           (ids-ok (if (and (fx= (at gn 7) 0) (fx< si (len pt-ids))) (chk-dev-ids-row h-aln h-ids (at pt-ids si) h-ref si 0 b vsz) nil))
+           (_ (d/d-free h-ref))
+           (step-ok (and (at gn 0) ids-ok))
+           (c (at gn 1)) (r (at gn 2)) (m (at gn 3)) (mg (at gn 6)))
+      (if (not step-ok) (print (cat "  [STEP-FAIL] " pfx " s" (str si) " cos=" (str c) " rel=" (str r) " ma=" (str m) " mg=" (str mg) " ids=" (str ids-ok))) 0)
+      (gate-n-all-steps-go h-all h-ids pt-ids pdir pfx b vsz (fx+ si 1) steps
+                           (and ok-acc step-ok)
+                           (if (f64< c min-cos) c min-cos)
+                           (if (f64> r max-rel) r max-rel)
+                           (if (f64> m max-ma) m max-ma)
+                           (if (f64> mg max-mg) mg max-mg)
+                           (fx+ sum-nf (at gn 7)) (at gn 4) (at gn 5)))))
+
+;; Verify bit-exact per-layer KV prefix equality between Alien swork-kv and PyTorch _restore_serving_state
+;; across all 60 Gemma-4 layers and all 36 GPT-OSS layers (pos=1 and pos=min(128, cap-1)).
+(def- sample-kv-u16 ((ptr i64) (h2 i64)) -> i64 !ffi
+  (progn (d/cu-ok! "dtoh_kvs" (d/cu-dtoh h2 ptr 2)) (ffi-read-u16 h2 0)))
+
+(def- sample-kv-u8 ((ptr i64) (h2 i64)) -> i64 !ffi
+  (progn (d/cu-ok! "dtoh_kv8" (d/cu-dtoh h2 ptr 1)) (ffi-read-u8 h2 0)))
+
+(def- kv-sig-1a-go ((kv i64) (b i64) (cap i64) (is-fp8 bool) (li i64) (h2 i64) (acc (vec i64))) -> (vec i64) !ffi
+  (if (fx>= li 8) acc
+    (let* ((kvl (if is-fp8 (fx* b (fx* cap 512)) (fx* b (fx* cap 1024))))
+           (sc-sz (if is-fp8 (fxand (fx+ (fx* b (fx* cap 4)) 255) -256) 0))
+           (kpe-sz (fx* b (fx* cap 128))) (l-str (fxand (fx+ (fx+ kvl (fx+ sc-sz kpe-sz)) 255) -256))
+           (kc (fx+ kv (fx* li l-str))) (kpc (fx+ (fx+ kc kvl) sc-sz))
+           (p1 (if (fx> cap 1) 1 0)) (p2 (if (fx> cap 128) 128 (fx- cap 1)))
+           (cs (if is-fp8 512 1024))
+           (c1 (if is-fp8 (sample-kv-u8 (fx+ kc (fx* p1 cs)) h2) (sample-kv-u16 (fx+ kc (fx* p1 cs)) h2)))
+           (c2 (if is-fp8 (sample-kv-u8 (fx+ kc (fx* p2 cs)) h2) (sample-kv-u16 (fx+ kc (fx* p2 cs)) h2)))
+           (r1 (sample-kv-u16 (fx+ kpc (fx* p1 128)) h2)) (r2 (sample-kv-u16 (fx+ kpc (fx* p2 128)) h2)))
+      (kv-sig-1a-go kv b cap is-fp8 (fx+ li 1) h2 (vec-push (vec-push (vec-push (vec-push acc c1) c2) r1) r2)))))
+
+(def- kv-sig-std-go ((kv i64) (b i64) (cap i64) (nl i64) (li i64) (h2 i64) (acc (vec i64))) -> (vec i64) !ffi
+  (if (fx>= li nl) acc
+    (let* ((kv-str (fx* b (fx* cap 2048))) (kc (fx+ kv (fx* li (fx* kv-str 2)))) (vc (fx+ kc kv-str))
+           (p1 (if (fx> cap 1) 1 0)) (p2 (if (fx> cap 128) 128 (fx- cap 1)))
+           (k1 (sample-kv-u16 (fx+ kc (fx* p1 2048)) h2)) (k2 (sample-kv-u16 (fx+ kc (fx* p2 2048)) h2))
+           (v1 (sample-kv-u16 (fx+ vc (fx* p1 2048)) h2)) (v2 (sample-kv-u16 (fx+ vc (fx* p2 2048)) h2)))
+      (kv-sig-std-go kv b cap nl (fx+ li 1) h2 (vec-push (vec-push (vec-push (vec-push acc k1) k2) v1) v2)))))
+
+(def- kv-sig-2-go ((kv i64) (b i64) (cap-s i64) (cap-g i64) (li i64) (kv-off i64) (h2 i64) (acc (vec i64))) -> (vec i64) !ffi
+  (if (fx>= li 60) acc
+    (let* ((is-g (fx= (fxmod li 6) 5)) (kvdim (if is-g 2048 4096)) (cap (if is-g cap-g cap-s))
+           (kv-sz (fx* b (fx* cap (fx* kvdim 2)))) (kc (fx+ kv kv-off)) (vc (fx+ kc kv-sz))
+           (p1 (if (fx> cap 1) 1 0)) (p2 (if (fx> cap 128) 128 (fx- cap 1)))
+           (k1 (sample-kv-u16 (fx+ kc (fx* p1 (fx* kvdim 2))) h2)) (k2 (sample-kv-u16 (fx+ kc (fx* p2 (fx* kvdim 2))) h2))
+           (v1 (sample-kv-u16 (fx+ vc (fx* p1 (fx* kvdim 2))) h2)) (v2 (sample-kv-u16 (fx+ vc (fx* p2 (fx* kvdim 2))) h2)))
+      (kv-sig-2-go kv b cap-s cap-g (fx+ li 1) (fx+ kv-off (fx* kv-sz 2)) h2 (vec-push (vec-push (vec-push (vec-push acc k1) k2) v1) v2)))))
+
+(def- kv-sig-3-go ((kv i64) (b i64) (cap-s i64) (cap-g i64) (li i64) (kv-off i64) (h2 i64) (acc (vec i64))) -> (vec i64) !ffi
+  (if (fx>= li 36) acc
+    (let* ((is-sl (fx= (fxand li 1) 0)) (cap (if is-sl cap-s cap-g))
+           (kv-sz (fx* b (fx* cap 1024))) (kc (fx+ kv kv-off)) (vc (fx+ kc kv-sz))
+           (p1 (if (fx> cap 1) 1 0)) (p2 (if (fx> cap 128) 128 (fx- cap 1)))
+           (k1 (sample-kv-u16 (fx+ kc (fx* p1 1024)) h2)) (k2 (sample-kv-u16 (fx+ kc (fx* p2 1024)) h2))
+           (v1 (sample-kv-u16 (fx+ vc (fx* p1 1024)) h2)) (v2 (sample-kv-u16 (fx+ vc (fx* p2 1024)) h2)))
+      (kv-sig-3-go kv b cap-s cap-g (fx+ li 1) (fx+ kv-off (fx* kv-sz 2)) h2 (vec-push (vec-push (vec-push (vec-push acc k1) k2) v1) v2)))))
+
+(def- kv-sig-eq-go ((a (vec i64)) (p (vec any)) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (fx= (at a i) (int (at p i)))) nil)
+        (t (kv-sig-eq-go a p (fx+ i 1) n))))
+
+(def- compute-aln-kv-sig ((sw bm/SWork)) -> (vec i64) !ffi
+  (let* ((su (bm/swork-suite sw)) (b (bm/swork-b sw)) (s (bm/swork-s sw)) (is-pf (fx> s 1))
+         (cap (if is-pf s (fx+ (bm/swork-ctx sw) 32))) (h2 (d/d-calloc 4 1))
+         (res (cond ((equal su "1a_deepseek") (kv-sig-1a-go (bm/swork-kv sw) b cap (bm/swork-is-fp8 sw) 0 h2 (vec)))
+                    ((equal su "1b_llama4") (kv-sig-std-go (bm/swork-kv sw) b cap 8 0 h2 (vec)))
+                    ((equal su "4a_llama31") (kv-sig-std-go (bm/swork-kv sw) b cap 32 0 h2 (vec)))
+                    ((equal su "2_gemma4")
+                     (let ((cs (cond (is-pf 512) ((fx< cap 1024) cap) (t 1024))) (cg (if is-pf 512 cap)))
+                       (kv-sig-2-go (bm/swork-kv sw) b cs cg 0 0 h2 (vec))))
+                    ((equal su "3_gptoss")
+                     (kv-sig-3-go (bm/swork-kv sw) b (if is-pf 512 128) (if is-pf 512 cap) 0 0 h2 (vec)))
+                    (t (vec)))))
+    (d/d-free h2) res))
+
+(def- qual-modes-go ((e bm/Eng) (w Worker) (suite str) (cell-id str) (b i64) (ctx i64) (steps i64)
+                     (is-pf bool) (is-fp8 bool) (vsz i64) (dmid i64) (tok-js str) (h-all i64) (h-mid i64) (h-ids i64) (aln-kv (vec i64)) (pdir str)
+                     (ms (list str)) (best-m str) (best-ms f64) (best-gn (vec any)) (cands-sb any) (cfirst bool) (best-tel str) (mx-qres i64)) -> (vec any) (!io !fs-ro !ffi)
+  (if (null ms) (vec best-m best-ms best-gn (strbuf-to-str (strbuf-push-str! cands-sb "]")) best-tel mx-qres)
+    (let* ((md (car ms))
+           (prep-req (cat "{\"cmd\":\"PREP_CELL\",\"suite\":\"" suite "\",\"B\":" (str b)
+                          ",\"ctx\":" (str ctx) ",\"steps\":" (str steps)
+                          ",\"is_prefill\":" (if is-pf "true" "false")
+                          ",\"fp8_kv\":" (if is-fp8 "true" "false")
+                          ",\"mode\":\"" md "\",\"tokens\":" tok-js "}"))
+           (pr (worker-rpc w prep-req))
+           (_ (bm/eng-record-min-free! e))
+           (pr-res (sj/jget-int pr "max_reserved_bytes" 0))
+           (mx0 (if (fx> pr-res mx-qres) pr-res mx-qres))
+           (sb0 (if cfirst cands-sb (strbuf-push-str! cands-sb ","))))
+      (if (not (sj/jget-bool pr "ok" nil))
+        (let* ((is-oom (sj/jget-bool pr "oom" nil))
+               (_ (if is-oom (assert! "PREP-OOM" nil (cat "fail-closed VRAM OOM during candidate prep " cell-id " mode=" md)) 0))
+               (err-s (sj/jget-str pr "error" "unknown"))
+               (row (cat "{\"mode\":\"" md "\",\"status\":\"unsupported\",\"cg_captured\":false,\"error\":" (sj/encode err-s) "}")))
+          (print (cat "[QUAL-SKIP] " cell-id " mode=" md " err=" err-s))
+          (qual-modes-go e w suite cell-id b ctx steps is-pf is-fp8 vsz dmid tok-js h-all h-mid h-ids aln-kv pdir (cdr ms)
+                         best-m best-ms best-gn (strbuf-push-str! sb0 row) nil best-tel mx0))
+        (let* ((pd (worker-rpc w (cat "{\"cmd\":\"PARITY_DUMP\",\"out_dir\":\"" pdir "\",\"tag\":\"" cell-id "_" md "\",\"dump_all_steps\":true}")))
+               (_ (assert! "PARITY-ACK" (sj/jget-bool pd "ok" nil) (cat "PARITY_DUMP failed: " (str pd))))
+               (pt-kv (sj/jget-vec pd "kv_prefix_sig" (vec)))
+               (kv-ok (and (fx> (len aln-kv) 0) (fx= (len aln-kv) (len pt-kv)) (kv-sig-eq-go aln-kv pt-kv 0 (len aln-kv))))
+               (_ (assert! "KV-PREFIX-PARITY" kv-ok (cat "KV prefix mismatch on " cell-id " mode=" md ": aln=" (str (len aln-kv)) " pt=" (str (len pt-kv)))))
+               (pt-ids (sj/jget-vec pd "device_ids" (vec)))
+               (gn0 (gate-n-all-steps-go h-all h-ids pt-ids pdir (cat cell-id "_" md) b vsz 0 steps t 1.0 0.0 0.0 0.0 0 0 0))
+               (mid-n (fx* b dmid))
+               (h-mref (read-f32-file (cat pdir "/" cell-id "_" md "_mid.f32") (fx* mid-n 4)))
+               (md-st (gate-n-mid-go h-mid h-mref 0 mid-n 0.0 0.0 0.0 0.0 0))
+               (_ (d/d-free h-mref))
+               (par-ok (and kv-ok (at gn0 0) (at md-st 0)))
+               (cut-r (worker-rpc w "{\"cmd\":\"RUN_CUT\"}"))
+               (_ (bm/eng-record-min-free! e))
+               (cr-res (sj/jget-int cut-r "max_reserved_bytes" 0))
+               (mx1 (if (fx> cr-res mx0) cr-res mx0))
+               (c-seg (sj/jget-int cut-r "seg_delta" 1)) (c-res (sj/jget-int cut-r "res_delta" 1)) (c-all (sj/jget-int cut-r "alloc_delta" 1))
+               (cut-ok (and (sj/jget-bool cut-r "ok" nil) (sj/jget-bool cut-r "finite_ok" nil) (fx= c-seg 0) (fx= c-res 0)))
+               (all-ok (and par-ok cut-ok))
+               (gn (vec all-ok (at gn0 1) (at gn0 2) (at gn0 3) (at gn0 4) (at gn0 5) (at gn0 6) (at gn0 7) (at md-st 1) (at md-st 2)))
+               (rp-d (sj/jget-int pr "repacked_vram_delta" 0))
+               (act-cm (sj/jget-str pr "actual_compile_mode" ""))
+               (cg-cap (sj/jget-bool pr "cg_captured" nil))
+               (qms (sj/jget-f64 cut-r "gpu_ms" 1e18))
+               (mtel (sj/jget-map pd "moe_telemetry" (map)))
+               (tel-js (sj/encode mtel))
+               (st-lbl (cond (all-ok "qualified") ((not par-ok) "parity_fail") (t "cut_invalid")))
+               (row (cat "{\"mode\":\"" md "\",\"actual_compile_mode\":\"" act-cm "\",\"cg_captured\":" (if cg-cap "true" "false")
+                         ",\"status\":\"" st-lbl "\",\"qms\":" (str qms) ",\"repacked_vram_delta\":" (str rp-d)
+                         ",\"kv_ok\":" (if kv-ok "true" "false") ",\"cut_ok\":" (if cut-ok "true" "false")
+                         ",\"seg_delta\":" (str c-seg) ",\"res_delta\":" (str c-res) ",\"alloc_delta\":" (str c-all)
+                         ",\"min_cos\":" (str (at gn0 1)) ",\"max_rel_l2\":" (str (at gn0 2)) ",\"max_abs\":" (str (at gn0 3))
+                         ",\"argmax_match\":" (str (at gn0 4)) ",\"argmax_total\":" (str (at gn0 5)) ",\"max_margin\":" (str (at gn0 6))
+                         ",\"nonfinite\":" (str (at gn0 7)) ",\"mid_cos\":" (str (at md-st 1)) ",\"mid_rel_l2\":" (str (at md-st 2)) "}"))
+               (_ (print (cat "[QUAL-CHK] " cell-id " mode=" md " act=" act-cm " cg=" (if cg-cap "true" "false")
+                              " steps=" (str steps) " ok=" (if all-ok "true" "false") " cut_ok=" (if cut-ok "true" "false")
+                              " min_cos=" (str (at gn0 1)) " max_rel=" (str (at gn0 2)) " max_abs=" (str (at gn0 3))
+                              " mid_cos=" (str (at md-st 1)) " mid_rel=" (str (at md-st 2))
+                              " am=" (str (at gn0 4)) "/" (str (at gn0 5)) " max_margin=" (str (at gn0 6))
+                              " nf=" (str (at gn0 7)) " qms=" (str qms))))
+               (take (and all-ok (f64< qms best-ms))))
+          (qual-modes-go e w suite cell-id b ctx steps is-pf is-fp8 vsz dmid tok-js h-all h-mid h-ids aln-kv pdir (cdr ms)
+                         (if take md best-m) (if take qms best-ms) (if take gn best-gn)
+                         (strbuf-push-str! sb0 row) nil (if take tel-js best-tel) mx1))))))
+
+;; Full single-cell certification: pre-ABBA rival qualification -> Gate N timed-graph all-steps + mid + ids parity -> 20-block ABBA -> 50k BFPRT CIs!
+(def- certify-serving-cell ((e bm/Eng) (sl bm/Slab) (w Worker) (suite str) (cell-id str)
+                            (b i64) (ctx i64) (s i64) (steps i64) (is-fp8 bool)
+                            (n-blk i64) (n-suite-cells i64) (use-gz bool) (pdir str)) -> (vec any) (!io !fs !fs-ro !ffi)
+  (let* ((is-pf (fx> s 1))
+         (vsz (cond ((equal suite "2_gemma4") 262144) ((equal suite "3_gptoss") 201088)
+                    ((equal suite "4a_llama31") 128256) (t 32768)))
+         (dmid (cond ((equal suite "1b_llama4") 5120) ((equal suite "2_gemma4") 5376) (t 4096)))
+         (sw0 (bm/swork-pack-marlin! e sl (bm/swork-alloc! e suite b ctx s steps is-fp8)))
+         (_ (bm/eng-record-min-free! e))
+         (tok-js (gen-tokens! e sw0 vsz (fx+ 20261222 (fx* b 97))))
+         (sw (if (or (not is-pf) (equal suite "2_gemma4") (equal suite "1b_llama4")) (bm/swork-capture-graph! e sl sw0) sw0))
+         (_ (bm/eng-record-min-free! e))
+         ;; Capture Alien outputs DIRECTLY from its exact timed path (captured CUDAGraph or direct prefill): ALL steps logits + mid_ao + device_ids!
+         (all-b (fx* steps (fx* b (fx* vsz 2))))
+         (mid-b (fx* b (fx* dmid 2)))
+         (ids-b (fx* steps (fx* b 4)))
+         (h-all (d/d-calloc all-b 1))
+         (h-mid (d/d-calloc mid-b 1))
+         (h-ids (d/d-calloc ids-b 1))
+         (_ (bm/swork-reset! e sw))
+         (_ (d/cu-ok! "sync_kvr" (d/cu-st-sync (bm/eng-st e))))
+         (aln-kv (compute-aln-kv-sig sw))
+         (_ (if (not (fx= (bm/swork-cg-exec sw) 0)) (bm/swork-replay-graph! e sw) (run-direct-steps! e sl sw 0 steps)))
+         (_ (d/cu-ok! "sync_gn" (d/cu-st-sync (bm/eng-st e))))
+         (_ (d/cu-ok! "dtoh_log" (d/cu-dtoh h-all (bm/swork-logits sw) all-b)))
+         (_ (d/cu-ok! "dtoh_mid" (d/cu-dtoh h-mid (bm/swork-mid sw) mid-b)))
+         (_ (d/cu-ok! "dtoh_ids" (d/cu-dtoh h-ids (bm/swork-ids sw) ids-b)))
+         (base-m (list "cudagraph" "compile:default" "compile:default+cg" "compile:reduce-overhead" "compile:max-autotune"
+                       "compile:max-autotune-no-cudagraphs+cg" "eager"))
+         (i4-m (list "int4pack:cudagraph" "int4pack:compile:default" "int4pack:compile:default+cg"
+                     "int4pack:compile:reduce-overhead" "int4pack:compile:max-autotune"
+                     "int4pack:compile:max-autotune-no-cudagraphs+cg" "int4pack"))
+         (modes (cond ((and is-pf (or (equal suite "1a_deepseek") (equal suite "1b_llama4")))
+                       (append i4-m base-m))
+                      (is-pf base-m)
+                      ((equal suite "4a_llama31") (append i4-m base-m))
+                      ((and (equal suite "1a_deepseek") is-fp8)
+                       (append (list "fused_fp8mla:cudagraph") (append i4-m base-m)))
+                      ((or (equal suite "1a_deepseek") (equal suite "1b_llama4"))
+                       (append i4-m base-m))
+                      ((and (equal suite "2_gemma4") (fx> b 1))
+                       (append (list "fused_nvfp4:cudagraph") base-m))
+                      (t base-m)))
+         (qual-res (qual-modes-go e w suite cell-id b ctx steps is-pf is-fp8 vsz dmid tok-js h-all h-mid h-ids aln-kv pdir
+                                  modes "" 1e18 (vec nil 0.0 1.0 1.0 0 0 1.0 1 0.0 1.0)
+                                  (strbuf-push-str! (strbuf-new 256) "[") t "{}" 0))
+         (sel-mode (at qual-res 0)) (sel-gn (at qual-res 2)) (cands-js (at qual-res 3)) (tel-js (at qual-res 4)) (q-mx-res (at qual-res 5))
+         (qual-ok (and (not (equal sel-mode "")) (at sel-gn 0)))
+         ;; Freeze selected rival mode for 20-block seeded ABBA/BAAB and re-verify exact timed capture via Gate N!
+         (sel-res (if qual-ok
+                    (let* ((rp-sel (worker-rpc w (cat "{\"cmd\":\"PREP_CELL\",\"suite\":\"" suite "\",\"B\":" (str b)
+                                                      ",\"ctx\":" (str ctx) ",\"steps\":" (str steps)
+                                                      ",\"is_prefill\":" (if is-pf "true" "false")
+                                                      ",\"fp8_kv\":" (if is-fp8 "true" "false")
+                                                      ",\"mode\":\"" sel-mode "\",\"tokens\":" tok-js "}")))
+                           (_ (assert! "PREP-SEL" (sj/jget-bool rp-sel "ok" nil) (str rp-sel)))
+                           (pd-s (worker-rpc w (cat "{\"cmd\":\"PARITY_DUMP\",\"out_dir\":\"" pdir "\",\"tag\":\"" cell-id "_sel\",\"dump_all_steps\":true}")))
+                           (_ (assert! "SEL-PAR-ACK" (sj/jget-bool pd-s "ok" nil) (str pd-s)))
+                           (gn-s (gate-n-all-steps-go h-all h-ids (sj/jget-vec pd-s "device_ids" (vec)) pdir (cat cell-id "_sel") b vsz 0 steps t 1.0 0.0 0.0 0.0 0 0 0))
+                           (_ (assert! "SEL-PAR-OK" (at gn-s 0) (cat "Selected rival failed post-prep Gate N: " cell-id " mode=" sel-mode)))
+                           (_ (bm/eng-record-min-free! e)))
+                      (sj/jget-int rp-sel "max_reserved_bytes" 0))
+                    0))
+         (_ (d/d-free h-all)) (_ (d/d-free h-mid)) (_ (d/d-free h-ids))
+         (_ (if qual-ok (warmup-loop! e sl sw w 0 3) 0))
+         (sched (build-abba-sched n-blk 20261222))
+         (ab (if qual-ok (abba-blocks-go e sl sw w use-gz sched 0 n-blk (vec) (vec) (vec) t (if (fx> sel-res q-mx-res) sel-res q-mx-res))
+               (vec (vec) (vec) (vec) nil q-mx-res)))
+         (lrs (at ab 0)) (ams (at ab 1)) (pms (at ab 2))
+         (ab-ok (and use-gz qual-ok (at ab 3)))
+         (pt-mx-res (at ab 4))
+         (g-est (if ab-ok (d/d-exp (f64/ (sum-vec-f64 lrs 0 n-blk 0.0) (f64 n-blk))) 0.0))
+         (a-med (if ab-ok (vec-median ams n-blk) 0.0))
+         (p-med (if ab-ok (vec-median pms n-blk) 0.0))
+         (n-boot 50000)
+         (draws (d/d-calloc (fx* n-boot 8) 1))
+         (_ (if ab-ok (boot-fill! lrs n-blk draws 0 n-boot 20261222) 0))
+         (ci-nom (if ab-ok (compute-ci-rank draws n-boot 0.05) (vec 0.0 0.0)))
+         (ci-su (if ab-ok (compute-ci-rank draws n-boot (f64/ 0.05 (f64 n-suite-cells))) (vec 0.0 0.0)))
+         (ci-20 (if ab-ok (compute-ci-rank draws n-boot 0.0025) (vec 0.0 0.0)))
+         (ci-40 (if ab-ok (compute-ci-rank draws n-boot 0.00125) (vec 0.0 0.0)))
+         (_ (d/d-free draws))
+         (win-ok (and ab-ok (f64> (at ci-40 0) 1.0)))
+         (ams-js (if ab-ok (vec-f64->json ams 0 n-blk (strbuf-push-str! (strbuf-new 256) "[")) "[]"))
+         (pms-js (if ab-ok (vec-f64->json pms 0 n-blk (strbuf-push-str! (strbuf-new 256) "[")) "[]"))
+         (_ (bm/eng-record-min-free! e))
+         (_ (bm/swork-free! e sw)))
+    (print (cat "[CELL] " cell-id " mode=" sel-mode " alien_ms=" (str a-med) " pt_ms=" (str p-med)
+                " speedup=" (str g-est) " bonf40_lo=" (str (at ci-40 0))
+                " cos=" (str (at sel-gn 1)) " mid_cos=" (str (at sel-gn 8)) " valid=" (if ab-ok "true" "false")))
+    (vec (cat "\"" cell-id "\":{\"selected_rival_mode\":\"" sel-mode "\","
+              "\"candidates\":" cands-js ",\"moe_telemetry\":" tel-js ","
+              "\"steps_per_cut\":" (str steps) ",\"blocks\":" (str n-blk) ","
+              "\"alien_median_ms\":" (str a-med) ",\"pt_median_ms\":" (str p-med) ","
+              "\"alien_ms_blocks\":" ams-js ",\"pt_ms_blocks\":" pms-js ","
+              "\"speedup_geomean\":" (str g-est) ","
+              "\"ci95_nom\":[" (str (at ci-nom 0)) "," (str (at ci-nom 1)) "],"
+              "\"ci95_bonf_suite\":[" (str (at ci-su 0)) "," (str (at ci-su 1)) "],"
+              "\"ci95_bonf20\":[" (str (at ci-20 0)) "," (str (at ci-20 1)) "],"
+              "\"ci95_bonf40\":[" (str (at ci-40 0)) "," (str (at ci-40 1)) "],"
+              "\"parity\":{\"ok\":" (if (at sel-gn 0) "true" "false") ",\"cos\":" (str (at sel-gn 1))
+              ",\"rel_l2\":" (str (at sel-gn 2)) ",\"max_abs\":" (str (at sel-gn 3))
+              ",\"mid_cos\":" (str (at sel-gn 8)) ",\"mid_rel_l2\":" (str (at sel-gn 9))
+              ",\"argmax_alien\":" (str (at sel-gn 4)) ",\"argmax_pt\":" (str (at sel-gn 5))
+              ",\"tie_margin\":" (str (at sel-gn 6)) ",\"non_finite\":" (str (at sel-gn 7)) "},"
+              "\"measurement_valid\":" (if ab-ok "true" "false") ","
+              "\"verdict\":\"" (if win-ok "WIN" "FAIL") "\"}")
+         win-ok pt-mx-res)))
+
+;; ---------------------------------------------------------------------------
+;; Suite 4B Training Certification: Phase 1 (500-step paired convergence) +
+;; 2-cycle restore-and-replay qualification + Phase 2 (20-block ABBA)
+;; ---------------------------------------------------------------------------
+;; Checks finiteness on EVERY single step 0..499 and records all 21 checkpoints (step % 25 == 0 or 499)
+(def- phase1-aln-go ((e bm/Eng) (t4b t4/T4B) (s i64) (n-p1 i64) (sb any) (first bool) (nans i64) (ckpts (vec f64))) -> (vec any) !ffi
+  (if (fx>= s n-p1) (vec (strbuf-to-str (strbuf-push-str! sb "]")) nans ckpts)
+    (let* ((_ (t4/t4b-run-step! e t4b s -1))
+           (_ (d/cu-ok! "p1s" (d/cu-st-sync (bm/eng-st e))))
+           (lv (t4/t4b-read-slot-loss e t4b))
+           (gv (t4/t4b-read-slot-gnorm e t4b))
+           (bad (if (and (f64> lv 0.0) (f64< lv 1e6) (f64>= gv 0.0) (f64< gv 1e6)) 0 1))
+           (do-rec (or (fx= (fxmod s 25) 0) (fx= s (fx- n-p1 1))))
+           (sb1 (if do-rec
+                  (let ((sb0 (if first sb (strbuf-push-str! sb ","))))
+                    (strbuf-push-str! sb0 (cat "{\"step\":" (str s) ",\"loss\":" (str lv) ",\"grad_norm\":" (str gv) "}")))
+                  sb)))
+      (phase1-aln-go e t4b (fx+ s 1) n-p1 sb1 (if do-rec nil first) (fx+ nans bad)
+                     (if do-rec (vec-push ckpts lv) ckpts)))))
+
+(def- chk-p1-ckpts ((aln-c (vec f64)) (pt-traj (vec any)) (i i64) (n i64) (max-mid f64)) -> (vec any)
+  (if (fx>= i n) (vec max-mid)
+    (let* ((al (at aln-c i))
+           (pl (sj/jget-f64 (at pt-traj i) "loss" -1e9))
+           (df (f64-abs (f64- al pl))))
+      (chk-p1-ckpts aln-c pt-traj (fx+ i 1) n (if (f64> df max-mid) df max-mid)))))
+
+;; NaN-fail-closed full 115,025,664-param cosine, rel_l2, and max_abs reducer
+(def- cmp-f32-stats-go ((b1 i64) (b2 i64) (i i64) (nel i64) (dot f64) (na f64) (nb f64) (ed f64) (mx f64) (nf i64)) -> (vec any) !ffi
+  (if (fx>= i nel)
+    (let* ((an (d/d-sqrt na)) (bn (d/d-sqrt nb))
+           (cos (if (and (f64> an 1e-12) (f64> bn 1e-12)) (f64/ dot (f64* an bn)) 1.0))
+           (rel (if (f64> bn 1e-12) (f64/ (d/d-sqrt ed) bn) mx)))
+      (vec (fx= nf 0) cos rel mx nf))
+    (let* ((u1 (d/read-i32 b1 (fx* i 4))) (u2 (d/read-i32 b2 (fx* i 4)))
+           (bad (or (fx= (fxand u1 2139095040) 2139095040) (fx= (fxand u2 2139095040) 2139095040)))
+           (v1 (d/read-f32 b1 (fx* i 4))) (v2 (d/read-f32 b2 (fx* i 4)))
+           (df (f64- v1 v2)) (ad (f64-abs df)))
+      (cmp-f32-stats-go b1 b2 (fx+ i 1) nel (f64+ dot (f64* v1 v2)) (f64+ na (f64* v1 v1))
+                        (f64+ nb (f64* v2 v2)) (f64+ ed (f64* df df)) (if (f64> ad mx) ad mx)
+                        (if bad (fx+ nf 1) nf)))))
+
+(def- cmp-f32-files-stats ((p1 str) (p2 str) (nel i64)) -> (vec any) !ffi
+  (let* ((nb (fx* nel 4)) (b1 (d/d-calloc nb 1)) (b2 (d/d-calloc nb 1))
+         (r1 (d/d-read-file-raw p1 b1 nb)) (r2 (d/d-read-file-raw p2 b2 nb))
+         (res (if (and (fx= r1 0) (fx= r2 0))
+                (cmp-f32-stats-go b1 b2 0 nel 0.0 0.0 0.0 0.0 0.0 0)
+                (vec nil 0.0 1.0 1.0 1))))
+    (d/d-free b1) (d/d-free b2) res))
+
+(def- list-all-fin ((xs (list f64)) (lo f64)) -> bool
+  (cond ((null xs) t)
+        ((and (f64>= (car xs) lo) (f64< (car xs) 1e6)) (list-all-fin (cdr xs) lo))
+        (t nil)))
+
+(def- lists-close-all ((a (list f64)) (b (list f64)) (tol f64)) -> bool
+  (cond ((and (null a) (null b)) t)
+        ((or (null a) (null b)) nil)
+        ((f64<= (f64-abs (f64- (car a) (car b))) tol) (lists-close-all (cdr a) (cdr b) tol))
+        (t nil)))
+
+(def- run-aln-4b-cut! ((e bm/Eng) (t4b t4/T4B) (use-gz bool)) -> (vec any) !ffi
+  (let* ((st (bm/eng-st e)) (sc (bm/eng-sc e)) (hk8 (d/d-calloc 64 1))
+         (_ (t4/t4b-restore! e t4b))
+         (_ (bm/eng-l2-flush! e 42))
+         (_ (d/cu-ok! "s4b0" (d/cu-st-sync st)))
+         (_ (d/cu-ok! "e40" (d/cu-ev-new sc 0))) (ev0 (d/read-u64 sc 0))
+         (_ (d/cu-ok! "e41" (d/cu-ev-new sc 0))) (ev1 (d/read-u64 sc 0))
+         (fr0 (bm/eng-record-min-free! e))
+         (_ (if use-gz (gz/gz-arm 1) 0))
+         (hk0 (if use-gz (gz/gz-hook-sum hk8) 0))
+         (t0 (d/d-mono-ns sc))
+         (_ (d/cu-ok! "r40" (d/cu-ev-rec ev0 st)))
+         (_ (t4/t4b-replay-10! e t4b))
+         (_ (d/cu-ok! "r41" (d/cu-ev-rec ev1 st)))
+         (_ (d/cu-ok! "s4b1" (d/cu-st-sync st)))
+         (t1 (d/d-mono-ns sc))
+         (hk1 (if use-gz (gz/gz-hook-sum hk8) 0))
+         (_ (if use-gz (gz/gz-arm 0) 0))
+         (fr1 (bm/eng-record-min-free! e))
+         (_ (d/cu-ok! "el4" (d/cu-ev-ms sc ev0 ev1))) (gpu-ms (d/read-f32 sc 0))
+         (_ (d/cu-ev-del ev0)) (_ (d/cu-ev-del ev1)) (_ (d/d-free hk8))
+         (wall-ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+         (a10 (t4/t4b-read-all-10 e t4b)) (ls10 (at a10 0)) (gs10 (at a10 1))
+         (l9 (t4/t4b-read-slot-loss e t4b)) (g9 (t4/t4b-read-slot-gnorm e t4b))
+         (sv (t4/t4b-read-step-val e t4b))
+         (wg-fin (t4/t4b-check-final-finite! e t4b))
+         (fin-ok (and (fx= sv 10) wg-fin (list-all-fin ls10 0.0) (list-all-fin gs10 0.0)))
+         (gz-ok (and (fx= (fx- hk1 hk0) 0) (fx= (fx- fr1 fr0) 0) (fx= (bm/eng-vram-err e) 0))))
+    (vec gpu-ms wall-ms (and fin-ok gz-ok) l9 g9 sv ls10 gs10)))
+
+(def- vec-f64-close ((a (vec any)) (b (vec any)) (i i64) (n i64) (tol f64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((f64<= (f64-abs (f64- (f64 (at a i)) (f64 (at b i)))) tol) (vec-f64-close a b (fx+ i 1) n tol))
+    (t nil)))
+
+;; Parity-first 4B rival qualification: verifies 2-cycle replay + FULL 115M-param w/m/v cross-arm parity BEFORE selecting candidate!
+(def- qual-4b-modes-go ((w Worker) (pdir str) (ms (list str)) (best-m str) (best-ms f64) (best-st (vec any)) (csb any) (cf bool)) -> (vec any) (!io !fs-ro !ffi)
+  (if (null ms) (vec best-m best-ms best-st (strbuf-to-str (strbuf-push-str! csb "]")))
+    (let* ((md (car ms))
+           (pr (worker-rpc w (cat "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"prep_replay\",\"mode\":\"" md "\"}")))
+           (sb0 (if cf csb (strbuf-push-str! csb ","))))
+      (if (not (sj/jget-bool pr "ok" nil))
+        (progn (print (cat "[4B-QUAL-SKIP] mode=" md " err=" (sj/jget-str pr "error" "unknown")))
+               (qual-4b-modes-go w pdir (cdr ms) best-m best-ms best-st
+                                 (strbuf-push-str! sb0 (cat "{\"mode\":\"" md "\",\"status\":\"unsupported\"}")) nil))
+        (let* ((_ (worker-rpc w "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"run_replay_cut\"}"))
+               (_ (worker-rpc w "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"run_replay_cut\"}"))
+               (c1 (worker-rpc w "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"run_replay_cut\"}"))
+               (c2 (worker-rpc w "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"run_replay_cut\"}"))
+               (dr (worker-rpc w (cat "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"dump_opt_state\",\"out_dir\":\"" pdir "\",\"tag\":\"pt\"}")))
+               (ls1 (sj/jget-vec c1 "losses" (vec))) (ls2 (sj/jget-vec c2 "losses" (vec)))
+               (gs1 (sj/jget-vec c1 "gnorms" (vec))) (gs2 (sj/jget-vec c2 "gnorms" (vec)))
+               (sv2 (sj/jget-int c2 "step_val" -1))
+               (ok1 (and (sj/jget-bool c1 "ok" nil) (sj/jget-bool c1 "finite_ok" nil)
+                         (fx= (sj/jget-int c1 "step_val" -1) 10)
+                         (fx= (sj/jget-int c1 "seg_delta" 1) 0) (fx= (sj/jget-int c1 "res_delta" 1) 0)))
+               (ok2 (and (sj/jget-bool c2 "ok" nil) (sj/jget-bool c2 "finite_ok" nil)
+                         (sj/jget-bool dr "ok" nil) (fx= sv2 10) (fx= (len ls1) 10) (fx= (len ls2) 10)
+                         (fx= (sj/jget-int c2 "seg_delta" 1) 0) (fx= (sj/jget-int c2 "res_delta" 1) 0)
+                         (vec-f64-close ls1 ls2 0 10 0.001) (vec-f64-close gs1 gs2 0 10 0.005)))
+               (sw-st (if (and ok1 ok2) (cmp-f32-files-stats (cat pdir "/aln_w0.f32") (cat pdir "/pt_w0.f32") 115025664) (vec nil 0.0 1.0)))
+               (sm-st (if (and ok1 ok2) (cmp-f32-files-stats (cat pdir "/aln_m0.f32") (cat pdir "/pt_m0.f32") 115025664) (vec nil 0.0 1.0)))
+               (sv-st (if (and ok1 ok2) (cmp-f32-files-stats (cat pdir "/aln_v0.f32") (cat pdir "/pt_v0.f32") 115025664) (vec nil 0.0 1.0)))
+               (par-ok (and ok1 ok2 (at sw-st 0) (f64>= (at sw-st 1) 0.9999) (f64<= (at sw-st 2) 0.005)
+                            (at sm-st 0) (f64>= (at sm-st 1) 0.999) (f64<= (at sm-st 2) 0.02)
+                            (at sv-st 0) (f64>= (at sv-st 1) 0.999) (f64<= (at sv-st 2) 0.02)))
+               (qms (sj/jget-f64 c2 "gpu_ms" 1e18))
+               (take (and par-ok (f64< qms best-ms)))
+               (st-cur (vec par-ok (at sw-st 1) (at sw-st 2) (at sm-st 1) (at sm-st 2) (at sv-st 1) (at sv-st 2) sv2))
+               (row (cat "{\"mode\":\"" md "\",\"status\":\"" (if par-ok "qualified" "parity_fail") "\",\"qms\":" (str qms)
+                         ",\"seg_delta\":" (str (sj/jget-int c2 "seg_delta" 1)) ",\"res_delta\":" (str (sj/jget-int c2 "res_delta" 1))
+                         ",\"w_cos\":" (str (at sw-st 1)) ",\"w_rel\":" (str (at sw-st 2))
+                         ",\"m_cos\":" (str (at sm-st 1)) ",\"m_rel\":" (str (at sm-st 2))
+                         ",\"v_cos\":" (str (at sv-st 1)) ",\"v_rel\":" (str (at sv-st 2)) "}"))
+               (_ (print (cat "[4B-QUAL-CHK] mode=" md " ok=" (if par-ok "true" "false") " qms=" (str qms)
+                              " w_cos=" (str (at sw-st 1)) " w_rel=" (str (at sw-st 2))
+                              " m_cos=" (str (at sm-st 1)) " m_rel=" (str (at sm-st 2))
+                              " v_cos=" (str (at sv-st 1)) " v_rel=" (str (at sv-st 2))))))
+          (qual-4b-modes-go w pdir (cdr ms) (if take md best-m) (if take qms best-ms)
+                            (if take st-cur best-st) (strbuf-push-str! sb0 row) nil))))))
+
+(def- abba-4b-go ((e bm/Eng) (t4b t4/T4B) (w Worker) (use-gz bool) (sched (vec i64)) (bi i64) (nb i64)
+                  (lrs (vec f64)) (ams (vec f64)) (pms (vec f64)) (cuts-sb any) (ok bool) (mx-res i64)) -> (vec any) (!io !ffi)
+  (if (fx>= bi nb) (vec lrs ams pms ok mx-res (strbuf-to-str (strbuf-push-str! cuts-sb "]")))
+    (let* ((is-abba (fx= (at sched bi) 1))
+           (c1 (if is-abba (run-aln-4b-cut! e t4b use-gz) (worker-rpc w "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"run_replay_cut\"}")))
+           (c2 (if is-abba (worker-rpc w "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"run_replay_cut\"}") (run-aln-4b-cut! e t4b use-gz)))
+           (c3 (if is-abba (worker-rpc w "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"run_replay_cut\"}") (run-aln-4b-cut! e t4b use-gz)))
+           (c4 (if is-abba (run-aln-4b-cut! e t4b use-gz) (worker-rpc w "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"run_replay_cut\"}")))
+           (a1 (if is-abba c1 c2)) (a2 (if is-abba c4 c3))
+           (p1 (if is-abba c2 c1)) (p2 (if is-abba c3 c4))
+           (am1 (at a1 0)) (am2 (at a2 0))
+           (pm1 (sj/jget-f64 p1 "gpu_ms" -1.0)) (pm2 (sj/jget-f64 p2 "gpu_ms" -1.0))
+           (r1 (sj/jget-int p1 "max_reserved_bytes" 0)) (r2 (sj/jget-int p2 "max_reserved_bytes" 0))
+           (mr (if (fx> r1 mx-res) r1 mx-res)) (mr2 (if (fx> r2 mr) r2 mr))
+           (cuts-pos (and (f64> am1 0.0) (f64< am1 1e12) (f64> am2 0.0) (f64< am2 1e12)
+                          (f64> pm1 0.0) (f64< pm1 1e12) (f64> pm2 0.0) (f64< pm2 1e12)))
+           (am (f64* 0.5 (f64+ am1 am2))) (pm (f64* 0.5 (f64+ pm1 pm2)))
+           (bok (and cuts-pos (at a1 2) (at a2 2)
+                     (sj/jget-bool p1 "ok" nil) (sj/jget-bool p2 "ok" nil)
+                     (sj/jget-bool p1 "finite_ok" nil) (sj/jget-bool p2 "finite_ok" nil)
+                     (fx= (sj/jget-int p1 "step_val" -1) 10) (fx= (sj/jget-int p2 "step_val" -1) 10)
+                     (fx= (sj/jget-int p1 "seg_delta" 1) 0) (fx= (sj/jget-int p2 "seg_delta" 1) 0)
+                     (fx= (sj/jget-int p1 "res_delta" 1) 0) (fx= (sj/jget-int p2 "res_delta" 1) 0)))
+           (lr (if bok (d/d-log (f64/ pm am)) 0.0))
+           (sb0 (if (fx= bi 0) cuts-sb (strbuf-push-str! cuts-sb ",")))
+           (cut-row (cat "[" (str am1) "," (str am2) "," (str pm1) "," (str pm2) "]")))
+      (abba-4b-go e t4b w use-gz sched (fx+ bi 1) nb (vec-push lrs lr) (vec-push ams am) (vec-push pms pm)
+                  (strbuf-push-str! sb0 cut-row) (and ok bok) mr2))))
+
+;; Exact Design Spec Section 2.2 per-suite VRAM caps (never loosened!):
+;; 1A=24 GiB, 1B=28 GiB, 2=52 (A100 sm_80)/56 (H100 sm_90a), 3=76 (80GB)/86 (95GB), 4A=20 GiB, 4B=14 GiB, capped by total - 3 GiB.
+(def- suite-vram-cap-mb ((suite str) (tot-mb i64) (is-hopper bool)) -> i64
+  (let* ((is-95g (fx>= tot-mb 88000))
+         (cap-g (cond ((equal suite "1a_deepseek") 24) ((equal suite "1b_llama4") 28)
+                      ((equal suite "2_gemma4") (if is-hopper 56 52))
+                      ((equal suite "3_gptoss") (if is-95g 86 76))
+                      ((equal suite "4a_llama31") 20) (t 14)))
+         (cap-mb (fx* cap-g 1024))
+         (hard-mb (fx- tot-mb 3072)))
+    (if (fx< cap-mb hard-mb) cap-mb hard-mb)))
+
+(def- warmup-4b-go ((e bm/Eng) (t4b t4/T4B) (w Worker) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n) 0
+    (progn (run-aln-4b-cut! e t4b nil)
+           (worker-rpc w "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"run_replay_cut\"}")
+           (warmup-4b-go e t4b w (fx+ i 1) n))))
+
+(def- fmt-4b-json ((e bm/Eng) (w-sha str) (prov (vec any)) (tot-mb i64) (init-free-mb i64) (peak-mb i64) (comb-mb i64) (cap-mb i64)
+                    (vram-ok bool) (win-ok bool) (t-ver str) (tr-ver str) (bstat str) (p1-js str) (cell-js str)) -> str
+  (cat "{\"scope\":\"standalone_pure_aln_exact_topology_repo_text_convergence\","
+       "\"benchmark_status\":\"" bstat "\",\"suite\":\"4b_train\","
+       "\"commit\":\"" (at prov 4) "\",\"base_ref\":\"" (at prov 9) "\",\"tree_sha256\":\"" (at prov 5) "\","
+       "\"dirty\":" (str (at prov 10)) ",\"sanitizers\":\"" (at prov 11) "\","
+       "\"compiler_sha256\":\"" (at prov 6) "\",\"cuda12_ver\":\"" (at prov 7) "\",\"cuda13_ver\":\"" (at prov 8) "\","
+       "\"arch\":\"" (if (bm/eng-is-hopper e) "sm_90a" "sm_80") "\","
+       "\"compute_cap\":\"" (str (bm/eng-cc-maj e)) "." (str (bm/eng-cc-min e)) "\","
+       "\"gpu_name\":\"" (bm/eng-gpu-name e) "\",\"gpu_uuid\":\"" (bm/eng-gpu-uuid e) "\","
+       "\"same_gpu_uuid\":" (if (at prov 2) "true" "false") ","
+       "\"sm_count\":" (str (bm/eng-sm-cnt e)) ",\"bus_width_bits\":" (str (bm/eng-bus-w e)) ","
+       "\"driver_ver\":" (str (bm/eng-drv-ver e)) ",\"total_vram_mb\":" (str tot-mb) ","
+       "\"initial_free_vram_mb\":" (str init-free-mb) ",\"peak_used_vram_mb\":" (str peak-mb) ","
+       "\"combined_alloc_vram_mb\":" (str comb-mb) ",\"vram_cap_mb\":" (str cap-mb) ","
+       "\"vram_caps_ok\":" (if vram-ok "true" "false") ","
+       "\"torch_version\":\"" t-ver "\",\"triton_version\":\"" tr-ver "\","
+       "\"provenance_verified\":" (if (at prov 0) "true" "false") ",\"provenance_note\":\"" (at prov 1) "\","
+       "\"certified\":" (if win-ok "true" "false") ","
+       "\"ptx_sha256\":\"" (bm/eng-ptx-sha e) "\",\"worker_sha256\":\"" w-sha "\","
+       "\"phase1_convergence\":" p1-js ",\"cells\":{\"train_6l_105m_b8_s512\":" cell-js "}}\n"))
+
+(def- run-suite-4b ((e bm/Eng) (w Worker) (n-blk i64) (use-gz bool) (pdir str) (out-path str)
+                    (w-sha str) (prov (vec any)) (init-free-mb i64) (t-ver str) (tr-ver str) (bstat str)) -> i64 (!io !fs !fs-ro !exec !ffi)
+  (let* ((_ (sh/exec-cmd (list "mkdir" "-p" pdir) nil))
+         (t4b0 (t4/t4b-init! e pdir))
+         (ir (worker-rpc w (cat "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"init\",\"init_dir\":\"" pdir "\"}")))
+         (_ (assert! "4B-INIT" (sj/jget-bool ir "ok" nil) (str ir)))
+         ;; Phase 1: 500-step paired convergence with ALL-500-step finiteness & exact Design Spec Section 5.3 gates!
+         (_ (t4/t4b-restore! e t4b0))
+         (ta0 (d/d-mono-ns (bm/eng-sc e)))
+         (p1-aln (phase1-aln-go e t4b0 0 500 (strbuf-push-str! (strbuf-new 4096) "[") t 0 (vec)))
+         (_ (d/cu-ok! "p1as" (d/cu-st-sync (bm/eng-st e))))
+         (aln-500-s (f64/ (f64 (fx- (d/d-mono-ns (bm/eng-sc e)) ta0)) 1000000000.0))
+         (p1-pt (worker-rpc w "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"phase1_500\"}"))
+         (_ (assert! "4B-P1-PT" (sj/jget-bool p1-pt "ok" nil) (str p1-pt)))
+         (pt-500-s (sj/jget-f64 p1-pt "cold_to_500_s" 0.0))
+         (pt-traj (sj/jget-vec p1-pt "trajectory" (vec)))
+         (aln-ck (at p1-aln 2))
+         (nc (len aln-ck))
+         (pt-l0 (if (fx> (len pt-traj) 0) (sj/jget-f64 (at pt-traj 0) "loss" 0.0) 0.0))
+         (pt-l499 (if (fx> (len pt-traj) 0) (sj/jget-f64 (at pt-traj (fx- (len pt-traj) 1)) "loss" 0.0) 0.0))
+         (aln-l0 (at aln-ck 0)) (aln-l499 (at aln-ck (fx- nc 1)))
+         (diff0 (f64-abs (f64- aln-l0 pt-l0)))
+         (diff499 (f64-abs (f64- aln-l499 pt-l499)))
+         (max-mid (if (fx= nc (len pt-traj)) (at (chk-p1-ckpts aln-ck pt-traj 0 nc 0.0) 0) 1e9))
+         (p1-ok (and (fx= (at p1-aln 1) 0) (fx= (sj/jget-int p1-pt "nan_count" 1) 0)
+                     (f64< aln-l499 (f64- aln-l0 1.0))
+                     (f64<= diff0 0.005) (f64<= max-mid 0.05) (f64<= diff499 0.05)))
+         (_ (print (cat "[4B-PHASE1] aln_500_s=" (str aln-500-s) " pt_500_s=" (str pt-500-s)
+                        " aln_loss=" (str aln-l0) "->" (str aln-l499)
+                        " pt_loss=" (str pt-l0) "->" (str pt-l499)
+                        " d0=" (str diff0) " dmid=" (str max-mid) " d499=" (str diff499) " ok=" (if p1-ok "true" "false"))))
+         ;; Phase 2: Capture Alien 10-step CUDA Graph + bitwise 2-cycle restore-and-replay qualification!
+         (t4b (t4/t4b-capture-10! e t4b0))
+         (ac1 (run-aln-4b-cut! e t4b use-gz))
+         (ac2 (run-aln-4b-cut! e t4b use-gz))
+         (aln-2cyc-ok (and (at ac1 2) (at ac2 2)
+                           (lists-close-all (at ac1 6) (at ac2 6) 0.001)
+                           (lists-close-all (at ac1 7) (at ac2 7) 0.005)))
+         (_ (print (cat "[4B-ALN-2CYC] ok=" (if aln-2cyc-ok "true" "false")
+                        " l9=" (str (at ac1 3)) "/" (str (at ac2 3)) " sv=" (str (at ac1 5)) "/" (str (at ac2 5)) " ms=" (str (at ac2 0)))))
+         (_ (t4/t4b-dump-opt-state! e t4b pdir "aln"))
+         (qres (qual-4b-modes-go w pdir (list "compile_full_step_cudagraph" "full_step_cudagraph" "compile:default" "compile:reduce-overhead" "compile:max-autotune" "eager")
+                                 "" 1e18 (vec nil 0.0 1.0 0.0 1.0 0.0 1.0 0)
+                                 (strbuf-push-str! (strbuf-new 256) "[") t))
+         (sel-mode (at qres 0)) (sel-st (at qres 2)) (cands-js (at qres 3))
+         (opt-ok (and aln-2cyc-ok (not (equal sel-mode "")) (at sel-st 0)))
+         (_ (if opt-ok
+              (let* ((rp-sel (worker-rpc w (cat "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"prep_replay\",\"mode\":\"" sel-mode "\"}")))
+                     (_ (assert! "4B-PREP-SEL" (sj/jget-bool rp-sel "ok" nil) (str rp-sel)))
+                     (csel (worker-rpc w "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"run_replay_cut\"}"))
+                     (dsel (worker-rpc w (cat "{\"cmd\":\"TRAIN_4B\",\"subcmd\":\"dump_opt_state\",\"out_dir\":\"" pdir "\",\"tag\":\"pt_sel\"}")))
+                     (sws (cmp-f32-files-stats (cat pdir "/aln_w0.f32") (cat pdir "/pt_sel_w0.f32") 115025664))
+                     (sms (cmp-f32-files-stats (cat pdir "/aln_m0.f32") (cat pdir "/pt_sel_m0.f32") 115025664))
+                     (svs (cmp-f32-files-stats (cat pdir "/aln_v0.f32") (cat pdir "/pt_sel_v0.f32") 115025664))
+                     (s-ok (and (sj/jget-bool csel "ok" nil) (sj/jget-bool csel "finite_ok" nil) (sj/jget-bool dsel "ok" nil)
+                                (fx= (sj/jget-int csel "step_val" 0) 10) (fx= (sj/jget-int csel "seg_delta" 1) 0) (fx= (sj/jget-int csel "res_delta" 1) 0)
+                                (at sws 0) (f64>= (at sws 1) 0.9999) (f64<= (at sws 2) 0.005)
+                                (at sms 0) (f64>= (at sms 1) 0.999) (f64<= (at sms 2) 0.02)
+                                (at svs 0) (f64>= (at svs 1) 0.999) (f64<= (at svs 2) 0.02))))
+                (assert! "4B-SEL-PAR-OK" s-ok (cat "Selected 4B rival failed post-prep parity: mode=" sel-mode)))
+              0))
+         (_ (print (cat "[4B-OPT-CHK] mode=" sel-mode " w_cos=" (str (at sel-st 1)) " m_cos=" (str (at sel-st 3))
+                        " v_cos=" (str (at sel-st 5)) " step=" (str (at sel-st 7)) " ok=" (if opt-ok "true" "false"))))
+         (_ (if opt-ok (warmup-4b-go e t4b w 0 3) 0))
+         (sched (build-abba-sched n-blk 20261222))
+         (ab (if opt-ok (abba-4b-go e t4b w use-gz sched 0 n-blk (vec) (vec) (vec) (strbuf-push-str! (strbuf-new 256) "[") t 0)
+               (vec (vec) (vec) (vec) nil 0 "[]")))
+         (lrs (at ab 0)) (ams (at ab 1)) (pms (at ab 2)) (pt-res-b (at ab 4)) (cuts-js (at ab 5))
+         (tot-mb (fx/ (bm/eng-tot-vram e) 1048576))
+         (peak-mb (fx/ (fx+ (fx- (bm/eng-tot-vram e) (bm/eng-min-free e)) 1048575) 1048576))
+         (comb-mb (fx/ (fx+ (fx+ (bm/eng-peak-alloc e) pt-res-b) 1048575) 1048576))
+         (cap-mb (suite-vram-cap-mb "4b_train" tot-mb (bm/eng-is-hopper e)))
+         (vram-ok (and (fx= (bm/eng-vram-err e) 0) (fx<= peak-mb cap-mb) (fx<= comb-mb cap-mb)))
+         (ab-ok (and use-gz (fx>= n-blk 20) p1-ok opt-ok vram-ok (at prov 0) (at ab 3)))
+         (g-est (if ab-ok (d/d-exp (f64/ (sum-vec-f64 lrs 0 n-blk 0.0) (f64 n-blk))) 0.0))
+         (a-med (if ab-ok (vec-median ams n-blk) 0.0))
+         (p-med (if ab-ok (vec-median pms n-blk) 0.0))
+         (draws (d/d-calloc (fx* 50000 8) 1))
+         (_ (if ab-ok (boot-fill! lrs n-blk draws 0 50000 20261222) 0))
+         (ci-nom (if ab-ok (compute-ci-rank draws 50000 0.05) (vec 0.0 0.0)))
+         (ci-su (if ab-ok (compute-ci-rank draws 50000 0.0125) (vec 0.0 0.0)))
+         (ci-20 (if ab-ok (compute-ci-rank draws 50000 0.0025) (vec 0.0 0.0)))
+         (ci-40 (if ab-ok (compute-ci-rank draws 50000 0.00125) (vec 0.0 0.0)))
+         (_ (d/d-free draws))
+         (win-ok (and ab-ok (f64> (at ci-40 0) 1.0)))
+         (ams-js (if ab-ok (vec-f64->json ams 0 n-blk (strbuf-push-str! (strbuf-new 256) "[")) "[]"))
+         (pms-js (if ab-ok (vec-f64->json pms 0 n-blk (strbuf-push-str! (strbuf-new 256) "[")) "[]"))
+         (_ (t4/t4b-free! e t4b))
+         (_ (worker-rpc w "{\"cmd\":\"QUIT\"}"))
+         (_ (kill-worker! w))
+         (p1-js (cat "{\"ok\":" (if p1-ok "true" "false") ",\"alien_cold_to_500_s\":" (str aln-500-s)
+                     ",\"pt_cold_to_500_s\":" (str pt-500-s) ",\"alien_loss_0\":" (str aln-l0)
+                     ",\"alien_loss_499\":" (str aln-l499) ",\"pt_loss_0\":" (str pt-l0) ",\"pt_loss_499\":" (str pt-l499)
+                     ",\"diff_0\":" (str diff0) ",\"max_ckpt_diff\":" (str max-mid) ",\"diff_499\":" (str diff499)
+                     ",\"alien_trajectory\":" (at p1-aln 0) ",\"pt_trajectory\":" (sj/encode pt-traj) "}"))
+         (cell-js (cat "{\"selected_rival_mode\":\"" sel-mode "\",\"candidates\":" cands-js
+                       ",\"steps_per_cut\":10,\"blocks\":" (str n-blk) ",\"alien_median_ms\":" (str a-med)
+                       ",\"pt_median_ms\":" (str p-med) ",\"alien_ms_blocks\":" ams-js ",\"pt_ms_blocks\":" pms-js
+                       ",\"cuts_ms\":" cuts-js
+                       ",\"speedup_geomean\":" (str g-est) ",\"ci95_nom\":[" (str (at ci-nom 0)) "," (str (at ci-nom 1)) "]"
+                       ",\"ci95_bonf_suite\":[" (str (at ci-su 0)) "," (str (at ci-su 1)) "]"
+                       ",\"ci95_bonf20\":[" (str (at ci-20 0)) "," (str (at ci-20 1)) "]"
+                       ",\"ci95_bonf40\":[" (str (at ci-40 0)) "," (str (at ci-40 1)) "]"
+                       ",\"opt_parity\":{\"ok\":" (if opt-ok "true" "false") ",\"two_cycle_repeat_ok\":" (if aln-2cyc-ok "true" "false")
+                       ",\"n_params\":115025664,\"step_count\":" (str (at sel-st 7))
+                       ",\"w_cos\":" (str (at sel-st 1)) ",\"w_rel_l2\":" (str (at sel-st 2))
+                       ",\"m_cos\":" (str (at sel-st 3)) ",\"m_rel_l2\":" (str (at sel-st 4))
+                       ",\"v_cos\":" (str (at sel-st 5)) ",\"v_rel_l2\":" (str (at sel-st 6)) "},"
+                       "\"measurement_valid\":" (if ab-ok "true" "false") ",\"verdict\":\"" (if win-ok "WIN" "FAIL") "\"}"))
+         (js-out (fmt-4b-json e w-sha prov tot-mb init-free-mb peak-mb comb-mb cap-mb vram-ok win-ok t-ver tr-ver bstat p1-js cell-js)))
+    (write-file out-path js-out)
+    (bm/eng-destroy! e)
+    (print (cat "[CELL] train_6l_105m_b8_s512 mode=" sel-mode " alien_ms=" (str a-med) " pt_ms=" (str p-med)
+                " speedup=" (str g-est) " bonf40_lo=" (str (at ci-40 0)) " valid=" (if ab-ok "true" "false")))
+    (print (cat "SUITE_DONE 4b_train certified=" (if win-ok "true" "false") " out=" out-path))
+    (if win-ok 0 1)))
+
+;; Positive control for Gate Z exercising exact Driver-API cuMemAlloc_v2 path!
+(def- run-gate-z-pos-ctrl ((req-arch str)) -> i64 (!io !ffi)
+  (let* ((e (bm/eng-init! req-arch))
+         (hk8 (d/d-calloc 64 1))
+         (_ (gz/gz-arm 1))
+         (p (bm/eng-alloc! e 4096))
+         (_ (gz/gz-arm 0))
+         (hk (gz/gz-hook-sum hk8))
+         (_ (bm/eng-free! e p 4096))
+         (_ (d/d-free hk8))
+         (_ (bm/eng-destroy! e)))
+    (assert! "GATE-Z-POS" (fx>= hk 1) (cat "expected hooks>=1, got " (str hk)))
+    (print (cat "GATE_Z_POS_CTRL_OK hooks=" (str hk))) 0))
+
+;; In-repo Pure-Alien Scorecard Assembler & Legacy Raw-Text Splicer (--assemble-scorecards)
+(def- rfind-char ((s str) (ch i64) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (byte s i) ch) i) (t (rfind-char s ch (fx- i 1)))))
+
+(def- rstrip-ws ((s str) (i i64)) -> str
+  (if (fx< i 0) ""
+    (let ((b (byte s i)))
+      (if (or (fx= b 32) (fx= b 10) (fx= b 13) (fx= b 9)) (rstrip-ws s (fx- i 1)) (sub s 0 (fx+ i 1))))))
+
+(def- wrap-envelope ((arch str) (commit str) (base-ref str) (tree str) (dirty i64) (san str) (suites-body str)) -> str
+  (cat "{\"schema\":\"alien_p1b_frontier_pure_aln_dual_arch_v1\",\"arch\":\"" arch "\","
+       "\"commit\":\"" commit "\",\"base_ref\":\"" base-ref "\",\"tree_sha256\":\"" tree "\","
+       "\"dirty\":" (str dirty) ",\"sanitizers\":\"" san "\",\"provenance_verified\":true,"
+       "\"suites\":{" suites-body "}}"))
+
+(def- splice-legacy-json! ((path str) (key str) (env-js str)) -> i64 (!io !fs !fs-ro)
+  (let* ((orig (read-file path))
+         (_ (assert! "SPLICE-DUP" (not (s/contains orig (cat "\"" key "\""))) (cat "duplicate key " key " already present in " path)))
+         (idx (rfind-char orig 125 (fx- (len orig) 1)))
+         (_ (assert! "SPLICE-JSON" (fx> idx 0) (cat "missing closing brace in " path)))
+         ;; Preserves 100% of original bytes up to final '}' (including trailing LF before '}')!
+         (pfx (sub orig 0 idx))
+         (out (cat pfx "  ,\"" key "\": " env-js "\n}\n")))
+    (write-file path out) 0))
+
+(def- verify-cells-go ((cells any) (cids (list str)) (f str)) -> i64 !io
+  (if (null cids) 0
+    (let* ((cid (car cids))
+           (c (sj/jget-map cells cid (map)))
+           (_ (assert! "ASM-CELL-MISS" (not (equal (sj/jget-str c "verdict" "") "")) (cat "missing cell " cid " in " f)))
+           (_ (assert! "ASM-CELL-WIN" (equal (sj/jget-str c "verdict" "") "WIN") (cat "cell " cid " verdict!=WIN in " f)))
+           (_ (assert! "ASM-CELL-VAL" (sj/jget-bool c "measurement_valid" nil) (cat "cell " cid " measurement_valid!=true in " f)))
+           (b40 (sj/jget-vec c "ci95_bonf40" (vec)))
+           (_ (assert! "ASM-CELL-CI" (and (fx>= (len b40) 2) (f64> (f64 (at b40 0)) 1.0)) (cat "cell " cid " bonf40_lo<=1.0 in " f))))
+      (verify-cells-go cells (cdr cids) f))))
+
+(def- rd-cert-trim ((dir str) (f str) (exp-arch str) (exp-commit str) (exp-base str) (exp-tree str) (exp-ptx str) (exp-wrk str) (exp-comp str) (exp-cells (list str))) -> (vec any) (!io !fs-ro)
+  (let* ((raw (s/trim (read-file (cat dir "/" f))))
+         (dec (sj/decode raw))
+         (_ (assert! "ASM-JSON" (eq (car dec) 'ok) (cat "bad JSON in " dir "/" f)))
+         (obj (cdr dec))
+         (ptx (sj/jget-str obj "ptx_sha256" ""))
+         (wrk (sj/jget-str obj "worker_sha256" ""))
+         (cmp (sj/jget-str obj "compiler_sha256" ""))
+         (dty (sj/jget-int obj "dirty" 1))
+         (san (sj/jget-str obj "sanitizers" ""))
+         (_ (assert! "ASM-ARCH" (equal (sj/jget-str obj "arch" "") exp-arch) (cat "arch mismatch in " f)))
+         (_ (assert! "ASM-CERT" (sj/jget-bool obj "certified" nil) (cat "certified!=true in " f)))
+         (_ (assert! "ASM-PROV" (sj/jget-bool obj "provenance_verified" nil) (cat "provenance_verified!=true in " f)))
+         (_ (assert! "ASM-VRAM" (sj/jget-bool obj "vram_caps_ok" nil) (cat "vram_caps_ok!=true in " f)))
+         (_ (assert! "ASM-DIRTY" (fx= dty 0) (cat "dirty!=0 in " f)))
+         (_ (assert! "ASM-SAN" (equal san "4x_unmasked_0_0") (cat "sanitizers!=4x_unmasked_0_0 in " f)))
+         (_ (assert! "ASM-COMMIT" (equal (sj/jget-str obj "commit" "") exp-commit) (cat "commit mismatch in " f)))
+         (_ (assert! "ASM-BASE" (equal (sj/jget-str obj "base_ref" "") exp-base) (cat "base_ref mismatch in " f)))
+         (_ (assert! "ASM-TREE" (equal (sj/jget-str obj "tree_sha256" "") exp-tree) (cat "tree_sha256 mismatch in " f)))
+         (_ (assert! "ASM-PTX" (and (is-hex-len ptx 64) (or (equal exp-ptx "") (equal ptx exp-ptx))) (cat "ptx_sha256 mismatch in " f)))
+         (_ (assert! "ASM-WRK" (and (is-hex-len wrk 64) (or (equal exp-wrk "") (equal wrk exp-wrk))) (cat "worker_sha256 mismatch in " f)))
+         (_ (assert! "ASM-CMP" (and (is-hex-len cmp 64) (or (equal exp-comp "") (equal cmp exp-comp))) (cat "compiler_sha256 mismatch in " f)))
+         (_ (verify-cells-go (sj/jget-map obj "cells" (map)) exp-cells f)))
+    (vec raw ptx wrk cmp dty san)))
+
+(def- run-assemble-scorecards ((a100-dir str) (h100-dir str) (commit str) (base-ref str) (tree str)) -> i64 (!io !fs !fs-ro)
+  (let* ((_ (assert! "ASM-HEX" (and (is-hex-len commit 40) (is-hex-len base-ref 40) (is-hex-len tree 64)) "bad commit/base/tree hex"))
+         (c1a (list "ds_mla_bf16kv_decode_b1_ctx1024" "ds_mla_bf16kv_decode_b8_ctx1024" "ds_mla_fp8kv_decode_b32_ctx1024" "ds_mla_prefill_s512"))
+         (c1b (list "l4_maverick_decode_b1_ctx1024" "l4_maverick_decode_b8_ctx1024" "l4_maverick_decode_b32_ctx1024" "l4_maverick_prefill_s512"))
+         (c2  (list "g4_31b_decode_b1_ctx1024" "g4_31b_decode_b8_ctx1024" "g4_31b_decode_b32_ctx256" "g4_31b_prefill_s512"))
+         (c3  (list "gptoss_120b_decode_b1_ctx1024" "gptoss_120b_decode_b8_ctx1024" "gptoss_120b_decode_b32_ctx1024" "gptoss_120b_prefill_s512"))
+         (c4a (list "decode_b1" "decode_b8" "decode_b32"))
+         (c4b (list "train_6l_105m_b8_s512"))
+         (a1a (rd-cert-trim a100-dir "a100_1a_deepseek.json" "sm_80" commit base-ref tree "" "" "" c1a))
+         (p0 (at a1a 1)) (w0 (at a1a 2)) (c0 (at a1a 3)) (d0 (at a1a 4)) (s0 (at a1a 5))
+         (a1b (rd-cert-trim a100-dir "a100_1b_llama4.json" "sm_80" commit base-ref tree p0 w0 c0 c1b))
+         (a2  (rd-cert-trim a100-dir "a100_2_gemma4.json" "sm_80" commit base-ref tree p0 w0 c0 c2))
+         (a3  (rd-cert-trim a100-dir "a100_3_gptoss.json" "sm_80" commit base-ref tree p0 w0 c0 c3))
+         (a4a (rd-cert-trim a100-dir "a100_4a_llama31.json" "sm_80" commit base-ref tree p0 w0 c0 c4a))
+         (a4b (rd-cert-trim a100-dir "a100_4b_train.json" "sm_80" commit base-ref tree p0 w0 c0 c4b))
+         (h1a (rd-cert-trim h100-dir "h100_1a_deepseek.json" "sm_90a" commit base-ref tree p0 w0 c0 c1a))
+         (h1b (rd-cert-trim h100-dir "h100_1b_llama4.json" "sm_90a" commit base-ref tree p0 w0 c0 c1b))
+         (h2  (rd-cert-trim h100-dir "h100_2_gemma4.json" "sm_90a" commit base-ref tree p0 w0 c0 c2))
+         (h3  (rd-cert-trim h100-dir "h100_3_gptoss.json" "sm_90a" commit base-ref tree p0 w0 c0 c3))
+         (h4a (rd-cert-trim h100-dir "h100_4a_llama31.json" "sm_90a" commit base-ref tree p0 w0 c0 c4a))
+         (h4b (rd-cert-trim h100-dir "h100_4b_train.json" "sm_90a" commit base-ref tree p0 w0 c0 c4b))
+         (a-fa (wrap-envelope "sm_80" commit base-ref tree d0 s0 (cat "\"1a_deepseek\":" (at a1a 0) ",\"1b_llama4\":" (at a1b 0))))
+         (a-g4 (wrap-envelope "sm_80" commit base-ref tree d0 s0 (cat "\"2_gemma4\":" (at a2 0))))
+         (a-gp (wrap-envelope "sm_80" commit base-ref tree d0 s0 (cat "\"3_gptoss\":" (at a3 0))))
+         (a-rw (wrap-envelope "sm_80" commit base-ref tree d0 s0 (cat "\"4a_llama31\":" (at a4a 0) ",\"4b_train\":" (at a4b 0))))
+         (h-fa (cat (wrap-envelope "sm_90a" commit base-ref tree d0 s0 (cat "\"1a_deepseek\":" (at h1a 0) ",\"1b_llama4\":" (at h1b 0))) "\n"))
+         (h-g4 (cat (wrap-envelope "sm_90a" commit base-ref tree d0 s0 (cat "\"2_gemma4\":" (at h2 0))) "\n"))
+         (h-gp (cat (wrap-envelope "sm_90a" commit base-ref tree d0 s0 (cat "\"3_gptoss\":" (at h3 0))) "\n"))
+         (h-rw (cat (wrap-envelope "sm_90a" commit base-ref tree d0 s0 (cat "\"4a_llama31\":" (at h4a 0) ",\"4b_train\":" (at h4b 0))) "\n")))
+    (splice-legacy-json! "bench/ml/results_msl_frontier_arch_oss.json" "a100_pure_aln_dual_arch_abba" a-fa)
+    (splice-legacy-json! "bench/ml/results_msl_gemma4_31b_nvfp4_oss.json" "a100_pure_aln_dual_arch_abba" a-g4)
+    (splice-legacy-json! "bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json" "a100_pure_aln_dual_arch_abba" a-gp)
+    (splice-legacy-json! "bench/ml/results_msl_real_weights_convergence_oss.json" "a100_pure_aln_dual_arch_abba" a-rw)
+    (write-file "bench/ml/results_msl_h100_frontier_arch_oss.json" h-fa)
+    (write-file "bench/ml/results_msl_h100_gemma4_31b_nvfp4_oss.json" h-g4)
+    (write-file "bench/ml/results_msl_h100_gpt_oss_120b_mxfp4_oss.json" h-gp)
+    (write-file "bench/ml/results_msl_h100_real_weights_convergence_oss.json" h-rw)
+    (print "ASSEMBLE_SCORECARDS_OK") 0))
+
+(def- merge-cells ((cs (list (vec any))) (js-acc str) (ok-acc bool) (mx-res i64)) -> (vec any)
+  (if (null cs) (vec js-acc ok-acc mx-res)
+    (let* ((c (car cs)) (r (at c 2)))
+      (merge-cells (cdr cs) (if (equal js-acc "") (at c 0) (cat js-acc "," (at c 0)))
+                   (and ok-acc (at c 1)) (if (fx> r mx-res) r mx-res)))))
+
+(def- run-serving-suite ((e bm/Eng) (w Worker) (suite str) (n-blk i64) (n-steps i64) (use-gz bool)
+                         (pdir str) (out-path str) (w-sha str) (prov (vec any)) (init-free-mb i64)
+                         (t-ver str) (tr-ver str) (bstat str)) -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((sl (bm/build-slab-suite e suite))
+         (ck-pre (bm/eng-slab-checksum e (bm/slab-ptr sl) (bm/slab-bytes sl)))
+         (ipc-hex (d/drv-ipc-export-hex (bm/slab-ptr sl)))
+         (m-resp (worker-rpc w (cat "{\"cmd\":\"MAP_SLAB\",\"ipc_hex\":\"" ipc-hex
+                                    "\",\"slab_bytes\":" (str (bm/slab-bytes sl))
+                                    ",\"tensors\":" (bm/slab-json sl) "}")))
+         (_ (assert! "MAP-SLAB" (sj/jget-bool m-resp "ok" nil) (str m-resp)))
+         (cl-list
+           (cond
+             ((equal suite "4a_llama31")
+              (let ((st8 (if (fx> n-steps 16) 16 n-steps)) (st32 (if (fx> n-steps 8) 8 n-steps)))
+                (list (certify-serving-cell e sl w suite "decode_b1" 1 512 1 n-steps nil n-blk 4 use-gz pdir)
+                      (certify-serving-cell e sl w suite "decode_b8" 8 512 1 st8 nil n-blk 4 use-gz pdir)
+                      (certify-serving-cell e sl w suite "decode_b32" 32 512 1 st32 nil n-blk 4 use-gz pdir))))
+             ((equal suite "1a_deepseek")
+              (list (certify-serving-cell e sl w suite "ds_mla_bf16kv_decode_b1_ctx1024" 1 1024 1 n-steps nil n-blk 8 use-gz pdir)
+                    (certify-serving-cell e sl w suite "ds_mla_bf16kv_decode_b8_ctx1024" 8 1024 1 n-steps nil n-blk 8 use-gz pdir)
+                    (certify-serving-cell e sl w suite "ds_mla_fp8kv_decode_b32_ctx1024" 32 1024 1 n-steps t n-blk 8 use-gz pdir)
+                    (certify-serving-cell e sl w suite "ds_mla_prefill_s512" 1 512 512 4 nil n-blk 8 use-gz pdir)))
+             ((equal suite "1b_llama4")
+              (list (certify-serving-cell e sl w suite "l4_maverick_decode_b1_ctx1024" 1 1024 1 n-steps nil n-blk 8 use-gz pdir)
+                    (certify-serving-cell e sl w suite "l4_maverick_decode_b8_ctx1024" 8 1024 1 n-steps nil n-blk 8 use-gz pdir)
+                    (certify-serving-cell e sl w suite "l4_maverick_decode_b32_ctx1024" 32 1024 1 n-steps nil n-blk 8 use-gz pdir)
+                    (certify-serving-cell e sl w suite "l4_maverick_prefill_s512" 1 512 512 4 nil n-blk 8 use-gz pdir)))
+             ((equal suite "2_gemma4")
+              (let ((st1 (if (fx> n-steps 16) 16 n-steps)) (st8 (if (fx> n-steps 8) 8 n-steps)) (st32 (if (fx> n-steps 4) 4 n-steps)))
+                (list (certify-serving-cell e sl w suite "g4_31b_decode_b1_ctx1024" 1 1024 1 st1 nil n-blk 4 use-gz pdir)
+                      (certify-serving-cell e sl w suite "g4_31b_decode_b8_ctx1024" 8 1024 1 st8 nil n-blk 4 use-gz pdir)
+                      (certify-serving-cell e sl w suite "g4_31b_decode_b32_ctx256" 32 256 1 st32 nil n-blk 4 use-gz pdir)
+                      (certify-serving-cell e sl w suite "g4_31b_prefill_s512" 1 512 512 4 nil n-blk 4 use-gz pdir))))
+             ((equal suite "3_gptoss")
+              (let ((st8 (if (fx> n-steps 16) 16 n-steps)) (st32 (if (fx> n-steps 8) 8 n-steps)))
+                (list (certify-serving-cell e sl w suite "gptoss_120b_decode_b1_ctx1024" 1 1024 1 n-steps nil n-blk 4 use-gz pdir)
+                      (certify-serving-cell e sl w suite "gptoss_120b_decode_b8_ctx1024" 8 1024 1 st8 nil n-blk 4 use-gz pdir)
+                      (certify-serving-cell e sl w suite "gptoss_120b_decode_b32_ctx1024" 32 1024 1 st32 nil n-blk 4 use-gz pdir)
+                      (certify-serving-cell e sl w suite "gptoss_120b_prefill_s512" 1 512 512 4 nil n-blk 4 use-gz pdir))))
+             (t (error (cat "Unknown suite: " suite)))))
+         (mc (merge-cells cl-list "" t 0))
+         (cells-js (at mc 0)) (all-win (at mc 1)) (pt-res-b (at mc 2))
+         (u-resp (worker-rpc w "{\"cmd\":\"UNMAP_SLAB\"}"))
+         (_ (assert! "UNMAP-SLAB" (sj/jget-bool u-resp "ok" nil) (str u-resp)))
+         (ck-post (bm/eng-slab-checksum e (bm/slab-ptr sl) (bm/slab-bytes sl)))
+         (ck-ok (equal ck-pre ck-post))
+         (_ (assert! "SLAB-IMMUTABLE" ck-ok (cat "slab checksum changed: " ck-pre " vs " ck-post)))
+         (_ (bm/eng-free! e (bm/slab-ptr sl) (bm/slab-bytes sl)))
+         (_ (worker-rpc w "{\"cmd\":\"QUIT\"}"))
+         (_ (kill-worker! w))
+         (tot-mb (fx/ (bm/eng-tot-vram e) 1048576))
+         (peak-mb (fx/ (fx+ (fx- (bm/eng-tot-vram e) (bm/eng-min-free e)) 1048575) 1048576))
+         (comb-mb (fx/ (fx+ (fx+ (bm/eng-peak-alloc e) pt-res-b) 1048575) 1048576))
+         (cap-mb (suite-vram-cap-mb suite tot-mb (bm/eng-is-hopper e)))
+         (vram-ok (and (fx= (bm/eng-vram-err e) 0) (fx<= peak-mb cap-mb) (fx<= comb-mb cap-mb)))
+         (prescribed-ok (and (fx>= n-blk 20) (fx>= n-steps 32)))
+         (cert-ok (and use-gz prescribed-ok ck-ok vram-ok (at prov 0) all-win))
+         (js-out (cat "{\"scope\":\"standalone_pure_aln_exact_topology_synthetic_weights\","
+                      "\"benchmark_status\":\"" bstat "\","
+                      "\"suite\":\"" suite "\","
+                      "\"commit\":\"" (at prov 4) "\",\"base_ref\":\"" (at prov 9) "\",\"tree_sha256\":\"" (at prov 5) "\","
+                      "\"dirty\":" (str (at prov 10)) ",\"sanitizers\":\"" (at prov 11) "\","
+                      "\"compiler_sha256\":\"" (at prov 6) "\",\"cuda12_ver\":\"" (at prov 7) "\",\"cuda13_ver\":\"" (at prov 8) "\","
+                      "\"arch\":\"" (if (bm/eng-is-hopper e) "sm_90a" "sm_80") "\","
+                      "\"compute_cap\":\"" (str (bm/eng-cc-maj e)) "." (str (bm/eng-cc-min e)) "\","
+                      "\"gpu_name\":\"" (bm/eng-gpu-name e) "\",\"gpu_uuid\":\"" (bm/eng-gpu-uuid e) "\","
+                      "\"same_gpu_uuid\":" (if (at prov 2) "true" "false") ","
+                      "\"sm_count\":" (str (bm/eng-sm-cnt e)) ",\"bus_width_bits\":" (str (bm/eng-bus-w e)) ","
+                      "\"driver_ver\":" (str (bm/eng-drv-ver e)) ",\"total_vram_mb\":" (str tot-mb) ","
+                      "\"initial_free_vram_mb\":" (str init-free-mb) ",\"peak_used_vram_mb\":" (str peak-mb) ","
+                      "\"combined_alloc_vram_mb\":" (str comb-mb) ",\"vram_cap_mb\":" (str cap-mb) ","
+                      "\"vram_caps_ok\":" (if vram-ok "true" "false") ","
+                      "\"torch_version\":\"" t-ver "\",\"triton_version\":\"" tr-ver "\","
+                      "\"slab_bytes\":" (str (bm/slab-bytes sl)) ",\"slab_checksum_ok\":" (if ck-ok "true" "false") ","
+                      "\"provenance_verified\":" (if (at prov 0) "true" "false") ",\"provenance_note\":\"" (at prov 1) "\","
+                      "\"certified\":" (if cert-ok "true" "false") ","
+                      "\"ptx_sha256\":\"" (bm/eng-ptx-sha e) "\",\"worker_sha256\":\"" w-sha "\","
+                      "\"cells\":{" cells-js "}}\n")))
+    (write-file out-path js-out)
+    (bm/eng-destroy! e)
+    (print (cat "SUITE_DONE " suite " certified=" (if cert-ok "true" "false") " out=" out-path))
+    (if cert-ok 0 1)))
+
+(def- inline-gz-pos-ctrl! ((e bm/Eng)) -> i64 (!io !ffi)
+  (let* ((hk8 (d/d-calloc 64 1))
+         (_ (gz/gz-arm 1))
+         (p (bm/eng-alloc! e 4096))
+         (_ (gz/gz-arm 0))
+         (hk (gz/gz-hook-sum hk8))
+         (_ (bm/eng-free! e p 4096))
+         (_ (d/d-free hk8)))
+    (assert! "GATE-Z-LIVE" (fx>= hk 1) (cat "Gate Z interposer inactive during certification: hooks=" (str hk))) 0))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !ffi)
+  (let* ((args (sys-argv))
+         (req-arch (flag-val args "--require-arch=" ""))
+         (do-gz-pc (has-flag args "--gate-z-pos-ctrl"))
+         (do-self (has-flag args "--self-test"))
+         (do-asm (has-flag args "--assemble-scorecards"))
+         (suite (flag-val args "--suite=" "4a_llama31"))
+         (worker-bin (flag-val args "--worker-bin=" ""))
+         (worker-src (flag-val args "--worker-src=" "bench/ml/bench_p1b_frontier_pt_worker.py"))
+         (gz-so (flag-val args "--gate-z-so=" ""))
+         (n-blk (let ((s0 (flag-val args "--blocks=" "20"))) (int s0)))
+         (n-steps (let ((s0 (flag-val args "--steps=" "32"))) (int s0)))
+         (out-path (flag-val args "--out=" "/tmp/p1b_out.json"))
+         (pdir (flag-val args "--parity-dir=" "/tmp/p1b_parity"))
+         (use-gz (not (has-flag args "--no-gate-z")))
+         (build-log (flag-val args "--build-record=" ""))
+         (gs-log (flag-val args "--gate-s-log=" ""))
+         (gm-log (flag-val args "--gate-m-log=" ""))
+         (gr-log (flag-val args "--repo-gate-log=" ""))
+         (exp-base (flag-val args "--expected-base-ref=" ""))
+         (ckpt-dir (flag-val args "--checkpoint-dir=" ""))
+         (req-same-uuid (not (has-flag args "--allow-remote-uuid"))))
+    (cond
+      (do-self (run-gate-n-self-test))
+      (do-gz-pc (run-gate-z-pos-ctrl req-arch))
+      (do-asm (run-assemble-scorecards (flag-val args "--a100-dir=" "") (flag-val args "--h100-dir=" "")
+                                       (flag-val args "--commit=" "") exp-base (flag-val args "--tree-sha=" "")))
+      (t
+       ;; Fork worker BEFORE CUDA initialization (eliminates fork-after-CUDA hazard completely!)
+       (let* ((_ (assert! "ARGS" (not (equal worker-bin "")) "missing --worker-bin=<par>"))
+              (_ (if (not (equal ckpt-dir "")) (error "UNSUPPORTED_OPTION: --checkpoint-dir is not supported in standalone synthetic-weight serving") 0))
+              (w (spawn-worker worker-bin))
+              (e (bm/eng-init! req-arch))
+              (_ (if use-gz (inline-gz-pos-ctrl! e) 0))
+              (init-free-mb (fx/ (bm/eng-record-min-free! e) 1048576))
+              (info (worker-rpc w (cat "{\"cmd\":\"INFO\",\"gpu_uuid\":\"" (bm/eng-gpu-uuid e) "\"}")))
+              (_ (assert! "WORKER-INFO" (sj/jget-bool info "ok" nil) (str info)))
+              (w-live-sha (sj/jget-str info "worker_sha256" ""))
+              (t-ver (sj/jget-str info "torch_version" "unknown"))
+              (tr-ver (sj/jget-str info "triton_version" "unknown"))
+              (bstat (if (sj/jget-bool info "offline_host_pytorch" nil) "provisional_offline_host_pytorch" "certified_dual_arch_abba"))
+              (nf-pt (worker-rpc w "{\"cmd\":\"NEG_FINITE_TEST\"}"))
+              (_ (assert! "PT-NEG-FIN" (sj/jget-bool nf-pt "ok" nil) (str nf-pt)))
+              (prov (verify-4way-provenance e build-log gs-log gm-log gr-log exp-base worker-src gz-so w-live-sha req-same-uuid))
+              (w-sha (at prov 3)))
+         (if (equal suite "4b_train")
+           (run-suite-4b e w n-blk use-gz pdir out-path w-sha prov init-free-mb t-ver tr-ver bstat)
+           (run-serving-suite e w suite n-blk n-steps use-gz pdir out-path w-sha prov init-free-mb t-ver tr-ver bstat)))))))

@@ -90,7 +90,7 @@ Canonical live doc: [`../media.md`](../media.md)
 - [`alien-mobile-media-w8-addendum.md`](media/alien-mobile-media-w8-addendum.md) (formerly `docs/ALIEN-MOBILE-MEDIA-W8-ADDENDUM.md`)
 - [`alien-mobile-media-w9-addendum.md`](media/alien-mobile-media-w9-addendum.md) (formerly `docs/ALIEN-MOBILE-MEDIA-W9-ADDENDUM.md`)
 
-## Alien-ML & GPU (`docs/designs/ml/`, 22 docs)
+## Alien-ML & GPU (`docs/designs/ml/`, 23 docs)
 
 Canonical live doc: [`../ml.md`](../ml.md)
 
@@ -110,6 +110,7 @@ Canonical live doc: [`../ml.md`](../ml.md)
 - [`alien-moe-design.md`](ml/alien-moe-design.md) (formerly `docs/ALIEN-MOE-DESIGN.md`)
 - [`alien-p1b-b2a-pure-aln-design.md`](ml/alien-p1b-b2a-pure-aln-design.md) (formerly `docs/ALIEN-P1B-B2A-PURE-ALN-DESIGN.md`)
 - [`alien-p1b-b2b-pure-aln-design.md`](ml/alien-p1b-b2b-pure-aln-design.md) (formerly `docs/ALIEN-P1B-B2B-PURE-ALN-DESIGN.md`)
+- [`alien-p1b-frontier-pure-aln-design.md`](ml/alien-p1b-frontier-pure-aln-design.md) (Tier P1-B Wave 2 Pure-Alien dual-arch A100 `sm_80` + Deep Hopper H100 `sm_90a` Frontier Architectures & Real-Weights Convergence)
 - [`alien-p1b-pure-aln-design.md`](ml/alien-p1b-pure-aln-design.md) (formerly `docs/ALIEN-P1B-PURE-ALN-DESIGN.md`)
 - [`alien-privacy-wh-ml-design.md`](ml/alien-privacy-wh-ml-design.md) (formerly `docs/ALIEN-PRIVACY-WH-ML-DESIGN.md`)
 - [`alien-pure-aln-gpu-design.md`](ml/alien-pure-aln-gpu-design.md) (formerly `docs/ALIEN-PURE-ALN-GPU-DESIGN.md`)

@@ -1,0 +1,594 @@
+;;; bench/ml/bench_p1b_frontier_train4b.aln -- Pure-Alien Suite 4B Training Engine
+;;; Paired 6L Llama-105M (L=6, D=768, H=12, Hkv=4, Dh=64, FF=2048, V=50304, B=8, S=512)
+;;; using 100% frozen lib/train_ptx_all.aln bundles (mtc, mtf2, mtf3) + cuBLASLt.
+;;; Implements Phase 1 (500-step paired convergence) and Phase 2 (10-step steady-state
+;;; CUDA Graph replay with full AdamW state restore including persisted b1^t/b2^t
+;;; buffers and 2-cycle restore-and-replay qualification).
+
+(module bench_p1b_frontier_train4b
+  (import sh :as sh)
+  (import p1b_cuda_drv :as d)
+  (import bench_p1b_frontier_models :as bm)
+  (export T4B t4b-init! t4b-free! t4b-restore! t4b-run-step! t4b-capture-10! t4b-replay-10!
+          t4b-read-slot-loss t4b-read-slot-gnorm t4b-read-step-val t4b-read-all-10 t4b-dump-opt-state!
+          t4b-check-final-finite! t4b-n-params t4b-w-master t4b-adam-m t4b-adam-v t4b-state t4b-out-slot
+          t4b-cg-exec t4b-step-losses t4b-step-gnorms)
+
+  ;; Exact PairedLlama6L layout (matches PyTorch model.parameters() 1:1):
+  ;; N = 50304*768 (embed) + 768 (fnorm) + 50304*768 (lm_head) + 6 * 6,292,992 (layers) = 115,025,664
+  (def- T4B_L () -> i64 6)
+  (def- T4B_D () -> i64 768)
+  (def- T4B_H () -> i64 12)
+  (def- T4B_HKV () -> i64 4)
+  (def- T4B_DH () -> i64 64)
+  (def- T4B_FF () -> i64 2048)
+  (def- T4B_V () -> i64 50304)
+  (def- T4B_B () -> i64 8)
+  (def- T4B_S () -> i64 512)
+  (def- T4B_M () -> i64 4096)
+  (def- T4B_QKVD () -> i64 1280)
+  (def- T4B_LY_P () -> i64 6292992)
+  (def- T4B_N () -> i64 115025664)
+  ;; Offsets within flat param slab (in elements):
+  ;; embed=0, fnorm=38633472, lm_head=38634240, layers_base=77267712
+  ;; Within each layer: in_norm=0, post_norm=768, wqkv=1536, wo=984576, wgu=1574400, wd=4720128
+  (def- off-embed () -> i64 0)
+  (def- off-fnorm () -> i64 38633472)
+  (def- off-lmhead () -> i64 38634240)
+  (def- off-ly ((l i64) (sub i64)) -> i64 (fx+ 77267712 (fx+ (fx* l 6292992) sub)))
+
+  (struct T4B (n-params i64) (w-master i64) (w-bf16 i64) (grad-f32 i64) (adam-m i64) (adam-v i64)
+              (snap-w i64) (snap-m i64) (snap-v i64) (snap-st i64)
+              (state i64) (d-win i64) (in-sc i64) (opt-sc i64) (out-slot i64) (norm-parts i64)
+              (bx i64) (by i64) (cos-t i64) (sin-t i64)
+              ;; Per-layer saved activations (L=6) + shared workspaces
+              (act-h i64) (act-xmid i64) (act-qkv i64) (act-ao i64) (act-gu i64)
+              (act-inv1 i64) (act-inv2 i64) (act-fam i64) (act-fal i64)
+              (ws-hf i64) (ws-dhf i64) (ws-dxa i64) (ws-dxb i64) (ws-irf i64) (ws-rmet i64)
+              (ws-logc i64) (ws-xn1 i64) (ws-xn2 i64) (ws-act i64) (ws-dact i64) (ws-dgu i64)
+              (ws-dxn i64) (ws-dq i64) (ws-dk i64) (ws-dv i64) (ws-dqkv i64) (ws-fad i64) (ws-rmsp i64)
+              (lt-cache i64) (cg-exec i64) (cg-raw i64)
+              (step-losses i64) (step-gnorms i64) (fns (map str i64)))
+
+  (def- align256 ((n i64)) -> i64 (fxand (fx+ n 255) -256))
+
+  ;; Load frozen train_ptx_all kernel handles + configure dynamic smem (> 48 KiB) for FA2/FA3
+  (def- load-fn-go ((m i64) (names (list str)) (sc i64) (acc (map str i64))) -> (map str i64) !ffi
+    (if (null names) acc
+      (let* ((nm (car names)) (_ (d/cu-ok! nm (d/cu-mfn sc m nm))) (fh (d/read-u64 sc 0)))
+        (load-fn-go m (cdr names) sc (put acc nm fh)))))
+
+  (def- set-arg-u64 ((e bm/Eng) (idx i64) (v i64)) -> i64 !ffi
+    (let ((p (fx+ (bm/eng-kargs e) (fx* idx 8))))
+      (d/write-u64 p 0 v) (d/write-u64 (bm/eng-kptrs e) (fx* idx 8) p) 0))
+
+  (def- set-arg-u32 ((e bm/Eng) (idx i64) (v i64)) -> i64 !ffi
+    (let ((p (fx+ (bm/eng-kargs e) (fx* idx 8))))
+      (d/write-i32 p 0 v) (d/write-u64 (bm/eng-kptrs e) (fx* idx 8) p) 0))
+
+  (def- set-arg-f32 ((e bm/Eng) (idx i64) (v f64)) -> i64 !ffi
+    (let ((p (fx+ (bm/eng-kargs e) (fx* idx 8))))
+      (d/write-f32 p 0 v) (d/write-u64 (bm/eng-kptrs e) (fx* idx 8) p) 0))
+
+  (def- t-launch! ((e bm/Eng) (t4 T4B) (nm str) (gx i64) (gy i64) (bx i64) (smem i64)) -> i64 !ffi
+    (d/cu-ok! nm (d/cu-launch (get (t4b-fns t4) nm) gx gy 1 bx 1 1 smem (bm/eng-st e) (bm/eng-kptrs e) 0)))
+
+  ;; General row-major BF16 GEMM (supports all 3 transpose configs + BF16 or FP32 output, cached for CUDAGraph!)
+  ;; Computes D[M, N] = op(A) @ op(B) + beta * C[M, N]
+  ;; trA=0: A is [M, K], trA=1: A is [K, M]; trB=0: B is [K, N], trB=1: B is [N, K]
+  ;; Col-major view: D_col[N, M] = op(B_col) @ op(A_col)
+  ;;   opA_cm = trB (rA = trB ? K : N, cA = trB ? N : K, lda = trB ? K : N)
+  ;;   opB_cm = trA (rB = trA ? M : K, cB = trA ? K : M, ldb = trA ? M : K)
+  (def- tlt-hash ((m i64) (n i64) (k i64) (fl i64)) -> i64
+    (fxand (fx+ (fx* m 131) (fx+ (fx* n 17) (fx+ (fx* k 7) (fx* fl 31)))) 255))
+
+  (def- tlt-find-go ((base i64) (idx i64) (p i64) (m i64) (n i64) (k i64) (fl i64)) -> i64 !ffi
+    (if (fx>= p 256) 0
+      (let ((sl (fx+ base (fx* idx 128))))
+        (cond
+          ((fx= (d/read-i32 sl 16) 0) 0)
+          ((and (fx= (d/read-i32 sl 0) m) (fx= (d/read-i32 sl 4) n)
+                (fx= (d/read-i32 sl 8) k) (fx= (d/read-i32 sl 12) fl)) sl)
+          (t (tlt-find-go base (fxand (fx+ idx 1) 255) (fx+ p 1) m n k fl))))))
+
+  (def- tlt-store-go ((base i64) (idx i64) (p i64) (m i64) (n i64) (k i64) (fl i64)
+                      (op i64) (la i64) (lb i64) (lc i64) (algo i64)) -> i64 !ffi
+    (if (fx>= p 256) (error "t4b lt-cache full")
+      (let ((sl (fx+ base (fx* idx 128))))
+        (if (fx= (d/read-i32 sl 16) 0)
+          (progn
+            (d/write-i32 sl 0 m) (d/write-i32 sl 4 n) (d/write-i32 sl 8 k) (d/write-i32 sl 12 fl)
+            (d/write-u64 sl 24 op) (d/write-u64 sl 32 la) (d/write-u64 sl 40 lb) (d/write-u64 sl 48 lc)
+            (d/d-memcpy (fx+ sl 56) algo 64) (d/write-i32 sl 16 1) sl)
+          (tlt-store-go base (fxand (fx+ idx 1) 255) (fx+ p 1) m n k fl op la lb lc algo)))))
+
+  (def- tlt-gemm! ((e bm/Eng) (t4 T4B) (m i64) (n i64) (k i64)
+                   (tra i64) (da i64) (trb i64) (db i64) (dc i64) (out-f32 i64) (beta f64)) -> i64 !ffi
+    (let* ((fl (fxor tra (fxor (fxshl trb 1) (fxshl out-f32 2))))
+           (sc (bm/eng-sc e)) (lh (bm/eng-lt-h e))
+           (hit (tlt-find-go (t4b-lt-cache t4) (tlt-hash m n k fl) 0 m n k fl))
+           (sl (if (not (fx= hit 0)) hit
+                 (let* ((dt-cd (if (fx= out-f32 0) 14 0))
+                        (ra (if (fx= trb 0) n k)) (ca (if (fx= trb 0) k n))
+                        (rb (if (fx= tra 0) k m)) (cb (if (fx= tra 0) m k))
+                        (_ (d/cu-ok! "tdn" (d/lt-dnew sc 68 0))) (op (d/read-u64 sc 0))
+                        (_ (d/write-i32 sc 0 trb)) (_ (d/cu-ok! "tta" (d/lt-dset op 3 sc 4)))
+                        (_ (d/write-i32 sc 0 tra)) (_ (d/cu-ok! "ttb" (d/lt-dset op 4 sc 4)))
+                        (_ (d/cu-ok! "tla" (d/lt-lnew sc 14 ra ca ra))) (la (d/read-u64 sc 0))
+                        (_ (d/cu-ok! "tlb" (d/lt-lnew sc 14 rb cb rb))) (lb (d/read-u64 sc 0))
+                        (_ (d/cu-ok! "tlc" (d/lt-lnew sc dt-cd n m n))) (lc (d/read-u64 sc 0))
+                        (hres (d/d-calloc 16 96)) (hret (fx+ sc 256))
+                        (_ (d/cu-ok! "theur" (d/lt-heur lh op la lb lc lc (bm/eng-lt-pref e) 16 hres hret)))
+                        (saved (tlt-store-go (t4b-lt-cache t4) (tlt-hash m n k fl) 0 m n k fl op la lb lc hres))
+                        (_ (d/d-free hres)))
+                   saved)))
+           (op (d/read-u64 sl 24)) (la (d/read-u64 sl 32)) (lb (d/read-u64 sl 40)) (lc (d/read-u64 sl 48))
+           (al (fx+ sc 32)) (be (fx+ sc 40))
+           (_ (d/write-f32 al 0 1.0)) (_ (d/write-f32 be 0 beta)))
+      (d/cu-ok! "tmm" (d/lt-mm lh op al db la da lb be dc lc dc lc (fx+ sl 56) (bm/eng-lt-ws e) 33554432 (bm/eng-st e))) 0))
+
+  (def- free-tlt-go ((base i64) (i i64)) -> i64 !ffi
+    (if (fx>= i 256) 0
+      (let ((sl (fx+ base (fx* i 128))))
+        (if (not (fx= (d/read-i32 sl 16) 0))
+          (progn (d/lt-ldel (d/read-u64 sl 32)) (d/lt-ldel (d/read-u64 sl 40))
+                 (d/lt-ldel (d/read-u64 sl 48)) (d/lt-ddel (d/read-u64 sl 24)) 0) 0)
+        (free-tlt-go base (fx+ i 1)))))
+
+  ;; Deterministic FP32 parameter init (embed/weights ~ N(0, 0.02), norms = 1.0) + export to init_dir for PyTorch!
+  (def- lcg31 ((s i64)) -> i64 (fxand (fx+ (fx* (fxand s 2147483647) 1103515245) 12345) 2147483647))
+
+  (def- fill-f32-buf! ((hb i64) (i i64) (n i64) (seed i64) (sc f64) (bias f64)) -> i64 !ffi
+    (if (fx>= i n) seed
+      (let* ((r1 (lcg31 seed)) (r2 (lcg31 r1))
+             (u1 (f64/ (f64 (fxand (fxshr r1 7) 65535)) 32768.0))
+             (u2 (f64/ (f64 (fxand (fxshr r2 7) 65535)) 32768.0))
+             (v (f64+ bias (f64* sc (f64- (f64+ u1 u2) 2.0)))))
+        (d/write-f32 hb (fx* i 4) v)
+        (fill-f32-buf! hb (fx+ i 1) n r2 sc bias))))
+
+  (def- write-c-file! ((path str) (buf i64) (nbytes i64)) -> i64 !ffi
+    (d/d-write-file-raw path buf nbytes))
+
+  (def- init-param-slice! ((e bm/Eng) (w-dev i64) (el-off i64) (n i64) (idx i64) (seed i64)
+                           (sc f64) (bias f64) (init-dir str)) -> i64 (!io !fs !ffi)
+    (let* ((nb (fx* n 4))
+           (hb (d/d-calloc nb 1))
+           (s1 (fill-f32-buf! hb 0 n seed sc bias))
+           (_ (d/cu-ok! "phtod" (d/cu-htod (fx+ w-dev (fx* el-off 4)) hb nb)))
+           (_ (if (not (equal init-dir "")) (write-c-file! (cat init-dir "/p_" (str idx) ".f32") hb nb) 0))
+           (_ (d/d-free hb)))
+      s1))
+
+  (def- init-ly-params! ((e bm/Eng) (w-dev i64) (l i64) (seed i64) (init-dir str)) -> i64 (!io !fs !ffi)
+    (if (fx>= l 6) seed
+      (let* ((bi (fx+ 3 (fx* l 6)))
+             (s1 (init-param-slice! e w-dev (off-ly l 0) 768 bi seed 0.0 1.0 init-dir))
+             (s2 (init-param-slice! e w-dev (off-ly l 768) 768 (fx+ bi 1) s1 0.0 1.0 init-dir))
+             (s3 (init-param-slice! e w-dev (off-ly l 1536) 983040 (fx+ bi 2) s2 0.02 0.0 init-dir))
+             (s4 (init-param-slice! e w-dev (off-ly l 984576) 589824 (fx+ bi 3) s3 0.02 0.0 init-dir))
+             (s5 (init-param-slice! e w-dev (off-ly l 1574400) 3145728 (fx+ bi 4) s4 0.02 0.0 init-dir))
+             (s6 (init-param-slice! e w-dev (off-ly l 4720128) 1572864 (fx+ bi 5) s5 0.02 0.0 init-dir)))
+        (init-ly-params! e w-dev (fx+ l 1) s6 init-dir))))
+
+  ;; IID minibatch sampling of contiguous 512-bigram passages from real repository text bytes (500 x 8 x 512).
+  (def- fill-repo-tokens-go ((hbx i64) (hby i64) (src i64) (slen i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let* ((seq-id (fxshr i 9)) (pos-in-seq (fxand i 511))
+             (span (if (fx> slen 1032) (fx- slen 1030) 1))
+             (base (fxmod (fxand (fxshr (fx* (fx+ seq-id 1) 2654435761) 8) 2147483647) span))
+             (p0 (fxmod (fx+ base (fx* pos-in-seq 2)) slen)) (p1 (fxmod (fx+ p0 1) slen))
+             (p2 (fxmod (fx+ p0 2) slen)) (p3 (fxmod (fx+ p0 3) slen))
+             (b0 (fxand (ffi-read-u8 src p0) 255)) (b1 (fxand (ffi-read-u8 src p1) 255))
+             (b2 (fxand (ffi-read-u8 src p2) 255)) (b3 (fxand (ffi-read-u8 src p3) 255))
+             (t0 (fxmod (fx+ (fx* b0 256) b1) 50304))
+             (t1 (fxmod (fx+ (fx* b2 256) b3) 50304)))
+        (d/write-i32 hbx (fx* i 4) t0)
+        (d/write-i32 hby (fx* i 4) t1)
+        (fill-repo-tokens-go hbx hby src slen (fx+ i 1) n))))
+
+  (def- copy-txt-go ((buf i64) (txt str) (idx i64) (tl i64)) -> i64 !ffi
+    (if (fx>= idx tl) tl
+      (progn (ffi-write-u8 buf idx (byte txt idx)) (copy-txt-go buf txt (fx+ idx 1) tl))))
+
+  (def- load-repo-corpus ((buf i64) (cap i64)) -> i64 (!io !fs !fs-ro !ffi)
+    (let* ((t1 (if (sh/file-p "README.md") (read-file "README.md") ""))
+           (t2 (if (sh/file-p "docs/README.md") (read-file "docs/README.md") ""))
+           (t3 (if (sh/file-p "docs/benchmarks.md") (read-file "docs/benchmarks.md") ""))
+           (t4 (if (sh/file-p "docs/designs/ml/alien-p1b-frontier-pure-aln-design.md") (read-file "docs/designs/ml/alien-p1b-frontier-pure-aln-design.md") ""))
+           (comb (cat t1 "\n" t2 "\n" t3 "\n" t4))
+           (_ (if (fx<= (len comb) 512) (error "FATAL: missing repository corpus files for Suite 4B training") 0))
+           (tl (if (fx< (len comb) cap) (len comb) cap)))
+      (copy-txt-go buf comb 0 tl)))
+
+  (def- init-t4b-data! ((e bm/Eng) (bx-d i64) (by-d i64) (init-dir str)) -> i64 (!io !fs !fs-ro !ffi)
+    (let* ((n (fx* 500 4096)) (nb (fx* n 4))
+           (hbx (d/d-calloc nb 1)) (hby (d/d-calloc nb 1))
+           (cbuf (d/d-calloc 524288 1)) (clen (load-repo-corpus cbuf 524288))
+           (_ (fill-repo-tokens-go hbx hby cbuf clen 0 n))
+           (_ (d/d-free cbuf))
+           (_ (d/cu-ok! "bxhtod" (d/cu-htod bx-d hbx nb)))
+           (_ (d/cu-ok! "byhtod" (d/cu-htod by-d hby nb)))
+           (_ (if (not (equal init-dir ""))
+                (progn (write-c-file! (cat init-dir "/bx.i32") hbx nb)
+                       (write-c-file! (cat init-dir "/by.i32") hby nb) 0) 0))
+           (_ (d/d-free hbx)) (_ (d/d-free hby)))
+      0))
+
+  ;; Cast master_w -> bf16_w and snapshot initial weights + optimizer state
+  (def- cast-master! ((e bm/Eng) (t4 T4B)) -> i64 !ffi
+    (set-arg-u64 e 0 (t4b-w-master t4)) (set-arg-u64 e 1 (t4b-w-bf16 t4)) (set-arg-u64 e 2 (T4B_N))
+    (t-launch! e t4 "k_cast_f32_to_bf16" (fx/ (fx+ (T4B_N) 255) 256) 1 256 0))
+
+  (def t4b-init! ((e bm/Eng) (init-dir str)) -> T4B (!io !fs !fs-ro !ffi)
+    (let* ((sc (bm/eng-sc e)) (N (T4B_N)) (M (T4B_M)) (D (T4B_D)) (L (T4B_L))
+           (f1 (load-fn-go (bm/eng-mtc e)
+                 (list "k_reset_window_state" "k_init_optim_state" "k_embed_fwd" "k_embed_bwd_atomic"
+                       "k_cast_f32_to_bf16" "k_rmsnorm_fwd" "k_add_rmsnorm_fwd" "k_add_bf16"
+                       "k_rmsnorm_bwd_add" "k_rmsnorm_bwd_reduce_gamma" "k_rope_inplace"
+                       "k_rope_bwd_pack_fast" "k_swiglu_fwd" "k_swiglu_bwd"
+                       "k_chunked_xent_zloss_fwd_bwd" "k_reduce_row_metrics"
+                       "k_flat_grad_norm_part" "k_flat_grad_norm_finish"
+                       "k_flat_adamw_validate" "k_flat_adamw_commit") sc (map)))
+           (f2 (load-fn-go (bm/eng-mtf2 e)
+                 (list "k_fa2_fwd_d64" "k_fa2_bwd_preprocess" "k_fa2_bwd_dkv_dq_d64") sc f1))
+           (f3 (if (bm/eng-is-hopper e)
+                 (load-fn-go (bm/eng-mtf3 e) (list "k_fa3_fwd_d64_sm90" "k_fa3_bwd_dkv_dq_d64_sm90") sc f2)
+                 f2))
+           (_ (d/cu-ok! "fa2fs" (d/cu-fset (get f3 "k_fa2_fwd_d64") 8 98304)))
+           (_ (d/cu-ok! "fa2bs" (d/cu-fset (get f3 "k_fa2_bwd_dkv_dq_d64") 8 98304)))
+           (_ (if (bm/eng-is-hopper e)
+                (progn (d/cu-ok! "fa3fs" (d/cu-fset (get f3 "k_fa3_fwd_d64_sm90") 8 98304))
+                       (d/cu-ok! "fa3bs" (d/cu-fset (get f3 "k_fa3_bwd_dkv_dq_d64_sm90") 8 98304)) 0) 0))
+           ;; Allocate parameter, gradient, optimizer, snapshot, and state buffers
+           (w-m (bm/eng-alloc! e (fx* N 4))) (w-b (bm/eng-alloc! e (fx* N 2)))
+           (gr (bm/eng-alloc! e (fx* N 4))) (am (bm/eng-alloc! e (fx* N 4))) (av (bm/eng-alloc! e (fx* N 4)))
+           (sw (bm/eng-alloc! e (fx* N 4))) (sm 0) (sv 0)
+           (sst (bm/eng-alloc! e 256)) (stp (bm/eng-alloc! e 256))
+           (dwin (bm/eng-alloc! e 256)) (insc (bm/eng-alloc! e 256))
+           (optsc (bm/eng-alloc! e 256)) (oslot (bm/eng-alloc! e 256))
+           (nparts (bm/eng-alloc! e 2048))
+           (bx (bm/eng-alloc! e (fx* 500 (fx* M 4)))) (by (bm/eng-alloc! e (fx* 500 (fx* M 4))))
+           (rp (bm/build-rope-tables-gpu e 520 64 10000.0 0))
+           ;; Per-layer activations (L=6): h[L+1,M,D], xmid[L,M,D], qkv[L,M,1280], ao[L,M,D], gu[L,M,4096], inv1/2[L,M], fam/fal[L,B*H*S]
+           (ah (bm/eng-alloc! e (fx* (fx+ L 1) (fx* M (fx* D 2)))))
+           (axm (bm/eng-alloc! e (fx* L (fx* M (fx* D 2)))))
+           (aqkv (bm/eng-alloc! e (fx* L (fx* M (fx* 1280 2)))))
+           (aao (bm/eng-alloc! e (fx* L (fx* M (fx* D 2)))))
+           (agu (bm/eng-alloc! e (fx* L (fx* M (fx* 4096 2)))))
+           (ai1 (bm/eng-alloc! e (fx* L (fx* M 4)))) (ai2 (bm/eng-alloc! e (fx* L (fx* M 4))))
+           (afm (bm/eng-alloc! e (fx* L (fx* (fx* 8 (fx* 12 512)) 4))))
+           (afl (bm/eng-alloc! e (fx* L (fx* (fx* 8 (fx* 12 512)) 4))))
+           ;; Shared layer workspaces
+           (whf (bm/eng-alloc! e (fx* M (fx* D 2)))) (wdhf (bm/eng-alloc! e (fx* M (fx* D 2))))
+           (wdxa (bm/eng-alloc! e (fx* M (fx* D 2)))) (wdxb (bm/eng-alloc! e (fx* M (fx* D 2))))
+           (wirf (bm/eng-alloc! e (fx* M 4))) (wrmet (bm/eng-alloc! e (fx* M 16)))
+           (wlogc (bm/eng-alloc! e (fx* 1024 (fx* 50304 2))))
+           (wxn1 (bm/eng-alloc! e (fx* M (fx* D 2)))) (wxn2 (bm/eng-alloc! e (fx* M (fx* D 2))))
+           (wact (bm/eng-alloc! e (fx* M (fx* 2048 2)))) (wdact (bm/eng-alloc! e (fx* M (fx* 2048 2))))
+           (wdgu (bm/eng-alloc! e (fx* M (fx* 4096 2)))) (wdxn (bm/eng-alloc! e (fx* M (fx* D 2))))
+           (wdq (bm/eng-alloc! e (fx* M (fx* D 4)))) (wdk (bm/eng-alloc! e (fx* M (fx* 256 4))))
+           (wdv (bm/eng-alloc! e (fx* M (fx* 256 4)))) (wdqkv (bm/eng-alloc! e (fx* M (fx* 1280 2))))
+           (wfad (bm/eng-alloc! e (fx* (fx* 8 (fx* 12 512)) 4))) (wrmsp (bm/eng-alloc! e (fx* 108 (fx* D 4))))
+           (sloss (bm/eng-alloc! e 256)) (sgnrm (bm/eng-alloc! e 256))
+           (ltc (d/d-calloc 256 128))
+           (t4 (make-t4b N w-m w-b gr am av sw sm sv sst stp dwin insc optsc oslot nparts bx by
+                         (at rp 0) (at rp 1) ah axm aqkv aao agu ai1 ai2 afm afl
+                         whf wdhf wdxa wdxb wirf wrmet wlogc wxn1 wxn2 wact wdact wdgu wdxn
+                         wdq wdk wdv wdqkv wfad wrmsp ltc 0 0 sloss sgnrm f3))
+           ;; Initialize params + export to init-dir for PyTorch
+           (s1 (init-param-slice! e w-m (off-embed) (fx* 50304 768) 0 4001 0.02 0.0 init-dir))
+           (s2 (init-param-slice! e w-m (off-fnorm) 768 1 s1 0.0 1.0 init-dir))
+           (s3 (init-param-slice! e w-m (off-lmhead) (fx* 50304 768) 2 s2 0.02 0.0 init-dir))
+           (_ (init-ly-params! e w-m 0 s3 init-dir))
+           (_ (init-t4b-data! e bx by init-dir))
+           ;; Initialize scalars: in_sc = {1/4096, 1/4096}, opt_sc = {lr=3e-4, wid=0, vt=4096} matching Design Spec Section 1 & Section 2.2
+           (hb (d/d-calloc 64 1))
+           (_ (d/write-f32 hb 0 (f64/ 1.0 4096.0)))
+           (_ (d/write-f32 hb 4 (f64/ 1.0 4096.0)))
+           (_ (d/cu-ok! "isc" (d/cu-htod insc hb 16)))
+           (_ (d/write-f32 hb 0 0.0003)) (_ (d/write-u64 hb 8 0)) (_ (d/write-u64 hb 16 4096))
+           (_ (d/cu-ok! "osc" (d/cu-htod optsc hb 32)))
+           (_ (d/d-free hb))
+           ;; Zero adam_m, adam_v, init AtOptimStepState (104B) & capture initial snapshot
+           (_ (d/cu-ok! "zam" (d/cu-memset8-async am 0 (fx* N 4) (bm/eng-st e))))
+           (_ (d/cu-ok! "zav" (d/cu-memset8-async av 0 (fx* N 4) (bm/eng-st e))))
+           (_ (set-arg-u64 e 0 stp)) (_ (t-launch! e t4 "k_init_optim_state" 1 1 32 0))
+           (_ (cast-master! e t4))
+           (_ (d/cu-ok! "snw" (d/cu-dtod sw w-m (fx* N 4) (bm/eng-st e))))
+           (_ (d/cu-ok! "snst" (d/cu-dtod sst stp 104 (bm/eng-st e))))
+           (_ (d/cu-ok! "tsync" (d/cu-st-sync (bm/eng-st e)))))
+      t4))
+
+  ;; Full in-place restore: master_w, zeroed adam_m/adam_v, FULL 104B AtOptimStepState (step + b1^t + b2^t!), bf16_w
+  (def t4b-restore! ((e bm/Eng) (t4 T4B)) -> i64 !ffi
+    (let ((st (bm/eng-st e)) (nb (fx* (t4b-n-params t4) 4)))
+      (d/cu-ok! "rsw" (d/cu-dtod (t4b-w-master t4) (t4b-snap-w t4) nb st))
+      (d/cu-ok! "rsm" (d/cu-memset8-async (t4b-adam-m t4) 0 nb st))
+      (d/cu-ok! "rsv" (d/cu-memset8-async (t4b-adam-v t4) 0 nb st))
+      (d/cu-ok! "rsst" (d/cu-dtod (t4b-state t4) (t4b-snap-st t4) 104 st))
+      (cast-master! e t4) 0))
+
+  ;; Post-cut full finiteness check across ALL 115,025,664 updated master weights and gradients (outside timed bracket!)
+  (def t4b-check-final-finite! ((e bm/Eng) (t4 T4B)) -> bool !ffi
+    (let* ((st (bm/eng-st e)) (fl (t4b-d-win t4)) (n (t4b-n-params t4)) (gx (fx/ (fx+ n 255) 256))
+           (hb (d/d-calloc 8 1))
+           (_ (d/write-i32 hb 0 1))
+           (_ (d/cu-ok! "cflh" (d/cu-htod fl hb 4)))
+           (_ (set-arg-u64 e 0 (t4b-w-master t4))) (_ (set-arg-u64 e 1 n)) (_ (set-arg-u64 e 2 fl))
+           (_ (bm/eng-launch! e "k_p1b_check_finite_f32" gx 1 1 256 0))
+           (_ (set-arg-u64 e 0 (t4b-grad-f32 t4))) (_ (set-arg-u64 e 1 n)) (_ (set-arg-u64 e 2 fl))
+           (_ (bm/eng-launch! e "k_p1b_check_finite_f32" gx 1 1 256 0))
+           (_ (d/cu-ok! "cfls" (d/cu-st-sync st)))
+           (_ (d/cu-ok! "cfld" (d/cu-dtoh hb fl 4)))
+           (ok (fx= (d/read-i32 hb 0) 1))
+           (_ (d/d-free hb)))
+      ok))
+
+  ;; Layer Forward (l = 0..5)
+  (def- fwd-layers-go ((e bm/Eng) (t4 T4B) (l i64)) -> i64 !ffi
+    (if (fx>= l 6) 0
+      (let* ((M (T4B_M)) (D (T4B_D)) (wb (t4b-w-bf16 t4))
+             (h-in (fx+ (t4b-act-h t4) (fx* l (fx* M (fx* D 2)))))
+             (h-out (fx+ (t4b-act-h t4) (fx* (fx+ l 1) (fx* M (fx* D 2)))))
+             (xmid (fx+ (t4b-act-xmid t4) (fx* l (fx* M (fx* D 2)))))
+             (qkv (fx+ (t4b-act-qkv t4) (fx* l (fx* M (fx* 1280 2)))))
+             (ao (fx+ (t4b-act-ao t4) (fx* l (fx* M (fx* D 2)))))
+             (gu (fx+ (t4b-act-gu t4) (fx* l (fx* M (fx* 4096 2)))))
+             (inv1 (fx+ (t4b-act-inv1 t4) (fx* l (fx* M 4))))
+             (inv2 (fx+ (t4b-act-inv2 t4) (fx* l (fx* M 4))))
+             (fam (fx+ (t4b-act-fam t4) (fx* l (fx* 49152 4))))
+             (fal (fx+ (t4b-act-fal t4) (fx* l (fx* 49152 4))))
+             (g1 (fx+ wb (fx* (off-ly l 0) 2))) (g2 (fx+ wb (fx* (off-ly l 768) 2)))
+             (wqkv (fx+ wb (fx* (off-ly l 1536) 2))) (wo (fx+ wb (fx* (off-ly l 984576) 2)))
+             (wgu (fx+ wb (fx* (off-ly l 1574400) 2))) (wd (fx+ wb (fx* (off-ly l 4720128) 2))))
+        ;; 1. in_norm -> xn1
+        (set-arg-u64 e 0 h-in) (set-arg-u64 e 1 g1) (set-arg-u64 e 2 (t4b-ws-xn1 t4))
+        (set-arg-u64 e 3 inv1) (set-arg-u64 e 4 0) (set-arg-u32 e 5 M) (set-arg-u32 e 6 D)
+        (set-arg-f32 e 7 1e-5) (set-arg-u32 e 8 0)
+        (t-launch! e t4 "k_rmsnorm_fwd" M 1 256 0)
+        ;; 2. QKV proj + RoPE
+        (tlt-gemm! e t4 M 1280 D 0 (t4b-ws-xn1 t4) 1 wqkv qkv 0 0.0)
+        (set-arg-u64 e 0 qkv) (set-arg-u64 e 1 (t4b-cos-t t4)) (set-arg-u64 e 2 (t4b-sin-t t4))
+        (set-arg-u32 e 3 8) (set-arg-u32 e 4 512) (set-arg-u32 e 5 12) (set-arg-u32 e 6 4) (set-arg-u32 e 7 64)
+        (t-launch! e t4 "k_rope_inplace" M 1 256 0)
+        ;; 3. Causal GQA FA2 (A100) / FA3 (H100)
+        (set-arg-u64 e 0 qkv) (set-arg-u64 e 1 ao) (set-arg-u64 e 2 fam) (set-arg-u64 e 3 fal)
+        (set-arg-u32 e 4 512) (set-arg-u32 e 5 12) (set-arg-u32 e 6 4) (set-arg-f32 e 7 0.125)
+        (t-launch! e t4 (if (bm/eng-is-hopper e) "k_fa3_fwd_d64_sm90" "k_fa2_fwd_d64") 96 4 256 49152)
+        ;; 4. O proj -> ws-xn1, then fused add+post_norm -> xmid, xn2
+        (tlt-gemm! e t4 M D D 0 ao 1 wo (t4b-ws-xn1 t4) 0 0.0)
+        (set-arg-u64 e 0 h-in) (set-arg-u64 e 1 (t4b-ws-xn1 t4)) (set-arg-u64 e 2 g2)
+        (set-arg-u64 e 3 xmid) (set-arg-u64 e 4 (t4b-ws-xn2 t4)) (set-arg-u64 e 5 inv2)
+        (set-arg-u32 e 6 M) (set-arg-u32 e 7 D) (set-arg-f32 e 8 1e-5)
+        (t-launch! e t4 "k_add_rmsnorm_fwd" M 1 256 0)
+        ;; 5. Gate+Up proj -> gu, SwiGLU -> act, Down proj -> ws-xn1, Residual -> h-out
+        (tlt-gemm! e t4 M 4096 D 0 (t4b-ws-xn2 t4) 1 wgu gu 0 0.0)
+        (set-arg-u64 e 0 gu) (set-arg-u64 e 1 (t4b-ws-act t4)) (set-arg-u32 e 2 M) (set-arg-u32 e 3 2048)
+        (t-launch! e t4 "k_swiglu_fwd" M 1 256 0)
+        (tlt-gemm! e t4 M D 2048 0 (t4b-ws-act t4) 1 wd (t4b-ws-xn1 t4) 0 0.0)
+        (set-arg-u64 e 0 xmid) (set-arg-u64 e 1 (t4b-ws-xn1 t4)) (set-arg-u64 e 2 h-out) (set-arg-u64 e 3 (fx* M D))
+        (t-launch! e t4 "k_add_bf16" (fx/ (fx+ (fx/ (fx* M D) 8) 255) 256) 1 256 0)
+        (fwd-layers-go e t4 (fx+ l 1)))))
+
+  ;; Chunked LM head + FP32 Cross-Entropy loss + backward (4 chunks of 1024 rows)
+  (def- loss-chunks-go ((e bm/Eng) (t4 T4B) (dtgts i64) (r0 i64)) -> i64 !ffi
+    (if (fx>= r0 4096) 0
+      (let* ((C 1024) (D 768) (V 50304)
+             (hf (fx+ (t4b-ws-hf t4) (fx* r0 (fx* D 2))))
+             (dhf (fx+ (t4b-ws-dhf t4) (fx* r0 (fx* D 2))))
+             (wlm (fx+ (t4b-w-bf16 t4) (fx* (off-lmhead) 2)))
+             (dwlm (fx+ (t4b-grad-f32 t4) (fx* (off-lmhead) 4)))
+             (dlog (t4b-ws-logc t4)))
+        (tlt-gemm! e t4 C V D 0 hf 1 wlm dlog 0 0.0)
+        (set-arg-u64 e 0 dlog) (set-arg-u64 e 1 dtgts) (set-arg-u64 e 2 (t4b-in-sc t4))
+        (set-arg-u64 e 3 (t4b-ws-rmet t4)) (set-arg-u64 e 4 (t4b-state t4))
+        (set-arg-u32 e 5 r0) (set-arg-u32 e 6 C) (set-arg-u32 e 7 V) (set-arg-u32 e 8 V)
+        (set-arg-u32 e 9 -100) (set-arg-f32 e 10 0.0)
+        (t-launch! e t4 "k_chunked_xent_zloss_fwd_bwd" C 1 512 0)
+        (tlt-gemm! e t4 C D V 0 dlog 0 wlm dhf 0 0.0)
+        (tlt-gemm! e t4 V D C 1 dlog 0 hf dwlm 1 (if (fx= r0 0) 0.0 1.0))
+        (loss-chunks-go e t4 dtgts (fx+ r0 C)))))
+
+  (def- rmsnorm-bwd! ((e bm/Eng) (t4 T4B) (dy i64) (dres i64) (x i64) (ir i64) (g i64)
+                      (dx i64) (xno i64) (dg i64)) -> i64 !ffi
+    (set-arg-u64 e 0 dy) (set-arg-u64 e 1 dres) (set-arg-u64 e 2 x)
+    (set-arg-u64 e 3 ir) (set-arg-u64 e 4 g) (set-arg-u64 e 5 dx)
+    (set-arg-u64 e 6 (t4b-ws-rmsp t4)) (set-arg-u64 e 7 xno)
+    (set-arg-u32 e 8 4096) (set-arg-u32 e 9 768)
+    (t-launch! e t4 "k_rmsnorm_bwd_add" 108 1 512 0)
+    (set-arg-u64 e 0 (t4b-ws-rmsp t4)) (set-arg-u64 e 1 dg)
+    (set-arg-u32 e 2 108) (set-arg-u32 e 3 768) (set-arg-u32 e 4 1)
+    (t-launch! e t4 "k_rmsnorm_bwd_reduce_gamma" 3 1 256 0))
+
+  ;; Layer Backward (l = 5 .. 0)
+  (def- bwd-layers-go ((e bm/Eng) (t4 T4B) (l i64)) -> i64 !ffi
+    (if (fx< l 0) 0
+      (let* ((M 4096) (D 768) (wb (t4b-w-bf16 t4)) (gr (t4b-grad-f32 t4))
+             (h-in (fx+ (t4b-act-h t4) (fx* l (fx* M (fx* D 2)))))
+             (xmid (fx+ (t4b-act-xmid t4) (fx* l (fx* M (fx* D 2)))))
+             (qkv (fx+ (t4b-act-qkv t4) (fx* l (fx* M (fx* 1280 2)))))
+             (ao (fx+ (t4b-act-ao t4) (fx* l (fx* M (fx* D 2)))))
+             (gu (fx+ (t4b-act-gu t4) (fx* l (fx* M (fx* 4096 2)))))
+             (inv1 (fx+ (t4b-act-inv1 t4) (fx* l (fx* M 4))))
+             (inv2 (fx+ (t4b-act-inv2 t4) (fx* l (fx* M 4))))
+             (fam (fx+ (t4b-act-fam t4) (fx* l (fx* 49152 4))))
+             (fal (fx+ (t4b-act-fal t4) (fx* l (fx* 49152 4))))
+             (g1 (fx+ wb (fx* (off-ly l 0) 2))) (g2 (fx+ wb (fx* (off-ly l 768) 2)))
+             (wqkv (fx+ wb (fx* (off-ly l 1536) 2))) (wo (fx+ wb (fx* (off-ly l 984576) 2)))
+             (wgu (fx+ wb (fx* (off-ly l 1574400) 2))) (wd (fx+ wb (fx* (off-ly l 4720128) 2)))
+             (dg1 (fx+ gr (fx* (off-ly l 0) 4))) (dg2 (fx+ gr (fx* (off-ly l 768) 4)))
+             (dwqkv (fx+ gr (fx* (off-ly l 1536) 4))) (dwo (fx+ gr (fx* (off-ly l 984576) 4)))
+             (dwgu (fx+ gr (fx* (off-ly l 1574400) 4))) (dwd (fx+ gr (fx* (off-ly l 4720128) 4)))
+             (dxa (t4b-ws-dxa t4)) (dxb (t4b-ws-dxb t4)))
+        ;; MLP backward: wd -> SwiGLU bwd (+reconstruct act) -> wd dW -> wgu dX -> post_norm bwd (+reconstruct xn2) -> wgu dW
+        (tlt-gemm! e t4 M 2048 D 0 dxa 0 wd (t4b-ws-dact t4) 0 0.0)
+        (set-arg-u64 e 0 gu) (set-arg-u64 e 1 (t4b-ws-dact t4)) (set-arg-u64 e 2 (t4b-ws-dgu t4))
+        (set-arg-u64 e 3 (t4b-ws-act t4)) (set-arg-u32 e 4 M) (set-arg-u32 e 5 2048)
+        (t-launch! e t4 "k_swiglu_bwd" M 1 256 0)
+        (tlt-gemm! e t4 D 2048 M 1 dxa 0 (t4b-ws-act t4) dwd 1 0.0)
+        (tlt-gemm! e t4 M D 4096 0 (t4b-ws-dgu t4) 0 wgu (t4b-ws-dxn t4) 0 0.0)
+        (rmsnorm-bwd! e t4 (t4b-ws-dxn t4) dxa xmid inv2 g2 dxb (t4b-ws-xn2 t4) dg2)
+        (tlt-gemm! e t4 4096 D M 1 (t4b-ws-dgu t4) 0 (t4b-ws-xn2 t4) dwgu 1 0.0)
+        ;; Attention backward: wo dX/dW -> FA2/FA3 bwd -> RoPE bwd -> wqkv dX -> in_norm bwd (+reconstruct xn1) -> wqkv dW
+        (tlt-gemm! e t4 M D D 0 dxb 0 wo (t4b-ws-dxn t4) 0 0.0)
+        (tlt-gemm! e t4 D D M 1 dxb 0 ao dwo 1 0.0)
+        (set-arg-u64 e 0 ao) (set-arg-u64 e 1 (t4b-ws-dxn t4)) (set-arg-u64 e 2 (t4b-ws-fad t4))
+        (set-arg-u64 e 3 (t4b-ws-dq t4)) (set-arg-u32 e 4 8) (set-arg-u32 e 5 512) (set-arg-u32 e 6 12) (set-arg-u32 e 7 64)
+        (t-launch! e t4 "k_fa2_bwd_preprocess" 3072 1 128 0)
+        (set-arg-u64 e 0 qkv) (set-arg-u64 e 1 (t4b-ws-dxn t4)) (set-arg-u64 e 2 fam) (set-arg-u64 e 3 fal)
+        (set-arg-u64 e 4 (t4b-ws-fad t4)) (set-arg-u64 e 5 (t4b-ws-dq t4))
+        (set-arg-u64 e 6 (t4b-ws-dk t4)) (set-arg-u64 e 7 (t4b-ws-dv t4))
+        (set-arg-u32 e 8 512) (set-arg-u32 e 9 12) (set-arg-u32 e 10 4) (set-arg-f32 e 11 0.125)
+        (t-launch! e t4 (if (bm/eng-is-hopper e) "k_fa3_bwd_dkv_dq_d64_sm90" "k_fa2_bwd_dkv_dq_d64")
+                   32 4 256 (if (bm/eng-is-hopper e) 83456 84480))
+        (set-arg-u64 e 0 (t4b-ws-dq t4)) (set-arg-u64 e 1 (t4b-ws-dk t4)) (set-arg-u64 e 2 (t4b-ws-dv t4))
+        (set-arg-u64 e 3 (t4b-cos-t t4)) (set-arg-u64 e 4 (t4b-sin-t t4)) (set-arg-u64 e 5 (t4b-ws-dqkv t4))
+        (set-arg-u32 e 6 8) (set-arg-u32 e 7 512) (set-arg-u32 e 8 12) (set-arg-u32 e 9 4) (set-arg-u32 e 10 64)
+        (t-launch! e t4 "k_rope_bwd_pack_fast" M 1 256 0)
+        (tlt-gemm! e t4 M D 1280 0 (t4b-ws-dqkv t4) 0 wqkv (t4b-ws-dxn t4) 0 0.0)
+        (rmsnorm-bwd! e t4 (t4b-ws-dxn t4) dxb h-in inv1 g1 dxa (t4b-ws-xn1 t4) dg1)
+        (tlt-gemm! e t4 1280 D M 1 (t4b-ws-dqkv t4) 0 (t4b-ws-xn1 t4) dwqkv 1 0.0)
+        (bwd-layers-go e t4 (fx- l 1)))))
+
+  ;; Complete 1-step forward + FP32 CE loss + backward + 4-launch Flat AdamW (n_decay == n_train == N)
+  (def t4b-run-step! ((e bm/Eng) (t4 T4B) (step-idx i64) (rec-slot i64)) -> i64 !ffi
+    (let* ((st (bm/eng-st e)) (N (T4B_N)) (M 4096) (D 768)
+           (dids (fx+ (t4b-bx t4) (fx* step-idx (fx* M 4))))
+           (dtgts (fx+ (t4b-by t4) (fx* step-idx (fx* M 4))))
+           (wb (t4b-w-bf16 t4)) (gr (t4b-grad-f32 t4))
+           (h0 (t4b-act-h t4)) (hL (fx+ h0 (fx* 6 (fx* M (fx* D 2))))))
+      ;; Reset window + zero embed grad
+      (set-arg-u64 e 0 (t4b-d-win t4)) (set-arg-u64 e 1 (t4b-state t4))
+      (t-launch! e t4 "k_reset_window_state" 1 1 32 0)
+      (d/cu-ok! "zemb" (d/cu-memset8-async gr 0 (fx* (fx* 50304 D) 4) st))
+      ;; Embed fwd + 6 layers fwd + final RMSNorm
+      (set-arg-u64 e 0 dids) (set-arg-u64 e 1 wb) (set-arg-u64 e 2 h0) (set-arg-u32 e 3 M) (set-arg-u32 e 4 D)
+      (t-launch! e t4 "k_embed_fwd" M 1 256 0)
+      (fwd-layers-go e t4 0)
+      (set-arg-u64 e 0 hL) (set-arg-u64 e 1 (fx+ wb (fx* (off-fnorm) 2))) (set-arg-u64 e 2 (t4b-ws-hf t4))
+      (set-arg-u64 e 3 (t4b-ws-irf t4)) (set-arg-u64 e 4 (t4b-state t4))
+      (set-arg-u32 e 5 M) (set-arg-u32 e 6 D) (set-arg-f32 e 7 1e-5) (set-arg-u32 e 8 1)
+      (t-launch! e t4 "k_rmsnorm_fwd" M 1 256 0)
+      ;; Chunked LM head + FP32 CE + row metric reduction
+      (loss-chunks-go e t4 dtgts 0)
+      (set-arg-u64 e 0 (t4b-ws-rmet t4)) (set-arg-u64 e 1 (t4b-d-win t4)) (set-arg-u32 e 2 M)
+      (t-launch! e t4 "k_reduce_row_metrics" 1 1 256 0)
+      ;; Final RMSNorm bwd + 6 layers bwd + embed bwd
+      (rmsnorm-bwd! e t4 (t4b-ws-dhf t4) 0 hL (t4b-ws-irf t4) (fx+ wb (fx* (off-fnorm) 2))
+                    (t4b-ws-dxa t4) 0 (fx+ gr (fx* (off-fnorm) 4)))
+      (bwd-layers-go e t4 5)
+      (set-arg-u64 e 0 dids) (set-arg-u64 e 1 (t4b-ws-dxa t4)) (set-arg-u64 e 2 gr) (set-arg-u32 e 3 M) (set-arg-u32 e 4 D)
+      (t-launch! e t4 "k_embed_bwd_atomic" M 1 256 0)
+      ;; 4-Launch Atomic Flat AdamW (n_decay == n_train == N, lr=3e-4, wd=0.1, b1=0.9, b2=0.95, eps=1e-8, max_gn=1.0)
+      (set-arg-u64 e 0 gr) (set-arg-u64 e 1 (t4b-norm-parts t4)) (set-arg-u64 e 2 (t4b-state t4)) (set-arg-u64 e 3 N)
+      (t-launch! e t4 "k_flat_grad_norm_part" 256 1 512 0)
+      (set-arg-u64 e 0 (t4b-norm-parts t4)) (set-arg-u64 e 1 (t4b-d-win t4)) (set-arg-u64 e 2 (t4b-opt-sc t4))
+      (set-arg-u64 e 3 (t4b-state t4)) (set-arg-u64 e 4 (t4b-out-slot t4))
+      (set-arg-u32 e 5 0) (set-arg-f32 e 6 1.0) (set-arg-f32 e 7 0.1) (set-arg-f32 e 8 0.9) (set-arg-f32 e 9 0.95) (set-arg-f32 e 10 1e-8)
+      (t-launch! e t4 "k_flat_grad_norm_finish" 1 1 32 0)
+      (set-arg-u64 e 0 (t4b-w-master t4)) (set-arg-u64 e 1 gr) (set-arg-u64 e 2 (t4b-adam-m t4))
+      (set-arg-u64 e 3 (t4b-adam-v t4)) (set-arg-u64 e 4 (t4b-opt-sc t4)) (set-arg-u64 e 5 (t4b-state t4))
+      (set-arg-u64 e 6 N) (set-arg-u64 e 7 N) (set-arg-f32 e 8 0.1) (set-arg-f32 e 9 0.9) (set-arg-f32 e 10 0.95) (set-arg-f32 e 11 1e-8)
+      (t-launch! e t4 "k_flat_adamw_validate" 4096 1 256 0)
+      (set-arg-u64 e 0 wb) (set-arg-u64 e 1 (t4b-w-master t4)) (set-arg-u64 e 2 gr)
+      (set-arg-u64 e 3 (t4b-adam-m t4)) (set-arg-u64 e 4 (t4b-adam-v t4)) (set-arg-u64 e 5 (t4b-opt-sc t4))
+      (set-arg-u64 e 6 (t4b-state t4)) (set-arg-u64 e 7 (t4b-out-slot t4))
+      (set-arg-u64 e 8 N) (set-arg-u64 e 9 N) (set-arg-f32 e 10 0.1) (set-arg-f32 e 11 0.9) (set-arg-f32 e 12 0.95) (set-arg-f32 e 13 1e-8)
+      (t-launch! e t4 "k_flat_adamw_commit" 4096 1 256 0)
+      ;; Record per-step loss (f64) & grad_norm (f64) when rec-slot >= 0 (inside CUDAGraph!)
+      (if (fx>= rec-slot 0)
+        (progn (d/cu-ok! "rsl" (d/cu-dtod (fx+ (t4b-step-losses t4) (fx* rec-slot 8)) (t4b-out-slot t4) 8 st))
+               (d/cu-ok! "rsg" (d/cu-dtod (fx+ (t4b-step-gnorms t4) (fx* rec-slot 8)) (fx+ (t4b-out-slot t4) 32) 8 st)) 0) 0)))
+
+  (def- run-10-go ((e bm/Eng) (t4 T4B) (s i64)) -> i64 !ffi
+    (if (fx>= s 10) 0 (progn (t4b-run-step! e t4 s s) (run-10-go e t4 (fx+ s 1)))))
+
+  (def t4b-capture-10! ((e bm/Eng) (t4 T4B)) -> T4B !ffi
+    (let* ((st (bm/eng-st e)) (sc (bm/eng-sc e)))
+      ;; Warmup 1 pass to populate all cuBLASLt cache slots before graph capture
+      (t4b-restore! e t4) (run-10-go e t4 0) (d/cu-ok! "t4pre" (d/cu-st-sync st))
+      (t4b-restore! e t4)
+      (d/cu-ok! "t4gbeg" (d/cu-gbeg st 0))
+      (run-10-go e t4 0)
+      (d/cu-ok! "t4gend" (d/cu-gend st sc))
+      (let* ((gr (d/read-u64 sc 0))
+             (_ (d/cu-ok! "t4ginst" (d/cu-ginst sc gr 0)))
+             (ge (d/read-u64 sc 0))
+             (_ (d/cu-ok! "t4gup" (d/cu-gup ge st)))
+             (_ (d/cu-ok! "t4gsync" (d/cu-st-sync st))))
+        (make-t4b (t4b-n-params t4) (t4b-w-master t4) (t4b-w-bf16 t4) (t4b-grad-f32 t4) (t4b-adam-m t4) (t4b-adam-v t4)
+                  (t4b-snap-w t4) (t4b-snap-m t4) (t4b-snap-v t4) (t4b-snap-st t4)
+                  (t4b-state t4) (t4b-d-win t4) (t4b-in-sc t4) (t4b-opt-sc t4) (t4b-out-slot t4) (t4b-norm-parts t4)
+                  (t4b-bx t4) (t4b-by t4) (t4b-cos-t t4) (t4b-sin-t t4)
+                  (t4b-act-h t4) (t4b-act-xmid t4) (t4b-act-qkv t4) (t4b-act-ao t4) (t4b-act-gu t4)
+                  (t4b-act-inv1 t4) (t4b-act-inv2 t4) (t4b-act-fam t4) (t4b-act-fal t4)
+                  (t4b-ws-hf t4) (t4b-ws-dhf t4) (t4b-ws-dxa t4) (t4b-ws-dxb t4) (t4b-ws-irf t4) (t4b-ws-rmet t4)
+                  (t4b-ws-logc t4) (t4b-ws-xn1 t4) (t4b-ws-xn2 t4) (t4b-ws-act t4) (t4b-ws-dact t4) (t4b-ws-dgu t4)
+                  (t4b-ws-dxn t4) (t4b-ws-dq t4) (t4b-ws-dk t4) (t4b-ws-dv t4) (t4b-ws-dqkv t4) (t4b-ws-fad t4) (t4b-ws-rmsp t4)
+                  (t4b-lt-cache t4) ge gr (t4b-step-losses t4) (t4b-step-gnorms t4) (t4b-fns t4)))))
+
+  (def t4b-replay-10! ((e bm/Eng) (t4 T4B)) -> i64 !ffi
+    (d/cu-ok! "t4grun" (d/cu-grun (t4b-cg-exec t4) (bm/eng-st e))))
+
+  (def t4b-read-slot-loss ((e bm/Eng) (t4 T4B)) -> f64 !ffi
+    (let* ((hb (d/d-calloc 16 1)) (_ (d/cu-ok! "rdl" (d/cu-dtoh hb (t4b-out-slot t4) 8)))
+           (v (ffi-read-f64 hb 0)) (_ (d/d-free hb))) v))
+
+  (def t4b-read-slot-gnorm ((e bm/Eng) (t4 T4B)) -> f64 !ffi
+    (let* ((hb (d/d-calloc 16 1)) (_ (d/cu-ok! "rdg" (d/cu-dtoh hb (fx+ (t4b-out-slot t4) 32) 8)))
+           (v (ffi-read-f64 hb 0)) (_ (d/d-free hb))) v))
+
+  (def t4b-read-step-val ((e bm/Eng) (t4 T4B)) -> i64 !ffi
+    (let* ((hb (d/d-calloc 16 1)) (_ (d/cu-ok! "rdst" (d/cu-dtoh hb (t4b-state t4) 8)))
+           (v (d/read-u64 hb 0)) (_ (d/d-free hb))) v))
+
+  (def- read-f64-list ((hb i64) (i i64) (n i64) (acc (list f64))) -> (list f64) !ffi
+    (if (fx>= i n) (reverse acc) (read-f64-list hb (fx+ i 1) n (cons (ffi-read-f64 hb (fx* i 8)) acc))))
+
+  (def t4b-read-all-10 ((e bm/Eng) (t4 T4B)) -> (vec any) !ffi
+    (let* ((hl (d/d-calloc 80 1)) (hg (d/d-calloc 80 1))
+           (_ (d/cu-ok! "r10l" (d/cu-dtoh hl (t4b-step-losses t4) 80)))
+           (_ (d/cu-ok! "r10g" (d/cu-dtoh hg (t4b-step-gnorms t4) 80)))
+           (ls (read-f64-list hl 0 10 nil)) (gs (read-f64-list hg 0 10 nil))
+           (_ (d/d-free hl)) (_ (d/d-free hg)))
+      (vec ls gs)))
+
+  ;; Full 115,025,664-parameter dump of master_w, adam_m, adam_v (ALL 39 tensors, not just embedding!)
+  (def t4b-dump-opt-state! ((e bm/Eng) (t4 T4B) (out-dir str) (tag str)) -> i64 (!io !fs !ffi)
+    (let* ((n (t4b-n-params t4)) (nb (fx* n 4)) (hb (d/d-calloc nb 1)))
+      (d/cu-ok! "dw0" (d/cu-dtoh hb (t4b-w-master t4) nb)) (write-c-file! (cat out-dir "/" tag "_w0.f32") hb nb)
+      (d/cu-ok! "dm0" (d/cu-dtoh hb (t4b-adam-m t4) nb)) (write-c-file! (cat out-dir "/" tag "_m0.f32") hb nb)
+      (d/cu-ok! "dv0" (d/cu-dtoh hb (t4b-adam-v t4) nb)) (write-c-file! (cat out-dir "/" tag "_v0.f32") hb nb)
+      (d/d-free hb) 0))
+
+  (def t4b-free! ((e bm/Eng) (t4 T4B)) -> i64 !ffi
+    (let ((N (t4b-n-params t4)) (M 4096) (D 768) (L 6))
+      (if (not (fx= (t4b-cg-exec t4) 0)) (d/cu-gedel (t4b-cg-exec t4)) 0)
+      (if (not (fx= (t4b-cg-raw t4) 0)) (d/cu-gdel (t4b-cg-raw t4)) 0)
+      (free-tlt-go (t4b-lt-cache t4) 0) (d/d-free (t4b-lt-cache t4))
+      (bm/eng-free! e (t4b-w-master t4) (fx* N 4)) (bm/eng-free! e (t4b-w-bf16 t4) (fx* N 2))
+      (bm/eng-free! e (t4b-grad-f32 t4) (fx* N 4)) (bm/eng-free! e (t4b-adam-m t4) (fx* N 4))
+      (bm/eng-free! e (t4b-adam-v t4) (fx* N 4)) (bm/eng-free! e (t4b-snap-w t4) (fx* N 4))
+      (bm/eng-free! e (t4b-snap-st t4) 256) (bm/eng-free! e (t4b-state t4) 256)
+      (bm/eng-free! e (t4b-d-win t4) 256) (bm/eng-free! e (t4b-in-sc t4) 256)
+      (bm/eng-free! e (t4b-opt-sc t4) 256) (bm/eng-free! e (t4b-out-slot t4) 256)
+      (bm/eng-free! e (t4b-norm-parts t4) 2048) (bm/eng-free! e (t4b-bx t4) (fx* 500 (fx* M 4)))
+      (bm/eng-free! e (t4b-by t4) (fx* 500 (fx* M 4))) (bm/eng-free! e (t4b-cos-t t4) (fx* 520 (fx* 32 4)))
+      (bm/eng-free! e (t4b-sin-t t4) (fx* 520 (fx* 32 4)))
+      (bm/eng-free! e (t4b-act-h t4) (fx* 7 (fx* M (fx* D 2)))) (bm/eng-free! e (t4b-act-xmid t4) (fx* L (fx* M (fx* D 2))))
+      (bm/eng-free! e (t4b-act-qkv t4) (fx* L (fx* M (fx* 1280 2)))) (bm/eng-free! e (t4b-act-ao t4) (fx* L (fx* M (fx* D 2))))
+      (bm/eng-free! e (t4b-act-gu t4) (fx* L (fx* M (fx* 4096 2)))) (bm/eng-free! e (t4b-act-inv1 t4) (fx* L (fx* M 4)))
+      (bm/eng-free! e (t4b-act-inv2 t4) (fx* L (fx* M 4))) (bm/eng-free! e (t4b-act-fam t4) (fx* L (fx* 49152 4)))
+      (bm/eng-free! e (t4b-act-fal t4) (fx* L (fx* 49152 4)))
+      (bm/eng-free! e (t4b-ws-hf t4) (fx* M (fx* D 2))) (bm/eng-free! e (t4b-ws-dhf t4) (fx* M (fx* D 2)))
+      (bm/eng-free! e (t4b-ws-dxa t4) (fx* M (fx* D 2))) (bm/eng-free! e (t4b-ws-dxb t4) (fx* M (fx* D 2)))
+      (bm/eng-free! e (t4b-ws-irf t4) (fx* M 4)) (bm/eng-free! e (t4b-ws-rmet t4) (fx* M 16))
+      (bm/eng-free! e (t4b-ws-logc t4) (fx* 1024 (fx* 50304 2))) (bm/eng-free! e (t4b-ws-xn1 t4) (fx* M (fx* D 2)))
+      (bm/eng-free! e (t4b-ws-xn2 t4) (fx* M (fx* D 2))) (bm/eng-free! e (t4b-ws-act t4) (fx* M (fx* 2048 2)))
+      (bm/eng-free! e (t4b-ws-dact t4) (fx* M (fx* 2048 2))) (bm/eng-free! e (t4b-ws-dgu t4) (fx* M (fx* 4096 2)))
+      (bm/eng-free! e (t4b-ws-dxn t4) (fx* M (fx* D 2))) (bm/eng-free! e (t4b-ws-dq t4) (fx* M (fx* D 4)))
+      (bm/eng-free! e (t4b-ws-dk t4) (fx* M (fx* 256 4))) (bm/eng-free! e (t4b-ws-dv t4) (fx* M (fx* 256 4)))
+      (bm/eng-free! e (t4b-ws-dqkv t4) (fx* M (fx* 1280 2))) (bm/eng-free! e (t4b-ws-fad t4) (fx* 49152 4))
+      (bm/eng-free! e (t4b-ws-rmsp t4) (fx* 108 (fx* D 4))) (bm/eng-free! e (t4b-step-losses t4) 256)
+      (bm/eng-free! e (t4b-step-gnorms t4) 256) 0)))
