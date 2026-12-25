@@ -35,7 +35,7 @@ If KVM is unavailable, or with `ALIEN_KVM_MD_NO_KVM=1`, the guest arms print `[S
 - **[`kvm_md_c_kernel.h`](kvm_md_c_kernel.h):** Bare-metal C twin of every handler (same checks; a failed check traps with `ud2`)
 - **[`kvm_md_bench.c`](kvm_md_bench.c):** Process boundary in C (159 lines): `main` and its strings, the two state arenas, signal and thread entry points, slices from mapped addresses, `RDTSC`, the vDSO clock, exactly typed calls of the handlers, and the timed direct-call loop
 - **[`kvm_md_linux.c`](kvm_md_linux.c):** Host Linux arms, each in a freshly spawned measurement process
-- **[`../run_kvm_md_bench.aln`](../run_kvm_md_bench.aln):** Pure-Alien driver: builds, runs, pools processes, checks checksums, prints tables, writes JSON and SVG
+- **[`../kvm/run_kvm_md_bench.aln`](../kvm/run_kvm_md_bench.aln):** Pure-Alien driver: builds, runs, pools processes, checks checksums, prints tables, writes JSON and SVG
 - **[`../../../tests/os/run_os_kvm_md_test.aln`](../../../tests/os/run_os_kvm_md_test.aln):** Standalone K3 hardening and functional parity suite (`--require-kvm`)
 - **[`../results/kvm_md_results.json`](../results/kvm_md_results.json):** Committed results (schema `alien-os-kvm-md-bench/1`, raw samples included)
 

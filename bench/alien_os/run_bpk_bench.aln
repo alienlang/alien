@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/alien_os/wasm
 ;;; bench/alien_os/run_bpk_bench.aln -- End-to-end benchmark & SVG generator for AlienOS Boot, Packages & Keystore (bpk-6)
 ;;;
 ;;; Runs bench/alien_os/bpk_bench.aln (native x86-64 -O2), compiles examples/alien_os/bpk_wasm.aln to wasm32-web
@@ -6,7 +6,7 @@
 ;;; collects ELF64 -O2 -g .o .text deltas and live defined-symbol crypto audit on T0/T1 + real stage1.aln,
 ;;; parses outputs strictly via sjson, evaluates targets in raw nanoseconds, writes bpk_results.json, and renders
 ;;; mobile-compliant light/dark SVGs (bpk_bench_{light,dark}.svg).
-;;; Usage: bench/alien_os/run_bpk_bench.aln [--out-dir bench/alien_os]
+;;; Usage, from the repository root: bench/alien_os/run_bpk_bench.aln [--out-dir bench/alien_os]
 
 (import result :as res)
 (import result_io :as rio)

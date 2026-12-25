@@ -162,7 +162,7 @@ All 5 functional workloads stay below `1.000x` after the hardening. Every before
 - **[`kvm_c_kernel.h`](kvm_c_kernel.h):** Bare-metal C twin built at `-O3` with freely inlined leaves (`c_kvm`) and with leaf call boundaries kept (`c_noipa_kvm`)
 - **[`kvm_os_kernels.aln`](kvm_os_kernels.aln):** Typed Alien-S handlers, x86-64 ELF emitter, both MIR dumps, routine map and export wrapper, and the verification and byte-binding gate
 - **[`kvm_os_inline.aln`](kvm_os_inline.aln):** AIR-L call-leaf inliner used by the kernel image build (re-verified before codegen)
-- **[`../run_kvm_bench.aln`](../run_kvm_bench.aln):** Driver: clears stale outputs, stages and publishes verified images, pools samples, checks checksums, and optionally writes JSON
+- **[`run_kvm_bench.aln`](run_kvm_bench.aln):** Driver: clears stale outputs, stages and publishes verified images, pools samples, checks checksums, and optionally writes JSON
 - **[`../../../tests/os/run_os_kvm_test.aln`](../../../tests/os/run_os_kvm_test.aln):** Standalone K1 hardening and functional regression suite (`--require-kvm`)
 
 ## Method

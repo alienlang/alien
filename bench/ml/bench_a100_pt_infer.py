@@ -20,11 +20,11 @@ Matched PyTorch CUDA reference for Llama-3 1B, 3B, and 8B:
     FP32, BF16, W8A16, and W4A16 (S=16, S=128 FlashAttn + M>8 W4/W8 GEMM, B=8 PagedAttn)
   - Programmatic results_a100_infer.json aggregator (--mode merge) with full provenance
 
-Usage:
-  python3 bench_a100_pt_infer.py --mode bench --out-json pt_a100.json
-  python3 bench_a100_pt_infer.py --mode dump-parity --parity-dir ./parity_tmp
-  python3 bench_a100_pt_infer.py --mode check-parity --parity-dir ./parity_tmp
-  python3 bench_a100_pt_infer.py --mode merge --aln-run-groups 'aln_r0.json;aln_r1.json;aln_r2.json' \\
+Usage from the repository root, with S set to the path of this file:
+  python3 $S --mode bench --out-json pt_a100.json
+  python3 $S --mode dump-parity --parity-dir ./parity_tmp
+  python3 $S --mode check-parity --parity-dir ./parity_tmp
+  python3 $S --mode merge --aln-run-groups 'aln_r0.json;aln_r1.json;aln_r2.json' \\
       --pt-run-groups 'pt_r0.json;pt_r1.json;pt_r2.json' --parity-json parity.json \\
       --out-json bench/ml/results/results_a100_infer.json
 """
@@ -67,7 +67,7 @@ except ImportError:
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
 
-D = os.path.relpath(os.path.dirname(os.path.abspath(__file__)))
+D = "bench" + os.path.dirname(os.path.abspath(__file__)).rpartition("/bench")[2]
 A100_HBM_PEAK_GBS = 2039.0
 A100_TC_BF16_PEAK_TFLOPS = 312.0
 A100_FP32_PEAK_TFLOPS = 19.5

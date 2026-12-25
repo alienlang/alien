@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/os/boot/run_os_bpk_bench_wasm_test.aln -- Regression suite for bench/alien_os/wasm/bpk_bench_wasm.aln.
 ;;;
-;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/alien_os tests/os/boot/run_os_bpk_bench_wasm_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/alien_os/wasm tests/os/boot/run_os_bpk_bench_wasm_test.aln
 ;;;
 ;;; Compiles every module with strict types and IR verification, the pure ones under --caps none, and the caller
 ;;; run_bpk_bench.aln. Builds the real bpk_wasm.wasm and runs the compiled benchmark without ALIEN_SCRIPT_PATH in a
@@ -90,7 +90,7 @@
 ;; Compile one source with -O2 and the given flags.
 (def- build ((ctx Ctx) (path str) (flags (list str))) -> bool (!io !fs-ro !exec)
   (let ((r (sh/exec-timeout 300 nil
-             (append (list (src ctx "build/alien") "--lib-dir" (src ctx "lib") "--lib-dir" (src ctx "bench/alien_os")
+             (append (list (src ctx "build/alien") "--lib-dir" (src ctx "lib") "--lib-dir" (src ctx "bench/alien_os/wasm")
                            "-O2" "--file" (src ctx path))
                      flags)
              "")))
@@ -99,7 +99,7 @@
 ;; Compile library modules in turn.
 (def- build-modules ((ctx Ctx) (names (list str)) (flags (list str))) -> bool (!io !fs-ro !exec)
   (or (null names)
-      (and (build ctx (cat "bench/alien_os/" (car names) ".aln")
+      (and (build ctx (cat "bench/alien_os/wasm/" (car names) ".aln")
                   (append flags (list "--strict-types" "--verify-ir" "--lib" "--out-obj"
                                       (work ctx (cat (car names) ".o")))))
            (build-modules ctx (cdr names) flags))))
@@ -404,7 +404,7 @@
          (_w (write-file (work ctx "samples.aln") (samples-probe)))
          (r (sh/exec-timeout 200 nil
               (list (src ctx "build/alien-run") "--no-cache" "--lib-dir" (src ctx "lib") "--lib-dir"
-                    (src ctx "bench/alien_os") (work ctx "samples.aln") data) ""))
+                    (src ctx "bench/alien_os/wasm") (work ctx "samples.aln") data) ""))
          (o (node-eval ctx (samples-source) nil (at r 1))))
     (and (chk (and (fx= (at made 0) 0) (fx= (at r 0) 0)) (cat "samples probe: " (at made 2) (at r 2)))
          (chk (equal (at o 1) "800 samples\n") (cat "statistics differ from JavaScript: " (at o 1) (at o 2)))
@@ -505,6 +505,7 @@
 (def- make-home ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
   (progn
     (sh/mkdir-p (home ctx "bench/alien_os/deep"))
+    (sh/mkdir-p (home ctx "bench/alien_os/wasm"))
     (sh/mkdir-p (home ctx "build"))
     (sh/mkdir-p (home ctx "rel space"))
     (write-file (home ctx "bench/alien_os/wasm/bpk_bench_wasm.aln") "")
@@ -766,7 +767,7 @@
          (want (read-file (work ctx "want.json")))
          (deep (home ctx "bench/alien_os/deep"))
          (foreign (work ctx "foreign"))
-         (_d (sh/mkdir-p (sh/path-join foreign "bench/alien_os")))
+         (_d (sh/mkdir-p (sh/path-join foreign "bench/alien_os/wasm")))
          (_a (write-file (sh/path-join foreign "bench/alien_os/wasm/bpk_bench_wasm.aln") ""))
          (_m (write-file (sh/path-join foreign "bench/alien_os/bpk_bench_wasm.mjs")
                          "throw new Error('foreign bridge');\n"))
@@ -794,7 +795,7 @@
          (expect-report "alien-run"
            (sh/exec-in-dir (src ctx "bench") (base-env ctx)
              (append (list "timeout" "-k" "5" "--" "120" "../build/alien-run" "--no-cache" "--lib-dir" "../lib"
-                           "alien_os/bpk_bench_wasm.aln") args) "") want)
+                           "alien_os/wasm/bpk_bench_wasm.aln") args) "") want)
          (chk (and (fx= (at noted 0) 0) (equal (at noted 1) want) (has-text (at noted 2) "locale C\n"))
               (cat "stderr of a passing engine is not passed on: " (at noted 2)))
          (chk (has-text (read-file (work ctx "notes.limit")) "timeout --foreground -k 5 -- 300 ")

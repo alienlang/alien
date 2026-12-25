@@ -127,7 +127,7 @@
              (src-pre (baseline-prefix rev base-lib))
              (prefix (base-module-prefix (load-base-src rev src-pre from-git "ref"))))
         (stage-base-modules rev src-pre from-git lib prefix (os-modules))))
-    (copy-names "bench/alien_os" dir '("ref_workload.aln" "reference.aln" "reference_wasm.aln"))
+    (copy-names "bench/alien_os/os_ref" dir '("ref_workload.aln" "reference.aln" "reference_wasm.aln"))
     (let* ((elf (cat dir "/sdk")) (wasm (cat dir "/sdk.wasm"))
            (l1 (run 300 (list "./build/alien" "-O2" "--lib-dir" lib "--file" (cat dir "/reference.aln") "--out-elf" elf)))
            (l2 (if node (run 300 (list "./build/alien" "-O2" "--target" "wasm32-web" "--lib-dir" lib

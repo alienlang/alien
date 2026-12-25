@@ -279,7 +279,7 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 
 </blockquote>
 
-Every number above comes from `bench/db/results_*.json`; jump to a full breakdown below:
+Every number above comes from `bench/db/results/` (the mTLS pool: `bench/db/results_mtls_pool_w12.json`); jump to a full breakdown below:
 - [Pager & Vacuum](#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3) · [`ALNR` vs PostgreSQL 17.2](#alnr-v1-rpc-vs-postgresql-172-tpcb-1-rtt--6-rtt) · [Edge `wasm32` & Wasm WAL](#edge-webassembly-wasm32-vs-sqljs--adbw-v3-wasm-wal) · [Lite Profile Sizes](#lite-profile-binary-sizes)
 - [WAL & JSONB GIN](#fast-kv-wal-relational-wal--opt-in-jsonb-containment) · [Distributed `ALNR` & mTLS](#multi-process-distributed-alnr-scaling--keep-alive-mtls-pool) · [Distributed AQL, Joins & Streams](#distributed-aql-pushdown-joins-secondary-indexes--change-streams)
 - [Live HTAP & Encrypted Backups](#live-zero-etl-htap-dwdeltatable-multi-shard-cdc--encrypted-backups) · [Current Ceilings & Known Limits](#current-ceilings--known-limits)
