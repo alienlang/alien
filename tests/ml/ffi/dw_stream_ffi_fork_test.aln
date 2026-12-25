@@ -19,15 +19,52 @@
 (extern-c dw-next "alien_ml_ffi_dw_next_batch" ((st c-ptr) (s u64) (targets c-ptr) (n u64) (out c-ptr)) -> i32)
 (extern-c dw-close "alien_ml_ffi_dw_close" ((st c-ptr) (s u64)) -> i32)
 
-;; Fails closed with the failing expectation.
-(def- check ((label str) (ok bool)) -> bool !io
-  (if ok t (progn (print-err (cat "ALDW: " label)) (error (cat "ALDW: " label)))))
+;; Raises the failing expectation, which main (or child-verdict in the forked child) reports.
+(def- check ((label str) (ok bool)) -> bool !io (if ok t (error (cat "ALDW: " label))))
 
-;; Open descriptors of this process (entries of /proc/self/fd, consistently counted); fails closed when unreadable.
-(def- countfds () -> i64 (!io !fs-ro)
-  (let ((es (sys-readdir "/proc/self/fd")))
-    (check "/proc/self/fd is readable" (not (null es)))
-    (len es)))
+;; Open descriptors of this process (/proc/self/fd entries, including the listing's own, which is closed on return);
+;; fails closed when the listing fails, even partway.
+(def- open-fds () -> (list any) (!io !fs-ro)
+  (let ((es (sys-readdir-result "/proc/self/fd")))
+    (check "/proc/self/fd is readable" (pairp es))
+    es))
+
+;; Consistent count of the open descriptors of this process.
+(def- countfds () -> i64 (!io !fs-ro) (len (open-fds)))
+
+;; Mode of the /proc/self/fd link p, or nil when that descriptor is closed (ENOENT); fails closed on any other error.
+(def- link-mode ((p str)) -> (? i64) (!io !fs-ro !try)
+  (let ((r (xa-try (lambda () -> (? (list i64)) (sys-lstat p)))))
+    (check (cat "lstat succeeds on " p) (eq (at r 0) 'ok))
+    (if (null (at r 1)) nil (nth 2 (at r 1)))))
+
+;; Target of descriptor n when it is open for reading (owner-read bit of its link mode), nil when it is write-only or
+;; closed. sys-readlink returns nil for every error, so an unreadable link fails closed unless it is gone by now.
+(def- read-target ((n str)) -> (? str) (!io !fs-ro !try)
+  (let* ((p (cat "/proc/self/fd/" n)) (m (link-mode p)))
+    (if (or (null m) (fx= (fxand m 256) 0))
+      nil
+      (let ((l (sys-readlink p)))
+        (check (cat "readlink succeeds on " p) (or (not (null l)) (null (link-mode p))))
+        l))))
+
+;; Adds the number of readable descriptors in fds per target (file path or pipe:[inode]) to m. The target identifies
+;; the open resource whatever its descriptor number is. A loop: a process may inherit very many descriptors.
+(def- count-targets ((fds (list any)) (m (map any any))) -> (map any any) (!io !fs-ro !try)
+  (if (null fds)
+    m
+    (let ((l (read-target (str (car fds)))))
+      (count-targets (cdr fds) (if (null l) m (map-put m l (fx+ (map-get-or m l 0) 1)))))))
+
+;; Readable descriptors of this process: target -> count.
+(def- read-targets () -> (map any any) (!io !fs-ro !try) (count-targets (open-fds) (make-map)))
+
+;; Conses n copies of x onto xs.
+(def- cons-n ((x any) (n i64) (xs (list any))) -> (list any) (if (fx<= n 0) xs (cons-n x (fx- n 1) (cons x xs))))
+
+;; Targets that new has more often than old, each repeated by the difference.
+(def- added-targets ((old (map any any)) (new (map any any))) -> (list any)
+  (map-fold (lambda ((acc (list any)) (k any) (n any)) -> (list any) (cons-n k (fx- n (map-get-or old k 0)) acc)) nil new))
 
 ;; True on a Linux kernel (uname sysname), the only host whose /proc/self/fd this test needs; a failed uname fails
 ;; closed instead of being mistaken for a non-Linux host.
@@ -68,9 +105,34 @@
 (def- fill-str! ((p int) (i i64) (s str)) -> bool !ffi
   (or (fx>= i (len s)) (progn (ffi-write-u8 p i (byte s i)) (fill-str! p (fx+ i 1) s))))
 
-;; The forked child: few inherited descriptors, and both sessions refuse to close their streams (exit status 0 or 1).
-(def- child-ok ((a int) (b int) (sa int) (sb int) (before i64)) -> bool (!io !fs-ro !ffi)
-  (and (fx<= (countfds) (fx+ before 2)) (fx= (dw-close a sa) -3) (fx= (dw-close b sb) -3)))
+;; True when held has no target in streams more often than old, the counts before the streams were opened; otherwise
+;; reports the first inherited one.
+(def- none-held ((streams (list any)) (old (map any any)) (held (map any any))) -> bool !io
+  (or (null streams)
+      (let* ((k (car streams)) (h (map-get-or held k 0)) (o (map-get-or old k 0)))
+        (if (fx<= h o)
+          (none-held (cdr streams) old held)
+          (progn (print-err (cat "ALDW child: inherited stream descriptor " k " (" (str h) " open, expected " (str o) ")"))
+                 nil)))))
+
+;; True when the forked child's close of stream s fails with RT_FFI_E_CLOSED; otherwise reports the status.
+(def- close-refused ((h int) (s int)) -> bool (!io !ffi)
+  (let ((rc (dw-close h s)))
+    (or (fx= rc -3) (progn (print-err (cat "ALDW child: dw_close returned " (str rc) ", expected -3")) nil))))
+
+;; The forked child: no shard file or cancellation read end is inherited under any descriptor number, and both sessions
+;; refuse to close their streams. A stream whose worker held its mutex at fork() keeps its write-only, close-on-exec
+;; cancellation writer by design (ffi_dw_atfork_child), and Valgrind reopens its log in the child, so a descriptor
+;; count would be racy here.
+(def- child-ok ((a int) (b int) (sa int) (sb int) (streams (list any)) (old (map any any))) -> bool
+  (!io !fs-ro !try !ffi)
+  (and (none-held streams old (read-targets)) (close-refused a sa) (close-refused b sb)))
+
+;; child-ok, but a raised error is reported and means false: the child must not unwind into the parent's cleanup.
+(def- child-verdict ((a int) (b int) (sa int) (sb int) (streams (list any)) (old (map any any))) -> bool
+  (!io !fs-ro !try !ffi)
+  (let ((r (xa-try (lambda () -> bool (child-ok a b sa sb streams old)))))
+    (if (eq (at r 0) 'ok) (at r 1) (progn (print-err (cat "in the forked child: " (str (at r 1)))) nil))))
 
 ;; Opens one stream per session and checks the argument / stale / target-count validation paths.
 (def- open-streams ((a int) (b int) (path str) (cfg int) (row int) (norm int) (sa int) (sb int)) -> bool (!io !ffi)
@@ -82,26 +144,30 @@
   (check "a's stream is stale on b" (fx= (dw-close b (ffi-read-u64 sa 0)) -7))
   (let ((tg (c-calloc 6 8)) (out (c-calloc 2 8)))
     (put-u64s! out 0 (list 111 222))
-    (check "five targets are invalid and leave the batch" (and (fx= (dw-next a (ffi-read-u64 sa 0) tg 5 out) -1)
-                                                              (= (ffi-read-u64 out 0) 111) (= (ffi-read-u64 out 8) 222)))
-    (c-free tg)
-    (c-free out)
-    t))
+    (let* ((rc (dw-next a (ffi-read-u64 sa 0) tg 5 out)) (o0 (ffi-read-u64 out 0)) (o1 (ffi-read-u64 out 8)))
+      (c-free tg)
+      (c-free out)
+      (check "five targets are invalid and leave the batch" (and (fx= rc -1) (= o0 111) (= o1 222))))))
 
-;; Fork, shutdown and teardown descriptor accounting.
-(def- fork-and-teardown ((a int) (b int) (s1 int) (s2 int) (before i64) (av (vec int))) -> bool (!io !fs-ro !ffi)
+;; Fork, shutdown and teardown descriptor accounting; before and old are the descriptor count and readable targets from
+;; before the streams were opened.
+(def- fork-and-teardown ((a int) (b int) (s1 int) (s2 int) (before i64) (old (map any any)) (av (vec int))) -> bool
+  (!io !fs-ro !try !ffi)
   (check "two streams hold six descriptors" (fx= (countfds) (fx+ before 6)))
-  (let ((pid (c-fork)))
-    (check "fork" (fx>= pid 0))
-    (if (fx= pid 0) (child-exit! (child-ok a b s1 s2 before) av) nil)
-    (let ((ws (c-calloc 1 8)))
-      (check "child exited 0" (and (fx= (c-waitpid pid ws 0) pid) (fx= (ffi-read-i32 ws 0) 0)))
-      (c-free ws)))
+  (let ((streams (added-targets old (read-targets))))
+    (check "streams read two shard files and two cancellation pipes" (fx= (len streams) 4))
+    (let ((pid (c-fork)))
+      (check "fork" (fx>= pid 0))
+      (if (fx= pid 0) (child-exit! (child-verdict a b s1 s2 streams old) av) nil)
+      (let* ((ws (c-calloc 1 8)) (got (c-waitpid pid ws 0)) (st (ffi-read-i32 ws 0)))
+        (c-free ws)
+        (check "waitpid returns the child" (fx= got pid))
+        (check (cat "forked child must exit 0, got wait status " (str st)) (fx= st 0)))))
   (check "fork leaves six descriptors" (fx= (countfds) (fx+ before 6)))
-  (let ((resp (c-calloc 64 1)) (sz (c-calloc 1 8)))
-    (check "SHUTDOWN acknowledged" (fx= (ffi-rpc a "V1 1 SHUTDOWN" 13 resp 64 sz) 1))
+  (let* ((resp (c-calloc 64 1)) (sz (c-calloc 1 8)) (rc (ffi-rpc a "V1 1 SHUTDOWN" 13 resp 64 sz)))
     (c-free resp)
-    (c-free sz))
+    (c-free sz)
+    (check "SHUTDOWN acknowledged" (fx= rc 1)))
   (check "close a's stream after shutdown" (fx= (dw-close a s1) 0))
   (check "three descriptors after one close" (fx= (countfds) (fx+ before 3)))
   (check "destroy b" (fx= (ffi-destroy b) 0))
@@ -118,31 +184,49 @@
   (c-free (at av 0))
   t)
 
-;; The full validation and fork run on Linux.
-(def- run-linux ((self str) (path str)) -> i64 (!io !fs-ro !ffi)
+;; Opens the streams and runs every check on the sessions a and b; raises on the first failure.
+(def- run-checks
+  ((a int) (b int) (path str) (av (vec int)) (cfg int) (row int) (norm int) (sa int) (sb int)) -> bool
+  (!io !fs-ro !try !ffi)
+  (check "two CPU sessions" (and (not (= a 0)) (not (= b 0))))
+  (put-u64s! cfg 0 (list 1 1 1 1 2 1 1 1 2 2 3 256 0))
+  (put-u64s! row 0 (list 17))
+  (ffi-write-f64 norm 0 -1.25)
+  (ffi-write-f64 norm 8 1.0)
+  (put-u64s! sa 0 (list 777))
+  (put-u64s! sb 0 (list 999))
+  (let ((before (countfds)) (old (read-targets)))
+    (open-streams a b path cfg row norm sa sb)
+    (fork-and-teardown a b (ffi-read-u64 sa 0) (ffi-read-u64 sb 0) before old av)))
+
+;; The full validation and fork run on Linux. The sessions (with any open stream) and all host buffers are released
+;; before a failed check propagates, so Valgrind reports no leaks for it. Destroying a session twice is refused.
+(def- run-linux ((self str) (path str)) -> i64 (!io !fs-ro !try !ffi)
   (let* ((a (ffi-create "cpu" -1 1)) (b (ffi-create "cpu" -1 1)) (av (child-argv self))
          (cfg (c-calloc 13 8)) (row (c-calloc 1 8)) (norm (c-calloc 2 8)) (sa (c-calloc 1 8)) (sb (c-calloc 1 8)))
-    (check "two CPU sessions" (and (not (= a 0)) (not (= b 0))))
-    (put-u64s! cfg 0 (list 1 1 1 1 2 1 1 1 2 2 3 256 0))
-    (put-u64s! row 0 (list 17))
-    (ffi-write-f64 norm 0 -1.25)
-    (ffi-write-f64 norm 8 1.0)
-    (put-u64s! sa 0 (list 777))
-    (put-u64s! sb 0 (list 999))
-    (let ((before (countfds)))
-      (open-streams a b path cfg row norm sa sb)
-      (fork-and-teardown a b (ffi-read-u64 sa 0) (ffi-read-u64 sb 0) before av))
-    (free-argv! av)
-    (c-free cfg)
-    (c-free row)
-    (c-free norm)
-    (c-free sa)
-    (c-free sb)
+    (unwind-protect
+      (run-checks a b path av cfg row norm sa sb)
+      (ffi-destroy a)
+      (ffi-destroy b)
+      (free-argv! av)
+      (c-free cfg)
+      (c-free row)
+      (c-free norm)
+      (c-free sa)
+      (c-free sb))
     (print "ALDW C validation and fork PASS")
     0))
 
-;; Entry: argv[1] is the generated ALDW shard (or --child-ok / --child-fail, the forked child's verdict re-exec).
-(def main () -> i64 (!io !fs-ro !ffi)
+;; Checks that arg is a shard path and runs the test on Linux; elsewhere reports the skip.
+(def- run ((self str) (arg str)) -> i64 (!io !fs-ro !try !ffi)
+  (check "argc == 2" (fx> (len arg) 0))
+  (if (linux-p)
+    (run-linux self arg)
+    (progn (print "[SKIP] ALDW fork descriptor checks: requires Linux /proc/self/fd") 0)))
+
+;; Entry: argv[1] is the generated ALDW shard (or --child-ok / --child-fail, the forked child's verdict re-exec). A
+;; failure is reported and returned as status 1: Valgrind's exit-time libc cleanup crashes after an uncaught error.
+(def main () -> i64 (!io !fs-ro !try !ffi)
   (let* ((av (sys-argv))
          (one (and (not (null av)) (not (null (cdr av))) (null (cdr (cdr av)))))
          (arg (if one (car (cdr av)) "")))
@@ -150,7 +234,5 @@
       ((equal arg "--child-ok") 0)
       ((equal arg "--child-fail") 1)
       (t
-       (check "argc == 2" (fx> (len arg) 0))
-       (if (linux-p)
-         (run-linux (car av) arg)
-         (progn (print "[SKIP] ALDW fork descriptor checks: requires Linux /proc/self/fd") 0))))))
+       (let ((r (xa-try (lambda () -> i64 (run (car av) arg)))))
+         (if (eq (at r 0) 'ok) (at r 1) (progn (print-err (str (at r 1))) 1)))))))
