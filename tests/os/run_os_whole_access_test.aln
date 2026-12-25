@@ -19,6 +19,7 @@
 ;;;   --no-lean runs the Lean-free subset (the proof driver checks structure only, never invoking Lean);
 ;;;   --require-lean fails closed without Lean and on an unresolvable base ref.
 
+(import devtools.mod_path :as mp)
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
@@ -396,8 +397,8 @@
       (progn (write-file f (cat (string-join batch " &\n") " &\nwait\n"))
              (and (fx= (at (sh/exec-cmd (list "sh" f) "") 0) 0) (run-batches f batch-n (drop-n jobs batch-n)))))))
 
-(def- module-paths ((dir str) (names (list str))) -> (list str)
-  (if (null names) nil (cons (sh/path-join dir (cat (s/replace-all (car names) "." "/") ".aln")) (module-paths dir (cdr names)))))
+(def- module-paths ((dir str) (names (list str))) -> (list str) !fs-ro
+  (if (null names) nil (cons (sh/path-join dir (mp/locate-in dir (cat (s/replace-all (car names) "." "/") ".aln"))) (module-paths dir (cdr names)))))
 
 (def- absent-files-p ((paths (list str))) -> bool !fs-ro
   (or (null paths) (and (not (sh/exists-p (car paths))) (absent-files-p (cdr paths)))))

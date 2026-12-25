@@ -8,6 +8,7 @@
 ;;; by renderer fingerprint, source content and language, so a fresh worktree, branch
 ;;; switch or rebase installs them byte for byte instead of re-rendering.
 
+(import devtools.mod_path :as mp)
 (import str :as s)
 (import sh :as sh)
 (import fs_safe :as fs)
@@ -812,11 +813,18 @@
 (def- rs-tool-shard-dirs ()
   (list "tools/render" "tools/air_eval" "tools/run" "tools/opt" "tools/verify" "tools/lean" "tools/lean/alien_s" "tools/lean/boxed" "tools/lean/frontend" "tools/lean/prelude" "tools/lean/refine" "tools/lean/selftest" "tools/lean/traits" "tools/lean/typed" "tools/fmt" "tools/ir_verify" "tools/eval" "tools/link" "tools/alien_cli" "tools/xao_linker" "tools/self_test"))
 
+;; Topic folders of lib/ among its directory entries, as repository paths.
+(def- rs-lib-topic-dirs ((es (list str)) (acc (list str))) -> (list str)
+  (if (null es) (s/sort-strings acc)
+    (rs-lib-topic-dirs (cdr es) (if (mp/topic-p (car es)) (cons (cat "lib/" (car es)) acc) acc))))
+
 ;; Returns the ordered output subdirectories created and pruned under each <out-dir>/<lang>.
 (def- rs-output-subdirs (all-p) (!fs-ro !try)
   (if all-p
     (append (cons "src" (rs-src-subdirs))
-            (cons "tools" (append (rs-tool-shard-dirs) (list "lib" "examples" "examples/tutorial"))))
+            (cons "tools" (append (rs-tool-shard-dirs)
+                            (append (cons "lib" (if (rs-lstat-dir-chain-p "" "lib") (rs-lib-topic-dirs (sys-readdir "lib") nil) nil))
+                                    (list "examples" "examples/tutorial")))))
     (list "examples" "examples/tutorial")))
 
 ;; Builds source-discovery specs for each registered tool shard subdirectory.
@@ -846,7 +854,7 @@
       (if (and (not (equal ent "."))
                (not (equal ent ".."))
                (or (not (s/starts-with ent ".")) (equal dir "src") (s/starts-with dir "src/"))
-               (s/starts-with ent prefix)
+               (s/starts-with (sh/basename ent) prefix) ; a library entry may be <topic>_mods/<file>
                (or (s/ends-with ent ".aln") (s/ends-with ent ".als"))
                (or (null exclude) (not (equal ent exclude))))
         (let ((rel (cat dir "/" ent)))
@@ -891,7 +899,7 @@
            (dir (at sp 0))
            (prefix (at sp 1))
            (exclude (at sp 2))
-           (entries (if (rs-lstat-dir-chain-p "" dir) (sys-readdir dir) nil)))
+           (entries (cond ((not (rs-lstat-dir-chain-p "" dir)) nil) ((equal dir "lib") (mp/package-files dir)) (t (sys-readdir dir)))))
       (rs-discover-specs-loop (cdr specs)
         (rs-discover-dir-loop dir prefix exclude entries acc)))))
 

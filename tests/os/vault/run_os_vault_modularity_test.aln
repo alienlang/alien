@@ -18,6 +18,7 @@
 (import str :as s)
 (import result :as res)
 (import devtools.lsp_util :only (module-rel-path-u))
+(import devtools.mod_path :as mp)
 
 ;; Record check verdict in 2-slot box #(pass fail).
 (def- chk (b (ok bool) (lbl str)) -> (pair i64 i64) !io
@@ -55,11 +56,11 @@
     ((res/Ok sc) sc)
     ((res/Err e) (error (cat "cannot scan " p ": " e)))))
 
-;; Path of the file rel in the first of dirs that has it, or "" when none does.
-(def- find-in ((rel (? str)) (dirs (list str))) -> str !fs-ro
-  (if (or (null rel) (null dirs)) ""
-    (let ((p (cat (car dirs) "/" rel)))
-      (if (sh/file-p p) p (find-in rel (cdr dirs))))))
+;; File of module m: the entry directory, then root/lib, with the lookup every Alien tool shares. "" when absent; a
+;; refused, unreadable or ambiguous path raises.
+(def- find-in ((m str) (dirs (list str))) -> str (!fs-ro !try)
+  (let ((r (cdr (mp/find-module (mp/open-search (car dirs) (cdr dirs)) m))))
+    (match r ((mp/Found p) p) (_ (let ((why (mp/stop-text r))) (if why (error why) ""))))))
 
 ;; One audit's rule and search path: no file may declare a module named forb*, or have a path starting with fpath.
 (struct Rule (forb str) (fpath str) (dirs (list str)))
@@ -103,7 +104,7 @@
     (let ((m (car (car work))))
       (if (has via m) (walk (cdr work) r via)
         (let* ((via1 (put via m (cdr (car work))))
-               (p (find-in (module-rel-path-u m) (rule-dirs r)))
+               (p (find-in m (rule-dirs r)))
                (_u (if (equal p "") (error (cat "unresolved import " (chain m via1 nil))) nil))
                (sc (scan-allowed p r m via1))
                (decl (set-of (src-mods sc) (map)))
@@ -187,7 +188,7 @@
     ("nested module masking an import" "app/e.aln" "(module m (module hop)) (import hop)" "app/e.aln: nested module")
     ("dotted module" "app/e.aln" "(module m . 1)" "cannot scan ")
     ("unparseable import" "app/e.aln" "(import torn)" "lib/torn.aln: ")
-    ("unreadable import" "app/e.aln" "(import locked)" "lib/locked.aln: ")
+    ("linked import" "app/e.aln" "(import locked)" "lib/locked.aln")
     ("unparseable entry" "app/e.aln" "(import leaf" "app/e.aln: ")))
 
 ;; Write each (path source) fixture under root.
@@ -214,8 +215,8 @@
         (run-cases b1 root (cdr cs))))))
 
 ;; Prove on scratch trees that the walker accepts clean closures and rejects every leak or unverifiable import.
-;; lib/locked.aln links to /proc/self/mem, a regular file whose first read fails even for root; hosts without /proc use
-;; a mode 000 file.
+;; lib/locked.aln links to /proc/self/mem; hosts without /proc use a mode 000 file. lib/denied.aln has mode 000, which stops
+;; every reader but root.
 (def- check-walker (b) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "vault_mod_"
     (lambda (root)
@@ -224,10 +225,11 @@
       (write-fixtures root (fixture-files))
       (write-chain root 1)
       (sh/exec-cmd (list "sh" "-c" (cat "cd \"$1\"; if [ -f /proc/self/mem ]; then ln -s /proc/self/mem locked.aln; "
-                                         "else : > locked.aln; chmod 000 locked.aln; fi")
+                                         "else : > locked.aln; chmod 000 locked.aln; fi; echo '(module denied)' > denied.aln; chmod 000 denied.aln")
                          "_" (cat root "/lib")) "")
       (run-cases (chk b (sh/file-p (cat root "/lib/locked.aln")) "walker self-test: locked.aln fixture")
-                 root (fixture-cases)))))
+                 root (if (equal (s/trim (at (sh/exec-cmd (list "id" "-u") "") 1)) "0") (fixture-cases)
+                        (cons (list "unreadable import" "app/e.aln" "(import denied)" "lib/denied.aln: ") (fixture-cases)))))))
 
 ;; Check all pure lib/os/vault_*.aln files for LOC <= 2000 and --caps none --strict-types.
 (def- check-pure-modules-loop ((ms (list str)) (b (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -253,7 +255,7 @@
 
 ;; Closure of library module entry, or the reason why it is incomplete or reaches a module named forb*.
 (def- lib-closure ((entry str) (forb str)) -> (res/Result (map str str) str) (!fs-ro !try)
-  (audit "." (cat "lib/os/" entry ".aln") forb))
+  (audit "." (mp/locate "." (cat "lib/os/" entry ".aln")) forb))
 
 ;; True iff the closure of entry is complete and holds every module of want.
 (def- reaches-all-p ((entry str) (want (list str))) -> bool (!fs-ro !try)

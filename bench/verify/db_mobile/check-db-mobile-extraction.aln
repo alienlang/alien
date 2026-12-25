@@ -120,7 +120,7 @@
              (_ (sh/mkdir-p (cat ov "/bench/verify/db_mobile")))
              (_ (sh/mkdir-p (cat ov "/lib")))
              (r-prep (sh/exec-cmd (list sh-bin "-c"
-                                        "cp \"$1\"/lib/*.aln \"$2/lib/\" && cp -r \"$1/lib/db\" \"$1/lib/db_mobile\" \"$2/lib/\" && ln -s \"$1/build\" \"$2/build\" && ln -s \"$1/bench/verify/verif_targets.aln\" \"$2/bench/verify/verif_targets.aln\""
+                                        "cp \"$1\"/lib/*.aln \"$2/lib/\" && cp -r \"$1/lib/db\" \"$1/lib/db_mobile\" \"$1/lib/TOPIC-FOLDERS\" \"$2/lib/\" && for d in \"$1\"/lib/*_mods; do if [ -d \"$d\" ]; then cp -r \"$d\" \"$2/lib/\" || exit 1; fi; done && ln -s \"$1/build\" \"$2/build\" && ln -s \"$1/bench/verify/verif_targets.aln\" \"$2/bench/verify/verif_targets.aln\""
                                         "_" repo-root ov) ""))
              (_ (write-file (cat ov "/bench/verify/db_mobile/DbMobileExtracted.lean") ext-raw))
              (r-pos (sh/exec-cmd (list sh-bin "-c"

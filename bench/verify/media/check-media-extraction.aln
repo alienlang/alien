@@ -3,6 +3,7 @@
 ;;; MediaProofs.lean static/contract/import audit (reusing run_verify.aln's single manifest), structural
 ;;; S-expression caller drift checks (Addendum Section 8, not a formal proof of caller semantics), and
 ;;; automated 318-case negative self-tests (--self-test).
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 
@@ -396,7 +397,7 @@
         ((ast/str-in-list? m visited) (transitive-imports-go rest visited errs ov-mod ov-src))
         ((prohibited-decode-mod? m) (transitive-imports-go rest (cons m visited) errs ov-mod ov-src))
         (t
-         (let* ((path (cat "lib/" m ".aln"))
+         (let* ((path (mp/locate "." (cat "lib/" m ".aln")))
                 (has-ov (and (fx> (len ov-mod) 0) (equal m ov-mod)))
                 (exists (or has-ov (sh/file-p path))))
            (if (not exists)
@@ -1471,7 +1472,7 @@
 
 ;; Loads map of module-name -> raw source for every audited lib/<m>.aln in names.
 (def- load-mod-srcs ((names (list str)) (acc (map str str))) -> (map str str) !fs-ro
-  (if (null names) acc (load-mod-srcs (cdr names) (map-put acc (car names) (read-file (cat "lib/" (car names) ".aln"))))))
+  (if (null names) acc (load-mod-srcs (cdr names) (map-put acc (car names) (read-file (mp/locate "." (cat "lib/" (car names) ".aln")))))))
 
 ;; Dispatches one caller-link group grp using module map ms (with one module optionally rewritten).
 (def- run-imp-group ((grp sym) (ms (map str str))) -> (list str)

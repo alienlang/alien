@@ -9,6 +9,7 @@
 ;;;     out-of-i61 64-bit host values (INT64_MAX, INT64_MIN, 2^62, -2^62 -> ADM-ABI-ERR-RANGE without trapping),
 ;;;     close, and clean shutdown (prints [SKIP] when cc or node is unavailable).
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 
@@ -219,7 +220,7 @@
          (exe (sh/path-join wd (cat "host_stub_" prof)))
          (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
                                  "--lib" "--lib-dir" lib-dir
-                                 "--file" (sh/path-join root (cat "lib/db_mobile/profile_" prof "_native.aln"))
+                                 "--file" (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" prof "_native.aln")))
                                  "--out-obj" obj) "")))
     (if (not (fx= (at rc1 0) 0))
       (progn (print-err (cat "[FAIL] native profile_" prof "_native compile: " (at rc1 2))) 1)

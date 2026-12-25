@@ -1,5 +1,6 @@
 #!/usr/bin/env alien-run
 ;; AlienFS hardware storage: offline journal, witness conformance, writable NOR/NAND lifecycle and recovery.
+(import devtools.mod_path :as mp)
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
@@ -1478,8 +1479,9 @@
      (scan-imports-forms (cdr fs) (scan-imports-forms (cdr (cdr (car fs))) acc)))
     (t (scan-imports-forms (cdr fs) acc))))
 
-(def- mod-to-lib-path ((m str)) -> str
-  (cat "lib/" (s/replace-all m "." "/") ".aln"))
+(def- mod-to-lib-path ((m str)) -> str !fs-ro
+
+  (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln")))
 
 (def- closure-bfs ((q (list str)) (vis (map str bool))) -> (list str) !fs-ro
   (if (null q) (s/sort-strings (map-keys vis))
@@ -1491,7 +1493,8 @@
                   (next (map-mod-paths imps nil)))
              (closure-bfs (append (cdr q) next) (put vis p t))))))))
 
-(def- map-mod-paths ((ms (list str)) (acc (list str))) -> (list str)
+(def- map-mod-paths ((ms (list str)) (acc (list str))) -> (list str) !fs-ro
+
   (if (null ms) acc (map-mod-paths (cdr ms) (cons (mod-to-lib-path (car ms)) acc))))
 
 ;; Complete normative body of docs/designs/os/alien-fs-hw-storage-design.md after the status paragraph (line 3),

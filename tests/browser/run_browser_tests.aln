@@ -402,7 +402,8 @@
 (def- gate18-hygiene-cmd () -> str
   (cat "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|omnibox_search|reader|aml_parse|session|legacy_html|css_parse|paint\\b|web_native_v17|web_media_core|webauthn_v18|os_browser_v18|net_ws_sse)' examples/alien_browser/browser_wasm_web.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
        "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|web_native_v17|webauthn_v18|os_browser_v18|net_ws_sse)' lib/browser/web_engine_core.aln lib/browser/web_media_cold.aln lib/browser/web_media_core.aln lib/browser/web_media_scan.aln lib/browser/web_live_v17.aln lib/browser/web_v18_paint.aln lib/browser/web_v18.aln lib/browser/web_v18_bidi.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
-       "for f in lib/browser/*.aln; do n=$(wc -l < \"$f\"); if [ \"$n\" -gt 1450 ]; then echo \"FAIL: $f has $n LOC (> 1450)\" >&2; exit 1; fi; done && "
+       "(for d in lib/browser lib/browser/*_mods; do [ ! -e \"$d\" ] || ls \"$d\" > /dev/null || exit 1; done) && "
+       "for f in lib/browser/*.aln lib/browser/*_mods/*.aln; do [ -f \"$f\" ] || continue; n=$(wc -l < \"$f\"); if [ \"$n\" -gt 1450 ]; then echo \"FAIL: $f has $n LOC (> 1450)\" >&2; exit 1; fi; done && "
        "(grep -qE '^[[:space:]]*\\(import[[:space:]]+.*(raster|ttf|paint|layout|jpeg|png|pdf)' examples/alien_browser/browser_wasm_js.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
        "./build/alien-run --lib-dir lib tests/browser/run_mobile_smokes.aln v17"))
 

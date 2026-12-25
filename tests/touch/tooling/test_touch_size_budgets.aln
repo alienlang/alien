@@ -16,6 +16,7 @@
 ;;;      - release alien_touch_vm.wasm <= 94 KiB raw & <= 43 KiB gz9
 ;;;      - AOT-only alien_touch_core.wasm <= 74 KiB raw & <= 33 KiB gz9
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import touch.aot_arm64 :as a64)
@@ -41,7 +42,7 @@
                          (banned (list str)) (cnt i64)) -> i64 (!fs-ro !try)
   (if (null files) cnt
     (let ((nm (car files)))
-      (if (and (s/ends-with nm ext) (not (in-list? nm skip)))
+      (if (and (s/ends-with nm ext) (not (in-list? (mp/flat-path nm) skip)))
         (let* ((body (read-file (cat dir "/" nm)))
                (hit (has-any-substr body banned)))
           (need (equal hit "") (cat "core bloat violation in " dir "/" nm ": found " hit))
@@ -51,7 +52,7 @@
 (def- audit-core-bloat ((root str)) -> i64 (!fs-ro !exec !try)
   (let* ((lib-dir (cat root "/lib/touch"))
          (core-dir (cat root "/ext/touch/core"))
-         (lib-files (s/split-lines (s/trim (run-cmd (list "ls" lib-dir)))))
+         (lib-files (mp/package-files lib-dir))
          (core-files (s/split-lines (s/trim (run-cmd (list "ls" core-dir)))))
          (optin-adapters (list "mvc.aln" "offline_sync.aln"))
          (banned-aln (list "(import db_mobile" "(import ml_mobile" "(import audio_rt"

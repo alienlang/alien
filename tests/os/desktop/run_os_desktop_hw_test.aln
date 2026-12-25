@@ -5,6 +5,7 @@
 ;;; lib/os/media.aln, and Section 4.2/7.7/10.3 hardware invariants across 5 groups with full
 ;;; Round-1 adversarial regression coverage.
 
+(import devtools.mod_path :as mp)
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
@@ -672,7 +673,7 @@
   (if (null work) seen
     (let ((m (car work)))
       (if (has seen m) (closure-loop (cdr work) seen)
-        (let* ((rel (cat "lib/" (s/replace-all m "." "/") ".aln")) (seen1 (put seen m t))
+        (let* ((rel (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln"))) (seen1 (put seen m t))
                (imps (if (sh/file-p rel) (parse-imports (read-file rel)) nil)))
           (closure-loop (append imps (cdr work)) seen1))))))
 

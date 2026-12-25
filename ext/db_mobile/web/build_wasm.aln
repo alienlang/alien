@@ -4,6 +4,7 @@
 ;;;   --target wasm32 --strict-types --strict-c-abi -Os/-O1 --lib --wasm-strip --wasm-no-eh --wasm-compact
 ;;; Usage: ./ext/db_mobile/web/build_wasm.aln [--out-dir DIR]
 
+(import devtools.mod_path :as mp)
 (import cli :as cli)
 (import sh :as sh)
 (import str :as s)
@@ -41,7 +42,7 @@
   (if (null profs)
     0
     (let* ((p (car profs))
-           (rc (build-one-wasm root out-dir (cat "lib/db_mobile/profile_" p ".aln")
+           (rc (build-one-wasm root out-dir (mp/locate "." (cat "lib/db_mobile/profile_" p ".aln"))
                                (cat "profile_" p ".wasm") "16" "-O1")))
       (if (fx= rc 0) (build-all-profiles root out-dir (cdr profs)) rc))))
 

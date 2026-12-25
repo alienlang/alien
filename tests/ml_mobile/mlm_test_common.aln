@@ -4,6 +4,7 @@
 ;;; its suite-inputs table so check-test-hygiene.aln can verify every mapping statically.
 
 (module mlm_test_common
+  (import devtools.mod_path :as mp)
   (import sh :as sh)
   (import str :as s)
   (export inputs-from input-from
@@ -614,7 +615,7 @@
 
   ;; Match the archive flags, including the ELF wrapper for Intel macOS.
   (def- build-wt ((name str) (tgt str) (obj str)) -> (vec any) (!io !fs-ro !exec)
-    (let* ((src (cat "lib/ml_mobile_" name "_native.aln")) (q (cat "xa-mlm-" name (if (equal name "xxh64") "-e11-src" "-e9-src")))
+    (let* ((src (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln"))) (q (cat "xa-mlm-" name (if (equal name "xxh64") "-e11-src" "-e9-src")))
            (spec (open-leaf-spec tgt))
            (target (cond ((null spec) tgt) ((equal (cadr spec) "elf64") (car spec)) (t tgt)))
            (flags (if (and (pairp spec) (equal (cadr spec) "macho64")) (list "--minos" (nth 3 spec)) nil)))

@@ -7,6 +7,7 @@
 ;;; A missing sanitizer tier prints [SKIP]; --strict requires working ASan+UBSan and Valgrind toolchains.
 ;;; The large ext/ml/alien_ml_rt.c harnesses run separately under tests/ml/run_ml_tests.aln.
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import san_probe :as sp)
@@ -187,9 +188,9 @@
        nil nil 300))
 
 ;; Share verified FP/SIMD objects between sanitizer tiers, including the full math ABI for unit tests.
-(def- mlm-fp-jobs ((wd str) (host str) (names (list str))) -> (list any) !exec
+(def- mlm-fp-jobs ((wd str) (host str) (names (list str))) -> (list any) (!exec !fs-ro)
   (if (null names) nil
-    (let* ((name (car names)) (src (cat "lib/ml_mobile_" name "_native.aln"))
+    (let* ((name (car names)) (src (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln")))
            (qdef (cat "xa-mlm-" name "-e10-src"))
            (target (cond ((equal host "aarch64-apple-darwin") (list host "--minos" "14.0"))
                          ((equal host "aarch64-linux") (list "aarch64-none")) (t (list "x86-64-none"))))

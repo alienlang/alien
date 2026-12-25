@@ -1,4 +1,5 @@
 ;;; CPU-only checks for serving metadata, epilogue folding and PTX line generation.
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import sjson :as json)
 (import ml.num :as num)
@@ -99,9 +100,9 @@
            (active prefix (cdr xs) names states (fx+ i 1))))))
 
 ;; Check the original modules, not just the functions retained in this test binary.
-(def- gate ((xs (list any))) -> bool (!io !exec)
+(def- gate ((xs (list any))) -> bool (!io !exec !fs-ro)
   (if (null xs) t
-    (let* ((m (car (car xs))) (path (cat "lib/ml/" m ".aln"))
+    (let* ((m (car (car xs))) (path (mp/locate "." (cat "lib/ml/" m ".aln")))
            (r (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only"
                                   "--opt-notes" "--json" "--fail-on-opt-fallback") ""))
            (_ (check (cat m ": " (at r 2)) (fx= (at r 0) 0))) (doc (json/decode (at r 1)))
@@ -111,7 +112,7 @@
       (gate (cdr xs)))))
 
 ;; Print the success marker only after all value and optimizer checks pass.
-(def main () -> i64 (!io !exec)
+(def main () -> i64 (!io !exec !fs-ro)
   (ranges) (serving) (plans) (positions) (specs) (gate (targets))
   (print "M54_CPU_OPT_HOT_BATCH10_OK")
   0)

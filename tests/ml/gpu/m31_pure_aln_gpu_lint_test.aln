@@ -6,7 +6,9 @@
 ;;; raw PTX literal caps, directory-wide encoded payload caps, binary magic bans, fail-closed
 ;;; filesystem/symlink/EACCES handling, manifest overflow checks, and --base-manifest freeze.
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
+(import result :as res)
 (import str :as s)
 (import ml.runtime_build :as rb)
 
@@ -92,6 +94,7 @@
 (def- make-case-fixture ((base str) (name str) (rel str) (content str)) -> (pair str str) (!fs !fs-ro !try)
   (let* ((d (sh/path-join base name))
          (mf (make-clean-fixture d)))
+    (sh/mkdir-p (sh/dirname (sh/path-join d rel)))
     (sh/write-atomic (sh/path-join d rel) content 420)
     (cons d mf)))
 
@@ -1310,6 +1313,17 @@
         (vec "f68r_dot_u32" "ext/ml/kernels/a.aln" "(def- ok () -> any '(1 . 1179403647))\n" "dotted non-wide 32-bit ELF int passes"))))
   t)
 
+;; A lib/ warehouse emitter is linted in a topic folder as at its exact path, and a folder without the marker is an error.
+(def- test-lib-topic-folders! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((big (cat "(module dw_gpu_engine_ptx_x (def x () -> str \"" (repeat-str "a" 5000) "\"))\n")) (tag "[PURE-GPU-NO-PTX-DUMP]")
+         (flat (make-case-fixture base "lib_flat" "lib/dw_gpu_engine_ptx_x.aln" big))
+         (topic (make-case-fixture base "lib_topic" "lib/ptx_dw_mods/dw_gpu_engine_ptx_x.aln" big))
+         (_k (write-file (cat (car topic) "/lib/TOPIC-FOLDERS") "alien-topic-folders 1\n"))
+         (bare (make-case-fixture base "lib_no_marker" "lib/ptx_dw_mods/dw_gpu_engine_ptx_x.aln" "(module dw_gpu_engine_ptx_x)\n")))
+    (assert-fails-with! "lib/ emitter over the literal cap" (car flat) (cdr flat) tag)
+    (assert-fails-with! "the same emitter in a topic folder" (car topic) (cdr topic) tag)
+    (assert-fails-with! "a topic folder without the marker" (car bare) (cdr bare) "[PURE-GPU-IO]")))
+
 ;; Tests cast/unary resume-position pins, exact C11 8193 B aggregate cap, NUL-sep FP guard, and O(N) unclosed-paren linearity.
 (def- test-resume-and-c11-cap-pins! ((base str)) -> bool (!io !fs !fs-ro !exec !try)
   (run-fail-cases! base
@@ -1386,6 +1400,7 @@
               (test-mutation-fail-open-pins! base)
               (test-mutation-fp-and-crash-pins! base)
               (test-resume-and-c11-cap-pins! base)
+              (test-lib-topic-folders! base)
               t))))
     (sh/rm-rf base)
     (if (eq (at ok 0) 'ok) (at ok 1) (error (str (at ok 1))))))
@@ -1420,19 +1435,30 @@
                (sh/file-p "tests/ml/gpu/wgmma_parity_test.aln")))
   t)
 
-;; Verifies a change to the SM100 emitter invalidates the daemon's generated PTX cache.
+;; Copies library inputs into the scratch checkout td under their logical paths.
+(def- stage-lib-inputs! ((td str) (deps (list str))) -> bool (!fs !fs-ro !exec)
+  (or (null deps)
+      (progn (sh/mkdir-p (sh/dirname (cat td "/" (car deps))))
+             (write-file (cat td "/" (car deps)) (read-file (mp/locate "." (car deps))))
+             (stage-lib-inputs! td (cdr deps)))))
+
+;; Verifies a change to the SM100 emitter invalidates the daemon's generated PTX cache, and a missing input is an error.
 (def- test-ptx-cache-invalidation! () -> bool (!fs !fs-ro !exec !try)
   (let* ((td (sh/mktemp-dir "alien_rb_hash_"))
          (ml (cat td "/ext/ml")) (kd (cat ml "/kernels")) (ld (cat td "/lib"))
-         (_m1 (sh/mkdir-p kd)) (_m2 (sh/mkdir-p (cat ld "/ml")))
+         (_m1 (sh/mkdir-p kd)) (_m2 (stage-lib-inputs! td (rb/rt-lib-inputs t)))
          (_w1 (sh/write-atomic (cat ml "/alien_ml_rt.c") "int main(void){return 0;}\n" 420))
          (emitter (cat ld "/ptx_emit_cabi_sm100.aln"))
          (_w2 (sh/write-atomic emitter ";; v1\n" 420))
          (h1 (rb/compute-rt-src-hash td ml nil t nil nil))
          (_w3 (sh/write-atomic emitter ";; v2\n" 420))
          (h2 (rb/compute-rt-src-hash td ml nil t nil nil))
+         (_u (sys-unlink (cat ld "/ml/num.aln")))
+         (gone (res/from-try (xa-try (lambda () (rb/compute-rt-src-hash td ml nil t nil nil)))))
          (_rm (sh/rm-rf td)))
-    (check! "daemon cache key changes when the SM100 emitter changes" (not (equal h1 h2)))))
+    (check! "daemon cache key changes when the SM100 emitter changes" (not (equal h1 h2)))
+    (check! "a missing library input is an error that names it"
+            (match gone ((res/Err e) (s/contains (str e) "input is missing: lib/ml/num.aln")) (_ nil)))))
 
 ;; Entrypoint: tests manifest parity, synthetic fixtures, and runtime build integration.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

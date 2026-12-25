@@ -6,6 +6,7 @@
 ;;;     --file tests/browser/test_browser_modcap_data_regress.aln --bin /tmp/tmodcap \
 ;;;     && /tmp/tmodcap --call main
 
+(import devtools.mod_path :as mp)
 (import result :as res)
 (import browser.limits :as lim)
 (import browser.aml_ast :as ast)
@@ -114,8 +115,8 @@
         src (fx+ i 1) n (strbuf-push-byte! sb (if (fx= b 46) 47 b))))))
 
 ;; Convert dotted module name (e.g. "browser.decode") to a lib/ file path.
-(def mod-to-lib-path ((mname str)) -> str
-  (cat "lib/" (dots-to-slashes-go mname 0 (len mname) (strbuf-new (len mname))) ".aln"))
+(def mod-to-lib-path ((mname str)) -> str !fs-ro
+  (mp/locate "." (cat "lib/" (dots-to-slashes-go mname 0 (len mname) (strbuf-new (len mname))) ".aln")))
 
 ;; Enqueue unseen module names onto the DFS worklist.
 (def push-unseen ((imps (list str)) (vis (map str bool)) (stk (list str))) -> (list str)

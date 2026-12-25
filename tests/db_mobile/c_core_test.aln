@@ -7,6 +7,7 @@
 ;;; (3) tests/db_mobile/c_core/c_core_integration_suite.aln (+ thin C shim) linked against profile_core_native.o,
 ;;;     profile_search_native.o, and profile_full_native.o on x86-64 Linux, plus cross-profile rejection check.
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import san_probe :as sp)
@@ -168,7 +169,7 @@
          (lib-dir (sh/path-join root "lib"))
          (obj (sh/path-join wd (cat "profile_" prof "_native.o")))
          (exe (sh/path-join wd (cat "c_core_integration_" prof)))
-         (src-aln (sh/path-join root (cat "lib/db_mobile/profile_" prof "_native.aln")))
+         (src-aln (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" prof "_native.aln"))))
          (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
                                  "--lib" "--lib-dir" lib-dir "--file" src-aln "--out-obj" obj) "")))
     (if (not (fx= (at rc1 0) 0))

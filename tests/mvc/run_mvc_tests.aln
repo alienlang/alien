@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; From the checkout: make test-mvc, or build/alien-run --lib-dir lib tests/mvc/run_mvc_tests.aln.
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
@@ -280,14 +281,15 @@
       (mk-neg-jobs env dir (cdr cases) (fx+ idx 1) (cons j acc)))))
 
 ;; Build parallel wasm32-web portability compile jobs.
-(def- mk-wasm-jobs ((env runner) (dir str) (libs (list str)) (acc (list mvc-job))) -> (list mvc-job)
+(def- mk-wasm-jobs ((env runner) (dir str) (libs (list str)) (acc (list mvc-job))) -> (list mvc-job) !fs-ro
+
   (if (null libs)
     (reverse acc)
     (let* ((name (car libs))
            (obj (sh/path-join dir (cat name ".wasm")))
            (j (mk-alien-job env (cat "wasm32-web " name ".aln") 'wasm obj nil
                 (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
-                      "--file" (cat "lib/mvc/" name ".aln") "--out-obj" obj))))
+                      "--file" (mp/locate "." (cat "lib/mvc/" name ".aln")) "--out-obj" obj))))
       (mk-wasm-jobs env dir (cdr libs) (cons j acc)))))
 
 ;; Evaluate and report parallel AlienMVC job results in deterministic order, returning failure count.

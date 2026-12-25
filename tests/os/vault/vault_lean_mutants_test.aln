@@ -6,6 +6,7 @@
 ;;; `.aln` source. The gate (tests/alien_s/lean_mutant_gate.aln) counts a fault as killed only when the kernel refutes the
 ;;; committed theorem statement over the re-extracted definitions. Runs from tests/run_os_vault_access_test.aln.
 
+(import devtools.mod_path :as mp)
 (import lean_mutant_gate :as g)
 (import lean_source_manifest :as m)
 (import str :as s)
@@ -24,8 +25,8 @@
 ;; One vault module extracted from lib/os/<file>.aln. `roots` lists its exports and `private` its `def-` helpers; no
 ;; definition is left out. `siblings` names the other extractions of the same source, stale whenever it is edited.
 (def- vault-target ((tag str) (file str) (ext str) (proof str) (check-id str) (siblings (list (pair str str))) (args (list str))
-                    (roots str) (private str) (helpers str)) -> g/Target
-  (let ((src (cat "lib/os/" file ".aln")))
+                    (roots str) (private str) (helpers str)) -> g/Target !fs-ro
+  (let ((src (mp/locate "." (cat "lib/os/" file ".aln"))))
     (g/make-Target tag ext proof proof check-id siblings (cat "os_" file "_") "_typed" (list (m/make-Source src roots private nil))
       (append (list "--file" src "--module" ext) (append args (list "--import-prelude"))) helpers)))
 
@@ -36,38 +37,38 @@
        " os-vlt-lease-live-ok os-vlt-blind-browser-ok os-vlt-blind-net-ok os-vlt-blind-app-ok os-vlt-os-cred-use-ok"
        " os-vlt-profile-matrix-ok os-vlt-publish-commit-ok os-vlt-unlock-install-ok"))
 
-(def- v1 () -> g/Target
+(def- v1 () -> g/Target !fs-ro
   (vault-target "v1" "vault_access" "OsVaultExtracted" "OsVaultSafety" "os-vault"
     (list (cons "os-whole-system" "OsWholeSystemExtracted"))
     (list "--roots" (s/replace-all (v1-exports) " " ","))
     (v1-exports) "os-vlt-app-dom-p os-vlt-cat-kind-ok-p os-vlt-action-receipt-ok" (range-helpers)))
-(def- v2 () -> g/Target
+(def- v2 () -> g/Target !fs-ro
   (vault-target "v2" "vault_v2_access" "OsVaultV2Extracted" "OsVaultV2Safety" "os-vault-v2" nil nil
     (cat "os-vlt-v2-import-ok os-vlt-v2-export-ok os-vlt-v2-restore-ok"
          " os-vlt-v2-hw-unlock-ok os-vlt-v2-pass-only-allowed-p os-vlt-v2-passkey-uv1-admit-ok os-vlt-v2-passkey-uv1-sign-ok"
          " os-vlt-v2-sync-wire-admit-ok os-vlt-v2-sync-merge-pick os-vlt-v2-group-op-ok os-vlt-v2-group-ctrl-recv-ok")
     "valid-id-p valid-ts-p flag-p action-rcpt-ok"
     (range-helpers)))
-(def- pq () -> g/Target
+(def- pq () -> g/Target !fs-ro
   (vault-target "pq" "vault_pq_access" "OsVaultPqExtracted" "OsVaultPqSafety" "os-vault-pq" nil nil
     (cat "PQ-MAX-EP PQ-MAX-ACTIVE PQ-MAX-TOMBS PQ-MAX-QUOTA PQ-ROLE-PROPOSE PQ-ROLE-VOTE os-vlt-pq-flag-p os-vlt-pq-genesis-ok"
          " os-vlt-pq-wrap-ok os-vlt-pq-sig-ok os-vlt-pq-epoch-transition-ok os-vlt-pq-quorum-finalize-ok"
          " os-vlt-pq-epoch-accept-ok os-vlt-pq-fork-rotate-ok")
     "" (range-helpers)))
-(def- ext () -> g/Target
+(def- ext () -> g/Target !fs-ro
   (vault-target "ext" "vault_ext_access" "OsVaultExtExtracted" "OsVaultExtSafety" "os-vault-ext" nil nil
     (cat "EXT-DOM-BROWSER EXT-DOM-VAULTD EXT-DOM-VAULT-UI EXT-DOM-AGENT EXT-CRED-OS-SSH EXT-RCPT-KIND EXT-OP-SSH-SIGN"
          " EXT-WEBAUTHN-FLAGS-UP-AT EXT-WEBAUTHN-FLAGS-UV-AT EXT-UV-WINDOW-MS EXT-TLS-MAX-RECORD EXT-RELAY-MAX-PKT"
          " os-vlt-ext-ssh-sign-ok os-vlt-ext-webauthn-create-ok os-vlt-ext-tls13-relay-ok")
     "" (range-helpers)))
-(def- sm () -> g/Target
+(def- sm () -> g/Target !fs-ro
   (vault-target "sm" "vault_sm" "OsVaultSmExtracted" "OsVaultStateSafety" "os-vault-sm" (list (cons "os-boot-keystore-typed" "OsBootKeystoreTypedExtracted")) nil
     (cat "os-vlt-sm-receipt-consume-allow os-vlt-sm-receipt-consume-next-used os-vlt-sm-pub-allow os-vlt-sm-pub-next-state"
          " os-vlt-sm-lease-debit-used os-vlt-sm-lease-debit-active os-vlt-sm-unlock-next-state os-vlt-sm-unlock-install-allow"
          " os-vlt-sm-store-mut-allow os-vlt-sm-store-next-status os-vlt-sm-passkey-next-sc os-vlt-sm-lock-next-state"
          " os-vlt-sm-lock-next-ep")
     "" (range-helpers)))
-(def- v2sm () -> g/Target
+(def- v2sm () -> g/Target !fs-ro
   (vault-target "v2sm" "vault_v2_sm" "OsVaultV2SmExtracted" "OsVaultV2StateSafety" "os-vault-v2-sm" nil nil
     (cat "os-vlt-v2-sm-can-emit os-vlt-v2-sm-can-sign-ack os-vlt-v2-sm-can-compact os-vlt-v2-sm-hw-unlock-ok"
          " os-vlt-v2-sm-next-ep os-vlt-v2-sm-next-fin os-vlt-v2-sm-next-ack-sent os-vlt-v2-sm-next-ack-dig"
@@ -341,12 +342,12 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Comment or layout edit that must not even reach Lean.
-(def- layout-control ((tg g/Target) (file str) (thm str) (needle str) (repl str)) -> (list g/Case)
-  (g/controls-of tg (cat "lib/os/" file ".aln") "NO-OP" (list (vec "control~layout" thm needle repl "h"))))
+(def- layout-control ((tg g/Target) (file str) (thm str) (needle str) (repl str)) -> (list g/Case) !fs-ro
+  (g/controls-of tg (mp/locate "." (cat "lib/os/" file ".aln")) "NO-OP" (list (vec "control~layout" thm needle repl "h"))))
 
 ;; Behavior-preserving edits: layout edits leave extraction fresh. An equivalent rewrite is never a kill: either the
 ;; proof survives it, or the proof script breaks while the last column still proves the claim over the edited source.
-(def- controls () -> (list g/Case)
+(def- controls () -> (list g/Case) !fs-ro
   (append (layout-control (v1) "vault_access" "V4_consent_and_allow_decision_required" "(fx<= now-ms exp-ms)"
             "(fx<= now-ms  ; inclusive\n               exp-ms)")
   (append (layout-control (v2) "vault_v2_access" "V2_5_hw_required_blocks_pass_only" "(fx= hw-req 0)" "(fx= hw-req  ; off\n         0)")
@@ -373,7 +374,7 @@
                             "  by_cases c : u = 0 <;> simp [c, and_assoc]"))))))))))))
 
 ;; The vault family and its reviewed faults.
-(def- vault-suite () -> g/Suite
+(def- vault-suite () -> g/Suite !fs-ro
   (g/make-Suite "vault Lean mutants" "bench/verify/vault" (list "bench/verify/AlienPrelude.lean") (list "_typed" "_int")
     ;; `vault_sm.aln` also feeds the boot keystore extraction, which the checker selects with it.
     (list "bench/verify/vault" "bench/verify/AlienPrelude.lean" "bench/verify/verif_targets.aln" "lib/os/keystore.aln"

@@ -17,6 +17,7 @@
 ;;;      - nic_drv crash + ring fault + stale/replayed completion rejection + teardown order +
 ;;;        unconfirmed TLB shootdown retaining device-backed + AlienFS quarantine latch + HW-HAL fenced vs lost.
 
+(import devtools.mod_path :as mp)
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
@@ -110,8 +111,9 @@
         (parse-imports-lines (cdr ls) acc)))))
 
 ;; Resolve module name to its lib/<name>.aln path (replacing '.' with '/').
-(def- mod-to-lib-path ((m str)) -> str
-  (cat "lib/" (s/replace-all m "." "/") ".aln"))
+(def- mod-to-lib-path ((m str)) -> str !fs-ro
+
+  (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln")))
 
 ;; Recursively compute transitive import closure of a root .aln file across lib/.
 ;; Fails closed with Err if any imported lib/<m>.aln file cannot be read (Codex M3).

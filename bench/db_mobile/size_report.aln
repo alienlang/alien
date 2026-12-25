@@ -5,6 +5,7 @@
 ;;; missing optional tools (gzip/objcopy), validated --opt, and leak-free temporary directory cleanup.
 ;;; Usage: build/alien-run --lib-dir lib bench/db_mobile/size_report.aln [--out-json PATH] [--opt -O1|-O2]
 
+(import devtools.mod_path :as mp)
 (import result :as res)
 (import cli :as cli)
 (import sh :as sh)
@@ -263,8 +264,8 @@
     -> (res/Result (map str any) str) (!io !fs !fs-ro !exec !try)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
-         (wsrc (sh/path-join root (cat "lib/db_mobile/profile_" (cat prof ".aln"))))
-         (nsrc (sh/path-join root (cat "lib/db_mobile/profile_" (cat prof "_native.aln"))))
+         (wsrc (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" prof ".aln"))))
+         (nsrc (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" prof "_native.aln"))))
          (wout (sh/path-join wd (cat "profile_" (cat prof ".wasm"))))
          (wnamed (sh/path-join wd (cat "profile_" (cat prof "_named.wasm"))))
          (aout (sh/path-join wd (cat "profile_" (cat prof "_a64.o"))))

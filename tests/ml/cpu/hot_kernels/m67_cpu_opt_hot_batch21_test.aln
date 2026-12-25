@@ -1,5 +1,6 @@
 ;;; CPU-only exact PTX, plan, wire-protocol, FFI and optimizer checks for batch 21.
 ;;; No device: RPCs go to an in-process fake daemon, FP8 calls to a stub library.
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import sjson :as j)
 (import str :as s)
@@ -352,9 +353,10 @@
 
 ;; One job per source file. The FP8 module carries extern-c forms, so it
 ;; checks through an object build in the temp dir instead of --check-only.
-(def- jobs ((dir str) (specs (list (list str)))) -> (list any)
+(def- jobs ((dir str) (specs (list (list str)))) -> (list any) !fs-ro
+
   (if (null specs) nil
-    (let* ((m (car (car specs))) (path (cat "lib/ml/" m ".aln"))
+    (let* ((m (car (car specs))) (path (mp/locate "." (cat "lib/ml/" m ".aln")))
            (args (if (equal m "cuda_fp8_lt")
                    (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2"
                          "--out-obj" (sh/path-join dir "fp8.o") "--opt-notes" "--json" "--fail-on-opt-fallback")

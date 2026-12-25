@@ -3,6 +3,7 @@
 ;;; Keep the reviewed inventory independent of the data: removing a manifest,
 ;;; dropping a mutant or disabling a runtime gate must not silently shrink --all.
 ;;; Clean-room proof mutation pattern inspired by https://github.com/anthropics/rattle.
+(import devtools.mod_path :as mp)
 (import fs_safe :as fs)
 (import sh :as sh)
 (import str :as s)
@@ -93,7 +94,7 @@
 ;; Wire uses an import-only entry. Do not let a sibling file shadow lib/ in staging.
 (def- sources ((libs (list str)) (dir str) (acc (map str str))) -> (map str str) (!fs-ro !try)
   (if (null libs) acc
-    (let* ((file (car libs)) (body (read-input (cat "lib/" file))) (sibling (sh/path-join dir file)))
+    (let* ((file (car libs)) (body (read-input (mp/locate "." (cat "lib/" file)))) (sibling (sh/path-join dir file)))
       (if (or (equal body "") (and (not (equal dir "lib"))
                                (or (fs/symlink-ancestor-p sibling nil) (sh/file-p sibling))))
         (make-map)
@@ -102,7 +103,7 @@
 ;; Follow the engine's normalized imports once per module, without expanding the editable file set.
 (def- check-imports ((todo (list str)) (dir str) (seen (map str bool))) -> str (!fs-ro !try)
   (if (null todo) ""
-    (let* ((file (car todo)) (path (cat "lib/" file)) (sibling (sh/path-join dir file)))
+    (let* ((file (car todo)) (path (mp/locate "." (cat "lib/" file))) (sibling (sh/path-join dir file)))
       (cond
         ((has seen file) (check-imports (cdr todo) dir seen))
         ((and (not (equal dir "lib")) (or (fs/symlink-ancestor-p sibling nil) (sh/file-p sibling)))
@@ -154,7 +155,7 @@
 (def- check-suite ((e Entry) (suite vm/MutantSuite)) -> str (!fs-ro !try)
   (let* ((key (Entry-key e)) (dir (directory e)) (ms (vm/MutantSuite-mutants suite))
          (wire (equal key "wire")) (mod (vm/MutantSuite-extracted-mod suite))
-         (src (if wire (cat dir "WireCheckedExtracted.entry.aln") (cat "lib/" (Entry-name e) ".aln")))
+         (src (if wire (cat dir "WireCheckedExtracted.entry.aln") (mp/locate "." (cat "lib/" (Entry-name e) ".aln"))))
          (proof (vm/MutantSuite-proof-file suite)) (roots (cat dir key "_roots.txt"))
          (libs (vm/MutantSuite-copy-libs suite)) (guard (coverage key))
          (expected-libs (cond (wire (list "result.aln" "wasm_checked.aln" "hpack_checked.aln"))

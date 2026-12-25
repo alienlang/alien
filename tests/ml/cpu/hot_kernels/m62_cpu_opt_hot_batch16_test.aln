@@ -1,4 +1,5 @@
 ;;; CPU-only ordering, validation and optimizer checks for batch 16. No device or daemon.
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import sjson :as j)
 (import str :as sx)
@@ -33,9 +34,10 @@
     ("triton_pat" "classify-tile-flags" "count-tag-go")))
 
 ;; Build one check-only job per source file, not per transitive import.
-(def- jobs ((specs (list (list str)))) -> (list any)
+(def- jobs ((specs (list (list str)))) -> (list any) !fs-ro
+
   (if (null specs) nil
-    (let* ((m (car (car specs))) (path (cat "lib/ml/" m ".aln"))
+    (let* ((m (car (car specs))) (path (mp/locate "." (cat "lib/ml/" m ".aln")))
            (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only"
                        "--opt-notes" "--json" "--fail-on-opt-fallback")))
       (cons (vec m args nil nil 300) (jobs (cdr specs))))))

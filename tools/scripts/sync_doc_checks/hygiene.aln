@@ -18,6 +18,7 @@
           sdh-check-test-targets sdh-check-layout-dirs sdh-check-rendered-langs
           sdh-check-compiler-mod-counts sdh-check-subsys-mod-counts
           sdh-check-lean-inventory sdh-cmc-parse-rhs sdh-cmc-extract-mods)
+  (import devtools.mod_path :as mp)
   (import str :as s)
   (import sh :as sh)
   (import fs_safe :as fs)
@@ -2026,7 +2027,9 @@
                    (sdh-collect-parent-subdirs-loop root parent abs-parent (cdr ents) dirs-rev
                      (cons (cat "[SYMLINK] " rel ": refusing directory traversing symlink") errs-rev))
                    (sdh-collect-parent-subdirs-loop root parent abs-parent (cdr ents)
-                     (cons (cat rel "/") dirs-rev) errs-rev))))
+                     ;; A topic folder of lib/ belongs to its package. It needs the marker, as for the compiler.
+                     (if (and (equal parent "lib") (mp/topic-p e) (equal (xa-try (lambda () (mp/marked-p abs-parent))) (vec 'ok t))) dirs-rev
+                       (cons (cat rel "/") dirs-rev)) errs-rev))))
               (t
                (sdh-collect-parent-subdirs-loop root parent abs-parent (cdr ents) dirs-rev errs-rev))))))))
 

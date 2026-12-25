@@ -19,6 +19,7 @@
 ;;;      all 4 modules, and negative tests (extraction drift, deleted obligation, forbidden import, Lean witness
 ;;;      mutant with its positive control).
 
+(import devtools.mod_path :as mp)
 (import str :as s)
 (import sh :as sh)
 (import os.boot_access :as ba)
@@ -1049,7 +1050,7 @@
 ;; reported, 2 any other failure (for example a build error, which never counts as a kill).
 (def- run-mutant ((ar str) (dir str) (text str)) -> (list str) (!io !fs !exec)
   (progn
-    (write-file (sh/path-join dir "lib/os/boot_access.aln") text)
+    (write-file (sh/path-join dir (mp/flat-path "lib/os/boot_access.aln")) text) ; the scratch lib/ has no topic folders
     (let ((r (sh/exec-cmd (list ar "--lib-dir" (sh/path-join dir "lib") "--no-cache" (sh/path-join dir "check.aln")) "")))
       (list (cond ((fx= (at r 0) 0) "0") ((s/contains (at r 1) "witness failures: ") "1") (t "2")) (at r 1)))))
 

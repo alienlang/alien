@@ -31,6 +31,7 @@
 ;;;     [--base-manifest PATH] [--base-ref REF] [--allow-missing-base-manifest]
 ;;;     [--check] [--emit-manifest] [--help]
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 
@@ -1900,42 +1901,45 @@
             (cons "ext/ml/rt_dw_stream.h" 160))
       e9)))
 
-;; Audits top-level lib/dw_gpu_engine_ptx_*.aln emitter modules against the 16 KiB total string-literal cap.
-(def- audit-lib-dw-ptx ((root str) (names (list str)) (bi-cfg (vec any)) (errs (list str)))
-  -> (list str) (!fs-ro !try)
-  (if (null names) errs
-    (let ((nm (car names)))
-      (if (not (and (s/starts-with nm "dw_gpu_engine_ptx_") (aln-file-p nm)))
-        (audit-lib-dw-ptx root (cdr names) bi-cfg errs)
-        (let* ((rel (cat "lib/" nm))
-               (rd (safe-read-reg-file (sh/path-join root rel) rel)))
-          (if (not (eq (car rd) 'ok))
-            (audit-lib-dw-ptx root (cdr names) bi-cfg (cons (cdr rd) errs))
-            (let* ((src (cdr rd))
-                   (e0 (if (has-binary-magic-p src)
-                         (cons (cat "[PURE-GPU-SMUGGLE-BIN] [PURE-GPU-NO-PTX-DUMP] banned binary magic in " rel) errs)
-                         errs))
-                   (ar (audit-aln-source src rel bi-cfg)))
-              (if (not (eq (car ar) 'ok))
-                (audit-lib-dw-ptx root (cdr names) bi-cfg (cons (cdr ar) e0))
-                (let* ((v (cdr ar))
-                       (max-lit (at v 0))
-                       (f-max-enc (at v 3))
-                       (bad-mag (at v 4))
-                       (all-str-b (at v 5))
-                       (e1 (if bad-mag
-                             (cons (cat "[PURE-GPU-SMUGGLE-BIN] [PURE-GPU-NO-PTX-DUMP] " rel " contains banned binary magic") e0)
-                             e0))
-                       (e2 (if (fx> max-lit 4096)
-                             (cons (cat "[PURE-GPU-NO-PTX-DUMP] " rel " has string literal > 4096 B (" (str max-lit) " B)") e1)
-                             e1))
-                       (e3 (if (fx> f-max-enc 4096)
-                             (cons (cat "[PURE-GPU-SMUGGLE-ENC] [PURE-GPU-NO-PTX-DUMP] " rel " has encoded/byte-array payload > 4096 B (" (str f-max-enc) " B)") e2)
-                             e2))
-                       (e4 (if (fx> all-str-b 16384)
-                             (cons (cat "[PURE-GPU-NO-PTX-DUMP] " rel " exceeds 16384 B cap for total raw PTX string literals (" (str all-str-b) " B)") e3)
-                             e3)))
-                  (audit-lib-dw-ptx root (cdr names) bi-cfg e4))))))))))
+;; The lib/ PTX emitters of the warehouse engine among directory entries, in topic folders too.
+(def- dw-ptx-names ((es (list str)) (acc (list str))) -> (list str)
+  (if (null es) acc
+    (dw-ptx-names (cdr es) (if (and (s/starts-with (sh/basename (car es)) "dw_gpu_engine_ptx_") (aln-file-p (car es))) (cons (car es) acc) acc))))
+
+;; Audits the named lib/ emitter modules against the 16 KiB total string-literal cap.
+(def- audit-lib-dw-ptx ((root str) (names (list str)) (bi-cfg (vec any)) (errs (list str))) -> (list str) (!fs-ro !try)
+  (if (null names)
+    errs
+    (let* ((nm (car names))
+           (rel (cat "lib/" nm))
+           (rd (safe-read-reg-file (sh/path-join root rel) rel)))
+      (if (not (eq (car rd) 'ok))
+        (audit-lib-dw-ptx root (cdr names) bi-cfg (cons (cdr rd) errs))
+        (let* ((src (cdr rd))
+               (e0 (if (has-binary-magic-p src)
+                     (cons (cat "[PURE-GPU-SMUGGLE-BIN] [PURE-GPU-NO-PTX-DUMP] banned binary magic in " rel) errs)
+                     errs))
+               (ar (audit-aln-source src rel bi-cfg)))
+          (if (not (eq (car ar) 'ok))
+            (audit-lib-dw-ptx root (cdr names) bi-cfg (cons (cdr ar) e0))
+            (let* ((v (cdr ar))
+                   (max-lit (at v 0))
+                   (f-max-enc (at v 3))
+                   (bad-mag (at v 4))
+                   (all-str-b (at v 5))
+                   (e1 (if bad-mag
+                         (cons (cat "[PURE-GPU-SMUGGLE-BIN] [PURE-GPU-NO-PTX-DUMP] " rel " contains banned binary magic") e0)
+                         e0))
+                   (e2 (if (fx> max-lit 4096)
+                         (cons (cat "[PURE-GPU-NO-PTX-DUMP] " rel " has string literal > 4096 B (" (str max-lit) " B)") e1)
+                         e1))
+                   (e3 (if (fx> f-max-enc 4096)
+                         (cons (cat "[PURE-GPU-SMUGGLE-ENC] [PURE-GPU-NO-PTX-DUMP] " rel " has encoded/byte-array payload > 4096 B (" (str f-max-enc) " B)") e2)
+                         e2))
+                   (e4 (if (fx> all-str-b 16384)
+                         (cons (cat "[PURE-GPU-NO-PTX-DUMP] " rel " exceeds 16384 B cap for total raw PTX string literals (" (str all-str-b) " B)") e3)
+                         e3)))
+              (audit-lib-dw-ptx root (cdr names) bi-cfg e4))))))))
 
 ;; Runs all Pure-Alien GPU lint checks on root with manifest mf-path and optional base freeze.
 (def- run-audit ((root str) (mf-path str) (base-mf str) (base-ref str) (allow-mb bool))
@@ -1960,8 +1964,9 @@
                                (let ((vc (validate-rel-dir-chain root "" (list "lib"))))
                                  (if (not (eq (car vc) 'ok))
                                    (cons nil (list (cdr vc)))
-                                   (let ((rd (safe-readdir (sh/path-join root "lib") "lib" (cdr vc))))
-                                     (if (eq (car rd) 'ok) (cons (cdr rd) nil) (cons nil (list (cdr rd)))))))
+                                   (let ((rd (xa-try (lambda () (mp/package-files (sh/path-join root "lib"))))))
+                                     (if (eq (at rd 0) 'ok) (cons (dw-ptx-names (at rd 1) nil) nil)
+                                       (cons nil (list (cat "[PURE-GPU-IO] cannot list lib/: " (str (at rd 1)))))))))
                                (cons nil nil)))
                      (bi-cfg (make-bi-cfg))
                      (ar (audit-ml-files root (car ml-walk) (at mp 8) (at mp 9) bi-cfg
@@ -1976,7 +1981,7 @@
                                 (str (at ar 0)) " .cu/.cuh (" (s/fmt-commas (at ar 1)) " LOC), "
                                 (str (at ar 2)) " ext/ml .py, " (str tl-py) " tools .py, "
                                 (str (at ar 5)) " .aln PTX emitters (" (s/fmt-commas (at ar 4)) " B), "
-                                (str (at ar 6)) " B enc (0 violations)"))
+                                (str (at ar 6)) " B enc, " (str (length (car lb-res))) " lib warehouse emitters (0 violations)"))
                     0)
                   (progn
                     (print-errs (s/sort-strings errs))

@@ -16,6 +16,7 @@
 ;;;   6. os.net_client application boundary check (recursive closure = {os.net_abi, os.net_client, result}).
 ;;; Usage: tests/os/net/run_os_net_modularity_test.aln [--update-fixtures]
 
+(import devtools.mod_path :as mp)
 (import str :as s)
 (import sh :as sh)
 (import net_test_helpers :only (ck sum-at))
@@ -412,8 +413,8 @@
 ;; Resolve module name m under root/lib (supporting dotted a.b -> lib/a/b.aln and direct lib/m.aln).
 (def- resolve-mod-path ((root str) (m str)) -> (? str) !fs-ro
   (let* ((dotted (s/replace-all m "." "/"))
-         (p1 (sh/path-join root (cat "lib/" dotted ".aln")))
-         (p2 (sh/path-join root (cat "lib/" m ".aln"))))
+         (p1 (sh/path-join root (mp/locate root (cat "lib/" dotted ".aln"))))
+         (p2 (sh/path-join root (mp/locate root (cat "lib/" m ".aln")))))
     (cond
       ((sh/file-p p1) p1)
       ((sh/file-p p2) p2)
@@ -498,7 +499,7 @@
 
 ;; Check one pure AlienNet module for zero transitive os.sys and --caps none --strict-types --check-only.
 (def- check-one-pure ((root str) (alien-bin str) (m str)) -> (list (pair str bool)) (!io !fs-ro !exec)
-  (let* ((f-rel (cat "lib/" (s/replace-all m "." "/") ".aln"))
+  (let* ((f-rel (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln")))
          (f-abs (sh/path-join root f-rel))
          (closure (file-import-closure root f-abs))
          (no-sys (not (mem-str "os.sys" closure)))
@@ -530,7 +531,7 @@
 (def- collect-os-net-stems ((entries (list str)) (acc (list str))) -> (list str)
   (if (null entries)
     (s/sort-strings acc)
-    (let ((e (car entries)))
+    (let ((e (mp/flat-path (car entries))))
       (if (and (s/starts-with e "net_") (s/ends-with e ".aln"))
         (collect-os-net-stems (cdr entries) (cons (cat "os." (sub e 0 (fx- (len e) 4))) acc))
         (collect-os-net-stems (cdr entries) acc)))))
@@ -554,7 +555,7 @@
     (let* ((sp (car specs))
            (m (str (at-l sp 0)))
            (want (any-to-sorted-strs (at-l sp 1) nil))
-           (p (sh/path-join root (cat "lib/" (s/replace-all m "." "/") ".aln")))
+           (p (sh/path-join root (mp/locate root (cat "lib/" (s/replace-all m "." "/") ".aln"))))
            (exists (sh/file-p p))
            (actual (if exists (s/sort-strings (imports-of-text (read-file p))) (list "<missing>")))
            (ok (and exists (equal actual want))))
@@ -568,7 +569,7 @@
 ;; Run Check 3: verify every lib/os/net_*.aln file is cataloged and matches its exact direct imports.
 (def- run-check3-direct ((root str)) -> (list (pair str bool)) (!io !fs-ro)
   (let* ((specs (net-direct-import-specs))
-         (on-disk (collect-os-net-stems (sys-readdir (sh/path-join root "lib/os")) nil))
+         (on-disk (collect-os-net-stems (mp/package-files (sh/path-join root "lib/os")) nil))
          (catalog (spec-mod-names specs nil))
          (same-set (equal on-disk catalog)))
     (if (not same-set)
@@ -699,7 +700,7 @@
   (if (null stems)
     (reverse acc)
     (let* ((m (car stems))
-           (r (try-parse-lisp (strip-shebang (read-file (sh/path-join root (cat "lib/" (s/replace-all m "." "/") ".aln"))))))
+           (r (try-parse-lisp (strip-shebang (read-file (sh/path-join root (mp/locate root (cat "lib/" (s/replace-all m "." "/") ".aln")))))))
            (hits (if (equal (str (at r 0)) "ok") (scan-crypto-defs-forms (at r 1) nil) (list (cat m ":<parse-error>")))))
       (scan-os-net-no-crypto-defs root (cdr stems) (append hits acc)))))
 
@@ -713,7 +714,7 @@
             (let ((hits (filter-crypto-hits (at git-res 1) nil)))
               (print (cat "CRYPTO_HITS=" (str (length hits))))
               (list (ck (cat "CRYPTO_HITS = 0" (if (null hits) "" (cat ": " (s/join-nonempty hits " ")))) (null hits))))))
-         (stems (collect-os-net-stems (sys-readdir (sh/path-join root "lib/os")) nil))
+         (stems (collect-os-net-stems (mp/package-files (sh/path-join root "lib/os")) nil))
          (prim-hits (scan-os-net-no-crypto-defs root stems nil))
          (t2-file (sh/path-join root "examples/alien_os/net/net_t2_host.aln"))
          (chk-r (sh/exec-cmd
@@ -813,7 +814,7 @@
 
 ;; Run Check 7: mechanical DAG-acyclicity check & T1/T1-HAL/T1-TLS exact v3 leaf delta.
 (def- run-check7-dag-and-t1-delta ((root str)) -> (list (pair str bool)) (!io !fs-ro)
-  (let* ((stems (collect-os-net-stems (sys-readdir (sh/path-join root "lib/os")) nil))
+  (let* ((stems (collect-os-net-stems (mp/package-files (sh/path-join root "lib/os")) nil))
          (dag-ok (check-os-net-dag root stems nil))
          (v3-w0-leaves (list "os.net_core_state_v3" "os.net_profiles_v6"))
          (v3-w2-tls-leaves (list "os.net_core_state_v3" "os.net_profiles_v6" "os.net_tls_access"))

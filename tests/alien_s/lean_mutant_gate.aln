@@ -858,8 +858,8 @@
                         "for p in \"$@\"; do mkdir -p \"$dst/base/$(dirname \"$p\")\"; cp -R -- \"$p\" \"$dst/base/$p\"; done; "
                         "ln -s \"$PWD/build\" \"$dst/base/build\""))
            (r (sh/exec-cmd (append (list "/bin/sh" "-c" script "_" (Ctx-root ctx) (Ctx-tmp ctx))
-                                   (append (Suite-trees suite) (outside-trees (all-sources (Suite-targets suite) nil)
-                                                                              (Suite-trees suite) nil))) "")))
+                                   (cons "lib/TOPIC-FOLDERS" (append (Suite-trees suite) (outside-trees (all-sources (Suite-targets suite) nil)
+                                                                              (Suite-trees suite) nil)))) "")))
       (fx= (at r 0) 0)))
 
   ;; Sources not already covered by a copied tree.

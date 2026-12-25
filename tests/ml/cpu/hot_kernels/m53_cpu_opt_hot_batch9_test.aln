@@ -1,4 +1,5 @@
 ;;; CPU-only pipeline, paged KV, tensor decoding and fusion regression checks. No GPU or daemon required.
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import sjson :as json)
 (import ml.num :as num)
@@ -25,9 +26,10 @@
         '("graph_bucket" "cons-repeat-f64") '("recsys_metrics" "unpack-i32-loop")))
 
 ;; Ask the native compiler for the annotated targets, not an explicit function filter.
-(def- jobs ((xs (list any)) (dir str)) -> (list any)
+(def- jobs ((xs (list any)) (dir str)) -> (list any) !fs-ro
+
   (if (null xs) nil
-    (let* ((m (car (car xs))) (path (cat "lib/ml/" m ".aln"))
+    (let* ((m (car (car xs))) (path (mp/locate "." (cat "lib/ml/" m ".aln")))
            (cmd (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only" "--opt-notes" "--json"
                       "--fail-on-opt-fallback")))
       (cons (vec m cmd (list (cons "TMPDIR" dir)) nil 300) (jobs (cdr xs) dir)))))

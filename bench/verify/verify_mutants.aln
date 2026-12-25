@@ -2,6 +2,7 @@
 ;;; Usage: (import verify_mutants :as vm)
 
 (module verify_mutants
+  (import devtools.mod_path :as mp)
   (import sh :as sh)
   (import str :as s)
   (import sjson :as j)
@@ -1187,7 +1188,7 @@
       (bind ((ok bool) (norm str) (err str)) (normalize-rel-path f)
         (cond
           ((not ok) (values nil "" err))
-          ((s/starts-with norm "lib/") (normalize-rel-path (sub norm 4 (len norm))))
+          ((s/starts-with norm "lib/") (normalize-rel-path (mp/flat-path (sub norm 4 (len norm)))))
           (is-source (normalize-rel-path (sh/basename norm)))
           (t (values t norm ""))))))
 
@@ -1484,7 +1485,7 @@
       (let ((f (car (car files))) (is-src (cdr (car files))))
         (bind ((pok bool) (rel str) (perr str)) (canonical-mlib-dest f is-src)
           (if (not pok) (values nil perr)
-            (let* ((cand-lib (sh/path-join "lib" f))
+            (let* ((cand-lib (mp/locate "." (cat "lib/" f)))
                    (cand-sib (if (fx> (len src-dir) 0) (sh/path-join src-dir f) ""))
                    (src (cond (is-src f)
                               ((fx>= (bytes-find-byte f 0 47) 0) f)
@@ -1526,7 +1527,7 @@
     (let ((dst (sh/path-join dst-dir imp)))
       (if (sh/file-p dst) t
         (let* ((c1 (if (fx> (len src-dir) 0) (sh/path-join src-dir imp) ""))
-               (c2 (sh/path-join "lib" imp))
+               (c2 (mp/locate "." (cat "lib/" imp)))
                (src (cond ((and (fx> (len c1) 0) (sh/file-p c1)) c1) ((sh/file-p c2) c2) (t ""))))
           (if (fx= (len src) 0) t
             (let ((body (sh/read-file-or src "")))

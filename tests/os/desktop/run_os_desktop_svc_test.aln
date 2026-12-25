@@ -7,6 +7,7 @@
 ;;; forbidden ops, allowlist, transitive parser-free TCB import closure & T3-HW keystore exclusion).
 ;;; Run: ./build/alien-run --lib-dir lib tests/os/desktop/run_os_desktop_svc_test.aln
 
+(import devtools.mod_path :as mp)
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
@@ -718,8 +719,9 @@
         (extract-imports (cdr lines) acc)))))
 
 ;; Convert Alien module name (dots -> slashes) to lib/ file path.
-(def- mod-to-path ((m str)) -> str
-  (cat "lib/" (s/replace-all m "." "/") ".aln"))
+(def- mod-to-path ((m str)) -> str !fs-ro
+
+  (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln")))
 
 ;; Recursively compute transitive import closure, optionally stopping at Section 2.1 validator-only modules.
 (def- closure-bfs ((work (list str)) (seen (map str bool)) (stop-at (list str))) -> (map str bool) (!io !fs-ro)

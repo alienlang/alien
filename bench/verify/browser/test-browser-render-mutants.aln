@@ -19,6 +19,7 @@
 (import lean_extract_mutants :as lx)
 (import lean_mutant_gate :as g)
 (import render_closure :as rc)
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import verify_mutants :as vm)
@@ -372,11 +373,11 @@
         "lib/browser/glyph_atlas.aln" "lib/browser/web_style.aln" "lib/common_util.aln" "lib/browser/limits.aln"
         "lib/browser/layout.aln" "lib/raster_scan.aln" "bench/verify/browser/BrowserRenderMathExtracted.lean"))
 
-;; Copy the checked files below dir.
+;; Copy the checked files below dir, at their logical paths.
 (def- copy-tree ((files (list str)) (dir str)) -> bool (!fs !fs-ro !exec !try)
   (or (null files)
       (let ((dst (sh/path-join dir (car files))))
-        (and (sh/mkdir-p (sh/dirname dst)) (sh/cp-file (car files) dst) (copy-tree (cdr files) dir)))))
+        (and (sh/mkdir-p (sh/dirname dst)) (sh/cp-file (mp/locate "." (car files)) dst) (copy-tree (cdr files) dir)))))
 
 ;; Replace the only occurrence of a text in one file below dir.
 (def- edit-file ((dir str) (file str) (needle str) (repl str)) -> bool (!fs !fs-ro !try)

@@ -2,6 +2,7 @@
 ;;; DLRM launch geometry: confirm live plan mismatches, then refute each clean declaration's exact
 ;;; quantified type against a fresh production extraction. Mixed modules pair clean boxed code with
 ;;; mutated native code, so representation faults are tested apart from arithmetic faults.
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import ml.cuda_ptx_util :as u)
@@ -646,7 +647,7 @@
 ;; Recompile the caller with one fault and restore its clean bytes before the next.
 (def- wiring! ((dir str) (rows (list (tuple str str str str (list str))))) -> bool (!io !fs !exec !try)
   (if (null rows) (clean! dir)
-    (let* ((row (car rows)) (src (cat "lib/ml/" (at row 1) ".aln")) (path (cat dir "/" src)) (original (read-file src))
+    (let* ((row (car rows)) (src (mp/locate "." (cat "lib/ml/" (at row 1) ".aln"))) (path (cat dir "/" src)) (original (read-file src))
            (all (fixtures)) (sets (at row 4))
            (_k (if (known-p (s/split-ws (string-join (map-tail sets) " ")) all) t (error (cat "unknown fixture in " (at row 0)))))
            (_w (write-file path (change original (at row 2) (at row 3)))) (msg (probe! dir 1)))
@@ -802,7 +803,7 @@
 ;; Apply the edits to the scratch tree, or restore the checkout's bytes.
 (def- edit! ((dir str) (es (list Edit)) (undo bool)) -> bool (!fs !try)
   (if (null es) t
-    (let* ((e (car es)) (src (cat "lib/" (edit-path e))) (path (cat dir "/" src)))
+    (let* ((e (car es)) (src (mp/locate "." (cat "lib/" (edit-path e)))) (path (cat dir "/" src)))
       (write-file path (if undo (read-file src) (change (read-file path) (edit-old e) (edit-new e))))
       (edit! dir (cdr es) undo))))
 
@@ -863,7 +864,7 @@
 (def- faults! ((runner str) (dir str) (lean str) (proof str) (pre str) (clean str)
                (ms (list (tuple str str str str str (list str))))) -> bool (!io !fs !exec !try)
   (if (null ms) (and (clean! dir) (replay! runner dir lean proof clean))
-    (let* ((m (car ms)) (src (cat "lib/ml/" (at m 0) ".aln")) (path (cat dir "/" src)) (original (read-file src))
+    (let* ((m (car ms)) (src (mp/locate "." (cat "lib/ml/" (at m 0) ".aln"))) (path (cat dir "/" src)) (original (read-file src))
            (_w (write-file path (change original (at m 1) (at m 2)))) (_live (scalar! dir (at m 3)))
            (ext (extract runner dir)) (_r (write-file path original)) (tag "namespace AlienNative")
            (mixed (cat (car (s/split-str clean tag)) tag (nth 1 (s/split-str ext tag))))
@@ -876,9 +877,9 @@
         (error (cat "not killed in " target))))))
 
 ;; Seed regular files only, never links back into the checkout.
-(def- copy-files! ((dir str) (files (list str))) -> bool (!fs !try)
+(def- copy-files! ((dir str) (files (list str))) -> bool (!fs !exec !try)
   (if (null files) t
-    (progn (write-file (cat dir "/" (car files)) (read-file (car files))) (copy-files! dir (cdr files)))))
+    (progn (sh/mkdir-p (sh/dirname (cat dir "/" (car files)))) (write-file (cat dir "/" (car files)) (read-file (car files))) (copy-files! dir (cdr files)))))
 
 ;; Build one fresh registry runner, audit the proof census and seed the scratch tree.
 (def- run! ((dir str) (lean str)) -> i64 (!io !fs !exec !try)
@@ -893,7 +894,7 @@
                   (equal (nth 2 (s/split-ws (at scan 1))) (str (len apps))))) (error "DLRM claim coverage mismatch")
       (progn
         (sh/mkdir-p (cat dir "/lib/ml")) (sh/mkdir-p (cat dir "/bench/verify/ml")) (sh/mkdir-p (cat dir "/bench/verify/f32_math"))
-        (copy-files! dir (list "lib/common_util.aln" "lib/str.aln" "lib/ml/cuda_ptx_util.aln" "lib/ml/cuda_dlrm_fused.aln"
+        (copy-files! dir (list "lib/TOPIC-FOLDERS" "lib/common_util.aln" "lib/str.aln" "lib/ml/cuda_ptx_util.aln" "lib/ml/cuda_dlrm_fused.aln"
                                "lib/ml/cuda_dlrm_train_fused.aln" "lib/ml/cuda_dlrm_train_kernels.aln"
                                "bench/verify/ml/check_dlrm_launch_plans.aln" "bench/verify/verif_targets.aln"
                                "bench/verify/ml/dlrm_launch_roots.txt" "bench/verify/ml/DlrmLaunchExtracted.lean"
