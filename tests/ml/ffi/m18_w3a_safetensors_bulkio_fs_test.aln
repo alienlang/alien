@@ -6,6 +6,7 @@
 ;;;   - ext/ml/kernels/rt_safetensors_parse_leaves.aln (stp_as_*)
 ;;;   - ext/ml/kernels/rt_safetensors_leaves.aln       (st_as_*)
 ;;;   - ext/ml/kernels/rt_bulk_io_leaves.aln           (bio_as_*)
+;;;   - ext/ml/kernels/rt_st_bulkio_leaves.aln         (stio_* adapters, same hidden object)
 
 (import sh :as sh)
 (import str :as s)
@@ -88,13 +89,14 @@
     (chk! (cat so " leaks stp_as_") (not (s/contains out "stp_as_")))
     (chk! (cat so " leaks st_as_") (not (s/contains out "st_as_")))
     (chk! (cat so " leaks bio_as_") (not (s/contains out "bio_as_")))
+    (chk! (cat so " leaks stio_") (not (s/contains out "stio_")))
     (print (cat "[OK] " so " exports 0 of " (str (length all-syms)) " W3A defined leaf global symbols"))
     t))
 
 ;; Builds a fresh private shared library in tmp force-loading ALL W3A archive members with .hide flags and audits BOTH
-;; it (self-contained on clean trees, proving all 3 member objects link and export 0) and ext/ml/build/libalien_ml_rt.
+;; it (self-contained on clean trees, proving the full bundle links and exports 0) and ext/ml/build/libalien_ml_rt.
 (def- audit-so-no-leaks! ((tmp str) (cc str) (all-syms (list str)) (darwin bool)) -> bool (!io !fs !fs-ro !exec)
-  (chk! "expected 58 W3A defined leaf globals" (fx= (length all-syms) 58))
+  (chk! "expected 71 W3A defined leaf globals" (fx= (length all-syms) 71))
   (let* ((ar (find-tool "alien-run"))
          (adir (sh/path-join tmp "so_audit"))
          (_md (sh/mkdir-p adir))
@@ -377,6 +379,16 @@
       "#define main rt_daemon_main"
       "#include \"ext/ml/alien_ml_rt.c\""
       "#undef main"
+      "/* Raw codecs now called only from the bundled adapters, retained as test oracles. */"
+      "#define RO const uint8_t *, int64_t"
+      "#define RW uint8_t *, int64_t"
+      "extern int64_t stp_as_utf8_valid(RO), stp_as_hdr_parse(RO,RW,RW), stp_as_hdr_validate_tile(RW,RW,RW);"
+      "extern int64_t stp_as_sort_dedup_names(RO,RO,RW), st_as_parse_quant_tok(RO,RW), st_as_parse_shape_spec(RO,RW);"
+      "extern int64_t st_as_validate_quant_win(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);"
+      "extern int64_t st_as_writer_find(RO,RO,RO), st_as_fmt_list_entry(RO,RO,RW), st_as_fmt_info(RO,RW);"
+      "extern int64_t bio_as_parse_batch(RO,RO,RW), bio_as_describe(RO,RW), bio_as_plan_h2d_overlap(RO,RO,RW);"
+      "#undef RO"
+      "#undef RW"
       "#include <assert.h>"
       "/* Independent C11 reference septet encoder for bit-exact round-trip parity over len 0..128. */"
       "static size_t ref_septet_encode(const uint8_t *in, size_t n, char *out) {"
@@ -507,18 +519,102 @@
       "  assert(total_packed == 5000u && launches >= 2);"
       "  rt_free_slot_idx(st, s1); rt_free_slot_idx(st, s2); free(st);"
       "}"
-      "static void test_w3a_hostile_fuzz(void);"
+      "static void test_w3a_hostile_fuzz(void), test_stio(void);"
       "int main(int argc, char **argv) {"
       "  assert(argc >= 2);"
       "  test_safetensors_e2e(argv[1]);"
-      "  test_bulk_e2e();"
+      "  test_bulk_e2e(); test_stio();"
       "  test_w3a_hostile_fuzz();"
       "  printf(\"W3A_UBSAN_HOST_OK\\n\"); return 0;"
       "}")
     "\n"))
 
-;; Hostile-argument C fuzz helper verifying 0 SIGILL traps and 0 infinite loops across all 58 W3A leaves.
-;; Seeded hostile C-ABI fuzz & H1 regression across ALL 58 W3A leaves (SIGILL handler + alarm watchdog).
+;; Compare the live-slot adapters against the independent descriptor and scheduler APIs, including
+;; every batch length, collisions, short slices, stale generations, failed bindings and wraparound.
+(def- ubsan-adapters-src () -> str
+  (string-join
+    (list
+      "static void test_stio(void) {"
+      "  RtState *s = calloc(1, sizeof(*s)); assert(s);"
+      "  uint8_t *slots = (uint8_t *)s->slots, frame[32768], metas[256*56], old[16400], now[16384];"
+      "  const size_t sl = sizeof(s->slots); const uintptr_t base = (uintptr_t)slots;"
+      "  uint8_t diag[32]={0}, rec[112]={0}, m[96], key[4097], q[40], j[8]={123,125};"
+      "  assert(stio_header(j,2,rec,0,key,1,0,now,0,diag,31)==72);"
+      "  assert(stio_header(j,2,rec,0,key,1,-1,now,0,diag,32)==72);"
+      "  assert(stio_spec(j,-1,rec,88,key,4097)<0 && stio_spec(j,1,rec,87,key,4097)<0);"
+      "  assert(stio_candidate(now,19,old,0,key,8,j,1,rec,88,1)<0);"
+      "  assert(stio_lookup(rec,112,diag,4,j,2,0,j,1,key,4096,q,40)<0);"
+      "  assert(stio_lookup(rec,112,diag,4,j,2,0,j,1,key,4097,q,39)<0);"
+      "  assert(stio_info(rec,112,-1,0,now,512,m,96)<0 && stio_info(rec,112,0,0,now,512,m,95)<0);"
+      "  assert(stio_list(rec,112,j,2,1,1,0,1,now,512,m,96)==-3);"
+      "  assert(stio_list(rec,112,j,2,0,1,0,1,now,26,m,96)==-1);"
+      "  uint64_t hs[256], io[262] = {1,0,base}; RtBulkBatch b;"
+      "  for (unsigned n=1; n<=256; ++n) {"
+      "    unsigned i=n-1, k=1+i*65, dt=i%10; hs[i]=32768+k;"
+      "    const unsigned widths[10] = {4,8,4,4,8,8,1,2,2,1};"
+      "    RtSlot *p=&s->slots[k]; p->gen=1; p->in_use=true; p->is_cuda=true; p->dtype=(RtDtype)dt;"
+      "    p->dev_ptr=4096+n*256; p->numel=i%9; p->nbytes=p->numel*widths[dt]; p->last_use_epoch=n;"
+      "    assert(!rt_bulk_describe_hs(s,hs,n,&b)); io[1]=n;"
+      "    assert(w8e_bio_resolve_slots(slots,sl,(uint8_t *)hs,n*8,metas,sizeof metas,(uint8_t *)io,24)==n);"
+      "    for(unsigned j=0;j<n;++j) memcpy(old+j*56+16,hs+j,8);"
+      "    assert(bio_as_describe(metas,n*56,old,n*56)==(int64_t)b.size && !memcmp(old,b.entries,n*56));"
+      "    rt_bulk_metadata(&b,frame); size_t hl=8+n*32; uint64_t args[2]={b.size,1};"
+      "    for(unsigned into=1;;--into) {"
+      "      args[1]=into; memcpy(old+16384,args,16);"
+      "      if(!into) for(unsigned j=0;j<n;++j) memset(frame+32+j*32,0,8);"
+      "      for(unsigned m=0;m<=32;++m) {"
+      "        unsigned off=8+i*32+m%32; if(m<32) frame[off]^=128;"
+      "        if(into){io[0]=0; assert(w8e_bio_resolve_slots(slots,sl,frame,hl,metas,sizeof metas,(uint8_t *)io,24)>=0);io[0]=1;}"
+      "        int64_t ref=bio_as_parse_batch(frame,hl,metas,n*56,old,sizeof old);"
+      "        int64_t r=into?stio_batch(slots,sl,base,frame,hl,b.size,1,now,sizeof now):stio_new(frame,hl,b.size,now,sizeof now);"
+      "        assert(r==ref && (r<0 || !memcmp(old,now,n*56)));"
+      "        if(m<32) frame[off]^=128; else assert(r==n);"
+      "      }"
+      "      if(!into) break;"
+      "      assert(stio_batch(slots,sl,base,frame,hl-1,b.size,1,now,sizeof now)==-3);"
+      "      assert(stio_batch(slots,sl-1,base,frame,hl,b.size,1,now,sizeof now)<0);"
+      "    }"
+      "    assert(stio_new(frame,hl,b.size,now,n*56-1)<0);"
+      "    assert(stio_new(frame,hl,b.size+1,now,sizeof now)==-11);"
+      "  }"
+      "  rt_bulk_metadata(&b,frame); memcpy(frame+32+90*32,hs,8);"
+      "  assert(stio_batch(slots,sl,base,frame,8200,b.size,1,now,sizeof now)==-10);"
+      "  uint64_t ptrs[2]={s->slots[1].dev_ptr,0}, result[2]={0}, sizes[2]={12,0}, nums[2]={3,0};"
+      "  uint32_t types[2]={0,0}; uint8_t bound[2]={1,1};"
+      "  assert(stio_inputs(slots,sl,base,(uint8_t*)hs,16,(uint8_t*)ptrs,16,bound,2,(uint8_t*)result,16,88)<0);"
+      "  assert(s->slots[1].last_use_epoch==1); bound[1]=0;"
+      "  assert(stio_inputs(slots,sl,base,(uint8_t*)hs,16,(uint8_t*)ptrs,16,bound,2,(uint8_t*)result,16,88)==2);"
+      "  assert(s->slots[1].last_use_epoch==88 && result[1]==(uintptr_t)&s->slots[66]);"
+      "  uint8_t cfg[4128], cfg2[4128]; RtBulkDmaLists a={0}, c={0};"
+      "  uint64_t oi[]={5,256,1024,14,12,1,hs[1]};"
+      "  assert(w8e_bio_resolve_slots(slots,sl,(uint8_t*)b.entries,14336,cfg,sizeof cfg,(uint8_t*)oi,sizeof oi)==256);"
+      "  int64_t ref=bio_as_plan_h2d_overlap((uint8_t*)b.entries,14336,cfg,sizeof cfg,(uint8_t*)&a,sizeof a);"
+      "  assert(stio_overlap(slots,sl,(uint8_t*)b.entries,14336,256,1024,14,12,(uint8_t*)(hs+1),8,cfg2,sizeof cfg2,(uint8_t*)&c,sizeof c)==ref);"
+      "  assert(!memcmp(&a,&c,sizeof a));"
+      "  assert(stio_cg((uint8_t*)ptrs,16,(uint8_t*)sizes,16,(uint8_t*)nums,16,(uint8_t*)types,8,now,112)==88);"
+      "  sizes[1]=1; assert(stio_cg((uint8_t*)ptrs,16,(uint8_t*)sizes,16,(uint8_t*)nums,16,(uint8_t*)types,8,now,112)<0);"
+      "  sizes[0]=UINT64_MAX; assert(stio_cg((uint8_t*)ptrs,16,(uint8_t*)sizes,16,(uint8_t*)nums,16,(uint8_t*)types,8,now,112)<0);"
+      "  assert(stio_stamp(frame,b.size+8,-1,(uint8_t*)b.entries,14336)>=0);"
+      "  assert(stio_ticket(frame,8,-1,0) && !stio_ticket(frame,7,-1,0) && !stio_ticket(frame,8,-1,-1));"
+      "  assert(stio_new(frame,-1,0,now,0)<0 && stio_batch(slots,sl,-1,frame,8,0,2,now,sizeof now)<0);"
+      "  assert(stio_overlap(slots,sl,old,56,1,0,0,0,old,-1,cfg,sizeof cfg,now,sizeof now)<0);"
+      "  assert(stio_cg(old,-1,old,0,old,0,old,0,now,0)<0 && stio_stamp(now,7,1,old,0)<0);"
+      "  assert(stio_inputs(slots,sl,base,old,-1,old,0,old,0,now,0,1)<0);"
+      "  hs[1]=hs[0]; /* Stamping slot 1 overwrites the first output pointer. */"
+      "  assert(stio_inputs(slots,sl,base,(uint8_t*)hs,16,(uint8_t*)ptrs,16,bound,2,slots+384,16,0x12345678)==2);"
+      "  assert(s->slots[1].last_use_epoch==0x12345678);"
+      "  /* Make the 65th computed offset exceed u32. Its high bit must not become a length bit. */"
+      "  uint64_t wire[261]={UINT64_C(65)<<32 | 0x31424c4d};"
+      "  for(unsigned i=0;i<65;i++) {"
+      "    wire[1+i*4]=9; wire[2+i*4]=i<64?67108864:0;"
+      "    wire[3+i*4]=(sizeof wire + ((uint64_t)i<<26)) | (wire[2+i*4]<<32);"
+      "  }"
+      "  assert(stio_new((uint8_t*)wire,sizeof wire,(INT64_C(1)<<32)+sizeof wire,now,sizeof now)==-6);"
+      "  free(s);"
+      "}")
+    "\n"))
+
+;; Seeded hostile C-ABI fuzz across the raw W3A codecs (SIGILL handler and alarm watchdog).
 (def- ubsan-fuzz-src () -> str
   (string-join
     (list
@@ -552,7 +648,7 @@
       "  uint8_t big_hs[257 * 8]; memset(big_hs, 0, sizeof(big_hs));"
       "  assert(bio_as_check_pipe_conflict(o, 56, big_hs, (int64_t)sizeof(big_hs), scr, 2048) == 1);"
       "  assert(bio_as_check_pipe_conflict(o, 56, big_hs, 8, scr, 16) == 1);"
-      "  /* Seeded fuzz across ALL 58 W3A leaves (random + extreme high-bit scalars + struct-sized buffers). */"
+      "  /* Seeded raw codec fuzz (random + extreme high-bit scalars + struct-sized buffers). */"
       "  uint64_t seed = 0x3a5eed20261222ULL;"
       "  static const int64_t LENS[] = {-1, INT64_MIN, 0, 1, 7, 16, 32, 48, 56, 64, 88, 96, 112, 256, 1024};"
       "  for (int it = 0; it < 256; ++it) {"
@@ -590,7 +686,7 @@
     "\n"))
 
 ;; Compiles and runs the Clang trapping UBSan host-integration harness.
-(def- run-ubsan-host! ((tmp str) (stp-o str) (st-o str) (bio-o str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-ubsan-host! ((tmp str) (stio-o str)) -> bool (!io !fs !fs-ro !exec)
   (let ((clang (sh/which "clang")))
     (chk! "clang required for trapping UBSan host parity gate" (stringp clang))
     (let* ((ar (find-tool "alien-run"))
@@ -605,12 +701,12 @@
            (exe (sh/path-join tmp "w3a_ubsan"))
            (sb (sh/path-join tmp "st_sb"))
            (_m (sh/mkdir-p sb))
-           (_w (write-file csrc (cat (ubsan-harness-src) "\n" (ubsan-fuzz-src) "\n")))
+           (_w (write-file csrc (cat (ubsan-harness-src) "\n" (ubsan-adapters-src) "\n" (ubsan-fuzz-src) "\n")))
            (cr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
                                           "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
                                           "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
                                           "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES" "-I." "-Iext/ml"
-                                          csrc stp-o st-o bio-o (sh/path-join w3dir "libml_w3_leaves.a"))
+                                          csrc stio-o (sh/path-join w3dir "libml_w3_leaves.a"))
                                     (append (cdr w2r) (list "-o" exe "-pthread" "-ldl" "-lm"))) "")))
       (chk! (cat "clang UBSan build failed: " (at cr 2)) (fx= (at cr 0) 0))
       (let ((rr (sh/exec-cmd (list exe sb) "")))
@@ -619,29 +715,17 @@
         (print "[OK] Clang -fsanitize=undefined -fsanitize-trap=undefined host-integration + safetensors/HF-index/MLB1/septet parity")
         t))))
 
-;; Main entrypoint: builds & audits all 3 leaves, runs direct Pure-Alien C-ABI driver and Clang UBSan host test.
+;; Audit the composed object, then run the Pure-Alien C-ABI driver and Clang UBSan host test.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((un (sh/exec-cmd (list "uname" "-s") ""))
          (darwin (equal (s/trim (at un 1)) "Darwin"))
          (tmp (sh/mktemp-dir "m18_w3a_fs_"))
          (_chk (chk! "mktemp-dir failed" (stringp tmp)))
          (tr (xa-try (lambda () -> i64
-                       (let* ((r-stp (build-and-audit-leaf!
-                                       tmp "ext/ml/kernels/rt_safetensors_parse_leaves.aln"
-                                       "xa-stp-layout-src,xa-stp-utf8-src,xa-stp-json-src,xa-stp-hdr-src,xa-stp-idx-src"
-                                       "rt_safetensors_parse_leaves.o" darwin))
-                              (r-st (build-and-audit-leaf!
-                                      tmp "ext/ml/kernels/rt_safetensors_leaves.aln"
-                                      "xa-st-layout-src,xa-st-core-src,xa-st-quant-src,xa-st-writer-src"
-                                      "rt_safetensors_leaves.o" darwin))
-                              (r-bio (build-and-audit-leaf!
-                                       tmp "ext/ml/kernels/rt_bulk_io_leaves.aln"
-                                       "xa-bio-layout-src,xa-bio-wire-src,xa-bio-dma-src,xa-bio-proto-src"
-                                       "rt_bulk_io_leaves.o" darwin))
-                              (stp-o (car r-stp))
-                              (st-o (car r-st))
-                              (bio-o (car r-bio))
-                              (all-syms (append (cdr r-stp) (append (cdr r-st) (cdr r-bio))))
+                       (let* ((r (build-and-audit-leaf! tmp "ext/ml/kernels/rt_st_bulkio_leaves.aln" "w3a"
+                                                        "rt_st_bulkio_leaves.o" darwin))
+                              (stio-o (car r))
+                              (all-syms (cdr r))
                               (al (find-tool "alien"))
                               (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
                               (_cc (chk! "C compiler required for link" (stringp cc)))
@@ -653,13 +737,13 @@
                               (_w (write-file drv-src (cat (driver-preamble) "\n" (driver-stp-src) "\n" (driver-st-src) "\n" (driver-bio-src) "\n")))
                               (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
                               (_c1 (chk! (cat "compile direct C-ABI driver: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
-                              (lr (sh/exec-cmd (list (str cc) drv-o stp-o st-o bio-o "-o" drv-exe "-lm" "-lpthread") "")))
+                              (lr (sh/exec-cmd (list (str cc) drv-o stio-o "-o" drv-exe "-lm" "-lpthread") "")))
                          (chk! (cat "link direct C-ABI driver: " (at lr 1) (at lr 2)) (fx= (at lr 0) 0))
                          (let ((rr (sh/exec-cmd (list drv-exe) "")))
                            (print (s/rstrip-nl (at rr 1)))
                            (chk! (cat "direct C-ABI driver failed: " (at rr 2))
                                  (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W3A_DIRECT_CABI_OK"))))
-                         (run-ubsan-host! tmp stp-o st-o bio-o)
+                         (run-ubsan-host! tmp stio-o)
                          (print "M18_W3A_SAFETENSORS_BULKIO_FS_OK")
                          0)))))
     (sh/rm-rf tmp)

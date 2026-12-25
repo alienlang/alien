@@ -11,7 +11,7 @@
 ;;;           zero fields, rejecting STB_WEAK/STV_PROTECTED/N_WEAK_DEF/N_WEAK_REF/N_PBUD and
 ;;;           Mach-O exports missing leading '_', exact 23+9+12=44 hidden exports, 0 UND, 0 relocs,
 ;;;           27/27 negative mutated-object self-tests asserting exact expected diagnostic substrings,
-;;;           exact 44/44 per-TU live callers in alien_ml_rt.o and alien_ml_rt_lib.o at both -O2 and
+;;;           41 W8E + 13 STIO per-TU live callers in alien_ml_rt.o and alien_ml_rt_lib.o at both -O2 and
 ;;;           -O2 -march=native, 0 .so leaks, cache, <=1500/<=150 balanced-paren LOC
 ;;;   Gate 3: 100% differential C-ABI parity (all 44/44 exports) + deterministic valid-selector
 ;;;           boundary & negative-length probes + 6,000-iter hostile non-NULL fuzz + deferred-completion
@@ -26,7 +26,7 @@
 (import ml.runtime_build :as rb)
 (import ml.runtime_bulk :as rbk)
 (import ml_root_effect_helpers :only (find-bin))
-(import ml_root_pure_helpers :only (read-cstr strip-lead-us u16-le u32-le))
+(import ml_root_pure_helpers :only (read-cstr strip-lead-us superseded-w3a? u16-le u32-le))
 (import ml_root_str_effect_helpers :only (darwin-host?))
 
 (def- unwrap-ok! ((label str) (r (pair sym any))) -> any !io
@@ -55,8 +55,18 @@
         "w8e_moe_validate_slots" "w8e_moe_grouped_bwd_plan" "w8e_moe_parse_verb_args"
         "w8e_moe_ep_plan_hdr" "w8e_moe_build_kernel_op" "w8e_moe_fmt_handles"))
 
+;; Select only symbols whose direct production call sites are still in W8E.
+(def- live-w8e ((xs (list str)) (retired (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc
+    (live-w8e (cdr xs) retired (if (member (car xs) retired) acc (cons (car xs) acc)))))
+
+;; Three old standalone adapters remain direct differential oracles. Check their replacements
+;; and every other new caller in both production TUs, not just the linked archive.
 (def- w8e-all-syms () -> (list str)
-  (append (w8e-mod-a-syms) (append (w8e-mod-b-syms) (w8e-mod-c-syms))))
+  (let ((retired (list "w8e_st_materialize_tensors" "w8e_st_lookup_name" "w8e_bio_cg_direct_plan"))
+        (stio (list "stio_header" "stio_spec" "stio_candidate" "stio_lookup" "stio_list" "stio_info" "stio_new"
+                    "stio_batch" "stio_overlap" "stio_cg" "stio_inputs" "stio_ticket" "stio_stamp")))
+    (live-w8e (append (w8e-mod-a-syms) (append (w8e-mod-b-syms) (w8e-mod-c-syms))) retired stio)))
 
 ;; Reads a u64 LE field, failing closed if upper 32 bits are non-zero (guards against wrap/huge values).
 (def- rd-u64-nz ((obj str) (b str) (off i64)) -> i64 !io
@@ -538,7 +548,7 @@
               (not (null (member (car rem) utoks))))
       (check-live-syms! label utoks (cdr rem)))))
 
-;; Compiles alien_ml_rt.c + alien_ml_rt_lib.c at BOTH -O2 and -O2 -march=native, verifying exact 44/44 live
+;; Compiles alien_ml_rt.c + alien_ml_rt_lib.c at BOTH -O2 and -O2 -march=native, verifying the 41+13 live
 ;; callers SEPARATELY for every (TU, flag) combination and asserting all 4 `nm -u` exit codes == 0.
 (def- verify-live-callers! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((l-cc (let ((cl (sh/which "clang"))) (if (stringp cl) (str cl) cc)))
@@ -552,7 +562,7 @@
                      (vec "lib_o2" (append (cons l-cc cdefs) (list "-fPIC" "-c" "ext/ml/alien_ml_rt_lib.c" "-o" lib-o)) nil nil 300)
                      (vec "rt_nat" (append (cons l-cc (cons "-march=native" cdefs)) (list "-c" "ext/ml/alien_ml_rt.c" "-o" rt-n)) nil nil 300)
                      (vec "lib_nat" (append (cons l-cc (cons "-march=native" cdefs)) (list "-fPIC" "-c" "ext/ml/alien_ml_rt_lib.c" "-o" lib-n)) nil nil 300)))
-         (jrs (sh/run-parallel 4 jobs)))
+         (jrs (sh/run-parallel 2 jobs)))
     (check! (cat "live-caller compile failed: " (str (at (nth 0 jrs) 3)) (str (at (nth 1 jrs) 3))
                  (str (at (nth 2 jrs) 3)) (str (at (nth 3 jrs) 3)))
             (and (fx= (at (nth 0 jrs) 1) 0) (fx= (at (nth 1 jrs) 1) 0)
@@ -569,7 +579,7 @@
       (check-live-syms! "alien_ml_rt_lib.o -O2 -march=native" (parse-nm-u-tokens (s/split-lines (at u4 1)) nil) (w8e-all-syms))
       t)))
 
-;; Gate 2: dual-target binary audit + 10/10 mutants + 45/45 live callers (-O2 & -march=native) + 0 .so leaks.
+;; Gate 2: dual-target binary and mutant audits, live callers (-O2 and -march=native) and zero .so leaks.
 (def- run-gate2-binary-and-liveness! ((cc str) (ar str) (tmp str)) -> (list str) (!io !fs !fs-ro !exec !actors !try)
   (let* ((dx64 (sh/path-join tmp "w8e_x64")) (da64 (sh/path-join tmp "w8e_a64"))
          (dwarm (sh/path-join tmp "w8e_warm")) (dnoc (sh/path-join tmp "w8e_noc"))
@@ -636,7 +646,7 @@
                     (and (fx= (at pnm 0) 0) (not (s/contains (at pnm 1) "w8e_")))))
           t))
       (verify-live-callers! cc tmp)
-      (print "[PASS] Gate 2: Pure-Alien ELF64+Mach-O64 (23+9+12=44 HIDDEN/N_PEXT, 0 UND, 0 relocs, 27/27 mutants rejected w/ exact diag, 44/44 per-TU live callers at -O2 & -march=native, 0 .so leaks, <=1500/<=150 balanced LOC)")
+      (print "[PASS] Gate 2: Pure-Alien ELF64+Mach-O64 (23+9+12=44 HIDDEN/N_PEXT, 0 UND, 0 relocs, 27/27 mutants rejected w/ exact diag, 41 W8E + 13 STIO per-TU live callers at -O2 & -march=native, 0 .so leaks, <=1500/<=150 balanced LOC)")
       host-objs)))
 
 ;; Gate 3 C11 differential parity (ALL 45/45 exports) + 6,000-iter hostile non-NULL fuzz (part 1: decls + Mod A).
@@ -1225,19 +1235,33 @@
       "}")
     "\n"))
 
+;; Ignore superseded single-module codecs even in mixed incremental builds.
 (def- collect-build-objs ((rem (list str)) (acc (list str))) -> (list str)
   (if (null rem)
     acc
     (let ((nm (car rem)))
       (if (and (s/ends-with nm ".o")
+               (not (superseded-w3a? nm))
                (not (s/contains nm "rt_w8e_io_ckpt_leaves_"))
                (not (s/contains nm "rt_dlpack_leaves"))
                (not (s/contains nm "rt_dw_stream_leaves")))
         (collect-build-objs (cdr rem) (cons (sh/path-join "ext/ml/build" nm) acc))
         (collect-build-objs (cdr rem) acc)))))
 
+;; Old build directories have only the retired objects. Supply the bundle privately without updating the cache.
+(def- ensure-w3a! ((ar str) (tmp str) (siblings (list str))) -> (list str) (!io !fs-ro !exec)
+  (if (member "ext/ml/build/rt_st_bulkio_leaves.o" siblings)
+    siblings
+    (let* ((obj (sh/path-join tmp "rt_st_bulkio_leaves.o"))
+           (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                 "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln"
+                                 "--src" "ext/ml/kernels/rt_st_bulkio_leaves.aln" "--quoted-def" "w3a"
+                                 "--visibility" "hidden" "--out" obj) "")))
+      (check! (cat "W3A bundle build failed: " (at r 2)) (and (fx= (at r 0) 0) (sh/file-p obj)))
+      (cons obj siblings))))
+
 ;; Gate 3: Clang -O2 trapping UBSan + Valgrind Memcheck (0 errors, 0 leaks) over all 44 exports + mock-CUDA regressions.
-(def- run-gate3-ubsan-valgrind! ((cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+(def- run-gate3-ubsan-valgrind! ((ar str) (cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((clang (sh/which "clang"))
          (vg (sh/which "valgrind"))
          (csrc (sh/path-join tmp "w8e_gate3.c"))
@@ -1259,7 +1283,7 @@
     (let* ((lsr (sh/exec-cmd (list "ls" "ext/ml/build") ""))
            (_lsok (check! "ls ext/ml/build failed" (fx= (at lsr 0) 0)))
            (w8e-filtered (collect-build-objs (s/split-lines (at lsr 1)) nil))
-           (link-objs (append w8e-filtered objs))
+           (link-objs (append (ensure-w3a! ar tmp w8e-filtered) objs))
            (mdefs (append (list "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
                                 "-fsanitize=undefined" "-fsanitize-trap=undefined")
                           (append (rb/cpu-leaf-defs) (list "-Iext/ml/build" "-Iext/ml"))))
@@ -1349,7 +1373,7 @@
          (tr (xa-try (lambda () -> i64
                        (run-gate1-fail-closed! (str cc) tmp)
                        (let ((objs (run-gate2-binary-and-liveness! (str cc) ar tmp)))
-                         (run-gate3-ubsan-valgrind! (str cc) tmp objs)
+                         (run-gate3-ubsan-valgrind! (str ar) (str cc) tmp objs)
                          (run-gate4-live-cpu-daemon! tmp)
                          (print "M18_W8E_IO_CKPT_FS_OK")
                          0)))))

@@ -376,6 +376,10 @@
                                         (if (eq (car cpu) 'ok) (cdr cpu) nil))))
                    (cond
                      ((not (eq (car cpu) 'ok)) cpu)
+                     ((and (member "-DALIEN_ML_HAVE_W3A_LEAVES" lflags)
+                           (sh/file-p (sh/path-join repo-root "ext/ml/kernels/rt_st_bulkio_leaves.aln"))
+                           (null (member (sh/path-join ptx-dir "rt_st_bulkio_leaves.o") lflags)))
+                      (cons 'err "ML leaves: missing SafeTensors/BulkIO object"))
                      (leaf-only-p (cons 'ok lflags))
                      (t
                       (let* ((argv (append (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir)

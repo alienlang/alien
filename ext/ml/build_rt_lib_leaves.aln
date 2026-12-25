@@ -366,9 +366,7 @@
 
 ;; Wave 3 freestanding Typed Alien-S leaf specs: (name . quoted-defs).
 (def- w3-specs-for ((sel str)) -> (list (pair str str))
-  (let ((w3a (list (cons "rt_safetensors_parse_leaves" "xa-stp-layout-src,xa-stp-utf8-src,xa-stp-json-src,xa-stp-hdr-src,xa-stp-idx-src")
-                   (cons "rt_safetensors_leaves" "xa-st-layout-src,xa-st-core-src,xa-st-quant-src,xa-st-writer-src")
-                   (cons "rt_bulk_io_leaves" "xa-bio-layout-src,xa-bio-wire-src,xa-bio-dma-src,xa-bio-proto-src")))
+  (let ((w3a (list (cons "rt_st_bulkio_leaves" "w3a")))
         (w3b (list (cons "rt_cublas_leaves" "xa-cb-layout-src,xa-cb-core-src")
                    (cons "rt_cublaslt_leaves" "auto")
                    (cons "rt_cublaslt_fp8_leaves" "xa-fp8-layout-src,xa-fp8-util-src,xa-fp8-plan-src,xa-fp8-tune-src")
@@ -405,9 +403,18 @@
                      (maybe-file-sha256 ar))))
     (s/bytes-to-hex (sha256 (string-join parts ":")))))
 
+;; Refuse non-regular siblings even on a warm W3A archive hit.
+(def- w3a-part-sha ((dir str) (name str)) -> str !fs-ro
+  (let ((p (sh/path-join dir name)))
+    (if (reg-stat-p (sys-lstat p)) (s/bytes-to-hex (sha256 (read-file p))) (error (cat "invalid W3A source: " p)))))
+
 ;; Computes a content-addressed input stamp for one leaf (source bytes + quoted-defs + toolchain SHA-256).
 (def- w3-input-stamp ((src str) (qd str) (tc-sha str)) -> str !fs-ro
-  (s/bytes-to-hex (sha256 (cat (s/bytes-to-hex (sha256 (read-file src))) ":" qd ":" tc-sha))))
+  (let* ((dir (sh/dirname src))
+         (deps (if (equal qd "w3a")
+                 (cat (w3a-part-sha dir "rt_safetensors_parse_leaves.aln") (w3a-part-sha dir "rt_safetensors_leaves.aln")
+                      (w3a-part-sha dir "rt_bulk_io_leaves.aln")) "")))
+    (s/bytes-to-hex (sha256 (cat deps (s/bytes-to-hex (sha256 (read-file src))) ":" qd ":" tc-sha)))))
 
 ;; True iff dst is a non-symlink regular .o whose content SHA-256 matches its atomically-published .sha256 sidecar.
 (def- w3-obj-fresh-p ((dst str) (stamp str)) -> bool (!fs-ro !try)
@@ -472,7 +479,7 @@
 (def- w3-hide-flags-text ((tag str) (w3-fmt str)) -> str
   (if (equal w3-fmt "macho64")
     (string-join (list "-Wl,-unexported_symbol,_stp_as_*" "-Wl,-unexported_symbol,_st_as_*"
-                       "-Wl,-unexported_symbol,_bio_as_*" "-Wl,-unexported_symbol,_cb_as_*"
+                       "-Wl,-unexported_symbol,_bio_as_*" "-Wl,-unexported_symbol,_stio_*" "-Wl,-unexported_symbol,_cb_as_*"
                        "-Wl,-unexported_symbol,_lt_as_*" "-Wl,-unexported_symbol,_fp8_as_*"
                        "-Wl,-unexported_symbol,_fp4_as_*" "-Wl,-unexported_symbol,_hr_as_*"
                        "-Wl,-unexported_symbol,_s8_as_*" "-Wl,-unexported_symbol,_os_as_*"
@@ -559,6 +566,11 @@
                 (and (write-sidecar! out-dir (cat dst ".hide") "w3_hide_" (cat (w3-hide-flags-text tag w3-fmt) "\n"))
                      (write-sidecar! out-dir (cat dst ".objs") "w3_objs_" (cat (string-join objs "\n") "\n"))))))))))))
 
+;; Respect smaller host thread budgets while retaining the eight-worker archive ceiling.
+(def- w3-jobs () -> i64 !exec
+  (let ((n (or (sh/getenv "ALIEN_THREADS") "")))
+    (if (and (fx= (len n) 1) (fx>= (byte n 0) 49) (fx< (byte n 0) 56)) (fx- (byte n 0) 48) 8)))
+
 ;; Executes toolchain fingerprinting, Wave 3 leaf planning, parallel compilation, verified staging, and archive
 ;; publication strictly while the exclusive .w3_leaves.lock flock is held.
 (def- build-w3-leaves-locked! ((specs (list (pair str str))) (kdir str) (out-dir str) (ar str) (lib-dir str)
@@ -581,7 +593,7 @@
            (let* ((jobs (at plan 1))
                   (objs (at plan 2))
                   (stamps (at plan 3))
-                  (ok-j (if (null jobs) t (w3-results-ok! (sh/run-parallel 8 jobs)))))
+                  (ok-j (if (null jobs) t (w3-results-ok! (sh/run-parallel (w3-jobs) jobs)))))
              (and ok-j (archive-w3-objs! out-dir sel w3-fmt objs stamps)))))))))
 
 ;; Compiles the selected Wave 3 leaf set in parallel under an exclusive regular non-symlink kernel flock

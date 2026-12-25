@@ -1028,10 +1028,8 @@ ML_W7_DLPACK_FEAT_RT_OBJS := $(ML_W7_FP_LEAVES_O) $(ML_W7_IN_LEAVES_O)
 ML_W7_DLPACK_FEAT_LEAVES_OBJS := $(ML_W7_DL_LEAVES_O) $(ML_W7_DLPACK_FEAT_RT_OBJS)
 ML_W2_RT_OBJS := $(ML_W1B_LEAVES_OBJS) $(ML_W2D_LEAVES_OBJS) $(ML_W2G_RT_OBJS) $(ML_W2E_LEAVES_OBJS) $(ML_W2F_LEAVES_OBJS) $(ML_W2H_LEAVES_OBJS) $(ML_W5A_LEAVES_OBJS) $(ML_W7_DLPACK_FEAT_RT_OBJS) $(ML_CPU_LEAVES_OBJS)
 ML_W2_LEAVES_OBJS := $(ML_W1B_LEAVES_OBJS) $(ML_W2D_LEAVES_OBJS) $(ML_W2G_LEAVES_OBJS) $(ML_W2E_LEAVES_OBJS) $(ML_W2F_LEAVES_OBJS) $(ML_W2H_LEAVES_OBJS) $(ML_W5A_LEAVES_OBJS) $(ML_W7_DLPACK_FEAT_LEAVES_OBJS) $(ML_CPU_LEAVES_OBJS)
-ML_STP_LEAVES_O := $(ML_RT_BUILD)/rt_safetensors_parse_leaves.o
-ML_ST_LEAVES_O := $(ML_RT_BUILD)/rt_safetensors_leaves.o
-ML_BIO_LEAVES_O := $(ML_RT_BUILD)/rt_bulk_io_leaves.o
-ML_W3A_LEAVES_OBJS := $(ML_STP_LEAVES_O) $(ML_ST_LEAVES_O) $(ML_BIO_LEAVES_O)
+ML_ST_BULKIO_LEAVES_O := $(ML_RT_BUILD)/rt_st_bulkio_leaves.o
+ML_W3A_LEAVES_OBJS := $(ML_ST_BULKIO_LEAVES_O)
 ML_CB_LEAVES_O := $(ML_RT_BUILD)/rt_cublas_leaves.o
 ML_LT_LEAVES_O := $(ML_RT_BUILD)/rt_cublaslt_leaves.o
 ML_FP8_LEAVES_O := $(ML_RT_BUILD)/rt_cublaslt_fp8_leaves.o
@@ -1049,7 +1047,7 @@ ML_W3D_LEAVES_OBJS := $(ML_STM_LEAVES_O) $(ML_L3TP_LEAVES_O) $(ML_EP8_LEAVES_O) 
 ML_W3_LEAVES_OBJS := $(ML_W3A_LEAVES_OBJS) $(ML_W3B_LEAVES_OBJS) $(ML_W3C_LEAVES_OBJS) $(ML_W3D_LEAVES_OBJS)
 ML_CPU_DARWIN_HIDE := -Wl,-unexported_symbol,_mlops_*
 ML_W3_DARWIN_HIDE := \
-	-Wl,-unexported_symbol,_stp_as_* -Wl,-unexported_symbol,_st_as_* -Wl,-unexported_symbol,_bio_as_* \
+	-Wl,-unexported_symbol,_stp_as_* -Wl,-unexported_symbol,_st_as_* -Wl,-unexported_symbol,_bio_as_* -Wl,-unexported_symbol,_stio_* \
 	-Wl,-unexported_symbol,_cb_as_* -Wl,-unexported_symbol,_lt_as_* -Wl,-unexported_symbol,_fp8_as_* -Wl,-unexported_symbol,_fp4_as_* \
 	-Wl,-unexported_symbol,_hr_as_* -Wl,-unexported_symbol,_s8_as_* -Wl,-unexported_symbol,_os_as_* -Wl,-unexported_symbol,_p2p_as_* \
 	-Wl,-unexported_symbol,_stm_as_* -Wl,-unexported_symbol,_l3tp_as_* -Wl,-unexported_symbol,_ep8_as_* -Wl,-unexported_symbol,_sk_as_*
@@ -1687,9 +1685,7 @@ $(ML_CE_LEAVES_O): $(if $(filter $(ML_CE_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2
 $(ML_W7_DL_LEAVES_O): $(if $(filter $(ML_W7_DL_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
 $(ML_W7_FP_LEAVES_O): $(if $(filter $(ML_W7_FP_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
 $(ML_W7_IN_LEAVES_O): $(if $(filter $(ML_W7_IN_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
-$(ML_STP_LEAVES_O): $(if $(filter $(ML_STP_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
-$(ML_ST_LEAVES_O): $(if $(filter $(ML_ST_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
-$(ML_BIO_LEAVES_O): $(if $(filter $(ML_BIO_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_ST_BULKIO_LEAVES_O): $(if $(filter $(ML_ST_BULKIO_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
 $(ML_CB_LEAVES_O): $(if $(filter $(ML_CB_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
 $(ML_LT_LEAVES_O): $(if $(filter $(ML_LT_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
 $(ML_FP8_LEAVES_O): $(if $(filter $(ML_FP8_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
@@ -1863,12 +1859,10 @@ define ML_BUILD_W3_LEAF_CMD
 	touch -c -h -- "$@"
 endef
 
-$(ML_STP_LEAVES_O): $(ML_RT_DIR)/kernels/rt_safetensors_parse_leaves.aln $(ML_W3_LEAF_DEPS)
-	$(call ML_BUILD_W3_LEAF_CMD,xa-stp-layout-src xa-stp-utf8-src xa-stp-json-src xa-stp-hdr-src xa-stp-idx-src)
-$(ML_ST_LEAVES_O): $(ML_RT_DIR)/kernels/rt_safetensors_leaves.aln $(ML_W3_LEAF_DEPS)
-	$(call ML_BUILD_W3_LEAF_CMD,xa-st-layout-src xa-st-core-src xa-st-quant-src xa-st-writer-src)
-$(ML_BIO_LEAVES_O): $(ML_RT_DIR)/kernels/rt_bulk_io_leaves.aln $(ML_W3_LEAF_DEPS)
-	$(call ML_BUILD_W3_LEAF_CMD,xa-bio-layout-src xa-bio-wire-src xa-bio-dma-src xa-bio-proto-src)
+$(ML_ST_BULKIO_LEAVES_O): $(ML_RT_DIR)/kernels/rt_st_bulkio_leaves.aln $(ML_W3_LEAF_DEPS) \
+	$(ML_RT_DIR)/kernels/rt_safetensors_parse_leaves.aln $(ML_RT_DIR)/kernels/rt_safetensors_leaves.aln \
+	$(ML_RT_DIR)/kernels/rt_bulk_io_leaves.aln
+	$(call ML_BUILD_W3_LEAF_CMD,w3a)
 $(ML_CB_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cublas_leaves.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,xa-cb-layout-src xa-cb-core-src)
 $(ML_LT_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cublaslt_leaves.aln $(ML_W3_LEAF_DEPS)

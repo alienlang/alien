@@ -20,7 +20,7 @@
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
-(import ml_root_pure_helpers :only (u16-le u32-le))
+(import ml_root_pure_helpers :only (superseded-w3a? u16-le u32-le))
 (import ml_root_str_effect_helpers :only (darwin-p))
 
 (def- check! ((msg str) (ok bool)) -> bool !io
@@ -736,7 +736,7 @@
                          (make-liveness-job cc dir "rt_nat" rt-src (list "-O2" "-march=native") pdefs)
                          (make-liveness-job cc dir "rtlib_o2" lib-src (list "-O2" "-fPIC" "-fvisibility=hidden") pdefs)
                          (make-liveness-job cc dir "rtlib_nat" lib-src (list "-O2" "-march=native" "-fPIC" "-fvisibility=hidden") pdefs)))))
-      (verify-liveness-results! dir darwin x64 (sh/run-parallel 4 jobs)))
+      (verify-liveness-results! dir darwin x64 (sh/run-parallel 2 jobs)))
     (print "[PASS] Gate 2: dual-target ELF64+Mach-O64 (20+10+8=38 hidden, 0 UND, 0 relocs), live callers verified, 0 fresh-.so leaks")
     host-objs))
 
@@ -1235,7 +1235,7 @@
     "}\n"))
 
 (def- skip-prebuilt-obj-p ((fn str)) -> bool
-  (or (not (s/ends-with fn ".o"))
+  (or (not (s/ends-with fn ".o")) (superseded-w3a? fn)
       (s/starts-with fn "rt_w8b_cuda_core_leaves_")
       (equal fn "rt_metal_ops.o")
       (equal fn "rt_vulkan_dispatch.o")
@@ -1268,7 +1268,8 @@
          (hsrc (sh/path-join dir "w8b_hdr_diff.c"))
          (hexe (sh/path-join dir "w8b_hdr_diff"))
          (_w (write-file hsrc (c-header-diff-src)))
-         (has-prebuilt (and (sh/file-p "ext/ml/build/rt_common_leaves.o")
+         (has-prebuilt (and (sh/file-p "ext/ml/build/rt_st_bulkio_leaves.o")
+                            (sh/file-p "ext/ml/build/rt_common_leaves.o")
                             (sh/file-p "ext/ml/build/rt_cuda_kernels_leaves.o")
                             (sh/file-p "ext/ml/build/rt_streams_leaves.o")
                             (sh/file-p "ext/ml/build/rt_cuda_graph_leaves.o")
