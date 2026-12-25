@@ -1,4 +1,4 @@
-/* Minimal C++17 strict MSL shader bridge for Pure-Alien tests/ml_mobile/rt_msl_cpu_emu.aln.
+/* Minimal C++17 strict MSL shader bridge for Pure-Alien rt_msl_cpu_emu.aln.
  * AMPK_EMU_DUMP mode dumps verbatim ampk_metal_msl_source() and macro pins; default mode compiles
  * MSL_FILE with strict IEEE binary32 and exports C-ABI kernel dispatchers. */
 #if defined(AMPK_EMU_DUMP)

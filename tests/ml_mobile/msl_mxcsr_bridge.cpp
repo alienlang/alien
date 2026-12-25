@@ -1,4 +1,4 @@
-/* Minimal C++17 hardware-MXCSR MSL shader bridge for Pure-Alien tests/ml_mobile/rt_msl_mxcsr_smoke.aln.
+/* Minimal C++17 hardware-MXCSR MSL shader bridge for Pure-Alien rt_msl_mxcsr_smoke.aln.
  * Dedicated -frounding-math -fno-lto (+ -mfma when supported) TU pinning worker threads to hardware MXCSR. */
 #define MSL_BRIDGE_COMMON_IMPL 1
 #include "msl_tg_rt.h"

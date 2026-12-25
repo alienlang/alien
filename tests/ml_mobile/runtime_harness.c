@@ -1,5 +1,5 @@
 /* Minimal C11 _Atomic thread-pool worker callback bridge and LP64 ABI _Static_assert pins for
- * Pure-Alien --pool-audit in tests/ml_mobile/rt_runtime_state.aln (Section 7.4).
+ * Pure-Alien --pool-audit in rt_runtime_state.aln (Section 7.4).
  * Worker pthreads execute these callbacks concurrently without an Alien GC thread context. */
 #include <stdatomic.h>
 #include <stddef.h>
