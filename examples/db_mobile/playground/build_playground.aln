@@ -2,7 +2,7 @@
 ;;; examples/db_mobile/playground/build_playground.aln -- Builds the AlienDB Mobile Interactive Web Playground bundle.
 ;;; Validates checkout-contained non-symlink sources (including the pg_*.aln core modules), compiles profile_full.wasm,
 ;;; profile_seal.wasm, playground_core.wasm, and web_codec.wasm into a fresh staging directory, verifies the exact
-;;; 13-file bundle, and atomically replaces --out-dir (refusing symlinks).
+;;; 13-file bundle, and atomically replaces --out-dir (refusing symlinks). index.html is generated here.
 
 (import cli :as cli)
 (import json :as json)
@@ -140,14 +140,46 @@
                        "16"
                        gz-bin))
 
-;; Copy a validated checkout asset into stage-dir and return its manifest JSON field entry.
-(def- copy-asset ((canon-root str) (src str) (stage-dir str) (name str)) -> str (!fs !fs-ro !exec)
-  (let* ((vsrc (verify-source-file canon-root src))
-         (raw (read-file vsrc))
-         (dst (sh/path-join stage-dir name))
-         (_w (write-file dst raw)))
+;; Write asset bytes into stage-dir and return its manifest JSON field entry.
+(def- emit-asset ((raw str) (stage-dir str) (name str)) -> str !fs
+  (let ((_w (write-file (sh/path-join stage-dir name) raw)))
     (cat (json/quote-str name) ":{\"bytes\":" (str (len raw))
          ",\"sha256\":" (json/quote-str (sha256-hex raw)) "}")))
+
+;; Copy a validated checkout asset into stage-dir and return its manifest JSON field entry.
+(def- copy-asset ((canon-root str) (src str) (stage-dir str) (name str)) -> str (!fs !fs-ro !exec)
+  (emit-asset (read-file (verify-source-file canon-root src)) stage-dir name))
+
+;; The bundle's index.html: a strict offline CSP shell with the mount slots that playground_app.mjs fills.
+(def- index-html () -> str
+  (cat "<!doctype html>\n"
+       "<html lang=\"en\">\n"
+       "<head>\n"
+       "  <meta charset=\"utf-8\">\n"
+       "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n"
+       "  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; "
+       "script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self'; "
+       "worker-src 'self'; base-uri 'none'; form-action 'none'\">\n"
+       "  <title>AlienDB Mobile Playground (Wasm32 + OPFS)</title>\n"
+       "  <link rel=\"stylesheet\" href=\"./playground.css\">\n"
+       "</head>\n"
+       "<body>\n"
+       "  <!-- Panel layout, labels, and every live patch are rendered by playground_core.wasm "
+       "(Pure-Alien Wasm32). -->\n"
+       "  <div class=\"pg-shell\">\n"
+       "    <div id=\"pg-top\" class=\"pg-mount\"></div>\n"
+       "    <noscript>\n"
+       "      <div class=\"noscript-banner\" role=\"alert\">\n"
+       "        JavaScript and WebAssembly are required to run the AlienDB Mobile Interactive Playground.\n"
+       "        Serve this directory over HTTP(S) in a modern browser.\n"
+       "      </div>\n"
+       "    </noscript>\n"
+       "    <div id=\"error-banner\" class=\"error-banner\" role=\"alert\" hidden></div>\n"
+       "    <div id=\"pg-main\" class=\"pg-mount\"><p class=\"pg-loading\">Loading playground_core.wasm...</p></div>\n"
+       "  </div>\n"
+       "  <script type=\"module\" src=\"./playground_app.mjs\"></script>\n"
+       "</body>\n"
+       "</html>\n"))
 
 ;; Read a positive integer metric from a JSON map, or -1 if missing/non-positive.
 (def- read-pos-metric ((m any) (key str)) -> i64
@@ -284,7 +316,7 @@
                                 (m-codec str) (full-gz i64) (seal-gz i64)) -> bool (!fs !fs-ro !exec !try)
   (let* ((pg-dir (sh/path-join canon-root "examples/db_mobile/playground"))
          (sdk-dir (sh/path-join canon-root "ext/db_mobile/web"))
-         (a1 (copy-asset canon-root (sh/path-join pg-dir "index.html") stage-dir "index.html"))
+         (a1 (emit-asset (index-html) stage-dir "index.html"))
          (a2 (copy-asset canon-root (sh/path-join pg-dir "playground.css") stage-dir "playground.css"))
          (a3 (copy-asset canon-root (sh/path-join pg-dir "playground_app.mjs") stage-dir "playground_app.mjs"))
          (a4 (copy-asset canon-root (sh/path-join sdk-dir "index.mjs") stage-dir "index.mjs"))
