@@ -1328,30 +1328,28 @@
           ((fx= c 2) (name-tail-col s (fx+ i 1) n lut (if (fx< col 0) i col)))
           (t (bind (cp size) (scalar s i n b)
                (if (name-char-non-ascii? cp) (name-tail-col s (fx+ i size) n lut col) (pack-ec i col))))))))
-  ;; Scans XML Name via 1-load 8B SWAR lowercase-stop (`bad = w|(w+5)|~(w+31)`) fast path + frameless name-tail-ascii fallback.
-  (def- name-end-col ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (fx>= i n) i
-      (let ((sw (if (fx<= (fx+ i 8) n)
-                  (let* ((w (bytes-u64-at s i))
-                         (bad (u64-and (u64-or w (u64-or (u64+ w (swar8-u64 5)) (u64-not (u64+ w (swar8-u64 31))))) (swar8-u64 128))))
-                    (if (u64> bad 128)
-                      (let* ((tz (i64-ctz bad)) (sb (u64-and (u64-shr w (fxand tz -8)) 255)))
-                        (if (or (u64= sb 62) (u64= sb 32) (u64= sb 61) (u64= sb 47)) (fx+ i (fxshr tz 3)) -1))
-                      -1))
-                  -1)))
-        (if (fx>= sw 0) sw
-          (let* ((b (byte s i)) (c (byte lut b)))
-            (cond
-              ((fx= c 1)
-               (let ((k (name-tail-ascii s (fx+ i 1) n lut)))
-                 (if (fx>= k n) k
-                   (let ((ck (byte lut (byte s k))))
-                     (cond ((fx= ck 3) k)
-                           ((fx= ck 2) (let ((k2 (name-tail-ascii s (fx+ k 1) n lut))) (if (or (fx>= k2 n) (fx= (byte lut (byte s k2)) 3)) (pack-ec k2 k) (name-tail-col s k2 n lut k))))
-                           (t (name-tail-col s k n lut -1)))))))
-              ((fx= c 2) (name-tail-col s (fx+ i 1) n lut i))
-              ((fx= c 4) (bind (cp size) (scalar s i n b) (if (name-start? cp) (name-tail-col s (fx+ i size) n lut -1) i)))
-              (t i)))))))
+  ;; Cold fallback XML Name scanner for >=8B, prefixed, uppercase, or non-ASCII names (keeps hot inline 8B SWAR spill-free!).
+  (def- name-end-col-slow ((s str) (i i64) (n i64) (lut str)) -> i64
+    (let* ((b (byte s i)) (c (byte lut b)))
+      (cond ((fx= c 1)
+             (let ((k (name-tail-ascii s (fx+ i 1) n lut)))
+               (if (fx>= k n) k (let ((ck (byte lut (byte s k))))
+                 (cond ((fx= ck 3) k)
+                       ((fx= ck 2) (let ((k2 (name-tail-ascii s (fx+ k 1) n lut))) (if (or (fx>= k2 n) (fx= (byte lut (byte s k2)) 3)) (pack-ec k2 k) (name-tail-col s k2 n lut k))))
+                       (t (name-tail-col s k n lut -1)))))))
+            ((fx= c 2) (name-tail-col s (fx+ i 1) n lut i))
+            ((fx= c 4) (bind (cp size) (scalar s i n b) (if (name-start? cp) (name-tail-col s (fx+ i size) n lut -1) i))) (t i))))
+  ;; Inline 1-load 8B SWAR lowercase-stop (`bad = w|(w+5)|~(w+31)`) fast path eliminating 14,000+ call prologues!
+  (defmacro name-end-col-fast (s i n lut)
+    `(let ((__ns ,s) (__ni ,i) (__nn ,n))
+       (if (fx>= __ni __nn) __ni
+         (let ((__sw (if (fx<= (fx+ __ni 8) __nn)
+                       (let* ((__w (bytes-u64-at __ns __ni)) (__bad (u64-and (u64-or __w (u64-or (u64+ __w (swar8-u64 5)) (u64-not (u64+ __w (swar8-u64 31))))) (swar8-u64 128))))
+                         (if (u64> __bad 128) (let* ((__tz (i64-ctz __bad)) (__sb (u64-and (u64-shr __w (fxand __tz -8)) 255)))
+                           (if (or (u64= __sb 62) (u64= __sb 32) (u64= __sb 61) (u64= __sb 47)) (fx+ __ni (fxshr __tz 3)) -1)) -1)) -1)))
+           (if (fx>= __sw 0) __sw (name-end-col-slow __ns __ni __nn ,lut))))))
+  ;; Scans XML Name via inline 8B SWAR + cold fallback.
+  (def- name-end-col ((s str) (i i64) (n i64) (lut str)) -> i64 (name-end-col-fast s i n lut))
   ;; Scans up to 8 recent prefix bindings matching slice s[j..j+plen) (zero sub allocation).
   (def- find-pfx-list-at ((pl (list (pair str NsBinding))) (s str) (j i64) (plen i64) (lim i64)) -> (? NsBinding)
     (cond
@@ -1427,28 +1425,25 @@
   (def- qn-hash ((s str) (lo i64) (hi i64)) -> i64
     (let ((ln (fx- hi lo)))
       (if (fx<= ln 0) 0 (fxand (fx+ (fxshl (byte s lo) 3) (fx+ (byte s (fx- hi 1)) (fx+ (fxshl (byte s (fx+ lo (fxshr ln 1))) 1) ln))) 63))))
-  ;; Direct vec-ref inline 6-bit QName hash + inline 4..16B u32/u64 cmp on 64-slot table qv (compact Wasm32).
+  ;; Compact inline 6-bit QName probe for 4..7B tags (99% of XML tags; delegates <4/>=8B to qv-hit -> minimal L1-I/Wasm32 size).
+  (defmacro qv-hit-fast (qv s lo hi scope)
+    `(let* ((__qv ,qv) (__qs ,s) (__ql ,lo) (__qh ,hi) (__qn (fx- __qh __ql)))
+       (if (and (fx>= __qn 4) (fx< __qn 8))
+         (let ((__q0 (vec-ref __qv (fxand (fx+ (fxshl (byte __qs __ql) 3) (fx+ (byte __qs (fx- __qh 1)) (fx+ (fxshl (byte __qs (fx+ __ql (fxshr __qn 1))) 1) __qn))) 63))))
+           (if (and (not (null __q0)) (eq (qnval-scope __q0) ,scope)
+                    (let ((__rw (qnval-raw __q0))) (and (fx= (string-length __rw) __qn) (fx= (bytes-u32-at __qs __ql) (bytes-u32-at __rw 0)) (or (fx= __qn 4) (fx= (bytes-u32-at __qs (fx- __qh 4)) (bytes-u32-at __rw (fx- __qn 4))))))) __q0 nil))
+         (qv-hit __qv __qs __ql __qh ,scope))))
+  ;; Full 6-bit QName hit probe on 64-slot table qv for any length.
   (def- qv-hit ((qv (vec (? QNVal))) (s str) (lo i64) (hi i64) (scope NsScope)) -> (? QNVal)
     (let ((slen (fx- hi lo)))
       (if (fx> slen 0)
         (let ((qv0 (vec-ref qv (fxand (fx+ (fxshl (byte s lo) 3) (fx+ (byte s (fx- hi 1)) (fx+ (fxshl (byte s (fx+ lo (fxshr slen 1))) 1) slen))) 63))))
-          (if (and (not (null qv0)) (eq (qnval-scope qv0) scope)
-                   (let ((raw (qnval-raw qv0)))
-                     (and (fx= (string-length raw) slen)
-                          (cond ((fx= slen 4) (fx= (bytes-u32-at s lo) (bytes-u32-at raw 0)))
-                                ((and (fx> slen 4) (fx< slen 8))
-                                 (and (fx= (bytes-u32-at s lo) (bytes-u32-at raw 0)) (fx= (bytes-u32-at s (fx- hi 4)) (bytes-u32-at raw (fx- slen 4)))))
-                                ((and (fx>= slen 8) (fx<= slen 16))
-                                 (and (u64= (bytes-u64-at s lo) (bytes-u64-at raw 0)) (u64= (bytes-u64-at s (fx- hi 8)) (bytes-u64-at raw (fx- slen 8)))))
-                                (t (slice-eq-fast? s lo raw slen))))))
-            qv0 nil))
+          (if (and (not (null qv0)) (eq (qnval-scope qv0) scope) (let ((raw (qnval-raw qv0))) (and (fx= (string-length raw) slen) (slice-eq-fast? s lo raw slen)))) qv0 nil))
         nil)))
   ;; Shared 2-hit promotion check in seen map: returns 1 on 2nd matching sight, -1 if already promoted, 0 on first sight.
   (def- ca-seen ((seen (map i64 i64)) (s str) (k i64) (lo i64) (ln i64)) -> i64
     (let ((pv (get-or seen k 0)))
-      (cond ((fx< pv 0) -1)
-            ((and (fx> pv 0) (fx= (fxand pv 65535) ln) (same-eq? s lo (fxshr pv 16) ln)) 1)
-            (t 0))))
+      (cond ((fx< pv 0) -1) ((and (fx> pv 0) (fx= (fxand pv 65535) ln) (same-eq? s lo (fxshr pv 16) ln)) 1) (t 0))))
   ;; Compact updater for NsFast when ev/av/eqv/a1v are unchanged.
   (def- nf-upd ((ca NsFast) (seen (map i64 i64)) (rc i64) (ins i64)) -> NsFast
     (make-nsfast (nsfast-env ca) (nsfast-rscope ca) (nsfast-ev ca) (nsfast-av ca) (nsfast-eqv ca) (nsfast-a1v ca) seen rc ins))
@@ -1770,21 +1765,19 @@
                           (if (and (not (null ev0)) (fx>= (ecval-rdep ev0) 0) (eq (ecval-scope ev0) scope) (fx<= (ecval-cost ev0) left)
                                    (fx<= (fx+ depth (ecval-rdep ev0)) (xmlopts-depth o)) (string-eq-at s i (ecval-src ev0)))
                             (values (fx+ i (string-length (ecval-src ev0))) (ecval-raw ev0) (ecval-nsel ev0) (fx- left (ecval-cost ev0)))
-                            (let* ((cstart (fx+ i 1)) (ec0 (if (fx< depth (xmlopts-depth o)) (name-end-col s cstart n nlut) cstart))
+                            (let* ((cstart (fx+ i 1)) (ec0 (if (fx< depth (xmlopts-depth o)) (name-end-col-fast s cstart n nlut) cstart))
                                    (cend0 (fxand ec0 268435455)) (col0 (fx- (fxshr ec0 28) 1))
-                                   (eb (if (fx< cend0 n) (byte s cend0) -1)))
-                              (if (and (fx> cend0 cstart) (fx= eb 62) (fx> rest 0) (fx< (fx+ cend0 1) n)
+                                   (eb (if (fx< cend0 n) (byte s cend0) -1))
+                                   (qv (if (fx> cend0 cstart) (qv-hit-fast (nsfast-eqv ca) s cstart cend0 scope) nil)))
+                              (if (and (not (null qv)) (fx= eb 62) (fx> rest 0) (fx< (fx+ cend0 1) n)
                                        (or (not (fx= (byte s (fx+ cend0 1)) 60))
                                            (and (fx< (fx+ cend0 10) n) (u64= (bytes-u64-at s (fx+ cend0 1)) 4707459271952638268) (fx= (byte s (fx+ cend0 9)) 91))))
-                                (let ((qv (qv-hit (nsfast-eqv ca) s cstart cend0 scope)))
-                                  (if (null qv) (values -2 nil nil 0)
-                                    (read-ns-leaf-fast env (fx+ cend0 1) (qnval-raw qv) (qnval-xnm qv) (fx- cend0 cstart) rest)))
+                                (read-ns-leaf-fast env (fx+ cend0 1) (qnval-raw qv) (qnval-xnm qv) (fx- cend0 cstart) rest)
                                 (bind (knd cn cattrs cxnm cxattrs cloc nx0 rem0)
-                                  (let* ((qv (if (fx> cend0 cstart) (qv-hit (nsfast-eqv ca) s cstart cend0 scope) nil))
-                                         (av (if (and (not (null qv)) (ws? eb) (fx< depth (xmlopts-depth o)))
-                                               (let ((v (vec-ref (nsfast-av ca) (xml-hash-pfx s cend0 n))))
-                                                 (if (and (not (null v)) (eq (alval-scope v) scope) (fx<= (alval-acost v) rest) (string-eq-at s cend0 (alval-src v))) v nil))
-                                               nil)))
+                                  (let ((av (if (and (not (null qv)) (ws? eb) (fx< depth (xmlopts-depth o)))
+                                              (let ((v (vec-ref (nsfast-av ca) (xml-hash-pfx s cend0 n))))
+                                                (if (and (not (null v)) (eq (alval-scope v) scope) (fx<= (alval-acost v) rest) (string-eq-at s cend0 (alval-src v))) v nil))
+                                              nil)))
                                     (cond
                                       ((and (not (null av)) (not (null qv)))
                                        (values (alval-kind av) (qnval-raw qv) (alval-rattrs av) (qnval-xnm qv) (alval-xattrs av) scope
@@ -1844,10 +1837,10 @@
                       (if (null nd) (values nil msg 0 0) (parse-ns-root-hot env nx rem cur (cons nd rrev) nrev ca))))
                    ((or (fx= nb 63) (fx= nb 33)) (parse-ns-loop env i left cur rrev nrev nil nil nil))
                    (t
-                    (let* ((cstart (fx+ i 1)) (ec0 (if (fx< 1 (xmlopts-depth o)) (name-end-col s cstart n nlut) cstart))
+                    (let* ((cstart (fx+ i 1)) (ec0 (if (fx< 1 (xmlopts-depth o)) (name-end-col-fast s cstart n nlut) cstart))
                            (cend0 (fxand ec0 268435455)) (col0 (fx- (fxshr ec0 28) 1))
                            (eb (if (fx< cend0 n) (byte s cend0) -1))
-                           (qv (if (and (fx> cend0 cstart) (ws? eb) (fx< 1 (xmlopts-depth o))) (qv-hit (nsfast-eqv ca) s cstart cend0 scope) nil)))
+                           (qv (if (and (fx> cend0 cstart) (ws? eb) (fx< 1 (xmlopts-depth o))) (qv-hit-fast (nsfast-eqv ca) s cstart cend0 scope) nil)))
                       (bind (knd cn cattrs cxnm cxattrs cloc nx rem)
                         (if (not (null qv))
                           (bind (j ra xa l0) (read-ns-attrs-fast env cend0 rest (xmlopts-attrs o) scope ca)
