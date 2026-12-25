@@ -5,6 +5,7 @@
   (roots-module "PemCheckedExtracted")
   (extracted-mod "PemCheckedExtracted")
   (proof-file "bench/verify/pem_checked/PemCheckedProof.lean")
+  (extract-args ("--import-prelude" "--typed"))
   (mutants (
     ("P01_meta_new_slots_9" "pem_meta_new_exact" "(i64-vec-make 10 -1)" "(i64-vec-make 9 -1)")
     ("P02_meta_new_init_0" "pem_meta_new_exact" "(i64-vec-make 10 -1)" "(i64-vec-make 10 0)")

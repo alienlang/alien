@@ -5,6 +5,7 @@
   (roots-module "CborCheckedExtracted")
   (extracted-mod "CborCheckedExtracted")
   (proof-file "bench/verify/cbor_checked/CborCheckedProof.lean")
+  (extract-args ("--import-prelude" "--typed"))
   (mutants (
     ("M01_cbor_canon_ai24_thresh" "cbor_canon_ai_iff"
       "((= ai 24) (and (= hi 0) (>= lo 24) (<= lo 255)))" "((= ai 24) (and (= hi 0) (>= lo 23) (<= lo 255)))")

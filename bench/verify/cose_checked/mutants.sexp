@@ -5,6 +5,7 @@
   (roots-module "CoseCheckedExtracted")
   (extracted-mod "CoseCheckedExtracted")
   (proof-file "bench/verify/cose_checked/CoseCheckedProof.lean")
+  (extract-args ("--import-prelude" "--typed"))
   (mutants (
     ("C01_meta_new_slots_13" "witness_valid_es256_sign1" "(i64-vec-make 14 -1)" "(i64-vec-make 13 -1)")
     ("C02_meta_rc_min_15" "cose_meta_fail_clears_stale_slots"

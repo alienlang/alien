@@ -1559,7 +1559,6 @@ private theorem eval_validate_json_object_eq (buf : List Int) (pos end_ md : Int
       jwt_checked_json_val_step_typed b p' e' st' dep' sb' md' ca' rc' ast' wa') = eval_json_val_step := by
     funext b p' e' st' dep' sb' md' ca' rc' ast' wa'; exact eval_json_val_step_eq _ _ _ _ _ _ _ _ _ _ _
   simp only [eval_skip_ws_eq, eval_json_val_loop_eq, hfn]; repeat (first | rfl | (split <;> try rfl))
-set_option maxRecDepth 4096 in
 /-- Exhaustive pinning of EVERY negative error code `-1` .. `-17` on BOTH `jwt-validate-into` AND `jwt-validate-compact`
     (plus `-2`/`-3`/`-4` propagation across all 3 segments: header, payload, signature!). -/
 theorem jwt_all_17_error_codes_pinned :
@@ -1633,7 +1632,7 @@ theorem jwt_all_17_error_codes_pinned :
     jwt_checked_jwt_validate_compact_typed ok_tok 0 39 4 8191 4096 32 32 8 = 1 := by
   simp -zeta -zetaDelta only [jwt_checked_jwt_validate_compact_typed, jwt_checked_jwt_validate_into_typed,
     jwt_checked_validate_decoded_into_typed, eval_find_dot_eq, eval_b64url_validate_span_eq, eval_b64url_decode_into_eq,
-    eval_validate_json_object_eq, eval_zero_u8_span_eq]; decide
+    eval_validate_json_object_eq, eval_zero_u8_span_eq]; decide +kernel
 private theorem dite_elim2 {c : Prop} [Decidable c] {a : Type _} {R : a -> a -> Prop}
     {t1 t2 : c -> a} {e1 e2 : Not c -> a}
     (ht : forall h, R (t1 h) (t2 h)) (he : forall h, R (e1 h) (e2 h)) : R (dite c t1 e1) (dite c t2 e2) := by
@@ -1684,7 +1683,6 @@ private theorem jwt_validate_into_none_mask_indep (buf sc : List Int)
   unfold jwt_checked_jwt_validate_into_typed; dsimp only; iterate 13 (refine dite_elim2 (fun _ => id) ?_; intro _)
   exact decoded_none_mask_indep _ _ _ _ _ _ _ _ _ _ _
 
-set_option maxRecDepth 4096 in
 /-- Universal `alg:none` Impossibility through `jwt-validate-into` and `jwt-validate-compact`
     for EVERY `mask : Int` (even `-1` / all bits set!). -/
 theorem jwt_compact_alg_none_impossible (mask : Int) :
@@ -1696,7 +1694,7 @@ theorem jwt_compact_alg_none_impossible (mask : Int) :
       simp -zeta -zetaDelta only [jwt_checked_jwt_validate_into_typed, jwt_checked_validate_decoded_into_typed,
         eval_find_dot_eq, eval_b64url_validate_span_eq, eval_b64url_decode_into_eq, eval_validate_json_object_eq,
         eval_zero_u8_span_eq]
-      decide)
+      decide +kernel)
   simp only [jwt_checked_jwt_validate_compact_typed, eval_find_dot_eq, jwt_checked_check_span_typed,
     jwt_checked_flags_valid_p_typed, show eval_find_dot (bytesOf "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.AQ") 0 38 = 19
       by decide, show eval_find_dot (bytesOf "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.AQ") 20 38 = 35 by decide,
@@ -1708,7 +1706,6 @@ theorem jwt_compact_alg_none_impossible (mask : Int) :
     Bool.and_true, Bool.or_false, Bool.and_self, reduceDIte, reduceIte, hm]
 
 /-! ## Section 7: Checked Compact Encoder Roundtrip, Exact Field Recovery & RFC 7515 Appendix A.1 -/
-set_option maxRecDepth 4096 in
 /-- Exact RFC 7515 Appendix A.1 official test vector verification (exact dots + HS256 alg-id = 1 + `jwt-valid? = true`).
     -/
 theorem jwt_rfc7515_appendix_a1_exact :
@@ -1723,7 +1720,7 @@ theorem jwt_rfc7515_appendix_a1_exact :
     [jwt_checked_jwt_valid_p_typed, jwt_checked_jwt_split_compact_typed, jwt_checked_jwt_validate_compact_typed,
      jwt_checked_jwt_validate_into_typed, jwt_checked_validate_decoded_into_typed, eval_find_dot_eq,
      eval_b64url_validate_span_eq, eval_b64url_decode_into_eq, eval_validate_json_object_eq, eval_zero_u8_span_eq]
-  decide
+  decide +kernel
 
 /-- Checked compact encoder error pinning (`-1`, `-5`, `-8`, `-9`, `-10`, `-12`, `-13`, `-14`, `-15`, `-16`, `-17`)
     and wrapper propagation `jwt-encode-compact-check` -> `jwt-encode-compact-into` / `jwt-encode-compact-checked`. -/
@@ -1750,7 +1747,6 @@ theorem jwt_encode_compact_errors_exact :
   simp -zeta -zetaDelta only [jwt_checked_jwt_encode_compact_checked_typed, jwt_checked_jwt_encode_compact_check_typed,
     jwt_checked_jwt_encode_compact_into_typed, eval_b64url_encode_into_eq, eval_validate_json_object_eq]; decide
 
-set_option maxRecDepth 4096 in
 /-- Exact Checked Encoder -> Validator Roundtrip & Full Field Recovery Theorem: encoding `(hdr, pay, sig)` with
     `jwt-encode-compact-into` / `jwt-encode-compact-checked` produces a canonical token accepted by `jwt-validate-into`
     and `jwt-validate-compact` that recovers: (1) the exact `alg-id`, (2) the exact dot boundaries `(dot1, dot2)`, and
@@ -1778,7 +1774,7 @@ theorem jwt_encode_validate_roundtrip_recovery :
     eval_b64url_decode_into_eq, eval_b64url_validate_span_eq, jwt_checked_jwt_split_compact_typed,
     jwt_checked_jwt_validate_compact_typed, jwt_checked_jwt_validate_into_typed,
     jwt_checked_validate_decoded_into_typed, eval_find_dot_eq, eval_zero_u8_span_eq, eval_validate_json_object_eq]
-  decide
+  decide +kernel
 
 /-! ## Section 7b: Strict Flags Bounds, 61-bit Overflow Guards, Scratch Sizing & RFC 8259 Whitespace -/
 /-- Strict RFC 8259 JSON whitespace predicate (`json-ws?`) accepts ONLY SP/HT/LF/CR (`32, 9, 10, 13`),
@@ -1905,7 +1901,6 @@ theorem jwt_compact_cap_monotone (buf : List Int) (off n flags mask max_tok max_
   simp only [show Not (hd > max_hdr) by omega, show Not (hd > max_hdr') by omega, show Not (pd > max_pay) by omega,
     show Not (pd > max_pay') by omega, decide_false, Bool.or_false, Bool.false_eq_true, reduceDIte]
 
-set_option maxRecDepth 4096 in
 /-- Exact `jwt-validate-compact` segment-based scratch-sizing policy: (1) when `pay_dlen = 16777217` (> 16 MiB) and
     `hdr_dlen = 15`: - with `flags = 0` (`FLAG-JWT-JSON-PAYLOAD` unset), `pay_dlen` does NOT inflate scratch sizing so
     validation delegates to `jwt-validate-into` with 16 B scratch (returning `-2` on bad header b64url, NOT `-11`), -
@@ -1968,7 +1963,7 @@ theorem jwt_compact_scratch_sizing_exact :
       [jwt_checked_jwt_validate_compact_typed, jwt_checked_jwt_validate_into_typed,
        jwt_checked_validate_decoded_into_typed, eval_find_dot_eq, eval_b64url_validate_span_eq,
        eval_b64url_decode_into_eq, eval_validate_json_object_eq, eval_zero_u8_span_eq]
-    decide
+    decide +kernel
 
 /-! ## Section 8: Complete Axiom Audit (100% of Public Theorems) -/
 #print axioms jwt_scratch_new_clean

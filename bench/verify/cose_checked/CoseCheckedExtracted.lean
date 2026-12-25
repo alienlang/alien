@@ -1,10 +1,12 @@
--- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)
+-- Mechanically extracted from pure Alien by alien-lean --typed (Lean 4 Init only)
 import AlienPrelude
+import AlienTypedPrelude
 
 namespace CoseCheckedExtracted
 
 set_option linter.unusedVariables false
 set_option linter.unusedSectionVars false
+set_option linter.unusedSimpArgs false
 
 open AlienPrelude
 variable [AValModel]
@@ -978,5 +980,297 @@ def cose_checked_cose_encode_sign1_into_typed (__xal_var_tagged : Bool) (__xal_v
 
 def cose_checked_cose_encode_mac0_into_typed (__xal_var_tagged : Bool) (__xal_var_alg : Int) (__xal_var_kid : List Int) (__xal_var_kid_45_off : Int) (__xal_var_kid_45_len : Int) (__xal_var_detached : Bool) (__xal_var_pay : List Int) (__xal_var_pay_45_off : Int) (__xal_var_pay_45_len : Int) (__xal_var_tag : List Int) (__xal_var_tag_45_off : Int) (__xal_var_tag_45_len : Int) (__xal_var_dst : List Int) (__xal_var_dst_45_off : Int) : List Int :=
   (let __xal_var_total := (cose_checked_cose_encode_mac0_size_typed __xal_var_tagged __xal_var_alg __xal_var_kid_45_len __xal_var_detached __xal_var_pay_45_len __xal_var_tag_45_len); (if _h : (if _h : __xal_var_total < 0 then true else (if _h : (!(cose_checked_check_span_typed (aU8VecLenTyped __xal_var_kid) __xal_var_kid_45_off __xal_var_kid_45_len)) then true else (if _h : (!(cose_checked_check_span_typed (aU8VecLenTyped __xal_var_pay) __xal_var_pay_45_off __xal_var_pay_45_len)) then true else (if _h : (!(cose_checked_check_span_typed (aU8VecLenTyped __xal_var_tag) __xal_var_tag_45_off __xal_var_tag_45_len)) then true else (!(cose_checked_check_span_typed (aU8VecLenTyped __xal_var_dst) __xal_var_dst_45_off __xal_var_total)))))) then __xal_var_dst else (let __xal_var_p_45_arr := (if _h : __xal_var_tagged then (__xal_var_dst_45_off + 1) else __xal_var_dst_45_off); (let __xal_var_p_45_prot := (__xal_var_p_45_arr + 1); (let __xal_var_p_45_unprot := (__xal_var_p_45_prot + (cose_checked_mac0_prot_bstr_size_typed __xal_var_alg)); (let __xal_var_unprot_45_sz := (if _h : __xal_var_kid_45_len = 0 then 1 else (2 + (cose_checked_cbor_bstr_size_typed __xal_var_kid_45_len))); (let __xal_var_p_45_pay := (__xal_var_p_45_unprot + __xal_var_unprot_45_sz); (let __xal_var_p_45_tag := (__xal_var_p_45_pay + (if _h : __xal_var_detached then 1 else (cose_checked_cbor_bstr_size_typed __xal_var_pay_45_len))); (let __xal_var_d0 := (if _h : __xal_var_tagged then (cose_checked_put_u8_typed __xal_var_dst __xal_var_dst_45_off 209) else __xal_var_dst); (let __xal_var_d1 := (cose_checked_put_u8_typed __xal_var_d0 __xal_var_p_45_arr 132); (let __xal_var_d2 := (cose_checked_write_mac0_prot_typed __xal_var_d1 __xal_var_p_45_prot __xal_var_alg); (let __xal_var_d3 := (if _h : __xal_var_kid_45_len = 0 then (cose_checked_put_u8_typed __xal_var_d2 __xal_var_p_45_unprot 160) else (cose_checked_write_cbor_bstr_typed (cose_checked_put_u8_typed (cose_checked_put_u8_typed __xal_var_d2 __xal_var_p_45_unprot 161) (__xal_var_p_45_unprot + 1) 4) (__xal_var_p_45_unprot + 2) __xal_var_kid __xal_var_kid_45_off __xal_var_kid_45_len)); (let __xal_var_d4 := (if _h : __xal_var_detached then (cose_checked_put_u8_typed __xal_var_d3 __xal_var_p_45_pay 246) else (cose_checked_write_cbor_bstr_typed __xal_var_d3 __xal_var_p_45_pay __xal_var_pay __xal_var_pay_45_off __xal_var_pay_45_len)); (cose_checked_write_cbor_bstr_typed __xal_var_d4 __xal_var_p_45_tag __xal_var_tag __xal_var_tag_45_off __xal_var_tag_45_len))))))))))))))
+
+namespace AlienNative
+
+def cose_checked_check_span (__xal_var_n : _root_.Int64) (__xal_var_pos : _root_.Int64) (__xal_var_k : _root_.Int64) : _root_.Bool :=
+  (((_root_.Decidable.decide (((__xal_var_n).toInt) >= ((0 : _root_.Int))))) && (((_root_.Decidable.decide (((__xal_var_pos).toInt) >= ((0 : _root_.Int))))) && (((_root_.Decidable.decide (((__xal_var_pos).toInt) <= ((__xal_var_n).toInt)))) && (((_root_.Decidable.decide (((__xal_var_k).toInt) >= ((0 : _root_.Int))))) && ((_root_.Decidable.decide (((__xal_var_k).toInt) <= ((((__xal_var_n).toInt) - ((__xal_var_pos).toInt))))))))))
+
+theorem cose_checked_check_span_aval_bridge (__xal_var_n : _root_.Int64) (__xal_var_pos : _root_.Int64) (__xal_var_k : _root_.Int64) (_hfx0 : _root_.AlienTypedPrelude.alienInFix61I64 __xal_var_n) (_hfx1 : _root_.AlienTypedPrelude.alienInFix61I64 __xal_var_pos) (_hfx2 : _root_.AlienTypedPrelude.alienInFix61I64 __xal_var_k) :
+    _root_.CoseCheckedExtracted.cose_checked_check_span (_root_.AlienTypedPrelude.aOfI64 __xal_var_n) (_root_.AlienTypedPrelude.aOfI64 __xal_var_pos) (_root_.AlienTypedPrelude.aOfI64 __xal_var_k) = _root_.AlienTypedPrelude.aOfBool (cose_checked_check_span __xal_var_n __xal_var_pos __xal_var_k) := by
+  simp only [_root_.CoseCheckedExtracted.cose_checked_check_span, cose_checked_check_span, _hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aIn61_aOfI64, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aOfBool_or_let, _root_.AlienPrelude.aGuard, _root_.ite_true, _root_.ite_false]
+  all_goals simp only [_root_.CoseCheckedExtracted.cose_checked_check_span, cose_checked_check_span, _hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aOfI64, _root_.AlienTypedPrelude.aOfInt, _root_.AlienTypedPrelude.aOfU64, _root_.AlienTypedPrelude.aOfBool, _root_.AlienTypedPrelude.aOfTuple1, _root_.AlienTypedPrelude.aOfTuple2, _root_.AlienTypedPrelude.aOfTuple3, _root_.AlienTypedPrelude.aOfTuple4, _root_.AlienTypedPrelude.aIn61_aOfI64, _root_.AlienTypedPrelude.aU64OfInt_aOfU64, _root_.AlienTypedPrelude.aU64MulHiN, _root_.AlienTypedPrelude.aU64AddCarryN, _root_.AlienTypedPrelude.aU64SubBorrowN, _root_.AlienTypedPrelude.aU64SarN, _root_.AlienTypedPrelude.aU64RotlN, _root_.AlienTypedPrelude.aU64RotrN, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aNot_aOfBool, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aOfBool_or_let, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aBool_and_ite, _root_.AlienPrelude.aGuard, _root_.AlienPrelude.aGuardTy, _root_.AlienPrelude.aIsInt, _root_.AlienPrelude.aIsTuple, _root_.AlienPrelude.aAdd, _root_.AlienPrelude.aSub, _root_.AlienPrelude.aMul, _root_.AlienPrelude.aLt, _root_.AlienPrelude.aGt, _root_.AlienPrelude.aLe, _root_.AlienPrelude.aGe, _root_.AlienPrelude.aNumEq, _root_.AlienPrelude.aNot, _root_.AlienPrelude.aTruth_aBool, _root_.AlienPrelude.aU64, _root_.AlienPrelude.aU64Val, _root_.AlienPrelude.aU64Not, _root_.AlienPrelude.aU64Bswap, _root_.AlienPrelude.aU64Add, _root_.AlienPrelude.aU64Sub, _root_.AlienPrelude.aU64Mul, _root_.AlienPrelude.aU64MulHi, _root_.AlienPrelude.aU64AddCarry, _root_.AlienPrelude.aU64SubBorrow, _root_.AlienPrelude.aU64And, _root_.AlienPrelude.aU64Or, _root_.AlienPrelude.aU64Xor, _root_.AlienPrelude.aU64Shl, _root_.AlienPrelude.aU64Shr, _root_.AlienPrelude.aU64Sar, _root_.AlienPrelude.aU64Rotl, _root_.AlienPrelude.aU64Rotr, _root_.AlienPrelude.aU64Eq, _root_.AlienPrelude.aU64Lt, _root_.AlienPrelude.aU64Le, _root_.AlienPrelude.aU64Gt, _root_.AlienPrelude.aU64Ge, _root_.Int.zero_sub, _root_.ite_true, _root_.ite_false]
+  all_goals repeat (first | rfl | omega | (split <;> simp_all [_hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aRet61_aOfI64, _root_.AlienTypedPrelude.aRet61_ite, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aFx61OfInt_inFix61, _root_.AlienTypedPrelude.aFx61Add_inFix61, _root_.AlienTypedPrelude.aFx61Sub_inFix61, _root_.AlienTypedPrelude.aFx61Mul_inFix61, _root_.AlienTypedPrelude.aFx61And_inFix61, _root_.AlienTypedPrelude.aFx61Or_inFix61, _root_.AlienTypedPrelude.aFx61Xor_inFix61, _root_.AlienTypedPrelude.aFx61Shl_inFix61, _root_.AlienTypedPrelude.aFx61Shr_inFix61, _root_.AlienTypedPrelude.aFx61ShlLit_inFix61, _root_.AlienTypedPrelude.aFx61ShrLit_inFix61, _root_.AlienPrelude.aTruth_aBool]))
+  all_goals repeat (first | rfl | omega | (split <;> simp_all [_hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aRet61_aOfI64, _root_.AlienTypedPrelude.aRet61_ite, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aFx61OfInt_inFix61, _root_.AlienTypedPrelude.aFx61Add_inFix61, _root_.AlienTypedPrelude.aFx61Sub_inFix61, _root_.AlienTypedPrelude.aFx61Mul_inFix61, _root_.AlienTypedPrelude.aFx61And_inFix61, _root_.AlienTypedPrelude.aFx61Or_inFix61, _root_.AlienTypedPrelude.aFx61Xor_inFix61, _root_.AlienTypedPrelude.aFx61Shl_inFix61, _root_.AlienTypedPrelude.aFx61Shr_inFix61, _root_.AlienTypedPrelude.aFx61ShlLit_inFix61, _root_.AlienTypedPrelude.aFx61ShrLit_inFix61, _root_.AlienPrelude.aTruth_aBool]))
+  all_goals repeat (first | rfl | omega | (split <;> simp_all [_hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aRet61_aOfI64, _root_.AlienTypedPrelude.aRet61_ite, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aFx61OfInt_inFix61, _root_.AlienTypedPrelude.aFx61Add_inFix61, _root_.AlienTypedPrelude.aFx61Sub_inFix61, _root_.AlienTypedPrelude.aFx61Mul_inFix61, _root_.AlienTypedPrelude.aFx61And_inFix61, _root_.AlienTypedPrelude.aFx61Or_inFix61, _root_.AlienTypedPrelude.aFx61Xor_inFix61, _root_.AlienTypedPrelude.aFx61Shl_inFix61, _root_.AlienTypedPrelude.aFx61Shr_inFix61, _root_.AlienTypedPrelude.aFx61ShlLit_inFix61, _root_.AlienTypedPrelude.aFx61ShrLit_inFix61, _root_.AlienPrelude.aTruth_aBool]))
+
+def cose_checked_get_u8 (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_i : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_i).toInt) >= ((0 : _root_.Int))))) && ((_root_.Decidable.decide (((__xal_var_i).toInt) < ((_root_.Int.ofNat (__xal_var_buf).size))))))) then ((_root_.Int.ofNat ((_root_.AlienTypedPrelude.aU8ArrRefI (__xal_var_buf) ((__xal_var_i).toInt))).toNat)) else ((0 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_get_u8 outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_put_u8: unsupported parameter or return type
+def cose_checked_get_i64 (__xal_var_m : (_root_.Array _root_.Int64)) (__xal_var_i : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_i).toInt) >= ((0 : _root_.Int))))) && ((_root_.Decidable.decide (((__xal_var_i).toInt) < ((_root_.Int.ofNat (__xal_var_m).size))))))) then (((_root_.AlienTypedPrelude.aI64ArrRefI (__xal_var_m) ((__xal_var_i).toInt))).toInt) else (((-1) : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_get_i64 outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_put_i64: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_flag_set_p: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_meta_new: unsupported parameter or return type
+def cose_checked_cose_meta_rc (__xal_var_meta : (_root_.Array _root_.Int64)) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((_root_.Decidable.decide (((_root_.Int.ofNat (__xal_var_meta).size)) < ((14 : _root_.Int))))) then (((-1) : _root_.Int)) else (((_root_.CoseCheckedExtracted.AlienNative.cose_checked_get_i64 __xal_var_meta (_root_.Int64.ofInt ((0 : _root_.Int))))).toInt))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_cose_meta_rc outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_meta_write_lo: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_meta_write_hi: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_meta_fail: unsupported parameter or return type
+def cose_checked_cose_alg_bit (__xal_var_alg : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((let __xnt_sc : _root_.Int := (__xal_var_alg).toInt; (if ((__xnt_sc) == (-7)) then ((1 : _root_.Int)) else ((if ((__xnt_sc) == (-35)) then ((2 : _root_.Int)) else ((if ((__xnt_sc) == (-36)) then ((4 : _root_.Int)) else ((if ((__xnt_sc) == (-8)) then ((8 : _root_.Int)) else ((if ((__xnt_sc) == (-37)) then ((16 : _root_.Int)) else ((if ((__xnt_sc) == (-38)) then ((32 : _root_.Int)) else ((if ((__xnt_sc) == (-39)) then ((64 : _root_.Int)) else ((if ((__xnt_sc) == 5) then ((128 : _root_.Int)) else ((if ((__xnt_sc) == 6) then ((256 : _root_.Int)) else ((if ((__xnt_sc) == 7) then ((512 : _root_.Int)) else ((0 : _root_.Int))))))))))))))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_cose_alg_bit outside total auto-bridge fragment]
+
+def cose_checked_alg_to_idx (__xal_var_alg : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((let __xnt_sc : _root_.Int := (__xal_var_alg).toInt; (if ((__xnt_sc) == (-7)) then ((0 : _root_.Int)) else ((if ((__xnt_sc) == (-35)) then ((1 : _root_.Int)) else ((if ((__xnt_sc) == (-36)) then ((2 : _root_.Int)) else ((if ((__xnt_sc) == (-8)) then ((3 : _root_.Int)) else ((if ((__xnt_sc) == (-37)) then ((4 : _root_.Int)) else ((if ((__xnt_sc) == (-38)) then ((5 : _root_.Int)) else ((if ((__xnt_sc) == (-39)) then ((6 : _root_.Int)) else ((if ((__xnt_sc) == 5) then ((7 : _root_.Int)) else ((if ((__xnt_sc) == 6) then ((8 : _root_.Int)) else ((if ((__xnt_sc) == 7) then ((9 : _root_.Int)) else ((10 : _root_.Int))))))))))))))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_alg_to_idx outside total auto-bridge fragment]
+
+def cose_checked_idx_to_alg (__xal_var_idx : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((let __xnt_sc : _root_.Int := (__xal_var_idx).toInt; (if ((__xnt_sc) == 0) then (((-7) : _root_.Int)) else ((if ((__xnt_sc) == 1) then (((-35) : _root_.Int)) else ((if ((__xnt_sc) == 2) then (((-36) : _root_.Int)) else ((if ((__xnt_sc) == 3) then (((-8) : _root_.Int)) else ((if ((__xnt_sc) == 4) then (((-37) : _root_.Int)) else ((if ((__xnt_sc) == 5) then (((-38) : _root_.Int)) else ((if ((__xnt_sc) == 6) then (((-39) : _root_.Int)) else ((if ((__xnt_sc) == 7) then ((5 : _root_.Int)) else ((if ((__xnt_sc) == 8) then ((6 : _root_.Int)) else ((if ((__xnt_sc) == 9) then ((7 : _root_.Int)) else ((0 : _root_.Int))))))))))))))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_idx_to_alg outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_alg_allowed_p: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_alg_sig_len_ok_p: unsupported body expression or callee
+def cose_checked_read_be16 (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_p : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt (((((((_root_.CoseCheckedExtracted.AlienNative.cose_checked_get_u8 __xal_var_buf __xal_var_p)).toInt) * ((256 : _root_.Int)))) + (((_root_.CoseCheckedExtracted.AlienNative.cose_checked_get_u8 __xal_var_buf (_root_.Int64.ofInt ((((__xal_var_p).toInt) + ((1 : _root_.Int))))))).toInt))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_read_be16 outside total auto-bridge fragment]
+
+def cose_checked_read_be32 (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_p : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt (((((((((((_root_.CoseCheckedExtracted.AlienNative.cose_checked_get_u8 __xal_var_buf __xal_var_p)).toInt) * ((16777216 : _root_.Int)))) + (((((_root_.CoseCheckedExtracted.AlienNative.cose_checked_get_u8 __xal_var_buf (_root_.Int64.ofInt ((((__xal_var_p).toInt) + ((1 : _root_.Int))))))).toInt) * ((65536 : _root_.Int)))))) + (((((_root_.CoseCheckedExtracted.AlienNative.cose_checked_get_u8 __xal_var_buf (_root_.Int64.ofInt ((((__xal_var_p).toInt) + ((2 : _root_.Int))))))).toInt) * ((256 : _root_.Int)))))) + (((_root_.CoseCheckedExtracted.AlienNative.cose_checked_get_u8 __xal_var_buf (_root_.Int64.ofInt ((((__xal_var_p).toInt) + ((3 : _root_.Int))))))).toInt))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_read_be32 outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_utf8_cont_p: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_utf8_step: unsupported body expression or callee
+def cose_checked_pow2_small (__xal_var_k : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((let __xnt_sc : _root_.Int := (__xal_var_k).toInt; (if ((__xnt_sc) == 0) then ((1 : _root_.Int)) else ((if ((__xnt_sc) == 1) then ((2 : _root_.Int)) else ((if ((__xnt_sc) == 2) then ((4 : _root_.Int)) else ((if ((__xnt_sc) == 3) then ((8 : _root_.Int)) else ((if ((__xnt_sc) == 4) then ((16 : _root_.Int)) else ((if ((__xnt_sc) == 5) then ((32 : _root_.Int)) else ((if ((__xnt_sc) == 6) then ((64 : _root_.Int)) else ((if ((__xnt_sc) == 7) then ((128 : _root_.Int)) else ((if ((__xnt_sc) == 8) then ((256 : _root_.Int)) else ((if ((__xnt_sc) == 9) then ((512 : _root_.Int)) else ((if ((__xnt_sc) == 10) then ((1024 : _root_.Int)) else ((if ((__xnt_sc) == 11) then ((2048 : _root_.Int)) else ((if ((__xnt_sc) == 12) then ((4096 : _root_.Int)) else ((if ((__xnt_sc) == 13) then ((8192 : _root_.Int)) else ((if ((__xnt_sc) == 14) then ((16384 : _root_.Int)) else ((if ((__xnt_sc) == 15) then ((32768 : _root_.Int)) else ((if ((__xnt_sc) == 16) then ((65536 : _root_.Int)) else ((if ((__xnt_sc) == 17) then ((131072 : _root_.Int)) else ((if ((__xnt_sc) == 18) then ((262144 : _root_.Int)) else ((if ((__xnt_sc) == 19) then ((524288 : _root_.Int)) else ((if ((__xnt_sc) == 20) then ((1048576 : _root_.Int)) else ((if ((__xnt_sc) == 21) then ((2097152 : _root_.Int)) else ((if ((__xnt_sc) == 22) then ((4194304 : _root_.Int)) else ((if ((__xnt_sc) == 23) then ((8388608 : _root_.Int)) else ((16777216 : _root_.Int))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_pow2_small outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_float_canon_p: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cbor_head_next: unsupported body expression or callee
+def cose_checked_cbor_mt (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_pos : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((_root_.Int.fdiv (((_root_.CoseCheckedExtracted.AlienNative.cose_checked_get_u8 __xal_var_buf __xal_var_pos)).toInt) ((32 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_cbor_mt outside total auto-bridge fragment]
+
+def cose_checked_cbor_ai (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_pos : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((_root_.Int.fmod (((_root_.CoseCheckedExtracted.AlienNative.cose_checked_get_u8 __xal_var_buf __xal_var_pos)).toInt) ((32 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_cbor_ai outside total auto-bridge fragment]
+
+def cose_checked_cbor_arg_hi (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_pos : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((_root_.Decidable.decide ((((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_ai __xal_var_buf __xal_var_pos)).toInt) = ((27 : _root_.Int))))) then (((_root_.CoseCheckedExtracted.AlienNative.cose_checked_read_be32 __xal_var_buf (_root_.Int64.ofInt ((((__xal_var_pos).toInt) + ((1 : _root_.Int))))))).toInt) else ((0 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_cbor_arg_hi outside total auto-bridge fragment]
+
+def cose_checked_cbor_arg_lo (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_pos : _root_.Int64) : _root_.Int64 :=
+  let __xal_var_ai := (_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_ai __xal_var_buf __xal_var_pos); (if ((_root_.Decidable.decide (((__xal_var_ai).toInt) <= ((23 : _root_.Int))))) then (__xal_var_ai) else ((if ((_root_.Decidable.decide (((__xal_var_ai).toInt) = ((24 : _root_.Int))))) then ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_get_u8 __xal_var_buf (_root_.Int64.ofInt ((((__xal_var_pos).toInt) + ((1 : _root_.Int))))))) else ((if ((_root_.Decidable.decide (((__xal_var_ai).toInt) = ((25 : _root_.Int))))) then ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_read_be16 __xal_var_buf (_root_.Int64.ofInt ((((__xal_var_pos).toInt) + ((1 : _root_.Int))))))) else ((if ((_root_.Decidable.decide (((__xal_var_ai).toInt) = ((26 : _root_.Int))))) then ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_read_be32 __xal_var_buf (_root_.Int64.ofInt ((((__xal_var_pos).toInt) + ((1 : _root_.Int))))))) else ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_read_be32 __xal_var_buf (_root_.Int64.ofInt ((((__xal_var_pos).toInt) + ((5 : _root_.Int))))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_cbor_arg_lo outside total auto-bridge fragment]
+
+def cose_checked_pack_st (__xal_var_rem : _root_.Int64) (__xal_var_cks : _root_.Int64) (__xal_var_kind : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((((((((__xal_var_rem).toInt) * ((16777218 : _root_.Int)))) + ((((__xal_var_cks).toInt) + ((1 : _root_.Int)))))) * ((4 : _root_.Int)))) + ((__xal_var_kind).toInt))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_pack_st outside total auto-bridge fragment]
+
+def cose_checked_st_kind (__xal_var_st : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((_root_.Int.fmod ((__xal_var_st).toInt) ((4 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_st_kind outside total auto-bridge fragment]
+
+def cose_checked_st_cks (__xal_var_st : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((_root_.Int.fmod ((_root_.Int.fdiv ((__xal_var_st).toInt) ((4 : _root_.Int)))) ((16777218 : _root_.Int)))) - ((1 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_st_cks outside total auto-bridge fragment]
+
+def cose_checked_st_rem (__xal_var_st : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((_root_.Int.fdiv ((_root_.Int.fdiv ((__xal_var_st).toInt) ((4 : _root_.Int)))) ((16777218 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_st_rem outside total auto-bridge fragment]
+
+def cose_checked_pack_pk (__xal_var_pks : _root_.Int64) (__xal_var_pke : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((((((__xal_var_pks).toInt) + ((1 : _root_.Int)))) * ((16777218 : _root_.Int)))) + ((((__xal_var_pke).toInt) + ((1 : _root_.Int)))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_pack_pk outside total auto-bridge fragment]
+
+def cose_checked_pk_ks (__xal_var_pk : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((_root_.Int.fdiv ((__xal_var_pk).toInt) ((16777218 : _root_.Int)))) - ((1 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_pk_ks outside total auto-bridge fragment]
+
+def cose_checked_pk_ke (__xal_var_pk : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((_root_.Int.fmod ((__xal_var_pk).toInt) ((16777218 : _root_.Int)))) - ((1 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_pk_ke outside total auto-bridge fragment]
+
+def cose_checked_cbor_det_push_st (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_base : _root_.Int64) (__xal_var_pos : _root_.Int64) (__xal_var_npos : _root_.Int64) : _root_.Int64 :=
+  ((fun __xal_var_mt __xal_var_lo => (if ((_root_.Decidable.decide (((__xal_var_mt).toInt) = ((4 : _root_.Int))))) then ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_pack_st __xal_var_lo (_root_.Int64.ofInt (((-1) : _root_.Int))) (_root_.Int64.ofInt ((0 : _root_.Int))))) else ((if ((_root_.Decidable.decide (((__xal_var_mt).toInt) = ((5 : _root_.Int))))) then ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_pack_st __xal_var_lo (_root_.Int64.ofInt ((((__xal_var_npos).toInt) - ((__xal_var_base).toInt)))) (_root_.Int64.ofInt ((1 : _root_.Int))))) else ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_pack_st (_root_.Int64.ofInt ((1 : _root_.Int))) (_root_.Int64.ofInt (((-1) : _root_.Int))) (_root_.Int64.ofInt ((3 : _root_.Int))))))))) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_mt __xal_var_buf __xal_var_pos)) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_arg_lo __xal_var_buf __xal_var_pos)))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_cbor_det_push_st outside total auto-bridge fragment]
+
+def cose_checked_cbor_det_push_pk (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_pos : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((_root_.Decidable.decide ((((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_mt __xal_var_buf __xal_var_pos)).toInt) = ((5 : _root_.Int))))) then (((_root_.CoseCheckedExtracted.AlienNative.cose_checked_pack_pk (_root_.Int64.ofInt (((-1) : _root_.Int))) (_root_.Int64.ofInt (((-1) : _root_.Int))))).toInt) else ((0 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_cbor_det_push_pk outside total auto-bridge fragment]
+
+def cose_checked_hdr_known_label (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_pos : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt (((fun __xal_var_mt __xal_var_hi __xal_var_lo => (if ((((_root_.Decidable.decide (((__xal_var_mt).toInt) = ((0 : _root_.Int))))) && (((_root_.Decidable.decide (((__xal_var_hi).toInt) = ((0 : _root_.Int))))) && (((_root_.Decidable.decide (((__xal_var_lo).toInt) >= ((1 : _root_.Int))))) && ((_root_.Decidable.decide (((__xal_var_lo).toInt) <= ((4 : _root_.Int))))))))) then ((__xal_var_lo).toInt) else ((0 : _root_.Int)))) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_mt __xal_var_buf __xal_var_pos)) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_arg_hi __xal_var_buf __xal_var_pos)) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_arg_lo __xal_var_buf __xal_var_pos)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_hdr_known_label outside total auto-bridge fragment]
+
+def cose_checked_crit_label_bit (__xal_var_lo : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((let __xnt_sc : _root_.Int := (__xal_var_lo).toInt; (if ((__xnt_sc) == 1) then ((1 : _root_.Int)) else ((if ((__xnt_sc) == 3) then ((2 : _root_.Int)) else ((if ((__xnt_sc) == 4) then ((4 : _root_.Int)) else ((0 : _root_.Int))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_crit_label_bit outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_crit_bit_set_p: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_crit_elem_step: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_validate_kid_val: unsupported body expression or callee
+def cose_checked_crit_subset_p (__xal_var_crit_45_mask : _root_.Int64) (__xal_var_seen_45_mask : _root_.Int64) : _root_.Bool :=
+  (((((_root_.Decidable.decide (((_root_.Int.fmod ((__xal_var_crit_45_mask).toInt) ((2 : _root_.Int)))) = ((0 : _root_.Int))))) || ((_root_.Decidable.decide (((_root_.Int.fmod ((__xal_var_seen_45_mask).toInt) ((2 : _root_.Int)))) = ((1 : _root_.Int))))))) && (((((_root_.Decidable.decide (((_root_.Int.fmod ((_root_.Int.fdiv ((__xal_var_crit_45_mask).toInt) ((2 : _root_.Int)))) ((2 : _root_.Int)))) = ((0 : _root_.Int))))) || ((_root_.Decidable.decide (((_root_.Int.fmod ((_root_.Int.fdiv ((__xal_var_seen_45_mask).toInt) ((2 : _root_.Int)))) ((2 : _root_.Int)))) = ((1 : _root_.Int))))))) && ((((_root_.Decidable.decide (((_root_.Int.fmod ((_root_.Int.fdiv ((__xal_var_crit_45_mask).toInt) ((4 : _root_.Int)))) ((2 : _root_.Int)))) = ((0 : _root_.Int))))) || ((_root_.Decidable.decide (((_root_.Int.fmod ((_root_.Int.fdiv ((__xal_var_seen_45_mask).toInt) ((4 : _root_.Int)))) ((2 : _root_.Int)))) = ((1 : _root_.Int)))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_crit_subset_p outside total auto-bridge fragment]
+
+def cose_checked_decode_alg_int (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_pos : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt (((fun __xal_var_mt __xal_var_hi __xal_var_lo => (if ((((_root_.Decidable.decide (((__xal_var_hi).toInt) > ((0 : _root_.Int))))) || ((_root_.Decidable.decide (((__xal_var_lo).toInt) > ((1000000 : _root_.Int))))))) then ((0 : _root_.Int)) else ((if ((_root_.Decidable.decide (((__xal_var_mt).toInt) = ((0 : _root_.Int))))) then ((__xal_var_lo).toInt) else (((((-1) : _root_.Int)) - ((__xal_var_lo).toInt))))))) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_mt __xal_var_buf __xal_var_pos)) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_arg_hi __xal_var_buf __xal_var_pos)) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_arg_lo __xal_var_buf __xal_var_pos)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_decode_alg_int outside total auto-bridge fragment]
+
+def cose_checked_pack_prot_res (__xal_var_kid_45_rel : _root_.Int64) (__xal_var_kid_45_len : _root_.Int64) (__xal_var_seen : _root_.Int64) (__xal_var_alg_45_idx : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((((((((((((((__xal_var_kid_45_rel).toInt) + ((1 : _root_.Int)))) * ((66 : _root_.Int)))) + ((((__xal_var_kid_45_len).toInt) + ((1 : _root_.Int)))))) * ((8 : _root_.Int)))) + ((__xal_var_seen).toInt))) * ((16 : _root_.Int)))) + ((__xal_var_alg_45_idx).toInt))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_pack_prot_res outside total auto-bridge fragment]
+
+def cose_checked_prot_res_alg (__xal_var_pr : _root_.Int64) : _root_.Int64 :=
+  (_root_.CoseCheckedExtracted.AlienNative.cose_checked_idx_to_alg (_root_.Int64.ofInt ((_root_.Int.fmod ((__xal_var_pr).toInt) ((16 : _root_.Int))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_prot_res_alg outside total auto-bridge fragment]
+
+def cose_checked_prot_res_seen (__xal_var_pr : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((_root_.Int.fmod ((_root_.Int.fdiv ((__xal_var_pr).toInt) ((16 : _root_.Int)))) ((8 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_prot_res_seen outside total auto-bridge fragment]
+
+def cose_checked_prot_res_kid_len (__xal_var_pr : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((_root_.Int.fmod ((_root_.Int.fdiv ((__xal_var_pr).toInt) ((128 : _root_.Int)))) ((66 : _root_.Int)))) - ((1 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_prot_res_kid_len outside total auto-bridge fragment]
+
+def cose_checked_prot_res_kid_rel (__xal_var_pr : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((_root_.Int.fdiv ((_root_.Int.fdiv ((__xal_var_pr).toInt) ((128 : _root_.Int)))) ((66 : _root_.Int)))) - ((1 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_prot_res_kid_rel outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_parse_prot_finish: unsupported body expression or callee
+def cose_checked_pack_pstep (__xal_var_npos_45_rel : _root_.Int64) (__xal_var_kstep : _root_.Int64) (__xal_var_cmask : _root_.Int64) (__xal_var_seen : _root_.Int64) (__xal_var_aidx : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((((((((((((((((__xal_var_npos_45_rel).toInt) * ((65 : _root_.Int)))) + ((__xal_var_kstep).toInt))) * ((8 : _root_.Int)))) + ((__xal_var_cmask).toInt))) * ((8 : _root_.Int)))) + ((__xal_var_seen).toInt))) * ((16 : _root_.Int)))) + ((__xal_var_aidx).toInt))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_pack_pstep outside total auto-bridge fragment]
+
+def cose_checked_pack_unprot_res (__xal_var_uend_45_rel : _root_.Int64) (__xal_var_ukrel : _root_.Int64) (__xal_var_uklen : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((((((((__xal_var_uend_45_rel).toInt) * ((16777218 : _root_.Int)))) + ((((__xal_var_ukrel).toInt) + ((1 : _root_.Int)))))) * ((66 : _root_.Int)))) + ((((__xal_var_uklen).toInt) + ((1 : _root_.Int)))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_pack_unprot_res outside total auto-bridge fragment]
+
+def cose_checked_unprot_res_kid_len (__xal_var_ur : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((_root_.Int.fmod ((__xal_var_ur).toInt) ((66 : _root_.Int)))) - ((1 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_unprot_res_kid_len outside total auto-bridge fragment]
+
+def cose_checked_unprot_res_kid_rel (__xal_var_ur : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((_root_.Int.fmod ((_root_.Int.fdiv ((__xal_var_ur).toInt) ((66 : _root_.Int)))) ((16777218 : _root_.Int)))) - ((1 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_unprot_res_kid_rel outside total auto-bridge fragment]
+
+def cose_checked_unprot_res_end_rel (__xal_var_ur : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((_root_.Int.fdiv ((_root_.Int.fdiv ((__xal_var_ur).toInt) ((66 : _root_.Int)))) ((16777218 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_unprot_res_end_rel outside total auto-bridge fragment]
+
+def cose_checked_cbor_uint_head_size (__xal_var_v : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_v).toInt) < ((0 : _root_.Int))))) || ((_root_.Decidable.decide (((__xal_var_v).toInt) > ((16777216 : _root_.Int))))))) then (((-14) : _root_.Int)) else ((if ((_root_.Decidable.decide (((__xal_var_v).toInt) < ((24 : _root_.Int))))) then ((1 : _root_.Int)) else ((if ((_root_.Decidable.decide (((__xal_var_v).toInt) < ((256 : _root_.Int))))) then ((2 : _root_.Int)) else ((if ((_root_.Decidable.decide (((__xal_var_v).toInt) < ((65536 : _root_.Int))))) then ((3 : _root_.Int)) else ((5 : _root_.Int)))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_cbor_uint_head_size outside total auto-bridge fragment]
+
+def cose_checked_cbor_bstr_size (__xal_var_slen : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt (let __xal_var_hs := (_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_uint_head_size __xal_var_slen); (if ((_root_.Decidable.decide (((__xal_var_hs).toInt) < ((0 : _root_.Int))))) then (((-14) : _root_.Int)) else ((((__xal_var_hs).toInt) + ((__xal_var_slen).toInt))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_cbor_bstr_size outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_write_be16: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_write_be32: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_write_cbor_head: unsupported parameter or return type
+def cose_checked_cose_encode_sig_structure_size (__xal_var_prot_45_len : _root_.Int64) (__xal_var_aad_45_len : _root_.Int64) (__xal_var_pay_45_len : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt (((fun __xal_var_ps __xal_var_as __xal_var_ys => (if ((((_root_.Decidable.decide (((__xal_var_ps).toInt) < ((0 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_as).toInt) < ((0 : _root_.Int))))) || ((_root_.Decidable.decide (((__xal_var_ys).toInt) < ((0 : _root_.Int)))))))) then (((-14) : _root_.Int)) else ((((12 : _root_.Int)) + ((((((__xal_var_ps).toInt) + ((__xal_var_as).toInt))) + ((__xal_var_ys).toInt))))))) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_bstr_size __xal_var_prot_45_len)) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_bstr_size __xal_var_aad_45_len)) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_bstr_size __xal_var_pay_45_len)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_cose_encode_sig_structure_size outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_write_sig1_prefix: unsupported parameter or return type
+def cose_checked_cose_encode_mac_structure_size (__xal_var_prot_45_len : _root_.Int64) (__xal_var_aad_45_len : _root_.Int64) (__xal_var_pay_45_len : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt (((fun __xal_var_ps __xal_var_as __xal_var_ys => (if ((((_root_.Decidable.decide (((__xal_var_ps).toInt) < ((0 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_as).toInt) < ((0 : _root_.Int))))) || ((_root_.Decidable.decide (((__xal_var_ys).toInt) < ((0 : _root_.Int)))))))) then (((-14) : _root_.Int)) else ((((6 : _root_.Int)) + ((((((__xal_var_ps).toInt) + ((__xal_var_as).toInt))) + ((__xal_var_ys).toInt))))))) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_bstr_size __xal_var_prot_45_len)) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_bstr_size __xal_var_aad_45_len)) ((_root_.CoseCheckedExtracted.AlienNative.cose_checked_cbor_bstr_size __xal_var_pay_45_len)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_cose_encode_mac_structure_size outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_write_mac0_prefix: unsupported parameter or return type
+def cose_checked_sign1_prot_bstr_size (__xal_var_alg : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((let __xnt_sc : _root_.Int := (__xal_var_alg).toInt; (if ((__xnt_sc) == (-7)) then ((4 : _root_.Int)) else ((if ((__xnt_sc) == (-8)) then ((4 : _root_.Int)) else ((if ((__xnt_sc) == (-35)) then ((5 : _root_.Int)) else ((if ((__xnt_sc) == (-36)) then ((5 : _root_.Int)) else ((if ((__xnt_sc) == (-37)) then ((5 : _root_.Int)) else ((if ((__xnt_sc) == (-38)) then ((5 : _root_.Int)) else ((if ((__xnt_sc) == (-39)) then ((5 : _root_.Int)) else (((-14) : _root_.Int))))))))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_sign1_prot_bstr_size outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_write_sign1_prot: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_encode_sign1_size: unsupported body expression or callee
+def cose_checked_mac0_prot_bstr_size (__xal_var_alg : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((let __xnt_sc : _root_.Int := (__xal_var_alg).toInt; (if ((__xnt_sc) == 5) then ((4 : _root_.Int)) else ((if ((__xnt_sc) == 6) then ((4 : _root_.Int)) else ((if ((__xnt_sc) == 7) then ((4 : _root_.Int)) else (((-14) : _root_.Int))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: cose_checked_mac0_prot_bstr_size outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_write_mac0_prot: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_encode_mac0_size: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_utf8_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_utf8_valid_p: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_printable_ascii_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_bytes_cmp_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_bytes_cmp: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_bytes_lt_p: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cbor_det_leaf_end: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cbor_det_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cbor_skip_det_item: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_parse_hdr_key_end: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_crit_elems_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_validate_crit_val: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_validate_ctype_val: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_parse_prot_step: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_parse_prot_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_headers_disjoint_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_parse_unprot_step: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_parse_unprot_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cwt_map_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_copy_u8_span: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_validate_prot_bucket: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_headers_disjoint_p: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_validate_unprot_bucket: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_validate_cwt_payload: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_finish_pay_and_sig: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_validate_cose_body: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_validate_cose_into: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_validate_sign1_into: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_validate_sign1: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_sign1_valid_p: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_validate_mac0_into: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_validate_mac0: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_mac0_valid_p: unsupported body expression or callee
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_write_cbor_bstr: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_encode_sig_structure_into: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_encode_mac_structure_into: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_encode_sign1_into: unsupported parameter or return type
+-- [alien-lean --typed] omitted CoseCheckedExtracted.AlienNative.cose_checked_cose_encode_mac0_into: unsupported parameter or return type
+end AlienNative
+
+-- Axiom audits of emitted AlienNative bridge theorems
+#print axioms AlienNative.cose_checked_check_span_aval_bridge
 
 end CoseCheckedExtracted

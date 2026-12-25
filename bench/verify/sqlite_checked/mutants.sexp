@@ -5,6 +5,7 @@
   (roots-module "SqliteCheckedExtracted")
   (extracted-mod "SqliteCheckedExtracted")
   (proof-file "bench/verify/sqlite_checked/SqliteCheckedProof.lean")
+  (extract-args ("--import-prelude" "--typed"))
   (mutants (
     ("S01_flags_allow_16" "sqlite_flags_valid_iff_universal" "(and (>= flags 0) (<= flags 15))" "(and (>= flags 0) (<= flags 16))")
     ("S02_flags_reject_0" "sqlite_flags_valid_iff_universal" "(and (>= flags 0) (<= flags 15))" "(and (>= flags 1) (<= flags 15))")

@@ -201,8 +201,10 @@
     (or (and (>= b 48) (<= b 57))
         (and (>= b 65) (<= b 90))
         (and (>= b 97) (<= b 122))
-        (= b 32) (= b 39) (= b 40) (= b 41) (= b 43) (= b 44)
-        (= b 45) (= b 46) (= b 47) (= b 58) (= b 61) (= b 63) (= b 95)))
+        (= b 32)
+        (and (>= b 39) (<= b 41))
+        (and (>= b 43) (<= b 47))
+        (= b 58) (= b 61) (= b 63) (= b 95)))
 
   ;; Unified byte-class predicate for `scan-while-loop` (0=bchar, 1=name-safe, 2=ows,
   ;; 3=tchar, 4=hdr-val-ok, 5=not-semicolon).

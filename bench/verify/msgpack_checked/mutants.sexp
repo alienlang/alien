@@ -5,6 +5,7 @@
   (roots-module "MsgpackCheckedExtracted")
   (extracted-mod "MsgpackCheckedExtracted")
   (proof-file "bench/verify/msgpack_checked/MsgpackCheckedProof.lean")
+  (extract-args ("--import-prelude" "--typed"))
   (mutants (
     ("M01_flags_valid_upper_8" "msgpack_flags_exact" "(and (>= flags 0) (<= flags 7))" "(and (>= flags 0) (<= flags 8))")
     ("M02_f32_nan_exp_254" "msgpack_f32_nan_exact" "(and (= e 255) (> m 0))" "(and (= e 254) (> m 0))")
