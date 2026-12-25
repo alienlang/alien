@@ -587,6 +587,38 @@
          (dyn (xa-gtyp-eff-tp-drain st dyn0)))
     (if (null wlim) w (cdr dyn))))
 
+;; Marks an accessor `?xacc:`: only `struct`/`data` expansion can name a parameter `__xa_sx`.
+(def- xa-xif-mark-acc (rawparams name mod)
+  (let ((tt (xa-cmod-typtbl mod)))
+    (if (and tt (pairp rawparams) (pairp (car rawparams)) (eq (car (car rawparams)) '__xa_sx))
+      (xa-cmod-set-typtbl mod
+        (list (car tt) (xa-sb-put (cat " ?xacc:" name) t (car (cdr tt)))))
+      mod)))
+
+;; True when `hn` only stores or reads fields: a marked accessor, or a constructor of a `data`
+;; type its imported stub returns (`ret`). Such an operation has no body that needs a re-check.
+(def- xa-gtyp-imported-op-p (hn ret st0)
+  (or (xa-sb-has-p (cat " ?xacc:" hn) st0)
+    (let ((tm (if (pairp ret) (xa-sb-get-val (cat " ?typmeta:" (str (car ret))) st0) nil)))
+      (and (not (null (nth 3 tm))) (not (null (assoc hn (nth 2 tm))))))))
+
+;; Records for a bodiless `data` operation what probing its body would prove: a parameter no
+;; argument mentions is bottom (`(res/Err e)` holds no `ok`); bottom arguments stay bottom.
+(def xa-gtyp-imported-op-flags (hn rawps rawret funs st0 grtbl)
+  (if (or (not (null (nth 3 (if (null funs) nil (get funs hn)))))
+        (not (xa-gtyp-imported-op-p hn rawret st0)))
+    grtbl
+    (let* ((tps (xa-sb-get-val (cat " ?gfntp:" hn) st0))
+           (bot (xa-gtyp-unmentioned-tps tps (xa-umac-all-syms-loop (list rawps) nil) nil)))
+      (xa-sb-put (cat " ?bot:" hn) bot (xa-sb-put (cat " ?pres:" hn) tps grtbl)))))
+
+;; The type parameters of `tps` that `syms` does not spell.
+(def- xa-gtyp-unmentioned-tps (tps syms acc)
+  (if (null tps)
+    acc
+    (xa-gtyp-unmentioned-tps (cdr tps) syms
+      (if (member (car tps) syms) acc (cons (car tps) acc)))))
+
 ;; At an instantiation `tmap` of generic module function `hn` with type parameters `tps`, re-checks the body
 ;; (`xa-gtyp-eff-tp-recheck`) for the parameters a value can flow back through (`xa-gtyp-tp-out-filter`) that the
 ;; instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), and for every parameter it binds to a type owing a
@@ -606,6 +638,7 @@
            (frec (if (null funs) nil (get funs hn))))
       (cond
         ((and (null bound) (null nbound)) dyn)
+        ((and (null (nth 3 frec)) (xa-gtyp-imported-op-p hn (cdr ghit) st0)) dyn)
         ((or (null frec) (null (nth 3 frec)))
          (error
            (cat (xa-cat5 "Capability error in " (vec-ref state 0) ": generic " hn " is defined in a separately compiled unit, so its body cannot be re-checked for the ") "effect-carrying instantiation of its type parameters; compile the units together")))

@@ -1043,7 +1043,8 @@
                      (xa-gtyp-eff-subst-one (xa-gtyp-fn-cap-eff hn st0) fneff emap 'subst nil) state))))
     (cond
       ((not (null rawret))
-       (let* ((rtmap (xa-gtyp-call-ret-tmap hn tmap1 iptypes av (car dyn2) grtbl))
+       (let* ((flags (xa-gtyp-imported-op-flags hn rawps rawret (vec-ref state 1) st0 grtbl))
+              (rtmap (xa-gtyp-call-ret-tmap hn tmap1 iptypes av (car dyn2) flags))
               (iret0 (xa-gtyp-raw-eval rawret rtmap st0 nil))
               (iret (if (null fneff) iret0 (xa-gtyp-rw-eff-eval iret0 fneff emap 'substt nil)))
               (r0 (if (null rtmap) iret (xa-gtyp-resolve-eval iret (car dyn2) nil))))

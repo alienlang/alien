@@ -1097,10 +1097,17 @@
     (let ((key (car keys)))
       (xa-xao-pre-type-entries (cdr keys) types (xa-cl2 key (cdr (xa-avl-get key types)) acc)))))
 
+;; Desugar newtypes per unit: module export checks know the carrier struct, not `newtype`.
+(def- xa-xao-nt-units (units acc)
+  (if (null units)
+    (reverse acc)
+    (xa-xao-nt-units (cdr units) (cons (xa-nt-desugar-forms (car units)) acc))))
+
 ;; Include the outer type and module headers in the prelude so consumers use the same struct field syntax and cross-unit
 ;; imports as prelude extraction; `hdr-p` keeps them even when no unit exports a macro (header-only: zero synthetic bindings).
-(def- xa-xao-macro-prelude (units hdr-p) !jit
-  (let* ((outer-types (xa-xao-prescan-types units nil))
+(def- xa-xao-macro-prelude (units0 hdr-p) !jit
+  (let* ((units (xa-xao-nt-units units0 nil))
+         (outer-types (xa-xao-prescan-types units nil))
          (outer-mods (xa-xao-prescan-mods units nil nil))
          (items0 (xa-xao-macro-prelude-with-types units outer-types outer-mods))
          (items1 (if (and (or items0 hdr-p) outer-mods)
@@ -1302,7 +1309,7 @@
 ;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude, checking per-wave and
 ;; post-wave trait collisions against all active macros and unqualified imports; returns `(forms mac-names imp-names privmap ifm)`.
 (def xa-xao-expand-unit-core (unit-forms prelude-items unit-idx-str) (!jit !try)
-  (let* ((uforms (xa-norm-vec-lits unit-forms))
+  (let* ((uforms (xa-norm-vec-lits (xa-nt-desugar-forms unit-forms)))
          (prelude (xa-norm-vec-lits prelude-items))
          (_chk1 (xa-check-no-internal-syms-only uforms))
          (_chk2 (xa-check-no-internal-syms-only prelude))
