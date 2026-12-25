@@ -516,23 +516,21 @@
            (p (u64+ (u64-and w m) (u64-and (u64-shr w 8) m))))
       (u64->fx (u64-and (u64-shr (u64* p (u64 281479271743489)) 48) 65535))))
 
-  ;; @opt-hot Unsigned byte sum over an exact 32-byte-aligned 512-byte TAR header block using multiply-free 2x16-bit lane SWAR.
-  ;; Returns packed two-lane fixnum (lo16 + (hi16 << 32)); caller folds with (+ (& u 65535) (>> u 32)).
-  (def- sum-u8-512 ((s str) (i i64) (end i64) (acc i64)) -> i64
+  ;; @opt-hot Unsigned byte sum over an exact 32-byte-aligned 512-byte TAR header block using multiply-free 4x16-bit lane SWAR.
+  ;; Accumulates 4x16-bit lanes in unboxed u64 (max 16*8*255=32640 < 65535 -> 0 overflow) and folds once at exit.
+  (def- sum-u8-512 ((s str) (i i64) (end i64) (acc int)) -> i64
     (if (fx>= i end)
-      acc
+      (let ((p2 (u64+ (u64-and acc 281470681808895) (u64-and (u64-shr acc 16) 281470681808895))))
+        (u64->fx (u64-and (u64+ p2 (u64-shr p2 32)) 131071)))
       (let ((w0 (bytes-u64-at s i)) (w1 (bytes-u64-at s (fx+ i 8)))
             (w2 (bytes-u64-at s (fx+ i 16))) (w3 (bytes-u64-at s (fx+ i 24))))
         (if (u64= (u64-or (u64-or w0 w1) (u64-or w2 w3)) 0)
           (sum-u8-512 s (fx+ i 32) end acc)
-          (let* ((m (u64 71777214294589695))
-                 (ev (u64+ (u64+ (u64-and w0 m) (u64-and w1 m)) (u64+ (u64-and w2 m) (u64-and w3 m))))
-                 (od (u64+ (u64+ (u64-and (u64-shr w0 8) m) (u64-and (u64-shr w1 8) m))
-                           (u64+ (u64-and (u64-shr w2 8) m) (u64-and (u64-shr w3 8) m))))
-                 (s4 (u64+ ev od))
-                 (m2 (u64 281470681808895))
-                 (p2 (u64->fx (u64+ (u64-and s4 m2) (u64-and (u64-shr s4 16) m2)))))
-            (sum-u8-512 s (fx+ i 32) end (fx+ acc p2)))))))
+          (let* ((ev (u64+ (u64+ (u64-and w0 71777214294589695) (u64-and w1 71777214294589695))
+                           (u64+ (u64-and w2 71777214294589695) (u64-and w3 71777214294589695))))
+                 (od (u64+ (u64+ (u64-and (u64-shr w0 8) 71777214294589695) (u64-and (u64-shr w1 8) 71777214294589695))
+                           (u64+ (u64-and (u64-shr w2 8) 71777214294589695) (u64-and (u64-shr w3 8) 71777214294589695)))))
+            (sum-u8-512 s (fx+ i 32) end (u64+ acc (u64+ ev od))))))))
 
   ;; Sums unsigned bytes of s[0..n) for 8 <= n <= 32 without loops or BCE prologue (overlapping-shift SWAR).
   (def- sum-u8-name32 ((s str) (n i64)) -> i64
@@ -578,26 +576,26 @@
            (nsum (cond ((fx< nlen 8) (sum-u8-short name 0 nlen 0))
                        ((fx<= nlen 32) (sum-u8-name32 name nlen))
                        (t (sum-u8-loop name 0 nlen 0))))
-           (small (fx< size 2097152))
            ((s0 !strbuf) (strbuf-push-str! sb name))
-           ((s1 !strbuf) (strbuf-push-slice! s0 (tar-pad-mode-block) nlen (if small 128 124)))
+           ((s1 !strbuf) (strbuf-push-slice! s0 (tar-pad-mode-block) nlen (if (fx< size 2097152) 128 124)))
            (d0 (fxand size 7)) (d1 (fxand (fxshr size 3) 7)) (d2 (fxand (fxshr size 6) 7))
            (d3 (fxand (fxshr size 9) 7)) (d4 (fxand (fxshr size 12) 7))
            (d5 (fxand (fxshr size 15) 7)) (d6 (fxand (fxshr size 18) 7))
-           (sz-sum (fx+ (fx+ (fx+ d0 d1) (fx+ d2 d3)) (fx+ d4 (fx+ d5 d6))))
-           (chk (if small (fx+ (fx+ 3709 nsum) sz-sum) (fx+ (fx+ 3181 nsum) (sum-octal11 size))))
+           (chk (if (fx< size 2097152)
+                  (fx+ (fx+ 3709 nsum) (fx+ (fx+ (fx+ d0 d1) (fx+ d2 d3)) (fx+ d4 (fx+ d5 d6))))
+                  (fx+ (fx+ 3181 nsum) (sum-octal11 size))))
            ((s2 !strbuf)
-            (if small
+            (if (fx< size 2097152)
               (strbuf-push-u64! s1
                 (fxor 13563782407139376
                       (fxor d6 (fxor (fxshl d5 8) (fxor (fxshl d4 16)
                             (fxor (fxshl d3 24) (fxor (fxshl d2 32)
                                   (fxor (fxshl d1 40) (fxshl d0 48)))))))))
               (push-octal11-nul! s1 size)))
-           ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u64! s2 (u64 3472328296227680304)) 3158064))
+           ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u64! s2 (u64-or (u64-shl 808464432 32) 808464432)) 3158064))
            (cw0 (pack-oct4 chk 15 12 9 6))
            (cw1 (fxor 536883248 (fxor (fxand (fxshr chk 3) 7) (fxshl (fxand chk 7) 8)))))
-      (strbuf-push-str! (strbuf-push-u64! s3 (u64-or (u64 cw0) (u64-shl (u64 cw1) 32))) (tar-tail-block 48))))
+      (strbuf-push-str! (strbuf-push-u64! s3 (u64-or cw0 (u64-shl cw1 32))) (tar-tail-block 48))))
 
   ;; Appends a 512-byte POSIX USTAR header block with computed octal checksum directly onto sb.
   ;; Uses inline u64 mode/uid/gid stores, zero-mtime shortcut, and one 356-byte tail copy when prefix is empty.
@@ -810,25 +808,26 @@
          (octal-word7 (u64->fx (u64-and w (u64 72057594037927935)))))
         (t -1))))
 
-  ;; @opt-hot Fast zero-alloc 12-byte TAR octal parser (zero-hi shortcut + unboxed u64 3-step SWAR reduction); returns -1 for fallback.
+  ;; @opt-hot Fast zero-alloc 12-byte TAR octal parser (all-zero + zero-hi shortcuts + unboxed u64 3-step SWAR); returns -1 on fallback.
   (def- tar-oct12-fast ((raw str) (off i64)) -> i64
     (let ((w0 (bytes-u64-at raw off))
           (w1 (bytes-u32-at raw (fx+ off 8))))
-      (if (not (fx= (fxand w1 3757635832) 3158064))
-        -1
-        (let ((lo (fxor (fxshl (fxand w1 7) 6)
-                        (fxor (fxshl (fxand (fxshr w1 8) 7) 3) (fxand (fxshr w1 16) 7)))))
-          (cond
-            ((u64= w0 (u64 3472328296227680304)) lo)
-            ((u64= (u64-and w0 (u64 17940362863843014904)) (u64 3472328296227680304))
-             (let* ((x (u64-and w0 (u64 506381209866536711)))
-                    (m1 (u64 1970354902204423))
-                    (a (u64-or (u64-shl (u64-and x m1) 3) (u64-and (u64-shr x 8) m1)))
-                    (m2 (u64 270582939711))
-                    (b (u64-or (u64-shl (u64-and a m2) 6) (u64-and (u64-shr a 16) m2)))
-                    (hi (u64->fx (u64-and (u64-or (u64-shl (u64-and b 4095) 12) (u64-shr b 32)) 16777215))))
-               (fxor (fxshl hi 9) lo)))
-            (t -1))))))
+      (cond
+        ((and (fx= w1 3158064) (u64= w0 (u64-or (u64-shl 808464432 32) 808464432))) 0)
+        ((not (fx= (fxand w1 3757635832) 3158064)) -1)
+        (t
+         (let ((lo (fxor (fxshl (fxand w1 7) 6)
+                         (fxor (fxshl (fxand (fxshr w1 8) 7) 3) (fxand (fxshr w1 16) 7)))))
+           (cond
+             ((u64= w0 (u64-or (u64-shl 808464432 32) 808464432)) lo)
+             ((u64= (u64-and w0 (u64-or (u64-shl 4177066232 32) 4177066232))
+                    (u64-or (u64-shl 808464432 32) 808464432))
+              (let* ((x (u64-and w0 506381209866536711))
+                     (a (u64-or (u64-shl (u64-and x 1970354902204423) 3) (u64-and (u64-shr x 8) 1970354902204423)))
+                     (b (u64-or (u64-shl (u64-and a 270582939711) 6) (u64-and (u64-shr a 16) 270582939711)))
+                     (hi (u64->fx (u64-and (u64-or (u64-shl (u64-and b 4095) 12) (u64-shr b 32)) 16777215))))
+                (fxor (fxshl hi 9) lo)))
+             (t -1)))))))
 
   ;; Verifies a 512-byte TAR header octal checksum against both unsigned and signed byte sums (fallback path).
   (def- tar-check-chksum ((raw str) (pos i64)) -> (res/Result bool str)
@@ -836,8 +835,7 @@
       ((res/Err _e) (res/Err "archive: tar invalid checksum field"))
       ((res/Ok stored)
        (let* ((w (bytes-u64-at raw (fx+ pos 148)))
-              (u2 (sum-u8-512 raw pos (fx+ pos 512) 0))
-              (usum (fx+ (fx- (fx+ (fxand u2 65535) (fxshr u2 32)) (sum-u8-word w)) 256)))
+              (usum (fx+ (fx- (sum-u8-512 raw pos (fx+ pos 512) 0) (sum-u8-word w)) 256)))
          (if (or (fx= stored usum)
                  (fx= stored (fx+ 256 (fx+ (sum-i8-loop raw pos (fx+ pos 148) 0)
                                            (sum-i8-loop raw (fx+ pos 156) (fx+ pos 512) 0)))))
@@ -856,8 +854,7 @@
                                                          (u64-shr a 32)))
                                          262143)))
                (dsum (u64->fx (u64-and (u64-shr (u64* x (u64 1103823438081)) 40) 63)))
-               (u2 (sum-u8-512 raw pos (fx+ pos 512) 0))
-               (usum (fx- (fx- (fx+ (fxand u2 65535) (fxshr u2 32)) 64) dsum)))
+               (usum (fx- (fx- (sum-u8-512 raw pos (fx+ pos 512) 0) 64) dsum)))
           (fx= stored usum))
         nil)))
 
@@ -1252,11 +1249,11 @@
                  (h-size (if (fx>= mode 0) (tar-oct12-fast raw (fx+ pos 124)) -1))
                  (h-mtime (if (fx>= h-size 0) (tar-oct12-fast raw (fx+ pos 136)) -1))
                  (tf (if (fx>= h-mtime 0) (byte raw (fx+ pos 156)) -1))
-                 (no-ext (or (null ext)
-                             (and (not (tarext-has-npax ext)) (not (tarext-has-gnu ext)) (fx= (tarext-gcnt ext) 0))))
-                 (reg-ok (and (fx>= tf 0) no-ext (fx= tf 48) (fx= (byte raw (fx+ pos 157)) 0)))
-                 (no-pfx (and reg-ok (or (not (fx= mk 1)) (fx= (byte raw (fx+ pos 345)) 0))))
-                 (scan-ok (and no-pfx (fx= (byte raw (fx+ pos 95)) 0)))
+                 (reg-ok (and (fx= tf 48) (fx= (byte raw (fx+ pos 157)) 0)
+                              (or (null ext)
+                                  (and (not (tarext-has-npax ext)) (not (tarext-has-gnu ext)) (fx= (tarext-gcnt ext) 0)))))
+                 (scan-ok (and reg-ok (or (not (fx= mk 1)) (fx= (byte raw (fx+ pos 345)) 0))
+                               (fx= (byte raw (fx+ pos 95)) 0)))
                  (nh (if scan-ok (tar-scan-fast-name raw pos (i64-vec-ref ht 2)) -1))
                  (fp (cond
                        ((fx>= nh 0) (sub raw pos (fx+ pos (fxshr nh 52))))

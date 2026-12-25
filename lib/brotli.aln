@@ -765,23 +765,23 @@
                 (dd# (fx+ 1 (fxshr (fx- ,dcode (if (fx< ,dcode 10) 4 10)) 1))))
             (if (fx= (fxand ,dcode 1) 0) (fx- rb# dd#) (fx+ rb# dd#))))))
 
-  ;; Single-tree 1-4 literal burst macro (4-lit root-hit fast path in 1 branch + 1 u32 store, 3/2/1-lit subtable fallback).
+  ;; Single-tree 1-4 literal burst macro (4-lit root-hit fast path with streaming register packing -> low spill pressure!).
+  ;; Packs symbols and bit totals incrementally so e0..e3 die immediately after each lookup.
   (defmacro br-lit-single-step! (out ftab lmode w bitpos olen ins-rem k-o1 k-bp1 k-dn body)
     `(let ((lb# (fxshr ,lmode 10)) (lm# (fxand ,lmode 1023)))
        (if (fx>= ,ins-rem 4)
-         (let* ((e0# (i32-vec-ref ,ftab (fx+ lb# (fxand ,w lm#)))) (t0# (fxand e0# 31))
-                (w1# (fxshr ,w t0#)) (e1# (i32-vec-ref ,ftab (fx+ lb# (fxand w1# lm#)))) (t1# (fxand e1# 31))
-                (w2# (fxshr w1# t1#)) (e2# (i32-vec-ref ,ftab (fx+ lb# (fxand w2# lm#)))) (t2# (fxand e2# 31))
-                (w3# (fxshr w2# t2#)) (e3# (i32-vec-ref ,ftab (fx+ lb# (fxand w3# lm#)))) (t3# (fxand e3# 31)))
+         (let* ((e0# (i32-vec-ref ,ftab (fx+ lb# (fxand ,w lm#)))) (s0# (fxshr e0# 5)) (t0# (fxand e0# 31)) (w1# (fxshr ,w t0#))
+                (e1# (i32-vec-ref ,ftab (fx+ lb# (fxand w1# lm#)))) (t1# (fxand e1# 31)) (w2# (fxshr w1# t1#))
+                (p01# (fxor s0# (fxshl (fxshr e1# 5) 8))) (tb1# (fx+ t0# t1#)) (or1# (fxor t0# t1#))
+                (e2# (i32-vec-ref ,ftab (fx+ lb# (fxand w2# lm#)))) (t2# (fxand e2# 31)) (w3# (fxshr w2# t2#))
+                (p02# (fxor p01# (fxshl (fxshr e2# 5) 16))) (tb2# (fx+ tb1# t2#)) (or2# (fxor or1# t2#))
+                (e3# (i32-vec-ref ,ftab (fx+ lb# (fxand w3# lm#)))) (t3# (fxand e3# 31))
+                (p03# (fxor p02# (fxshl (fxshr e3# 5) 24))) (tb3# (fx+ tb2# t3#)))
            (cond
-             ((fx<= (fxor (fxor t0# t1#) (fxor t2# t3#)) 15)
-              (let* (((,k-o1 !u8-vec) (u8-vec-set-u32 ,out ,olen
-                                        (fxor (fxshr e0# 5) (fxor (fxshl (fxshr e1# 5) 8)
-                                              (fxor (fxshl (fxshr e2# 5) 16) (fxshl (fxshr e3# 5) 24))))))
-                     (,k-bp1 (fx+ ,bitpos (fx+ (fx+ t0# t1#) (fx+ t2# t3#)))) (,k-dn 4)) ,body))
-             ((fx<= (fxor t0# t1#) 15)
-              (let* (((,k-o1 !u8-vec) (u8-vec-set-u16 ,out ,olen (fxor (fxshr e0# 5) (fxshl (fxshr e1# 5) 8))))
-                     (,k-bp1 (fx+ ,bitpos (fx+ t0# t1#))) (,k-dn 2)) ,body))
+             ((fx<= (fxor or2# t3#) 15)
+              (let* (((,k-o1 !u8-vec) (u8-vec-set-u32 ,out ,olen p03#)) (,k-bp1 (fx+ ,bitpos tb3#)) (,k-dn 4)) ,body))
+             ((fx<= or1# 15)
+              (let* (((,k-o1 !u8-vec) (u8-vec-set-u16 ,out ,olen p01#)) (,k-bp1 (fx+ ,bitpos tb1#)) (,k-dn 2)) ,body))
              (t (let* ((p0# (br-huff-lookup ,ftab lb# lm# ,w 8))
                        ((,k-o1 !u8-vec) (u8-vec-set ,out ,olen (fxshr p0# 5)))
                        (,k-bp1 (fx+ ,bitpos (fxand p0# 31))) (,k-dn 1)) ,body))))
