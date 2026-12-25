@@ -6,8 +6,8 @@
           emit-yaml-str f64-finite? format-yaml-f64
           normalize-tag yaml-f64-eq?
           parse-int-slice classify-core-slice
-          scan-fast-dquote scan-fast-squote scan-fast-block-scalar scan-fast-flow-plain
-          scan-dq-swar scan-pnl-swar yblk-hash16 scan-fast-quoted-nl
+          scan-fast-dquote scan-fast-dquote-at scan-fast-squote scan-fast-block-scalar scan-fast-flow-plain
+          scan-dq-swar scan-pnl-swar yblk-hash16 yline-hash512 scan-fast-quoted-nl
           scan-and-intern-key scan-and-classify-plain check-coll-tag
           push-spaces-loop ascii-plain-safe? emit-map-key! push-json-str!
           fast-skip-lines fast-skip-doc-start fast-doc-end-ok? normalize-cr-to-lf
@@ -1116,6 +1116,17 @@
              ((fx>= b 32) (scan-fast-dq-sb (strbuf-push-byte! sb b) s (fx+ p 1) n))
              (t (values "" -1)))))))
 
+  ;; Finishes an escaped double-quoted scalar whose first special byte was already found at j by scan-dq-swar (zero double-scan).
+  (def scan-fast-dquote-at ((s str) (start i64) (j i64) (n i64)) -> (values str i64)
+    (if (and (fx< (fx+ j 1) n) (fx= (byte s j) 92))
+      (let* ((eb (byte s (fx+ j 1)))
+             (out (cond ((fx= eb 34) 34) ((fx= eb 92) 92) ((fx= eb 110) 10) ((fx= eb 116) 9) (t (dq-esc eb)))))
+        (if (fx< out 0) (values "" -1)
+          (bind (txt p2) (scan-fast-dq-sb (strbuf-push-byte! (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 64)) s start j) out) s (fx+ j 2) n)
+            (if (fx< p2 0) (values "" -1)
+              (values txt (if (and (fx< p2 n) (fx= (byte s p2) 10)) (fx+ p2 1) (fast-tail-ok? s p2 n)))))))
+      (values "" -1)))
+
   ;; Fast single-line double-quoted scalar starting at '"' (p) within s[p..n); 16B SWAR, zero strbuf when unescaped.
   (def- scan-fast-dquote ((s str) (p i64) (n i64)) -> (values str i64)
     (let* ((start (fx+ p 1)) (j (scan-dq-swar s start n)))
@@ -1244,6 +1255,21 @@
                       (fxxor (fx* (bytes-u32-at s (fx+ pos 12)) 31) (fx* (bytes-u32-at s (fx+ pos 20)) 131)))))
         (fxand (fxshr (fx* x 65599) 16) 15))
       0))
+
+  ;; 9-bit hash (0..511) for single-line mapping value s[p1..nl+1) keyed by value bytes and shape slot idx.
+  (def yline-hash512 ((s str) (p1 i64) (n i64) (b1 i64) (idx i64)) -> i64
+    (if (fx= b1 123)
+      (let* ((lim (if (fx< (fx+ p1 64) n) (fx+ p1 64) n)) (nl (find-nl-swar s p1 lim)) (vl (if (fx>= nl 0) (fx- nl p1) 0)))
+        (if (fx>= vl 16)
+          (let* ((q (fxshr vl 2)) (h (fxshr vl 1))
+                 (x (fxxor (bytes-u32-at s (fx+ p1 q))
+                      (fxxor (fx* (bytes-u32-at s (fx+ p1 h)) 31)
+                        (fxxor (fx* (bytes-u32-at s (fx+ p1 (fx+ h 4))) 131)
+                          (fxxor (fx* (bytes-u32-at s (fx- nl 8)) 65599) (fx* (bytes-u32-at s (fx- nl 4)) 16777619)))))))
+            (fxand (fxshr (fx* (fxxor x (fxor (fxshl vl 7) (fxshl idx 17))) 2654435761) 16) 511))
+          (fxand (fxshr (fx* (fxxor (if (fx<= (fx+ p1 4) n) (bytes-u32-at s p1) b1) (fxshl idx 17)) 2654435761) 16) 511)))
+      (let ((w (if (fx<= (fx+ p1 4) n) (bytes-u32-at s p1) b1)))
+        (fxand (fxshr (fx* (fxxor w (fxshl idx 17)) 2654435761) 16) 511))))
 
   ;; Direct quoted (`"` / `'`) or block (`|` / `>`) scalar scanner for fast-shape-map returning (values text next-ls).
   (def scan-fast-quoted-nl ((s str) (p1 i64) (n i64) (b1 i64) (mi i64)) -> (values str i64)

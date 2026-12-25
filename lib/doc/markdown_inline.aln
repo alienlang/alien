@@ -838,10 +838,13 @@
         (if (fixnump h) h 0))
       (fxand (fxxor (if (fx< pos n) (byte s pos) 0) mtag) 63)))
 
-  ;; Records one rendered block/tail span into 64-slot !i64-vec cache and decrements adaptive probe budget bc[391].
+  ;; Records one rendered block/tail span into 64-slot packed 4-word/entry !i64-vec cache and decrements adaptive probe budget bc[263].
+  ;; Layout per slot b = h<<2: [b]=mtag|(ln<<28), [b+1]=lo, [b+2]=off|(olen<<28), [b+3]=extra. Meta 256..267 (was 384..395).
   (def- bcache-put! ((bc !i64-vec) (h i64) (lo i64) (ln i64) (mtag i64) (off i64) (olen i64) (extra i64)) -> !i64-vec
-    (let ((b (fx* h 6)) (rem (fx- (i64-vec-ref bc 391) 1)))
-      (put (put (put (put (put (put (put bc b lo) (fx+ b 1) ln) (fx+ b 2) mtag) (fx+ b 3) off) (fx+ b 4) olen) (fx+ b 5) extra) 391 rem)))
+    (let ((rem (fx- (i64-vec-ref bc 263) 1)))
+      (if (or (fx< mtag 0) (fx>= mtag 268435456) (fx>= ln 268435456) (fx>= off 268435456) (fx>= olen 268435456)) (put bc 263 rem)
+        (let ((b (fxshl h 2)))
+          (put (put (put (put (put bc b (fxor mtag (fxshl ln 28))) (fx+ b 1) lo) (fx+ b 2) (fxor off (fxshl olen 28))) (fx+ b 3) extra) 263 rem)))))
 
   ;; Single-pass 8B SWAR code-span closing-backtick scanner returning (q | (clean<<27)) or -1 if no '`' in s[i..hi).
   ;; clean = 1 proves no HTML-escapable byte (& < > " ') occurs inside s[i..q), skipping HTML escaping completely.
@@ -946,40 +949,40 @@
       ((span-eq? s a b m) 1)
       (t -1)))
 
-  ;; Updates adaptive gate bc[391] and strict O(n) miss-byte budget bc[392] after a cache probe result r (-1/0/1).
+  ;; Updates adaptive gate bc[263] and strict O(n) miss-byte budget bc[264] after a cache probe result r (-1/0/1).
   (def- bc-account! ((bc !i64-vec) (r i64) (clen i64)) -> !i64-vec
-    (let ((b391 (i64-vec-ref bc 391)) (b392 (i64-vec-ref bc 392)))
+    (let ((b263 (i64-vec-ref bc 263)) (b264 (i64-vec-ref bc 264)))
       (cond
-        ((fx> r 0) (put bc 391 64))
+        ((fx> r 0) (put bc 263 64))
         ((fx< r 0)
-         (let ((mb (fx- b392 clen)))
-           (if (fx<= mb 0) (put (put bc 392 0) 391 0) (put (put bc 392 mb) 391 (fx- b391 1)))))
-        (t (put bc 391 (fx- b391 1))))))
+         (let ((mb (fx- b264 clen)))
+           (if (fx<= mb 0) (put (put bc 264 0) 263 0) (put (put bc 264 mb) 263 (fx- b263 1)))))
+        (t (put bc 263 (fx- b263 1))))))
 
-  ;; Stores a span in bcache only when adaptive gate bc[391] > 0; preserves existing same-mtag slot when bc[391] < 64 (avoids unique-line thrash).
+  ;; Stores a span in bcache only when adaptive gate bc[263] > 0; preserves existing same-mtag slot when bc[263] < 64.
   (def- bc-put-if! ((bc !i64-vec) (s str) (lo i64) (hi i64) (mtag i64) (off i64) (olen i64) (extra i64)) -> !i64-vec
-    (let ((b391 (i64-vec-ref bc 391)))
+    (let ((b263 (i64-vec-ref bc 263)))
       (cond
-        ((fx<= b391 0) bc)
-        ((fx<= olen 0) (put bc 391 (fx- b391 1)))
+        ((fx<= b263 0) bc)
+        ((fx<= olen 0) (put bc 263 (fx- b263 1)))
         (t
-         (let* ((h (bcache-hash16 s lo hi mtag)) (b (fx* h 6)))
-           (if (and (fx< b391 64) (fx= (i64-vec-ref bc (fx+ b 2)) mtag) (fx> (i64-vec-ref bc (fx+ b 1)) 0))
-             (put bc 391 (fx- b391 1))
+         (let* ((h (bcache-hash16 s lo hi mtag)) (b (fxshl h 2)) (w0 (i64-vec-ref bc b)))
+           (if (and (fx< b263 64) (fx= (fxand w0 268435455) mtag) (fx> (fxshr w0 28) 0))
+             (put bc 263 (fx- b263 1))
              (bcache-put! bc h lo (fx- hi lo) mtag off olen extra)))))))
 
-  ;; Read-only probe of 64-slot bcache at s[pos..n) under mtag (direct i64-vec-ref unlocks span-eq?__fx, zero rt_b_at).
+  ;; Read-only probe of 64-slot packed 4-word bcache at s[pos..n) under mtag (zero imul $6, single-load mtag+clen!).
   (def- bc-probe-ro ((bc &i64-vec) (s str) (pos i64) (n i64) (mtag i64) (need-lt bool)) -> i64
-    (let ((b391 (i64-vec-ref bc 391)))
-      (if (or (fx<= b391 0) (and need-lt (fx<= (i64-vec-ref bc 393) 0))) -1
+    (let ((b263 (i64-vec-ref bc 263)))
+      (if (or (fx<= b263 0) (and need-lt (fx<= (i64-vec-ref bc 265) 0))) -1
         (let* ((h (if (fx<= (fx+ pos 16) n)
                     (let* ((w1 (bytes-u64-at s (fx+ pos 8))) (w0 (bytes-u64-at s pos))
                            (hv (u64-shr (u64* (u64-xor (u64-xor w0 (u64-rotl w1 17)) (u64-or mtag 0)) 11400714819323198485) 58)))
                       (if (fixnump hv) hv 0))
                     (fxand (fxxor (if (fx< pos n) (byte s pos) 0) mtag) 63)))
-               (b (fx* h 6)) (bm (i64-vec-ref bc (fx+ b 2))) (clen (i64-vec-ref bc (fx+ b 1))))
-          (if (and (fx= bm mtag) (fx> clen 0) (fx<= (fx+ pos clen) n))
-            (let ((orig (i64-vec-ref bc b)))
+               (b (fxshl h 2)) (w0 (i64-vec-ref bc b)) (clen (fxshr w0 28)))
+          (if (and (fx>= mtag 0) (fx< mtag 268435456) (fx= (fxand w0 268435455) mtag) (fx> clen 0) (fx<= (fx+ pos clen) n))
+            (let ((orig (i64-vec-ref bc (fx+ b 1))))
               (cond
                 ((and (fx>= clen 8) (not (u64= (bytes-u64-at s (fx- (fx+ pos clen) 8)) (bytes-u64-at s (fx- (fx+ orig clen) 8))))) -2)
                 ((and (fx>= clen 24) (not (u64= (bytes-u64-at s (fx+ pos (fxshr clen 1))) (bytes-u64-at s (fx+ orig (fxshr clen 1)))))) -2)
@@ -987,28 +990,12 @@
                 (t (fx- -3 clen))))
             -1)))))
 
-  ;; Applies adaptive budget update after bc-probe-ro (zero writes on empty miss or hit when bc[391] is already 64).
+  ;; Applies adaptive budget update after bc-probe-ro (zero writes on empty miss or hit when bc[263] is already 64).
   (def- bc-apply-probe! ((bc !i64-vec) (res i64)) -> !i64-vec
-    (cond ((fx>= res 0) (if (fx= (i64-vec-ref bc 391) 64) bc (put bc 391 64)))
+    (cond ((fx>= res 0) (if (fx= (i64-vec-ref bc 263) 64) bc (put bc 263 64)))
           ((fx= res -1) bc)
-          ((fx= res -2) (put bc 391 (fx- (i64-vec-ref bc 391) 1)))
+          ((fx= res -2) (put bc 263 (fx- (i64-vec-ref bc 263) 1)))
           (t (bc-account! bc -1 (fx- -3 res)))))
-
-  ;; Probes 64-slot bcache for exact span s[lo..hi) under mtag (inlined hash + tail precheck -> direct span-eq?, zero extra calls).
-  (def- bc-find-exact ((bc &i64-vec) (s str) (lo i64) (hi i64) (mtag i64)) -> i64
-    (if (fx<= (i64-vec-ref bc 391) 0) -1
-      (let* ((ln (fx- hi lo))
-             (h (if (fx<= (fx+ lo 16) hi)
-                  (let* ((w1 (bytes-u64-at s (fx+ lo 8))) (w0 (bytes-u64-at s lo))
-                         (hv (u64-shr (u64* (u64-xor (u64-xor w0 (u64-rotl w1 17)) (u64-or mtag 0)) 11400714819323198485) 58)))
-                    (if (fixnump hv) hv 0))
-                  (fxand (fxxor (if (fx< lo hi) (byte s lo) 0) mtag) 63)))
-             (b (fx* h 6)))
-        (if (and (fx= (i64-vec-ref bc (fx+ b 1)) ln) (fx= (i64-vec-ref bc (fx+ b 2)) mtag))
-          (let ((orig (i64-vec-ref bc b)))
-            (if (and (or (fx< ln 8) (u64= (bytes-u64-at s (fx- hi 8)) (bytes-u64-at s (fx- (fx+ orig ln) 8))))
-                     (span-eq? s lo orig ln)) b -1))
-          -1))))
 
   ;; Copies cached output bytes [off..off+olen) into sb via strbuf-push-backref! (returns sb-bail3 on cap overflow).
   (def- bc-copy! ((sb !strbuf) (off i64) (olen i64) (cap i64)) -> !strbuf
@@ -1206,6 +1193,25 @@
               (fx= (byte s (fx+ u0 5)) 47) (fx= (byte s (fx+ u0 6)) 47) (not (fx= (byte s (fx+ u0 7)) 47))) t)
         (t (safe-simple-url-range? s u0 u1)))))
 
+  ;; Generates a 256-byte RO-data hex nibble LUT (0..15 for ASCII hex digits, 255 otherwise).
+  (defmacro make-md-hex-lut ()
+    (let ((go (lambda (self i acc)
+                (if (= i 256) (bytes-concat (reverse acc))
+                  (self self (+ i 1) (cons (bytes-byte (cond ((and (>= i 48) (<= i 57)) (- i 48)) ((and (>= i 65) (<= i 70)) (- i 55)) ((and (>= i 97) (<= i 102)) (- i 87)) (t 255))) acc))))))
+      (go go 0 nil)))
+  ;; Returns the static 256-byte ASCII hex nibble table.
+  (def- md-hex-lut () -> str (make-md-hex-lut))
+  ;; Generates a 256-byte RO-data LUT for fence-line-1 scan: 0=safe ASCII non-'(', 1='(', 2=stop/unsafe.
+  (defmacro make-fence-l1-lut ()
+    (let ((go (lambda (self i acc)
+                (if (= i 256) (bytes-concat (reverse acc))
+                  (self self (+ i 1) (cons (bytes-byte (cond ((= i 40) 1)
+                                                             ((and (>= i 32) (<= i 125) (not (= i 38)) (not (= i 60)) (not (= i 62)) (not (= i 34)) (not (= i 39)) (not (= i 96))) 0)
+                                                             (t 2))) acc))))))
+      (go go 0 nil)))
+  ;; Returns the static 256-byte fence-line-1 lookup table.
+  (def- fence-l1-lut () -> str (make-fence-l1-lut))
+
   ;; Direct single-pass streaming emitter (sb param 0) for single-line flat inline slice s[i..hi).
   ;; dcnt-an: < 0 means at max depth (plain text only, bail on special); >= 0 packs (dcnt << 1) | allow-nested?.
   (def- stream-flat-inline ((sb !strbuf) (s str) (lo i64) (i i64) (hi i64) (dcnt-an i64) (cfg DirectCfg)) -> !strbuf
@@ -1226,6 +1232,20 @@
                          (let ((c1 (byte s p1))) (or (fx= c1 108) (fx= c1 103))))
                     (stream-flat-inline (if (fx= (byte s p1) 108) (push-lit! sb1 "&lt;") (push-lit! sb1 "&gt;"))
                       s lo (fx+ j 4) hi dcnt-an cfg))
+                   ((and (fx<= (fx+ j 8) hi) (fx= (byte s p1) 35) (let ((x (byte s (fx+ j 2)))) (or (fx= x 120) (fx= x 88))) (fx= (byte s (fx+ j 7)) 59)
+                         (let* ((hl (md-hex-lut)) (hw (bytes-u32-at s (fx+ j 3)))
+                                (h0 (byte hl (fxand hw 255))) (h1 (byte hl (fxand (fxshr hw 8) 255)))
+                                (h2 (byte hl (fxand (fxshr hw 16) 255))) (h3 (byte hl (fxshr hw 24))))
+                           (and (fx< (fxor h0 (fxor h1 (fxor h2 h3))) 16)
+                                (let ((cp (fxor (fxshl h0 12) (fxor (fxshl h1 8) (fxor (fxshl h2 4) h3)))))
+                                  (and (fx>= cp 2048) (or (fx<= cp 55295) (fx>= cp 57344)))))))
+                    (let* ((hl (md-hex-lut)) (hw (bytes-u32-at s (fx+ j 3)))
+                           (cp (fxor (fxshl (byte hl (fxand hw 255)) 12)
+                                 (fxor (fxshl (byte hl (fxand (fxshr hw 8) 255)) 8)
+                                   (fxor (fxshl (byte hl (fxand (fxshr hw 16) 255)) 4) (byte hl (fxshr hw 24)))))))
+                      (stream-flat-inline
+                        (strbuf-push-byte! (strbuf-push-u16! sb1 (fxor (fxor 224 (fxshr cp 12)) (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8))) (fxor 128 (fxand cp 63)))
+                        s lo (fx+ j 8) hi dcnt-an cfg)))
                    (t (bind (ek cp nxt sv) (scan-entity-fast s j hi)
                         (let (((s1 !strbuf)
                                (case ek
@@ -1456,11 +1476,9 @@
             (if (fx< r0 need) (sb-bail3 sb)
               (emit-inline-at! (emit-open-fast! sb 8 task) s tlo ihi d cfg)))))))
 
-  ;; Emits one single-line plain paragraph s[p..eol) into sb (sb param 0, headroom checked) and returns !strbuf.
-  (def- emit-para-line! ((sb !strbuf) (s str) (p i64) (eol i64) (rem i64) (cfg DirectCfg)) -> !strbuf
-    (let* ((phi (d-hws-bwd s p eol))
-           (need (fx+ (fx* (fx- phi p) (directcfg-factor cfg)) 32))
-           (r0 (if (fx>= rem need) rem (fx- (directcfg-cap cfg) (strbuf-len sb)))))
+  ;; Emits one single-line plain paragraph s[p..phi) into sb (sb param 0, headroom checked) and returns !strbuf.
+  (def- emit-para-line! ((sb !strbuf) (s str) (p i64) (phi i64) (cfg DirectCfg)) -> !strbuf
+    (let ((need (fx+ (fx* (fx- phi p) (directcfg-factor cfg)) 32)) (r0 (fx- (directcfg-cap cfg) (strbuf-len sb))))
       (if (fx< r0 need) (sb-bail3 sb)
         (let (((s1 !strbuf) (emit-inline-at! (push-lit! sb "<p>") s p phi 0 cfg)))
           (if (fx<= (strbuf-len s1) 3) s1 (push-lit! s1 "</p>\n"))))))
@@ -1484,7 +1502,7 @@
           (values 0 0 0 0 0 0 0) (values 1 qp qhi 1 7 5 0)))))
   ;; Fast zero-d-eol suffix probe from lo0 for col-0 ATX heading ('#') or blockquote ('>'), returning (values hit sp).
   (def- probe-pfx-bc ((bc &i64-vec) (s str) (lo0 i64) (n i64) (mt i64) (cfg DirectCfg)) -> (values i64 i64)
-    (if (or (fx<= (i64-vec-ref bc 391) 0) (fx>= lo0 n)
+    (if (or (fx<= (i64-vec-ref bc 263) 0) (fx>= lo0 n)
             (let ((b (byte s lo0))) (or (fx= b 32) (fx= b 9)))
             (and (fx= mt 7) (not (fast-item-text-ok? s lo0 n))))
       (values -1 0)
@@ -1492,37 +1510,40 @@
              (hb (if (fx> sp0 lo0) (bc-probe-ro bc s sp0 n mt nil) -1)))
         (values hb sp0))))
 
-  ;; 4x-unrolled scan of up to 32 HTML-safe single-line ASCII bytes in s[i..lim) for '(' (byte 40) on fence line 1.
-  (def- find-fence-lparen ((s str) (i i64) (lim i64)) -> i64
-    (if (fx>= i lim) -1
-      (let ((c (byte s i)))
-        (cond ((fx= c 40) i)
-              ((and (fx>= c 32) (fx<= c 126) (not (fx= c 38)) (not (fx= c 60)) (not (fx= c 62))
-                    (not (fx= c 34)) (not (fx= c 39)) (not (fx= c 96)) (not (fx= c 126)))
-               (find-fence-lparen s (fx+ i 1) lim))
-              (t -1)))))
+  ;; 4x-unrolled 256B RO-data LUT scan of HTML-safe single-line ASCII bytes in s[i..lim) for '(' (byte 40) on fence line 1.
+  (def- find-fence-lparen-lut ((s str) (i i64) (lim i64) (lut str)) -> i64
+    (cond
+      ((fx<= (fx+ i 4) lim)
+       (let ((c0 (byte lut (byte s i))) (c1 (byte lut (byte s (fx+ i 1))))
+             (c2 (byte lut (byte s (fx+ i 2)))) (c3 (byte lut (byte s (fx+ i 3)))))
+         (cond ((fx= (fxor c0 (fxor c1 (fxor c2 c3))) 0) (find-fence-lparen-lut s (fx+ i 4) lim lut))
+               ((not (fx= c0 0)) (if (fx= c0 1) i -1))
+               ((not (fx= c1 0)) (if (fx= c1 1) (fx+ i 1) -1))
+               ((not (fx= c2 0)) (if (fx= c2 1) (fx+ i 2) -1))
+               (t (if (fx= c3 1) (fx+ i 3) -1)))))
+      ((fx>= i lim) -1)
+      (t (let ((c (byte lut (byte s i))))
+           (cond ((fx= c 0) (find-fence-lparen-lut s (fx+ i 1) lim lut)) ((fx= c 1) i) (t -1))))))
+  ;; Scans up to 32 HTML-safe single-line ASCII bytes in s[i..lim) for '(' (byte 40) on fence line 1.
+  (def- find-fence-lparen ((s str) (i i64) (lim i64)) -> i64 (find-fence-lparen-lut s i lim (fence-l1-lut)))
 
   ;; Emits a pre-verified open-tag + clean prefix + cached suffix backref (sb param 0; skips d-eol/inline on hit).
-  (def- emit-pfx-bc-hit! ((sb !strbuf) (s str) (lo i64) (sp i64) (tag i64) (tc i64) (hit i64) (rem i64)
-                          (bc &i64-vec) (cap i64)) -> !strbuf
-    (let* ((olen (i64-vec-ref bc (fx+ hit 4))) (nd (fx+ 24 (fx+ (fx- sp lo) olen)))
-           (r0 (if (fx>= rem nd) rem (fx- cap (strbuf-len sb)))))
+  (def- emit-pfx-bc-hit! ((sb !strbuf) (s str) (lo i64) (sp i64) (tag i64) (tc i64) (hit i64) (bc &i64-vec) (cap i64)) -> !strbuf
+    (let* ((w2 (i64-vec-ref bc (fx+ hit 2))) (olen (fxshr w2 28)) (nd (fx+ 24 (fx+ (fx- sp lo) olen))) (r0 (fx- cap (strbuf-len sb))))
       (if (fx< r0 nd) (sb-bail3 sb)
         (let* (((so !strbuf) (emit-open-fast! sb tag tc))
                ((spb !strbuf) (if (fx> sp lo) (push-span-fast! so s lo sp) so)))
-          (bc-copy! spb (i64-vec-ref bc (fx+ hit 3)) olen cap)))))
+          (bc-copy! spb (fxand w2 268435455) olen cap)))))
 
   ;; Emits fenced code opening tag + clean line-1 prefix s[nxt..sp) + cached signature/body/close backref (sb param 0).
-  (def- emit-fence-sp-hit! ((sb !strbuf) (s str) (il i64) (ih i64) (nxt i64) (sp i64) (hit i64) (rem i64)
-                            (bc &i64-vec) (cap i64)) -> !strbuf
-    (let* ((olen (i64-vec-ref bc (fx+ hit 4))) (nd (fx+ 48 (fx+ (fx- ih il) (fx+ (fx- sp nxt) olen))))
-           (r0 (if (fx>= rem nd) rem (fx- cap (strbuf-len sb)))))
+  (def- emit-fence-sp-hit! ((sb !strbuf) (s str) (il i64) (ih i64) (nxt i64) (sp i64) (hit i64) (bc &i64-vec) (cap i64)) -> !strbuf
+    (let* ((w2 (i64-vec-ref bc (fx+ hit 2))) (olen (fxshr w2 28)) (nd (fx+ 48 (fx+ (fx- ih il) (fx+ (fx- sp nxt) olen)))) (r0 (fx- cap (strbuf-len sb))))
       (if (fx< r0 nd) (sb-bail3 sb)
         (let* (((s0 !strbuf) (if (fx> ih il)
                                (push-lit! (push-span-fast! (push-lit! sb "<pre><code class=\"language-") s il ih) "\">")
                                (push-lit! sb "<pre><code>")))
                ((s1 !strbuf) (if (fx> sp nxt) (push-span-fast! s0 s nxt sp) s0)))
-          (bc-copy! s1 (i64-vec-ref bc (fx+ hit 3)) olen cap)))))
+          (bc-copy! s1 (fxand w2 268435455) olen cap)))))
 
   ;; 16B->8B SWAR + LUT finder for ': ' within first 36 HTML-clean bytes of s[i..lim), returning space offset or -1 (zero reload on hit).
   (def- find-colon-sp-clean ((s str) (i i64) (lim i64) (lut str)) -> i64
@@ -1589,21 +1610,18 @@
 
   ;; Renders one heading/blockquote suffix using pre-probed hit slot (sb param 0, compact Wasm32).
   (def- emit-suffix-bc! ((sb !strbuf) (s str) (lo i64) (sp i64) (hi i64) (d i64) (tag i64) (tc i64) (hit i64)
-                         (rem i64) (bc &i64-vec) (cfg DirectCfg) (cap i64)) -> !strbuf
-    (let* ((snd (fx+ (fx* (fx- hi lo) (directcfg-factor cfg)) 64))
-           (sr0 (if (fx>= rem snd) rem (fx- cap (strbuf-len sb)))))
-      (if (fx< sr0 snd) (sb-bail3 sb)
+                         (bc &i64-vec) (cfg DirectCfg) (cap i64)) -> !strbuf
+    (let ((snd (fx+ (fx* (fx- hi lo) (directcfg-factor cfg)) 64)) (r0 (fx- cap (strbuf-len sb))))
+      (if (fx< r0 snd) (sb-bail3 sb)
         (let* (((so !strbuf) (emit-open-fast! sb tag tc))
                ((spb !strbuf) (if (fx> sp lo) (push-span-fast! so s lo sp) so))
-               ((s1 !strbuf) (if (fx>= hit 0) (bc-copy! spb (i64-vec-ref bc (fx+ hit 3)) (i64-vec-ref bc (fx+ hit 4)) cap)
+               ((s1 !strbuf) (if (fx>= hit 0) (let ((w2 (i64-vec-ref bc (fx+ hit 2)))) (bc-copy! spb (fxand w2 268435455) (fxshr w2 28) cap))
                                (emit-inline-at! spb s sp hi d cfg))))
           (if (fx<= (strbuf-len s1) 3) s1 (emit-close-fast! s1 tag tc))))))
 
   ;; Emits fenced code opening tag + escaped line 1 s[nxt..tlo) into sb (sb param 0, zero-fallback PWF).
-  (def- emit-fence-l1! ((sb !strbuf) (s str) (il i64) (ih i64) (nxt i64) (tlo i64) (chi i64) (h1 i64) (f3 bool)
-                        (rem i64) (cap i64)) -> !strbuf
-    (let* ((nd (fx+ 64 (fx* 6 (fx+ (fx- ih il) (fx- chi nxt)))))
-           (r0 (if (fx>= rem nd) rem (fx- cap (strbuf-len sb)))))
+  (def- emit-fence-l1! ((sb !strbuf) (s str) (il i64) (ih i64) (nxt i64) (tlo i64) (chi i64) (h1 i64) (f3 bool) (cap i64)) -> !strbuf
+    (let ((nd (fx+ 64 (fx* 6 (fx+ (fx- ih il) (fx- chi nxt))))) (r0 (fx- cap (strbuf-len sb))))
       (if (fx< r0 nd) (sb-bail3 sb)
         (let (((s0 !strbuf) (if (fx> ih il)
                               (push-lit! (if f3 (push-span-fast! (push-lit! sb "<pre><code class=\"language-") s il ih)
@@ -1613,84 +1631,79 @@
 
   ;; Renders a bcache-hit paragraph with space-bounded clause backref (sb param 0).
   (def- emit-para-clause-bc! ((sb !strbuf) (s str) (p i64) (j i64) (p2 i64) (brk i64) (phi i64) (cln bool) (hit i64)
-                              (rem i64) (bc &i64-vec) (cfg DirectCfg)) -> !strbuf
-    (let* ((cap (directcfg-cap cfg)) (pnd (fx+ (fx* (fx- phi p) (directcfg-factor cfg)) 48))
-           (pr0 (if (fx>= rem pnd) rem (fx- cap (strbuf-len sb)))))
-      (if (fx< pr0 pnd) (sb-bail3 sb)
+                              (bc &i64-vec) (cfg DirectCfg)) -> !strbuf
+    (let ((cap (directcfg-cap cfg)) (pnd (fx+ (fx* (fx- phi p) (directcfg-factor cfg)) 48)) (r0 (fx- (directcfg-cap cfg) (strbuf-len sb))))
+      (if (fx< r0 pnd) (sb-bail3 sb)
         (let* (((sa !strbuf) (emit-para-lead-code! sb s p j p2 cln))
-               ((sb1 !strbuf) (bc-copy! sa (i64-vec-ref bc (fx+ hit 3)) (i64-vec-ref bc (fx+ hit 4)) cap)))
+               (w2 (i64-vec-ref bc (fx+ hit 2)))
+               ((sb1 !strbuf) (bc-copy! sa (fxand w2 268435455) (fxshr w2 28) cap)))
           (if (fx<= (strbuf-len sb1) 3) sb1
             (let (((sc !strbuf) (emit-inline-at! sb1 s brk phi 0 cfg)))
               (if (fx<= (strbuf-len sc) 3) sc (strbuf-push-str! sc "</p>\n"))))))))
 
   ;; Macro emitting a heading (tag=1, d=0, mtag=6|(lvl<<4)) or blockquote (tag=5, d=1, mtag=7); caches full suffix+LF/blank+close tag.
-  (defmacro sbl-emit-suffix! (s lo hi d mtag tag tc nxt n tcells seen-refs sb rem bc cfg cap)
-    `(let* ((_bon (fx> (i64-vec-ref ,bc 391) 0))
+  (defmacro sbl-emit-suffix! (s lo hi d mtag tag tc nxt n sb bc cfg cap)
+    `(let* ((_bon (fx> (i64-vec-ref ,bc 263) 0))
             (_sp0 (if _bon (find-colon-sp-clean ,s ,lo (if (fx< (fx+ ,lo 36) (fx- ,hi 1)) (fx+ ,lo 36) (fx- ,hi 1)) (directcfg-clut ,cfg)) -1))
             (_use (and (fx>= _sp0 0) (fx>= (fx- ,hi _sp0) 16))) (_sp (if _use _sp0 ,lo))
             (_o0 (fx+ (strbuf-len ,sb) (fx+ (if (fx= ,tag 1) 4 16) (fx- _sp ,lo))))
-            ((_s2 !strbuf) (emit-suffix-bc! ,sb ,s ,lo _sp ,hi ,d ,tag ,tc -1 ,rem ,bc ,cfg ,cap))
+            ((_s2 !strbuf) (emit-suffix-bc! ,sb ,s ,lo _sp ,hi ,d ,tag ,tc -1 ,bc ,cfg ,cap))
             (_s2l (strbuf-len _s2)))
        (if (fx<= _s2l 3) _s2
-         (let* ((_isb (and (fx< ,nxt ,n) (fx= (byte ,s ,nxt) 10)))
-                (_nx (if _isb (fx+ ,nxt 1) ,nxt))
+         (let* ((_isb (and (fx< ,nxt ,n) (fx= (byte ,s ,nxt) 10))) (_nx (if _isb (fx+ ,nxt 1) ,nxt))
                 (_can (and _use (fx< ,hi ,n) (fx= (byte ,s ,hi) 10) (or (fx= ,tag 1) _isb)))
                 (_cend (if (fx= ,tag 1) ,nxt _nx))
-                ((_bc1 !i64-vec)
-                 (if _can (bc-put-if! ,bc ,s _sp _cend ,mtag _o0 (fx- _s2l _o0) 0)
-                   (bc-put-if! ,bc ,s _sp ,hi ,mtag _o0 0 0))))
-           (stream-blocks-loop _s2 ,s _nx ,tcells ,seen-refs (fx- ,cap _s2l) 0 _bc1 ,cfg)))))
+                ((_bc1 !i64-vec) (if _can (bc-put-if! ,bc ,s _sp _cend ,mtag _o0 (fx- _s2l _o0) 0) (bc-put-if! ,bc ,s _sp ,hi ,mtag _o0 0 0))))
+           (stream-blocks-loop _s2 ,s _nx 0 _bc1 ,cfg)))))
 
   ;; Macro emitting a standalone paragraph via open-ended bcache clause probe + single plain fallback.
-  (defmacro sbl-para-fast! (s pos p eol nxt n tcells seen-refs sb rem bc cfg)
-    `(let* ((_bon (fx> (i64-vec-ref ,bc 391) 0)) (_phi (d-hws-bwd ,s ,p ,eol)) (_lpk (if _bon (find-para-lead ,s ,p _phi) -1))
+  (defmacro sbl-para-fast! (s pos p eol nxt n sb bc cfg)
+    `(let* ((_bon (fx> (i64-vec-ref ,bc 263) 0)) (_phi (d-hws-bwd ,s ,p ,eol)) (_lpk (if _bon (find-para-lead ,s ,p _phi) -1))
             (_p2 (if (fx>= _lpk 0) (fxand _lpk 134217727) -1))
             (_cln (and (fx>= _lpk 0) (fx= (fxand (fxshr _lpk 27) 1) 1)))
             (_j (if (fx>= _lpk 0) (fx+ ,p (fxshr _lpk 28)) -1))
             (_cap (directcfg-cap ,cfg))
             (_hb (if (fx>= _lpk 0) (bc-probe-ro ,bc ,s _p2 _phi 8 nil) -1))
             ((_bc0 !i64-vec) (if (fx= _hb -1) ,bc (bc-apply-probe! ,bc _hb)))
-            (_hbrk (if (fx>= _hb 0) (fx+ _p2 (i64-vec-ref _bc0 (fx+ _hb 1))) -1))
+            (_hbrk (if (fx>= _hb 0) (fx+ _p2 (fxshr (i64-vec-ref _bc0 _hb) 28)) -1))
             (_hit (and (fx>= _hb 0) (fx< _hbrk _phi) (fx= (byte ,s _hbrk) 91)))
             (_brk (cond (_hit _hbrk) ((fx>= _lpk 0) (find-para-clause-end ,s _p2 _phi)) (t -1))))
        (cond
          (_hit
-          (let* (((_sc !strbuf) (emit-para-clause-bc! ,sb ,s ,p _j _p2 _hbrk _phi _cln _hb ,rem _bc0 ,cfg)) (_scl (strbuf-len _sc)))
+          (let* (((_sc !strbuf) (emit-para-clause-bc! ,sb ,s ,p _j _p2 _hbrk _phi _cln _hb _bc0 ,cfg)) (_scl (strbuf-len _sc)))
             (if (fx<= _scl 3) _sc
               (let ((_nx (if (and (fx< ,nxt ,n) (fx= (byte ,s ,nxt) 10)) (fx+ ,nxt 1) ,nxt)))
-                (stream-blocks-loop _sc ,s _nx ,tcells ,seen-refs (fx- _cap _scl) 0 _bc0 ,cfg)))))
+                (stream-blocks-loop _sc ,s _nx 0 _bc0 ,cfg)))))
          ((fx>= _brk 0)
-          (let* ((_pnd (fx+ (fx* (fx- _phi ,p) (directcfg-factor ,cfg)) 48))
-                 (_pr0 (if (fx>= ,rem _pnd) ,rem (fx- _cap (strbuf-len ,sb)))))
-            (if (fx< _pr0 _pnd) (sb-bail3 ,sb)
+          (let ((_pnd (fx+ (fx* (fx- _phi ,p) (directcfg-factor ,cfg)) 48)) (_r0 (fx- _cap (strbuf-len ,sb))))
+            (if (fx< _r0 _pnd) (sb-bail3 ,sb)
               (let* (((_sa !strbuf) (emit-para-lead-code! ,sb ,s ,p _j _p2 _cln)) (_o0 (strbuf-len _sa))
                      ((_sb1 !strbuf) (emit-inline-at! _sa ,s _p2 _brk 0 ,cfg)) (_o1 (strbuf-len _sb1)))
                 (if (fx<= _o1 3) _sb1
                   (let* (((_bc1 !i64-vec) (bc-put-if! _bc0 ,s _p2 _brk 8 _o0 (fx- _o1 _o0) 0))
                          ((_sc !strbuf) (emit-inline-at! _sb1 ,s _brk _phi 0 ,cfg)) (_scl (strbuf-len _sc)))
                     (if (fx<= _scl 3) _sc
-                      (stream-blocks-loop (strbuf-push-str! _sc "</p>\n") ,s ,nxt ,tcells ,seen-refs (fx- _cap (fx+ _scl 5)) 0 _bc1 ,cfg))))))))
+                      (stream-blocks-loop (strbuf-push-str! _sc "</p>\n") ,s ,nxt 0 _bc1 ,cfg))))))))
          (t
-          (let* ((_p0 (strbuf-len ,sb)) ((_sp !strbuf) (emit-para-line! ,sb ,s ,p ,eol ,rem ,cfg)) (_spl (strbuf-len _sp)))
+          (let* ((_p0 (strbuf-len ,sb)) ((_sp !strbuf) (emit-para-line! ,sb ,s ,p _phi ,cfg)) (_spl (strbuf-len _sp)))
             (if (fx<= _spl 3) _sp
-              (let* ((_isb (and _bon (fx< ,nxt ,n) (fx= (byte ,s ,nxt) 10) (fx> _spl _p0)))
-                     (_nx (if _isb (fx+ ,nxt 1) ,nxt))
+              (let* ((_isb (and _bon (fx< ,nxt ,n) (fx= (byte ,s ,nxt) 10) (fx> _spl _p0))) (_nx (if _isb (fx+ ,nxt 1) ,nxt))
                      ((_bc1 !i64-vec) (if _isb (bc-put-if! _bc0 ,s ,pos _nx 1 _p0 (fx- _spl _p0) 0) _bc0)))
-                (stream-blocks-loop _sp ,s _nx ,tcells ,seen-refs (fx- _cap _spl) 0 _bc1 ,cfg))))))))
+                (stream-blocks-loop _sp ,s _nx 0 _bc1 ,cfg))))))))
 
   ;; Out-of-line GFM table header helper (sb param 0, compact Wasm32).
-  (def- emit-tbl-head! ((sb !strbuf) (s str) (p i64) (eol i64) (nc i64) (al i64) (tcells i64) (rem i64) (cfg DirectCfg)) -> !strbuf
-    (let* ((hc (count-header-cells-fast s p eol)) (tc1 (fx+ tcells nc))
-           (nd (fx+ (fx* (fx- eol p) (directcfg-factor cfg)) (fx+ (fx* nc 32) 64)))
-           (r0 (if (fx>= rem nd) rem (fx- (directcfg-cap cfg) (strbuf-len sb)))))
+  (def- emit-tbl-head! ((sb !strbuf) (s str) (p i64) (eol i64) (nc i64) (al i64) (tcells i64) (cfg DirectCfg)) -> !strbuf
+    (let ((hc (count-header-cells-fast s p eol)) (tc1 (fx+ tcells nc))
+          (nd (fx+ (fx* (fx- eol p) (directcfg-factor cfg)) (fx+ (fx* nc 32) 64)))
+          (r0 (fx- (directcfg-cap cfg) (strbuf-len sb))))
       (if (or (not (fx= hc nc)) (fx> tc1 (directcfg-max-tc cfg)) (fx< r0 nd))
         (sb-bail3 sb)
         (stream-table-row! (strbuf-push-str! sb "<table>\n<thead>\n<tr>\n") s p eol nc al 4 cfg))))
 
   ;; Macro dispatching single-line paragraph or GFM pipe table header inside stream-blocks-loop (bc updated before call -> PWF!).
-  (defmacro sbl-para-or-tbl! (s pos p eol nxt n tcells seen-refs sb rem bc cfg)
+  (defmacro sbl-para-or-tbl! (s pos p eol nxt n sb bc cfg)
     `(if (d-blank? ,s ,nxt ,n)
-       (sbl-para-fast! ,s ,pos ,p ,eol ,nxt ,n ,tcells ,seen-refs ,sb ,rem ,bc ,cfg)
+       (sbl-para-fast! ,s ,pos ,p ,eol ,nxt ,n ,sb ,bc ,cfg)
        (let* ((_eol2 (d-eol ,s ,nxt ,n)) (_p2 (if (and (fx< ,nxt _eol2) (fx= (byte ,s ,nxt) 32)) (d-skip-sp ,s (fx+ ,nxt 1) _eol2) ,nxt))
               (_ind2 (fx- _p2 ,nxt)))
          (if (or (fx> _ind2 3) (fx>= _p2 _eol2) (fx= (byte ,s _p2) 9)
@@ -1698,13 +1711,11 @@
            (sb-bail3 ,sb)
            (let ((_pk (parse-delim-row-packed ,s _p2 _eol2)))
              (if (fx< _pk 0) (sb-bail3 ,sb)
-               (let* ((_nc (fxand _pk 63)) (_ad (if (fx< _eol2 ,n) (fx+ _eol2 1) ,n)) (_t0 (strbuf-len ,sb))
-                      ((_bc1 !i64-vec) (put (put (put ,bc 384 ,pos) 385 _t0) 386 ,tcells))
-                      ((_s1 !strbuf) (emit-tbl-head! ,sb ,s ,p ,eol _nc (fxshr _pk 6) ,tcells ,rem ,cfg))
+               (let* ((_nc (fxand _pk 63)) (_ad (if (fx< _eol2 ,n) (fx+ _eol2 1) ,n)) (_t0 (strbuf-len ,sb)) (_tc (i64-vec-ref ,bc 268))
+                      ((_bc1 !i64-vec) (put (put (put (put ,bc 256 ,pos) 257 _t0) 258 _tc) 268 (fx+ _tc _nc)))
+                      ((_s1 !strbuf) (emit-tbl-head! ,sb ,s ,p ,eol _nc (fxshr _pk 6) _tc ,cfg))
                       (_s1l (strbuf-len _s1)))
-                 (if (fx<= _s1l 3) _s1
-                   (stream-blocks-loop _s1 ,s _ad (fx+ ,tcells _nc) ,seen-refs (fx- (directcfg-cap ,cfg) _s1l)
-                     (fx- -1 (fxshl _pk 1)) _bc1 ,cfg)))))))))
+                 (if (fx<= _s1l 3) _s1 (stream-blocks-loop _s1 ,s _ad (fx- -1 (fxshl _pk 1)) _bc1 ,cfg)))))))))
 
   ;; True when line at nxt starts a valid 2-space sublist item `"  <c2> "` (returns c2 or 0).
   (def- peek-sublist-ch ((s str) (nxt i64) (n i64)) -> i64
@@ -1725,274 +1736,241 @@
                    (or (fx= (fx+ np 1) neol) (hws-p (byte s (fx+ np 1))))
                    (not-hr-fast? s np neol ch)))))))
 
-  ;; Records closed list full-span and 2nd-item tail (when available) into bc under mtag = ch + 256, marking bc[393]=1.
-  ;; Skips once bc[393] > 0 so stale bc[387..390] from an earlier list are never read across intermediate blocks/tables.
+  ;; Records closed list full-span and 2nd-item tail (when available) into bc under mtag = ch + 256, marking bc[265]=1.
+  ;; Skips once bc[265] > 0 so stale bc[259..262] from an earlier list are never read across intermediate blocks/tables.
   (def- record-list-tails! ((bc !i64-vec) (s str) (end i64) (n i64) (ch i64) (out1 i64)) -> !i64-vec
-    (if (or (fx<= (i64-vec-ref bc 391) 0) (fx> (i64-vec-ref bc 393) 0)) bc
+    (if (or (fx<= (i64-vec-ref bc 263) 0) (fx> (i64-vec-ref bc 265) 0)) bc
       (let* ((mtag (fx+ ch 256))
-             (s1 (i64-vec-ref bc 387)) (o1 (i64-vec-ref bc 388)) (s2 (i64-vec-ref bc 389)) (o2 (i64-vec-ref bc 390))
+             (s1 (i64-vec-ref bc 259)) (o1 (i64-vec-ref bc 260)) (s2 (i64-vec-ref bc 261)) (o2 (i64-vec-ref bc 262))
              ((bc1 !i64-vec) (if (and (fx>= s1 0) (fx> end s1) (fx> out1 o1))
-                               (put (bcache-put! bc (bcache-hash16 s s1 n mtag) s1 (fx- end s1) mtag o1 (fx- out1 o1) 0) 393 1) bc)))
+                               (put (bcache-put! bc (bcache-hash16 s s1 n mtag) s1 (fx- end s1) mtag o1 (fx- out1 o1) 0) 265 1) bc)))
         (if (and (fx>= s2 0) (fx> end s2) (fx> out1 o2))
-          (put (bcache-put! bc1 (bcache-hash16 s s2 n mtag) s2 (fx- end s2) mtag o2 (fx- out1 o2) 0) 393 1) bc1))))
+          (put (bcache-put! bc1 (bcache-hash16 s s2 n mtag) s2 (fx- end s2) mtag o2 (fx- out1 o2) 0) 265 1) bc1))))
 
   ;; Macro handling fenced code block opening via open-ended tail+closing-fence bcache (skips find-close-fence-fast & sfind on hit).
-  (defmacro sbl-fence! (s pos p eol nxt n ind ch tcells seen-refs sb rem bc cfg cap)
+  (defmacro sbl-fence! (s pos p eol nxt n ind ch sb bc cfg cap)
     `(let* ((_f3 (and (fx= ,ind 0) (fx= ,ch 96) (fx<= (fx+ ,p 3) ,eol) (fx= (byte ,s (fx+ ,p 1)) 96)
                       (fx= (byte ,s (fx+ ,p 2)) 96) (or (fx= (fx+ ,p 3) ,eol) (clean-lang-tag? ,s (fx+ ,p 3) ,eol))))
             (_fl (if _f3 3 (count-byte-run ,s ,p ,eol ,ch))) (_af (fx+ ,p _fl)))
        (if (or _f3 (and (fx>= _fl 3) (or (fx= ,ch 126) (fx< (find-byte-fast ,s _af ,eol 96) 0))))
-         (let* ((_il (if _f3 _af (d-hws-fwd ,s _af ,eol)))
-                (_ih0 (if _f3 ,eol (d-hws-bwd ,s _il ,eol)))
-                (_ih (if _f3 ,eol (scan-first-word-end ,s _il _ih0))))
+         (let* ((_il (if _f3 _af (d-hws-fwd ,s _af ,eol))) (_ih0 (if _f3 ,eol (d-hws-bwd ,s _il ,eol))) (_ih (if _f3 ,eol (scan-first-word-end ,s _il _ih0))))
            (if (and (not _f3) (or (fx> ,ind 0) (fx>= (find-byte-fast ,s _il _ih0 92) 0) (fx>= (find-byte-fast ,s _il _ih0 38) 0)))
              (sb-bail3 ,sb)
-             (let* ((_fmtag (fxor 5 (fxor (fxshl ,ch 4) (fxshl _fl 12))))
-                    (_bon (fx> (i64-vec-ref ,bc 391) 0))
+             (let* ((_fmtag (fxor 5 (fxor (fxshl ,ch 4) (fxshl _fl 12)))) (_bon (fx> (i64-vec-ref ,bc 263) 0))
                     (_l1ok (and _bon (fx< ,nxt ,n) (let ((_fb (byte ,s ,nxt))) (and (not (fx= _fb ,ch)) (not (fx= _fb 32))))))
                     (_sp (if (and _f3 _l1ok) (find-fence-lparen ,s ,nxt (if (fx< (fx+ ,nxt 32) ,n) (fx+ ,nxt 32) ,n)) -1))
                     (_hsp (if (fx> _sp ,nxt) (bc-probe-ro ,bc ,s _sp ,n _fmtag nil) -1)))
                (if (fx>= _hsp 0)
                  (let* (((_bc0 !i64-vec) (bc-apply-probe! ,bc _hsp))
-                        ((_s1 !strbuf) (emit-fence-sp-hit! ,sb ,s _il _ih ,nxt _sp _hsp ,rem _bc0 ,cap))
-                        (_o1 (strbuf-len _s1)))
-                   (if (fx<= _o1 3) _s1
-                     (let* ((_nx0 (fx+ _sp (i64-vec-ref _bc0 (fx+ _hsp 1))))
-                            (_nx (if (and (fx< _nx0 ,n) (fx= (byte ,s _nx0) 10)) (fx+ _nx0 1) _nx0)))
-                       (stream-blocks-loop _s1 ,s _nx ,tcells ,seen-refs (fx- ,cap _o1) 0 _bc0 ,cfg))))
+                        ((_s1 !strbuf) (emit-fence-sp-hit! ,sb ,s _il _ih ,nxt _sp _hsp _bc0 ,cap)))
+                   (if (fx<= (strbuf-len _s1) 3) _s1
+                     (let* ((_nx0 (fx+ _sp (fxshr (i64-vec-ref _bc0 _hsp) 28))) (_nx (if (and (fx< _nx0 ,n) (fx= (byte ,s _nx0) 10)) (fx+ _nx0 1) _nx0)))
+                       (stream-blocks-loop _s1 ,s _nx 0 _bc0 ,cfg))))
                  (let* ((_e1 (d-eol ,s ,nxt ,n)) (_tlo (if (fx< _e1 ,n) (fx+ _e1 1) ,n))
                         (_hb (if (and _l1ok (fx< _tlo ,n)) (bc-probe-ro ,bc ,s _tlo ,n _fmtag nil) -1))
                         ((_bc0 !i64-vec) (if (fx= _hb -1) ,bc (bc-apply-probe! ,bc _hb))))
                    (if (fx>= _hb 0)
-                     (let* (((_s1 !strbuf) (emit-fence-l1! ,sb ,s _il _ih ,nxt _tlo _tlo -1 _f3 ,rem ,cap))
-                            (_o0 (strbuf-len _s1)))
-                       (if (fx<= _o0 3) _s1
-                         (let* (((_s2 !strbuf) (bc-copy! _s1 (i64-vec-ref _bc0 (fx+ _hb 3)) (i64-vec-ref _bc0 (fx+ _hb 4)) ,cap))
-                                (_o1 (strbuf-len _s2)))
-                           (if (fx<= _o1 3) _s2
-                             (let* ((_nx0 (fx+ _tlo (i64-vec-ref _bc0 (fx+ _hb 1))))
-                                    (_nx (if (and (fx< _nx0 ,n) (fx= (byte ,s _nx0) 10)) (fx+ _nx0 1) _nx0)))
-                               (stream-blocks-loop _s2 ,s _nx ,tcells ,seen-refs (fx- ,cap _o1) 0 _bc0 ,cfg))))))
+                     (let (((_s1 !strbuf) (emit-fence-l1! ,sb ,s _il _ih ,nxt _tlo _tlo -1 _f3 ,cap)))
+                       (if (fx<= (strbuf-len _s1) 3) _s1
+                         (let* ((_w2 (i64-vec-ref _bc0 (fx+ _hb 2))) ((_s2 !strbuf) (bc-copy! _s1 (fxand _w2 268435455) (fxshr _w2 28) ,cap)))
+                           (if (fx<= (strbuf-len _s2) 3) _s2
+                             (let* ((_nx0 (fx+ _tlo (fxshr (i64-vec-ref _bc0 _hb) 28))) (_nx (if (and (fx< _nx0 ,n) (fx= (byte ,s _nx0) 10)) (fx+ _nx0 1) _nx0)))
+                               (stream-blocks-loop _s2 ,s _nx 0 _bc0 ,cfg))))))
                      (bind (_chi _aff) (find-close-fence-fast ,s ,nxt ,nxt ,n ,ch _fl)
                        (if (fx< _chi 0) (sb-bail3 ,sb)
-                         (let* ((_tlo0 (if (and (fx> _sp ,nxt) (fx< _sp _chi)) _sp _tlo))
-                                (_tlo1 (if (fx< _tlo0 _chi) _tlo0 _chi))
-                                (_can (and (fx>= (fx- _chi _tlo1) 32) (fx> (i64-vec-ref _bc0 391) 0)
-                                           (fx> _aff _tlo1) (fx= (byte ,s (fx- _aff 1)) 10)))
-                                (_h1 (if (fx<= (fx- (if _can _tlo1 _chi) ,nxt) 256) (i64-vec-ref _bc0 395)
-                                       (next-html-hit ,s ,nxt ,n (i64-vec-ref _bc0 395))))
-                                (_h2 (if _can (next-html-hit ,s _tlo1 ,n _h1) _h1))
-                                ((_bc1 !i64-vec) (put _bc0 395 _h2))
-                                ((_s1 !strbuf) (emit-fence-l1! ,sb ,s _il _ih ,nxt (if _can _tlo1 _chi) _chi _h1 _f3 ,rem ,cap))
-                                (_o0 (strbuf-len _s1)))
+                         (let* ((_tlo0 (if (and (fx> _sp ,nxt) (fx< _sp _chi)) _sp _tlo)) (_tlo1 (if (fx< _tlo0 _chi) _tlo0 _chi))
+                                (_can (and (fx>= (fx- _chi _tlo1) 32) (fx> (i64-vec-ref _bc0 263) 0) (fx> _aff _tlo1) (fx= (byte ,s (fx- _aff 1)) 10)))
+                                (_h1 (if (fx<= (fx- (if _can _tlo1 _chi) ,nxt) 256) (i64-vec-ref _bc0 267) (next-html-hit ,s ,nxt ,n (i64-vec-ref _bc0 267))))
+                                (_h2 (if _can (next-html-hit ,s _tlo1 ,n _h1) _h1)) ((_bc1 !i64-vec) (put _bc0 267 _h2))
+                                ((_s1 !strbuf) (emit-fence-l1! ,sb ,s _il _ih ,nxt (if _can _tlo1 _chi) _chi _h1 _f3 ,cap)) (_o0 (strbuf-len _s1)))
                            (if (fx<= _o0 3) _s1
-                             (let* (((_s2 !strbuf) (if _can (push-esc-code-simd! _s1 ,s _tlo1 _chi _h2) _s1))
-                                    (_o1 (strbuf-len _s2)))
-                               (if (fx<= _o1 3) _s2
-                                 (let* (((_s3 !strbuf) (push-lit! _s2 "</code></pre>\n"))
-                                        (_s3l (strbuf-len _s3))
+                             (let (((_s2 !strbuf) (if _can (push-esc-code-simd! _s1 ,s _tlo1 _chi _h2) _s1)))
+                               (if (fx<= (strbuf-len _s2) 3) _s2
+                                 (let* (((_s3 !strbuf) (push-lit! _s2 "</code></pre>\n")) (_s3l (strbuf-len _s3))
                                         ((_bc2 !i64-vec) (if _can (bc-put-if! _bc1 ,s _tlo1 _aff _fmtag _o0 (fx- _s3l _o0) 0) _bc1)))
-                                   (stream-blocks-loop _s3 ,s _aff ,tcells ,seen-refs (fx- ,cap _s3l) 0 _bc2 ,cfg))))))))))))))
-         (stream-blocks-loop ,sb ,s ,pos ,tcells ,seen-refs ,rem (fx+ 65536 ,eol) ,bc ,cfg))))
+                                   (stream-blocks-loop _s3 ,s _aff 0 _bc2 ,cfg))))))))))))))
+         (stream-blocks-loop ,sb ,s ,pos (fx+ 65536 ,eol) ,bc ,cfg))))
 
   ;; Out-of-line GFM table close helper (eliminates duplicated closing literal expansion inside stream-blocks-loop).
-  (def- emit-tbl-close! ((sb !strbuf) (rem i64) (cap i64) (hb bool)) -> !strbuf
-    (let ((r0 (if (fx>= rem 32) rem (fx- cap (strbuf-len sb)))))
-      (cond
-        ((fx< r0 32) (sb-bail3 sb))
-        (hb (strbuf-push-str! sb "</tbody>\n</table>\n"))
-        (t (strbuf-push-str! sb "</tr>\n</thead>\n</table>\n")))))
+  (def- emit-tbl-close! ((sb !strbuf) (cap i64) (hb bool)) -> !strbuf
+    (let ((r0 (fx- cap (strbuf-len sb))))
+      (cond ((fx< r0 32) (sb-bail3 sb)) (hb (strbuf-push-str! sb "</tbody>\n</table>\n")) (t (strbuf-push-str! sb "</tr>\n</thead>\n</table>\n")))))
 
   ;; Out-of-line GFM table body row helper (sb param 0, compact Wasm32).
-  (def- emit-tbl-body! ((sb !strbuf) (s str) (p i64) (eol i64) (nc i64) (al i64) (hb bool)
-                         (tcells i64) (rem i64) (cfg DirectCfg) (cap i64)) -> !strbuf
-    (let* ((tc1 (fx+ tcells nc)) (nd (fx+ (fx* (fx- eol p) (directcfg-factor cfg)) (fx+ (fx* nc 32) 64)))
-           (r0 (if (fx>= rem nd) rem (fx- cap (strbuf-len sb)))))
+  (def- emit-tbl-body! ((sb !strbuf) (s str) (p i64) (eol i64) (nc i64) (al i64) (hb bool) (tcells i64) (cfg DirectCfg) (cap i64)) -> !strbuf
+    (let ((tc1 (fx+ tcells nc)) (nd (fx+ (fx* (fx- eol p) (directcfg-factor cfg)) (fx+ (fx* nc 32) 64)))
+          (r0 (fx- cap (strbuf-len sb))))
       (if (or (fx> tc1 (directcfg-max-tc cfg)) (fx< r0 nd)) (sb-bail3 sb)
         (let* (((s1 !strbuf) (if hb (strbuf-push-str! sb "<tr>\n") (strbuf-push-str! sb "</tr>\n</thead>\n<tbody>\n<tr>\n")))
                ((s2 !strbuf) (stream-table-row! s1 s p eol nc al 0 cfg)))
           (if (fx<= (strbuf-len s2) 3) s2 (strbuf-push-str! s2 "</tr>\n"))))))
 
   ;; Macro executing one GFM table body step (mode < 0) inside stream-blocks-loop via out-of-line helpers.
-  (defmacro sbl-table-step! (s pos n tcells seen-refs sb rem mode bc cfg cap)
+  (defmacro sbl-table-step! (s pos n sb mode bc cfg cap)
     `(let* ((_u (fx- -1 ,mode)) (_hb (fx= (fxand _u 1) 1)) (_nc (fxand (fxshr _u 1) 63)) (_al (fxshr _u 7)))
        (if (fx= (byte ,s ,pos) 10)
-         (let* (((_s1 !strbuf) (emit-tbl-close! ,sb ,rem ,cap _hb)) (_o1 (strbuf-len _s1)))
+         (let* (((_s1 !strbuf) (emit-tbl-close! ,sb ,cap _hb)) (_o1 (strbuf-len _s1)))
            (if (fx<= _o1 3) _s1
-             (let* ((_ts (i64-vec-ref ,bc 384)) (_to0 (i64-vec-ref ,bc 385)) (_tc0 (i64-vec-ref ,bc 386)) (_nx (fx+ ,pos 1))
-                    ((_bc1 !i64-vec) (if (fx>= _ts 0) (bc-put-if! ,bc ,s _ts _nx 1 _to0 (fx- _o1 _to0) (fx- ,tcells _tc0)) ,bc)))
-               (stream-blocks-loop _s1 ,s _nx ,tcells ,seen-refs (fx- ,cap _o1) 0 _bc1 ,cfg))))
+             (let* ((_ts (i64-vec-ref ,bc 256)) (_to0 (i64-vec-ref ,bc 257)) (_tc0 (i64-vec-ref ,bc 258)) (_tc (i64-vec-ref ,bc 268)) (_nx (fx+ ,pos 1))
+                    ((_bc1 !i64-vec) (if (fx>= _ts 0) (bc-put-if! ,bc ,s _ts _nx 1 _to0 (fx- _o1 _to0) (fx- _tc _tc0)) ,bc)))
+               (stream-blocks-loop _s1 ,s _nx 0 _bc1 ,cfg))))
          (let* ((_eol (d-eol ,s ,pos ,n)) (_nx (if (fx< _eol ,n) (fx+ _eol 1) ,n))
                 (_p (if (fx= (byte ,s ,pos) 32) (d-skip-sp ,s (fx+ ,pos 1) _eol) ,pos)) (_ind (fx- _p ,pos)))
            (cond
              ((fx>= _p _eol)
-              (let* (((_s1 !strbuf) (emit-tbl-close! ,sb ,rem ,cap _hb)) (_o1 (strbuf-len _s1)))
-                (if (fx<= _o1 3) _s1 (stream-blocks-loop _s1 ,s _nx ,tcells ,seen-refs (fx- ,cap _o1) 0 ,bc ,cfg))))
+              (let (((_s1 !strbuf) (emit-tbl-close! ,sb ,cap _hb))) (if (fx<= (strbuf-len _s1) 3) _s1 (stream-blocks-loop _s1 ,s _nx 0 ,bc ,cfg))))
              ((or (fx= (byte ,s _p) 9)
                   (and (fx<= _ind 3) (let ((_ch (byte ,s _p)))
                                        (and (not (fx= _ch 124))
                                             (or (fx= _ch 62) (fx= _ch 35) (fx= _ch 96) (fx= _ch 126) (fx= _ch 45)
                                                 (fx= _ch 42) (fx= _ch 95) (fx= _ch 43) (digit-p _ch))))))
               (sb-bail3 ,sb))
-             (t (let* (((_s2 !strbuf) (emit-tbl-body! ,sb ,s _p _eol _nc _al _hb ,tcells ,rem ,cfg ,cap)) (_o2 (strbuf-len _s2)))
-                  (if (fx<= _o2 3) _s2
-                    (stream-blocks-loop _s2 ,s _nx (fx+ ,tcells _nc) ,seen-refs (fx- ,cap _o2)
-                      (if _hb ,mode (fx- ,mode 1)) ,bc ,cfg)))))))))
+             (t (let* ((_tc (i64-vec-ref ,bc 268)) ((_s2 !strbuf) (emit-tbl-body! ,sb ,s _p _eol _nc _al _hb _tc ,cfg ,cap)))
+                  (if (fx<= (strbuf-len _s2) 3) _s2
+                    (stream-blocks-loop _s2 ,s _nx (if _hb ,mode (fx- ,mode 1)) (put ,bc 268 (fx+ _tc _nc)) ,cfg)))))))))
 
-  ;; Zero-tape 1-pass Markdown streamer (sb param 0, zero PWF fallbacks) with whole-block/tail backref memoization.
-  ;; mode: 0 = block, >0 = bullet list (ch | sub-ch<<8), <0 = table body (-1 - (has-body | packed<<1)).
-  (def- stream-blocks-loop ((sb !strbuf) (s str) (pos i64) (tcells i64) (seen-refs i64)
-                            (rem i64) (mode i64) (bc !i64-vec) (cfg DirectCfg)) -> !strbuf
-    (let ((n (directcfg-n cfg))
-          (cap (directcfg-cap cfg)))
+  ;; Zero-tape 6-GPR-param 1-pass Markdown streamer (sb param 0, zero TLS spills; bc[268]=tcells, bc[269]=seen-refs).
+  ;; mode: 0 = block, >0 = bullet list (ch | sub-ch<<8), <0 = table body (-1 - (has-body | packed<<1)), >=65536 = para/tbl eol.
+  (def- stream-blocks-loop ((sb !strbuf) (s str) (pos i64) (mode i64) (bc !i64-vec) (cfg DirectCfg)) -> !strbuf
+    (let ((n (directcfg-n cfg)) (cap (directcfg-cap cfg)))
       (cond
         ((fx>= pos n)
-         (cond
-           ((not (fx= seen-refs (directcfg-exp-refs cfg))) (sb-bail3 sb))
-           ((fx= mode 0) sb)
-           (t (let ((r0 (if (fx>= rem 32) rem (fx- cap (strbuf-len sb)))))
-                (cond
-                  ((fx< r0 32) (sb-bail3 sb))
-                  ((fx< mode 0) (if (fx= (fxand (fx- -1 mode) 1) 1) (push-lit! sb "</tbody>\n</table>\n") (push-lit! sb "</tr>\n</thead>\n</table>\n")))
-                  ((fx> (fxshr mode 8) 0) (push-lit! (push-lit! sb "</ul>\n</li>\n") "</ul>\n"))
-                  (t (push-lit! sb "</ul>\n")))))))
-        ((fx< mode 0)
-         (sbl-table-step! s pos n tcells seen-refs sb rem mode bc cfg cap))
+         (let ((r0 (fx- cap (strbuf-len sb))))
+           (cond
+             ((not (fx= (i64-vec-ref bc 269) (directcfg-exp-refs cfg))) (sb-bail3 sb))
+             ((fx= mode 0) sb)
+             ((fx< r0 32) (sb-bail3 sb))
+             ((fx< mode 0) (if (fx= (fxand (fx- -1 mode) 1) 1) (push-lit! sb "</tbody>\n</table>\n") (push-lit! sb "</tr>\n</thead>\n</table>\n")))
+             ((fx> (fxshr mode 8) 0) (push-lit! (push-lit! sb "</ul>\n</li>\n") "</ul>\n"))
+             (t (push-lit! sb "</ul>\n")))))
+        ((fx= mode 0)
+         (let ((b0 (byte s pos)))
+           (if (fx= b0 10) (stream-blocks-loop sb s (fx+ pos 1) 0 bc cfg)
+             (let* ((try-bc (and (not (fx= b0 35)) (not (fx= b0 96)) (not (fx= b0 126)) (not (fx= b0 62)) (not (fx= b0 45)) (not (fx= b0 91))))
+                    (b (if try-bc (bc-probe-ro bc s pos n 1 nil) -1))
+                    ((bc !i64-vec) (if (fx= b -1) bc (bc-apply-probe! bc b))))
+               (cond
+                 ((fx>= b 0)
+                  (let* ((tc0 (i64-vec-ref bc 268)) (tc1 (fx+ tc0 (i64-vec-ref bc (fx+ b 3)))) (cur (strbuf-len sb))
+                         (w2 (i64-vec-ref bc (fx+ b 2))) (olen (fxshr w2 28)) (nx (fx+ pos (fxshr (i64-vec-ref bc b) 28))))
+                    (if (or (fx> tc1 (directcfg-max-tc cfg)) (fx> olen (fx- cap cur))) (sb-bail3 sb)
+                      (stream-blocks-loop (strbuf-push-backref! sb (fx- cur (fxand w2 268435455)) olen) s nx 0
+                        (if (fx= tc1 tc0) bc (put bc 268 tc1)) cfg))))
+                 ((and (fx= b0 45) (fx<= (fx+ pos 3) n) (fx= (byte s (fx+ pos 1)) 45) (fx= (byte s (fx+ pos 2)) 45)
+                       (or (fx= (fx+ pos 3) n) (fx= (byte s (fx+ pos 3)) 10)))
+                  (let* ((nxt3 (if (fx< (fx+ pos 3) n) (fx+ pos 4) n)) (nxt4 (if (and (fx< nxt3 n) (fx= (byte s nxt3) 10)) (fx+ nxt3 1) nxt3))
+                         (r0 (fx- cap (strbuf-len sb))))
+                    (if (fx< r0 8) (sb-bail3 sb) (stream-blocks-loop (push-lit! sb "<hr />\n") s nxt4 0 bc cfg))))
+                 ((and (fx= b0 45) (fx< (fx+ pos 2) n) (fx= (byte s (fx+ pos 1)) 32)
+                       (let ((b2 (byte s (fx+ pos 2)))) (and (not (fx= b2 45)) (not (fx= b2 32)) (not (fx= b2 9)) (not (fx= b2 10)))))
+                  (let ((r0 (fx- cap (strbuf-len sb))))
+                    (if (or (fx< (directcfg-md cfg) 1) (fx< r0 8)) (sb-bail3 sb)
+                      (stream-blocks-loop (push-lit! sb "<ul>\n") s pos 45 (if (fx> (i64-vec-ref bc 265) 0) bc (put (put bc 259 -1) 261 -1)) cfg))))
+                 (t
+                  (bind (phb plo0 psp0 plvl)
+                    (cond
+                      ((and (fx= b0 35) (fx< (fx+ pos 3) n))
+                       (if (and (fx= (byte s (fx+ pos 1)) 35) (fx= (byte s (fx+ pos 2)) 32) (not (fx= (byte s (fx+ pos 3)) 32)))
+                         (bind (hb sp0) (probe-pfx-bc bc s (fx+ pos 3) n 38 cfg) (values hb (fx+ pos 3) sp0 2))
+                         (let ((lvl (count-byte-run s pos (if (fx< (fx+ pos 7) n) (fx+ pos 7) n) 35)))
+                           (if (and (fx>= lvl 1) (fx<= lvl 6) (fx< (fx+ pos lvl) n) (fx= (byte s (fx+ pos lvl)) 32))
+                             (let ((lo0 (d-skip-sp s (fx+ (fx+ pos lvl) 1) (if (fx< (fx+ pos 16) n) (fx+ pos 16) n))))
+                               (bind (hb sp0) (probe-pfx-bc bc s lo0 n (fxor 6 (fxshl lvl 4)) cfg) (values hb lo0 sp0 lvl)))
+                             (values -1 0 0 0)))))
+                      ((and (fx= b0 62) (fx>= (directcfg-md cfg) 1) (fx< (fx+ pos 2) n))
+                       (let ((lo0 (if (fx= (byte s (fx+ pos 1)) 32) (fx+ pos 2) (fx+ pos 1))))
+                         (bind (hb sp0) (probe-pfx-bc bc s lo0 n 7 cfg) (values hb lo0 sp0 0))))
+                      (t (values -1 0 0 0)))
+                    (if (fx>= phb 0)
+                      (let* (((bc0 !i64-vec) (bc-apply-probe! bc phb))
+                             ((s1 !strbuf) (emit-pfx-bc-hit! sb s plo0 psp0 (if (fx> plvl 0) 1 5) plvl phb bc0 cap)))
+                        (if (fx<= (strbuf-len s1) 3) s1
+                          (let* ((nx0 (fx+ psp0 (fxshr (i64-vec-ref bc0 phb) 28)))
+                                 (nx (if (and (fx> plvl 0) (fx< nx0 n) (fx= (byte s nx0) 10)) (fx+ nx0 1) nx0)))
+                            (stream-blocks-loop s1 s nx 0 bc0 cfg))))
+                      (let* ((eol (d-eol s pos n)) (nxt (if (fx< eol n) (fx+ eol 1) n))
+                             (p (if (fx= b0 32) (d-skip-sp s (fx+ pos 1) eol) pos)) (ind (fx- p pos)))
+                        (cond
+                          ((fx>= p eol) (stream-blocks-loop sb s nxt 0 bc cfg))
+                          ((or (fx= (byte s p) 9) (fx>= ind 4)) (sb-bail3 sb))
+                          (t (let ((ch (byte s p)))
+                               (cond
+                                 ((or (fx= ch 35) (fx= ch 62))
+                                  (bind (ok lo hi d mtag tag tc) (parse-h-or-bq s p eol nxt n ch cfg)
+                                    (cond ((fx= ok 0) (sb-bail3 sb))
+                                          ((fx= ok 2) (stream-blocks-loop sb s pos (fx+ 65536 eol) bc cfg))
+                                          (t (sbl-emit-suffix! s lo hi d mtag tag tc nxt n sb bc cfg cap)))))
+                                 ((or (fx= ch 96) (fx= ch 126))
+                                  (sbl-fence! s pos p eol nxt n ind ch sb bc cfg cap))
+                                 ((or (fx= ch 45) (fx= ch 42) (fx= ch 95) (fx= ch 43) (digit-p ch))
+                                  (cond
+                                    ((is-hr-fast? s p eol ch)
+                                     (let ((r0 (fx- cap (strbuf-len sb))))
+                                       (if (fx< r0 8) (sb-bail3 sb) (stream-blocks-loop (push-lit! sb "<hr />\n") s nxt 0 bc cfg))))
+                                    ((and (fx= ind 0) (or (fx= ch 45) (fx= ch 42) (fx= ch 43)) (fx< (fx+ p 1) eol) (fx= (byte s (fx+ p 1)) 32))
+                                     (let ((r0 (fx- cap (strbuf-len sb))))
+                                       (if (or (fx< (directcfg-md cfg) 1) (fx< r0 8)) (sb-bail3 sb)
+                                         (stream-blocks-loop (push-lit! sb "<ul>\n") s pos ch (if (fx> (i64-vec-ref bc 265) 0) bc (put (put bc 259 -1) 261 -1)) cfg))))
+                                    ((or (digit-p ch) (and (not (fx= ch 95)) (or (fx= (fx+ p 1) eol) (hws-p (byte s (fx+ p 1)))))) (sb-bail3 sb))
+                                    (t (stream-blocks-loop sb s pos (fx+ 65536 eol) bc cfg))))
+                                 ((fx= ch 91)
+                                  (bind (rok _r2) (try-scan-ref-def s p eol nxt n (directcfg-refs cfg))
+                                    (if rok (let ((sr (fx+ (i64-vec-ref bc 269) 1))) (stream-blocks-loop sb s nxt 0 (put bc 269 sr) cfg))
+                                      (stream-blocks-loop sb s pos (fx+ 65536 eol) bc cfg))))
+                                 (t (stream-blocks-loop sb s pos (fx+ 65536 eol) bc cfg)))))))))))))))
+        ((fx< mode 0) (sbl-table-step! s pos n sb mode bc cfg cap))
         ((fx>= mode 65536)
          (let* ((eol (fx- mode 65536)) (nxt (if (fx< eol n) (fx+ eol 1) n))
                 (p (if (fx= (byte s pos) 32) (d-skip-sp s (fx+ pos 1) eol) pos)))
-           (sbl-para-or-tbl! s pos p eol nxt n tcells seen-refs sb rem bc cfg)))
-        ((fx> mode 0)
-         (let* ((ch (fxand mode 255)) (sub-ch (fxshr mode 8)))
+           (sbl-para-or-tbl! s pos p eol nxt n sb bc cfg)))
+        (t
+         (let ((ch (fxand mode 255)) (sub-ch (fxshr mode 8)))
            (if (and (fx= sub-ch 0) (fx= (byte s pos) ch))
              (let* ((b (bc-probe-ro bc s pos n (fx+ ch 256) t))
                     ((bc0 !i64-vec) (if (fx= b -1) bc (bc-apply-probe! bc b))))
                (if (fx>= b 0)
-                 (let* ((end (fx+ pos (i64-vec-ref bc0 (fx+ b 1))))
+                 (let* ((end (fx+ pos (fxshr (i64-vec-ref bc0 b) 28)))
                         (nb (if (and (fx< end n) (fx<= (byte s end) 32)) (d-skip-blanks s end n) end))
-                        (cur (strbuf-len sb)) (olen (i64-vec-ref bc0 (fx+ b 4))))
+                        (cur (strbuf-len sb)) (w2 (i64-vec-ref bc0 (fx+ b 2))) (olen (fxshr w2 28)))
                    (if (or (fx> olen (fx- cap cur)) (and (fx< nb n) (list-continues-after-blank? s nb n ch))) (sb-bail3 sb)
-                     (stream-blocks-loop (strbuf-push-backref! sb (fx- cur (i64-vec-ref bc0 (fx+ b 3))) olen) s nb tcells seen-refs
-                       (fx- (fx- cap cur) olen) 0 bc0 cfg)))
+                     (stream-blocks-loop (strbuf-push-backref! sb (fx- cur (fxand w2 268435455)) olen) s nb 0 bc0 cfg)))
                  (let* ((eol (d-eol s pos n)) (nxt (if (fx< eol n) (fx+ eol 1) n)))
                    (if (and (fx<= (fx+ pos 2) eol) (fx= (byte s (fx+ pos 1)) 32) (not-hr-fast? s pos eol ch))
                      (let* ((out0 (strbuf-len sb))
-                            ((bc1 !i64-vec) (cond ((fx> (i64-vec-ref bc0 393) 0) bc0)
-                                                  ((fx< (i64-vec-ref bc0 387) 0) (put (put bc0 387 pos) 388 out0))
-                                                  ((fx< (i64-vec-ref bc0 389) 0) (put (put bc0 389 pos) 390 out0)) (t bc0)))
-                            ((s1 !strbuf) (emit-list-item-body! sb s (fx+ pos 2) eol 1 rem cfg)) (s1l (strbuf-len s1)))
-                       (if (fx<= s1l 3) s1
+                            ((bc1 !i64-vec) (cond ((fx> (i64-vec-ref bc0 265) 0) bc0)
+                                                  ((fx< (i64-vec-ref bc0 259) 0) (put (put bc0 259 pos) 260 out0))
+                                                  ((fx< (i64-vec-ref bc0 261) 0) (put (put bc0 261 pos) 262 out0)) (t bc0)))
+                            ((s1 !strbuf) (emit-list-item-body! sb s (fx+ pos 2) eol 1 (fx- cap out0) cfg)))
+                       (if (fx<= (strbuf-len s1) 3) s1
                          (let ((sc (peek-sublist-ch s nxt n)))
                            (if (fx> sc 0)
-                             (if (fx< (directcfg-md cfg) 2) (sb-bail3 s1)
-                               (stream-blocks-loop (push-lit! s1 "\n<ul>\n") s nxt tcells seen-refs (fx- cap (fx+ s1l 6)) (fxor ch (fxshl sc 8)) bc1 cfg))
-                             (stream-blocks-loop (push-lit! s1 "</li>\n") s nxt tcells seen-refs (fx- cap (fx+ s1l 6)) ch bc1 cfg)))))
+                             (if (fx< (directcfg-md cfg) 2) (sb-bail3 s1) (stream-blocks-loop (push-lit! s1 "\n<ul>\n") s nxt (fxor ch (fxshl sc 8)) bc1 cfg))
+                             (stream-blocks-loop (push-lit! s1 "</li>\n") s nxt ch bc1 cfg)))))
                      (sb-bail3 sb)))))
              (let* ((eol (d-eol s pos n)) (nxt (if (fx< eol n) (fx+ eol 1) n)))
                (cond
                  ((fx> sub-ch 0)
                   (if (and (fx<= (fx+ pos 4) eol) (fx= (byte s pos) 32) (fx= (byte s (fx+ pos 1)) 32)
                            (fx= (byte s (fx+ pos 2)) sub-ch) (fx= (byte s (fx+ pos 3)) 32) (not-hr-fast? s (fx+ pos 2) eol sub-ch))
-                    (let* (((s1 !strbuf) (emit-list-item-body! sb s (fx+ pos 4) eol 2 rem cfg)) (s1l (strbuf-len s1)))
-                      (if (fx<= s1l 3) s1
-                        (stream-blocks-loop (push-lit! s1 "</li>\n") s nxt tcells seen-refs (fx- cap (fx+ s1l 6)) mode bc cfg)))
-                    (let ((r0 (if (fx>= rem 16) rem (fx- cap (strbuf-len sb)))))
-                      (if (fx< r0 16) (sb-bail3 sb)
-                        (stream-blocks-loop (push-lit! sb "</ul>\n</li>\n") s pos tcells seen-refs (fx- r0 16) ch bc cfg)))))
+                    (let* ((out0 (strbuf-len sb)) ((s1 !strbuf) (emit-list-item-body! sb s (fx+ pos 4) eol 2 (fx- cap out0) cfg)))
+                      (if (fx<= (strbuf-len s1) 3) s1 (stream-blocks-loop (push-lit! s1 "</li>\n") s nxt mode bc cfg)))
+                    (let ((r0 (fx- cap (strbuf-len sb))))
+                      (if (fx< r0 16) (sb-bail3 sb) (stream-blocks-loop (push-lit! sb "</ul>\n</li>\n") s pos ch bc cfg)))))
                  ((d-blank? s pos n)
-                  (let ((nb (d-skip-blanks s nxt n)) (r0 (if (fx>= rem 8) rem (fx- cap (strbuf-len sb)))))
+                  (let ((nb (d-skip-blanks s nxt n)) (r0 (fx- cap (strbuf-len sb))))
                     (cond
                       ((fx< r0 8) (sb-bail3 sb))
                       ((and (fx< nb n) (list-continues-after-blank? s nb n ch)) (sb-bail3 sb))
                       (t (let* (((s1 !strbuf) (push-lit! sb "</ul>\n")) (out1 (strbuf-len s1))
-                                ((bc1 !i64-vec) (if (and (fx= (byte s pos) 10) (fx<= (i64-vec-ref bc 393) 0)) (record-list-tails! bc s nxt n ch out1) bc)))
-                           (stream-blocks-loop s1 s nb tcells seen-refs (fx- cap out1) 0 bc1 cfg))))))
-                 (t (sb-bail3 sb)))))))
-        ((fx= (byte s pos) 10) (stream-blocks-loop sb s (fx+ pos 1) tcells seen-refs rem 0 bc cfg))
-        (t
-         (let* ((b0 (byte s pos))
-                (try-bc (and (not (fx= b0 35)) (not (fx= b0 96)) (not (fx= b0 126))
-                             (not (fx= b0 62)) (not (fx= b0 45)) (not (fx= b0 91))))
-                (b (if try-bc (bc-probe-ro bc s pos n 1 nil) -1))
-                ((bc !i64-vec) (if (fx= b -1) bc (bc-apply-probe! bc b))))
-           (cond
-             ((fx>= b 0)
-              (let* ((tc1 (fx+ tcells (i64-vec-ref bc (fx+ b 5)))) (cur (strbuf-len sb)) (olen (i64-vec-ref bc (fx+ b 4))))
-                (if (or (fx> tc1 (directcfg-max-tc cfg)) (fx> olen (fx- cap cur))) (sb-bail3 sb)
-                  (stream-blocks-loop (strbuf-push-backref! sb (fx- cur (i64-vec-ref bc (fx+ b 3))) olen) s (fx+ pos (i64-vec-ref bc (fx+ b 1))) tc1 seen-refs
-                    (fx- (fx- cap cur) olen) 0 bc cfg))))
-             ((and (fx= b0 45) (fx<= (fx+ pos 3) n) (fx= (byte s (fx+ pos 1)) 45) (fx= (byte s (fx+ pos 2)) 45)
-                   (or (fx= (fx+ pos 3) n) (fx= (byte s (fx+ pos 3)) 10)))
-              (let* ((r0 (if (fx>= rem 8) rem (fx- cap (strbuf-len sb))))
-                     (nxt3 (if (fx< (fx+ pos 3) n) (fx+ pos 4) n))
-                     (nxt4 (if (and (fx< nxt3 n) (fx= (byte s nxt3) 10)) (fx+ nxt3 1) nxt3)))
-                (if (fx< r0 8) (sb-bail3 sb)
-                  (stream-blocks-loop (push-lit! sb "<hr />\n") s nxt4 tcells seen-refs (fx- r0 8) 0 bc cfg))))
-             ((and (fx= b0 45) (fx< (fx+ pos 2) n) (fx= (byte s (fx+ pos 1)) 32)
-                   (let ((b2 (byte s (fx+ pos 2)))) (and (not (fx= b2 45)) (not (fx= b2 32)) (not (fx= b2 9)) (not (fx= b2 10)))))
-              (let ((r0 (if (fx>= rem 8) rem (fx- cap (strbuf-len sb)))))
-                (if (or (fx< (directcfg-md cfg) 1) (fx< r0 8)) (sb-bail3 sb)
-                  (stream-blocks-loop (push-lit! sb "<ul>\n") s pos tcells seen-refs (fx- r0 8) 45
-                    (if (fx> (i64-vec-ref bc 393) 0) bc (put (put bc 387 -1) 389 -1)) cfg))))
-             (t
-              (bind (phb plo0 psp0 plvl)
-                (cond
-                  ((and (fx= b0 35) (fx< (fx+ pos 3) n))
-                   (let ((lvl (count-byte-run s pos (if (fx< (fx+ pos 7) n) (fx+ pos 7) n) 35)))
-                     (if (and (fx>= lvl 1) (fx<= lvl 6) (fx< (fx+ pos lvl) n) (fx= (byte s (fx+ pos lvl)) 32))
-                       (let ((lo0 (d-skip-sp s (fx+ (fx+ pos lvl) 1) (if (fx< (fx+ pos 16) n) (fx+ pos 16) n))))
-                         (bind (hb sp0) (probe-pfx-bc bc s lo0 n (fxor 6 (fxshl lvl 4)) cfg) (values hb lo0 sp0 lvl)))
-                       (values -1 0 0 0))))
-                  ((and (fx= b0 62) (fx>= (directcfg-md cfg) 1) (fx< (fx+ pos 2) n))
-                   (let ((lo0 (if (fx= (byte s (fx+ pos 1)) 32) (fx+ pos 2) (fx+ pos 1))))
-                     (bind (hb sp0) (probe-pfx-bc bc s lo0 n 7 cfg) (values hb lo0 sp0 0))))
-                  (t (values -1 0 0 0)))
-                (if (fx>= phb 0)
-                  (let* (((bc0 !i64-vec) (bc-apply-probe! bc phb))
-                         ((s1 !strbuf) (emit-pfx-bc-hit! sb s plo0 psp0 (if (fx> plvl 0) 1 5) plvl phb rem bc0 cap))
-                         (s1l (strbuf-len s1)))
-                    (if (fx<= s1l 3) s1
-                      (let* ((nx0 (fx+ psp0 (i64-vec-ref bc0 (fx+ phb 1))))
-                             (nx (if (and (fx> plvl 0) (fx< nx0 n) (fx= (byte s nx0) 10)) (fx+ nx0 1) nx0)))
-                        (stream-blocks-loop s1 s nx tcells seen-refs (fx- cap s1l) 0 bc0 cfg))))
-                  (let* ((eol (d-eol s pos n)) (nxt (if (fx< eol n) (fx+ eol 1) n))
-                         (p (if (fx= b0 32) (d-skip-sp s (fx+ pos 1) eol) pos)) (ind (fx- p pos)))
-                    (cond
-                      ((fx>= p eol) (stream-blocks-loop sb s nxt tcells seen-refs rem 0 bc cfg))
-                      ((or (fx= (byte s p) 9) (fx>= ind 4)) (sb-bail3 sb))
-                      (t (let ((ch (byte s p)))
-                           (cond
-                             ((or (fx= ch 35) (fx= ch 62))
-                              (bind (ok lo hi d mtag tag tc) (parse-h-or-bq s p eol nxt n ch cfg)
-                                (cond ((fx= ok 0) (sb-bail3 sb))
-                                      ((fx= ok 2) (stream-blocks-loop sb s pos tcells seen-refs rem (fx+ 65536 eol) bc cfg))
-                                      (t (sbl-emit-suffix! s lo hi d mtag tag tc nxt n tcells seen-refs sb rem bc cfg cap)))))
-                             ((or (fx= ch 96) (fx= ch 126))
-                              (sbl-fence! s pos p eol nxt n ind ch tcells seen-refs sb rem bc cfg cap))
-                             ((or (fx= ch 45) (fx= ch 42) (fx= ch 95) (fx= ch 43) (digit-p ch))
-                              (cond
-                                ((is-hr-fast? s p eol ch)
-                                 (let ((r0 (if (fx>= rem 8) rem (fx- cap (strbuf-len sb)))))
-                                   (if (fx< r0 8) (sb-bail3 sb)
-                                     (stream-blocks-loop (push-lit! sb "<hr />\n") s nxt tcells seen-refs (fx- r0 8) 0 bc cfg))))
-                                ((and (fx= ind 0) (or (fx= ch 45) (fx= ch 42) (fx= ch 43)) (fx< (fx+ p 1) eol) (fx= (byte s (fx+ p 1)) 32))
-                                 (let ((r0 (if (fx>= rem 8) rem (fx- cap (strbuf-len sb)))))
-                                   (if (or (fx< (directcfg-md cfg) 1) (fx< r0 8)) (sb-bail3 sb)
-                                     (stream-blocks-loop (push-lit! sb "<ul>\n") s pos tcells seen-refs (fx- r0 8) ch
-                                       (if (fx> (i64-vec-ref bc 393) 0) bc (put (put bc 387 -1) 389 -1)) cfg))))
-                                ((or (digit-p ch) (and (not (fx= ch 95)) (or (fx= (fx+ p 1) eol) (hws-p (byte s (fx+ p 1)))))) (sb-bail3 sb))
-                                (t (stream-blocks-loop sb s pos tcells seen-refs rem (fx+ 65536 eol) bc cfg))))
-                             ((fx= ch 91)
-                              (bind (rok _r2) (try-scan-ref-def s p eol nxt n (directcfg-refs cfg))
-                                (if rok (stream-blocks-loop sb s nxt tcells (fx+ seen-refs 1) rem 0 bc cfg)
-                                  (stream-blocks-loop sb s pos tcells seen-refs rem (fx+ 65536 eol) bc cfg))))
-                             (t (stream-blocks-loop sb s pos tcells seen-refs rem (fx+ 65536 eol) bc cfg))))))))))))))))
+                                ((bc1 !i64-vec) (if (and (fx= (byte s pos) 10) (fx<= (i64-vec-ref bc 265) 0)) (record-list-tails! bc s nxt n ch out1) bc)))
+                           (stream-blocks-loop s1 s nb 0 bc1 cfg))))))
+                 (t (sb-bail3 sb))))))))))
 
   ;; Public zero-tape 1-pass Markdown streamer; returns sb (len=3 triggers one-time O(N) fallback to md-to-html-full).
   (def- stream-md-direct ((s str) (n i64) (refs (map str (pair str str))) (exp-refs i64)
                           (sb !strbuf) (md i64) (max-tc i64) (hb bool) (cap i64)) -> !strbuf
-    (let (((bc !i64-vec) (put (put (put (i64-vec-make 396 0) 391 64) 392 n) 395 -1)))
+    (let (((bc !i64-vec) (put (put (put (i64-vec-make 270 0) 263 64) 264 n) 267 -1)))
       (if (fx= (len refs) 0)
-        (stream-blocks-loop sb s 0 0 0 cap 0 bc (make-directcfg n max-tc exp-refs md hb cap 7 refs (flat-check-lut) (flat-clean-lut) nil nil nil))
+        (stream-blocks-loop sb s 0 0 bc (make-directcfg n max-tc exp-refs md hb cap 7 refs (flat-check-lut) (flat-clean-lut) nil nil nil))
         (bind (rk rv rm factor) (build-ref-cache (map-keys refs) refs (vec-make 64 "") (vec-make 64 "") (map) 7)
-          (stream-blocks-loop sb s 0 0 0 cap 0 bc (make-directcfg n max-tc exp-refs md hb cap factor refs (flat-check-lut) (flat-clean-lut) rk rv rm)))))))
+          (stream-blocks-loop sb s 0 0 bc (make-directcfg n max-tc exp-refs md hb cap factor refs (flat-check-lut) (flat-clean-lut) rk rv rm)))))))
