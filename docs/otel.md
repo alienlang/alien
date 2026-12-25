@@ -333,13 +333,14 @@ pub fn main() -> i64 (!trace !io) {
 - **WebAssembly (`wasm32` / WASI):** Pure `lib/otel/core.aln` compiles under `--caps none --strict-types --target wasm32-unknown-unknown` (`75,242 B` stripped with `--wasm-compact --wasm-strip -O2` for the W3C round-trip demo above), WASI `random_get` auto-seeding, and pull-based `OtelWasmStaging` (`otel-wasm-staging-new`, `otel-wasm-flush-to-staging`, `otel-wasm-take-batch`) for zero-network browser/edge hosts.
 - **C-ABI Shared Libraries (`--lib`):** Full `alien_lib_init` / `alien_lib_shutdown` BSS reset (preserving partial shard-unmap recovery state when `munmap` fails) and `alien_otel_after_fork` post-fork ring/state re-initialization.
 
-## Module Inventory (`lib/otel/`, 15 Modules)
+## Module Inventory (`lib/otel/`, 16 Modules)
 
-- **Pure Core (`--caps none --strict-types --target wasm32-unknown-unknown`, 6 modules):**
+- **Pure Core (`--caps none --strict-types --target wasm32-unknown-unknown`, 7 modules):**
   - [`lib/otel/core.aln`](../lib/otel/core.aln): Pure Wasm32-safe re-export facade.
   - [`lib/otel/context.aln`](../lib/otel/context.aln): W3C Trace Context Level 1, W3C Baggage, and 26-byte binary `OtelCtx` codec.
   - [`lib/otel/sampler.aln`](../lib/otel/sampler.aln): Single-word 64-bit sampler packer, 50-bit `TraceIdRatioBased` (sampling on the low 50 bits of `trace_id`, distinct from the draft W3C Level 2 56-bit `r`-value proposal), 5-arm `ParentBased`, and bounded `TailPolicy` / `TailBuffer`.
   - [`lib/otel/proto_wire.aln`](../lib/otel/proto_wire.aln): OTLP/Protobuf v1.3.2 wire encoder (traces, metrics, logs), `OTEL_RAW_V1` binary codec, RFC 3629 UTF-8 sanitizer, and `PartialSuccess` decoder.
+  - [`lib/otel/raw_guard.aln`](../lib/otel/raw_guard.aln): `OTEL_RAW_V1` header admission (flags, reserved word, exact record length), called by `proto_wire` on every record.
   - [`lib/otel/proto_json.aln`](../lib/otel/proto_json.aln): Strict RFC 8259 OTLP v1.3.2 JSON encoder (exact 64-bit decimal strings, lowercase hex IDs, Base64 `bytesValue`).
   - [`lib/otel/metrics.aln`](../lib/otel/metrics.aln): Counter, UpDownCounter, Gauge, Explicit/Exponential Histograms, Delta/Cumulative temporality, and `OtelCtx`-correlated logs.
 - **SDK, Env & Exporters (6 modules):**
@@ -362,6 +363,8 @@ Four hand-written, Init-only Lean 4 specification models under [`bench/verify/ot
 - [`bench/verify/otel/OtelSamplerProofs.lean`](../bench/verify/otel/OtelSamplerProofs.lean): **25 public theorems** covering single-word 64-bit sampler bit-packing, 50-bit ratio monotonicity and boundary behavior (`0` = always drop, `1_000_000` = always sample), and 5-arm `ParentBased` delegation.
 - [`bench/verify/otel/OtelProtoProofs.lean`](../bench/verify/otel/OtelProtoProofs.lean): **31 public theorems** covering `OTEL_RAW_V1` header/flag validation and size bounds, inline and dynamic TLV cardinality/depth caps (`<= 8`), 64-bit protobuf varint/tag/submessage framing round-trips, and RFC 3629 UTF-8 sanitization soundness and idempotence.
 - [`bench/verify/otel/OtelRingModel.lean`](../bench/verify/otel/OtelRingModel.lean): **130 public theorems** covering SPSC ring capacity/wrap-around safety, Dekker ready-byte handshakes, shard admission and retirement quiescence, active-span accounting, and shutdown/re-init invariants.
+
+[`OtelRawGuardProofs.lean`](../bench/verify/otel/OtelRawGuardProofs.lean) is different: its **11 claims** are proved over code extracted from the shipped `raw_guard.aln`, not over a model. `make verify-otel` regenerates that extraction and requires Lean to refute the claims for 14 planted production faults. The exporter's decoder catches 13 of them. It repeats the inline attribute limit, so only a direct call of the guard shows the other one.
 
 Run the full OTel test and proof gates:
 

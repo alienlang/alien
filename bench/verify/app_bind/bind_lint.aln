@@ -1,0 +1,315 @@
+;;; bench/verify/app_bind/bind_lint.aln -- Checks that a proof file and its fault list must pass before the gates run anything
+;;; Used by bind_gate.aln. A fault list is untrusted text: it may not name a case twice, leave out its evidence, declare a
+;;; name that the extraction, the proof file or a prelude also declares, or hold Lean text that could change how the rest
+;;; of a file is read. The proof file may not hold a theorem that the line scan would miss, extend Lean's syntax, or give a
+;;; name of the extraction or of a prelude another meaning. The audit in bind_gate.aln repeats this on the compiled file.
+
+(module bind_lint
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (export Case make-Case Case-id Case-kind Case-file Case-needle Case-repl Case-mode Case-refutes Case-same
+          public-theorems theorem-at open-bridges open-loops refuted-names duplicates last-decide static-errors)
+
+  ;; One edit of a production source. kind is "fault", "direct", "masked" or "control"; only the application gate, which
+  ;; also runs native tests, uses the middle two. mode "support" puts the proof file's own lemmas next to the refutations,
+  ;; "bare" does not. refutes holds (theorem . tactics) pairs. same holds (definition . tactics) pairs of a control: proofs
+  ;; that the edited definition equals the committed one.
+  (struct Case (id str) (kind str) (file str) (needle str) (repl str) (mode str) (refutes (list (pair str str))) (same (list (pair str str))))
+
+  ;; ---- Lists and sets of names ----
+
+  ;; Names of a list, added to a set.
+  (def- name-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (name-set (cdr xs) (put acc (car xs) t))))
+  ;; Names of xs that are in m when want is set, else those that are not.
+  (def- filter-names ((xs (list str)) (m (map str bool)) (want bool) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (filter-names (cdr xs) m want (if (eq (has m (car xs)) want) (cons (car xs) acc) acc))))
+  ;; Every name that an earlier element repeats.
+  (def duplicates ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc)) ((has seen (car xs)) (duplicates (cdr xs) seen (cons (car xs) acc)))
+          (t (duplicates (cdr xs) (put seen (car xs) t) acc))))
+  ;; One message when bad is set.
+  (def- when-bad ((bad bool) (msg str)) -> (list str) (if bad (list msg) nil))
+  ;; One message that lists names, unless there are none.
+  (def- when-names ((names (list str)) (msg str)) -> (list str) (if (null names) nil (list (cat msg (string-join names " ")))))
+  ;; Concatenation of several message lists.
+  (def- join-all ((xs (list (list str)))) -> (list str) (if (null xs) nil (append (car xs) (join-all (cdr xs)))))
+
+  ;; ---- Proof files ----
+
+  ;; Offset of a theorem's own line, or -1 unless the text declares it exactly once at the start of a line.
+  (def theorem-at ((body str) (name str)) -> i64
+    (let* ((head (cat "\ntheorem " name " ")) (k (string-find body head 0)))
+      (if (or (fx< k 0) (fx>= (string-find body head (fx+ k 1)) 0)) -1 (fx+ k 1))))
+
+  ;; First word after head on every line that starts with it, in order.
+  (def- names-after ((lines (list str)) (head str) (acc (list str))) -> (list str)
+    (if (null lines) (reverse acc)
+      (let ((ln (cat (car lines) " ?")))
+        (names-after (cdr lines) head
+          (if (s/starts-with ln head) (cons (car (s/split-ws (sub ln (len head) (len ln)))) acc) acc)))))
+  ;; Names of the public theorems of a proof text, in order.
+  (def public-theorems ((body str)) -> (list str) (names-after (s/split-lines body) "theorem " nil))
+
+  ;; Last component of a dotted name.
+  (def- last-part ((nm str)) -> str (car (reverse (s/split-str nm "."))))
+  ;; Last components of names.
+  (def- last-parts ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (last-parts (cdr xs) (cons (last-part (car xs)) acc))))
+
+  ;; Theorems that the line scan does not see but Lean's reading of the text does: indented or attributed ones, `lemma`,
+  ;; or a second command on a line. The gate repeats this check against the compiled file.
+  (def- theorem-errors ((body str)) -> (list str)
+    (let* ((lines (s/split-lines body))
+           (seen (append (names-after lines "theorem " nil) (names-after lines "private theorem " nil)))
+           (all (map-keys (name-set (last-parts (map-keys (vm/index-thm-col-spans lines)) nil) (map)))))
+      (append (when-names (filter-names (s/sort-strings all) (name-set seen (map)) nil nil) "theorems not declared at the start of a line: ")
+              (when-names (duplicates seen (map) nil) "theorems declared twice: "))))
+
+  ;; Names that the extractor marks in its output with head, up to the next space or bracket.
+  (def- marked ((parts (list str)) (acc (list str))) -> (list str)
+    (if (null parts) (reverse acc) (marked (cdr parts) (cons (car (s/split-ws (s/replace-all (car parts) "]" " "))) acc))))
+  ;; Definitions that the extractor left without a representation bridge. bind_gate.aln requires a compiled theorem for each.
+  (def open-bridges ((ext str)) -> (list str) (marked (cdr (s/split-str ext "manual conditional AVal bridge required; reason: ")) nil))
+  ;; Loops for which it asks for a bridge with fuel. bind_gate.aln rejects a claim about one of them.
+  (def open-loops ((ext str)) -> (list str)
+    (marked (cdr (s/split-str (s/replace-all ext "loop-class: list-rec " "loop-class: ") "manual conditional fuel bridge required; loop-class: ")) nil))
+
+  ;; ---- Lean text of a fault list ----
+
+  ;; Words that could reconfigure Lean, extend its syntax, run code, add axioms or leave the enclosing scope.
+  (def- banned-words () -> (list str)
+    (s/split-ws
+      (cat "set_option axiom constant opaque unsafe partial implemented_by extern csimp attribute local scoped open end"
+           " namespace section export import universe variable include omit mutual prefix postfix binder_predicate by_elab"
+           " instance structure class inductive abbrev example lemma private protected noncomputable deriving unif_hint"
+           " eval native native_decide bv_decide sorry sorryAx admit stop ofReduceBool ofReduceNat trustCompiler Lean")))
+  ;; Families of such words: `macro_rules`, `elab_rules`, `run_cmd`, `infixl`, `declare_syntax_cat` and so on.
+  (def- banned-starts () -> (list str)
+    (s/split-ws "macro elab syntax notation infix run_ declare_ builtin_ initialize simproc dsimproc register_"))
+
+  ;; Bytes of an identifier, without dots.
+  (def- word-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 39)))
+  ;; True when w starts with one of the heads.
+  (def- starts-any-p ((w str) (heads (list str))) -> bool
+    (and (pairp heads) (or (s/starts-with w (car heads)) (starts-any-p w (cdr heads)))))
+  ;; True when a word is banned, or is a literal that could hide one: Lean reads `1axiom` as `1` and `axiom`.
+  (def- banned-word-p ((w str)) -> bool
+    (or (pairp (member w (banned-words))) (starts-any-p w (banned-starts)) (s/starts-with w "'")
+        (and (fx> (len w) 0) (s/digits-p (sub w 0 1)) (not (s/digits-p w)))))
+
+  ;; Symbol at i that starts a command, attribute, comment, string, quotation or non-ASCII name, or "". Only a digit or
+  ;; an array bracket may follow `#`.
+  (def- banned-symbol ((txt str) (i i64)) -> str
+    (let ((c (byte txt i)) (d (if (fx< (fx+ i 1) (len txt)) (byte txt (fx+ i 1)) 0)))
+      (cond ((and (fx= c 35) (not (or (fx= d 91) (and (fx>= d 48) (fx<= d 57))))) "#")
+            ((and (fx= c 64) (fx= d 91)) "@[")
+            ((and (fx= c 45) (fx= d 45)) "--")
+            ((and (fx= c 47) (fx= d 45)) "/-")
+            ((or (fx= c 34) (fx= c 96)) "a quote")
+            ((or (fx> c 126) (and (fx< c 32) (not (fx= c 10)))) "a non-printable or non-ASCII byte")
+            (t ""))))
+
+  ;; First banned word or symbol of txt, or "". start is where the current word began.
+  (def- banned-text ((txt str) (i i64) (start i64)) -> str
+    (let ((in-text (fx< i (len txt))))
+      (if (and in-text (word-byte-p (byte txt i))) (banned-text txt (fx+ i 1) start)
+        (let ((w (sub txt start i)))
+          (cond ((banned-word-p w) w)
+                ((not in-text) "")
+                (t (let ((sym (banned-symbol txt i))) (if (equal sym "") (banned-text txt (fx+ i 1) (fx+ i 1)) sym))))))))
+
+  ;; First unindented, non-empty line that does not begin with one of the heads, or "".
+  (def- stray-line ((lines (list str)) (heads (list str))) -> str
+    (cond ((null lines) "")
+          ((or (equal (car lines) "") (s/starts-with (car lines) " ") (starts-any-p (car lines) heads)) (stray-line (cdr lines) heads))
+          (t (car lines))))
+
+  ;; Complaints about Lean text whose unindented lines must begin with one of the heads.
+  (def- lean-errors ((what str) (txt str) (heads (list str))) -> (list str)
+    (let ((bad (banned-text txt 0 0)) (line (stray-line (s/split-lines txt) heads)))
+      (append (when-bad (not (equal bad "")) (cat what ": forbidden Lean text: " bad))
+              (when-bad (not (equal line "")) (cat what ": unindented Lean line: " line)))))
+
+  ;; ---- Declared names ----
+
+  ;; Words that declare a name.
+  (def- decl-words () -> (list str) (s/split-ws "def theorem lemma abbrev instance structure inductive class opaque axiom"))
+  ;; Dotted identifiers and numbers of a text, in order. start is where the current one began. Splitting at spaces would
+  ;; miss a declaration right behind a bracket, as in `(trivial)def f`.
+  (def- idents ((txt str) (i i64) (start i64) (acc (list str))) -> (list str)
+    (cond ((and (fx< i (len txt)) (or (word-byte-p (byte txt i)) (fx= (byte txt i) 46))) (idents txt (fx+ i 1) start acc))
+          (t (let ((next (if (fx> i start) (cons (sub txt start i) acc) acc)))
+               (if (fx>= i (len txt)) (reverse next) (idents txt (fx+ i 1) (fx+ i 1) next))))))
+  ;; Names declared in Lean text, without their namespaces. Every declaration word counts, wherever it stands.
+  (def- declared ((ws (list str)) (acc (list str))) -> (list str)
+    (cond ((or (null ws) (null (cdr ws))) acc)
+          ((member (car ws) (decl-words)) (declared (cdr ws) (cons (last-part (cadr ws)) acc)))
+          (t (declared (cdr ws) acc))))
+  ;; Names declared by any of the texts.
+  (def- declared-by ((texts (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null texts) acc (declared-by (cdr texts) (name-set (declared (idents (car texts) 0 0 nil) nil) acc))))
+  ;; Names that start with the gate's own prefix.
+  (def- gate-names ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (gate-names (cdr xs) (if (s/starts-with (car xs) "gate") (cons (car xs) acc) acc))))
+
+  ;; Complaints about the helpers of a fault list: they may only declare definitions and theorems under new names.
+  (def- helper-errors ((helpers str) (texts (list str))) -> (list str)
+    (let ((names (declared (idents helpers 0 0 nil) nil)))
+      (join-all (list (lean-errors "support text" helpers (list "def " "theorem "))
+                      (when-names (filter-names names (declared-by texts (map)) t nil) "support text rebinds ")
+                      (when-names (gate-names names nil) "support text uses names of the gate: ")
+                      (when-names (duplicates names (map) nil) "support text declares twice: ")))))
+
+  ;; ---- Proof text ----
+
+  ;; Offset behind a block comment whose text starts at i, with nested comments, or -1 when it does not end.
+  (def- comment-end ((txt str) (i i64) (depth i64)) -> i64
+    (cond ((fx= depth 0) i)
+          ((fx>= (fx+ i 1) (len txt)) -1)
+          ((and (fx= (byte txt i) 45) (fx= (byte txt (fx+ i 1)) 47)) (comment-end txt (fx+ i 2) (fx- depth 1)))
+          ((and (fx= (byte txt i) 47) (fx= (byte txt (fx+ i 1)) 45)) (comment-end txt (fx+ i 2) (fx+ depth 1)))
+          (t (comment-end txt (fx+ i 1) depth))))
+  ;; Lean text from i on with every comment and string replaced by a space, in pieces, or nil when one does not end or a
+  ;; string holds a backslash. A backslash means different things in plain and in raw strings.
+  (def- code-pieces ((txt str) (i i64) (start i64) (acc (list str))) -> (? (list str))
+    (let* ((c (if (fx< i (len txt)) (byte txt i) 0)) (d (if (fx< (fx+ i 1) (len txt)) (byte txt (fx+ i 1)) 0))
+           (kind (cond ((and (fx= c 45) (fx= d 45)) 1) ((and (fx= c 47) (fx= d 45)) 2) ((fx= c 34) 3) (t 0))))
+      (cond
+        ((fx>= i (len txt)) (cons (sub txt start (len txt)) acc))
+        ((fx= kind 0) (code-pieces txt (fx+ i 1) start acc))
+        (t (let* ((k (cond ((fx= kind 1) (string-find txt "\n" i)) ((fx= kind 2) (comment-end txt (fx+ i 2) 1)) (t (string-find txt "\"" (fx+ i 1)))))
+                  (end (cond ((fx>= k 0) (if (fx= kind 3) (fx+ k 1) k)) ((fx= kind 1) (len txt)) (t -1))))
+             (if (or (fx< end 0) (and (fx= kind 3) (s/contains (sub txt i end) "\\"))) nil
+               (code-pieces txt end end (cons " " (cons (sub txt start i) acc)))))))))
+
+  ;; Words that no proof file needs and that could change what its statements say, or what Lean accepts.
+  (def- proof-words () -> (list str)
+    (s/split-ws
+      (cat "axiom constant opaque unsafe partial implemented_by extern csimp attribute local scoped export renaming hiding instance"
+           " include binder_predicate by_elab unif_hint prefix postfix deriving eval native native_decide bv_decide sorry sorryAx"
+           " admit ofReduceBool ofReduceNat trustCompiler Lean")))
+  ;; Such words of a list, and options other than those of the linters.
+  (def- proof-word-errors ((ws (list str)) (acc (list str))) -> (list str)
+    (cond ((null ws) (reverse acc))
+          ((or (member (car ws) (proof-words)) (starts-any-p (car ws) (banned-starts))) (proof-word-errors (cdr ws) (cons (car ws) acc)))
+          ((and (equal (car ws) "set_option") (or (null (cdr ws)) (not (s/starts-with (cadr ws) "linter."))))
+           (proof-word-errors (cdr ws) (cons "set_option" acc)))
+          (t (proof-word-errors (cdr ws) acc))))
+  ;; Complaints about the words and the declared names of a proof text. texts are the extraction and the preludes.
+  (def- proof-errors ((body str) (texts (list str))) -> (list str)
+    (let* ((pieces (code-pieces body 0 0 nil)) (code (if (null pieces) "" (string-join (reverse pieces) ""))) (ws (idents code 0 0 nil)))
+      (join-all (list (when-bad (null pieces) "the proof file has a comment or a string that this gate cannot read")
+                      (when-names (proof-word-errors ws nil) "the proof file uses words that it may not: ")
+                      (when-bad (s/contains code "@[") "the proof file sets an attribute")
+                      (when-names (filter-names (declared ws nil) (declared-by texts (map)) t nil) "the proof file rebinds ")))))
+
+  ;; ---- Cases ----
+
+  ;; Theorem names of a case.
+  (def refuted-names ((rs (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null rs) (reverse acc) (refuted-names (cdr rs) (cons (car (car rs)) acc))))
+  ;; True for lowercase letters, digits and inner dashes, which are safe in a directory name.
+  (def- id-p ((id str) (i i64)) -> bool
+    (if (fx>= i (len id)) (and (fx> i 0) (fx<= i 60))
+      (let ((c (byte id i)))
+        (and (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (and (fx= c 45) (fx> i 0))) (id-p id (fx+ i 1))))))
+  ;; True for the repository path of a production source, without `..` or empty parts.
+  (def- source-path-p ((path str)) -> bool
+    (bind ((ok bool) (_p str) (_e str)) (vm/normalize-rel-path path)
+      (and ok (s/ends-with path ".aln") (or (s/starts-with path "lib/") (s/starts-with path "examples/")))))
+
+  ;; Offset of the last `decide` of a refutation, or -1.
+  (def last-decide ((txt str)) -> i64 (s/last-index-of txt "decide"))
+  ;; Text without its trailing closing parentheses.
+  (def- open-end ((txt str)) -> str (if (s/ends-with txt ")") (open-end (sub txt 0 (fx- (len txt) 1))) txt))
+  ;; True when the list holds this theorem with this text.
+  (def- has-refute-p ((rs (list (pair str str))) (r (pair str str))) -> bool
+    (and (not (null rs)) (or (and (equal (car (car rs)) (car r)) (equal (cdr (car rs)) (cdr r))) (has-refute-p (cdr rs) r))))
+  ;; True when some case other than a control refutes the theorem with this text.
+  (def- reused-p ((cs (list Case)) (r (pair str str))) -> bool
+    (and (not (null cs))
+         (or (and (not (equal (Case-kind (car cs)) "control")) (has-refute-p (Case-refutes (car cs)) r)) (reused-p (cdr cs) r))))
+
+  ;; Complaints about the refutations of a case. A control must reuse the text of a fault, so that the text is known to
+  ;; work when the claim is false, and must end in the `decide` step where it has to fail.
+  (def- refute-errors ((c Case) (rs (list (pair str str))) (claims (list str)) (all (list Case))) -> (list str)
+    (if (null rs) nil
+      (let* ((thm (car (car rs))) (txt (cdr (car rs))) (what (cat (Case-id c) ": refutation of " thm))
+             (control (equal (Case-kind c) "control")))
+        (append
+          (join-all (list (when-bad (null (member thm claims)) (cat what ": not a public theorem of the proof file"))
+                          (when-bad (equal (s/trim txt) "") (cat what ": empty"))
+                          (when-bad (pairp (declared (idents (cat txt " _") 0 0 nil) nil)) (cat what ": declares a name"))
+                          (lean-errors what (cat "  " txt) nil)
+                          (when-bad (and control (not (reused-p all (car rs)))) (cat what ": a control must reuse the refutation of a fault"))
+                          (when-bad (and control (not (s/ends-with (open-end txt) "decide"))) (cat what ": a control must end in a decide step"))))
+          (refute-errors c (cdr rs) claims all)))))
+
+  ;; True for an extracted name, with inner dots.
+  (def- dotted-p ((nm str) (i i64)) -> bool
+    (if (fx>= i (len nm)) (fx> i 0) (and (or (word-byte-p (byte nm i)) (and (fx= (byte nm i) 46) (fx> i 0))) (dotted-p nm (fx+ i 1)))))
+  ;; Complaints about the equality proofs of a case.
+  (def- same-errors ((c Case) (ss (list (pair str str)))) -> (list str)
+    (if (null ss) nil
+      (let* ((nm (car (car ss))) (txt (cdr (car ss))) (what (cat (Case-id c) ": equality proof for " nm)))
+        (append
+          (join-all (list (when-bad (not (dotted-p nm 0)) (cat (Case-id c) ": not a definition: " nm))
+                          (when-bad (equal (s/trim txt) "") (cat what ": empty"))
+                          (when-bad (pairp (declared (idents (cat txt " _") 0 0 nil) nil)) (cat what ": declares a name"))
+                          (lean-errors what (cat "  " txt) nil)))
+          (same-errors c (cdr ss))))))
+
+  ;; Complaints about each case on its own.
+  (def- case-errors ((cs (list Case)) (kinds (list str)) (claims (list str)) (all (list Case))) -> (list str)
+    (if (null cs) nil
+      (let* ((c (car cs)) (id (Case-id c)))
+        (append
+          (join-all (list (when-bad (not (id-p id 0)) (cat "unsafe case id: " id))
+                          (when-bad (pairp (member id (list "clean" "shared"))) (cat "reserved case id: " id))
+                          (when-bad (null (member (Case-kind c) kinds)) (cat id ": unknown kind " (Case-kind c)))
+                          (when-bad (null (member (Case-mode c) (list "bare" "support"))) (cat id ": unknown mode " (Case-mode c)))
+                          (when-bad (not (source-path-p (Case-file c))) (cat id ": not a production source: " (Case-file c)))
+                          (when-bad (or (equal (Case-needle c) "") (equal (Case-needle c) (Case-repl c))) (cat id ": the edit changes nothing"))
+                          (when-bad (null (Case-refutes c)) (cat id ": no refutation"))
+                          (when-names (duplicates (refuted-names (Case-refutes c) nil) (map) nil) (cat id ": refutes twice: "))
+                          (when-bad (not (eq (equal (Case-kind c) "control") (pairp (Case-same c))))
+                                    (cat id (if (pairp (Case-same c)) ": only a control has equality proofs" ": a control needs a proof that it keeps the behavior")))
+                          (same-errors c (Case-same c))
+                          (refute-errors c (Case-refutes c) claims all)))
+          (case-errors (cdr cs) kinds claims all)))))
+
+  ;; Ids, edits and refuted theorems of the cases.
+  (def- case-ids ((cs (list Case)) (acc (list str))) -> (list str)
+    (if (null cs) (reverse acc) (case-ids (cdr cs) (cons (Case-id (car cs)) acc))))
+  ;; One key per edit: file, anchor and replacement.
+  (def- edit-keys ((cs (list Case)) (acc (list str))) -> (list str)
+    (if (null cs) (reverse acc)
+      (edit-keys (cdr cs) (cons (cat (Case-file (car cs)) "\n=>\n" (Case-needle (car cs)) "\n=>\n" (Case-repl (car cs))) acc))))
+  ;; Theorems that a fault refutes, or that only the guard's own test notices. Controls and masked faults do not count.
+  (def- targets ((cs (list Case)) (acc (list str))) -> (list str)
+    (if (null cs) acc
+      (targets (cdr cs)
+        (if (member (Case-kind (car cs)) (list "fault" "direct")) (append (refuted-names (Case-refutes (car cs)) nil) acc) acc))))
+  ;; Number of cases of a kind.
+  (def- kind-count ((cs (list Case)) (kind str) (n i64)) -> i64
+    (if (null cs) n (kind-count (cdr cs) kind (if (equal (Case-kind (car cs)) kind) (fx+ n 1) n))))
+
+  ;; Every complaint about a proof text, its extraction and its fault list. others holds the prelude texts. An empty
+  ;; result is required before the gate writes or runs anything.
+  (def static-errors ((body str) (ext str) (others (list str)) (helpers str) (cs (list Case)) (kinds (list str))) -> (list str)
+    (let ((claims (public-theorems body)))
+      (join-all (list (theorem-errors body)
+                      (proof-errors body (cons ext others))
+                      (when-names (gate-names (declared (idents body 0 0 nil) nil) nil) "the proof file uses names of the gate: ")
+                      (when-bad (not (fx= (fx+ (len (open-bridges ext)) (len (open-loops ext))) (fx- (len (s/split-str ext " bridge required; ")) 1)))
+                                "the extraction asks for a bridge in a form that this gate does not know")
+                      (helper-errors helpers (cons ext (cons body others)))
+                      (when-names (duplicates (case-ids cs nil) (map) nil) "case ids used twice: ")
+                      (when-bad (pairp (duplicates (edit-keys cs nil) (map) nil)) "two cases make the same edit")
+                      (case-errors cs kinds claims cs)
+                      (when-bad (null claims) "no public theorems")
+                      (when-bad (fx= (kind-count cs "fault" 0) 0) "no faults")
+                      (when-bad (fx= (kind-count cs "control" 0) 0) "no controls")
+                      (when-names (filter-names claims (name-set (targets cs nil) (map)) nil nil) "theorems that no fault refutes: "))))))

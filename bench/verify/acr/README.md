@@ -12,7 +12,7 @@ The 39 public theorems fall into three groups:
 - 10 non-vacuity and negative-control witnesses. Each builds a concrete reachable trace showing that the interesting race is actually possible in the model (`IOPin.unpinned_wake_can_target_recycled` is the negative control for the unpinned wake, and `HandlePin.handlePin_no_membarrier_use_after_close` is the negative control for skipping `sys_membarrier` on a promoted handle).
 - 22 safety or progress corollaries of those invariants. A few of them only project one field of an invariant (`handle_no_refcount_overflow`, `handoff_streak_bounded`, `single_claim_per_sleep_epoch`). They are listed for readability and add no extra proof strength.
 
-The proof suite covers 1,774 public theorems (2,053 total `theorem` declarations including private helpers) across 19 files (`AcrProtocols.lean`: 39, `SlabDetachment.lean`: 36, `RaftSafety.lean`: 44, `CrdtSec.lean`: 50, `SessionSafety.lean`: 55, `DirectHandoff.lean`: 72, `QuicH2Safety.lean`: 51, `UringPbufSafety.lean`: 59, `PreemptSafe.lean`: 80, `GcSemiSpaceSafety.lean`: 59, `A64PreemptSafe.lean`: 121, `UringSendZcSafety.lean`: 125, `DirtyIoOffloadSafety.lean`: 145, `RaftWalMembershipSafety.lean`: 168, `TemplateDeltaLaneSafety.lean`: 173, `TreeShakePoolSafety.lean`: 192, `AdaptiveNurseryEpollH3Safety.lean`: 211, `ChaseLevDequeSafety.lean`: 55, `LifecycleWave2Safety.lean`: 39). All 1,774 public theorems across all 19 files are axiom-audited with `#print axioms` by `./bench/verify/run_verify.aln --verify-acr-file`.
+The proof suite covers 1,902 public theorems (2,374 total `theorem` declarations including private helpers) across 35 files. Eight `Acr*Proof.lean` files make 86 claims about decision rules of 8 protocols, over code that `alien-lean` extracts from `lib/acr_*.aln`. They do not prove the protocols: scheduling, delivery and the effectful callers are out of scope, and each file lists what else is. The eight `Acr*Extracted.lean` files add 42 generated bridge lemmas, which hold for whatever the source says. The other 19 files hold 1,774 of the public theorems. They are hand-written models: the runtime can change and they still hold (`AcrProtocols.lean`: 39, `SlabDetachment.lean`: 36, `RaftSafety.lean`: 44, `CrdtSec.lean`: 50, `SessionSafety.lean`: 55, `DirectHandoff.lean`: 72, `QuicH2Safety.lean`: 51, `UringPbufSafety.lean`: 59, `PreemptSafe.lean`: 80, `GcSemiSpaceSafety.lean`: 59, `A64PreemptSafe.lean`: 121, `UringSendZcSafety.lean`: 125, `DirtyIoOffloadSafety.lean`: 145, `RaftWalMembershipSafety.lean`: 168, `TemplateDeltaLaneSafety.lean`: 173, `TreeShakePoolSafety.lean`: 192, `AdaptiveNurseryEpollH3Safety.lean`: 211, `ChaseLevDequeSafety.lean`: 55, `LifecycleWave2Safety.lean`: 39). All 1,902 public theorems across all 35 files are axiom-audited with `#print axioms` by `./bench/verify/run_verify.aln --verify-acr-file`.
 
 ### 1. Generational socket handle table (`Handle`)
 
@@ -565,7 +565,7 @@ Scope: steps are atomic under sequential consistency. The mailbox spinlocks prov
 - **Single slot, single job.** `DirtyIO` models one process-table slot. The kill model treats the TC and job attachments as fixed per trace. `DirtyIoOffloadSafety.OffHeapJobLifecycle` likewise follows one job per trace.
 - **Progress, not fairness.** Liveness results show that an enabled step exists. They do not prove that a fair scheduler eventually takes it.
 - **One reactor shard per waiter.** The reactor is sharded by fd number. A waiter is linked only in its fd's shard, and `rt_acr_reactor_cancel_where` visits every shard under that shard's lock, so cancelling one waiter is still the single atomic `cancelReactor` step.
-- **Gate wiring.** `make verify` depends on `make verify-acr`, which runs `./bench/verify/run_verify.aln --verify-acr-file` on every `bench/verify/acr/*.lean`: first the proof-gate scan (forbidden escape hatches such as `sorry`, `axiom`, `native_decide`, the `trace "msg"` printer and the zero-warning suggestion printers such as `simp?`, `exact?` and `recall?`, the import/attribute/`set_option` allowlists on whole identifier tokens, so `[1][0]!set_option` and the focusing-dot `.set_option` are checked too, and no `macro`), then `lean -DwarningAsError=true`, which must exit 0. Every public theorem across all 19 files is axiom-audited with `#print axioms` (either inline in the file or appended by `--verify-acr-file`), and Lean's output must be exactly those line-anchored reports with only `propext`, `Classical.choice` and `Quot.sound`, and no other line (it also fails if any of the nineteen proof files is missing). `bench/verify/run_verify.aln` does not otherwise run these files.
+- **Gate wiring.** `make verify` depends on `make verify-acr`, which runs `./bench/verify/run_verify.aln --verify-acr-file` on every `bench/verify/acr/*.lean`: first the proof-gate scan (forbidden escape hatches such as `sorry`, `axiom`, `native_decide`, the `trace "msg"` printer and the zero-warning suggestion printers such as `simp?`, `exact?` and `recall?`, the import/attribute/`set_option` allowlists on whole identifier tokens, so `[1][0]!set_option` and the focusing-dot `.set_option` are checked too, and no `macro`), then `lean -DwarningAsError=true`, which must exit 0. Every public theorem across all 35 files is axiom-audited with `#print axioms` (either inline in the file or appended by `--verify-acr-file`), and Lean's output must be exactly those line-anchored reports with only `propext`, `Classical.choice` and `Quot.sound`, and no other line (it also fails if any of the 35 files is missing). `bench/verify/run_verify.aln` does not otherwise run these files. `make verify-acr` then runs [`check-acr-extraction.aln`](../app_bind/check-acr-extraction.aln). It compares the extractions with the shipped source, finds the callers of the extracted functions in `lib/` and `examples/`, compares them with [the pinned text](../app_bind/live_callers.sexp), and plants 89 faults in the source, each of which must make Lean refute the claims it names. Eight controls, edits that Lean proves to change nothing, must not be refuted. The pins are an alarm for edits, moves and new callers. They are no proof that a caller acts on the answer. [`test-bind-gates.aln`](../app_bind/test-bind-gates.aln) attacks that gate.
 
 ## Reproduce
 
@@ -579,11 +579,23 @@ grep -En '\b(sorry|axiom|admit|native_decide|sorryAx)\b' bench/verify/acr/AcrPro
 
 The Lean command exits with status 0 and prints nothing (no warnings, no errors). The grep command exits with status 1 and prints no matches.
 
-Every proof file also compiles with auto-bound implicits disabled and warnings as errors, and passes the full gate:
+The 19 hand-written models also compile with auto-bound implicits disabled and warnings as errors. The first loop below
+prints nothing. The extracted files and their proofs import `AlienPrelude`, `AlienTypedPrelude` and each other, which plain
+`lean` cannot find. The full gate compiles those first, so use it for them:
 
 ```sh
-for f in bench/verify/acr/*.lean; do lean -DautoImplicit=false -DwarningAsError=true "$f" >/dev/null || echo "FAIL $f"; done
+for f in bench/verify/acr/*.lean; do
+  case "$f" in *Extracted.lean|bench/verify/acr/Acr*Proof.lean) continue ;; esac
+  lean -DautoImplicit=false -DwarningAsError=true "$f" >/dev/null || echo "FAIL $f"
+done
 for f in bench/verify/acr/*.lean; do ./bench/verify/run_verify.aln --verify-acr-file "$f"; done
 ```
 
-The first loop prints nothing. The second prints one `[OK]` line per file (1,774 public theorems and axiom reports in total).
+The second loop prints one `[OK]` line per file (1,902 public theorems and axiom reports in total).
+
+The extracted proofs have a gate of their own. It needs `make tools` first:
+
+```sh
+./bench/verify/app_bind/check-acr-extraction.aln --check
+./bench/verify/app_bind/check-acr-extraction.aln --mutants AcrRaftExtracted
+```

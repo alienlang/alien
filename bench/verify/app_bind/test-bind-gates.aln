@@ -1,0 +1,460 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; bench/verify/app_bind/test-bind-gates.aln -- Attacks on the gates for bound proofs, each of which must fail
+;;; Every probe copies what the gates read into a directory of its own, tampers with it, runs one gate there and requires
+;;; exit status 1 with the message of the check that is meant to stop it. The probes include each false kill that a reviewer
+;;; got past an earlier version of the gates. Some of them first disable the static checks, to show that the audit of the
+;;; compiled files stops the attack on its own. The last step breaks every pinned caller and every pinned intermediate call
+;;; in live_callers.sexp, one at a time and in three ways, and requires the caller check to notice. It
+;;; also checks that `make verify` runs each gate.
+;;; Run from the repository root: bench/verify/app_bind/test-bind-gates.aln [--jobs N] [--only ID] [--lean PATH]
+(import sh :as sh)
+(import str :as s)
+(import bind_gate :as bg)
+(import live_callers :as lc)
+
+;; One attack: id, gate arguments (the script first), edits as (file needle replacement) triples, and texts that the
+;; output has to hold. An empty needle appends to the file.
+(struct Probe (id str) (args (list str)) (edits (list (vec str))) (want (list str)))
+
+;; Fault list of the ACR gate.
+(def- acr-list () -> str "bench/verify/acr/acr_mutants.sexp")
+;; Fault list of the web suite.
+(def- web-list () -> str "bench/verify/web/header_guard_mutants.sexp")
+;; Proof file of the smallest ACR suite, which most probes use.
+(def- h3-proof () -> str "bench/verify/acr/AcrH3FrameProof.lean")
+;; Pinned callers.
+(def- callers () -> str "bench/verify/app_bind/live_callers.sexp")
+;; Module with the static checks.
+(def- lint () -> str "bench/verify/app_bind/bind_lint.aln")
+;; Module that judges the cases.
+(def- gate () -> str "bench/verify/app_bind/bind_gate.aln")
+
+;; Run the faults of one ACR suite.
+(def- acr ((suite str)) -> (list str) (list "check-acr-extraction.aln" "--mutants" suite))
+;; Check the ACR extractions and their callers.
+(def- acr-check () -> (list str) (list "check-acr-extraction.aln" "--check"))
+;; Run one mode of an application suite.
+(def- app ((suite str) (mode str)) -> (list str) (list "check-app-bind-extraction.aln" "--suite" suite mode))
+
+;; Opening of the H3 suite in the fault list.
+(def- h3-head () -> str "(\"AcrH3FrameExtracted\"\n  \"\"\n")
+;; Edit that gives the H3 suite support text.
+(def- h3-support ((txt str)) -> (vec str) (vec (acr-list) (h3-head) (cat "(\"AcrH3FrameExtracted\"\n  \"" txt "\"\n")))
+;; Edit that puts a row in front of the H3 suite.
+(def- h3-row ((row str)) -> (vec str) (vec (acr-list) (h3-head) (cat (h3-head) "  " row "\n")))
+;; File, anchor and replacement of an edit of H3 that keeps its behavior.
+(def- h3-same () -> str "\"lib/acr_h3.aln\" \"(fx<= ft 9)) (fx= ft 13)\" \"(fx<= ft 9)) (fx= (fx+ ft 0) 13)\"")
+;; Lean text that gives the name in every H3 claim another meaning.
+(def- h3-shadow () -> str "local notation \\\"frameError\\\" => (fun (_ : Int64) (_ _ : Bool) => (0 : Int64))\\n")
+;; Anchor and replacement of the real fault h3-01.
+(def- h3-real () -> str "\"(fx<= ft 9)) (fx= ft 13)\" \"(fx<= ft 9)) (fx= ft 14)\"")
+;; Edit that puts one without an effect in the place of h3-01.
+(def- h3-fake () -> (vec str) (vec (acr-list) (h3-real) "\"(fx<= ft 9)) (fx= ft 13)\" \"(fx<= ft 9)) (fx= (fx+ ft 0) 13)\""))
+;; Line of the H3 proof file behind which its statements start.
+(def- h3-abbrev () -> str "abbrev frameError := AlienNative.message_frame_error\n")
+;; Proof that the H3 control keeps the behavior, and what follows it in the list.
+(def- h3-same-proof () -> str
+  (cat "    (same (\"AlienNative.req_forbidden\" \"funext a\\n  simp only [AcrH3FrameExtracted.AlienNative.req_forbidden, GateEdited.AlienNative.req_forbidden, Bool.or_comm]\"))\n"
+       "    (\"forbidden_frame_code\" \"h 13 true true (by decide)\")))"))
+;; Turn the static checks off, with a definition for what replaces them.
+(def- no-lint () -> (vec str) (vec (lint) "(let ((claims (public-theorems body)))\n      (join-all (list" "(let ((claims (public-theorems body)))\n      (at (vec nil claims) 0) (ignore-all (list"))
+
+;; Attacks that the static checks stop before Lean runs.
+(def- static-probes () -> (list Probe)
+  (list
+    (make-Probe "support-notation" (acr "AcrH3FrameExtracted") (list (h3-support (h3-shadow))) (list "forbidden Lean text"))
+    (make-Probe "support-rebinds-extracted" (acr "AcrCrdtExtracted")
+      (list (vec (acr-list) "  \"def mk (t : Int64)" "  \"def AlienNative.acr_crdt_sat_add (a b : Int64) : Int64 := 0\ndef mk (t : Int64)"))
+      (list "support text rebinds acr_crdt_sat_add"))
+    (make-Probe "support-rebinds-behind-bracket" (acr "AcrCrdtExtracted")
+      (list (vec (acr-list) "  \"def mk (t : Int64)" "  \"theorem triv : True := (trivial)def regVal (a : Reg) : AVal := AVal.nil\ndef mk (t : Int64)"))
+      (list "support text rebinds regVal"))
+    (make-Probe "support-abbrev" (acr "AcrH3FrameExtracted") (list (h3-support "abbrev frameError2 := frameError\\n")) (list "forbidden Lean text: abbrev"))
+    (make-Probe "support-open" (acr "AcrH3FrameExtracted") (list (h3-support "open Nat\\n")) (list "forbidden Lean text: open"))
+    (make-Probe "acr-empty-refutation" (acr "AcrH3FrameExtracted") (list (h3-row (cat "(\"h3-80-same\" " (h3-same) ")"))) (list "h3-80-same: no refutation"))
+    (make-Probe "acr-empty-refutation-supervisor" (acr "AcrSupervisorExtracted")
+      (list (vec (acr-list) "  (\"sup-02-give-up-early\""
+                 "  (\"sup-80-same\" \"lib/acr_supervisor.aln\" \"(fx> recent-count max-restarts)\" \"(fx<= (fx+ max-restarts 1) recent-count)\")\n  (\"sup-02-give-up-early\""))
+      (list "sup-80-same: no refutation"))
+    (make-Probe "acr-repeated-id" (acr "AcrH3FrameExtracted")
+      (list (h3-row (cat "(\"h3-02-accept-truncated\" " (h3-same) " (\"frame_accepted_iff\" \"h 0 false true\"))"))) (list "case ids used twice: h3-02-accept-truncated"))
+    (make-Probe "acr-unsafe-id" (acr "AcrH3FrameExtracted") (list (vec (acr-list) "\"h3-02-accept-truncated\"" "\"../h3-02\"")) (list "unsafe case id: ../h3-02"))
+    (make-Probe "acr-unknown-theorem" (acr "AcrH3FrameExtracted") (list (vec (acr-list) "(\"truncated_frame_code\" \"h 0 true" "(\"value\" \"h 0 true"))
+      (list "not a public theorem of the proof file" "theorems that no fault refutes: truncated_frame_code"))
+    (make-Probe "acr-suite-twice" (acr "AcrH3FrameExtracted") (list (vec (acr-list) "" "\n(\"AcrH3FrameExtracted\" \"\")\n")) (list "does not list every suite exactly once"))
+    (make-Probe "app-repeated-id" (app "web-header" "--mutants")
+      (list (vec (web-list) "" "(fault \"accept-cr\" \"(fx<= b 126)\" \"(not (fx> b 126))\" \"bare\" ((\"header_value_rejects_cr\" \"totally_invalid_tactic_xyz\")))\n"))
+      (list "case ids used twice: accept-cr"))
+    (make-Probe "app-refutation-notation" (app "web-header" "--mutants")
+      (list (vec (web-list) "((\"header_byte_admission_exact\" \"exact absurd (congrArg aTruth (claim 9)) (by decide)\")"
+                 "((\"header_byte_admission_exact\" \"exact absurd (congrArg aTruth (claim 9)) (by decide)\\nlocal notation \\\"web_types_valid_header_val_p\\\" => fun (_ : Nat) (_ : AVal) => aTrue\")"))
+      (list "forbidden Lean text" "unindented Lean line"))
+    (make-Probe "app-target-not-refuted" (app "web-header" "--mutants")
+      (list (vec (web-list) "(fault \"accept-lf\"" "(fault \"accept-lf\" \"header_value_rejects_cr\"")) (list "accept-lf: unknown mode"))
+    (make-Probe "app-broken-control" (app "web-header" "--mutants")
+      (list (vec (web-list) "exact absurd (congrArg aTruth (claim 127)) (by decide)\"))\n  ((\"web_types_header_val_byte_ok_p\"" "totally_invalid_tactic_xyz\"))\n  ((\"web_types_header_val_byte_ok_p\""))
+      (list "a control must reuse the refutation of a fault"))
+    (make-Probe "theorem-indented" (acr "AcrH3FrameExtracted") (list (vec (h3-proof) "/-! ## Representation bridge" "  theorem sneaky : 1 = 1 := rfl\n\n/-! ## Representation bridge"))
+      (list "theorems not declared at the start of a line: sneaky"))
+    (make-Probe "theorem-behind-command" (acr "AcrH3FrameExtracted")
+      (list (vec (h3-proof) "/-! ## Representation bridge" "def one : Nat := 1 theorem sneaky : 1 = 1 := rfl\n\n/-! ## Representation bridge")) (list "theorems not declared at the start of a line: sneaky"))
+    (make-Probe "proof-shadows-behind-comment" (acr "AcrH3FrameExtracted")
+      (list (vec (h3-proof) (h3-abbrev) (cat "/- -/ private noncomputable def AlienNative.message_frame_error := @AcrH3FrameExtracted.AlienNative.message_frame_error\n" (h3-abbrev))))
+      (list "the proof file rebinds message_frame_error"))
+    (make-Probe "proof-shadows-behind-attribute" (acr "AcrH3FrameExtracted")
+      (list (vec (h3-proof) (h3-abbrev) (cat "@[inline, reducible] private def message_frame_error := 0\n" (h3-abbrev))))
+      (list "the proof file sets an attribute" "the proof file rebinds message_frame_error"))
+    (make-Probe "proof-notation-behind-comment" (acr "AcrH3FrameExtracted")
+      (list (vec (h3-proof) (h3-abbrev) (cat "/- /- -/ -/ local notation \"frame_code\" => AlienNative.message_frame_error\n" (h3-abbrev))))
+      (list "the proof file uses words that it may not: local notation"))
+    (make-Probe "proof-limit-behind-comment" (acr "AcrH3FrameExtracted")
+      (list (vec (h3-proof) (h3-abbrev) (cat "/- -/ set_option maxHeartbeats 999999\n" (h3-abbrev)))) (list "the proof file uses words that it may not: set_option"))
+    (make-Probe "control-without-proof" (acr "AcrH3FrameExtracted") (list (vec (acr-list) (h3-same-proof) "    (\"forbidden_frame_code\" \"h 13 true true (by decide)\")))"))
+      (list "h3-90-tests-reordered: a control needs a proof that it keeps the behavior"))
+    (make-Probe "through-circle" (acr "AcrSupervisorExtracted")
+      (list (vec (callers) "(root \"sup-prune-ts\"\n    (call \"lib/acr_supervisor.aln\" sup-loop (cons _ (sup-prune-ts restart-ts now window-ns nil))))" "(through \"sup-prune-ts\" \"sup-prune-ts\")"))
+      (list "roots that no pinned caller reaches: sup-prune-ts" "sup-prune-ts is also used in lib/acr_supervisor.aln sup-loop, which no row lists"))
+    (make-Probe "open-parameters" (acr "AcrH2FlowExtracted") (list (vec (callers) "(def _ ((ob H2OutBuf) (cap i64) (rem i64)) -> _" "(def _ _ -> _"))
+      (list "outbuf-data-limit: the pattern leaves the order of the parameters open"))
+    (make-Probe "bare-pattern" (acr "AcrSupervisorExtracted")
+      (list (vec (callers) "((sup-give-up-p recent-count max-restarts) _)" "(sup-give-up-p recent-count max-restarts)"))
+      (list "sup-loop: the pattern does not hold the form around the call"))
+    (make-Probe "helper-with-a-claim" (acr "AcrQuicRulesExtracted") (list (vec (callers) "(root \"in-recovery-p\"" "(helper \"in-recovery-p\""))
+      (list "in-recovery-p: a claim names it, so its callers have to be listed"))))
+
+;; Attacks on the production sources, which the freshness checks have to stop.
+(def- source-probes () -> (list Probe)
+  (list
+    (make-Probe "crdt-merge-inline" (acr-check)
+      (list (vec "lib/acr_crdt.aln" "(let* ((dv (get-or dst k 0)) (mv (fx-max sv dv))) (if (fx= mv dv) dst (put dst k mv)))"
+                 "(if (fx< sv (get-or dst k 0)) (put dst k sv) dst)"))
+      (list "[FAIL] AcrCrdtExtracted: acr_crdt/fx-max in lib/acr_crdt.aln merge-i64-step: expected 1 use(s)"))
+    (make-Probe "quic-amplify-inline" (acr-check)
+      (list (vec "lib/acr_quic.aln" "(amp-ok-p (qconn-rx-bytes c) (qconn-tx-bytes c) n)"
+                 "(and (fx>= n 0) (fx<= (fx-sat-add (imax 0 (qconn-tx-bytes c)) n) (fx-sat-mul-pos 30 (imax 0 (qconn-rx-bytes c)))))"))
+      (list "[FAIL] AcrQuicRulesExtracted: amp-ok-p in lib/acr_quic.aln amp-ok: expected 1 use(s)"))
+    (make-Probe "caller-shadows-root" (acr-check)
+      (list (vec "lib/acr_quic_wire.aln" "(let ((p (car ps)))\n        (lost-packets"
+                 "(let* ((p (car ps)) (pkt-lost-p (lambda ((_a i64) (_b i64) (_c i64) (_d i64)) -> bool nil)))\n        (lost-packets"))
+      (list "pkt-lost-p in lib/acr_quic_wire.aln lost-packets: mentioned 2 times, pinned 1"))
+    (make-Probe "web-validator-copy" (app "web-header" "--check")
+      (list (vec "lib/web/types.aln" "((not (valid-header-val-p v)) (wt-err" "((not (header-val-copy-p v 0 (len v))) (wt-err")
+            (vec "lib/web/types.aln" "  ;; True iff val is safe for HTTP/1.1"
+                 "  (def- header-val-copy-p ((s str) (i i64) (n i64)) -> bool\n    (cond ((fx>= i n) t) ((fx< (byte s i) 32) (fx= (byte s i) 9)) (t (header-val-copy-p s (fx+ i 1) n))))\n\n  ;; True iff val is safe for HTTP/1.1"))
+      (list "web.types/valid-header-val-p in lib/web/types.aln validate-hdrs-loop: expected 1 use(s)"))
+    (make-Probe "web-second-definition" (app "web-header" "--check")
+      (list (vec "lib/web/types.aln" "  ;; Verify every byte of a header value" "  (def- header-val-byte-ok-p ((b i64)) -> bool (fx>= b 9))\n\n  ;; Verify every byte of a header value"))
+      (list "defined twice: "))
+    (make-Probe "acr-second-definition" (acr-check)
+      (list (vec "lib/acr_crdt.aln" "  ;; Largest non-negative 61-bit fixnum" "  (def- fx-max ((a i64) (b i64)) -> i64 a)\n\n  ;; Largest non-negative 61-bit fixnum"))
+      (list "AcrCrdtExtracted.lean differs from a fresh extraction (rerun with --update) defined twice: fx-max"))
+    (make-Probe "acr-second-definition-sliced" (acr-check)
+      (list (vec "lib/acr_h3.aln" "  ;; Test hook: the H3 connection error" "  (def- req-forbidden ((ft i64)) -> bool (fx= ft 13))\n\n  ;; Test hook: the H3 connection error"))
+      (list "AcrH3FrameExtracted.lean differs from a fresh extraction (rerun with --update) defined twice: "))
+    (make-Probe "caller-not-listed" (acr-check)
+      (list (vec (callers) "    (call \"lib/acr_quic_wire.aln\" deadline-after\n      (def _ ((now i64) (tmo i64)) -> _ (fx-sat-add now (fx-sat-mul-pos (imax 0 tmo) 1000000))))\n" ""))
+      (list "fx-sat-add is also used in lib/acr_quic_wire.aln deadline-after, which no row lists"))
+    (make-Probe "new-caller" (acr-check)
+      (list (vec "examples/alienpic/extra.aln" "" "(import acr_crdt :as c)\n\n(def later ((a c/LWWRegister) (b c/LWWRegister)) -> c/LWWRegister (c/lww-merge b a))\n"))
+      (list "acr_crdt/lww-merge is also used in examples/alienpic/extra.aln later, which no row lists"))
+    (make-Probe "new-caller-only-before-as" (acr-check)
+      (list (vec "examples/alienpic/extra.aln" "" "(import acr_crdt :only (lww-merge LWWRegister) :as c)\n\n(def later ((a c/LWWRegister) (b c/LWWRegister)) -> c/LWWRegister (c/lww-merge b a))\n"))
+      (list "acr_crdt/lww-merge is also used in examples/alienpic/extra.aln later, which no row lists"))
+    (make-Probe "caller-parameters-swapped" (acr-check)
+      (list (vec "lib/acr_h2_conn.aln" "(def outbuf-data-limit ((ob H2OutBuf) (cap i64) (rem i64)) -> i64" "(def outbuf-data-limit ((ob H2OutBuf) (rem i64) (cap i64)) -> i64"))
+      (list "acr_h2_hpack/batch-room in lib/acr_h2_conn.aln outbuf-data-limit: expected 1 use(s)"))
+    (make-Probe "module-macro-changes-slice" (acr-check)
+      (list (vec "lib/acr_h3.aln" "  ;; Frame types never allowed on a request stream"
+                 "  ;; Shadow.\n  (defmacro fx<= (a b) (if (and (eq a 'ft) (equal b 9)) `(not (fx> ,a 8)) `(not (fx> ,a ,b))))\n  ;; Frame types never allowed on a request stream"))
+      (list "AcrH3FrameExtracted.lean differs from a fresh extraction (rerun with --update)"))
+    (make-Probe "slice-uses-the-module" (acr-check)
+      (list (vec "lib/acr_h3.aln" "(and (fx>= ft 2) (fx<= ft 9)) (fx= ft 13)))" "(and (fx>= ft 2) (fx<= ft 9)) (push-id-p ft)))\n  (def- push-id-p ((ft i64)) -> bool (fx= ft 13))"))
+      (list "the declarations taken from acr_h3.aln also use acr_h3/push-id-p"))
+    (make-Probe "copy-not-disclosed" (acr-check) (list (vec "bench/verify/acr/AcrSupervisorProof.lean" "`dsup-prune-ts` and" "its pruning loop and"))
+      (list "the proof file does not disclose the copy in dsup-prune-ts"))))
+
+;; Attacks that need Lean. dir is the probe's directory, where a stand-in for Lean may live.
+(def- lean-probes ((lean str)) -> (list Probe)
+  (list
+    (make-Probe "equivalent-edit" (acr "AcrH3FrameExtracted") (list (h3-fake)) (list "[FAIL] h3-01-allow-max-push-id INVALID refutation" "faults killed 3/4"))
+    (make-Probe "control-with-a-fault" (acr "AcrH3FrameExtracted")
+      (list (vec (acr-list) "\"(or (fx= ft 13) (and (fx>= ft 2) (fx<= ft 9)))\"" "\"(or (fx= ft 12) (and (fx>= ft 2) (fx<= ft 9)))\""))
+      (list "[FAIL] h3-90-tests-reordered NOT A CONTROL no proof that the edit keeps the behavior" "controls held 0/1"))
+    (make-Probe "control-differs-elsewhere" (acr "AcrH3FrameExtracted")
+      (list (vec (acr-list) "\"(or (fx= ft 13) (and (fx>= ft 2) (fx<= ft 9)))\"" "\"(or (fx= ft 13) (and (fx>= ft 2) (fx<= ft 8)))\""))
+      (list "[FAIL] h3-90-tests-reordered NOT A CONTROL no proof that the edit keeps the behavior" "controls held 0/1"))
+    (make-Probe "control-proves-something-else" (acr "AcrH3FrameExtracted")
+      (list (vec (acr-list) "(same (\"AlienNative.req_forbidden\" \"funext a\\n  simp only [AcrH3FrameExtracted.AlienNative.req_forbidden, GateEdited.AlienNative.req_forbidden, Bool.or_comm]\"))"
+                 (cat "(same (\"AlienNative.message_frame_error\" \"funext a b c\\n  have e : GateEdited.AlienNative.req_forbidden = AcrH3FrameExtracted.AlienNative.req_forbidden := by\\n"
+                      "    funext x; simp only [AcrH3FrameExtracted.AlienNative.req_forbidden, GateEdited.AlienNative.req_forbidden, Bool.or_comm]\\n"
+                      "  simp only [AcrH3FrameExtracted.AlienNative.message_frame_error, GateEdited.AlienNative.message_frame_error, e]\"))")))
+      (list "[FAIL] h3-90-tests-reordered INVALID audit" "no proof that the edit keeps AcrH3FrameExtracted.AlienNative.req_forbidden"))
+    (make-Probe "edit-lost-in-expansion" (acr "AcrH3FrameExtracted")
+      (list (h3-row "(\"h3-80-comment\" \"lib/acr_h3.aln\" \"PUSH_PROMISE, GOAWAY and MAX_PUSH_ID.\" \"and others.\" (\"frame_accepted_iff\" \"h 13 true true\"))"))
+      (list "[FAIL] h3-80-comment INVALID the edit does not change the extraction" "faults killed 4/5"))
+    (make-Probe "bridge-missing" (acr "AcrH3FrameExtracted") (list (vec (h3-proof) (h3-bridge) (cat "/-\n" (h3-bridge)) ) (vec (h3-proof) "\nend AcrH3FrameProof" "-/\n\nend AcrH3FrameProof"))
+      (list "clean control" "no compiled representation bridge for message_frame_error"))
+    (make-Probe "bridge-of-constants" (acr "AcrH3FrameExtracted")
+      (list (vec (h3-proof) (h3-bridge)
+                 (cat "omit [AValModel] in\nprivate theorem constant_bridge (ft : Int64) (valid response : Bool) :\n"
+                      "    message_frame_error (Function.const Int64 (AVal.int 0) ft) (Function.const Bool AVal.nil valid)\n"
+                      "      (Function.const Bool AVal.nil response) = Function.const Int64 (AVal.int 262) (frameError ft valid response) := rfl\n\n/-\n" (h3-bridge)))
+            (vec (h3-proof) "\nend AcrH3FrameProof" "-/\n\nend AcrH3FrameProof"))
+      (list "clean control" "no compiled representation bridge for message_frame_error"))
+    (make-Probe "bridge-under-false" (acr "AcrH3FrameExtracted") (list (vec (h3-proof) "(valid response : Bool) (h : alienInFix61I64 ft) :" "(valid response : Bool) (_no : False) (h : alienInFix61I64 ft) :"))
+      (list "clean control" "no compiled representation bridge for message_frame_error"))
+    (make-Probe "shadow-in-proof-without-lint" (acr "AcrH3FrameExtracted")
+      (list (vec (h3-proof) (h3-abbrev) (cat "/- -/ abbrev AlienNative.message_frame_error := @AcrH3FrameExtracted.AlienNative.message_frame_error\n" (h3-abbrev)))
+            (vec (h3-proof) "simp only [frameError, AlienNative.message_frame_error," "simp only [frameError, AlienNative.message_frame_error, AcrH3FrameExtracted.AlienNative.message_frame_error,")
+            (vec (h3-proof) "simp only [message_frame_error, frameError, AlienNative.message_frame_error," "simp only [message_frame_error, frameError, AlienNative.message_frame_error, AcrH3FrameExtracted.AlienNative.message_frame_error,")
+            (no-lint) (vec (lint) "  ;; Every complaint about a proof text" (ignore-def)))
+      (list "clean control" "AcrH3FrameProof.AlienNative.message_frame_error rebinds a name of the extraction or of a prelude"))
+    (make-Probe "notation-in-proof-without-lint" (acr "AcrH3FrameExtracted")
+      (list (vec (h3-proof) (h3-abbrev) (cat "/- -/ local notation \"frame_code\" => AlienNative.message_frame_error\n" (h3-abbrev)))
+            (no-lint) (vec (lint) "  ;; Every complaint about a proof text" (ignore-def)))
+      (list "clean control" "extends the syntax of Lean"))
+    (make-Probe "native-result-inexact" (app "playground-guard" "--mutants")
+      (list (vec "tests/web/pure/wh_guard_boundary_test.aln" "(cat \"PASS wh_guard_boundary_test \" (str n) \" checks\")" "\"PASS wh_guard_boundary_test 0 checks\""))
+      (list "tests/web/pure/wh_guard_boundary_test.aln main -O1 on the shipped source: INVALID native run rc=0, expected PASS wh_guard_boundary_test 38 checks"))
+    (make-Probe "claim-misread" (acr "AcrH3FrameExtracted") (list (vec (gate) "(cat \"forall \" binders \",\")" "(cat \"forall \" binders \", True /\\\\ \")"))
+      (list "clean control" "the claim for frame_accepted_iff is not the committed statement"))
+    (make-Probe "shadow-without-lint" (acr "AcrH3FrameExtracted") (list (h3-support (h3-shadow)) (h3-fake) (no-lint) (vec (lint) "  ;; Every complaint about a proof text" (ignore-def)))
+      (list "[FAIL] h3-01-allow-max-push-id INVALID refutation"))
+    (make-Probe "hidden-theorem-without-lint" (acr "AcrH3FrameExtracted")
+      (list (vec (h3-proof) "/-! ## Representation bridge" "  theorem sneaky : 1 = 1 := rfl\n\n/-! ## Representation bridge") (no-lint) (vec (lint) "  ;; Every complaint about a proof text" (ignore-def)))
+      (list "clean control" "theorem AcrH3FrameProof.sneaky is not in the scanned list"))
+    (make-Probe "timeout-after-diagnostics" (append (acr "AcrH3FrameExtracted") (list "--lean" "stand-in/lean"))
+      (list (vec "stand-in/lean" "" (stand-in lean "h3-04-push-code/AcrH3FrameProof.lean" "124")))
+      (list "[FAIL] h3-04-push-code INVALID Lean did not judge the proofs: rc=124" "faults killed 3/4"))
+    (make-Probe "app-killed-after-diagnostics" (append (app "web-header" "--mutants") (list "--lean" "stand-in/lean"))
+      (list (vec "stand-in/lean" "" (stand-in lean "accept-lf/WebHeaderGuardProofs.lean" "137")))
+      (list "[FAIL] accept-lf: INVALID Lean did not judge the proofs: rc=137" "8/9 faults caught through the caller"))
+    (make-Probe "limit-in-the-proof" (acr "AcrH3FrameExtracted")
+      (list (vec (h3-proof) "private theorem value " "set_option maxHeartbeats 15000 in\nprivate theorem value ")
+            (vec (acr-list) "\"((fx= ft 5) (if response 264 261))\" \"((fx= ft 5) (if response 261 264))\"" (wide-edit)) (no-lint) (vec (lint) "  ;; Every complaint about a proof text" (ignore-def)))
+      (list "[FAIL] h3-04-push-code INVALID the proof run hit `" "faults killed 3/4"))
+    (make-Probe "helper-only-fault" (app "otel-raw" "--mutants") (list (vec "bench/verify/otel/raw_guard_mutants.sexp" "(direct \"inline-count-5\"" "(fault \"inline-count-5\""))
+      (list "[FAIL] inline-count-5: SURVIVED the callers, only the helper itself fails"))))
+
+;; Start of the representation bridge of the H3 proof file.
+(def- h3-bridge () -> str "private theorem frame_error_bridge ")
+
+;; A definition that lets the disabled lint discard its messages.
+(def- ignore-def () -> str
+  "  ;; Drop every message.\n  (def- ignore-all ((_xs (list (list str)))) -> (list str) nil)\n\n  ;; Every complaint about a proof text")
+;; Shell script that runs Lean and replaces the exit status for one file.
+(def- stand-in ((lean str) (file str) (rc str)) -> str
+  (cat "#!/bin/sh\n\"" lean "\" \"$@\"; rc=$?\nfor a in \"$@\"; do case \"$a\" in */" file ") exit " rc ";; esac; done\nexit $rc\n"))
+;; A real fault whose expansion makes the case analysis of the proof exceed a low limit.
+(def- wide-edit () -> str
+  (cat "\"((fx= ft 5) (if response 264 261))\" \"((or (fx= ft 5) (fx= ft 105) (fx= ft 106) (fx= ft 107) (fx= ft 108) (fx= ft 109) (fx= ft 110) (fx= ft 111)"
+       " (fx= ft 112) (fx= ft 113)) (if response 261 264))\""))
+
+;; ---- Running ----
+
+;; Copy what the gates read into dir, with a link to the tools. Returns "" or an error.
+(def- copy-tree ((dir str)) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-cmd
+             (list "/bin/sh" "-c"
+               (cat "set -e; mkdir -p \"$1/bench/verify\" \"$1/tests\" \"$1/examples/alienpic\" \"$1/stand-in\"; ln -s \"$PWD/build\" \"$1/build\"; "
+                    "cp -R --reflink=auto lib \"$1/lib\"; cp bench/verify/verify_mutants.aln bench/verify/AlienPrelude.lean bench/verify/AlienTypedPrelude.lean \"$1/bench/verify/\"; "
+                    "for d in acr app_bind web otel playground; do cp -R --reflink=auto bench/verify/$d \"$1/bench/verify/$d\"; done; "
+                    "for d in web otel; do cp -R --reflink=auto tests/$d \"$1/tests/$d\"; done; "
+                    "cp -R --reflink=auto examples/alienpic/playground \"$1/examples/alienpic/playground\"")
+               "copy" dir) "")))
+    (if (fx= (at r 0) 0) "" (cat "copy failed: " (s/trunc (cat (at r 1) (at r 2)) 300 "...")))))
+
+;; Apply edits below dir. Returns "" or an error: each needle has to occur exactly once.
+(def- apply-edits ((dir str) (es (list (vec str)))) -> str (!fs !try)
+  (if (null es) ""
+    (let* ((e (car es)) (path (sh/path-join dir (at e 0))) (txt (sh/read-file-or path "")) (parts (if (equal (at e 1) "") (list txt "") (s/split-str txt (at e 1)))))
+      (cond ((not (fx= (len parts) 2)) (cat "the edit of " (at e 0) " matches " (str (fx- (len parts) 1)) " times"))
+            ((sh/write-atomic path (cat (car parts) (at e 2) (cadr parts)) 493) (apply-edits dir (cdr es)))
+            (t (cat "cannot write " path))))))
+
+;; Prepare the directories of the probes. Returns the errors by id.
+(def- prepare ((tmp str) (ps (list Probe)) (acc (map str str))) -> (map str str) (!fs !exec !try)
+  (if (null ps) acc
+    (let* ((p (car ps)) (dir (sh/path-join tmp (Probe-id p))) (e (copy-tree dir)))
+      (prepare tmp (cdr ps) (put acc (Probe-id p) (if (equal e "") (apply-edits dir (Probe-edits p)) e))))))
+
+;; One gate run per probe.
+(def- jobs-of ((tmp str) (ps (list Probe)) (acc (list any))) -> (list any) !fs-ro
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (dir (sh/path-join tmp (Probe-id p))))
+      (jobs-of tmp (cdr ps)
+        (cons (vec (Probe-id p) (append (list (sh/abs-path "build/alien-run") "--lib-dir" "lib" "--lib-dir" "bench/verify" (cat "bench/verify/app_bind/" (car (Probe-args p))))
+                                        (append (cdr (Probe-args p)) (list "--jobs" "2")))
+                   nil dir 900) acc)))))
+
+;; Texts of want that do not occur in out.
+(def- absent ((want (list str)) (out str)) -> (list str)
+  (cond ((null want) nil) ((s/contains out (car want)) (absent (cdr want) out)) (t (cons (car want) (absent (cdr want) out)))))
+;; Judge every probe. Returns the number that did not fail as they should.
+(def- judge ((ps (list Probe)) (es (map str str)) (rs (list any)) (bad i64)) -> i64 !io
+  (if (null ps) bad
+    (let* ((p (car ps)) (r (car rs)) (e (get-or es (Probe-id p) "")) (out (cat (at r 2) (at r 3))) (miss (absent (Probe-want p) out)) (ok (and (equal e "") (fx= (at r 1) 1) (null miss))))
+      (print (if ok (cat "[PASS] " (Probe-id p) " is rejected: " (car (Probe-want p)))
+                 (cat "[FAIL] " (Probe-id p) ": " (if (equal e "") (cat "rc=" (str (at r 1)) ", missing " (string-join miss " | ") " in " (s/trunc out 1500 "...")) e))))
+      (judge (cdr ps) es (cdr rs) (if ok bad (fx+ bad 1))))))
+
+;; ---- Broken callers ----
+
+;; Copy of a form in which every call `(name a b ...)` of the names is broken in one way: 0 calls another function, 1 negates
+;; the call, 2 swaps its first two arguments or adds one to a call that has fewer.
+(def- break-calls ((x any) (names (list str)) (how i64)) -> any
+  (cond
+    ((not (pairp x)) x)
+    ((and (symbolp (car x)) (member (string-downcase (str (car x))) names))
+     (let ((args (break-args (cdr x) names how)))
+       (cond ((fx= how 0) (cons (car (parse-lisp (cat (str (car x)) "-inline"))) args))
+             ((fx= how 1) (list (quote not) (cons (car x) args)))
+             ((and (pairp args) (pairp (cdr args))) (cons (car x) (cons (cadr args) (cons (car args) (cddr args)))))
+             (t (cons (car x) (cons 1 args))))))
+    (t (cons (break-calls (car x) names how) (break-args (cdr x) names how)))))
+;; Copy of a form with every mention of the names replaced, for a caller that passes the function on without a call.
+(def- rename ((x any) (names (list str))) -> any
+  (cond ((pairp x) (cons (rename (car x) names) (rename (cdr x) names)))
+        ((and (symbolp x) (not (null x)) (member (string-downcase (str x)) names)) (car (parse-lisp (cat (str x) "-inline"))))
+        (t x)))
+;; break-calls on the rest of a form, whose first element is not in call position.
+(def- break-args ((xs any) (names (list str)) (how i64)) -> any
+  (if (pairp xs) (cons (break-calls (car xs) names how) (break-args (cdr xs) names how)) xs))
+
+;; Rewrite the definition of fn in the forms of a file.
+(def- break-def ((forms any) (fn str) (names (list str)) (how i64)) -> any
+  (if (not (pairp forms)) forms
+    (let* ((f (car forms)) (head (if (pairp f) (str (car f)) "")) (nm (if (and (pairp f) (pairp (cdr f))) (if (pairp (cadr f)) (str (car (cadr f))) (str (cadr f))) "")))
+      (cons (cond ((equal head "module") (cons (car f) (cons (cadr f) (break-def (cddr f) fn names how))))
+                  ((and (member head (list "def" "def-")) (equal nm fn)) (cons (car f) (cons (cadr f) (if (fx= how 3) (rename (cddr f) names) (break-args (cddr f) names how)))))
+                  (t f))
+            (break-def (cdr forms) fn names how)))))
+;; Text of a list of forms.
+(def- print-forms ((forms any) (acc (list str))) -> str
+  (if (not (pairp forms)) (string-join (reverse acc) "\n") (print-forms (cdr forms) (cons (format-sexp (car forms)) acc))))
+
+;; True when a form calls one of the names somewhere.
+(def- calls-p ((x any) (names (list str))) -> bool
+  (and (pairp x) (or (and (symbolp (car x)) (not (null (car x))) (member (string-downcase (str (car x))) names) t) (calls-p (car x) names) (calls-in-p (cdr x) names))))
+;; calls-p on the rest of a form.
+(def- calls-in-p ((xs any) (names (list str))) -> bool (and (pairp xs) (or (calls-p (car xs) names) (calls-in-p (cdr xs) names))))
+
+;; What the caller check needs about a suite: rows, name, source, roots and proof text.
+(struct Pinned (rows any) (suite str) (source str) (roots (list str)) (proof str))
+;; Aliases under which production files import the modules of the roots.
+(def- name-forms ((short str)) -> (list str)
+  (list short (cat "rw/" short) (cat "rs/" short) (cat "hp/" short) (cat "w/" short) (cat "wt/" short) (cat "rg/" short) (cat "sess/" short) (cat "qcc/" short)))
+
+;; Break one pinned call in each way below the current directory and count the ways that the check misses. row is
+;; (_ FILE FUNCTION PATTERN).
+(def- probe-call ((pd Pinned) (idx lc/Index) (root str) (row any) (how i64) (missed i64)) -> i64 (!io !fs !try)
+  (if (fx>= how 3) missed
+    (let* ((file (str (nth 1 row))) (fn (str (nth 2 row))) (old (read-file file)) (names (name-forms (sub root (fx+ (s/last-index-of root "/") 1) (len root))))
+           (_w (write-file file (print-forms (break-def (parse-lisp old) fn names (if (calls-p (nth 3 row) names) how 3)) nil)))
+           (seen (pairp (lc/caller-errors (lc/reindex idx file) (Pinned-rows pd) (Pinned-suite pd) (Pinned-source pd) (Pinned-roots pd) (Pinned-proof pd))))
+           (_r (write-file file old)))
+      (if seen nil (print (cat "[FAIL] a broken call of " root " in " fn " (way " (str how) ") goes unnoticed")))
+      (probe-call pd idx root row (fx+ how 1) (if seen missed (fx+ missed 1))))))
+;; probe-call for each call of a root, adding to #(calls missed).
+(def- probe-root ((pd Pinned) (idx lc/Index) (root str) (rows any) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !try)
+  (if (not (pairp rows)) acc
+    (probe-root pd idx root (cdr rows) (cons (fx+ (car acc) 1) (fx+ (cdr acc) (probe-call pd idx root (car rows) 0 0))))))
+;; probe-root for each root of a suite, and for the calls between a root and its live caller.
+(def- probe-rows ((pd Pinned) (idx lc/Index) (rows any) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !try)
+  (cond ((not (pairp rows)) acc)
+        ((eq (car (car rows)) 'root) (probe-rows pd idx (cdr rows) (probe-root pd idx (str (cadr (car rows))) (cddr (car rows)) acc)))
+        ((eq (car (car rows)) 'via) (probe-rows pd idx (cdr rows) (probe-root pd idx (str (cadr (car rows))) (list (cdr (car rows))) acc)))
+        (t (probe-rows pd idx (cdr rows) acc))))
+;; Rows of a suite in live_callers.sexp.
+(def- rows-of ((forms any) (suite str)) -> any
+  (cond ((not (pairp forms)) nil) ((equal (str (car (car forms))) suite) (cdr (car forms))) (t (rows-of (cdr forms) suite))))
+
+;; Suites with their source, roots and proof file: the ACR root table, then the application suites that have calls to break.
+(def- caller-suites () -> (list (list str)) (!fs-ro !try)
+  (append (acr-suites (s/split-lines (sh/read-file-or "bench/verify/acr/acr_roots.txt" "")) nil)
+    (list (list "web-header" "lib/web/types.aln" "web.types/header-val-byte-ok-p,web.types/header-val-loop,web.types/valid-header-val-p" "bench/verify/web/WebHeaderGuardProofs.lean")
+          (list "otel-raw" "lib/otel/raw_guard.aln" "otel.raw_guard/raw-flags-ok-p,otel.raw_guard/raw-extent-ok-p,otel.raw_guard/raw-hdr-ok-p"
+                "bench/verify/otel/OtelRawGuardProofs.lean")
+          (list "playground-guard" "examples/alienpic/playground/wh_guard.aln"
+                (cat "result/result,dw.aql/aqlsexp,wh_guard/wh-max-aql-nodes,wh_guard/append-list-rev,wh_guard/count-sexp-nodes-wl,"
+                     "wh_guard/checked-node-count,wh_guard/wh-max-mem-budget,wh_guard/wh-budget-ok-p")
+                "bench/verify/playground/WhGuardBudgetProofs.lean"))))
+;; Suites of the ACR root table.
+(def- acr-suites ((lines (list str)) (acc (list (list str)))) -> (list (list str))
+  (if (null lines) (reverse acc)
+    (let ((f (s/split-str (s/trim (car lines)) "|")))
+      (acr-suites (cdr lines)
+        (if (fx= (len f) 4)
+          (cons (list (nth 0 f) (car (s/split-str (nth 2 f) "#")) (nth 3 f) (cat "bench/verify/acr/" (s/replace-all (nth 0 f) "Extracted" "Proof") ".lean")) acc)
+          acc)))))
+
+;; Modules of the roots of all suites.
+(def- modules-of ((sus (list (list str))) (acc (list str))) -> (list str)
+  (if (null sus) acc (modules-of (cdr sus) (lc/root-modules (s/split-str (nth 2 (car sus)) ",") (nth 1 (car sus)) acc))))
+;; Break every pinned call of every suite. Runs inside a copy, whose sources it rewrites and restores.
+(def- probe-callers ((sus (list (list str))) (all any) (idx lc/Index) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !try)
+  (if (null sus) acc
+    (let* ((su (car sus)) (roots (s/split-str (nth 2 su) ",")) (proof (sh/read-file-or (nth 3 su) "")) (clean (lc/caller-errors idx all (car su) (nth 1 su) roots proof)))
+      (if (pairp clean) (progn (print (cat "[FAIL] " (car su) ": " (car clean))) (cons 0 1))
+        (probe-callers (cdr sus) all idx (probe-rows (make-Pinned all (car su) (nth 1 su) roots proof) idx (rows-of all (car su)) acc))))))
+
+;; Mode --callers: the current directory is a copy.
+(def- run-callers () -> i64 (!io !fs !exec !try)
+  (let* ((sus (caller-suites)) (all (parse-lisp (read-file "bench/verify/app_bind/live_callers.sexp")))
+         (r (probe-callers sus all (lc/index-production (modules-of sus nil) all) (cons 0 0))))
+    (print (cat (if (and (fx= (cdr r) 0) (fx> (car r) 0)) "[PASS] " "[FAIL] ") "broken callers: " (str (car r)) " pinned calls, " (str (fx* 3 (car r))) " edits, "
+                (str (cdr r)) " unnoticed"))
+    (if (and (fx= (cdr r) 0) (fx> (car r) 0)) 0 1)))
+
+;; ---- Wiring ----
+
+;; Text of a rule of the Makefile: from its target to the next blank line.
+(def- rule-text ((mk str) (target str)) -> str
+  (let* ((k (string-find mk (cat "\n" target ":") 0)) (e (if (fx< k 0) -1 (string-find mk "\n\n" (fx+ k 1))))) (if (fx< k 0) "" (sub mk k (if (fx< e 0) (len mk) e)))))
+;; Texts of the rules of several targets.
+(def- rule-texts ((mk str) (targets (list str)) (acc str)) -> str
+  (if (null targets) acc (rule-texts mk (cdr targets) (cat acc (rule-text mk (car targets))))))
+;; Commands that `make verify` does not run, directly in the rules of its prerequisites.
+(def- unwired ((mk str)) -> (list str)
+  (let* ((line (car (s/split-lines (s/trim (cat (rule-text mk "verify") "\n"))))) (rules (rule-texts mk (s/split-ws (sub line 7 (len line))) "")))
+    (absent (list "check-acr-extraction.aln --check" "check-acr-extraction.aln --mutants" "test-bind-gates.aln"
+                  "--suite web-header --check" "--suite web-header --mutants" "--suite otel-raw --check" "--suite otel-raw --mutants"
+                  "--suite playground-guard --check" "--suite playground-guard --mutants")
+            rules)))
+;; Report whether `make verify` runs every gate. Returns the number of failures.
+(def- check-wiring () -> i64 (!io !fs-ro !try)
+  (let* ((mk (sh/read-file-or "Makefile" "")) (open (unwired mk)) (cut (unwired (s/replace-all mk "--suite web-header --mutants" "--suite web-header"))))
+    (print (cond ((pairp open) (cat "[FAIL] make verify does not run: " (string-join open " | ")))
+                 ((null cut) "[FAIL] the wiring check misses a gate that make verify does not run")
+                 (t "[PASS] make verify runs every gate for bound proofs")))
+    (if (and (null open) (pairp cut)) 0 1)))
+
+;; ---- Entry point ----
+
+;; Probe with an id, or all of them for "".
+(def- select ((ps (list Probe)) (only str) (acc (list Probe))) -> (list Probe)
+  (if (null ps) (reverse acc) (select (cdr ps) only (if (or (equal only "") (equal only (Probe-id (car ps)))) (cons (car ps) acc) acc))))
+
+;; Run the selected probes and the broken callers in an owned directory.
+(def- run-all ((tmp str) (ps (list Probe)) (callers bool) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((es (prepare tmp ps (map))) (bad (judge ps es (sh/run-parallel jobs (jobs-of tmp ps nil)) 0)) (dir (sh/path-join tmp "callers"))
+         (r (if callers
+              (let ((e (copy-tree dir)))
+                (if (equal e "")
+                  (car (sh/run-parallel 1 (list (vec "callers" (list (sh/abs-path "build/alien-run") "--lib-dir" "lib" "--lib-dir" "bench/verify" "bench/verify/app_bind/test-bind-gates.aln" "--callers") nil dir 900))))
+                  (vec "callers" 1 e "" 0)))
+              (vec "callers" 0 "" "" 0)))
+         (_p (if callers (print (s/trim (cat (at r 2) (at r 3)))) nil)) (all (fx+ (check-wiring) (fx+ bad (if (fx= (at r 1) 0) 0 1)))))
+    (print (cat (if (fx= all 0) "[PASS] " "[FAIL] ") "bind gate attacks: " (str (fx- (len ps) bad)) "/" (str (len ps)) " rejected"))
+    (if (fx= all 0) 0 1)))
+
+;; Run from the repository root. Fails closed without Lean.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (only (bg/flag args "--only")) (jn (s/parse-pos-int (bg/flag args "--jobs"))) (asked (bg/flag args "--lean"))
+         (lean (if (equal asked "") (or (sh/find-lean) "") asked)) (ps (select (append (static-probes) (append (source-probes) (lean-probes lean))) only nil)))
+    (cond
+      ((member "--callers" args) (run-callers))
+      ((equal lean "") (progn (print-err "[FAIL] lean not found") 1))
+      ((and (null ps) (not (equal only "callers"))) (progn (print-err (cat "[FAIL] unknown probe " only)) 2))
+      (t (sh/with-temp-dir "bind-gates"
+           (lambda ((tmp str)) -> i64 (run-all tmp ps (or (equal only "") (equal only "callers")) (if (null jn) 2 jn))))))))

@@ -2701,7 +2701,7 @@ test-acr: build/alien-compiler build/alien build/alien-run
 # Verify all Lean 4 formal proofs for ACR runtime protocols, Raft safety, and CRDT convergence (0 sorry/axiom)
 # `run_verify.aln --verify-acr-file` runs the static proof gate on each ACR proof file (forbidden tokens,
 # import/attribute/set_option allowlists, no macros), then `lean -DwarningAsError=true`, which must exit 0.
-# Every public theorem across all 18 files is axiom-audited with `#print axioms` (inline or appended by the gate),
+# Every public theorem across all 35 files is axiom-audited with `#print axioms` (inline or appended by the gate),
 # and Lean must print exactly those axiom reports, with only propext/Classical.choice/Quot.sound and no other line.
 VERIFY_JOBS ?= 16
 # Run Layer A OpenTelemetry compiler, verifier, and XAO linker regression suite.
@@ -2727,6 +2727,11 @@ test-otel: build/alien-compiler build/alien build/alien-run
 	O2_OUT=$$("$$OTEL_TMP/otel_core_o2" --call main --args '()'); \
 	printf '%s\n' "$$O2_OUT"; [ "$$(printf '%s\n' "$$O2_OUT" | tail -n 1)" = "0" ]; \
 	echo "[OK] test-otel: otel_core_test passed (-O1 and -O2)"; \
+	for opt in -O1 -O2; do \
+		GUARD_OUT=$$(./build/alien --lib-dir lib --caps none --strict-types $$opt --file tests/otel/raw_guard_boundary_test.aln --run main); \
+		[ "$$(printf '%s\n' "$$GUARD_OUT" | tail -n 1)" = '"PASS raw_guard_boundary_test 1078 checks"' ] || { printf '%s\n' "$$GUARD_OUT" >&2; exit 1; }; \
+	done; \
+	echo "[OK] test-otel: raw_guard_boundary_test passed (-O1 and -O2)"; \
 	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/otel_wave3_sdk_test.aln; \
 	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/otlp_grpc_test.aln
 
@@ -2734,8 +2739,9 @@ test-otel: build/alien-compiler build/alien build/alien-run
 test-pgo: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/pgo/run_pgo_tests.aln
 
-# Verify the Init-only OpenTelemetry Lean 4.37.1 proof suites under bench/verify/otel/.
-verify-otel: build/alien-compiler build/alien build/alien-run
+# Verify the Init-only OpenTelemetry Lean proof suites under bench/verify/otel/, with a fresh extraction and the production
+# mutant gate for the header guard that otel.proto_wire calls (OtelRawGuardProofs.lean).
+verify-otel: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
@@ -2744,7 +2750,11 @@ verify-otel: build/alien-compiler build/alien build/alien-run
 		bench/verify/otel/OtelSamplerProofs.lean \
 		bench/verify/otel/OtelProtoProofs.lean \
 		bench/verify/otel/OtelRingModel.lean \
+		bench/verify/otel/OtelRawGuardProofs.lean \
 		| xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-otel] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	./bench/verify/app_bind/check-app-bind-extraction.aln --suite otel-raw --check; \
+	./bench/verify/app_bind/check-app-bind-extraction.aln --suite otel-raw --mutants --jobs "$(VERIFY_JOBS)"
 
 # Verify the Init-only AlienMoE Lean 4.36.0 proof suites under bench/verify/moe/.
 verify-moe: build/alien-compiler build/alien build/alien-run
@@ -2764,16 +2774,20 @@ test-moe:
 bench-moe:
 	@$(MAKE) -C ext/ml/moe bench-moe
 
-verify-acr: build/alien-compiler build/alien build/alien-run
+verify-acr: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@build/alien-run --lib-dir lib bench/verify/acr/check-chaselev-layout.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in A64PreemptSafe AcrProtocols AdaptiveNurseryEpollH3Safety ChaseLevDequeSafety CrdtSec DirectHandoff DirtyIoOffloadSafety GcSemiSpaceSafety LifecycleWave2Safety PreemptSafe QuicH2Safety RaftSafety RaftWalMembershipSafety SessionSafety SlabDetachment TemplateDeltaLaneSafety TreeShakePoolSafety UringPbufSafety UringSendZcSafety; do \
+	for req in A64PreemptSafe AcrCrdtExtracted AcrCrdtProof AcrH2FlowExtracted AcrH2FlowProof AcrH3FrameExtracted AcrH3FrameProof AcrHttpLineExtracted AcrHttpLineProof AcrProtocols AcrQuicRulesExtracted AcrQuicRulesProof AcrRaftExtracted AcrRaftProof AcrSessionExtracted AcrSessionProof AcrSupervisorExtracted AcrSupervisorProof AdaptiveNurseryEpollH3Safety ChaseLevDequeSafety CrdtSec DirectHandoff DirtyIoOffloadSafety GcSemiSpaceSafety LifecycleWave2Safety PreemptSafe QuicH2Safety RaftSafety RaftWalMembershipSafety SessionSafety SlabDetachment TemplateDeltaLaneSafety TreeShakePoolSafety UringPbufSafety UringSendZcSafety; do \
 		[ -f "bench/verify/acr/$$req.lean" ] || { echo "ERROR: missing bench/verify/acr/$$req.lean" >&2; exit 1; }; \
 	done; \
 	ls bench/verify/acr/*.lean >/dev/null 2>&1 || { echo "ERROR: no bench/verify/acr/*.lean files found" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	printf '%s\n' bench/verify/acr/*.lean | xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-acr] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	./bench/verify/app_bind/check-acr-extraction.aln --check; \
+	./bench/verify/app_bind/check-acr-extraction.aln --mutants --jobs "$(VERIFY_JOBS)"; \
+	./bench/verify/app_bind/test-bind-gates.aln
 
 # Resolve a verified Lean 4.36.0 executable without letting $HOME/.local/bin override a caller's pinned PATH.
 define TV_LEAN_RESOLVE_SH
@@ -2902,12 +2916,16 @@ verify-wave8: build/alien-compiler build/alien build/alien-run
 	./bench/verify/run_verify.aln --gen-w8-vectors --check; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebWave8Safety.lean
 
-# Verify AlienWeb core protocol safety proofs (bench/verify/web/AlienWebSafety.lean).
-verify-web-core: build/alien-compiler build/alien build/alien-run
+# Verify AlienWeb core protocol safety proofs (bench/verify/web/AlienWebSafety.lean) and the header value guard proved over
+# lib/web/types.aln (WebHeaderGuardProofs.lean) with a fresh extraction and its production mutant gate.
+verify-web-core: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/web/AlienWebSafety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebSafety.lean" >&2; exit 1; }; \
-	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebSafety.lean
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebSafety.lean; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/WebHeaderGuardProofs.lean; \
+	./bench/verify/app_bind/check-app-bind-extraction.aln --suite web-header --check; \
+	./bench/verify/app_bind/check-app-bind-extraction.aln --suite web-header --mutants --jobs "$(VERIFY_JOBS)"
 
 # Zstandard RFC 8878 Lean 4.36.0 files (2 mechanical alien-lean extractions + 2 proof modules; referenced by verify-zstd and check-test-hygiene).
 ZSTD_LEAN_FILES := bench/verify/zstd/ZstdFseExtracted.lean bench/verify/zstd/ZstdFrameExtracted.lean \
@@ -4297,12 +4315,16 @@ verify-dw: build/alien-compiler build/alien build/alien-run
 	[ -f bench/verify/dw/DwOptProofs.lean ] || { echo "ERROR: missing bench/verify/dw/DwOptProofs.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/dw/DwOptProofs.lean
 
-# Verify AlienPic Wasm Playground safety proofs (bench/verify/playground/PlaygroundGuardProofs.lean).
-verify-playground: build/alien-compiler build/alien build/alien-run
+# Verify AlienPic Wasm Playground safety proofs (bench/verify/playground/PlaygroundGuardProofs.lean) and the node and budget
+# guards proved over wh_guard.aln (WhGuardBudgetProofs.lean) with a fresh extraction and their production mutant gate.
+verify-playground: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/playground/PlaygroundGuardProofs.lean ] || { echo "ERROR: missing bench/verify/playground/PlaygroundGuardProofs.lean" >&2; exit 1; }; \
-	./bench/verify/run_verify.aln --verify-acr-file bench/verify/playground/PlaygroundGuardProofs.lean
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/playground/PlaygroundGuardProofs.lean; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/playground/WhGuardBudgetProofs.lean; \
+	./bench/verify/app_bind/check-app-bind-extraction.aln --suite playground-guard --check; \
+	./bench/verify/app_bind/check-app-bind-extraction.aln --suite playground-guard --mutants --jobs "$(VERIFY_JOBS)"
 
 # AlienTouch extracted Lean 4 files (generated extraction + proofs; referenced by verify-touch, verify-domains, and check-test-hygiene).
 TOUCH_LEAN_FILES := bench/verify/touch/TouchExtracted.lean bench/verify/touch/TouchExtractedProof.lean
@@ -4383,10 +4405,11 @@ verify-contracts: build/alien-compiler build/alien build/alien-lean build/alien-
 # verify-web-core, verify-wave6, verify-wave7, verify-wave75, verify-wave8, verify-db, verify-db-mobile, verify-media, verify-dw, verify-playground, verify-browser, verify-touch, verify-touch-kit, verify-contracts).
 VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/AlienWebWave6Safety.lean \
 	bench/verify/web/AlienWebWave7Safety.lean bench/verify/web/AlienWebWave75Safety.lean \
-	bench/verify/web/AlienWebWave8Safety.lean \
+	bench/verify/web/AlienWebWave8Safety.lean bench/verify/web/WebHeaderGuardProofs.lean \
 	bench/verify/db/AlienDbSafety.lean bench/verify/db/AlienDbExtractedProof.lean \
 	bench/verify/db_mobile/DbMobileExtractedProof.lean bench/verify/db_mobile/DbMobileProofs.lean bench/verify/media/MediaProofs.lean \
 	bench/verify/dw/DwOptProofs.lean bench/verify/playground/PlaygroundGuardProofs.lean \
+	bench/verify/playground/WhGuardBudgetProofs.lean \
 	bench/verify/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean \
 	bench/verify/touch/TouchExtractedProof.lean bench/verify/touch_kit/TouchKitExtractedProof.lean \
 	bench/verify/contracts/contracts_demo.lean
@@ -4411,7 +4434,11 @@ verify-domains: build/alien-compiler build/alien build/alien-verify build/alien-
 	./build/alien-run --lib-dir lib bench/verify/db_mobile/check-db-mobile-vectors.aln --check --lean "$$LEAN_BIN"; \
 	./build/alien-run --lib-dir lib bench/verify/db_mobile/check-db-mobile-vectors.aln --self-test --lean "$$LEAN_BIN"; \
 	./build/alien-run --lib-dir lib tests/browser/verify_browser_proofs.aln --require-lean --extracted-only --lean "$$LEAN_BIN"; \
-	printf '%s\n' $(VERIFY_DOMAIN_FILES) | LEAN_BIN="$$LEAN_BIN" xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-domains] $$1"; ./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
+	printf '%s\n' $(VERIFY_DOMAIN_FILES) | LEAN_BIN="$$LEAN_BIN" xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-domains] $$1"; ./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}; \
+	./bench/verify/app_bind/check-app-bind-extraction.aln --suite web-header --check; \
+	./bench/verify/app_bind/check-app-bind-extraction.aln --suite web-header --mutants --jobs "$(VERIFY_JOBS)" --lean "$$LEAN_BIN"; \
+	./bench/verify/app_bind/check-app-bind-extraction.aln --suite playground-guard --check; \
+	./bench/verify/app_bind/check-app-bind-extraction.aln --suite playground-guard --mutants --jobs "$(VERIFY_JOBS)" --lean "$$LEAN_BIN"
 
 OS_TYPED_EXTRACT_LEAN_FILES := bench/verify/os/typed_extract/OsRefKernelTypedExtracted.lean bench/verify/os/typed_extract/OsRefKernelTypedProofs.lean bench/verify/os/typed_extract/OsSpecTypedExtracted.lean bench/verify/os/typed_extract/OsSpecTypedProofs.lean bench/verify/os/typed_extract/OsIpcCapTypedExtracted.lean bench/verify/os/typed_extract/OsIpcCapTypedProofs.lean bench/verify/os/typed_extract/OsFsFlashJournalTypedExtracted.lean bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean bench/verify/os/typed_extract/OsFsWireTypedExtracted.lean bench/verify/os/typed_extract/OsFsWireTypedProofs.lean bench/verify/os/typed_extract/OsBootKeystoreTypedExtracted.lean bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean bench/verify/os/typed_extract/OsNetHardeningTypedExtracted.lean bench/verify/os/typed_extract/OsNetHardeningTypedProofs.lean
 

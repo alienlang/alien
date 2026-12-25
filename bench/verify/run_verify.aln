@@ -3602,10 +3602,53 @@
          "lib/browser/render_math.aln" nil)
     (vec "BrowserRenderMath" 'proof "bench/verify/browser/BrowserRenderMath.lean" nil nil)))
 
-;; Appends the Browser Render Math, Alien-S, and Translation Validation suites to the crypto/OS bridge registry.
+;; Import rule for the ACR protocol files: each proof file must import its own extraction and nothing else local.
+(def- rv-check-acr-imports (raw label)
+  (let* ((ext (s/replace-all (sub label 0 (fx- (len label) 5)) "Proof" "Extracted"))
+         (imps (rv-lean-file-imports raw))
+         (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" ext))))
+    (cond
+      ((not (null bad)) (cons 'err (cat label ": forbidden import '" bad "' outside strict ACR Init-only allowlist")))
+      ((null (member ext imps)) (cons 'err (cat label ": missing mandatory 'import " ext "'")))
+      (t (cons 'ok nil)))))
+
+;; Appends the ACR protocol, Browser Render Math, Alien-S, and Translation Validation suites to the crypto/OS bridge
+;; registry. The roots of the ACR rows live in acr_roots.txt, shared with check-acr-extraction.aln.
 (def rv-crypto-modules ()
   (append (rv-crypto-modules-core)
-    (append (rv-browser-render-modules) (append (rv-alien-s-suite) (rv-tv-modules)))))
+    (append
+      (list
+      (vec "AcrRaftExtracted" 'extracted-typed "bench/verify/acr/AcrRaftExtracted.lean" "lib/acr_raft_wire.aln"
+           "@manifest:bench/verify/acr/acr_roots.txt")
+      (vec "AcrH2FlowExtracted" 'extracted-typed "bench/verify/acr/AcrH2FlowExtracted.lean" "lib/acr_h2_hpack.aln"
+           "@manifest:bench/verify/acr/acr_roots.txt")
+      (vec "AcrCrdtExtracted" 'extracted-typed "bench/verify/acr/AcrCrdtExtracted.lean" "lib/acr_crdt.aln"
+           "@manifest:bench/verify/acr/acr_roots.txt")
+      (vec "AcrSessionExtracted" 'extracted-typed "bench/verify/acr/AcrSessionExtracted.lean" "lib/acr_session.aln"
+           "@manifest:bench/verify/acr/acr_roots.txt"
+           (cons 'parsed
+                 (list (list "lib/acr_session.aln" "acr_session"
+                             (list "protocolstep" "protocol" "dual-step" "dual-nodes" "protocol-dual" "credit-batch")))))
+      (vec "AcrSupervisorExtracted" 'extracted-typed "bench/verify/acr/AcrSupervisorExtracted.lean"
+           "lib/acr_supervisor.aln" "@manifest:bench/verify/acr/acr_roots.txt"
+           (cons 'parsed
+                 (list (list "lib/acr_supervisor.aln" "acr_supervisor"
+                             (list "sup-prune-ts" "sup-give-up-p" "sup-window-ns")))))
+      (vec "AcrH3FrameExtracted" 'extracted-typed "bench/verify/acr/AcrH3FrameExtracted.lean" "lib/acr_h3.aln"
+           "@manifest:bench/verify/acr/acr_roots.txt"
+           (cons 'parsed (list (list "lib/acr_h3.aln" "acr_h3" (list "message-frame-error" "req-forbidden")))))
+      (vec "AcrHttpLineExtracted" 'extracted-typed "bench/verify/acr/AcrHttpLineExtracted.lean" "lib/acr_http_parse.aln"
+           "@manifest:bench/verify/acr/acr_roots.txt"
+           (cons 'parsed (list (list "lib/acr_http_parse.aln" "acr_http_parse" (list "atom-loop" "wire-atom-p")))))
+      (vec "AcrQuicRulesExtracted" 'extracted-typed "bench/verify/acr/AcrQuicRulesExtracted.lean" "lib/acr_quic_wire.aln"
+           "@manifest:bench/verify/acr/acr_roots.txt"
+           (cons 'parsed
+                 (list (list "lib/acr_quic_wire.aln" "acr_quic_wire"
+                             (list "imin" "imax" "fx-sat-add" "fx-sat-sub" "fx-sat-mul-pos" "vlq-ceiling" "mul-ratio"
+                                   "loss-cwnd" "in-recovery-p" "bif-release" "can-send-p" "amp-ok-p" "pkt-lost-p"
+                                   "loss-delay-ns" "pto-ns" "srtt-next" "rttvar-next" "pn-encode-len" "pn-decode"
+                                   "window-end"))))))
+      (append (rv-browser-render-modules) (append (rv-alien-s-suite) (rv-tv-modules))))))
 
 ;; Core crypto, storage, codec, and typed-pilot verification module registry.
 (def rv-crypto-modules-core ()
@@ -11848,6 +11891,9 @@
        (if (not (null bad))
          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienSimp Init-only allowlist"))
          (cons 'ok nil))))
+    ((member label (list "AcrRaftProof.lean" "AcrH2FlowProof.lean" "AcrQuicRulesProof.lean"
+                          "AcrCrdtProof.lean" "AcrSupervisorProof.lean" "AcrSessionProof.lean" "AcrHttpLineProof.lean"
+                          "AcrH3FrameProof.lean")) (rv-check-acr-imports raw label))
     ((equal label "RecSysServingKernelProofs.lean")
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "RecSysServingKernelExtracted"))))

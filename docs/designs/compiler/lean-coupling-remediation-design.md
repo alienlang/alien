@@ -896,6 +896,8 @@ known-answer and interoperability gates. Restrict claims to implementation corre
   floats. Split the 512-node and subtraction-before-addition budget guards from the traversal and
   `guard-dw-plan`; prove no success above the caps, including overflow. Kill one disabled check and exercise
   both callers with boundary queries.
+- Bound: `bench/verify/playground/WhGuardBudgetProofs.lean` for the node count and byte budgets. The plan walk, row and
+  join caps, and the OS, memory and cache theorems of the model remain unbound.
 
 
 ### GPU, Training and Serving
@@ -1450,6 +1452,8 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
 - `test-raw-v1-vectors` covers hostile spans. Split `otel-raw-v1-decode` flag and length guards (whole file
   has floats); prove reserved bits rejected, remote implies presence and exact 80-byte-header extent. Kill a
   missing length check. The successful `pb-v32-size` slice alone is not this claim.
+- Bound: `bench/verify/otel/OtelRawGuardProofs.lean` over `lib/otel/raw_guard.aln`. The TLV, varint and UTF-8 theorems
+  of the model remain unbound.
 
 #### 71. `otel/OtelRingModel.lean`
 
@@ -1485,6 +1489,8 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
 - Smuggling tests are adjacent. Split `header-val-loop` byte admission and length guard; prove
   `valid-header-val-p` excludes CR, LF, NUL and DEL and enforces the 8192-byte bound. Kill a broadened
   control range and test the actual response serializer. Expanded module contains floats.
+- Bound: `bench/verify/web/WebHeaderGuardProofs.lean`. The HTTP/1.1 serializer does not call this predicate. It keeps
+  `slice-hval-fast` in `lib/web/h1.aln`, compared only by `tests/web/pure/header_guard_boundary_test.aln`.
 
 #### 84. `web/AlienWebWave6Safety.lean`
 

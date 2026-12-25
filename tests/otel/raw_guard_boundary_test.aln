@@ -1,0 +1,109 @@
+;;; tests/otel/raw_guard_boundary_test.aln -- OTEL_RAW_V1 header admission through the real span decoder.
+;;; Companion of bench/verify/otel/OtelRawGuardProofs.lean, which proves the header rule over the extracted
+;;; otel.raw_guard/raw-hdr-ok-p. Every record here is well formed except for the header field under test, so the
+;;; header guard is the only check that can reject it. Records go through otel.sdk/otel-decode-raw-batch, the
+;;; exporter's entry point, which counts rejected records. The inline attribute walk repeats the count cap of 4, so a
+;;; wrong cap in the guard alone would not show there; inline-counts checks that field on the guard itself.
+;;; direct-main runs only that check and caller-main only the decoder.
+;;;   build/alien --lib-dir lib --strict-types --caps none -O2 --file tests/otel/raw_guard_boundary_test.aln --run main
+(import data.protobuf_wire :as pwire)
+(import otel.raw_guard :as rg)
+(import otel.sdk :as sdk)
+
+;; Throw on a failed check.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: raw guard: " label))))
+
+;; n copies of byte b.
+(def- fill ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (fill b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; One attribute TLV of exactly 13 + n bytes: key "k", string value of n bytes.
+(def- attr-tlv ((n i64)) -> str
+  (let* ((v (fill 118 n (strbuf-new 64)))
+         ((s0 !strbuf) (pwire/put-u32 (strbuf-push-byte! (strbuf-new 64) 4) (fx+ n 8)))
+         ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u16! s0 1) "k")))
+    (strbuf-to-str (strbuf-push-str! (pwire/put-u32 (strbuf-push-byte! s1 4) n) v))))
+
+;; cnt copies of a string.
+(def- copies ((s str) (cnt i64) (sb !strbuf)) -> str
+  (if (fx<= cnt 0) (strbuf-to-str sb) (copies s (fx- cnt 1) (strbuf-push-str! sb s))))
+
+;; A record with nonzero IDs, the given flag and reserved words, section lengths taken from the sections, and tail
+;; appended after them without being counted.
+(def- record ((flags i64) (rsv i64) (nm str) (inl str) (dyn str) (tail str)) -> str
+  (let* (((s0 !strbuf) (pwire/put-u32 (strbuf-push-str! (strbuf-new 256) "OTR1") flags))
+         ((s1 !strbuf) (strbuf-push-str! s0 (cat (fill 17 16 (strbuf-new 16)) (cat (fill 34 8 (strbuf-new 8)) (fill 0 32 (strbuf-new 32))))))
+         ((s2 !strbuf) (pwire/put-u32 (pwire/put-u32 (pwire/put-u32 (pwire/put-u32 s1 (len nm)) (len inl)) (len dyn)) rsv)))
+    (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s2 nm) inl) dyn) tail))))
+
+;; Decode one record through the exporter entry point and compare acceptance with want.
+(def- expect ((label str) (raw str) (want bool)) -> i64
+  (let ((r (sdk/otel-decode-raw-batch (vec raw))))
+    (progn
+      (chk (cat label (if want " accepted" " rejected")) (and (fx= (len (car r)) (if want 1 0)) (fx= (cdr r) (if want 0 1))))
+      1)))
+
+;; Every combination of remote bits (0..3), span kind (0..7), status (0..3) and inline count (0..7), packed in k.
+;; Each record carries exactly the inline attributes it declares.
+(def- flag-fields ((k i64) (acc i64)) -> i64
+  (if (fx>= k 1024)
+    acc
+    (let* ((rem (fxmod k 4)) (kind (fxmod (fx/ k 4) 8)) (st (fxmod (fx/ k 32) 4)) (cnt (fx/ k 128))
+           (flags (fx+ 129 (fx+ (fx* rem 256) (fx+ (fx* kind 65536) (fx+ (fx* st 524288) (fx* cnt 16777216))))))
+           (want (and (not (fx= rem 2)) (fx< kind 6) (fx< st 3) (fx< cnt 5))))
+      (flag-fields (fx+ k 1)
+        (fx+ acc (expect (cat "flags " (str flags)) (record flags 0 "x" (copies (attr-tlv 0) cnt (strbuf-new 64)) "" "") want))))))
+
+;; Every single flag bit: only trace flags (0..7), HAS_IS_REMOTE, kind and status low bits are legal alone.
+(def- single-bits ((b i64) (acc i64)) -> i64
+  (if (fx>= b 32)
+    acc
+    (single-bits (fx+ b 1)
+      (fx+ acc
+        (expect (cat "flag bit " (str b))
+          (record (fxshl 1 b) 0 "x" (copies (attr-tlv 0) (if (and (fx>= b 24) (fx<= b 26)) (fxshl 1 (fx- b 24)) 0) (strbuf-new 64)) "" "")
+          (or (fx<= b 8) (and (fx>= b 16) (fx<= b 20)) (and (fx>= b 24) (fx<= b 26))))))))
+
+;; Inline counts 0..7 on the guard itself, because the decoder's attribute walk masks this cap.
+(def- inline-counts ((cnt i64) (acc i64)) -> i64
+  (if (fx>= cnt 8)
+    acc
+    (progn
+      (chk (cat "guard inline count " (str cnt)) (eq (rg/raw-hdr-ok-p (fx* cnt 16777216) 0 0 0 0 80) (fx< cnt 5)))
+      (inline-counts (fx+ cnt 1) (fx+ acc 1)))))
+
+;; Section caps and the exact record length. Each over-long section is otherwise valid.
+(def- extents () -> i64
+  (let ((quad (copies (attr-tlv 4083) 3 (strbuf-new 64))) (raw (record 1 0 "span" "" "" "")))
+    (fx+ (expect "reserved word 1" (record 1 1 "x" "" "" "") nil)
+    (fx+ (expect "reserved word high bit" (record 1 2147483648 "x" "" "" "") nil)
+    (fx+ (expect "empty name" (record 1 0 "" "" "" "") t)
+    (fx+ (expect "name 1024" (record 1 0 (fill 110 1024 (strbuf-new 1024)) "" "" "") t)
+    (fx+ (expect "name 1025" (record 1 0 (fill 110 1025 (strbuf-new 1024)) "" "" "") nil)
+    (fx+ (expect "inline 2048" (record 16777216 0 "x" (attr-tlv 2035) "" "") t)
+    (fx+ (expect "inline 2049" (record 16777216 0 "x" (attr-tlv 2036) "" "") nil)
+    (fx+ (expect "dynamic 16384" (record 1 0 "x" "" (cat quad (cat (attr-tlv 4000) (attr-tlv 70))) "") t)
+    (fx+ (expect "dynamic 16385" (record 1 0 "x" "" (cat quad (cat (attr-tlv 4000) (attr-tlv 71))) "") nil)
+    (fx+ (expect "uncounted trailing byte" (cat raw "Z") nil)
+    (fx+ (expect "uncounted trailing attribute" (record 1 0 "x" "" "" (attr-tlv 1)) nil)
+    (fx+ (expect "one byte short" (sub raw 0 (fx- (len raw) 1)) nil)
+    (fx+ (expect "header only" (sub raw 0 80) nil)
+         (expect "79 bytes" (sub raw 0 79) nil))))))))))))))))
+
+;; Every record that goes through the decoder.
+(def- decoded () -> i64 (fx+ (flag-fields 0 0) (fx+ (single-bits 0 0) (extents))))
+
+;; Report one part after checking its exact number of checks.
+(def- report ((part str) (n i64) (want i64)) -> str
+  (progn
+    (chk "check count" (fx= n want))
+    (cat "PASS raw_guard_boundary_test " part (str n) " checks")))
+
+;; The guard alone. A fault that only this entry point sees reaches no caller.
+(def direct-main () -> str (report "direct " (inline-counts 0 0) 8))
+;; Only the records that the exporter's decoder reads.
+(def caller-main () -> str (report "caller " (decoded) 1070))
+
+;; Entry point: throws on the first disagreement and checks the exact number of checks.
+(def main () -> str (report "" (fx+ (decoded) (inline-counts 0 0)) 1078))

@@ -1,0 +1,167 @@
+;;; tests/web/pure/wh_guard_boundary_test.aln -- Playground query guards at their exact limits, through the real callers.
+;;; Companion of bench/verify/playground/WhGuardBudgetProofs.lean, which proves the node cap and the overflow-safe
+;;; byte budget over the extracted wh_guard code. This suite drives wh_guard/guard-aql-sexp at 512 and 513 nodes and
+;;; wh_guard/guard-dw-plan at each budget site that can reach the cap, with an estimate of exactly 16 MiB and the next
+;;; larger one. The budget across JOIN inputs is not listed: the right side must be a plain users_dim plan with no
+;;; CTE, so the left side has already passed the same cap.
+;;;   build/alien --lib-dir lib --lib-dir examples/alienpic/playground --strict-types --caps none -O2 \
+;;;     --file tests/web/pure/wh_guard_boundary_test.aln --run main
+(import result :as res)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import dw.plan :as dwp)
+(import dw.aql :as aql)
+(import wh_guard :as whg)
+(import web_unit_helpers :only (repeat-into))
+
+;; Throw on a failed check.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: wh_guard: " label))))
+
+;; ---------------------------------------------------------------------------
+;; Node cap
+;; ---------------------------------------------------------------------------
+
+;; n atoms in front of acc.
+(def- atoms ((n i64) (acc (list aql/AqlSexp))) -> (list aql/AqlSexp)
+  (if (fx<= n 0) acc (atoms (fx- n 1) (cons (aql/SAtom "a") acc))))
+
+;; A list nested d levels deep around x: d more nodes.
+(def- nest ((d i64) (x aql/AqlSexp)) -> aql/AqlSexp
+  (if (fx<= d 0) x (nest (fx- d 1) (aql/SList (list x)))))
+
+;; (query :from users_dim :select SEL): five nodes plus those of sel.
+(def- query-of ((sel aql/AqlSexp)) -> aql/AqlSexp
+  (aql/SList (list (aql/SAtom "query") (aql/SAtom ":from") (aql/SAtom "users_dim") (aql/SAtom ":select") sel)))
+
+;; True when the query passes; a refusal must name the node cap.
+(def- nodes-pass-p ((sel aql/AqlSexp)) -> bool
+  (match (whg/guard-aql-sexp (query-of sel))
+    ((res/Ok _) t)
+    ((res/Err e) (if (fx>= (string-find e "cap of 512 nodes" 0) 0) nil (error (cat "FAIL: wh_guard: unexpected refusal: " e))))))
+
+;; A select form of m >= 40 nodes in one of three shapes: flat, deep first, or wide lists with a deep tail.
+(def- shape ((k i64) (m i64)) -> aql/AqlSexp
+  (case k
+    (0 (aql/SList (atoms (fx- m 1) nil)))
+    (1 (aql/SList (cons (nest 30 (aql/SAtom "x")) (atoms (fx- m 32) nil))))
+    (else (aql/SList (list (aql/SList (atoms 20 nil)) (aql/SInt 1) (nest (fx- m 24) (aql/SStr "y")))))))
+
+;; Each shape at 511, 512 and 513 nodes in total.
+(def- node-checks ((k i64) (acc i64)) -> i64
+  (if (fx>= k 3)
+    acc
+    (progn
+      (chk (cat "511 nodes, shape " (str k)) (nodes-pass-p (shape k 506)))
+      (chk (cat "512 nodes, shape " (str k)) (nodes-pass-p (shape k 507)))
+      (chk (cat "513 nodes, shape " (str k)) (not (nodes-pass-p (shape k 508))))
+      (node-checks (fx+ k 1) (fx+ acc 3)))))
+
+;; ---------------------------------------------------------------------------
+;; Byte budgets
+;; ---------------------------------------------------------------------------
+
+;; A one-column integer table claiming n rows. The guard reads the row count, schema and stripes only.
+(def- table-of ((nm str) (n i64)) -> dwc/DwTable
+  (dwc/make-dwtable
+    (dws/make-dwschema nm (pvec-push (pvec-empty) (dws/make-dwcoldef "user_id" (dws/DwI64) nil)) (pvec-empty) 0)
+    (pvec-empty) n nil))
+
+;; Tables of 4096, 2048, 1024 rows, one row and none, and users_dim at its own cap of 4096.
+(def- tables () -> (map str dwc/DwTable)
+  (put (put (put (put (put (put (map) "t0" (table-of "t0" 0)) "t1" (table-of "t1" 1)) "t4096" (table-of "t4096" 4096)) "t2048" (table-of "t2048" 2048))
+            "t1024" (table-of "t1024" 1024))
+       "users_dim" (table-of "users_dim" 4096)))
+
+;; Slot index vector that names column 0 alone.
+(def- col0 () -> (pvec i64) (pvec-push (pvec-empty) 0))
+;; Sort key vector that orders by column 0 alone.
+(def- key0 () -> (pvec dwp/DwSortKey) (pvec-push (pvec-empty) (dwp/make-dwsortkey 0 nil nil)))
+
+;; A string literal of n bytes.
+(def- lit ((n i64)) -> dwp/DwExpr (dwp/ExprLit (dws/DwValStr (repeat-into "a" n (strbuf-new 64)))))
+
+;; Table tn projected to one string column of n bytes.
+(def- strs ((tn str) (n i64)) -> dwp/DwPlan
+  (dwp/PlanProject (dwp/PlanScan tn (pvec-empty) nil) (pvec-push (pvec-empty) (lit n)) (pvec-push (pvec-empty) "c")))
+
+;; Bind cte under nm and continue with body.
+(def- with-cte ((nm str) (cte dwp/DwPlan) (body dwp/DwPlan)) -> dwp/DwPlan
+  (dwp/PlanWith nm (pvec-push (pvec-empty) "c") cte body))
+
+;; A row_number window ordered by column 0.
+(def- win () -> dwp/DwWinSpec
+  (dwp/make-dwwinspec (dwp/WinRowNumber) -1 (pvec-empty) (key0) -1 0 0 (dws/DwValNull) "w"))
+
+;; users_dim joined on its key with a build side of one integer and one n-byte string column.
+(def- join-of ((n i64)) -> dwp/DwPlan
+  (dwp/PlanHashJoin (dwp/JoinInner) (dwp/PlanScan "t1024" (pvec-empty) nil)
+    (dwp/PlanProject (dwp/PlanScan "users_dim" (pvec-empty) nil)
+      (pvec-push (pvec-push (pvec-empty) (dwp/ExprCol 0)) (lit n)) (pvec-push (pvec-push (pvec-empty) "k") "c"))
+    (col0) (col0) nil nil))
+
+;; A plan with a 1024-row, one-integer body for CTE sums.
+(def- small () -> dwp/DwPlan (dwp/PlanScan "t1024" (pvec-empty) nil))
+
+;; An 8 MiB CTE plus slack bytes per row: 2048 rows of width + 80 bytes.
+(def- half ((nm str) (slack i64) (body dwp/DwPlan)) -> dwp/DwPlan
+  (with-cte nm (strs "t2048" (fx+ 4016 slack)) body))
+
+;; Accept the plan at the cap, then refuse the next larger one with a 16 MiB budget message.
+(def- edge ((label str) (at-cap dwp/DwPlan) (above dwp/DwPlan)) -> i64
+  (progn
+    (match (whg/guard-dw-plan (tables) at-cap)
+      ((res/Ok _) t)
+      ((res/Err e) (error (cat "FAIL: wh_guard: " label " refused at the cap: " e))))
+    (match (whg/guard-dw-plan (tables) above)
+      ((res/Ok _) (error (cat "FAIL: wh_guard: " label " admitted above the cap")))
+      ((res/Err e) (chk (cat label " refusal names the budget: " e) (fx>= (string-find e "16 MiB" 0) 0))))
+    2))
+
+;; Sort and top-n: rows * key bytes. The one-row table steps the total by a single byte.
+(def- sorts () -> i64
+  (fx+ (edge "one-row sort" (dwp/PlanSort (strs "t1" 16777216) (key0)) (dwp/PlanSort (strs "t1" 16777217) (key0)))
+  (fx+ (edge "sort" (dwp/PlanSort (strs "t4096" 4096) (key0)) (dwp/PlanSort (strs "t4096" 4097) (key0)))
+       (edge "top-n" (dwp/PlanTopN (strs "t4096" 4096) (key0) 10 0) (dwp/PlanTopN (strs "t4096" 4097) (key0) 10 0)))))
+
+;; Group, distinct and deduplicating union: rows * (width + 80).
+(def- hashes () -> i64
+  (let ((cnt (pvec-push (pvec-empty) (dwp/make-dwaggspec (dwp/AggCountStar) -1 nil "n"))))
+    (fx+ (edge "group" (dwp/PlanHashAgg (strs "t4096" 4016) (col0) cnt) (dwp/PlanHashAgg (strs "t4096" 4017) (col0) cnt))
+      (fx+ (edge "distinct" (dwp/PlanDistinct (strs "t4096" 4016)) (dwp/PlanDistinct (strs "t4096" 4017)))
+           (edge "union" (dwp/PlanSetOp (dwp/SetUnion) (strs "t2048" 4016) (strs "t2048" 10))
+                         (dwp/PlanSetOp (dwp/SetUnion) (strs "t2048" 10) (strs "t2048" 4017)))))))
+
+;; Windows: rows * (key bytes + 64), summed over every window.
+(def- windows () -> i64
+  (let ((one (pvec-push (pvec-empty) (win))) (two (pvec-push (pvec-push (pvec-empty) (win)) (win))))
+    (fx+ (edge "one window" (dwp/PlanWindow (strs "t2048" 8128) one) (dwp/PlanWindow (strs "t2048" 8129) one))
+         (edge "two windows" (dwp/PlanWindow (strs "t2048" 4032) two) (dwp/PlanWindow (strs "t2048" 4033) two)))))
+
+;; Join build side, one CTE, nested CTEs and CTEs across union branches.
+(def- joins-and-ctes () -> i64
+  (fx+ (edge "join build" (join-of 1976) (join-of 1977))
+    (fx+ (edge "one CTE" (with-cte "a" (strs "t4096" 4016) (small)) (with-cte "a" (strs "t4096" 4017) (small)))
+      (fx+ (edge "CTE and body" (half "a" 0 (half "b" 0 (small))) (half "a" 0 (half "b" 1 (small))))
+        (fx+ (edge "CTE inside a CTE" (with-cte "a" (half "b" 0 (strs "t2048" 4016)) (small))
+                                      (with-cte "a" (half "b" 0 (strs "t2048" 4017)) (small)))
+             (edge "CTEs across union" (dwp/PlanSetOp (dwp/SetUnionAll) (half "a" 0 (small)) (half "b" 0 (small)))
+                                       (dwp/PlanSetOp (dwp/SetUnionAll) (half "a" 1 (small)) (half "b" 0 (small)))))))))
+
+;; A plan over a table without rows needs no memory, whatever its widths. The guard may not divide by the row count.
+(def- free ((label str) (p dwp/DwPlan)) -> i64
+  (match (whg/guard-dw-plan (tables) p)
+    ((res/Ok _) 1)
+    ((res/Err e) (error (cat "FAIL: wh_guard: " label " without rows refused: " e)))))
+;; Sort, group and distinct over the empty table.
+(def- empties () -> i64
+  (let ((wide (strs "t0" 16777217)) (cnt (pvec-push (pvec-empty) (dwp/make-dwaggspec (dwp/AggCountStar) -1 nil "n"))))
+    (fx+ (free "sort" (dwp/PlanSort wide (key0))) (fx+ (free "group" (dwp/PlanHashAgg wide (col0) cnt)) (free "distinct" (dwp/PlanDistinct wide))))))
+
+;; Entry point: throws on the first disagreement and checks the exact number of checks.
+;; Every check goes through a real caller, so the mutant gate runs this entry point as its caller part.
+(def main () -> str
+  (let ((n (fx+ (node-checks 0 0) (fx+ (sorts) (fx+ (hashes) (fx+ (windows) (fx+ (joins-and-ctes) (empties))))))))
+    (progn
+      (chk "check count" (fx= n 38))
+      (cat "PASS wh_guard_boundary_test " (str n) " checks"))))

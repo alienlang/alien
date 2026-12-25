@@ -807,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**435** Lean 4 proof files prove **17,165 public / 24,173 total deduplicated theorems** with
+**454** Lean 4 proof files prove **17,320 public / 24,554 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -938,10 +938,10 @@ the approved recovery process.
   - **Total Theorems:** 13
   - **Make Target / Notes:** `make verify-contracts` (via `verify-domains`)
 - **ACR Green-Actor Runtime:**
-  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (19 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `LifecycleWave2Safety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
-  - **Files:** 19
-  - **Public Theorems:** 1,774
-  - **Total Theorems:** 2,053
+  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (16 generated and proof modules for decision rules of 8 protocols, extracted from `lib/acr_*.aln` and checked by [`check-acr-extraction.aln`](../bench/verify/app_bind/check-acr-extraction.aln) with 89 production faults and an alarm for edits of the live callers, and 19 hand-written models that do not detect regressions in shipped code: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `LifecycleWave2Safety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
+  - **Files:** 35
+  - **Public Theorems:** 1,902 (1,774 over hand-written models, 86 claims over extracted code, 42 generated bridges)
+  - **Total Theorems:** 2,374
   - **Make Target / Notes:** `make verify-acr` (also run by `make verify`; atomic-step SC transition models including [`ChaseLevDequeSafety.lean`](../bench/verify/acr/ChaseLevDequeSafety.lean) with hardware x86-64/AArch64 barriers verified separately via `objdump`)
 - **Cryptography & TLS/ASN.1:**
   - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `Asn1Der*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `Noise*`, `P256*`, `Poly1305*`, `QuicKeyUpdate*`, `Scalar25519*`, `SlhDsa*`, `TlsQuicKeySchedule*`, `TlsSansIo*`)
@@ -950,11 +950,17 @@ the approved recovery process.
   - **Total Theorems:** 1,698
   - **Make Target / Notes:** `make verify-crypto` / `make verify-crypto-lean` (also run by `make verify`; imports `AlienPrelude.lean` + `AlienTypedPrelude.lean` for 1,652 deduplicated public theorems, including 86 generated `AlienNative` typed-to-`AVal` bridges across 11 of 12 `--typed` extracted modules; 0 uncoupled crypto debt files; breakdown in [Crypto Audit Scope](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) and [Cryptography](cryptography.md))
 - **AlienWeb Safety:**
-  - **Directory / Files:** [`bench/verify/web/`](../bench/verify/web/) ([`AlienWebSafety.lean`](../bench/verify/web/AlienWebSafety.lean), [`AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean), `AlienWebWave7Safety.lean`, `AlienWebWave75Safety.lean`, `AlienWebWave8Safety.lean`)
-  - **Files:** 5
-  - **Public Theorems:** 925
-  - **Total Theorems:** 1,170
-  - **Make Target / Notes:** `make verify-web-core`, `make verify-wave6`, `make verify-wave7`, `make verify-wave75`, `make verify-wave8` (via `verify-domains`)
+  - **Directory / Files:** [`bench/verify/web/`](../bench/verify/web/) ([`AlienWebSafety.lean`](../bench/verify/web/AlienWebSafety.lean), [`AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean), `AlienWebWave7Safety.lean`, `AlienWebWave75Safety.lean`, `AlienWebWave8Safety.lean`, [`WebHeaderGuardProofs.lean`](../bench/verify/web/WebHeaderGuardProofs.lean))
+  - **Files:** 6
+  - **Public Theorems:** 933
+  - **Total Theorems:** 1,187
+  - **Make Target / Notes:** `make verify-web-core`, `make verify-wave6`, `make verify-wave7`, `make verify-wave75`, `make verify-wave8` (via `verify-domains`).
+    `WebHeaderGuardProofs` holds seven claims over the shipped `valid-header-val-p`, extracted from
+    [`lib/web/types.aln`](../lib/web/types.aln): CR, LF, NUL and DEL are rejected, 8,192 bytes is the limit, and
+    acceptance is exact. `make verify-web-core` and `make verify` check the extraction and kill nine production faults, all
+    of which the tests of the callers catch too. The HTTP/1.1 serializer has its own scanner, which only
+    [`header_guard_boundary_test.aln`](../tests/web/pure/header_guard_boundary_test.aln) ties to this function. The HTTP/2 and
+    HTTP/3 modules check fields with copies of the byte rule that no proof covers
 - **Alien-ML:**
   - **Directory / Files:** [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`, `ServingSafetyProofs`, `RecSysProofs`, `RecSysServingKernelExtracted`, `RecSysServingKernelProofs`, `OcpMxfpCdna4Extracted`, `OcpMxfpCdna4Proofs`, `DcnLaunchExtracted`, `DcnLaunchProofs`, `DcnWideExtracted`, `DcnWideProofs`, `DlrmLaunchExtracted`, `DlrmLaunchProofs`, `FlashAttnLaunchExtracted`, `FlashAttnLaunchProofs`, `PureAlnGpuProofs`, `PureAlnGpuSm90aProofs`)
   - **Files:** 19
@@ -1421,10 +1427,10 @@ the approved recovery process.
   - **Total Theorems:** 111
   - **Make Target / Notes:** `make verify-touch` (fresh `alien-lean` extraction check over AlienTouch guards)
 - **AlienPic Playground:**
-  - **Directory / Files:** [`bench/verify/playground/`](../bench/verify/playground/) (`PlaygroundGuardProofs`)
-  - **Files:** 1
-  - **Public Theorems:** 34
-  - **Total Theorems:** 35
+  - **Directory / Files:** [`bench/verify/playground/`](../bench/verify/playground/) (`PlaygroundGuardProofs`, `WhGuardBudgetProofs`)
+  - **Files:** 2
+  - **Public Theorems:** 40
+  - **Total Theorems:** 60
   - **Make Target / Notes:** Init-only Lean 4.36.0 proofs covering AlienDW `wh_guard` abstract model bounds
     (`<= 512` AST nodes, rows, cols, no-Cartesian joins with `<= 4,096` dim rows &
     `sr.rows * rightRowBytes <= 16 MiB`, CTEs, all-window quadratic caps), AlienOS Wasm32 host fail-closed
@@ -1435,7 +1441,10 @@ the approved recovery process.
     bounds, fused Star-Join packed slot disjointness & bounds, lazy `ChunkStrDict` load-factor safety, flat
     `f32-vec` AD row-major injectivity, and custom-section strip preservation (see
     [AlienPic Playground Design](designs/touch/alienpic-playground-design.md) and
-    [AlienOS Playground Design](designs/os/alien-os-playground-design.md))
+    [AlienOS Playground Design](designs/os/alien-os-playground-design.md)). `WhGuardBudgetProofs` holds four claims
+    over the shipped node counter and overflow-safe byte budget, extracted from
+    [`wh_guard.aln`](../examples/alienpic/playground/wh_guard.aln). `make verify-playground` and
+    `make verify` also run their production mutant gate
 - **Typed Alien-S (Direct Extracted Leaves & Dual-Body Hardware-Leaf Contract):**
   - **Directory / Files:** [`bench/verify/alien_s/`](../bench/verify/alien_s/) (`AlienSModel`, `ExtractedA64Hal`, `A64HalRefinementProofs`, `ExtractedRuntimeLeaves`, `RuntimeLeavesProofs`, `DualBodyLeafContract`, `ExtractedIsrAtomics`, `IsrAtomicsProofs`, `ExtractedAlienFsS2`, `AlienFsS2Proofs`)
   - **Files:** 10
@@ -1499,10 +1508,10 @@ the approved recovery process.
     atomic path commit equivalence; `0 sorry`, `0` custom axioms, `0 native_decide`; see
     [AlienFSM](ml-fsm.md))
 - **OpenTelemetry Core & Runtime Ring Model (W3C Context, Sampler, Wire & Ring Safety):**
-  - **Directory / Files:** [`bench/verify/otel/`](../bench/verify/otel/) (`OtelContextProofs`, `OtelSamplerProofs`, `OtelProtoProofs`, `OtelRingModel`)
-  - **Files:** 4
-  - **Public Theorems:** 214
-  - **Total Theorems:** 248
+  - **Directory / Files:** [`bench/verify/otel/`](../bench/verify/otel/) (`OtelContextProofs`, `OtelSamplerProofs`, `OtelProtoProofs`, `OtelRingModel`, and `OtelRawGuardProofs` over the shipped [`raw_guard.aln`](../lib/otel/raw_guard.aln))
+  - **Files:** 5
+  - **Public Theorems:** 227
+  - **Total Theorems:** 266
   - **Make Target / Notes:** `make verify-otel` (also run by `make verify` and `make check`; Init-only Lean
     4.37.1 proofs covering W3C Trace Context Level 1 `traceparent` 8-bit `trace_flags` preservation, Section
     3.3 malformed `tracestate` drop while preserving valid `traceparent`, byte-level W3C Baggage &
@@ -4338,9 +4347,9 @@ the approved recovery process.
     `mul_div_go_spec` V-06 termination-measure non-negativity).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **435**
-  - **Public Theorems:** **17,165**
-  - **Total Theorems:** **24,173**
+  - **Files:** **454**
+  - **Public Theorems:** **17,320**
+  - **Total Theorems:** **24,554**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

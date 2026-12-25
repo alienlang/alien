@@ -1,0 +1,553 @@
+;;; bench/verify/app_bind/bind_gate.aln -- Shared judge of the production-fault gates for bound proofs
+;;; check-acr-extraction.aln and check-app-bind-extraction.aln supply the proofs, the edited sources and the fault lists.
+;;; This module decides what counts. A fault is a kill only when all of this holds:
+;;;   1. The proof file and the fault list pass bind_lint.aln, before anything is written or run.
+;;;   2. The refuted statement is the committed one. Statements are compiled on their own, before any text of the fault
+;;;      list is read. An audit loads the compiled files and requires each claim to equal the type of the committed
+;;;      theorem in the clean tree, and to be the same expression again over the edited code.
+;;;   3. Lean rejects the unchanged proofs over the edited code with its ordinary status. Every error is a failed step
+;;;      inside a theorem, and the axiom report of each refuted theorem shows the failed step. A timeout, a limit error,
+;;;      an unknown name or a parse error is INVALID, also when a refutation would succeed.
+;;;   4. The kernel accepts a proof that the claim is false. The audit reads its type and its axioms from the compiled file.
+;;; A control is an edit that keeps the behavior, although it may break the proof scripts. Lean must accept a proof that every
+;;; definition that the edit changes, and that a claim reaches, equals the committed one. It also reuses the refutation of a
+;;; real fault, and Lean must reject that text in its last `decide` step and nowhere else, so a broken refutation can neither
+;;; kill nor pass for a control.
+;;; The audit also requires the representation bridges that the extractor leaves open, as compiled theorems.
+
+(module bind_gate
+  (import sh :as sh)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (import bind_lint :as bl)
+  (export Bound make-Bound Bound-name Bound-body Bound-cases Bound-claims context-of judge missing print-errors flag)
+
+  ;; One proof file over an extracted module: report name, Lean namespace, extraction and proof module names, handwritten
+  ;; proof text, the part of it that statements are read in, its own lemmas, helpers of the fault list, the name that
+  ;; refutations give the claim, its public theorems, its cases, the definitions that need a representation bridge, and
+  ;; the loops for which the extractor asks for one with fuel.
+  (struct Bound (name str) (ns str) (ext str) (proof-mod str) (body str) (context str) (lemmas str) (helpers str)
+                (hyp str) (claims (list str)) (cases (list bl/Case)) (bridges (list str)) (loops (list str)))
+  ;; Result of a job: name, exit status, standard output, standard error and milliseconds.
+  (type Result (tuple str i64 str str i64))
+  ;; Job for sh/run-parallel: name, command, environment, working directory and time limit in seconds.
+  (type Job (tuple str (list str) (list (pair str str)) (? str) i64))
+
+  ;; ---- Generated Lean ----
+
+  ;; Copy a proof text without its theorems and its closing `end`. Blocks are separated by blank lines, and a docstring
+  ;; belongs to the block it precedes. What remains is what the statements are written in: imports, opens and specs.
+  (def context-of ((lines (list str)) (block (list str)) (thm bool) (acc (list str))) -> str
+    (let ((flush (if thm acc (cons (cat (string-join (reverse block) "\n") "\n") acc))))
+      (cond
+        ((null lines) (string-join (reverse flush) "\n"))
+        ((equal (car lines) "") (context-of (cdr lines) nil nil flush))
+        ((s/starts-with (car lines) "end ") (context-of (cdr lines) nil t flush))
+        (t (context-of (cdr lines) (cons (car lines) block)
+             (or thm (s/starts-with (car lines) "theorem ") (s/starts-with (car lines) "private theorem ")) acc)))))
+
+  ;; Offset of the first byte c outside brackets in text from i on, or -1.
+  (def- depth0-find ((text str) (c i64) (i i64) (d i64)) -> i64
+    (if (fx>= i (len text)) -1
+      (let ((b (byte text i)))
+        (cond
+          ((and (fx= b c) (fx= d 0)) i)
+          ((or (fx= b 40) (fx= b 91) (fx= b 123)) (depth0-find text c (fx+ i 1) (fx+ d 1)))
+          ((or (fx= b 41) (fx= b 93) (fx= b 125)) (depth0-find text c (fx+ i 1) (fx- d 1)))
+          (t (depth0-find text c (fx+ i 1) d))))))
+
+  ;; True when the text puts a value model in scope for what follows.
+  (def- models-p ((text str)) -> bool (s/contains text "\nvariable [AValModel]\n"))
+  ;; True when a theorem holds for every value model: the variable is in scope and the theorem does not omit it.
+  (def- modelled-p ((body str) (name str)) -> bool
+    (let* ((before (sub body 0 (bl/theorem-at body name))) (block (s/last-index-of before "\n\n")))
+      (and (models-p before) (not (s/contains (sub before (if (fx< block 0) 0 block) (len before)) "\nomit [AValModel] in\n")))))
+
+  ;; The committed statement of a public theorem as a closed proposition, or "" when it cannot be read. The audit
+  ;; rejects a wrong reading, so this only has to be right for the statements that exist.
+  (def- statement ((body str) (name str)) -> str
+    (let* ((k (bl/theorem-at body name)) (from (fx+ k (fx+ 9 (len name)))) (e (if (fx< k 0) -1 (string-find body " :=" from)))
+           (head (if (fx< e 0) "" (sub body from e))) (c (depth0-find head 58 0 0)))
+      (if (fx< c 0) ""
+        (let ((binders (s/trim (sub head 0 c))))
+          (cat (if (modelled-p body name) "forall [AValModel], " "") (if (equal binders "") "" (cat "forall " binders ","))
+               (sub head (fx+ c 1) (len head)))))))
+
+  ;; One closed proposition per claim.
+  (def- claim-defs ((b Bound) (names (list str)) (acc (list str))) -> str
+    (if (null names) (string-join (reverse acc) "")
+      (claim-defs b (cdr names)
+        (cons (cat "\n" (if (models-p (Bound-context b)) "omit [AValModel] in\n" "") "def gate_claim_" (car names) " : Prop :=\n  "
+                   (statement (Bound-body b) (car names)) "\n") acc))))
+
+  ;; The claims file: the committed context, one concrete value model and the claims. It holds no text of the fault list.
+  (def- claims-file ((b Bound)) -> str
+    (cat (Bound-context b) "\nset_option linter.all false\n\n@[instance_reducible] def gateModel : AValModel :=\n"
+         "  { unmodelled := fun _ _ => AVal.nil, isPid := fun _ => false, isUnmodelledTag := fun _ _ => false }\n"
+         (claim-defs b (Bound-claims b) nil) "\nend " (Bound-ns b) "\n"))
+
+  ;; `open` lines of a text, in order.
+  (def- open-lines ((lines (list str)) (acc (list str))) -> str
+    (if (null lines) (string-join (reverse acc) "")
+      (open-lines (cdr lines) (if (s/starts-with (car lines) "open ") (cons (cat (car lines) "\n") acc) acc))))
+
+  ;; Refutation theorems of a case with the position `line:column` of the last `decide` of each, given the number of lines
+  ;; before them.
+  (def- refutations ((b Bound) (rs (list (pair str str))) (line i64) (acc str) (sites (list str))) -> (pair str (list str))
+    (if (null rs) (cons acc (reverse sites))
+      (let* ((nm (car (car rs))) (hyp (Bound-hyp b)) (claim (cat "gate_claim_" nm))
+             (head (cat "\ntheorem gate_refuted_" nm " : _root_.Not " claim " := by\n  intro " hyp "\n  delta " claim " at " hyp "\n"
+                        (if (modelled-p (Bound-body b) nm) (cat "  replace " hyp " := @" hyp " gateModel\n") "") "  "))
+             (txt (cat head (cdr (car rs)) "\n")) (k (fx+ (len head) (bl/last-decide (cdr (car rs)))))
+             (before (s/split-str (sub txt 0 (if (fx< k 0) 0 k)) "\n")))
+        (refutations b (cdr rs) (fx+ line (fx- (len (s/split-str txt "\n")) 1)) (cat acc txt)
+          (cons (cat (str (fx+ line (len before))) ":" (str (len (car (reverse before))))) sites)))))
+
+  ;; The refutation file of a case and the sites where a control has to fail. It imports the compiled claims.
+  (def- refute-file ((b Bound) (c bl/Case)) -> (pair str (list str))
+    (let* ((ctx (Bound-context b))
+           (top (cat "import AlienPrelude\nimport AlienTypedPrelude\nimport " (Bound-ext b) "\nimport GateClaims\n\nnamespace " (Bound-ns b) "\n\n"
+                     (open-lines (s/split-lines ctx) nil) "set_option linter.all false\nlocal instance gateInstance : AValModel := gateModel\n"
+                     "\nsection\n" (if (equal (bl/Case-mode c) "support") (Bound-lemmas b) (Bound-helpers b)) "\nend\n"))
+           (r (refutations b (bl/Case-refutes c) (fx- (len (s/split-str top "\n")) 1) "" nil)))
+      (cons (cat top (car r) "\nend " (Bound-ns b) "\n") (cdr r))))
+
+  ;; Namespace of the definitions of an extraction, which is its own module or that of the proofs.
+  (def- root-of ((b Bound) (ext str)) -> str (if (s/contains ext (cat "\nnamespace " (Bound-ext b) "\n")) (Bound-ext b) (Bound-ns b)))
+  ;; Theorems that the edited definitions equal the committed ones, with the tactics of the control.
+  (def- same-theorems ((root str) (ss (list (pair str str))) (i i64) (acc str)) -> str
+    (if (null ss) acc
+      (same-theorems root (cdr ss) (fx+ i 1)
+        (cat acc "\ntheorem gate_same_" (str i) " : @" root "." (car (car ss)) " = @GateEdited." (car (car ss)) " := by\n  " (cdr (car ss)) "\n"))))
+  ;; The file with these theorems. It sees the committed extraction and, renamed, the edited one.
+  (def- same-file ((b Bound) (c bl/Case) (ext str)) -> str
+    (cat "import AlienPrelude\nimport AlienTypedPrelude\nimport " (Bound-ext b) "\nimport GateEdited\n\nnamespace GateSame\n\n"
+         "open AlienPrelude AlienTypedPrelude\nset_option linter.all false\n" (same-theorems (root-of b ext) (bl/Case-same c) 0 "") "\nend GateSame\n"))
+
+  ;; Axiom reports to append to a proof file.
+  (def- axiom-prints ((ns str) (names (list str)) (acc (list str))) -> str
+    (if (null names) (string-join (reverse acc) "") (axiom-prints ns (cdr names) (cons (cat "\n#print axioms " ns "." (car names)) acc))))
+
+  ;; Lean program that inspects compiled files. It never runs their code: importModules reads constants only, so syntax
+  ;; and options that a file declares cannot reach it. Mode `clean` compares each claim with the committed theorem, and
+  ;; the theorem list with every public theorem that the proof module really holds. Modes `control` and `case` require the
+  ;; claims file over the edited code to hold the same expressions as the clean one, and the extracted definitions that
+  ;; the claims reach to keep their types, except for helpers that Lean generates for recursion. Mode `case` also checks each
+  ;; refutation's type, origin and axioms. Mode `control` requires a proof that the edit keeps each definition that it changes
+  ;; and that some claim reaches: GateEdited holds the edited extraction under that name, next to the committed one.
+  ;; A bridge is a theorem `f (c1 x1) .. (cn xn) = c (AlienNative.f x1 .. xn)` over distinct variables, where each c is
+  ;; built from the representation functions `aOf..` of the prelude and the extraction, and whose hypotheses
+  ;; only say that a variable is a fixnum, is not zero, or has a size below a positive number.
+  (def- audit-text () -> str (cat (audit-helpers) (audit-main)))
+  ;; Definitions of the audit: loading, comparing and reading constants, and the shape of a representation bridge.
+  (def- audit-helpers () -> str
+    (string-join (list
+      "import Lean"
+      "open Lean"
+      "def load (dirs : List String) (m : String) : IO Environment := do"
+      "  searchPathRef.set (dirs.map System.FilePath.mk ++ [(<- findSysroot) / \"lib\" / \"lean\"])"
+      "  importModules #[{ module := m.toName }] {}"
+      "def constsOf (env : Environment) (m : String) : List ConstantInfo :="
+      "  match env.getModuleIdx? m.toName with"
+      "  | none => []"
+      "  | some i => (env.header.moduleData[i.toNat]!).constants.toList"
+      "def homeOf (env : Environment) (n : Name) : String :="
+      "  match env.getModuleIdxFor? n with"
+      "  | none => \"\""
+      "  | some i => toString (env.header.moduleNames[i.toNat]!)"
+      "partial def strip : Expr -> Expr"
+      "  | .mdata _ e => strip e"
+      "  | .app f a => .app (strip f) (strip a)"
+      "  | .lam n t b i => .lam n (strip t) (strip b) i"
+      "  | .forallE n t b i => .forallE n (strip t) (strip b) i"
+      "  | .letE n t v b nd => .letE n (strip t) (strip v) (strip b) nd"
+      "  | .proj s i e => .proj s i (strip e)"
+      "  | e => e"
+      "def same (a b : Expr) : Bool := a == b || strip a == strip b"
+      "def isThm (c : ConstantInfo) : Bool := c matches .thmInfo _"
+      "def valueOf (c : ConstantInfo) : Option Expr := if isThm c then none else c.value? (allowOpaque := true)"
+      "def matches' (a b : ConstantInfo) : Bool :="
+      "  same a.type b.type && isThm a == isThm b && (match valueOf a, valueOf b with"
+      "    | some x, some y => same x y"
+      "    | none, none => (match a, b with | .inductInfo x, .inductInfo y => x.ctors == y.ctors | _, _ => true)"
+      "    | _, _ => false)"
+      "def hidden (env : Environment) (n : Name) : Bool := isPrivateName n || n.isInternalDetail || isReservedName env n"
+      "def madeByLean (env : Environment) (n : Name) : Bool :="
+      "  (env.find? n.getPrefix matches some (.ctorInfo _)) && [`inj, `injEq, `sizeOf_spec].contains (n.replacePrefix n.getPrefix .anonymous)"
+      "partial def reach (env : Environment) (homes : List String) (todo : List Name) (seen : NameSet) : NameSet :="
+      "  match todo with"
+      "  | [] => seen"
+      "  | n :: rest =>"
+      "    if seen.contains n || !homes.contains (homeOf env n) then reach env homes rest seen else"
+      "      match env.find? n with"
+      "      | none => reach env homes rest seen"
+      "      | some c => reach env homes (c.getUsedConstantsAsSet.toList ++ rest) (seen.insert n)"
+      "def badAxioms (env : Environment) (n : Name) : IO (List Name) := do"
+      "  let (ax, _) <- (collectAxioms n : CoreM _).toIO { fileName := \"\", fileMap := default } { env := env }"
+      "  return ax.toList.filter fun a => ![``propext, ``Classical.choice, ``Quot.sound].contains a"
+      "partial def renameIn (f : Name -> Name) (e : Expr) : Expr :="
+      "  e.replace fun"
+      "    | .const n ls => some (.const (f n) ls)"
+      "    | .proj s i x => some (.proj (f s) i (renameIn f x))"
+      "    | _ => none"
+      "partial def unfoldIn (env : Environment) (own : Name -> Bool) (e : Expr) : Expr :="
+      "  match e with"
+      "  | .mdata _ b => unfoldIn env own b"
+      "  | .forallE n t b i => .forallE n (unfoldIn env own t) (unfoldIn env own b) i"
+      "  | .lam n t b i => .lam n (unfoldIn env own t) (unfoldIn env own b) i"
+      "  | _ =>"
+      "    let args := e.getAppArgs.map (unfoldIn env own)"
+      "    match e.getAppFn with"
+      "    | .const n ls =>"
+      "      match (if own n then (env.find? n).bind valueOf else none) with"
+      "      | some v => if ls.isEmpty && !v.isForall then unfoldIn env own (v.beta args) else mkAppN e.getAppFn args"
+      "      | none => mkAppN e.getAppFn args"
+      "    | f => mkAppN f args"
+      "partial def binders (e : Expr) (acc : List Expr) : Prod (List Expr) Expr :="
+      "  match e with | .forallE _ t b _ => binders b (t :: acc) | b => (acc, b)"
+      "def plainHyp (t : Expr) : Bool :="
+      "  let isVar (e : Expr) : Bool := e matches .bvar _"
+      "  match t with"
+      "  | .forallE _ a (.const ``False _) _ =>"
+      "    a.isAppOfArity ``Eq 3 && a.appArg!.int?.isEqSome 0 && a.appFn!.appArg!.isAppOfArity ``Int64.toInt 1 && isVar a.appFn!.appArg!.appArg!"
+      "  | _ =>"
+      "    (t.isAppOfArity `AlienTypedPrelude.alienInFix61I64 1 && isVar t.appArg!) ||"
+      "    (t.isAppOfArity ``LT.lt 4 && (t.appArg!.nat?.any (fun k => 0 < k)) && t.appFn!.appArg!.isAppOfArity ``Array.size 2 && isVar t.appFn!.appArg!.appArg!)"
+      "def isEmbedding (env : Environment) (ext : String) (e : Expr) : Bool :="
+      "  let embeds (n : Name) : Bool := match n with"
+      "    | .str _ x => (homeOf env n == \"AlienTypedPrelude\" && x.startsWith \"aOf\") || (homeOf env n == ext && x.startsWith \"aOf_\")"
+      "    | _ => false"
+      "  let isType (n : Name) : Bool := (env.find? n).any fun c => (binders c.type []).2.isSort"
+      "  e.getAppFn.isConst && embeds e.getAppFn.constName! && e.getUsedConstants.all (fun n => embeds n || isType n) &&"
+      "    (e.find? fun x => x.isLambda || x.isLit || x.isFVar || x.isMVar || x.isBVar).isNone"
+      "def isBridge (env : Environment) (ext : String) (f g : Name) (type : Expr) : Bool :="
+      "  let (rev, body) := binders type []"
+      "  let isModel (e : Expr) : Bool := e.isConstOf `AlienPrelude.AValModel"
+      "  let value (e : Expr) : Bool := !(match e with | .bvar i => (rev[i]?).any isModel | _ => false)"
+      "  body.isAppOfArity ``Eq 3 &&"
+      "    let l := body.appFn!.appArg!"
+      "    let r := body.appArg!"
+      "    let ls := (l.getAppArgs.toList.filter value).map fun a => match a with | .app c (.bvar i) => if isEmbedding env ext c then some i else none | _ => none"
+      "    let rs := match r with"
+      "      | .app c n => if !isEmbedding env ext c || !n.getAppFn.isConstOf g then [] else"
+      "        (n.getAppArgs.toList.filter value).map fun a => match a with | .bvar i => some i | _ => none"
+      "      | _ => []"
+      "    let hyps := (List.range rev.length).filter fun i => !ls.contains (some i) && !(rev[i]?).any isModel"
+      "    l.getAppFn.isConstOf f && !ls.isEmpty && !ls.contains none && ls.eraseDups.length == ls.length && ls == rs &&"
+      "      hyps.all fun i => (rev[i]?).any plainHyp"
+      "def bridged (env : Environment) (ext proof : String) (own : Name -> Bool) (f g : Name) : IO Bool := do"
+      "  for c in constsOf env proof do"
+      "    if isThm c && isBridge env ext f g (unfoldIn env own c.type) then"
+      "      if (<- badAxioms env c.name).isEmpty then return true"
+      "  return false"
+      "def madeByInductive : List String := [\"mk\", \"rec\", \"recOn\", \"casesOn\", \"below\", \"brecOn\", \"elim\", \"inj\", \"injEq\", \"sizeOf_spec\","
+      "  \"noConfusion\", \"noConfusionType\", \"ctorIdx\", \"ctorElim\", \"ctorElimType\"]"
+      "partial def result : Expr -> Expr | .forallE _ _ b _ => result b | .mdata _ e => result e | e => e.getAppFn"
+      "def mayBeInstance (env : Environment) (c : ConstantInfo) : Bool := !isThm c && (match result c.type with"
+      "  | .const n _ => ![``Int64, ``UInt64, ``UInt8, ``SizeOf, ``Array, ``Prod, ``And].contains n && (match env.find? n with | some (.inductInfo i) => i.ctors.length == 1 | _ => false)"
+      "  | _ => false)"
+      "") "\n"))
+  ;; Its main function, with one part per mode.
+  (def- audit-main () -> str
+    (string-join (list
+      "def main (args : List String) : IO UInt32 := do"
+      "  let mode :: ns :: ext :: proof :: shared :: clean :: dir :: bridges :: loops :: names := args | return 2"
+      "  let bad <- IO.mkRef 0"
+      "  let say (m : String) : IO Unit := do bad.modify (. + 1); IO.println s!\"AUDIT: {m}\""
+      "  let full (p x : String) : Name := (ns ++ \".\" ++ p ++ x).toName"
+      "  let c0 <- load [clean, shared] \"GateClaims\""
+      "  if names.isEmpty then say \"no claims\""
+      "  if mode == \"clean\" then"
+      "    let p <- load [clean, shared] proof"
+      "    let real := (constsOf p proof).filterMap fun c =>"
+      "      if isThm c && !hidden p c.name && !madeByLean p c.name && homeOf c0 c.name != ext then some c.name else none"
+      "    for n in real do unless names.any (full \"\" . == n) do say s!\"theorem {n} is not in the scanned list\""
+      "    for x in names do"
+      "      unless real.contains (full \"\" x) do say s!\"{x} is not a theorem of the proof module\""
+      "      match p.find? (full \"\" x), (c0.find? (full \"gate_claim_\" x)).bind valueOf with"
+      "      | some t, some v => unless same t.type v do say s!\"the claim for {x} is not the committed statement\""
+      "      | _, _ => say s!\"no committed statement for {x}\""
+      "      unless (<- badAxioms p (full \"\" x)).isEmpty do say s!\"{x} uses extra axioms\""
+      "    for c in constsOf c0 \"GateClaims\" ++ constsOf c0 ext do"
+      "      unless hidden c0 c.name || (`gate).isPrefixOf c.name || (c.name.toString.splitOn \".gate\").length > 1 do"
+      "        match p.find? c.name with"
+      "        | some d => unless matches' c d do say s!\"{c.name} differs from the proof file\""
+      "        | none => say s!\"{c.name} is not in the proof file\""
+      "    let last (n : Name) : String := match n with | .str _ x => x | _ => \"\""
+      "    let taken := ((constsOf c0 ext ++ constsOf c0 \"AlienPrelude\" ++ constsOf c0 \"AlienTypedPrelude\").filter fun c => !hidden c0 c.name).map fun c => last c.name"
+      "    let taken := taken.filter fun x => !madeByInductive.contains x"
+      "    let taken := taken.foldl (fun (m : Std.HashSet String) x => m.insert x) {}"
+      "    for c in constsOf p proof do if homeOf c0 c.name != ext then"
+      "      if taken.contains (last c.name) then say s!\"{c.name} rebinds a name of the extraction or of a prelude\""
+      "      if c.type.getUsedConstants.any fun n => n.getRoot == `Lean then say s!\"{c.name} extends the syntax of Lean\""
+      "      if mayBeInstance p c then say s!\"{c.name} may be an instance\""
+      "    let root (x : String) : String := if (p.find? (ns ++ \".\" ++ x).toName).isSome then ns else ext"
+      "    for x in (bridges.splitOn \",\").filter (. != \"\") do"
+      "      unless (<- bridged p ext proof (fun n => homeOf p n == proof && homeOf c0 n != ext) (root x ++ \".\" ++ x).toName (root x ++ \".AlienNative.\" ++ x).toName) do"
+      "        say s!\"no compiled representation bridge for {x}\""
+      "    let used := reach c0 [\"GateClaims\", ext] (names.map (full \"gate_claim_\")) {}"
+      "    for x in (loops.splitOn \",\").filter (. != \"\") do"
+      "      if used.contains (ns ++ \".AlienNative.\" ++ x).toName || used.contains (ext ++ \".AlienNative.\" ++ x).toName then"
+      "        say s!\"a claim is about the native loop {x}, which has no representation bridge\""
+      "  else"
+      "    let c1 <- load [dir, shared] \"GateClaims\""
+      "    let a := constsOf c0 \"GateClaims\""
+      "    unless a.length == (constsOf c1 \"GateClaims\").length do say \"the claims file has other constants over the edit\""
+      "    for c in a do"
+      "      match c1.find? c.name with"
+      "      | some d => unless matches' c d do say s!\"{c.name} reads differently over the edit\""
+      "      | none => say s!\"{c.name} is missing over the edit\""
+      "    for x in names do"
+      "      let used := (reach c0 [\"GateClaims\", ext] [full \"gate_claim_\" x] {}).toList.filter (homeOf c0 . == ext)"
+      "      let pairs := used.map fun n => (c0.find? n, c1.find? n)"
+      "      for n in used do unless hidden c0 n do"
+      "        match c0.find? n, c1.find? n with"
+      "        | some u, some v => unless same u.type v.type do say s!\"{n}, which {x} is about, changed its type\""
+      "        | _, _ => say s!\"{n}, which {x} is about, is missing over the edit\""
+      "      unless pairs.any fun q => (match q with | (some u, some v) => !matches' u v | _ => false) do"
+      "        say s!\"the edit does not reach {x}\""
+      "    if mode == \"control\" then"
+      "      let e <- load [clean, dir, shared] \"GateSame\""
+      "      let renamed (n : Name) : Name := if homeOf e n == ext then n.replacePrefix n.getRoot `GateEdited else n"
+      "      let swap := renameIn renamed"
+      "      let kept (c : ConstantInfo) : Bool := (e.find? (renamed c.name)).any fun d =>"
+      "        same (swap c.type) d.type && (match valueOf c, valueOf d with | some x, some y => same (swap x) y | none, none => true | _, _ => false)"
+      "      let claims := (constsOf c0 \"GateClaims\").filterMap fun c => if c.name.toString.startsWith (ns ++ \".gate_claim_\") then some c.name else none"
+      "      for n in (reach c0 [\"GateClaims\", ext] claims {}).toList do if homeOf c0 n == ext && !hidden c0 n then"
+      "        if (constsOf e ext).any fun c => !isThm c && (c.name == n || (n.isPrefixOf c.name && hidden e c.name)) && !kept c then"
+      "          let mut ok := false"
+      "          for c in constsOf e \"GateSame\" do"
+      "            if isThm c && c.type.isAppOfArity ``Eq 3 && c.type.appFn!.appArg!.isConstOf n && c.type.appArg!.isConstOf (renamed n) then"
+      "              if (<- badAxioms e c.name).isEmpty then ok := true"
+      "          unless ok do say s!\"no proof that the edit keeps {n}\""
+      "    if mode == \"case\" then"
+      "      let r <- load [dir, shared] \"GateRefute\""
+      "      for x in names do"
+      "        let claim := full \"gate_claim_\" x"
+      "        match r.find? (full \"gate_refuted_\" x) with"
+      "        | some (.thmInfo t) =>"
+      "          unless t.type == mkApp (mkConst ``Not) (mkConst claim) && homeOf r claim == \"GateClaims\" do"
+      "            say s!\"the refutation for {x} proves something else\""
+      "          unless (<- badAxioms r t.name).isEmpty do say s!\"the refutation for {x} uses extra axioms\""
+      "        | _ => say s!\"no refutation for {x}\""
+      "  if (<- bad.get) == 0 then IO.println s!\"AUDIT OK {names.length}\""
+      "  return (if (<- bad.get) == 0 then 0 else 1)"
+      "") "\n"))
+
+  ;; ---- Jobs ----
+
+  ;; Directory of a case, and a file in it.
+  (def- in-case ((tmp str) (id str) (file str)) -> str (sh/path-join (sh/path-join tmp id) file))
+  ;; Lean job on a module of a case directory. It leaves the compiled module beside the source. Only GateSame sees the
+  ;; clean tree, before its own directory.
+  (def- lean-job ((lean str) (tmp str) (id str) (mod str)) -> Job
+    (let* ((dir (sh/path-join tmp id)) (path (if (equal mod "GateSame") (cat (sh/path-join tmp "clean") ":" dir) dir)))
+      (vec (cat id "/" mod)
+           (list lean "-DwarningAsError=true" (cat "--root=" dir) "-o" (in-case tmp id (cat mod ".olean")) (in-case tmp id (cat mod ".lean")))
+           (list (cons "LEAN_PATH" (cat path ":" (sh/path-join tmp "shared")))) nil 300)))
+  ;; Audit job of a case.
+  (def- audit-job ((lean str) (tmp str) (b Bound) (id str) (mode str) (names (list str))) -> Job
+    (vec (cat id "/audit")
+         (append (list lean "--run" (sh/path-join tmp "GateAudit.lean") mode (Bound-ns b) (Bound-ext b) (Bound-proof-mod b)
+                       (sh/path-join tmp "shared") (sh/path-join tmp "clean") (sh/path-join tmp id)
+                       (string-join (Bound-bridges b) ",") (string-join (Bound-loops b) ",")) names)
+         nil nil 300))
+  ;; Results by job name.
+  (def- index-results ((rs (list Result)) (acc (map str Result))) -> (map str Result)
+    (if (null rs) acc (index-results (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+  ;; Result of a job by name, or a failed placeholder when it did not run.
+  (def- result-of ((rs (map str Result)) (id str)) -> Result (get-or rs id (vec id 127 "" "job did not run" 0)))
+  ;; Combined output of a result.
+  (def- output ((r Result)) -> str (cat (at r 2) (at r 3)))
+  ;; Combined output, shortened for reports.
+  (def- brief ((r Result)) -> str (s/trunc (s/trim (cat "rc=" (str (at r 1)) " " (output r))) 700 "..."))
+
+  ;; Run jobs one after another. Returns "" or the first failure.
+  (def- run-serial ((js (list Job))) -> str (!fs-ro !exec)
+    (if (null js) ""
+      (let* ((j (car js)) (r (sh/exec-timeout 300 (at j 2) (at j 1) "")))
+        (if (fx= (at r 0) 0) (run-serial (cdr js))
+          (cat (at j 0) ": rc=" (str (at r 0)) " " (s/trunc (s/trim (cat (at r 1) (at r 2))) 700 "..."))))))
+
+  ;; ---- Verdicts ----
+
+  ;; Every error in a diagnostic: `line:column` when it is in the file, "elsewhere" otherwise.
+  (def- error-sites ((lines (list str)) (file str) (acc (list str))) -> (list str)
+    (if (null lines) (reverse acc)
+      (let* ((ln (car lines)) (here (cat file ":")) (in-file (s/starts-with ln here)) (e (string-find ln ": error" 0)))
+        (error-sites (cdr lines) file
+          (cond ((and in-file (fx>= e (len here))) (cons (sub ln (len here) e) acc))
+                ((or (fx>= e 0) (s/starts-with ln "error")) (cons "elsewhere" acc))
+                (t acc))))))
+
+  ;; Spans of all theorems of a file.
+  (def- spans-of ((ks (list str)) (idx (map str vm/ThmSpan)) (acc (list vm/ThmSpan))) -> (list vm/ThmSpan)
+    (if (null ks) acc (spans-of (cdr ks) idx (cons (get-or idx (car ks) (vm/make-ThmSpan -1 -1 -1 -1)) acc))))
+  ;; True when a line lies in one of the spans.
+  (def- in-spans-p ((n i64) (spans (list vm/ThmSpan))) -> bool
+    (and (pairp spans) (or (and (fx>= n (vm/ThmSpan-lo (car spans))) (fx<= n (vm/ThmSpan-hi (car spans)))) (in-spans-p n (cdr spans)))))
+  ;; True when every error site lies in a theorem.
+  (def- sites-in-p ((sites (list str)) (spans (list vm/ThmSpan))) -> bool
+    (or (null sites) (and (in-spans-p (vm/parse-uint (car sites) 0) spans) (sites-in-p (cdr sites) spans))))
+
+  ;; Phrases of a run that stopped for a reason that says nothing about the claim.
+  (def- poison () -> (list str)
+    (list "timeout" "timed out" "heartbeat" "recursion depth" "deep recursion" "maximum number of" "step limit" "unknown identifier"
+          "unknownidentifier" "unknown constant" "unknown tactic" "unexpected token" "unexpected identifier" "stack overflow" "out of memory"))
+  ;; First phrase that occurs in the text, or "".
+  (def- first-in ((text str) (xs (list str))) -> str
+    (cond ((null xs) "") ((s/contains text (car xs)) (car xs)) (t (first-in text (cdr xs)))))
+
+  ;; Theorems whose axiom report does not show a failed proof step.
+  (def- unbroken ((ns str) (names (list str)) (axioms (map str (list str))) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc)
+      (unbroken ns (cdr names) axioms
+        (if (member "sorryAx" (get-or axioms (cat ns "." (car names)) nil)) acc (cons (car names) acc)))))
+
+  ;; "" when Lean rejected the unchanged proofs of the named theorems, else SURVIVED or INVALID with the reason.
+  (def- proof-verdict ((b Bound) (path str) (names (list str)) (r Result)) -> str (!fs-ro !try)
+    (let* ((out (output r)) (idx (vm/index-thm-col-spans (s/split-lines (sh/read-file-or path "")))) (spans (spans-of (map-keys idx) idx nil))
+           (sites (error-sites (s/split-lines out) path nil)) (bad (first-in (string-downcase out) (poison))))
+      (bind ((ok bool) (axioms (map str (list str)))) (vm/parse-axioms-output (at r 2))
+        (cond
+          ((fx= (at r 1) 0) "SURVIVED the unchanged proofs accept the edit")
+          ((not (fx= (at r 1) 1)) (cat "INVALID Lean did not judge the proofs: " (brief r)))
+          ((not (equal bad "")) (cat "INVALID the proof run hit `" bad "`: " (brief r)))
+          ((or (null sites) (not (sites-in-p sites spans)) (equal (vm/diag-hit-spans-snippet out path spans) ""))
+           (cat "INVALID an error is not a failed proof step: " (brief r)))
+          ((not ok) (cat "INVALID unreadable axiom reports: " (brief r)))
+          ((pairp (unbroken (Bound-ns b) names axioms nil))
+           (cat "INVALID the proofs failed, but not for " (string-join (unbroken (Bound-ns b) names axioms nil) " ") ": " (brief r)))
+          (t "")))))
+
+  ;; "" when the text of a control failed in the last `decide` step of each refutation and nowhere else.
+  (def- control-verdict ((path str) (want (list str)) (r Result)) -> str
+    (let ((out (output r)))
+      (cond
+        ((fx= (at r 1) 0) "NOT A CONTROL Lean refutes the claim")
+        ((not (fx= (at r 1) 1)) (cat "INVALID Lean did not judge the refutation: " (brief r)))
+        ((not (equal (error-sites (s/split-lines out) path nil) want))
+         (cat "INVALID the refutation failed before its last decide step (" (string-join want " ") "): " (brief r)))
+        ((not (fx= (len (s/split-str out "Tactic `decide` proved that the proposition")) (fx+ (len want) 1)))
+         (cat "INVALID a decide step failed for another reason: " (brief r)))
+        (t ""))))
+
+  ;; Verdict of one case: "" when it is a kill, or a control that held.
+  (def- verdict ((b Bound) (tmp str) (c bl/Case) (prep str) (want (list str)) (rs (map str Result))) -> str (!fs-ro !try)
+    (let* ((id (bl/Case-id c)) (control (equal (bl/Case-kind c) "control")) (of (lambda ((m str)) -> Result (result-of rs (cat id "/" m))))
+           (ext (funcall of (Bound-ext b))) (claims (funcall of "GateClaims")) (audit (funcall of "audit")) (refute (funcall of "GateRefute"))
+           (names (bl/refuted-names (bl/Case-refutes c) nil))
+           (same (funcall of "GateSame"))
+           (proof (cond ((not control) (proof-verdict b (in-case tmp id (cat (Bound-proof-mod b) ".lean")) names (funcall of (Bound-proof-mod b))))
+                        ((fx= (at same 1) 0) "")
+                        (t (cat "NOT A CONTROL no proof that the edit keeps the behavior: " (brief same))))))
+      (cond
+        ((not (equal prep "")) (cat "INVALID " prep))
+        ((not (fx= (at ext 1) 0)) (cat "INVALID the edited extraction does not compile: " (brief ext)))
+        ((not (fx= (at claims 1) 0)) (cat "INVALID the statements do not compile over the edit: " (brief claims)))
+        ((not (equal proof "")) proof)
+        (control (let ((why (control-verdict (in-case tmp id "GateRefute.lean") want refute)))
+                   (cond ((not (equal why "")) why) ((audited-p audit names) "") (t (cat "INVALID audit: " (brief audit))))))
+        ((not (fx= (at refute 1) 0)) (cat "INVALID refutation: " (brief refute)))
+        ((not (audited-p audit names)) (cat "INVALID audit: " (brief audit)))
+        (t ""))))
+  ;; True when the audit accepted exactly these names.
+  (def- audited-p ((r Result) (names (list str))) -> bool
+    (and (fx= (at r 1) 0) (equal (s/trim (output r)) (cat "AUDIT OK " (str (len names))))))
+
+  ;; ---- Stages ----
+
+  ;; Write a list of (path . text) files.
+  (def- write-all ((fs (list (pair str str)))) -> bool (!fs !try)
+    (or (null fs) (and (sh/write-atomic (car (car fs)) (cdr (car fs)) 420) (write-all (cdr fs)))))
+
+  ;; Compile the preludes and the clean tree, and audit its claims. extract writes the clean extraction and proof-of
+  ;; builds the proof file over an extraction. Returns "" or the reason the clean tree does not pass.
+  (def- clean-verdict ((b Bound) (lean str) (tmp str) (extract (fn (str) str (!fs !exec !try))) (proof-of (fn (str) str))) -> str (!fs !exec !try)
+    (let* ((dir (sh/path-join tmp "clean")) (made (and (sh/mkdir-p dir) (sh/mkdir-p (sh/path-join tmp "shared"))))
+           (e (if made (funcall extract dir) "cannot create the clean directory"))
+           (ext (sh/read-file-or (in-case tmp "clean" (cat (Bound-ext b) ".lean")) "")))
+      (cond
+        ((not (equal e "")) e)
+        ((not (write-all (list (cons (in-case tmp "clean" (cat (Bound-proof-mod b) ".lean")) (funcall proof-of ext))
+                               (cons (in-case tmp "clean" "GateClaims.lean") (claims-file b))
+                               (cons (in-case tmp "shared" "AlienPrelude.lean") (read-file "bench/verify/AlienPrelude.lean"))
+                               (cons (in-case tmp "shared" "AlienTypedPrelude.lean") (read-file "bench/verify/AlienTypedPrelude.lean"))
+                               (cons (sh/path-join tmp "GateAudit.lean") (audit-text)))))
+         "cannot write the clean files")
+        (t (run-serial (list (lean-job lean tmp "shared" "AlienPrelude") (lean-job lean tmp "shared" "AlienTypedPrelude")
+                             (lean-job lean tmp "clean" (Bound-ext b)) (lean-job lean tmp "clean" (Bound-proof-mod b))
+                             (lean-job lean tmp "clean" "GateClaims") (audit-job lean tmp b "clean" "clean" (Bound-claims b))))))))
+
+  ;; Prepare every case: its edited extraction, the unchanged proofs with axiom reports, the claims and the refutations.
+  ;; Returns the errors by id.
+  (def- prepare ((b Bound) (tmp str) (cs (list bl/Case)) (edit (fn (bl/Case str) str (!fs !exec !try))) (proof-of (fn (str) str))
+                 (acc (map str str))) -> (map str str) (!fs !exec !try)
+    (if (null cs) acc
+      (let* ((c (car cs)) (id (bl/Case-id c)) (dir (sh/path-join tmp id)) (e (if (sh/mkdir-p dir) (funcall edit c dir) "cannot create the case directory"))
+             (ext (sh/read-file-or (in-case tmp id (cat (Bound-ext b) ".lean")) ""))
+             (old (sh/read-file-or (in-case tmp "clean" (cat (Bound-ext b) ".lean")) ""))
+             (why (cond ((not (equal e "")) e)
+                        ((equal ext "") "no extraction")
+                        ((equal ext old) "the edit does not change the extraction")
+                        ((write-all (list (cons (in-case tmp id (cat (Bound-proof-mod b) ".lean"))
+                                                (cat (funcall proof-of ext) (axiom-prints (Bound-ns b) (bl/refuted-names (bl/Case-refutes c) nil) nil) "\n"))
+                                          (cons (in-case tmp id "GateClaims.lean") (claims-file b))
+                                          (cons (in-case tmp id "GateEdited.lean") (s/replace-all ext (root-of b ext) "GateEdited"))
+                                          (cons (in-case tmp id "GateSame.lean") (same-file b c old))
+                                          (cons (in-case tmp id "GateRefute.lean") (car (refute-file b c))))) "")
+                        (t "cannot write the case files"))))
+        (prepare b tmp (cdr cs) edit proof-of (put acc id why)))))
+
+  ;; One job per prepared case.
+  (def- jobs-of ((cs (list bl/Case)) (preps (map str str)) (job (fn (bl/Case) Job)) (acc (list Job))) -> (list Job)
+    (cond ((null cs) (reverse acc))
+          ((equal (get-or preps (bl/Case-id (car cs)) "unprepared") "") (jobs-of (cdr cs) preps job (cons (funcall job (car cs)) acc)))
+          (t (jobs-of (cdr cs) preps job acc))))
+
+  ;; Cases that are controls, or those that are not.
+  (def- of-kind ((cs (list bl/Case)) (control bool) (acc (list bl/Case))) -> (list bl/Case)
+    (cond ((null cs) (reverse acc))
+          ((eq (equal (bl/Case-kind (car cs)) "control") control) (of-kind (cdr cs) control (cons (car cs) acc)))
+          (t (of-kind (cdr cs) control acc))))
+
+  ;; Verdicts by id.
+  (def- verdicts ((b Bound) (tmp str) (cs (list bl/Case)) (preps (map str str)) (rs (map str Result)) (acc (map str str))) -> (map str str) (!fs-ro !try)
+    (if (null cs) acc
+      (let* ((c (car cs)) (id (bl/Case-id c)))
+        (verdicts b tmp (cdr cs) preps rs
+          (put acc id (verdict b tmp c (get-or preps id "not prepared") (cdr (refute-file b c)) rs))))))
+
+  ;; Judge every case of a proof file in the owned directory tmp. extract, edit and proof-of come from the gate: they write
+  ;; the clean extraction into a directory, write the edited one, and build the proof file over an extraction. Returns
+  ;; (reason . verdicts): a reason other than "" means that the clean tree failed and nothing was judged.
+  (def judge ((b Bound) (lean str) (jobs i64) (tmp str) (extract (fn (str) str (!fs !exec !try)))
+              (edit (fn (bl/Case str) str (!fs !exec !try))) (proof-of (fn (str) str))) -> (pair str (map str str)) (!io !fs !exec !actors !try)
+    (let ((why (clean-verdict b lean tmp extract proof-of)))
+      (if (not (equal why "")) (cons why (map))
+        (let* ((cs (Bound-cases b)) (preps (prepare b tmp cs edit proof-of (map))) (controls (of-kind cs t nil)) (faults (of-kind cs nil nil))
+               (on (lambda ((mod str)) -> (fn (bl/Case) Job) (lambda ((c bl/Case)) -> Job (lean-job lean tmp (bl/Case-id c) mod))))
+               (r1 (sh/run-parallel jobs (jobs-of cs preps (funcall on (Bound-ext b)) nil)))
+               (r2 (sh/run-parallel jobs (append (jobs-of faults preps (funcall on (Bound-proof-mod b)) nil)
+                                             (append (jobs-of cs preps (funcall on "GateClaims") nil) (jobs-of controls preps (funcall on "GateEdited") nil)))))
+               (r3 (sh/run-parallel jobs (append (jobs-of cs preps (funcall on "GateRefute") nil) (jobs-of controls preps (funcall on "GateSame") nil))))
+               (r4 (sh/run-parallel jobs
+                     (jobs-of cs preps
+                       (lambda ((c bl/Case)) -> Job
+                         (audit-job lean tmp b (bl/Case-id c) (if (equal (bl/Case-kind c) "control") "control" "case") (bl/refuted-names (bl/Case-refutes c) nil)))
+                       nil))))
+          (cons "" (verdicts b tmp cs preps (index-results (append r1 (append r2 (append r3 r4))) (map)) (map)))))))
+
+  ;; ---- Reports and options ----
+
+  ;; Names of xs without an entry in the set.
+  (def missing ((xs (list str)) (m (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc)) ((has m (car xs)) (missing (cdr xs) m acc)) (t (missing (cdr xs) m (cons (car xs) acc)))))
+  ;; Print complaints about a proof file and return how many there are.
+  (def print-errors ((name str) (xs (list str)) (n i64)) -> i64 !io
+    (if (null xs) n (progn (print-err (cat "[FAIL] " name ": " (car xs))) (print-errors name (cdr xs) (fx+ n 1)))))
+  ;; Value after a flag, or "" when the flag is absent, last, or followed by another option.
+  (def flag ((args (list str)) (name str)) -> str
+    (cond ((or (null args) (null (cdr args))) "")
+          ((equal (car args) name) (if (s/starts-with (cadr args) "--") "" (cadr args)))
+          (t (flag (cdr args) name)))))
