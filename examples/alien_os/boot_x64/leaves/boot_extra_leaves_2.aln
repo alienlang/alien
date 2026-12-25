@@ -1,4 +1,4 @@
-;;; examples/alien_os/boot_x64/boot_extra_leaves_2.aln -- Companion freestanding Typed Alien-S
+;;; examples/alien_os/boot_x64/leaves/boot_extra_leaves_2.aln -- Companion freestanding Typed Alien-S
 ;;; Ring-0 leaves for AlienFS get/list, unified PVH boot verification, guest shell dispatch and
 ;;; formatting, and user-domain orchestration (all --strict-unpriv MIR verified).
 

@@ -98,7 +98,7 @@
                                  (read-file (src "capstone_net_leaves.aln")) "\n"
                                  (read-file (src "capstone_v21_leaves.aln")) "\n"
                                  (read-file (src "capstone_leaves.aln")) "\n"
-                                 (read-file (src "capstone_fs_leaves.aln")) "\n" (aux-emit-srcs))))))
+                                 (read-file (src "capstone_fs/capstone_fs_leaves.aln")) "\n" (aux-emit-srcs))))))
     (and (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                        "--aln-file-arg" emit-src "--out-elf" exe)
                  600)
@@ -680,7 +680,7 @@
            (spec (cap-svc-spec name)))
       (and (if files
              (run-ok (append (list cc) (base-flags)
-                             (list "-I" work "-c" (src "user_cap_files.c") "-o" obj))
+                             (list "-I" work "-c" (src "capstone_fs/user_cap_files.c") "-o" obj))
                      120)
              (el0/emit-cap-svc-obj (car spec) (cdr spec) obj))
            (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T" (src "user.ld")
@@ -705,20 +705,20 @@
 
 ;; Standalone Typed Alien-S module specs: #(src-name out-stem zero-simd-scope).
 (def- typed-s-specs () -> (list (vec str))
-  (list (vec "capstone_ufiles_store_s.aln" "capstone-ufiles-store-s" "ufiles.store.s")
-        (vec "capstone_ufiles_mount_s.aln" "capstone-ufiles-mount-s" "ufiles.mount.s")
-        (vec "capstone_ufiles_rpc_s.aln" "capstone-ufiles-rpc-s" "ufiles.rpc.s")
-        (vec "capstone_ufiles_v21_s.aln" "capstone-ufiles-v21-s" "ufiles.v21.s")
-        (vec "capstone_kafs_s.aln" "capstone-kafs-s" "kafs.s")
-        (vec "capstone_kt_w1_s.aln" "capstone-kt-w1-s" "kt.w1.s")
-        (vec "capstone_kt_w2_s.aln" "capstone-kt-w2-s" "kt.w2.s")
-        (vec "capstone_kt_w3_s.aln" "capstone-kt-w3-s" "kt.w3.s")
-        (vec "capstone_kt_w3b_s.aln" "capstone-kt-w3b-s" "kt.w3b.s")
-        (vec "capstone_kt_afs_ops_s.aln" "capstone-kt-afs-ops-s" "kt.afs.ops.s")
-        (vec "capstone_kt_afs_v21_s.aln" "capstone-kt-afs-v21-s" "kt.afs.v21.s")
-        (vec "capstone_kt_afs_auth_s.aln" "capstone-kt-afs-auth-s" "kt.afs.auth.s")
-        (vec "capstone_kt_afs_drv_s.aln" "capstone-kt-afs-drv-s" "kt.afs.drv.s")
-        (vec "capstone_kt_afs_smp_s.aln" "capstone-kt-afs-smp-s" "kt.afs.smp.s")))
+  (list (vec "capstone_fs/capstone_ufiles_store_s.aln" "capstone-ufiles-store-s" "ufiles.store.s")
+        (vec "capstone_fs/capstone_ufiles_mount_s.aln" "capstone-ufiles-mount-s" "ufiles.mount.s")
+        (vec "capstone_fs/capstone_ufiles_rpc_s.aln" "capstone-ufiles-rpc-s" "ufiles.rpc.s")
+        (vec "capstone_fs/capstone_ufiles_v21_s.aln" "capstone-ufiles-v21-s" "ufiles.v21.s")
+        (vec "capstone_kernel/capstone_kafs_s.aln" "capstone-kafs-s" "kafs.s")
+        (vec "capstone_ktest/capstone_kt_w1_s.aln" "capstone-kt-w1-s" "kt.w1.s")
+        (vec "capstone_ktest/capstone_kt_w2_s.aln" "capstone-kt-w2-s" "kt.w2.s")
+        (vec "capstone_ktest/capstone_kt_w3_s.aln" "capstone-kt-w3-s" "kt.w3.s")
+        (vec "capstone_ktest/capstone_kt_w3b_s.aln" "capstone-kt-w3b-s" "kt.w3b.s")
+        (vec "capstone_ktest/capstone_kt_afs_ops_s.aln" "capstone-kt-afs-ops-s" "kt.afs.ops.s")
+        (vec "capstone_ktest/capstone_kt_afs_v21_s.aln" "capstone-kt-afs-v21-s" "kt.afs.v21.s")
+        (vec "capstone_ktest/capstone_kt_afs_auth_s.aln" "capstone-kt-afs-auth-s" "kt.afs.auth.s")
+        (vec "capstone_ktest/capstone_kt_afs_drv_s.aln" "capstone-kt-afs-drv-s" "kt.afs.drv.s")
+        (vec "capstone_ktest/capstone_kt_afs_smp_s.aln" "capstone-kt-afs-smp-s" "kt.afs.smp.s")))
 
 ;; Ordered auxiliary leaf emitter specs: #(stem emit-fn).
 (def- aux-emit-specs () -> (list (pair str str))
@@ -782,25 +782,25 @@
 ;; Concatenated source text for the auxiliary freestanding Typed Alien-S leaf modules.
 (def- aux-emit-srcs () -> str !fs-ro
   (read-src-files-loop
-    (list "capstone_tpm_leaves.aln" "capstone_tpm2_leaves.aln" "capstone_tpm3_leaves.aln"
-          "capstone_tpm4_leaves.aln" "capstone_tpm_test_leaves.aln"
-          "capstone_ks_leaves.aln" "capstone_ks2_leaves.aln" "capstone_ks3_leaves.aln"
-          "capstone_ks4_leaves.aln" "capstone_ks5_leaves.aln" "capstone_ks_test_leaves.aln"
-          "capstone_ks_aead_leaves.aln"
-          "capstone_nb_leaves.aln" "capstone_nb2_leaves.aln" "capstone_nb3_leaves.aln"
-          "capstone_nb4_leaves.aln" "capstone_nb5_leaves.aln" "capstone_nb_test_leaves.aln"
-          "capstone_boot_leaves.aln"
-          "capstone_kcore_leaves.aln" "capstone_kcore2_leaves.aln" "capstone_kcore3_leaves.aln"
-          "capstone_kcore4_leaves.aln" "capstone_kcore5_leaves.aln" "capstone_kcore6_leaves.aln"
-          "capstone_kcore7_leaves.aln"
-          "capstone_kcap_leaves.aln" "capstone_kcap2_leaves.aln" "capstone_kcap3_leaves.aln"
-          "capstone_kcap4_leaves.aln" "capstone_kcap5_leaves.aln" "capstone_kcap6_leaves.aln"
-          "capstone_kcap7_leaves.aln" "capstone_kcap8_leaves.aln" "capstone_kcap_test_leaves.aln"
-          "capstone_disp_leaves.aln" "capstone_fspol_leaves.aln"
-          "capstone_uapp_leaves.aln" "capstone_uapp2_leaves.aln" "capstone_uapp3_leaves.aln"
-          "capstone_usvc_leaves.aln" "capstone_uprog_leaves.aln"
-          "kvm_unified_vmm_leaves.aln" "kvm_unified_vmm2_leaves.aln"
-          "kvm_unified_vmm3_leaves.aln" "kvm_unified_vmm4_leaves.aln")
+    (list "capstone_keys/capstone_tpm_leaves.aln" "capstone_keys/capstone_tpm2_leaves.aln" "capstone_keys/capstone_tpm3_leaves.aln"
+          "capstone_keys/capstone_tpm4_leaves.aln" "capstone_keys/capstone_tpm_test_leaves.aln"
+          "capstone_keys/capstone_ks_leaves.aln" "capstone_keys/capstone_ks2_leaves.aln" "capstone_keys/capstone_ks3_leaves.aln"
+          "capstone_keys/capstone_ks4_leaves.aln" "capstone_keys/capstone_ks5_leaves.aln" "capstone_keys/capstone_ks_test_leaves.aln"
+          "capstone_keys/capstone_ks_aead_leaves.aln"
+          "capstone_netbroker/capstone_nb_leaves.aln" "capstone_netbroker/capstone_nb2_leaves.aln" "capstone_netbroker/capstone_nb3_leaves.aln"
+          "capstone_netbroker/capstone_nb4_leaves.aln" "capstone_netbroker/capstone_nb5_leaves.aln" "capstone_netbroker/capstone_nb_test_leaves.aln"
+          "capstone_kernel/capstone_boot_leaves.aln"
+          "capstone_kernel/capstone_kcore_leaves.aln" "capstone_kernel/capstone_kcore2_leaves.aln" "capstone_kernel/capstone_kcore3_leaves.aln"
+          "capstone_kernel/capstone_kcore4_leaves.aln" "capstone_kernel/capstone_kcore5_leaves.aln" "capstone_kernel/capstone_kcore6_leaves.aln"
+          "capstone_kernel/capstone_kcore7_leaves.aln"
+          "capstone_kernel/capstone_kcap_leaves.aln" "capstone_kernel/capstone_kcap2_leaves.aln" "capstone_kernel/capstone_kcap3_leaves.aln"
+          "capstone_kernel/capstone_kcap4_leaves.aln" "capstone_kernel/capstone_kcap5_leaves.aln" "capstone_kernel/capstone_kcap6_leaves.aln"
+          "capstone_kernel/capstone_kcap7_leaves.aln" "capstone_kernel/capstone_kcap8_leaves.aln" "capstone_kernel/capstone_kcap_test_leaves.aln"
+          "capstone_user/capstone_disp_leaves.aln" "capstone_fs/capstone_fspol_leaves.aln"
+          "capstone_user/capstone_uapp_leaves.aln" "capstone_user/capstone_uapp2_leaves.aln" "capstone_user/capstone_uapp3_leaves.aln"
+          "capstone_user/capstone_usvc_leaves.aln" "capstone_user/capstone_uprog_leaves.aln"
+          "vmm/kvm_unified_vmm_leaves.aln" "vmm/kvm_unified_vmm2_leaves.aln"
+          "vmm/kvm_unified_vmm3_leaves.aln" "vmm/kvm_unified_vmm4_leaves.aln")
     nil))
 
 ;; Emit each auxiliary leaf spec `(stem . emit-fn)` (ELF, .S wrapper, x64 + AArch64 MIR dumps).
@@ -1448,6 +1448,10 @@
   (cat "CAPSTONE-AUX-GATE PASS" (fmt-aux-gate-counts (aux-gate-specs) nil)
        " x64+a64 strict-unpriv parity=ok"))
 
+;; Flags that compile the self-test kernels: kcapstone.c then includes the capstone_ktest/*.inc drivers.
+(def- ktest-flags () -> (list str)
+  (list "-DCAPSTONE_W1_TESTS" "-I" (src "capstone_ktest")))
+
 ;; Compiles the kernel C units with the kernel flags (including WORKDIR for generated capstone_policy_tables.h).
 (def- build-units ((work str) (cc str) (units (list str))) -> bool (!fs-ro !io !exec)
   (cond
@@ -1555,7 +1559,7 @@
          (entry/emit-r3-ks-bench-obj (cat work "/x64_r3_bench.o"))
          (build-unit-with-leaves work cc ld "kcapstone" "k_kcapstone_c_test.o"
                                  (kcap-test-leaf-objs)
-                                 "k_kcapstone_test.o" (list "-DCAPSTONE_W1_TESTS"))
+                                 "k_kcapstone_test.o" (ktest-flags))
          (link-reloc work ld (list "x64_knb_test_shims.o" "x64_knb_fsm_test.o"
                                    "capstone-nb-leaves.o" "capstone-nb-test-leaves.o")
                      "k_knetbroker_test.o")
@@ -1975,7 +1979,7 @@
          (link-reloc work ld (list "x64_ktpm.o" "capstone-tpm-leaves.o") "k_ktpm_pq.o")
          (build-unit-with-leaves work cc ld "kcapstone" "k_kcapstone_c_pq_test.o"
                                  (kcap-test-leaf-objs)
-                                 "k_kcapstone_pq_test.o" (list "-DCAPSTONE_W1_TESTS" "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir))
+                                 "k_kcapstone_pq_test.o" (append (ktest-flags) (list "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir)))
          (link-reloc work ld (list "x64_ktpm_pq_test.o" "capstone-tpm-leaves.o" "capstone-tpm-test-leaves.o")
                      "k_ktpm_pq_test.o")
          (check-pq-link-fail-closed work ld)
@@ -2098,12 +2102,12 @@
          (check-zero-simd-target vmm-o "" "vmm.leaf" t req-simd)
          (kvm/emit-kvm-shims-obj shm-o)
          (check-zero-simd-target shm-o "" "kvm.shims" t req-simd)
-         (run-ok (list "build/alien" "--lib" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/unified_x64"
-                       "--out-obj" aln-o "--file" (src "kvm_unified_main.aln"))
+         (run-ok (list "build/alien" "--lib" "-O2" "--strict-types" "--lib-dir" (src "vmm")
+                       "--out-obj" aln-o "--file" (src "vmm/kvm_unified_main.aln"))
                  120)
          (check-uapi-locks work cc)
          (run-ok (list cc "-pthread" aln-o vmm-o shm-o "-lm" "-o" (cat work "/kvm_unified")) 120)
-         (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (src "linux_baseline.c")
+         (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (src "vmm/linux_baseline.c")
                        "-o" (cat work "/linux_baseline"))
                  120))))
 
@@ -2223,7 +2227,7 @@
             (ufiles/emit-ufiles-obj (cat work "/x64_ufiles.o"))
             (check-zero-simd-target (cat work "/x64_ufiles.o") "" "ufiles" t req-simd)
             (run-ok (list "build/alien" "--target" "x86-64-linux" "--lib" "--freestanding" "-Os"
-                          "--caps" "ffi" "--verify-ir" "--file" (src "capstone_fs_cabi.aln")
+                          "--caps" "ffi" "--verify-ir" "--file" (src "capstone_fs/capstone_fs_cabi.aln")
                           "--out-obj" (cat work "/capstone-fs-cabi.o"))
                     120)
             (check-zero-simd-target (cat work "/capstone-fs-cabi.o") "" "fs.cabi" t req-simd)

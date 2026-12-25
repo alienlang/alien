@@ -1,4 +1,4 @@
-;;; examples/alien_os/boot_x64/boot_extra_leaves.aln -- Freestanding Typed Alien-S Ring-0
+;;; examples/alien_os/boot_x64/leaves/boot_extra_leaves.aln -- Freestanding Typed Alien-S Ring-0
 ;;; AlienFS v1 codec/table, user ELF64 plan/fault-mutator, process/capability/syscall,
 ;;; KV reply validator, and guest shell/formatter leaves for boot_x64.
 

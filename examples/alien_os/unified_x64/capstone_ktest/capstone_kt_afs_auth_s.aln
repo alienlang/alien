@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_x64/capstone_kt_afs_auth_s.aln
+;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_afs_auth_s.aln
 ;;; Freestanding MIR-verified Typed Alien-S unified Section 2.2 kernel authority
 ;;; test FSM (suites 0..12: resv_matrix, cut1_serial, dev_gate, writer_freeze,
 ;;; digest_plen, desc_gate, v21_plan, recv_dep, recv_pinned, l4_attach,

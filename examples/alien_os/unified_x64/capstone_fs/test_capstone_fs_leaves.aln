@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;; Builds, dual-arch MIR-verifies (--strict-unpriv on x86-64 and AArch64) and differentially tests the AlienFS storage
-;; leaves of examples/alien_os/unified_x64/capstone_fs_leaves.aln against live lib/os/fs_wire.aln, lib/os/fs_log.aln
+;; leaves of examples/alien_os/unified_x64/capstone_fs/capstone_fs_leaves.aln against live lib/os/fs_wire.aln, lib/os/fs_log.aln
 ;; and lib/os/access.aln on the actual x86-64 object and (with clang, ld.lld and qemu-aarch64) the AArch64 object.
-;; Usage: build/alien-run --lib-dir lib examples/alien_os/unified_x64/test_capstone_fs_leaves.aln [WORKDIR]
+;; Usage: build/alien-run --lib-dir lib examples/alien_os/unified_x64/capstone_fs/test_capstone_fs_leaves.aln [WORKDIR]
 
 (import sh :as sh)
 (import str :as s)
@@ -343,7 +343,7 @@
                       (read-file "examples/alien_os/unified_x64/capstone_net_leaves.aln") "\n"
                       (read-file "examples/alien_os/unified_x64/capstone_v21_leaves.aln") "\n"
                       (read-file "examples/alien_os/unified_x64/capstone_leaves.aln") "\n"
-                      (read-file "examples/alien_os/unified_x64/capstone_fs_leaves.aln") "\n")))
+                      (read-file "examples/alien_os/unified_x64/capstone_fs/capstone_fs_leaves.aln") "\n")))
 
 ;; Runs one emitter entry point and requires its "ok" result.
 (def- emit ((exe str) (fn str) (args (list str))) -> bool (!fs-ro !exec !io)

@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_x64/capstone_kafs_s.aln
+;;; examples/alien_os/unified_x64/capstone_kernel/capstone_kafs_s.aln
 ;;; Freestanding MIR-verified Typed Alien-S store-authority leaves for Ring-0
 ;;; Kernel AlienFS (examples/alien_os/unified_x64/kcapstone_afs.inc).
 ;;; Compiled with --target x86-64-none / aarch64-none --alien-s -Os --verify-ir

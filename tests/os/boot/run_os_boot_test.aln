@@ -2228,7 +2228,7 @@
              (build (if (= (at b-aln 0) 0)
                       (sh/exec-timeout 30 nil
                         (list cc aln-o pol-o (cat work "/user-domain.o") "-std=c11" "-Wall" "-Wextra" "-Werror"
-                              "-iquote" work "examples/alien_os/boot_x64/user_domain.c" "-lm" "-lpthread" "-o" exe) "")
+                              "-iquote" work "examples/alien_os/boot_x64/ring3/user_domain.c" "-lm" "-lpthread" "-o" exe) "")
                       b-aln))
              (res (if (= (at build 0) 0) (sh/exec-timeout 10 nil (list exe) "") build)))
         (if (and (= (at res 0) 0) (s/contains (at res 1) "VMM-POLICY PASS")) t

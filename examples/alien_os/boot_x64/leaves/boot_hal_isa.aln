@@ -1,4 +1,4 @@
-;;; examples/alien_os/boot_x64/boot_hal_isa.aln -- Privileged x86-64 ISA HAL Typed Alien-S leaves
+;;; examples/alien_os/boot_x64/leaves/boot_hal_isa.aln -- Privileged x86-64 ISA HAL Typed Alien-S leaves
 ;;; for COM1 UART init/TX/RX/readline, ACPI poweroff, CPUID probing/decoding, and MSR setup/readback.
 ;;; Gated by dual MIR verification (non-strict PASS + --strict-unpriv privileged-op REJECT).
 

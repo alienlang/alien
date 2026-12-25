@@ -1,4 +1,4 @@
-;;; examples/alien_os/boot_x64/boot_extra_leaves_5.aln -- Dual-arch (--strict-unpriv x86-64 + AArch64)
+;;; examples/alien_os/boot_x64/leaves/boot_extra_leaves_5.aln -- Dual-arch (--strict-unpriv x86-64 + AArch64)
 ;;; Typed Alien-S state machine for user-domain service calls, Ring-3 pair/arch/pointer/alias tests,
 ;;; and elf-* shell commands. Delegates all PT/TBL/KV/RX/release/load checks to authoritative ud_aln_*.
 ;;;

@@ -12,7 +12,7 @@ Typed Alien-S already compiles Ring-0 KVM microkernel leaves, ARM64 GICv3/VirtIO
 
 ### Concrete Pain Points Today
 
-- Emitters under `examples/alien_os/` (`boot_x64/kernel_emit.aln`, `smp_net_x64/net_emit.aln`, `unified_x64/kernel_emit.aln`, `unified_a64/a64_leaf_emitter.aln`, `unified_a64/a64_hal_emitter.aln`, `boot_stage1/stage1_kvm_leaves.aln`, `desktop_hw/desktop_hw_leaves.aln`, `embedded/freestanding/emit_probe.aln`) concatenate Stage-0 drivers onto `src/xa_compiler_all.aln`.
+- Emitters under `examples/alien_os/` (`boot_x64/leaves/kernel_emit.aln`, `smp_net_x64/net_emit.aln`, `unified_x64/kernel_emit.aln`, `unified_a64/a64_leaf_emitter.aln`, `unified_a64/a64_hal_emitter.aln`, `boot_stage1/stage1_kvm_leaves.aln`, `desktop_hw/desktop_hw_leaves.aln`, `embedded/freestanding/emit_probe.aln`) concatenate Stage-0 drivers onto `src/xa_compiler_all.aln`.
   - They call internal functions (`xa-air-rt-s-expand-mod`, `xa-be-x64-compile-mod-opts`, `xa-be-a64-compile-mod-opts`), hand-pack ELF64/`.incbin` wrappers, and hand-serialize MIR for `alien-ir-verify` (`examples/alien_os/unified_a64/a64_elf_linker.aln` is a standalone pure-Alien ELF64 linker over `.o` inputs).
 - `tools/os_lean_extract.aln` (1,037 LOC) and `tools/os_unified_extract.aln` (1,291 LOC) are hardcoded to specific OS sources; `build/alien-lean` had no Typed Alien-S support; neither handles 64-bit atomics (`atomic-load-acq-u64`, `atomic-store-rel-u64!`, `atomic-cas-u64!`, `atomic-xadd-u64!`), `popcnt-swar`, `(attrs isr)`, separate `base` + `off` alignment on MMIO/atomics, stepped MMIO/ISA traces, or privileged ISA intrinsics (`let-mv`, `x64-*`, `a64-*`).
 

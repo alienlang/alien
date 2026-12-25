@@ -1,4 +1,4 @@
-;;; examples/alien_os/boot_x64/boot_warm_leaves.aln -- Dual-arch (--strict-unpriv x86-64 + AArch64)
+;;; examples/alien_os/boot_x64/leaves/boot_warm_leaves.aln -- Dual-arch (--strict-unpriv x86-64 + AArch64)
 ;;; Typed Alien-S leaves compiled directly into warm_kvm_bench (build_warm_kvm.aln) and linked into
 ;;; boot-host.o behind the boot_warm_emit.aln bridge: VirtIO-MMIO v2 read-only block emulation, WarmCpu/MSR
 ;;; validation and comparison, ELF64 header and Xen PVH note parsing, and dirty-bitmap validation.

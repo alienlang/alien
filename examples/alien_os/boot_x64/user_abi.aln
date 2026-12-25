@@ -66,13 +66,13 @@
                           "(a/x-cmp-r64-i8 72 253 17)" "(a/x-mov-imm32 191 1073807360)"
                           "(a/x-mov-imm32 184 1073774592)" "(a/x-mov-imm32 184 1073868800)"
                           "(a/u32le 2096)" "(a/x-mov-imm32 186 320)" "(a/x-mov-imm32 190 39504)"))
-           (anchors (read-file (cat src "boot_user_extra.aln"))
+           (anchors (read-file (cat src "leaves/boot_user_extra.aln"))
                     (list "(= role 1)" "(= role 2)" "(!= role 3)" "(= role 4)" "(= role 5)" "(= role 10)"
                           "(= role 12)" "(= role 13)" "(= role 14)" "(= role 15)" "(> i 264)" "(>= i 256)"))
-           (anchors (read-file (cat src "boot_extra_leaves.aln"))
+           (anchors (read-file (cat src "leaves/boot_extra_leaves.aln"))
                     (list "(u< sva 1073741824)" "(u>= sva 1073807360)" "(u>= va 1073872896)"
                           "(u>= pg 2048)" "(u>= poff 262144)" "(< (len owners) 64)"))
-           (anchors (read-file (cat src "boot_extra_leaves_3.aln"))
+           (anchors (read-file (cat src "leaves/boot_extra_leaves_3.aln"))
                     (list "(load-u64 vol 2096)" "(> hi 127)" "(> klen 32)" "(> vlen 256)"
                           "(if (= op 7) (return (call-leaf afs_vol_prep_mutate vol 1)))"
                           "(if (= op 8) (return (call-leaf afs_vol_get vol)))"
