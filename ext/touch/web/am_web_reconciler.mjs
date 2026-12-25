@@ -36,9 +36,9 @@ case 14:case 15:if(op===15?!patch.reset||n.kind!==8:n.kind!==8&&n.kind!==9)rej(o
 }
 td.add(o.id);
 }
-const seen=new Set(),walk=(id,d,lz)=>{const m=N.get(id);if(!m||seen.has(id)||d>256||(m.kind===12&&(m.children.length||lz)))rej(0);seen.add(id);m.children.forEach((c)=>walk(c,d+1,lz||m.kind===9));};
-[sh.root,...sh.stack.map((e)=>e.root)].forEach((r)=>r&&walk(r,1));
-if(seen.size!==N.size)rej(0);
+const S=new Set(),walk=(id,d,lz)=>{const m=N.get(id);if(!m||S.has(id)||d>256||(m.kind===12&&(m.children.length||lz)))rej(0);S.add(id);m.children.forEach(c=>walk(c,d+1,lz||m.kind===9));};
+[sh.root,...sh.stack.map(e=>e.root)].forEach(r=>r&&walk(r,1));
+if(S.size!==N.size)rej(0);
 for(const m of N.values())if(m.kind===12&&!m.s[108])rej(108);
 return{patch,sh,td,cr,st,sc,nextLedger:patch.reset?EMPTY_LEDGER:ledgerRetain(ledger,(id,k)=>!!N.get(id)?.b[k])};
 }
@@ -85,7 +85,7 @@ if(!patch.reset&&st.has(0)&&count>sh.stack.length)this.ghostPop(sh);
 if(patch.reset)this.teardown();
 for(const[id,r]of E)if(!N.has(id))this.drop(id,r);
 for(const id of cr)this.create(N.get(id));
-for(const p of st)if(N.has(p)){const kids=N.get(p).children;syncKids(E.get(p).box,kids.map((c)=>E.get(c).el));if(this.gestures)for(const c of kids)if(!cr.has(c)&&old.nodes.get(c)?.parent!==p)this.syncG(c,N);}
+for(const p of st)if(N.has(p)){const cs=N.get(p).children;syncKids(E.get(p).box,cs.map(c=>E.get(c).el));if(this.gestures)for(const c of cs)if(!cr.has(c)&&old.nodes.get(c)?.parent!==p)this.syncG(c,N);}
 const fQ=[];for(const id of td)if(N.has(id))this.apply(N.get(id),old.nodes.get(id),cr.has(id),fQ);
 for(const o of sc){const r=E.get(o.id);if(r?.list&&(o.op===15||o.jump>r.list.jump)){r.list.jump=o.jump;this.setScroll(r,o.target,o.op===14);}}
 if(st.has(0)||patch.reset)this.present(sh,patch.reset);else this.layers.forEach((l,i)=>this.sizeL(l,sh.stack[i],sh));
@@ -94,8 +94,8 @@ this.committed=sh;this.cb.modalChanged(count,sh.stack.length);
 }
 syncG(id,N){const n=N.get(id),el=this.els.get(id)?.el;if(!n||!el)return;if(el.amG)this.gestures.sync(el,id,n.b);for(const c of n.children)this.syncG(c,N);}
 ghostPop(sh){
-const top=this.layers.at(-1),tx=top?.dataset?.amTx;if(!top||!tx||!top.cloneNode||this.red()||sh.stack.some((e)=>lKey(e)===top.amK))return;
-const g=top.cloneNode(!0),rm=(x)=>{x.removeAttribute?.("role");x.removeAttribute?.("data-am-id");for(const c of x.children||[])rm(c);};
+const l=this.layers.at(-1),tx=l?.dataset?.amTx;if(!l||!tx||!l.cloneNode||this.red()||sh.stack.some(e=>lKey(e)===l.amK))return;
+const g=l.cloneNode(!0),rm=x=>{x.removeAttribute?.("role");x.removeAttribute?.("data-am-id");for(const c of x.children||[])rm(c);};
 rm(g);g.inert=!0;g.style.zIndex="1090";g.className="am-l am-out";this.mount.appendChild(g);
 const done=()=>g.remove();g.addEventListener?.("animationend",done,{once:!0});setTimeout(done,380);
 }
@@ -114,7 +114,7 @@ for(const t of"pointerdown wheel keydown".split(" "))on(t,()=>{L.exp=null;});
 }
 el.dataset.amId=n.id;this.els.set(n.id,r);
 }
-apply(n,prev,fresh,fQ){
+apply(n,prev,add,fQ){
 const r=this.els.get(n.id),p=n.p,str=n.s,k=n.kind,text=str[100]??"",v=visual(p),el=this.mount.amHook?.(n,r)||r.el,fz=p[3]??224,fw=p[4]??400;
 if(n.f)ST(el,{left:qpx(n.f[0]),top:qpx(n.f[1]),width:qpx(n.f[2]),height:qpx(n.f[3])});
 ST(el,{...v,font:fontCss(fz,fw),borderRadius:qpx(p[5]|0),border:p[6]?`${qpx(p[6])} solid ${color(p[7]|0)}`:"",zIndex:""+(p[9]|0),textAlign:["left","center","right"][p[15]|0],transformOrigin:"50% 50%",transform:p[23]||p[24]||p[25]||p[26]?v.transform:""});
@@ -131,10 +131,10 @@ if((prev?.p[32]|0)-fc)fQ.push([el,fc]);
 }
 if(k===7){const s=str[102]||"";if(/^[\w.-]+(\/[\w.-]+)*$/.test(s)&&!s.includes("..")){const u=this.assetUrl(s);if(el.amSrc!==u)el.src=el.amSrc=u;}el.style.objectFit=["","cover","fill"][p[18]|0]||"contain";}
 if(k===8)r.box.style.height=qpx(p[17]|0);
-if(k===9&&n.lw)this.listWindow(n.lw,r,fresh);
-if(k===12)this.native(n,prev,fresh,r);
+if(k===9&&n.lw)this.listWindow(n.lw,r,add);
+if(k===12)this.native(n,prev,add,r);
 if(this.gestures&&(Object.keys(n.b).length||el.amG))this.gestures.sync(el,n.id,n.b);
-if(!fresh&&prev)this.animate(r,p,visual(prev.p),v,prev.parent!==n.parent);
+if(!add&&prev)this.animate(r,p,visual(prev.p),v,prev.parent!==n.parent);
 }
 animate(r,p,a,b,mv){
 const d=p[27]|0,c=p[28]|0,el=r.el,tC=a.transform!==b.transform;
@@ -146,9 +146,9 @@ const red=this.red();
 if(tC&&!red)r.anim=el.animate([{transform:t},{transform:b.transform}],{duration:d,easing:c>1?springEasing(c):c?EASE:"linear"});
 r.anim2=el.animate([{opacity:o,backgroundColor:bg,color:fg},{opacity:b.opacity,backgroundColor:b.backgroundColor,color:b.color}],{duration:red?M.min(150,d):d,easing:c?EASE:"linear"});
 }
-native(n,prev,fresh,r){
+native(n,prev,add,r){
 const cfg=n.s[109]??"",w=n.f?n.f[2]/16:0,h=n.f?n.f[3]/16:0;
-if(fresh||!r.nat){
+if(add||!r.nat){
 const nat=(r.nat={mount:++this.gen,bind:++this.gen,scope:new AbortController()}),f=this.registry?.view(n.s[108]),m=nat.mount;
 if(f)try{const i=nat.inst=f.create(n.s[108],{signal:nat.scope.signal,emitEvent:(c,a1,a2,s,ev)=>this.cb.native(n.id,nat,m,c,a1,a2,s,ev)});r.el.appendChild(i.el);i.updateConfig(cfg);i.setFrame(w,h);}catch{this.kill(r,!0);}
 return;
@@ -157,7 +157,7 @@ const nat=r.nat,cfgC=(prev?.s[109]??"")!==cfg,i=nat.inst;
 if((prev?.b[18]|0)!==(n.b[18]|0))nat.bind=++this.gen;
 if(i)try{if(cfgC)i.updateConfig(cfg);if(cfgC||""+prev?.f!==""+n.f)i.setFrame(w,h);}catch{this.kill(r,!0);}
 }
-kill(r,destroy){const nat=r.nat,i=nat.inst;nat.mount=nat.bind=-1;nat.inst=null;nat.scope.abort();if(destroy)try{i?.destroy();}catch{}r.el.replaceChildren();}
+kill(r,d){const nat=r.nat,i=nat.inst;nat.mount=nat.bind=-1;nat.inst=null;nat.scope.abort();if(d)try{i?.destroy();}catch{}r.el.replaceChildren();}
 drop(id,r){this.gestures?.drop(id,r.el);if(r.nat)this.kill(r,!!r.nat.inst);r.el.remove();this.measurer?.unpin(id);this.els.delete(id);}
 teardown(){for(const[id,r]of[...this.els])this.drop(id,r);for(const l of[...(this.mount.children||[])])if(l!==this.main)l.remove();this.layers=[];this.main.replaceChildren();this.main.className="am-m";this.committed=emptyShadow();}
 sizeL(l,e,sh){const n=sh.nodes.get(e.root),s=e.pres===2,kb=this.vp.kb|0;l.style.bottom=kb?kb+"px":"0";if(s)l.style.height=sheetGeometry(this.vp,n.p[29]|0).height+"px";if(l.firstChild)l.firstChild.style.height=s&&n?.f?qpx(n.f[1]+n.f[3]):"100%";}
@@ -184,15 +184,15 @@ next.forEach((l,i)=>{if(l.className!=="am-l am-in")l.className="am-l"+(i<next.le
 this.layers=next;
 }
 metrics(r){const c=r.lw?.contentH||0,el=r.el;return{scaled:c/16>AM_WEB_MAX_SENTINEL_PX,maxPhys:M.max(0,el.scrollHeight-el.clientHeight),maxLog:M.max(0,c-el.clientHeight*16),eps:M.max(1,1/(this.win.devicePixelRatio||1))};}
-toLog(r,phys){const m=this.metrics(r);return m.scaled?invScroll(phys,m.maxLog,m.maxPhys,m.eps):M.round(phys*16);}
-setScroll(r,log,force){
-const L=r.list,m=this.metrics(r);if(!force&&(L.touch||this.cb.now()<L.act))return this.place(r);
-if(force){L.touch=0;L.act=0;}
-r.el.scrollTop=m.scaled?fwdScroll(log,m.maxLog,m.maxPhys):cl(log,0,r.lw?m.maxLog:Infinity)/16;
+toLog(r,p){const m=this.metrics(r);return m.scaled?invScroll(p,m.maxLog,m.maxPhys,m.eps):M.round(p*16);}
+setScroll(r,y,f){
+const L=r.list,m=this.metrics(r);if(!f&&(L.touch||this.cb.now()<L.act))return this.place(r);
+if(f){L.touch=0;L.act=0;}
+r.el.scrollTop=m.scaled?fwdScroll(y,m.maxLog,m.maxPhys):cl(y,0,r.lw?m.maxLog:Infinity)/16;
 L.exp={gen:L.gen,top:r.el.scrollTop,until:this.cb.now()+100};this.place(r);
 }
 place(r){if(r.lw){const m=this.metrics(r),top=r.el.scrollTop,y=m.scaled?top-(this.toLog(r,top)-r.lw.origin)/16:r.lw.origin/16;if(r.winY!==y){r.winY=y;r.win.style.transform=`translate3d(0, ${y}px, 0)`;}}}
-listWindow(lw,r,fresh){if(r.list.gen!==lw.scrollGen)r.list.seq=0;r.lw=lw;r.list.gen=lw.scrollGen;r.track.style.height=sentinelPx(lw.contentH)+"px";if(fresh){r.list.jump=lw.jump;this.setScroll(r,lw.restore,0);}else this.place(r);}
+listWindow(lw,r,add){if(r.list.gen!==lw.scrollGen)r.list.seq=0;r.lw=lw;r.list.gen=lw.scrollGen;r.track.style.height=sentinelPx(lw.contentH)+"px";if(add){r.list.jump=lw.jump;this.setScroll(r,lw.restore,0);}else this.place(r);}
 onScroll(id,r){
 const L=r.list,top=r.el.scrollTop,t=this.cb.now(),e=L.exp;this.place(r);L.exp=null;
 if(e&&M.abs(top-e.top)<=1&&t<=e.until&&L.gen===e.gen)return;

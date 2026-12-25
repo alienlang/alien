@@ -1,11 +1,11 @@
 import {G,M,OA,FZ,packVel,capUtf8,cl,nf} from "./am_web_codec.mjs";
 const TAP=2,LONG=3,TEXT=4,TOGGLE=5,PINCH=15,PAN=16,DTAP=17;
-export const touchActionFor=(pinch,pan)=>pan?"none":"pan-y";
+export const touchActionFor=(z,p)=>p?"none":"pan-y";
 export class ActivationPermit{#l=1;tryConsume(){return!!(this.#l&&!(this.#l=0));}revoke(){this.#l=0;}}
 export const issuePermit=(ev,nav=G.navigator)=>(ev?.isTrusted===!0&&/^(click|pointerup|touchend|keydown)$/.test(ev.type)&&ev.eventPhase!==0&&nav?.userActivation?.isActive!==!1?new ActivationPermit():null);
 export const EMPTY_LEDGER=FZ([]);
 const frz=(l,n)=>n.length===l.length?l:n.length?FZ(n):EMPTY_LEDGER;
-export const ledgerRetain=(l,keep)=>frz(l,l.filter(e=>keep(e[0],e[1]))),ledgerRemove=(l,id,k)=>ledgerRetain(l,(i,j)=>i!==id||j!==k),ledgerAdd=(l,id,k)=>l.some(e=>e[0]===id&&e[1]===k)?l:FZ([...l,FZ([id,k])]);
+export const ledgerRetain=(l,f)=>frz(l,l.filter(e=>f(e[0],e[1]))),ledgerRemove=(l,id,k)=>ledgerRetain(l,(i,j)=>i!==id||j!==k),ledgerAdd=(l,id,k)=>l.some(e=>e[0]===id&&e[1]===k)?l:FZ([...l,FZ([id,k])]);
 export const buildCancelBatch=(l,b,ep)=>l.filter(([id,k])=>(k===PINCH||k===PAN)&&b(id,k)).map(([id,k])=>({kind:k,target:id,handler:b(id,k),arg0:k===PINCH?256:0,arg1:0,arg2:0,arg3:ep,arg4:3,aux:0}));
 export class Coalescer{
 constructor(sink,raf=G.requestAnimationFrame||(f=>setTimeout(f,16))){OA(this,{q:[],m:new Map(),sink,raf});}
@@ -21,11 +21,11 @@ const dist=(a,b)=>M.hypot(a.x-b.x,a.y-b.y),mid=(a,b)=>({x:(a.x+b.x)/2,y:(a.y+b.y
 const isNat=(x,s)=>{for(;x&&x!==s;x=x.parentNode){if(/^(INPUT|TEXTAREA|SELECT)$/.test(x.tagName)||!x.amG&&/^(BUTTON|A)$/.test(x.tagName))return 1;if(x.amG)return 0;}return 1;};
 const inScr=x=>{for(;x;x=x.parentNode)if(x.dataset?.amScr)return 1;return 0;};
 export class GestureController{
-constructor(host,{now=()=>performance.now(),timers}={}){
-OA(this,{h:host,now,t:timers||G,taps:new Map(),sess:new Map(),els:new Set()});
+constructor(h,{now=()=>performance.now(),timers}={}){
+OA(this,{h,now,t:timers||G,taps:new Map(),sess:new Map(),els:new Set()});
 this.gc=e=>{if(this.sw(e)){e.stopPropagation?.();e.preventDefault?.();}};
-this.gp=e=>{if(e.pointerType!=="touch"||isNat(e.target,host.mount))this.g=0;};
-host.mount?.addEventListener?.("click",this.gc,!0);host.mount?.addEventListener?.("pointerdown",this.gp,!0);
+this.gp=e=>{if(e.pointerType!=="touch"||isNat(e.target,h.mount))this.g=0;};
+h.mount?.addEventListener?.("click",this.gc,!0);h.mount?.addEventListener?.("pointerdown",this.gp,!0);
 }
 sw(e){const g=this.g,p=pt(e);return g&&dist(g,p)<=48&&(e.detail!==0||p.x||p.y)&&(--g.n||(this.g=0),1);}
 sync(el,id,b){
@@ -41,12 +41,12 @@ click(e,id){
 if(e.__amTapHandled)return;
 const h=this.h,p=pt(e),prev=this.taps.get(id);
 if(e.type==="click"&&(this.sw(e)||e.target&&isNat(e.target,h.mount)))return;
-const tapH=h.bound(id,TAP),dtH=h.bound(id,DTAP);if(!tapH&&!dtH)return;
+const t=h.bound(id,TAP),d=h.bound(id,DTAP);if(!t&&!d)return;
 e.__amTapHandled=1;if(e.type==="click")e.stopPropagation?.();
-if(!dtH)return h.emitDirect(this.rec(TAP,id),e);
+if(!d)return h.emitDirect(this.rec(TAP,id),e);
 if(prev)this.clr(prev.timer);this.taps.delete(id);
 if(prev&&this.now()-prev.at<=300&&dist(prev,p)<=24){const[x,y]=h.local(id,p.x,p.y);return h.emitDirect(this.rec(DTAP,id,{arg0:x,arg2:y}),e);}
-const ep=h.epoch();this.taps.set(id,{...p,at:this.now(),timer:this.t.setTimeout(()=>{this.taps.delete(id);tapH&&h.epoch()===ep&&h.bound(id,TAP)===tapH&&h.emitDirect(this.rec(TAP,id),null);},300)});
+const ep=h.epoch();this.taps.set(id,{...p,at:this.now(),timer:this.t.setTimeout(()=>{this.taps.delete(id);t&&h.epoch()===ep&&h.bound(id,TAP)===t&&h.emitDirect(this.rec(TAP,id),null);},300)});
 }
 change(e,id,el){el.type==="checkbox"&&this.h.bound(id,TOGGLE)&&this.h.emitDirect(this.rec(TOGGLE,id,{arg1:+el.checked}),e);}
 input(e,id,el){el.amIme||e?.isComposing||!this.h.bound(id,TEXT)||(el.amRev=(el.amRev&~1)+2>>>0||2,this.h.emitDirect(this.rec(TEXT,id,{arg1:el.amRev,str:el.amOk=capUtf8(el.value||"")}),e));}
