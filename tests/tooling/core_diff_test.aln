@@ -147,7 +147,8 @@
 (def- copy-programs ((root str) (dir str)) (!fs-ro !exec !try)
   (let ((r (sh/exec-cmd
              (list "/bin/sh" "-c"
-               (cat "set -e; cd \"$1\"; mkdir -p \"$2/bench/verify\" \"$2/tools\"; cp Makefile \"$2\"; "
+               (cat "set -e; cd \"$1\"; mkdir -p \"$2/bench/verify\" \"$2/tools\" \"$2/lib/devtools\"; cp Makefile \"$2\"; "
+                 "cp lib/devtools/mod_path.aln \"$2/lib/devtools\"; "
                  "cp -R src \"$2\"; cp -R tools/opt tools/cli tools/xa_opt.aln \"$2/tools\"; "
                  "cp bench/verify/*.aln \"$2/bench/verify\"")
                "copy" root dir) "")))
@@ -246,13 +247,55 @@
                    (model-refused sec "an outside definition with two attributes"
                      (cat src "\n@[inline, reducible] def other := 1\n")))))))
 
+;; True when the gap check refuses the copied programs with new text in place of file. Restores the file.
+(def- refused-as (dir ps (file str) (new str)) -> bool (!fs !try)
+  (let* ((path (sh/path-join dir file)) (old (read-file path)) (_ (write-file path new))
+         (r (xa-try (lambda () (pins/gaps dir ps)))) (_ (write-file path old)))
+    (and (not (equal old new)) (not (eq (at r 0) 'ok)))))
+
+;; The same after text is added at the end of file.
+(def- refused-with (dir ps (file str) (text str)) -> bool (!fs !try)
+  (refused-as dir ps file (cat (read-file (sh/path-join dir file)) text)))
+
+;; The copied lookup with text added at the end of its module.
+(def- lookup-with (dir (text str)) -> str (!fs-ro !try)
+  (let ((src (s/trim (read-file (sh/path-join dir "lib/devtools/mod_path.aln"))))) (cat (sub src 0 (fx- (len src) 1)) text ")\n")))
+
+;; Gaps when a pinned optimizer definition calls the shared lookup, which no pin covers.
+(def- lookup-call-gaps (dir ps) -> str (!fs !try)
+  (let ((law (read-file (sh/path-join dir "tools/opt/xa_opt_laws_verify.aln"))))
+    (gaps-with dir ps "tools/opt/xa_opt_laws_verify.aln"
+      (swap law "(xao-trivial-term-p dropped shadow int-vars)" "(mp/locate dropped)"))))
+
+;; The shared lookup must be one plain module, and only the optimizer's core file may import it.
+(def- lookup-tests (dir ps) -> i64 (!io !fs !try)
+  (let ((lookup "lib/devtools/mod_path.aln") (def-text "\n(def xao-branch-class (e shadow int-vars) 'i64)\n"))
+    (fx+ (fx+ (fx+ (check "an import inside the lookup's module is refused"
+                     (refused-as dir ps lookup (lookup-with dir "\n(import str :as evil)")))
+                   (check "a module inside the lookup's module is refused"
+                     (refused-as dir ps lookup (lookup-with dir "\n(module nested (def sneaky (x) x))"))))
+              (fx+ (check "the lookup's import in a compiler file is refused"
+                     (refused-with dir ps "src/comp/xa_comp_o2.aln" "\n(import devtools.mod_path :as mp)\n"))
+                   (check "a pinned definition that calls the lookup is reported"
+                     (s/contains (lookup-call-gaps dir ps) "mp/locate: named by"))))
+         (fx+ (fx+ (check "a definition beside the lookup's module is refused" (refused-with dir ps lookup def-text))
+              (check "a second module in the lookup's file is refused"
+                (refused-with dir ps lookup (cat "\n(module xao" def-text ")\n"))))
+         (fx+ (check "the lookup's import in another optimizer file is refused"
+                (refused-with dir ps "tools/opt/xa_opt_guard.aln" "\n(import devtools.mod_path :as mp)\n"))
+              (check "another import in the optimizer's core file is refused"
+                (refused-with dir ps "tools/opt/xa_opt_core.aln" "\n(import devtools.mod_path)\n")))))))
+
 ;; Edits that leave every pinned definition in its place.
 (def- program-tests (root dir ps) (!io !fs !exec !try)
   (let* ((_ (copy-programs root dir)) (law (read-file (sh/path-join dir "tools/opt/xa_opt_laws_verify.aln")))
          (_ (write-file (sh/path-join dir "tools/opt/xa_opt_laws_next.aln") law))
          (_ (write-file (sh/path-join dir "src/xa_air_rt_w2_next.aln")
               (read-file (sh/path-join dir "src/xa_air_rt_w2_sb.aln")))))
-    (fx+ (fx+ (check "a copy of both programs has no gaps" (null (pins/gaps dir ps)))
+    (fx+ (fx+ (fx+ (check "a copy of both programs has no gaps" (null (pins/gaps dir ps)))
+                   (fx+ (check "the optimizer's list starts with the shared module lookup"
+                          (equal (car (pins/modules dir t)) "lib/devtools/mod_path.aln"))
+                        (lookup-tests dir ps)))
               (list-tests dir ps (read-file (sh/path-join dir "Makefile"))))
          (fx+ (fx+ (check "a second definition in a later module is reported"
                      (s/contains (late-gaps dir ps "(def xao-branch-class (e shadow int-vars) 'i64)")

@@ -405,15 +405,16 @@
         xa-umac-take-n xa-umac-top-macro-names xa-umac-total-fuel xa-umac-unflat-loop xa-xao-after-sep)))
 
   ;; Ordered source files of the optimizer or of the compiler. Both lists are literal addprefix assignments in the
-  ;; Makefile. An unrecognized form is an error.
+  ;; Makefile; the optimizer's starts with the shared module lookup. An unrecognized form is an error.
   (def modules ((root str) opt) -> (list str) (!fs-ro !try)
     (let* ((mk (source root "Makefile")) (pfx (if opt "tools/opt/xa_opt_" "src/"))
-           (start (cat "\n" (if opt "OPT" "COMPILER") "_MODULES := $(addprefix " pfx ","))
+           (lookup "lib/devtools/mod_path.aln")
+           (start (cat "\n" (if opt (cat "OPT_MODULES := " lookup " ") "COMPILER_MODULES := ") "$(addprefix " pfx ","))
            (i (string-find mk start 0)) (a (fx+ i (len start)))
            (b (string-find mk (if opt ") tools/xa_opt.aln\n" ")\n") a)))
       (if (or (fx< i 0) (fx< b 0) (not (assigned-once-p mk (if opt "OPT_MODULES" "COMPILER_MODULES"))))
         (error "Unrecognized module list in the Makefile")
-        (append (prefixed pfx (s/split-ws (sub mk a b)) nil) (if opt (list "tools/xa_opt.aln") nil)))))
+        (append (if opt (list lookup) nil) (append (prefixed pfx (s/split-ws (sub mk a b)) nil) (if opt (list "tools/xa_opt.aln") nil))))))
   ;; The file that Make compiles together with the compiler's assembly on macOS.
   (def- driver ((root str)) -> str (!fs-ro !try)
     (let* ((mk (source root "Makefile")) (start "\nCOMPILER_MAIN := ") (a (fx+ (string-find mk start 0) (len start))))
@@ -439,10 +440,24 @@
     (if (null xs) (reverse acc) (prefixed pfx (cdr xs) (cons (cat pfx (car xs)) acc))))
 
   ;; Files that define each name of one whole program, a file once per definition. The compiler takes the last
-  ;; definition of a name, whichever file it is in.
+  ;; definition of a name, whichever file it is in. The optimizer reaches the names of its one library module only as mp/NAME.
   (def- owners ((root str) (files (list str)) (m (map str (list str)))) -> (map str (list str)) (!fs-ro !try)
     (if (null files) m
-      (owners root (cdr files) (owned (forms (source root (car files))) (car files) nil m))))
+      (let* ((f (car files)) (fs (forms (source root f))))
+        (owners root (cdr files)
+          (cond
+            ((not (s/starts-with f "lib/")) (owned fs f nil m))
+            ;; A form beside the module would define global names. An import or a module inside it could hide others.
+            ((and (pairp fs) (null (cdr fs)) (pairp (car fs)) (equal (car (car fs)) 'module)
+                  (equal (nth 1 (car fs)) 'devtools.mod_path) (no-scope-form-p (cddr (car fs))))
+             (let ((q (owned fs f t (make-map)))) (qualified (map-keys q) q m)))
+            (t (error (cat "Not exactly one plain module devtools.mod_path: " f))))))))
+  ;; True when none of the forms is an import or a module.
+  (def- no-scope-form-p (fs) -> bool
+    (or (null fs) (and (pairp (car fs)) (not (member (car (car fs)) '(import module))) (no-scope-form-p (cdr fs)))))
+  ;; Add the names ks of a library module, with their files, under the optimizer's prefix for it.
+  (def- qualified ((ks (list str)) (from (map str (list str))) (m (map str (list str)))) -> (map str (list str))
+    (if (null ks) m (qualified (cdr ks) from (put m (cat "mp/" (car ks)) (get from (car ks))))))
   ;; Add the definitions of one file. Only forms that define exactly the name they show are allowed, plus the two macros
   ;; that the optimizer uses. Any other top-level form could hide a definition, so it is an error. This includes modules
   ;; and imports, under which a program could name a definition in another way.
@@ -460,10 +475,22 @@
           ;; The harness is one module per file.
           ((and harness (eq kind 'module)) (owned (cdr fs) path harness (owned (cddr f) path harness m)))
           ((and harness (member kind '(import export))) (owned (cdr fs) path harness m))
+          ;; The optimizer's one import: all names of the shared lookup get the prefix mp/, so it hides no definition.
+          ((and (equal path "tools/opt/xa_opt_core.aln") (equal f '(import devtools.mod_path :as mp))) (owned (cdr fs) path harness m))
           ;; The macOS driver has one struct, and so has the harness. All names that a struct generates are counted.
           ((and (eq kind 'struct) (symbolp (nth 1 f)) (or harness (s/starts-with path "tools/cli/")))
            (let ((n (str (nth 1 f)))) (owned (cdr fs) path harness (own-struct (cddr f) n path (own n path m)))))
+          ;; A module may have variant types. The type, its predicate and what each variant generates are counted.
+          ((and harness (eq kind 'data) (symbolp (nth 1 f)))
+           (let ((n (str (nth 1 f))))
+             (owned (cdr fs) path harness (own-variants (cddr f) path (own (cat n "-p") path (own n path m))))))
           (t (error (cat "Top-level form in " path " may hide a definition: " (s/trunc (format-sexp f) 80 "..."))))))))
+  ;; Add the constructor, predicate and readers of each variant.
+  (def- own-variants (vs (path str) (m (map str (list str)))) -> (map str (list str)) !try
+    (if (null vs) m
+      (let* ((v (car vs)) (n (if (pairp v) (car v) v)))
+        (if (symbolp n) (own-variants (cdr vs) path (own-struct (if (pairp v) (cdr v) nil) (str n) path (own (str n) path m)))
+          (error (cat "Unrecognized variant in " path))))))
   ;; Add the constructor, predicate, readers and updaters of a struct.
   (def- own-struct (fields (n str) (path str) (m (map str (list str)))) -> (map str (list str))
     (if (null fields) (own (cat "make-" n) path (own (cat n "-p") path m))
