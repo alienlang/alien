@@ -432,7 +432,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
     - In-broker loopback 64 B: **94.81M msg/s**:
       - **1.42x** vs Rust `-O3` (`66.87M msg/s`).
       - `0.98x` vs out-of-line C11 `-O3` (`96.91M msg/s`, Active WIP).
-      - `0.88x` vs inlined C11 in a [separate 100-round check](../bench/os_net/results.json) (Active WIP).
+      - `0.99x` vs inlined C11 in a [separate 300-round check](../bench/os_net/results.json) of the newer loop, and `0.93x` in 200 more rounds where C11 also copies inline (Active WIP).
     - Matched HTTP/1.1 12-header codec: **1.37M ops/s** (**11.37x** faster than Go `net/http`, **#1**).
     - Matched HTTP/1.1 zero-alloc response span parse: **3.92M ops/s** (**1.33x** faster than C11 `llhttp`, **#1**).
     - Matched HTTP/2 HPACK Huffman and 16 KiB DATA: **394.3k ops/s** (`1.36x` nghttp2). This ranked result predates the single-pass Huffman encoder.
@@ -1238,7 +1238,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     ns** vs C11 `620.64 ns` [**1.41x**] and Rust `984.48 ns` [**2.24x**], completing **9/9 `#1` vs C11 and
     9/9 `#1` vs Rust**). Remaining **WIP (optimization in progress)**: AlienNet 20,000-op batched 64 B
     loopback (`94.81M msg/s` = **1.42x** Rust `66.87M`, `0.98x` vs C11 `96.91M`,
-    `0.88x` with the C11 step inlined in a separate paired check), AlienFS 1 KiB replacement put
+    `0.99x` with the C11 step inlined in a separate paired check of the newer loop), AlienFS 1 KiB replacement put
     vs SQLite3, AlienFS hosted native ELF `.text` footprint targets
     (`footprint.{t0,t1,t1_enc}.{target_met,target_text_met}: false`), and Capstone quiet-window re-capture
     ([`bench/alien_os/capstone/results.json`](../bench/alien_os/capstone/results.json),

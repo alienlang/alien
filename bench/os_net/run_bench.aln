@@ -1143,10 +1143,26 @@
     (if (equal (get-or row "status" "") "ok") (mget-map row "metrics") (map))))
 
 ;; Fastest matched loopback rival b at one payload size, raised to Alien's own rate a (so not a win) unless the inlined-rival
-;; check shows Alien ahead of the inlined C11 and Rust steps at that size. Without that evidence the size stays unwon.
+;; check shows Alien ahead of the inlined C11 and Rust steps at that size and, at 64 B, of inlined C11 with an inline copy.
+;; Without that evidence, or once a later full run replaced the ranked rows ("newer"), the size stays unwon.
 (def- rival-with-inlined ((doc (map str any)) (size str) (a f64) (b f64)) -> f64
   (let ((v (find-row doc "verifications" "loopback_inlined_rival_steps")))
-    (if (or (f64> b a) (and (ahead-p (mget-f64 v (cat "paired_ratio_c11_" size)) 1.0) (ahead-p (mget-f64 v (cat "paired_ratio_rust_" size)) 1.0))) b a)))
+    (if (or (f64> b a) (and (not (equal (get-or v "ranked_rows" "") "newer"))
+                            (or (not (equal size "seg64")) (ahead-p (mget-f64 v "paired_ratio_c11_small_copy_inlined_seg64") 1.0))
+                            (ahead-p (mget-f64 v (cat "paired_ratio_c11_" size)) 1.0) (ahead-p (mget-f64 v (cat "paired_ratio_rust_" size)) 1.0))) b a)))
+
+;; Fixture for the inlined-rival rules: Alien at 3.0 vs a best matched rival at 2.0, with the given C11, Rust and inline-copy
+;; ratios and ranked_rows value, counts as a win at `size` exactly when `win`.
+(def- inlined-case-p ((size str) (c f64) (r f64) (cp f64) (rows str) (win bool)) -> bool
+  (let* ((v (put (put (put (put (put (map) "id" "loopback_inlined_rival_steps") (cat "paired_ratio_c11_" size) c)
+                           (cat "paired_ratio_rust_" size) r) "paired_ratio_c11_small_copy_inlined_seg64" cp) "ranked_rows" rows)))
+    (equal (ahead-p 3.0 (rival-with-inlined (put (map) "verifications" (vec v)) size 3.0 2.0)) win)))
+;; Fixture guard for --check: each inlined rival can withhold a win, the inline copy only at 64 B, and "newer" rows always do.
+(def- inlined-rules-ok-p () -> bool
+  (and (inlined-case-p "seg64" 1.1 1.1 1.1 "older" t) (inlined-case-p "seg64" 1.1 1.1 1.1 "same" t)
+       (inlined-case-p "seg64" 0.9 1.1 1.1 "same" nil) (inlined-case-p "seg64" 1.1 0.9 1.1 "same" nil)
+       (inlined-case-p "seg64" 1.1 1.1 0.9 "same" nil) (inlined-case-p "seg64" 1.1 1.1 1.1 "newer" nil)
+       (inlined-case-p "seg1220" 1.1 1.1 0.9 "same" t) (inlined-case-p "seg1220" 1.1 1.1 1.1 "newer" nil)))
 
 ;; Render all 4 SVGs directly from a decoded results.json document (honoring row status == "ok").
 (def- render-svgs-from-doc ((doc (map str any))) -> (vec str)
@@ -1524,11 +1540,18 @@
                 (fx= (mget-i64 (ok-row-metrics doc suite a) "stripped_bytes") (mget-i64 (ok-row-metrics doc "suite4_memory_and_size" b) "stripped_bytes")))))
     (and (same "suite2_http_codecs" "go_net_http" "go_net_http_proc") (same "suite1_packet_and_loopback" "c_loopback_v6" "c_loopback_v6_proc")
          (same "suite3_tls13_bio" "c_openssl3_bio_handshake" "c_openssl3_bio_proc"))))
+;; README note on how the ranked loopback rows relate in time to the inlined-rival rounds v: "older", "same" or "newer".
+(def- ranked-rows-note ((v (map str any))) -> str
+  (let ((x (get-or v "ranked_rows" nil)))
+    (cond ((equal x "older") " The ranked rows above predate this loop: host load slowed a rival below the 90% floor in every refresh attempt so far.")
+          ((equal x "same") "")
+          ((equal x "newer") " The ranked rows above come from a later full run, so these rounds count toward no win until they are repeated.")
+          (t (MISSING)))))
 ;; True iff only the two known verification entries exist, each with its compared rows measured.
 (def- verifs-known-p ((doc (map str any)) (vs (vec any)) (i i64)) -> bool
   (or (fx>= i (len vs))
       (let ((id (get-or (at vs i) "id" "")))
-        (and (or (equal id "loopback_inlined_rival_steps") (and (equal id "h2_single_pass_huffman") (row-ok-f64-p doc "suite2_http_codecs" "c_nghttp2" "" "ops_per_sec")))
+        (and (or (and (equal id "loopback_inlined_rival_steps") (not (equal (ranked-rows-note (at vs i)) (MISSING)))) (and (equal id "h2_single_pass_huffman") (row-ok-f64-p doc "suite2_http_codecs" "c_nghttp2" "" "ops_per_sec")))
              (verifs-known-p doc vs (fx+ i 1))))))
 
 ;; True iff each verification entry that counts slow rounds stays within its total number of rounds.
@@ -1747,14 +1770,14 @@
   (let* ((a (mget-map l sg)) (x (mget-map c sg)) (y (mget-map r sg)) (won (loopback-won-p doc sg)) (o "ops_per_sec")
          (one (lambda ((nm str) (b (map str any))) -> str (cat (verb a b "ops_per_sec") " " nm " at **" (ratio a b "ops_per_sec") "** median (**" (ratio b a "p50_us") "** p50)"))))
     (cat "  - **" size " vs matched rivals (" (if won "#1" "Active WIP") "):** Alien " (one "C11 `-O3`" x) " and " (one "Rust `-O3`" y)
-         (cond (won ".") ((and (wins-p a x o) (wins-p a y o)) (cat " but is not shown ahead of both inlined rival steps; " (wip) ".")) (t (cat "; " (wip) "."))))))
+         (cond (won ".") ((and (wins-p a x o) (wins-p a y o)) (cat " but is not shown ahead of every inlined rival; " (wip) ".")) (t (cat "; " (wip) "."))))))
 
 ;; Heading and score line.
 (def- head-lines ((doc (map str any)) (badge str)) -> (list str)
   (let* (
          (w64 (loopback-won-p doc "seg64")) (w12 (loopback-won-p doc "seg1220")))
     (list "## Latest Measured Results (`bench/os_net/results.json`)" ""
-          (cat "- Suites 1-3 score: " (if (equal badge "") (MISSING) badge) ". Loopback counts as won only when Alien beats both C11 and Rust, including their inlined steps, at both 64 B and 1,220 B"
+          (cat "- Suites 1-3 score: " (if (equal badge "") (MISSING) badge) ". Loopback counts as won only when Alien beats both C11 and Rust, including every inlined variant below, at both 64 B and 1,220 B"
                (cond ((and w64 w12) ".") (w12 (cat "; the 64 B row is " (wip) ".")) (w64 (cat "; the 1,220 B row is " (wip) ".")) (t (cat "; both rows are " (wip) ".")))) "")))
 
 ;; Suite 1 lines: 1a userspace ring, 1b loopback with ratios and the inlined-rival check, 1c sockets.
@@ -1769,19 +1792,24 @@
             (cat "- **1a. IPv4/TCP Userspace Ring on Dual-Stack Stacks (`userspace-ring`, " (role-of doc s1 "alien_os_net_dualstack_ring") ", " (shared-iters (cons a (ok-rings doc rings))) ", 3-round median):**")
             "  - **Alien `os.net_native_dualstack` + `os.net_tcp_srv` (zero-alloc affine wire-packet ring, live authority refresh, non-fragmented IPv4 src/dst IP + ports + RFC 5961 + RX payload copy + full 40 B IPv4+TCP ACK):**")
       (seg-lines "    " a "segment" "seg/s") (ring-lines doc "c_lwip_ring") (ring-lines doc "rust_smoltcp_ring")
-      (list (cat "- **1b. Provenance Loopback Ring (`in-broker-loopback`, " (role-of doc s1 "alien_os_net_loopback") ", identical general `key56` + `qb + plen <= 65536` steady-state fast path + payload copy across Alien, C11, and Rust, "
+      (list (cat "- **1b. Provenance Loopback Ring (`in-broker-loopback`, " (role-of doc s1 "alien_os_net_loopback") ", matched `key56` + `qb + plen <= 65536` steady-state fast path + payload copy across Alien, C11, and Rust; Alien also checks byte counter < 2^60, state bits 38 to 63 and for negative queue counts, "
                  (if (fx= (fxmod n 10) 0) (shared-iters (list l c r)) (MISSING)) " = " (fmt-commas (fx/ n 10)) " batches x 10 ops):**")
-            "  - **Alien `os.net_loopback` (`loopback-ring-step-req!` + payload copy):**")
+            "  - **Alien `os.net_loopback` (checked steady-state step + payload copy):**")
       (seg-lines "    " l "payload" "msg/s")
       (cons (cat "  - **C11 `-O3 -march=native` (`c_loopback_ring.c`, matched general fast path, " (stripped c) "):**") (seg-lines "    " c "payload" "msg/s"))
       (cons (cat "  - **Rust `-O3 -C target-cpu=native` (`rust_loopback_ring.rs`, matched general fast path, " (stripped r) "):**") (seg-lines "    " r "payload" "msg/s"))
       (list (loopback-line doc "64 B" "seg64" l c r) (loopback-line doc "1,220 B" "seg1220" l c r))
       (if (fx= (len v) 0) nil
         (list (cat "  - **Inlining caveat (`verifications` in [`results.json`](results.json), " (rounds-of v)
-                   " interleaved rounds at `" (mget-str v "commit") "`):** the published C11 and Rust steps are `noinline` / `#[inline(never)]`, while Alien's compiler inlines its step into the timed loop. With the C11 step inlined too, C11 reaches `"
+                   " interleaved rounds on `" (mget-str v "commit") "` plus the loopback change recorded with them):** the published C11 and Rust steps are `noinline` / `#[inline(never)]`, while Alien's compiler inlines its step into the timed loop. With the C11 step inlined too, C11 reaches `"
                    (let ((x (mget-f64 v "c11_inlined_seg64_ops_per_sec"))) (if (f64> x 0.0) (fmt1 (f64/ x 1000000.0)) (MISSING))) "M msg/s` at 64 B. In paired runs at 64 B Alien " (vs "paired_ratio_c11_seg64" "inlined C11")
                    " and " (vs "paired_ratio_rust_seg64" "inlined Rust") "; at 1,220 B it " (vs "paired_ratio_c11_seg1220" "inlined C11") " and " (vs "paired_ratio_rust_seg1220" "inlined Rust")
-                   ". `#1` at either size requires beating both inlined steps as well.")))
+                   ". `#1` at either size requires beating both inlined steps as well, and at 64 B also inlined C11 with an inline copy.")
+              (cat "  - **Published out-of-line steps in the same rounds:** at 64 B Alien " (vs "paired_ratio_c11_outline_seg64" "C11") " and " (vs "paired_ratio_rust_outline_seg64" "Rust")
+                   "; at 1,220 B it " (vs "paired_ratio_c11_outline_seg1220" "C11") " and " (vs "paired_ratio_rust_outline_seg1220" "Rust") "."
+                   " Alien's loop for payloads up to 64 B copies them inline, while C11 calls libc `memcpy`. In " (count-of v "small_copy_rounds" "separate rounds") " with two inline 32 B moves in C11 instead, at 64 B Alien "
+                   (vs "paired_ratio_c11_small_copy_outline_seg64" "the out-of-line C11 step") " and " (vs "paired_ratio_c11_small_copy_inlined_seg64" "the inlined one") "."
+                   (ranked-rows-note v))))
       (cons (cat "- **1c. OS-Kernel IPv6 `::1` Socket Reference (`os-kernel-socket`, " (role-of doc s1 "c_loopback_v6") ", C `-O3 -march=native`):**")
             (seg-lines "  " (ok-row-metrics doc s1 "c_loopback_v6") "round-trip" "ops/s"))
       (list ""))))
@@ -1937,6 +1965,7 @@
              (readme (sh/read-file-or (readme-path) ""))
              (why (readme-problem readme (render-readme-section doc (ranked-badge (at svgs 0)))))
              (errs (append (if (loopback-score-ok-p) nil (list "loopback ranking must require beating C11 and Rust at both 64 B and 1,220 B"))
+                           (if (inlined-rules-ok-p) nil (list "loopback ranking must count every inlined rival and no outdated rounds"))
                            (if (render-guard-ok-p) nil (list "README renderer fixtures failed")) (if (equal why "") nil (list why)))))
         (print-errs errs)
         (if (and (null stale) (null errs))
@@ -2016,11 +2045,11 @@
   (and (not (null rows)) (or (equal (get-or (car rows) "status" "") "error") (any-error-row-p (cdr rows)))))
 
 ;; One-off checks a full run keeps from the checked-in results.json: the inlined-rival loopback disclosure stays until it is
-;; re-measured, while the H2 encoder check describes the replaced H2 row and is dropped with its README line.
+;; re-measured (marked "newer", so that it counts toward no win), while the H2 encoder check describes the replaced H2 row and is dropped with its README line.
 (def- kept-verifications () -> (vec any) (!fs-ro !try)
   (let* ((p "bench/os_net/results.json") (doc (decode-json-map (sh/read-file-or p "")))
          (r (if (null doc) (map) (find-row doc "verifications" "loopback_inlined_rival_steps"))))
-    (if (fx= (len r) 0) (vec) (vec r))))
+    (if (fx= (len r) 0) (vec) (vec (put r "ranked_rows" "newer")))))
 
 ;; Run full benchmark suite, write results.json, and render 4 responsive SVGs.
 (def- run-full-bench () -> i64 (!io !fs !fs-ro !exec !try)

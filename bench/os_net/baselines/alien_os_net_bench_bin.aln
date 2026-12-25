@@ -340,32 +340,77 @@
            ((dst1 !u8-vec) (u8-vec-copy dst 0 src 0 plen)))
       (s1b-ring-warm st1 req src dst1 plen (fx- rem 1)))))
 
-;; Measured loop for Suite 1b with the batch layout of run_size in c_loopback_ring.c: 2,000 timed batches x 10 ops, batch
-;; start `a` in a local. Unlike the noinline C11/Rust steps, the compiler inlines loopback-ring-step-req! here. `state`
-;; packs (batch << 4) | ops-left; the last batch also checks delivered_bytes and the payload.
-(def- s1b-ring-meas ((st !i64-vec) (samps !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec)
-                     (state i64) (a i64)) -> !i64-vec !io
+;; Suite 1b delivery after a step: poison dst[0], copy the payload, check its first and last byte, then run the next op.
+(defmacro s1b-deliver (next st1 samps req src dst plen state a)
+  `(let* (((dst0# !u8-vec) (u8-vec-set ,dst 0 (fxxor (u8-vec-ref ,src 0) 255)))
+          ((dst1# !u8-vec) (u8-vec-copy dst0# 0 ,src 0 ,plen))
+          (last# (fx- ,plen 1)))
+     (if (or (not (fx= (u8-vec-ref dst1# last#) (u8-vec-ref ,src last#)))
+             (not (fx= (u8-vec-ref dst1# 0) (u8-vec-ref ,src 0))))
+       (s1b-ring-fail "s1b payload copy verification failed")
+       (,next ,st1 ,samps ,req ,src dst1# (fx- ,state 1) ,a))))
+
+;; Close a Suite 1b batch and start the next one in loop `next`. The last batch checks delivered_bytes and the payload.
+(defmacro s1b-batch (next st samps req src dst state a)
+  `(let* ((bidx# (fxshr ,state 4))
+          ((s1# !i64-vec) (i64-vec-set ,samps bidx# (fx- (sys-time-ns) ,a))))
+     (cond
+       ((fx< bidx# 1999) (,next ,st s1# ,req ,src ,dst (fx+ ,state 26) (sys-time-ns)))
+       ((or (not (fx= (i64-vec-ref ,st 6) (fx* 21000 (len ,src))))
+            (not (u8-vec-eq-range ,dst 0 ,src 0 (len ,src))))
+        (error "s1b delivered_bytes or payload verification mismatch"))
+       (t s1#))))
+
+;; One turn of a Suite 1b loop: evaluate `end` when the batch has no ops left, else run the inlined step and deliver.
+(defmacro s1b-turn (next end st samps req src dst plen state a)
+  `(if (fx= (fxand ,state 15) 0)
+     ,end
+     (lb/loopback-ring-step-or! st1# ,st ,req ,plen
+       (s1b-deliver ,next st1# ,samps ,req ,src ,dst ,plen ,state ,a)
+       (s1b-ring-slow ,st ,samps ,req ,src ,dst ,state ,a))))
+
+;; Abort the Suite 1b run. Self-recursive so that it stays an out-of-line tail call: an inline trap would keep
+;; s1b-ring-ops from getting its proven-writable copy.
+(def- s1b-ring-fail ((msg str)) -> !i64-vec
+  (if (fx< (len msg) 0) (s1b-ring-fail msg) (error msg)))
+
+;; Measured Suite 1b loops, with the batch layout of run_size in c_loopback_ring.c: 2,000 timed batches x 10 ops. The step
+;; is inlined, as in the inlined C11/Rust variants (the published C11/Rust steps are noinline). `state` packs
+;; (batch << 4) | ops-left and `a` is the batch start. This loop takes payloads up to 64 B: their copy is inline, so with
+;; the clock reads and every other call moved to tail calls the loop needs no per-op writability checks.
+(def- s1b-ring-ops ((st !i64-vec) (samps !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec)
+                    (state i64) (a i64)) -> !i64-vec !io
   (let ((plen (len src)))
-    (cond
-      ((or (fx< plen 1) (fx> plen 1600)) (error "s1b payload length out of range"))
-      ((fx= (fxand state 15) 0)
-       (let* ((bidx (fxshr state 4))
-              ((s1 !i64-vec) (i64-vec-set samps bidx (fx- (sys-time-ns) a))))
-         (cond
-           ((fx< bidx 1999) (s1b-ring-meas st s1 req src dst (fx+ state 26) (sys-time-ns)))
-           ((or (not (fx= (i64-vec-ref st 6) (fx* 21000 plen)))
-                (not (u8-vec-eq-range dst 0 src 0 plen)))
-            (error "s1b delivered_bytes or payload verification mismatch"))
-           (t s1))))
-      (t
-       (let* (((st1 !i64-vec) (lb/loopback-ring-step-req! st req plen))
-              ((dst0 !u8-vec) (u8-vec-set dst 0 (fxxor (u8-vec-ref src 0) 255)))
-              ((dst1 !u8-vec) (u8-vec-copy dst0 0 src 0 plen))
-              (last (fx- plen 1)))
-         (if (not (fx= (fxor (fxxor (u8-vec-ref dst1 last) (u8-vec-ref src last))
-                             (fxxor (u8-vec-ref dst1 0) (u8-vec-ref src 0))) 0))
-           (error "s1b payload copy verification failed")
-           (s1b-ring-meas st1 samps req src dst1 (fx- state 1) a)))))))
+    (if (or (fx< plen 1) (fx> plen 64) (not (fx= (len dst) 1600)))
+      (s1b-ring-fail "s1b payload or buffer length out of range")
+      (s1b-turn s1b-ring-ops (s1b-ring-batch st samps req src dst state a) st samps req src dst plen state a))))
+
+;; s1b-ring-ops for payloads over 64 B, whose copy is a call. It reads the clock in the loop.
+(def- s1b-ring-big ((st !i64-vec) (samps !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec)
+                    (state i64) (a i64)) -> !i64-vec !io
+  (let ((plen (len src)))
+    (if (or (fx< plen 1) (fx> plen 1600))
+      (s1b-ring-fail "s1b payload length out of range")
+      (s1b-turn s1b-ring-big (s1b-batch s1b-ring-big st samps req src dst state a) st samps req src dst plen state a))))
+
+;; Enter the Suite 1b loop for the payload size.
+(def- s1b-ring-go ((st !i64-vec) (samps !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec)
+                   (state i64) (a i64)) -> !i64-vec !io
+  (if (fx> (len src) 64)
+    (s1b-ring-big st samps req src dst state a)
+    (s1b-ring-ops st samps req src dst state a)))
+
+;; Suite 1b op whose ring is not in steady state: run the full checked step (cold admission or an error), then deliver.
+(def- s1b-ring-slow ((st !i64-vec) (samps !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec)
+                     (state i64) (a i64)) -> !i64-vec !io
+  (let* ((plen (len src))
+         ((st1 !i64-vec) (lb/loopback-ring-step-req! st req plen)))
+    (s1b-deliver s1b-ring-go st1 samps req src dst plen state a)))
+
+;; Out-of-line batch end for s1b-ring-ops.
+(def- s1b-ring-batch ((st !i64-vec) (samps !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec)
+                      (state i64) (a i64)) -> !i64-vec !io
+  (s1b-batch s1b-ring-ops st samps req src dst state a))
 
 ;; Benchmark Suite 1b for a given payload length (1,000 warmup + 20,000 measured = 2,000 x 10, matching C11/Rust 1-to-1).
 (def- bench-suite-1b-size ((d0 ds/DualStackState) (plen i64)) -> (map str any) !io
@@ -384,7 +429,7 @@
          ((st1 !i64-vec) (s1b-ring-warm (lb/loopback-ring-init br q 10 9 0 0) req src-v (u8-vec-make 1600 0) plen 1000))
          ((dst0 !u8-vec) (u8-vec-make 1600 0))
          (t0 (sys-time-ns))
-         ((sv !i64-vec) (s1b-ring-meas st1 sv0 req src-v dst0 10 (sys-time-ns)))
+         ((sv !i64-vec) (s1b-ring-go st1 sv0 req src-v dst0 10 (sys-time-ns)))
          (tot (fx- (sys-time-ns) t0)))
     (stats-map-batched (i64v->list sv 1999 nil) tot 2000 10 plen)))
 

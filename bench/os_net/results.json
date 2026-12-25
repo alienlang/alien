@@ -57,7 +57,7 @@
     {"exercised_features":["http_tls_client"],"id":"rust_reqwest_rustls","included_artifacts":["reqwest","rustls"],"io_boundary":"os-kernel-socket","metrics":{"probed_paths":["$HOME/.local/opt/reqwest","$HOME/.local/opt/os_net/reqwest","third_party/reqwest","bench/os_net/vendor/reqwest"],"reason":"reqwest+rustls not found (see tools/scripts/setup-deps.sh)"},"role":"standalone-process-only","status":"unavailable"}
   ],
   "verifications": [
-    {"c11_inlined_seg64_ops_per_sec":100781443.047,"commit":"37dc0bb5ad","id":"loopback_inlined_rival_steps","paired_ratio_c11_seg1220":1.058137,"paired_ratio_c11_seg64":0.880563,"paired_ratio_rust_seg1220":1.12031,"paired_ratio_rust_seg64":1.390792,"rounds":100},
+    {"c11_inlined_seg64_ops_per_sec":96720451.298,"commit":"f30143751c","id":"loopback_inlined_rival_steps","paired_ratio_c11_outline_seg1220":1.120168,"paired_ratio_c11_outline_seg64":1.103999,"paired_ratio_c11_seg1220":1.063713,"paired_ratio_c11_seg64":0.9925,"paired_ratio_c11_small_copy_inlined_seg64":0.925908,"paired_ratio_c11_small_copy_outline_seg64":1.023498,"paired_ratio_rust_outline_seg1220":1.168566,"paired_ratio_rust_outline_seg64":1.540145,"paired_ratio_rust_seg1220":1.125431,"paired_ratio_rust_seg64":1.488533,"ranked_rows":"older","rounds":300,"small_copy_rounds":200},
     {"alien_ops_per_sec":380727.247,"alien_p50_us":2.394,"alien_slow_rounds":64,"commit":"f9ffc57ee1","id":"h2_single_pass_huffman","paired_ops_ratio":1.376522,"paired_p50_ratio":1.387661,"rival_ops_per_sec":269392.704,"rival_p50_us":3.325,"rival_slow_rounds":78,"rounds":240}
   ]
 }

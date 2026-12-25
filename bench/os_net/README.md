@@ -20,7 +20,7 @@ Reproducible, apples-to-apples benchmark suite for AlienOS Networking v3 (`lib/o
 - Run the pure-Alien harness end-to-end (compiles Alien `-O2` binaries, Wasm32 + JS bridge bundles, and C/Rust/Go baselines, pins execution via `taskset -c ${ALIEN_BENCH_CPU:-0}`, runs fail-closed 3-round median measurements validating `ok_iters == iters` on every round, asserts `tx_pkts == 5301` on `lwIP` and `smoltcp` and exact full-packet SHA-256 + `wire_hdr` + `tag` `--verify-vec` parity on QUIC without overwriting outputs on any comparator error, probes every native binary uniformly via `smaps_probe`, writes [`results.json`](results.json) atomically, and renders the four responsive Light/Dark SVGs):
   - `build/alien-run --lib-dir lib bench/os_net/run_bench.aln`
   - Or via Make: `make bench-aliennet`
-- Publish a refresh from the first full run in which every ranked rival reaches at least 90% of its previously recorded throughput, never judging by Alien's own numbers. This rejects runs where host load slows a rival and inflates Alien's ratio. The current results are the 8th consecutive run under this rule. A full run keeps the inlined-loopback entry of `verifications` and drops the HTTP/2 codec check.
+- Publish a refresh from the first full run in which every ranked rival reaches at least 90% of its previously recorded throughput, never judging by Alien's own numbers. This rejects runs where host load slows a rival and inflates Alien's ratio. The current results are the 8th consecutive run under this rule. A later series of 32 runs, made for the current loopback loop on a loaded shared host, was rejected in full. A full run keeps the inlined-loopback entry of `verifications`, but that entry counts toward no win until its paired rounds are repeated. It drops the HTTP/2 codec check.
 - The results section below and the SVGs are rendered from [`results.json`](results.json). Regenerate them with `--render-charts`. Verify that both match it byte for byte with:
   - `build/alien-run --lib-dir lib bench/os_net/run_bench.aln --check`
 - All Alien binaries compile with `build/alien -O2` keeping every `os.net_access`, `K17`, RFC 5961, HPACK, QPACK, TLS 1.3, and QUIC v1 check active. Alien ELFs are already emitted stripped (`strip_noop: true`, so `unstripped_bytes == stripped_bytes`).
@@ -33,7 +33,7 @@ Every row in [`results.json`](results.json) declares `id`, `status`, `role`, `io
 
 - **Matched ranked pairs across Suites 1-3:** Only workloads performing equivalent operations are ranked head-to-head:
   - Suite 1a IPv4/TCP userspace ring on dual-stack stacks (`alien_os_net_dualstack_ring` vs `c_lwip_ring` [`lwIP 2.2.0` `NO_SYS=1` custom `pbuf` + RX payload copy + `tcp_ack_now`, `tx_pkts = 5301` asserted] and `rust_smoltcp_ring` [`smoltcp 0.12.0` with `set_ack_delay(None)`, `tx_pkts = 5301` asserted]): all three execute 40+payload B IPv4+TCP RX delivery, non-fragmented IPv4 + src/dst IP + port + sequence/window validation, RX payload copy/consume, and exact 1-ACK-per-segment wire emission (`5301` TX packets = 1 SYN-ACK + 5,300 segments; Alien refreshes live authority per segment on a pre-accepted `WireRing` slot while lwIP/smoltcp also perform PCB/socket lookup inside `ip4_input`/`iface.poll`).
-  - Suite 1b in-broker provenance loopback ring (`alien_os_net_loopback` vs matched `c_loopback_ring` and `rust_loopback_ring`): all three time the identical steady-state `key56` fast path (verifying steady-state provenance fixed point, 64 KiB queue bound, 56-bit identity key, timestamp range, and 64 B / 1,220 B payload copy, with cold fallback to full lease/NS7/NS8/`os_acc_hwm_recv` admission; timed fixtures use zero leases and fixed-point provenance).
+  - Suite 1b in-broker provenance loopback ring (`alien_os_net_loopback` vs matched `c_loopback_ring` and `rust_loopback_ring`): all three time a matched steady-state `key56` fast path (verifying steady-state provenance fixed point, 64 KiB queue bound, 56-bit identity key, timestamp range, and 64 B / 1,220 B payload copy, with cold fallback to full lease/NS7/NS8/`os_acc_hwm_recv` admission; timed fixtures use zero leases and fixed-point provenance). Alien also bounds the delivered-byte counter below 2^60 and rejects upper state bits (38 to 63) and negative queue counts on that path; C11 and Rust do not.
   - Suite 2 HTTP/1.1 12-header allocating codec (`alien_os_net_http1_codec` vs `go_net_http`).
   - Suite 2 HTTP/1.1 12-header zero-alloc response span parser (`alien_os_net_http1_span_parse` vs `c_llhttp`, compact `<= 8,449 B` / `vl <= 4,095 B` packed spans with exact fallback to the unpacked RFC 9110 reference parser on special headers).
   - Suite 2 HTTP/2 12-header HPACK Huffman + 16 KiB DATA codec (`alien_os_net_h2` vs `c_nghttp2`, poisoning and verifying decoded output bytes every iteration plus full 16 KiB comparison).
@@ -52,7 +52,7 @@ Every row in [`results.json`](results.json) declares `id`, `status`, `role`, `io
 
 ## Latest Measured Results (`bench/os_net/results.json`)
 
-- Suites 1-3 score: 6/7 Ranked #1. Loopback counts as won only when Alien beats both C11 and Rust, including their inlined steps, at both 64 B and 1,220 B; the 64 B row is `Active WIP (optimization in progress)`.
+- Suites 1-3 score: 6/7 Ranked #1. Loopback counts as won only when Alien beats both C11 and Rust, including every inlined variant below, at both 64 B and 1,220 B; the 64 B row is `Active WIP (optimization in progress)`.
 
 ### Suite 1: L2/L3 + TCP/IP Packet Throughput & Loopback
 
@@ -62,8 +62,8 @@ Every row in [`results.json`](results.json) declares `id`, `status`, `role`, `io
     - 1,220 B segment: `10.09M seg/s` (p50 `0.060 us`, p95 `0.071 us`, p99 `0.100 us`, `11,744.7 MiB/s`)
   - `c_lwip_ring`: `[SKIP]` (`unavailable`)
   - `rust_smoltcp_ring`: `[SKIP]` (`unavailable`)
-- **1b. Provenance Loopback Ring (`in-broker-loopback`, `ranked-loopback`, identical general `key56` + `qb + plen <= 65536` steady-state fast path + payload copy across Alien, C11, and Rust, `ok_iters = 20000/20000` = 2,000 batches x 10 ops):**
-  - **Alien `os.net_loopback` (`loopback-ring-step-req!` + payload copy):**
+- **1b. Provenance Loopback Ring (`in-broker-loopback`, `ranked-loopback`, matched `key56` + `qb + plen <= 65536` steady-state fast path + payload copy across Alien, C11, and Rust; Alien also checks byte counter < 2^60, state bits 38 to 63 and for negative queue counts, `ok_iters = 20000/20000` = 2,000 batches x 10 ops):**
+  - **Alien `os.net_loopback` (checked steady-state step + payload copy):**
     - 64 B payload: `94.81M msg/s` (p50 `0.007 us`, p95 `0.008 us`, p99 `0.008 us`, `5,786.5 MiB/s`)
     - 1,220 B payload: `51.47M msg/s` (p50 `0.015 us`, p95 `0.016 us`, p99 `0.018 us`, `59,879.8 MiB/s`)
   - **C11 `-O3 -march=native` (`c_loopback_ring.c`, matched general fast path, stripped `14.7 KiB`):**
@@ -74,7 +74,8 @@ Every row in [`results.json`](results.json) declares `id`, `status`, `role`, `io
     - 1,220 B payload: `45.85M msg/s` (p50 `0.018 us`, p95 `0.018 us`, p99 `0.018 us`, `53,347.9 MiB/s`)
   - **64 B vs matched rivals (Active WIP):** Alien trails C11 `-O3` at **0.98x** median (**1.00x** p50) and beats Rust `-O3` at **1.42x** median (**1.57x** p50); `Active WIP (optimization in progress)`.
   - **1,220 B vs matched rivals (#1):** Alien beats C11 `-O3` at **1.10x** median (**1.20x** p50) and beats Rust `-O3` at **1.12x** median (**1.20x** p50).
-  - **Inlining caveat (`verifications` in [`results.json`](results.json), 100 interleaved rounds at `37dc0bb5ad`):** the published C11 and Rust steps are `noinline` / `#[inline(never)]`, while Alien's compiler inlines its step into the timed loop. With the C11 step inlined too, C11 reaches `100.8M msg/s` at 64 B. In paired runs at 64 B Alien trails inlined C11 at `0.88x` and beats inlined Rust at `1.39x`; at 1,220 B it beats inlined C11 at `1.06x` and beats inlined Rust at `1.12x`. `#1` at either size requires beating both inlined steps as well.
+  - **Inlining caveat (`verifications` in [`results.json`](results.json), 300 interleaved rounds on `f30143751c` plus the loopback change recorded with them):** the published C11 and Rust steps are `noinline` / `#[inline(never)]`, while Alien's compiler inlines its step into the timed loop. With the C11 step inlined too, C11 reaches `96.7M msg/s` at 64 B. In paired runs at 64 B Alien trails inlined C11 at `0.99x` and beats inlined Rust at `1.49x`; at 1,220 B it beats inlined C11 at `1.06x` and beats inlined Rust at `1.13x`. `#1` at either size requires beating both inlined steps as well, and at 64 B also inlined C11 with an inline copy.
+  - **Published out-of-line steps in the same rounds:** at 64 B Alien beats C11 at `1.10x` and beats Rust at `1.54x`; at 1,220 B it beats C11 at `1.12x` and beats Rust at `1.17x`. Alien's loop for payloads up to 64 B copies them inline, while C11 calls libc `memcpy`. In 200 separate rounds with two inline 32 B moves in C11 instead, at 64 B Alien beats the out-of-line C11 step at `1.02x` and trails the inlined one at `0.93x`. The ranked rows above predate this loop: host load slowed a rival below the 90% floor in every refresh attempt so far.
 - **1c. OS-Kernel IPv6 `::1` Socket Reference (`os-kernel-socket`, `standalone-process-only`, C `-O3 -march=native`):**
   - 64 B round-trip: `207.4k ops/s` (p50 `4.376 us`, p95 `6.200 us`, p99 `8.853 us`, `25.3 MiB/s`)
   - 1,220 B round-trip: `188.9k ops/s` (p50 `4.697 us`, p95 `7.220 us`, p99 `11.036 us`, `439.6 MiB/s`)
