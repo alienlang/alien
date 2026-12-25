@@ -344,71 +344,109 @@
           (witness-bytes b q q names (cons (framed callee) (cons (framed (sub b start p)) acc))))
         (witness-bytes b q start names acc)))))
 
-;; Linked guard witnesses for reviewed LLVM -Oz -flto code shapes. Each entry
-;; holds (tuple clang21-sha clang23-sha), and bodies() requires ONE coherent
-;; toolchain column to match every witnessed function (no mixed-version blends).
-;; Re-audit changed instructions before updating any compiler/core witness.
-;; Both lay_fill columns cover the am_codec leaf link: locals and byte reloads move; the depth guard, self call
-;; and stack bound do not.
-(def- linked-witnesses ((dev bool)) -> (map str (tuple str str))
+;; A shape that every reviewed toolchain emits identically.
+(def- every-column ((sha str)) -> (list str)
+  (list sha sha sha sha))
+
+;; Linked guard witnesses for reviewed LLVM -Oz -flto code shapes, one digest per
+;; toolchain column: Clang 17.0.0 (Swift 6.1), 18.1.3 (Ubuntu 24.04), 21.1, 23.1.3.
+;; bodies() requires ONE coherent column to match every witnessed function (no
+;; mixed-version blends). Re-audit changed instructions before updating any
+;; compiler/core witness. Across columns, locals, block nesting and byte reloads
+;; move; the depth guard, the depth + 1 self calls and the stack bound do not.
+(def- mode-witnesses ((dev bool)) -> (map str (list str))
   (if dev
-    (map "conf_val" (tuple "4bdc5ed96d5274a159ad1970d338cb14a56ad8dd893af463f6881800cc554349"
-                           "4bdc5ed96d5274a159ad1970d338cb14a56ad8dd893af463f6881800cc554349")
-         "dec_direct" (tuple "617eaec3867a4b7d72ae4a76e286d3f29e66211627dd21c22df0e9bec2e692eb"
-                             "9904e84b37e29281ce5493650218e61e97280904b380d13ae04081de365c3694")
-         "dec_generic" (tuple "d5c646e93bb14992ed4dada55aa4fe1f7e7f29bd6f31443dbd8c7d1ed1b494e9"
-                              "d8226b281a46449462e85b6d330db410c457685f5e9ccec0a7964ab31329a50a")
-         "enc_val" (tuple "4fc67632ca3e0bf217c13e0946f65ba6b28de1f075e81560d9f62444036509a4"
-                          "3e0eebf3bb0fa9bea373739272f69abf31b7f0d3216f8376ed5d210c06a182ba")
-         "finish_turn" (tuple "b18ee115ff6eca61ee2a42f0162ed4caa0b6146f5b605896653a7a0971684b84"
-                              "b18ee115ff6eca61ee2a42f0162ed4caa0b6146f5b605896653a7a0971684b84")
-         "lay_assign_h" (tuple "1bb1434681b87a0fc9cfa4577243a5ccf09e203cc02908bbd82a88ef50377c6a"
-                               "03c12023c7beba0ec54fea7b657a91450005d04e8f2c0518e87a3cbf3d8bba7a")
-         "lay_assign_w" (tuple "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8"
-                               "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8")
-         "lay_fill" (tuple "6dd302a5d35b1fa465cd7e68f5a9eefd6e89cc026a45a9145efc73fdc89b201f"
-                           "508cfc10858a729fefb7c4dd5bc51a72769702cf0c5f73afee572fc4ab61ef38")
-         "lay_intrinsic" (tuple "b388c85e8134e033890b6b23c120690de7d7b54f7888dd0a1f1ae2787466ca13"
-                                "90493643d46bb2b43dd709bf21234d524eb5d19cb99664b7af2050e982242171")
-         "mig_synth_default" (tuple "c12794bdb9fca09f39df3649852bafd79c924d980d31a517bbfde33df1e0a8df"
-                                    "e4163e15c96445db05835ef2c9f3d94a8a6ebd490d2bbc2735836e5a708e3545")
-         "mig_val" (tuple "f47d957ad6d17ccda87a292383bbb139075743414c3a428f78d95efdd02d7f26"
-                          "03c51cc61c36442af1c38ac3bd40051eb569176cc9f9626d34ba1511910e903d")
-         "rec_postorder_from" (tuple "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e"
-                                     "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e")
-         "rec_preorder_from" (tuple "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df"
-                                    "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df")
-         "val_eq_rec" (tuple "7b9086552d4d653840ba4ddf933d0b3583cd7c8218967db37a155d3f0ec5e3c0"
-                             "437ae9e78d2f32f01b8b11dd113174a742dd27c15de9592a8ab4bbe28bcd4391"))
-    (map "conf_val" (tuple "0141c406b79aa59451066b73cba9423b8ed7eeea370c05b2bf3545dff7052fe5"
-                           "0141c406b79aa59451066b73cba9423b8ed7eeea370c05b2bf3545dff7052fe5")
-         "finish_turn" (tuple "1d368f8af71cc6c4a4a78bbe349231168c7e3f2751399c2d5650ca4d98ea4c39"
-                              "1d368f8af71cc6c4a4a78bbe349231168c7e3f2751399c2d5650ca4d98ea4c39")
-         "lay_assign_h" (tuple "1bb1434681b87a0fc9cfa4577243a5ccf09e203cc02908bbd82a88ef50377c6a"
-                               "03c12023c7beba0ec54fea7b657a91450005d04e8f2c0518e87a3cbf3d8bba7a")
-         "lay_assign_w" (tuple "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8"
-                               "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8")
-         "lay_fill" (tuple "d7f0a52aa117cdc0e43134b38c42ed72662a8d26ce9f68a8697a2b21a1b9a9fd"
-                           "7fae0004f110aed8e7260a9a83622a5e8faeeb3a522703c8b5c5079b80f0fdb2")
-         "lay_intrinsic" (tuple "b388c85e8134e033890b6b23c120690de7d7b54f7888dd0a1f1ae2787466ca13"
-                                "90493643d46bb2b43dd709bf21234d524eb5d19cb99664b7af2050e982242171")
-         "rec_postorder_from" (tuple "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e"
-                                     "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e")
-         "rec_preorder_from" (tuple "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df"
-                                    "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df")
-         "val_eq_rec" (tuple "7b9086552d4d653840ba4ddf933d0b3583cd7c8218967db37a155d3f0ec5e3c0"
-                             "437ae9e78d2f32f01b8b11dd113174a742dd27c15de9592a8ab4bbe28bcd4391"))))
+    (map "conf_val"
+         (list "4bdc5ed96d5274a159ad1970d338cb14a56ad8dd893af463f6881800cc554349"
+               "651e37fc2f05dee968bdffb2c4e499e98b3dee3706b4eb1be907c4cc14f58824"
+               "4bdc5ed96d5274a159ad1970d338cb14a56ad8dd893af463f6881800cc554349"
+               "4bdc5ed96d5274a159ad1970d338cb14a56ad8dd893af463f6881800cc554349")
+         "dec_direct"
+         (list "617eaec3867a4b7d72ae4a76e286d3f29e66211627dd21c22df0e9bec2e692eb"
+               "eeca6bd38605d7ae8ddd962a4342dadf9025d9fafa5fcbf44750018dded2b7cf"
+               "617eaec3867a4b7d72ae4a76e286d3f29e66211627dd21c22df0e9bec2e692eb"
+               "9904e84b37e29281ce5493650218e61e97280904b380d13ae04081de365c3694")
+         "dec_generic"
+         (list "5e5e1d1b43981a8e62dd27bf9d5c77bacd200035e17337f014bf3a2cbdba637c"
+               "14a8e20323f68d1f97420f51a500fafb2dd59e24d50c42e55f2f79fdf991678b"
+               "d5c646e93bb14992ed4dada55aa4fe1f7e7f29bd6f31443dbd8c7d1ed1b494e9"
+               "d8226b281a46449462e85b6d330db410c457685f5e9ccec0a7964ab31329a50a")
+         "enc_val"
+         (list "4fc67632ca3e0bf217c13e0946f65ba6b28de1f075e81560d9f62444036509a4"
+               "66d485ece7c69f2e4181b5b133c9302b1d3bd5966a63f39e05f8c578363deab0"
+               "4fc67632ca3e0bf217c13e0946f65ba6b28de1f075e81560d9f62444036509a4"
+               "3e0eebf3bb0fa9bea373739272f69abf31b7f0d3216f8376ed5d210c06a182ba")
+         "finish_turn" (every-column "b18ee115ff6eca61ee2a42f0162ed4caa0b6146f5b605896653a7a0971684b84")
+         "lay_fill"
+         (list "4e0829fed6bfe68f0afbe1a2a9a8789a92ace299bd4f3052afc0e40eedd7269f"
+               "7f2bac081cf56000cc11a9ed36362096dafe9c4c70616af010014bf5f2a98d98"
+               "6dd302a5d35b1fa465cd7e68f5a9eefd6e89cc026a45a9145efc73fdc89b201f"
+               "508cfc10858a729fefb7c4dd5bc51a72769702cf0c5f73afee572fc4ab61ef38")
+         "mig_synth_default"
+         (list "88201117c5cb537524d5678022663cf164b20792cc2d6776202b906a52d7b2a4"
+               "21aac13387e9c180ac4c622e7a02f68a3fc83c9dbb407694e437562f55e64297"
+               "c12794bdb9fca09f39df3649852bafd79c924d980d31a517bbfde33df1e0a8df"
+               "e4163e15c96445db05835ef2c9f3d94a8a6ebd490d2bbc2735836e5a708e3545")
+         "mig_val"
+         (list "18370ba959ddb2696bf3c616b6d012e0509367168f20ad9f1e4cac662a5208f3"
+               "701dc43bf1cba791e1bc4a3949c556a1f54536526b9b997041b1144e371f529d"
+               "f47d957ad6d17ccda87a292383bbb139075743414c3a428f78d95efdd02d7f26"
+               "03c51cc61c36442af1c38ac3bd40051eb569176cc9f9626d34ba1511910e903d"))
+    (map "conf_val"
+         (list "878eee42829c765fe919db151ac86a5087fb87027b79469dfbef28bac6277d28"
+               "5f784cae7e937ec979cb544d8d35e1a6baa57cd8e15a11c5508e3250bf3db4cc"
+               "0141c406b79aa59451066b73cba9423b8ed7eeea370c05b2bf3545dff7052fe5"
+               "0141c406b79aa59451066b73cba9423b8ed7eeea370c05b2bf3545dff7052fe5")
+         "finish_turn" (every-column "1d368f8af71cc6c4a4a78bbe349231168c7e3f2751399c2d5650ca4d98ea4c39")
+         "lay_fill"
+         (list "e8fe8dfc04dc594b6d746a548fbd1afc7c55507cf576839e0b41c83fc032b64e"
+               "753ede566915cf2c4f6fd6565eda6fc5fcee63cfa739363028bb8b565f1c1646"
+               "d7f0a52aa117cdc0e43134b38c42ed72662a8d26ce9f68a8697a2b21a1b9a9fd"
+               "7fae0004f110aed8e7260a9a83622a5e8faeeb3a522703c8b5c5079b80f0fdb2"))))
+
+;; Functions with the same linked shape in Dev and release, added to the mode's own.
+(def- linked-witnesses ((dev bool)) -> (map str (list str))
+  (map-merge (mode-witnesses dev)
+    (map "lay_assign_h"
+         (list "c34a6cf2d983fa6131ddceb67e3385755b08f766cc1ef46b8da0c66615cf2971"
+               "e303245c5ef53ba7115ba3da9fa84d17acfda9bc975c7755fd47dfbd6cb1241e"
+               "1bb1434681b87a0fc9cfa4577243a5ccf09e203cc02908bbd82a88ef50377c6a"
+               "03c12023c7beba0ec54fea7b657a91450005d04e8f2c0518e87a3cbf3d8bba7a")
+         "lay_assign_w"
+         (list "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8"
+               "ca70246765afc2a766a6136adc85fd00f56d44b7241b33407986ba86d06d566c"
+               "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8"
+               "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8")
+         "lay_intrinsic"
+         (list "69b1185d4d0b554354748adeed0acaf01265651bcb58bbbf8606c6dcf58b113a"
+               "e42fb1af631f1dc1fc6eb1dddc5cabcdd49282888ed210ef62cab1ecda2c1a4a"
+               "b388c85e8134e033890b6b23c120690de7d7b54f7888dd0a1f1ae2787466ca13"
+               "90493643d46bb2b43dd709bf21234d524eb5d19cb99664b7af2050e982242171")
+         "rec_postorder_from" (every-column "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e")
+         "rec_preorder_from"
+         (list "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df"
+               "824f59779981459a587bab4f21f40eb3f70f90bbd87ca00272a9260f9e730ecf"
+               "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df"
+               "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df")
+         "val_eq_rec"
+         (list "f1b5f1443faaf62ef4ba79ecd9f4dc9d6f4746209d91ca71c541d3e0d1204adb"
+               "d6cffbc9176884941dd5766751947e3776a20b0e606b72683cd73f1c61341386"
+               "7b9086552d4d653840ba4ddf933d0b3583cd7c8218967db37a155d3f0ec5e3c0"
+               "437ae9e78d2f32f01b8b11dd113174a742dd27c15de9592a8ab4bbe28bcd4391"))))
+
+;; Bit i is set when column i holds this digest.
+(def- witness-columns ((got str) (exp (list str)) (bit i64) (mask i64)) -> i64
+  (if (null exp) mask
+    (witness-columns got (cdr exp) (* bit 2) (if (equal got (car exp)) (+ mask bit) mask))))
 
 ;; Bind each bounded edge to verified linked instructions under one coherent
-;; toolchain mask (bit 0 = Clang 21, bit 1 = Clang 23.1.3; rejects any blend).
-(def- check-witness ((proofs (map str (tuple str str))) (left (map str (tuple str str)))
+;; toolchain mask (one bit per witness column; rejects any blend).
+(def- check-witness ((proofs (map str (list str))) (left (map str (list str)))
                      (tmask i64) (name str) (b str) (entry i64)
-                     (names (map i64 str))) -> (tuple (map str (tuple str str)) i64)
+                     (names (map i64 str))) -> (tuple (map str (list str)) i64)
   (if (not (has proofs name)) (tuple left tmask)
     (let* ((got (s/bytes-to-hex (sha256 (witness-bytes b entry 0 names nil))))
-           (exp (get proofs name))
-           (hit (+ (if (equal got (at exp 0)) 1 0) (if (equal got (at exp 1)) 2 0)))
-           (nmask (fxand tmask hit)))
+           (nmask (fxand tmask (witness-columns got (get proofs name) 1 0))))
       (need (has left name) (cat "duplicate recursion witness: " name))
       (need (not (= nmask 0)) (cat "changed linked recursion witness: " name))
       (tuple (del left name) nmask))))
@@ -416,7 +454,7 @@
 ;; Record each frame and its linked edges; consume each proof exactly once.
 (def- bodies ((code str) (p i64) (n i64) (types (vec (tuple str str))) (ft (vec i64))
               (table (list i64)) (out (list (tuple i64 (list i64)))) (names (map i64 str))
-              (proofs (map str (tuple str str))) (left (map str (tuple str str)))
+              (proofs (map str (list str))) (left (map str (list str)))
               (tmask i64)) -> (vec (tuple i64 (list i64)))
   (if (= n 0)
     (progn
@@ -536,7 +574,7 @@
     (need (and (= (at nf 0) (at nc 0)) (= (at ft 1) (len funcs))) "function/code count mismatch")
     (check-exports ex (at ne 1) (at ne 0) (expected-exports dev) nil sig fn-types)
     (let* ((proofs (linked-witnesses dev))
-           (linked (bodies code (at nc 1) (at nc 0) sig fn-types table nil names proofs proofs 3))
+           (linked (bodies code (at nc 1) (at nc 0) sig fn-types table nil names proofs proofs 15))
            (graph (if (has-name (map-keys names) names "lay_fill_children")
                     (collapse-fill linked names)
                     linked))
