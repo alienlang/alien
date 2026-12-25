@@ -2,19 +2,23 @@
 ;;;   1. ext/ml/rt_recsys_e2e_cuda.h: RsApi dependency selection and symbol ranges, cuBLASLt
 ;;;      column-major GEMM layout geometry planning, and 96-byte RsHeuristic selection.
 ;;;   2. ext/ml/alien_recsys_e2e.c: host-endian & run-config validation (exact base precedence),
-;;;      path/hardlink aliasing detection (with zero-stat string shortcut), and complete
-;;;      telemetry JSON report formatting.
+;;;      path/hardlink aliasing detection (with zero-stat string shortcut), report meta and
+;;;      19-slot numeric staging packing, and complete telemetry JSON report formatting.
 ;;;
 ;;; Linked ONLY into alien-recsys-e2e (zero unused c7b_interact_* symbols).
 ;;; Compiled standalone via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
-;;; --verify-ir --visibility hidden): 6 live GLOBAL HIDDEN c7b_rs_* exports, 0 UND, 0 relocs.
+;;; --verify-ir --visibility hidden): 8 live GLOBAL HIDDEN c7b_rs_* exports, 0 UND, 0 relocs.
 
-;; Shared flat C-ABI struct layout (C7bGemmPlan matches uint64_t[8] in ext/ml/rt_recsys_e2e_cuda.h).
+;; Shared flat C-ABI struct layouts (C7bGemmPlan matches uint64_t[8] in ext/ml/rt_recsys_e2e_cuda.h; C7bReportMeta
+;; matches the 56 B meta block read by rs_as_report_stats in ext/ml/kernels/rt_recsys_math_leaves.aln).
 (def xa-c7b-rs-layout-src ()
   '(
     ;; cuBLASLt column-major GEMM layout plan for c7b_rs_gemm_layout_plan (64 B, 8 x i64).
     (struct-layout C7bGemmPlan
-      (op_a i64) (op_b i64) (ar i64) (ac i64) (br i64) (bc i64) (cr i64) (cc i64))))
+      (op_a i64) (op_b i64) (ar i64) (ac i64) (br i64) (bc i64) (cr i64) (cc i64))
+    ;; Report meta for c7b_rs_report_pack_meta (56 B): 3 raw f64 bit patterns (ms), then 4 x u64.
+    (struct-layout C7bReportMeta
+      (start i64) (wall i64) (cpu i64) (steps i64) (batch i64) (gpus i64) (bytes i64))))
 
 ;; Private overflow-safe integer helpers and decimal/JSON slot formatters.
 (def xa-c7b-rs-util-src ()
@@ -164,6 +168,45 @@
       (if (= stat_ok 0) (return 0))
       (if (and (= a_dev b_dev) (= a_ino b_ino)) (return 1))
       (return 0))))
+
+;; RecSys E2E report staging: mixed f64/u64 meta block and the 19-slot f64 array behind the JSON number slots.
+(def xa-c7b-rs-report-src ()
+  '(
+    ;; Packs times[0..24) = raw f64 bits [start, wall, cpu] and four counters into C7bReportMeta (56 B).
+    ;; Returns 1, or 0 with out untouched when a length is wrong, steps/batch/gpus is not a u32, or bytes is
+    ;; outside [0, 2^59) (the range rs_as_report_stats reads without loss).
+    (def c7b_rs_report_pack_meta ((times (slice u8)) (steps i64) (batch i64) (gpus i64) (bytes i64)
+                                  (out (slice u8 mut))) -> i64
+      (if (or (slice-null? times) (slice-null? out)
+              (!= (len times) 24) (!= (len out) (sizeof C7bReportMeta)))
+        (return 0))
+      (if (or (u> steps 4294967295) (u> batch 4294967295) (u> gpus 4294967295)
+              (u>= bytes 576460752303423488))
+        (return 0))
+      (field-put! C7bReportMeta start out 0 (load-u64 times 0))
+      (field-put! C7bReportMeta wall out 0 (load-u64 times 8))
+      (field-put! C7bReportMeta cpu out 0 (load-u64 times 16))
+      (field-put! C7bReportMeta steps out 0 steps)
+      (field-put! C7bReportMeta batch out 0 batch)
+      (field-put! C7bReportMeta gpus out 0 gpus)
+      (field-put! C7bReportMeta bytes out 0 bytes)
+      (return 1))
+
+    ;; Stages stats[0..56) (7 f64) then vals[0..96) (3 x RsValues {loss, ne, cal, ctr}) into out[0..152) bit-exactly.
+    ;; Returns a 19-bit mask whose bit i is set iff slot i is finite, or -1 with out untouched on a wrong length.
+    ;; C formats only the finite slots; the others stay empty and c7b_rs_report_format_json emits them as null.
+    (def c7b_rs_report_pack_slots ((stats (slice u8)) (vals (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? stats) (slice-null? vals) (slice-null? out)
+              (!= (len stats) 56) (!= (len vals) 96) (!= (len out) 152))
+        (return -1))
+      (let ((i i64 0) (mask i64 0))
+        (while (< i 19)
+          (let ((bits i64 (if (< i 7) (load-u64 stats (shl i 3)) (load-u64 vals (shl (- i 7) 3)))))
+            (put-u64! out (shl i 3) bits)
+            (if (!= (bit-and (shr bits 52) 2047) 2047)
+              (set! mask (bit-or mask (shl 1 i)))))
+          (set! i (+ i 1)))
+        (return mask)))))
 
 ;; RecSys E2E telemetry JSON document formatter (kept in dedicated section so every top-level def <= 150 LOC).
 (def xa-c7b-rs-json-src ()

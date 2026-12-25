@@ -41,15 +41,17 @@ _Static_assert(sizeof(RsMetric) == 88u && offsetof(RsMetric, losses) == 0u && of
                offsetof(RsMetric, classes) == 32u, "RsMetric ABI pin");
 _Static_assert(sizeof(double[19]) == sizeof(double[7]) + sizeof(RsValues[RS_TASKS]), "RsReport all[] ABI pin");
 
-extern int64_t rs_as_synthetic(uint8_t *buf, int64_t blen, const uint8_t *params, int64_t plen);
-extern int64_t rs_as_metrics(uint8_t *m, int64_t mlen, const uint8_t *logits, int64_t llen,
-                             const uint8_t *yw, int64_t ywlen);
-extern int64_t rs_as_metric_values(const uint8_t *m, int64_t mlen, uint8_t *out, int64_t olen);
-extern int64_t rs_as_report_stats(uint8_t *samples, int64_t slen, const uint8_t *meta, int64_t mlen,
-                                  uint8_t *out, int64_t olen);
+extern int64_t rs_as_synthetic(uint8_t *buf, int64_t blen, const uint64_t *params, int64_t plen);
+extern int64_t rs_as_metrics(RsMetric *m, int64_t mlen, const void *logits, int64_t llen,
+                             const void *yw, int64_t ywlen);
+extern int64_t rs_as_metric_values(const RsMetric *m, int64_t mlen, RsValues *out, int64_t olen);
+extern int64_t rs_as_report_stats(double *samples, int64_t slen, const uint64_t *meta, int64_t mlen,
+                                  double *out, int64_t olen);
 extern int64_t c7b_rs_run_validate(int64_t, int64_t, int64_t, int64_t, int64_t);
 extern int64_t c7b_rs_same_path(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
-extern int64_t c7b_rs_report_format_json(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t c7b_rs_report_pack_meta(const double *, int64_t, int64_t, int64_t, int64_t, int64_t, uint64_t *, int64_t);
+extern int64_t c7b_rs_report_pack_slots(const double *, int64_t, RsValues *, int64_t, double *, int64_t);
+extern int64_t c7b_rs_report_format_json(char (*)[32], int64_t, int64_t, int64_t, char *, int64_t);
 
 static void *rs_produce(void *arg) {
     RsInput *in = arg;
@@ -73,7 +75,7 @@ static void *rs_produce(void *arg) {
             } else {
                 uint64_t sp[10] = { c->seed, c->gpu_count, (uint32_t)step, rank, c->batch, c->dense,
                                     p->ids, p->id_offset, p->labels, p->weights };
-                if (!rs_as_synthetic(base, (int64_t)p->batch_bytes, (const uint8_t *)sp, (int64_t)sizeof(sp)))
+                if (!rs_as_synthetic(base, p->batch_bytes, sp, sizeof(sp)))
                     result = RS_SHARD_BAD;
             }
         }
@@ -129,26 +131,21 @@ static double rs_time(clockid_t clock) {
 
 static bool rs_report(const RsEngine *e, const RsConfig *c, double start, double wall, double cpu,
                       const RsMetric m[RS_TASKS], double *samples) {
-    uint64_t meta[7] = { 0, 0, 0, c->steps, c->batch, c->gpu_count, e->plan.bytes };
-    double dmeta[3] = { start, wall, cpu };
-    memcpy(meta, dmeta, sizeof(dmeta));
-    double all[19];
-    if (!rs_as_report_stats((uint8_t *)samples, (int64_t)((size_t)c->steps * sizeof(*samples)),
-                            (const uint8_t *)meta, (int64_t)sizeof(meta),
-                            (uint8_t *)all, (int64_t)sizeof(double[7])) ||
-        !rs_as_metric_values((const uint8_t *)m, (int64_t)(sizeof(*m) * RS_TASKS),
-                             (uint8_t *)(all + 7), (int64_t)sizeof(RsValues[RS_TASKS])))
+    const double ms[3] = { start, wall, cpu };
+    uint64_t meta[7];
+    double stats[7], all[19];
+    RsValues vals[RS_TASKS];
+    int64_t finite;
+    if (!c7b_rs_report_pack_meta(ms, sizeof(ms), c->steps, c->batch, c->gpu_count, e->plan.bytes, meta, sizeof(meta)) ||
+        !rs_as_report_stats(samples, c->steps * sizeof(*samples), meta, sizeof(meta), stats, sizeof(stats)) ||
+        !rs_as_metric_values(m, sizeof(*m) * RS_TASKS, vals, sizeof(vals)) ||
+        (finite = c7b_rs_report_pack_slots(stats, sizeof(stats), vals, sizeof(vals), all, sizeof(all))) < 0)
         return false;
-    char nums[19][32] = {{0}};
-    char jbuf[1536];
-    for (unsigned i = 0; i < 19; ++i) {
-        if (isfinite(all[i]))
-            snprintf(nums[i], sizeof(nums[i]), "%.9g", all[i]);
-    }
-    int64_t jlen = c7b_rs_report_format_json((const uint8_t *)nums, (int64_t)sizeof(nums), e->fp8,
-                                             c->gpu_count, (uint8_t *)jbuf, (int64_t)sizeof(jbuf));
-    if (jlen < 0)
-        return false;
+    char nums[19][32] = {{0}}, jbuf[1536];
+    for (unsigned i = 0; i < 19; ++i)
+        if ((finite >> i) & 1) snprintf(nums[i], sizeof(nums[i]), "%.9g", all[i]);
+    int64_t jlen = c7b_rs_report_format_json(nums, sizeof(nums), e->fp8, c->gpu_count, jbuf, sizeof(jbuf));
+    if (jlen < 0) return false;
     FILE *f = c->out_json ? fopen(c->out_json, "wx") : stdout;
     if (!f) { perror("telemetry output"); return false; }
     bool ok = fwrite(jbuf, 1, (size_t)jlen, f) == (size_t)jlen && !ferror(f);
@@ -175,9 +172,9 @@ static bool rs_loop(RsInput *in, double startup, double *samples) {
         if (measured) samples[i - c->warmup] = rs_time(CLOCK_MONOTONIC) - start;
         for (uint32_t j = 0; j < c->gpu_count; ++j) {
             const RsRank *rank = &e->rank[j];
-            if (!rs_as_metrics(measured ? (uint8_t *)m : NULL, measured ? (int64_t)sizeof(m) : 0,
-                               (const uint8_t *)rank->output, (int64_t)((size_t)c->batch * last->n * sizeof(float)),
-                               rank->ring[slot] + e->plan.labels, (int64_t)((size_t)c->batch * RS_TASKS * 2u * sizeof(float)))) {
+            if (!rs_as_metrics(measured ? m : NULL, measured ? sizeof(m) : 0,
+                               rank->output, (size_t)c->batch * last->n * sizeof(float),
+                               rank->ring[slot] + e->plan.labels, (size_t)c->batch * RS_TASKS * 2u * sizeof(float))) {
                 fprintf(stderr, "nonfinite logits at step %" PRIu64 " device %u\n", i, c->gpus[j]);
                 return false;
             }
