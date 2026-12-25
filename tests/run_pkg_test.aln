@@ -330,6 +330,7 @@
 ;;;         (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64,
 ;;;         and Wasm32 compact).
 ;;;   mqtt_checked mqtt_checked OASIS MQTT 3.1.1 and 5.0 checked framing and canonical encoders.
+;;;   amqp_checked amqp_checked AMQP 0-9-1 binary wire protocol checked framing, field-tables and canonical encoders.
 ;;;   parquet_checked parquet_checked Apache Parquet (PAR1) File Footer + Thrift TCompactProtocol
 ;;;         FileMetaData + PageHeader (v1/v2) validator and canonical minimal Parquet 1.0
 ;;;         encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under
@@ -4901,6 +4902,7 @@
     ;; Section tiff_checked: checked TIFF 6.0 & EXIF IFD cycle-free hardened codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "tiff_checked" '((rat run-checked-codec "tiff_checked" "tests/stdlib/checked/tiff_checked_test.aln" "TIFF_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "mqtt_checked" '((rat run-checked-codec "mqtt_checked" "tests/stdlib/checked/mqtt_checked_test.aln" "MQTT_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "amqp_checked" '((rat run-checked-codec "amqp_checked" "tests/stdlib/checked/amqp_checked_test.aln" "AMQP_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "parquet_checked" '((rat run-checked-codec "parquet_checked" "tests/stdlib/checked/parquet_checked_test.aln" "PARQUET_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section resp_checked: RESP2/RESP3 framing and byte-exact encoder conformance. The exact 512-continuation
     ;; boundary needs about 448 KiB of Wasm shadow stack, more than the 192 KiB default of --wasm-compact.
@@ -5367,7 +5369,7 @@
     "image" "gif" "gif_checked" "webp" "webp_checked" "media" "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "jpeg_checked" "peg"
+    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "amqp_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "jpeg_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "stack_depth"))
@@ -5420,7 +5422,7 @@
     "linalg" "autodiff" "ann" "stats" "textidx" "trees" "binfmt" "stack_depth" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "amqp_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked"))
 
 ;; Expand umbrella aliases ("all", "dw") into individual section names, deduplicating in deterministic order.

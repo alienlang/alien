@@ -3867,6 +3867,9 @@
     (vec "ArrowIpcCheckedExtracted" 'extracted-typed "bench/verify/arrow_ipc_checked/ArrowIpcCheckedExtracted.lean"
          "lib/arrow_ipc_checked.aln"
          "@manifest:bench/verify/arrow_ipc_checked/arrow_ipc_roots.txt")
+    (vec "AmqpCheckedExtracted" 'extracted-typed "bench/verify/amqp_checked/AmqpCheckedExtracted.lean"
+         "lib/checked_mods/amqp_checked.aln"
+         "@manifest:bench/verify/amqp_checked/amqp_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted-typed "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine,hint-row-strict-p,zero-tail,hint-scan-code")
@@ -12463,6 +12466,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict pdf_checked Init-only allowlist")))
          ((null (member "PdfCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import PdfCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "AmqpCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AmqpCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict amqp_checked Init-only allowlist")))
+         ((null (member "AmqpCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import AmqpCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "ArrowIpcCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))

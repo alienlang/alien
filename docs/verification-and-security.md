@@ -784,7 +784,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**431** Lean 4 proof files prove **17,220 public / 24,163 total deduplicated theorems** with
+**433** Lean 4 proof files prove **17,259 public / 24,203 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -821,7 +821,7 @@ promotion into `.github/workflows/multi-target.yml`).
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-arrow-ipc-checked`, `make verify-amqp-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -4162,6 +4162,32 @@ promotion into `.github/workflows/multi-target.yml`).
     inherited proof holes, promoted warnings and resource exhaustion do not count. The property fuzzer
     exercises 21 scenario buckets in 500,000 iterations. Clean-room pattern inspired by
     [anthropics/rattle](https://github.com/anthropics/rattle).
+- **Checked AMQP 0-9-1 binary wire protocol streams (checked codec 59):**
+  - **Directory / Files:** [`bench/verify/amqp_checked/`](../bench/verify/amqp_checked/) (`AmqpCheckedExtracted`, `AmqpCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 39
+  - **Total Theorems:** 40
+  - **Make Target / Notes:** `make verify-amqp-checked AMQP_MUTANT_JOBS=2` checks all 66 typed
+    roots of [`lib/checked_mods/amqp_checked.aln`](../lib/checked_mods/amqp_checked.aln),
+    6 generated `*_spec` fuel bounds, 5 generated representation bridges and 28 public companion
+    theorems (29 including the private `status_rc` helper). These cover preflight bounds,
+    strict `max-frame-size >= 4096`, protocol header `"AMQP\x00\x00\x09\x01"` (rejecting AMQP 1.0),
+    valid frame types (`1, 2, 3, 8`), trailing `0xCE` frame-end markers, channel-0 and heartbeat
+    invariants (AMQP 0-9-1 section 4.2.7), METHOD classes (`10, 20, 40, 50, 60, 85, 90`),
+    CONTENT HEADER (`class != 0`, `weight == 0`, safe 60-bit `body_size`, bounded `property_flags`
+    continuation chains and all 14 Basic properties), bounded recursive `'F'`/`'A'` field-tables
+    and field-arrays across all 18 AMQP/RabbitMQ value tags, atomic prefix rollback and fail-closed
+    encoders. This is not a proof of broker or session behavior.
+  - Reuse `amqp-meta-new` with `amqp-validate-into` for zero steady-state GC allocation at `-O1`
+    and `-O2`. Error codes: `-1` arguments/strict frame-max, `-2` span or size budget,
+    `-3` protocol header, `-4` framing/0xCE/channel-0/heartbeat, `-5` METHOD frame,
+    `-6` CONTENT HEADER, `-7` string/UTF-8, `-8` field-table/array, `-9` policy,
+    `-10` resource cap, `-11` dangling stream tail.
+  - The [mutation gate](../bench/verify/amqp_checked/test-amqp-mutants.aln) requires both a runtime
+    test failure and a direct Lean 4.36.0 `rc == 1` kill in the pinned theorem for each of 71
+    production mutations spanning all 28/28 public companion theorems, plus 500,000 structured
+    property cases and 10,000 random byte sweeps in [fuzz-amqp.aln](../bench/verify/amqp_checked/fuzz-amqp.aln).
+    Clean-room verification methodology inspired by [Rattle](https://github.com/anthropics/rattle).
 - **Checked Apache Arrow IPC streams and files (checked codec 53):**
   - **Directory / Files:** [`bench/verify/arrow_ipc_checked/`](../bench/verify/arrow_ipc_checked/) (`ArrowIpcCheckedExtracted`, `ArrowIpcCheckedProof`)
   - **Files:** 2
@@ -4276,9 +4302,9 @@ promotion into `.github/workflows/multi-target.yml`).
     card-band admission, rounded division by 255, blending and exact gradient steps.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **431**
-  - **Public Theorems:** **17,220**
-  - **Total Theorems:** **24,163**
+  - **Files:** **433**
+  - **Public Theorems:** **17,259**
+  - **Total Theorems:** **24,203**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

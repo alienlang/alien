@@ -1,0 +1,348 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; AMQP 0-9-1: production semantic mutations, runtime counterexamples and independent
+;;; Lean 4.36.0 kernel rechecks pinning 100% of all 28 public companion theorems.
+;;; Clean-room methodology inspired by https://github.com/anthropics/rattle.
+(import devtools.mod_path :as mp)
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
+
+;; Preflight, policy, metadata, protocol header and frame-check mutants.
+(def- preflight-and-framing () -> (list (list str))
+  (list
+    (list "neg-start" "preflight_exact" "(or (< p 0) (< end p)" "(or (< p -1) (< end p)")
+    (list "upper-flags" "preflight_exact" "(> f 15)" "(> f 16)")
+    (list "min-mfs-8" "preflight_exact" "(< mfs 8)" "(< mfs 7)")
+    (list "neg-max-bytes" "preflight_exact" "(< mbytes 0)" "(< mbytes -1)")
+    (list "neg-max-depth" "preflight_exact" "(< md 0) (< me 0)" "(< md -1) (< me 0)")
+    (list "min-prop-words" "preflight_exact" "(< mpw 1)) -1)" "(< mpw 0)) -1)")
+    (list "byte-cap" "preflight_exact" "(> (- end p) mbytes)) -2)" "(>= (- end p) mbytes)) -2)")
+    (list "reset-rc-zero" "invalid_policy" "(reset-meta m rc)" "(reset-meta m 0)")
+    (list "strict-mfs-4096" "strict_min_frame_size" "(< mfs 4096))" "(< mfs 4095))")
+    (list "meta-len-8" "undersized_meta" "(if (< (i64-vec-len m) 8) -1 (slot m 0))" "(if (< (i64-vec-len m) 4) -1 (slot m 0))")
+    (list "hdr-magic" "protocol_header_exact" "(= (be32 b p) 1095586128)" "(= (be32 b p) 1095586129)")
+    (list "hdr-version" "protocol_header_exact" "(= (be32 b (+ p 4)) 2305)" "(= (be32 b (+ p 4)) 2306)")
+    (list "hdr-len" "protocol_header_exact" "(< (- end p) 8)) -3" "(< (- end p) 7)) -3")
+    (list "enc-hdr-ver" "protocol_header_roundtrip" "(put32 (u8-vec-make 8 0) 0 1095586128) 4 2305)" "(put32 (u8-vec-make 8 0) 0 1095586128) 4 2304)")
+    (list "hb-channel-zero" "frame_check_exact" "(not (= ch 0)) (not (= sz 0))" "nil (not (= sz 0))")
+    (list "hb-size-zero" "frame_check_exact" "(not (= sz 0))) -4)" "(> sz 1)) -4)")
+    (list "hb-policy" "frame_check_exact" "((bit? f (FLAG-FORBID-HEARTBEAT)) -9)" "((bit? f (FLAG-FORBID-HEARTBEAT)) 0)")
+    (list "body-channel-zero" "frame_check_exact" "(or (= ftype 2) (= ftype 3)) (if (= ch 0) -4 0)" "(or (= ftype 2) (= ftype 3)) (if (= ch 0) 0 0)")
+    (list "enc-hb-type" "heartbeat_roundtrip" "(emit (u8-vec-make 8 0) 0 8) 7 206)" "(emit (u8-vec-make 8 0) 0 7) 7 206)")))
+
+;; Scalar tags, strict bool, UTF-8, shortstr/longstr and helper mutants.
+(def- strings-and-tags () -> (list (list str))
+  (list
+    (list "tag-void" "fixed_tag_widths" "((= tag 86) 0)" "((= tag 86) 1)")
+    (list "tag-bool-width" "fixed_tag_widths" "(= tag 116) (= tag 98)" "(= tag 116) (= tag 99)")
+    (list "tag-i16-width" "fixed_tag_widths" "(= tag 115) (= tag 117)) 2)" "(= tag 115) (= tag 117)) 4)")
+    (list "tag-dec-width" "fixed_tag_widths" "((= tag 68) 5)" "((= tag 68) 4)")
+    (list "tag-i64-width" "fixed_tag_widths" "(= tag 100) (= tag 84)) 8)" "(= tag 100) (= tag 84)) 4)")
+    (list "bool-gt-1" "scalar_val_bool_strict" "(> (oct b p) 1)) -8)" "(> (oct b p) 2)) -8)")
+    (list "scalar-trunc" "scalar_val_bool_strict" "(< (- stop p) w)) -8)" "(< (- stop p) (+ w 1))) -8)")
+    (list "utf8-overlong2" "utf8_pairs_exact" "(< x 194)" "(< x 193)")
+    (list "utf8-overlong3" "utf8_pairs_exact" "(= x 224) (< y 160)" "(= x 224) (< y 159)")
+    (list "utf8-surrogate" "utf8_pairs_exact" "(= x 237) (>= y 160)" "(= x 237) (> y 160)")
+    (list "utf8-overlong4" "utf8_pairs_exact" "(= x 240) (< y 144)" "(= x 240) (< y 143)")
+    (list "utf8-max-scalar" "utf8_pairs_exact" "(= x 244) (>= y 144)" "(= x 244) (> y 144)")
+    (list "ascii-nul" "ascii_nul_reject" "((= x 0) -7) ((< x 128) 1)" "((= x 1) -7) ((< x 128) 1)")
+    (list "shortstr-strict-bypass" "shortstr_and_longstr_wire" "((not strict) (+ start n))" "(t (+ start n))")
+    (list "utf8-tail3" "shortstr_and_longstr_wire" "(not (tail? (oct b (+ p 2))))" "nil")
+    (list "longstr-overrun" "shortstr_and_longstr_wire" "(if (> n (- end start)) -7 (+ start n))" "(if (> n (- end p)) -7 (+ start n))")
+    (list "skip-fixed-under" "skip_and_exact_end" "((< (- stop p) n) -5)" "((< (- stop p) (- n 1)) -5)")
+    (list "exact-end-trail" "skip_and_exact_end" "((= p stop) 0) (t err)" "((<= p stop) 0) (t err)")
+    (list "end-bit-len" "end_bit_exact" "((not (= (- stop p) 1)) -5)" "((< (- stop p) 1) -5)")
+    (list "end-bit-strict" "end_bit_exact" "((and strict flag? (> (oct b p) 1)) -5)" "((and strict flag? (> (oct b p) 2)) -5)")))
+
+;; CONTENT HEADER, METHOD, frame-step, field-table, rollback and encoder mutants.
+(def- frames-and-encoders () -> (list (list str))
+  (list
+    (list "prop-words-trunc" "prop_words_bounds" "((< (- stop (+ p 2)) 2) -6)" "((< (- stop (+ p 2)) 1) -6)")
+    (list "prop-words-cap" "prop_words_bounds" "((<= rem 1) -10)" "((<= rem 0) -10)")
+    (list "hdr-min-14" "header_frame_invariants" "((< (- stop s) 14) (status m -6))" "((< (- stop s) 14) (status m -5))")
+    (list "hdr-cls-zero" "header_frame_invariants" "(or (= cls 0) (not (= wt 0))" "(or (< cls 0) (not (= wt 0))")
+    (list "hdr-weight-zero" "header_frame_invariants" "(not (= wt 0))" "(> wt 1)")
+    (list "hdr-body-cap" "header_frame_invariants" "(>= bhi 268435456)) (status m -6)" "(>= bhi 268435457)) (status m -6)")
+    (list "mth-min-4" "method_channel_zero_rules" "(if (< (- stop s) 4) (status m -5)" "(if (< (- stop s) 4) (status m -4)")
+    (list "mth-conn-ch0" "method_channel_zero_rules" "(and (= cls 10) (not (= ch 0)))" "(and (= cls 10) (> ch 1))")
+    (list "mth-strict-ch0" "method_channel_zero_rules" "(and (not (= cls 10)) strict (= ch 0))" "(and (not (= cls 10)) nil (= ch 0))")
+    (list "mth-tx-policy" "method_channel_zero_rules" "((and (= cls 90) (bit? f (FLAG-FORBID-TX))) (status m -9))" "((and (= cls 91) (bit? f (FLAG-FORBID-TX))) (status m -9))")
+    (list "frame-end-ce" "step_frame_size_and_marker" "((not (= (oct b stop) 206)) (status m -4))" "((not (= (oct b stop) 207)) (status m -4))")
+    (list "frame-mfs-bound" "step_frame_size_and_marker" "(> sz (- mfs 8))" "(> sz mfs)")
+    (list "checked-frame-bypass" "encoder_frame_sound" "(if (= (amqp-validate d 0 (u8-vec-len d) 2 268435456 268435456 1 64 65535 16) 0) d (u8-vec-make 0 0))" "d")
+    (list "enc-shortstr-bypass" "encoder_primitive_sound" "(if (= (amqp-validate-shortstr d 0 (+ n 1) t) (+ n 1)) d (u8-vec-make 0 0))" "d")
+    (list "enc-mth-ch-hi" "encoder_ranges" "(> ch 65535) (< class-id 0)" "(> ch 65537) (< class-id 0)")
+    (list "enc-hdr-ch-hi" "encoder_ranges" "(> ch 65535) (< class-id 1)" "(> ch 65537) (< class-id 1)")
+    (list "enc-ack-neg" "encoder_ranges" "(< delivery-tag 0)) (u8-vec-make 0 0)" "(< delivery-tag -1)) (u8-vec-make 0 0)")
+    (list "enc-pub-bits" "encoder_wire_images" "(if mandatory 1 0) (if immediate 2 0)" "(if mandatory 2 0) (if immediate 1 0)")
+    (list "enc-ack-mid" "encoder_wire_images" "(amqp-encode-method ch 60 80" "(amqp-encode-method ch 60 90")
+    (list "enc-table-kv-tag" "encoder_wire_images" "(emit a (+ kn 5) tag)" "(emit a (+ kn 5) 86)")
+    (list "basic-dm-low" "content_header_basic_props" "(< (oct b p) 1) (> (oct b p) 2)" "(< (oct b p) 0) (> (oct b p) 2)")
+    (list "basic-dm-high" "content_header_basic_props" "(> (oct b p) 2))))" "(> (oct b p) 3))))")
+    (list "basic-prio-max" "content_header_basic_props" "(> (oct b p) 9)))" "(> (oct b p) 10)))")
+    (list "basic-res-bit1" "content_header_basic_props" "((and strict (bit? pf 2)) (status m -6))" "((and strict (bit? pf 0)) (status m -6))")
+    (list "table-depth-cap" "field_table_and_array_wire" "((>= depth md) -10)" "((> depth md) -10)")
+    (list "table-entries-cap" "field_table_and_array_wire" "((>= (slot m 7) me) (status m -10))" "((> (slot m 7) me) (status m -10))")
+    (list "table-neg-md" "field_table_and_array_wire" "(< max-depth 0) (< max-entries 0)" "(< max-depth -1) (< max-entries 0)")
+    (list "mth-tune-8" "method_classes_wire" "(= (- stop p) 8) 0 -5" "(= (- stop p) 7) 0 -5")
+    (list "mth-ack-bit" "method_classes_wire" "(not (= mid 120)) (> (oct b (+ p 8)) 1)" "(not (= mid 120)) (> (oct b (+ p 8)) 2)")
+    (list "rollback-entries" "stream_atomic_rollback" "(if (< rc 0) (store a 7 e0)" "(if (< rc 0) a")
+    (list "dangling-tail" "stream_atomic_rollback" "(if (= p start) -2 -11)" "(if (= p start) -2 -2)")
+    (list "enc-body-ch-low" "content_body_universal_roundtrip" "(if (or (< ch 1) (> ch 65535)) (u8-vec-make 0 0) (amqp-encode-frame 3 ch body))" "(if (or (< ch 2) (> ch 65535)) (u8-vec-make 0 0) (amqp-encode-frame 3 ch body))")))
+
+;; Complete catalog of 71 distinct non-equivalent production mutations.
+(def- catalog () -> (list (list str))
+  (append (preflight-and-framing) (strings-and-tags) (frames-and-encoders)))
+
+;; Strict 60-marker fleet-hardened veto set: any occurrence in either stream vetoes a kill.
+(def- vetoes () -> (list str)
+  (list "`sorry`" "'sorry'" "sorryax" "unknown module" "no such file" "maxheartbeats" "heartbeats"
+        "deterministic timeout" "timeout" "timed out" "deep recursion" "maxrecdepth" "maximum recursion"
+        "excessive memory" "not enough memory" "memory exhausted" "cannot allocate memory"
+        "memory limit exceeded" "out of memory" "std::bad_alloc" "bad_alloc" "stack overflow"
+        "stack exhausted" "stack space exceeded" "interrupted" "aborting" "aborted"
+        "segmentation fault" "segfault" "bus error" "floating point exception" "illegal instruction"
+        "core dumped" "killed" "maximum number of steps" "unknown identifier" "unknown constant"
+        "unknown tactic" "unexpected token" "sigterm" "sigill" "sigsegv" "sigbus" "sigabrt"
+        "sigxcpu" "sigkill" "sigfpe" "sigtrap" "sigsys" "sigpipe" "sigint" "sighup"
+        "resource temporarily unavailable" "failed to create thread" "llvm error" "internal panic"
+        "panic at" "uncaught exception" "command not found" "permission denied" "exec format error"))
+
+;; Case-fold once per process and reject any veto substring.
+(def- clean? ((d str) (ms (list str))) -> bool
+  (or (null ms) (and (not (s/contains d (car ms))) (clean? d (cdr ms)))))
+
+;; Substantive Lean proof rejection markers within the pinned diagnostic.
+(def- rejection? ((msg str)) -> bool
+  (or (s/contains msg "unsolved goals") (s/contains msg "type mismatch")
+      (s/contains msg "omega could not prove") (s/contains msg "`grind` failed")
+      (s/contains msg "tactic `rewrite` failed") (s/contains msg "tactic `rfl` failed")
+      (s/contains msg "tactic `decide` proved") (s/contains msg "tactic `assumption` failed")
+      (s/contains msg "tactic `apply` failed") (s/contains msg "tactic `split` failed")
+      (s/contains msg "could not synthesize")))
+
+;; Structural span matching via verify_mutants plus substantive proof rejection check.
+(def- substantive? ((xs (list str)) (file str) (lo i64) (hi i64) (refuted bool)) -> bool
+  (if (null xs) nil
+    (let* ((ln (car xs)) (ys (cdr xs)) (next (if (null ys) "" (car ys))))
+      (or (and (s/starts-with ln (cat file ":")) (vm/diag-hits-target-error? ln file lo hi)
+               (or (rejection? (string-downcase ln))
+                   (and refuted (s/contains ln "Tactic `decide` failed to reduce"))
+                   (and (not (s/contains next ":")) (rejection? (string-downcase next)))))
+          (substantive? ys file lo hi refuted)))))
+
+;; Fail-closed classifier: exact rc == 1, global veto screen, structural span + counterexample.
+(def- killed? ((rc i64) (out str) (err str) (file str) (lo i64) (hi i64)) -> bool
+  (and (= rc 1) (> lo 0) (>= hi lo) (clean? (string-downcase (cat out "\n" err)) (vetoes))
+       (let* ((d (cat out "\n" err)) (tag "'AmqpCheckedProof.amqp_mutant_counterexample' ")
+              (refuted (or (s/contains d (cat tag "depends on axioms:"))
+                           (s/contains d (cat tag "does not depend on any axioms")))))
+         (or (substantive? (s/split-lines out) file lo hi refuted)
+             (substantive? (s/split-lines err) file lo hi refuted)))))
+
+;; Exercise every veto marker before and after a real hit across both output channels.
+(def- poison-controls ((ms (list str)) (hit str)) -> bool
+  (if (null ms) t
+    (let ((x (car ms)))
+      (and (not (killed? 1 x hit "P.lean" 7 8)) (not (killed? 1 hit x "P.lean" 7 8))
+           (not (killed? 1 (cat hit "\n  " x) "" "P.lean" 7 8))
+           (not (killed? 1 "" (cat x "\n" hit) "P.lean" 7 8)) (poison-controls (cdr ms) hit)))))
+
+;; Compiled positive and negative self-controls independent of the catalog.
+(def- controls () -> bool
+  (let ((hit "P.lean:7:0: error: unsolved goals") (named "P.lean:8:10: error(lean.X): Type mismatch"))
+    (and (killed? 1 hit "" "P.lean" 7 8) (killed? 1 "" named "P.lean" 7 8)
+         (not (killed? 0 hit "" "P.lean" 7 8)) (not (killed? 2 "" hit "P.lean" 7 8))
+         (not (killed? 124 hit "" "P.lean" 7 8)) (not (killed? 137 named "" "P.lean" 7 8))
+         (not (killed? 139 hit "" "P.lean" 7 8)) (not (killed? 143 hit "" "P.lean" 7 8))
+         (not (killed? 1 named "" "P.lean" 7 7)) (not (killed? 1 named "" "X.lean" 7 8))
+         (not (killed? 1 "P.lean:7:0: error: Tactic `decide` failed to reduce" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: warning: text: error: Type mismatch" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: warning: text: error(lean.X): unsolved goals" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:: error: unsolved goals" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: error:\nX.lean:7:0: error(lean.X): unsolved goals" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: error:\nX.lean:7:1: warning:\nunsolved goals" "" "P.lean" 7 8))
+         (poison-controls (vetoes) hit)
+         (poison-controls (list "SIGTERM" "SIGILL" "SIGSEGV" "SIGBUS" "SIGABRT" "SIGXCPU" "SIGKILL"
+                                "core dumped" "stack exhausted" "Stack overflow" "Segmentation fault"
+                                "LLVM ERROR: oom" "INTERNAL PANIC: x" "PANIC at Lean.f" "TiMeOuT") hit))))
+
+;; Select minimal extraction dependency cones for independent scalar/guard theorems.
+(def- cone ((thm str) (all str)) -> str
+  (let ((root (cond ((equal thm "preflight_exact") "preflight")
+                    ((equal thm "undersized_meta") "amqp-meta-rc")
+                    ((equal thm "protocol_header_exact") "amqp-validate-protocol-header")
+                    ((equal thm "frame_check_exact") "frame-check")
+                    ((equal thm "fixed_tag_widths") "fixed-tag-width")
+                    ((equal thm "scalar_val_bool_strict") "scalar-val-end")
+                    ((equal thm "utf8_pairs_exact") "pair-width")
+                    ((equal thm "ascii_nul_reject") "scalar-width")
+                    ((equal thm "skip_and_exact_end") "skip-fixed,amqp_checked/exact-end")
+                    ((equal thm "end_bit_exact") "end-bit")
+                    ((equal thm "prop_words_bounds") "prop-words")
+                    ((equal thm "header_frame_invariants") "header-frame,amqp_checked/amqp-meta-rc")
+                    ((equal thm "method_channel_zero_rules") "method-frame,amqp_checked/amqp-meta-rc")
+                    ((equal thm "step_frame_size_and_marker") "step-frame,amqp_checked/amqp-meta-rc")
+                    (t ""))))
+    (if (= (len root) 0) all (cat "amqp_checked/" root))))
+
+;; Append an independent Not(theorem) counterexample check for closed decide +kernel theorems.
+(def- finish-slice ((text str)) -> str
+  (let* ((start (string-find text "\ntheorem " 0))
+         (sep (if (>= start 0) (string-find text " :\n" start) -1))
+         (stop (if (>= sep 0) (string-find text " := by" sep) -1))
+         (closed (and (> stop sep) (or (s/starts-with (sub text stop (len text)) " := by decide +kernel")
+                                       (s/starts-with (sub text stop (len text)) " := by\n  decide +kernel"))))
+         (refute (if closed
+                   (cat "\ntheorem amqp_mutant_counterexample : Not ("
+                        (sub text (+ sep 3) stop) ") := by decide +kernel\n#print axioms amqp_mutant_counterexample\n") "")))
+    (cat text "\n" refute "\nend AmqpCheckedProof\n")))
+
+;; Slice AmqpCheckedProof.lean preserving original line numbers and required private helpers.
+(def- slice ((xs (list str)) (i i64) (lo i64) (hi i64) (head bool) (helpers bool) (keep bool)
+             (acc (list str))) -> str
+  (if (or (null xs) (> i hi)) (finish-slice (string-join (reverse acc) "\n"))
+    (let* ((ln (car xs)) (pub (s/starts-with ln "theorem ")) (pre (and head (not pub)))
+           (priv (or (and helpers (s/starts-with ln "private "))
+                     (and keep (not pub) (not (s/starts-with ln "private ")))))
+           (line (if (or pre priv (>= i lo)) ln "")))
+      (slice (cdr xs) (+ i 1) lo hi pre helpers priv (cons line acc)))))
+
+;; Immutable mutation suite context.
+(struct Context (dir str) (lean str) (jobs i64) (roots str) (src str) (proof (list str))
+                (spans (map str (pair i64 i64))))
+
+;; Look up 1-indexed theorem line span.
+(def- span ((ctx Context) (name str)) -> (pair i64 i64)
+  (let ((sp (get (Context-spans ctx) name))) (if (null sp) (cons -1 -1) sp)))
+
+;; Verify 100% coverage of all 28 public companion theorems and their #print axioms audits.
+(def- covered ((xs (list str)) (targets (map str bool)) (body str) (n i64)) -> bool
+  (cond ((null xs) (and (= n 28) (= (length (map-keys targets)) n)))
+        ((s/starts-with (car xs) "theorem ")
+         (let ((nm (nth 1 (s/split-str (car xs) " "))))
+           (and (has targets nm) (s/contains body (cat "#print axioms AmqpCheckedProof." nm "\n"))
+                (covered (cdr xs) targets body (+ n 1)))))
+        (t (covered (cdr xs) targets body n))))
+
+;; Materialize unique mutated source and theorem-pinned proof slice per mutant.
+(def- prepare ((ctx Context) (ms (list (list str))) (ids (map str bool)) (sites (map str bool))
+               (targets (map str bool)) (sources (map str bool))) -> bool (!io !fs !try)
+  (if (null ms)
+    (covered (Context-proof ctx) targets (cat (string-join (Context-proof ctx) "\n") "\n") 0)
+    (let* ((m (car ms)) (id (car m)) (thm (nth 1 m)) (old (nth 2 m)) (new (nth 3 m))
+           (sp (span ctx thm)) (dir (sh/path-join (Context-dir ctx) id)) (lib (sh/path-join dir "lib"))
+           (helpers (or (equal thm "encoder_frame_sound") (equal thm "header_frame_invariants")
+                        (equal thm "method_channel_zero_rules") (equal thm "step_frame_size_and_marker")
+                        (equal thm "content_body_universal_roundtrip"))))
+      (bind ((ok bool) (src str)) (vm/replace-unique (Context-src ctx) old new)
+        (if (and ok (not (equal old new)) (> (car sp) 0) (not (has ids id)) (not (has sites old))
+                 (not (has sources src)) (sh/mkdir-p lib)
+                 (sh/write-atomic (sh/path-join lib "amqp_checked.aln") src 420)
+                 (sh/write-atomic (sh/path-join dir "AmqpCheckedProof.lean")
+                   (slice (Context-proof ctx) 1 (car sp) (cdr sp) t helpers nil nil) 420))
+          (prepare ctx (cdr ms) (put ids id t) (put sites old t) (put targets thm t) (put sources src t))
+          (progn (print-err (cat "[FAIL] catalog or workspace: " id " -> " thm)) nil))))))
+
+;; Compile one unmutated positive control module with -DwarningAsError=true.
+(def- compile-control ((ctx Context) (name str) (path str) (base bool)) -> bool (!io !exec)
+  (let* ((dir (Context-dir ctx)) (dst (if base (sh/path-join dir "base") dir))
+         (r (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" dst ":" dir) (Context-lean ctx) "-j1"
+                               "-DwarningAsError=true" "-o" (cat dst "/" name ".olean") (cat path name ".lean")) ""))
+         (diag (cat (at r 1) (at r 2))))
+    (if (and (= (at r 0) 0) (clean? (string-downcase diag) (vetoes)))
+      (progn (print (cat "[PASS] " name " positive control")) t)
+      (progn (print-err (cat "[FAIL] " name " " diag)) nil))))
+
+;; Run unmutated runtime test and all 4 Lean positive controls before any mutant runs.
+(def- baseline ((ctx Context)) -> bool (!io !fs !exec)
+  (let* ((dir (Context-dir ctx)) (lean (Context-lean ctx)) (version (sh/exec-cmd (list lean "--version") ""))
+         (r (sh/exec-cmd (list "/usr/bin/timeout" "-k" "5" "60" "build/alien" "--lib-dir" "lib" "-O1"
+                               "--strict-types" "--caps" "none" "--file" "tests/stdlib/checked/amqp_checked_test.aln"
+                               "--run" "main") "")))
+    (and (= (at version 0) 0) (vm/exact-lean-version? (at version 1) "4.36.0")
+         (= (at r 0) 0) (s/contains (at r 1) "AMQP_CHECKED_OK ALL_TESTS_PASSED")
+         (sh/mkdir-p (sh/path-join dir "base"))
+         (compile-control ctx "AlienPrelude" "bench/verify/" nil)
+         (compile-control ctx "AlienTypedPrelude" "bench/verify/" nil)
+         (compile-control ctx "AmqpCheckedExtracted" "bench/verify/amqp_checked/" t)
+         (compile-control ctx "AmqpCheckedProof" "bench/verify/amqp_checked/" t))))
+
+;; Build per-phase jobs; wrap runtime binaries with timeout -k 5 60 to prevent orphans.
+(def- jobs-for ((ctx Context) (phase i64) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms) nil
+    (let* ((m (car ms)) (id (car m)) (dir (sh/path-join (Context-dir ctx) id))
+           (lib (cat dir "/lib")) (bin (cat dir "/run")) (expanded (cat dir "/expanded.aln"))
+           (ext (cat dir "/AmqpCheckedExtracted")) (lean (Context-lean ctx))
+           (env (list (cons "LEAN_PATH" (cat dir ":" (Context-dir ctx)))))
+           (args (case phase
+                   (0 (list "build/alien" "--lib-dir" lib "--file" "tests/stdlib/checked/amqp_checked_test.aln" "-O1"
+                            "--caps" "none" "--strict-types" "--bin" bin))
+                   (1 (list "/usr/bin/timeout" "-k" "5" "60" bin "--call" "main"))
+                   (2 (list "build/alien" "--expand-macros" "--file" (cat lib "/amqp_checked.aln") "--lib-dir" lib "--out" expanded))
+                   (3 (list "build/alien-lean" "--file" expanded "--module" "AmqpCheckedExtracted" "--typed" "--import-prelude"
+                            "--roots" (cone (nth 1 m) (Context-roots ctx)) "--out" (cat ext ".lean")))
+                   (4 (list lean "-j1" "-R" dir "-DwarningAsError=true" "-o" (cat ext ".olean") (cat ext ".lean")))
+                   (else (list lean "-j1" "-R" dir "-DwarningAsError=true" (cat dir "/AmqpCheckedProof.lean"))))))
+      (cons (vec id args env nil 180) (jobs-for ctx phase (cdr ms))))))
+
+;; Verify per-phase status: phase 1 requires runtime assertion failure, phase 5 direct rc=1 Lean kill.
+(def- check-results ((ctx Context) (phase i64) (ms (list (list str)))
+                     (rs (list (tuple str i64 str str i64)))) -> bool !io
+  (if (or (null rs) (null ms)) (and (null ms) (null rs))
+    (let* ((r (car rs)) (m (car ms)) (id (car m)) (thm (nth 1 m)) (sp (span ctx thm))
+           (file (cat (Context-dir ctx) "/" id "/AmqpCheckedProof.lean"))
+           (rc (at r 1)) (out (at r 2)) (err (at r 3))
+           (ok (and (equal (at r 0) id)
+                    (cond ((= phase 1) (and (= rc 1) (s/contains (cat out err) "LispError: AMQP")))
+                          ((= phase 5) (killed? rc out err file (car sp) (cdr sp)))
+                          (t (= rc 0)))))
+           (_log (cond ((not ok) (print-err (cat "[FAIL] " id " phase=" (str phase) " rc=" (str rc) " target=" thm
+                                                "\n" out "\n" err)))
+                       ((= phase 5) (print (cat "[PASS] " id " KILLED rc=1 in " thm)))
+                       (t nil))))
+      (and (check-results ctx phase (cdr ms) (cdr rs)) ok))))
+
+;; Run all 6 phases sequentially for a bounded batch.
+(def- phases ((ctx Context) (ms (list (list str))) (phase i64)) -> bool (!io !fs-ro !exec !try !actors)
+  (or (> phase 5)
+      (let ((rs (sh/run-parallel (Context-jobs ctx) (jobs-for ctx phase ms))))
+        (and (check-results ctx phase ms rs) (phases ctx ms (+ phase 1))))))
+
+;; Delete per-mutant scratch immediately after each batch completes.
+(def- release-batch ((dir str) (ms (list (list str)))) -> bool (!fs-ro !exec)
+  (or (null ms) (and (sh/rm-rf (sh/path-join dir (car (car ms)))) (release-batch dir (cdr ms)))))
+
+;; Process catalog in small batches of 4 to surface failures early and keep disk minimal.
+(def- batches ((ctx Context) (ms (list (list str))) (chunk (list (list str))) (n i64) (done i64))
+    -> bool (!io !fs-ro !exec !try !actors)
+  (cond ((and (= n 0) (null ms)) (= done 71))
+        ((or (= n 4) (null ms))
+         (let* ((_msg (print (cat "[BATCH] " (str done) "/71 complete; next " (str n))))
+                (ok (phases ctx (reverse chunk) 0)))
+           (and ok (release-batch (Context-dir ctx) chunk) (batches ctx ms nil 0 (+ done n)))))
+        (t (batches ctx (cdr ms) (cons (car ms) chunk) (+ n 1) done))))
+
+;; Run full suite: self-controls, catalog validation, baseline positive controls, and all 71 mutants.
+(def- suite ((dir str) (lean str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((path "bench/verify/amqp_checked/")
+         (proof (s/split-lines (sh/read-file-or (cat path "AmqpCheckedProof.lean") "")))
+         (roots (vm/find-manifest-roots (s/split-lines (sh/read-file-or (cat path "amqp_roots.txt") "")) "AmqpCheckedExtracted"))
+         (ctx (make-Context dir lean jobs roots (sh/read-file-or (mp/locate "." "lib/amqp_checked.aln") "") proof (vm/index-thm-spans proof)))
+         (ms (catalog)))
+    (cond ((not (and (= (length ms) 71) (> (len roots) 0)
+                     (prepare ctx ms (make-map) (make-map) (make-map) (make-map))))
+           (progn (print-err "[FAIL] AMQP mutation catalog / public theorem coverage") 1))
+          ((not (baseline ctx)) (progn (print-err "[FAIL] AMQP positive control") 1))
+          ((not (batches ctx ms nil 0 0)) 1)
+          (t (progn (print "[PASS] AMQP: 71/71 runtime failures and direct rc=1 Lean kills; 28/28 public theorems") 0)))))
+
+;; Entry point: always runs classifier self-controls first.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (lean (if (and (pairp args) (equal (car args) "--lean")) (cadr args) "lean"))
+         (jobs (if (and (= (length args) 4) (equal (nth 3 args) "1")) 1 2)))
+    (if (not (controls))
+      (progn (print-err "[FAIL] AMQP classifier self-controls") 1)
+      (progn (print "[PASS] AMQP classifier self-controls (61 vetoes + structural negative controls)")
+             (sh/with-temp-dir "amqp-check" (lambda ((d str)) (suite d lean jobs)))))))

@@ -1,0 +1,408 @@
+;;; AMQP 0-9-1 checked codec tests with independent hex fixtures and 0 B GC probe.
+(import amqp_checked :as a)
+
+;; Decode one lowercase hex nibble, failing loudly on fixture typos.
+(def- nib ((x i64)) -> i64
+  (cond ((and (>= x 48) (<= x 57)) (- x 48)) ((and (>= x 97) (<= x 102)) (- x 87))
+        (t (error "bad AMQP test hex"))))
+
+;; Fill a byte vector from hex octet pairs.
+(def- fill ((s str) (i i64) (d !u8-vec)) -> !u8-vec
+  (if (>= i (len s)) d
+    (fill s (+ i 2) (u8-vec-set d (/ i 2) (+ (* 16 (nib (byte s i))) (nib (byte s (+ i 1))))))))
+
+;; Decode a hex string into a fresh byte vector.
+(def- hex ((s str)) -> !u8-vec (fill s 0 (u8-vec-make (/ (len s) 2) 0)))
+
+;; Validate with generous finite caps.
+(def- rc ((b &u8-vec) (f i64)) -> i64
+  (a/amqp-validate b 0 (u8-vec-len b) f 131072 1048576 1000 16 10000 8))
+
+;; Assert an exact validation status code with diagnostic detail.
+(def- expect ((s str) (f i64) (want i64)) -> bool
+  (let ((got (rc (hex s) f)))
+    (if (= got want) t (error (cat "AMQP " s " flags=" (str f) " expected=" (str want) " got=" (str got))))))
+
+;; Compare two byte vectors element by element.
+(def- eq-bytes ((x &u8-vec) (y &u8-vec) (i i64)) -> bool
+  (or (= i (u8-vec-len x)) (and (= (u8-vec-ref x i) (u8-vec-ref y i)) (eq-bytes x y (+ i 1)))))
+
+;; Assert exact encoded bytes and strict validation roundtrip.
+(def- wire ((b &u8-vec) (s str) (f i64)) -> bool
+  (if (and (= (* (u8-vec-len b) 2) (len s)) (eq-bytes b (hex s) 0) (= (rc b f) 0)) t
+    (error (cat "AMQP wire mismatch: " s))))
+
+;; Assert exact encoded helper bytes without frame wrapping.
+(def- raw-wire ((b &u8-vec) (s str)) -> bool
+  (if (and (= (* (u8-vec-len b) 2) (len s)) (eq-bytes b (hex s) 0)) t
+    (error (cat "AMQP raw wire mismatch: " s))))
+
+;; Assert exact condition or raise a labeled AMQP error.
+(def- must ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "AMQP " msg))))
+
+;; Test protocol header magic, AMQP 1.0 rejection, truncation and direct API.
+(def- protocol-headers () -> bool
+  (and (expect "414d515000000901" 1 0)
+       (expect "414d515000000901" 3 0)
+       (expect "414d51500000090108000000000000ce" 3 0)
+       (expect "414d515003010000" 1 -3)
+       (expect "414d515000010000" 3 -3)
+       (expect "424d515000000901" 1 -3)
+       (expect "414d515000000902" 1 -3)
+       (expect "414d515000000801" 1 -3)
+       (expect "414d5150000009" 1 -3)
+       (expect "414d5150" 3 -3)
+       (expect "414d515000000901010203" 3 -11)
+       (must (= (a/amqp-validate-protocol-header (hex "414d515000000901") 0 8) 8) "hdr direct ok")
+       (must (= (a/amqp-validate-protocol-header (hex "00414d515000000901") 1 9) 9) "hdr offset ok")
+       (must (= (a/amqp-validate-protocol-header (hex "414d515000000901") -1 8) -3) "hdr neg p")
+       (must (= (a/amqp-validate-protocol-header (hex "414d515000000901") 0 9) -3) "hdr end>len")
+       (must (= (a/amqp-validate-protocol-header (hex "414d515000000901") 0 7) -3) "hdr short")))
+
+;; Sweep all 256 frame type bytes and check 0xCE, channel-0, heartbeat and overflow safety.
+(def- frame-types-loop ((i i64) (b !u8-vec)) -> bool
+  (if (= i 256) t
+    (let* (((d !u8-vec) (u8-vec-set (u8-vec-set b 0 i) 2 (if (= i 8) 0 1)))
+           (got (rc d 0))
+           (legal (or (= i 1) (= i 2) (= i 3) (= i 8))))
+      (and (must (equal legal (not (= got -4))) (cat "ftype " (str i)))
+           (frame-types-loop (+ i 1) d)))))
+
+;; Test framing rules, 0xCE end marker, channel-0 invariants, policy and u32be overflow safety.
+(def- framing () -> bool
+  (and (frame-types-loop 0 (hex "00000100000000ce"))
+       (expect "08000000000000ce" 2 0)
+       (expect "08000000000000cf" 2 -4)
+       (expect "0800000000000000" 2 -4)
+       (expect "08000100000000ce" 2 -4)
+       (expect "0800000000000100ce" 2 -4)
+       (expect "08000000000000ce" 6 -9)
+       (expect "08000100000000ce" 6 -4)
+       (expect "03000100000000ce" 2 0)
+       (expect "03000100000003616263ce" 2 0)
+       (expect "03000000000000ce" 0 -4)
+       (expect "03000000000000ce" 2 -4)
+       (expect "0200000000000e003c000000000000000000000000ce" 0 -4)
+       (expect "010000ffffffffce" 2 -2)
+       (expect "0100007fffffffce" 2 -2)
+       (expect "01000080000000ce" 2 -2)
+       (expect "03000100000004616263ce" 2 -2)
+       (expect "030001000000026162" 2 -2)
+       (expect "080000000000" 2 -2)
+       (expect "08000000000000ce080000" 2 -11)
+       (must (= (a/amqp-validate (hex "0300010000000161ce") 0 9 0 8 100 1 4 10 4) -2) "mfs exceeded")
+       (must (= (a/amqp-validate (hex "03000100000000ce") 0 8 0 8 100 1 4 10 4) 0) "mfs exact 8")))
+
+;; Test canonical METHOD frames across all 7 AMQP 0-9-1 classes and channel-0 rules.
+(def- methods () -> bool
+  (and (expect "01000000000003000a00ce" 2 -5)
+       (expect "01000000000004000a0033ce" 2 0)
+       (expect "01000100000004000a0033ce" 0 -5)
+       (expect "01000100000004000a0033ce" 2 -5)
+       (expect "0100000000000400140029ce" 2 -5)
+       (expect "0100000000000400140029ce" 0 0)
+       (expect "0100010000000400140029ce" 2 0)
+       (expect "010001000000040063000ace" 2 -5)
+       (expect "01000000000012000a000a0009000000000000000000000000ce" 2 0)
+       (expect "01000000000005000a000a00ce" 2 -5)
+       (expect "01000000000010000a000b000000000161000000000162ce" 2 0)
+       (expect "01000000000008000a001400000000ce" 2 0)
+       (expect "01000000000008000a001500000000ce" 2 0)
+       (expect "0100000000000c000a001e000000020000003cce" 2 0)
+       (expect "0100000000000c000a001f000000020000003cce" 2 0)
+       (expect "0100000000000b000a001e00000002000000ce" 2 -5)
+       (expect "01000000000008000a0028012f0000ce" 2 0)
+       (expect "01000000000005000a002900ce" 2 0)
+       (expect "0100000000000b000a003200c80000000000ce" 2 0)
+       (expect "01000000000005000a003200ce" 2 -5)
+       (expect "01000000000005000a003300ce" 2 -5)
+       (expect "01000000000004000a0063ce" 2 -5)
+       (expect "010001000000050014000a00ce" 2 0)
+       (expect "010001000000060014000a00ffce" 2 -5)
+       (expect "010001000000080014000b00000000ce" 2 0)
+       (expect "010001000000050014001401ce" 2 0)
+       (expect "01000100000006001400140100ce" 2 -5)
+       (expect "010001000000050014001402ce" 2 -5)
+       (expect "010001000000050014001402ce" 0 0)
+       (expect "010001000000050014001500ce" 2 0)
+       (expect "0100010000000b00140028019400003c0028ce" 2 0)
+       (expect "0100010000000400140063ce" 2 -5)
+       (expect "0100010000000d0028000a000000000000000000ce" 2 0)
+       (expect "010001000000040028000bce" 2 0)
+       (expect "010001000000080028001400000000ce" 2 0)
+       (expect "0100010000000400280015ce" 2 0)
+       (expect "0100010000000400280063ce" 2 -5)
+       (expect "0100010000000c0032000a0000000000000000ce" 2 0)
+       (expect "0100010000000d0032000b000000000000000000ce" 2 0)
+       (expect "0100010000000e0032001400000000000000000000ce" 2 0)
+       (expect "0100010000000400320015ce" 2 0)
+       (expect "010001000000080032001e00000000ce" 2 0)
+       (expect "010001000000080032001f00000005ce" 2 0)
+       (expect "010001000000080032002800000000ce" 2 0)
+       (expect "010001000000080032002900000002ce" 2 0)
+       (expect "0100010000000d00320032000000000000000000ce" 2 0)
+       (expect "0100010000000400320033ce" 2 0)
+       (expect "0100010000000400320063ce" 2 -5)
+       (expect "0100010000000b003c000a00000000000a00ce" 2 0)
+       (expect "01000100000004003c000bce" 2 0)
+       (expect "0100010000000d003c0014000000000000000000ce" 2 0)
+       (expect "01000100000005003c001500ce" 2 0)
+       (expect "01000100000006003c001e0000ce" 2 0)
+       (expect "01000100000005003c001f00ce" 2 0)
+       (expect "0100010000000b003c002800000161016201ce" 2 0)
+       (expect "01000100000009003c00320138000000ce" 2 0)
+       (expect "01000100000010003c003c000000000000000001000000ce" 2 0)
+       (expect "01000100000008003c004600000001ce" 2 0)
+       (expect "01000100000013003c0047000000000000000100000000000000ce" 2 0)
+       (expect "01000100000005003c004800ce" 2 0)
+       (expect "0100010000000d003c0050000000000000000100ce" 2 0)
+       (expect "0100010000000d003c0050000000000000000102ce" 2 -5)
+       (expect "0100010000000d003c005a000000000000000101ce" 2 0)
+       (expect "01000100000005003c006401ce" 2 0)
+       (expect "01000100000005003c006e00ce" 2 0)
+       (expect "01000100000004003c006fce" 2 0)
+       (expect "0100010000000d003c0078000000000000000103ce" 2 0)
+       (expect "01000100000004003c0063ce" 2 -5)
+       (expect "010001000000050055000a00ce" 2 0)
+       (expect "010001000000040055000bce" 2 0)
+       (expect "0100010000000400550063ce" 2 -5)
+       (expect "01000100000004005a000ace" 2 0)
+       (expect "01000100000004005a0014ce" 2 0)
+       (expect "01000100000004005a001ece" 2 0)
+       (expect "01000100000004005a000ace" 10 -9)
+       (expect "01000000000004005a000ace" 10 -5)
+       (expect "01000100000004005a0063ce" 2 -5)))
+
+;; Test CONTENT HEADER: class!=0, weight==0, safe u64 body_size, continuation chain, Basic props.
+(def- content-headers () -> bool
+  (and (expect "0200010000000d003c0000000000000000000000ce" 2 -6)
+       (expect "0200010000000e0000000000000000000000000000ce" 2 -6)
+       (expect "0200010000000e003c000100000000000000000000ce" 2 -6)
+       (expect "0200010000000e003c00000fffffff000000000000ce" 2 0)
+       (expect "0200010000000e003c000010000000000000000000ce" 2 -6)
+       (expect "0200010000000e003c0000ffffffffffffffff0000ce" 2 -6)
+       (expect "0200010000000e003c000000000000000000000001ce" 2 -6)
+       (expect "02000100000010003c0000000000000000000000010000ce" 2 0)
+       (must (= (a/amqp-validate (hex "02000100000010003c0000000000000000000000010000ce") 0 24 2 4096 1024 1 4 10 1) -10) "mpw cap")
+       (must (= (a/amqp-validate (hex "0200010000000f003c00000000000000000000000100ce") 0 23 2 4096 1024 1 4 10 1) -6) "mpw 1b trunc")
+       (expect "0200010000000e003c000000000000000000000002ce" 2 -6)
+       (expect "0200010000000e003c000000000000000000000002ce" 0 0)
+       (expect "0200010000000f003c00000000000000000000000000ce" 2 -6)
+       (expect "02000100000010003c0000000000000000000080000161ce" 2 0)
+       (expect "02000100000010003c0000000000000000000080000100ce" 2 -7)
+       (expect "02000100000010003c0000000000000000000080000100ce" 0 0)
+       (expect "0200010000000f003c00000000000000000000100002ce" 2 0)
+       (expect "0200010000000f003c00000000000000000000100000ce" 2 -6)
+       (expect "0200010000000f003c00000000000000000000100003ce" 2 -6)
+       (expect "0200010000000f003c00000000000000000000100003ce" 0 0)
+       (expect "0200010000000f003c00000000000000000000080009ce" 2 0)
+       (expect "0200010000000f003c0000000000000000000008000ace" 2 -6)
+       (expect "0200010000000f003c0000000000000000000008000ace" 0 0)
+       (expect "02000100000016003c0000000000000000000000400000000065666768ce" 2 0)
+       (expect "02000100000015003c00000000000000000000004000000000656667ce" 2 -6)
+       (expect "02000100000026003c00000000000000000000fffc000000000000010500000000000000000000000000000000ce" 2 0)
+       (expect "020001000000100028000000000000000000000000aabbce" 2 0)))
+
+;; Test UTF-8 / NUL shortstr and longstr boundaries.
+(def- strings () -> bool
+  (and (must (= (a/amqp-validate-shortstr (hex "00") 0 1 t) 1) "empty shortstr")
+       (must (= (a/amqp-validate-shortstr (hex "0161") 0 2 t) 2) "ascii shortstr")
+       (must (= (a/amqp-validate-shortstr (hex "0100") 0 2 t) -7) "nul strict")
+       (must (= (a/amqp-validate-shortstr (hex "0100") 0 2 nil) 2) "nul non-strict")
+       (must (= (a/amqp-validate-shortstr (hex "02c280") 0 3 t) 3) "2b low")
+       (must (= (a/amqp-validate-shortstr (hex "02dfbf") 0 3 t) 3) "2b high")
+       (must (= (a/amqp-validate-shortstr (hex "02c080") 0 3 t) -7) "2b overlong")
+       (must (= (a/amqp-validate-shortstr (hex "02c1bf") 0 3 t) -7) "2b overlong2")
+       (must (= (a/amqp-validate-shortstr (hex "03e0a080") 0 4 t) 4) "3b low")
+       (must (= (a/amqp-validate-shortstr (hex "03e09fbf") 0 4 t) -7) "3b overlong")
+       (must (= (a/amqp-validate-shortstr (hex "03ed9fbf") 0 4 t) 4) "3b pre-surr")
+       (must (= (a/amqp-validate-shortstr (hex "03eda080") 0 4 t) -7) "3b surr")
+       (must (= (a/amqp-validate-shortstr (hex "04f0908080") 0 5 t) 5) "4b low")
+       (must (= (a/amqp-validate-shortstr (hex "04f08fbfbf") 0 5 t) -7) "4b overlong")
+       (must (= (a/amqp-validate-shortstr (hex "04f48fbfbf") 0 5 t) 5) "4b max")
+       (must (= (a/amqp-validate-shortstr (hex "04f4908080") 0 5 t) -7) "4b >10ffff")
+       (must (= (a/amqp-validate-shortstr (hex "03f0908080") 0 4 t) -7) "4b trunc")
+       (must (= (a/amqp-validate-shortstr (hex "03e0a020") 0 4 t) -7) "3b bad tail")
+       (must (= (a/amqp-validate-shortstr (hex "04f090807f") 0 5 t) -7) "4b bad tail")
+       (must (= (a/amqp-validate-shortstr (hex "0261") 0 2 t) -7) "shortstr overrun")
+       (must (= (a/amqp-validate-longstr (hex "00000000") 0 4) 4) "empty longstr")
+       (must (= (a/amqp-validate-longstr (hex "0000000200ff") 0 6) 6) "bin longstr")
+       (must (= (a/amqp-validate-longstr (hex "ffffffff") 0 4) -7) "longstr u32max")
+       (must (= (a/amqp-validate-longstr (hex "00000001") 0 4) -7) "longstr exact overrun")
+       (must (= (a/amqp-validate-longstr (hex "000001") 0 3) -7) "longstr trunc")))
+
+;; Test all 18 AMQP/RabbitMQ field-table and field-array tags, nesting, depth and entry caps.
+(def- tables-and-arrays () -> bool
+  (let* (((all-scalars !u8-vec)
+          (hex (cat "00000073"
+                    "016156"
+                    "01627401"
+                    "016362ff"
+                    "0164427f"
+                    "0165731234"
+                    "0166751234"
+                    "01674901020304"
+                    "01686901020304"
+                    "0169663f800000"
+                    "016a440200000064"
+                    "016b6c0000000000000001"
+                    "016c4c0000000000000002"
+                    "016d64400921fb54442d18"
+                    "016e540000000065000000"
+                    "016f53000000026869"
+                    "01707800000001ff")))
+         ((nested !u8-vec)
+          (hex "000000160166460000000f01614100000008740156490000002a")))
+    (and (must (= (a/amqp-validate-field-table all-scalars 0 (u8-vec-len all-scalars) t 0 16) (u8-vec-len all-scalars)) "all scalars ok")
+         (must (= (a/amqp-validate-field-table all-scalars 0 (u8-vec-len all-scalars) t 0 15) -10) "entries cap")
+         (must (= (a/amqp-validate-field-table nested 0 (u8-vec-len nested) t 2 5) (u8-vec-len nested)) "nested F->A ok")
+         (must (= (a/amqp-validate-field-table nested 0 (u8-vec-len nested) t 1 5) -10) "depth cap 1")
+         (must (= (a/amqp-validate-field-table nested 0 (u8-vec-len nested) t 0 5) -10) "depth cap 0")
+         (must (= (a/amqp-validate-field-table (hex "0000000401617402") 0 8 t 4 10) -8) "bool >1 strict")
+         (must (= (a/amqp-validate-field-table (hex "0000000401617402") 0 8 nil 4 10) 8) "bool >1 non-strict")
+         (must (= (a/amqp-validate-field-table (hex "0000000301615a") 0 7 t 4 10) -8) "unknown tag Z")
+         (must (= (a/amqp-validate-field-table (hex "00000003016174") 0 7 t 4 10) -8) "trunc t")
+         (must (= (a/amqp-validate-field-table (hex "000000050161490102") 0 9 t 4 10) -8) "trunc I")
+         (must (= (a/amqp-validate-field-table (hex "0000000701615300000002") 0 11 t 4 10) -8) "overlong S")
+         (must (= (a/amqp-validate-field-table (hex "0000000401005600") 0 8 t 4 10) -7) "bad key utf8")
+         (must (= (a/amqp-validate-field-table (hex "0000000701614600000005") 0 11 t 4 10) -8) "overlong nested F")
+         (must (= (a/amqp-validate-field-table (hex "00000001") 0 4 t 4 10) -8) "overlong outer table")
+         (must (= (a/amqp-validate-field-table (hex "00000000") 0 4 t -1 10) -1) "neg depth")
+         (must (= (a/amqp-validate-field-table (hex "00000000") 0 4 t 4 -1) -1) "neg entries"))))
+
+;; Test multi-frame stream commit, atomic prefix rollback, dirty metadata and tail preservation.
+(def- streams-and-rollback () -> bool
+  (let* (((good !u8-vec)
+          (hex (cat "414d515000000901"
+                    "01000000000018000a000a0009000000060161560162560000000000000000ce"
+                    "0100010000000b003c002800000165017201ce"
+                    "02000100000015003c00000000000000000000200000000003016856ce"
+                    "030001000000026869ce"
+                    "08000000000000ce")))
+         ((m0 !i64-vec) (i64-vec-make 9 777))
+         ((r1 !i64-vec) (a/amqp-validate-into good 0 (u8-vec-len good) 3 4096 1024 10 4 10 4 m0))
+         (ok1 (and (must (= (a/amqp-meta-rc r1) 0) "stream ok")
+                   (must (= (i64-vec-ref r1 1) 5) "stream frames")
+                   (must (= (i64-vec-ref r1 2) (u8-vec-len good)) "stream bytes")
+                   (must (= (i64-vec-ref r1 3) 8) "stream last type")
+                   (must (= (i64-vec-ref r1 4) 0) "stream last ch")
+                   (must (= (i64-vec-ref r1 5) 0) "stream last class")
+                   (must (= (i64-vec-ref r1 6) 0) "stream last method")
+                   (must (= (i64-vec-ref r1 7) 3) "stream entries")
+                   (must (= (i64-vec-ref r1 8) 777) "stream canary")))
+         ((bad !u8-vec)
+          (hex (cat "01000000000018000a000a0009000000060161560162560000000000000000ce"
+                    "02000100000018003c0000000000000000000020000000000601685601785ace")))
+         ((r2 !i64-vec) (a/amqp-validate-into bad 0 (u8-vec-len bad) 2 4096 1024 10 4 10 4 r1))
+         ((short-m !i64-vec) (a/amqp-validate-into good 0 8 3 4096 1024 10 4 10 4 (i64-vec-make 4 55))))
+    (and ok1
+         (must (= (a/amqp-meta-rc r2) -8) "rollback rc")
+         (must (= (i64-vec-ref r2 1) 1) "rollback frames")
+         (must (= (i64-vec-ref r2 2) 32) "rollback bytes")
+         (must (= (i64-vec-ref r2 3) 1) "rollback type")
+         (must (= (i64-vec-ref r2 4) 0) "rollback ch")
+         (must (= (i64-vec-ref r2 5) 10) "rollback class")
+         (must (= (i64-vec-ref r2 6) 10) "rollback method")
+         (must (= (i64-vec-ref r2 7) 2) "rollback entries atomic")
+         (must (= (i64-vec-ref r2 8) 777) "rollback canary")
+         (must (= (a/amqp-meta-rc short-m) -1) "short meta rc")
+         (must (= (a/amqp-meta-rc (i64-vec-make 4 0)) -1) "short meta direct")
+         (must (= (i64-vec-ref short-m 0) -1) "short meta slot0")
+         (must (= (a/amqp-validate good 0 8 3 4096 1024 0 4 10 4) 0) "header-only max-frames=0")
+         (must (= (a/amqp-validate good 0 (u8-vec-len good) 3 4096 1024 0 4 10 4) -10) "frames cap after header")
+         (must (= (a/amqp-validate (hex "08000000000000ce") 0 8 2 4095 1024 1 4 10 4) -1) "strict mfs<4096")
+         (must (= (a/amqp-validate (hex "08000000000000ce") 0 8 16 4096 1024 1 4 10 4) -1) "flags >15")
+         (must (= (a/amqp-validate (hex "08000000000000ce") -1 8 0 8 1024 1 4 10 1) -1) "neg start")
+         (must (= (a/amqp-validate (hex "08000000000000ce") 0 8 0 7 1024 1 4 10 1) -1) "mfs <8")
+         (must (= (a/amqp-validate (hex "08000000000000ce") 0 8 0 8 -1 1 4 10 1) -1) "neg mbytes")
+         (must (= (a/amqp-validate (hex "08000000000000ce") 0 8 0 8 1024 1 -1 10 1) -1) "neg md")
+         (must (= (a/amqp-validate (hex "08000000000000ce") 0 8 0 8 1024 1 4 10 0) -1) "mpw <1")
+         (must (= (a/amqp-validate (hex "08000000000000ce") 0 8 0 8 8 1 4 10 1) 0) "exact mbytes"))))
+
+;; Test all 12 canonical encoders, byte images, roundtrips and fail-closed rejections.
+(def- encoders () -> bool
+  (let (((ex !u8-vec) (hex "61")) ((rk !u8-vec) (hex "62")) ((z !u8-vec) (hex "")) ((nul !u8-vec) (hex "00")))
+    (and (wire (a/amqp-encode-protocol-header) "414d515000000901" 3)
+         (wire (a/amqp-encode-heartbeat) "08000000000000ce" 2)
+         (wire (a/amqp-encode-frame 8 0 z) "08000000000000ce" 2)
+         (wire (a/amqp-encode-content-body 1 (hex "6869")) "030001000000026869ce" 2)
+         (wire (a/amqp-encode-method 0 10 51 z) "01000000000004000a0033ce" 2)
+         (wire (a/amqp-encode-method 1 20 41 z) "0100010000000400140029ce" 2)
+         (wire (a/amqp-encode-content-header 1 60 5 32768 (hex "0161")) "02000100000010003c0000000000000000000580000161ce" 2)
+         (wire (a/amqp-encode-basic-publish 1 ex rk t nil) "0100010000000b003c002800000161016201ce" 2)
+         (wire (a/amqp-encode-basic-ack 1 42 t) "0100010000000d003c0050000000000000002a01ce" 2)
+         (raw-wire (a/amqp-encode-shortstr ex) "0161")
+         (raw-wire (a/amqp-encode-shortstr z) "00")
+         (raw-wire (a/amqp-encode-longstr (hex "00ff")) "0000000200ff")
+         (raw-wire (a/amqp-encode-longstr z) "00000000")
+         (raw-wire (a/amqp-encode-table-empty) "00000000")
+         (raw-wire (a/amqp-encode-table-kv ex 116 (hex "01")) "0000000401617401")
+         (raw-wire (a/amqp-encode-table-kv ex 86 z) "00000003016156")
+         (must (= (u8-vec-len (a/amqp-encode-frame 4 1 z)) 0) "enc bad ftype")
+         (must (= (u8-vec-len (a/amqp-encode-frame 8 1 z)) 0) "enc hb ch!=0")
+         (must (= (u8-vec-len (a/amqp-encode-frame 3 0 z)) 0) "enc body ch=0")
+         (must (= (u8-vec-len (a/amqp-encode-method 1 10 51 z)) 0) "enc conn ch!=0")
+         (must (= (u8-vec-len (a/amqp-encode-method 0 20 41 z)) 0) "enc chan ch=0")
+         (must (= (u8-vec-len (a/amqp-encode-method 65536 20 41 z)) 0) "enc ch>65535")
+         (must (= (u8-vec-len (a/amqp-encode-method 65537 20 41 z)) 0) "enc mth ch=65537")
+         (must (= (u8-vec-len (a/amqp-encode-content-header 0 60 0 0 z)) 0) "enc hdr ch=0")
+         (must (= (u8-vec-len (a/amqp-encode-content-header 65537 60 0 0 z)) 0) "enc hdr ch=65537")
+         (must (= (u8-vec-len (a/amqp-encode-content-header 1 0 0 0 z)) 0) "enc hdr cls=0")
+         (must (= (u8-vec-len (a/amqp-encode-content-header 1 60 -1 0 z)) 0) "enc hdr neg body")
+         (must (= (u8-vec-len (a/amqp-encode-content-header 1 60 0 32768 z)) 0) "enc hdr trunc prop")
+         (must (= (u8-vec-len (a/amqp-encode-content-body 0 ex)) 0) "enc body ch0")
+         (must (= (u8-vec-len (a/amqp-encode-shortstr nul)) 0) "enc shortstr nul")
+         (must (= (u8-vec-len (a/amqp-encode-shortstr (u8-vec-make 256 97))) 0) "enc shortstr >255")
+         (must (= (u8-vec-len (a/amqp-encode-table-kv ex 116 (hex "02"))) 0) "enc table bool 2")
+         (must (= (u8-vec-len (a/amqp-encode-table-kv ex 90 z)) 0) "enc table bad tag")
+         (must (= (u8-vec-len (a/amqp-encode-table-kv nul 86 z)) 0) "enc table bad key")
+         (must (= (u8-vec-len (a/amqp-encode-basic-publish 0 ex rk nil nil)) 0) "enc pub ch0")
+         (must (= (u8-vec-len (a/amqp-encode-basic-publish 1 nul rk nil nil)) 0) "enc pub nul")
+         (must (= (u8-vec-len (a/amqp-encode-basic-ack 0 1 nil)) 0) "enc ack ch0")
+         (must (= (u8-vec-len (a/amqp-encode-basic-ack 1 -1 nil)) 0) "enc ack neg"))))
+
+;; Reusable allocation-free validation loop across valid and malformed streams.
+(def- gc-loop ((n i64) (good &u8-vec) (bad &u8-vec) (m !i64-vec)) -> i64
+  (if (<= n 0) (a/amqp-meta-rc m)
+    (let* (((a1 !i64-vec) (a/amqp-validate-into good 0 (u8-vec-len good) 3 4096 1024 10 4 10 4 m))
+           (rc1 (a/amqp-meta-rc a1))
+           ((a2 !i64-vec) (a/amqp-validate-into bad 0 (u8-vec-len bad) 2 4096 1024 10 4 10 4 a1))
+           (rc2 (a/amqp-meta-rc a2)))
+      (if (and (= rc1 0) (= rc2 -8)) (gc-loop (- n 1) good bad a2) -99))))
+
+;; Steady-state 0 B GC probe called at n=10000 and n=99999 under -O1 and -O2.
+(def gc-probe ((n i64)) -> i64
+  (let* (((good !u8-vec)
+          (hex (cat "414d515000000901"
+                    "0100010000000b003c002800000165017201ce"
+                    "02000100000015003c00000000000000000000200000000003016856ce"
+                    "030001000000026869ce"
+                    "08000000000000ce")))
+         ((bad !u8-vec) (hex "02000100000015003c0000000000000000000020000000000301685ace"))
+         ((m !i64-vec) (a/amqp-meta-new)))
+    (if (= (gc-loop n good bad m) -8) 0 1)))
+
+;; Fill a long linear stream of HEARTBEAT frames (8 bytes each).
+(def- heartbeats ((b !u8-vec) (i i64)) -> !u8-vec
+  (if (< i 0) b (heartbeats (u8-vec-set (u8-vec-set b i 8) (+ i 7) 206) (- i 8))))
+
+;; Scaling probe: one visit per frame and exact accounting, no stack growth.
+(def linear-probe ((n i64)) -> i64
+  (let* ((size (* 8 n)) ((b !u8-vec) (heartbeats (u8-vec-make size 0) (- size 8)))
+         ((a !i64-vec) (a/amqp-validate-into b 0 size 2 4096 size n 0 0 1 (a/amqp-meta-new))))
+    (if (and (= (a/amqp-meta-rc a) 0) (= (i64-vec-ref a 1) n)) (i64-vec-ref a 2) -1)))
+
+;; Portable conformance entry point.
+(def main () -> str
+  (cond ((not (protocol-headers)) (error "AMQP protocol header"))
+        ((not (framing)) (error "AMQP framing"))
+        ((not (methods)) (error "AMQP methods"))
+        ((not (content-headers)) (error "AMQP content headers"))
+        ((not (strings)) (error "AMQP strings"))
+        ((not (tables-and-arrays)) (error "AMQP tables and arrays"))
+        ((not (streams-and-rollback)) (error "AMQP streams and rollback"))
+        ((not (encoders)) (error "AMQP encoders"))
+        ((not (= (gc-probe 2000) 0)) (error "AMQP reuse"))
+        ((not (= (linear-probe 4096) 32768)) (error "AMQP linear scaling"))
+        (t "AMQP_CHECKED_OK ALL_TESTS_PASSED")))
