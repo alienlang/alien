@@ -253,7 +253,17 @@ Hopper (`sm_90a`) FlashAttention-3 forward/backward kernels (Pure-Alien `lib/tra
 - **Kernels (`92/92` kernel-arch builds at `0` stack / `0` spills):** six `sm_90a` entry points (`k_fa3_fwd_d64_sm90`, `k_fa3_fwd_d128_sm90`, `k_fa3_bwd_dkv_dq_d64_sm90`, `k_fa3_bwd_dkv_dq_d128_sm90`, `k_fa3_bwd_dkv_d64_sm90`, `k_fa3_bwd_dkv_d128_sm90`) plus cubin feature probe `k_fa3_sm90a_probe`, guarded by `#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900) && defined(__CUDA_ARCH_FEAT_SM90_ALL)`.
   - Native `HGMMA.64x64x16.F32.BF16` (`D=64`, `2` CTA/SM) and full-width `HGMMA.64x128x16.F32.BF16` (`D=128` forward `P @ V` and backward `dV`/`dK` via `SWIZZLE_128B` half-tile `LBO`), PTX ISA 8.x `.pred` `scale-d` operands.
   - Also `fence.proxy.async.shared::cta` SMEM handoffs, warpgroup-scoped `barrier.sync 1/2, 128`, double-buffered `Q`/`dO` prefetch, back-to-back async WGMMA (`dV`/`dK` + `dQ`) on `D=64`, `red.relaxed.gpu.global.add.v2.f32` (`REDG.E.ADD.F32x2`), `__fmul_rn` score-scaling parity, `1024 B` SMEM alignment traps.
-  - `cudaGraphUpload` pre-uploads graphs; `bench/ml/train/{gpu_specs.py,format_dual_scorecard.py}` auto-detect device 0 specs and format dual-architecture scorecards.
+  - `cudaGraphUpload` pre-uploads graphs. `bench/ml/train/gpu_specs.py` detects device 0 specs.
+  - Format certified results with `build/alien-run --lib-dir lib --lib-dir bench/ml/train bench/ml/train/format_dual_scorecard.aln --a100 bench/ml/train/results.json --h100 bench/ml/train/results_h100_fp8.json`.
+    Omit either input for a single GPU. Use `--out PATH` to replace a regular file atomically instead of printing the scorecard.
+  - `--out` assumes a single writer in a trusted output directory. It writes and syncs a temporary sibling, checks that the
+    sibling's name still refers to the same inode, then calls `renameat2` in the pinned directory. A substituted sibling
+    is rejected and left in place. `renameat2` takes names rather than descriptors, so another process with write access to
+    that directory could still swap the name between the check and the rename.
+  - Every directory from the root (or the current directory for a relative path) through the output directory must be
+    readable as well as searchable, and must not be a symlink. The formatter opens each one for reading because `fd-openat` has no `O_PATH` mode.
+  - On Linux, `--out` fails before creating the sibling when `/proc/self/limits` is unreadable, when the soft file size limit is
+    smaller than the output, or when a finite limit exceeds `9223372036854775807`.
 - **Physical H100 (`sm_90a`, `132` SMs, `95.1 GiB`, `989.4 TFLOPS` BF16) gates:** memcheck `0` errors (8 suites), racecheck `0` hazards;
   - `bench/ml/train/gate_a_results_h100.json` ALL 9 checks PASS (`pretrain_d64_untied` `cos=0.999981`, `pretrain_d128_tied_qknorm_llama3` `cos=0.999956`, `pretrain_d64_gradaccum2_unequal` `cos=0.999980`, `trajectory_100step` `max_loss_diff=0.001728` + `det_replay_exact=true`, `lora_ckpt_and_empty_skip` `0.0`, `graph_vs_eager_step1` bit-exact, `grpo_full` PASS); Gate R `3/3 APPROVE (0C/0H/0M)`.
 - **H100 ABBA (`bench/ml/train/results_h100.json`, same protocol, vs `PyTorch 2.17 + CUDA 13.3 + torch.compile(mode="default")`; tok/s):** `W1_1B_none` **`53,971.4`** vs `53,695.9` (**`1.006x` `#1`**, CI95 `[1.006, 1.006]`); `W1_1B_full` **`46,275.9`** vs `45,023.3` (**`1.029x` `#1`**, `[1.028, 1.030]`); `W2_3B_full` **`16,151.0`** vs `15,130.6` (**`1.067x` `#1`**, `[1.066, 1.068]`);

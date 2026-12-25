@@ -114,12 +114,11 @@
 (def xar-shell-argv ((args xar-StrList)) -> xar-StrList
   (append (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c") args))
 
-;; Write non-empty raw bytes to stdout verbatim via write-stdout without adding a trailing newline.
-(def xar-write-stdout ((s str)) -> any (!io !try)
-  (if (fx= (len s) 0)
-    nil
-    (let ((_r (xa-try (lambda () (write-stdout s)))))
-      nil)))
+;; A script writes to a capture pipe, so only the runner sees downstream stdout errors.
+(def xar-write-stdout ((s str)) -> bool (!io !try)
+  (or (fx= (len s) 0)
+      (let ((r (xa-try (lambda () (write-stdout s)))))
+        (and (eq (at r 0) 'ok) (at r 1)))))
 
 ;; Build an argv invoking /bin/sh -c with SHELLOPTS and BASHOPTS stripped so caller shell options cannot alter internal helpers.
 (def xar-safe-sh-argv ((script str) (args xar-StrList)) -> xar-StrList
@@ -150,12 +149,11 @@
       ((not (null (xar-try-stat "/dev/stderr"))) (xar-print-err-raw s n))
       (t (xar-write-stdout s)))))
 
-;; Relay captured child stdout and stderr faithfully without adding spurious blank lines or trailing newlines.
-(def xar-forward-io ((out str) (err str)) -> any (!io !fs-ro !exec !try)
-  (progn
-    (xar-write-stdout out)
+;; Always relay child diagnostics, even when forwarding stdout failed.
+(def xar-forward-io ((out str) (err str)) -> bool (!io !fs-ro !exec !try)
+  (let ((ok (xar-write-stdout out)))
     (xar-write-stderr err)
-    nil))
+    ok))
 
 ;; Convert negative signal exit codes from sys-exec into standard POSIX 128+sig status codes.
 (def xar-norm-rc ((rc i64)) -> i64

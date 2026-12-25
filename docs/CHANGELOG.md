@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The [GPU training scorecard](designs/ml/alien-train-gpu-design.md) now formats A100 and H100 results in pure Alien.
+  It rejects unsafe public labels and non-finite metrics before replacing an output file.
+
 - Split AlienDB Mobile test drivers, Web SDK probes and mutant fixtures into modules without changing coverage.
 
 - Trimmed the [AlienTouch](touch.md) web bundle by 122 B gzipped and checked all 11 Kit roles against Android's parser.

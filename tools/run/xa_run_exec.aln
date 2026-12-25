@@ -492,9 +492,9 @@
          (rc (nth 0 ex))
          (out (nth 1 ex))
          (err (nth 2 ex)))
-    (progn
-      (xar-forward-io out err)
-      (xar-norm-rc rc))))
+    (if (or (xar-forward-io out err) (not (fx= rc 0)))
+      (xar-norm-rc rc)
+      (xar-err "Cannot write to stdout" 1))))
 
 ;; Emit compiler diagnostics on failed script compilation and return its normalized exit code.
 (def xar-report-compile-fail ((cres xar-VecRes)) -> i64 (!io !fs-ro !exec !try)

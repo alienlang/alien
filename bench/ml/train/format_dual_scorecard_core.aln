@@ -1,0 +1,272 @@
+;;; Certified ABBA JSON -> public scorecard. No file, locale or process dependencies.
+(module format_dual_scorecard_core
+  (export parse-args scorecard)
+  (import sjson :as j)
+
+  ;; Match ASCII whitespace around public tokens, without stripping NUL or other control bytes.
+  (def- trim ((s str) (lo i64) (hi i64)) -> str
+    (cond ((fx>= lo hi) "")
+          ((space (byte s lo)) (trim s (fx+ lo 1) hi))
+          ((space (byte s (fx- hi 1))) (trim s lo (fx- hi 1)))
+          (t (sub s lo hi))))
+
+  ;; The interior GPU grammar is narrower than the whitespace accepted at the edges.
+  (def- space ((b i64)) -> bool (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; Normalize optional metadata once before checking the allowed tokens.
+  (def- (token a) ((x a)) -> str (if (stringp x) (trim x 0 (len x)) ""))
+
+  ;; Literal search, never a pattern supplied by a benchmark.
+  (def- contains ((s str) (part str)) -> bool (fx>= (string-find s part 0) 0))
+
+  ;; Split the already rounded integer right-to-left in groups of three.
+  (def- commas ((raw str) (end i64) (acc (list str))) -> str
+    (if (fx<= end 3) (string-join (cons (sub raw 0 end) acc) ",")
+      (commas raw (fx- end 3) (cons (sub raw (fx- end 3) end) acc))))
+
+  ;; Only consume a value for a recognized flag. Never let help mask a malformed invocation.
+  (def- options ((args (list str)) (opts (map str str))) -> (map str str)
+    (if (null args) opts
+      (let* ((arg (car args)) (rest (cdr args)) (i (string-find arg "=" 0))
+             (key (if (fx< i 0) arg (sub arg 0 i)))
+             (path (if (fx< i 0) (list-head-or rest "") (sub arg (fx+ i 1) (len arg)))))
+        (cond
+          ((not (or (equal key "--a100") (equal key "--h100") (equal key "--out")))
+           (put opts "error" "Unexpected argument"))
+          ((or (equal path "") (string-eq-at path 0 "-")) (put opts "error" (cat "Missing value for " key)))
+          ((has opts key) (put opts "error" (cat "Duplicate option " key)))
+          (t (options (if (fx< i 0) (cdr rest) rest) (put opts key path)))))))
+
+  ;; Return paths keyed by flag, or an explicit help/error key.
+  (def parse-args ((args (list str))) -> (map str str)
+    (if (or (equal args '("--help")) (equal args '("-h"))) (put (map) "help" "") (options args (map))))
+
+  ;; Take the absolute binary64 significand times a decimal scale, dividing by exactly 2^shift.
+  ;; Round just once, ties to even. Floating multiplication before rounding loses near-ties like 2.675.
+  (def- rounded ((num int) (shift i64)) -> int
+    (cond
+      ((fx<= shift -50) (rounded (* num 1125899906842624) (fx+ shift 50)))
+      ((fx<= shift 0) (* num (fxshl 1 (fx- 0 shift))))
+      ((fx> shift 63) 0)
+      (t (let* ((half (fx/ shift 2)) (d (* (fxshl 1 half) (fxshl 1 (fx- shift half))))
+                (q (/ num d)) (twice (* 2 (mod num d))))
+           (if (or (> twice d) (and (= twice d) (= (mod q 2) 1))) (+ q 1) q)))))
+
+  ;; Render finite binary64, including signed zero, large integers and comma carry across a group.
+  (def- fixed ((x f64) (places i64) (group bool) (plus bool)) -> str
+    (let* ((raw (f64->bits x)) (neg (>= raw 9223372036854775808))
+           (bits (mod raw 9223372036854775808)) (e (/ bits 4503599627370496))
+           (scale (case places (1 10) (2 100) (else 1000)))
+           (sig (+ (mod bits 4503599627370496) 4503599627370496))
+           (n (rounded (* sig scale) (fx- 1075 (if (fixnump e) e 0)))) (whole (str (/ n scale))) (frac (str (mod n scale))))
+      (cat (cond (neg "-") (plus "+") (t "")) (if group (commas whole (len whole) nil) whole)
+           "." (sub "00" 0 (fx- places (len frac))) frac)))
+
+  ;; Plain ungrouped decimal for times, capacities, percentages and speedups.
+  (def- dec ((x f64) (places i64)) -> str (fixed x places nil nil))
+
+  ;; The comparison also rejects NaN. Check after widening exact JSON integers, not just float tokens.
+  (def- (valid-number a) ((x a)) -> bool
+    (and (or (numberp x) (f64p x)) (let ((f (f64 x))) (and (not (f64< f 0.0)) (f64< f (f64 "inf"))))))
+
+  ;; Optional measurements may be absent or explicitly unavailable.
+  (def- (absent a) ((x a)) -> bool (or (null x) (j/json-null-p x)))
+
+  ;; Reject bad measurements even if a different precision or VRAM source is selected.
+  (def- (optional-number a) ((x a)) -> bool (or (absent x) (valid-number x)))
+
+  ;; As in sjson, erase the static type only at the heterogeneous JSON boundary.
+  (def- (node a b) ((x a)) -> b (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; Treat malformed parents as missing fields, never as numeric zero.
+  (def- (field a b) ((m a) (k str)) -> b
+    (node (if (mapp m) (map-get-or m k nil) nil)))
+
+  ;; Protocol counts must be exact, nonnegative integers, not booleans or truncated floats.
+  (def- (count-text a) ((p a) (k str)) -> (? str)
+    (let ((v (field p k))) (cond ((null v) "0") ((and (numberp v) (valid-number v)) (str v)) (t nil))))
+
+  ;; GPU text is the only free-form public field. The ASCII class excludes both Unicode dashes,
+  ;; markup, backticks and controls; the generated Markdown itself uses trusted code spans.
+  (def- allowed ((s str) (i i64) (gpu bool)) -> bool
+    (if (fx= i (len s)) t
+      (let ((b (byte s i)))
+        (and (if gpu
+               (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+                   (contains " ._+/:-" (sub s i (fx+ i 1))))
+               (and (or (fx= b 10) (and (fx>= b 32) (fx< b 127))) (not (or (fx= b 124) (fx= b 60) (fx= b 62)))))
+             (allowed s (fx+ i 1) gpu)))))
+
+  ;; Block both schemes after ASCII case folding even in an otherwise valid SKU suffix.
+  (def- clean ((text str) (gpu bool)) -> bool
+    (and (allowed text 0 gpu)
+         (let ((lower (string-downcase text)))
+           (not (or (contains lower "http://") (contains lower "https://"))))))
+
+  ;; Optional vendor tokens require one or more spaces, the sole permitted whitespace.
+  (def- drop-token ((name str) (token str)) -> str
+    (if (string-eq-at name 0 token) (trim name (len token) (len name)) name))
+
+  ;; Require a real model boundary; e.g. A1000 and A100/ are not A100 variants.
+  (def- model ((name str) (sku str)) -> bool
+    (and (string-eq-at name 0 sku)
+         (or (equal name sku) (contains " -_" (sub name (len sku) (fx+ (len sku) 1))))))
+
+  ;; Preserve the original precedence for unknown SM, including contradictory suffixes.
+  (def- inferred ((gpu str)) -> str
+    (cond ((or (contains gpu "h100") (contains gpu "h200") (contains gpu "h800") (contains gpu "gh200")) "sm_90a")
+          ((contains gpu "b200") "sm_100a") (t "sm_80")))
+
+  ;; Only the two exact slot SMs can survive the SM grammar and expected-architecture check.
+  (def- (hardware-ok a) ((hw a) (gpu str) (hopper bool) (expected str)) -> bool
+    (and (fx> (len gpu) 0) (fx<= (len gpu) 80) (clean gpu t)
+         (let* ((low (string-downcase gpu)) (name (drop-token low "nvidia "))
+                (sku (if hopper name (drop-token name "tesla ")))
+                (sm (field hw "sm_arch")) (cc (field hw "compute_cap"))
+                (arch (token sm)) (cap (token cc)))
+           (and (not (contains low "mig"))
+                (if hopper (model sku "h100") (or (model sku "a100") (model sku "pg509")))
+                (or (absent sm) (stringp sm))
+                (equal expected (if (or (equal arch "") (equal arch "unknown")) (inferred low) arch))
+                (or (absent cc) (and (f64p cc) (f64= cc (if hopper 9.0 8.0)))
+                    (and (stringp cc) (or (equal cap "") (equal cap "unknown") (equal cap (if hopper "9.0" "8.0")))))))))
+
+  ;; Match the public PyTorch compile-mode set exactly, not a general identifier pattern.
+  (def- mode-ok ((mode str)) -> bool
+    (or (equal mode "eager") (equal mode "default") (equal mode "reduce-overhead")
+        (equal mode "max-autotune") (equal mode "max-autotune-no-cudagraphs")))
+
+  ;; Return missing rather than defaulting an incomplete measurement to zero.
+  (def- (median a b) ((m a) (key str)) -> b (field (field m key) "median"))
+
+  ;; Validate shared measurements before any numeric conversion in the formatter.
+  (def- (metrics-ok a) ((m a)) -> bool
+    (and (valid-number (median m "tok_per_s")) (valid-number (median m "step_ms"))
+         (valid-number (median m "mfu_pct")) (valid-number (median m "host_submit_us"))))
+
+  ;; Format paired throughput, step time and utilization in a common layout.
+  (def- (metrics a) ((m a) (fp8 bool)) -> str
+    (cat " `" (fixed (f64 (median m "tok_per_s")) 1 t nil) " tok/s` (`" (dec (f64 (median m "step_ms")) 2)
+         " ms`, " (if fp8 "FP8 MFU" "MFU") " `" (dec (f64 (median m "mfu_pct")) 2) "%`, "))
+
+  ;; Report a delta only when the named source has a corresponding measurement.
+  (def- (memory a) ((pt a) (driver f64)) -> (pair str str)
+    (let* ((src (field pt "nvml_source")) (nvml (equal src "nvidia_smi"))
+           (value (cond (nvml (field pt "nvml_peak_gib"))
+                        ((equal src "torch_reserved_fallback") (field pt "reserved_gib")) (t nil)))
+           (label (if nvml "NVML" "PT reserved")))
+      (if (absent value)
+        (cons "PT VRAM provenance mixed/unknown" "VRAM delta omitted (mixed/unknown provenance)")
+        (cons (cat label " `" (dec (f64 value) 3) " GiB`")
+              (cat "`" (fixed (f64- (f64 value) driver) 2 nil t) " GiB` (" label " minus driver delta)")))))
+
+  ;; Preserve the precision and memory qualifications attached to the two 8B workloads.
+  (def- caveat ((name str) (fp8 bool)) -> str
+    (let ((grpo (equal name "W4_8B_grpo")) (lora (equal name "W3_8B_lora")))
+      (if (or grpo (and lora fp8))
+        (cat " (" (if grpo "Alien FP32 GRPO head logits vs PyTorch BF16 widened to FP32" "")
+             (if fp8 (cat (if grpo "; " "") "Alien retains W_base BF16 + FP8 tail (+"
+                          (if lora "13.22" "13.44") " GiB total FP8 slab: 13.00 GiB W_fp8/W_fp8_t + scales/work)") "") ")") "")))
+
+  ;; A zero denominator means N/A; overflow of a derived finite-input ratio is not publishable.
+  (def- ratio ((a f64) (p f64) (host bool)) -> (? str)
+    (if (f64= a 0.0) (if host "host submit N/A" "cold start N/A")
+      (let ((r (f64/ p a)))
+        (if (valid-number r) (cat "`" (fixed r 1 host nil) (if host "x` host submit ratio" "x` faster cold start")) nil))))
+
+  ;; A present confidence interval must be a pair of finite measurements.
+  (def- (interval a) ((ci a)) -> (? str)
+    (cond ((absent ci) "")
+          ((and (vecp ci) (fx= (len ci) 2) (valid-number (at ci 0)) (valid-number (at ci 1)))
+           (cat " (CI95 `[" (dec (f64 (at ci 0)) 3) ", " (dec (f64 (at ci 1)) 3) "]`)"))
+          (t nil)))
+
+  ;; One known workload is all-or-nothing, including its optional provenance fields.
+  (def- (workload v) ((name str) (w v) (fp8 bool) (label str)) -> (? str)
+    (let* ((a (field w "alien")) (p (field w "pytorch_chunked_compiled")) (sp (field w "speedup_vs_pt_chunked"))
+           (ci (interval (field w "speedup_block_ci95"))) (ac (median a "cold_start_s")) (pc (field p "cold_start_clean_s"))
+           (vram (field a "driver_delta_gib")) (nv (field p "nvml_peak_gib")) (reserved (field p "reserved_gib")))
+      (if (and (metrics-ok a) (metrics-ok p) (valid-number sp) (not (null ci)) (valid-number ac) (valid-number pc)
+               (valid-number vram) (optional-number nv) (optional-number reserved))
+        (let* ((ah (f64 (median a "host_submit_us"))) (mem (memory p (f64 vram)))
+               (cold (ratio (f64 ac) (f64 pc) nil)) (host (ratio ah (f64 (median p "host_submit_us")) t)))
+          (if (or (null cold) (null host)) nil
+            (cat "- `" name "`: Alien" (metrics a fp8) "cold `" (dec (f64 ac) 2) " s`, host `" (dec ah 1)
+                 " us`, driver delta `" (dec (f64 vram) 3) " GiB`) vs " label (metrics p fp8) "clean cold `"
+                 (dec (f64 pc) 2) " s`, " (car mem) "): speedup `" (dec (f64 sp) 3) "x`" ci ", " cold ", "
+                 (cdr mem) ", " host (caveat name fp8) ".\n"))) nil)))
+
+  ;; Traverse the five publication slots, never sort or emit arbitrary JSON keys.
+  (def- (rows v) ((names (list str)) (ws (map str v)) (fp8 bool) (label str) (acc (list str))) -> (pair bool str)
+    (cond ((null names) (cons t (string-join (reverse acc) "")))
+          ((not (has ws (car names))) (rows (cdr names) ws fp8 label acc))
+          (t (let ((line (workload (car names) (field ws (car names)) fp8 label)))
+               (if (null line) (cons nil (cat "Invalid metrics for " (car names)))
+                 (rows (cdr names) ws fp8 label (cons line acc)))))))
+
+  ;; Handle legacy absent metadata without confusing it with invalid present data.
+  (def- (section v) ((data (map str v)) (hopper bool)) -> (pair bool str)
+    (let* ((hw (field data "hardware")) (gpu (token (field hw "gpu_name")))
+           (sm (if hopper "sm_90a" "sm_80")) (p (or (field data "protocol") (map))) (ws (or (field data "workloads") (map))))
+      (cond
+        ((not (hardware-ok hw gpu hopper sm)) (cons nil (cat "Invalid GPU or architecture for " sm)))
+        ((not (and (mapp p) (mapp ws))) (cons nil "Expected protocol and workloads objects"))
+        (t (let* ((flag (or (field p "fp8") (j/json-false))) (fp8 (j/json-true-p flag))
+                  (peak (field hw (if fp8 "peak_fp8_tflops" "peak_bf16_tflops"))) (cap (field hw "total_vram_gib"))
+                  (raw (or (field p "pt_compile_mode") "default")) (mode (token raw))
+                  (blocks (count-text p "blocks")) (warm (count-text p "warmup_steps")) (timed (count-text p "timed_steps")))
+             (cond
+               ((not (mode-ok mode)) (cons nil "Invalid pt_compile_mode"))
+               ((not (and (j/json-bool-p flag) (not (null blocks)) (not (null warm)) (not (null timed))))
+                (cons nil "Invalid protocol counts or fp8"))
+               ((not (and (optional-number cap) (optional-number (field hw "peak_bf16_tflops"))
+                          (optional-number (field hw "peak_fp8_tflops"))))
+                (cons nil "Invalid VRAM capacity or peak"))
+               (t (let* ((heading (cat "### " gpu " (" sm (if (absent cap) "" (cat ", " (dec (f64 cap) 1) " GiB")) ", "
+                                    (if (absent peak) (if fp8 "unknown FP8 peak" "unknown BF16 peak")
+                                      (cat (dec (f64 peak) 1) (if fp8 " TFLOPS FP8 dense peak" " TFLOPS BF16 peak"))) ")\n"))
+                         (protocol (cat "- Protocol: " (if fp8 "Hopper FP8 (E4M3/E5M2 dynamic tensorwise vs torchao Float8)" "BF16")
+                                        ", " blocks " balanced ABBA/BAAB blocks, " warm " warmup, " timed
+                                        " timed steps, PyTorch compile mode `" mode "`.\n"))
+                         (label (cat (if (equal mode "eager") "PyTorch eager" (cat "PyTorch compiled (" mode ")"))
+                                     (if fp8 " + torchao Float8" ""))))
+                    (rows '("W1_1B_none" "W1_1B_full" "W2_3B_full" "W3_8B_lora" "W4_8B_grpo") ws fp8 label
+                          (list protocol heading))))))))))
+
+  ;; sjson rejects overflowing float tokens, but exact integers can exceed binary64 even in
+  ;; unselected measurements. Walk containers without sorting keys (decoder depth <= 128).
+  (def- (finite-array v) ((xs (vec v)) (i i64)) -> bool
+    (or (fx= i (len xs)) (and (finite-tree (at xs i)) (finite-array xs (fx+ i 1)))))
+
+  ;; Iterate the map directly rather than materializing a list of every key.
+  (def- (finite-object v) ((obj (map str v))) -> bool
+    (map-fold (lambda ((ok bool) (_ str) (x v)) -> bool (and ok (finite-tree x))) t obj))
+
+  ;; Non-public metadata may contain signed values; only reject integer overflow here.
+  (def- (finite-tree v) ((x v)) -> bool
+    (cond ((mapp x) (finite-object (node x))) ((vecp x) (finite-array (node x) 0))
+          ((and (numberp x) (not (fixnump x)))
+           (let ((f (f64 x))) (and (f64< f (f64 "inf")) (f64> f (f64 "-inf")))))
+          (t t)))
+
+  ;; A missing slot is distinct from an empty input file.
+  (def- decode ((text (? str)) (hopper bool)) -> (pair bool str)
+    (if (null text) (cons t "")
+      (let ((r (j/decode text)))
+        (cond ((not (eq (car r) 'ok)) (cons nil "Invalid benchmark JSON"))
+              ((not (mapp (cdr r))) (cons nil "Expected benchmark JSON object"))
+              ((not (finite-tree (cdr r))) (cons nil "JSON integer outside finite binary64 range"))
+              (t (section (cdr r) hopper))))))
+
+  ;; Return (success . file bytes) or (nil . diagnostic). No partial scorecards on failure.
+  (def scorecard ((a (? str)) (h (? str))) -> (pair bool str)
+    (let ((aa (decode a nil)) (hh (decode h t)))
+      (cond ((and (null a) (null h)) (cons nil "Pass at least one of --a100 or --h100"))
+            ((not (car aa)) aa) ((not (car hh)) hh)
+            (t (let* ((dual (and (not (null a)) (not (null h))))
+                      (title (cond (dual "## Dual-Architecture GPU Benchmark Scorecard (A100 sm_80 + H100 sm_90a)")
+                                   ((null a) "## GPU Benchmark Scorecard (H100 sm_90a)")
+                                   (t "## GPU Benchmark Scorecard (A100 sm_80)")))
+                      (body (cat title "\n\n" (cdr aa) (if dual "\n" "") (cdr hh))))
+                 (if (clean body nil) (cons t body) (cons nil "Non-OSS scorecard output")))))))
+)
