@@ -153,108 +153,72 @@
   ;; Binary32 base-10 logarithm: ln(x) * log10_e using AMPK_LOG10_E_BITS (0x3EDE5BD9).
   (def log10-32 ((x f64)) -> f64 (f32-round (f64* (log32 x) (f32-bits->f64 1054759897))))
 
-  ;; ---- Precomputed Whisper 400-pt Hann window and Stockham FFT twiddles (binary64 -> single RNE f32) ---- Build periodic Hann window row 0..399: 0.5 * (1 - cos(2*pi*i/400)) rounded once to binary32.
-  (def hann400 () -> (list f64)
-    (hann400-loop 0 nil))
-  ;; Loop for hann400.
+  ;; ---- Precomputed Whisper 400-pt Hann window and Stockham FFT twiddles (binary64 -> single RNE f32) ----
+  ;; Builds the 400-point periodic Hann window as a list of binary32 values.
+  (def hann400 () -> (list f64) (hann400-loop 0 nil))
+  ;; Tail-recursively fills the 400-point Hann window list.
   (def- hann400-loop ((i i64) (acc (list f64))) -> (list f64)
-    (if (fx>= i 400)
-      (reverse acc)
-      (let* ((ang (f64/ (f64* 6.28318530717958647692 (f64 i)) 400.0))
-             (w (rn/r32 (f64* 0.5 (f64- 1.0 (mp/cos ang))))))
-        (hann400-loop (fx+ i 1) (cons w acc)))))
-  ;; First-quadrant binary32 cos(2*pi*q/400) for q in [1, 99], matching g_qcos400 bit for bit.
-  (def- qcos400 ((q i64)) -> f64
-    (rn/r32 (mp/cos (f64/ (f64* 6.28318530717958647692 (f64 q)) 400.0))))
-  ;; Build 400-point FFT twiddles: (cos-list . sin-list) where row0[k] = f32(cos(-2*pi*k/400))
-  ;; and row1[k] = f32(sin(-2*pi*k/400)) for k = 0..399 using exact quarter-turn symmetry
-  ;; (matches ampk_speech_e10_fill_twiddles400 in lib/ml_mobile_speech_native.aln bit for bit).
-  (def fft400-twiddles () -> (pair (list f64) (list f64))
-    (tw400-loop 0 nil nil))
-  ;; Loop for fft400-twiddles.
+    (if (fx>= i 400) (reverse acc)
+      (hann400-loop (fx+ i 1) (cons (rn/r32 (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* 6.28318530717958647692 (f64 i)) 400.0))))) acc))))
+  ;; Evaluates quarter-turn cosine cos(2*pi*q/400) narrowed once to binary32.
+  (def- qcos400 ((q i64)) -> f64 (rn/r32 (mp/cos (f64/ (f64* 6.28318530717958647692 (f64 q)) 400.0))))
+  ;; Build 400-point FFT twiddles: (cos-list . sin-list) using exact quarter-turn symmetry.
+  (def fft400-twiddles () -> (pair (list f64) (list f64)) (tw400-loop 0 nil nil))
+  ;; Tail-recursively builds the 400-point (cos . sin) twiddle lists with exact quadrant symmetry.
   (def- tw400-loop ((k i64) (rc (list f64)) (rs (list f64))) -> (pair (list f64) (list f64))
-    (if (fx>= k 400)
-      (cons (reverse rc) (reverse rs))
-      (let* ((cs (cond
-                   ((fx= k 0) (cons 1.0 0.0))
-                   ((fx< k 100) (cons (qcos400 k) (num/f64-neg (qcos400 (fx- 100 k)))))
-                   ((fx= k 100) (cons 0.0 -1.0))
-                   ((fx< k 200) (cons (num/f64-neg (qcos400 (fx- 200 k))) (num/f64-neg (qcos400 (fx- k 100)))))
-                   ((fx= k 200) (cons -1.0 0.0))
-                   ((fx< k 300) (cons (num/f64-neg (qcos400 (fx- k 200))) (qcos400 (fx- 300 k))))
-                   ((fx= k 300) (cons 0.0 1.0))
-                   (t (cons (qcos400 (fx- 400 k)) (qcos400 (fx- k 300)))))))
+    (if (fx>= k 400) (cons (reverse rc) (reverse rs))
+      (let ((cs (cond ((fx= k 0) (cons 1.0 0.0)) ((fx< k 100) (cons (qcos400 k) (num/f64-neg (qcos400 (fx- 100 k)))))
+                      ((fx= k 100) (cons 0.0 -1.0)) ((fx< k 200) (cons (num/f64-neg (qcos400 (fx- 200 k))) (num/f64-neg (qcos400 (fx- k 100)))))
+                      ((fx= k 200) (cons -1.0 0.0)) ((fx< k 300) (cons (num/f64-neg (qcos400 (fx- k 200))) (qcos400 (fx- 300 k))))
+                      ((fx= k 300) (cons 0.0 1.0)) (t (cons (qcos400 (fx- 400 k)) (qcos400 (fx- k 300)))))))
         (tw400-loop (fx+ k 1) (cons (car cs) rc) (cons (cdr cs) rs)))))
-
-  ;; ---- Vector conversion helpers ---- Convert a list of f64 into a pvec for O(1) indexed access.
+  ;; Converts a list of f64 values into a persistent vector.
   (def- list->pvec-f ((xs (list f64)) (acc (pvec f64))) -> (pvec f64)
     (if (null xs) acc (list->pvec-f (cdr xs) (pvec-push acc (car xs)))))
-  ;; Convert a pvec of f64 slice [i, n) to a list.
+  ;; Slices persistent vector v[i..n) into a list of f64 values.
   (def- pvec->list-f ((v (pvec f64)) (i i64) (n i64) (acc (list f64))) -> (list f64)
     (if (fx>= i n) (reverse acc) (pvec->list-f v (fx+ i 1) n (cons (pvec-ref v i) acc))))
-
-  ;; ---- REFLECT_PAD, RELU, SIGMOID, CONCAT, COPY, MAGNITUDE ----
-  ;; Reflect-pad a 1D binary32 sequence x with pad-left on the left and pad-right on the right
-  ;; (PyTorch/whisper.cpp mode='reflect': edge elements are not repeated); zero-r fills the right pad
-  ;; with zeros instead, as whisper.cpp's log_mel_spectrogram does (AMPK_OPF_PAD_ZERO_R).
+  ;; Reflect-pad a 1D binary32 sequence x (zero-r fills right pad with zeros for whisper.cpp log_mel_spectrogram).
   (def ref-reflect-pad ((xs (list f64)) (pad-left i64) (pad-right i64) (zero-r bool)) -> (list f64)
-    (let* ((v (list->pvec-f xs (pvec-empty)))
-           (n (pvec-len v)))
+    (let* ((v (list->pvec-f xs (pvec-empty))) (n (pvec-len v)))
       (if (or (fx< n 1) (fx< pad-left 0) (fx< pad-right 0) (fx>= pad-left n)
-              (and (not zero-r) (fx>= pad-right n))
-              (fx> pad-right (fx- (fx- 1152921504606846975 n) pad-left)))
-        nil
-        (reflect-loop v n pad-left zero-r 0 (fx+ n (fx+ pad-left pad-right)) nil))))
-  ;; Loop for ref-reflect-pad.
+              (and (not zero-r) (fx>= pad-right n)) (fx> pad-right (fx- (fx- 1152921504606846975 n) pad-left)))
+        nil (reflect-loop v n pad-left zero-r 0 (fx+ n (fx+ pad-left pad-right)) nil))))
+  ;; Tail-recursively materializes reflect-padded (or zero-right-padded) output samples.
   (def- reflect-loop ((v (pvec f64)) (n i64) (pl i64) (zero-r bool) (i i64) (tot i64) (acc (list f64))) -> (list f64)
-    (if (fx>= i tot)
-      (reverse acc)
-      (let ((x (cond
-                 ((fx< i pl) (pvec-ref v (fx- pl i)))
-                 ((fx< i (fx+ pl n)) (pvec-ref v (fx- i pl)))
-                 (zero-r 0.0)
-                 (t (pvec-ref v (fx- (fx- (fx* 2 n) 2) (fx- i pl)))))))
+    (if (fx>= i tot) (reverse acc)
+      (let ((x (cond ((fx< i pl) (pvec-ref v (fx- pl i))) ((fx< i (fx+ pl n)) (pvec-ref v (fx- i pl)))
+                     (zero-r 0.0) (t (pvec-ref v (fx- (fx- (fx* 2 n) 2) (fx- i pl)))))))
         (reflect-loop v n pl zero-r (fx+ i 1) tot (cons (rn/r32 x) acc)))))
-  ;; Elementwise binary32 ReLU with non-finite check (AMPK_OP_RELU).
+  ;; Elementwise binary32 ReLU over finite inputs (AMPK_OP_RELU).
   (def ref-relu ((xs (list f64))) -> (pair i64 (list f64))
-    (if (not (rn/all-finite-p xs))
-      (cons (rn/err-nonfinite) nil)
-      (cons (rn/err-ok) (relu-loop xs nil))))
-  ;; Loop for ref-relu.
+    (if (not (rn/all-finite-p xs)) (cons (rn/err-nonfinite) nil) (cons (rn/err-ok) (relu-loop xs nil))))
+  ;; Tail-recursively applies binary32 ReLU across xs.
   (def- relu-loop ((xs (list f64)) (acc (list f64))) -> (list f64)
     (if (null xs) (reverse acc) (relu-loop (cdr xs) (cons (rn/relu32 (rn/r32 (car xs))) acc))))
-  ;; Elementwise binary32 sigmoid with non-finite check (AMPK_OP_SIGMOID).
+  ;; Elementwise binary32 logistic sigmoid over finite inputs (AMPK_OP_SIGMOID).
   (def ref-sigmoid ((xs (list f64))) -> (pair i64 (list f64))
-    (if (not (rn/all-finite-p xs))
-      (cons (rn/err-nonfinite) nil)
-      (cons (rn/err-ok) (sigmoid-loop xs nil))))
-  ;; Loop for ref-sigmoid.
+    (if (not (rn/all-finite-p xs)) (cons (rn/err-nonfinite) nil) (cons (rn/err-ok) (sigmoid-loop xs nil))))
+  ;; Tail-recursively applies binary32 sigmoid across xs.
   (def- sigmoid-loop ((xs (list f64)) (acc (list f64))) -> (list f64)
     (if (null xs) (reverse acc) (sigmoid-loop (cdr xs) (cons (sigmoid32 (car xs)) acc))))
-  ;; Concatenate two binary32 activation vectors (AMPK_OP_CONCAT).
-  (def ref-concat ((a (list f64)) (b (list f64))) -> (list f64)
-    (append a b))
-  ;; Copy n binary32 elements starting at offset off (AMPK_OP_COPY); returns nil if out of range.
+  ;; Concatenates two binary32 sequences (AMPK_OP_CONCAT).
+  (def ref-concat ((a (list f64)) (b (list f64))) -> (list f64) (append a b))
+  ;; Copies n elements starting at off from xs, returning nil on out-of-range slice (AMPK_OP_COPY).
   (def ref-copy ((xs (list f64)) (off i64) (n i64)) -> (list f64)
     (let* ((v (list->pvec-f xs (pvec-empty))) (m (pvec-len v)))
-      (if (or (fx< off 0) (fx< n 0) (fx> off m) (fx> n (fx- m off)))
-        nil
-        (pvec->list-f v off (fx+ off n) nil))))
-  ;; Complex magnitude sqrt(re^2 + im^2) over interleaved (re, im) pairs with non-finite checks (AMPK_OP_MAGNITUDE).
-  (def ref-magnitude ((xs (list f64))) -> (pair i64 (list f64))
-    (mag-loop xs nil))
-  ;; Loop for ref-magnitude.
+      (if (or (fx< off 0) (fx< n 0) (fx> off m) (fx> n (fx- m off))) nil (pvec->list-f v off (fx+ off n) nil))))
+  ;; Computes pairwise binary32 complex magnitude sqrt(re^2 + im^2) over interleaved pairs (AMPK_OP_MAGNITUDE).
+  (def ref-magnitude ((xs (list f64))) -> (pair i64 (list f64)) (mag-loop xs nil))
+  ;; Tail-recursively evaluates complex magnitude pairs, rejecting odd length or non-finite values.
   (def- mag-loop ((xs (list f64)) (acc (list f64))) -> (pair i64 (list f64))
     (cond
       ((null xs) (cons (rn/err-ok) (reverse acc)))
       ((null (cdr xs)) (cons (rn/err-arg) nil))
       (t (let ((re (rn/r32 (car xs))) (im (rn/r32 (cadr xs))))
-           (if (or (not (finite32-p re)) (not (finite32-p im)))
-             (cons (rn/err-nonfinite) nil)
+           (if (or (not (finite32-p re)) (not (finite32-p im))) (cons (rn/err-nonfinite) nil)
              (let ((s (rn/r32-add (rn/r32-mul re re) (rn/r32-mul im im))))
-               (if (not (finite32-p s))
-                 (cons (rn/err-nonfinite) nil)
-                 (mag-loop (cdr (cdr xs)) (cons (sqrt32 s) acc)))))))))
+               (if (not (finite32-p s)) (cons (rn/err-nonfinite) nil) (mag-loop (cdr (cdr xs)) (cons (sqrt32 s) acc)))))))))
 
   ;; ---- 400-point Stockham mixed-radix FFT (5 * 5 * 4 * 4) and STFT_POWER (AMPK_OP_STFT_POWER) ----
   ;; Inline binary32 radix-5 complex butterfly storing 5 outputs into dst[ob+k*st | +400] (binds args once, 0 ULP).
@@ -277,50 +241,56 @@
             ((d1# !f32-vec) (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set ,dst ,ob (f64+ __a0r (f32-round (f64+ t1r# t2r#)))) o1# (f64- m1r# n1i#)) o2# (f64- m2r# n2i#)) o3# (f64+ m2r# n2i#)) o4# (f64+ m1r# n1i#))))
        (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set d1# (fx+ ,ob 400) (f64+ __a0i (f32-round (f64+ t1i# t2i#)))) (fx+ o1# 400) (f64+ m1i# n1r#)) (fx+ o2# 400) (f64+ m2i# n2r#)) (fx+ o3# 400) (f64- m2i# n2r#)) (fx+ o4# 400) (f64- m1i# n1r#))))
   ;; Inline binary32 complex multiply real/imag parts: (xr + i*xi) * (wr + i*wi).
+  ;; Real part of binary32 complex product (xr*wr - xi*wi).
   (defmacro cmul32-r (xr xi wr wi) `(f32-round (f64- (f32-round (f64* ,xr ,wr)) (f32-round (f64* ,xi ,wi)))))
+  ;; Imaginary part of binary32 complex product (xr*wi + xi*wr).
   (defmacro cmul32-i (xr xi wr wi) `(f32-round (f64+ (f32-round (f64* ,xr ,wi)) (f32-round (f64* ,xi ,wr)))))
-  ;; Inline binary32 radix-4 butterfly body storing 4 outputs (full=t) or 2 outputs (full=nil) into dst (binds args once, 8-wide AVX2).
-  (defmacro r4-store (dst o0 o1 o2 o3 o0i o1i o2i o3i full-p a0r a0i a1r a1i a2r a2i a3r a3i)
+  ;; Inline binary32 radix-4 butterfly body storing 4 outputs into dst (j=0 peel helper, 0 ULP).
+  (defmacro r4-store (dst o0 o1 o2 o3 o0i o1i o2i o3i a0r a0i a1r a1i a2r a2i a3r a3i)
     `(let* ((__a0r ,a0r) (__a0i ,a0i) (__a1r ,a1r) (__a1i ,a1i) (__a2r ,a2r) (__a2i ,a2i) (__a3r ,a3r) (__a3i ,a3i)
             (__t0r (f32-round (f64+ __a0r __a2r))) (__t0i (f32-round (f64+ __a0i __a2i)))
             (__t1r (f32-round (f64- __a0r __a2r))) (__t1i (f32-round (f64- __a0i __a2i)))
             (__t2r (f32-round (f64+ __a1r __a3r))) (__t2i (f32-round (f64+ __a1i __a3i)))
-            (__t3r (f32-round (f64- __a1r __a3r))) (__t3i (f32-round (f64- __a1i __a3i))))
-       ,(if full-p
-          `(let (((__d1 !f32-vec) (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set ,dst ,o0 (f64+ __t0r __t2r)) ,o1 (f64+ __t1r __t3i)) ,o2 (f64- __t0r __t2r)) ,o3 (f64- __t1r __t3i))))
-             (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set __d1 ,o0i (f64+ __t0i __t2i)) ,o1i (f64- __t1i __t3r)) ,o2i (f64- __t0i __t2i)) ,o3i (f64+ __t1i __t3r)))
-          `(f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set ,dst ,o0 (f64+ __t0r __t2r)) ,o1 (f64+ __t1r __t3i)) ,o0i (f64+ __t0i __t2i)) ,o1i (f64- __t1i __t3r)))))
-  ;; Stage-1 real-input radix-5 Stockham butterfly on flat f32-vec (0 ULP exact).
-  (def- stockham-r5-s1 ((src &f32-vec) (dst !f32-vec) (c1 f64) (s1 f64) (c2 f64) (s2 f64) (s i64)) -> !f32-vec
+            (__t3r (f32-round (f64- __a1r __a3r))) (__t3i (f32-round (f64- __a1i __a3i)))
+            ((__d1 !f32-vec) (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set ,dst ,o0 (f64+ __t0r __t2r)) ,o1 (f64+ __t1r __t3i)) ,o2 (f64- __t0r __t2r)) ,o3 (f64- __t1r __t3i))))
+       (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set __d1 ,o0i (f64+ __t0i __t2i)) ,o1i (f64- __t1i __t3r)) ,o2i (f64- __t0i __t2i)) ,o3i (f64+ __t1i __t3r))))
+  ;; Stage-1 real-input radix-5 Stockham real outputs into b1[0, 80, 160 + s] (8-wide AVX2, 0 spills).
+  (def- stockham-r5-s1-re ((src &f32-vec) (dst !f32-vec) (c1 f64) (c2 f64) (s i64)) -> !f32-vec
     (if (fx>= s 80) dst
-      (let* ((a0r (f32-vec-ref src s)) (a1r (f32-vec-ref src (fx+ s 80)))
-             (a2r (f32-vec-ref src (fx+ s 160))) (a3r (f32-vec-ref src (fx+ s 240))) (a4r (f32-vec-ref src (fx+ s 320)))
-             (t1r (f32-round (f64+ a1r a4r))) (t2r (f32-round (f64+ a2r a3r)))
-             (d1r (f32-round (f64- a1r a4r))) (d2r (f32-round (f64- a2r a3r)))
-             (m1r (f64+ a0r (f32-round (f64+ (f32-round (f64* c1 t1r)) (f32-round (f64* c2 t2r))))))
-             (m2r (f64+ a0r (f32-round (f64+ (f32-round (f64* c2 t1r)) (f32-round (f64* c1 t2r))))))
-             (n1r (f32-round (f64+ (f32-round (f64* s1 d1r)) (f32-round (f64* s2 d2r)))))
-             (n2r (f32-round (f64- (f32-round (f64* s2 d1r)) (f32-round (f64* s1 d2r)))))
-             (ob (fx* s 5)) (o1 (fx+ ob 1)) (o2 (fx+ ob 2)) (o3 (fx+ ob 3)) (o4 (fx+ ob 4))
-             ((d1 !f32-vec) (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set dst ob (f64+ a0r (f32-round (f64+ t1r t2r)))) o1 m1r) o2 m2r) o3 m2r) o4 m1r))
-             ((d2 !f32-vec) (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set d1 (fx+ ob 400) 0.0) (fx+ o1 400) (f64+ 0.0 n1r)) (fx+ o2 400) (f64+ 0.0 n2r)) (fx+ o3 400) (f64- 0.0 n2r)) (fx+ o4 400) (f64- 0.0 n1r))))
-        (stockham-r5-s1 src d2 c1 s1 c2 s2 (fx+ s 1)))))
-  ;; Stage-2 radix-5 Stockham DIT j=0 pass (trivial twiddles=1, 0 ULP).
+      (let* ((a0 (f32-vec-ref src s)) (t1 (f32-round (f64+ (f32-vec-ref src (fx+ s 80)) (f32-vec-ref src (fx+ s 320)))))
+             (t2 (f32-round (f64+ (f32-vec-ref src (fx+ s 160)) (f32-vec-ref src (fx+ s 240)))))
+             (m1 (f64+ a0 (f32-round (f64+ (f32-round (f64* c1 t1)) (f32-round (f64* c2 t2))))))
+             (m2 (f64+ a0 (f32-round (f64+ (f32-round (f64* c2 t1)) (f32-round (f64* c1 t2)))))))
+        (stockham-r5-s1-re src (f32-vec-set (f32-vec-set (f32-vec-set dst s (f64+ a0 (f32-round (f64+ t1 t2)))) (fx+ s 80) m1) (fx+ s 160) m2) c1 c2 (fx+ s 1)))))
+  ;; Stage-1 real-input radix-5 Stockham imaginary outputs into b1[480..799] (8-wide AVX2, 0 spills).
+  (def- stockham-r5-s1-im ((src &f32-vec) (dst !f32-vec) (s1 f64) (s2 f64) (s i64)) -> !f32-vec
+    (if (fx>= s 80) dst
+      (let* ((d1 (f32-round (f64- (f32-vec-ref src (fx+ s 80)) (f32-vec-ref src (fx+ s 320)))))
+             (d2 (f32-round (f64- (f32-vec-ref src (fx+ s 160)) (f32-vec-ref src (fx+ s 240)))))
+             (n1 (f32-round (f64+ (f32-round (f64* s1 d1)) (f32-round (f64* s2 d2)))))
+             (n2 (f32-round (f64- (f32-round (f64* s2 d1)) (f32-round (f64* s1 d2))))))
+        (stockham-r5-s1-im src (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set dst (fx+ s 480) (f64+ 0.0 n1)) (fx+ s 560) (f64+ 0.0 n2)) (fx+ s 640) (f64- 0.0 n2)) (fx+ s 720) (f64- 0.0 n1)) s1 s2 (fx+ s 1)))))
+  ;; Stage-1 conjugate-symmetry mirror copying m2/m1 to b1[240/320+s] and zeroing DC imag b1[400+s].
+  (def- stockham-r5-s1-sym ((dst !f32-vec) (s i64)) -> !f32-vec
+    (if (fx>= s 80) dst
+      (let ((m1 (f32-vec-ref dst (fx+ s 80))) (m2 (f32-vec-ref dst (fx+ s 160))))
+        (stockham-r5-s1-sym (f32-vec-set (f32-vec-set (f32-vec-set dst (fx+ s 240) m2) (fx+ s 320) m1) (fx+ s 400) 0.0) (fx+ s 1)))))
+  ;; Stage-2 radix-5 Stockham DIT j=0 pass reading unit-stride b1[s + 16*k] (trivial twiddles=1, 0 ULP).
   (def- stockham-r5-s2-j0 ((src &f32-vec) (dst !f32-vec) (c1 f64) (s1 f64) (c2 f64) (s2 f64) (s i64)) -> !f32-vec
     (if (fx>= s 16) dst
-      (let* ((i0 (fx* s 5)) (i1 (fx+ i0 80)) (i2 (fx+ i0 160)) (i3 (fx+ i0 240)) (i4 (fx+ i0 320)))
+      (let* ((i1 (fx+ s 16)) (i2 (fx+ s 32)) (i3 (fx+ s 48)) (i4 (fx+ s 64)))
         (stockham-r5-s2-j0 src
-          (r5-store dst (fx* s 25) 5 c1 s1 c2 s2 (f32-vec-ref src i0) (f32-vec-ref src (fx+ i0 400))
+          (r5-store dst (fx* s 25) 5 c1 s1 c2 s2 (f32-vec-ref src s) (f32-vec-ref src (fx+ s 400))
             (f32-vec-ref src i1) (f32-vec-ref src (fx+ i1 400)) (f32-vec-ref src i2) (f32-vec-ref src (fx+ i2 400))
             (f32-vec-ref src i3) (f32-vec-ref src (fx+ i3 400)) (f32-vec-ref src i4) (f32-vec-ref src (fx+ i4 400)))
           c1 s1 c2 s2 (fx+ s 1)))))
-  ;; Stage-2 radix-5 Stockham DIT j=1..4 pass (j outer so twiddles stay loop-invariant, 0 ULP).
+  ;; Stage-2 radix-5 Stockham DIT j=1..4 pass reading unit-stride b1[j*80 + s + 16*k] (j outer, hoisted twiddles, 0 ULP).
   (def- stockham-r5-s2 ((src &f32-vec) (dst !f32-vec) (twr f32-vec) (twi f32-vec) (j i64) (s i64)) -> !f32-vec
     (cond
       ((fx>= j 5) dst)
       ((fx>= s 16) (stockham-r5-s2 src dst twr twi (fx+ j 1) 0))
       (t
-       (let* ((i0 (fx+ (fx* s 5) j)) (i1 (fx+ i0 80)) (i2 (fx+ i0 160)) (i3 (fx+ i0 240)) (i4 (fx+ i0 320))
+       (let* ((i0 (fx+ (fx* j 80) s)) (i1 (fx+ i0 16)) (i2 (fx+ i0 32)) (i3 (fx+ i0 48)) (i4 (fx+ i0 64))
               (x1r (f32-vec-ref src i1)) (x1i (f32-vec-ref src (fx+ i1 400))) (x2r (f32-vec-ref src i2)) (x2i (f32-vec-ref src (fx+ i2 400)))
               (x3r (f32-vec-ref src i3)) (x3i (f32-vec-ref src (fx+ i3 400))) (x4r (f32-vec-ref src i4)) (x4i (f32-vec-ref src (fx+ i4 400)))
               (k1 (fxshl j 4)) (k2 (fxshl k1 1)) (k3 (fx+ k2 k1)) (k4 (fxshl k2 1))
@@ -343,49 +313,69 @@
                               dst))
              ((d1 !f32-vec) (f32-vec-set (f32-vec-set (f32-vec-set d0 (fx+ j 150) (f32-vec-ref twr j)) (fx+ j 250) (f32-vec-ref twi j)) (fx+ j 350) (f32-vec-ref twr m2))))
         (pack-s34-tw twr twi (fx+ j 1) (f32-vec-set (f32-vec-set (f32-vec-set d1 (fx+ j 450) (f32-vec-ref twi m2)) (fx+ j 550) (f32-vec-ref twr m3)) (fx+ j 650) (f32-vec-ref twi m3))))))
-  ;; Stage-3 radix-4 butterfly loop over j in [1..25) for one group (ib = s*25, ob = s*100; 0 ULP).
-  (def- stockham-r4-s3-j ((src &f32-vec) (dst !f32-vec) (tw f32-vec) (ib i64) (ob i64) (j i64)) -> !f32-vec
+  ;; 8-wide AVX2 in-place binary32 complex multiply on buf[ro+j | io+j] *= tw[wro+j | wio+j] for j in [1..end) (6 YMM peak, 0 spills, 0 ULP).
+  (def- r4-cmul-ip ((buf !f32-vec) (tw f32-vec) (ro i64) (io i64) (wro i64) (wio i64) (j i64) (end i64)) -> !f32-vec
+    (if (fx>= j end) buf
+      (let* ((xr (f32-vec-ref buf (fx+ ro j))) (xi (f32-vec-ref buf (fx+ io j)))
+             (wr (f32-vec-ref tw (fx+ wro j))) (wi (f32-vec-ref tw (fx+ wio j))))
+        (r4-cmul-ip (f32-vec-set (f32-vec-set buf (fx+ ro j) (f64- (f32-round (f64* xr wr)) (f32-round (f64* xi wi))))
+                                 (fx+ io j) (f64+ (f32-round (f64* xr wi)) (f32-round (f64* xi wr))))
+          tw ro io wro wio (fx+ j 1) end))))
+  ;; 8-wide AVX2 Stage-3 radix-4 real butterfly pass over j in [1..25) (4 stores -> 0 spills, 0 ULP).
+  (def- stockham-r4-s3-re ((src &f32-vec) (dst !f32-vec) (ib i64) (ob i64) (j i64)) -> !f32-vec
     (if (fx>= j 25) dst
-      (let* ((x1r (f32-vec-ref src (fx+ ib (fx+ j 100)))) (x1i (f32-vec-ref src (fx+ ib (fx+ j 500))))
-             (x2r (f32-vec-ref src (fx+ ib (fx+ j 200)))) (x2i (f32-vec-ref src (fx+ ib (fx+ j 600))))
-             (x3r (f32-vec-ref src (fx+ ib (fx+ j 300)))) (x3i (f32-vec-ref src (fx+ ib (fx+ j 700))))
-             (w1r (f32-vec-ref tw j)) (w1i (f32-vec-ref tw (fx+ j 25))) (w2r (f32-vec-ref tw (fx+ j 50)))
-             (w2i (f32-vec-ref tw (fx+ j 75))) (w3r (f32-vec-ref tw (fx+ j 100))) (w3i (f32-vec-ref tw (fx+ j 125))))
-        (stockham-r4-s3-j src
-          (r4-store dst (fx+ ob j) (fx+ ob (fx+ j 25)) (fx+ ob (fx+ j 50)) (fx+ ob (fx+ j 75))
-            (fx+ ob (fx+ j 400)) (fx+ ob (fx+ j 425)) (fx+ ob (fx+ j 450)) (fx+ ob (fx+ j 475)) t
-            (f32-vec-ref src (fx+ ib j)) (f32-vec-ref src (fx+ ib (fx+ j 400)))
-            (cmul32-r x1r x1i w1r w1i) (cmul32-i x1r x1i w1r w1i) (cmul32-r x2r x2i w2r w2i) (cmul32-i x2r x2i w2r w2i)
-            (cmul32-r x3r x3i w3r w3i) (cmul32-i x3r x3i w3r w3i))
-          tw ib ob (fx+ j 1)))))
-  ;; Stage-3 radix-4 outer group loop (s=0..3): peels j=0 (trivial twiddles=1), runs j=1..24.
-  (def- stockham-r4-s3 ((src &f32-vec) (dst !f32-vec) (tw f32-vec) (s i64)) -> !f32-vec
-    (if (fx>= s 4) dst
-      (let* ((ib (fx* s 25)) (ob (fx* s 100))
-             ((d1 !f32-vec) (r4-store dst ob (fx+ ob 25) (fx+ ob 50) (fx+ ob 75) (fx+ ob 400) (fx+ ob 425) (fx+ ob 450) (fx+ ob 475) t
-                              (f32-vec-ref src ib) (f32-vec-ref src (fx+ ib 400)) (f32-vec-ref src (fx+ ib 100)) (f32-vec-ref src (fx+ ib 500))
-                              (f32-vec-ref src (fx+ ib 200)) (f32-vec-ref src (fx+ ib 600)) (f32-vec-ref src (fx+ ib 300)) (f32-vec-ref src (fx+ ib 700)))))
-        (stockham-r4-s3 src (stockham-r4-s3-j src d1 tw ib ob 1) tw (fx+ s 1)))))
-  ;; Stage-4 radix-4 unit-stride 8-wide AVX2 butterfly loop over j in [1..100) (writes live bins 1..199, 0 ULP).
-  (def- stockham-r4-s4-j ((src &f32-vec) (dst !f32-vec) (tw f32-vec) (j i64)) -> !f32-vec
+      (let* ((a0r (f32-vec-ref src (fx+ ib j))) (a2r (f32-vec-ref src (fx+ ib (fx+ j 200))))
+             (t0r (f32-round (f64+ a0r a2r))) (t1r (f32-round (f64- a0r a2r)))
+             (t2r (f32-round (f64+ (f32-vec-ref src (fx+ ib (fx+ j 100))) (f32-vec-ref src (fx+ ib (fx+ j 300))))))
+             (t3i (f32-round (f64- (f32-vec-ref src (fx+ ib (fx+ j 500))) (f32-vec-ref src (fx+ ib (fx+ j 700)))))))
+        (stockham-r4-s3-re src
+          (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set dst (fx+ ob j) (f64+ t0r t2r)) (fx+ ob (fx+ j 25)) (f64+ t1r t3i))
+                                    (fx+ ob (fx+ j 50)) (f64- t0r t2r)) (fx+ ob (fx+ j 75)) (f64- t1r t3i))
+          ib ob (fx+ j 1)))))
+  ;; 8-wide AVX2 Stage-3 radix-4 imaginary butterfly pass over j in [1..25) (4 stores -> 0 spills, 0 ULP).
+  (def- stockham-r4-s3-im ((src &f32-vec) (dst !f32-vec) (ib i64) (ob i64) (j i64)) -> !f32-vec
+    (if (fx>= j 25) dst
+      (let* ((a0i (f32-vec-ref src (fx+ ib (fx+ j 400)))) (a2i (f32-vec-ref src (fx+ ib (fx+ j 600))))
+             (t0i (f32-round (f64+ a0i a2i))) (t1i (f32-round (f64- a0i a2i)))
+             (t2i (f32-round (f64+ (f32-vec-ref src (fx+ ib (fx+ j 500))) (f32-vec-ref src (fx+ ib (fx+ j 700))))))
+             (t3r (f32-round (f64- (f32-vec-ref src (fx+ ib (fx+ j 100))) (f32-vec-ref src (fx+ ib (fx+ j 300)))))))
+        (stockham-r4-s3-im src
+          (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set dst (fx+ ob (fx+ j 400)) (f64+ t0i t2i)) (fx+ ob (fx+ j 425)) (f64- t1i t3r))
+                                    (fx+ ob (fx+ j 450)) (f64- t0i t2i)) (fx+ ob (fx+ j 475)) (f64+ t1i t3r))
+          ib ob (fx+ j 1)))))
+  ;; Stage-4 radix-4 8-wide AVX2 zero-spill butterfly over pre-twiddled src[j=1..100) (writes live bins 1..199, 0 ULP).
+  (def- stockham-r4-s4-bf ((src &f32-vec) (dst !f32-vec) (j i64)) -> !f32-vec
     (if (fx>= j 100) dst
-      (let* ((x1r (f32-vec-ref src (fx+ j 100))) (x1i (f32-vec-ref src (fx+ j 500)))
-             (x2r (f32-vec-ref src (fx+ j 200))) (x2i (f32-vec-ref src (fx+ j 600)))
-             (x3r (f32-vec-ref src (fx+ j 300))) (x3i (f32-vec-ref src (fx+ j 700)))
-             (w1r (f32-vec-ref tw (fx+ j 150))) (w1i (f32-vec-ref tw (fx+ j 250))) (w2r (f32-vec-ref tw (fx+ j 350)))
-             (w2i (f32-vec-ref tw (fx+ j 450))) (w3r (f32-vec-ref tw (fx+ j 550))) (w3i (f32-vec-ref tw (fx+ j 650))))
-        (stockham-r4-s4-j src
-          (r4-store dst j (fx+ j 100) 0 0 (fx+ j 400) (fx+ j 500) 0 0 nil
-            (f32-vec-ref src j) (f32-vec-ref src (fx+ j 400))
-            (cmul32-r x1r x1i w1r w1i) (cmul32-i x1r x1i w1r w1i) (cmul32-r x2r x2i w2r w2i) (cmul32-i x2r x2i w2r w2i)
-            (cmul32-r x3r x3i w3r w3i) (cmul32-i x3r x3i w3r w3i))
-          tw (fx+ j 1)))))
-  ;; Stage-4 entry: peels j=0 (writing bins 0, 100, 200) and calls 8-wide AVX2 stockham-r4-s4-j over j=1..99.
-  (def- stockham-r4-s4 ((src &f32-vec) (dst !f32-vec) (tw f32-vec)) -> !f32-vec
-    (let (((d1 !f32-vec) (r4-store dst 0 100 200 300 400 500 600 700 t
+      (let* ((a0r (f32-vec-ref src j)) (a2r (f32-vec-ref src (fx+ j 200)))
+             (t0r (f32-round (f64+ a0r a2r))) (t1r (f32-round (f64- a0r a2r)))
+             (a1r (f32-vec-ref src (fx+ j 100))) (a3r (f32-vec-ref src (fx+ j 300)))
+             (t2r (f32-round (f64+ a1r a3r))) (t3r (f32-round (f64- a1r a3r)))
+             (a0i (f32-vec-ref src (fx+ j 400))) (a2i (f32-vec-ref src (fx+ j 600)))
+             (t0i (f32-round (f64+ a0i a2i))) (t1i (f32-round (f64- a0i a2i)))
+             (a1i (f32-vec-ref src (fx+ j 500))) (a3i (f32-vec-ref src (fx+ j 700)))
+             (t2i (f32-round (f64+ a1i a3i))) (t3i (f32-round (f64- a1i a3i))))
+        (stockham-r4-s4-bf src
+          (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set dst j (f64+ t0r t2r)) (fx+ j 100) (f64+ t1r t3i))
+                                    (fx+ j 400) (f64+ t0i t2i)) (fx+ j 500) (f64- t1i t3r))
+          (fx+ j 1)))))
+  ;; Applies Stage-3 radix-4 twiddles in place to one 25-element group (j=1..24, 0 ULP).
+  (def- s3-tw-grp ((src !f32-vec) (tw f32-vec) (ib i64)) -> !f32-vec
+    (r4-cmul-ip (r4-cmul-ip (r4-cmul-ip src tw (fx+ ib 100) (fx+ ib 500) 0 25 1 25) tw (fx+ ib 200) (fx+ ib 600) 50 75 1 25) tw (fx+ ib 300) (fx+ ib 700) 100 125 1 25))
+  ;; Runs Stage-3 radix-4 butterfly for one 25-element group (j=0 peel + 8-wide AVX2 re/im passes, 0 ULP).
+  (def- s3-bf-grp ((src &f32-vec) (dst !f32-vec) (ib i64) (ob i64)) -> !f32-vec
+    (let (((d0 !f32-vec) (r4-store dst ob (fx+ ob 25) (fx+ ob 50) (fx+ ob 75) (fx+ ob 400) (fx+ ob 425) (fx+ ob 450) (fx+ ob 475)
+                           (f32-vec-ref src ib) (f32-vec-ref src (fx+ ib 400)) (f32-vec-ref src (fx+ ib 100)) (f32-vec-ref src (fx+ ib 500))
+                           (f32-vec-ref src (fx+ ib 200)) (f32-vec-ref src (fx+ ib 600)) (f32-vec-ref src (fx+ ib 300)) (f32-vec-ref src (fx+ ib 700)))))
+      (stockham-r4-s3-im src (stockham-r4-s3-re src d0 ib ob 1) ib ob 1)))
+  ;; Applies Stage-4 radix-4 twiddles in place to b3 over j=1..99 (8-wide AVX2, 0 ULP).
+  (def- s4-tw ((src !f32-vec) (tw f32-vec)) -> !f32-vec
+    (r4-cmul-ip (r4-cmul-ip (r4-cmul-ip src tw 100 500 150 250 1 100) tw 200 600 350 450 1 100) tw 300 700 550 650 1 100))
+  ;; Runs Stage-4 radix-4 butterfly writing live bins 0..200 into dst (j=0 peel + 8-wide AVX2, 0 ULP).
+  (def- s4-bf ((src &f32-vec) (dst !f32-vec)) -> !f32-vec
+    (let (((d1 !f32-vec) (r4-store dst 0 100 200 300 400 500 600 700
                            (f32-vec-ref src 0) (f32-vec-ref src 400) (f32-vec-ref src 100) (f32-vec-ref src 500)
                            (f32-vec-ref src 200) (f32-vec-ref src 600) (f32-vec-ref src 300) (f32-vec-ref src 700))))
-      (stockham-r4-s4-j src d1 tw 1)))
+      (stockham-r4-s4-bf src d1 1)))
   ;; 16-wide AVX-512 / 8-wide AVX2 windowed 400-sample frame into flat !f32-vec buf[0..400).
   (def- window-frame400 ((pcm f32-vec) (hann f32-vec) (base i64) (i i64) (buf !f32-vec)) -> !f32-vec
     (if (fx>= i 400) buf
@@ -398,7 +388,7 @@
   ;; Unpacks 201 checked f32-vec power bins descending into a list (zero reverse, zero non-finite check per bin).
   (def- f32v->list-desc ((v &f32-vec) (k i64) (acc (list f64))) -> (list f64)
     (if (fx< k 0) acc (f32v->list-desc v (fx- k 1) (cons (f32-vec-ref v k) acc))))
-  ;; Frame loop for ref-stft-power reusing TWO flat 800-elem !f32-vec ping-pong buffers + 201-elem pw (8-wide AVX2!).
+  ;; Frame loop for ref-stft-power reusing TWO flat 800-elem !f32-vec ping-pong buffers + 201-elem pw (all 4 stages 8-wide AVX2!).
   (def- stft-frames-loop ((pcm f32-vec) (hann f32-vec) (twr f32-vec) (twi f32-vec) (tw34 f32-vec)
                           (f i64) (n-frames i64) (ba !f32-vec) (bb !f32-vec) (pw !f32-vec)
                           (acc (list (list f64)))) -> (pair i64 (list (list f64)))
@@ -407,16 +397,17 @@
              (sa (f32-vec-sum a0)))
         (if (not (f64= (f64- sa sa) 0.0)) (cons (rn/err-nonfinite) nil)
           (let* ((c1 (f32-vec-ref twr 80)) (s1 (f32-vec-ref twi 80)) (c2 (f32-vec-ref twr 160)) (s2 (f32-vec-ref twi 160))
-                 ((b1 !f32-vec) (stockham-r5-s1 a0 bb c1 s1 c2 s2 0))
-                 ((a1 !f32-vec) (stockham-r5-s2-j0 b1 a0 c1 s1 c2 s2 0))
-                 ((a2 !f32-vec) (stockham-r5-s2 b1 a1 twr twi 1 0))
-                 ((b3 !f32-vec) (stockham-r4-s3 a2 b1 tw34 0))
-                 ((a4 !f32-vec) (stockham-r4-s4 b3 a2 tw34))
+                 ((b1 !f32-vec) (stockham-r5-s1-sym (stockham-r5-s1-im a0 (stockham-r5-s1-re a0 bb c1 c2 0) s1 s2 0) 0))
+                 ((a2 !f32-vec) (stockham-r5-s2 b1 (stockham-r5-s2-j0 b1 a0 c1 s1 c2 s2 0) twr twi 1 0))
+                 ((a3 !f32-vec) (s3-tw-grp (s3-tw-grp (s3-tw-grp (s3-tw-grp a2 tw34 0) tw34 25) tw34 50) tw34 75))
+                 ((b3 !f32-vec) (s3-bf-grp a3 (s3-bf-grp a3 (s3-bf-grp a3 (s3-bf-grp a3 b1 0 0) 25 100) 50 200) 75 300))
+                 ((b4 !f32-vec) (s4-tw b3 tw34))
+                 ((a4 !f32-vec) (s4-bf b4 a3))
                  ((pw1 !f32-vec) (power201-f32v a4 0 pw))
                  (sp (f32-vec-sum pw1)))
             (if (not (f64= (f64- sp sp) 0.0)) (cons (rn/err-nonfinite) nil)
               (let ((row (f32v->list-desc pw1 200 nil)))
-                (stft-frames-loop pcm hann twr twi tw34 (fx+ f 1) n-frames a4 b3 pw1 (cons row acc)))))))))
+                (stft-frames-loop pcm hann twr twi tw34 (fx+ f 1) n-frames a4 b4 pw1 (cons row acc)))))))))
   ;; 4x-unrolled list->f32-vec packer; verifies finiteness once via f32-vec-sum (0 per-elem branch).
   (def- list->f32v-4x ((xs (list f64)) (i i64) (lim i64) (dst !f32-vec)) -> f32-vec
     (cond
@@ -446,21 +437,33 @@
             (stft-frames-loop pv hv twr twi (pack-s34-tw twr twi 0 (f32-vec-make 750 0.0))
               0 n-frames (f32-vec-make 800 0.0) (f32-vec-make 800 0.0) (f32-vec-make 201 0.0) nil))))))
 
-  ;; ---- MEL_LOG (AMPK_OP_MEL_LOG, Section 9.2) ---- Unboxed flat f32-vec pass 1 reusing 10-slot da (da[8]=mel-min, da[9]=gmax, 0 f64 boxing!).
+  ;; ---- MEL_LOG (AMPK_OP_MEL_LOG, Section 9.2) ---- 4-row 8-wide AVX2 pass 1 reusing 34-slot da (da[32]=mel-min, da[33]=gmax).
   (def- mel-p1-f32v ((pv f32-vec) (mv f32-vec) (nf i64) (nm i64) (nb i64)
                       (t-i i64) (m-i i64) (has-max bool) (da !f32-vec) (buf !f32-vec)) -> (pair f64 f32-vec)
     (cond
-      ((fx>= t-i nf) (cons (f32-vec-ref da 9) buf))
+      ((fx>= t-i nf) (cons (f32-vec-ref da 33) buf))
       ((fx>= m-i nm) (mel-p1-f32v pv mv nf nm nb (fx+ t-i 1) 0 has-max da buf))
+      ((fx<= (fx+ m-i 4) nm)
+       (let* (((da1 !f32-vec) (rn/dot8-4row-into! mv (fx* m-i nb) nb pv (fx* t-i nb) nb da))
+              (d0 (rn/reduce8-at da1 0)) (d1 (rn/reduce8-at da1 8)) (d2 (rn/reduce8-at da1 16)) (d3 (rn/reduce8-at da1 24))
+              (mm (f32-vec-ref da1 32)))
+         (if (or (not (finite32-p d0)) (not (finite32-p d1)) (not (finite32-p d2)) (not (finite32-p d3))) (cons (qnan32) buf)
+           (let* ((l0 (log10-32 (if (f64< d0 mm) mm d0))) (l1 (log10-32 (if (f64< d1 mm) mm d1)))
+                  (l2 (log10-32 (if (f64< d2 mm) mm d2))) (l3 (log10-32 (if (f64< d3 mm) mm d3))))
+             (if (or (not (finite32-p l0)) (not (finite32-p l1)) (not (finite32-p l2)) (not (finite32-p l3))) (cons (qnan32) buf)
+               (let* ((g0 (if has-max (rn/fmax32 (f32-vec-ref da1 33) l0) l0))
+                      (gm (rn/fmax32 (rn/fmax32 (rn/fmax32 g0 l1) l2) l3)) (bo (fx+ (fx* t-i nm) m-i)))
+                 (mel-p1-f32v pv mv nf nm nb t-i (fx+ m-i 4) t (f32-vec-set da1 33 gm)
+                   (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set buf bo l0) (fx+ bo 1) l1) (fx+ bo 2) l2) (fx+ bo 3) l3))))))))
       (t
        (let* (((da1 !f32-vec) (rn/dot8-f32v-into! mv (fx* m-i nb) pv (fx* t-i nb) nb da))
-              (d (rn/reduce8-v da1)) (mmin (f32-vec-ref da1 8)))
+              (d (rn/reduce8-v da1)) (mmin (f32-vec-ref da1 32)))
          (if (not (finite32-p d)) (cons (qnan32) buf)
            (let ((lv (log10-32 (if (f64< d mmin) mmin d))))
              (if (not (finite32-p lv)) (cons (qnan32) buf)
-               (let ((gm (if has-max (rn/fmax32 (f32-vec-ref da1 9) lv) lv)))
+               (let ((gm (if has-max (rn/fmax32 (f32-vec-ref da1 33) lv) lv)))
                  (mel-p1-f32v pv mv nf nm nb t-i (fx+ m-i 1) t
-                              (f32-vec-set da1 9 gm) (f32-vec-set buf (fx+ (fx* t-i nm) m-i) lv))))))))))
+                              (f32-vec-set da1 33 gm) (f32-vec-set buf (fx+ (fx* t-i nm) m-i) lv))))))))))
   ;; Flat f32-vec pass 2 row scaling: (max(v, floor-v) + 4.0f) * 0.25f descending (zero reverse).
   (def- mel-p2-row ((buf f32-vec) (base i64) (m-i i64) (floor-v f64) (acc (list f64))) -> (pair bool (list f64))
     (if (fx< m-i 0) (cons t acc)
@@ -476,7 +479,7 @@
     (if (or (null rows) (fx< nrows 1) (fx< cols 1)) nil
       (let ((l0 (len (car rows))))
         (and (if exact-p (fx= l0 cols) (fx>= l0 cols)) (fx<= cols (fx/ 33554431 nrows))))))
-  ;; Bit-exact Whisper MEL_LOG: PWF-clean mat-pack-new + zero-alloc dot8-f32v-into!, 1e-10 floor, log10, clamp, (+ 4) * 0.25.
+  ;; Bit-exact Whisper MEL_LOG: PWF-clean mat-pack-new + 4-row 8-wide AVX2 dot8-4row-into!, 1e-10 floor, log10, clamp, (+ 4) * 0.25.
   (def ref-mel-log ((power (list (list f64))) (mel-filters (list (list f64)))) -> (pair i64 (list (list f64)))
     (if (or (null power) (null mel-filters)) (cons (rn/err-arg) nil)
       (let* ((nf (len power)) (nm (len mel-filters)) (nb (len (car power))))
@@ -488,7 +491,7 @@
             (cond
               ((or (fx= sp 1) (fx= sm 1)) (cons (rn/err-arg) nil))
               ((or (fx= sp 5) (fx= sm 5)) (cons (rn/err-nonfinite) nil))
-              (t (let ((p1 (mel-p1-f32v pv mv nf nm nb 0 0 nil (f32-vec-set (f32-vec-make 10 0.0) 8 (rn/f32-from-bits 786163455)) (f32-vec-make (fx* nf nm) 0.0))))
+              (t (let ((p1 (mel-p1-f32v pv mv nf nm nb 0 0 nil (f32-vec-set (f32-vec-make 34 0.0) 32 (rn/f32-from-bits 786163455)) (f32-vec-make (fx* nf nm) 0.0))))
                    (if (not (finite32-p (car p1))) (cons (rn/err-nonfinite) nil)
                      (let ((floor-v (rn/r32-sub (car p1) 8.0)))
                        (if (not (finite32-p floor-v)) (cons (rn/err-nonfinite) nil)
@@ -497,22 +500,28 @@
   ;; ---- CONV1D (AMPK_OP_CONV1D, ampk_speech_abi.h) ---- Prepends elements of xs in reverse order onto acc in O(len(xs)).
   (def- rev-onto-f ((xs (list f64)) (acc (list f64))) -> (list f64)
     (if (null xs) acc (rev-onto-f (cdr xs) (cons (car xs) acc))))
-  ;; Zero-alloc CONV1D frame over flat f32-vec slice xv[xoff..xoff+plen) reusing 8-slot !f32-vec da (0 per-dot alloc!).
-  (def- conv-outs-f32v ((xv f32-vec) (xoff i64) (wv f32-vec) (bv (? f32-vec)) (plen i64) (co i64)
-                        (da !f32-vec) (acc (list f64))) -> (pair bool (list f64))
-    (if (fx< co 0) (cons t acc)
-      (let* (((da1 !f32-vec) (rn/dot8-f32v-into! wv (fx* co plen) xv xoff plen da))
-             (d0 (rn/reduce8-v da1))
-             (d1 (if (null bv) d0 (rn/r32-add d0 (f32-vec-ref bv co)))))
-        (if (not (finite32-p d1)) (cons nil nil) (conv-outs-f32v xv xoff wv bv plen (fx- co 1) da1 (cons d1 acc))))))
-  ;; Frame loop for ref-conv1d descending (zero reverse, zero patch allocation).
-  (def- conv-frames-f32v ((xv f32-vec) (wv f32-vec) (bv (? f32-vec)) (c-in i64) (c-out i64) (plen i64)
-                          (stride i64) (t-i i64) (acc (list (list f64)))) -> (pair i64 (list (list f64)))
-    (if (fx< t-i 0) (cons (rn/err-ok) acc)
-      (let ((fr (conv-outs-f32v xv (fx* (fx* t-i stride) c-in) wv bv plen (fx- c-out 1) (f32-vec-make 8 0.0) nil)))
-        (if (not (car fr)) (cons (rn/err-nonfinite) nil)
-          (conv-frames-f32v xv wv bv c-in c-out plen stride (fx- t-i 1) (cons (cdr fr) acc))))))
-  ;; Bit-exact 1D convolution with PWF-clean mat-pack-new + zero-alloc dot8-f32v-into! (pad 1 = one zero frame/side).
+  ;; Zero-alloc 4-channel 8-wide AVX2 CONV1D loop across frames and output channels reusing one 32-slot !f32-vec da (0 ULP).
+  (def- conv-go ((xv f32-vec) (wv f32-vec) (bv (? f32-vec)) (c-in i64) (c-out i64) (plen i64) (stride i64)
+                 (t-i i64) (co i64) (da !f32-vec) (row (list f64)) (acc (list (list f64)))) -> (pair i64 (list (list f64)))
+    (cond
+      ((fx< t-i 0) (cons (rn/err-ok) acc))
+      ((fx< co 0) (conv-go xv wv bv c-in c-out plen stride (fx- t-i 1) (fx- c-out 1) da nil (cons row acc)))
+      ((fx>= co 3)
+       (let* ((c3 (fx- co 3)) ((da1 !f32-vec) (rn/dot8-4row-into! wv (fx* c3 plen) plen xv (fx* (fx* t-i stride) c-in) plen da))
+              (r3 (rn/reduce8-at da1 0)) (r2 (rn/reduce8-at da1 8)) (r1 (rn/reduce8-at da1 16)) (r0 (rn/reduce8-at da1 24))
+              (d3 (if (null bv) r3 (rn/r32-add r3 (f32-vec-ref bv c3))))
+              (d2 (if (null bv) r2 (rn/r32-add r2 (f32-vec-ref bv (fx- co 2)))))
+              (d1 (if (null bv) r1 (rn/r32-add r1 (f32-vec-ref bv (fx- co 1)))))
+              (d0 (if (null bv) r0 (rn/r32-add r0 (f32-vec-ref bv co)))))
+         (if (or (not (finite32-p d0)) (not (finite32-p d1)) (not (finite32-p d2)) (not (finite32-p d3)))
+           (cons (rn/err-nonfinite) nil)
+           (conv-go xv wv bv c-in c-out plen stride t-i (fx- co 4) da1 (cons d3 (cons d2 (cons d1 (cons d0 row)))) acc))))
+      (t
+       (let* (((da1 !f32-vec) (rn/dot8-f32v-into! wv (fx* co plen) xv (fx* (fx* t-i stride) c-in) plen da))
+              (d0 (rn/reduce8-v da1)) (d1 (if (null bv) d0 (rn/r32-add d0 (f32-vec-ref bv co)))))
+         (if (not (finite32-p d1)) (cons (rn/err-nonfinite) nil)
+           (conv-go xv wv bv c-in c-out plen stride t-i (fx- co 1) da1 (cons d1 row) acc))))))
+  ;; Bit-exact 1D convolution with PWF-clean mat-pack-new + zero-alloc 4-row dot8-4row-into! (pad 1 = one zero frame/side).
   (def ref-conv1d ((x (list (list f64))) (w (list (list f64))) (bias (? (list f64)))
                    (c-in i64) (c-out i64) (k-w i64) (stride i64) (pad i64)) -> (pair i64 (list (list f64)))
     (let* ((in-len (len x)) (pl (fx+ in-len (fx* 2 pad))))
@@ -528,9 +537,9 @@
             ((or (fx= sx 5) (fx= sw 5) (and (not (null bias)) (not (rn/all-finite-p bias)))) (cons (rn/err-nonfinite) nil))
             (t (let ((bv (if (null bias) nil (rn/list->f32v-at bias 0 c-out (f32-vec-make c-out 0.0))))
                      (out-len (fx+ (fx/ (fx- pl k-w) stride) 1)))
-                 (conv-frames-f32v xv wv bv c-in c-out plen stride (fx- out-len 1) nil))))))))
+                 (conv-go xv wv bv c-in c-out plen stride (fx- out-len 1) (fx- c-out 1) (f32-vec-make 32 0.0) nil nil))))))))
 
-  ;; ---- LSTM cell step (AMPK_OP_LSTM, ampk_speech_abi.h) ---- Zero-alloc flat f32-vec LSTM loop reusing 8-slot da.
+  ;; ---- LSTM cell step (AMPK_OP_LSTM, ampk_speech_abi.h) ---- 8-wide AVX2 dot8-f32v-into! over contiguous ulen rows.
   (def- lstm-loop-f32v ((uv f32-vec) (cv f32-vec) (wv f32-vec) (bv (? f32-vec)) (ulen i64)
                         (j i64) (hid i64) (da !f32-vec) (h-acc (list f64)) (c-acc (list f64)))
     -> (pair i64 (pair (list f64) (list f64)))
@@ -598,15 +607,27 @@
   ;; Copies ot[0..hd) into ov[0..hd) (8-wide AVX2).
   (def- copy-f32v ((src &f32-vec) (d i64) (hd i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= d hd) dst (copy-f32v src (fx+ d 1) hd (f32-vec-set dst d (f32-vec-ref src d)))))
-  ;; Computes scores into sc[9..9+tlen) reusing sc[0..8) as 8-wide AVX2 dot8 scratch, sc[73]=scale, sc[8]=mt (0 f64 boxing!).
+  ;; Computes scores into sc[33..33+tlen) via 4-key 8-wide AVX2 dot8-4row-into! reusing sc[0..32), sc[32]=mt, sc[97]=scale.
   (def- full-scores-f32v ((qv f32-vec) (qo i64) (kv f32-vec) (kbase i64) (kstr i64) (hd i64)
                           (j i64) (tlen i64) (sc !f32-vec)) -> !f32-vec
-    (if (fx>= j tlen) sc
-      (let* (((s1 !f32-vec) (rn/dot8-f32v-into! kv (fx+ kbase (fx* j kstr)) qv qo hd sc))
-             (sj (rn/r32-mul (rn/reduce8-v s1) (f32-vec-ref s1 73))))
-        (if (not (finite32-p sj)) (f32-vec-set s1 8 (qnan32))
-          (let ((mt (if (fx= j 0) sj (rn/fmax32 (f32-vec-ref s1 8) sj))))
-            (full-scores-f32v qv qo kv kbase kstr hd (fx+ j 1) tlen (f32-vec-set (f32-vec-set s1 8 mt) (fx+ 9 j) sj)))))))
+    (cond
+      ((fx>= j tlen) sc)
+      ((fx<= (fx+ j 4) tlen)
+       (let* (((s1 !f32-vec) (rn/dot8-4row-into! kv (fx+ kbase (fx* j kstr)) kstr qv qo hd sc))
+              (scl (f32-vec-ref s1 97))
+              (r0 (rn/r32-mul (rn/reduce8-at s1 0) scl)) (r1 (rn/r32-mul (rn/reduce8-at s1 8) scl))
+              (r2 (rn/r32-mul (rn/reduce8-at s1 16) scl)) (r3 (rn/r32-mul (rn/reduce8-at s1 24) scl)))
+         (if (or (not (finite32-p r0)) (not (finite32-p r1)) (not (finite32-p r2)) (not (finite32-p r3))) (f32-vec-set s1 32 (qnan32))
+           (let* ((m0 (if (fx= j 0) r0 (rn/fmax32 (f32-vec-ref s1 32) r0)))
+                  (mt (rn/fmax32 (rn/fmax32 (rn/fmax32 m0 r1) r2) r3)) (oj (fx+ 33 j)))
+             (full-scores-f32v qv qo kv kbase kstr hd (fx+ j 4) tlen
+               (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set s1 32 mt) oj r0) (fx+ oj 1) r1) (fx+ oj 2) r2) (fx+ oj 3) r3))))))
+      (t
+       (let* (((s1 !f32-vec) (rn/dot8-f32v-into! kv (fx+ kbase (fx* j kstr)) qv qo hd sc))
+              (sj (rn/r32-mul (rn/reduce8-v s1) (f32-vec-ref s1 97))))
+         (if (not (finite32-p sj)) (f32-vec-set s1 32 (qnan32))
+           (let ((mt (if (fx= j 0) sj (rn/fmax32 (f32-vec-ref s1 32) sj))))
+             (full-scores-f32v qv qo kv kbase kstr hd (fx+ j 1) tlen (f32-vec-set (f32-vec-set s1 32 mt) (fx+ 33 j) sj))))))))
   ;; Accumulates 8-partial tile weights from sc[soff..soff+tlen) into ot[hd..hd+8) and 4-key AVX2 V-weighted output into ot[0..hd).
   (def- full-accum-f32v ((sc &f32-vec) (soff i64) (vv f32-vec) (vbase i64) (kstr i64) (hd i64) (j i64) (tlen i64) (mt f64)
                          (ot !f32-vec)) -> !f32-vec
@@ -636,52 +657,42 @@
     (if (fx< d 0) acc
       (let ((q (rn/r32-div (f32-vec-ref ov d) lv)))
         (if (finite32-p q) (div-o-f32v ov lv (fx- d 1) hd (cons q acc)) nil))))
-  ;; Tile loop over t0 = 0, 64, ... < t-src reusing sc[74], ot[hd+9], ov[hd] (0 per-tile and 0 per-key heap allocations!).
-  (def- full-tiles-f32v ((qv f32-vec) (qo i64) (kv f32-vec) (vv f32-vec) (koff i64) (kstr i64) (hd i64)
-                         (t0 i64) (t-src i64) (mv f64) (lv f64)
-                         (sc !f32-vec) (ot !f32-vec) (ov !f32-vec)) -> (pair bool (list f64))
-    (if (fx>= t0 t-src)
-      (let ((ol (div-o-f32v ov lv (fx- hd 1) hd nil))) (if (null ol) (cons nil nil) (cons t ol)))
-      (let* ((rem (fx- t-src t0)) (tlen (if (fx< rem 64) rem 64)) (kb (fx+ koff (fx* t0 kstr)))
-             ((sc1 !f32-vec) (full-scores-f32v qv qo kv kb kstr hd 0 tlen sc))
-             (mt (f32-vec-ref sc1 8)))
-        (if (not (finite32-p mt)) (cons nil nil)
-          (let* (((ot1 !f32-vec) (full-accum-f32v sc1 9 vv kb kstr hd 0 tlen mt (zero-f32v ot 0 (fx+ hd 8))))
-                 (lt (f32-vec-ref ot1 (fx+ hd 8))))
-            (if (fx= t0 0)
-              (let (((ov1 !f32-vec) (copy-f32v ot1 0 hd ov)))
-                (full-tiles-f32v qv qo kv vv koff kstr hd (fx+ t0 64) t-src mt lt sc1 ot1 ov1))
-              (let* ((mnew (rn/fmax32 mv mt)) (a (expdiff32 mv mnew)) (b (expdiff32 mt mnew))
-                     (lnew (rn/r32-add (rn/r32-mul lv a) (rn/r32-mul lt b)))
-                     ((ov1 !f32-vec) (merge-o-f32v ot1 a b 0 hd ov)))
-                (full-tiles-f32v qv qo kv vv koff kstr hd (fx+ t0 64) t-src mnew lnew sc1 ot1 ov1))))))))
-  ;; Compute all heads of one query row over flat f32-vecs Q/K/V.
-  (def- full-heads-f32v ((qv f32-vec) (qbase i64) (kv f32-vec) (vv f32-vec) (kstr i64)
-                         (qh i64) (heads i64) (qpk i64) (hd i64) (scale f64) (t-src i64)
-                         (acc (list f64))) -> (pair bool (list f64))
-    (if (fx>= qh heads) (cons t (reverse acc))
-      (let* ((kh (fx/ qh qpk))
-             (hr (full-tiles-f32v qv (fx+ qbase (fx* qh hd)) kv vv (fx* kh hd) kstr hd 0 t-src 0.0 0.0
-                                  (f32-vec-set (f32-vec-make 74 0.0) 73 scale) (f32-vec-make (fx+ hd 9) 0.0) (f32-vec-make hd 0.0))))
-        (if (not (car hr)) (cons nil nil)
-          (full-heads-f32v qv qbase kv vv kstr (fx+ qh 1) heads qpk hd scale t-src (rev-onto-f (cdr hr) acc))))))
+  ;; Unified zero-alloc (r, qh, t0) flat-f32v attention loop (shared by FULL_ATTN & F16 CROSS_ATTN; 0 per-row/head/tile allocs!).
+  (def- full-attn-go ((qv f32-vec) (kv f32-vec) (vv f32-vec) (qstr i64) (khstr i64) (kstr i64)
+                      (r i64) (nq i64) (qh i64) (heads i64) (qpk i64) (hd i64) (t0 i64) (tsrc i64)
+                      (mv f64) (lv f64) (sc !f32-vec) (ot !f32-vec) (ov !f32-vec)
+                      (hacc (list f64)) (racc (list (list f64)))) -> (pair i64 (list (list f64)))
+    (cond
+      ((fx>= r nq) (cons (rn/err-ok) (reverse racc)))
+      ((fx>= qh heads) (full-attn-go qv kv vv qstr khstr kstr (fx+ r 1) nq 0 heads qpk hd 0 tsrc 0.0 0.0 sc ot ov nil (cons (reverse hacc) racc)))
+      ((fx>= t0 tsrc)
+       (let ((ol (div-o-f32v ov lv (fx- hd 1) hd nil)))
+         (if (null ol) (cons (rn/err-nonfinite) nil)
+           (full-attn-go qv kv vv qstr khstr kstr r nq (fx+ qh 1) heads qpk hd 0 tsrc 0.0 0.0 sc ot ov (rev-onto-f ol hacc) racc))))
+      (t
+       (let* ((rem (fx- tsrc t0)) (tlen (if (fx< rem 64) rem 64))
+              (qo (fx+ (fx* r qstr) (fx* qh hd))) (kb (fx+ (fx* (fx/ qh qpk) khstr) (fx* t0 kstr)))
+              ((sc1 !f32-vec) (full-scores-f32v qv qo kv kb kstr hd 0 tlen sc))
+              (mt (f32-vec-ref sc1 32)))
+         (if (not (finite32-p mt)) (cons (rn/err-nonfinite) nil)
+           (let* (((ot1 !f32-vec) (full-accum-f32v sc1 33 vv kb kstr hd 0 tlen mt (zero-f32v ot 0 (fx+ hd 8))))
+                  (lt (f32-vec-ref ot1 (fx+ hd 8))))
+             (if (fx= t0 0)
+               (let (((ov1 !f32-vec) (copy-f32v ot1 0 hd ov)))
+                 (full-attn-go qv kv vv qstr khstr kstr r nq qh heads qpk hd (fx+ t0 64) tsrc mt lt sc1 ot1 ov1 hacc racc))
+               (let* ((mnew (rn/fmax32 mv mt)) (a (expdiff32 mv mnew)) (b (expdiff32 mt mnew))
+                      (lnew (rn/r32-add (rn/r32-mul lv a) (rn/r32-mul lt b)))
+                      ((ov1 !f32-vec) (merge-o-f32v ot1 a b 0 hd ov)))
+                 (full-attn-go qv kv vv qstr khstr kstr r nq qh heads qpk hd (fx+ t0 64) tsrc mnew lnew sc1 ot1 ov1 hacc racc)))))))))
   ;; Convert 2D list of f64 into pvec of pvec of f64.
   (def- mat->pvec ((rows (list (list f64))) (acc (pvec (pvec f64)))) -> (pvec (pvec f64))
     (if (null rows) acc (mat->pvec (cdr rows) (pvec-push acc (list->pvec-f (car rows) (pvec-empty))))))
-  ;; Row loop for ref-full-attn over flat f32-vecs.
-  (def- full-attn-rows ((qv f32-vec) (kv f32-vec) (vv f32-vec) (qstr i64) (kstr i64)
-                        (r i64) (n-q i64) (t-src i64) (heads i64) (qpk i64) (hd i64) (scale f64)
-                        (acc (list (list f64)))) -> (pair i64 (list (list f64)))
-    (if (fx>= r n-q) (cons (rn/err-ok) (reverse acc))
-      (let ((hr (full-heads-f32v qv (fx* r qstr) kv vv kstr 0 heads qpk hd scale t-src nil)))
-        (if (not (car hr)) (cons (rn/err-nonfinite) nil)
-          (full-attn-rows qv kv vv qstr kstr (fx+ r 1) n-q t-src heads qpk hd scale (cons (cdr hr) acc))))))
   ;; True when every row in a 2D float matrix has length >= want.
   (def- mat-rows-min-len? ((rows (list (list f64))) (want i64)) -> bool
     (cond ((null rows) t)
           ((fx< (len (car rows)) want) nil)
           (t (mat-rows-min-len? (cdr rows) want))))
-  ;; Bit-exact full-mode bidirectional 64-position tiled attention (PWF-clean mat-pack-new + 4-key AVX2 f32-vec).
+  ;; Bit-exact full-mode bidirectional 64-position tiled attention (PWF-clean mat-pack-new + 4-key AVX2 + zero per-head alloc).
   (def ref-full-attn ((q (list (list f64))) (k (list (list f64))) (v (list (list f64)))
                       (heads i64) (kvh i64) (hd i64) (scale f64)) -> (pair i64 (list (list f64)))
     (let ((nq (len q)) (tsrc (len k)) (sc (rn/r32 scale)))
@@ -698,85 +709,58 @@
                    (vv (rn/mat-pack-new v kstr 0 nil nil ks)))
               (if (or (f64> (f32-vec-ref qv qs) 0.0) (f64> (f32-vec-ref kv ks) 0.0) (f64> (f32-vec-ref vv ks) 0.0))
                 (cons (rn/err-arg) nil)
-                (full-attn-rows qv kv vv qstr kstr 0 nq tsrc heads (fx/ heads kvh) hd sc nil))))))))
+                (full-attn-go qv kv vv qstr hd kstr 0 nq 0 heads (fx/ heads kvh) hd 0 tsrc 0.0 0.0
+                              (f32-vec-set (f32-vec-make 98 0.0) 97 sc) (f32-vec-make (fx+ hd 9) 0.0) (f32-vec-make hd 0.0) nil nil))))))))
   ;; Convert one F32 KV head row into F16 (2*hd) or Q8_0 (34*hd/32) bytes, mirroring C store_kv_row bit-exact.
   (def- encode-kv-row ((xs (list f64)) (kv-fmt i64)) -> (pair i64 (list i64))
     (cond
       ((not (rn/all-finite-p xs)) (cons (rn/err-nonfinite) nil))
       ((fx= kv-fmt 1) (encode-kv-f16 xs nil))
-      (t
-       (let ((qr (rn/quant-a8-32 xs)))
-         (if (not (fx= (car qr) (rn/err-ok)))
-           qr
-           (cons (rn/err-ok) (strip-a8-to-q8 (cdr qr) nil)))))))
-  ;; Encode F32 list to F16 little-endian bytes, rejecting any overflow to F16 Inf/NaN.
+      (t (let ((qr (rn/quant-a8-32 xs))) (if (not (fx= (car qr) (rn/err-ok))) qr (cons (rn/err-ok) (strip-a8-to-q8 (cdr qr) nil)))))))
+  ;; Encodes one KV row of f64 values into little-endian F16 bytes, rejecting non-finite outputs.
   (def- encode-kv-f16 ((xs (list f64)) (acc (list i64))) -> (pair i64 (list i64))
-    (if (null xs)
-      (cons (rn/err-ok) (reverse acc))
+    (if (null xs) (cons (rn/err-ok) (reverse acc))
       (let ((h (rn/f32-to-f16-bits (rn/r32 (car xs)))))
-        (if (fx= (fxand h 31744) 31744)
-          (cons (rn/err-nonfinite) nil)
+        (if (fx= (fxand h 31744) 31744) (cons (rn/err-nonfinite) nil)
           (encode-kv-f16 (cdr xs) (cons (fxand (fxshr h 8) 255) (cons (fxand h 255) acc)))))))
-  ;; Drop n items from a byte list.
-  (def- drop-i ((xs (list i64)) (n i64)) -> (list i64)
-    (if (or (fx<= n 0) (null xs)) xs (drop-i (cdr xs) (fx- n 1))))
-  ;; Takes up to n items from xs prepending them onto acc, returning (cons acc rest-xs) in O(n).
+  ;; Drops up to n elements from an i64 list.
+  (def- drop-i ((xs (list i64)) (n i64)) -> (list i64) (if (or (fx<= n 0) (null xs)) xs (drop-i (cdr xs) (fx- n 1))))
+  ;; Prepends up to n elements from xs in reverse onto acc, returning (acc . rest).
   (def- rev-take-i ((xs (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
-    (if (or (fx<= n 0) (null xs))
-      (cons acc xs)
-      (rev-take-i (cdr xs) (fx- n 1) (cons (car xs) acc))))
-  ;; Convert A8_32 blocks (36 B: f16 d, i16 s, i8 q[32]) to Q8_0 blocks (34 B: f16 d, i8 q[32]) in O(N).
+    (if (or (fx<= n 0) (null xs)) (cons acc xs) (rev-take-i (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Strips A8_32 2-byte qsum fields to yield packed 34-byte Q8_0 blocks.
   (def- strip-a8-to-q8 ((a8 (list i64)) (acc (list i64))) -> (list i64)
-    (if (null a8)
-      (reverse acc)
-      (let* ((d0 (car a8))
-             (t1 (cdr a8))
-             (d1 (car t1))
-             (body (drop-i (cdr t1) 2))
-             (tr (rev-take-i body 32 (cons d1 (cons d0 acc)))))
+    (if (null a8) (reverse acc)
+      (let* ((d0 (car a8)) (t1 (cdr a8)) (tr (rev-take-i (drop-i (cdr t1) 2) 32 (cons (car t1) (cons d0 acc)))))
         (strip-a8-to-q8 (cdr tr) (car tr)))))
-  ;; Encode all T_src rows of one KV head kh into ENCODER_KV cache rows.
-  (def- encode-kv-head ((mv (pvec (pvec f64))) (kh i64) (hd i64) (kv-fmt i64)
-                        (t-idx i64) (t-src i64) (acc (list (list i64))))
-    -> (pair i64 (list (list i64)))
-    (if (fx>= t-idx t-src)
-      (cons (rn/err-ok) (reverse acc))
+  ;; Encodes all t-src time rows for one KV head kh in F16 or Q8_0 format.
+  (def- encode-kv-head ((mv (pvec (pvec f64))) (kh i64) (hd i64) (kv-fmt i64) (t-idx i64) (t-src i64)
+                        (acc (list (list i64)))) -> (pair i64 (list (list i64)))
+    (if (fx>= t-idx t-src) (cons (rn/err-ok) (reverse acc))
       (let ((r (encode-kv-row (slice-head (pvec-ref mv t-idx) kh hd) kv-fmt)))
-        (if (not (fx= (car r) (rn/err-ok)))
-          (cons (car r) nil)
-          (encode-kv-head mv kh hd kv-fmt (fx+ t-idx 1) t-src (cons (cdr r) acc))))))
-  ;; Encode all kvh heads of one side (K or V).
+        (if (not (fx= (car r) (rn/err-ok))) (cons (car r) nil) (encode-kv-head mv kh hd kv-fmt (fx+ t-idx 1) t-src (cons (cdr r) acc))))))
+  ;; Encodes all kvh KV heads of one side (K or V) into packed byte caches.
   (def- encode-kv-side ((mv (pvec (pvec f64))) (kh i64) (kvh i64) (hd i64) (kv-fmt i64) (t-src i64)
                         (acc (list (list (list i64))))) -> (pair i64 (list (list (list i64))))
-    (if (fx>= kh kvh)
-      (cons (rn/err-ok) (reverse acc))
+    (if (fx>= kh kvh) (cons (rn/err-ok) (reverse acc))
       (let ((r (encode-kv-head mv kh hd kv-fmt 0 t-src nil)))
-        (if (not (fx= (car r) (rn/err-ok)))
-          (cons (car r) nil)
-          (encode-kv-side mv (fx+ kh 1) kvh hd kv-fmt t-src (cons (cdr r) acc))))))
+        (if (not (fx= (car r) (rn/err-ok))) (cons (car r) nil) (encode-kv-side mv (fx+ kh 1) kvh hd kv-fmt t-src (cons (cdr r) acc))))))
   ;; Bit-exact CROSS_KV writer into ENCODER_KV (F16 or Q8_0): returns (status . (k-cache . v-cache)).
   (def ref-cross-kv ((k (list (list f64))) (v (list (list f64))) (kvh i64) (hd i64) (kv-fmt i64))
     -> (pair i64 (pair (list (list (list i64))) (list (list (list i64)))))
     (let ((tsrc (len k)))
-      (cond
-        ((or (fx< tsrc 1) (not (fx= (len v) tsrc)) (fx< kvh 1) (fx< hd 1)
-             (fx> kvh (fx/ 281474976710655 hd))
-             (and (not (fx= kv-fmt 1)) (not (fx= kv-fmt 8)))
-             (and (fx= kv-fmt 8) (not (fx= (fxmod hd 32) 0)))
-             (not (mat-rows-min-len? k (fx* kvh hd)))
-             (not (mat-rows-min-len? v (fx* kvh hd))))
-         (cons (rn/err-arg) (cons nil nil)))
-        (t (let ((kr (encode-kv-side (mat->pvec k (pvec-empty)) 0 kvh hd kv-fmt tsrc nil)))
-             (if (not (fx= (car kr) (rn/err-ok)))
-               (cons (car kr) (cons nil nil))
-               (let ((vr (encode-kv-side (mat->pvec v (pvec-empty)) 0 kvh hd kv-fmt tsrc nil)))
-                 (if (not (fx= (car vr) (rn/err-ok)))
-                   (cons (car vr) (cons nil nil))
-                   (cons (rn/err-ok) (cons (cdr kr) (cdr vr)))))))))))
-  ;; Decodes one little-endian F16 pair (lo, hi) via native f16-bits->f32 with canonical NaN.
-  (def- f16-le-val ((lo i64) (hi i64)) -> f64
-    (let ((v (f16-bits->f32 (fxand (fxor lo (fxshl hi 8)) 65535)))) (if (f64= v v) v (f64/ 0.0 0.0))))
-  ;; 4x-unrolled length-checked F16 decoder into flat !f32-vec dst (4 f16 widens before 4 stores -> 2x fewer PWF checks!).
+      (if (or (fx< tsrc 1) (not (fx= (len v) tsrc)) (fx< kvh 1) (fx< hd 1) (fx> kvh (fx/ 281474976710655 hd))
+              (and (not (fx= kv-fmt 1)) (not (fx= kv-fmt 8))) (and (fx= kv-fmt 8) (not (fx= (fxmod hd 32) 0)))
+              (not (mat-rows-min-len? k (fx* kvh hd))) (not (mat-rows-min-len? v (fx* kvh hd))))
+        (cons (rn/err-arg) (cons nil nil))
+        (let ((kr (encode-kv-side (mat->pvec k (pvec-empty)) 0 kvh hd kv-fmt tsrc nil)))
+          (if (not (fx= (car kr) (rn/err-ok))) (cons (car kr) (cons nil nil))
+            (let ((vr (encode-kv-side (mat->pvec v (pvec-empty)) 0 kvh hd kv-fmt tsrc nil)))
+              (if (not (fx= (car vr) (rn/err-ok))) (cons (car vr) (cons nil nil)) (cons (rn/err-ok) (cons (cdr kr) (cdr vr))))))))))
+  ;; Inline little-endian F16 pair decoder via native f16-bits->f32 with canonical NaN (0 call overhead).
+  (defmacro f16-le-val (lo hi)
+    `(let ((v# (f16-bits->f32 (fxand (fxor ,lo (fxshl ,hi 8)) 65535)))) (if (f64= v# v#) v# (f64/ 0.0 0.0))))
+  ;; 4x-unrolled length-checked F16 decoder into flat !f32-vec dst (4 inline f16 widens before 4 stores -> PWF-clean!).
   (def- dec-f16-into ((bs (list i64)) (rem i64) (off i64) (st i64) (dst !f32-vec)) -> !f32-vec
     (cond
       ((fx<= rem 0) dst)
@@ -792,7 +776,7 @@
                (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set dst off v0) (fx+ off 1) v1) (fx+ off 2) v2) (fx+ off 3) v3))))))
       ((null (cdr bs)) (f32-vec-set dst st 1.0))
       (t (dec-f16-into (cddr bs) (fx- rem 1) (fx+ off 1) st (f32-vec-set dst off (f16-le-val (car bs) (cadr bs)))))))
-  ;; Fused length-checked Q8_0 block decoder (4x unrolled, zero cons alloc, tail-calls dec-q8-into!).
+  ;; Fused length-checked Q8_0 block decoder (4x unrolled, zero cons alloc, direct f64*->f32-vec-set store, 0 ULP).
   (def- dec-q8-blk-into ((bs (list i64)) (n i64) (dv f64) (off i64) (nb i64) (st i64) (dst !f32-vec)) -> !f32-vec
     (cond
       ((fx<= n 0) (dec-q8-into bs (fx- nb 1) off st dst))
@@ -804,24 +788,27 @@
              (if (null r2) (f32-vec-set dst st 1.0)
                (let ((r3 (cdr r2)))
                  (if (null r3) (f32-vec-set dst st 1.0)
-                   (let ((s0 (fx- (fxxor (car bs) 128) 128)) (s1 (fx- (fxxor (car r1) 128) 128))
-                         (s2 (fx- (fxxor (car r2) 128) 128)) (s3 (fx- (fxxor (car r3) 128) 128)))
-                     (dec-q8-blk-into (cdr r3) (fx- n 4) dv (fx+ off 4) nb st
-                       (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set dst off (f32-round (f64* dv (f64 s0)))) (fx+ off 1) (f32-round (f64* dv (f64 s1))))
-                                                 (fx+ off 2) (f32-round (f64* dv (f64 s2)))) (fx+ off 3) (f32-round (f64* dv (f64 s3)))))))))))))
-      (t (dec-q8-blk-into (cdr bs) (fx- n 1) dv (fx+ off 1) nb st (f32-vec-set dst off (f32-round (f64* dv (f64 (fx- (fxxor (car bs) 128) 128)))))))))
+                   (dec-q8-blk-into (cdr r3) (fx- n 4) dv (fx+ off 4) nb st
+                     (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set dst off (f64* dv (f64 (fx- (fxxor (car bs) 128) 128))))
+                                               (fx+ off 1) (f64* dv (f64 (fx- (fxxor (car r1) 128) 128))))
+                                  (fx+ off 2) (f64* dv (f64 (fx- (fxxor (car r2) 128) 128))))
+                                  (fx+ off 3) (f64* dv (f64 (fx- (fxxor (car r3) 128) 128))))))))))))
+      (t (dec-q8-blk-into (cdr bs) (fx- n 1) dv (fx+ off 1) nb st (f32-vec-set dst off (f64* dv (f64 (fx- (fxxor (car bs) 128) 128))))))))
+  ;; Decodes nb packed 34-byte Q8_0 blocks into flat !f32-vec dst[off..off+32*nb), setting dst[st]=1 on truncation.
   (def- dec-q8-into ((bs (list i64)) (nb i64) (off i64) (st i64) (dst !f32-vec)) -> !f32-vec
     (cond
       ((fx<= nb 0) dst)
       ((or (null bs) (null (cdr bs))) (f32-vec-set dst st 1.0))
       (t (let* ((t1 (cdr bs)) (dv (rn/f16-bits-to-f32 (fxor (car bs) (fxshl (car t1) 8)))))
            (dec-q8-blk-into (cdr t1) 32 dv off nb st dst)))))
+  ;; Decodes rem-r rows of one KV head (F16 or Q8_0) into flat !f32-vec dst.
   (def- dec-head-into ((rs (list (list i64))) (rem-r i64) (hd i64) (kv-fmt i64) (off i64) (st i64) (dst !f32-vec)) -> !f32-vec
     (cond
       ((fx<= rem-r 0) (if (null rs) dst (f32-vec-set dst st 1.0)))
       ((null rs) (f32-vec-set dst st 1.0))
       (t (let (((d1 !f32-vec) (if (fx= kv-fmt 1) (dec-f16-into (car rs) hd off st dst) (dec-q8-into (car rs) (fxshr hd 5) off st dst))))
            (if (f64> (f32-vec-ref d1 st) 0.0) d1 (dec-head-into (cdr rs) (fx- rem-r 1) hd kv-fmt (fx+ off hd) st d1))))))
+  ;; Decodes all heads of a packed F16/Q8_0 KV cache into one contiguous f32-vec.
   (def- dec-cache-f32v ((cs (list (list (list i64)))) (tsrc i64) (hd i64) (hstr i64) (kv-fmt i64) (off i64) (st i64) (dst !f32-vec)) -> f32-vec
     (if (null cs) dst
       (let (((d1 !f32-vec) (dec-head-into (car cs) tsrc hd kv-fmt off st dst)))
@@ -842,6 +829,7 @@
                    (pack-q8-32 (cdr r3) (fx- rem 4) nb (fx+ qoff 4) soff st rs rem-r cs tsrc nb0
                      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set kq qoff (car bs)) (fx+ qoff 1) (car r1)) (fx+ qoff 2) (car r2)) (fx+ qoff 3) (car r3)) ks))))))))
       (t (pack-q8-32 (cdr bs) (fx- rem 1) nb (fx+ qoff 1) soff st rs rem-r cs tsrc nb0 (u8-vec-set kq qoff (car bs)) ks))))
+  ;; Iterates blocks, rows, and heads packing Q8_0 K-cache bytes into (kq . ks) in one pass.
   (def- pack-k-q8-go ((bs (list i64)) (nb i64) (qoff i64) (soff i64) (st i64)
                       (rs (list (list i64))) (rem-r i64) (cs (list (list (list i64)))) (tsrc i64) (nb0 i64) (kq !u8-vec) (ks !f32-vec)) -> (pair u8-vec f32-vec)
     (cond
@@ -861,90 +849,81 @@
       (let ((x (f32-vec-ref qv (fx+ off j))))
         (if (f64= (f64- x x) 0.0)
           (qv-amax32 qv off (fx+ j 1) (rn/fmax32 acc (if (f64< x 0.0) (f64- 0.0 x) x))) -1.0))))
+  ;; Quantizes 32 floats from qv[qoff..+32) with inverse scale id into two's-complement bytes in aq[aoff..+32).
   (def- qv-quant32-u8 ((qv f32-vec) (qoff i64) (aoff i64) (id f64) (j i64) (aq !u8-vec)) -> !u8-vec
     (if (fx>= j 32) aq
       (let* ((v (f32-round (f64* (f32-vec-ref qv (fx+ qoff j)) id)))
              (q0 (fx- (f64->f32-bits (f32-round (f64+ v 12582912.0))) 1262485504))
              (q (cond ((fx> q0 127) 127) ((fx< q0 -127) -127) (t q0))))
         (qv-quant32-u8 qv qoff aoff id (fx+ j 1) (u8-vec-set aq (fx+ aoff j) (fxand q 255))))))
+  ;; Zeroes 32 quantized activation bytes in aq[aoff..+32) when the block scale rounds to zero.
   (def- qv-zero32-u8 ((aoff i64) (j i64) (aq !u8-vec)) -> !u8-vec
     (if (fx>= j 32) aq (qv-zero32-u8 aoff (fx+ j 1) (u8-vec-set aq (fx+ aoff j) 0))))
-  (def- quant-qhead-u8 ((qv f32-vec) (qo i64) (b i64) (nb i64) (aq !u8-vec) (as !f32-vec)) -> (pair u8-vec f32-vec)
-    (if (fx>= b nb) (cons aq (f32-vec-set as nb 0.0))
-      (let* ((bo (fxshl b 5)) (amax (qv-amax32 qv (fx+ qo bo) 0 0.0)))
-        (if (f64< amax 0.0) (cons aq (f32-vec-set as nb 5.0))
-          (let ((h (rn/f32-to-f16-bits (rn/r32-div amax 127.0))))
-            (cond
-              ((fx= h 31744) (cons aq (f32-vec-set as nb 6.0)))
-              ((fx= h 0) (quant-qhead-u8 qv qo (fx+ b 1) nb (qv-zero32-u8 bo 0 aq) (f32-vec-set as b 0.0)))
-              (t (quant-qhead-u8 qv qo (fx+ b 1) nb
-                   (qv-quant32-u8 qv (fx+ qo bo) bo (rn/r32-div 127.0 amax) 0 aq)
-                   (f32-vec-set as b (rn/f16-bits-to-f32 h))))))))))
-  ;; Computes Q8_0 scores sc[0..tlen) via 16-wide AVX2 v.sdot into reusable !f32-vec sc (sc[64]=mt, sc[65]=scale, 0 f64 boxing!).
-  (def- cross-q8-scores ((aq u8-vec) (as f32-vec) (kq u8-vec) (ks f32-vec) (kqb i64) (ksb i64)
+  ;; Computes Q8_0 scores sc[0..tlen) via zero-call inlined v.sdot into reusable !f32-vec sc (sc[64]=mt, sc[65]=scale).
+  (def- cross-q8-scores ((aq &u8-vec) (as &f32-vec) (kq u8-vec) (ks f32-vec) (kqb i64) (ksb i64)
                          (hd i64) (nb i64) (j i64) (tlen i64) (sc !f32-vec)) -> !f32-vec
     (if (fx>= j tlen) sc
       (let ((sj (rn/r32-mul (rn/dot-q8-u8v kq (fx+ kqb (fx* j hd)) ks (fx+ ksb (fx* j nb)) aq 0 as 0 nb) (f32-vec-ref sc 65))))
         (if (not (finite32-p sj)) (f32-vec-set sc 64 (qnan32))
           (let ((mt (if (fx= j 0) sj (rn/fmax32 (f32-vec-ref sc 64) sj))))
             (cross-q8-scores aq as kq ks kqb ksb hd nb (fx+ j 1) tlen (f32-vec-set (f32-vec-set sc 64 mt) j sj)))))))
-  ;; Tile loop for Q8_0 CROSS_ATTN using 16-wide v.sdot + 4-key AVX2 V-accum reusing sc[66], ot[hd+9], ov[hd].
-  (def- cross-q8-tiles ((aq u8-vec) (as f32-vec) (kq u8-vec) (ks f32-vec) (vv f32-vec)
-                        (koff i64) (ksoff i64) (hd i64) (nb i64) (t0 i64) (t-src i64)
-                        (mv f64) (lv f64) (sc !f32-vec) (ot !f32-vec) (ov !f32-vec)) -> (pair bool (list f64))
-    (if (fx>= t0 t-src)
-      (let ((ol (div-o-f32v ov lv (fx- hd 1) hd nil))) (if (null ol) (cons nil nil) (cons t ol)))
-      (let* ((rem (fx- t-src t0)) (tlen (if (fx< rem 64) rem 64))
-             ((sc1 !f32-vec) (cross-q8-scores aq as kq ks (fx+ koff (fx* t0 hd)) (fx+ ksoff (fx* t0 nb))
-                                              hd nb 0 tlen sc))
-             (mt (f32-vec-ref sc1 64)))
-        (if (not (finite32-p mt)) (cons nil nil)
-          (let* (((ot1 !f32-vec) (full-accum-f32v sc1 0 vv (fx+ koff (fx* t0 hd)) hd hd 0 tlen mt (zero-f32v ot 0 (fx+ hd 8))))
-                 (lt (f32-vec-ref ot1 (fx+ hd 8))))
-            (if (fx= t0 0)
-              (let (((ov1 !f32-vec) (copy-f32v ot1 0 hd ov)))
-                (cross-q8-tiles aq as kq ks vv koff ksoff hd nb (fx+ t0 64) t-src mt lt sc1 ot1 ov1))
-              (let* ((mnew (rn/fmax32 mv mt)) (a (expdiff32 mv mnew)) (b (expdiff32 mt mnew))
-                     ((ov1 !f32-vec) (merge-o-f32v ot1 a b 0 hd ov)))
-                (cross-q8-tiles aq as kq ks vv koff ksoff hd nb (fx+ t0 64) t-src mnew
-                                (rn/r32-add (rn/r32-mul lv a) (rn/r32-mul lt b)) sc1 ot1 ov1))))))))
-  ;; Compute all query heads of one row in flat CROSS_ATTN (F16 reuses full-tiles-f32v; Q8_0 uses 16-wide v.sdot).
-  (def- cross-attn-heads ((qv f32-vec) (rbase i64) (kv (? f32-vec)) (kq u8-vec) (ks f32-vec) (vv f32-vec)
-                          (qh i64) (heads i64) (qpk i64) (hd i64) (hstr i64) (shstr i64) (scale f64) (t-src i64)
-                          (acc (list f64))) -> (pair i64 (list f64))
-    (if (fx>= qh heads) (cons (rn/err-ok) (reverse acc))
-      (let* ((kh (fx/ qh qpk)) (qo (fx+ rbase (fx* qh hd))) (koff (fx* kh hstr)))
-        (if (not (null kv))
-          (let ((hr (full-tiles-f32v qv qo kv vv koff hd hd 0 t-src 0.0 0.0
-                                     (f32-vec-set (f32-vec-make 74 0.0) 73 scale) (f32-vec-make (fx+ hd 9) 0.0) (f32-vec-make hd 0.0))))
-            (if (not (car hr)) (cons (rn/err-nonfinite) nil)
-              (cross-attn-heads qv rbase kv kq ks vv (fx+ qh 1) heads qpk hd hstr shstr scale t-src (rev-onto-f (cdr hr) acc))))
-          (let* ((nb (fxshr hd 5))
-                 (qr (quant-qhead-u8 qv qo 0 nb (u8-vec-make hd 0) (f32-vec-make (fx+ nb 1) 0.0)))
-                 (st (f64->int (f32-vec-ref (cdr qr) nb))))
-            (if (not (fx= st 0)) (cons st nil)
-              (let ((hr (cross-q8-tiles (car qr) (cdr qr) kq ks vv koff (fx* kh shstr) hd nb 0 t-src 0.0 0.0
-                                        (f32-vec-set (f32-vec-make 66 0.0) 65 scale) (f32-vec-make (fx+ hd 9) 0.0) (f32-vec-make hd 0.0))))
-                (if (not (car hr)) (cons (rn/err-nonfinite) nil)
-                  (cross-attn-heads qv rbase kv kq ks vv (fx+ qh 1) heads qpk hd hstr shstr scale t-src (rev-onto-f (cdr hr) acc))))))))))
-  ;; Row loop for flat f32-vec/u8-vec ref-cross-attn.
-  (def- cross-attn-rows ((qv f32-vec) (kv (? f32-vec)) (kq u8-vec) (ks f32-vec) (vv f32-vec)
-                         (r i64) (nq i64) (tsrc i64) (heads i64) (qpk i64) (hd i64) (qstr i64) (hstr i64) (shstr i64)
-                         (scale f64) (acc (list (list f64)))) -> (pair i64 (list (list f64)))
-    (if (fx>= r nq) (cons (rn/err-ok) (reverse acc))
-      (let ((hr (cross-attn-heads qv (fx* r qstr) kv kq ks vv 0 heads qpk hd hstr shstr scale tsrc nil)))
-        (if (not (fx= (car hr) (rn/err-ok))) (cons (car hr) nil)
-          (cross-attn-rows qv kv kq ks vv (fx+ r 1) nq tsrc heads qpk hd qstr hstr shstr scale (cons (cdr hr) acc))))))
-  ;; Bit-exact CROSS_ATTN reading ENCODER_KV (F16 or Q8_0) in 64-position tiles via flat f32-vec / 16-wide v.sdot u8-vec.
-  ;; Pre-alloc KV cache validator: checks exact head count == tsrc and non-null rows; full O(want) byte check when chk-b=t (tot > 65536).
+  ;; Zero-alloc Q8_0 query-head quantizer tail-calling cross-q8-go (updates as before qv-*-u8 -> PWF-clean, 0 per-head alloc!).
+  (def- cross-q8-q ((qv f32-vec) (kq u8-vec) (ks f32-vec) (vv f32-vec) (qstr i64) (hstr i64) (shstr i64)
+                    (r i64) (nq i64) (qh i64) (heads i64) (qpk i64) (hd i64) (nb i64) (tsrc i64) (b i64)
+                    (aq !u8-vec) (as !f32-vec) (sc !f32-vec) (ot !f32-vec) (ov !f32-vec)
+                    (hacc (list f64)) (racc (list (list f64)))) -> (pair i64 (list (list f64)))
+    (if (fx>= b nb)
+      (cross-q8-go qv kq ks vv qstr hstr shstr r nq qh heads qpk hd nb 0 tsrc 0.0 0.0 aq as sc ot ov hacc racc)
+      (let* ((qo (fx+ (fx* r qstr) (fx* qh hd))) (bo (fxshl b 5)) (amax (qv-amax32 qv (fx+ qo bo) 0 0.0)))
+        (if (f64< amax 0.0) (cons (rn/err-nonfinite) nil)
+          (let ((h (rn/f32-to-f16-bits (rn/r32-div amax 127.0))))
+            (cond
+              ((fx= h 31744) (cons (rn/err-range) nil))
+              ((fx= h 0)
+               (let (((as1 !f32-vec) (f32-vec-set as b 0.0)))
+                 (cross-q8-q qv kq ks vv qstr hstr shstr r nq qh heads qpk hd nb tsrc (fx+ b 1) (qv-zero32-u8 bo 0 aq) as1 sc ot ov hacc racc)))
+              (t (let (((as1 !f32-vec) (f32-vec-set as b (rn/f16-bits-to-f32 h))))
+                   (cross-q8-q qv kq ks vv qstr hstr shstr r nq qh heads qpk hd nb tsrc (fx+ b 1)
+                     (qv-quant32-u8 qv (fx+ qo bo) bo (rn/r32-div 127.0 amax) 0 aq) as1 sc ot ov hacc racc)))))))))
+  ;; Unified zero-alloc (r, qh, t0) Q8_0 CROSS_ATTN loop reusing aq, as, sc, ot, ov across all rows/heads/tiles!
+  (def- cross-q8-go ((qv f32-vec) (kq u8-vec) (ks f32-vec) (vv f32-vec) (qstr i64) (hstr i64) (shstr i64)
+                     (r i64) (nq i64) (qh i64) (heads i64) (qpk i64) (hd i64) (nb i64) (t0 i64) (tsrc i64)
+                     (mv f64) (lv f64) (aq !u8-vec) (as !f32-vec) (sc !f32-vec) (ot !f32-vec) (ov !f32-vec)
+                     (hacc (list f64)) (racc (list (list f64)))) -> (pair i64 (list (list f64)))
+    (cond
+      ((fx>= r nq) (cons (rn/err-ok) (reverse racc)))
+      ((fx>= qh heads) (cross-q8-go qv kq ks vv qstr hstr shstr (fx+ r 1) nq 0 heads qpk hd nb -1 tsrc 0.0 0.0 aq as sc ot ov nil (cons (reverse hacc) racc)))
+      ((fx< t0 0) (cross-q8-q qv kq ks vv qstr hstr shstr r nq qh heads qpk hd nb tsrc 0 aq as sc ot ov hacc racc))
+      ((fx>= t0 tsrc)
+       (let ((ol (div-o-f32v ov lv (fx- hd 1) hd nil)))
+         (if (null ol) (cons (rn/err-nonfinite) nil)
+           (cross-q8-go qv kq ks vv qstr hstr shstr r nq (fx+ qh 1) heads qpk hd nb -1 tsrc 0.0 0.0 aq as sc ot ov (rev-onto-f ol hacc) racc))))
+      (t
+       (let* ((rem (fx- tsrc t0)) (tlen (if (fx< rem 64) rem 64)) (kh (fx/ qh qpk))
+              (koff (fx* kh hstr)) (ksoff (fx* kh shstr))
+              ((sc1 !f32-vec) (cross-q8-scores aq as kq ks (fx+ koff (fx* t0 hd)) (fx+ ksoff (fx* t0 nb)) hd nb 0 tlen sc))
+              (mt (f32-vec-ref sc1 64)))
+         (if (not (finite32-p mt)) (cons (rn/err-nonfinite) nil)
+           (let* (((ot1 !f32-vec) (full-accum-f32v sc1 0 vv (fx+ koff (fx* t0 hd)) hd hd 0 tlen mt (zero-f32v ot 0 (fx+ hd 8))))
+                  (lt (f32-vec-ref ot1 (fx+ hd 8))))
+             (if (fx= t0 0)
+               (let (((ov1 !f32-vec) (copy-f32v ot1 0 hd ov)))
+                 (cross-q8-go qv kq ks vv qstr hstr shstr r nq qh heads qpk hd nb (fx+ t0 64) tsrc mt lt aq as sc1 ot1 ov1 hacc racc))
+               (let* ((mnew (rn/fmax32 mv mt)) (a (expdiff32 mv mnew)) (b (expdiff32 mt mnew))
+                      ((ov1 !f32-vec) (merge-o-f32v ot1 a b 0 hd ov)))
+                 (cross-q8-go qv kq ks vv qstr hstr shstr r nq qh heads qpk hd nb (fx+ t0 64) tsrc mnew
+                   (rn/r32-add (rn/r32-mul lv a) (rn/r32-mul lt b)) aq as sc1 ot1 ov1 hacc racc)))))))))
+  ;; Returns t iff integer byte list xs has at least n elements.
   (def- list-has-n? ((xs (list i64)) (n i64)) -> bool (cond ((fx<= n 0) t) ((null xs) nil) (t (list-has-n? (cdr xs) (fx- n 1)))))
+  ;; Pre-validates that one KV head has exactly rem non-empty rows (and >= want bytes when chk-b is set).
   (def- kv-rows-pre-ok? ((rows (list (list i64))) (rem i64) (want i64) (chk-b bool)) -> bool
     (cond ((fx<= rem 0) (null rows))
           ((or (null rows) (null (car rows)) (and chk-b (not (list-has-n? (car rows) want)))) nil)
           (t (kv-rows-pre-ok? (cdr rows) (fx- rem 1) want chk-b))))
+  ;; Pre-validates every head in a KV cache before allocating flat decode buffers.
   (def- kv-cache-pre-ok? ((cache (list (list (list i64)))) (tsrc i64) (want i64) (chk-b bool)) -> bool
     (if (null cache) t (and (kv-rows-pre-ok? (car cache) tsrc want chk-b) (kv-cache-pre-ok? (cdr cache) tsrc want chk-b))))
-  ;; Bit-exact cross-attention against packed F16 (kv-fmt=1) or Q8_0 (kv-fmt=8) KV caches (capped + pre-validated).
+  ;; Bit-exact cross-attention against packed F16 (kv-fmt=1) or Q8_0 (kv-fmt=8) KV caches (capped + pre-validated, 0 per-head alloc).
   (def ref-cross-attn ((q (list (list f64))) (k-cache (list (list (list i64)))) (v-cache (list (list (list i64))))
                        (heads i64) (kvh i64) (hd i64) (kv-fmt i64) (scale f64)) -> (pair i64 (list (list f64)))
     (let ((nq (len q)) (sc (rn/r32 scale)))
@@ -968,11 +947,14 @@
                     ((fx= kv-fmt 1)
                      (let ((kv (dec-cache-f32v k-cache tsrc hd hstr 1 0 tot (f32-vec-make (fx+ tot 1) 0.0))))
                        (if (f64> (f32-vec-ref kv tot) 0.0) (cons (rn/err-arg) nil)
-                         (cross-attn-rows qv kv (u8-vec-make 0 0) (f32-vec-make 0 0.0) vv 0 nq tsrc heads (fx/ heads kvh) hd qstr hstr shstr sc nil))))
+                         (full-attn-go qv kv vv qstr hstr hd 0 nq 0 heads (fx/ heads kvh) hd 0 tsrc 0.0 0.0
+                                       (f32-vec-set (f32-vec-make 98 0.0) 97 sc) (f32-vec-make (fx+ hd 9) 0.0) (f32-vec-make hd 0.0) nil nil))))
                     (t
                      (let ((kp (pack-k-q8-go nil 0 0 0 stot nil 0 k-cache tsrc nb (u8-vec-make tot 0) (f32-vec-make (fx+ stot 1) 0.0))))
                        (if (f64> (f32-vec-ref (cdr kp) stot) 0.0) (cons (rn/err-arg) nil)
-                         (cross-attn-rows qv nil (car kp) (cdr kp) vv 0 nq tsrc heads (fx/ heads kvh) hd qstr hstr shstr sc nil)))))))))))))
+                         (cross-q8-go qv (car kp) (cdr kp) vv qstr hstr shstr 0 nq 0 heads (fx/ heads kvh) hd nb -1 tsrc 0.0 0.0
+                                      (u8-vec-make hd 0) (f32-vec-make (fx+ nb 1) 0.0) (f32-vec-set (f32-vec-make 66 0.0) 65 sc)
+                                      (f32-vec-make (fx+ hd 9) 0.0) (f32-vec-make hd 0.0) nil nil)))))))))))))
 
   ;; ---- Whisper prompt grammar automaton (Section 7.2) and LOGIT_RULES (Section 9.2) ---- True when id appears in integer list xs.
   (def- in-list-i ((x i64) (xs (list i64))) -> bool
@@ -1023,7 +1005,7 @@
     (cond
       ((fx>= i vocab) (if (null xs) (f64-vec-set lv vocab (if bad-f 1.0 0.0)) nil))
       ((null xs) nil)
-      (t (let* ((v (car xs)) (nf (not (num/f64-finite-p v))))
+      (t (let* ((v (car xs)) (nf (not (f64= (f64- v v) 0.0))))
            (pack-logits-f64v (cdr xs) (fx+ i 1) vocab (or bad-f nf) (f64-vec-set lv i (f32-round v)))))))
   ;; Find max eligible logit in [lo, hi) over flat f64-vec lv & u8-vec ev; returns (values found max-val).
   (def- max-elig-logit ((lv f64-vec) (ev &u8-vec) (i i64) (hi i64) (found bool) (mv f64)) -> (values bool f64)
