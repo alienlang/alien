@@ -2621,5 +2621,116 @@
                    (ldur-x 16 29 -16) (add-r 0 0 16) (ret)))
          (h3-ok (and (equal (xa-be-a64-fwd-stack-reload-ex h3-fsrx -64 nil -8) h3-fsrx)
                      (equal (xa-be-a64-peephole-core-sv-bp3 h3-fsrx -64 nil nil nil nil nil nil -8) h3-fsrx)
-                     (equal (xa-be-a64-promote-local-spills h3-pls -64 nil nil) h3-pls))))
-    (and h1-ok h2-ok h3-ok)))
+                     (equal (xa-be-a64-promote-local-spills h3-pls -64 nil nil) h3-pls)))
+         (acse-fm-ok (xa-be-a64-acse-fold-mem-selftest)))
+    (and h1-ok h2-ok h3-ok acse-fm-ok)))
+
+;; Wave-4S available-base displacement folding selftest: positive folds (24-bit, cross-reg, 12-bit, cross-branch)
+;; and negative controls (live scratch, self-store, base-overwrite kill, label upward-exposed, out-of-range).
+(def- xa-be-a64-acse-fold-mem-selftest () -> bool
+  (let* (;; P1: 24-bit add-i12+add-i chain folds negative ldur-s and positive scaled ldr-s deltas cleanly.
+         (p1 (xa-be-a64-pp-val-cse
+               '((lbl "f")
+                 (add-i12 17 22 117) (add-i 17 17 2011) (ldr-s 0 17 0) (fcvt-ds 0 0)
+                 (add-i12 17 22 117) (add-i 17 17 1951) (ldr-s 1 17 0) (fcvt-ds 1 1)
+                 (add-i12 17 22 117) (add-i 17 17 2015) (ldr-s 2 17 0) (fcvt-ds 2 2) (ret))))
+         ;; P2: cross-reg x16 self-overwriting ldr-w reuses available x17 base (3 insns -> 1 insn each).
+         (p2 (xa-be-a64-pp-val-cse
+               '((lbl "f")
+                 (add-i12 17 22 117) (add-i 17 17 2031) (ldr-s 7 17 0)
+                 (add-i12 16 22 117) (add-i 16 16 2051) (ldr-w 16 16 0) (add-r 0 0 16)
+                 (add-i12 16 22 117) (add-i 16 16 2055) (ldr-w 16 16 0) (add-r 0 0 16) (ret))))
+         ;; P3: 12-bit add-i chain folds negative deltas into ldur-q / ldur-d without recomputing x17.
+         (p3 (xa-be-a64-pp-val-cse
+               '((lbl "f")
+                 (add-i 17 19 283) (ldr-d 3 17 0)
+                 (add-i 17 19 259) (ldr-q 4 17 0)
+                 (add-i 17 19 275) (ldr-d 5 17 0) (ret))))
+         ;; P4: cross-branch dead proof folds x17 load before cbz when target kills x17.
+         (p4 (xa-be-a64-pp-val-cse
+               '((lbl "f")
+                 (add-i12 17 22 117) (add-i 17 17 2011) (ldr-s 0 17 0)
+                 (add-i12 17 22 117) (add-i 17 17 2015) (ldr-s 1 17 0)
+                 (cbz 4 ".L1") (movz 0 1 0) (ret)
+                 (lbl ".L1") (movz 0 2 0) (ret))))
+         ;; N1: live x17 read after ldr-s must keep x17 updated to base + c1.
+         (n1 (xa-be-a64-pp-val-cse
+               '((lbl "f")
+                 (add-i12 17 22 117) (add-i 17 17 2011) (ldr-s 0 17 0)
+                 (add-i12 17 22 117) (add-i 17 17 2015) (ldr-s 1 17 0)
+                 (mov-rr 0 17) (ret))))
+         ;; N2: GPR self-store (str-x 17 17 0) must never fold (stored value depends on x17).
+         (n2 (xa-be-a64-pp-val-cse
+               '((lbl "f")
+                 (add-i 17 19 283) (ldr-d 0 17 0)
+                 (add-i 17 19 291) (str-x 17 17 0) (ret))))
+         ;; N3: folded GPR load overwriting base x19 must kill x17 in vm so subsequent add-i does not fold.
+         (n3 (xa-be-a64-pp-val-cse
+               '((lbl "f")
+                 (add-i 17 19 283) (ldr-d 0 17 0)
+                 (add-i 17 19 291) (ldr-x 19 17 0)
+                 (add-i 17 19 299) (ldr-d 1 17 0) (ret))))
+         ;; N4: upward-exposed x17 at target label blocks cross-branch fold.
+         (n4 (xa-be-a64-pp-val-cse
+               '((lbl "f")
+                 (add-i 17 19 283) (ldr-d 0 17 0)
+                 (add-i 17 19 291) (ldr-d 1 17 0)
+                 (cbz 4 ".Lu") (ret)
+                 (lbl ".Lu") (ldr-x 0 17 0) (ret))))
+         ;; N5: negative delta -300 out of ldur [-256, 255] falls back to sub-i delta (no invalid offset).
+         (n5 (xa-be-a64-pp-val-cse
+               '((lbl "f")
+                 (add-i12 17 22 117) (add-i 17 17 2011) (ldr-s 0 17 0)
+                 (add-i12 17 22 117) (add-i 17 17 1711) (ldr-s 1 17 0) (ret)))))
+    (and (equal p1 '((lbl "f") (add-i12 17 22 117) (add-i 17 17 2011) (ldr-s 0 17 0) (fcvt-ds 0 0)
+                     (ldur-s 1 17 -60) (fcvt-ds 1 1) (ldr-s 2 17 4) (fcvt-ds 2 2) (ret)))
+         (equal p2 '((lbl "f") (add-i12 17 22 117) (add-i 17 17 2031) (ldr-s 7 17 0)
+                     (ldr-w 16 17 20) (add-r 0 0 16) (ldr-w 16 17 24) (add-r 0 0 16) (ret)))
+         (equal p3 '((lbl "f") (add-i 17 19 283) (ldr-d 3 17 0) (ldur-q 4 17 -24) (ldur-d 5 17 -8) (ret)))
+         (equal p4 '((lbl "f") (add-i12 17 22 117) (add-i 17 17 2011) (ldr-s 0 17 0) (ldr-s 1 17 4)
+                     (cbz 4 ".L1") (movz 0 1 0) (ret) (lbl ".L1") (movz 0 2 0) (ret)))
+         (equal n1 '((lbl "f") (add-i12 17 22 117) (add-i 17 17 2011) (ldr-s 0 17 0)
+                     (add-i 17 17 4) (ldr-s 1 17 0) (mov-rr 0 17) (ret)))
+         (equal n2 '((lbl "f") (add-i 17 19 283) (ldr-d 0 17 0) (add-i 17 19 291) (str-x 17 17 0) (ret)))
+         (equal n3 '((lbl "f") (add-i 17 19 283) (ldr-d 0 17 0) (ldr-x 19 17 8)
+                     (add-i 17 19 299) (ldr-d 1 17 0) (ret)))
+         (equal n4 '((lbl "f") (add-i 17 19 283) (ldr-d 0 17 0) (add-i 17 19 291) (ldr-d 1 17 0)
+                     (cbz 4 ".Lu") (ret) (lbl ".Lu") (ldr-x 0 17 0) (ret)))
+         (equal n5 '((lbl "f") (add-i12 17 22 117) (add-i 17 17 2011) (ldr-s 0 17 0)
+                     (sub-i 17 17 300) (ldr-s 1 17 0) (ret)))
+         (xa-be-a64-acse-fold-mem-r2-selftest))))
+
+;; Wave-4S R2 controls: FP reg-index aliasing (`ldr-d 17 17 0` live vs `str-d 17 17 0` dead), cbz fallthrough read,
+;; positive GPR store + `sub-i` negative-c0 folds, and `cmp-sp` operand-1 (`Rn`) read classification + DCE safety.
+(def- xa-be-a64-acse-fold-mem-r2-selftest () -> bool
+  (let* (;; N6: FP load `(ldr-d 17 17 0)` writes `d17` (not GPR `x17`), so live `x17` afterwards must not elide add-i.
+         (n6-in '((lbl "f") (add-i 17 19 283) (ldr-d 0 17 0) (add-i 17 19 291) (ldr-d 17 17 0) (mov-rr 0 17) (ret)))
+         (n6 (xa-be-a64-pp-val-cse n6-in))
+         ;; P5: FP store `(str-d 17 17 0)` stores `d17` (not GPR `x17`), so with `x17` dead it must fold.
+         (p5 (xa-be-a64-pp-val-cse
+               '((lbl "f") (add-i 17 19 283) (ldr-d 0 17 0) (add-i 17 19 291) (str-d 17 17 0) (ret))))
+         ;; N7: fallthrough block after `cbz` reading `x17` (with zero label exposure) must block folding.
+         (n7-in '((lbl "f") (add-i 17 19 283) (ldr-d 0 17 0) (add-i 17 19 291) (ldr-d 1 17 0)
+                  (cbz 4 ".Lft") (mov-rr 0 17) (ret) (lbl ".Lft") (movz 0 2 0) (ret)))
+         (n7 (xa-be-a64-pp-val-cse n7-in))
+         ;; P6: positive GPR store fold + `sub-i` negative `c0` fold (+16 scaled store and -8 unscaled load).
+         (p6 (xa-be-a64-pp-val-cse
+               '((lbl "f") (sub-i 17 19 64) (ldr-d 0 17 0)
+                 (sub-i 17 19 48) (str-x 1 17 0) (sub-i 17 19 72) (ldr-d 1 17 0) (ret))))
+         ;; N8: `cmp-sp 17 0` reads operand 1 (`Rn=x17`) too: must not elide `(add-i 17 19 288)` or DCE `(add-i 17 19 280)`.
+         (n8-in '((lbl "f") (add-i 17 19 280) (ldr-d 0 17 0) (add-i 17 19 288) (ldr-d 1 17 0)
+                  (cmp-sp 17 0) (cset 0 "eq") (ret)))
+         (n8 (xa-be-a64-pp-val-cse n8-in))
+         (n9-in '((lbl "f") (add-i 17 19 280) (cmp-sp 17 0) (cset 0 "eq") (ret)))
+         (n9 (xa-be-a64-peep-dce-retarget-ex n9-in nil nil nil)))
+    (and (equal n6 n6-in)
+         (equal p5 '((lbl "f") (add-i 17 19 283) (ldr-d 0 17 0) (str-d 17 17 8) (ret)))
+         (equal n7 n7-in)
+         (equal p6 '((lbl "f") (sub-i 17 19 64) (ldr-d 0 17 0) (str-x 1 17 16) (ldur-d 1 17 -8) (ret)))
+         (equal n8 n8-in)
+         (equal n9 n9-in)
+         (not (xa-be-a64-peep-not-reads-gpr-p '(cmp-sp 17 0) 17))
+         (not (xa-be-a64-peep-not-reads-gpr-p '(cmp-sp 31 17) 17))
+         (xa-be-a64-peep-not-reads-gpr-p '(cmp-sp 31 0) 17)
+         (fx= (xa-be-a64-peep-live-ud '(cmp-sp 17 0) 0 0 nil) 131073)
+         (fx= (xa-be-a64-peep-live-ud '(cmp-sp 31 16) 0 0 nil) 65536))))

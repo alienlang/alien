@@ -1878,7 +1878,8 @@
       (xrt-cmd-job "ffi-indirect-cfn-call" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_indirect_cfn_call_test.aln" nil) env wd 240)
       (xrt-cmd-job "lib-defer-cleanup" "" (xrt-aln-script repo "tests/multi_target/lib_objects/lib_defer_cleanup_test.aln" nil) env wd 180)
       (xrt-cmd-job "wave4o2-lvf-bmi2-parity" "" (xrt-aln-script repo "tests/multi_target/codegen/wave4o2_lvf_bmi2_parity_test.aln" nil) env wd 180)
-      (xrt-cmd-job "w4p3-a64-neon-splat" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4p3_a64_neon_splat_test.aln" nil) env wd 180))))
+      (xrt-cmd-job "w4p3-a64-neon-splat" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4p3_a64_neon_splat_test.aln" nil) env wd 180)
+      (xrt-cmd-job "w4s-a64-base-disp-fold" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4s_a64_base_disp_fold_test.aln" nil) env wd 180))))
 
 ;; Build Wave 1 DWARF debug-info and compiler-maturation jobs in deterministic order.
 (def- xrt-wave1-dwarf-jobs (repo need-cd env-s)

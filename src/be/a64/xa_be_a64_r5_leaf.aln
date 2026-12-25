@@ -1304,8 +1304,10 @@
                       (cur (if (fx= (fxand vm-mask db) 0) nil (xa-air-ra-alist-get-int d vm))))
                  (if (and (not (null cur)) (equal cur e))
                    (xa-be-a64-acse-xfer-h r1 vm vm-mask t)
-                   (let ((km (xa-be-a64-vcse-kill-m vm vm-mask db)))
-                     (xa-be-a64-acse-xfer-h r1 (cons (cons d e) (car km)) (fxor (cdr km) (xa-be-a64-vcse-ebit d e)) hit)))))
+                   (let* ((h1 (or hit (and (or (eq op 'add-i) (eq op 'sub-i)) (or (fx= d 16) (fx= d 17))
+                                           (not (fx= (fxand vm-mask (fxshl 1 (nth 2 ins))) 0)) (pairp r1))))
+                          (km (xa-be-a64-vcse-kill-m vm vm-mask db)))
+                     (xa-be-a64-acse-xfer-h r1 (cons (cons d e) (car km)) (fxor (cdr km) (xa-be-a64-vcse-ebit d e)) h1)))))
               ((null vm) (xa-be-a64-acse-xfer-h r1 nil 0 hit))
               (t
                (let* ((d (nth 1 ins)) (km (if (fx< d 29) (xa-be-a64-vcse-kill-m vm vm-mask (fxshl 1 d)) (cons vm vm-mask))))
@@ -1423,13 +1425,43 @@
     (let (((v1 !vec) (xa-be-a64-acse-sweep bvec 0 nb lbl-m (vec-set in-v nb nil))))
       (if (not (vec-ref v1 nb)) v1 (xa-be-a64-acse-solve bvec nb lbl-m v1 (fx- rem 1))))))
 
+;; Fold `(b + c1)` into immediately following `[d, #off]` load/store `(car xs)` via an available `b + c0` base in `vm`
+;; when `d` (`16`/`17`) is overwritten or dead after; `mi` is `nil` on initial entry.
+(def- xa-be-a64-acse-fold-mem ((d i64) (b i64) (c1 i64) xs vm ctx mi)
+  (cond
+    ((or (null vm) (null xs)) nil)
+    ((null mi)
+     (let ((mi0 (if (or (fx= d 16) (fx= d 17)) (xa-be-a64-sprel-mem-info (car (car xs))) nil)))
+       (if (or (null mi0) (not (equal (nth 2 (car xs)) d))
+               (and (equal (nth 1 (car xs)) d)
+                    (case (nth 0 mi0) ((str-x str-w str-h str-b) t) (else nil))))
+         nil
+         (xa-be-a64-acse-fold-mem d b c1 xs vm ctx mi0))))
+    (t
+     (let* ((ent (car vm)) (c0 (xa-be-a64-acse-cur-off (cdr ent) b)))
+       (if (null c0)
+         (xa-be-a64-acse-fold-mem d b c1 xs (cdr vm) ctx mi)
+         (let* ((m (car xs)) (rt (nth 1 m)) (off (fx+ (nth 3 m) (fx- c1 c0))) (sc (nth 1 mi))
+                (nop (cond
+                       ((and (fx>= off 0) (fx<= off (fx* 4095 sc)) (fx= (fxand off (fx- sc 1)) 0)) (nth 0 mi))
+                       ((and (fx>= off -256) (fx<= off 255)) (nth 3 mi))
+                       (t nil))))
+           (cond
+             ((null nop) (xa-be-a64-acse-fold-mem d b c1 xs (cdr vm) ctx mi))
+             ((and (not (and (nth 2 mi) (equal rt d)))
+                   (not (xa-be-a64-sprel-dead-p (cdr xs) d
+                          (fx= (fxand (vec-ref ctx 3) (if (fx= d 16) 1 2)) 0) 96
+                          (vec-ref ctx 0) (vec-ref ctx 1) (vec-ref ctx 2))))
+              nil)
+             (t (cons (list nop rt (car ent) off) (if (and (nth 2 mi) (fx< rt 29)) (fxshl 1 rt) 0))))))))))
+
 ;; Rewrite one basic block using converged entry available-expression alist `vm`, returning `(chg . rev-acc)`.
-(def- xa-be-a64-acse-rw-blk (insns vm acc chg)
+(def- xa-be-a64-acse-rw-blk (insns vm ctx acc chg)
   (if (null insns)
     (cons chg acc)
     (let* ((ins (car insns)) (op (car ins)) (r1 (cdr insns)))
       (case op
-        ((bl blr svc) (xa-be-a64-acse-rw-blk r1 nil (cons ins acc) chg))
+        ((bl blr svc) (xa-be-a64-acse-rw-blk r1 nil ctx (cons ins acc) chg))
         (add-i12
          (let ((a2 (xa-be-a64-acse-add2-match ins r1)))
            (if (not (null a2))
@@ -1437,39 +1469,47 @@
                     (cur (if (null vm) nil (xa-air-ra-alist-get-int d vm)))
                     (c0 (xa-be-a64-acse-cur-off cur b))
                     (di (if (null c0) nil (xa-be-a64-acse-delta-ins d c0 c1)))
+                    (fm (if (eq di 'drop) nil (xa-be-a64-acse-fold-mem d b c1 (cdr r1) vm ctx nil)))
                     (vm1 (cons (cons d (list 'add-off b c1)) (xa-be-a64-vcse-kill vm (fxshl 1 d)))))
                (cond
-                 ((eq di 'drop) (xa-be-a64-acse-rw-blk (cdr r1) vm1 acc t))
-                 ((not (null di)) (xa-be-a64-acse-rw-blk (cdr r1) vm1 (cons di acc) t))
-                 (t (xa-be-a64-acse-rw-blk (cdr r1) vm1 (cons (car r1) (cons ins acc)) chg))))
+                 ((eq di 'drop) (xa-be-a64-acse-rw-blk (cdr r1) vm1 ctx acc t))
+                 ((not (null fm))
+                  (xa-be-a64-acse-rw-blk (cddr r1) (xa-be-a64-vcse-kill vm (cdr fm)) ctx (cons (car fm) acc) t))
+                 ((not (null di)) (xa-be-a64-acse-rw-blk (cdr r1) vm1 ctx (cons di acc) t))
+                 (t (xa-be-a64-acse-rw-blk (cdr r1) vm1 ctx (cons (car r1) (cons ins acc)) chg))))
              (let ((vm1 (if (and (not (null vm)) (fx< (nth 1 ins) 29)) (xa-be-a64-vcse-kill vm (fxshl 1 (nth 1 ins))) vm)))
-               (xa-be-a64-acse-rw-blk r1 vm1 (cons ins acc) chg)))))
+               (xa-be-a64-acse-rw-blk r1 vm1 ctx (cons ins acc) chg)))))
         ((add-i sub-i movz movn orr-bm orr-bm0 sbfm ubfm)
          (let ((e (xa-be-a64-vcse-expr ins)))
            (if (not (null e))
              (let* ((d (nth 1 ins)) (cur (if (null vm) nil (xa-air-ra-alist-get-int d vm))))
                (if (and (not (null cur)) (equal cur e))
-                 (xa-be-a64-acse-rw-blk r1 vm acc t)
-                 (xa-be-a64-acse-rw-blk r1 (cons (cons d e) (xa-be-a64-vcse-kill vm (fxshl 1 d))) (cons ins acc) chg)))
+                 (xa-be-a64-acse-rw-blk r1 vm ctx acc t)
+                 (let ((fm (if (and (or (eq op 'add-i) (eq op 'sub-i)) (or (fx= d 16) (fx= d 17)) (not (null vm)))
+                             (xa-be-a64-acse-fold-mem d (nth 2 ins)
+                               (if (eq op 'sub-i) (fx- 0 (nth 3 ins)) (nth 3 ins)) r1 vm ctx nil) nil)))
+                   (if (not (null fm))
+                     (xa-be-a64-acse-rw-blk (cdr r1) (xa-be-a64-vcse-kill vm (cdr fm)) ctx (cons (car fm) acc) t)
+                     (xa-be-a64-acse-rw-blk r1 (cons (cons d e) (xa-be-a64-vcse-kill vm (fxshl 1 d))) ctx (cons ins acc) chg)))))
              (let ((vm1 (if (and (not (null vm)) (fx< (nth 1 ins) 29)) (xa-be-a64-vcse-kill vm (fxshl 1 (nth 1 ins))) vm)))
-               (xa-be-a64-acse-rw-blk r1 vm1 (cons ins acc) chg)))))
+               (xa-be-a64-acse-rw-blk r1 vm1 ctx (cons ins acc) chg)))))
         ((and-r orr-r eor-r tst-r)
          (let ((bf (if (null vm) nil (xa-be-a64-vcse-bm-fold ins vm))))
            (cond
              ((not (null bf))
               (let ((vm1 (if (and (not (eq op 'tst-r)) (fx< (nth 1 bf) 29)) (xa-be-a64-vcse-kill vm (fxshl 1 (nth 1 bf))) vm)))
-                (xa-be-a64-acse-rw-blk r1 vm1 (cons bf acc) t)))
-             ((null vm) (xa-be-a64-acse-rw-blk r1 nil (cons ins acc) chg))
+                (xa-be-a64-acse-rw-blk r1 vm1 ctx (cons bf acc) t)))
+             ((null vm) (xa-be-a64-acse-rw-blk r1 nil ctx (cons ins acc) chg))
              (t (let ((vm1 (if (and (not (eq op 'tst-r)) (fx< (nth 1 ins) 29)) (xa-be-a64-vcse-kill vm (fxshl 1 (nth 1 ins))) vm)))
-                  (xa-be-a64-acse-rw-blk r1 vm1 (cons ins acc) chg))))))
+                  (xa-be-a64-acse-rw-blk r1 vm1 ctx (cons ins acc) chg))))))
         (else
          (cond
-           ((or (null vm) (xa-be-a64-acse-nodef-p op)) (xa-be-a64-acse-rw-blk r1 vm (cons ins acc) chg))
+           ((or (null vm) (xa-be-a64-acse-nodef-p op)) (xa-be-a64-acse-rw-blk r1 vm ctx (cons ins acc) chg))
            (t (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil))
                      (dm0 (fxshr ud 29))
                      (dm (if (and (eq op 'movk) (fx< (nth 1 ins) 29)) (fxor dm0 (fxshl 1 (nth 1 ins))) dm0))
                      (vm1 (cond ((fx= ud 536870911) nil) ((fx= dm 0) vm) (t (xa-be-a64-vcse-kill vm dm)))))
-                (xa-be-a64-acse-rw-blk r1 vm1 (cons ins acc) chg)))))))))
+                (xa-be-a64-acse-rw-blk r1 vm1 ctx (cons ins acc) chg)))))))))
 
 ;; Check whether any unreachable (`'top`) block in `in-v[0..nb)` has an intra-block CSE hit from empty state `nil`.
 (def- xa-be-a64-acse-unreach-hit-p (bvec (i i64) (nb i64) in-v) -> bool
@@ -1514,7 +1554,7 @@
       (if (not (get m1 -1)) m1 (xa-be-a64-acse-solve-m bvec nb lbl-m m1 (fx- rem 1))))))
 
 ;; Emit rewritten IR across all blocks `bvec[0..nb)` using converged `in-v` (vec or map); returns nil when unchanged.
-(def- xa-be-a64-acse-rw-all (bvec (i i64) (nb i64) in-v acc chg)
+(def- xa-be-a64-acse-rw-all (bvec (i i64) (nb i64) in-v (ue i64) acc chg)
   (if (fx>= i nb)
     (if chg (reverse acc) nil)
     (let* ((blk (vec-ref bvec i))
@@ -1524,8 +1564,8 @@
                ((has in-v i) (get in-v i))
                (t 'top)))
            (vm (if (eq st 'top) nil st))
-           (r (xa-be-a64-acse-rw-blk (nth 0 blk) vm acc chg)))
-      (xa-be-a64-acse-rw-all bvec (fx+ i 1) nb in-v (cdr r) (car r)))))
+           (r (xa-be-a64-acse-rw-blk (nth 0 blk) vm (vec bvec i nb ue) acc chg)))
+      (xa-be-a64-acse-rw-all bvec (fx+ i 1) nb in-v ue (cdr r) (car r)))))
 
 ;; Seed `in-v` with empty `nil` for every local label whose address is taken via `adr-lbl`/`adr-lbl-add`.
 (def- xa-be-a64-acse-seed-adr (xs lbl-m (in-v !vec)) -> !vec
@@ -1551,6 +1591,11 @@
           (if (fx>= n 1) t (xa-be-a64-acse-has-cand-p r1 (fx+ n 1))))
          (else (xa-be-a64-acse-has-cand-p r1 n)))))))
 
+;; Run `xa-be-a64-acse-rw-all` over `bvec[0..nb)` computing `x16`/`x17` upward-exposed mask once, returning `xs` if unchanged.
+(def- xa-be-a64-acse-finish (xs bvec (nb i64) in-v)
+  (let ((out (xa-be-a64-acse-rw-all bvec 0 nb in-v (xa-be-a64-peep-regs1617-ue-loop xs nil nil 0) nil nil)))
+    (if (null out) xs out)))
+
 ;; CFG-wide Kildall available-expression CSE (`add-i`/`sub-i`/`movz`/`orr-bm`/`sbfm`/`ubfm`) + bitmask immediate folding.
 ;; Eliminates redundant `add x16, base, #disp` across negative-index cold diamonds and loops, returning `xs` eq-identical when unchanged.
 (def xa-be-a64-pp-val-cse (xs)
@@ -1562,9 +1607,7 @@
         (let* ((bvec (car sp)) (lbl-m (cdr sp)) (nb (vec-len bvec)))
           (cond
             ((or (fx= nb 0) (fx> nb 800)) xs)
-            ((fx= nb 1)
-             (let ((r (xa-be-a64-acse-rw-blk (nth 0 (vec-ref bvec 0)) nil nil nil)))
-               (if (car r) (reverse (cdr r)) xs)))
+            ((fx= nb 1) (xa-be-a64-acse-finish xs bvec 1 (vec nil)))
             ((and (not (xa-stage0-p)) (xa-dense-alloc-ok-p (fx+ (fx* nb 2) 2)))
              (let* ((stlen (fx+ (fx* nb 2) 2))
                     ((s0 !vec) (vec-set (vec-set (vec-set (vec-set (xa-air-mk-vec-fill stlen 'top) 0 nil) nb 0) (fx+ nb 1) nil) (fx+ nb 2) t))
@@ -1574,22 +1617,15 @@
                     (in-v (xa-be-a64-acse-solve-d bvec nb tv s2 8)))
                (if (or (null in-v) (and (not (vec-ref in-v (fx+ nb 1))) (not (xa-be-a64-acse-unreach-hit-p bvec 0 nb in-v))))
                  xs
-                 (let ((out (xa-be-a64-acse-rw-all bvec 0 nb in-v nil nil)))
-                   (if (null out) xs out)))))
+                 (xa-be-a64-acse-finish xs bvec nb in-v))))
             ((xa-dense-alloc-ok-p (fx+ nb 1))
              (let* (((in0 !vec) (xa-be-a64-acse-seed-adr xs lbl-m (vec-set (xa-air-mk-vec-fill (fx+ nb 1) 'top) 0 nil)))
                     (in-v (xa-be-a64-acse-solve bvec nb lbl-m in0 8)))
-               (if (null in-v)
-                 xs
-                 (let ((out (xa-be-a64-acse-rw-all bvec 0 nb in-v nil nil)))
-                   (if (null out) xs out)))))
+               (if (null in-v) xs (xa-be-a64-acse-finish xs bvec nb in-v))))
             (t
              (let* (((in0 !map) (xa-be-a64-acse-seed-adr-m xs lbl-m (put (map) 0 nil)))
                     (in-m (xa-be-a64-acse-solve-m bvec nb lbl-m in0 8)))
-               (if (null in-m)
-                 xs
-                 (let ((out (xa-be-a64-acse-rw-all bvec 0 nb in-m nil nil)))
-                   (if (null out) xs out)))))))))))
+               (if (null in-m) xs (xa-be-a64-acse-finish xs bvec nb in-m))))))))))
 
 ;; Clear `dirty` slots `[i..lim)` of `st` to `nil` in place.
 (def- xa-be-a64-acse-clear-dirty ((i i64) (lim i64) (st !vec)) -> !vec
