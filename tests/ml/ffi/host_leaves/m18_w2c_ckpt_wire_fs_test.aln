@@ -9,7 +9,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
-(import ml_ffi_test_helpers :only (collect-nm-syms find-leaked-sym find-tool))
+(import ml_ffi_test_helpers :only (collect-nm-syms fake-cuda-queue-src find-leaked-sym find-tool))
 
 ;; Asserts cond is true, raising a diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
@@ -418,6 +418,170 @@
       "}")
     "\n"))
 
+;; C reference parity, boundaries and exhaustive verb routing for the async checkpoint planning leaves.
+(def- ubsan-harness-ckpt-leaves () -> str
+  (string-join
+    (list
+      "extern int64_t ckpt_as_prefix(const void *h, int64_t hn, const void *d, int64_t dn);"
+      "extern int64_t ckpt_as_verify_chunk(const void *b, int64_t n, int64_t h, void *out, int64_t on);"
+      "extern int64_t ckpt_as_record(void *h, int64_t hn, int64_t stride, int64_t jid, int64_t state, int64_t total);"
+      "extern int64_t ckpt_as_snapshot(int64_t total, int64_t pinned, int64_t async);"
+      "extern int64_t ckpt_as_route(const void *a, int64_t an, int64_t rc, int64_t active, int64_t jid);"
+      "extern int64_t ckpt_as_slice_req(void *p, int64_t pn, const void *nm, int64_t nn, const void *s, int64_t sn, const void *it, int64_t in, int64_t off);"
+      "/* C reference for the shared word-then-byte digest. */"
+      "static uint64_t ck_ref_hash(uint64_t h, const uint8_t *p, size_t n) {"
+      "  for (; n >= 8; n -= 8, p += 8) { uint64_t w; memcpy(&w, p, 8); h = (h ^ w) * UINT64_C(11400714785074694791); h ^= h >> 33; }"
+      "  for (; n; --n) h = (h ^ *p++) * UINT64_C(1099511628211);"
+      "  return h;"
+      "}"
+      "static void test_ckpt_new_leaves(void) {"
+      "  const uint64_t B = UINT64_C(14695981039346656037), G = UINT64_C(0xA5A5A5A5A5A5A5A5); uint64_t rng = 88172645463325252ull;"
+      "  uint8_t *buf = malloc(65544); assert(buf);"
+      "  for (int i = 0; i < 65544; ++i) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; buf[i] = (uint8_t)rng; }"
+      "  static const int64_t lens[] = {0, 1, 7, 8, 9, 63, 64, 65, 4095, 65528, 65535, 65536};"
+      "  for (size_t i = 0; i < sizeof(lens) / sizeof(*lens); ++i) {"
+      "    uint64_t out = G, h = (uint64_t)ckpt_as_verify_chunk(buf + (i & 7), lens[i], (int64_t)(rng + i), &out, 8);"
+      "    assert(h == ck_ref_hash(rng + i, buf + (i & 7), (size_t)lens[i]) && out == ck_ref_hash(B, buf + (i & 7), (size_t)lens[i]));"
+      "    assert(h == (uint64_t)ckpt_as_hash_update(buf + (i & 7), lens[i], (int64_t)(rng + i)));"
+      "  }"
+      "  uint64_t keep = G; assert(ckpt_as_verify_chunk(buf, 65537, 5, &keep, 8) == 5 && ckpt_as_verify_chunk(buf, 8, 5, &keep, 7) == 5 && ckpt_as_verify_chunk(buf, -1, 5, &keep, 8) == 5 && keep == G);"
+      "  RtCkptHeader hd; memcpy(&hd, buf, 64); hd.version = 2; hd.payload_hash = G; RtCkptHeader hz = hd; hz.payload_hash = 0;"
+      "  for (int64_t n = 0; n <= 3; ++n) assert((uint64_t)ckpt_as_prefix(&hd, 64, buf + 64, n * 128) == ck_ref_hash(ck_ref_hash(B, (const uint8_t *)&hz, 64), buf + 64, (size_t)n * 128));"
+      "  hd.version = 1; assert((uint64_t)ckpt_as_prefix(&hd, 64, buf, 128) == B && hd.payload_hash == G && ckpt_as_prefix(&hd, 63, buf, 128) == 0 && ckpt_as_prefix(&hd, 64, buf, -1) == 0);"
+      "  /* mode 0 empty, 1 pinned, 2 synchronous malloc, 3 bounced; -1 beyond 32 GiB staged or 16 GiB pinned. */"
+      "  int64_t cap = INT64_C(1) << 35;"
+      "  assert(ckpt_as_snapshot(0, 0, 1) == 0 && ckpt_as_snapshot(8, 8, 0) == 1 && ckpt_as_snapshot(9, 8, 0) == 2 && ckpt_as_snapshot(9, 8, 1) == 3 && ckpt_as_snapshot(cap, 0, 1) == 3);"
+      "  assert(ckpt_as_snapshot(cap + 1, 0, 1) == -1 && ckpt_as_snapshot(-1, 0, 1) == -1 && ckpt_as_snapshot(8, cap / 2 + 1, 1) == -1 && ckpt_as_snapshot(8, -1, 0) == -1);"
+      "  /* A completion needs the same job in WRITING. Failure keeps partial progress, success publishes all bytes. */"
+      "  uint64_t hist[32 * 6]; memset(hist, 0xA5, sizeof(hist));"
+      "  assert(ckpt_as_record(hist, sizeof(hist), 48, 37, 2, 1000) == 5 && hist[30] == 37 && (uint32_t)hist[31] == 2 && hist[32] == 1000 && hist[33] == 0 && hist[29] == G && hist[34] == G);"
+      "  hist[33] = 400; assert(ckpt_as_record(hist, sizeof(hist), 48, 5, 3, 0) == -1 && ckpt_as_record(hist, sizeof(hist), 48, 37, 4, 0) == 5 && (uint32_t)hist[31] == 4 && hist[33] == 400);"
+      "  assert(ckpt_as_record(hist, sizeof(hist), 48, 37, 3, 0) == -1 && ckpt_as_record(hist, sizeof(hist), 48, 69, 2, 7) == 5 && ckpt_as_record(hist, sizeof(hist), 48, 69, 3, 0) == 5 && hist[33] == 7);"
+      "  static const int64_t bad_rec[][3] = {{48, 1, 0}, {48, 1, 1}, {48, 1, 5}, {31, 1, 2}, {0, 1, 2}, {-48, 1, 2}, {49, 1, 2}, {INT64_MAX, 1, 2}};"
+      "  for (size_t i = 0; i < 8; ++i) assert(ckpt_as_record(hist, sizeof(hist), bad_rec[i][0], bad_rec[i][1], bad_rec[i][2], 0) == -1);"
+      "  assert(ckpt_as_record(hist, -1, 48, 1, 2, 0) == -1);"
+      "  /* Every (verb, parser result) pair against the dispatcher rules this leaf replaced. */"
+      "  uint64_t va[256] = {0};"
+      "  for (int op = 0; op <= 22; ++op) for (int n = 0; n <= 61; ++n) for (int r = -2; r <= n + 1; ++r) for (int k = 0; k < 4; ++k) {"
+      "    int save = op >= 8 && op <= 11, load = op >= 16 && op <= 19, many = op == 10 || op == 18, batch = many || op == 9 || op == 17;"
+      "    int64_t rc = r == -2 ? -1 : r == -1 ? 0 : -1000 - r, want = -1; va[0] = (uint64_t)op; va[2] = k == 1 ? 32 : 3; va[3] = (uint64_t)n;"
+      "    int ok = rc != -1 && (save ? k != 2 && va[2] == (k == 3 ? 4u : 3u) : load && va[2] < 32);"
+      "    if (ok && !batch) want = rc ? -1 : 0;"
+      "    else if (ok && n >= 1 && n <= (save ? 60 : 48)) want = !rc ? n : many && r < n ? r : -1;"
+      "    assert(ckpt_as_route(va, 2048, rc, k != 2, k == 3 ? 4 : 3) == want);"
+      "  }"
+      "  va[0] = 10; va[2] = 3; va[3] = 2; assert(ckpt_as_route(va, 191, 0, 1, 3) == -1 && ckpt_as_route(va, 192, 0, 1, 3) == 2 && ckpt_as_route(va, 127, 0, 1, 3) == -1 && ckpt_as_route(va, -1, 0, 1, 3) == -1 && ckpt_as_route(va, 2048, -999, 1, 3) == -1 && ckpt_as_route(va, 2048, INT64_MIN, 1, 3) == -1);"
+      "  char nm[65]; memset(nm, 'n', 64); nm[64] = 0; uint64_t sl[2] = {7, 9}, it[5] = {0, 0, 11, 12, 13};"
+      "  for (int64_t n = -1; n <= 65; ++n) {"
+      "    RtCkptSlicePlan p; memset(&p, 0xA5, sizeof(p)); int64_t rc = ckpt_as_slice_req(&p, sizeof(p), nm, n, sl, 16, it, 40, 4096);"
+      "    if (n < 1 || n > 63) { assert(rc == -1 && p.name_len == (int64_t)G); continue; }"
+      "    assert(rc == 0 && p.data_file_offset == 4096 && p.dst_dtype == 7 && p.dst_numel == 9 && p.dst_eoff == 11 && p.src_eoff == 12 && p.ecount == 13 && p.name_len == n && p.copy_bytes == G && !memcmp(p.name, nm, (size_t)n) && !p.name[n]);"
+      "  }"
+      "  assert(ckpt_as_slice_req(hist, 151, nm, 1, sl, 16, it, 40, 0) == -1 && ckpt_as_slice_req(hist, 152, nm, 1, sl, 15, it, 40, 0) == -1 && ckpt_as_slice_req(hist, 152, nm, 1, sl, 16, it, 39, 0) == -1);"
+      "  free(buf); printf(\"[OK] ckpt prefix/verify/snapshot/record/route/slice_req leaves match C references\\n\");"
+      "}")
+    "\n"))
+
+;; Async checkpoint round trips on a fake CUDA driver, with single and sticky faults, plus the finished-means-idle check.
+(def- ubsan-harness-ckpt-cuda () -> str
+  (string-join
+    (list
+      "#include <sys/wait.h>"
+      "#define FC_LOG(...) (void)0"
+      "/* Fake driver over queued streams. Call g_fc_fail fails, and with g_fc_stick every later call does too."
+      " * g_fc_mem owns every fake allocation. */"
+      "static int g_fc_n, g_fc_fail, g_fc_stick;"
+      "static void *g_fc_mem[16];"
+      "static CUresult fc_step(void) { ++g_fc_n; return g_fc_fail && (g_fc_stick ? g_fc_n >= g_fc_fail : g_fc_n == g_fc_fail) ? (CUresult)700 : CUDA_SUCCESS; }"
+      "static CUresult fc_take(void **p, size_t n) { for (int i = 0; i < 16; ++i) if (!g_fc_mem[i]) { *p = g_fc_mem[i] = malloc(n); assert(*p); return CUDA_SUCCESS; } abort(); }"
+      "static CUresult fc_drop(void *p) { for (int i = 0; i < 16; ++i) if (g_fc_mem[i] == p) { free(p); g_fc_mem[i] = NULL; return CUDA_SUCCESS; } abort(); }"
+      "static int fc_reclaim(void) { int n = 0; for (int i = 0; i < 16; ++i) if (g_fc_mem[i]) { ++n; (void)fc_drop(g_fc_mem[i]); } return n; }"
+      "static CUresult fc_halloc(void **p, size_t n, unsigned f) { (void)f; return fc_take(p, n); }"
+      "static CUresult fc_hfree(void *p) { for (int i = 0; i < g_fq_n; ++i) assert(!g_fq[i].fn || g_fq[i].q == (CUstream)(uintptr_t)64); return fc_drop(p); }"
+      "static CUresult fc_copy(void *d, const void *s, size_t n, CUstream q) { CUresult r = fc_step(); if (!r) fq_copy(q, d, s, n); return r; }"
+      "static CUresult fc_h2d(CUdeviceptr d, const void *s, size_t n, CUstream q) { return fc_copy((void *)(uintptr_t)d, s, n, q); }"
+      "static CUresult fc_d2h(void *d, CUdeviceptr s, size_t n, CUstream q) { return fc_copy(d, (const void *)(uintptr_t)s, n, q); }"
+      "static void *fc_new(CUresult *r) { void *p = NULL; if (!(*r = fc_step())) (void)fc_take(&p, 8); return p; }"
+      "static CUresult fc_new_ev(CUevent *e, unsigned f) { (void)f; CUresult r; *e = fc_new(&r); return r; }"
+      "static CUresult fc_new_st(CUstream *s, unsigned f) { (void)f; CUresult r; *s = fc_new(&r); return r; }"
+      "static CUresult fc_del_ev(CUevent e) { fq_forget(e); return fc_drop((void *)e); }"
+      "static CUresult fc_del_st(CUstream s) { return fc_drop((void *)s); }"
+      "static CUresult fc_ev(CUevent e) { CUresult r = fc_step(); if (!r) fq_join(e); return r; }"
+      "static CUresult fc_st(CUstream s) { CUresult r = fc_step(); if (!r) fq_sync(s); return r; }"
+      "static CUresult fc_rec(CUevent e, CUstream s) { CUresult r = fc_step(); if (!r) fq_record(e, s); return r; }"
+      "static CUresult fc_wait(CUstream s, CUevent e, unsigned f) { (void)f; CUresult r = fc_step(); if (!r) fq_wait(s, e); return r; }"
+      "static char g_fc_ec[64];"
+      "static int fc_verb(RtState *st, char *pay, size_t n, const char *line) {"
+      "  char b[256], ec[64] = {0}, eb[256] = {0}, *t[16], *sv = NULL; int k = 2; snprintf(b, sizeof(b), \"%s\", line); t[0] = t[1] = b;"
+      "  for (char *p = strtok_r(b, \" \", &sv); p && k < 16; p = strtok_r(NULL, \" \", &sv)) t[k++] = p;"
+      "  int r = rt_cuda_async_ckpt_try_dispatch(st, t[2], t, k, pay, n, ec, eb, sizeof(eb)); FC_LOG(\"%.20s %d %s %s\\n\", line, r, ec, eb); memcpy(g_fc_ec, ec, sizeof(ec)); return r != 1;"
+      "}"
+      "/* Device save and load through each staging mode, then with every driver call failing once. Success must"
+      " * restore exact bytes, a failure must be reported, and a clean session must accept the next checkpoint. */"
+      "static int fc_cases(const char *dir, int stick) {"
+      "  int poisoned = 0; g_fc_stick = stick;"
+      "  static const struct { size_t n; int pinned, sync, inject; } cs[] = {{1000, 65536, 0, 1}, {1000, 0, 1, 1}, {65u << 20, 0, 0, 1}};"
+      "  for (int c = 0; c < 3; ++c) for (int pass = 0, calls = 0; pass <= calls; ++pass) {"
+      "    RtState *st = calloc(1, sizeof(*st)); size_t n = cs[c].n; assert(st);"
+      "    uint8_t *mem = calloc(5, n), *made = mem + 3 * n; assert(mem); for (size_t i = 0; i < 2 * n; ++i) { uint64_t x = (i + 1) * UINT64_C(0x9E3779B97F4A7C15); made[i] = (uint8_t)(x >> 56); }"
+      "    fq_reset(); fq_copy((CUstream)(uintptr_t)64, mem, made, 2 * n); /* the tensors are still being produced on the compute stream */"
+      "    snprintf(st->session_dir, sizeof(st->session_dir), \"%s\", dir); st->dir_fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);"
+      "    st->is_cuda = true; st->cu.loaded = true; st->cu.stream = (CUstream)(uintptr_t)64; st->has_user_streams = true;"
+      "    st->cu.cuMemcpyDtoHAsync_v2 = fc_d2h; st->cu.cuMemcpyHtoDAsync_v2 = fc_h2d; st->cu.cuStreamCreate = fc_new_st; st->cu.cuStreamDestroy_v2 = fc_del_st; st->cu.cuStreamSynchronize = fc_st;"
+      "    st->cu.cuEventCreate = fc_new_ev; st->cu.cuEventDestroy_v2 = fc_del_ev; st->cu.cuEventRecord = fc_rec; st->cu.cuEventSynchronize = fc_ev; st->cu.cuStreamWaitEvent = fc_wait;"
+      "    for (int i = 1; i <= 3; ++i) { RtSlot *s = &st->slots[i]; s->in_use = s->is_cuda = true; s->gen = 1; s->dtype = DT_U8; s->numel = (int64_t)n; s->nbytes = n; s->dev_ptr = (CUdeviceptr)(uintptr_t)(mem + (size_t)(i - 1) * n); }"
+      "    char pay[256], line[256], jid[32] = \"1\", lid[32]; int bad = 0, h = 1 << RT_HANDLE_SLOT_BITS; g_fc_n = 0; g_fc_fail = pass;"
+      "    bad += fc_verb(st, pay, sizeof(pay), \"CKPT_ASYNC_STAT\"); /* the first verb creates the stream and events */"
+      "    RtAsyncCkptState *A = st->ackpt_state; A->cuMemHostAlloc = fc_halloc; A->cuMemFreeHost = fc_hfree;"
+      "    snprintf(line, sizeof(line), \"CKPT_ASYNC_INIT %d\", cs[c].pinned); bad += fc_verb(st, pay, sizeof(pay), line);"
+      "    snprintf(line, sizeof(line), \"CKPT_ASYNC_BEGIN fc.ckpt 5 0 1 %d 0\", cs[c].sync);"
+      "    if (!fc_verb(st, pay, sizeof(pay), line)) snprintf(jid, sizeof(jid), \"%s\", pay); else ++bad;"
+      "    snprintf(line, sizeof(line), \"CKPT_ASYNC_ADD_MANY %s 2 a %d 0 0 b %d 0 0\", jid, h + 1, h + 2); bad += fc_verb(st, pay, sizeof(pay), line);"
+      "    snprintf(line, sizeof(line), \"CKPT_ASYNC_COMMIT %s\", jid); int lost = fc_verb(st, pay, sizeof(pay), line); bad += lost; /* A copy left in flight must poison the session and say so. A drained one must do neither. */"
+      "    bool dma = fq_pending(A->copy_stream) > 0; assert(st->poisoned == dma && (lost || !dma) && (lost && !strcmp(g_fc_ec, \"ERR_SESSION_POISONED\")) == dma);"
+      "    snprintf(line, sizeof(line), \"CKPT_ASYNC_WAIT %s 60000\", jid); int waited = fc_verb(st, pay, sizeof(pay), line); bad += waited;"
+      "    if (!waited) { pthread_mutex_lock(&A->mu); assert(!A->writer_busy); pthread_mutex_unlock(&A->mu); }"
+      "    if (!lost) {"
+      "      assert(!fc_verb(st, pay, sizeof(pay), \"CKPT_LOAD_OPEN fc.ckpt\")); snprintf(lid, sizeof(lid), \"%d\", atoi(pay));"
+      "      snprintf(line, sizeof(line), \"CKPT_LOAD_SLICE_MANY %s 2 b %d 0 0 0 a %d 3 5 7\", lid, h + 3, h + 3); int r = fc_verb(st, pay, sizeof(pay), line); bad += r;"
+      "      if (!r) { assert(!memcmp(mem + 2 * n + 3, made + 5, 7)); memcpy(mem + 2 * n + 3, made + n + 3, 7); assert(!memcmp(mem + 2 * n, made + n, n)); }"
+      "    }"
+      "    FC_LOG(\"== %d/%d bad=%d calls=%d poisoned=%d\\n\", c, pass, bad, g_fc_n, st->poisoned);"
+      "    assert(!!bad == (pass > 0)); if (!pass && cs[c].inject) { calls = g_fc_n; assert(calls > 8); }"
+      "    g_fc_fail = 0; poisoned += st->poisoned;"
+      "    if (st->poisoned) { char q[] = \"V1\", *t[3] = {q, q, q}, ec[64] = {0}, eb[256] = {0}; assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_ASYNC_STAT\", t, 3, pay, sizeof(pay), ec, eb, sizeof(eb)) == -1 && !strcmp(ec, \"ERR_SESSION_POISONED\")); }"
+      "    else { assert(!fc_verb(st, pay, sizeof(pay), \"CKPT_ASYNC_BEGIN fc2.ckpt 6 0 1 1 0\")); snprintf(line, sizeof(line), \"CKPT_ASYNC_COMMIT %s\", pay); assert(!fc_verb(st, pay, sizeof(pay), line)); }"
+      "    if (c == 1 && !pass) { st->ackpt_state ? rt_async_ckpt_fork_drop(st) : abort(); assert(!st->ackpt_state); } else { bool dirty = st->poisoned; rt_async_ckpt_shutdown(st); assert(!fc_reclaim() || dirty); }"
+      "    (void)fc_reclaim(); rt_pg_cleanup_session(st); close(st->dir_fd); free(mem); free(st);"
+      "  }"
+      "  return poisoned;"
+      "}"
+      "/* Once POLL reports a finished job, neither the busy flag nor the mutex may still be held by the writer: a"
+      " * child forked at that moment would inherit it. Poll without sleeping to land inside the completion window. */"
+      "static void test_async_ckpt_done_is_idle(const char *dir) {"
+      "  RtState *st = calloc(1, sizeof(*st)); assert(st); char pay[256], line[256], jid[32]; int held = 0;"
+      "  snprintf(st->session_dir, sizeof(st->session_dir), \"%s\", dir); st->dir_fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);"
+      "  for (int i = 0; i < 20000; ++i) {"
+      "    assert(!fc_verb(st, pay, sizeof(pay), \"CKPT_ASYNC_BEGIN idle.ckpt 1 0 1 0 0\")); snprintf(jid, sizeof(jid), \"%.31s\", pay);"
+      "    snprintf(line, sizeof(line), \"CKPT_ASYNC_COMMIT %s\", jid); assert(!fc_verb(st, pay, sizeof(pay), line));"
+      "    snprintf(line, sizeof(line), \"CKPT_ASYNC_POLL %s\", jid); do assert(!fc_verb(st, pay, sizeof(pay), line)); while (!strncmp(pay, \"writing\", 7));"
+      "    RtAsyncCkptState *A = st->ackpt_state;"
+      "    if (pthread_mutex_trylock(&A->mu)) ++held; else { held += A->writer_busy; pthread_mutex_unlock(&A->mu); }"
+      "    if (i % 100 == 0) {"
+      "      pid_t pid = fork(); assert(pid >= 0); int ws = 0;"
+      "      if (!pid) { pthread_mutex_t fresh = PTHREAD_MUTEX_INITIALIZER; _exit(rt_async_ckpt_fork_check_busy(st, &fresh) ? 1 : 0); }"
+      "      assert(waitpid(pid, &ws, 0) == pid && WIFEXITED(ws)); held += WEXITSTATUS(ws);"
+      "    }"
+      "  }"
+      "  assert(!held); rt_async_ckpt_shutdown(st); rt_pg_cleanup_session(st); close(st->dir_fd); free(st);"
+      "  printf(\"[OK] a finished async ckpt job leaves the writer idle and its mutex free\\n\");"
+      "}"
+      "static void test_async_ckpt_fake_cuda(const char *dir) {"
+      "  int once = fc_cases(dir, 0), stuck = fc_cases(dir, 1); assert(stuck > once);"
+      "  printf(\"[OK] async ckpt fake-CUDA pinned/sync/bounced staging, per-call and sticky faults, idle writer after WAIT\\n\");"
+      "}")
+    "\n"))
+
 ;; C11 UBSan host harness part 2: ACPT0002 verify-before-slice + header/desc/payload tamper + ACPT0001 compat + NCCL groupEnd.
 (def- ubsan-harness-part2 () -> str
   (string-join
@@ -545,7 +709,10 @@
       "  assert(argc == 2);"
       "  test_fp8_timing_and_parity();"
       "  test_ckpt_collision_fallback();"
+      "  test_ckpt_new_leaves();"
       "  test_async_ckpt_host(argv[1]);"
+      "  test_async_ckpt_fake_cuda(argv[1]);"
+      "  test_async_ckpt_done_is_idle(argv[1]);"
       "  printf(\"W2C_UBSAN_HOST_OK\\n\"); return 0;"
       "}")
     "\n"))
@@ -560,7 +727,8 @@
              (exe (sh/path-join tmp "w2c_ubsan"))
              (sdir (sh/path-join tmp "sess"))
              (_m (sh/mkdir-p sdir))
-             (_w (write-file csrc (cat (ubsan-harness-part1) "\n" (ubsan-harness-part2) "\n")))
+             (_w (write-file csrc (cat (ubsan-harness-part1) "\n" (ubsan-harness-ckpt-leaves) "\n"
+                                       (fake-cuda-queue-src) "\n" (ubsan-harness-ckpt-cuda) "\n" (ubsan-harness-part2) "\n")))
              (fs-flags (rb/w2-leaf-flags "." tmp))
              (cr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math"
                                             "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"

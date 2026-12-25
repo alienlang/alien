@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/m18_w7b_hybrid_tbe_hstu_fs_test.aln
 ;;; Certification suite for Wave 7B freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_hybrid_tbe_leaves.aln (13 ht_as_* leaves for ext/ml/rt_hybrid_tbe.h)
@@ -22,6 +22,7 @@
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import w2_leaf_audit :as wa)
+(import ml_ffi_test_helpers :only (fake-cuda-queue-src))
 
 ;; Resolves a repo-local tool under build/ or falls back to PATH.
 (def- find-tool ((name str)) -> str (!fs-ro !exec)
@@ -1169,7 +1170,7 @@
       "    char *ftz_c[] = {\"V1\", \"4\", \"HYBRID_TBE_CREATE\", \"16\", \"8\", \"4\", \"f32\", \"ram\", \"-\", \"-\"};"
       "    if (ht_try_dispatch(st, ftz_c[2], ftz_c, 10, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 21;"
       "    char ftid[32]; snprintf(ftid, sizeof(ftid), \"%s\", payload);"
-      "    HtTable *ft = ht_lookup(st, strtoull(ftid, NULL, 10));"
+      "    HtTable *ft = ht_find(st->hybrid_tbe_state, strtoull(ftid, NULL, 10));"
       "    if (!ft) return 22;"
       "    memset(ft->weights.ptr, 0, ft->weights.bytes);"
       "    uint64_t fi_h = 0, fo_h = 0, fg_h = 0;"
@@ -1298,7 +1299,7 @@
       "    fwrite(&z, 4, 1, fa);"
       "  }"
       "  fclose(fw); fclose(fa);"
-      "  setenv(\"ALIEN_ML_ALLOW_ROOT\", td, 1);"
+      "  setenv(\"ALIEN_ML_PATH_ROOTS\", td, 1);"
       "  char *rcr[] = {\"V1\", \"5\", \"HYBRID_TBE_CREATE\", \"16\", \"8\", \"4\", \"f32\", \"rw\", wp, ap};"
       "  int ok = ht_try_dispatch(st, rcr[2], rcr, 10, payload, sizeof(payload), code, msg, sizeof(msg));"
       "  if (ok != 1) { unlink(wp); unlink(ap); return 46; }"
@@ -1430,6 +1431,294 @@
       "}")
     "\n"))
 
+;; Bit-exact scalar references for the hybrid CPU row kernels at widths 1..70, f32 and bf16.
+(def- host-harness-vector-src () -> str
+  (string-join
+    (list
+      "/* Scalar references for the CPU row kernels at every width, so each vector step and tail is covered. */"
+      "static uint32_t vk_bits(uint32_t u) { return (u & 0x7fffffffu) > 0x7f800000u ? 0x7fc00000u : u; }"
+      "static uint32_t vk_get(const uint8_t *row, uint32_t d, bool bf16) {"
+      "  uint32_t u = 0; memcpy(&u, row + (bf16 ? 2u : 4u) * d, bf16 ? 2 : 4); return bf16 ? u << 16 : u;"
+      "}"
+      "static int run_hybrid_vector_checks(void) {"
+      "  static const uint32_t sp[] = {0, 0x80000000u, 0x7f800000u, 0xff800000u, 0x7fc00001u, 0x7f800001u, 1u, 0x80000001u, 0x7f7fffffu, 0x3f808000u, 0x3f818000u, 0x00800000u};"
+      "  uint64_t rng = 88172645463325252ull;"
+      "  for (uint32_t dim = 1; dim <= 70; ++dim) for (int it = 0; it < 64; ++it) {"
+      "    bool bf16 = it & 1; HtTable t = {0}; t.dim = dim; t.bf16 = bf16; t.weight_bytes = dim * (bf16 ? 2u : 4u); t.stride = ((t.weight_bytes + 3u) & ~3u) + 4u;"
+      "    uint8_t row[300] = {0}, was[300]; float g[72], sum[72], ref[72], z[72]; float acc = it % 5 ? 0.25f : 0.0f;"
+      "    for (uint32_t d = 0; d < 72; ++d) {"
+      "      rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; uint32_t u, w = (it & 6) && !(rng & 7) ? sp[(rng >> 8) % 12] : 0u;"
+      "      float a = (float)((int)((rng >> 16) & 1023) - 512) * 0.01f, b = (rng >> 40) & 1 ? (float)((int)((rng >> 44) & 1023) - 512) * 0.001f : 0.0f;"
+      "      if (w) memcpy(&a, &w, 4);"
+      "      if ((it & 8) && (rng >> 58) > 3) b = rng >> 63 ? -0.0f : 0.0f; /* leave whole vectors idle */"
+      "      g[d] = b; sum[d] = ref[d] = 0.5f * b; z[d] = 7.0f; memcpy(&u, &a, 4);"
+      "      if (d < dim && bf16) { uint16_t h = (uint16_t)(u >> 16); memcpy(row + 2u * d, &h, 2); } else if (d < dim) memcpy(row + 4u * d, &u, 4);"
+      "    }"
+      "    memcpy(row + t.stride - 4, &acc, 4); memcpy(was, row, sizeof(row));"
+      "    ht_zero(z, dim); ht_add_row(sum, row, dim, bf16);"
+      "    for (uint32_t d = 0; d < 72; ++d) {"
+      "      uint32_t w = d < dim ? vk_get(row, d, bf16) : 0, x, y; float f; memcpy(&f, &w, 4); if (d < dim) ref[d] += f;"
+      "      memcpy(&x, &sum[d], 4); memcpy(&y, &ref[d], 4); if (vk_bits(x) != vk_bits(y) || z[d] != (d < dim ? 0.0f : 7.0f)) return 100;"
+      "      sum[d] = ref[d] = 0.125f;"
+      "    }"
+      "    ht_add_grad(sum, g, dim, 0.3f, 3);"
+      "    for (uint32_t d = 0; d < dim; ++d) for (int j = 0; j < 3; ++j) ref[d] += g[d] * 0.3f;"
+      "    if (memcmp(sum, ref, sizeof(sum))) return 101;"
+      "    ht_bwd_row(&t, row, g, 0.1f, 1e-6f);"
+      "    float ss = 0.0f; for (uint32_t d = 0; d < dim; ++d) ss += g[d] * g[d];"
+      "    acc += ss * (1.0f / (float)dim); float step = 0.1f / (sqrtf(acc) + 1e-6f), got; memcpy(&got, row + t.stride - 4, 4); if (got != acc) return 102;"
+      "    for (uint32_t d = 0; d < dim; ++d) {"
+      "      uint32_t w = vk_get(was, d, bf16), x = vk_get(row, d, bf16); float f; memcpy(&f, &w, 4);"
+      "      if (g[d] == 0.0f) { if (x != w) return 103; continue; }"
+      "      f -= g[d] * step; memcpy(&w, &f, 4); if (bf16) w = (uint32_t)rt_f32_to_bf16(f) << 16;"
+      "      if (vk_bits(x) != vk_bits(w)) return 104;"
+      "    }"
+      "  }"
+      "  /* BF16 rounding ties go to even: with weight 0 and step 1 the update stores -g. */"
+      "  for (uint32_t dim = 1; dim <= 33; ++dim) for (int k = 0; k < 4; ++k) {"
+      "    static const uint32_t in[] = {0xbf808000u, 0xbf818000u, 0xbf808001u, 0xbf817fffu}; static const uint16_t want[] = {0x3f80, 0x3f82, 0x3f81, 0x3f81};"
+      "    uint8_t row[66] = {0}; float g[33]; for (uint32_t d = 0; d < dim; ++d) memcpy(&g[d], &in[(d + (uint32_t)k) % 4], 4);"
+      "    uint32_t end = ht_update(row, g, dim, true, 1.0f); if (dim - end > 3) return 106;"
+      "    for (uint32_t d = 0; d < end; ++d) { uint16_t h; memcpy(&h, row + 2 * d, 2); if (h != want[(d + (uint32_t)k) % 4]) return 107; }"
+      "  }"
+      "  /* The smallest subnormal gradient is still active: -2^-149 times 2^20 adds 2^-129 to a zero weight. */"
+      "  for (uint32_t dim = 1; dim <= 33; ++dim) {"
+      "    uint8_t row[66] = {0}; float g[33]; for (uint32_t d = 0; d < dim; ++d) g[d] = -0x1p-149f;"
+      "    size_t end = ht_update(row, g, dim, true, 0x1p20f);"
+      "    for (size_t d = 0; d < end; ++d) { uint16_t h; memcpy(&h, row + 2 * d, 2); if (h != 0x0010) return 108; }"
+      "  }"
+      "#if defined(__SSE2__)"
+      "  /* One row hit by singleton bags adds each gradient unscaled. Under FTZ a multiply would flush the second, subnormal"
+      "   * one: 2^-125 + 2^-127 gives weight -2.5, but -2 if flushed. */"
+      "  for (uint32_t dim = 1; dim <= 33; ++dim) {"
+      "    HtTable t = {0}; t.dim = dim; t.weight_bytes = dim * 4; t.stride = dim * 4 + 4; float cache[34] = {0}, g[66]; HtRow slot[1] = {{0}}; HtUnique u = {0};"
+      "    uint32_t off[] = {0, 1, 2}; HtBatch b; b.n = b.bags = 2; b.used = 1; b.unique = &u; b.offsets = off; t.cpu_cache = cache; t.slots = slot;"
+      "    for (uint32_t d = 0; d < dim; ++d) { g[d] = 0x1p-125f; g[dim + d] = 0x1p-127f; }"
+      "    HtCpu c = {&t, &b, NULL, g, 1.0f, 0x1p-126f, 1}; unsigned csr = _mm_getcsr(); _mm_setcsr((csr | 0x8000u) & ~0x40u); ht_bwd_cpu(&c, 0, 1); _mm_setcsr(csr);"
+      "    for (uint32_t d = 0; d < dim; ++d) if (cache[d] != -2.5f) return 105;"
+      "  }"
+      "#endif"
+      "  return 0;"
+      "}")
+    "\n"))
+
+;; Fake CUDA driver over queued streams, with host reference kernels and per-call fault injection.
+(def- host-harness-cuda-driver-src () -> str
+  (string-join
+    (list
+      "#define FD_LOG(...) (void)0"
+      "/* Fake CUDA driver over queued streams. Device memory is host memory; call number g_fd_fail fails. */"
+      "static int g_fd_n, g_fd_fail, g_fd_live;"
+      "static void *g_fd_mem[64];"
+      "#define FD_CALL() do { if (++g_fd_n == g_fd_fail) return (CUresult)700; } while (0)"
+      "static CUresult fd_take(void **out, size_t n) {"
+      "  FD_CALL();"
+      "  for (int i = 0; i < 64; ++i) if (!g_fd_mem[i]) { *out = g_fd_mem[i] = calloc(1, n); ++g_fd_live; return CUDA_SUCCESS; }"
+      "  return (CUresult)2;"
+      "}"
+      "static CUresult fd_drop(void *p) {"
+      "  for (int i = 0; i < 64; ++i) if (g_fd_mem[i] == p) { free(p); g_fd_mem[i] = NULL; --g_fd_live; return CUDA_SUCCESS; }"
+      "  abort();"
+      "}"
+      "static CUresult fd_alloc(CUdeviceptr *p, size_t n) { void *h = NULL; CUresult r = fd_take(&h, n); *p = (CUdeviceptr)(uintptr_t)h; return r; }"
+      "static CUresult fd_free(CUdeviceptr p) { return fd_drop((void *)(uintptr_t)p); }"
+      "static CUresult fd_halloc(void **p, size_t n, unsigned f) { (void)f; return fd_take(p, n); }"
+      "static CUresult fd_h2d(CUdeviceptr d, const void *s, size_t n) { FD_CALL(); memcpy((void *)(uintptr_t)d, s, n); return CUDA_SUCCESS; }"
+      "static CUresult fd_h2da(CUdeviceptr d, const void *s, size_t n, CUstream q) { FD_CALL(); fq_copy(q, (void *)(uintptr_t)d, s, n); return CUDA_SUCCESS; }"
+      "static CUresult fd_d2h(void *d, CUdeviceptr s, size_t n) { FD_CALL(); memcpy(d, (const void *)(uintptr_t)s, n); return CUDA_SUCCESS; }"
+      "static CUresult fd_d2ha(void *d, CUdeviceptr s, size_t n, CUstream q) { FD_CALL(); fq_copy(q, d, (const void *)(uintptr_t)s, n); return CUDA_SUCCESS; }"
+      "static CUresult fd_d2da(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream q) { return fd_h2da(d, (const void *)(uintptr_t)s, n, q); }"
+      "static CUresult fd_new_ev(CUevent *e, unsigned f) { (void)f; void *p = NULL; CUresult r = fd_take(&p, 8); *e = p; return r; }"
+      "static CUresult fd_del_ev(CUevent e) { fq_forget(e); return fd_drop((void *)e); }"
+      "static CUresult fd_rec(CUevent e, CUstream q) { FD_CALL(); fq_record(e, q); return CUDA_SUCCESS; }"
+      "static CUresult fd_ev(CUevent e) { FD_CALL(); fq_join(e); return CUDA_SUCCESS; }"
+      "static CUresult fd_wait(CUstream q, CUevent e, unsigned f) { (void)f; FD_CALL(); fq_wait(q, e); return CUDA_SUCCESS; }"
+      "static CUresult fd_new_st(CUstream *s, unsigned f) { (void)f; void *p = NULL; CUresult r = fd_take(&p, 8); *s = p; return r; }"
+      "static CUresult fd_del_st(CUstream s) { return fd_drop((void *)s); }"
+      "static CUresult fd_sync(CUstream s) { FD_CALL(); fq_sync(s); return CUDA_SUCCESS; }"
+      "static CUresult fd_mod(CUmodule *m, const void *i, unsigned n, CUjit_option *o, void **v) { (void)i; (void)n; (void)o; (void)v; void *p = NULL; CUresult r = fd_take(&p, 8); *m = p; return r; }"
+      "static CUresult fd_unmod(CUmodule m) { return fd_drop((void *)m); }"
+      "static CUresult fd_fn(CUfunction *f, CUmodule m, const char *n) { (void)m; FD_CALL(); *f = (CUfunction)(uintptr_t)n[3]; return CUDA_SUCCESS; }"
+      "/* Host reference for the four kernels, keyed by the first letter after \"ht_\". p holds the launch arguments,"
+      " * then the kernel and grid size. */"
+      "#define FD_P(i) ((uint8_t *)(uintptr_t)p[i])"
+      "#define FD_U(i) ((uint32_t)p[i])"
+      "static float fd_f32(uint64_t v) { uint32_t u = (uint32_t)v; float f; memcpy(&f, &u, 4); return f; }"
+      "static void fd_run(const uint64_t *p) {"
+      "  int k = (int)p[11]; uint32_t gx = (uint32_t)p[12]; uint8_t *cache = FD_P(0); const uint32_t *a = (const uint32_t *)FD_P(1);"
+      "  for (uint32_t i = 0; i < gx; ++i) {"
+      "    if (k == 's') { uint32_t s = FD_U(2), id; uint8_t *r = FD_P(1) + (size_t)i * (4 + s); memcpy(&id, r, 4); memcpy(cache + (size_t)id * s, r + 4, s); }"
+      "    else if (k == 'g') memcpy(FD_P(2) + (size_t)i * FD_U(3), cache + (size_t)a[i] * FD_U(3), FD_U(3));"
+      "    else if (k == 'f') {"
+      "      const uint32_t *ix = (const uint32_t *)FD_P(2); float *out = (float *)FD_P(3) + (size_t)i * FD_U(5);"
+      "      for (uint32_t d = 0; d < FD_U(5); ++d) { float s = 0, v; for (uint32_t j = a[i]; j < a[i + 1]; ++j) { memcpy(&v, cache + (size_t)ix[j] * FD_U(4) + 4 * d, 4); s += v; } out[d] = FD_U(7) && a[i + 1] - a[i] > 1 ? s * (1.0f / (float)(a[i + 1] - a[i])) : s; }"
+      "    } else {"
+      "      const uint32_t *u = (const uint32_t *)FD_P(2) + 2 * i, *l = (const uint32_t *)FD_P(3); const float *g = (const float *)FD_P(4); float sum[64] = {0};"
+      "      HtTable t = {0}; t.stride = FD_U(5); t.dim = FD_U(6);"
+      "      for (uint32_t j = u[1]; j != HT_NIL; j = l[2 * j + 1]) for (uint32_t d = 0; d < t.dim; ++d) sum[d] += g[(size_t)l[2 * j] * t.dim + d] * (FD_U(8) ? 1.0f / (float)(a[l[2 * j] + 1] - a[l[2 * j]]) : 1.0f);"
+      "      ht_bwd_row(&t, cache + (size_t)u[0] * t.stride, sum, fd_f32(p[9]), fd_f32(p[10]));"
+      "    }"
+      "  }"
+      "}"
+      "/* Pointer arguments come first, then 32-bit ones. The driver copies them at launch, as CUDA does. */"
+      "static CUresult fd_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,"
+      "                          unsigned sh, CUstream q, void **p, void **x) {"
+      "  (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)sh; (void)x; FD_CALL();"
+      "  int k = (int)(uintptr_t)f, wide = k == 's' ? 2 : k == 'g' ? 3 : k == 'f' ? 4 : 5, all = k == 's' ? 3 : k == 'g' ? 4 : k == 'f' ? 8 : 11;"
+      "  uint64_t v[13] = {0}; v[11] = (uint64_t)k; v[12] = gx;"
+      "  for (int i = 0; i < all; ++i) { uint32_t u = 0; if (i < wide) memcpy(&v[i], p[i], 8); else { memcpy(&u, p[i], 4); v[i] = u; } }"
+      "  fq_add(q, NULL, 0, fd_run, v, 13); return CUDA_SUCCESS;"
+      "}")
+    "\n"))
+
+;; Fake-driver session and the miss, hit, dirty eviction, flush and free scenario.
+(def- host-harness-cuda-scenario-src () -> str
+  (string-join
+    (list
+      "static RtState *fd_open(bool cuda) {"
+      "  RtState *st = calloc(1, sizeof(*st)); if (!st) abort();"
+      "  st->handle_seed = 17; fq_reset();"
+      "  if (!cuda) return st;"
+      "  RtCudaStreamsState *ss = calloc(1, sizeof(*ss)); if (!ss) abort();"
+      "  ss->syms_loaded = true; ss->cuStreamWaitEvent = fd_wait; ss->cuMemHostAlloc = fd_halloc; ss->cuMemFreeHost = fd_drop;"
+      "  st->streams_state = ss; st->has_user_streams = true; st->is_cuda = true; st->cu.stream = (CUstream)(uintptr_t)64; st->cu.loaded = true;"
+      "  st->cu.cuMemAlloc_v2 = fd_alloc; st->cu.cuMemFree_v2 = fd_free; st->cu.cuMemcpyHtoD_v2 = fd_h2d; st->cu.cuMemcpyDtoH_v2 = fd_d2h;"
+      "  st->cu.cuMemcpyHtoDAsync_v2 = fd_h2da; st->cu.cuMemcpyDtoHAsync_v2 = fd_d2ha; st->cu.cuMemcpyDtoDAsync_v2 = fd_d2da;"
+      "  st->cu.cuModuleLoadDataEx = fd_mod; st->cu.cuModuleUnload = fd_unmod; st->cu.cuModuleGetFunction = fd_fn; st->cu.cuLaunchKernel = fd_launch;"
+      "  st->cu.cuStreamCreate = fd_new_st; st->cu.cuStreamDestroy_v2 = fd_del_st; st->cu.cuStreamSynchronize = fd_sync;"
+      "  st->cu.cuEventCreate = fd_new_ev; st->cu.cuEventDestroy_v2 = fd_del_ev; st->cu.cuEventRecord = fd_rec; st->cu.cuEventSynchronize = fd_ev;"
+      "  st->hybrid_tbe_state = calloc(1, sizeof(HtState)); if (!st->hybrid_tbe_state) abort();"
+      "  st->hybrid_tbe_state->event_query = fd_ev;"
+      "  return st;"
+      "}"
+      "static int fd_verb(RtState *st, char *pay, size_t n, const char *line) {"
+      "  char b[1200], code[64] = {0}, msg[256] = {0}, *t[16], *sv = NULL; int k = 2;"
+      "  snprintf(b, sizeof(b), \"%s\", line); t[0] = t[1] = b;"
+      "  for (char *p = strtok_r(b, \" \", &sv); p && k < 16; p = strtok_r(NULL, \" \", &sv)) t[k++] = p;"
+      "  pay[0] = 0;"
+      "  int r = ht_try_dispatch(st, t[2], t, k, pay, n, code, msg, sizeof(msg));"
+      "  FD_LOG(\"%.22s %d %s %s\\n\", line, r, code, msg);"
+      "  return r == 1 ? 0 : 1;"
+      "}"
+      "/* A device input is still being produced on the compute stream, so src must outlive the session. */"
+      "static uint64_t fd_slot(RtState *st, RtDtype dt, int64_t n, const void *src) {"
+      "  uint64_t h = 0; char m[256]; int fail = g_fd_fail, at = g_fd_n; g_fd_fail = 0;"
+      "  int s = rt_alloc_slot_ex(st, dt, n, false, &h, m, sizeof(m)); if (s < 0) abort();"
+      "  if (st->is_cuda) fq_copy(st->cu.stream, (void *)(uintptr_t)st->slots[s].dev_ptr, src, st->slots[s].nbytes); else memcpy(st->slots[s].host_ptr, src, st->slots[s].nbytes);"
+      "  g_fd_fail = fail; g_fd_n = at; return h;"
+      "}"
+      "/* Miss, hit, dirty eviction, flush and free. digest covers the pooled output and both backing files. */"
+      "static int fd_scenario(RtState *st, const char *wp, const char *ap, uint64_t *digest) {"
+      "  static float g[16]; float w[16][8], acc[16] = {0}, out[16] = {0}; char pay[256], line[1200], tid[32]; int bad = 0;"
+      "  for (int i = 0; i < 128; ++i) w[i / 8][i % 8] = 0.125f * (float)(i % 37 - 11);"
+      "  for (int i = 0; i < 16; ++i) g[i] = i % 3 ? 0.0625f * (float)(i - 7) : 0.0f;"
+      "  FILE *f = fopen(wp, \"wb\"); if (!f || fwrite(w, sizeof(w), 1, f) != 1 || fclose(f)) return 90;"
+      "  f = fopen(ap, \"wb\"); if (!f || fwrite(acc, sizeof(acc), 1, f) != 1 || fclose(f)) return 90;"
+      "  static const int32_t ids[4][4] = {{1, 2, 3, 2}, {5, 6, 7, 8}, {8, 1, 1, 9}, {4, 4, 4, 4}}, off[3] = {0, 1, 4};"
+      "  uint64_t ih[4], oh = fd_slot(st, DT_I32, 3, off), gh = fd_slot(st, DT_F32, 16, g);"
+      "  for (int i = 0; i < 4; ++i) ih[i] = fd_slot(st, DT_I32, 4, ids[i]);"
+      "  snprintf(line, sizeof(line), \"HYBRID_TBE_CREATE 16 8 4 f32 rw %s %s\", wp, ap);"
+      "  if (fd_verb(st, pay, sizeof(pay), line)) return 1;"
+      "  snprintf(tid, sizeof(tid), \"%.31s\", pay);"
+      "  for (int i = 0; i < 8; ++i) {"
+      "    unsigned long long id = ih[(i / 2) % 4];"
+      "    if (i == 2) snprintf(line, sizeof(line), \"HYBRID_TBE_PREFETCH %s %llu\", tid, id);"
+      "    else snprintf(line, sizeof(line), \"HYBRID_TBE_BWD_ADAGRAD %s %llu %llu %d %llu 0.1 1e-6\", tid, id, (unsigned long long)oh, i & 1, (unsigned long long)gh);"
+      "    bad += fd_verb(st, pay, sizeof(pay), line);"
+      "  }"
+      "  snprintf(line, sizeof(line), \"HYBRID_TBE_FWD %s %llu %llu 1\", tid, (unsigned long long)ih[2], (unsigned long long)oh);"
+      "  if (fd_verb(st, pay, sizeof(pay), line)) ++bad;"
+      "  else { RtSlot *s = rt_lookup_handle(st, strtoull(pay, NULL, 10)); memcpy(out, st->is_cuda ? (void *)(uintptr_t)s->dev_ptr : s->host_ptr, sizeof(out)); }"
+      "  static const char *const last[] = {\"SYNC\", \"FLUSH\", \"STATS\", \"FREE\"};"
+      "  for (int i = 0; i < 4; ++i) { snprintf(line, sizeof(line), \"HYBRID_TBE_%s %s\", last[i], tid); bad += fd_verb(st, pay, sizeof(pay), line); if (i == 2) FD_LOG(\"%s\\n\", pay); }"
+      "  f = fopen(wp, \"rb\"); if (!f || fread(w, sizeof(w), 1, f) != 1 || fclose(f)) return 90;"
+      "  f = fopen(ap, \"rb\"); if (!f || fread(acc, sizeof(acc), 1, f) != 1 || fclose(f)) return 90;"
+      "  uint64_t h = 14695981039346656037ull; const void *part[] = {out, w, acc}; size_t len[] = {sizeof(out), sizeof(w), sizeof(acc)};"
+      "  for (int i = 0; i < 3; ++i) for (size_t j = 0; j < len[i]; ++j) h = (h ^ ((const uint8_t *)part[i])[j]) * 1099511628211ull;"
+      "  *digest = h;"
+      "  return bad;"
+      "}")
+    "\n"))
+
+;; CUDA versus CPU parity, faults at every driver call, QComms peer transfers and fork-child teardown.
+(def- host-harness-cuda-checks-src () -> str
+  (string-join
+    (list
+      "/* Rank 1 of 3 exchanges unequal splits: exact offsets, sizes and peers, no zero-byte transfers, any error is sticky. */"
+      "static uint64_t g_fd_x[4][3]; static int g_fd_nx, g_fd_xfail;"
+      "static ncclResult_t fd_x(const void *p, size_t n, int peer) { if (g_fd_nx < 4) { g_fd_x[g_fd_nx][0] = (uint64_t)(uintptr_t)p; g_fd_x[g_fd_nx][1] = n; g_fd_x[g_fd_nx][2] = (uint64_t)peer; } return ++g_fd_nx == g_fd_xfail ? (ncclResult_t)3 : ncclSuccess; }"
+      "static ncclResult_t fd_send(const void *p, size_t n, ncclDataType_t t, int peer, ncclComm_t c, CUstream s) { (void)t; (void)c; (void)s; return fd_x(p, n, peer); }"
+      "static ncclResult_t fd_recv(void *p, size_t n, ncclDataType_t t, int peer, ncclComm_t c, CUstream s) { (void)t; (void)c; (void)s; return fd_x(p, n, peer); }"
+      "static ncclResult_t fd_group(void) { return ncclSuccess; }"
+      "static int fd_qexchange_check(void) {"
+      "  RtState *st = fd_open(true); RtDistGroup pg = {0}; uint8_t in[32], out[32] = {0}; int rc = 0;"
+      "  uint64_t so[4] = {0, 4, 10, 10}, ro[4] = {0, 3, 9, 14};"
+      "  for (int i = 0; i < 32; ++i) in[i] = (uint8_t)(i + 1);"
+      "  pg.rank = 1; pg.world_size = 3; g_nccl_p2p.ncclGroupStart = g_nccl_p2p.ncclGroupEnd = fd_group; g_nccl_p2p.ncclSend = fd_send; g_nccl_p2p.ncclRecv = fd_recv;"
+      "  CUdeviceptr i0 = (CUdeviceptr)(uintptr_t)in, o0 = (CUdeviceptr)(uintptr_t)out;"
+      "  for (g_fd_xfail = 0; g_fd_xfail <= 3 && !rc; ++g_fd_xfail) {"
+      "    g_fd_nx = 0;"
+      "    if (ht_qexchange(st, &pg, NULL, i0, o0, so, ro) != (g_fd_xfail == 0) || g_fd_nx != 3) rc = 87;"
+      "  }"
+      "  /* k=1: nothing for rank 2, 3 bytes from rank 0. k=2: 4 bytes to rank 0, 5 bytes from rank 2. */"
+      "  uint64_t want[3][3] = {{o0, 3, 0}, {i0, 4, 0}, {o0 + 9, 5, 2}};"
+      "  fq_sync(NULL); if (memcmp(want, g_fd_x, sizeof(want)) || memcmp(out + 3, in + 4, 6)) rc = 88;"
+      "  memset(&g_nccl_p2p, 0, sizeof(g_nccl_p2p)); free(st->hybrid_tbe_state); free(st->streams_state); free(st);"
+      "  return rc;"
+      "}"
+      "/* A fork child drops host state without flushing a dirty row or calling the driver. */"
+      "static int fd_fork_check(const char *wp, const char *ap) {"
+      "  for (int cuda = 0; cuda < 2; ++cuda) {"
+      "    RtState *st = fd_open(cuda); uint64_t d = 0; char pay[256], line[1300]; g_fd_fail = 0;"
+      "    if (fd_scenario(st, wp, ap, &d)) return 91;"
+      "    static const float g[8] = {1, 1, 1, 1, 1, 1, 1, 1}; static const int32_t id = 2, off[2] = {0, 1}; float w0 = 0, w1 = 1;"
+      "    uint64_t ih = fd_slot(st, DT_I32, 1, &id), oh = fd_slot(st, DT_I32, 2, off), gh = fd_slot(st, DT_F32, 8, g);"
+      "    snprintf(line, sizeof(line), \"HYBRID_TBE_CREATE 16 8 4 f32 rw %s %s\", wp, ap); if (fd_verb(st, pay, sizeof(pay), line)) return 92;"
+      "    FILE *f = fopen(wp, \"rb\"); if (!f || fseek(f, 64, SEEK_SET) || fread(&w0, 4, 1, f) != 1 || fclose(f)) return 92;"
+      "    snprintf(line, sizeof(line), \"HYBRID_TBE_BWD_ADAGRAD %s %llu %llu 0 %llu 0.1 1e-6\", strtok(pay, \" \"), (unsigned long long)ih, (unsigned long long)oh, (unsigned long long)gh);"
+      "    if (fd_verb(st, pay, sizeof(pay), line)) return 92;"
+      "    int n = g_fd_n, live = g_fd_live; rt_hybrid_tbe_fork_drop(st); rt_hybrid_tbe_fork_drop(st);"
+      "    f = fopen(wp, \"rb\"); if (!f || fseek(f, 64, SEEK_SET) || fread(&w1, 4, 1, f) != 1 || fclose(f)) return 92;"
+      "    if (st->hybrid_tbe_state || g_fd_n != n || g_fd_live != live || w0 != w1) return 93;"
+      "    for (int i = 0; i < 64; ++i) if (g_fd_mem[i]) (void)fd_drop(g_fd_mem[i]);"
+      "    if (!cuda) for (int i = 0; i < RT_MAX_SLOTS; ++i) if (st->slots[i].in_use) rt_free_slot_idx(st, i);"
+      "    rt_pool_destroy(&st->pool); rt_host_pool_drain(st); free(st->streams_state); free(st);"
+      "  }"
+      "  return 0;"
+      "}"
+      "/* Device results must match the CPU table. Then fail each driver call once: errors must be reported and"
+      " * teardown must release every handle unless the session was poisoned with DMA possibly in flight. */"
+      "static int run_hybrid_tbe_cuda_checks(const char *td) {"
+      "  char wp[600], ap[600]; uint64_t want = 0, got = 0; int calls = 0, poisoned = 0;"
+      "  snprintf(wp, sizeof(wp), \"%s/fd_w.bin\", td); snprintf(ap, sizeof(ap), \"%s/fd_a.bin\", td); setenv(\"ALIEN_ML_PATH_ROOTS\", td, 1);"
+      "  /* The last pass adds an active NCCL group, so event waits poll under its deadline. */"
+      "  for (int pass = -1; pass <= calls + 1; ++pass) {"
+      "    bool nccl = pass > 0 && pass == calls + 1;"
+      "    RtState *st = fd_open(pass >= 0); g_fd_n = 0; g_dist_groups[0].active = g_dist_groups[0].is_nccl = nccl; g_dist_groups[0].owner = g_rt_reg_owner; g_fd_fail = pass > 0 && !nccl ? pass : 0;"
+      "    int bad = fd_scenario(st, wp, ap, pass < 0 ? &want : &got);"
+      "    FD_LOG(\"== %d bad=%d calls=%d poisoned=%d %016llx\\n\", pass, bad, g_fd_n, st->poisoned, (unsigned long long)got);"
+      "    if ((pass <= 0 || nccl) && (bad || (pass >= 0 && got != want))) return 80;"
+      "    if (pass == 0) calls = g_fd_n;"
+      "    if (pass > 0 && !nccl && !bad) return 82;"
+      "    g_fd_fail = 0; bool dirty = st->poisoned; poisoned += dirty;"
+      "    CUstream dma = st->hybrid_tbe_state->transfer; ht_shutdown(st);"
+      "    if (st->hybrid_tbe_state || (!dirty && dma && fq_pending(dma))) return 84;"
+      "    for (int i = 0; i < RT_MAX_SLOTS; ++i) if (st->slots[i].in_use) rt_free_slot_idx(st, i);"
+      "    for (int i = 0; i < st->cu_pool_len; ++i) { (void)fd_free(st->cu_pool[i].dev_ptr); }"
+      "    FD_LOG(\"live %d\\n\", g_fd_live);"
+      "    if (g_fd_live && !dirty) return 85;"
+      "    for (int i = 0; i < 64; ++i) if (g_fd_mem[i]) (void)fd_drop(g_fd_mem[i]);"
+      "    rt_pool_destroy(&st->pool); rt_host_pool_drain(st); free(st->streams_state); free(st);"
+      "  }"
+      "  g_dist_groups[0].active = g_dist_groups[0].is_nccl = false;"
+      "  int rc = calls > 60 && poisoned > 5 && poisoned < calls ? 0 : 86;"
+      "  if (!rc) rc = fd_qexchange_check();"
+      "  if (!rc) rc = fd_fork_check(wp, ap);"
+      "  unlink(wp); unlink(ap);"
+      "  return rc;"
+      "}")
+    "\n"))
+
 ;; C11 host integration harness (HSTU checks + main entrypoint).
 (def- host-harness-hstu-src () -> str
   (string-join
@@ -1494,6 +1783,8 @@
       "  int rc = run_hybrid_tbe_checks(st);"
       "  if (rc == 0) rc = run_hybrid_tbe_r10_c1_checks(st, td);"
       "  if (rc == 0) rc = run_hybrid_tbe_r11_sol1_check(st);"
+      "  if (rc == 0) rc = run_hybrid_vector_checks();"
+      "  if (rc == 0) rc = run_hybrid_tbe_cuda_checks(td);"
       "  if (rc == 0) rc = run_hstu_checks(st);"
       "  ht_shutdown(st); rt_hstu_scratch_free(st); rt_pool_destroy(&st->pool);"
       "  for (int i = 0; i < RT_MAX_SLOTS; ++i) if (st->slots[i].in_use) rt_free_slot_idx(st, i);"
@@ -1503,6 +1794,20 @@
       "  return rc;"
       "}")
     "\n"))
+
+;; Reruns the harness with one compiler at the host's native vector width. The default builds stop at the baseline ISA.
+;; This checks results only: the other builds gate warnings, which vary with -march across the whole runtime.
+(def- run-native-width-gate! ((cc str) (tag str) (tmp str) (csrc str) (extra (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((exe (sh/path-join tmp (cat "w7b_native_" tag)))
+         (cr (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                        "-I." "-Iext/ml" csrc)
+                                  (append extra (list "-o" exe "-pthread" "-ldl" "-lm"))) "")))
+    (wa/chk! (cat tag " native build failed: " (at cr 2)) (fx= (at cr 0) 0))
+    (let ((rr (sh/exec-cmd (list exe tmp) "")))
+      (wa/chk! (cat tag " native run failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
+               (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7B_HOST_HARNESS_OK"))))
+    (print (cat "[OK] " tag " -O3 -march=native host integration passed"))
+    t))
 
 ;; Compiles and runs the C11 host harness with GCC SSP, Clang trapping UBSan, and Valgrind Memcheck.
 (def- run-host-hardening-gates! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
@@ -1518,7 +1823,9 @@
          (_abi (wa/chk! (cat "HSTU ABI header: " (at emit 2)) (fx= (at emit 0) 0)))
          (csrc (sh/path-join tmp "w7b_host_harness.c"))
          (_w (write-file csrc (cat (host-harness-src) "\n" (host-harness-r10-src) "\n"
-                                   (host-harness-r11-src) "\n" (host-harness-hstu-src) "\n#include \"hstu_abi.h\"\n")))
+                                   (host-harness-r11-src) "\n" (host-harness-vector-src) "\n" (fake-cuda-queue-src) "\n" (host-harness-cuda-driver-src) "\n"
+                                   (host-harness-cuda-scenario-src) "\n" (host-harness-cuda-checks-src) "\n"
+                                   (host-harness-hstu-src) "\n#include \"hstu_abi.h\"\n")))
          (gcc (sh/which "gcc"))
          (clang (sh/which "clang"))
          (vg (sh/which "valgrind")))
@@ -1553,6 +1860,8 @@
              (_r (wa/chk! (cat "clang UBSan run failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
                           (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7B_HOST_HARNESS_OK")))))
         (print "[OK] Clang -fsanitize=undefined -fsanitize-trap=undefined host integration passed")))
+    (if (stringp gcc) (run-native-width-gate! (str gcc) "gcc" tmp csrc extra) t)
+    (if (stringp clang) (run-native-width-gate! (str clang) "clang" tmp csrc extra) t)
     t))
 
 ;; CLI entrypoint: runs multi-target leaf audits, .so leak check, #error checks, direct C-ABI, and SSP/UBSan/Valgrind.
