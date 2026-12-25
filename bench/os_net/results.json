@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "spec": "docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 8",
+  "spec": "docs/designs/os/alien-os-networking-v3-design.md Section 8",
   "suite1_packet_and_loopback": [
     {"exercised_features":["ipv4_ipv6","tcp_srv_rfc5961","live_authority_cut","os_net_access"],"id":"alien_os_net_dualstack_ring","included_artifacts":["lib/os/net_native_dualstack.aln","lib/os/net_tcp_srv.aln"],"io_boundary":"userspace-ring","metrics":{"seg1220":{"iters":2000,"mib_per_sec":11744.698,"ok_iters":2000,"ops_per_sec":10094433.425,"p50_us":0.06,"p95_us":0.071,"p99_us":0.1},"seg64":{"iters":2000,"mib_per_sec":611.722,"ok_iters":2000,"ops_per_sec":10022450.289,"p50_us":0.06,"p95_us":0.061,"p99_us":0.07}},"role":"ranked-userspace","status":"ok"},
     {"exercised_features":["ipv4_ipv6","tcp_in_process_netif","lwip_2_2_0_no_sys","gcc_O3_march_native"],"id":"c_lwip_ring","included_artifacts":["bench/os_net/baselines/c_lwip_ring_bench.c","lwIP"],"io_boundary":"userspace-ring","metrics":{"probed_paths":["$HOME/.local/opt/lwip","$HOME/.local/opt/os_net/lwip","third_party/lwip","bench/os_net/vendor/lwip"],"reason":"lwIP not found (see tools/scripts/setup-deps.sh)"},"role":"ranked-userspace","status":"unavailable"},
@@ -55,5 +55,9 @@
     {"exercised_features":["tcp_ip","tls13_pin_only"],"id":"rust_smoltcp_rustls_pin","included_artifacts":["smoltcp","rustls"],"io_boundary":"userspace-ring","metrics":{"probed_paths":["$HOME/.local/opt/smoltcp","$HOME/.local/opt/os_net/smoltcp","third_party/smoltcp","bench/os_net/vendor/smoltcp"],"reason":"smoltcp+rustls not found (see tools/scripts/setup-deps.sh)"},"role":"ranked-userspace","status":"unavailable"},
     {"exercised_features":["http_tls_client"],"id":"c_libcurl_openssl","included_artifacts":["libcurl","OpenSSL"],"io_boundary":"os-kernel-socket","metrics":{"probed_paths":["$HOME/.local/opt/libcurl","$HOME/.local/opt/os_net/libcurl","third_party/libcurl","bench/os_net/vendor/libcurl"],"reason":"libcurl+OpenSSL not found (see tools/scripts/setup-deps.sh)"},"role":"standalone-process-only","status":"unavailable"},
     {"exercised_features":["http_tls_client"],"id":"rust_reqwest_rustls","included_artifacts":["reqwest","rustls"],"io_boundary":"os-kernel-socket","metrics":{"probed_paths":["$HOME/.local/opt/reqwest","$HOME/.local/opt/os_net/reqwest","third_party/reqwest","bench/os_net/vendor/reqwest"],"reason":"reqwest+rustls not found (see tools/scripts/setup-deps.sh)"},"role":"standalone-process-only","status":"unavailable"}
+  ],
+  "verifications": [
+    {"c11_inlined_seg64_ops_per_sec":100781443.047,"commit":"37dc0bb5ad","id":"loopback_inlined_rival_steps","paired_ratio_c11_seg1220":1.058137,"paired_ratio_c11_seg64":0.880563,"paired_ratio_rust_seg1220":1.12031,"paired_ratio_rust_seg64":1.390792,"rounds":100},
+    {"alien_ops_per_sec":380727.247,"alien_p50_us":2.394,"alien_slow_rounds":64,"commit":"f9ffc57ee1","id":"h2_single_pass_huffman","paired_ops_ratio":1.376522,"paired_p50_ratio":1.387661,"rival_ops_per_sec":269392.704,"rival_p50_us":3.325,"rival_slow_rounds":78,"rounds":240}
   ]
 }
