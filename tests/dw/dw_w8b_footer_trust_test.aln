@@ -39,6 +39,7 @@
 (def- LIE-NO-STATS () -> i64 8)
 (def- LIE-RG1-ONLY () -> i64 16)
 (def- LIE-NARROW64 () -> i64 32)
+(def- LIE-EMPTY-COL0 () -> i64 64)
 
 ;; True iff lie bit b is set in lies.
 (def- lie-p ((lies i64) (b i64)) -> bool (not (fx= (fxand lies b) 0)))
@@ -93,6 +94,15 @@
                      (_ (car xs)))
                    acc))))
 
+;; ColumnChunk cc with ColumnMetaData.total_compressed_size (field 7) forged to 0.
+(def- zero-extent ((cc tc/Compact)) -> tc/Compact
+  (match cc
+    ((tc/Fields m)
+     (match (get-or m 3 (tc/Missing))
+       ((tc/Fields mm) (tc/Fields (put m 3 (tc/Fields (put mm 7 (tc/Number 6 0))))))
+       (_ cc)))
+    (_ cc)))
+
 ;; Row groups xs (the first one is row group ri) with lie-ccs applied to their column chunks (RowGroup field 1),
 ;; skipping every row group but 1 under LIE-RG1-ONLY.
 (def- lie-rgs ((xs (list tc/Compact)) (lies i64) (ri i64) (acc (list tc/Compact))) -> (list tc/Compact)
@@ -105,7 +115,9 @@
                         ((tc/Seq k e ccs)
                          (if (and (lie-p lies (LIE-RG1-ONLY)) (not (fx= ri 1)))
                            (car xs)
-                           (tc/Fields (put m 1 (tc/Seq k e (lie-ccs ccs lies nil))))))
+                           (tc/Fields (put m 1 (tc/Seq k e (if (lie-p lies (LIE-EMPTY-COL0))
+                                                             (cons (zero-extent (car ccs)) (cdr ccs))
+                                                             (lie-ccs ccs lies nil)))))))
                         (_ (car xs))))
                      (_ (car xs)))
                    acc))))
@@ -1535,6 +1547,72 @@
                      (null (pff/dw-pq-fast-stream-glob-q6-rg-part 2 0 100 0.0 1.0 24 ok-f2 chf2 ok-q2 ch2 ok-f2 chf2 bad-sd ch2 0 1)))))
     (all-ok (list c7 c8 c9 c10 c11))))
 
+;; Row group rg emptied: num_rows (3) = 0 and every column chunk's num_values (5) and compressed size (7) = 0.
+(def- empty-rg ((rg tc/Compact)) -> tc/Compact
+  (let ((zero-cc (lambda ((cc tc/Compact)) -> tc/Compact
+                   (match cc
+                     ((tc/Fields m)
+                      (match (get-or m 3 (tc/Missing))
+                        ((tc/Fields mm)
+                         (tc/Fields (put m 3 (tc/Fields (put (put mm 5 (tc/Number 6 0)) 7 (tc/Number 6 0))))))
+                        (_ cc)))
+                     (_ cc)))))
+    (match rg
+      ((tc/Fields m)
+       (match (get-or m 1 (tc/Missing))
+         ((tc/Seq k e (cons a (cons b nil)))
+          (tc/Fields (put (put m 1 (tc/Seq k e (list (funcall zero-cc a) (funcall zero-cc b)))) 3 (tc/Number 6 0))))
+         (_ (error "row group needs two columns"))))
+      (_ (error "row group is not a struct")))))
+
+;; Two-row-group, two-column Parquet bytes pq with row group 1 turned into a legitimate empty row group.
+(def- with-empty-rg1 ((pq str) (rows0 i64)) -> str
+  (let* ((n (len pq))
+         (foff (fx- (fx- n 8) (bytes-u32-at pq (fx- n 8))))
+         (fmd (match (tc/decode (sub pq foff (fx- n 8))) ((res/Ok v) v) ((res/Err e) (error e))))
+         (fmd2 (match fmd
+                 ((tc/Fields m)
+                  (match (get-or m 4 (tc/Missing))
+                    ((tc/Seq k e (cons a (cons b nil)))
+                     (tc/Fields (put (put m 4 (tc/Seq k e (list a (empty-rg b)))) 3 (tc/Number 6 rows0))))
+                    (_ (error "footer needs two row groups"))))
+                 (_ (error "footer is not a struct"))))
+         (f2 (match (tc/encode fmd2) ((res/Ok b) b) ((res/Err e) (error e)))))
+    (bytes-concat (list (sub pq 0 foff) f2 (bytes-u32 (len f2)) "PAR1"))))
+
+;; True iff the on-disk query q over fp at nw workers fails closed with DwErrCorrupt.
+(def- corrupt-query-p ((nw i64) (fp str) (q str)) -> bool (!io !fs !fs-ro !actors !try)
+  (th/err-corrupt-p (pqs/dw-parquet-query-file nw (s/dw-default-config) fp "t" q)))
+
+;; A zero compressed size on a required column of a nonempty row group must fail closed. Read as the elided-filter
+;; marker it silently dropped `k <= 5` for row group 1 (count 8 instead of 6); row group 0 stays legitimately elided.
+(def- test-empty-required-extent ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "k" (s/DwI32) nil) (s/make-dwcoldef "v" (s/DwF64) nil))))
+         (row (lambda ((i i64)) -> (pvec s/DwVal)
+                (s/dw-pvec-from-list (list (s/DwValI32 i) (s/DwValF64 1.0)))))
+         (rows (s/dw-pvec-from-list (list (funcall row 0) (funcall row 1) (funcall row 2) (funcall row 3)
+                                          (funcall row 4) (funcall row 5) (funcall row 6) (funcall row 7))))
+         (honest (write-pq dir "extent_ok.parquet" sc rows 4 0))
+         (forged (write-pq dir "extent_zero.parquet" sc rows 4 (fxor (LIE-EMPTY-COL0) (LIE-RG1-ONLY))))
+         (tbl4 (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc
+                 (s/dw-pvec-from-list (list (funcall row 0) (funcall row 1) (funcall row 2) (funcall row 3))) 0))
+         (empty-fp (sh/path-join dir "extent_empty_rg.parquet"))
+         (_w (write-file empty-fp (with-empty-rg1 (read-file (car honest)) 4)))
+         (empty (cons empty-fp tbl4))
+         (q-direct "(query :from t :where (and (>= k 0) (<= k 5)) :select ((count *) (sum v)))")
+         (q-generic "(query :from t :where (<= k 5) :select ((sum v)))")
+         (c1 (check "EXTENT-1: honest file with an elided row group matches in-memory AQL"
+                    (and (same-both-p honest q-direct) (same-both-p honest q-generic))))
+         (c2 (check "EXTENT-2: empty required filter extent fails closed on direct and generic scans at nw = 1 and 2"
+                    (and (corrupt-query-p 1 (car forged) q-direct) (corrupt-query-p 2 (car forged) q-direct)
+                         (corrupt-query-p 1 (car forged) q-generic) (corrupt-query-p 2 (car forged) q-generic))))
+         (c3 (check "EXTENT-3: unelided table scan rejects the empty extent"
+                    (th/err-corrupt-p (pqs/dw-parquet-scan-file-uring (car forged) "t" nil nil 1))))
+         (c4 (check "EXTENT-4: zero extents in an empty row group stay legitimate"
+                    (and (same-both-p empty q-direct) (same-both-p empty q-generic)
+                         (res/ok-p (pqs/dw-parquet-scan-file-uring empty-fp "t" nil nil 1))))))
+    (all-ok (list c1 c2 c3 c4))))
+
 ;; Run every footer-trust regression in a private temporary directory.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (sh/with-temp-dir "alien_dw_w8b_footer"
@@ -1550,6 +1628,7 @@
                         (test-parquet-dict-str-bomb) (test-fast-plan-oob-guards)
                         (test-parquet-and-format-hardening) (test-date32-parquet-arrow-codecs)
                         (test-arrow-date64-and-type-check) (test-zstd-range-pages)
-                        (test-v2-pages) (test-v2-hostile) (test-v2-hostile-guards)))
+                        (test-v2-pages) (test-v2-hostile) (test-v2-hostile-guards)
+                        (test-empty-required-extent dir)))
         (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
         (progn (print "DW_W8B_FOOTER FAILED") 1)))))
