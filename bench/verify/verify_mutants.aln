@@ -21,7 +21,7 @@
           RunOpts make-RunOpts RunOpts-lean-bin RunOpts-jobs RunOpts-only-ids RunOpts-json-out
           RunOpts-quiet RunOpts-alien-bin RunOpts-alien-lean-bin
           make-mutant make-file-mutant make-multi-mutant make-oracle-mutant default-run-opts
-          parse-cli-opts replace-unique apply-edits exact-lean-version? valid-lean-version?
+          safe-id? parse-cli-opts replace-unique apply-edits exact-lean-version? valid-lean-version?
           valid-lean-mod? normalize-rel-path validate-lean-args validate-expand-args
           validate-extract-args find-manifest-roots parse-uint parse-uint-token
           strip-lean-line-loop next-lean-command find-top-assign
@@ -1173,7 +1173,7 @@
         (and (or (ident-byte? c nil) (fx= c 45) (fx= c 46)) (safe-id-bytes? id (fx+ i 1) n)))))
 
   ;; True iff id is safe as a scratch subdirectory / LEAN_PATH label (`[A-Za-z0-9._-]+`, no `..`) (Sol M5).
-  (def- safe-id? ((id str)) -> bool
+  (def safe-id? ((id str)) -> bool
     (and (safe-id-bytes? id 0 (len id)) (not (equal id ".")) (not (equal id "..")) (fx< (string-find id ".." 0) 0)))
 
   ;; Canonicalize a source or copy-lib/edit path to its safe relative destination under scratch mlib/ (Sol H1/M5).

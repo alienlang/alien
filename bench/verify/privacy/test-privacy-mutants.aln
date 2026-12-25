@@ -1,0 +1,157 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s
+;;; bench/verify/privacy/test-privacy-mutants.aln -- Source faults for PrivacySafety over lib/privacy/policy.aln.
+;;; The policy kernel ships: the sync, warehouse and ML gates of lib/mvc/ call it.
+;;; Each case edits a copy of the policy kernel, re-extracts it and requires Lean to reject the named theorem and to refute
+;;; its statement for the edited code. The P10 theorems describe a handwritten erasure model, not the kernel.
+;;; Run from the root: build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s \
+;;;   bench/verify/privacy/test-privacy-mutants.aln [--lean FILE] [--jobs N] [--only ID,...] [--require-lean]
+
+(import lean_extract_mutants :as lx)
+(import str :as s)
+
+;; Decision procedures for the range and decision tables, and a concrete value model.
+(def- helpers () -> str
+  (cat "instance (n : Int) : Decidable (inFix61 n) := by unfold inFix61; infer_instance\n"
+       "instance (a b c d e : Int) : Decidable (VisAdmits a b c d e) := by unfold VisAdmits ValidId; infer_instance\n"
+       "instance (a b : Int) : Decidable (PurposeAdmits a b) := by unfold PurposeAdmits; infer_instance\n"
+       "instance (a b c : Int) : Decidable (ConsentAdmits a b c) := by unfold ConsentAdmits; infer_instance\n"))
+
+;; The proof file over the policy kernel, and the theorems that mention no extracted definition.
+(def- privacy-proof () -> lx/Proof
+  (lx/make-Proof "bench/verify/privacy/PrivacySafety.lean" "PrivacySafety" (cons "" "") nil (helpers)
+    (list
+      (cons "aFxWrap_eq_self" "fixnum arithmetic of the shared prelude; it mentions no extracted definition")
+      (cons "P10a_erasure_fence_immediate P10b_erasure_idempotent P10c_ack_preserves_fence P10d_ack_completes_cleanup"
+            "abstract erasure state machine defined in the proof file; it mentions no extracted definition"))))
+
+;; n premises discharged by evaluation.
+(def- by-decide ((n i64)) -> str (s/repeat " (by decide)" n))
+
+;; Shared source fragments.
+(def- owner-body () -> str
+  (cat "(and (privacy-valid-id-p viewer-id)\n            (privacy-valid-id-p owner-id)\n            (fx= viewer-id owner-id))"))
+;; Condition under which a read needs no consent bit.
+(def- consent-exempt () -> str "(or (fx= req-consent 0) (fx= req-purpose 1) (fx= req-purpose 32))")
+
+;; Owner, authenticated and role visibility.
+(def- visibility-rows () -> (list lx/Row)
+  (let ((p1 "P1_owner_only_requires_owner") (p8 "P8_role_strictness") (p11 "P11_decisions_exact") (id-lemma "valid_id_bounds")
+        (field (lambda ((a str)) -> str (cat "(h " a (by-decide 9) ").1"))))
+    (list
+      (vec "vis_owner_admits_guest" "P2_owner_only_blocks_guest" (owner-body) (cat "(or (fx<= viewer-id 0) " (owner-body) ")")
+           "h 1 0 0 0 5 0 1 0")
+      (vec "vis_owner_admits_any_principal" p1 (owner-body) "(and (privacy-valid-id-p viewer-id) (privacy-valid-id-p owner-id))"
+           "h 1 0 0 3 5 0 1 0")
+      (vec "vis_owner_checks_owner_only" "P3_owner_only_blocks_non_owner" (owner-body)
+           "(and (privacy-valid-id-p viewer-id) (privacy-valid-id-p owner-id) (fx<= viewer-id owner-id))" "h 1 0 0 3 5 0 1 0" p1)
+      (vec "id_zero_is_principal" p1 "(fx>= id 1)" "(fx>= id 0)" "h 1 0 0 0 0 0 1 0" id-lemma)
+      (vec "id_above_ceiling" p1 "(fx>= id 1) (fx<= id 4503599627370495)" "(fx>= id 1) (fx<= id 4503599627370496)"
+           "h 1 0 0 4503599627370496 4503599627370496 0 1 0" id-lemma)
+      (vec "vis_role_without_role" p8 "            (fx> req-roles 0)\n" "" "h 1 0 0 1 2 0 1 0")
+      (vec "vis_role_partial_match" p8 "            (fx> req-roles 0)\n            (fx= (fxand viewer-roles req-roles) req-roles)"
+           "            (fx> req-roles 0)\n            (fx> (fxand viewer-roles req-roles) 0)" "h 1 3 0 1 2 1 1 0")
+      (vec "role_mask_31_bits" p8 "(fx<= m 1073741823)" "(fx<= m 2147483647)" "h 1 1073741824 0 1 2 1073741824 1 0" "valid_role_bounds")
+      (vec "vis_unknown_code_admits" "P7a_field_invalid_vis" "(fx= (fxand viewer-roles req-roles) req-roles)))\n      (t nil)"
+           "(fx= (fxand viewer-roles req-roles) req-roles)))\n      (t t)" "h 5 1 0 0 1 1 0 1 0")
+      (vec "vis_auth_admits_guest" p11 "((fx= vis 1) (privacy-valid-id-p viewer-id))" "((fx= vis 1) t)" (funcall field "1 1 0 0 0 0 0 1 0") "vis_exact")
+      (vec "vis_shared_owner_admits_any_principal" p11 "(or (and (privacy-valid-id-p owner-id) (fx= viewer-id owner-id))"
+           "(or (privacy-valid-id-p owner-id)" (funcall field "3 1 0 0 3 5 0 1 0") "vis_exact")
+      (vec "vis_shared_owner_empty_role" p11 "(and (fx> req-roles 0) (fx= (fxand viewer-roles req-roles) req-roles))"
+           "(fx= (fxand viewer-roles req-roles) req-roles)" (funcall field "3 1 0 0 3 5 0 1 0") "vis_exact")
+      (vec "vis_shared_owner_admits_guest" p11 "((fx= vis 3)\n       (and (privacy-valid-id-p viewer-id)\n            (or" "((fx= vis 3)\n       (and (or"
+           (funcall field "3 1 1 0 0 5 1 1 0") "vis_exact")
+      (vec "vis_public_refused" p11 "((fx= vis 0) t)" "((fx= vis 0) nil)" (funcall field "0 1 0 0 1 1 0 1 0") "vis_exact"))))
+
+;; Purpose, consent and the two export gates.
+(def- gate-rows () -> (list lx/Row)
+  (let ((p5 "P5_purpose_soundness") (p6 "P6_consent_soundness") (p7b "P7b_field_invalid_masks") (p11 "P11_decisions_exact")
+        (purpose-bit "(fx= (fxand allowed-purposes req-purpose) req-purpose)") (sink "(and (fx= vis 0)\n")
+        (export "(and (or (fx= vis 0) (fx= vis 1))") (purpose-call "\n         (privacy-purpose-ok allowed-purposes req-purpose)"))
+    (list
+      (vec "purpose_bit_ignored" p5 purpose-bit "(fx>= (fxand allowed-purposes req-purpose) 0)" "h 0 1 0 0 1 1 0 2 0")
+      (vec "purpose_pair_accepted" p5 "(fx= p 16) (fx= p 32))" "(fx= p 16) (fx= p 32) (fx= p 3))" "h 0 3 0 0 1 1 0 3 0" "single_purpose_vals")
+      (vec "purpose_mask_7_bits" p5 "(fx<= m 63)" "(fx<= m 127)" "h 0 65 0 0 1 1 0 1 0" "valid_purp_bounds")
+      (vec "consent_ignored" p6 "(t (fx= (fxand consent-mask req-purpose) req-purpose))" "(t t)" "h 0 2 0 1 1 0 2 0")
+      (vec "consent_exempts_analytics" p6 (consent-exempt) "(or (fx= req-consent 0) (fx= req-purpose 1) (fx= req-purpose 32) (fx= req-purpose 2))"
+           "h 0 2 0 1 1 0 2 0")
+      (vec "consent_flag_unchecked" p7b "(or (fx= req-consent 0) (fx= req-consent 1))" "t" "h 0 1 0 2 1 1 0 1 0" "consent_pre_bools")
+      (vec "role_mask_negative" p7b "(fx>= m 0) (fx<= m 1073741823)" "(fx<= m 1073741823)" "h 0 1 0 0 1 1 (-1) 1 0" "valid_role_bounds")
+      (vec "sink_admits_owner_only" "P4_owner_only_never_public_sink" sink "(and (or (fx= vis 0) (fx= vis 2))\n" "h 1 0 1 0")
+      (vec "sink_admits_authenticated" "P7c_public_sink_invalid" sink "(and (fx<= vis 1)\n" "h 1 1 0 1 0")
+      (vec "sink_refuses_public" p11 sink "(and nil\n" (cat "(h 0 1 0 0 1 1 0 1 0" (by-decide 9) ").2.1"))
+      (vec "export_admits_owner_only" "P4_owner_only_never_shared_export" export "(and (or (fx= vis 0) (fx= vis 1) (fx= vis 2))" "h 1 0 1 0"
+           "P4_restricted_vis_never_shared_export")
+      (vec "export_admits_owner_or_role" "P4_restricted_vis_never_shared_export" export "(and (or (fx= vis 0) (fx= vis 1) (fx= vis 3))"
+           "h 3 1 0 1 0")
+      (vec "export_admits_every_code" "P7d_shared_export_invalid" export "(and (fx>= vis 0)" "h 4 1 0 1 0")
+      (vec "export_refuses_authenticated" p11 export "(and (fx= vis 0)" (cat "(h 1 1 0 0 1 1 0 1 0" (by-decide 9) ").2.2"))
+      (vec "field_skips_purpose" "cert_purpose_absent_read" (cat "(and (privacy-vis-code-ok vis viewer-id owner-id viewer-roles req-roles)" purpose-call)
+           "(and (privacy-vis-code-ok vis viewer-id owner-id viewer-roles req-roles)" "h 0 2 0 0 1 1 0 1 0")
+      (vec "export_skips_purpose" "cert_purpose_absent_shared" (cat export purpose-call) export "h 0 2 0 1 0"))))
+
+;; Rule lookup and row projection over encoded lists.
+(def- projection-rows () -> (list lx/Row)
+  (let ((p9c "P9c_rule_lookup_exact") (p9d "P9d_projection_step_exact") (core "(privacy-field-allowed-core (car d1) (car d2) (car d3) (cdr d3)")
+        (kept "          (cons kv rest)\n          rest") (args " (by decide) (by decide) (by decide) (by decide) (by decide)")
+        ;; One rule that opens the empty key to everyone, and a pair stored under that key.
+        (rules "(AVal.pair (AVal.pair (AVal.str []) (AVal.pair (AVal.int 0) (AVal.pair (AVal.int 1) (AVal.pair (AVal.int 0) (AVal.int 0))))) AVal.nil)")
+        (kv "(AVal.pair (AVal.str []) (AVal.str []))") (viewer "(AVal.int 1) (AVal.int 1) (AVal.int 0) (AVal.int 1) (AVal.int 0)"))
+    (list
+      (vec "rule_vis_replaced" "P9b_rule_enc_owner_only_requires_owner" core "(privacy-field-allowed-core 0 (car d2) (car d3) (cdr d3)"
+           "h 0 [] 1 0 0 0 5 0 1 0 AVal.nil")
+      (vec "rule_missing_admits" p9c "(if (null rules-enc)\n      nil" "(if (null rules-enc)\n      t"
+           (cat "(h 1 [] [] 2 1 0 0 1 1 0 1 0 AVal.nil" args ").1"))
+      (vec "rule_name_ignored" p9c "(if (equal rname k)" "(if t" (cat "congrArg aTruth (h 1 [1] [] 0 1 0 0 1 1 0 1 0 AVal.nil" args ").2"))
+      (vec "rule_consent_dropped" p9c core "(privacy-field-allowed-core (car d1) (car d2) (car d3) 0"
+           (cat "congrArg aTruth (h 1 [] [] 0 2 0 1 1 1 0 2 0 AVal.nil" args ").2"))
+      (vec "projection_keeps_refused" "P9_projection_soundness" kept "          (cons kv rest)\n          (cons kv rest)"
+           (cat "(show (0 : Int) = 1 from by\n"
+                "    cases h 2 AVal.nil (AVal.pair " kv " AVal.nil) " viewer "\n"
+                "      " kv " (by decide) trivial" args " (Or.inl rfl) with\n"
+                "    | intro f hf => cases f <;> exact Bool.noConfusion hf)"))
+      (vec "projection_drops_all" p9d kept "          rest\n          rest"
+           (cat "congrArg aTruth (h 2 " rules " " kv " AVal.nil " viewer " (by decide) trivial" args ").2"))
+      (vec "projection_viewer_is_owner" p9d "(if (rule-enc-allows-key rules-enc (car kv) viewer-id owner-id" "(if (rule-enc-allows-key rules-enc (car kv) owner-id owner-id"
+           (cat "congrArg aTruth (h 2 (AVal.pair (AVal.pair (AVal.str []) (AVal.pair (AVal.int 2) (AVal.pair (AVal.int 1)\n"
+                "    (AVal.pair (AVal.int 0) (AVal.int 0))))) AVal.nil) " kv " AVal.nil\n"
+                "    (AVal.int 1) (AVal.int 5) (AVal.int 0) (AVal.int 1) (AVal.int 0) (by decide) trivial" args ").2")))))
+
+;; The owner-only claim, proved again for the other spelling of the lowest principal id.
+(def- id-holds () -> str
+  (cat "intro ap rr rc vid oid vroles purp cm hvid hoid h\n"
+       "  have wrap : forall n : Int, inFix61 n -> aFxWrap n = n := by\n    intro n hn\n"
+       "    unfold inFix61 at hn\n    have e : Int.emod n 2305843009213693952 = n % 2305843009213693952 := rfl\n"
+       "    simp only [aFxWrap, aFxModVal, aFxHalf, e]\n    split <;> omega\n"
+       "  have valid : forall n : Int, inFix61 n -> privacy_policy_privacy_valid_id_p_typed n = true -> 0 < n /\\ n <= 4503599627370495 := by\n"
+       "    intro n hn hv\n"
+       "    simp only [privacy_policy_privacy_valid_id_p_typed, wrap n hn, wrap 0 (by unfold inFix61; decide),\n"
+       "      wrap 4503599627370495 (by unfold inFix61; decide), Bool.and_eq_true, decide_eq_true_eq] at hv\n"
+       "    omega\n  have hv : privacy_policy_privacy_vis_code_ok_typed 2 vid oid vroles rr = true := by\n"
+       "    simp only [fieldAllowed, privacy_policy_privacy_field_allowed_core_typed] at h\n    split at h\n"
+       "    . assumption\n    . exact absurd h (by decide)\n"
+       "  unfold privacy_policy_privacy_vis_code_ok_typed at hv\n"
+       "  simp only [wrap 0 (by unfold inFix61; decide), wrap 1 (by unfold inFix61; decide), wrap 2 (by unfold inFix61; decide),\n"
+       "    show Not ((2 : Int) = 0) by decide, show Not ((2 : Int) = 1) by decide, dite_false, dite_true, wrap vid hvid, wrap oid hoid] at hv\n"
+       "  repeat' split at hv\n  all_goals first\n    | exact absurd hv (by decide)\n"
+       "    | (have b := valid vid hvid (by assumption)\n       have e := of_decide_eq_true hv\n       omega)"))
+
+;; The policy kernel with its faults and controls.
+(def- privacy-modules () -> (list lx/Extract)
+  (list
+    (lx/make-Extract "privacy" "lib/privacy/policy.aln" "PrivacyPolicyExtracted"
+      "bench/verify/privacy/PrivacyPolicyExtracted.lean"
+      (cat "privacy.policy/privacy-single-purpose-p,privacy.policy/privacy-valid-id-p,"
+           "privacy.policy/privacy-valid-purp-mask-p,privacy.policy/privacy-valid-role-mask-p,"
+           "privacy.policy/privacy-vis-code-ok,privacy.policy/privacy-purpose-ok,privacy.policy/privacy-consent-ok,"
+           "privacy.policy/privacy-field-allowed-core,privacy.policy/privacy-public-sink-allowed-core,"
+           "privacy.policy/privacy-shared-export-allowed-core,privacy.policy/privacy-filter-field-pairs")
+      (list "--typed") (append (visibility-rows) (append (gate-rows) (projection-rows)))
+      (list
+        (vec "same_purposes_reordered" "P11_decisions_exact" "(or (fx= p 1) (fx= p 2)" "(or (fx= p 2) (fx= p 1)" "")
+        ;; Another spelling of the same bound breaks the proof script, but the statement stays true.
+        (vec "same_id_bound" "P1_owner_only_requires_owner" "(fx>= id 1)" "(fx> id 0)" "(h 1 0 0 5 5 0 1 0 (by decide) (by decide) (by decide)).1" "valid_id_bounds"
+             (id-holds))))))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (lx/run-family "privacy" (privacy-proof) (privacy-modules) (cdr (sys-argv))))

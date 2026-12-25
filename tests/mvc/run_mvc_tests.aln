@@ -328,7 +328,7 @@
 (def- build-mvc-par-jobs ((env runner) (dir str) (fast bool)) -> (list mvc-job) (!fs !try)
   (let* ((pure-o2 (list
                     (mk-suite-job env "mvc_p1a_test.aln" "-O2")
-                    (mk-suite-job env "mvc_core_test.aln" "-O2")
+                    (mk-suite-job env "mvc_core_test.aln" "-O2") (mk-suite-job env "mvc_state_rules_test.aln" "-O2")
                     (mk-suite-job env "sync_http_test.aln" "-O2")
                     (mk-gc-job env "sync_http_test.aln")
                     (mk-suite-job env "mvc_w6_telemetry_pure_test.aln" "-O2")
@@ -351,7 +351,7 @@
          (pure-o1 (if fast nil
                     (list
                       (mk-suite-job env "mvc_p1a_test.aln" "-O1")
-                      (mk-suite-job env "mvc_core_test.aln" "-O1")
+                      (mk-suite-job env "mvc_core_test.aln" "-O1") (mk-suite-job env "mvc_state_rules_test.aln" "-O1")
                       (mk-suite-job env "sync_http_test.aln" "-O1")
                       (mk-suite-job env "mvc_w6_telemetry_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w6_transport_pure_test.aln" "-O1")

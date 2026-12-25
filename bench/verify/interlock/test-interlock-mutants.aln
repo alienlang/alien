@@ -1,0 +1,218 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s
+;;; bench/verify/interlock/test-interlock-mutants.aln -- Source faults for EmbeddedKitProofs over the embedded kit, which is
+;;; example code and not part of the library.
+;;; Each case edits a copy of examples/wasm_embedded/{dsp_signal,interlock_fsm,crc8_frame,power_budget}.aln, re-extracts
+;;; it and requires Lean to reject the named theorem and to refute its statement for the edited code.
+;;; The eight theorems of InterlockFsm.lean speak only about that file's handwritten model, so no source edit can reach
+;;; them and they are not covered here. `extracted_interlock_matches_spec` and `extracted_interlock_preserves_safe_inv`
+;;; are what tie the extracted step and safety predicate to the model.
+;;; A full run starts with tests/alien_s/lean_extract_mutants_test.aln, which attacks the gate that all four suites of this
+;;; kind share, so that no suite can pass through a gate that accepts false kills.
+;;; Run from the root: build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s \
+;;;   bench/verify/interlock/test-interlock-mutants.aln [--lean FILE] [--jobs N] [--only ID,...] [--require-lean]
+
+(import lean_extract_mutants :as lx)
+(import lean_mutant_gate :as g)
+(import sh :as sh)
+(import str :as s)
+
+;; Decision procedure for the model's safety invariant and an integer view of extracted values.
+(def- helpers () -> str
+  (cat "instance (s : InterlockFsm.State) : Decidable (InterlockFsm.safeInv s) := by unfold InterlockFsm.safeInv; infer_instance\n"
+       "def intOf : AVal -> Int\n  | .int n => n\n  | _ => -1\n"))
+
+;; The proof file over the four kit modules, which also imports the handwritten model.
+(def- kit-proof () -> lx/Proof
+  (lx/make-Proof "bench/verify/interlock/EmbeddedKitProofs.lean" "EmbeddedKitProofs" (cons "" "")
+    (list "bench/verify/interlock/InterlockFsm.lean") (helpers) nil))
+
+;; Sensor smoothing and clamping.
+(def- dsp-rows () -> (list lx/Row)
+  (let ((ema "extracted_dsp_ema_preserves_bounds_and_monotone") (clamp "extracted_dsp_clamp_bounds_and_idempotent"))
+    (list
+      (vec "dsp_ema_weight" ema "(fx* prev 7)" "(fx* prev 6)" "h.1 8 8 8 8")
+      (vec "dsp_ema_shift" ema "cur) 3))" "cur) 2))" "h.1 8 8 8 8")
+      (vec "dsp_ema_swapped_inputs" ema "(fx+ (fx* prev 7) cur) 3)" "(fx+ (fx* cur 7) prev) 3)" "h.2.2 8 16")
+      (vec "dsp_clamp_drop_low" clamp "((fx< v lo) lo)" "((fx< v lo) v)" "h 0 1 2")
+      (vec "dsp_clamp_high_to_low" clamp "((fx> v hi) hi)" "((fx> v hi) lo)" "h 3 1 2"))))
+
+;; Interlock transitions, the safety predicate and the state layout.
+(def- fsm-rows () -> (list lx/Row)
+  (let ((spec "extracted_interlock_matches_spec") (safe "extracted_interlock_preserves_safe_inv")
+        (trip "extracted_interlock_thermal_trip_disarms") (blocked "(if (or (fx= flt 1) (fx= therm 1) (fx= ind 0))\n         ")
+        (safe-body "(or (fx= sens 0) (and (fx= ind 1) (fx= therm 0) (fx= flt 0)))"))
+    (list
+      (vec "fsm_indicator_on_with_fault" spec "((fx= act 0) (if (fx= flt 1)" "((fx= act 0) (if (fx= flt 2)" "h.1 8 0")
+      (vec "fsm_token_bit" spec "(fxshl (fxand tok 1) 4)" "(fxshl (fxand tok 1) 5)" "h.1 16 4")
+      (vec "fsm_unknown_action_keeps_sensor" spec "(t (interlock-pack ind 0 therm flt 0))" "(t (interlock-pack ind sens therm flt 0))"
+           "h.2 3 9")
+      (vec "fsm_unknown_action_keeps_token" spec "(t (interlock-pack ind 0 therm flt 0))" "(t (interlock-pack ind 0 therm flt tok))"
+           "h.2 16 (-1)")
+      (vec "fsm_privileged_ignores_thermal" safe (cat blocked "(interlock-pack ind 0") "(if (or (fx= flt 1) (fx= ind 0))\n         (interlock-pack ind 0"
+           "h.2.1 5 3")
+      (vec "fsm_request_ignores_thermal" safe "((or (fx= flt 1) (fx= therm 1) (fx= ind 0)) (interlock-pack ind 0 therm flt tok))\n         ((fx= tok"
+           "((or (fx= flt 1) (fx= ind 0)) (interlock-pack ind 0 therm flt tok))\n         ((fx= tok" "h.2.1 21 2")
+      (vec "fsm_indicator_off_keeps_sensor" safe "((fx= act 1) (interlock-pack 0 0 " "((fx= act 1) (interlock-pack 0 sens " "h.2.1 3 1")
+      (vec "fsm_safe_ignores_fault" safe safe-body "(or (fx= sens 0) (and (fx= ind 1) (fx= therm 0)))" "(h.1 11)")
+      (vec "fsm_always_safe" safe safe-body "t" "(h.1 2)")
+      (vec "fsm_unsafe_reads_two" safe (cat safe-body " 1 0)") (cat safe-body " 1 2)") "h.2.2 2")
+      (vec "fsm_fault_keeps_indicator" "extracted_interlock_fault_disarms" "(interlock-pack 0 0 therm 1 0)" "(interlock-pack ind 0 therm 1 0)" "h 1")
+      (vec "fsm_trip_keeps_sensor" trip "(interlock-pack ind 0 1 flt 0)" "(interlock-pack ind sens 1 flt 0)" "h 2")
+      (vec "fsm_trip_keeps_token" trip "(interlock-pack ind 0 1 flt 0)" "(interlock-pack ind 0 1 flt tok)" "h 16")
+      (vec "fsm_token_not_consumed" "extracted_interlock_consent_oneshot" "(interlock-pack ind 1 therm flt 0)" "(interlock-pack ind 1 therm flt 1)"
+           "h 17"))))
+
+;; CRC-8 steps, frame layout and the anti-replay window.
+(def- crc-rows () -> (list lx/Row)
+  (let ((crc "extracted_crc8_detects_any_byte_corruption") (trip "extracted_frame_hdr_universal_roundtrip")
+        (flip "extracted_frame_hdr_detects_any_single_bit_flip") (stale "extracted_replay_rejects_stale_and_negative")
+        (window "extracted_replay_in_window_iff") (poly "(fxand (fxxor (fxshl c 1) 7) 255)")
+        (hdr "(crc8-byte (crc8-byte (crc8-byte 0 b0) b1) b2)"))
+    (list
+      (vec "crc_even_polynomial" crc poly "(fxand (fxxor (fxshl c 1) 6) 255)" "h.1 3 128 (by decide) (by decide +kernel)" "crc8_check_value")
+      (vec "crc_other_polynomial" crc poly "(fxand (fxxor (fxshl c 1) 29) 255)" "h.2" "crc8_check_value")
+      (vec "crc_missing_round" crc "(crc8-bit c7)))" "c7))" "h.2" "crc8_check_value")
+      (vec "crc_ignores_running_value" crc "(fxand crc 255) (fxand b 255)" "0 (fxand b 255)" "h.2" "crc8_check_value")
+      (vec "frame_crc_init" trip hdr "(crc8-byte (crc8-byte (crc8-byte 255 b0) b1) b2)" "(h 0 0 0).2.2.2.2.1")
+      (vec "frame_crc_byte_order" trip hdr "(crc8-byte (crc8-byte (crc8-byte 0 b1) b0) b2)" "(h 1 0 0).2.2.2.2.1")
+      (vec "frame_crc_position" trip "(fxshl crc 24)" "(fxshl crc 23)" "(h 1 0 0).1")
+      (vec "frame_swapped_fields" trip "(fxor (fxshl b1 8) (fxor (fxshl b2 16)" "(fxor (fxshl b1 16) (fxor (fxshl b2 8)" "(h 0 1 0).2.2.1")
+      (vec "frame_verify_narrow_seq" trip "(b1 (fxand (fxshr hdr 8) 255))" "(b1 (fxand (fxshr hdr 8) 127))" "(h 0 128 0).1")
+      ;; A bad checksum on an all-ones word is out of reach of a single flipped bit, so only the exact rule sees it.
+      (vec "frame_verify_accepts_all_ones" trip "(if (fx= got want) 1 0)" "(if (or (fx= got want) (fx= hdr 4294967295)) 1 0)"
+           "(h 0 0 0).2.2.2.2.2 4294967295" "frame_verify_exact")
+      (vec "frame_verify_always" flip "(if (fx= got want) 1 0)" "1" "h 0 0 0 0")
+      (vec "frame_crc_skips_length" flip hdr "(crc8-byte (crc8-byte 0 b0) b1)" "h 0 0 0 16" "crc8_hdr24_eq_nat")
+      (vec "replay_negative_seq" stale "((or (fx< high-water 0) (fx< seq 0)) 0)" "((fx< high-water 0) 0)" "h 5 0 (-1)")
+      (vec "replay_window_33" stale "(fx> off 31)" "(fx> off 32)" "h 40 0 8")
+      (vec "replay_rejects_fresh" "extracted_replay_accepts_strictly_fresh" "((fx> seq high-water) 1)" "((fx> seq high-water) 0)" "h 0 0 1")
+      (vec "replay_accepts_high_water" window "((fx> seq high-water) 1)" "((fx>= seq high-water) 1)" "h 0 1 0")
+      (vec "replay_window_31" window "(fx> off 31)" "(fx> off 30)" "h 31 0 0")
+      (vec "replay_refusal_reads_two" window "off) 1) 0) 1 0)" "off) 1) 0) 1 2)" "h 0 1 0")
+      (vec "replay_inverted_bitmap" window "off) 1) 0) 1 0)" "off) 1) 1) 1 0)" "h 0 0 0"))))
+
+;; Duty limiter, budget admission and power smoothing.
+(def- power-rows () -> (list lx/Row)
+  (let ((duty "extracted_power_duty_universal_safety_and_monotone") (admit "extracted_power_budget_admit_iff")
+        (ewma "extracted_power_ewma_preserves_bounds") (spec "power_duty_limit_eq_spec") (pick "(if (fx< t-duty p-duty) t-duty p-duty)")
+        (cutoff (lambda ((a str)) -> str (cat "congrArg intOf (h.1 " a " (by decide) (by decide) (by decide) (by decide) (by decide))")))
+        (exact (lambda ((a str)) -> str (cat "congrArg intOf (h.2.2.2 " a " (by decide) (by decide) (by decide) (by decide))"))))
+    (list
+      (vec "power_thermal_cutoff" duty "(fx>= temp-c 85)" "(fx>= temp-c 90)" (funcall cutoff "86 0") spec)
+      (vec "power_peak_cutoff" duty "(fx>= peak-mw 3000)" "(fx>= peak-mw 4000)" (funcall cutoff "0 3500") spec)
+      (vec "power_larger_ramp" duty pick "(if (fx> t-duty p-duty) t-duty p-duty)" (funcall cutoff "85 0") spec)
+      (vec "power_never_on" duty pick "0" (funcall exact "0 0") spec)
+      (vec "power_thermal_knee" duty "(fx<= temp-c 55)" "(fx<= temp-c 60)" (funcall exact "58 0") spec)
+      (vec "power_thermal_slope" duty "(fx- 85 temp-c) 33)" "(fx- 85 temp-c) 32)" (funcall exact "84 0") spec)
+      (vec "power_peak_slope" duty "(fxshr (fx- 3000 peak-mw) 1)" "(fxshr (fx- 3000 peak-mw) 2)" (funcall exact "0 2000") spec)
+      (vec "power_negative_use" admit "(fx>= used-mw 0) " "" "h (-1) 0 5")
+      (vec "power_negative_request" admit "(fx>= req-mw 0) " "" "h 0 (-1) 5")
+      (vec "power_strict_budget" admit "(fx<= req-mw (fx- cap-mw used-mw))" "(fx< req-mw (fx- cap-mw used-mw))" "h 0 5 5")
+      (vec "power_refusal_reads_two" admit "\n    1\n    0))" "\n    1\n    2))" "h 1 0 0")
+      (vec "power_ignores_use" admit "(fx<= req-mw (fx- cap-mw used-mw))" "(fx<= req-mw cap-mw)" "h 3 5 5")
+      (vec "power_ewma_weight" ewma "(fx* p 7)" "(fx* p 6)" "h 8 8")
+      (vec "power_ewma_ceiling" ewma "(power-clamp prev-mw 0 10000)" "(power-clamp prev-mw 0 20000)" "h 20000 20000")
+      (vec "power_clamp_drop_low" ewma "((fx< v lo) lo)" "((fx< v lo) v)" "h (-8) 0")
+      (vec "power_clamp_high_to_low" ewma "((fx> v hi) hi)" "((fx> v hi) lo)" "h 20000 0"))))
+
+;; The whole duty claim, proved again for the cutoff at 86 C: both spellings give the same closed form.
+(def- cutoff-holds () -> str
+  (cat "have wrap : forall n : Int, -(2 ^ 60) <= n -> n < 2 ^ 60 -> aFxWrap n = n := by\n    intro n h0 h1\n"
+       "    have e : Int.emod n 2305843009213693952 = n % 2305843009213693952 := rfl\n"
+       "    simp only [aFxWrap, aFxModVal, aFxHalf, e]\n    split <;> omega\n"
+       "  have truth : forall b : Bool, aTruth (aBool b) = b := fun b => by cases b <;> rfl\n"
+       "  have fix : forall n : Int, -(2 ^ 60) <= n -> n < 2 ^ 60 -> aIsFix n = true := fun n h0 h1 => decide_eq_true (.intro h0 h1)\n"
+       "  have in61 : forall n : Int, -(2 ^ 60) <= n -> n < 2 ^ 60 -> aIn61 (AVal.int n) = true := fun n h0 h1 =>\n"
+       "    decide_eq_true (.intro h0 (by omega))\n  have low : forall t : Int, 55 < t -> t < 86 ->\n"
+       "      aFxMul (aFxSub (AVal.int 85) (AVal.int t)) (AVal.int 33) = AVal.int ((85 - t) * 33) := by\n"
+       "    intro t h0 h1\n"
+       "    simp only [aFxMul, aFxSub, aFxMulInt, aFxSubInt, fix 85 (by decide) (by decide), fix 33 (by decide) (by decide),\n"
+       "      fix t (by omega) (by omega), wrap 85 (by decide) (by decide), wrap 33 (by decide) (by decide), wrap t (by omega) (by omega),\n"
+       "      wrap (85 - t) (by omega) (by omega), fix (85 - t) (by omega) (by omega), wrap ((85 - t) * 33) (by omega) (by omega),\n"
+       "      Bool.and_self, ite_true]\n  have high : forall p : Int, 1000 < p -> p < 3000 ->\n"
+       "      aFxShr (aFxSub (AVal.int 3000) (AVal.int p)) (AVal.int 1) = AVal.int ((3000 - p) / 2) := by\n"
+       "    intro p h0 h1\n    have e : (Int.emod 1 64).toNat = 1 := by decide\n"
+       "    have f : Int.fdiv (3000 - p) ((2 : Int) ^ 1) = (3000 - p) / 2 := Int.fdiv_eq_ediv_of_nonneg _ (by decide)\n"
+       "    simp only [aFxShr, aFxSub, aFxShrInt, aFxSubInt, fix 3000 (by decide) (by decide), fix 1 (by decide) (by decide),\n"
+       "      fix p (by omega) (by omega), wrap 3000 (by decide) (by decide), wrap 1 (by decide) (by decide), wrap p (by omega) (by omega),\n"
+       "      wrap (3000 - p) (by omega) (by omega), fix (3000 - p) (by omega) (by omega), e, f, wrap ((3000 - p) / 2) (by omega) (by omega),\n"
+       "      Bool.and_self, ite_true]\n"
+       "  have key : forall t p : Int, -(2 ^ 60) <= t -> t < 2 ^ 60 -> -(2 ^ 60) <= p -> p < 2 ^ 60 ->\n"
+       "      PowerBudgetExtracted.power_duty_limit (AVal.int t) (AVal.int p) = AVal.int\n"
+       "        (min (if 85 <= t then 0 else if t <= 55 then 1000 else (85 - t) * 33)\n"
+       "          (if 3000 <= p then 0 else if p <= 1000 then 1000 else (3000 - p) / 2)) := by\n"
+       "    intro t p h0 h1 h2 h3\n    have a : (if aTruth (aFxGe (AVal.int t) (AVal.int 86)) then AVal.int 0\n"
+       "        else if aTruth (aFxLe (AVal.int t) (AVal.int 55)) then AVal.int 1000\n"
+       "        else aFxMul (aFxSub (AVal.int 85) (AVal.int t)) (AVal.int 33)) =\n"
+       "        AVal.int (if 85 <= t then 0 else if t <= 55 then 1000 else (85 - t) * 33) := by\n"
+       "      simp only [aFxGe, aFxLe, fix t h0 h1, fix 86 (by decide) (by decide), fix 55 (by decide) (by decide), Bool.and_self,\n"
+       "        ite_true, truth, decide_eq_true_eq]\n      by_cases c0 : t >= 86\n"
+       "      . simp only [c0, show 85 <= t by omega, ite_true]\n      . by_cases c1 : t <= 55\n"
+       "        . simp only [c0, c1, show Not (85 <= t) by omega, ite_true, ite_false]\n"
+       "        . simp only [c0, c1, ite_false, low t (by omega) (by omega)]\n"
+       "          split <;> exact congrArg AVal.int (by omega)\n"
+       "    have b : (if aTruth (aFxGe (AVal.int p) (AVal.int 3000)) then AVal.int 0\n"
+       "        else if aTruth (aFxLe (AVal.int p) (AVal.int 1000)) then AVal.int 1000\n"
+       "        else aFxShr (aFxSub (AVal.int 3000) (AVal.int p)) (AVal.int 1)) =\n"
+       "        AVal.int (if 3000 <= p then 0 else if p <= 1000 then 1000 else (3000 - p) / 2) := by\n"
+       "      simp only [aFxGe, aFxLe, fix p h2 h3, fix 3000 (by decide) (by decide), fix 1000 (by decide) (by decide), Bool.and_self,\n"
+       "        ite_true, truth, decide_eq_true_eq, ge_iff_le]\n      by_cases c0 : 3000 <= p\n"
+       "      . simp only [c0, ite_true]\n      . by_cases c1 : p <= 1000\n"
+       "        . simp only [c0, c1, ite_true, ite_false]\n"
+       "        . simp only [c0, c1, ite_false, high p (by omega) (by omega)]\n"
+       "    have r0 : 0 <= (if 85 <= t then 0 else if t <= 55 then 1000 else (85 - t) * 33) /\\\n"
+       "        (if 85 <= t then 0 else if t <= 55 then 1000 else (85 - t) * 33) <= 1000 := by\n      split\n"
+       "      . omega\n      . split <;> omega\n"
+       "    have r1 : 0 <= (if 3000 <= p then 0 else if p <= 1000 then 1000 else (3000 - p) / 2) /\\\n"
+       "        (if 3000 <= p then 0 else if p <= 1000 then 1000 else (3000 - p) / 2) <= 1000 := by\n"
+       "      split\n      . omega\n      . split <;> omega\n"
+       "    simp only [PowerBudgetExtracted.power_duty_limit, a, b, aGuard, in61 t h0 h1, in61 p h2 h3, ite_true]\n"
+       "    generalize (if 85 <= t then 0 else if t <= 55 then 1000 else (85 - t) * 33) = x at *\n"
+       "    generalize (if 3000 <= p then 0 else if p <= 1000 then 1000 else (3000 - p) / 2) = y at *\n"
+       "    simp only [aFxLt, fix x (by omega) (by omega), fix y (by omega) (by omega), Bool.and_self, ite_true, truth,\n"
+       "      decide_eq_true_eq]\n    split\n"
+       "    . simp only [aRet61, in61 x (by omega) (by omega), ite_true]; exact congrArg AVal.int (by omega)\n"
+       "    . simp only [aRet61, in61 y (by omega) (by omega), ite_true]; exact congrArg AVal.int (by omega)\n"
+       "  refine .intro ?_ (.intro ?_ (.intro ?_ key))\n  . intro t p h0 h1 h2 h3 h\n"
+       "    rw [key t p h0 h1 h2 h3]\n    refine congrArg AVal.int ?_\n    repeat' split\n    all_goals omega\n"
+       "  . intro t p h0 h1 h2 h3\n    refine .intro _ (.intro (key t p h0 h1 h2 h3) ?_)\n    repeat' split\n"
+       "    all_goals omega\n  . intro t1 t2 p1 p2 h0 h1 h2 h3 h4 h5\n"
+       "    refine .intro _ (.intro _ (.intro (key t1 p1 h0 (by omega) h3 (by omega)) (.intro (key t2 p2 (by omega) h2 (by omega) h5) ?_)))\n"
+       "    repeat' split\n    all_goals omega"))
+
+;; Extraction arguments shared by the four modules.
+(def- kit-module ((name str) (file str) (ext str) (roots str) (rows (list lx/Row)) (controls (list lx/Row))) -> lx/Extract
+  (lx/make-Extract (cat "interlock " name) (cat "examples/wasm_embedded/" file ".aln") ext
+    (cat "bench/verify/interlock/" ext ".lean") roots nil rows controls))
+
+;; The four kit modules with their faults and controls.
+(def- kit-modules () -> (list lx/Extract)
+  (list
+    (kit-module "dsp" "dsp_signal" "DspSignalExtracted" "dsp-ema-step,dsp-clamp" (dsp-rows) nil)
+    (kit-module "fsm" "interlock_fsm" "InterlockExtracted" "interlock-pack,interlock-step,interlock-is-safe" (fsm-rows)
+      (list (vec "fsm_same_guard" "extracted_interlock_matches_spec" "((fx= act 0) (if (fx= flt 1)" "((fx= act 0) (if (fx> flt 0)" "")))
+    (kit-module "crc" "crc8_frame" "Crc8FrameExtracted" "crc8-byte,crc8-hdr24,frame-pack-hdr,frame-verify-hdr,replay-window-accept"
+      (crc-rows)
+      (list (vec "crc_same_test" "extracted_crc8_detects_any_byte_corruption" "(fx= (fxand c 128) 0)" "(fx< (fxand c 128) 128)" "")))
+    (kit-module "power" "power_budget" "PowerBudgetExtracted" "power-clamp,power-ewma-step,power-duty-limit,power-budget-admit"
+      (power-rows)
+      ;; At 85 C the ramp is already zero, so a cutoff at 86 C changes the source but no result.
+      (list (vec "power_same_cutoff" "extracted_power_duty_universal_safety_and_monotone" "(fx>= temp-c 85)" "(fx>= temp-c 86)"
+                 "congrArg intOf (h.1 85 0 (by decide) (by decide) (by decide) (by decide) (by decide))" "power_duty_limit_eq_spec"
+                 (cutoff-holds))))))
+
+;; Attack the shared gate in a child with the same options; returns its exit code.
+(def- attack-gate ((args (list str))) -> i64 (!io !fs !exec !try)
+  (let ((r (sh/exec-timeout 1800 nil (append (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify" "--lib-dir" "tests/alien_s"
+                                                   "tests/alien_s/lean_extract_mutants_test.aln") args) "")))
+    (print (s/rstrip-nl (at r 1)))
+    (if (fx= (at r 0) 0) nil (print-err (s/rstrip-nl (at r 2))))
+    (at r 0)))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (g/run-owned "interlock-mutants" 5400
+      (lambda () -> i64
+        (let ((rc (if (member "--only" args) 0 (attack-gate args))))
+          (if (fx= rc 0) (lx/run-family "interlock" (kit-proof) (kit-modules) args) rc))))))

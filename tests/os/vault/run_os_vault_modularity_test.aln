@@ -10,6 +10,8 @@
 ;;;      closed on any unresolved, unreadable, unparseable or undeclared module; scratch-tree self-tests prove it.
 ;;;   3. tests/crypto/crypto_footgun_audit.aln passes across all lib/os/vault_*.aln (CRYPTO_HITS = 0).
 ;;;   4. Zero edits in bench/verify/os/ or crypto-owned paths relative to origin/main (when vault diff).
+;;;   5. The lock order is one-way in the import graph: kernel vault authority never reaches the user-space store,
+;;;      and the vault lease and media session authorities never reach each other.
 ;;; Specification: docs/ALIEN-OS-VAULT-DESIGN.md Sections 1.1, 2.2, 2.3, 9.
 
 (import sh :as sh)
@@ -249,6 +251,43 @@
            (b2 (chk b1 (fx= (at rc 0) 0) (cat p " --caps none"))))
       (check-caps-modules-loop (cdr ms) b2))))
 
+;; Closure of library module entry, or the reason why it is incomplete or reaches a module named forb*.
+(def- lib-closure ((entry str) (forb str)) -> (res/Result (map str str) str) (!fs-ro !try)
+  (audit "." (cat "lib/os/" entry ".aln") forb))
+
+;; True iff the closure of entry is complete and holds every module of want.
+(def- reaches-all-p ((entry str) (want (list str))) -> bool (!fs-ro !try)
+  (match (lib-closure entry "os.no_such_package")
+    ((res/Err _) nil)
+    ((res/Ok via) (has-all-p via want))))
+
+;; True iff every name in want is a key of via.
+(def- has-all-p ((via (map str str)) (want (list str))) -> bool
+  (or (null want) (and (has via (car want)) (has-all-p via (cdr want)))))
+
+;; Check that no module of entries reaches a module whose name starts with one of forbs.
+(def- check-unreachable (b (entries (list str)) (forbs (list str)) (all (list str))) -> (pair i64 i64) (!io !fs-ro !try)
+  (cond
+    ((null entries) b)
+    ((null forbs) (check-unreachable b (cdr entries) all all))
+    (t (let* ((err (match (lib-closure (car entries) (car forbs)) ((res/Err e) e) ((res/Ok _) "")))
+              (what (cat "lock order: os." (car entries) " cannot reach " (car forbs) "*")))
+         (check-unreachable (chk b (equal err "") (if (equal err "") what (cat what ": " err))) entries (cdr forbs) all)))))
+
+;; Lock order over the shipped import graph. A kernel transition can only take the store lock, or a peer authority's
+;; lock, by calling into that module, so a module it cannot reach is a lock it cannot take. The first row proves that the
+;; walk sees the edges that do exist.
+(def- check-lock-order (b) -> (pair i64 i64) (!io !fs-ro !try)
+  (let* ((stores (list "os.vault_store" "os.vault_broker" "os.vault_sync" "os.vault_pq_sync"))
+         (lease (append stores (list "os.media"))) (other (list "os.vault" "os.media")) (media (list "os.vault"))
+         (b1 (chk b (and (reaches-all-p "vault_lease" (list "os.consent"))
+                         (reaches-all-p "vault_broker" (list "os.vault_lease" "os.vault_store"))
+                         (reaches-all-p "media_ops" (list "os.media_session" "os.media_sm")))
+                  "lock order: walk sees the broker, lease, consent and media edges that do exist"))
+         (b2 (check-unreachable b1 (list "vault_lease") lease lease))
+         (b3 (check-unreachable b2 (list "consent") other other)))
+    (check-unreachable b3 (list "media" "media_ops" "media_session") media media)))
+
 ;; CLI entry point for tests/os/vault/run_os_vault_modularity_test.aln.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((b0 (cons 0 0))
@@ -311,8 +350,9 @@
          ;; Verify zero legacy lib/exp files exist.
          (re (sh/exec-cmd (list "sh" "-c" "test ! -d lib/exp && echo OK") ""))
          (b12 (chk b11 (fx= (at re 0) 0) "LIB_EXP_FILES = 0"))
-         (pass (car b12))
-         (fail (cdr b12)))
+         (b13 (check-lock-order b12))
+         (pass (car b13))
+         (fail (cdr b13)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_modularity_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))

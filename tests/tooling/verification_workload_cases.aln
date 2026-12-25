@@ -1,0 +1,134 @@
+;;; tests/tooling/verification_workload_cases.aln -- Checks appended to bench/verify/verif_targets.aln and compiled with it
+;;; by verification_workload_test.aln. Expected results come from ordinary arithmetic, literal lists and a position count,
+;;; never from the functions under test. wl-main prints "ok <checks>" or the label of the first failure.
+
+;; A constant expression.
+(def wl-n (n) (list 'const n))
+
+;; Record one check: st is a count, or the label of the first failure.
+(def wl-chk (st ok lbl) (cond ((not (numberp st)) st) (ok (+ st 1)) (t lbl)))
+
+;; Values around 0, the 61-bit fixnum edge and the signed 64-bit edge.
+(def wl-vals () (list 0 1 -1 7 1152921504606846975 -1152921504606846976 9223372036854775807 -9223372036854775808))
+
+;; Both rewrites against direct arithmetic for one triple.
+(def wl-triple (st a b c)
+  (let* ((sum (list 'add (list 'mul (wl-n a) (wl-n b)) (list 'mul (wl-n a) (wl-n c))))
+         (dif (list 'sub (list 'add (wl-n a) (wl-n b)) (wl-n b)))
+         (f (opt-factor sum))
+         (g (opt-cancel dif))
+         (lbl (str (list a b c)))
+         (s1 (wl-chk st (equal f (list 'mul (wl-n a) (list 'add (wl-n b) (wl-n c)))) (cat "factor shape " lbl)))
+         (s2 (wl-chk s1 (and (= (eval-arith sum nil) (+ (* a b) (* a c))) (= (eval-arith f nil) (* a (+ b c))))
+                     (cat "factor value " lbl)))
+         (s3 (wl-chk s2 (equal g (wl-n a)) (cat "cancel shape " lbl))))
+    (wl-chk s3 (and (= (eval-arith dif nil) a) (= (eval-arith (list 'sub (wl-n a) (wl-n b)) nil) (- a b)))
+            (cat "cancel value " lbl))))
+
+;; Every triple over wl-vals.
+(def wl-loop-c (st a b cs) (if (null cs) st (wl-loop-c (wl-triple st a b (car cs)) a b (cdr cs))))
+;; Every second and third value for one first value.
+(def wl-loop-b (st a bs) (if (null bs) st (wl-loop-b (wl-loop-c st a (car bs) (wl-vals)) a (cdr bs))))
+;; Every first value.
+(def wl-loop-a (st xs) (if (null xs) st (wl-loop-a (wl-loop-b st (car xs) (wl-vals)) (cdr xs))))
+
+;; Literal answers where signed 64-bit C overflows, then rewrites that must not fire.
+(def wl-arith (st)
+  (let* ((mx (wl-n 9223372036854775807))
+         (mn (wl-n -9223372036854775808))
+         (s1 (wl-chk st (equal (str (eval-arith (list 'add mx (wl-n 1)) nil)) "9223372036854775808") "max + 1"))
+         (s2 (wl-chk s1 (equal (str (eval-arith (list 'sub mn (wl-n 1)) nil)) "-9223372036854775809") "min - 1"))
+         (s3 (wl-chk s2 (equal (str (eval-arith (list 'mul mn (wl-n -1)) nil)) "9223372036854775808") "min * -1"))
+         (s4 (wl-chk s3 (equal (str (eval-arith (list 'mul mx mx) nil)) "85070591730234615847396907784232501249") "max * max"))
+         (e1 (list 'add (list 'mul '(var a) '(var b)) (list 'mul '(var c) '(var d))))
+         (e2 (list 'sub (list 'add '(var a) '(var b)) '(var a)))
+         (e3 (list 'sub (list 'mul '(var a) '(var b)) '(var b)))
+         ;; a*b + c*b shares the second factor, which this rewrite must not take for the first.
+         (e0 (list 'add (list 'mul '(var a) '(var b)) (list 'mul '(var c) '(var b))))
+         (s5 (wl-chk s4 (and (equal (opt-factor e0) e0) (equal (opt-factor e1) e1) (equal (opt-factor e2) e2) (equal (opt-factor 7) 7)) "factor fired"))
+         (s6 (wl-chk s5 (and (equal (opt-cancel e2) e2) (equal (opt-cancel e3) e3) (equal (opt-cancel e1) e1)) "cancel fired"))
+         (e4 (list 'add '(var a) (list 'mul '(var a) '(var b))))
+         (e5 (list 'add (list 'mul '(var a) '(var b)) '(var a)))
+         (s7 (wl-chk s6 (and (equal (opt-factor e4) e4) (equal (opt-factor e5) e5) (equal (opt-cancel 7) 7)) "rewrite of another shape"))
+         (env (env-put (env-put (map) 'a 6) 'b 7))
+         (s8 (wl-chk s7 (= (eval-arith '(sub (mul (var a) (var b)) (const 2)) env) 40) "variables"))
+         (s9 (wl-chk s8 (and (equal (eval-arith 5 nil) 5) (equal (eval-arith -3 env) -3) (equal (eval-arith 0 nil) 0)
+                             (equal (str (eval-arith (* 9223372036854775807 2) nil)) "18446744073709551614")) "bare number"))
+         (s10 (wl-chk s9 (and (equal (eval-arith '(add 2 (mul 3 4)) nil) 14) (equal (eval-arith '(sub (var a) 1) env) 5)) "bare operand")))
+    (wl-chk s10 (and (null (eval-arith 'a env)) (null (eval-arith nil env)) (null (eval-arith '(div 1 2) env)) (null (eval-arith '(var c) env)))
+            "no value")))
+
+;; Binding one key leaves the others, and the old environment, unchanged.
+(def wl-env (st)
+  (let* ((e0 (env-put (env-put (map) 'x 1) 'y 2))
+         (e1 (env-put e0 'x 9))
+         (e2 (env-put e1 'z 3))
+         (s1 (wl-chk st (and (= (env-get e1 'x) 9) (= (env-get e2 'x) 9) (= (env-get e2 'z) 3)) "env same key"))
+         (s2 (wl-chk s1 (and (= (env-get e1 'y) 2) (= (env-get e2 'y) 2)) "env other key"))
+         (s3 (wl-chk s2 (and (= (env-get e0 'x) 1) (null (env-get e0 'z)) (null (env-get e1 'z))) "env persistence")))
+    (wl-chk s3 (and (equal (env-put e0 5 1) e0) (null (env-get e0 5))) "env non-symbol key")))
+
+;; Number of forms below.
+(def wl-forms () 18)
+
+;; Expression form i with hole h in one evaluated position. Bodies and clauses put it first and later, in the first clause
+;; and in another one.
+(def wl-wrap (i h)
+  (cond
+    ((= i 0) h)
+    ((= i 1) (list 'f h))
+    ((= i 2) (list 'f 1 h 2))
+    ((= i 3) (list h 1))
+    ((= i 4) (list 'let (list (list 'v h)) 'v))
+    ((= i 5) (list 'let* (list '(u 1) (list 'v h)) 'v))
+    ((= i 6) (list 'let '((v 1)) 'v h))
+    ((= i 7) (list 'cond (list h 1)))
+    ((= i 8) (list 'cond '(a 1) (list t 2 h)))
+    ((= i 9) (list 'case h '(1 2)))
+    ((= i 10) (list 'case 'k '(1 2) (list 3 4 h)))
+    ((= i 11) (list 'if 'c 1 h))
+    ((= i 12) (list 'case 'k (list 1 h)))
+    ((= i 13) (list 'case 'k '(1 2) (list 'else h 3)))
+    ((= i 14) (list 'cond (list 'a h)))
+    ((= i 15) (list 'let '((v 1)) h))
+    ((= i 16) (list 'let (list (list 'v h) '(w 2)) 'v))
+    (t (list 'let* '((v 1)) h 'v))))
+
+;; A binding or assignment is rejected inside every pair of nested forms. Quoting it, or a plain call, is accepted.
+(def wl-pure-at (st i j)
+  (let* ((lbl (str (list i j)))
+         (s1 (wl-chk st (not (pure-audit-expr (wl-wrap i (wl-wrap j '(defvar q 1))))) (cat "defvar accepted at " lbl)))
+         (s2 (wl-chk s1 (not (pure-audit-expr (wl-wrap i (wl-wrap j '(setq q 1))))) (cat "setq accepted at " lbl)))
+         (s3 (wl-chk s2 (pure-audit-expr (wl-wrap i (wl-wrap j '(quote (setq q 1))))) (cat "quoted setq rejected at " lbl))))
+    (wl-chk s3 (pure-audit-expr (wl-wrap i (wl-wrap j '(g q 1)))) (cat "pure call rejected at " lbl))))
+
+;; Every pair of forms.
+(def wl-pure (st i j)
+  (cond ((= i (wl-forms)) st) ((= j (wl-forms)) (wl-pure st (+ i 1) 0)) (t (wl-pure (wl-pure-at st i j) i (+ j 1)))))
+
+;; Positions that hold data, not expressions: case labels, variable names and atoms.
+(def wl-data (st)
+  (let* ((s1 (wl-chk st (pure-audit-expr '(case k ((setq q) 1) ((defvar) 2))) "case labels audited"))
+         (s2 (wl-chk s1 (pure-audit-expr '(let ((setq 1) (defvar 2)) 3)) "variable names audited")))
+    (wl-chk s2 (and (pure-audit-expr 'setq) (pure-audit-expr nil) (pure-audit-expr 7) (pure-audit-expr '(f setq defvar))) "atom rejected")))
+
+;; Prepend n, n-1, ..., 1 to acc, giving an ascending list.
+(def wl-ascending (n acc) (if (= n 0) acc (wl-ascending (- n 1) (cons n acc))))
+
+;; True iff xs counts down from n to 1.
+(def wl-descending-p (xs n) (cond ((null xs) (= n 0)) ((= (car xs) n) (wl-descending-p (cdr xs) (- n 1))) (t nil)))
+
+;; Reversal of the empty, short and long lists, and the accumulator law.
+(def wl-rev (st)
+  (let* ((big (wl-ascending 200000 nil))
+         (s1 (wl-chk st (and (null (list-rev nil)) (equal (list-rev '(5)) '(5))) "reverse empty and single"))
+         (s2 (wl-chk s1 (equal (list-rev '(1 2 2 3)) '(3 2 2 1)) "reverse order"))
+         (s3 (wl-chk s2 (and (equal (list-rev-acc '(1 2) '(8 9)) '(2 1 8 9)) (equal (list-rev-acc nil '(8)) '(8))) "accumulator"))
+         (s4 (wl-chk s3 (wl-descending-p (list-rev big) 200000) "reverse 200000")))
+    (wl-chk s4 (and (= (length big) 200000) (= (car big) 1)) "reverse changed its input")))
+
+;; Run every group and print one result line.
+(def wl-main () !io
+  (let ((r (wl-rev (wl-data (wl-pure (wl-env (wl-arith (wl-loop-a 0 (wl-vals)))) 0 0)))))
+    (print (if (numberp r) (cat "ok " (str r)) (cat "bad " r)))
+    0))

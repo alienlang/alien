@@ -127,7 +127,7 @@ Declare one `PrivacyPolicy` per table stating field visibility (`VIS-PUBLIC`, `V
 3. **Startup Sink Leak Checks**: `mvc-privacy-audit-sink` fails closed if a public view, warehouse CDC projection, ML feature spec, or AI prompt asks for `private_notes` or `email`.
 4. **Durable, Crash-Resumable Erasure**: `privacy-begin-erasure-disk` commits `_privacy_erased_subjects` (table `65510`, immediate logical deny fence surviving restarts) and `_privacy_cleanup_journal` (table `65511`) atomically inside AlienDB, tracking per-sink acknowledgments (`SINK-SYNC`, `SINK-DW`, `SINK-ML`) and per-purpose consent revocations.
 5. **Free Machine-Checked Lean 4 Proofs**:
-   - `build/alien-lean` extracts the actual executable checker in `lib/privacy/policy.aln` into `PrivacyPolicyExtracted.lean`, and `PrivacySafety.lean` proves universal isolation theorems (`P1`-`P10`) directly on that extracted Alien code.
+   - `build/alien-lean` extracts the actual executable checker in `lib/privacy/policy.aln` into `PrivacyPolicyExtracted.lean`, and `PrivacySafety.lean` proves universal isolation theorems (`P1`-`P9` and `P11`) directly on that extracted Alien code. `P10` covers a separate erasure model.
    - `privacy-emit-lean-cert` generates concrete per-app theorems (such as `alienpic_photo_private_notes_only_owner`, `alienpic_photo_private_notes_blocks_non_owner`, and `alienpic_user_email_never_in_warehouse_or_ml_train`) checked by `make verify-mvc`.
 
 See the **[Verified Privacy Guide](privacy.md)** for full details and honest scope boundaries (we intentionally omit differential privacy and hermetic OS isolation to keep adoption effortless).

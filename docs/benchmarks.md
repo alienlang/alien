@@ -1903,7 +1903,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     `13.5 KB` `.wasm`, 60x smaller), `W5` stereo Freeverb (`5.5 KB` `.wasm`), `binaural_hrtf` (`17.6 KB`
     `.wasm`), `pitch_shift` (`23.6 KB` `.wasm`, `0.00e+00` unity err, `>85 dB` purity, exact `L+R==0`),
     `multiband_comp3` (`11.1 KB` `.wasm`, `0.0002 dB` flat), and `W10a` music chain **37.19 / 49.08 us**.
-  - **Voice DSP vs WebRTC `1.3` (`100%` 6,400-frame VAD parity, `92.4-134.7 dB` NS SNR, `102.8-104.9 dB` AGC2 SNR, `50.84 dB` AEC ERLE / `37.38 dB` SI-SDR, 248 Lean 4 theorems, [Live DSP Studio](https://alienlang.github.io/alien/audio/), [Showcase GIF](assets/showcases/alien-audio-dsp-showcase.gif)):**
+  - **Voice DSP vs WebRTC `1.3` (`100%` 6,400-frame VAD parity, `92.4-134.7 dB` NS SNR, `102.8-104.9 dB` AGC2 SNR, `50.84 dB` AEC ERLE / `37.38 dB` SI-SDR, 251 Lean 4 theorems about kernel certificates and models, [Live DSP Studio](https://alienlang.github.io/alien/audio/), [Showcase GIF](assets/showcases/alien-audio-dsp-showcase.gif)):**
     - Freestanding C11 leads every compared WebRTC `1.3` `-O3` benchmark: `W9` AEC vs WebRTC AEC3 **9.19 vs
       78.85 us/10ms** (**8.58x** faster; direct x86-64 AVX2 **12.09 vs 80.54 us/10ms**, **6.66x** faster,
       `54.36 vs 29.51 dB` speech ERLE, `16.88 vs 10.23 dB` speech DT SI-SDR), `W7` VAD **0.99 vs 1.04 us**

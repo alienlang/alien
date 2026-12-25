@@ -1810,7 +1810,7 @@
                    " \ttest -f bench/verify/audio_rt/AdspWave345.lean; \\"
                    " \ttest -f bench/verify/audio_rt/AdspPhase2.lean; \\"
                    " \ttest -f bench/verify/audio_rt/AdspPhase3.lean; \\"
-                   " \tbuild/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean")))
+                   " \tMUTANT_JOBS=\"$(MUTANT_JOBS)\" build/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean")))
     (cond
       ((mk-has-recipeprefix-p lines)
        (progn (print-err "[FAIL] Makefile verify-audio-rt: .RECIPEPREFIX is forbidden (could hide overriding rules)") 1))

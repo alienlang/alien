@@ -839,6 +839,155 @@
            "store-busy: end-to-end browser blind auth keeps VaultStoreLock")
       b1 (car g1) lid1 bctx (list kp1 kp2 kp3 kp4 kp5) cid chal e-new rng)))
 
+;; 5. Lock Ordering: no kernel transition waits for the store lock, in any vault state
+;; ---------------------------------------------------------------------------
+
+;; True iff every lease is inactive and carries the revoked tombstone.
+(def- all-revoked-p ((ls (list vl/VaultAuthLease))) -> bool
+  (cond ((null ls) t)
+        ((not (and (fx= (vl/vaultauthlease-active (car ls)) 0) (fx= (vl/vaultauthlease-revoked (car ls)) 1))) nil)
+        (t (all-revoked-p (cdr ls)))))
+
+;; True iff no publish token is still PREPARED or holds a custody digest.
+(def- none-prepared-p ((ps (list vl/VaultPublishToken))) -> bool
+  (cond ((null ps) t)
+        ((or (fx= (vl/vaultpublishtoken-state (car ps)) (vl/PUB-PREPARED))
+             (not (equal (vl/vaultpublishtoken-custody-sha256 (car ps)) ""))) nil)
+        (t (none-prepared-p (cdr ps)))))
+
+;; Fence broker b, which holds the live session `sess`, with the store lock free or held. The fence must lock the kernel
+;; without touching the durable backend or releasing a lock that a stalled flush still holds. `sess` is a retained alias of
+;; the session, so its slot shows what the fence really did: an acknowledged wipe leaves it dead, and a timed-out one,
+;; which acknowledges nothing, leaves it live. Returns the fenced kernel, or nil after a violation.
+(def- fence-run ((b vb/VaultBroker) (sess vs/VaultUnlockedSession) (busy bool) (now-ms i64) (timeout bool)) -> (? vl/VaultKernel) !io
+  (let* ((k0 (vb/vaultbroker-kernel b)) (live0 (vs/vlt-store-session-slot-live-p sess))
+         (b0 (vb/vlt-b-set-store-busy (vb/make-vaultbroker k0 (vb/vaultbroker-backend b) sess nil t) busy))
+         (f (vb/vlt-b-lock-fence! b0 now-ms timeout))
+         (live1 (vs/vlt-store-session-slot-live-p sess))
+         (k1 (vb/vaultbroker-kernel f)))
+    (if (and live0 (eq live1 timeout) (equal (vb/vaultbroker-last-wipe-acked f) (not timeout))
+             (equal (vb/vaultbroker-store-busy f) busy)
+             (null (vb/vaultbroker-session f))
+             (equal (vb/vaultbroker-backend b) (vb/vaultbroker-backend f))
+             (fx= (vl/vaultkernel-vault-lock-state k1) (ui/VLT-LOCK-LOCKED))
+             (fx= (vl/vaultkernel-lock-ep k1) (fx+ (vl/vaultkernel-lock-ep k0) 1))
+             (fx= (vl/vaultkernel-broker-gen k1) (fx+ (vl/vaultkernel-broker-gen k0) (if timeout 1 0)))
+             (null (vl/vaultkernel-unlock-attempt k1))
+             (all-revoked-p (vl/vaultkernel-leases k1))
+             (none-prepared-p (vl/vaultkernel-pub-tokens k1)))
+      k1 nil)))
+
+;; Fence b with the store lock free and held, each time over its own live session; both must reach the same locked kernel.
+(def- fence-ignores-store-p ((b vb/VaultBroker) (free vs/VaultUnlockedSession) (held vs/VaultUnlockedSession) (now-ms i64) (timeout bool)) -> bool !io
+  (let ((k0 (fence-run b free nil now-ms timeout)) (k1 (fence-run b held t now-ms timeout)))
+    (and (not (null k0)) (not (null k1)) (equal k0 k1))))
+
+;; Reserve browser publication for lease lid at now-ms.
+(def- reserve-pw ((k vl/VaultKernel) (lid i64) (now-ms i64)) -> (res/Result (pair vl/VaultKernel vl/VaultPublishToken) str)
+  (vl/vlt-k-phase1-reserve-browser k lid 13 1 1 1 now-ms 10 0 1 1 1 1 1 1 1 1 0 1 1 1 1 1 0 0 0 0))
+
+;; Return the error code of a store mutation, or "" when it was admitted.
+(def- upd-code ((r (res/Result vb/VaultBroker (pair vb/VaultBroker abi/VaultCommittedErr)))) -> str
+  (match r ((res/Err p) (abi/vaultcommittederr-code (cdr p))) ((res/Ok _b) "")))
+
+;; True iff a rejected store mutation returned the caller's broker unchanged.
+(def- upd-kept-p ((r (res/Result vb/VaultBroker (pair vb/VaultBroker abi/VaultCommittedErr))) (b vb/VaultBroker)) -> bool
+  (match r ((res/Err p) (equal (vb/vaultbroker-kernel (car p)) (vb/vaultbroker-kernel b))) ((res/Ok _b) nil)))
+
+;; Interleave unlock, stalled flush, receipt burn, lease mint, publication and fence.
+(def- run-lock-order-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "av2-lock-order"))
+         (k0 (res/ok-val (vl/vlt-k-new 1 1 (mk-test-policy) (mk-live-gens))))
+         (b0 (res/ok-val (vb/vlt-b-init-new (vb/vlt-b-new k0 (vs/vlt-backend-empty))
+                                            "OrderPass#1" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (e-pw (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 1 0 0 1000
+                 0 0 0 0 0 0 0 0 0 "GitHub" "octocat" "https://github.com" "/session" "" "" "" "order-secret-1"))
+         (c1 (res/ok-val (vs/vlt-store-create-entry (vb/vaultbroker-backend b0) (req-sess b0) e-pw rng)))
+         ;; Entry 2 is not delegable, so create and update-meta need no receipt and only the store lock can stop them.
+         (e-own (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 1000
+                  0 0 0 0 0 0 0 0 0 "Mail" "me" "https://mail.example" "/login" "" "" "" "order-secret-2"))
+         (c2 (res/ok-val (vs/vlt-store-create-entry (cdr (car c1)) (cdr c1) e-own rng)))
+         (b1 (vb/make-vaultbroker (vb/vaultbroker-kernel b0) (cdr (car c2)) (cdr c2) nil t))
+         (tlv (res/ok-val (abi/vlt-encode-entry-tlv (cdr (res/ok-val (vs/vlt-store-open-entry (req-sess b1) 1))))))
+         (td (abi/vlt-target-digest 1 "https://github.com" "/session"))
+         ;; Consent ledger -> lease table: one receipt burns once and mints one lease.
+         (gl (res/ok-val (grant-lease b1 13 501 (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) (ui/VLT-AUTH-BROWSER-FORM)
+                                      1 1 td 26 2 0 (cr/sha256 "") "" 3 600000 (ui/VLT-SCOPE-15M) 10000)))
+         (lid (vl/vaultauthlease-lease-id (cdr gl)))
+         ;; Consent ledger -> burn token for an entry delete.
+         (gt (res/ok-val (grant-action-tok (car gl) 19 502 1 1 (ui/VLT-OP-DELETE) (cr/sha256 tlv) (cr/sha256 "") 80000)))
+         (tok (cdr gt))
+         (b2 (car gt))
+         ;; Lease table -> publication: a PREPARED token with bound custody, waiting for its final cut.
+         (kp (res/ok-val (reserve-pw (vb/vaultbroker-kernel b2) lid 81000)))
+         (pid (vl/vaultpublishtoken-pub-id (cdr kp)))
+         (sha (cr/sha256 "order-secret-1"))
+         (k3 (res/ok-val (vl/vlt-k-register-custody (car kp) pid sha)))
+         (staged (vl/make-vaultstagedpayload pid 1 1 1 sha "order-secret-1"))
+         (b3 (vb/make-vaultbroker k3 (vb/vaultbroker-backend b2) (vb/vaultbroker-session b2) nil t))
+         ;; Control: the same token publishes when no fence intervenes.
+         (t1 (chk t0 (res/ok-p (vl/vlt-k-phase3-publish-commit k3 pid 13 staged 81500 1 1 5 1 10 0 1))
+                  "lock order: consent -> lease -> publication chain completes without a fence"))
+         ;; A held store lock rejects every mutation before the receipt is spent.
+         (bh (vb/vlt-b-set-store-busy b3 t))
+         (r-cr (vb/vlt-b-ui-create bh 19 1 e-own 0 rng))
+         (r-me (vb/vlt-b-ui-update-meta bh 19 1 2 "x" 0 81600 rng))
+         (r-up (vb/vlt-b-ui-update-sensitive bh 19 1 1 e-pw tok rng))
+         (r-de (vb/vlt-b-ui-delete bh 19 1 1 tok rng))
+         (r-ro (vb/vlt-b-ui-rotate-passphrase! bh 19 1 "Other#2" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 tok 81600 rng))
+         (t2 (chk t1 (and (res/err-p r-cr) (res/err-p r-me)
+                          (equal (upd-code r-up) "ERR_STATE") (upd-kept-p r-up bh)
+                          (equal (upd-code r-de) "ERR_STATE") (upd-kept-p r-de bh)
+                          (equal (upd-code r-ro) "ERR_STATE") (upd-kept-p r-ro bh))
+                  "lock order: held store lock rejects create, meta, update, delete and rotate without burning the receipt"))
+         (t3 (chk t2 (and (equal (upd-code (vb/vlt-b-ui-delete b3 19 1 1 tok rng)) "")
+                          (res/ok-p (vb/vlt-b-ui-create b3 19 1 e-own 0 rng))
+                          (res/ok-p (vb/vlt-b-ui-update-meta b3 19 1 2 "x" 0 81600 rng)))
+                  "lock order: the same delete, create and meta update succeed once the store lock is free"))
+         ;; The fence during a stalled flush cancels publication and outlives both the flush and the next unlock.
+         (bf (vb/vlt-b-lock-fence! bh 82000 t))
+         (kf (vb/vaultbroker-kernel bf))
+         (pub-late (vl/vlt-k-phase3-publish-commit kf pid 13 staged 82100 1 1 5 1 10 0 1))
+         (t4 (chk t3 (and (vb/vaultbroker-store-busy bf) (res/err-p pub-late) (res/err-p (reserve-pw kf lid 82100))
+                          (res/err-p (vb/vlt-b-ui-reveal bf 19 1 1 tok 82100 82100 id-k)))
+                  "lock order: during a stalled flush the fence denies the lease, the publication and the reveal"))
+         (bu (res/ok-val (vb/vlt-b-unlock (vb/vlt-b-set-store-busy bf nil) "OrderPass#1" 90000 id-k rng)))
+         (ku (vb/vaultbroker-kernel bu))
+         (t5 (chk t4 (and (vl/vlt-k-unlocked-ok-p ku)
+                          (res/err-p (reserve-pw ku lid 90100))
+                          (res/err-p (vl/vlt-k-phase3-publish-commit ku pid 13 staged 90100 1 1 5 1 10 0 1))
+                          (equal (upd-code (vb/vlt-b-ui-delete bu 19 1 1 tok rng)) "ERR_STATE"))
+                  "lock order: lease, publication and burned receipt from before the fence stay dead after flush and unlock"))
+         ;; Sweep every vault state the fence can interrupt, with the store lock free and held, acked and timed out.
+         (anc0 (vs/vaultslotbackend-anchor (vb/vaultbroker-backend bf)))
+         (anc (if (null anc0) (vs/make-vaultstoreanchor 0 0 "") anc0))
+         (k-att (car (res/ok-val (vl/vlt-k-open-unlock-attempt kf 83000 11 (vs/vaultstoreanchor-vault-gen anc)
+                                                               (vs/vaultstoreanchor-img-sha256 anc)))))
+         (with-k (lambda ((k vl/VaultKernel)) -> vb/VaultBroker (vb/make-vaultbroker k (vb/vaultbroker-backend bf) nil nil t)))
+         (states (list b3 (with-k k0) (with-k (vl/vlt-k-enter-locking k3 82000)) bf (with-k k-att)))
+         (seen (list (ui/VLT-LOCK-UNLOCKED) (ui/VLT-LOCK-SEALED) (ui/VLT-LOCK-LOCKING) (ui/VLT-LOCK-LOCKED)
+                     (ui/VLT-LOCK-LOCKED))))
+    (run-fence-sweep t5 states seen (vb/vlt-b-set-store-busy bf nil) rng)))
+
+;; A new live session of the locked broker b, with a secret slot of its own.
+(def- fresh-session ((b vb/VaultBroker) (rng (fn (i64 str) (res/Result str str)))) -> vs/VaultUnlockedSession !io
+  (req-sess (res/ok-val (vb/vlt-b-unlock b "OrderPass#1" 90000 id-k rng))))
+
+;; Fence each state with a timed-out and with an acknowledged wipe. No two fences share a session, so none can pass on
+;; the wipe of another, and a session that no fence sees must stay live to the end.
+(def- run-fence-sweep ((t0 (pair i64 i64)) (bs (list vb/VaultBroker)) (want (list i64)) (locked vb/VaultBroker) (rng (fn (i64 str) (res/Result str str))))
+    -> (pair i64 i64) !io
+  (if (null bs) t0
+    (let* ((b (car bs))
+           (st (vl/vaultkernel-vault-lock-state (vb/vaultbroker-kernel b)))
+           (new (lambda () -> vs/VaultUnlockedSession (fresh-session locked rng)))
+           (spare (funcall new))
+           (late (fence-ignores-store-p b (funcall new) (funcall new) 95000 t))
+           (acked (fence-ignores-store-p b (funcall new) (funcall new) 95000 nil))
+           (t1 (chk t0 (and (fx= st (car want)) late acked (vs/vlt-store-session-slot-live-p spare))
+                    (cat "lock order: fence from vault state " (str st) " ignores the store lock and wipes its own session"))))
+      (run-fence-sweep t1 (cdr bs) (cdr want) locked rng))))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((t0 (cons 0 0))
          (t1 (run-confinement-and-fences t0))
@@ -846,8 +995,9 @@
          (t3 (run-blind-sinks-tests t2))
          (t4 (run-redteam-regressions t3))
          (t5 (run-store-busy-tests t4))
-         (pass (car t5))
-         (fail (cdr t5)))
+         (t6 (run-lock-order-tests t5))
+         (pass (car t6))
+         (fail (cdr t6)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_broker_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))

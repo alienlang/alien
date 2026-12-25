@@ -4,7 +4,7 @@ import PrivacyPolicyExtracted
   PrivacySafety.lean -- Formal Safety Proofs Directly Over Mechanically Extracted Alien Code
   (Init-only Lean 4.36.0, 0 sorry, 0 admit, 0 native_decide, 0 custom axioms).
 
-  Theorems P1-P9 are proved directly over the actual executable Alien functions in
+  Theorems P1-P9 and P11 are proved directly over the actual executable Alien functions in
   `lib/privacy/policy.aln`, mechanically extracted by `build/alien-lean` into
   `bench/verify/privacy/PrivacyPolicyExtracted.lean`:
     - P1: Owner-only (`vis = 2`) requires `viewer_id = owner_id` and `1 <= viewer_id <= 2^52 - 1`.
@@ -17,6 +17,7 @@ import PrivacyPolicyExtracted
     - P7: Deny-by-default & unconditional entry bounds per exact signature (including VIS-PUBLIC + rc=0).
     - P8: Role strictness (`vis = 4` requires valid viewer, `0 < req_roles <= 2^30-1`, all bits present).
     - P9: Projection non-leakage directly over the extracted `privacy_filter_field_pairs` function.
+    - P11: Exact decision tables for all three gates; P9c, P9d: exact rule lookup and projection steps.
     - P10: Abstract durable erasure & consent-withdrawal state-machine model theorem (explicitly
            scoped as a model theorem, distinct from extracted P1-P9).
 -/
@@ -69,6 +70,26 @@ abbrev fieldAllowed := privacy_policy_privacy_field_allowed_core_typed
 abbrev publicSinkAllowed := privacy_policy_privacy_public_sink_allowed_core_typed
 /-- Convenience alias for the extracted typed shared-export gate. -/
 abbrev sharedExportAllowed := privacy_policy_privacy_shared_export_allowed_core_typed
+
+/-- An authenticated principal: `1 <= id <= 2^52 - 1`. -/
+def ValidId (id : Int) : Prop := 1 <= id /\ id <= 4503599627370495
+
+/-- Viewers admitted by each visibility code: anyone, any principal, the owner, the owner or a full role holder, or a
+    full role holder. Every other code admits nobody. -/
+def VisAdmits (vis vid oid vroles rr : Int) : Prop :=
+  (0 <= vroles /\ vroles <= 1073741823) /\ (0 <= rr /\ rr <= 1073741823) /\
+  (vis = 0 \/ (vis = 1 /\ ValidId vid) \/ (vis = 2 /\ ValidId vid /\ vid = oid) \/
+    (vis = 3 /\ ValidId vid /\ (vid = oid \/ (0 < rr /\ aFxAndInt vroles rr = rr))) \/
+    (vis = 4 /\ ValidId vid /\ 0 < rr /\ aFxAndInt vroles rr = rr))
+
+/-- One purpose bit in 1, 2, 4, 8, 16, 32 that a six-bit purpose mask allows. -/
+def PurposeAdmits (ap purp : Int) : Prop :=
+  (0 <= ap /\ ap <= 63) /\ (purp = 1 \/ purp = 2 \/ purp = 4 \/ purp = 8 \/ purp = 16 \/ purp = 32) /\
+  aFxAndInt ap purp = purp
+
+/-- Consent is not required, the purpose is core or security, or the subject opted in to the purpose. -/
+def ConsentAdmits (rc cm purp : Int) : Prop :=
+  (0 <= cm /\ cm <= 63) /\ (rc = 0 \/ (rc = 1 /\ (purp = 1 \/ purp = 32 \/ aFxAndInt cm purp = purp)))
 
 /-- Helper: `valid_id_p_typed` on fix61 implies `1 <= id <= 4503599627370495`. -/
 private theorem valid_id_bounds {id : Int} (hf : inFix61 id)
@@ -259,8 +280,8 @@ theorem P4_restricted_vis_never_shared_export
 
 /-- P4b: Owner-only (`vis = 2`) NEVER passes `sharedExportAllowed` (AlienDW CDC, offline ML). -/
 theorem P4_owner_only_never_shared_export (ap rc purp cm : Int) :
-    sharedExportAllowed 2 ap rc purp cm = false :=
-  P4_restricted_vis_never_shared_export 2 ap rc purp cm (by unfold inFix61; omega) (by omega)
+    sharedExportAllowed 2 ap rc purp cm = false := by
+  exact P4_restricted_vis_never_shared_export 2 ap rc purp cm (by unfold inFix61; omega) (by omega)
 
 #print axioms P4_owner_only_never_shared_export
 
@@ -434,6 +455,73 @@ theorem P8_role_strictness
 #print axioms P8_role_strictness
 
 -- =============================================================================
+-- P11: Exact Decision Tables (Every Visibility Code, Purpose and Consent Case)
+-- =============================================================================
+
+/-- Helper: a Boolean conditional is true exactly when the taken branch is. -/
+private theorem dite_true_iff {c : Prop} [Decidable c] {x y : Bool} :
+    (if _h : c then x else y) = true <-> (c /\ x = true) \/ (Not c /\ y = true) := by
+  by_cases h : c <;> simp [h]
+
+/-- Helper: a negated Boolean is true exactly when the Boolean is not. -/
+private theorem bnot_true_iff {x : Bool} : (!x) = true <-> Not (x = true) := by cases x <;> simp
+
+/-- Helper: the extracted visibility decision is exactly `VisAdmits`. -/
+private theorem vis_exact {vis vid oid vroles rr : Int} (hvis : inFix61 vis) (hvid : inFix61 vid) (hoid : inFix61 oid)
+    (hvr : inFix61 vroles) (hrr : inFix61 rr) :
+    privacy_policy_privacy_vis_code_ok_typed vis vid oid vroles rr = true <-> VisAdmits vis vid oid vroles rr := by
+  unfold privacy_policy_privacy_vis_code_ok_typed VisAdmits ValidId
+  simp only [privacy_policy_privacy_valid_role_mask_p_typed, privacy_policy_privacy_valid_id_p_typed,
+    aFxWrap_eq_self hvis, aFxWrap_eq_self hvid, aFxWrap_eq_self hoid, aFxWrap_eq_self hvr, aFxWrap_eq_self hrr,
+    aFxWrap_aFxAndInt, wrap0, wrap1, wrap2, wrap3, wrap4, wrapRoleMax, wrapIdMax, dite_true_iff,
+    bnot_true_iff, Bool.and_eq_true, Bool.or_eq_true,
+    decide_eq_true_eq, Bool.false_eq_true, and_false, and_true, or_false, false_or]
+  omega
+
+/-- Helper: the extracted purpose decision is exactly `PurposeAdmits`. -/
+private theorem purpose_exact {ap purp : Int} (hap : inFix61 ap) (hpurp : inFix61 purp) :
+    privacy_policy_privacy_purpose_ok_typed ap purp = true <-> PurposeAdmits ap purp := by
+  unfold PurposeAdmits
+  simp only [privacy_policy_privacy_purpose_ok_typed, privacy_policy_privacy_valid_purp_mask_p_typed,
+    privacy_policy_privacy_single_purpose_p_typed, aFxWrap_eq_self hap, aFxWrap_eq_self hpurp, aFxWrap_aFxAndInt, wrap0,
+    wrap1, wrap2, wrap4, wrap8, wrap16, wrap32, wrap63, dite_true_iff, Bool.and_eq_true, Bool.or_eq_true,
+    decide_eq_true_eq, Bool.false_eq_true, and_false, or_false]
+  omega
+
+/-- Helper: for a valid purpose the extracted consent decision is exactly `ConsentAdmits`. -/
+private theorem consent_exact {rc cm purp : Int} (hrc : inFix61 rc) (hcm : inFix61 cm) (hpurp : inFix61 purp)
+    (hp : purp = 1 \/ purp = 2 \/ purp = 4 \/ purp = 8 \/ purp = 16 \/ purp = 32) :
+    privacy_policy_privacy_consent_ok_typed rc cm purp = true <-> ConsentAdmits rc cm purp := by
+  unfold privacy_policy_privacy_consent_ok_typed ConsentAdmits
+  simp only [privacy_policy_privacy_valid_purp_mask_p_typed, privacy_policy_privacy_single_purpose_p_typed,
+    aFxWrap_eq_self hrc, aFxWrap_eq_self hcm, aFxWrap_eq_self hpurp, aFxWrap_aFxAndInt, wrap0, wrap1, wrap2,
+    wrap4, wrap8, wrap16, wrap32, wrap63, dite_true_iff, bnot_true_iff, Bool.and_eq_true,
+    Bool.or_eq_true, decide_eq_true_eq, Bool.false_eq_true, and_false, and_true, or_false, false_or]
+  omega
+
+/-- P11: The three extracted gates admit exactly the documented cases, so no code path admits more or less. This covers
+    the authenticated (`vis = 1`) and owner-or-role (`vis = 3`) codes, which P1-P8 leave open. -/
+theorem P11_decisions_exact
+    (vis ap rr rc vid oid vroles purp cm : Int)
+    (hvis : inFix61 vis) (hap : inFix61 ap) (hrr : inFix61 rr) (hrc : inFix61 rc) (hvid : inFix61 vid)
+    (hoid : inFix61 oid) (hvr : inFix61 vroles) (hpurp : inFix61 purp) (hcm : inFix61 cm) :
+    (fieldAllowed vis ap rr rc vid oid vroles purp cm = true <->
+      VisAdmits vis vid oid vroles rr /\ PurposeAdmits ap purp /\ ConsentAdmits rc cm purp) /\
+    (publicSinkAllowed vis ap rc purp cm = true <-> vis = 0 /\ PurposeAdmits ap purp /\ ConsentAdmits rc cm purp) /\
+    (sharedExportAllowed vis ap rc purp cm = true <->
+      (vis = 0 \/ vis = 1) /\ PurposeAdmits ap purp /\ ConsentAdmits rc cm purp) := by
+  have hv := vis_exact hvis hvid hoid hvr hrr
+  have hp := purpose_exact hap hpurp
+  have hc := fun h : PurposeAdmits ap purp => consent_exact hrc hcm hpurp h.2.1
+  unfold fieldAllowed publicSinkAllowed sharedExportAllowed privacy_policy_privacy_field_allowed_core_typed
+    privacy_policy_privacy_public_sink_allowed_core_typed privacy_policy_privacy_shared_export_allowed_core_typed
+  rw [aFxWrap_eq_self hvis, wrap0, wrap1]
+  refine .intro ?_ (.intro ?_ ?_)
+  all_goals (split <;> (try split) <;> simp_all)
+
+#print axioms P11_decisions_exact
+
+-- =============================================================================
 -- Certificate Instantiation Helpers (Used by Auto-Emitted Per-App Lean Certs)
 -- =============================================================================
 
@@ -537,6 +625,36 @@ theorem P9_projection_soundness [AValModel]
 
 #print axioms P9_projection_soundness
 
+/-- P9d (Exact Projection Step): the extracted projection keeps the head pair exactly when the rule lookup admits its
+    key, keeps the order of the rest, and maps the empty list to itself. -/
+theorem P9d_projection_step_exact [AValModel]
+    (fuel : Nat) (rules kv tl vid oid vroles purp cm : AVal)
+    (hr : aIsList rules = true) (hp : aProperList tl)
+    (h1 : aIn61 vid = true) (h2 : aIn61 oid = true) (h3 : aIn61 vroles = true)
+    (h4 : aIn61 purp = true) (h5 : aIn61 cm = true) :
+    privacy_policy_privacy_filter_field_pairs (fuel + 1) rules AVal.nil vid oid vroles purp cm = AVal.nil /\
+    privacy_policy_privacy_filter_field_pairs (fuel + 1) rules (AVal.pair kv tl) vid oid vroles purp cm =
+      if aTruth (privacy_policy_rule_enc_allows_key fuel rules (aCar kv) vid oid vroles purp cm) then
+        AVal.pair kv (privacy_policy_privacy_filter_field_pairs fuel rules tl vid oid vroles purp cm)
+      else privacy_policy_privacy_filter_field_pairs fuel rules tl vid oid vroles purp cm := by
+  have hrest := filter_pairs_isList fuel rules tl vid oid vroles purp cm hr hp h1 h2 h3 h4 h5
+  have hn : aTruth AVal.nil = false := rfl
+  refine .intro ?_ ?_
+  . rw [privacy_policy_privacy_filter_field_pairs.eq_def]
+    have hl : aIsList AVal.nil = true := rfl
+    simp only [hr, hl, h1, h2, h3, h4, h5, aGuardTy, aGuard, aNull, aTruth, reduceIte]
+  . rw [privacy_policy_privacy_filter_field_pairs.eq_def]
+    have hl : aIsList (AVal.pair kv tl) = true := rfl
+    have hcar : aCar (AVal.pair kv tl) = kv := rfl
+    have hcdr : aCdr (AVal.pair kv tl) = tl := rfl
+    simp only [hr, hl, hcar, hcdr, h1, h2, h3, h4, h5, aGuardTy, aGuard, aNull, hn, Bool.false_eq_true, reduceIte]
+    by_cases ha : aTruth (privacy_policy_rule_enc_allows_key fuel rules (aCar kv) vid oid vroles purp cm) = true
+    . simp only [ha, aCons, reduceIte]
+      rfl
+    . simp only [ha, hrest, Bool.false_eq_true, reduceIte]
+
+#print axioms P9d_projection_step_exact
+
 /-- Helper: `inFix61 x` directly implies `aIn61 (AVal.int x) = true`. -/
 private theorem inFix61_aIn61 {x : Int} (h : inFix61 x) : aIn61 (AVal.int x) = true := by
   simp only [aIn61, decide_eq_true_eq]; exact h
@@ -595,6 +713,42 @@ theorem P9b_rule_enc_owner_only_requires_owner [AValModel]
 
 #print axioms P9b_rule_enc_owner_only_requires_owner
 
+/-- P9c (Exact Rule Lookup, Deny by Default): the extracted lookup admits nothing from an empty rule list, evaluates the
+    head rule with its own four fields when its name matches, and otherwise only continues with the remaining rules. -/
+theorem P9c_rule_lookup_exact [AValModel]
+    (fuel : Nat) (j k : List UInt8) (vis ap rr rc vid oid vroles purp cm : Int) (rest : AVal)
+    (hvid : inFix61 vid) (hoid : inFix61 oid) (hvr : inFix61 vroles) (hpurp : inFix61 purp) (hcm : inFix61 cm) :
+    aTruth (privacy_policy_rule_enc_allows_key fuel AVal.nil (AVal.str k)
+      (AVal.int vid) (AVal.int oid) (AVal.int vroles) (AVal.int purp) (AVal.int cm)) = false /\
+    privacy_policy_rule_enc_allows_key (fuel + 1)
+      (AVal.pair (AVal.pair (AVal.str j)
+        (AVal.pair (AVal.int vis) (AVal.pair (AVal.int ap) (AVal.pair (AVal.int rr) (AVal.int rc))))) rest)
+      (AVal.str k) (AVal.int vid) (AVal.int oid) (AVal.int vroles) (AVal.int purp) (AVal.int cm) =
+      if j = k then
+        privacy_policy_privacy_field_allowed_core (AVal.int vis) (AVal.int ap) (AVal.int rr) (AVal.int rc)
+          (AVal.int vid) (AVal.int oid) (AVal.int vroles) (AVal.int purp) (AVal.int cm)
+      else
+        privacy_policy_rule_enc_allows_key fuel rest (AVal.str k)
+          (AVal.int vid) (AVal.int oid) (AVal.int vroles) (AVal.int purp) (AVal.int cm) := by
+  have h1 := inFix61_aIn61 hvid; have h2 := inFix61_aIn61 hoid; have h3 := inFix61_aIn61 hvr
+  have h4 := inFix61_aIn61 hpurp; have h5 := inFix61_aIn61 hcm
+  refine .intro ?_ ?_
+  . cases fuel with
+    | zero => rfl
+    | succ f =>
+      unfold privacy_policy_rule_enc_allows_key
+      simp only [aIsList, aIsStr, h1, h2, h3, h4, h5, aGuardTy, aGuard, aNull, aTruth, reduceIte]
+  . rw [privacy_policy_rule_enc_allows_key.eq_def]
+    simp only [aIsList, aIsStr, h1, h2, h3, h4, h5, aGuardTy, aGuard, aNull, aCar, aCdr, reduceIte]
+    have hn : aTruth AVal.nil = false := rfl
+    by_cases hjk : j = k
+    . have he : aTruth (aEqual (AVal.str j) (AVal.str k)) = true := by simp [aEqual, aValEq, aTruth, aTrue, hjk]
+      simp only [hn, he, Bool.false_eq_true, reduceIte]
+      rw [show (if j = k then _ else _) = _ from ite_eq_left hjk]
+    . have he : aTruth (aEqual (AVal.str j) (AVal.str k)) = false := by simp [aEqual, aValEq, aTruth, hjk]
+      simp only [hn, he, hjk, Bool.false_eq_true, reduceIte]
+
+#print axioms P9c_rule_lookup_exact
 
 -- =============================================================================
 -- P10: Abstract Durable Erasure & Consent-Withdrawal State-Machine Model

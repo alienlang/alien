@@ -89,19 +89,50 @@ private theorem checkBound_imp (d n : Nat) (hn : n ≤ 2 ^ d) (p : Nat → Bool)
   have h1 := checkPow2_imp d 0 _ h i (Nat.zero_le i) (by omega); simpa [hi] using h1
 
 /-- 1. Extracted `interlock-step` matches the formal `InterlockFsm.step` specification bit-for-bit
-       across all 32 packed states and all 9 actions (288/288 transitions). -/
+       across all 32 packed states and all 9 actions (288/288 transitions), and every other fixnum action code
+       fails safe: it only stops the sensor and revokes consent. -/
 theorem extracted_interlock_matches_spec :
-    ∀ st : Fin 32, ∀ act : Fin 9,
+    (forall st : Fin 32, forall act : Fin 9,
       InterlockExtracted.interlock_step_typed (Int.ofNat st.val) (Int.ofNat act.val) =
       Int.ofNat (InterlockFsm.packState
-        (InterlockFsm.step (InterlockFsm.unpackState st.val) (InterlockFsm.actionOfNat act.val))) := by decide
+        (InterlockFsm.step (InterlockFsm.unpackState st.val) (InterlockFsm.actionOfNat act.val)))) /\
+    (forall st : Fin 32, forall act : Int, -(2 ^ 60) <= act -> act < 2 ^ 60 -> (act < 0 \/ 8 < act) ->
+      InterlockExtracted.interlock_step_typed (Int.ofNat st.val) act =
+      Int.ofNat (InterlockFsm.packState
+        { InterlockFsm.unpackState st.val with sensorActive := false, consentToken := false })) := by
+  refine .intro (by decide) ?_
+  intro st act hlo hhi hbad
+  have lits : aFxWrap 0 = 0 /\ aFxWrap 1 = 1 /\ aFxWrap 2 = 2 /\ aFxWrap 3 = 3 /\ aFxWrap 4 = 4 /\ aFxWrap 5 = 5 /\
+      aFxWrap 6 = 6 /\ aFxWrap 7 = 7 /\ aFxWrap 8 = 8 := by decide
+  have w1 := lits.2.1
+  have w2 := lits.2.2.1
+  have w3 := lits.2.2.2.1
+  have w4 := lits.2.2.2.2.1
+  have w5 := lits.2.2.2.2.2.1
+  have w6 := lits.2.2.2.2.2.2.1
+  have w7 := lits.2.2.2.2.2.2.2.1
+  have w8 := lits.2.2.2.2.2.2.2.2
+  unfold InterlockExtracted.interlock_step_typed
+  simp only [fxWrap_small act hlo hhi, lits.1, w1, w2, w3, w4, w5, w6, w7, w8, show Not (act = 0) by omega,
+    show Not (act = 1) by omega, show Not (act = 2) by omega, show Not (act = 3) by omega, show Not (act = 4) by omega,
+    show Not (act = 5) by omega, show Not (act = 6) by omega, show Not (act = 7) by omega, show Not (act = 8) by omega,
+    reduceDIte]
+  clear hbad hhi hlo act
+  revert st
+  decide
 
-/-- 2. Extracted `interlock-step` preserves extracted `interlock-is-safe` across all 288 transitions. -/
+/-- 2. Extracted `interlock-is-safe` decides exactly `InterlockFsm.safeInv` on all 32 packed states, and extracted
+       `interlock-step` preserves it across all 288 transitions. A state outside it reads `0`, never another value. -/
 theorem extracted_interlock_preserves_safe_inv :
-    ∀ st : Fin 32, ∀ act : Fin 9,
-      InterlockExtracted.interlock_is_safe_typed (Int.ofNat st.val) = 1 →
+    (forall st : Fin 32, InterlockExtracted.interlock_is_safe_typed (Int.ofNat st.val) = 1 <->
+      InterlockFsm.safeInv (InterlockFsm.unpackState st.val)) /\
+    (forall st : Fin 32, forall act : Fin 9,
+      InterlockExtracted.interlock_is_safe_typed (Int.ofNat st.val) = 1 ->
       InterlockExtracted.interlock_is_safe_typed
-        (InterlockExtracted.interlock_step_typed (Int.ofNat st.val) (Int.ofNat act.val)) = 1 := by
+        (InterlockExtracted.interlock_step_typed (Int.ofNat st.val) (Int.ofNat act.val)) = 1) /\
+    (forall st : Fin 32, InterlockExtracted.interlock_is_safe_typed (Int.ofNat st.val) = 0 \/
+      InterlockExtracted.interlock_is_safe_typed (Int.ofNat st.val) = 1) := by
+  refine .intro (by unfold InterlockFsm.safeInv; decide) (.intro ?_ (by decide))
   have h : checkBound 5 32 (fun s =>
       checkBound 4 9 (fun a =>
         !(InterlockExtracted.interlock_is_safe_typed (Int.ofNat s) == 1) ||
@@ -202,12 +233,19 @@ private theorem crc8_bit_iter_inj :
       rw [h1] at eq1
       exact crc8_bit_inj a b ha hb (eq1.trans eq2.symm)
 
+/-- Helper: the published CRC-8/SMBUS check value, on its own so that a wrong value fails here at once. -/
+private theorem crc8_check_value :
+    [49, 50, 51, 52, 53, 54, 55, 56, 57].foldl Crc8FrameExtracted.crc8_byte_typed 0 = 244 := by decide +kernel
+
 /-- 6. Single-byte CRC-8/SMBUS (`poly = 0x07`) injectivity: distinct bytes in `0..255` always
-       produce distinct CRC-8 outputs from init `0`. -/
+       produce distinct CRC-8 outputs from init `0`. The published CRC-8/SMBUS check value (`0xF4` for the ASCII bytes
+       `123456789`) pins the polynomial, the initial value, the bit order and the use of the running CRC. -/
 theorem extracted_crc8_detects_any_byte_corruption :
-    ∀ a b : Fin 256, a ≠ b →
-      Crc8FrameExtracted.crc8_byte_typed 0 (Int.ofNat a.val) ≠
-      Crc8FrameExtracted.crc8_byte_typed 0 (Int.ofNat b.val) := by
+    (forall a b : Fin 256, Not (a = b) ->
+      Not (Crc8FrameExtracted.crc8_byte_typed 0 (Int.ofNat a.val) =
+        Crc8FrameExtracted.crc8_byte_typed 0 (Int.ofNat b.val))) /\
+    [49, 50, 51, 52, 53, 54, 55, 56, 57].foldl Crc8FrameExtracted.crc8_byte_typed 0 = 244 := by
+  refine .intro ?_ crc8_check_value
   intro a b hne heq
   have hxor0 : ∀ x : Nat, x < 256 →
       aFxXorInt (aFxAndInt 0 255) (aFxAndInt (Int.ofNat x) 255) = Int.ofNat x := by
@@ -216,7 +254,9 @@ theorem extracted_crc8_detects_any_byte_corruption :
       decide
     intro x hx; simpa [beq_iff_eq] using checkBound_imp 8 256 (by omega) _ h x hx
   simp only [Crc8FrameExtracted.crc8_byte_typed, hxor0 a.val a.isLt, hxor0 b.val b.isLt] at heq
-  have h8 := crc8_bit_iter_inj 8 a.val b.val a.isLt b.isLt heq; exact hne (Fin.ext h8)
+  have h8 := crc8_bit_iter_inj 8 a.val b.val a.isLt b.isLt
+  simp only [Nat.repeat] at h8
+  exact hne (Fin.ext (by with_reducible exact h8 heq))
 
 /-- Helper: `aFxWrap (Int.ofNat n) = Int.ofNat n` for `n < 2^60`. -/
 private theorem fxWrap_ofNat (n : Nat) (hn : n < 2 ^ 60) :
@@ -357,11 +397,40 @@ private theorem pack4_unpack_bytes (b0 b1 b2 b3 : Nat) (h0 : b0 < 256) (h1 : b1 
   . rw [h16, fxShr_u32 _ 16 hlt (by omega), fxAnd_u32_255 _ (Nat.lt_of_le_of_lt (Nat.shiftRight_le _ 16) hlt), hb2e]
   . rw [h24, fxShr_u32 _ 24 hlt (by omega), fxAnd_u32_255 _ (Nat.lt_of_le_of_lt (Nat.shiftRight_le _ 24) hlt), hb3e]
 
+/-- Helper: extracted `frame-verify-hdr` compares the top byte with the CRC of the other three, on every word. -/
+private theorem frame_verify_exact (w : Int) : Crc8FrameExtracted.frame_verify_hdr_typed w =
+    if aFxAndInt (aFxShrInt w 24) 255 = Crc8FrameExtracted.crc8_byte_typed (Crc8FrameExtracted.crc8_byte_typed
+      (Crc8FrameExtracted.crc8_byte_typed 0 (aFxAndInt w 255)) (aFxAndInt (aFxShrInt w 8) 255))
+      (aFxAndInt (aFxShrInt w 16) 255) then 1 else 0 := by
+  have got := fxAnd_255_lt256 (aFxShrInt w 24)
+  have want := crc8_byte_lt256 (Crc8FrameExtracted.crc8_byte_typed
+    (Crc8FrameExtracted.crc8_byte_typed 0 (aFxAndInt w 255)) (aFxAndInt (aFxShrInt w 8) 255))
+    (aFxAndInt (aFxShrInt w 16) 255)
+  cases got with
+  | intro g hg =>
+    cases want with
+    | intro c hc =>
+      unfold Crc8FrameExtracted.frame_verify_hdr_typed Crc8FrameExtracted.crc8_hdr24_typed
+      dsimp only
+      rw [hg.2, hc.2, fxWrap_ofNat g (by omega), fxWrap_ofNat c (by omega), dite_eq_ite]
+
 /-- 7. Universal frame header roundtrip: for EVERY `(msg_type, seq, plen)` across all `2^24` headers,
-       packing via extracted `frame-pack-hdr` and verifying via extracted `frame-verify-hdr` returns `1`. -/
+       packing via extracted `frame-pack-hdr` and verifying via extracted `frame-verify-hdr` returns `1`. The packed
+       bytes are, from bit 0 up, `msg_type`, `seq`, `plen` and the CRC-8 of those three bytes in that order from `0`.
+       For every word, valid or not, verification returns `1` when its top byte is that CRC and `0` otherwise. -/
 theorem extracted_frame_hdr_universal_roundtrip (mt seq plen : Int) :
-    Crc8FrameExtracted.frame_verify_hdr_typed
-      (Crc8FrameExtracted.frame_pack_hdr_typed mt seq plen) = 1 := by
+    let hdr := Crc8FrameExtracted.frame_pack_hdr_typed mt seq plen
+    let crc := Crc8FrameExtracted.crc8_byte_typed
+    Crc8FrameExtracted.frame_verify_hdr_typed hdr = 1 /\
+    aFxAndInt hdr 255 = aFxAndInt mt 255 /\
+    aFxAndInt (aFxShrInt hdr 8) 255 = aFxAndInt seq 255 /\
+    aFxAndInt (aFxShrInt hdr 16) 255 = aFxAndInt plen 255 /\
+    aFxAndInt (aFxShrInt hdr 24) 255 =
+      crc (crc (crc 0 (aFxAndInt mt 255)) (aFxAndInt seq 255)) (aFxAndInt plen 255) /\
+    (forall w : Int, Crc8FrameExtracted.frame_verify_hdr_typed w =
+      if aFxAndInt (aFxShrInt w 24) 255 = crc (crc (crc 0 (aFxAndInt w 255)) (aFxAndInt (aFxShrInt w 8) 255))
+        (aFxAndInt (aFxShrInt w 16) 255) then 1 else 0) := by
+  dsimp only
   obtain ⟨n0, hn0, eq0⟩ := fxAnd_255_lt256 mt
   obtain ⟨n1, hn1, eq1⟩ := fxAnd_255_lt256 seq
   obtain ⟨n2, hn2, eq2⟩ := fxAnd_255_lt256 plen
@@ -374,6 +443,8 @@ theorem extracted_frame_hdr_universal_roundtrip (mt seq plen : Int) :
     simp only [Crc8FrameExtracted.frame_pack_hdr_typed, Crc8FrameExtracted.crc8_hdr24_typed, eq0, eq1, eq2, eqc]
   rw [hpk]
   obtain ⟨u0, u1, u2, u3⟩ := pack4_unpack_bytes n0 n1 n2 nc hn0 hn1 hn2 hnc
+  refine .intro ?_ (.intro (by rw [u0, eq0]) (.intro (by rw [u1, eq1]) (.intro (by rw [u2, eq2])
+    (.intro (by rw [u3, eq0, eq1, eq2, eqc]) frame_verify_exact))))
   simp only [Crc8FrameExtracted.frame_verify_hdr_typed, Crc8FrameExtracted.crc8_hdr24_typed, u0, u1, u2, u3, eqc, ↓reduceDIte]
 
 /-- 8. Extracted anti-replay sliding window strictly fails closed (`0`) on negative inputs and
@@ -497,7 +568,8 @@ private theorem power_duty_limit_eq_spec
         61-bit signed fixnum domain (`-(2^60) ≤ temp_c, peak_mw < 2^60`):
         (a) hard fail-safe `0` cutoff whenever `temp_c ≥ 85` or `peak_mw ≥ 3000`,
         (b) output always in `[0, 1000]` with zero guard/overflow errors,
-        (c) monotonically non-increasing in both temperature and peak power. -/
+        (c) monotonically non-increasing in both temperature and peak power,
+        (d) exactly the smaller of the thermal and the peak-power derating ramps. -/
 theorem extracted_power_duty_universal_safety_and_monotone :
     (∀ temp_c peak_mw : Int,
       -(2 ^ 60) ≤ temp_c → temp_c < 2 ^ 60 → -(2 ^ 60) ≤ peak_mw → peak_mw < 2 ^ 60 →
@@ -513,8 +585,13 @@ theorem extracted_power_duty_universal_safety_and_monotone :
       ∃ d1 d2 : Int,
         PowerBudgetExtracted.power_duty_limit (AVal.int t1) (AVal.int p1) = AVal.int d1 ∧
         PowerBudgetExtracted.power_duty_limit (AVal.int t2) (AVal.int p2) = AVal.int d2 ∧
-        d2 ≤ d1) := by
-  refine .intro ?_ (.intro ?_ ?_)
+        d2 <= d1) /\
+    (forall temp_c peak_mw : Int,
+      -(2 ^ 60) <= temp_c -> temp_c < 2 ^ 60 -> -(2 ^ 60) <= peak_mw -> peak_mw < 2 ^ 60 ->
+      PowerBudgetExtracted.power_duty_limit (AVal.int temp_c) (AVal.int peak_mw) = AVal.int
+        (min (if 85 <= temp_c then 0 else if temp_c <= 55 then 1000 else (85 - temp_c) * 33)
+          (if 3000 <= peak_mw then 0 else if peak_mw <= 1000 then 1000 else (3000 - peak_mw) / 2))) := by
+  refine .intro ?_ (.intro ?_ (.intro ?_ ?_))
   · intro t p ht1 ht2 hp1 hp2 hcut
     rw [power_duty_limit_eq_spec t p (.intro ht1 ht2) (.intro hp1 hp2)]; unfold dutySpec; dsimp only
     rcases hcut with ht85 | hp3000
@@ -554,6 +631,13 @@ theorem extracted_power_duty_universal_safety_and_monotone :
       by_cases h1 : p1 >= 3000 <;> by_cases h2 : p2 >= 3000 <;>
       by_cases l1 : p1 <= 1000 <;> by_cases l2 : p2 <= 1000 <;> simp [h1, h2, l1, l2] <;> omega
     split <;> split <;> omega
+  . intro t p ht1 ht2 hp1 hp2
+    rw [power_duty_limit_eq_spec t p (.intro ht1 ht2) (.intro hp1 hp2)]
+    congr 1
+    unfold dutySpec
+    dsimp only [GE.ge]
+    rw [Int.min_def]
+    split <;> split <;> omega
 
 /-- 11. Extracted `power-budget-admit` is universally sound AND complete (`= 1 ↔ 0 ≤ used ∧ 0 ≤ req ∧ 0 ≤ cap ∧ used + req ≤ cap`)
         with zero overflow across the ENTIRE 61-bit signed fixnum domain. -/
@@ -562,34 +646,55 @@ theorem extracted_power_budget_admit_iff
     (hu : -(2 ^ 60) ≤ used ∧ used < 2 ^ 60)
     (hr : -(2 ^ 60) ≤ req ∧ req < 2 ^ 60)
     (hc : -(2 ^ 60) ≤ cap ∧ cap < 2 ^ 60) :
-    PowerBudgetExtracted.power_budget_admit_typed used req cap = 1 ↔
-      0 ≤ used ∧ 0 ≤ req ∧ 0 ≤ cap ∧ used + req ≤ cap := by
-  have h0 : aFxWrap 0 = 0 := fxWrap_small 0 (by omega) (by omega)
-  have huw : aFxWrap used = used := fxWrap_small used hu.1 hu.2
-  have hrw : aFxWrap req = req := fxWrap_small req hr.1 hr.2; have hcw : aFxWrap cap = cap := fxWrap_small cap hc.1 hc.2
-  unfold PowerBudgetExtracted.power_budget_admit_typed aFxSubInt; simp only [h0, huw, hrw, hcw]; constructor
-  · intro hadmit
-    split at hadmit
-    · rename_i h
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    (PowerBudgetExtracted.power_budget_admit_typed used req cap = 1 <->
+      0 <= used /\ 0 <= req /\ 0 <= cap /\ used + req <= cap) /\
+    (PowerBudgetExtracted.power_budget_admit_typed used req cap = 0 \/
+      PowerBudgetExtracted.power_budget_admit_typed used req cap = 1) := by
+  refine And.intro ?_ ?_
+  . have h0 : aFxWrap 0 = 0 := fxWrap_small 0 (by omega) (by omega)
+    have huw : aFxWrap used = used := fxWrap_small used hu.1 hu.2
+    have hrw : aFxWrap req = req := fxWrap_small req hr.1 hr.2
+    have hcw : aFxWrap cap = cap := fxWrap_small cap hc.1 hc.2
+    unfold PowerBudgetExtracted.power_budget_admit_typed aFxSubInt; simp only [h0, huw, hrw, hcw]; constructor
+    . intro hadmit
+      split at hadmit
+      . rename_i h
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+        have hdiff : aFxWrap (cap - used) = cap - used := fxWrap_small (cap - used) (by omega) (by omega)
+        rw [hdiff, hdiff] at h; omega
+      . omega
+    . intro hh
+      have h1 := hh.1
+      have h2 := hh.2.1
+      have h3 := hh.2.2.1
+      have h4 := hh.2.2.2
       have hdiff : aFxWrap (cap - used) = cap - used := fxWrap_small (cap - used) (by omega) (by omega)
-      rw [hdiff, hdiff] at h; omega
-    . omega
-  · intro ⟨h1, h2, h3, h4⟩
-    have hdiff : aFxWrap (cap - used) = cap - used := fxWrap_small (cap - used) (by omega) (by omega); rw [hdiff, hdiff]
-    have hcond : (((((decide (used ≥ 0) && decide (req ≥ 0)) && decide (cap ≥ 0)) &&
-                     decide (used ≤ cap)) && decide (req ≤ cap - used)) = true) := by
-      simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-    simp only [hcond, reduceDIte]
+      rw [hdiff, hdiff]
+      have hcond : (((((decide (used >= 0) && decide (req >= 0)) && decide (cap >= 0)) &&
+                       decide (used <= cap)) && decide (req <= cap - used)) = true) := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+      simp only [hcond, reduceDIte]
+  . unfold PowerBudgetExtracted.power_budget_admit_typed
+    split
+    . exact Or.inr rfl
+    . exact Or.inl rfl
 
 /-- 12. Extracted `power-ewma-step` always outputs a bounded milliwatt reading in `[0, 10000]`
-        for EVERY 61-bit input pair `(prev_mw, cur_mw)`. -/
+        for EVERY 61-bit input pair `(prev_mw, cur_mw)`: exactly `(7 * prev + cur) / 8` of the clamped readings. -/
 theorem extracted_power_ewma_preserves_bounds
     (prev cur : Int)
     (hp : -(2 ^ 60) ≤ prev ∧ prev < 2 ^ 60)
     (hc : -(2 ^ 60) ≤ cur ∧ cur < 2 ^ 60) :
     0 ≤ PowerBudgetExtracted.power_ewma_step_typed prev cur ∧
-    PowerBudgetExtracted.power_ewma_step_typed prev cur ≤ 10000 := by
+    PowerBudgetExtracted.power_ewma_step_typed prev cur <= 10000 /\
+    PowerBudgetExtracted.power_ewma_step_typed prev cur =
+      (7 * max 0 (min 10000 prev) + max 0 (min 10000 cur)) / 8 := by
+  have hexact : forall x : Int, -(2 ^ 60) <= x -> x < 2 ^ 60 ->
+      PowerBudgetExtracted.power_clamp_typed x 0 10000 = max 0 (min 10000 x) := by
+    intro x hx1 hx2
+    simp only [PowerBudgetExtracted.power_clamp_typed,
+      fxWrap_small x hx1 hx2, fxWrap_small 0 (by omega) (by omega), fxWrap_small 10000 (by omega) (by omega)]
+    split; (. omega); . split <;> omega
   have hclamp : ∀ x : Int, -(2 ^ 60) ≤ x → x < 2 ^ 60 →
       0 ≤ PowerBudgetExtracted.power_clamp_typed x 0 10000 ∧
       PowerBudgetExtracted.power_clamp_typed x 0 10000 ≤ 10000 := by
@@ -608,11 +713,15 @@ theorem extracted_power_ewma_preserves_bounds
     unfold aFxAddInt; rw [fxWrap_small (p * 7) (by omega) (by omega), fxWrap_small c (by omega) (by omega)]
     exact fxWrap_small (p * 7 + c) (by omega) (by omega)
   have hshr : aFxShrInt (p * 7 + c) 3 = (p * 7 + c) / 8 := fxShr3_small (p * 7 + c) (by omega) (by omega)
-  change 0 <= aFxShrInt (aFxAddInt (aFxMulInt p 7) c) 3 /\ aFxShrInt (aFxAddInt (aFxMulInt p 7) c) 3 <= 10000
-  rw [hmul, hadd, hshr]; omega
+  have hpe : p = max 0 (min 10000 prev) := hexact prev hp.1 hp.2
+  have hce : c = max 0 (min 10000 cur) := hexact cur hc.1 hc.2
+  change 0 <= aFxShrInt (aFxAddInt (aFxMulInt p 7) c) 3 /\ aFxShrInt (aFxAddInt (aFxMulInt p 7) c) 3 <= 10000 /\
+    aFxShrInt (aFxAddInt (aFxMulInt p 7) c) 3 = _
+  rw [hmul, hadd, hshr, <- hpe, <- hce]; omega
 
 /-- 13. Extracted `dsp-clamp` (from `examples/wasm_embedded/dsp_signal.aln`) universally keeps outputs
-        within `[lo, hi]` and is idempotent across the ENTIRE 61-bit signed fixnum domain. -/
+        within `[lo, hi]`, saturates to the nearer bound and is idempotent across the ENTIRE 61-bit signed fixnum
+        domain. -/
 theorem extracted_dsp_clamp_bounds_and_idempotent
     (v lo hi : Int)
     (hv : -(2 ^ 60) ≤ v ∧ v < 2 ^ 60)
@@ -622,13 +731,16 @@ theorem extracted_dsp_clamp_bounds_and_idempotent
     (lo ≤ DspSignalExtracted.dsp_clamp_typed v lo hi ∧
      DspSignalExtracted.dsp_clamp_typed v lo hi ≤ hi) ∧
     DspSignalExtracted.dsp_clamp_typed (DspSignalExtracted.dsp_clamp_typed v lo hi) lo hi =
-      DspSignalExtracted.dsp_clamp_typed v lo hi := by
+      DspSignalExtracted.dsp_clamp_typed v lo hi /\
+    DspSignalExtracted.dsp_clamp_typed v lo hi = max lo (min hi v) := by
   have hvw : aFxWrap v = v := fxWrap_small v hv.1 hv.2; have hlow : aFxWrap lo = lo := fxWrap_small lo hlo.1 hlo.2
   have hhiw : aFxWrap hi = hi := fxWrap_small hi hhi.1 hhi.2
   have hbnd : lo ≤ DspSignalExtracted.dsp_clamp_typed v lo hi ∧
               DspSignalExtracted.dsp_clamp_typed v lo hi ≤ hi := by
     simp only [DspSignalExtracted.dsp_clamp_typed, hvw, hlow, hhiw]; split; (. omega); . split <;> omega
-  refine .intro hbnd ?_; let y := DspSignalExtracted.dsp_clamp_typed v lo hi
+  have hexact : DspSignalExtracted.dsp_clamp_typed v lo hi = max lo (min hi v) := by
+    simp only [DspSignalExtracted.dsp_clamp_typed, hvw, hlow, hhiw]; split; (. omega); . split <;> omega
+  refine .intro hbnd (.intro ?_ hexact); let y := DspSignalExtracted.dsp_clamp_typed v lo hi
   have hyw : aFxWrap y = y := fxWrap_small y (by omega) (by omega)
   change DspSignalExtracted.dsp_clamp_typed y lo hi = y; simp only [DspSignalExtracted.dsp_clamp_typed, hyw, hlow, hhiw]
   have hnlt : Not (y < lo) := by omega
@@ -636,8 +748,8 @@ theorem extracted_dsp_clamp_bounds_and_idempotent
   simp [hnlt, hngt]
 
 /-- 14. Extracted `dsp-ema-step` (from `examples/wasm_embedded/dsp_signal.aln`) preserves sensor
-        interval bounds `[lo, hi]` without overshoot and is monotonically non-decreasing in both
-        `prev` and `cur` across all `[-2^56, 2^56]` fixed-point Q0 samples. -/
+        interval bounds `[lo, hi]` without overshoot, is monotonically non-decreasing in both `prev` and `cur`, and
+        equals `(7 * prev + cur) / 8` across all `[-2^56, 2^56]` fixed-point Q0 samples. -/
 theorem extracted_dsp_ema_preserves_bounds_and_monotone :
     (∀ lo hi prev cur : Int,
       -(2 ^ 56) ≤ lo → lo ≤ prev → prev ≤ hi → lo ≤ cur → cur ≤ hi → hi ≤ 2 ^ 56 →
@@ -646,7 +758,9 @@ theorem extracted_dsp_ema_preserves_bounds_and_monotone :
     (∀ p1 p2 c1 c2 : Int,
       -(2 ^ 56) ≤ p1 → p1 ≤ p2 → p2 ≤ 2 ^ 56 →
       -(2 ^ 56) ≤ c1 → c1 ≤ c2 → c2 ≤ 2 ^ 56 →
-      DspSignalExtracted.dsp_ema_step_typed p1 c1 ≤ DspSignalExtracted.dsp_ema_step_typed p2 c2) := by
+      DspSignalExtracted.dsp_ema_step_typed p1 c1 <= DspSignalExtracted.dsp_ema_step_typed p2 c2) /\
+    (forall prev cur : Int, -(2 ^ 56) <= prev -> prev <= 2 ^ 56 -> -(2 ^ 56) <= cur -> cur <= 2 ^ 56 ->
+      DspSignalExtracted.dsp_ema_step_typed prev cur = (7 * prev + cur) / 8) := by
   have heval : ∀ p c : Int, -(2 ^ 56) ≤ p → p ≤ 2 ^ 56 → -(2 ^ 56) ≤ c → c ≤ 2 ^ 56 →
       DspSignalExtracted.dsp_ema_step_typed p c = (p * 7 + c) / 8 := by
     intro p c hp1 hp2 hc1 hc2; simp only [DspSignalExtracted.dsp_ema_step_typed]
@@ -658,7 +772,7 @@ theorem extracted_dsp_ema_preserves_bounds_and_monotone :
       exact fxWrap_small (p * 7 + c) (by omega) (by omega)
     have hshr : aFxShrInt (p * 7 + c) 3 = (p * 7 + c) / 8 := fxShr3_small (p * 7 + c) (by omega) (by omega)
     rw [hmul, hadd, hshr]
-  refine .intro ?_ ?_
+  refine .intro ?_ (.intro ?_ (fun prev cur h1 h2 h3 h4 => by rw [heval prev cur h1 h2 h3 h4, Int.mul_comm]))
   . intro lo hi prev cur h1 h2 h3 h4 h5 h6; rw [heval prev cur (by omega) (by omega) (by omega) (by omega)]; omega
   . intro p1 p2 c1 c2 hp1 hple hp2 hc1 hcle hc2; rw [heval p1 c1 hp1 (by omega) hc1 (by omega),
       heval p2 c2 (by omega) hp2 (by omega) hc2]; omega
@@ -897,45 +1011,53 @@ theorem extracted_replay_in_window_iff
     (hseq : 0 ≤ seq ∧ seq ≤ hw)
     (hwin : hw - seq ≤ 31)
     (hmask : 0 ≤ mask ∧ mask < 2 ^ 32) :
-    Crc8FrameExtracted.replay_window_accept_typed hw mask seq = 1 ↔
-      mask.toNat.testBit (hw - seq).toNat = false := by
-  have h0 : aFxWrap 0 = 0 := fxWrap_small 0 (by omega) (by omega)
-  have h31 : aFxWrap 31 = 31 := fxWrap_small 31 (by omega) (by omega)
-  have hhw' : aFxWrap hw = hw := fxWrap_small hw (by omega) hhw.2
-  have hseq' : aFxWrap seq = seq := fxWrap_small seq (by omega) (by omega)
-  have hneg_f : (decide (hw < 0) || decide (seq < 0)) = false := by
-    simp [show Not (hw < 0) by omega, show Not (seq < 0) by omega]
-  have hnotgt : Not (seq > hw) := by omega
-  have hsub : aFxSubInt hw seq = hw - seq := by
-    unfold aFxSubInt; rw [hhw', hseq']; exact fxWrap_small (hw - seq) (by omega) (by omega)
-  have hdiff : aFxWrap (hw - seq) = hw - seq := fxWrap_small (hw - seq) (by omega) (by omega)
-  have hnotstale : Not (hw - seq > 31) := by omega
-  have hm_eq : mask = Int.ofNat mask.toNat := (Int.toNat_of_nonneg hmask.1).symm
-  have hd_eq : hw - seq = Int.ofNat (hw - seq).toNat := (Int.toNat_of_nonneg (by omega : 0 <= hw - seq)).symm
-  have hm_lt : mask.toNat < 2 ^ 32 := by omega
-  have hd_le : (hw - seq).toNat <= 31 := by omega
-  have hshr : aFxShrInt mask (hw - seq) = Int.ofNat (mask.toNat >>> (hw - seq).toNat) := by
-    rw [hm_eq, hd_eq]; exact fxShr_u32 mask.toNat (hw - seq).toNat hm_lt hd_le
-  have hand : aFxAndInt (Int.ofNat (mask.toNat >>> (hw - seq).toNat)) 1 =
-              Int.ofNat ((mask.toNat >>> (hw - seq).toNat) &&& 1) := by
-    unfold aFxAndInt; have h1m : (Int.emod (1 : Int) aFxModVal).toNat = 1 := by decide
-    have hlt_s : mask.toNat >>> (hw - seq).toNat < 2 ^ 32 := Nat.lt_of_le_of_lt (Nat.shiftRight_le _ _) hm_lt
-    have hlt_a : ((mask.toNat >>> (hw - seq).toNat) &&& 1) < 2 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-    rw [emod_ofNat_small _ (by omega), h1m]; exact fxWrap_ofNat _ (Nat.lt_trans hlt_a (by decide))
-  have hbit_eq : ((mask.toNat >>> (hw - seq).toNat) &&& 1) =
-                 (if mask.toNat.testBit (hw - seq).toNat then 1 else 0) := by
-    rw [Nat.and_one_is_mod]
-    have htb0 : (mask.toNat >>> (hw - seq).toNat).testBit 0 = mask.toNat.testBit (hw - seq).toNat := by
-      rw [Nat.testBit_shiftRight, Nat.add_zero]
-    rw [<- htb0, Nat.testBit_zero]
-    rcases Nat.mod_two_eq_zero_or_one (mask.toNat >>> (hw - seq).toNat) with hmod | hmod <;> simp [hmod]
-  have h0w : aFxWrap (Int.ofNat 0) = 0 := by decide
-  have h1w : aFxWrap (Int.ofNat 1) = 1 := by decide
-  unfold Crc8FrameExtracted.replay_window_accept_typed
-  simp only [h0, h31, hhw', hseq', hneg_f, Bool.false_eq_true, ↓reduceDIte, hnotgt, hsub, hdiff, hnotstale, hshr, hand, hbit_eq]
-  cases htb : mask.toNat.testBit (hw - seq).toNat; . simp only [Bool.false_eq_true, reduceIte, h0w, reduceDIte]
-  · simp only [↓reduceIte, h1w, show ¬ ((1 : Int) = 0) by omega, ↓reduceDIte,
-               show ¬ ((0 : Int) = 1) by omega, Bool.true_eq_false]
+    (Crc8FrameExtracted.replay_window_accept_typed hw mask seq = 1 <->
+      mask.toNat.testBit (hw - seq).toNat = false) /\
+    (Crc8FrameExtracted.replay_window_accept_typed hw mask seq = 0 \/
+      Crc8FrameExtracted.replay_window_accept_typed hw mask seq = 1) := by
+  refine And.intro ?_ ?_
+  . have h0 : aFxWrap 0 = 0 := fxWrap_small 0 (by omega) (by omega)
+    have h31 : aFxWrap 31 = 31 := fxWrap_small 31 (by omega) (by omega)
+    have hhw' : aFxWrap hw = hw := fxWrap_small hw (by omega) hhw.2
+    have hseq' : aFxWrap seq = seq := fxWrap_small seq (by omega) (by omega)
+    have hneg_f : (decide (hw < 0) || decide (seq < 0)) = false := by
+      simp [show Not (hw < 0) by omega, show Not (seq < 0) by omega]
+    have hnotgt : Not (seq > hw) := by omega
+    have hsub : aFxSubInt hw seq = hw - seq := by
+      unfold aFxSubInt; rw [hhw', hseq']; exact fxWrap_small (hw - seq) (by omega) (by omega)
+    have hdiff : aFxWrap (hw - seq) = hw - seq := fxWrap_small (hw - seq) (by omega) (by omega)
+    have hnotstale : Not (hw - seq > 31) := by omega
+    have hm_eq : mask = Int.ofNat mask.toNat := (Int.toNat_of_nonneg hmask.1).symm
+    have hd_eq : hw - seq = Int.ofNat (hw - seq).toNat := (Int.toNat_of_nonneg (by omega : 0 <= hw - seq)).symm
+    have hm_lt : mask.toNat < 2 ^ 32 := by omega
+    have hd_le : (hw - seq).toNat <= 31 := by omega
+    have hshr : aFxShrInt mask (hw - seq) = Int.ofNat (mask.toNat >>> (hw - seq).toNat) := by
+      rw [hm_eq, hd_eq]; exact fxShr_u32 mask.toNat (hw - seq).toNat hm_lt hd_le
+    have hand : aFxAndInt (Int.ofNat (mask.toNat >>> (hw - seq).toNat)) 1 =
+                Int.ofNat ((mask.toNat >>> (hw - seq).toNat) &&& 1) := by
+      unfold aFxAndInt; have h1m : (Int.emod (1 : Int) aFxModVal).toNat = 1 := by decide
+      have hlt_s : mask.toNat >>> (hw - seq).toNat < 2 ^ 32 := Nat.lt_of_le_of_lt (Nat.shiftRight_le _ _) hm_lt
+      have hlt_a : ((mask.toNat >>> (hw - seq).toNat) &&& 1) < 2 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
+      rw [emod_ofNat_small _ (by omega), h1m]; exact fxWrap_ofNat _ (Nat.lt_trans hlt_a (by decide))
+    have hbit_eq : ((mask.toNat >>> (hw - seq).toNat) &&& 1) =
+                   (if mask.toNat.testBit (hw - seq).toNat then 1 else 0) := by
+      rw [Nat.and_one_is_mod]
+      have htb0 : (mask.toNat >>> (hw - seq).toNat).testBit 0 = mask.toNat.testBit (hw - seq).toNat := by
+        rw [Nat.testBit_shiftRight, Nat.add_zero]
+      rw [<- htb0, Nat.testBit_zero]
+      rcases Nat.mod_two_eq_zero_or_one (mask.toNat >>> (hw - seq).toNat) with hmod | hmod <;> simp [hmod]
+    have h0w : aFxWrap (Int.ofNat 0) = 0 := by decide
+    have h1w : aFxWrap (Int.ofNat 1) = 1 := by decide
+    unfold Crc8FrameExtracted.replay_window_accept_typed
+    simp only [h0, h31, hhw', hseq', hneg_f, Bool.false_eq_true, reduceDIte, hnotgt, hsub, hdiff, hnotstale, hshr, hand,
+      hbit_eq]
+    cases htb : mask.toNat.testBit (hw - seq).toNat; . simp only [Bool.false_eq_true, reduceIte, h0w, reduceDIte]
+    . simp only [reduceIte, h1w, show Not ((1 : Int) = 0) by omega, reduceDIte,
+                 show Not ((0 : Int) = 1) by omega, Bool.true_eq_false]
+  . unfold Crc8FrameExtracted.replay_window_accept_typed
+    dsimp only
+    repeat' split
+    all_goals first | exact Or.inl rfl | exact Or.inr rfl
 
 /-- 16. Universal frame-level single-bit corruption detection: for EVERY `(msg_type, seq, plen)`
         across all `2^24` headers and EVERY single-bit flip `k ∈ [0, 31]`, corrupting bit `k`

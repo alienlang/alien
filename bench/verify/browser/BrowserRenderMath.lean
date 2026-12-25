@@ -1,7 +1,8 @@
 -- @alien-proof: extracted
 /-
   BrowserRenderMath: universal Lean 4 theorems for the scalar rendering math and bounds kernels of
-  lib/browser/render_math.aln, extracted by build/alien-lean into BrowserRenderMathExtracted.lean.
+  lib/browser/render_math.aln, extracted by build/alien-lean into BrowserRenderMathExtracted.lean. That module is a proof
+  mirror which never ships: the theorems are about the mirror, not about the browser code it repeats.
   Section 1: CSS number bit packing. Section 2: box sizing and min/max clamping.
   Section 3: span clipping and framebuffer byte bounds. Section 4: color, gradient and alpha blending.
   Init-only Lean 4.36.0 with no unproved step and no custom axiom; every public theorem is axiom-audited below.
@@ -184,7 +185,8 @@ private theorem pn17_pack_value {iv fv pos : Int} (neg ovf : Bool) (hiv : 0 <= i
   simp only [browser_render_math_pn17_pack_typed, hs1, hs2, hn, ho, o1, o2, o3, o4]
   omega
 
-/-- The layout shipped in `browser.web_v17/pk-pn` stays below `2^59` for every five-digit fraction that fits its 17-bit field. -/
+/-- The mirrored `browser.web_v17/pk-pn` layout stays below `2^59` for every five-digit fraction that fits its 17-bit
+field. -/
 theorem pn17_pack_bounds {iv fv pos : Int} (neg ovf : Bool) (hiv : 0 <= iv /\ iv <= 1000000000)
     (hfv : 0 <= fv /\ fv < 131072) (hpos : 0 <= pos /\ pos < 1024) :
     0 <= browser_render_math_pn17_pack_typed iv fv neg ovf pos /\
@@ -194,7 +196,7 @@ theorem pn17_pack_bounds {iv fv pos : Int} (neg ovf : Bool) (hiv : 0 <= iv /\ iv
   rw [pn17_pack_value neg ovf hiv hfv hpos]
   exact And.intro (by omega) (by omega)
 
-/-- Unpacking the shipped `browser.web_v17/pk-pn` layout returns all five fields exactly. -/
+/-- Unpacking the mirrored `browser.web_v17/pk-pn` layout returns all five fields exactly. -/
 theorem pn17_pack_roundtrip {iv fv pos : Int} (neg ovf : Bool) (hiv : 0 <= iv /\ iv <= 1000000000)
     (hfv : 0 <= fv /\ fv < 131072) (hpos : 0 <= pos /\ pos < 1024) :
     browser_render_math_pn17_pos_typed (browser_render_math_pn17_pack_typed iv fv neg ovf pos) = pos /\
@@ -315,14 +317,17 @@ theorem num_iv_next_bounds {iv d : Int} (ovf : Bool) (hiv : 0 <= iv /\ iv <= 100
     . intro hf; exact absurd (he.2.2.mpr hf) (by rw [h]; decide)
 
 /-- The fraction-digit step keeps the fraction below `lim` when it starts below `lim` at digit weight `sc = lim / 10`:
-`lim = 10^4` gives the shipped four-digit scanner and `lim = 10^5` gives a five-digit scanner. -/
+`lim = 10^5` is the five-digit scanner of `browser.web_v17`, whose first digit weighs `10^4`. The digit adds exactly
+`d * sc`, and the next digit weighs a tenth as much. -/
 theorem num_fv_next_bounds {fv d sc lim : Int} (hl : lim <= 100000) (hfv : 0 <= fv) (hlt : fv < lim) (hsc : 0 <= sc)
     (hd : 0 <= d /\ d <= 9) (hinv : 0 < sc -> fv + 10 * sc <= lim) :
     0 <= browser_render_math_num_fv_next_typed fv d sc /\
     browser_render_math_num_fv_next_typed fv d sc < lim /\
     0 <= browser_render_math_num_sc_next_typed sc /\
     (0 < browser_render_math_num_sc_next_typed sc ->
-      browser_render_math_num_fv_next_typed fv d sc + 10 * browser_render_math_num_sc_next_typed sc <= lim) := by
+      browser_render_math_num_fv_next_typed fv d sc + 10 * browser_render_math_num_sc_next_typed sc <= lim) /\
+    browser_render_math_num_fv_next_typed fv d sc = fv + d * sc /\
+    browser_render_math_num_sc_next_typed sc = sc / 10 := by
   have l0 := lits.1
   by_cases hs : 0 < sc
   . have hi := hinv hs
@@ -334,12 +339,13 @@ theorem num_fv_next_bounds {fv d sc lim : Int} (hl : lim <= 100000) (hfv : 0 <= 
     simp only [browser_render_math_num_fv_next_typed, browser_render_math_num_sc_next_typed, m1, m2, m3, l0,
       wr (show Fx sc by unfold Fx; omega), gt_iff_lt, hs, dite_true]
     generalize d * sc = q at *
-    refine And.intro ?_ (And.intro ?_ (And.intro ?_ ?_)) <;> omega
+    refine And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ ?_)))) <;> first | trivial | omega
   . have hz : sc = 0 := by omega
     subst hz
     simp only [browser_render_math_num_fv_next_typed, browser_render_math_num_sc_next_typed, l0, gt_iff_lt,
       Int.lt_irrefl, dite_false]
-    refine And.intro hfv (And.intro hlt (And.intro (by omega) (by omega)))
+    refine And.intro hfv (And.intro hlt (And.intro (by omega) (And.intro (by omega)
+      (And.intro (by omega) (by decide)))))
 
 /-! ## Section 2: CSS box sizing and min/max clamping -/
 
@@ -381,23 +387,33 @@ theorem adj_box_nonneg {x : Int} (bb : Bool) (pad : Int) (hx : Fx x) (h0 : 0 <= 
     rw [pos0_eq (wrap_fx _)]
     split <;> omega
 
-/-- `content-box` and `border-box` agree: the border-box extent of content `x` adjusts back to exactly `x`. -/
+/-- `content-box` and `border-box` agree: the border-box extent of content `x` adjusts back to exactly `x`. Any
+content width, negative ones included, is kept as is, and a border-box width loses exactly its padding, down to zero. -/
 theorem box_sizing_roundtrip {x pad : Int} (hx : 0 <= x) (hp : 0 <= pad) (hs : x + pad < 1152921504606846976) :
-    browser_render_math_adj_box_typed true (browser_render_math_add_box_typed false x pad) pad = x := by
+    browser_render_math_adj_box_typed true (browser_render_math_add_box_typed false x pad) pad = x /\
+    (forall y : Int, browser_render_math_adj_box_typed false y pad = y) /\
+    (forall y : Int, Fx y -> Fx (y - pad) -> browser_render_math_adj_box_typed true y pad = max 0 (y - pad)) := by
   have a : aFxAddInt x pad = x + pad := add_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega)
   have b : aFxSubInt (x + pad) pad = x := by
     rw [sub_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega)]; omega
-  show browser_render_math_pos0_typed (aFxSubInt (aFxAddInt x pad) pad) = x
-  rw [a, b, pos0_eq (by unfold Fx; omega)]
-  split <;> omega
+  refine And.intro ?_ (And.intro (fun _ => rfl) ?_)
+  . show browser_render_math_pos0_typed (aFxSubInt (aFxAddInt x pad) pad) = x
+    rw [a, b, pos0_eq (by unfold Fx; omega)]
+    split <;> omega
+  . intro y hy hd
+    show browser_render_math_pos0_typed (aFxSubInt y pad) = max 0 (y - pad)
+    rw [sub_eq hy (by unfold Fx; omega) hd, pos0_eq hd]
+    split <;> omega
 
-/-- The border-box extent is never smaller than padding plus border, in either `box-sizing` mode. -/
+/-- The border-box extent is never smaller than padding plus border, in either `box-sizing` mode: it is `max pad x`
+for a border-box width and `x + pad` for a content width. -/
 theorem add_box_covers_padding {x pad : Int} (bb : Bool) (hx : 0 <= x) (hp : 0 <= pad) (hs : x + pad < 1152921504606846976) :
-    pad <= browser_render_math_add_box_typed bb x pad := by
+    pad <= browser_render_math_add_box_typed bb x pad /\
+    browser_render_math_add_box_typed bb x pad = if bb then max pad x else x + pad := by
   cases bb
-  . show pad <= aFxAddInt x pad
+  . show pad <= aFxAddInt x pad /\ aFxAddInt x pad = x + pad
     rw [add_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega)]; omega
-  . show pad <= browser_render_math_max2_typed pad x
+  . show pad <= browser_render_math_max2_typed pad x /\ browser_render_math_max2_typed pad x = max pad x
     rw [max2_eq (by unfold Fx; omega) (by unfold Fx; omega)]
     split <;> omega
 
@@ -436,7 +452,7 @@ private theorem clamp_b_max_eq {padh cap r p w : Int} (bb : Bool) (hr : Fx r) (h
   unfold browser_render_math_clamp_b_typed
   simp only [wr hr, wr hp, lits.1, dite_eq_ite, ite_true, ge_iff_le, gt_iff_lt]
 
-/-- Shipped width clamp: a pixel `min-width` is honored for every other fixnum input, in both `box-sizing` modes. -/
+/-- Mirrored width clamp: a pixel `min-width` is honored for every other fixnum input, in both `box-sizing` modes. -/
 theorem clamp_content_ge_min_px {padh cap mnw mnp mxw mxp w : Int} (bb : Bool) (hmnw : Fx mnw) (hmnp : Fx mnp)
     (hmxw : Fx mxw) (hmxp : Fx mxp) (hw : Fx w) (h : 0 <= mnw) :
     browser_render_math_adj_box_typed bb mnw padh <=
@@ -459,7 +475,7 @@ private theorem pct_exact {a p : Int} (ha : 0 <= a) (hp : 0 <= p) (h : a * p < 1
   simp only [browser_render_math_pct_typed]
   rw [mul_eq hfa hfp (by unfold Fx; omega), div_eq (by unfold Fx; omega) (by unfold Fx; omega) (by omega)]
 
-/-- Shipped width clamp: a percentage `min-width` with representable product `cap * mnp` is honored against the
+/-- Mirrored width clamp: a percentage `min-width` with representable product `cap * mnp` is honored against the
 exact mathematical percentage `(cap * mnp) / 100`, in both `box-sizing` modes. -/
 theorem clamp_content_ge_min_pct {padh cap mnw mnp mxw mxp w : Int} (bb : Bool) (hmnw : Fx mnw) (hmnp : Fx mnp)
     (hmxw : Fx mxw) (hmxp : Fx mxp) (hw : Fx w) (hcap : Fx cap) (hc0 : 0 <= cap) (h : 0 < mnp)
@@ -480,7 +496,8 @@ theorem clamp_content_ge_min_pct {padh cap mnw mnp mxw mxp w : Int} (bb : Bool) 
   rw [max2_eq hi ha, max2_eq (fx_ite (fx_ite hi ha) hi) hc]
   (repeat' split) <;> omega
 
-/-- Shipped width clamp: a pixel `max-width` is honored whenever every active `min-width` (px or %) does not exceed it. -/
+/-- Mirrored width clamp: a pixel `max-width` is honored whenever every active `min-width` (px or %) does not exceed
+it. -/
 theorem clamp_content_le_max_px {padh cap mnw mnp mxw mxp w : Int} (bb : Bool) (hmnw : Fx mnw) (hmnp : Fx mnp)
     (hmxw : Fx mxw) (hmxp : Fx mxp) (hw : Fx w) (hcap : Fx cap) (hc0 : 0 <= cap) (hmx : 0 <= mxw)
     (hmul : 0 < mnp -> cap * mnp < 1152921504606846976)
@@ -514,7 +531,7 @@ theorem clamp_content_le_max_px {padh cap mnw mnp mxw mxp w : Int} (bb : Bool) (
   rw [max2_eq hi ha, max2_eq (fx_ite (fx_ite hi ha) hi) hc]
   (repeat' split) <;> omega
 
-/-- Shipped width clamp: a percentage `max-width` (with representable `cap * mxp`) is honored whenever every active
+/-- Mirrored width clamp: a percentage `max-width` (with representable `cap * mxp`) is honored whenever every active
 `min-width` (px or %) does not exceed `(cap * mxp) / 100`. -/
 theorem clamp_content_le_max_pct {padh cap mnw mnp mxw mxp w : Int} (bb : Bool) (hmnw : Fx mnw) (hmnp : Fx mnp)
     (hmxw : Fx mxw) (hmxp : Fx mxp) (hw : Fx w) (hcap : Fx cap) (hc0 : 0 <= cap) (hmx : 0 < mxp)
@@ -553,7 +570,8 @@ theorem clamp_content_le_max_pct {padh cap mnw mnp mxw mxp w : Int} (bb : Bool) 
   rw [max2_eq hi ha, max2_eq (fx_ite (fx_ite hi ha) hi) hc]
   (repeat' split) <;> omega
 
-/-- Shipped width clamp: when pixel `min-width` exceeds pixel `max-width`, the result is exactly the adjusted `min-width`. -/
+/-- Mirrored width clamp: when pixel `min-width` exceeds pixel `max-width`, the result is exactly the adjusted
+`min-width`. -/
 theorem clamp_content_min_beats_max {padh cap mnw mnp mxw mxp w : Int} (bb : Bool) (hmnw : Fx mnw) (hmnp : Fx mnp)
     (hmxw : Fx mxw) (hmxp : Fx mxp) (hw : Fx w) (h0 : 0 <= mxw) (h1 : 0 <= mnw) (hp1 : mnp <= 0) (hp2 : mxp <= 0)
     (h : browser_render_math_adj_box_typed bb mxw padh <= browser_render_math_adj_box_typed bb mnw padh) :
@@ -576,7 +594,8 @@ private theorem pct_nonneg {a p : Int} (ha : 0 <= a) (hp : 0 <= p) (h : a * p < 
   rw [mul_eq hfa hfp (by unfold Fx; omega), div_eq (by unfold Fx; omega) (by unfold Fx; omega) (by omega)]
   exact Int.ediv_nonneg h0 (by omega)
 
-/-- Shipped width clamp: a nonnegative width stays nonnegative under any mix of absent, pixel and percentage constraints. -/
+/-- Mirrored width clamp: a nonnegative width stays nonnegative under any mix of absent, pixel and percentage
+constraints. -/
 theorem clamp_content_nonneg {padh cap mnw mnp mxw mxp w : Int} (bb : Bool) (hmnw : Fx mnw) (hmnp : Fx mnp)
     (hmxw : Fx mxw) (hmxp : Fx mxp) (hw : Fx w) (hcap : Fx cap) (h0 : 0 <= w) (hc0 : 0 <= cap)
     (hm : 0 < mxp -> cap * mxp < 1152921504606846976) :
@@ -601,6 +620,63 @@ theorem clamp_content_nonneg {padh cap mnw mnp mxw mxp w : Int} (bb : Bool) (hmn
   generalize browser_render_math_adj_box_typed bb mnw padh = a at *
   generalize browser_render_math_adj_box_typed bb (browser_render_math_pct_typed cap mnp) padh = c at *
   rw [max2_eq hi ha, max2_eq (fx_ite (fx_ite hi ha) hi) hc]
+  (repeat' split) <;> omega
+
+/-- Mirrored width clamp, exactly: the smallest of the width and every active maximum, then the largest of that and
+every active minimum. A pixel bound is active from zero up and a percentage bound above zero. -/
+theorem clamp_content_exact {padh cap mnw mnp mxw mxp w : Int} (bb : Bool) (hmnw : Fx mnw) (hmnp : Fx mnp)
+    (hmxw : Fx mxw) (hmxp : Fx mxp) (hw : Fx w) :
+    browser_render_math_clamp_content_typed bb padh cap mnw mnp mxw mxp w =
+      max (max (min (min w (if 0 <= mxw then browser_render_math_adj_box_typed bb mxw padh else w))
+            (if 0 < mxp then browser_render_math_adj_box_typed bb (browser_render_math_pct_typed cap mxp) padh else w))
+          (if 0 <= mnw then browser_render_math_adj_box_typed bb mnw padh else -1152921504606846976))
+        (if 0 < mnp then browser_render_math_adj_box_typed bb (browser_render_math_pct_typed cap mnp) padh
+          else -1152921504606846976) := by
+  have ha := adj_fx bb padh hmnw
+  have hc := adj_fx bb padh (pct_fx cap mnp)
+  have hb := adj_fx bb padh hmxw
+  have hd := adj_fx bb padh (pct_fx cap mxp)
+  have hi := clamp_b_fx (padh := padh) (cap := cap) (p := mxp) bb true hmxw hw
+  have hin : browser_render_math_clamp_b_typed bb padh cap mxw mxp true w =
+      min (min w (if 0 <= mxw then browser_render_math_adj_box_typed bb mxw padh else w))
+        (if 0 < mxp then browser_render_math_adj_box_typed bb (browser_render_math_pct_typed cap mxp) padh else w) := by
+    rw [clamp_b_max_eq bb hmxw hmxp]
+    generalize browser_render_math_adj_box_typed bb mxw padh = b at *
+    generalize browser_render_math_adj_box_typed bb (browser_render_math_pct_typed cap mxp) padh = d at *
+    rw [min2_eq hw hb, min2_eq (fx_ite (fx_ite hw hb) hw) hd]
+    (repeat' split) <;> omega
+  simp only [browser_render_math_clamp_content_typed]
+  rw [<- hin, clamp_b_min_eq bb hmnw hmnp]
+  generalize browser_render_math_clamp_b_typed bb padh cap mxw mxp true w = v at *
+  generalize browser_render_math_adj_box_typed bb mnw padh = a at *
+  generalize browser_render_math_adj_box_typed bb (browser_render_math_pct_typed cap mnp) padh = c at *
+  rw [max2_eq hi ha, max2_eq (fx_ite (fx_ite hi ha) hi) hc]
+  unfold Fx at hi
+  (repeat' split) <;> omega
+
+/-- Mirrored width clamp: a width that already meets every active constraint is returned unchanged. -/
+theorem clamp_content_inside_id {padh cap mnw mnp mxw mxp w : Int} (bb : Bool) (hmnw : Fx mnw) (hmnp : Fx mnp)
+    (hmxw : Fx mxw) (hmxp : Fx mxp) (hw : Fx w)
+    (h1 : 0 <= mnw -> browser_render_math_adj_box_typed bb mnw padh <= w)
+    (h2 : 0 < mnp -> browser_render_math_adj_box_typed bb (browser_render_math_pct_typed cap mnp) padh <= w)
+    (h3 : 0 <= mxw -> w <= browser_render_math_adj_box_typed bb mxw padh)
+    (h4 : 0 < mxp -> w <= browser_render_math_adj_box_typed bb (browser_render_math_pct_typed cap mxp) padh) :
+    browser_render_math_clamp_content_typed bb padh cap mnw mnp mxw mxp w = w := by
+  have ha := adj_fx bb padh hmnw
+  have hc := adj_fx bb padh (pct_fx cap mnp)
+  have hb := adj_fx bb padh hmxw
+  have hd := adj_fx bb padh (pct_fx cap mxp)
+  have hin : browser_render_math_clamp_b_typed bb padh cap mxw mxp true w = w := by
+    rw [clamp_b_max_eq bb hmxw hmxp]
+    generalize browser_render_math_adj_box_typed bb mxw padh = b at *
+    generalize browser_render_math_adj_box_typed bb (browser_render_math_pct_typed cap mxp) padh = d at *
+    rw [min2_eq hw hb, min2_eq (fx_ite (fx_ite hw hb) hw) hd]
+    (repeat' split) <;> omega
+  simp only [browser_render_math_clamp_content_typed]
+  rw [hin, clamp_b_min_eq bb hmnw hmnp]
+  generalize browser_render_math_adj_box_typed bb mnw padh = a at *
+  generalize browser_render_math_adj_box_typed bb (browser_render_math_pct_typed cap mnp) padh = c at *
+  rw [max2_eq hw ha, max2_eq (fx_ite (fx_ite hw ha) hw) hc]
   (repeat' split) <;> omega
 
 /-! ## Section 3: Span clipping and framebuffer byte bounds -/
@@ -680,9 +756,22 @@ theorem clip_span_sound {x d c0 c1 px : Int} (hx : Fx x) (hd : Fx d) (hc : Fx c1
   repeat' split
   all_goals intro a b; omega
 
-/-- A zero-width clip or a non-positive extent yields an empty span. -/
+/-- Clipping never drops pixels: every coordinate of `[x, x+d)` inside the clip and below the Q4 limit stays visible. -/
+theorem clip_span_complete {x d c0 c1 px : Int} (hx : Fx x) (hd : Fx d) (hc : Fx c1) (h0 : 0 <= c0) (h1 : c0 <= c1)
+    (hq : px < 536870911) (hp : c0 <= px /\ px < c1) (hs : x <= px /\ px < x + d) :
+    browser_render_math_clip_lo_typed x c0 c1 <= px /\ px < browser_render_math_clip_hi_typed x d c0 c1 := by
+  have e := clip_eq hx hd (show Fx c0 by unfold Fx at *; omega) hc
+  have a := e.1
+  have b := e.2
+  generalize browser_render_math_clip_lo_typed x c0 c1 = lo at *
+  generalize browser_render_math_clip_hi_typed x d c0 c1 = hi at *
+  revert b; revert a
+  repeat' split
+  all_goals intro a b; omega
+
+/-- A zero-width clip, a non-positive extent or a span that lies wholly beside the clip yields an empty span. -/
 theorem clip_span_empty {x d c0 c1 : Int} (hx : Fx x) (hd : Fx d) (hc : Fx c1) (h0 : 0 <= c0) (h1 : c0 <= c1)
-    (he : c0 = c1 \/ d <= 0) :
+    (he : c0 = c1 \/ d <= 0 \/ x + d <= c0 \/ c1 <= x) :
     browser_render_math_clip_hi_typed x d c0 c1 = browser_render_math_clip_lo_typed x c0 c1 := by
   have e := clip_eq hx hd (show Fx c0 by unfold Fx at *; omega) hc
   have a := e.1
@@ -837,26 +926,23 @@ theorem fill_end_aval_no_trap [AValModel] :
           show (-1152921504606846976 : Int) ≤ off by omega,
           show off ≤ 1152921504606846975 by omega, and_self, decide_true, ite_true]
 
-/-- Filling a clipped row never writes past the framebuffer, stays in fixnum range, and an empty span writes nothing. -/
+/-- Filling a clipped row never writes past the framebuffer, stays in fixnum range, and an empty span writes nothing.
+`hreq` is the loop's own precondition, which every clipped row meets. -/
 theorem fill_row_in_bounds {x0 x1 y w h : Int} (h0 : 0 <= x0) (h1 : x0 <= x1) (h2 : x1 <= w) (hy : 0 <= y /\ y < h)
     (hwh : w * h <= 144115188075855872) :
-    browser_render_math_fill_end_typed (browser_render_math_px_off_typed x0 y w) (x1 - x0)
-      (by
-        have r := row_le (show 0 <= w by omega) hy.1 hy.2
-        rw [px_off_value (by omega) hy hwh]; omega) <= w * h * 4 /\
-    (x0 = x1 -> browser_render_math_fill_end_typed (browser_render_math_px_off_typed x0 y w) (x1 - x0)
-      (by
-        have r := row_le (show 0 <= w by omega) hy.1 hy.2
-        rw [px_off_value (by omega) hy hwh]; omega) =
-      browser_render_math_px_off_typed x0 y w) := by
+    exists hreq,
+      browser_render_math_fill_end_typed (browser_render_math_px_off_typed x0 y w) (x1 - x0) hreq <= w * h * 4 /\
+      (x0 = x1 -> browser_render_math_fill_end_typed (browser_render_math_px_off_typed x0 y w) (x1 - x0) hreq =
+        browser_render_math_px_off_typed x0 y w) := by
   have r := row_le (show 0 <= w by omega) hy.1 hy.2
   have pv := px_off_value (x := x0) (y := y) (w := w) (h := h) (by omega) hy hwh
+  refine Exists.intro (by rw [pv]; omega) ?_
   have hf := (fill_end_exact (off := browser_render_math_px_off_typed x0 y w) (rem := x1 - x0)
     (by rw [pv]; unfold Fx; omega) (by unfold Fx; omega) (by omega) (by rw [pv]; unfold Fx; omega)).1
   rw [hf, pv]
   exact And.intro (by omega) (by omega)
 
-/-- The shipped sc=2 text guard is sound: an admitted run establishes all pattern-vector, text-range, width/height,
+/-- The mirrored sc=2 text guard is sound: an admitted run establishes all pattern-vector, text-range, width/height,
 and geometry admission invariants (`0 < w <= 16384`, `minp <= plen`, `0 <= i0 < i1 <= tlen`, `i1 - i0 <= 16384`,
 `0 <= x <= w`, `0 <= y <= blen / 4 / w`, `x + 8 * (i1 - i0) - 2 <= w`, `y + 10 <= blen / 4 / w`), returns exact
 `4 * (y * w + x) >= 0`, and keeps all ten rows of every 24-byte glyph cell inside the buffer and inside their own row. -/
@@ -928,6 +1014,58 @@ theorem pat_range_base_in_bounds {blen w plen minp tlen i0 i1 x y : Int} (hb : F
     have rw1 := Int.mul_le_mul_of_nonneg_right (show r <= 9 by omega) (show 0 <= 4 * w by omega)
     exact And.intro (by omega) (by omega)
 
+/-- The mirrored sc=2 text guard rejects nothing else: every run that meets the admission conditions of
+`pat_range_base_in_bounds` gets its base offset `4 * (y * w + x)`, never the `-1` refusal. -/
+theorem pat_range_base_complete {blen w plen minp tlen i0 i1 x y : Int} (hb : Fx blen) (hw : 0 < w /\ w <= 16384)
+    (hpl : Fx plen) (hmp : Fx minp) (htl : Fx tlen) (hp : minp <= plen) (hi : 0 <= i0 /\ i0 < i1 /\ i1 <= tlen)
+    (hx : 0 <= x /\ x + 8 * (i1 - i0) - 2 <= w) (hy : 0 <= y /\ y + 10 <= blen / 4 / w) :
+    browser_render_math_pat_range_base_typed blen w plen minp tlen i0 i1 x y = 4 * (y * w + x) := by
+  have l0 := lits.1
+  have l10 := lits.2.2.2.2.1
+  have l16 := lits.2.2.2.2.2.2.1
+  have hb0 : 0 <= blen := by
+    by_cases h : 0 <= blen
+    . exact h
+    . have := Int.ediv_neg_of_neg_of_pos (show blen / 4 < 0 by omega) hw.1
+      omega
+  have q1 : blen / 4 / w <= blen / 4 := Int.ediv_le_self _ (by omega)
+  have q2 : blen / 4 / w * w <= blen / 4 := Int.ediv_mul_le _ (by omega)
+  have fw : Fx w := by unfold Fx; omega
+  have fi0 : Fx i0 := by unfold Fx at *; omega
+  have fi1 : Fx i1 := by unfold Fx at *; omega
+  have fx' : Fx x := by unfold Fx; omega
+  have s2 : aFxShrInt blen 2 = blen / 4 := shr_eq 2 (by omega) hb
+  have hm : (if _h : (decide (aFxWrap w > aFxWrap 0) && decide (aFxWrap w <= aFxWrap 16384)) = true
+      then aFxDivInt (aFxShrInt blen 2) w else 0) = blen / 4 / w := by
+    simp only [wr fw, l0, l16, gt_iff_lt, hw.1, hw.2, decide_true, Bool.and_self, dite_true, s2]
+    exact div_eq (by unfold Fx at *; omega) fw hw.1
+  unfold browser_render_math_pat_range_base_typed
+  dsimp only
+  rw [hm, sub_eq fi1 fi0 (by unfold Fx; omega)]
+  generalize blen / 4 / w = M at *
+  have fM : Fx M := by unfold Fx at *; omega
+  have fy : Fx y := by unfold Fx at *; omega
+  have t1 : aFxShlInt (i1 - i0) 3 = (i1 - i0) * 8 := shl_eq (a := i1 - i0) 3 (by omega) (by unfold Fx; omega)
+  have t2 : aFxSubInt ((i1 - i0) * 8) 2 = (i1 - i0) * 8 - 2 :=
+    sub_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega)
+  have t3 : aFxSubInt w x = w - x := sub_eq fw fx' (by unfold Fx; omega)
+  have t4 : aFxSubInt M y = M - y := sub_eq fM fy (by unfold Fx at *; omega)
+  have yw0 := Int.mul_nonneg hy.1 (show 0 <= w by omega)
+  have yw1 := Int.mul_le_mul_of_nonneg_right (show y + 10 <= M by omega) (show 0 <= w by omega)
+  rw [Int.add_mul] at yw1
+  unfold Fx at hb
+  have m1 : aFxMulInt y w = y * w := mul_eq fy fw (by unfold Fx; omega)
+  have m2 : aFxAddInt (y * w) x = y * w + x := add_eq (by unfold Fx; omega) fx' (by unfold Fx; omega)
+  have m3 : aFxShlInt (y * w + x) 2 = (y * w + x) * 4 := shl_eq (a := y * w + x) 2 (by omega) (by unfold Fx; omega)
+  split
+  . rename_i hg
+    simp only [Bool.or_eq_true, decide_eq_true_eq, l0, l10, l16, wr fw, wr fi0, wr fi1, wr htl, wr fx', wr fy, wr hpl,
+      wr hmp, t1, t2, t3, t4, wr fM, wr (show Fx (i1 - i0) by unfold Fx; omega),
+      wr (show Fx ((i1 - i0) * 8 - 2) by unfold Fx; omega), wr (show Fx (w - x) by unfold Fx; omega),
+      wr (show Fx (M - y) by unfold Fx at *; omega)] at hg
+    omega
+  . rw [m1, m2, m3]; omega
+
 /-- Exact semantics of `band-lo`: `max 0 (max y0 cy0)`, so the first blitted row is nonnegative and at least both `y0` and `cy0`. -/
 theorem band_lo_exact {y0 cy0 : Int} (h0 : Fx y0) (h1 : Fx cy0) :
     browser_render_math_band_lo_typed y0 cy0 = max 0 (max y0 cy0) /\
@@ -946,7 +1084,7 @@ theorem band_hi_exact {y1 cy1 : Int} (h0 : Fx y1) (h1 : Fx cy1) :
   simp only [browser_render_math_band_hi_typed, wr h0, wr h1, dite_eq_ite]
   split <;> refine And.intro ?_ (And.intro ?_ ?_) <;> omega
 
-/-- The shipped card-band guard (`paint_band.aln`) composed with `band-lo` and `band-hi` is sound:
+/-- The mirrored card-band guard (`paint_band.aln`) composed with `band-lo` and `band-hi` is sound:
 every admitted band establishes template width equality (`w = tw`), positive width, valid column span,
 row containment inside both `[y0, y1)` and `[cy0, cy1)`, exact `body1` row length `4 * (cx1 - cx0)`,
 total band byte bound `4 * w * band_hi <= blen`, and per-row write safety strictly inside the `blen`-byte framebuffer. -/
@@ -1039,6 +1177,51 @@ theorem band_guard_in_bounds {blen w tw cx0 cx1 y0 cy0 y1 cy1 bodyLen y : Int} (
       have e : ay1 * (w * 4) = w * ay1 * 4 := by rw [<- Int.mul_assoc, Int.mul_comm ay1 w]
       exact key hwt (by omega) (by omega) (by omega) hbd (by rw [<- e]; omega)
 
+/-- The mirrored card-band guard rejects nothing else: every nonempty band of the template's width that lies inside a
+`w`-wide framebuffer of `blen` bytes, with exact `body1` rows, is admitted. -/
+theorem band_guard_complete {blen w cx0 cx1 ay0 ay1 : Int} (hb : Fx blen) (hx : 0 <= cx0 /\ cx0 < cx1 /\ cx1 <= w)
+    (hy : 0 <= ay0 /\ ay0 < ay1) (hfit : w * ay1 * 4 <= blen) :
+    browser_render_math_band_guard_p_typed blen w w cx0 cx1 ay0 ay1 (4 * (cx1 - cx0)) = true := by
+  have l0 := lits.1
+  have l64 := lits.2.2.2.2.2.2.2.2.1
+  have w1 := Int.mul_le_mul_of_nonneg_left (show 1 <= ay1 by omega) (show 0 <= w by omega)
+  have w2 := Int.mul_le_mul_of_nonneg_right (show 1 <= w by omega) (show 0 <= ay1 by omega)
+  have hb' := hb
+  unfold Fx at hb'
+  have fw : Fx w := by unfold Fx; omega
+  have f1 : Fx ay1 := by unfold Fx; omega
+  have f0 : Fx ay0 := by unfold Fx; omega
+  have g0 : Fx cx0 := by unfold Fx; omega
+  have g1 : Fx cx1 := by unfold Fx; omega
+  have s2 : aFxShrInt blen 2 = blen / 4 := shr_eq 2 (by omega) hb
+  have hcw : aFxSubInt cx1 cx0 = cx1 - cx0 := sub_eq g1 g0 (by unfold Fx; omega)
+  have hrb : aFxShlInt (cx1 - cx0) 2 = (cx1 - cx0) * 4 := shl_eq (a := cx1 - cx0) 2 (by omega) (by unfold Fx; omega)
+  have m1 : aFxMulInt ay1 w = ay1 * w := mul_eq f1 fw (by rw [Int.mul_comm ay1 w]; unfold Fx; omega)
+  have m2 : aFxShlInt (ay1 * w) 2 = (ay1 * w) * 4 :=
+    shl_eq (a := ay1 * w) 2 (by omega) (by rw [Int.mul_comm ay1 w]; unfold Fx; omega)
+  have m3 : aFxShlInt w 2 = w * 4 := shl_eq (a := w) 2 (by omega) (by unfold Fx; omega)
+  have fs : Fx (w * 4) := by unfold Fx; omega
+  have m4 : aFxDivInt blen (w * 4) = blen / (w * 4) := div_eq hb fs (by omega)
+  have q1 : blen / (w * 4) <= blen := Int.ediv_le_self _ (by omega)
+  have q0 : 0 <= blen / (w * 4) := Int.ediv_nonneg (by omega) (by omega)
+  have e : ay1 * (w * 4) = w * ay1 * 4 := by rw [<- Int.mul_assoc, Int.mul_comm ay1 w]
+  have q3 : ay1 <= blen / (w * 4) := (Int.le_ediv_iff_mul_le (by omega)).2 (by omega)
+  have hc : ay1 * w = w * ay1 := Int.mul_comm ay1 w
+  unfold browser_render_math_band_guard_p_typed
+  dsimp only
+  rw [s2, hcw, hrb, m1, m2, m3, m4]
+  simp only [l0, l64, wr f0, wr f1, wr g0, wr g1, wr fw, wr hb, wr (show Fx (blen / 4) by unfold Fx; omega),
+    wr (show Fx (4 * (cx1 - cx0)) by unfold Fx; omega), wr (show Fx ((cx1 - cx0) * 4) by unfold Fx; omega), wr fs,
+    wr (show Fx (ay1 * w * 4) by unfold Fx; omega), wr (show Fx (blen / (w * 4)) by unfold Fx; omega)]
+  have c : (4 * (cx1 - cx0) = (cx1 - cx0) * 4) := by omega
+  split
+  . rename_i hg
+    simp only [Bool.or_eq_true, decide_eq_true_eq, c, decide_true, Bool.not_true, Bool.false_eq_true, or_false] at hg
+    omega
+  . split
+    . simp only [decide_eq_true_eq]; omega
+    . simp only [show Not (w * 4 <= 0) by omega, dite_false, decide_eq_true_eq]; exact q3
+
 /-! ## Section 4: Color, gradient and alpha-blend arithmetic -/
 
 /-- The shift-and-add form is bit-exact with rounded division by 255 on the whole product range `[0, 255 * 255]`. -/
@@ -1068,9 +1251,11 @@ theorem div255_exact_range {x : Int} (hx : Fx x) :
   rw [div255_eq hx]
   (repeat' split) <;> omega
 
-/-- `div255-exact` is monotone over all fixnums. -/
+/-- `div255-exact` is monotone over all fixnums and is rounded division by 255 of its input clamped to the product range
+`[0, 255 * 255]`. -/
 theorem div255_exact_mono {x y : Int} (hx : Fx x) (hy : Fx y) (h : x <= y) :
-    browser_render_math_div255_exact_typed x <= browser_render_math_div255_exact_typed y := by
+    browser_render_math_div255_exact_typed x <= browser_render_math_div255_exact_typed y /\
+    browser_render_math_div255_exact_typed x = (max 0 (min 65025 x) + 127) / 255 := by
   rw [div255_eq hx, div255_eq hy]
   (repeat' split) <;> omega
 
@@ -1084,17 +1269,45 @@ private theorem clamp8_range {v : Int} (hv : Fx v) : 0 <= browser_render_math_cl
 private theorem clamp8_id {v : Int} (h : 0 <= v /\ v <= 255) : browser_render_math_clamp_px_typed v 0 255 = v := by
   rw [clamp8 (by unfold Fx; omega)]; (repeat' split) <;> omega
 
-/-- Straight-alpha blending yields a valid 8-bit channel for every fixnum input. -/
+/-- Straight-alpha blending yields a valid 8-bit channel for every fixnum input: the weighted mean
+`(s * a + d * (255 - a)) / 255`, rounded to nearest, of its three inputs clamped to `[0, 255]`. -/
 theorem blend_chan_range {src dst a : Int} (hs : Fx src) (hd : Fx dst) (ha : Fx a) :
-    0 <= browser_render_math_blend_chan_typed src dst a /\ browser_render_math_blend_chan_typed src dst a <= 255 := by
+    0 <= browser_render_math_blend_chan_typed src dst a /\ browser_render_math_blend_chan_typed src dst a <= 255 /\
+    browser_render_math_blend_chan_typed src dst a =
+      (max 0 (min 255 src) * max 0 (min 255 a) + max 0 (min 255 dst) * (255 - max 0 (min 255 a)) + 127) / 255 := by
   have cs := clamp8_range hs
   have cd := clamp8_range hd
+  have ca := clamp8_range ha
+  have fit : forall {v : Int}, Fx v -> browser_render_math_clamp_px_typed v 0 255 = max 0 (min 255 v) := by
+    intro v hv
+    rw [clamp8 hv]; (repeat' split) <;> omega
+  have l0 := lits.1
+  have l255 : aFxWrap 255 = 255 := by decide
+  rw [<- fit hs, <- fit hd, <- fit ha]
   unfold browser_render_math_blend_chan_typed
   dsimp only
-  repeat' split
-  . exact cd
-  . exact cs
-  . exact div255_exact_range (wrap_fx _)
+  generalize browser_render_math_clamp_px_typed src 0 255 = s at *
+  generalize browser_render_math_clamp_px_typed dst 0 255 = d at *
+  generalize browser_render_math_clamp_px_typed a 0 255 = c at *
+  have fc : Fx c := by unfold Fx; omega
+  have fs : Fx s := by unfold Fx; omega
+  have fd : Fx d := by unfold Fx; omega
+  simp only [wr fc, l0, l255]
+  split
+  . rename_i h; subst h; omega
+  . split
+    . rename_i h; subst h; omega
+    . have p0 := Int.mul_nonneg cs.1 ca.1
+      have p1 := Int.mul_le_mul_of_nonneg_right cs.2 ca.1
+      have q0 := Int.mul_nonneg cd.1 (show 0 <= 255 - c by omega)
+      have q1 := Int.mul_le_mul_of_nonneg_right cd.2 (show 0 <= 255 - c by omega)
+      have m1 : aFxMulInt s c = s * c := mul_eq fs fc (by unfold Fx; omega)
+      have m2 : aFxSubInt 255 c = 255 - c := sub_eq (by unfold Fx; omega) fc (by unfold Fx; omega)
+      have m3 : aFxMulInt d (255 - c) = d * (255 - c) := mul_eq fd (by unfold Fx; omega) (by unfold Fx; omega)
+      have m4 : aFxAddInt (s * c) (d * (255 - c)) = s * c + d * (255 - c) :=
+        add_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega)
+      rw [m1, m2, m3, m4, div255_eq (by unfold Fx; omega)]
+      (repeat' split) <;> omega
 
 /-- `lerp-chan` never divides by zero: a zero or negative `den` returns the first stop, for all fixnums. -/
 theorem lerp_chan_den_nonpos {a b num den : Int} (hd : Fx den) (h : den <= 0) :
@@ -1133,35 +1346,65 @@ private theorem lerp_eq {a b num den : Int} (ha : 0 <= a /\ a <= 255) (hb : 0 <=
     dite_false, e1, e2, e3, e4]
   exact And.intro trivial (And.intro c1 c2)
 
-/-- Interpolated channels stay between the two stops, in either order, hence inside `[0, 255]`. -/
+/-- An interpolated channel is exactly `a + (b - a) * num / den`, rounded down. It stays between the two stops, in
+either order, hence inside `[0, 255]`. -/
 theorem lerp_chan_between {a b num den : Int} (ha : 0 <= a /\ a <= 255) (hb : 0 <= b /\ b <= 255) (hd : 0 < den)
     (hn : 0 <= num /\ num <= den) (hm : den <= 4503599627370496) :
     min a b <= browser_render_math_lerp_chan_typed a b num den /\
     browser_render_math_lerp_chan_typed a b num den <= max a b /\
-    0 <= browser_render_math_lerp_chan_typed a b num den /\ browser_render_math_lerp_chan_typed a b num den <= 255 := by
+    0 <= browser_render_math_lerp_chan_typed a b num den /\ browser_render_math_lerp_chan_typed a b num den <= 255 /\
+    browser_render_math_lerp_chan_typed a b num den = a + (b - a) * num / den := by
   have k := lerp_eq ha hb hd hn hm
   rw [k.1]
   by_cases h : a <= b
   . have := k.2.1 h
-    refine And.intro ?_ (And.intro ?_ (And.intro ?_ ?_)) <;> omega
+    refine And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ rfl))) <;> omega
   . have := k.2.2 (by omega)
-    refine And.intro ?_ (And.intro ?_ (And.intro ?_ ?_)) <;> omega
+    refine And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ rfl))) <;> omega
 
-/-- Interpolation hits both stops exactly. -/
+/-- Interpolation hits both stops exactly, and the middle of the range is their mean rounded down. -/
 theorem lerp_chan_endpoints {a b den : Int} (ha : 0 <= a /\ a <= 255) (hb : 0 <= b /\ b <= 255) (hd : 0 < den)
     (hm : den <= 4503599627370496) :
-    browser_render_math_lerp_chan_typed a b 0 den = a /\ browser_render_math_lerp_chan_typed a b den den = b := by
-  rw [(lerp_eq ha hb hd (by omega) hm).1, (lerp_eq ha hb hd (show 0 <= den /\ den <= den by omega) hm).1,
-    Int.mul_zero, Int.zero_ediv, Int.mul_ediv_cancel _ (show Ne den 0 by omega)]
-  exact And.intro (by omega) (by omega)
+    browser_render_math_lerp_chan_typed a b 0 den = a /\ browser_render_math_lerp_chan_typed a b den den = b /\
+    (den <= 2251799813685248 -> browser_render_math_lerp_chan_typed a b den (2 * den) = (a + b) / 2) := by
+  refine And.intro ?_ (And.intro ?_ ?_)
+  . rw [(lerp_eq ha hb hd (by omega) hm).1, Int.mul_zero, Int.zero_ediv]; omega
+  . rw [(lerp_eq ha hb hd (show 0 <= den /\ den <= den by omega) hm).1, Int.mul_ediv_cancel _ (show Ne den 0 by omega)]
+    omega
+  . intro h
+    rw [(lerp_eq ha hb (show 0 < 2 * den by omega) (by omega) (by omega)).1, Int.mul_ediv_mul_of_pos_left _ _ hd]
+    omega
 
-/-- Between increasing stops the ramp is monotone in the position, so a gradient never bands backwards. -/
+/-- Between increasing stops the ramp is monotone in the position, so a gradient never bands backwards, and its rise
+from one position to the next is the exact ramp's, to within the one level that rounding can shift. -/
 theorem lerp_chan_mono {a b n1 n2 den : Int} (ha : 0 <= a) (hab : a <= b) (hb : b <= 255) (hd : 0 < den)
     (h0 : 0 <= n1) (h1 : n1 <= n2) (h2 : n2 <= den) (hm : den <= 4503599627370496) :
-    browser_render_math_lerp_chan_typed a b n1 den <= browser_render_math_lerp_chan_typed a b n2 den := by
+    browser_render_math_lerp_chan_typed a b n1 den <= browser_render_math_lerp_chan_typed a b n2 den /\
+    (b - a) * (n2 - n1) / den <=
+      browser_render_math_lerp_chan_typed a b n2 den - browser_render_math_lerp_chan_typed a b n1 den /\
+    browser_render_math_lerp_chan_typed a b n2 den - browser_render_math_lerp_chan_typed a b n1 den <=
+      (b - a) * (n2 - n1) / den + 1 := by
   rw [(lerp_eq (by omega) (by omega) hd (by omega) hm).1, (lerp_eq (by omega) (by omega) hd (by omega) hm).1]
-  have := Int.ediv_le_ediv hd (Int.mul_le_mul_of_nonneg_left h1 (show 0 <= b - a by omega))
-  omega
+  have m := Int.ediv_le_ediv hd (Int.mul_le_mul_of_nonneg_left h1 (show 0 <= b - a by omega))
+  have e : (b - a) * n2 = (b - a) * (n2 - n1) + (b - a) * n1 := by rw [<- Int.mul_add]; congr 1; omega
+  have q1 := Int.mul_ediv_add_emod ((b - a) * n1) den
+  have q2 := Int.mul_ediv_add_emod ((b - a) * n2) den
+  have q3 := Int.mul_ediv_add_emod ((b - a) * (n2 - n1)) den
+  have r1 := Int.emod_nonneg ((b - a) * n1) (show Ne den 0 by omega)
+  have r2 := Int.emod_nonneg ((b - a) * n2) (show Ne den 0 by omega)
+  have r3 := Int.emod_nonneg ((b - a) * (n2 - n1)) (show Ne den 0 by omega)
+  have s1 := Int.emod_lt_of_pos ((b - a) * n1) hd
+  have s2 := Int.emod_lt_of_pos ((b - a) * n2) hd
+  have s3 := Int.emod_lt_of_pos ((b - a) * (n2 - n1)) hd
+  generalize (b - a) * n1 / den = u1 at *
+  generalize (b - a) * n2 / den = u2 at *
+  generalize (b - a) * (n2 - n1) / den = u3 at *
+  have k : den * (u2 - u1 - u3) = den * u2 - den * u1 - den * u3 := by rw [Int.mul_sub, Int.mul_sub]
+  refine And.intro (by omega) (And.intro ?_ ?_)
+  . have : 0 < u2 - u1 - u3 + 1 := Int.pos_of_mul_pos_right (a := den) (by rw [Int.mul_add, k]; omega) (by omega)
+    omega
+  . have : u2 - u1 - u3 < 2 := Int.lt_of_mul_lt_mul_left (a := den) (by rw [k]; omega) (by omega)
+    omega
 
 private theorem clampq_range {v : Int} (hv : Fx v) : 0 <= browser_render_math_clamp_px_typed v 0 65536 /\
     browser_render_math_clamp_px_typed v 0 65536 <= 65536 := by
@@ -1173,14 +1416,37 @@ private theorem div_fx (a b : Int) : Fx (aFxDivInt a b) := by
   . exact fx0
   . exact wrap_fx _
 
-/-- The stop fraction is a valid Q16 weight for every fixnum input. -/
-theorem grad_frac_range (x p0 p1 : Int) :
-    0 <= browser_render_math_grad_frac_typed x p0 p1 /\ browser_render_math_grad_frac_typed x p0 p1 <= 65536 := by
+private theorem grad_frac_eq {x p0 p1 : Int} (h0 : 0 <= p0 /\ p0 <= 1048576) (h1 : p1 <= 1048576) (h : p0 < p1)
+    (hx : 0 <= x /\ x <= 1048576) :
+    browser_render_math_grad_frac_typed x p0 p1 = max 0 (min 65536 ((x - p0) * 65536 / (p1 - p0))) := by
+  have e1 : aFxSubInt p1 p0 = p1 - p0 := sub_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega)
+  have e2 : aFxSubInt x p0 = x - p0 := sub_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega)
+  have e3 : aFxShlInt (x - p0) 16 = (x - p0) * 65536 := shl_eq (a := x - p0) 16 (by omega) (by unfold Fx; omega)
+  have fd : Fx (p1 - p0) := by unfold Fx; omega
+  have e4 : aFxDivInt ((x - p0) * 65536) (p1 - p0) = (x - p0) * 65536 / (p1 - p0) :=
+    div_eq (by unfold Fx; omega) fd (by omega)
+  have fq : Fx ((x - p0) * 65536 / (p1 - p0)) := by rw [<- e4]; exact div_fx _ _
   unfold browser_render_math_grad_frac_typed
-  dsimp only
-  split
-  . exact And.intro (by omega) (by omega)
-  . exact clampq_range (div_fx _ _)
+  simp only [e1, e2, e3, e4, wr fd, lits.1, show Not (p1 - p0 <= 0) by omega, dite_false]
+  rw [clamp_px_eq fq fx0 (by unfold Fx; omega)]
+  (repeat' split) <;> omega
+
+/-- The stop fraction is a valid Q16 weight for every fixnum input. For a position and two ordered stops up to sixteen
+times the gradient length it is exactly `(x - p0) * 65536 / (p1 - p0)`, clamped to `[0, 65536]`. -/
+theorem grad_frac_range (x p0 p1 : Int) :
+    0 <= browser_render_math_grad_frac_typed x p0 p1 /\ browser_render_math_grad_frac_typed x p0 p1 <= 65536 /\
+    (0 <= p0 -> p0 < p1 -> p1 <= 1048576 -> 0 <= x -> x <= 1048576 ->
+      browser_render_math_grad_frac_typed x p0 p1 = max 0 (min 65536 ((x - p0) * 65536 / (p1 - p0)))) := by
+  have range : 0 <= browser_render_math_grad_frac_typed x p0 p1 /\
+      browser_render_math_grad_frac_typed x p0 p1 <= 65536 := by
+    unfold browser_render_math_grad_frac_typed
+    dsimp only
+    split
+    . exact And.intro (by omega) (by omega)
+    . exact clampq_range (div_fx _ _)
+  refine And.intro range.1 (And.intro range.2 ?_)
+  intro h0 h h1 hx0 hx1
+  exact grad_frac_eq (by omega) h1 h (by omega)
 
 /-- Zero division by zero across all stop ranges: a collapsed or reversed range selects the far stop without dividing,
 and every other range divides by `p1 - p0 >= 1`. -/
@@ -1197,13 +1463,16 @@ theorem grad_frac_divisor_positive {x p0 p1 : Int} (h0 : 0 <= p0 /\ p0 <= 104857
 
 /-- Q16 interpolation yields a valid 8-bit channel for every fixnum input. -/
 theorem lerp_q16_range (a b f : Int) :
-    0 <= browser_render_math_lerp_q16_typed a b f /\ browser_render_math_lerp_q16_typed a b f <= 255 :=
-  clamp8_range (wrap_fx _)
+    0 <= browser_render_math_lerp_q16_typed a b f /\ browser_render_math_lerp_q16_typed a b f <= 255 := by
+  exact clamp8_range (wrap_fx _)
 
-/-- For 8-bit stops and any weight from `grad-frac`, Q16 interpolation stays between the stops and hits both exactly. -/
+/-- For 8-bit stops and any weight from `grad-frac`, Q16 interpolation is exactly `a + (b - a) * f / 65536`, rounded
+down. It stays between the stops and hits both. -/
 theorem lerp_q16_between {a b f : Int} (ha : 0 <= a /\ a <= 255) (hb : 0 <= b /\ b <= 255) (hf : 0 <= f /\ f <= 65536) :
     min a b <= browser_render_math_lerp_q16_typed a b f /\ browser_render_math_lerp_q16_typed a b f <= max a b /\
-    (f = 0 -> browser_render_math_lerp_q16_typed a b f = a) /\ (f = 65536 -> browser_render_math_lerp_q16_typed a b f = b) := by
+    (f = 0 -> browser_render_math_lerp_q16_typed a b f = a) /\
+    (f = 65536 -> browser_render_math_lerp_q16_typed a b f = b) /\
+    browser_render_math_lerp_q16_typed a b f = a + (b - a) * f / 65536 := by
   have k := lerp_eq ha hb (show (0 : Int) < 65536 by omega) hf (by omega)
   have u := Int.mul_le_mul_of_nonneg_right (show b - a <= 255 by omega) hf.1
   have v := Int.mul_le_mul_of_nonneg_right (show -255 <= b - a by omega) hf.1
@@ -1224,9 +1493,9 @@ theorem lerp_q16_between {a b f : Int} (ha : 0 <= a /\ a <= 255) (hb : 0 <= b /\
                     . have := c2 (by omega); omega)]
   by_cases h : a <= b
   . have := c1 h
-    refine And.intro ?_ (And.intro ?_ (And.intro ?_ ?_)) <;> omega
+    refine And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ rfl))) <;> omega
   . have := c2 (by omega)
-    refine And.intro ?_ (And.intro ?_ (And.intro ?_ ?_)) <;> omega
+    refine And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ rfl))) <;> omega
 
 /-! ## Section 5: Axiom audit -/
 
@@ -1246,9 +1515,12 @@ theorem lerp_q16_between {a b f : Int} (ha : 0 <= a /\ a <= 255) (hb : 0 <= b /\
 #print axioms clamp_content_le_max_pct
 #print axioms clamp_content_min_beats_max
 #print axioms clamp_content_nonneg
+#print axioms clamp_content_exact
+#print axioms clamp_content_inside_id
 #print axioms q4_end_exact
 #print axioms clip_span_bounds
 #print axioms clip_span_sound
+#print axioms clip_span_complete
 #print axioms clip_span_empty
 #print axioms px_floor_exact
 #print axioms px_off_value
@@ -1259,9 +1531,11 @@ theorem lerp_q16_between {a b f : Int} (ha : 0 <= a /\ a <= 255) (hb : 0 <= b /\
 #print axioms fill_end_aval_no_trap
 #print axioms fill_row_in_bounds
 #print axioms pat_range_base_in_bounds
+#print axioms pat_range_base_complete
 #print axioms band_lo_exact
 #print axioms band_hi_exact
 #print axioms band_guard_in_bounds
+#print axioms band_guard_complete
 #print axioms div255_raw_exact
 #print axioms div255_exact_range
 #print axioms div255_exact_mono

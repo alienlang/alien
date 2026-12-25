@@ -185,6 +185,49 @@
 ;; Production CSS length evaluation of `s` in a 1280x720 viewport.
 (def css-px ((s str)) -> i64 (w17/v17-eval-css-len-px s 1280 720 1280 16 16 nil -65536 65536))
 
+;; Digits of n, padded with zeros to the given width.
+(def zero-padded ((n i64) (width i64)) -> str
+  (let ((d (str n))) (cat (sub "000000" 0 (rm/max2 0 (fx- width (len d)))) d)))
+
+;; True when the length `sign digits px` is the number v clamped to each of four ranges, read by the shipped shortcut and,
+;; spelled with `.0`, by the mirrored scanner. The font-size range is the only one that a root font size accepts.
+(def px-spelling-ok? ((lit str) (v i64)) -> bool
+  (let* ((dec (cat lit ".0px")) (whole (cat lit "px"))
+         (at-range (lambda ((fs bool) (lo i64) (hi i64)) -> bool
+                     (let ((want (rm/clamp-px v lo hi)))
+                       (and (fx= (w17/v17-eval-css-len-px whole 1280 720 1280 16 16 fs lo hi) want)
+                            (fx= (w17/v17-eval-css-len-px dec 1280 720 1280 16 16 fs lo hi) want))))))
+    (and (funcall at-range nil -65536 65536) (funcall at-range nil 0 65536) (funcall at-range nil -100 100) (funcall at-range t 6 96))))
+
+;; Number of digit strings of the given width, from n up to hi, that some sign makes the shortcut or the scanner misread.
+(def whole-px-diff ((n i64) (hi i64) (width i64) (bad i64)) -> i64
+  (if (fx>= n hi) bad
+    (let* ((d (zero-padded n width)) (ok (and (px-spelling-ok? d n) (px-spelling-ok? (cat "+" d) n) (px-spelling-ok? (cat "-" d) (fx- 0 n)))))
+      (whole-px-diff (fx+ n 1) hi width (if ok bad (fx+ bad 1))))))
+
+;; The shortcut takes one to five digits. Every such string is tried, leading zeros included, and the first of six digits.
+(def whole-px-ok? () -> bool
+  (and (fx= (whole-px-diff 0 10 1 0) 0) (fx= (whole-px-diff 0 100 2 0) 0) (fx= (whole-px-diff 0 1000 3 0) 0)
+       (fx= (whole-px-diff 0 10000 4 0) 0) (fx= (whole-px-diff 0 100000 5 0) 0)
+       (fx= (whole-px-diff 0 10 6 0) 0) (fx= (whole-px-diff 99990 100010 6 0) 0)))
+
+;; True when s, after an optional sign, is a zero without a unit: zeros with at most one dot, which a zero must follow.
+(def zero-spelling? ((s str)) -> bool
+  (let* ((n (len s)) (i (if (and (fx> n 0) (or (fx= (byte s 0) 43) (fx= (byte s 0) 45))) 1 0)) (dot (bytes-find-byte s 0 46)))
+    (and (fx> n i) (fx= (byte s (fx- n 1)) 48) (only-zeros? s i n dot))))
+;; True when s[i..n) holds nothing but zeros, except at index dot.
+(def only-zeros? ((s str) (i i64) (n i64) (dot i64)) -> bool
+  (or (fx>= i n) (and (or (fx= i dot) (fx= (byte s i) 48)) (only-zeros? s (fx+ i 1) n dot))))
+
+;; Number of strings that start with s, have at most `more` further characters from `0`, `1`, `.`, `+` and `-`, and are read
+;; wrongly. A zero without a unit is the length 0, clamped like any other; every other number without a unit is refused.
+(def unitless-diff ((s str) (more i64)) -> i64
+  (let* ((zero (zero-spelling? s))
+         (ok (and (fx= (css-px s) (if zero 0 (w17/CSS-MATH-NONE)))
+                  (fx= (w17/v17-eval-css-len-px s 1280 720 1280 16 16 t 6 96) (if zero 6 (w17/CSS-MATH-NONE)))))
+         (next (lambda ((c str)) -> i64 (unitless-diff (cat s c) (fx- more 1)))))
+    (fx+ (if ok 0 1) (if (fx<= more 0) 0 (fx+ (funcall next "0") (fx+ (funcall next "1") (fx+ (funcall next ".") (fx+ (funcall next "+") (funcall next "-")))))))))
+
 ;; Reference scan of a CSS decimal literal via `render_math` scanner and `pn17-pack`/`pn17-*` kernels.
 (def scan-ref-go ((s str) (i i64) (n i64) (iv i64) (fv i64) (sc i64) (ovf bool) (neg bool)) -> i64
   (if (fx>= i n) (rm/pn17-pack iv fv neg ovf i)
@@ -211,6 +254,10 @@
 (def mk-spaces ((k i64) (sb !strbuf)) -> str
   (if (fx<= k 0) (strbuf-to-str sb) (mk-spaces (fx- k 1) (strbuf-push-byte! sb 32))))
 
+;; Build a string of `k` ASCII `0` bytes.
+(def mk-zeros ((k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (mk-zeros (fx- k 1) (strbuf-push-byte! sb 48))))
+
 ;; Build `"calc(1px + 1px + ...)"` containing exactly `k` addition operations (`k + 1` terms).
 (def mk-add-calc ((k i64) (acc str)) -> str
   (if (fx<= k 0) (cat acc ")") (mk-add-calc (fx- k 1) (cat acc " + 1px"))))
@@ -226,7 +273,9 @@
   (let* ((c32 (mk-add-calc 32 "calc(1px"))
          (c33 (mk-add-calc 33 "calc(1px"))
          (c8 (mk-add-calc 8 "calc(1px"))
-         (c512 (cat "calc(" (mk-spaces 503 (strbuf-new 503)) "1px)")))
+         (c512 (cat "calc(" (mk-spaces 503 (strbuf-new 503)) "1px)"))
+         ;; Bare numbers that end at bytes 511 and 512; 512 needs bit 9 of the number's own position field.
+         (n511 (cat (mk-zeros 510 (strbuf-new 510)) "1")) (n512 (cat (mk-zeros 511 (strbuf-new 511)) "1")))
     (and
       ;; Ordinary unsaturated values & high fractions (kills `fxshl iv 28 -> 27`, weight `1000 -> 10000`, and `16383 -> 8191`!)
       (math-eq? "2px" 1280 t (ref-px-q16 "2px") 1)
@@ -248,6 +297,10 @@
       (fx= (len c512) 512)
       (math-eq? c512 1280 t 65536 1)
       (fx= (css-px c512) 1)
+      (fx= (len n512) 512)
+      (math-eq? n511 1280 t 65536 0)
+      (math-eq? n512 1280 t 65536 0)
+      (fx= (rm/pn17-pos (rm/pn17-pack 1 0 nil nil 512)) 512)
       ;; Dimensions and arithmetic
       (math-eq? "calc(2px + 3px)" 1280 t 327680 1)
       (math-eq? "calc(2 + 3)" 1280 t 327680 0)
@@ -387,7 +440,13 @@
                            (band-rect-exact? cap-clip-buf 0 192 8 0 8 1 5 17 34 51)))
          (cap-neg-ok (and (fx= (u8-vec-ref cap-neg-buf 0) 17)
                           (fx= (u8-vec-ref cap-neg-buf 128) 0)
-                          (band-rect-exact? cap-neg-buf 0 160 8 0 8 0 4 17 34 51))))
+                          (band-rect-exact? cap-neg-buf 0 160 8 0 8 0 4 17 34 51)))
+         ;; Above 512 pixels the caps are not packed, so `blit-cap-range!` copies them row by row.
+         (wide-tpl (pb/build-band-template 520 0 520 2 287454207 287454207 nil 0 (list (pb/make-bandspan 0 520))))
+         (wide-buf (pb/blit-band-template! (u8-vec-make 16640 0) 520 1 7 0 7 wide-tpl))
+         (wide-cap-ok (and (fx= (u8-vec-len (pb/bandtemplate-caps-top wide-tpl)) 0)
+                           (fx= (len (pb/bandtemplate-caps wide-tpl)) 2)
+                           (band-rect-exact? wide-buf 0 16640 520 0 520 1 7 17 34 51))))
     (and
       ;; Edge widths: cw = 1, cw = 2, sub-slice, full width
       (band-case-ok? 96 6 6 0 1 0 4 0 4 sp1)
@@ -415,7 +474,7 @@
       (band-case-ok? 128 4 4 1 3 0 4 0 4 sp4)
       (band-case-ok? 128 4 4 1 4 0 4 0 4 sp2)
       (band-case-ok? 524292 2 2 0 1 65535 65537 65535 65537 sp1)
-      big-ok big-short wide-bad wide-ok cap-clip-ok cap-neg-ok
+      big-ok big-short wide-bad wide-ok cap-clip-ok cap-neg-ok wide-cap-ok
       (band-rect-exact? (pb/blit-band-template! (u8-vec-make 192 0) 8 0 1 0 6 cap-tpl) 0 192 8 0 8 0 1 17 34 51))))
 
 ;; Fill a `w x 1` RGBA buffer with deterministic non-zero destination channels for blend testing.
@@ -655,7 +714,9 @@
          (p15 (check (web-v15f-fill-u32-ok?) "web-v15f-fill-u32-production-parity" p14))
          (p16 (check (paint-fx-clamp-px-ok?) "paint-fx-clamp-px-production-parity" p15))
          (p17 (check (paint-fx-px-floor-ok?) "paint-fx-px-floor-production-parity" p16))
-         (p18 (check (web-v15f-clip-box-ok?) "web-v15f-clip-box-production-parity" p17)))
-    (if (fx< p18 0)
+         (p18 (check (web-v15f-clip-box-ok?) "web-v15f-clip-box-production-parity" p17))
+         (p19 (check (whole-px-ok?) "web-v17-whole-px-shortcut-parity" p18))
+         (p20 (check (fx= (unitless-diff "" 6) 0) "web-v17-unitless-zero-shortcut" p19)))
+    (if (fx< p20 0)
       (error "FAIL: test_browser_render_math failed")
-      (progn (print (cat "[PASS] test_browser_render_math: " (str p18) "/19 checks PASSED\nALL_TESTS_PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_render_math: " (str p20) "/21 checks PASSED\nALL_TESTS_PASSED\n")) 0))))

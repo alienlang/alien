@@ -220,7 +220,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **`28/28 #1`** in the [exploratory run](bench/media/results.json) at **1.23x-1.88x** faster than `libjpeg-turbo`, `libwebp`, `Wuffs`, `libpng`, and `libyuv`
     - **192.8 KiB** gz Wasm32 footprint
     - **128** public Lean 4 proofs
-  - **Real-Time Audio DSP ([Guide](docs/audio-dsp.md) | [Live Studio](https://alienlang.github.io/alien/audio/)):** Zero-alloc AVX2/NEON/Wasm32 SIMD128 synths, FX, RNNoise, voice AEC3, and Opus (**248** Lean 4 proofs):
+  - **Real-Time Audio DSP ([Guide](docs/audio-dsp.md) | [Live Studio](https://alienlang.github.io/alien/audio/)):** Zero-alloc AVX2/NEON/Wasm32 SIMD128 synths, FX, RNNoise, voice AEC3, and Opus (**251** Lean 4 proofs):
     - **1.73x** faster than `JUCE 8.0.6`
     - **2.2x-5.0x** faster than `libopus`
     - **8.6x** faster than `WebRTC` AEC3

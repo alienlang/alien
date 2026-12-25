@@ -1,0 +1,600 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s
+;;; bench/verify/browser/test-browser-render-mutants.aln -- Source faults for BrowserRenderMath.
+;;; The proofs run on lib/browser/render_math.aln, a proof mirror that ships in no build, so a refutation says something
+;;; about the browser only if the same fault does the same harm there. Every case therefore names one fault twice, in the
+;;; shipped module and in the mirror, with one witness for both, and must pass three steps:
+;;;   1. check-browser-render-extraction.aln rejects the shipped edit alone. For a kernel that mirrors a whole shipped
+;;;      function (`direct`) it then accepts the fault once both copies carry it. For the others (`pinned`) a pinned copy
+;;;      of the shipped text stands between.
+;;;   2. Compiled programs run the shipped function and the mirror on the witness. They must agree before the edits, agree
+;;;      after them, and the edits must change the value. Redundant work with the right result fails here.
+;;;   3. Lean rejects the named theorem over the re-extracted mirror, and the kernel refutes its statement.
+;;; Both edited modules must compile. Before any of this, the whole table is validated, and render_closure.aln requires
+;;; everything that the mirrored functions reach in the shipped modules to be the text that was compared with the mirror.
+;;; Faults planted in those producers and consumers have no counterpart in the mirror, so they are no kills, but the
+;;; closure check must report each of them.
+;;; Run from the root: build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s \
+;;;   bench/verify/browser/test-browser-render-mutants.aln [--lean FILE] [--jobs N] [--only ID,...] [--require-lean]
+
+(import lean_extract_mutants :as lx)
+(import lean_mutant_gate :as g)
+(import render_closure :as rc)
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
+
+;; One fault: how the kernel is tied to the shipped code, the shipped file with its edit, the module whose function the shipped
+;; expression runs, that expression and the mirror's on the same witness, and the row over the mirror.
+(struct Fault (tie sym) (file str) (needle str) (repl str) (mod str) (ship str) (mirror str) (row lx/Row))
+
+;; Decidable fixnum range and an integer view of extracted values.
+(def- helpers () -> str
+  (cat "instance (n : Int) : Decidable (Fx n) := by unfold Fx; infer_instance\n"
+       "def intOf : AVal -> Int\n  | .int n => n\n  | _ => -9\n"))
+
+;; Source of the mirror.
+(def- mirror () -> str "lib/browser/render_math.aln")
+
+;; The proof file over the mirror.
+(def- render-proof () -> lx/Proof
+  (lx/make-Proof "bench/verify/browser/BrowserRenderMath.lean" "BrowserRenderMath" (cons "" "") nil (helpers) nil))
+
+;; n premises discharged by evaluation.
+(def- by-decide ((n i64)) -> str (s/repeat " (by decide)" n))
+
+;; Fault in a kernel that mirrors a whole shipped function.
+(def- direct ((file str) (needle str) (repl str) (ship str) (mir str) (row lx/Row)) -> Fault
+  (make-Fault 'direct (cat "lib/browser/" file ".aln") needle repl (cat "browser." file) ship mir row))
+;; Fault in a kernel that mirrors part of a shipped function.
+(def- pinned ((file str) (needle str) (repl str) (ship str) (mir str) (row lx/Row)) -> Fault
+  (make-Fault 'pinned (cat "lib/browser/" file ".aln") needle repl (cat "browser." file) ship mir row))
+
+;; Direct fault whose shipped edit is spelled like the mirror's.
+(def- same ((file str) (id str) (thm str) (needle str) (repl str) (ship str) (mir str) (term str) (via str)) -> Fault
+  (direct file needle repl ship mir (row id thm needle repl term via)))
+;; Table row with the lemma in which the proof fails, or "" for the theorem itself.
+(def- row ((id str) (thm str) (needle str) (repl str) (term str) (via str)) -> lx/Row (vec id thm needle repl term via))
+
+;; ---- Faults ----
+
+;; CSS numbers and packed math expressions.
+(def- number-faults () -> (list Fault)
+  (let ((round "pn17_pack_roundtrip") (pn "pn17_pack_value") (pe "pe_pack_value"))
+    (list
+      (same "web_v17" "pn_int_shift" "pn17_pack_bounds" "(fxshl iv 29)" "(fxshl iv 30)"
+            "(p/pk-pn 1000000000 0 nil nil 10)" "(rm/pn17-pack 1000000000 0 nil nil 10)" "@h 1000000000 0 10 false false" pn)
+      (same "web_v17" "pn_flags_collide" round "(if ovf 1024 0)" "(if ovf 2048 0)"
+            "(p/pk-pn 0 0 nil t 0)" "(rm/pn17-pack 0 0 nil t 0)" "@h 0 0 0 false true" pn)
+      ;; 0.7 has the fraction field 70000, which needs all 17 bits.
+      (pinned "web_v17" "(fv (fxand (fxshr pn 12) 131071))" "(fv (fxand (fxshr pn 12) 65535))"
+        "(p/pe-q16 (p/scale-num-expr (p/scan-num-go \"0.7\" 0 3 0 0 -1 nil 0 nil) 1 1 1 nil 0 0 3))"
+        "(fx/ (fx+ (fx* (rm/pn17-fv (rm/pn17-pack 0 70000 nil nil 3)) 65536) 50000) 100000)"
+        (row "pn_fraction_mask" round "(fxand (fxshr pn 12) 131071)" "(fxand (fxshr pn 12) 65535)" "@h 0 70000 3 false false" ""))
+      (same "web_v17" "pe_value_shift" "pe_pack_bounds" "(fx+ q16 34359738368) 17)" "(fx+ q16 34359738368) 18)"
+            "(p/pk-pe 34359738368 0 0 0)" "(rm/pe-pack 34359738368 0 0 0)" "@h 34359738368 0 0 0" pe)
+      (same "web_v17" "pe_ops_mask" "pe_pack_roundtrip" "(fxand (fxshr e 10) 63)" "(fxand (fxshr e 10) 31)"
+            "(p/pe-ops (p/pk-pe 0 0 32 0))" "(rm/pe-ops (rm/pe-pack 0 0 32 0))" "@h 0 0 32 0" "")
+      ;; The scanner continues from the state the row names: integer part, fraction, digit weight, overflow, digit count.
+      (pinned "web_v17" "(and (fx= iv 100000000) (fx> d 0))" "(and (fx= iv 100000000) (fx> d 1))"
+        "(fxand (fxshr (p/scan-num-go \"1\" 0 1 100000000 0 -1 nil 9 nil) 10) 1)" "(b01 (rm/num-ovf-next 100000000 1 nil))"
+        (row "num_overflow_edge" "num_ovf_next_exact" "((fx= iv 100000000) (fx> d 0))" "((fx= iv 100000000) (fx> d 1))" "@h 100000000 1 false" ""))
+      (pinned "web_v17" "(if novf 1000000000 (fx+ (fx* iv 10) d))" "(if novf 1000000000 (fx+ (fx* iv 10) 1))"
+        "(fxshr (p/scan-num-go \"2\" 0 1 1 0 -1 nil 1 nil) 29)" "(rm/num-iv-next 1 2 nil)"
+        (row "num_digit_ignored" "num_iv_next_bounds" "1000000000 (fx+ (fx* iv 10) d))" "1000000000 (fx+ (fx* iv 10) 1))" "@h 1 2 false" ""))
+      (pinned "web_v17" "(fx+ fv (fx* d sc))" "fv"
+        "(fxand (fxshr (p/scan-num-go \"1\" 0 1 0 0 10 nil 3 nil) 12) 131071)" "(rm/num-fv-next 0 1 10)"
+        (row "num_fraction_dropped" "num_fv_next_bounds" "(fx+ fv (fx* d sc))" "fv" "@h 0 1 10 100" "")))))
+
+;; Shipped and mirrored width clamp on one style. Arguments run box-sizing (0 or 1), padh, cap, mnw, mnp, mxw, mxp, w, the
+;; order of the theorems with `bb` first.
+(def- ship-clamp ((bb str) (padh str) (cap str) (mnw str) (mnp str) (mxw str) (mxp str) (w str)) -> str
+  (cat "(p/clamp-content-w (style " bb " " mnw " " mnp " " mxw " " mxp ") " cap " " padh " " w ")"))
+;; The same arguments through the mirror.
+(def- mirror-clamp ((bb str) (padh str) (cap str) (mnw str) (mnp str) (mxw str) (mxp str) (w str)) -> str
+  (cat "(rm/clamp-content (fx= " bb " 1) " padh " " cap " " mnw " " mnp " " mxw " " mxp " " w ")"))
+
+;; Box sizing.
+(def- box-faults () -> (list Fault)
+  (let ((size "box_sizing_roundtrip") (sized (lambda ((x str)) -> str (cat "(@h 5 1" (by-decide 3) ").2.1 " x)))
+        (ship "(if bb (ws/pos0 (fx- x pad)) x)") (mir "(if bb (pos0 (fx- x pad)) x)"))
+    (list
+      (same "web_style" "pos_below_zero" "adj_box_nonneg" "(if (fx> v 0) v 0)" "(if (fx> v 0) v -1)" "(p/pos0 0)" "(rm/pos0 0)"
+            "@h 0 true 0" "pos0_eq")
+      (direct "web_grid_table" ship "(ws/pos0 (fx- x pad))" "(p/adj-box nil 5 1)" "(rm/adj-box nil 5 1)"
+        (row "adj_content_box" size mir "(pos0 (fx- x pad))" (funcall sized "5") ""))
+      (direct "web_grid_table" ship "(if bb (ws/pos0 (fx- x pad)) (if (fx< x 0) -2 x))" "(p/adj-box nil -1 1)" "(rm/adj-box nil -1 1)"
+        (row "adj_negative_content" size mir "(if bb (pos0 (fx- x pad)) (if (fx< x 0) -2 x))" (funcall sized "(-1)") ""))
+      (direct "web_grid_table" "(if bb (ws/imax pad x) (fx+ x pad))" "(if bb x (fx+ x pad))" "(p/add-box t 0 1)" "(rm/add-box t 0 1)"
+        (row "add_box_uncovered" "add_box_covers_padding" "(if bb (max2 pad x) (fx+ x pad))" "(if bb x (fx+ x pad))" "@h 0 1 true" "")))))
+
+;; Width clamping.
+(def- clamp-faults () -> (list Fault)
+  (let ((min-eq "clamp_b_min_eq") (max-eq "clamp_b_max_eq") (outer "(ws/sg1 st \"minw\") (ws/sg0 st \"minwp\") nil\n                 (clamp-b bb padh cap ")
+        (inner "(ws/sg1 st \"maxw\") (ws/sg0 st \"maxwp\") t") (ship-min "(ws/imax w (adj-box bb r padh))") (mir-min "(max2 w (adj-box bb r padh))"))
+    (list
+      (direct "web_grid_table" ship-min "w" (ship-clamp "0" "0" "0" "20" "0" "-1" "0" "5") (mirror-clamp "0" "0" "0" "20" "0" "-1" "0" "5")
+        (row "min_width_ignored" "clamp_content_ge_min_px" mir-min "w" "@h 0 0 20 0 (-1) 0 5 false" min-eq))
+      (direct "web_grid_table" ship-min "(ws/imax w (fx+ (adj-box bb r padh) 1))"
+        (ship-clamp "0" "0" "0" "20" "0" "-1" "0" "5") (mirror-clamp "0" "0" "0" "20" "0" "-1" "0" "5")
+        (row "min_width_adds_one" "clamp_content_exact" mir-min "(max2 w (fx+ (adj-box bb r padh) 1))" "@h 0 0 20 0 (-1) 0 5 false" min-eq))
+      (same "web_grid_table" "max_width_zero_skipped" "clamp_content_le_max_px" "(if (fx>= r 0) " "(if (fx> r 0) "
+        (ship-clamp "0" "0" "0" "-1" "0" "0" "0" "5") (mirror-clamp "0" "0" "0" "-1" "0" "0" "0" "5") "@h 0 0 (-1) 0 0 0 5 false" max-eq)
+      (direct "web_grid_table" "(lim/lim-fxd (fx* a p) 100)" "(lim/lim-fxd (fx* a p) 101)"
+        (ship-clamp "0" "0" "1000" "-1" "50" "-1" "0" "0") (mirror-clamp "0" "0" "1000" "-1" "50" "-1" "0" "0")
+        (row "percent_of_101" "clamp_content_ge_min_pct" "(fx/ (fx* a p) 100)" "(fx/ (fx* a p) 101)" "@h 0 1000 (-1) 50 (-1) 0 0 false" "pct_exact"))
+      (same "web_grid_table" "max_one_percent_skipped" "clamp_content_le_max_pct" "(if (fx> p 0) (let" "(if (fx> p 1) (let"
+        (ship-clamp "0" "0" "1000" "-1" "0" "-1" "1" "1000") (mirror-clamp "0" "0" "1000" "-1" "0" "-1" "1" "1000")
+        "@h 0 1000 (-1) 0 (-1) 1 1000 false" max-eq)
+      (pinned "web_grid_table" (cat outer inner " w)") (cat inner "\n                 (clamp-b bb padh cap (ws/sg1 st \"minw\") (ws/sg0 st \"minwp\") nil w)")
+        (ship-clamp "0" "0" "0" "20" "0" "10" "0" "15") (mirror-clamp "0" "0" "0" "20" "0" "10" "0" "15")
+        (row "max_beats_min" "clamp_content_min_beats_max" "(clamp-b bb padh cap mnw mnp nil (clamp-b bb padh cap mxw mxp t w))"
+             "(clamp-b bb padh cap mxw mxp t (clamp-b bb padh cap mnw mnp nil w))" "@h 0 0 20 0 10 0 15 false" ""))
+      (direct "web_grid_table" "(if bb (ws/pos0 (fx- x pad)) x)" "(if bb (fx- x pad) x)"
+        (ship-clamp "1" "5" "0" "-1" "0" "0" "0" "10") (mirror-clamp "1" "5" "0" "-1" "0" "0" "0" "10")
+        (row "adj_goes_negative" "clamp_content_nonneg" "(if bb (pos0 (fx- x pad)) x)" "(if bb (fx- x pad) x)" "@h 5 0 (-1) 0 0 0 10 true" "adj_box_nonneg"))
+      (pinned "web_grid_table" (cat inner " w)") (cat inner " 0)")
+        (ship-clamp "0" "0" "0" "-1" "0" "-1" "0" "7") (mirror-clamp "0" "0" "0" "-1" "0" "-1" "0" "7")
+        (row "width_ignored" "clamp_content_inside_id" "(clamp-b bb padh cap mxw mxp t w)" "(clamp-b bb padh cap mxw mxp t 0)" "@h 0 0 (-1) 0 (-1) 0 7 false" "")))))
+
+;; Span clipping. `right` and `width` read the packed clip rectangle that the shipped function returns.
+(def- clip-faults () -> (list Fault)
+  (let ((far "(_cu/clampi (fx+ x w) cx0 cx1)") (clip-hi "(clamp-px (q4-end x d) (clip-lo x c0 c1) c1)") (clip "clip_eq"))
+    (list
+      (direct "paint_fx" "536870911 (q4c (fx+ v d))" "536870911 (fx+ v d)" "(p/q4-end 536870911 1)" "(rm/q4-end 536870911 1)"
+        (row "far_edge_unsaturated" "q4_end_exact" "536870911 (q4c (fx+ v d))" "536870911 (fx+ v d)" "@h 536870911 1" ""))
+      (make-Fault 'pinned "lib/common_util.aln" "(def clampi ((v i64) (lo i64) (hi i64)) -> i64 (cond ((fx< v lo) lo) ((fx> v hi) hi)"
+        "(def clampi ((v i64) (lo i64) (hi i64)) -> i64 (cond ((fx< v lo) lo) ((fx> v hi) v)" "browser.web_v15f"
+        "(right (p/clip-box 0 0 10 1 (clip 0 5)))" "(rm/clip-hi 0 10 0 5)"
+        (row "clip_past_right" "clip_span_bounds" "(cond ((fx< v lo) lo) ((fx> v hi) hi) (t v))" "(cond ((fx< v lo) lo) ((fx> v hi) v) (t v))"
+             "@h 0 10 0 5 5" "clamp_px_eq"))
+      (pinned "web_v15f" far "cx1" "(right (p/clip-box 0 0 2 1 (clip 0 10)))" "(rm/clip-hi 0 2 0 10)"
+        (row "clip_ignores_extent" "clip_span_sound" clip-hi "c1" "@h 0 2 0 10 5" clip))
+      (pinned "web_v15f" far "x0" "(width (p/clip-box 0 0 5 1 (clip 0 10)))" "(fx- (rm/clip-hi 0 5 0 10) (rm/clip-lo 0 0 10))"
+        (row "clip_draws_nothing" "clip_span_complete" clip-hi "(clip-lo x c0 c1)" "@h 0 5 0 10 2" clip))
+      (pinned "web_v15f" far "(_cu/clampi (fx+ (fx+ x w) 1) cx0 cx1)"
+        "(width (p/clip-box -2 0 2 1 (clip 0 10)))" "(fx- (rm/clip-hi -2 2 0 10) (rm/clip-lo -2 0 10))"
+        (row "clip_one_too_wide" "clip_span_empty" clip-hi "(clamp-px (fx+ (q4-end x d) 1) (clip-lo x c0 c1) c1)" "@h (-2) 2 0 10" clip))
+      (pinned "paint_fx" "(rx0 (fxshr (q4c (lay/rectq4-x rc)) 4))" "(rx0 (fxshr (q4c (lay/rectq4-x rc)) 3))"
+        "(fx/ (first (p/blit-bitmap-raw! (mem 16) 4 1 (rs/clip-rect 0 0 4 1) (lay/make-rectq4 8 0 32 16) (u8-vec-make 4 255) 1 1) 0) 4)"
+        "(rm/px-floor 8)" (row "pixel_is_eighth" "px_floor_exact" "(fxshr v 4)" "(fxshr v 3)" "@h 8" "")))))
+
+;; Loop of the mirrored fill with other steps. The extractor proves the `ensures` clause itself, so a changed loop drops it.
+(def- fill-loop ((step str) (one str) (rest str)) -> str
+  (cat "    (decreases rem)\n    (cond ((>= rem 2) (fill-end (+ off " step ") (- rem 2)))\n          ((>= rem 1) (+ off " one "))\n          (t " rest "))"))
+
+;; Byte offsets and store guards. `first` and `written` find the first written byte and the end of the last one.
+(def- store-faults () -> (list Fault)
+  (let ((off-tail "(w i64)) -> i64 (fxshl (fx+ (fx* y w) x) 2))") (ship-off "(blend-row! buf (fxshl (fx+ (fx* y bw) x0) 2)") (off "px_off_value")
+        (loop-head "    (ensures (= result (+ off (* rem 4))))\n    (decreases rem)\n    (cond ((>= rem 2) (fill-end (+ off 8) (- rem 2)))\n          ((>= rem 1) (+ off 4))\n          (t off))")
+        (span "(first (p/blend-span! (mem 32) 2 0 1 2 (ink)) 0)") (tail "((fx< off end) (u8-vec-set-u32 buf off px))"))
+    (list
+      (pinned "web_v15f" ship-off "(blend-row! buf (fxshl (fx+ (fx* y bw) x0) 1)" span "(rm/px-off 1 0 2)"
+        (row "offset_two_bytes" off off-tail "(w i64)) -> i64 (fxshl (fx+ (fx* y w) x) 1))" "@h 1 0 2 1" ""))
+      (pinned "web_v15f" ship-off "(blend-row! buf (fxshl (fx+ (fx* y bw) x0) 3)" span "(rm/px-off 1 0 2)"
+        (row "offset_eight_bytes" "px_off_in_bounds" off-tail "(w i64)) -> i64 (fxshl (fx+ (fx* y w) x) 3))" "@h 1 0 2 1" off))
+      (pinned "web_v15f" ship-off "(blend-row! buf (fxshl (fx+ (fx* y x0) x0) 2)"
+        "(first (p/blend-span! (mem 32) 2 1 1 2 (ink)) 0)" "(rm/px-off 1 1 2)"
+        (row "offset_wrong_stride" "px_off_row_step" off-tail "(w i64)) -> i64 (fxshl (fx+ (fx* y x) x) 2))" "@h 1 0 2 2" off))
+      ;; Two pixels fill bytes 8 to 15 of a two-pixel row; the lane guard then decides whether another store starts at 16.
+      (pinned "web_v15f" "(cond ((fx<= (fx+ off 8) end) (fill-u32-1!" "(cond ((fx<= off end) (fill-u32-1!"
+        "(written (p/fill-u32-1! (mem 32) 16 16 (ink)) 31 16)" "(if (rm/u64-lane? 16 16) 24 16)"
+        (row "store_past_row_end" "blit_u64_store_in_bounds" "(fx<= (fx+ off 8) end)" "(fx<= off end)" "@h 0 2 0 2 0 0 2 2 2 2 1 1" "lane_eq"))
+      (pinned "web_v15f" tail "((fx< off end) (u8-vec-set-u64 buf off px))"
+        "(written (p/fill-u32-1! (mem 32) 0 4 (ink)) 31 0)" "(rm/fill-end 0 1)"
+        (row "fill_wide_tail" "fill_end_exact" loop-head (fill-loop "8" "8" "off") (cat "(@h 0 1" (by-decide 4) ").1") "fill_end_typed_eq"))
+      ;; An odd-width span loses its last pixel.
+      (pinned "web_v15f" tail "((fx< off end) buf)"
+        "(written (p/fill-u32-1! (mem 32) 0 4 (ink)) 31 0)" "(rm/fill-end 0 1)"
+        (row "fill_odd_pixel_lost" "fill_end_aval_no_trap" loop-head (fill-loop "8" "0" "off") (cat "congrArg intOf (h 2 0 1" (by-decide 5) ")") ""))
+      (pinned "web_v15f" (cat tail " (t buf)") "(t (u8-vec-set-u32 buf off px))"
+        "(written (p/fill-u32-1! (mem 32) 4 4 (ink)) 31 4)" "(rm/fill-end 4 0)"
+        (row "fill_empty_span" "fill_row_in_bounds" loop-head (fill-loop "8" "4" "(+ off 4)") (cat "Exists.elim (@h 1 1 0 1 1" (by-decide 5) ") (fun _ q => (show browser_render_math_fill_end_typed\n"
+             "    (browser_render_math_px_off_typed 1 0 1) (1 - 1) (by decide) <= 1 * 1 * 4 from q.1))") "fill_end_typed_eq")))))
+
+;; Text-run and card-band admission. `band` paints a plain template of width tw; its arguments run blen, w, tw, cx0, cx1,
+;; y0, cy0, y1, cy1.
+(def- guard-faults () -> (list Fault)
+  (let ((in-bounds "pat_range_base_in_bounds") (admitted (lambda ((args str) (part str)) -> str
+          (cat "Or.elim (@h " args (by-decide 11) ") (fun e => absurd e (by decide)) (fun q => q" part ")"))))
+    (list
+      (same "glyph_atlas" "text_short_patterns" in-bounds "(fx> y max-h) (fx< plen min-p)" "(fx> y max-h)"
+        "(p/pat-range-base 320 8 7 8 1 0 1 0 0)" "(rm/pat-range-base 320 8 7 8 1 0 1 0 0)" (funcall admitted "320 8 7 8 1 0 1 0 0" ".2.2.1") "")
+      (same "glyph_atlas" "text_nine_rows" in-bounds "(fx> 10 (fx- max-h y))" "(fx> 9 (fx- max-h y))"
+        "(p/pat-range-base 288 8 8 8 1 0 1 0 0)" "(rm/pat-range-base 288 8 8 8 1 0 1 0 0)"
+        (funcall admitted "288 8 8 8 1 0 1 0 0" ".2.2.2.2.2.2.2.2.2.2.2.2.1") "")
+      (same "glyph_atlas" "text_single_glyph_refused" "pat_range_base_complete" "(fx<= cnt 0)" "(fx<= cnt 1)"
+        "(p/pat-range-base 320 8 8 8 1 0 1 0 0)" "(rm/pat-range-base 320 8 8 8 1 0 1 0 0)" "@h 320 8 8 8 1 0 1 0 0" "")
+      (pinned "paint_band" "(if (fx> y0 cy0) y0 cy0)" "y0" "(fx/ (first (band 64 4 4 0 4 0 1 4 4) 0) 16)" "(rm/band-lo 0 1)"
+        (row "band_ignores_clip_top" "band_lo_exact" "(if (fx> y0 cy0) y0 cy0)" "y0" "@h 0 1" ""))
+      (pinned "paint_band" "(ay1 (if (fx< y1 cy1) y1 cy1))" "(ay1 (if (fx> y1 cy1) y1 cy1))"
+        "(fx/ (written (band 64 4 4 0 4 0 0 2 1) 63 0) 16)" "(rm/band-hi 2 1)"
+        (row "band_ignores_clip_bottom" "band_hi_exact" "(if (fx< y1 cy1) y1 cy1)" "(if (fx> y1 cy1) y1 cy1)" "@h 2 1" ""))
+      (pinned "paint_band" "(not (fx= w (bandtemplate-w tpl)))" "nil"
+        "(b01 (fx>= (first (band 400 10 5 0 5 0 0 10 10) 0) 0))" "(b01 (rm/band-guard? 400 10 5 0 5 0 10 20))"
+        (row "band_foreign_template" "band_guard_in_bounds" "(not (fx= w tw))" "nil" "@h 400 10 5 0 5 0 0 10 10 20 0" ""))
+      (pinned "paint_band" "(fx> (fxshl (fx* ay1 w) 2) blen)" "(fx>= (fxshl (fx* ay1 w) 2) blen)"
+        "(b01 (fx>= (first (band 400 10 10 0 5 0 0 10 10) 0) 0))" "(b01 (rm/band-guard? 400 10 10 0 5 0 10 20))"
+        (row "band_exact_fit_refused" "band_guard_complete" "(fx<= (fxshl (fx* ay1 w) 2) blen)" "(fx< (fxshl (fx* ay1 w) 2) blen)" "@h 400 10 0 5 0 10" "")))))
+
+;; Rounded division by 255, blending and the integer gradient. A hard step, another rounding and a slower rise all keep the
+;; order and the range, so three theorems name the exact ramp.
+(def- blend-faults () -> (list Fault)
+  (let ((lerp "lerp_eq") (step "(fx+ a (fx/ (fx* (fx- b a) num) den))") (hard "(if (fx< num den) a b)")
+        (xc "(xc (_cu/clampi x 0 65025))") (ship (lambda ((args str)) -> str (cat "(p/lerp-chan " args ")"))) (mir (lambda ((args str)) -> str (cat "(rm/lerp-chan " args ")"))))
+    (list
+      (same "web_paint_v11" "div255_truncates" "div255_raw_exact" "(t0 (fx+ x 128))" "(t0 (fx+ x 127))" "(p/div255 128)" "(rm/div255-raw 128)" "@h 128" "")
+      (pinned "web_v15f" xc "(xc (_cu/clampi x 0 65535))" "(p/v15-div255-exact 65535)" "(rm/div255-exact 65535)"
+        (row "div255_wide_clamp" "div255_exact_range" "(clamp-px x 0 65025)" "(clamp-px x 0 65535)" "@h 65535" "div255_eq"))
+      (pinned "web_v15f" xc "(xc (_cu/clampi x 255 65025))" "(p/v15-div255-exact 0)" "(rm/div255-exact 0)"
+        (row "div255_raised_floor" "div255_exact_mono" "(clamp-px x 0 65025)" "(clamp-px x 255 65025)" "@h 0 0" "div255_eq"))
+      (same "web_v15f" "blend_swapped_weights" "blend_chan_range" "(fx+ (fx* s ac) (fx* d (fx- 255 ac)))" "(fx+ (fx* d ac) (fx* s (fx- 255 ac)))"
+        "(p/v15-blend-channel 255 0 1)" "(rm/blend-chan 255 0 1)" "@h 255 0 1" "")
+      ;; Without the guard on a zero divisor the extractor emits no typed definition, so that fault never reaches a proof.
+      (same "render_rich" "lerp_wrong_fallback" "lerp_chan_den_nonpos" "(if (fx<= den 0) a" "(if (fx<= den 0) b"
+        (funcall ship "1 2 1 0") (funcall mir "1 2 1 0") "@h 1 2 1 0" "")
+      (same "render_rich" "lerp_adds_stops" "lerp_chan_between" step "(fx+ a (fx/ (fx* (fx+ b a) num) den))"
+        (funcall ship "100 200 1 2") (funcall mir "100 200 1 2") "@h 100 200 1 2" lerp)
+      (same "render_rich" "lerp_hard_step" "lerp_chan_between" step hard
+        (funcall ship "0 100 1 2") (funcall mir "0 100 1 2") (cat "(@h 0 100 1 2" (by-decide 5) ").2.2.2.2") lerp)
+      (same "render_rich" "lerp_misses_far_stop" "lerp_chan_endpoints" step "(fx+ a (fx/ (fx* (fx- b a) (fx- num 1)) den))"
+        (funcall ship "0 255 1 1") (funcall mir "0 255 1 1") "@h 0 255 1" lerp)
+      ;; Both ends stay exact; only the middle shows that the ramp rounds to the nearest level instead of down.
+      (same "render_rich" "lerp_rounds_to_nearest" "lerp_chan_endpoints" step "(fx+ a (fx/ (fx+ (fx* (fx- b a) num) (fx/ den 2)) den))"
+        (funcall ship "0 1 1 2") (funcall mir "0 1 1 2") (cat "(@h 0 1 1" (by-decide 4) ").2.2") lerp)
+      (same "render_rich" "lerp_runs_backwards" "lerp_chan_mono" step "(fx- a (fx/ (fx* (fx- b a) num) den))"
+        (funcall ship "0 255 1 1") (funcall mir "0 255 1 1") "@h 0 255 0 1 1" lerp)
+      ;; Still monotone, but the ramp covers only half of the distance.
+      (same "render_rich" "lerp_rises_half" "lerp_chan_mono" step "(fx+ a (fx/ (fx* (fx/ (fx- b a) 2) num) den))"
+        (funcall ship "0 255 1 1") (funcall mir "0 255 1 1") "@h 0 255 0 1 1" lerp))))
+
+;; Q16 gradients. The shipped sampler runs from a black stop at 0 to a red one; its red channel shows the weight.
+(def- gradient-faults () -> (list Fault)
+  (let ((ship-frac "(fx- t-q16 p0) 16) span) 0 65536)") (ship-ch "(_cu/clampi (fx+ a (fxshr (fx* (fx- b a) t-q16) 16)) 0 255)")
+        (mir-ch "(clamp-px (fx+ a (fxshr (fx* (fx- b a) t-q16) 16)) 0 255)")
+        (red (lambda ((far str) (x str)) -> str
+               (cat "(p/rgba-r (p/sample-stops-go (list (p/make-gradstopv18 " far " (fxshl 255 24))) (p/make-gradstopv18 0 0) " x "))"))))
+    (list
+      ;; A position never passes its far stop, so only a bound below 65536 shows: the far stop loses a level.
+      (pinned "web_v18" ship-frac "(fx- t-q16 p0) 16) span) 0 65535)" (funcall red "1" "1") "(rm/lerp-q16 0 255 (rm/grad-frac 1 0 1))"
+        (row "stop_weight_tops_early" "grad_frac_range" "span) 0 65536)" "span) 0 65535)" (cat "(h 1 0 1).2.2" (by-decide 5)) "grad_frac_eq"))
+      (pinned "web_v18" "(fxshl (fx- t-q16 p0) 16)" "(fxshl (fx- t-q16 p0) 15)" (funcall red "2" "1") "(rm/lerp-q16 0 255 (rm/grad-frac 1 0 2))"
+        (row "stop_weight_halved" "grad_frac_divisor_positive" "(fxshl (fx- x p0) 16)" "(fxshl (fx- x p0) 15)" "@h 1 0 2" ""))
+      (direct "web_v18" ship-ch "(fx+ a (fxshr (fx* b t-q16) 16))" "(p/lerp-ch 200 200 65536)" "(rm/lerp-q16 200 200 65536)"
+        (row "channel_adds_stops" "lerp_q16_range" mir-ch "(fx+ a (fxshr (fx* b t-q16) 16))" "h 200 200 65536" ""))
+      (direct "web_v18" "t-q16) 16)) 0 255)" "t-q16) 15)) 0 255)" "(p/lerp-ch 0 100 65536)" "(rm/lerp-q16 0 100 65536)"
+        (row "channel_overshoots" "lerp_q16_between" "t-q16) 16)) 0 255)" "t-q16) 15)) 0 255)" "@h 0 100 65536" ""))
+      (direct "web_v18" ship-ch "(if (fx< t-q16 65536) a b)" "(p/lerp-ch 0 100 32768)" "(rm/lerp-q16 0 100 32768)"
+        (row "channel_hard_step" "lerp_q16_between" mir-ch "(if (fx< t-q16 65536) a b)" "@h 0 100 32768" "")))))
+
+;; Every fault, in the order of the proof file.
+(def- faults () -> (list Fault)
+  (append (number-faults) (append (box-faults) (append (clamp-faults) (append (clip-faults) (append (store-faults)
+    (append (guard-faults) (append (blend-faults) (gradient-faults)))))))))
+
+;; Mirror rows of the faults.
+(def- fault-rows ((fs (list Fault)) (acc (list lx/Row))) -> (list lx/Row)
+  (if (null fs) (reverse acc) (fault-rows (cdr fs) (cons (Fault-row (car fs)) acc))))
+
+;; Faults in the code that feeds the kernels or uses their results, each in one definition: name, file, needle, replacement.
+(def- producer-faults () -> (list (vec str))
+  (list
+    (vec "number_position_masked" "lib/browser/web_v17.aln" "(pn (parse-css-num s i0 n))" "(pn (fxand (parse-css-num s i0 n) -513))")
+    (vec "number_starts_late" "lib/browser/web_v17.aln" "(scan-num-go s i1 n 0 0 -1 nil 0 neg)" "(scan-num-go s (fx+ i1 1) n 0 0 -1 nil 0 neg)")
+    (vec "number_unit_ignored" "lib/browser/web_v17.aln" "(u1 (unit-end s u0 n))" "(u1 u0)")
+    (vec "band_caps_too_deep" "lib/browser/paint_band.aln" "(top-end0 (fx+ y0 ncap))" "(top-end0 (fx+ y0 100000))")
+    (vec "band_cap_offset" "lib/browser/paint_band.aln" "(u8-vec-copy-str buf off row)" "(u8-vec-copy-str buf (fx+ off 4096) row)")
+    (vec "band_body_offset" "lib/browser/paint_band.aln" "(u8-vec-copy-str-2d buf off stride rem s1))))" "(u8-vec-copy-str-2d buf 0 stride rem s1))))")
+    (vec "border_box_ignored" "lib/browser/web_grid_table.aln" "(def- bb? ((st ws/Sty)) -> bool (fx= (ws/g0 \"bbox\" st) 1))" "(def- bb? ((st ws/Sty)) -> bool nil)")
+    (vec "style_default_one" "lib/browser/web_style.aln" "(def sg0 ((st Sty) (k str)) -> i64 (sg st k 0))" "(def sg0 ((st Sty) (k str)) -> i64 (sg st k 1))")
+    ;; The constructor is positional, so the packed words change places.
+    (vec "style_words_swapped" "lib/browser/web_style.aln" "(p1 i64) (p2 i64))\n" "(p2 i64) (p1 i64))\n")
+    (vec "stop_channels_swapped" "lib/browser/web_v18.aln" "(def- rgba-g ((c i64)) -> i64 (fxand (fxshr c 16) 255))" "(def- rgba-g ((c i64)) -> i64 (fxand (fxshr c 8) 255))")
+    (vec "span_blend_weight" "lib/browser/web_v15f.aln" "(fxor rs (fxshl bs 16)) gs (fx- 255 sa))" "(fxor rs (fxshl bs 16)) gs (fx- 256 sa))")
+    (vec "bitmap_rows_shifted" "lib/browser/paint_fx.aln" "(blit-bitmap-rows! buf w y0c y1c x0c x1c rx0 ry0" "(blit-bitmap-rows! buf w y0c y1c x0c x1c ry0 rx0")))
+
+;; Edits that step 2 must refuse, each with the start of its complaint. Both once stood in the table above. The first makes
+;; the shipped loop store every pixel twice and still end in the right place, while the mirror loses half of the span. The
+;; second lifts a bound that no position between two stops can reach.
+(def- decoys () -> (list (pair Fault str))
+  (list
+    (cons (pinned "web_v15f" "(fx+ off 8) end px))" "(fx+ off 4) end px))"
+            "(written (p/fill-u32-1! (mem 32) 0 8 (ink)) 31 0)" "(rm/fill-end 0 2)"
+            (row "fill_half_step" "fill_end_aval_no_trap" "(fill-end (+ off 8) (- rem 2))" "(fill-end (+ off 4) (- rem 2))" "" ""))
+          "edits differ on the witness: shipped 8, mirror 4")
+    (cons (pinned "web_v18" "(fx- t-q16 p0) 16) span) 0 65536)" "(fx- t-q16 p0) 16) span) 0 65537)"
+            "(p/rgba-r (p/sample-stops-go (list (p/make-gradstopv18 1 (fxshl 255 24))) (p/make-gradstopv18 0 0) 1))"
+            "(rm/lerp-q16 0 255 (rm/grad-frac 1 0 1))"
+            (row "stop_weight_above_one" "grad_frac_range" "span) 0 65536)" "span) 0 65537)" "" ""))
+          "the edit does not change the value 255")))
+;; The edits of the decoys.
+(def- decoy-faults ((ds (list (pair Fault str))) (acc (list Fault))) -> (list Fault)
+  (if (null ds) (reverse acc) (decoy-faults (cdr ds) (cons (car (car ds)) acc))))
+
+;; Complaints when the refused edits did not draw exactly the expected complaints.
+(def- judge-decoys ((ds (list (pair Fault str))) (got (list str)) (acc (list str))) -> (list str)
+  (cond ((and (null ds) (null got)) acc)
+        ((or (null ds) (null got)) (cons "step 2 did not refuse every decoy" acc))
+        ((s/ends-with (car got) (cat (at (Fault-row (car (car ds))) 0) ": " (cdr (car ds)))) (judge-decoys (cdr ds) (cdr got) acc))
+        (t (judge-decoys (cdr ds) (cdr got) (cons (cat "decoy drew another complaint: " (car got)) acc)))))
+
+;; The pixel min-width claim, proved again for a percentage test spelled `>= 1`.
+(def- percent-holds () -> str
+  (cat "intro padh cap mnw mnp mxw mxp w bb hmnw hmnp hmxw hmxp hw h\n"
+       "  have wrap : forall n : Int, Fx n -> aFxWrap n = n := by\n    intro n hn\n    unfold Fx at hn\n"
+       "    have e : Int.emod n 2305843009213693952 = n % 2305843009213693952 := rfl\n"
+       "    simp only [aFxWrap, aFxModVal, aFxHalf, e]\n    split <;> omega\n"
+       "  have closed : forall n : Int, Fx (aFxWrap n) := by\n    intro n\n"
+       "    have h0 := Int.emod_nonneg n (b := 2305843009213693952) (by omega)\n"
+       "    have h1 := Int.emod_lt_of_pos n (b := 2305843009213693952) (by omega)\n"
+       "    have e : Int.emod n 2305843009213693952 = n % 2305843009213693952 := rfl\n"
+       "    simp only [Fx, aFxWrap, aFxModVal, aFxHalf, e]\n    split <;> omega\n"
+       "  have zero : Fx 0 := by unfold Fx; omega\n"
+       "  have pct : Fx (browser_render_math_pct_typed cap mnp) := by\n"
+       "    simp only [browser_render_math_pct_typed, aFxDivInt]\n    split\n    . exact zero\n"
+       "    . exact closed _\n  have pct' : Fx (browser_render_math_pct_typed cap mxp) := by\n"
+       "    simp only [browser_render_math_pct_typed, aFxDivInt]\n    split\n    . exact zero\n"
+       "    . exact closed _\n"
+       "  have adj : forall x : Int, Fx x -> Fx (browser_render_math_adj_box_typed bb x padh) := by\n"
+       "    intro x hx\n    cases bb\n    . exact hx\n"
+       "    . show Fx (browser_render_math_pos0_typed (aFxSubInt x padh))\n"
+       "      unfold browser_render_math_pos0_typed\n      split\n      . exact closed _\n      . exact zero\n"
+       "  have pick : forall a b : Int, Fx a -> Fx b -> Fx (browser_render_math_max2_typed a b) /\\ Fx (browser_render_math_min2_typed a b) /\\\n"
+       "      a <= browser_render_math_max2_typed a b /\\ b <= browser_render_math_max2_typed a b := by\n"
+       "    intro a b ha hb\n"
+       "    simp only [browser_render_math_max2_typed, browser_render_math_min2_typed, wrap a ha, wrap b hb]\n"
+       "    refine .intro ?_ (.intro ?_ (.intro ?_ ?_)) <;> split <;> first | assumption | omega\n"
+       "  have inner : Fx (browser_render_math_clamp_b_typed bb padh cap mxw mxp true w) := by\n"
+       "    unfold browser_render_math_clamp_b_typed\n    dsimp only\n    repeat' split\n    all_goals first\n"
+       "      | exact hw\n      | exact (pick _ _ (pick _ _ hw (adj _ hmxw)).2.1 (adj _ pct')).2.1\n"
+       "      | exact (pick _ _ hw (adj _ hmxw)).2.1\n      | exact (pick _ _ hw (adj _ pct')).2.1\n"
+       "      | contradiction\n  unfold browser_render_math_clamp_content_typed\n"
+       "  generalize browser_render_math_clamp_b_typed bb padh cap mxw mxp true w = v at *\n"
+       "  have one := pick v _ inner (adj mnw hmnw)\n  unfold browser_render_math_clamp_b_typed\n"
+       "  simp only [wrap mnw hmnw, wrap 0 zero, h, ge_iff_le, dite_true, Bool.false_eq_true, dite_false]\n"
+       "  split\n  . exact Int.le_trans one.2.2.2 (pick _ _ one.1 (adj _ pct)).2.2.1\n  . exact one.2.2.2"))
+
+;; Behavior-preserving edits: an unreachable branch, a comparison whose equal case picks the same value, and an integer
+;; comparison spelled differently, which breaks the proof script but not the statement.
+(def- controls () -> (list lx/Row)
+  (list
+    (vec "same_band_guard" "band_guard_in_bounds" "(if (fx<= stride 0) nil " "(if (fx<= stride 0) t " "")
+    (vec "same_smaller_row" "band_hi_exact" "(if (fx< y1 cy1) y1 cy1)" "(if (fx<= y1 cy1) y1 cy1)" "")
+    (vec "same_percent_test" "clamp_content_ge_min_px" "(if (fx> p 0) (let" "(if (fx>= p 1) (let"
+         "decide_eq_true (@h 0 0 0 0 (-1) 0 (-5) false (by decide) (by decide) (by decide) (by decide) (by decide) (by decide))"
+         "clamp_b_min_eq" (percent-holds))))
+
+;; ---- Step 1: the checker between shipped code and mirror ----
+
+;; Files the checker reads.
+(def- checked-files () -> (list str)
+  (list (mirror) "lib/browser/paint_fx.aln" "lib/browser/paint_band.aln" "lib/browser/web_v17.aln" "lib/browser/web_v15f.aln"
+        "lib/browser/web_v18.aln" "lib/browser/render_rich.aln" "lib/browser/web_paint_v11.aln" "lib/browser/web_grid_table.aln"
+        "lib/browser/glyph_atlas.aln" "lib/browser/web_style.aln" "lib/common_util.aln" "lib/browser/limits.aln"
+        "lib/browser/layout.aln" "lib/raster_scan.aln" "bench/verify/browser/BrowserRenderMathExtracted.lean"))
+
+;; Copy the checked files below dir.
+(def- copy-tree ((files (list str)) (dir str)) -> bool (!fs !fs-ro !exec !try)
+  (or (null files)
+      (let ((dst (sh/path-join dir (car files))))
+        (and (sh/mkdir-p (sh/dirname dst)) (sh/cp-file (car files) dst) (copy-tree (cdr files) dir)))))
+
+;; Replace the only occurrence of a text in one file below dir.
+(def- edit-file ((dir str) (file str) (needle str) (repl str)) -> bool (!fs !fs-ro !try)
+  (let ((path (sh/path-join dir file)))
+    (bind ((ok bool) (txt str)) (vm/replace-unique (sh/read-file-or path "") needle repl)
+      (and ok (sh/write-atomic path txt 420)))))
+
+;; Snapshot below dir with one shipped edit.
+(def- shipped-tree ((dir str) (file str) (needle str) (repl str)) -> bool (!fs !fs-ro !exec !try)
+  (and (copy-tree (checked-files) dir) (edit-file dir file needle repl)))
+;; The same edit in the mirror of a snapshot.
+(def- edit-mirror ((dir str) (r lx/Row)) -> bool (!fs !fs-ro !try) (edit-file dir (mirror) (at r 2) (at r 3)))
+
+;; Two snapshots per fault: the shipped edit alone, and for a direct kernel the same edit in both copies.
+(def- stage ((fs (list Fault)) (dir str)) -> str (!fs !fs-ro !exec !try)
+  (if (null fs) ""
+    (let* ((f (car fs)) (r (Fault-row f)) (id (at r 0)) (both (cat dir "/both/" id)))
+      (cond ((not (shipped-tree (cat dir "/ship/" id) (Fault-file f) (Fault-needle f) (Fault-repl f)))
+             (cat id ": shipped edit is not unique in " (Fault-file f)))
+            ((and (eq (Fault-tie f) 'direct)
+                  (not (and (shipped-tree both (Fault-file f) (Fault-needle f) (Fault-repl f)) (edit-mirror both r))))
+             (cat id ": mirror edit is not unique"))
+            (t (stage (cdr fs) dir))))))
+;; True iff a complaint names a definition of the file.
+(def- names-file? ((found (list str)) (file str)) -> bool
+  (and (pairp found) (or (s/starts-with (car found) (cat "closure drift: " file "::")) (names-file? (cdr found) file))))
+
+;; Complaints about producer faults: each must make the closure check report a definition of the edited file.
+(def- judge-producers ((ps (list (vec str))) (dir str) (acc (list str))) -> (list str) (!fs !fs-ro !exec !try)
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (tree (cat dir "/producer/" (at p 0)))
+           (found (if (and (copy-tree (checked-files) tree) (edit-file tree (at p 1) (at p 2) (at p 3))) (rc/drift tree) nil)))
+      (judge-producers (cdr ps) dir
+        (if (names-file? found (at p 1)) acc (cons (cat (at p 0) ": no drift report for " (at p 1)) acc))))))
+
+;; Checker run on a snapshot; `--update` accepts a stale extraction but no drift between shipped code and mirror.
+(def- checker-job ((dir str) (root str) (id str) (mode str)) -> g/JobSpec !exec
+  (vec id (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                (cat root "/bench/verify/browser/check-browser-render-extraction.aln") mode)
+       (list (cons "PATH" (cat root "/build:" (sh/getenv-or "PATH" "")))) (cat dir "/" id) 300))
+;; Checker runs of every fault: the shipped edit alone, then the paired edit of a direct kernel.
+(def- checker-jobs ((fs (list Fault)) (dir str) (root str) (acc (list g/JobSpec))) -> (list g/JobSpec) !exec
+  (if (null fs) (reverse acc)
+    (let* ((id (at (Fault-row (car fs)) 0)) (acc1 (cons (checker-job dir root (cat "ship/" id) "--check") acc)))
+      (checker-jobs (cdr fs) dir root (if (eq (Fault-tie (car fs)) 'direct) (cons (checker-job dir root (cat "both/" id) "--update") acc1) acc1)))))
+
+;; Complaints about the checker runs: a shipped edit alone must be reported as drift, a paired edit must pass.
+(def- judge-checks ((rs (list g/Result)) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc)
+    (let* ((r (car rs)) (id (str (at r 0))) (out (cat (str (at r 2)) (str (at r 3))))
+           (ok (if (s/starts-with id "ship/") (and (fx= (at r 1) 1) (s/contains out "[FAIL] browser-render ") (s/contains out " drift"))
+                 (and (fx= (at r 1) 0) (s/contains out "[PASS] browser-render-math: ") (s/contains out "Updated ")))))
+      (judge-checks (cdr rs) (if ok acc (cons (cat id ": exit " (str (at r 1)) ": " (s/trunc (s/trim out) 300 "...")) acc))))))
+
+;; ---- Step 2: the same witness in the shipped code and in the mirror ----
+
+;; Program around the two expressions of a fault: marked buffers, clip rectangles, styles and plain card bands.
+(def- probe-text ((f Fault)) -> str
+  (cat "(import " (Fault-mod f) " :as p)\n(import browser.render_math :as rm)\n(import browser.web_style :as ws)\n(import browser.paint_band :as pb)\n"
+       "(import browser.layout :as lay)\n(import raster_scan :as rs)\n"
+       "(def b01 ((x bool)) -> i64 (if x 1 0))\n"
+       "(def mem ((n i64)) -> !u8-vec (u8-vec-make n 170))\n(def ink () -> i64 1099490840662)\n"
+       "(def first ((b &u8-vec) (i i64)) -> i64\n  (cond ((fx>= i (u8-vec-len b)) -1) ((fx= (u8-vec-ref b i) 170) (first b (fx+ i 1))) (t i)))\n"
+       "(def written ((b &u8-vec) (i i64) (none i64)) -> i64\n"
+       "  (cond ((fx< i 0) none) ((fx= (u8-vec-ref b i) 170) (written b (fx- i 1) none)) (t (fx+ i 1))))\n"
+       "(def clip ((c0 i64) (c1 i64)) -> i64 (fxor c0 (fxor (fxshl c1 26) (fxshl 1 39))))\n"
+       "(def right ((b i64)) -> i64 (fxand (fxshr b 26) 8191))\n(def width ((b i64)) -> i64 (if (fx< b 0) 0 (fx- (right b) (fxand b 8191))))\n"
+       "(def style ((bb i64) (mnw i64) (mnp i64) (mxw i64) (mxp i64)) -> ws/Sty\n"
+       "  (let ((st (ws/make-sty (map) t (map) \"\" \"\" 0 (map) (map) 0 0 16 20 1 0 0 0 255 \"\")))\n"
+       "    (ws/sp (ws/sp (ws/sp (ws/sp (ws/sp st \"bbox\" bb) \"minw\" mnw) \"minwp\" mnp) \"maxw\" mxw) \"maxwp\" mxp)))\n"
+       "(def band ((blen i64) (w i64) (tw i64) (cx0 i64) (cx1 i64) (y0 i64) (cy0 i64) (y1 i64) (cy1 i64)) -> !u8-vec\n"
+       "  (pb/blit-band-template! (mem blen) w cy0 cy1 y0 y1\n"
+       "    (pb/make-bandtemplate cx0 cx1 tw 0 0 0 nil 0 nil (vec) (pb/make-solid-span (fx- cx1 cx0) 305419775) \"\" (u8-vec-make 0 0) (u8-vec-make 0 0))))\n"
+       "(def main () -> i64 !io\n  (progn (print (cat \"shipped \" (str " (Fault-ship f) ") \" mirror \" (str " (Fault-mirror f) ")))\n    0))\n"))
+
+;; Names after `p/` in an expression.
+(def- called-names ((ws (list str)) (acc (map str bool))) -> (list str)
+  (if (null ws) (map-keys acc)
+    (called-names (cdr ws) (if (s/starts-with (car ws) "p/") (put acc (sub (car ws) 2 (len (car ws))) t) acc))))
+
+;; Names that a set does not hold.
+(def- absent ((names (list str)) (have (map str bool)) (acc (list str))) -> (list str)
+  (cond ((null names) acc) ((has have (car names)) (absent (cdr names) have acc)) (t (absent (cdr names) have (cons (car names) acc)))))
+
+;; Module text whose export list also names the given functions; the edited function stays as it is.
+(def- with-exports ((txt str) (names (list str)) (have (map str bool))) -> str
+  (let* ((new (absent names have nil)) (i (string-find txt "\n  (export" 0)))
+    (if (fx< i 0) "" (cat (sub txt 0 i) "\n  (export " (string-join new " ") " " (sub txt (fx+ i 10) (len txt))))))
+
+;; File of a module.
+(def- module-file ((mod str)) -> str (cat "lib/" (s/replace-all mod "." "/") ".aln"))
+
+;; Library overlay of one probe below dir: the called module with wider exports and, when `edited`, both edits. The rest
+;; comes from the checkout.
+(def- stage-probe ((f Fault) (dir str) (edited bool)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((called (module-file (Fault-mod f))) (path (sh/path-join dir called)) (r (Fault-row f)))
+    (and (copy-tree (add-file (Fault-file f) (list called (mirror))) dir)
+         (or (not edited) (and (edit-file dir (Fault-file f) (Fault-needle f) (Fault-repl f)) (edit-mirror dir r)))
+         (let ((txt (sh/read-file-or path "")))
+           (sh/write-atomic path (with-exports txt (called-names (s/split-ws (s/replace-all (s/replace-all (Fault-ship f) "(" " ") ")" " ")) (make-map))
+                                   (lx/exports txt)) 420))
+         (sh/write-atomic (sh/path-join dir "probe.aln") (probe-text f) 420))))
+;; Add a file to a list unless it is there.
+(def- add-file ((file str) (files (list str))) -> (list str) (if (member file files) files (cons file files)))
+
+;; Probe directories of every fault, before and after its edits; returns a complaint or "".
+(def- stage-probes ((fs (list Fault)) (dir str)) -> str (!fs !fs-ro !exec !try)
+  (if (null fs) ""
+    (let ((id (at (Fault-row (car fs)) 0)))
+      (if (and (stage-probe (car fs) (cat dir "/clean/" id) nil) (stage-probe (car fs) (cat dir "/edited/" id) t)) (stage-probes (cdr fs) dir)
+        (cat id ": cannot write its probe")))))
+
+;; Build and run jobs, two per fault.
+(def- probe-jobs ((fs (list Fault)) (dir str) (root str) (run bool) (acc (list g/JobSpec))) -> (list g/JobSpec)
+  (if (null fs) (reverse acc)
+    (let* ((id (at (Fault-row (car fs)) 0))
+           (job (lambda ((kind str)) -> g/JobSpec
+                  (let ((d (cat dir "/" kind id)))
+                    (vec (cat kind id)
+                         (if run (list (cat d "/probe") "--call" "main")
+                           (list (cat root "/build/alien") "--file" (cat d "/probe.aln") "--lib-dir" (cat d "/lib") "--lib-dir" (cat root "/lib") "--out-elf" (cat d "/probe")))
+                         nil nil 300)))))
+      (probe-jobs (cdr fs) dir root run (cons (funcall job "edited/") (cons (funcall job "clean/") acc))))))
+
+;; Compile check of every edited shipped module with the flags of pure library code. The probes compile only what they run.
+(def- compile-jobs ((fs (list Fault)) (dir str) (root str) (acc (list g/JobSpec))) -> (list g/JobSpec)
+  (if (null fs) (reverse acc)
+    (let* ((id (at (Fault-row (car fs)) 0)) (d (cat dir "/edited/" id)))
+      (compile-jobs (cdr fs) dir root
+        (cons (vec id (list (cat root "/build/alien") "--check-only" "--lib" "--strict-types" "--caps" "none" "--file" (cat d "/" (Fault-file (car fs)))
+                            "--lib-dir" (cat d "/lib") "--lib-dir" (cat root "/lib")) nil nil 300) acc)))))
+
+;; "shipped V mirror V" printed by a probe as a pair of values, or empty strings when the program failed.
+(def- probe-values ((r g/Result)) -> (pair str str)
+  (let ((ws (s/split-ws (str (at r 2)))))
+    (if (and (fx= (at r 1) 0) (fx>= (len ws) 4) (equal (nth 0 ws) "shipped") (equal (nth 2 ws) "mirror")) (cons (nth 1 ws) (nth 3 ws)) (cons "" ""))))
+
+;; Complaints about pairs of probe results, clean run first.
+(def- judge-probes ((rs (list g/Result)) (acc (list str))) -> (list str)
+  (if (or (null rs) (null (cdr rs))) (reverse acc)
+    (let* ((a (probe-values (car rs))) (b (probe-values (cadr rs))) (id (str (at (cadr rs) 0)))
+           (say (lambda ((v (pair str str))) -> str (cat "shipped " (car v) ", mirror " (cdr v))))
+           (why (cond ((or (equal (car a) "") (equal (car b) "")) (cat "probe failed: " (s/trunc (cat (str (at (car rs) 3)) (str (at (cadr rs) 2)) (str (at (cadr rs) 3))) 300 "...")))
+                      ((not (equal (car a) (cdr a))) (cat "copies differ on clean code: " (funcall say a)))
+                      ((not (equal (car b) (cdr b))) (cat "edits differ on the witness: " (funcall say b)))
+                      ((equal (car a) (car b)) (cat "the edit does not change the value " (car a)))
+                      (t ""))))
+      (judge-probes (cdr (cdr rs)) (if (equal why "") acc (cons (cat id ": " why) acc))))))
+
+;; ---- Runs ----
+
+;; Number of faults in whole-function mirrors.
+(def- count-direct ((fs (list Fault)) (n i64)) -> i64
+  (if (null fs) n (count-direct (cdr fs) (if (eq (Fault-tie (car fs)) 'direct) (fx+ n 1) n))))
+
+;; Run a list of jobs and judge the results; a missing result is a complaint.
+(def- judged ((jobs i64) (specs (list g/JobSpec)) (judge (fn ((list g/Result) (list str)) (list str)))) -> (list str)
+    (!io !fs-ro !exec !actors !try)
+  (let ((rs (sh/run-parallel jobs specs))) (if (fx= (len rs) (len specs)) (funcall judge rs nil) (list "missing result"))))
+;; First failed build, as a complaint.
+(def- judge-builds ((rs (list g/Result)) (acc (list str))) -> (list str)
+  (cond ((null rs) acc)
+        ((fx= (at (car rs) 1) 0) (judge-builds (cdr rs) acc))
+        (t (judge-builds (cdr rs) (cons (cat (str (at (car rs) 0)) ": build failed: " (s/trunc (cat (str (at (car rs) 2)) (str (at (car rs) 3))) 300 "...")) acc)))))
+
+;; Step 2 for a list of faults: complaints about its probes.
+(def- probe-problems ((fs (list Fault)) (dir str) (root str) (jobs i64)) -> (list str) (!io !fs !fs-ro !exec !actors !try)
+  (let ((err (stage-probes fs dir)))
+    (cond ((not (equal err "")) (list err))
+          ((null fs) nil)
+          (t (or (judged jobs (append (compile-jobs fs dir root nil) (probe-jobs fs dir root nil nil)) judge-builds) (judged jobs (probe-jobs fs dir root t nil) judge-probes))))))
+
+;; The closure check on the checkout, steps 1 and 2 for the picked faults, and the producer faults and decoys on a full
+;; run; returns the exit code.
+(def- check-shipped ((fs (list Fault)) (ps (list (vec str))) (ds (list (pair Fault str))) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (g/with-owned-temp "browser-mutants"
+    (lambda ((dir str)) -> i64
+      (let* ((root (sh/abs-path ".")) (err (stage fs dir))
+             (bad (if (not (equal err "")) (list err)
+                    (or (rc/drift root)
+                        (judge-producers ps dir nil)
+                        (judged jobs (checker-jobs fs dir root nil) judge-checks)
+                        (probe-problems fs dir root jobs)
+                        (judge-decoys ds (probe-problems (decoy-faults ds nil) (cat dir "/decoys") root jobs) nil)))))
+        (if (pairp bad) (progn (print-err (cat "[FAIL] browser mutants, shipped side:\n  " (string-join bad "\n  "))) 1)
+          (progn (print (cat "[PASS] browser: " (str (rc/pin-count)) " shipped definitions around the mirror unchanged; " (str (len ps)) " producer faults reported"))
+                 (print (cat "[PASS] browser: " (str (len fs)) " shipped edits rejected as drift; " (str (count-direct fs 0))
+                             " accepted once the mirror carries the same edit"))
+                 (print (cat "[PASS] browser: " (str (len fs)) " witnesses run through the shipped code and the mirror: same value before, same wrong value after; "
+                             (str (len ds)) " mismatched edits refused"))
+                 0))))))
+
+;; Faults picked with --only; everything when nothing is selected.
+(def- select ((fs (list Fault)) (only (map str bool)) (acc (list Fault))) -> (list Fault)
+  (cond ((null fs) (reverse acc))
+        (t (select (cdr fs) only (if (or (fx= (len only) 0) (has only (at (Fault-row (car fs)) 0))) (cons (car fs) acc) acc)))))
+;; A list of names as a set.
+(def- name-set ((ws (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null ws) acc (name-set (cdr ws) (put acc (car ws) t))))
+
+;; The mirror with its faults and controls.
+(def- render-math ((fs (list Fault))) -> lx/Extract (!fs-ro !try)
+  (lx/make-Extract "render_math" (mirror) "BrowserRenderMathExtracted" "bench/verify/browser/BrowserRenderMathExtracted.lean"
+    (lx/export-roots (mirror) "browser.render_math") nil (fault-rows fs nil) (controls)))
+
+;; First column of every row, which names its directories.
+(def- row-ids ((rows (list (vec str))) (acc (list str))) -> (list str) (if (null rows) (reverse acc) (row-ids (cdr rows) (cons (at (car rows) 0) acc))))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))) (fs (faults)))
+    (bind ((ok bool) (o g/GateOpts) (_err str)) (g/parse-gate-opts (append (list "--jobs" "4") args))
+      (let* ((opts (g/GateOpts-run o)) (only (vm/RunOpts-only-ids opts)) (picked (if ok (select fs (name-set only (make-map)) nil) nil))
+             (ms (list (render-math fs)))
+             (errs (append (g/id-errors (row-ids (append (producer-faults) (fault-rows (decoy-faults (decoys) nil) nil)) nil) (make-map) nil)
+                     (lx/table-errors (render-proof) ms))))
+        (if (pairp errs) (lx/refuse "browser" errs)
+          (g/run-owned "browser-render-mutants" 3600
+            (lambda () -> i64
+              (let ((rc (if (null picked) 0 (check-shipped picked (if (null only) (producer-faults) nil) (if (null only) (decoys) nil) (vm/RunOpts-jobs opts)))))
+                (if (fx= rc 0) (lx/run-family "browser" (render-proof) ms args) rc)))))))))

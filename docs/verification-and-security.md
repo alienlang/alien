@@ -219,6 +219,90 @@ of 5 and report the actual count in `--fuzz-only --json`.
 The ELF kernel corpus always runs. The custom codec, f32 math, Zstd FSE/frame, Ogg, MP4, PCAP and
 network packet runners remain separate; use their existing `verify-*` targets.
 
+Four older proof families have their own suites, because their sources, imports or inline extraction do not fit a suite
+manifest. They run through [`lean_extract_mutants.aln`](../tests/alien_s/lean_extract_mutants.aln), which uses the stages of
+the vault and Alien-S gate, [`lean_mutant_gate.aln`](../tests/alien_s/lean_mutant_gate.aln). They plant source faults, but
+only the privacy suite plants them in code that ships:
+
+- `make verify-interlock` runs [`test-interlock-mutants.aln`](../bench/verify/interlock/test-interlock-mutants.aln)
+  over the four embedded kit modules, which are example code in `examples/wasm_embedded/`. `InterlockFsm.lean` is a
+  handwritten model, so its own theorems have no mutant.
+- `make verify-mvc` runs [`test-privacy-mutants.aln`](../bench/verify/privacy/test-privacy-mutants.aln) over the
+  privacy policy kernel, which ships: the AlienMVC sync, warehouse and ML gates call it.
+- `make verify-audio-rt` runs [`test-voice-alloc-mutants.aln`](../bench/verify/audio_rt/test-voice-alloc-mutants.aln)
+  over a reference model of a voice allocator that only tests import.
+- `make verify-browser-render` runs
+  [`test-browser-render-mutants.aln`](../bench/verify/browser/test-browser-render-mutants.aln) over a
+  [proof mirror](#what-the-browser-rendering-proofs-cover) of browser code, not over the browser code itself.
+
+A kill needs all of this:
+
+- The edited source compiles.
+- It extracts to different definitions with the same headers.
+- Lean rejects the frozen proof in the place the row names, and the axiom report of the theorem shows the failed step.
+- The kernel proves that the committed statement is false for the edited definitions.
+- That proof still holds when each recursive function that runs out of fuel answers an unknown function of its arguments.
+  Fuel exists only in the extraction, so a difference that shows only without it says nothing about the program. The vault
+  and Alien-S gate checks this too.
+- No other row of the suite makes the same edit, not even against another theorem. Two spellings of the same change still
+  count as two edits.
+
+A timeout, an extraction failure or an edit whose claim still holds is never a kill. Before the first mutant, the clean
+source must extract to the committed text, and every targeted theorem must prove the exact claim that the refutations
+negate. That claim is stated before any helper of the suite, so a helper cannot change its meaning. A
+behavior-preserving edit that breaks a proof script is a control: it needs a second proof that its claim still holds.
+[`lean_extract_mutants_test.aln`](../tests/alien_s/lean_extract_mutants_test.aln), part of `make verify-interlock`, keeps
+trying to get false kills past the gate. Every public theorem of these files needs a mutant or a stated reason why none
+can reach it. The default is four workers; set `MUTANT_JOBS` to change it.
+
+The gate does not check that the inputs of a refutation are values that the shipped function can receive. An edit that shows
+only for an integer beyond 64 bits, or for a value of another type, would count as a kill, so such a row must be refused in
+review. This holds for all four suites. The browser suite also runs paired inputs through compiled code, but it does not check
+that they are the inputs of the refutation.
+
+#### What the Browser Rendering Proofs Cover
+
+[`lib/browser/render_math.aln`](../lib/browser/render_math.aln) is a proof mirror: 42 small functions written so that
+`alien-lean` can extract them. No build ships it. The theorems in `BrowserRenderMath.lean` are about the mirror. They say
+something about the browser only as far as these checks tie the two together:
+
+- **Whole-function mirrors (21):** The shipped definition must equal the mirror's, helper by helper. They are `q4c`,
+  `q4-end`, `clamp-px`, `pos0`, `imin`, `imax`, `pct`, `adj-box`, `add-box`, `clamp-b`, `pk-pn`, `pk-pe`, `pe-pos`,
+  `pe-ops`, `pe-dim`, `pe-q16`, `pat-range-base`, `div255`, `v15-blend-channel`, `lerp-chan` and `lerp-ch`.
+- **Partial mirrors (21):** The mirror repeats one expression of a larger shipped function, or a loop in another form.
+  They cover the fields of a packed number, the digit steps of the number scanner, the width clamp on unpacked style
+  fields, span clipping, pixel offsets, the store guard and end of the fill loop, the admission guard and row range of a
+  card band, clamped division by 255 and the gradient weight. The shipped function is pinned as text, and a person
+  compared it with the mirror.
+- **Producers and consumers:** Every library definition that those shipped functions reach is pinned by
+  [`render_closure.aln`](../bench/verify/browser/render_closure.aln), from the CSS number parser and the style lookup to the
+  row copies, with the types and structs behind them. A change, a new callee, or a name that nothing defines and that is
+  not a known builtin fails `make verify-browser-render` until someone compares it and updates the pin.
+- **Running both:** Each fault in the mutant suite runs the shipped function and the mirror on the same witness. Both must
+  give the same right value before the edits and the same wrong value after them.
+  [`test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln) compares them on random, boundary and
+  complete small domains.
+
+Not covered:
+
+- No proof says that the shipped code and the mirror agree on every input.
+- The callers of the pinned functions are not checked, so nothing proves that they meet a theorem's assumptions. Some
+  theorems cover inputs that no current caller sends, such as a gradient with a zero divisor.
+- Two kinds of length take a shortcut in `v17-eval-css-len-px` that never reaches the mirrored number scanner: whole
+  pixels of up to five digits, such as `12px`, and zeros without a unit, such as `-0` or `0.0`. No theorem covers them.
+  The test above compares the first kind with the scanner for every string of one to five digits, with either sign or
+  none, under four ranges. It checks the second kind against a separate rule on every string of up to six characters
+  from `0`, `1`, `.`, `+` and `-`.
+- `v15-blend-channel`, `lerp-chan`, `lerp-ch`, `sample-stops-go` and `div255-fast` are library code that no browser build
+  reaches today. Only tests lead to them, so the theorems about their mirrors say nothing about a running browser.
+- Runtime builtins (`u8-vec-blit-2d`, `u8-vec-copy-str-2d`, `u8-vec-set-u64`, `bytes-find-byte` and others) cannot be
+  pinned here. Neither can the compiler.
+- Shipped `clip-box` clamps the far edge to the clip and adds the extent without saturation. The mirror clamps it to the
+  clipped near edge after a saturated sum. They agree for nonnegative extents below the Q4 limit. For a negative extent
+  production returns an empty box through a separate test that the mirror does not model.
+- The fill theorems bound the written bytes, not the pixel values. The translucent row blend, the scaling and
+  blending of bitmap rows, glyph drawing and the copying of card caps and bodies are pinned as text without a theorem.
+
 ### Real Extracted Theorems in This Repository
 
 Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorryAx`:
@@ -690,7 +774,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**430** Lean 4 proof files prove **16,447 public / 23,360 total deduplicated theorems** with
+**430** Lean 4 proof files prove **16,458 public / 23,379 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -1118,16 +1202,16 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** [`bench/verify/interlock/`](../bench/verify/interlock/) (`InterlockFsm`, `EmbeddedKitProofs`, `DspSignalExtracted`, `InterlockExtracted`, `Crc8FrameExtracted`, `PowerBudgetExtracted`)
   - **Files:** 6
   - **Public Theorems:** 24
-  - **Total Theorems:** 69
+  - **Total Theorems:** 71
   - **Make Target / Notes:** `make verify-interlock` (also run by `make verify`; Init-only capability interlock FSM + 288-entry transition-table parity & one-byte tamper gate, plus zero-drift `alien-lean` extracted proofs over all 4 modules in `examples/wasm_embedded/{dsp_signal,interlock_fsm,crc8_frame,power_budget}.aln`, audited via `bench/verify/run_verify.aln --verify-acr-file`)
 - **Audio DSP (`audio_rt`) Shared Model, Kernels & Helpers:**
   - **Directory / Files:** [`bench/verify/audio_rt/`](../bench/verify/audio_rt/) (`AdspCertificates`, `AdspHelpers`, `AdspWave345`, `AdspPhase2`, `AdspPhase3`)
   - **Files:** 5
-  - **Public Theorems:** 248
-  - **Total Theorems:** 248
+  - **Public Theorems:** 251
+  - **Total Theorems:** 251
   - **Make Target / Notes:** `make verify-audio-rt` (also run by `make verify`; see [Audio DSP Design](designs/audio/alien-audio-dsp-design.md#64-lean-4-theorems), [Extended Architecture Design](designs/audio/alien-audio-dsp-phase2-design.md), and [Neural, Opus & Plugin Architecture Design](designs/audio/alien-audio-dsp-phase3-design.md)):
     - [`AdspCertificates.lean`](../bench/verify/audio_rt/AdspCertificates.lean) (**151** Init-only theorems) is generated by [`audio_rt.cert`](../lib/audio_rt/cert.aln) and [`audio_rt.cert_emit`](../lib/audio_rt/cert_emit.aln) from `AdspModel.lean.in` and six certified DSP kernels (`adsp_w1_gain_mix`, `adsp_w1_biquad8`, `adsp_w2_svf16`, `adsp_w1_delay`, `adsp_w3_synth64`, `adsp_w6_comp_lim`), with `AdspContract.txt` freezing the 133 shared-model theorems.
-    - [`AdspHelpers.lean`](../bench/verify/audio_rt/AdspHelpers.lean) (**16** theorems importing `AlienPrelude`, including `voice_alloc_unique`, `voice_alloc_bounded`, and `voice_alloc_steals_oldest`, frozen by `AdspHelpersContract.txt`) proves properties over extracted [`audio_rt.voice_alloc`](../lib/audio_rt/voice_alloc.aln) with byte-exact freshness checks.
+    - [`AdspHelpers.lean`](../bench/verify/audio_rt/AdspHelpers.lean) (**19** theorems importing `AlienPrelude`, including `voice_alloc_unique`, `voice_alloc_bounded`, and `voice_alloc_steals_oldest`, frozen by `AdspHelpersContract.txt`) proves properties over extracted [`audio_rt.voice_alloc`](../lib/audio_rt/voice_alloc.aln), a reference model that only tests import, with byte-exact freshness checks.
     - [`AdspWave345.lean`](../bench/verify/audio_rt/AdspWave345.lean) (**27** Init-only theorems, frozen by
       `AdspWave345Contract.txt`) proves AArch64 linear-scan bitmask register/spill disjointness and
       architectural range safety (`a64_regalloc`), mixed-radix FFT butterfly bounds/distinctness, W4
@@ -1215,8 +1299,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **AlienPrivacy:**
   - **Directory / Files:** [`bench/verify/privacy/`](../bench/verify/privacy/) (`AlienPicPrivacyCert`, `PrivacyPolicyExtracted`, `PrivacySafety`)
   - **Files:** 3
-  - **Public Theorems:** 73
-  - **Total Theorems:** 99
+  - **Public Theorems:** 76
+  - **Total Theorems:** 107
   - **Make Target / Notes:** `make verify-mvc` (also run by `make verify`; imports `AlienPrelude.lean`; see [Verified Privacy Guide](privacy.md))
 - **AlienGames:**
   - **Directory / Files:** [`bench/verify/game/`](../bench/verify/game/) (`GameExtracted`, `GameProofs`)
@@ -4163,14 +4247,21 @@ promotion into `.github/workflows/multi-target.yml`).
 - **AlienBrowser Rendering Math & Bounds Proofs (`bench/verify/browser/`):**
   - **Directory / Files:** [`bench/verify/browser/`](../bench/verify/browser/) (`BrowserRenderMathExtracted`, `BrowserRenderMath`)
   - **Files:** 2
-  - **Public Theorems:** 45
-  - **Total Theorems:** 92
-  - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; Tier-1 mechanically extracted Lean 4.36.0 proofs over zero-import pure [`lib/browser/render_math.aln`](../lib/browser/render_math.aln) with 42 mirrored production kernels = 21 direct 1-to-1 full-definition mirrors plus 21 structurally pinned compound/sub-AST kernels and 0 unpinned standalone exports, mechanically pinned with strict export uniqueness, per-file exact qualified helper checks, anti-shadowing checks, full ordered signatures, and O(N) structural AST checks across 35 production function pins in 10 `lib/browser/*.aln` modules plus 7 resolved-import pins and 5 transitive helper pins in `lib/common_util.aln` and `lib/browser/limits.aln` by [`bench/verify/browser/check-browser-render-extraction.aln`](../bench/verify/browser/check-browser-render-extraction.aln), verifying CSS number and math-expression bit packing, exact `10^8` scanner overflow threshold, box sizing and min/max clamping against exact mathematical percentages, Q4 floor/span clipping, 8-byte-headroom `fill-end`/`u64-lane?` guard equivalence and zero-trap `AVal` bounds, sc=2 text and card-band guards establishing all admission invariants (`min_p <= plen`, text-range, width/height, `w = tw`, exact `band-lo`/`band-hi`, and `body1` row-length invariants), and `div255`/gradient/alpha-blend ranges and monotonicity; `0 sorry`, `0` custom axioms, paired with differential production parity and exhaustive 16,777,216/16,777,216 byte-triple `v15-blend-channel`, 65,536/65,536 byte-pair `v15-eff-opacity`, and 65,026/65,026 `[0..65025]` `v15-div255-exact` oracle checks in [`tests/browser/test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln))
+  - **Public Theorems:** 50
+  - **Total Theorems:** 98
+  - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; `0 sorry`, `0`
+    custom axioms). The extraction and the theorems are about
+    [`lib/browser/render_math.aln`](../lib/browser/render_math.aln), a proof mirror of browser code that never ships.
+    [What the browser rendering proofs cover](#what-the-browser-rendering-proofs-cover) lists the 21 whole-function
+    mirrors, the 21 partial ones, the checks in
+    [`check-browser-render-extraction.aln`](../bench/verify/browser/check-browser-render-extraction.aln) and the gaps.
+    Topics: CSS number packing and overflow, box sizing and exact width clamping, span clipping, fill bounds, text and
+    card-band admission, rounded division by 255, blending and exact gradient steps.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **430**
-  - **Public Theorems:** **16,447**
-  - **Total Theorems:** **23,360**
+  - **Public Theorems:** **16,458**
+  - **Total Theorems:** **23,379**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

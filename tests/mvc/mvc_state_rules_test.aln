@@ -1,0 +1,227 @@
+;;; tests/mvc/mvc_state_rules_test.aln -- Pure AlienMVC decision rules checked over complete small domains: the sync
+;;; cursor (every state against every event, snapshot and reauthorization), capability attenuation, and the CSRF,
+;;; strong-parameter and parameter-namespace rules that the request suites reach only through the full pipeline.
+;;; main returns 42 on success. The expected results come from the rules written here, not from the code under test.
+(import result :as res)
+(import mvc.core :as core)
+(import mvc.params :as p)
+(import mvc.schema :as sch)
+(import mvc.session :as s)
+(import mvc.sync :as sy)
+(import mvc.types :as mt)
+(import mvc.test_pure :as tc)
+(import mvc.universal :as u)
+(import web.mw :as mw)
+(import web.types :as w)
+(import mvc_test_kit :only (chk ok))
+
+;; ---------------------------------------------------------------------------
+;; 1. Sync cursor. A position is generation * 10 + sequence, so ordering positions is the lexicographic order.
+;; ---------------------------------------------------------------------------
+
+;; What a cursor should be: mode 'live, 'resync or 'revoked, its own position, and its resync target (0 unless 'resync).
+(struct Want (mode sym) (pos i64) (target i64))
+;; Every field of a cursor, each on its own: a position would hide a generation and a sequence that are wrong together.
+(struct Seen (mode sym) (channel str) (gen i64) (sq i64) (target-gen i64) (target-sq i64))
+
+;; Largest of two positions.
+(def- top ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; Live cursor on channel "c" at position pos.
+(def- live-at ((pos i64)) -> sy/SyncCursor (ok (sy/sync-cursor-init "c" (fx/ pos 10) (fxmod pos 10))))
+
+;; Fields of a real cursor.
+(def- seen ((c sy/SyncCursor)) -> Seen
+  (let ((ch (sy/synccursor-channel c)) (g (sy/synccursor-db-gen c)) (q (sy/synccursor-last-seq c)))
+    (match (sy/synccursor-state c)
+      ((sy/SyncLive) (make-seen 'live ch g q 0 0))
+      ((sy/SyncNeedsResync tg tq) (make-seen 'resync ch g q tg tq))
+      ((sy/SyncRevoked) (make-seen 'revoked ch g q 0 0)))))
+;; True iff a cursor on channel "c" has exactly the fields of x.
+(def- is-p ((c sy/SyncCursor) (x Want)) -> bool
+  (equal (seen c) (make-seen (want-mode x) "c" (fx/ (want-pos x) 10) (fxmod (want-pos x) 10) (fx/ (want-target x) 10) (fxmod (want-target x) 10))))
+
+;; Fields as text.
+(def- seen-text ((y Seen)) -> str
+  (cat (str (seen-mode y)) " " (seen-channel y) " " (str (seen-gen y)) "." (str (seen-sq y)) "/" (str (seen-target-gen y)) "." (str (seen-target-sq y))))
+
+;; Label of one failing case.
+(def- lbl ((what str) (c sy/SyncCursor) (e i64) (same bool)) -> str
+  (cat "cursor " what " from " (seen-text (seen c)) " at " (str e) (if same "" " other channel")))
+
+;; Rule for a delta: apply it only on a live cursor at exactly the next sequence of the same generation. A covered one
+;; is dropped, and any other one asks for a snapshot no older than both the cursor and the delta.
+(def- want-delta ((x Want) (e i64) (same bool)) -> (pair Want bool)
+  (let ((pos (want-pos x)))
+    (cond
+      ((or (not same) (not (eq (want-mode x) 'live))) (cons x nil))
+      ((and (fx= (fx/ e 10) (fx/ pos 10)) (fx<= e pos)) (cons x nil))
+      ((fx= e (fx+ pos 1)) (cons (make-want 'live e 0) t))
+      (t (cons (make-want 'resync pos (top pos e)) nil)))))
+
+;; Rule for a resync request: only raise the target, never lower it and never revive a revoked cursor.
+(def- want-resync ((x Want) (e i64) (same bool)) -> Want
+  (cond
+    ((or (not same) (eq (want-mode x) 'revoked)) x)
+    (t (make-want 'resync (want-pos x) (top e (top (want-pos x) (want-target x)))))))
+
+;; Feed one event and compare both the cursor and the apply decision.
+(def- step-ok ((what str) (c sy/SyncCursor) (ev sy/SyncWireEvent) (e i64) (same bool) (want Want) (applied bool)) -> i64
+  (let ((r (sy/sync-cursor-advance c ev)))
+    (chk (lbl what c e same) (and (is-p (car r) want) (equal (cdr r) applied)))
+    1))
+
+;; Delta, resync, snapshot and reauthorization at position e on the cursor's channel or another one. `x` is the state that
+;; the cursor must be in, built from the loop that asked for it and not read back from the cursor.
+(def- at-pos ((c sy/SyncCursor) (x Want) (e i64) (same bool)) -> i64
+  (let* ((ch (if same "c" "d")) (g (fx/ e 10)) (q (fxmod e 10)) (floor (top (want-pos x) (want-target x)))
+         (snap (sy/sync-cursor-apply-snapshot c ch g q)) (re (sy/sync-cursor-reauthorize c ch g q))
+         (snap-ok (and same (not (eq (want-mode x) 'revoked)) (fx>= e floor)))
+         (re-ok (and same (eq (want-mode x) 'revoked) (fx>= e (want-pos x)))) (after (make-want 'live e 0))
+         (n0 (if (fx= q 0) 0
+               (let ((d (want-delta x e same)))
+                 (step-ok "delta" c (sy/SyncWireDelta (ok (sy/sync-delta-make ch q g "post" 'put 1 1 "{}"))) e same (car d) (cdr d)))))
+         (n1 (step-ok "resync" c (sy/SyncWireResync ch g q) e same (want-resync x e same) nil)))
+    (chk (lbl "snapshot" c e same) (match snap ((res/Ok c1) (and snap-ok (is-p c1 after))) ((res/Err _) (not snap-ok))))
+    (chk (lbl "reauthorize" c e same) (match re ((res/Ok c1) (and re-ok (is-p c1 after))) ((res/Err _) (not re-ok))))
+    (fx+ 2 (fx+ n0 n1))))
+
+;; Every position 10..13, 20..23, 30..33 on both channels.
+(def- all-pos ((c sy/SyncCursor) (x Want) (e i64) (acc i64)) -> i64
+  (cond
+    ((fx> e 33) acc)
+    ((fx> (fxmod e 10) 3) (all-pos c x (fx+ e 6) acc))
+    (t (all-pos c x (fx+ e 1) (fx+ acc (fx+ (at-pos c x e t) (at-pos c x e nil)))))))
+
+;; Out-of-range generations and sequences, a corrupt frame, a keepalive and a revocation.
+(def- odd-events ((c sy/SyncCursor) (x Want)) -> i64
+  (let* ((mx (sy/SYNC-MAX-SEQ)) (mode (want-mode x))
+         (hold (if (eq mode 'live) (make-want 'resync (want-pos x) (want-pos x)) x))
+         (gone (make-want 'revoked (want-pos x) 0)))
+    (fx+ (fold-odd c x hold (list (cons 0 1) (cons (fx+ mx 1) 1) (cons 1 -1) (cons 1 (fx+ mx 1))) 0)
+      (fx+ (step-ok "corrupt frame" c (sy/SyncWireInvalid "bad") 0 t hold nil)
+        (fx+ (step-ok "keepalive" c (sy/SyncWireKeepalive) 0 t x nil) (step-ok "revocation" c (sy/SyncWireRevoked "out") 0 t gone nil))))))
+
+;; An out-of-range resync only asks a live cursor to refresh; an out-of-range snapshot or reauthorization is refused.
+(def- fold-odd ((c sy/SyncCursor) (x Want) (hold Want) (bad (list (pair i64 i64))) (n i64)) -> i64
+  (if (null bad) n
+    (let ((g (car (car bad))) (q (cdr (car bad))))
+      (step-ok "out-of-range resync" c (sy/SyncWireResync "c" g q) g t hold nil)
+      (chk (lbl "out-of-range snapshot" c g t)
+           (and (match (sy/sync-cursor-apply-snapshot c "c" g q) ((res/Err _) t) (_ nil))
+                (match (sy/sync-cursor-reauthorize c "c" g q) ((res/Err _) t) (_ nil))))
+      (fold-odd c x hold (cdr bad) (fx+ n 2)))))
+
+;; Checks run so far and the distinct cursor states they started from.
+(struct Tally (n i64) (states (map str bool)))
+
+;; All checks for one cursor, which must be in state x on channel "c".
+(def- one-cursor ((c sy/SyncCursor) (x Want) (acc Tally)) -> Tally
+  (progn
+    (chk (lbl "start" c 0 t) (is-p c x))
+    (make-tally (fx+ (tally-n acc) (fx+ (all-pos c x 10 0) (odd-events c x))) (put (tally-states acc) (seen-text (seen c)) t))))
+
+;; One cursor waiting at every target from tgt up, on a cursor at pos.
+(def- cursors-at ((pos i64) (tgt i64) (acc Tally)) -> Tally
+  (cond
+    ((fx> tgt 33) acc)
+    ((fx> (fxmod tgt 10) 3) (cursors-at pos (fx+ tgt 6) acc))
+    (t (let ((r (sy/sync-cursor-advance (live-at pos) (sy/SyncWireResync "c" (fx/ tgt 10) (fxmod tgt 10)))))
+         (cursors-at pos (fx+ tgt 1) (one-cursor (car r) (make-want 'resync pos tgt) acc))))))
+
+;; Every live position with its revoked form and its waiting cursors.
+(def- all-cursors ((pos i64) (acc Tally)) -> Tally
+  (cond
+    ((fx> pos 33) acc)
+    ((fx> (fxmod pos 10) 3) (all-cursors (fx+ pos 6) acc))
+    (t (let* ((c (live-at pos)) (dead (car (sy/sync-cursor-advance c (sy/SyncWireRevoked "x")))))
+         (all-cursors (fx+ pos 1)
+           (cursors-at pos pos (one-cursor dead (make-want 'revoked pos 0) (one-cursor c (make-want 'live pos 0) acc))))))))
+
+;; 12 live + 12 revoked + 78 waiting cursors, all different; per cursor 24 positions with 3 checks, 18 deltas and 11 odd
+;; events.
+(def- cursor-tests () -> bool
+  (let* ((r0 (all-cursors 10 (make-tally 0 (map)))) (n (tally-n r0)) (k (len (tally-states r0))) (mx (sy/SYNC-MAX-SEQ)) (edge (ok (sy/sync-cursor-init "c" 1 (fx- mx 1))))
+         (d (sy/SyncWireDelta (ok (sy/sync-delta-make "c" mx 1 "post" 'put 1 1 "{}")))) (r (sy/sync-cursor-advance edge d)))
+    (and (chk (cat "distinct cursor states " (str k)) (fx= k 102))
+         (chk (cat "cursor case count " (str n)) (fx= n (fx* 102 (fx+ (fx* 24 3) (fx+ 18 11)))))
+         (chk "cursor reaches the last sequence" (and (cdr r) (fx= (sy/synccursor-last-seq (car r)) mx))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Capabilities: all 1,024 sets against every single right, and all 64 host policies
+;; ---------------------------------------------------------------------------
+
+;; True iff bit b of m is set.
+(def- bit-p ((m i64) (b i64)) -> bool (fx= (fxand (fxshr m b) 1) 1))
+
+;; Logical rights that need each touch-host bit: timer, log, haptic, net, storage, native.
+(def- touch-need ((b i64)) -> (list i64)
+  (nth b (list (list 8) (list 9) (list 4) (list 2) (list 1) (list 5 6 7))))
+
+;; True iff m holds any of the rights rs.
+(def- any-right-p ((m i64) (rs (list i64))) -> bool (and (pairp rs) (or (bit-p m (car rs)) (any-right-p m (cdr rs)))))
+
+;; Host bits b..5 of got are set exactly when the host allows them and one of their rights is held.
+(def- touch-bits-ok-p ((m i64) (host i64) (got i64) (b i64)) -> bool
+  (or (fx= b 6) (and (equal (bit-p got b) (and (bit-p host b) (any-right-p m (touch-need b)))) (touch-bits-ok-p m host got (fx+ b 1)))))
+
+;; Every host policy for rights m.
+(def- touch-ok-p ((m i64) (host i64)) -> bool
+  (or (fx= host 64)
+      (let ((got (u/mvc-caps->touch-mask (u/cap-set-of m) host)))
+        (and (fx< got 64) (fx>= got 0) (touch-bits-ok-p m host got 0) (touch-ok-p m (fx+ host 1))))))
+
+;; After attenuating m by allow, right b is held exactly when both had it.
+(def- atten-ok-p ((m i64) (allow i64) (b i64)) -> bool
+  (or (fx= b 10)
+      (and (equal (u/cap-allowed-p (u/cap-attenuate (u/cap-set-of m) allow) (fxshl 1 b)) (and (bit-p m b) (bit-p allow b)))
+           (atten-ok-p m allow (fx+ b 1)))))
+
+;; Every right set, attenuated by nothing, everything, itself, its complement and each neighbour.
+(def- caps-ok-p ((m i64)) -> bool
+  (or (fx= m 1024)
+      (and (chk (cat "touch mask of rights " (str m)) (touch-ok-p m 0))
+           (chk (cat "attenuation of rights " (str m))
+                (and (atten-ok-p m 0 0) (atten-ok-p m 1023 0) (atten-ok-p m m 0) (atten-ok-p m (fxxor m 1023) 0)
+                     (atten-ok-p m (fxand (fx* m 7) 1023) 0) (atten-ok-p m -1 0)))
+           (caps-ok-p (fx+ m 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. CSRF, Origin and parameter rules called directly
+;; ---------------------------------------------------------------------------
+
+;; POST request with headers hs and no body.
+(def- post ((hs (list (pair str str)))) -> w/WebReq
+  (w/make-webreq (w/ProtoLocal) "POST" "/" "" "example.test" hs #() (w/ReqEmpty) "" "" 0 "test"))
+
+;; Status of a verification result.
+(def- code-of ((r (res/Result mw/CsrfVerified w/WebErr))) -> i64
+  (match r ((res/Ok _) 200) ((res/Err e) (w/web-err-status e))))
+
+;; A duplicated token or Origin is refused by the check itself, even if the parser in front of it let it through.
+(def- csrf-tests () -> bool
+  (let* ((org "https://app.example.test") (key "0123456789abcdef0123456789abcdef") (e (ok (tc/test-entropy 0 11)))
+         (cc (mw/make-cookiecfg "session" "k1" (put (map) "k1" key) "example.test" t 60 "Lax")) (cfg (s/make-sessioncfg cc key org 3600))
+         (sd (ok (s/session-start cfg e 1000))) (token (ok (s/session-csrf-token key (mt/sessiondata-sid sd) e)))
+         (one (list (cons "Origin" org))) (form1 (core/rawparams-add (core/rawparams-empty) "_csrf" token)))
+    (and (chk "single csrf field accepted" (fx= 200 (code-of (s/session-csrf-verify cfg sd (post one) form1 nil))))
+         (chk "duplicate csrf field is 400" (fx= 400 (code-of (s/session-csrf-verify cfg sd (post one) (core/rawparams-add form1 "_csrf" token) nil))))
+         (chk "duplicate Origin refused" (not (s/session-origin-ok-p (post (append one one)) org))))))
+
+;; Names a..f with one value each, plus an unlisted privileged field.
+(def- params-tests () -> bool
+  (let* ((raw (ok (p/params-parse-form "a=1&b=2&c=3&d=4&e=5&role=admin")))
+         (five (ok (sch/mvc__permit raw (list "a" "b" "c" "d" "e")))) (two (ok (sch/mvc__permit2 raw "a" "b")))
+         (dup (ok (p/params-parse-form "a=1&b=2&c=3&d=4&e=5&e=6"))) (q (ok (p/params-parse-query "id=7&only=q"))) (b (ok (p/params-parse-form "id=9")))
+         (ctx (mt/make-mvcctx (post nil) (w/make-reqenv 1 1000 "n" nil "" "") (ok (tc/test-entropy 0 1)) (mt/make-routepolicy 0 'session 'html)
+                "POST" (map) q b (mt/make-sessiondata "" 0 0 0 (mt/FlashNone) nil) nil "")))
+    (and (chk "permit list keeps every listed key" (and (equal (core/permitted-get five "a") "1") (equal (core/permitted-get five "e") "5")))
+         (chk "permit list drops an unlisted key" (and (null (core/permitted-get five "role")) (null (core/permitted-get two "role"))))
+         (chk "permit list refuses a repeated key" (match (sch/mvc__permit dup (list "a" "b" "c" "d" "e")) ((res/Err _) t) (_ nil)))
+         (chk "body and query keep their own values"
+              (and (equal (ok (p/ctx-body-param ctx "id")) "9") (equal (ok (p/ctx-query-param ctx "id")) "7")))
+         (chk "a query-only key is absent from the body" (null (ok (p/ctx-body-param ctx "only")))))))
+
+;; Run every group; 42 means that all of them passed.
+(def main () -> i64
+  (if (and (cursor-tests) (caps-ok-p 0) (csrf-tests) (params-tests)) 42 0))

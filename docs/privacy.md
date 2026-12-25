@@ -53,7 +53,7 @@ That single declaration automatically powers **four layers**:
 2. **Sync, Warehouse, ML & AI gates**: `mvc-privacy-guard-sync-delta`, `mvc-dw-derive-schema` / `mvc-dw-project-snap`, `mvc-ml-validate-feature-spec`, and `mvc-ai-build-chat-prompt` all call the exact same extracted decision kernel.
 3. **Startup sink audits (`mvc-privacy-audit-sink`)**: Rejects view/CDC/ML/AI field lists that reference disallowed fields before serving traffic.
 4. **Free Lean 4 proofs (`privacy-emit-lean-cert` + `make verify-mvc`)**:
-   - `build/alien-lean` mechanically extracts the real executable checker from `lib/privacy/policy.aln` into `bench/verify/privacy/PrivacyPolicyExtracted.lean`, and `bench/verify/privacy/PrivacySafety.lean` proves universal theorems (`P1`-`P10`) directly over that extracted Alien code.
+   - `build/alien-lean` mechanically extracts the real executable checker from `lib/privacy/policy.aln` into `bench/verify/privacy/PrivacyPolicyExtracted.lean`, and `bench/verify/privacy/PrivacySafety.lean` proves universal theorems (`P1`-`P9` and `P11`) directly over that extracted Alien code. `P10` covers a separate erasure model.
    - `privacy-emit-lean-cert` emits concrete, named Lean 4 theorems for your app's own fields with **zero Lean written by you** (see [`bench/verify/privacy/AlienPicPrivacyCert.lean`](../bench/verify/privacy/AlienPicPrivacyCert.lean)).
 
 ---
@@ -147,7 +147,7 @@ In [`examples/alienpic/mvc/alienpic_privacy.aln`](../examples/alienpic/mvc/alien
 - `alienpic_photo_private_notes_never_in_ai_prompt`
 - `alienpic_user_email_only_owner` (and all five sink-exclusion theorems)
 
-Run `make verify-mvc` to re-extract `PrivacyPolicyExtracted.lean` byte-for-byte, verify `PrivacySafety.lean` (22 theorems) and `AlienPicPrivacyCert.lean` (47 theorems) with `lean -DwarningAsError=true`, and audit every theorem's axioms alongside `AlienMvcSafety.lean` (143 theorems).
+Run `make verify-mvc` to re-extract `PrivacyPolicyExtracted.lean` byte-for-byte, verify `PrivacySafety.lean` (25 theorems) and `AlienPicPrivacyCert.lean` (47 theorems) with `lean -DwarningAsError=true`, and audit every theorem's axioms alongside `AlienMvcSafety.lean` (143 theorems). It also plants faults in the policy kernel and requires the proofs to reject them.
 
 ---
 

@@ -2392,7 +2392,7 @@ verify-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-le
 	test -f bench/verify/audio_rt/AdspWave345.lean; \
 	test -f bench/verify/audio_rt/AdspPhase2.lean; \
 	test -f bench/verify/audio_rt/AdspPhase3.lean; \
-	build/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean
+	MUTANT_JOBS="$(MUTANT_JOBS)" build/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean
 
 # Run AlienDW warehouse regression suite.
 test-dw: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
@@ -2818,6 +2818,7 @@ verify-mvc: build/alien-compiler build/alien build/alien-lean build/alien-run
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/privacy/AlienPicPrivacyCert.lean; \
 	MVC_RC=0; wait "$$MVC_PID" || MVC_RC=$$?; MVC_PID=""; cat "$$PV_TMP/mvc.log"; \
 	[ "$$MVC_RC" = 0 ] || { echo "ERROR: proof gate rejected bench/verify/mvc/AlienMvcSafety.lean" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s bench/verify/privacy/test-privacy-mutants.aln --require-lean --jobs $(MUTANT_JOBS); \
 	echo "[OK] Privacy extracted chain: PrivacyPolicyExtracted.lean (fresh) + PrivacySafety.lean + AlienPicPrivacyCert.lean (fresh), all public theorems axiom-audited, lean exit 0"
 
 # Verify the seven Init-only AlienWeb + AlienMVC Wave 6 safety models (W6-M1..W6-M7, docs/designs/web/alien-web-wave6-design.md
@@ -4310,7 +4311,8 @@ verify-browser-render: build/alien-compiler build/alien build/alien-lean build/a
 	./bench/verify/browser/check-browser-render-extraction.aln --check; \
 	./bench/verify/run_verify.aln --check-crypto-extraction BrowserRenderMathExtracted; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/browser/BrowserRenderMathExtracted.lean; \
-	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/browser/BrowserRenderMath.lean
+	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/browser/BrowserRenderMath.lean; \
+	build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s bench/verify/browser/test-browser-render-mutants.aln --lean "$$LEAN_BIN" --require-lean --jobs $(MUTANT_JOBS)
 
 # AlienGames Lean 4 files (generated extraction + proofs; referenced by verify-game and check-test-hygiene).
 GAME_LEAN_FILES := bench/verify/game/GameExtracted.lean bench/verify/game/GameProofs.lean
@@ -4940,7 +4942,8 @@ verify-interlock: build/alien-compiler build/alien build/alien-run build/alien-l
 	bench/verify/interlock/Crc8FrameExtracted.lean bench/verify/interlock/PowerBudgetExtracted.lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib tests/os/run_interlock_verify_test.aln --require-lean
+	build/alien-run --lib-dir lib tests/os/run_interlock_verify_test.aln --require-lean; \
+	build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s bench/verify/interlock/test-interlock-mutants.aln --require-lean --jobs $(MUTANT_JOBS)
 
 # Regenerate the checked-in extracted bridge modules (bench/verify/crypto/*Extracted.lean and shared extracted
 # modules such as bench/verify/db/AlienDbExtracted.lean) from shipped sources with alien --expand-macros +
@@ -5394,6 +5397,7 @@ verify-provenance: build/alien-compiler build/alien build/alien-run
 run-verify-core: build/alien-compiler build/alien build/alien-lean build/alien-opt build/alien-ir-verify build/alien-run build/alien-runner
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./bench/verify/run-mutants.aln --self-test
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tooling/verification_workload_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" VERIFY_JOBS="$(VERIFY_JOBS)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" VERIFY_JOBS="$(VERIFY_JOBS)" build/alien-run --lib-dir lib --lib-dir bench/verify tests/tooling/core_diff_test.aln
 
