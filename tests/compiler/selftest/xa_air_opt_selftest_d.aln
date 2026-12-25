@@ -6534,6 +6534,157 @@
          (fx= (xa-list-len fg-tw) 5) (car (xa-air-verify-mod (xa-air-mk-mod "wrgw" nil fg-tw nil)))
          (fx= (xa-list-len fg-wc) 1))))
 
+;; Append to `acc` one block per offset of `ks`: `b<i>` checks `p + k <u ln` and exits to the block `x<i>`, which returns `i`.
+(def- xa-air-r3w64-src-ks (ks (i i64) imm-p (acc str)) -> str
+  (if (null ks) (cat acc "(block b" (str i) " () (jump q0)) ")
+    (let* ((n (str i)) (k (str (car ks))))
+      (xa-air-r3w64-src-ks (cdr ks) (fx+ i 1) imm-p
+        (cat acc "(block b" n " () "
+          (cond (imm-p (cat "(= (u" n " b1) (l.ult (i " k ") ln)) "))
+                ((fx= (car ks) 0) (cat "(= (u" n " b1) (l.ult p ln)) "))
+                (t (cat "(= (k" n " i64) (l.add p (i " k "))) (= (u" n " b1) (l.ult k" n " ln)) ")))
+          "(br u" n " b" (str (fx+ i 1)) " x" n ")) (block x" n " () (attrs cold) (ret (i " n "))) ")))))
+
+;; Append to `acc` the chain `q<i> .. q<n>`, whose last block returns 99, so that a region has a chosen number of blocks.
+(def- xa-air-r3w64-src-pad ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) (cat acc "(block q" (str i) " () (ret (i 99)))")
+    (xa-air-r3w64-src-pad (fx+ i 1) n (cat acc "(block q" (str i) " () (jump q" (str (fx+ i 1)) ")) "))))
+
+;; Parse a function which checks `p + k` against the length of `v` for `ks` in turn, with the attributes `ex`, the facts `pf` of `p` and `pad` spare blocks.
+(def- xa-air-r3w64-fn (ks (ex str) (pf str) (pad i64) imm-p)
+  (let ((ps (cat "((p i64" pf ") (v val ((kind i32-vec))))")))
+    (car (xa-air-mod-funcs (cdr (xa-air-parse-str
+      (cat "(air-module w64 (func f " ps " -> (i64) (attrs (effects read trap)" ex ") (block e " ps " (= (ln i64) (l.load (type i64) v (i 3))) (jump b0)) "
+        (xa-air-r3w64-src-ks ks 0 imm-p "") (xa-air-r3w64-src-pad 0 pad "") "))")))))))
+
+;; Return the operand `o` as an unsigned 64-bit integer, or nil if `env` has no value for it.
+(def- xa-air-r3w64-val (o env) (if (eq (xa-air-v-op-tag o) 'var) (get env (xa-air-v-op-arg1 o)) (mod (xa-air-v-op-arg1 o) 18446744073709551616)))
+
+;; Return `r`, the result of `ins`, as a 64-bit operand reads it, which sign-extends a destination of type `i8`.
+(def- xa-air-r3w64-wrap (ins r)
+  (if (or (null r) (not (equal (str (xa-air-v-param-type (car (xa-air-inst-dsts ins)))) "i8"))) r (mod (- (mod (+ r 128) 256) 128) 18446744073709551616)))
+
+;; Evaluate the instructions `i..n` of `iv` modulo 2^64 into `env`, where each load reads the length `"len"`. Others yield nil.
+;; The operands of `l.and` must be fixnums.
+(def- xa-air-r3w64-ev-is ((iv vec) (i i64) (n i64) env)
+  (if (fx>= i n) env
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)) (ld (equal op "l.load")) (a (if ld nil (xa-air-r3w64-val (nth 0 as) env))) (b (if ld nil (xa-air-r3w64-val (nth 1 as) env)))
+           (r (cond (ld (get env "len")) ((or (null a) (null b)) nil) ((equal op "l.add") (mod (+ a b) 18446744073709551616)) ((equal op "l.sub") (mod (- a b) 18446744073709551616))
+                    ((equal op "l.ult") (if (< a b) 1 0)) ((equal op "l.uge") (if (< a b) 0 1)) ((equal op "l.eq") (if (= a b) 1 0)) ((equal op "l.and") (fxand a b))
+                    ((equal op "l.select") (if (= a 0) (xa-air-r3w64-val (nth 2 as) env) b)) (t nil))))
+      (xa-air-r3w64-ev-is iv (fx+ i 1) n (put env (xa-air-sroa-dst1 ins) (xa-air-r3w64-wrap ins r))))))
+
+;; Run `fn` from its block `b` and return its result, or nil for a terminator or a condition outside the window subset.
+(def- xa-air-r3w64-ev (fn (b i64) env (fuel i64))
+  (let* ((blk (vec-ref (xa-air-fn-blocks fn) b)) (iv (xa-air-blk-insts blk)) (env1 (xa-air-r3w64-ev-is iv 0 (vec-len iv) env))
+         (tm (xa-air-blk-term blk)) (op (str (xa-air-term-op tm))) (as (xa-air-term-args tm)) (c (if (equal op "jump") nil (xa-air-r3w64-val (car as) env1)))
+         (to (cond ((equal op "jump") (car as)) ((or (null c) (not (equal op "br"))) nil) ((= c 0) (nth 2 as)) (t (nth 1 as)))))
+    (cond ((fx<= fuel 0) nil) ((equal op "ret") c) ((null to) nil)
+          (t (xa-air-r3w64-ev fn (get (xa-air-fn-blkidx fn) (cadr to)) env1 (fx- fuel 1))))))
+
+;; Return the index of the first offset of `ks` for which `p + k <u ln` is false modulo 2^64, or 99.
+(def- xa-air-r3w64-want (ks (i i64) p ln)
+  (cond ((null ks) 99) ((< (mod (+ p (car ks)) 18446744073709551616) ln) (xa-air-r3w64-want (cdr ks) (fx+ i 1) p ln)) (t i)))
+
+;; Check that `f0` and its optimized form `f1` return the first failing offset for all `ps` and lengths `ls`.
+(def- xa-air-r3w64-grid-p (f0 f1 ks ps ls0 ls) -> bool
+  (cond ((null ps) t) ((null ls) (xa-air-r3w64-grid-p f0 f1 ks (cdr ps) ls0 ls0))
+        (t (let* ((p (mod (car ps) 18446744073709551616)) (env (put (put (map) "p" p) "len" (car ls))) (w (xa-air-r3w64-want ks 0 p (car ls))))
+             (and (equal (xa-air-r3w64-ev f0 0 env 200) w) (equal (xa-air-r3w64-ev f1 0 env 200) w)
+                  (xa-air-r3w64-grid-p f0 f1 ks ps ls0 (cdr ls)))))))
+
+;; Compare both forms of the window `ks` for bases at each end of the signed range and around the length, which is below 2^56.
+(def- xa-air-r3w64-sem-p (ks (pf str) nonneg-p) -> bool
+  (let* ((f0 (xa-air-r3w64-fn ks " loop-opt" pf 0 nil)) (f1 (xa-air-opt-r3-win-guard-fn f0))
+         (hi (list 0 1 2 30 31 32 33 62 63 64 65 66 127 128 129 192 193 255 256 1000))
+         (lo (list -1 -2 -31 -32 -33 -63 -64 -65 -128 -1000 -9223372036854775808 -9223372036854775807 -9223372036854775776 -9223372036854775744
+                   9223372036854775807 9223372036854775775 9223372036854775743 9223372036854775679))
+         (ls (list 0 1 31 32 33 63 64 65 66 96 128 129 256 72057594037927871 72057594037927935)))
+    (and (not (eq f0 f1)) (car (xa-air-verify-mod (xa-air-mk-mod "w64" nil (list f1) nil)))
+         (xa-air-r3w64-grid-p f0 f1 ks (if nonneg-p hi (append hi lo)) ls ls))))
+
+;; Return the span of the first window which the pass guards, 0 for a guard without a length test, or -1 for none.
+(def- xa-air-r3w64-span (ks (ex str) (pad i64) imm-p) -> i64
+  (let* ((f0 (xa-air-r3w64-fn ks ex "" pad imm-p)) (f1 (xa-air-opt-r3-win-guard-fn f0)) (s (xa-air-print-fn f1)) (i (string-find s "(l.uge ln (i " 0)))
+    (cond ((eq f0 f1) -1) ((not (car (xa-air-verify-mod (xa-air-mk-mod "w64" nil (list f1) nil)))) -2) ((fx< i 0) 0)
+          (t (int (car (parse-lisp (substring s (fx+ i 13) (string-find s ")" i)))))))))
+
+;; Return the span of the guard for checks of `p + k`, where `p` is the first result of an `l.add.ovf` in the block of the first
+;; check. Return -2 if the result does not verify, -3 if the guard is not after the definition of `p`, and -1 for no guard.
+(def- xa-air-r3w64-ovf-span (ks) -> i64
+  (let* ((ps "((x i64) (y i64) (v val ((kind i32-vec))))") (b0 "(block b0 () ") (n (len b0)) (bs (xa-air-r3w64-src-pad 0 0 (xa-air-r3w64-src-ks ks 0 nil "")))
+         (f0 (car (xa-air-mod-funcs (cdr (xa-air-parse-str
+               (cat "(air-module w64 (func f " ps " -> (i64) (attrs (effects read trap) loop-opt) (block e " ps " (= (ln i64) (l.load (type i64) v (i 3))) (jump b0)) "
+                 b0 "(= ((p i64) (ov b1)) (l.add.ovf x y)) " (substring bs n (len bs)) "))"))))))
+         (f1 (xa-air-opt-r3-win-guard-fn f0)) (s (xa-air-print-fn f1)) (d (string-find s "(l.add.ovf x y)" 0)) (g (string-find s "(l.add p (i " 0)) (i (string-find s "(l.uge ln (i " 0)))
+    (cond ((not (and (car (xa-air-verify-mod (xa-air-mk-mod "w64" nil (list f0) nil))) (car (xa-air-verify-mod (xa-air-mk-mod "w64" nil (list f1) nil))))) -2)
+          ((or (eq f0 f1) (fx< i 0)) -1) ((or (fx< d 0) (fx< g d)) -3) (t (int (car (parse-lisp (substring s (fx+ i 13) (string-find s ")" i)))))))))
+
+;; Return `s` with every `old` replaced by `new`.
+(def- xa-air-r3w64-sub ((s str) (old str) (new str)) -> str
+  (let ((i (string-find s old 0)))
+    (if (fx< i 0) s (cat (substring s 0 i) new (xa-air-r3w64-sub (substring s (fx+ i (len old)) (len s)) old new)))))
+
+;; Return `s` with every `(old . new)` text of `ss` replaced in turn.
+(def- xa-air-r3w64-subs ((s str) ss) -> str (if (null ss) s (xa-air-r3w64-subs (xa-air-r3w64-sub s (car (car ss)) (cdr (car ss))) (cdr ss))))
+
+;; Return the integer which follows the text `pre` in `s`, or 0 if `s` has no `pre`.
+(def- xa-air-r3w64-after ((s str) (pre str)) -> i64
+  (let ((i (string-find s pre 0))) (if (fx< i 0) 0 (int (car (parse-lisp (substring s (fx+ i (len pre)) (string-find s ")" (fx+ i (len pre))))))))))
+
+;; Return `(before after span add)` for the window `ks` in a source edited by `subs`: the results of both forms in `env`, the span
+;; which the guard subtracts from the length and the offset which it adds to `p`. Return nil if the optimized form does not verify.
+(def- xa-air-r3w64-narrow (ks subs env)
+  (let* ((ps "((p i64) (v val ((kind i32-vec))))")
+         (src (cat "(air-module w64 (func f " ps " -> (i64) (attrs (effects read trap) loop-opt) (block e " ps " (= (ln i64) (l.load (type i64) v (i 3))) (jump b0)) "
+                (xa-air-r3w64-src-ks ks 0 nil "") (xa-air-r3w64-src-pad 0 0 "") "))"))
+         (f0 (car (xa-air-mod-funcs (cdr (xa-air-parse-str (xa-air-r3w64-subs src subs))))))
+         (f1 (xa-air-opt-r3-win-guard-fn f0)) (s (xa-air-print-fn f1)))
+    (if (not (car (xa-air-verify-mod (xa-air-mk-mod "w64" nil (list f1) nil)))) nil
+      (list (xa-air-r3w64-ev f0 0 env 200) (xa-air-r3w64-ev f1 0 env 200)
+            (xa-air-r3w64-after s "(l.uge ln (i ") (let ((a (string-find s "(= (_wg_a" 0))) (if (fx< a 0) 0 (xa-air-r3w64-after (substring s a (len s)) "(l.add p (i ")))))))
+
+;; Narrow `i8` values: a narrow `l.add` is no `base + k`, and a narrow `l.and` base, here -64, is not known to be non-negative.
+(def- xa-air-r3wg-narrow-cases ()
+  (let* ((add (lambda (dst) (xa-air-r3w64-narrow '(0 9 17 25 30 64) (list (cons "(= (k5 i64) (l.add p (i 64)))" dst)) (put (put (map) "p" 64) "len" 256))))
+         (mask (lambda (ty) (xa-air-r3w64-narrow '(1 9 17 25 30 65)
+                              (list (cons "((p i64)" "((x i64)") (cons "(jump b0)" (cat "(= (p " ty ") (l.and x (i 192))) (jump b0)")))
+                              (put (put (map) "x" 192) "len" 128)))))
+    (list (list "narrow-add-var-imm" (funcall add "(= (k5 i8) (l.add p (i 64)))") '(5 5 30 0))
+          (list "narrow-add-imm-var" (funcall add "(= (k5 i8) (l.add (i 64) p))") '(5 5 30 0))
+          (list "narrow-mask-base" (funcall mask "i8") '(0 0 64 1))
+          (list "wide-mask-base" (funcall mask "i64") '(0 0 0 65)))))
+
+;; Return the cases `(name got want)` of `cs` whose values differ, or t if there are none.
+(def- xa-air-r3w64-diffs (cs acc) (if (null cs) (if (null acc) t acc) (xa-air-r3w64-diffs (cdr cs) (if (equal (nth 1 (car cs)) (nth 2 (car cs))) acc (cons (car cs) acc)))))
+
+;; Check the limits of 64-wide windows on spans, sites, blocks, offsets and profiles, and the semantics of all their edges.
+(def- xa-air-r3wg-span64-ok-p ()
+  ;; A region has `pad + 14` blocks for six sites: six checks, six exits, `b6` and `pad + 1` spare blocks.
+  (let* ((o2 " loop-opt") (wm " loop-opt tgt-wasm wasm-compact-mod") (sp (lambda (ks ex pad) (xa-air-r3w64-span ks ex pad nil))) (w (lambda (k) (list 0 9 17 25 30 k))) (hi '(100 104 110 120 125 128)))
+    (xa-air-r3w64-diffs
+      (append (list (list "span32" (funcall sp (funcall w 32) o2 0) 32) (list "span33" (funcall sp (funcall w 33) o2 0) 33)
+            (list "span63" (funcall sp (funcall w 63) o2 0) 63) (list "span64" (funcall sp (funcall w 64) o2 0) 64)
+            (list "span65-keeps-30" (funcall sp (funcall w 65) o2 0) 30) (list "span100-keeps-25" (funcall sp '(0 9 17 25 30 50 100) o2 0) 25)
+            ;; With an offset above 64, the guard with more checks wins: 7 in 0..32 against 6 in 8..72, then 7 in 40..100 against 3 in 40..60.
+            (list "suffix-loses" (funcall sp '(0 1 8 16 24 30 32 72) o2 0) 32) (list "suffix-wins" (funcall sp '(0 40 50 60 70 80 90 100) o2 0) 60)
+            (list "tie-keeps-32" (funcall sp '(0 8 16 20 24 32 72) o2 0) 32) (list "ovf-base" (xa-air-r3w64-ovf-span '(64 80 90 101 119 128)) 64)
+            (list "span33-5-sites" (funcall sp '(0 9 17 25 33) o2 0) 24) (list "span64-5-sites" (funcall sp '(0 16 32 48 64) o2 0) 32)
+            (list "blocks120" (funcall sp (funcall w 64) o2 106) 64) (list "blocks121" (funcall sp (funcall w 64) o2 107) -1)
+            (list "blocks121-span32" (funcall sp (funcall w 32) o2 107) 32)
+            (list "off128" (funcall sp hi o2 0) 28) (list "off129" (funcall sp '(100 104 110 120 125 129) o2 0) 25)
+            (list "imm128" (xa-air-r3w64-span hi o2 0 t) 0) (list "imm129" (xa-air-r3w64-span '(129 130 131 132) o2 0 t) -1)
+            (list "neg-32" (funcall sp '(-32 -20 -3 0 8 32) o2 0) 64) (list "neg-33" (funcall sp '(-33 -20 -3 0 8 32) o2 0) 32)
+            (list "wcm-span32" (funcall sp (funcall w 32) wm 0) 32) (list "wcm-span33" (funcall sp (funcall w 33) wm 0) 24)
+            (list "wcm-span64" (funcall sp (funcall w 64) wm 0) -1) (list "wcm-off128" (funcall sp hi wm 0) -1) (list "wcm-imm128" (xa-air-r3w64-span hi wm 0 t) -1)
+            (list "wasm-span64" (funcall sp (funcall w 64) " loop-opt tgt-wasm" 0) 64) (list "os" (funcall sp (funcall w 64) " loop-opt opt-size" 0) -1)
+            (list "wc" (funcall sp (funcall w 64) " loop-opt wasm-compact" 0) -1) (list "o1" (funcall sp (funcall w 64) "" 0) -1)
+            (list "sem-0-64" (xa-air-r3w64-sem-p (funcall w 64) "" nil) t) (list "sem-neg" (xa-air-r3w64-sem-p '(-32 -20 -3 0 8 32) "" nil) t)
+            (list "sem-hi" (xa-air-r3w64-sem-p '(64 80 90 101 119 128) "" nil) t) (list "sem-order" (xa-air-r3w64-sem-p '(64 0 63 1 32 33 0 7) "" nil) t)
+            (list "sem-65" (xa-air-r3w64-sem-p (funcall w 65) "" nil) t) (list "sem-suffix" (xa-air-r3w64-sem-p '(0 1 8 16 24 30 32 72) "" nil) t) (list "sem-nonneg" (xa-air-r3w64-sem-p (funcall w 64) " ((range 0 1000))" t) t))
+        (xa-air-r3wg-narrow-cases))
+      nil)))
+
 ;; Public Round-3 adversarial-audit self-test covering all sealed C/H/M soundness fixes + positive controls.
 (def xa-air-r3-audit-selftest ()
   (let ((rs (list (cons "zext-sib" (xa-air-r3a-zext-sib-ok-p))
@@ -6554,7 +6705,8 @@
                   (cons "r3mb-single-pred" (xa-air-r3mb-single-pred-ok-p))
                   (cons "w4-bce-rng" (xa-air-w4-bce-range-ok-p))
                   (cons "w4-r1-audit" (xa-air-w4-r1-audit-ok-p))
-                  (cons "wasm-r3wg-gels" (xa-air-wasm-r3wg-gels-ok-p)))))
+                  (cons "wasm-r3wg-gels" (xa-air-wasm-r3wg-gels-ok-p))
+                  (cons "r3wg-span64" (xa-air-r3wg-span64-ok-p)))))
     (if (and (eq (cdr (nth 0 rs)) t) (eq (cdr (nth 1 rs)) t)
              (eq (cdr (nth 2 rs)) t) (eq (cdr (nth 3 rs)) t)
              (eq (cdr (nth 4 rs)) t) (eq (cdr (nth 5 rs)) t)
@@ -6564,7 +6716,7 @@
              (eq (cdr (nth 12 rs)) t) (eq (cdr (nth 13 rs)) t)
              (eq (cdr (nth 14 rs)) t) (eq (cdr (nth 15 rs)) t)
              (eq (cdr (nth 16 rs)) t) (eq (cdr (nth 17 rs)) t)
-             (eq (cdr (nth 18 rs)) t))
+             (eq (cdr (nth 18 rs)) t) (eq (cdr (nth 19 rs)) t))
       t rs)))
 
 ;; Normalize `rlen` map by dropping `nil`-valued entries (semantically identical to absent keys).

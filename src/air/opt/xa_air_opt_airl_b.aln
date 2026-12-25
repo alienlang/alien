@@ -1727,17 +1727,20 @@
 (def xa-air-opt-gvn-jt (blocks blkidx rr-opt hi valtbl has-hnd scan-body-p)
   (xa-air-opt-gvn-jt-v blocks blkidx rr-opt hi valtbl has-hnd scan-body-p (not hi)))
 
-;; Fast 2-map single-dst definition & position scan for `r3wg-once` (skips unused `s3e-m`/`s3a-m` maps).
+;; Record position `p` in `m` for every name of `ds`, a list of destinations or block parameters.
+(def- xa-air-r3wg-put-pos (ds p (m !map)) -> !map (if (null ds) m (xa-air-r3wg-put-pos (cdr ds) p (put m (car (car ds)) p))))
+;; Scan for `r3wg-once`: `def-m` maps the name of each single-destination instruction to it, and `dpos-m` maps every name to
+;; `(block . index)`, with index -1 for a block parameter.
 (def xa-air-r3wg-scan-defs ((blocks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) (def-m !map) (dpos-m !map))
   (cond ((fx< i ni)
          (let* ((ins (vec-ref iv i)) (ds (vec-ref ins 1)))
-           (if (and (pairp ds) (null (cdr ds)))
-             (let ((dn (car (car ds))))
-               (xa-air-r3wg-scan-defs blocks b nb iv (fx+ i 1) ni (put def-m dn ins) (put dpos-m dn (cons (fx- b 1) i))))
-             (xa-air-r3wg-scan-defs blocks b nb iv (fx+ i 1) ni def-m dpos-m))))
+           (xa-air-r3wg-scan-defs blocks b nb iv (fx+ i 1) ni
+             (if (and (pairp ds) (null (cdr ds))) (put def-m (car (car ds)) ins) def-m)
+             (if (null ds) dpos-m (xa-air-r3wg-put-pos ds (cons (fx- b 1) i) dpos-m)))))
         ((fx>= b nb) (cons def-m dpos-m))
-        (t (let ((nis (vec-ref (vec-ref blocks b) 4)))
-             (xa-air-r3wg-scan-defs blocks (fx+ b 1) nb nis 0 (vec-len nis) def-m dpos-m)))))
+        (t (let* ((blk (vec-ref blocks b)) (nis (vec-ref blk 4)) (ps (vec-ref blk 3)))
+             (xa-air-r3wg-scan-defs blocks (fx+ b 1) nb nis 0 (vec-len nis) def-m
+               (if (null ps) dpos-m (xa-air-r3wg-put-pos ps (cons b -1) dpos-m)))))))
 
 ;; True when the branch condition along edge `pblk -> tnm` contradicts current range map `rm0`.
 (def xa-air-r20rf-edge-dead-p (rm0 pblk (tnm str) def-m vt) -> bool

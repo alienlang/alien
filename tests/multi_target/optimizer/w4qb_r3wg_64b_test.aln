@@ -1,0 +1,240 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/optimizer/w4qb_r3wg_64b_test.aln -- One bounds check for a window of up to 64 consecutive indices at -O2.
+;;;   1. In the AIR-L of -O2 one guard covers six checks up to 64 apart, at offsets up to 128. Fewer checks keep the limit 32, and
+;;;      a check beyond the limit does not cost the others a 32-wide guard. The AIR-L of -O1 and -Os has no such guard.
+;;;   2. Every target and level prints what alien-eval prints, also for negative, wrapped and out-of-bounds bases. A window whose
+;;;      last index is the length traps with the exact message, and one which ends just before it does not. A final 8-byte word
+;;;      traps unless all its bytes are in bounds. Each of 64 mismatch positions is found.
+;;;   3. alien-ir-verify accepts the program for both native targets, and -g leaves the code of -O2 unchanged on each target.
+;;; Set BASE_ALIEN to the `alien` of a build without 64-wide windows to also compare the objects of -O0, -O1, -Os and
+;;; --wasm-compact byte for byte, which is how this test checks --wasm-compact: `alien` prints no AIR-L for it. Without BASE_ALIEN these
+;;; checks are skips, which REQUIRE_BASE=1 or ALIEN_NO_SKIP=1 turns into failures. REQUIRE_BASE=0 always permits them.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (air-fn-slice ck elf-find-sec env-or find-js-rt find-qemu-a64-or-nil join-path no-skip-mode-p
+                               rd-u16 rd-u64 run-cmd wasm-uleb))
+
+;; List each kernel as `(name element-type offsets guard-span)`, with the span -1 for no guard. AIR-L counts eight bytes per index of
+;; an i64-vec, so 64 spans eight elements. The last read of a `str` kernel is an 8-byte word, which ends at the offset + 7.
+(def- kernels () -> list
+  '(("near" "u8" (0 9 17 25 30 32) 32) ("wide33" "u8" (0 9 17 25 30 33) 33) ("wide63" "u8" (0 9 17 25 30 63) 63) ("wide64" "u8" (0 9 17 25 30 64) 64)
+    ("far" "u8" (0 9 17 25 30 65) 30) ("five" "u8" (0 9 17 25 33) 24) ("high" "i32" (70 79 90 101 119 128) 58) ("word" "i32" (0 9 21 33 47 64) 64)
+    ("elem" "i64" (0 1 2 4 6 8) 64) ("below" "i64" (-4 -3 -1 0 2 4) 64) ("beyond" "i64" (-4 -3 -1 0 2 5) -1)
+    ("w56" "str" (0 9 17 25 30 56) 63) ("w57" "str" (0 9 17 25 30 57) 64) ("w58" "str" (0 9 17 25 30 58) -1) ("w128" "str" (0 71 79 90 101 119 128) 64)))
+
+;; Return the strings `(f x)` for each `x` of `xs`, after the reversed `acc`.
+(def- strs ((f (fn (any) str)) xs (acc (list str))) -> (list str) (if (null xs) (reverse acc) (strs f (cdr xs) (cons (f (car xs)) acc))))
+
+;; Return the name of the kernel `k`.
+(def- kname (k) -> str (str (nth 0 k)))
+
+;; Return the largest offset of the kernel `k`, which is its last.
+(def- top-off (k) -> i64 (car (reverse (nth 2 k))))
+
+;; True when the kernel `k` reads a string and ends with an 8-byte word.
+(def- word-p (k) -> bool (equal (str (nth 1 k)) "str"))
+
+;; Return the last index which the kernel `k` reads, relative to `p`.
+(def- last-ix (k) -> i64 (fx+ (top-off k) (if (word-p k) 7 0)))
+
+;; Append to `acc` one early-exit check per offset of `offs`: whether `(get v offset)` is `w`. The caller closes the two parentheses
+;; which each check leaves open.
+(def- check-lines (offs (get str) (w str) (i i64) (acc str)) -> str
+  (if (null offs) acc
+    (let ((x (cat "x" (str i))))
+      (check-lines (cdr offs) get w (fx+ i 1)
+        (cat acc "\n    (let ((" x " (fx- (" get " v (fx+ p " (str (car offs)) ")) " w "))) (if (not (fx= " x " 0)) (fx+ " (str (fx* 1000 (fx+ i 1))) " " x ")")))))
+
+;; Return the source of the `str` kernel `k`, which compares a byte at every offset but the last and the word there, and then returns
+;; what the other kernels return after one step. The test of `p` and the read at offset 0 make the compiler unbox `p`.
+(def- word-src (k) -> str
+  (let* ((nm (kname k)) (rs (reverse (nth 2 k))) (n (len rs)))
+    (cat "(def- " nm " ((v str) (p i64)) -> i64\n  (if (fx> p 4000) p"
+      (check-lines (list (car rs)) "bytes-u64-at" "651061555542690057" (fx- n 1) (check-lines (reverse (cdr rs)) "byte" "9" 0 ""))
+      "\n    (fx+ (fxand (fx+ (fx* p 5) 3) 63) 7)" (s/repeat "))" n) "))\n"
+      "(def- " nm "-at ((m i64) (p i64) (_n i64)) -> str (!try !dyn) (tr (lambda () (" nm " (tabs m) p))))\n")))
+
+;; Return the source of the kernel `k`: `n` steps which each compare `v[p + off]` with `w` for every offset, then move `p`.
+(def- kernel-src (k) -> str
+  (if (word-p k) (word-src k)
+    (let* ((nm (kname k)) (ty (str (nth 1 k))) (offs (nth 2 k)))
+      (cat "(def- " nm " ((v " ty "-vec) (p i64) (w i64) (n i64)) -> i64\n  (if (fx<= n 0) (fx+ p 7)" (check-lines offs (cat ty "-vec-ref") "w" 0 "")
+        "\n    (" nm " v (fxand (fx+ (fx* p 5) 3) 63) w (fx- n 1))" (s/repeat "))" (len offs)) "))\n"
+        "(def- " nm "-at ((m i64) (p i64) (n i64)) -> str (!try !dyn) (tr (lambda () (" nm " (" ty "-vec-make m 7) p 7 n))))\n"))))
+
+;; Append the source of `match64`, which compares 16 words at the offsets `k` and up, to `acc`.
+(def- match-lines ((k i64) (acc str)) -> str
+  (if (fx>= k 64) (cat acc " 64" (s/repeat "))" 16) "))\n")
+    (let ((x (cat "x" (str k))) (o (str k)))
+      (match-lines (fx+ k 4) (cat acc "\n    (let ((" x " (fxxor (bytes-u32-at a (fx+ p " o ")) (bytes-u32-at b " o ")))) (if (not (fx= " x " 0)) (fx+ " o " (fx/ (i64-ctz " x ") 8))")))))
+
+;; Return `(name-at arg...)` calls of all kernels as one line of source.
+(def- calls ((args str)) -> str (string-join (strs (lambda (k) (cat "(" (kname k) "-at " args ")")) (kernels) nil) " "))
+
+;; Return the source of the calls with the base `q` for a length just past the last index of each kernel, then with the base `q + 1`.
+(def- edge-calls () -> str
+  (string-join
+    (strs (lambda (k) (let ((f (cat " (" (kname k) "-at (fx+ q " (str (fx+ 1 (last-ix k))) ")"))) (cat f " q 1)" f " (fx+ q 1) 1)"))) (kernels) nil) " "))
+
+;; Return the source of the calls which put the word at the last offset of each `str` kernel so that `b` = 0 to 8 of its bytes are in
+;; bounds, for the bases 0 and 5.
+(def- tail-calls (ks (b i64) (acc str)) -> str
+  (cond ((null ks) acc) ((or (fx> b 8) (not (word-p (car ks)))) (tail-calls (cdr ks) 0 acc))
+        (t (let* ((c (cat " (" (kname (car ks)) "-at ")) (m (fx+ b (top-off (car ks)))))
+             (tail-calls ks (fx+ b 1) (cat acc c (str m) " 0 1)" c (str (fx+ m 5)) " 5 1)"))))))
+
+;; Return the whole program. `edges` prints pairs for the end of the vector, `finds` the mismatches, `tails` the last words, and
+;; `rows` everything else. `tr` prints OOB for exactly the message of a bounds trap, and any other message in full.
+(def- fixture-src () -> str
+  (cat "(def- tr (th) -> str (!try !dyn)
+  (let ((r (xa-try th))) (cond ((eq (at r 0) 'ok) (str (at r 1))) ((equal (str (at r 1)) \"Index out of bounds\\n\") \"OOB\") (t (cat \"E:\" (str (at r 1)))))))
+(def- fill ((c str) (n i64)) -> str (if (fx<= n 1) c (fill (cat c c) (fx- n (fx/ n 2)))))
+(def- tabs ((m i64)) -> str (sub (fill \"\\t\" 256) 0 m))\n"
+    (string-join (strs kernel-src (kernels) nil) "")
+    (match-lines 0 "(def- match64 ((a str) (b str) (p i64)) -> i64\n  (if (fx> p 4000) p")
+    "(def- all-at ((m i64) (p i64)) -> str (!try !dyn) (string-join (list " (calls "m p 1") " " (calls "m p 3") ") \" \"))
+(def- each-base ((m i64) ps (acc (list str))) -> str (!try !dyn) (if (null ps) (string-join (reverse acc) \"/\") (each-base m (cdr ps) (cons (all-at m (car ps)) acc))))
+(def- rows (ms (acc (list str))) -> str (!try !dyn)
+  (if (null ms) (string-join (reverse acc) \"|\")
+    (let ((m (car ms))) (rows (cdr ms) (cons (each-base m (list -1152921504606846976 -1152921504606846912 -1000 -129 -128 -65 -64 -33 -5 -4 -1 0 1 4 5 (fx- m 129) (fx- m 128)
+      (fx- m 66) (fx- m 65) (fx- m 64) (fx- m 63) (fx- m 33) (fx- m 32) (fx- m 1) m (fx+ m 1) 1152921504606846911 1152921504606846975) nil) acc)))))
+(def- edges (qs (acc (list str))) -> str (!try !dyn)
+  (if (null qs) (string-join (reverse acc) \"|\") (let ((q (car qs))) (edges (cdr qs) (cons (string-join (list" (edge-calls) ") \" \") acc)))))
+(def- text () -> str \"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!?\")
+(def- find-at ((i i64) (p i64) (pad str)) -> i64
+  (let* ((q (text)) (a (if (fx> i 63) q (cat (sub q 0 i) (cat \"~\" (sub q (fx+ i 1) 64)))))) (match64 (cat (sub (text) 0 p) (cat a pad)) q p)))
+(def- finds ((i i64) (p i64) (pad str) (acc (list str))) -> str (if (fx< i 0) (string-join acc \",\") (finds (fx- i 1) p pad (cons (str (find-at i p pad)) acc))))
+(def- ends ((p i64)) -> str (!try !dyn) (cat (tr (lambda () (match64 (fill \"a\" 128) (fill \"a\" 64) p))) \" \"))
+(def run-tails () -> str (!try !dyn) (string-join (list" (tail-calls (kernels) 0 "") ") \" \"))
+(def run-edges () -> str (!try !dyn) (edges (list 0 1 120) nil))
+(def run-finds () -> str (string-join (list (finds 64 0 \"\" nil) (finds 64 1 \"\" nil) (finds 64 37 \"\" nil) (finds 64 0 \"tail\" nil)) \"|\"))
+(def run-all () -> str (!try !dyn)
+  (string-join (list (run-edges) (run-finds) (cat (ends 64) (cat (ends 65) (cat (ends 128) (ends -1)))) (run-tails) (rows (list 0 1 31 32 63 64 65 128 129 256) nil)) \"\\n\"))
+(def xa-cli-main () -> i64 (!io !try !dyn) (print (run-all)) 0)\n"))
+
+;; Report a check which cannot run because of `why`: a failure if `strict`, else 1000000, so that a sum counts skips and failures.
+(def- skip ((lbl str) (why str) (strict bool)) -> i64 !io
+  (if strict (ck nil lbl why) (progn (print (cat "[SKIP] " lbl ": " why)) 1000000)))
+
+;; True when a missing BASE_ALIEN is a failure. REQUIRE_BASE=0 lets a run without skips of tools do without a second compiler.
+(def- need-base-p () -> bool (!io !exec)
+  (let ((r (env-or "REQUIRE_BASE" ""))) (or (equal r "1") (and (not (equal r "0")) (no-skip-mode-p)))))
+
+;; Return the span in `(l.uge len (i span))` of the window guard in the AIR-L `f` of a function, -1 if there is no such clamp,
+;; or -2 if `f` is empty, as for a missing function, so that no expected span matches it.
+(def- guard-span ((f str)) -> i64
+  (let* ((g (string-find f "(= (_wg_g" 0)) (u (if (fx< g 0) -1 (string-find f " (i " g))))
+    (cond ((equal f "") -2) ((fx< u 0) -1) (t (int (s/trim (sub f (fx+ u 4) (string-find f ")" u))))))))
+
+;; Check the guard spans of the kernels `ks` in the AIR-L `txt`. The span -1 also requires that there is no guard test `_wg_c`.
+(def- check-spans (ks (txt str) (fails i64)) -> i64 !io
+  (if (null ks) fails
+    (let* ((k (car ks)) (f (air-fn-slice txt (kname k))) (n (guard-span f)) (want (nth 3 k)) (c (s/contains f "_wg_c")))
+      (check-spans (cdr ks) txt
+        (fx+ fails (ck (and (fx= n want) (not (and (fx= want -1) c))) (cat "AIR-L -O2: " (kname k) " has the guard span " (str want))
+                     (cat "span " (str n) (if c ", with a guard" ""))))))))
+
+;; Return the AIR-L of `src` at the level `lvl`, or "" on failure.
+(def- air-text ((alien str) (src str) (work str) (lvl str)) -> str (!fs-ro !exec)
+  (let ((o (join-path work (cat "case" lvl ".air")))) (if (car (run-cmd (list alien "--file" src lvl "--emit-air-l" "--out" o))) (read-file o) "")))
+
+;; Check that no kernel has a window guard in the AIR-L of the level `lvl`.
+(def- check-no-guard ((alien str) (src str) (work str) (lvl str)) -> i64 (!io !fs-ro !exec)
+  (let ((a (air-text alien src work lvl))) (ck (and (s/contains a "(func wide64 ") (not (s/contains a "_wg_"))) (cat "AIR-L " lvl ": no window guard") (str (len a)))))
+
+;; Verify the AIR and machine code of `src` for `arch` with the compiler beside `alien`.
+(def- check-irv ((alien str) (src str) (arch str)) -> i64 (!io !fs-ro !exec)
+  (let* ((c (cat alien "-compiler")) (comp (if (sh/exec-p c) c (env-or "COMPILER" "build/alien-compiler")))
+         (r (run-cmd (list (env-or "IRV" "build/alien-ir-verify") "--compiler" comp "--arch" arch "--file" src))))
+    (ck (and (car r) (s/contains (cdr r) "IR-VERIFY PASS")) (cat "alien-ir-verify --arch " arch) (cdr r))))
+
+;; Return the section `.text` of the ELF64 object `b`, or "".
+(def- elf-text ((b str)) -> str
+  (let* ((so (rd-u64 b 40)) (sn (rd-u16 b 60)) (sh (fx+ so (fx* 64 (rd-u16 b 62)))) (st (rd-u64 b (fx+ sh 24)))
+         (i (elf-find-sec b so sn st (fx+ st (rd-u64 b (fx+ sh 32))) 0 ".text" 0)) (h (fx+ so (fx* 64 i))))
+    (if (fx< i 0) "" (sub b (rd-u64 b (fx+ h 24)) (fx+ (rd-u64 b (fx+ h 24)) (rd-u64 b (fx+ h 32)))))))
+
+;; Return the code section of the Wasm module `b` from the section at `p` on, or "".
+(def- wasm-text ((b str) (p i64)) -> str
+  (if (fx>= p (len b)) ""
+    (let* ((r (wasm-uleb b (fx+ p 1) 0 0)) (e (fx+ (cdr r) (car r)))) (if (fx= (byte b p) 10) (sub b (cdr r) e) (wasm-text b e)))))
+
+;; Compile `src` for `target` with `opts`. Return `(object . code)`, both "" on failure.
+(def- build-obj ((alien str) (src str) (work str) (target str) (opts (list str))) -> (pair str str) (!fs-ro !exec)
+  (let* ((o (join-path work "case.o")) (r (run-cmd (append (list alien "--file" src "--target" target "--out-obj" o) opts))) (b (if (car r) (read-file o) "")))
+    (cons b (cond ((not (car r)) "") ((equal target "wasm32-wasi") (wasm-text b 8)) (t (elf-text b))))))
+
+;; Check that the objects of `alien` for each list of options in `ls` equal those of `base`, if there is one.
+(def- check-same ((alien str) (base str) (src str) (work str) (target str) (ls (list (list str))) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null ls) fails
+    (let ((lbl (cat target " " (string-join (car ls) " ") ": same object as BASE_ALIEN")))
+      (check-same alien base src work target (cdr ls)
+        (fx+ fails
+          (if (equal base "") (skip lbl "BASE_ALIEN not set" (need-base-p))
+            (let ((o (car (build-obj alien src work target (car ls))))) (ck (and (fx> (len o) 0) (equal o (car (build-obj base src work target (car ls))))) lbl "objects differ"))))))))
+
+;; Check the code of one target: -g changes no code, and only -O2 differs from `BASE_ALIEN`.
+(def- check-target ((alien str) (src str) (work str) (target str)) -> i64 (!io !fs-ro !exec)
+  (let* ((base (env-or "BASE_ALIEN" "")) (wasm-p (equal target "wasm32-wasi")) (b2 (if (equal base "") "" (cdr (build-obj base src work target (list "-O2"))))) (o2 (build-obj alien src work target (list "-O2" "--verify-ir"))) (og (build-obj alien src work target (list "-O2" "-g"))))
+    (+ (ck (and (fx> (len (cdr o2)) 0) (equal (cdr o2) (cdr og))) (cat target " -O2 -g: same code as -O2") (cat (str (len (cdr o2))) " and " (str (len (cdr og))) " bytes"))
+       (if (equal base "") 0 (ck (and (fx> (len (cdr o2)) 0) (fx> (len b2) 0) (not (equal (cdr o2) b2))) (cat target " -O2: BASE_ALIEN has no 64-wide windows")
+                                (cat (str (len (cdr o2))) " and " (str (len b2)) " bytes")))
+       (check-same alien base src work target
+         (append (list (list "-O0") (list "-O1") (list "-Os")) (if wasm-p (list (list "-O2" "--wasm-compact") (list "-Os" "--wasm-compact")) nil)) 0))))
+
+;; Run `src` on `target` with each list of options in `ls` behind the command `pre`, and compare its output with `want`.
+(def- check-runs ((alien str) (src str) (work str) (target str) (pre (list str)) (ls (list (list str))) (want str) (fails i64)) -> i64 (!io !exec)
+  (if (null ls) fails
+    (let* ((bin (join-path work "case.bin")) (out (if (equal target "wasm32-wasi") "--out-obj" "--bin"))
+           (b (run-cmd (append (list alien "--file" src "--target" target out bin) (car ls)))) (r (if (car b) (run-cmd (append pre (list bin))) b)))
+      (check-runs alien src work target pre (cdr ls) want
+        (fx+ fails (ck (and (car r) (equal (s/trim (cdr r)) want)) (cat target " " (string-join (car ls) " ") ": output") (s/trunc (cdr r) 400 "...")))))))
+
+;; Return a Node.js WASI host for a program which only writes.
+(def- wasm-host () -> str
+  "import fs from 'fs';let m;const w={fd_write(f,v,c,r){const d=new DataView(m.buffer);let t=0;for(let i=0;i<c;i++){
+const p=d.getUint32(v+i*8,true),l=d.getUint32(v+i*8+4,true);fs.writeSync(f,new Uint8Array(m.buffer,p,l));t+=l;}d.setUint32(r,t,true);return 0;},proc_exit(c){process.exit(c);}};
+const x=new Proxy(w,{get:(t,k)=>k in t?t[k]:()=>0});
+const {instance}=await WebAssembly.instantiate(fs.readFileSync(process.argv[2]),{wasi_snapshot_preview1:x});m=instance.exports.memory;instance.exports._start();\n")
+
+;; Return the numbers `0 .. i` before those of `acc`, separated by commas.
+(def- upto ((i i64) (acc (list str))) -> str (if (fx< i 0) (string-join acc ",") (upto (fx- i 1) (cons (str i) acc))))
+
+;; Return the results of `tail-calls` for `n` kernels: a trap for 0 to 7 bytes, then 10 and 35 for the bases 0 and 5.
+(def- tail-want ((n i64)) -> str (string-join (strs (lambda (_) (cat (s/repeat "OOB OOB " 8) "10 35")) (s/split-lines (s/repeat "x\n" n)) nil) " "))
+
+;; Check the lines of alien-eval against results which need no compiler: a window ending just before the length runs, one ending at
+;; the length traps, and each mismatch is found where it is. After one step a kernel returns 7 + (5p + 3) mod 64.
+(def- check-eval ((ls (list str))) -> i64 !io
+  (let* ((up (upto 64 nil))
+         (edge (lambda ((q i64)) (string-join (strs (lambda (_) (cat (str (fx+ 7 (fxand (fx+ (fx* q 5) 3) 63))) " OOB")) (kernels) nil) " "))))
+    (+ (ck (fx= (len ls) 5) "alien-eval prints five lines" (str (len ls)))
+       (ck (equal (nth 0 ls) (string-join (strs edge (list 0 1 120) nil) "|")) "alien-eval: only a window which ends at the length traps" (str (nth 0 ls)))
+       (ck (equal (nth 1 ls) (string-join (list up up up up) "|")) "alien-eval: finds each of 64 mismatches" (str (nth 1 ls)))
+       (ck (equal (s/trim (nth 2 ls)) "64 OOB OOB OOB") "alien-eval: string windows trap past the end" (str (nth 2 ls)))
+       (ck (equal (nth 3 ls) (tail-want 4)) "alien-eval: a last word traps unless all 8 bytes are in bounds" (str (nth 3 ls)))
+       (ck (not (s/contains (string-join ls "") "E:")) "alien-eval: every trap has the message of a bounds check" "another message"))))
+
+;; Compare all targets and levels with alien-eval.
+(def- run-suite ((alien str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (join-path work "w4qb.aln")) (_ (write-file src (fixture-src))) (js (join-path work "host.mjs")) (_2 (write-file js (wasm-host)))
+         (ev (run-cmd (list (env-or "EVAL" "build/alien-eval") "--eval-file" src "--call" "run-all" "--raw"))) (want (s/trim (cdr ev)))
+         (qemu (find-qemu-a64-or-nil)) (nd (find-js-rt "NODE" "node")) (levels (list (list "-O0") (list "-O1") (list "-Os") (list "-O2"))))
+    (+ (ck (car ev) "alien-eval runs" want) (check-eval (s/split-lines want)) (check-spans (cons (list "match64" "str" nil 63) (kernels)) (air-text alien src work "-O2") 0)
+       (check-no-guard alien src work "-O1") (check-no-guard alien src work "-Os")
+       (check-irv alien src "x86-64") (check-irv alien src "aarch64")
+       (check-target alien src work "x86_64-linux") (check-target alien src work "aarch64-linux") (check-target alien src work "wasm32-wasi")
+       (check-runs alien src work "x86_64-linux" nil levels want 0)
+       (if (null qemu) (skip "AArch64 output" "qemu-aarch64 not found" (no-skip-mode-p)) (check-runs alien src work "aarch64-linux" (list qemu) levels want 0))
+       (if (null nd) (skip "Wasm32 output" "node not found" (no-skip-mode-p))
+         (check-runs alien src work "wasm32-wasi" (list nd js) (append levels (list (list "-O2" "--wasm-compact"))) want 0)))))
+
+;; Run natively on x86-64 Linux only, inside a scratch directory.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (if (not (equal (cdr (run-cmd (list "uname" "-sm"))) "Linux x86_64"))
+    (progn (print "[SKIP] w4qb_r3wg_64b_test: host is not x86-64 Linux") 0)
+    (let* ((r (sh/with-temp-dir "w4qb_" (lambda ((work str)) (run-suite (env-or "ALIEN" "build/alien") work)))) (f (fxmod r 1000000)) (n (fx/ r 1000000)))
+      (print (cat "w4qb_r3wg_64b_test: "
+               (cond ((fx> f 0) (cat "FAILED " (str f))) ((fx> n 0) (cat "PASSED-WITH-SKIPS (" (str n) " skipped)")) (t "ALL PASSED"))))
+      (if (fx= f 0) 0 1))))
