@@ -1,0 +1,316 @@
+;;; lib/p1b_cuda_drv.aln -- Pure-Alien Direct CUDA Driver API + cuBLASLt FFI Layer
+;;; for Tier P1-B Wave 2 (Frontier Architectures & Real-Weights Convergence).
+;;; Dynamically linked via --link-lib cuda --link-lib cublasLt (zero dlopen bypass,
+;;; zero cuMemAllocAsync bindings, zero Gate Z preload symbols so Gate M links cleanly).
+
+(module p1b_cuda_drv
+  (export
+    ;; C / libc / POSIX wrappers
+    d-malloc d-calloc d-free d-memcpy d-sqrt d-cos d-sin d-pow d-log d-exp d-tanh
+    d-mono-ns d-getpid d-pipe d-fork d-dup2 d-close d-read d-write d-execv d-waitpid d-kill d-poll d-exit
+    d-write-file-raw d-read-file-raw
+    ;; CUDA Driver API wrappers
+    cu-init cu-drv-ver cu-dev-get cu-dev-name cu-dev-uuid cu-dev-attr cu-dev-mem
+    cu-pctx-ret cu-pctx-rel cu-ctx-set cu-ctx-sync
+    cu-st-new cu-st-del cu-st-sync
+    cu-ev-new cu-ev-del cu-ev-rec cu-ev-sync cu-ev-ms
+    cu-alloc cu-free cu-minfo cu-htod cu-dtoh cu-dtod cu-memset8 cu-memset8-async cu-memset32-async
+    cu-ipc-get
+    cu-mload cu-munload cu-mfn cu-fset cu-fget cu-launch cu-tmap-2d
+    cu-gbeg cu-gend cu-ginst cu-gup cu-grun cu-gedel cu-gdel
+    ;; cuBLASLt API wrappers
+    lt-ver lt-new lt-del lt-dnew lt-ddel lt-dset
+    lt-lnew lt-ldel lt-lset lt-pnew lt-pdel lt-pset lt-heur lt-mm
+    ;; High-level helpers
+    cu-ok! read-u64 read-i32 read-f32 write-u64 write-i32 write-f32
+    drv-cstr-buf drv-bytes-hex drv-device-uuid-hex drv-ipc-export-hex
+    drv-sku-admit-err drv-elapsed-ms)
+
+  (import str :as s)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+  (extern-c c-cos "cos" ((x f64)) -> f64)
+  (extern-c c-sin "sin" ((x f64)) -> f64)
+  (extern-c c-pow "pow" ((x f64) (y f64)) -> f64)
+  (extern-c c-log "log" ((x f64)) -> f64)
+  (extern-c c-exp "exp" ((x f64)) -> f64)
+  (extern-c c-tanh "tanh" ((x f64)) -> f64)
+  (extern-c c-clock "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+  (extern-c c-fork "fork" () -> i32)
+  (extern-c c-dup2 "dup2" ((old i32) (new i32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-execv "execv" ((path c-str) (argv c-ptr)) -> i32)
+  (extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+  (extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+  (extern-c c-poll "poll" ((fds c-ptr) (nfds u64) (timeout i32)) -> i32)
+  (extern-c c-exit "_exit" ((rc i32)) -> void)
+  (extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+  (extern-c c-fwrite "fwrite" ((ptr c-ptr) (sz u64) (cnt u64) (fp c-ptr)) -> u64)
+  (extern-c c-fread "fread" ((ptr c-ptr) (sz u64) (cnt u64) (fp c-ptr)) -> u64)
+  (extern-c c-fclose "fclose" ((fp c-ptr)) -> i32)
+
+  (extern-c c-cu-init "cuInit" ((flags u32)) -> i32)
+  (extern-c c-cu-drv-ver "cuDriverGetVersion" ((out c-ptr)) -> i32)
+  (extern-c c-cu-dev-get "cuDeviceGet" ((out c-ptr) (ord i32)) -> i32)
+  (extern-c c-cu-dev-name "cuDeviceGetName" ((buf c-ptr) (len i32) (dev i32)) -> i32)
+  (extern-c c-cu-dev-uuid "cuDeviceGetUuid" ((out c-ptr) (dev i32)) -> i32)
+  (extern-c c-cu-dev-attr "cuDeviceGetAttribute" ((out c-ptr) (attr i32) (dev i32)) -> i32)
+  (extern-c c-cu-dev-mem "cuDeviceTotalMem_v2" ((out c-ptr) (dev i32)) -> i32)
+  (extern-c c-cu-pctx-ret "cuDevicePrimaryCtxRetain" ((out c-ptr) (dev i32)) -> i32)
+  (extern-c c-cu-pctx-rel "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
+  (extern-c c-cu-ctx-set "cuCtxSetCurrent" ((ctx u64)) -> i32)
+  (extern-c c-cu-ctx-sync "cuCtxSynchronize" () -> i32)
+  (extern-c c-cu-st-new "cuStreamCreate" ((out c-ptr) (fl u32)) -> i32)
+  (extern-c c-cu-st-del "cuStreamDestroy_v2" ((st u64)) -> i32)
+  (extern-c c-cu-st-sync "cuStreamSynchronize" ((st u64)) -> i32)
+  (extern-c c-cu-ev-new "cuEventCreate" ((out c-ptr) (fl u32)) -> i32)
+  (extern-c c-cu-ev-del "cuEventDestroy_v2" ((ev u64)) -> i32)
+  (extern-c c-cu-ev-rec "cuEventRecord" ((ev u64) (st u64)) -> i32)
+  (extern-c c-cu-ev-sync "cuEventSynchronize" ((ev u64)) -> i32)
+  (extern-c c-cu-ev-ms "cuEventElapsedTime" ((out c-ptr) (e0 u64) (e1 u64)) -> i32)
+  (extern-c c-cu-alloc "cuMemAlloc_v2" ((out c-ptr) (n u64)) -> i32)
+  (extern-c c-cu-free "cuMemFree_v2" ((p u64)) -> i32)
+  (extern-c c-cu-minfo "cuMemGetInfo_v2" ((f c-ptr) (t c-ptr)) -> i32)
+  (extern-c c-cu-htod "cuMemcpyHtoD_v2" ((dst u64) (src c-ptr) (n u64)) -> i32)
+  (extern-c c-cu-dtoh "cuMemcpyDtoH_v2" ((dst c-ptr) (src u64) (n u64)) -> i32)
+  (extern-c c-cu-dtod "cuMemcpyDtoDAsync_v2" ((dst u64) (src u64) (n u64) (st u64)) -> i32)
+  (extern-c c-cu-memset8 "cuMemsetD8_v2" ((dst u64) (v u32) (n u64)) -> i32)
+  (extern-c c-cu-memset8-async "cuMemsetD8Async" ((dst u64) (v u32) (n u64) (st u64)) -> i32)
+  (extern-c c-cu-memset32-async "cuMemsetD32Async" ((dst u64) (v u32) (n u64) (st u64)) -> i32)
+  (extern-c c-cu-ipc-get "cuIpcGetMemHandle" ((out c-ptr) (dptr u64)) -> i32)
+  (extern-c c-cu-mload "cuModuleLoadDataEx" ((out c-ptr) (img c-str) (no u32) (o c-ptr) (v c-ptr)) -> i32)
+  (extern-c c-cu-munload "cuModuleUnload" ((m u64)) -> i32)
+  (extern-c c-cu-mfn "cuModuleGetFunction" ((out c-ptr) (m u64) (nm c-str)) -> i32)
+  (extern-c c-cu-fset "cuFuncSetAttribute" ((fn u64) (attr i32) (v i32)) -> i32)
+  (extern-c c-cu-fget "cuFuncGetAttribute" ((out c-ptr) (attr i32) (fn u64)) -> i32)
+  (extern-c c-cu-launch "cuLaunchKernel"
+            ((fn u64) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32)
+             (smem u32) (st u64) (ps c-ptr) (ex c-ptr)) -> i32)
+  (extern-c c-cu-tmap-2d "cuTensorMapEncodeTiled"
+            ((tmap c-ptr) (dt i32) (rk u32) (ga u64) (gd c-ptr) (gs c-ptr)
+             (bd c-ptr) (es c-ptr) (inter i32) (swiz i32) (l2 i32) (oob i32)) -> i32)
+  (extern-c c-cu-gbeg "cuStreamBeginCapture_v2" ((st u64) (mode i32)) -> i32)
+  (extern-c c-cu-gend "cuStreamEndCapture" ((st u64) (out c-ptr)) -> i32)
+  (extern-c c-cu-ginst "cuGraphInstantiateWithFlags" ((out c-ptr) (g u64) (fl u64)) -> i32)
+  (extern-c c-cu-gup "cuGraphUpload" ((ge u64) (st u64)) -> i32)
+  (extern-c c-cu-grun "cuGraphLaunch" ((ge u64) (st u64)) -> i32)
+  (extern-c c-cu-gedel "cuGraphExecDestroy" ((ge u64)) -> i32)
+  (extern-c c-cu-gdel "cuGraphDestroy" ((g u64)) -> i32)
+
+  (extern-c c-lt-ver "cublasLtGetVersion" () -> u64)
+  (extern-c c-lt-new "cublasLtCreate" ((out c-ptr)) -> i32)
+  (extern-c c-lt-del "cublasLtDestroy" ((h u64)) -> i32)
+  (extern-c c-lt-dnew "cublasLtMatmulDescCreate" ((out c-ptr) (ct i32) (st i32)) -> i32)
+  (extern-c c-lt-ddel "cublasLtMatmulDescDestroy" ((d u64)) -> i32)
+  (extern-c c-lt-dset "cublasLtMatmulDescSetAttribute" ((d u64) (a i32) (b c-ptr) (sz u64)) -> i32)
+  (extern-c c-lt-lnew "cublasLtMatrixLayoutCreate" ((out c-ptr) (dt i32) (r u64) (c u64) (ld i64)) -> i32)
+  (extern-c c-lt-ldel "cublasLtMatrixLayoutDestroy" ((l u64)) -> i32)
+  (extern-c c-lt-lset "cublasLtMatrixLayoutSetAttribute" ((l u64) (a i32) (b c-ptr) (sz u64)) -> i32)
+  (extern-c c-lt-pnew "cublasLtMatmulPreferenceCreate" ((out c-ptr)) -> i32)
+  (extern-c c-lt-pdel "cublasLtMatmulPreferenceDestroy" ((p u64)) -> i32)
+  (extern-c c-lt-pset "cublasLtMatmulPreferenceSetAttribute" ((p u64) (a i32) (b c-ptr) (sz u64)) -> i32)
+  (extern-c c-lt-heur "cublasLtMatmulAlgoGetHeuristic"
+            ((h u64) (op u64) (ad u64) (bd u64) (cd u64) (dd u64) (pr u64) (req i32) (res c-ptr) (ret c-ptr)) -> i32)
+  (extern-c c-lt-mm "cublasLtMatmul"
+            ((h u64) (op u64) (al c-ptr) (a u64) (ad u64) (b u64) (bd u64)
+             (be c-ptr) (c u64) (cd u64) (d u64) (dd u64) (algo c-ptr) (ws u64) (wssz u64) (st u64)) -> i32)
+
+  ;; Exported thin wrappers
+  (def d-malloc ((n i64)) -> i64 !ffi (c-malloc n))
+  (def d-calloc ((n i64) (sz i64)) -> i64 !ffi (c-calloc n sz))
+  (def d-free ((p i64)) -> i64 !ffi (progn (c-free p) 0))
+  (def d-memcpy ((d i64) (src i64) (n i64)) -> i64 !ffi (c-memcpy d src n))
+  (def d-sqrt ((x f64)) -> f64 !ffi (c-sqrt x))
+  (def d-cos ((x f64)) -> f64 !ffi (c-cos x))
+  (def d-sin ((x f64)) -> f64 !ffi (c-sin x))
+  (def d-pow ((x f64) (y f64)) -> f64 !ffi (c-pow x y))
+  (def d-log ((x f64)) -> f64 !ffi (c-log x))
+  (def d-exp ((x f64)) -> f64 !ffi (c-exp x))
+  (def d-tanh ((x f64)) -> f64 !ffi (c-tanh x))
+  (def d-mono-ns ((ts i64)) -> i64 !ffi
+    (progn (c-clock 1 ts) (fx+ (fx* (ffi-read-i64 ts 0) 1000000000) (ffi-read-i64 ts 8))))
+  (def d-getpid () -> i64 !ffi (c-getpid))
+  (def d-pipe ((fds i64)) -> i64 !ffi (c-pipe fds))
+  (def d-fork () -> i64 !ffi (c-fork))
+  (def d-dup2 ((o i64) (n i64)) -> i64 !ffi (c-dup2 o n))
+  (def d-close ((fd i64)) -> i64 !ffi (c-close fd))
+  (def d-read ((fd i64) (buf i64) (n i64)) -> i64 !ffi (c-read fd buf n))
+  (def d-write ((fd i64) (buf i64) (n i64)) -> i64 !ffi (c-write fd buf n))
+  (def d-execv ((path str) (argv i64)) -> i64 !ffi (c-execv path argv))
+  (def d-waitpid ((pid i64) (st i64) (opts i64)) -> i64 !ffi (c-waitpid pid st opts))
+  (def d-kill ((pid i64) (sig i64)) -> i64 !ffi (c-kill pid sig))
+  (def d-poll ((fds i64) (nfds i64) (timeout-ms i64)) -> i64 !ffi (c-poll fds nfds timeout-ms))
+  (def d-exit ((rc i64)) -> i64 !ffi (progn (c-exit rc) 0))
+  (def d-write-file-raw ((path str) (buf i64) (nbytes i64)) -> i64 !ffi
+    (let* ((fp (c-fopen path "wb"))
+           (_ (if (fx= fp 0) (error (cat "fopen wb failed: " path)) 0))
+           (nw (c-fwrite buf 1 nbytes fp))
+           (_ (c-fclose fp)))
+      (if (not (fx= nw nbytes)) (error (cat "fwrite short on " path)) 0)))
+  (def d-read-file-raw ((path str) (buf i64) (nbytes i64)) -> i64 !ffi
+    (let* ((fp (c-fopen path "rb"))
+           (_ (if (fx= fp 0) (error (cat "fopen rb failed: " path)) 0))
+           (nr (c-fread buf 1 nbytes fp))
+           (probe (d-calloc 1 1))
+           (extra (c-fread probe 1 1 fp))
+           (_ (d-free probe))
+           (_ (c-fclose fp)))
+      (if (or (not (fx= nr nbytes)) (not (fx= extra 0)))
+        (error (cat "fread size mismatch on " path)) 0)))
+
+  (def cu-init ((fl i64)) -> i64 !ffi (c-cu-init fl))
+  (def cu-drv-ver ((out i64)) -> i64 !ffi (c-cu-drv-ver out))
+  (def cu-dev-get ((out i64) (ord i64)) -> i64 !ffi (c-cu-dev-get out ord))
+  (def cu-dev-name ((buf i64) (ln i64) (dev i64)) -> i64 !ffi (c-cu-dev-name buf ln dev))
+  (def cu-dev-uuid ((out i64) (dev i64)) -> i64 !ffi (c-cu-dev-uuid out dev))
+  (def cu-dev-attr ((out i64) (attr i64) (dev i64)) -> i64 !ffi (c-cu-dev-attr out attr dev))
+  (def cu-dev-mem ((out i64) (dev i64)) -> i64 !ffi (c-cu-dev-mem out dev))
+  (def cu-pctx-ret ((out i64) (dev i64)) -> i64 !ffi (c-cu-pctx-ret out dev))
+  (def cu-pctx-rel ((dev i64)) -> i64 !ffi (c-cu-pctx-rel dev))
+  (def cu-ctx-set ((ctx i64)) -> i64 !ffi (c-cu-ctx-set ctx))
+  (def cu-ctx-sync () -> i64 !ffi (c-cu-ctx-sync))
+  (def cu-st-new ((out i64) (fl i64)) -> i64 !ffi (c-cu-st-new out fl))
+  (def cu-st-del ((st i64)) -> i64 !ffi (c-cu-st-del st))
+  (def cu-st-sync ((st i64)) -> i64 !ffi (c-cu-st-sync st))
+  (def cu-ev-new ((out i64) (fl i64)) -> i64 !ffi (c-cu-ev-new out fl))
+  (def cu-ev-del ((ev i64)) -> i64 !ffi (c-cu-ev-del ev))
+  (def cu-ev-rec ((ev i64) (st i64)) -> i64 !ffi (c-cu-ev-rec ev st))
+  (def cu-ev-sync ((ev i64)) -> i64 !ffi (c-cu-ev-sync ev))
+  (def cu-ev-ms ((out i64) (e0 i64) (e1 i64)) -> i64 !ffi (c-cu-ev-ms out e0 e1))
+  (def cu-alloc ((out i64) (n i64)) -> i64 !ffi (c-cu-alloc out n))
+  (def cu-free ((p i64)) -> i64 !ffi (c-cu-free p))
+  (def cu-minfo ((f i64) (t i64)) -> i64 !ffi (c-cu-minfo f t))
+  (def cu-htod ((dst i64) (src i64) (n i64)) -> i64 !ffi (c-cu-htod dst src n))
+  (def cu-dtoh ((dst i64) (src i64) (n i64)) -> i64 !ffi (c-cu-dtoh dst src n))
+  (def cu-dtod ((dst i64) (src i64) (n i64) (st i64)) -> i64 !ffi (c-cu-dtod dst src n st))
+  (def cu-memset8 ((dst i64) (v i64) (n i64)) -> i64 !ffi (c-cu-memset8 dst v n))
+  (def cu-memset8-async ((dst i64) (v i64) (n i64) (st i64)) -> i64 !ffi (c-cu-memset8-async dst v n st))
+  (def cu-memset32-async ((dst i64) (v i64) (n i64) (st i64)) -> i64 !ffi (c-cu-memset32-async dst v n st))
+  (def cu-ipc-get ((out i64) (dptr i64)) -> i64 !ffi (c-cu-ipc-get out dptr))
+  (def cu-mload ((out i64) (img str) (no i64) (o i64) (v i64)) -> i64 !ffi (c-cu-mload out img no o v))
+  (def cu-munload ((m i64)) -> i64 !ffi (c-cu-munload m))
+  (def cu-mfn ((out i64) (m i64) (nm str)) -> i64 !ffi (c-cu-mfn out m nm))
+  (def cu-fset ((fn i64) (attr i64) (v i64)) -> i64 !ffi (c-cu-fset fn attr v))
+  (def cu-fget ((out i64) (attr i64) (fn i64)) -> i64 !ffi (c-cu-fget out attr fn))
+  (def cu-launch ((fn i64) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64)
+                  (smem i64) (st i64) (ps i64) (ex i64)) -> i64 !ffi
+    (c-cu-launch fn gx gy gz bx by bz smem st ps ex))
+  (def cu-tmap-2d ((tmap i64) (dt i64) (rk i64) (ga i64) (gd i64) (gs i64)
+                   (bd i64) (es i64) (inter i64) (swiz i64) (l2 i64) (oob i64)) -> i64 !ffi
+    (c-cu-tmap-2d tmap dt rk ga gd gs bd es inter swiz l2 oob))
+  (def cu-gbeg ((st i64) (mode i64)) -> i64 !ffi (c-cu-gbeg st mode))
+  (def cu-gend ((st i64) (out i64)) -> i64 !ffi (c-cu-gend st out))
+  (def cu-ginst ((out i64) (g i64) (fl i64)) -> i64 !ffi (c-cu-ginst out g fl))
+  (def cu-gup ((ge i64) (st i64)) -> i64 !ffi (c-cu-gup ge st))
+  (def cu-grun ((ge i64) (st i64)) -> i64 !ffi (c-cu-grun ge st))
+  (def cu-gedel ((ge i64)) -> i64 !ffi (c-cu-gedel ge))
+  (def cu-gdel ((g i64)) -> i64 !ffi (c-cu-gdel g))
+
+  (def lt-ver () -> i64 !ffi (c-lt-ver))
+  (def lt-new ((out i64)) -> i64 !ffi (c-lt-new out))
+  (def lt-del ((h i64)) -> i64 !ffi (c-lt-del h))
+  (def lt-dnew ((out i64) (ct i64) (st i64)) -> i64 !ffi (c-lt-dnew out ct st))
+  (def lt-ddel ((d i64)) -> i64 !ffi (c-lt-ddel d))
+  (def lt-dset ((d i64) (a i64) (b i64) (sz i64)) -> i64 !ffi (c-lt-dset d a b sz))
+  (def lt-lnew ((out i64) (dt i64) (r i64) (c i64) (ld i64)) -> i64 !ffi (c-lt-lnew out dt r c ld))
+  (def lt-ldel ((l i64)) -> i64 !ffi (c-lt-ldel l))
+  (def lt-lset ((l i64) (a i64) (b i64) (sz i64)) -> i64 !ffi (c-lt-lset l a b sz))
+  (def lt-pnew ((out i64)) -> i64 !ffi (c-lt-pnew out))
+  (def lt-pdel ((p i64)) -> i64 !ffi (c-lt-pdel p))
+  (def lt-pset ((p i64) (a i64) (b i64) (sz i64)) -> i64 !ffi (c-lt-pset p a b sz))
+  (def lt-heur ((h i64) (op i64) (ad i64) (bd i64) (cd i64) (dd i64) (pr i64) (req i64) (res i64) (ret i64)) -> i64 !ffi
+    (c-lt-heur h op ad bd cd dd pr req res ret))
+  (def lt-mm ((h i64) (op i64) (al i64) (a i64) (ad i64) (b i64) (bd i64)
+              (be i64) (c i64) (cd i64) (d i64) (dd i64) (algo i64) (ws i64) (wssz i64) (st i64)) -> i64 !ffi
+    (c-lt-mm h op al a ad b bd be c cd d dd algo ws wssz st))
+
+  (def cu-ok! ((who str) (rc i64)) -> i64
+    (if (fx= rc 0) 0 (error (cat "CUDA FAIL [" who "]: rc=" (str rc)))))
+
+  (def read-u64 ((p i64) (off i64)) -> i64 !ffi (ffi-read-i64 p off))
+  (def read-i32 ((p i64) (off i64)) -> i64 !ffi (ffi-read-i32 p off))
+  (def read-f32 ((p i64) (off i64)) -> f64 !ffi (ffi-read-f32 p off))
+  (def write-u64 ((p i64) (off i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 p off v) 0))
+  (def write-i32 ((p i64) (off i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 p off v) 0))
+  (def write-f32 ((p i64) (off i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p off v) 0))
+
+  (def- cstr-go ((p i64) (i i64) (lim i64) (sb any)) -> str !ffi
+    (if (fx>= i lim) (strbuf-to-str sb)
+      (let ((b (ffi-read-u8 p i)))
+        (if (fx= b 0) (strbuf-to-str sb)
+          (cstr-go p (fx+ i 1) lim (strbuf-push-byte! sb b))))))
+
+  (def drv-cstr-buf ((p i64) (lim i64)) -> str !ffi (cstr-go p 0 lim (strbuf-new 64)))
+
+  (def- hex-nib ((n i64)) -> i64 (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  (def- hex-go ((p i64) (i i64) (n i64) (sb any)) -> str !ffi
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((b (ffi-read-u8 p i))
+             (sb1 (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+             (sb2 (strbuf-push-byte! sb1 (hex-nib (fxand b 15)))))
+        (hex-go p (fx+ i 1) n sb2))))
+
+  (def drv-bytes-hex ((p i64) (n i64)) -> str !ffi (hex-go p 0 n (strbuf-new (fx* n 2))))
+
+  (def drv-device-uuid-hex ((dev i64)) -> str !ffi
+    (let* ((buf (c-calloc 16 1))
+           (_ (cu-ok! "cuDeviceGetUuid" (c-cu-dev-uuid buf dev)))
+           (hx (drv-bytes-hex buf 16))
+           (_ (c-free buf)))
+      hx))
+
+  (def drv-ipc-export-hex ((dptr i64)) -> str !ffi
+    (let* ((buf (c-calloc 64 1))
+           (_ (cu-ok! "cuIpcGetMemHandle" (c-cu-ipc-get buf dptr)))
+           (hx (drv-bytes-hex buf 64))
+           (_ (c-free buf)))
+      hx))
+
+  (def drv-elapsed-ms ((e0 i64) (e1 i64)) -> f64 !ffi
+    (let* ((buf (c-calloc 8 1))
+           (_ (cu-ok! "cuEventElapsedTime" (c-cu-ev-ms buf e0 e1)))
+           (ms (read-f32 buf 0))
+           (_ (c-free buf)))
+      ms))
+
+  (def drv-sku-admit-err ((req-arch str) (cc-maj i64) (cc-min i64)
+                          (tot-vram i64) (bus-w i64) (gpu-name str)) -> str
+    (let* ((min-vram (fx* 75 (fx* 1024 (fx* 1024 1024))))
+           (eff-arch (if (equal req-arch "")
+                       (cond ((and (fx= cc-maj 9) (fx= cc-min 0)) "sm_90a")
+                             ((and (fx= cc-maj 8) (fx= cc-min 0)) "sm_80")
+                             (t (cat "cc_" (str cc-maj) "_" (str cc-min))))
+                       req-arch)))
+      (cond
+        ((equal eff-arch "sm_80")
+         (cond
+           ((or (not (fx= cc-maj 8)) (not (fx= cc-min 0)))
+            (cat "SKU reject: require sm_80 (8.0), got " (str cc-maj) "." (str cc-min)))
+           ((fx< tot-vram min-vram)
+            (cat "SKU reject: sm_80 requires >=75 GiB, got " (str tot-vram)))
+           ((not (fx= bus-w 5120))
+            (cat "SKU reject: sm_80 requires 5120-bit bus, got " (str bus-w)))
+           ((not (or (s/contains gpu-name "A100") (s/contains gpu-name "PG509")))
+            (cat "SKU reject: sm_80 allowlist mismatch for " gpu-name))
+           (t "")))
+        ((equal eff-arch "sm_90a")
+         (cond
+           ((or (not (fx= cc-maj 9)) (not (fx= cc-min 0)))
+            (cat "SKU reject: require sm_90a (9.0), got " (str cc-maj) "." (str cc-min)))
+           ((fx< tot-vram min-vram)
+            (cat "SKU reject: sm_90a requires >=75 GiB, got " (str tot-vram)))
+           ((not (or (fx= bus-w 5120) (fx= bus-w 6144)))
+            (cat "SKU reject: sm_90a requires 5120/6144-bit bus, got " (str bus-w)))
+           ((not (or (s/contains gpu-name "H100") (s/contains gpu-name "GH100")))
+            (cat "SKU reject: sm_90a allowlist mismatch for " gpu-name))
+           (t "")))
+        (t (cat "SKU reject: unsupported --require-arch=" eff-arch))))))

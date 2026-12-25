@@ -1,0 +1,26 @@
+;;; bench/ml/p1b_gate_z_ffi.aln -- Harness-only Gate Z FFI bindings to frozen
+;;; bench/ml/vlm/gate_z_preload.c exports (vlm_gate_z_arm, vlm_gate_z_counts,
+;;; vlm_gate_z_hook_counts). Linked exclusively into bench_p1b_frontier_pure_aln
+;;; via --link-exe <bin> --link-dir <dir> --link-lib gate_z_vlm --link-lib cuda
+;;; --link-lib cublasLt so non-Gate-Z binaries stay 100% free of Gate Z symbols.
+
+(module p1b_gate_z_ffi
+  (export gz-arm gz-counts gz-hook-counts gz-hook-sum)
+
+  (extern-c c-gz-arm "vlm_gate_z_arm" ((on i32)) -> void)
+  (extern-c c-gz-counts "vlm_gate_z_counts" ((d c-ptr) (p c-ptr) (r c-ptr)) -> u64)
+  (extern-c c-gz-hook-counts "vlm_gate_z_hook_counts" ((out8 c-ptr)) -> void)
+
+  (def gz-arm ((on i64)) -> i64 !ffi (progn (c-gz-arm on) 0))
+  (def gz-counts ((d i64) (p i64) (r i64)) -> i64 !ffi (c-gz-counts d p r))
+  (def gz-hook-counts ((out8 i64)) -> i64 !ffi (progn (c-gz-hook-counts out8) 0))
+
+  (def- sum-u64-go ((buf i64) (i i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i 8) acc
+      (sum-u64-go buf (fx+ i 1) (fx+ acc (ffi-read-i64 buf (fx* i 8))))))
+
+  (def gz-hook-sum ((out8 i64)) -> i64 !ffi
+    (let* ((_ (c-gz-hook-counts out8))
+           (hsum (sum-u64-go out8 0 0))
+           (csum (c-gz-counts out8 (fx+ out8 8) (fx+ out8 16))))
+      (if (fx> csum hsum) csum hsum))))

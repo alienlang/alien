@@ -4263,6 +4263,8 @@
       (rat run-pure-a64 "f32_math" "tests/core/f32_math_test.aln") (rat run-pure-wasm32 "f32_math" "tests/core/f32_math_test.aln")
       (r run-marker-check "vlm_sm90a_ptxas Gate S (CUDA 12.8/13.0 suffix-aware PTXAS)"
         ("build/alien-run" "--lib-dir" "lib" "tests/ml/llm/vlm_sm90a_ptxas_test.aln") nil "VLM_SM90A_PTXAS_OK")
+      (ra run-modes-call "p1b_frontier pure-aln Gate S dual-ptxas & sm_90a Oracle 2"
+        "tests/ml/p1b_frontier_sm90a_ptxas_test.aln" nil "xa-cli-main" nil "P1B_FRONTIER_PTXAS_OK" (o2))
       (rat run-peak-live-cases "ml_mem" "tests/core/ml_mem_test.aln" nil
         ("ml-f64" "ml-i64" "ml-i32" "ml-f16" "ml-bf16" (pair "ml-u8" (mem 134217728 6442450944 229376))
           (pair "ml-bool" (mem 134217728 6442450944 229376)) "ml-u8-bytes" (pair "ml-json-escapes" (mem 33554432 6442450944 163840))

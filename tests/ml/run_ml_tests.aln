@@ -1937,6 +1937,7 @@
           (list "AlienAudio-GPU sm_80/sm_90a Pure-Alien PTX 8.5 emitters (60/61 entries)" "tests/ml/llm/multimodal/m34_audio_gpu_ptx_test.aln" "M34_AUDIO_GPU_PTX_OK")
           (list "AlienEmbed sm_80 Pure-Alien PTX 7.0 emitters (32 entries) & 3-slot C-ABI" "tests/ml/llm/m34_embed_cuda_pure_aln_test.aln" "M34_EMBED_CUDA_PURE_ALN_OK")
           (list "AlienVLM sm_80/sm_90a Pure-Alien PTX 7.0/8.5 emitters (41 entries)" "tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln" "M35_VLM_CUDA_PURE_ALN_OK")
+          (list "Tier P1-B Wave 2 Frontier sm_80/sm_90a Pure-Alien PTX Gate S (77 entries + Oracle 2 + PAG-2/3 + dual ptxas)" "tests/ml/p1b_frontier_sm90a_ptxas_test.aln" "P1B_FRONTIER_PTXAS_OK")
           (list "cublaslt fp8 gemm FFI (CPU and mock CUDA/cuBLASLt/capture)" "tests/ml/ffi/m18_fp8_lt_ffi_test.aln" "M18_FP8_LT_FFI_OK")))
       (run-marker-check repo-dir "Hosted CPU session flags: V1 parity and AF_UNIX cost"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/ffi/inproc/daemon_flags_test.aln") nil "DAEMON_FLAGS_PARITY_OK")
@@ -2420,6 +2421,32 @@
           (run-marker-check repo-dir "vlm_sm90a_cert live GPU Gate M/N"
             (list bin-path "--require-gpu") (physical-gpu-env) "VLM_SM90A_CERT_OK" tally))))))
 
+;; Run the P1-B frontier live GPU Gate M certification if an NVIDIA GPU is present.
+(def- run-p1b-frontier-cert (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
+  (let* ((smi (sh/exec-in-dir repo-dir nil (list "nvidia-smi" "-L") ""))
+         (env-cu (sh/getenv-or "CUDA_LIB_DIR" ""))
+         (cu-dir (cond
+                   ((and (fx> (len env-cu) 0) (sh/file-p (cat env-cu "/libcuda.so"))) env-cu)
+                   ((sh/file-p "/usr/lib64/libcuda.so") "/usr/lib64")
+                   ((sh/file-p "/usr/lib/x86_64-linux-gnu/libcuda.so") "/usr/lib/x86_64-linux-gnu")
+                   ((sh/file-p "/usr/local/cuda/lib64/stubs/libcuda.so") "/usr/local/cuda/lib64/stubs")
+                   ((sh/file-p "/usr/local/cuda-12.8/lib64/stubs/libcuda.so") "/usr/local/cuda-12.8/lib64/stubs")
+                   (t ""))))
+    (if (not (fx= (at smi 0) 0))
+      (progn (print "[SKIP] p1b_frontier_sm90a_cert: no live NVIDIA GPU (nvidia-smi unavailable)")
+             (tally-skip tally))
+      (let* ((bin-path (sh/path-join tmp-dir "p1b_frontier_sm90a_cert"))
+             (base-args (list alien "--lib-dir" "lib" "--file" "tests/ml/p1b_frontier_sm90a_cert.aln"
+                              "-O2" "--link-exe" bin-path "--link-lib" "cuda" "--link-lib" "m"))
+             (argv (if (fx> (len cu-dir) 0) (append base-args (list "--link-dir" cu-dir)) base-args))
+             (comp (sh/exec-in-dir repo-dir nil argv "")))
+        (if (not (fx= (at comp 0) 0))
+          (progn
+            (print (cat "[FAIL] p1b_frontier_sm90a_cert build: exited " (str (at comp 0))))
+            (tally-fail tally))
+          (run-marker-check repo-dir "p1b_frontier_sm90a_cert live GPU Gate M"
+            (list bin-path "--require-gpu") (physical-gpu-env) "P1B_FRONTIER_CERT_OK" tally))))))
+
 ;; Seconds a pure_gpu job may run. The longest indivisible suite takes about 540 s on a busy 4-vCPU host.
 (def- job-limit-s () -> i64 1200)
 
@@ -2450,6 +2477,11 @@
 ;; Run the requested ML test section or section part, returning its tally.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !actors !try)
   (cond
+    ((equal section "p1b_frontier")
+     (let ((t0 (run-marker-check repo-dir "p1b_frontier_sm90a_ptxas Gate S"
+                 (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/p1b_frontier_sm90a_ptxas_test.aln" "--run" "xa-cli-main")
+                 nil "P1B_FRONTIER_PTXAS_OK" (tally-init))))
+       (run-p1b-frontier-cert repo-dir alien tmp-dir t0)))
     ((equal section "vlm_sm90a")
      (let ((t0 (run-marker-check repo-dir "vlm_sm90a_ptxas Gate S"
                  (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/llm/vlm_sm90a_ptxas_test.aln" "--run" "xa-cli-main")
@@ -2725,7 +2757,7 @@
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [--fast|--full] [--jobs N] [--section NAME | NAME], where NAME is [all|cpu|cpu_fuzz|serve|train|pure_gpu|m68|m70|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|vlm_sm90a|multigpu]")
+  "usage: tests/ml/run_ml_tests.aln [--fast|--full] [--jobs N] [--section NAME | NAME], where NAME is [all|cpu|cpu_fuzz|serve|train|pure_gpu|m68|m70|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|p1b_frontier|vlm_sm90a|multigpu]")
 
 ;; CPU milestone sections executed by `cpu` (fast omits slow C/Triton build benchmarks m2a & m8). m3a comes first because it
 ;; builds the cached alien-ml-rt daemon that m2b, m3b, m4 and m46 reuse; started together, each would compile its own.
@@ -2775,7 +2807,7 @@
          (fmode (at fl 1))
          (rest0 (at fl 2))
          (ferr (at fl 3))
-         (valid-sections (list "all" "cpu" "cpu_fuzz" "serve" "train" "pure_gpu" "m68" "m70" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "vlm_sm90a" "multigpu")))
+         (valid-sections (list "all" "cpu" "cpu_fuzz" "serve" "train" "pure_gpu" "m68" "m70" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "p1b_frontier" "vlm_sm90a" "multigpu")))
     (cond
       ((not (equal ferr "")) (vec 'err "" "" jobs fmode))
       ((null rest0) (vec 'run "all" "" jobs fmode))

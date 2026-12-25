@@ -1,0 +1,1636 @@
+;;; bench/ml/bench_p1b_frontier_models.aln -- Pure-Alien Dual-Arch (A100 sm_80 +
+;;; Deep Hopper H100 sm_90a) Model Slab Builders, cuBLASLt BF16 Engine, FNV-1a
+;;; End-State Slab Checksum, and Exact Serving/Training Forward+Backward Runners
+;;; for all 4 Tier P1-B Wave 2 suites (Suites 1A, 1B, 2, 3, 4A, 4B).
+
+(module bench_p1b_frontier_models
+  (export
+    Eng make-eng eng-dev eng-ctx eng-st eng-cc-maj eng-cc-min eng-sm-cnt eng-bus-w
+    eng-drv-ver eng-tot-vram eng-gpu-name eng-gpu-uuid eng-is-hopper eng-sc
+    eng-kargs eng-kptrs eng-d-l2 eng-alloc-stats eng-ptx-sha eng-fns
+    eng-mtc eng-mtf2 eng-mtf3 eng-lt-h eng-lt-ws eng-lt-pref
+    Slab make-slab slab-ptr slab-bytes slab-offs slab-json
+    SWork make-swork swork-ws swork-ws-bytes swork-kv swork-kv-bytes swork-cos swork-sin swork-cos2 swork-sin2
+    swork-pos swork-sl swork-toks swork-logits swork-ids swork-sfin swork-mid swork-cg-exec swork-cg-raw
+    swork-suite swork-b swork-ctx swork-s swork-steps swork-is-fp8 swork-mbuf swork-mbytes
+    eng-init! eng-destroy! eng-alloc! eng-free! eng-record-min-free!
+    eng-peak-alloc eng-min-free eng-vram-err eng-fn eng-launch! eng-l2-flush!
+    eng-lt-gemm! eng-lt-gemm-bias! eng-slab-checksum
+    build-slab-suite build-rope-tables-gpu
+    swork-alloc! swork-pack-marlin! swork-free! swork-reset! swork-run-step! swork-capture-graph! swork-replay-graph!)
+
+  (import str :as s)
+  (import crypto :as cr)
+  (import p1b_cuda_drv :as d)
+  (import p1b_frontier_ptx_quant_sm80 :as pq)
+  (import p1b_frontier_ptx_attn_sm80 :as pa)
+  (import p1b_frontier_ptx_sm90a :as ph)
+  (import p1b_frontier_ptx_fa3_sm90a :as pf)
+  (import train_ptx_all :as tr)
+
+  (struct Eng (dev i64) (ctx i64) (st i64) (cc-maj i64) (cc-min i64) (sm-cnt i64) (bus-w i64)
+              (drv-ver i64) (tot-vram i64) (gpu-name str) (gpu-uuid str) (is-hopper bool)
+              (mq i64) (ma i64) (mh i64) (mf i64) (mtc i64) (mtf2 i64) (mtf3 i64)
+              (lt-h i64) (lt-op-tn i64) (lt-op-bias i64) (lt-cache i64) (lt-ws i64) (lt-pref i64)
+              (sc i64) (kargs i64) (kptrs i64) (d-l2 i64) (alloc-stats i64)
+              (ptx-sha str) (fns (map str i64)))
+
+  (struct Slab (ptr i64) (bytes i64) (offs (map str i64)) (json str))
+
+  (struct SWork (ws i64) (ws-bytes i64) (kv i64) (kv-bytes i64)
+                (cos i64) (sin i64) (cos2 i64) (sin2 i64) (rb1 i64) (rb2 i64)
+                (pos i64) (sl i64) (toks i64) (logits i64) (ids i64) (sfin i64) (mid i64)
+                (cg-exec i64) (cg-raw i64) (suite str) (b i64) (ctx i64) (s i64)
+                (steps i64) (is-fp8 bool) (mbuf i64) (mbytes i64))
+
+  (def- align256 ((n i64)) -> i64 (fxand (fx+ n 255) -256))
+
+  ;; Records lowest observed free VRAM (sentinel -1 means uninitialized; preserves 0 B sample!).
+  (def eng-record-min-free! ((e Eng)) -> i64 !ffi
+    (let* ((sc (eng-sc e)) (as (eng-alloc-stats e))
+           (rc (d/cu-minfo sc (fx+ sc 8)))
+           (_ (if (not (fx= rc 0)) (d/write-u64 as 24 1) 0))
+           (fr (if (fx= rc 0) (d/read-u64 sc 0) 0))
+           (mf (d/read-u64 as 16)))
+      (if (or (fx= mf -1) (fx< fr mf)) (d/write-u64 as 16 fr) 0)
+      fr))
+
+  (def eng-peak-alloc ((e Eng)) -> i64 !ffi (d/read-u64 (eng-alloc-stats e) 8))
+  (def eng-min-free ((e Eng)) -> i64 !ffi (d/read-u64 (eng-alloc-stats e) 16))
+  (def eng-vram-err ((e Eng)) -> i64 !ffi (d/read-u64 (eng-alloc-stats e) 24))
+
+  (def eng-alloc! ((e Eng) (bytes i64)) -> i64 !ffi
+    (let* ((sc (eng-sc e)) (as (eng-alloc-stats e))
+           (_ (d/cu-ok! "cuMemAlloc" (d/cu-alloc sc bytes)))
+           (ptr (d/read-u64 sc 0))
+           (cur (fx+ (d/read-u64 as 0) bytes))
+           (pk (d/read-u64 as 8)))
+      (d/write-u64 as 0 cur)
+      (if (fx> cur pk) (d/write-u64 as 8 cur) 0)
+      (eng-record-min-free! e)
+      ptr))
+
+  (def eng-free! ((e Eng) (ptr i64) (bytes i64)) -> i64 !ffi
+    (if (fx= ptr 0) 0
+      (let* ((as (eng-alloc-stats e)) (cur (fx- (d/read-u64 as 0) bytes)))
+        (d/write-u64 as 0 (if (fx< cur 0) 0 cur))
+        (d/cu-ok! "cuMemFree" (d/cu-free ptr)) 0)))
+
+  (def eng-fn ((e Eng) (nm str)) -> i64
+    (if (has (eng-fns e) nm) (get (eng-fns e) nm) (error (cat "Missing GPU fn: " nm))))
+
+  (def- load-fns-go ((m i64) (names (list str)) (sc i64) (acc (map str i64))) -> (map str i64) !ffi
+    (if (null names) acc
+      (let* ((nm (car names))
+             (_ (d/cu-ok! (cat "mfn:" nm) (d/cu-mfn sc m nm)))
+             (fn (d/read-u64 sc 0)))
+        (load-fns-go m (cdr names) sc (put acc nm fn)))))
+
+  (def- set-u64 ((e Eng) (idx i64) (v i64)) -> i64 !ffi
+    (let ((slot (fx+ (eng-kargs e) (fx* idx 8))))
+      (d/write-u64 slot 0 v) (d/write-u64 (eng-kptrs e) (fx* idx 8) slot) 0))
+
+  (def- set-u32 ((e Eng) (idx i64) (v i64)) -> i64 !ffi
+    (let ((slot (fx+ (eng-kargs e) (fx* idx 8))))
+      (d/write-i32 slot 0 v) (d/write-u64 (eng-kptrs e) (fx* idx 8) slot) 0))
+
+  (def- set-f32 ((e Eng) (idx i64) (v f64)) -> i64 !ffi
+    (let ((slot (fx+ (eng-kargs e) (fx* idx 8))))
+      (d/write-f32 slot 0 v) (d/write-u64 (eng-kptrs e) (fx* idx 8) slot) 0))
+
+  (def eng-launch! ((e Eng) (nm str) (gx i64) (gy i64) (gz i64) (bx i64) (smem i64)) -> i64 !ffi
+    (d/cu-ok! (cat "launch:" nm)
+              (d/cu-launch (eng-fn e nm) gx gy gz bx 1 1 smem (eng-st e) (eng-kptrs e) 0)))
+
+  (def eng-l2-flush! ((e Eng) (salt i64)) -> i64 !ffi
+    (let ((n (fx* 64 (fx* 1024 1024))))
+      (set-u64 e 0 (eng-d-l2 e)) (set-u64 e 1 n) (set-u32 e 2 salt)
+      (eng-launch! e "k_p1b_l2_stabilize" (fx/ n 256) 1 1 256 0)))
+
+  ;; 512-entry open-addressed cuBLASLt heuristic cache (96 B/slot: m,n,k,has_bias,valid + 64B algo)
+  ;; Populated during pre-capture warmup so cuStreamBeginCapture_v2 NEVER calls cublasLtMatmulAlgoGetHeuristic!
+  (def- lt-hash ((m i64) (n i64) (k i64) (hb i64)) -> i64
+    (fxand (fx+ (fx* m 131) (fx+ (fx* n 17) (fx+ (fx* k 7) (fx* hb 31)))) 511))
+
+  (def- lt-find-go ((base i64) (idx i64) (p i64) (m i64) (n i64) (k i64) (hb i64)) -> i64 !ffi
+    (if (fx>= p 512) 0
+      (let ((sl (fx+ base (fx* idx 96))))
+        (cond
+          ((fx= (d/read-i32 sl 16) 0) 0)
+          ((and (fx= (d/read-i32 sl 0) m) (fx= (d/read-i32 sl 4) n)
+                (fx= (d/read-i32 sl 8) k) (fx= (d/read-i32 sl 12) hb))
+           (fx+ sl 24))
+          (t (lt-find-go base (fxand (fx+ idx 1) 511) (fx+ p 1) m n k hb))))))
+
+  (def- lt-store-go ((base i64) (idx i64) (p i64) (m i64) (n i64) (k i64) (hb i64) (algo i64)) -> i64 !ffi
+    (if (fx>= p 512) (error "lt-cache full")
+      (let ((sl (fx+ base (fx* idx 96))))
+        (if (fx= (d/read-i32 sl 16) 0)
+          (progn
+            (d/write-i32 sl 0 m) (d/write-i32 sl 4 n) (d/write-i32 sl 8 k) (d/write-i32 sl 12 hb)
+            (d/d-memcpy (fx+ sl 24) algo 64) (d/write-i32 sl 16 1) (fx+ sl 24))
+          (lt-store-go base (fxand (fx+ idx 1) 511) (fx+ p 1) m n k hb algo)))))
+
+  ;; General-purpose cuBLASLt heuristic autotuner (runs ONCE per shape on cache miss during pre-capture warmup)
+  (def- lt-tune-go ((e Eng) (op i64) (a i64) (b i64) (c-out i64) (la i64) (lb i64) (lc i64)
+                    (hres i64) (ev0 i64) (ev1 i64) (idx i64) (lim i64) (best-i i64) (best-ms f64)) -> i64 !ffi
+    (if (fx>= idx lim) (fx+ hres (fx* best-i 96))
+      (let* ((sc (eng-sc e)) (al (fx+ sc 32)) (be (fx+ sc 40)) (st (eng-st e))
+             (algo (fx+ hres (fx* idx 96))) (lh (eng-lt-h e)) (ws (eng-lt-ws e))
+             (_ (d/write-f32 al 0 1.0)) (_ (d/write-f32 be 0 0.0))
+             (rc0 (d/lt-mm lh op al b la a lb be c-out lc c-out lc algo ws 33554432 st)))
+        (if (not (fx= rc0 0))
+          (lt-tune-go e op a b c-out la lb lc hres ev0 ev1 (fx+ idx 1) lim best-i best-ms)
+          (let* ((_ (d/lt-mm lh op al b la a lb be c-out lc c-out lc algo ws 33554432 st))
+                 (_ (d/cu-ok! "ts0" (d/cu-st-sync st)))
+                 (_ (d/cu-ok! "te0" (d/cu-ev-rec ev0 st)))
+                 (_ (d/lt-mm lh op al b la a lb be c-out lc c-out lc algo ws 33554432 st))
+                 (_ (d/lt-mm lh op al b la a lb be c-out lc c-out lc algo ws 33554432 st))
+                 (_ (d/lt-mm lh op al b la a lb be c-out lc c-out lc algo ws 33554432 st))
+                 (_ (d/lt-mm lh op al b la a lb be c-out lc c-out lc algo ws 33554432 st))
+                 (_ (d/lt-mm lh op al b la a lb be c-out lc c-out lc algo ws 33554432 st))
+                 (_ (d/cu-ok! "te1" (d/cu-ev-rec ev1 st)))
+                 (_ (d/cu-ok! "ts1" (d/cu-ev-sync ev1)))
+                 (_ (d/cu-ok! "tel" (d/cu-ev-ms (fx+ sc 48) ev0 ev1)))
+                 (ms (d/read-f32 (fx+ sc 48) 0)))
+            (if (f64< ms best-ms)
+              (lt-tune-go e op a b c-out la lb lc hres ev0 ev1 (fx+ idx 1) lim idx ms)
+              (lt-tune-go e op a b c-out la lb lc hres ev0 ev1 (fx+ idx 1) lim best-i best-ms)))))))
+
+  (def- lt-tune-best ((e Eng) (op i64) (a i64) (b i64) (c-out i64) (la i64) (lb i64) (lc i64) (hres i64) (lim i64)) -> i64 !ffi
+    (let* ((sc (eng-sc e))
+           (_ (d/cu-ok! "tn0" (d/cu-ev-new (fx+ sc 64) 0))) (ev0 (d/read-u64 sc 64))
+           (_ (d/cu-ok! "tn1" (d/cu-ev-new (fx+ sc 72) 0))) (ev1 (d/read-u64 sc 72))
+           (best (lt-tune-go e op a b c-out la lb lc hres ev0 ev1 0 lim 0 1e30)))
+      (d/cu-ev-del ev0) (d/cu-ev-del ev1) best))
+
+  (def- lt-gemm-core! ((e Eng) (a i64) (b i64) (bias i64) (c-out i64) (m i64) (n i64) (k i64) (beta f64)) -> i64 !ffi
+    (let* ((sc (eng-sc e)) (lh (eng-lt-h e)) (hb (if (fx= bias 0) 0 1))
+           (op (if (fx= hb 0) (eng-lt-op-tn e) (eng-lt-op-bias e)))
+           (_ (if (fx= hb 1) (progn (d/write-u64 sc 0 bias) (d/cu-ok! "bp" (d/lt-dset op 8 sc 8))) 0))
+           (_ (d/cu-ok! "la" (d/lt-lnew sc 14 k n k))) (la (d/read-u64 sc 0))
+           (_ (d/cu-ok! "lb" (d/lt-lnew sc 14 k m k))) (lb (d/read-u64 sc 0))
+           (_ (d/cu-ok! "lc" (d/lt-lnew sc 14 n m n))) (lc (d/read-u64 sc 0))
+           (hit (lt-find-go (eng-lt-cache e) (lt-hash m n k hb) 0 m n k hb))
+           (algo (if (not (fx= hit 0)) hit
+                   (let* ((hres (d/d-calloc 64 96)) (hret (fx+ sc 256))
+                          (_ (d/cu-ok! "heur" (d/lt-heur lh op la lb lc lc (eng-lt-pref e) 64 hres hret)))
+                          (nh (d/read-i32 hret 0))
+                          (lim (if (fx< nh 64) nh 64))
+                          (best (if (and (fx>= m 8) (fx> lim 1))
+                                  (lt-tune-best e op a b (eng-d-l2 e) la lb lc hres lim)
+                                  hres))
+                          (saved (lt-store-go (eng-lt-cache e) (lt-hash m n k hb) 0 m n k hb best))
+                          (_ (d/d-free hres)))
+                     saved)))
+           (al (fx+ sc 32)) (be (fx+ sc 40))
+           (_ (d/write-f32 al 0 1.0)) (_ (d/write-f32 be 0 beta))
+           (_ (d/cu-ok! "mm" (d/lt-mm lh op al b la a lb be c-out lc c-out lc algo (eng-lt-ws e) 33554432 (eng-st e)))))
+      (d/lt-ldel la) (d/lt-ldel lb) (d/lt-ldel lc) 0))
+
+  ;; Strided-batched cuBLASLt BF16 GEMM (trans-b=1: C=A@B^T; trans-b=0: C=A@B, zero V transpose!)
+  (def- lt-bgemm! ((e Eng) (a i64) (b i64) (c-out i64) (m i64) (n i64) (k i64) (batch i64) (trans-b i64)) -> i64 !ffi
+    (let* ((sc (eng-sc e)) (lh (eng-lt-h e)) (ck (fx+ (if (fx= trans-b 1) 100 200) batch))
+           (op (if (fx= trans-b 1) (eng-lt-op-tn e)
+                 (let ((_ (d/cu-ok! "opnn" (d/lt-dnew (fx+ sc 80) 68 0)))) (d/read-u64 sc 80))))
+           (_ (d/cu-ok! "la" (if (fx= trans-b 1) (d/lt-lnew sc 14 k n k) (d/lt-lnew sc 14 n k n)))) (la (d/read-u64 sc 0))
+           (_ (d/cu-ok! "lb" (d/lt-lnew sc 14 k m k))) (lb (d/read-u64 sc 0))
+           (_ (d/cu-ok! "lc" (d/lt-lnew sc 14 n m n))) (lc (d/read-u64 sc 0))
+           (_ (d/write-i32 sc 0 batch))
+           (_ (d/cu-ok! "ba" (d/lt-lset la 5 sc 4))) (_ (d/cu-ok! "bb" (d/lt-lset lb 5 sc 4))) (_ (d/cu-ok! "bc" (d/lt-lset lc 5 sc 4)))
+           (_ (d/write-u64 sc 0 (fx* n k))) (_ (d/cu-ok! "sa" (d/lt-lset la 6 sc 8)))
+           (_ (d/write-u64 sc 0 (fx* m k))) (_ (d/cu-ok! "sb" (d/lt-lset lb 6 sc 8)))
+           (_ (d/write-u64 sc 0 (fx* m n))) (_ (d/cu-ok! "sc" (d/lt-lset lc 6 sc 8)))
+           (hit (lt-find-go (eng-lt-cache e) (lt-hash m n k ck) 0 m n k ck))
+           (algo (if (not (fx= hit 0)) hit
+                   (let* ((hres (d/d-calloc 16 96)) (hret (fx+ sc 256))
+                          (_ (d/cu-ok! "bheur" (d/lt-heur lh op la lb lc lc (eng-lt-pref e) 16 hres hret)))
+                          (nh (d/read-i32 hret 0))
+                          (lim (if (fx< nh 16) nh 16))
+                          (best (if (fx> lim 1) (lt-tune-best e op a b (eng-d-l2 e) la lb lc hres lim) hres))
+                          (saved (lt-store-go (eng-lt-cache e) (lt-hash m n k ck) 0 m n k ck best))
+                          (_ (d/d-free hres)))
+                     saved)))
+           (al (fx+ sc 32)) (be (fx+ sc 40))
+           (_ (d/write-f32 al 0 1.0)) (_ (d/write-f32 be 0 0.0))
+           (_ (d/cu-ok! "bmm" (d/lt-mm lh op al b la a lb be c-out lc c-out lc algo (eng-lt-ws e) 33554432 (eng-st e)))))
+      (if (fx= trans-b 0) (d/lt-ddel op) 0)
+      (d/lt-ldel la) (d/lt-ldel lb) (d/lt-ldel lc) 0))
+
+  (def eng-lt-gemm! ((e Eng) (a i64) (b i64) (c-out i64) (m i64) (n i64) (k i64) (beta f64)) -> i64 !ffi
+    (if (and (fx= m 1) (or (f64= beta 0.0) (f64= beta 1.0)) (fx= (fxand k 7) 0))
+      (let ((bw (if (fx<= n 8192) 128 256)) (rw (if (fx<= n 8192) 8 16)))
+        (set-u64 e 0 a) (set-u64 e 1 b) (set-u64 e 2 0) (set-u64 e 3 c-out)
+        (set-u32 e 4 1) (set-u32 e 5 n) (set-u32 e 6 k) (set-u32 e 7 (if (f64= beta 1.0) 1 0))
+        (eng-launch! e "k_p1b_bf16_gemv" (fx/ (fx+ n (fx- rw 1)) rw) 1 1 bw 0))
+      (lt-gemm-core! e a b 0 c-out m n k beta)))
+
+  (def eng-lt-gemm-bias! ((e Eng) (a i64) (b i64) (bias i64) (c-out i64) (m i64) (n i64) (k i64)) -> i64 !ffi
+    (if (and (fx= m 1) (fx= (fxand k 7) 0))
+      (let ((bw (if (fx<= n 8192) 128 256)) (rw (if (fx<= n 8192) 8 16)))
+        (set-u64 e 0 a) (set-u64 e 1 b) (set-u64 e 2 bias) (set-u64 e 3 c-out)
+        (set-u32 e 4 1) (set-u32 e 5 n) (set-u32 e 6 k) (set-u32 e 7 0)
+        (eng-launch! e "k_p1b_bf16_gemv" (fx/ (fx+ n (fx- rw 1)) rw) 1 1 bw 0))
+      (lt-gemm-core! e a b bias c-out m n k 0.0)))
+
+  (def- bf16-qkv! ((e Eng) (x i64) (wq i64) (wk i64) (wv i64) (yq i64) (yk i64) (yv i64) (nq i64) (nk i64) (nv i64) (k i64)) -> i64 !ffi
+    (let ((nt (fx+ nq (fx+ nk nv))))
+      (set-u64 e 0 x) (set-u64 e 1 wq) (set-u64 e 2 wk) (set-u64 e 3 wv)
+      (set-u64 e 4 yq) (set-u64 e 5 yk) (set-u64 e 6 yv)
+      (set-u32 e 7 nq) (set-u32 e 8 nk) (set-u32 e 9 nv) (set-u32 e 10 k)
+      (eng-launch! e "k_p1b_bf16_qkv_gemv" (fx/ (fx+ nt 7) 8) 1 1 128 0)))
+
+  (def- bf16-gu-swiglu! ((e Eng) (x i64) (wg i64) (wu i64) (act i64) (ii i64) (k i64)) -> i64 !ffi
+    (progn (set-u64 e 0 x) (set-u64 e 1 wg) (set-u64 e 2 wu) (set-u64 e 3 act) (set-u32 e 4 ii) (set-u32 e 5 k)
+           (eng-launch! e "k_p1b_bf16_gu_swiglu_gemv" (fx/ (fx+ ii 3) 4) 1 1 128 0)))
+
+  ;; Exact standard unsigned 64-bit byte-wise FNV-1a sequential fold over GPU chunk digests (zero 61-bit fixnum overflow!)
+  ;; Since FNV_PRIME_64 = (1 << 40) + 435:
+  ;;   (hi*2^32 + lo) * (2^40 + 435) mod 2^64 = ((hi*435 + (lo << 8) + ((lo*435) >> 32)) & 0xFFFFFFFF) * 2^32 + ((lo*435) & 0xFFFFFFFF)
+  (def- fnv-step-byte ((lo i64) (hi i64) (bv i64)) -> (vec i64)
+    (let* ((xlo (fxxor lo bv))
+           (p0 (fx* xlo 435))
+           (nlo (fxand p0 4294967295))
+           (nhi (fxand (fx+ (fx* hi 435) (fx+ (fxshl (fxand xlo 16777215) 8) (fxshr p0 32))) 4294967295)))
+      (vec nlo nhi)))
+
+  (def- fold-fnv-u32 ((v i64) (lo i64) (hi i64)) -> (vec i64)
+    (let* ((s0 (fnv-step-byte lo hi (fxand v 255)))
+           (s1 (fnv-step-byte (at s0 0) (at s0 1) (fxand (fxshr v 8) 255)))
+           (s2 (fnv-step-byte (at s1 0) (at s1 1) (fxand (fxshr v 16) 255))))
+      (fnv-step-byte (at s2 0) (at s2 1) (fxand (fxshr v 24) 255))))
+
+  (def- fold-fnv-go ((buf i64) (i i64) (n i64) (lo i64) (hi i64)) -> (vec i64) !ffi
+    (if (fx>= i n) (vec lo hi)
+      (let* ((vlo (fxand (d/read-i32 buf (fx* i 8)) 4294967295))
+             (vhi (fxand (d/read-i32 buf (fx+ (fx* i 8) 4)) 4294967295))
+             (r0 (fold-fnv-u32 vlo lo hi))
+             (r1 (fold-fnv-u32 vhi (at r0 0) (at r0 1))))
+        (fold-fnv-go buf (fx+ i 1) n (at r1 0) (at r1 1)))))
+
+  (def eng-slab-checksum ((e Eng) (slab-ptr i64) (nbytes i64)) -> str !ffi
+    (let* ((nc (fx/ (fx+ nbytes 1048575) 1048576))
+           (dout (eng-alloc! e (fx* nc 8)))
+           (hout (d/d-calloc (fx* nc 8) 1))
+           (_ (set-u64 e 0 slab-ptr)) (_ (set-u64 e 1 nbytes)) (_ (set-u64 e 2 dout)) (_ (set-u32 e 3 nc))
+           (_ (eng-launch! e "k_p1b_slab_checksum" nc 1 1 32 0))
+           (_ (d/cu-ok! "sync_ck" (d/cu-st-sync (eng-st e))))
+           (_ (d/cu-ok! "dtoh_ck" (d/cu-dtoh hout dout (fx* nc 8))))
+           ;; FNV-1a 64-bit offset basis 0xCBF29CE484222325 -> lo=2216829733, hi=3421682916
+           (fh (fold-fnv-go hout 0 nc 2216829733 3421682916))
+           (_ (d/write-i32 hout 0 (at fh 0)))
+           (_ (d/write-i32 hout 4 (at fh 1)))
+           (dig (d/drv-bytes-hex hout 8))
+           (_ (d/d-free hout)) (_ (eng-free! e dout (fx* nc 8))))
+      dig))
+
+  (def eng-init! ((req-arch str)) -> Eng (!io !ffi)
+    (let* ((_ (d/cu-ok! "cuInit" (d/cu-init 0)))
+           (sc (d/d-calloc 1024 1))
+           (_ (d/cu-ok! "dev" (d/cu-dev-get sc 0))) (dev (d/read-i32 sc 0))
+           (_ (d/cu-ok! "nm" (d/cu-dev-name sc 120 dev))) (gname (d/drv-cstr-buf sc 120))
+           (guuid (d/drv-device-uuid-hex dev))
+           (_ (d/cu-ok! "dv" (d/cu-drv-ver sc))) (dver (d/read-i32 sc 0))
+           (_ (d/cu-ok! "maj" (d/cu-dev-attr sc 75 dev))) (cmaj (d/read-i32 sc 0))
+           (_ (d/cu-ok! "min" (d/cu-dev-attr sc 76 dev))) (cmin (d/read-i32 sc 0))
+           (_ (d/cu-ok! "sm" (d/cu-dev-attr sc 16 dev))) (smcnt (d/read-i32 sc 0))
+           (_ (d/cu-ok! "bw" (d/cu-dev-attr sc 37 dev))) (busw (d/read-i32 sc 0))
+           (_ (d/cu-ok! "mem" (d/cu-dev-mem sc dev))) (tvram (d/read-u64 sc 0))
+           (serr (d/drv-sku-admit-err req-arch cmaj cmin tvram busw gname))
+           (_ (if (equal serr "") 0 (error (cat "SKU_ADMIT_FAIL: " serr))))
+           (_ (d/cu-ok! "pctx" (d/cu-pctx-ret sc dev))) (ctx (d/read-u64 sc 0))
+           (_ (d/cu-ok! "ctxset" (d/cu-ctx-set ctx)))
+           (_ (d/cu-ok! "st" (d/cu-st-new sc 0))) (st (d/read-u64 sc 0))
+           (is-h (fx>= cmaj 9))
+           (pq-s (pq/p1b-quant-sm80-ptx-str)) (pa-s (pa/p1b-attn-sm80-ptx-str))
+           (ph-s (ph/p1b-sm90a-ptx-str)) (pf-s (pf/p1b-fa3-sm90a-ptx-str))
+           (psha (cr/sha256-hex (cat pq-s pa-s ph-s pf-s)))
+           (_ (d/cu-ok! "mq" (d/cu-mload sc pq-s 0 0 0))) (mq (d/read-u64 sc 0))
+           (_ (d/cu-ok! "ma" (d/cu-mload sc pa-s 0 0 0))) (ma (d/read-u64 sc 0))
+           (mh (if is-h (progn (d/cu-ok! "mh" (d/cu-mload sc ph-s 0 0 0)) (d/read-u64 sc 0)) 0))
+           (mf (if is-h (progn (d/cu-ok! "mf" (d/cu-mload sc pf-s 0 0 0)) (d/read-u64 sc 0)) 0))
+           (_ (d/cu-ok! "mtc" (d/cu-mload sc (tr/train-core-ptx-str) 0 0 0))) (mtc (d/read-u64 sc 0))
+           (_ (d/cu-ok! "mtf2" (d/cu-mload sc (tr/train-fa2-ptx-str) 0 0 0))) (mtf2 (d/read-u64 sc 0))
+           (mtf3 (if is-h (progn (d/cu-ok! "mtf3" (d/cu-mload sc (tr/train-fa3-sm90-ptx-str) 0 0 0)) (d/read-u64 sc 0)) 0))
+           (_ (d/cu-ok! "ltn" (d/lt-new sc))) (lth (d/read-u64 sc 0))
+           (_ (d/cu-ok! "op1" (d/lt-dnew sc 68 0))) (op-tn (d/read-u64 sc 0))
+           (_ (d/write-i32 sc 0 1)) (_ (d/cu-ok! "ta1" (d/lt-dset op-tn 3 sc 4)))
+           (_ (d/write-i32 sc 0 0)) (_ (d/cu-ok! "tb1" (d/lt-dset op-tn 4 sc 4)))
+           (_ (d/cu-ok! "opb" (d/lt-dnew sc 68 0))) (op-bias (d/read-u64 sc 0))
+           (_ (d/write-i32 sc 0 1)) (_ (d/cu-ok! "tab" (d/lt-dset op-bias 3 sc 4)))
+           (_ (d/write-i32 sc 0 0)) (_ (d/cu-ok! "tbb" (d/lt-dset op-bias 4 sc 4)))
+           (_ (d/write-i32 sc 0 4)) (_ (d/cu-ok! "epb" (d/lt-dset op-bias 7 sc 4)))
+           (_ (d/write-i32 sc 0 14)) (_ (d/cu-ok! "bdtb" (d/lt-dset op-bias 26 sc 4)))
+           (lt-cache (d/d-calloc 512 96))
+           (_ (d/cu-ok! "pr" (d/lt-pnew sc))) (pr (d/read-u64 sc 0))
+           (_ (d/write-u64 sc 0 33554432)) (_ (d/cu-ok! "pws" (d/lt-pset pr 1 sc 8)))
+           (_ (d/cu-ok! "ws" (d/cu-alloc sc 33554432))) (lt-ws (d/read-u64 sc 0))
+           (_ (d/cu-ok! "l2" (d/cu-alloc sc 268435456))) (d-l2 (d/read-u64 sc 0))
+           (as (d/d-calloc 64 1)) (_ (d/write-u64 as 16 -1))
+           (kargs (d/d-calloc 256 1)) (kptrs (d/d-calloc 256 1))
+           (f1 (load-fns-go mq (list "k_p1b_init_bf16" "k_p1b_init_w4a16" "k_p1b_init_nvfp4" "k_p1b_init_mxfp4"
+                                     "k_p1b_slab_checksum" "k_p1b_l2_stabilize" "k_p1b_check_finite_bf16"
+                                     "k_p1b_check_finite_f32" "k_p1b_w4a16_gemv_bf16" "k_p1b_w4a16_dequant_bf16"
+                                     "k_p1b_w4a16_moe_gu_swiglu" "k_p1b_w4a16_moe_down_acc"
+                                     "k_p1b_nvfp4_gemv_geglu" "k_p1b_nvfp4_gemv_down" "k_p1b_nvfp4_dequant_bf16"
+                                     "k_p1b_mxfp4_moe_gu_swiglu" "k_p1b_mxfp4_moe_down_acc" "k_p1b_mxfp4_dequant_bf16"
+                                     "k_p1b_bf16_gemv" "k_p1b_bf16_qkv_gemv" "k_p1b_bf16_gu_swiglu_gemv"
+                                     "k_p1b_moe_bucket_sort" "k_p1b_moe_combine_add"
+                                     "k_p1b_w4a16_gu_swiglu_bf16" "k_p1b_w4a16_qkv_gemv_bf16"
+                                     "k_p1b_nvfp4_gemm_geglu_tc" "k_p1b_nvfp4_gemm_down_tc"
+                                     "k_p1b_w4a16_moe_gu_grouped_tc" "k_p1b_w4a16_moe_down_grouped_tc"
+                                     "k_p1b_mxfp4_moe_gu_grouped_tc" "k_p1b_mxfp4_moe_down_grouped_tc"
+                                     "k_p1b_w4a16_repack_marlin" "k_p1b_w4a16_xsum128" "k_p1b_w4a16_gemm_marlin" "k_p1b_w4a16_gemm_marlin_n64" "k_p1b_w4a16_gu_swiglu_marlin"
+                                     "k_p1b_w4a16_qkv_marlin"
+                                     "k_p1b_mxfp4_moe_gu_grouped_mt4" "k_p1b_mxfp4_moe_down_grouped_mt4") sc (map)))
+           (f2 (load-fns-go ma (list "k_p1b_embed_lookup_bf16" "k_p1b_rmsnorm_bf16" "k_p1b_rope_kv_bf16"
+                                     "k_p1b_mla_quant_fp8kv" "k_p1b_mla_decode_split" "k_p1b_gqa_decode_split" "k_p1b_gqa_decode_d128"
+                                     "k_p1b_splitkv_merge" "k_p1b_fa2_prefill_bf16" "k_p1b_mla_prefill_192_128"
+                                     "k_p1b_ds_route_noaux" "k_p1b_topk_route" "k_p1b_softcap_argmax_finite"
+                                     "k_p1b_swiglu_bf16" "k_p1b_res_add_bf16"
+                                     "k_p1b_mla_rope_kv" "k_p1b_mla_absorb_q" "k_p1b_mla_unabsorb_o" "k_p1b_mla_assemble_kv"
+                                     "k_p1b_bshd_to_bhsd" "k_p1b_causal_softmax_bf16" "k_p1b_fill_kv_pattern" "k_p1b_gemma_post_pre_rms") sc f1))
+           (f3 (if is-h
+                 (load-fns-go mh (list "k_p1b_sm90_nvfp4_gemv_geglu" "k_p1b_sm90_nvfp4_gemv_down"
+                                       "k_p1b_sm90_mla_fp8kv_decode_split"
+                                       "k_p1b_sm90_mxfp4_moe_gu_swiglu" "k_p1b_sm90_mxfp4_moe_down_acc"
+                                       "k_p1b_sm90_nvfp4_dequant_bf16"
+                                       "k_p1b_sm90_w4a16_gemv_bf16" "k_p1b_sm90_w4a16_gu_swiglu_bf16"
+                                       "k_p1b_sm90_mxfp4_moe_gu_wgmma" "k_p1b_sm90_mxfp4_moe_down_wgmma") sc f2)
+                 f2))
+           (f4 (if is-h
+                 (load-fns-go mf (list "k_p1b_sm90_fa3_d128_causal" "k_p1b_sm90_fa3_d64_sink" "k_p1b_sm90_mla_prefill_192_128") sc f3)
+                 f3))
+           (_ (if is-h
+                (progn (d/cu-ok! "sm128" (d/cu-fset (get f4 "k_p1b_sm90_fa3_d128_causal") 8 98368))
+                       (d/cu-ok! "sm64" (d/cu-fset (get f4 "k_p1b_sm90_fa3_d64_sink") 8 49216))
+                       (d/cu-ok! "sm192" (d/cu-fset (get f4 "k_p1b_sm90_mla_prefill_192_128") 8 139328)) 0) 0))
+           (e (make-eng dev ctx st cmaj cmin smcnt busw dver tvram gname guuid is-h
+                        mq ma mh mf mtc mtf2 mtf3 lth op-tn op-bias lt-cache lt-ws pr sc kargs kptrs d-l2 as psha f4)))
+      (eng-record-min-free! e) e))
+
+  (def eng-destroy! ((e Eng)) -> i64 !ffi
+    (progn
+      (d/cu-free (eng-d-l2 e)) (d/cu-free (eng-lt-ws e))
+      (d/lt-pdel (eng-lt-pref e)) (d/lt-ddel (eng-lt-op-bias e)) (d/lt-ddel (eng-lt-op-tn e)) (d/lt-del (eng-lt-h e))
+      (d/d-free (eng-lt-cache e))
+      (if (not (fx= (eng-mf e) 0)) (d/cu-munload (eng-mf e)) 0)
+      (if (not (fx= (eng-mh e) 0)) (d/cu-munload (eng-mh e)) 0)
+      (if (not (fx= (eng-mtf3 e) 0)) (d/cu-munload (eng-mtf3 e)) 0)
+      (d/cu-munload (eng-mtf2 e)) (d/cu-munload (eng-mtc e))
+      (d/cu-munload (eng-ma e)) (d/cu-munload (eng-mq e))
+      (d/cu-st-del (eng-st e))
+      (d/d-free (eng-alloc-stats e)) (d/d-free (eng-kargs e)) (d/d-free (eng-kptrs e)) (d/d-free (eng-sc e)) 0))
+
+  ;; -------------------------------------------------------------------------
+  ;; Slab Manifest Builder & Deterministic Keyed-Counter GPU Initializer
+  ;; -------------------------------------------------------------------------
+  ;; A Plan is (vec cur-off offs-map entries-rev) where each entry is (vec name off shape-str dtype nbytes init-kind seed0 seed1 r c scale).
+  (def- plan-add ((pl (vec any)) (nm str) (sh str) (dt str) (nb i64)
+                  (ik i64) (s0 i64) (s1 i64) (r i64) (c i64) (sc f64)) -> (vec any)
+    (let* ((off (align256 (at pl 0)))
+           (om (put (at pl 1) nm off))
+           (es (cons (vec nm off sh dt nb ik s0 s1 r c sc) (at pl 2))))
+      (vec (fx+ off nb) om es)))
+
+  (def- plan-add-bf16 ((pl (vec any)) (nm str) (r i64) (c i64) (s0 i64) (s1 i64) (sc f64)) -> (vec any)
+    (let ((sh (if (fx= c 0) (cat "[" (str r) "]") (cat "[" (str r) "," (str c) "]")))
+          (nel (if (fx= c 0) r (fx* r c)))
+          ;; 1D RMSNorm/layer_scalar weights (c == 0 and sc >= 0.4) initialize around 1.0 +/- 0.05!
+          ;; Gemma Q/K norm weights (c == 0 and 0.15 < sc < 0.4) initialize around sc +/- 0.02!
+          (is-norm (and (fx= c 0) (f64> sc 0.4)))
+          (is-qkn (and (fx= c 0) (f64> sc 0.05) (f64< sc 0.4)))
+          (is-rt (and (fx= r 128) (f64> sc 0.2))))
+      (plan-add pl nm sh "bf16" (fx* nel 2) (if is-norm 6 (if is-qkn 7 (if is-rt 8 1))) s0 s1 nel c (if is-norm 0.05 sc))))
+
+  (def- plan-add-f32 ((pl (vec any)) (nm str) (n i64) (s0 i64) (s1 i64) (sc f64)) -> (vec any)
+    (plan-add pl nm (cat "[" (str n) "]") "f32" (fx* n 4) 5 s0 s1 n 0 sc))
+
+  (def- plan-add-w4 ((pl (vec any)) (pfx str) (r i64) (c i64) (s0 i64) (s1 i64) (sc f64)) -> (vec any)
+    (let* ((k8 (fx/ c 8)) (kg (fx/ c 128))
+           (p1 (plan-add pl (cat pfx "_q") (cat "[" (str r) "," (str k8) "]") "i32" (fx* r (fx* k8 4)) 2 s0 s1 (fx* r k8) (fx* r kg) sc)))
+      (plan-add p1 (cat pfx "_s") (cat "[" (str r) "," (str kg) "]") "bf16" (fx* r (fx* kg 2)) 0 0 0 0 0 0.0)))
+
+  (def- plan-add-w4-3d ((pl (vec any)) (pfx str) (e-cnt i64) (r i64) (c i64) (s0 i64) (s1 i64) (sc f64)) -> (vec any)
+    (let* ((k8 (fx/ c 8)) (kg (fx/ c 128)) (tot-r (fx* e-cnt r))
+           (p1 (plan-add pl (cat pfx "_q") (cat "[" (str e-cnt) "," (str r) "," (str k8) "]") "i32" (fx* tot-r (fx* k8 4)) 2 s0 s1 (fx* tot-r k8) (fx* tot-r kg) sc)))
+      (plan-add p1 (cat pfx "_s") (cat "[" (str e-cnt) "," (str r) "," (str kg) "]") "bf16" (fx* tot-r (fx* kg 2)) 0 0 0 0 0 0.0)))
+
+  (def- plan-add-nvfp4 ((pl (vec any)) (qnm str) (snm str) (r i64) (c i64) (s0 i64) (s1 i64)) -> (vec any)
+    (let* ((kb (fx/ c 2)) (ks (fx/ c 16))
+           (p1 (plan-add pl qnm (cat "[" (str r) "," (str kb) "]") "u8" (fx* r kb) 3 s0 s1 (fx* r (fx/ c 8)) (fx* r ks) 0.0)))
+      (plan-add p1 snm (cat "[" (str r) "," (str ks) "]") "u8" (fx* r ks) 0 0 0 0 0 0.0)))
+
+  (def- plan-add-mxfp4-3d ((pl (vec any)) (qnm str) (snm str) (e-cnt i64) (r i64) (c i64) (s0 i64) (s1 i64)) -> (vec any)
+    (let* ((kb (fx/ c 2)) (ks (fx/ c 32)) (tot-r (fx* e-cnt r))
+           (p1 (plan-add pl qnm (cat "[" (str e-cnt) "," (str r) "," (str kb) "]") "u8" (fx* tot-r kb) 4 s0 s1 (fx* tot-r (fx/ c 8)) (fx* tot-r ks) 0.0)))
+      (plan-add p1 snm (cat "[" (str e-cnt) "," (str r) "," (str ks) "]") "u8" (fx* tot-r ks) 0 0 0 0 0 0.0)))
+
+  ;; Non-collapsed mild per-expert DeepSeek router bias (+/-0.05) so token-varying router projections drive routing!
+  (def- fill-ds-rbias! ((hb i64) (li i64) (e i64)) -> i64 !ffi
+    (if (fx>= e 128) 0
+      (let* ((h (fxand (fx* (fx+ (fx* li 131) (fx+ e 17)) 2654435761) 65535))
+             (v (f64* (f64- (f64/ (f64 h) 32768.0) 1.0) 0.005)))
+        (d/write-f32 hb (fx* e 4) v)
+        (fill-ds-rbias! hb li (fx+ e 1)))))
+
+  ;; Distinct non-zero per-head GPT-OSS attention sinks (-0.50 + 0.02 * h) so sink absorption is genuinely exercised!
+  (def- fill-sinks! ((hb i64) (li i64) (h i64) (n i64)) -> i64 !ffi
+    (if (fx>= h n) 0
+      (let ((v (f64+ -0.5 (f64* (f64 (fxmod (fx+ h (fx* li 3)) n)) 0.02))))
+        (d/write-f32 hb (fx* h 4) v)
+        (fill-sinks! hb li (fx+ h 1) n))))
+
+  (def- init-entries-go ((e Eng) (base i64) (es (list (vec any)))) -> i64 !ffi
+    (if (null es) 0
+      (let* ((en (car es)) (ik (at en 5)) (off (at en 1)) (s0 (at en 6)) (s1 (at en 7))
+             (r (at en 8)) (c (at en 9)) (sc (at en 10)) (ptr (fx+ base off)))
+        (cond
+          ((fx= ik 1)
+           (progn (set-u64 e 0 ptr) (set-u64 e 1 r) (set-u32 e 2 s0) (set-u32 e 3 s1) (set-f32 e 4 sc) (set-f32 e 5 0.0)
+                  (eng-launch! e "k_p1b_init_bf16" (fx/ (fx+ r 255) 256) 1 1 256 0)))
+          ((fx= ik 8)
+           (progn (set-u64 e 0 ptr) (set-u64 e 1 r) (set-u32 e 2 s0) (set-u32 e 3 s1) (set-f32 e 4 sc) (set-f32 e 5 (f64- 0.0 (f64 c)))
+                  (eng-launch! e "k_p1b_init_bf16" (fx/ (fx+ r 255) 256) 1 1 256 0)))
+          ((fx= ik 6)
+           (progn (set-u64 e 0 ptr) (set-u64 e 1 r) (set-u32 e 2 s0) (set-u32 e 3 s1) (set-f32 e 4 sc) (set-f32 e 5 1.0)
+                  (eng-launch! e "k_p1b_init_bf16" (fx/ (fx+ r 255) 256) 1 1 256 0)))
+          ((fx= ik 7)
+           (progn (set-u64 e 0 ptr) (set-u64 e 1 r) (set-u32 e 2 s0) (set-u32 e 3 s1) (set-f32 e 4 0.02) (set-f32 e 5 sc)
+                  (eng-launch! e "k_p1b_init_bf16" (fx/ (fx+ r 255) 256) 1 1 256 0)))
+          ((fx= ik 2)
+           (let* ((en-s (cadr es)) (sptr (fx+ base (at en-s 1))) (mx (if (fx> r c) r c)))
+             (set-u64 e 0 ptr) (set-u64 e 1 sptr) (set-u64 e 2 r) (set-u64 e 3 c)
+             (set-u32 e 4 s0) (set-u32 e 5 s1) (set-f32 e 6 sc)
+             (eng-launch! e "k_p1b_init_w4a16" (fx/ (fx+ mx 255) 256) 1 1 256 0)))
+          ((fx= ik 3)
+           (let* ((en-s (cadr es)) (sptr (fx+ base (at en-s 1))) (mx (if (fx> r c) r c)))
+             (set-u64 e 0 ptr) (set-u64 e 1 sptr) (set-u64 e 2 r) (set-u64 e 3 c)
+             (set-u32 e 4 s0) (set-u32 e 5 s1)
+             (eng-launch! e "k_p1b_init_nvfp4" (fx/ (fx+ mx 255) 256) 1 1 256 0)))
+          ((fx= ik 4)
+           (let* ((en-s (cadr es)) (sptr (fx+ base (at en-s 1))) (mx (if (fx> r c) r c)))
+             (set-u64 e 0 ptr) (set-u64 e 1 sptr) (set-u64 e 2 r) (set-u64 e 3 c)
+             (set-u32 e 4 s0) (set-u32 e 5 s1)
+             (eng-launch! e "k_p1b_init_mxfp4" (fx/ (fx+ mx 255) 256) 1 1 256 0)))
+          ((fx= ik 5)
+           (cond
+             ((and (fx= r 128) (fx= s1 1))
+              (let* ((hb (d/d-calloc 512 1))
+                     (li (fx/ (fx- s0 1000) 32))
+                     (_ (fill-ds-rbias! hb li 0))
+                     (_ (d/cu-ok! "drb" (d/cu-htod ptr hb 512)))
+                     (_ (d/d-free hb))) 0))
+             ((and (fx= r 64) (fx= s1 6))
+              (let* ((hb (d/d-calloc 256 1))
+                     (li (fx/ (fx- s0 8000) 32))
+                     (_ (fill-sinks! hb li 0 64))
+                     (_ (d/cu-ok! "gsnk" (d/cu-htod ptr hb 256)))
+                     (_ (d/d-free hb))) 0))
+             (t (d/cu-ok! "zf32" (d/cu-memset8-async ptr 0 (fx* r 4) (eng-st e))))))
+          ((fx= ik 9)
+           (progn (set-u64 e 0 ptr) (set-u64 e 1 r) (set-u32 e 2 s0) (set-u32 e 3 s1) (set-f32 e 4 sc) (set-f32 e 5 (f64- -10000.0 (f64 c)))
+                  (eng-launch! e "k_p1b_init_bf16" (fx/ (fx+ r 255) 256) 1 1 256 0)))
+          ((fx= ik 10)
+           (progn (set-u64 e 0 ptr) (set-u64 e 1 r) (set-u32 e 2 s0) (set-u32 e 3 s1) (set-f32 e 4 sc) (set-f32 e 5 (f64- -20000.0 (f64 c)))
+                  (eng-launch! e "k_p1b_init_bf16" (fx/ (fx+ r 255) 256) 1 1 256 0)))
+          (t 0))
+        (init-entries-go e base (cdr es)))))
+
+  (def- entries->json-go ((es (list (vec any))) (first bool) (sb any)) -> str
+    (if (null es) (strbuf-to-str (strbuf-push-str! sb "}"))
+      (let* ((en (car es))
+             (sb1 (if first sb (strbuf-push-str! sb ",")))
+             (row (cat "\"" (at en 0) "\":{\"off\":" (str (at en 1)) ",\"shape\":" (at en 2) ",\"dtype\":\"" (at en 3) "\"}")))
+        (entries->json-go (cdr es) nil (strbuf-push-str! sb1 row)))))
+
+  (def- finalize-plan ((e Eng) (pl (vec any))) -> Slab !ffi
+    (let* ((tot (align256 (at pl 0)))
+           (om (at pl 1))
+           (es (reverse (at pl 2)))
+           (base (eng-alloc! e tot))
+           (_ (d/cu-ok! "zslab" (d/cu-memset8-async base 0 tot (eng-st e))))
+           (_ (init-entries-go e base es))
+           (_ (d/cu-ok! "sync_init" (d/cu-st-sync (eng-st e))))
+           (_ (d/cu-ok! "ctx_init" (d/cu-ctx-sync)))
+           (js (entries->json-go es t (strbuf-push-str! (strbuf-new 65536) "{"))))
+      (make-slab base tot om js)))
+
+  ;; Suite 4A plan: Llama-3.1-8B (32L W4A16_g128, ~5.31 GiB)
+  (def- plan-4a-layers ((pl (vec any)) (li i64)) -> (vec any)
+    (if (fx>= li 32) pl
+      (let* ((p (cat "l" (str li) ".")) (s (fx+ 4000 (fx* li 32)))
+             (p1 (plan-add-bf16 pl (cat p "in_norm") 4096 0 (fx+ s 1) 4 0.5))
+             (p2 (plan-add-bf16 p1 (cat p "post_norm") 4096 0 (fx+ s 2) 4 0.5))
+             (p3 (plan-add-w4 p2 (cat p "wq") 4096 4096 (fx+ s 3) 4 0.001))
+             (p4 (plan-add-w4 p3 (cat p "wk") 1024 4096 (fx+ s 4) 4 0.001))
+             (p5 (plan-add-w4 p4 (cat p "wv") 1024 4096 (fx+ s 5) 4 0.001))
+             (p6 (plan-add-w4 p5 (cat p "wo") 4096 4096 (fx+ s 6) 4 0.001))
+             (p7 (plan-add-w4 p6 (cat p "wg") 14336 4096 (fx+ s 7) 4 0.001))
+             (p8 (plan-add-w4 p7 (cat p "wu") 14336 4096 (fx+ s 8) 4 0.001))
+             (p9 (plan-add-w4 p8 (cat p "wd") 4096 14336 (fx+ s 9) 4 0.001)))
+        (plan-4a-layers p9 (fx+ li 1)))))
+
+  ;; Suite 1A plan: DeepSeek-V3 8L MLA + 128E top-8 MoE (~6.76 GiB)
+  (def- plan-1a-layers ((pl (vec any)) (li i64)) -> (vec any)
+    (if (fx>= li 8) pl
+      (let* ((p (cat "l" (str li) ".")) (s (fx+ 1000 (fx* li 32)))
+             (p1 (plan-add-bf16 pl (cat p "in_norm") 4096 0 (fx+ s 1) 1 0.5))
+             (p2 (plan-add-bf16 p1 (cat p "post_norm") 4096 0 (fx+ s 2) 1 0.5))
+             (p3 (plan-add-bf16 p2 (cat p "wqa") 1536 4096 (fx+ s 3) 1 0.03))
+             (p4 (plan-add-bf16 p3 (cat p "qn") 1536 0 (fx+ s 4) 1 0.5))
+             (p5 (plan-add-bf16 p4 (cat p "wqb") 6144 1536 (fx+ s 5) 1 0.03))
+             (p6 (plan-add-bf16 p5 (cat p "wkva") 576 4096 (fx+ s 6) 1 0.03))
+             (p7 (plan-add-bf16 p6 (cat p "kvn") 512 0 (fx+ s 7) 1 0.5))
+             (p8 (plan-add-bf16 p7 (cat p "wkvb") 8192 512 (fx+ s 8) 1 0.03))
+             (p9 (plan-add-bf16 p8 (cat p "wo") 4096 4096 (fx+ s 9) 1 0.008))
+             (p10 (if (fx= li 0)
+                    (let* ((d1 (plan-add-bf16 p9 (cat p "dg") 4096 4096 (fx+ s 10) 1 0.02))
+                           (d2 (plan-add-bf16 d1 (cat p "du") 4096 4096 (fx+ s 11) 1 0.02)))
+                      (plan-add-bf16 d2 (cat p "dd") 4096 4096 (fx+ s 12) 1 0.008))
+                    (let* ((m1 (plan-add-bf16 p9 (cat p "sg") 1024 4096 (fx+ s 10) 1 0.02))
+                           (m2 (plan-add-bf16 m1 (cat p "su") 1024 4096 (fx+ s 11) 1 0.02))
+                           (m3 (plan-add-bf16 m2 (cat p "sd") 4096 1024 (fx+ s 12) 1 0.008))
+                           (m4 (plan-add-bf16 m3 (cat p "wr") 128 4096 (fx+ s 13) 1 0.25))
+                           (m5 (plan-add-f32 m4 (cat p "rb") 128 (fx+ s 14) 1 0.01))
+                           (m6 (plan-add-w4-3d m5 (cat p "eg") 128 1024 4096 (fx+ s 15) 1 0.002))
+                           (m7 (plan-add-w4-3d m6 (cat p "eu") 128 1024 4096 (fx+ s 16) 1 0.002)))
+                      (plan-add-w4-3d m7 (cat p "ed") 128 4096 1024 (fx+ s 17) 1 0.002)))))
+        (plan-1a-layers p10 (fx+ li 1)))))
+
+  ;; Suite 1B plan: Llama-4 Maverick 8L iRoPE + 128E top-1 MoE (~9.60 GiB)
+  (def- plan-1b-layers ((pl (vec any)) (li i64)) -> (vec any)
+    (if (fx>= li 8) pl
+      (let* ((p (cat "l" (str li) ".")) (s (fx+ 2000 (fx* li 32)))
+             (p1 (plan-add-bf16 pl (cat p "in_norm") 5120 0 (fx+ s 1) 2 0.5))
+             (p2 (plan-add-bf16 p1 (cat p "post_norm") 5120 0 (fx+ s 2) 2 0.5))
+             (p3 (plan-add-bf16 p2 (cat p "wq") 5120 5120 (fx+ s 3) 2 0.03))
+             (p4 (plan-add-bf16 p3 (cat p "wk") 1024 5120 (fx+ s 4) 2 0.03))
+             (p5 (plan-add-bf16 p4 (cat p "wv") 1024 5120 (fx+ s 5) 2 0.03))
+             (p6 (plan-add-bf16 p5 (cat p "wo") 5120 5120 (fx+ s 6) 2 0.03))
+             (is-moe (fx= (fxand li 1) 1))
+             (p7 (if is-moe
+                   (let* ((m1 (plan-add-bf16 p6 (cat p "sg") 2048 5120 (fx+ s 7) 2 0.03))
+                          (m2 (plan-add-bf16 m1 (cat p "su") 2048 5120 (fx+ s 8) 2 0.03))
+                          (m3 (plan-add-bf16 m2 (cat p "sd") 5120 2048 (fx+ s 9) 2 0.03))
+                          (m4 (plan-add-bf16 m3 (cat p "wr") 128 5120 (fx+ s 10) 2 0.25))
+                          (m5 (plan-add-w4-3d m4 (cat p "eg") 128 2048 5120 (fx+ s 11) 2 0.001))
+                          (m6 (plan-add-w4-3d m5 (cat p "eu") 128 2048 5120 (fx+ s 12) 2 0.001)))
+                     (plan-add-w4-3d m6 (cat p "ed") 128 5120 2048 (fx+ s 13) 2 0.001))
+                   (let* ((d1 (plan-add-bf16 p6 (cat p "dg") 8192 5120 (fx+ s 7) 2 0.03))
+                          (d2 (plan-add-bf16 d1 (cat p "du") 8192 5120 (fx+ s 8) 2 0.03)))
+                     (plan-add-bf16 d2 (cat p "dd") 5120 8192 (fx+ s 9) 2 0.03)))))
+        (plan-1b-layers p7 (fx+ li 1)))))
+
+  ;; Suite 2 plan: Gemma-4-31B 60L NVFP4 MLP + BF16 Attn (~29.32 GiB)
+  (def- plan-2-layers ((pl (vec any)) (li i64)) -> (vec any)
+    (if (fx>= li 60) pl
+      (let* ((p (cat "l" (str li) ".")) (s (fx+ 5000 (fx* li 32)))
+             (is-g (fx= (fxmod li 6) 5)) (dh (if is-g 512 256)) (hkv (if is-g 4 16))
+             (p1 (plan-add-bf16 pl (cat p "pre_an") 5376 0 (fx+ s 1) 5 0.5))
+             (p2 (plan-add-bf16 p1 (cat p "post_an") 5376 0 (fx+ s 2) 5 0.5))
+             (p3 (plan-add-bf16 p2 (cat p "pre_fn") 5376 0 (fx+ s 3) 5 0.5))
+             (p4 (plan-add-bf16 p3 (cat p "post_fn") 5376 0 (fx+ s 4) 5 0.5))
+             (p5 (plan-add-bf16 p4 (cat p "lsc") 1 0 (fx+ s 5) 5 0.5))
+             (p6 (plan-add-bf16 p5 (cat p "qn") dh 0 (fx+ s 6) 5 (if is-g 0.06 0.08)))
+             (p7 (plan-add-bf16 p6 (cat p "kn") dh 0 (fx+ s 7) 5 (if is-g 0.06 0.08)))
+             (p8 (plan-add-bf16 p7 (cat p "wq") (fx* 32 dh) 5376 (fx+ s 8) 5 0.02))
+             (p9 (plan-add-bf16 p8 (cat p "wk") (fx* hkv dh) 5376 (fx+ s 9) 5 0.02))
+             (p10 (if is-g p9 (plan-add-bf16 p9 (cat p "wv") (fx* hkv dh) 5376 (fx+ s 10) 5 0.02)))
+             (p11 (plan-add-bf16 p10 (cat p "wo") 5376 (fx* 32 dh) (fx+ s 11) 5 0.02))
+             (p12 (plan-add-nvfp4 p11 (cat p "qg") (cat p "sg") 21504 5376 (fx+ s 12) 5))
+             (p13 (plan-add-nvfp4 p12 (cat p "qu") (cat p "su") 21504 5376 (fx+ s 13) 5))
+             (p14 (plan-add-nvfp4 p13 (cat p "qd") (cat p "sd") 5376 21504 (fx+ s 14) 5)))
+        (plan-2-layers p14 (fx+ li 1)))))
+
+  ;; Suite 3 plan: GPT-OSS-120B 36L MXFP4 (~61.60 GiB)
+  (def- plan-3-layers ((pl (vec any)) (li i64)) -> (vec any)
+    (if (fx>= li 36) pl
+      (let* ((p (cat "l" (str li) ".")) (s (fx+ 8000 (fx* li 32)))
+             (p1 (plan-add-bf16 pl (cat p "in_norm") 2880 0 (fx+ s 1) 6 0.5))
+             (p2 (plan-add-bf16 p1 (cat p "post_norm") 2880 0 (fx+ s 2) 6 0.5))
+             (p3 (plan-add-bf16 p2 (cat p "wqkv") 5120 2880 (fx+ s 3) 6 0.03))
+             (p4 (plan-add-bf16 p3 (cat p "bqkv") 5120 0 (fx+ s 4) 6 0.01))
+             (p5 (plan-add-bf16 p4 (cat p "wo") 2880 4096 (fx+ s 5) 6 0.008))
+             (p6 (plan-add-bf16 p5 (cat p "bo") 2880 0 (fx+ s 6) 6 0.01))
+             (p7 (plan-add-f32 p6 (cat p "sinks") 64 (fx+ s 7) 6 0.1))
+             (p8 (plan-add-bf16 p7 (cat p "wr") 128 2880 (fx+ s 8) 6 0.25))
+             (p9 (plan-add p8 (cat p "br") "[128]" "bf16" 256 9 (fx+ s 9) 6 128 li 0.01))
+             (p10 (plan-add-mxfp4-3d p9 (cat p "gub") (cat p "gus") 128 5760 2880 (fx+ s 10) 6))
+             (p11 (plan-add-bf16 p10 (cat p "gubi") 128 5760 (fx+ s 11) 6 0.01))
+             (p12 (plan-add-mxfp4-3d p11 (cat p "db") (cat p "ds") 128 2880 2880 (fx+ s 12) 6))
+             (p13 (plan-add-bf16 p12 (cat p "dbi") 128 2880 (fx+ s 13) 6 0.01)))
+        (plan-3-layers p13 (fx+ li 1)))))
+
+  (def build-slab-suite ((e Eng) (suite str)) -> Slab !ffi
+    (let ((p0 (vec 0 (map) nil)))
+      (cond
+        ((equal suite "4a_llama31")
+         (let* ((p1 (plan-add-bf16 p0 "embed" 128256 4096 40001 4 0.03))
+                (p2 (plan-add-bf16 p1 "fnorm" 4096 0 40002 4 0.5))
+                (p3 (plan-add-bf16 p2 "lm_head" 128256 4096 40003 4 0.004)))
+           (finalize-plan e (plan-4a-layers p3 0))))
+        ((equal suite "1a_deepseek")
+         (let* ((p1 (plan-add p0 "embed" "[32768,4096]" "bf16" (fx* 32768 (fx* 4096 2)) 10 10001 1 (fx* 32768 4096) 4096 0.03))
+                (p2 (plan-add-bf16 p1 "fnorm" 4096 0 10002 1 0.5))
+                (p3 (plan-add-bf16 p2 "lm_head" 32768 4096 10003 1 0.004)))
+           (finalize-plan e (plan-1a-layers p3 0))))
+        ((equal suite "1b_llama4")
+         (let* ((p1 (plan-add p0 "embed" "[32768,5120]" "bf16" (fx* 32768 (fx* 5120 2)) 10 20001 2 (fx* 32768 5120) 5120 0.03))
+                (p2 (plan-add-bf16 p1 "fnorm" 5120 0 20002 2 0.5))
+                (p3 (plan-add-bf16 p2 "lm_head" 32768 5120 20003 2 0.004)))
+           (finalize-plan e (plan-1b-layers p3 0))))
+        ((equal suite "2_gemma4")
+         (let* ((p1 (plan-add-bf16 p0 "embed" 262144 5376 50001 5 0.004))
+                (p2 (plan-add-bf16 p1 "fnorm" 5376 0 50002 5 0.5)))
+           (finalize-plan e (plan-2-layers p2 0))))
+        ((equal suite "3_gptoss")
+         (let* ((p1 (plan-add p0 "embed" "[201088,2880]" "bf16" (fx* 201088 (fx* 2880 2)) 10 80001 6 (fx* 201088 2880) 2880 0.03))
+                (p2 (plan-add-bf16 p1 "fnorm" 2880 0 80002 6 0.5))
+                (p3 (plan-add-bf16 p2 "lm_head" 201088 2880 80003 6 0.004)))
+           (finalize-plan e (plan-3-layers p3 0))))
+        (t (error (cat "Unknown suite: " suite))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Exact RoPE Table Builders (NeoX, YaRN, Llama-3.1 freq-scaled, Gemma global)
+  ;; mode: 0=standard NeoX, 1=YaRN DeepSeek(f=40,orig=4096), 2=YaRN GPT-OSS(f=32,orig=4096),
+  ;;       3=Llama-3.1(f=8,lo=1,hi=4,orig=8192), 4=Gemma global(partial=0.25)
+  ;; -------------------------------------------------------------------------
+  (def- ffloor ((x f64)) -> f64
+    (let ((xi (int x))) (if (f64< x (f64 xi)) (f64 (fx- xi 1)) (f64 xi))))
+  (def- fceil ((x f64)) -> f64
+    (let ((xi (int x))) (if (f64> x (f64 xi)) (f64 (fx+ xi 1)) (f64 xi))))
+
+  (def- inv-freq-val ((i i64) (dh i64) (theta f64) (mode i64)) -> f64 !ffi
+    (let* ((half (fx/ dh 2))
+           (base (f64/ 1.0 (d/d-pow theta (f64/ (f64 (fx* 2 i)) (f64 dh))))))
+      (cond
+        ((or (fx= mode 1) (fx= mode 2))
+         (let* ((fac (if (fx= mode 1) 40.0 32.0))
+                (orig 4096.0)
+                (den (f64* 2.0 (d/d-log theta)))
+                (rlo (f64/ (f64* (f64 dh) (d/d-log (f64/ orig (f64* 64.0 3.141592653589793)))) den))
+                (rhi (f64/ (f64* (f64 dh) (d/d-log (f64/ orig (f64* 2.0 3.141592653589793)))) den))
+                ;; DeepSeek (mode 1) uses floor/ceil bounds; GPT-OSS (mode 2) uses exact unrounded bounds matching frozen reference!
+                (lo0 (if (fx= mode 1) (ffloor rlo) rlo))
+                (hi0 (if (fx= mode 1) (fceil rhi) rhi))
+                (lo (if (f64< lo0 0.0) 0.0 lo0))
+                (hi (if (f64> hi0 (f64 (fx- half 1))) (f64 (fx- half 1)) hi0))
+                (span (if (f64> (f64- hi lo) 0.001) (f64- hi lo) 0.001))
+                (r0 (f64/ (f64- (f64 i) lo) span))
+                (rmp
+                  (cond
+                    ((f64< r0 0.0) 0.0)
+                    ((f64> r0 1.0) 1.0)
+                    (t r0))))
+           (f64+ (f64* (f64/ base fac) rmp) (f64* base (f64- 1.0 rmp)))))
+        ((fx= mode 3)
+         (let* ((wlen (f64/ (f64* 2.0 3.141592653589793) base))
+                (lo-w 8192.0)
+                (hi-w 2048.0)
+                (sm (f64/ (f64- (f64/ 8192.0 wlen) 1.0) 3.0))
+                (smc
+                  (cond
+                    ((f64< sm 0.0) 0.0)
+                    ((f64> sm 1.0) 1.0)
+                    (t sm))))
+           (cond ((f64< wlen hi-w) base)
+                 ((f64> wlen lo-w) (f64/ base 8.0))
+                 (t (f64+ (f64* (f64- 1.0 smc) (f64/ base 8.0)) (f64* smc base))))))
+        ((fx= mode 4) (if (fx< i (fx/ half 4)) base 0.0))
+        (t base))))
+
+  (def- fill-rope-row ((hcos i64) (hsin i64) (pos i64) (half i64) (dh i64) (theta f64) (mode i64) (ms f64) (i i64)) -> i64 !ffi
+    (if (fx>= i half) 0
+      (let* ((ang (f64* (f64 pos) (inv-freq-val i dh theta mode)))
+             (off (fx* (fx+ (fx* pos half) i) 4)))
+        (d/write-f32 hcos off (f64* (d/d-cos ang) ms))
+        (d/write-f32 hsin off (f64* (d/d-sin ang) ms))
+        (fill-rope-row hcos hsin pos half dh theta mode ms (fx+ i 1)))))
+
+  (def- fill-rope-all ((hcos i64) (hsin i64) (max-pos i64) (half i64) (dh i64) (theta f64) (mode i64) (ms f64) (p i64)) -> i64 !ffi
+    (if (fx>= p max-pos) 0
+      (progn (fill-rope-row hcos hsin p half dh theta mode ms 0)
+             (fill-rope-all hcos hsin max-pos half dh theta mode ms (fx+ p 1)))))
+
+  (def build-rope-tables-gpu ((e Eng) (max-pos i64) (dh i64) (theta f64) (mode i64)) -> (vec i64) !ffi
+    (let* ((half (fx/ dh 2)) (nb (fx* max-pos (fx* half 4)))
+           ;; DeepSeek YaRN (mode 1): gm(mscale)/gm(mscale_all_dim) = 1.0 (softmax scale applies mscale^2)!
+           (ms (cond ((fx= mode 2) (f64+ (f64* 0.1 (d/d-log 32.0)) 1.0)) (t 1.0)))
+           (hc (d/d-calloc nb 1)) (hs (d/d-calloc nb 1))
+           (_ (fill-rope-all hc hs max-pos half dh theta mode ms 0))
+           (dc (eng-alloc! e nb)) (ds (eng-alloc! e nb))
+           (_ (d/cu-ok! "rcos" (d/cu-htod dc hc nb))) (_ (d/cu-ok! "rsin" (d/cu-htod ds hs nb)))
+           (_ (d/d-free hc)) (_ (d/d-free hs)))
+      (vec dc ds nb)))
+
+  ;; Helper: lookup tensor pointer inside Slab
+  (def- sp ((sl Slab) (nm str)) -> i64 (fx+ (slab-ptr sl) (get (slab-offs sl) nm)))
+
+  ;; Helper: W4A16 linear (M=1 two rows per warp; M>1 dequant+cuBLASLt)
+  (def- w4-lin! ((e Eng) (x i64) (qw i64) (sc i64) (y i64) (dq-ws i64) (m i64) (n i64) (k i64)) -> i64 !ffi
+    (if (fx= m 1)
+      (let* ((hopper (eng-is-hopper e))
+             (bw (if (or hopper (fx<= n 4096)) 128 256))
+             (rw (fx/ bw 16))
+             (fn (if hopper "k_p1b_sm90_w4a16_gemv_bf16" "k_p1b_w4a16_gemv_bf16")))
+        (set-u64 e 0 x) (set-u64 e 1 qw) (set-u64 e 2 sc) (set-u64 e 3 y)
+        (set-u32 e 4 1) (set-u32 e 5 n) (set-u32 e 6 k)
+        (eng-launch! e fn (fx/ (fx+ n (fx- rw 1)) rw) 1 1 bw 0))
+      (progn
+        (set-u64 e 0 qw) (set-u64 e 1 sc) (set-u64 e 2 dq-ws) (set-u32 e 3 n) (set-u32 e 4 k)
+        (eng-launch! e "k_p1b_w4a16_dequant_bf16" (fx/ (fx+ (fx* n (fx/ k 8)) 255) 256) 1 1 256 0)
+        (eng-lt-gemm! e x dq-ws y m n k 0.0))))
+
+  ;; Helper: Fused W4A16 Gate+Up+SwiGLU (M=1 one row per warp; M>=8 Llama-3.1 uses Marlin-TC)
+  (def- w4-gu-swiglu! ((e Eng) (x i64) (qg i64) (sg i64) (qu i64) (su i64) (act i64) (u-ws i64) (dq-ws i64) (m i64) (ii i64) (k i64)) -> i64 !ffi
+    (if (fx= m 1)
+      (progn
+        (set-u64 e 0 x)
+        (set-u64 e 1 qg)
+        (set-u64 e 2 sg)
+        (set-u64 e 3 qu)
+        (set-u64 e 4 su)
+        (set-u64 e 5 act)
+        (set-u32 e 6 1)
+        (set-u32 e 7 ii)
+        (set-u32 e 8 k)
+        (eng-launch! e (if (eng-is-hopper e) "k_p1b_sm90_w4a16_gu_swiglu_bf16" "k_p1b_w4a16_gu_swiglu_bf16") (fx/ (fx+ ii 3) 4) 1 1 128 0))
+      (progn (w4-lin! e x qg sg act dq-ws m ii k)
+             (w4-lin! e x qu su u-ws dq-ws m ii k)
+             (swiglu! e act u-ws act (fx* m ii) 0))))
+
+  ;; Helper: GPU Grouped-MoE bucket sort (zero host sync, CUDA-Graph safe) + combine-add
+  (def- moe-sort! ((e Eng) (ids i64) (cnt i64) (off i64) (ord i64) (nslots i64) (ne i64)) -> i64 !ffi
+    (progn (set-u64 e 0 ids) (set-u64 e 1 cnt) (set-u64 e 2 off) (set-u64 e 3 ord)
+           (set-u32 e 4 nslots) (set-u32 e 5 ne)
+           (eng-launch! e "k_p1b_moe_bucket_sort" 1 1 1 128 0)))
+
+  (def- moe-combine! ((e Eng) (sout i64) (h i64) (m i64) (tk i64) (dim i64)) -> i64 !ffi
+    (progn (set-u64 e 0 sout) (set-u64 e 1 h) (set-u32 e 2 m) (set-u32 e 3 tk) (set-u32 e 4 dim)
+           (eng-launch! e "k_p1b_moe_combine_add" (fx/ (fx+ dim 255) 256) m 1 256 0)))
+
+  ;; Helper: RMSNorm
+  (def- rms! ((e Eng) (x i64) (res i64) (w i64) (out i64) (m i64) (dim i64) (eps f64) (ar i64) (wm i64) (lsc f64)) -> i64 !ffi
+    (progn (set-u64 e 0 x) (set-u64 e 1 res) (set-u64 e 2 w) (set-u64 e 3 out)
+           (set-u32 e 4 m) (set-u32 e 5 dim) (set-f32 e 6 eps) (set-u32 e 7 ar) (set-u32 e 8 wm) (set-f32 e 9 lsc)
+           (eng-launch! e "k_p1b_rmsnorm_bf16" m 1 1 256 0)))
+
+  ;; Helper: build 64B-aligned 2D BF16 TMA descriptor (SWIZZLE_128B) in host scratch
+  (def- build-tmap-2d! ((tm-ptr i64) (gptr i64) (cols i64) (rows i64)) -> i64 !ffi
+    (let ((gd (d/d-calloc 16 1)) (gs (d/d-calloc 8 1)) (bd (d/d-calloc 8 1)) (es (d/d-calloc 8 1)))
+      (d/write-u64 gd 0 cols) (d/write-u64 gd 8 rows)
+      (d/write-u64 gs 0 (fx* cols 2))
+      (d/write-i32 bd 0 64) (d/write-i32 bd 4 64)
+      (d/write-i32 es 0 1) (d/write-i32 es 4 1)
+      (d/cu-ok! "tmap2d" (d/cu-tmap-2d tm-ptr 9 2 gptr gd gs bd es 0 3 0 0))
+      (d/d-free gd) (d/d-free gs) (d/d-free bd) (d/d-free es) 0))
+
+  ;; Helper: GQA attention (decode Split-KV or prefill Hopper TMA+WGMMA FA3 / online FP32-softmax Tensor-Core FA2)
+  (def- gqa-attn! ((e Eng) (q i64) (kc i64) (vc i64) (sinks i64) (out i64) (po i64) (pml i64) (d-sl i64)
+                   (b i64) (s i64) (cap i64) (hq i64) (hkv i64) (dh i64) (win i64) (smsc f64) (hs i64)) -> i64 !ffi
+    (if (fx> s 1)
+      (cond
+        ((and (eng-is-hopper e) (fx= dh 128) (fx= win 0) (fx= hs 0))
+         (let* ((sc (eng-sc e)) (tm-k (fxand (fx+ sc 575) -64)) (tm-v (fx+ tm-k 128))
+                (cols (fx* hkv 128)) (rows (fx* b s)) (gx (fx/ (fx+ s 127) 128)))
+           (build-tmap-2d! tm-k kc cols rows) (build-tmap-2d! tm-v vc cols rows)
+           (d/write-u64 (eng-kptrs e) 0 tm-k) (d/write-u64 (eng-kptrs e) 8 tm-v)
+           (set-u64 e 2 q) (set-u64 e 3 vc) (set-u64 e 4 out)
+           (set-u32 e 5 b) (set-u32 e 6 s) (set-u32 e 7 hq) (set-u32 e 8 hkv) (set-f32 e 9 smsc)
+           (eng-launch! e "k_p1b_sm90_fa3_d128_causal" gx hq b 384 98368)))
+        ((and (eng-is-hopper e) (fx= dh 64))
+         (let* ((sc (eng-sc e)) (tm-k (fxand (fx+ sc 575) -64)) (tm-v (fx+ tm-k 128))
+                (cols (fx* hkv 64)) (rows (fx* b s)) (gx (fx/ (fx+ s 127) 128)))
+           (build-tmap-2d! tm-k kc cols rows) (build-tmap-2d! tm-v vc cols rows)
+           (d/write-u64 (eng-kptrs e) 0 tm-k) (d/write-u64 (eng-kptrs e) 8 tm-v)
+           (set-u64 e 2 q) (set-u64 e 3 vc) (set-u64 e 4 sinks) (set-u64 e 5 out)
+           (set-u32 e 6 b) (set-u32 e 7 s) (set-u32 e 8 hq) (set-u32 e 9 hkv)
+           (set-u32 e 10 win) (set-f32 e 11 smsc) (set-u32 e 12 hs)
+           (eng-launch! e "k_p1b_sm90_fa3_d64_sink" gx hq b 384 49216)))
+        ((and (fx= b 1) (fx<= s 512) (fx= (fxand s 3) 0) (fx>= dh 128) (fx= hs 0))
+         (let ((qt po) (kt (fx+ po 16777216)) (vt (fx+ po 33554432)) (sc-m (fx+ po 50331648)) (ot (fx+ po 75497472))
+               (gs (fx* (fx/ hq hkv) s)))
+           (set-u64 e 0 q) (set-u64 e 1 qt) (set-u32 e 2 s) (set-u32 e 3 hq) (set-u32 e 4 hq) (set-u32 e 5 dh) (set-u32 e 6 0)
+           (eng-launch! e "k_p1b_bshd_to_bhsd" s hq 1 (if (fx<= dh 256) 32 64) 0)
+           (set-u64 e 0 kc) (set-u64 e 1 kt) (set-u32 e 2 s) (set-u32 e 3 hkv) (set-u32 e 4 hkv) (set-u32 e 5 dh) (set-u32 e 6 0)
+           (eng-launch! e "k_p1b_bshd_to_bhsd" s hkv 1 (if (fx<= dh 256) 32 64) 0)
+           (set-u64 e 0 vc) (set-u64 e 1 vt) (set-u32 e 2 s) (set-u32 e 3 hkv) (set-u32 e 4 hkv) (set-u32 e 5 dh) (set-u32 e 6 0)
+           (eng-launch! e "k_p1b_bshd_to_bhsd" s hkv 1 (if (fx<= dh 256) 32 64) 0)
+           (lt-bgemm! e qt kt sc-m gs s dh hkv 1)
+           (set-u64 e 0 sc-m) (set-u32 e 1 s) (set-u32 e 2 win) (set-f32 e 3 smsc)
+           (eng-launch! e "k_p1b_causal_softmax_bf16" s hq 1 128 0)
+           (lt-bgemm! e sc-m vt ot gs dh s hkv 0)
+           (set-u64 e 0 ot) (set-u64 e 1 out) (set-u32 e 2 s) (set-u32 e 3 hq) (set-u32 e 4 hq) (set-u32 e 5 dh) (set-u32 e 6 1)
+           (eng-launch! e "k_p1b_bshd_to_bhsd" s hq 1 (if (fx<= dh 256) 32 64) 0)))
+        (t
+         (progn (set-u64 e 0 q) (set-u64 e 1 kc) (set-u64 e 2 vc) (set-u64 e 3 sinks) (set-u64 e 4 out)
+                (set-u32 e 5 b) (set-u32 e 6 s) (set-u32 e 7 hq) (set-u32 e 8 hkv) (set-u32 e 9 dh) (set-u32 e 10 dh)
+                (set-u32 e 11 win) (set-f32 e 12 smsc) (set-u32 e 13 hs)
+                (eng-launch! e "k_p1b_fa2_prefill_bf16" (fx/ (fx+ s 15) 16) (fx* b hq) 1 128 0))))
+      (let* ((is128 (fx= dh 128))
+             (nsp
+               (cond
+                 (is128 (cond ((fx= b 1) 8) ((fx<= b 8) 4) (t 2)))
+                 ((fx= b 1) 32)
+                 ((fx<= b 8) 16)
+                 (t 8)))
+             (blk128 (if (fx= b 1) 256 128)))
+        (set-u64 e 0 q)
+        (set-u64 e 1 kc)
+        (set-u64 e 2 vc)
+        (set-u64 e 3 po)
+        (set-u64 e 4 pml)
+        (set-u64 e 5 d-sl)
+        (set-u32 e 6 b)
+        (set-u32 e 7 cap)
+        (set-u32 e 8 hq)
+        (set-u32 e 9 hkv)
+        (if is128
+          (progn (set-u32 e 10 win) (set-u32 e 11 nsp) (set-f32 e 12 smsc)
+                 (eng-launch! e "k_p1b_gqa_decode_d128" (fx* b hq) nsp 1 blk128 0))
+          (progn (set-u32 e 10 dh) (set-u32 e 11 win) (set-u32 e 12 nsp) (set-f32 e 13 smsc)
+                 (eng-launch! e "k_p1b_gqa_decode_split" (fx* b hkv) nsp 1 (fx* (fx/ hq hkv) 32) 0)))
+        (set-u64 e 0 po)
+        (set-u64 e 1 pml)
+        (set-u64 e 2 sinks)
+        (set-u64 e 3 out)
+        (set-u32 e 4 b)
+        (set-u32 e 5 hq)
+        (set-u32 e 6 dh)
+        (set-u32 e 7 nsp)
+        (set-u32 e 8 hs)
+        (eng-launch! e "k_p1b_splitkv_merge" (fx* b hq) 1 1 256 0))))
+
+  ;; Elementwise helpers: SwiGLU/GeGLU (128-bit v4.u32, 8 BF16s/thread), residual add (+optional layer_scalar), embed, argmax+finite
+  (def- swiglu! ((e Eng) (g i64) (u i64) (o i64) (n i64) (mode i64)) -> i64 !ffi
+    (progn (set-u64 e 0 g) (set-u64 e 1 u) (set-u64 e 2 o) (set-u64 e 3 n) (set-u32 e 4 mode)
+           (eng-launch! e "k_p1b_swiglu_bf16" (fx/ (fx+ n 2047) 2048) 1 1 256 0)))
+
+  (def- res-add! ((e Eng) (h i64) (delta i64) (lsc i64) (n i64) (hl i64)) -> i64 !ffi
+    (progn (set-u64 e 0 h) (set-u64 e 1 delta) (set-u64 e 2 lsc) (set-u64 e 3 n) (set-u32 e 4 hl)
+           (eng-launch! e "k_p1b_res_add_bf16" (fx/ (fx+ n 2047) 2048) 1 1 256 0)))
+
+  (def- embed! ((e Eng) (ids i64) (emb i64) (out i64) (m i64) (dim i64) (sc f64)) -> i64 !ffi
+    (progn (set-u64 e 0 ids) (set-u64 e 1 emb) (set-u64 e 2 out) (set-u32 e 3 m) (set-u32 e 4 dim) (set-f32 e 5 sc)
+           (eng-launch! e "k_p1b_embed_lookup_bf16" m 1 1 256 0)))
+
+  (def- argmax-fin! ((e Eng) (logits i64) (ids i64) (sfin i64) (step-i i64) (b i64) (v i64) (cap f64)) -> i64 !ffi
+    (progn (set-u64 e 0 logits) (set-u64 e 1 ids) (set-u64 e 2 sfin) (set-u32 e 3 step-i)
+           (set-u32 e 4 b) (set-u32 e 5 v) (set-f32 e 6 cap) (set-u32 e 7 0)
+           (eng-launch! e "k_p1b_softcap_argmax_finite" b 1 1 1024 0)))
+
+  ;; Helper: Marlin-packed W4A16 linear (1-inst lop3.b32 zero-barrier Tensor-Core GEMM -> beats CUTLASS int4pack!)
+  (def- w4-xsum! ((e Eng) (x i64) (xs i64) (m i64) (k i64)) -> i64 !ffi
+    (progn (set-u64 e 0 x) (set-u64 e 1 xs) (set-u32 e 2 k)
+           (eng-launch! e "k_p1b_w4a16_xsum128" (fx/ k 128) m 1 32 0)))
+
+  (def- w4-marlin! ((e Eng) (x i64) (xs i64) (qwp i64) (sc i64) (y i64) (m i64) (n i64) (k i64)) -> i64 !ffi
+    (progn (set-u64 e 0 x) (set-u64 e 1 xs) (set-u64 e 2 qwp) (set-u64 e 3 sc) (set-u64 e 4 y)
+           (set-u32 e 5 m) (set-u32 e 6 n) (set-u32 e 7 k)
+           (if (fx> m 8)
+             (eng-launch! e "k_p1b_w4a16_gemm_marlin_n64" (fx/ (fx+ n 63) 64) (fx/ (fx+ m 31) 32) 1 256 0)
+             (eng-launch! e "k_p1b_w4a16_gemm_marlin" (fx/ (fx+ n 15) 16) (fx/ (fx+ m 7) 8) 1 256 0))))
+
+  (def- w4-qkv-marlin! ((e Eng) (x i64) (xs i64) (wq i64) (sq i64) (wk i64) (sk i64) (wv i64) (sv i64) (yq i64) (yk i64) (yv i64) (m i64) (nq i64) (nkv i64) (k i64)) -> i64 !ffi
+    (progn (set-u64 e 0 x) (set-u64 e 1 xs) (set-u64 e 2 wq) (set-u64 e 3 sq) (set-u64 e 4 wk) (set-u64 e 5 sk)
+           (set-u64 e 6 wv) (set-u64 e 7 sv) (set-u64 e 8 yq) (set-u64 e 9 yk) (set-u64 e 10 yv)
+           (set-u32 e 11 m) (set-u32 e 12 nq) (set-u32 e 13 nkv) (set-u32 e 14 k)
+           (eng-launch! e "k_p1b_w4a16_qkv_marlin" (fx/ (fx+ (fx+ nq (fx* 2 nkv)) 15) 16) (fx/ (fx+ m 7) 8) 1 256 0)))
+
+  (def- w4-gu-marlin! ((e Eng) (x i64) (xs i64) (qg i64) (sg i64) (qu i64) (su i64) (act i64) (m i64) (ii i64) (k i64)) -> i64 !ffi
+    (progn (set-u64 e 0 x) (set-u64 e 1 xs) (set-u64 e 2 qg) (set-u64 e 3 sg) (set-u64 e 4 qu) (set-u64 e 5 su) (set-u64 e 6 act)
+           (set-u32 e 7 m) (set-u32 e 8 ii) (set-u32 e 9 k)
+           (eng-launch! e "k_p1b_w4a16_gu_swiglu_marlin" (fx/ (fx+ ii 15) 16) (fx/ (fx+ m 7) 8) 1 256 0)))
+
+  (def- repack-one! ((e Eng) (src i64) (dst i64) (n i64) (k i64)) -> i64 !ffi
+    (progn (set-u64 e 0 src) (set-u64 e 1 dst) (set-u32 e 2 n) (set-u32 e 3 k)
+           (eng-launch! e "k_p1b_w4a16_repack_marlin" (fx/ k 128) (fx/ n 8) 1 32 0)))
+
+  ;; Repack 32L Llama-3.1-8B W4A16 weights into separate 3.25 GiB Marlin-TC buffer (IPC slab stays 100% immutable!)
+  ;; Per-layer layout (109,051,904 B = 104 MiB): q=0(8M), k=8M(2M), v=10M(2M), o=12M(8M), g=20M(28M), u=48M(28M), d=76M(28M).
+  (def- repack-4a-go ((e Eng) (sl Slab) (mb i64) (li i64)) -> i64 !ffi
+    (if (fx>= li 32) 0
+      (let* ((p (cat "l" (str li) ".")) (lb (fx+ mb (fx* li 109051904))))
+        (repack-one! e (sp sl (cat p "wq_q")) lb 4096 4096)
+        (repack-one! e (sp sl (cat p "wk_q")) (fx+ lb 8388608) 1024 4096)
+        (repack-one! e (sp sl (cat p "wv_q")) (fx+ lb 10485760) 1024 4096)
+        (repack-one! e (sp sl (cat p "wo_q")) (fx+ lb 12582912) 4096 4096)
+        (repack-one! e (sp sl (cat p "wg_q")) (fx+ lb 20971520) 14336 4096)
+        (repack-one! e (sp sl (cat p "wu_q")) (fx+ lb 50331648) 14336 4096)
+        (repack-one! e (sp sl (cat p "wd_q")) (fx+ lb 79691776) 4096 14336)
+        (repack-4a-go e sl mb (fx+ li 1)))))
+
+  (def- copy-mid-go ((e Eng) (ao i64) (mid i64) (bi i64) (b i64) (s i64) (rdim i64) (dmid i64)) -> i64 !ffi
+    (if (fx>= bi b) 0
+      (let ((src (fx+ ao (fx* (fx+ (fx* bi s) (fx- s 1)) (fx* rdim 2))))
+            (dst (fx+ mid (fx* bi (fx* dmid 2)))))
+        (d/cu-ok! "cmid" (d/cu-dtod dst src (fx* dmid 2) (eng-st e)))
+        (copy-mid-go e ao mid (fx+ bi 1) b s rdim dmid))))
+
+  (def swork-pack-marlin! ((e Eng) (sl Slab) (sw SWork)) -> SWork !ffi
+    (if (and (equal (swork-suite sw) "4a_llama31") (fx>= (swork-b sw) 8))
+      (let* ((nb (fx* 32 109051904)) (mb (eng-alloc! e nb)))
+        (repack-4a-go e sl mb 0)
+        (d/cu-ok! "sync_mpk" (d/cu-st-sync (eng-st e)))
+        (make-swork (swork-ws sw) (swork-ws-bytes sw) (swork-kv sw) (swork-kv-bytes sw)
+                    (swork-cos sw) (swork-sin sw) (swork-cos2 sw) (swork-sin2 sw) (swork-rb1 sw) (swork-rb2 sw)
+                    (swork-pos sw) (swork-sl sw) (swork-toks sw) (swork-logits sw) (swork-ids sw) (swork-sfin sw) (swork-mid sw)
+                    (swork-cg-exec sw) (swork-cg-raw sw) (swork-suite sw) (swork-b sw) (swork-ctx sw) (swork-s sw)
+                    (swork-steps sw) (swork-is-fp8 sw) mb nb))
+      sw))
+
+  ;; Suite 4A: 32L Llama-3.1-8B W4A16 forward step (M=1 fast GEMV, M=8 Marlin-TC, M=32 1D coalesced dequant+autotuned cuBLASLt!)
+  (def- step-4a-layers ((e Eng) (sl Slab) (sw SWork) (li i64) (save-mid bool)) -> i64 !ffi
+    (if (fx>= li 32)
+      0
+      (let* ((p (cat "l" (str li) "."))
+             (b (swork-b sw))
+             (s (swork-s sw))
+             (m (fx* b s))
+             (cap (fx+ (swork-ctx sw) 32))
+             (ws (swork-ws sw))
+             (mb (swork-mbuf sw))
+             (h ws)
+             (xn (fx+ ws 16777216))
+             (q (fx+ ws 33554432))
+             (k (fx+ ws 50331648))
+             (v (fx+ ws 58720256))
+             (ao (fx+ ws 67108864))
+             (g (fx+ ws 83886080))
+             (u (fx+ ws 117440512))
+             (dq (fx+ ws 150994944))
+             (po (fx+ ws 285212672))
+             (pml (fx+ ws 301989888))
+             (kv-str (fx* b (fx* cap (fx* 8 (fx* 128 2)))))
+             (kc (fx+ (swork-kv sw) (fx* li (fx* kv-str 2))))
+             (vc (fx+ kc kv-str))
+             (lb (fx+ mb (fx* li 109051904))))
+        (if (fx= li 0)
+          (rms! e h 0 (sp sl (cat p "in_norm")) xn m 4096 1e-5 0 0 1.0)
+          (rms! e xn h (sp sl (cat p "in_norm")) xn m 4096 1e-5 1 0 1.0))
+        (cond
+          ((not (fx= mb 0))
+           (progn
+             (w4-xsum! e xn dq m 4096)
+             (if (fx<= m 8)
+               (w4-qkv-marlin! e xn dq lb (sp sl (cat p "wq_s")) (fx+ lb 8388608) (sp sl (cat p "wk_s"))
+                               (fx+ lb 10485760) (sp sl (cat p "wv_s")) q k v m 4096 1024 4096)
+               (progn
+                 (w4-marlin! e xn dq lb (sp sl (cat p "wq_s")) q m 4096 4096)
+                 (w4-marlin! e xn dq (fx+ lb 8388608) (sp sl (cat p "wk_s")) k m 1024 4096)
+                 (w4-marlin! e xn dq (fx+ lb 10485760) (sp sl (cat p "wv_s")) v m 1024 4096)))))
+          ((fx= m 1)
+           (progn
+             (set-u64 e 0 xn) (set-u64 e 1 (sp sl (cat p "wq_q"))) (set-u64 e 2 (sp sl (cat p "wq_s")))
+             (set-u64 e 3 (sp sl (cat p "wk_q"))) (set-u64 e 4 (sp sl (cat p "wk_s")))
+             (set-u64 e 5 (sp sl (cat p "wv_q"))) (set-u64 e 6 (sp sl (cat p "wv_s")))
+             (set-u64 e 7 q) (set-u64 e 8 k) (set-u64 e 9 v)
+             (set-u32 e 10 4096) (set-u32 e 11 1024) (set-u32 e 12 4096)
+             (eng-launch! e "k_p1b_w4a16_qkv_gemv_bf16" 768 1 1 128 0)))
+          (t
+           (progn
+             (w4-lin! e xn (sp sl (cat p "wq_q")) (sp sl (cat p "wq_s")) q dq m 4096 4096)
+             (w4-lin! e xn (sp sl (cat p "wk_q")) (sp sl (cat p "wk_s")) k dq m 1024 4096)
+             (w4-lin! e xn (sp sl (cat p "wv_q")) (sp sl (cat p "wv_s")) v dq m 1024 4096))))
+        (set-u64 e 0 q)
+        (set-u64 e 1 k)
+        (set-u64 e 2 v)
+        (set-u64 e 3 0)
+        (set-u64 e 4 0)
+        (set-u64 e 5 (swork-cos sw))
+        (set-u64 e 6 (swork-sin sw))
+        (set-u64 e 7 kc)
+        (set-u64 e 8 vc)
+        (set-u64 e 9 (swork-pos sw))
+        (set-u32 e 10 b)
+        (set-u32 e 11 s)
+        (set-u32 e 12 cap)
+        (set-u32 e 13 32)
+        (set-u32 e 14 8)
+        (set-u32 e 15 128)
+        (set-u32 e 16 0)
+        (set-u32 e 17 0)
+        (set-u32 e 18 0)
+        (set-u32 e 19 0)
+        (set-f32 e 20 1e-5)
+        (set-f32 e 21 8192.0)
+        (set-f32 e 22 0.1)
+        (eng-launch! e "k_p1b_rope_kv_bf16" 48 m 1 256 0)
+        (gqa-attn! e q kc vc 0 ao (if (fx> s 1) dq po) pml (swork-sl sw) b s cap 32 8 128 0 0.08838834764831845 0)
+        (if (and save-mid (fx= li 0)) (copy-mid-go e ao (swork-mid sw) 0 b s 4096 4096) 0)
+        (if (not (fx= mb 0))
+          (progn (w4-xsum! e ao dq m 4096)
+                 (w4-marlin! e ao dq (fx+ lb 12582912) (sp sl (cat p "wo_s")) xn m 4096 4096))
+          (w4-lin! e ao (sp sl (cat p "wo_q")) (sp sl (cat p "wo_s")) xn dq m 4096 4096))
+        (rms! e xn h (sp sl (cat p "post_norm")) xn m 4096 1e-5 1 0 1.0)
+        (if (not (fx= mb 0))
+          (progn
+            (w4-xsum! e xn dq m 4096)
+            (if (fx<= m 8)
+              (w4-gu-marlin! e xn dq (fx+ lb 20971520) (sp sl (cat p "wg_s")) (fx+ lb 50331648) (sp sl (cat p "wu_s")) g m 14336 4096)
+              (progn
+                (w4-marlin! e xn dq (fx+ lb 20971520) (sp sl (cat p "wg_s")) g m 14336 4096)
+                (w4-marlin! e xn dq (fx+ lb 50331648) (sp sl (cat p "wu_s")) u m 14336 4096)
+                (swiglu! e g u g (fx* m 14336) 0)))
+            (w4-xsum! e g dq m 14336)
+            (w4-marlin! e g dq (fx+ lb 79691776) (sp sl (cat p "wd_s")) xn m 4096 14336))
+          (progn
+            (w4-gu-swiglu! e xn (sp sl (cat p "wg_q")) (sp sl (cat p "wg_s")) (sp sl (cat p "wu_q")) (sp sl (cat p "wu_s")) g u dq m 14336 4096)
+            (w4-lin! e g (sp sl (cat p "wd_q")) (sp sl (cat p "wd_s")) xn dq m 4096 14336)))
+        (if (fx= li 31) (res-add! e h xn 0 (fx* m 4096) 0) 0)
+        (step-4a-layers e sl sw (fx+ li 1) save-mid))))
+
+  ;; Suite 2: 60L Gemma-4-31B NVFP4 MLP + BF16 Attn (M=1 LUT GEMV, 1<M<=16 Zero-Barrier prmt.b32 TC, M>16 zero-SMEM prmt+bf16x2 dequant+cuBLASLt)
+  (def- nvfp4-mlp! ((e Eng) (x i64) (qg i64) (sg i64) (qu i64) (su i64) (qd i64) (sd i64)
+                    (act i64) (out i64) (dq i64) (m i64)) -> i64 !ffi
+    (cond
+      ((fx= m 1)
+       (let ((fg (if (eng-is-hopper e) "k_p1b_sm90_nvfp4_gemv_geglu" "k_p1b_nvfp4_gemv_geglu"))
+             (fd (if (eng-is-hopper e) "k_p1b_sm90_nvfp4_gemv_down" "k_p1b_nvfp4_gemv_down")))
+         (set-u64 e 0 x) (set-u64 e 1 qg) (set-u64 e 2 sg) (set-f32 e 3 0.5)
+         (set-u64 e 4 qu) (set-u64 e 5 su) (set-f32 e 6 0.5)
+         (set-u64 e 7 act) (set-u32 e 8 1) (set-u32 e 9 21504) (set-u32 e 10 5376)
+         (eng-launch! e fg (fx/ (fx+ 21504 7) 8) 1 1 256 0)
+         (set-u64 e 0 act) (set-u64 e 1 qd) (set-u64 e 2 sd) (set-f32 e 3 0.5)
+         (set-u64 e 4 out) (set-u32 e 5 1) (set-u32 e 6 5376) (set-u32 e 7 21504)
+         (eng-launch! e fd (fx/ (fx+ 5376 7) 8) 1 1 256 0)))
+      ((fx<= m 16)
+       (progn
+         (set-u64 e 0 x) (set-u64 e 1 qg) (set-u64 e 2 sg) (set-f32 e 3 0.5)
+         (set-u64 e 4 qu) (set-u64 e 5 su) (set-f32 e 6 0.5)
+         (set-u64 e 7 act) (set-u32 e 8 m) (set-u32 e 9 21504) (set-u32 e 10 5376)
+         (eng-launch! e "k_p1b_nvfp4_gemm_geglu_tc" (fx/ (fx+ 21504 31) 32) 1 1 128 0)
+         (set-u64 e 0 act) (set-u64 e 1 qd) (set-u64 e 2 sd) (set-f32 e 3 0.5)
+         (set-u64 e 4 out) (set-u32 e 5 m) (set-u32 e 6 5376) (set-u32 e 7 21504)
+         (eng-launch! e "k_p1b_nvfp4_gemm_down_tc" (fx/ (fx+ 5376 31) 32) 1 1 128 0)))
+      (t
+       (let ((ug (fx+ act 33554432))
+             (fdq (if (eng-is-hopper e) "k_p1b_sm90_nvfp4_dequant_bf16" "k_p1b_nvfp4_dequant_bf16"))
+             (g-gu (if (eng-is-hopper e) (fx/ (fx+ (fx* 21504 168) 255) 256) (fx/ (fx+ (fx* 21504 336) 255) 256)))
+             (g-dn (if (eng-is-hopper e) (fx/ (fx+ (fx* 5376 672) 255) 256) (fx/ (fx+ (fx* 5376 1344) 255) 256))))
+         (set-u64 e 0 qg) (set-u64 e 1 sg) (set-f32 e 2 0.5) (set-u64 e 3 dq) (set-u32 e 4 21504) (set-u32 e 5 5376)
+         (eng-launch! e fdq g-gu 1 1 256 0)
+         (eng-lt-gemm! e x dq act m 21504 5376 0.0)
+         (set-u64 e 0 qu) (set-u64 e 1 su) (set-f32 e 2 0.5) (set-u64 e 3 dq) (set-u32 e 4 21504) (set-u32 e 5 5376)
+         (eng-launch! e fdq g-gu 1 1 256 0)
+         (eng-lt-gemm! e x dq ug m 21504 5376 0.0)
+         (swiglu! e act ug act (fx* m 21504) 1)
+         (set-u64 e 0 qd) (set-u64 e 1 sd) (set-f32 e 2 0.5) (set-u64 e 3 dq) (set-u32 e 4 5376) (set-u32 e 5 21504)
+         (eng-launch! e fdq g-dn 1 1 256 0)
+         (eng-lt-gemm! e act dq out m 5376 21504 0.0)))))
+
+  (def- step-2-layers ((e Eng) (sl Slab) (sw SWork) (li i64) (kv-off i64) (save-mid bool)) -> i64 !ffi
+    (if (fx>= li 60) 0
+      (let* ((p (cat "l" (str li) ".")) (b (swork-b sw)) (s (swork-s sw)) (m (fx* b s))
+             (is-g (fx= (fxmod li 6) 5)) (dh (if is-g 512 256)) (hkv (if is-g 4 16))
+             (qdim (fx* 32 dh)) (kvdim (fx* hkv dh)) (is-pf (fx> s 1))
+             (cap-s (if is-pf 512 (let ((cc (fx+ (swork-ctx sw) 32))) (if (fx< cc 1024) cc 1024))))
+             (cap-g (if is-pf 512 (fx+ (swork-ctx sw) 32)))
+             (cap (if is-g cap-g cap-s)) (win (if is-g 0 1024))
+             (ws (swork-ws sw)) (h ws) (xn (fx+ ws 16777216)) (q (fx+ ws 33554432)) (k (fx+ ws 67108864))
+             (v (fx+ ws 83886080)) (ao (fx+ ws 100663296)) (act (fx+ ws 134217728))
+             (dq (fx+ ws 201326592)) (po (fx+ ws 469762048)) (pml (fx+ ws 503316480))
+             (kv-sz (fx* b (fx* cap (fx* kvdim 2)))) (kc (fx+ (swork-kv sw) kv-off)) (vc (fx+ kc kv-sz)))
+        (rms! e h 0 (sp sl (cat p "pre_an")) xn m 5376 1e-6 0 0 1.0)
+        (eng-lt-gemm! e xn (sp sl (cat p "wq")) q m qdim 5376 0.0)
+        (eng-lt-gemm! e xn (sp sl (cat p "wk")) k m kvdim 5376 0.0)
+        (if is-g 0 (eng-lt-gemm! e xn (sp sl (cat p "wv")) v m kvdim 5376 0.0))
+        (set-u64 e 0 q) (set-u64 e 1 k) (set-u64 e 2 (if is-g k v)) (set-u64 e 3 (sp sl (cat p "qn"))) (set-u64 e 4 (sp sl (cat p "kn")))
+        (set-u64 e 5 (if is-g (swork-cos2 sw) (swork-cos sw))) (set-u64 e 6 (if is-g (swork-sin2 sw) (swork-sin sw)))
+        (set-u64 e 7 kc) (set-u64 e 8 vc) (set-u64 e 9 (swork-pos sw))
+        (set-u32 e 10 b) (set-u32 e 11 s) (set-u32 e 12 cap) (set-u32 e 13 32) (set-u32 e 14 hkv) (set-u32 e 15 dh)
+        (set-u32 e 16 0) (set-u32 e 17 1) (set-u32 e 18 1) (set-u32 e 19 (if is-g 1 0))
+        (set-f32 e 20 1e-6) (set-f32 e 21 8192.0) (set-f32 e 22 0.1)
+        (eng-launch! e "k_p1b_rope_kv_bf16" (fx+ 32 (fx* 2 hkv)) m 1 (if is-g 256 128) 0)
+        (gqa-attn! e q kc vc 0 ao (if is-pf dq po) pml (swork-sl sw) b s cap 32 hkv dh win 1.0 0)
+        (if (and save-mid (fx= li 0)) (copy-mid-go e ao (swork-mid sw) 0 b s qdim 5376) 0)
+        (eng-lt-gemm! e ao (sp sl (cat p "wo")) xn m 5376 qdim 0.0)
+        (set-u64 e 0 xn) (set-u64 e 1 h) (set-u64 e 2 (sp sl (cat p "post_an"))) (set-u64 e 3 (sp sl (cat p "pre_fn")))
+        (set-u32 e 4 m) (set-u32 e 5 5376) (set-f32 e 6 1e-6)
+        (eng-launch! e "k_p1b_gemma_post_pre_rms" m 1 1 256 0)
+        (nvfp4-mlp! e xn (sp sl (cat p "qg")) (sp sl (cat p "sg")) (sp sl (cat p "qu")) (sp sl (cat p "su"))
+                    (sp sl (cat p "qd")) (sp sl (cat p "sd")) act xn dq m)
+        (rms! e xn h (sp sl (cat p "post_fn")) (sp sl (cat p "lsc")) m 5376 1e-6 2 0 1.0)
+        (step-2-layers e sl sw (fx+ li 1) (fx+ kv-off (fx* kv-sz 2)) save-mid))))
+
+  (def- step-3-moe! ((e Eng) (sl Slab) (p str) (xn i64) (ids i64) (wt i64) (cnt i64) (offp i64) (ord i64) (act i64) (sout i64) (h i64) (m i64) (f-gu str) (f-dn str)) -> i64 !ffi
+    (if (fx= m 1)
+      (progn
+        (set-u64 e 0 xn) (set-u64 e 1 (sp sl (cat p "gub"))) (set-u64 e 2 (sp sl (cat p "gus")))
+        (set-u64 e 3 (sp sl (cat p "gubi"))) (set-u64 e 4 ids) (set-u64 e 5 act)
+        (set-u32 e 6 1) (set-u32 e 7 4) (set-u32 e 8 2880) (set-u32 e 9 2880) (set-f32 e 10 1.702) (set-f32 e 11 7.0)
+        (eng-launch! e f-gu (fx/ (fx+ 2880 7) 8) 4 1 256 0)
+        (set-u64 e 0 act) (set-u64 e 1 (sp sl (cat p "db"))) (set-u64 e 2 (sp sl (cat p "ds")))
+        (set-u64 e 3 (sp sl (cat p "dbi"))) (set-u64 e 4 ids) (set-u64 e 5 wt) (set-u64 e 6 h)
+        (set-u32 e 7 1) (set-u32 e 8 4) (set-u32 e 9 2880) (set-u32 e 10 2880)
+        (eng-launch! e f-dn (fx/ (fx+ 2880 7) 8) 1 1 256 0))
+      (progn
+        (moe-sort! e ids cnt offp ord (fx* m 4) 128)
+        (cond
+          ((fx<= m 8)
+           (progn
+             (set-u64 e 0 xn) (set-u64 e 1 (sp sl (cat p "gub"))) (set-u64 e 2 (sp sl (cat p "gus")))
+             (set-u64 e 3 (sp sl (cat p "gubi"))) (set-u64 e 4 ord) (set-u64 e 5 offp) (set-u64 e 6 cnt)
+             (set-u64 e 7 act) (set-u32 e 8 4) (set-u32 e 9 2880) (set-u32 e 10 2880) (set-f32 e 11 1.702) (set-f32 e 12 7.0)
+             (eng-launch! e "k_p1b_mxfp4_moe_gu_grouped_mt4" (fx/ (fx+ 2880 7) 8) 128 1 256 0)
+             (set-u64 e 0 act) (set-u64 e 1 (sp sl (cat p "db"))) (set-u64 e 2 (sp sl (cat p "ds")))
+             (set-u64 e 3 (sp sl (cat p "dbi"))) (set-u64 e 4 ord) (set-u64 e 5 offp) (set-u64 e 6 cnt)
+             (set-u64 e 7 wt) (set-u64 e 8 sout) (set-u32 e 9 2880) (set-u32 e 10 2880)
+             (eng-launch! e "k_p1b_mxfp4_moe_down_grouped_mt4" (fx/ (fx+ 2880 7) 8) 128 1 256 0)))
+          ((and (eng-is-hopper e) (fx> m 32))
+           (progn
+             (set-u64 e 0 xn) (set-u64 e 1 (sp sl (cat p "gub"))) (set-u64 e 2 (sp sl (cat p "gus")))
+             (set-u64 e 3 (sp sl (cat p "gubi"))) (set-u64 e 4 ord) (set-u64 e 5 offp) (set-u64 e 6 cnt)
+             (set-u64 e 7 act) (set-u32 e 8 4) (set-u32 e 9 2880) (set-u32 e 10 2880) (set-f32 e 11 1.702) (set-f32 e 12 7.0)
+             (eng-launch! e "k_p1b_sm90_mxfp4_moe_gu_wgmma" (fx/ (fx+ 2880 31) 32) 128 2 128 0)
+             (set-u64 e 0 act) (set-u64 e 1 (sp sl (cat p "db"))) (set-u64 e 2 (sp sl (cat p "ds")))
+             (set-u64 e 3 (sp sl (cat p "dbi"))) (set-u64 e 4 ord) (set-u64 e 5 offp) (set-u64 e 6 cnt)
+             (set-u64 e 7 wt) (set-u64 e 8 sout) (set-u32 e 9 2880) (set-u32 e 10 2880)
+             (eng-launch! e "k_p1b_sm90_mxfp4_moe_down_wgmma" (fx/ (fx+ 2880 63) 64) 128 2 128 0)))
+          (t
+           (let ((gz (if (fx<= m 32) 1 4)))
+             (set-u64 e 0 xn) (set-u64 e 1 (sp sl (cat p "gub"))) (set-u64 e 2 (sp sl (cat p "gus")))
+             (set-u64 e 3 (sp sl (cat p "gubi"))) (set-u64 e 4 ord) (set-u64 e 5 offp) (set-u64 e 6 cnt)
+             (set-u64 e 7 act) (set-u32 e 8 4) (set-u32 e 9 2880) (set-u32 e 10 2880) (set-f32 e 11 1.702) (set-f32 e 12 7.0)
+             (eng-launch! e "k_p1b_mxfp4_moe_gu_grouped_tc" (fx/ (fx+ 2880 31) 32) 128 gz 128 0)
+             (set-u64 e 0 act) (set-u64 e 1 (sp sl (cat p "db"))) (set-u64 e 2 (sp sl (cat p "ds")))
+             (set-u64 e 3 (sp sl (cat p "dbi"))) (set-u64 e 4 ord) (set-u64 e 5 offp) (set-u64 e 6 cnt)
+             (set-u64 e 7 wt) (set-u64 e 8 sout) (set-u32 e 9 2880) (set-u32 e 10 2880)
+             (eng-launch! e "k_p1b_mxfp4_moe_down_grouped_tc" (fx/ (fx+ 2880 63) 64) 128 gz 128 0))))
+        (moe-combine! e sout h m 4 2880))))
+
+  ;; Suite 3: 36L GPT-OSS-120B MXFP4
+  (def- step-3-layers ((e Eng) (sl Slab) (sw SWork) (li i64) (kv-off i64) (save-mid bool)) -> i64 !ffi
+    (if (fx>= li 36)
+      0
+      (let* ((p (cat "l" (str li) "."))
+             (b (swork-b sw))
+             (s (swork-s sw))
+             (m (fx* b s))
+             (is-sl (fx= (fxand li 1) 0))
+             (is-pf (fx> s 1))
+             (cap
+               (cond
+                 (is-pf 512)
+                 (is-sl 128)
+                 (t (fx+ (swork-ctx sw) 32))))
+             (win (if is-sl 128 0))
+             (ws (swork-ws sw))
+             (h ws)
+             (xn (fx+ ws 16777216))
+             (q (fx+ ws 33554432))
+             (k (fx+ ws 50331648))
+             (v (fx+ ws 58720256))
+             (ao (fx+ ws 67108864))
+             (rlog (fx+ ws 83886080))
+             (ids (fx+ ws 84934656))
+             (wt (fx+ ws 85983232))
+             (cnt (fx+ ws 87031808))
+             (offp (fx+ ws 87032320))
+             (ord (fx+ ws 87032832))
+             (act (fx+ ws 100663296))
+             (sout (fx+ ws 117440512))
+             (po (fx+ ws 167772160))
+             (pml (fx+ ws 184549376))
+             (kv-sz (fx* b (fx* cap (fx* 8 (fx* 64 2)))))
+             (kc (fx+ (swork-kv sw) kv-off))
+             (vc (fx+ kc kv-sz))
+             (f-gu (if (eng-is-hopper e) "k_p1b_sm90_mxfp4_moe_gu_swiglu" "k_p1b_mxfp4_moe_gu_swiglu"))
+             (f-dn (if (eng-is-hopper e) "k_p1b_sm90_mxfp4_moe_down_acc" "k_p1b_mxfp4_moe_down_acc")))
+        (rms! e h 0 (sp sl (cat p "in_norm")) xn m 2880 1e-5 0 0 1.0)
+        (eng-lt-gemm-bias! e xn (sp sl (cat p "wqkv")) (sp sl (cat p "bqkv")) q m 4096 2880)
+        (eng-lt-gemm-bias! e xn (fx+ (sp sl (cat p "wqkv")) (fx* 4096 (fx* 2880 2))) (fx+ (sp sl (cat p "bqkv")) 8192) k m 512 2880)
+        (eng-lt-gemm-bias! e xn (fx+ (sp sl (cat p "wqkv")) (fx* 4608 (fx* 2880 2))) (fx+ (sp sl (cat p "bqkv")) 9216) v m 512 2880)
+        (set-u64 e 0 q)
+        (set-u64 e 1 k)
+        (set-u64 e 2 v)
+        (set-u64 e 3 0)
+        (set-u64 e 4 0)
+        (set-u64 e 5 (swork-cos sw))
+        (set-u64 e 6 (swork-sin sw))
+        (set-u64 e 7 kc)
+        (set-u64 e 8 vc)
+        (set-u64 e 9 (swork-pos sw))
+        (set-u32 e 10 b)
+        (set-u32 e 11 s)
+        (set-u32 e 12 cap)
+        (set-u32 e 13 64)
+        (set-u32 e 14 8)
+        (set-u32 e 15 64)
+        (set-u32 e 16 0)
+        (set-u32 e 17 0)
+        (set-u32 e 18 0)
+        (set-u32 e 19 0)
+        (set-f32 e 20 1e-5)
+        (set-f32 e 21 8192.0)
+        (set-f32 e 22 0.1)
+        (eng-launch! e "k_p1b_rope_kv_bf16" 80 m 1 256 0)
+        (gqa-attn! e q kc vc (sp sl (cat p "sinks")) ao po pml (swork-sl sw) b s cap 64 8 64 win 0.125 1)
+        (if (and save-mid (fx= li 0)) (copy-mid-go e ao (swork-mid sw) 0 b s 4096 4096) 0)
+        (eng-lt-gemm-bias! e ao (sp sl (cat p "wo")) (sp sl (cat p "bo")) xn m 2880 4096)
+        (rms! e xn h (sp sl (cat p "post_norm")) xn m 2880 1e-5 1 0 1.0)
+        (eng-lt-gemm! e xn (sp sl (cat p "wr")) rlog m 128 2880 0.0)
+        (set-u64 e 0 rlog)
+        (set-u64 e 1 (sp sl (cat p "br")))
+        (set-u64 e 2 ids)
+        (set-u64 e 3 wt)
+        (set-u32 e 4 m)
+        (set-u32 e 5 128)
+        (set-u32 e 6 4)
+        (set-u32 e 7 0)
+        (eng-launch! e "k_p1b_topk_route" m 1 1 128 0)
+        (step-3-moe! e sl p xn ids wt cnt offp ord act sout h m f-gu f-dn)
+        (step-3-layers e sl sw (fx+ li 1) (fx+ kv-off (fx* kv-sz 2)) save-mid))))
+
+  ;; Suite 1B: 8L Llama-4 Maverick iRoPE + Top-1 input-scaled sigmoid MoE
+  (def- step-1b-layers ((e Eng) (sl Slab) (sw SWork) (li i64) (save-mid bool)) -> i64 !ffi
+    (if (fx>= li 8) 0
+      (let* ((p (cat "l" (str li) ".")) (b (swork-b sw)) (s (swork-s sw)) (m (fx* b s))
+             (cap (if (fx> s 1) s (fx+ (swork-ctx sw) 32))) (is-nope (or (fx= li 3) (fx= li 7))) (is-moe (fx= (fxand li 1) 1))
+             (ws (swork-ws sw)) (h ws) (xn (fx+ ws 16777216)) (q (fx+ ws 33554432)) (k (fx+ ws 50331648))
+             (v (fx+ ws 58720256)) (ao (fx+ ws 67108864)) (g (fx+ ws 83886080)) (u (fx+ ws 117440512))
+             (rlog (fx+ ws 150994944)) (ids (fx+ ws 152043520)) (wt (fx+ ws 153092096))
+             (cnt (fx+ ws 154140672)) (offp (fx+ ws 154141184)) (ord (fx+ ws 154141696)) (xs (fx+ ws 154664960))
+             (po (fx+ ws 167772160)) (pml (fx+ ws 184549376)) (sout (fx+ ws 201326592))
+             (kv-str (fx* b (fx* cap (fx* 8 (fx* 128 2)))))
+             (kc (fx+ (swork-kv sw) (fx* li (fx* kv-str 2)))) (vc (fx+ kc kv-str)))
+        (rms! e h 0 (sp sl (cat p "in_norm")) xn m 5120 1e-5 0 0 1.0)
+        (if (fx= m 1)
+          (bf16-qkv! e xn (sp sl (cat p "wq")) (sp sl (cat p "wk")) (sp sl (cat p "wv")) q k v 5120 1024 1024 5120)
+          (progn
+            (eng-lt-gemm! e xn (sp sl (cat p "wq")) q m 5120 5120 0.0)
+            (eng-lt-gemm! e xn (sp sl (cat p "wk")) k m 1024 5120 0.0)
+            (eng-lt-gemm! e xn (sp sl (cat p "wv")) v m 1024 5120 0.0)))
+        (set-u64 e 0 q) (set-u64 e 1 k) (set-u64 e 2 v) (set-u64 e 3 0) (set-u64 e 4 0)
+        (set-u64 e 5 (swork-cos sw)) (set-u64 e 6 (swork-sin sw)) (set-u64 e 7 kc) (set-u64 e 8 vc) (set-u64 e 9 (swork-pos sw))
+        (set-u32 e 10 b) (set-u32 e 11 s) (set-u32 e 12 cap) (set-u32 e 13 40) (set-u32 e 14 8) (set-u32 e 15 128)
+        (set-u32 e 16 (if is-nope 2 1)) (set-u32 e 17 (if is-nope 0 1)) (set-u32 e 18 0) (set-u32 e 19 0)
+        (set-f32 e 20 1e-5) (set-f32 e 21 8192.0) (set-f32 e 22 0.1)
+        (eng-launch! e "k_p1b_rope_kv_bf16" 56 m 1 256 0)
+        (gqa-attn! e q kc vc 0 ao po pml (swork-sl sw) b s cap 40 8 128 0 0.08838834764831845 0)
+        (if (and save-mid (fx= li 0)) (copy-mid-go e ao (swork-mid sw) 0 b s 5120 5120) 0)
+        (eng-lt-gemm! e ao (sp sl (cat p "wo")) xn m 5120 5120 0.0)
+        (rms! e xn h (sp sl (cat p "post_norm")) xn m 5120 1e-5 1 0 1.0)
+        (if is-moe
+          (progn
+            (if (fx= m 1)
+              (bf16-gu-swiglu! e xn (sp sl (cat p "sg")) (sp sl (cat p "su")) g 2048 5120)
+              (progn (eng-lt-gemm! e xn (sp sl (cat p "sg")) g m 2048 5120 0.0)
+                     (eng-lt-gemm! e xn (sp sl (cat p "su")) u m 2048 5120 0.0)
+                     (swiglu! e g u g (fx* m 2048) 0)))
+            (eng-lt-gemm! e g (sp sl (cat p "sd")) h m 5120 2048 1.0)
+            (eng-lt-gemm! e xn (sp sl (cat p "wr")) rlog m 128 5120 0.0)
+            (set-u64 e 0 rlog) (set-u64 e 1 0) (set-u64 e 2 ids) (set-u64 e 3 wt)
+            (set-u32 e 4 m) (set-u32 e 5 128) (set-u32 e 6 1) (set-u32 e 7 1)
+            (eng-launch! e "k_p1b_topk_route" m 1 1 128 0)
+            (if (fx= m 1)
+              (progn
+                (set-u64 e 0 xn) (set-u64 e 1 (sp sl (cat p "eg_q"))) (set-u64 e 2 (sp sl (cat p "eg_s")))
+                (set-u64 e 3 (sp sl (cat p "eu_q"))) (set-u64 e 4 (sp sl (cat p "eu_s")))
+                (set-u64 e 5 ids) (set-u64 e 6 wt) (set-u64 e 7 g)
+                (set-u32 e 8 1) (set-u32 e 9 1) (set-u32 e 10 2048) (set-u32 e 11 5120) (set-u32 e 12 1)
+                (eng-launch! e "k_p1b_w4a16_moe_gu_swiglu" (fx/ (fx+ 2048 7) 8) 1 1 256 0)
+                (set-u64 e 0 g) (set-u64 e 1 (sp sl (cat p "ed_q"))) (set-u64 e 2 (sp sl (cat p "ed_s")))
+                (set-u64 e 3 ids) (set-u64 e 4 wt) (set-u64 e 5 h)
+                (set-u32 e 6 1) (set-u32 e 7 1) (set-u32 e 8 5120) (set-u32 e 9 2048) (set-u32 e 10 0)
+                (eng-launch! e "k_p1b_w4a16_moe_down_acc" (fx/ (fx+ 5120 7) 8) 1 1 256 0))
+              (let ((gz (if (fx<= m 32) 1 8)))
+                (moe-sort! e ids cnt offp ord m 128)
+                (w4-xsum! e xn xs m 5120)
+                (set-u64 e 0 xn) (set-u64 e 1 xs) (set-u64 e 2 (sp sl (cat p "eg_q"))) (set-u64 e 3 (sp sl (cat p "eg_s")))
+                (set-u64 e 4 (sp sl (cat p "eu_q"))) (set-u64 e 5 (sp sl (cat p "eu_s")))
+                (set-u64 e 6 ord) (set-u64 e 7 offp) (set-u64 e 8 cnt) (set-u64 e 9 wt) (set-u64 e 10 g)
+                (set-u32 e 11 1) (set-u32 e 12 2048) (set-u32 e 13 5120) (set-u32 e 14 1)
+                (eng-launch! e "k_p1b_w4a16_moe_gu_grouped_tc" (fx/ (fx+ 2048 31) 32) 128 gz 128 0)
+                (w4-xsum! e g xs m 2048)
+                (set-u64 e 0 g) (set-u64 e 1 xs) (set-u64 e 2 (sp sl (cat p "ed_q"))) (set-u64 e 3 (sp sl (cat p "ed_s")))
+                (set-u64 e 4 ord) (set-u64 e 5 offp) (set-u64 e 6 cnt) (set-u64 e 7 wt) (set-u64 e 8 h)
+                (set-u32 e 9 5120) (set-u32 e 10 2048) (set-u32 e 11 2)
+                (eng-launch! e "k_p1b_w4a16_moe_down_grouped_tc" (fx/ (fx+ 5120 63) 64) 128 gz 128 0))))
+          (progn
+            (if (fx= m 1)
+              (bf16-gu-swiglu! e xn (sp sl (cat p "dg")) (sp sl (cat p "du")) g 8192 5120)
+              (progn (eng-lt-gemm! e xn (sp sl (cat p "dg")) g m 8192 5120 0.0)
+                     (eng-lt-gemm! e xn (sp sl (cat p "du")) u m 8192 5120 0.0)
+                     (swiglu! e g u g (fx* m 8192) 0)))
+            (eng-lt-gemm! e g (sp sl (cat p "dd")) h m 5120 8192 1.0)))
+        (step-1b-layers e sl sw (fx+ li 1) save-mid))))
+
+  ;; Suite 1A: 8L DeepSeek-V3 MLA (BF16 & 644 B/tok SoA FP8 latent KV + 128E top-8 noaux_tc MoE)
+  (def- step-1a-ffn! ((e Eng) (sl Slab) (sw SWork) (li i64) (p str) (m i64)) -> i64 !ffi
+    (let* ((ws (swork-ws sw)) (h ws) (xn (fx+ ws 16777216)) (ao (fx+ ws 83886080))
+           (g (fx+ ws 100663296)) (u (fx+ ws 117440512)) (rlog (fx+ ws 150994944))
+           (ids (fx+ ws 152043520)) (wt (fx+ ws 153092096)) (cnt (fx+ ws 154140672))
+           (offp (fx+ ws 154141184)) (ord (fx+ ws 154141696)) (xs (fx+ ws 154664960))
+           (sout (fx+ ws 251658240)))
+      (eng-lt-gemm! e ao (sp sl (cat p "wo")) xn m 4096 4096 0.0)
+      (rms! e xn h (sp sl (cat p "post_norm")) xn m 4096 1e-6 1 0 1.0)
+      (if (fx= li 0)
+        (progn (if (fx= m 1)
+                 (bf16-gu-swiglu! e xn (sp sl (cat p "dg")) (sp sl (cat p "du")) g 4096 4096)
+                 (progn (eng-lt-gemm! e xn (sp sl (cat p "dg")) g m 4096 4096 0.0)
+                        (eng-lt-gemm! e xn (sp sl (cat p "du")) u m 4096 4096 0.0)
+                        (swiglu! e g u g (fx* m 4096) 0)))
+               (eng-lt-gemm! e g (sp sl (cat p "dd")) h m 4096 4096 1.0))
+        (progn (if (fx= m 1)
+                 (bf16-gu-swiglu! e xn (sp sl (cat p "sg")) (sp sl (cat p "su")) g 1024 4096)
+                 (progn (eng-lt-gemm! e xn (sp sl (cat p "sg")) g m 1024 4096 0.0)
+                        (eng-lt-gemm! e xn (sp sl (cat p "su")) u m 1024 4096 0.0)
+                        (swiglu! e g u g (fx* m 1024) 0)))
+               (eng-lt-gemm! e g (sp sl (cat p "sd")) h m 4096 1024 1.0)
+               (eng-lt-gemm! e xn (sp sl (cat p "wr")) rlog m 128 4096 0.0)
+               (set-u64 e 0 rlog) (set-u64 e 1 (sp sl (cat p "rb"))) (set-u64 e 2 ids) (set-u64 e 3 wt)
+               (set-u32 e 4 m) (set-f32 e 5 2.5)
+               (eng-launch! e "k_p1b_ds_route_noaux" m 1 1 128 0)
+               (if (fx= m 1)
+                 (progn
+                   (set-u64 e 0 xn) (set-u64 e 1 (sp sl (cat p "eg_q"))) (set-u64 e 2 (sp sl (cat p "eg_s")))
+                   (set-u64 e 3 (sp sl (cat p "eu_q"))) (set-u64 e 4 (sp sl (cat p "eu_s")))
+                   (set-u64 e 5 ids) (set-u64 e 6 wt) (set-u64 e 7 g)
+                   (set-u32 e 8 1) (set-u32 e 9 8) (set-u32 e 10 1024) (set-u32 e 11 4096) (set-u32 e 12 0)
+                   (eng-launch! e "k_p1b_w4a16_moe_gu_swiglu" (fx/ (fx+ 1024 7) 8) 8 1 256 0)
+                   (set-u64 e 0 g) (set-u64 e 1 (sp sl (cat p "ed_q"))) (set-u64 e 2 (sp sl (cat p "ed_s")))
+                   (set-u64 e 3 ids) (set-u64 e 4 wt) (set-u64 e 5 h)
+                   (set-u32 e 6 1) (set-u32 e 7 8) (set-u32 e 8 4096) (set-u32 e 9 1024) (set-u32 e 10 1)
+                   (eng-launch! e "k_p1b_w4a16_moe_down_acc" (fx/ (fx+ 4096 7) 8) 1 1 256 0))
+                 (let ((gz (if (fx<= m 32) 1 4)))
+                   (moe-sort! e ids cnt offp ord (fx* m 8) 128)
+                   (w4-xsum! e xn xs m 4096)
+                   (set-u64 e 0 xn) (set-u64 e 1 xs) (set-u64 e 2 (sp sl (cat p "eg_q"))) (set-u64 e 3 (sp sl (cat p "eg_s")))
+                   (set-u64 e 4 (sp sl (cat p "eu_q"))) (set-u64 e 5 (sp sl (cat p "eu_s")))
+                   (set-u64 e 6 ord) (set-u64 e 7 offp) (set-u64 e 8 cnt) (set-u64 e 9 wt) (set-u64 e 10 g)
+                   (set-u32 e 11 8) (set-u32 e 12 1024) (set-u32 e 13 4096) (set-u32 e 14 0)
+                   (eng-launch! e "k_p1b_w4a16_moe_gu_grouped_tc" (fx/ (fx+ 1024 31) 32) 128 gz 128 0)
+                   (w4-xsum! e g xs (fx* m 8) 1024)
+                   (set-u64 e 0 g) (set-u64 e 1 xs) (set-u64 e 2 (sp sl (cat p "ed_q"))) (set-u64 e 3 (sp sl (cat p "ed_s")))
+                   (set-u64 e 4 ord) (set-u64 e 5 offp) (set-u64 e 6 cnt) (set-u64 e 7 wt) (set-u64 e 8 sout)
+                   (set-u32 e 9 4096) (set-u32 e 10 1024) (set-u32 e 11 1)
+                   (eng-launch! e "k_p1b_w4a16_moe_down_grouped_tc" (fx/ (fx+ 4096 63) 64) 128 gz 128 0)
+                   (moe-combine! e sout h m 8 4096)))))))
+
+  (def- step-1a-layers ((e Eng) (sl Slab) (sw SWork) (li i64) (save-mid bool)) -> i64 !ffi
+    (if (fx>= li 8)
+      0
+      (let* ((p (cat "l" (str li) ".")) (b (swork-b sw)) (s (swork-s sw)) (m (fx* b s))
+             (cap (if (fx> s 1) s (fx+ (swork-ctx sw) 32))) (is-fp8 (swork-is-fp8 sw))
+             (ws (swork-ws sw)) (h ws) (xn (fx+ ws 16777216)) (qa (fx+ ws 33554432))
+             (qb (fx+ ws 50331648)) (ckv (fx+ ws 67108864)) (kpe (fx+ ws 75497472))
+             (ao (fx+ ws 83886080)) (po (fx+ ws 167772160)) (pml (fx+ ws 184549376))
+             (kvl-sz (if is-fp8 (fx* b (fx* cap 512)) (fx* b (fx* cap 1024))))
+             (sc-sz (if is-fp8 (align256 (fx* b (fx* cap 4))) 0)) (kpe-sz (fx* b (fx* cap 128)))
+             (l-str (align256 (fx+ kvl-sz (fx+ sc-sz kpe-sz))))
+             (kc (fx+ (swork-kv sw) (fx* li l-str))) (ksc (fx+ kc kvl-sz)) (kpc (fx+ ksc sc-sz))
+             (sm-sc (f64* (f64/ 1.0 (d/d-sqrt 192.0)) (let ((ms (f64+ (f64* 0.1 (d/d-log 40.0)) 1.0))) (f64* ms ms)))))
+        (rms! e h 0 (sp sl (cat p "in_norm")) xn m 4096 1e-6 0 0 1.0)
+        (if (fx= m 1)
+          (bf16-qkv! e xn (sp sl (cat p "wqa")) (sp sl (cat p "wkva")) (fx+ (sp sl (cat p "wkva")) (fx* 512 (fx* 4096 2))) qa ckv kpe 1536 512 64 4096)
+          (progn
+            (eng-lt-gemm! e xn (sp sl (cat p "wqa")) qa m 1536 4096 0.0)
+            (eng-lt-gemm! e xn (sp sl (cat p "wkva")) ckv m 512 4096 0.0)
+            (eng-lt-gemm! e xn (fx+ (sp sl (cat p "wkva")) (fx* 512 (fx* 4096 2))) kpe m 64 4096 0.0)))
+        (rms! e qa 0 (sp sl (cat p "qn")) qa m 1536 1e-6 0 0 1.0)
+        (eng-lt-gemm! e qa (sp sl (cat p "wqb")) qb m 6144 1536 0.0)
+        (rms! e ckv 0 (sp sl (cat p "kvn")) ckv m 512 1e-6 0 0 1.0)
+        (let ((qpe (fx+ ws 134217728)) (qabs (fx+ ws 201326592)) (olat (fx+ ws 234881024)))
+          (set-u64 e 0 qb) (set-u64 e 1 qpe) (set-u64 e 2 ckv) (set-u64 e 3 kpe)
+          (set-u64 e 4 (swork-cos sw)) (set-u64 e 5 (swork-sin sw)) (set-u64 e 6 kc) (set-u64 e 7 kpc)
+          (set-u64 e 8 (swork-pos sw)) (set-u32 e 9 b) (set-u32 e 10 s) (set-u32 e 11 cap) (set-u32 e 12 (if is-fp8 0 1))
+          (eng-launch! e "k_p1b_mla_rope_kv" 33 m 1 256 0)
+          (if is-fp8
+            (progn (set-u64 e 0 ckv) (set-u64 e 1 kpe) (set-u64 e 2 kc) (set-u64 e 3 ksc) (set-u64 e 4 kpc) (set-u64 e 5 (swork-pos sw))
+                   (set-u32 e 6 b) (set-u32 e 7 s) (set-u32 e 8 cap)
+                   (eng-launch! e "k_p1b_mla_quant_fp8kv" m 1 1 256 0)) 0)
+          (if (fx> s 1)
+            (let ((kvb qabs) (kk (fx+ qabs 16777216)) (vv (fx+ qabs 33554432)))
+              (eng-lt-gemm! e ckv (sp sl (cat p "wkvb")) kvb m 8192 512 0.0)
+              (set-u64 e 0 kvb) (set-u64 e 1 kpe) (set-u64 e 2 kk) (set-u64 e 3 vv) (set-u32 e 4 m)
+              (eng-launch! e "k_p1b_mla_assemble_kv" 32 m 1 256 0)
+              (if (eng-is-hopper e)
+                (let* ((sc (eng-sc e)) (tm-k (fxand (fx+ sc 575) -64)) (tm-v (fx+ tm-k 128)) (gx (fx/ (fx+ s 127) 128)))
+                  (build-tmap-2d! tm-k kk (fx* 32 192) (fx* b s))
+                  (build-tmap-2d! tm-v vv (fx* 32 128) (fx* b s))
+                  (d/write-u64 (eng-kptrs e) 0 tm-k) (d/write-u64 (eng-kptrs e) 8 tm-v)
+                  (set-u64 e 2 qb) (set-u64 e 3 vv) (set-u64 e 4 ao)
+                  (set-u32 e 5 b) (set-u32 e 6 s) (set-u32 e 7 32) (set-f32 e 8 sm-sc)
+                  (eng-launch! e "k_p1b_sm90_mla_prefill_192_128" gx 32 b 384 139328))
+                (progn (set-u64 e 0 qb) (set-u64 e 1 kk) (set-u64 e 2 vv) (set-u64 e 3 ao)
+                       (set-u32 e 4 b) (set-u32 e 5 s) (set-u32 e 6 32) (set-f32 e 7 sm-sc)
+                       (eng-launch! e "k_p1b_mla_prefill_192_128" (fx/ (fx+ s 15) 16) (fx* b 32) 1 128 0))))
+            (let ((nsp (cond ((fx<= b 1) 32) (t 8))))
+              (set-u64 e 0 qb) (set-u64 e 1 (sp sl (cat p "wkvb"))) (set-u64 e 2 qabs) (set-u32 e 3 b)
+              (eng-launch! e "k_p1b_mla_absorb_q" 32 (fx* b 4) 1 128 0)
+              (if (and is-fp8 (eng-is-hopper e))
+                (progn (set-u64 e 0 qabs) (set-u64 e 1 qpe) (set-u64 e 2 kc) (set-u64 e 3 ksc) (set-u64 e 4 kpc)
+                       (set-u64 e 5 po) (set-u64 e 6 pml) (set-u64 e 7 (swork-sl sw))
+                       (set-u32 e 8 b) (set-u32 e 9 cap) (set-u32 e 10 32) (set-u32 e 11 nsp) (set-f32 e 12 sm-sc)
+                       (eng-launch! e "k_p1b_sm90_mla_fp8kv_decode_split" (fx* b 8) nsp 1 128 0))
+                (progn (set-u64 e 0 qabs) (set-u64 e 1 qpe) (set-u64 e 2 kc) (set-u64 e 3 ksc) (set-u64 e 4 kpc)
+                       (set-u64 e 5 po) (set-u64 e 6 pml) (set-u64 e 7 (swork-sl sw))
+                       (set-u32 e 8 b) (set-u32 e 9 cap) (set-u32 e 10 32) (set-u32 e 11 nsp)
+                       (set-u32 e 12 (if is-fp8 1 0)) (set-f32 e 13 sm-sc)
+                       (eng-launch! e "k_p1b_mla_decode_split" (fx* b 8) nsp 1 128 0)))
+              (set-u64 e 0 po) (set-u64 e 1 pml) (set-u64 e 2 0) (set-u64 e 3 olat)
+              (set-u32 e 4 b) (set-u32 e 5 32) (set-u32 e 6 512) (set-u32 e 7 nsp) (set-u32 e 8 0)
+              (eng-launch! e "k_p1b_splitkv_merge" (fx* b 32) 1 1 256 0)
+              (set-u64 e 0 olat) (set-u64 e 1 (sp sl (cat p "wkvb"))) (set-u64 e 2 ao) (set-u32 e 3 b)
+              (eng-launch! e "k_p1b_mla_unabsorb_o" 32 (fx* b 16) 1 256 0))))
+        (if (and save-mid (fx= li 0)) (copy-mid-go e ao (swork-mid sw) 0 b s 4096 4096) 0)
+        (step-1a-ffn! e sl sw li p m)
+        (step-1a-layers e sl sw (fx+ li 1) save-mid))))
+
+  (def- kv-bytes-for ((suite str) (b i64) (ctx i64) (s i64) (steps i64) (is-fp8 bool)) -> i64
+    (let ((is-pf (fx> s 1))
+          (cap (if (fx> s 1) s (fx+ ctx 32))))
+      (cond
+        ((equal suite "4a_llama31") (fx* 32 (fx* b (fx* cap (fx* 8 (fx* 128 4))))))
+        ((equal suite "1b_llama4") (fx* 8 (fx* b (fx* cap (fx* 8 (fx* 128 4))))))
+        ((equal suite "1a_deepseek")
+         (let* ((kvl (if is-fp8 (fx* b (fx* cap 512)) (fx* b (fx* cap 1024))))
+                (sc (if is-fp8 (align256 (fx* b (fx* cap 4))) 0))
+                (kp (fx* b (fx* cap 128))))
+           (fx* 8 (align256 (fx+ kvl (fx+ sc kp))))))
+        ((equal suite "2_gemma4")
+         (let* ((cap-s
+                  (cond
+                    (is-pf 512)
+                    ((fx< cap 1024) cap)
+                    (t 1024)))
+                (cap-g (if is-pf 512 cap))
+                (sl-b (fx* 50 (fx* b (fx* cap-s (fx* 16 (fx* 256 4))))))
+                (gl-b (fx* 10 (fx* b (fx* cap-g (fx* 4 (fx* 512 4)))))))
+           (fx+ sl-b gl-b)))
+        ((equal suite "3_gptoss")
+         (let* ((cap-s (if is-pf 512 128)) (cap-g (if is-pf 512 cap))
+                (sl-b (fx* 18 (fx* b (fx* cap-s (fx* 8 (fx* 64 4))))))
+                (gl-b (fx* 18 (fx* b (fx* cap-g (fx* 8 (fx* 64 4)))))))
+           (fx+ sl-b gl-b)))
+        (t 1048576))))
+
+  (def- write-i32-arr ((buf i64) (i i64) (n i64) (v i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (d/write-i32 buf (fx* i 4) v) (write-i32-arr buf (fx+ i 1) n v))))
+
+  (def- fill-step-pos! ((buf-p i64) (buf-s i64) (b i64) (ctx i64) (s i64) (si i64) (steps i64)) -> i64 !ffi
+    (if (fx>= si steps) 0
+      (let ((p0 (if (fx> s 1) 0 (fx+ ctx si))))
+        (write-i32-arr (fx+ buf-p (fx* si (fx* b 4))) 0 b p0)
+        (write-i32-arr (fx+ buf-s (fx* si (fx* b 4))) 0 b (fx+ p0 s))
+        (fill-step-pos! buf-p buf-s b ctx s (fx+ si 1) steps))))
+
+  (def swork-alloc! ((e Eng) (suite str) (b i64) (ctx i64) (s i64) (steps i64) (is-fp8 bool)) -> SWork !ffi
+    (let* ((ws-b (if (equal suite "2_gemma4") 536870912 335544320))
+           (kv-b (kv-bytes-for suite b ctx s steps is-fp8))
+           (ws (eng-alloc! e ws-b)) (kv (eng-alloc! e kv-b))
+           (mp (fx+ (if (fx> s ctx) s ctx) (fx+ steps 16)))
+           (r1 (cond
+                 ((equal suite "4a_llama31") (build-rope-tables-gpu e mp 128 500000.0 3))
+                 ((equal suite "1a_deepseek") (build-rope-tables-gpu e mp 64 10000.0 1))
+                 ((equal suite "1b_llama4") (build-rope-tables-gpu e mp 128 500000.0 0))
+                 ((equal suite "2_gemma4") (build-rope-tables-gpu e mp 256 10000.0 0))
+                 (t (build-rope-tables-gpu e mp 64 150000.0 2))))
+           (r2 (if (equal suite "2_gemma4") (build-rope-tables-gpu e mp 512 1000000.0 4) (vec 0 0 0)))
+           (vsz (cond ((equal suite "2_gemma4") 262144) ((equal suite "3_gptoss") 201088)
+                      ((equal suite "4a_llama31") 128256) (t 32768)))
+           (ps-nb (align256 (fx* steps (fx* b 4))))
+           (d-pos (eng-alloc! e ps-nb)) (d-sl (eng-alloc! e ps-nb))
+           (hp (d/d-calloc ps-nb 1)) (hsl (d/d-calloc ps-nb 1))
+           (_ (fill-step-pos! hp hsl b ctx s 0 steps))
+           (_ (d/cu-ok! "hpos" (d/cu-htod d-pos hp ps-nb))) (_ (d/cu-ok! "hsl" (d/cu-htod d-sl hsl ps-nb)))
+           (_ (d/d-free hp)) (_ (d/d-free hsl))
+           (d-toks (eng-alloc! e (align256 (fx* (fx* steps (fx* b s)) 4))))
+           (d-log (eng-alloc! e (align256 (fx* steps (fx* b (fx* vsz 2))))))
+           (d-ids (eng-alloc! e (align256 (fx* steps (fx* b 4)))))
+           (d-sfin (eng-alloc! e (align256 (fx* steps 4))))
+           (dmid (cond ((equal suite "1b_llama4") 5120) ((equal suite "2_gemma4") 5376) (t 4096)))
+           (d-mid (eng-alloc! e (align256 (fx* b (fx* dmid 2))))))
+      (make-swork ws ws-b kv kv-b (at r1 0) (at r1 1) (at r2 0) (at r2 1) (at r1 2) (at r2 2)
+                  d-pos d-sl d-toks d-log d-ids d-sfin d-mid 0 0 suite b ctx s steps is-fp8 0 0)))
+
+  (def swork-free! ((e Eng) (sw SWork)) -> i64 !ffi
+    (let* ((ps-nb (align256 (fx* (swork-steps sw) (fx* (swork-b sw) 4))))
+           (su (swork-suite sw))
+           (vsz (cond ((equal su "2_gemma4") 262144) ((equal su "3_gptoss") 201088) ((equal su "4a_llama31") 128256) (t 32768)))
+           (dmid (cond ((equal su "1b_llama4") 5120) ((equal su "2_gemma4") 5376) (t 4096))))
+      (if (not (fx= (swork-mbuf sw) 0)) (eng-free! e (swork-mbuf sw) (swork-mbytes sw)) 0)
+      (if (not (fx= (swork-cg-exec sw) 0)) (d/cu-gedel (swork-cg-exec sw)) 0)
+      (if (not (fx= (swork-cg-raw sw) 0)) (d/cu-gdel (swork-cg-raw sw)) 0)
+      (eng-free! e (swork-ws sw) (swork-ws-bytes sw)) (eng-free! e (swork-kv sw) (swork-kv-bytes sw))
+      (eng-free! e (swork-cos sw) (swork-rb1 sw)) (eng-free! e (swork-sin sw) (swork-rb1 sw))
+      (if (not (fx= (swork-cos2 sw) 0))
+        (progn (eng-free! e (swork-cos2 sw) (swork-rb2 sw)) (eng-free! e (swork-sin2 sw) (swork-rb2 sw))) 0)
+      (eng-free! e (swork-pos sw) ps-nb) (eng-free! e (swork-sl sw) ps-nb)
+      (eng-free! e (swork-toks sw) (align256 (fx* (fx* (swork-steps sw) (fx* (swork-b sw) (swork-s sw))) 4)))
+      (eng-free! e (swork-logits sw) (align256 (fx* (swork-steps sw) (fx* (swork-b sw) (fx* vsz 2)))))
+      (eng-free! e (swork-ids sw) ps-nb)
+      (eng-free! e (swork-sfin sw) (align256 (fx* (swork-steps sw) 4)))
+      (eng-free! e (swork-mid sw) (align256 (fx* (swork-b sw) (fx* dmid 2)))) 0))
+
+  (def- fill-kv-pat! ((e Eng) (dst i64) (n i64) (stride i64) (cap i64) (mode i64)) -> i64 !ffi
+    (progn (set-u64 e 0 dst) (set-u64 e 1 n) (set-u32 e 2 stride) (set-u32 e 3 cap) (set-u32 e 4 mode)
+           (eng-launch! e "k_p1b_fill_kv_pattern" (fx/ (fx+ n 255) 256) 1 1 256 0)))
+
+  (def- init-1a-kv-go ((e Eng) (kv i64) (b i64) (cap i64) (is-fp8 bool) (li i64)) -> i64 !ffi
+    (if (fx>= li 8) 0
+      (let* ((kvl (if is-fp8 (fx* b (fx* cap 512)) (fx* b (fx* cap 1024))))
+             (sc-sz (if is-fp8 (align256 (fx* b (fx* cap 4))) 0))
+             (kpe-sz (fx* b (fx* cap 128))) (l-str (align256 (fx+ kvl (fx+ sc-sz kpe-sz))))
+             (kc (fx+ kv (fx* li l-str))) (ksc (fx+ kc kvl)) (kpc (fx+ ksc sc-sz)) (st (eng-st e)))
+        (if is-fp8
+          (progn (fill-kv-pat! e kc kvl 512 cap 1)
+                 (d/cu-ok! "fp8s" (d/cu-memset32-async ksc 1065353216 (fx* b cap) st)))
+          (fill-kv-pat! e kc (fx/ kvl 2) 512 cap 0))
+        (fill-kv-pat! e kpc (fx/ kpe-sz 2) 64 cap 0)
+        (init-1a-kv-go e kv b cap is-fp8 (fx+ li 1)))))
+
+  (def- init-2-kv-go ((e Eng) (kv i64) (b i64) (cap-s i64) (cap-g i64) (li i64) (kv-off i64)) -> i64 !ffi
+    (if (fx>= li 60) 0
+      (let* ((is-g (fx= (fxmod li 6) 5))
+             (kvdim (if is-g 2048 4096))
+             (cap (if is-g cap-g cap-s))
+             (kv-sz (fx* b (fx* cap (fx* kvdim 2)))))
+        (fill-kv-pat! e (fx+ kv kv-off) kv-sz kvdim cap 0)
+        (init-2-kv-go e kv b cap-s cap-g (fx+ li 1) (fx+ kv-off (fx* kv-sz 2))))))
+
+  (def- init-3-kv-go ((e Eng) (kv i64) (b i64) (cap-s i64) (cap-g i64) (li i64) (kv-off i64)) -> i64 !ffi
+    (if (fx>= li 36) 0
+      (let* ((is-sl (fx= (fxand li 1) 0))
+             (cap (if is-sl cap-s cap-g))
+             (kv-sz (fx* b (fx* cap 1024))))
+        (fill-kv-pat! e (fx+ kv kv-off) kv-sz 512 cap 0)
+        (init-3-kv-go e kv b cap-s cap-g (fx+ li 1) (fx+ kv-off (fx* kv-sz 2))))))
+
+  (def swork-reset! ((e Eng) (sw SWork)) -> i64 !ffi
+    (let* ((su (swork-suite sw)) (b (swork-b sw)) (s (swork-s sw)) (is-pf (fx> s 1))
+           (cap (if is-pf s (fx+ (swork-ctx sw) 32))) (steps (swork-steps sw))
+           (kv (swork-kv sw)) (hb (d/d-calloc (fx* (if (fx> b steps) b steps) 4) 1)))
+      (cond
+        ((equal su "1a_deepseek") (init-1a-kv-go e kv b cap (swork-is-fp8 sw) 0))
+        ((equal su "2_gemma4")
+         (let* ((cap-s (cond (is-pf 512) ((fx< cap 1024) cap) (t 1024)))
+                (cap-g (if is-pf 512 cap)))
+           (init-2-kv-go e kv b cap-s cap-g 0 0)))
+        ((equal su "3_gptoss")
+         (let* ((cap-s (if is-pf 512 128)) (cap-g (if is-pf 512 cap)))
+           (init-3-kv-go e kv b cap-s cap-g 0 0)))
+        (t (fill-kv-pat! e kv (fx/ (swork-kv-bytes sw) 2) 1024 cap 0)))
+      (write-i32-arr hb 0 steps 1)
+      (d/cu-ok! "hsf" (d/cu-htod (swork-sfin sw) hb (fx* steps 4)))
+      (d/d-free hb) 0))
+
+  (def swork-run-step! ((e Eng) (sl Slab) (sw SWork) (step-i i64)) -> i64 !ffi
+    (let* ((su (swork-suite sw)) (b (swork-b sw)) (s (swork-s sw)) (m (fx* b s))
+           (ps-off (fx* step-i (fx* b 4)))
+           (vsz (cond ((equal su "2_gemma4") 262144) ((equal su "3_gptoss") 201088) ((equal su "4a_llama31") 128256) (t 32768)))
+           (log-p (fx+ (swork-logits sw) (fx* step-i (fx* b (fx* vsz 2)))))
+           (ids-p (fx+ (swork-ids sw) ps-off))
+           (save-mid (fx= step-i 0))
+           (sw1 (make-swork (swork-ws sw) (swork-ws-bytes sw) (swork-kv sw) (swork-kv-bytes sw)
+                            (swork-cos sw) (swork-sin sw) (swork-cos2 sw) (swork-sin2 sw) (swork-rb1 sw) (swork-rb2 sw)
+                            (fx+ (swork-pos sw) ps-off) (fx+ (swork-sl sw) ps-off)
+                            (swork-toks sw) log-p ids-p (swork-sfin sw) (swork-mid sw)
+                            (swork-cg-exec sw) (swork-cg-raw sw) su b (swork-ctx sw) s (swork-steps sw) (swork-is-fp8 sw)
+                            (swork-mbuf sw) (swork-mbytes sw)))
+           (tok-p (fx+ (swork-toks sw) (if (fx> s 1) 0 ps-off)))
+           (dim (cond ((equal su "1b_llama4") 5120) ((equal su "2_gemma4") 5376) ((equal su "3_gptoss") 2880) (t 4096)))
+           (emb-sc (if (equal su "2_gemma4") (d/d-sqrt 5376.0) 1.0))
+           (eps (if (or (equal su "1a_deepseek") (equal su "2_gemma4")) 1e-6 1e-5))
+           (lm-nm (if (equal su "2_gemma4") "embed" "lm_head"))
+           (scap (if (equal su "2_gemma4") 30.0 0.0)))
+      (embed! e tok-p (sp sl "embed") (swork-ws sw1) m dim emb-sc)
+      (cond
+        ((equal su "4a_llama31") (step-4a-layers e sl sw1 0 save-mid))
+        ((equal su "2_gemma4") (step-2-layers e sl sw1 0 0 save-mid))
+        ((equal su "3_gptoss") (step-3-layers e sl sw1 0 0 save-mid))
+        ((equal su "1b_llama4") (step-1b-layers e sl sw1 0 save-mid))
+        (t (step-1a-layers e sl sw1 0 save-mid)))
+      (let* ((last-h (if (fx> s 1) (fx+ (swork-ws sw1) (fx* (fx- s 1) (fx* dim 2))) (swork-ws sw1)))
+             (xn (fx+ (swork-ws sw1) 16777216)))
+        (rms! e last-h 0 (sp sl "fnorm") xn b dim eps 0 0 1.0)
+        (eng-lt-gemm! e xn (sp sl lm-nm) log-p b vsz dim 0.0)
+        (argmax-fin! e log-p ids-p (swork-sfin sw1) step-i b vsz scap))))
+
+  (def- run-steps-go ((e Eng) (sl Slab) (sw SWork) (si i64) (steps i64)) -> i64 !ffi
+    (if (fx>= si steps) 0 (progn (swork-run-step! e sl sw si) (run-steps-go e sl sw (fx+ si 1) steps))))
+
+  (def swork-capture-graph! ((e Eng) (sl Slab) (sw SWork)) -> SWork !ffi
+    (let* ((st (eng-st e)) (sc (eng-sc e)))
+      (swork-reset! e sw)
+      (run-steps-go e sl sw 0 (swork-steps sw))
+      (d/cu-ok! "sync_pre_cg" (d/cu-st-sync st))
+      (swork-reset! e sw)
+      (d/cu-ok! "gbeg" (d/cu-gbeg st 0))
+      (run-steps-go e sl sw 0 (swork-steps sw))
+      (d/cu-ok! "gend" (d/cu-gend st sc))
+      (let* ((gr (d/read-u64 sc 0))
+             (_ (d/cu-ok! "ginst" (d/cu-ginst sc gr 0)))
+             (ge (d/read-u64 sc 0))
+             (_ (d/cu-ok! "gup" (d/cu-gup ge st)))
+             (_ (d/cu-ok! "sync_cg" (d/cu-st-sync st))))
+        (make-swork (swork-ws sw) (swork-ws-bytes sw) (swork-kv sw) (swork-kv-bytes sw)
+                    (swork-cos sw) (swork-sin sw) (swork-cos2 sw) (swork-sin2 sw) (swork-rb1 sw) (swork-rb2 sw)
+                    (swork-pos sw) (swork-sl sw) (swork-toks sw) (swork-logits sw) (swork-ids sw) (swork-sfin sw) (swork-mid sw)
+                    ge gr (swork-suite sw) (swork-b sw) (swork-ctx sw) (swork-s sw) (swork-steps sw) (swork-is-fp8 sw)
+                    (swork-mbuf sw) (swork-mbytes sw)))))
+
+  (def swork-replay-graph! ((e Eng) (sw SWork)) -> i64 !ffi
+    (d/cu-ok! "grun" (d/cu-grun (swork-cg-exec sw) (eng-st e)))))
