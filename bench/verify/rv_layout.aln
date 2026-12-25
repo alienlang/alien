@@ -1,0 +1,95 @@
+;;; bench/verify/rv_layout.aln -- Where the proofs that the split of bench/verify by subject moves live
+;;; Shared by the provenance checker, the Makefile wiring check and the extraction checks. After the move, the trusted
+;;; copies of these tools still have to judge branches that were made before it, so each tree is read in its own layout.
+;;; A tree is completely old or completely new. The provenance ratchet rejects any other one.
+(module rv_layout
+  (import sh :as sh)
+  (import str :as s)
+  (export listed-old-paths old-home new-home old-layout-p tree-layout contracts-layout home-in homes-in)
+
+  ;; Proof files that the split of bench/verify by subject moves. Each row is (new-folder old-folder module ...).
+  ;; The list allows one step only: an exact move from the old folder to the new one (see listed-move-error).
+  (def- split-folders () -> (list (list str))
+    (list (list "bench/verify/neg/" "bench/verify/"
+               "t15_record_neg_dupkey" "t15_record_neg_extra" "t15_record_neg_missing" "t18_neg_list_bad_elem"
+               "t18_neg_open_extra_absent" "t18_neg_record_port_zero" "t18_neg_vec_set_bad_elem"
+               "t18a_neg_closed_skip" "t18a_neg_fix61_bigint" "t18a_neg_trap_default")
+          (list "bench/verify/contracts/" "bench/verify/" "contracts_demo")
+          (list "bench/verify/os/net/" "bench/verify/os/"
+               "AlienOsNetCert" "AlienOsWlCert" "OsNetAccessBridge" "OsNetAccessExtracted"
+               "OsNetAccessObligations" "OsNetAccessSafety" "OsNetBrowserTabExtracted" "OsNetBrowserTabSafety"
+               "OsNetFreestandingBridge" "OsNetH3Extracted" "OsNetH3Safety" "OsNetHardeningSafety"
+               "OsNetIpv6Extracted" "OsNetIpv6Safety" "OsNetQuicExtracted" "OsNetQuicSafety" "OsNetTcpExtracted"
+               "OsNetTcpSafety" "OsNetTcpSrvExtracted" "OsNetTcpSrvSafety" "OsNetTlsNativeExtracted"
+               "OsNetTlsNativeSafety" "OsNetWlExtracted" "OsNetWlObligations" "OsNetWlSafety" "OsNetWlSmSafety"
+               "OsNetWlV4CompExtracted" "OsNetWlV4CompSafety" "OsNetWlV4Extracted" "OsNetWlV4Safety"
+               "OsNetWlV4SmSafety")
+          (list "bench/verify/os/ui/" "bench/verify/os/"
+               "AlienOsDesktopCert" "AlienOsDesktopEndToEnd" "OsUiAccessExtracted" "OsUiAccessObligations"
+               "OsUiAccessSafety" "OsUiCompositorExtracted" "OsUiCompositorSafety" "OsUiHwSmExtracted"
+               "OsUiHwSmSafety" "OsUiMediaSmExtracted" "OsUiMediaSmSafety" "OsUiProtoSmExtracted"
+               "OsUiProtoSmSafety" "OsUiSessionSmExtracted" "OsUiSessionSmSafety" "OsUiV2SmExtracted"
+               "OsUiV2SmSafety")))
+
+  ;; Path of listed file `rel` after replacing folder `from` with `to`, or nil when row does not list it.
+  (def- swap-folder ((row (list str)) (rel str) (from str) (to str)) -> (? str)
+    (let* ((n (len from)) (m (fx- (len rel) (if (s/ends-with rel ".lean") 5 4))))
+      (if (and (s/starts-with rel from) (or (s/ends-with rel ".lean") (s/ends-with rel ".aln")) (fx> m n)
+               (not (null (member (sub rel n m) (cddr row)))))
+        (cat to (sub rel n (len rel)))
+        nil)))
+
+  ;; Path a listed proof has in the old layout; any other path is returned unchanged.
+  (def- old-home-in ((rows (list (list str))) (rel str)) -> str
+    (if (null rows)
+      rel
+      (or (swap-folder (car rows) rel (car (car rows)) (cadr (car rows))) (old-home-in (cdr rows) rel))))
+  (def old-home ((rel str)) -> str (old-home-in (split-folders) rel))
+
+  ;; Path a listed proof has in the new layout; any other path is returned unchanged.
+  (def- new-home-in ((rows (list (list str))) (rel str)) -> str
+    (if (null rows)
+      rel
+      (or (swap-folder (car rows) rel (cadr (car rows)) (car (car rows))) (new-home-in (cdr rows) rel))))
+  (def new-home ((rel str)) -> str (new-home-in (split-folders) rel))
+
+  ;; Old path of every listed proof.
+  (def- row-old-paths ((dir str) (names (list str)) (acc (list str))) -> (list str)
+    (if (null names) acc (row-old-paths dir (cdr names) (cons (cat dir (car names) ".lean") acc))))
+  (def- rows-old-paths ((rows (list (list str))) (acc (list str))) -> (list str)
+    (if (null rows) acc (rows-old-paths (cdr rows) (row-old-paths (cadr (car rows)) (cddr (car rows)) acc))))
+  (def listed-old-paths () -> (list str) (rows-old-paths (split-folders) nil))
+
+  ;; True iff no row of this proof_value.lock text is at a new path, so its commit or tree still has the old layout.
+  (def- no-new-path-p ((os (list str)) (txt str)) -> bool
+    (or (null os) (and (not (s/contains txt (cat "\n" (new-home (car os)) " "))) (no-new-path-p (cdr os) txt))))
+  (def old-layout-p ((lock (? str))) -> bool
+    (or (null lock) (no-new-path-p (listed-old-paths) (cat "\n" lock))))
+
+  ;; Files of the contract example, source and proof, at the new path.
+  (def- contract-files () -> (list str) (list "bench/verify/contracts/contracts_demo.aln" "bench/verify/contracts/contracts_demo.lean"))
+
+  ;; True iff one of the paths, taken in the old or in the new layout, is a file of tree root.
+  (def- any-file-p ((root str) (ps (list str)) (new bool)) -> bool !fs-ro
+    (and (pairp ps)
+         (or (sh/file-p (sh/path-join root (if new (new-home (car ps)) (old-home (car ps))))) (any-file-p root (cdr ps) new))))
+
+  ;; Layout in which tree root has the files ps: 'old or 'new when all that exist are in that one, else 'mixed.
+  (def- layout-of ((root str) (ps (list str))) -> sym !fs-ro
+    (let ((o (any-file-p root ps nil)) (n (any-file-p root ps t)))
+      (cond ((and o (not n)) 'old) ((and n (not o)) 'new) (t 'mixed))))
+
+  ;; Layout of the whole tree: every listed proof and the contract source count, so one file out of place makes it 'mixed.
+  (def tree-layout ((root str)) -> sym !fs-ro (layout-of root (cons (car (contract-files)) (listed-old-paths))))
+
+  ;; Layout of the contract example, or 'mixed when it lacks one of its two files.
+  (def contracts-layout ((root str)) -> sym !fs-ro
+    (let ((src (layout-of root (list (car (contract-files))))) (proof (layout-of root (cdr (contract-files)))))
+      (if (eq src proof) src 'mixed)))
+
+  ;; Path of a listed file in a tree with this layout. A mixed tree gets the path as given: guessing file by file could
+  ;; pair a moved source with a proof that did not move.
+  (def home-in ((layout sym) (rel str)) -> str
+    (cond ((eq layout 'old) (old-home rel)) ((eq layout 'new) (new-home rel)) (t rel)))
+  (def homes-in ((layout sym) (rels (list str))) -> (list str)
+    (if (null rels) nil (cons (home-in layout (car rels)) (homes-in layout (cdr rels))))))
