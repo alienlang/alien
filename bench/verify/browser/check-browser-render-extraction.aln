@@ -13,19 +13,27 @@
 ;;;       lib/browser/limits.aln);
 ;;;   (4) O(N) structural AST comparison (ast-eq? / ast-contains?) with zero quadratic tail serialization;
 ;;;   (5) Byte-exact build/alien-lean extraction of bench/verify/browser/BrowserRenderMathExtracted.lean;
-;;;   (6) Unless --update is given, every library definition those functions reach has the form recorded in render_closure.aln.
+;;;   (6) Both branches pin the production word arithmetic and macro declarations. Unless --update is given, both
+;;;       also require the 108 closure pins in render_closure.aln, including roots for the 56-kernel mirror.
+;;;   (7) TRANSITION: a mirror with exactly 56 exports must match 14 more kernels and their production, import and
+;;;       helper ties (`word-*` below). Every other mirror is held to the 42 kernels above. The commit that adds
+;;;       those kernels to the mirror makes them the only accepted set.
 
 (import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import render_closure :as rc)
 
-;; Parsed module metadata: export list, alias->module imports, and name->full-def-tail map.
+;; Parsed module metadata. Def tails omit the declaration head; macros retain the whole form.
 (struct ModInfo
   (ok bool)
+  (err str)
   (exports (list str))
   (imports (map str str))
-  (defs (map str any)))
+  (defs (map str any))
+  (public (map str bool))
+  (macros (map str any))
+  (names (map str bool)))
 
 ;; Return the final element of a non-empty list.
 (def- last-elem ((xs (list any))) -> any
@@ -70,62 +78,277 @@
 (def- def-body ((d any)) -> any
   (if (pairp d) (last-elem d) nil))
 
+;; True iff x is a nil-terminated proper list.
+(def- proper-list? ((x any)) -> bool
+  (cond ((null x) t) ((pairp x) (proper-list? (cdr x))) (t nil)))
+
+;; True iff xs is a proper list of non-null symbols.
+(def- sym-list? ((xs any)) -> bool
+  (cond ((null xs) t) ((and (pairp xs) (symbolp (car xs)) (not (null (car xs)))) (sym-list? (cdr xs))) (t nil)))
+
+;; Build a lookup set from a list of symbol names.
+(def- name-set ((ws (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null ws) acc (name-set (cdr ws) (put acc (car ws) t))))
+
+;; Extract the lowercased symbol name from a bare symbol or `(name ...)` header.
+(def- decl-name ((x any)) -> str
+  (let ((h (if (pairp x) (car x) x)))
+    (if (and (symbolp h) (not (null h))) (string-downcase (str h)) "")))
+
 ;; Convert list of parsed symbols to list of lowercase symbol name strings.
 (def- syms->strs ((xs (list any)) (acc (list str))) -> (list str)
   (if (null xs)
     (reverse acc)
-    (syms->strs (cdr xs) (cons (str (car xs)) acc))))
+    (syms->strs (cdr xs) (cons (string-downcase (str (car xs))) acc))))
 
-;; Collect all exported symbol names across every (export ...) form in the module.
-(def- collect-mod-exports ((body (list any))) -> (list str)
-  (if (null body)
-    nil
+;; Record the first module validation error on m.
+(def- mod-fail ((m ModInfo) (msg str)) -> ModInfo
+  (if (not (modinfo-ok m)) m
+    (make-modinfo nil msg (modinfo-exports m) (modinfo-imports m) (modinfo-defs m)
+                  (modinfo-public m) (modinfo-macros m) (modinfo-names m))))
+
+;; Register one declared name into m's unified namespace, rejecting invalid names, slashes, builtin shadows and duplicates.
+(def- add-mod-name ((nm str) (m ModInfo) (reserved (map str bool))) -> ModInfo
+  (let ((names (modinfo-names m)))
+    (cond
+      ((or (fx= (len nm) 0) (fx>= (string-find nm "/" 0) 0)) (mod-fail m (cat "invalid declaration name: " nm)))
+      ((has reserved nm) (mod-fail m (cat "builtin shadow: " nm)))
+      ((has names nm) (mod-fail m (cat "duplicate declaration: " nm)))
+      (t (make-modinfo (modinfo-ok m) (modinfo-err m) (modinfo-exports m) (modinfo-imports m)
+                       (modinfo-defs m) (modinfo-public m) (modinfo-macros m) (put names nm t))))))
+
+;; True iff s is a `/`-qualified symbol name (as recognized by `xa-mac-field-texpr-p-in`).
+(def- qual-name? ((s str)) -> bool (fx>= (string-find s "/" 0) 0))
+
+;; True iff s is a bare builtin value type name accepted by `xa-is-type-expr-loop` / `xa-builtin-type-name-p`
+;; (plus `num`/`number` and `!`-prefixed FBIP bases; excluding non-value keywords and non-builtin names like `u8`).
+(def- builtin-type? ((s str)) -> bool
+  (member s (list "any" "i64" "int" "fixnum" "f64" "float" "bool" "boolean"
+                  "str" "string" "sym" "symbol" "slice" "strbuf" "ext-bytes" "mut-bytes"
+                  "f64-vec" "i64-vec" "f32-vec" "i32-vec" "u8-vec" "vec" "vector" "pvec"
+                  "map" "pid" "pair" "list" "fn" "function" "future" "record" "dyn"
+                  "num" "number"
+                  "!strbuf" "!vec" "!map" "!i64-vec" "!f64-vec" "!f32-vec" "!i32-vec" "!u8-vec")))
+
+;; Collect lowercased type names declared by `struct`, `defstruct`, `data`, `newtype` and `type` in body.
+(def- collect-local-types ((body any) (acc (map str bool))) -> (map str bool)
+  (if (not (pairp body)) acc
     (let ((f (car body)))
-      (if (and (pairp f) (equal (str (car f)) "export"))
-        (append (syms->strs (cdr f) nil) (collect-mod-exports (cdr body)))
-        (collect-mod-exports (cdr body))))))
+      (collect-local-types (cdr body)
+        (if (and (proper-list? f) (pairp f) (symbolp (car f)) (pairp (cdr f))
+                 (member (string-downcase (str (car f))) (list "struct" "defstruct" "data" "newtype" "type")))
+          (let ((nm (decl-name (cadr f)))) (if (fx> (len nm) 0) (put acc nm t) acc))
+          acc)))))
 
-;; Collect (import <mod> :as <alias>) entries into an alias -> module map.
-(def- collect-mod-imports ((body (list any)) (acc (map str str))) -> (map str str)
-  (if (null body)
-    acc
+;; Augment module local types with any generic type parameters declared on struct header `hdr`.
+(def- struct-ltypes ((hdr any) (ltypes (map str bool))) -> (map str bool)
+  (if (and (pairp hdr) (sym-list? (cdr hdr))) (name-set (syms->strs (cdr hdr) nil) ltypes) ltypes))
+
+;; True iff t1 is a field type expression per `xa-mac-field-texpr-p-in`: a proper list headed by a symbol,
+;; or a non-null symbol that is `/`-qualified, a bare builtin type name, or an in-module type/type-param.
+(def- field-texpr? ((t1 any) (ltypes (map str bool))) -> bool
+  (or (and (pairp t1) (proper-list? t1) (symbolp (car t1)) (not (null (car t1))))
+      (and (symbolp t1) (not (null t1))
+           (let ((tn (string-downcase (str t1)))) (or (qual-name? tn) (builtin-type? tn) (has ltypes tn))))))
+
+;; Field list of a `struct` or `defstruct` form, mirroring repeated `xa-mac-struct-fields-in-with` unwrapping
+;; to fixpoint: a lone non-null list `f0` stays a single typed field (`raw`) only when it has 2 elements
+;; `(name T)` or 3 elements `(name T pred)` with a symbol name and a recognized type expression; otherwise `f0`
+;; is unwrapped and re-checked until it stabilizes.
+(def- struct-fields ((raw any) (ltypes (map str bool))) -> any
+  (if (and (pairp raw) (null (cdr raw)))
+    (let ((f0 (car raw)))
+      (cond ((null f0) nil)
+            ((pairp f0)
+             (if (and (proper-list? f0) (symbolp (car f0)) (not (null (car f0)))
+                      (or (fx= (len f0) 2) (and (fx= (len f0) 3) (pairp (nth 2 f0))))
+                      (field-texpr? (nth 1 f0) ltypes))
+               raw (struct-fields f0 ltypes)))
+            (t raw)))
+    raw))
+
+;; Register `<struct>-<field>` accessor and `<struct>-with-<field>` updater for every struct field.
+(def- add-mod-struct-fields ((fields any) (nm str) (m ModInfo) (reserved (map str bool))) -> ModInfo
+  (cond
+    ((null fields) m)
+    ((not (pairp fields)) (mod-fail m "malformed struct field list"))
+    (t
+     (let ((fnm (decl-name (car fields))))
+       (add-mod-struct-fields (cdr fields) nm
+         (if (fx= (len fnm) 0) (mod-fail m "malformed struct field")
+           (add-mod-name (cat nm "-with-" fnm) (add-mod-name (cat nm "-" fnm) m reserved) reserved))
+         reserved)))))
+
+;; Register `<variant>-<field>` accessor for every field of an ADT variant.
+(def- add-mod-data-fields ((fields any) (vname str) (m ModInfo) (reserved (map str bool))) -> ModInfo
+  (if (not (pairp fields)) m
+    (let ((fnm (decl-name (car fields))))
+      (add-mod-data-fields (cdr fields) vname
+        (if (fx= (len fnm) 0) (mod-fail m "malformed data field")
+          (add-mod-name (cat vname "-" fnm) m reserved))
+        reserved))))
+
+;; Register constructor, `<variant>-p` predicate and every `<variant>-<field>` accessor for all ADT variants.
+(def- add-mod-data-vars ((vars any) (m ModInfo) (reserved (map str bool))) -> ModInfo
+  (if (not (pairp vars)) m
+    (let ((v (car vars)))
+      (add-mod-data-vars (cdr vars)
+        (if (not (or (and (symbolp v) (not (null v)))
+                     (and (pairp v) (proper-list? v) (symbolp (car v)) (not (null (car v))))))
+          (mod-fail m "malformed data variant")
+          (let* ((vname (decl-name v))
+                 (m1 (add-mod-name (cat vname "-p") (add-mod-name vname m reserved) reserved)))
+            (if (pairp v) (add-mod-data-fields (cdr v) vname m1 reserved) m1)))
+        reserved))))
+
+;; Register method and associated-type names declared inside a `trait` body (skipping `:super` clauses).
+(def- add-mod-trait-parts ((parts any) (m ModInfo) (reserved (map str bool))) -> ModInfo
+  (cond
+    ((not (pairp parts)) m)
+    ((and (symbolp (car parts)) (equal (string-downcase (str (car parts))) ":super"))
+     (add-mod-trait-parts (if (pairp (cdr parts)) (cddr parts) nil) m reserved))
+    (t
+     (let ((p (car parts)))
+       (add-mod-trait-parts (cdr parts)
+         (if (not (pairp p))
+           (mod-fail m "malformed trait member")
+           (let ((hd (decl-name (car p))))
+             (if (member hd (list "def" "defun" ":type"))
+               (if (pairp (cdr p)) (add-mod-name (decl-name (cadr p)) m reserved) (mod-fail m "malformed trait member"))
+               (add-mod-name hd m reserved))))
+         reserved)))))
+
+;; Pre-existing unpinned private override of generated StyleMemo updater in lib/browser/web_style.aln.
+(def- legacy-dups ((path str)) -> (map str bool)
+  (if (equal path "lib/browser/web_style.aln") (put (map) "stylememo-with-zc" t) (map)))
+
+;; Index exports, strict `:as` imports, and every declaration spelling in one unified namespace, rejecting
+;; duplicates, builtin shadowing, unqualified/`:only` imports and unexpected top-level forms.
+(def- collect-mod-body ((body any) (m ModInfo) (reserved (map str bool)) (dup-ok (map str bool)) (ltypes (map str bool))) -> ModInfo
+  (if (not (pairp body)) m
     (let ((f (car body)))
-      (if (and (pairp f) (equal (str (car f)) "import")
-               (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f))))
-               (equal (str (nth 2 f)) ":as"))
-        (collect-mod-imports (cdr body) (put acc (str (nth 3 f)) (str (nth 1 f))))
-        (collect-mod-imports (cdr body) acc)))))
+      (if (not (and (proper-list? f) (pairp f) (symbolp (car f))))
+        (collect-mod-body (cdr body) (mod-fail m "malformed top-level form") reserved dup-ok ltypes)
+        (let ((kind (string-downcase (str (car f)))))
+          (cond
+            ((equal kind "export")
+             (collect-mod-body (cdr body)
+               (if (sym-list? (cdr f))
+                 (make-modinfo (modinfo-ok m) (modinfo-err m) (append (modinfo-exports m) (syms->strs (cdr f) nil))
+                               (modinfo-imports m) (modinfo-defs m) (modinfo-public m) (modinfo-macros m) (modinfo-names m))
+                 (mod-fail m "malformed export"))
+               reserved dup-ok ltypes))
+            ((equal kind "import")
+             (collect-mod-body (cdr body)
+               (if (and (fx= (len f) 4) (symbolp (nth 1 f)) (not (null (nth 1 f)))
+                        (symbolp (nth 2 f)) (equal (string-downcase (str (nth 2 f))) ":as")
+                        (symbolp (nth 3 f)) (not (null (nth 3 f))))
+                 (let ((al (string-downcase (str (nth 3 f)))) (mod (string-downcase (str (nth 1 f)))))
+                   (if (has (modinfo-imports m) al)
+                     (mod-fail m (cat "duplicate import alias: " al))
+                     (make-modinfo (modinfo-ok m) (modinfo-err m) (modinfo-exports m) (put (modinfo-imports m) al mod)
+                                   (modinfo-defs m) (modinfo-public m) (modinfo-macros m) (modinfo-names m))))
+                 (mod-fail m "unqualified or malformed import"))
+               reserved dup-ok ltypes))
+            ((equal kind "def-")
+             (if (not (and (pairp (cdr f)) (pairp (cddr f))))
+               (collect-mod-body (cdr body) (mod-fail m "malformed def-") reserved dup-ok ltypes)
+               (let ((nm (decl-name (cadr f))))
+                 (if (and (has (modinfo-names m) nm) (has dup-ok nm) (not (has reserved nm)))
+                   (collect-mod-body (cdr body)
+                     (make-modinfo (modinfo-ok m) (modinfo-err m) (modinfo-exports m) (modinfo-imports m)
+                                   (put (modinfo-defs m) nm (cddr f)) (modinfo-public m) (modinfo-macros m) (modinfo-names m))
+                     reserved (del dup-ok nm) ltypes)
+                   (let ((m1 (add-mod-name nm m reserved)))
+                     (collect-mod-body (cdr body)
+                       (make-modinfo (modinfo-ok m1) (modinfo-err m1) (modinfo-exports m1) (modinfo-imports m1)
+                                     (put (modinfo-defs m1) nm (cddr f)) (modinfo-public m1) (modinfo-macros m1) (modinfo-names m1))
+                       reserved dup-ok ltypes))))))
+            ((member kind (list "def" "defun" "defun-local"))
+             (collect-mod-body (cdr body)
+               (if (not (and (pairp (cdr f)) (pairp (cddr f))))
+                 (mod-fail m (cat "malformed " kind))
+                 (let* ((nm (decl-name (cadr f))) (m1 (add-mod-name nm m reserved))
+                        (pub (if (or (equal kind "def") (equal kind "defun")) (put (modinfo-public m1) nm t) (modinfo-public m1))))
+                   (make-modinfo (modinfo-ok m1) (modinfo-err m1) (modinfo-exports m1) (modinfo-imports m1)
+                                 (put (modinfo-defs m1) nm (cddr f)) pub (modinfo-macros m1) (modinfo-names m1))))
+               reserved dup-ok ltypes))
+            ((member kind (list "defmacro" "defmacro-"))
+             (collect-mod-body (cdr body)
+               (if (not (and (pairp (cdr f)) (pairp (cddr f))))
+                 (mod-fail m (cat "malformed " kind))
+                 (let* ((nm (decl-name (cadr f))) (m1 (add-mod-name nm m reserved)))
+                   (make-modinfo (modinfo-ok m1) (modinfo-err m1) (modinfo-exports m1) (modinfo-imports m1)
+                                 (modinfo-defs m1) (modinfo-public m1) (put (modinfo-macros m1) nm f) (modinfo-names m1))))
+               reserved dup-ok ltypes))
+            ((member kind (list "defglobal" "defconst" "defvar" "extern-c" "type"))
+             (collect-mod-body (cdr body)
+               (if (not (and (pairp (cdr f)) (pairp (cddr f))))
+                 (mod-fail m (cat "malformed " kind))
+                 (add-mod-name (decl-name (cadr f)) m reserved))
+               reserved dup-ok ltypes))
+            ((equal kind "newtype")
+             (collect-mod-body (cdr body)
+               (if (and (not (fx= (len f) 3)) (not (fx= (len f) 4)))
+                 (mod-fail m "malformed newtype")
+                 (let* ((nm (decl-name (cadr f)))
+                        (fok (or (fx= (len f) 3) (and (symbolp (nth 3 f)) (not (null (nth 3 f))))))
+                        (fld (if (fx= (len f) 3) "val" (decl-name (nth 3 f)))))
+                   (if (or (not fok) (fx= (len fld) 0))
+                     (mod-fail m "malformed newtype")
+                     (add-mod-name (cat nm "-with-" fld)
+                       (add-mod-name (cat nm "-" fld)
+                         (add-mod-name (cat nm "-p")
+                           (add-mod-name (cat "make-" nm) (add-mod-name nm m reserved) reserved)
+                           reserved) reserved) reserved))))
+               reserved dup-ok ltypes))
+            ((member kind (list "struct" "defstruct"))
+             (collect-mod-body (cdr body)
+               (if (not (pairp (cdr f)))
+                 (mod-fail m (cat "malformed " kind))
+                 (let* ((nm (decl-name (cadr f)))
+                        (m1 (add-mod-name (cat nm "-p") (add-mod-name (cat "make-" nm) (add-mod-name nm m reserved) reserved) reserved)))
+                   (add-mod-struct-fields (struct-fields (cddr f) (struct-ltypes (cadr f) ltypes)) nm m1 reserved)))
+               reserved dup-ok ltypes))
+            ((equal kind "data")
+             (collect-mod-body (cdr body)
+               (if (not (pairp (cdr f)))
+                 (mod-fail m "malformed data")
+                 (let* ((nm (decl-name (cadr f)))
+                        (m1 (add-mod-name (cat nm "-p") (add-mod-name nm m reserved) reserved)))
+                   (add-mod-data-vars (cddr f) m1 reserved)))
+               reserved dup-ok ltypes))
+            ((equal kind "trait")
+             (collect-mod-body (cdr body)
+               (if (not (pairp (cdr f)))
+                 (mod-fail m "malformed trait")
+                 (add-mod-trait-parts (cddr f) (add-mod-name (decl-name (cadr f)) m reserved) reserved))
+               reserved dup-ok ltypes))
+            (t (collect-mod-body (cdr body) (mod-fail m (cat "unexpected top-level form: " kind)) reserved dup-ok ltypes))))))))
 
-;; Index every (def ...) / (def- ...) full tail (ordered params, types, contracts, body) by symbol name.
-(def- collect-mod-defs ((body (list any)) (acc (map str any))) -> (pair bool (map str any))
-  (if (null body)
-    (cons t acc)
-    (let ((f (car body)))
-      (if (and (pairp f) (pairp (cdr f)) (pairp (cdr (cdr f)))
-               (or (equal (str (car f)) "def") (equal (str (car f)) "def-")))
-        (let ((nm (str (car (cdr f)))))
-          (if (has acc nm)
-            (cons nil acc)
-            (collect-mod-defs (cdr body) (put acc nm (cdr (cdr f))))))
-        (collect-mod-defs (cdr body) acc)))))
-
-;; Locate the (module ...) form inside parsed top-level forms.
-(def- load-mod-forms ((forms (list any))) -> ModInfo
-  (if (null forms)
-    (make-modinfo nil nil (map) (map))
-    (let ((f (car forms)))
-      (if (and (pairp f) (equal (str (car f)) "module") (pairp (cdr f)))
-        (let* ((body (cdr (cdr f)))
-               (dr (collect-mod-defs body (map))))
-          (make-modinfo (car dr) (collect-mod-exports body) (collect-mod-imports body (map)) (cdr dr)))
-        (load-mod-forms (cdr forms))))))
+;; Checked files consist of one named module; do not ignore declarations outside it.
+(def- load-mod-forms ((path str) (forms (list any))) -> ModInfo
+  (let ((f (if (null forms) nil (car forms))))
+    (if (and (pairp f) (proper-list? f) (symbolp (car f))
+             (equal (string-downcase (str (car f))) "module")
+             (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f)))
+             (null (cdr forms)))
+      (let ((m (collect-mod-body (cddr f)
+                 (make-modinfo t "" nil (map) (map) (map) (map) (map))
+                 (name-set (rc/reserved-builtins) (map)) (legacy-dups path) (collect-local-types (cddr f) (map)))))
+        (if (and (equal path "lib/browser/web_style.aln") (member "stylememo-with-zc" (modinfo-exports m)))
+          (mod-fail m "legacy duplicate exported: stylememo-with-zc") m))
+      (make-modinfo nil "missing or invalid module form (expected single named module)" nil (map) (map) (map) (map) (map)))))
 
 ;; Parse one Alien module file into ModInfo.
 (def- load-mod ((path str)) -> ModInfo (!fs-ro !try)
   (let ((raw (sh/read-file-or (mp/locate "." (mp/flat-path path)) "")))
     (if (fx= (len raw) 0)
-      (make-modinfo nil nil (map) (map))
-      (load-mod-forms (parse-lisp raw)))))
+      (make-modinfo nil "unreadable or empty module file" nil (map) (map) (map) (map) (map))
+      (let ((parsed (try-parse-lisp raw)))
+        (if (eq (at parsed 0) 'ok)
+          (load-mod-forms path (at parsed 1))
+          (make-modinfo nil "parse error" nil (map) (map) (map) (map) (map)))))))
 
 ;; Load and cache parsed ModInfo for path in cache map.
 (def- get-mod ((path str) (cache (map str ModInfo))) -> (pair ModInfo (map str ModInfo)) (!fs-ro !try)
@@ -134,14 +357,60 @@
     (let ((m (load-mod path)))
       (cons m (put cache path m)))))
 
+;; A pinned function declared with `def` or `defun` must still be exported.
+(def- pinned-def? ((m ModInfo) (name str)) -> bool
+  (and (modinfo-ok m) (has (modinfo-defs m) name)
+       (or (not (has (modinfo-public m) name)) (member name (modinfo-exports m)))))
+
+;; Exact shipped unsigned comparator, checked before the mirror expands it.
+(def- word-cmp-macro-ok? ((m ModInfo)) -> bool
+  (and (modinfo-ok m) (not (has (modinfo-defs m) "u>=")) (has (modinfo-macros m) "u>=")
+       (ast-eq? (get (modinfo-macros m) "u>=")
+         (parse-one "(defmacro u>= (a b) `(fx>= (fxxor ,a -1152921504606846976) (fxxor ,b -1152921504606846976)))"))))
+
+;; Only shipped macro names may appear in modules touched by the checker. This also reserves the builtin and
+;; qualified operator names that AST comparisons treat as literal, including during `--update`.
+(def- allowed-macros ((path str)) -> (list str)
+  (s/split-ws
+    (cond ((equal path "lib/browser/paint_fx.aln") "mx mn buf-bad? u>=")
+          ((equal path "lib/browser/glyph_atlas.aln") "glyph3x5-ro-bytes pat-row-m! fb-pk-m")
+          ((equal path "lib/browser/limits.aln") "lim-table")
+          ((equal path "lib/browser/layout.aln") "with-text-leaf")
+          ((equal path "lib/raster_scan.aln")
+           (cat "lut-chan mark-row-span! dep-floor cp-word blend-rbg blend-cp pack4! u64-fx unpack4! "
+                "paint-solid-ea-fast! dopq-blend1! dopq-semi1! lut-edge1! lin-lut-idx rad-idx-fast-c rad-idx-fast"))
+          (t ""))))
+
+;; Find the first macro name not on the module's allowlist, or nil if there is none.
+(def- unexpected-macros ((names (list str)) (allow (list str))) -> (list str)
+  (cond ((null names) nil)
+        ((member (car names) allow) (unexpected-macros (cdr names) allow))
+        (t names)))
+
+;; Reject unexpected macros, unqualified imports, builtin shadowing and duplicate declarations in pinned modules.
+(def- check-modules ((paths (list str)) (cache (map str ModInfo)) (fails i64)) -> i64 (!io !fs-ro !try)
+  (if (null paths) fails
+    (let* ((p (car paths)) (r (get-mod p cache)) (m (car r))
+           (unexpected (unexpected-macros (map-keys (modinfo-macros m)) (allowed-macros p))))
+      (cond
+        ((not (modinfo-ok m))
+         (print-err (cat "[FAIL] browser-render module drift: " (modinfo-err m) " in " p))
+         (check-modules (cdr paths) (cdr r) (fx+ fails 1)))
+        ((pairp unexpected)
+         (print-err (cat "[FAIL] browser-render macro drift: unexpected defmacro in " p ": " (car unexpected)))
+         (check-modules (cdr paths) (cdr r) (fx+ fails 1)))
+        ((and (equal p "lib/browser/paint_fx.aln") (not (word-cmp-macro-ok? m)))
+         (print-err "[FAIL] browser-render macro pin drift: lib/browser/paint_fx.aln::u>=")
+         (check-modules (cdr paths) (cdr r) (fx+ fails 1)))
+        (t (check-modules (cdr paths) (cdr r) fails))))))
+
 ;; Per-file bijective mirror-symbol -> expected exact production helper symbol map.
-;; Never conflates qualified imports with bare local symbols: every mirror helper name maps to the exact
-;; production symbol expected in that specific module, and bare mirror names are rejected in production ASTs.
-(def- file-helper-rules ((path str)) -> (map str str)
+;; The paint_fx division rewrite is only for the 56-kernel mirror, which pins that module's lim import.
+(def- file-helper-rules ((path str) (wide bool)) -> (map str str)
   (cond
     ((equal path "lib/browser/web_grid_table.aln")
      (put (put (put (put (map) "pos0" "ws/pos0") "min2" "ws/imin") "max2" "ws/imax") "fx/" "lim/lim-fxd"))
-    ((equal path "lib/browser/glyph_atlas.aln")
+    ((or (equal path "lib/browser/glyph_atlas.aln") (and wide (equal path "lib/browser/paint_fx.aln")))
      (put (map) "fx/" "lim/lim-fxd"))
     ((equal path "lib/browser/web_v15f.aln")
      (put (put (map) "clamp-px" "_cu/clampi") "div255-exact" "div255-go"))
@@ -162,12 +431,12 @@
        (if (has rules nm) (sym (get rules nm)) x)))
     (t x)))
 
-;; True iff none of the mirror helper names in ks are shadowed by a local def/def- in pdefs.
-(def- no-shadow-defs? ((ks (list str)) (pdefs (map str any))) -> bool
+;; True iff none of the mirror helper names in ks are shadowed by any local declaration in pnames.
+(def- no-shadow-defs? ((ks (list str)) (pnames (map str bool))) -> bool
   (cond
     ((null ks) t)
-    ((has pdefs (car ks)) nil)
-    (t (no-shadow-defs? (cdr ks) pdefs))))
+    ((has pnames (car ks)) nil)
+    (t (no-shadow-defs? (cdr ks) pnames))))
 
 ;; 21 direct 1-to-1 full-definition mirrored (prod-path prod-fn rm-fn) pairs.
 (def- direct-mirror-specs () -> (list (list str))
@@ -338,6 +607,89 @@
     (list "lib/browser/limits.aln" "lim-b-at"
       "(((s str) (i i64)) -> i64 (if (fx< (len s) 0) (lim-b-at s i) (byte s i)))")))
 
+;; ---- The 14 kernels of the 56-export mirror over counter words, rule caps, gradient ramps and IPv4 octets ----
+
+;; 4 more direct 1-to-1 full-definition mirrored (prod-path prod-fn rm-fn) pairs.
+(def- word-mirror-specs () -> (list (list str))
+  (list
+    (list "lib/browser/web_v13.aln" "rules-collect-go-arg" "aux-step")
+    (list "lib/browser/paint_fx.aln" "cap-off" "cap-off")
+    (list "lib/browser/paint_fx.aln" "mul-div-u8" "mul-div-u8")
+    (list "lib/browser/sec_url.aln" "ipv4-private?" "ipv4-private?")))
+
+;; 10 more compound/sub-AST kernel full-definition pins inside lib/browser/render_math.aln.
+(def- word-compound-pins () -> (list (list str))
+  (list
+    (list "ctr-pack" "(((own i64) (v i64)) -> i64 (fx+ v (fxor (fxshl own 33) 4294967296)))")
+    (list "ctr-own" "(((w i64)) -> i64 (fxshr w 33))")
+    (list "ctr-val" "(((w i64)) -> i64 (fx- (fxand w 8589934591) 4294967296))")
+    (list "ctr-set" "(((w i64) (cur i64) (nv i64)) -> i64 (fx+ (fx- w cur) nv))")
+    (list "aux-cnt" "(((cc i64)) -> i64 (fxand cc 65535))")
+    (list "aux-full?" "(((cc i64)) -> bool (fx> (fxand cc 4194304) 0))")
+    (list "vars-full?" "(((cc i64)) -> bool (fx> (fxand cc 2147483648) 0))")
+    (list "mul-div-go"
+      (cat "(((dc i64) (num i64) (den i64) (i i64) (q i64) (r i64)) -> i64 (requires (>= i -1)) (decreases (+ i 1)) "
+           "(if (< i 0) q (let* ((s (fx- den r)) (c1? (fx>= (fxxor r -1152921504606846976) (fxxor s "
+           "-1152921504606846976))) (r1 (if c1? (fx- r s) (fx+ r r))) (a (if (fx= (fxand (fxshr dc i) 1) 0) 0 num)) "
+           "(u (fx- den a)) (c2? (fx>= (fxxor r1 -1152921504606846976) (fxxor u -1152921504606846976)))) (mul-div-go "
+           "dc num den (- i 1) (fx+ (fx+ q q) (fx+ (if c1? 1 0) (if c2? 1 0))) (if c2? (fx- r1 u) (fx+ r1 a))))))"))
+    (list "v4-push" "(((acc i64) (cur i64)) -> i64 (fx+ (fxshl acc 8) cur))")
+    (list "v4-done" "(((a i64)) -> i64 (cond ((fx= (fxshr a 32) 1) (fxand a 4294967295)) (t -1)))")))
+
+;; Exact pins for counter and rule arithmetic roots kept outside the transitive closure of string and CSS code.
+;; These shipped definitions are pinned even before the mirror has the word kernels.
+(def- word-arithmetic-pins () -> (list (list str))
+  (list
+    (list "lib/browser/web_v13.aln" "ctr-op"
+      (cat "(((nm str) (id i64) (s CtrSt) (own i64) (v i64) (k i64) (inc (list (pair str i64)))) -> CtrSt (let* ((cm "
+           "(ka (ka s))) (log (kd (ka s))) (out (kd s)) (es (get-or cm nm nil)) (e (ctr-top es))) (if (or (null es) "
+           "(and (fx= k 0) (not (fx= own (fxshr (ka e) 33))))) (cons (cons (put cm nm (cons (cons (fx+ v (fxor (fxshl "
+           "own 33) 4294967296)) id) es)) (cons (cons nm own) log)) out) (let* ((cur (ctr-val e)) (id0 (kd e)) (sum "
+           "(fx+ cur v)) (sum? (and (fx> id0 0) (not (fx= (if (fx= k 1) v k) 0))))) (cons (cons (put cm nm (cons "
+           "(cons (fx+ (fx- (ka e) cur) (cond ((not (fx= k 1)) v) ((and (fx<= sum 2147483647) (fx>= sum -2147483648)) "
+           "sum) (t cur))) (cond ((fx= k 0) id) ((and sum? (fx= k 2)) -1) (t id0))) (tl es))) log) (if sum? (ctr-sum "
+           "out id0 (cond ((fx= k 1) (fx- (fx- 0 sum) v)) ((fx= (op-val nm inc 0) 0) (fx+ (ctr-start out id0) v)) (t "
+           "(fx- v cur)))) out))))))"))
+    (list "lib/browser/web_v13.aln" "collect-one"
+      (cat "(((r css/CssRule) (pnm str) (af i64) (cc i64)) -> (pair i64 (pair str str)) (let* ((e0 (fxand cc 65535)) "
+           "(sel (css/cssrule-selector r)) (ds (css/cssrule-decls r)) (bs (if (fx< e0 64) (strip-pseudo-suffix sel "
+           "pnm) \"\"))) (if (fx> (len bs) 0) (collect-one-then bs ds e0) (let* ((fbs (if (fx> (fxand af 1) 0) "
+           "(strip-pseudo-suffix sel \"first-letter\") \"\")) (fl? (fx> (len fbs) 0)) (as (if (or fl? (and (fx> af 0) "
+           "(fx> (len sel) 0) (not (css/css-has-pseudo-elem? sel)))) (ser-decls (strbuf-new 64) ds (if fl? 0 af)) "
+           "\"\")) (k (cond ((fx= (len as) 0) 0) ((fx> (len (ser-decls (strbuf-new 64) ds (if fl? 0 (fxand af 7)))) "
+           "0) (if (fx> (fxand cc 4194304) 0) 0 65536)) (t (if (fx> (fxand cc 2147483648) 0) 0 8388608))))) (cons k "
+           "(cons (cat (bytes-byte (if fl? 1 2)) (if fl? fbs sel)) as))))))"))))
+
+;; Exact pins for the remaining three compound production functions in the 56-kernel mirror.
+(def- word-def-pins () -> (list (list str))
+  (list
+    (list "lib/browser/web_v13.aln" "ctr-val"
+      "(((e (pair i64 i64))) -> i64 (fx- (fxand (ka e) 8589934591) 4294967296))")
+    (list "lib/browser/paint_fx.aln" "mul-div-go"
+      (cat "(((dc i64) (num i64) (den i64) (i i64) (q i64) (r i64)) -> i64 (if (fx< i 0) q (let* ((s (fx- den r)) "
+           "(c1? (u>= r s)) (r1 (if c1? (fx- r s) (fx+ r r))) (a (if (fx= (fxand (fxshr dc i) 1) 0) 0 num)) (u (fx- "
+           "den a)) (c2? (u>= r1 u))) (mul-div-go dc num den (fx- i 1) (fx+ (fx+ q q) (fx+ (if c1? 1 0) (if c2? 1 "
+           "0))) (if c2? (fx- r1 u) (fx+ r1 a))))))"))
+    (list "lib/browser/sec_url.aln" "parse-v4"
+      (cat "(((s str) (i i64) (n i64) (cur i64) (acc i64)) -> i64 (let ((b (if (fx< i n) (lim/lim-b-at s i) 46))) "
+           "(cond ((fx= b 46) (let ((a (fx+ (fxshl acc 8) cur))) (cond ((fx< cur 0) -1) ((fx< i n) (if (fx> a "
+           "4294967295) -1 (parse-v4 s (fx+ i 1) n -1 a))) ((fx= (fxshr a 32) 1) (fxand a 4294967295)) (t -1)))) ((or "
+           "(not (_cu/digit? b)) (fx= cur 0)) -1) (t (let ((v (fx+ (fx* (_cu/imax cur 0) 10) (fx- b 48)))) (if (fx> v "
+           "255) -1 (parse-v4 s (fx+ i 1) n v acc)))))))"))))
+
+;; 3 more resolved-import pins.
+(def- word-import-pins () -> (list (list str))
+  (list
+    (list "lib/browser/paint_fx.aln" "lim" "browser.limits")
+    (list "lib/browser/sec_url.aln" "lim" "browser.limits")
+    (list "lib/browser/sec_url.aln" "_cu" "common_util")))
+
+;; 1 more exact transitive helper full-definition pin.
+(def- word-helper-pins () -> (list (list str))
+  (list
+    (list "lib/common_util.aln" "imax"
+      "(((a i64) (b i64)) -> i64 (if (fx> a b) a b))")))
+
 ;; Build a unique membership map of all pinned render_math.aln kernel names (direct + compound), flagging duplicates.
 (def- pinned-rm-set ((direct (list (list str))) (comp (list (list str))) (acc (map str bool)) (ok bool))
                     -> (pair bool (map str bool))
@@ -383,9 +735,9 @@
           (print-err (cat "[FAIL] browser-render " kind " set mismatch in render_math.aln: " nm))
           (check-subset-bool2 kind (cdr xs) a b (fx+ fails 1)))))))
 
-;; Verify strict closed-world 42-export bijection on lib/browser/render_math.aln:
-;; strict export uniqueness + exact bidirectional set equality (unique_exports == unique_defs == unique_pinned_kernels == 42).
-(def- check-rm-bijection ((rm ModInfo) (direct (list (list str))) (comp (list (list str)))) -> i64 !io
+;; Verify strict closed-world bijection with `want` exports on lib/browser/render_math.aln:
+;; strict export uniqueness + exact bidirectional set equality (unique_exports == unique_defs == unique_pinned_kernels == want).
+(def- check-rm-bijection ((rm ModInfo) (direct (list (list str))) (comp (list (list str))) (want i64)) -> i64 !io
   (let* ((exps (modinfo-exports rm))
          (rm-defs (modinfo-defs rm))
          (pr (pinned-rm-set direct comp (map) t))
@@ -393,14 +745,19 @@
          (pinned (cdr pr))
          (er (build-unique-exports exps (map) 0))
          (exp-set (cdr er))
-         (f0 (if (and (modinfo-ok rm) pin-ok (fx= (len exps) 42) (fx= (len exp-set) 42)
-                      (fx= (len rm-defs) 42) (fx= (len pinned) 42))
+         (f0 (if (and (modinfo-ok rm) (fx= (len (modinfo-macros rm)) 0) (fx= (len (modinfo-imports rm)) 0)
+                      pin-ok (fx= (len exps) want) (fx= (len exp-set) want)
+                      (fx= (len rm-defs) want) (fx= (len (modinfo-public rm)) want)
+                      (fx= (len (modinfo-names rm)) want) (fx= (len pinned) want))
                (car er)
                (progn
-                 (print-err (cat "[FAIL] render_math.aln closed-world mismatch (ok=" (str (modinfo-ok rm))
-                                 " pin-ok=" (str pin-ok) " exports=" (str (len exps))
+                 (print-err (cat "[FAIL] browser-render render_math.aln closed-world drift (ok=" (str (modinfo-ok rm))
+                                 " err=" (modinfo-err rm) " pin-ok=" (str pin-ok) " exports=" (str (len exps))
                                  " unique-exports=" (str (len exp-set)) " defs=" (str (len rm-defs))
-                                 " pinned=" (str (len pinned)) ", expected 42/42/42/42)"))
+                                 " names=" (str (len (modinfo-names rm)))
+                                 " pinned=" (str (len pinned)) " macros=" (str (len (modinfo-macros rm)))
+                                 " imports=" (str (len (modinfo-imports rm)))
+                                 ", expected " (str want) " of each and no macros/imports)"))
                  (fx+ (car er) 1))))
          (f1 (check-subset2 "export" exps rm-defs pinned f0))
          (f2 (check-subset-bool2 "def" (map-keys rm-defs) exp-set pinned f1)))
@@ -408,24 +765,24 @@
 
 ;; Verify all 21 direct 1-to-1 full-definition (ordered params, types, contracts, body) AST mirror pairs
 ;; with strict per-file qualified helper verification and local shadowing rejection.
-(def- check-direct-mirrors ((specs (list (list str))) (rm-defs (map str any))
+(def- check-direct-mirrors ((specs (list (list str))) (rm-defs (map str any)) (wide bool)
                             (cache (map str ModInfo)) (fails i64)) -> (pair i64 (map str ModInfo))
                            (!io !fs-ro !try)
   (if (null specs)
     (cons fails cache)
     (let* ((sp (car specs)) (p (nth 0 sp)) (pf (nth 1 sp)) (rf (nth 2 sp))
            (r (get-mod p cache)) (m (car r)) (c1 (cdr r)) (pdefs (modinfo-defs m))
-           (rules (file-helper-rules p))
-           (no-shadow (no-shadow-defs? (map-keys rules) pdefs))
-           (ok (and (modinfo-ok m) no-shadow (has pdefs pf) (has rm-defs rf)
+           (rules (file-helper-rules p wide))
+           (no-shadow (no-shadow-defs? (map-keys rules) (modinfo-names m)))
+           (ok (and (pinned-def? m pf) no-shadow (has rm-defs rf)
                     (ast-eq? (get pdefs pf) (subst-ast (get rm-defs rf) rules)))))
       (if ok
-        (check-direct-mirrors (cdr specs) rm-defs c1 fails)
+        (check-direct-mirrors (cdr specs) rm-defs wide c1 fails)
         (progn
           (print-err (cat "[FAIL] browser-render direct full-def pin drift: " p "::" pf
                           " != lib/browser/render_math.aln::" rf
                           (if no-shadow "" " (shadowing local helper def)")))
-          (check-direct-mirrors (cdr specs) rm-defs c1 (fx+ fails 1)))))))
+          (check-direct-mirrors (cdr specs) rm-defs wide c1 (fx+ fails 1)))))))
 
 ;; Verify all 21 compound/sub-AST kernel full definitions inside lib/browser/render_math.aln.
 (def- check-rm-compound-pins ((pins (list (list str))) (rm-defs (map str any)) (fails i64)) -> i64 !io
@@ -446,7 +803,7 @@
     (cons fails cache)
     (let* ((sp (car pins)) (p (nth 0 sp)) (pf (nth 1 sp)) (want (parse-one (nth 2 sp)))
            (r (get-mod p cache)) (m (car r)) (c1 (cdr r)) (pdefs (modinfo-defs m))
-           (ok (and (modinfo-ok m) (has pdefs pf) (ast-eq? (get pdefs pf) want))))
+           (ok (and (pinned-def? m pf) (ast-eq? (get pdefs pf) want))))
       (if ok
         (check-def-pins kind (cdr pins) c1 fails)
         (progn
@@ -490,7 +847,7 @@
          (r6 (get-mod "lib/browser/glyph_atlas.aln" c5)) (mga (car r6)) (c6 (cdr r6))
          ;; 1) web_v17.aln::eval-atom-num
          (d-ean (if (has (modinfo-defs m17) "eval-atom-num") (get (modinfo-defs m17) "eval-atom-num") nil))
-         (ok-ean (and (modinfo-ok m17) (not (null d-ean)) (has rm-defs "pn17-pos")
+         (ok-ean (and (pinned-def? m17 "eval-atom-num") (has rm-defs "pn17-pos")
                       (ast-eq? (def-sig d-ean)
                         (parse-one "(((s str) (i0 i64) (n i64) (ctx i64-vec) (plain? bool) (min-px i64) (max-px i64)) -> i64)"))
                       (ast-contains? (def-body d-ean) (list (sym "u0") (def-body (get rm-defs "pn17-pos"))))))
@@ -502,7 +859,9 @@
                            "(ry0 (fxshr (q4c (lay/rectq4-y rc)) 4)) "
                            "(rx1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4)) "
                            "(ry1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))")))
-         (ok-bbr (and (modinfo-ok mfx) (not (null d-bbr))
+         (ok-bbr (and (pinned-def? mfx "blit-bitmap-raw!")
+                      (equal (get-or (modinfo-imports mfx) "lay" "") "browser.layout")
+                      (equal (get-or (modinfo-imports mfx) "r" "") "raster_scan")
                       (ast-eq? (def-sig d-bbr)
                         (parse-one "(((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (rc lay/RectQ4) (src u8-vec) (sw i64) (sh i64)) -> !u8-vec)"))
                       (pairp b-bbr) (equal (str (car b-bbr)) "let*") (pairp (cdr b-bbr))
@@ -549,7 +908,7 @@
                            "(if (fx= (u8-vec-len cbot) cap-need) "
                            "(u8-vec-blit-2d b2 off stride cbot (fx* (fx- bot-y0 bot-start0) row-bytes) row-bytes row-bytes (fx- ay1 bot-y0)) "
                            "(blit-cap-range! b2 off stride row-bytes bot-y0 ay1 y0 y1 nil caps))) b2)")))
-         (ok-bbt (and (modinfo-ok mpb) (not (null d-bbt)) (not (null want-bbt-binds))
+         (ok-bbt (and (pinned-def? mpb "blit-band-template!") (not (null want-bbt-binds))
                       (ast-eq? (def-sig d-bbt)
                         (parse-one "(((buf !u8-vec) (w i64) (cy0 i64) (cy1 i64) (y0 i64) (y1 i64) (tpl BandTemplate)) -> !u8-vec)"))
                       (pairp b-bbt) (equal (str (car b-bbt)) "let*")
@@ -591,12 +950,59 @@
                 (has (modinfo-defs m17) "scan-num-go") (has rm-defs "num-fv-next") (has rm-defs "num-sc-next")
                 (ast-contains? (def-body (get (modinfo-defs m17) "scan-num-go")) (def-body (get rm-defs "num-fv-next")))
                 (ast-contains? (def-body (get (modinfo-defs m17) "scan-num-go"))
-                  (subst-ast (def-body (get rm-defs "num-sc-next")) (file-helper-rules "lib/browser/web_v17.aln")))))
+                  (subst-ast (def-body (get rm-defs "num-sc-next")) (file-helper-rules "lib/browser/web_v17.aln" nil)))))
          (f1 (if ok-ean fails (progn (print-err "[FAIL] browser-render structured pin drift: lib/browser/web_v17.aln::eval-atom-num") (fx+ fails 1))))
          (f2 (if ok-bbr f1 (progn (print-err "[FAIL] browser-render structured pin drift: lib/browser/paint_fx.aln::blit-bitmap-raw!") (fx+ f1 1))))
          (f3 (if ok-bbt f2 (progn (print-err "[FAIL] browser-render structured guard-chain drift: lib/browser/paint_band.aln::blit-band-template!") (fx+ f2 1))))
          (f4 (if ok-cross f3 (progn (print-err "[FAIL] browser-render sub-expression cross-check drift") (fx+ f3 1)))))
     (cons f4 c6)))
+
+;; Replace every symbol named in rules by its form.
+(def- bind-ast ((x any) (rules (map str any))) -> any
+  (cond
+    ((pairp x) (cons (bind-ast (car x) rules) (bind-ast (cdr x) rules)))
+    ((and (symbolp x) (has rules (str x))) (get rules (str x)))
+    (t x)))
+
+;; Shipped paint_fx.aln::mul-div-go as the mirror spells it: the `u>=` macro written out and generic operators on the counter.
+(def- mirror-loop ((x any)) -> any
+  (cond
+    ((not (pairp x)) x)
+    ((ast-eq? x (parse-one "(fx< i 0)")) (parse-one "(< i 0)"))
+    ((ast-eq? x (parse-one "(fx- i 1)")) (parse-one "(- i 1)"))
+    ((and (symbolp (car x)) (equal (str (car x)) "u>="))
+     (bind-ast (parse-one "(fx>= (fxxor a -1152921504606846976) (fxxor b -1152921504606846976))")
+       (put (put (map) "a" (nth 1 x)) "b" (nth 2 x))))
+    (t (cons (mirror-loop (car x)) (mirror-loop (cdr x))))))
+
+;; True iff the body of shipped `pf` contains the body of kernel `rf` with its parameters bound by rules.
+(def- body-within? ((pdefs (map str any)) (pf str) (rm-defs (map str any)) (rf str) (rules (map str any))) -> bool
+  (and (has pdefs pf) (has rm-defs rf)
+       (ast-contains? (def-body (get pdefs pf)) (bind-ast (def-body (get rm-defs rf)) rules))))
+
+;; Couple the partial kernels over counter words, rule caps, long division and IPv4 octets to their shipped functions.
+(def- check-word-kernels ((rm-defs (map str any)) (cache (map str ModInfo)) (fails i64)) -> (pair i64 (map str ModInfo)) (!io !fs-ro !try)
+  (let* ((r1 (get-mod "lib/browser/web_v13.aln" cache)) (r2 (get-mod "lib/browser/paint_fx.aln" (cdr r1)))
+         (r3 (get-mod "lib/browser/sec_url.aln" (cdr r2)))
+         (v13 (modinfo-defs (car r1))) (fx (modinfo-defs (car r2))) (url (modinfo-defs (car r3)))
+         (word (put (map) "w" (parse-one "(ka e)")))
+         (new-value (parse-one "(cond ((not (fx= k 1)) v) ((and (fx<= sum 2147483647) (fx>= sum -2147483648)) sum) (t cur))"))
+         (ok (and (body-within? v13 "ctr-op" rm-defs "ctr-pack" (map))
+                  (body-within? v13 "ctr-op" rm-defs "ctr-own" word)
+                  (body-within? v13 "ctr-op" rm-defs "ctr-set" (put word "nv" new-value))
+                  (body-within? v13 "ctr-val" rm-defs "ctr-val" word)
+                  (body-within? v13 "collect-one" rm-defs "aux-cnt" (map))
+                  (body-within? v13 "collect-one" rm-defs "aux-full?" (map))
+                  (body-within? v13 "collect-one" rm-defs "vars-full?" (map))
+                  (word-cmp-macro-ok? (car r2)) (has fx "mul-div-go") (has rm-defs "mul-div-go")
+                  (ast-eq? (def-sig (get fx "mul-div-go")) (def-sig (get rm-defs "mul-div-go")))
+                  (ast-eq? (mirror-loop (def-body (get fx "mul-div-go"))) (def-body (get rm-defs "mul-div-go")))
+                  (body-within? url "parse-v4" rm-defs "v4-push" (map))
+                  (has rm-defs "v4-done")
+                  (ast-contains? (def-body (get url "parse-v4"))
+                    (append (parse-one "(cond ((fx< cur 0) -1) ((fx< i n) (if (fx> a 4294967295) -1 (parse-v4 s (fx+ i 1) n -1 a))))")
+                      (cdr (def-body (get rm-defs "v4-done"))))))))
+    (cons (if ok fails (progn (print-err "[FAIL] browser-render word-kernel cross-check drift") (fx+ fails 1))) (cdr r3))))
 
 ;; Locate build/alien-lean in cwd or on PATH (for isolated snapshot directories).
 (def- find-alien-lean () -> str (!exec !fs-ro)
@@ -627,12 +1033,59 @@
               (update (progn (print-err (cat "[FAIL] cannot write " target)) 1))
               (t (progn (print-err (cat "[FAIL] " target " drifted from lib/browser/render_math.aln (rerun with --update)")) 1)))))))))
 
+;; Collect all lowercased non-null symbols appearing anywhere in AST x.
+(def- ast-syms ((x any) (acc (map str bool))) -> (map str bool)
+  (cond
+    ((pairp x) (ast-syms (cdr x) (ast-syms (car x) acc)))
+    ((and (symbolp x) (not (null x))) (put acc (string-downcase (str x)) t))
+    (t acc)))
+
+;; Extract (path . fn-name) pairs from a spec list onto acc.
+(def- spec-pairs ((specs (list (list str))) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null specs) acc
+    (spec-pairs (cdr specs) (cons (cons (nth 0 (car specs)) (nth 1 (car specs))) acc))))
+
+;; Verify every qualified symbol `alias/sym` in syms whose alias resolves to a pinned module has `sym` itself
+;; defined and explicitly listed in that target module's `(export ...)` form (not merely its parent struct).
+(def- check-qual-syms ((p str) (pf str) (imps (map str str)) (syms (list str)) (pin-set (map str bool))
+                       (cache (map str ModInfo)) (fails i64)) -> (pair i64 (map str ModInfo)) (!io !fs-ro !try)
+  (if (null syms) (cons fails cache)
+    (let* ((nm (car syms)) (i (string-find nm "/" 0)))
+      (if (or (fx<= i 0) (fx= (fx+ i 1) (len nm)))
+        (check-qual-syms p pf imps (cdr syms) pin-set cache fails)
+        (let ((al (sub nm 0 i)) (tsym (sub nm (fx+ i 1) (len nm))))
+          (if (not (has imps al))
+            (check-qual-syms p pf imps (cdr syms) pin-set cache fails)
+            (let ((tpath (cat "lib/" (s/replace-all (get imps al) "." "/") ".aln")))
+              (if (not (has pin-set tpath))
+                (check-qual-syms p pf imps (cdr syms) pin-set cache fails)
+                (let* ((r (get-mod tpath cache)) (tm (car r)) (c1 (cdr r))
+                       (ok (and (modinfo-ok tm) (has (modinfo-names tm) tsym) (member tsym (modinfo-exports tm)))))
+                  (if ok
+                    (check-qual-syms p pf imps (cdr syms) pin-set c1 fails)
+                    (progn
+                      (print-err (cat "[FAIL] browser-render qualified export drift: " p "::" pf
+                                      " references unexported " tpath "::" tsym))
+                      (check-qual-syms p pf imps (cdr syms) pin-set c1 (fx+ fails 1)))))))))))))
+
+;; Check every qualified reference inside every pinned function body against its target pinned module's exports.
+(def- check-qual-exports ((items (list (pair str str))) (pin-set (map str bool))
+                          (cache (map str ModInfo)) (fails i64)) -> (pair i64 (map str ModInfo)) (!io !fs-ro !try)
+  (if (null items) (cons fails cache)
+    (let* ((it (car items)) (p (car it)) (pf (cdr it))
+           (r (get-mod p cache)) (m (car r)) (c1 (cdr r)))
+      (if (and (modinfo-ok m) (has (modinfo-defs m) pf))
+        (let ((r2 (check-qual-syms p pf (modinfo-imports m) (map-keys (ast-syms (get (modinfo-defs m) pf) (map)))
+                    pin-set c1 fails)))
+          (check-qual-exports (cdr items) pin-set (cdr r2) (car r2)))
+        (check-qual-exports (cdr items) pin-set c1 fails)))))
+
 ;; Print each closure complaint and count it.
 (def- report-closure ((found (list str)) (fails i64)) -> i64 !io
   (if (null found) fails
     (progn (print-err (cat "[FAIL] browser-render " (car found))) (report-closure (cdr found) (fx+ fails 1)))))
 
-;; Entry point: verify 42-export closed-world bijection, 35 production pins, 7 import + 5 transitive pins, and extraction.
+;; Entry point: verify the closed-world bijection, production, import and transitive pins of the 42- or 56-export mirror, and extraction.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (update (equal args (list "--update")))
@@ -645,18 +1098,38 @@
       (t
        (let* ((rm (load-mod "lib/browser/render_math.aln"))
               (rm-defs (modinfo-defs rm))
-              (direct (direct-mirror-specs))
-              (comp (rm-compound-pins))
-              (f0 (check-rm-bijection rm direct comp))
-              (r1 (check-direct-mirrors direct rm-defs (map) f0))
+              (wide (fx= (len (modinfo-exports rm)) 56))
+              (more (lambda ((base (list (list str))) (extra (list (list str)))) -> (list (list str)) (if wide (append base extra) base)))
+              (direct (funcall more (direct-mirror-specs) (word-mirror-specs)))
+              (comp (funcall more (rm-compound-pins) (word-compound-pins)))
+              (defs-all (funcall more (exact-def-pins) (word-def-pins)))
+              (helpers-all (funcall more (transitive-helper-pins) (word-helper-pins)))
+              (pinned-fns
+                (spec-pairs direct
+                  (spec-pairs (word-arithmetic-pins)
+                    (spec-pairs defs-all
+                      (spec-pairs helpers-all
+                        (list (cons "lib/browser/web_v17.aln" "eval-atom-num")
+                              (cons "lib/browser/paint_fx.aln" "blit-bitmap-raw!")
+                              (cons "lib/browser/paint_band.aln" "blit-band-template!")))))))
+              (pin-files (rc/pin-files))
+              (f0 (check-rm-bijection rm direct comp (if wide 56 42)))
+              (r1 (check-direct-mirrors direct rm-defs wide (map) f0))
               (f2 (check-rm-compound-pins comp rm-defs (car r1)))
-              (r3 (check-def-pins "compound" (exact-def-pins) (cdr r1) f2))
-              (r4 (check-import-pins (import-pins) (cdr r3) (car r3)))
-              (r5 (check-def-pins "transitive helper" (transitive-helper-pins) (cdr r4) (car r4)))
+              (r2 (check-def-pins "word arithmetic" (word-arithmetic-pins) (cdr r1) f2))
+              (r3 (check-def-pins "compound" defs-all (cdr r2) (car r2)))
+              (r4 (check-import-pins (funcall more (import-pins) (word-import-pins)) (cdr r3) (car r3)))
+              (r5 (check-def-pins "transitive helper" helpers-all (cdr r4) (car r4)))
               (r6 (check-structured-pins rm-defs (cdr r5) (car r5)))
-              (f7 (report-closure (if update nil (rc/drift ".")) (fx+ (car r6) (check-lean-extract lean-bin update)))))
-         (if (fx= f7 0)
+              (r7 (if wide (check-word-kernels rm-defs (cdr r6) (car r6)) r6))
+              (r8 (check-qual-exports pinned-fns (name-set pin-files (map)) (cdr r7) (car r7)))
+              (f8 (check-modules pin-files (cdr r8) (car r8)))
+              (f9 (report-closure (if update nil (rc/drift ".")) f8)))
+         (if (and (fx= f9 0) (fx= (check-lean-extract lean-bin update) 0))
            (progn
-             (print "[PASS] browser-render-math: 42/42 mirrored kernels (21 direct + 21 compound), 35/35 production pins (10 files), 7/7 imports + 5/5 transitive helpers (common_util, limits), and BrowserRenderMathExtracted.lean byte-exact")
+             (print (cat "[PASS] browser-render-math: "
+                         (if wide "56/56 mirrored kernels (25 direct + 31 compound), 44/44 production pins (12 files), 10/10 imports + 6/6"
+                           "42/42 mirrored kernels (21 direct + 21 compound), 35/35 production pins (10 files), 7/7 imports + 5/5")
+                         " transitive helpers (common_util, limits), and BrowserRenderMathExtracted.lean byte-exact"))
              0)
            1))))))

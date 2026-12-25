@@ -14,22 +14,22 @@
   (import sh :as sh)
   (import str :as s)
   (import crypto :as crypto)
-  (export drift pin-count)
+  (export drift pin-count pin-files reserved-builtins)
 
   ;; A definition with the name it is pinned by: a struct or data type also owns its constructors and accessors.
   (type Entry (pair str any))
-  ;; Definitions of one library file by every name that means them, and its import aliases.
-  (struct Source (forms (map str Entry)) (imports (map str str)))
+  ;; Definitions of one library file by every name that means them, its import aliases, exports, local types, and any module error.
+  (struct Source (forms (map str Entry)) (imports (map str str)) (exports (map str bool)) (types (map str bool)) (err str))
 
-  ;; A name used in a file: the file and name it means, and whether something must define it there. A name that the same
-  ;; form also binds need not be defined.
-  (type Ref (tuple str str bool))
+  ;; A name used in a file: the file and name it means, whether something must define it there, whether to follow
+  ;; its callees, and whether it arrived as a qualified `alias/name` reference (requiring `name` to be exported).
+  (type Ref (tuple str str bool bool bool))
 
-  ;; Shipped functions that the mirror repeats in whole or in part, by file.
+  ;; Shipped roots for both mirrors, regardless of the candidate's kernel count.
   (def- roots () -> (list (pair str str))
     (list
       (cons "lib/browser/paint_fx.aln"
-            "q4c q4-end clamp-px blit-bitmap-raw!")
+            "q4c q4-end clamp-px blit-bitmap-raw! cap-off mul-div-go mul-div-u8")
       (cons "lib/browser/web_style.aln"
             "pos0 imin imax")
       (cons "lib/browser/web_grid_table.aln"
@@ -47,7 +47,18 @@
       (cons "lib/browser/web_v18.aln"
             "lerp-ch div255-fast sample-stops-go")
       (cons "lib/browser/paint_band.aln"
-            "blit-band-template!")))
+            "blit-band-template!")
+      (cons "lib/browser/web_v13.aln"
+            "ctr-top ctr-val rules-collect-go-arg kd tl")
+      (cons "lib/browser/sec_url.aln"
+            "ipv4-private? parse-v4")))
+
+  ;; Word-arithmetic roots pinned by exact definition digest without pulling their external string and CSS callees
+  ;; into the transitive closure. Their arithmetic helpers (`ka`, `kd`, `hd`, `tl`, `ctr-top`, `ctr-val`) are pinned above.
+  (def- shallow-roots () -> (list (pair str str))
+    (list
+      (cons "lib/browser/web_v13.aln"
+            "ctr-op collect-one")))
 
   ;; File, name and digest of every definition reached from the roots, the roots included.
   (def- pins () -> (list (vec str))
@@ -71,14 +82,20 @@
       (vec "lib/browser/paint_fx.aln" "blit-bitmap-rows!" "cc859593f75e2c1a5b0586de99c0cc6eff21958f7c8f5f7ae6687bc59d5a3c5a")
       (vec "lib/browser/paint_fx.aln" "blit-row!" "ca2a04ae5848d33574cb7acf2f745c218ea2cfb157e0c551ee07ccbcfab57199")
       (vec "lib/browser/paint_fx.aln" "buf-bad?" "b0f03284ab4862ee22880d68ae3b0a058ecc28721795078c3830e4040de0dedb")
+      (vec "lib/browser/paint_fx.aln" "cap-off" "8729e1f6597d47593fc27125cb207f0e93d0368ad529a42ef9d5516243ff9435")
       (vec "lib/browser/paint_fx.aln" "clamp-px" "627e8af3491c5ca67c06a64e17793ee483c8df2eded37dc758980ecaea55ecfe")
       (vec "lib/browser/paint_fx.aln" "mn" "582d64046b8c62157d6851c10393668651da5597d878b6cc8320720997f28110")
+      (vec "lib/browser/paint_fx.aln" "mul-div-go" "f0b6cc3698c1677681ea05a73f2312f82ac394a0c700de99f03512277eb8faca")
+      (vec "lib/browser/paint_fx.aln" "mul-div-u8" "101e7cfaacea7a439c9337b2a440f50d13e0ffd5175d050be39922063ae45981")
       (vec "lib/browser/paint_fx.aln" "mx" "b726627cc274227836d1171a8b4a80b26981a7679f25d24f4e4b87a82d7e04ac")
       (vec "lib/browser/paint_fx.aln" "over1" "ed37395a64f66c77ed6dbbf3e0a052d512993bf5091cea33df206979e4374759")
       (vec "lib/browser/paint_fx.aln" "q4-end" "5433c35c82bb3bd7f6ce9b118d6b403347c1a69b6ac82b6394e0841c2b9f6da1")
       (vec "lib/browser/paint_fx.aln" "q4c" "25355ad1465395b312e6abb9592773a4c58bab59cb3163ef552fb2ec50d01286")
       (vec "lib/browser/paint_fx.aln" "swar1" "e60f0ad07dcc77a38854143a5272261cc42c64e73e23782d149e4cb61f9f893b")
+      (vec "lib/browser/paint_fx.aln" "u>=" "7cc03a85eb7eae3548bfd3b329723866c54df84e8eccadf7af608f73dc9bab9e")
       (vec "lib/browser/render_rich.aln" "lerp-chan" "d2409eda34207d79b450d6ade4ffcfeccfb959d99b9ade59fb27221f095bc475")
+      (vec "lib/browser/sec_url.aln" "ipv4-private?" "9dc4d6fac5c3dd634e0f843e6331e073ef62371f2dbb08f44fb9ce22aae0a114")
+      (vec "lib/browser/sec_url.aln" "parse-v4" "9e538b272367cd129ea7a5a72dab9629c2e577de8dfac989bbf3e19a1cdb397f")
       (vec "lib/browser/web_grid_table.aln" "add-box" "df7dc0125cac07e6a0e36a6b62bc3c3f42a4e1a79ac7adf7ebc2b6142b616d57")
       (vec "lib/browser/web_grid_table.aln" "adj-box" "0f22d86cb99bef79b3569370ebadba0907496fcf4955b0e5b44868a8bde92e28")
       (vec "lib/browser/web_grid_table.aln" "bb?" "b6365b554782f735c1cbc7e509e0367af3f029b4466eab9747dcee172ba9ca9b")
@@ -107,6 +124,15 @@
       (vec "lib/browser/web_style.aln" "sty-op" "012a8e789f5cbf5241fda249416dede4e504ea49900c4a954de18a478605b72f")
       (vec "lib/browser/web_style.aln" "sty-s" "fed2708368c7b732694cad331a3b23d652da348a9373ce24d4938c25544ebb55")
       (vec "lib/browser/web_style.aln" "stydata" "2e775f4595d02a44a597bd06f166effac0d2e1c0662504270b1749963e7b1dbf")
+      (vec "lib/browser/web_v13.aln" "collect-one" "87aa0747eb4da3538ecc4fe02593a035d128c0beba7b33e371e34f30a9165c01")
+      (vec "lib/browser/web_v13.aln" "ctr-op" "931419331cb9a413ccbd8c872b56e609a7efe9e5de25a2d0cdb3f45ff93998d7")
+      (vec "lib/browser/web_v13.aln" "ctr-top" "475f14d023d1af7513397eb888e2032b13d98d0209ea168a4e85d4ce9f6b7152")
+      (vec "lib/browser/web_v13.aln" "ctr-val" "36f17aab5ac00de4440dcc263f1a0be4d56ac984bb2fec99dd134c7b924714d2")
+      (vec "lib/browser/web_v13.aln" "hd" "1bc70cdd2099417bcdc58ce0695a73f80764733f78fc19aec3271104921c6c11")
+      (vec "lib/browser/web_v13.aln" "ka" "8332bcdd9bb88990f399219bbf2dfd6d713b205abcd3fc66bbe4f0d99e93e261")
+      (vec "lib/browser/web_v13.aln" "kd" "5aa6af1f0e11d2046db759948b6977dc05a71a7d140c9a339d6a5656cedf7bbe")
+      (vec "lib/browser/web_v13.aln" "rules-collect-go-arg" "068511dd298ae4fb816eef68bcfa997815f32914f2db489f4ee89f023901e1ff")
+      (vec "lib/browser/web_v13.aln" "tl" "0e24cab034635e8bab62b803e62be46c85fa52430928c47b5b04e417aefe208d")
       (vec "lib/browser/web_v15f.aln" "blend-row!" "62ce254580d95def3043dfcaa82df1ee87e35f7a5fef3552487f9673cd177f71")
       (vec "lib/browser/web_v15f.aln" "blend-row-alpha-tail!" "1dbb7668d53b39f458cf3f984539adeb5167e592c547443e24e064bfd062656b")
       (vec "lib/browser/web_v15f.aln" "blend-span!" "d2446732410da071760023264afa201dfd6597fae274f680d4eec88ecc609244")
@@ -148,68 +174,278 @@
 
   ;; Names of the language and its runtime that those definitions use. Nothing in the library defines them.
   (def- builtins () -> str
-    (cat "-> and or not if cond else case let let* quasiquote unquote null t i64 bool str list map vec car cdr get at len sub"
-         " fx+ fx- fx* fx/ fxmod fx< fx<= fx= fx> fx>= fxand fxor fxshl fxshr u64-and u64-or u64-shl byte bytes-ascii-downcase"
+    (cat "-> and or not if cond else case let let* quasiquote unquote null t i64 bool str list map vec pair cons car cdr eq get at len"
+         " sub fx+ fx- fx* fx/ fxmod fx< fx<= fx= fx> fx>= fxand fxor fxxor fxshl fxshr u64-and u64-or u64-shl byte bytes-ascii-downcase"
          " bytes-find-byte bytes-u16-at bytes-u32-at string-find vec-ref i64-vec &i64-vec i64-vec-len i64-vec-ref u8-vec !u8-vec"
          " u8-vec-len u8-vec-set u8-vec-set-u32 u8-vec-set-u64 u8-vec-u32-at u8-vec-blit-2d u8-vec-copy-str u8-vec-copy-str-2d"))
+
+  ;; Additional language special forms, operators and runtime builtins that no pinned module may shadow.
+  (def- extra-builtins () -> str
+    (cat "nil true false par-let mv-let bind lambda progn begin when unless match quote unquote-splicing "
+         "u64 u8 f64 sym any tuple record cadr cddr nth equal pairp symbolp stringp get-or put has del cat "
+         "+ - * / % < <= = > >= fx% fxashr fxnot u64-xor u64-shr u64-not "
+         "bytes-byte strbuf-new strbuf-push-str! strbuf-to-str string-join string-downcase "
+         "!i64-vec &u8-vec u8-vec-ref requires ensures decreases values funcall apply error"))
+
+  ;; Complete list of builtin, special-form and operator names reserved against local shadowing in pinned modules.
+  (def reserved-builtins () -> (list str)
+    (append (s/split-ws (builtins)) (s/split-ws (extra-builtins))))
 
   ;; Number of pinned definitions.
   (def pin-count () -> i64 (len (pins)))
 
+  ;; Distinct module paths with pins, for the extraction checker's declaration checks.
+  (def pin-files () -> (list str) (map-keys (file-set (pins) (map))))
+
+  ;; Accumulate file names from the pin table, whose entries are file, name and digest.
+  (def- file-set ((ps (list (vec str))) (acc (map str bool))) -> (map str bool)
+    (if (null ps) acc (file-set (cdr ps) (put acc (at (car ps) 0) t))))
+
   ;; ---- Reading ----
 
-  ;; First name of a form or of a field: `f` for both `f` and `(f a)`.
-  (def- head-name ((x any)) -> str (str (if (pairp x) (car x) x)))
+  ;; True iff x is a nil-terminated proper list.
+  (def- proper-list? ((x any)) -> bool
+    (cond ((null x) t) ((pairp x) (proper-list? (cdr x))) (t nil)))
 
-  ;; Index an entry under `pre` followed by the name of each field or constructor.
-  (def- index-parts ((parts any) (pre str) (e Entry) (acc (map str Entry))) -> (map str Entry)
-    (if (pairp parts) (index-parts (cdr parts) pre e (put acc (cat pre (head-name (car parts))) e)) acc))
+  ;; True iff xs is a proper list of non-null symbols.
+  (def- sym-list? ((xs any)) -> bool
+    (cond ((null xs) t) ((and (pairp xs) (symbolp (car xs)) (not (null (car xs)))) (sym-list? (cdr xs))) (t nil)))
 
-  ;; Index definitions, macros, types, structs and data types by name, structs also by constructor and accessor, and data
-  ;; types by constructor. A generic `(def (f a) ...)` counts as `f`.
-  (def- index-forms ((body any) (acc (map str Entry))) -> (map str Entry)
+  ;; First name of a form or of a field, lowercased: `f` for both `f` and `(f a)`.
+  (def- head-name ((x any)) -> str
+    (let ((h (if (pairp x) (car x) x)))
+      (if (and (symbolp h) (not (null h))) (string-downcase (str h)) "")))
+
+  ;; Keep the first error recorded on a Source.
+  (def- with-err ((s Source) (msg str)) -> Source
+    (if (equal (Source-err s) "") (make-Source (Source-forms s) (Source-imports s) (Source-exports s) (Source-types s) msg) s))
+
+  ;; Record one declared name into Source, rejecting invalid names, slashes, builtin shadows and duplicates.
+  (def- add-entry ((name str) (e Entry) (s Source) (reserved (map str bool))) -> Source
+    (let ((forms (Source-forms s)))
+      (cond ((or (fx= (len name) 0) (fx>= (string-find name "/" 0) 0)) (with-err s (cat "invalid declaration name: " name)))
+            ((has reserved name) (with-err s (cat "builtin shadow: " name)))
+            ((has forms name) (with-err s (cat "duplicate declaration: " name)))
+            (t (make-Source (put forms name e) (Source-imports s) (Source-exports s) (Source-types s) (Source-err s))))))
+
+  ;; True iff s is a `/`-qualified symbol name (as recognized by `xa-mac-field-texpr-p-in`).
+  (def- qual-name? ((s str)) -> bool (fx>= (string-find s "/" 0) 0))
+
+  ;; True iff s is a bare builtin value type name accepted by `xa-is-type-expr-loop` / `xa-builtin-type-name-p`
+  ;; (plus `num`/`number` and `!`-prefixed FBIP bases; excluding non-value keywords and non-builtin names like `u8`).
+  (def- builtin-type? ((s str)) -> bool
+    (member s (list "any" "i64" "int" "fixnum" "f64" "float" "bool" "boolean"
+                    "str" "string" "sym" "symbol" "slice" "strbuf" "ext-bytes" "mut-bytes"
+                    "f64-vec" "i64-vec" "f32-vec" "i32-vec" "u8-vec" "vec" "vector" "pvec"
+                    "map" "pid" "pair" "list" "fn" "function" "future" "record" "dyn"
+                    "num" "number"
+                    "!strbuf" "!vec" "!map" "!i64-vec" "!f64-vec" "!f32-vec" "!i32-vec" "!u8-vec")))
+
+  ;; Collect lowercased type names declared by `struct`, `defstruct`, `data`, `newtype` and `type` in body.
+  (def- collect-local-types ((body any) (acc (map str bool))) -> (map str bool)
     (if (not (pairp body)) acc
       (let ((f (car body)))
-        (index-forms (cdr body)
-          (if (not (and (pairp f) (pairp (cdr f)) (member (str (car f)) (list "def" "def-" "defmacro" "type" "struct" "data")))) acc
-            (let* ((kind (str (car f))) (name (head-name (cadr f))) (e (cons name f)) (named (put acc name e)))
-              (cond ((equal kind "struct") (index-parts (cdr (cdr f)) (cat name "-") e (put named (cat "make-" name) e)))
-                    ((equal kind "data") (index-parts (cdr (cdr f)) "" e named))
-                    (t named))))))))
+        (collect-local-types (cdr body)
+          (if (and (proper-list? f) (pairp f) (symbolp (car f)) (pairp (cdr f))
+                   (member (string-downcase (str (car f))) (list "struct" "defstruct" "data" "newtype" "type")))
+            (let ((nm (head-name (cadr f)))) (if (fx> (len nm) 0) (put acc nm t) acc))
+            acc)))))
 
-  ;; Aliases of `(import module :as alias)` forms.
-  (def- index-imports ((body any) (acc (map str str))) -> (map str str)
-    (if (not (pairp body)) acc
+  ;; Augment module local types with any generic type parameters declared on struct header `hdr`.
+  (def- struct-ltypes ((hdr any) (ltypes (map str bool))) -> (map str bool)
+    (if (and (pairp hdr) (sym-list? (cdr hdr))) (symbols (cdr hdr) ltypes) ltypes))
+
+  ;; True iff t1 is a field type expression per `xa-mac-field-texpr-p-in`: a proper list headed by a symbol,
+  ;; or a non-null symbol that is `/`-qualified, a bare builtin type name, or an in-module type/type-param.
+  (def- field-texpr? ((t1 any) (ltypes (map str bool))) -> bool
+    (or (and (pairp t1) (proper-list? t1) (symbolp (car t1)) (not (null (car t1))))
+        (and (symbolp t1) (not (null t1))
+             (let ((tn (string-downcase (str t1)))) (or (qual-name? tn) (builtin-type? tn) (has ltypes tn))))))
+
+  ;; Field list of a `struct` or `defstruct` form, mirroring repeated `xa-mac-struct-fields-in-with` unwrapping
+  ;; to fixpoint: a lone non-null list `f0` stays a single typed field (`raw`) only when it has 2 elements
+  ;; `(name T)` or 3 elements `(name T pred)` with a symbol name and a recognized type expression; otherwise `f0`
+  ;; is unwrapped and re-checked until it stabilizes.
+  (def- struct-fields ((raw any) (ltypes (map str bool))) -> any
+    (if (and (pairp raw) (null (cdr raw)))
+      (let ((f0 (car raw)))
+        (cond ((null f0) nil)
+              ((pairp f0)
+               (if (and (proper-list? f0) (symbolp (car f0)) (not (null (car f0)))
+                        (or (fx= (len f0) 2) (and (fx= (len f0) 3) (pairp (nth 2 f0))))
+                        (field-texpr? (nth 1 f0) ltypes))
+                 raw (struct-fields f0 ltypes)))
+              (t raw)))
+      raw))
+
+  ;; Record `<struct>-<field>` accessor and `<struct>-with-<field>` updater for every struct field.
+  (def- add-struct-fields ((fields any) (nm str) (e Entry) (s Source) (reserved (map str bool))) -> Source
+    (cond
+      ((null fields) s)
+      ((not (pairp fields)) (with-err s "malformed struct field list"))
+      (t
+       (let ((fnm (head-name (car fields))))
+         (add-struct-fields (cdr fields) nm e
+           (if (fx= (len fnm) 0) (with-err s "malformed struct field")
+             (add-entry (cat nm "-with-" fnm) e (add-entry (cat nm "-" fnm) e s reserved) reserved))
+           reserved)))))
+
+  ;; Record `<variant>-<field>` accessor for every field of an ADT variant.
+  (def- add-data-fields ((fields any) (vname str) (e Entry) (s Source) (reserved (map str bool))) -> Source
+    (if (not (pairp fields)) s
+      (let ((fnm (head-name (car fields))))
+        (add-data-fields (cdr fields) vname e
+          (if (fx= (len fnm) 0) (with-err s "malformed data field")
+            (add-entry (cat vname "-" fnm) e s reserved))
+          reserved))))
+
+  ;; Record constructor, `<variant>-p` predicate and every `<variant>-<field>` accessor for all ADT variants.
+  (def- add-data-vars ((vars any) (e Entry) (s Source) (reserved (map str bool))) -> Source
+    (if (not (pairp vars)) s
+      (let ((v (car vars)))
+        (add-data-vars (cdr vars) e
+          (if (not (or (and (symbolp v) (not (null v)))
+                       (and (pairp v) (proper-list? v) (symbolp (car v)) (not (null (car v))))))
+            (with-err s "malformed data variant")
+            (let* ((vname (head-name v))
+                   (s1 (add-entry (cat vname "-p") e (add-entry vname e s reserved) reserved)))
+              (if (pairp v) (add-data-fields (cdr v) vname e s1 reserved) s1)))
+          reserved))))
+
+  ;; Record method and associated-type names declared inside a `trait` body (skipping `:super` clauses).
+  (def- add-trait-parts ((parts any) (e Entry) (s Source) (reserved (map str bool))) -> Source
+    (cond
+      ((not (pairp parts)) s)
+      ((and (symbolp (car parts)) (equal (string-downcase (str (car parts))) ":super"))
+       (add-trait-parts (if (pairp (cdr parts)) (cddr parts) nil) e s reserved))
+      (t
+       (let ((p (car parts)))
+         (add-trait-parts (cdr parts) e
+           (if (not (pairp p))
+             (with-err s "malformed trait member")
+             (let ((hd (head-name (car p))))
+               (if (member hd (list "def" "defun" ":type"))
+                 (if (pairp (cdr p)) (add-entry (head-name (cadr p)) e s reserved) (with-err s "malformed trait member"))
+                 (add-entry hd e s reserved))))
+           reserved)))))
+
+  ;; Pre-existing unpinned private override of generated StyleMemo updater in lib/browser/web_style.aln
+  ;; (the only shipped module in the closure with a pre-existing struct-updater override).
+  (def- legacy-dups ((path str)) -> (map str bool)
+    (if (equal path "lib/browser/web_style.aln") (put (map) "stylememo-with-zc" t) (map)))
+
+  ;; Index all top-level forms of a module: strict `:as` imports, exports, and every declaration spelling,
+  ;; rejecting duplicates, builtin shadowing, unqualified/`:only` imports and unexpected top-level forms.
+  (def- index-body ((body any) (s Source) (reserved (map str bool)) (dup-ok (map str bool))) -> Source
+    (if (not (pairp body)) s
       (let ((f (car body)))
-        (index-imports (cdr body)
-          (if (and (pairp f) (equal (str (car f)) "import") (fx= (len f) 4) (equal (str (nth 2 f)) ":as")) (put acc (str (nth 3 f)) (str (cadr f))) acc)))))
+        (if (not (and (proper-list? f) (pairp f) (symbolp (car f))))
+          (index-body (cdr body) (with-err s "malformed top-level form") reserved dup-ok)
+          (let ((kind (string-downcase (str (car f)))))
+            (cond
+              ((equal kind "export")
+               (index-body (cdr body)
+                 (if (sym-list? (cdr f))
+                   (make-Source (Source-forms s) (Source-imports s) (symbols (cdr f) (Source-exports s)) (Source-types s) (Source-err s))
+                   (with-err s "malformed export"))
+                 reserved dup-ok))
+              ((equal kind "import")
+               (index-body (cdr body)
+                 (if (and (fx= (len f) 4) (symbolp (nth 1 f)) (not (null (nth 1 f)))
+                          (symbolp (nth 2 f)) (equal (string-downcase (str (nth 2 f))) ":as")
+                          (symbolp (nth 3 f)) (not (null (nth 3 f))))
+                   (let ((al (string-downcase (str (nth 3 f)))) (mod (string-downcase (str (nth 1 f)))))
+                     (if (has (Source-imports s) al)
+                       (with-err s (cat "duplicate import alias: " al))
+                       (make-Source (Source-forms s) (put (Source-imports s) al mod) (Source-exports s) (Source-types s) (Source-err s))))
+                   (with-err s "unqualified or malformed import"))
+                 reserved dup-ok))
+              ((equal kind "def-")
+               (if (not (and (pairp (cdr f)) (pairp (cddr f))))
+                 (index-body (cdr body) (with-err s "malformed def-") reserved dup-ok)
+                 (let ((name (head-name (cadr f))))
+                   (if (and (has (Source-forms s) name) (has dup-ok name) (not (has reserved name)))
+                     (index-body (cdr body)
+                       (make-Source (put (Source-forms s) name (cons name f)) (Source-imports s) (Source-exports s) (Source-types s) (Source-err s))
+                       reserved (del dup-ok name))
+                     (index-body (cdr body) (add-entry name (cons name f) s reserved) reserved dup-ok)))))
+              ((member kind (list "def" "defun" "defun-local" "defmacro" "defmacro-"
+                                  "defglobal" "defconst" "defvar" "extern-c" "type"))
+               (index-body (cdr body)
+                 (if (not (and (pairp (cdr f)) (pairp (cddr f))))
+                   (with-err s (cat "malformed " kind))
+                   (let ((name (head-name (cadr f)))) (add-entry name (cons name f) s reserved)))
+                 reserved dup-ok))
+              ((equal kind "newtype")
+               (index-body (cdr body)
+                 (if (and (not (fx= (len f) 3)) (not (fx= (len f) 4)))
+                   (with-err s "malformed newtype")
+                   (let* ((name (head-name (cadr f))) (e (cons name f))
+                          (fok (or (fx= (len f) 3) (and (symbolp (nth 3 f)) (not (null (nth 3 f))))))
+                          (fld (if (fx= (len f) 3) "val" (head-name (nth 3 f)))))
+                     (if (or (not fok) (fx= (len fld) 0))
+                       (with-err s "malformed newtype")
+                       (add-entry (cat name "-with-" fld) e
+                         (add-entry (cat name "-" fld) e
+                           (add-entry (cat name "-p") e
+                             (add-entry (cat "make-" name) e (add-entry name e s reserved) reserved)
+                             reserved) reserved) reserved))))
+                 reserved dup-ok))
+              ((member kind (list "struct" "defstruct"))
+               (index-body (cdr body)
+                 (if (not (pairp (cdr f)))
+                   (with-err s (cat "malformed " kind))
+                   (let* ((name (head-name (cadr f))) (e (cons name f))
+                          (s1 (add-entry (cat name "-p") e (add-entry (cat "make-" name) e (add-entry name e s reserved) reserved) reserved)))
+                     (add-struct-fields (struct-fields (cddr f) (struct-ltypes (cadr f) (Source-types s))) name e s1 reserved)))
+                 reserved dup-ok))
+              ((equal kind "data")
+               (index-body (cdr body)
+                 (if (not (pairp (cdr f)))
+                   (with-err s "malformed data")
+                   (let* ((name (head-name (cadr f))) (e (cons name f))
+                          (s1 (add-entry (cat name "-p") e (add-entry name e s reserved) reserved)))
+                     (add-data-vars (cddr f) e s1 reserved)))
+                 reserved dup-ok))
+              ((equal kind "trait")
+               (index-body (cdr body)
+                 (if (not (pairp (cdr f)))
+                   (with-err s "malformed trait")
+                   (let* ((name (head-name (cadr f))) (e (cons name f)))
+                     (add-trait-parts (cddr f) e (add-entry name e s reserved) reserved)))
+                 reserved dup-ok))
+              (t (index-body (cdr body) (with-err s (cat "unexpected top-level form: " kind)) reserved dup-ok))))))))
 
-  ;; Body of the module form of a file, or nil.
-  (def- module-body ((forms any)) -> any
-    (cond ((not (pairp forms)) nil)
-          ((and (pairp (car forms)) (equal (str (car (car forms))) "module")) (cdr (cdr (car forms))))
-          (t (module-body (cdr forms)))))
-
-  ;; Parsed file below root, cached by its logical path; a topic folder is not part of it. An unreadable file has no forms,
-  ;; so its pins fail.
-  (def- source-of ((root str) (path str) (cache (map str Source))) -> (pair Source (map str Source)) (!fs-ro !try)
+  ;; Parsed file below root, cached by its logical path; a topic folder is not part of it. Files must contain
+  ;; exactly one `(module ...)` form; unreadable or malformed files carry an error so their pins fail.
+  (def- source-of ((root str) (path str) (cache (map str Source)) (reserved (map str bool))) -> (pair Source (map str Source)) (!fs-ro !try)
     (if (has cache path) (cons (get cache path) cache)
-      (let* ((body (module-body (at (try-parse-lisp (sh/read-file-or (sh/path-join root (mp/locate root (mp/flat-path path))) "")) 1)))
-             (src (make-Source (index-forms body (map)) (index-imports body (map)))))
+      (let* ((parsed (try-parse-lisp (sh/read-file-or (sh/path-join root (mp/locate root (mp/flat-path path))) "")))
+             (forms (at parsed 1))
+             (mod (if (and (eq (at parsed 0) 'ok) (pairp forms) (null (cdr forms))) (car forms) nil))
+             (src0 (if (and (pairp mod) (proper-list? mod) (symbolp (car mod))
+                            (equal (string-downcase (str (car mod))) "module")
+                            (pairp (cdr mod)) (symbolp (cadr mod)) (not (null (cadr mod))))
+                     (index-body (cddr mod) (make-Source (map) (map) (map) (collect-local-types (cddr mod) (map)) "") reserved (legacy-dups path))
+                     (make-Source (map) (map) (map) (map) "invalid module")))
+             (src (if (and (equal path "lib/browser/web_style.aln") (has (Source-exports src0) "stylememo-with-zc"))
+                    (with-err src0 "legacy duplicate exported: stylememo-with-zc") src0)))
         (cons src (put cache path src)))))
 
   ;; ---- Closure ----
 
-  ;; Symbols of a form.
+  ;; Symbols of a form (lowercased).
   (def- symbols ((x any) (acc (map str bool))) -> (map str bool)
-    (cond ((pairp x) (symbols (cdr x) (symbols (car x) acc))) ((and (symbolp x) (not (null x))) (put acc (str x) t)) (t acc)))
+    (cond ((pairp x) (symbols (cdr x) (symbols (car x) acc)))
+          ((and (symbolp x) (not (null x))) (put acc (string-downcase (str x)) t))
+          (t acc)))
 
-  ;; File and name that a symbol means inside `path`: the imported module for `alias/name`, otherwise the file itself.
+  ;; File, name, and whether it came from a qualified `alias/name` import reference.
   ;; The operator `fx/` stays an operator in a module that imports something as `fx`.
-  (def- owner-of ((src Source) (path str) (name str)) -> (pair str str)
+  (def- owner-of ((src Source) (path str) (name str)) -> (tuple str str bool)
     (let ((i (string-find name "/" 0)))
-      (if (or (fx<= i 0) (fx= (fx+ i 1) (len name)) (not (has (Source-imports src) (sub name 0 i)))) (cons path name)
-        (cons (cat "lib/" (s/replace-all (get (Source-imports src) (sub name 0 i)) "." "/") ".aln") (sub name (fx+ i 1) (len name))))))
+      (if (or (fx<= i 0) (fx= (fx+ i 1) (len name)) (not (has (Source-imports src) (sub name 0 i)))) (vec path name nil)
+        (vec (cat "lib/" (s/replace-all (get (Source-imports src) (sub name 0 i)) "." "/") ".aln") (sub name (fx+ i 1) (len name)) t))))
 
   ;; Add the names bound by a list of parameters, fields or bindings: `x`, `(x type)`, `(x value)` or `((x type) value)`.
   (def- bound-names ((xs any) (acc (map str bool))) -> (map str bool)
@@ -220,42 +456,53 @@
           ((not (pairp (car arms))) (bound-in-arms (cdr arms) acc))
           (t (let ((pat (car (car arms)))) (bound-in-arms (cdr arms) (symbols (if (pairp pat) (cdr pat) pat) acc))))))
   ;; Names that a form binds anywhere: parameters, fields, type variables, `let`, `lambda`, `bind` and `match`.
-  (def- locals ((x any) (acc (map str bool))) -> (map str bool)
+  (def- locals ((x any) (ltypes (map str bool)) (acc (map str bool))) -> (map str bool)
     (if (not (and (pairp x) (pairp (cdr x)))) acc
-      (let* ((kind (if (symbolp (car x)) (str (car x)) "")) (second (cadr x)) (rest (cdr (cdr x))))
-        (locals-in x
+      (let* ((kind (if (symbolp (car x)) (string-downcase (str (car x))) "")) (second (cadr x)) (rest (cdr (cdr x))))
+        (locals-in x ltypes
           (cond ((member kind (list "let" "let*" "lambda" "bind")) (bound-names second acc))
                 ((equal kind "match") (bound-in-arms rest acc))
-                ((member kind (list "def" "def-" "defmacro"))
+                ((member kind (list "def" "def-" "defun" "defun-local" "defmacro" "defmacro-"))
                  (bound-names (if (pairp rest) (car rest) nil) (bound-names (if (pairp second) (cdr second) nil) acc)))
-                ((equal kind "struct") (bound-names rest (bound-names (if (pairp second) (cdr second) nil) acc)))
-                ((equal kind "type") (bound-names (if (pairp second) (cdr second) nil) acc))
+                ((member kind (list "struct" "defstruct"))
+                 (bound-names (struct-fields rest (struct-ltypes second ltypes)) (bound-names (if (pairp second) (cdr second) nil) acc)))
+                ((member kind (list "type" "newtype")) (bound-names (if (pairp second) (cdr second) nil) acc))
                 ((equal kind "data") (bound-in-arms (list (list (cons kind rest))) (bound-names (if (pairp second) (cdr second) nil) acc)))
                 (t acc))))))
   ;; Names bound inside the elements of a form.
-  (def- locals-in ((xs any) (acc (map str bool))) -> (map str bool)
-    (if (pairp xs) (locals-in (cdr xs) (locals (car xs) acc)) acc))
+  (def- locals-in ((xs any) (ltypes (map str bool)) (acc (map str bool))) -> (map str bool)
+    (if (pairp xs) (locals-in (cdr xs) ltypes (locals (car xs) ltypes acc)) acc))
 
   ;; Queue the definitions that the names may mean.
   (def- queue-owners ((names (list str)) (src Source) (path str) (bound (map str bool)) (queue (list Ref))) -> (list Ref)
     (if (null names) queue
       (let ((o (owner-of src path (car names))))
-        (queue-owners (cdr names) src path bound (cons (vec (car o) (cdr o) (not (has bound (car names)))) queue)))))
+        (queue-owners (cdr names) src path bound (cons (vec (at o 0) (at o 1) (not (has bound (car names))) t (at o 2)) queue)))))
 
   ;; Key of a definition.
   (def- key-of ((path str) (name str)) -> str (cat path "::" name))
 
   ;; Digest of every definition reached from the queue, and "undefined" for every name that nothing defines, unless it is
-  ;; bound in the form that uses it or known to be built in.
-  (def- reach ((root str) (queue (list Ref)) (seen (map str str)) (known (map str bool)) (cache (map str Source))) -> (map str str) (!fs-ro !try)
+  ;; bound in the form that uses it or known to be built in. Also records module errors and unexported qualified references.
+  (def- reach ((root str) (queue (list Ref)) (seen (map str str)) (known (map str bool))
+               (reserved (map str bool)) (cache (map str Source))) -> (map str str) (!fs-ro !try)
     (if (null queue) seen
-      (let* ((ref (car queue)) (path (at ref 0)) (r (source-of root path cache)) (forms (Source-forms (car r))) (name (at ref 1)))
+      (let* ((ref (car queue)) (path (at ref 0)) (r (source-of root path cache reserved)) (src (car r))
+             (forms (Source-forms src)) (name (at ref 1)) (need-exp (at ref 4))
+             (seen0 (if (equal (Source-err src) "") seen (put seen (key-of path "__module__") (Source-err src)))))
         (if (not (has forms name))
-          (reach root (cdr queue) (if (and (at ref 2) (not (has known name))) (put seen (key-of path name) "undefined") seen) known (cdr r))
-          (let* ((e (get forms name)) (key (key-of path (car e))) (form (cdr e)))
-            (if (has seen key) (reach root (cdr queue) seen known (cdr r))
-              (reach root (queue-owners (map-keys (symbols (cdr (cdr form)) (map))) (car r) path (locals form (map)) (cdr queue))
-                (put seen key (digest-of form)) known (cdr r))))))))
+          (reach root (cdr queue) (if (and (at ref 2) (not (has known name))) (put seen0 (key-of path name) "undefined") seen0) known reserved (cdr r))
+          (let* ((e (get forms name)) (key (key-of path (car e))) (form (cdr e))
+                 (seen1 (if (and need-exp (not (has (Source-exports src) name)))
+                          (put seen0 (key-of path name) "not exported") seen0)))
+            (if (has seen1 key) (reach root (cdr queue) seen1 known reserved (cdr r))
+              (let* ((hd (string-downcase (str (car form))))
+                     (digest (if (and (or (equal hd "def") (equal hd "defun")) (not (has (Source-exports src) (car e))))
+                               "not exported" (digest-of form)))
+                     (next-q (if (at ref 3)
+                               (queue-owners (map-keys (symbols (cddr form) (map))) src path (locals form (Source-types src) (map)) (cdr queue))
+                               (cdr queue))))
+                (reach root next-q (put seen1 key digest) known reserved (cdr r)))))))))
 
   ;; Append an unambiguous rendering of a parsed form: symbols, strings with their length, and other atoms.
   (def- canon-push ((x any) (sb !strbuf)) -> !strbuf
@@ -269,12 +516,12 @@
 
   ;; ---- Comparison ----
 
-  ;; Roots as a queue.
-  (def- root-queue ((rs (list (pair str str))) (acc (list Ref))) -> (list Ref)
-    (if (null rs) acc (root-queue (cdr rs) (queue-names (car (car rs)) (s/split-ws (cdr (car rs))) acc))))
+  ;; Roots as a queue, with `follow` deciding whether callees are traversed transitively.
+  (def- root-queue ((rs (list (pair str str))) (follow bool) (acc (list Ref))) -> (list Ref)
+    (if (null rs) acc (root-queue (cdr rs) follow (queue-names (car (car rs)) (s/split-ws (cdr (car rs))) follow acc))))
   ;; Names of one file as queue entries.
-  (def- queue-names ((path str) (names (list str)) (acc (list Ref))) -> (list Ref)
-    (if (null names) acc (queue-names path (cdr names) (cons (vec path (car names) t) acc))))
+  (def- queue-names ((path str) (names (list str)) (follow bool) (acc (list Ref))) -> (list Ref)
+    (if (null names) acc (queue-names path (cdr names) follow (cons (vec path (car names) t follow nil) acc))))
   ;; A list of names as a set.
   (def- name-set ((ws (list str)) (acc (map str bool))) -> (map str bool)
     (if (null ws) acc (name-set (cdr ws) (put acc (car ws) t))))
@@ -295,5 +542,8 @@
 
   ;; Every difference between the library below root and the pins; nil when there is none.
   (def drift ((root str)) -> (list str) (!fs-ro !try)
-    (let ((got (reach root (root-queue (roots) nil) (map) (name-set (s/split-ws (builtins)) (map)) (map))))
+    (let* ((q (root-queue (roots) t (root-queue (shallow-roots) nil nil)))
+           (known (name-set (s/split-ws (builtins)) (map)))
+           (reserved (name-set (reserved-builtins) (map)))
+           (got (reach root q (map) known reserved (map))))
       (check-reached (map-keys got) (pin-keys (pins) (map)) got (check-pins (pins) got nil)))))
