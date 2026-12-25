@@ -114,6 +114,147 @@
 (def- count-ptx-entries ((ptx str)) -> i64
   (count-ptx-entries-go (s/split-lines ptx) 0))
 
+;; Fails if `ptx` does not contain the exact required PTX sequence `sub`.
+(def- require-ptx ((nm str) (ptx str) (sub str) (msg str)) -> i64
+  (if (s/contains ptx sub) 0 (error (cat nm ": missing " msg))))
+
+;; Fails if `ptx` contains a forbidden PTX sequence `sub`.
+(def- forbid-ptx ((nm str) (ptx str) (sub str) (msg str)) -> i64
+  (if (s/contains ptx sub) (error (cat nm ": forbidden " msg)) 0))
+
+;; Returns true for relational/aggregation PTX kernels emitted by `dw_gpu_ptx_rel_agg`.
+(def- rel-agg-kernel-p ((nm str)) -> bool
+  (or (s/starts-with nm "dw_ptx_r3_")
+      (s/starts-with nm "dw_ptx_r4")
+      (s/starts-with nm "dw_ptx_r5a_")
+      (s/starts-with nm "dw_ptx_r5b_")
+      (s/starts-with nm "dw_ptx_r5c_")
+      (s/starts-with nm "dw_ptx_r5e_")))
+
+;; Matches unpredicated 32-bit stride increment lines that require a preceding wrap guard.
+(def- bare-stride-add-p ((ln str)) -> bool
+  (or (equal ln "add.u32 %r4, %r4, %r5;")
+      (equal ln "add.u32 %r13, %r13, %r5;")
+      (equal ln "add.u32 %r10, %r10, %r12;")
+      (equal ln "add.u32 %r6, %r6, %r7;")
+      (equal ln "add.u32 %r4, %r4, %r29;")
+      (equal ln "add.u32 %r6, %r6, 256;")))
+
+;; Verifies every unpredicated stride increment is immediately preceded by a `@%p0 bra ` guard.
+(def- check-guarded-strides-go ((nm str) (lines (list str)) (prev str)) -> i64
+  (if (null lines)
+    0
+    (let ((cur (s/trim (car lines))))
+      (if (and (bare-stride-add-p cur) (not (s/starts-with prev "@%p0 bra ")))
+        (error (cat nm ": unguarded u32 stride advance: " cur " after " prev))
+        (check-guarded-strides-go nm (cdr lines) cur)))))
+
+;; Verifies exact ordered `emit-gnext` advance sequence for a specific loop counter and limit.
+(def- require-gnext ((nm str) (ptx str) (gi str) (st str) (lim str) (treg str) (lp str) (ex str)) -> i64
+  (require-ptx nm ptx
+    (cat "sub.u32 " treg ", " lim ", " gi ";\n  setp.le.u32 %p0, " treg ", " st ";\n  @%p0 bra " ex ";\n  add.u32 " gi ", " gi ", " st ";\n  bra " lp ";")
+    (cat "ordered emit-gnext (" gi " += " st " < " lim ")")))
+
+;; Verifies CTA exit, stride saturation, and loop-advance sequences on 256T/CTA grid-stride kernels.
+(def- check-gstride-kernel ((nm str) (ptx str)) -> i64
+  (if (or (s/starts-with nm "dw_ptx_r3_build_")
+          (s/starts-with nm "dw_ptx_r3_probe_")
+          (s/starts-with nm "dw_ptx_r4a_")
+          (s/starts-with nm "dw_ptx_r4b_")
+          (equal nm "dw_ptx_r4_superacc_scatter")
+          (s/starts-with nm "dw_ptx_r4d_")
+          (equal nm "dw_ptx_r5c_tpch_q9"))
+    (progn
+      (require-ptx nm ptx "mov.u32 %r20, %ctaid.x;\n  setp.ge.u32 %p0, %r20, 0x01000000;\n  @%p0 bra L_done;" "ordered ctaid.x >= 2^24 exit")
+      (require-ptx nm ptx "setp.ge.u32 %p0, %r22, 0x01000000;\n  shl.b32 %r5, %r22, 8;\n  selp.u32 %r5, 0xffffffff, %r5, %p0;" "ordered nctaid.x stride clamp")
+      (cond
+        ((s/starts-with nm "dw_ptx_r3_probe_emit")
+         (require-gnext nm ptx "%r13" "%r5" "%r1" "%r20" "L_row" "L_done"))
+        ((equal nm "dw_ptx_r4a_finalize_f64")
+         (require-gnext nm ptx "%r4" "%r5" "%r1" "%r20" "L_g" "L_done"))
+        ((equal nm "dw_ptx_r4d_finalize_i64")
+         (require-gnext nm ptx "%r4" "%r5" "%r2" "%r20" "L_g" "L_done"))
+        ((equal nm "dw_ptx_r4_superacc_scatter")
+         (require-gnext nm ptx "%r4" "%r5" "%r11" "%r23" "L_row" "L_done"))
+        ((or (equal nm "dw_ptx_r4a_lowcard_f64") (equal nm "dw_ptx_r4b_zipf_f64")
+             (equal nm "dw_ptx_r4d_multiagg_i64") (equal nm "dw_ptx_r5c_tpch_q9"))
+         (require-gnext nm ptx "%r4" "%r5" "%r1" "%r20" "L_row" "L_fl"))
+        (t (require-gnext nm ptx "%r4" "%r5" "%r1" "%r20" "L_row" "L_done"))))
+    0))
+
+;; Verifies `emit-r3-lookup` slot initialization, all-ones mask guard, and false-hit sentinel fallback.
+(def- check-r3-lookup-invariants ((nm str) (ptx str)) -> i64
+  (if (not (s/contains ptx "_sfb:"))
+    0
+    (let* ((q9? (equal nm "dw_ptx_r5c_tpch_q9"))
+           (slot (if q9? "%r18" "%r6"))
+           (pfx (if q9? "L_ps" "L_lk")))
+      (require-ptx nm ptx (cat "mov.u32 " slot ", 0xffffffff;\n  setp.eq.u64 %p0, ") "slot default init")
+      (require-ptx nm ptx (cat "setp.eq.u32 %p0, %r2, 0xffffffff;\n  @%p0 bra " pfx "_sfb;") "all-ones mask sentinel guard")
+      (require-ptx nm ptx (cat pfx "_sfb:\n  setp.ne.u32 %p1, %r2, %r2;\n  bra " pfx "_end;") "false hit on missing sentinel fallback"))))
+
+;; Verifies R5 analytical kernels (Q6, Q1, Q9, feature normalization) PTX bounds and wrap safety.
+(def- check-r5-invariants ((nm str) (ptx str)) -> i64
+  (cond
+    ((equal nm "dw_ptx_r5a_tpch_q6")
+     (progn
+       (require-ptx nm ptx "setp.ge.u32 %p0, %r4, 0x00400000;\n  @%p0 bra L_done;" "Q6 vec ctaid exit")
+       (require-ptx nm ptx "setp.ge.u32 %p0, %r6, 0x00400000;\n  shl.b32 %r12, %r6, 10;\n  selp.u32 %r12, 0xffffffff, %r12, %p0;" "Q6 vec stride clamp")
+       (require-gnext nm ptx "%r10" "%r12" "%r9" "%r15" "L_vlp" "L_tail")
+       (require-ptx nm ptx "L_tail:\n  setp.ne.u32 %p0, %r4, 0;\n  @%p0 bra L_red;\n  sub.u32 %r15, %r1, %r9;\n  setp.ge.u32 %p0, %r5, %r15;\n  @%p0 bra L_red;" "Q6 L_tail wrap guard")
+       (require-ptx nm ptx "L_sc_all:\n  setp.ge.u32 %p0, %r4, 0x01000000;\n  @%p0 bra L_done;\n  shl.b32 %r10, %r4, 8;\n  add.u32 %r10, %r10, %r5;\n  setp.ge.u32 %p0, %r6, 0x01000000;\n  shl.b32 %r12, %r6, 8;\n  selp.u32 %r12, 0xffffffff, %r12, %p0;" "Q6 scalar ctaid exit and stride clamp")
+       (require-gnext nm ptx "%r10" "%r12" "%r1" "%r15" "L_slp" "L_red")))
+    ((equal nm "dw_ptx_r5b_tpch_q1")
+     (progn
+       (require-ptx nm ptx "mov.u32 %r20, %ctaid.x;\n  setp.ge.u32 %p0, %r20, 0x01000000;\n  @%p0 bra L_done;" "Q1 ctaid exit")
+       (require-ptx nm ptx "setp.ge.u32 %p0, %r22, 0x01000000;\n  shl.b32 %r5, %r22, 8;\n  selp.u32 %r5, 0xffffffff, %r5, %p0;" "Q1 stride clamp")
+       (require-ptx nm ptx "sub.u32 %r20, %r1, %r4;\n  setp.gt.u32 %p0, %r20, %r5;\n  @%p0 add.u32 %r4, %r4, %r5;\n  @%p0 bra L_row;" "Q1 predicated wrap-safe advance")))
+    ((equal nm "dw_ptx_r5c_tpch_q9")
+     (progn
+       (require-ptx nm ptx "mul.wide.u32 %rd33, %r14, %r3;\n  cvt.u64.u32 %rd34, %r12;\n  add.u64 %rd33, %rd33, %rd34;\n  cvt.u64.u32 %rd34, %r6;\n  setp.ge.u64 %p1, %rd33, %rd34;\n  @%p1 bra L_nx;\n  cvt.u32.u64 %r14, %rd33;" "Q9 u64 group index and bound")
+       (forbid-ptx nm ptx "mul.lo.u32 %r14, %r14, %r3;" "Q9 wrapping mul.lo.u32")))
+    ((equal nm "dw_ptx_r5e_feat_norm")
+     (progn
+       (require-ptx nm ptx "mov.u32 %r2, %ctaid.x;\n  setp.ge.u32 %p0, %r2, 0x01000000;\n  @%p0 bra L_done;" "feat_norm ctaid exit")
+       (require-ptx nm ptx "shr.u32 %r5, %r1, 2;\n  shl.b32 %r6, %r2, 8;\n  add.u32 %r6, %r6, %r3;\n  setp.ge.u32 %p0, %r4, 0x01000000;\n  shl.b32 %r7, %r4, 8;\n  selp.u32 %r7, 0xffffffff, %r7, %p0;" "feat_norm vec stride clamp")
+       (require-gnext nm ptx "%r6" "%r7" "%r5" "%r9" "L_vlp" "L_tail")
+       (require-ptx nm ptx "L_tail:\n  setp.ne.u32 %p0, %r2, 0;\n  @%p0 bra L_done;\n  shl.b32 %r8, %r5, 2;\n  sub.u32 %r9, %r1, %r8;\n  setp.ge.u32 %p0, %r3, %r9;\n  @%p0 bra L_done;" "feat_norm L_tail wrap guard")
+       (require-ptx nm ptx "L_sc_all:\n  shl.b32 %r6, %r2, 8;\n  add.u32 %r6, %r6, %r3;\n  setp.ge.u32 %p0, %r4, 0x01000000;\n  shl.b32 %r7, %r4, 8;\n  selp.u32 %r7, 0xffffffff, %r7, %p0;" "feat_norm scalar stride clamp")
+       (require-gnext nm ptx "%r6" "%r7" "%r1" "%r9" "L_slp" "L_done")))
+    (t 0)))
+
+;; Verifies sentinel, wraparound, and grid-stride invariants across all `dw_gpu_ptx_rel_agg` kernels.
+(def- check-rel-agg-invariants ((nm str) (ptx str)) -> i64
+  (if (not (rel-agg-kernel-p nm))
+    0
+    (progn
+      (check-guarded-strides-go nm (s/split-lines ptx) "")
+      (check-gstride-kernel nm ptx)
+      (check-r3-lookup-invariants nm ptx)
+      (check-r5-invariants nm ptx)
+      (cond
+        ((equal nm "dw_ptx_r3_build_dedup")
+         (progn
+           (require-ptx nm ptx "setp.eq.u32 %p0, %r2, 0xffffffff;\n  @%p0 bra L_ovf;" "all-ones mask build guard")
+           (require-ptx nm ptx "@%p0 bra L_ins;\n  bra L_ovf;" "missing-sentinel overflow route")
+           (require-ptx nm ptx "L_ovf:\n  cvt.u64.u32 %rd17, %r2;\n  add.u64 %rd17, %rd17, 2;" "u64 L_ovf slot")))
+        ((or (equal nm "dw_ptx_r3_scan_u64") (equal nm "dw_ptx_r3_scan_tbase_u64"))
+         (require-ptx nm ptx "sub.u32 %r8, %r1, %r6;\n  setp.le.u32 %p0, %r8, 256;\n  @%p0 bra L_end;\n  add.u32 %r6, %r6, 256;\n  bar.sync 0;\n  bra L_lp;" "scan1 u32 wrap guard"))
+        ((equal nm "dw_ptx_r3_scan_tile_u64")
+         (progn
+           (require-ptx nm ptx "mov.u32 %r2, %ctaid.x;\n  setp.ge.u32 %p0, %r2, 0x00100000;\n  @%p0 bra L_done;" "scan_tile ctaid exit")
+           (require-ptx nm ptx "sub.u32 %r7, %r1, %r3;\n  setp.ge.u32 %p0, %r7, 4096;" "scan_tile sub.u32 guard")))
+        ((equal nm "dw_ptx_r3_scan_add_u64")
+         (progn
+           (require-ptx nm ptx "L_nz:\n  setp.ge.u32 %p0, %r2, 0x00100000;\n  @%p0 bra L_done;" "scan_add ctaid exit")
+           (require-ptx nm ptx "sub.u32 %r8, %r1, %r7;\n  setp.ge.u32 %p5, %r8, 4096;\n  cvt.u64.u32 %rd9, %r7;\n  add.u64 %rd9, %rd9, 4096;" "scan_add u64 tile end")
+           (require-ptx nm ptx "setp.gt.u32 %p0, %r8, 4096;" "scan_add L_end final-tile guard")))
+        ((or (equal nm "dw_ptx_r3_part_hist") (equal nm "dw_ptx_r3_part_scatter"))
+         (require-ptx nm ptx "mov.u32 %r6, %ctaid.x;\n  setp.ge.u32 %p0, %r6, 0x00100000;\n  @%p0 bra L_done;" "radix part ctaid exit"))
+        ((equal nm "dw_ptx_r4_superacc_fin")
+         (require-gnext nm ptx "%r4" "%r29" "%r2" "%r30" "L_glp" "L_done"))
+        (t 0)))))
+
 ;; Structural check required on every host (portable lane); returns (mods . entries).
 (def- check-structure ((items (list (pair str str))) (arch-s str) (mods i64) (entries i64)) -> (pair i64 i64)
   (if (null items)
@@ -127,7 +268,10 @@
         ((not (s/contains ptx hdr)) (error (cat "missing " hdr " in " nm)))
         ((not (s/contains ptx ".address_size 64")) (error (cat "missing .address_size 64 in " nm)))
         ((fx<= ec 0) (error (cat "missing .entry declaration in " nm)))
-        (t (check-structure (cdr items) arch-s (fx+ mods 1) (fx+ entries ec)))))))
+        (t
+         (progn
+           (check-rel-agg-invariants nm ptx)
+           (check-structure (cdr items) arch-s (fx+ mods 1) (fx+ entries ec))))))))
 
 ;; Verifies `ptxas --version` exits 0 and matches the expected release string.
 (def- verify-ptxas-version! ((bin str) (exp-rel str)) -> str !exec
