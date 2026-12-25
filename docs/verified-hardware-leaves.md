@@ -186,7 +186,10 @@ It provides reusable conditional refinement and dispatch laws that future and re
   - **Fast:** [`ext/ml_mobile/ampk_tiers.c`](../ext/ml_mobile/ampk_tiers.c),
     [`ampk_scalar_s.aln`](../ext/ml_mobile/ampk_scalar_s.aln), `ampk_tier_{scalar,neon,dotprod,i8mm,wasm}.c`
   - **Probe / Switch:** `ampk_find_tier`
-  - **Domain Lean Proofs:** `MlMobileQuantProofs.lean`, `MlMobileLayoutProofs.lean`, `MlMobilePlanProofs.lean` (via `make verify-ml-mobile`)
+  - **Domain Lean Proofs:** `make verify-ml-mobile` checks the quantization, layout, plan, vision and
+    [control proofs](../bench/verify/ml_mobile/MlMobileControlProofs.lean) across 10 files (131 public
+    theorems, 178 total). The [control probe](../bench/verify/ml_mobile/control_probe.aln) checks selected
+    Whisper, BPE and sampler results. It does not establish equivalence of the SIMD tiers.
   - **Live Harness Check:** `tests/ml_mobile/test_w7_kernels.aln --fast <private-tmp>` (0-ULP scalar == x86-64 clang/gcc, AArch64 NEON/DotProd under `qemu-aarch64`, and Wasm SIMD128 under Node/Bun inside an isolated auto-cleaned scratch directory; preserves and prints `[SKIP]` lines if optional emulators are absent)
 - **`ml-cpu-fused-quant`** (bit-exact tensors across CPU tiers + bounded quantized logit tolerance vs FP32):
   - **Ref:** [`lib/ml/ops.aln`](../lib/ml/ops.aln), [`lib/ml/autograd.aln`](../lib/ml/autograd.aln), [`lib/ml/optim.aln`](../lib/ml/optim.aln), [`lib/ml/quant.aln`](../lib/ml/quant.aln)

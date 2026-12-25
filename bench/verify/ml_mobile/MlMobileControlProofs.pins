@@ -1,0 +1,24 @@
+;;; piece-sha256 is SHA-256 of the four concatenated lowercase SHA-256 strings
+;;; (normalized LF, no separators): whisper, tok, sample, verify_control.
+;;; lib/ml_mobile_whisper_native.aln 4d4bf193394b49c05ad88960cace953b16f6d1bb4429f175188e6fee05145ae8
+;;; lib/ml_mobile_tok_native.aln f72238ab0111a5f995c027f19f797a313214ccdd93ca9274803c810f63459b39
+;;; lib/ml_mobile_sample_native.aln 945663541b886fea2575c85ac36ac078a3d69fc1dbb9dc8977faa6a2139fd846
+;;; bench/verify/ml_mobile/verify_control.aln d23d22227b5d2e01dce45fe10504033f96c47ceb7dedd59867d5b11ec26c2346
+(ml-mobile-pin
+  (lean-version "4.36.0")
+  (prefix-sha256 "e586ac6b21ed2748ba89a02d9df940dbe46c197411ab901815d41f6c19833bae")
+  (piece-sha256 "cd6233c68bebeb99cb1e387b13e57af6739aa74a6e88147d64a96365565ed126")
+  (lean-file "bench/verify/ml_mobile/MlMobileControlProofs.lean")
+  (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
+  (pinned-constants
+    (grammar-reject 4294967295)
+    (history-bytes 524288)
+    (heap-base 1048576)
+    (heap-end 1572864)
+    (vocab-limit 134217728)
+    (masked -9))
+  (model-constants
+    ;; The prefix binds each snippet to its theorem statement, never a proof body.
+    (sampler_capacity.heap-bytes 1073741824 "8*i+8 <= 8*v /\\ 8*v <= 1073741824")
+    (heap_edge.heap-slots 65536 "(hn : n <= 65536)")
+    (merge_unpack.rank-bound 2147483648 "rank < merges /\\ merges < 2147483648")))

@@ -1,0 +1,120 @@
+;;; Control projections of the freestanding Whisper, BPE and sampler leaves.
+;;; Extract with alien-lean --module MlMobileControlTypedExtracted --typed --import-prelude.
+;;; Separate hypotheses and strict half-open bounds keep the generated statements ASCII.
+(module verify_control
+  (export step pairing lower upper mask-byte history-byte parent child heap-end pack emit limit kept better finish)
+
+  ;; grammar_run after metadata validation: text/timestamp=0, prev=1, SOT=2, language=3,
+  ;; task=4, no-timestamps=5, EOT=6, other control=7. Out-of-vocabulary tokens always reject.
+  (def step ((st i64) (kind i64) (multi i64)) -> i64
+    (ensures (if (> result 6) (= result 4294967295) (> result -1)))
+    (cond
+      ((or (= st 0) (= st 1))
+       (cond
+         ((and (= st 0) (= kind 1)) 1)
+         ((= kind 2) (if (= multi 0) 4 2))
+         ((and (= st 1) (= kind 0)) 1)
+         (t 4294967295)))
+      ((= st 2) (if (and (not (= multi 0)) (= kind 3)) 3 4294967295))
+      ((= st 3) (if (and (not (= multi 0)) (= kind 4)) 4 4294967295))
+      ((or (= st 4) (= st 5))
+       (cond
+         ((and (= st 4) (= kind 5)) 5)
+         ((= kind 6) 6)
+         ((= kind 0) 5)
+         (t 4294967295)))
+      (t 4294967295)))
+
+  ;; logit_prep: 0 suppress timestamps, 1 allow both, 2 suppress text below EOT.
+  (def pairing ((nots i64) (n i64) (last i64) (prev i64) (fts i64)) -> i64
+    (ensures (if (< result 0) nil (< result 3)))
+    (cond
+      ((not (= nots 0)) 0)
+      ((and (>= n 1) (>= last fts)) (if (and (>= n 2) (< prev fts)) 2 0))
+      (t 1)))
+
+  ;; Last timestamp is inclusive. An exhausted interval disables the timestamp range.
+  (def lower ((fts i64) (last i64) (vocab i64)) -> i64
+    (requires (> fts -1)) (requires (< fts vocab)) (requires (< vocab (+ 262144 1)))
+    (ensures (if (< result fts) nil (< result (+ vocab 1))))
+    (if (> last fts) (if (< last vocab) last vocab) fts))
+
+  ;; The configured maximum is a relative offset, enabled only at step zero when positive.
+  (def upper ((fts i64) (max-t i64) (n i64) (vocab i64)) -> i64
+    (requires (> fts -1)) (requires (> max-t -1))
+    (requires (< (+ fts max-t) vocab)) (requires (< vocab (+ 262144 1)))
+    (ensures (if (> result vocab) nil (> result fts)))
+    (if (and (= n 0) (> max-t 0)) (+ (+ fts max-t) 1) vocab))
+
+  ;; The byte containing bit id fits the caller's rounded-up mask length.
+  (def mask-byte ((id i64) (vocab i64)) -> i64
+    (requires (> id -1)) (requires (< id vocab)) (requires (< vocab (+ 262144 1)))
+    (ensures (if (< result 65536) (if (< result 0) nil (< result (/ (+ vocab 7) 8))) nil))
+    (/ id 8))
+
+  ;; The reverse scan reads a complete u32, including at the history ceiling.
+  (def history-byte ((i i64) (n i64)) -> i64
+    (requires (> i 0)) (requires (< i (+ n 1))) (requires (< n (+ 131072 1)))
+    (ensures (if (< (+ result 4) (+ 524288 1)) (if (< result 0) nil (< (+ result 4) (+ (* n 4) 1))) nil))
+    (* (- i 1) 4))
+
+  ;; tok_heap_fill sift-up only runs for a non-root hole.
+  (def parent ((p i64) (hsz i64)) -> i64
+    (requires (> p 0)) (requires (< p hsz)) (requires (< hsz (+ 65536 1)))
+    (ensures (if (< result p) (if (< result 0) nil (< result hsz)) nil))
+    (/ (- p 1) 2))
+
+  ;; Left and right child indices are candidates, not valid slots until checked against hsz.
+  (def child ((p i64) (side i64)) -> i64
+    (requires (> p -1)) (requires (< p 32768)) (requires (> side -1)) (requires (< side 2))
+    (ensures (if (> result 65536) nil (> result p)))
+    (+ (+ (* p 2) 1) side))
+
+  ;; The 16-byte symbol array precedes the 8-byte heap entries in scratch.
+  (def heap-end ((hsz i64)) -> i64
+    (requires (> hsz -1)) (requires (< hsz (+ 65536 1)))
+    (ensures (if (< result 1048576) nil (< result (+ 1572864 1))))
+    (+ 1048576 (* 8 hsz)))
+
+  ;; tok_find_merge loads little-endian dst:rank. Use int, not a 61-bit return guard.
+  (def pack ((rank int) (merges int) (dst int)) -> int
+    (requires (> rank -1)) (requires (< rank merges)) (requires (< merges 2147483648))
+    (requires (> dst -1)) (requires (< dst 4294967296))
+    (ensures (if (< result 0) nil (< result 9223372036854775808)))
+    (+ (* rank 4294967296) dst))
+
+  ;; tok_emit: available bytes are zero for a null output; dry runs only check the count.
+  (def emit ((cnt i64) (cap i64) (wo i64) (bytes i64)) -> i64
+    (requires (> cnt -1)) (requires (< cnt 4294967296)) (requires (> cap -1))
+    (requires (< cap 4294967296)) (requires (> bytes -1))
+    (ensures (if (> result cnt) (< result (+ cap 1)) (= result -1)))
+    (if (or (>= cnt cap) (and (not (= wo 0)) (> (* cnt 4) (- bytes 4)))) -1 (+ cnt 1)))
+
+  ;; ampk_sample_e10_core: k=0 means the entire vocabulary unless temperature is zero.
+  (def limit ((vocab i64) (k i64) (cold i64)) -> i64
+    (ensures (if (> result 0) (if (> result vocab) nil (< result (+ 134217728 1))) (= result -1)))
+    (cond
+      ((or (<= vocab 0) (> vocab 134217728) (< k 0) (> k vocab)) -1)
+      ((or (not (= cold 0)) (= k 1)) 1)
+      ((> k 0) k)
+      (t vocab)))
+
+  ;; samp_select_tail keeps the threshold-crossing item, or all candidates if no crossing.
+  (def kept ((count i64) (j i64) (cross i64)) -> i64
+    (requires (> j -1)) (requires (< j count)) (requires (< count (+ 134217728 1)))
+    (ensures (if (> result count) nil (> result 0)))
+    (if (= cross 0) count (+ j 1)))
+
+  ;; Finite adjusted logits represented by order ranks; no claim about floating-point evaluation.
+  (def better ((a i64) (ia i64) (b i64) (ib i64)) -> i64
+    (ensures (if (= result 0) t (= result 1)))
+    (if (or (> a b) (and (= a b) (< ia ib))) 1 0))
+
+  ;; Entry checks precede sampling; an empty filtered set never reaches the tail selector.
+  (def finish ((lim i64) (count i64) (chosen i64)) -> i64
+    (requires (> count -1)) (requires (> chosen -1))
+    (ensures (if (< result 0) (if (= result -1) t (= result -9)) t))
+    (cond
+      ((= lim -1) -1)
+      ((= count 0) -9)
+      (t chosen))))

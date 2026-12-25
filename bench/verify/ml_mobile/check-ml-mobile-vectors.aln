@@ -1,12 +1,12 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; bench/verify/ml_mobile/check-ml-mobile-vectors.aln -- Live .pins provenance audit and differential
-;;; vector harness linking MlMobile{Quant,Layout,Plan,Vision}Proofs.lean to live lib/ml_mobile/*.aln modules.
+;;; vector harness linking the five mobile proof suites to live Alien modules.
 ;;;
-;;; Verifies (fail closed, zero `lean` binary required):
+;;; Verifies (fail closed, control replay requires Lean):
 ;;;   1. Full structure of `bench/verify/ml_mobile/theorems.txt` (unique valid `lean_version: version X.Y.Z,
-;;;      commit <hex>` header, 3-token 64-hex obligation lines, no duplicates, canonical 8 ml_mobile Lean
-;;;      files only, exact per-file obligation counts totaling 97).
-;;;   2. Quant and layout are extracted, plan and vision pinned-model. Each proof retains exactly
+;;;      commit <hex>` header, 3-token 64-hex obligation lines, no duplicates, canonical 10 ml_mobile Lean
+;;;      files only, exact per-file obligation counts totaling 131).
+;;;   2. Quant, layout and control are extracted, plan and vision pinned-model. Each proof retains exactly
 ;;;      one `-- @alien-pins: <path>` within its first 30 lines.
 ;;;   3. Every .pins file parses strictly as `(ml-mobile-pin ...)` with no unknown or duplicate fields,
 ;;;      matches `theorems.txt`'s Lean version, matches the exact SHA-256 of the normalized LF contents
@@ -17,13 +17,16 @@
 ;;;      from `MlMobile{Quant,Layout,Plan}Proofs.lean` directly against `lib/ml_mobile/{ref_numerics,
 ;;;      kernels_q8,ref_layout,ampk_defs,ampk_plan_check,ref_sample}.aln` and the local verify_*.aln
 ;;;      modules. Vision compares the paired contracts to ref_vision and independent
-;;;      boundaries; the Lean manifest additionally replays the pinned native leaf.
+;;;      boundaries; the Lean manifest additionally replays the pinned native leaf. Control compares
+;;;      a fresh Lean extraction with Pure Alien, independent answers and native execution.
 ;;;
 ;;; Usage: check-ml-mobile-vectors.aln [--check | --self-test | --emit-replay] [--require-native]
 
 (import crypto :as crypto)
 (import obligation_ids :as ids)
 (import native_bounds :as bounds)
+(import control_vectors :as cv)
+(import verify_control :as vc)
 (import sh :as sh)
 (import str :as s)
 (import verify_ml_anchors :as anchors)
@@ -48,6 +51,9 @@
 ;; Vision pins cover both the entire native leaf and the extractable contract.
 (def- vision-lean-path () -> str "bench/verify/ml_mobile/MlMobileVisionProofs.lean")
 
+;; Control pins bind three native leaves and their integer projections.
+(def- control-lean-path () -> str "bench/verify/ml_mobile/MlMobileControlProofs.lean")
+
 ;; Both extracted and pinned-model proofs retain independent domain pins.
 (def- pinned-pairs () -> (list (pair str str))
   (list
@@ -57,9 +63,10 @@
           "bench/verify/ml_mobile/MlMobileLayoutProofs.pins")
     (cons "bench/verify/ml_mobile/MlMobilePlanProofs.lean"
           "bench/verify/ml_mobile/MlMobilePlanProofs.pins")
-    (cons (vision-lean-path) "bench/verify/ml_mobile/MlMobileVisionProofs.pins")))
+    (cons (vision-lean-path) "bench/verify/ml_mobile/MlMobileVisionProofs.pins")
+    (cons (control-lean-path) "bench/verify/ml_mobile/MlMobileControlProofs.pins")))
 
-;; Exact expected obligation counts per canonical ml_mobile Lean file in bench/verify/ml_mobile/theorems.txt (total 97).
+;; Exact expected obligation counts per canonical ml_mobile Lean file in theorems.txt.
 (def- manifest-expected-counts () -> (list (pair str i64))
   (list
     (cons "bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean" 6)
@@ -69,7 +76,9 @@
     (cons "bench/verify/ml_mobile/MlMobileLayoutProofs.lean" 16)
     (cons "bench/verify/ml_mobile/MlMobilePlanProofs.lean" 21)
     (cons "bench/verify/ml_mobile/MlMobileVisionContracts.lean" 7)
-    (cons (vision-lean-path) 12)))
+    (cons (vision-lean-path) 12)
+    (cons "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean" 15)
+    (cons (control-lean-path) 19)))
 
 ;; Build lookup map of canonical ml_mobile Lean file -> exact required obligation count.
 (def- manifest-expected-map ((xs (list (pair str i64))) (acc (map str i64))) -> (map str i64)
@@ -177,7 +186,7 @@
               ver
               "")))))))
 
-;; Strictly validate theorems.txt (unique valid lean_version, canonical 8 files only, exact 97 obligations).
+;; Strictly validate theorems.txt (unique valid lean_version, canonical 10 files only, exact 131 obligations).
 (def- parse-theorems-manifest ((raw str)) -> (pair bool str)
   (let ((exp-map (manifest-expected-map (manifest-expected-counts) (map))))
     (parse-manifest-loop (s/split-lines (normalize-lf raw)) 1 "" (map) (map) exp-map 0)))
@@ -190,8 +199,8 @@
       (cond
         ((fx= (len ver) 0) (cons nil "theorems.txt missing valid lean_version: line"))
         ((not (null cerr)) (cons nil cerr))
-        ((not (fx= cnt 97))
-         (cons nil (cat "theorems.txt total obligation count mismatch: got " (str cnt) ", expected 97")))
+        ((not (fx= cnt 131))
+         (cons nil (cat "theorems.txt total obligation count mismatch: got " (str cnt) ", expected 131")))
         (t (cons t ver))))
     (let ((tr (s/trim (car lines))))
       (cond
@@ -535,6 +544,18 @@
         (cons "unit-kmax" (rv/vis-kmax 1)) (cons "max-row-bytes" (+ 1 (vv/rgb-index 4096 2 4095)))
         (cons "last-float" (vv/norm-index 268435455))))
 
+;; Compare the projected scratch bound and masked status to the planner and reference sampler.
+(def- live-control-consts () -> (pair bool any)
+  (let ((end (ap/role-size (make-const-str (ad/prefix-bytes) 0) 12))
+        (masked (- 0 (car (rs/sample-step (list 1.0) (list nil) nil 0.0 0 1.0 0.0 1.0 0 0 0 0)))))
+    (cond
+      ((not (= end (vc/heap-end 65536))) (cons nil "control heap-end disagrees with TOKENIZER_SCRATCH"))
+      ((not (= masked (vc/finish 2 0 0))) (cons nil "control masked error disagrees with ref_sample"))
+      (t (cons t (list (cons "grammar-reject" (vc/step 6 0 0))
+                       (cons "history-bytes" (+ 4 (vc/history-byte 131072 131072)))
+                       (cons "heap-base" (vc/heap-end 0)) (cons "heap-end" end)
+                       (cons "vocab-limit" (vc/limit 134217728 0 0)) (cons "masked" masked)))))))
+
 ;; Dispatch live constants for each canonical proof file, failing closed on unknown paths.
 (def- live-consts-for ((lean-file str)) -> (pair bool any)
   (cond
@@ -542,6 +563,7 @@
     ((equal lean-file "bench/verify/ml_mobile/MlMobileLayoutProofs.lean") (cons t (live-layout-consts)))
     ((equal lean-file "bench/verify/ml_mobile/MlMobilePlanProofs.lean") (cons t (live-plan-consts)))
     ((equal lean-file (vision-lean-path)) (cons t (live-vision-consts)))
+    ((equal lean-file (control-lean-path)) (live-control-consts))
     (t (cons nil (cat "unknown lean-file (no live constant binding): " lean-file)))))
 
 ;; Audit one (lean-file, pins-file) pair using single-read in-memory strings (zero TOCTOU).
@@ -585,6 +607,7 @@
            ((not (equal got-sha want-sha))
             (cons nil (cat pins-file ": prefix-sha256 mismatch (got " got-sha ", pinned " want-sha ")")))
            ((and (not (equal lean-file (plan-lean-path))) (not (equal lean-file (vision-lean-path)))
+                 (not (equal lean-file (control-lean-path)))
                  (fx> (len (at pv 6)) 0))
             (cons nil (cat pins-file ": unexpected piece-sha256")))
            ((not (car cres)) (cons nil (cat pins-file ": " (cdr cres))))
@@ -628,7 +651,7 @@
 ;; Bind the exact production closure as well as the proof-file digests and live constants in .pins.
 (def- source-pins () -> (list (pair str str))
   (list
-    (cons "ml_mobile/ref_numerics" "52c86672a9ceeda543b00aaca65bad2043ac65239cf6e79d7623e9a8bb087392")
+    (cons "ml_mobile/ref_numerics" "e4e1702ce29acee1550fde00dd445b7983e49d623d0b787806f3490443cec508")
     (cons "ml/bin_codec" "87c536e6ee3e1dd8812b5956a0dcb4af45dbdd599a9a8bed333a5cbe267a1a4b")
     (cons "ml/num" "d39a18ca5629e88761bc84e744cbd86ee1851b0c6833381d488326c669c28cc7")
     (cons "ml_mobile/kernels_q8" "5fa74d73195b8c1dd5f754db4ff455b4b4fa47d0ca7d3248cecb548cb6047818")
@@ -673,17 +696,18 @@
       (cons t "ok") (cons nil "piece-sha256 mismatch for vision native leaf or contract"))))
 
 ;; Audit all committed proof/pin pairs from disk, returning failure count.
-(def- check-all-pins ((pairs (list (pair str str))) (manifest-ver str)) -> i64 (!io !fs-ro !try)
+(def- check-all-pins ((pairs (list (pair str str))) (manifest-ver str) (host (pair str str)) (self bool))
+  -> i64 (!io !fs !fs-ro !exec !try)
   (if (null pairs)
     0
     (let* ((lf (car (car pairs))) (pf (cdr (car pairs))))
       (cond
         ((not (sh/file-p lf))
          (progn (print-err (cat "[FAIL] missing proof file: " lf))
-                (fx+ 1 (check-all-pins (cdr pairs) manifest-ver))))
+                (fx+ 1 (check-all-pins (cdr pairs) manifest-ver host self))))
         ((not (sh/file-p pf))
          (progn (print-err (cat "[FAIL] missing pins file: " pf))
-                (fx+ 1 (check-all-pins (cdr pairs) manifest-ver))))
+                (fx+ 1 (check-all-pins (cdr pairs) manifest-ver host self))))
         (t
          (let* ((pins (read-file pf))
                 (a (audit-pin-pair lf (read-file lf) pf pins manifest-ver))
@@ -693,12 +717,13 @@
                      ((equal lf (vision-lean-path))
                       (audit-vision-pin pins (read-file "lib/ml_mobile_vision_native.aln")
                                        (read-file "bench/verify/ml_mobile/verify_vision.aln")))
-                     (t a)))
-                (r (if (car p) a p)))
-           (if (car r)
-             (progn (print (cat "[PASS] pin " (cdr r))) (check-all-pins (cdr pairs) manifest-ver))
-             (progn (print-err (cat "[FAIL] pin " (cdr r)))
-                    (fx+ 1 (check-all-pins (cdr pairs) manifest-ver))))))))))
+                     ((equal lf (control-lean-path)) (cv/run (at (cdr (parse-pins pins)) 6) host self))
+                     (t a))))
+           (if (car p)
+             (progn (print (cat "[PASS] pin " (cdr a) (if (equal lf (control-lean-path)) (cat ": " (cdr p)) "")))
+                    (check-all-pins (cdr pairs) manifest-ver host self))
+             (progn (print-err (cat "[FAIL] pin " (cdr p)))
+                    (fx+ 1 (check-all-pins (cdr pairs) manifest-ver host self))))))))))
 
 ;; ---- Quant differential vectors (MlMobileQuantProofs vs ref_numerics + kernels_q8 + ref_layout + verify_quant) ----
 
@@ -1780,14 +1805,15 @@
                   (t (print-err (cat "[FAIL] " label ": " (cdr r))) 1))))
       (anchor-cases pair mver raw pins (cdr xs) (fx+ bad err)))))
 
-;; Run the same rehashed mutations as the provenance checker against all four live proof files.
+;; Run the same rehashed mutations as the provenance checker against all five live proof files.
 (def- anchor-tests ((mver str)) -> i64 (!io !fs-ro)
   (let* ((pairs (pinned-pairs)) (q (car pairs)) (l (cadr pairs)) (p (at pairs 2))
          (a (anchor-cases l mver (normalize-lf (read-file (car l))) (read-file (cdr l)) (cases/layout) 0))
          (b (anchor-cases p mver (normalize-lf (read-file (car p))) (read-file (cdr p)) (cases/plan) a))
-         (v (at pairs 3))
+         (v (at pairs 3)) (ctrl (at pairs 4))
          (qn (anchor-cases q mver (normalize-lf (read-file (car q))) (read-file (cdr q)) (cases/quant) b))
          (vn (anchor-cases v mver (normalize-lf (read-file (car v))) (read-file (cdr v)) (cases/vision) qn))
+         (cn (anchor-cases ctrl mver (normalize-lf (read-file (car ctrl))) (read-file (cdr ctrl)) (cases/control) vn))
          (c (anchor-decoy q mver "q8-acc-limit 520192 \"-520192 <= acc /\\\\ acc <= 520192)\""
               "q8-acc-limit 520191 \"-520191 <= acc /\\\\ acc <= 520191)\""
               "-- q8-acc-limit -520191 <= acc /\\ acc <= 520191)"
@@ -1796,7 +1822,7 @@
                    "  /- /- nested -/ nt <= 63 -/ (s : String) : \"a\\\"nt <= 63\" = s := by\n"))
          (clean (anchors/masked-code src)))
     (if (and (s/contains clean "(s : String)") (not (s/contains clean "nt <= 63")))
-      (fx+ vn c) (progn (print-err "[FAIL] Lean comment/string masking") 1))))
+      (fx+ cn c) (progn (print-err "[FAIL] Lean comment/string masking") 1))))
 
 ;; Check both clipped edges, an interior span, a rejected capacity and the extreme upscale.
 (def- vision-axis ((n i64) (bn i64) (o i64) (km i64)) -> bool
@@ -1871,37 +1897,51 @@
          "(axis-limit 4096 \"n <= 4096\")" "(axis-limit 16777216 \"n <= 16777216\")"
          (lambda ((m str)) (audit-pin-pair lf proof pf m mver)) "axis-limit missing from theorem axis_taps"))))
 
-;; Run positive live checks plus 26 fail-closed negative provenance/pin/manifest fixtures.
-(def- run-self-tests ((manifest-ver str)) -> i64 (!io !fs-ro !try)
+;; Fail on the digest itself, not on a parse error or a later tool failure.
+(def- reject-control-piece ((pins str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((parsed (parse-pins pins)))
+    (if (not (car parsed)) (progn (print-err (cdr parsed)) 1)
+      (expect-pin-fail "control closure" (cv/run (at (cdr parsed) 6) (cons "" "") nil)
+                       "control piece-sha256 mismatch"))))
+
+;; A validly encoded stale pin and an omitted pin both fail before launching a control probe.
+(def- control-pin-fixtures ((ver str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((lf (control-lean-path)) (pf "bench/verify/ml_mobile/MlMobileControlProofs.pins")
+         (proof (read-file lf)) (pins (read-file pf)) (old (at (cdr (parse-pins pins)) 6))
+         (run (lambda ((s0 str)) (audit-pin-pair lf proof pf s0 ver))))
+    (+ (reject-control-piece (s/replace-all pins old (make-const-str 64 48)))
+       (reject-control-piece (s/replace-all pins "(piece-sha256" ";; (piece-sha256"))
+       (expect-mutated-fail "29 (control anchor)" pins "(hn : n <= 65536)" "n <= 65536" run "canonical Lean anchor")
+       (expect-mutated-fail "30 (masked status)" pins "(masked -9)" "(masked -8)" run "pinned constant mismatch"))))
+
+;; Run fail-closed negative provenance, pin and manifest fixtures after the live vectors.
+(def- run-self-tests ((manifest-ver str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((qf "bench/verify/ml_mobile/MlMobileQuantProofs.lean")
          (qp "bench/verify/ml_mobile/MlMobileQuantProofs.pins")
          (q-raw (read-file qf))
          (p-raw (read-file qp))
-         (p-ok (check-all-pins (pinned-pairs) manifest-ver))
-         (v-ok (run-live-vectors))
          (na (run-neg-fixtures-a qf qp q-raw p-raw manifest-ver))
          (nb (run-neg-fixtures-b qf qp q-raw p-raw manifest-ver))
          (nc (run-neg-fixtures-c qf qp q-raw p-raw manifest-ver))
          (nd (fx+ (run-neg-fixtures-d manifest-ver) (anchor-tests manifest-ver)))
-         (bad (+ p-ok v-ok na nb nc nd (vision-pin-fixtures manifest-ver))))
+         (bad (+ na nb nc nd (vision-pin-fixtures manifest-ver) (control-pin-fixtures manifest-ver))))
     (if (fx= bad 0)
-      (print "[PASS] check-ml-mobile-vectors self-test: 4 pins + live vectors + 26 negative fixtures + anchor tests")
+      (print "[PASS] check-ml-mobile-vectors self-test: 5 pins + live vectors + 30 negative fixtures + anchor tests")
       nil)
     bad))
 
 ;; Keep replay stdout exclusively for Lean. Unsupported hosts still run all pure comparisons.
-(def- run-checks ((self-t bool) (emit bool) (result i64) (skipped bool)) -> i64 (!io !fs-ro !try)
+(def- run-checks ((self-t bool) (emit bool) (result i64) (host (pair str str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((mf (sh/read-file-or "bench/verify/ml_mobile/theorems.txt" ""))
          (parsed (parse-theorems-manifest mf)))
     (cond
       ((fx= result -1) (print-err "[FAIL] native pool/tensor differential or semantic mutant") 1)
       ((not (car parsed)) (print-err (cat "[FAIL] " (cdr parsed))) 1)
       ((not (replay-cases emit (if (fx= result -2) (lean-slice-end 0 3 10) result))) (print-err "[FAIL] differential replay") 1)
-      (t (let ((bad (cond (emit 0) (self-t (run-self-tests (cdr parsed)))
-                          (t (fx+ (check-all-pins (pinned-pairs) (cdr parsed))
-                                  (run-live-vectors))))))
-           (cond ((not (fx= bad 0)) 1)
-                 (skipped (print-err "[PASS-WITH-SKIPS] ml_mobile vectors: native checks incomplete") 0)
+      (t (let ((ok (or emit (and (fx= (check-all-pins (pinned-pairs) (cdr parsed) host self-t) 0)
+                                 (fx= (run-live-vectors) 0) (or (not self-t) (fx= (run-self-tests (cdr parsed)) 0))))))
+           (cond ((not ok) 1)
+                 ((equal (cdr host) "") (print-err "[PASS-WITH-SKIPS] ml_mobile vectors: native checks incomplete") 0)
                  (emit 0)
                  (t (print "[PASS] ml_mobile vectors: KV, scale, scratch, stack, tensor and pool checks")
                     0)))))))
@@ -1915,9 +1955,9 @@
   (let ((tag (if required "[FAIL]" "[SKIP]")) (arm (equal arch "aarch64")))
     (if (not (supported? os arch))
       (progn (print-err (cat tag " native differential: unsupported host " os "/" arch))
-             (if required 1 (run-checks self emit -2 t)))
+             (if required 1 (run-checks self emit -2 (cons "" ""))))
       (let* ((tools (bounds/tools)) (missing (bounds/missing tools)) (skip (not (equal missing ""))))
-        (if skip (print-err (cat tag " KV_WRITE and I8MM: " missing " not found")) nil)
+        (if skip (print-err (cat tag " KV_WRITE, I8MM and native control: " missing " not found")) nil)
         (if (and required skip) 1
           (sh/with-temp-dir "mlm-native"
             (lambda ((dir str))
@@ -1925,7 +1965,8 @@
                 (cond
                   ((and (not skip) (equal stack "")) (print-err "[FAIL] production KV or I8MM differential") 1)
                   ((and self (not (q4-fault dir))) (print-err "[FAIL] Q4_K semantic mutation") 1)
-                  (t (let ((rc (run-checks self emit (check-native dir arm) skip)))
+                  (t (let* ((host (cons (cat arch "-linux") (if skip "" (cdr tools))))
+                            (rc (run-checks self emit (check-native dir arm) host)))
                        (if (and emit (not skip) (fx= rc 0)) (print stack) nil) rc)))))))))))
 
 ;; Fail closed on source drift on every host, including optional non-Linux runs.

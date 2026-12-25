@@ -59,6 +59,12 @@
        "8cf342fb3824a35715bf5079fbf036d8c497ff52c1b4851ff5a2d68f75adfa7e")
       ((equal decl "theorem row_partition_cover")
        "620f19092668ccf0ddacff1f3737edfb642be03df4686e2c03e9f3dff870f219")
+      ((equal decl "theorem sampler_capacity")
+       "5760385d4fbe5384d50546c27fa652c5fc2204fe5ac4e5ccf992e211803e496e")
+      ((equal decl "theorem heap_edge")
+       "20d72aacee595e1e8cffa757dc903f732c9640db29ccb081e4d1ea3545d56d30")
+      ((equal decl "theorem merge_unpack")
+       "5d4ffe5e794b7d2c892659db95aebe749a77448968d075f86f82c206424b2798")
       ((equal decl "theorem axis_taps")
        "aedf17578c2c6859caacbd749e7dbdfe59908ceca4ea3e63febaaf213cba62b4")
       ((equal decl "theorem norm_buffers")
@@ -80,6 +86,10 @@
       ((equal file "bench/verify/ml_mobile/MlMobileLayoutProofs.lean")
        (list (vec "thread-limit" "theorem row_partition_cover" "(_hnt64 : nt <= {N})")
              (nat-anchor "span-align" "spanAlign") (nat-anchor "span-max-size" "spanMaxSize")))
+      ((equal file "bench/verify/ml_mobile/MlMobileControlProofs.lean")
+       (list (vec "sampler_capacity.heap-bytes" "theorem sampler_capacity" "8*i+8 <= 8*v /\\ 8*v <= {N}")
+             (vec "heap_edge.heap-slots" "theorem heap_edge" "(hn : n <= {N})")
+             (vec "merge_unpack.rank-bound" "theorem merge_unpack" "rank < merges /\\ merges < {N}")))
       ((equal file "bench/verify/ml_mobile/MlMobileVisionProofs.lean")
        (list (vec "axis-limit" "theorem axis_taps" "n <= {N}" ")")
              (vec "target-limit" "theorem axis_taps" "bn <= {N}" ")")
@@ -126,7 +136,7 @@
                            "namespace" "end" "open" "section" "mutual" "class" "instance" "example"
                            "set_option" "attribute")))))))
 
-  ;; Default arguments may contain assignments across lines. The two vision statements also
+  ;; Default arguments may contain assignments across lines. Several statements also
   ;; have leading let bindings; include those assignments and their entire bodies in the seal.
   (def- statement ((lines (list str)) (dp i64) (db i64) (dc i64) (acc (list str))) -> str
     (if (null lines) ""

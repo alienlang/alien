@@ -5,7 +5,7 @@
 ;;; Verifies (fail closed):
 ;;;   1. Lean 4 binary is present and its version + commit match bench/verify/ml_mobile/theorems.txt.
 ;;;   2. Every manifest line is valid (no malformed lines, no duplicates), and every manifest file is audited.
-;;;   3. Each Lean file is read ONCE into a private snapshot; extraction freshness for verify_{quant,layout,plan,vision}.aln
+;;;   3. Each Lean file is read ONCE into a private snapshot; extraction freshness for all five verify_*.aln files
 ;;;      is verified against those exact snapshot bytes (zero TOCTOU between freshness, audit, and hashing).
 ;;;   4. Standalone `#print axioms` lines (at lexer CODE state, outside comments/strings/raw-strings/char-literals/
 ;;;      guillemets, with no leading closing delimiters) are stripped with an independent raw-byte diff check,
@@ -31,6 +31,8 @@
               "MlMobileQuantTypedExtracted")
         (list "bench/verify/ml_mobile/verify_layout.aln" "bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean"
               "MlMobileLayoutTypedExtracted")
+        (list "bench/verify/ml_mobile/verify_control.aln" "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean"
+              "MlMobileControlTypedExtracted")
         (list "bench/verify/ml_mobile/verify_plan.aln" "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
               "MlMobilePlanContracts")
         (list "bench/verify/ml_mobile/verify_vision.aln" "bench/verify/ml_mobile/MlMobileVisionContracts.lean"
@@ -40,10 +42,12 @@
 (def- default-files () -> (list str)
   (list "bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean"
         "bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean"
+        "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean"
         "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
         "bench/verify/ml_mobile/MlMobileVisionContracts.lean"
         "bench/verify/ml_mobile/MlMobileQuantProofs.lean"
         "bench/verify/ml_mobile/MlMobileLayoutProofs.lean"
+        "bench/verify/ml_mobile/MlMobileControlProofs.lean"
         "bench/verify/ml_mobile/MlMobilePlanProofs.lean"
         "bench/verify/ml_mobile/MlMobileVisionProofs.lean"))
 
@@ -1289,6 +1293,10 @@
                 (let* ((snaps (snapshot-inputs files dir 0 (map)))
                        (bad (run-self-test lean dir snaps reqs)))
                   (sh/rm-rf dir) (if (fx= bad 0) 0 1)))
+               ;; Keep the standalone gate fail-closed if both a theorem and its manifest row disappear.
+               ((not (fx= (len reqs) 131))
+                (print-err (cat "[FAIL] verify-ml-mobile: expected 131 pinned obligations, got " (str (len reqs))))
+                (sh/rm-rf dir) 1)
                (t
                 (let ((miss-files (missing-manifest-files (manifest-files reqs (map) nil) files)))
                   (if (not (null miss-files))

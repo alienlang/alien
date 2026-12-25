@@ -5,11 +5,17 @@ This document defines Alien's canonical 3-tier Lean 4 proof provenance policy, t
 ## Toolchain Pin & Enforcement Tooling
 
 - **Repo-wide Lean 4 toolchain pin**: [`lean-toolchain`](../../../lean-toolchain) pins the default Elan toolchain to `leanprover/lean4:v4.36.0` (exact commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`), unifying default `make verify-*` runs under Lean 4.36.0; `LEAN=` overrides stay optional in `Makefile`.
-- **Reusable `.pins` verifier**: [`bench/verify/check-lean-pins.aln`](../../../bench/verify/check-lean-pins.aln) verifies Wave 7/8 prefix-SHA-256 manifests (`AlienWebWave7Safety.pins`, `AlienWebWave8Safety.pins`), `(ml-mobile-pin ...)` manifests (`MlMobile{Layout,Plan,Quant,Vision}Proofs.pins`), `(pure-aln-gpu-sm90a-pin ...)` manifests (`PureAlnGpuSm90aProofs.pins`), `(db-mobile-pin ...)` manifests (`DbMobileProofs.pins`), and structured `(lean-pins ...)` (`AlienOSModel.pins`) or `key = value` manifests.
+- **Reusable `.pins` verifier**: [`check-lean-pins.aln`](../../../bench/verify/check-lean-pins.aln) verifies
+  prefix-SHA-256 manifests (`AlienWebWave7Safety.pins`, `AlienWebWave8Safety.pins`), `(ml-mobile-pin ...)`
+  manifests (`MlMobile{Control,Layout,Plan,Quant,Vision}Proofs.pins`), `(pure-aln-gpu-sm90a-pin ...)` manifests
+  (`PureAlnGpuSm90aProofs.pins`), `(db-mobile-pin ...)` manifests (`DbMobileProofs.pins`), and structured
+  `(lean-pins ...)` (`AlienOSModel.pins`) or `key = value` manifests.
   - Pins live constants, struct offsets, enum tags, whole-prefix SHA-256 digests, and wired differential harnesses across `.aln`, `.h`, `.c`, `.cu`, `.cuh`, and `.lean` files.
   - Enforces repo containment, C whole-file `#ifndef` include guards, lexical comment/string/char/guillemet/raw-string masking, C octal/unsigned/width rules, Lean balanced expressions and inner/declared integer width bounds, `O(N+K)` cached per-file symbol indexing, strict clause kinds, and proof-binding `--expect-lean-file`; fails closed on any 1-value mismatch or missing symbol.
-  - Check all 10 manifests, including [Vision](../../../bench/verify/ml_mobile/MlMobileVisionProofs.pins), `AlienOSModel.pins` and `verify_touch_theorems.pins`: `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean`
-  - Run the 177 positive and negative self-tests:
+  - Check all 11 manifests, including [Control](../../../bench/verify/ml_mobile/MlMobileControlProofs.pins),
+    [Vision](../../../bench/verify/ml_mobile/MlMobileVisionProofs.pins), `AlienOSModel.pins` and
+    `verify_touch_theorems.pins`: `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean`
+  - Run the 183 positive and negative self-tests:
     `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --self-test`
   - Fail closed when no `lean` binary is installed: pass `--require-lean` (default emits an explicit `[SKIP]` line when `lean` is absent while still verifying `lean-toolchain`)
 - **3-tier provenance checker, auditor, and ratchet**: [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln) (implemented in [`bench/verify/rv_provenance.aln`](../../../bench/verify/rv_provenance.aln)) provides:
@@ -45,16 +51,16 @@ Once wired into `check_pre_push.aln` via `--provenance-ratchet`, all newly added
 
 ## Snapshot Inventory Summary
 
-- **`--provenance-audit`** scans `bench/verify/` and `lib/`: 436 Lean files, including 150 generated files
+- **`--provenance-audit`** scans `bench/verify/` and `lib/`: 444 Lean files, including 154 generated files
   and preludes, two support libraries and tactics, and 14 negative fixtures.
-  - Of 270 proof files, 131 carry `extracted`, 6 carry `pinned-model` and 26 carry `design-spec`.
+  - Of 274 proof files, 135 carry `extracted`, 6 carry `pinned-model` and 26 carry `design-spec`.
   - The 107 untagged legacy files comprise 23 extracted, 10 pinned and 74 unpinned files. No tags are invalid.
-- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 438 Lean files, including the U64
-  benchmark and diffusion driver outside those two trees. This structural audit records 150 quarantined
-  extracts, 169 support files and 119 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
+- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 446 Lean files, including the U64
+  benchmark and diffusion driver outside those two trees. This structural audit records 154 quarantined
+  extracts, 173 support files and 119 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
   It reports 23 resource overrides across 16 files.
 - **[Extraction manifest](../../../bench/verify/check-lean-extraction.aln)**: `--check-manifest` reports
-  148 checks covering all registered extraction targets.
+  152 checks covering all registered extraction targets.
 - **AlienOS `--typed` Extracted Proof Migration (Waves 1 & 2)**:
   - **Wave 1** added 3 `--typed` generated modules (`OsRefKernelTypedExtracted.lean`, `OsSpecTypedExtracted.lean`, `OsFsFlashJournalTypedExtracted.lean`; 36 generated public theorems) and 3 `-- @alien-proof: extracted` suites (`OsRefKernelTypedProofs` `RK1..RK13`, `OsSpecTypedProofs` `OSP1..OSP15`, `OsFsFlashJournalTypedProofs` `FJE1..FJE15`; 79 public / 136 total), plus fixed `OsAccessSafety.lean`'s `[AValModel]` synthesis.
   - **Wave 2** added 4 `--typed` generated modules (`OsFsWireTypedExtracted.lean`, `OsBootKeystoreTypedExtracted.lean`, `OsIpcCapTypedExtracted.lean`, `OsNetHardeningTypedExtracted.lean`; 136 auto `*_aval_bridge` theorems) and 4 `-- @alien-proof: extracted` suites (`OsFsWireTypedProofs` `FSW1..FSW14`, `OsBootKeystoreTypedProofs` `BK1..BK15`, `OsIpcCapTypedProofs` `IC1..IC15`, `OsNetHardeningTypedProofs` `NHT1..NHT14`; 194 public / 309 total, `0 sorry`, 100% `#print axioms` audited).
@@ -120,9 +126,11 @@ Each entry names a proof file and its imported module, with the extraction check
   - `bench/verify/game/GameProofs.lean` (`GameExtracted`; check `bench/verify/game/check-game-extraction.aln`), `bench/verify/media/MediaProofs.lean` (`MediaExtracted`; check `bench/verify/media/check-media-extraction.aln`); `bench/verify/privacy/PrivacySafety.lean` (`PrivacyPolicyExtracted`; check `Makefile` `verify-mvc`, live privacy cert re-emission)
   - `bench/verify/touch/TouchExtractedProof.lean` (`TouchExtracted`; check `bench/verify/run_verify.aln` `--touch-extract`), `bench/verify/touch_kit/TouchKitExtractedProof.lean` (`TouchKitExtracted`; check `bench/verify/run_verify.aln` `--touch-kit-extract`)
 
-- **ML Mobile:** `MlMobile{Quant,Layout}Proofs.lean` import `MlMobile{Quant,Layout}TypedExtracted.lean`.
-  The [97 obligations](../../../bench/verify/ml_mobile/theorems.txt) include 10 new companion theorems,
-  three new specifications and two representation bridges. B13 and B17 keep their stable registry IDs.
+- **ML Mobile:** `MlMobile{Quant,Layout,Control}Proofs.lean` import their paired `*TypedExtracted` modules.
+  The [131 obligations](../../../bench/verify/ml_mobile/theorems.txt) include 33 generated specifications,
+  two representation bridges and 96 companion theorems. B13 and B17 keep their stable registry IDs.
+  Control pins three production modules and their projections. Its replay rejects 28 native mutations and
+  one re-extracted sampler fault on the tested inputs.
   The `extract:*` classification records a structural link, not per-claim production mutation coverage.
 
 ## Currently Pinned-Model Proof Files (16)

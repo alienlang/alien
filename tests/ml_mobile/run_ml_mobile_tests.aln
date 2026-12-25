@@ -23,6 +23,7 @@
     ((equal id "pure")
      (list (list "strict build (none) bench/verify/ml_mobile/verify_quant.aln")
            (list "strict build (none) bench/verify/ml_mobile/verify_layout.aln")
+           (list "strict build (none) bench/verify/ml_mobile/verify_control.aln")
            (list "strict build (none) bench/verify/ml_mobile/verify_plan.aln")
            (list "strict build (none) bench/verify/ml_mobile/verify_vision.aln")))
     ((equal id "fmt") (list (list "alien-fmt --check")))
@@ -207,6 +208,7 @@
          (bench-mods (keep-bench-pure (with-suffix (walk-dirs (list "bench/ml_mobile")) ".aln"))))
     (pure-loop (append lib-mods (append (list "bench/verify/ml_mobile/verify_quant.aln"
                                               "bench/verify/ml_mobile/verify_layout.aln"
+                                              "bench/verify/ml_mobile/verify_control.aln"
                                               "bench/verify/ml_mobile/verify_plan.aln"
                                               "bench/verify/ml_mobile/verify_vision.aln") bench-mods)) dir 0)))
 

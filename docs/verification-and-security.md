@@ -774,13 +774,13 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**430** Lean 4 proof files prove **16,458 public / 23,379 total deduplicated theorems** with
+**432** Lean 4 proof files prove **16,492 public / 23,413 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 151
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 152
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -1243,28 +1243,34 @@ promotion into `.github/workflows/multi-target.yml`).
       `LC_BUILD_VERSION` minos encoding, and dual-slot hot-swap crossfade conservation.
 - **On-Device Mobile AI (`ml_mobile`) Proofs & Extracted Contracts:**
   - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/)
-    (`MlMobile{Quant,Layout}TypedExtracted`, `MlMobile{Plan,Vision}Contracts` and the four `MlMobile*Proofs` files)
-  - **Files:** 8
-  - **Public Theorems:** 97
-  - **Total Theorems:** 144
-  - **Make Target / Notes:** `make verify-ml-mobile` (also run by `make verify` and `make check`; see [Alien-ML Mobile Design](designs/ml/alien-ml-mobile-design.md#101-proofs)):
-    - 18 generated specifications and two representation bridges from
-      `bench/verify/ml_mobile/verify_{quant,layout,plan,vision}.aln`, including B35 `encoder_kv_index_bound` for
+    (`MlMobile{Quant,Layout,Control}TypedExtracted`, `MlMobile{Plan,Vision}Contracts` and five `MlMobile*Proofs` files)
+  - **Files:** 10
+  - **Public Theorems:** 131
+  - **Total Theorems:** 178
+  - **Make Target / Notes:** `make verify-ml-mobile` (also run by `make verify` and `make check`;
+    see [Alien-ML Mobile Design](designs/ml/alien-ml-mobile-design.md#101-proofs)):
+    - 33 generated specifications and two representation bridges from
+      `bench/verify/ml_mobile/verify_{quant,layout,control,plan,vision}.aln`, including B35 `encoder_kv_index_bound` for
       Whisper `ENCODER_KV`. The [extraction check](../bench/verify/ml_mobile/check-ml-mobile-extraction.aln)
       verifies byte-exact freshness without `lean`, importing `AlienPrelude` and `AlienTypedPrelude`
       via `--typed --import-prelude`.
     - Quantization and layout proofs use the paired extracted `Int` and `Bool` definitions. The gate replays
       identical operands in the `Int` and `Int64` views and checks native tensor and pool boundaries.
       Differential agreement applies to the tested inputs, not all emitted instructions.
-    - The 77 companion theorems include 44 in the two `extracted` files and 33 in the `pinned-model`
-      plan and vision files. The total also includes 47 private helpers. All four proof files retain
+    - [Control replay](../bench/verify/ml_mobile/control_vectors.aln) compares 154 Whisper transitions,
+      three prompt traces and 53 boundary cases in Pure Alien and Lean. The native probe checks blank suppression,
+      BPE heap and output writes, and sampler ordering, limits and draws on selected inputs.
+      It must reject 28 native mutations and one freshly extracted sampler limit fault, then pass again
+      on clean code. This does not prove floating-point accuracy or equivalence on untested inputs.
+    - The 96 companion theorems include 63 in the three `extracted` files and 33 in the `pinned-model`
+      plan and vision files. The total also includes 47 private helpers. All five proof files retain
       `.pins` manifests. Live `lib/ml_mobile/` differential vectors are verified by
       [`check-ml-mobile-vectors.aln`](../bench/verify/ml_mobile/check-ml-mobile-vectors.aln).
       The [native bounds replay](../bench/verify/ml_mobile/native_bounds.aln) compares two layers of
       FP16 key and value writes through the last position, including untouched rows and a trailing sentinel.
       It also cross-compiles the I8MM and DotProd tiers and checks the Plan stack theorem on the resulting
-      conservative frame sizes. Without Clang or `ld.lld`, local runs report these checks as skipped.
-      `MLM_REQUIRE_NATIVE=1` and the `lean-verify` job make both checks mandatory. The scratch comparison
+      conservative frame sizes. Without Clang or `ld.lld`, local runs skip these LLVM checks and native
+      control replay. `MLM_REQUIRE_NATIVE=1` and the `lean-verify` job require all three. The scratch comparison
       calls the [production planner](../lib/ml_mobile/ampk_plan_ops_check.aln) even without LLVM.
       Vision covers resize tap and byte bounds, signed Q22 rounding before storage, two-segment ring
       indexing, patch gathering, pool strides and tails, and RGB, planar and L2 buffer indices. These
@@ -4259,9 +4265,9 @@ promotion into `.github/workflows/multi-target.yml`).
     card-band admission, rounded division by 255, blending and exact gradient steps.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **430**
-  - **Public Theorems:** **16,458**
-  - **Total Theorems:** **23,379**
+  - **Files:** **432**
+  - **Public Theorems:** **16,492**
+  - **Total Theorems:** **23,413**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

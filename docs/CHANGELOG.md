@@ -56,6 +56,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Moved the [audio_rt Wasm benchmark](../bench/audio_rt/README.md#wasm-benchmark) from JavaScript to Alien. A bridge
   of 80 lines remains for V8 and JavaScriptCore.
 
+- Bound [mobile control proofs](designs/ml/alien-ml-mobile-design.md#101-proofs) to typed extraction.
+  - Check blank suppression, BPE packing and sampler ordering against 28 native faults and a changed sampler limit.
+
 - Moved [mobile scalar quantization and packed dot products](../ext/ml_mobile/ampk_scalar_s.aln) to
   freestanding Typed Alien-S, preserving the C API and the two-lane floating-point reduction order.
 
