@@ -25,7 +25,7 @@ const encodeTableSchema = (t) => {
   const cm = C.mapCap(t?.columns, null, 256, 'invalid table schema');
   return needList(C.wcCtlIn(30, [
     t.id ?? null, t.name ?? null, t.version ?? null, t.pkColumn ?? null, t.syncGranularity ?? 'local',
-    t.extraLocalStructs ?? 0n, cm((c) => [c?.id ?? null, c?.name ?? null, c?.type ?? null, Boolean(c?.nullable),
+    t.extraLocalStructs ?? 0n, cm((c) => [c?.id ?? null, c?.name ?? null, c?.type ?? null, !!c?.nullable,
       c?.maxBytes ?? null, optCol(c?.min), optCol(c?.max)]),
   ]), 'invalid table schema');
 };
@@ -44,7 +44,7 @@ function encodeQuerySpec(spec) {
   const out = needList(C.wcCtlIn(32, [
     tableId, ak, !a ? null : ak === 'pk' ? [a.pk] : ak === 'pk-range' ? [a.lo, a.hi] : [], null,
     sm && sm((s) => [s.col, !!s.desc, !!s.nullsLast]), pk,
-    !p ? null : pk === 'all' ? [p.limit] : pk === 'pk-cursor' ? [Boolean(p.hasAfter), p.afterPk, p.limit]
+    !p ? null : pk === 'all' ? [p.limit] : pk === 'pk-cursor' ? [!!p.hasAfter, p.afterPk, p.limit]
       : pk === 'offset' ? [p.handleId, p.lsn, p.offset, p.limit] : [],
     projection || null, budget ? [budget.maxWork, budget.maxHeap, budget.maxRows] : null, am, null,
     am === 2n ? groupCol : 0n,
@@ -60,14 +60,14 @@ function decodeQueryBody(b) {
   const rows = Array.isArray(rs) ? rs.map(([pk, values]) => ({ pk, values })) : [];
   return { handleId, lsn, hasMore, nextPk, rawBody: b, rows, workCharged, heapCharged };
 }
-// OPEN_DEFS body budget b: 5 B per list + 34 B per def + 23 B per field, so shared fields fail before expansion.
+// OPEN_DEFS body budget b: 5 B/list + 34 B/def + 23 B/field, so shared fields fail before expansion.
 const encodeSearchDefs = (defs, b = { r: C.ADMQ_MAX_BYTES - 20 }) => C.mapCap(defs, (sd) => {
   const mf = (f) => (Array.isArray(f) ? [BigInt(f[0]), Number(f[1])] : [BigInt(f.colIdx), Number(f.weight)]);
   const fs = (v) => C.mapCap(v || [], mf, C.ADMP_MAX_LIST_ITEMS, '', b, 23);
   return Array.isArray(sd)
     ? [BigInt(sd[0]), BigInt(sd[1]), fs(sd[2]), Boolean(sd[3]), BigInt(sd[4]), Boolean(sd[5])]
     : [BigInt(sd.tableId ?? sd.tid), BigInt(sd.defVersion ?? sd.def_version ?? 1), fs(sd.fields),
-      Boolean(sd.hasRank ?? sd.rankHasCol ?? false), BigInt(sd.rankCol ?? sd.rankColIdx ?? 0), Boolean(sd.rankDesc)];
+      Boolean(sd.hasRank ?? sd.rankHasCol ?? false), BigInt(sd.rankCol ?? sd.rankColIdx ?? 0), !!sd.rankDesc];
 }, C.ADMP_MAX_LIST_ITEMS, '', b, 34);
 
 export class WorkerAdmission {
@@ -111,10 +111,10 @@ export class AlienDBWorkerHost {
       _randomBytes: rb, _reqBufBytes: reqB, _respBufBytes: respB,
       _runtimeOverhead: BASE_WASM_RUNTIME_OVERHEAD + reqB + respB,
       adapter: o.adapter ?? new OpfsAdapter({ storage: o.storage, locks: o.locks, randomBytes: rb, nowMs: o.nowMs,
-        durabilityClass: o.durabilityClass }),
+        durabilityClass: o.durabilityClass, keepaliveMs: o.keepaliveMs }),
       admission: new WorkerAdmission({ maxSlots: o.maxSlots, workerMemoryBudget: o.workerMemoryBudget }),
       _bridgeFactory: o.bridgeFactory ?? ((mod, opts) => new WasmBridge(mod, opts)),
-      _compiledModules: new Map(), _fetchedModules: new Map(), _persisted: Boolean(o.persisted),
+      _compiledModules: new Map(), _fetchedModules: new Map(), _persisted: !!o.persisted,
       _workerEnv: o.workerEnv ?? globalThis,
       _enforceSyncHandleProbe: o.enforceSyncHandleProbe ?? !(o.storage || o.adapter),
       _nextDbHandle: 1, _nextIncarnation: 1n, _openDbs: new Map(), _droppedLateReports: 0,
@@ -123,7 +123,7 @@ export class AlienDBWorkerHost {
     if (o.wasmModules) for (const k of Object.keys(o.wasmModules)) this.registerWasmModule(k, o.wasmModules[k]);
   }
   get openDbCount() { return this._openDbs.size; }
-  setPersisted(v) { this._persisted = Boolean(v); }
+  setPersisted(v) { this._persisted = !!v; }
   initCodec(o = {}) {
     return this._ensureWebCodec(snapWasm(o?.codecWasmBytes), o?.codecWasmUrl, o?.wasmUrl).then((a) => ({ active: a }));
   }
@@ -274,7 +274,7 @@ export class AlienDBWorkerHost {
     const rsv = this.admission.reserve(DESTROY_ALLOWANCE);
     try { await this.adapter.destroyDatabase(name); } finally { rsv.release(); }
   }
-  // Never expose the new WAL to append before its header and the selecting slot have settled.
+  // Expose the new WAL to append only after its header and the selecting slot settle.
   async _writeSlot(s, fl, seal, slot, man, log, hdr) {
     const pair = seal && log ? this._sealLogAndMan(seal.sealBridge, seal.sealKr, C.parseLogSeq(log), hdr, man,
       seal.sealLogs) : null;
@@ -303,7 +303,7 @@ export class AlienDBWorkerHost {
       execOk(br, OP.MANIFEST_PUBLISHED, [newGen]);
       await sess.pinFile('manifest.0', false); await sess.pinFile('manifest.1', false);
       await sess.setActiveLog(newLog);
-      if (Array.isArray(newlyObs)) await this._deleteObsoleteFiles(sess, newLog, newlyObs);
+      await this._deleteObsoleteFiles(sess, newLog, newlyObs);
       return { fallbackRo: false, session: sess, activeLogName: newLog, finalManifestGen: newGen };
     } catch (e) {
       sess.closeHandles();
@@ -334,7 +334,7 @@ export class AlienDBWorkerHost {
       } = o;
       i61(sv, 'sv'); u60(gc, 'gc');
       const expLvl = profileLevelFromName(profile);
-      const obTail = C.wcCtlIn(34, [profile, openVerify ?? null, segFormat ?? null, Boolean(sealSnap), gc]);
+      const obTail = C.wcCtlIn(34, [profile, openVerify ?? null, segFormat ?? null, !!sealSnap, gc]);
       if (!Array.isArray(obTail)) throw dbErr('bad-arg', 'invalid open options');
       const sds = encodeSearchDefs(o.searchDefs ?? []);
       const rsv = this.admission.reserve(this._runtimeOverhead + BOOTSTRAP_ALLOWANCE);
@@ -379,7 +379,7 @@ export class AlienDBWorkerHost {
           hasMoreObsolete: out.hasMoreObsolete, logLedger: ledger, inFlightStorageOps: new Set(),
           pendingQueue: [], pendingHead: 0, pendingCancelTokens: new Map(), running: false, subscriptions: new Map(),
           trapped: false, draining: false, drainPromise: null, closing: false, closePromise: null, closed: false,
-          sealed: Boolean(sealSt), sealBridge: null, sealKr: 0n, sealLogs: [], ...sealSt,
+          sealed: !!sealSt, sealBridge: null, sealKr: 0n, sealLogs: [], ...sealSt,
           activeLogSeq: seq, lastSeq: seq, walDeferred: C.walDeferred(),
           activeLogSalt: sealSt?.activeLogSalt ?? new Uint8Array(sealSt ? 24 : 0), activeLogOffset: sealSt ? 100n : 0n,
         };
@@ -417,8 +417,7 @@ export class AlienDBWorkerHost {
     const { sh } = this._readReq(await a._openRead(edDir, nm), nm);
     let sb, size;
     try {
-      try { size = sh.getSize(); }
-      catch { throw dbErr('persist-failed', `size ${nm}`); }
+      try { size = sh.getSize(); } catch { throw dbErr('persist-failed', `size ${nm}`); }
       const n = C.wcCtlIn(38, [!!sealSt, exp, size]);
       if (n === -2n) return this._loadChunked(br, nm, size, sh);
       if (n == null || n < 0n) throw dbErr('database-corrupt', `${nm} size`);
@@ -468,7 +467,7 @@ export class AlienDBWorkerHost {
     }
     const [finalLsn] = execOk(br, OP.LOAD, [0n, '', new Uint8Array(0), true]);
     return {
-      selGen, activeLogSeq: actSeq, maxCkptId: maxCk, finalLsn, hasMoreObsolete: Boolean(moreObs),
+      selGen, activeLogSeq: actSeq, maxCkptId: maxCk, finalLsn, hasMoreObsolete: !!moreObs,
       endBody: execOk(br, OP.OPEN_END, [maxSeq + 1n, this._randomBytes(8)]) };
   }
   _isTrap(db, e) {
@@ -564,7 +563,7 @@ export class AlienDBWorkerHost {
     }
     return r.body;
   }
-  // Rotation fences the only dirty WAL. Close and trap drain settle it without calling back into the engine.
+  // Rotation fences the only dirty WAL. Close and trap drain settle it without re-entering the engine.
   async _flushActive(db, retiring = false) {
     const { dbId: id, incarnation: inc, activeLogName: logName } = db, l = db.logLedger.get(logName);
     if (db.durMode === C.DUR_MODE_NONE || !l || l.appendedLsn <= l.flushedLsn) return null;
@@ -669,7 +668,7 @@ export class AlienDBWorkerHost {
     if (lsn > 0n && fr?.length > 0) await this._pumpStage(db, id, db.incarnation, lsn, fr, fl);
   }
   async write(id, ops, opts = {}) {
-    const enc = C.mapCap(ops, encodeWriteOp), fl = Boolean(opts?.flush);
+    const enc = C.mapCap(ops, encodeWriteOp), fl = !!opts?.flush;
     const pt = opts?.physicalTimeMs !== undefined ? u60(opts.physicalTimeMs, 'pt') : 0n;
     return await this._enqueue(id, async (db) => {
       const [lsn, fr, fbp] = await this._stageRequest(db, OP.WRITE, (fb) => (pt > 0n ? [enc, fb, pt] : [enc, fb]));
@@ -690,15 +689,15 @@ export class AlienDBWorkerHost {
   }
   query(id, spec) { return this._qExec(id, OP.QUERY, encodeQuerySpec(spec), decodeQueryBody); }
   search(id, r) {
-    const uo = Boolean(r.unrankedOnly);
-    return this._qExec(id, OP.SEARCH, [i61(r.tableId, 't'), r.query, i61(r.k, 'k'), Boolean(r.allPrefix), uo],
+    const uo = !!r.unrankedOnly;
+    return this._qExec(id, OP.SEARCH, [i61(r.tableId, 't'), r.query, i61(r.k, 'k'), !!r.allPrefix, uo],
       ([handleId, lsn, hp, cacheHit, indexGen]) => (uo ? { handleId, lsn, hits: [], pks: hp, cacheHit, indexGen }
         : { handleId, lsn, hits: mapPairs(hp), cacheHit, indexGen }));
   }
   vectorSearch(id, r) {
     const pks = (xs) => (xs ? C.mapCap(xs, (p) => i61(p, 'p')) : null);
     return this._qExec(id, OP.VECTOR_SEARCH, [i61(r.structId, 's'), r.vector, i61(r.k, 'k'),
-      i61(r.efSearch ?? 64n, 'e'), Boolean(r.exact), pks(r.allowedPks), pks(r.bm25Pks), r.rrfK ?? 60.0],
+      i61(r.efSearch ?? 64n, 'e'), !!r.exact, pks(r.allowedPks), pks(r.bm25Pks), r.rrfK ?? 60.0],
     (res) => mapPairs(res[0]));
   }
   async maintain(id, args) {
@@ -728,7 +727,7 @@ export class AlienDBWorkerHost {
       await yieldTick();
       if (db.activeCancelObserved) throw dbErr('aborted', `cancelled ${name}`);
       const [ch, tB, cD] = this._execEngine(db, OP.CHECKPOINT_READ_CHUNK, [name, BigInt(off), BigInt(WEB_CHUNK_BYTES)]);
-      const tot = Number(tB); done = Boolean(cD);
+      const tot = Number(tB); done = !!cD;
       if (C.checkCkptChunk(off, ch.length, tot, expT, maxB, done) !== 0) throw dbErr('protocol-error', `bad ${name}`);
       if (expT < 0) expT = tot;
       if (ch.length > 0) { await onCh(ch, off, expT); off += ch.length; }
@@ -819,7 +818,7 @@ export class AlienDBWorkerHost {
     const g = i61(gid, 'groupId');
     return await this._enqueue(id, async (db) => {
       const [outG, lsn, fr, fl] = await this._stageRequest(db, op, (fb) => [g, fb]);
-      await this._stageIf(db, id, lsn, fr, fl); return { groupId: outG, lsn, flushBeforePublish: Boolean(fl) };
+      await this._stageIf(db, id, lsn, fr, fl); return { groupId: outG, lsn, flushBeforePublish: !!fl };
     });
   }
   syncCreateGroup(id, g) { return this._syncGroup(id, OP.SYNC_CREATE_GROUP, g); }
@@ -834,7 +833,7 @@ export class AlienDBWorkerHost {
       if (db.sealed) this._requireSeal(db, 'sealed sync requires keyring');
       const [kind, wire, skew, lsn, fr, fl] = await this._stageRequest(db, OP.SYNC_PASS, [peerId, pid, b]);
       await this._stageIf(db, id, lsn, fr, fl);
-      return { kind, wire: this._sealSyncWire(db, 1, wire), clockSkew: Boolean(skew), stageLsn: lsn };
+      return { kind, wire: this._sealSyncWire(db, 1, wire), clockSkew: !!skew, stageLsn: lsn };
     });
   }
   async syncStep(id, r) {
@@ -851,8 +850,8 @@ export class AlienDBWorkerHost {
       await this._stageIf(db, id, lsn, fr, fl);
       const outW = this._sealSyncWire(db, pol.outDir, role === 0n ? e0 : e1);
       return role === 0n
-        ? { role: 0n, responseWire: outW, changed: Boolean(e1), clockSkew: Boolean(skew), stageLsn: lsn }
-        : { role: 1n, kind: e0, wire: outW, clockSkew: Boolean(skew), stageLsn: lsn };
+        ? { role: 0n, responseWire: outW, changed: !!e1, clockSkew: !!skew, stageLsn: lsn }
+        : { role: 1n, kind: e0, wire: outW, clockSkew: !!skew, stageLsn: lsn };
     });
   }
   syncAbort(id, p) { return this._qExec(id, OP.SYNC_ABORT, [p], (r) => ({ remainingPasses: r[0] })); }

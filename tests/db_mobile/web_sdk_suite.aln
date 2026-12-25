@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Live Wasm32 + OPFS SDK conformance suite (35 suites).
+;;; Live Wasm32 + OPFS SDK conformance suite (38 suites).
 ;;; Builds the fixtures and scenario plans in Alien, verifies the zero-import Wasm32 ABI,
 ;;; and drives the browser APIs through web_sdk_shim.mjs under Node (V8) or Bun (JSC).
 ;;; Usage:
@@ -516,8 +516,8 @@
   (cat
     "const mkMem = (root = { kind: 'directory', name: '', ch: new Map() }) => {\n"
     "  const held = new Set();\n"
-    "  const mkF = (f) => ({ kind: 'file', name: f.name, async createSyncAccessHandle() { return {\n"
-    "    getSize: () => f.sz,\n"
+    "  const mkF = (f) => ({ kind: 'file', name: f.name, async createSyncAccessHandle() { let open = true; return {\n"
+    "    getSize() { mkMem.onSize?.(f.name, open); return f.sz; },\n"
     "    read(b, o = {}) {\n"
     "      const a = o.at ?? 0, n = Math.min(b.byteLength, Math.max(0, f.sz - a));\n"
     "      new Uint8Array(b.buffer, b.byteOffset, n).set(f.b.subarray(a, a + n)); return n;\n"
@@ -530,7 +530,7 @@
     "      }\n"
     "      f.b.set(s, a); if (e > f.sz) f.sz = e; return s.byteLength;\n"
     "    },\n"
-    "    truncate(n) { f.sz = n; }, flush() {}, close() {} }; } });\n"
+    "    truncate(n) { f.sz = n; }, flush() {}, close() { open = false; } }; } });\n"
     "  const nf = (n) => Object.assign(new Error(n), { name: 'NotFoundError' });\n"
     "  const mkD = (d) => ({ kind: 'directory', name: d.name,\n"
     "    async getDirectoryHandle(n, o = {}) {\n"
@@ -2695,7 +2695,193 @@
          (cat "Suite 37 Wave 10N regression probe failed (rc=" (str (at res 0)) "): " (at res 2)))
     0))
 
-;; CLI entrypoint: verify Wasm binaries, drive web_sdk_shim.mjs, assert all 37 suites.
+;; Module copies with an optional one-site source mutation, plus the fixtures for the keepalive probe.
+(def- keepalive-setup-js () -> str
+  (cat
+    "const [, , wd, src, mode] = process.argv, chk = (ok, m) => { if (!ok) throw new Error(m); };\n"
+    "const sleep = (ms) => new Promise((r) => setTimeout(r, ms));\n"
+    "const opts = { name: 'keep', profile: 'local', requireWritable: true,\n"
+    "  wasmBytes: new WebAssembly.Module(fs.readFileSync(wd + '/profile_local.wasm')),\n"
+    "  tables: [{ id: 1n, name: 't', version: 1n, pkColumn: 'pk',\n"
+    "    columns: [{ id: 1n, name: 'pk', type: 'i64' }] }] };\n"
+    "const put = (h, id, pk) => h.write(id, [{ kind: 'upsert', tableId: 1n, row: { pk, values: [pk] } }]);\n"
+    "const load = async (file, from, to) => {\n"
+    "  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dbm-keepalive-'));\n"
+    "  try {\n"
+    "    for (const f of fs.readdirSync(src).filter((x) => x.endsWith('.mjs'))) {\n"
+    "      let text = fs.readFileSync(path.join(src, f), 'utf8');\n"
+    "      if (f === file) {\n"
+    "        chk(text.split(from).length === 2, 'mutant site: ' + from); text = text.replace(from, () => to);\n"
+    "      }\n"
+    "      fs.writeFileSync(path.join(dir, f), text);\n"
+    "    }\n"
+    "    const at = (f) => import(pathToFileURL(path.join(dir, f)).href), C = await at('admp_codec.mjs');\n"
+    "    C.initWebCodec(new Uint8Array(fs.readFileSync(wd + '/web_codec.wasm'))); return await at('worker.mjs');\n"
+    "  } finally { fs.rmSync(dir, { recursive: true, force: true }); }\n"
+    "};\n"))
+
+;; Fake timers cover open, rotation, checkpoint, close, reopen, trap and failed open. Real timers cover the interval.
+(def- keepalive-probe-js () -> str
+  (cat
+    "const keepalive = async ({ AlienDBWorkerHost }) => {\n"
+    "  const live = new Map(), seen = [], set = globalThis.setInterval, clear = globalThis.clearInterval;\n"
+    "  let made = 0, unrefs = 0;\n"
+    "  const tick = () => { seen.length = 0; for (const { fn } of [...live.values()]) fn(); return seen.join(); };\n"
+    "  mkMem.onSize = (name, open) => { seen.push(name + (open ? '' : ':stale')); };\n"
+    "  globalThis.setInterval = (fn, ms) => {\n"
+    "    const t = { unref() { unrefs++; } }; made++; live.set(t, { fn, ms }); return t;\n"
+    "  };\n"
+    "  globalThis.clearInterval = (t) => { live.delete(t); };\n"
+    "  try {\n"
+    "    const h = new AlienDBWorkerHost(mkMem()); await h.create(opts); chk(made === 0, 'create started a timer');\n"
+    "    const { dbId } = await h.open(opts), rec = h.getDbInternalForTest(dbId), s = rec.session;\n"
+    "    chk(live.size === 1 && unrefs === 1 && [...live.values()][0].ms === 240000, 'open: one 4 min unref timer');\n"
+    "    const log = rec.activeLogName, ent = s._pinned.get(log);\n"
+    "    await put(h, dbId, 1n);\n"
+    "    const state = () => [rec.activeLogName, rec.activeLogOffset, ent.size, ent.dirty, s.openHandleCount,\n"
+    "      s.poisoned].join();\n"
+    "    const before = state();\n"
+    "    chk(tick() === log && tick() === log && state() === before, 'tick: one getSize, no state change');\n"
+    "    const size = ent.handle.getSize;\n"
+    "    ent.handle.getSize = () => { throw Object.assign(new Error('evicted'), { name: 'InvalidStateError' }); };\n"
+    "    tick(); ent.handle.getSize = size; await put(h, dbId, 2n);\n"
+    "    chk((await h.get(dbId, 1n, 2n))?.values[0] === 2n && tick() === log, 'throwing getSize broke the handle');\n"
+    "    const mid = [], flushEnt = s._flushEnt;\n"
+    "    s._flushEnt = async function (...a) {\n"
+    "      mid.push(tick()); const r = await flushEnt.apply(this, a); mid.push(tick()); return r;\n"
+    "    };\n"
+    "    rec.activeLogOffset = 8388608n; await put(h, dbId, 3n); const log2 = rec.activeLogName;\n"
+    "    chk(log2 !== log && live.size === 1 && tick() === log2, 'rotation: keepalive must follow the new log');\n"
+    "    rec.activeLogOffset = 8388608n; await h.maintainCheckpoint(dbId); const log3 = rec.activeLogName;\n"
+    "    chk(log3 !== log2 && live.size === 1 && tick() === log3, 'checkpoint: keepalive must follow the new log');\n"
+    "    chk(mid.length > 4 && !mid.join().includes('stale') && made === 1, 'rotation used a closed log');\n"
+    "    const late = [...live.values()][0].fn; await h.close(dbId); seen.length = 0; late();\n"
+    "    chk(live.size === 0 && !seen.length, 'close: the timer must stop'); await s.setActiveLog(log3);\n"
+    "    chk(live.size === 0, 'a closed session restarted its timer'); s.closeHandles();\n"
+    "    const re = (await h.open(opts)).dbId, rec2 = h.getDbInternalForTest(re), s2 = rec2.session;\n"
+    "    chk(live.size === 1 && tick() === rec2.activeLogName, 'reopen: keepalive must use the new handle');\n"
+    "    s2.closeHandles(); chk(live.size === 0, 'closeHandles leaked'); await s2.setActiveLog(rec2.activeLogName);\n"
+    "    chk(live.size === 1 && tick() === rec2.activeLogName, 'handles reopened without a keepalive');\n"
+    "    const other = { ...opts, name: 'other' }; await h.create(other);\n"
+    "    const o2 = (await h.open(other)).dbId;\n"
+    "    chk(live.size === 2, 'second database'); await h._startTrapDrain(rec2);\n"
+    "    chk(live.size === 1 && tick() === h.getDbInternalForTest(o2).activeLogName, 'trap drain: stop one timer');\n"
+    "    await h.close(o2); const n = made;\n"
+    "    h._deleteObsoleteFiles = async () => { throw new Error('late open failure'); };\n"
+    "    chk(await h.open(opts).then(() => false, (e) => e.message === 'late open failure'), 'open must fail');\n"
+    "    chk(made === n + 1 && live.size === 0, 'failed open leaked its timer'); delete h._deleteObsoleteFiles;\n"
+    "    const end = (await h.open(opts)).dbId;\n"
+    "    for (const pk of [1n, 2n, 3n]) chk((await h.get(end, 1n, pk))?.values[0] === pk, 'lost row ' + pk);\n"
+    "    await h.close(end); chk(live.size === 0, 'final close');\n"
+    "  } finally { globalThis.setInterval = set; globalThis.clearInterval = clear; }\n"
+    "  const h = new AlienDBWorkerHost({ ...mkMem(), keepaliveMs: 5 }); await h.create(opts);\n"
+    "  const { dbId } = await h.open(opts), log = h.getDbInternalForTest(dbId).activeLogName; seen.length = 0;\n"
+    "  for (let i = 0; i < 100 && seen.length < 3; i++) await sleep(5);\n"
+    "  chk(seen.length >= 3 && seen.every((x) => x === log), 'real timer: periodic getSize'); await h.close(dbId);\n"
+    "  seen.length = 0; await sleep(40); chk(!seen.length, 'real timer: calls after close');\n"
+    "  await keepaliveEdges(AlienDBWorkerHost);\n"
+    "};\n"))
+;; Rejected keepaliveMs values, 0 and bound intervals, numeric browser timer ids and closeHandles() races.
+(def- keepalive-edge-js () -> str
+  (cat
+    "const keepaliveEdges = async (AlienDBWorkerHost) => {\n"
+    "  for (const bad of [-1, 0.5, NaN, Infinity, 2147483648, false, 'junk', 10n, null]) {\n"
+    "    let code = 'accepted';\n"
+    "    try { new AlienDBWorkerHost({ ...mkMem(), keepaliveMs: bad }); } catch (e) { code = e.code; }\n"
+    "    chk(code === 'bad-argument', 'keepaliveMs ' + String(bad) + ': ' + code);\n"
+    "  }\n"
+    "  const set = globalThis.setInterval, clear = globalThis.clearInterval, live = new Map(), cleared = [];\n"
+    "  const seen = [], opened = async (extra) => {\n"
+    "    const h = new AlienDBWorkerHost({ ...mkMem(), ...extra }); await h.create(opts);\n"
+    "    const { dbId } = await h.open(opts); return { h, dbId, s: h.getDbInternalForTest(dbId).session };\n"
+    "  };\n"
+    "  let id = 0, fire;\n"
+    "  mkMem.onSize = (name, open) => {\n"
+    "    seen.push(name + (open ? '' : ':stale')); if (!open) throw new Error('InvalidStateError');\n"
+    "  };\n"
+    "  globalThis.setInterval = (fn, ms) => { fire = fn; live.set(++id, ms); return id; };\n"
+    "  globalThis.clearInterval = (t) => { cleared.push(t); live.delete(t); };\n"
+    "  try {\n"
+    "    const z = await opened({ keepaliveMs: 0 }); await put(z.h, z.dbId, 1n);\n"
+    "    chk(id === 0, 'keepaliveMs 0 started a timer'); await z.h.close(z.dbId);\n"
+    "    for (const ms of [1, 2147483647]) {\n"
+    "      const b = await opened({ keepaliveMs: ms }); chk([...live.values()].join() === String(ms), 'ms ' + ms);\n"
+    "      await b.h.close(b.dbId);\n"
+    "    }\n"
+    "    chk(id === 2 && cleared.filter(Boolean).join() === '1,2', 'numeric timer ids: ' + cleared);\n"
+    "    const r = await opened(), cur = r.s._activeLogName, got = [], open = r.s._openSyncHandle;\n"
+    "    const isOpen = (x) => { try { x.handle.getSize(); return true; } catch { return false; } };\n"
+    "    r.s._openSyncHandle = async function (...a) { const x = await open.apply(this, a); got.push(x); return x; };\n"
+    "    const hasFile = async (n) => { for await (const [f] of r.s.edDir.entries()) if (f === n) return true; };\n"
+    "    const raced = async (ln, cr, opens) => {\n"
+    "      got.length = 0; const p = r.s.setActiveLog(ln, cr); r.s.closeHandles(); const e = await p, s = r.s;\n"
+    "      const clean = s._activeLogName === null && s._pinned.size === 0 && live.size === 0;\n"
+    "      chk(e === null && clean && got.length === opens && !got.some(isOpen), 'setActiveLog raced close: ' + ln);\n"
+    "    };\n"
+    "    await raced(cur, false, 0); await raced('race.adml', true, 1); await r.s.setActiveLog(cur);\n"
+    "    await raced('rot.adml', true, 0); chk(!(await hasFile('rot.adml')), 'overtaken rotation created a log');\n"
+    "    const pending = r.s.setActiveLog(cur); r.s.closeHandles();\n"
+    "    for (let i = 0; i < 4; i++) await Promise.resolve();\n"
+    "    const fresh = await r.s.setActiveLog(cur); chk(await pending === null, 'overtaken call must answer null');\n"
+    "    fresh.handle.getSize();\n"
+    "    chk(r.s._pinned.size === 1 && r.s._pinned.get(r.s._activeLogName) === fresh, 'reacquired log lost');\n"
+    "    seen.length = 0; fire(); chk(live.size === 1 && seen.join() === cur, 'timer must touch the live handle');\n"
+    "    await r.h.close(r.dbId); const armed = id;\n"
+    "    chk(await r.s.setActiveLog('after-close.adml', true) === null, 'closed session answered a handle');\n"
+    "    chk(!(await hasFile('after-close.adml')), 'closed session created a file');\n"
+    "    chk(id === armed && live.size === 0, 'closed session armed a timer');\n"
+    "    const code = await r.s.appendLog(cur, new Uint8Array(1)).then(() => 'ok', (e) => e.code);\n"
+    "    chk(code === 'persist-failed' && r.s.poisoned, 'append after close: ' + code);\n"
+    "  } finally { globalThis.setInterval = set; globalThis.clearInterval = clear; }\n"
+    "  const z = await opened({ keepaliveMs: 0 }); seen.length = 0; await sleep(40);\n"
+    "  chk(!seen.length, 'keepaliveMs 0 spins: ' + seen.length); await z.h.close(z.dbId);\n"
+    "};\n"))
+
+;; Every mutant must fail the probe. The leave and close modes must exit without help from process.exit.
+(def- keepalive-main-js () -> str
+  (cat
+    "if (mode === 'mutants') {\n"
+    "  await keepalive(await load());\n"
+    "  const A = 'opfs_adapter.mjs', survived = [];\n"
+    "  for (const m of [[A, '240_000', '600_000'], [A, ')).unref?.();', '));'], [A, '.unref?.();', '.unref();'],\n"
+    "    [A, 'clearInterval(this._keepalive);', ''], [A, 'this._keepalive = 0;', ''],\n"
+    "    [A, 'if (this._closed) return null; ', ''], [A, ' && !this._keepalive)', ')'], [A, 'this._gen++; ', ''],\n"
+    "    [A, 'if (this._closed || this._gen !== g) return null;', ''], [A, 'if (this._gen !== g) return null;', ''],\n"
+    "    [A, '!c && g !== undefined && (this._closed || this._gen !== g)', 'false'], [A, 'ln, cr, g);', 'ln, cr);'],\n"
+    "    [A, '{ closeQuiet(e.handle); return null; }', '{ return null; }'],\n"
+    "    [A, 'if (!e) { this._poisoned = true; ', 'if (!e) { '],\n"
+    "    [A, '!Number.isInteger(km) || ', ''], [A, 'km < 0 || ', ''], [A, ' || km > 0x7fffffff', ''],\n"
+    "    [A, 'km > 0x7fffffff', 'km >= 0x7fffffff'], [A, 'this._adapter._keepaliveMs > 0 && ', ''],\n"
+    "    [A, '() => this._touchLog()', '() => { try { e.handle.getSize(); } catch {} }'],\n"
+    "    [A, '?.handle.getSize(); } catch {}', '?.handle.getSize(); } finally {}'],\n"
+    "    [A, '?.handle.getSize(); } catch {}', '?.handle.flush(); } catch {}'],\n"
+    "    ['worker.mjs', ', keepaliveMs: o.keepaliveMs', '']]) {\n"
+    "    const mod = await load(...m);\n"
+    "    if (await keepalive(mod).then(() => true, () => false)) survived.push(m.join(' => '));\n"
+    "  }\n"
+    "  chk(!survived.length, 'surviving mutants: ' + survived.join('; '));\n"
+    "} else {\n"
+    "  const { AlienDBWorkerHost } = await load(), set = globalThis.setInterval;\n"
+    "  if (mode === 'close') globalThis.setInterval = (...a) => Object.assign(set(...a), { unref: undefined });\n"
+    "  const h = new AlienDBWorkerHost(mkMem()); await h.create(opts); const { dbId } = await h.open(opts);\n"
+    "  await put(h, dbId, 1n); if (mode === 'close') await h.close(dbId);\n"
+    "}\n"
+    "console.log('KEEPALIVE_OK');\n"))
+
+;; Run Suite 38 modes. A 60 s limit catches a 4-minute timer that keeps Node or Bun alive.
+(def- run-keepalive-probe ((root str) (js-bin str) (wasm-dir str) (modes (list str))) -> i64 (!io !fs-ro !exec !try)
+  (if (null modes)
+    0
+    (let* ((code (cat "import fs from 'node:fs';\nimport os from 'node:os';\nimport path from 'node:path';\n"
+                      "import { pathToFileURL } from 'node:url';\n"
+                      (mk-mem-js) (keepalive-setup-js) (keepalive-probe-js) (keepalive-edge-js) (keepalive-main-js)))
+           (argv (list js-bin "--input-type=module" "-" wasm-dir (sh/path-join root "ext/db_mobile/web") (car modes)))
+           (res (sh/exec-timeout 60 nil argv code)))
+      (chk (and (fx= (at res 0) 0) (equal (s/rstrip-nl (at res 1)) "KEEPALIVE_OK"))
+           (cat "Suite 38 OPFS keepalive " (car modes) " failed (rc=" (str (at res 0)) "): " (at res 2)))
+      (run-keepalive-probe root js-bin wasm-dir (cdr modes)))))
+
+;; CLI entrypoint: verify Wasm binaries, drive web_sdk_shim.mjs, assert all 38 suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (_ (if (null args) (progn (print-err "Usage: web_sdk_suite.aln <wasm-dir> [--no-codec]") (error "missing wasm-dir")) t))
@@ -2731,7 +2917,9 @@
          (_ (run-w7b-regress-probe root js-bin wasm-dir))
          (p9 (pass-suite p8 "Wave 7B R2 security, bridge hardening, fail-closed Wasm-required & parity regressions"))
          (_ (run-w10n-probe root js-bin wasm-dir))
-         (p10 (pass-suite p9 "Wave 10N MvRec Wasm result shaping, stats shape op 44 & op 30 validation")))
-    (print (cat "[PASS] web_sdk_suite.aln (" (if disable-codec "fallback" "wasm-codec") "): all " (str p10)
+         (p10 (pass-suite p9 "Wave 10N MvRec Wasm result shaping, stats shape op 44 & op 30 validation"))
+         (_ (run-keepalive-probe root js-bin wasm-dir (list "mutants" "leave" "close")))
+         (p11 (pass-suite p10 "Chromium Incognito OPFS keepalive, timer mutants and prompt process exit")))
+    (print (cat "[PASS] web_sdk_suite.aln (" (if disable-codec "fallback" "wasm-codec") "): all " (str p11)
                 " test suites passed"))
     0))

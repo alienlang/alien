@@ -1,7 +1,5 @@
-/**
- * AlienDB Mobile Web SDK: ABI 17 `web_codec.wasm` (0 imports) owns framing, validation and planning.
- * JS maps MvRec and MvU32 replies to objects and Numbers.
- */
+// AlienDB Mobile Web SDK: ABI 17 `web_codec.wasm` (0 imports) owns framing, validation and planning.
+// JS maps MvRec and MvU32 replies to objects and Numbers.
 export const ADMP_VERSION = 1, ADMP_HEADER_BYTES = 16, ADMP_MIN_BYTES = 21, ADMQ_MAX_BYTES = 16777216;
 export const ADMR_MAX_BYTES = 4194304, ADMP_MAX_DEPTH = 8, ADMP_MAX_LIST_ITEMS = 65536;
 export const ADMP_VALUE_CHARGE = 64, ADMP_SLOT_CHARGE = 32, ADMP_MAX_HEAP_BYTES = 25165824;
@@ -39,7 +37,7 @@ export class AlienDBError extends Error {
 export const dbErr = (c, m, s = 0, d = undefined) => new AlienDBError(c, m, s, d);
 const raise = (e) => { throw e; };
 export const need = (v, c, m) => v ?? raise(dbErr(c, m));
-// Read-only accessors for the corresponding _name fields.
+// Read-only accessors for _name fields.
 const defProp = Object.defineProperty;
 export const roProps = (cls, names, configurable = false) => {
   for (const k of names.split(' '))
@@ -52,7 +50,7 @@ const dvp = descs(DataView.prototype), spans = [ta, dvp].map((d) => [d.buffer.ge
 const bufs = [ArrayBuffer, globalThis.SharedArrayBuffer].map((T) => T && descs(T.prototype).byteLength.get);
 const tagOf = ta[Symbol.toStringTag].get, [bufOf, offOf, lenOf] = spans[0];
 const replyUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-// Not subarray(): it and its species are overridable. Clamped to b's intrinsic view, not its backing buffer.
+// Not subarray(): it and its species are overridable. Clamps to b's intrinsic view, not its buffer.
 const U8 = Uint8Array, sub8 = (b, s, n) => {
   const l = lenOf.call(b), a = Math.max(0, Math.min(s, l));
   return new U8(bufOf.call(b), offOf.call(b) + a, Math.max(0, Math.min(n, l - a)));
@@ -331,7 +329,7 @@ function serFree(s) {
   if (s.buf === _serPool) _serBusy = false;
 }
 const serFail = (s, c, msg) => raise(s.e = msg ? dbErr('bad-argument', msg, c) : protoErr(c));
-// Emit a tag at the start of a checked span, growing the wire buffer only when needed.
+// Emit a tag at a checked span's start, growing the wire buffer only when needed.
 function writeTag(s, tag, size, len) {
   if (s.pos + size > s.cap) {
     s.cap = Math.min(s.end, Math.max(s.cap * 2, s.pos + size));
@@ -451,7 +449,7 @@ export function snapshotArgs(v) {
   catch (e) { throw e && e === st.e ? e : dbErr('bad-arg', 'invalid args'); }
 }
 // Heap budget left after x at depth d (negative when over budget or unencodable). A byte array costs O(1) from its
-// intrinsic byteLength alone, and a list pays for all its slots before the first item getter runs.
+// intrinsic byteLength, and a list pays for all its slots before the first item getter runs.
 function heapLeft(x, d, left) {
   if (x === null || typeof x === 'boolean') return left;
   if (typeof x === 'bigint' || typeof x === 'number') return isI61(x) || Number.isFinite(x) ? left : -1;
@@ -465,8 +463,8 @@ function heapLeft(x, d, left) {
   for (let i = 0; i < len && r >= 0; i++) r = Object.hasOwn(x, i) ? heapLeft(x[i], d + 1, r) : -1;
   return r;
 }
-// Decoded heap charge of v (as the Wasm ADMP validator counts it), or cap + 1 when over cap or unencodable. A negative
-// cap answers ADMP_VALUE_CHARGE and a cap that is not a safe integer answers ADMP_MAX_HEAP_BYTES + 1.
+// Decoded heap charge of v (as the Wasm ADMP validator counts it), or cap + 1 if over cap or unencodable. Negative cap
+// gives ADMP_VALUE_CHARGE; a non-safe-integer cap gives ADMP_MAX_HEAP_BYTES + 1.
 export function mvHeapCharge(v, cap = ADMP_MAX_HEAP_BYTES) {
   if (!Number.isSafeInteger(cap)) return ADMP_MAX_HEAP_BYTES + 1;
   if (cap < ADMP_VALUE_CHARGE) return cap < 0 ? ADMP_VALUE_CHARGE : cap + 1;
@@ -586,18 +584,18 @@ export function inspectEditionWasm(ed, name, aCls, sCls, m) {
 }
 export const planEditions = (isOpen, ids) => {
   if (ids.length > WC_IO_CAP) throw dbErr('limit-exceeded', 'editions cap');
-  return Number(wcCtl(2, [Boolean(isOpen), Uint8Array.from(ids, (x) => x & 0xff)]));
+  return Number(wcCtl(2, [!!isOpen, Uint8Array.from(ids, (x) => x & 0xff)]));
 };
 export const planSealLogWindow = (hasN, curE, nxtF, durF) =>
-  need(wcCtl(3, [Boolean(hasN), curE, nxtF, durF]), 'database-corrupt', 'seal window');
+  need(wcCtl(3, [!!hasN, curE, nxtF, durF]), 'database-corrupt', 'seal window');
 // Wasm ops 21/25 require i32 Numbers (and bigint heap budgets for op 21); op 21 answers MvNull on bad input.
 export const planOpenPolicy = (fl, dm, dc, ac, sm = 0, sc = 0, rh = 0n, sh = 0n) =>
   Number(need(wcCtlIn(21, [fl, dm, dc, ac, sm, sc, rh, sh]), 'bad-argument', 'planOpenPolicy'));
-export const checkCkptChunk = (o, c, t, e, mx, d) => Number(wcCtlIn(25, [o, c, t, e, mx, Boolean(d)]) ?? -1);
+export const checkCkptChunk = (o, c, t, e, mx, d) => Number(wcCtlIn(25, [o, c, t, e, mx, !!d]) ?? -1);
 // Op 26 checks exact u/rsv/nd and truncated u60-saturated mx/bud. The wire requires finite values.
 export function checkAdmission(u, mx, rsv, bud, nd, s2 = false) {
   const f = (x) => (typeof x !== 'number' || Number.isNaN(x) || x === -Infinity ? null : Math.min(x, 2 ** 60));
-  return Number(wcCtl(26, [...[u, mx, rsv, bud, nd].map(f), Boolean(s2)]));
+  return Number(wcCtl(26, [...[u, mx, rsv, bud, nd].map(f), !!s2]));
 }
 export function clampFreeSpace(q, u, w = 0n) {
   requireWc();
@@ -605,9 +603,9 @@ export function clampFreeSpace(q, u, w = 0n) {
   const sat = (x) => (x > U60_MAX ? U60_MAX : x), free = q > u ? sat(q - u) : 0n;
   return wcCall((c) => c.e.adm_web_clamp_free(free, 0n, sat(w)));
 }
-// The sync policy record is produced by Wasm; JS only normalizes values that cannot be sent on the wire.
+// Wasm produces the sync policy record; JS only normalizes values the wire cannot carry.
 export const checkSyncPolicy = (dbS, reqS, role, inD, outD) =>
-  wcCtlIn(54, [Boolean(dbS), typeof reqS === 'boolean' ? reqS : null, role, inD ?? null, outD ?? null])
+  wcCtlIn(54, [!!dbS, typeof reqS === 'boolean' ? reqS : null, role, inD ?? null, outD ?? null])
     ?? { ok: false, rc: -1 };
 export const RPC_SPEC = [
   'newId flush stats poll',
@@ -618,7 +616,7 @@ export function buildRpcDispatch(host, extra = null) {
   const m = Object.assign(Object.create(null), {
     checkCapabilities: () => host.checkCapabilities(), initCodec: (a) => host.initCodec(a),
     create: (a) => host.create(a), open: (a) => host.open(a), close: (a) => host.close(a.dbId),
-    setPersisted: (a) => (host.setPersisted(Boolean(a?.persisted)), { persisted: host.persisted }),
+    setPersisted: (a) => (host.setPersisted(!!a?.persisted), { persisted: host.persisted }),
     syncPass: (a) => host.syncPass(a.dbId, a.peerId, a.passId, a.budgetRoundTrips),
   });
   const hostOnly = 'syncCreateGroup:groupId syncJoin:groupId unsubscribe:subId write:ops:options get:tableId:pk';

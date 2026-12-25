@@ -1,9 +1,4 @@
-/**
- * Web OPFS Storage Adapter for AlienDB Mobile (Storage Design sections 3, 5, 6.4, 7).
- * Delegates edition inspection, lifecycle action planning (create/open/destroy/stabilize),
- * destruction-gate resolution, free-space clamping, protected-file checks, and record codecs
- * to Pure-Alien Wasm32 (`web_codec.wasm` via `adm_web_ctl`).
- */
+// AlienDB Mobile OPFS adapter (Storage Design 3, 5, 6.4, 7). web_codec.wasm owns the policy.
 import * as C from './admp_codec.mjs';
 export const { isProtectedDbFile } = C;
 export const OPFS_ROOT_DIR = 'alien-db-mobile-v1', SPACE_SAMPLE_TTL_MS = 1000, ADAPTER_RECORD_MAX_BYTES = 512;
@@ -13,8 +8,8 @@ export const ED_STATE = Object.freeze({
 });
 const { dbErr, toOwnedBytes, defaultRng, errStr: errMsg, DUR_MODE_NONE, DUR_CLASS_TERM, ADMN_SLOT_BYTES } = C;
 const bytesToHex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
-const isNotFound = (e) => Boolean(e && (e.name === 'NotFoundError' || e.code === 'ENOENT'));
-const isTypeMis = (e) => Boolean(e && e.name === 'TypeMismatchError');
+const isNotFound = (e) => e?.name === 'NotFoundError' || e?.code === 'ENOENT';
+const isTypeMis = (e) => e?.name === 'TypeMismatchError';
 const closeQuiet = (h) => { try { h.close(); } catch {} };
 const rmQuiet = async (d, n) => { try { await d.removeEntry(n); } catch {} };
 const rmEntry = async (d, n, ctx, opts, fileOnly = false) => {
@@ -56,6 +51,7 @@ export class OpfsDbSession {
       _adapter: adapter, name: c.name, encName: c.encName, edId: c.edId, edDir: c.edDirHandle, _lockLease: c.lockLease,
       durMode: c.durMode, durClass: c.durClass, heapBudget: c.heapBudget, _pinned: new Map(), _cache: new Map(),
       _earlyFlushed: new Set(), _activeLogName: null, onLogFlushed: null, _poisoned: false, _closed: false,
+      _keepalive: 0, _gen: 0,
     });
   }
   get openHandleCount() { return this._pinned.size + this._cache.size; }
@@ -85,18 +81,26 @@ export class OpfsDbSession {
     if (closeAfter) closeQuiet(ent.handle);
     return true;
   }
-  async pinFile(fn, cr = false) {
+  async pinFile(fn, cr = false, g) {
     if (this._pinned.has(fn)) return this._pinned.get(fn);
-    const e = this._cache.get(fn) ?? (await this._openSyncHandle(fn, cr));
+    const c = this._cache.get(fn), e = c ?? (await this._openSyncHandle(fn, cr));
+    if (!c && g !== undefined && (this._closed || this._gen !== g)) { closeQuiet(e.handle); return null; }
     this._cache.delete(fn); this._pinned.set(fn, e); return e;
   }
+  // Chromium Incognito evicts OPFS after 10 idle minutes. getSize() prevents that; flush() does not.
+  _touchLog() { try { this._pinned.get(this._activeLogName)?.handle.getSize(); } catch {} }
   async setActiveLog(ln, cr = false) {
-    if (this._activeLogName && this._activeLogName !== ln && this._pinned.has(this._activeLogName)) {
-      const old = this._activeLogName, ent = this._pinned.get(old), cb = this.onLogFlushed;
-      this._pinned.delete(old);
+    if (this._closed) return null; const g = this._gen, old = this._activeLogName, ent = this._pinned.get(old);
+    if (ent && old !== ln) {
+      const cb = this.onLogFlushed; this._pinned.delete(old);
       await this._flushEnt(old, ent, true, false, typeof cb === 'function' ? (f) => cb.call(this, f) : null, 'rotate');
+      if (this._closed || this._gen !== g) return null;
     }
-    this._activeLogName = ln; return await this.pinFile(ln, cr);
+    this._activeLogName = ln; const e = await this.pinFile(ln, cr, g);
+    if (this._gen !== g) return null;
+    if (this._adapter._keepaliveMs > 0 && !this._keepalive)
+      (this._keepalive = setInterval(() => this._touchLog(), this._adapter._keepaliveMs)).unref?.();
+    return e;
   }
   async _acquireHandle(fn, cr = false) {
     if (this._pinned.has(fn)) return this._pinned.get(fn);
@@ -107,10 +111,9 @@ export class OpfsDbSession {
       const ev = this._cache.keys().next().value, e = this._cache.get(ev);
       this._cache.delete(ev);
       await this._flushEnt(ev, e, true, true, (f) => {
-        if (this._earlyFlushed.has(f)) this._earlyFlushed.delete(f);
-        else if (this._earlyFlushed.size >= C.STORE_EARLY_FLUSH_CAP)
-          this._earlyFlushed.delete(this._earlyFlushed.values().next().value);
-        this._earlyFlushed.add(f);
+        const ef = this._earlyFlushed;
+        if (!ef.delete(f) && ef.size >= C.STORE_EARLY_FLUSH_CAP) ef.delete(ef.values().next().value);
+        ef.add(f);
       }, 'evict');
     }
     const e = await this._openSyncHandle(fn, cr); this._cache.set(fn, e); return e;
@@ -125,6 +128,7 @@ export class OpfsDbSession {
     const snap = toOwnedBytes(b);
     const e = append ? await this.setActiveLog(fn, false)
       : (pin ? await this.pinFile(fn, true) : await this._acquireHandle(fn, at === 0));
+    if (!e) { this._poisoned = true; throw dbErr('persist-failed', `closed ${fn}`); }
     const off = append ? e.size : at;
     if (!append && off > 0 && off > e.size) throw dbErr('bad-argument', `offset ${off} > ${e.size}`);
     let w;
@@ -150,9 +154,8 @@ export class OpfsDbSession {
     if (this.durMode === DUR_MODE_NONE) return false;
     if (this._poisoned) throw dbErr('persist-failed', `poisoned ${allowDuringDrain ? 'drain ' : ''}flush ${fn}`);
     const ent = this._pinned.get(fn) || this._cache.get(fn);
-    if ((!ent || !ent.dirty) && this._earlyFlushed.has(fn)) { this._earlyFlushed.delete(fn); return false; }
-    const tgt = ent || (await this._acquireHandle(fn, false));
-    tgt.dirty = true;
+    if (!ent?.dirty && this._earlyFlushed.delete(fn)) return false;
+    const tgt = ent || (await this._acquireHandle(fn, false)); tgt.dirty = true;
     return await this._flushEnt(fn, tgt, false, true, () => this._earlyFlushed.delete(fn), 'flush');
   }
   async deleteFile(fn) {
@@ -165,13 +168,13 @@ export class OpfsDbSession {
     const o = []; for await (const [n] of this.edDir.entries()) if (C.isEngineFileName(n)) o.push(n); return o;
   }
   closeHandles() {
+    this._gen++; clearInterval(this._keepalive); this._keepalive = 0;
     for (const m of [this._pinned, this._cache]) { for (const e of m.values()) closeQuiet(e.handle); m.clear(); }
     this._earlyFlushed.clear(); this._activeLogName = null;
   }
   async close() {
     if (this._closed) return;
-    this._closed = true; this.closeHandles();
-    if (this._lockLease) { const l = this._lockLease; this._lockLease = null; await l.release(); }
+    this._closed = true; this.closeHandles(); await this._lockLease?.release();
   }
 }
 C.roProps(OpfsDbSession, 'poisoned closed');
@@ -181,14 +184,15 @@ async function rmEdDir(s, nd, ed, keep) {
 }
 export class OpfsAdapter {
   constructor(p = {}) {
-    const o = p ?? {};
+    const o = p ?? {}, { keepaliveMs: km = 240_000 } = o;
+    if (!Number.isInteger(km) || km < 0 || km > 0x7fffffff) throw dbErr('bad-argument', 'keepaliveMs');
     Object.assign(this, {
       _storage: o.storage ?? globalThis.navigator?.storage, _locks: o.locks ?? globalThis.navigator?.locks,
       _randomBytes: o.randomBytes ?? defaultRng, _nowMs: o.nowMs ?? (() => Date.now()),
       _durabilityClass: o.durabilityClass ?? DUR_CLASS_TERM,
       _strongestRootClass: o.strongestRootClass ?? DUR_CLASS_TERM,
-      quarantineRegistry: new QuarantineRegistry(C.STORE_QUAR_CAP),
-      _heldLocks: new Set(), _spaceCache: null, _writtenSinceSample: 0n,
+      quarantineRegistry: new QuarantineRegistry(),
+      _heldLocks: new Set(), _spaceCache: null, _writtenSinceSample: 0n, _keepaliveMs: km,
     });
   }
   recordBytesWritten(n) { if (n > 0) this._writtenSinceSample += BigInt(n); }
@@ -203,7 +207,7 @@ export class OpfsAdapter {
     try {
       const est = typeof this._storage?.estimate === 'function' ? await this._storage.estimate() : null;
       const toB = (v) => (typeof v === 'bigint' ? v : Number.isFinite(v) && v >= 0 ? BigInt(Math.floor(v)) : -1n);
-      if (est) fb = C.clampFreeSpace(toB(est.quota), toB(est.usage)); // -1n (absent or bad estimate) clamps to 0n
+      if (est) fb = C.clampFreeSpace(toB(est.quota), toB(est.usage)); // -1n (absent or bad) clamps to 0n
     } catch { fb = 0n; }
     this._spaceCache = { freeBytes: fb, sampledAt: this._nowMs() }; this._writtenSinceSample = 0n; return fb;
   }
@@ -213,17 +217,17 @@ export class OpfsAdapter {
     if (this._heldLocks.has(encName)) throw dbErr('locked', `${encName} locked`);
     const lockName = `${OPFS_ROOT_DIR}/${encName}`;
     return await new Promise((resolve, reject) => {
-      let rel = null, acq = false;
+      let held = false;
       const lp = reqFn.call(this._locks, lockName, { mode: 'exclusive', ifAvailable: true }, (lock) => {
         if (!lock) { reject(dbErr('locked', `${encName} locked`)); return; }
-        acq = true; this._heldLocks.add(encName);
-        return new Promise((done) => {
-          rel = async () => { this._heldLocks.delete(encName); done(); try { await lp; } catch {} };
-          resolve({ lockName, release: async () => { if (rel) { const fn = rel; rel = null; await fn(); } } });
-        });
+        held = true; this._heldLocks.add(encName);
+        return new Promise((done) => resolve({ lockName, release: async () => {
+          if (!held) return;
+          held = false; this._heldLocks.delete(encName); done(); try { await lp; } catch {}
+        } }));
       });
       lp.catch((e) => {
-        if (!acq) reject(e instanceof C.AlienDBError ? e : dbErr('persist-failed', `Lock: ${errMsg(e)}`));
+        if (!held) reject(e instanceof C.AlienDBError ? e : dbErr('persist-failed', `Lock: ${errMsg(e)}`));
       });
     });
   }
@@ -352,8 +356,8 @@ export class OpfsAdapter {
     await rmEntry(ed.edDir, '.created', 'rm .created'); this.invalidateSpaceSample();
     await rmEdDir(this, nd, ed, '.destroying');
   }
-  // Run a Wasm op 20 lifecycle plan (0=CREATE, 1=OPEN, 2=DESTROY, 3=STABILIZE; returns OPEN's selected index): one
-  // call per pass per chunk of 4096 summaries; the last arg opts into op 84 checks against the full edition count.
+  // Run a Wasm op 20 plan (0=CREATE, 1=OPEN, 2=DESTROY, 3=STABILIZE; returns OPEN's index): one call per pass per
+  // 4096 summaries. The last arg opts into op 84 edition-count checks.
   async _execPlan(op, nd, eds, encName) {
     const dc = this._durabilityClass & 0xff;
     for (let p = 0, c = 0, np = -1; p >= 0; p = np) {
@@ -363,11 +367,10 @@ export class OpfsAdapter {
         const r = C.wcCtl(20, [op, dc, sums, null, p, c, i, last, eds.length]) ?? [6n], e0 = r[0];
         if (e0 !== 0n)
           throw dbErr(typeof e0 === 'bigint' ? C.planErrName(Number(e0)) : 'protocol-error', `lifecycle ${op} (${e0})`);
-        np = Number(r[2]);
-        c = r[3];
+        np = Number(r[2]); c = r[3];
         for (let j = 0; j < r[1].length; j++) {
           const a = r[1][j], act = a[0], idx = a[1], a0 = a[2], a1 = a[3], ed = eds[idx];
-          if (act === 1) await this.finishDestroyingEdition(nd, ed, { skipBarrier: Boolean(a0) });
+          if (act === 1) await this.finishDestroyingEdition(nd, ed, { skipBarrier: !!a0 });
           else if (act === 2) { try { await this.removeGarbageEdition(nd, ed); } catch (e) { if (!a0) throw e; } }
           else if (act === 3) await rmEntry(ed.edDir, a0, `rm ${a0}`);
           else if (act === 4) {

@@ -12,6 +12,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Fixed [AlienDB Mobile](db-mobile.md) queries that exceeded the heap budget after reopening small rows
   with large column limits. Segment reads now charge stored row bytes before decoding.
 
+- Fixed [AlienDB Mobile](db-mobile.md) data loss in Chromium Incognito windows left idle for 10 minutes.
+  The Web worker now keeps the active log alive while a database is open for writing.
+
 - Fixed Android native event delivery after rebinding, keyboard focus and dismissal, bundled asset paths,
   and rounded clipping with foreground borders in [AlienTouch](touch.md).
 
