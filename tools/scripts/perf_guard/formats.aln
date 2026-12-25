@@ -1,7 +1,7 @@
 ;;; tools/scripts/perf_guard/formats.aln -- Binary format validators, section extractors,
 ;;; ELF symbol-table reader, codec tree-shaking audit, file-cap invariants, and disassembly checks.
 (module perf_guard.formats
-  (export out-path file-sha256 magic-bytes count-lines rt-tmpl-shard-p generated-src-p le le64
+  (export out-path file-sha256 magic-bytes count-lines alien-src-ext-p rt-tmpl-shard-p generated-src-p le le64
           elf-rel-p elf-segments elf-sections elf-entry seg-violations has-seg-type exec-range load-aligned-p seg-sum sec-sum secs-valid-p segs-valid-p
           rel-valid-p rel-breakdown exec-breakdown elf-breakdown elf-sym-names macho-valid-p macho-breakdown coff-valid-p coff-breakdown wasm-valid-p wasm-breakdown
           emit-valid-p output-valid-p codec-leak-syms check-codec-shake-leaks check-file-caps scan-aln-paths sum-shard-bytes rt-templates-bytes disasm-bad-count
@@ -21,6 +21,8 @@
       ((equal m "WASM") (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new 4) 0) "asm"))) (t m)))
   ;; Counts newline bytes in t0 starting at index i (wc -l semantics).
   (def count-lines ((t0 str) (i i64) (acc i64)) -> i64 (let ((p (bytes-find-byte t0 i 10))) (if (fx< p 0) acc (count-lines t0 (fx+ p 1) (fx+ acc 1)))))
+  ;; True when path or filename p has a first-class Alien source extension (.aln or Typed Alien-S .als).
+  (def alien-src-ext-p ((p str)) -> bool (or (s/ends-with p ".aln") (s/ends-with p ".als")))
   ;; Exact generator-owned runtime template shard filenames under top-level src/, matching tests/run_air_m4b_gen_templates.aln (shard-names) and Phase 0 (tools/self_test/xa_st_phase0.aln).
   (def- rt-tmpl-shard-names () -> (list str) (list "xa_air_rt_x64_tmpl_core.aln" "xa_air_rt_x64_tmpl_num.aln" "xa_air_rt_x64_tmpl_data.aln"
           "xa_air_rt_x64_tmpl_sys.aln" "xa_air_rt_x64_tmpl_sb.aln" "xa_air_rt_x64_tmpl_par.aln" "xa_air_rt_x64_tmpl_pal.aln"))
@@ -446,7 +448,7 @@
                (shards-ok (and skip-gen (not (equal tdir "")) (all-shards-reg-p tdir (rt-tmpl-shard-names)))))
           (if (and skip-gen (equal tdir "")) (vec nil nil (cat "directory missing, unreadable, or symlink: " rnorm "/air/rt/x64_tmpl"))
             (scan-aln-paths-ex paths rnorm pfx skip-gen nested shards-ok (make-map) acc))))))
-  ;; Processes pre-order `find -P -mindepth 1 -print0` entries in a single O(N) pass: lstats each entry once, records verified non-symlink directories in `seen-dir` (failing closed on generated-path dirs and all symlinks), and checks each `.aln` file's immediate parent in `seen-dir` in O(1) (zero ancestor prefix re-probing). Returns #(ok_bool recs err_msg).
+  ;; Processes pre-order `find -P -mindepth 1 -print0` entries in a single O(N) pass: lstats each entry once, records verified non-symlink directories in `seen-dir` (failing closed on generated-path dirs and all symlinks), and checks each `.aln`/`.als` file's immediate parent in `seen-dir` in O(1) (zero ancestor prefix re-probing). Returns #(ok_bool recs err_msg).
   (def- scan-find-entries ((paths (list str)) (pfx str) (pfx-len i64) (skip-gen bool) (nested bool) (shards-ok bool)
                            (seen-dir (map str bool)) (acc (list any))) -> (vec any) (!fs-ro !try)
     (if (null paths)
@@ -470,7 +472,7 @@
                    (if (and skip-gen (generated-src-rel-p rel nested shards-ok))
                      (vec nil nil (cat "not a regular file: " full))
                      (scan-find-entries (cdr paths) pfx pfx-len skip-gen nested shards-ok (put seen-dir rel t) acc)))
-                  ((s/ends-with e ".aln")
+                  ((alien-src-ext-p e)
                    (cond
                      ((not (fx= m 32768)) (vec nil nil (cat "not a regular file: " full)))
                      ((and skip-gen (generated-src-rel-p rel nested shards-ok))
@@ -487,7 +489,7 @@
   ;; True iff any path in `paths` starts with `pfx`.
   (def- any-path-starts-with-p ((paths (list str)) (pfx str)) -> bool
     (cond ((null paths) nil) ((s/starts-with (car paths) pfx) t) (t (any-path-starts-with-p (cdr paths) pfx))))
-  ;; Recursively collects #(name lines rel) for regular .aln files under dir via one checked `find -P -mindepth 1 -print0` (distinguishing EOF, empty dirs, EACCES, and partial-read EIO) followed by single-pass pre-order lstat validation with O(1) immediate-parent verification; reuses the single `src/` traversal for template-shard layout classification without an extra probe. Returns #(ok_bool recs err_msg).
+  ;; Recursively collects #(name lines rel) for regular .aln/.als files under dir via one checked `find -P -mindepth 1 -print0` (distinguishing EOF, empty dirs, EACCES, and partial-read EIO) followed by single-pass pre-order lstat validation with O(1) immediate-parent verification; reuses the single `src/` traversal for template-shard layout classification without an extra probe. Returns #(ok_bool recs err_msg).
   (def- scan-aln-locs ((dir str) (skip-gen bool) (prune-build bool)) -> (vec any) (!io !fs-ro !exec !try)
     (let ((rnorm (strip-slash dir)))
       (if (not (eq (probe-dir-entry rnorm) 'dir))

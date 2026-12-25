@@ -62,11 +62,11 @@
           ((and (s/starts-with p "docs/rendered/") (not (equal p "docs/rendered/README.md"))) 5) ((s/starts-with p "tests/data/") 6) (t 0))))
 ;; True when path p counts toward 72h organic git net endpoint delta (excludes ext/ and src/xa_compiler_all.aln).
 (def- organic-72h-path-p ((p str)) -> bool (and (not (s/starts-with p "ext/")) (not (equal p "src/xa_compiler_all.aln"))))
-;; Classifies path p for per-file advisory checks: 1 = bench json (excl perf_guard), 2 = tests aln, 3 = docs/designs md, 0 = none.
+;; Classifies path p for per-file advisory checks: 1 = bench json (excl perf_guard), 2 = tests aln/als, 3 = docs/designs md, 0 = none.
 (def- advisory-blob-kind ((p str)) -> i64
   (let ((lo (ascii-lower-loop p 0 (len p) (strbuf-new (len p)))))
     (cond ((and (s/starts-with p "bench/") (not (s/starts-with p "bench/perf_guard/")) (s/ends-with lo ".json")) 1)
-          ((and (s/starts-with p "tests/") (s/ends-with lo ".aln")) 2) ((and (s/starts-with p "docs/designs/") (s/ends-with lo ".md")) 3) (t 0))))
+          ((and (s/starts-with p "tests/") (or (s/ends-with lo ".aln") (s/ends-with lo ".als"))) 2) ((and (s/starts-with p "docs/designs/") (s/ends-with lo ".md")) 3) (t 0))))
 ;; Parses NUL-delimited `--numstat` records in O(N): mode 'diff -> #(tests-net designs-net file-net-map), mode 'org72 -> #(added deleted map).
 (def- parse-numstat-acc ((recs (list str)) (mode sym) (v1 i64) (v2 i64) (fmap (map str i64))) -> (vec any)
   (if (null recs) (vec v1 v2 fmap)
@@ -295,7 +295,8 @@
                           (equal (advisory-file-hint "bench/ml/results.json" (s/repeat "  12,\n" 500)) "") (equal (advisory-file-hint "bench/perf_guard/budgets.json" j-sm) "")
                           (equal (advisory-file-hint "bench/ml/nul.json" (cat j-sm (s/hex-to-bytes "00"))) "")) "rule (b): bench json >500 LOC & <45 B/line (excl dense/perf_guard/NUL)" f1))
          (f3 (st-chk (and (equal (advisory-file-hint "tests/a_test.aln" (s/repeat ";\n" 2500)) "") (fx> (len (advisory-file-hint "tests/sub/a_test.aln" (s/repeat ";\n" 2501))) 0)
-                          (equal (advisory-file-hint "lib/big.aln" (s/repeat ";\n" 2600)) "")) "rule (c): tests/**/*.aln > 2,500 LOC" f2))
+                          (equal (advisory-file-hint "tests/a_test.als" (s/repeat "//\n" 2500)) "") (fx> (len (advisory-file-hint "tests/sub/a_test.als" (s/repeat "//\n" 2501))) 0)
+                          (equal (advisory-file-hint "lib/big.aln" (s/repeat ";\n" 2600)) "") (equal (advisory-file-hint "lib/big.als" (s/repeat "//\n" 2600)) "")) "rule (c): tests/**/*.{aln,als} > 2,500 LOC" f2))
          (f4 (st-chk (and (equal (advisory-file-hint "docs/designs/x.md" (cat (s/repeat "x" 500) "\r\n")) "") (fx> (len (advisory-file-hint "docs/designs/compiler/x.md" (cat "ok\n" (s/repeat "x" 501) "\n"))) 0)
                           (equal (advisory-file-hint "docs/guide.md" (s/repeat "x" 600)) "") (equal (sanitize-path-loop (cat "a" (s/hex-to-bytes "1b0a7fc29b") "b") 0 7 (strbuf-new 16)) "a\\x1b\\x0a\\x7f\\xc2\\x9bb")) "rule (d) & sanitize-path: >500 B & <0x20/>=0x7F bytes escaped" f3))
          (rc (parse-raw-candidates (list (cat ":000000 120000 " s40 " " s40 " A") "tests/sym.aln" (cat ":100644 100644 " s40 " " s40 " M") "tests/shrink.aln"
