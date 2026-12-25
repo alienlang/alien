@@ -10,7 +10,7 @@
  *            bench/alien_os/alienfs_c_ref.c -o /tmp/alienfs_c_ref
  * Usage:
  *   alienfs_c_ref --fixture <8192-byte file> --parity          (probe JSON, exit 4 on self-check failure)
- *   alienfs_c_ref --fixture <8192-byte file> [--samples N] [--raw]
+ *   alienfs_c_ref --fixture <8192-byte file> [--only LEAF] [--samples N] [--raw]
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
@@ -556,53 +556,48 @@ static int run_parity(void) {
  * 7. Timed samples (ns per op) with batch digest verification outside timing
  * ------------------------------------------------------------------------- */
 
-static int run_bench(int samples, int raw) {
-  double s_acc[64], s_fr[64], s_ap[64], s_rd[64], s_sn[64];
-  int64_t e_acc = acc_bench(g_in, N_ACC);
-  int64_t e_fr = frame_bench(g_in, N_FRAME);
-  int64_t e_ap = append_bench(g_wk, g_in, N_APPEND);
-  int64_t e_sn = snap_bench(g_wk, g_in, N_SNAP);
-  if (read_init(g_wk, g_in) != 0) return 4;
-  int64_t e_rd = read_bench(g_wk, g_out, N_READ);
-  if (e_acc != N_ACC || e_fr <= 0 || e_ap <= 0 || e_rd <= 0 || e_sn <= 0) return 4;
-  for (int i = 0; i < samples; i++) {
-    uint64_t t0 = now_ns();
-    int64_t r = acc_bench(g_in, N_ACC);
-    s_acc[i] = (double)(now_ns() - t0) / N_ACC;
-    if (r != e_acc) return 4;
-    t0 = now_ns();
-    r = frame_bench(g_in, N_FRAME);
-    s_fr[i] = (double)(now_ns() - t0) / N_FRAME;
-    if (r != e_fr) return 4;
-    t0 = now_ns();
-    r = append_bench(g_wk, g_in, N_APPEND);
-    s_ap[i] = (double)(now_ns() - t0) / N_APPEND;
-    if (r != e_ap) return 4;
-    t0 = now_ns();
-    r = snap_bench(g_wk, g_in, N_SNAP);
-    s_sn[i] = (double)(now_ns() - t0) / N_SNAP;
-    if (r != e_sn) return 4;
-    if (read_init(g_wk, g_in) != 0) return 4;
-    t0 = now_ns();
-    r = read_bench(g_wk, g_out, N_READ);
-    s_rd[i] = (double)(now_ns() - t0) / N_READ;
-    if (r != e_rd) return 4;
-    g_sink ^= (uint64_t)r;
+#define N_LEAVES 5
+static const char *const leaf_names[N_LEAVES] = {"os_acc_fs_allowed", "aoslog_frame_verify",
+                                                 "hot_log_append", "hot_log_read_4k",
+                                                 "cow_snapshot_pin"};
+static const int leaf_iters[N_LEAVES] = {N_ACC, N_FRAME, N_APPEND, N_READ, N_SNAP};
+
+static int64_t leaf_batch(int a) {
+  switch (a) {
+    case 0: return acc_bench(g_in, N_ACC);
+    case 1: return frame_bench(g_in, N_FRAME);
+    case 2: return append_bench(g_wk, g_in, N_APPEND);
+    case 3: return read_bench(g_wk, g_out, N_READ);
+    default: return snap_bench(g_wk, g_in, N_SNAP);
   }
-  const char *names[5] = {"os_acc_fs_allowed", "aoslog_frame_verify", "hot_log_append",
-                          "hot_log_read_4k", "cow_snapshot_pin"};
-  double *arrs[5] = {s_acc, s_fr, s_ap, s_rd, s_sn};
+}
+
+/* Time leaves (all, or just `only`): one untimed warm-up batch, then `samples` timed batches each. */
+static int run_bench(int samples, int raw, int only) {
+  double s[64];
+  int first = 1;
   printf("{");
-  for (int a = 0; a < 5; a++) {
+  for (int a = 0; a < N_LEAVES; a++) {
+    if (only >= 0 && a != only) continue;
+    if (a == 3 && read_init(g_wk, g_in) != 0) return 4;
+    int64_t want = leaf_batch(a);
+    if (want <= 0 || (a == 0 && want != N_ACC)) return 4;
+    for (int i = 0; i < samples; i++) {
+      uint64_t t0 = now_ns();
+      int64_t r = leaf_batch(a);
+      s[i] = (double)(now_ns() - t0) / leaf_iters[a];
+      if (r != want) return 4;
+      g_sink ^= (uint64_t)r;
+    }
+    printf("%s\"%s\":", first ? "" : ",", leaf_names[a]);
+    first = 0;
     if (raw) {
-      printf("%s\"%s\":[", a ? "," : "", names[a]);
-      for (int i = 0; i < samples; i++) printf("%s%.4f", i ? "," : "", arrs[a][i]);
+      for (int i = 0; i < samples; i++) printf("%s%.6f", i ? "," : "[", s[i]);
       printf("]");
     } else {
-      qsort(arrs[a], (size_t)samples, sizeof(double), cmp_f64);
-      int p50 = ((samples - 1) * 50) / 100, p99 = ((samples - 1) * 99) / 100;
-      printf("%s\"%s\":{\"p50\":%.2f,\"p99\":%.2f}", a ? "," : "", names[a], arrs[a][p50],
-             arrs[a][p99]);
+      qsort(s, (size_t)samples, sizeof(double), cmp_f64);
+      printf("{\"p50\":%.2f,\"p99\":%.2f}", s[((samples - 1) * 50) / 100],
+             s[((samples - 1) * 99) / 100]);
     }
   }
   printf("}\n");
@@ -611,17 +606,25 @@ static int run_bench(int samples, int raw) {
 
 int main(int argc, char **argv) {
   const char *fix = NULL;
-  int parity = 0, raw = 0, samples = 20;
+  int parity = 0, raw = 0, samples = 20, only = -1;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--fixture") == 0 && i + 1 < argc) fix = argv[++i];
     else if (strcmp(argv[i], "--parity") == 0) parity = 1;
     else if (strcmp(argv[i], "--raw") == 0) raw = 1;
     else if (strcmp(argv[i], "--samples") == 0 && i + 1 < argc) samples = atoi(argv[++i]);
+    else if (strcmp(argv[i], "--only") == 0) {
+      const char *leaf = i + 1 < argc ? argv[++i] : "";
+      for (only = N_LEAVES - 1; only >= 0 && strcmp(leaf, leaf_names[only]) != 0; only--) {}
+      if (only < 0) {
+        fprintf(stderr, "unknown leaf: %s\n", leaf);
+        return 2;
+      }
+    }
   }
   if (samples < 1) samples = 1;
   if (samples > 64) samples = 64;
   if (!fix) {
-    fprintf(stderr, "usage: %s --fixture <path> [--parity] [--samples N] [--raw]\n", argv[0]);
+    fprintf(stderr, "usage: %s --fixture <path> [--parity] [--only LEAF] [--samples N] [--raw]\n", argv[0]);
     return 2;
   }
   FILE *f = fopen(fix, "rb");
@@ -634,5 +637,5 @@ int main(int argc, char **argv) {
     return 3;
   }
   crc32c_tbl_init_c(g_tbl);
-  return parity ? run_parity() : run_bench(samples, raw);
+  return parity ? run_parity() : run_bench(samples, raw, only);
 }
