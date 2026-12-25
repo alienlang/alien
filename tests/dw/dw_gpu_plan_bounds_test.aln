@@ -1,0 +1,62 @@
+;;; Pure-CPU regression tests for dw.gpu_plan bounds, max-val, and multi-GPU length guards.
+;;; Covers:
+;;;   1. dw-gpu-max-f64-vec: values below -1.0e308 and -Inf do not clamp to -1.0e308.
+;;;   2. dw-gpu-chk-bs-cap: word boundary 32 vs 33, empty bitset, and 61-bit overflow rejection.
+;;;   3. dw-gpu-chk-i32 / dw-gpu-chk-n-i32: signed i32 and [lo, 2^31-1] boundaries.
+;;;   4. dw-gpu-chk-oov-args / dw-gpu-chk-mgpu-lens / dw-gpu-chk-ddp-args negative guards.
+
+(import result :as res)
+(import dw.gpu_plan :as gp)
+
+;; Prints a test failure message and returns exit code 1.
+(def- fail! ((msg str)) -> i64 !io
+  (print (cat "FAIL: " msg "\n"))
+  1)
+
+;; Returns 0 when ok, else prints msg and returns 1.
+(def- check ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (fail! msg)))
+
+;; Tests dw-gpu-max-f64-vec on empty, sub--1e308 finite, and -Inf inputs.
+(def- test-max-f64 () -> i64 !io
+  (let* ((low (f64-vec-from-list (list -1.5e308 -1.2e308 -1.7e308)))
+         (ninf (f64-vec-from-list (list -1.0e309 -1.0e309)))
+         (pos (f64-vec-from-list (list -5.0 42.5 1.0))))
+    (fx+ (check (f64= (gp/dw-gpu-max-f64-vec low 0) 0.0) "max-f64 empty == 0.0")
+      (fx+ (check (f64= (gp/dw-gpu-max-f64-vec low 3) -1.2e308) "max-f64 < -1e308 exact")
+        (fx+ (check (f64= (gp/dw-gpu-max-f64-vec ninf 2) -1.0e309) "max-f64 -Inf exact")
+             (check (f64= (gp/dw-gpu-max-f64-vec pos 3) 42.5) "max-f64 mixed exact"))))))
+
+;; Tests overflow-proof bitset capacity and i32/count bounds helpers.
+(def- test-scalar-and-bitset-bounds () -> i64 !io
+  (fx+ (check (match (gp/dw-gpu-chk-bs-cap 0 0) ((res/Ok v) (fx= v 0)) (_ nil)) "bs-cap 0/0 ok")
+    (fx+ (check (match (gp/dw-gpu-chk-bs-cap 1 0) ((res/Err _) t) (_ nil)) "bs-cap 1/0 err")
+      (fx+ (check (match (gp/dw-gpu-chk-bs-cap 32 1) ((res/Ok v) (fx= v 32)) (_ nil)) "bs-cap 32/1 ok")
+        (fx+ (check (match (gp/dw-gpu-chk-bs-cap 33 1) ((res/Err _) t) (_ nil)) "bs-cap 33/1 err")
+          (fx+ (check (match (gp/dw-gpu-chk-bs-cap 1152921504606846974 1) ((res/Err _) t) (_ nil)) "bs-cap i61 err")
+            (fx+ (check (match (gp/dw-gpu-chk-i32 "t" "d" -2147483648) ((res/Ok v) (fx= v -2147483648)) (_ nil)) "i32 min ok")
+              (fx+ (check (match (gp/dw-gpu-chk-i32 "t" "d" -2147483649) ((res/Err _) t) (_ nil)) "i32 min-1 err")
+                (fx+ (check (match (gp/dw-gpu-chk-i32 "t" "d" 2147483648) ((res/Err _) t) (_ nil)) "i32 max+1 err")
+                  (fx+ (check (match (gp/dw-gpu-chk-n-i32 "t" 0 1) ((res/Err _) t) (_ nil)) "n-i32 below lo err")
+                       (check (match (gp/dw-gpu-chk-n-i32 "t" 2147483647 1) ((res/Ok v) (fx= v 2147483647)) (_ nil)) "n-i32 max ok")))))))))))
+
+;; Tests OOV streaming, multi-GPU shard/ctx match, and DDP parameter/epoch guards.
+(def- test-mgpu-and-ddp-guards () -> i64 !io
+  (fx+ (check (match (gp/dw-gpu-chk-oov-args "t" 2 10) ((res/Ok v) (fx= v 2)) (_ nil)) "oov valid ok")
+    (fx+ (check (match (gp/dw-gpu-chk-oov-args "t" -1 10) ((res/Err _) t) (_ nil)) "oov neg nwaves err")
+      (fx+ (check (match (gp/dw-gpu-chk-oov-args "t" 1 -1) ((res/Err _) t) (_ nil)) "oov neg rows err")
+        (fx+ (check (match (gp/dw-gpu-chk-mgpu-lens "t" 2 2) ((res/Ok v) (fx= v 2)) (_ nil)) "mgpu len match ok")
+          (fx+ (check (match (gp/dw-gpu-chk-mgpu-lens "t" 2 1) ((res/Err _) t) (_ nil)) "mgpu len mismatch err")
+            (fx+ (check (match (gp/dw-gpu-chk-ddp-args 2 2 25 3) ((res/Ok v) (fx= v 3)) (_ nil)) "ddp valid ok")
+              (fx+ (check (match (gp/dw-gpu-chk-ddp-args 2 1 25 3) ((res/Err _) t) (_ nil)) "ddp len mismatch err")
+                (fx+ (check (match (gp/dw-gpu-chk-ddp-args 2 2 24 3) ((res/Err _) t) (_ nil)) "ddp short params err")
+                     (check (match (gp/dw-gpu-chk-ddp-args 2 2 25 -1) ((res/Err _) t) (_ nil)) "ddp neg epochs err"))))))))))
+
+;; Runs all pure-CPU dw.gpu_plan bounds, max-val, and multi-GPU guard checks.
+(def main () -> i64 !io
+  (let ((fails (fx+ (test-max-f64)
+                 (fx+ (test-scalar-and-bitset-bounds)
+                      (test-mgpu-and-ddp-guards)))))
+    (if (fx= fails 0)
+      (progn (print "DW_GPU_PLAN_BOUNDS_OK ALL_TESTS_PASSED\n") 0)
+      (progn (print (cat "DW_GPU_PLAN_BOUNDS_FAILED " (str fails) "\n")) 1))))
