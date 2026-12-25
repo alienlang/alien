@@ -25,16 +25,27 @@ noguard)($x9(cur(@l(+ tc 70064)0))($x12 cur(progn(@s(+ tc 70064)0 0)(@s(+ tc 742
 $x9(nxt(@l cur 0)sz(@l cur 8))(if(== sz 1)(progn(@s cur 16 0)(@s cur 24 0)(@s cur 32 0))(if(u>= sz 4096)(
 sys-void munmap cur sz)))(set! cur nxt))))))($x12(@l(+ tc 70080)0)(@s(+ tc 70080)0 0))($x12(@l(+ tc 73816)
 0)(@s(+ tc 73816)0 0))($x12(@l(+ tc 73824)0)(@s(+ tc 73824)0 0))($x12(@l(+ tc 73936)0)(@s(+ tc 73936)0 0)))"))
-;; Emit the cold-slot ledger and actor-region allocator.
+;; Emit the cold-slot ledger (bounded, lock-released around mmap/munmap, spare-retained on munmap<0) and actor-region allocator.
 (def- xa-acr-rt-core-slab-alloc ()
   (xa-std-parse-lisp
-"(routine\"rt_acr_slab_cold_push_locked\"((stk i64))->()(attrs noguard)($x8(cp(sym-addr
-\"acr_slab_cold_pages\")pg(@l cp 0))(if(or(== pg 0)(>=(@l pg 8)510))($x9(np(sys mmap 0 4096 3 34 -1 0))(if
-(or(<= np 0)(u> np -4096))(ret))(@s np 0 pg)(@s np 8 0)(@s cp 0 np)(set! pg np)))($x9(cnt(@l pg 8))(storex
-i64(i64->ptr pg)cnt 8 16 stk)(@s pg 8(+ cnt 1)))))(routine\"rt_acr_slab_cold_pop_locked\"()i64($x8(cp(
-sym-addr\"acr_slab_cold_pages\")pg(@l cp 0))($x14(== pg 0)0)($x9(cnt(@l pg 8))($x11(<= cnt 0)(@s cp 0(@l
-pg 0))(sys-void munmap pg 4096)(ret 0))($x8(ni(- cnt 1)stk(loadx i64(i64->ptr pg)ni 8 16))(if(== ni 0)(
-progn(@s cp 0(@l pg 0))(sys-void munmap pg 4096))(@s pg 8 ni))(ret stk)))))(routine
+"(routine\"rt_acr_slab_cold_push_locked\"((stk i64))->(i64)(attrs noguard)($x8(cp(sym-addr
+\"acr_slab_cold_pages\")pg(@l cp 0))(if(and(!= pg 0)(<(and(@l pg 8)65535)510))($x8(hdr(@l pg 8)cnt(and hdr
+65535))(storex i64(i64->ptr pg)cnt 8 16 stk)(@s pg 8(+ hdr 1))(ret 1)))($x8(depth(if(== pg 0)0(shr(@l pg 8)16))
+ml(@gla\"acr_max_live\")cap_p(+(udiv(+ ml 509)510)16)max_p(if(u> cap_p 2048)2048 cap_p))($x14(>= depth max_p)0)
+($x8(sp_a(sym-addr\"acr_slab_cold_spare\")sp(@l sp_a 0))($x12 sp(progn(@s sp_a 0(@l sp 0))(@s sp 0 pg)(@s sp 8(or
+(shl(+ depth 1)16)1))(@s sp 16 stk)(@s cp 0 sp)(ret 1)))($x9(lk(sym-addr\"acr_slab_lock\"))(call-void
+\"rt_spin_unlock\"lk)($x9(np(sys mmap 0 4096 3 34 -1 0))(call-void\"rt_acr_pool_lock\"lk)(set! pg(@l cp 0))(if(or
+(<= np 0)(u> np -4096))(progn(if(and(!= pg 0)(<(and(@l pg 8)65535)510))($x8(hdr(@l pg 8)cnt(and hdr 65535))(storex
+i64(i64->ptr pg)cnt 8 16 stk)(@s pg 8(+ hdr 1))(ret 1)))(ret 0)))($x9(d2 0)(if(and(!= pg 0)(<(and(@l pg 8)65535)510
+))($x8(hdr(@l pg 8)cnt(and hdr 65535))(storex i64(i64->ptr pg)cnt 8 16 stk)(@s pg 8(+ hdr 1))(set! d2 1))(progn(
+set! d2(if(== pg 0)0(shr(@l pg 8)16)))(if(< d2 max_p)(progn(@s np 0 pg)(@s np 8(or(shl(+ d2 1)16)1))(@s np 16 stk)(
+@s cp 0 np)(ret 1)))(set! d2 0)))(if(==(@l sp_a 0)0)(progn(@s np 0 0)(@s sp_a 0 np))(progn(call-void
+\"rt_spin_unlock\"lk)($x9(urc(sys munmap np 4096))(call-void\"rt_acr_pool_lock\"lk)(if(< urc 0)(progn(@s np 0(@l
+sp_a 0))(@s sp_a 0 np))))))(ret d2))))))))(routine
+\"rt_acr_slab_cold_pop_locked\"()->(i64 i64)(attrs noguard)($x8(cp(sym-addr\"acr_slab_cold_pages\")pg(@l
+cp 0))(if(== pg 0)(ret 0 0))($x8(hdr(@l pg 8)cnt(and hdr 65535))(if(<= cnt 0)(progn(@s cp 0(@l pg 0))(ret
+0 pg)))($x8(ni(- cnt 1)stk(loadx i64(i64->ptr pg)ni 8 16))(if(== ni 0)(progn(@s cp 0(@l pg 0))(ret stk pg
+)))(@s pg 8(- hdr 1))(ret stk 0)))))(routine
 \"rt_acr_alloc_actor_region\"()->(i64 i64 i64 i64)(attrs noguard)($x8(ssz(@gla\"acr_stack_bytes\")nsz(@gla
 \"acr_nursery_bytes\")slab(@gla\"acr_slab_enabled\"))($x13 slab($x8(slot_sz($x40 ssz(if(==(arch-id)1)
 147456 135168)nsz)m(sys mmap 0 slot_sz 3 34 -1 0))(if(or(<= m 0)(u> m -4096))(ret 0 0 0 0))($x11(<(sys
@@ -45,8 +56,12 @@ mprotect m(if(==(arch-id)1)16384 4096)0)0)(sys-void munmap m slot_sz)(ret 0 0 0 
 )))($x12 b($x9(ns(+ b 896))(ret(-(- b ssz)2560)0 ns(+ ns nsz)))))))(call-void\"rt_acr_pool_lock\"lk)($x9(b
 (call\"rt_acr_glob_pop\"fp(sym-addr\"acr_slab_batches\")112 120))($x12 b(progn(call-void
 \"rt_acr_slab_warm_add_locked\"-1)(call-void\"rt_spin_unlock\"lk)($x9(ns(+ b 896))(ret(-(- b ssz)2560)0 ns
-(+ ns nsz))))))($x9(cstk(call\"rt_acr_slab_cold_pop_locked\"))($x12 cstk(progn(call-void\"rt_spin_unlock\"
-lk)($x9(ns($x40 cstk ssz 3456))(ret cstk 0 ns(+ ns nsz))))))($x9(chunk_sz(* slot_sz 256))(while(== 1 1)(
+(+ ns nsz))))))(while(== 1 1)(let-mv((cstk i64)(cpg i64))(call\"rt_acr_slab_cold_pop_locked\")($x12 cstk(
+progn(call-void\"rt_spin_unlock\"lk)($x12 cpg(if(<(sys munmap cpg 4096)0)(progn(call-void
+\"rt_acr_pool_lock\"lk)($x8(sp(sym-addr\"acr_slab_cold_spare\"))(@s cpg 0(@l sp 0))(@s sp 0 cpg))(
+call-void\"rt_spin_unlock\"lk))))($x9(ns($x40 cstk ssz 3456))(ret cstk 0 ns(+ ns nsz)))))(if(== cpg 0)(
+break))(call-void\"rt_spin_unlock\"lk)($x9(urc(sys munmap cpg 4096))(call-void\"rt_acr_pool_lock\"lk)(if(
+< urc 0)($x8(sp(sym-addr\"acr_slab_cold_spare\"))(@s cpg 0(@l sp 0))(@s sp 0 cpg))))))($x9(chunk_sz(* slot_sz 256))(while(== 1 1)(
 $x9(cur(@gl\"acr_slab_cur\")end(@gl\"acr_slab_end\"))($x11(and(!= cur 0)(u<=(+ cur slot_sz)end))(set! stk
 cur)(@gs\"acr_slab_cur\"(+ cur slot_sz))(call-void\"rt_spin_unlock\"lk)(break))($x13(@gl
 \"acr_slab_growing\")(progn(@gsr\"acr_slab_growing\"1)(call-void\"rt_spin_unlock\"lk)($x9(m(sys mmap 0
@@ -116,24 +131,29 @@ epfd 1 0)0)1))))(ret 0))"))
              (fp i64 (sym-addr "acr_slab_free"))
              (sp_buf i64 (ptr->i64 (alloca 256)))
              (epfd i64 -1)
-             (trim_ok i64 0))
+             (trim_ok i64 0)
+             (cold_fail i64 0))
         ,(xa-acr-rt-core-idle-epfd)
         ;; 1. Under small ALIEN_ACR_POOL_CAP (<= 16, including 0), trim this worker's hot slab magazine to pcap.
         (if (<= pcap 16)
           (let ((mslot i64 (+ (@l w 48) 124064)))
-            (while (and (> (@l mslot 8) pcap)
+            (while (and (== cold_fail 0) (> (@l mslot 8) pcap)
                         (== (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
               (let* ((b i64 (@l mslot 0))
                      (nxt i64 (@l b 112))
                      (s0 i64 (- (- b ssz) 2560)))
                 (@s mslot 0 nxt) (@s mslot 8 (- (@l mslot 8) 1)) (call-void "rt_acr_madvise_inward" s0 (+ s0 slot_sz))
-                (call-void "rt_spin_lock" lk) (call-void "rt_acr_slab_cold_push_locked" s0)
+                (call-void "rt_spin_lock" lk)
+                (if (== (call "rt_acr_slab_cold_push_locked" s0) 0)
+                  (progn
+                    (@s b 112 (@l fp 0)) (@s fp 0 b) (call-void "rt_acr_slab_warm_add_locked" 1)
+                    (set! cold_fail 1)))
                 (call-void "rt_spin_unlock" lk)))))
         (if (or (> (@la warm 0) keep)
                 (!= (@gla "acr_tcp_batches") 0))
           (set! trim_ok (call "rt_acr_slab_trim_ready")))
         ;; 2. Trim only excess global slots after the 20 ms idle hysteresis (immediate under pcap <= 16).
-        (while (and (!= trim_ok 0) (> (@la warm 0) keep)
+        (while (and (== cold_fail 0) (!= trim_ok 0) (> (@la warm 0) keep)
                     (== (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
           (let ((batch i64 0)
                 (cnt i64 0))
@@ -152,16 +172,25 @@ epfd 1 0)0)1))))(ret 0))"))
                       (storex i64 (i64->ptr sp_buf) cnt 8 0 s0)
                       (set! cnt (+ cnt 1)))
                     (progn
-                      (call-void "rt_spin_lock" lk) (call-void "rt_acr_slab_cold_push_locked" s0)
+                      (call-void "rt_spin_lock" lk)
+                      (if (or (!= cold_fail 0) (== (call "rt_acr_slab_cold_push_locked" s0) 0))
+                        (progn
+                          (@s cur 112 (@l fp 0)) (@s fp 0 cur) (call-void "rt_acr_slab_warm_add_locked" 1)
+                          (set! cold_fail 1)))
                       (call-void "rt_spin_unlock" lk)))
                   (set! cur nxt))))
             (if (> cnt 0)
               (progn
                 (call-void "rt_spin_lock" lk)
-                (let ((j i64 0))
+                (let ((j i64 0)
+                      (ret_n i64 0))
                   (while (< j cnt)
-                    (call-void "rt_acr_slab_cold_push_locked" (loadx i64 (i64->ptr sp_buf) j 8 0))
-                    (set! j (+ j 1))))
+                    (let ((s0 i64 (loadx i64 (i64->ptr sp_buf) j 8 0)))
+                      (if (or (!= cold_fail 0) (== (call "rt_acr_slab_cold_push_locked" s0) 0))
+                        (let ((b i64 (+ (+ s0 ssz) 2560)))
+                          (@s b 112 (@l fp 0)) (@s fp 0 b) (set! ret_n (+ ret_n 1)) (set! cold_fail 1))))
+                    (set! j (+ j 1)))
+                  (if (> ret_n 0) (call-void "rt_acr_slab_warm_add_locked" ret_n)))
                 (call-void "rt_spin_unlock" lk)))))
         ;; 3. Reclaim cold physical pages [0..122880) of idle spilled TC batches beyond keep_b warm batches.
         ;;    Fresh warm batches arrive at acr_tcp_batches head with head+122992 == 0; cold batches are marked
@@ -206,7 +235,7 @@ epfd 1 0)0)1))))(ret 0))"))
         ;; Clear slab/TC trim timestamp once steps 2 and 3 ran to completion without yielding so idle workers
         ;; never spin on a stale deadline while cold TC batches remain queued on acr_tcp_batches.
         (if (!= trim_ok 0)
-          (if (and (<= (@la warm 0) keep)
+          (if (and (or (<= (@la warm 0) keep) (!= cold_fail 0))
                    (== (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
             (@gsr "acr_slab_trim_ns" 0)))
         ;; 4. Trim excess idle nodes from message, old-gen, and grown-nursery pools (all hysteresis-gated).

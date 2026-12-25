@@ -1043,7 +1043,9 @@ sym-addr\"acr_slab_cold_pages\")0)pg($x6(sym-addr\"acr_lib_map_tab\")0)slab($x6(
 \"acr_slab_enabled\")0)i 0)($x12 warr(progn(while(< i nw)($x9(h($x6(+ warr(* i 192))24))(if(!= h 0)(
 call-void\"rt_pal_munmap_raw\"h(shl(+($x6 h 8)1)4))))($x23 i 1))(call-void\"rt_pal_munmap_raw\"warr(and(+(
 * nw 192)4095)-4096))))(if(!= tbl 0)(call-void\"rt_pal_munmap_raw\"tbl 2113536))(while(!= cold 0)($x9(nx(
-$x6 cold 0))(call-void\"rt_pal_munmap_raw\"cold 4096)(set! cold nx)))(while(!= pg 0)($x9(nx($x6 pg 0)c($x6
+$x6 cold 0))(call-void\"rt_pal_munmap_raw\"cold 4096)(set! cold nx)))(set! cold($x6(sym-addr
+\"acr_slab_cold_spare\")0))(while(!= cold 0)($x9(nx($x6 cold 0))(call-void\"rt_pal_munmap_raw\"cold 4096)(
+set! cold nx)))(while(!= pg 0)($x9(nx($x6 pg 0)c($x6
 pg 8))(set! i 0)(while(< i c)($x9(len($x6(+ pg(shl i 4))24))(if(or(==(and len(shl 1 62))0)(!= slab 0))(
 call-void\"rt_pal_munmap_raw\"($x6(+ pg(shl i 4))16)(and len 4294967295))))($x23 i 1))(call-void
 \"rt_pal_munmap_raw\"pg 4096)(set! pg nx)))(call-void\"rt_acr_lib_drain_cap_list\"($x6(sym-addr
@@ -1067,7 +1069,7 @@ $x48(sym-addr\"acr_desc_ptr\")0 0)($x48(sym-addr\"acr_desc_end\")0 0)($x48(sym-a
 $x48(sym-addr\"acr_desc_batches\")0 0)($x48(sym-addr\"acr_main_act\")0 0)($x48(sym-addr\"acr_max_mbox\")0
 1000000)($x48(sym-addr\"acr_max_mbox_inited\")0 0)($x48(sym-addr\"acr_slab_free\")0
 0)($x48(sym-addr\"acr_slab_cur\")0 0)($x48(sym-addr\"acr_slab_end\")0 0)($x48(sym-addr\"acr_slab_batches\"
-)0 0)($x48(sym-addr\"acr_slab_cold_pages\")0 0)($x48(sym-addr\"acr_slab_warm_count\")0 0)($x48(sym-addr
+)0 0)($x48(sym-addr\"acr_slab_cold_pages\")0 0)($x48(sym-addr\"acr_slab_cold_spare\")0 0)($x48(sym-addr\"acr_slab_warm_count\")0 0)($x48(sym-addr
 \"acr_slab_growing\")0 0)($x48(sym-addr\"acr_tcp_growing\")0 0)($x48(sym-addr\"acr_slab_act\")0 0)($x48(
 sym-addr\"acr_slab_trim_seen\")0 0)($x48(sym-addr\"acr_slab_trim_ns\")0 0)($x48(sym-addr\"acr_cap_act\")0
 0)($x48(sym-addr\"acr_cap_trim_seen\")0 0)($x48(sym-addr\"acr_cap_trim_ns\")0 0)($x48(sym-addr

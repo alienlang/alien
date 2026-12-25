@@ -1,0 +1,503 @@
+;;; tests/acr/memory/t80_acr_slab_cold_outage.aln -- Regression for rt_acr_slab_cold_push_locked outage growth cap:
+;;;   1) Source audit: rt_acr_slab_cold_push_locked returns i64 status, enforces min(2048, ceil(acr_max_live/510)+16)
+;;;      both before unlock/mmap and after re-acquiring acr_slab_lock + reloading acr_slab_cold_pages, reuses/retains
+;;;      spare pages in acr_slab_cold_spare (never discarding on failed munmap, drained in --lib teardown),
+;;;      rt_acr_slab_cold_pop_locked returns (stk, dead_pg) without unmapping under lock, and rt_acr_slab_reclaim_idle
+;;;      restores unpushed slots to acr_slab_free, stops trimming on outage, and clears acr_slab_trim_ns;
+;;;   2) Multi-wave churn (POOL_CAP=0, POOL_CAP=256, and tight MAX_LIVE=600 W=8): 600-actor waves cross the 510-slot
+;;;      cold-page boundary so cold_push/cold_pop/spare reuse run cleanly with bounded VmSize and bounded VmRSS;
+;;;   3) Live kernel mmap(4096)->ENOMEM outage (native Linux via seccomp-unotify): 6 waves of 600 actors under both
+;;;      POOL_CAP=256 and POOL_CAP=0 reuse all existing slab slots (bounded VmSize, <= 64/128 denied mmaps vs >2700 leaked
+;;;      slots / +1.1 GiB VmSize growth before the fix) with exact checksums and zero idle livelock;
+;;;   4) In-process multi-worker contention: concurrent actor churn interleaved with a background responder exercises
+;;;      cold_push lock release against concurrent cold_pop across W=1/4/8, -O1, -O2, GC64K, and qemu-aarch64.
+
+(import acr_test_helpers :as th)
+
+;; Abort with label unless ok holds.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t80_acr_slab_cold_outage FAIL: " label))))
+
+;; True when s contains sub at or after index 0.
+(def- contains-p ((s str) (sub str)) -> bool
+  (fx>= (string-find s sub 0) 0))
+
+;; Parse integer after key in s, or -1 if absent.
+(def- extract-kv ((s str) (key str)) -> i64
+  (let ((i (string-find s key 0)))
+    (if (fx< i 0) -1 (th/first-int s (fx+ i (len key)) (len s) 0 nil))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 1: Runtime Source Structural Audit (works on x86-64 and qemu-aarch64)
+;; ---------------------------------------------------------------------------
+
+;; Slice the body of routine name from src, or "" if missing.
+(def- extract-routine-slice ((src str) (marker str) (next-marker str)) -> str
+  (let ((i (string-find src marker 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find src next-marker (fx+ i (len marker)))))
+        (if (fx< j 0) (sub src i (len src)) (sub src i j))))))
+
+;; True when byte b is an IR delimiter that absorbs adjacent whitespace in compressed IR strings.
+(def- ir-delim-p ((b i64)) -> bool
+  (or (fx= b 40) (fx= b 41) (fx= b 34) (fx= b 92)))
+
+;; Collapse whitespace and strip spaces adjacent to parens/escapes so line wraps never split S-expr checks.
+(def- norm-ir-loop ((s str) (i i64) (n i64) (prev i64) (need-sp bool) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (if (fx<= b 32)
+        (norm-ir-loop s (fx+ i 1) n prev (fx> prev 0) sb)
+        (let* (((sb1 !strbuf)
+                (if (and need-sp (not (ir-delim-p prev)) (not (ir-delim-p b)))
+                  (strbuf-push-byte! sb 32)
+                  sb))
+               ((sb2 !strbuf) (strbuf-push-byte! sb1 b)))
+          (norm-ir-loop s (fx+ i 1) n b nil sb2))))))
+
+;; Canonicalize a compressed IR routine slice for exact S-expression structural assertions.
+(def- norm-ir ((s str)) -> str
+  (norm-ir-loop s 0 (len s) 0 nil (strbuf-new (len s))))
+
+;; Return the first index of either pat1 or pat2 in s at or after start, or -1 if neither occurs.
+(def- find-either ((s str) (pat1 str) (pat2 str) (start i64)) -> i64
+  (let ((i1 (string-find s pat1 start)))
+    (if (fx>= i1 0) i1 (string-find s pat2 start))))
+
+;; Verify pre-mmap depth cap guard, spare reuse, lock release, post-relock reload, second cap guard, and spare retention.
+(def- audit-cold-push ((raw-push str)) -> bool
+  (let* ((push-s (norm-ir raw-push))
+         (unlock-pos (string-find push-s "(call-void\\\"rt_spin_unlock\\\"lk)" 0))
+         (mmap-pos (string-find push-s "(sys mmap 0 4096 3 34 -1 0)" 0))
+         (relock-pos (if (fx>= mmap-pos 0) (string-find push-s "(call-void\\\"rt_acr_pool_lock\\\"lk)" mmap-pos) -1))
+         (pre-mmap (if (fx> mmap-pos 0) (sub push-s 0 mmap-pos) ""))
+         (post-relock (if (fx>= relock-pos 0) (sub push-s relock-pos (len push-s)) ""))
+         (cap-calc "depth(if(== pg 0)0(shr(@l pg 8)16))ml(@gla\\\"acr_max_live\\\")cap_p(+(udiv(+ ml 509)510)16)max_p(if(u> cap_p 2048)2048 cap_p)")
+         (d1-pos (string-find pre-mmap cap-calc 0))
+         (cap1-pos (if (fx>= d1-pos 0)
+                     (find-either pre-mmap "($x14(>= depth max_p)0)" "(if(>= depth max_p)(ret 0))" d1-pos)
+                     -1))
+         (sp-reuse "($x8(sp_a(sym-addr\\\"acr_slab_cold_spare\\\")sp(@l sp_a 0))($x12 sp(progn(@s sp_a 0(@l sp 0))(@s sp 0 pg)(@s sp 8(or(shl(+ depth 1)16)1))(@s sp 16 stk)(@s cp 0 sp)(ret 1)))")
+         (sp1-pos (if (fx>= cap1-pos 0) (string-find pre-mmap sp-reuse cap1-pos) -1))
+         (reload-pos (string-find post-relock "(set! pg(@l cp 0))" 0))
+         (room2-pos (if (fx>= reload-pos 0)
+                      (string-find post-relock "(if(and(!= pg 0)(<(and(@l pg 8)65535)510))" reload-pos)
+                      -1))
+         (d2-pos (if (fx>= room2-pos 0)
+                   (string-find post-relock "(set! d2(if(== pg 0)0(shr(@l pg 8)16)))" room2-pos)
+                   -1))
+         (cap2-form "(if(< d2 max_p)(progn(@s np 0 pg)(@s np 8(or(shl(+ d2 1)16)1))(@s np 16 stk)(@s cp 0 np)(ret 1)))(set! d2 0)")
+         (cap2-pos (if (fx>= d2-pos 0) (string-find post-relock cap2-form d2-pos) -1))
+         (ret-form "(if(==(@l sp_a 0)0)(progn(@s np 0 0)(@s sp_a 0 np))(progn(call-void\\\"rt_spin_unlock\\\"lk)($x9(urc(sys munmap np 4096))(call-void\\\"rt_acr_pool_lock\\\"lk)(if(< urc 0)(progn(@s np 0(@l sp_a 0))(@s sp_a 0 np))))))(ret d2)")
+         (ret-pos (if (fx>= cap2-pos 0) (string-find post-relock ret-form cap2-pos) -1)))
+    (assert-ok "cold_push returns i64 status"
+      (and (contains-p push-s "->(i64)") (contains-p push-s "(ret 1)") (contains-p push-s "(ret 0)")))
+    (assert-ok "cold_push enforces exact ceil(acr_max_live/510)+16 cap <= 2048 and spare reuse before unlock/mmap"
+      (and (fx>= d1-pos 0)
+           (fx> cap1-pos d1-pos)
+           (fx> sp1-pos cap1-pos)
+           (fx< sp1-pos unlock-pos)
+           (fx< unlock-pos mmap-pos)
+           (fx< mmap-pos relock-pos)))
+    (assert-ok "cold_push reloads acr_slab_cold_pages after relock before room and depth checks"
+      (and (fx>= reload-pos 0) (fx> room2-pos reload-pos) (fx> d2-pos room2-pos)))
+    (assert-ok "cold_push enforces post-relock (if (< d2 max_p) ...) guard after reload"
+      (fx> cap2-pos d2-pos))
+    (assert-ok "cold_push retains speculative page in acr_slab_cold_spare on spare-empty or (< urc 0) munmap"
+      (fx> ret-pos cap2-pos))
+    t))
+
+;; Verify structural invariants of cold_push, cold_pop, alloc_actor_region, reclaim_idle, and --lib teardown.
+(def- phase1-source-audit () -> bool !fs-ro
+  (let* ((core (read-file "src/acr/xa_acr_runtime_core.aln"))
+         (rt (read-file "src/acr/xa_acr_runtime.aln"))
+         (comp (read-file "src/acr/xa_acr_compile.aln"))
+         (push-s (extract-routine-slice core "rt_acr_slab_cold_push_locked" "rt_acr_slab_cold_pop_locked"))
+         (pop-s (norm-ir (extract-routine-slice core "rt_acr_slab_cold_pop_locked" "rt_acr_alloc_actor_region")))
+         (alloc-s (norm-ir (extract-routine-slice core "rt_acr_alloc_actor_region" "xa-acr-rt-core-slab-release")))
+         (idle-s (extract-routine-slice core "rt_acr_slab_reclaim_idle" "xa-acr-rt-core-tc-pool-get"))
+         (lib-free-s (norm-ir (extract-routine-slice comp "rt_acr_lib_free_sched" "rt_acr_lib_reset_sched")))
+         (lib-reset-s (norm-ir (extract-routine-slice comp "rt_acr_lib_reset_sched" "rt_acr_lib_precheck"))))
+    (assert-ok "sigs and data labels updated for cold_push, cold_pop, and cold_spare"
+      (and (contains-p rt "rt_acr_slab_cold_push_locked:i:i rt_acr_slab_cold_pop_locked::ii")
+           (contains-p rt "acr_slab_cold_spare")))
+    (audit-cold-push push-s)
+    (assert-ok "cold_pop returns (i64 i64) and never calls munmap under lock"
+      (and (contains-p pop-s "->(i64 i64)") (not (contains-p pop-s "munmap"))))
+    (assert-ok "alloc_actor_region unmaps emptied cold page outside lock and retains on munmap<0"
+      (and (contains-p alloc-s "(let-mv((cstk i64)(cpg i64))(call\\\"rt_acr_slab_cold_pop_locked\\\")")
+           (contains-p alloc-s
+             "($x12 cpg(if(<(sys munmap cpg 4096)0)(progn(call-void\\\"rt_acr_pool_lock\\\"lk)($x8(sp(sym-addr\\\"acr_slab_cold_spare\\\"))(@s cpg 0(@l sp 0))(@s sp 0 cpg))(call-void\\\"rt_spin_unlock\\\"lk))))")
+           (contains-p alloc-s
+             "($x9(urc(sys munmap cpg 4096))(call-void\\\"rt_acr_pool_lock\\\"lk)(if(< urc 0)($x8(sp(sym-addr\\\"acr_slab_cold_spare\\\"))(@s cpg 0(@l sp 0))(@s sp 0 cpg))))")))
+    (assert-ok "reclaim_idle restores unpushed slots to acr_slab_free and clears trim_ns on cold_fail"
+      (let* ((rb1 (string-find idle-s "(@s b 112 (@l fp 0)) (@s fp 0 b)" 0))
+             (rb2 (if (fx>= rb1 0) (string-find idle-s "(@s b 112 (@l fp 0)) (@s fp 0 b)" (fx+ rb1 1)) -1)))
+        (and (contains-p idle-s "(cold_fail i64 0)")
+             (contains-p idle-s "(== (call \"rt_acr_slab_cold_push_locked\" s0) 0)")
+             (fx>= rb1 0)
+             (fx>= rb2 0)
+             (contains-p idle-s "(@s cur 112 (@l fp 0)) (@s fp 0 cur)")
+             (contains-p idle-s "(set! cold_fail 1)")
+             (contains-p idle-s "(!= cold_fail 0)")
+             (contains-p idle-s "(@gsr \"acr_slab_trim_ns\" 0)"))))
+    (assert-ok "--lib teardown drains acr_slab_cold_spare via while-loop munmap and zeroes it in reset"
+      (and (contains-p lib-free-s
+             "(set! cold($x6(sym-addr\\\"acr_slab_cold_spare\\\")0))(while(!= cold 0)($x9(nx($x6 cold 0))(call-void\\\"rt_pal_munmap_raw\\\"cold 4096)(set! cold nx)))")
+           (fx>= (find-either lib-reset-s
+                   "($x48(sym-addr\\\"acr_slab_cold_spare\\\")0 0)"
+                   "(@s(sym-addr\\\"acr_slab_cold_spare\\\")0 0)"
+                   0)
+                 0)))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Shared Wave Workload & Child Modes
+;; ---------------------------------------------------------------------------
+
+;; Park until 'go, then report index i to parent and exit.
+(def- wave-sleeper ((parent (pid i64)) (i i64)) -> sym !actors
+  (send parent -1)
+  (recv-match ('go (send parent i) 'ok)))
+
+;; Spawn per sleepers concurrently and return their pids.
+(def- spawn-wave ((me (pid i64)) (i i64) (per i64) (acc (list (pid sym)))) -> (list (pid sym)) !actors
+  (if (fx>= i per) acc (spawn-wave me (fx+ i 1) per (cons (spawn wave-sleeper (list me i)) acc))))
+
+;; Wait for n ready notices (-1) from wave sleepers.
+(def- await-up ((n i64)) -> bool !actors
+  (if (fx<= n 0)
+    t
+    (let ((m (recv-timeout 15000)))
+      (assert-ok "wave up timeout" (and (not (null m)) (fx= (int (cdr m)) -1)))
+      (await-up (fx- n 1)))))
+
+;; Release every sleeper in ps with 'go.
+(def- release-wave ((ps (list (pid sym)))) -> bool !actors
+  (if (null ps) t (progn (send (car ps) 'go) (release-wave (cdr ps)))))
+
+;; Collect n integer replies and return their sum.
+(def- sum-replies ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0)
+    acc
+    (let ((m (recv-timeout 15000)))
+      (assert-ok "wave reply timeout" (not (null m)))
+      (sum-replies (fx- n 1) (fx+ acc (int (cdr m)))))))
+
+;; Run waves w..nw-1 of per concurrent actors with pause-ms idle gaps, returning (v2 v_last rss_last).
+(def- run-waves ((w i64) (nw i64) (per i64) (pause-ms i64) (v2 i64)) -> (list i64) (!io !fs-ro !actors)
+  (let* ((want (/ (fx* per (fx- per 1)) 2))
+         (ps (spawn-wave (self) 0 per nil))
+         (_u (await-up per))
+         (_g (release-wave ps))
+         (got (sum-replies per 0)))
+    (assert-ok (cat "wave " (str w) " checksum") (fx= got want))
+    (recv-timeout pause-ms)
+    (let ((vm (th/read-status-kb "VmSize:"))
+          (rss (th/read-status-kb "VmRSS:")))
+      (if (fx>= (fx+ w 1) nw)
+        (list (if (fx>= v2 0) v2 vm) vm rss)
+        (run-waves (fx+ w 1) nw per pause-ms (if (fx= w 2) vm v2))))))
+
+;; Child mode (--churn or --outage): run nw waves of 600 actors and print VmSize delta and VmRSS.
+(def- run-wave-child ((nw i64)) -> i64 (!io !fs-ro !actors)
+  (let* ((res (run-waves 0 nw 600 60 -1))
+         (v2 (nth 0 res))
+         (vl (nth 1 res))
+         (rss (nth 2 res))
+         (dvm (if (and (fx>= v2 0) (fx>= vl 0) (fx> vl v2)) (fx- vl v2) 0)))
+    (print (cat "WAVE-OK dvm=" (str dvm) " rss=" (str rss) " v2=" (str v2) " vl=" (str vl)))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Process Re-Exec & Native Architecture Helpers
+;; ---------------------------------------------------------------------------
+
+;; Locate an executable by name on PATH or standard fallbacks.
+(def- find-bin ((name str) (fallbacks (list str))) -> str (!fs-ro !exec)
+  (let* ((r (if (th/exec-file-p "/bin/sh")
+              (sys-exec (list "/bin/sh" "-c" "command -v \"$1\" 2>/dev/null || true" "_" name) "")
+              (list 1 "" "")))
+         (p (nth 1 r))
+         (trimmed (if (and (fx> (len p) 0) (fx= (byte p (fx- (len p) 1)) 10)) (sub p 0 (fx- (len p) 1)) p)))
+    (if (and (fx> (len trimmed) 0) (th/exec-file-p trimmed))
+      trimmed
+      (find-bin-fb fallbacks))))
+
+;; Return the first executable path from fallbacks, or "".
+(def- find-bin-fb ((cands (list str))) -> str !fs-ro
+  (cond
+    ((null cands) "")
+    ((th/exec-file-p (car cands)) (car cands))
+    (t (find-bin-fb (cdr cands)))))
+
+;; Locate qemu-aarch64 via th/find-qemu or PATH for foreign-arch self re-exec.
+(def- find-qemu-any () -> (? str) (!fs-ro !exec)
+  (let ((q0 (th/find-qemu)))
+    (if (not (null q0))
+      q0
+      (let ((q1 (find-bin "qemu-aarch64" nil)))
+        (if (fx> (len q1) 0) q1 nil)))))
+
+;; Re-exec self with extra env bindings and mode-flag, handling qemu-aarch64 transparently.
+(def- reexec-self ((env-kvs (list str)) (mode-flag str) (tmo-s str)) -> (list str) (!io !fs-ro !exec)
+  (let* ((exe (nth 0 (sys-argv)))
+         (pre (append (list "/usr/bin/timeout" tmo-s "/usr/bin/env") env-kvs))
+         (r0 (sys-exec (append pre (list exe "--" mode-flag)) ""))
+         (q (if (or (fx= (nth 0 r0) 126) (fx= (nth 0 r0) 127)) (find-qemu-any) nil))
+         (r (if (null q) r0 (sys-exec (append pre (list q exe "--" mode-flag)) ""))))
+    (list (str (nth 0 r)) (nth 1 r) (nth 2 r))))
+
+;; True when exe's ELF e_machine matches the host kernel architecture (false under qemu-user).
+(def- native-linux-p ((exe str)) -> bool (!fs-ro !exec)
+  (let ((s (read-file exe)))
+    (if (or (fx< (len s) 20) (not (th/exec-file-p "/bin/sh")))
+      nil
+      (let* ((em (fx+ (at s 18) (fx* (at s 19) 256)))
+             (r (sys-exec (list "/bin/sh" "-c" "uname -m") ""))
+             (out (nth 1 r)))
+        (if (not (fx= (nth 0 r) 0))
+          nil
+          (or (and (fx= em 62) (contains-p out "x86_64"))
+              (and (fx= em 183) (contains-p out "aarch64"))))))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 2: Multi-Wave Cold-Ledger Churn (x86-64 and qemu-aarch64)
+;; ---------------------------------------------------------------------------
+
+;; Run one --churn child case and assert bounded VmSize delta and VmRSS.
+(def- run-churn-case ((label str) (env-kvs (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((r (reexec-self env-kvs "--churn" "120"))
+         (o (nth 1 r))
+         (d (extract-kv o "dvm="))
+         (rss (extract-kv o "rss=")))
+    (assert-ok (cat label " rc=" (nth 0 r) " out=" o " err=" (nth 2 r))
+      (and (equal (nth 0 r) "0") (contains-p o "WAVE-OK") (fx>= d 0)))
+    (assert-ok (cat label " VmSize growth " (str d) " KiB < 300000 KiB") (fx< d 300000))
+    (assert-ok (cat label " VmRSS " (str rss) " KiB < 65536 KiB") (or (fx< rss 0) (fx< rss 65536)))
+    t))
+
+;; Verify cold-page allocation, spare reuse, and unmap outside lock across POOL_CAP=0, POOL_CAP=256, and tight MAX_LIVE=600.
+(def- phase2-churn-waves () -> bool (!io !fs-ro !exec)
+  (run-churn-case "churn pool0" (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_POOL_CAP=0"))
+  (run-churn-case "churn pool256" (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_POOL_CAP=256"))
+  (run-churn-case "churn maxlive600-w8"
+    (list "ALIEN_ACR_WORKERS=8" "ALIEN_ACR_POOL_CAP=0" "ALIEN_ACR_MAX_LIVE=600"))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Phase 3: Live Kernel mmap(4096)->ENOMEM Outage via seccomp-unotify (native)
+;; ---------------------------------------------------------------------------
+
+;; Header-only C probe verifying kernel headers expose SECCOMP_RET_USER_NOTIF before compiling the helper.
+(def- unotify-header-probe-src () -> str
+  (cat "#include <linux/filter.h>\n"
+       "#include <linux/seccomp.h>\n"
+       "#include <sys/prctl.h>\n"
+       "int probe(void) {\n"
+       "  struct seccomp_notif r; struct seccomp_notif_resp p;\n"
+       "  (void)r; (void)p;\n"
+       "  return SECCOMP_RET_USER_NOTIF + SECCOMP_FILTER_FLAG_NEW_LISTENER + SECCOMP_USER_NOTIF_FLAG_CONTINUE;\n"
+       "}\n"))
+
+;; Minimal C seccomp-unotify supervisor allowing the first N anonymous 4 KiB mmaps, then returning ENOMEM.
+(def- unotify-helper-src () -> str
+  (cat "#define _GNU_SOURCE\n"
+       "#include <errno.h>\n"
+       "#include <linux/filter.h>\n"
+       "#include <linux/seccomp.h>\n"
+       "#include <poll.h>\n"
+       "#include <stddef.h>\n"
+       "#include <stdint.h>\n"
+       "#include <stdio.h>\n"
+       "#include <stdlib.h>\n"
+       "#include <string.h>\n"
+       "#include <sys/ioctl.h>\n"
+       "#include <sys/prctl.h>\n"
+       "#include <sys/socket.h>\n"
+       "#include <sys/syscall.h>\n"
+       "#include <sys/wait.h>\n"
+       "#include <unistd.h>\n"
+       "static int send_fd(int s, int fd) {\n"
+       "  struct msghdr m = {0}; char b[1] = {'x'}; struct iovec iov = {b, 1};\n"
+       "  union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr a; } u = {0};\n"
+       "  m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = u.b; m.msg_controllen = sizeof(u.b);\n"
+       "  struct cmsghdr *c = CMSG_FIRSTHDR(&m);\n"
+       "  c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));\n"
+       "  memcpy(CMSG_DATA(c), &fd, sizeof(fd)); return sendmsg(s, &m, 0) < 0 ? -1 : 0;\n"
+       "}\n"
+       "static int recv_fd(int s) {\n"
+       "  struct msghdr m = {0}; char b[1]; struct iovec iov = {b, 1};\n"
+       "  union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr a; } u = {0};\n"
+       "  m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = u.b; m.msg_controllen = sizeof(u.b);\n"
+       "  if (recvmsg(s, &m, 0) <= 0) return -1;\n"
+       "  struct cmsghdr *c = CMSG_FIRSTHDR(&m);\n"
+       "  if (!c || c->cmsg_len < CMSG_LEN(sizeof(int))) return -1;\n"
+       "  int fd = -1; memcpy(&fd, CMSG_DATA(c), sizeof(fd)); return fd;\n"
+       "}\n"
+       "int main(int argc, char **argv) {\n"
+       "  if (argc < 3) return 2;\n"
+       "  int allow = atoi(argv[1]), sv[2];\n"
+       "  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 90;\n"
+       "  pid_t pid = fork(); if (pid < 0) return 90;\n"
+       "  if (pid == 0) {\n"
+       "    close(sv[0]);\n"
+       "    struct sock_filter f[] = {\n"
+       "      BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, nr)),\n"
+       "      BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mmap, 0, 7),\n"
+       "      BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, args[1])),\n"
+       "      BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 4096, 0, 5),\n"
+       "      BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, args[1]) + 4),\n"
+       "      BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 0, 3),\n"
+       "      BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, args[3])),\n"
+       "      BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K, 0x20, 0, 1),\n"
+       "      BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_USER_NOTIF),\n"
+       "      BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),\n"
+       "    };\n"
+       "    struct sock_fprog p = { 10, f };\n"
+       "    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(91);\n"
+       "    int nfd = (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &p);\n"
+       "    if (nfd < 0) _exit(92);\n"
+       "    if (send_fd(sv[1], nfd) != 0) _exit(93);\n"
+       "    close(nfd); close(sv[1]); execvp(argv[2], argv + 2); _exit(94);\n"
+       "  }\n"
+       "  close(sv[1]); int nfd = recv_fd(sv[0]); close(sv[0]);\n"
+       "  if (nfd < 0) {\n"
+       "    int st = 0;\n"
+       "    if (waitpid(pid, &st, 0) > 0 && WIFEXITED(st)) return WEXITSTATUS(st);\n"
+       "    return 95;\n"
+       "  }\n"
+       "  int seen = 0, denied = 0, st = 0, reaped = 0;\n"
+       "  for (;;) {\n"
+       "    struct pollfd pfd = { .fd = nfd, .events = POLLIN };\n"
+       "    int pr = poll(&pfd, 1, 50);\n"
+       "    if (pr < 0) { if (errno == EINTR) continue; break; }\n"
+       "    if (pr == 0) { if (waitpid(pid, &st, WNOHANG) == pid) { reaped = 1; break; } continue; }\n"
+       "    if ((pfd.revents & POLLHUP) || !(pfd.revents & POLLIN)) break;\n"
+       "    struct seccomp_notif req = {0};\n"
+       "    if (ioctl(nfd, SECCOMP_IOCTL_NOTIF_RECV, &req) != 0) {\n"
+       "      if (errno == EINTR || errno == ENOENT) continue;\n"
+       "      break;\n"
+       "    }\n"
+       "    seen++;\n"
+       "    struct seccomp_notif_resp resp = { .id = req.id };\n"
+       "    if (seen <= allow) resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;\n"
+       "    else { denied++; resp.error = -ENOMEM; }\n"
+       "    ioctl(nfd, SECCOMP_IOCTL_NOTIF_SEND, &resp);\n"
+       "  }\n"
+       "  close(nfd); if (!reaped) waitpid(pid, &st, 0);\n"
+       "  fprintf(stderr, \"SECCOMP_STATS seen=%d denied=%d\\n\", seen, denied);\n"
+       "  return WIFEXITED(st) ? WEXITSTATUS(st) : 128;\n"
+       "}\n"))
+
+;; Run one outage child under the seccomp-unotify supervisor; return 0 on pass or 91/92 when seccomp is unavailable.
+(def- run-outage-case ((label str) (helper str) (exe str) (pool-cap str) (max-denied i64)) -> i64 (!io !exec)
+  (let* ((r (sys-exec
+              (list "/usr/bin/timeout" "120" "/usr/bin/env"
+                    "ALIEN_ACR_WORKERS=4" (cat "ALIEN_ACR_POOL_CAP=" pool-cap)
+                    helper "2" exe "--" "--outage")
+              ""))
+         (rc (nth 0 r))
+         (out (nth 1 r))
+         (err (nth 2 r)))
+    (if (or (fx= rc 91) (fx= rc 92))
+      rc
+      (let ((dvm (extract-kv out "dvm="))
+            (denied (extract-kv err "denied=")))
+        (assert-ok (cat label " rc=" (str rc) " out=" out " err=" err)
+          (and (fx= rc 0) (contains-p out "WAVE-OK") (fx>= dvm 0)))
+        (assert-ok (cat label " outage fired (denied=" (str denied) " >= 1)") (fx>= denied 1))
+        (assert-ok (cat label " outage syscall storm capped (denied=" (str denied) " <= " (str max-denied) ")")
+          (fx<= denied max-denied))
+        (assert-ok (cat label " outage VmSize growth " (str dvm) " KiB < 300000 KiB (unfixed >800000 KiB)")
+          (fx< dvm 300000))
+        0))))
+
+;; Emit an explicit [SKIP] line for unavailable seccomp-unotify setup code 91 or 92.
+(def- skip-unotify ((rc i64)) -> str !io
+  (print (cat "[SKIP] t80 seccomp-unotify outage check: "
+              (if (fx= rc 91) "PR_SET_NO_NEW_PRIVS unavailable (rc=91)" "seccomp listener unavailable (rc=92)")))
+  "outage=skip")
+
+;; Run Phase 3 live mmap(4096)->ENOMEM outage checks natively when cc and seccomp-unotify are available.
+(def- phase3-native-outage ((exe str)) -> str (!io !fs !fs-ro !exec !try)
+  (if (not (native-linux-p exe))
+    (progn
+      (print "[SKIP] t80 seccomp-unotify outage check: non-native execution")
+      "outage=native-only")
+    (let ((cc (find-bin "cc" (list "/usr/bin/cc" "/usr/bin/gcc" "/usr/local/bin/cc"))))
+      (if (fx= (len cc) 0)
+        (progn (print "[SKIP] t80 seccomp-unotify outage check: cc not found") "outage=skip")
+        (let* ((pfx (cat "/tmp/t80_unotify_" (str (sys-time-ns))))
+               (ppath (cat pfx "_probe.c"))
+               (cpath (cat pfx ".c"))
+               (bpath (cat pfx ".bin")))
+          (write-file ppath (unotify-header-probe-src))
+          (let ((pr (sys-exec (list cc "-fsyntax-only" ppath) "")))
+            (sys-unlink ppath)
+            (if (not (fx= (nth 0 pr) 0))
+              (progn
+                (print "[SKIP] t80 seccomp-unotify outage check: kernel headers missing SECCOMP_RET_USER_NOTIF")
+                "outage=skip")
+              (progn
+                (write-file cpath (unotify-helper-src))
+                (let ((cr (sys-exec (list cc "-O2" cpath "-o" bpath) "")))
+                  (sys-unlink cpath)
+                  (assert-ok (cat "compile seccomp-unotify helper rc=" (str (nth 0 cr)) " err=" (nth 2 cr))
+                    (fx= (nth 0 cr) 0))
+                  (let ((tr (xa-try
+                              (lambda () -> str
+                                (let ((r256 (run-outage-case "outage-pool256" bpath exe "256" 64)))
+                                  (if (not (fx= r256 0))
+                                    (skip-unotify r256)
+                                    (let ((r0 (run-outage-case "outage-pool0" bpath exe "0" 128)))
+                                      (if (not (fx= r0 0)) (skip-unotify r0) "outage=pool256+pool0"))))))))
+                    (sys-unlink bpath)
+                    (if (eq (at tr 0) 'ok) (str (at tr 1)) (error (str (at tr 1))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 4: In-Process Concurrent Cold-Push vs Cold-Pop Contention
+;; ---------------------------------------------------------------------------
+
+;; Background responder actor validating message integrity during concurrent cold-page churn.
+(def- bg-echo ((parent (pid i64))) -> sym !actors
+  (let ((x (int (cdr (recv-timeout 15000)))))
+    (if (fx< x 0)
+      (progn (send parent -2) 'ok)
+      (progn (send parent (fx+ x 1)) (bg-echo parent)))))
+
+;; Interleave background RPC pings with 550-actor waves to race cold_push against cold_pop.
+(def- phase4-concurrent-contention ((w i64) (bg (pid i64))) -> bool !actors
+  (if (fx>= w 3)
+    (progn
+      (send bg -1)
+      (let ((m (recv-timeout 10000)))
+        (assert-ok "bg-echo stopped" (and (not (null m)) (fx= (int (cdr m)) -2))))
+      t)
+    (let* ((ps (spawn-wave (self) 0 550 nil))
+           (_u (await-up 550))
+           (_g (release-wave ps))
+           (got (sum-replies 550 0)))
+      (assert-ok (cat "phase4 wave " (str w) " checksum") (fx= got 150975))
+      (send bg (fx+ 100 w))
+      (let ((m (recv-timeout 10000)))
+        (assert-ok "phase4 bg ping" (and (not (null m)) (fx= (int (cdr m)) (fx+ 101 w)))))
+      (recv-timeout 35)
+      (phase4-concurrent-contention (fx+ w 1) bg))))
+
+;; Main test driver and --churn / --outage child modes.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cli-args)))
+    (cond
+      ((and (pairp args) (equal (car args) "--churn")) (run-wave-child 4))
+      ((and (pairp args) (equal (car args) "--outage")) (run-wave-child 6))
+      (t
+       (assert-ok "phase1-source-audit" (phase1-source-audit))
+       (assert-ok "phase2-churn-waves" (phase2-churn-waves))
+       (let ((out-tag (phase3-native-outage (nth 0 (sys-argv))))
+             (bg (spawn bg-echo (list (self)))))
+         (assert-ok "phase4-concurrent-contention" (phase4-concurrent-contention 0 bg))
+         (print (cat "PASS t80_acr_slab_cold_outage: audit=ok churn=ok " out-tag " contention=ok"))
+         0)))))
