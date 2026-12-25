@@ -1703,7 +1703,7 @@
          (r-base (reverse (list compiler "--call" entry)))
          (r-tc (xac-push-opt-flag r-base "--strict-types" (get opts "strict-types")))
          (r0 (append (list obj-path "--out-obj" (xac-target-name opts) "--target" "--") r-tc))
-         (r1 (xac-push-opt-flag r0 "--lib" (xac-effective-lib-p opts)))
+         (r1 (xac-push-lib-or-cli opts r0))
          (r1f (xac-push-opt-flag (xac-push-opt-flag r1 "--freestanding" (get opts "freestanding")) "--hidden" (get opts "hidden")))
          (r2 (xac-push-opt-kv r1f "--lib-prefix" (get opts "lib-prefix")))
          (r2a (xac-push-opt-kv r2 "--gc-size" (get opts "gc-size")))
@@ -1735,12 +1735,21 @@
 (def- xac-push-rt-from-loop ((xs any) (rev xac-StrList)) -> xac-StrList
   (if (null xs) rev (xac-push-rt-from-loop (cdr xs) (cons (car xs) (cons "--rt-from" rev)))))
 
+;; Push `--lib` for library modes, or `--cli-dispatch` for a macOS executable link, whose
+;; `_main` then serves `--call <fn>` as an ELF `--bin` does.
+(def- xac-push-lib-or-cli ((opts xac-Opts) (rev xac-StrList)) -> xac-StrList
+  (cond
+    ((xac-effective-lib-p opts) (cons "--lib" rev))
+    ((and (xac-darwin-target-p opts) (not (null (get opts "link-exe"))))
+     (cons "--cli-dispatch" rev))
+    (t rev)))
+
 ;; Build the stock-runtime compiler argv for --out-obj compilation.
 (def xac-stock-obj-compile-argv ((opts xac-Opts) (compiler str) (obj-path str)) -> xac-StrList
   (let* ((pgo-p (get opts "pgo-profile"))
          (entry (if (null pgo-p) "xa-compile-air-obj-cli" "xa-pgo-compile-obj-cli"))
          (r0 (reverse (list compiler "--call" entry "--" "--target" (xac-target-name opts) "--out-obj" obj-path)))
-         (r1 (xac-push-opt-flag r0 "--lib" (xac-effective-lib-p opts)))
+         (r1 (xac-push-lib-or-cli opts r0))
          (r1s (xac-push-opt-flag r1 "--lib-shared-rt" (get opts "lib-shared-rt")))
          (r1g (xac-push-opt-flag r1s "--function-sections" (get opts "function-sections")))
          (r1e (xac-push-opt-flag r1g "--emit-lib-rt" (get opts "emit-lib-rt")))
