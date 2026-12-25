@@ -184,7 +184,6 @@ _Static_assert(sizeof(RtLtTbktState)==4272 && T(tbkt_mask,0) && T(tbkt_gid_max,1
 #error "rt_cublaslt.h requires ALIEN_ML_HAVE_C9E_LEAVES"
 #endif
 extern int64_t c9e_lt_eligible(int64_t, int64_t, int64_t, int64_t);
-extern int64_t c9e_lt_token(const uint8_t *, int64_t, int64_t, uint8_t *, int64_t, int64_t);
 
 #define RT_LT_CACHE_SIZE 256
 #define RT_LT_PLAIN_CACHE_SIZE 512
@@ -396,6 +395,11 @@ LT_LEAF(plain_action, LT_BUF, int64_t, int64_t);
 LT_LEAF(plain_search, LT_SRC, LT_SRC, int64_t, LT_BUF);
 LT_LEAF(trial_plan, LT_BUF, int64_t, LT_SRC, LT_SRC, LT_BUF);
 LT_LEAF(trial_step, LT_BUF, int64_t);
+LT_LEAF(query_count, int64_t, int64_t);
+LT_LEAF(matmul_retry, int64_t, int64_t, int64_t, int64_t);
+LT_LEAF(tune_now, int64_t, int64_t, int64_t, int64_t, int64_t);
+LT_LEAF(wire_tokens, LT_SRC, int64_t);
+LT_LEAF(wire_token, LT_SRC, LT_BUF, int64_t);
 #undef LT_SRC
 #undef LT_BUF
 #undef LT_LEAF
@@ -946,7 +950,7 @@ static cublasStatus_t rt_lt_query(struct RtCublasLt *lt, const RtLtEntry *e, RtL
                                   int cap, RtLtHeuristic *dst, int *n) {
     *n = 0;
     cublasStatus_t s = lt->heuristic(lt->handle, e->op, e->first, e->second, e->out, e->out, pref, cap, dst, n);
-    *n = *n < 0 ? 0 : *n > cap ? cap : *n;
+    *n = (int)lt_as_query_count(*n, cap);
     return s;
 }
 
@@ -1020,10 +1024,8 @@ static size_t rt_lt_tune_scratch_cap(void) {
 
 /* Explicit preparation and pre-capture warmup can tune before the second hit. */
 static bool rt_lt_should_tune_now(RtState *st, bool prepare) {
-    if (st->deterministic) return false;
-    if (prepare) return true;
-    if (rt_sym_gemm_no_stall_cache(st)) return false;
-    return st->plan_warmup_dry || rt_lt_tune_min_hits(st) <= 1u;
+    return lt_as_tune_now(st->deterministic, prepare, rt_sym_gemm_no_stall_cache(st),
+                          st->plan_warmup_dry, rt_lt_tune_min_hits(st)) != 0;
 }
 
 static inline uint64_t rt_lt_confirm_reserve_ns(uint64_t budget) { return lt_as_confirm_reserve_ns(budget); }
@@ -1174,7 +1176,7 @@ static void rt_lt_algo_sweep(RtState *st, const RtLtStreamBufs *bufs, const RtLt
     int ids[64], nids = 0;
     if (get_ids(lt->handle, COMPUTE_32F, R_32F, r_dt, r_dt, r_dt, r_dt, 64, ids, &nids) != CUBLAS_STATUS_SUCCESS)
         return;
-    if (nids > 64) nids = 64;
+    nids = (int)lt_as_query_count(nids, sizeof(ids) / sizeof(*ids));
     RtLtHeuristic cand_best = *best_out;
     float best_ms = *best_ms_io;
     bool improved = false;
@@ -2229,7 +2231,7 @@ static int rt_lt_exec_launch(RtState *st, const RtLtStreamBufs *bufs, const RtLt
     cublasStatus_t status = rt_lt_bind_aux(lt, hit->op, bias, aux);
     if (status == CUBLAS_STATUS_SUCCESS) {
         status = rt_lt_matmul_ex(st, bufs, hit, first, sec, cp, out, beta, run_algo, run_ws);
-        if (c_in && status == (cublasStatus_t)15 && run_ws && hit->has_no_workspace_algo)
+        if (status != CUBLAS_STATUS_SUCCESS && lt_as_matmul_retry(c_in != NULL, status, run_ws, hit->has_no_workspace_algo))
             status = rt_lt_matmul_ex(st, bufs, hit, first, sec, cp, out, beta, &hit->no_workspace_algo, 0);
     }
     if (status != CUBLAS_STATUS_SUCCESS) {
@@ -2360,11 +2362,7 @@ static inline uint32_t rt_lt_pack_tok_spans(char **toks, int start, int n, uint8
         const char *s = toks[start + i];
         sp[i].off = pos;
         sp[i].slen = 0;
-        if (!s || !s[0]) continue;
-        bool minus = *s == '-';
-        s += minus;
-        while (*s == '0' && (unsigned)(s[1] - '0') <= 9u) ++s;
-        int64_t end = c9e_lt_token((const uint8_t *)s, strnlen(s, 25), minus, buf, bsz, pos);
+        int64_t end = lt_as_wire_token(LT_TEXT(s), buf, bsz, pos);
         if (end < 0) continue;
         sp[i].slen = (uint32_t)end - pos;
         pos = (uint32_t)end;
@@ -2380,9 +2378,9 @@ RT_NOINLINE static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, c
     if (vlen == 32) return 0;
     uint8_t tbuf[128];
     RtLtTokSpan sp[5];
-    int nc = ntoks == 14 ? 5 : (ntoks == 4 || ntoks == 5) ? ntoks - 3 : 0;
-    int start = nc == 5 ? (vlen >= 11 && verb[8] == 'A' ? 8 : 7) : 3;
-    uint32_t tlen = rt_lt_pack_tok_spans(toks, start, nc, tbuf, sizeof(tbuf), sp);
+    int wire = (int)lt_as_wire_tokens((const uint8_t *)verb, vlen, ntoks);
+    int nc = wire & 255;
+    uint32_t tlen = rt_lt_pack_tok_spans(toks, wire >> 8, nc, tbuf, sizeof(tbuf), sp);
     RtLtVerbOut vo = {0};
     int64_t vid = w8a_lt_verb_parse((const uint8_t *)verb, vlen, ntoks, tbuf, tlen,
                                     (const uint8_t *)sp, nc * sizeof(*sp), LT_IO(vo));
