@@ -22,7 +22,7 @@
           parse-profile-json parse-profile-text parse-trace parse-gc-stats parse-folded parse-perf
           detect-format parse-format profile-total frame-count classify frame-color xml-escape xml-check
           top-table gc-summary summary-json diff-mismatch diff-table diff-json render-svg render-diff-svg
-          parse-cli usage-text ends-with-aln elf-symtab elf-symtab-strict merge-gc folded-text profile-line-p)
+          parse-cli usage-text ends-with-aln alien-source-p elf-symtab elf-symtab-strict merge-gc folded-text profile-line-p)
   (import macros :only (let-result))
   (import internal_util :as _iu)
 
@@ -1853,9 +1853,21 @@
       ((and (opts-json o) (equal (opts-out o) "-")) (r/Err "--out - writes the SVG to stdout, so it cannot be combined with --json"))
       (t (r/Ok o))))
 
-  ;; True when a --run target is Alien source that must be built with profiling first.
+  (def- last-slash ((p str) (i i64)) -> i64
+    (if (or (fx< i 0) (fx= (at p i) 47)) i (last-slash p (fx- i 1))))
+
+  ;; True when path names an Alien source file (.aln or .als) with a non-empty, non-dotfile basename stem
+  ;; (matches devtools.mod_path/alien-source-p; rejects .aln, .als, dir/.als, and .hidden.als).
+  (def alien-source-p ((path str)) -> bool
+    (let* ((start (fx+ (last-slash path (fx- (len path) 1)) 1))
+           (n (fx- (len path) start)))
+      (and (fx> n 4)
+           (not (fx= (at path start) 46))
+           (or (ends-p path ".aln") (ends-p path ".als")))))
+
+  ;; True when a --run target is Alien source (.aln or .als) that must be built with profiling first.
   (def ends-with-aln ((path str)) -> bool
-    (ends-p path ".aln"))
+    (alien-source-p path))
 
   ;; Parses the arguments after the script name into Opts, or a usage error message.
   (def parse-cli ((args (list str))) -> (r/Result Opts str)

@@ -10,6 +10,8 @@
 ;;;      size-lint, module-list and duplicate-stem cases.
 ;;; Needs the tools of `make tools`. A missing one prints [SKIP] and fails the suite, so no case can go unchecked.
 
+(import devtools.mod_path :as mp)
+(import devtools.prof :as prof)
 (import sh :as sh)
 (import str :as s)
 
@@ -321,6 +323,119 @@
                          "_" d))))
     (check t6 "alien --assemble honors .als module and rejects duplicate .aln/.als stem" (ok-p asm) (cdr asm))))
 
+;; Framed session that opens text at uri with libDir, hovers at (line, ch), then exits.
+(def- lsp-hover-session ((lib str) (uri str) (text str) (line i64) (ch i64)) -> str
+  (cat (frame (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{},\"rootUri\":null,\"initializationOptions\":{\"libDir\":" (jstr lib) "}}}"))
+       (frame "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+       (frame (cat "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" (jstr uri)
+                   ",\"languageId\":\"alien\",\"version\":1,\"text\":" (jstr text) "}}}"))
+       (pos-req 2 "hover" uri line ch)
+       (frame "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":null}")
+       (frame "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}")))
+
+;; Module import lookup for `.als` (flat, nested, hosted builds, alien-run, alien-lsp) and fail-closed duplicate rejection.
+(def- import-checks ((d str) (t0 Tally)) -> Tally (!io !fs !exec !try)
+  (let* ((al (tool "alien")) (root (cat d "/imp")) (libs (cat root "/libs")) (pkg (cat libs "/pkg")) (app (cat root "/app"))
+         (_m (progn (sh/mkdir-p pkg) (sh/mkdir-p app)))
+         (_a (write-file (cat libs "/mod_a.als") "(module mod_a\n  (export inc_a)\n  ;; doc-mod-a-als\n  (def inc_a ((x i64)) -> i64 (+ x 10)))\n"))
+         (_s (write-file (cat pkg "/sub.als") "(module pkg.sub\n  (export mul_s)\n  ;; doc-pkg-sub-als\n  (def mul_s ((x i64)) -> i64 (* x 3)))\n"))
+         (main-src "(import mod_a :as a)\n(import pkg.sub :as ps)\n(def main () -> i64 (+ (a/inc_a 4) (ps/mul_s 9)))\n(def xa-cli-main () -> i64 !io (progn (print (str (main))) 0))\n")
+         (_e1 (write-file (cat app "/main.aln") main-src))
+         (_e2 (write-file (cat app "/main.als") main-src))
+         (r-run (run (list al "--lib-dir" libs "--file" (cat app "/main.aln") "--run" "xa-cli-main")))
+         (t1 (check t0 "(import mod_a) and (import pkg.sub) resolve .als via alien --run" (and (ok-p r-run) (s/ends-with (cdr r-run) "41\n")) (cdr r-run)))
+         (r-obj (run (list al "--lib-dir" libs "--file" (cat app "/main.aln") "--out-obj" (cat root "/app.o"))))
+         (t2 (check t1 "hosted --out-obj resolves .als imports" (and (ok-p r-obj) (sh/file-p (cat root "/app.o"))) (cdr r-obj)))
+         (r-bin (run (list al "--lib-dir" libs "--file" (cat app "/main.als") "--bin" (cat root "/app.bin"))))
+         (r-exe (if (ok-p r-bin) (run (list (cat root "/app.bin"))) r-bin))
+         (t3 (check t2 ".als entry importing .als modules compiles via --bin and runs" (and (ok-p r-bin) (ok-p r-exe) (equal (cdr r-exe) "41\n")) (cat (cdr r-bin) (cdr r-exe))))
+         (r-ar (run (list (tool "alien-run") "--cache-dir" (cat root "/rc") "--lib-dir" libs (cat app "/main.als"))))
+         (t4 (check t3 "alien-run resolves .als imports" (and (ok-p r-ar) (equal (cdr r-ar) "41\n")) (cdr r-ar)))
+         (_rpc (write-file (cat root "/imp.rpc") (lsp-hover-session libs (cat "file://" app "/main.aln") main-src 2 26)))
+         (r-lsp (run (list (tool "alien-run") "--lib-dir" "lib" "tools/scripts/alien-lsp.aln" "--replay" (cat root "/imp.rpc"))))
+         (t5 (check t4 "alien-lsp hover resolves imported .als module docblock" (and (ok-p r-lsp) (s/contains (cdr r-lsp) "doc-mod-a-als")) (cdr r-lsp)))
+         (_lf (write-file (cat root "/leaf_s.als") (leaf-text)))
+         (r-fs (run (list al "--lib-dir" libs "--file" (cat root "/leaf_s.als") "--out-obj" (cat root "/leaf_s.o"))))
+         (t6 (check t5 "native --alien-s .als leaf build remains standalone and rejects --lib-dir"
+                    (fails-with-p r-fs "does not support --lib-dir") (cdr r-fs))))
+    (import-dup-checks root libs t6)))
+
+;; Fail-closed duplicate `.aln`/`.als` rejection: same dir, entry dir, across --lib-dir roots, and library-files.
+(def- import-dup-checks ((root str) (libs str) (t0 Tally)) -> Tally (!io !fs !exec !try)
+  (let* ((al (tool "alien")) (r1 (cat root "/r1")) (r2 (cat root "/r2")) (ed (cat root "/ed"))
+         (_m (progn (sh/mkdir-p r1) (sh/mkdir-p r2) (sh/mkdir-p ed)))
+         (_d1 (write-file (cat libs "/dup.aln") "(module dup (export v) (def v () -> i64 1))\n"))
+         (_d2 (write-file (cat libs "/dup.als") "(module dup (export v) (def v () -> i64 2))\n"))
+         (_de (write-file (cat root "/use_dup.aln") "(import dup)\n(def main () -> i64 (v))\n(def xa-cli-main () -> i64 !io (progn (print (str (v))) 0))\n"))
+         (ra (run (list al "--lib-dir" libs "--file" (cat root "/use_dup.aln") "--run" "xa-cli-main")))
+         (rb (run (list (tool "alien-run") "--cache-dir" (cat root "/rc2") "--lib-dir" libs (cat root "/use_dup.aln"))))
+         (lf (xa-try (lambda () (mp/library-files libs))))
+         (t1 (check t0 "alien fails closed on dup.aln + dup.als naming both"
+                    (and (fails-with-p ra "two files hold the same module") (s/contains (cdr ra) "dup.aln") (s/contains (cdr ra) "dup.als")) (cdr ra)))
+         (t2 (check t1 "alien-run fails closed on dup.aln + dup.als naming both"
+                    (and (fails-with-p rb "two files hold the same module") (s/contains (cdr rb) "dup.aln") (s/contains (cdr rb) "dup.als")) (cdr rb)))
+         (t3 (check t2 "mod_path/library-files rejects dup.aln beside dup.als"
+                    (and (not (eq (at lf 0) 'ok)) (s/contains (str (at lf 1)) "two files hold one library module")
+                         (s/contains (str (at lf 1)) "dup.aln") (s/contains (str (at lf 1)) "dup.als")) (str (at lf 1))))
+         (_e1 (write-file (cat ed "/dup.aln") "(module dup (export v) (def v () -> i64 1))\n"))
+         (_e2 (write-file (cat ed "/dup.als") "(module dup (export v) (def v () -> i64 2))\n"))
+         (_e3 (write-file (cat ed "/main.aln") "(import dup)\n(def main () -> i64 (v))\n"))
+         (re (run (list al "--file" (cat ed "/main.aln") "--run" "main")))
+         (t4 (check t3 "entry dir dup.aln + dup.als fails closed naming both"
+                    (and (fails-with-p re "two files hold the same module") (s/contains (cdr re) "dup.aln") (s/contains (cdr re) "dup.als")) (cdr re)))
+         (_x1 (write-file (cat r1 "/dup.aln") "(module dup (export v) (def v () -> i64 1))\n"))
+         (_x2 (write-file (cat r2 "/dup.als") "(module dup (export v) (def v () -> i64 2))\n"))
+         (rx (run (list al "--lib-dir" r1 "--lib-dir" r2 "--file" (cat root "/use_dup.aln") "--run" "xa-cli-main"))))
+    (check t4 "cross-root r1/dup.aln + r2/dup.als fails closed naming both"
+           (and (fails-with-p rx "two files hold the same module") (s/contains (cdr rx) "dup.aln") (s/contains (cdr rx) "dup.als")) (cdr rx))))
+
+;; Unit checks for mod_path dotfile rejection and aligned alien-source-p across mod_path and prof.
+(def- devtools-als-checks ((d str) (t0 Tally)) -> Tally (!io !fs !try)
+  (let* ((srch (mp/open-search d nil))
+         (m1 (cdr (mp/find-module srch ".als")))
+         (m2 (cdr (mp/find-module srch "./.als")))
+         (m3 (cdr (mp/find-module srch "dir/.als")))
+         (dot-ok (and (match m1 ((mp/Refused _) t) (_ nil))
+                      (match m2 ((mp/Refused _) t) (_ nil))
+                      (match m3 ((mp/Refused _) t) (_ nil))
+                      (mp/alien-source-p "a.als") (mp/alien-source-p "dir/a.als")
+                      (not (mp/alien-source-p ".als")) (not (mp/alien-source-p "./.als"))
+                      (not (mp/alien-source-p "dir/.als")) (not (mp/alien-source-p ".hidden.als"))
+                      (not (mp/alien-source-p "dir/.hidden.als"))))
+         (t1 (check t0 "mod_path rejects .als dotfiles and validates source paths" dot-ok "dotfile check failed"))
+         (prof-ok (and (prof/ends-with-aln "a.aln") (prof/ends-with-aln "a.als") (prof/ends-with-aln "dir/a.als")
+                       (prof/alien-source-p "dir/a.als")
+                       (not (prof/ends-with-aln ".als")) (not (prof/ends-with-aln "./.als"))
+                       (not (prof/ends-with-aln "dir/.als")) (not (prof/ends-with-aln ".aln"))
+                       (not (prof/ends-with-aln "dir/.aln")) (not (prof/ends-with-aln ".hidden.als"))
+                       (not (prof/ends-with-aln "dir/.hidden.als")) (not (prof/ends-with-aln "a.txt")))))
+    (check t1 "devtools.prof ends-with-aln and alien-source-p align with mod_path on .als and dotfiles" prof-ok "prof check failed")))
+
+;; Verify tools/xa_run_tests_lib.aln (and xa_run_tests.aln's topic discovery) finds `.als` in a topic folder and ignores `.als` dotfiles.
+(def- runner-topic-als-checks ((d str) (t0 Tally)) -> Tally (!io !fs !exec !try)
+  (let* ((repo (cat d "/tr"))
+         (_m (progn (sh/mkdir-p (cat repo "/lib/x_mods")) (sh/mkdir-p (cat repo "/lib/ml/y_mods"))))
+         (_tk (write-file (cat repo "/lib/TOPIC-FOLDERS") "alien-topic-folders 1\n"))
+         (_f1 (write-file (cat repo "/lib/x_mods/leaf.als") (leaf-text)))
+         (_f2 (write-file (cat repo "/lib/x_mods/ok.aln") "(def ok () -> i64\n  1)\n"))
+         (_f3 (write-file (cat repo "/lib/x_mods/.als") "(def bad () 0)\n"))
+         (_f4 (write-file (cat repo "/lib/ml/y_mods/kern.als") "(def kern ((x i64)) -> i64 (let ((y (+ x 1))) (let ((z (* y 2))) z)))\n"))
+         (probe (cat d "/probe_runner_topic.aln"))
+         (_p (write-file probe
+               (cat "(import xa_run_tests_lib :as xlib)\n"
+                    "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+                    "  (let ((a (xlib/xrt-topic-sources " (jstr repo) " \"lib\"))\n"
+                    "        (b (xlib/xrt-topic-sources " (jstr repo) " \"lib/ml\")))\n"
+                    "    (progn (print (string-join (append a b) \"\\n\")) 0)))\n")))
+         (r (run (list (tool "alien-run") "--cache-dir" (cat d "/trc") "--lib-dir" "lib" "--lib-dir" "tools" probe)))
+         (lines (s/split-lines (s/trim (cdr r))))
+         (t1 (check t0 "test runner xrt-topic-sources discovers .als in topic folders and excludes .als dotfiles"
+                    (and (ok-p r) (equal lines (list "lib/x_mods/leaf.als" "lib/x_mods/ok.aln" "lib/ml/y_mods/kern.als"))) (cdr r)))
+         (fmt-ok (run (list (tool "alien-fmt") "--check" (cat repo "/lib/x_mods/leaf.als"))))
+         (fmt-bad (run (list (tool "alien-fmt") "--check" (cat repo "/lib/ml/y_mods/kern.als")))))
+    (check t1 "discovered topic-folder .als files are checked by alien-fmt --check"
+           (and (ok-p fmt-ok) (not (ok-p fmt-bad))) (cat (cdr fmt-ok) (cdr fmt-bad)))))
+
 ;; Run every group in one private temporary directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (sh/with-temp-dir "als-tooling-"
@@ -331,6 +446,7 @@
                     (list (vec "alien-verify" (lambda ((f str)) -> (list str) (list (tool "alien-verify") "--file" f)) "alien-verify" "VERIFY-NATIVE OK defuns=2")
                           (vec "alien-ir-verify" (lambda ((f str)) -> (list str) (list (tool "alien-ir-verify") "--file" f)) "alien-ir-verify" "IR-VERIFY PASS")
                           (vec "alien-opt" (lambda ((f str)) -> (list str) (list (tool "alien-opt") "--file" f "--out" (cat f ".opt"))) "alien-opt" "")))
-                  (xao-checks d) (stem-checks d) (dotfile-checks d) (lsp-checks d) (script-checks d) (writer-checks d))))
+                  (xao-checks d) (stem-checks d) (dotfile-checks d) (lsp-checks d) (script-checks d) (writer-checks d)
+                  (import-checks d) (devtools-als-checks d) (runner-topic-als-checks d))))
         (print (cat "alien_s_als_tooling_test: " (str (tally-pass t)) " passed, " (str (tally-fail t)) " failed, " (str (tally-skip t)) " skipped"))
         (if (and (fx= (tally-fail t) 0) (fx= (tally-skip t) 0)) 0 1)))))

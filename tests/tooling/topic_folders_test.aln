@@ -33,13 +33,18 @@
 (def- lookup-cases () -> (list Case)
   (list
     (make-case "exact path" "m" nil (list (file "a/m.aln" "1")) "1")
+    (make-case "exact path .als" "m" nil (list (file "a/m.als" "1")) "1")
     (make-case "topic folder" "m" nil (list (file "a/x_mods/m.aln" "1")) "1")
+    (make-case "topic folder .als" "m" nil (list (file "a/x_mods/m.als" "1")) "1")
     (make-case "topic folder of a package" "pkg.m" nil (list (raw "a/pkg/x_mods/m.aln" (src "pkg.m" "1"))) "1")
+    (make-case "topic folder of a package .als" "pkg.m" nil (list (raw "a/pkg/x_mods/m.als" (src "pkg.m" "1"))) "1")
     (make-case "a root without the marker is unchanged" "m" (list "a") (list (file "a/backup_mods/m.aln" "1") (file "b/m.aln" "2")) "2")
     (make-case "exact path before topic folder" "m" nil (list (file "a/m.aln" "1") (file "a/x_mods/m.aln" "2")) "1")
+    (make-case "exact path before topic folder .als" "m" nil (list (file "a/m.als" "1") (file "a/x_mods/m.als" "2")) "1")
     (make-case "first root wins, topic before exact" "m" nil (list (file "a/x_mods/m.aln" "1") (file "b/m.aln" "2")) "1")
     (make-case "second root, topic folder" "m" nil (list (file "a/other.aln" "0") (file "b/x_mods/m.aln" "2")) "2")
     (make-case "entry directory first" "m" nil (list (file "e/m.aln" "9") (file "a/x_mods/m.aln" "1")) "9")
+    (make-case "entry directory first .als" "m" nil (list (file "e/m.als" "9") (file "a/x_mods/m.aln" "1")) "9")
     (make-case "entry directory has no topic folders" "m" nil (list (raw "e/TOPIC-FOLDERS" (marker)) (file "e/x_mods/m.aln" "9") (file "a/x_mods/m.aln" "1")) "1")
     (make-case "marker line ending in a carriage return" "m" (list "a") (list (raw "a/TOPIC-FOLDERS" "alien-topic-folders 1\r\nx\r\n") (file "a/x_mods/m.aln" "1")) "1")
     (make-case "topic folders do not nest" "m" nil (list (file "a/x_mods/y_mods/m.aln" "1")) "missing")
@@ -48,6 +53,16 @@
 (def- stop-cases () -> (list Case)
   (list
     (make-case "two topic folders" "m" nil (list (file "a/x_mods/m.aln" "1") (file "a/y_mods/m.aln" "2")) "two topic folders")
+    (make-case "two topic folders mixed .aln and .als" "m" nil (list (file "a/x_mods/m.aln" "1") (file "a/y_mods/m.als" "2")) "two topic folders")
+    (make-case "duplicate .aln and .als at exact path" "m" nil (list (file "a/m.aln" "1") (file "a/m.als" "2")) "two files hold the same module")
+    (make-case "duplicate .aln and .als in same topic folder" "m" nil (list (file "a/x_mods/m.aln" "1") (file "a/x_mods/m.als" "2")) "two files hold the same module")
+    (make-case "exact .aln and topic .als conflict" "m" nil (list (file "a/m.aln" "1") (file "a/x_mods/m.als" "2")) "two files hold the same module")
+    (make-case "exact .als and topic .aln conflict" "m" nil (list (file "a/m.als" "1") (file "a/x_mods/m.aln" "2")) "two files hold the same module")
+    (make-case "exact .aln beside linked topic folder" "m" nil (list (file "real/z.aln" "1") (list "link" "a/x_mods" "real") (file "a/m.aln" "1")) "not a real directory")
+    (make-case "exact .aln beside linked topic .als" "m" nil (list (file "real/m.als" "2") (list "link" "a/x_mods/m.als" "real/m.als") (file "a/m.aln" "1")) "refusing symlinked")
+    (make-case "duplicate .aln and .als in a later root" "m" nil (list (file "a/m.aln" "1") (file "b/m.aln" "2") (file "b/m.als" "3")) "two files hold the same module")
+    (make-case "conflicting .aln and .als in a later root" "m" nil (list (file "a/m.aln" "1") (file "b/m.als" "2")) "two files hold the same module")
+    (make-case "linked .als beside regular .aln" "m" nil (list (file "real/m.als" "2") (file "a/m.aln" "1") (list "link" "a/m.als" "real/m.als")) "refusing symlinked")
     (make-case "two topic folders in a later root" "m" nil (list (file "a/m.aln" "1") (file "b/x_mods/m.aln" "2") (file "b/y_mods/m.aln" "3")) "two topic folders")
     (make-case "hidden topic folder" "m" nil (list (file "a/.x_mods/m.aln" "1") (file "b/m.aln" "2")) "invalid topic folder name")
     (make-case "uppercase topic folder" "m" nil (list (file "a/X_mods/m.aln" "1") (file "b/m.aln" "2")) "invalid topic folder name")
@@ -93,7 +108,7 @@
   (cond ((null keys) other) ((s/contains text (car keys)) (car keys)) (t (classify text (cdr keys) other))))
 
 (def- stops () -> (list str)
-  (list "two topic folders" "invalid topic folder name" "not a real directory" "not a regular file" "refusing symlinked" "unsupported topic folder marker"
+  (list "two topic folders" "two files hold the same module" "invalid topic folder name" "not a real directory" "not a regular file" "refusing symlinked" "unsupported topic folder marker"
         "cannot read directory" "cannot inspect" "not a directory"))
 
 ;; Normalize a failed run: a stop reason, `declare`, `unreadable`, `missing`, or the raw text.
@@ -179,7 +194,7 @@
          (_r (sys-rename (funcall p "a") (funcall p "lib")))
          (r (sh/exec-cmd (list (funcall p "build/alien-tv") "--print-tcb-closure") ""))
          (_b (sys-rename (funcall p "lib") (funcall p "a"))) (text (text-of r)))
-    (cond ((fx= (at r 0) 0) (if (s/contains text "/m.aln") "ok" text))
+    (cond ((fx= (at r 0) 0) (if (or (s/contains text "/m.aln") (s/contains text "/m.als")) "ok" text))
           ((s/contains text "failed parsing") "unreadable")
           (t (let ((w (failure text))) (if (equal w text) (if (s/contains text "unresolved TCB import") "missing" text) w))))))
 
@@ -272,8 +287,11 @@
 ;; One helper call on checkout t0, as text.
 (def- audit-op ((op sym) (t0 str)) -> str !fs-ro
   (cond ((eq op 'at) (mp/locate t0 "lib/p/m.aln"))
+        ((eq op 'at-dot) (mp/locate t0 "lib/.hidden.als"))
+        ((eq op 'at-pdot) (mp/locate t0 "lib/p/.hidden.als"))
         ((eq op 'ls) (cat "n=" (str (length (mp/package-files (sh/path-join t0 "lib/p"))))))
         ((eq op 'in) (mp/locate-in (sh/path-join t0 "lib") "p/m.aln"))
+        ((eq op 'in-als) (mp/locate-in (sh/path-join t0 "lib") "p/m.als"))
         (t (cat "n=" (str (length (mp/library-files (sh/path-join t0 "lib"))))))))
 
 ;; What the audit helpers answer for a checkout with these files: the located path, or how they stop.
@@ -307,7 +325,23 @@
       (audit-case top 19 "extension with an uppercase letter" t (list m (file "lib/p/m.ALN" "2")) 'all "needs a lowercase name")
       (audit-case top 22 "folder with an uppercase letter" t (list (file "lib/P/m.aln" "1")) 'all "needs a lowercase name")
       (audit-case top 23 "other files may share a name or be hidden" t (list m (raw "lib/README.md" "r") (raw "lib/z_mods/README.md" "r") (raw "lib/p/x_mods/README.md" "r") (raw "lib/z_mods/.DS_Store" "d") (list "link" "lib/z_mods/.#m.aln" "gone") (list "link" "lib/.#n.aln" "gone")) 'all "n=5")
-      (audit-case top 13 "folder inside a topic folder" t (list (file "lib/p/x_mods/q/m.aln" "1")) 'all "not a regular file"))))
+      (audit-case top 13 "folder inside a topic folder" t (list (file "lib/p/x_mods/q/m.aln" "1")) 'all "not a regular file")
+      (audit-case top 24 "locate finds a .als topic file" t (list (file "lib/p/x_mods/m.als" "1")) 'at "lib/p/x_mods/m.als")
+      (audit-case top 25 "locate refuses duplicate .aln and .als" t (list (file "lib/p/m.aln" "1") (file "lib/p/m.als" "2")) 'at "two files hold the same module")
+      (audit-case top 26 "library rejects m.aln beside m.als" t (list (file "lib/p/m.aln" "1") (file "lib/p/m.als" "2")) 'all "two files hold one library module")
+      (audit-case top 27 "library rejects m.aln beside topic m.als" t (list (file "lib/p/m.aln" "1") (file "lib/p/x_mods/m.als" "2")) 'all "two files hold one library module")
+      (audit-case top 28 "library rejects topic m.aln beside topic m.als" t (list (file "lib/p/x_mods/m.aln" "1") (file "lib/p/x_mods/m.als" "2")) 'all "two files hold one library module")
+      (audit-case top 29 "library rejects uppercase .als stem and ext" t (list (file "lib/p/M.als" "1")) 'all "needs a lowercase name")
+      (audit-case top 30 "library rejects uppercase .ALS ext" t (list (file "lib/p/m.ALS" "1")) 'all "needs a lowercase name")
+      (audit-case top 31 "library accepts .als and ignores .als dotfiles" t (list (file "lib/p/x_mods/m.als" "1") (raw "lib/.als" "x") (raw "lib/p/.als" "x") (raw "lib/p/x_mods/.als" "x")) 'all "n=2")
+      (audit-case top 32 "locate-in refuses m.aln beside topic m.als" t (list (file "lib/p/m.aln" "1") (file "lib/p/x_mods/m.als" "2")) 'in-als "two files hold the same module")
+      (audit-case top 33 "library rejects lone m.als directory" t (list (list "dir" "lib/p/m.als" "")) 'all "module path is not a regular file")
+      (audit-case top 34 "library rejects m.aln beside m.als directory" t (list (file "lib/p/m.aln" "1") (list "dir" "lib/p/m.als" "")) 'all "module path is not a regular file")
+      (audit-case top 35 "library rejects m.als directory created before m.aln" t (list (list "dir" "lib/p/m.als" "") (file "lib/p/m.aln" "1")) 'all "module path is not a regular file")
+      (audit-case top 36 "library 3-way topic duplicate names a_mods and b_mods deterministically" t (list (file "lib/p/c_mods/m.als" "3") (file "lib/p/b_mods/m.als" "2") (file "lib/p/a_mods/m.aln" "1")) 'all "a_mods/m.aln and ")
+      (audit-case top 37 "library 3-way topic duplicate second path is b_mods/m.als" t (list (file "lib/p/c_mods/m.als" "3") (file "lib/p/b_mods/m.als" "2") (file "lib/p/a_mods/m.aln" "1")) 'all "b_mods/m.als")
+      (audit-case top 38 "locate refuses symlinked lib/.hidden.als" t (list (raw "o/x.als" "1") (list "link" "lib/.hidden.als" "o/x.als")) 'at-dot "refusing symlinked")
+      (audit-case top 39 "locate refuses lib/p/.hidden.als through symlinked p" t (list (raw "o/.hidden.als" "1") (list "link" "lib/p" "o")) 'at-pdot "refusing symlinked"))))
 
 ;; Output of the README layout audit on checkout t0.
 (def- readme-run ((bin str) (t0 str)) -> str !exec
@@ -322,10 +356,19 @@
       (progn (print (cat "[FAIL] README layout audit: " a b)) (fx+ fails 1)))))
 
 ;; Path helpers that audits use.
-(def- helpers ((fails i64)) -> i64 (!io !fs-ro)
-  (let ((ok (and (equal (mp/flat-path "lib/a/t_mods/b.aln") "lib/a/b.aln") (equal (mp/flat-path "lib/_mods/x.aln") "lib/_mods/x.aln")
+(def- helpers ((fails i64)) -> i64 (!io !fs-ro !try)
+  (let ((ok (and (equal (mp/flat-path "lib/a/t_mods/b.aln") "lib/a/b.aln") (equal (mp/flat-path "lib/a/t_mods/b.als") "lib/a/b.als")
+                 (equal (mp/flat-path "lib/_mods/x.aln") "lib/_mods/x.aln")
                  (equal (mp/flat-path "lib/str.aln") "lib/str.aln") (equal (mp/locate "." "lib/str.aln") "lib/str.aln")
-                 (equal (mp/locate "." "lib/no_such.aln") "lib/no_such.aln") (mp/topic-p "a_mods") (mp/topic-p "a1_b_mods") (not (mp/topic-p "_mods"))
+                 (equal (mp/locate "." "lib/no_such.aln") "lib/no_such.aln") (equal (mp/locate "." "lib/.als") "lib/.als")
+                 (equal (mp/locate "." "lib/./.als") "lib/./.als")
+                 (mp/alien-source-p "a.aln") (mp/alien-source-p "a.als") (mp/alien-source-p "dir/a.als")
+                 (not (mp/alien-source-p ".als")) (not (mp/alien-source-p "./.als")) (not (mp/alien-source-p "dir/.als"))
+                 (not (mp/alien-source-p ".aln")) (not (mp/alien-source-p "dir/.aln")) (not (mp/alien-source-p ".hidden.als"))
+                 (not (mp/alien-source-p "a.ALS")) (not (mp/alien-source-p "a.txt"))
+                 (match (cdr (mp/find-module (mp/open-search "." nil) ".als")) ((mp/Refused _) t) (_ nil))
+                 (match (cdr (mp/find-module (mp/open-search "." nil) "dir/.als")) ((mp/Refused _) t) (_ nil))
+                 (mp/topic-p "a_mods") (mp/topic-p "a1_b_mods") (not (mp/topic-p "_mods"))
                  (not (mp/topic-p ".a_mods")) (not (mp/topic-p "1a_mods")) (not (mp/topic-p "a-b_mods")) (not (mp/topic-p "Aa_mods")))))
     (if ok fails (progn (print "[FAIL] path helpers") (fx+ fails 1)))))
 

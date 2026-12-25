@@ -1956,8 +1956,16 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - **`--verify-compile`:** accepts only the space-separated `--lib-dir <dir>` spelling; `--lib-dir=<dir>` is rejected.
   - **Search order:** the entry file's directory first, then each `--lib-dir` root from left to right. The first match wins.
   - **Topic folders:** a root with the marker file `TOPIC-FOLDERS` (first line `alien-topic-folders 1`) may group a
-    package's files. Module `a.b_c` is then found at `a/b_c.aln` or, when that is absent, at `a/<topic>_mods/b_c.aln`.
+    package's files. Module `a.b_c` is then found at `a/b_c.aln` or `a/b_c.als` (or, when absent there, at
+    `a/<topic>_mods/b_c.aln` or `a/<topic>_mods/b_c.als`) for hosted compilation and `alien-lsp` (native `--alien-s` and
+    freestanding `*-none` leaf builds remain standalone and reject `--lib-dir`).
     The folder is not part of the name. The entry directory and roots without the marker have no topic folders.
+    If both `m.aln` and `m.als` exist for the same module in a directory, between an exact path and a topic folder, in
+    topic folders, or across library roots, lookup fails closed and names both files. The entry directory is checked
+    first by exact path before any library root (so an unambiguous entry-local file wins without checking library
+    roots), while `library-files` still rejects any exact-vs-topic collision inside a library root. On case-sensitive
+    filesystems (Linux), lookup matches exact lowercase `.aln`/`.als` names, while `library-files` rejects uppercase
+    `.ALN`/`.ALS` and mixed-case module names to stay collision-free on macOS and Windows.
   - **Repeated roots:** the same root (ignoring trailing slashes) counts once, at its first position. Roots are compared as written, so `a` and `./a` count as two.
   - **Missing module:** the error names the entry directory and every searched root in order.
   - **Fail closed:** every root must be an existing directory with no control characters or symlinked path
