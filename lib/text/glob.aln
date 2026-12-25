@@ -682,11 +682,19 @@
   (def- last-slash-scalar ((s str) (lo i64) (j i64)) -> i64
     (cond ((fx< j lo) (fx- lo 1)) ((fx= (byte s j) 47) j) (t (last-slash-scalar s lo (fx- j 1)))))
 
-  ;; Scans backward from j down to lo for the last '/' (47) in s[lo..j] via 4-byte fixnum SWAR, or returns lo - 1.
+  ;; Scans backward from j down to lo for the last '/' (47) via borrow-free 8B u64 SWAR + O(1) clz, 4B u32 SWAR, then scalar tail.
   (def- last-slash-in ((s str) (lo i64) (j i64)) -> i64
     (cond
       ((fx< j lo) (fx- lo 1))
       ((fx= (byte s j) 47) j)
+      ((fx>= (fx- j 8) lo)
+       (let* ((k (fx- j 8))
+              (x (u64-xor (bytes-u64-at s k) 3399988123389603631))
+              (m (u64-not (u64-or (u64+ (u64-and x 9187201950435737471) 9187201950435737471)
+                                  (u64-or x 9187201950435737471)))))
+         (if (u64= m 0)
+           (last-slash-in s lo (fx- k 1))
+           (fx- (fx+ k 7) (fxshr (i64-clz m) 3)))))
       ((fx>= (fx- j 4) lo)
        (let* ((k (fx- j 4))
               (x (fxxor (bytes-u32-at s k) 791621423)))
@@ -694,6 +702,33 @@
            (last-slash-in s lo (fx- k 1))
            (last-slash-scalar s k (fx- j 1)))))
       (t (last-slash-scalar s lo (fx- j 1)))))
+
+  ;; Spill-free 6-param zero-AVX 16B/8B u64 SWAR segment-aligned literal finder for mode-9 (**/LIT/**, mln >= 8 -> i+8 <= plen).
+  (def- find-mid5-u64 ((s str) (i i64) (max-st i64) (ml str) (b0 i64) (u32-0 i64)) -> bool
+    (if (fx> i max-st) nil
+      (let* ((pat (u64* 72340172838076673 b0))
+             (m0 (u64-has-zero (u64-xor (bytes-u64-at s i) pat))))
+        (cond
+          ((not (u64= m0 0))
+           (let ((f (fx+ i (fxshr (i64-ctz m0) 3))))
+             (cond
+               ((fx> f max-st) nil)
+               ((and (fx= (bytes-u32-at s f) u32-0)
+                     (or (fx= f 0) (fx= (byte s (fx- f 1)) 47))
+                     (lit-eq-at? s f ml (string-length ml))) t)
+               (t (find-mid5-u64 s (fx+ f 1) max-st ml b0 u32-0)))))
+          ((fx<= (fx+ i 8) max-st)
+           (let ((m1 (u64-has-zero (u64-xor (bytes-u64-at s (fx+ i 8)) pat))))
+             (if (u64= m1 0)
+               (find-mid5-u64 s (fx+ i 16) max-st ml b0 u32-0)
+               (let ((f (fx+ (fx+ i 8) (fxshr (i64-ctz m1) 3))))
+                 (cond
+                   ((fx> f max-st) nil)
+                   ((and (fx= (bytes-u32-at s f) u32-0)
+                         (or (fx= f 0) (fx= (byte s (fx- f 1)) 47))
+                         (lit-eq-at? s f ml (string-length ml))) t)
+                   (t (find-mid5-u64 s (fx+ f 1) max-st ml b0 u32-0)))))))
+          (t nil)))))
 
   ;; Returns true when folded byte target appears at least once in s[i..end).
   (def- range-has-byte? ((s str) (i i64) (end i64) (target i64) (icase bool)) -> bool
@@ -844,13 +879,15 @@
                      ((or (fx= f mid-s0) (fx= (byte s (fx- f 1)) 47)) t)
                      (t (let ((f2 (string-find s (globbranch-mid-lit2 br) f)))
                           (and (fx>= f2 0) (fx<= (fx+ f2 (fx+ mln 1)) mid-s1))))))))))
-        (6 (let* ((ml (globbranch-mid-lit br)) (ls (last-slash-in s mid-s0 (fx- mid-s1 1)))
+        (6 (let* ((ml (globbranch-mid-lit br)) (mln (string-length ml)) (ls (last-slash-in s mid-s0 (fx- mid-s1 1)))
                   (seg0 (if (fx< ls mid-s0) mid-s0 (fx+ ls 1))))
-             (and (fx>= (fx- mid-s1 seg0) (len ml)) (string-eq-at s seg0 ml))))
-        (7 (let* ((ml (globbranch-mid-lit br)) (ls (last-slash-in s mid-s0 (fx- mid-s1 1))))
+             (and (fx>= (fx- mid-s1 seg0) mln)
+                  (if (fx= mln 1) (fx= (byte s seg0) (byte ml 0)) (lit-eq-at? s seg0 ml mln)))))
+        (7 (let* ((ml (globbranch-mid-lit br)) (mln (string-length ml)) (ls (last-slash-in s mid-s0 (fx- mid-s1 1))))
              (if (fx< ls mid-s0) nil
-               (let ((pos (fx- (fx+ ls 1) (len ml))))
-                 (and (fx>= pos mid-s0) (or (fx= pos mid-s0) (fx= (byte s (fx- pos 1)) 47)) (string-eq-at s pos ml))))))
+               (let ((pos (fx- (fx+ ls 1) mln)))
+                 (and (fx>= pos mid-s0) (or (fx= pos mid-s0) (fx= (byte s (fx- pos 1)) 47))
+                      (if (fx= mln 1) (fx= (byte s pos) (byte ml 0)) (lit-eq-at? s pos ml mln)))))))
         (else
          (if (and (fx>= (fx- mid-s1 mid-s0) 256) (not (prefilter-range? br s start end))) nil
            (let ((ops (globbranch-ops br)) (args (globbranch-args br))
@@ -1068,11 +1105,15 @@
                                   ((fx= fmode0 12) (let ((s0 (globbranch-tail-lit (vec-ref br-vec 0))))
                                                      (fxor (bytes-u16-at s0 0) (fxshl (byte s0 2) 16))))
                                   ((fx= fmode0 13) (bytes-u32-at (globbranch-tail-lit (vec-ref br-vec 0)) 0))
+                                  ((and (fx= fmode0 9) (not (null single)))
+                                   (let ((ml9 (globbranch-mid-lit single))) (if (fx>= (len ml9) 8) (byte ml9 0) -1)))
                                   (t hu32)))
                             (tw (cond
                                   ((fx= fmode0 12) (let ((s1 (globbranch-tail-lit (vec-ref br-vec 1))))
                                                      (fxor (bytes-u16-at s1 0) (fxshl (byte s1 2) 16))))
                                   ((fx= fmode0 13) (bytes-u32-at (globbranch-tail-lit (vec-ref br-vec 1)) 0))
+                                  ((and (fx= fmode0 9) (not (null single)))
+                                   (let ((ml9 (globbranch-mid-lit single))) (if (fx>= (len ml9) 8) (bytes-u32-at ml9 0) -1)))
                                   ((or (fx= fmode0 3) (fx= fmode0 7) (and (fx= fmode0 14) (fx< tu32 0))) tu16)
                                   (t tu32))))
                        (res/Ok (make-glob pattern br-vec single cpfx cb0 ml tlo thi0 fmode hw tw t2lo t2hi0
@@ -1137,7 +1178,24 @@
       (glob-matches-rest g path plen mode)
       (let ((ok-fast
               (case mode
-                ((2 4) 1)
+                (2 (let ((sbr (glob-single g)))
+                     (if (and (not (null sbr)) (fx= (globbranch-head-len sbr) 0) (fx= (globbranch-tail-len sbr) 4)
+                              (fx= (string-length (globbranch-tail-lit sbr)) 4))
+                       (let ((mk (globbranch-mid-kind sbr)) (e4 (fx- plen 4)))
+                         (cond
+                           ((fx= mk 6)
+                            (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)) (ls (last-slash-in path 0 (fx- e4 1)))
+                                   (seg0 (if (fx< ls 0) 0 (fx+ ls 1))))
+                              (if (and (fx>= (fx- e4 seg0) mln) (if (fx= mln 1) (fx= (byte path seg0) (byte ml 0)) (lit-eq-at? path seg0 ml mln))) 2 0)))
+                           ((fx= mk 7)
+                            (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)) (ls (last-slash-in path 0 (fx- e4 1))))
+                              (if (fx< ls 0) 0
+                                (let ((pos (fx- (fx+ ls 1) mln)))
+                                  (if (and (fx>= pos 0) (or (fx= pos 0) (fx= (byte path (fx- pos 1)) 47))
+                                           (if (fx= mln 1) (fx= (byte path pos) (byte ml 0)) (lit-eq-at? path pos ml mln))) 2 0)))))
+                           (t 1)))
+                       1)))
+                (4 1)
                 (14 (let ((sbr (glob-single g)))
                       (if (null sbr) 0
                         (let* ((hl (globbranch-head-lit sbr)) (hll (string-length hl))
@@ -1169,13 +1227,16 @@
                       (if (or (fx= w (glob-head-u32 g)) (fx= w (glob-tail-u32 g))) 2 0)))
                 (9 (let ((sbr (glob-single g)))
                      (if (null sbr) 0
-                       (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)))
-                         (if (fx< plen mln) 0
-                           (let ((f (string-find path ml 0)))
-                             (cond
-                               ((fx< f 0) 0)
-                               ((or (fx= f 0) (fx= (byte path (fx- f 1)) 47)) 2)
-                               (t (if (fx>= (string-find path (globbranch-mid-lit2 sbr) f) 0) 2 0)))))))))
+                       (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)) (b0 (glob-head-u32 g)))
+                         (cond
+                           ((fx< plen mln) 0)
+                           ((and (fx>= b0 0) (fx<= plen 96))
+                            (if (find-mid5-u64 path 0 (fx- plen mln) ml b0 (glob-tail-u32 g)) 2 0))
+                           (t (let ((f (string-find path ml 0)))
+                                (cond
+                                  ((fx< f 0) 0)
+                                  ((or (fx= f 0) (fx= (byte path (fx- f 1)) 47)) 2)
+                                  (t (if (fx>= (string-find path (globbranch-mid-lit2 sbr) f) 0) 2 0))))))))))
                 (7 (if (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)) 1 0))
                 (1 (let ((tlo (glob-tail-lo g)))
                      (if (or (fx< tlo 0)
