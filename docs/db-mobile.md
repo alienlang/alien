@@ -398,7 +398,7 @@ Display `hybridpage-hits`. Cache `hybridpage-hydrate` in the same transaction as
 `hybridpage-overflow` before advancing the remote cursor. It holds only undisplayed remote rows. Recheck their keys
 against writes since the original request, not the next page's request. Page local suggestions separately: a full
 display can cut off even an acknowledged local row. See the
-[executable examples](../tests/db_mobile/hybrid_search_test.aln).
+[executable examples](../tests/db_mobile/query/hybrid_search_test.aln).
 
 Inside Alien programs, import [`db_mobile.search`](../lib/db_mobile/search.aln), [`db_mobile.engine`](../lib/db_mobile/engine.aln), [`db_mobile.sync`](../lib/db_mobile/sync.aln), or [`db_mobile.step_full`](../lib/db_mobile/step_full.aln) directly with `--lib-dir lib`:
 
@@ -430,15 +430,15 @@ import db.types as dbt;
 All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tests, platform qualification checks, CT-taint audits, sanitizers, and Lean 4 formal proofs are wired into standard `make` targets:
 
 - **Native & Wasm32 Test Suites (`make test-db-mobile`)** include:
-  - [`c_store_conformance_suite.aln`](../tests/db_mobile/c_store_conformance_suite.aln) (`1,003` S1-S10
+  - [`c_store_conformance_suite.aln`](../tests/db_mobile/c_core/c_store_conformance_suite.aln) (`1,003` S1-S10
     checks: C core under `ASan+UBSan`, full native suite under trapping `UBSan` and `Valgrind Memcheck`),
-    [`posix_fault_test.c`](../tests/db_mobile/posix_fault_test.c) (`150` fault-injection checks under
+    [`posix_fault_test.c`](../tests/db_mobile/c_core/posix_fault_test.c) (`150` fault-injection checks under
     `ASan+UBSan`, plus `381` `full_engine_crash_matrix` checks under trapping UBSan: `ENOSPC`, short writes,
     `EIO` `fsync` quarantine, corrupt manifest fallback, `fork()`/`SIGKILL` across
-    create/commit/rotate/destroy), [`platform_qual_suite.aln`](../tests/db_mobile/platform_qual_suite.aln)
+    create/commit/rotate/destroy), [`platform_qual_suite.aln`](../tests/db_mobile/c_core/platform_qual_suite.aln)
     (Storage Design Section 12 directory `flock`, boot ID, directory `fsync`/`F_FULLFSYNC`, Android
     mountinfo class allowlist, Apple backup-exclusion/protection hooks, and `touch.bridge.db.v1` checks),
-    and [`c_core_integration_suite.aln`](../tests/db_mobile/c_core_integration_suite.aln) (live
+    and [`c_core_integration_suite.aln`](../tests/db_mobile/c_core/c_core_integration_suite.aln) (live
     `profile_core_native`, `profile_search_native`, `profile_full_native`, R1 direct-handle shell, R2 POSIX
     `mmap` + VA-cap fallback + `AdmOpenOpts`, full storage-command pump, raw-exec safety guards, concurrent
     pthread callback quiescence fence, and fail-closed `unsupported-profile` rejection).
@@ -450,7 +450,7 @@ All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tes
   - [`abi_shell_test.aln`](../tests/db_mobile/abi_shell_test.aln): live Wasm32 (`local/core/search/full`), native serve-loop (`local/core`), native R1 C-ABI trap-poison/detach-busy/cross-thread isolation, Wasm32 EH + reset trap-poisoning, and ACR fail-closed checks.
   - [`row_seg_view_test.aln`](../tests/db_mobile/row_seg_view_test.aln),
     [`r2_mmap_test.aln`](../tests/db_mobile/r2_mmap_test.aln),
-    [`vector_persist_test.aln`](../tests/db_mobile/vector_persist_test.aln),
+    [`vector_persist_test.aln`](../tests/db_mobile/query/vector_persist_test.aln),
     [`fuzz_r1_test.aln`](../tests/db_mobile/fuzz_r1_test.aln),
     [`seal_test.aln`](../tests/db_mobile/seal_test.aln),
     [`seal_native_test.aln`](../tests/db_mobile/seal_native_test.aln), and

@@ -26,7 +26,7 @@
 ;;;   5. AArch64 E2E parity under qemu-aarch64 -cpu max (scalar, neon, dotprod, i8mm) and
 ;;;      WebAssembly SIMD128 E2E parity under Node & Bun (0 memory.grow after open, plus the static
 ;;;      single-memory.grow audit when llvm-objdump can disassemble wasm32).
-;;;   6. Alien FFI (lib/ml_mobile/rt.aln via tests/ml_mobile/rt_ffi_e2e.aln --speech): rt-audio-encode,
+;;;   6. Alien FFI (lib/ml_mobile/rt.aln via tests/ml_mobile/runtime/rt_ffi_e2e.aln --speech): rt-audio-encode,
 ;;;      rt-vad-step and rt-vad-reset errors plus bit-exact parity with rt_speech_e2e.aln.
 ;;;
 ;;; Usage: test_speech.aln [--fast|--full|--emit] SCRATCH_DIR
@@ -50,16 +50,16 @@
 
 ;; Suite inputs table audited statically by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "harness" (list "tests/ml_mobile/speech_harness.c"))
-        (cons "rt-speech" (list "tests/ml_mobile/rt_speech_e2e.aln"))
-        (cons "interpose" (list "tests/ml_mobile/alloc_interpose.c"))
-        (cons "a64-bridge" (list "tests/ml_mobile/mlm_a64_bridge.c"))
-        (cons "a64-aln" (list "tests/ml_mobile/rt_speech_a64.aln"))
-        (cons "mem" (list "tests/ml_mobile/rt_freestanding_mem.aln"))
-        (cons "io" (list "tests/ml_mobile/rt_nolibc.aln"))
-        (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
+  (list (cons "harness" (list "tests/ml_mobile/runtime/speech_harness.c"))
+        (cons "rt-speech" (list "tests/ml_mobile/runtime/rt_speech_e2e.aln"))
+        (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.c"))
+        (cons "a64-bridge" (list "tests/ml_mobile/harness/mlm_a64_bridge.c"))
+        (cons "a64-aln" (list "tests/ml_mobile/harness/rt_speech_a64.aln"))
+        (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
+        (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
+        (cons "nolibc" (list "tests/ml_mobile/harness/nolibc_start.c"))
         (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
-        (cons "rt-e2e" (list "tests/ml_mobile/rt_ffi_e2e.aln"))
+        (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
         (cons "whisper-c" (list "ext/ml_mobile/ampk_whisper.c"))
         (cons "ops-speech-c" (list "ext/ml_mobile/ampk_ops_speech.c"))

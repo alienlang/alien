@@ -1,0 +1,1509 @@
+;;; tests/web/pure/pure_web_test.aln -- Comprehensive pure (--caps none --strict-types) AlienWeb unit & security suite
+;;; Run with:
+;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/pure/pure_web_test.aln --run main
+;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/web/pure/pure_web_test.aln --run main
+;;;   build/alien --lib-dir lib --caps none --strict-types --gc-size 65536 --file tests/web/pure/pure_web_test.aln --run main
+
+(import result :as res)
+(import acr_huff :as huff)
+(import acr_h2_hpack :as h2hp)
+(import crypto :as crypto)
+(import webauth :as webauth)
+(import deflate :as deflate)
+(import query.graphql :as gql)
+(import acr_proto :as pb)
+(import db.store :as db)
+(import db.types :as dt)
+(import db.rowpack :as rp)
+(import json :as json)
+(import json_scan :as jscan)
+(import web.types :as wt)
+(import web.router :as wr)
+(import web.html :as wh)
+(import web.html_escape :as esc)
+(import web.view :as wv)
+(import web.mw :as mw)
+(import web.aln_rpc :as alnr)
+(import web.rpc_dsl :as rpc)
+(import web.live :as live)
+(import web.http_cond :as hc)
+(import web.sse :as sse)
+(import web.ws :as ws)
+(import web.cache_http :as ch)
+(import web_unit_helpers :only (chk find-resp-hdr repeat-into))
+
+(rpc/defmsg DemoReq (id i64) (name str) (flag bool))
+
+;; Test struct for db.rowpack/defrowpack compiled decoder and streaming JSON serializer.
+(struct RpItem (id i64) (title str) (secret str) (active bool))
+(rp/defrowpack RpItem (id i64 :expose) (title str :expose) (secret str) (active bool :expose))
+
+;; Pipe-quoted JSON-special column name regression struct.
+(struct RpQuoted (id i64) (|a"b| str))
+(rp/defrowpack RpQuoted (id i64 :expose) (|a"b| str :expose))
+
+;; Compile-time web.view templates for pure regression coverage.
+(wv/defhtml-layout-plan test-lay-plan test-lay ((t1 str))
+  (:doctype)
+  (:html :lang "en" (:head (:title t1)) (:body (:yield))))
+
+(wv/defhtml-plan test-list-plan test-list ((xs (list RpItem)))
+  (:ul :class "items"
+    (:for (it RpItem) xs
+      (:li :id (cat "it-" (str (rpitem-id it)))
+        (:a :href (cat "/item/" (str (rpitem-id it))) (rpitem-title it))
+        " #" (:int (rpitem-id it))))))
+
+(wv/defhtml-plan test-alt-plan test-alt ((s str))
+  (:p :class "alt" s))
+
+(wv/defhtml test-bad-url ((u str))
+  (:a :href u "go"))
+
+;; Build string of all 256 byte values 0x00..0xff to test RFC 7541 Huffman long codewords (bl=25..30!).
+(def- make-all-bytes ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256) (strbuf-to-str sb) (make-all-bytes (fx+ i 1) (strbuf-push-byte! sb i))))
+
+;; Build n copies of byte b.
+(def- make-rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (make-rep-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; 1. RFC 7541 Appendix B/C Huffman codec (including 30-bit codewords 0x0a x 20 & all 256 bytes!) + budget/EOS negative tests.
+(def- test-huffman () -> bool
+  (let* ((lf20 (make-rep-byte 10 20 (strbuf-new 20)))
+         (ff64 (make-rep-byte 255 64 (strbuf-new 64)))
+         (all256 (make-all-bytes 0 (strbuf-new 256)))
+         (vecs (list "www.example.com" "no-cache" "custom-key" "custom-value"
+                     "302" "private" "Mon, 21 Oct 2013 20:13:21 GMT" "https://www.example.com" ""
+                     lf20 ff64 all256))
+         (rt-ok (huff-rt-loop vecs))
+         ;; RFC 7541 Appendix C.4.1 "www.example.com" = f1e3 c2e5 f23a 6ba0 ab90 f4ff
+         (ex-enc (huff/acr-huff-encode "www.example.com"))
+         (ex-hex (crypto/hex-encode ex-enc))
+         ;; Budget exhaustion must reject cleanly
+         (b-rej (match (huff/acr-huff-decode-limit ex-enc 4) ((res/Err _) t) ((res/Ok _) nil)))
+         ;; Invalid non-1 padding (0x00 byte = 8 zero bits, not valid short symbol + 1s padding)
+         (p-rej (match (huff/acr-huff-decode-limit (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)) 16)
+                  ((res/Err _) t) ((res/Ok _) nil))))
+    (and (chk "huff-roundtrip-all-256-and-30bit-lf" rt-ok)
+         (chk "huff-rfc7541-c41-exact" (equal ex-hex "f1e3c2e5f23a6ba0ab90f4ff"))
+         (chk "huff-budget-reject" b-rej)
+         (chk "huff-eos-reject" p-rej))))
+
+;; Round-trip every test string through acr-huff-encode/decode.
+(def- huff-rt-loop ((xs (list str))) -> bool
+  (if (null xs)
+    t
+    (let* ((s (car xs))
+           (d (huff/acr-huff-decode (huff/acr-huff-encode s))))
+      (and (equal d s) (huff-rt-loop (cdr xs))))))
+
+;; 2. Two-tier radix router: precedence, typed params, conflicts, 405 Allow, HEAD, TRACE -> 405.
+(def- test-router () -> bool
+  (let* ((dup (wr/router-build (list (wr/make-routespec "GET" "/a" 1) (wr/make-routespec "GET" "/a" 2))))
+         (amb (wr/router-build (list (wr/make-routespec "GET" "/u/:id<i64>" 1) (wr/make-routespec "GET" "/u/:name<str>" 2))))
+         (trc (wr/router-build (list (wr/make-routespec "TRACE" "/x" 1))))
+         (rb (wr/router-build (list (wr/make-routespec "GET" "/users/:id<i64>/posts/:slug<str>" 1)
+                                    (wr/make-routespec "GET" "/users/me" 2)
+                                    (wr/make-routespec "GET" "/users/:id<i64>" 3)
+                                    (wr/make-routespec "POST" "/users/:id<i64>" 4)
+                                    (wr/make-routespec "GET" "/static/*fp" 5)))))
+    (match rb
+      ((res/Err _) (chk "router-build" nil))
+      ((res/Ok r)
+       (and (chk "router-dup-reject" (match dup ((res/Err _) t) (_ nil)))
+            (chk "router-ambig-reject" (match amb ((res/Err _) t) (_ nil)))
+            (chk "router-trace-route-reject" (match trc ((res/Err _) t) (_ nil)))
+            (chk "router-static-over-param"
+              (match (wr/router-match r "GET" "/users/me")
+                ((wr/RouteHit m) (fx= (wr/routematch-id m) 2)) (_ nil)))
+            (chk "router-reject-double-slash"
+              (match (wr/router-match r "GET" "/users//me")
+                ((wr/RouteNotFound) t) (_ nil)))
+            (chk "router-reject-trailing-slash"
+              (match (wr/router-match r "GET" "/users/me/")
+                ((wr/RouteNotFound) t) (_ nil)))
+            (chk "router-param-i64-hit"
+              (match (wr/router-match r "GET" "/users/42/posts/hello")
+                ((wr/RouteHit m) (and (fx= (wr/routematch-id m) 1)
+                                      (equal (cdr (at (wr/routematch-params m) 0)) "42")
+                                      (equal (cdr (at (wr/routematch-params m) 1)) "hello")))
+                (_ nil)))
+            (chk "router-param-i64-reject-alpha"
+              (match (wr/router-match r "GET" "/users/abc") ((wr/RouteNotFound) t) (_ nil)))
+            (chk "router-wildcard"
+              (match (wr/router-match r "GET" "/static/css/app.css")
+                ((wr/RouteHit m) (and (fx= (wr/routematch-id m) 5)
+                                      (equal (cdr (at (wr/routematch-params m) 0)) "css/app.css")))
+                (_ nil)))
+            (chk "router-405-allow"
+              (match (wr/router-match r "DELETE" "/users/99")
+                ((wr/RouteMethodNotAllowed a) (and (fx>= (string-find a "GET" 0) 0)
+                                                   (fx>= (string-find a "POST" 0) 0)))
+                (_ nil)))
+            (chk "router-trace-405"
+              (match (wr/router-match r "TRACE" "/users/me")
+                ((wr/RouteMethodNotAllowed _) t) (_ nil)))
+            (chk "router-head-fallback"
+              (match (wr/router-match-with-head r "HEAD" "/users/me")
+                ((wr/RouteHit m) (fx= (wr/routematch-id m) 2)) (_ nil))))))))
+
+;; 2b. Fast-root split dispatch (shape-0 static, shape-1 i64/str, shape-2 i64+str/general),
+;; non-canonical static filtering, non-interned GET, HEAD fallback, and 404/405 Allow parity.
+(def- test-router-fast-root-diet () -> bool
+  (let* ((hit-id (lambda ((out wr/RouteOutcome)) -> i64
+                   (match out ((wr/RouteHit m) (wr/routematch-id m)) (_ -1))))
+         (hit-p0 (lambda ((out wr/RouteOutcome)) -> str
+                   (match out ((wr/RouteHit m) (cdr (at (wr/routematch-params m) 0))) (_ ""))))
+         (hit-p1 (lambda ((out wr/RouteOutcome)) -> str
+                   (match out ((wr/RouteHit m) (cdr (at (wr/routematch-params m) 1))) (_ ""))))
+         (is-404 (lambda ((out wr/RouteOutcome)) -> bool
+                   (match out ((wr/RouteNotFound) t) (_ nil))))
+         (allow-str (lambda ((out wr/RouteOutcome)) -> str
+                      (match out ((wr/RouteMethodNotAllowed a) a) (_ ""))))
+         ;; Static-only router (gt == nil) testing shape-0 lengths 2, 3, 4, 5, 7, 8, 14, 15+, root "/", and colliding 'c'.
+         (rs (match (wr/router-build
+                      (list (wr/make-routespec "GET" "/" 1)
+                            (wr/make-routespec "GET" "/a" 2)
+                            (wr/make-routespec "GET" "/ok" 3)
+                            (wr/make-routespec "GET" "/api" 4)
+                            (wr/make-routespec "GET" "/ping" 5)
+                            (wr/make-routespec "GET" "/health" 6)
+                            (wr/make-routespec "GET" "/metrics1" 7)
+                            (wr/make-routespec "GET" "/twelve3456789" 8)
+                            (wr/make-routespec "GET" "/very-long-static-route" 9)
+                            (wr/make-routespec "GET" "/c1" 10)
+                            (wr/make-routespec "GET" "/c2" 11)
+                            (wr/make-routespec "GET" "/bad//canon" 12)
+                            (wr/make-routespec "POST" "/pong" 13)))
+               ((res/Ok r) r) ((res/Err _) (error "rs"))))
+         (dup-noncanon (wr/router-build
+                         (list (wr/make-routespec "GET" "/bad//canon" 1)
+                               (wr/make-routespec "GET" "/bad//canon" 2))))
+         ;; Mixed fast-root router: shape-0, shape-1 (lit len 1,2,3,4,5,6+, i64 & str), shape-2 (all param combos).
+         (rm (match (wr/router-build
+                      (list (wr/make-routespec "GET" "/ping" 100)
+                            (wr/make-routespec "GET" "/x/:id<i64>" 101)
+                            (wr/make-routespec "GET" "/kv/:id<i64>" 102)
+                            (wr/make-routespec "GET" "/api/:id<i64>" 103)
+                            (wr/make-routespec "GET" "/item/:id<i64>" 104)
+                            (wr/make-routespec "GET" "/table/:page<i64>" 105)
+                            (wr/make-routespec "GET" "/accounts/:id<i64>" 106)
+                            (wr/make-routespec "GET" "/name/:s<str>" 107)
+                            (wr/make-routespec "GET" "/membr/me" 108)
+                            (wr/make-routespec "GET" "/membr/:id<i64>/posts/:slug<str>" 109)
+                            (wr/make-routespec "GET" "/b/:id<i64>/xyz/:s<str>" 110)
+                            (wr/make-routespec "GET" "/d/:a<i64>/e/:b<i64>" 111)
+                            (wr/make-routespec "GET" "/f/:a<str>/g/:b<str>" 112)
+                            (wr/make-routespec "GET" "/q/:a<str>/r/:b<i64>" 113)
+                            (wr/make-routespec "POST" "/membr/abc/posts/x" 114)))
+               ((res/Ok r) r) ((res/Err _) (error "rm"))))
+         ;; GET-only router for O(1) frameless 404 fast miss.
+         (rg (match (wr/router-build
+                      (list (wr/make-routespec "GET" "/kv/:id<i64>" 1)
+                            (wr/make-routespec "GET" "/membr/:id<i64>/posts/:slug<str>" 2)))
+               ((res/Ok r) r) ((res/Err _) (error "rg"))))
+         (dyn-get (cat "G" "ET")))
+    (and
+      ;; Shape-0 static routes (2..15+ bytes, root, colliding statics, non-canonical static rejection)
+      (chk "fr0-root" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/")) 1))
+      (chk "fr0-2b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/a")) 2))
+      (chk "fr0-3b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/ok")) 3))
+      (chk "fr0-4b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/api")) 4))
+      (chk "fr0-5b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/ping")) 5))
+      (chk "fr0-7b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/health")) 6))
+      (chk "fr0-9b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/metrics1")) 7))
+      (chk "fr0-14b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/twelve3456789")) 8))
+      (chk "fr0-23b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/very-long-static-route")) 9))
+      (chk "fr0-colliding" (and (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/c1")) 10)
+                                (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/c2")) 11)))
+      (chk "fr0-noncanon-dup" (match dup-noncanon ((res/Err _) t) (_ nil)))
+      (chk "fr0-noncanon-404" (funcall is-404 (wr/router-match-with-head rs "GET" "/bad//canon")))
+      (chk "fr0-miss-404" (and (funcall is-404 (wr/router-match-with-head rs "GET" "/ping2"))
+                               (funcall is-404 (wr/router-match-with-head rs "GET" "/pin"))
+                               (funcall is-404 (wr/router-match-with-head rs "GET" "/o"))))
+      (chk "fr0-miss-405" (equal (funcall allow-str (wr/router-match-with-head rs "GET" "/pong")) "POST"))
+      (chk "fr0-post-405" (equal (funcall allow-str (wr/router-match-with-head rs "POST" "/ping")) "GET"))
+      ;; Shape-1 i64 across lit lengths 1..6+ and digit lengths 1,2,3,4,5,18,19
+      (chk "fr1-l1" (and (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/x/7")) 101)
+                         (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/x/7")) "7")))
+      (chk "fr1-l2-digits"
+        (and (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/kv/1")) "1")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/kv/42")) "42")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/kv/100")) "100")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/kv/4299")) "4299")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/kv/12345")) "12345")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/kv/123456789012345678")) "123456789012345678")
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/kv/1234567890123456789"))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/kv/12a"))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/kv/123a"))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/kv/1/"))))
+      (chk "fr1-l3-n6" (and (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/api/1")) 103)
+                            (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/api/99")) 103)))
+      (chk "fr1-l4-l5-l8"
+        (and (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/item/5")) 104)
+             (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/table/100")) 105)
+             (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/accounts/42")) 106)))
+      ;; Shape-1 str across lengths 1..15+, dots, embedded slashes, percent-encoding
+      (chk "fr1-str"
+        (and (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/name/a")) "a")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/name/ab")) "ab")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/name/abc")) "abc")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/name/item1")) "item1")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/name/hello%20world")) "hello%20world")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/name/0123456789abcdef")) "0123456789abcdef")
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/name/."))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/name/.."))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/name/a/b"))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/name/abcd/e"))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/name/abcdefgh/ij"))))
+      ;; Shape-2 i64+str (colliding static /membr/me, 1..18 digit p0, 1..15+ byte p1, l1==3 short n)
+      (chk "fr2-exact-vs-param"
+        (and (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/membr/me")) 108)
+             (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/membr/1/posts/item1")) 109)
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/membr/4299/posts/hello%20world")) "4299")
+             (equal (funcall hit-p1 (wr/router-match-with-head rm "GET" "/membr/4299/posts/hello%20world")) "hello%20world")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/membr/123456/posts/0123456789abcdef")) "123456")
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/membr/1234x/posts/item1"))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/membr/1/posts/."))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/membr/1/posts/.."))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/membr/1/posts/a/b"))
+             (equal (funcall allow-str (wr/router-match-with-head rm "GET" "/membr/abc/posts/x")) "POST")))
+      (chk "fr2-l1-len3-short"
+        (and (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/b/1/xyz/q")) 110)
+             (equal (funcall hit-p1 (wr/router-match-with-head rm "GET" "/b/1/xyz/q")) "q")))
+      (chk "fr2-other-kinds"
+        (and (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/d/10/e/20")) 111)
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/d/10/e/xx"))
+             (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/f/foo/g/bar")) 112)
+             (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/q/foo/r/99")) 113)))
+      ;; Non-interned GET + HEAD fallback + GET-only 404
+      (chk "fr-non-interned-get"
+        (and (fx= (funcall hit-id (wr/router-match rm dyn-get "/kv/42")) 102)
+             (fx= (funcall hit-id (wr/router-match-with-head rm dyn-get "/membr/1/posts/item1")) 109)
+             (fx= (funcall hit-id (wr/router-match-with-head rm "HEAD" "/ping")) 100)
+             (fx= (funcall hit-id (wr/router-match-with-head rm "HEAD" "/kv/42")) 102)
+             (funcall is-404 (wr/router-match-with-head rm "HEAD" "/kv/42/"))
+             (funcall is-404 (wr/router-match-with-head rg "GET" "/membr/abc/posts/x"))
+             (equal (funcall allow-str (wr/router-match-with-head rg "POST" "/kv/42")) "GET")))
+      ;; M1 regression: static GET route >= 4096 B must still count in first-byte collision checks.
+      (let* ((a4092 (make-byte-str 4092 97 (strbuf-new 4096)))
+             (z-long (cat "/kv/" a4092))
+             (k-long (cat "/k/" a4092 "a"))
+             (r-m1a (match (wr/router-build
+                             (list (wr/make-routespec "GET" "/kv/:id<str>" 201)
+                                   (wr/make-routespec "GET" z-long 202)))
+                      ((res/Ok r) r) ((res/Err _) (error "r-m1a"))))
+             (r-m1b (match (wr/router-build
+                             (list (wr/make-routespec "GET" "/kv/:id<i64>" 203)
+                                   (wr/make-routespec "GET" z-long 204)))
+                      ((res/Ok r) r) ((res/Err _) (error "r-m1b"))))
+             (r-m1c (match (wr/router-build
+                             (list (wr/make-routespec "GET" "/ka" 205)
+                                   (wr/make-routespec "GET" k-long 206)))
+                      ((res/Ok r) r) ((res/Err _) (error "r-m1c")))))
+        (chk "fr-m1-ge4096-collision"
+          (and (fx= (funcall hit-id (wr/router-match-with-head r-m1a "GET" z-long)) 202)
+               (fx= (funcall hit-id (wr/router-match-with-head r-m1a "GET" "/kv/hello")) 201)
+               (fx= (funcall hit-id (wr/router-match-with-head r-m1b "GET" z-long)) 204)
+               (fx= (funcall hit-id (wr/router-match-with-head r-m1b "GET" "/kv/42")) 203)
+               (fx= (funcall hit-id (wr/router-match-with-head r-m1c "GET" "/ka")) 205)
+               (fx= (funcall hit-id (wr/router-match-with-head r-m1c "GET" k-long)) 206)
+               (equal (funcall allow-str (wr/router-match-with-head r-m1b "POST" z-long)) "GET")))))))
+
+;; Build an n-byte string filled with byte b into !strbuf.
+(def- make-byte-str ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (make-byte-str (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; 3. Closed HtmlNode XSS corpus, URL validator, DOM clobbering, RCDATA, void, JSON script, manifest bootstrap & RespBody sink.
+(def- test-html-xss () -> bool
+  (let* ((mf (wh/make-scriptmanifest (put (map) 'app "/static/app.js")))
+         (nonce "AbCdEfGhIjKlMnOpQrStUvWx")
+         ;; Forbidden tags dropped completely
+         (r-script (wh/html-render (wh/h-el 'script nil (list (wh/h-text "alert(1)")))))
+         (r-svg (wh/html-render (wh/h-el 'svg nil (list (wh/h-text "x")))))
+         (r-iframe (wh/html-render (wh/h-el 'iframe (list (wh/AAttr 'srcdoc "<script>")) nil)))
+         ;; Forbidden attrs & DOM clobbering on both id and name
+         (r-attrs (wh/html-render (wh/h-el 'input
+                                    (list (wh/AAttr 'onclick "alert(1)")
+                                          (wh/AAttr 'style "background:url(x)")
+                                          (wh/AAttr 'id "aw-live-cfg")
+                                          (wh/AAttr 'name "location"))
+                                    (list (wh/h-text "should-be-dropped-void")))))
+         ;; RCDATA <title> drops nested element nodes and escapes text
+         (r-title (wh/html-render (wh/h-el 'title nil (list (wh/h-el 'b nil (list (wh/h-text "x")))
+                                                            (wh/h-text "</title><script>")))))
+         ;; HJsonScript: rejects non-JSON, escapes < > & on valid JSON, NO nonce
+         (r-bad-json (wh/html-render-with (wh/h-json-script "aw-cfg" "{not json") mf nonce))
+         (r-bad-jid (wh/html-render-with (wh/h-json-script "user-id" "{\"a\":1}") mf nonce))
+         (r-good-json (wh/html-render-with (wh/h-json-script "aw-cfg" "{\"x\":\"</script><!--&\"}") mf nonce))
+         ;; HScriptBootstrap: manifest-only asset-id + validated nonce
+         (r-boot (wh/html-render-with (wh/h-bootstrap 'app) mf nonce))
+         (r-boot-bad (wh/html-render-with (wh/h-bootstrap 'unknown) mf nonce))
+         ;; Active HTML sink enforcement across RespBody variants
+         (bad-html-bytes (wt/validate-resp-headers (wt/resp-bytes 200 "text/html; charset=utf-8" "<script>")))
+         (bad-svg-bytes (wt/validate-resp-headers (wt/resp-bytes 200 "image/svg+xml" "<svg/>")))
+         (bad-xml-bytes (wt/validate-resp-headers (wt/resp-bytes 200 "application/xml" "<x/>")))
+         (bad-rss-bytes (wt/validate-resp-headers (wt/resp-bytes 200 "application/rss+xml" "<r/>")))
+         (bad-no-ct (wt/validate-resp-headers (wt/make-webresp 200 nil nil (wt/RespBytes "hi") nil)))
+         (bad-xhtml-bytes (wt/validate-resp-headers (wt/resp-bytes 200 "application/xhtml+xml" "<html/>")))
+         (ok-html-resp (wt/validate-resp-headers
+                         (wt/resp-html 200 nil (wh/h-el 'p nil (list (wh/h-text "hi"))) mf
+                           (wt/make-reqenv 0 0 nonce nil "" ""))))
+         (ok-unsafe-optin (wt/validate-resp-headers (wt/resp-raw-html-unsafe 200 "<p>ok</p>")))
+         (bad-asset-html (wt/verified-asset-create "/tmp" "/a.html" "text/html" 10 "e" nil))
+         (bad-asset-trav (wt/verified-asset-create "/tmp" "/../etc/passwd" "text/plain" 10 "e" nil))
+         (ok-asset-html (wt/verified-asset-create "/tmp" "/a.html" "text/html" 10 "e" t))
+         (ok-asset-id (wt/validate-resp-headers (wt/resp-asset-id 200 "logo.png")))
+         (meta-vp (wh/html-render (wh/h-el 'meta (list (wh/AAttr 'name "viewport") (wh/AAttr 'content "width=device-width")) nil)))
+         (ctl-id (wh/html-sanitize-user-id (cat "a" (bytes-byte 1) "w-cfg")))
+         (dom-fn-id (wh/html-sanitize-user-id "getElementById")))
+    (and (chk "xss-drop-script" (equal r-script ""))
+         (chk "xss-drop-svg" (equal r-svg ""))
+         (chk "xss-drop-iframe" (equal r-iframe ""))
+         (chk "xss-void-and-clobber" (equal r-attrs "<input id=\"u-aw-live-cfg\" name=\"u-location\">"))
+         (chk "html-meta-viewport-preserved" (equal meta-vp "<meta name=\"viewport\" content=\"width=device-width\">"))
+         (chk "xss-ctl-stripped-before-prefix" (equal ctl-id "u-aw-cfg"))
+         (chk "xss-dom-method-prefixed" (equal dom-fn-id "u-getElementById"))
+         (chk "xss-rcdata-title" (equal r-title "<title>&lt;/title&gt;&lt;script&gt;</title>"))
+         (chk "xss-url-javascript" (equal (wh/html-safe-url "javascript:alert(1)") "#blocked-url"))
+         (chk "xss-url-tab-bypass" (equal (wh/html-safe-url "java\tscript:alert(1)") "#blocked-url"))
+         (chk "xss-url-lf-bypass" (equal (wh/html-safe-url "java\nscript:alert(1)") "#blocked-url"))
+         (chk "xss-url-proto-rel" (equal (wh/html-safe-url "//evil.com/x.js") "#blocked-url"))
+         (chk "xss-url-backslash" (equal (wh/html-safe-url "/\\evil.com") "#blocked-url"))
+         (chk "xss-url-data" (equal (wh/html-safe-url "data:text/html,<script>") "#blocked-url"))
+         (chk "xss-url-https-ok" (equal (wh/html-safe-url "https://example.com/u/1") "https://example.com/u/1"))
+         (chk "xss-url-local-ok" (equal (wh/html-safe-url "/posts/1") "/posts/1"))
+         (chk "xss-json-bad-rejected" (equal r-bad-json ""))
+         (chk "xss-json-bad-id-rejected" (equal r-bad-jid ""))
+         (chk "xss-json-escaped-no-nonce"
+           (and (fx>= (string-find r-good-json "\\u003c/script\\u003e\\u003c!--\\u0026" 0) 0)
+                (fx< (string-find r-good-json "nonce=" 0) 0)))
+         (chk "xss-bootstrap-ok"
+           (equal r-boot (cat "<script src=\"/static/app.js\" nonce=\"" nonce "\" defer></script>")))
+         (chk "xss-bootstrap-unknown-dropped" (equal r-boot-bad ""))
+         (chk "sink-reject-respbytes-html" (match bad-html-bytes ((res/Err _) t) (_ nil)))
+         (chk "sink-reject-respbytes-svg" (match bad-svg-bytes ((res/Err _) t) (_ nil)))
+         (chk "sink-reject-respbytes-xml" (match bad-xml-bytes ((res/Err _) t) (_ nil)))
+         (chk "sink-reject-respbytes-rss-xml" (match bad-rss-bytes ((res/Err _) t) (_ nil)))
+         (chk "sink-reject-missing-ct" (match bad-no-ct ((res/Err _) t) (_ nil)))
+         (chk "sink-reject-respbytes-xhtml" (match bad-xhtml-bytes ((res/Err _) t) (_ nil)))
+         (chk "sink-allow-resp-html" (match ok-html-resp ((res/Ok _) t) (_ nil)))
+         (chk "sink-allow-raw-unsafe-optin" (match ok-unsafe-optin ((res/Ok _) t) (_ nil)))
+         (chk "sink-reject-unflagged-asset-html" (match bad-asset-html ((res/Err _) t) (_ nil)))
+         (chk "sink-reject-asset-dotdot-traversal" (match bad-asset-trav ((res/Err _) t) (_ nil)))
+         (chk "sink-allow-flagged-asset-html" (match ok-asset-html ((res/Ok _) t) (_ nil)))
+         (chk "sink-allow-manifest-asset-id" (match ok-asset-id ((res/Ok _) t) (_ nil)))
+         (chk "patch-reject-onclick" (not (wh/html-patch-attr-ok-p 'a "onclick" "1")))
+         (chk "patch-reject-id-aw" (not (wh/html-patch-attr-ok-p 'div "id" "aw-cfg")))
+         (chk "patch-reject-unprefixed-name" (not (wh/html-patch-attr-ok-p 'input "name" "submit")))
+         (chk "patch-allow-prefixed-id" (wh/html-patch-attr-ok-p 'div "id" "u-item1"))
+         (chk "patch-reject-bad-url" (not (wh/html-patch-attr-ok-p 'a "href" "java\tscript:1")))
+         (chk "patch-allow-safe-url" (wh/html-patch-attr-ok-p 'a "href" "https://example.com"))
+         (chk "patch-reject-meta-data" (not (wh/html-patch-attr-ok-p 'meta "data-x" "1")))
+         (chk "patch-reject-link-aria" (not (wh/html-patch-attr-ok-p 'link "aria-label" "1")))
+         (chk "patch-reject-long-attr" (not (wh/html-patch-attr-ok-p 'div "this-attr-name-is-over-16-bytes" "1")))
+         (chk "rcdata-hfrag-depth-cap"
+           (equal (wh/html-render (wh/HElem 'textarea nil (list (nest-hfrag 200 (wh/HText "boom")))))
+                  "<textarea></textarea>"))
+         (chk "dx-litend-16mib-cap"
+           (let* ((f0 (wh/html-dx-frame (vec) (vec)))
+                  (inner (wh/html-dx-frame (vec) (vec (wh/DxRep (rep-dx-frames f0 1000 nil)))))
+                  (outer (wh/html-dx-frame (vec) (vec (wh/DxRep (rep-dx-frames inner 2000 nil)))))
+                  (doc (wh/html-dx-render "[#[#o#c]]" outer 256)))
+             (fx= (wh/safehtml-byte-len doc) 0))))))
+
+;; Wraps nd in k nested HFrag nodes for RCDATA depth-cap tests.
+(def- nest-hfrag ((k i64) (nd wh/HtmlNode)) -> wh/HtmlNode
+  (if (fx<= k 0) nd (nest-hfrag (fx- k 1) (wh/HFrag (list nd)))))
+
+;; Builds a list of k copies of DxFrame f.
+(def- rep-dx-frames ((f wh/DxFrame) (k i64) (acc (list wh/DxFrame))) -> (list wh/DxFrame)
+  (if (fx<= k 0) acc (rep-dx-frames f (fx- k 1) (cons f acc))))
+
+;; Build a request at the pure HTTP/1 seam without query, host or transport metadata.
+(def- fixture-req ((meth str) (path str) (hs (list (pair str str))) (body wt/ReqBody)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) meth path "" "" hs #() body "" "" 0 ""))
+
+;; Build a bodyless request for the middleware fixtures.
+(def- empty-req ((meth str) (path str) (hs (list (pair str str)))) -> wt/WebReq
+  (fixture-req meth path hs (wt/ReqEmpty)))
+
+;; 4. Middleware: CORS, CSP+form-action, JWT pinned alg, __Host- AEAD cookies, 3-check CSRF, BREACH guard.
+(def- test-middleware () -> bool
+  (let* ((env0 (wt/make-reqenv 1000 1000000 "AbCdEfGhIjKlMnOpQrStUvWx" nil "" ""))
+         (env-auth (wt/make-reqenv 1000 1000000 "AbCdEfGhIjKlMnOpQrStUvWx" t "alice" "t1"))
+         (base-h (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                   (wt/resp-text 200 (cat "hello-world-repeated-repeated-repeated-payload-"
+                                          "hello-world-repeated-repeated-repeated-payload-"
+                                          "hello-world-repeated-repeated-repeated-payload-"
+                                          "hello-world-repeated-repeated-repeated-payload-"))))
+         ;; CORS fail-closed on * + credentials
+         (bad-cors (mw/cors-cfg-build (list "*") "GET" "content-type" t 60))
+         ;; Security headers include form-action 'self' & CSP nonce
+         (sec-h (funcall (mw/mw-security-headers t) base-h))
+         (sec-r (funcall sec-h (empty-req "GET" "/" nil) env0))
+         (csp-hdr (find-resp-hdr (wt/webresp-headers sec-r) "content-security-policy"))
+         ;; AEAD __Host- cookie seal + open + wrong-host AAD reject
+         (k32 "0123456789abcdef0123456789abcdef")
+         (ccfg (mw/make-cookiecfg "sid" "k1" (put (map) "k1" k32) "app.example.com" t 3600 "Lax"))
+         (ccfg-wrong (mw/make-cookiecfg "sid" "k1" (put (map) "k1" k32) "evil.example.com" t 3600 "Lax"))
+         (sealed (mw/cookie-seal ccfg "123456789012" "uid=alice" 1000))
+         (cookie-ok
+           (match sealed
+             ((res/Err _) nil)
+             ((res/Ok sc)
+              (let* ((eqp (bytes-find-byte sc 0 61))
+                     (sem (bytes-find-byte sc eqp 59))
+                     (tok (sub sc (fx+ eqp 1) sem))
+                     (o1 (mw/cookie-open ccfg tok 2000))
+                     (o2 (mw/cookie-open ccfg-wrong tok 2000))
+                     (o-exp (mw/cookie-open ccfg tok 4600))
+                     (o-overflow (mw/cookie-seal ccfg "123456789013" "uid=alice" 576460752303419890))
+                     (o-limit (mw/cookie-seal ccfg "123456789014" "uid=alice" 576460752303419889)))
+                (and (string-eq-at sc 0 "__Host-sid=")
+                     (match o1 ((res/Ok v) (equal v "uid=alice")) (_ nil))
+                     (match o2 ((res/Err _) t) (_ nil))
+                     (match o-exp ((res/Err _) t) (_ nil))
+                     (match o-overflow ((res/Err _) t) (_ nil))
+                     (match o-limit
+                       ((res/Ok sc2)
+                        (let ((tok2 (sub sc2 11 (bytes-find-byte sc2 11 59))))
+                          (match (mw/cookie-open ccfg tok2 576460752303423488)
+                            ((res/Ok v) (equal v "uid=alice")) (_ nil))))
+                       (_ nil)))))))
+         ;; 3-check CSRF on POST and custom verbs
+         (csrf-sec "super-secret-csrf-key-32-bytes!!")
+         (mask32 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (csrf-tok (match (mw/csrf-make-token csrf-sec "s1" mask32) ((res/Ok tk) tk) ((res/Err _) "")))
+         (csrf-h (funcall (mw/mw-csrf csrf-sec "https://app.example.com" (lambda ((r wt/WebReq)) -> (? str) "s1")) base-h))
+         (r-csrf-nohdr (funcall csrf-h (empty-req "POST" "/x" (list (cons "x-csrf-token" csrf-tok))) env0))
+         (r-csrf-samesite (funcall csrf-h (empty-req "POST" "/x"
+                            (list (cons "sec-fetch-site" "same-site") (cons "origin" "https://app.example.com")
+                                  (cons "x-csrf-token" csrf-tok))) env0))
+         (r-csrf-custom (funcall csrf-h (empty-req "PROPFIND" "/x" nil) env0))
+         (r-csrf-ok (funcall csrf-h (empty-req "POST" "/x"
+                      (list (cons "sec-fetch-site" "same-origin") (cons "origin" "https://app.example.com")
+                            (cons "x-csrf-token" csrf-tok))) env0))
+         ;; BREACH guard: outer gzip(auth(handler)) NEVER compresses Authorization/Cookie requests!
+         (gz-h (funcall (mw/mw-gzip 1) base-h))
+         (gz-req (empty-req "GET" "/" (list (cons "accept-encoding" "gzip"))))
+         (gz-bearer-req (empty-req "GET" "/" (list (cons "accept-encoding" "gzip") (cons "authorization" "Bearer secret"))))
+         (r-gz-pub (funcall gz-h gz-req env0))
+         (r-gz-auth (funcall gz-h gz-req env-auth))
+         (r-gz-bearer (funcall gz-h gz-bearer-req env0))
+         ;; JWT pinned algorithm verification + expired token rejection
+         (jwt-key "my-32-byte-jwt-signing-key-12345")
+         (tok-ok (match (webauth/jwt-sign-hs256 jwt-key "{\"iss\":\"alien\",\"aud\":\"web\",\"sub\":\"alice\",\"iat\":1400,\"exp\":2000}")
+                   ((res/Ok tk) tk) ((res/Err _) "")))
+         (prof (mw/make-jwtprofile (mw/PinHs256) jwt-key "alien" "web" 3600))
+         (prof-wrong-alg (mw/make-jwtprofile (mw/PinHs512) jwt-key "alien" "web" 3600))
+         (jwt-h (funcall (mw/mw-jwt-auth prof (lambda ((_s str) (_r wt/WebReq)) -> bool t)) base-h))
+         (cors-ok-cfg (match (mw/cors-cfg-build (list "https://app.example.com") "GET, POST" "content-type" t 60)
+                        ((res/Ok c) c) ((res/Err _) (error "cors-ok-cfg"))))
+         (cors-h (funcall (mw/mw-cors cors-ok-cfg) base-h))
+         (r-cors-dup (funcall cors-h (empty-req "GET" "/"
+                       (list (cons "origin" "https://app.example.com") (cons "origin" "https://evil.example.com"))) env0))
+         (r-cors-pre-dup (funcall cors-h (empty-req "OPTIONS" "/"
+                           (list (cons "origin" "https://app.example.com") (cons "origin" "https://evil.example.com")
+                                 (cons "access-control-request-method" "POST"))) env0))
+         (r-csrf-dup-orig (funcall csrf-h (empty-req "POST" "/x"
+                            (list (cons "origin" "https://app.example.com") (cons "origin" "https://evil.example.com")
+                                  (cons "sec-fetch-site" "same-origin") (cons "x-csrf-token" csrf-tok))) env0))
+         (r-csrf-dup-sfs (funcall csrf-h (empty-req "POST" "/x"
+                           (list (cons "origin" "https://app.example.com") (cons "sec-fetch-site" "same-origin")
+                                 (cons "sec-fetch-site" "cross-site") (cons "x-csrf-token" csrf-tok))) env0))
+         (r-csrf-dup-tok (funcall csrf-h (empty-req "POST" "/x"
+                           (list (cons "origin" "https://app.example.com") (cons "sec-fetch-site" "same-origin")
+                                 (cons "x-csrf-token" csrf-tok) (cons "x-csrf-token" "other"))) env0))
+         (csrf-null-h (funcall (mw/mw-csrf csrf-sec "null" (lambda ((_r wt/WebReq)) -> (? str) "s1")) base-h))
+         (r-csrf-null (funcall csrf-null-h (empty-req "POST" "/x" (list (cons "origin" "null") (cons "x-csrf-token" csrf-tok))) env0))
+         (r-jwt-dup (funcall jwt-h (empty-req "GET" "/"
+                      (list (cons "authorization" (cat "Bearer " tok-ok)) (cons "authorization" "Bearer other")))
+                      (wt/make-reqenv 1500 1500000 "nonce-0123456789abcdef" nil "" "")))
+         (r-gz-multi-deny (funcall gz-h (empty-req "GET" "/" (list (cons "accept-encoding" "gzip") (cons "accept-encoding" "gzip;q=0"))) env0))
+         (r-gz-multi-ok (funcall gz-h (empty-req "GET" "/" (list (cons "accept-encoding" "br") (cons "accept-encoding" "gzip"))) env0))
+         (many-semi (rep-str "a;" 8000))
+         (many-amp (rep-str "a&" 8000))
+         (cookie-big-req (wt/make-webreq (wt/ProtoH1) "GET" "/" (cat many-amp "k=v") ""
+                           (list (cons "cookie" (cat many-semi "target=ok"))) #() (wt/ReqEmpty) "" "" 0 "")))
+    (and (chk "cors-star-cred-reject" (match bad-cors ((res/Err _) t) (_ nil)))
+         (chk "cors-dup-origin-denied" (null (find-resp-hdr (wt/webresp-headers r-cors-dup) "access-control-allow-origin")))
+         (chk "cors-preflight-dup-origin-403" (fx= (wt/webresp-status r-cors-pre-dup) 403))
+         (chk "csp-form-action-self" (and (not (null csp-hdr)) (fx>= (string-find csp-hdr "form-action 'self'" 0) 0)))
+         (chk "cookie-aead-host-aad-exp" cookie-ok)
+         (chk "csrf-missing-headers-403" (fx= (wt/webresp-status r-csrf-nohdr) 403))
+         (chk "csrf-same-site-403" (fx= (wt/webresp-status r-csrf-samesite) 403))
+         (chk "csrf-custom-method-403" (fx= (wt/webresp-status r-csrf-custom) 403))
+         (chk "csrf-valid-200" (fx= (wt/webresp-status r-csrf-ok) 200))
+         (chk "csrf-dup-origin-403" (fx= (wt/webresp-status r-csrf-dup-orig) 403))
+         (chk "csrf-dup-sfs-403" (fx= (wt/webresp-status r-csrf-dup-sfs) 403))
+         (chk "csrf-dup-tok-403" (fx= (wt/webresp-status r-csrf-dup-tok) 403))
+         (chk "csrf-null-origin-403" (fx= (wt/webresp-status r-csrf-null) 403))
+         (chk "jwt-dup-auth-401" (fx= (wt/webresp-status r-jwt-dup) 401))
+         (chk "breach-pub-gzips" (equal (find-resp-hdr (wt/webresp-headers r-gz-pub) "content-encoding") "gzip"))
+         (chk "breach-auth-never-gzips" (null (find-resp-hdr (wt/webresp-headers r-gz-auth) "content-encoding")))
+         (chk "breach-outer-gzip-bearer-never-gzips" (null (find-resp-hdr (wt/webresp-headers r-gz-bearer) "content-encoding")))
+         (chk "gzip-q0-skipped"
+           (null (find-resp-hdr (wt/webresp-headers
+                                  (funcall gz-h (empty-req "GET" "/" (list (cons "accept-encoding" "gzip;q=0"))) env0))
+                   "content-encoding")))
+         (chk "gzip-multi-hdr-q0-wins" (null (find-resp-hdr (wt/webresp-headers r-gz-multi-deny) "content-encoding")))
+         (chk "gzip-multi-hdr-second-ok" (equal (find-resp-hdr (wt/webresp-headers r-gz-multi-ok) "content-encoding") "gzip"))
+         (chk "cookie-linear-scan-ok" (equal (mw/req-cookie-get cookie-big-req "target") "ok"))
+         (chk "query-linear-scan-ok" (equal (wt/req-query-get cookie-big-req "k") "v"))
+         (chk "jwt-pinned-hs256-ok" (match (mw/jwt-profile-verify prof tok-ok 1500) ((res/Ok s) (equal s "alice")) (_ nil)))
+         (chk "jwt-zero-clock-fail-closed" (match (mw/jwt-profile-verify prof tok-ok 0) ((res/Err _) t) (_ nil)))
+         (chk "jwt-expired-rejected" (match (mw/jwt-profile-verify prof tok-ok 2500) ((res/Err _) t) (_ nil)))
+         (chk "jwt-pinned-wrong-alg-rej" (match (mw/jwt-profile-verify prof-wrong-alg tok-ok 1500) ((res/Err _) t) (_ nil))))))
+
+;; Build a string repeating piece n times.
+(def- rep-str ((piece str) (n i64)) -> str
+  (repeat-into piece n (strbuf-new (fx* (len piece) n))))
+
+;; 5. ALNR v1 framing, DRAINING_EARLY, ABV1 61-bit/budget/inflate-bomb, OpenAPI, JSON-RPC, gRPC, GraphQL.
+(def- test-rpc-and-alnr () -> bool
+  (let* (;; ALNR v1 DRAINING_EARLY state machine
+         (st0 (alnr/alnr-stream-new 1 nil 2 100 2 100))
+         (st1 (match (alnr/alnr-stream-on-server-frame st0 2 1 10) ((res/Ok s) s) ((res/Err _) (error "st1"))))
+         (st2 (match (alnr/alnr-stream-on-client-frame st1 4 0 50) ((res/Ok s) s) ((res/Err _) (error "st2"))))
+         ;; Exceeding previously granted C->S credit during DRAINING_EARLY must fail!
+         (st-over (alnr/alnr-stream-on-client-frame st2 4 0 80))
+         (st3 (match (alnr/alnr-stream-on-client-frame st2 5 1 0) ((res/Ok s) s) ((res/Err _) (error "st3"))))
+         ;; Negative body-len credit inflation, CANCEL on CLOSED, STREAM_END without FIN, invalid server/client flags, negative HTTP rec offset, RESP_OK credit cap
+         (st-neg (alnr/alnr-stream-on-client-frame st2 4 0 -10))
+         (st-end-nofin (alnr/alnr-stream-on-client-frame st2 5 0 0))
+         (st-cli-badfl (alnr/alnr-stream-on-client-frame st2 4 2 4))
+         (st-srv-end-nofin (alnr/alnr-stream-on-server-frame st0 5 0 0))
+         (st-srv-can-fl (alnr/alnr-stream-on-server-frame st0 6 1 0))
+         (st-srv-err-fl (alnr/alnr-stream-on-server-frame st0 3 3 0))
+         (st-srv-badfl (alnr/alnr-stream-on-server-frame st0 4 2 4))
+         (st-cancel-closed (alnr/alnr-stream-on-client-frame st3 6 0 0))
+         (rec-neg-off (alnr/alnr-decode-http-stream-rec (alnr/alnr-encode-http-stream-rec 4 "hi") -1 1024))
+         (ro-huge-cred (alnr/alnr-decode-resp-ok (cat (bytes-u32 999999) (bytes-u32 4096) (bytes-byte 0) (bytes-byte 0) (bytes-u32 0))))
+         (bad-utf8-goaway (alnr/alnr-encode-goaway 1 0 (cat (bytes-byte 255) (bytes-byte 254))))
+         ;; HAS_DEADLINE=0 with nonzero deadline must fail closed
+         (bad-dl (alnr/alnr-encode-req-open (alnr/make-alnrreqopen 1 1 99 500 1 4096 nil "") nil))
+         ;; ABV1 61-bit i61 boundaries + out-of-range bits 60..63 rejection
+         (min-b (strbuf-to-str (alnr/abv-enc-i61! (strbuf-new 8) -1152921504606846976)))
+         (max-b (strbuf-to-str (alnr/abv-enc-i61! (strbuf-new 8) 1152921504606846975)))
+         ;; Craft illegal 64-bit value with top byte 0x10 (bits 60..63 = 0001 != 0000/1111)
+         (oob-b (cat (bytes-u32 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 16)))
+         ;; Pre-alloc i64-vec count DoS rejection (claims 1000000 items in 4 bytes)
+         (dos-vec (bytes-u32 1000000))
+         ;; Incremental 20x deflate bomb rejection: 100 KiB of zeros compresses to ~120 B (>800x ratio!)
+         (z100k (make-zeros 102400 (strbuf-new 102400)))
+         (comp-bomb (deflate/deflate-compress z100k))
+         (bomb-rej (alnr/abv-decompress-bounded comp-bomb 4194304))
+         ;; RpcCode exact gRPC 0..16 parity check
+         (codes-ok (and (equal (wt/rpc-code-name 11) "OUT_OF_RANGE")
+                        (equal (wt/rpc-code-name 12) "UNIMPLEMENTED")
+                        (equal (wt/rpc-code-name 13) "INTERNAL")
+                        (equal (wt/rpc-code-name 14) "UNAVAILABLE")
+                        (equal (wt/rpc-code-name 15) "DATA_LOSS")
+                        (equal (wt/rpc-code-name 16) "UNAUTHENTICATED")
+                        (equal (wt/rpc-code-name 17) "SCHEMA_MISMATCH")
+                        (fx= (wt/rpc-code-to-http 17) 412)))
+         ;; Projections: JSON-RPC 2.0 duplicate key rejection, gRPC 5B frame, GraphQL depth limit, OpenAPI 3.1
+         (env0 (wt/make-reqenv 0 0 "" nil "" ""))
+         (svc (match (rpc/rpc-service-build "alien.test.v1" "Echo"
+                       (list (rpc/make-rpcmethod 1 "ping" (rpc/RpcUnary) (rpc/AuthRead) 1000 t
+                               (lambda ((p str) (e wt/ReqEnv)) -> (res/Result str rpc/RpcErr) (res/Ok "{\"ok\":true}")))))
+                ((res/Ok s) s) ((res/Err _) (error "svc"))))
+         (oa (alnr/openapi-render-service (rpc/rpcservice-meta svc)))
+         (jrpc-dup (rpc/rpc-dispatch-jsonrpc svc "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"method\":\"ping\",\"id\":1}" env0))
+         (jrpc-ok (rpc/rpc-dispatch-jsonrpc svc "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":7}" env0))
+         (gf-in (match (pb/grpc-encode-frame nil "hi") ((res/Ok f) f) ((res/Err _) "")))
+         (grpc-out (rpc/rpc-dispatch-grpc-frame svc "ping" gf-in env0))
+         (gql-deep (rpc/rpc-dispatch-graphql-guarded "{ a { b { c { d { e } } } } }" 2 100
+                     (lambda ((d gql/GqlDoc) (a gql/GqlAnalysis)) -> (res/Result str rpc/RpcErr) (res/Ok "{}"))))
+         ;; Duplicate Content-Type / x-alien-schema-hash must fail closed (415 / 412)
+         (r-jrpc-dup-ct (rpc/rpc-dispatch-json-http svc "ping"
+                          (fixture-req "POST" "/rpc/ping"
+                            (list (cons "content-type" "application/json") (cons "content-type" "text/plain"))
+                            (wt/ReqBytes "{}")) env0))
+         (sh-ok (str (rpc/rpcservice-schema-hash svc)))
+         (r-alnr-dup-ct (rpc/rpc-dispatch-alnr-http svc "ping"
+                          (fixture-req "POST" "/rpc/ping"
+                            (list (cons "content-type" "application/x-alien-rpc") (cons "content-type" "text/plain")
+                                  (cons "x-alien-schema-hash" sh-ok)) (wt/ReqBytes "")) env0))
+         (r-alnr-dup-sh (rpc/rpc-dispatch-alnr-http svc "ping"
+                          (fixture-req "POST" "/rpc/ping"
+                            (list (cons "content-type" "application/x-alien-rpc")
+                                  (cons "x-alien-schema-hash" sh-ok) (cons "x-alien-schema-hash" "0")) (wt/ReqBytes "")) env0))
+         ;; defmsg roundtrip
+         (dm-b (demoreq-abv-encode (make-demoreq 99 "ok" t))))
+    (and (chk "alnr-draining-early-state" (match (alnr/streamtrack-state st1) ((alnr/StDrainingEarly) t) (_ nil)))
+         (chk "alnr-draining-early-credit-enforce" (match st-over ((res/Err _) t) (_ nil)))
+         (chk "alnr-draining-early-closed" (match (alnr/streamtrack-state st3) ((alnr/StClosed) t) (_ nil)))
+         (chk "alnr-neg-body-len-reject" (match st-neg ((res/Err _) t) (_ nil)))
+         (chk "alnr-stream-end-nofin-reject" (match st-end-nofin ((res/Err _) t) (_ nil)))
+         (chk "alnr-cli-data-bad-flags-reject" (match st-cli-badfl ((res/Err _) t) (_ nil)))
+         (chk "alnr-srv-stream-end-nofin-reject" (match st-srv-end-nofin ((res/Err _) t) (_ nil)))
+         (chk "alnr-srv-cancel-nonzero-flags-reject" (match st-srv-can-fl ((res/Err _) t) (_ nil)))
+         (chk "alnr-srv-resp-err-bad-flags-reject" (match st-srv-err-fl ((res/Err _) t) (_ nil)))
+         (chk "alnr-srv-data-bad-flags-reject" (match st-srv-badfl ((res/Err _) t) (_ nil)))
+         (chk "alnr-cancel-closed-reject" (match st-cancel-closed ((res/Err _) t) (_ nil)))
+         (chk "alnr-http-rec-neg-off-reject" (match rec-neg-off ((res/Err _) t) (_ nil)))
+         (chk "alnr-resp-ok-credit-cap-reject" (match ro-huge-cred ((res/Err _) t) (_ nil)))
+         (chk "alnr-goaway-bad-utf8-reject" (match bad-utf8-goaway ((res/Err _) t) (_ nil)))
+         (chk "alnr-has-deadline-0-reject" (match bad-dl ((res/Err _) t) (_ nil)))
+         (chk "abv-i61-min" (match (alnr/abv-dec-i61 min-b (alnr/abv-budget-new min-b)) ((res/Ok p) (fx= (car p) -1152921504606846976)) (_ nil)))
+         (chk "abv-i61-max" (match (alnr/abv-dec-i61 max-b (alnr/abv-budget-new max-b)) ((res/Ok p) (fx= (car p) 1152921504606846975)) (_ nil)))
+         (chk "abv-i61-oob-reject" (match (alnr/abv-dec-i61 oob-b (alnr/abv-budget-new oob-b)) ((res/Err _) t) (_ nil)))
+         (chk "abv-dos-vec-reject" (match (alnr/abv-dec-i64-vec dos-vec (alnr/abv-budget-new dos-vec) 1000000) ((res/Err _) t) (_ nil)))
+         (chk "abv-deflate-20x-bomb-reject" (match bomb-rej ((res/Err _) t) (_ nil)))
+         (chk "rpc-code-grpc-parity" codes-ok)
+         (chk "openapi-31" (fx>= (string-find oa "\"openapi\":\"3.1.0\"" 0) 0))
+         (chk "jsonrpc-dup-reject" (fx>= (string-find jrpc-dup "-32700" 0) 0))
+         (chk "jsonrpc-ok" (fx>= (string-find jrpc-ok "\"id\":7" 0) 0))
+         (chk "grpc-frame-ok" (and (fx= (car grpc-out) 0) (fx> (len (cdr grpc-out)) 5)))
+         (chk "graphql-depth-reject" (match gql-deep ((res/Err e) (fx= (rpc/rpcerr-code e) (wt/RPC-RESOURCE-EXHAUSTED))) (_ nil)))
+         (chk "rpc-json-dup-ct-415" (fx= (wt/webresp-status r-jrpc-dup-ct) 415))
+         (chk "rpc-alnr-dup-ct-415" (fx= (wt/webresp-status r-alnr-dup-ct) 415))
+         (chk "rpc-alnr-dup-schema-hash-412" (fx= (wt/webresp-status r-alnr-dup-sh) 412))
+         (chk "defmsg-bytes" (fx> (len dm-b) 10)))))
+
+;; Build an n-byte string of zero bytes into !strbuf for deflate bomb testing.
+(def- make-zeros ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (make-zeros (fx- n 1) (strbuf-push-byte! sb 0))))
+
+;; Unwrap fixture setup, where any store error is a test failure.
+(def- (db-ok a) ((r (res/Result a dt/DbErr))) -> a
+  (match r ((res/Ok v) v) ((res/Err _) (error "unexpected database error"))))
+
+;; Construct one existing-row replacement for the fixture table.
+(def- batch-row ((id i64) (v i64)) -> dt/DbRow
+  (dt/make-dbrow id (vec (dt/DbInt id) (dt/DbInt v))))
+
+;; Prepare the same World-like table with or without a synchronous secondary index.
+(def- batch-fixture ((indexed bool)) -> db/DbEngine
+  (let* ((schema (dt/make-tableschema 1 "items" 1 "id"
+                   (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "value" 'i64 nil ""))
+                   (if indexed (list (dt/make-indexdef "value_idx" "value" nil)) nil) 'off))
+         (snap (db-ok (db/db-create-table (db/db-empty-snap "batch-fixture-db") schema)))
+         (seeded (db-ok (db/db-snap-put snap 1 (batch-row 1 10)))))
+    (db/make-dbengine (db-ok (db/db-ensure-col-segment seeded 1 1)) nil 0 (map) 1 nil 1)))
+
+;; Stage a batch through the ordinary serial transaction entry point.
+(def- commit-batch ((eng db/DbEngine) (rows (list dt/DbRow))) -> (res/Result (tuple db/DbEngine bool (list db/TxnOp)) dt/DbErr)
+  (db/db-exec-txn eng
+    (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+      (match (db/db-txn-overwrite-batch tx 1 rows)
+        ((res/Err e) (res/Err e))
+        ((res/Ok staged) (res/Ok (cons staged t)))))))
+
+;; Replacements publish once, preserve prior roots and discard stale column projections.
+(def- test-batch-overwrites ((indexed bool)) -> bool
+  (let* ((eng (batch-fixture indexed)) (old (db/dbengine-snap eng))
+         (a (batch-row 1 20)) (b (batch-row 1 30))
+         (next (db/dbengine-snap (at (db-ok (commit-batch eng (list a b))) 0)))
+         (td (db-ok (db/db-table-by-id next 1))))
+    (and (chk "batch-one-commit" (and (fx= (db/dbsnap-tx-id next) 1) (fx= (db/dbsnap-lsn next) 4)))
+         (chk "batch-snapshot-isolation" (equal (db-ok (db/db-snap-get old 1 1)) (batch-row 1 10)))
+         (chk "batch-last-wins" (equal (db-ok (db/db-snap-get next 1 1)) b))
+         (chk "batch-pk-order-and-clear-projections"
+           (and (equal (db/db-pk-range next 1 1 1 1) (list b)) (fx= (len (db/tabledata-col-segs td)) 0)))
+         (chk "batch-reject-missing"
+           (match (commit-batch eng (list a (batch-row 2 20)))
+             ((res/Err (dt/DbErrNotFound _)) t) (_ nil)))
+         (chk "batch-reject-arity"
+           (match (commit-batch eng (list a (dt/make-dbrow 1 #())))
+             ((res/Err (dt/DbErrConstraint _)) t) (_ nil)))
+         (chk "batch-index-updated"
+           (or (not indexed) (and (null (db/db-index-eq next 1 "value_idx" (dt/DbInt 10)))
+                                  (null (db/db-index-eq next 1 "value_idx" (dt/DbInt 20)))
+                                  (equal (db/db-index-eq next 1 "value_idx" (dt/DbInt 30)) (list b))))))))
+
+;; A serial batch must emit chronological WAL operations and fence an overlapping SI writer.
+(def- test-batch-bookkeeping () -> bool
+  (let* ((lease (db/db-begin-si (batch-fixture nil) 0 5000))
+         (a (batch-row 1 20)) (b (batch-row 1 30))
+         (out (db-ok (commit-batch (car lease) (list a b))))
+         (stale (db-ok (db/db-txn-overwrite-batch (cdr lease) 1 (list a)))))
+    (and (chk "batch-wal-chronology" (equal (at out 2) (list (db/TxnPut 1 1 a) (db/TxnPut 1 1 b))))
+         (chk "batch-records-si-conflict"
+           (match (db/db-commit-si (at out 0) stale 1)
+             ((res/Err (dt/DbErrConflict _)) t) (_ nil))))))
+
+;; Build n DxFrame copies embedding d for O(1)-stack html-dx-render regression testing.
+(def- make-dx-embed-frames ((n i64) (d wh/SafeHtml) (acc (list wh/DxFrame))) -> (list wh/DxFrame)
+  (if (fx<= n 0) acc
+    (make-dx-embed-frames (fx- n 1) d (cons (wh/html-dx-frame (vec) (vec (wh/DxDoc d))) acc))))
+
+;; Build n SafeHtml copies for O(1)-stack html-dx-render-flat regression testing.
+(def- make-dx-embed-docs ((n i64) (d wh/SafeHtml) (acc (list wh/SafeHtml))) -> (list wh/SafeHtml)
+  (if (fx<= n 0) acc (make-dx-embed-docs (fx- n 1) d (cons d acc))))
+
+;; High-iteration dx-embed loops must stay strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
+(def- test-html-dx-embed-stack () -> bool
+  (let* ((leaf (wh/html-render-safe (wh/h-text "x")))
+         (prog (cat "[" (wh/html-prog-char 0) "m" (wh/html-prog-char 0) "]"))
+         (root (wh/html-dx-frame (vec) (vec (wh/DxRep (make-dx-embed-frames 3000 leaf nil)))))
+         (d1 (wh/html-dx-render prog root 1024))
+         (d2 (wh/html-dx-render-flat prog nil (list 3000) (make-dx-embed-docs 3000 leaf nil) 1024)))
+    (and (chk "html-dx-render-3000-embeds" (fx= (len (wh/safehtml-bytes d1)) 3000))
+         (chk "html-dx-render-flat-3000-embeds" (fx= (len (wh/safehtml-bytes d2)) 3000)))))
+
+;; Pin the SWAR short-span text escaper and strbuf-push-safe-url! SWAR + first-byte dispatch edge cases.
+(def- test-html-fast-escape-urls () -> bool
+  (let* ((esc-t (lambda ((s str)) -> str (strbuf-to-str (wh/strbuf-push-html-text! (strbuf-new 64) s))))
+         (esc-u (lambda ((s str)) -> str (strbuf-to-str (wh/strbuf-push-safe-url! (strbuf-new 64) s)))))
+    (and (chk "html-run-empty" (equal (funcall esc-t "") ""))
+         (chk "html-run-dense" (equal (funcall esc-t "User <1234> & \"quote\" 'x'")
+                                      "User &lt;1234&gt; &amp; &quot;quote&quot; &#x27;x&#x27;"))
+         (chk "html-run-adj" (equal (funcall esc-t "<>&\"'") "&lt;&gt;&amp;&quot;&#x27;"))
+         (chk "html-run-lead-trail" (equal (funcall esc-t "<a b>") "&lt;a b&gt;"))
+         (chk "url-https-clean" (equal (funcall esc-u "https://example.com/u/123456") "https://example.com/u/123456"))
+         (chk "url-http-clean" (equal (funcall esc-u "http://example.com/ok") "http://example.com/ok"))
+         (chk "url-upper-https" (equal (funcall esc-u "HTTPS://example.com/u/1") "HTTPS://example.com/u/1"))
+         (chk "url-mailto" (equal (funcall esc-u "MAILTO:a@b.example") "MAILTO:a@b.example"))
+         (chk "url-local-ok" (and (equal (funcall esc-u "/") "/") (equal (funcall esc-u "/a/b") "/a/b")))
+         (chk "url-rel-ok" (and (equal (funcall esc-u "./x") "./x") (equal (funcall esc-u "../x") "../x")
+                                (equal (funcall esc-u "#top") "#top") (equal (funcall esc-u "?p=1") "?p=1")))
+         (chk "url-blocked-schemes" (and (equal (funcall esc-u "java\tscript:alert(1)") "#blocked-url")
+                                         (equal (funcall esc-u "javascript:alert(1)") "#blocked-url")
+                                         (equal (funcall esc-u "//evil.example/x") "#blocked-url")
+                                         (equal (funcall esc-u "/\\evil") "#blocked-url")))
+         (chk "url-bad-tail-bytes" (and (equal (funcall esc-u (cat "https://example.com/abcdef" (bytes-byte 1))) "#blocked-url")
+                                        (equal (funcall esc-u (cat "https://example.com/abcdef" (bytes-byte 127))) "#blocked-url")
+                                        (equal (funcall esc-u "https://example.com/abcdef\\z") "#blocked-url")))
+         (chk "url-html-escape-allowed"
+           (equal (funcall esc-u "https://example.com/?a=1&b=\"x\"&c='y'")
+                  "https://example.com/?a=1&amp;b=&quot;x&quot;&amp;c=&#x27;y&#x27;"))
+         (chk "url-utf8-allowed"
+           (let ((u (cat "https://example.com/caf" (bytes-byte 195) (bytes-byte 169))))
+             (equal (funcall esc-u u) u)))
+         (chk "json-script-bounds-clamped"
+           (and (equal (strbuf-to-str (esc/push-json-script-loop "a<b>c" -5 999 -5 (strbuf-new 16))) "a\\u003cb\\u003ec")
+                (equal (strbuf-to-str (esc/push-json-script-loop "abc" 10 100 0 (strbuf-new 8))) "abc")
+                (equal (strbuf-to-str (esc/push-json-script-loop "abc" 0 -1 0 (strbuf-new 8))) ""))))))
+
+;; Build n 3-byte HPACK literal-without-indexing empty header fields (entry size 32 each).
+(def- make-hpack-lits ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (make-hpack-lits (fx- n 1) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 0) 0) 0))))
+
+;; Build n 2-byte Protobuf varint fields (field 1, wire type 0, value 1).
+(def- make-pb-varints ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (make-pb-varints (fx- n 1) (strbuf-push-byte! (strbuf-push-byte! sb 8) 1))))
+
+;; Pure ACR codecs (acr_huff, acr_h2_hpack, acr_proto) must stay strictly self-tail-recursive
+;; (O(1) stack on Wasm32 --wasm-no-tail-call) on multi-thousand-byte/field inputs.
+(def- test-acr-codec-wasm-stack () -> bool
+  (let* ((s12k (make-rep-byte 97 12000 (strbuf-new 12000)))
+         (e12k (huff/acr-huff-encode s12k))
+         (d12k (huff/acr-huff-decode e12k))
+         (ctx0 (h2hp/acr-h2-hpack-new 4096))
+         (lit2k (make-hpack-lits 2000 (strbuf-new 6000)))
+         (lit-ok (match (h2hp/hpack-decode-block ctx0 lit2k)
+                   ((h2hp/HpDecOk hs _) (fx= (len hs) 2000))
+                   ((h2hp/HpDecErr _) nil)))
+         ;; 2049 x 32-byte entries = 65568 > 65536 max header list: must fail closed.
+         (lit-bomb (make-hpack-lits 2049 (strbuf-new 6147)))
+         (bomb-rej (match (h2hp/hpack-decode-block ctx0 lit-bomb)
+                     ((h2hp/HpDecErr _) t)
+                     ((h2hp/HpDecOk _ _) nil)))
+         (idx1500 (make-rep-byte 130 1500 (strbuf-new 1500)))
+         (idx-ok (match (h2hp/hpack-decode-block ctx0 idx1500)
+                   ((h2hp/HpDecOk hs _) (fx= (len hs) 1500))
+                   ((h2hp/HpDecErr _) nil)))
+         (pb8k (make-pb-varints 8000 (strbuf-new 16000)))
+         (pb-ok (match (pb/proto-decode-message pb8k)
+                  ((res/Ok fs) (fx= (len fs) 8000))
+                  ((res/Err _) nil))))
+    (and (chk "acr-huff-12k-encode-len" (fx= (len e12k) 7500))
+         (chk "acr-huff-12k-roundtrip" (equal d12k s12k))
+         (chk "acr-h2-hpack-2000-literals" lit-ok)
+         (chk "acr-h2-hpack-bomb-reject" bomb-rej)
+         (chk "acr-h2-hpack-1500-indexed" idx-ok)
+         (chk "acr-proto-8000-fields" pb-ok))))
+
+;; Repeat string s k times into sb.
+(def- rep-seg ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-seg s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Verify O(1)-stack deep dynamic router insert/match/backtrack and http_cond/range-resolve negative/reversed guards.
+(def- test-router-o1-stack-and-range-bounds () -> bool
+  (let* ((pfx (rep-seg "/a" 2500 (strbuf-new 5100)))
+         (r-ok (match (wr/router-build
+                        (list (wr/make-routespec "GET" (cat pfx "/:id<i64>") 71)
+                              (wr/make-routespec "GET" "/x/y/:z<i64>" 10)
+                              (wr/make-routespec "GET" "/x/:p/w" 11)
+                              (wr/make-routespec "GET" "/x/*rest" 12)))
+                 ((res/Err _) nil)
+                 ((res/Ok router)
+                  (and (match (wr/router-match router "GET" (cat pfx "/42"))
+                         ((wr/RouteHit rm) (and (fx= (wr/routematch-id rm) 71)
+                                                (equal (cdr (at (wr/routematch-params rm) 0)) "42")))
+                         (_ nil))
+                       (match (wr/router-match router "GET" "/x/y/99")
+                         ((wr/RouteHit rm) (fx= (wr/routematch-id rm) 10))
+                         (_ nil))
+                       (match (wr/router-match router "GET" "/x/y/w")
+                         ((wr/RouteHit rm) (fx= (wr/routematch-id rm) 11))
+                         (_ nil))
+                       (match (wr/router-match router "GET" "/x/y/other")
+                         ((wr/RouteHit rm) (fx= (wr/routematch-id rm) 12))
+                         (_ nil))))))
+         (rng-ok (and (match (hc/range-resolve (hc/RangeFrom -5) 100) ((hc/RangeNone) t) (_ nil))
+                      (match (hc/range-resolve (hc/RangeFromTo -5 10) 100) ((hc/RangeNone) t) (_ nil))
+                      (match (hc/range-resolve (hc/RangeFromTo 10 5) 100) ((hc/RangeNone) t) (_ nil))
+                      (match (hc/range-resolve (hc/RangeFromTo 5 10) 100) ((hc/RangeOk s e) (and (fx= s 5) (fx= e 10))) (_ nil)))))
+    (and (chk "router-2500-seg-o1-stack-and-backtrack" r-ok)
+         (chk "http-cond-range-resolve-neg-and-rev-rejected" rng-ok))))
+
+;; Build a depth-d nested HtmlNode with an HJsonScript leaf to exercise render-node!, meta-node, and ids-node.
+(def- mk-deep-html-json ((d i64)) -> wh/HtmlNode
+  (if (fx<= d 1)
+    (wh/HJsonScript "aw-deep" "{\"a\":1}")
+    (wh/HElem 'div nil (list (mk-deep-html-json (fx- d 1))))))
+
+;; Verify O(1)-stack HtmlNode rendering, 128-deep dx-repeat compile, link patch parity, 61-bit table rows, and URL span bounds.
+(def- test-html-depth-128-o1-stack () -> bool
+  (let* ((doc (wh/html-render-safe (mk-deep-html-json 128)))
+         (bs (wh/safehtml-bytes doc))
+         (dxp (cat (rep-seg "[0" 128 (strbuf-new 256)) (rep-seg "]" 128 (strbuf-new 128))))
+         (dx-out (wh/html-dx-exec-compiled (wh/html-dx-compile-flat dxp) nil (list 0) nil 256))
+         (tpage (wh/html-render-table-page-safe "t" 0 1152921504606846975
+                  (lambda ((_i i64)) -> str "a") (lambda ((_i i64)) -> str "/a") "go")))
+    (and (chk "html-render-safe-depth-128-o1-stack"
+           (and (fx= (len bs) 1458) (fx>= (string-find bs "aw-deep" 0) 0)))
+         (chk "html-dx-compile-flat-repeat-128-o1-stack" (fx= (wh/safehtml-byte-len dx-out) 0))
+         (chk "html-patch-attr-link-id-name-rejected"
+           (and (not (wh/html-patch-attr-ok-p 'link "id" "u-foo"))
+                (not (wh/html-patch-attr-ok-p 'link "name" "u-foo"))
+                (wh/html-patch-attr-ok-p 'div "id" "u-foo")
+                (wh/html-patch-attr-ok-p 'link "rel" "stylesheet")))
+         ;; 2^60 - 1 rows can never fit the 16 MiB page budget: the empty document, with no wrapped row or part count.
+         (chk "html-render-table-page-safe-61bit-rows-capped"
+           (and (fx= (wh/safehtml-part-count tpage) 1) (equal (wh/safehtml-bytes tpage) "")))
+         (chk "html-url-has-bad-byte-p-bounds-fail-closed"
+           (and (wh/html-url-has-bad-byte-p "abc" -1 3)
+                (wh/html-url-has-bad-byte-p "abc" 0 99)
+                (not (wh/html-url-has-bad-byte-p "abc" 0 3)))))))
+
+;; Build n validated EarlyHint entries in deterministic order ("</h0.css>" .. "</h(n-1).css>").
+(def- mk-early-hints-loop ((i i64) (n i64) (acc (list wt/EarlyHint))) -> (list wt/EarlyHint)
+  (if (fx>= i n)
+    (reverse acc)
+    (match (wt/early-hint-link (cat "</h" (str i) ".css>; rel=preload; as=style"))
+      ((res/Ok h) (mk-early-hints-loop (fx+ i 1) n (cons h acc)))
+      ((res/Err _) (reverse acc)))))
+
+;; Verify resp-with-early-hints preserves exact hint order in O(1) stack on Wasm32 --wasm-compact --wasm-no-tail-call.
+(def- test-early-hints-o1-stack () -> bool
+  (let* ((hs (mk-early-hints-loop 0 2000 nil))
+         (r (wt/resp-with-early-hints (wt/resp-text 200 "ok") hs))
+         (eh (wt/resp-early-hints (wt/webresp-headers r))))
+    (and (chk "early-hints-2000-count" (fx= (len eh) 2000))
+         (chk "early-hints-2000-first-order" (equal (car eh) "</h0.css>; rel=preload; as=style"))
+         (chk "early-hints-2000-last-order" (equal (car (reverse eh)) "</h1999.css>; rel=preload; as=style")))))
+
+;; Verify ABV1 DecodeBudget bounds, S->C credit 61-bit wraparound, negative max-frame, and CORS header injection checks.
+(def- test-alnr-and-cors-hardening () -> bool
+  (let* ((bad-oob (alnr/make-decodebudget 0 100 64 100 1000))
+         (bad-neg (alnr/make-decodebudget -1 2 64 100 1000))
+         (bad-min (alnr/make-decodebudget -1152921504606846976 1 64 100 1000))
+         (st-neg (alnr/alnr-stream-new 1 nil 10 1000 10 -100))
+         (srv-wrap (alnr/alnr-stream-on-server-frame st-neg 4 0 1152921504606846975))
+         (grant-neg (alnr/alnr-stream-grant-credit st-neg t 0 10))
+         (bad-decom (alnr/abv-decompress-bounded "" -1))
+         (ro-dl-bytes (match (alnr/alnr-encode-req-open (alnr/make-alnrreqopen 1 1 0 500 1 4096 nil "") t)
+                        ((res/Ok b) b) ((res/Err _) "")))
+         (ro-nodl-bytes (match (alnr/alnr-encode-req-open (alnr/make-alnrreqopen 1 1 0 0 1 4096 nil "") nil)
+                          ((res/Ok b) b) ((res/Err _) "")))
+         (ro-neg-dl (alnr/alnr-decode-req-open ro-dl-bytes 2 -5))
+         (ro-zero-dl (alnr/alnr-decode-req-open ro-dl-bytes 2 0))
+         (ro-clamp-dl (alnr/alnr-decode-req-open ro-dl-bytes 2 100))
+         (ro-nodl-neg (alnr/alnr-decode-req-open ro-nodl-bytes 0 -5))
+         (ro-nodl-zero (alnr/alnr-decode-req-open ro-nodl-bytes 0 0))
+         (crlf-orig (mw/cors-cfg-build (list "https://a.com\r\nX-Injected: 1") "GET" "content-type" nil 60))
+         (empty-orig (mw/cors-cfg-build (list "") "GET" "content-type" nil 60))
+         (crlf-meth (mw/cors-cfg-build (list "https://a.com") "GET\r\nX-M: 1" "content-type" nil 60))
+         (crlf-hdr (mw/cors-cfg-build (list "https://a.com") "GET" "content-type\r\nX-H: 1" nil 60))
+         (nul-orig (mw/cors-cfg-build (list (cat "https://a.com" (bytes-byte 0))) "GET" "content-type" nil 60)))
+    (and (chk "abv-dec-u16-oob-reject" (res/err-p (alnr/abv-dec-u16 "a" bad-oob)))
+         (chk "abv-dec-u32-neg-off-reject" (res/err-p (alnr/abv-dec-u32 "abcd" bad-neg)))
+         (chk "abv-dec-u60-i61min-off-reject" (res/err-p (alnr/abv-dec-u60 "abcdefgh" bad-min)))
+         (chk "abv-dec-i61-oob-reject" (res/err-p (alnr/abv-dec-i61 "abcd" bad-oob)))
+         (chk "abv-dec-bool-oob-reject" (res/err-p (alnr/abv-dec-bool "" bad-oob)))
+         (chk "alnr-srv-credit-i61-wrap-reject" (res/err-p srv-wrap))
+         (chk "alnr-grant-neg-credit-reject" (res/err-p grant-neg))
+         (chk "abv-decompress-neg-limit-reject" (res/err-p bad-decom))
+         (chk "alnr-req-open-neg-srv-max-dl-reject" (res/err-p ro-neg-dl))
+         (chk "alnr-req-open-zero-srv-max-dl-reject" (res/err-p ro-zero-dl))
+         (chk "alnr-req-open-clamp-dl-ok"
+              (match ro-clamp-dl ((res/Ok ro) (fx= (alnr/alnrreqopen-deadline-ms ro) 100)) (_ nil)))
+         (chk "alnr-req-open-nodl-neg-srv-max-dl-reject" (res/err-p ro-nodl-neg))
+         (chk "alnr-req-open-nodl-zero-srv-max-dl-ok"
+              (match ro-nodl-zero ((res/Ok ro) (fx= (alnr/alnrreqopen-deadline-ms ro) 0)) (_ nil)))
+         (chk "cors-crlf-origin-reject" (res/err-p crlf-orig))
+         (chk "cors-empty-origin-reject" (res/err-p empty-orig))
+         (chk "cors-crlf-methods-reject" (res/err-p crlf-meth))
+         (chk "cors-crlf-headers-reject" (res/err-p crlf-hdr))
+         (chk "cors-nul-origin-reject" (res/err-p nul-orig)))))
+
+;; Verify RFC 9113 Section 5.3.1 self-dependency rejection, fail-closed padding/envelope stripping,
+;; server SETTINGS_ENABLE_PUSH=1 rejection, and duplicate SETTINGS min/peak tracking in acr_h2_hpack.
+(def- test-h2-hpack-frame-settings-hardening () -> bool
+  (let* ((dep1 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1) (bytes-byte 16)))
+         (dep1-e (cat (bytes-byte 128) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1) (bytes-byte 16)))
+         (dep3 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 3) (bytes-byte 16)))
+         (e-prio (h2hp/validate-h2-frame (h2hp/make-h2frame 2 0 1 dep1)))
+         (e-prio-e (h2hp/validate-h2-frame (h2hp/make-h2frame 2 0 1 dep1-e)))
+         (ok-prio (h2hp/validate-h2-frame (h2hp/make-h2frame 2 0 1 dep3)))
+         (e-hdr (h2hp/validate-h2-frame (h2hp/make-h2frame 1 36 1 (cat dep1-e (bytes-byte 130)))))
+         (e-hdr-p (h2hp/validate-h2-frame (h2hp/make-h2frame 1 44 1 (cat (bytes-byte 0) dep1 (bytes-byte 130)))))
+         (pay-ep (cat (bytes-byte 0) (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
+         (sv-ep-srv (h2hp/parse-settings-for-role pay-ep 0 6
+                      (h2hp/make-h2settingsvals t 0 4096 65535 16384 100 4096 65535) t))
+         (sv-ep-cli (h2hp/parse-settings-for-role pay-ep 0 6
+                      (h2hp/make-h2settingsvals t 0 4096 65535 16384 100 4096 65535) nil))
+         (pay-dup (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                       (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 16) (bytes-byte 0)
+                       (bytes-byte 0) (bytes-byte 4) (bytes-byte 127) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+                       (bytes-byte 0) (bytes-byte 4) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255)))
+         (sv-dup (h2hp/parse-settings-for-role pay-dup 0 24
+                   (h2hp/make-h2settingsvals t 0 4096 65535 16384 100 4096 65535) t)))
+    (and (chk "h2hp-prio-self-dep" (and (not (null e-prio)) (fx= (car e-prio) 1)))
+         (chk "h2hp-prio-excl-self-dep" (and (not (null e-prio-e)) (fx= (car e-prio-e) 1)))
+         (chk "h2hp-prio-other-dep-ok" (null ok-prio))
+         (chk "h2hp-hdr-self-dep" (and (not (null e-hdr)) (fx= (car e-hdr) 1)))
+         (chk "h2hp-hdr-pad-self-dep" (and (not (null e-hdr-p)) (fx= (car e-hdr-p) 1)))
+         (chk "h2hp-strip-data-empty" (equal (h2hp/strip-data-padding 8 "") ""))
+         (chk "h2hp-strip-data-badpad" (equal (h2hp/strip-data-padding 8 (cat (bytes-byte 9) "ab")) ""))
+         (chk "h2hp-strip-hdr-empty" (equal (h2hp/strip-headers-envelope 8 "") ""))
+         (chk "h2hp-strip-hdr-shortprio" (equal (h2hp/strip-headers-envelope 32 "abc") ""))
+         (chk "h2hp-srv-enable-push-1-reject" (and (not (h2hp/h2settingsvals-ok sv-ep-srv)) (fx= (h2hp/h2settingsvals-err-code sv-ep-srv) 1)))
+         (chk "h2hp-cli-enable-push-1-ok" (h2hp/h2settingsvals-ok sv-ep-cli))
+         (chk "h2hp-dup-settings-min-ht" (fx= (h2hp/h2settingsvals-min-hdr-tbl sv-dup) 0))
+         (chk "h2hp-dup-settings-final-ht" (fx= (h2hp/h2settingsvals-hdr-tbl sv-dup) 4096))
+         (chk "h2hp-dup-settings-peak-iw" (fx= (h2hp/h2settingsvals-peak-init-win sv-dup) 2147483647))
+         (chk "h2hp-dup-settings-final-iw" (fx= (h2hp/h2settingsvals-init-win sv-dup) 65535)))))
+;; Verify web.view compile-time DSL (defhtml, defhtml-plan, defhtml-layout-plan, html-doc) and fused SafeHtmlBuilder.
+(def- test-web-view-and-builder () -> bool
+  (let* ((items (list (make-rpitem 1 "Hi <script>x</script>" "sec1" t) (make-rpitem 2 "A & \"B\"" "sec2" nil)))
+         (doc (test-lay (test-lay-plan) "T<&>" (test-list (test-list-plan) items)))
+         (bs (wh/safehtml-bytes doc))
+         (bad (wh/safehtml-bytes (test-bad-url "javascript:alert(1)")))
+         (inl (wh/safehtml-bytes (wv/html-doc (:div :id "box" (:p "ok")))))
+         ;; Swapping another view's DxPlan must NOT render the wrong template (falls back to own template).
+         (swapped (wh/safehtml-bytes (test-alt (test-list-plan) "mine")))
+         ;; Exercise fused-seal SafeHtmlBuilder across void tag, text, int, attr, attr-url, dropped subtree, and exact cap.
+         (sb0 (wh/html-sb-open (wh/html-builder-new) 'div))
+         (sb1 (wh/html-sb-open (wh/html-sb-open sb0 'br) 'p))
+         (sb2 (wh/html-sb-close (wh/html-sb-int (wh/html-sb-text (wh/html-sb-attr sb1 'class "c<1>") "v=") 42)))
+         (sb-out (wh/safehtml-bytes (wh/html-sb-finish (wh/html-sb-close sb2))))
+         (sb-drop (wh/safehtml-bytes (wh/html-sb-finish (wh/html-sb-close (wh/html-sb-text (wh/html-sb-open (wh/html-builder-new) 'script) "evil<x>")))))
+         (ov (wh/safehtml-bytes (wh/html-sb-finish (wh/html-sb-close (wh/html-sb-text (wh/html-sb-open (wh/html-builder-new-with-limit 10) 'p) "0123456789"))))))
+    (and (chk "web-view-plan-escapes-xss"
+           (and (fx>= (string-find bs "&lt;script&gt;x&lt;/script&gt;" 0) 0)
+                (fx< (string-find bs "<script>" 0) 0)
+                (fx>= (string-find bs "id=\"u-it-1\"" 0) 0)
+                (fx>= (string-find bs "href=\"/item/2\"" 0) 0)
+                (fx>= (string-find bs "#2" 0) 0)))
+         (chk "web-view-plan-identity-guard" (equal swapped "<p class=\"alt\">mine</p>"))
+         (chk "web-view-blocks-js-url" (fx>= (string-find bad "#blocked-url" 0) 0))
+         (chk "web-view-html-doc" (equal inl "<div id=\"u-box\"><p>ok</p></div>"))
+         (chk "html-sb-fused-seal-void-and-int" (equal sb-out "<div><br><p class=\"c&lt;1&gt;\">v=42</p></div>"))
+         (chk "html-sb-dropped-subtree-suppressed" (equal sb-drop ""))
+         (chk "html-sb-exact-cap-overflow-seals-empty" (equal ov "")))))
+
+;; Verify lifted web.mw helpers: SWAR csrf-verify-token, unique cookies, Origin, compact sessions, SWAR form, entropy.
+(def- test-mw-session-form-entropy () -> bool
+  (let* ((key "0123456789abcdef0123456789abcdef")
+         (nonce12 "123456789012")
+         (mask32 "abcdefghijklmnopqrstuvwxyz012345")
+         (mask32b "543210zyxwvutsrqponmlkjihgfedcba")
+         (sid (crypto/base64url-nopad-encode "0123456789abcdef"))
+         (ccfg (mw/make-cookiecfg "sid" "k1" (put (map) "k1" key) "127.0.0.1:8080" nil 3600 "Lax"))
+         (sp (mw/make-sessionpayload sid 7 1 2000000000))
+         (sealed (mw/cookie-seal-session ccfg nonce12 sp 1700000000))
+         (tok-val (match sealed ((res/Ok hdr) (sub hdr 4 (bytes-find-byte hdr 0 59))) ((res/Err _) "")))
+         (opened (mw/cookie-open-session ccfg tok-val 1700000100))
+         (expired (mw/cookie-open-session ccfg tok-val 2000000001))
+         (req-ok (wt/make-webreq (wt/ProtoH1) "POST" "/p" "" "127.0.0.1:8080"
+                   (list (cons "cookie" (cat "a=1; sid=" tok-val)) (cons "origin" "http://127.0.0.1:8080")
+                         (cons "sec-fetch-site" "same-origin")) #() (wt/ReqEmpty) "" "" 0 ""))
+         (req-dup (wt/make-webreq (wt/ProtoH1) "POST" "/p" "" "127.0.0.1:8080"
+                    (list (cons "cookie" "sid=one; sid=two") (cons "origin" "null")) #() (wt/ReqEmpty) "" "" 0 ""))
+         (csrf-tok (match (mw/csrf-make-token key sid mask32) ((res/Ok t1) t1) ((res/Err _) "")))
+         (remasked (mw/csrf-verify-and-remask key sid csrf-tok mask32b))
+         (fm-ok (mw/web-parse-form "u-title=Hello+World&body=a%20%3Cb%3E&_csrf=abc" t))
+         (fm-conflict (mw/web-parse-form "title=a&u-title=b" t))
+         (fm-dup-csrf (mw/web-parse-form "_csrf=a&_csrf=b" t))
+         (fm-bad-pct (mw/web-parse-form "a=%ZZ" t))
+         (fm-bad-utf8 (mw/web-parse-form "a=%ff" t))
+         (sh (mw/static-security-headers "text/html; charset=utf-8" t nil))
+         (ent (mw/entropy-expand-chacha20 key 128))
+         (req-ct-ok (wt/make-webreq (wt/ProtoH1) "POST" "/posts" "" "127.0.0.1:8080"
+                      (list (cons "content-type" "application/x-www-form-urlencoded; charset=utf-8")
+                            (cons "x-csrf-token" "tok1"))
+                      #() (wt/ReqEmpty) "" "" 0 ""))
+         (req-ct-dup (wt/make-webreq (wt/ProtoH1) "POST" "/posts" "" "127.0.0.1:8080"
+                       (list (cons "content-type" "application/json")
+                             (cons "x-csrf-token" "a") (cons "X-CSRF-Token" "b"))
+                       #() (wt/ReqEmpty) "" "" 0 "")))
+    (and (chk "mw-session-compact-roundtrip"
+           (match opened
+             ((res/Ok s) (and (equal (mw/sessionpayload-sid s) sid) (fx= (mw/sessionpayload-uid s) 7)))
+             (_ nil)))
+         (chk "mw-session-compact-expired-rejected" (res/err-p expired))
+         (chk "mw-cookie-unique-hit" (match (mw/req-cookie-get-unique req-ok "sid") ((res/Ok v) (equal v tok-val)) (_ nil)))
+         (chk "mw-cookie-unique-dup-rejected" (res/err-p (mw/req-cookie-get-unique req-dup "sid")))
+         (chk "mw-header-unique-and-form-ct"
+           (and (match (mw/req-header-unique req-ct-ok "x-csrf-token") ((res/Ok v) (equal v "tok1")) (_ nil))
+                (match (mw/req-header-unique req-ct-ok "X-CSRF-Token") ((res/Ok v) (equal v "tok1")) (_ nil))
+                (res/err-p (mw/req-header-unique req-ct-dup "x-csrf-token"))
+                (res/err-p (mw/req-header-unique req-ct-dup "X-CSRF-Token"))
+                (mw/req-form-content-type-p req-ct-ok)
+                (not (mw/req-form-content-type-p req-ct-dup))))
+         (chk "mw-origin-same-ok" (mw/req-origin-same-p req-ok "http://127.0.0.1:8080"))
+         (chk "mw-origin-null-rejected" (not (mw/req-origin-same-p req-dup "http://127.0.0.1:8080")))
+         (chk "mw-csrf-swar-verify-and-remask"
+           (and (mw/csrf-verify-token key sid csrf-tok)
+                (not (mw/csrf-verify-token key sid (cat csrf-tok "x")))
+                (not (null remasked))
+                (not (equal remasked csrf-tok))
+                (mw/csrf-verify-token key sid remasked)))
+         (chk "mw-web-parse-form-ok"
+           (match fm-ok
+             ((res/Ok m) (and (equal (get-or m "title" "") "Hello World") (equal (get-or m "body" "") "a <b>")))
+             (_ nil)))
+         (chk "mw-web-parse-form-security-rejects"
+           (and (res/err-p fm-conflict) (res/err-p fm-dup-csrf) (res/err-p fm-bad-pct) (res/err-p fm-bad-utf8)))
+         (chk "mw-static-sec-headers" (fx= (len sh) 6))
+         (chk "mw-entropy-expand-chacha20"
+           (match ent
+             ((res/Ok bs) (and (fx= (len bs) 128) (not (equal (sub bs 0 32) (sub bs 32 64)))))
+             (_ nil))))))
+
+;; Keep the remaining row layout fixed while varying the signed ID and text length at the JSON size boundary.
+(def- pack-json-boundary ((row1 dt/DbRow) (src str) (id i64) (n i64)) -> (res/Result str str)
+  (let ((row2 (dt/make-dbrow id (vec (dt/DbInt id) (dt/DbText (sub src 0 n)) (dt/DbText "priv") (dt/DbBool nil)))))
+    (packed->rpitem-chunks-json (car (rp/rowpack-pack-rows-chunks (list row1 row2) 3840)))))
+
+;; Build the same four-column schema in either of the tested public/private orders.
+(def- rpitem-fixture-schema ((id i64) (pk str) (first-text str) (second-text str)) -> dt/TableSchema
+  (dt/make-tableschema id "RpItem" 1 pk
+    (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef first-text 'text nil "")
+          (dt/make-coldef second-text 'text nil "") (dt/make-coldef "active" 'bool nil "")) nil 'off))
+
+;; Verify db.rowpack (defrowpack, ReadCache, chunked framing, schema validation, 64 MiB cap, and hostile inputs).
+(def- test-rowpack-codecs-and-cache () -> bool
+  (let* ((r1 (dt/make-dbrow 1 (vec (dt/DbInt 1) (dt/DbText "Hi \"<x>\"\n\\") (dt/DbText "top-secret-1") (dt/DbBool t))))
+         (r2 (dt/make-dbrow 2 (vec (dt/DbInt 2) (dt/DbText "Plain") (dt/DbText "top-secret-2") (dt/DbBool nil))))
+         (rows (list r1 r2))
+         (pchunks (car (rp/rowpack-pack-rows-chunks rows 3840)))
+         (gchunks (car (rp/rowpack-pack-groups-chunks (put (map) 10 rows) 3840)))
+         (dec-r (decode-rpitem-chunks pchunks))
+         (dec-g (decode-rpitem-group-chunks gchunks))
+         (js-r (packed->rpitem-chunks-json pchunks))
+         (rc0 (rp/read-cache-put (rp/read-cache-empty 5) 5 "k1" pchunks 128))
+         (rc-hit (rp/read-cache-get rc0 5 "k1"))
+         (rc-miss (rp/read-cache-get rc0 6 "k1"))
+         ;; Forged tiny nbytes on oversized chunk (> 32 KiB) must be rejected; zero chunk-bytes slice must terminate.
+         (big-str (make-rep-byte 97 33000 (strbuf-new 33000)))
+         (rc-forged (rp/read-cache-put (rp/read-cache-empty 5) 5 "big" (list big-str) 1))
+         (zero-step (rp/read-cache-slice-chunks "abcd" 0 131072))
+         ;; Pipe-quoted JSON column name must be escaped per RFC 8259.
+         (qr (dt/make-dbrow 1 (vec (dt/DbInt 1) (dt/DbText "ok"))))
+         (qjson (packed->rpquoted-chunks-json (car (rp/rowpack-pack-rows-chunks (list qr) 3840))))
+         ;; Schema validation for defrowpack: exact order passes, swapped private/public columns and non-zero PK fail closed.
+         (rp-sc-ok (rpitem-fixture-schema 20 "id" "title" "secret"))
+         (rp-sc-swap (rpitem-fixture-schema 21 "id" "secret" "title"))
+         (rp-sc-badpk (rpitem-fixture-schema 10 "secret" "title" "secret"))
+         (bnd-ok (rp/rowpack-pack-rows-chunks-bounded rows 3840 16 4096))
+         (bnd-c-err (rp/rowpack-pack-rows-chunks-bounded rows 64 1 4096))
+         (bnd-b-err (rp/rowpack-pack-rows-chunks-bounded rows 3840 16 20))
+         (gbnd-ok (rp/rowpack-pack-groups-chunks-bounded (put (map) 10 rows) 3840 16 4096))
+         (gbnd-err (rp/rowpack-pack-groups-chunks-bounded (put (map) 10 rows) 3840 16 20))
+         (m16 (let* ((k64 (bytes-from-tvec (u8-vec-make 65536 97) 0 65536))
+                     (m1 (let ((s (cat k64 k64 k64 k64))) (cat s s s s))))
+                (cat m1 m1 m1 m1 m1 m1 m1 m1 m1 m1 m1 m1 m1 m1 m1 m1)))
+         (a32 (cat m16 m16))
+         ;; RpItem has 3 exposed cols: [{"id":1,"title":"<a32>","active":true},{"id":2,"title":"<a2>","active":false}]
+         ;; Static overhead = 18 + 16 + 18 + 17 + 1 = 70 => total = 33554502 + len(a2).
+         ;; Exact 64 MiB (67,108,864): len(a2) = 33554362; +1 byte over: len(a2) = 33554363; +3 bytes over: 33554365.
+         (rp64-row1 (dt/make-dbrow 1 (vec (dt/DbInt 1) (dt/DbText a32) (dt/DbText "priv") (dt/DbBool t))))
+         (rp64-exact (pack-json-boundary rp64-row1 a32 2 33554362))
+         (rp64-neg (pack-json-boundary rp64-row1 a32 -99 33554360))
+         (rp64-over1 (pack-json-boundary rp64-row1 a32 2 33554363))
+         (rp64-over3 (pack-json-boundary rp64-row1 a32 2 33554365)))
+    (and (chk "rowpack-defrowpack-decode-chunks"
+           (match dec-r
+             ((res/Ok xs) (and (fx= (len xs) 2) (equal (rpitem-title (car xs)) "Hi \"<x>\"\n\\") (rpitem-active (car xs))))
+             (_ nil)))
+         (chk "rowpack-defrowpack-decode-groups"
+           (match dec-g ((res/Ok m) (fx= (len (get-or m 10 nil)) 2)) (_ nil)))
+         (chk "rowpack-defrowpack-json-omits-secret"
+           (match js-r
+             ((res/Ok s) (and (fx< (string-find s "top-secret" 0) 0)
+                              (equal s "[{\"id\":1,\"title\":\"Hi \\\"<x>\\\"\\n\\\\\",\"active\":true},{\"id\":2,\"title\":\"Plain\",\"active\":false}]")))
+             (_ nil)))
+         (chk "rowpack-defrowpack-escaped-quoted-col"
+           (match qjson ((res/Ok s) (equal s "[{\"id\":1,\"a\\\"b\":\"ok\"}]")) (_ nil)))
+         (chk "rowpack-defrowpack-schema-validator-catches-swap-and-pk"
+           (and (res/ok-p (validate-rpitem-schema rp-sc-ok))
+                (res/err-p (validate-rpitem-schema rp-sc-swap))
+                (res/err-p (validate-rpitem-schema rp-sc-badpk))))
+         (chk "rowpack-bounded-pack-enforces-chunk-and-byte-caps"
+           (and (res/ok-p bnd-ok) (res/err-p bnd-c-err) (res/err-p bnd-b-err)
+                (res/ok-p gbnd-ok) (res/err-p gbnd-err)))
+         (chk "rowpack-defrowpack-64mib-exact-and-over1-no-throw"
+           (and (match rp64-exact ((res/Ok s) (fx= (len s) 67108864)) (_ nil))
+                (match rp64-neg ((res/Ok s) (fx= (len s) 67108864)) (_ nil))
+                (res/err-p rp64-over1)
+                (res/err-p rp64-over3)))
+         (chk "rowpack-extreme-offset-no-wrap"
+           (let ((pmax (dt/DB-I61-MAX)))
+             (and (not (rp/rowpack-i64-ok "0123456789abcdef" pmax))
+                  (fx= (rp/rowpack-row-next "0123456789abcdef" pmax) -1)
+                  (fx= (rp/rowpack-chunk-row-end "0123456789abcdef" pmax) -1)
+                  (res/err-p (rp/rowpack-read-rows "0123456789abcdef" pmax)))))
+         (chk "rowpack-hostile-reject"
+           (let ((trunc-k2 (strbuf-to-str (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 32) 1) 2) 1) "trunc"))))
+             (and (res/err-p (decode-rpitem-chunks (list "bad")))
+                  (res/err-p (decode-rpitem-chunks (list trunc-k2)))
+                  (res/err-p (packed->rpitem-chunks-json (list trunc-k2))))))
+         (chk "readcache-tx-id-and-budget-enforced"
+           (and (not (null rc-hit)) (null rc-miss)
+                (null (rp/read-cache-get rc-forged 5 "big"))
+                (fx= (len zero-step) 1))))))
+
+;; Install fixture tables in order, returning the first creation error without creating later tables.
+(def- create-fixture-tables ((tx db/DbTxn) (schemas (list dt/TableSchema))) -> (res/Result db/DbTxn dt/DbErr)
+  (if (null schemas) (res/Ok tx)
+    (match (db/db-txn-create-table tx (car schemas))
+      ((res/Err e) (res/Err e))
+      ((res/Ok next) (create-fixture-tables next (cdr schemas))))))
+
+;; Verify db.store bulk unindexed auto-PK staging, FK preload negative limits, JSON slice budgets, and unique form parsing.
+(def- test-db-bulk-and-json-stream () -> bool
+  (let* ((sc (dt/make-tableschema 10 "Item" 1 "id"
+               (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "title" 'text nil "")) nil 'off))
+         (sc-rev (dt/make-tableschema 12 "RevItem" 1 "id"
+                   (list (dt/make-coldef "title" 'text nil "") (dt/make-coldef "id" 'i64 nil "")) nil 'off))
+         (sc-bad-pk (dt/make-tableschema 13 "BadPk" 1 "id"
+                      (list (dt/make-coldef "id" 'text nil "") (dt/make-coldef "title" 'text nil "")) nil 'off))
+         (sc-c (dt/make-tableschema 11 "Child" 1 "id"
+                 (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "pid" 'i64 nil ""))
+                 (list (dt/make-indexdef "C_pid" "pid" t)) 'off))
+         (eng0 (match (db/db-exec-txn (db/db-empty-engine "rp" 1000)
+                        (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                          (res/result-and-then (create-fixture-tables tx (list sc sc-c sc-rev sc-bad-pk))
+                            (lambda ((t2c db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                              (res/result-and-then (db/db-txn-put t2c 11 (dt/make-dbrow 1 (vec (dt/DbInt 1) (dt/DbInt 1))))
+                                (lambda ((t3 db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                                  (res/result-map (db/db-txn-put t3 11 (dt/make-dbrow 2 (vec (dt/DbInt 2) (dt/DbInt 1))))
+                                    (lambda ((t4 db/DbTxn)) -> (pair db/DbTxn bool) (cons t4 t)))))))))
+                 ((res/Ok out) (at out 0)) ((res/Err _) (db/db-empty-engine "bad" 1))))
+         (bulk-r (db/db-exec-txn eng0
+                   (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn (pair i64 i64)) dt/DbErr)
+                     (res/result-map
+                       (db/db-txn-stage-unindexed-auto-puts tx 10 0
+                         (list (dt/make-dbrow 0 (vec (dt/DbInt 0) (dt/DbText "a")))
+                               (dt/make-dbrow 0 (vec (dt/DbInt 0) (dt/DbText "b")))))
+                       (lambda ((tup (tuple db/DbTxn i64 (list i64)))) -> (pair db/DbTxn (pair i64 i64))
+                         (cons (at tup 0) (cons (at tup 1) (len (db/dbtxn-ops (at tup 0))))))))))
+         (rev-r (db/db-txn-stage-unindexed-auto-puts (db/db-txn-begin (db/dbengine-snap eng0) 0 0) 12 0
+                  (list (dt/make-dbrow 0 (vec (dt/DbText "keep-title") (dt/DbInt 0))))))
+         (bad-pk-r (db/db-txn-stage-unindexed-auto-puts (db/db-txn-begin (db/dbengine-snap eng0) 0 0) 13 0
+                     (list (dt/make-dbrow 0 (vec (dt/DbText "k") (dt/DbText "v"))))))
+         (empty-max (db/db-txn-stage-unindexed-auto-puts (db/db-txn-begin (db/dbengine-snap eng0) 0 0) 10 (dt/DB-I61-MAX) nil))
+         (neg-lim-fk (db/db-snap-preload-fk (db/dbengine-snap eng0) 11 "C_pid" (list 1 2) (fx+ (dt/DB-I61-MIN) 2)))
+         (js-slice (strbuf-to-str (json/strbuf-push-json-slice! (strbuf-new 32) "xx\"a\\b\n\"yy" 2 8)))
+         ;; Non-throwing JSON budget helpers + strict duplicate-scalar form parser check.
+         (form-dup-err (mw/web-parse-form-unique "title=a&title=b" t))
+         (form-uniq-ok (mw/web-parse-form-unique "u-title=ok&body=b" t)))
+    (and (chk "db-bulk-unindexed-stage-complete-ops"
+           (match bulk-r
+             ((res/Ok out)
+              (and (fx= (car (at out 1)) 2) (fx= (cdr (at out 1)) 2)
+                   (fx= (db/db-snap-count (db/dbengine-snap (at out 0)) 10) 2)))
+             (_ nil)))
+         (chk "db-bulk-non-zero-pk-slot-and-bad-pk-reject"
+           (and (res/err-p bad-pk-r)
+                (match rev-r
+                  ((res/Ok tup)
+                   (match (db/db-snap-get (db/dbtxn-staging-snap (at tup 0)) 12 1)
+                     ((res/Ok r)
+                      (and (match (at (dt/dbrow-vals r) 0) ((dt/DbText s) (equal s "keep-title")) (_ nil))
+                           (match (at (dt/dbrow-vals r) 1) ((dt/DbInt n) (fx= n 1)) (_ nil))))
+                     (_ nil)))
+                  (_ nil))))
+         (chk "db-bulk-empty-at-i61-max-safe"
+           (match empty-max ((res/Ok tup) (and (fx= (at tup 1) (dt/DB-I61-MAX)) (null (at tup 2)))) (_ nil)))
+         (chk "db-preload-fk-neg-lim-no-overflow" (fx= (len (get-or neg-lim-fk 1 nil)) 2))
+         (chk "json-strbuf-push-slice-and-budget-exact"
+           (let ((ctrl4 (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 8) "a\"b") 1))))
+             (and (equal js-slice (json/quote-str "\"a\\b\n\""))
+                  (fx= (json/json-i64-len 0) 1)
+                  (fx= (json/json-i64-len -1) 2)
+                  (fx= (json/json-i64-len -9) 2)
+                  (fx= (json/json-i64-len -10) 3)
+                  (fx= (json/json-i64-len -99) 3)
+                  (fx= (json/json-i64-len -100) 4)
+                  (fx= (json/json-i64-len (dt/DB-I61-MIN)) 20)
+                  (fx= (json/json-i64-len (dt/DB-I61-MAX)) 19)
+                  (fx= (json/json-escaped-slice-rem ctrl4 0 4 10) 0)
+                  (fx= (json/json-escaped-slice-rem ctrl4 0 4 9) -1))))
+         (chk "mw-web-parse-form-unique-rejects-dups"
+           (and (res/err-p form-dup-err)
+                (match form-uniq-ok ((res/Ok m) (equal (get-or m "title" "") "ok")) (_ nil)))))))
+
+;; Verify db.rowpack (defrowpack, ReadCache, chunked framing, hostile inputs), db.store bulk staging, and json streaming.
+(def- test-rowpack-and-json-stream () -> bool
+  (and (test-rowpack-codecs-and-cache) (test-db-bulk-and-json-stream)))
+
+;; Build n ascending TxnPut delta ops for O(1)-stack Wasm32 replay verification.
+(def- mk-delta-put-ops ((tid i64) (i i64) (n i64) (acc (list db/TxnOp))) -> (list db/TxnOp)
+  (if (fx> i n) (reverse acc)
+    (mk-delta-put-ops tid (fx+ i 1) n
+      (cons (db/TxnPut tid i (dt/make-dbrow i (vec (dt/DbInt i) (dt/DbText "d")))) acc))))
+
+;; Verify db-apply-txn-ops / db-apply-delta-to-snap replay 3,000 ops in O(1) stack (Wasm32 compact no-tail-call safe).
+(def- test-db-apply-delta-o1-stack () -> bool
+  (let* ((sc (dt/make-tableschema 10 "O1" 1 "id"
+               (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "v" 'text nil "")) nil 'off))
+         (eng0 (match (db/db-exec-txn (db/db-empty-engine "o1" 10000)
+                        (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                          (res/result-map (db/db-txn-create-table tx sc)
+                            (lambda ((t1 db/DbTxn)) -> (pair db/DbTxn bool) (cons t1 t)))))
+                 ((res/Ok out) (at out 0)) ((res/Err _) (db/db-empty-engine "bad" 1))))
+         (snap1 (db/db-apply-delta-to-snap (db/dbengine-snap eng0) 2 10 (mk-delta-put-ops 10 1 3000 nil))))
+    (chk "db-apply-delta-3000-o1-stack" (and (not (null snap1)) (fx= (db/db-snap-count snap1 10) 3000)))))
+
+;; Push n copies of offset off as little-endian u32s into sb.
+(def- push-dup-offs ((sb !strbuf) (off i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-dup-offs (strbuf-push-u32! sb off) off (fx- n 1))))
+
+;; Build a hostile rowpack row whose n column offsets all alias one str-len byte DbText payload.
+(def- mk-overlap-rowpack ((ncols i64) (str-len i64)) -> str
+  (let* ((hdr (fx+ 16 (fx* 4 ncols)))
+         (end (fx+ hdr (fx+ 5 str-len)))
+         ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! (strbuf-new end) 1) ncols) end))
+         ((s1 !strbuf) (push-dup-offs s0 hdr ncols))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-byte! s1 3) str-len)))
+    (strbuf-to-str (strbuf-push-str! s2 (repeat-into "x" str-len (strbuf-new str-len))))))
+
+;; Verify overlapping column offsets and trailing inner-row bytes fail closed across generic and defrowpack codecs.
+(def- test-rowpack-overlap-regress () -> bool
+  (let* ((bomb (mk-overlap-rowpack 500 2000))
+         (good-row (dt/make-dbrow 1 (vec (dt/DbInt 1) (dt/DbText "hi") (dt/DbText "sec") (dt/DbBool t))))
+         (raw-good (strbuf-to-str (rp/rowpack-push-row! (strbuf-new 64) good-row)))
+         ;; Patch col 2 ("sec") offset at byte 24 to alias col 1 ("hi") offset at byte 20.
+         (o1 (bytes-u32-at raw-good 20))
+         (alias-rp (bytes-patch-u32 raw-good 24 o1))
+         ;; Trailing hidden byte inside [hdr, end): append 1 byte and bump row end u32 at offset 12 by 1.
+         (trail-rp (bytes-patch-u32 (cat raw-good "Z") 12 (fx+ (bytes-u32-at raw-good 12) 1)))
+         (alias-k2 (strbuf-to-str (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 80) 1) 2) 1) alias-rp)))
+         (trail-k2 (strbuf-to-str (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 80) 1) 2) 1) trail-rp))))
+    (and (chk "rowpack-overlap-alloc-bomb-rejected" (res/err-p (rp/rowpack-read-row bomb 0)))
+         (chk "rowpack-alias-check-rejected" (not (equal (rp/rowpack-row-check alias-rp 0 "1334") "")))
+         (chk "rowpack-alias-generic-rejected" (res/err-p (rp/rowpack-read-row alias-rp 0)))
+         (chk "rowpack-alias-defrowpack-rejected"
+              (and (res/err-p (packed->rpitem alias-rp 0))
+                   (res/err-p (decode-rpitem-chunks (list alias-k2)))
+                   (res/err-p (packed->rpitem-chunks-json (list alias-k2)))))
+         (chk "rowpack-inner-trailing-rejected"
+              (and (res/err-p (rp/rowpack-read-row trail-rp 0))
+                   (not (equal (rp/rowpack-row-check trail-rp 0 "1334") ""))
+                   (res/err-p (packed->rpitem trail-rp 0))
+                   (res/err-p (decode-rpitem-chunks (list trail-k2)))
+                   (res/err-p (packed->rpitem-chunks-json (list trail-k2))))))))
+
+;; Append k copies of byte b onto sb for fast bounded payload synthesis.
+(def- fill-b64 ((b i64) (i i64) (k i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i k) sb (fill-b64 b (fx+ i 1) k (strbuf-push-byte! sb b))))
+
+;; Append q copies of chunk plus r trailing bytes onto sb for 64 MiB boundary tests.
+(def- fill-c64 ((chunk str) (i i64) (q i64) (r i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i q)
+    (if (fx> r 0) (strbuf-push-slice! sb chunk 0 r) sb)
+    (fill-c64 chunk (fx+ i 1) q r (strbuf-push-str! sb chunk))))
+
+;; Synthesize an n-byte string filled with byte b using a single exact-sized strbuf.
+(def- mk-big-bytes ((b i64) (n i64)) -> str
+  (let* ((k (if (fx< n 4096) n 4096))
+         (chunk (strbuf-to-str (fill-b64 b 0 k (strbuf-new k)))))
+    (if (fx<= n 4096)
+      chunk
+      (strbuf-to-str (fill-c64 chunk 0 (fx/ n 4096) (fxmod n 4096) (strbuf-new n))))))
+
+;; Verify Result/Option web encoders reject >64 MiB frames cleanly instead of hitting the runtime string cap.
+(def- test-64mib-codec-bounds () -> bool
+  (let* ((s10m-nl (mk-big-bytes 10 10485760))
+         (s64m-a (mk-big-bytes 97 67108860))
+         (s34m-a (mk-big-bytes 97 34000000))
+         (st1 (match (ws/ws-fragment-step (ws/ws-fragment-new) (ws/make-wsframedata nil 1 t s34m-a) 100000000)
+                ((res/Ok st) st) ((res/Err _) (error "ws-frag1"))))
+         (ro-big (alnr/make-alnrreqopen 1 1 0 0 1 4096 nil s64m-a))
+         (rp-big (alnr/make-alnrrespok 1 4096 nil s64m-a)))
+    (and (chk "sse-event-10m-newlines-err" (res/err-p (sse/sse-event-bytes "" s10m-nl "")))
+         (chk "sse-comment-64m-err" (res/err-p (sse/sse-comment-bytes (mk-big-bytes 97 67108862))))
+         (chk "ws-masked-64m-err" (res/err-p (ws/ws-encode-masked-frame t 2 "1234" s64m-a)))
+         (chk "ws-frag-over-64m-1009"
+              (match (ws/ws-fragment-step st1 (ws/make-wsframedata t 0 t s34m-a) 100000000)
+                ((res/Err c) (fx= c 1009)) (_ nil)))
+         (chk "alnr-frame-64m-err"
+              (res/err-p (alnr/alnr-encode-frame (alnr/make-alnrframe 4 0 1 s64m-a) 67108864)))
+         (chk "alnr-req-open-64m-err" (res/err-p (alnr/alnr-encode-req-open ro-big nil)))
+         (chk "alnr-resp-ok-64m-err" (res/err-p (alnr/alnr-encode-resp-ok rp-big)))
+         (chk "cache-env-64m-nil" (null (ch/resp-envelope-encode (wt/resp-text 200 s64m-a)))))))
+
+;; Strict RFC 3986 IPv6 literal validation shared by web.server and web.h3_server.
+(def- test-ipv6-lit-validation () -> bool
+  (let ((ok (lambda ((s str)) -> bool (wt/valid-ipv6-lit-p s 0 (len s)))))
+    (and (chk "ipv6-::" (funcall ok "::"))
+         (chk "ipv6-::1" (funcall ok "::1"))
+         (chk "ipv6-2001:db8::1" (funcall ok "2001:db8::1"))
+         (chk "ipv6-upper-hex" (funcall ok "2001:DB8::ABCD"))
+         (chk "ipv6-full-8" (funcall ok "1:2:3:4:5:6:7:8"))
+         (chk "ipv6-v4-mapped" (funcall ok "::ffff:192.0.2.128"))
+         (chk "ipv6-v4-tail-6" (funcall ok "1:2:3:4:5:6:192.0.2.1"))
+         (chk "ipv6-7-groups-with-gap" (funcall ok "1::3:4:5:6:7:8"))
+         (chk "ipv6-7-groups-trailing-gap" (funcall ok "1:2:3:4:5:6:7::"))
+         (chk "ipv6-5-groups-gap-v4" (funcall ok "1:2:3:4:5::1.2.3.4"))
+         (chk "ipv6-leading-gap-v4" (funcall ok "::1.2.3.4"))
+         (chk "ipv6-slice" (wt/valid-ipv6-lit-p "[::1]:8080" 1 4))
+         (chk "ipv6-reject-colons" (not (funcall ok ":::::")))
+         (chk "ipv6-reject-double-gap" (not (funcall ok "::1::1")))
+         (chk "ipv6-reject-5-hex" (not (funcall ok "12345::1")))
+         (chk "ipv6-reject-7-groups" (not (funcall ok "1:2:3:4:5:6:7")))
+         (chk "ipv6-reject-9-groups" (not (funcall ok "1:2:3:4:5:6:7:8:9")))
+         (chk "ipv6-reject-8-groups-with-gap" (not (funcall ok "1::2:3:4:5:6:7:8")))
+         (chk "ipv6-reject-leading-gap-8-groups" (not (funcall ok "::1:2:3:4:5:6:7:8")))
+         (chk "ipv6-reject-8-groups-trailing-gap" (not (funcall ok "1:2:3:4:5:6:7:8::")))
+         (chk "ipv6-reject-6-groups-gap-v4" (not (funcall ok "1:2:3:4:5:6::1.2.3.4")))
+         (chk "ipv6-reject-v4-3-octets" (not (funcall ok "::1.2.3")))
+         (chk "ipv6-reject-v4-empty-octet" (not (funcall ok "::1..2.3")))
+         (chk "ipv6-reject-bad-v4-octet" (not (funcall ok "::ffff:256.0.0.1")))
+         (chk "ipv6-reject-v4-leading-0" (not (funcall ok "::ffff:01.0.0.1")))
+         (chk "ipv6-reject-mixed-dots" (not (funcall ok "1.2.3.4:5.6")))
+         (chk "ipv6-reject-leading-colon" (not (funcall ok ":1:2:3:4:5:6:7")))
+         (chk "ipv6-reject-leading-colon-short" (not (funcall ok ":11:2")))
+         (chk "ipv6-reject-leading-colon-gap" (not (funcall ok ":ab::1")))
+         (chk "ipv6-reject-mid-triple-colon" (not (funcall ok "1:::2")))
+         (chk "ipv6-reject-gap-mid-triple-colon" (not (funcall ok "::1:::2")))
+         (chk "ipv6-reject-trailing-colon" (not (funcall ok "1:2:3:4:5:6:7:")))
+         (chk "ipv6-reject-oob" (not (wt/valid-ipv6-lit-p "::1" -1 3))))))
+
+;; Verify non-acyclic sentinel symbols ('___never-tag, '___never-attr) terminate immediately without self-recursion.
+(def- test-html-never-sentinels () -> bool
+  (let* ((sb-tag (wh/html-sb-finish (wh/html-sb-open (wh/html-builder-new) '___never-tag)))
+         (sb-attr (wh/html-sb-finish (wh/html-sb-attr (wh/html-sb-open (wh/html-builder-new) 'div) '___never-attr "v")))
+         (el-tag (wh/html-render (wh/h-el '___never-tag nil (list (wh/h-text "x")))))
+         (el-attr (wh/html-render (wh/h-el 'div (list (wh/AAttr '___never-attr "v")) nil))))
+    (and (chk "never-tag-not-allowed" (not (wh/html-tag-allowed-p '___never-tag)))
+         (chk "never-tag-sb-empty" (equal (wh/safehtml-bytes sb-tag) ""))
+         (chk "never-tag-el-empty" (equal el-tag ""))
+         (chk "never-attr-patch-rejected" (not (wh/html-patch-attr-ok-p 'div "___never-attr" "v")))
+         (chk "never-attr-sb-dropped" (equal (wh/safehtml-bytes sb-attr) "<div></div>"))
+         (chk "never-attr-el-dropped" (equal el-attr "<div></div>")))))
+
+;; Verify json_scan/json-valid-p matches (car (json/json-parse s)) across RFC 8259 edge cases and limits.
+(def- jvp-rep ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (jvp-rep s (fx- n 1) (strbuf-push-str! sb s))))
+
+(def- jvp-check-list ((xs (list str))) -> bool
+  (if (null xs) t
+    (let* ((s (car xs)) (want (car (json/json-parse s))) (got (jscan/json-valid-p s)))
+      (and (chk (cat "json-valid-p parity: " (if (fx> (len s) 32) (sub s 0 32) s)) (eq got want))
+           (jvp-check-list (cdr xs))))))
+
+(def- test-json-valid-p-parity () -> bool
+  (let* ((d128 (cat (jvp-rep "[" 128 (strbuf-new 128)) (jvp-rep "]" 128 (strbuf-new 128))))
+         (d128-val (cat (jvp-rep "[" 128 (strbuf-new 128)) "1" (jvp-rep "]" 128 (strbuf-new 128))))
+         (d129 (cat (jvp-rep "[" 129 (strbuf-new 129)) (jvp-rep "]" 129 (strbuf-new 129))))
+         (o128 (cat (jvp-rep "{\"a\":" 128 (strbuf-new 640)) "1" (jvp-rep "}" 128 (strbuf-new 128))))
+         (o129 (cat (jvp-rep "{\"a\":" 129 (strbuf-new 645)) "1" (jvp-rep "}" 129 (strbuf-new 129))))
+         (i4300 (jvp-rep "9" 4300 (strbuf-new 4300)))
+         (i4301 (jvp-rep "9" 4301 (strbuf-new 4301)))
+         (bad-utf8 (cat "\"" (bytes-byte 192) (bytes-byte 128) "\""))
+         (bad-ctl (cat "\"" (bytes-byte 10) "\""))
+         (cases (list "" " " "null" "true" "false" "tru" "fals" "nul" "null 1" " 0 " "-0" "01" "-01"
+                      "1." ".1" "-." "-" "1e" "1e+" "1e-" "1e0" "1.5E-2" "1e309" "-1e309" "1e-400"
+                      "\"\"" "\"hello\"" "\"a\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\"" "\"\\uD83D\\uDE00\""
+                      "\"\\uD83D\"" "\"\\uDE00\"" "\"\\uD83D\\u0041\"" "\"\\x41\"" "\"\\u123\"" "\"unterminated"
+                      bad-utf8 bad-ctl "[]" "[1,2,3]" "[1,]" "[,1]" "[1 2]" "[1" "{}" "{\"a\":1,\"b\":[true,null]}"
+                      "{\"a\":1,}" "{1:2}" "{\"a\"}" "{\"a\":}" "{\"a\":1 \"b\":2}"
+                      d128 d128-val d129 o128 o129 i4300 i4301)))
+    (and (jvp-check-list cases)
+         (chk "json-valid-p d128 ok" (jscan/json-valid-p d128))
+         (chk "json-valid-p d129 rejected" (not (jscan/json-valid-p d129)))
+         (chk "json-valid-p i4300 ok" (jscan/json-valid-p i4300))
+         (chk "json-valid-p i4301 rejected" (not (jscan/json-valid-p i4301))))))
+
+;; Verify IdTablePlan XSS escaping, URL allowlist enforcement, decimal-width cross-boundary parity, and fail-closed bounds.
+(def- id-plan-eq-p ((label str) (tpre str) (tid (? i64)) (base i64) (cnt i64) (npre str) (npost str)
+                    (upfx str) (astr i64) (aurl str) (ltxt str)) -> bool
+  (let* ((p (wh/html-compile-id-table-plan tpre npre npost upfx astr aurl ltxt))
+         (d1 (wh/html-render-id-table-safe tpre tid base cnt npre npost upfx astr aurl ltxt))
+         (d2 (wh/html-render-id-table-plan-safe p tid base cnt)))
+    (chk (cat "id-plan-" label) (and (equal (wh/safehtml-bytes d2) (wh/safehtml-bytes d1))
+                                     (fx= (wh/safehtml-byte-len d2) (wh/safehtml-byte-len d1))))))
+
+(def- test-id-table-plan-security-and-parity () -> bool
+  (let* ((xss-p (wh/html-compile-id-table-plan "T<>&\"'" "N<\"" "'>&" "https://e.test/?x=1&id=" 2 "javascript:alert(1)" "L<>\"'&"))
+         (xss-b (wh/safehtml-bytes (wh/html-render-id-table-plan-safe xss-p 9 998 5)))
+         (bs-p (wh/html-compile-id-table-plan "P" "a" "b" "http://x\\y" 3 (cat "/ok" (bytes-byte 9)) "go"))
+         (bs-b (wh/safehtml-bytes (wh/html-render-id-table-plan-safe bs-p nil -2 5))))
+    (and (chk "id-plan-ok-valid" (wh/id-table-plan-ok-p xss-p))
+         (chk "id-plan-ok-unsafe-url-blocked" (wh/id-table-plan-ok-p bs-p))
+         (chk "id-plan-xss-escaped"
+           (and (fx>= (string-find xss-b "<title>T&lt;&gt;&amp;&quot;&#x27;9</title>" 0) 0)
+                (fx>= (string-find xss-b "N&lt;&quot;998&#x27;&gt;&amp;" 0) 0)
+                (fx>= (string-find xss-b "href=\"#blocked-url\"" 0) 0)
+                (fx>= (string-find xss-b "href=\"https://e.test/?x=1&amp;id=999\"" 0) 0)
+                (fx>= (string-find xss-b ">L&lt;&gt;&quot;&#x27;&amp;</a>" 0) 0)
+                (fx< (string-find xss-b "javascript:" 0) 0)))
+         (chk "id-plan-backslash-and-ctl-blocked"
+           (and (fx>= (string-find bs-b "href=\"#blocked-url\"" 0) 0)
+                (fx< (string-find bs-b "http://x" 0) 0)))
+         (id-plan-eq-p "cross-neg-1d" "P" nil -5 15 "a" "b" "/u/" 0 "" "x")
+         (id-plan-eq-p "cross-1d-2d" "P" 0 8 10 "a" "b" "/u/" 3 "/alt" "x")
+         (id-plan-eq-p "cross-2d-3d" "P" -42 95 10 "a" "b" "/u/" 8 "/alt" "x")
+         (id-plan-eq-p "cross-3d-4d" "P" 999 995 10 "a" "b" "/u/" 3 "/alt" "x")
+         (id-plan-eq-p "cross-4d-5d" "P" 999999 9995 10 "a" "b" "/u/" 8 "/alt" "x")
+         (id-plan-eq-p "5d-stride-129" "P" 10 100000 17 "a" "b" "/u/" 129 "/alt" "x")
+         (id-plan-eq-p "fx-max-edge" "P" 1 1152921504606846970 6 "a" "b" "/u/" 2 "/alt" "x")
+         (id-plan-eq-p "rows-0" "P" nil 0 0 "a" "b" "javascript:x" 8 "javascript:y" "x")
+         (id-plan-eq-p "rows-neg" "P" 1 0 -1 "a" "b" "/u/" 1 "/alt" "x")
+         (id-plan-eq-p "rows-1-alt" "P" 1 100 1 "a" "b" "javascript:x" 8 "/alt" "x"))))
+
+;; Run pure web primitives and immutable batch transaction regressions.
+(def main () -> i64
+  (if (and (test-batch-overwrites nil)
+           (test-batch-overwrites t)
+           (test-batch-bookkeeping)
+           (test-huffman)
+           (test-acr-codec-wasm-stack)
+           (test-router)
+           (test-router-fast-root-diet)
+           (test-router-o1-stack-and-range-bounds)
+           (test-html-xss)
+           (test-html-never-sentinels)
+           (test-json-valid-p-parity)
+           (test-html-fast-escape-urls)
+           (test-id-table-plan-security-and-parity)
+           (test-html-dx-embed-stack)
+           (test-html-depth-128-o1-stack)
+           (test-early-hints-o1-stack)
+           (test-web-view-and-builder)
+           (test-mw-session-form-entropy)
+           (test-rowpack-and-json-stream)
+           (test-rowpack-overlap-regress)
+           (test-db-apply-delta-o1-stack)
+           (test-middleware)
+           (test-rpc-and-alnr)
+           (test-alnr-and-cors-hardening)
+           (test-h2-hpack-frame-settings-hardening)
+           (test-64mib-codec-bounds)
+           (test-ipv6-lit-validation))
+    42
+    1))

@@ -1,0 +1,845 @@
+;;; tests/audio_rt/compiler/x64_coff_test.aln -- fail-closed Phase 3 section 4.1 Windows x64 COFF backend,
+;;; independent COFF decoder, `audit-x64-coff` negative mutants, independent software Win64 unwind-table
+;;; walker (`RtlVirtualUnwind` model), and optional `lld-link` cross-link check.
+;;; Strict-typed; prints 0 on pass (`[SKIP]` when optional `lld-link` is absent).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import audio_rt.ir :as ir)
+(import audio_rt.sched :as sc)
+(import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.kernels_w2 :as kw2)
+(import audio_rt.kernels_w4 :as kw4)
+(import audio_rt.x64_enc :as xenc)
+(import audio_rt.x64_regalloc :as xra)
+(import audio_rt.emit_x64_fold :as xfold)
+(import audio_rt.x64_dec :as dec)
+(import audio_rt.x64_obj_elf :as oe)
+(import audio_rt.x64_obj_coff :as oc)
+(import audio_rt.x64_obj_coff_dec :as cd)
+(import audio_rt.emit_x64 :as ex64)
+(import audio_rt.x64_audit :as au)
+(import audio_rt_host_helpers :only (find-tool))
+
+;; Replace bytes `[off, off + len(patch))` in `bs` with `patch`.
+(def- patch-bytes ((bs str) (off i64) (patch str)) -> str
+  (cat (sub bs 0 off) (cat patch (sub bs (fx+ off (len patch)) (len bs)))))
+
+;; Encode a 32-bit LE integer as a 4-byte string.
+(def- pack-u32 ((v i64)) -> str
+  (strbuf-to-str
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! (strbuf-new 4) (fxand v 255))
+          (fxand (fxshr v 8) 255))
+        (fxand (fxshr v 16) 255))
+      (fxand (fxshr v 24) 255))))
+
+;; Encode byte list into a raw string.
+(def- mk-bs ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (mk-bs (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Find COFF section by exact name.
+(def- find-sec ((secs (list cd/CoffDecSec)) (nm str)) -> (? cd/CoffDecSec)
+  (cond ((null secs) nil) ((equal (cd/coffdecsec-name (car secs)) nm) (car secs)) (t (find-sec (cdr secs) nm))))
+
+;; Find COFF symbol by exact name.
+(def- find-sym ((syms (list cd/CoffDecSym)) (nm str)) -> (? cd/CoffDecSym)
+  (cond ((null syms) nil) ((equal (cd/coffdecsym-name (car syms)) nm) (car syms)) (t (find-sym (cdr syms) nm))))
+
+;; Find `.pdata` record by exact `begin` offset.
+(def- find-pdata ((recs (list cd/CoffPdataRec)) (bg i64)) -> (? cd/CoffPdataRec)
+  (cond ((null recs) nil) ((fx= (cd/coffpdatarec-begin (car recs)) bg) (car recs)) (t (find-pdata (cdr recs) bg))))
+
+;; Patch `.text` inside raw COFF binary `bs` at `.text`-relative offset `toff`.
+(def- patch-text ((bs str) (obj cd/CoffDecObj) (toff i64) (rep str)) -> str
+  (if-some (st (find-sec (cd/coffdecobj-secs obj) ".text"))
+    (patch-bytes bs (fx+ (cd/coffdecsec-raw-ptr st) toff) rep) bs))
+
+;; Patch `.xdata` inside raw COFF binary `bs` at `.xdata`-relative offset `xoff`.
+(def- patch-xdata ((bs str) (obj cd/CoffDecObj) (xoff i64) (rep str)) -> str
+  (if-some (sx (find-sec (cd/coffdecobj-secs obj) ".xdata"))
+    (patch-bytes bs (fx+ (cd/coffdecsec-raw-ptr sx) xoff) rep) bs))
+
+;; Assert `audit-x64-coff p bs` rejects `bs` with a non-empty error list.
+(def- must-reject ((p sc/Program) (bs str)) -> bool
+  (not (null (au/audit-x64-coff p bs))))
+
+;; True when any error string in `errs` contains substring `sub`.
+(def- any-err-has-p ((errs (list str)) (sub str)) -> bool
+  (cond ((null errs) nil)
+        ((s/contains (car errs) sub) t)
+        (t (any-err-has-p (cdr errs) sub))))
+
+;; Assert `audit-x64-coff p bs` rejects `bs` with an error containing `sub`.
+(def- must-reject-with ((p sc/Program) (bs str) (sub str)) -> bool
+  (any-err-has-p (au/audit-x64-coff p bs) sub))
+
+;; Pad byte list `xs` with `0x90` (NOP) up to total length `n`.
+(def- pad-nops ((xs (list i64)) (n i64)) -> str
+  (let ((rem (fx- n (len xs))))
+    (mk-bs (append xs (repeat-byte 144 rem nil)) (strbuf-new n))))
+
+;; Repeat byte `b` `k` times.
+(def- repeat-byte ((b i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0) acc (repeat-byte b (fx- k 1) (cons b acc))))
+
+;; Emit COFF for `p` and verify `audit-x64-coff` passes cleanly.
+(def- check-positive-prog ((p sc/Program)) -> bool
+  (match (ex64/emit-x64-coff p)
+    ((res/Err _) nil)
+    ((res/Ok bs) (null (au/audit-x64-coff p bs)))))
+
+;; ---- 1. Positive Audits Across W1, W2, W3, W5, W6 + Unfused Rejection ----
+
+;; Verify `emit-x64-coff` + `audit-x64-coff` across W1/W2/W3/W5/W6 and fail-closed unfused rejection.
+(def- t-positive-audits () -> bool
+  (let* ((ok-gm (check-positive-prog (kw1/w1-gain-mix t)))
+         (ok-w1 (check-positive-prog (kw1/w1-biquad8 t)))
+         (ok-w2 (check-positive-prog (kw1/w2-svf16 t)))
+         (ok-w3 (check-positive-prog (kw2/w3-synth64 t)))
+         (ok-w5 (check-positive-prog (kw4/w5-freeverb t)))
+         (ok-w6 (check-positive-prog (kw2/w6-comp-lim t)))
+         (ok-unf (match (ex64/emit-x64-coff (kw1/w1-gain-mix nil)) ((res/Err _) t) ((res/Ok _) nil))))
+    (and ok-gm ok-w1 ok-w2 ok-w3 ok-w5 ok-w6 ok-unf)))
+
+;; ---- 2. Independent Software Win64 Unwind-Table Walker (`RtlVirtualUnwind` Model) ----
+
+;; Simulated register file snapshot: `rsp`, `rbp`, 7 GPRs (`rbx,rdi,rsi,r12..r15`), 10 XMMs (`xmm6..15`),
+;; plus stack memory map `(addr -> tag)` recording saved register tags at `[rsp + off]`.
+(struct WalkState
+  (rsp i64)
+  (regs (map i64 i64))
+  (xmms (map i64 i64))
+  (stk (map i64 i64)))
+
+;; Initial caller register state before `call fn` (caller `rsp = 10000`, `call` pushes retaddr -> entry `rsp = 9992`).
+(def- init-caller-regs () -> (map i64 i64)
+  (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map)
+    5 5005) 3 5003) 7 5007) 6 5006) 12 5012) 13 5013) 14 5014) 15 5015))
+
+;; Initial caller XMM6..15 tags (`6006..6015`).
+(def- init-caller-xmms ((k i64) (acc (map i64 i64))) -> (map i64 i64)
+  (if (fx>= k 10) acc (init-caller-xmms (fx+ k 1) (map-put acc (fx+ 6 k) (fx+ 6006 k)))))
+
+;; Forward-execute prologue instruction `ins` on `st` (`push rbp`, `sub rsp, imm`, `mov [rsp+d], gpr`, `vmovdqa [rsp+d], xmm`).
+(def- step-prolog-insn ((ins dec/DecInsn) (st WalkState)) -> WalkState
+  (let ((op (dec/decinsn-op ins)) (rsp (WalkState-rsp st))
+        (regs (WalkState-regs st)) (xmms (WalkState-xmms st)) (stk (WalkState-stk st)))
+    (cond
+      ((and (fx= op (dec/OP-PUSH)) (fx= (dec/decinsn-dst ins) 5))
+       (let ((rsp1 (fx- rsp 8)))
+         (make-WalkState rsp1 regs xmms (map-put stk rsp1 (or (map-get regs 5) -1)))))
+      ((and (fx= op (dec/OP-ALU)) (fx= (dec/decinsn-subop ins) 5) (fx= (dec/decinsn-dst ins) 4))
+       (make-WalkState (fx- rsp (dec/decinsn-imm ins)) regs xmms stk))
+      ((and (fx= op (dec/OP-MOV)) (dec/decinsn-has-mem ins) (dec/decinsn-mem-write ins)
+            (fx= (dec/decinsn-mem-base ins) 4))
+       (let ((r (dec/decinsn-src1 ins)) (d (dec/decinsn-mem-disp ins)))
+         ;; Save original tag and clobber live register to prove unwind restores from stack!
+         (make-WalkState rsp (map-put regs r -999) xmms (map-put stk (fx+ rsp d) (or (map-get regs r) -1)))))
+      ((and (fx= op (dec/OP-VMOV)) (dec/decinsn-has-mem ins) (dec/decinsn-mem-write ins)
+            (fx= (dec/decinsn-mem-base ins) 4))
+       (let ((x (dec/decinsn-dst ins)) (d (dec/decinsn-mem-disp ins)))
+         (make-WalkState rsp regs (map-put xmms x -888) (map-put stk (fx+ rsp d) (or (map-get xmms x) -1)))))
+      (t st))))
+
+;; Apply Win64 `UNWIND_CODE` operations active at `rel-pc` (`code_off <= rel-pc`) to unwind `st`.
+(def- apply-unwind-ops ((ops (list cd/CoffUnwindOp)) (rel-pc i64) (st WalkState)) -> WalkState
+  (if (null ops) st
+    (let ((u (car ops)) (rsp (WalkState-rsp st))
+          (regs (WalkState-regs st)) (xmms (WalkState-xmms st)) (stk (WalkState-stk st)))
+      (if (fx> (cd/coffunwindop-code-off u) rel-pc)
+        (apply-unwind-ops (cdr ops) rel-pc st)
+        (let* ((op (cd/coffunwindop-op u)) (info (cd/coffunwindop-info u)) (val (cd/coffunwindop-val u))
+               (st1 (cond
+                      ((fx= op 0) ;; UWOP_PUSH_NONVOL
+                       (make-WalkState (fx+ rsp 8) (map-put regs info (or (map-get stk rsp) -2)) xmms stk))
+                      ((fx= op 1) ;; UWOP_ALLOC_LARGE
+                       (make-WalkState (fx+ rsp val) regs xmms stk))
+                      ((fx= op 2) ;; UWOP_ALLOC_SMALL
+                       (make-WalkState (fx+ rsp (fx* (fx+ info 1) 8)) regs xmms stk))
+                      ((fx= op 4) ;; UWOP_SAVE_NONVOL
+                       (make-WalkState rsp (map-put regs info (or (map-get stk (fx+ rsp val)) -2)) xmms stk))
+                      ((fx= op 8) ;; UWOP_SAVE_XMM128
+                       (make-WalkState rsp regs (map-put xmms info (or (map-get stk (fx+ rsp val)) -2)) stk))
+                      (t st))))
+          (apply-unwind-ops (cdr ops) rel-pc st1))))))
+
+;; Verify unwound `st` exactly matches original caller `rsp = 9992`, GPRs, and XMM6..15.
+(def- walk-state-matches-p ((st WalkState) (want-r (map i64 i64)) (want-x (map i64 i64))) -> bool
+  (and (fx= (WalkState-rsp st) 9992)
+       (equal (WalkState-regs st) want-r)
+       (equal (WalkState-xmms st) want-x)))
+
+;; Simulate stepping through every prologue instruction boundary `0..n-pro` and unwinding from each!
+(def- walk-prolog-loop ((insns (list dec/DecInsn)) (fn-start i64) (ops (list cd/CoffUnwindOp))
+                        (st WalkState) (want-r (map i64 i64)) (want-x (map i64 i64)) (rem i64)) -> bool
+  (let* ((rel-pc (if (null insns) 0 (fx- (dec/decinsn-off (car insns)) fn-start)))
+         (unw (apply-unwind-ops ops rel-pc st)))
+    (cond
+      ((not (walk-state-matches-p unw want-r want-x)) nil)
+      ((or (fx<= rem 0) (null insns)) t)
+      (t
+       (let* ((ins (car insns))
+              (st1 (step-prolog-insn ins st))
+              (end-pc (fx- (fx+ (dec/decinsn-off ins) (dec/decinsn-len ins)) fn-start))
+              (unw-end (apply-unwind-ops ops end-pc st1)))
+         (and (walk-state-matches-p unw-end want-r want-x)
+              (walk-prolog-loop (cdr insns) fn-start ops st1 want-r want-x (fx- rem 1))))))))
+
+;; Run software Win64 unwind-table walker across all 9 `.pdata` functions in `bs`.
+(def- walk-all-pdata ((obj cd/CoffDecObj) (recs (list cd/CoffPdataRec))) -> bool
+  (if (null recs) t
+    (let* ((pr (car recs))
+           (bg (cd/coffpdatarec-begin pr))
+           (en (cd/coffpdatarec-end pr))
+           (xoff (cd/coffpdatarec-unwind-off pr)))
+      (match (cd/decode-unwind-info (cd/coffdecobj-xdata obj) xoff)
+        ((res/Err _) nil)
+        ((res/Ok ui)
+         (match (dec/decode-span (cd/coffdecobj-text obj) bg en (dec/MODE-DIRECT))
+           ((res/Err _) nil)
+           ((res/Ok insns)
+            (let* ((wr (init-caller-regs))
+                   (wx (init-caller-xmms 0 (map)))
+                   (st0 (make-WalkState 9992 wr wx (map)))
+                   (npro (if (fx>= (cd/coffunwindinfo-prolog-sz ui) 100) 19 9)))
+              (and (walk-prolog-loop insns bg (cd/coffunwindinfo-ops ui) st0 wr wx npro)
+                   (walk-all-pdata obj (cdr recs)))))))))))
+
+;; Verify software Win64 unwind walker across W1 (`biquad8`) and W3 (`synth64`).
+(def- t-unwind-walker () -> bool
+  (let* ((chk (lambda ((p sc/Program)) -> bool
+                (match (ex64/emit-x64-coff p)
+                  ((res/Err _) nil)
+                  ((res/Ok bs)
+                   (match (cd/decode-x64-coff bs)
+                     ((res/Err _) nil)
+                     ((res/Ok obj) (walk-all-pdata obj (cd/coffdecobj-pdata-recs obj)))))))))
+    (and (funcall chk (kw1/w1-biquad8 t)) (funcall chk (kw2/w3-synth64 t)))))
+
+;; ---- 3. Negative Mutants (Every Single Required Counterexample) ----
+
+;; Find first relocation matching `rtype` in `rels`.
+(def- find-rel-type ((rels (list cd/CoffDecRel)) (rt i64)) -> (? cd/CoffDecRel)
+  (cond ((null rels) nil) ((fx= (cd/coffdecrel-rtype (car rels)) rt) (car rels)) (t (find-rel-type (cdr rels) rt))))
+
+;; Find index of first `OP-RET` in `insns`, or `-1`.
+(def- find-first-ret ((insns (list dec/DecInsn)) (idx i64)) -> i64
+  (cond ((null insns) -1)
+        ((fx= (dec/decinsn-op (car insns)) (dec/OP-RET)) idx)
+        (t (find-first-ret (cdr insns) (fx+ idx 1)))))
+
+;; Test ALL negative mutants against `audit-x64-coff`:
+;; 1) Clobbered `xmm6` (prologue save & epilogue restore)
+;; 2) Missing `rdi`/`rsi` save/restore
+;; 3) `_param_set` reading `xmm0` instead of `xmm2`
+;; 4) `UWOP_PUSH_NONVOL` for mov-saved GPR in `.xdata`
+;; 5) ELF `-4` / `-5` double-bias in-section disp32 at `REL32` / `REL32_1` sites
+;; 6) `frame_sz >= 4096` (`sub rsp, 4096` + matching `.xdata`)
+;; 7) `UNW_FLAG_EHANDLER` (`flags != 0`) in `.xdata`
+;; 8) Writable+executable `.text` section
+(def- t-negative-mutants () -> bool
+  (let ((p (kw1/w1-gain-mix t))
+        (p2 (kw2/w3-synth64 t)))
+    (match (ex64/emit-x64-coff p)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (cd/decode-x64-coff bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+                 (sy-proc (find-sym (cd/coffdecobj-syms obj) (cat pfx "_process")))
+                 (sy-ps (find-sym (cd/coffdecobj-syms obj) (cat pfx "_param_set")))
+                 (pr-proc (if (null sy-proc) nil (find-pdata (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val sy-proc))))
+                 (pr-ps (if (null sy-ps) nil (find-pdata (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val sy-ps)))))
+            (if (or (null pr-proc) (null pr-ps)) nil
+              (match (dec/decode-span (cd/coffdecobj-text obj) (cd/coffpdatarec-begin pr-proc) (cd/coffpdatarec-end pr-proc) (dec/MODE-DIRECT))
+                ((res/Err _) nil)
+                ((res/Ok ins-proc)
+                 (match (dec/decode-span (cd/coffdecobj-text obj) (cd/coffpdatarec-begin pr-ps) (cd/coffpdatarec-end pr-ps) (dec/MODE-DIRECT))
+                   ((res/Err _) nil)
+                   ((res/Ok ins-ps)
+                    (let* (;; M1a: Clobbered xmm6 in prologue (`vmovdqa [rsp+64], xmm6` -> change reg field to xmm7: ModRM 0x74 -> 0x7C)
+                           (i-x6-sv (nth 9 ins-proc))
+                           (m-x6-pro (patch-text bs obj (fx+ (dec/decinsn-off i-x6-sv) 3) (mk-bs (list 124) (strbuf-new 1))))
+                           (ok-m1a (must-reject p m-x6-pro))
+                           ;; M1b: Clobbered xmm6 in epilogue (`vmovdqa xmm6, [rsp+64]` -> ModRM 0x74 -> 0x7C)
+                           (ri-p (find-first-ret ins-proc 0))
+                           (i-x6-rs (nth (fx- ri-p 21) ins-proc))
+                           (m-x6-epi (patch-text bs obj (fx+ (dec/decinsn-off i-x6-rs) 3) (mk-bs (list 124) (strbuf-new 1))))
+                           (ok-m1b (must-reject p m-x6-epi))
+                           ;; M2a: Missing `rdi` save in prologue (`mov [rsp+8], rdi` -> overwrite `rdi` ModRM 0x7C with `rax` 0x44)
+                           (i-rdi-sv (nth 3 ins-proc))
+                           (m-rdi (patch-text bs obj (fx+ (dec/decinsn-off i-rdi-sv) 2) (mk-bs (list 68) (strbuf-new 1))))
+                           (ok-m2a (must-reject p m-rdi))
+                           ;; M2b: Missing `rsi` restore in epilogue (`mov rsi, [rsp+16]` -> ModRM 0x74 -> 0x44 `rax`)
+                           (i-rsi-rs (nth (fx- ri-p 7) ins-proc))
+                           (m-rsi (patch-text bs obj (fx+ (dec/decinsn-off i-rsi-rs) 2) (mk-bs (list 68) (strbuf-new 1))))
+                           (ok-m2b (must-reject p m-rsi))
+                           ;; M3: `_param_set` reading `xmm0` instead of `xmm2` (`vmovaps xmm0, xmm2` -> `vmovaps xmm0, xmm0`: ModRM 0xC2 -> 0xC0)
+                           (i-ps-vmov (nth 27 ins-ps))
+                           (m-ps-x0 (patch-text bs obj (fx+ (dec/decinsn-off i-ps-vmov) 3) (mk-bs (list 192) (strbuf-new 1))))
+                           (ok-m3 (must-reject p m-ps-x0))
+                           ;; M4: `UWOP_PUSH_NONVOL (0)` for mov-saved GPR in `.xdata` (first GPR op after 10 XMM ops = byte 4 + 40 + 1)
+                           (xoff-p (cd/coffpdatarec-unwind-off pr-proc))
+                           (m-uw-push (patch-xdata bs obj (fx+ xoff-p 45) (mk-bs (list 240) (strbuf-new 1)))) ;; r15 + op=0 (PUSH_NONVOL)
+                           (ok-m4 (must-reject p m-uw-push))
+                           ;; M5a: ELF `-4` double-bias in-section disp32 on `REL32`
+                           (r4 (find-rel-type (cd/coffdecobj-text-rels obj) 4))
+                           (ok-m5a (if (null r4) nil
+                                     (must-reject p (patch-text bs obj (cd/coffdecrel-vaddr r4) (pack-u32 -4)))))
+                           ;; M5b: ELF `-5` double-bias in-section disp32 on `REL32_1` (check on W3 synth64 or gain_mix if present)
+                           (ok-m5b (t-mutant-rel32-1 p2))
+                           ;; M6: `frame_sz >= 4096` (`sub rsp, imm32` at `insns[1]` -> patch imm32 at `+3` to `4096`!)
+                           (i-sub (nth 1 ins-proc))
+                           (m-f4096 (patch-text bs obj (fx+ (dec/decinsn-off i-sub) 3) (pack-u32 4096)))
+                           (ok-m6 (must-reject p m-f4096))
+                           ;; M7: `UNW_FLAG_EHANDLER` (`Version=1 | Flags=1 -> 0x09`) in `.xdata`
+                           (m-eh (patch-xdata bs obj xoff-p (mk-bs (list 9) (strbuf-new 1))))
+                           (ok-m7 (must-reject p m-eh))
+                           ;; M8: Writable+executable `.text` section header Characteristics (`off = 20 + 36 = 56`, OR `0x80000000`)
+                           (m-wx (patch-bytes bs 59 (mk-bs (list 224) (strbuf-new 1))))
+                           (ok-m8 (must-reject p m-wx))
+                           ;; M9..M12: Forged [r12]/[rax] writes, unguarded div/idiv, stray back-edges, vucomis* EFLAGS clobber
+                           (h-err (t-hardening-mutants p bs obj ins-proc ri-p))
+                           ;; M13a..M13e: Non-`_process` slab-ptr provenance (add reg, OOB disp, SIB [rbx], CFG join) & vucomi branch-target gap
+                           (np-err (t-nonproc-hardening-mutants p bs obj ins-proc))
+                           (ok-hard (and (equal h-err "") (equal np-err "")))
+                           ;; M13..M17: Swapped section headers, non-zero .text sym Value, RIP-relative .rdata write,
+                           ;; non-proc _bank_set/[rax] write, and jmp-barrier vucomis* EFLAGS bypass
+                           (s-err (t-extra-mutants p bs obj ins-proc))
+                           (ok-extra (equal s-err "")))
+                      (cond
+                        ((not ok-hard) (error (cat "hardening mutant failed: " (cat h-err np-err))))
+                        ((not ok-extra) (error (cat "extra mutant failed: " s-err)))
+                        (t (and ok-m1a ok-m1b ok-m2a ok-m2b ok-m3 ok-m4 ok-m5a ok-m5b ok-m6 ok-m7 ok-m8 ok-hard ok-extra))))))))))))))))
+
+;; Find first instruction matching `pred` in `insns` starting at index `i`.
+(def- find-insn-idx ((insns (list dec/DecInsn)) (i i64) (pred (fn (dec/DecInsn) bool))) -> i64
+  (cond ((fx>= i (len insns)) -1)
+        ((funcall pred (nth i insns)) i)
+        (t (find-insn-idx insns (fx+ i 1) pred))))
+
+;; Patch `rem` back-edges (`E9 FB FF FF FF` = 5-byte `jmp -5`) over non-RIP/non-branch/non-ret spans.
+(def- patch-many-back-edges ((bs str) (obj cd/CoffDecObj) (insns (list dec/DecInsn))
+                             (i i64) (min-i i64) (rem i64)) -> str
+  (if (or (fx<= rem 0) (fx< i min-i)) bs
+    (let ((span (take-clean-span insns i min-i 5 0)))
+      (if (fx< (car span) 0)
+        (patch-many-back-edges bs obj insns (fx- i 1) min-i rem)
+        (let* ((start-i (car span))
+               (tot-len (cdr span))
+               (off (dec/decinsn-off (nth start-i insns)))
+               (j5 (cat (mk-bs (list 233) (strbuf-new 1))
+                        (cat (pack-u32 -5) (pad-nops nil (fx- tot-len 5)))))
+               (bs1 (patch-text bs obj off j5)))
+          (patch-many-back-edges bs1 obj insns (fx- start-i 1) min-i (fx- rem 1)))))))
+
+;; Collect a clean contiguous span ending at `i` (down to `min-i`) of byte length `>= need`, returning `(start-i . bytes)`.
+(def- take-clean-span ((insns (list dec/DecInsn)) (i i64) (min-i i64) (need i64) (acc i64)) -> (pair i64 i64)
+  (if (fx< i min-i) (cons -1 0)
+    (let* ((ins (nth i insns))
+           (op (dec/decinsn-op ins))
+           (is-rip (and (dec/decinsn-has-mem ins) (fx= (dec/decinsn-mem-base ins) -2)))
+           (ok (and (not is-rip) (not (fx= op (dec/OP-JMP))) (not (fx= op (dec/OP-JCC)))
+                    (not (fx= op (dec/OP-RET))))))
+      (if (not ok) (cons -1 0)
+        (let ((a1 (fx+ acc (dec/decinsn-len ins))))
+          (if (fx>= a1 need) (cons i a1) (take-clean-span insns (fx- i 1) min-i need a1)))))))
+
+;; Collect forward clean contiguous span starting at `i` (< `lim`) of byte length `>= need`, returning total bytes or `-1`.
+(def- fwd-clean-bytes ((insns (list dec/DecInsn)) (i i64) (lim i64) (need i64) (acc i64)) -> i64
+  (if (fx>= i lim) -1
+    (let* ((ins (nth i insns))
+           (op (dec/decinsn-op ins))
+           (is-rip (and (dec/decinsn-has-mem ins) (fx= (dec/decinsn-mem-base ins) -2))))
+      (if (or is-rip (fx= op (dec/OP-RET))) -1
+        (let ((a1 (fx+ acc (dec/decinsn-len ins))))
+          (if (fx>= a1 need) a1 (fwd-clean-bytes insns (fx+ i 1) lim need a1)))))))
+
+;; Find an `OP-ALU` instruction followed by a clean `>= 6`-byte span for 6-byte `jp rel32`.
+(def- find-alu-before-patchable ((insns (list dec/DecInsn)) (i i64) (lim i64)) -> i64
+  (if (fx>= (fx+ i 1) lim) -1
+    (let ((a (nth i insns)))
+      (if (and (fx= (dec/decinsn-op a) (dec/OP-ALU)) (not (dec/decinsn-has-mem a))
+               (fx>= (fwd-clean-bytes insns (fx+ i 1) lim 6 0) 6))
+        i
+        (find-alu-before-patchable insns (fx+ i 1) lim)))))
+
+;; Test Phase 3 security hardening mutants against `audit-x64-coff`:
+;; M9a: forged `[r12]` (`const in`) write rejected
+;; M9b: forged write through unauthorized base register `[rax]` rejected
+;; M10a/b: unguarded `div` and unguarded `idiv` rejected
+;; M11: stray back-edges exceeding IR loop count bound rejected
+;; M12: `vucomis*` EFLAGS clobber before `jp` parity branch rejected
+(def- t-hardening-mutants ((p sc/Program) (bs str) (obj cd/CoffDecObj)
+                           (ins-proc (list dec/DecInsn)) (ri-p i64)) -> str
+  (let* ((text (cd/coffdecobj-text obj))
+         ;; M9a: Flip first `mov reg, [r12+...]` (opcode 0x8B) into `mov [r12+...], reg` (opcode 0x89)
+         (i-r12 (find-insn-idx ins-proc 29
+                  (lambda ((ins dec/DecInsn)) -> bool
+                    (and (fx= (dec/decinsn-op ins) (dec/OP-MOV)) (dec/decinsn-has-mem ins)
+                         (not (dec/decinsn-mem-write ins)) (fx= (dec/decinsn-mem-base ins) 12)
+                         (fx= (dec/decinsn-width ins) 8)))))
+         (ok-m9a
+           (if (fx< i-r12 0) nil
+             (let* ((ins (nth i-r12 ins-proc))
+                    (off (dec/decinsn-off ins))
+                    ;; REX byte is at `off`, opcode `0x8B` is at `off + 1` -> flip to `0x89`!
+                    (m-r12 (patch-text bs obj (fx+ off 1) (mk-bs (list 137) (strbuf-new 1)))))
+               (and (fx= (byte text (fx+ off 1)) 139)
+                    (must-reject-with p m-r12 "unauthorized/unknown base reg 12")))))
+         ;; Find a safe body instruction of length >= 2 (not a branch/mem/ret) for M9b/M10a/M10b
+         (i-body (find-insn-idx ins-proc 32
+                   (lambda ((ins dec/DecInsn)) -> bool
+                     (and (fx>= (dec/decinsn-len ins) 2) (not (dec/decinsn-has-mem ins))
+                          (not (fx= (dec/decinsn-op ins) (dec/OP-JMP)))
+                          (not (fx= (dec/decinsn-op ins) (dec/OP-JCC)))
+                          (not (fx= (dec/decinsn-op ins) (dec/OP-RET)))))))
+         ;; M9b: Forged write through unauthorized base register `[rax]` (`89 00` = `mov [rax], eax`)
+         (ok-m9b
+           (if (fx< i-body 0) nil
+             (let* ((ins (nth i-body ins-proc))
+                    (m-rax (patch-text bs obj (dec/decinsn-off ins)
+                                       (pad-nops (list 137 0) (dec/decinsn-len ins)))))
+               (must-reject-with p m-rax "unauthorized/unknown base reg 0"))))
+         ;; M10a: Unguarded `div ecx` (`F7 F1`)
+         (ok-m10a
+           (if (fx< i-body 0) nil
+             (let* ((ins (nth i-body ins-proc))
+                    (m-div (patch-text bs obj (dec/decinsn-off ins)
+                                       (pad-nops (list 247 241) (dec/decinsn-len ins)))))
+               (must-reject-with p m-div "div missing dominating"))))
+         ;; M10b: Unguarded `idiv ecx` (`F7 F9`)
+         (ok-m10b
+           (if (fx< i-body 0) nil
+             (let* ((ins (nth i-body ins-proc))
+                    (m-idiv (patch-text bs obj (dec/decinsn-off ins)
+                                        (pad-nops (list 247 249) (dec/decinsn-len ins)))))
+               (must-reject-with p m-idiv "idiv missing dominating"))))
+         ;; M11: Stray back-edges exceeding IR loop count bound (`proc-max-back-edges`)
+         (m-be (patch-many-back-edges bs obj ins-proc (fx- (len ins-proc) 22) 32 24))
+         (ok-m11 (must-reject-with p m-be "exceeds IR loop bound"))
+         ;; M12: 6-byte `jp +0` (`0F 8A 00 00 00 00`) immediately after an EFLAGS-clobbering `OP-ALU` instruction
+         (i-alu (find-alu-before-patchable ins-proc 29 (fx- (len ins-proc) 21)))
+         (ok-m12
+           (if (fx< i-alu 0) nil
+             (let* ((nxt (nth (fx+ i-alu 1) ins-proc))
+                    (tot (fwd-clean-bytes ins-proc (fx+ i-alu 1) (fx- (len ins-proc) 21) 6 0))
+                    (jp6 (cat (mk-bs (list 15 138 0 0 0 0) (strbuf-new 6)) (pad-nops nil (fx- tot 6))))
+                    (m-jp (patch-text bs obj (dec/decinsn-off nxt) jp6)))
+               (must-reject-with p m-jp "vucomis* parity branch EFLAGS clobbered")))))
+    (cond
+      ((not ok-m9a) "M9a")
+      ((not ok-m9b) "M9b")
+      ((not ok-m10a) "M10a")
+      ((not ok-m10b) "M10b")
+      ((not ok-m11) "M11")
+      ((not ok-m12) "M12")
+      (t ""))))
+
+;; Helper for M15: turn a relocated RIP-relative load into a RIP-relative store (`mov [rip+0], eax`,
+;; bytes `89 05 00 00 00 00`) keeping exact REL32 relocation at `+2` -> must reject!
+(def- t-mutant-rip-write ((p sc/Program) (bs str) (obj cd/CoffDecObj)) -> bool
+  (if-some (r4 (find-rel-type (cd/coffdecobj-text-rels obj) 4))
+    (let ((va (cd/coffdecrel-vaddr r4)))
+      (if (fx< va 2) nil
+        (must-reject p (patch-text bs obj (fx- va 2) (mk-bs (list 137 5 0 0 0 0) (strbuf-new 6))))))
+    nil))
+
+;; Additional COFF structural, non-proc store, and basic-block EFLAGS dominance mutants (M13..M17):
+;; M13: Swapped `.text` and `.rdata` section headers -> section index order mismatch
+;; M14: `.text` section symbol with non-zero Value (link-time `.pdata` shift spoofing)
+;; M15: RIP-relative write into `.rdata`
+;; M16: Unauthorized base-register store (`mov [rax], eax`) inside `_bank_set`
+;; M17: `vucomis*` -> `jmp +0` barrier -> `jp +0` (EFLAGS dominance broken across basic-block boundary)
+(def- t-extra-mutants ((p sc/Program) (bs str) (obj cd/CoffDecObj) (ins-proc (list dec/DecInsn))) -> str
+  (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+         (m-swap-sec (cat (sub bs 0 20) (cat (sub bs 60 100) (cat (sub bs 20 60) (sub bs 100 (len bs))))))
+         (ok-m13 (must-reject p m-swap-sec))
+         (sy-txt (find-sym (cd/coffdecobj-syms obj) ".text"))
+         (sym-off (fxor (byte bs 8) (fxor (fxshl (byte bs 9) 8) (fxor (fxshl (byte bs 10) 16) (fxshl (byte bs 11) 24)))))
+         (ok-m14 (if (null sy-txt) nil
+                   (must-reject p (patch-bytes bs (fx+ sym-off (fx+ (fx* (cd/coffdecsym-idx sy-txt) 18) 8)) (pack-u32 16)))))
+         (ok-m15 (t-mutant-rip-write p bs obj))
+         (sy-bs (find-sym (cd/coffdecobj-syms obj) (cat pfx "_bank_set")))
+         (pr-bs (if (null sy-bs) nil (find-pdata (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val sy-bs))))
+         (ok-m16
+           (if (null pr-bs) nil
+             (match (dec/decode-span (cd/coffdecobj-text obj) (cd/coffpdatarec-begin pr-bs) (cd/coffpdatarec-end pr-bs) (dec/MODE-DIRECT))
+               ((res/Err _) nil)
+               ((res/Ok ins-bs)
+                (let ((ib (find-insn-idx ins-bs 29
+                            (lambda ((ins dec/DecInsn)) -> bool
+                              (and (fx>= (dec/decinsn-len ins) 2) (not (dec/decinsn-has-mem ins))
+                                   (not (fx= (dec/decinsn-op ins) (dec/OP-JMP)))
+                                   (not (fx= (dec/decinsn-op ins) (dec/OP-JCC)))
+                                   (not (fx= (dec/decinsn-op ins) (dec/OP-RET))))))))
+                  (if (fx< ib 0) nil
+                    (let ((ins (nth ib ins-bs)))
+                      (must-reject-with p
+                        (patch-text bs obj (dec/decinsn-off ins) (pad-nops (list 137 0) (dec/decinsn-len ins)))
+                        "unauthorized base-reg store"))))))))
+         ;; M17: `vucomiss xmm0, xmm0` (4B: C5 F8 2E C0) + `jmp +0` (5B: E9 00 00 00 00) + `jp +0` (6B: 0F 8A 00 00 00 00) = 15B
+         (i-v17 (find-insn-idx ins-proc 29
+                  (lambda ((ins dec/DecInsn)) -> bool
+                    (fx>= (fwd-clean-bytes ins-proc (find-insn-idx ins-proc 29 (lambda ((x dec/DecInsn)) -> bool (fx= (dec/decinsn-off x) (dec/decinsn-off ins))))
+                                           (fx- (len ins-proc) 21) 15 0) 15))))
+         (ok-m17
+           (if (fx< i-v17 0) nil
+             (let* ((ins (nth i-v17 ins-proc))
+                    (tot (fwd-clean-bytes ins-proc i-v17 (fx- (len ins-proc) 21) 15 0))
+                    (seq (pad-nops (list 197 248 46 192 233 0 0 0 0 15 138 0 0 0 0) tot)))
+               (must-reject-with p (patch-text bs obj (dec/decinsn-off ins) seq)
+                                 "vucomis* parity branch EFLAGS clobbered")))))
+    (cond
+      ((not ok-m13) "M13")
+      ((not ok-m14) "M14")
+      ((not ok-m15) "M15")
+      ((not ok-m16) "M16")
+      ((not ok-m17) "M17")
+      (t ""))))
+
+;; Find first index in `[i, lim)` with a clean forward non-RIP/non-ret span of at least `need` bytes.
+(def- find-clean-span-idx ((insns (list dec/DecInsn)) (i i64) (lim i64) (need i64)) -> i64
+  (cond ((fx>= i lim) -1)
+        ((fx>= (fwd-clean-bytes insns i lim need 0) need) i)
+        (t (find-clean-span-idx insns (fx+ i 1) lim need))))
+
+;; Test M3 auditor-hardening negative mutants (Holes A-D):
+;; M13a: `lea rcx,[rbx+264]; add rcx,rax; mov [rcx],eax` unbounded add slab provenance leak
+;; M13b: `lea rcx,[rbx+264]; mov [rcx+0x100000],eax` out-of-bounds slab-pointer displacement
+;; M13c: `mov [rbx+rax*4+264],eax` indexed SIB store through `[rbx]` in non-`_process`
+;; M13d: branch target landing strictly between `vucomiss` and `jp` in `_process`
+;; M13e: CFG join point skipping `lea rcx,[rbx+264]` into `mov [rcx],eax` in non-`_process`
+(def- t-nonproc-hardening-mutants ((p sc/Program) (bs str) (obj cd/CoffDecObj)
+                                   (ins-proc (list dec/DecInsn))) -> str
+  (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+         (sy-rp (find-sym (cd/coffdecobj-syms obj) (cat pfx "_ring_push_n")))
+         (pr-rp (if (null sy-rp) nil (find-pdata (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val sy-rp)))))
+    (if (null pr-rp) "M13-no-rp"
+      (match (dec/decode-span (cd/coffdecobj-text obj) (cd/coffpdatarec-begin pr-rp) (cd/coffpdatarec-end pr-rp) (dec/MODE-DIRECT))
+        ((res/Err _) "M13-dec-rp")
+        ((res/Ok ins-rp)
+         (let* ((lim-rp (fx- (len ins-rp) 12))
+                (i-rp (find-clean-span-idx ins-rp 15 lim-rp 16))
+                (lim-pr (fx- (len ins-proc) 21))
+                (i-pr (find-clean-span-idx ins-proc 32 lim-pr 16)))
+           (if (or (fx< i-rp 0) (fx< i-pr 0)) "M13-no-span"
+             (let* ((off-rp (dec/decinsn-off (nth i-rp ins-rp)))
+                    (len-rp (fwd-clean-bytes ins-rp i-rp lim-rp 16 0))
+                    (off-pr (dec/decinsn-off (nth i-pr ins-proc)))
+                    (len-pr (fwd-clean-bytes ins-proc i-pr lim-pr 16 0))
+                    ;; M13a: lea rcx,[rbx+264] (48 8D 8B 08 01 00 00); add rcx,rax (48 01 C1); mov [rcx],eax (89 01)
+                    (p13a (pad-nops (list 72 141 139 8 1 0 0 72 1 193 137 1) len-rp))
+                    (ok-a (must-reject-with p (patch-text bs obj off-rp p13a) "unauthorized base-reg store"))
+                    ;; M13b: lea rcx,[rbx+264]; mov [rcx+0x100000],eax (89 81 00 00 10 00)
+                    (p13b (pad-nops (list 72 141 139 8 1 0 0 137 129 0 0 16 0) len-rp))
+                    (ok-b (must-reject-with p (patch-text bs obj off-rp p13b) "out-of-bounds slab-pointer store"))
+                    ;; M13c: mov [rbx+rax*4+264],eax (89 84 83 08 01 00 00)
+                    (p13c (pad-nops (list 137 132 131 8 1 0 0) len-rp))
+                    (ok-c (must-reject-with p (patch-text bs obj off-rp p13c) "forbidden indexed SIB [rbx] store"))
+                    ;; M13d: jmp +4 (E9 04 00 00 00); vucomiss xmm0,xmm0 (C5 F8 2E C0); nop (90); jp +0 (0F 8A 00 00 00 00)
+                    (p13d (pad-nops (list 233 4 0 0 0 197 248 46 192 144 15 138 0 0 0 0) len-pr))
+                    (ok-d (must-reject-with p (patch-text bs obj off-pr p13d) "vucomis* parity branch EFLAGS clobbered"))
+                    ;; M13e: je +7 (0F 84 07 00 00 00); lea rcx,[rbx+264] (48 8D 8B 08 01 00 00); mov [rcx],eax (89 01)
+                    (p13e (pad-nops (list 15 132 7 0 0 0 72 141 139 8 1 0 0 137 1) len-rp))
+                    (ok-e (must-reject-with p (patch-text bs obj off-rp p13e) "unauthorized base-reg store")))
+               (cond
+                 ((not ok-a) "M13a")
+                 ((not ok-b) "M13b")
+                 ((not ok-c) "M13c")
+                 ((not ok-d) "M13d")
+                 ((not ok-e) "M13e")
+                 (t ""))))))))))
+
+;; Helper for M5b: test ELF `-5` double-bias on a `REL32_1` relocation (or verify `-4` on W3 if zero `REL32_1` emitted).
+(def- t-mutant-rel32-1 ((p sc/Program)) -> bool
+  (match (ex64/emit-x64-coff p)
+    ((res/Err _) nil)
+    ((res/Ok bs)
+     (match (cd/decode-x64-coff bs)
+       ((res/Err _) nil)
+       ((res/Ok obj)
+        (if-some (r5 (find-rel-type (cd/coffdecobj-text-rels obj) 5))
+          (must-reject p (patch-text bs obj (cd/coffdecrel-vaddr r5) (pack-u32 -5)))
+          (if-some (r4 (find-rel-type (cd/coffdecobj-text-rels obj) 4))
+            (must-reject p (patch-text bs obj (cd/coffdecrel-vaddr r4) (pack-u32 -5)))
+            nil)))))))
+
+;; ---- 4. Optional `lld-link` / `clang --target=x86_64-pc-windows-msvc` Cross-Link Check ----
+
+;; Cross-link a generated COFF `.obj` via `lld-link` if available, else print `[SKIP]`.
+(def- t-optional-lld-link () -> i64 (!io !fs !fs-ro !exec !try)
+  (if-some (lld (find-tool "lld-link"))
+    (match (ex64/emit-x64-coff (kw1/w1-gain-mix t))
+      ((res/Err m) (progn (print-err (cat "[FAIL] emit-x64-coff for lld-link: " m)) 1))
+      ((res/Ok bs)
+       (sh/with-temp-dir "adsp-coff-lld"
+         (lambda ((tmp str)) -> i64
+           (let* ((obj-p (sh/path-join tmp "w1_gain_mix.obj"))
+                  (dll-p (sh/path-join tmp "w1_gain_mix.dll"))
+                  (_ (write-file obj-p bs))
+                  (r (sh/exec-cmd (list lld "/dll" "/noentry" "/machine:x64"
+                                        "/export:adsp_w1_gain_mix_abi_version"
+                                        "/export:adsp_w1_gain_mix_process"
+                                        (cat "/out:" dll-p) obj-p) "")))
+             (if (fx= (at r 0) 0)
+               (progn (print "[OK] x64_coff_test (lld-link Win64 DLL cross-link)") 0)
+               (progn (print-err (cat "[FAIL] lld-link:\n" (at r 2))) 1)))))))
+    (progn (print "[SKIP] x64_coff_test (lld-link): lld-link not found") 0)))
+
+;; Append `n` copies of byte `b` onto `sb`.
+(def- push-rep-b ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-rep-b (strbuf-push-byte! sb b) b (fx- n 1))))
+
+;; Push an 8-byte NUL-padded COFF section name.
+(def- push-pad8 ((sb !strbuf) (s str)) -> !strbuf
+  (push-rep-b (strbuf-push-str! sb s) 0 (fx- 8 (len s))))
+
+;; Emit `n` synthetic COFF section headers for hostile bomb regressions.
+(def- push-hostile-coff-secs ((sb !strbuf) (i i64) (n i64) (rptr i64) (rsz i64) (relp i64) (nrel i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((nm (cond ((fx= i 0) ".text") ((fx= i 1) ".rdata") ((fx= i 2) ".pdata") ((fx= i 3) ".xdata") (t "/4")))
+           ((s1 !strbuf) (push-pad8 sb nm))
+           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 0) 0))
+           ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 (if (fx= i 2) 0 rsz)) (if (fx= i 2) 0 rptr)))
+           ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 (if (fx>= i 4) relp 0)) 0))
+           ((s5 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s4 (if (fx>= i 4) nrel 0)) 0))
+           ((s6 !strbuf) (strbuf-push-u32! s5 1610612768)))
+      (push-hostile-coff-secs s6 (fx+ i 1) n rptr rsz relp nrel))))
+
+;; Emit `n` synthetic COFF symbols referencing string-table offsets `4 + i * step`.
+(def- push-hostile-coff-syms ((sb !strbuf) (i i64) (n i64) (step i64) (snum i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* (((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb 0) (fx+ 4 (fx* i step))))
+           ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-u32! s1 0) snum))
+           ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u16! s2 0) 2) 0)))
+      (push-hostile-coff-syms s3 (fx+ i 1) n step snum))))
+
+;; Build a minimal synthetic x64 COFF object exercising section/reloc overlap or string-table aliasing.
+(def- mk-hostile-coff ((nsec i64) (nsyms i64) (strsz i64) (step i64) (overlap-raw bool) (nrel i64)) -> str
+  (let* ((rel-off (fx+ 20 (fx* nsec 40)))
+         (rel-bytes (fx* nrel 10))
+         (sym-off (fx+ rel-off rel-bytes))
+         (str-off (fx+ sym-off (fx* nsyms 18)))
+         (tot (fx+ str-off (fx+ 4 (fx+ strsz 1))))
+         (rsz (if overlap-raw tot 0))
+         ((s0 !strbuf) (strbuf-new tot))
+         ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s0 34404) nsec))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 0) sym-off) nsyms))
+         ((s3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s2 0) 0))
+         ((s4 !strbuf) (push-hostile-coff-secs s3 0 nsec 0 rsz rel-off nrel))
+         ((s5 !strbuf) (push-rep-b s4 0 rel-bytes))
+         ((s6 !strbuf) (push-hostile-coff-syms s5 0 nsyms step 1))
+         ((s7 !strbuf) (strbuf-push-byte! (push-rep-b (strbuf-push-u32! s6 (fx+ strsz 5)) 65 strsz) 0)))
+    (strbuf-to-str s7)))
+
+;; Verify `decode-x64-coff` blocks section-count, overlapping-raw, overlapping-reloc, and staggered strtab bombs
+;; while keeping exact-offset string-table aliasing fast via StrCache.
+(def- t-coff-bomb-guards () -> bool
+  (let* ((b-nsec (mk-hostile-coff 300 4 16 0 nil 0))
+         (b-raw (mk-hostile-coff 16 4 16 0 t 0))
+         (b-rel (mk-hostile-coff 16 4 16 0 nil 200))
+         (b-stag (mk-hostile-coff 4 32 32768 1 nil 0))
+         (b-exact (mk-hostile-coff 4 1000 16384 0 nil 0))
+         (ok-nsec (match (cd/decode-x64-coff b-nsec) ((res/Err m) (fx>= (string-find m "exceeds limit" 0) 0)) (_ nil)))
+         (ok-raw (match (cd/decode-x64-coff b-raw) ((res/Err m) (fx>= (string-find m "overlapping section raw data" 0) 0)) (_ nil)))
+         (ok-rel (match (cd/decode-x64-coff b-rel) ((res/Err m) (fx>= (string-find m "total relocations exceed bounds" 0) 0)) (_ nil)))
+         (ok-stag (match (cd/decode-x64-coff b-stag) ((res/Err m) (fx>= (string-find m "string table byte budget exceeded" 0) 0)) (_ nil)))
+         (ok-exact (match (cd/decode-x64-coff b-exact) ((res/Ok o) (fx= (len (cd/coffdecobj-syms o)) 1000)) (_ nil))))
+    (and ok-nsec ok-raw ok-rel ok-stag ok-exact)))
+
+;; Verify decode-unwind-info rejects 61-bit wrapping offsets cleanly with Err instead of OOB.
+(def- t-unwind-wrap-guard () -> bool
+  (match (cd/decode-unwind-info "AAAA" 1152921504606846972)
+    ((res/Err _) t)
+    ((res/Ok _) nil)))
+
+;; Verify `audit-x64-coff` stays O(N log N) on large `nop`/`ret` COFF bodies without quadratic `(nth idx insns)` scans.
+(def- t-coff-audit-linear-guards () -> bool
+  (let* ((p (kw1/w1-gain-mix nil))
+         (body (strbuf-to-str (strbuf-push-byte! (push-rep-b (strbuf-new 6001) 144 6000) 195)))
+         (s1 (list (oe/make-objsym "adsp_w1_gain_mix_process" 1 0 (len body) t))))
+    (match (oc/emit-x64-coff-reloc body "" 16 s1 nil nil)
+      ((res/Ok bs) (not (null (au/audit-x64-coff p bs))))
+      (_ nil))))
+
+;; Append `k` 12-byte benign advancing back-edges (`add ecx,1; cmp ecx,0; jl -12`) onto `sb`.
+(def- push-coff-be ((sb !strbuf) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb
+    (push-coff-be
+      (strbuf-push-u32!
+        (strbuf-push-byte! (strbuf-push-byte!
+          (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+            (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 131) 193) 1)
+            131) 249) 0)
+          15) 140)
+        4294967284)
+      (fx- k 1))))
+
+;; Verify `audit-x64-coff` fails closed when a non-process body has >256 back-edges plus an unguarded `jmp self`.
+(def- t-coff-nonproc-be-cap () -> bool
+  (let* ((p (kw1/w1-gain-mix nil))
+         ((sb0 !strbuf) (push-coff-be (strbuf-new (fx+ (fx* 256 12) 6)) 256))
+         (body (strbuf-to-str (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte! sb0 233) 4294967291) 195)))
+         (s1 (list (oe/make-objsym "adsp_w1_gain_mix_position" 1 0 (len body) t))))
+    (match (oc/emit-x64-coff-reloc body "" 16 s1 nil nil)
+      ((res/Ok bs) (any-err-has-p (au/audit-x64-coff p bs) "exceeds non-process cap 256"))
+      (_ nil))))
+
+;; Append one 40-byte COFF section header onto `sb`.
+(def- push-one-coff-sec ((sb !strbuf) (nm str) (rsz i64) (rptr i64) (relp i64) (nrel i64) (ch i64)) -> !strbuf
+  (let* (((s1 !strbuf) (push-rep-b (strbuf-push-str! sb nm) 0 (fx- 8 (len nm))))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 0) 0))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 rsz) rptr))
+         ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 relp) 0))
+         ((s5 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s4 nrel) 0)))
+    (strbuf-push-u32! s5 ch)))
+
+;; Build a minimal valid x64 COFF object containing .text/.rdata/.pdata/.xdata plus one or two .bss sections
+;; (IMAGE_SCN_CNT_UNINITIALIZED_DATA, PointerToRawData=0, SizeOfRawData=bss-sz) and an optional .bss relocation.
+(def- mk-bss-coff ((bss-sz i64) (two-bss bool) (bss-rel bool)) -> str
+  (let* ((nsec (if two-bss 6 5))
+         (text-off (fx+ 20 (fx* nsec 40)))
+         (rel-off (fx+ text-off 4))
+         (rel-bytes (if bss-rel 10 0))
+         (sym-off (fx+ rel-off rel-bytes))
+         (str-off (fx+ sym-off 18))
+         (tot (fx+ str-off 4))
+         ((s0 !strbuf) (strbuf-new tot))
+         ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s0 34404) nsec))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 0) sym-off) 1))
+         ((s3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s2 0) 0))
+         ((s4 !strbuf) (push-one-coff-sec s3 ".text" 4 text-off 0 0 1610612768))
+         ((s5 !strbuf) (push-one-coff-sec s4 ".rdata" 0 0 0 0 1073741888))
+         ((s6 !strbuf) (push-one-coff-sec s5 ".pdata" 0 0 0 0 1073741888))
+         ((s7 !strbuf) (push-one-coff-sec s6 ".xdata" 0 0 0 0 1073741888))
+         ((s8 !strbuf) (push-one-coff-sec s7 ".bss" bss-sz 0 (if bss-rel rel-off 0) (if bss-rel 1 0) 3221225600))
+         ((s9 !strbuf) (if two-bss (push-one-coff-sec s8 ".bss$2" bss-sz 0 0 0 3221225600) s8))
+         ;; .text body: 3x nop + ret
+         ((s10 !strbuf) (strbuf-push-u32! s9 3281031312))
+         ;; Optional 10-byte COFF relocation targeting .bss offset 0 -> sym 0
+         ((s11 !strbuf) (if bss-rel (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! s10 0) 0) 4) s10))
+         ;; 1 symbol "foo" in sec 1 (.text)
+         ((s12 !strbuf) (push-rep-b (strbuf-push-str! s11 "foo") 0 5))
+         ((s13 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u16!
+                          (strbuf-push-u16! (strbuf-push-u32! s12 0) 1) 32) 2) 0)))
+    (strbuf-to-str (strbuf-push-u32! s13 4))))
+
+;; Build a minimal x64 COFF object with a 5th custom section `.sec5` for header-overlap and `is-bss` sub-clause pins.
+;; When `rptr < 0`, `.sec5` points directly at `payload` immediately after `.text` (`>= 20 + 40 * nsec`).
+(def- mk-sec-edge-coff ((rsz i64) (rptr i64) (ch i64) (payload str)) -> str
+  (let* ((nsec 5)
+         (text-off (fx+ 20 (fx* nsec 40)))
+         (pay-off (fx+ text-off 4))
+         (sec-rptr (if (fx< rptr 0) pay-off rptr))
+         (sym-off (fx+ pay-off (len payload)))
+         (str-off (fx+ sym-off 18))
+         (tot (fx+ str-off 4))
+         ((s0 !strbuf) (strbuf-new tot))
+         ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s0 34404) nsec))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 0) sym-off) 1))
+         ((s3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s2 0) 0))
+         ((s4 !strbuf) (push-one-coff-sec s3 ".text" 4 text-off 0 0 1610612768))
+         ((s5 !strbuf) (push-one-coff-sec s4 ".rdata" 0 0 0 0 1073741888))
+         ((s6 !strbuf) (push-one-coff-sec s5 ".pdata" 0 0 0 0 1073741888))
+         ((s7 !strbuf) (push-one-coff-sec s6 ".xdata" 0 0 0 0 1073741888))
+         ((s8 !strbuf) (push-one-coff-sec s7 ".sec5" rsz sec-rptr 0 0 ch))
+         ((s9 !strbuf) (strbuf-push-str! (strbuf-push-u32! s8 3281031312) payload))
+         ((s10 !strbuf) (push-rep-b (strbuf-push-str! s9 "foo") 0 5))
+         ((s11 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u16!
+                          (strbuf-push-u16! (strbuf-push-u32! s10 0) 1) 32) 2) 0)))
+    (strbuf-to-str (strbuf-push-u32! s11 4))))
+
+;; Locate a decoded COFF section by exact name.
+(def- find-coff-sec ((secs (list cd/CoffDecSec)) (nm str)) -> (? cd/CoffDecSec)
+  (cond ((null secs) nil)
+        ((equal (cd/CoffDecSec-name (car secs)) nm) (car secs))
+        (t (find-coff-sec (cdr secs) nm))))
+
+;; True when `decode-x64-coff` rejects `bs` as overlapping COFF headers.
+(def- coff-err-hdr-ov? ((bs str)) -> bool
+  (match (cd/decode-x64-coff bs)
+    ((res/Err m) (fx>= (string-find m "overlapping section raw data (COFF headers)" 0) 0))
+    (_ nil)))
+
+;; True when `decode-x64-coff` decodes `.sec5` with exact data bytes `want`.
+(def- coff-sec5-data-eq? ((bs str) (want str)) -> bool
+  (match (cd/decode-x64-coff bs)
+    ((res/Ok o)
+     (if-some (sc (find-coff-sec (cd/coffdecobj-secs o) ".sec5"))
+       (and (fx= (len (cd/coffdecsec-data sc)) (len want))
+            (equal (cd/coffdecsec-data sc) want))
+       nil))
+    (_ nil)))
+
+;; Verify `decode-x64-coff` decodes uninitialized `.bss` sections (`PointerToRawData == 0`, `SizeOfRawData > 0`)
+;; with empty file-backed data, rejects header-overlapping raw sections, and enforces every `is-bss` sub-clause.
+(def- t-coff-bss-sections () -> bool
+  (let* ((ok-small (match (cd/decode-x64-coff (mk-bss-coff 16 nil nil))
+                     ((res/Ok o)
+                      (if-some (bs (find-coff-sec (cd/coffdecobj-secs o) ".bss"))
+                        (and (fx= (cd/coffdecsec-raw-sz bs) 16)
+                             (fx= (cd/coffdecsec-raw-ptr bs) 0)
+                             (fx= (len (cd/coffdecsec-data bs)) 0))
+                        nil))
+                     (_ nil)))
+         (ok-large (match (cd/decode-x64-coff (mk-bss-coff 4096 nil nil))
+                     ((res/Ok o)
+                      (if-some (bs (find-coff-sec (cd/coffdecobj-secs o) ".bss"))
+                        (and (fx= (cd/coffdecsec-raw-sz bs) 4096)
+                             (fx= (len (cd/coffdecsec-data bs)) 0))
+                        nil))
+                     (_ nil)))
+         (ok-two (match (cd/decode-x64-coff (mk-bss-coff 32 t nil))
+                   ((res/Ok o)
+                    (and (not (null (find-coff-sec (cd/coffdecobj-secs o) ".bss")))
+                         (not (null (find-coff-sec (cd/coffdecobj-secs o) ".bss$2")))))
+                   (_ nil)))
+         (ok-rel (match (cd/decode-x64-coff (mk-bss-coff 16 nil t))
+                   ((res/Err m) (fx>= (string-find m "relocation vaddr out of section bounds" 0) 0))
+                   (_ nil)))
+         ;; Non-.bss sections pointing into COFF file or section headers (`rptr == 0` or `rptr < 20 + 40*nsec`).
+         (ok-hdr0 (coff-err-hdr-ov? (mk-sec-edge-coff 16 0 3221225536 "")))
+         (ok-hdr20 (coff-err-hdr-ov? (mk-sec-edge-coff 4 20 3221225536 "")))
+         (ok-hdr216 (coff-err-hdr-ov? (mk-sec-edge-coff 4 216 3221225536 "")))
+         ;; `is-bss` sub-clause pins: (a) UNINIT with real `rptr`, (b) hybrid `0x80|0x40` & `0x80|0x20`, (c) `ch == 0`.
+         (ok-uninit-raw (coff-sec5-data-eq? (mk-sec-edge-coff 4 -1 3221225600 "ABCD") "ABCD"))
+         (ok-hyb-raw (coff-sec5-data-eq? (mk-sec-edge-coff 4 -1 3221225664 "WXYZ") "WXYZ"))
+         (ok-hyb-40-z (coff-err-hdr-ov? (mk-sec-edge-coff 16 0 3221225664 "")))
+         (ok-hyb-20-z (coff-err-hdr-ov? (mk-sec-edge-coff 16 0 3221225632 "")))
+         (ok-ch0-z (coff-err-hdr-ov? (mk-sec-edge-coff 16 0 0 ""))))
+    (and ok-small ok-large ok-two ok-rel ok-hdr0 ok-hdr20 ok-hdr216
+         ok-uninit-raw ok-hyb-raw ok-hyb-40-z ok-hyb-20-z ok-ch0-z)))
+
+;; Fail-closed negative & boundary test: `store-slot-raw` rejects read-only remat slab slots (`idx < 0`)
+;; while accepting stack spill (`idx = 0`) and register slots.
+(def- t-store-slot-remat-reject () -> bool !try
+  (let* ((r-neg1 (xa-try (lambda () (xfold/store-slot-raw (xenc/buf-new) (xra/make-locslot nil -65 (ir/TF32x4)) 0 256 32 t))))
+         (r-neg2 (xa-try (lambda () (xfold/store-slot-raw (xenc/buf-new) (xra/make-locslot nil -1 (ir/TF32)) 0 160 16 nil))))
+         (r-neg3 (xa-try (lambda () (xfold/store-slot-raw (xenc/buf-new) (xra/make-locslot nil -1 (ir/TI32)) 0 160 16 nil))))
+         (r-ok0 (xa-try (lambda () (xfold/store-slot-raw (xenc/buf-new) (xra/make-locslot nil 0 (ir/TF32)) 0 160 16 nil))))
+         (r-okr (xa-try (lambda () (xfold/store-slot-raw (xenc/buf-new) (xra/make-locslot t 0 (ir/TF32)) 1 160 16 nil)))))
+    (and (eq (at r-neg1 0) 'err) (s/contains (str (at r-neg1 1)) "read-only remat slot")
+         (eq (at r-neg2 0) 'err) (s/contains (str (at r-neg2 1)) "read-only remat slot")
+         (eq (at r-neg3 0) 'err) (s/contains (str (at r-neg3 1)) "read-only remat slot")
+         (eq (at r-ok0 0) 'ok)
+         (eq (at r-okr 0) 'ok))))
+
+;; Entry point: run positive audits, unwind walker, all negative mutants, bomb guards, and optional `lld-link` cross-link.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((r1 (if (t-positive-audits) 0 (progn (print-err "[FAIL] x64_coff_test: positive audits") 1)))
+         (r2 (if (t-unwind-walker) 0 (progn (print-err "[FAIL] x64_coff_test: software unwind walker") 1)))
+         (r3 (if (t-negative-mutants) 0 (progn (print-err "[FAIL] x64_coff_test: negative mutants") 1)))
+         (r3b (if (t-unwind-wrap-guard) 0 (progn (print-err "[FAIL] x64_coff_test: unwind 61-bit wrap guard") 1)))
+         (r3c (if (t-coff-bomb-guards) 0 (progn (print-err "[FAIL] x64_coff_test: COFF alloc/O(N^2) bomb guards") 1)))
+         (r3d (if (t-coff-audit-linear-guards) 0 (progn (print-err "[FAIL] x64_coff_test: COFF linear audit guards") 1)))
+         (r3e (if (t-coff-nonproc-be-cap) 0 (progn (print-err "[FAIL] x64_coff_test: COFF non-process back-edge cap") 1)))
+         (r3f (if (t-coff-bss-sections) 0 (progn (print-err "[FAIL] x64_coff_test: COFF .bss uninitialized section handling") 1)))
+         (r3g (if (t-store-slot-remat-reject) 0 (progn (print-err "[FAIL] x64_coff_test: store-slot-raw remat reject") 1)))
+         (r4 (t-optional-lld-link)))
+    (fx+ r1 (fx+ r2 (fx+ r3 (fx+ r3b (fx+ r3c (fx+ r3d (fx+ r3e (fx+ r3f (fx+ r3g r4)))))))))))

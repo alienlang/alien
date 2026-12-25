@@ -1,0 +1,468 @@
+;;; tests/ml_mobile/msl/rt_msl_cpu_emu.aln -- Pure-Alien strict IEEE-754 MSL CPU emulator conformance
+;;; suite (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5, 6.3, 8.4 and 10.2).
+;;; Drives tests/ml_mobile/msl_emu_bridge.cpp (which compiles the verbatim embedded MSL shader).
+
+(import rt_msl_common :as mc)
+(import rt_msl_cpu_emu_ops :as ops)
+
+(extern-c x-emu-probe "emu_probe_math" ((ctrl c-ptr) (in-u c-ptr) (out-u c-ptr) (pa c-ptr) (gx u32) (tx u32)) -> void)
+(extern-c x-emu-div "emu_f32_div" ((ua u32) (ub u32)) -> u32)
+(extern-c x-emu-sqrt "emu_f32_sqrt" ((ux u32)) -> u32)
+(extern-c x-emu-sqrt-exh "emu_sqrt_exhaustive" ((fail12 c-ptr)) -> u32)
+(extern-c x-emu-op "emu_dispatch_op" ((kind u32) (slab c-ptr) (wb c-ptr) (aux c-ptr) (a c-ptr)
+                                      (gx u32) (gy u32) (tx u32)) -> void)
+(extern-c x-emu-divs "emu_divergences" () -> u32)
+(extern-c x-emu-rst-divs "emu_reset_divergences" () -> void)
+
+;; Fill 256-byte mode 8 primitive probe pattern at pb.
+(def- fill-prims-buf ((pb int) (k i64)) -> i64 !ffi
+  (if (fx>= k 256)
+    (progn
+      (ffi-write-u8 pb 34 128) (ffi-write-u8 pb 35 255) (ffi-write-u8 pb 36 127) (ffi-write-u8 pb 37 1)
+      (ffi-write-u8 pb 18 255) (ffi-write-u8 pb 19 128) (ffi-write-u8 pb 20 2) (ffi-write-u8 pb 21 127)
+      (ffi-write-u8 pb 210 254) (ffi-write-u8 pb 211 129) (ffi-write-u8 pb 212 126) (ffi-write-u8 pb 213 0)
+      (ffi-write-u8 pb 214 3) (ffi-write-u8 pb 215 128) (ffi-write-u8 pb 216 255) (ffi-write-u8 pb 217 64)
+      0)
+    (progn
+      (ffi-write-u8 pb k (fxand (fx+ (fx* k 73) 19) 255))
+      (fill-prims-buf pb (fx+ k 1)))))
+
+;; Compute 4-byte dot sums (sd, ud, ss) for mode 8 primitives check.
+(def- chk-prims-dots ((pb int) (po int) (o0 i64) (o1 i64) (base i64) (j i64) (sd i64) (ud i64) (ss i64)) -> bool !ffi
+  (if (fx>= j 4)
+    (and (fx= (ffi-read-u32 po (fx* base 4)) (fxand sd 4294967295))
+         (fx= (ffi-read-u32 po (fx* (fx+ base 1) 4)) (fxand ud 4294967295))
+         (fx= (ffi-read-u32 po (fx* (fx+ base 2) 4)) (fxand ss 4294967295)))
+    (let* ((ub0 (ffi-read-u8 pb (fx+ o0 j)))
+           (wb0 (mc/s8-byte ub0))
+           (ab0 (mc/s8-byte (ffi-read-u8 pb (fx+ o1 j)))))
+      (chk-prims-dots pb po o0 o1 base (fx+ j 1) (fx+ sd (fx* wb0 ab0)) (fx+ ud (fx* ub0 ab0)) (fx+ ss wb0)))))
+
+;; Check contraction, subnormals, mode 6 (5-tuple), mode 7 (float_rt), and mode 8 (prims).
+(def- test-contraction-and-subnormals () -> i64 (!io !ffi)
+  (let* ((ctrl (mc/c-calloc 64))
+         (in-u (mc/c-calloc 32))
+         (out-u (mc/c-calloc 48))
+         (pa (mc/c-calloc 32))
+         (p5 (mc/c-calloc 96))
+         (rti (mc/c-calloc 128))
+         (rto (mc/c-calloc 128))
+         (pb (mc/c-calloc 256))
+         (po (mc/c-calloc 64)))
+    (ffi-write-i32 in-u 0 1065354240)
+    (ffi-write-i32 in-u 4 1065351168)
+    (ffi-write-i32 in-u 8 1065353216)
+    (mc/set-probe-args pa (mc/k-probe-contract) 3 0 0 0 0)
+    (x-emu-probe ctrl in-u out-u pa 1 1)
+    (let* ((ok-c (and (fx= (ffi-read-u32 out-u 0) 0)
+                      (fx= (mc/c-fmaf 1065354240 1065351168 3212836864) 2994733056)))
+           (_ (ffi-write-i32 in-u 0 536870912))
+           (_ (ffi-write-i32 in-u 4 528482304))
+           (_ (ffi-write-i32 in-u 8 1))
+           (_ (ffi-write-i32 in-u 12 2))
+           (_ (ffi-write-i32 in-u 16 8388609))
+           (_ (ffi-write-i32 in-u 20 8388608))
+           (_ (ffi-write-i32 in-u 24 1))
+           (_ (ffi-write-i32 in-u 28 1059760811))
+           (_ (mc/set-probe-args pa (mc/k-probe-subnormal) 8 0 0 0 0))
+           (_ (x-emu-probe ctrl in-u out-u pa 1 1))
+           (ok-s (and (fx= (ffi-read-u32 out-u 0) 4194304) (fx= (ffi-read-u32 out-u 4) 3)
+                      (fx= (ffi-read-u32 out-u 8) 1) (fx= (ffi-read-u32 out-u 12) 1)))
+           (_ (mc/c-probe-p5 p5))
+           (_ (mc/c-memset out-u 90 48))
+           (_ (mc/set-probe-args pa (mc/k-probe-ftz-params) 24 0 0 0 0))
+           (_ (x-emu-probe ctrl p5 out-u pa 1 32))
+           (ok-6 (and (fx= (ffi-read-u32 out-u 0) 8388608) (fx= (ffi-read-u32 out-u 4) 8388608)
+                      (fx= (ffi-read-u32 out-u 8) 8388608) (fx= (ffi-read-u32 out-u 12) 2151677952)
+                      (fx= (ffi-read-u32 out-u 16) 2147483649) (fx= (ffi-read-u32 out-u 20) 8388608)
+                      (fx= (ffi-read-u32 out-u 24) 8388608) (fx= (ffi-read-u32 out-u 28) 1065353216)
+                      (fx= (ffi-read-u32 out-u 32) 8388609) (fx= (ffi-read-u32 out-u 36) 2147483649)
+                      (fx= (ffi-read-u32 out-u 40) 1) (fx= (ffi-read-u32 out-u 44) 1)))
+           (_ (ffi-write-i32 rti 0 1))
+           (_ (ffi-write-i32 rti 4 2147483649))
+           (_ (ffi-write-i32 rti 8 4194304))
+           (_ (ffi-write-i32 rti 12 2155872255))
+           (_ (ffi-write-i32 rti 16 2147483648))
+           (_ (ffi-write-i32 rti 20 0))
+           (_ (mc/set-probe-args pa (mc/k-probe-float-rt) 6 0 0 0 0))
+           (_ (x-emu-probe ctrl rti rto pa 1 32))
+           (ok-7 (and (fx= (ffi-read-u32 rto 0) 1) (fx= (ffi-read-u32 rto 4) 2147483649)
+                      (fx= (ffi-read-u32 rto 8) 4194304) (fx= (ffi-read-u32 rto 12) 2155872255)
+                      (fx= (ffi-read-u32 rto 16) 2147483648) (fx= (ffi-read-u32 rto 20) 0)))
+           (_ (fill-prims-buf pb 0))
+           (_ (mc/set-probe-args pa (mc/k-probe-prims) 256 0 0 0 0))
+           (_ (x-emu-probe ctrl pb po pa 1 32))
+           (w0 (fxor (ffi-read-u16 pb 34) (fxshl (ffi-read-u16 pb 18) 16)))
+           (ok-8 (and (fx= (ffi-read-u32 po 0) w0) (fx= (ffi-read-u32 po 4) (ffi-read-u32 pb 34))
+                      (fx= (ffi-read-u32 po 8) (ffi-read-u32 pb 34)) (fx= (ffi-read-u32 po 12) (ffi-read-u32 pb 38))
+                      (chk-prims-dots pb po 34 18 4 0 0 0 0) (chk-prims-dots pb po 210 214 7 0 0 0 0))))
+      (mc/c-free ctrl)
+      (mc/c-free in-u)
+      (mc/c-free out-u)
+      (mc/c-free pa)
+      (mc/c-free p5)
+      (mc/c-free rti)
+      (mc/c-free rto)
+      (mc/c-free pb)
+      (mc/c-free po)
+      (if (and ok-c ok-s ok-6 ok-7 ok-8)
+        0
+        (progn (print-err "[FAIL] contraction/subnormal/probe6/7/8 failed") 1)))))
+
+;; Edge-case 24x24 exact division check.
+(def- chk-div-edge-mat ((ev (vec i64)) (i i64) (j i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= i (len ev)) 0)
+    ((fx>= j (len ev)) (chk-div-edge-mat ev (fx+ i 1) 0))
+    (t (let* ((a (at ev i)) (b (at ev j))
+              (rb (mc/c-div-strict a b)) (gb (x-emu-div a b)))
+         (if (mc/div-bits-match? gb rb)
+           (chk-div-edge-mat ev i (fx+ j 1))
+           (progn (print-err (cat "[FAIL] div edge " (cat (mc/hex32 a) (cat "/" (mc/hex32 b))))) 1))))))
+
+;; 200,000 random + subnormal-boundary exact division sweep; returns (rc . next-rng).
+(def- chk-div-rand-200k ((k i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+  (if (fx>= k 200000) (cons 0 rng)
+    (let* ((r1 (mc/xorshift32 rng)) (r2 (mc/xorshift32 r1))
+           (ua (if (fx= (fxand k 3) 0) (fxand r1 2164260863) r1))
+           (ub (if (fx= (fxand k 3) 0) (fxor 1056964608 (fxand r2 33554431)) r2))
+           (rb (mc/c-div-strict ua ub)) (gb (x-emu-div ua ub)))
+      (if (mc/div-bits-match? gb rb)
+        (chk-div-rand-200k (fx+ k 1) r2)
+        (progn (print-err (cat "[FAIL] div rand #" (str k))) (cons 1 r2))))))
+
+;; Verify 24x24 edge matrix, hard subnormal batch probe, and 200k random exact divisions.
+(def- test-div-exact ((rng i64)) -> (pair i64 i64) (!io !ffi)
+  (let* ((ev (vec 0 2147483648 1 2 3 8388607 8388608 8388609 1059760811 1065353215
+                  1065353216 1065353217 1065353219 1073741824 1077936128 2139095039
+                  2139095040 4286578688 2143289344 2147483649 3212836864 4194304 16777216 2130706431))
+         (f0 (chk-div-edge-mat ev 0 0)))
+    (if (not (fx= f0 0)) (cons f0 rng)
+      (let ((ctrl (mc/c-calloc 64)) (pairs (mc/c-calloc 16)) (ou (mc/c-calloc 8)) (pa (mc/c-calloc 32)))
+        (ffi-write-i32 pairs 0 1) (ffi-write-i32 pairs 4 1059760811)
+        (ffi-write-i32 pairs 8 1) (ffi-write-i32 pairs 12 1065353217)
+        (mc/set-probe-args pa (mc/k-probe-div-batch) 2 0 0 0 0)
+        (x-emu-probe ctrl pairs ou pa 1 32)
+        (let ((ok-b (fx= (ffi-read-u32 ou 0) 1)))
+          (mc/c-free ctrl) (mc/c-free pairs) (mc/c-free ou) (mc/c-free pa)
+          (if ok-b (chk-div-rand-200k 0 rng)
+            (progn (print-err "[FAIL] div hard subnormal batch failed") (cons 1 rng))))))))
+
+;; 2,000,000-point fast sqrt sweep; returns (rc . next-rng).
+(def- chk-sqrt-fast-2m ((k i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+  (if (fx>= k 2000000) (cons 0 rng)
+    (let* ((p (cond ((fx< k 65536) (cons k rng))
+                    ((fx< k 131072) (cons (fx+ 8323072 (fx- k 65536)) rng))
+                    (t (let ((nr (mc/xorshift32 rng))) (cons nr nr)))))
+           (ux (car p)))
+      (if (fx= (x-emu-sqrt ux) (mc/c-sqrt-f32 ux))
+        (chk-sqrt-fast-2m (fx+ k 1) (cdr p))
+        (progn (print-err (cat "[FAIL] sqrt fast x=" (mc/hex32 ux))) (cons 1 (cdr p)))))))
+
+;; Check 128-element SQRT_RANGE probe output.
+(def- chk-sqrt-range ((ou int) (base i64) (i i64)) -> i64 !ffi
+  (cond
+    ((fx>= i 128) 0)
+    ((fx= (ffi-read-u32 ou (fx* i 4)) (mc/c-sqrt-f32 (fx+ base i)))
+     (chk-sqrt-range ou base (fx+ i 1)))
+    (t 1)))
+
+;; Verify 2^32 exhaustive (--full) or 2M fast (--fast) exact sqrt + SQRT_RANGE probe.
+(def- test-sqrt-exact ((full bool) (rng i64)) -> (pair i64 i64) (!io !ffi)
+  (let* ((r1 (if full
+               (let* ((f12 (mc/c-calloc 12)) (rc (x-emu-sqrt-exh f12)))
+                 (if (not (fx= rc 0))
+                   (print-err (cat "[FAIL] sqrt exhaustive x=" (mc/hex32 (ffi-read-u32 f12 0))))
+                   nil)
+                 (mc/c-free f12)
+                 (cons rc rng))
+               (chk-sqrt-fast-2m 0 rng))))
+    (if (not (fx= (car r1) 0)) r1
+      (let ((ctrl (mc/c-calloc 64)) (dum (mc/c-calloc 16)) (ou (mc/c-calloc 512)) (pa (mc/c-calloc 32)))
+        (mc/set-probe-args pa (mc/k-probe-sqrt-range) 128 1065353152 0 0 0)
+        (x-emu-probe ctrl dum ou pa 2 64)
+        (let ((ok (fx= (chk-sqrt-range ou 1065353152 0) 0)))
+          (mc/c-free ctrl) (mc/c-free dum) (mc/c-free ou) (mc/c-free pa)
+          (if ok r1 (progn (print-err "[FAIL] sqrt range mismatch") (cons 1 (cdr r1)))))))))
+
+;; Fill 517 descending argmax logits at slab+256.
+(def- fill-argmax-lg ((slab int) (i i64)) -> i64 !ffi
+  (if (fx>= i 517) 0
+    (progn
+      (ffi-write-f32 slab (fx+ 256 (fx* i 4)) (f64- -10.0 (f64* (f64 i) 0.01)))
+      (fill-argmax-lg slab (fx+ i 1)))))
+
+;; Fill 64 floats at slab+1024 with 42.0f.
+(def- fill-42 ((slab int) (i i64)) -> i64 !ffi
+  (if (fx>= i 64) 0
+    (progn (ffi-write-f32 slab (fx+ 1024 (fx* i 4)) 42.0) (fill-42 slab (fx+ i 1)))))
+
+;; Verify all 64 floats at slab+1024 remain 42.0f.
+(def- chk-42 ((slab int) (i i64)) -> bool !ffi
+  (cond ((fx>= i 64) t)
+        ((fx= (ffi-read-u32 slab (fx+ 1024 (fx* i 4))) (f64->f32-bits 42.0)) (chk-42 slab (fx+ i 1)))
+        (t nil)))
+
+;; Fill Q8_0-KV non-finite race test buffers (4 positions x 2 blocks).
+(def- fill-h1-kv ((aslab int) (p i64) (b i64)) -> i64 !ffi
+  (cond
+    ((fx>= p 4) 0)
+    ((fx>= b 2) (fill-h1-kv aslab (fx+ p 1) 0))
+    (t (let ((blk (ffi-ptr-add aslab (fx+ 4096 (fx+ (fx* p 68) (fx* b 34))))))
+         (ffi-write-u16 blk 0 (mc/c-f32-to-f16 (f64->f32-bits 1000.0)))
+         (mc/c-memset (ffi-ptr-add blk 2) 100 32)
+         (fill-h1-kv aslab p (fx+ b 1))))))
+
+;; Run 20 rounds of Opus H1 Q8_0-KV ATTN non-finite score race check.
+(def- chk-h1-race ((aslab int) (oa int) (iter i64)) -> i64 !ffi
+  (if (fx>= iter 20) 0
+    (progn
+      (mc/c-memset aslab 0 64)
+      (x-emu-op (mc/k-disp-attn) aslab aslab aslab oa 1 1 128)
+      (if (and (fx= (ffi-read-u32 aslab 0) (mc/k-err-nonfinite)) (fx= (x-emu-divs) 0))
+        (chk-h1-race aslab oa (fx+ iter 1))
+        1))))
+
+;; Verify argmax tie-breaking, NaN fault, multi-TG fault propagation, divergence canary, and Opus H1 race.
+(def- test-argmax-and-fault-ordering () -> i64 (!io !ffi)
+  (let* ((slab (mc/c-calloc 8192))
+         (oa (mc/c-calloc 144))
+         (pa (mc/c-calloc 32))
+         (din (mc/c-calloc 16))
+         (pout (mc/c-calloc 512))
+         (aslab (mc/c-calloc 16384)))
+    (fill-argmax-lg slab 0)
+    (ffi-write-f32 slab (fx+ 256 (fx* 300 4)) -1.5)
+    (ffi-write-f32 slab (fx+ 256 (fx* 123 4)) -1.5)
+    (mc/zero-op-args oa)
+    (mc/oa-set-u64 oa 8 256)
+    (mc/oa-set-u32 oa 108 517)
+    (x-emu-op (mc/k-disp-argmax) slab slab slab oa 1 1 256)
+    (let* ((ok1 (and (fx= (ffi-read-u32 slab 0) 0) (fx= (ffi-read-u32 slab 4) 123)))
+           (_ (mc/c-memset slab 0 64))
+           (_ (ffi-write-i32 slab (fx+ 256 (fx* 411 4)) 2143289345))
+           (_ (x-emu-op (mc/k-disp-argmax) slab slab slab oa 1 1 256))
+           (ok2 (fx= (ffi-read-u32 slab 0) (mc/k-err-nonfinite)))
+           (_ (mc/c-memset slab 0 8192))
+           (_ (mc/set-probe-args pa (mc/k-probe-fault) 128 0 0 4294967294 (mc/k-err-range)))
+           (_ (x-emu-probe slab din pout pa 2 64))
+           (_ (fill-42 slab 0))
+           (_ (mc/zero-op-args oa))
+           (_ (mc/oa-set-u64 oa 8 256))
+           (_ (mc/oa-set-u64 oa 16 512))
+           (_ (mc/oa-set-u64 oa 24 1024))
+           (_ (mc/oa-set-u32 oa 80 256))
+           (_ (mc/oa-set-u32 oa 84 256))
+           (_ (mc/oa-set-u32 oa 88 256))
+           (_ (mc/oa-set-u32 oa 92 (mc/k-op-add)))
+           (_ (mc/oa-set-u32 oa 100 1))
+           (_ (mc/oa-set-u32 oa 108 64))
+           (_ (x-emu-op (mc/k-disp-elem) slab slab slab oa 1 1 64))
+           (ok3 (and (fx= (ffi-read-u32 slab 0) (mc/k-err-range)) (fx= (x-emu-divs) 0) (chk-42 slab 0)))
+           (bdiv (x-emu-divs))
+           (_ (x-emu-op (mc/k-disp-div-canary) slab slab slab oa 1 1 32))
+           (ok4 (not (fx= (x-emu-divs) bdiv)))
+           (_ (x-emu-rst-divs))
+           (_ (fill-f32-const aslab 256 10.0 0 64))
+           (_ (fill-h1-kv aslab 0 0))
+           (_ (mc/zero-op-args oa))
+           (_ (mc/oa-set-u64 oa 8 256))
+           (_ (mc/oa-set-u64 oa 24 1024))
+           (_ (mc/oa-set-u64 oa 56 4096))
+           (_ (mc/oa-set-u64 oa 64 1024))
+           (_ (mc/oa-set-u64 oa 72 1024))
+           (_ (mc/oa-set-u32 oa 80 256))
+           (_ (mc/oa-set-u32 oa 88 256))
+           (_ (mc/oa-set-u32 oa 92 (mc/k-op-attn)))
+           (_ (mc/oa-set-u32 oa 100 1))
+           (_ (mc/oa-set-u32 oa 104 3))
+           (_ (mc/oa-set-u32 oa 108 1))
+           (_ (mc/oa-set-u32 oa 112 1))
+           (_ (mc/oa-set-u32 oa 116 64))
+           (_ (mc/oa-set-u32 oa 120 (mc/k-dt-q8-0)))
+           (_ (mc/oa-set-u32 oa 128 68))
+           (_ (mc/oa-set-f32-bits oa (f64->f32-bits 3.0e38)))
+           (ok5 (fx= (chk-h1-race aslab oa 0) 0)))
+      (mc/c-free slab)
+      (mc/c-free oa)
+      (mc/c-free pa)
+      (mc/c-free din)
+      (mc/c-free pout)
+      (mc/c-free aslab)
+      (if (and ok1 ok2 ok3 ok4 ok5)
+        0
+        (progn (print-err "[FAIL] argmax/fault/divergence/H1 check failed") 1)))))
+
+;; Fill n floats at dst+off with constant val.
+(def- fill-f32-const ((dst int) (off i64) (val f64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-f32 dst (fx+ off (fx* i 4)) val) (fill-f32-const dst off val (fx+ i 1) n))))
+
+;; Fill 128 cos/sin entries for synthetic step E2E.
+(def- fill-step-cs ((ct int) (st int) (i i64)) -> i64 !ffi
+  (if (fx>= i 128) 0
+    (let ((ang (f64->f32-bits (f32-round (f64* (f64 i) (f32-bits->f64 (f64->f32-bits 0.1)))))))
+      (ffi-write-i32 ct (fx* i 4) (mc/c-cos-f32 ang))
+      (ffi-write-i32 st (fx* i 4) (mc/c-sin-f32 ang))
+      (fill-step-cs ct st (fx+ i 1)))))
+
+;; Find argmax index across vocab=32 binary32 logits at slab+14336.
+(def- find-best-logit ((slab int) (i i64) (best-i i64) (best-v f64)) -> i64 !ffi
+  (if (fx>= i 32) best-i
+    (let ((v (f32-bits->f64 (ffi-read-u32 slab (fx+ 14336 (fx* i 4))))))
+      (if (f64> v best-v) (find-best-logit slab (fx+ i 1) i v) (find-best-logit slab (fx+ i 1) best-i best-v)))))
+
+;; Run one step (prefill n=4 or decode n=1) of mini 1-layer Transformer E2E.
+(def- run-step-one ((slab int) (wspan int) (aux int) (oa int) (toks (vec i64)) (pos i64) (n i64)) -> i64 !ffi
+  (mc/c-memset slab 0 64)
+  (write-step-toks slab toks pos 0 n)
+  (mc/zero-op-args oa) (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 512)
+  (mc/oa-set-u32 oa 80 4) (mc/oa-set-u32 oa 88 256) (mc/oa-set-u32 oa 92 (mc/k-op-embed))
+  (mc/oa-set-u32 oa 100 n) (mc/oa-set-u32 oa 108 64) (mc/oa-set-u32 oa 112 32) (mc/oa-set-u32 oa 120 (mc/k-dt-q8-0))
+  (x-emu-op (mc/k-disp-embed) slab wspan aux oa n 1 64)
+  (mc/zero-op-args oa) (mc/oa-set-u64 oa 8 512) (mc/oa-set-u64 oa 24 2048) (mc/oa-set-u64 oa 32 4096)
+  (mc/oa-set-u32 oa 80 256) (mc/oa-set-u32 oa 88 72) (mc/oa-set-u32 oa 92 (mc/k-op-rmsnorm))
+  (mc/oa-set-u32 oa 96 (mc/k-opf-a8-32)) (mc/oa-set-u32 oa 100 n) (mc/oa-set-u32 oa 108 64)
+  (mc/oa-set-f32-bits oa (f64->f32-bits 1.0e-5))
+  (x-emu-op (mc/k-disp-norm) slab wspan aux oa n 1 64)
+  (mc/zero-op-args oa) (mc/oa-set-u64 oa 8 2048) (mc/oa-set-u64 oa 24 4096)
+  (mc/oa-set-u64 oa 32 8192) (mc/oa-set-u64 oa 40 16384)
+  (mc/oa-set-u32 oa 80 72) (mc/oa-set-u32 oa 88 768) (mc/oa-set-u32 oa 92 (mc/k-op-matmul))
+  (mc/oa-set-u32 oa 100 n) (mc/oa-set-u32 oa 108 64) (mc/oa-set-u32 oa 112 192)
+  (mc/oa-set-u32 oa 120 (mc/k-dt-q4-0)) (mc/oa-set-u32 oa 124 (mc/k-ly-i4))
+  (if (fx= n 1) (x-emu-op (mc/k-disp-mm-decode) slab wspan aux oa 12 1 128)
+    (x-emu-op (mc/k-disp-mm-prefill) slab wspan aux oa 6 1 128))
+  (mc/zero-op-args oa) (mc/oa-set-u64 oa 8 4096) (mc/oa-set-u64 oa 24 4096) (mc/oa-set-u64 oa 32 4608)
+  (mc/oa-set-u32 oa 80 768) (mc/oa-set-u32 oa 88 768) (mc/oa-set-u32 oa 92 (mc/k-op-rope))
+  (mc/oa-set-u32 oa 100 n) (mc/oa-set-u32 oa 104 pos) (mc/oa-set-u32 oa 108 2)
+  (mc/oa-set-u32 oa 112 2) (mc/oa-set-u32 oa 116 32) (mc/oa-set-u32 oa 124 (mc/k-rope-normal))
+  (x-emu-op (mc/k-disp-rope) slab wspan aux oa n 1 64)
+  (run-step-tail slab wspan aux oa pos n))
+
+;; Write n token IDs from toks[pos..pos+n) into slab+256.
+(def- write-step-toks ((slab int) (toks (vec i64)) (pos i64) (r i64) (n i64)) -> i64 !ffi
+  (if (fx>= r n) 0
+    (progn (ffi-write-i32 slab (fx+ 256 (fx* r 4)) (at toks (fx+ pos r)))
+           (write-step-toks slab toks pos (fx+ r 1) n))))
+
+;; Complete KV_WRITE -> ATTN -> QUANT_A8 -> O -> ADD -> LOGITS -> ARGMAX for one E2E step.
+(def- run-step-tail ((slab int) (wspan int) (aux int) (oa int) (pos i64) (n i64)) -> i64 !ffi
+  (mc/zero-op-args oa) (mc/oa-set-u64 oa 8 4352) (mc/oa-set-u64 oa 16 4608)
+  (mc/oa-set-u64 oa 32 4608) (mc/oa-set-u64 oa 56 32768) (mc/oa-set-u64 oa 64 1024) (mc/oa-set-u64 oa 72 512)
+  (mc/oa-set-u32 oa 80 768) (mc/oa-set-u32 oa 84 768) (mc/oa-set-u32 oa 92 (mc/k-op-kv-write))
+  (mc/oa-set-u32 oa 96 (mc/k-opf-fused-rope)) (mc/oa-set-u32 oa 100 n) (mc/oa-set-u32 oa 104 pos)
+  (mc/oa-set-u32 oa 108 2) (mc/oa-set-u32 oa 112 2) (mc/oa-set-u32 oa 116 32)
+  (mc/oa-set-u32 oa 120 (mc/k-dt-f16)) (mc/oa-set-u32 oa 124 (mc/k-rope-normal)) (mc/oa-set-u32 oa 128 64)
+  (x-emu-op (mc/k-disp-kv-write) slab wspan aux oa (fx* n 2) 1 64)
+  (mc/zero-op-args oa) (mc/oa-set-u64 oa 8 4096) (mc/oa-set-u64 oa 24 8192)
+  (mc/oa-set-u64 oa 56 32768) (mc/oa-set-u64 oa 64 1024) (mc/oa-set-u64 oa 72 512)
+  (mc/oa-set-u32 oa 80 768) (mc/oa-set-u32 oa 88 256) (mc/oa-set-u32 oa 92 (mc/k-op-attn))
+  (mc/oa-set-u32 oa 100 n) (mc/oa-set-u32 oa 104 pos) (mc/oa-set-u32 oa 108 2) (mc/oa-set-u32 oa 112 2)
+  (mc/oa-set-u32 oa 116 32) (mc/oa-set-u32 oa 120 (mc/k-dt-f16)) (mc/oa-set-u32 oa 128 64)
+  (mc/oa-set-f32-bits oa (f64->f32-bits 0.176776695))
+  (x-emu-op (mc/k-disp-attn) slab wspan aux oa (fx* n 2) 1 128)
+  (mc/zero-op-args oa) (mc/oa-set-u64 oa 8 8192) (mc/oa-set-u64 oa 24 12288)
+  (mc/oa-set-u32 oa 80 256) (mc/oa-set-u32 oa 88 72) (mc/oa-set-u32 oa 92 (mc/k-op-quant-a8))
+  (mc/oa-set-u32 oa 96 (mc/k-opf-a8-32)) (mc/oa-set-u32 oa 100 n) (mc/oa-set-u32 oa 108 64)
+  (x-emu-op (mc/k-disp-quant-a8) slab wspan aux oa n 1 64)
+  (mc/zero-op-args oa) (mc/oa-set-u64 oa 8 12288) (mc/oa-set-u64 oa 24 10240)
+  (mc/oa-set-u64 oa 32 24576) (mc/oa-set-u64 oa 40 32768)
+  (mc/oa-set-u32 oa 80 72) (mc/oa-set-u32 oa 88 256) (mc/oa-set-u32 oa 92 (mc/k-op-matmul))
+  (mc/oa-set-u32 oa 100 n) (mc/oa-set-u32 oa 108 64) (mc/oa-set-u32 oa 112 64)
+  (mc/oa-set-u32 oa 120 (mc/k-dt-q4-0)) (mc/oa-set-u32 oa 124 (mc/k-ly-i4))
+  (if (fx= n 1) (x-emu-op (mc/k-disp-mm-decode) slab wspan aux oa 4 1 128)
+    (x-emu-op (mc/k-disp-mm-prefill) slab wspan aux oa 2 1 128))
+  (mc/zero-op-args oa) (mc/oa-set-u64 oa 8 512) (mc/oa-set-u64 oa 16 10240) (mc/oa-set-u64 oa 24 512)
+  (mc/oa-set-u32 oa 80 256) (mc/oa-set-u32 oa 84 256) (mc/oa-set-u32 oa 88 256)
+  (mc/oa-set-u32 oa 92 (mc/k-op-add)) (mc/oa-set-u32 oa 100 n) (mc/oa-set-u32 oa 108 64)
+  (x-emu-op (mc/k-disp-elem) slab wspan aux oa n 1 64)
+  (mc/zero-op-args oa) (mc/oa-set-u64 oa 8 (fx+ 512 (fx* (fx- n 1) 256))) (mc/oa-set-u64 oa 24 12288)
+  (mc/oa-set-u32 oa 80 256) (mc/oa-set-u32 oa 88 72) (mc/oa-set-u32 oa 92 (mc/k-op-quant-a8))
+  (mc/oa-set-u32 oa 96 (mc/k-opf-a8-32)) (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 108 64)
+  (x-emu-op (mc/k-disp-quant-a8) slab wspan aux oa 1 1 64)
+  (mc/zero-op-args oa) (mc/oa-set-u64 oa 8 12288) (mc/oa-set-u64 oa 24 14336)
+  (mc/oa-set-u32 oa 80 72) (mc/oa-set-u32 oa 88 128) (mc/oa-set-u32 oa 92 (mc/k-op-logits))
+  (mc/oa-set-u32 oa 96 (mc/k-mtl-check-finite)) (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 108 64)
+  (mc/oa-set-u32 oa 112 32) (mc/oa-set-u32 oa 120 (mc/k-dt-q8-0))
+  (x-emu-op (mc/k-disp-mm-decode) slab wspan aux oa 2 1 128)
+  (mc/zero-op-args oa) (mc/oa-set-u64 oa 8 14336) (mc/oa-set-u32 oa 108 32)
+  (x-emu-op (mc/k-disp-argmax) slab wspan aux oa 1 1 256)
+  (let ((best (find-best-logit slab 1 0 (f32-bits->f64 (ffi-read-u32 slab 14336)))))
+    (if (and (fx= (ffi-read-u32 slab 0) 0) (fx= (ffi-read-u32 slab 4) best)) 0 1)))
+
+;; Synthetic 1-layer Transformer STEP E2E (prefill n=4 + append n=1).
+(def- test-synthetic-step-e2e ((rng i64)) -> i64 (!io !ffi)
+  (let* ((fe (mc/fill-rand-blocks 32 64 (mc/k-dt-q8-0) rng))
+         (fq (mc/fill-rand-blocks 192 64 (mc/k-dt-q4-0) (mc/RandBuf-rng fe)))
+         (fo (mc/fill-rand-blocks 64 64 (mc/k-dt-q4-0) (mc/RandBuf-rng fq)))
+         (pq (mc/pack-interleaved (mc/RandBuf-ptr fq) 192 64 (mc/k-dt-q4-0) (mc/k-ly-i4)))
+         (po (mc/pack-interleaved (mc/RandBuf-ptr fo) 64 64 (mc/k-dt-q4-0) (mc/k-ly-i4)))
+         (slab (mc/c-calloc 65536)) (wspan (mc/c-calloc 65536)) (aux (mc/c-calloc 4096))
+         (oa (mc/c-calloc 144)) (toks (vec 3 11 7 29 5)))
+    (mc/c-memcpy wspan (mc/RandBuf-ptr fe) (mc/RandBuf-sz fe))
+    (fill-f32-const wspan 4096 1.0 0 64)
+    (fill-step-cs (ffi-ptr-add wspan 4608) aux 0)
+    (mc/c-memcpy (ffi-ptr-add wspan 8192) (mc/PackedBuf-wq pq) (mc/PackedBuf-wq-len pq))
+    (mc/c-memcpy (ffi-ptr-add wspan 16384) (mc/PackedBuf-ws pq) (mc/PackedBuf-ws-len pq))
+    (mc/c-memcpy (ffi-ptr-add wspan 24576) (mc/PackedBuf-wq po) (mc/PackedBuf-wq-len po))
+    (mc/c-memcpy (ffi-ptr-add wspan 32768) (mc/PackedBuf-ws po) (mc/PackedBuf-ws-len po))
+    (let* ((f0 (run-step-one slab wspan aux oa toks 0 4))
+           (f1 (if (fx= f0 0) (run-step-one slab wspan aux oa toks 4 1) f0)))
+      (mc/c-free (mc/RandBuf-ptr fe)) (mc/c-free (mc/RandBuf-ptr fq)) (mc/c-free (mc/RandBuf-ptr fo))
+      (mc/c-free (mc/PackedBuf-wq pq)) (mc/c-free (mc/PackedBuf-ws pq))
+      (mc/c-free (mc/PackedBuf-wq po)) (mc/c-free (mc/PackedBuf-ws po))
+      (mc/c-free slab) (mc/c-free wspan) (mc/c-free aux) (mc/c-free oa)
+      (if (fx= f1 0) 0 (progn (print-err "[FAIL] synthetic step e2e failed") 1)))))
+
+;; Entrypoint: run all 11 strict IEEE-754 MSL emulator conformance suites.
+;; Valgrind smoke subset: contraction/subnormal probes plus argmax and malformed-op fault ordering (Memcheck
+;; observes every allocation, threadgroup launch, and rejected malformed dispatch).
+(def- run-smoke () -> i64 (!io !ffi)
+  (cond
+    ((not (fx= (test-contraction-and-subnormals) 0)) 1)
+    ((not (fx= (test-argmax-and-fault-ordering) 0)) 1)
+    ((not (fx= (x-emu-divs) 0)) (print-err (cat "[FAIL] unexpected barrier divergence count=" (str (x-emu-divs)))) 1)
+    (t (print "AMPK_MSL_CPU_EMU_SMOKE_PASSED (contraction+subnormal+argmax+fault)") 0)))
+
+;; Entrypoint: [--fast|--full|--smoke]; any other argument is malformed input (usage, exit 2).
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((argv (sys-argv))
+         (a1 (if (fx> (len argv) 1) (at argv 1) "--fast"))
+         (full (equal a1 "--full")))
+    (cond
+      ((or (fx> (len argv) 2) (not (or full (equal a1 "--fast") (equal a1 "--smoke"))))
+       (print-err "usage: msl_cpu_emu [--fast|--full|--smoke]") 2)
+      ((equal a1 "--smoke") (run-smoke))
+      (t (run-emu-suite full)))))
+
+;; Full strict-emulator conformance suite (fast or exhaustive sqrt sweep).
+(def- run-emu-suite ((full bool)) -> i64 (!io !ffi)
+  (progn
+    (if (not (fx= (test-contraction-and-subnormals) 0)) 1
+      (let ((r1 (test-div-exact 305419896)))
+        (if (not (fx= (car r1) 0)) 1
+          (let ((r2 (test-sqrt-exact full (cdr r1))))
+            (if (not (fx= (car r2) 0)) 1
+              (let ((r3 (ops/test-exact-embed-and-norm (cdr r2))))
+                (if (not (fx= (car r3) 0)) 1
+                  (let ((r4 (ops/test-exact-elem-and-rope (cdr r3))))
+                    (if (not (fx= (car r4) 0)) 1
+                      (let ((r5 (ops/test-exact-kv-and-attn (cdr r4))))
+                        (if (not (fx= (car r5) 0)) 1
+                          (let ((r6 (ops/test-attn-wide-and-subnorm (cdr r5))))
+                            (if (not (fx= (car r6) 0)) 1
+                              (let ((r7 (ops/test-bounded-matmul (cdr r6))))
+                                (cond
+                                  ((not (fx= (car r7) 0)) 1)
+                                  ((not (fx= (ops/test-adversarial-bounds) 0)) 1)
+                                  ((not (fx= (test-argmax-and-fault-ordering) 0)) 1)
+                                  ((not (fx= (test-synthetic-step-e2e (cdr r7)) 0)) 1)
+                                  ((not (fx= (x-emu-divs) 0))
+                                   (print-err (cat "[FAIL] unexpected barrier divergence count=" (str (x-emu-divs)))) 1)
+                                  (t
+                                   (print (cat "AMPK_MSL_CPU_EMU_PASSED ("
+                                               (cat (if full "full" "fast")
+                                                    (cat ": contraction+subnormal+div200k+sqrt("
+                                                         (cat (if full "exhaustive_2^32" "2M_fast")
+                                                              ")+embed+norm+elem+rope+kv+attn+matmul+adv+argmax+fault+step_e2e)")))))
+                                   0))))))))))))))))))

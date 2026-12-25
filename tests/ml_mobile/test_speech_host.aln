@@ -163,7 +163,7 @@
            (fx= (find-c-hdr-const s2 (s/split-lines s2) "AMPK_OK") -1)
            (fx= (find-c-hdr-const s3 (s/split-lines s3) "AMPK_OK") 77))))
 
-  ;; Pin ext/ml_mobile/ampk.h & ampk_speech_abi.h constants against tests/ml_mobile/rt_speech_e2e.aln.
+  ;; Pin ext/ml_mobile/ampk.h & ampk_speech_abi.h constants against tests/ml_mobile/runtime/rt_speech_e2e.aln.
   (def check-speech-header-constants ((rt-sp str)) -> i64 (!io !fs-ro)
     (let* ((htxt (strip-c-comments (read-file "ext/ml_mobile/ampk.h")))
            (stxt (strip-c-comments (read-file "ext/ml_mobile/ampk_speech_abi.h")))

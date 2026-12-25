@@ -36,7 +36,7 @@
       (b/s-read "backendSrc" (sh/path-join dist "backend_default.aln") "utf8")
       (b/s-read "modelDefaultSrc" (sh/path-join dist "model_default.aln") "utf8")
       (b/s-read "manifest" (sh/path-join dist "packs/manifest.json") "json")
-      (b/s-read "sealedBytes" (sh/path-join root "tests/web/alienpic_ml_sealed_test.alndw") "bin")
+      (b/s-read "sealedBytes" (sh/path-join root "tests/web/alienpic_data/alienpic_ml_sealed_test.alndw") "bin")
       (b/s-read "whWasmBin" (sh/path-join dist "alienpic_warehouse.wasm") "bin")
       (b/s-read "llmWasmBin" (sh/path-join dist "alienpic_llm.wasm") "bin")
       (b/s-let "packBytes" (b/jmap nil))

@@ -24,7 +24,7 @@
   (list (cons "jni-shim" (list "examples/ml_mobile/android/ampk_jni.c"))
         (cons "jni-native" (list "lib/ml_mobile/jni_native.aln"))
         (cons "jni-test" (list "tests/ml_mobile/ampk_jni_test.c"))
-        (cons "rt-jni" (list "tests/ml_mobile/rt_jni_test.aln"))
+        (cons "rt-jni" (list "tests/ml_mobile/runtime/rt_jni_test.aln"))
         (cons "mock-jni" (list "tests/ml_mobile/mock_jni/jni.h"))
         (cons "bench-drv" (list "bench/ml_mobile/ampk_bench_driver.c"))
         (cons "bench-ao" (list "bench/ml_mobile/ampk_adapter_only.aln"))
@@ -223,7 +223,7 @@
              (progn (print-err (cat "[FAIL] mobile jni constants: rt_jni_test.aln missing " needle)) 1))
            (check-jni-aln-consts txt (cdr xs))))))
 
-;; Pin C header constants in ext/ml_mobile/ampk.h and host FE_INVALID against tests/ml_mobile/rt_jni_test.aln.
+;; Pin C header constants in ext/ml_mobile/ampk.h and host FE_INVALID against tests/ml_mobile/runtime/rt_jni_test.aln.
 (def- check-jni-header-constants () -> i64 (!io !fs-ro)
   (let* ((hdr (read-file "ext/ml_mobile/ampk.h"))
          (aln (read-file (input-of "rt-jni")))

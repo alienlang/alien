@@ -1,0 +1,1431 @@
+;;; tests/audio_rt/compiler/x64_audit_test.aln -- fail-closed sections 6.5 & 6.6 decoded object auditor test suite
+;;; for direct x86-64 AVX2/FMA objects and baseline SSE2 dispatcher/wrapper/combined modes
+;;; (docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md sections 2.1, 2.3, and 2.4).
+;;; Pure (--caps none --strict-types); prints 0 on pass.
+
+(import result :as res)
+(import audio_rt.ir :as ir)
+(import audio_rt.eval :as ev)
+(import audio_rt.layout :as lay)
+(import audio_rt.sched :as sc)
+(import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.kernels_w2 :as kw2)
+(import audio_rt.kernels_w4 :as kw4)
+(import audio_rt.x64_enc :as enc)
+(import audio_rt.x64_dec :as dec)
+(import audio_rt.x64_obj_elf :as oe)
+(import audio_rt.x64_obj_dec :as od)
+(import audio_rt.emit_x64 :as ex64)
+(import audio_rt.emit_x64_rt :as rt)
+(import audio_rt.emit_x64_vec :as vec)
+(import audio_rt.x64_audit :as au)
+
+;; Replace byte range `[off, off + len(patch))` in `bs` with `patch`.
+(def- patch-bytes ((bs str) (off i64) (patch str)) -> str
+  (cat (sub bs 0 off) (cat patch (sub bs (fx+ off (len patch)) (len bs)))))
+
+;; Build raw byte string from list of bytes `0..255`.
+(def- mk-bs ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (mk-bs (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Build `n` `0x90` NOP bytes.
+(def- nops ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (nops (fx- n 1) (strbuf-push-byte! sb 144))))
+
+;; Find symbol by exact name in `DecObj`.
+(def- find-sym ((syms (list od/DecSym)) (nm str)) -> (? od/DecSym)
+  (cond ((null syms) nil) ((equal (od/decsym-name (car syms)) nm) (car syms)) (t (find-sym (cdr syms) nm))))
+
+;; Decode symbol `s`'s `[st_value, st_value + st_size)` span of `text` in `mode`, or nil when decoding fails.
+(def- sym-insns ((text str) (s od/DecSym) (mode i64)) -> (list dec/DecInsn)
+  (match (dec/decode-span text (od/decsym-val s) (fx+ (od/decsym-val s) (od/decsym-size s)) mode) ((res/Ok xs) xs) (_ nil)))
+
+;; Find section by exact name in `DecObj`.
+(def- find-sec ((secs (list od/DecSec)) (nm str)) -> (? od/DecSec)
+  (cond ((null secs) nil) ((equal (od/decsec-name (car secs)) nm) (car secs)) (t (find-sec (cdr secs) nm))))
+
+;; Find first instruction matching predicate `pred` inside `insns`, returning its byte offset or `-1`.
+(def- find-insn-off ((insns (list dec/DecInsn)) (pred (fn (dec/DecInsn) bool))) -> i64
+  (cond
+    ((null insns) -1)
+    ((funcall pred (car insns)) (dec/decinsn-off (car insns)))
+    (t (find-insn-off (cdr insns) pred))))
+
+;; Find `DecInsn` matching predicate `pred`, or `nil`.
+(def- find-insn ((insns (list dec/DecInsn)) (pred (fn (dec/DecInsn) bool))) -> (? dec/DecInsn)
+  (cond
+    ((null insns) nil)
+    ((funcall pred (car insns)) (car insns))
+    (t (find-insn (cdr insns) pred))))
+
+;; Assert that `audit-x64-elf p bs` REJECTS `bs` (returns non-empty errors).
+(def- must-reject ((p sc/Program) (bs str)) -> bool
+  (not (null (au/audit-x64-elf p bs))))
+
+;; Assert that `audit-x64-c11-elf p bs mode pfx` REJECTS `bs`.
+(def- must-reject-c11 ((p sc/Program) (bs str) (mode i64) (pfx str)) -> bool
+  (not (null (au/audit-x64-c11-elf p bs mode pfx))))
+
+;; Patch `.text` inside ELF64 `bs` at `.text`-relative offset `toff` with bytes `rep`.
+(def- patch-text ((bs str) (obj od/DecObj) (toff i64) (rep str)) -> str
+  (let ((st (find-sec (od/decobj-secs obj) ".text")))
+    (if (null st) bs (patch-bytes bs (fx+ (od/decsec-off st) toff) rep))))
+
+;; Patch `.rodata` inside ELF64 `bs` at `.rodata`-relative offset `roff` with bytes `rep`.
+(def- patch-rodata ((bs str) (obj od/DecObj) (roff i64) (rep str)) -> str
+  (let ((sr (find-sec (od/decobj-secs obj) ".rodata")))
+    (if (null sr) bs (patch-bytes bs (fx+ (od/decsec-off sr) roff) rep))))
+
+;; Build a tiny checked kernel with two identically-sized `KConst` tables (`ca`, `cb`) plus `FNeg TF64`
+;; and `FCanon TF64` to test H1 same-class constant/table swap rejection (`Lconst_ca <-> Lconst_cb`, `neg_f64`).
+(def- two-const-prog () -> sc/Program
+  (let* ((f32 (ir/TF32)) (f64 (ir/TF64))
+         (ca (ir/make-region "ca" (ir/EF32) 4 16 (ir/KConst) ""))
+         (cb (ir/make-region "cb" (ir/EF32) 4 16 (ir/KConst) ""))
+         (body (list (ir/SLet "a" f32 (ir/XLoad f32 "ca" (ir/IConst 0)))
+                     (ir/SLet "b" f32 (ir/XLoad f32 "cb" (ir/IConst 0)))
+                     (ir/SLet "d" f64 (ir/XFUn (ir/FNeg) f64 (ir/XCvt (ir/CvtF32F64) f32 f64 (ir/XVar "a"))))
+                     (ir/SLet "dc" f64 (ir/XFUn (ir/FCanon) f64 (ir/XVar "d")))
+                     (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XCvt (ir/CvtF64F32) f64 f32 (ir/XVar "dc")) (ir/XVar "b")))))
+         (step (ir/make-step "n0" (ir/SKFrame) 0 1 body))
+         (k (ir/make-kernel "adsp_two_const" 32 0 1 (list 48000) 4 4 4 t 8192 (list ca cb) (list step)))
+         (c1 (sc/make-constinit "ca" (list (ev/VF 1.0) (ev/VF 2.0) (ev/VF 3.0) (ev/VF 4.0))))
+         (c2 (sc/make-constinit "cb" (list (ev/VF 5.0) (ev/VF 6.0) (ev/VF 7.0) (ev/VF 8.0)))))
+    (sc/program-build k 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil (list c1 c2) nil)))
+
+;; Build a tiny checked kernel containing `IDivS` + `KParam` + `safe32` for direct `idiv` / `KParam` mutant tests.
+(def- idiv-test-prog () -> sc/Program
+  (let* ((st-r (ir/make-region "st" (ir/EF32) 4 16 (ir/KState) "n0"))
+         (pr-r (ir/make-region "pr" (ir/EF32) 2 16 (ir/KParam) ""))
+         (body (list (ir/SLet "x" (ir/TF32) (ir/XIn 0))
+                     (ir/SLet "p" (ir/TF32) (ir/XLoad (ir/TF32) "pr" (ir/IConst 0)))
+                     (ir/SLet "a" (ir/TI32) (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ir/XVar "x")))
+                     (ir/SLet "b" (ir/TI32) (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ir/XVar "p")))
+                     (ir/SLet "q" (ir/TI32) (ir/XIBin (ir/IDivS) (ir/TI32) (ir/XVar "a") (ir/XVar "b")))
+                     (ir/SLet "qf" (ir/TF32) (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar "q")))
+                     (ir/SLet "sf" (ir/TF32)
+                              (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) (ir/XVar "qf") (ir/XF32 0))))
+                     (ir/SStore (ir/TF32) "st" (ir/IConst 0) (ir/XVar "sf"))
+                     (ir/SOut 0 (ir/XVar "sf"))))
+         (step (ir/make-step "n0" (ir/SKFrame) 1 1 body))
+         (k (ir/make-kernel "adsp_idiv_audit" 64 1 1 (list 48000) 5 8 4 t 8192 (list st-r pr-r) (list step)))
+         (pm (sc/make-paramspec 0 "div" "pr" 0 0.0 100.0 2.0 t 0.0)))
+    (sc/program-build k 0 (list pm) nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+
+;; 1. Positive audits across W1 (`biquad8`), W2 (`svf16`), W3 (`synth64`), W5 (`freeverb`), W6 (`comp_lim`),
+;;    `idiv-test-prog`, plus baseline-SSE2 cached dispatcher & always-fallback wrapper objects, and unfused rejection.
+(def- t-positive-audits () -> bool
+  (let* ((p-gm (kw1/w1-gain-mix t))
+         (p-bq (kw1/w1-biquad8 t))
+         (p-sv (kw1/w2-svf16 t))
+         (p-sy (kw2/w3-synth64 t))
+         (p-fv (kw4/w5-freeverb t))
+         (p-cl (kw2/w6-comp-lim t))
+         (p-id (idiv-test-prog))
+         (p-unf (kw1/w1-gain-mix nil)))
+    (and
+      (match (ex64/emit-x64-elf p-gm) ((res/Ok _) t) (_ nil))
+      (match (ex64/emit-x64-elf p-bq) ((res/Ok _) t) (_ nil))
+      (match (ex64/emit-x64-elf p-sv) ((res/Ok _) t) (_ nil))
+      (match (ex64/emit-x64-elf p-sy) ((res/Ok _) t) (_ nil))
+      (match (ex64/emit-x64-elf p-fv) ((res/Ok _) t) (_ nil))
+      (match (ex64/emit-x64-elf p-cl) ((res/Ok _) t) (_ nil))
+      (match (ex64/emit-x64-elf p-id) ((res/Ok _) t) (_ nil))
+      ;; Unfused profile MUST be rejected fail-closed!
+      (match (ex64/emit-x64-elf p-unf) ((res/Err _) t) (_ nil))
+      ;; Baseline-SSE2 cached dispatcher and always-fallback wrapper MUST pass section 6.5 audit!
+      (match (ex64/emit-x64-dispatcher-elf p-gm) ((res/Ok _) t) (_ nil))
+      (match (ex64/emit-x64-fallback-wrapper-elf p-gm) ((res/Ok _) t) (_ nil)))))
+
+;; 2. Negative opcode/control-flow/reloc/getter/role mutants on direct ELF64 `.o` (M1..M8).
+(def- t-mutants-core () -> bool
+  (let ((p (idiv-test-prog)))
+    (match (ex64/emit-x64-elf p)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (od/decode-x64-elf64 bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+                 (s-proc (find-sym (od/decobj-syms obj) (cat pfx "_process")))
+                 (s-int (find-sym (od/decobj-syms obj) (cat pfx "_process_interleaved")))
+                 (s-pos (find-sym (od/decobj-syms obj) (cat pfx "_position")))
+                 (s-lh (find-sym (od/decobj-syms obj) (cat pfx "_layout_hash")))
+                 (s-pre (find-sym (od/decobj-syms obj) (cat pfx "_prefault")))
+                 (text (od/decobj-text obj)))
+            (if (or (null s-proc) (null s-int) (null s-pos) (null s-lh) (null s-pre)) nil
+              (let* ((poff (od/decsym-val s-proc))
+                     (ins-p (match (dec/decode-span text poff (fx+ poff (od/decsym-size s-proc)) (dec/MODE-DIRECT))
+                              ((res/Ok xs) xs) (_ nil)))
+                     (ins-pos (sym-insns text s-pos (dec/MODE-DIRECT)))
+                     ;; M1: inject `syscall` (`0F 05`) into `_process`
+                     (m1 (patch-text bs obj poff (mk-bs (list 15 5) (strbuf-new 2))))
+                     ;; M2: inject `call rel32` (`E8 00 00 00 00`) into `_process`
+                     (m2 (patch-text bs obj poff (mk-bs (list 232 0 0 0 0) (strbuf-new 5))))
+                     ;; M3: inject indirect `jmp rax` (`FF E0`) into `_process`
+                     (m3 (patch-text bs obj poff (mk-bs (list 255 224) (strbuf-new 2))))
+                     ;; M4: mutate first `.rela.text` addend (`-4` -> `-8`)
+                     (s-rel (find-sec (od/decobj-secs obj) ".rela.text"))
+                     (m4 (if (null s-rel) bs
+                           (patch-bytes bs (fx+ (od/decsec-off s-rel) 16)
+                                        (mk-bs (list 248 255 255 255 255 255 255 255) (strbuf-new 8)))))
+                     ;; M5: swap relocation symbols on SIMD `w2-svf16` (`Lx64_sub_bias` -> `Lx64_neg_f32`,
+                     ;;     `Lx64_span_m1_f32` -> `Lx64_sub_bias`, and corrupt `Lx64_c32_3f800000` literal)!
+                     (m5-ok (t-mutants-simd-relocs))
+                     ;; M6: flip byte in `_layout_hash` 64-bit `movabs` immediate
+                     (lh-off (fx+ (od/decsym-val s-lh) 2))
+                     (m6 (patch-text bs obj lh-off (mk-bs (list (fxxor (byte text lh-off) 1)) (strbuf-new 1))))
+                     ;; M7: swap `_process` and `_process_interleaved` st_value/st_size in `.symtab`
+                     (m7 (swap-sym-spans bs obj s-proc s-int))
+                     ;; M8: `_position` OOB store `[rsi+0]` -> `[rsi+4]` (`89 06` -> `89 46 04` via rebuild, or mutate disp!)
+                     (m8 (mutate-position-oob p))
+                     ;; M17: inject VEX `vzeroupper` (`C5 F8 77`) into non-FP `_prefault`
+                     (m17 (patch-text bs obj (od/decsym-val s-pre) (mk-bs (list 197 248 119) (strbuf-new 3))))
+                     ;; M18: inject `movntps [rdi], xmm0` (`0F 2B 07`)
+                     (m18 (patch-text bs obj poff (mk-bs (list 15 43 7) (strbuf-new 3))))
+                     ;; M20: executable `.note.GNU-stack` (`sh_flags = 4`)
+                     (m20 (mutate-exec-stack bs obj)))
+                (and (must-reject p m1) (must-reject p m2) (must-reject p m3) (must-reject p m4)
+                     m5-ok (must-reject p m6) (must-reject p m7) (must-reject p m8)
+                     (must-reject p m17) (must-reject p m18) (must-reject p m20)))))))))))
+
+;; Verify SIMD `w2-svf16` rejects `Lx64_sub_bias`, `Lx64_span_m1_f32` swaps and `Lx64_c32_*` `.rodata` corruption.
+(def- t-mutants-simd-relocs () -> bool
+  (let ((p2 (kw1/w2-svf16 t)))
+    (match (ex64/emit-x64-elf p2)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (od/decode-x64-elf64 bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (let* ((s-neg (find-sym (od/decobj-syms obj) "Lx64_neg_f32"))
+                 (s-sub (find-sym (od/decobj-syms obj) "Lx64_sub_bias"))
+                 (s-c1 (find-sym (od/decobj-syms obj) "Lx64_c32_3f800000")))
+            (if (or (null s-neg) (null s-sub) (null s-c1)) nil
+              (let* ((m5a (mutate-reloc-sym bs obj "Lx64_sub_bias" (od/decsym-idx s-neg)))
+                     (m5b (mutate-reloc-sym bs obj "Lx64_span_m1_f32" (od/decsym-idx s-sub)))
+                     (m5c (patch-rodata bs obj (od/decsym-val s-c1) (mk-bs (list 1 0 128 63) (strbuf-new 4)))))
+                (and (must-reject p2 m5a) (must-reject p2 m5b) (must-reject p2 m5c)))))))))))
+
+;; Rewrite `r_info`'s symbol index for the first relocation targeting `want-sym` in `.rela.text`.
+(def- mutate-reloc-sym ((bs str) (obj od/DecObj) (want-sym str) (new-sidx i64)) -> str
+  (let ((s-rel (find-sec (od/decobj-secs obj) ".rela.text")))
+    (if (null s-rel) bs
+      (mutate-reloc-loop bs (od/decsec-off s-rel) (od/decobj-relocs obj) 0 want-sym new-sidx))))
+
+;; Helper finding first matching relocation index in `.rela.text`.
+(def- mutate-reloc-loop ((bs str) (base i64) (rels (list od/DecReloc)) (i i64) (want str) (ns i64)) -> str
+  (cond
+    ((null rels) bs)
+    ((equal (od/decreloc-sym-name (car rels)) want)
+     ;; `r_info` high 32 bits (`r_sym`) live at `base + i*24 + 12`
+     (patch-bytes bs (fx+ base (fx+ (fx* i 24) 12))
+                  (mk-bs (list (fxand ns 255) (fxand (fxshr ns 8) 255)
+                               (fxand (fxshr ns 16) 255) (fxand (fxshr ns 24) 255)) (strbuf-new 4))))
+    (t (mutate-reloc-loop bs base (cdr rels) (fx+ i 1) want ns))))
+
+;; Swap `st_value` + `st_size` (16 bytes @ +8..+23) between two symbols in `.symtab`.
+(def- swap-sym-spans ((bs str) (obj od/DecObj) (sa od/DecSym) (sb od/DecSym)) -> str
+  (let ((ss (find-sec (od/decobj-secs obj) ".symtab")))
+    (if (null ss) bs
+      (let* ((oa (fx+ (od/decsec-off ss) (fx+ (fx* (od/decsym-idx sa) 24) 8)))
+             (ob (fx+ (od/decsec-off ss) (fx+ (fx* (od/decsym-idx sb) 24) 8)))
+             (va (sub bs oa (fx+ oa 16)))
+             (vb (sub bs ob (fx+ ob 16))))
+        (patch-bytes (patch-bytes bs oa vb) ob va)))))
+
+;; Set `SHF_EXECINSTR` (`4`) on `.note.GNU-stack`'s section header `sh_flags`.
+(def- mutate-exec-stack ((bs str) (obj od/DecObj)) -> str
+  (let ((sg (find-sec (od/decobj-secs obj) ".note.GNU-stack")))
+    (if (null sg) bs
+      (let* ((shoff (fxor (byte bs 40) (fxor (fxshl (byte bs 41) 8)
+                                             (fxor (fxshl (byte bs 42) 16) (fxshl (byte bs 43) 24)))))
+             (fl-off (fx+ shoff (fx+ (fx* (od/decsec-idx sg) 64) 8))))
+        (patch-bytes bs fl-off (mk-bs (list 4 0 0 0 0 0 0 0) (strbuf-new 8)))))))
+
+;; Construct a valid-ELF mutant where `_position` stores to `[rsi + 4]` (OOB) instead of `[rsi + 0]`.
+(def- mutate-position-oob ((p sc/Program)) -> str
+  (match (ex64/emit-x64-parts p)
+    ((res/Err _) "")
+    ((res/Ok pt)
+     (let* ((nm (cat (ir/kernel-name (sc/program-kernel p)) "_position"))
+            (bad-pos (enc/buf-finish
+                       (rt/emit-nonfp-epilogue
+                         (enc/x-alu-rr (enc/x-mov-mr (enc/x-mov-rm (rt/emit-nonfp-prologue (enc/buf-new) 48)
+                                                                   0 (enc/RAX) (enc/RDI) 260)
+                                                     0 (enc/RSI) 4 (enc/RAX))
+                                       6 0 (enc/RAX) (enc/RAX)) 48) 0))
+            (code (car bad-pos))
+            (toff (len (ex64/x64parts-text pt)))
+            (text2 (cat (ex64/x64parts-text pt) code))
+            (syms2 (replace-sym-span (ex64/x64parts-syms pt) nm toff (len code) nil)))
+       (match (oe/emit-x64-elf64-reloc text2 (ex64/x64parts-rodata pt) (ex64/x64parts-rodata-align pt)
+                                       syms2 (ex64/x64parts-rels pt))
+         ((res/Ok bs) bs)
+         ((res/Err _) ""))))))
+
+;; Replace offset/size of `nm` in `ObjSym` list.
+(def- replace-sym-span ((syms (list oe/ObjSym)) (nm str) (off i64) (sz i64) (acc (list oe/ObjSym))) -> (list oe/ObjSym)
+  (if (null syms) (reverse acc)
+    (let ((s (car syms)))
+      (if (equal (oe/objsym-name s) nm)
+        (replace-sym-span (cdr syms) nm off sz (cons (oe/make-objsym nm (oe/SEC-TEXT) off sz t) acc))
+        (replace-sym-span (cdr syms) nm off sz (cons s acc))))))
+
+;; 3. Negative MXCSR, `KParam` slab write, spill clobbering saved `MXCSR`, unguarded `idiv`, ring-order, & loop mutants.
+(def- t-mutants-mxcsr-flow () -> bool
+  (let ((p (idiv-test-prog)))
+    (match (ex64/emit-x64-elf p)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+        (match (od/decode-x64-elf64 bs)
+          ((res/Err _) nil)
+          ((res/Ok obj)
+            (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+                   (s-proc (find-sym (od/decobj-syms obj) (cat pfx "_process")))
+                   (s-mx (find-sym (od/decobj-syms obj) "Lx64_mxcsr_1f80"))
+                   (text (od/decobj-text obj)))
+              (if (or (null s-proc) (null s-mx))
+                nil
+                (let* ((poff (od/decsym-val s-proc))
+                       (ins-p (match (dec/decode-span text poff (fx+ poff (od/decsym-size s-proc)) (dec/MODE-DIRECT))
+                                ((res/Ok xs) xs) (_ nil)))
+                       ;; M11: unguarded `idiv` (NOP out `test`/`cmp` guard right before `idiv`)
+                       (idiv-off (find-insn-off ins-p (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-op i) (dec/OP-IDIV)))))
+                       (i-idiv-prev (find-insn ins-p (lambda ((i dec/DecInsn)) -> bool
+                                                       (and (fx= (dec/decinsn-op i) (dec/OP-CDQ))
+                                                            (fx< (dec/decinsn-off i) idiv-off)))))
+                       (m11 (if (null i-idiv-prev) bs
+                              (patch-text bs obj (dec/decinsn-off i-idiv-prev) (nops 1 (strbuf-new 1)))))
+                       ;; M12: inverted MXCSR setup branch polarity (`je` 0F 84 -> `jne` 0F 85 at `ins-p[12]`)
+                       (i12 (nth 12 ins-p))
+                       (m12 (patch-text bs obj (fx+ (dec/decinsn-off i12) 1) (mk-bs (list 133) (strbuf-new 1))))
+                       ;; M13: wrong canonical MXCSR constant in `.rodata` (`0x1F80` -> `0x9FC0`: `C0 9F 00 00`)
+                       (m13 (patch-rodata bs obj (od/decsym-val s-mx) (mk-bs (list 192 159 0 0) (strbuf-new 4))))
+                       ;; M14: intervening mid-body `vldmxcsr [rsp+40]` (`C5 F8 AE 54 24 28`) replacing a mid-body span
+                       (m14 (mutate-mid-body-ins p (enc/x-vldmxcsr-m (enc/buf-new) (enc/RSP) 40)))
+                       ;; M15: missing `vzeroupper` before `ret` (`C5 F8 77` -> 3 NOPs)
+                       (vz-off (find-insn-off ins-p (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-op i) (dec/OP-VZEROUPPER)))))
+                       (m15 (patch-text bs obj vz-off (nops 3 (strbuf-new 3))))
+                       ;; M16: missing MXCSR restore (`vldmxcsr [rsp+40]` right after `vzeroupper` -> 6 NOPs)
+                       (m16 (patch-text bs obj (fx+ vz-off 3) (nops 6 (strbuf-new 6))))
+                       ;; M9: illegal write into `KParam` (`pr`) inside `_process`
+                       (pr-off
+                         (if-some
+                           (pl (lay/layout-find (sc/program-layout p) "pr"))
+                           (lay/placed-offset pl)
+                           272))
+                       (m9 (mutate-mid-body-ins p (enc/x-mov-mr (enc/buf-new) 0 (enc/RBX) pr-off (enc/RAX))))
+                       ;; M10: spill clobbering saved `MXCSR` `[rsp + 40]` inside `_process` body
+                       (m10 (mutate-mid-body-ins p (enc/x-mov-mr (enc/buf-new) 0 (enc/RSP) 40 (enc/RAX))))
+                       ;; M19: wrong `cons @ 256` publication order (NOP out `cons @ 256` store so cons missing/reordered)
+                       (i-cons (find-insn ins-p (lambda ((i dec/DecInsn)) -> bool
+                                                  (and (dec/decinsn-mem-write i) (fx= (dec/decinsn-mem-base i) 3)
+                                                       (fx= (dec/decinsn-mem-disp i) 256)))))
+                       (m19 (if (null i-cons) bs
+                              (patch-text bs obj (dec/decinsn-off i-cons)
+                                          (nops (dec/decinsn-len i-cons) (strbuf-new (dec/decinsn-len i-cons))))))
+                       ;; M21: non-advancing infinite loop (`jmp -5`, `E9 FB FF FF FF`)
+                       (m21 (mutate-mid-body-ins p (enc/buf-emit-bytes (enc/buf-new) (list 233 251 255 255 255)))))
+                  (and (must-reject p m9) (must-reject p m10) (must-reject p m11) (must-reject p m12)
+                       (must-reject p m13) (must-reject p m14) (must-reject p m15) (must-reject p m16)
+                       (must-reject p m19) (must-reject p m21)))))))))))
+
+;; Build a mutant ELF where `_process` has canonical prologue + MXCSR setup + injected instruction `bad-ins` + epilogue.
+(def- mutate-mid-body-ins ((p sc/Program) (bad-ins enc/X64Buf)) -> str
+  (match (ex64/emit-x64-parts p)
+    ((res/Err _) "")
+    ((res/Ok pt)
+     (let* ((nm (cat (ir/kernel-name (sc/program-kernel p)) "_process"))
+            (b0 (rt/emit-fp-prologue (enc/buf-new) 64))
+            (bfin (enc/buf-finish bad-ins 0))
+            (b1 (enc/buf-emit-bytes b0 (str-to-bytes (car bfin) 0 (len (car bfin)) nil)))
+            (b2 (rt/emit-fp-epilogue b1 64))
+            (toff (len (ex64/x64parts-text pt)))
+            (fin (enc/buf-finish b2 toff))
+            (code (car fin))
+            (text2 (cat (ex64/x64parts-text pt) code))
+            (syms2 (replace-sym-span (ex64/x64parts-syms pt) nm toff (len code) nil))
+            (rels2 (append (filter-rels-outside (ex64/x64parts-rels pt) (ex64/x64parts-syms pt) nm nil) (cdr fin))))
+       (match (oe/emit-x64-elf64-reloc text2 (ex64/x64parts-rodata pt) (ex64/x64parts-rodata-align pt) syms2 rels2)
+         ((res/Ok bs) bs)
+         ((res/Err _) ""))))))
+
+;; Convert byte string `s[i..n)` to list of byte values.
+(def- str-to-bytes ((s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (str-to-bytes s (fx+ i 1) n (cons (byte s i) acc))))
+
+;; Drop relocations inside symbol `nm` when replacing `nm`'s code span.
+(def- filter-rels-outside ((rels (list oe/ObjReloc)) (syms (list oe/ObjSym)) (nm str)
+                           (acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
+  (let ((sp (find-objsym syms nm)))
+    (if (null sp) rels
+      (filter-rels-loop rels (oe/objsym-offset sp) (fx+ (oe/objsym-offset sp) (oe/objsym-size sp)) acc))))
+
+;; Lookup `ObjSym` by name.
+(def- find-objsym ((syms (list oe/ObjSym)) (nm str)) -> (? oe/ObjSym)
+  (cond ((null syms) nil) ((equal (oe/objsym-name (car syms)) nm) (car syms)) (t (find-objsym (cdr syms) nm))))
+
+;; Keep relocs outside `[lo, hi)`.
+(def- filter-rels-loop ((rels (list oe/ObjReloc)) (lo i64) (hi i64) (acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
+  (if (null rels) (reverse acc)
+    (let ((o (oe/objreloc-offset (car rels))))
+      (if (and (fx>= o lo) (fx< o hi))
+        (filter-rels-loop (cdr rels) lo hi acc)
+        (filter-rels-loop (cdr rels) lo hi (cons (car rels) acc))))))
+
+;; 4. Negative section 6.5 baseline-SSE2 dispatcher / wrapper / combined mutants (M22a..M22f).
+(def- t-mutants-c11-disp () -> bool
+  (let* ((p (kw1/w1-gain-mix t))
+         (pfx (ir/kernel-name (sc/program-kernel p))))
+    (match (ex64/emit-x64-dispatcher-elf p)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (od/decode-x64-elf64 bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (let* (;; M22a: turn `.bss` `SHT_NOBITS` (8) into `SHT_PROGBITS` (1) (pre-initialized `2` cache!)
+                 (s-bss (find-sec (od/decobj-secs obj) ".bss"))
+                 (shoff (fxor (byte bs 40) (fxor (fxshl (byte bs 41) 8)
+                                                 (fxor (fxshl (byte bs 42) 16) (fxshl (byte bs 43) 24)))))
+                 (m22a (if (null s-bss) bs
+                         (patch-bytes bs (fx+ shoff (fx+ (fx* (od/decsec-idx s-bss) 64) 4))
+                                      (mk-bs (list 1 0 0 0) (strbuf-new 4)))))
+                 ;; M22b: wrong `.bss` access addend (`-4` -> `-5`)
+                 (m22b (mutate-bss-addend bs obj))
+                 ;; M22c: inverted probe store (`mov eax, 1` -> `mov eax, 2` on fail path!)
+                 (m22c (mutate-probe-fail-store2 bs obj))
+                 ;; M22d: inject SSE4.1 `roundss` (`66 0F 3A 0A C0 00`) into `.text`
+                 (m22d (patch-text bs obj 0 (mk-bs (list 102 15 58 10 192 0) (strbuf-new 6))))
+                 ;; M22e: inject `mfence` (`0F AE F0`) into `.text`
+                 (m22e (patch-text bs obj 0 (mk-bs (list 15 174 240) (strbuf-new 3))))
+                 ;; M22f: promote a local symbol to `STB_GLOBAL` `<pfx>_x64_init` in combined mode
+                 (m22f (mutate-combined-leak bs obj pfx)))
+            (and (must-reject-c11 p m22a (au/C11-MODE-DISP) pfx)
+                 (must-reject-c11 p m22b (au/C11-MODE-DISP) pfx)
+                 (must-reject-c11 p m22c (au/C11-MODE-DISP) pfx)
+                 (must-reject-c11 p m22d (au/C11-MODE-DISP) pfx)
+                 (must-reject-c11 p m22e (au/C11-MODE-DISP) pfx)
+                 (must-reject-c11 p m22f (au/C11-MODE-COMBINED) pfx)))))))))
+
+;; Mutate first `adsp_x64_isa_state` relocation addend from `-4` to `-5`.
+(def- mutate-bss-addend ((bs str) (obj od/DecObj)) -> str
+  (let ((s-rel (find-sec (od/decobj-secs obj) ".rela.text")))
+    (if (null s-rel) bs
+      (mutate-bss-loop bs (od/decsec-off s-rel) (od/decobj-relocs obj) 0))))
+
+;; Loop for `mutate-bss-addend`.
+(def- mutate-bss-loop ((bs str) (base i64) (rels (list od/DecReloc)) (i i64)) -> str
+  (cond
+    ((null rels) bs)
+    ((equal (od/decreloc-sym-name (car rels)) "adsp_x64_isa_state")
+     (patch-bytes bs (fx+ base (fx+ (fx* i 24) 16))
+                  (mk-bs (list 251 255 255 255 255 255 255 255) (strbuf-new 8))))
+    (t (mutate-bss-loop bs base (cdr rels) (fx+ i 1)))))
+
+;; Mutate probe fail path `mov eax, 1` (`B8 01 00 00 00` after `off > 100`) into `mov eax, 2` (`B8 02 00 00 00`).
+(def- mutate-probe-fail-store2 ((bs str) (obj od/DecObj)) -> str
+  (let* ((text (od/decobj-text obj))
+         (insns (match (dec/decode-span text 0 (len text) (dec/MODE-DISP)) ((res/Ok xs) xs) (_ nil)))
+         (hit (find-insn insns (lambda ((i dec/DecInsn)) -> bool
+                                 (and (fx= (dec/decinsn-op i) (dec/OP-MOV)) (not (dec/decinsn-has-mem i))
+                                      (fx= (dec/decinsn-dst i) 0) (fx= (dec/decinsn-imm i) 1)
+                                      (fx> (dec/decinsn-off i) 100))))))
+    (if (null hit) bs (patch-text bs obj (fx+ (dec/decinsn-off hit) 1) (mk-bs (list 2) (strbuf-new 1))))))
+
+;; Build a mutant where `<pfx>_x64_init` is leaked as `STB_GLOBAL` in combined mode.
+(def- mutate-combined-leak ((bs str) (obj od/DecObj) (pfx str)) -> str
+  (let ((s-x64 (find-sym (od/decobj-syms obj) (cat pfx "_x64_init")))
+        (ss (find-sec (od/decobj-secs obj) ".symtab")))
+    (if (or (null s-x64) (null ss)) bs
+      ;; Change `st_shndx` from 0 (`SHN_UNDEF`) to 1 (`.text`) while keeping `STB_GLOBAL`!
+      (patch-bytes bs (fx+ (od/decsec-off ss) (fx+ (fx* (od/decsym-idx s-x64) 24) 6))
+                   (mk-bs (list 1 0) (strbuf-new 2))))))
+
+;; Write little-endian 32-bit integer `v` at `off` in `bs`.
+(def- patch-u32 ((bs str) (off i64) (v i64)) -> str
+  (patch-bytes bs off (mk-bs (list (fxand v 255) (fxand (fxshr v 8) 255)
+                                   (fxand (fxshr v 16) 255) (fxand (fxshr v 24) 255)) (strbuf-new 4))))
+
+;; Rewrite `r_info`'s symbol index for the first relocation inside `[lo, hi)` targeting `want-sym`.
+(def- mutate-reloc-sym-in ((bs str) (obj od/DecObj) (lo i64) (hi i64) (want-sym str) (new-sidx i64)) -> str
+  (let ((s-rel (find-sec (od/decobj-secs obj) ".rela.text")))
+    (if (null s-rel) bs
+      (mutate-reloc-in-loop bs (od/decsec-off s-rel) (od/decobj-relocs obj) 0 lo hi want-sym new-sidx))))
+
+;; Helper scanning `.rela.text` within `[lo, hi)`.
+(def- mutate-reloc-in-loop ((bs str) (base i64) (rels (list od/DecReloc)) (i i64)
+                            (lo i64) (hi i64) (want str) (ns i64)) -> str
+  (cond
+    ((null rels) bs)
+    ((and (fx>= (od/decreloc-off (car rels)) lo) (fx< (od/decreloc-off (car rels)) hi)
+          (equal (od/decreloc-sym-name (car rels)) want))
+     (patch-u32 bs (fx+ base (fx+ (fx* i 24) 12)) ns))
+    (t (mutate-reloc-in-loop bs base (cdr rels) (fx+ i 1) lo hi want ns))))
+
+;; Swap symbol indices of two relocations targeting `sym-a` and `sym-b` within `[lo, hi)`.
+(def- swap-relocs-in ((bs str) (obj od/DecObj) (lo i64) (hi i64) (sym-a str) (sym-b str)) -> str
+  (let ((sa (find-sym (od/decobj-syms obj) sym-a))
+        (sb (find-sym (od/decobj-syms obj) sym-b)))
+    (if (or (null sa) (null sb)) bs
+      (let ((b1 (mutate-reloc-sym-in bs obj lo hi sym-a (od/decsym-idx sb))))
+        (mutate-reloc-sym-in b1 obj lo hi sym-b (od/decsym-idx sa))))))
+
+;; 5. Hardening mutants for H1 (same-class `.rodata` swaps & constant bits) and H2 (branch into middle of FP epilogue).
+(def- t-mutants-h1-h2 () -> bool
+  (let ((p1 (idiv-test-prog))
+        (p2 (two-const-prog)))
+    (match (ex64/emit-x64-elf p1)
+      ((res/Err _) nil)
+      ((res/Ok bs1)
+       (match (od/decode-x64-elf64 bs1)
+         ((res/Err _) nil)
+         ((res/Ok obj1)
+          (match (ex64/emit-x64-elf p2)
+            ((res/Err _) nil)
+            ((res/Ok bs2)
+             (match (od/decode-x64-elf64 bs2)
+               ((res/Err _) nil)
+               ((res/Ok obj2)
+                (let* ((s-p1 (find-sym (od/decobj-syms obj1) "adsp_idiv_audit_process"))
+                       (s-p2 (find-sym (od/decobj-syms obj2) "adsp_two_const_process"))
+                       (s-abs (find-sym (od/decobj-syms obj1) "Lx64_abs_f32"))
+                       (s-q64 (find-sym (od/decobj-syms obj2) "Lx64_qnan_f64"))
+                       (s-n32 (find-sym (od/decobj-syms obj2) "Lx64_neg_f32")))
+                  (if (or (null s-p1) (null s-p2) (null s-abs) (null s-q64) (null s-n32)) nil
+                    (let* ((lo1 (od/decsym-val s-p1)) (hi1 (fx+ lo1 (od/decsym-size s-p1)))
+                           (lo2 (od/decsym-val s-p2)) (hi2 (fx+ lo2 (od/decsym-size s-p2)))
+                           ;; H1a: swap `Lx64_abs_f32` <-> `Lx64_span_f32` in `_process`!
+                           (h1a (swap-relocs-in bs1 obj1 lo1 hi1 "Lx64_abs_f32" "Lx64_span_f32"))
+                           ;; H1b: swap `Lx64_qnan_f32` -> `Lx64_qnan_f64` in `two-const-prog` `_process`!
+                           (h1b (mutate-reloc-sym-in bs2 obj2 lo2 hi2 "Lx64_qnan_f32" (od/decsym-idx s-q64)))
+                           ;; H1c: swap `Lx64_neg_f64` -> `Lx64_neg_f32` in `two-const-prog`!
+                           (h1c (mutate-reloc-sym-in bs2 obj2 lo2 hi2 "Lx64_neg_f64" (od/decsym-idx s-n32)))
+                           ;; H1d: swap `Lconst_ca` <-> `Lconst_cb` in `_process`!
+                           (h1d (swap-relocs-in bs2 obj2 lo2 hi2 "Lconst_ca" "Lconst_cb"))
+                           ;; H1e: corrupt `.rodata` bit pattern of `Lx64_abs_f32` (`0x7FFFFFFF` -> `0x7FFFFFFE`)
+                           (h1e (patch-rodata bs1 obj1 (od/decsym-val s-abs) (mk-bs (list 254 255 255 127) (strbuf-new 4))))
+                           ;; H2: retarget `frames == 0` `jmp l-ret` forward by +9 bytes (skipping `vzeroupper` + `vldmxcsr`!)
+                           (ins1 (match (dec/decode-span (od/decobj-text obj1) lo1 hi1 (dec/MODE-DIRECT)) ((res/Ok xs) xs) (_ nil)))
+                           (ivz (find-insn ins1 (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-op i) (dec/OP-VZEROUPPER)))))
+                           (vz-pc (if (null ivz) -1 (dec/decinsn-off ivz)))
+                           (ijmp (find-insn ins1 (lambda ((i dec/DecInsn)) -> bool
+                                                   (and (fx= (dec/decinsn-op i) (dec/OP-JMP))
+                                                        (fx= (dec/decinsn-target i) vz-pc)))))
+                           (h2 (if (null ijmp) bs1
+                                 (let* ((doff (dec/decinsn-disp-off ijmp))
+                                        (new-rel (fx+ (dec/decinsn-imm ijmp) 9)))
+                                   (patch-text bs1 obj1 doff
+                                               (mk-bs (list (fxand new-rel 255) (fxand (fxshr new-rel 8) 255)
+                                                            (fxand (fxshr new-rel 16) 255) (fxand (fxshr new-rel 24) 255))
+                                                      (strbuf-new 4)))))))
+                      (and (must-reject p1 h1a) (must-reject p2 h1b) (must-reject p2 h1c)
+                           (must-reject p2 h1d) (must-reject p1 h1e) (must-reject p1 h2)))))))))))))))
+
+;; 6. Hardening mutants for H5 (SIB/unknown-base stores, extra back-edge), M1 (early `cons@256`),
+;;    M2 (backward `idiv` guard), M3 (`.rela.rodata`, non-NOP gap, missing terminator), and M5 (`rbp`/push/SIB stack).
+(def- t-mutants-h5-m1-m2-m3-m5 () -> bool
+  (let ((p (idiv-test-prog)))
+    (match (ex64/emit-x64-elf p)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (od/decode-x64-elf64 bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (let* ((s-proc (find-sym (od/decobj-syms obj) "adsp_idiv_audit_process"))
+                 (s-get (find-sym (od/decobj-syms obj) "adsp_idiv_audit_abi_version"))
+                 (s-rel (find-sec (od/decobj-secs obj) ".rela.text"))
+                 (s-ro (find-sec (od/decobj-secs obj) ".rodata")))
+            (if (or (null s-proc) (null s-get) (null s-rel) (null s-ro)) nil
+              (let* ((poff (od/decsym-val s-proc))
+                     (pend (fx+ poff (od/decsym-size s-proc)))
+                     (ins-p (match (dec/decode-span (od/decobj-text obj) poff pend (dec/MODE-DIRECT))
+                              ((res/Ok xs) xs) (_ nil)))
+                     ;; H5a: unvalidated SIB slab store `mov [rbx + rcx*1 + 0], eax` (`89 04 0B`)
+                     (h5a (mutate-mid-body-ins p (enc/x-mov-sibr (enc/buf-new) 0 (enc/RBX) (enc/RCX) 1 0 (enc/RAX))))
+                     ;; H5b: store through unknown base register `mov [r8], eax` (`41 89 00`)
+                     (h5b (mutate-mid-body-ins p (enc/x-mov-mr (enc/buf-new) 0 (enc/R8) 0 (enc/RAX))))
+                     ;; H5c: extra advancing loop back-edge injected into `_process` (exceeding IR loop budget!)
+                     (h5c (mutate-extra-back-edge p bs obj ins-p))
+                     ;; M1: early `cons @ 256` store injected right at start of body (BEFORE drain & keeping real store!)
+                     (i-es (find-insn ins-p (lambda ((i dec/DecInsn)) -> bool
+                                              (and (fx= (dec/decinsn-op i) (dec/OP-MOV)) (dec/decinsn-mem-write i)
+                                                   (fx= (dec/decinsn-mem-base i) 3) (fx= (dec/decinsn-mem-disp i) 256)))))
+                     (m1-early (mutate-inject-early-cons p bs obj ins-p))
+                     ;; M2: backward `idiv` guard (`je` after `test ecx, ecx` jumps into `cdq` instead of past `idiv`!)
+                     (m2-idiv (mutate-idiv-back-je bs obj ins-p))
+                     ;; M3a: `.rela.rodata` injection (patch `.rela.text`'s `sh_info` to `.rodata` section index!)
+                     (shoff (fxor (byte bs 40) (fxor (fxshl (byte bs 41) 8)
+                                                     (fxor (fxshl (byte bs 42) 16) (fxshl (byte bs 43) 24)))))
+                     (m3a (patch-u32 bs (fx+ shoff (fx+ (fx* (od/decsec-idx s-rel) 64) 44)) (od/decsec-idx s-ro)))
+                     ;; M3b: non-NOP byte (`0x01`) placed inside padding gap right after `_abi_version`
+                     (gap-off (fx+ (od/decsym-val s-get) (od/decsym-size s-get)))
+                     (m3b (patch-text bs obj gap-off (mk-bs (list 1) (strbuf-new 1))))
+                     ;; M3c: missing terminator (patch final `ret` of `_abi_version` to `0x90` NOP)
+                     (m3c (patch-text bs obj (fx- gap-off 1) (nops 1 (strbuf-new 1))))
+                     ;; M5a: `[rbp - 8]` write (`89 45 F8`: `mov [rbp-8], eax`)
+                     (m5a (mutate-mid-body-ins p (enc/x-mov-mr (enc/buf-new) 0 (enc/RBP) -8 (enc/RAX))))
+                     ;; M5b: mid-body `push rax` (`50`)
+                     (m5b (mutate-mid-body-ins p (enc/x-push (enc/buf-new) (enc/RAX))))
+                     ;; M5c: SIB-indexed stack store `mov [rsp + rcx*4 + 64], eax`
+                     (m5c (mutate-mid-body-ins p (enc/x-mov-sibr (enc/buf-new) 0 (enc/RSP) (enc/RCX) 4 64 (enc/RAX)))))
+                (and (not (null i-es)) (must-reject p h5a) (must-reject p h5b) (must-reject p h5c) (must-reject p m1-early)
+                     (must-reject p m2-idiv) (must-reject p m3a) (must-reject p m3b) (must-reject p m3c)
+                     (must-reject p m5a) (must-reject p m5b) (must-reject p m5c)))))))))))
+
+;; Replace the 16-byte `frames == 0` fast-exit block with a valid advancing bounded loop (H5c: extra back-edge!).
+(def- mutate-extra-back-edge ((p sc/Program) (bs str) (obj od/DecObj) (insns (list dec/DecInsn))) -> str
+  (let ((i-tst (find-insn insns (lambda ((i dec/DecInsn)) -> bool
+                                  (and (fx= (dec/decinsn-op i) (dec/OP-TEST))
+                                       (fx= (dec/decinsn-dst i) 14) (fx= (dec/decinsn-src1 i) 14))))))
+    (if (null i-tst) bs
+      ;; 14B valid advancing loop + 2 NOPs = 16B (exact size of `test r14d,r14d; jne; xor eax,eax; jmp l_ret`):
+      ;; `31 C9` (xor ecx,ecx), `83 C1 01` (add ecx,1), `83 F9 02` (cmp ecx,2), `0F 82 F4 FF FF FF` (jb -12), `90 90`
+      (let ((loop-bs (mk-bs (list 49 201 131 193 1 131 249 2 15 130 244 255 255 255 144 144) (strbuf-new 16))))
+        (patch-text bs obj (dec/decinsn-off i-tst) loop-bs)))))
+
+;; Build a mutant where an extra early `mov [rbx + 256], eax` precedes the drain loop (M1).
+(def- mutate-inject-early-cons ((p sc/Program) (bs str) (obj od/DecObj) (insns (list dec/DecInsn))) -> str
+  ;; Replace the 6-byte `mov eax, [rbx + 128]` (`8B 83 80 00 00 00`) with `mov [rbx + 256], eax` (`89 83 00 01 00 00`)!
+  (let ((i-ld (find-insn insns (lambda ((i dec/DecInsn)) -> bool
+                                 (and (fx= (dec/decinsn-op i) (dec/OP-MOV)) (not (dec/decinsn-mem-write i))
+                                      (fx= (dec/decinsn-mem-base i) 3) (fx= (dec/decinsn-mem-disp i) 128)
+                                      (fx= (dec/decinsn-len i) 6))))))
+    (if (null i-ld) bs
+      (patch-text bs obj (dec/decinsn-off i-ld) (mk-bs (list 137 131 0 1 0 0) (strbuf-new 6))))))
+
+;; Retarget the `test ecx, ecx; je` zero-divisor guard before `idiv` so it jumps to `cdq` instead of past `idiv` (M2).
+(def- mutate-idiv-back-je ((bs str) (obj od/DecObj) (insns (list dec/DecInsn))) -> str
+  (let* ((idiv-idx (find-idx-ins insns 0 (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-op i) (dec/OP-IDIV))))))
+    (if (fx< idiv-idx 7) bs
+      (let* ((i-cdq (nth (fx- idiv-idx 1) insns))
+             (i-jz (nth (fx- idiv-idx 6) insns))
+             (new-rel (fx- (dec/decinsn-off i-cdq) (fx+ (dec/decinsn-off i-jz) (dec/decinsn-len i-jz)))))
+        (patch-text bs obj (dec/decinsn-disp-off i-jz)
+                    (mk-bs (list (fxand new-rel 255) (fxand (fxshr new-rel 8) 255)
+                                 (fxand (fxshr new-rel 16) 255) (fxand (fxshr new-rel 24) 255)) (strbuf-new 4)))))))
+
+;; Find instruction index matching `pred`, or `-1`.
+(def- find-idx-ins ((insns (list dec/DecInsn)) (idx i64) (pred (fn (dec/DecInsn) bool))) -> i64
+  (cond ((null insns) -1) ((funcall pred (car insns)) idx) (t (find-idx-ins (cdr insns) (fx+ idx 1) pred))))
+
+;; 7. Hardening mutants for H3 (inverted probe `jb->jae`, `jne->je`, `nop`-evaded store-2) and
+;;    M4 (`.rodata`-backed `adsp_x64_isa_state`, `_process -> _c11_process_interleaved` swap, bad reloc type).
+(def- t-mutants-h3-m4 () -> bool
+  (let* ((p (kw1/w1-gain-mix t))
+         (pfx (ir/kernel-name (sc/program-kernel p))))
+    (match (ex64/emit-x64-dispatcher-elf p)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (od/decode-x64-elf64 bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (let* ((text (od/decobj-text obj))
+                 (s-prb (find-sym (od/decobj-syms obj) (cat "__" pfx "_x64_probe_isa")))
+                 (s-st (find-sym (od/decobj-syms obj) "adsp_x64_isa_state"))
+                 (s-ro (find-sec (od/decobj-secs obj) ".rodata"))
+                 (s-sym (find-sec (od/decobj-secs obj) ".symtab"))
+                 (s-rel (find-sec (od/decobj-secs obj) ".rela.text"))
+                 (s-proc (find-sym (od/decobj-syms obj) (cat pfx "_process")))
+                 (s-c11i (find-sym (od/decobj-syms obj) (cat pfx "_c11_process_interleaved"))))
+            (if (or (null s-prb) (null s-st) (null s-ro) (null s-sym) (null s-rel) (null s-proc) (null s-c11i)) nil
+              (let* ((pins (sym-insns text s-prb (dec/MODE-DISP)))
+                     ;; H3a: invert `jb` (`0F 82`) -> `jae` (`0F 83`) after `cmp eax, 7`!
+                     (ijb (find-insn pins (lambda ((i dec/DecInsn)) -> bool
+                                            (and (fx= (dec/decinsn-op i) (dec/OP-JCC)) (fx= (dec/decinsn-cc i) (enc/CC-B))))))
+                     (h3a (if (null ijb) bs (patch-text bs obj (fx+ (dec/decinsn-off ijb) 1) (mk-bs (list 131) (strbuf-new 1)))))
+                     ;; H3b: invert `jne` (`0F 85`) -> `je` (`0F 84`) after leaf-1 `0x18001000` check!
+                     (ijne (find-insn pins (lambda ((i dec/DecInsn)) -> bool
+                                             (and (fx= (dec/decinsn-op i) (dec/OP-JCC)) (fx= (dec/decinsn-cc i) (enc/CC-NE))))))
+                     (h3b (if (null ijne) bs (patch-text bs obj (fx+ (dec/decinsn-off ijne) 1) (mk-bs (list 132) (strbuf-new 1)))))
+                     ;; H3c: evade `mov eax, 2; mov [state], eax` by patching `mov eax, 2` (`B8 02 00 00 00`) to `mov ecx, 2` (`B9 02 00 00 00`)!
+                     (im2 (find-insn pins (lambda ((i dec/DecInsn)) -> bool
+                                            (and (fx= (dec/decinsn-op i) (dec/OP-MOV)) (not (dec/decinsn-has-mem i))
+                                                 (fx= (dec/decinsn-dst i) 0) (fx= (dec/decinsn-imm i) 2)))))
+                     (h3c (if (null im2) bs (patch-text bs obj (dec/decinsn-off im2) (mk-bs (list 185) (strbuf-new 1)))))
+                     ;; H3d: evade `mov eax, 2; mov [state], eax` by replacing `mov eax, 2` with 5 `0x90` NOPs!
+                     (h3d (if (null im2) bs (patch-text bs obj (dec/decinsn-off im2) (nops 5 (strbuf-new 5)))))
+                     ;; M4a: `.rodata`-backed `adsp_x64_isa_state` (patch `st_shndx` from `.bss` to `.rodata`!)
+                     (st-sh-off (fx+ (od/decsec-off s-sym) (fx+ (fx* (od/decsym-idx s-st) 24) 6)))
+                     (ro-i (od/decsec-idx s-ro))
+                     (m4a (patch-bytes bs st-sh-off (mk-bs (list (fxand ro-i 255) (fxand (fxshr ro-i 8) 255)) (strbuf-new 2))))
+                     ;; M4b: swap `_process` fallback target `_c11_process` -> `_c11_process_interleaved`!
+                     (m4b (mutate-reloc-sym-in bs obj (od/decsym-val s-proc) (fx+ (od/decsym-val s-proc) (od/decsym-size s-proc))
+                                               (cat pfx "_c11_process") (od/decsym-idx s-c11i)))
+                     ;; M4c: mutate first relocation type in `.rela.text` (`r_type` @ +8) to `R_X86_64_64 (1)`
+                     (m4c (patch-u32 bs (fx+ (od/decsec-off s-rel) 8) 1)))
+                (and (must-reject-c11 p h3a (au/C11-MODE-DISP) pfx)
+                     (must-reject-c11 p h3b (au/C11-MODE-DISP) pfx)
+                     (must-reject-c11 p h3c (au/C11-MODE-DISP) pfx)
+                     (must-reject-c11 p h3d (au/C11-MODE-DISP) pfx)
+                     (must-reject-c11 p m4a (au/C11-MODE-DISP) pfx)
+                     (must-reject-c11 p m4b (au/C11-MODE-DISP) pfx)
+                     (must-reject-c11 p m4c (au/C11-MODE-DISP) pfx)))))))))))
+
+;; 8. Hardening mutants sealing decoder/ELF/auditor bypasses:
+;;    - `vpextrd [rsp+40], xmm0, 0` (MXCSR overwrite), `vmovq rsp, xmm0` & `vcvttss2si esp, xmm0` (GPR-writing VEX),
+;;    - mid-body ABI base-reg clobber (`add rbx, 16`, `mov r13, rax`), `49 90` (`xchg r8, rax` vs NOP),
+;;    - 64-bit `r_addend` fixnum wrap (`0x7FFFFFFF_FFFFFFFC`), missing non-FP callee-save restores,
+;;    - reg-reg `mov ebx, eax` masquerading as FP epilogue restore, and probe `jmp -> store2` / missing `xor ecx, ecx`.
+(def- t-mutants-hardening-seals () -> bool
+  (let* ((p (kw1/w1-gain-mix t))
+         (pfx (ir/kernel-name (sc/program-kernel p))))
+    (match (ex64/emit-x64-elf p)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (od/decode-x64-elf64 bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (let* ((s-proc (find-sym (od/decobj-syms obj) (cat pfx "_process")))
+                 (s-int (find-sym (od/decobj-syms obj) (cat pfx "_process_interleaved")))
+                 (s-rpn (find-sym (od/decobj-syms obj) (cat pfx "_ring_push_n")))
+                 (s-rel (find-sec (od/decobj-secs obj) ".rela.text"))
+                 (text (od/decobj-text obj)))
+            (if (or (null s-proc) (null s-int) (null s-rpn) (null s-rel)) nil
+              (let* ((ins-p (sym-insns text s-proc (dec/MODE-DIRECT)))
+                     (ins-i (sym-insns text s-int (dec/MODE-DIRECT)))
+                     (ins-r (sym-insns text s-rpn (dec/MODE-DIRECT)))
+                     (itst (find-insn ins-p (lambda ((i dec/DecInsn)) -> bool
+                                              (and (fx= (dec/decinsn-op i) (dec/OP-TEST))
+                                                   (fx= (dec/decinsn-dst i) 14) (fx= (dec/decinsn-src1 i) 14)))))
+                     (itsti (find-insn ins-i (lambda ((i dec/DecInsn)) -> bool
+                                               (and (fx= (dec/decinsn-op i) (dec/OP-TEST))
+                                                    (fx= (dec/decinsn-dst i) 14) (fx= (dec/decinsn-src1 i) 14)))))
+                     (f0 (if (null itst) -1 (dec/decinsn-off itst)))
+                     (f0i (if (null itsti) -1 (dec/decinsn-off itsti)))
+                     (pad16 (lambda ((xs (list i64))) -> str
+                              (cat (mk-bs xs (strbuf-new (len xs)))
+                                   (nops (fx- 16 (len xs)) (strbuf-new (fx- 16 (len xs)))))))
+                     ;; 1. `vpextrd [rsp+40], xmm0, 0` (MXCSR overwrite via VEX memory store!)
+                     (m-vp (patch-text bs obj f0 (funcall pad16 (list 196 227 121 22 68 36 40 0))))
+                     ;; 2. `vmovq rsp, xmm0` & `vcvttss2si esp, xmm0` (GPR-writing VEX clobbering `rsp`!)
+                     (m-vq (patch-text bs obj f0 (funcall pad16 (list 196 225 249 126 196))))
+                     (m-vc (patch-text bs obj f0 (funcall pad16 (list 197 250 44 224))))
+                     ;; 3. Mid-body ABI base-pointer clobbers (`add rbx, 16` in `_process`, `mov r13, rax` in `_process_interleaved`)
+                     (m-rbx (patch-text bs obj f0 (funcall pad16 (list 72 131 195 16))))
+                     (m-r13 (patch-text bs obj f0i (funcall pad16 (list 73 137 197))))
+                     ;; 4. `49 90` (`xchg r8, rax` disguised as NOP!)
+                     (m-xchg (patch-text bs obj f0 (funcall pad16 (list 73 144))))
+                     ;; 5. 64-bit `r_addend` fixnum-truncation bypass (`0x7FFFFFFF_FFFFFFFC`!)
+                     (m-add (patch-bytes bs (fx+ (od/decsec-off s-rel) 20) (mk-bs (list 255 255 255 127) (strbuf-new 4))))
+                     ;; 6. Non-FP `_ring_push_n` NOPed callee-save restores (`rbx, r12..r15`)
+                     (ir0 (nth (fx- (len ins-r) 8) ins-r))
+                     (ir4 (nth (fx- (len ins-r) 4) ins-r))
+                     (rspan (fx- (fx+ (dec/decinsn-off ir4) (dec/decinsn-len ir4)) (dec/decinsn-off ir0)))
+                     (m-cs (patch-text bs obj (dec/decinsn-off ir0) (nops rspan (strbuf-new rspan))))
+                     ;; 7. FP `_process` epilogue `mov rbx, [rsp+0]` (`48 8B 1C 24`, 4B) -> `mov ebx, eax; nop; nop` (`89 C3 90 90`)
+                     (ip-rbx (nth (fx- (len ins-p) 8) ins-p))
+                     (m-ep (patch-text bs obj (dec/decinsn-off ip-rbx) (mk-bs (list 137 195 144 144) (strbuf-new 4))))
+                     ;; 8. Dispatcher probe bypasses (`jmp pass-idx` & NOPing `xor ecx, ecx` before `xgetbv`)
+                     (ok-disp (t-mutants-probe-dom p pfx)))
+                (and (fx>= f0 0) (fx>= f0i 0) ok-disp
+                     (must-reject p m-vp) (must-reject p m-vq) (must-reject p m-vc)
+                     (must-reject p m-rbx) (must-reject p m-r13) (must-reject p m-xchg)
+                     (must-reject p m-add) (must-reject p m-cs) (must-reject p m-ep)))))))))))
+
+;; Verify dispatcher probe CFG dominance (`jmp pass-idx` skipping all 4 CPUID/XGETBV checks) and `xor ecx, ecx` setup.
+(def- t-mutants-probe-dom ((p sc/Program) (pfx str)) -> bool
+  (match (ex64/emit-x64-dispatcher-elf p)
+    ((res/Err _) nil)
+    ((res/Ok dbs)
+     (match (od/decode-x64-elf64 dbs)
+       ((res/Err _) nil)
+       ((res/Ok dobj)
+        (let ((sprb (find-sym (od/decobj-syms dobj) (cat "__" pfx "_x64_probe_isa"))))
+          (if (null sprb) nil
+            (let* ((pins (sym-insns (od/decobj-text dobj) sprb (dec/MODE-DISP)))
+                   (im2 (find-insn pins (lambda ((i dec/DecInsn)) -> bool
+                                          (and (fx= (dec/decinsn-op i) (dec/OP-MOV)) (not (dec/decinsn-has-mem i))
+                                               (fx= (dec/decinsn-dst i) 0) (fx= (dec/decinsn-imm i) 2)))))
+                   (ixg-i (find-idx-ins pins 0 (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-op i) (dec/OP-XGETBV)))))
+                   (i5 (nth 5 pins)))
+              (if (or (null im2) (fx< ixg-i 1)) nil
+                (let* ((rel (fx- (dec/decinsn-off im2) (fx+ (dec/decinsn-off i5) 5)))
+                       (m-jmp (patch-text dbs dobj (dec/decinsn-off i5)
+                                          (mk-bs (list 233 (fxand rel 255) (fxand (fxshr rel 8) 255)
+                                                       (fxand (fxshr rel 16) 255) (fxand (fxshr rel 24) 255)) (strbuf-new 5))))
+                       (ixg-pre (nth (fx- ixg-i 1) pins))
+                       (m-xcx (patch-text dbs dobj (dec/decinsn-off ixg-pre)
+                                          (nops (dec/decinsn-len ixg-pre) (strbuf-new (dec/decinsn-len ixg-pre))))))
+                  (and (must-reject-c11 p m-jmp (au/C11-MODE-DISP) pfx)
+                       (must-reject-c11 p m-xcx (au/C11-MODE-DISP) pfx))))))))))))
+
+;; Replace the instruction at `idx` of `insns` with same-length bytes `xs` (exact-length patch, no spill-over).
+(def- patch-insn ((bs str) (obj od/DecObj) (insns (list dec/DecInsn)) (idx i64) (xs (list i64))) -> str
+  (let ((i (nth idx insns)))
+    (if (fx= (dec/decinsn-len i) (len xs)) (patch-text bs obj (dec/decinsn-off i) (mk-bs xs (strbuf-new (len xs)))) "")))
+
+;; Assert that `audit-x64-elf p bs` ACCEPTS `bs` (control for an exact-length patch site).
+(def- must-accept ((p sc/Program) (bs str)) -> bool
+  (and (not (equal bs "")) (null (au/audit-x64-elf p bs))))
+
+;; Same-length seals: `sete bh` (no REX: writes rbx bits 8..15), `div ecx` / `sete dh` leaving rdx unmodeled before
+;; `mov [rdx], eax`, and `xor cl, cl` (8-bit, keeps ecx bits 8..31) before `xgetbv`; each with an accepted control.
+(def- t-mutants-byte-reg-seals () -> bool
+  (let* ((p (kw1/w1-gain-mix t))
+         (pfx (ir/kernel-name (sc/program-kernel p))))
+    (match (ex64/emit-x64-elf p)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (od/decode-x64-elf64 bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (let* ((s-proc (find-sym (od/decobj-syms obj) (cat pfx "_process")))
+                 (s-int (find-sym (od/decobj-syms obj) (cat pfx "_process_interleaved")))
+                 (text (od/decobj-text obj)))
+            (if (or (null s-proc) (null s-int)) nil
+              (let* ((ins-p (sym-insns text s-proc (dec/MODE-DIRECT)))
+                     (ins-i (sym-insns text s-int (dec/MODE-DIRECT)))
+                     ;; `_process` idx 18 is `test rbx, rbx` (3B); `_process_interleaved` idx 25 + 26 are 3B + 3B.
+                     (k18 (nth 18 ins-p))
+                     (k25 (nth 25 ins-i))
+                     (k26 (nth 26 ins-i))
+                     (int6 (lambda ((xs (list i64))) -> str
+                             (if (and (fx= (dec/decinsn-len k25) 3) (fx= (dec/decinsn-len k26) 3))
+                               (patch-text bs obj (dec/decinsn-off k25) (mk-bs xs (strbuf-new 6))) ""))))
+                (and (fx= (dec/decinsn-op k18) (dec/OP-TEST)) (fx= (dec/decinsn-dst k18) 3)
+                     (must-accept p (patch-insn bs obj ins-p 18 (list 15 148 192)))
+                     (must-reject p (patch-insn bs obj ins-p 18 (list 15 148 199)))
+                     (must-reject p (patch-insn bs obj ins-p 18 (list 15 149 199)))
+                     (must-accept p (funcall int6 (list 144 144 144 144 144 144)))
+                     (must-reject p (funcall int6 (list 247 241 137 2 144 144)))
+                     (must-reject p (funcall int6 (list 15 148 198 137 2 144)))
+                     (t-mutants-probe-zero-width p pfx)))))))))))
+
+;; `xor cl, cl` / `mov cl, 0` / `xor al, al` in place of the probe's 32-bit zeroing must be rejected.
+(def- t-mutants-probe-zero-width ((p sc/Program) (pfx str)) -> bool
+  (match (ex64/emit-x64-dispatcher-elf p)
+    ((res/Err _) nil)
+    ((res/Ok dbs)
+     (match (od/decode-x64-elf64 dbs)
+       ((res/Err _) nil)
+       ((res/Ok dobj)
+        (let ((sprb (find-sym (od/decobj-syms dobj) (cat "__" pfx "_x64_probe_isa"))))
+          (if (null sprb) nil
+            (let* ((pins (sym-insns (od/decobj-text dobj) sprb (dec/MODE-DISP)))
+                   (ixg (find-idx-ins pins 0 (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-op i) (dec/OP-XGETBV)))))
+                   (icp (find-idx-ins pins 0 (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-op i) (dec/OP-CPUID)))))
+                   (pxg (if (fx< ixg 1) nil (nth (fx- ixg 1) pins)))
+                   (pc0 (if (fx< icp 2) nil (nth (fx- icp 2) pins)))
+                   (rep (lambda ((ins (? dec/DecInsn)) (xs (list i64))) -> str
+                          (if (or (null ins) (not (fx= (dec/decinsn-len ins) 2))) ""
+                            (patch-text dbs dobj (dec/decinsn-off ins) (mk-bs xs (strbuf-new 2)))))))
+              (and (not (null pxg)) (not (null pc0))
+                   (null (au/audit-x64-c11-elf p dbs (au/C11-MODE-DISP) pfx))
+                   (must-reject-c11 p (funcall rep pxg (list 48 201)) (au/C11-MODE-DISP) pfx)
+                   (must-reject-c11 p (funcall rep pxg (list 177 0)) (au/C11-MODE-DISP) pfx)
+                   (must-reject-c11 p (funcall rep pc0 (list 48 192)) (au/C11-MODE-DISP) pfx))))))))))
+
+;; Append one extra 64-byte section header reusing `src-sec-idx`'s name offset with mutated `sh_type` & `sh_flags`.
+(def- append-extra-shdr ((bs str) (src-sec-idx i64) (new-stype i64) (new-flags i64)) -> str
+  (let* ((shoff (fxor (byte bs 40) (fxor (fxshl (byte bs 41) 8)
+                                         (fxor (fxshl (byte bs 42) 16) (fxshl (byte bs 43) 24)))))
+         (shnum (fxor (byte bs 60) (fxshl (byte bs 61) 8)))
+         (src-off (fx+ shoff (fx* src-sec-idx 64)))
+         (hdr0 (sub bs src-off (fx+ src-off 64)))
+         (hdr1 (patch-u32 hdr0 4 new-stype))
+         (hdr2 (patch-u32 (patch-u32 hdr1 8 new-flags) 12 0))
+         (hdr3 (patch-u32 (patch-u32 hdr2 32 0) 36 0))
+         (n1 (fx+ shnum 1))
+         (b1 (patch-bytes bs 60 (mk-bs (list (fxand n1 255) (fxand (fxshr n1 8) 255)) (strbuf-new 2)))))
+    (cat b1 hdr3)))
+
+;; LOW-2 seals for F4 (ABI binding + r12/r13/r14 constancy) and F7 (32-bit prologue/restore/add-esp + r15 drop).
+(def- t-low2-abi-epilogue ((p sc/Program) (bs str) (obj od/DecObj)
+                           (ins-p (list dec/DecInsn)) (ins-r (list dec/DecInsn))) -> bool
+  (let* ((np (len ins-p))
+         (nr (len ins-r))
+         (p-add (nth (fx- np 3) ins-p))
+         (r-add (nth (fx- nr 3) ins-r)))
+    (and
+      ;; F4 ABI-binding source (`mov rbx, rsi`), width (`mov r14, rcx`), and mem-load (`mov r13, [rdx]`)
+      (must-reject p (patch-insn bs obj ins-p 14 (list 72 137 243)))
+      (must-reject p (patch-insn bs obj ins-p 17 (list 73 137 206)))
+      (must-reject p (patch-insn bs obj ins-p 16 (list 76 139 42)))
+      ;; F4 mid-body constancy for `r12`, `r13` (planar: independent of store provenance!), and `r14`
+      (must-reject p (patch-insn bs obj ins-p 18 (list 65 137 196)))
+      (must-reject p (patch-insn bs obj ins-p 18 (list 65 137 197)))
+      (must-reject p (patch-insn bs obj ins-p 18 (list 65 137 198)))
+      ;; F7 prologue 32-bit `mov ebp, esp` & 32-bit `mov [rsp+0], ebx`
+      (must-reject p (patch-insn bs obj ins-p 1 (list 137 229 144)))
+      (must-reject p (patch-insn bs obj ins-p 3 (list 137 28 36 144)))
+      ;; F7 FP epilogue 32-bit `mov ebx, [rsp+0]`, non-rsp `mov rbx, [rax]`, dropped `r15`, 32-bit `add esp`
+      (must-reject p (patch-insn bs obj ins-p (fx- np 8) (list 139 28 36 144)))
+      (must-reject p (patch-insn bs obj ins-p (fx- np 8) (list 72 139 24 144)))
+      (must-reject p (patch-insn bs obj ins-p (fx- np 4) (list 144 144 144 144 144)))
+      (must-reject p (patch-text bs obj (dec/decinsn-off p-add) (mk-bs (list 144) (strbuf-new 1))))
+      ;; F7 non-FP `_ring_push_n` epilogue dropped `r15` & 32-bit `add esp`
+      (must-reject p (patch-insn bs obj ins-r (fx- nr 4) (list 144 144 144 144 144)))
+      (must-reject p (patch-text bs obj (dec/decinsn-off r-add) (mk-bs (list 144) (strbuf-new 1)))))))
+
+;; Find first back-edge `(hidx . jidx)` in `ins` whose `jidx - hidx` lies in `[min-sp, max-sp]`, else `(-1 . -1)`.
+(def- find-be-span ((ins (list dec/DecInsn)) (idx i64) (min-sp i64) (max-sp i64)) -> (pair i64 i64)
+  (if (fx>= idx (len ins)) (cons -1 -1)
+    (let ((cur (nth idx ins)))
+      (if (and (fx= (dec/decinsn-op cur) (dec/OP-JMP)) (fx< (dec/decinsn-target cur) (dec/decinsn-off cur)))
+        (let* ((tgt (dec/decinsn-target cur))
+               (hidx (find-idx-ins ins 0 (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-off i) tgt))))
+               (sp (fx- idx hidx)))
+          (if (and (fx>= hidx 0) (fx>= sp min-sp) (fx<= sp max-sp))
+            (cons hidx idx)
+            (find-be-span ins (fx+ idx 1) min-sp max-sp)))
+        (find-be-span ins (fx+ idx 1) min-sp max-sp)))))
+
+;; Byte span covering instructions `[lo .. hi]` inclusive in `ins`.
+(def- span-bytes ((ins (list dec/DecInsn)) (lo i64) (hi i64)) -> i64
+  (let ((a (nth lo ins)) (b (nth hi ins)))
+    (fx- (fx+ (dec/decinsn-off b) (dec/decinsn-len b)) (dec/decinsn-off a))))
+
+;; Patch `xs` padded with NOPs to exact byte length `tot` at instruction `lo` in `ins`.
+(def- patch-span-nop ((bs str) (obj od/DecObj) (ins (list dec/DecInsn)) (lo i64) (hi i64) (xs (list i64))) -> str
+  (let ((tot (span-bytes ins lo hi)))
+    (if (fx< tot (len xs)) ""
+      (patch-text bs obj (dec/decinsn-off (nth lo ins))
+                  (cat (mk-bs xs (strbuf-new (len xs)))
+                       (nops (fx- tot (len xs)) (strbuf-new (fx- tot (len xs)))))))))
+
+;; LOW-2 F3 VEX GPR writers (`vpextrw`/`vpextrd`/`vmovq rbp`/`step-role-map`) plus P2 (`add` laundering/`rsp` leak) & P3 (`div`).
+(def- t-low2-vex-p2-p3 ((p sc/Program) (bs str) (obj od/DecObj)
+                        (ins-p (list dec/DecInsn)) (ins-i (list dec/DecInsn))) -> bool
+  (let* ((itst (find-insn ins-p (lambda ((i dec/DecInsn)) -> bool
+                                  (and (fx= (dec/decinsn-op i) (dec/OP-TEST))
+                                       (fx= (dec/decinsn-dst i) 14) (fx= (dec/decinsn-src1 i) 14)))))
+         (itsti (find-insn ins-i (lambda ((i dec/DecInsn)) -> bool
+                                   (and (fx= (dec/decinsn-op i) (dec/OP-TEST))
+                                        (fx= (dec/decinsn-dst i) 14) (fx= (dec/decinsn-src1 i) 14)))))
+         (f0 (if (null itst) -1 (dec/decinsn-off itst)))
+         (f0i (if (null itsti) -1 (dec/decinsn-off itsti)))
+         (pad16 (lambda ((xs (list i64))) -> str
+                  (cat (mk-bs xs (strbuf-new (len xs)))
+                       (nops (fx- 16 (len xs)) (strbuf-new (fx- 16 (len xs)))))))
+         (k22 (nth 22 ins-p)) (k27 (nth 27 ins-p))
+         (sp22 (fx- (fx+ (dec/decinsn-off k27) (dec/decinsn-len k27)) (dec/decinsn-off k22)))
+         ;; P2 `ret_overwrite`: `mov rax,rsp; sub rax,rbx; lea rcx,[rbx+400]; add rcx,rax; mov [rcx-136],rdx`
+         (ret-ow (list 72 137 224 72 41 216 72 141 139 144 1 0 0 72 1 193 72 137 145 120 255 255 255))
+         (pad26 (lambda ((xs (list i64))) -> str
+                  (if (fx< sp22 (len xs)) ""
+                    (patch-text bs obj (dec/decinsn-off k22)
+                                (cat (mk-bs xs (strbuf-new (len xs)))
+                                     (nops (fx- sp22 (len xs)) (strbuf-new (fx- sp22 (len xs)))))))))
+         ;; Interleaved due-events loop (found dynamically): `lea r15, [rbx+400]` before head (`h-3..h-2`),
+         ;; `mov [r15], eax` in body (`h+8`), and `lea r15, [r15 + (hi << 24)]` before back-edge (`j-6..j-5`).
+         (be-pr (find-be-span ins-i 0 80 120))
+         (be-h (car be-pr)) (be-j (cdr be-pr))
+         (be-ok (and (fx>= be-h 3) (fx> be-j (fx+ be-h 14))
+                     (fx>= (span-bytes ins-i (fx- be-h 3) (fx- be-h 2)) 7)
+                     (fx>= (span-bytes ins-i (fx+ be-h 8) (fx+ be-h 8)) 4)
+                     (fx>= (span-bytes ins-i (fx- be-j 6) (fx- be-j 5)) 7)))
+         (be-loop (lambda ((hi i64)) -> str
+                    (if (not be-ok) ""
+                      (patch-span-nop
+                        (patch-span-nop
+                          (patch-span-nop bs obj ins-i (fx- be-h 3) (fx- be-h 2) (list 76 141 187 144 1 0 0))
+                          obj ins-i (fx+ be-h 8) (fx+ be-h 8) (list 65 137 7 144))
+                        obj ins-i (fx- be-j 6) (fx- be-j 5) (list 77 141 191 0 0 0 hi)))))
+         ;; Frame loop in `_process` (found dynamically): 4-reg copy chain `r8 <- r9 <- r10 <- r11`
+         ;; (`lea r8,[rbx+400]; mov r9,r8; mov r10,r9; mov r11,r10` at `h-5..h-1`, shift+`lea r11,[r11+(hi<<24)]`
+         ;; at `h+3..h+5`) requires 4 fixpoint lowering passes to invalidate `r8` (kills `role-sub-p` always-true mutant!).
+         (ch-pr (find-be-span ins-p 436 25 60))
+         (ch-h (car ch-pr)) (ch-j (cdr ch-pr))
+         (ch-ok (and (fx>= ch-h 5) (fx> ch-j (fx+ ch-h 6))
+                     (fx>= (span-bytes ins-p (fx- ch-h 5) (fx- ch-h 1)) 16)
+                     (fx>= (span-bytes ins-p (fx+ ch-h 3) (fx+ ch-h 5)) 19)))
+         (ch-loop (lambda ((hi i64)) -> str
+                    (if (not ch-ok) ""
+                      (patch-span-nop
+                        (patch-span-nop bs obj ins-p (fx- ch-h 5) (fx- ch-h 1)
+                                        (list 76 141 131 144 1 0 0 77 137 193 77 137 202 77 137 211))
+                        obj ins-p (fx+ ch-h 3) (fx+ ch-h 5)
+                        (list 65 137 0 77 137 200 77 137 209 77 137 218 77 141 155 0 0 0 hi)))))
+         (m-retow (if (fx< sp22 (len ret-ow)) ""
+                    (patch-text bs obj (dec/decinsn-off k22)
+                                (cat (mk-bs ret-ow (strbuf-new (len ret-ow)))
+                                     (nops (fx- sp22 (len ret-ow)) (strbuf-new (fx- sp22 (len ret-ow))))))))
+         ;; Positive control for P3: `biquad8` emits guarded `div edi` in partial-bank validation and must audit clean!
+         (ok-bq (match (ex64/emit-x64-elf (kw1/w1-biquad8 t)) ((res/Ok _) t) (_ nil))))
+    (and (fx>= f0 0) (fx>= f0i 0) ok-bq (not (equal m-retow ""))
+         ;; F3: `vpextrw esp,xmm0,0`, reg `vpextrd esp,xmm0,0`, `vmovq rbp,xmm0`, `vmovq rdx,xmm0; mov [rdx],eax`
+         (must-reject p (patch-text bs obj f0 (funcall pad16 (list 197 249 197 224 0))))
+         (must-reject p (patch-text bs obj f0 (funcall pad16 (list 196 227 121 22 196 0))))
+         (must-reject p (patch-text bs obj f0 (funcall pad16 (list 196 225 249 126 197))))
+         (must-reject p (patch-text bs obj f0i (funcall pad16 (list 196 225 249 126 194 137 2))))
+         ;; P2: `ret_overwrite`, pure `SLAB-WR + add` laundering, `mov rax, rsp`, and `lea rax, [rsp+0]`
+         (must-reject p m-retow)
+         (must-reject p (patch-text bs obj f0 (funcall pad16 (list 72 141 131 144 1 0 0 72 1 200 137 16))))
+         (must-reject p (patch-insn bs obj ins-p 18 (list 72 137 224)))
+         (must-reject p (patch-insn bs obj ins-p 18 (list 72 137 232)))
+         (must-reject p (patch-text bs obj f0 (funcall pad16 (list 72 141 4 36))))
+         ;; P2: role laundering through a SIB-indexed `lea` and an unbounded slab-pointer displacement
+         (must-reject p (patch-text bs obj f0 (funcall pad16 (list 72 141 140 195 144 1 0 0 72 137 17))))
+         (must-reject p (patch-text bs obj f0 (funcall pad16 (list 72 141 139 144 1 0 0 72 137 145 0 0 0 64))))
+         ;; P2 positive control: an in-slab displacement through the same `lea` pointer stays accepted
+         (must-accept p (patch-text bs obj f0 (funcall pad16 (list 72 141 139 144 1 0 0 72 137 81 16))))
+         ;; P2: the store bound is the pointer's slab offset + `disp` (`[slab+2440+5880]`), not `disp` alone
+         (must-reject p (patch-text bs obj f0 (funcall pad16 (list 72 141 139 136 9 0 0 72 137 145 248 22 0 0))))
+         ;; P2: chained `lea rcx, [rcx + disp]` keeps the summed offset (1 GiB past, header @0) and in-slab control
+         (must-reject p (funcall pad26 (list 72 141 139 144 1 0 0 72 141 137 0 0 0 64 72 137 17)))
+         (must-reject p (funcall pad26 (list 72 141 139 144 1 0 0 72 141 137 112 254 255 255 72 137 17)))
+         (must-accept p (funcall pad26 (list 72 141 139 144 1 0 0 72 141 137 16 0 0 0 72 137 17)))
+         ;; P2: 32-bit `lea ecx, [rbx+400]` and `mov ecx, ecx` truncate the pointer, so they carry no slab role
+         (must-reject p (patch-text bs obj f0 (funcall pad16 (list 141 139 144 1 0 0 72 137 17))))
+         (must-reject p (patch-text bs obj f0 (funcall pad16 (list 72 141 139 144 1 0 0 137 201 72 137 17))))
+         ;; P2: chained 32-bit `lea ecx, [rcx+16]`, a pointer moved below the slab, and the exact slab-end boundary
+         (must-reject p (funcall pad26 (list 72 141 139 144 1 0 0 141 137 16 0 0 0 72 137 17)))
+         (must-reject p (funcall pad26 (list 72 141 139 144 1 0 0 72 141 137 0 240 255 255 72 137 17)))
+         (must-reject p (patch-text bs obj f0 (funcall pad16 (list 72 141 139 144 1 0 0 72 137 145 108 21 0 0))))
+         (must-accept p (patch-text bs obj f0 (funcall pad16 (list 72 141 139 144 1 0 0 72 137 145 104 21 0 0))))
+         ;; P2: `mov rax, rcx` and an `SLAB-ES` `add` carry the slab offset into the store bound
+         (must-reject p (funcall pad26 (list 72 141 139 136 9 0 0 72 137 200 72 137 144 248 22 0 0)))
+         (must-reject p (funcall pad26 (list 72 141 139 144 19 0 0 72 1 200 72 137 144 240 22 0 0)))
+         ;; P2 joins: a forward `jmp`/`jne` over the role-establishing `lea` meets the taken path's UNK/other-offset rcx
+         (must-reject p (funcall pad26 (list 72 137 193 233 7 0 0 0 72 141 139 144 1 0 0 72 137 17)))
+         (must-reject p (funcall pad26 (list 72 137 193 15 133 7 0 0 0 72 141 139 144 1 0 0 72 137 17)))
+         (must-reject p (funcall pad26 (list 72 141 139 136 22 0 0 233 7 0 0 0 72 141 139 144 1 0 0 72 137 145 232 3 0 0)))
+         (must-reject p (funcall pad26 (list 72 137 193 233 12 0 0 0 72 141 139 144 1 0 0 233 0 0 0 0 72 137 17)))
+         (must-accept p (funcall pad26 (list 72 141 139 144 1 0 0 233 7 0 0 0 72 141 139 144 1 0 0 72 137 17)))
+         ;; P2 back-edge: a loop body that re-points `r15` by 1 GiB voids the head's `[slab+400]` (offset-0 control)
+         (must-reject p (funcall be-loop 64))
+         (must-accept p (funcall be-loop 0))
+         ;; P2 back-edge 4-reg copy chain (`r8 <- r9 <- r10 <- r11`): needs 4 fixpoint lowering passes (offset-0 control)
+         (must-reject p (funcall ch-loop 64))
+         (must-accept p (funcall ch-loop 0))
+         ;; P3: unguarded `div ecx` in `_process`, and a guarded `div` ENTERED past its own guard
+         (must-reject p (patch-insn bs obj ins-p 18 (list 247 241 144)))
+         (must-reject p (funcall pad26 (list 233 10 0 0 0 49 210 133 201 15 132 2 0 0 0 247 241)))
+         (must-accept p (funcall pad26 (list 144 144 144 144 144 49 210 133 201 15 132 2 0 0 0 247 241))))))
+
+;; LOW-2 F8 pure dominance (`jmp c7-2` / `jmp c1-2` leaving `pass-idx` untargeted) + leaf-1/7 zero checks + P1 ELF types.
+(def- t-low2-probe-p1 ((p sc/Program) (pfx str) (bs str) (obj od/DecObj)) -> bool
+  (match (ex64/emit-x64-dispatcher-elf p)
+    ((res/Err _) nil)
+    ((res/Ok dbs)
+     (match (od/decode-x64-elf64 dbs)
+       ((res/Err _) nil)
+       ((res/Ok dobj)
+        (let* ((sprb (find-sym (od/decobj-syms dobj) (cat "__" pfx "_x64_probe_isa")))
+               (s-str (find-sec (od/decobj-secs obj) ".strtab"))
+               (ds-ro (find-sec (od/decobj-secs dobj) ".rodata"))
+               (ds-shs (find-sec (od/decobj-secs dobj) ".shstrtab"))
+               (s-sym (find-sec (od/decobj-secs obj) ".symtab"))
+               (ds-str (find-sec (od/decobj-secs dobj) ".strtab")))
+          (if (or (null sprb) (null s-str) (null s-sym) (null ds-str) (null ds-ro) (null ds-shs)) nil
+            (let* ((pins (sym-insns (od/decobj-text dobj) sprb (dec/MODE-DISP)))
+                   (i5 (nth 5 pins))
+                   (jmp-to (lambda ((tidx i64)) -> str
+                             (let ((rel (fx- (dec/decinsn-off (nth tidx pins)) (fx+ (dec/decinsn-off i5) 5))))
+                               (patch-text dbs dobj (dec/decinsn-off i5)
+                                           (mk-bs (list 233 (fxand rel 255) (fxand (fxshr rel 8) 255)
+                                                        (fxand (fxshr rel 16) 255) (fxand (fxshr rel 24) 255))
+                                                  (strbuf-new 5))))))
+                   (rep2 (lambda ((idx i64) (xs (list i64))) -> str
+                           (patch-text dbs dobj (dec/decinsn-off (nth idx pins)) (mk-bs xs (strbuf-new 2)))))
+                   ;; P1: `SHT_LLVM_DEPENDENT_LIBRARIES` (0x6fff4c04) named `.strtab` & `SHT_INIT_ARRAY` (14) named `.symtab`
+                   (shoff (fxor (byte bs 40) (fxor (fxshl (byte bs 41) 8)
+                                                   (fxor (fxshl (byte bs 42) 16) (fxshl (byte bs 43) 24)))))
+                   (m-str-fl (patch-u32 bs (fx+ shoff (fx+ (fx* (od/decsec-idx s-str) 64) 8)) 48))
+                   (dshoff (fxor (byte dbs 40) (fxor (fxshl (byte dbs 41) 8)
+                                                     (fxor (fxshl (byte dbs 42) 16) (fxshl (byte dbs 43) 24)))))
+                   (m-ro-exec (patch-u32 dbs (fx+ dshoff (fx+ (fx* (od/decsec-idx ds-ro) 64) 8)) 6))
+                   ;; `.rodata` renamed `.ctors.` in place (same length): linkers fold `.ctors.*` into `.init_array`
+                   (rnh (fx+ dshoff (fx* (od/decsec-idx ds-ro) 64)))
+                   (rnm (fx+ (od/decsec-off ds-shs)
+                             (fxor (byte dbs rnh) (fxor (fxshl (byte dbs (fx+ rnh 1)) 8)
+                                                        (fxor (fxshl (byte dbs (fx+ rnh 2)) 16)
+                                                              (fxshl (byte dbs (fx+ rnh 3)) 24))))))
+                   (m-ro-ctors (patch-u32 (patch-u32 dbs (fx+ rnm 1) 1919906915) (fx+ rnm 3) 779317871)))
+              (and
+                ;; F8 pure dominance bypasses (`idx 5 -> idx 11 (c1-2)` & `idx 5 -> idx 22 (c7-2)`, NOT `pass-idx`!)
+                (must-reject-c11 p (funcall jmp-to 11) (au/C11-MODE-DISP) pfx)
+                (must-reject-c11 p (funcall jmp-to 22) (au/C11-MODE-DISP) pfx)
+                ;; F8 leaf-1 (`idx 12`) & leaf-7 (`idx 23`) 8-bit `xor cl, cl` zeroing
+                (must-reject-c11 p (funcall rep2 12 (list 48 201)) (au/C11-MODE-DISP) pfx)
+                (must-reject-c11 p (funcall rep2 23 (list 48 201)) (au/C11-MODE-DISP) pfx)
+                ;; P1 ELF section-type / flag injection seals in direct & dispatcher modes
+                (must-reject p m-str-fl)
+                (must-reject p (append-extra-shdr bs (od/decsec-idx s-str) 1879002116 48))
+                (must-reject p (append-extra-shdr bs (od/decsec-idx s-sym) 14 3))
+                (must-reject-c11 p (append-extra-shdr dbs (od/decsec-idx ds-str) 1879002116 48)
+                                 (au/C11-MODE-DISP) pfx)
+                ;; P1: no C11/dispatcher section other than `.text` may be executable (`.init` code injection!)
+                (must-reject-c11 p m-ro-exec (au/C11-MODE-DISP) pfx)
+                (must-reject-c11 p (patch-u32 dbs (fx+ dshoff (fx+ (fx* (od/decsec-idx ds-ro) 64) 4)) 14)
+                                 (au/C11-MODE-DISP) pfx)
+                ;; P1: priority-suffixed constructor tables (`.ctors.*`, `.init_array.*`) are rejected too
+                (must-reject-c11 p m-ro-ctors (au/C11-MODE-DISP) pfx))))))))))
+
+;; 9. Targeted LOW-2 mutation-kill pins + P1/P2/P3 pre-existing auditor seals.
+(def- t-mutants-low2-and-preexist () -> bool
+  (let* ((p (kw1/w1-gain-mix t))
+         (pfx (ir/kernel-name (sc/program-kernel p))))
+    (match (ex64/emit-x64-elf p)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (od/decode-x64-elf64 bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (let* ((s-proc (find-sym (od/decobj-syms obj) (cat pfx "_process")))
+                 (s-int (find-sym (od/decobj-syms obj) (cat pfx "_process_interleaved")))
+                 (s-rpn (find-sym (od/decobj-syms obj) (cat pfx "_ring_push_n")))
+                 (text (od/decobj-text obj)))
+            (if (or (null s-proc) (null s-int) (null s-rpn)) nil
+              (let* ((ins-p (sym-insns text s-proc (dec/MODE-DIRECT)))
+                     (ins-i (sym-insns text s-int (dec/MODE-DIRECT)))
+                     (ins-r (sym-insns text s-rpn (dec/MODE-DIRECT))))
+                (and (t-low2-abi-epilogue p bs obj ins-p ins-r)
+                     (t-low2-vex-p2-p3 p bs obj ins-p ins-i)
+                     (t-low2-probe-p1 p pfx bs obj)))))))))))
+
+;; 10. Opus H3/H5 seals: VEX `vmovd esp, xmm0`, mid-body `mov rbx, rax`, and `_ring_push_n` header store `[rbx+0]`.
+(def- t-mutants-opus-h3-h5 () -> bool
+  (let* ((p (kw1/w1-gain-mix t))
+         (pfx (ir/kernel-name (sc/program-kernel p))))
+    (match (ex64/emit-x64-elf p)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (od/decode-x64-elf64 bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (let* ((s-proc (find-sym (od/decobj-syms obj) (cat pfx "_process")))
+                 (s-rpn (find-sym (od/decobj-syms obj) (cat pfx "_ring_push_n")))
+                 (text (od/decobj-text obj)))
+            (if (or (null s-proc) (null s-rpn)) nil
+              (let* ((ins-p (sym-insns text s-proc (dec/MODE-DIRECT)))
+                     (ins-r (sym-insns text s-rpn (dec/MODE-DIRECT)))
+                     ;; VEX `vmovd esp, xmm0` (4B: C5 F9 7E C4) inside `_process` (must trigger rsp mod rejection)
+                     (m-vmovd-esp (patch-span-nop bs obj ins-p 18 19 (list 197 249 126 196)))
+                     ;; Mid-body `mov rbx, rax` (3B: 48 89 C3) at idx 19 (must trigger rbx mod rejection)
+                     (m-mov-rbx (patch-span-nop bs obj ins-p 18 19 (list 72 137 195)))
+                     ;; Forbidden header store `mov [rbx+0], eax` (2B: 89 03) inside `_ring_push_n`
+                     (m-rpn-hdr (patch-span-nop bs obj ins-r 14 15 (list 137 3)))
+                     ;; R332 H5 bypass: SIB-indexed header store `mov [rbx + rcx*1 + 0], eax` (3B: 89 04 0B) in `_ring_push_n`
+                     (m-rpn-sib (patch-span-nop bs obj ins-r 14 15 (list 137 4 11)))
+                     ;; R332 H5 bypass: `lea r10, [rbx + 0]` (3B: 4C 8D 13) header-pointer leak in `_ring_push_n`
+                     (m-rpn-lea (patch-span-nop bs obj ins-r 14 15 (list 76 141 19)))
+                     ;; R332 H3 bypass: clobber `rdi` then reload `rbx` (`31 FF 48 89 FB`: `xor edi,edi; mov rbx,rdi`) at idx<=18
+                     (m-rbx-clob (patch-span-nop bs obj ins-p 14 16 (list 49 255 72 137 251))))
+                (and (must-reject p m-vmovd-esp)
+                     (must-reject p m-mov-rbx)
+                     (must-reject p m-rpn-hdr)
+                     (must-reject p m-rpn-sib)
+                     (must-reject p m-rpn-lea)
+                     (must-reject p m-rbx-clob)))))))))))
+
+;; 11. 256-bit YMM (`VEX.L=1`) auditor seals: upper-128 `.rodata` lane corruption, YMM in non-FP entry,
+;;     and 32-byte out-of-frame `[rsp + frame_sz - 16]` YMM stack overflow!
+(def- t-mutants-ymm256 () -> bool
+  (let* ((p (kw1/w2-svf16 t))
+         (pfx (ir/kernel-name (sc/program-kernel p))))
+    (match (ex64/emit-x64-elf p)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (od/decode-x64-elf64 bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (let* ((s-abs (find-sym (od/decobj-syms obj) "Lx64_abs_f32"))
+                 (s-c1 (find-sym (od/decobj-syms obj) "Lx64_c32_3f800000"))
+                 (s-abi (find-sym (od/decobj-syms obj) (cat pfx "_abi_version")))
+                 (s-proc (find-sym (od/decobj-syms obj) (cat pfx "_process")))
+                 (text (od/decobj-text obj)))
+            (if (or (null s-abs) (null s-c1) (null s-abi) (null s-proc)) nil
+              (let* ((ins-p (sym-insns text s-proc (dec/MODE-DIRECT)))
+                     (fbytes (dec/decinsn-imm (nth 2 ins-p)))
+                     ;; YMM1: corrupt lane 4 (upper 128-bit half, +16) of `Lx64_abs_f32`!
+                     (m-ro-abs (patch-rodata bs obj (fx+ (od/decsym-val s-abs) 16) (mk-bs (list 254 255 255 127) (strbuf-new 4))))
+                     ;; YMM2: corrupt lane 7 (+28) of `Lx64_c32_3f800000`!
+                     (m-ro-lit (patch-rodata bs obj (fx+ (od/decsym-val s-c1) 28) (mk-bs (list 1 0 128 63) (strbuf-new 4))))
+                     ;; YMM3: inject `vaddps ymm0, ymm0, ymm1` (`C5 FC 58 C1`) into non-FP `_abi_version`!
+                     (m-nonfp (patch-text bs obj (od/decsym-val s-abi) (mk-bs (list 197 252 88 193) (strbuf-new 4))))
+                     ;; YMM4: inject 32-byte `vmovups [rsp + frame_sz - 16], ymm0` (fits 16B, overflows 32B!)
+                     (oob-bs (car (enc/buf-finish (enc/x-vmov256-mr (enc/buf-new) 16 (enc/RSP) (fx- fbytes 16) 0) 0)))
+                     (m-oob32 (patch-span-nop bs obj ins-p 18 20
+                                              (list (byte oob-bs 0) (byte oob-bs 1) (byte oob-bs 2) (byte oob-bs 3)
+                                                    (byte oob-bs 4) (byte oob-bs 5) (byte oob-bs 6) (byte oob-bs 7)
+                                                    (byte oob-bs 8))))
+                     ;; YMM5: inject aligned 32-byte `vmovaps [rsp + 64], ymm0` (in-bounds, `#GP` on 16B ABI stack!)
+                     (alg-bs (car (enc/buf-finish (enc/x-vmov256-mr (enc/buf-new) 17 (enc/RSP) 64 0) 0)))
+                     (m-alg32 (patch-span-nop bs obj ins-p 18 20
+                                              (list (byte alg-bs 0) (byte alg-bs 1) (byte alg-bs 2)
+                                                    (byte alg-bs 3) (byte alg-bs 4) (byte alg-bs 5)))))
+                (and (must-reject p m-ro-abs)
+                     (must-reject p m-ro-lit)
+                     (must-reject p m-nonfp)
+                     (must-reject p m-oob32)
+                     (must-reject p m-alg32)))))))))))
+
+;; 12. YMM widening soundness regressions: reject loop-invariant `TF32x4` load, loop-carried RAW dependence,
+;;     duplicate accumulator `SSet`, shadowed accumulator, and 16B pinned `xmm14/15` read by 32B YMM op!
+(def- t-ymm-widen-soundness () -> bool
+  (let* ((v4 (ir/TF32x4))
+         (z4 (ir/XSplat v4 (ir/XF32 0)))
+         (o4 (ir/XSplat v4 (ir/XF32 1065353216)))
+         ;; Reject loop-invariant vector load (`XLoad TF32x4 p4 (IConst 0)`) inside widened loop
+         (st-inv (ir/make-step "n0" (ir/SKFrame) 0 1
+                   (list (ir/SLet "acc" v4 z4)
+                         (ir/SFor "i" 2
+                           (list (ir/SLet "a" v4 (ir/XLoad v4 "p4" (ir/IConst 0)))
+                                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") (ir/XVar "a")))))
+                         (ir/SOut 0 (ir/XHadd v4 (ir/XVar "acc"))))))
+         ;; Reject loop-carried RAW dependence (`SStore st[4*i+4]` + `XLoad st[4*i]`)
+         (st-raw (ir/make-step "n0" (ir/SKFrame) 0 1
+                   (list (ir/SLet "acc" v4 z4)
+                         (ir/SFor "i" 2
+                           (list (ir/SLet "v" v4 (ir/XLoad v4 "st" (ir/IMulc 4 (ir/IVar "i"))))
+                                 (ir/SStore v4 "st" (ir/IAdd (ir/IMulc 4 (ir/IVar "i")) (ir/IConst 4)) (ir/XVar "v"))
+                                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") (ir/XVar "v")))))
+                         (ir/SOut 0 (ir/XHadd v4 (ir/XVar "acc"))))))
+         ;; Reject duplicate `SSet` to same accumulator (breaks 0-ULP addition order!)
+         (st-dup (ir/make-step "n0" (ir/SKFrame) 0 1
+                   (list (ir/SLet "acc" v4 z4)
+                         (ir/SFor "i" 2
+                           (list (ir/SLet "v" v4 (ir/XLoad v4 "p8" (ir/IMulc 4 (ir/IVar "i"))))
+                                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") (ir/XVar "v")))
+                                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") o4))))
+                         (ir/SOut 0 (ir/XHadd v4 (ir/XVar "acc"))))))
+         ;; Reject inner `SLet` shadowing outer accumulator name
+         (st-shd (ir/make-step "n0" (ir/SKFrame) 0 1
+                   (list (ir/SLet "acc" v4 z4)
+                         (ir/SFor "i" 2
+                           (list (ir/SLet "acc" v4 (ir/XLoad v4 "p8" (ir/IMulc 4 (ir/IVar "i"))))
+                                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") o4))))
+                         (ir/SOut 0 (ir/XHadd v4 (ir/XVar "acc"))))))
+         ;; Pinned-YMM (`pin-p=t`, `ymm-p=t`) kernel using `FAbs` emits 32B `vmovdqa ymm14/15` and passes audit;
+         ;; mutating `vmovdqa ymm14` (`VEX.L=1`) down to 16B `vmovdqa xmm14` (`VEX.L=0`) MUST be rejected!
+         (p-pin (let* ((regs (list (ir/make-region "p8" (ir/EF32) 8 16 (ir/KConst) "")))
+                       (vals (list (ev/VF 1.0) (ev/VF 2.0) (ev/VF 3.0) (ev/VF 4.0)
+                                   (ev/VF -5.0) (ev/VF -6.0) (ev/VF -7.0) (ev/VF -8.0)))
+                       (st (ir/make-step "n0" (ir/SKFrame) 0 1
+                             (list (ir/SLet "acc" v4 z4)
+                                   (ir/SFor "i" 2
+                                     (list (ir/SLet "v" v4 (ir/XLoad v4 "p8" (ir/IMulc 4 (ir/IVar "i"))))
+                                           (ir/SLet "a" v4 (ir/XFUn (ir/FAbs) v4 (ir/XVar "v")))
+                                           (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") (ir/XVar "a")))))
+                                   (ir/SOut 0 (ir/XHadd v4 (ir/XVar "acc"))))))
+                       (k (ir/make-kernel "adsp_ymm_pin" 16 0 1 (list 48000) 4 8 4 t 16384 regs (list st))))
+                  (sc/program-build k 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil
+                                    (list (sc/make-constinit "p8" vals)) nil)))
+         (pin-ok
+           (match (ex64/emit-x64-elf p-pin)
+             ((res/Err _) nil)
+             ((res/Ok bs)
+              (match (od/decode-x64-elf64 bs)
+                ((res/Err _) nil)
+                ((res/Ok obj)
+                 (let* ((s-proc (find-sym (od/decobj-syms obj) "adsp_ymm_pin_process"))
+                        (ins-p (if (null s-proc) nil
+                                 (match (dec/decode-span (od/decobj-text obj) (od/decsym-val s-proc)
+                                                         (fx+ (od/decsym-val s-proc) (od/decsym-size s-proc))
+                                                         (dec/MODE-DIRECT))
+                                   ((res/Ok xs) xs) (_ nil))))
+                        ;; Locate the 32B `vmovdqa ymm14, [rip+Lx64_abs_f32]` and flip VEX.L bit (byte +1 bit 2) 1 -> 0!
+                        (p14-off (find-insn-off ins-p
+                                   (lambda ((i dec/DecInsn)) -> bool
+                                     (and (fx= (dec/decinsn-op i) (dec/OP-VMOV)) (fx= (dec/decinsn-width i) 32)
+                                          (fx= (dec/decinsn-dst i) 14) (fx= (dec/decinsn-mem-base i) -2)))))
+                        (b1 (if (fx< p14-off 0) 0 (byte (od/decobj-text obj) (fx+ p14-off 1))))
+                        (m-pin16 (if (fx< p14-off 0) ""
+                                   (patch-text bs obj (fx+ p14-off 1) (mk-bs (list (fxxor b1 4)) (strbuf-new 1))))))
+                   (and (fx>= p14-off 0) (must-reject p-pin m-pin16)))))))))
+    (and (null (vec/step-try-widen-vec8 st-inv))
+         (null (vec/step-try-widen-vec8 st-raw))
+         (null (vec/step-try-widen-vec8 st-dup))
+         (null (vec/step-try-widen-vec8 st-shd))
+         pin-ok)))
+
+;; M6-6 MEDIUM regression: verify `try-bulk-readout` accepts clean clamp-mode ring readout, rejects when another step
+;; mutates the clamp cursor (e.g. `idx := -2`), rejects `io_out` aliasing, and produces clean audited ELF!
+(def- t-bulk-readout-soundness () -> bool
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+         (regs (list (ir/make-region "ring" (ir/EF32) 16 16 (ir/KState) "n0")
+                     (ir/make-region "idx" (ir/EI32) 1 16 (ir/KState) "n0")))
+         (fr-body (list (ir/SLet "ri" i32 (ir/XLoad i32 "idx" (ir/IConst 0)))
+                        (ir/SOut 0 (ir/XLoad f32 "ring" (ir/IClamp 0 15 (ir/IVar "ri"))))
+                        (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1)))
+                        (ir/SStore i32 "idx" (ir/IConst 0)
+                                   (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ir/XInt i32 16))
+                                               (ir/XVar "rn") (ir/XInt i32 0)))))
+         (blk-clean (list (ir/SFor "i" 16
+                            (list (ir/SStore f32 "ring" (ir/IVar "i")
+                                             (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (ir/XF32 0))))))))
+         (blk-dirty (append blk-clean (list (ir/SStore i32 "idx" (ir/IConst 0) (ir/XInt i32 -2)))))
+         (mk-p (lambda ((nm str) (b-blk (list ir/Stmt))) -> sc/Program
+                 (let ((k (ir/make-kernel nm 16 1 1 (list 48000) 4 4 4 t 16384 regs
+                            (list (ir/make-step "n0" (ir/SKBlock 16) 1 0 b-blk)
+                                  (ir/make-step "n0" (ir/SKFrame) 0 1 fr-body)))))
+                   (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)) nil)
+                                     (list (sc/WireOut 1 0)) nil nil nil))))
+         (p-ok (funcall mk-p "adsp_ro_clean" blk-clean))
+         (p-bad (funcall mk-p "adsp_ro_dirty" blk-dirty))
+         (aud-ok (match (ex64/emit-x64-elf p-ok) ((res/Ok _) t) (_ nil)))
+         (aud-bad (match (ex64/emit-x64-elf p-bad) ((res/Ok _) t) (_ nil))))
+    (and (not (null (vec/try-bulk-readout p-ok)))
+         (null (vec/try-bulk-readout p-bad))
+         aud-ok aud-bad)))
+
+;; Append `n` copies of byte `b` onto `sb`.
+(def- push-rep-x ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-rep-x (strbuf-push-byte! sb b) b (fx- n 1))))
+
+;; Append one 64-byte ELF64 section header onto `sb`.
+(def- push-sh64-x ((sb !strbuf) (nm i64) (st i64) (fl i64) (off i64) (sz i64) (lk i64) (inf i64) (al i64) (es i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb nm) st))
+         ((s2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s1 fl) 0))
+         ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s2 off) sz))
+         ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 lk) inf)))
+    (strbuf-push-u64! (strbuf-push-u64! s4 al) es)))
+
+;; Append `n` ELF64 symbol entries referencing `.strtab` offsets `1 + i * step` (index 0 is STN_UNDEF).
+(def- push-syms-x ((sb !strbuf) (i i64) (n i64) (step i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((z (fx= i 0))
+           ((s1 !strbuf) (strbuf-push-u32! sb (if z 0 (fx+ 1 (fx* i step)))))
+           ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! s1 (if z 0 18)) 0) (if z 0 1)))
+           ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s2 0) 0)))
+      (push-syms-x s3 (fx+ i 1) n step))))
+
+;; Build a synthetic x86-64 ELF64 ET_REL object with `nsyms` symbols referencing a `strsz`-byte `.strtab`.
+(def- mk-hostile-x64-elf ((nsyms i64) (strsz i64) (step i64) (extra-sh i64)) -> str
+  (let* ((nul (bytes-byte 0))
+         (shstr (cat nul ".text" nul ".symtab" nul ".strtab" nul ".shstrtab" nul))
+         (shstr-off 64) (shstr-len (len shstr))
+         (str-off (fx+ shstr-off shstr-len)) (str-len (fx+ strsz 2))
+         (sym-off (fx+ str-off str-len)) (sym-len (fx* nsyms 24))
+         (sh-off (fx+ sym-off sym-len)) (shnum (fx+ 5 extra-sh))
+         ((s0 !strbuf) (strbuf-new (fx+ sh-off (fx* shnum 64))))
+         ((s1 !strbuf) (push-rep-x (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! s0 127) "ELF") 2) 1) 1) 0 9))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! s1 1) 62) 1))
+         ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! s2 0) 0) sh-off))
+         ((s4 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! s3 0) 64) 0) 0))
+         ((s5 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! s4 64) shnum) 4))
+         ((s6 !strbuf) (strbuf-push-str! s5 shstr))
+         ((s7 !strbuf) (strbuf-push-byte! (push-rep-x (strbuf-push-byte! s6 0) 65 strsz) 0))
+         ((s8 !strbuf) (push-syms-x s7 0 nsyms step))
+         ((s9 !strbuf) (push-sh64-x s8 0 0 0 0 0 0 0 0 0))
+         ((s10 !strbuf) (push-sh64-x s9 1 1 6 64 4 0 0 4 0))
+         ((s11 !strbuf) (push-sh64-x s10 7 2 0 sym-off sym-len 3 1 8 24))
+         ((s12 !strbuf) (push-sh64-x s11 15 3 0 str-off str-len 0 0 1 0))
+         ((s13 !strbuf) (push-sh64-x s12 23 3 0 shstr-off shstr-len 0 0 1 0)))
+    (strbuf-to-str (push-rep-x s13 0 (fx* extra-sh 64)))))
+
+;; Verify `x64_obj_dec/decode-x64-elf64` blocks staggered-suffix strtab bombs and excess shnum while keeping
+;; exact-offset `.strtab` aliasing fast and O(N) via StrCache.
+(def- t-x64-obj-dec-bomb-guards () -> bool
+  (let* ((b-stag (mk-hostile-x64-elf 32 32768 1 0))
+         (b-exact (mk-hostile-x64-elf 1500 16384 0 0))
+         (b-shnum (mk-hostile-x64-elf 2 16 0 260))
+         (ok-stag (match (od/decode-x64-elf64 b-stag)
+                    ((res/Err m) (fx>= (string-find m "string table byte budget exceeded" 0) 0))
+                    (_ nil)))
+         (ok-exact (match (od/decode-x64-elf64 b-exact)
+                     ((res/Ok o) (fx= (len (od/decobj-syms o)) 1500))
+                     (_ nil)))
+         (ok-shnum (match (od/decode-x64-elf64 b-shnum)
+                     ((res/Err _) t)
+                     (_ nil))))
+    (and ok-stag ok-exact ok-shnum)))
+
+;; Append `n` copies of byte `b` onto `sb`.
+(def- push-rep-x64-b ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-rep-x64-b (strbuf-push-byte! sb b) b (fx- n 1))))
+
+;; Verify `audit-x64-elf` stays O(N log N) on large `nop`/`ret` bodies without quadratic `(nth idx insns)` scans.
+(def- t-x64-audit-linear-guards () -> bool
+  (let* ((p (kw1/w1-gain-mix nil))
+         (body-nop (strbuf-to-str (strbuf-push-byte! (push-rep-x64-b (strbuf-new 10001) 144 10000) 195)))
+         (body-ret (strbuf-to-str (push-rep-x64-b (strbuf-new 2000) 195 2000)))
+         (s1 (list (oe/make-objsym "adsp_w1_gain_mix_process" 1 0 (len body-nop) t)))
+         (s2 (list (oe/make-objsym "adsp_w1_gain_mix_process" 1 0 (len body-ret) t)))
+         (ok1 (match (oe/emit-x64-elf64-reloc body-nop "" 16 s1 nil)
+                ((res/Ok bs) (not (null (au/audit-x64-elf p bs))))
+                (_ nil)))
+         (ok2 (match (oe/emit-x64-elf64-reloc body-ret "" 16 s2 nil)
+                ((res/Ok bs) (not (null (au/audit-x64-elf p bs))))
+                (_ nil))))
+    (and ok1 ok2)))
+
+;; Append `k` 12-byte benign advancing back-edges (`add ecx,1; cmp ecx,0; jl -12`) onto `sb`.
+(def- push-benign-be ((sb !strbuf) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb
+    (push-benign-be
+      (strbuf-push-u32!
+        (strbuf-push-byte! (strbuf-push-byte!
+          (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+            (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 131) 193) 1)
+            131) 249) 0)
+          15) 140)
+        4294967284)
+      (fx- k 1))))
+
+;; Shift ELF symbol offsets/size after inserting `delta` bytes inside `target` starting at `t-off`.
+(def- shift-be-syms ((ss (list od/DecSym)) (target str) (t-off i64) (delta i64) (acc (list oe/ObjSym))) -> (list oe/ObjSym)
+  (if (null ss) (reverse acc)
+    (let* ((s (car ss)) (nm (od/decsym-name s)) (sh (od/decsym-shndx s))
+           (val (od/decsym-val s)) (sz (od/decsym-size s)) (glob (fx= (od/decsym-bind s) 1)))
+      (cond
+        ((or (fx= sh 0) (equal nm "")) (shift-be-syms (cdr ss) target t-off delta acc))
+        ((equal nm target)
+         (shift-be-syms (cdr ss) target t-off delta (cons (oe/make-objsym nm sh val (fx+ sz delta) glob) acc)))
+        ((and (fx= sh 1) (fx> val t-off))
+         (shift-be-syms (cdr ss) target t-off delta (cons (oe/make-objsym nm sh (fx+ val delta) sz glob) acc)))
+        (t (shift-be-syms (cdr ss) target t-off delta (cons (oe/make-objsym nm sh val sz glob) acc)))))))
+
+;; Shift ELF relocations at or past `ins-at` by `delta`.
+(def- shift-be-rels ((rs (list od/DecReloc)) (ins-at i64) (delta i64) (acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
+  (if (null rs) (reverse acc)
+    (let* ((r (car rs)) (off (od/decreloc-off r)) (no (if (fx>= off ins-at) (fx+ off delta) off)))
+      (shift-be-rels (cdr rs) ins-at delta
+                     (cons (oe/make-objreloc no (od/decreloc-sym-name r) (od/decreloc-rtype r) (od/decreloc-addend r)) acc)))))
+
+;; Return byte offset of the `k`-th decoded instruction in `insns`.
+(def- insn-off-k ((insns (list dec/DecInsn)) (k i64)) -> i64
+  (if (or (null insns) (fx<= k 0))
+    (if (null insns) 0 (dec/decinsn-off (car insns)))
+    (insn-off-k (cdr insns) (fx- k 1))))
+
+;; Verify non-process back-edge cap fails closed (256 benign back-edges + unguarded `jmp self` cannot bypass `audit-x64-elf`).
+(def- t-x64-nonproc-be-cap () -> bool
+  (let ((p (kw1/w1-gain-mix t)))
+    (match (ex64/emit-x64-elf p)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (od/decode-x64-elf64 bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (if-some (sym (find-sym (od/decobj-syms obj) "adsp_w1_gain_mix_position"))
+            (let* ((txt (od/decobj-text obj)) (off (od/decsym-val sym)) (sz (od/decsym-size sym)))
+              (match (dec/decode-span txt off (fx+ off sz) 0)
+                ((res/Err _) nil)
+                ((res/Ok insns)
+                 (let* ((ins-at (insn-off-k insns 9))
+                        ((sb0 !strbuf) (push-benign-be (strbuf-new (fx+ (fx* 256 12) 5)) 256))
+                        (pfx (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! sb0 233) 4294967291)))
+                        (new-txt (cat (sub txt 0 ins-at) (cat pfx (sub txt ins-at (len txt)))))
+                        (new-syms (shift-be-syms (od/decobj-syms obj) "adsp_w1_gain_mix_position" off (len pfx) nil))
+                        (new-rels (shift-be-rels (od/decobj-relocs obj) ins-at (len pfx) nil)))
+                   (match (oe/emit-x64-elf64-reloc new-txt (od/decobj-rodata obj) (od/decobj-rodata-align obj) new-syms new-rels)
+                     ((res/Err _) nil)
+                     ((res/Ok bs2)
+                      (let ((errs (au/audit-x64-elf p bs2)))
+                        (and (not (null errs))
+                             (fx>= (string-find (car errs) "exceeds non-process cap 256" 0) 0)))))))))
+            nil)))))))
+
+;; Entry point: returns 0 on full pass, or bitmask of failed suites.
+(def main () -> i64
+  (let ((r0 (if (t-positive-audits) 0 1))
+        (r1 (if (t-mutants-core) 0 2))
+        (r2 (if (t-mutants-mxcsr-flow) 0 4))
+        (r3 (if (t-mutants-c11-disp) 0 8))
+        (r4 (if (t-mutants-h1-h2) 0 16))
+        (r5 (if (t-mutants-h5-m1-m2-m3-m5) 0 32))
+        (r6 (if (t-mutants-h3-m4) 0 64))
+        (r7 (if (t-mutants-hardening-seals) 0 128))
+        (r8 (if (t-mutants-byte-reg-seals) 0 256))
+        (r9 (if (t-mutants-low2-and-preexist) 0 512))
+        (r10 (if (t-mutants-opus-h3-h5) 0 1024))
+        (r11 (if (t-mutants-ymm256) 0 2048))
+        (r12 (if (t-ymm-widen-soundness) 0 4096))
+        (r13 (if (t-bulk-readout-soundness) 0 8192))
+        (r14 (if (t-x64-obj-dec-bomb-guards) 0 16384))
+        (r15 (if (t-x64-audit-linear-guards) 0 32768))
+        (r16 (if (t-x64-nonproc-be-cap) 0 65536)))
+    (fxor r0 (fxor r1 (fxor r2 (fxor r3 (fxor r4 (fxor r5 (fxor r6 (fxor r7 (fxor r8 (fxor r9 (fxor r10 (fxor r11 (fxor r12 (fxor r13 (fxor r14 (fxor r15 r16))))))))))))))))))

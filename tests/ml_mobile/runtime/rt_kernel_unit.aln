@@ -1,0 +1,718 @@
+;;; tests/ml_mobile/runtime/rt_kernel_unit.aln -- Native Alien FFI unit-test harness for scalar Layout-1/Layout-2
+;;; quantization parity (--layout1, --l2-pad) and ampk_sample_core oracle/greedy-fast-path checks (--sample).
+;;; Compiled natively and linked against ext/ml_mobile/*.o by tests/ml_mobile/test_runtime.aln and
+;;; tests/tooling/run_sanitizers_test.aln (ASan/UBSan-trap/Valgrind). All C-facing buffers use exact-size libc
+;;; calloc/free so ASan, LeakSanitizer, and Valgrind catch every 1-byte out-of-bounds read or write.
+
+(import ml_mobile.ref_numerics :as rn)
+
+(extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-access "access" ((path c-str) (mode i32)) -> i32)
+(extern-c c-quant-a8-32 "ampk_quant_a8_32_scalar" ((x c-ptr) (k u64) (out c-ptr)) -> i32)
+(extern-c c-dot-q4-0 "ampk_dot_q4_0_a8_32_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)
+(extern-c c-dot-q8-0 "ampk_dot_q8_0_a8_32_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)
+(extern-c c-dot-q4-0-l1 "ampk_dot_q4_0_l1_a8_32_scalar"
+  ((wq c-ptr) (ws c-ptr) (a c-ptr) (nb u64) (out c-ptr)) -> void)
+(extern-c c-dot-q8-0-l1 "ampk_dot_q8_0_l1_a8_32_scalar"
+  ((wq c-ptr) (ws c-ptr) (a c-ptr) (nb u64) (out c-ptr)) -> void)
+(extern-c c-dot-q4-0-l2 "ampk_dot_q4_0_l2_a8_32_scalar"
+  ((wq c-ptr) (ws c-ptr) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> void)
+(extern-c c-sample-core "ampk_sample_core"
+  ((logits c-ptr) (vocab u32) (mask c-ptr) (hist c-ptr) (hlen u32) (pos u64)
+   (scratch c-ptr) (scratch-sz u64) (s c-ptr) (out-tok c-ptr) (err c-ptr)) -> i32)
+
+;; Allocate an exact-size zeroed libc heap buffer for ASan/Valgrind boundary checking.
+(def- xalloc ((n i64)) -> int (!ffi)
+  (c-calloc 1 n))
+
+;; Free a non-null libc heap buffer allocated by xalloc.
+(def- xfree ((p int)) -> i64 (!ffi)
+  (if (= p 0) 0 (progn (c-free p) 0)))
+
+;; Format an unsigned 32-bit integer as 8 lowercase hex digits for diagnostics.
+(def- hex32-loop ((v i64) (k i64) (acc str)) -> str
+  (if (fx<= k 0)
+    acc
+    (let* ((d (fxand v 15))
+           (ch (sub "0123456789abcdef" d (fx+ d 1))))
+      (hex32-loop (fxshr v 4) (fx- k 1) (cat ch acc)))))
+
+;; Format an unsigned 32-bit integer as "0x" + 8 lowercase hex digits.
+(def- hex32 ((v i64)) -> str
+  (cat "0x" (hex32-loop (fxand v 4294967295) 8 "")))
+
+;; Advance 32-bit LCG state matching the deterministic test harnesses.
+(def- lcg32 ((rng i64)) -> i64
+  (fxand (fx+ (fx* rng 1664525) 1013904223) 4294967295))
+
+;; Fill n binary32 floats at ptr with deterministic LCG values in [-32.768, 32.767]; returns updated rng.
+(def- fill-x-f32 ((ptr int) (j i64) (n i64) (rng i64)) -> i64 (!ffi)
+  (if (fx>= j n)
+    rng
+    (let* ((r1 (lcg32 rng))
+           (v (f64* (f64 (fx- (fxshr r1 16) 32768)) (f32-bits->f64 981668463))))
+      (ffi-write-f32 ptr (fx* j 4) v)
+      (fill-x-f32 ptr (fx+ j 1) n r1))))
+
+;; Fill one Layout-0 block and its Layout-1 lane bytes (XORing with mask for Q4_0); returns updated rng.
+(def- fill-l1-bytes ((w0 int) (b0 i64) (wq int) (q0 i64) (j i64) (n i64) (xmask i64) (rng i64)) -> i64 (!ffi)
+  (if (fx>= j n)
+    rng
+    (let* ((r1 (lcg32 rng))
+           (v (fxand (fxshr r1 24) 255)))
+      (ffi-write-u8 w0 (fx+ b0 (fx+ 2 j)) v)
+      (ffi-write-u8 wq (fx+ q0 j) (fxxor v xmask))
+      (fill-l1-bytes w0 b0 wq q0 (fx+ j 1) n xmask r1))))
+
+;; Fill rows x nb blocks for Q4_0 (qbytes=16, bbytes=18, xmask=0x88) or Q8_0 (qbytes=32, bbytes=34, xmask=0).
+(def- fill-l1-grid ((w0 int) (wq int) (ws int) (r i64) (b i64) (rows i64) (nb i64)
+                    (qbytes i64) (bbytes i64) (xmask i64) (rng i64)) -> i64 (!ffi)
+  (cond
+    ((fx>= r rows) rng)
+    ((fx>= b nb) (fill-l1-grid w0 wq ws (fx+ r 1) 0 rows nb qbytes bbytes xmask rng))
+    (t (let* ((r1 (lcg32 rng))
+              (h (rn/f32-to-f16-bits (f64* (f64 (fx- (fxand r1 255) 128)) (f32-bits->f64 1017370378))))
+              (b0 (fx* (fx+ (fx* r nb) b) bbytes))
+              (idx (fx+ (fx* (fx+ (fx* (fxshr r 2) nb) b) 4) (fxand r 3)))
+              (r2 (progn
+                    (ffi-write-u16 w0 b0 h)
+                    (ffi-write-u16 ws (fx* idx 2) h)
+                    (fill-l1-bytes w0 b0 wq (fx* idx qbytes) 0 qbytes xmask r1))))
+         (fill-l1-grid w0 wq ws r (fx+ b 1) rows nb qbytes bbytes xmask r2)))))
+
+;; Verify all rows in group rg of Layout-1 Q4_0/Q8_0 match Layout-0 bit-for-bit; returns checked count or -1.
+(def- check-l1-lanes ((is-q4 bool) (w0 int) (a8 int) (y4 int) (rg i64) (l i64) (rows i64) (nb i64)
+                      (bbytes i64) (acc i64)) -> i64 (!io !ffi)
+  (let ((r (fx+ (fx* rg 4) l)))
+    (if (or (fx>= l 4) (fx>= r rows))
+      acc
+      (let* ((ref (if is-q4
+                    (c-dot-q4-0 (ffi-ptr-add w0 (fx* (fx* r nb) bbytes)) a8 nb)
+                    (c-dot-q8-0 (ffi-ptr-add w0 (fx* (fx* r nb) bbytes)) a8 nb)))
+             (got-b (ffi-read-u32 y4 (fx* l 4)))
+             (ref-b (f64->f32-bits ref)))
+        (if (not (fx= got-b ref-b))
+          (progn
+            (print-err (cat "[FAIL] " (cat (if is-q4 "Q4_0" "Q8_0")
+                            (cat " layout1 mismatch rows=" (cat (str rows) (cat " r=" (str r)))))))
+            -1)
+          (check-l1-lanes is-q4 w0 a8 y4 rg (fx+ l 1) rows nb bbytes (fx+ acc 1)))))))
+
+;; Verify every 4-row group of Layout-1 Q4_0 or Q8_0 against Layout-0; returns checked count or -1.
+(def- check-l1-groups ((is-q4 bool) (w0 int) (wq int) (ws int) (a8 int) (y4 int) (rg i64) (nrg i64)
+                       (rows i64) (nb i64) (qbytes i64) (bbytes i64) (acc i64)) -> i64 (!io !ffi)
+  (if (fx>= rg nrg)
+    acc
+    (let* ((qp (ffi-ptr-add wq (fx* (fx* (fx* rg nb) 4) qbytes)))
+           (sp (ffi-ptr-add ws (fx* (fx* (fx* rg nb) 4) 2)))
+           (_ (if is-q4 (c-dot-q4-0-l1 qp sp a8 nb y4) (c-dot-q8-0-l1 qp sp a8 nb y4)))
+           (nxt (check-l1-lanes is-q4 w0 a8 y4 rg 0 rows nb bbytes acc)))
+      (if (fx< nxt 0)
+        -1
+        (check-l1-groups is-q4 w0 wq ws a8 y4 (fx+ rg 1) nrg rows nb qbytes bbytes nxt)))))
+
+;; Run one quant format (Q4_0 or Q8_0) for a Layout-1 row-count case with exact-size buffers.
+(def- run-layout1-fmt ((is-q4 bool) (rows i64) (nb i64) (nrg i64) (qbytes i64) (bbytes i64)
+                       (xmask i64) (poison i64) (a8 int) (y4 int) (rng i64) (acc i64))
+  -> (pair i64 i64) (!io !ffi)
+  (let* ((wq-sz (fx* (fx* (fx* nrg nb) 4) qbytes))
+         (ws-sz (fx* (fx* (fx* nrg nb) 4) 2))
+         (w0 (xalloc (fx* (fx* rows nb) bbytes)))
+         (wq (xalloc wq-sz))
+         (ws (xalloc ws-sz)))
+    (if (or (= w0 0) (= wq 0) (= ws 0))
+      (progn (xfree ws) (xfree wq) (xfree w0) (cons -1 rng))
+      (let* ((_ (ffi-memset wq poison wq-sz))
+             (_ (ffi-memset ws 60 ws-sz))
+             (r1 (fill-l1-grid w0 wq ws 0 0 rows nb qbytes bbytes xmask rng))
+             (c1 (check-l1-groups is-q4 w0 wq ws a8 y4 0 nrg rows nb qbytes bbytes acc)))
+        (xfree ws)
+        (xfree wq)
+        (xfree w0)
+        (cons c1 r1)))))
+
+;; Run one row-count case of Layout-1 Q4_0 + Q8_0 parity; returns (checked . rng) or (-1 . rng).
+(def- run-layout1-case ((rows i64) (rng i64) (x int) (a8 int) (y4 int) (acc i64)) -> (pair i64 i64) (!io !ffi)
+  (let* ((nb 5)
+         (nrg (fxshr (fx+ rows 3) 2))
+         (r1 (fill-x-f32 x 0 (fx* nb 32) rng)))
+    (if (not (fx= (c-quant-a8-32 x (fx* nb 32) a8) 0))
+      (cons -1 r1)
+      (let ((q4 (run-layout1-fmt t rows nb nrg 16 18 136 165 a8 y4 r1 acc)))
+        (if (fx< (car q4) 0)
+          q4
+          (run-layout1-fmt nil rows nb nrg 32 34 0 90 a8 y4 (cdr q4) (car q4)))))))
+
+;; Iterate through all Layout-1 row-count fixtures; returns total checked rows or -1.
+(def- run-layout1-loop ((rcs (list i64)) (rng i64) (x int) (a8 int) (y4 int) (acc i64)) -> i64 (!io !ffi)
+  (if (null rcs)
+    acc
+    (let ((res (run-layout1-case (car rcs) rng x a8 y4 acc)))
+      (if (fx< (car res) 0)
+        -1
+        (run-layout1-loop (cdr rcs) (cdr res) x a8 y4 (car res))))))
+
+;; --layout1 mode: verify 104 Q4_0 and Q8_0 Layout-1 rows match Layout-0 bit-for-bit.
+(def- run-layout1 () -> i64 (!io !ffi)
+  (let* ((x (xalloc 640))
+         (a8 (xalloc 180))
+         (y4 (xalloc 16))
+         (checked
+           (if (or (= x 0) (= a8 0) (= y4 0))
+             -1
+             (run-layout1-loop (list 1 2 3 4 5 7 8 9 13) 305419896 x a8 y4 0))))
+    (xfree y4)
+    (xfree a8)
+    (xfree x)
+    (if (fx< checked 0)
+      1
+      (progn (print (cat "[PASS] layout1 parity: " (str checked) " Q4_0 and Q8_0 rows bit-exact with layout0")) 0))))
+
+;; Quantize m=3 token vectors into contiguous a8 buffers and populate pointer array ap; returns rng or -1.
+(def- prep-l2-tokens ((t-idx i64) (m i64) (x int) (a8 int) (ap int) (rng i64)) -> i64 (!ffi)
+  (if (fx>= t-idx m)
+    rng
+    (let* ((r1 (fill-x-f32 x 0 96 rng))
+           (ap-t (ffi-ptr-add a8 (fx* t-idx 108))))
+      (if (not (fx= (c-quant-a8-32 x 96 ap-t) 0))
+        -1
+        (progn (ffi-write-ptr ap (fx* t-idx 8) ap-t) (prep-l2-tokens (fx+ t-idx 1) m x a8 ap r1))))))
+
+;; Fill 16 bytes of one Layout-0 Q4_0 block and its Layout-2 8-row-group interleaved lanes; returns rng.
+(def- fill-l2-bytes ((w0 int) (b0 i64) (wq int) (grp-b i64) (ln i64) (i i64) (rng i64)) -> i64 (!ffi)
+  (if (fx>= i 16)
+    rng
+    (let* ((r1 (lcg32 rng))
+           (v (fxand (fxshr r1 24) 255))
+           (qoff (fx+ (fx* grp-b 128) (fx+ (fx* (fx+ (fx* (fxshr i 3) 8) ln) 8) (fxand i 7)))))
+      (ffi-write-u8 w0 (fx+ b0 (fx+ 2 i)) v)
+      (ffi-write-u8 wq qoff (fxxor v 136))
+      (fill-l2-bytes w0 b0 wq grp-b ln (fx+ i 1) r1))))
+
+;; Fill rows x nb Q4_0 blocks for Layout-0 and Layout-2; returns updated rng.
+(def- fill-l2-grid ((w0 int) (wq int) (ws int) (r i64) (b i64) (rows i64) (nb i64) (rng i64)) -> i64 (!ffi)
+  (cond
+    ((fx>= r rows) rng)
+    ((fx>= b nb) (fill-l2-grid w0 wq ws (fx+ r 1) 0 rows nb rng))
+    (t (let* ((r1 (lcg32 rng))
+              (h (rn/f32-to-f16-bits (f64* (f64 (fx- (fxand r1 255) 128)) (f32-bits->f64 1017370378))))
+              (b0 (fx* (fx+ (fx* r nb) b) 18))
+              (grp-b (fx+ (fx* (fxshr r 3) nb) b))
+              (ln (fxand r 7))
+              (r2 (progn
+                    (ffi-write-u16 w0 b0 h)
+                    (ffi-write-u16 ws (fx* (fx+ (fx* grp-b 8) ln) 2) h)
+                    (fill-l2-bytes w0 b0 wq grp-b ln 0 r1))))
+         (fill-l2-grid w0 wq ws r (fx+ b 1) rows nb r2)))))
+
+;; Verify all m=3 tokens x active lanes in 8-row group rg match Layout-0 bit-for-bit.
+(def- check-l2-lanes ((w0 int) (a8 int) (y int) (rg i64) (tk i64) (l i64) (rows i64) (nb i64)) -> bool (!io !ffi)
+  (cond
+    ((fx>= tk 3) t)
+    ((or (fx>= l 8) (fx>= (fx+ (fx* rg 8) l) rows)) (check-l2-lanes w0 a8 y rg (fx+ tk 1) 0 rows nb))
+    (t (let* ((r (fx+ (fx* rg 8) l))
+              (ref (c-dot-q4-0 (ffi-ptr-add w0 (fx* (fx* r nb) 18)) (ffi-ptr-add a8 (fx* tk 108)) nb))
+              (got-b (ffi-read-u32 y (fx* (fx+ (fx* tk 8) l) 4)))
+              (ref-b (f64->f32-bits ref)))
+         (if (not (fx= got-b ref-b))
+           (progn
+             (print-err (cat "[FAIL] layout2 pad mismatch rows="
+                             (cat (str rows) (cat " r=" (cat (str r) (cat " t=" (str tk)))))))
+             nil)
+           (check-l2-lanes w0 a8 y rg tk (fx+ l 1) rows nb))))))
+
+;; Verify all 8-row groups for one row count in Layout-2 padding check.
+(def- check-l2-groups ((w0 int) (wq int) (ws int) (a8 int) (ap int) (y int) (rg i64) (nrg i64)
+                       (rows i64) (nb i64)) -> bool (!io !ffi)
+  (if (fx>= rg nrg)
+    t
+    (progn
+      (c-dot-q4-0-l2 (ffi-ptr-add wq (fx* (fx* rg nb) 128)) (ffi-ptr-add ws (fx* (fx* rg nb) 16)) ap 3 nb y)
+      (if (check-l2-lanes w0 a8 y rg 0 0 rows nb)
+        (check-l2-groups w0 wq ws a8 ap y (fx+ rg 1) nrg rows nb)
+        nil))))
+
+;; Iterate Layout-2 padding row-count cases (1, 3, 7, 9, 13, 17) with exact-size weight buffers per case.
+(def- run-l2-pad-loop ((rcs (list i64)) (rng i64) (a8 int) (ap int) (y int)) -> bool (!io !ffi)
+  (if (null rcs)
+    t
+    (let* ((rows (car rcs))
+           (nb 3)
+           (nrg (fxshr (fx+ rows 7) 3))
+           (wq-sz (fx* (fx* nrg nb) 128))
+           (ws-sz (fx* (fx* nrg nb) 16))
+           (w0 (xalloc (fx* (fx* rows nb) 18)))
+           (wq (xalloc wq-sz))
+           (ws (xalloc ws-sz)))
+      (if (or (= w0 0) (= wq 0) (= ws 0))
+        (progn (xfree ws) (xfree wq) (xfree w0) nil)
+        (let* ((_ (ffi-memset wq 165 wq-sz))
+               (_ (ffi-memset ws 60 ws-sz))
+               (r1 (fill-l2-grid w0 wq ws 0 0 rows nb rng))
+               (ok (check-l2-groups w0 wq ws a8 ap y 0 nrg rows nb)))
+          (xfree ws)
+          (xfree wq)
+          (xfree w0)
+          (if ok (run-l2-pad-loop (cdr rcs) r1 a8 ap y) nil))))))
+
+;; --l2-pad mode: Layout-2 non-multiple-of-8 padding-row micro-kernel parity (rows 1..17, poisoned pad lanes, m=3).
+(def- run-l2-pad () -> i64 (!io !ffi)
+  (let* ((x (xalloc 384))
+         (a8 (xalloc 324))
+         (ap (xalloc 24))
+         (y (xalloc 96))
+         (ok
+           (if (or (= x 0) (= a8 0) (= ap 0) (= y 0))
+             nil
+             (let ((r0 (prep-l2-tokens 0 3 x a8 ap 3405691582)))
+               (and (fx>= r0 0) (run-l2-pad-loop (list 1 3 7 9 13 17) r0 a8 ap y))))))
+    (xfree y)
+    (xfree ap)
+    (xfree a8)
+    (xfree x)
+    (if ok
+      (progn (print "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0") 0)
+      1)))
+
+;; True when byte c is ASCII whitespace matching C isspace (SP, HT, LF, VT, FF, CR).
+(def- ws-p ((c i64)) -> bool
+  (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
+
+;; Advance index i past ASCII whitespace in s[0..n).
+(def- skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-p (byte s i))) (skip-ws s (fx+ i 1) n) i))
+
+;; Advance index i past non-whitespace characters in s[0..n).
+(def- scan-tok ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (not (ws-p (byte s i)))) (scan-tok s (fx+ i 1) n) i))
+
+;; Read next whitespace-delimited token from s at pos; returns (tok . next-pos) or ("" . -1) on EOF.
+(def- next-tok ((s str) (pos i64) (n i64)) -> (pair str i64)
+  (let ((i (skip-ws s pos n)))
+    (if (fx>= i n)
+      (cons "" -1)
+      (let ((j (scan-tok s i n))) (cons (sub s i j) j)))))
+
+;; Decode ASCII hex digit byte to 0..15, or -1 if invalid.
+(def- hex-nib ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t -1)))
+
+;; Parse unsigned 32-bit hex digits in tok[i..n) into 0..4294967295, or -1 on error.
+(def- parse-hex32-loop ((tok str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((d (hex-nib (byte tok i))))
+      (if (fx< d 0) -1 (parse-hex32-loop tok (fx+ i 1) n (fxor (fxshl acc 4) d))))))
+
+;; Parse optional 0x/0X-prefixed 1..8 digit 32-bit hex token into 0..4294967295, or -1 on error.
+(def- parse-hex32 ((tok str)) -> i64
+  (let* ((n (len tok))
+         (start
+           (if (and (fx> n 2) (fx= (byte tok 0) 48) (or (fx= (byte tok 1) 120) (fx= (byte tok 1) 88)))
+             2
+             0))
+         (dlen (fx- n start)))
+    (if (or (fx<= dlen 0) (fx> dlen 8)) -1 (parse-hex32-loop tok start n 0))))
+
+;; Accumulate an unsigned ASCII decimal digit run tok[i..n); returns (ok . val).
+(def- parse-int-loop ((tok str) (i i64) (n i64) (acc i64)) -> (pair bool i64)
+  (if (fx>= i n)
+    (cons t acc)
+    (let ((c (byte tok i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-int-loop tok (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        (cons nil 0)))))
+
+;; Parse optional leading '+' or '-' decimal integer token strictly (1..15 digits, zero fixnum overflow).
+(def- parse-int ((tok str)) -> (pair bool i64)
+  (let ((n (len tok)))
+    (cond
+      ((or (fx= n 0) (fx> n 16)) (cons nil 0))
+      ((and (fx= (byte tok 0) 45) (fx> n 1))
+       (let ((r (parse-int-loop tok 1 n 0))) (if (car r) (cons t (fx- 0 (cdr r))) (cons nil 0))))
+      ((and (fx= (byte tok 0) 43) (fx> n 1))
+       (parse-int-loop tok 1 n 0))
+      ((fx<= n 15) (parse-int-loop tok 0 n 0))
+      (t (cons nil 0)))))
+
+;; True when parsed integer pair r is valid and lies in [lo, hi].
+(def- int-in-p ((r (pair bool i64)) (lo i64) (hi i64)) -> bool
+  (and (car r) (fx>= (cdr r) lo) (fx<= (cdr r) hi)))
+
+;; Scan an ASCII decimal digit run in s[i..n); returns index of first non-digit.
+(def- scan-digits ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (scan-digits s (fx+ i 1) n) i))
+
+;; Validate tok strictly matches [+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)? with length <= 48.
+(def- f64-tok-valid-p ((tok str)) -> bool
+  (let ((n (len tok)))
+    (if (or (fx= n 0) (fx> n 48))
+      nil
+      (let* ((i0 (if (or (fx= (byte tok 0) 43) (fx= (byte tok 0) 45)) 1 0))
+             (i1 (scan-digits tok i0 n)))
+        (if (fx= i1 i0)
+          nil
+          (let ((i2
+                  (if (and (fx< i1 n) (fx= (byte tok i1) 46))
+                    (let ((f1 (scan-digits tok (fx+ i1 1) n)))
+                      (if (fx= f1 (fx+ i1 1)) -1 f1))
+                    i1)))
+            (cond
+              ((fx< i2 0) nil)
+              ((fx= i2 n) t)
+              ((or (fx= (byte tok i2) 101) (fx= (byte tok i2) 69))
+               (let* ((e0 (fx+ i2 1))
+                      (e1 (if (and (fx< e0 n) (or (fx= (byte tok e0) 43) (fx= (byte tok e0) 45))) (fx+ e0 1) e0))
+                      (e2 (scan-digits tok e1 n)))
+                 (and (fx> e2 e1) (fx= e2 n))))
+              (t nil))))))))
+
+;; Parse bounded ASCII f64 token strictly (no Lisp comments/trailing junk, O(1) bounded length); returns (ok . val).
+(def- parse-f64 ((tok str)) -> (pair bool f64)
+  (if (not (f64-tok-valid-p tok))
+    (cons nil 0.0)
+    (let ((r (try-parse-lisp tok)))
+      (if (and (fx>= (len r) 2) (eq (at r 0) 'ok))
+        (let ((fs (at r 1)))
+          (if (and (pairp fs) (null (cdr fs)))
+            (let ((v (car fs)))
+              (if (or (f64p v) (numberp v)) (cons t (f64 v)) (cons nil 0.0)))
+            (cons nil 0.0)))
+        (cons nil 0.0)))))
+
+;; Read vocab hex-encoded f32 logits into foreign buffer; returns next pos or -1 on error.
+(def- read-logits ((s str) (pos i64) (n i64) (j i64) (vocab i64) (buf int)) -> i64 (!ffi)
+  (if (fx>= j vocab)
+    pos
+    (let* ((tk (next-tok s pos n))
+           (bits (if (fx< (cdr tk) 0) -1 (parse-hex32 (car tk)))))
+      (if (fx< bits 0)
+        -1
+        (progn (ffi-write-i32 buf (fx* j 4) bits) (read-logits s (cdr tk) n (fx+ j 1) vocab buf))))))
+
+;; Read vocab 0/1 mask bits into bit-packed foreign buffer; returns next pos or -1 on error.
+(def- read-mask ((s str) (pos i64) (n i64) (j i64) (vocab i64) (buf int)) -> i64 (!ffi)
+  (if (fx>= j vocab)
+    pos
+    (let* ((tk (next-tok s pos n))
+           (v (cond ((fx< (cdr tk) 0) -1) ((equal (car tk) "0") 0) ((equal (car tk) "1") 1) (t -1))))
+      (if (fx< v 0)
+        -1
+        (progn
+          (if (fx= v 1)
+            (let* ((bo (fxshr j 3)) (cur (ffi-read-u8 buf bo)))
+              (ffi-write-u8 buf bo (fxor cur (fxshl 1 (fxand j 7)))))
+            nil)
+          (read-mask s (cdr tk) n (fx+ j 1) vocab buf))))))
+
+;; Read hlen int32 history token IDs into foreign buffer; returns next pos or -1 on error.
+(def- read-hist ((s str) (pos i64) (n i64) (j i64) (hlen i64) (buf int)) -> i64 (!ffi)
+  (if (fx>= j hlen)
+    pos
+    (let* ((tk (next-tok s pos n))
+           (iv (if (fx< (cdr tk) 0) (cons nil 0) (parse-int (car tk)))))
+      (if (not (int-in-p iv -2147483648 2147483647))
+        -1
+        (progn (ffi-write-i32 buf (fx* j 4) (cdr iv)) (read-hist s (cdr tk) n (fx+ j 1) hlen buf))))))
+
+;; Write 48-byte ampk_sampling struct (double temp, i32 top_k, pad, f64 top_p, min_p, rp, u64 seed).
+(def- write-sampling ((s-buf int) (temp f64) (top-k i64) (top-p f64) (min-p f64) (rp f64)
+                      (s-lo i64) (s-hi i64)) -> i64 (!ffi)
+  (ffi-write-f64 s-buf 0 temp)
+  (ffi-write-i32 s-buf 8 top-k)
+  (ffi-write-i32 s-buf 12 0)
+  (ffi-write-f64 s-buf 16 top-p)
+  (ffi-write-f64 s-buf 24 min-p)
+  (ffi-write-f64 s-buf 32 rp)
+  (ffi-write-i32 s-buf 40 s-lo)
+  (ffi-write-i32 s-buf 44 s-hi)
+  0)
+
+;; Read n whitespace tokens into a list; returns (ok . (list . next-pos)).
+(def- read-hdr-toks ((s str) (pos i64) (n i64) (k i64) (acc (list str))) -> (pair bool (pair (list str) i64))
+  (if (fx<= k 0)
+    (cons t (cons (reverse acc) pos))
+    (let ((tk (next-tok s pos n)))
+      (if (fx< (cdr tk) 0)
+        (cons nil (cons nil -1))
+        (read-hdr-toks s (cdr tk) n (fx- k 1) (cons (car tk) acc))))))
+
+;; Run ampk_sample_core on one parsed CASE with exact-size libc buffers; returns next pos or -1.
+(def- exec-sample-case ((idx i64) (s str) (p0 i64) (n i64) (v i64) (hm i64) (hl i64) (p64 int)
+                        (exp-rc i64) (exp-tok i64) (s-buf int) (out-tok int) (err-buf int) (verbose bool)) -> i64
+  (!io !ffi)
+  (let* ((sc-sz (fx+ (fx* 12 v) (fxshr (fx+ v 7) 3)))
+         (logits (xalloc (fx* v 4)))
+         (mask (if (fx= hm 1) (xalloc (fxshr (fx+ v 7) 3)) 0))
+         (hist (if (fx> hl 0) (xalloc (fx* hl 4)) 0))
+         (scratch (xalloc sc-sz))
+         (alloc-ok (and (not (= logits 0)) (not (= scratch 0))
+                        (or (fx= hm 0) (not (= mask 0)))
+                        (or (fx= hl 0) (not (= hist 0)))))
+         (res
+           (if (not alloc-ok)
+             (progn (if verbose (print-err (cat "[FAIL] sampler OOM at case " (str idx))) nil) -1)
+             (let* ((p1 (read-logits s p0 n 0 v logits))
+                    (p2 (cond ((fx< p1 0) -1) ((fx= hm 0) p1) (t (read-mask s p1 n 0 v mask))))
+                    (p3 (if (fx< p2 0) -1 (read-hist s p2 n 0 hl hist))))
+               (if (fx< p3 0)
+                 (progn (if verbose (print-err (cat "[FAIL] sampler bad payload at case " (str idx))) nil) -1)
+                 (let* ((_ (ffi-write-i32 out-tok 0 -1))
+                        (mptr (if (fx= hm 0) (ffi-null-ptr) mask))
+                        (hptr (if (fx= hl 0) (ffi-null-ptr) hist))
+                        (rc (c-sample-core logits v mptr hptr hl p64 scratch sc-sz s-buf out-tok err-buf))
+                        (got-tok (ffi-read-i32 out-tok 0)))
+                   (if (or (not (fx= rc exp-rc)) (and (fx= rc 0) (not (fx= got-tok exp-tok))))
+                     (progn
+                       (if verbose
+                         (print-err (cat "[FAIL] sampler case "
+                                         (cat (str idx) (cat ": got rc=" (cat (str rc) (cat " tok="
+                                              (cat (str got-tok) (cat " want rc=" (cat (str exp-rc)
+                                                   (cat " tok=" (str exp-tok)))))))))))
+                         nil)
+                       -1)
+                     p3)))))))
+    (xfree scratch)
+    (xfree hist)
+    (xfree mask)
+    (xfree logits)
+    res))
+
+;; Parse and execute one CASE vector from sampler_vectors.txt; returns next pos or -1.
+(def- run-sample-case ((idx i64) (s str) (pos i64) (n i64) (s-buf int) (out-tok int) (err-buf int)) -> i64 (!io !ffi)
+  (let ((hdr (read-hdr-toks s pos n 15 nil)))
+    (if (not (car hdr))
+      (progn (print-err (cat "[FAIL] sampler parse error at case " (str idx))) -1)
+      (let* ((ts (car (cdr hdr)))
+             (p0 (cdr (cdr hdr)))
+             (v-ok (equal (car ts) "CASE"))
+             (vocab (parse-int (at ts 1)))
+             (hmask (parse-int (at ts 2)))
+             (hlen (parse-int (at ts 3)))
+             (temp (parse-f64 (at ts 4)))
+             (top-k (parse-int (at ts 5)))
+             (top-p (parse-f64 (at ts 6)))
+             (min-p (parse-f64 (at ts 7)))
+             (rp (parse-f64 (at ts 8)))
+             (s-lo (parse-int (at ts 9)))
+             (s-hi (parse-int (at ts 10)))
+             (p-lo (parse-int (at ts 11)))
+             (p-hi (parse-int (at ts 12)))
+             (exp-rc (parse-int (at ts 13)))
+             (exp-tok (parse-int (at ts 14))))
+        (if (not (and v-ok (int-in-p vocab 1 4096) (int-in-p hmask 0 1) (int-in-p hlen 0 4096)
+                      (car temp) (int-in-p top-k -2147483648 2147483647) (car top-p)
+                      (car min-p) (car rp)
+                      (int-in-p s-lo 0 4294967295) (int-in-p s-hi 0 4294967295)
+                      (int-in-p p-lo 0 4294967295) (int-in-p p-hi 0 4294967295)
+                      (int-in-p exp-rc -2147483648 2147483647) (int-in-p exp-tok -2147483648 2147483647)))
+          (progn (print-err (cat "[FAIL] sampler bad header at case " (str idx))) -1)
+          (progn
+            (write-sampling s-buf (cdr temp) (cdr top-k) (cdr top-p) (cdr min-p) (cdr rp) (cdr s-lo) (cdr s-hi))
+            (exec-sample-case idx s p0 n (cdr vocab) (cdr hmask) (cdr hlen)
+                              (+ (* (cdr p-hi) 4294967296) (cdr p-lo))
+                              (cdr exp-rc) (cdr exp-tok) s-buf out-tok err-buf t)))))))
+
+;; Loop through all count cases in sampler_vectors.txt and confirm no trailing tokens remain.
+(def- run-sample-cases ((i i64) (cnt i64) (s str) (pos i64) (n i64) (s-buf int) (out-tok int) (err-buf int))
+  -> bool (!io !ffi)
+  (if (fx>= i cnt)
+    (let ((tail (next-tok s pos n)))
+      (if (fx< (cdr tail) 0)
+        t
+        (progn (print-err (cat "[FAIL] sampler trailing token after cases: " (car tail))) nil)))
+    (let ((nxt (run-sample-case i s pos n s-buf out-tok err-buf)))
+      (if (fx< nxt 0)
+        nil
+        (run-sample-cases (fx+ i 1) cnt s nxt n s-buf out-tok err-buf)))))
+
+;; Check every byte of sc[0..n) still equals 0xA5 after zero-write greedy sampling.
+(def- check-sc-untouched ((sc int) (b i64) (n i64)) -> bool (!io !ffi)
+  (cond
+    ((fx>= b n) t)
+    ((not (fx= (ffi-read-u8 sc b) 165))
+     (progn (print-err (cat "[FAIL] greedy touched scratch byte " (str b))) nil))
+    (t (check-sc-untouched sc (fx+ b 1) n))))
+
+;; Fill lg[0..v) with -0.0 at 0, +0.0 at v-1, and -1.0 elsewhere for greedy tie checking.
+(def- fill-tie-logits ((lg int) (k i64) (v i64)) -> i64 (!ffi)
+  (if (fx>= k v)
+    0
+    (let ((bits (cond ((fx= k 0) 2147483648) ((fx= k (fx- v 1)) 0) (t 3212836864))))
+      (ffi-write-i32 lg (fx* k 4) bits)
+      (fill-tie-logits lg (fx+ k 1) v))))
+
+;; Fill lg[0..v) with (float)k * 0.1f for greedy non-finite position sweep.
+(def- fill-ramp-logits ((lg int) (k i64) (v i64)) -> i64 (!ffi)
+  (if (fx>= k v)
+    0
+    (progn
+      (ffi-write-f32 lg (fx* k 4) (f64* (f64 k) (f32-bits->f64 1036831949)))
+      (fill-ramp-logits lg (fx+ k 1) v))))
+
+;; Write a list of f64 values as binary32 floats into lg starting at index j.
+(def- write-f32-list ((lg int) (j i64) (xs (list f64))) -> i64 (!ffi)
+  (if (null xs)
+    0
+    (progn (ffi-write-f32 lg (fx* j 4) (car xs)) (write-f32-list lg (fx+ j 1) (cdr xs)))))
+
+;; Verify greedy v=9 vector tie (5/6/8 -> 5), tail winner (id=8), and masked NaN at id=8 using exact 36 B / 2 B buffers.
+(def- check-greedy-v9 ((sc int) (s-buf int) (out-tok int) (err-buf int)) -> bool (!io !ffi)
+  (let* ((tie9 (xalloc 36))
+         (msk (xalloc 2))
+         (ok
+           (if (or (= tie9 0) (= msk 0))
+             nil
+             (progn
+               (write-f32-list tie9 0 (list -2.0 -1.0 0.5 1.0 2.0 5.5 5.5 3.0 5.5))
+               (let* ((z (ffi-null-ptr))
+                      (rc1 (c-sample-core tie9 9 z z 0 0 sc 207 s-buf out-tok err-buf))
+                      (t1 (ffi-read-i32 out-tok 0)))
+                 (if (or (not (fx= rc1 0)) (not (fx= t1 5)))
+                   (progn (print-err (cat "[FAIL] greedy vector tie at 5/6/8 got tok=" (str t1))) nil)
+                   (let* ((_ (ffi-write-f32 tie9 32 6.25))
+                          (rc2 (c-sample-core tie9 9 z z 0 0 sc 207 s-buf out-tok err-buf))
+                          (t2 (ffi-read-i32 out-tok 0)))
+                     (if (or (not (fx= rc2 0)) (not (fx= t2 8)))
+                       (progn (print-err (cat "[FAIL] greedy tail winner at id=8 got tok=" (str t2))) nil)
+                       (let* ((_ (ffi-write-u8 msk 0 255))
+                              (_ (ffi-write-u8 msk 1 0))
+                              (_ (ffi-write-i32 tie9 32 2143289345))
+                              (rc3 (c-sample-core tie9 9 msk z 0 0 sc 207 s-buf out-tok err-buf))
+                              (t3 (ffi-read-i32 out-tok 0)))
+                         (if (and (fx= rc3 0) (fx= t3 5))
+                           t
+                           (progn (print-err (cat "[FAIL] greedy masked NaN id=8 got tok=" (str t3))) nil)))))))))))
+    (xfree msk)
+    (xfree tie9)
+    ok))
+
+;; Sweep all non-finite bit patterns (qNaN, sNaN, +Inf, -Inf) at every position pos in 0..v-1.
+(def- check-greedy-nonfin ((v i64) (pos i64) (bs (list i64)) (lg int) (sc int) (s-buf int)
+                           (out-tok int) (err-buf int)) -> bool (!io !ffi)
+  (cond
+    ((fx>= pos v) t)
+    ((null bs) (check-greedy-nonfin v (fx+ pos 1) (list 2143289345 2139095041 2139095040 4286578688)
+                                    lg sc s-buf out-tok err-buf))
+    (t (progn
+         (fill-ramp-logits lg 0 v)
+         (ffi-write-i32 lg (fx* pos 4) (car bs))
+         (let* ((z (ffi-null-ptr))
+                (rc (c-sample-core lg v z z 0 0 sc 6221 s-buf out-tok err-buf)))
+           (if (not (fx= rc 5))
+             (progn
+               (print-err (cat "[FAIL] greedy missed non-finite v="
+                               (cat (str v) (cat " pos=" (cat (str pos) (cat " bits=" (hex32 (car bs))))))))
+               nil)
+             (check-greedy-nonfin v pos (cdr bs) lg sc s-buf out-tok err-buf)))))))
+
+;; Check ties across adjacent blocks and the scalar tail. Oversized vocabularies must fail before reading logits.
+(def- block-winners ((lg int) (sc int) (params int) (out int) (err int)) -> bool (!ffi)
+  (let ((z (ffi-null-ptr)))
+    (ffi-write-f32 lg 1020 8.0)
+    (ffi-write-f32 lg 1024 8.0)
+    (ffi-write-f32 lg 2048 8.0)
+    (and (= (c-sample-core lg 513 z z 0 0 sc 6221 params out err) 0) (= (ffi-read-i32 out 0) 255)
+         (progn (ffi-write-f32 lg 2044 9.0)
+           (and (= (c-sample-core lg 513 z z 0 0 sc 6221 params out err) 0) (= (ffi-read-i32 out 0) 511)))
+         (progn (ffi-write-f32 lg 2048 10.0)
+           (and (= (c-sample-core lg 513 z z 0 0 sc 6221 params out err) 0) (= (ffi-read-i32 out 0) 512)))
+         (= (c-sample-core lg 134217729 z z 0 0 sc 1627389970 params out err) 1))))
+
+;; Verify zero-write greedy sampling with exact v*4 byte logits, including two full blocks and a tail.
+(def- check-greedy-vs ((vs (list i64)) (sc int) (s-buf int) (out-tok int) (err-buf int)) -> bool (!io !ffi)
+  (if (null vs)
+    t
+    (let* ((v (car vs))
+           (lg (xalloc (fx* v 4)))
+           (ok
+             (if (= lg 0)
+               nil
+               (let* ((z (ffi-null-ptr))
+                      (_ (fill-tie-logits lg 0 v))
+                      (_ (ffi-memset sc 165 6221))
+                      (_ (ffi-write-i32 out-tok 0 -1))
+                      (rc (c-sample-core lg v z z 0 0 sc 6221 s-buf out-tok err-buf))
+                      (tok (ffi-read-i32 out-tok 0)))
+                 (cond
+                   ((or (not (fx= rc 0)) (not (fx= tok 0)))
+                    (progn (print-err (cat "[FAIL] greedy -0/+0 tie v=" (str v) " got tok=" (str tok))) nil))
+                   ((and (= v 513) (not (block-winners lg sc s-buf out-tok err-buf))) nil)
+                   ((not (check-sc-untouched sc 0 6221)) nil)
+                   ((and (fx= v 9) (not (check-greedy-v9 sc s-buf out-tok err-buf))) nil)
+                   ((not (check-greedy-nonfin v 0 (list 2143289345 2139095041 2139095040 4286578688)
+                                              lg sc s-buf out-tok err-buf)) nil)
+                   (t t))))))
+      (xfree lg)
+      (if ok (check-greedy-vs (cdr vs) sc s-buf out-tok err-buf) nil))))
+
+;; True when path exists, is a regular file (S_IFREG), and is readable by this process.
+(def- regular-readable-p ((path str)) -> bool (!fs-ro !ffi)
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (fx= (c-access path 4) 0))))
+
+;; Self-check that exec-sample-case returns < 0 on token or rc mismatch (guards against silent-pass bugs).
+(def- check-sample-fail-closed ((s-buf int) (out-tok int) (err-buf int)) -> bool (!io !ffi)
+  (let* ((p "3f800000 40000000")
+         (n (len p))
+         (_ (write-sampling s-buf 0.0 0 1.0 0.0 1.0 0 0))
+         (ok-hit (fx>= (exec-sample-case -1 p 0 n 2 0 0 0 0 1 s-buf out-tok err-buf nil) 0))
+         (bad-tok (fx< (exec-sample-case -1 p 0 n 2 0 0 0 0 0 s-buf out-tok err-buf nil) 0))
+         (bad-rc (fx< (exec-sample-case -1 p 0 n 2 0 0 0 5 1 s-buf out-tok err-buf nil) 0)))
+    (if (and ok-hit bad-tok bad-rc)
+      t
+      (progn (print-err "[FAIL] sampler oracle fail-closed self-check") nil))))
+
+;; --sample mode: verify every vector in sampler_vectors.txt and zero-write greedy fast-path invariants.
+(def- run-sample ((path str)) -> i64 (!io !fs-ro !ffi)
+  (if (not (regular-readable-p path))
+    (progn (print-err (cat "[FAIL] sampler cannot open " path)) 1)
+    (let* ((raw (read-file path))
+           (n (len raw))
+           (t0 (next-tok raw 0 n))
+           (t1 (if (fx< (cdr t0) 0) (cons "" -1) (next-tok raw (cdr t0) n)))
+           (cnt (if (and (equal (car t0) "COUNT") (fx>= (cdr t1) 0)) (parse-int (car t1)) (cons nil 0))))
+      (if (not (and (car cnt) (fx> (cdr cnt) 0)))
+        (progn (print-err (cat "[FAIL] sampler bad COUNT header in " path)) 1)
+        (let* ((sc (xalloc 6221))
+               (s-buf (xalloc 48))
+               (out-tok (xalloc 4))
+               (err-buf (xalloc 16))
+               (ok
+                 (if (or (= sc 0) (= s-buf 0) (= out-tok 0) (= err-buf 0))
+                   nil
+                   (let* ((ok0 (check-sample-fail-closed s-buf out-tok err-buf))
+                          (ok1 (if ok0 (run-sample-cases 0 (cdr cnt) raw (cdr t1) n s-buf out-tok err-buf) nil))
+                          (_ (if ok1 (write-sampling s-buf 0.0 0 1.0 0.0 1.0 0 0) nil)))
+                     (and ok1 (check-greedy-vs (list 1 3 4 7 8 9 17 513) sc s-buf out-tok err-buf))))))
+          (xfree err-buf)
+          (xfree out-tok)
+          (xfree s-buf)
+          (xfree sc)
+          (if ok
+            (progn
+              (print (cat "[PASS] sampler oracle: " (cat (str (cdr cnt)) " vectors bit-exact with ref_sample.aln")))
+              0)
+            1))))))
+
+;; Print CLI usage and return exit status 2.
+(def- print-usage () -> i64 (!io)
+  (progn (print-err "usage: rt_kernel_unit --layout1 | --l2-pad | --sample <sampler_vectors.txt>") 2))
+
+;; Entry point dispatching strictly on --layout1, --l2-pad, or --sample <path>.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (let* ((args (sys-argv))
+         (n (len args)))
+    (if (fx< n 2)
+      (print-usage)
+      (let ((a1 (cadr args)))
+        (cond
+          ((equal a1 "--layout1") (if (fx= n 2) (run-layout1) (print-usage)))
+          ((equal a1 "--l2-pad") (if (fx= n 2) (run-l2-pad) (print-usage)))
+          ((equal a1 "--sample") (if (fx= n 3) (run-sample (at args 2)) (print-usage)))
+          (t (print-usage)))))))

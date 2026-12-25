@@ -214,7 +214,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - **Scope (HTAP, Wasm & cluster):** `dw_dist_htap` `ShardRange` ownership and disjointness; `embed_reactive_core` PAL buffer disjointness and 128-bit sum; `embed_wasm_accounts` row-count cap and linear-memory bounds; `acr_dist_alnr` interval routing and `move-ranges`; `sql_render` SQLi identifier whitelist.
   - **Drift gate**: `run_verify.aln --check-crypto-extraction AlienDbExtracted` re-runs `alien-lean` and fails on any byte drift; `make verify-db` runs it before checking both Lean files.
 - **Deterministic Crash Simulation & Live Jepsen**
-  - **Artifacts**: `tests/db/run_db_tests.aln`, `tests/db/w11_dist_alnr_jepsen_test.aln`
+  - **Artifacts**: `tests/db/run_db_tests.aln`, `tests/db/distributed/w11_dist_alnr_jepsen_test.aln`
   - **Scope & Guarantee**: **100 deterministic `ChaosDisk` crash seeds** (power loss, torn WAL tails, bit flips, EIO fencing) plus a live multi-process `ALNR` Jepsen suite (real `kill -9`, 2PC recovery, quorum replication, and failover).
 - **Corruption, SSI & AQL Suites**
   - **Artifacts**: `tests/db/w9_chaos_suite_test.aln`, `tests/db/aql_engine_w10_test.aln`
@@ -231,7 +231,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
     - 700 live 4-shard broadcast/co-partitioned join and `SIDX` trials alternating TCP and mTLS.
     - 700 live 4x3 replicated change-stream trials with leader failover and leaderless-window rediscovery.
 - **Differential & Storage/Wire Chaos Fuzzers**
-  - **Artifacts**: `tests/db/fuzz_db_test.aln`, `tests/db/fuzz_storage_wire_test.aln`
+  - **Artifacts**: `tests/db/fuzz_db_test.aln`, `tests/db/storage/fuzz_storage_wire_test.aln`
   - **Scope & Guarantee**: **3,150+ seeded fuzz cases** testing packed B+Tree bulk delete/reinsert, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL codecs (`xa-try` 0 traps), multi-table SI schedules, and SQL rendering quoting.
   - Also verifies AQL SIMD/index/scalar aggregate parity, 256-slot `fd-mmap-*` ABA exhaustion, and 1..128-entry `io_uring` batch boundaries under `--gc-size 65536`.
 - **Durability & Security Hardening Invariants (verified across `63/63` CI suites):**
@@ -527,7 +527,7 @@ Every 10M Alien run verifies all four read checksums against closed forms and re
 - **Clustered single puts (`pager_gap`) & larger-than-pool scaling (`--run scale`, 16 MiB pool):**
   - `pager_gap` cuts 1M clustered single puts across 64 interleaved ascending streams from `7.39 G` to `6.68 G` user instructions (**9.6%**).
   - 2M rows (`2.2x` pool): load `5.63 s` (`355k puts/s`), get `1.87 s` (`535k gets/s`), scan `32.1 ms`, update `947 ms`. 5M rows (`5.5x` pool): `22,606` pages, `2.58 s` 1M gets, `44.8 ms` scan (`fd 3->3, err=0`).
-- **Online vacuum (`db.pager_vacuum`):** a 50,000-row inline table with 80% of its rows deleted compacts from `2,478,080 B` to **`528,384 B`** (**78.7%** smaller, **4.69x**) with full row, index, and scan parity (`tests/db/w14_pager_vacuum_test.aln`).
+- **Online vacuum (`db.pager_vacuum`):** a 50,000-row inline table with 80% of its rows deleted compacts from `2,478,080 B` to **`528,384 B`** (**78.7%** smaller, **4.69x**) with full row, index, and scan parity (`tests/db/storage/w14_pager_vacuum_test.aln`).
 
 <details>
 <summary>Full 10M-row and 1M-row pager benchmark breakdown (ms)</summary>

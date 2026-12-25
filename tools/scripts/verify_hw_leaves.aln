@@ -153,7 +153,7 @@
       (list "bench/verify/audio_rt/AdspCertificates.lean"
             "bench/verify/audio_rt/AdspPhase2.lean"
             "bench/verify/audio_rt/AdspPhase3.lean")
-      "tests/audio_rt/x64_oracle_test.aln" "bit-exact" "make verify-audio-rt")
+      "tests/audio_rt/compiler/x64_oracle_test.aln" "bit-exact" "make verify-audio-rt")
     (make-LeafFamily
       "media-simd-r4" "media_mobile"
       (list "lib/media_row.aln" "lib/media_yuv.aln" "src/air/rt/xa_air_rt_w1_fd.aln")
@@ -1801,7 +1801,7 @@
 ;; Runner 7: `audio-rt-dsp` (live x86-64 AVX2/FMA + SSE2 fallback differential oracle, CPU-flag-gated).
 (def- run-family-audio-rt ((root str) (alien-bin str) (cpu-flags str)) -> str (!io !exec)
   (let* ((r (exec-clean-env root nil (list alien-bin "-O2" "--lib-dir" (sh/path-join root "lib")
-                                           "--file" (sh/path-join root "tests/audio_rt/x64_oracle_test.aln") "--run" "main")))
+                                           "--file" (sh/path-join root "tests/audio_rt/compiler/x64_oracle_test.aln") "--run" "main")))
          (v (classify-audio-oracle (at r 0) (at r 1) (at r 2) cpu-flags)))
     (cond
       ((equal v "pass")

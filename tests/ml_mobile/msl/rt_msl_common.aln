@@ -1,0 +1,685 @@
+;;; tests/ml_mobile/msl/rt_msl_common.aln -- Shared FFI bindings, ABI constants, packing, dequantization,
+;;; and error-bound helpers for Pure-Alien MSL emulator suites (rt_msl_cpu_emu.aln,
+;;; rt_msl_ftz_emu.aln, rt_msl_mxcsr_smoke.aln).
+
+(module rt_msl_common
+  (export
+    c-calloc c-free c-memset c-memcpy c-memcmp
+    c-fmaf c-div-strict c-sqrt-f32 c-f32-to-f16 c-f16-to-f32 c-silu-f32 c-gelu-f32
+    c-expdiff-f32 c-fmax c-sum-f32 c-sum-sq-f32 c-dot-f16-f32 c-q4k-sc-m
+    c-probe-p5 c-probe-vecs c-probe-kv-row c-quant-a8-32 c-quant-a8-256
+    c-dot-q4-0 c-dot-q8-0 c-dot-q4-k c-dot-q6-k c-cos-f32 c-sin-f32
+    k-err-nonfinite k-err-range
+    k-opf-a8-32 k-opf-a8-256 k-opf-bias k-opf-fused-rope k-mtl-check-finite
+    k-op-embed k-op-rmsnorm k-op-layernorm k-op-head-rmsnorm k-op-quant-a8 k-op-matmul
+    k-op-add k-op-mul k-op-silu k-op-swiglu k-op-gelu k-op-pos-embed k-op-rope
+    k-op-kv-write k-op-attn k-op-logits
+    k-dt-f32 k-dt-f16 k-dt-q4-0 k-dt-q8-0 k-dt-q4-k k-dt-q6-k
+    k-ly-gguf k-ly-i4 k-ly-i8 k-ly-split k-rope-normal k-rope-neox
+    k-probe-contract k-probe-div-batch k-probe-sqrt-range k-probe-subnormal
+    k-probe-fault k-probe-ftz-params k-probe-float-rt k-probe-prims
+    k-ftz-tiny-before k-ftz-tiny-after-ieee k-ftz-tiny-after-fmt
+    k-ftz-sign-na k-ftz-sign-signed k-ftz-sign-plus-zero
+    k-disp-embed k-disp-quant-a8 k-disp-norm k-disp-head-rmsnorm k-disp-elem
+    k-disp-rope k-disp-kv-write k-disp-attn k-disp-argmax k-disp-mm-decode k-disp-mm-prefill
+    k-disp-div-canary
+    zero-op-args oa-set-u64 oa-set-u32 oa-set-f32-bits set-probe-args
+    xorshift32 rand-f32-bits s8-byte is-subnorm-u32 div-bits-match? hex32
+    gamma-bound f64-abs f64-le f32-bits-f64 f64-f32-bits
+    PackedBuf make-PackedBuf PackedBuf-wq PackedBuf-wq-len PackedBuf-ws PackedBuf-ws-len
+    RandBuf make-RandBuf RandBuf-ptr RandBuf-sz RandBuf-rng
+    pack-interleaved pack-split-k fill-rand-blocks cpu-dequant-l0-row exact-abs-term-sum)
+
+  ;; Packed interleaved or split weight buffers and byte sizes.
+  (struct PackedBuf (wq int) (wq-len i64) (ws int) (ws-len i64))
+  ;; Random Layout-0 weight buffer, byte size, and updated PRNG state.
+  (struct RandBuf (ptr int) (sz i64) (rng i64))
+
+  ;; Standard C11 / libm / libampk direct FFI bindings plus minimal inline forwarders from msl_tg_rt.h.
+  (extern-c x-calloc "calloc" ((nm u64) (sz u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c x-fmaf "msl_c_fmaf" ((a u32) (b u32) (c u32)) -> u32)
+  (extern-c x-div-strict "msl_c_div_strict" ((a u32) (b u32)) -> u32)
+  (extern-c x-sqrt-f32 "msl_c_sqrt_f32" ((x u32)) -> u32)
+  (extern-c x-f32-to-f16 "msl_c_f32_to_f16" ((u u32)) -> u32)
+  (extern-c x-f16-to-f32 "msl_c_f16_to_f32" ((h u32)) -> u32)
+  (extern-c x-silu-f32 "msl_c_silu_f32" ((u u32)) -> u32)
+  (extern-c x-gelu-f32 "msl_c_gelu_f32" ((u u32) (v u32)) -> u32)
+  (extern-c x-expdiff-f32 "msl_c_expdiff_f32" ((a u32) (b u32)) -> u32)
+  (extern-c x-fmax "msl_c_fmax" ((a u32) (b u32)) -> u32)
+  (extern-c x-sum-f32 "msl_c_sum_f32" ((p c-ptr) (n u64)) -> u32)
+  (extern-c x-sum-sq-f32 "msl_c_sum_sq_f32" ((p c-ptr) (n u64)) -> u32)
+  (extern-c x-dot-f16-f32 "msl_c_dot_f16_f32" ((k c-ptr) (q c-ptr) (n u64)) -> u32)
+  (extern-c x-q4k-sc-m "msl_c_q4k_sc_m" ((p c-ptr) (idx u32) (o8 c-ptr)) -> void)
+  (extern-c x-probe-p5 "ampk_mtl_e11_ftz_p5" ((o c-ptr) (ol i64)) -> i64)
+  (extern-c x-probe-vecs "ampk_mtl_e11_ftz_vectors"
+            ((x c-ptr) (xl i64) (y c-ptr) (yl i64) (w c-ptr) (wl i64) (b c-ptr) (bl i64)
+             (wq c-ptr) (ql i64) (ct c-ptr) (cl i64) (st c-ptr) (sl i64)) -> i64)
+  (extern-c x-probe-kv-row "ampk_mtl_e11_ftz_kv_row"
+            ((pos i64) (q8 i64) (kv c-ptr) (kl i64) (vv c-ptr) (vl i64)) -> i64)
+  (extern-c x-quant-a8-32 "ampk_quant_a8_32_scalar" ((x c-ptr) (k u64) (o c-ptr)) -> i32)
+  (extern-c x-quant-a8-256 "ampk_quant_a8_256_scalar" ((x c-ptr) (k u64) (o c-ptr)) -> i32)
+  (extern-c x-dot-q4-0 "ampk_dot_q4_0_a8_32_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)
+  (extern-c x-dot-q8-0 "ampk_dot_q8_0_a8_32_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)
+  (extern-c x-dot-q4-k "ampk_dot_q4_k_a8_256_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)
+  (extern-c x-dot-q6-k "ampk_dot_q6_k_a8_256_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)
+  (extern-c x-cos-f32 "cosf" ((x f32)) -> f32)
+  (extern-c x-sin-f32 "sinf" ((x f32)) -> f32)
+
+  ;; Allocate zero-initialized byte buffer of n bytes; fails closed (raises) on NULL so no caller writes through it.
+  (def c-calloc ((n i64)) -> int !ffi
+    (let ((p (x-calloc 1 n))) (if (= p 0) (error (cat "[FAIL] calloc returned NULL for bytes=" (str n))) p)))
+  ;; Free buffer allocated by c-calloc.
+  (def c-free ((p int)) -> i64 !ffi (x-free p) 0)
+  ;; Fill n bytes at p with byte value v.
+  (def c-memset ((p int) (v i64) (n i64)) -> i64 !ffi (if (fx> n 0) (ffi-memset p v n) nil) 0)
+  ;; Copy n bytes from s to d.
+  (def c-memcpy ((d int) (s int) (n i64)) -> i64 !ffi (if (fx> n 0) (ffi-memcpy d s n) nil) 0)
+  ;; Compare n bytes at a and b (0 when equal).
+  (def c-memcmp ((a int) (b int) (n i64)) -> i64 !ffi (if (fx> n 0) (x-memcmp a b n) 0))
+  ;; Strict std::fmaf on binary32 bit patterns.
+  (def c-fmaf ((a i64) (b i64) (c i64)) -> i64 !ffi (x-fmaf a b c))
+  ;; Strict volatile binary32 division on bit patterns.
+  (def c-div-strict ((a i64) (b i64)) -> i64 !ffi (x-div-strict a b))
+  ;; Strict ampk_sqrt_f32 on binary32 bits.
+  (def c-sqrt-f32 ((x i64)) -> i64 !ffi (x-sqrt-f32 x))
+  ;; Convert binary32 bits to IEEE binary16 bits via production ampk_f32_to_f16.
+  (def c-f32-to-f16 ((u i64)) -> i64 !ffi (x-f32-to-f16 u))
+  ;; Convert IEEE binary16 bits to binary32 bits.
+  (def c-f16-to-f32 ((h i64)) -> i64 !ffi (x-f16-to-f32 h))
+  ;; Strict ampk_silu_f32 on binary32 bits.
+  (def c-silu-f32 ((u i64)) -> i64 !ffi (x-silu-f32 u))
+  ;; Strict ampk_gelu_f32 on binary32 bits and variant v.
+  (def c-gelu-f32 ((u i64) (v i64)) -> i64 !ffi (x-gelu-f32 u v))
+  ;; Strict ampk_expdiff_f32 on binary32 bits.
+  (def c-expdiff-f32 ((a i64) (b i64)) -> i64 !ffi (x-expdiff-f32 a b))
+  ;; Strict ampk_fmax on binary32 bits.
+  (def c-fmax ((a i64) (b i64)) -> i64 !ffi (x-fmax a b))
+  ;; Strict ampk_sum_f32 returning binary32 bits.
+  (def c-sum-f32 ((p int) (n i64)) -> i64 !ffi (x-sum-f32 p n))
+  ;; Strict ampk_sum_sq_f32 returning binary32 bits.
+  (def c-sum-sq-f32 ((p int) (n i64)) -> i64 !ffi (x-sum-sq-f32 p n))
+  ;; Strict ampk_dot_f16_f32 returning binary32 bits.
+  (def c-dot-f16-f32 ((k int) (q int) (n i64)) -> i64 !ffi (x-dot-f16-f32 k q n))
+  ;; Decode Q4_K (scale, min) pair at index idx into 8-byte buffer o8.
+  (def c-q4k-sc-m ((p int) (idx i64) (o8 int)) -> i64 !ffi (x-q4k-sc-m p idx o8) 0)
+  ;; Populate 24 u32 FTZ 5-tuple probe inputs via ampk_mtl_e11_ftz_p5 (returns 1).
+  (def c-probe-p5 ((o int)) -> i64 !ffi (x-probe-p5 o 96))
+  ;; Populate shared trace-normal FTZ probe vectors via ampk_mtl_e11_ftz_vectors (returns 1).
+  (def c-probe-vecs ((x int) (y int) (w int) (b int) (wq int) (ct int) (st int)) -> i64 !ffi
+    (x-probe-vecs x 1024 y 128 w 128 b 128 wq 34 ct 64 st 64))
+  ;; Populate shared trace-normal KV row via ampk_mtl_e11_ftz_kv_row (returns 1).
+  (def c-probe-kv-row ((pos i64) (q8 i64) (kv int) (vv int)) -> i64 !ffi
+    (x-probe-kv-row pos q8 kv 128 vv 128))
+  ;; Scalar ampk_quant_a8_32_scalar.
+  (def c-quant-a8-32 ((x int) (k i64) (o int)) -> i64 !ffi (x-quant-a8-32 x k o))
+  ;; Scalar ampk_quant_a8_256_scalar.
+  (def c-quant-a8-256 ((x int) (k i64) (o int)) -> i64 !ffi (x-quant-a8-256 x k o))
+  ;; Scalar ampk_dot_q4_0_a8_32_scalar returning binary32 bits.
+  (def c-dot-q4-0 ((w int) (a int) (nb i64)) -> i64 !ffi (f64->f32-bits (x-dot-q4-0 w a nb)))
+  ;; Scalar ampk_dot_q8_0_a8_32_scalar returning binary32 bits.
+  (def c-dot-q8-0 ((w int) (a int) (nb i64)) -> i64 !ffi (f64->f32-bits (x-dot-q8-0 w a nb)))
+  ;; Scalar ampk_dot_q4_k_a8_256_scalar returning binary32 bits.
+  (def c-dot-q4-k ((w int) (a int) (nb i64)) -> i64 !ffi (f64->f32-bits (x-dot-q4-k w a nb)))
+  ;; Scalar ampk_dot_q6_k_a8_256_scalar returning binary32 bits.
+  (def c-dot-q6-k ((w int) (a int) (nb i64)) -> i64 !ffi (f64->f32-bits (x-dot-q6-k w a nb)))
+  ;; Host cosf returning binary32 bits.
+  (def c-cos-f32 ((u i64)) -> i64 !ffi (f64->f32-bits (x-cos-f32 (f32-bits->f64 u))))
+  ;; Host sinf returning binary32 bits.
+  (def c-sin-f32 ((u i64)) -> i64 !ffi (f64->f32-bits (x-sin-f32 (f32-bits->f64 u))))
+
+  ;; AMPK error codes, op flags, ops, dtypes, layouts, probes, FTZ enums, and dispatcher kinds.
+  (def k-err-nonfinite () -> i64 5)
+  ;; AMPK_ERR_RANGE.
+  (def k-err-range () -> i64 6)
+  ;; AMPK_OPF_QUANT_A8_32.
+  (def k-opf-a8-32 () -> i64 1)
+  ;; AMPK_OPF_QUANT_A8_256.
+  (def k-opf-a8-256 () -> i64 2)
+  ;; AMPK_OPF_BIAS.
+  (def k-opf-bias () -> i64 4)
+  ;; AMPK_OPF_FUSED_ROPE.
+  (def k-opf-fused-rope () -> i64 8)
+  ;; AMPK_MTL_F_CHECK_FINITE.
+  (def k-mtl-check-finite () -> i64 65536)
+  ;; AMPK_OP_EMBED.
+  (def k-op-embed () -> i64 1)
+  ;; AMPK_OP_RMSNORM.
+  (def k-op-rmsnorm () -> i64 2)
+  ;; AMPK_OP_LAYERNORM.
+  (def k-op-layernorm () -> i64 3)
+  ;; AMPK_OP_HEAD_RMSNORM.
+  (def k-op-head-rmsnorm () -> i64 4)
+  ;; AMPK_OP_QUANT_A8.
+  (def k-op-quant-a8 () -> i64 5)
+  ;; AMPK_OP_MATMUL.
+  (def k-op-matmul () -> i64 6)
+  ;; AMPK_OP_ADD.
+  (def k-op-add () -> i64 7)
+  ;; AMPK_OP_MUL.
+  (def k-op-mul () -> i64 8)
+  ;; AMPK_OP_SILU.
+  (def k-op-silu () -> i64 9)
+  ;; AMPK_OP_SWIGLU.
+  (def k-op-swiglu () -> i64 10)
+  ;; AMPK_OP_GELU.
+  (def k-op-gelu () -> i64 11)
+  ;; AMPK_OP_POS_EMBED.
+  (def k-op-pos-embed () -> i64 17)
+  ;; AMPK_OP_ROPE.
+  (def k-op-rope () -> i64 18)
+  ;; AMPK_OP_KV_WRITE.
+  (def k-op-kv-write () -> i64 19)
+  ;; AMPK_OP_ATTN.
+  (def k-op-attn () -> i64 20)
+  ;; AMPK_OP_LOGITS.
+  (def k-op-logits () -> i64 21)
+  ;; AMPK_DT_F32.
+  (def k-dt-f32 () -> i64 0)
+  ;; AMPK_DT_F16.
+  (def k-dt-f16 () -> i64 1)
+  ;; AMPK_DT_Q4_0.
+  (def k-dt-q4-0 () -> i64 2)
+  ;; AMPK_DT_Q8_0.
+  (def k-dt-q8-0 () -> i64 8)
+  ;; AMPK_DT_Q4_K.
+  (def k-dt-q4-k () -> i64 12)
+  ;; AMPK_DT_Q6_K.
+  (def k-dt-q6-k () -> i64 14)
+  ;; AMPK_LAYOUT_GGUF.
+  (def k-ly-gguf () -> i64 0)
+  ;; AMPK_LAYOUT_I4.
+  (def k-ly-i4 () -> i64 1)
+  ;; AMPK_LAYOUT_I8.
+  (def k-ly-i8 () -> i64 2)
+  ;; AMPK_LAYOUT_SPLIT.
+  (def k-ly-split () -> i64 3)
+  ;; AMPK_ROPE_NORMAL.
+  (def k-rope-normal () -> i64 1)
+  ;; AMPK_ROPE_NEOX.
+  (def k-rope-neox () -> i64 2)
+  ;; AMPK_MTL_PROBE_CONTRACT.
+  (def k-probe-contract () -> i64 0)
+  ;; AMPK_MTL_PROBE_DIV_BATCH.
+  (def k-probe-div-batch () -> i64 1)
+  ;; AMPK_MTL_PROBE_SQRT_RANGE.
+  (def k-probe-sqrt-range () -> i64 3)
+  ;; AMPK_MTL_PROBE_SUBNORMAL.
+  (def k-probe-subnormal () -> i64 4)
+  ;; AMPK_MTL_PROBE_FAULT.
+  (def k-probe-fault () -> i64 5)
+  ;; AMPK_MTL_PROBE_FTZ_PARAMS.
+  (def k-probe-ftz-params () -> i64 6)
+  ;; AMPK_MTL_PROBE_FLOAT_RT.
+  (def k-probe-float-rt () -> i64 7)
+  ;; AMPK_MTL_PROBE_PRIMS.
+  (def k-probe-prims () -> i64 8)
+  ;; AMPK_FTZ_TINY_BEFORE_ROUNDING.
+  (def k-ftz-tiny-before () -> i64 0)
+  ;; AMPK_FTZ_TINY_AFTER_ROUNDING_IEEE.
+  (def k-ftz-tiny-after-ieee () -> i64 1)
+  ;; AMPK_FTZ_TINY_AFTER_ROUNDING_IN_FORMAT.
+  (def k-ftz-tiny-after-fmt () -> i64 2)
+  ;; AMPK_FTZ_SIGN_NA.
+  (def k-ftz-sign-na () -> i64 0)
+  ;; AMPK_FTZ_SIGN_SIGNED.
+  (def k-ftz-sign-signed () -> i64 1)
+  ;; AMPK_FTZ_SIGN_PLUS_ZERO.
+  (def k-ftz-sign-plus-zero () -> i64 2)
+  ;; Kernel dispatcher kind constants matching MSL_DISPATCH_OP_BODY.
+  (def k-disp-embed () -> i64 0)
+  ;; Dispatch kind for ampk_k_quant_a8.
+  (def k-disp-quant-a8 () -> i64 1)
+  ;; Dispatch kind for ampk_k_norm.
+  (def k-disp-norm () -> i64 2)
+  ;; Dispatch kind for ampk_k_head_rmsnorm.
+  (def k-disp-head-rmsnorm () -> i64 3)
+  ;; Dispatch kind for ampk_k_elem.
+  (def k-disp-elem () -> i64 4)
+  ;; Dispatch kind for ampk_k_rope.
+  (def k-disp-rope () -> i64 5)
+  ;; Dispatch kind for ampk_k_kv_write.
+  (def k-disp-kv-write () -> i64 6)
+  ;; Dispatch kind for ampk_k_attn.
+  (def k-disp-attn () -> i64 7)
+  ;; Dispatch kind for ampk_k_argmax.
+  (def k-disp-argmax () -> i64 8)
+  ;; Dispatch kind for ampk_k_matmul_decode.
+  (def k-disp-mm-decode () -> i64 9)
+  ;; Dispatch kind for ampk_k_matmul_prefill.
+  (def k-disp-mm-prefill () -> i64 10)
+  ;; Dispatch kind for barrier divergence canary.
+  (def k-disp-div-canary () -> i64 11)
+
+  ;; Zero 144-byte ampk_mtl_op_args buffer.
+  (def zero-op-args ((oa int)) -> i64 !ffi (c-memset oa 0 144) 0)
+  ;; Write u64 field at byte offset off inside ampk_mtl_op_args.
+  (def oa-set-u64 ((oa int) (off i64) (v i64)) -> i64 !ffi (ffi-write-i64 oa off v) 0)
+  ;; Write u32 field at byte offset off inside ampk_mtl_op_args.
+  (def oa-set-u32 ((oa int) (off i64) (v i64)) -> i64 !ffi (ffi-write-i32 oa off v) 0)
+  ;; Write binary32 bit pattern into ampk_mtl_op_args.f0 (offset 132).
+  (def oa-set-f32-bits ((oa int) (bits i64)) -> i64 !ffi (ffi-write-i32 oa 132 bits) 0)
+
+  ;; Populate 32-byte ampk_mtl_probe_args buffer.
+  (def set-probe-args ((pa int) (mode i64) (cnt i64) (base i64) (ftg i64) (flane i64) (fcode i64)) -> i64 !ffi
+    (c-memset pa 0 32)
+    (ffi-write-i32 pa 0 mode)
+    (ffi-write-i32 pa 4 cnt)
+    (ffi-write-i32 pa 8 base)
+    (ffi-write-i32 pa 12 ftg)
+    (ffi-write-i32 pa 16 flane)
+    (ffi-write-i32 pa 20 fcode)
+    0)
+
+  ;; Deterministic 32-bit xorshift matching C++ next_u32().
+  (def xorshift32 ((x0 i64)) -> i64
+    (let* ((x1 (fxand (fxxor x0 (fxshl x0 13)) 4294967295))
+           (x2 (fxxor x1 (fxshr x1 17)))
+           (x3 (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+      x3))
+
+  ;; Generate random binary32 bits in [-scale, +scale) and return (bits . next-rng).
+  (def rand-f32-bits ((rng i64) (scale f64)) -> (pair i64 i64)
+    (let* ((nr (xorshift32 rng))
+           (v (f64* (f64/ (f64 (fx- (fxshr nr 8) 8388608)) 8388608.0) scale)))
+      (cons (f64->f32-bits v) nr)))
+
+  ;; Sign-extend u8 byte [0..255] to signed i64 [-128..127].
+  (def s8-byte ((b i64)) -> i64 (fx- (fxxor b 128) 128))
+
+  ;; True iff binary32 bit pattern u is a non-zero subnormal.
+  (def is-subnorm-u32 ((u i64)) -> bool
+    (let ((a (fxand u 2147483647)))
+      (and (not (fx= a 0)) (fx< a 8388608))))
+
+  ;; True iff binary32 division results match (both NaN or exact same 32-bit pattern).
+  (def div-bits-match? ((got i64) (want i64)) -> bool
+    (let ((gn (fx> (fxand got 2147483647) 2139095040))
+          (wn (fx> (fxand want 2147483647) 2139095040)))
+      (and (eq gn wn) (or wn (fx= got want)))))
+
+  ;; Convert 4-bit nibble to lowercase hex digit string.
+  (def- hex-nib ((n i64)) -> str
+    (let ((d (fxand n 15)))
+      (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))))
+
+  ;; Format low 32 bits as 8 lowercase hex characters.
+  (def- hex32-loop ((v i64) (k i64) (acc (list str))) -> str
+    (if (fx>= k 8)
+      (bytes-concat acc)
+      (hex32-loop (fxshr v 4) (fx+ k 1) (cons (hex-nib v) acc))))
+
+  ;; Format unsigned 32-bit integer as 8-character lowercase hex string.
+  (def hex32 ((v i64)) -> str (hex32-loop v 0 nil))
+
+  ;; Higham gamma_n = (n * u) / (1 - n * u) with binary32 unit roundoff u = 2^-24.
+  (def gamma-bound ((n i64)) -> f64
+    (let ((nu (f64* (f64 n) 5.960464477539063e-8)))
+      (f64/ nu (f64- 1.0 nu))))
+
+  ;; Absolute value of f64.
+  (def f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; IEEE NaN-safe f64 <= comparison (false if either operand is NaN).
+  (def f64-le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  ;; Convert binary32 u32 bit pattern to f64.
+  (def f32-bits-f64 ((u i64)) -> f64 (f32-bits->f64 u))
+
+  ;; Convert f64 to binary32 u32 bit pattern.
+  (def f64-f32-bits ((x f64)) -> i64 (f64->f32-bits x))
+
+  ;; Pack one byte range of an interleaved row/block into wq.
+  (def- pack-il-bytes ((l0 int) (blk-off i64) (wq int) (qbase i64) (rf i64) (lane i64)
+                       (cw i64) (bq i64) (is-q4 bool) (i i64)) -> i64 !ffi
+    (if (fx>= i bq)
+      0
+      (let* ((b0 (ffi-read-u8 l0 (fx+ blk-off (fx+ 2 i))))
+             (by (if is-q4 (fxxor b0 136) b0))
+             (dst (fx+ qbase (fx+ (fx* (fx+ (fx* (fx/ i cw) rf) lane) cw) (fxmod i cw)))))
+        (ffi-write-u8 wq dst by)
+        (pack-il-bytes l0 blk-off wq qbase rf lane cw bq is-q4 (fx+ i 1)))))
+
+  ;; Pack blocks 0..nb-1 of one row r into interleaved wq/ws.
+  (def- pack-il-blks ((l0 int) (r i64) (nb i64) (bq i64) (rf i64) (cw i64) (is-q4 bool)
+                      (wq int) (ws int) (b i64)) -> i64 !ffi
+    (if (fx>= b nb)
+      0
+      (let* ((rg (fx/ r rf))
+             (lane (fxmod r rf))
+             (blk-off (fx* (fx+ (fx* r nb) b) (fx+ bq 2)))
+             (sidx (fx+ (fx* (fx+ (fx* rg nb) b) rf) lane))
+             (qbase (fx* (fx+ (fx* rg nb) b) (fx* rf bq))))
+        (ffi-write-u8 ws (fx* sidx 2) (ffi-read-u8 l0 blk-off))
+        (ffi-write-u8 ws (fx+ (fx* sidx 2) 1) (ffi-read-u8 l0 (fx+ blk-off 1)))
+        (pack-il-bytes l0 blk-off wq qbase rf lane cw bq is-q4 0)
+        (pack-il-blks l0 r nb bq rf cw is-q4 wq ws (fx+ b 1)))))
+
+  ;; Pack all rows 0..rows-1 into Layout-1 (I4) or Layout-2 (I8) interleaved buffers.
+  (def- pack-il-rows ((l0 int) (rows i64) (nb i64) (bq i64) (rf i64) (cw i64) (is-q4 bool)
+                      (wq int) (ws int) (r i64)) -> i64 !ffi
+    (if (fx>= r rows)
+      0
+      (progn
+        (pack-il-blks l0 r nb bq rf cw is-q4 wq ws 0)
+        (pack-il-rows l0 rows nb bq rf cw is-q4 wq ws (fx+ r 1)))))
+
+  ;; Pack Layout-0 Q4_0/Q8_0 weights into newly allocated interleaved buffers.
+  (def pack-interleaved ((l0 int) (rows i64) (k i64) (dt i64) (ly i64)) -> PackedBuf !ffi
+    (let* ((nb (fx/ k 32))
+           (is-q4 (fx= dt (k-dt-q4-0)))
+           (bq (if is-q4 16 32))
+           (rf (if (fx= ly (k-ly-i4)) 4 8))
+           (cw (if (fx= ly (k-ly-i4)) bq 8))
+           (prows (fx* (fx/ (fx+ rows (fx- rf 1)) rf) rf))
+           (wq-len (fx* (fx* prows nb) bq))
+           (ws-len (fx* (fx* prows nb) 2))
+           (wq (c-calloc wq-len))
+           (ws (c-calloc ws-len)))
+      (pack-il-rows l0 rows nb bq rf cw is-q4 wq ws 0)
+      (make-PackedBuf wq wq-len ws ws-len)))
+
+  ;; Copy split K-quant superblocks 0..nsb-1 into (wq, ws).
+  (def- pack-sk-loop ((l0 int) (wq int) (ws int) (is-q4k bool) (s i64) (nsb i64)) -> i64 !ffi
+    (if (fx>= s nsb)
+      0
+      (progn
+        (if is-q4k
+          (progn
+            (c-memcpy (ffi-ptr-add ws (fx* s 16)) (ffi-ptr-add l0 (fx* s 144)) 16)
+            (c-memcpy (ffi-ptr-add wq (fx* s 128)) (ffi-ptr-add l0 (fx+ (fx* s 144) 16)) 128))
+          (progn
+            (c-memcpy (ffi-ptr-add wq (fx* s 192)) (ffi-ptr-add l0 (fx* s 210)) 192)
+            (c-memcpy (ffi-ptr-add ws (fx* s 18)) (ffi-ptr-add l0 (fx+ (fx* s 210) 192)) 18)))
+        (pack-sk-loop l0 wq ws is-q4k (fx+ s 1) nsb))))
+
+  ;; Pack Layout-0 Q4_K/Q6_K into split Layout-3 buffers.
+  (def pack-split-k ((l0 int) (rows i64) (k i64) (dt i64)) -> PackedBuf !ffi
+    (let* ((nsb (fx* rows (fx/ k 256)))
+           (is-q4k (fx= dt (k-dt-q4-k)))
+           (wq-len (fx* nsb (if is-q4k 128 192)))
+           (ws-len (fx* nsb (if is-q4k 16 18)))
+           (wq (c-calloc wq-len))
+           (ws (c-calloc ws-len)))
+      (pack-sk-loop l0 wq ws is-q4k 0 nsb)
+      (make-PackedBuf wq wq-len ws ws-len)))
+
+  ;; Fill n bytes at dst+off with random low bytes from xorshift32; returns next rng.
+  (def- fill-rand-u8 ((dst int) (off i64) (i i64) (n i64) (rng i64)) -> i64 !ffi
+    (if (fx>= i n)
+      rng
+      (let ((nr (xorshift32 rng)))
+        (ffi-write-u8 dst (fx+ off i) (fxand nr 255))
+        (fill-rand-u8 dst off (fx+ i 1) n nr))))
+
+  ;; Fill n F32 or F16 elements with random values scaled by scale; returns next rng.
+  (def- fill-rand-fp ((dst int) (i i64) (n i64) (is-f16 bool) (rng i64)) -> i64 !ffi
+    (if (fx>= i n)
+      rng
+      (let* ((p (rand-f32-bits rng 1.0))
+             (bits (car p))
+             (nr (cdr p)))
+        (if is-f16
+          (ffi-write-u16 dst (fx* i 2) (c-f32-to-f16 bits))
+          (ffi-write-i32 dst (fx* i 4) bits))
+        (fill-rand-fp dst (fx+ i 1) n is-f16 nr))))
+
+  ;; Fill nblks Q4_0/Q8_0 blocks with random f16 scale + payload bytes; returns next rng.
+  (def- fill-rand-q32 ((dst int) (b i64) (nblks i64) (bs i64) (rng i64)) -> i64 !ffi
+    (if (fx>= b nblks)
+      rng
+      (let* ((off (fx* b bs))
+             (p (rand-f32-bits rng 0.15))
+             (_ (ffi-write-u16 dst off (c-f32-to-f16 (car p))))
+             (nr (fill-rand-u8 dst (fx+ off 2) 0 (fx- bs 2) (cdr p))))
+        (fill-rand-q32 dst (fx+ b 1) nblks bs nr))))
+
+  ;; Fill nsb Q4_K blocks; returns next rng.
+  (def- fill-rand-q4k ((dst int) (s i64) (nsb i64) (rng i64)) -> i64 !ffi
+    (if (fx>= s nsb)
+      rng
+      (let* ((off (fx* s 144))
+             (p0 (rand-f32-bits rng 0.05))
+             (p1 (rand-f32-bits (cdr p0) 0.05))
+             (b0 (fxand (car p0) 2147483647))
+             (b1 (fxand (car p1) 2147483647))
+             (_ (ffi-write-u16 dst off (c-f32-to-f16 b0)))
+             (_ (ffi-write-u16 dst (fx+ off 2) (c-f32-to-f16 b1)))
+             (nr (fill-rand-u8 dst (fx+ off 4) 0 140 (cdr p1))))
+        (fill-rand-q4k dst (fx+ s 1) nsb nr))))
+
+  ;; Fill nsb Q6_K blocks; returns next rng.
+  (def- fill-rand-q6k ((dst int) (s i64) (nsb i64) (rng i64)) -> i64 !ffi
+    (if (fx>= s nsb)
+      rng
+      (let* ((off (fx* s 210))
+             (r1 (fill-rand-u8 dst off 0 208 rng))
+             (p (rand-f32-bits r1 0.05))
+             (_ (ffi-write-u16 dst (fx+ off 208) (c-f32-to-f16 (car p)))))
+        (fill-rand-q6k dst (fx+ s 1) nsb (cdr p)))))
+
+  ;; Allocate and fill Layout-0 random weights for (rows, k, dt).
+  (def fill-rand-blocks ((rows i64) (k i64) (dt i64) (rng i64)) -> RandBuf !ffi
+    (cond
+      ((fx= dt (k-dt-f32))
+       (let* ((n (fx* rows k)) (sz (fx* n 4)) (p (c-calloc sz)))
+         (make-RandBuf p sz (fill-rand-fp p 0 n nil rng))))
+      ((fx= dt (k-dt-f16))
+       (let* ((n (fx* rows k)) (sz (fx* n 2)) (p (c-calloc sz)))
+         (make-RandBuf p sz (fill-rand-fp p 0 n t rng))))
+      ((or (fx= dt (k-dt-q4-0)) (fx= dt (k-dt-q8-0)))
+       (let* ((nb (fx* rows (fx/ k 32))) (bs (if (fx= dt (k-dt-q4-0)) 18 34)) (sz (fx* nb bs)) (p (c-calloc sz)))
+         (make-RandBuf p sz (fill-rand-q32 p 0 nb bs rng))))
+      ((fx= dt (k-dt-q4-k))
+       (let* ((nsb (fx* rows (fx/ k 256))) (sz (fx* nsb 144)) (p (c-calloc sz)))
+         (make-RandBuf p sz (fill-rand-q4k p 0 nsb rng))))
+      (t
+       (let* ((nsb (fx* rows (fx/ k 256))) (sz (fx* nsb 210)) (p (c-calloc sz)))
+         (make-RandBuf p sz (fill-rand-q6k p 0 nsb rng))))))
+
+  ;; Dequantize F16 row into f32 buffer dst.
+  (def- deq-f16-loop ((raw int) (base i64) (dst int) (j i64) (k i64)) -> i64 !ffi
+    (if (fx>= j k)
+      0
+      (progn
+        (ffi-write-i32 dst (fx* j 4) (x-f16-to-f32 (ffi-read-u16 raw (fx+ base (fx* j 2)))))
+        (deq-f16-loop raw base dst (fx+ j 1) k))))
+
+  ;; Dequantize one Q4_0/Q8_0 block (32 elements) into f32 dst.
+  (def- deq-q32-elems ((raw int) (blk i64) (d f64) (is-q4 bool) (dst int) (base-j i64) (j i64)) -> i64 !ffi
+    (if (fx>= j 32)
+      0
+      (let* ((q (if is-q4
+                  (fx- (if (fx< j 16)
+                         (fxand (ffi-read-u8 raw (fx+ blk (fx+ 2 j))) 15)
+                         (fxshr (ffi-read-u8 raw (fx+ blk (fx+ 2 (fx- j 16)))) 4))
+                       8)
+                  (s8-byte (ffi-read-u8 raw (fx+ blk (fx+ 2 j))))))
+             (v (f32-round (f64* d (f64 q)))))
+        (ffi-write-i32 dst (fx* (fx+ base-j j) 4) (f64->f32-bits v))
+        (deq-q32-elems raw blk d is-q4 dst base-j (fx+ j 1)))))
+
+  ;; Dequantize nb Q4_0/Q8_0 blocks into dst.
+  (def- deq-q32-blks ((raw int) (rp i64) (bs i64) (is-q4 bool) (dst int) (b i64) (nb i64)) -> i64 !ffi
+    (if (fx>= b nb)
+      0
+      (let* ((blk (fx+ rp (fx* b bs)))
+             (d (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 raw blk)))))
+        (deq-q32-elems raw blk d is-q4 dst (fx* b 32) 0)
+        (deq-q32-blks raw rp bs is-q4 dst (fx+ b 1) nb))))
+
+  ;; Dequantize 32 pairs of Q4_K elements for pair p0 into dst.
+  (def- deq-q4k-pair ((raw int) (qb i64) (ds0 f64) (dm0 f64) (ds1 f64) (dm1 f64) (dst int) (out0 i64) (j i64)) -> i64 !ffi
+    (if (fx>= j 32)
+      0
+      (let* ((by (ffi-read-u8 raw (fx+ qb j)))
+             (v0 (f32-round (f64- (f32-round (f64* ds0 (f64 (fxand by 15)))) dm0)))
+             (v1 (f32-round (f64- (f32-round (f64* ds1 (f64 (fxshr by 4)))) dm1))))
+        (ffi-write-i32 dst (fx* (fx+ out0 j) 4) (f64->f32-bits v0))
+        (ffi-write-i32 dst (fx* (fx+ out0 (fx+ 32 j)) 4) (f64->f32-bits v1))
+        (deq-q4k-pair raw qb ds0 dm0 ds1 dm1 dst out0 (fx+ j 1)))))
+
+  ;; Dequantize 4 pairs of one Q4_K superblock.
+  (def- deq-q4k-pairs ((raw int) (hb i64) (d f64) (dm f64) (dst int) (out-s i64) (tmp8 int) (p0 i64)) -> i64 !ffi
+    (if (fx>= p0 4)
+      0
+      (progn
+        (x-q4k-sc-m (ffi-ptr-add raw (fx+ hb 4)) (fx* p0 2) tmp8)
+        (let* ((sc0 (ffi-read-i32 tmp8 0))
+               (m0 (ffi-read-i32 tmp8 4))
+               (_ (x-q4k-sc-m (ffi-ptr-add raw (fx+ hb 4)) (fx+ (fx* p0 2) 1) tmp8))
+               (sc1 (ffi-read-i32 tmp8 0))
+               (m1 (ffi-read-i32 tmp8 4))
+               (ds0 (f32-round (f64* d (f64 sc0))))
+               (dm0 (f32-round (f64* dm (f64 m0))))
+               (ds1 (f32-round (f64* d (f64 sc1))))
+               (dm1 (f32-round (f64* dm (f64 m1)))))
+          (deq-q4k-pair raw (fx+ hb (fx+ 16 (fx* p0 32))) ds0 dm0 ds1 dm1 dst (fx+ out-s (fx* p0 64)) 0)
+          (deq-q4k-pairs raw hb d dm dst out-s tmp8 (fx+ p0 1))))))
+
+  ;; Dequantize 32 lanes of one Q6_K half.
+  (def- deq-q6k-half ((raw int) (ql i64) (qh i64) (sc i64) (d f64) (dst int) (out-h i64) (l i64)) -> i64 !ffi
+    (if (fx>= l 32)
+      0
+      (let* ((is0 (fxshr l 4))
+             (ql0 (ffi-read-u8 raw (fx+ ql l)))
+             (ql1 (ffi-read-u8 raw (fx+ ql (fx+ l 32))))
+             (qhv (ffi-read-u8 raw (fx+ qh l)))
+             (q0 (fx- (fxor (fxand ql0 15) (fxshl (fxand qhv 3) 4)) 32))
+             (q1 (fx- (fxor (fxand ql1 15) (fxshl (fxand (fxshr qhv 2) 3) 4)) 32))
+             (q2 (fx- (fxor (fxshr ql0 4) (fxshl (fxand (fxshr qhv 4) 3) 4)) 32))
+             (q3 (fx- (fxor (fxshr ql1 4) (fxshl (fxand (fxshr qhv 6) 3) 4)) 32))
+             (v0 (f32-round (f64* (f32-round (f64* d (f64 (s8-byte (ffi-read-u8 raw (fx+ sc is0)))))) (f64 q0))))
+             (v1 (f32-round (f64* (f32-round (f64* d (f64 (s8-byte (ffi-read-u8 raw (fx+ sc (fx+ is0 2))))))) (f64 q1))))
+             (v2 (f32-round (f64* (f32-round (f64* d (f64 (s8-byte (ffi-read-u8 raw (fx+ sc (fx+ is0 4))))))) (f64 q2))))
+             (v3 (f32-round (f64* (f32-round (f64* d (f64 (s8-byte (ffi-read-u8 raw (fx+ sc (fx+ is0 6))))))) (f64 q3)))))
+        (ffi-write-i32 dst (fx* (fx+ out-h l) 4) (f64->f32-bits v0))
+        (ffi-write-i32 dst (fx* (fx+ out-h (fx+ l 32)) 4) (f64->f32-bits v1))
+        (ffi-write-i32 dst (fx* (fx+ out-h (fx+ l 64)) 4) (f64->f32-bits v2))
+        (ffi-write-i32 dst (fx* (fx+ out-h (fx+ l 96)) 4) (f64->f32-bits v3))
+        (deq-q6k-half raw ql qh sc d dst out-h (fx+ l 1)))))
+
+  ;; Dequantize nb Q4_K or Q6_K superblocks of row into dst.
+  (def- deq-qk-sbs ((raw int) (row i64) (nb i64) (is-q4k bool) (dst int) (tmp8 int) (s i64)) -> i64 !ffi
+    (if (fx>= s nb)
+      0
+      (progn
+        (if is-q4k
+          (let* ((hb (fx* (fx+ (fx* row nb) s) 144))
+                 (d (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 raw hb))))
+                 (dm (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 raw (fx+ hb 2))))))
+            (deq-q4k-pairs raw hb d dm dst (fx* s 256) tmp8 0))
+          (let* ((qb (fx* (fx+ (fx* row nb) s) 210))
+                 (hb (fx+ qb 192))
+                 (d (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 raw (fx+ hb 16))))))
+            (deq-q6k-half raw qb (fx+ qb 128) hb d dst (fx* s 256) 0)
+            (deq-q6k-half raw (fx+ qb 64) (fx+ qb 160) (fx+ hb 8) d dst (fx+ (fx* s 256) 128) 0)))
+        (deq-qk-sbs raw row nb is-q4k dst tmp8 (fx+ s 1)))))
+
+  ;; Dequantize Layout-0 row of dtype dt into f32 buffer dst[0..k).
+  (def cpu-dequant-l0-row ((raw int) (row i64) (k i64) (dt i64) (dst int)) -> i64 !ffi
+    (cond
+      ((fx= dt (k-dt-f32)) (c-memcpy dst (ffi-ptr-add raw (fx* (fx* row k) 4)) (fx* k 4)) 0)
+      ((fx= dt (k-dt-f16)) (deq-f16-loop raw (fx* (fx* row k) 2) dst 0 k))
+      ((or (fx= dt (k-dt-q4-0)) (fx= dt (k-dt-q8-0)))
+       (let* ((nb (fx/ k 32)) (is-q4 (fx= dt (k-dt-q4-0))) (bs (if is-q4 18 34)))
+         (deq-q32-blks raw (fx* (fx* row nb) bs) bs is-q4 dst 0 nb)))
+      (t
+       (let ((tmp8 (c-calloc 8)))
+         (deq-qk-sbs raw row (fx/ k 256) (fx= dt (k-dt-q4-k)) dst tmp8 0)
+         (x-free tmp8)
+         0))))
+
+  ;; Exact binary64 absolute term sum T for one Q4_0/Q8_0 block.
+  (def- abs-sum-q32-elems ((wb int) (ab int) (dw f64) (da f64) (is-q4 bool) (j i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j 32)
+      acc
+      (let* ((qw (if is-q4
+                   (fx- (if (fx< j 16) (fxand (ffi-read-u8 wb (fx+ 2 j)) 15) (fxshr (ffi-read-u8 wb (fx+ 2 (fx- j 16))) 4)) 8)
+                   (s8-byte (ffi-read-u8 wb (fx+ 2 j)))))
+             (qa (s8-byte (ffi-read-u8 ab (fx+ 4 j))))
+             (term (f64-abs (f64* (f64* (f64* dw (f64 qw)) da) (f64 qa)))))
+        (abs-sum-q32-elems wb ab dw da is-q4 (fx+ j 1) (f64+ acc term)))))
+
+  ;; Exact binary64 absolute term sum T across nb Q4_0/Q8_0 blocks.
+  (def- abs-sum-q32 ((w int) (a int) (bs i64) (is-q4 bool) (b i64) (nb i64) (acc f64)) -> f64 !ffi
+    (if (fx>= b nb)
+      acc
+      (let* ((wb (ffi-ptr-add w (fx* b bs)))
+             (ab (ffi-ptr-add a (fx* b 36)))
+             (dw (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 wb 0))))
+             (da (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 ab 0)))))
+        (abs-sum-q32 w a bs is-q4 (fx+ b 1) nb (abs-sum-q32-elems wb ab dw da is-q4 0 acc)))))
+
+  ;; Exact binary64 absolute term sum T for one Q4_K sub-block (32 elems).
+  (def- abs-sum-q4k-sub ((qp int) (ab int) (a-off i64) (d f64) (dm f64) (da f64)
+                          (sc i64) (mn i64) (odd bool) (j i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j 32)
+      acc
+      (let* ((by (ffi-read-u8 qp j))
+             (q (if odd (fxshr by 4) (fxand by 15)))
+             (qa (f64 (s8-byte (ffi-read-u8 ab (fx+ a-off j)))))
+             (t0 (f64-abs (f64* (f64* (f64* (f64* d (f64 sc)) (f64 q)) da) qa)))
+             (t1 (f64-abs (f64* (f64* (f64* dm (f64 mn)) da) qa))))
+        (abs-sum-q4k-sub qp ab a-off d dm da sc mn odd (fx+ j 1) (f64+ acc (f64+ t0 t1))))))
+
+  ;; Exact binary64 absolute term sum T for 8 sub-blocks of one Q4_K superblock.
+  (def- abs-sum-q4k-sb ((wb int) (ab int) (d f64) (dm f64) (da f64) (tmp8 int) (i i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i 8)
+      acc
+      (progn
+        (x-q4k-sc-m (ffi-ptr-add wb 4) i tmp8)
+        (let* ((sc (ffi-read-i32 tmp8 0))
+               (mn (ffi-read-i32 tmp8 4))
+               (qp (ffi-ptr-add wb (fx+ 16 (fx* (fxshr i 1) 32))))
+               (na (abs-sum-q4k-sub qp ab (fx+ 20 (fx* i 32)) d dm da sc mn (not (fx= (fxand i 1) 0)) 0 acc)))
+          (abs-sum-q4k-sb wb ab d dm da tmp8 (fx+ i 1) na)))))
+
+  ;; Exact binary64 absolute term sum T for one Q6_K half (32 lanes x 4 quads).
+  (def- abs-sum-q6k-half ((wb int) (ab int) (hf i64) (d f64) (da f64) (l i64) (acc f64)) -> f64 !ffi
+    (if (fx>= l 32)
+      acc
+      (let* ((ql (fx* hf 64)) (qh (fx+ 128 (fx* hf 32))) (sc (fx+ 192 (fx* hf 8))) (is0 (fxshr l 4))
+             (ql0 (ffi-read-u8 wb (fx+ ql l))) (ql1 (ffi-read-u8 wb (fx+ ql (fx+ l 32))))
+             (qhv (ffi-read-u8 wb (fx+ qh l)))
+             (q0 (fx- (fxor (fxand ql0 15) (fxshl (fxand qhv 3) 4)) 32))
+             (q1 (fx- (fxor (fxand ql1 15) (fxshl (fxand (fxshr qhv 2) 3) 4)) 32))
+             (q2 (fx- (fxor (fxshr ql0 4) (fxshl (fxand (fxshr qhv 4) 3) 4)) 32))
+             (q3 (fx- (fxor (fxshr ql1 4) (fxshl (fxand (fxshr qhv 6) 3) 4)) 32))
+             (ao (fx+ 20 (fx+ (fx* hf 128) l)))
+             (t0 (f64-abs (f64* (f64* (f64* d (f64 (s8-byte (ffi-read-u8 wb (fx+ sc is0))))) (f64 q0))
+                                (f64* da (f64 (s8-byte (ffi-read-u8 ab ao)))))))
+             (t1 (f64-abs (f64* (f64* (f64* d (f64 (s8-byte (ffi-read-u8 wb (fx+ sc (fx+ is0 2)))))) (f64 q1))
+                                (f64* da (f64 (s8-byte (ffi-read-u8 ab (fx+ ao 32))))))))
+             (t2 (f64-abs (f64* (f64* (f64* d (f64 (s8-byte (ffi-read-u8 wb (fx+ sc (fx+ is0 4)))))) (f64 q2))
+                                (f64* da (f64 (s8-byte (ffi-read-u8 ab (fx+ ao 64))))))))
+             (t3 (f64-abs (f64* (f64* (f64* d (f64 (s8-byte (ffi-read-u8 wb (fx+ sc (fx+ is0 6)))))) (f64 q3))
+                                (f64* da (f64 (s8-byte (ffi-read-u8 ab (fx+ ao 96)))))))))
+        (abs-sum-q6k-half wb ab hf d da (fx+ l 1) (f64+ acc (f64+ (f64+ t0 t1) (f64+ t2 t3)))))))
+
+  ;; Exact binary64 absolute term sum T across nb Q4_K/Q6_K superblocks.
+  (def- abs-sum-qk ((w int) (a int) (is-q4k bool) (tmp8 int) (s i64) (nb i64) (acc f64)) -> f64 !ffi
+    (if (fx>= s nb)
+      acc
+      (let* ((wb (ffi-ptr-add w (fx* s (if is-q4k 144 210))))
+             (ab (ffi-ptr-add a (fx* s 276)))
+             (da (f32-bits->f64 (ffi-read-u32 ab 0)))
+             (na (if is-q4k
+                   (abs-sum-q4k-sb wb ab
+                                   (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 wb 0)))
+                                   (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 wb 2)))
+                                   da tmp8 0 acc)
+                   (let ((d (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 wb 208)))))
+                     (abs-sum-q6k-half wb ab 1 d da 0 (abs-sum-q6k-half wb ab 0 d da 0 acc))))))
+        (abs-sum-qk w a is-q4k tmp8 (fx+ s 1) nb na))))
+
+  ;; Compute exact binary64 absolute term sum T for Section 5.3 / 8.4 matmul error bounds.
+  (def exact-abs-term-sum ((w-l0-row int) (a-row int) (k i64) (dt i64)) -> f64 !ffi
+    (if (or (fx= dt (k-dt-q4-0)) (fx= dt (k-dt-q8-0)))
+      (let ((is-q4 (fx= dt (k-dt-q4-0))))
+        (abs-sum-q32 w-l0-row a-row (if is-q4 18 34) is-q4 0 (fx/ k 32) 0.0))
+      (let* ((tmp8 (c-calloc 8))
+             (tval (abs-sum-qk w-l0-row a-row (fx= dt (k-dt-q4-k)) tmp8 0 (fx/ k 256) 0.0)))
+        (x-free tmp8)
+        tval))))

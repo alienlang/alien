@@ -177,8 +177,8 @@ Measured on an **Apple M4 Pro (Virtual)** macOS 27.0 arm64 VM (Apple clang 21.0.
 ## Reproducing
 
 ```bash
-# Quick 0-ULP parity gate (run by `make test-audio-rt` via tests/audio_rt/bench_parity_test.aln):
-./build/alien --lib-dir lib --file tests/audio_rt/bench_parity_test.aln --run main
+# Quick 0-ULP parity gate (run by `make test-audio-rt` via tests/audio_rt/compiler/bench_parity_test.aln):
+./build/alien --lib-dir lib --file tests/audio_rt/compiler/bench_parity_test.aln --run main
 
 # Full Linux/Wasm benchmark run (prints JSON to stdout; add --write to refresh results.json):
 ./bench/audio_rt/run_bench.aln --iters 15000 --warmup 2000 --rounds 3

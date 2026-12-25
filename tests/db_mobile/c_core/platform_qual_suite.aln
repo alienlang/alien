@@ -1,0 +1,373 @@
+;;; tests/db_mobile/c_core/platform_qual_suite.aln -- Pure-Alien Platform Qualification Checks (Storage Design Section 12).
+;;; Validates real OS/filesystem invariants on Linux, macOS/iOS (APFS), and Android:
+;;;   1. dirlock-check: flock(LOCK_EX|LOCK_NB) on directory fd excludes second open fd and forked child process.
+;;;   2. boot-id-check: adm_store_boot_id() stability, Darwin parity, and .intent-failed-* boot-scoping.
+;;;   3. dirflush-check: directory fsync (and Darwin F_FULLFSYNC) after entry creation and unlink.
+;;;   4. android-class-detect: live durability class probe + 9 /proc/self/mountinfo allowlist cases.
+;;;   5. apple-hooks-check: Darwin backup exclusion, protection, and available-memory probe ([SKIP] off Darwin).
+;;;   6. touch-bridge-db-smoke: storeId/queryTag validation and zero-payload hint callback emission.
+
+(import adm_test_ffi :as tf)
+
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-fsync "fsync" ((fd i32)) -> i32)
+(extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+(extern-c c-st-init "adm_store_init" ((st c-ptr) (root c-str) (cont c-str)) -> i32)
+(extern-c c-st-fini "adm_store_destroy" ((st c-ptr)) -> void)
+(extern-c c-st-boot-id "adm_store_boot_id" ((st c-ptr) (out c-ptr) (cap u64)) -> bool)
+(extern-c c-boot-ok "adm_boot_id_valid" ((s c-ptr)) -> bool)
+(extern-c c-apple-boot "adm_apple_read_boot_id" ((out c-ptr) (cap u64)) -> bool)
+(extern-c c-apple-excl "adm_apple_exclude_backup" ((p c-str)) -> i32)
+(extern-c c-apple-prot "adm_apple_set_protection" ((p c-str)) -> i32)
+(extern-c c-apple-mem "adm_apple_proc_available_memory" () -> u64)
+(extern-c c-intent-fn "adm_intent_failed_filename" ((bk bool) (bid c-ptr) (out c-ptr) (cap u64)) -> i32)
+(extern-c c-intent-act "adm_intent_failed_active" ((fn c-ptr) (bk bool) (bid c-ptr)) -> bool)
+(extern-c c-br-sid "adm_bridge_validate_store_id" ((sid c-ptr)) -> i32)
+(extern-c c-raw-ok "adm_raw_name_valid" ((nm c-ptr)) -> bool)
+(extern-c c-qtag-ok "adm_bridge_query_tag_valid" ((tag c-ptr)) -> bool)
+(extern-c c-emit-hint "adm_bridge_emit_hint"
+          ((sid c-str) (tag c-str) (gen u64)
+           (cb (c-fn ((ctx c-ptr) (s c-ptr) (q c-ptr) (g u64)) -> void))
+           (ctx c-ptr)) -> i32)
+
+;; Record a platform qualification failure and print diagnostic to stderr.
+(def- pq-fail ((st int) (msg str)) -> bool (!io !ffi)
+  (let ((f (ffi-read-i64 st 8)))
+    (ffi-write-i64 st 8 (fx+ f 1))
+    (print-err (cat "[FAIL] platform_qual_suite: " msg))
+    nil))
+
+;; Return current monotonic clock timestamp in nanoseconds (or 0 on failure).
+(def- monotonic-ns () -> i64 !ffi
+  (let* ((ts (tf/xalloc 16))
+         (rc (c-clock-gettime (tf/flag-id 10) ts))
+         (sec (if (fx= rc 0) (ffi-read-i64 ts 0) 0))
+         (nsec (if (fx= rc 0) (ffi-read-i64 ts 8) 0)))
+    (tf/xfree ts)
+    (if (fx= rc 0) (fx+ (fx* (if (fixnump sec) sec 0) 1000000000) (if (fixnump nsec) nsec 0)) 0)))
+
+;; Return lowercase host platform tag matching platform_qual_checks.c.
+(def- platform-tag () -> str !ffi
+  (cond
+    ((tf/is-darwin-p) "darwin")
+    ((tf/is-linux-p) "linux")
+    (t "posix")))
+
+;; Convert numeric durability class constant to display string.
+(def- dur-class-name ((cls i64)) -> str
+  (cond
+    ((fx= cls 2) "power-safe")
+    ((fx= cls 1) "termination-safe")
+    ((fx= cls 0) "none")
+    (t "unknown")))
+
+;; Repeat single ASCII byte ch cnt times using !strbuf in O(n).
+(def- repeat-byte-loop ((sb !strbuf) (ch i64) (rem i64)) -> str
+  (if (fx<= rem 0)
+    (strbuf-to-str sb)
+    (repeat-byte-loop (strbuf-push-byte! sb ch) ch (fx- rem 1))))
+
+;; Build a string of cnt repetitions of ASCII byte ch.
+(def- repeat-byte ((ch i64) (cnt i64)) -> str
+  (repeat-byte-loop (strbuf-new cnt) ch cnt))
+
+;; Header-derived O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC open(2) flags.
+(def- o-create-rdwr-trunc () -> i64 !ffi (tf/flag-id 5))
+
+;; Check 1: directory flock(LOCK_EX|LOCK_NB) exclusion across open fds and forked child process with exact EWOULDBLOCK/EAGAIN check.
+(def- check-dirlock ((st int) (base-dir str)) -> i64 (!io !ffi)
+  (let ((dpath (cat base-dir "/dirlock_test"))
+        (dfl (tf/o-rdonly-dir)))
+    (if (not (tf/mkdir-700 dpath))
+      (progn (pq-fail st "mkdir dirlock_test") 0)
+      (let* ((errp (tf/xalloc 8))
+             (fd1 (tf/fd-open dpath dfl))
+             (ok1 (and (fx>= fd1 0) (fx= (tf/flock-try-ex fd1 errp) 0)))
+             (fd2 (if ok1 (tf/fd-open dpath dfl) -1))
+             (rc2 (if (fx>= fd2 0) (tf/flock-try-ex fd2 errp) 0))
+             (wb2 (and (not (fx= rc2 0)) (tf/errno-is-wouldblock (ffi-read-i32 errp 0)))))
+        (if (or (not ok1) (fx< fd2 0) (not wb2))
+          (progn (tf/xfree errp) (tf/fd-close fd1) (tf/fd-close fd2) (tf/rmdir-p dpath)
+                 (pq-fail st "same-process directory flock exclusion (expected EWOULDBLOCK/EAGAIN)") 0)
+          (let ((pid (c-fork)))
+            (cond
+              ((fx= pid 0)
+               (let ((cfd (tf/fd-open dpath dfl)))
+                 (if (fx< cfd 0)
+                   (c-exit 2)
+                   (let* ((crc (tf/flock-try-ex cfd errp))
+                          (cwb (and (not (fx= crc 0)) (tf/errno-is-wouldblock (ffi-read-i32 errp 0)))))
+                     (tf/fd-close cfd)
+                     (c-exit (if cwb 0 3))))
+                 0))
+              ((fx< pid 0)
+               (progn (tf/xfree errp) (tf/fd-close fd1) (tf/fd-close fd2) (tf/rmdir-p dpath)
+                      (pq-fail st "fork for cross-process dirlock check") 0))
+              (t
+               (let* ((wst (tf/xalloc 8))
+                      (wr (tf/waitpid-eintr pid wst))
+                      (wv (ffi-read-i32 wst 0))
+                      (child-ok (and (fx= wr pid) (fx= (fxand wv 127) 0) (fx= (fxand (fxshr wv 8) 255) 0)))
+                      (_wf (tf/xfree wst))
+                      (c1 (fx= (tf/fd-close fd1) 0))
+                      (l2 (and child-ok c1 (fx= (tf/flock-try-ex fd2 errp) 0)))
+                      (_ef (tf/xfree errp))
+                      (c2 (fx= (tf/fd-close fd2) 0))
+                      (rm (tf/rmdir-p dpath)))
+                 (if (and child-ok c1 l2 c2 rm)
+                   (let ((tag (if (tf/is-darwin-p) "apple-dirlock-check" "dirlock-check")))
+                     (tf/chk-inc st)
+                     (print (cat "[PASS] " tag " (platform=" (platform-tag) ", same_proc=excluded, cross_proc=excluded)"))
+                     0)
+                   (progn (pq-fail st "cross-process dirlock or cleanup") 0)))))))))))
+
+;; Check 2: adm_store_boot_id stability, Darwin parity, and .intent-failed-* boot-scoping semantics.
+(def- check-boot-id ((st int) (base-dir str)) -> i64 (!io !ffi)
+  (let ((rpath (cat base-dir "/bootid_root")))
+    (if (not (tf/mkdir-700 rpath))
+      (progn (pq-fail st "mkdir bootid_root") 0)
+      (let* ((st-sz (tf/sizeof-store))
+             (s1 (tf/xalloc st-sz))
+             (s2 (tf/xalloc st-sz))
+             (id1 (tf/xalloc 144))
+             (id2 (tf/xalloc 144))
+             (id3 (tf/xalloc 144))
+             (fk (tf/xalloc 256))
+             (fu (tf/xalloc 256))
+             (diff-p (tf/xalloc-cstr "different-boot-id-0000"))
+             (init-ok (and (fx= (c-st-init s1 rpath rpath) 0) (fx= (c-st-init s2 rpath rpath) 0)))
+             (bid-ok (and init-ok (c-st-boot-id s1 id1 129) (c-st-boot-id s2 id2 129)
+                          (c-boot-ok id1) (equal (tf/read-cstr id1 129) (tf/read-cstr id2 129))))
+             (darw-ok (if (tf/is-darwin-p)
+                        (and (c-apple-boot id3 129) (equal (tf/read-cstr id1 129) (tf/read-cstr id3 129)))
+                        t))
+             (ifn-ok (and bid-ok darw-ok
+                          (fx= (c-intent-fn t id1 fk 256) 0)
+                          (fx= (c-intent-fn nil 0 fu 256) 0)
+                          (c-intent-act fk t id1)
+                          (not (c-intent-act fk t diff-p))
+                          (c-intent-act fu t id1)
+                          (c-intent-act fu nil 0)))
+             (blen (len (tf/read-cstr id1 129))))
+        (if init-ok (progn (c-st-fini s2) (c-st-fini s1)) nil)
+        (tf/xfree s1) (tf/xfree s2) (tf/xfree id1) (tf/xfree id2) (tf/xfree id3)
+        (tf/xfree fk) (tf/xfree fu) (tf/xfree diff-p)
+        (let ((rm (tf/rmdir-p rpath)))
+          (if (and ifn-ok rm)
+            (progn
+              (tf/chk-inc st)
+              (print (cat "[PASS] boot-id-check (platform=" (platform-tag) ", boot_id_len=" (str blen) ", stable=true)"))
+              0)
+            (progn (pq-fail st "boot-id stability or intent-failed scoping") 0)))))))
+
+;; Check 3: directory fsync (and Darwin F_FULLFSYNC) after entry create and unlink.
+(def- check-dirflush ((st int) (base-dir str)) -> i64 (!io !ffi)
+  (let* ((dpath (cat base-dir "/dirflush_test"))
+         (fpath (cat dpath "/entry.bin")))
+    (if (not (tf/mkdir-700 dpath))
+      (progn (pq-fail st "mkdir dirflush_test") 0)
+      (let* ((dfd (tf/fd-open dpath (tf/o-rdonly-dir)))
+             (ffd (if (fx>= dfd 0) (tf/fd-open-mode fpath (o-create-rdwr-trunc) 384) -1))
+             (pay (tf/xalloc-cstr "ADMP_QUAL_FLUSH"))
+             (wf-ok (and (fx>= dfd 0) (fx>= ffd 0) (tf/fd-write-all ffd pay 0 16) (fx= (c-fsync ffd) 0)))
+             (cf-ok (if (fx>= ffd 0) (fx= (tf/fd-close ffd) 0) nil))
+             (_pf (tf/xfree pay)))
+        (if (not (and wf-ok cf-ok))
+          (progn (tf/fd-close dfd) (tf/unlink-p fpath) (tf/rmdir-p dpath)
+                 (pq-fail st "create+fsync entry.bin") 0)
+          (let* ((t0 (monotonic-ns))
+                 (fs1 (fx= (c-fsync dfd) 0))
+                 (c-us (fx/ (fx- (monotonic-ns) t0) 1000))
+                 (t1 (monotonic-ns))
+                 (ff-cmd (tf/flag-id 9))
+                 (ff1 (if (and (tf/is-darwin-p) (fx>= ff-cmd 0)) (fx= (tf/fcntl-cmd dfd ff-cmd) 0) t))
+                 (cf-us (fx/ (fx- (monotonic-ns) t1) 1000))
+                 (ul (tf/unlink-p fpath))
+                 (t2 (monotonic-ns))
+                 (fs2 (fx= (c-fsync dfd) 0))
+                 (u-us (fx/ (fx- (monotonic-ns) t2) 1000))
+                 (t3 (monotonic-ns))
+                 (ff2 (if (and (tf/is-darwin-p) (fx>= ff-cmd 0)) (fx= (tf/fcntl-cmd dfd ff-cmd) 0) t))
+                 (uf-us (fx/ (fx- (monotonic-ns) t3) 1000))
+                 (cd (fx= (tf/fd-close dfd) 0))
+                 (rm (tf/rmdir-p dpath)))
+            (if (and fs1 ff1 ul fs2 ff2 cd rm)
+              (progn
+                (tf/chk-inc st)
+                (if (tf/is-darwin-p)
+                  (print (cat "[PASS] apple-dirflush-spike (platform=" (platform-tag)
+                              ", create_fsync_us=" (str c-us) ", unlink_fsync_us=" (str u-us)
+                              ", create_fullfsync_us=" (str cf-us) ", unlink_fullfsync_us=" (str uf-us)
+                              ", note=host_apfs_syscall_not_powercut)"))
+                  (print (cat "[PASS] dirflush-check (platform=" (platform-tag)
+                              ", create_fsync_us=" (str c-us) ", unlink_fsync_us=" (str u-us) ")")))
+                0)
+              (progn (pq-fail st "dirflush fsync/unlink/cleanup") 0))))))))
+
+;; One /proc/self/mountinfo durability allowlist test vector.
+(struct MiCase (mi str) (maj i64) (min i64) (want i64) (lbl str))
+
+;; Verify all 9 /proc/self/mountinfo allowlist and fail-closed durability class cases.
+(def- check-mi-cases ((st int) (xs (list MiCase))) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (let* ((c (car xs))
+           (got (tf/store-parse-mountinfo-class (micase-mi c) (micase-maj c) (micase-min c)))
+           (want (micase-want c)))
+      (if (fx= got want)
+        (check-mi-cases st (cdr xs))
+        (pq-fail st (micase-lbl c))))))
+
+;; Check 4: live durability class probe + 9 mountinfo allowlist cases.
+(def- check-android-class-detect ((st int) (base-dir str)) -> i64 (!io !ffi)
+  (let ((rpath (cat base-dir "/class_root")))
+    (if (not (tf/mkdir-700 rpath))
+      (progn (pq-fail st "mkdir class_root") 0)
+      (let* ((store (tf/xalloc (tf/sizeof-store)))
+             (ok0 (fx= (c-st-init store rpath rpath) 0))
+             (live-cls (if ok0 (tf/store-detect-class store) 99))
+             (cls-ok (and ok0 (or (fx= live-cls 1) (fx= live-cls 2))))
+             (cases (list
+                      (make-micase "42 1 253:4 / /data rw,nosuid,nodev,noatime - ext4 /dev/block/dm-4 rw,seclabel,data=ordered\n" 253 4 2 "ext4 allowlisted -> power-safe")
+                      (make-micase "42 1 253:4 / /data rw,nobarrier - ext4 /dev/block/dm-4 rw,data=ordered\n" 253 4 1 "ext4 nobarrier -> termination-safe")
+                      (make-micase "42 1 253:4 / /data rw - ext4 /dev/block/dm-4 rw,barrier=0,data=ordered\n" 253 4 1 "ext4 barrier=0 -> termination-safe")
+                      (make-micase "99 42 253:12 /user/0/com.example.app /data/user/0/com.example.app rw,nosuid,nodev - f2fs /dev/block/dm-12 rw,lazytime,fsync_mode=posix\n" 253 12 2 "f2fs fsync_mode=posix bind-mount -> power-safe")
+                      (make-micase "99 42 253:12 / /data rw,nosuid - f2fs /dev/block/dm-12 rw,checkpoint=disable,fsync_mode=posix\n" 253 12 1 "f2fs checkpoint=disable -> termination-safe")
+                      (make-micase "99 42 253:12 / /data rw - f2fs /dev/block/dm-12 rw,fsync_mode=nobarrier\n" 253 12 1 "f2fs fsync_mode=nobarrier -> termination-safe")
+                      (make-micase "10 1 0:31 / /tmp rw - tmpfs tmpfs rw\n11 1 0:44 / /storage/emulated rw - fuse /dev/fuse rw\n" 0 31 1 "tmpfs -> termination-safe")
+                      (make-micase "10 1 0:31 / /tmp rw - tmpfs tmpfs rw\n11 1 0:44 / /storage/emulated rw - fuse /dev/fuse rw\n" 0 44 1 "fuse -> termination-safe")
+                      (make-micase "10 1 0:31 / /tmp rw - tmpfs tmpfs rw\n11 1 0:44 / /storage/emulated rw - fuse /dev/fuse rw\n" 99 99 1 "missing dev -> termination-safe")))
+             (mi-ok (and cls-ok (check-mi-cases st cases))))
+        (if ok0 (c-st-fini store) nil)
+        (tf/xfree store)
+        (let ((rm (tf/rmdir-p rpath)))
+          (if (and mi-ok rm)
+            (progn
+              (tf/chk-inc st)
+              (print (cat "[PASS] android-class-detect (platform=" (platform-tag)
+                          ", live_class=" (dur-class-name live-cls) ", allowlist_cases=9)"))
+              0)
+            (progn
+              (if (not cls-ok) (pq-fail st "live durability class probe") nil)
+              (if (not rm) (pq-fail st "rmdir class_root failed") nil)
+              0)))))))
+
+;; Check 5: Apple backup-exclusion, data-protection, and available-memory hooks (Darwin only).
+(def- check-apple-hooks ((st int) (base-dir str)) -> i64 (!io !ffi)
+  (if (not (tf/is-darwin-p))
+    (progn
+      (tf/chk-skip-inc st)
+      (print (cat "[SKIP] apple-hooks-check: macOS/iOS host required (detected " (platform-tag) ")"))
+      0)
+    (let ((dpath (cat base-dir "/apple_hooks_root")))
+      (if (not (tf/mkdir-700 dpath))
+        (progn (pq-fail st "mkdir apple_hooks_root") 0)
+        (let* ((e-ok (fx= (c-apple-excl dpath) 0))
+               (p-ok (and e-ok (fx= (c-apple-prot dpath) 0)))
+               (avail (if p-ok (c-apple-mem) 0))
+               (rm (tf/rmdir-p dpath)))
+          (if (and p-ok rm)
+            (progn
+              (tf/chk-inc st)
+              (if (= avail 18446744073709551615)
+                (progn
+                  (tf/chk-skip-inc st)
+                  (print (cat "[PASS] apple-hooks-check (platform=" (platform-tag) ", backup_excluded=ok, protection=ok)"))
+                  (print "[SKIP] apple-avail-memory-probe: os_proc_available_memory unavailable on macOS/Simulator (returned UINT64_MAX)"))
+                (print (cat "[PASS] apple-hooks-check (platform=" (platform-tag)
+                            ", backup_excluded=ok, protection=ok, avail_mem=" (str avail) ")")))
+              0)
+            (progn (pq-fail st "apple hooks check failed") 0)))))))
+
+;; C callback invoked by adm_bridge_emit_hint: records calls, store_id, query_tag, and gen into ctx [calls@0, gen@8, sid@16, qtag@144].
+(def capture-hint-cb ((ctx int) (sid int) (qtag int) (gen int)) -> i64 !ffi
+  (let ((n (ffi-read-i64 ctx 0)))
+    (ffi-write-i64 ctx 0 (fx+ n 1))
+    (ffi-write-u64 ctx 8 gen)
+    (tf/write-cstr-at ctx 16 (tf/read-cstr sid 120))
+    (tf/write-cstr-at ctx 144 (tf/read-cstr qtag 120))
+    0))
+
+;; Verify every string in xs fails adm_bridge_validate_store_id.
+(def- check-bad-sids ((xs (list str))) -> bool !ffi
+  (if (null xs)
+    t
+    (let* ((p (tf/xalloc-cstr (car xs)))
+           (rc (c-br-sid p)))
+      (tf/xfree p)
+      (if (not (fx= rc 0)) (check-bad-sids (cdr xs)) nil))))
+
+;; Verify every string in xs fails adm_bridge_query_tag_valid.
+(def- check-bad-qtags ((xs (list str))) -> bool !ffi
+  (if (null xs)
+    t
+    (let* ((p (tf/xalloc-cstr (car xs)))
+           (ok (c-qtag-ok p)))
+      (tf/xfree p)
+      (if (not ok) (check-bad-qtags (cdr xs)) nil))))
+
+;; Check 6: touch.bridge.db.v1 storeId, queryTag, and zero-payload hint callback emission.
+(def- check-touch-bridge-smoke ((st int)) -> i64 (!io !ffi)
+  (let* ((s64 (repeat-byte 97 64))
+         (s65 (repeat-byte 98 65))
+         (s120 (repeat-byte 99 120))
+         (pa (tf/xalloc-cstr "a"))
+         (pf (tf/xalloc-cstr "Feed_Store-01"))
+         (p64 (tf/xalloc-cstr s64))
+         (p65 (tf/xalloc-cstr s65))
+         (p120 (tf/xalloc-cstr s120))
+         (pqt (tf/xalloc-cstr "feed.list:v1"))
+         (cap (tf/xalloc 288))
+         (cb (ffi-callback capture-hint-cb ((ctx c-ptr) (sid c-ptr) (qtag c-ptr) (gen u64)) -> void))
+         (ok1 (and (fx= (c-br-sid pa) 0) (fx= (c-br-sid pf) 0) (fx= (c-br-sid p64) 0)))
+         (ok2 (and (c-raw-ok p65) (c-raw-ok p120)))
+         (ok3 (and (not (fx= (c-br-sid 0) 0))
+                   (check-bad-sids (list s65 s120 "" "bad.name" "bad/name" "bad name"))))
+         (ok4 (and (c-qtag-ok pqt) (c-qtag-ok p64)
+                   (check-bad-qtags (list s65 "" "a..b" ".." "a/b"))))
+         (ok5 (and (fx= (c-emit-hint "notes_db" "recent.items:v2" 42 cb cap) 0)
+                   (fx= (ffi-read-i64 cap 0) 1)
+                   (equal (tf/read-cstr (ffi-ptr-add cap 16) 120) "notes_db")
+                   (equal (tf/read-cstr (ffi-ptr-add cap 144) 120) "recent.items:v2")
+                   (= (ffi-read-u64 cap 8) 42)))
+         (ok6 (and (not (fx= (c-emit-hint s65 "recent.items:v2" 43 cb cap) 0))
+                   (not (fx= (c-emit-hint "notes_db" "bad..tag" 44 cb cap) 0))
+                   (fx= (ffi-read-i64 cap 0) 1))))
+    (tf/xfree pa) (tf/xfree pf) (tf/xfree p64) (tf/xfree p65) (tf/xfree p120) (tf/xfree pqt) (tf/xfree cap)
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6)
+      (progn
+        (tf/chk-inc st)
+        (print (cat "[PASS] touch-bridge-db-smoke (platform=" (platform-tag) ", store_id_max=64, rejected_65_120=true)"))
+        0)
+      (progn (pq-fail st "touch-bridge-db-smoke checks failed") 0))))
+
+;; Entrypoint: run all 6 platform qualification checks in optional argv[1] directory or fresh mkdtemp.
+(def main () -> i64 (!io !fs-ro !ffi !try)
+  (let* ((args (cdr (sys-argv)))
+         (has-arg (and (not (null args)) (not (equal (car args) ""))))
+         (base-dir (if has-arg (car args) (tf/mktemp-dir "adm_pqual.")))
+         (st (tf/chk-new)))
+    (if (equal base-dir "")
+      (progn (print-err "[FAIL] mkdtemp failed") (tf/chk-free st) 1)
+      (progn
+        (check-dirlock st base-dir)
+        (check-boot-id st base-dir)
+        (check-dirflush st base-dir)
+        (check-android-class-detect st base-dir)
+        (check-apple-hooks st base-dir)
+        (check-touch-bridge-smoke st)
+        (if (and (not has-arg) (not (tf/rmdir-p base-dir)))
+          (pq-fail st "cleanup rmdir base-dir failed")
+          nil)
+        (let ((pass (tf/chk-checks st))
+              (fail (tf/chk-fails st))
+              (skip (tf/chk-skips st)))
+          (tf/chk-free st)
+          (if (fx> fail 0)
+            (progn
+              (print-err (cat "[FAIL] platform_qual_checks (" (str pass) " passed, " (str skip) " skipped, " (str fail) " failed)"))
+              1)
+            (progn
+              (print (cat "[PASS] platform_qual_checks (" (str pass) " passed, " (str skip) " skipped, 0 failed)"))
+              0)))))))

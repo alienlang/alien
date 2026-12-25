@@ -11,7 +11,7 @@
 (module kernels_pack
   (export pack-kernel-lines pack-kernel-text self-test-kernels-pack emit-bad-khv1)
 
-  ;; KHV1 record tags (1..28), pinned in lockstep with tests/ml_mobile/rt_kernels_core.aln.
+  ;; KHV1 record tags (1..28), pinned in lockstep with tests/ml_mobile/harness/rt_kernels_core.aln.
   (def- khv-tag ((kind str)) -> i64
     (cond
       ((equal kind "H2F") 1) ((equal kind "F2H") 2) ((equal kind "QA8") 3) ((equal kind "QA256") 4)

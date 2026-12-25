@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/platform_qual_test.aln -- Host runner for AlienDB Mobile Storage Design section 12 checks.
-;;; Compiles tests/db_mobile/platform_qual_suite.aln (--out-obj) and links against adm_{store_posix,core}.c with
+;;; Compiles tests/db_mobile/c_core/platform_qual_suite.aln (--out-obj) and links against adm_{store_posix,core}.c with
 ;;; strict C11 warnings and best available sanitizer on Linux, macOS, or Android hosts; skips Apple-only assertions cleanly.
 
 (import sh :as sh)
@@ -61,7 +61,7 @@
          (pq-rc (if (fx= (at cs-rc 0) 0)
                   (sh/exec-cmd (list alien-bin "--target" tgt "--strict-types" "-O2"
                                      "--lib-dir" lib-dir
-                                     "--file" (sh/path-join root "tests/db_mobile/platform_qual_suite.aln")
+                                     "--file" (sh/path-join root "tests/db_mobile/c_core/platform_qual_suite.aln")
                                      "--out-obj" pq-obj) "")
                   cs-rc)))
     (if (not (fx= (at pq-rc 0) 0))
@@ -85,7 +85,7 @@
              (core-dir (sh/path-join root "ext/db_mobile/core"))
              (base-srcs (list (sh/path-join core-dir "adm_store_posix.c")
                               (sh/path-join core-dir "adm_core.c")
-                              (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
+                              (sh/path-join root "tests/db_mobile/c_core/adm_test_posix_shim.c")
                               pq-obj hc-obj leaf-obj sleaf-obj pleaf-obj cs-obj))
              (srcs (if is-darwin (append base-srcs (list (sh/path-join core-dir "adm_apple_hooks.m"))) base-srcs))
              (darw-fl (if is-darwin (list "-fobjc-arc" "-framework" "Foundation") nil))

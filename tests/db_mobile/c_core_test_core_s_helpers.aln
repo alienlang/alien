@@ -1,8 +1,8 @@
 ;;; tests/db_mobile/c_core_test_core_s_helpers.aln -- adm_core_s.aln ASan/UBSan diff runners for c_core_test.aln.
 ;;; Builds and runs the Wave 6..11G ADRS/readback/scan differential, the Wave 11G engine-name differential, and the
 ;;; Wave 11R load-walk, Wave 12H ckpt-persist, Wave 12O rotate-walk, and Wave 12V open-scan checks: each Pure-Alien
-;;; driver (tests/db_mobile/c_core_load_walk_suite.aln, tests/db_mobile/c_core_ckpt_persist_suite.aln,
-;;; tests/db_mobile/c_core_rotate_walk_suite.aln, tests/db_mobile/c_core_open_scan_suite.aln) linked with a thin
+;;; driver (tests/db_mobile/c_core/c_core_load_walk_suite.aln, tests/db_mobile/c_core/c_core_ckpt_persist_suite.aln,
+;;; tests/db_mobile/c_core/c_core_rotate_walk_suite.aln, tests/db_mobile/c_core/c_core_open_scan_suite.aln) linked with a thin
 ;;; generated C shim (walker bridge, plus the independent legacy C oracle for load and persist; the rotate-walk and
 ;;; open-scan oracles are Pure Alien in their drivers), then its mutant check. Section 11 adds the durable reply
 ;;; transition matrix (c_core_durable_suite.aln) and rotation retry injections in the real-engine driver.
@@ -284,7 +284,7 @@
 
   ;; Thin C shim for the Wave 12O rotate-walk check: only the ASan/UBSan-instrumented adm_s_rotate_walk C-ABI bridge.
   ;; The independent legacy oracle (a transcription of the retired adm_core.c rotation plan) lives in Pure Alien in
-  ;; tests/db_mobile/c_core_rotate_walk_suite.aln, calling the real adm_s_rotate_err_is_fatal from adm_core_leaf_s.o.
+  ;; tests/db_mobile/c_core/c_core_rotate_walk_suite.aln, calling the real adm_s_rotate_err_is_fatal from adm_core_leaf_s.o.
   (def- core-s-rotate-shim-src () -> str
     (cat "#include <stdint.h>\n"
          "#include \"adm_leaf_s.h\"\n"
@@ -346,7 +346,7 @@
 
   ;; Thin C shim for the Wave 12V open-scan check: only the ASan/UBSan-instrumented adm_s_open_scan_walk C-ABI bridge.
   ;; The independent legacy oracle (a transcription of the retired adm_core.c open-phase scan) lives in Pure Alien in
-  ;; tests/db_mobile/c_core_open_scan_suite.aln, calling the real adm_s_open_flow_plan from adm_store_leaf_s.o.
+  ;; tests/db_mobile/c_core/c_core_open_scan_suite.aln, calling the real adm_s_open_flow_plan from adm_store_leaf_s.o.
   (def- core-s-scan-shim-src () -> str
     (cat "#include <stdint.h>\n"
          "#include \"adm_leaf_s.h\"\n"
@@ -1377,12 +1377,12 @@
   ;; The standalone RPC gate and the full core runner share both linked drivers and their mutants.
   (def run-rpc-checks ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((rc (run-core-s-walk-check root wd cc tgt
-                                     (vec "rpc" "core_s_rpc" "tests/db_mobile/c_core_rpc_driver.aln"
+                                     (vec "rpc" "core_s_rpc" "tests/db_mobile/c_core/c_core_rpc_driver.aln"
                                           "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil
                                           "[PASS] adm_core_s rpc differential" "Section 13" (rpc-mutants)))))
       (if (fx= rc 0)
         (run-core-s-walk-check root wd cc tgt
-                               (vec "reply" "core_s_reply" "tests/db_mobile/c_core_reply_driver.aln"
+                               (vec "reply" "core_s_reply" "tests/db_mobile/c_core/c_core_reply_driver.aln"
                                     "#include \"adm_leaf_s.h\"\n#include \"adm_store_leaf_s.h\"\n" nil
                                     "[PASS] adm_core_s reply differential" "reply"
                                     (append (reply-mutants) (seal-mutants))
@@ -1392,13 +1392,13 @@
   ;; Run the core plans before the checkpoint heap wipe check.
   (def run-core-s-walk-checks ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((r (run-core-s-walk-check root wd cc tgt
-                                     (vec "load" "core_s_load" "tests/db_mobile/c_core_load_walk_suite.aln"
+                                     (vec "load" "core_s_load" "tests/db_mobile/c_core/c_core_load_walk_suite.aln"
                                           (core-s-load-shim-src) nil "[PASS] adm_core_s load-walk differential"
                                           "Section 7" (core-s-load-mutants))))
            (r2 (if (fx= r 0)
                  (run-core-s-walk-check root wd cc tgt
                                         (vec "ckpt persist" "core_s_persist"
-                                             "tests/db_mobile/c_core_ckpt_persist_suite.aln" (core-s-persist-shim-src)
+                                             "tests/db_mobile/c_core/c_core_ckpt_persist_suite.aln" (core-s-persist-shim-src)
                                              (list (sh/path-join wd "adm_store_leaf_s.o"))
                                              "[PASS] adm_core_s ckpt persist differential" "Section 8"
                                              (core-s-persist-mutants)))
@@ -1406,14 +1406,14 @@
            (r3 (if (fx= r2 0)
                  (run-core-s-walk-check root wd cc tgt
                                         (vec "rotate walk" "core_s_rotate"
-                                             "tests/db_mobile/c_core_rotate_walk_suite.aln" (core-s-rotate-shim-src)
+                                             "tests/db_mobile/c_core/c_core_rotate_walk_suite.aln" (core-s-rotate-shim-src)
                                              (list (sh/path-join wd "adm_core_leaf_s.o"))
                                              "[PASS] adm_core_s rotate walk differential" "Section 9"
                                              (core-s-rotate-mutants)))
                  r2))
            (r4 (if (fx= r3 0)
                  (run-core-s-walk-check root wd cc tgt
-                                        (vec "open scan" "core_s_scan" "tests/db_mobile/c_core_open_scan_suite.aln"
+                                        (vec "open scan" "core_s_scan" "tests/db_mobile/c_core/c_core_open_scan_suite.aln"
                                              (core-s-scan-shim-src) (list (sh/path-join wd "adm_store_leaf_s.o"))
                                              "[PASS] adm_core_s open scan differential" "Section 10"
                                              (append (core-s-scan-mutants-a)
@@ -1421,13 +1421,13 @@
                  r3))
            (r5 (if (fx= r4 0)
                  (run-core-s-walk-check root wd cc tgt
-                                        (vec "durable" "core_s_durable" "tests/db_mobile/c_core_durable_suite.aln"
+                                        (vec "durable" "core_s_durable" "tests/db_mobile/c_core/c_core_durable_suite.aln"
                                              (durable-shim) nil "[PASS] adm_core_s durable differential" "Section 11"
                                              (durable-mutants)))
                  r4))
            (r6 (if (fx= r5 0)
                  (run-core-s-walk-check root wd cc tgt
-                                        (vec "vector" "core_s_vector" "tests/db_mobile/c_core_vec_reserve_suite.aln"
+                                        (vec "vector" "core_s_vector" "tests/db_mobile/c_core/c_core_vec_reserve_suite.aln"
                                              "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil
                                              "[PASS] adm_core_s vector differential" "Section 12"
                                              (append (commit-mutants) (vec-mutants))))

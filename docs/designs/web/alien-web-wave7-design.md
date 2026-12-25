@@ -65,7 +65,7 @@ Additive edits:
 ```
 
 - No `web.*` module imports `mvc.*`; no pure module imports `web.proxy`, `web.unified`, `mvc.model`, `mvc.app`, or `acr_*`. `mvc.app` reaches compression only via `mvc.ext_core` wrappers.
-- **2.2 Wave 7 Static Gates (Run on Every Wave 7 Change):** `tests/web/w7_static_gates_test.aln` (in `make test`) compiles all 11 pure modules under `--caps none --strict-types` and `--target wasm32 --out-obj`.
+- **2.2 Wave 7 Static Gates (Run on Every Wave 7 Change):** `tests/web/gates/w7_static_gates_test.aln` (in `make test`) compiles all 11 pure modules under `--caps none --strict-types` and `--target wasm32 --out-obj`.
   - Verifies the acyclic `lib/**` DAG, `web.compress` / `mvc.app` exclusion of `zstd` and `web.compress_req`, the exact single-edge additions, zero `mvc.` imports under `lib/web/`, the crypto allowlist, byte-identical `defapp` expansion without `:ext`, byte-identical `openapi_oidc_test.aln` golden, and Phase 0 size caps with zero new ratchet entries.
 
 ## 3. Battery 1: BREACH-Safe Compression
@@ -233,20 +233,20 @@ Additive edits:
 ## 9. Test Matrix
 
 - **9.1 Pure Suites (`--caps none --strict-types`):**
-  - `tests/web/w7_http_cond_pure_test.aln`: `Accept-Encoding` grammar/bounds, `Vary` merge, `IfList`, `cond-eval`, `cond-write-plan`, `RouteKey`, segment prefixes.
-  - `tests/web/w7_compress_pure_test.aln`: Tier 1/2 floors, all 7 CSRF markers, route audit, `EtagWeaken` / `EtagVariantHash`, `HEAD` certification, `412`/`304`, `mw-gzip` exclusion.
-  - `tests/web/w7_static_conformance_test.aln`: all seven Section 3.5 fixes, startup `gzip`/`zstd` verification.
-  - `tests/web/w7_compress_req_pure_test.aln`: input/output/ratio/empty-block/data-block/window budgets, token counting, header rewriting, typed errors.
+  - `tests/web/pure/w7_http_cond_pure_test.aln`: `Accept-Encoding` grammar/bounds, `Vary` merge, `IfList`, `cond-eval`, `cond-write-plan`, `RouteKey`, segment prefixes.
+  - `tests/web/pure/w7_compress_pure_test.aln`: Tier 1/2 floors, all 7 CSRF markers, route audit, `EtagWeaken` / `EtagVariantHash`, `HEAD` certification, `412`/`304`, `mw-gzip` exclusion.
+  - `tests/web/pure/w7_static_conformance_test.aln`: all seven Section 3.5 fixes, startup `gzip`/`zstd` verification.
+  - `tests/web/pure/w7_compress_req_pure_test.aln`: input/output/ratio/empty-block/data-block/window budgets, token counting, header rewriting, typed errors.
   - `tests/web/w7_cache_pure_test.aln`: 10,000+ op S3-FIFO traces, retained/entry/ghost bounds, potential/ghost edge vectors, namespace purge, `AWC1` envelopes, `Cache-Control` builder.
   - `tests/web/w7_ratelimit_pure_test.aln`: GCRA vectors, overflow/invalid guards, port stripping, idle-only eviction, spray preservation, overflow migration, tenant/shard caps.
   - `tests/mvc/mvc_w7_openapi_pure_test.aln`: `:secret` errors, schema/client exclusion, `PATCH`/`PUT` `operationId`s, media/shape, conformance, serving gates, docs XSS, golden parity.
   - `tests/mvc/mvc_w7_ext_core_test.aln`: `ext-resp-guard`, `rate-key-string` parity, field lengths, body rewrite. `tests/web/w7_conformance_test.aln`: `tests/web/w7_vectors.sexp` runtime conformance.
 - **9.2 Integration, Regression, Fuzz & Hostile-Input Suites:**
-  - `tests/web/w7_cache_ratelimit_acr_test.aln`: live `web.server`, `429` vs `503` on killed shards/timeouts, slot gate recovery, dead-slot retirement, stalled-shard/flood traces, `mw-response-cache` shared/per-principal isolation, `HEAD` certification.
+  - `tests/web/server/w7_cache_ratelimit_acr_test.aln`: live `web.server`, `429` vs `503` on killed shards/timeouts, slot gate recovery, dead-slot retirement, stalled-shard/flood traces, `mw-response-cache` shared/per-principal isolation, `HEAD` certification.
   - `tests/mvc/mvc_w7_ext_acr_test.aln`: `defapp` with/without `:ext`, exclusion boot errors, MVC rate gate, `body-decode` arena bypass and forced GC, pinned `412` vs `409` vs `404`, ABA, `DB-I61-MAX` exhaustion.
   - `tests/mvc/mvc_cache_repo_acr_test.aln`: durability/schema/lease/attach, rollback and detach ordering, warm start and shard migration, writer probes, abandon handshakes, purge pagination, eviction-then-purge non-resurrection.
-  - `tests/mvc/mvc_cli_test.aln`: `gen openapi` / `gen client` (`ts` & `aln`), `--routes-from`, collisions, `--check` round-trips. `tests/web/fuzz_w7_hostile_test.aln` & `bench/web/w7_hostile_decode_bench.aln`: seeded hostile fuzzing, 256 KiB bomb wall-time and allocation.
-  - Regressions: `tests/web/static_bundle_range_test.aln`, `tests/web/openapi_oidc_test.aln`, `tests/web/auth_test.aln`, `tests/mvc/mvc_fullstack_test.aln`, `lib/mvc/test_acr.aln`.
+  - `tests/mvc/mvc_cli_test.aln`: `gen openapi` / `gen client` (`ts` & `aln`), `--routes-from`, collisions, `--check` round-trips. `tests/web/fuzz/fuzz_w7_hostile_test.aln` & `bench/web/w7_hostile_decode_bench.aln`: seeded hostile fuzzing, 256 KiB bomb wall-time and allocation.
+  - Regressions: `tests/web/pure/static_bundle_range_test.aln`, `tests/web/pure/openapi_oidc_test.aln`, `tests/web/pure/auth_test.aln`, `tests/mvc/mvc_fullstack_test.aln`, `lib/mvc/test_acr.aln`.
 
 ## 10. Review Focus Questions (Round 16)
 

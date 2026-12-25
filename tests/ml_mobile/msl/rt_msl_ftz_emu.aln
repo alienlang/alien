@@ -1,0 +1,1032 @@
+;;; tests/ml_mobile/msl/rt_msl_ftz_emu.aln -- Pure-Alien parameterized software fl_ftz oracle and
+;;; bounded-FTZ conformance suite (docs/ALIEN-ML-MOBILE-METAL-FTZ-ADDENDUM.md, Sections 3-6.3).
+;;; Drives tests/ml_mobile/msl_ftz_bridge.cpp across all 36 valid 5-tuple configurations plus
+;;; exact binary64 pre-rounding trace-normal checking against the strict IEEE-754 CPU oracle.
+
+(import rt_msl_common :as mc)
+
+(extern-c x-ftz-set "ftz_set_cfg" ((packed u32)) -> void)
+(extern-c x-ftz-div "ftz_f32_div" ((ua u32) (ub u32)) -> u32)
+(extern-c x-ftz-sqrt "ftz_f32_sqrt" ((ux u32)) -> u32)
+(extern-c x-ftz-fma "ftz_fl_fma" ((a u32) (b u32) (c u32)) -> u32)
+(extern-c x-ftz-tcan "ftz_transport_canary" ((packed u32) (u0 u32) (u1 u32) (o8 c-ptr)) -> u32)
+(extern-c x-ftz-probe "ftz_probe_math" ((packed u32) (ctrl c-ptr) (in-u c-ptr) (out-u c-ptr) (pa c-ptr) (gx u32) (tx u32)) -> void)
+(extern-c x-ftz-op "ftz_dispatch_op" ((packed u32) (kind u32) (slab c-ptr) (wb c-ptr) (aux c-ptr) (a c-ptr)
+                                      (gx u32) (gy u32) (tx u32)) -> void)
+(extern-c x-ftz-sub-ev "ftz_subnormal_events" () -> u64)
+(extern-c x-ftz-sub-rst "ftz_reset_subnormal_events" () -> void)
+(extern-c x-ftz-divs "ftz_divergences" () -> u32)
+
+;; Pack FtzCfg fields into the 11-bit u32 bitfield consumed by msl_ftz_bridge.cpp.
+(def- pack-cfg ((strict bool) (chk-tn bool) (hostile bool) (idaz bool) (tr i64) (cdaz bool) (ds i64) (fs i64)) -> i64
+  (fxor (if strict 1 0)
+        (fxor (if chk-tn 2 0)
+              (fxor (if hostile 4 0)
+                    (fxor (if idaz 8 0)
+                          (fxor (fxshl tr 4)
+                                (fxor (if cdaz 64 0)
+                                      (fxor (fxshl ds 7) (fxshl fs 9)))))))))
+
+;; Strict IEEE-754 config (strict=true, ftz_sign=SIGNED).
+(def- strict-cfg () -> i64 (pack-cfg t nil nil nil 0 nil 0 1))
+;; Strict IEEE-754 config with pre-rounding trace-normal subnormal instrumentation enabled.
+(def- strict-tn-cfg () -> i64 (pack-cfg t t nil nil 0 nil 0 1))
+
+;; Field extractors for packed FtzCfg u32.
+(def- cfg-idaz ((c i64)) -> bool (not (fx= (fxand c 8) 0)))
+(def- cfg-tr ((c i64)) -> i64 (fxand (fxshr c 4) 3))
+(def- cfg-cdaz ((c i64)) -> bool (not (fx= (fxand c 64) 0)))
+(def- cfg-ds ((c i64)) -> i64 (fxand (fxshr c 7) 3))
+(def- cfg-fs ((c i64)) -> i64 (fxand (fxshr c 9) 3))
+
+;; Build all 36 valid 5-tuple FTZ configurations in canonical order.
+(def- gen-cfgs-inner ((idaz bool) (ds i64) (tr i64) (cdaz i64) (fs i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx> tr 2) acc)
+    ((fx> cdaz 1) (gen-cfgs-inner idaz ds (fx+ tr 1) 0 1 acc))
+    ((fx> fs 2) (gen-cfgs-inner idaz ds tr (fx+ cdaz 1) 1 acc))
+    (t (gen-cfgs-inner idaz ds tr cdaz (fx+ fs 1)
+                       (cons (pack-cfg nil nil nil idaz tr (not (fx= cdaz 0)) ds fs) acc)))))
+
+;; Copy list of i64s into a vec starting at index i.
+(def- fill-ivec ((xs (list i64)) (v (vec i64)) (i i64)) -> (vec i64)
+  (if (null xs) v (fill-ivec (cdr xs) (put v i (car xs)) (fx+ i 1))))
+
+;; Return vector of all 36 valid 5-tuple configurations.
+(def- all-36-cfgs () -> (vec i64)
+  (let* ((a0 (gen-cfgs-inner nil 0 0 0 1 nil))
+         (a1 (gen-cfgs-inner t 1 0 0 1 a0))
+         (a2 (gen-cfgs-inner t 2 0 0 1 a1))
+         (xs (reverse a2)))
+    (fill-ivec xs (vec-make (len xs) 0) 0)))
+
+;; Canonical 6 subnormal/zero probe patterns.
+(def- class1-sub-at ((idx i64)) -> i64
+  (cond
+    ((fx= idx 0) 1)
+    ((fx= idx 1) 2147483649)
+    ((fx= idx 2) 4194304)
+    ((fx= idx 3) 2155872255)
+    ((fx= idx 4) 2147483648)
+    (t 0)))
+
+;; Verify mode 6 (5-tuple pin) & mode 7 (float round-trip) for config index ci.
+(def- chk-probe-one ((cfgs (vec i64)) (ci i64) (p5 int) (ctrl int) (ou int) (pa int) (rti int) (rto int)) -> i64 (!io !ffi)
+  (if (fx>= ci (len cfgs))
+    0
+    (let ((c (at cfgs ci)))
+      (mc/c-memset ctrl 0 64)
+      (mc/c-memset ou 90 48)
+      (mc/set-probe-args pa (mc/k-probe-ftz-params) 24 0 0 0 0)
+      (x-ftz-probe c ctrl p5 ou pa 1 32)
+      (let* ((fz (if (fx= (cfg-fs c) (mc/k-ftz-sign-signed)) 2147483648 0))
+             (w1 (if (fx= (cfg-tr c) (mc/k-ftz-tiny-after-fmt)) 8388608 0))
+             (w2 (if (fx= (cfg-tr c) (mc/k-ftz-tiny-before)) 0 8388608))
+             (cw (if (cfg-cdaz c) 0 1))
+             (dz (if (fx= (cfg-ds c) (mc/k-ftz-sign-signed)) 2147483648 0))
+             (ok0 (and (fx= (ffi-read-u32 ou 0) 8388608) (fx= (ffi-read-u32 ou 4) 8388608)
+                       (fx= (ffi-read-u32 ou 8) 8388608) (fx= (ffi-read-u32 ou 12) fz)
+                       (fx= (ffi-read-u32 ou 16) fz) (fx= (ffi-read-u32 ou 20) w1)
+                       (fx= (ffi-read-u32 ou 24) w2) (fx= (ffi-read-u32 ou 40) cw)
+                       (fx= (ffi-read-u32 ou 44) cw)))
+             (ok1 (if (cfg-idaz c)
+                    (and ok0 (fx= (ffi-read-u32 ou 28) 0) (fx= (ffi-read-u32 ou 32) 8388608)
+                         (fx= (ffi-read-u32 ou 36) dz))
+                    (and ok0 (fx= (ffi-read-u32 ou 28) 1065353216) (fx= (ffi-read-u32 ou 32) 8388609)))))
+        (if (not ok1)
+          (progn (print-err (cat "[FAIL] ftz mode 6 cfg#" (str ci))) 1)
+          (progn
+            (mc/c-memset rto 90 128)
+            (mc/set-probe-args pa (mc/k-probe-float-rt) 6 0 0 0 0)
+            (x-ftz-probe c ctrl rti rto pa 1 32)
+            (if (and (fx= (ffi-read-u32 rto 0) 1) (fx= (ffi-read-u32 rto 4) 2147483649)
+                     (fx= (ffi-read-u32 rto 8) 4194304) (fx= (ffi-read-u32 rto 12) 2155872255)
+                     (fx= (ffi-read-u32 rto 16) 2147483648) (fx= (ffi-read-u32 rto 20) 0))
+              (chk-probe-one cfgs (fx+ ci 1) p5 ctrl ou pa rti rto)
+              (progn (print-err (cat "[FAIL] ftz float_rt cfg#" (str ci))) 1))))))))
+
+;; 1. Verify mode 6 & mode 7 across all 36 configs.
+(def- test-probe-5tuple-all36 ((cfgs (vec i64))) -> i64 (!io !ffi)
+  (let* ((p5 (mc/c-calloc 96)) (ctrl (mc/c-calloc 64)) (ou (mc/c-calloc 48))
+         (pa (mc/c-calloc 32)) (rti (mc/c-calloc 128)) (rto (mc/c-calloc 128)))
+    (mc/c-probe-p5 p5)
+    (ffi-write-i32 rti 0 1) (ffi-write-i32 rti 4 2147483649)
+    (ffi-write-i32 rti 8 4194304) (ffi-write-i32 rti 12 2155872255)
+    (ffi-write-i32 rti 16 2147483648) (ffi-write-i32 rti 20 0)
+    (let ((rc (chk-probe-one cfgs 0 p5 ctrl ou pa rti rto)))
+      (mc/c-free p5) (mc/c-free ctrl) (mc/c-free ou) (mc/c-free pa) (mc/c-free rti) (mc/c-free rto)
+      rc)))
+
+;; Edge-case div/sqrt matrix check for one config.
+(def- chk-div-edges ((ev (vec i64)) (ci i64) (i i64) (j i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= i (len ev)) 0)
+    ((fx>= j (len ev))
+     (let* ((ei (at ev i)) (sb (mc/c-sqrt-f32 ei)) (sg (x-ftz-sqrt ei)))
+       (if (fx= sg sb)
+         (chk-div-edges ev ci (fx+ i 1) 0)
+         (progn (print-err (cat "[FAIL] ftz sqrt cfg#" (cat (str ci) (cat " " (mc/hex32 ei))))) 1))))
+    (t (let* ((ei (at ev i)) (ej (at ev j))
+              (rb (mc/c-div-strict ei ej)) (gb (x-ftz-div ei ej)))
+         (if (mc/div-bits-match? gb rb)
+           (chk-div-edges ev ci i (fx+ j 1))
+           (progn (print-err (cat "[FAIL] ftz div cfg#" (cat (str ci) (cat " " (cat (mc/hex32 ei) (cat "/" (mc/hex32 ej))))))) 1))))))
+
+;; Random + subnormal-boundary 2000-iteration div/sqrt sweep for one config; returns (rc . next-rng).
+(def- chk-div-rand ((ci i64) (k i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+  (if (fx>= k 2000)
+    (cons 0 rng)
+    (let* ((r1 (mc/xorshift32 rng))
+           (r2 (mc/xorshift32 r1))
+           (ua (if (fx= (fxand k 3) 0) (fxand r1 2164260863) r1))
+           (ub (if (fx= (fxand k 3) 0) (fxor 1056964608 (fxand r2 33554431)) r2))
+           (rb (mc/c-div-strict ua ub))
+           (gb (x-ftz-div ua ub))
+           (sb (mc/c-sqrt-f32 ua))
+           (sg (x-ftz-sqrt ua)))
+      (cond
+        ((not (mc/div-bits-match? gb rb))
+         (print-err (cat "[FAIL] ftz div rand cfg#" (str ci))) (cons 1 r2))
+        ((not (fx= sg sb))
+         (print-err (cat "[FAIL] ftz sqrt rand cfg#" (str ci))) (cons 1 r2))
+        (t (chk-div-rand ci (fx+ k 1) r2))))))
+
+;; Loop over all 36 configs for Class 1 div/sqrt 0-ULP verification; returns (rc . next-rng).
+(def- test-div-sqrt-loop ((cfgs (vec i64)) (ev (vec i64)) (ci i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+  (if (fx>= ci (len cfgs))
+    (cons 0 rng)
+    (progn
+      (x-ftz-set (at cfgs ci))
+      (let ((fe (chk-div-edges ev ci 0 0)))
+        (if (not (fx= fe 0))
+          (cons fe rng)
+          (let ((fr (chk-div-rand ci 0 rng)))
+            (if (not (fx= (car fr) 0)) fr (test-div-sqrt-loop cfgs ev (fx+ ci 1) (cdr fr)))))))))
+
+;; 2. Class 1 universal 0-ULP div/sqrt bit-identity across all 36 configs.
+(def- test-class1-div-sqrt-all36 ((cfgs (vec i64)) (rng i64)) -> (pair i64 i64) (!io !ffi)
+  (let* ((ev (vec 0 2147483648 1 2 8388607 8388608 8388609 1059760811 1065353215
+                  1065353216 1065353217 1077936128 2139095039 2139095040 4286578688
+                  2143289344 2147483649 4194304))
+         (res (test-div-sqrt-loop cfgs ev 0 rng)))
+    (x-ftz-set (strict-cfg))
+    res))
+
+;; Prove hostile_transport flushes FtzF32 copies/assigns AND catches FLOAT_RT float transport.
+(def- check-hostile-transport-canary ((base-cfg i64)) -> i64 (!io !ffi)
+  (let* ((host (fxor base-cfg 4))
+         (o8 (mc/c-calloc 8))
+         (rc0 (x-ftz-tcan host 2147483649 4194304 o8))
+         (ctrl (mc/c-calloc 64))
+         (rti (mc/c-calloc 128))
+         (rto (mc/c-calloc 128))
+         (pa (mc/c-calloc 32)))
+    (ffi-write-i32 rti 0 1) (ffi-write-i32 rti 4 2147483649)
+    (ffi-write-i32 rti 8 4194304) (ffi-write-i32 rti 12 2155872255)
+    (ffi-write-i32 rti 16 2147483648) (ffi-write-i32 rti 20 0)
+    (mc/set-probe-args pa (mc/k-probe-float-rt) 6 0 0 0 0)
+    (x-ftz-probe host ctrl rti rto pa 1 32)
+    (let ((ok (and (fx= rc0 0) (fx= (ffi-read-u32 rto 0) 0) (fx= (ffi-read-u32 rto 4) 0)
+                   (fx= (ffi-read-u32 rto 8) 0) (fx= (ffi-read-u32 rto 12) 0))))
+      (mc/c-free o8) (mc/c-free ctrl) (mc/c-free rti) (mc/c-free rto) (mc/c-free pa)
+      (if ok 0 (progn (print-err "[FAIL] hostile_transport canary failed") 1)))))
+
+;; Build quantized EMBED weight buffer (4096 B) matching msl_ftz_emu.cpp build_qemb_fixtures.
+(def- fill-qemb-weights ((w int) (i i64)) -> i64 !ffi
+  (if (fx>= i 192)
+    0
+    (progn
+      (if (fx< i 32)
+        (let ((h (cond ((fx= i 0) 1) ((fx= i 1) 32768)
+                       (t (mc/c-f32-to-f16 (f64->f32-bits (f64* (if (not (fx= (fxand i 1) 0)) -1.0 1.0)
+                                                                (f64+ 0.125 (f64* (f64 i) 0.03125)))))))))
+          (ffi-write-u16 w (fx* i 2) h)
+          (ffi-write-u8 w (fx+ 514 i) (fxand (fx- (fx* i 7) 100) 255)))
+        nil)
+      (if (fx< i 16)
+        (progn
+          (ffi-write-u8 w (fx+ 258 i) (fxor (fxand (fx* i 3) 15) (fxshl (fxand (fx+ (fx* i 5) 1) 15) 4)))
+          (ffi-write-u8 w (fx+ 1728 i) (fxand (fx- (fx* i 5) 35) 255)))
+        nil)
+      (if (fx< i 12) (ffi-write-u8 w (fx+ 1028 i) (fx+ 5 (fx* i 3))) nil)
+      (if (fx< i 128)
+        (ffi-write-u8 w (fx+ 1040 i) (fxor (fxand (fx* i 7) 15) (fxshl (fxand (fx+ (fx* i 11) 3) 15) 4)))
+        nil)
+      (ffi-write-u8 w (fx+ 1536 i) (fxand (fx+ (fx* i 29) 7) 255))
+      (fill-qemb-weights w (fx+ i 1)))))
+
+;; Compute strict IEEE reference rows for the 5 quantized EMBED specs into qrefs[0..5).
+(def- build-qemb-refs ((eq-w int) (specs (vec (vec i64))) (qrefs (vec int)) (oa int) (sref int) (qi i64)) -> i64 !ffi
+  (if (fx>= qi 5)
+    0
+    (let* ((sp (at specs qi)) (dt (at sp 0)) (dim (at sp 1)) (off (at sp 2)))
+      (mc/c-memset sref 0 8192)
+      (mc/zero-op-args oa)
+      (mc/oa-set-u64 oa 8 128) (mc/oa-set-u64 oa 24 4096) (mc/oa-set-u64 oa 32 off)
+      (mc/oa-set-u32 oa 80 4) (mc/oa-set-u32 oa 88 (fx* dim 4))
+      (mc/oa-set-u32 oa 92 (mc/k-op-embed)) (mc/oa-set-u32 oa 100 1)
+      (mc/oa-set-u32 oa 108 dim) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 120 dt)
+      (x-ftz-op (strict-cfg) (mc/k-disp-embed) sref eq-w eq-w oa 1 1 32)
+      (mc/c-memcpy (at qrefs qi) (ffi-ptr-add sref 4096) (fx* dim 4))
+      (build-qemb-refs eq-w specs qrefs oa sref (fx+ qi 1)))))
+
+;; Verify all 5 quantized EMBED specs for one config.
+(def- chk-qemb-loop ((c i64) (hostile i64) (ci i64) (slab int) (eq-w int) (specs (vec (vec i64)))
+                     (qrefs (vec int)) (oa int) (qi i64)) -> i64 (!io !ffi)
+  (if (fx>= qi 5)
+    0
+    (let* ((sp (at specs qi)) (dt (at sp 0)) (dim (at sp 1)) (off (at sp 2)))
+      (mc/c-memset slab 0 64)
+      (ffi-write-i32 slab 128 0)
+      (mc/zero-op-args oa)
+      (mc/oa-set-u64 oa 8 128) (mc/oa-set-u64 oa 24 4096) (mc/oa-set-u64 oa 32 off)
+      (mc/oa-set-u32 oa 80 4) (mc/oa-set-u32 oa 88 (fx* dim 4))
+      (mc/oa-set-u32 oa 92 (mc/k-op-embed)) (mc/oa-set-u32 oa 100 1)
+      (mc/oa-set-u32 oa 108 dim) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 120 dt)
+      (x-ftz-op c (mc/k-disp-embed) slab eq-w eq-w oa 1 1 32)
+      (if (fx= (mc/c-memcmp (ffi-ptr-add slab 4096) (at qrefs qi) (fx* dim 4)) 0)
+        (chk-qemb-loop c hostile ci slab eq-w specs qrefs oa (fx+ qi 1))
+        (progn (print-err (cat "[FAIL] ftz embed dt=" (cat (str dt) (cat " hostile=" (cat (str hostile) (cat " cfg#" (str ci))))))) 1)))))
+
+;; True iff n bytes at p+off are all zero.
+(def- bytes-all-zero? ((p int) (off i64) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx= (ffi-read-u8 p (fx+ off i)) 0) (bytes-all-zero? p off (fx+ i 1) n))
+    (t nil)))
+
+;; Fill 256 u32 words at slab+256 from either mix-u or class1-sub-at.
+(def- fill-quant-in ((slab int) (mix-u int) (mixed bool) (i i64)) -> i64 !ffi
+  (if (fx>= i 256)
+    0
+    (progn
+      (ffi-write-i32 slab (fx+ 256 (fx* i 4)) (if mixed (ffi-read-u32 mix-u (fx* i 4)) (class1-sub-at (fxmod i 6))))
+      (fill-quant-in slab mix-u mixed (fx+ i 1)))))
+
+;; Verify Class 1 EMBED (F32 + 5 quantized) and QUANT_A8 (subnormal + mixed) for one config.
+(def- chk-c1-embed-quant ((c i64) (hostile i64) (ci i64) (slab int) (wb int) (eq-w int)
+                          (specs (vec (vec i64))) (qrefs (vec int)) (mix-u int)
+                          (mix-ref32 int) (mix-ref256 int) (oa int)) -> i64 (!io !ffi)
+  (mc/c-memset slab 0 16384)
+  (fill-f32-sub-wb wb 0 32)
+  (mc/zero-op-args oa)
+  (mc/oa-set-u64 oa 8 128) (mc/oa-set-u64 oa 24 4096)
+  (mc/oa-set-u32 oa 80 4) (mc/oa-set-u32 oa 88 128)
+  (mc/oa-set-u32 oa 92 (mc/k-op-embed)) (mc/oa-set-u32 oa 100 1)
+  (mc/oa-set-u32 oa 108 32) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 120 (mc/k-dt-f32))
+  (x-ftz-op c (mc/k-disp-embed) slab wb wb oa 1 1 32)
+  (if (not (fx= (mc/c-memcmp (ffi-ptr-add slab 4096) wb 128) 0))
+    (progn (print-err (cat "[FAIL] ftz embed f32 cfg#" (str ci))) 1)
+    (let ((fq (chk-qemb-loop c hostile ci slab eq-w specs qrefs oa 0)))
+      (if (not (fx= fq 0)) fq
+        (chk-c1-quant-pair c hostile ci slab wb mix-u mix-ref32 mix-ref256 oa nil)))))
+
+;; Helper filling 32 subnormal u32 words at wb.
+(def- fill-f32-sub-wb ((wb int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-i32 wb (fx* i 4) (class1-sub-at (fxmod i 6))) (fill-f32-sub-wb wb (fx+ i 1) n))))
+
+;; Verify all-subnormal and mixed QUANT_A8_32 + QUANT_A8_256.
+(def- chk-c1-quant-pair ((c i64) (hostile i64) (ci i64) (slab int) (wb int) (mix-u int)
+                         (mix-ref32 int) (mix-ref256 int) (oa int) (mixed bool)) -> i64 (!io !ffi)
+  (fill-quant-in slab mix-u mixed 0)
+  (mc/c-memset (ffi-ptr-add slab 6144) 85 276)
+  (mc/zero-op-args oa)
+  (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 6144)
+  (mc/oa-set-u32 oa 80 1024) (mc/oa-set-u32 oa 88 36)
+  (mc/oa-set-u32 oa 92 (mc/k-op-quant-a8)) (mc/oa-set-u32 oa 96 (mc/k-opf-a8-32))
+  (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 108 32)
+  (x-ftz-op c (mc/k-disp-quant-a8) slab wb wb oa 1 1 32)
+  (let ((ok32 (if mixed
+                (fx= (mc/c-memcmp (ffi-ptr-add slab 6144) mix-ref32 36) 0)
+                (bytes-all-zero? slab 6144 0 36))))
+    (if (not ok32)
+      (progn (print-err (cat "[FAIL] ftz q32 cfg#" (str ci))) 1)
+      (progn
+        (mc/c-memset (ffi-ptr-add slab 6144) 85 276)
+        (mc/oa-set-u32 oa 88 276) (mc/oa-set-u32 oa 96 (mc/k-opf-a8-256)) (mc/oa-set-u32 oa 108 256)
+        (x-ftz-op c (mc/k-disp-quant-a8) slab wb wb oa 1 1 32)
+        (let ((ok256 (if mixed
+                       (fx= (mc/c-memcmp (ffi-ptr-add slab 6144) mix-ref256 276) 0)
+                       (bytes-all-zero? slab 6144 0 276))))
+          (cond
+            ((not ok256) (print-err (cat "[FAIL] ftz q256 cfg#" (str ci))) 1)
+            ((not mixed) (chk-c1-quant-pair c hostile ci slab wb mix-u mix-ref32 mix-ref256 oa t))
+            (t 0)))))))
+
+;; Verify KV_WRITE F16 (unfused and fused-ROPE) for one config.
+(def- chk-c1-kv-f16 ((c i64) (ci i64) (slab int) (wb int) (oa int) (fused bool)) -> i64 (!io !ffi)
+  (fill-c1-kv-f16-in slab fused 0)
+  (mc/zero-op-args oa)
+  (mc/oa-set-u64 oa 8 8192) (mc/oa-set-u64 oa 16 8448)
+  (mc/oa-set-u64 oa 32 1536) (mc/oa-set-u64 oa 48 1792)
+  (mc/oa-set-u64 oa 56 16384) (mc/oa-set-u64 oa 64 64) (mc/oa-set-u64 oa 72 64)
+  (mc/oa-set-u32 oa 80 128) (mc/oa-set-u32 oa 84 128)
+  (mc/oa-set-u32 oa 92 (mc/k-op-kv-write)) (mc/oa-set-u32 oa 96 (if fused (mc/k-opf-fused-rope) 0))
+  (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 108 1) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 116 32)
+  (mc/oa-set-u32 oa 120 (mc/k-dt-f16)) (mc/oa-set-u32 oa 124 (mc/k-rope-normal)) (mc/oa-set-u32 oa 128 64)
+  (x-ftz-op c (mc/k-disp-kv-write) slab wb wb oa 1 1 32)
+  (if (not (fx= (ffi-read-u16 slab 16448) 32768))
+    (progn (print-err (cat "[FAIL] ftz kv_write f16 v0 cfg#" (str ci))) 1)
+    (let ((f1 (chk-c1-kv-f16-elems slab fused 0)))
+      (cond
+        ((not (fx= f1 0)) (print-err (cat "[FAIL] ftz kv_write f16 elem cfg#" (str ci))) 1)
+        ((not fused) (chk-c1-kv-f16 c ci slab wb oa t))
+        (t 0)))))
+
+;; Fill K/V inputs for Class 1 F16 KV_WRITE check.
+(def- fill-c1-kv-f16-in ((slab int) (fused bool) (i i64)) -> i64 !ffi
+  (if (fx>= i 32) 0
+    (let ((ku (if fused (f64->f32-bits (if (not (fx= (fxand i 1) 0)) -0.5 0.75)) (class1-sub-at (fxmod i 6))))
+          (vu (if (fx= i 0) 2147483649 (class1-sub-at (fxmod i 6)))))
+      (ffi-write-i32 slab (fx+ 8192 (fx* i 4)) ku)
+      (ffi-write-i32 slab (fx+ 8448 (fx* i 4)) vu)
+      (fill-c1-kv-f16-in slab fused (fx+ i 1)))))
+
+;; Check all 32 F16 KV_WRITE elements against ampk_f32_to_f16.
+(def- chk-c1-kv-f16-elems ((slab int) (fused bool) (i i64)) -> i64 !ffi
+  (if (fx>= i 32) 0
+    (let ((vu (if (fx= i 0) 2147483649 (class1-sub-at (fxmod i 6)))))
+      (if (and (fx= (ffi-read-u16 slab (fx+ 16448 (fx* i 2))) (mc/c-f32-to-f16 vu))
+               (or fused (fx= (ffi-read-u16 slab (fx+ 16384 (fx* i 2))) (mc/c-f32-to-f16 (class1-sub-at (fxmod i 6))))))
+        (chk-c1-kv-f16-elems slab fused (fx+ i 1))
+        1))))
+
+;; Verify KV_WRITE Q8_0 (subnormal and mixed) + ARGMAX subnormal ordering for one config.
+(def- chk-c1-kv-q8-argmax ((c i64) (ci i64) (slab int) (wb int) (mix-u int) (mix-ref32 int) (oa int)) -> i64 (!io !ffi)
+  (let ((fq (chk-c1-kv-q8-pair c ci slab wb mix-u mix-ref32 oa nil)))
+    (if (not (fx= fq 0)) fq
+      (let ((cases (vec (vec 71362 142724 1 142724)
+                        (vec 2147555010 0 1 0)
+                        (vec 2147483648 0 0 2147483648))))
+        (chk-c1-argmax-loop c ci slab wb oa cases 0 0)))))
+
+;; Fill Q8_0 KV_WRITE inputs.
+(def- fill-c1-kv-q8-in ((slab int) (mix-u int) (mixed bool) (i i64)) -> i64 !ffi
+  (if (fx>= i 32) 0
+    (progn
+      (ffi-write-i32 slab (fx+ 8192 (fx* i 4)) (if mixed (ffi-read-u32 mix-u (fx* i 4)) (class1-sub-at (fxmod i 6))))
+      (ffi-write-i32 slab (fx+ 8448 (fx* i 4)) (if mixed (ffi-read-u32 mix-u (fx* i 4)) (class1-sub-at (fxmod (fx+ i 1) 6))))
+      (fill-c1-kv-q8-in slab mix-u mixed (fx+ i 1)))))
+
+;; Check subnormal and mixed Q8_0 KV_WRITE.
+(def- chk-c1-kv-q8-pair ((c i64) (ci i64) (slab int) (wb int) (mix-u int) (mix-ref32 int) (oa int) (mixed bool)) -> i64 (!io !ffi)
+  (fill-c1-kv-q8-in slab mix-u mixed 0)
+  (mc/c-memset (ffi-ptr-add slab 16384) 85 68)
+  (mc/zero-op-args oa)
+  (mc/oa-set-u64 oa 8 8192) (mc/oa-set-u64 oa 16 8448)
+  (mc/oa-set-u64 oa 56 16384) (mc/oa-set-u64 oa 64 34) (mc/oa-set-u64 oa 72 34)
+  (mc/oa-set-u32 oa 80 128) (mc/oa-set-u32 oa 84 128)
+  (mc/oa-set-u32 oa 92 (mc/k-op-kv-write)) (mc/oa-set-u32 oa 100 1)
+  (mc/oa-set-u32 oa 108 1) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 116 32)
+  (mc/oa-set-u32 oa 120 (mc/k-dt-q8-0)) (mc/oa-set-u32 oa 128 34)
+  (x-ftz-op c (mc/k-disp-kv-write) slab wb wb oa 1 1 32)
+  (let* ((kd (ffi-ptr-add slab 16384)) (vd (ffi-ptr-add slab 16418))
+         (ok (if mixed
+               (and (fx= (ffi-read-u16 kd 0) (ffi-read-u16 mix-ref32 0))
+                    (fx= (mc/c-memcmp (ffi-ptr-add kd 2) (ffi-ptr-add mix-ref32 4) 32) 0)
+                    (fx= (ffi-read-u16 vd 0) (ffi-read-u16 mix-ref32 0))
+                    (fx= (mc/c-memcmp (ffi-ptr-add vd 2) (ffi-ptr-add mix-ref32 4) 32) 0))
+               (and (bytes-all-zero? slab 16384 0 34) (bytes-all-zero? slab 16418 0 34)))))
+    (cond
+      ((not ok) (print-err (cat "[FAIL] ftz kv_write q8_0 cfg#" (str ci))) 1)
+      ((not mixed) (chk-c1-kv-q8-pair c ci slab wb mix-u mix-ref32 oa t))
+      (t 0))))
+
+;; Fill n u32 words at p+off with val.
+(def- fill-u32-span ((p int) (off i64) (val i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-i32 p (fx+ off (fx* i 4)) val) (fill-u32-span p off val (fx+ i 1) n))))
+
+;; Verify 3 subnormal ARGMAX cases across single-lane (tx=1) and multi-simdgroup (tx=64) modes.
+(def- chk-c1-argmax-loop ((c i64) (ci i64) (slab int) (wb int) (oa int) (cases (vec (vec i64))) (k i64) (mode i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= k 3) 0)
+    ((fx>= mode 2) (chk-c1-argmax-loop c ci slab wb oa cases (fx+ k 1) 0))
+    (t (let* ((cs (at cases k)) (tx (if (fx= mode 1) 64 1)) (dim (if (fx= mode 1) 64 4)) (i1 (if (fx= mode 1) 33 1))
+              (want-i (if (fx= (at cs 2) 1) i1 0)))
+         (fill-u32-span slab 4096 3212836864 0 dim)
+         (ffi-write-i32 slab 4096 (at cs 0))
+         (ffi-write-i32 slab (fx+ 4096 (fx* i1 4)) (at cs 1))
+         (mc/c-memset slab 0 64)
+         (mc/zero-op-args oa) (mc/oa-set-u64 oa 8 4096) (mc/oa-set-u32 oa 108 dim)
+         (x-ftz-op c (mc/k-disp-argmax) slab wb wb oa 1 1 tx)
+         (if (and (fx= (ffi-read-u32 slab 0) 0) (fx= (ffi-read-u32 slab 4) want-i)
+                  (fx= (ffi-read-u32 slab 8) (at cs 3)))
+           (chk-c1-argmax-loop c ci slab wb oa cases k (fx+ mode 1))
+           (progn (print-err (cat "[FAIL] ftz argmax cfg#" (cat (str ci) (cat " case=" (str k))))) 1))))))
+
+;; Run Class 1 kernels across all 36 configs x 2 transport modes (normal and hostile).
+(def- chk-c1-all-loop ((cfgs (vec i64)) (hostile i64) (ci i64) (slab int) (wb int) (eq-w int)
+                       (specs (vec (vec i64))) (qrefs (vec int)) (mix-u int) (mix-ref32 int)
+                       (mix-ref256 int) (oa int)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= hostile 2) 0)
+    ((fx>= ci (len cfgs)) (chk-c1-all-loop cfgs (fx+ hostile 1) 0 slab wb eq-w specs qrefs mix-u mix-ref32 mix-ref256 oa))
+    (t (let* ((c (fxor (at cfgs ci) (if (fx= hostile 1) 4 0)))
+              (f1 (chk-c1-embed-quant c hostile ci slab wb eq-w specs qrefs mix-u mix-ref32 mix-ref256 oa)))
+         (if (not (fx= f1 0)) f1
+           (let ((f2 (chk-c1-kv-f16 c ci slab wb oa nil)))
+             (if (not (fx= f2 0)) f2
+               (let ((f3 (chk-c1-kv-q8-argmax c ci slab wb mix-u mix-ref32 oa)))
+                 (if (not (fx= f3 0)) f3
+                   (chk-c1-all-loop cfgs hostile (fx+ ci 1) slab wb eq-w specs qrefs mix-u mix-ref32 mix-ref256 oa))))))))))
+
+;; Fill mixed normal/subnormal 256-float input buffer for Class 1 QUANT_A8 and KV_WRITE Q8_0.
+(def- fill-mix-u ((mix-u int) (i i64)) -> i64 !ffi
+  (if (fx>= i 256) 0
+    (let ((u (if (fx= (fxand i 3) 0)
+               (class1-sub-at (fxmod (fxshr i 2) 6))
+               (f64->f32-bits (f64* (if (not (fx= (fxand i 1) 0)) -1.0 1.0)
+                                    (f64+ 0.25 (f64* (f64 (fxand i 15)) 0.0625)))))))
+      (ffi-write-i32 mix-u (fx* i 4) u)
+      (fill-mix-u mix-u (fx+ i 1)))))
+
+;; Fill 16 cos/sin entries (0.8f / 0.6f) in wb for Class 1 fused-ROPE check.
+(def- fill-cs-wb ((wb int) (i i64)) -> i64 !ffi
+  (if (fx>= i 16) 0
+    (progn
+      (ffi-write-f32 wb (fx+ 1536 (fx* i 4)) 0.8)
+      (ffi-write-f32 wb (fx+ 1792 (fx* i 4)) 0.6)
+      (fill-cs-wb wb (fx+ i 1)))))
+
+;; 2b. Verify all Class 1 kernels across all 36 configs under both normal and hostile transport.
+(def- test-class1-kernels-all36 ((cfgs (vec i64))) -> i64 (!io !ffi)
+  (let ((fc (check-hostile-transport-canary (at cfgs 0))))
+    (if (not (fx= fc 0)) fc
+      (let* ((eq-w (mc/c-calloc 4096)) (sref (mc/c-calloc 8192)) (oa (mc/c-calloc 144))
+             (slab (mc/c-calloc 32768)) (wb (mc/c-calloc 4096))
+             (mix-u (mc/c-calloc 1024)) (mix-ref32 (mc/c-calloc 36)) (mix-ref256 (mc/c-calloc 276))
+             (specs (vec (vec (mc/k-dt-f16) 32 0) (vec (mc/k-dt-q4-0) 32 256)
+                         (vec (mc/k-dt-q8-0) 32 512) (vec (mc/k-dt-q4-k) 256 1024)
+                         (vec (mc/k-dt-q6-k) 256 1536)))
+             (qrefs (vec (mc/c-calloc 128) (mc/c-calloc 128) (mc/c-calloc 128)
+                         (mc/c-calloc 1024) (mc/c-calloc 1024))))
+        (fill-qemb-weights eq-w 0)
+        (ffi-write-u16 eq-w 256 (mc/c-f32-to-f16 (f64->f32-bits 0.0625)))
+        (ffi-write-u16 eq-w 512 (mc/c-f32-to-f16 (f64->f32-bits 0.03125)))
+        (ffi-write-u16 eq-w 1024 (mc/c-f32-to-f16 (f64->f32-bits 0.0625)))
+        (ffi-write-u16 eq-w 1026 (mc/c-f32-to-f16 (f64->f32-bits 0.03125)))
+        (ffi-write-u16 eq-w 1744 (mc/c-f32-to-f16 (f64->f32-bits 0.015625)))
+        (build-qemb-refs eq-w specs qrefs oa sref 0)
+        (fill-mix-u mix-u 0)
+        (fill-cs-wb wb 0)
+        (let* ((qok (and (fx= (mc/c-quant-a8-32 mix-u 32 mix-ref32) 0)
+                         (fx= (mc/c-quant-a8-256 mix-u 256 mix-ref256) 0)))
+               (rc (if qok (chk-c1-all-loop cfgs 0 0 slab wb eq-w specs qrefs mix-u mix-ref32 mix-ref256 oa) 1)))
+          (mc/c-free eq-w) (mc/c-free sref) (mc/c-free oa) (mc/c-free slab) (mc/c-free wb)
+          (mc/c-free mix-u) (mc/c-free mix-ref32) (mc/c-free mix-ref256)
+          (mc/c-free (at qrefs 0)) (mc/c-free (at qrefs 1)) (mc/c-free (at qrefs 2))
+          (mc/c-free (at qrefs 3)) (mc/c-free (at qrefs 4))
+          rc)))))
+
+;; Append n u32 words from src+off into flat u32 output buffer out at cursor cur; returns new cursor.
+(def- push-u32s ((out int) (cur i64) (src int) (off i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) cur
+    (progn
+      (ffi-write-i32 out (fx* cur 4) (ffi-read-u32 src (fx+ off (fx* i 4))))
+      (push-u32s out (fx+ cur 1) src off (fx+ i 1) n))))
+
+;; Append n raw bytes (zero-extended to u32) from src+off into out at cursor cur; returns new cursor.
+(def- push-bytes ((out int) (cur i64) (src int) (off i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) cur
+    (progn
+      (ffi-write-i32 out (fx* cur 4) (ffi-read-u8 src (fx+ off i)))
+      (push-bytes out (fx+ cur 1) src off (fx+ i 1) n))))
+
+;; Copy 4 A8_32 blocks (36 B each) into Q8_0 KV row (34 B each).
+(def- copy-a8-to-q8 ((dst int) (a8 int) (b i64) (nb i64)) -> i64 !ffi
+  (if (fx>= b nb) 0
+    (progn
+      (ffi-write-u16 dst (fx* b 34) (ffi-read-u16 a8 (fx* b 36)))
+      (mc/c-memcpy (ffi-ptr-add dst (fx+ (fx* b 34) 2)) (ffi-ptr-add a8 (fx+ (fx* b 36) 4)) 32)
+      (copy-a8-to-q8 dst a8 (fx+ b 1) nb))))
+
+;; Convert n floats at src to F16 at dst.
+(def- copy-f32-to-f16 ((dst int) (src int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (ffi-write-u16 dst (fx* i 2) (mc/c-f32-to-f16 (ffi-read-u32 src (fx* i 4))))
+      (copy-f32-to-f16 dst src (fx+ i 1) n))))
+
+;; Populate 66 GQA ATTN KV rows (hd=128) for F16 or Q8_0.
+(def- fill-gqa-kv ((s2 int) (kv-off i64) (side-str i64) (kv-rb i64) (q8 i64) (kv int) (vv int) (a8 int) (p i64)) -> i64 !ffi
+  (if (fx>= p 66) 0
+    (progn
+      (fill-gqa-kv-blks p q8 kv vv 0)
+      (let ((kp (ffi-ptr-add s2 (fx+ kv-off (fx* p kv-rb))))
+            (vp (ffi-ptr-add s2 (fx+ (fx+ kv-off side-str) (fx* p kv-rb)))))
+        (if (fx= q8 0)
+          (progn (copy-f32-to-f16 kp kv 0 128) (copy-f32-to-f16 vp vv 0 128))
+          (progn
+            (mc/c-quant-a8-32 kv 128 a8) (copy-a8-to-q8 kp a8 0 4)
+            (mc/c-quant-a8-32 vv 128 a8) (copy-a8-to-q8 vp a8 0 4)))
+        (fill-gqa-kv s2 kv-off side-str kv-rb q8 kv vv a8 (fx+ p 1))))))
+
+;; Fill 4x32 floats of one GQA KV row using ampk_mtl_e11_ftz_kv_row.
+(def- fill-gqa-kv-blks ((p i64) (q8 i64) (kv int) (vv int) (b i64)) -> i64 !ffi
+  (if (fx>= b 4) 0
+    (progn
+      (mc/c-probe-kv-row (fx+ p b) q8 (ffi-ptr-add kv (fx* b 128)) (ffi-ptr-add vv (fx* b 128)))
+      (fill-gqa-kv-blks p q8 kv vv (fx+ b 1)))))
+
+;; Fill 4x128 GQA Q values at s2+256.
+(def- fill-gqa-q ((s2 int) (qh i64) (d i64)) -> i64 !ffi
+  (cond
+    ((fx>= qh 4) 0)
+    ((fx>= d 128) (fill-gqa-q s2 (fx+ qh 1) 0))
+    (t (let ((v (f64+ (if (not (fx= (fxand (fx+ qh d) 1) 0)) -0.5 0.75) (f64* (f64 (fxand d 7)) 0.0625))))
+         (ffi-write-f32 s2 (fx+ 256 (fx* (fx+ (fx* qh 128) d) 4)) v)
+         (fill-gqa-q s2 qh (fx+ d 1))))))
+
+;; Run production tx=128 GQA qpk=4 hd=128 multi-tile (vs=66) trace-normal ATTN (F16 + Q8_0 KV).
+(def- run-class2-gqa-attn ((c i64) (wb int) (oa int) (out int) (cur i64) (q8 i64)) -> i64 !ffi
+  (if (fx>= q8 2) cur
+    (let* ((kv-rb (if (fx= q8 1) 136 256))
+           (kv-off 4096) (side-str (fx* 66 kv-rb))
+           (s2 (mc/c-calloc (fx+ (fx+ kv-off (fx* 2 side-str)) 256)))
+           (kv (mc/c-calloc 512)) (vv (mc/c-calloc 512)) (a8 (mc/c-calloc 144)))
+      (fill-gqa-q s2 0 0)
+      (fill-gqa-kv s2 kv-off side-str kv-rb q8 kv vv a8 0)
+      (mc/zero-op-args oa)
+      (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 2304)
+      (mc/oa-set-u64 oa 56 kv-off) (mc/oa-set-u64 oa 64 side-str) (mc/oa-set-u64 oa 72 side-str)
+      (mc/oa-set-u32 oa 80 2048) (mc/oa-set-u32 oa 88 2048)
+      (mc/oa-set-u32 oa 92 (mc/k-op-attn)) (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 104 65)
+      (mc/oa-set-u32 oa 108 4) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 116 128)
+      (mc/oa-set-u32 oa 120 (if (fx= q8 1) (mc/k-dt-q8-0) (mc/k-dt-f16)))
+      (mc/oa-set-u32 oa 128 kv-rb) (mc/oa-set-f32-bits oa (f64->f32-bits 0.0883883476))
+      (x-ftz-op c (mc/k-disp-attn) s2 wb wb oa 4 1 128)
+      (let ((nc (push-u32s out cur s2 2304 0 512)))
+        (mc/c-free s2) (mc/c-free kv) (mc/c-free vv) (mc/c-free a8)
+        (run-class2-gqa-attn c wb oa out nc (fx+ q8 1))))))
+
+;; Run the 8 ELEM ops for Class 2 trace-normal bundle.
+(def- run-c2-elems ((c i64) (sb int) (wb int) (oa int) (out int) (cur i64) (ops (vec i64)) (vars (vec i64)) (k i64)) -> i64 !ffi
+  (if (fx>= k 8) cur
+    (progn
+      (mc/zero-op-args oa)
+      (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 16 1536) (mc/oa-set-u64 oa 24 4096)
+      (mc/oa-set-u32 oa 80 256) (mc/oa-set-u32 oa 84 128) (mc/oa-set-u32 oa 88 128)
+      (mc/oa-set-u32 oa 92 (at ops k)) (mc/oa-set-u32 oa 100 1)
+      (mc/oa-set-u32 oa 108 32) (mc/oa-set-u32 oa 112 (at vars k))
+      (x-ftz-op c (mc/k-disp-elem) sb wb wb oa 1 1 32)
+      (run-c2-elems c sb wb oa out (push-u32s out cur sb 4096 0 32) ops vars (fx+ k 1)))))
+
+;; Run multi-tile (vs=66) unfused KV_WRITE at pos=65 + ATTN for F16 and Q8_0.
+(def- run-c2-kv-attn-rows ((c i64) (sb int) (wb int) (oa int) (out int) (cur i64) (q8 i64)
+                           (kv-rb i64) (side-str i64) (kv int) (vv int) (a8 int) (pos i64)) -> i64 !ffi
+  (if (fx>= pos 66) cur
+    (progn
+      (mc/c-probe-kv-row pos q8 kv vv)
+      (if (fx= pos 65)
+        (progn
+          (mc/c-memcpy (ffi-ptr-add sb 8192) kv 128)
+          (mc/c-memcpy (ffi-ptr-add sb 8448) vv 128)
+          (mc/zero-op-args oa)
+          (mc/oa-set-u64 oa 8 8192) (mc/oa-set-u64 oa 16 8448)
+          (mc/oa-set-u64 oa 56 16384) (mc/oa-set-u64 oa 64 side-str) (mc/oa-set-u64 oa 72 side-str)
+          (mc/oa-set-u32 oa 80 128) (mc/oa-set-u32 oa 84 128)
+          (mc/oa-set-u32 oa 92 (mc/k-op-kv-write)) (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 104 pos)
+          (mc/oa-set-u32 oa 108 1) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 116 32)
+          (mc/oa-set-u32 oa 120 (if (fx= q8 1) (mc/k-dt-q8-0) (mc/k-dt-f16))) (mc/oa-set-u32 oa 128 kv-rb)
+          (x-ftz-op c (mc/k-disp-kv-write) sb wb wb oa 1 1 32)
+          (let* ((c1 (push-bytes out cur sb (fx+ 16384 (fx* pos kv-rb)) 0 kv-rb))
+                 (c2 (push-bytes out c1 sb (fx+ (fx+ 16384 side-str) (fx* pos kv-rb)) 0 kv-rb)))
+            (run-c2-kv-attn-rows c sb wb oa out c2 q8 kv-rb side-str kv vv a8 (fx+ pos 1))))
+        (let ((kp (ffi-ptr-add sb (fx+ 16384 (fx* pos kv-rb))))
+              (vp (ffi-ptr-add sb (fx+ (fx+ 16384 side-str) (fx* pos kv-rb)))))
+          (if (fx= q8 0)
+            (progn (copy-f32-to-f16 kp kv 0 32) (copy-f32-to-f16 vp vv 0 32))
+            (progn
+              (mc/c-quant-a8-32 kv 32 a8) (copy-a8-to-q8 kp a8 0 1)
+              (mc/c-quant-a8-32 vv 32 a8) (copy-a8-to-q8 vp a8 0 1)))
+          (run-c2-kv-attn-rows c sb wb oa out cur q8 kv-rb side-str kv vv a8 (fx+ pos 1)))))))
+
+;; Run F16 and Q8_0 multi-tile KV_WRITE + ATTN for Class 2 trace-normal bundle.
+(def- run-c2-kv-attn ((c i64) (sb int) (wb int) (oa int) (out int) (cur i64) (kv int) (vv int) (a8 int) (q8 i64)) -> i64 !ffi
+  (if (fx>= q8 2) cur
+    (let* ((kv-rb (if (fx= q8 1) 34 64))
+           (side-str (fx* 66 kv-rb))
+           (c1 (run-c2-kv-attn-rows c sb wb oa out cur q8 kv-rb side-str kv vv a8 0)))
+      (mc/zero-op-args oa)
+      (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 4096)
+      (mc/oa-set-u64 oa 56 16384) (mc/oa-set-u64 oa 64 side-str) (mc/oa-set-u64 oa 72 side-str)
+      (mc/oa-set-u32 oa 80 128) (mc/oa-set-u32 oa 88 128)
+      (mc/oa-set-u32 oa 92 (mc/k-op-attn)) (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 104 65)
+      (mc/oa-set-u32 oa 108 1) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 116 32)
+      (mc/oa-set-u32 oa 120 (if (fx= q8 1) (mc/k-dt-q8-0) (mc/k-dt-f16)))
+      (mc/oa-set-u32 oa 128 kv-rb) (mc/oa-set-f32-bits oa (f64->f32-bits 0.17677669529663687))
+      (x-ftz-op c (mc/k-disp-attn) sb wb wb oa 1 1 128)
+      (run-c2-kv-attn c sb wb oa out (push-u32s out c1 sb 4096 0 32) kv vv a8 (fx+ q8 1)))))
+
+;; Run fused-ROPE KV_WRITE (F16 + Q8_0) for Class 2 trace-normal bundle.
+(def- run-c2-fused-kv ((c i64) (sb int) (wb int) (oa int) (out int) (cur i64) (q8 i64)) -> i64 !ffi
+  (if (fx>= q8 2) cur
+    (let ((kv-rb (if (fx= q8 1) 34 64)))
+      (mc/zero-op-args oa)
+      (mc/oa-set-u64 oa 8 8192) (mc/oa-set-u64 oa 16 8448)
+      (mc/oa-set-u64 oa 32 1536) (mc/oa-set-u64 oa 48 1792)
+      (mc/oa-set-u64 oa 56 28672) (mc/oa-set-u64 oa 64 kv-rb) (mc/oa-set-u64 oa 72 kv-rb)
+      (mc/oa-set-u32 oa 80 128) (mc/oa-set-u32 oa 84 128)
+      (mc/oa-set-u32 oa 92 (mc/k-op-kv-write)) (mc/oa-set-u32 oa 96 (mc/k-opf-fused-rope))
+      (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 108 1) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 116 32)
+      (mc/oa-set-u32 oa 120 (if (fx= q8 1) (mc/k-dt-q8-0) (mc/k-dt-f16)))
+      (mc/oa-set-u32 oa 124 (mc/k-rope-normal)) (mc/oa-set-u32 oa 128 kv-rb)
+      (x-ftz-op c (mc/k-disp-kv-write) sb wb wb oa 1 1 32)
+      (run-c2-fused-kv c sb wb oa out (push-bytes out cur sb 28672 0 (fx* 2 kv-rb)) (fx+ q8 1)))))
+
+;; Fill 32 fused-ROPE K/V floats for Class 2 bundle.
+(def- fill-c2-fkv ((sb int) (i i64)) -> i64 !ffi
+  (if (fx>= i 32) 0
+    (progn
+      (ffi-write-f32 sb (fx+ 8192 (fx* i 4)) (if (not (fx= (fxand i 1) 0)) -0.5 0.75))
+      (ffi-write-f32 sb (fx+ 8448 (fx* i 4)) 0.25)
+      (fill-c2-fkv sb (fx+ i 1)))))
+
+;; Run every Class 2 kernel on the fixed trace-normal probe vectors; returns count of u32 outputs written.
+(def- run-c2-bundle ((c i64) (out int)) -> i64 !ffi
+  (let* ((sb (mc/c-calloc 32768)) (wb (mc/c-calloc 2048)) (oa (mc/c-calloc 144))
+         (kv (mc/c-calloc 128)) (vv (mc/c-calloc 128)) (a8 (mc/c-calloc 36))
+         (ops (vec (mc/k-op-add) (mc/k-op-mul) (mc/k-op-silu) (mc/k-op-gelu) (mc/k-op-gelu)
+                   (mc/k-op-gelu) (mc/k-op-pos-embed) (mc/k-op-swiglu)))
+         (vars (vec 0 0 0 0 1 2 0 0))
+         (eps-b (f64->f32-bits 1.0e-5)))
+    (mc/c-probe-vecs (ffi-ptr-add sb 256) (ffi-ptr-add sb 1536) wb (ffi-ptr-add wb 512)
+                     (ffi-ptr-add wb 1024) (ffi-ptr-add wb 1536) (ffi-ptr-add wb 1792))
+    (ffi-write-u16 wb 1024 (mc/c-f32-to-f16 (f64->f32-bits 0.0625)))
+    (mc/zero-op-args oa)
+    (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 4096)
+    (mc/oa-set-u32 oa 80 128) (mc/oa-set-u32 oa 88 128)
+    (mc/oa-set-u32 oa 92 (mc/k-op-rmsnorm)) (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 108 32)
+    (mc/oa-set-f32-bits oa eps-b)
+    (x-ftz-op c (mc/k-disp-norm) sb wb wb oa 1 1 32)
+    (let* ((c1 (push-u32s out 0 sb 4096 0 32))
+           (_ (mc/c-memcpy (ffi-ptr-add sb 4096) (ffi-ptr-add sb 256) 128))
+           (_ (mc/oa-set-u64 oa 8 4096)) (_ (mc/oa-set-u32 oa 92 (mc/k-op-head-rmsnorm)))
+           (_ (mc/oa-set-u32 oa 108 1)) (_ (mc/oa-set-u32 oa 112 1)) (_ (mc/oa-set-u32 oa 116 32))
+           (_ (x-ftz-op c (mc/k-disp-head-rmsnorm) sb wb wb oa 1 1 32))
+           (c2 (push-u32s out c1 sb 4096 0 32))
+           (_ (mc/zero-op-args oa)) (_ (mc/oa-set-u64 oa 8 256)) (_ (mc/oa-set-u64 oa 24 6144))
+           (_ (mc/oa-set-u64 oa 48 512)) (_ (mc/oa-set-u32 oa 80 128)) (_ (mc/oa-set-u32 oa 88 36))
+           (_ (mc/oa-set-u32 oa 92 (mc/k-op-layernorm)))
+           (_ (mc/oa-set-u32 oa 96 (fxor (mc/k-opf-bias) (mc/k-opf-a8-32))))
+           (_ (mc/oa-set-u32 oa 100 1)) (_ (mc/oa-set-u32 oa 108 32)) (_ (mc/oa-set-f32-bits oa eps-b))
+           (_ (x-ftz-op c (mc/k-disp-norm) sb wb wb oa 1 1 32))
+           (c3 (push-bytes out c2 sb 6144 0 36))
+           (c4 (run-c2-elems c sb wb oa out c3 ops vars 0))
+           (_ (mc/zero-op-args oa)) (_ (mc/oa-set-u64 oa 8 256)) (_ (mc/oa-set-u64 oa 24 6144))
+           (_ (mc/oa-set-u32 oa 80 256)) (_ (mc/oa-set-u32 oa 88 36))
+           (_ (mc/oa-set-u32 oa 92 (mc/k-op-swiglu))) (_ (mc/oa-set-u32 oa 96 (mc/k-opf-a8-32)))
+           (_ (mc/oa-set-u32 oa 100 1)) (_ (mc/oa-set-u32 oa 108 32))
+           (_ (x-ftz-op c (mc/k-disp-elem) sb wb wb oa 1 1 32))
+           (c5 (push-bytes out c4 sb 6144 0 36))
+           (c6 (run-c2-ropes c sb wb oa out c5 1))
+           (c7 (run-c2-kv-attn c sb wb oa out c6 kv vv a8 0))
+           (c8 (run-class2-gqa-attn c wb oa out c7 0))
+           (_ (fill-c2-fkv sb 0))
+           (c9 (run-c2-fused-kv c sb wb oa out c8 0)))
+      (mc/c-free sb) (mc/c-free wb) (mc/c-free oa) (mc/c-free kv) (mc/c-free vv) (mc/c-free a8)
+      c9)))
+
+;; Run ROPE NORMAL + NEOX for Class 2 trace-normal bundle.
+(def- run-c2-ropes ((c i64) (sb int) (wb int) (oa int) (out int) (cur i64) (mode i64)) -> i64 !ffi
+  (if (fx> mode 2) cur
+    (progn
+      (mc/c-memcpy (ffi-ptr-add sb 4096) (ffi-ptr-add sb 256) 128)
+      (mc/zero-op-args oa)
+      (mc/oa-set-u64 oa 8 4096) (mc/oa-set-u64 oa 24 4096)
+      (mc/oa-set-u64 oa 32 1536) (mc/oa-set-u64 oa 48 1792)
+      (mc/oa-set-u32 oa 80 128) (mc/oa-set-u32 oa 88 128)
+      (mc/oa-set-u32 oa 92 (mc/k-op-rope)) (mc/oa-set-u32 oa 100 1)
+      (mc/oa-set-u32 oa 108 1) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 116 32)
+      (mc/oa-set-u32 oa 124 mode)
+      (x-ftz-op c (mc/k-disp-rope) sb wb wb oa 1 1 32)
+      (run-c2-ropes c sb wb oa out (push-u32s out cur sb 4096 0 32) (fx+ mode 1)))))
+
+;; Verify all 36 configs match strict_ref bit-for-bit on Class 2 trace-normal bundle.
+(def- chk-c2-cfgs ((cfgs (vec i64)) (sref int) (got int) (n i64) (ci i64)) -> i64 (!io !ffi)
+  (if (fx>= ci (len cfgs)) 0
+    (let ((gn (run-c2-bundle (at cfgs ci) got)))
+      (if (and (fx= gn n) (fx= (mc/c-memcmp got sref (fx* n 4)) 0))
+        (chk-c2-cfgs cfgs sref got n (fx+ ci 1))
+        (progn (print-err (cat "[FAIL] class2 trace-normal mismatch on cfg#" (str ci))) 1)))))
+
+;; 3. Verify Class 2 exact pre-rounding trace-normal theorem across ALL 36 configs.
+(def- test-class2-trace-normal-all36 ((cfgs (vec i64))) -> i64 (!io !ffi)
+  (let ((sref (mc/c-calloc 16384)) (got (mc/c-calloc 16384)))
+    (x-ftz-sub-rst)
+    (let* ((n (run-c2-bundle (strict-tn-cfg) sref))
+           (ev (x-ftz-sub-ev))
+           (rc (if (not (= ev 0))
+                 (progn (print-err (cat "[FAIL] trace-normal probe bundle had subnormal events: " (str ev))) 1)
+                 (chk-c2-cfgs cfgs sref got n 0))))
+      (mc/c-free sref) (mc/c-free got)
+      rc)))
+
+;; Helper running single-element MUL(ua, ub) under config c.
+(def- run-ftz-mul ((c i64) (sb int) (wb int) (oa int) (ua i64) (ub i64)) -> i64 !ffi
+  (mc/c-memset sb 0 64)
+  (ffi-write-i32 sb 256 ua) (ffi-write-i32 sb 512 ub)
+  (mc/zero-op-args oa)
+  (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 16 512) (mc/oa-set-u64 oa 24 1024)
+  (mc/oa-set-u32 oa 80 16) (mc/oa-set-u32 oa 84 16) (mc/oa-set-u32 oa 88 16)
+  (mc/oa-set-u32 oa 92 (mc/k-op-mul)) (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 108 1)
+  (x-ftz-op c (mc/k-disp-elem) sb wb wb oa 1 1 32)
+  (ffi-read-u32 sb 1024))
+
+;; Verify Class 2 directional witnesses for one config ci.
+(def- chk-c2-dir-one ((cfgs (vec i64)) (sb int) (wb int) (oa int) (ci i64)) -> i64 (!io !ffi)
+  (if (fx>= ci (len cfgs)) 0
+    (let* ((c (at cfgs ci))
+           (fz (if (fx= (cfg-fs c) (mc/k-ftz-sign-signed)) 2147483648 0))
+           (w-ieee0 (if (fx= (cfg-tr c) (mc/k-ftz-tiny-after-fmt)) 2147483648 fz))
+           (w1 (if (fx= (cfg-tr c) (mc/k-ftz-tiny-after-fmt)) 8388608 0))
+           (w2 (if (fx= (cfg-tr c) (mc/k-ftz-tiny-before)) 0 8388608))
+           (w-ndaz (if (cfg-idaz c) (if (fx= (cfg-ds c) (mc/k-ftz-sign-signed)) 2147483648 0) 3019898880))
+           (w-pdaz (if (cfg-idaz c) 0 729808896))
+           (ok-mul (and (fx= (run-ftz-mul c sb wb oa 2147483649 2122317824) w-ndaz)
+                        (fx= (run-ftz-mul c sb wb oa 512 1904214016) w-pdaz)
+                        (fx= (run-ftz-mul c sb wb oa 2684354560 528482304) fz)
+                        (fx= (run-ftz-mul c sb wb oa 2625634304 310378496) w-ieee0)
+                        (fx= (run-ftz-mul c sb wb oa 536870912 528482304) 0)
+                        (fx= (run-ftz-mul c sb wb oa 1065353215 8388608) w1)
+                        (fx= (run-ftz-mul c sb wb oa 536870913 536870910) w2))))
+      (if (not ok-mul)
+        (progn (print-err (cat "[FAIL] ftz elem witnesses cfg#" (str ci))) 1)
+        (progn
+          (x-ftz-set c)
+          (let ((fma-u (x-ftz-fma 2625634304 310378496 0)))
+            (x-ftz-set (strict-cfg))
+            (if (not (fx= fma-u w-ieee0))
+              (progn (print-err (cat "[FAIL] ftz fl_fma ieee-zero cfg#" (str ci))) 1)
+              (let ((f2 (chk-c2-dir-rest c ci sb wb oa)))
+                (if (not (fx= f2 0)) f2 (chk-c2-dir-one cfgs sb wb oa (fx+ ci 1)))))))))))
+
+;; Verify HEAD_RMSNORM, SWIGLU(-90, 2^100), GELU2(-52), and ATTN p*v underflow witnesses for config c.
+(def- chk-c2-dir-rest ((c i64) (ci i64) (sb int) (wb int) (oa int)) -> i64 (!io !ffi)
+  (mc/c-memset sb 0 4096)
+  (ffi-write-i32 sb 256 4194304)
+  (fill-u32-span wb 0 1065353216 0 32)
+  (mc/zero-op-args oa)
+  (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 1024)
+  (mc/oa-set-u32 oa 80 128) (mc/oa-set-u32 oa 88 128)
+  (mc/oa-set-u32 oa 92 (mc/k-op-head-rmsnorm)) (mc/oa-set-u32 oa 100 1)
+  (mc/oa-set-u32 oa 108 1) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 116 32)
+  (mc/oa-set-f32-bits oa 729808896)
+  (x-ftz-op c (mc/k-disp-head-rmsnorm) sb wb wb oa 1 1 32)
+  (if (not (fx= (ffi-read-u32 sb 1024) 167772160))
+    (progn (print-err (cat "[FAIL] ftz head_rmsnorm 2^-127 cfg#" (str ci))) 1)
+    (progn
+      (mc/c-memset sb 0 2048)
+      (ffi-write-f32 sb 256 -90.0) (ffi-write-i32 sb 260 1904214016)
+      (mc/zero-op-args oa)
+      (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 1024)
+      (mc/oa-set-u32 oa 80 8) (mc/oa-set-u32 oa 88 4)
+      (mc/oa-set-u32 oa 92 (mc/k-op-swiglu)) (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 108 1)
+      (x-ftz-op c (mc/k-disp-elem) sb wb wb oa 1 1 32)
+      (if (not (fx= (ffi-read-u32 sb 1024) 2147483648))
+        (progn (print-err (cat "[FAIL] ftz swiglu(-90,2^100) cfg#" (str ci))) 1)
+        (progn
+          (ffi-write-f32 sb 256 -52.0)
+          (mc/zero-op-args oa)
+          (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 1024)
+          (mc/oa-set-u32 oa 80 4) (mc/oa-set-u32 oa 88 4)
+          (mc/oa-set-u32 oa 92 (mc/k-op-gelu)) (mc/oa-set-u32 oa 100 1)
+          (mc/oa-set-u32 oa 108 1) (mc/oa-set-u32 oa 112 2)
+          (x-ftz-op c (mc/k-disp-elem) sb wb wb oa 1 1 32)
+          (if (not (fx= (ffi-read-u32 sb 1024) 2147483648))
+            (progn (print-err (cat "[FAIL] ftz gelu2(-52) cfg#" (str ci))) 1)
+            (progn
+              (setup-attn-pv-witness sb oa)
+              (x-ftz-op c (mc/k-disp-attn) sb wb wb oa 1 1 128)
+              (if (and (fx= (ffi-read-u32 sb 0) 0) (fx= (ffi-read-u32 sb 1024) 0) (fx= (ffi-read-u32 sb 1028) 0))
+                0
+                (progn (print-err (cat "[FAIL] ftz attn p*v underflow cfg#" (str ci))) 1)))))))))
+
+;; Setup ATTN normal p * v subnormal witness in sb and oa.
+(def- setup-attn-pv-witness ((sb int) (oa int)) -> i64 !ffi
+  (mc/c-memset sb 0 8192)
+  (ffi-write-f32 sb 256 87.0)
+  (ffi-write-u16 sb 4160 (mc/c-f32-to-f16 (f64->f32-bits -1.0)))
+  (ffi-write-u16 sb 4288 1024)
+  (ffi-write-u16 sb 4290 33792)
+  (mc/zero-op-args oa)
+  (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 1024)
+  (mc/oa-set-u64 oa 56 4096) (mc/oa-set-u64 oa 64 128) (mc/oa-set-u64 oa 72 128)
+  (mc/oa-set-u32 oa 80 128) (mc/oa-set-u32 oa 88 128)
+  (mc/oa-set-u32 oa 92 (mc/k-op-attn)) (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 104 1)
+  (mc/oa-set-u32 oa 108 1) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 116 32)
+  (mc/oa-set-u32 oa 120 (mc/k-dt-f16)) (mc/oa-set-u32 oa 128 64)
+  (mc/oa-set-f32-bits oa 1065353216))
+
+;; 4. Verify Class 2 directional fl_ftz witnesses across ALL 36 configs.
+(def- test-class2-directional-witnesses-all36 ((cfgs (vec i64))) -> i64 (!io !ffi)
+  (let* ((sb (mc/c-calloc 16384)) (wb (mc/c-calloc 1024)) (oa (mc/c-calloc 144))
+         (p-u (mc/c-expdiff-f32 (f64->f32-bits -87.0) 0)))
+    (if (or (mc/is-subnorm-u32 p-u) (fx< p-u 8388608))
+      (progn (print-err "[FAIL] ATTN witness p = exd(-87, 0) not normal")
+             (mc/c-free sb) (mc/c-free wb) (mc/c-free oa) 1)
+      (progn
+        (setup-attn-pv-witness sb oa)
+        (x-ftz-op (strict-cfg) (mc/k-disp-attn) sb wb wb oa 1 1 128)
+        (let* ((s-pos (ffi-read-u32 sb 1024)) (s-neg (ffi-read-u32 sb 1028))
+               (pf (f32-bits->f64 p-u))
+               (w-pos (f64->f32-bits (f32-round (f64* pf (f32-bits->f64 (mc/c-f16-to-f32 1024))))))
+               (w-neg (f64->f32-bits (f32-round (f64* pf (f32-bits->f64 (mc/c-f16-to-f32 33792))))))
+               (rc (if (and (mc/is-subnorm-u32 s-pos) (mc/is-subnorm-u32 s-neg)
+                            (fx= s-pos w-pos) (fx= s-neg w-neg))
+                     (chk-c2-dir-one cfgs sb wb oa 0)
+                     (progn (print-err "[FAIL] strict ATTN p*v subnormal witness failed") 1))))
+          (mc/c-free sb) (mc/c-free wb) (mc/c-free oa)
+          rc)))))
+
+;; Fill Class 3 Q4_0 weights + bias (including subnormal bias[0]=0x00000005); returns next rng.
+(def- fill-c3-q4-w ((w int) (bias int) (col i64) (b i64) (j i64) (rng i64)) -> i64 !ffi
+  (cond
+    ((fx>= col 9) rng)
+    ((fx>= b 4)
+     (ffi-write-i32 bias (fx* col 4) (if (fx= col 0) 5 (f64->f32-bits (f64- (f64* 0.1 (f64 col)) 0.4))))
+     (fill-c3-q4-w w bias (fx+ col 1) 0 0 rng))
+    ((fx= j 0)
+     (let ((blk (fx* (fx+ (fx* col 4) b) 18)))
+       (ffi-write-u16 w blk (mc/c-f32-to-f16 (f64->f32-bits (f64* 0.05 (f64 (fx+ (fxmod (fx+ col b) 5) 1))))))
+       (let ((nr (mc/xorshift32 rng)))
+         (ffi-write-u8 w (fx+ blk 2) (fxand nr 255))
+         (fill-c3-q4-w w bias col b 1 nr))))
+    ((fx>= j 16) (fill-c3-q4-w w bias col (fx+ b 1) 0 rng))
+    (t (let ((nr (mc/xorshift32 rng)))
+         (ffi-write-u8 w (fx+ (fx* (fx+ (fx* col 4) b) 18) (fx+ 2 j)) (fxand nr 255))
+         (fill-c3-q4-w w bias col b (fx+ j 1) nr)))))
+
+;; Quantize M=5 activation rows for Class 3 Q4_0 matmul check.
+(def- fill-c3-a8-rows ((a8 int) (xf int) (r i64) (j i64)) -> i64 !ffi
+  (cond
+    ((fx>= r 5) 0)
+    ((fx>= j 128)
+     (mc/c-quant-a8-32 xf 128 (ffi-ptr-add a8 (fx* r 144)))
+     (fill-c3-a8-rows a8 xf (fx+ r 1) 0))
+    (t (let ((v (f64* (if (not (fx= (fxand j 1) 0)) -1.0 1.0) (f64+ 0.1 (f64* (f64 (fxand (fx+ r j) 15)) 0.05)))))
+         (ffi-write-f32 xf (fx* j 4) v)
+         (fill-c3-a8-rows a8 xf r (fx+ j 1))))))
+
+;; Check all (r, col) cells of Class 3 Q4_0 matmul against Section 5.3 error bound.
+(def- chk-c3-mm-cells ((slab int) (w int) (bias int) (a8 int) (nrows i64) (r i64) (col i64)) -> i64 !ffi
+  (cond
+    ((fx>= r nrows) 0)
+    ((fx>= col 9) (chk-c3-mm-cells slab w bias a8 nrows (fx+ r 1) 0))
+    (t (let* ((ar (ffi-ptr-add a8 (fx* r 144)))
+              (wr (ffi-ptr-add w (fx* col 72)))
+              (yc (f32-round (f64+ (f32-bits->f64 (mc/c-dot-q4-0 wr ar 4)) (f32-bits->f64 (ffi-read-u32 bias (fx* col 4))))))
+              (yg (f32-bits->f64 (ffi-read-u32 slab (fx+ 4096 (fx* (fx+ (fx* r 9) col) 4)))))
+              (tval (mc/exact-abs-term-sum wr ar 128 (mc/k-dt-q4-0)))
+              (eta 1.1754943508222875e-38)
+              (lim (f64+ (f64+ (f64* (f64+ (mc/gamma-bound 132) (mc/gamma-bound 8)) tval)
+                               (f64* 384.0 eta))
+                         (f64+ (f64* 5.960464477539063e-8 (f64+ (mc/f64-abs yg) (mc/f64-abs yc)))
+                               (f64* 3.0 eta)))))
+         (if (mc/f64-le (mc/f64-abs (f64- yg yc)) lim)
+           (chk-c3-mm-cells slab w bias a8 nrows r (fx+ col 1))
+           1)))))
+
+;; Run Class 3 Q4_0 matmul (decode + prefill) across representative picks.
+(def- chk-c3-mm-picks ((cfgs (vec i64)) (picks (vec i64)) (w int) (bias int) (a8 int) (slab int) (oa int)
+                       (pi i64) (pref i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= pi (len picks)) 0)
+    ((fx>= pref 2) (chk-c3-mm-picks cfgs picks w bias a8 slab oa (fx+ pi 1) 0))
+    (t (let* ((ci (at picks pi)) (c (at cfgs ci)) (nrows (if (fx= pref 1) 5 1)))
+         (mc/c-memset slab 0 64)
+         (mc/zero-op-args oa)
+         (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 4096)
+         (mc/oa-set-u32 oa 80 144) (mc/oa-set-u32 oa 88 36)
+         (mc/oa-set-u32 oa 92 (mc/k-op-matmul))
+         (mc/oa-set-u32 oa 96 (fxor (mc/k-opf-bias) (mc/k-mtl-check-finite)))
+         (mc/oa-set-u32 oa 100 nrows) (mc/oa-set-u32 oa 108 128) (mc/oa-set-u32 oa 112 9)
+         (mc/oa-set-u32 oa 120 (mc/k-dt-q4-0)) (mc/oa-set-u32 oa 124 (mc/k-ly-gguf))
+         (if (fx= pref 0)
+           (x-ftz-op c (mc/k-disp-mm-decode) slab w bias oa 1 1 128)
+           (x-ftz-op c (mc/k-disp-mm-prefill) slab w bias oa 1 1 128))
+         (cond
+           ((not (fx= (ffi-read-u32 slab 0) 0)) (print-err "[FAIL] ftz matmul status") 1)
+           ((not (fx= (chk-c3-mm-cells slab w bias a8 nrows 0 0) 0))
+            (print-err (cat "[FAIL] ftz matmul bound cfg#" (str ci))) 1)
+           (t (chk-c3-mm-picks cfgs picks w bias a8 slab oa pi (fx+ pref 1))))))))
+
+;; 5. Class 3 matrix bounds under fl_ftz (Section 5.3).
+(def- test-class3-matmul-ftz ((cfgs (vec i64)) (rng i64)) -> (pair i64 i64) (!io !ffi)
+  (let* ((w (mc/c-calloc 648)) (bias (mc/c-calloc 36)) (a8 (mc/c-calloc 720))
+         (xf (mc/c-calloc 512)) (slab (mc/c-calloc 16384)) (oa (mc/c-calloc 144))
+         (nr (fill-c3-q4-w w bias 0 0 0 rng))
+         (picks (vec 0 3 8 11 12 17 24 35)))
+    (fill-c3-a8-rows a8 xf 0 0)
+    (mc/c-memcpy (ffi-ptr-add slab 256) a8 720)
+    (let ((rc (chk-c3-mm-picks cfgs picks w bias a8 slab oa 0 0)))
+      (mc/c-free w) (mc/c-free bias) (mc/c-free a8) (mc/c-free xf) (mc/c-free slab) (mc/c-free oa)
+      (cons rc nr))))
+
+;; Populate adversarial Q8_0 cancellation weights (4 blocks) and M=4 A8_32 rows.
+(def- init-adv-cancel ((w int) (a8 int) (b i64)) -> i64 !ffi
+  (if (fx>= b 4)
+    (init-adv-cancel-rows a8 0 0)
+    (let ((wb (ffi-ptr-add w (fx* b 34)))
+          (sc (cond ((fx= b 0) 16384.0) ((fx= b 2) -16384.0) (t 0.5))))
+      (ffi-write-u16 wb 0 (mc/c-f32-to-f16 (f64->f32-bits sc)))
+      (ffi-write-u8 wb 2 (if (not (fx= (fxand b 1) 0)) 2 1))
+      (ffi-write-u8 wb 3 (if (not (fx= (fxand b 1) 0)) 0 1))
+      (init-adv-cancel w a8 (fx+ b 1)))))
+
+;; Populate M=4 rows of adversarial A8_32 cancellation inputs.
+(def- init-adv-cancel-rows ((a8 int) (r i64) (b i64)) -> i64 !ffi
+  (cond
+    ((fx>= r 4) 0)
+    ((fx>= b 4) (init-adv-cancel-rows a8 (fx+ r 1) 0))
+    (t (let ((ab (ffi-ptr-add a8 (fx+ (fx* r 144) (fx* b 36))))
+             (odd (not (fx= (fxand b 1) 0))))
+         (ffi-write-u16 ab 0 (mc/c-f32-to-f16 (f64->f32-bits (if odd 1.0 512.0))))
+         (ffi-write-u8 ab 4 1) (ffi-write-u8 ab 5 (if odd 0 1))
+         (ffi-write-u16 ab 2 (if odd 1 2))
+         (init-adv-cancel-rows a8 r (fx+ b 1))))))
+
+;; Populate M=4 rows of Q4_K subnormal scale-min difference inputs.
+(def- init-adv-q4k-rows ((ak int) (da-bits i64) (r i64)) -> i64 !ffi
+  (if (fx>= r 4) 0
+    (let ((ab (ffi-ptr-add ak (fx* r 276))))
+      (ffi-write-i32 ab 0 da-bits) (ffi-write-u16 ab 4 3)
+      (ffi-write-u8 ab 20 1) (ffi-write-u8 ab 21 1) (ffi-write-u8 ab 22 1)
+      (init-adv-q4k-rows ak da-bits (fx+ r 1)))))
+
+;; Check adversarial Q8_0 cancellation + Q4_K subnormal diff on decode + prefill for picks.
+(def- chk-adv-picks ((cfgs (vec i64)) (picks (vec i64)) (w int) (a8 int) (wk int) (ak int)
+                     (slab int) (oa int) (yc f64) (lim f64) (yk f64) (limk f64) (pi i64)) -> i64 (!io !ffi)
+  (if (fx>= pi (len picks)) 0
+    (let* ((ci (at picks pi)) (c (at cfgs ci)))
+      (mc/c-memset slab 0 8192) (mc/c-memcpy (ffi-ptr-add slab 256) a8 576)
+      (let ((f1 (chk-adv-pair c slab w oa 144 128 (mc/k-dt-q8-0) yc lim 0)))
+        (if (not (fx= f1 0)) (progn (print-err (cat "[FAIL] ftz cancel cfg#" (str ci))) 1)
+          (progn
+            (mc/c-memset slab 0 8192) (mc/c-memcpy (ffi-ptr-add slab 256) ak 1104)
+            (let ((f2 (chk-adv-pair c slab wk oa 276 256 (mc/k-dt-q4-k) yk limk 0)))
+              (if (not (fx= f2 0)) (progn (print-err (cat "[FAIL] ftz q4k subdiff cfg#" (str ci))) 1)
+                (chk-adv-picks cfgs picks w a8 wk ak slab oa yc lim yk limk (fx+ pi 1))))))))))
+
+;; Run decode (pref=0) then prefill (pref=1) for one adversarial matmul check.
+(def- chk-adv-pair ((c i64) (slab int) (w int) (oa int) (a-str i64) (k i64) (dt i64)
+                    (yc f64) (lim f64) (pref i64)) -> i64 !ffi
+  (if (fx>= pref 2) 0
+    (progn
+      (mc/zero-op-args oa)
+      (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 2048)
+      (mc/oa-set-u32 oa 80 a-str) (mc/oa-set-u32 oa 88 4)
+      (mc/oa-set-u32 oa 92 (mc/k-op-matmul)) (mc/oa-set-u32 oa 100 (if (fx= pref 1) 4 1))
+      (mc/oa-set-u32 oa 108 k) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 120 dt)
+      (if (fx= pref 0)
+        (x-ftz-op c (mc/k-disp-mm-decode) slab w slab oa 1 1 128)
+        (x-ftz-op c (mc/k-disp-mm-prefill) slab w slab oa 1 1 128))
+      (let ((yg (f32-bits->f64 (ffi-read-u32 slab 2048))))
+        (if (mc/f64-le (mc/f64-abs (f64- yg yc)) lim)
+          (chk-adv-pair c slab w oa a-str k dt yc lim (fx+ pref 1))
+          1)))))
+
+;; 5b. Class 3 adversarial cancellation + Q4_K scale-min subnormal diff under fl_ftz.
+(def- test-class3-adversarial-ftz ((cfgs (vec i64))) -> i64 (!io !ffi)
+  (let* ((w (mc/c-calloc 136)) (a8 (mc/c-calloc 576)) (wk (mc/c-calloc 144))
+         (ak (mc/c-calloc 1104)) (slab (mc/c-calloc 8192)) (oa (mc/c-calloc 144))
+         (eta 1.1754943508222875e-38)
+         (da-bits (f64->f32-bits (f64* 8454661.0 7.703719777548943e-34)))
+         (picks (vec 0 8 17 35)))
+    (init-adv-cancel w a8 0)
+    (ffi-write-u16 wk 0 3) (ffi-write-u16 wk 2 5)
+    (ffi-write-u8 wk 4 1) (ffi-write-u8 wk 8 1) (ffi-write-u8 wk 16 5)
+    (init-adv-q4k-rows ak da-bits 0)
+    (let* ((yc (f32-bits->f64 (mc/c-dot-q8-0 w a8 4)))
+           (t0 (f64+ (f64* 2.0 (f64* 16384.0 (f64* 512.0 2.0))) (f64* 2.0 (f64* 0.5 2.0))))
+           (lim (f64+ (f64* (f64+ (mc/gamma-bound 132) (mc/gamma-bound 8)) t0) (f64* 384.0 eta)))
+           (yk (f32-bits->f64 (mc/c-dot-q4-k wk ak 1)))
+           (d0 (f32-bits->f64 (mc/c-f16-to-f32 3))) (dm0 (f32-bits->f64 (mc/c-f16-to-f32 5)))
+           (da0 (f32-bits->f64 da-bits))
+           (tk (f64* (f64+ (f64* 5.0 d0) (f64* 3.0 dm0)) da0))
+           (limk (f64+ (f64* (f64+ (mc/gamma-bound 260) (mc/gamma-bound 5)) tk) (f64* 768.0 eta)))
+           (rc (chk-adv-picks cfgs picks w a8 wk ak slab oa yc lim yk limk 0)))
+      (mc/c-free w) (mc/c-free a8) (mc/c-free wk) (mc/c-free ak) (mc/c-free slab) (mc/c-free oa)
+      rc)))
+
+;; Entrypoint: verify all 36 FTZ 5-tuple configurations across probes, Class 1, Class 2, and Class 3.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((cfgs (all-36-cfgs)))
+    (cond
+      ((not (fx= (len cfgs) 36)) (print-err "[FAIL] expected 36 5-tuple configs") 1)
+      ((not (fx= (test-probe-5tuple-all36 cfgs) 0)) 1)
+      (t (let ((r1 (test-class1-div-sqrt-all36 cfgs 1369617348)))
+           (cond
+             ((not (fx= (car r1) 0)) 1)
+             ((not (fx= (test-class1-kernels-all36 cfgs) 0)) 1)
+             ((not (fx= (test-class2-trace-normal-all36 cfgs) 0)) 1)
+             ((not (fx= (test-class2-directional-witnesses-all36 cfgs) 0)) 1)
+             ((not (fx= (car (test-class3-matmul-ftz cfgs (cdr r1))) 0)) 1)
+             ((not (fx= (test-class3-adversarial-ftz cfgs) 0)) 1)
+             ((not (fx= (x-ftz-divs) 0))
+              (print-err (cat "[FAIL] ftz oracle barrier divergences=" (str (x-ftz-divs)))) 1)
+             (t
+              (print "AMPK_MSL_FTZ_ORACLE_PASSED (36 5-tuple configs: probe+float_rt+class1(div/sqrt/embed/q8/kv/argmax)+class2_trace_normal_0ulp+directional_witnesses+class3_sec53_bounds)")
+              0)))))))

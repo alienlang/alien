@@ -1108,14 +1108,14 @@
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "harness-hosted" (list "tests/ml_mobile/kernels_bridge.c" "tests/ml_mobile/harness_hosted.c"))
-        (cons "mem" (list "tests/ml_mobile/rt_freestanding_mem.aln"))
-        (cons "io" (list "tests/ml_mobile/rt_nolibc.aln"))
-        (cons "harness-nolibc" (list "tests/ml_mobile/kernels_bridge.c" "tests/ml_mobile/nolibc_start.c"))
-        (cons "harness-wasm" (list "tests/ml_mobile/kernels_bridge.c" "tests/ml_mobile/harness_wasm.c"))
-        (cons "harness-aln" (list "tests/ml_mobile/rt_kernels_harness.aln"))
-        (cons "harness-wasm-aln" (list "tests/ml_mobile/rt_kernels_wasm.aln"))
-        (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))))
+  (list (cons "harness-hosted" (list "tests/ml_mobile/harness/kernels_bridge.c" "tests/ml_mobile/harness/harness_hosted.c"))
+        (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
+        (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
+        (cons "harness-nolibc" (list "tests/ml_mobile/harness/kernels_bridge.c" "tests/ml_mobile/harness/nolibc_start.c"))
+        (cons "harness-wasm" (list "tests/ml_mobile/harness/kernels_bridge.c" "tests/ml_mobile/harness/harness_wasm.c"))
+        (cons "harness-aln" (list "tests/ml_mobile/harness/rt_kernels_harness.aln"))
+        (cons "harness-wasm-aln" (list "tests/ml_mobile/harness/rt_kernels_wasm.aln"))
+        (cons "wasm-driver" (list "tests/ml_mobile/harness/wasm_harness.js"))))
 
 ;; The files of one input group; an unknown group is an error.
 (def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))

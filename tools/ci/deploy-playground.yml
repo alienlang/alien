@@ -8,7 +8,7 @@
 # Architecture:
 #   - Triggers on pushes to `main` touching any watched playground input (kept 1:1 with
 #     `tools/scripts/deploy_oss_playground.aln --print-inputs` and check_pre_push.aln, asserted by
-#     tests/web/deploy_oss_playground_test.aln) or the deploy tool itself, plus `workflow_dispatch` (main only).
+#     tests/web/gates/deploy_oss_playground_test.aln) or the deploy tool itself, plus `workflow_dispatch` (main only).
 #   - Serialized via concurrency group `deploy-oss-playground` (never cancels an in-flight deploy).
 #   - `make deploy-oss-playground` runs tools/scripts/deploy_oss_playground.aln: it fingerprints every git-tracked
 #     playground input, skips cleanly when gh-pages `playground/BUILD_SHA.txt` already matches, else builds the bundle

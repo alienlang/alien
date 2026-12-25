@@ -89,7 +89,7 @@ Honest status of multi-core cells:
 
 On the exact pushed tree (rebased onto 800a42c216, with compiler and tools rebuilt from the new src/):
 - tests/os/run_os_uk_web_test.aln with live KVM required: 105/105 PASS, 0 failures.
-- tests/web/h1_engine_test.aln: PASS at -O1, at -O2, and at -O2 with a 64 KiB GC size.
+- tests/web/pure/h1_engine_test.aln: PASS at -O1, at -O2, and at -O2 with a 64 KiB GC size.
 - check_pre_push with base origin/main, require-ff and require-3-llm: PASS, 19 changed files, 0 violations. The pre-push hook ran again on the push and also passed.
 - gen_readme.aln regeneration matches README.md byte for byte.
 - git diff of origin/main against HEAD limited to src/ is empty.

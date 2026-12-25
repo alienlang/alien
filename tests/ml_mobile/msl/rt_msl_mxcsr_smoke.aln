@@ -1,0 +1,246 @@
+;;; tests/ml_mobile/msl/rt_msl_mxcsr_smoke.aln -- Pure-Alien hardware-MXCSR MSL smoke test
+;;; (docs/ALIEN-ML-MOBILE-METAL-FTZ-ADDENDUM.md, Section 6.3).
+;;; Drives the minimal -frounding-math -fno-lto (+ -mfma) C++17 bridge in msl_mxcsr_bridge.cpp,
+;;; running verbatim MSL kernels on worker threads pinned to MXCSR = 0x9FC0 (FTZ+DAZ) and
+;;; 0x9F80 (FTZ only) and verifying raw uint32_t bit outputs under strict host MXCSR (0x1F80).
+
+(import rt_msl_common :as mc)
+
+(extern-c x-mx-avail "mx_available" () -> i32)
+(extern-c x-mx-set "mx_set_csr" ((v u32)) -> void)
+(extern-c x-mx-get "mx_get_csr" () -> u32)
+(extern-c x-mx-probe "mx_probe_math" ((mxcsr u32) (ctrl c-ptr) (in-u c-ptr) (out-u c-ptr) (pa c-ptr) (gx u32) (tx u32)) -> void)
+(extern-c x-mx-op "mx_dispatch_op" ((mxcsr u32) (kind u32) (slab c-ptr) (wb c-ptr) (aux c-ptr) (a c-ptr)
+                                     (gx u32) (gy u32) (tx u32)) -> void)
+(extern-c x-mx-sweep "mx_div_sqrt_worker" ((mxcsr u32) (di c-ptr) (do c-ptr) (nd u32) (si c-ptr) (so c-ptr) (ns u32)) -> void)
+(extern-c x-mx-div "mx_divergences" () -> u32)
+
+;; Populate 50,000 div operand pairs (indices 2..ndiv-1) using deterministic xorshift32.
+(def- fill-div-in ((di int) (i i64) (ndiv i64) (rng i64)) -> i64 !ffi
+  (if (fx>= i ndiv)
+    rng
+    (let* ((r1 (mc/xorshift32 rng))
+           (r2 (mc/xorshift32 r1))
+           (ua (if (fx= (fxand i 3) 0) (fxand r1 2164260863) r1))
+           (ub (if (fx= (fxand i 3) 0) (fxor 1056964608 (fxand r2 33554431)) r2)))
+      (ffi-write-i32 di (fx* (fx* i 2) 4) ua)
+      (ffi-write-i32 di (fx* (fx+ (fx* i 2) 1) 4) ub)
+      (fill-div-in di (fx+ i 1) ndiv r2))))
+
+;; Populate 131,072 sqrt test inputs (low subnormals, subnormal boundary, random).
+(def- fill-sq-in ((si int) (i i64) (nsqrt i64) (rng i64)) -> i64 !ffi
+  (cond
+    ((fx>= i nsqrt) rng)
+    ((fx< i 65536)
+     (progn
+       (ffi-write-i32 si (fx* i 4) (if (fx< i 32768) i (fx+ 8355840 (fx- i 32768))))
+       (fill-sq-in si (fx+ i 1) nsqrt rng)))
+    (t
+     (let ((nr (mc/xorshift32 rng)))
+       (ffi-write-i32 si (fx* i 4) nr)
+       (fill-sq-in si (fx+ i 1) nsqrt nr)))))
+
+;; Verify all 50,000 hardware-MXCSR division results against strict host binary32 division.
+(def- chk-div-out ((mxcsr i64) (di int) (do int) (i i64) (ndiv i64)) -> i64 (!io !ffi)
+  (if (fx>= i ndiv)
+    0
+    (let* ((ua (ffi-read-u32 di (fx* (fx* i 2) 4)))
+           (ub (ffi-read-u32 di (fx* (fx+ (fx* i 2) 1) 4)))
+           (rb (mc/c-div-strict ua ub))
+           (gb (ffi-read-u32 do (fx* i 4))))
+      (if (mc/div-bits-match? gb rb)
+        (chk-div-out mxcsr di do (fx+ i 1) ndiv)
+        (progn
+          (print-err (bytes-concat (list "[FAIL] hw mxcsr=0x" (mc/hex32 mxcsr) " div[" (str i) "] "
+                                         (mc/hex32 ua) "/" (mc/hex32 ub) " got " (mc/hex32 gb) " want " (mc/hex32 rb))))
+          1)))))
+
+;; Verify all 131,072 hardware-MXCSR sqrt results against strict ampk_sqrt_f32.
+(def- chk-sq-out ((mxcsr i64) (si int) (so int) (i i64) (nsqrt i64)) -> i64 (!io !ffi)
+  (if (fx>= i nsqrt)
+    0
+    (let* ((u (ffi-read-u32 si (fx* i 4)))
+           (want (mc/c-sqrt-f32 u))
+           (got (ffi-read-u32 so (fx* i 4))))
+      (if (fx= got want)
+        (chk-sq-out mxcsr si so (fx+ i 1) nsqrt)
+        (progn
+          (print-err (bytes-concat (list "[FAIL] hw mxcsr=0x" (mc/hex32 mxcsr) " sqrt[" (str i) "] "
+                                         (mc/hex32 u) " got " (mc/hex32 got) " want " (mc/hex32 want))))
+          1)))))
+
+;; Run 50,000 div + 131,072 sqrt sweep on an MXCSR-pinned worker thread and verify under strict host MXCSR.
+(def- run-hw-div-sqrt-sweep ((mxcsr i64)) -> i64 (!io !ffi)
+  (let* ((ndiv 50000)
+         (nsqrt 131072)
+         (di (mc/c-calloc (fx* (fx* 2 ndiv) 4)))
+         (do (mc/c-calloc (fx* ndiv 4)))
+         (si (mc/c-calloc (fx* nsqrt 4)))
+         (so (mc/c-calloc (fx* nsqrt 4)))
+         (rng0 (fxxor 3405691582 mxcsr)))
+    (ffi-write-i32 di 0 1)
+    (ffi-write-i32 di 4 1059760811)
+    (ffi-write-i32 di 8 1)
+    (ffi-write-i32 di 12 1065353217)
+    (let* ((r1 (fill-div-in di 2 ndiv rng0))
+           (_ (fill-sq-in si 0 nsqrt r1))
+           (_ (x-mx-sweep mxcsr di do ndiv si so nsqrt))
+           (rc (if (not (fx= (fxand (x-mx-get) 65472) 8064))
+                 (progn (print-err "[FAIL] host MXCSR mutated") 1)
+                 (let ((fd (chk-div-out mxcsr di do 0 ndiv)))
+                   (if (fx= fd 0) (chk-sq-out mxcsr si so 0 nsqrt) fd)))))
+      (mc/c-free di) (mc/c-free do) (mc/c-free si) (mc/c-free so)
+      rc)))
+
+;; Verify hardware mode 6 (5-tuple) and mode 7 (pure float round-trip) under mxcsr.
+(def- check-hw-probes ((mxcsr i64) (expect-daz bool)) -> i64 (!io !ffi)
+  (let* ((p5 (mc/c-calloc 96))
+         (ctrl (mc/c-calloc 64))
+         (ou (mc/c-calloc 48))
+         (pa (mc/c-calloc 32))
+         (rti (mc/c-calloc 128))
+         (rto (mc/c-calloc 128)))
+    (mc/c-probe-p5 p5)
+    (mc/c-memset ou 90 48)
+    (mc/set-probe-args pa (mc/k-probe-ftz-params) 24 0 0 0 0)
+    (x-mx-probe mxcsr ctrl p5 ou pa 1 32)
+    (let* ((o0 (ffi-read-u32 ou 0)) (o1 (ffi-read-u32 ou 4)) (o2 (ffi-read-u32 ou 8))
+           (o3 (ffi-read-u32 ou 12)) (o4 (ffi-read-u32 ou 16)) (o5 (ffi-read-u32 ou 20))
+           (o6 (ffi-read-u32 ou 24)) (o7 (ffi-read-u32 ou 28)) (o8 (ffi-read-u32 ou 32))
+           (o9 (ffi-read-u32 ou 36)) (o10 (ffi-read-u32 ou 40)) (o11 (ffi-read-u32 ou 44))
+           (ok6 (and (fx= o0 8388608) (fx= o1 8388608) (fx= o2 8388608)
+                     (fx= o3 2147483648) (fx= o4 2147483648)
+                     (fx= o5 0) (fx= o6 8388608)
+                     (fx= o7 (if expect-daz 0 1065353216))
+                     (fx= o8 (if expect-daz 8388608 8388609))
+                     (fx= o10 (if expect-daz 0 1)) (fx= o11 (if expect-daz 0 1))
+                     (or (not expect-daz) (fx= o9 2147483648)))))
+      (if (not ok6)
+        (progn (print-err (cat "[FAIL] hw mxcsr=0x" (cat (mc/hex32 mxcsr) " mode 6 mismatch")))
+               (mc/c-free p5) (mc/c-free ctrl) (mc/c-free ou) (mc/c-free pa) (mc/c-free rti) (mc/c-free rto) 1)
+        (progn
+          (ffi-write-i32 rti 0 1) (ffi-write-i32 rti 4 2147483649)
+          (ffi-write-i32 rti 8 4194304) (ffi-write-i32 rti 12 2155872255)
+          (ffi-write-i32 rti 16 2147483648) (ffi-write-i32 rti 20 0)
+          (mc/c-memset rto 90 128)
+          (mc/set-probe-args pa (mc/k-probe-float-rt) 6 0 0 0 0)
+          (x-mx-probe mxcsr ctrl rti rto pa 1 32)
+          (let ((ok7 (and (fx= (ffi-read-u32 rto 0) 1) (fx= (ffi-read-u32 rto 4) 2147483649)
+                          (fx= (ffi-read-u32 rto 8) 4194304) (fx= (ffi-read-u32 rto 12) 2155872255)
+                          (fx= (ffi-read-u32 rto 16) 2147483648) (fx= (ffi-read-u32 rto 20) 0))))
+            (mc/c-free p5) (mc/c-free ctrl) (mc/c-free ou) (mc/c-free pa) (mc/c-free rti) (mc/c-free rto)
+            (if ok7 0 (progn (print-err (cat "[FAIL] hw mxcsr=0x" (cat (mc/hex32 mxcsr) " float_rt mismatch"))) 1))))))))
+
+;; Fill 32-element constant u32 span at p+off.
+(def- fill-u32-const ((p int) (off i64) (val i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-i32 p (fx+ off (fx* i 4)) val)
+      (fill-u32-const p off val (fx+ i 1) n))))
+
+;; Fill fused-ROPE F16 KV_WRITE K/V and cos/sin inputs.
+(def- fill-fused-kv ((sb int) (wb int) (i i64)) -> i64 !ffi
+  (if (fx>= i 32)
+    0
+    (progn
+      (if (fx< i 16)
+        (progn
+          (ffi-write-f32 wb (fx+ 1536 (fx* i 4)) 0.8)
+          (ffi-write-f32 wb (fx+ 1792 (fx* i 4)) 0.6))
+        nil)
+      (ffi-write-f32 sb (fx+ 8192 (fx* i 4)) (if (not (fx= (fxand i 1) 0)) -0.5 0.75))
+      (ffi-write-i32 sb (fx+ 8448 (fx* i 4)) (if (fx= i 0) 2147483649 (f64->f32-bits 0.25)))
+      (fill-fused-kv sb wb (fx+ i 1)))))
+
+;; Verify all 16 rotated F16 K pairs written by fused-ROPE KV_WRITE.
+(def- chk-fused-k ((mxcsr i64) (sb int) (j i64)) -> i64 (!io !ffi)
+  (if (fx>= j 16)
+    0
+    (let* ((f0 (f32-bits->f64 (ffi-read-u32 sb (fx+ 8192 (fx* (fx* 2 j) 4)))))
+           (f1 (f32-bits->f64 (ffi-read-u32 sb (fx+ 8192 (fx* (fx+ (fx* 2 j) 1) 4)))))
+           (c8 (f32-bits->f64 (f64->f32-bits 0.8)))
+           (s6 (f32-bits->f64 (f64->f32-bits 0.6)))
+           (k0 (f64->f32-bits (f32-round (f64- (f32-round (f64* f0 c8)) (f32-round (f64* f1 s6))))))
+           (k1 (f64->f32-bits (f32-round (f64+ (f32-round (f64* f0 s6)) (f32-round (f64* f1 c8))))))
+           (g0 (ffi-read-u16 sb (fx+ 16384 (fx* j 4))))
+           (g1 (ffi-read-u16 sb (fx+ 16386 (fx* j 4)))))
+      (if (and (fx= g0 (mc/c-f32-to-f16 k0)) (fx= g1 (mc/c-f32-to-f16 k1)))
+        (chk-fused-k mxcsr sb (fx+ j 1))
+        (progn (print-err (cat "[FAIL] hw mxcsr=0x" (cat (mc/hex32 mxcsr) (cat " fused kv_write f16 K[" (cat (str j) "]"))))) 1)))))
+
+;; Run production ELEM MUL, HEAD_RMSNORM, ARGMAX, and fused KV_WRITE F16 checks under mxcsr.
+(def- check-hw-kernels ((mxcsr i64) (expect-daz bool)) -> i64 (!io !ffi)
+  (let* ((sb (mc/c-calloc 32768))
+         (wb (mc/c-calloc 2048))
+         (oa (mc/c-calloc 144)))
+    (ffi-write-i32 sb 256 2147483649)
+    (ffi-write-i32 sb 512 2122317824)
+    (mc/zero-op-args oa)
+    (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 16 512) (mc/oa-set-u64 oa 24 1024)
+    (mc/oa-set-u32 oa 80 16) (mc/oa-set-u32 oa 84 16) (mc/oa-set-u32 oa 88 16)
+    (mc/oa-set-u32 oa 92 (mc/k-op-mul)) (mc/oa-set-u32 oa 100 1) (mc/oa-set-u32 oa 108 1)
+    (x-mx-op mxcsr (mc/k-disp-elem) sb wb wb oa 1 1 32)
+    (let* ((want-mul (if expect-daz 2147483648 3019898880))
+           (got-mul (ffi-read-u32 sb 1024))
+           (f1 (if (fx= got-mul want-mul) 0
+                 (progn (print-err (cat "[FAIL] hw mxcsr=0x" (cat (mc/hex32 mxcsr) (cat " elem mul got " (mc/hex32 got-mul))))) 1)))
+           (_ (mc/c-memset sb 0 4096))
+           (_ (ffi-write-i32 sb 256 4194304))
+           (_ (fill-u32-const wb 0 1065353216 0 32))
+           (_ (mc/zero-op-args oa))
+           (_ (mc/oa-set-u64 oa 8 256)) (_ (mc/oa-set-u64 oa 24 1024))
+           (_ (mc/oa-set-u32 oa 80 128)) (_ (mc/oa-set-u32 oa 88 128))
+           (_ (mc/oa-set-u32 oa 92 (mc/k-op-head-rmsnorm))) (_ (mc/oa-set-u32 oa 100 1))
+           (_ (mc/oa-set-u32 oa 108 1)) (_ (mc/oa-set-u32 oa 112 1)) (_ (mc/oa-set-u32 oa 116 32))
+           (_ (mc/oa-set-f32-bits oa 729808896))
+           (_ (x-mx-op mxcsr (mc/k-disp-head-rmsnorm) sb wb wb oa 1 1 32))
+           (f2 (if (fx= (ffi-read-u32 sb 1024) 167772160) f1
+                 (progn (print-err (cat "[FAIL] hw mxcsr=0x" (cat (mc/hex32 mxcsr) " head_rmsnorm mismatch"))) (fx+ f1 1))))
+           (_ (mc/c-memset sb 0 64))
+           (_ (fill-u32-const sb 256 3212836864 0 64))
+           (_ (ffi-write-i32 sb 256 71362))
+           (_ (ffi-write-i32 sb (fx+ 256 (fx* 33 4)) 142724))
+           (_ (mc/zero-op-args oa))
+           (_ (mc/oa-set-u64 oa 8 256)) (_ (mc/oa-set-u32 oa 108 64))
+           (_ (x-mx-op mxcsr (mc/k-disp-argmax) sb wb wb oa 1 1 64))
+           (f3 (if (and (fx= (ffi-read-u32 sb 4) 33) (fx= (ffi-read-u32 sb 8) 142724)) f2
+                 (progn (print-err (cat "[FAIL] hw mxcsr=0x" (cat (mc/hex32 mxcsr) " argmax subnormal failed"))) (fx+ f2 1))))
+           (_ (mc/c-memset sb 0 64))
+           (_ (fill-fused-kv sb wb 0))
+           (_ (mc/zero-op-args oa))
+           (_ (mc/oa-set-u64 oa 8 8192)) (_ (mc/oa-set-u64 oa 16 8448))
+           (_ (mc/oa-set-u64 oa 32 1536)) (_ (mc/oa-set-u64 oa 48 1792))
+           (_ (mc/oa-set-u64 oa 56 16384)) (_ (mc/oa-set-u64 oa 64 64)) (_ (mc/oa-set-u64 oa 72 64))
+           (_ (mc/oa-set-u32 oa 80 128)) (_ (mc/oa-set-u32 oa 84 128))
+           (_ (mc/oa-set-u32 oa 92 (mc/k-op-kv-write))) (_ (mc/oa-set-u32 oa 96 (mc/k-opf-fused-rope)))
+           (_ (mc/oa-set-u32 oa 100 1)) (_ (mc/oa-set-u32 oa 108 1)) (_ (mc/oa-set-u32 oa 112 1))
+           (_ (mc/oa-set-u32 oa 116 32)) (_ (mc/oa-set-u32 oa 120 (mc/k-dt-f16)))
+           (_ (mc/oa-set-u32 oa 124 (mc/k-rope-normal))) (_ (mc/oa-set-u32 oa 128 64))
+           (_ (x-mx-op mxcsr (mc/k-disp-kv-write) sb wb wb oa 1 1 32))
+           (f4 (if (and (fx= (ffi-read-u32 sb 0) 0) (fx= (ffi-read-u16 sb 16448) 32768))
+                 (fx+ f3 (chk-fused-k mxcsr sb 0))
+                 (progn (print-err (cat "[FAIL] hw mxcsr=0x" (cat (mc/hex32 mxcsr) " fused kv_write f16 v0 mismatch"))) (fx+ f3 1)))))
+      (mc/c-free sb) (mc/c-free wb) (mc/c-free oa)
+      f4)))
+
+;; Run full hardware-MXCSR mode check (probes, kernels, and 50k div / 131k sqrt sweep).
+(def- run-hw-mode ((mxcsr i64) (expect-daz bool)) -> i64 (!io !ffi)
+  (let ((f0 (check-hw-probes mxcsr expect-daz)))
+    (if (not (fx= f0 0)) f0
+      (let ((f1 (check-hw-kernels mxcsr expect-daz)))
+        (if (not (fx= f1 0)) f1 (run-hw-div-sqrt-sweep mxcsr))))))
+
+;; Entrypoint: verify hardware MXCSR 0x9FC0 (FTZ+DAZ) and 0x9F80 (FTZ-only) modes on x86-64.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (if (fx= (x-mx-avail) 0)
+    (progn (print "[SKIP] metal mxcsr smoke: x86-64 SSE MXCSR unavailable on this architecture") 0)
+    (progn
+      (x-mx-set 8064)
+      (cond
+        ((not (fx= (run-hw-mode 40896 t) 0)) 1)
+        ((not (fx= (run-hw-mode 40832 nil) 0)) 1)
+        ((not (fx= (x-mx-div) 0)) (print-err "[FAIL] hw mxcsr barrier divergence") 1)
+        (t
+         (print "AMPK_MSL_MXCSR_SMOKE_PASSED (hw MXCSR 0x9FC0 FTZ+DAZ & 0x9F80 FTZ-only: 5-tuple+float_rt+div50k+sqrt131k+elem+head_rmsnorm+argmax+fused_kv)")
+         0)))))

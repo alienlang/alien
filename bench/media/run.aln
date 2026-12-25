@@ -1048,7 +1048,7 @@
          (_ (produce (list (arms-c plain) "enc-webp" raw "512" "512" "0" "1" cap-webp) (list cap-webp)))
          (normal (cstep (list (obins-oracle ob) "webp" (write-list (sh/path-join dir "fault_512.list") (list cap-webp)))))
          (_ (if (equal (rec-field normal "webp") "acc") nil (error "the cap fixture does not decode with the normal cap")))
-         (png (sh/path-join root "tests/data/media/png_ct2_bd8_plain.png"))
+         (png (sh/path-join root "tests/data/media/png_formats/png_ct2_bd8_plain.png"))
          (ztxt (sh/path-join dir "fault_ztxt.png"))
          (_ (produce (list fbin "mkztxt" png ztxt) (list ztxt)))
          (capline (fault-line "pngcap" (cstep (list fbin "pngcap" png))))

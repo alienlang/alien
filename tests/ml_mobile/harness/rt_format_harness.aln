@@ -1,0 +1,25 @@
+;;; tests/ml_mobile/harness/rt_format_harness.aln -- Native x86-64 / freestanding AArch64 CLI entrypoint
+;;; for Pure-Alien format & plan validator harness (tests/ml_mobile/harness/rt_format_core.aln).
+
+(import rt_format_core :as fc)
+
+(extern-c x-alloc-untyped "hx_alloc_untyped" ((bytes u64)) -> c-ptr)
+(extern-c x-plan-full "ampk_validate_plan_full"
+  ((plan c-ptr) (pllen u64) (mem c-ptr) (mlen u64) (ten c-ptr) (tlen u64) (pi c-ptr) (work c-ptr) (r1-ws u64)
+   (diag c-ptr)) -> i32)
+
+;; Native staging storage: only the 4 MiB workspace (slot 6) is not a guarded or CLI buffer.
+(def- slot-alloc ((slot i64) (bytes i64)) -> int !ffi (if (fx= slot 6) (x-alloc-untyped bytes) 0))
+
+;; LP64 ampk_validate_plan_full: size_t is u64.
+(def- plan-full ((plan int) (pllen i64) (mem int) (mlen i64) (ten int) (tlen i64) (pi int) (work int)
+                 (r1-ws i64) (diag int)) -> i64 !ffi
+  (x-plan-full plan pllen mem mlen ten tlen pi work r1-ws diag))
+
+;; Entry: format_harness FIXTURES [EXPECTED] | format_harness --canary lead|trail.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((argv (sys-argv))
+         (argc (len argv))
+         (a1 (if (fx>= argc 2) (at argv 1) ""))
+         (a2 (if (fx>= argc 3) (at argv 2) "")))
+    (fc/format-run-cli slot-alloc plan-full argc a1 a2)))

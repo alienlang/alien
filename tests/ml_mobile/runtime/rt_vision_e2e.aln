@@ -1,0 +1,441 @@
+;;; tests/ml_mobile/runtime/rt_vision_e2e.aln -- Pure-Alien hosted vision E2E & NaN-fault test binary.
+;;; Compiled via `build/alien --out-obj --strict-types --verify-ir -O2` and linked against libampk
+;;; plus the minimal white-box bridge (vision_harness.c) and optional `alloc_interpose.c`.
+;;; Replaces all hosted subcommands (`diff-ops`, `vision-e2e`, `vision-fault`).
+
+(import rt_ffi_common :as fc)
+(import rt_mini_diff :as md)
+(import rt_vision_diff :as vdiff)
+
+;; C API declarations mirrored from ext/ml_mobile/ampk.h and shared mlm_mini_env.h.
+(extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out-m c-ptr) (err c-ptr)) -> i32)
+(extern-c c-image-embed "ampk_image_embed" ((m c-ptr) (rgb c-ptr) (len u64) (w i32) (h i32) (stride i32) (out-e c-ptr) (out-d c-ptr) (err c-ptr)) -> i32)
+
+;; Read AMPK_M_IMAGE_SIZE (byte offset 96, pinned in vision_harness.c) from model META.
+(def- wb-vis-image-size ((m int)) -> i64 (!ffi) (md/model-meta32 m 96))
+
+;; Verify all n binary32 words in EMBEDDING_OUT are bitwise +0.0 (0x00000000).
+(def- emb-zero-loop ((eo int) (i i64) (n i64)) -> bool (!ffi)
+  (cond
+    ((fx>= i n) t)
+    ((fx= (ffi-read-u32 eo (fx* i 4)) 0) (emb-zero-loop eo (fx+ i 1) n))
+    (t nil)))
+
+;; Write binary32 1.0f (0x3F800000 = 1065353216) into all n words of EMBEDDING_OUT.
+(def- emb-poison-loop ((eo int) (i i64) (n i64)) -> i64 (!ffi)
+  (if (fx>= i n)
+    1
+    (progn
+      (ffi-write-i32 eo (fx* i 4) 1065353216)
+      (emb-poison-loop eo (fx+ i 1) n))))
+
+;; Return 1 iff EMBEDDING_OUT (role 5, count at META+100) is present, non-empty, and all bitwise zero (zero C/libc heap alloc).
+(def- wb-vis-emb-zero ((m int)) -> i64 (!ffi)
+  (let* ((eo (md/model-role m 5))
+         (sz (md/model-role-size m 5))
+         (n (md/model-meta32 m 100)))
+    (if (and (not (= eo 0)) (fx> n 0) (<= (* n 4) sz) (emb-zero-loop eo 0 n)) 1 0)))
+
+;; Poison every binary32 word of EMBEDDING_OUT (role 5, count at META+100) with 1.0f (zero C/libc heap alloc); returns 1 or 0.
+(def- wb-vis-emb-poison ((m int)) -> i64 (!ffi)
+  (let* ((eo (md/model-role m 5))
+         (sz (md/model-role-size m 5))
+         (n (md/model-meta32 m 100)))
+    (if (and (not (= eo 0)) (fx> n 0) (<= (* n 4) sz)) (emb-poison-loop eo 0 n) 0)))
+
+;; Return 1 when alloc_interpose is compiled into this binary, else 0.
+(def- wb-interpose-enabled () -> i64 (!ffi) (md/ip-enabled))
+
+;; Arm (on=1) or disarm (on=0) the hot-interval allocation interposer.
+(def- wb-interpose-arm ((on i64)) -> i64 (!ffi) (md/ip-arm on))
+
+;; Return total interposed hot-interval events and store per-kind counts in ca/cm/ct.
+(def- wb-interpose-total ((ca int) (cm int) (ct int)) -> int (!ffi) (md/ip-total ca cm ct))
+
+;; Mirrored from ext/ml_mobile/ampk.h and ext/ml_mobile/ampk_vision_abi.h (pinned in test_vision.aln & vision_harness.c).
+(def- k-ok () -> i64 0)
+(def- k-err-arg () -> i64 1)
+(def- k-err-unsup () -> i64 4)
+(def- k-err-nonfinite () -> i64 5)
+(def- k-weights-copy () -> i64 0)
+(def- k-max-edge () -> i64 4096)
+(def- k-max-stride () -> i64 1048576)
+
+;; Hexadecimal digit character for nibble 0..15.
+(def- hex-nib ((n i64)) -> str
+  (let ((d (fxand n 15)))
+    (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))))
+
+;; Format unsigned integer v as exactly n lowercase hex digits (big-endian).
+(def- hex-n ((v int) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (let* ((d (mod v 16))
+           (q (/ (- v d) 16)))
+      (hex-n q (fx- n 1) (cons (hex-nib d) acc)))))
+
+;; 16-hex-digit XXH64 of n contiguous native bytes at ptr matching C ampk_xxh64.
+(def- xxh-ptr-hex ((ptr int) (n i64)) -> str (!ffi)
+  (let* ((d (ffi-xxh64 ptr n 0))
+         (lo (mod d 4294967296))
+         (hi (mod (/ (- d lo) 4294967296) 4294967296)))
+    (cat (hex-n hi 8 nil) (hex-n lo 8 nil))))
+
+;; 64-bit word-wise FNV-1a over n float32 bit patterns at ptr: h = (h ^ w) * (2^40 + 435), matching C fnv_bits.
+(def- fnv-f32-loop ((ptr int) (i i64) (n i64) (hi i64) (lo i64)) -> str (!ffi)
+  (if (fx>= i n)
+    (cat (hex-n hi 8 nil) (hex-n lo 8 nil))
+    (let* ((w (ffi-read-u32 ptr (fx* i 4)))
+           (x (fxxor lo w))
+           (p (fx* x 435))
+           (lo1 (fxand p 4294967295))
+           (hi1 (fxand (fx+ (fx+ (fx* hi 435) (fxshl (fxand x 16777215) 8)) (fxshr p 32)) 4294967295)))
+      (fnv-f32-loop ptr (fx+ i 1) n hi1 lo1))))
+
+;; 16-hex-digit 64-bit FNV-1a over n float32 elements at ptr matching C fnv_bits (0xcbf29ce484222325).
+(def- fnv-f32 ((ptr int) (n i64)) -> str (!ffi)
+  (fnv-f32-loop ptr 0 n 3421674724 2216829733))
+
+;; Check exact byte equality of two native buffers of length n (4-byte word loop + byte tail).
+(def- mem-eq-loop ((a int) (b int) (i i64) (n i64)) -> bool (!ffi)
+  (cond
+    ((fx>= i n) t)
+    ((fx<= (fx+ i 4) n)
+     (if (fx= (ffi-read-u32 a i) (ffi-read-u32 b i))
+       (mem-eq-loop a b (fx+ i 4) n)
+       nil))
+    ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (mem-eq-loop a b (fx+ i 1) n))
+    (t nil)))
+
+;; Fill trailing stride padding bytes [x..end) of one RGB8 row with 0xEE.
+(def- rgb-pad-loop ((dst int) (off i64) (end i64)) -> i64 (!ffi)
+  (if (fx>= off end)
+    0
+    (progn
+      (ffi-write-u8 dst off 238)
+      (rgb-pad-loop dst (fx+ off 1) end))))
+
+;; Fill 0..3 trailing pixel bytes of one RGB8 row with the 32-bit LCG (s = s*1664525 + 1013904223) >> 24.
+(def- rgb-pix-1 ((dst int) (off i64) (end i64) (s i64)) -> i64 (!ffi)
+  (if (fx>= off end)
+    s
+    (let ((s1 (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295)))
+      (ffi-write-u8 dst off (fxshr s1 24))
+      (rgb-pix-1 dst (fx+ off 1) end s1))))
+
+;; Fill 4-byte aligned chunks of one RGB8 row using packed 32-bit LE writes (matches C det_rgb bit-exact).
+(def- rgb-pix-4 ((dst int) (off i64) (end4 i64) (s i64)) -> i64 (!ffi)
+  (if (fx>= off end4)
+    s
+    (let* ((s1 (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+           (s2 (fxand (fx+ (fx* s1 1664525) 1013904223) 4294967295))
+           (s3 (fxand (fx+ (fx* s2 1664525) 1013904223) 4294967295))
+           (s4 (fxand (fx+ (fx* s3 1664525) 1013904223) 4294967295))
+           (w (fxor (fxshr s1 24)
+                    (fxor (fxshl (fxshr s2 24) 8)
+                          (fxor (fxshl (fxshr s3 24) 16) (fxshl (fxshr s4 24) 24))))))
+      (ffi-write-i32 dst off w)
+      (rgb-pix-4 dst (fx+ off 4) end4 s4))))
+
+;; Fill h rows of deterministic RGB8 pixels with 0xEE row-stride padding matching C det_rgb.
+(def- rgb-rows-loop ((dst int) (y i64) (h i64) (w3 i64) (stride i64) (s i64)) -> i64 (!ffi)
+  (if (fx>= y h)
+    0
+    (let* ((row (fx* y stride))
+           (w4 (fxand w3 -4))
+           (s1 (rgb-pix-4 dst row (fx+ row w4) s))
+           (s2 (rgb-pix-1 dst (fx+ row w4) (fx+ row w3) s1)))
+      (rgb-pad-loop dst (fx+ row w3) (fx+ row stride))
+      (rgb-rows-loop dst (fx+ y 1) h w3 stride s2))))
+
+;; Deterministic RGB8 image generator (w x h, row stride >= 3*w, 0xEE padding).
+(def- fill-det-rgb ((dst int) (w i64) (h i64) (stride i64) (seed i64)) -> i64 (!ffi)
+  (rgb-rows-loop dst 0 h (fx* 3 w) stride seed))
+
+;; Parse a strictly positive decimal integer (rejecting empty, sign, or non-digits), returning 0 on error.
+(def- parse-pos-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57) (fx< acc 1000000))
+        (parse-pos-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        0))))
+
+;; Parse a positive thread count string; returns 0 on invalid input.
+(def- parse-pos-int ((s str)) -> i64
+  (if (fx= (len s) 0) 0 (parse-pos-loop s 0 (len s) 0)))
+
+;; Open a vision or comparison package via ampk_open_path with threads and 512 MiB ceiling (OOM-safe).
+(def- open-hosted ((path str) (threads i64) (out-m int)) -> i64 (!io !ffi)
+  (let* ((opts (fc/xalloc 64))
+         (err (fc/xalloc 16)))
+    (if (or (= opts 0) (= err 0))
+      (progn
+        (fc/xfree opts)
+        (fc/xfree err)
+        (print-err (cat "[FAIL] open " (cat path ": oom")))
+        -1)
+      (progn
+        (fc/write-open-opts opts (k-weights-copy) threads 536870912 1)
+        (let ((rc (c-open-path path opts out-m err)))
+          (if (not (fx= rc (k-ok)))
+            (print-err (cat "[FAIL] open " (cat path (cat " rc=" (cat (str rc) (cat ": " (fc/err-msg err)))))))
+            nil)
+          (fc/xfree opts)
+          (fc/xfree err)
+          rc)))))
+
+;; Test-image geometry parameters for set index k in 0..3: (w, h, pad, seed) with 0 meaning model image_size s.
+(def- img-w ((k i64) (s i64)) -> i64 (cond ((fx= k 0) 97) ((fx= k 1) s) ((fx= k 2) 5) (t 400)))
+(def- img-h ((k i64) (s i64)) -> i64 (cond ((fx= k 0) 61) ((fx= k 1) s) ((fx= k 2) 3) (t 7)))
+(def- img-pad ((k i64)) -> i64 (cond ((fx= k 0) 5) ((fx= k 1) 0) ((fx= k 2) 0) (t 2)))
+(def- img-seed ((k i64)) -> i64 (fx+ k 1))
+
+;; Embed all 4 test images into contiguous eb[0..tot), checking output pointers/dims; stores (dim0, tot, last-dim) in meta.
+(def- embed-set-loop ((m int) (s i64) (k i64) (img int) (eb int) (off i64) (meta int)
+                      (out-e int) (out-d int) (err int)) -> i64 (!ffi)
+  (if (fx>= k 4)
+    (progn
+      (ffi-write-i32 meta 4 off)
+      (k-ok))
+    (let* ((w (img-w k s))
+           (h (img-h k s))
+           (stride (fx+ (fx* 3 w) (img-pad k)))
+           (nbytes (fx* stride h)))
+      (if (fx> nbytes 65536)
+        (k-err-arg)
+        (progn
+          (fill-det-rgb img w h stride (img-seed k))
+          (ffi-write-ptr out-e 0 16)
+          (ffi-write-i32 out-d 0 -7)
+          (let* ((rc (c-image-embed m img nbytes w h stride out-e out-d err))
+                 (emb (ffi-read-ptr out-e 0))
+                 (dim (ffi-read-i32 out-d 0))
+                 (dbytes (fx* dim 4)))
+            (if (or (not (fx= rc (k-ok))) (= emb 0) (fx<= dim 0) (fx> dim 4096) (fx> (fx+ off dbytes) 65536))
+              (if (fx= rc (k-ok)) (k-err-arg) rc)
+              (progn
+                (fc/mem-copy (+ eb off) emb dbytes)
+                (if (fx= k 0) (ffi-write-i32 meta 0 dim) 0)
+                (ffi-write-i32 meta 8 dim)
+                (embed-set-loop m s (fx+ k 1) img eb (fx+ off dbytes) meta out-e out-d err)))))))))
+
+;; Run one precondition-rejection check: expects AMPK_ERR_ARG, untouched out-e/out-d sentinels, and intact embedding.
+(def- check-arg-case ((m int) (buf int) (len i64) (w i64) (h i64) (stride i64) (out-e int) (out-d int) (err int)
+                      (emb0 int) (snap int) (dbytes i64)) -> bool (!ffi)
+  (ffi-write-ptr out-e 0 16)
+  (ffi-write-i32 out-d 0 -7)
+  (let* ((rc (c-image-embed m buf len w h stride out-e out-d err))
+         (e1 (ffi-read-ptr out-e 0))
+         (d1 (ffi-read-i32 out-d 0)))
+    (and (fx= rc (k-err-arg)) (= e1 16) (fx= d1 -7) (mem-eq-loop emb0 snap 0 dbytes))))
+
+;; Verify null out-emb / null out-dim rejections leave the remaining sentinel and prior embedding intact.
+(def- check-null-outs ((m int) (img int) (buf-n i64) (w0 i64) (h0 i64) (str0 i64)
+                       (out-e int) (out-d int) (err int) (emb0 int) (snap int) (dbytes i64)) -> bool (!ffi)
+  (ffi-write-i32 out-d 0 -7)
+  (let* ((r-ne (c-image-embed m img buf-n w0 h0 str0 0 out-d err))
+         (d-ne (ffi-read-i32 out-d 0))
+         (ok-ne (and (fx= r-ne (k-err-arg)) (fx= d-ne -7) (mem-eq-loop emb0 snap 0 dbytes))))
+    (if (not ok-ne)
+      nil
+      (progn
+        (ffi-write-ptr out-e 0 16)
+        (let* ((r-nd (c-image-embed m img buf-n w0 h0 str0 out-e 0 err))
+               (e-nd (ffi-read-ptr out-e 0)))
+          (and (fx= r-nd (k-err-arg)) (= e-nd 16) (mem-eq-loop emb0 snap 0 dbytes)))))))
+
+;; Exercise all 12 Section 7.2 AMPK_ERR_ARG preconditions with sentinel + prior-embedding preservation checks.
+(def- check-arg-errors ((m int) (s i64) (img int) (snap int) (out-e int) (out-d int) (err int)) -> bool (!ffi)
+  (let* ((w0 97) (h0 61) (str0 (fx+ (fx* 3 w0) 5)) (buf-n (fx* str0 h0))
+         (edge-over (fx+ (k-max-edge) 1))
+         (stride-over (fx+ (k-max-stride) 1)))
+    (fill-det-rgb img w0 h0 str0 9)
+    (ffi-write-ptr out-e 0 0)
+    (ffi-write-i32 out-d 0 0)
+    (let* ((rc0 (c-image-embed m img buf-n w0 h0 str0 out-e out-d err))
+           (emb0 (ffi-read-ptr out-e 0))
+           (dim0 (ffi-read-i32 out-d 0))
+           (dbytes (fx* dim0 4)))
+      (if (or (not (fx= rc0 (k-ok))) (= emb0 0) (fx<= dim0 0) (fx> dbytes 16384))
+        nil
+        (progn
+          (fc/mem-copy snap emb0 dbytes)
+          (and (check-arg-case m 0 buf-n w0 h0 str0 out-e out-d err emb0 snap dbytes)
+               (check-arg-case m img buf-n 0 h0 str0 out-e out-d err emb0 snap dbytes)
+               (check-arg-case m img buf-n w0 0 str0 out-e out-d err emb0 snap dbytes)
+               (check-arg-case m img buf-n -1 h0 str0 out-e out-d err emb0 snap dbytes)
+               (check-arg-case m img buf-n w0 h0 (fx- (fx* 3 w0) 1) out-e out-d err emb0 snap dbytes)
+               (check-arg-case m img (fx- buf-n 6) w0 h0 str0 out-e out-d err emb0 snap dbytes)
+               (check-arg-case m img buf-n edge-over 1 (fx* 3 edge-over) out-e out-d err emb0 snap dbytes)
+               (check-arg-case m img buf-n 1 edge-over 3 out-e out-d err emb0 snap dbytes)
+               (check-arg-case m img buf-n 1 1 stride-over out-e out-d err emb0 snap dbytes)
+               (check-null-outs m img buf-n w0 h0 str0 out-e out-d err emb0 snap dbytes)
+               (check-arg-case 0 img buf-n w0 h0 str0 out-e out-d err emb0 snap dbytes)))))))
+
+;; Positive canary for alloc_interpose: when interposition is compiled in, 1 calloc + 1 free must be counted (>= 2).
+(def- check-interpose-canary ((ca int) (cm int) (ct int)) -> bool (!ffi)
+  (if (fx= (wb-interpose-enabled) 0)
+    t
+    (progn
+      (wb-interpose-arm 1)
+      (let ((p (fc/xalloc 32)))
+        (fc/xfree p)
+        (wb-interpose-arm 0)
+        (let* ((tot (wb-interpose-total ca cm ct))
+               (a (ffi-read-u64 ca 0)))
+          (and (not (= p 0)) (>= tot 2) (>= a 2)))))))
+
+;; Verify a non-vision package returns AMPK_ERR_UNSUPPORTED before checking arguments.
+(def- check-other-unsupported ((path str) (threads i64)) -> bool (!io !ffi)
+  (let* ((out-o (fc/xalloc 8))
+         (out-e (fc/xalloc 8))
+         (out-d (fc/xalloc 4))
+         (err (fc/xalloc 16)))
+    (if (or (= out-o 0) (= out-e 0) (= out-d 0) (= err 0))
+      (progn (fc/xfree out-o) (fc/xfree out-e) (fc/xfree out-d) (fc/xfree err) nil)
+      (let* ((rc-o (open-hosted path threads out-o))
+             (om (ffi-read-ptr out-o 0))
+             (ok (if (and (fx= rc-o (k-ok)) (not (= om 0)))
+                   (fx= (c-image-embed om 0 0 0 0 0 out-e out-d err) (k-err-unsup))
+                   nil)))
+        (fc/close-if-open out-o)
+        (fc/xfree out-o)
+        (fc/xfree out-e)
+        (fc/xfree out-d)
+        (fc/xfree err)
+        ok))))
+
+;; Embed one large image (w x h, explicit row stride, seed) and return its 16-hex FNV-1a, or "" on failure.
+(def- big-fnv ((m int) (w i64) (h i64) (stride i64) (seed i64)) -> str (!ffi)
+  (let* ((nbytes (fx* stride h))
+         (buf (fc/xalloc nbytes))
+         (out-e (fc/xalloc 8))
+         (out-d (fc/xalloc 4))
+         (err (fc/xalloc 16)))
+    (if (or (= buf 0) (= out-e 0) (= out-d 0) (= err 0))
+      (progn (fc/xfree buf) (fc/xfree out-e) (fc/xfree out-d) (fc/xfree err) "")
+      (progn
+        (fill-det-rgb buf w h stride seed)
+        (ffi-write-ptr out-e 0 0)
+        (ffi-write-i32 out-d 0 0)
+        (let* ((rc (c-image-embed m buf nbytes w h stride out-e out-d err))
+               (emb (ffi-read-ptr out-e 0))
+               (dim (ffi-read-i32 out-d 0))
+               (res (if (and (fx= rc (k-ok)) (not (= emb 0)) (fx> dim 0)) (fnv-f32 emb dim) "")))
+          (fc/xfree buf)
+          (fc/xfree out-e)
+          (fc/xfree out-d)
+          (fc/xfree err)
+          res)))))
+
+;; Execute `vision-e2e <pkg> <threads> [<non-vision-pkg>]`: statelessness, 12 ARG cases, zero-alloc hot check, large FNVs.
+(def- cmd-vision-e2e ((pkg str) (threads i64) (has-other bool) (other str)) -> i64 (!io !ffi)
+  (let* ((out-m (fc/xalloc 8)) (img (fc/xalloc 65536)) (eb1 (fc/xalloc 65536)) (eb2 (fc/xalloc 65536))
+         (snap (fc/xalloc 16384)) (meta1 (fc/xalloc 16)) (meta2 (fc/xalloc 16))
+         (out-e (fc/xalloc 8)) (out-d (fc/xalloc 4)) (err (fc/xalloc 16))
+         (ca (fc/xalloc 8)) (cm (fc/xalloc 8)) (ct (fc/xalloc 8))
+         (alloc-ok (and (not (= out-m 0)) (not (= img 0)) (not (= eb1 0)) (not (= eb2 0))
+                        (not (= snap 0)) (not (= meta1 0)) (not (= meta2 0))
+                        (not (= out-e 0)) (not (= out-d 0)) (not (= err 0))
+                        (not (= ca 0)) (not (= cm 0)) (not (= ct 0))))
+         (rc-open (if alloc-ok (open-hosted pkg threads out-m) -1))
+         (m (if (fx= rc-open (k-ok)) (ffi-read-ptr out-m 0) 0))
+         (ret
+          (if (or (not alloc-ok) (not (fx= rc-open (k-ok))) (= m 0))
+            1
+            (let* ((s (wb-vis-image-size m))
+                   (ip-on (not (fx= (wb-interpose-enabled) 0)))
+                   (can-ok (check-interpose-canary ca cm ct))
+                   (s-ok (fx> s 0))
+                   (_arm (wb-interpose-arm 1))
+                   (rc1 (if s-ok (embed-set-loop m s 0 img eb1 0 meta1 out-e out-d err) (k-err-arg)))
+                   (rc2 (if (fx= rc1 (k-ok)) (embed-set-loop m s 0 img eb2 0 meta2 out-e out-d err) rc1))
+                   (args-ok (and (fx= rc1 (k-ok)) (check-arg-errors m s img snap out-e out-d err)))
+                   (_dis (wb-interpose-arm 0))
+                   (hot (wb-interpose-total ca cm ct))
+                   (dim0 (ffi-read-i32 meta1 0))
+                   (tot1 (ffi-read-i32 meta1 4))
+                   (tot2 (ffi-read-i32 meta2 4))
+                   (dim-last (ffi-read-i32 meta1 8))
+                   (stateless (and s-ok (fx= rc1 (k-ok)) (fx= rc2 (k-ok)) (fx> tot1 0) (fx= tot1 tot2)
+                                   (mem-eq-loop eb1 eb2 0 tot1)))
+                   (oth-ok (if (and can-ok stateless args-ok)
+                             (if has-other (check-other-unsupported other threads) t)
+                             nil))
+                   (sig (if oth-ok (xxh-ptr-hex eb1 tot1) ""))
+                   (xa (if oth-ok (xxh-ptr-hex eb1 (fx* dim0 4)) ""))
+                   (fa (if oth-ok (fnv-f32 eb1 dim0) ""))
+                   (fe (if oth-ok (big-fnv m 2048 2048 6147 5) ""))
+                   (ff (if (and oth-ok (fx> (len fe) 0)) (big-fnv m (k-max-edge) (k-max-edge) (fx* 3 (k-max-edge)) 6) ""))
+                   (hot-str (if ip-on (str hot) "na")))
+              (cond
+                ((not can-ok) (progn (print-err "[FAIL] vision-e2e interposer canary did not trip") 1))
+                ((not stateless) (progn (print-err (cat "[FAIL] vision-e2e embed/stateless rc=" (cat (str rc1) (cat "/" (str rc2))))) 1))
+                ((not args-ok) (progn (print-err "[FAIL] vision-e2e argument error check") 1))
+                ((not oth-ok) (progn (print-err "[FAIL] vision-e2e non-vision package did not return UNSUPPORTED") 1))
+                ((or (fx= (len fe) 0) (fx= (len ff) 0)) (progn (print-err "[FAIL] vision-e2e big-input embed failed") 1))
+                (t (progn
+                     (print (bytes-concat (list "[PASS] vision-e2e sig=" sig " xa=" xa " fa=" fa
+                                                " dim=" (str dim-last) " hot_allocs=" hot-str
+                                                " fe=" fe " ff=" ff)))
+                     0)))))))
+    (if alloc-ok (fc/close-if-open out-m) 0)
+    (fc/xfree out-m) (fc/xfree img) (fc/xfree eb1) (fc/xfree eb2) (fc/xfree snap)
+    (fc/xfree meta1) (fc/xfree meta2) (fc/xfree out-e) (fc/xfree out-d) (fc/xfree err)
+    (fc/xfree ca) (fc/xfree cm) (fc/xfree ct)
+    ret))
+
+;; Run one NaN-weight NONFINITE check: poisons EMBEDDING_OUT, writes output sentinels, asserts NONFINITE + untouched sentinels + zeroed output.
+(def- check-fault-pass ((fm int) (img int) (out-e int) (out-d int) (err int)) -> bool (!ffi)
+  (if (or (= fm 0) (fx= (wb-vis-emb-poison fm) 0))
+    nil
+    (progn
+      (ffi-write-ptr out-e 0 16)
+      (ffi-write-i32 out-d 0 -7)
+      (let ((rc (c-image-embed fm img 3072 32 32 96 out-e out-d err))
+            (e1 (ffi-read-ptr out-e 0))
+            (d1 (ffi-read-i32 out-d 0)))
+        (and (fx= rc (k-err-nonfinite)) (= e1 16) (fx= d1 -7) (not (fx= (wb-vis-emb-zero fm) 0)))))))
+
+;; Execute `vision-fault <nan-pkg> <good-pkg>`: verifies poisoned EMBEDDING_OUT clears and sentinels stay intact on NONFINITE + good-model recovery.
+(def- cmd-vision-fault ((fault-pkg str) (good-pkg str)) -> i64 (!io !ffi)
+  (let* ((out-f (fc/xalloc 8)) (out-g (fc/xalloc 8)) (img (fc/xalloc 65536)) (eb (fc/xalloc 65536))
+         (meta (fc/xalloc 16)) (out-e (fc/xalloc 8)) (out-d (fc/xalloc 4)) (err (fc/xalloc 16))
+         (alloc-ok (and (not (= out-f 0)) (not (= out-g 0)) (not (= img 0)) (not (= eb 0))
+                        (not (= meta 0)) (not (= out-e 0)) (not (= out-d 0)) (not (= err 0))))
+         (rc-f (if alloc-ok (open-hosted fault-pkg 2 out-f) -1))
+         (fm (if (fx= rc-f (k-ok)) (ffi-read-ptr out-f 0) 0))
+         (_ (if (not (= fm 0)) (fill-det-rgb img 32 32 96 7) 0))
+         (ok-p1 (and alloc-ok (fx= rc-f (k-ok)) (check-fault-pass fm img out-e out-d err)))
+         (ok-f (and ok-p1 (check-fault-pass fm img out-e out-d err)))
+         (rc-g (if ok-f (open-hosted good-pkg 2 out-g) -1))
+         (gm (if (fx= rc-g (k-ok)) (ffi-read-ptr out-g 0) 0))
+         (gs (if (and ok-f (fx= rc-g (k-ok)) (not (= gm 0))) (wb-vis-image-size gm) 0))
+         (rc-e (if (fx> gs 0) (embed-set-loop gm gs 0 img eb 0 meta out-e out-d err) -1))
+         (ret (cond
+                ((not ok-f)
+                 (progn (print-err "[FAIL] vision-fault expected NONFINITE + untouched sentinels + zeroed EMBEDDING_OUT") 1))
+                ((not (fx= rc-e (k-ok)))
+                 (progn (print-err (cat "[FAIL] vision-fault good model failed rc=" (str rc-e))) 1))
+                (t (progn (print "[PASS] vision-fault: NaN weight -> NONFINITE, sentinels intact, poisoned EMBEDDING_OUT zeroed, subsequent embed ok") 0)))))
+    (if alloc-ok (progn (fc/close-if-open out-g) (fc/close-if-open out-f)) 0)
+    (fc/xfree out-f) (fc/xfree out-g) (fc/xfree img) (fc/xfree eb) (fc/xfree meta)
+    (fc/xfree out-e) (fc/xfree out-d) (fc/xfree err)
+    ret))
+
+;; Native binary entrypoint: `diff-ops <vectors.txt>`, `vision-e2e <pkg> <threads> [<other-pkg>]`, or `vision-fault <nan> <good>`.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (ac (len av)))
+    (cond
+      ((and (fx= ac 3) (equal (nth 1 av) "diff-ops"))
+       (vdiff/cmd-diff-ops (nth 2 av)))
+      ((and (or (fx= ac 4) (fx= ac 5)) (equal (nth 1 av) "vision-e2e"))
+       (let ((th (parse-pos-int (nth 3 av))))
+         (if (fx<= th 0)
+           (progn (print-err "usage: rt_vision_e2e vision-e2e <pkg> <threads> [<other-pkg>]") 2)
+           (cmd-vision-e2e (nth 2 av) th (fx= ac 5) (if (fx= ac 5) (nth 4 av) "")))))
+      ((and (fx= ac 4) (equal (nth 1 av) "vision-fault"))
+       (cmd-vision-fault (nth 2 av) (nth 3 av)))
+      (t (progn (print-err "usage: rt_vision_e2e diff-ops <vec> | vision-e2e <pkg> <threads> [<other>] | vision-fault <nan> <good>") 2)))))

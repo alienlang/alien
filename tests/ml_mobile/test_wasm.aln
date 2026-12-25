@@ -20,7 +20,7 @@
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "timing" (list "examples/ml_mobile/web/timing.html"))
-        (cons "driver" (list "tests/ml_mobile/wasm_protocol_shim.mjs"))
+        (cons "driver" (list "tests/ml_mobile/harness/wasm_protocol_shim.mjs"))
         (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
         (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
 

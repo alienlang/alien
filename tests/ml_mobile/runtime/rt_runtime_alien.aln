@@ -1,0 +1,617 @@
+;;; tests/ml_mobile/runtime/rt_runtime_alien.aln -- Native Alien FFI test harness retiring runtime_harness.c's
+;;; --e2e (synthetic/real-layout E2E bit-exact parity across path/fd/forward-reader, prefill/append/reset),
+;;; --evidence (worker kernel stack depth & Linux RssAnon+VmSwap memory evidence), and --ffi (handle-table
+;;; generation ABA, atomic prefill, sNaN FP-env invariance, error clearing, and 24-round concurrent race).
+;;; Compiled natively with --strict-types --caps ffi,io,fs-ro,actors and linked against ext/ml_mobile/*.o
+;;; or libampk.a by test_runtime.aln, test_packer_rt.aln, and tests/tooling/run_sanitizers_test.aln.
+
+(import rt_ffi_common :as fc)
+
+(extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c c-fgets "fgets" ((s c-ptr) (n i32) (fp c-ptr)) -> c-ptr)
+(extern-c c-pthread-self "pthread_self" () -> u64)
+(extern-c c-pthread-join "pthread_join" ((tid u64) (ret c-ptr)) -> i32)
+
+(extern-c c-verify-hash "ampk_verify_hash" ((rd c-ptr) (err c-ptr)) -> i32)
+(extern-c c-budget "ampk_budget" ((rd c-ptr) (opts c-ptr) (bi c-ptr) (err c-ptr)) -> i32)
+(extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c c-open-fd "ampk_open_fd" ((fd i32) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c c-open-reader "ampk_open_reader" ((rd c-ptr) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c c-token-bytes "ampk_token_bytes" ((m c-ptr) (tok i32) (out-p c-ptr) (out-len c-ptr)) -> i32)
+(extern-c c-prefill "ampk_prefill" ((m c-ptr) (toks c-ptr) (n i32) (err c-ptr)) -> i32)
+(extern-c c-append "ampk_append" ((m c-ptr) (tok i32) (err c-ptr)) -> i32)
+(extern-c c-decode "ampk_decode" ((m c-ptr) (s c-ptr) (out-tok c-ptr) (err c-ptr)) -> i32)
+(extern-c c-reset "ampk_reset" ((m c-ptr) (keep-pos i32) (err c-ptr)) -> i32)
+(extern-c c-logits "ampk_logits" ((m c-ptr) (out-vocab c-ptr)) -> c-ptr)
+(extern-c c-model-kv-hash "ampk_test_model_kv_hash" ((m c-ptr)) -> u64)
+(extern-c c-model-stack-bytes "ampk_test_model_stack_bytes" ((m c-ptr)) -> u32)
+(extern-c c-fenv-read "ampk_fenv_read" ((ctrl c-ptr) (stat c-ptr)) -> void)
+
+(extern-c c-ffi-open "ampk_ffi_open"
+  ((path c-ptr) (wmode u32) (max-ctx u32) (threads u32) (ceil u64) (no-avail u32)) -> i32)
+(extern-c c-ffi-close "ampk_ffi_close" ((h i32)) -> i32)
+(extern-c c-ffi-prefill-hex "ampk_ffi_prefill_hex" ((h i32) (hex c-ptr) (cnt i32)) -> i32)
+(extern-c c-ffi-append "ampk_ffi_append" ((h i32) (tok i32)) -> i32)
+(extern-c c-ffi-sample-bits "ampk_ffi_sample_bits"
+  ((h i32) (tb u32) (top-k i32) (tpb u32) (mpb u32) (rpb u32) (slo u32) (shi u32)) -> i32)
+(extern-c c-ffi-decode-bits "ampk_ffi_decode_bits"
+  ((h i32) (tb u32) (top-k i32) (tpb u32) (mpb u32) (rpb u32) (slo u32) (shi u32)) -> i32)
+(extern-c c-ffi-reset "ampk_ffi_reset" ((h i32) (keep-pos i32)) -> i32)
+(extern-c c-ffi-vocab "ampk_ffi_vocab" ((h i32)) -> i32)
+(extern-c c-ffi-logit-bits "ampk_ffi_logit_bits" ((h i32) (idx i32)) -> i64)
+(extern-c c-ffi-token-len "ampk_ffi_token_len" ((h i32) (tok i32)) -> i32)
+(extern-c c-ffi-token-byte "ampk_ffi_token_byte" ((h i32) (tok i32) (idx i32)) -> i32)
+(extern-c c-ffi-last-err "ampk_ffi_last_err" () -> i32)
+(extern-c c-ffi-last-err-len "ampk_ffi_last_err_len" () -> i32)
+
+;; Worker stack touch floor (mirrors AMPK_STACK_TOUCH_BYTES in ext/ml_mobile/ampk_rt_internal.h, checked by test_runtime.aln).
+(def- ampk-stack-touch-bytes () -> i64 16384)
+
+;; Single lowercase hex digit for 0..15.
+(def- hx ((n i64)) -> str
+  (sub "0123456789abcdef" n (fx+ n 1)))
+
+;; Format unsigned 32-bit integer as 8 lowercase hex characters.
+(def- hex8 ((u i64) (sh i64) (acc (list str))) -> str
+  (if (fx< sh 0)
+    (bytes-concat (reverse acc))
+    (hex8 u (fx- sh 4) (cons (hx (fxand (fxshr u sh) 15)) acc))))
+
+;; Format unsigned 64-bit int (fixnum or BigInt) as 16 lowercase hex characters.
+(def- hex64 ((d int)) -> str
+  (let* ((lo (mod d 4294967296))
+         (hi (mod (/ (- d lo) 4294967296) 4294967296)))
+    (cat (hex8 hi 28 nil) (hex8 lo 28 nil))))
+
+;; Parse strict non-negative ASCII decimal integer token (1..10 digits); returns (ok . val).
+(def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> (pair bool i64)
+  (if (fx>= i n)
+    (cons t acc)
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        (cons nil 0)))))
+
+;; Parse strict non-negative integer CLI argument within [lo, hi]; returns (ok . val).
+(def- parse-u32-arg ((s str) (lo i64) (hi i64)) -> (pair bool i64)
+  (let ((n (len s)))
+    (if (or (fx= n 0) (fx> n 10))
+      (cons nil 0)
+      (let ((r (parse-uint-loop s 0 n 0)))
+        (if (and (car r) (fx>= (cdr r) lo) (fx<= (cdr r) hi)) r (cons nil 0))))))
+
+;; Populate 48-byte ampk_sampling with deterministic E2E decode settings {0.7, 40, 0.9, 0.05, 1.15, 0x123456789ABCDEF0}.
+(def- write-e2e-sampling ((sp int)) -> i64 (!ffi)
+  (ffi-write-f64 sp 0 0.7)
+  (ffi-write-i32 sp 8 40)
+  (ffi-write-i32 sp 12 0)
+  (ffi-write-f64 sp 16 0.9)
+  (ffi-write-f64 sp 24 0.05)
+  (ffi-write-f64 sp 32 1.15)
+  (ffi-write-i32 sp 40 2596069104)
+  (ffi-write-i32 sp 44 305419896)
+  0)
+
+;; Fill 68 deterministic E2E prompt tokens: (i * 17 + 3) % 256.
+(def- fill-e2e-toks ((buf int) (i i64) (n i64)) -> i64 (!ffi)
+  (if (fx>= i n)
+    0
+    (progn (ffi-write-i32 buf (fx* i 4) (fxmod (fx+ (fx* i 17) 3) 256)) (fill-e2e-toks buf (fx+ i 1) n))))
+
+;; Open model via "path", "fd" (non-blocking open), or "reader"; returns ampk_open_* status code.
+(def- open-via-mode ((pkg str) (via str) (opts int) (rd int) (sc int) (out-m int) (err int)) -> i64 (!ffi)
+  (cond
+    ((equal via "path") (c-open-path pkg opts out-m err))
+    ((equal via "fd")
+     (let ((fd (fc/fd-open pkg (fc/o-rdonly-nonblock))))
+       (if (fx< fd 0)
+         2
+         (let ((rc (c-open-fd fd opts out-m err)))
+           (fc/fd-close fd)
+           rc))))
+    (t (progn (ffi-write-u64 sc 16 0) (c-open-reader rd opts out-m err)))))
+
+;; Run n sequential ampk_append calls using tokens stored at toks[0..n); returns 0 on pass or 1 on error.
+(def- append-toks-loop ((m int) (toks int) (i i64) (n i64) (err int)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (let ((rc (c-append m (ffi-read-i32 toks (fx* i 4)) err)))
+      (if (not (fx= rc 0))
+        (progn (print-err (cat "[FAIL] append " (cat (str i) (cat " failed: " (str rc))))) 1)
+        (append-toks-loop m toks (fx+ i 1) n err)))))
+
+;; Decode 3 tokens into dec-out[0..3); returns 0 on pass or 1 on error.
+(def- decode3-into ((m int) (sp int) (dec-out int) (i i64) (err int)) -> i64 (!io !ffi)
+  (if (fx>= i 3)
+    0
+    (let ((rc (c-decode m sp (ffi-ptr-add dec-out (fx* i 4)) err)))
+      (if (not (fx= rc 0))
+        (progn (print-err (cat "[FAIL] decode " (cat (str i) (cat " failed: " (str rc))))) 1)
+        (decode3-into m sp dec-out (fx+ i 1) err)))))
+
+;; Decode 3 tokens and verify exact match with expected dec-out[0..3); returns 0 on pass or 1 on mismatch.
+(def- decode3-verify ((m int) (sp int) (dec-out int) (tmp int) (i i64) (err int)) -> i64 (!io !ffi)
+  (if (fx>= i 3)
+    0
+    (let* ((_ (ffi-write-i32 tmp 0 -1))
+           (rc (c-decode m sp tmp err))
+           (dt (ffi-read-i32 tmp 0))
+           (want (ffi-read-i32 dec-out (fx* i 4))))
+      (if (or (not (fx= rc 0)) (not (fx= dt want)))
+        (progn
+          (print-err (cat "[FAIL] post-reset decode "
+                          (cat (str i) (cat " mismatch (" (cat (str dt) (cat " vs " (cat (str want) ")")))))))
+          1)
+        (decode3-verify m sp dec-out tmp (fx+ i 1) err)))))
+
+;; Validate ampk_logits pointer and exact out_vocab == want-vocab BEFORE hashing want-vocab*4 bytes via XXH64.
+(def- logits-hash-checked ((m int) (v-p int) (want-vocab i64)) -> (pair bool int) (!ffi)
+  (ffi-write-i32 v-p 0 0)
+  (let* ((lg (c-logits m v-p))
+         (v (ffi-read-i32 v-p 0)))
+    (if (and (not (= lg 0)) (fx> want-vocab 0) (fx= v want-vocab))
+      (cons t (ffi-xxh64 lg (fx* want-vocab 4) 0))
+      (cons nil 0))))
+
+;; Verify token_bytes(65) == "A", prefill(68), decode(3), reset(0)+68*append, reset(60)+prefill(8), post-reset decode(3).
+(def- check-e2e-model ((m int) (want-vocab i64) (via str) (threads i64) (wmode i64) (toks int) (sp int)
+                       (dec-out int) (tmp int) (err int)) -> i64 (!io !ffi)
+  (let* ((tb-p (fc/xalloc 8))
+         (tb-n (fc/xalloc 8))
+         (v-p (fc/xalloc 4))
+         (tb-ok (and (not (= tb-p 0)) (not (= tb-n 0)) (not (= v-p 0))
+                     (fx= (c-token-bytes m 65 tb-p tb-n) 0)
+                     (= (ffi-read-u64 tb-n 0) 1)
+                     (let ((tp (ffi-read-ptr tb-p 0)))
+                       (and (not (= tp 0)) (fx= (ffi-read-u8 tp 0) 65)))))
+         (res
+           (cond
+             ((not tb-ok) (progn (print-err "[FAIL] ampk_token_bytes(65) failed") 1))
+             ((not (fx= (c-prefill m toks 68 err) 0))
+              (progn (print-err (cat "[FAIL] prefill(68) failed: " (fc/err-msg err))) 1))
+             (t (let ((hp (logits-hash-checked m v-p want-vocab)))
+                  (if (not (car hp))
+                    (progn (print-err "[FAIL] ampk_logits failed or vocab mismatch") 1)
+                    (let ((h-pre (cdr hp))
+                          (kv-pre (c-model-kv-hash m)))
+                      (if (not (fx= (decode3-into m sp dec-out 0 err) 0))
+                        1
+                        (let ((hd (logits-hash-checked m v-p want-vocab)))
+                          (cond
+                            ((not (car hd)) (progn (print-err "[FAIL] post-decode logits invalid") 1))
+                            ((not (fx= (c-reset m 0 err) 0)) (progn (print-err "[FAIL] reset(0) failed") 1))
+                            ((not (fx= (append-toks-loop m toks 0 68 err) 0)) 1)
+                            (t (let ((ha (logits-hash-checked m v-p want-vocab))
+                                     (kv-app (c-model-kv-hash m)))
+                                 (cond
+                                   ((or (not (car ha)) (not (= h-pre (cdr ha))) (not (= kv-pre kv-app)))
+                                    (progn (print-err "[FAIL] prefill(68) != 68*append") 1))
+                                   ((not (fx= (c-reset m 60 err) 0)) (progn (print-err "[FAIL] reset(60) failed") 1))
+                                   ((or (not (= (c-logits m v-p) 0)) (not (fx= (ffi-read-i32 v-p 0) 0)))
+                                    (progn (print-err "[FAIL] logits non-NULL in NO_LOGITS") 1))
+                                   ((not (fx= (c-prefill m (ffi-ptr-add toks 240) 8 err) 0))
+                                    (progn (print-err "[FAIL] reset(60)+prefill(8) failed") 1))
+                                   (t (let ((hr (logits-hash-checked m v-p want-vocab))
+                                            (kv-res (c-model-kv-hash m)))
+                                        (cond
+                                          ((or (not (car hr)) (not (= (cdr hr) h-pre)) (not (= kv-res kv-pre)))
+                                           (progn (print-err "[FAIL] reset(60)+prefill(8) != prefill(68)") 1))
+                                          ((not (fx= (decode3-verify m sp dec-out tmp 0 err) 0)) 1)
+                                          (t (let ((hd2 (logits-hash-checked m v-p want-vocab)))
+                                               (if (or (not (car hd2)) (not (= (cdr hd2) (cdr hd))))
+                                                 (progn (print-err "[FAIL] post-reset logits mismatch") 1)
+                                                 (let ((st-u (c-model-stack-bytes m))
+                                                       (d0 (ffi-read-i32 dec-out 0))
+                                                       (d1 (ffi-read-i32 dec-out 4))
+                                                       (d2 (ffi-read-i32 dec-out 8)))
+                                                   (print (cat "[PASS] e2e " via " t=" (str threads) " w=" (str wmode)
+                                                               " hash=" (hex64 h-pre) " kv=" (hex64 kv-pre) " dec="
+                                                               (str d0) "," (str d1) "," (str d2) " after="
+                                                               (hex64 (cdr hd)) " stack=" (str st-u)))
+                                                   0))))))))))))))))))))
+    (fc/xfree v-p)
+    (fc/xfree tb-n)
+    (fc/xfree tb-p)
+    res))
+
+;; --e2e mode: verify forward-only XXH64 hash, AMPK_M_VOCAB parity, and prefill/append/reset/decode parity.
+(def- run-e2e ((pkg str) (threads i64) (wmode i64) (via str)) -> i64 (!io !fs-ro !ffi)
+  (let ((sf (fc/slurp-file pkg)))
+    (if (= (car sf) 0)
+      (progn (print-err (cat "[FAIL] cannot read " pkg)) 1)
+      (let* ((raw (car sf))
+             (fsz (cdr sf))
+             (sc (fc/xalloc 32))
+             (rd (fc/xalloc 32))
+             (opts (fc/xalloc 64))
+             (out-m (fc/xalloc 8))
+             (err (fc/xalloc 16))
+             (toks (fc/xalloc 272))
+             (sp (fc/xalloc 48))
+             (dec-out (fc/xalloc 12))
+             (tmp (fc/xalloc 4))
+             (ok-alloc (and (not (= sc 0)) (not (= rd 0)) (not (= opts 0)) (not (= out-m 0))
+                            (not (= err 0)) (not (= toks 0)) (not (= sp 0)) (not (= dec-out 0)) (not (= tmp 0))))
+             (rc
+               (if (not ok-alloc)
+                 (progn (print-err "[FAIL] e2e OOM") 1)
+                 (progn
+                   (fc/init-seq-reader sc rd raw fsz)
+                   (if (not (fx= (c-verify-hash rd err) 0))
+                     (progn (print-err (cat "[FAIL] ampk_verify_hash failed: " (fc/err-msg err))) 1)
+                     ;; AMPK_META_OFFSET(640) + AMPK_M_VOCAB(64) = 704 (validated >= 1152 by ampk_verify_hash).
+                     (let ((want-vocab (if (fx>= fsz 708) (ffi-read-u32 raw 704) 0)))
+                       (fc/write-open-opts opts wmode threads 268435456 1)
+                       (let* ((orc (open-via-mode pkg via opts rd sc out-m err))
+                              (m (ffi-read-ptr out-m 0)))
+                         (if (or (not (fx= orc 0)) (= m 0))
+                           (progn (fc/close-if-open out-m)
+                                  (print-err (cat "[FAIL] open (" (cat via (cat ") failed: " (fc/err-msg err))))) 1)
+                           (progn
+                             (fill-e2e-toks toks 0 68)
+                             (write-e2e-sampling sp)
+                             (let ((r (check-e2e-model m want-vocab via threads wmode toks sp dec-out tmp err)))
+                               (fc/close-model m)
+                               r))))))))))
+        (fc/xfree tmp)
+        (fc/xfree dec-out)
+        (fc/xfree sp)
+        (fc/xfree toks)
+        (fc/xfree err)
+        (fc/xfree out-m)
+        (fc/xfree opts)
+        (fc/xfree rd)
+        (fc/xfree sc)
+        (fc/xfree raw)
+        rc))))
+
+;; Check whether buf[0..n) starts with ASCII key bytes without allocating Alien strings.
+(def- buf-match-key ((buf int) (n i64) (key str) (j i64) (klen i64)) -> bool (!ffi)
+  (cond
+    ((fx>= j klen) t)
+    ((fx>= j n) nil)
+    ((not (fx= (ffi-read-u8 buf j) (byte key j))) nil)
+    (t (buf-match-key buf n key (fx+ j 1) klen))))
+
+;; Compute NUL-terminated length of fgets buffer within [0, cap).
+(def- buf-cstr-len ((buf int) (i i64) (cap i64)) -> i64 (!ffi)
+  (if (or (fx>= i cap) (fx= (ffi-read-u8 buf i) 0)) i (buf-cstr-len buf (fx+ i 1) cap)))
+
+;; Advance past spaces/tabs in foreign line buffer buf[i..n).
+(def- buf-skip-sp ((buf int) (i i64) (n i64)) -> i64 (!ffi)
+  (if (and (fx< i n) (let ((c (ffi-read-u8 buf i))) (or (fx= c 32) (fx= c 9))))
+    (buf-skip-sp buf (fx+ i 1) n)
+    i))
+
+;; Parse complete decimal kB integer at buf[i..n) with 61-bit fixnum headroom (<= 5e13 kB) -> bytes, or -1.
+(def- buf-parse-kb ((buf int) (i i64) (n i64) (acc i64) (any-d bool) (complete-line bool)) -> i64 (!ffi)
+  (cond
+    ((fx< i n)
+     (let ((c (ffi-read-u8 buf i)))
+       (cond
+         ((and (fx>= c 48) (fx<= c 57))
+          (if (fx> acc 50000000000000)
+            -1
+            (buf-parse-kb buf (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t complete-line)))
+         ((and any-d (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))) (fx* acc 1024))
+         (t -1))))
+    ((and any-d complete-line) (fx* acc 1024))
+    (t -1)))
+
+;; Discard trailing chunks of an overlong /proc/self/status line (> 511 B) until LF or EOF.
+(def- drain-rest-of-line ((sbuf int) (fp int)) -> i64 (!ffi)
+  (if (= (c-fgets sbuf 512 fp) 0)
+    0
+    (let ((n (buf-cstr-len sbuf 0 512)))
+      (if (or (fx= n 0) (fx= (ffi-read-u8 sbuf (fx- n 1)) 10)) 0 (drain-rest-of-line sbuf fp)))))
+
+;; Stream /proc/self/status line-by-line into preallocated 512 B sbuf (zero GC allocation) until RssAnon+VmSwap found.
+(def- scan-status-lines ((sbuf int) (fp int) (ra i64) (vs i64)) -> i64 (!ffi)
+  (cond
+    ((and (fx>= ra 0) (fx>= vs 0)) (fx+ ra vs))
+    ((= (c-fgets sbuf 512 fp) 0) -1)
+    (t (let* ((n (buf-cstr-len sbuf 0 512))
+              (ended (and (fx> n 0) (fx= (ffi-read-u8 sbuf (fx- n 1)) 10)))
+              (ra2 (if (and (fx< ra 0) (buf-match-key sbuf n "RssAnon:" 0 8))
+                     (buf-parse-kb sbuf (buf-skip-sp sbuf 8 n) n 0 nil ended)
+                     ra))
+              (vs2 (if (and (fx< vs 0) (buf-match-key sbuf n "VmSwap:" 0 7))
+                     (buf-parse-kb sbuf (buf-skip-sp sbuf 7 n) n 0 nil ended)
+                     vs)))
+         (if (not ended) (drain-rest-of-line sbuf fp) 0)
+         (scan-status-lines sbuf fp ra2 vs2)))))
+
+;; Read Linux /proc/self/status RssAnon + VmSwap in bytes via streaming fgets (zero GC allocation); returns -1 on error.
+(def- read-proc-anon-swap ((sbuf int)) -> i64 (!ffi)
+  (let ((fp (c-fopen "/proc/self/status" "rb")))
+    (if (= fp 0)
+      -1
+      (let ((tot (scan-status-lines sbuf fp -1 -1)))
+        (fc/fclose-fp fp)
+        tot))))
+
+;; Fill ch tokens starting at done into toks[0..ch) for --evidence prefill loop.
+(def- fill-ev-chunk ((toks int) (done i64) (i i64) (ch i64)) -> i64 (!ffi)
+  (if (fx>= i ch)
+    0
+    (progn (ffi-write-i32 toks (fx* i 4) (fxmod (fx+ done i) 256)) (fill-ev-chunk toks done (fx+ i 1) ch))))
+
+;; Prefill full eff_ctx in chunks of 8, sampling RssAnon+VmSwap after each chunk; returns -1 on prefill err, -2 on /proc err.
+(def- ev-prefill-loop ((m int) (toks int) (err int) (sbuf int) (has-proc bool) (done i64)
+                       (eff-ctx i64) (peak i64)) -> i64 (!ffi)
+  (if (fx>= done eff-ctx)
+    peak
+    (let* ((rem (fx- eff-ctx done))
+           (ch (if (fx< rem 8) rem 8)))
+      (fill-ev-chunk toks done 0 ch)
+      (cond
+        ((not (fx= (c-prefill m toks ch err) 0)) -1)
+        ((not has-proc)
+         (ev-prefill-loop m toks err sbuf nil (fx+ done 8) eff-ctx peak))
+        (t
+         (let ((cur (read-proc-anon-swap sbuf)))
+           (if (fx< cur 0)
+             -2
+             (ev-prefill-loop m toks err sbuf t (fx+ done 8) eff-ctx (if (fx> cur peak) cur peak)))))))))
+
+;; --evidence mode: verify worker kernel stack depth < AMPK_STACK_TOUCH_BYTES and Linux RssAnon+VmSwap delta vs B.
+(def- run-evidence ((pkg str)) -> i64 (!io !fs-ro !ffi)
+  (let* ((sbuf (fc/xalloc 512))
+         (sc (fc/xalloc 32))
+         (rd (fc/xalloc 32))
+         (opts (fc/xalloc 64))
+         (bi (fc/xalloc 88))
+         (out-m (fc/xalloc 8))
+         (err (fc/xalloc 16))
+         (toks (fc/xalloc 32))
+         (ok-alloc (and (not (= sbuf 0)) (not (= sc 0)) (not (= rd 0)) (not (= opts 0))
+                        (not (= bi 0)) (not (= out-m 0)) (not (= err 0)) (not (= toks 0))))
+         (pre-anon (if ok-alloc (read-proc-anon-swap sbuf) -1))
+         (has-proc (fx>= pre-anon 0))
+         (sf (if ok-alloc (fc/slurp-file pkg) (cons 0 -1)))
+         (touch (ampk-stack-touch-bytes))
+         (rc
+           (cond
+             ((not ok-alloc) (progn (print-err "[FAIL] evidence OOM") 1))
+             ((= (car sf) 0) (progn (print-err (cat "[FAIL] cannot read " pkg)) 1))
+             (t (let ((raw (car sf))
+                      (fsz (cdr sf)))
+                  (fc/init-seq-reader sc rd raw fsz)
+                  (fc/write-open-opts opts 0 4 0 0)
+                  (let ((brc (c-budget rd opts bi err)))
+                    (fc/xfree raw)
+                    (if (not (fx= brc 0))
+                      (progn (print-err (cat "[FAIL] ampk_budget failed: " (fc/err-msg err))) 1)
+                      (let ((tot-b (ffi-read-u64 bi 0))
+                            (ws-b (ffi-read-u64 bi 48))
+                            (eff-ctx (ffi-read-u32 bi 64)))
+                        (fc/write-open-opts opts 0 4 tot-b 1)
+                        (let* ((orc (c-open-path pkg opts out-m err))
+                               (m (ffi-read-ptr out-m 0)))
+                          (if (or (not (fx= orc 0)) (= m 0))
+                            (progn (fc/close-if-open out-m)
+                                   (print-err (cat "[FAIL] evidence open failed: " (fc/err-msg err))) 1)
+                            (let ((peak (ev-prefill-loop m toks err sbuf has-proc 0 eff-ctx (if has-proc pre-anon 0)))
+                                  (stack-u (c-model-stack-bytes m)))
+                              (fc/close-model m)
+                              (cond
+                                ((fx= peak -1) (progn (print-err "[FAIL] evidence prefill failed") 1))
+                                ((fx= peak -2) (progn (print-err "[FAIL] evidence /proc/self/status sample read failed") 1))
+                                ((or (fx= stack-u 0) (fx>= stack-u touch))
+                                 (progn (print-err (cat "[FAIL] deepest worker kernel stack "
+                                                        (cat (str stack-u) (cat " outside (0, " (cat (str touch) ")"))))) 1))
+                                ((not has-proc)
+                                 (print (cat "[SKIP] Linux RssAnon+VmSwap evidence: /proc/self/status unavailable (worker kernel stack="
+                                             (cat (str stack-u) (cat " B < touched=" (cat (str touch) " B)")))))
+                                 0)
+                                (t (let ((delta (if (fx> peak pre-anon) (fx- peak pre-anon) 0)))
+                                     (print (cat "[PASS] stack-and-memory evidence: worker_kernel_stack="
+                                                 (cat (str stack-u) (cat " B < touched=" (cat (str touch) (cat " B (budget="
+                                                 (cat (str ws-b) (cat " B); full eff_ctx=" (cat (str eff-ctx)
+                                                 (cat " ceiling=B Linux RssAnon+VmSwap delta=" (cat (str delta)
+                                                 (cat " B vs B=" (cat (str tot-b) " B")))))))))))))
+                                     0))))))))))))))
+    (fc/xfree toks)
+    (fc/xfree err)
+    (fc/xfree out-m)
+    (fc/xfree bi)
+    (fc/xfree opts)
+    (fc/xfree rd)
+    (fc/xfree sc)
+    (fc/xfree sbuf)
+    rc))
+
+;; Concurrently race ampk_ffi_close on hr; returns 1 when close succeeded (rc=0) or 0 when stop ping arrived first.
+(def- ffi-race-closer-loop ((hr i64)) -> i64 (!ffi !actors)
+  (cond
+    ((fx= (c-ffi-close hr) 0) 1)
+    ((not (null (recv-timeout 0))) 0)
+    (t (ffi-race-closer-loop hr))))
+
+;; Persistent worker loop handling all 24 race rounds; ignores stale 0 stop tokens and exits cleanly on < 0.
+(def- ffi-race-worker-loop ((parent (pid i64))) -> i64 (!ffi !actors)
+  (let ((msg (recv)))
+    (cond
+      ((fx< msg 0) (progn (send parent 99) 0))
+      ((fx= msg 0) (ffi-race-worker-loop parent))
+      (t (progn (send parent (ffi-race-closer-loop msg)) (ffi-race-worker-loop parent))))))
+
+;; Persistent worker actor entry: report pthread_self() once so Linux parent can pthread_join before exit.
+(def- ffi-race-worker ((parent (pid i64))) -> i64 (!ffi !actors)
+  (send parent (c-pthread-self))
+  (ffi-race-worker-loop parent))
+
+;; Run up to 4 ampk_ffi_append calls while worker races ampk_ffi_close on hr.
+(def- run-ffi-appends ((hr i64) (k i64)) -> i64 (!ffi)
+  (if (or (fx>= k 4) (fx< (c-ffi-append hr (fx+ k 1)) 0))
+    0
+    (run-ffi-appends hr (fx+ k 1))))
+
+;; Open via ampk_ffi_open using an exact-size NUL-terminated libc buffer for pkg.
+(def- ffi-open-str ((pkg str) (wmode i64) (max-ctx i64) (threads i64) (ceil i64) (no-avail i64)) -> i64 (!ffi)
+  (let ((p (fc/xalloc-cstr pkg)))
+    (if (= p 0)
+      -3
+      (let ((h (c-ffi-open p wmode max-ctx threads ceil no-avail)))
+        (fc/xfree p)
+        h))))
+
+;; Call ampk_ffi_prefill_hex with an exact-size NUL-terminated libc buffer so ASan/Valgrind guard short/bad hex strings.
+(def- ffi-prefill-hex-str ((h i64) (hex str) (cnt i64)) -> i64 (!ffi)
+  (let ((p (fc/xalloc-cstr hex)))
+    (if (= p 0)
+      -3
+      (let ((rc (c-ffi-prefill-hex h p cnt)))
+        (fc/xfree p)
+        rc))))
+
+;; Execute 24 race rounds on a single persistent worker actor with bounded waits and confirmed handle close.
+(def- run-ffi-race-loop ((pkg str) (r i64) (w (pid i64))) -> i64 (!io !ffi !actors)
+  (if (fx>= r 24)
+    0
+    (let ((hr (ffi-open-str pkg 0 0 1 268435456 1)))
+      (if (fx<= hr 0)
+        (progn (print-err (cat "[FAIL] ffi race open " (cat (str r) (cat " failed (" (cat (str hr) ")"))))) 1)
+        (progn
+          (send w hr)
+          (run-ffi-appends hr 0)
+          (send w 0)
+          (let ((ack (recv-timeout 30000)))
+            (cond
+              ((null ack)
+               (c-ffi-close hr)
+               (print-err (cat "[FAIL] ffi race worker timed out on round " (str r)))
+               1)
+              ((= (cdr ack) 1) (run-ffi-race-loop pkg (fx+ r 1) w))
+              ((not (fx= (c-ffi-close hr) 0))
+               (print-err (cat "[FAIL] ffi race cleanup close failed on round " (str r)))
+               1)
+              (t (run-ffi-race-loop pkg (fx+ r 1) w)))))))))
+
+;; Spawn persistent race worker, run 24 close/append rounds, shut down worker, and join its Linux pthread cleanly.
+(def- run-ffi-race-rounds ((pkg str) (me (pid i64))) -> i64 (!io !ffi !actors)
+  (let* ((w (spawn ffi-race-worker (list me)))
+         (tid-box (recv-timeout 30000)))
+    (if (null tid-box)
+      (progn (print-err "[FAIL] ffi race worker startup timed out") 1)
+      (let* ((w-tid (cdr tid-box))
+             (rc (run-ffi-race-loop pkg 0 w))
+             (_stop (send w -1))
+             (done-box (recv-timeout 30000)))
+        (if (and (not (null done-box)) (fc/is-linux-p) (not (= w-tid 0)))
+          (c-pthread-join w-tid 0)
+          0)
+        (cond
+          ((not (fx= rc 0)) rc)
+          ((or (null done-box) (not (= (cdr done-box) 99)))
+           (progn (print-err "[FAIL] ffi race worker shutdown timed out") 1))
+          (t 0))))))
+
+;; Verify sNaN in ampk_ffi_sample_bits(0, ...) does not mutate host MXCSR/FPCR.
+(def- check-ffi-snan-fenv () -> bool (!io !ffi)
+  (let* ((fc0 (fc/xalloc 8))
+         (fs0 (fc/xalloc 8))
+         (fc1 (fc/xalloc 8))
+         (fs1 (fc/xalloc 8))
+         (ok
+           (if (or (= fc0 0) (= fs0 0) (= fc1 0) (= fs1 0))
+             nil
+             (progn
+               (c-fenv-read fc0 fs0)
+               (let ((rc (c-ffi-sample-bits 0 2139095041 0 1065353216 0 1065353216 1 0)))
+                 (c-fenv-read fc1 fs1)
+                 (cond
+                   ((fx>= rc 0) (progn (print-err "[FAIL] ffi sNaN handle 0 accepted") nil))
+                   ((or (not (= (ffi-read-u64 fc0 0) (ffi-read-u64 fc1 0)))
+                        (not (= (ffi-read-u64 fs0 0) (ffi-read-u64 fs1 0))))
+                    (progn (print-err "[FAIL] ffi sample_bits sNaN mutated FP env") nil))
+                   (t t)))))))
+    (fc/xfree fs1)
+    (fc/xfree fc1)
+    (fc/xfree fs0)
+    (fc/xfree fc0)
+    ok))
+
+;; Verify FFI prefill atomicity, token lookup, sample==decode (rp=1.1f = 0x3f8ccccd), and ABA generation bump on pkg.
+(def- check-ffi-handle-aba ((pkg str)) -> bool (!io !ffi)
+  (let ((h1 (ffi-open-str pkg 0 0 2 268435456 1)))
+    (cond
+      ((fx<= h1 0) (progn (print-err (cat "[FAIL] ffi open1 failed (" (cat (str h1) ")"))) nil))
+      ((or (fx>= (ffi-prefill-hex-str h1 "000000037fffffff" 2) 0)
+           (fx>= (ffi-prefill-hex-str h1 "0000" 1) 0)
+           (fx>= (ffi-prefill-hex-str h1 "00000003deadbeef00" 2) 0)
+           (not (fx= (c-ffi-vocab h1) 0)))
+       (progn (c-ffi-close h1) (print-err "[FAIL] ffi atomic prefill committed partial state") nil))
+      ((or (not (fx= (ffi-prefill-hex-str h1 "0000000300000007" 2) 0))
+           (fx<= (c-ffi-vocab h1) 0)
+           (fx< (c-ffi-logit-bits h1 0) 0))
+       (progn (c-ffi-close h1) (print-err "[FAIL] ffi good prefill failed") nil))
+      ((or (fx<= (c-ffi-token-len h1 3) 0)
+           (fx< (c-ffi-token-byte h1 3 0) 0)
+           (fx>= (c-ffi-token-len h1 -1) 0))
+       (progn (c-ffi-close h1) (print-err "[FAIL] ffi token lookup check failed") nil))
+      ((fx= (c-ffi-last-err) 0)
+       (progn (c-ffi-close h1) (print-err "[FAIL] ffi token_len(-1) did not record error") nil))
+      (t (let ((st (c-ffi-sample-bits h1 1061997773 40 1063675494 1028443341 1066192077 1 0))
+               (dt (c-ffi-decode-bits h1 1061997773 40 1063675494 1028443341 1066192077 1 0)))
+           (cond
+             ((or (fx< st 0) (not (fx= dt st)) (not (fx= (c-ffi-last-err) 0)))
+              (progn (c-ffi-close h1) (print-err "[FAIL] ffi sample_bits/decode_bits mismatch") nil))
+             ((not (fx= (c-ffi-close h1) 0))
+              (progn (print-err "[FAIL] ffi close h1 failed") nil))
+             (t (let ((h2 (ffi-open-str pkg 0 0 2 268435456 1)))
+                  (cond
+                    ((or (fx<= h2 0) (fx= h2 h1))
+                     (progn (if (fx> h2 0) (c-ffi-close h2) 0)
+                            (print-err "[FAIL] ffi ABA generation did not advance") nil))
+                    ((or (fx>= (c-ffi-append h1 1) 0) (fx>= (c-ffi-close h1) 0) (fx>= (c-ffi-reset h1 0) 0))
+                     (progn (c-ffi-close h2) (print-err "[FAIL] ffi stale ABA handle succeeded on h2") nil))
+                    (t (let* ((r-ap (c-ffi-append h2 1))
+                              (r-cl (c-ffi-close h2)))
+                         (if (and (fx= r-ap 0) (fx= r-cl 0))
+                           t
+                           (progn (print-err "[FAIL] ffi h2 damaged by stale h1") nil)))))))))))))
+
+;; --ffi mode: verify NULL/0 handle guards, sNaN FP-env invariance, ABA generation, and 24-round close/append race.
+(def- run-ffi ((pkg str)) -> i64 (!io !ffi !actors)
+  (cond
+    ((or (fx>= (c-ffi-open (ffi-null-ptr) 0 0 1 0 1) 0)
+         (fx= (c-ffi-last-err) 0)
+         (fx<= (c-ffi-last-err-len) 0))
+     (progn (print-err "[FAIL] ffi NULL path did not set error") 1))
+    ((or (fx>= (c-ffi-append 0 1) 0) (fx>= (c-ffi-close 0) 0) (fx>= (c-ffi-logit-bits 0 0) 0))
+     (progn (print-err "[FAIL] ffi handle 0 accepted") 1))
+    ((not (check-ffi-snan-fenv)) 1)
+    ((not (check-ffi-handle-aba pkg)) 1)
+    ((not (fx= (run-ffi-race-rounds pkg (self)) 0)) 1)
+    (t (print "[PASS] ffi handle-table: generation ABA, atomic prefill, sNaN FP-env clean, error clearing, and 24-round concurrent close/append stress passed")
+       0)))
+
+;; Print CLI usage and return exit status 2.
+(def- print-usage () -> i64 (!io)
+  (progn
+    (print-err "usage: rt_runtime_alien --e2e <pkg> <threads> <wmode> <path|fd|reader> | --evidence <pkg> | --ffi <pkg>")
+    2))
+
+;; Dispatch --e2e strictly on validated threads/wmode/open_via arguments.
+(def- dispatch-e2e ((args (list str))) -> i64 (!io !fs-ro !ffi)
+  (let* ((pkg (at args 2))
+         (th (parse-u32-arg (at args 3) 1 64))
+         (wm (parse-u32-arg (at args 4) 0 1))
+         (via (at args 5)))
+    (if (and (car th) (car wm) (or (equal via "path") (equal via "fd") (equal via "reader")))
+      (run-e2e pkg (cdr th) (cdr wm) via)
+      (print-usage))))
+
+;; Entry point dispatching strictly on --e2e, --evidence, or --ffi.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi !actors)
+  (let* ((args (sys-argv))
+         (n (len args)))
+    (if (fx< n 2)
+      (print-usage)
+      (let ((a1 (cadr args)))
+        (cond
+          ((equal a1 "--e2e") (if (fx= n 6) (dispatch-e2e args) (print-usage)))
+          ((equal a1 "--evidence") (if (fx= n 3) (run-evidence (at args 2)) (print-usage)))
+          ((equal a1 "--ffi") (if (fx= n 3) (run-ffi (at args 2)) (print-usage)))
+          (t (print-usage)))))))

@@ -1,0 +1,642 @@
+;;; tests/ml_mobile/harness/rt_w7_harness.aln -- Pure-Alien Wave 7 native differential, hostile-fenv, and
+;;; benchmark harness for Alien-native Q8_0 kernels (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 12).
+;;; Links audited w7_lib_*.o (--lib), the AMPK tiers, ampk_fenv.c, and minimal w7_bridge.c across
+;;; hosted x86-64 (clang/gcc) and freestanding zero-libc AArch64 (qemu-aarch64).
+
+(extern-c x-guarded "hx_guarded" ((n u64)) -> c-ptr)
+(extern-c x-guarded-free "hx_guarded_free" ((p c-ptr) (n u64) (lead i32)) -> void)
+(extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
+(extern-c x-buf-free "hx_buf_free" ((p c-ptr) (bytes u32)) -> void)
+(extern-c x-read-file "hx_read_file" ((path c-str) (out8 c-ptr)) -> i64)
+(extern-c x-lib-ctrl "w7b_lib_ctrl" ((op i32)) -> i32)
+(extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
+(extern-c x-max-nb-i32 "alien_q8_0_max_nb_i32" () -> i64)
+(extern-c x-gemv-c "alien_q8_0_gemv" ((w c-ptr) (a c-ptr) (m i64) (nb i64) (out c-ptr)) -> i64)
+(extern-c x-gemv-nc "alien_q8_0_gemv_nocopy" ((w c-ptr) (a c-ptr) (m i64) (nb i64) (out c-ptr)) -> i64)
+(extern-c x-bench-res-d "alien_q8_0_bench_resident"
+          ((w c-ptr) (a c-ptr) (m i64) (nb i64) (iters i64) (mode i64)) -> f64)
+(extern-c x-arch-flags "w7b_arch_flags" () -> i32)
+(extern-c x-dot1 "w7b_dot_one" ((kind i32) (t c-ptr) (w c-ptr) (a c-ptr) (nb i64)) -> u32)
+(import rt_fenv_bracket :as fe)
+(extern-c x-bench-loop "w7b_bench_loop" ((kind i32) (t c-ptr) (w c-ptr) (a c-ptr) (m u64) (nb u64)
+                                         (iters u64) (out-f c-ptr) (out-s8 c-ptr)) -> u64)
+
+;; Initialize the linked Wave 7 Alien --lib kernel library.
+(def- x-init () -> i64 !ffi (x-lib-ctrl 0))
+;; Shut down the linked Wave 7 Alien --lib kernel library.
+(def- x-shut () -> i64 !ffi (x-lib-ctrl 1))
+;; Return 1 when running under freestanding zero-libc AArch64, else 0.
+(def- x-is-nolibc () -> i64 !ffi (if (not (fx= (fxand (x-arch-flags) 4) 0)) 1 0))
+;; Return target architecture kind encoded in low 2 bits of w7b_arch_flags.
+(def- x-arch-kind () -> i64 !ffi (fxand (x-arch-flags) 3))
+;; Return C string pointer for ampk_tier.name (LP64 offset 0, pinned in harness_io.h).
+(def- x-tier-name ((tr int)) -> int !ffi (if (= tr 0) 0 (ffi-read-ptr tr 0)))
+;; Return 1 when ampk_tier.dot_q8_0 (LP64 offset 24, pinned in harness_io.h) is non-NULL.
+(def- x-tier-has-dot ((tr int)) -> i64 !ffi (if (and (not (= tr 0)) (not (= (ffi-read-ptr tr 24) 0))) 1 0))
+;; Copy n bytes via ffi-memcpy (no-op when n <= 0).
+(def- x-copy ((dst int) (src int) (n i64)) -> i64 !ffi (if (fx> n 0) (ffi-memcpy dst src n) nil) 0)
+;; Dispatch copy (kind=0) or nocopy (kind=1) Alien Q8_0 GEMV entrypoint.
+(def- x-gemv ((kind i64) (w int) (a int) (m i64) (nb i64) (out int)) -> i64 !ffi
+  (if (fx= kind 0) (x-gemv-c w a m nb out) (x-gemv-nc w a m nb out)))
+;; Run resident Alien Q8_0 benchmark and return IEEE-754 f64 result bits.
+(def- x-bench-res ((w int) (a int) (m i64) (nb i64) (iters i64) (mode i64)) -> int !ffi
+  (f64->bits (x-bench-res-d w a m nb iters mode)))
+
+;; Parsed CLI configuration for rt_w7_harness.
+(struct W7Cli (tier str) (pack str) (bench-bin str) (hostile bool) (bench bool) (emulated bool) (bad bool))
+
+;; Running state across W7P1 pack replay.
+(struct PackSt
+  (s-canon i64) (edge-mask i64) (sweep-mask i64) (nan-mask i64) (gemv-mask i64)
+  (s-guards i64) (s-benches i64) (s-hostile i64) (s-ahp i64) (ahp-rec int)
+  (checks i64) (fails i64) (bench-ok bool))
+
+;; Pinned W7P1 capacities and constants matching tests/ml_mobile/w7_pack.aln.
+(def- k-w-cap () -> i64 139264)
+(def- k-a-cap () -> i64 17280)
+(def- k-guard-nb () -> i64 480)
+(def- k-want-canon () -> i64 307)
+(def- k-max-rows () -> i64 64)
+(def- k-max-nb () -> i64 128)
+
+;; Format low 32 bits as 8 lowercase hex characters.
+(def- hex-nib ((n i64)) -> str
+  (let ((d (fxand n 15))) (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))))
+
+(def- hex32-loop ((v i64) (k i64) (acc (list str))) -> str
+  (if (fx>= k 8) (bytes-concat acc) (hex32-loop (fxshr v 4) (fx+ k 1) (cons (hex-nib v) acc))))
+
+(def- hex32 ((v i64)) -> str (hex32-loop v 0 nil))
+
+;; True iff binary32 bit pattern u encodes an IEEE-754 NaN.
+(def- f32-nan? ((u i64)) -> bool
+  (and (fx= (fxand u 2139095040) 2139095040) (not (fx= (fxand u 8388607) 0))))
+
+;; Print exact W7P1 error line (pinned to test_w7_kernels.aln corrupt-pack canaries) and return 1.
+(def- pack-err ((msg str)) -> i64 !io
+  (print-err (cat "[FAIL] w7_pack: " msg))
+  1)
+
+;; Print binary32 mismatch diagnostic and return 1.
+(def- report-diff ((label str) (got i64) (want i64)) -> i64 !io
+  (print-err (bytes-concat (list "[FAIL] " label ": got=0x" (hex32 got) " want=0x" (hex32 want))))
+  1)
+
+;; Check m binary32 outputs at got against want; report first difference and return 0 or 1.
+(def- chk-u32-arr ((label str) (got int) (want int) (i i64) (m i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= i m) 0)
+    ((fx= (ffi-read-u32 got (fx* i 4)) (ffi-read-u32 want (fx* i 4))) (chk-u32-arr label got want (fx+ i 1) m))
+    (t (report-diff label (ffi-read-u32 got (fx* i 4)) (ffi-read-u32 want (fx* i 4))))))
+
+;; Check all 3 single-row variants against the selected tier and optional want-bits, returning (fails . checks-added).
+;; Runs under whatever FENV the caller installed (contract bracket or one unbracketed hostile mode).
+(def- chk-dot-row ((label str) (tr int) (w int) (a int) (nb i64) (chk-want bool) (want-b i64))
+  -> (pair i64 i64) (!io !ffi)
+  (let* ((w0 (x-dot1 0 tr w a nb))
+         (g1 (x-dot1 1 tr w a nb)) (g2 (x-dot1 2 tr w a nb)) (g3 (x-dot1 3 tr w a nb))
+         (f0 (if (and chk-want (not (fx= w0 want-b))) (report-diff label w0 want-b) 0))
+         (f1 (if (fx= g1 w0) 0 (report-diff label g1 w0)))
+         (f2 (if (fx= g2 w0) 0 (report-diff label g2 w0)))
+         (f3 (if (fx= g3 w0) 0 (report-diff label g3 w0))))
+    (cons (fx+ (fx+ f0 f1) (fx+ f2 f3)) (if chk-want 4 3))))
+
+;; Compute GEMV rows with the selected AMPK tier and compare against want-row; returns failures.
+(def- chk-gemv-tier ((label str) (tr int) (w int) (a int) (m i64) (nb i64) (out-c int)
+                    (want-row int) (r i64) (err-seen bool)) -> i64 (!io !ffi)
+  (if (fx>= r m)
+    (if err-seen 1 0)
+    (let* ((cb (x-dot1 0 tr (ffi-ptr-add w (fx* r (fx* nb 34))) a nb))
+           (_ (ffi-write-i32 out-c (fx* r 4) cb))
+           (wb (ffi-read-u32 want-row (fx* r 4)))
+           (ne (if (and (not err-seen) (not (fx= cb wb))) (progn (report-diff label cb wb) t) err-seen)))
+      (chk-gemv-tier label tr w a m nb out-c want-row (fx+ r 1) ne))))
+
+;; Check multi-row GEMV (arena-copy and zero-copy) against the tier and want-row; returns (fails . checks-added).
+(def- chk-gemv ((label str) (tr int) (w int) (a int) (m i64) (nb i64) (out-c int) (out-a int)
+                (out-nc int) (want-row int)) -> (pair i64 i64) (!io !ffi)
+  (let* ((off (fx- 256 (fx* m 4)))
+         (oc (ffi-ptr-add out-c off))
+         (oa (ffi-ptr-add out-a off))
+         (onc (ffi-ptr-add out-nc off))
+         (f0 (chk-gemv-tier label tr w a m nb oc want-row 0 nil))
+         (rc1 (x-gemv 0 w a m nb oa))
+         (rc2 (x-gemv 1 w a m nb onc))
+         (chks (fx* 2 m)))
+    (if (or (not (fx= rc1 0)) (not (fx= rc2 0)))
+      (progn (print-err (cat "[FAIL] " (cat label ": non-zero gemv status"))) (cons 1 chks))
+      (cons (fx+ f0 (fx+ (chk-u32-arr label oa oc 0 m) (chk-u32-arr label onc oc 0 m))) chks))))
+
+;; Check ABI error, overflow-wraparound, and pinned max_nb_i32 == 480 guard contracts (adds 9 checks).
+(def- chk-abi-guards ((w-buf int) (a-buf int) (out-a int)) -> (pair i64 i64) (!io !ffi)
+  (let* ((w (ffi-ptr-add w-buf (fx- (k-w-cap) 34)))
+         (a (ffi-ptr-add a-buf (fx- (k-a-cap) 36)))
+         (z0 (x-dot1 1 0 w a 0)) (z1 (x-dot1 2 0 w a 0)) (z2 (x-dot1 3 0 w a 0))
+         (max-i32 (x-max-nb-i32))
+         (f0 (if (and (fx= z0 0) (fx= z1 0) (fx= z2 0)) 0 (report-diff "edge_nb0" z0 0)))
+         (f1 (cond
+               ((not (fx= max-i32 (k-guard-nb)))
+                (print-err "[FAIL] edge_max_nb_i32_guard: expected pinned max_nb_i32 == 480") 1)
+               ((or (not (f32-nan? (x-dot1 3 0 w a (fx+ max-i32 1))))
+                    (not (f32-nan? (x-dot1 3 0 w a 50000))))
+                (print-err "[FAIL] edge_max_nb_i32_guard: expected NaN over max_nb_i32") 1)
+               (t 0)))
+         (f2 (if (and (fx= (x-gemv 0 w a 0 1 (ffi-ptr-add out-a 256)) 0)
+                      (fx= (x-gemv 0 w a 4 1 0) -1)
+                      (fx= (x-gemv 0 w a 1000000000000000 1000 out-a) -1)
+                      (fx= (x-gemv 0 w a 100000000 0 out-a) -1)
+                      (fx= (x-gemv 1 w a 1000000000000000 1000 out-a) -1))
+               0
+               (progn (print-err "[FAIL] edge_gemv_abi_guard") 1))))
+    (cons (fx+ f0 (fx+ f1 f2)) 9)))
+
+;; Expected nb for edge rec_id 0..12.
+(def- edge-nb ((id i64)) -> i64
+  (at (vec 1 2 3 1 1 1 1 4 3 5 1 1 1) id))
+
+;; Expected nb for sweep bucket 0..6.
+(def- sweep-nb ((b i64)) -> i64
+  (at (vec 1 2 3 4 32 64 128) b))
+
+;; Expected (m . nb) for GEMV rec_id 0..3.
+(def- gemv-m ((id i64)) -> i64 (at (vec 1 7 16 64) id))
+(def- gemv-nb ((id i64)) -> i64 (at (vec 1 4 32 64) id))
+
+;; Process one W7_TAG_CANON record.
+(def- step-canon ((raw int) (pos i64) (nbytes i64) (flags i64) (m i64) (nb i64) (rec-id i64)
+                  (tr int) (w-buf int) (a-buf int) (out-a int) (out-nc int) (hostile-mode i64) (st PackSt))
+  -> (pair i64 PackSt) (!io !ffi)
+  (let* ((wb (fx* nb 34)) (ab (fx* nb 36)) (pay (fx+ (fx+ wb ab) 4)))
+    (if (or (not (fx= flags 0)) (not (fx= m 1)) (fx<= nb 0) (fx> nb (k-max-nb))
+            (not (fx= rec-id (PackSt-s-canon st))) (fx> wb (k-w-cap)) (fx> ab (k-a-cap))
+            (fx< (fx- nbytes pos) pay))
+      (cons -1 (make-PackSt (PackSt-s-canon st) (PackSt-edge-mask st) (PackSt-sweep-mask st) (PackSt-nan-mask st)
+                            (PackSt-gemv-mask st) (PackSt-s-guards st) (PackSt-s-benches st) (PackSt-s-hostile st)
+                            (PackSt-s-ahp st) (PackSt-ahp-rec st) (PackSt-checks st)
+                            (fx+ (PackSt-fails st) (pack-err "bad canon record")) (PackSt-bench-ok st)))
+      (let ((add-f (if (fx>= hostile-mode 0)
+                     0
+                     (let* ((w (ffi-ptr-add w-buf (fx- (k-w-cap) wb)))
+                            (a (ffi-ptr-add a-buf (fx- (k-a-cap) ab)))
+                            (want (ffi-read-u32 raw (fx+ pos (fx+ wb ab))))
+                            (_ (x-copy w (ffi-ptr-add raw pos) wb))
+                            (_ (x-copy a (ffi-ptr-add raw (fx+ pos wb)) ab))
+                            (tier (x-dot1 0 tr w a nb)) (gc (x-dot1 1 tr w a nb))
+                            (gn (x-dot1 2 tr w a nb)) (gi (x-dot1 3 tr w a nb))
+                            (oa (ffi-ptr-add out-a 252)) (onc (ffi-ptr-add out-nc 252))
+                            (r1 (x-gemv 0 w a 1 nb oa)) (r2 (x-gemv 1 w a 1 nb onc))
+                            (ga (ffi-read-u32 oa 0)) (gnc (ffi-read-u32 onc 0)))
+                       (fx+ (fx+ (if (fx= tier want) 0 (report-diff "canon_dq8_tier" tier want))
+                                 (if (fx= gc want) 0 (report-diff "canon_dq8_copy" gc want)))
+                            (fx+ (fx+ (if (fx= gn want) 0 (report-diff "canon_dq8_nocopy" gn want))
+                                      (if (fx= gi want) 0 (report-diff "canon_dq8_i32" gi want)))
+                                 (fx+ (if (and (fx= r1 0) (fx= ga want)) 0 (report-diff "canon_dq8_gemv" ga want))
+                                      (if (and (fx= r2 0) (fx= gnc want)) 0 (report-diff "canon_dq8_gemv_nc" gnc want)))))))))
+        (cons (fx+ pos pay)
+              (make-PackSt (fx+ (PackSt-s-canon st) 1) (PackSt-edge-mask st) (PackSt-sweep-mask st) (PackSt-nan-mask st)
+                           (PackSt-gemv-mask st) (PackSt-s-guards st) (PackSt-s-benches st) (PackSt-s-hostile st)
+                           (PackSt-s-ahp st) (PackSt-ahp-rec st)
+                           (fx+ (PackSt-checks st) (if (fx>= hostile-mode 0) 0 6))
+                           (fx+ (PackSt-fails st) add-f) (PackSt-bench-ok st)))))))
+
+;; Helper returning error Pair (-1 . PackSt) with pack-err message.
+(def- fail-pack ((st PackSt) (msg str)) -> (pair i64 PackSt) !io
+  (cons -1 (make-PackSt (PackSt-s-canon st) (PackSt-edge-mask st) (PackSt-sweep-mask st) (PackSt-nan-mask st)
+                        (PackSt-gemv-mask st) (PackSt-s-guards st) (PackSt-s-benches st) (PackSt-s-hostile st)
+                        (PackSt-s-ahp st) (PackSt-ahp-rec st) (PackSt-checks st)
+                        (fx+ (PackSt-fails st) (pack-err msg)) (PackSt-bench-ok st))))
+
+;; Process one W7_TAG_ROW record.
+(def- step-row ((raw int) (pos i64) (nbytes i64) (flags i64) (m i64) (nb i64) (rec-id i64)
+                (tr int) (w-buf int) (a-buf int) (hostile-mode i64) (st PackSt))
+  -> (pair i64 PackSt) (!io !ffi)
+  (let* ((is-edge (and (fx= flags 0) (fx= m 1) (fx< rec-id 13)))
+         (is-sw (and (fx= flags 0) (fx= m 1) (fx>= rec-id 13) (fx< rec-id 62)))
+         (s (if is-sw (fx- rec-id 13) 0))
+         (sb (if (fx< s 40) (fx/ s 10) (fx+ 4 (fx/ (fx- s 40) 3))))
+         (dup (cond (is-edge (not (fx= (fxand (PackSt-edge-mask st) (fxshl 1 rec-id)) 0)))
+                    (is-sw (not (fx= (fxand (PackSt-sweep-mask st) (fxshl 1 s)) 0)))
+                    (t nil)))
+         (nb-ok (cond (is-edge (fx= nb (edge-nb rec-id))) (is-sw (fx= nb (sweep-nb sb))) (t nil)))
+         (wb (fx* nb 34)) (ab (fx* nb 36)) (pay (fx+ (fx+ wb ab) 4)))
+    (cond
+      ((and (or is-edge is-sw) nb-ok dup) (fail-pack st "duplicate row record"))
+      ((or (not (or is-edge is-sw)) (not nb-ok) (fx> wb (k-w-cap)) (fx> ab (k-a-cap)) (fx< (fx- nbytes pos) pay))
+       (fail-pack st "bad row record"))
+      (t (let* ((want (ffi-read-u32 raw (fx+ pos (fx+ wb ab))))
+                (is-hos (or is-edge (fx>= s 40) (fx< (fxmod s 10) 4)))
+                (is-ahp (and is-edge (fx= rec-id 10))))
+           (if (and is-ahp (not (fx= want 2139095040)))
+             (fail-pack st "bad ahp record")
+             (let* ((run-it (or (fx< hostile-mode 0) is-hos))
+                    (rc (if run-it
+                          (let ((w (ffi-ptr-add w-buf (fx- (k-w-cap) wb)))
+                                (a (ffi-ptr-add a-buf (fx- (k-a-cap) ab))))
+                            (x-copy w (ffi-ptr-add raw pos) wb)
+                            (x-copy a (ffi-ptr-add raw (fx+ pos wb)) ab)
+                            (chk-dot-row (if (fx>= hostile-mode 0) "unbracketed_hostile" "extra_row")
+                                         tr w a nb (fx< hostile-mode 0) want))
+                          (cons 0 0))))
+               (cons (fx+ pos pay)
+                     (make-PackSt (PackSt-s-canon st)
+                                  (if is-edge (fxor (PackSt-edge-mask st) (fxshl 1 rec-id)) (PackSt-edge-mask st))
+                                  (if is-sw (fxor (PackSt-sweep-mask st) (fxshl 1 s)) (PackSt-sweep-mask st))
+                                  (PackSt-nan-mask st) (PackSt-gemv-mask st) (PackSt-s-guards st) (PackSt-s-benches st)
+                                  (fx+ (PackSt-s-hostile st) (if is-hos 1 0))
+                                  (fx+ (PackSt-s-ahp st) (if is-ahp 1 0))
+                                  (if is-ahp (ffi-ptr-add raw pos) (PackSt-ahp-rec st))
+                                  (fx+ (PackSt-checks st) (cdr rc))
+                                  (fx+ (PackSt-fails st) (car rc)) (PackSt-bench-ok st))))))))))
+
+;; Process one W7_TAG_NAN, W7_TAG_GEMV, W7_TAG_GUARD, or W7_TAG_BENCH record.
+(def- step-other ((kind i64) (raw int) (pos i64) (nbytes i64) (flags i64) (m i64) (nb i64) (rec-id i64)
+                  (tr int) (w-buf int) (a-buf int) (out-c int) (out-a int) (out-nc int) (want-row int)
+                  (bench-want int) (hostile-mode i64) (st PackSt)) -> (pair i64 PackSt) (!io !ffi)
+  (cond
+    ((fx= kind 3)
+     (if (or (not (fx= flags 0)) (not (fx= m 1)) (not (fx= nb 1)) (fx>= rec-id 4)
+             (not (fx= (fxand (PackSt-nan-mask st) (fxshl 1 rec-id)) 0)) (fx< (fx- nbytes pos) 70))
+       (fail-pack st "bad nan record")
+       (let ((add-f
+               (if (fx>= hostile-mode 0)
+                 0
+                 (let ((w (ffi-ptr-add w-buf (fx- (k-w-cap) 34)))
+                       (a (ffi-ptr-add a-buf (fx- (k-a-cap) 36))))
+                   (x-copy w (ffi-ptr-add raw pos) 34)
+                   (x-copy a (ffi-ptr-add raw (fx+ pos 34)) 36)
+                   (let* ((oa (ffi-ptr-add out-a 252))
+                          (onc (ffi-ptr-add out-nc 252))
+                          (rc (x-dot1 0 tr w a 1))
+                          (g1 (x-dot1 1 tr w a 1))
+                          (g2 (x-dot1 2 tr w a 1))
+                          (g3 (x-dot1 3 tr w a 1))
+                          (r1 (x-gemv 0 w a 1 1 oa))
+                          (r2 (x-gemv 1 w a 1 1 onc)))
+                     (if (and (f32-nan? rc) (f32-nan? g1) (f32-nan? g2) (f32-nan? g3)
+                              (fx= r1 0) (f32-nan? (ffi-read-u32 oa 0)) (fx= r2 0) (f32-nan? (ffi-read-u32 onc 0)))
+                       0 1))))))
+         (cons (fx+ pos 70)
+               (make-PackSt (PackSt-s-canon st) (PackSt-edge-mask st) (PackSt-sweep-mask st)
+                            (fxor (PackSt-nan-mask st) (fxshl 1 rec-id)) (PackSt-gemv-mask st)
+                            (PackSt-s-guards st) (PackSt-s-benches st) (PackSt-s-hostile st) (PackSt-s-ahp st)
+                            (PackSt-ahp-rec st) (fx+ (PackSt-checks st) (if (fx>= hostile-mode 0) 0 6))
+                            (fx+ (PackSt-fails st) add-f) (PackSt-bench-ok st))))))
+    ((fx= kind 4)
+     (let* ((wb (fx* (fx* m nb) 34)) (ab (fx* nb 36)) (pay (fx+ (fx+ wb ab) (fx* m 4))))
+       (if (or (not (fx= flags 0)) (fx>= rec-id 4) (not (fx= (fxand (PackSt-gemv-mask st) (fxshl 1 rec-id)) 0))
+               (not (fx= m (gemv-m rec-id))) (not (fx= nb (gemv-nb rec-id)))
+               (fx> wb (k-w-cap)) (fx> ab (k-a-cap)) (fx< (fx- nbytes pos) pay))
+         (fail-pack st "bad gemv record")
+         (let ((rc (if (fx>= hostile-mode 0) (cons 0 0)
+                     (let ((w (ffi-ptr-add w-buf (fx- (k-w-cap) wb))) (a (ffi-ptr-add a-buf (fx- (k-a-cap) ab))))
+                       (x-copy w (ffi-ptr-add raw pos) wb) (x-copy a (ffi-ptr-add raw (fx+ pos wb)) ab)
+                       (x-copy want-row (ffi-ptr-add raw (fx+ pos (fx+ wb ab))) (fx* m 4))
+                       (chk-gemv "extra_gemv" tr w a m nb out-c out-a out-nc want-row)))))
+           (cons (fx+ pos pay)
+                 (make-PackSt (PackSt-s-canon st) (PackSt-edge-mask st) (PackSt-sweep-mask st) (PackSt-nan-mask st)
+                              (fxor (PackSt-gemv-mask st) (fxshl 1 rec-id)) (PackSt-s-guards st) (PackSt-s-benches st)
+                              (PackSt-s-hostile st) (PackSt-s-ahp st) (PackSt-ahp-rec st)
+                              (fx+ (PackSt-checks st) (cdr rc)) (fx+ (PackSt-fails st) (car rc)) (PackSt-bench-ok st)))))))
+    ((fx= kind 5)
+     (let* ((wb (fx* (k-guard-nb) 34)) (ab (fx* (k-guard-nb) 36)) (pay (fx+ (fx+ wb ab) 4)))
+       (if (or (not (fx= flags 0)) (not (fx= m 1)) (not (fx= nb (k-guard-nb))) (not (fx= rec-id 0))
+               (not (fx= (PackSt-s-guards st) 0)) (fx< (fx- nbytes pos) pay))
+         (fail-pack st "bad guard record")
+         (let ((rc (if (fx>= hostile-mode 0) (cons 0 0)
+                     (let ((w (ffi-ptr-add w-buf (fx- (k-w-cap) wb))) (a (ffi-ptr-add a-buf (fx- (k-a-cap) ab))))
+                       (x-copy w (ffi-ptr-add raw pos) wb) (x-copy a (ffi-ptr-add raw (fx+ pos wb)) ab)
+                       (chk-dot-row "guard_max_nb_480" tr w a (k-guard-nb) t (ffi-read-u32 raw (fx+ pos (fx+ wb ab))))))))
+           (cons (fx+ pos pay)
+                 (make-PackSt (PackSt-s-canon st) (PackSt-edge-mask st) (PackSt-sweep-mask st) (PackSt-nan-mask st)
+                              (PackSt-gemv-mask st) (fx+ (PackSt-s-guards st) 1) (PackSt-s-benches st)
+                              (PackSt-s-hostile st) (PackSt-s-ahp st) (PackSt-ahp-rec st)
+                              (fx+ (PackSt-checks st) (cdr rc)) (fx+ (PackSt-fails st) (car rc)) (PackSt-bench-ok st)))))))
+    ((fx= kind 6)
+     (if (or (not (fx= flags 0)) (not (fx= m (k-max-rows))) (not (fx= nb 64)) (not (fx= rec-id 0))
+             (not (fx= (PackSt-s-benches st) 0)) (fx< (fx- nbytes pos) 256))
+       (fail-pack st "bad bench record")
+       (progn
+         (if (fx< hostile-mode 0) (x-copy bench-want (ffi-ptr-add raw pos) 256) nil)
+         (cons (fx+ pos 256)
+               (make-PackSt (PackSt-s-canon st) (PackSt-edge-mask st) (PackSt-sweep-mask st) (PackSt-nan-mask st)
+                            (PackSt-gemv-mask st) (PackSt-s-guards st) (fx+ (PackSt-s-benches st) 1)
+                            (PackSt-s-hostile st) (PackSt-s-ahp st) (PackSt-ahp-rec st)
+                            (PackSt-checks st) (PackSt-fails st)
+                            (if (fx< hostile-mode 0) t (PackSt-bench-ok st)))))))
+    (t (fail-pack st "unknown W7P1 tag"))))
+
+;; Loop through all W7P1 records in raw[pos..nbytes).
+(def- pack-loop ((raw int) (pos i64) (nbytes i64) (tr int) (w-buf int) (a-buf int) (out-c int)
+                 (out-a int) (out-nc int) (want-row int) (bench-want int) (hostile-mode i64)
+                 (st PackSt)) -> PackSt (!io !ffi)
+  (cond
+    ((fx>= pos nbytes)
+     (if (and (fx= pos nbytes) (fx= (PackSt-s-canon st) (k-want-canon)) (fx= (PackSt-edge-mask st) 8191)
+              (fx= (PackSt-sweep-mask st) 562949953421311) (fx= (PackSt-nan-mask st) 15)
+              (fx= (PackSt-gemv-mask st) 15) (fx= (PackSt-s-guards st) 1) (fx= (PackSt-s-benches st) 1)
+              (fx= (PackSt-s-hostile st) 38) (fx= (PackSt-s-ahp st) 1))
+       (let ((ag (chk-abi-guards w-buf a-buf out-a)))
+         (make-PackSt (PackSt-s-canon st) (PackSt-edge-mask st) (PackSt-sweep-mask st) (PackSt-nan-mask st)
+                      (PackSt-gemv-mask st) (PackSt-s-guards st) (PackSt-s-benches st) (PackSt-s-hostile st)
+                      (PackSt-s-ahp st) (PackSt-ahp-rec st)
+                      (fx+ (PackSt-checks st) (cdr ag)) (fx+ (PackSt-fails st) (car ag)) (PackSt-bench-ok st)))
+       (cdr (fail-pack st "incomplete or corrupted W7P1 inventory"))))
+    ((fx< (fx- nbytes pos) 8) (cdr (fail-pack st "truncated record header")))
+    (t (let* ((kind (ffi-read-u8 raw pos)) (flags (ffi-read-u8 raw (fx+ pos 1)))
+              (m (ffi-read-u16 raw (fx+ pos 2))) (nb (ffi-read-u16 raw (fx+ pos 4)))
+              (rec-id (ffi-read-u16 raw (fx+ pos 6))) (p1 (fx+ pos 8))
+              (nxt (cond
+                     ((fx= kind 1) (step-canon raw p1 nbytes flags m nb rec-id tr w-buf a-buf out-a out-nc hostile-mode st))
+                     ((fx= kind 2) (step-row raw p1 nbytes flags m nb rec-id tr w-buf a-buf hostile-mode st))
+                     (t (step-other kind raw p1 nbytes flags m nb rec-id tr w-buf a-buf out-c out-a out-nc want-row bench-want hostile-mode st)))))
+         (if (fx< (car nxt) 0)
+           (cdr nxt)
+           (pack-loop raw (car nxt) nbytes tr w-buf a-buf out-c out-a out-nc want-row bench-want hostile-mode (cdr nxt)))))))
+
+;; Validate W7P1 magic & header counts, then replay all records.
+(def- run-pack-buf ((raw int) (nbytes i64) (tr int) (w-buf int) (a-buf int) (out-c int) (out-a int)
+                    (out-nc int) (want-row int) (bench-want int) (hostile-mode i64)) -> PackSt (!io !ffi)
+  (let ((empty (make-PackSt 0 0 0 0 0 0 0 0 0 0 0 0 nil)))
+    (cond
+      ((or (fx< nbytes 24) (not (fx= (ffi-read-u8 raw 0) 87)) (not (fx= (ffi-read-u8 raw 1) 55))
+           (not (fx= (ffi-read-u8 raw 2) 80)) (not (fx= (ffi-read-u8 raw 3) 49)))
+       (cdr (fail-pack empty "invalid W7P1 magic")))
+      ((or (not (fx= (ffi-read-u32 raw 4) (k-want-canon))) (not (fx= (ffi-read-u32 raw 8) 62))
+           (not (fx= (ffi-read-u32 raw 12) 4)) (not (fx= (ffi-read-u32 raw 16) 4))
+           (not (fx= (ffi-read-u32 raw 20) 38)))
+       (cdr (fail-pack empty "unexpected W7P1 header counts")))
+      (t (pack-loop raw 24 nbytes tr w-buf a-buf out-c out-a out-nc want-row bench-want hostile-mode empty)))))
+
+;; Run unbracketed hostile-FP modes across x86-64 (6 modes) or AArch64 (5 modes). Each mode stays installed
+;; for one whole hostile-subset pack pass, ABI guards included, and is reset only after that pass returns.
+(def- run-hostile-modes ((modes (list i64)) (raw int) (nbytes i64) (tr int) (w-buf int) (a-buf int)
+                         (out-c int) (out-a int) (out-nc int) (want-row int) (bench-want int)
+                         (fails i64) (checks i64)) -> (pair i64 i64) (!io !ffi)
+  (if (null modes)
+    (cons fails checks)
+    (let* ((_ (fe/set-mode (car modes)))
+           (st (run-pack-buf raw nbytes tr w-buf a-buf out-c out-a out-nc want-row bench-want (car modes)))
+           (_ (fe/reset)))
+      (run-hostile-modes (cdr modes) raw nbytes tr w-buf a-buf out-c out-a out-nc want-row bench-want
+                         (fx+ fails (PackSt-fails st)) (fx+ checks (PackSt-checks st))))))
+
+;; Print one [BENCH] telemetry line matching w7_harness format.
+(def- print-bench ((tag str) (dt int) (iters i64) (emulated bool)) -> i64 !io
+  (let ((per (if (fx> iters 0) (/ dt iters) 0)))
+    (print (bytes-concat (list "[BENCH] " tag "=" (str per) " ns/op (total=" (str dt)
+                               " ns, iters=" (str iters)
+                               (if emulated ") (emulated under qemu-aarch64)" ")"))))
+    0))
+
+;; Compute exact sum of g_out_c[i % 3] for i=0..6 as f64 bits for m=3 wrap verification.
+(def- sum-wrap3 ((out-c int) (i i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i 7) acc
+    (sum-wrap3 out-c (fx+ i 1) (f64+ acc (f32-bits->f64 (ffi-read-u32 out-c (fx* (fxmod i 3) 4)))))))
+
+;; Verify m=3 wrap across modes 0, 1, 2 against ref-w3-bits.
+(def- chk-wrap3 ((w int) (a int) (ref-bits int) (md i64)) -> bool !ffi
+  (cond
+    ((fx>= md 3) t)
+    ((= (x-bench-res w a 3 64 7 md) ref-bits) (chk-wrap3 w a ref-bits (fx+ md 1)))
+    (t nil)))
+
+;; Run the Wave 7 benchmarks and verify bit-exact parity against the tier and bench_want oracle.
+(def- run-benchmarks ((tr int) (bench-bin str) (emulated bool) (bench-want-ok bool) (bench-want int)
+                      (w-buf int) (a-buf int) (out-c int) (out-res int) (out-a int) (out-nc int)) -> i64 (!io !ffi)
+  (let* ((p8 (x-buf-alloc 8)) (s8 (x-buf-alloc 8)) (zbuf (x-buf-alloc 16))
+         (bufs-ok (and (not (= p8 0)) (not (= s8 0)) (not (= zbuf 0))))
+         (nbytes (if bufs-ok (x-read-file bench-bin p8) -1))
+         (braw (if bufs-ok (ffi-read-ptr p8 0) 0))
+         (wbytes 139264) (abytes 2304)
+         (rc
+           (if (or (= braw 0) (not (fx= nbytes (fx+ wbytes abytes))))
+             (progn
+               (print-err (if bufs-ok "[FAIL] w7 benchmark binary missing or wrong size"
+                            "[FAIL] w7 benchmark buffer allocation failed"))
+               1)
+             (let* ((w (ffi-ptr-add w-buf (fx- (k-w-cap) wbytes)))
+                    (a (ffi-ptr-add a-buf (fx- (k-a-cap) abytes)))
+                    (_ (x-copy w braw wbytes)) (_ (x-copy a (ffi-ptr-add braw wbytes) abytes))
+                    (nl (fx= (x-is-nolibc) 1))
+                    (noop-n (if nl 50000 2000000)) (dot-n (if nl 500 10000)) (gemv-n (if nl 10 200))
+                    (_ (print-bench "call_crossing_noop" (x-bench-loop 0 tr w a 64 64 noop-n 0 s8) noop-n emulated))
+                    (_ (print-bench "copy_only_k2048" (x-bench-loop 1 tr w a 64 64 dot-n 0 s8) dot-n emulated))
+                    (_ (print-bench "tier_dot_k2048" (x-bench-loop 2 tr w a 64 64 dot-n 0 s8) dot-n emulated))
+                    (ref-sum (ffi-read-u64 s8 0))
+                    (_ (x-bench-loop 2 tr w a 4 64 dot-n 0 s8))
+                    (ref-sum-i32 (ffi-read-u64 s8 0))
+                    (_ (print-bench "alien_resident_u8_dot_k2048"
+                                    (x-bench-loop 3 tr w a 64 64 dot-n 0 s8) dot-n emulated))
+                    (r-u8 (ffi-read-u64 s8 0))
+                    (_ (print-bench "alien_resident_i32_simd_dot_k2048"
+                                    (x-bench-loop 4 tr w a 4 64 dot-n 0 s8) dot-n emulated))
+                    (r-i32 (ffi-read-u64 s8 0))
+                    (_ (print-bench "alien_e2e_copy_dot_k2048" (x-bench-loop 5 tr w a 64 64 dot-n 0 s8) dot-n emulated))
+                    (r-e2e (ffi-read-u64 s8 0))
+                    (_ (print-bench "alien_e2e_nocopy_dot_k2048"
+                                    (x-bench-loop 6 tr w a 64 64 dot-n 0 s8) dot-n emulated))
+                    (r-nc (ffi-read-u64 s8 0))
+                    (_ (print-bench "tier_gemv_64x2048" (x-bench-loop 7 tr w a 64 64 gemv-n out-c s8) gemv-n emulated))
+                    (_ (print-bench "alien_resident_gemv_64x2048"
+                                    (x-bench-loop 8 tr w a 64 64 gemv-n out-res s8) gemv-n emulated))
+                    (rc-res (ffi-read-u64 s8 0))
+                    (_ (print-bench "alien_e2e_copy_gemv_64x2048"
+                                    (x-bench-loop 9 tr w a 64 64 gemv-n out-a s8) gemv-n emulated))
+                    (rc-e2e (ffi-read-u64 s8 0))
+                    (_ (print-bench "alien_e2e_nocopy_gemv_64x2048"
+                                    (x-bench-loop 10 tr w a 64 64 gemv-n out-nc s8) gemv-n emulated))
+                    (rc-nc (ffi-read-u64 s8 0))
+                    (_ (ffi-write-f32 zbuf 0 -1.0)) (_ (ffi-write-f32 zbuf 4 -1.0))
+                    (_ (ffi-write-f32 zbuf 8 -1.0)) (_ (ffi-write-f32 zbuf 12 -1.0))
+                    (z0-ok (and (fx= (x-gemv 1 w a 3 0 zbuf) 0) (fx= (ffi-read-u32 zbuf 0) 0)
+                                (fx= (ffi-read-u32 zbuf 4) 0) (fx= (ffi-read-u32 zbuf 8) 0)
+                                (fx= (ffi-read-u32 zbuf 12) 3212836864)))
+                    (_ (ffi-write-f64 s8 0 (sum-wrap3 out-c 0 0.0)))
+                    (wrap-ok (chk-wrap3 w a (ffi-read-u64 s8 0) 0))
+                    (all-ok (and bench-want-ok (= rc-res 0) (= rc-e2e 0) (= rc-nc 0) z0-ok wrap-ok
+                                 (= r-u8 ref-sum) (= r-i32 ref-sum-i32) (= r-e2e ref-sum) (= r-nc ref-sum)
+                                 (fx= (chk-u32-arr "bench_oracle" out-c bench-want 0 64) 0)
+                                 (fx= (chk-u32-arr "bench_res" out-res out-c 0 64) 0)
+                                 (fx= (chk-u32-arr "bench_a" out-a out-c 0 64) 0)
+                                 (fx= (chk-u32-arr "bench_nc" out-nc out-c 0 64) 0))))
+               (if all-ok 0 (progn (print-err "[FAIL] benchmark output diverged from tier/Alien reference") 1))))))
+    (if (not (= zbuf 0)) (x-buf-free zbuf 16) nil)
+    (if (not (= s8 0)) (x-buf-free s8 8) nil)
+    (if (not (= p8 0)) (x-buf-free p8 8) nil)
+    rc))
+
+;; Parse CLI args list (cdr (sys-argv)) into W7Cli.
+(def- parse-cli ((args (list str)) (cli W7Cli)) -> W7Cli
+  (if (null args) cli
+    (let ((arg (car args)) (rst (cdr args)))
+      (cond
+        ((and (equal arg "--tier") (pairp rst))
+         (parse-cli (cdr rst) (make-W7Cli (car rst) (W7Cli-pack cli) (W7Cli-bench-bin cli)
+                                          (W7Cli-hostile cli) (W7Cli-bench cli) (W7Cli-emulated cli) nil)))
+        ((and (equal arg "--pack") (pairp rst))
+         (parse-cli (cdr rst) (make-W7Cli (W7Cli-tier cli) (car rst) (W7Cli-bench-bin cli)
+                                          (W7Cli-hostile cli) (W7Cli-bench cli) (W7Cli-emulated cli) nil)))
+        ((and (equal arg "--bench-bin") (pairp rst))
+         (parse-cli (cdr rst) (make-W7Cli (W7Cli-tier cli) (W7Cli-pack cli) (car rst)
+                                          (W7Cli-hostile cli) (W7Cli-bench cli) (W7Cli-emulated cli) nil)))
+        ((equal arg "--hostile")
+         (parse-cli rst (make-W7Cli (W7Cli-tier cli) (W7Cli-pack cli) (W7Cli-bench-bin cli)
+                                    t (W7Cli-bench cli) (W7Cli-emulated cli) nil)))
+        ((equal arg "--bench")
+         (parse-cli rst (make-W7Cli (W7Cli-tier cli) (W7Cli-pack cli) (W7Cli-bench-bin cli)
+                                    (W7Cli-hostile cli) t (W7Cli-emulated cli) nil)))
+        ((equal arg "--emulated")
+         (parse-cli rst (make-W7Cli (W7Cli-tier cli) (W7Cli-pack cli) (W7Cli-bench-bin cli)
+                                    (W7Cli-hostile cli) (W7Cli-bench cli) t nil)))
+        (t (make-W7Cli "" "" "" nil nil nil t))))))
+
+;; Compare the saved (c0, s0) and post-leave (c1, s1) FENV control/status words in regs32; returns failures.
+(def- chk-restore ((regs32 int)) -> i64 (!io !ffi)
+  (let ((c0 (ffi-read-u64 regs32 0)) (s0 (ffi-read-u64 regs32 8))
+        (c1 (ffi-read-u64 regs32 16)) (s1 (ffi-read-u64 regs32 24)))
+    (fx+ (if (= c1 c0) 0 (report-diff "hostile_ctrl_restore" (mod c1 4294967296) (mod c0 4294967296)))
+         (if (= s1 s0) 0 (report-diff "hostile_stat_restore" (mod s1 4294967296) (mod s0 4294967296))))))
+
+;; Return st with extra failures added.
+(def- add-fails ((st PackSt) (n i64)) -> PackSt
+  (make-PackSt (PackSt-s-canon st) (PackSt-edge-mask st) (PackSt-sweep-mask st) (PackSt-nan-mask st)
+               (PackSt-gemv-mask st) (PackSt-s-guards st) (PackSt-s-benches st) (PackSt-s-hostile st)
+               (PackSt-s-ahp st) (PackSt-ahp-rec st) (PackSt-checks st) (fx+ (PackSt-fails st) n) (PackSt-bench-ok st)))
+
+;; Run the FULL W7P1 parity suite (pack, GEMV, NaN, guard rows and ABI guards) inside the ampk_fenv bracket,
+;; optionally primed with the hostile caller FENV, then verify exact control/status restore even on failure.
+(def- run-bracketed-parity ((hostile bool) (raw int) (nbytes i64) (tr int) (w-buf int) (a-buf int)
+                            (out-c int) (out-a int) (out-nc int) (want-row int) (bench-want int)
+                            (regs32 int)) -> PackSt (!io !ffi)
+  (let* ((_ (fe/enter hostile regs32))
+         (st (run-pack-buf raw nbytes tr w-buf a-buf out-c out-a out-nc want-row bench-want -1))
+         (_ (fe/leave regs32)))
+    (add-fails st (chk-restore regs32))))
+
+;; Additional bracketed AHP=1 row probe: all 4 kernels must widen the f16 +Inf scale to IEEE +Inf inside the
+;; bracket, and the caller FENV must be restored exactly; returns failures.
+(def- run-ahp-bracket ((hostile bool) (tr int) (w int) (a int) (ahp int) (regs32 int)) -> i64 (!io !ffi)
+  (if (= ahp 0)
+    (progn (print-err "[FAIL] hostile_ahp_probe: missing AHP record") 1)
+    (let* ((_ (x-copy w ahp 34)) (_ (x-copy a (ffi-ptr-add ahp 34) 36))
+           (_ (fe/enter hostile regs32))
+           (d0 (x-dot1 0 tr w a 1)) (d1 (x-dot1 1 tr w a 1)) (d2 (x-dot1 2 tr w a 1)) (d3 (x-dot1 3 tr w a 1))
+           (_ (fe/leave regs32)))
+      (fx+ (chk-restore regs32)
+           (if (and (fx= d0 2139095040) (fx= d1 2139095040) (fx= d2 2139095040) (fx= d3 2139095040))
+             0
+             (report-diff "hostile_ahp_probe" (if (fx= d0 2139095040) (if (fx= d1 2139095040) (if (fx= d2 2139095040) d3 d2) d1) d0)
+                          2139095040))))))
+
+;; Unbracketed AArch64 FPCR.AHP=1 probe (informational, +1 check); missing AHP record is a failure.
+(def- run-ahp-unbracketed ((tr int) (w int) (a int) (ahp int) (hr (pair i64 i64))) -> (pair i64 i64) (!io !ffi)
+  (if (= ahp 0)
+    (cons (fx+ (car hr) 1) (cdr hr))
+    (let* ((_ (x-copy w ahp 34)) (_ (x-copy a (ffi-ptr-add ahp 34) 36))
+           (_ (fe/set-mode 67108864))
+           (got (x-dot1 1 tr w a 1))
+           (_ (fe/reset)))
+      (print (if (fx= got 2139095040)
+               "[INFO] aarch64 AHP=1 probe: f16 widen remained IEEE +Inf even without bracket"
+               "[INFO] aarch64 AHP=1 probe: hardware fcvt s,h diverged without bracket (confirming ampk_fenv_call requirement)"))
+      (cons (car hr) (fx+ (cdr hr) 1)))))
+
+;; Run the additional bracketed AHP probe, then unbracketed hostile parity + AArch64 AHP=1 probe.
+(def- run-hostile-suite ((cli W7Cli) (tr int) (raw int) (pack-len i64) (st PackSt)
+                         (w-buf int) (a-buf int) (out-c int) (out-a int) (out-nc int)
+                         (want-row int) (bench-want int) (regs32 int)) -> (pair i64 i64) (!io !ffi)
+  (let* ((ahp (PackSt-ahp-rec st))
+         (w (ffi-ptr-add w-buf (fx- (k-w-cap) 34)))
+         (a (ffi-ptr-add a-buf (fx- (k-a-cap) 36)))
+         (f-brk (if (fx= (PackSt-fails st) 0) (run-ahp-bracket (W7Cli-hostile cli) tr w a ahp regs32) 0))
+         (fails0 (fx+ (PackSt-fails st) f-brk))
+         (checks0 (PackSt-checks st)))
+    (if (or (not (W7Cli-hostile cli)) (not (fx= fails0 0)))
+      (cons fails0 checks0)
+      (let* ((arch (x-arch-kind))
+             (modes (cond
+                      ((fx= arch 0) (list 24448 16256 32640 40896 57280 65472))
+                      ((fx= arch 1) (list 4194304 8388608 12582912 16777216 62914560))
+                      (t nil)))
+             (hr (run-hostile-modes modes raw pack-len tr w-buf a-buf out-c out-a out-nc want-row bench-want fails0 checks0)))
+        (if (fx= arch 1) (run-ahp-unbracketed tr w a ahp hr) hr)))))
+
+;; True iff every pointer in ps is non-NULL.
+(def- all-nonnull? ((ps (list int))) -> bool
+  (cond ((null ps) t) ((= (car ps) 0) nil) (t (all-nonnull? (cdr ps)))))
+
+;; Release W7 guarded buffers and ordinary scratch buffers in reverse acquisition order.
+(def- release-w7-bufs ((w-buf int) (a-buf int) (out-c int) (out-res int) (out-a int) (out-nc int)
+                        (want-row int) (bench-want int) (regs32 int)) -> i64 !ffi
+  (if (not (= out-nc 0)) (x-guarded-free out-nc 256 0) nil)
+  (if (not (= out-a 0)) (x-guarded-free out-a 256 0) nil)
+  (if (not (= out-res 0)) (x-guarded-free out-res 256 0) nil)
+  (if (not (= out-c 0)) (x-guarded-free out-c 256 0) nil)
+  (if (not (= a-buf 0)) (x-guarded-free a-buf (k-a-cap) 0) nil)
+  (if (not (= w-buf 0)) (x-guarded-free w-buf (k-w-cap) 0) nil)
+  (if (not (= regs32 0)) (x-buf-free regs32 (fe/bytes)) nil)
+  (if (not (= bench-want 0)) (x-buf-free bench-want 256) nil)
+  (if (not (= want-row 0)) (x-buf-free want-row 256) nil)
+  0)
+
+;; Entrypoint: parse CLI flags, run W7P1 parity + hostile fenv + benchmarks, and print exact PASS/FAIL.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((argv (sys-argv))
+         (cli (parse-cli (if (pairp argv) (cdr argv) nil) (make-W7Cli "scalar" "" "" nil nil nil nil))))
+    (if (W7Cli-bad cli)
+      (progn (print-err "usage: w7_harness [--tier NAME] --pack PATH [--bench-bin PATH] [--hostile] [--bench] [--emulated]") 2)
+      (let* ((tr (x-find-tier (W7Cli-tier cli)))
+             (np (if (= tr 0) 0 (x-tier-name tr)))
+             (tn-raw (if (= np 0) nil (ffi-read-cstr np 64)))
+             (tn (if (null tn-raw) "" tn-raw)))
+        (if (or (= tr 0) (not (equal tn (W7Cli-tier cli))) (fx= (x-tier-has-dot tr) 0)
+                (equal (W7Cli-pack cli) "") (and (W7Cli-bench cli) (equal (W7Cli-bench-bin cli) "")))
+          (progn (print-err "[FAIL] missing required tier/--pack/--bench-bin argument") 2)
+          (let ((p8 (x-buf-alloc 8)))
+            (if (= p8 0)
+              (progn (print-err "[FAIL] w7_harness: scratch allocation failed") 2)
+              (let* ((pack-len (x-read-file (W7Cli-pack cli) p8))
+                     (pack-raw (if (fx<= pack-len 0) 0 (ffi-read-ptr p8 0))))
+                (x-buf-free p8 8)
+                (if (or (fx<= pack-len 0) (= pack-raw 0))
+                  (progn (print-err "[FAIL] w7_pack: could not read W7P1 file") 1)
+                  (let* ((want-row (x-buf-alloc 256)) (bench-want (x-buf-alloc 256)) (regs32 (x-buf-alloc (fe/bytes)))
+                         (scr-ok (all-nonnull? (list want-row bench-want regs32)))
+                         (w-buf (if scr-ok (x-guarded (k-w-cap)) 0))
+                         (a-buf (if (not (= w-buf 0)) (x-guarded (k-a-cap)) 0))
+                         (out-c (if (not (= a-buf 0)) (x-guarded 256) 0))
+                         (out-res (if (not (= out-c 0)) (x-guarded 256) 0))
+                         (out-a (if (not (= out-res 0)) (x-guarded 256) 0))
+                         (out-nc (if (not (= out-a 0)) (x-guarded 256) 0))
+                         (grd-ok (all-nonnull? (list w-buf a-buf out-c out-res out-a out-nc)))
+                         (rc
+                           (cond
+                             ((not scr-ok) (progn (print-err "[FAIL] w7_harness: scratch allocation failed") 2))
+                             ((not grd-ok)
+                              (progn (print-err "[FAIL] w7_harness: guard pages unavailable") 2))
+                             ((not (fx= (x-init) 0))
+                              (progn (print-err "[FAIL] w7_harness: alien_lib_init failed") 2))
+                             (t
+                              (let* ((st (run-bracketed-parity (W7Cli-hostile cli) pack-raw pack-len tr w-buf a-buf
+                                                               out-c out-a out-nc want-row bench-want regs32))
+                                     (hr (run-hostile-suite cli tr pack-raw pack-len st w-buf a-buf out-c out-a out-nc
+                                                            want-row bench-want regs32))
+                                     (brc (if (and (W7Cli-bench cli) (fx= (car hr) 0))
+                                            (run-benchmarks tr (W7Cli-bench-bin cli) (W7Cli-emulated cli)
+                                                            (PackSt-bench-ok st) bench-want w-buf a-buf out-c
+                                                            out-res out-a out-nc)
+                                            0))
+                                     (_ (x-shut))
+                                     (htag (if (W7Cli-hostile cli)
+                                             (cat " (bracketed AHP/hostile fenv restore + "
+                                                  "unbracketed directed-rounding/FTZ parity)")
+                                             "")))
+                                (if (or (not (fx= (car hr) 0)) (not (fx= brc 0)))
+                                  (progn (print-err "[FAIL] w7_harness failed") 1)
+                                  (progn
+                                    (print (bytes-concat (list "[PASS] w7_harness: " (str (cdr hr))
+                                                               " bit-exact ULP=0 checks (" (str (PackSt-s-canon st))
+                                                               " canonical DQ8 vectors) vs AMPK " tn htag)))
+                                    0)))))))
+                    (release-w7-bufs w-buf a-buf out-c out-res out-a out-nc want-row bench-want regs32)
+                    rc))))))))))

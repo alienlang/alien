@@ -110,7 +110,7 @@
 ;; The ml_mobile structural and plan validators with the harness that replays the container fixtures (Section 10.2).
 (def- mlm-format-srcs ((wd str)) -> (list str)
   (append (mlm-validator-srcs wd) (list "-DAMPK_HOSTED_NO_MAIN"
-    "tests/ml_mobile/format_bridge.c" "tests/ml_mobile/harness_hosted.c")))
+    "tests/ml_mobile/harness/format_bridge.c" "tests/ml_mobile/harness/harness_hosted.c")))
 
 ;; All harnesses that link the PLAN caller need its hidden Typed Alien-S geometry object.
 (def- mlm-validator-srcs ((wd str)) -> (list str)
@@ -135,16 +135,16 @@
 
 ;; The ml_mobile speech runtime units and Wave 5 speech harness (Section 10.2).
 (def- mlm-speech-srcs ((wd str)) -> (list str)
-  (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/speech_harness.c")))
+  (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/runtime/speech_harness.c")))
 
 ;; The ml_mobile vision runtime units and Wave 6 vision harness (Section 10.2).
 (def- mlm-vision-srcs ((wd str)) -> (list str)
-  (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/vision_harness.c")))
+  (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/runtime/vision_harness.c")))
 
 ;; The ml_mobile tokenizer bridge sources (Section 7.8 & Section 10.2).
 (def- mlm-tok-srcs ((wd str)) -> (list str)
-  (list "-DAMPK_HOSTED_NO_MAIN" "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/tok_bridge.c"
-        "tests/ml_mobile/harness_hosted.c" (sh/path-join wd "mlm_ampk_view_s.o")
+  (list "-DAMPK_HOSTED_NO_MAIN" "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/harness/tok_bridge.c"
+        "tests/ml_mobile/harness/harness_hosted.c" (sh/path-join wd "mlm_ampk_view_s.o")
         (sh/path-join wd "mlm_tok_native.o")))
 
 ;; Resolve the Alien --target triple for the current host OS and architecture.
@@ -259,15 +259,15 @@
 (def- dbm-conf-spec ((wd str)) -> any !exec
   (vec "db_mobile c_store_conformance_suite.o build"
        (list "build/alien" "--target" (dbm-host-target) "--strict-types" "-O2" "--lib-dir" "lib"
-             "--file" "tests/db_mobile/c_store_conformance_suite.aln"
+             "--file" "tests/db_mobile/c_core/c_store_conformance_suite.aln"
              "--out-obj" (sh/path-join wd "dbm_c_store_conformance.o"))
        nil nil 300))
 
 ;; The db_mobile native C11 core & POSIX conformance suite sources (linked with Pure-Alien suite + leaf_s objs).
 (def- dbm-core-srcs ((wd str)) -> (list str)
   (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c"
-        "tests/db_mobile/adm_test_posix_shim.c"
-        "tests/db_mobile/c_store_conformance_shim.c"
+        "tests/db_mobile/c_core/adm_test_posix_shim.c"
+        "tests/db_mobile/c_core/c_store_conformance_shim.c"
         (sh/path-join wd "dbm_c_store_conformance.o")
         (sh/path-join wd "host_codec_native.o")
         (sh/path-join wd "adm_core_leaf_s.o")

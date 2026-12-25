@@ -3,7 +3,7 @@
 ;;; the one-shot builtins (r46_uring_mmap_fd_range): the SQE and pwrite64/pread64 keep only 32 bits of fd, so
 ;;; fd + k * 2^32 used to overwrite or read the open file behind fd through a persistent ring. A ring whose own fd was
 ;;; closed behind the runtime must fail fast with EBADF and leave every slot reusable. The strace-driven stale-SQE
-;;; cases live in tests/db/r109_uring_ring_fault_test.aln.
+;;; cases live in tests/db/storage/r109_uring_ring_fault_test.aln.
 
 ;; Out-of-range descriptor values; the first four have the same low 32 bits as fd, so the kernel would see fd.
 (def- bad-fds ((fd i64)) -> (list i64)

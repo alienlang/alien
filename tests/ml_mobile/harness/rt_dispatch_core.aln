@@ -1,0 +1,715 @@
+;;; tests/ml_mobile/harness/rt_dispatch_core.aln -- Shared Pure-Alien CPU dispatch and active-tier
+;;; bit-exact parity core (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.1 and 10.2).
+;;; Runs identically on hosted x86-64, freestanding AArch64, and Wasm32 (SIMD128 / Relaxed-SIMD)
+;;; through the minimal C11 bridge tests/ml_mobile/harness/dispatch_bridge.c.
+
+(module rt_dispatch_core
+  (export run-dispatch-test native-buf-alloc native-buf-free)
+
+  (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
+  (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
+  (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
+  (extern-c x-tgt-kind "dt_target_kind" () -> i32)
+  (extern-c x-scalar-tier "dt_scalar_tier" () -> c-ptr)
+  (extern-c x-feats "dt_detect_feats" () -> i32)
+  (extern-c x-sel-det "dt_select_detected" () -> c-ptr)
+  (extern-c x-sel-frc "dt_select_forced" ((mask i32)) -> c-ptr)
+  (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
+  (extern-c x-supported "dt_tier_supported" ((t c-ptr) (mask i32)) -> i32)
+  (extern-c x-sym-count "dt_sym_count" () -> i32)
+  (extern-c x-sym-name "dt_sym_name" ((i i32)) -> c-ptr)
+  (extern-c x-sym-addr "dt_sym_addr" ((i i32)) -> u64)
+  (import rt_tier_calls :only (x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt))
+  (extern-c x-dot-q8-4r "dt_dot_q8_4r" ((t c-ptr) (w c-ptr) (rs u32) (a c-ptr) (nb u32) (out c-ptr)) -> void)
+  (extern-c x-dot-q8-l2-rg "dt_dot_q8_l2_rg" ((t c-ptr) (q c-ptr) (s c-ptr) (qrg u32) (srg u32) (nrg u32)
+                                              (ap c-ptr) (m u32) (nb u32) (out c-ptr)) -> void)
+  (extern-c x-dot-qk-mt "dt_dot_qk_mt" ((t c-ptr) (is-q6 i32) (h c-ptr) (hs u32) (q c-ptr) (qs u32)
+                                        (ap c-ptr) (m u32) (nb u32) (out c-ptr)) -> void)
+  (extern-c x-dot-qk-4r "dt_dot_qk_4r" ((t c-ptr) (is-q6 i32) (h c-ptr) (hs u32) (hrs u32) (q c-ptr) (qs u32)
+                                        (qrs u32) (nrg u32) (ap c-ptr) (m u32) (nb u32) (out c-ptr)) -> void)
+
+  ;; Read pointer slot idx from base ptr p. psz is sizeof(void *), 4 on Wasm32 and 8 on LP64; each entry point
+  ;; supplies it, and harness_io.h pins the ampk_tier layout for that width.
+  (def- read-ptr-at ((psz i64) (p int) (idx i64)) -> int !ffi
+    (cond
+      ((= p 0) 0)
+      ((fx= psz 4) (ffi-read-u32 p (fx* idx 4)))
+      (t (ffi-read-ptr p (fx* idx 8)))))
+
+  ;; Write pointer p at index idx of pointer array ap (4B on wasm32, 8B on LP64).
+  (def- x-set-ptr ((psz i64) (ap int) (idx i64) (p int)) -> i64 !ffi
+    (if (fx= psz 4) (ffi-write-i32 ap (fx* idx 4) p) (ffi-write-ptr ap (fx* idx 8) p)) 0)
+
+  ;; Return independent canonical address of ampk_tier_scalar (not via ampk_find_tier; ABI pinned in harness_io.h).
+  (def- x-scalar () -> int !ffi (x-scalar-tier))
+
+  ;; Return C name pointer of tier t (slot 0 of ampk_tier).
+  (def- x-tname ((psz i64) (tr int)) -> int !ffi (read-ptr-at psz tr 0))
+
+  ;; Return address of ampk_tier function-pointer slot 0..20 (after name slot 0).
+  (def- x-slot ((psz i64) (tr int) (slot i64)) -> int !ffi
+    (if (or (= tr 0) (fx< slot 0) (fx> slot 20)) 0 (read-ptr-at psz tr (fx+ slot 1))))
+
+  ;; Return 1 iff optional tier op (0=q8_l2_rg@10, 1=q8_4r@3, 2=q4k_4r@18, 3=q6k_4r@19) is non-NULL.
+  (def- x-has-op ((psz i64) (tr int) (op i64)) -> i64 !ffi
+    (let ((slot (cond ((fx= op 0) 10) ((fx= op 1) 3) ((fx= op 2) 18) ((fx= op 3) 19) (t -1))))
+      (if (and (fx>= slot 0) (not (= (x-slot psz tr slot) 0))) 1 0)))
+
+  ;; Allocate one zeroed buffer via native hx_buf_alloc (calloc on hosted, mmap on AArch64).
+  (def native-buf-alloc ((n i64)) -> int !ffi (x-buf-alloc n))
+
+  ;; Release one buffer via native hx_buf_free (no-op for NULL).
+  (def native-buf-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-buf-free p n) nil) 0)
+
+  ;; Release every (ptr . bytes) entry in ps using free-fn (caller passes reverse acquisition order).
+  (def- free-bufs ((free-fn (fn (int i64) i64 !ffi)) (ps (list (pair int i64)))) -> i64 !ffi
+    (if (null ps) 0
+      (let ((p (car (car ps))) (n (cdr (car ps))))
+        (if (not (= p 0)) (funcall free-fn p n) 0)
+        (free-bufs free-fn (cdr ps)))))
+
+  ;; Allocate one independent zeroed buffer per size in szs; frees acc in reverse order and returns nil on OOM.
+  (def- (alloc-bufs !e) ((alloc-fn (fn (i64) int !e)) (free-fn (fn (int i64) i64 !ffi))
+                         (szs (list i64)) (acc (list (pair int i64))))
+    -> (? (list (pair int i64))) (!ffi !e)
+    (if (null szs)
+      (reverse acc)
+      (let* ((n (car szs)) (p (funcall alloc-fn n)))
+        (if (= p 0)
+          (progn (free-bufs free-fn acc) (puts 2 "[FAIL] dispatch: scratch allocation failed\n") nil)
+          (alloc-bufs alloc-fn free-fn (cdr szs) (cons (cons p n) acc))))))
+
+  ;; Append each buffer pointer from ps into acc.
+  (def- ptrs-vec-loop ((ps (list (pair int i64))) (acc (vec int))) -> (vec int)
+    (if (null ps) acc (ptrs-vec-loop (cdr ps) (vec-push acc (car (car ps))))))
+
+  ;; Extract pointer vector from an allocated (ptr . bytes) list.
+  (def- ptrs-vec ((ps (list (pair int i64)))) -> (vec int) (ptrs-vec-loop ps (vec)))
+
+  ;; Write string to stdout (fd=1) or stderr (fd=2) via portable hx_puts (works on x64, AArch64, Wasm32).
+  (def- puts ((fd i64) (s str)) -> i64 !ffi (x-puts fd s) 0)
+
+  ;; Copy n bytes from src+so to dst+do.
+  (def- copy-b ((dst int) (do i64) (src int) (so i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-u8 dst (fx+ do i) (ffi-read-u8 src (fx+ so i)))
+             (copy-b dst do src so (fx+ i 1) n))))
+
+  ;; Count byte mismatches between a+oa and b+ob over n bytes.
+  (def- diff-u8 ((a int) (oa i64) (b int) (ob i64) (i i64) (n i64) (bad i64)) -> i64 !ffi
+    (if (fx>= i n) bad
+      (let ((nb (if (fx= (ffi-read-u8 a (fx+ oa i)) (ffi-read-u8 b (fx+ ob i))) bad (fx+ bad 1))))
+        (diff-u8 a oa b ob (fx+ i 1) n nb))))
+
+  ;; Count u32 mismatches between a+oa and b+ob over n words.
+  (def- diff-u32 ((a int) (oa i64) (b int) (ob i64) (i i64) (n i64) (bad i64)) -> i64 !ffi
+    (if (fx>= i n) bad
+      (let ((nb (if (fx= (ffi-read-u32 a (fx+ oa (fx* i 4))) (ffi-read-u32 b (fx+ ob (fx* i 4)))) bad (fx+ bad 1))))
+        (diff-u32 a oa b ob (fx+ i 1) n nb))))
+
+  ;; Fill n u32 words at dst with val.
+  (def- fill-u32 ((dst int) (val i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-i32 dst (fx* i 4) val) (fill-u32 dst val (fx+ i 1) n))))
+
+  ;; Count u32 words at dst[0..n) not equal to want.
+  (def- chk-u32-eq ((dst int) (want i64) (i i64) (n i64) (bad i64)) -> i64 !ffi
+    (if (fx>= i n) bad
+      (chk-u32-eq dst want (fx+ i 1) n (if (fx= (ffi-read-u32 dst (fx* i 4)) want) bad (fx+ bad 1)))))
+
+  ;; Verify tier pointer name matches want; report diagnostic and return 1 on mismatch.
+  (def- expect-tier ((psz i64) (what str) (got int) (want str)) -> i64 !ffi
+    (let* ((np (if (= got 0) 0 (x-tname psz got)))
+           (gn-raw (if (= np 0) nil (ffi-read-cstr np 64)))
+           (gn (if (null gn-raw) "(none)" gn-raw)))
+      (if (and (not (= got 0)) (not (= np 0)) (equal gn want))
+        0
+        (progn (puts 2 (bytes-concat (list "[FAIL] dispatch " what ": got " gn " want " want "\n"))) 1))))
+
+  ;; Populate 8 tokens x 3 A8_32 blocks (incl. -128 at tk=6 and -0.0 f16 at tk=7, b=0).
+  (def- fill-qa-ext ((psz i64) (qa int) (ap8 int) (tk i64) (b i64)) -> i64 !ffi
+    (cond
+      ((fx>= tk 8) 0)
+      ((fx= b 0)
+       (x-set-ptr psz ap8 tk (ffi-ptr-add qa (fx* tk 108)))
+       (fill-qa-ext-blk qa tk 0 0 0)
+       (fill-qa-ext psz qa ap8 tk 1))
+      ((fx>= b 3) (fill-qa-ext psz qa ap8 (fx+ tk 1) 0))
+      (t (fill-qa-ext-blk qa tk b 0 0)
+         (fill-qa-ext psz qa ap8 tk (fx+ b 1)))))
+
+  ;; Populate one A8_32 block in qa_ext[tk][b].
+  (def- fill-qa-ext-blk ((qa int) (tk i64) (b i64) (i i64) (s32 i64)) -> i64 !ffi
+    (let ((ab (fx+ (fx* tk 108) (fx* b 36))))
+      (if (fx>= i 32)
+        (let ((z (and (fx= tk 7) (fx= b 0))))
+          (ffi-write-u8 qa ab (if z 0 (fxand (fx+ (fx* tk 13) (fx* b 7)) 255)))
+          (ffi-write-u8 qa (fx+ ab 1) (if z 128 56))
+          (ffi-write-u8 qa (fx+ ab 2) (fxand s32 255))
+          (ffi-write-u8 qa (fx+ ab 3) (fxand (fxshr s32 8) 255))
+          0)
+        (let ((v (if (fx= tk 6) -128 (fx- (fxmod (fx+ (fx* tk 19) (fx+ (fx* b 11) (fx* i 23))) 255) 127))))
+          (ffi-write-u8 qa (fx+ ab (fx+ 4 i)) (fxand v 255))
+          (fill-qa-ext-blk qa tk b (fx+ i 1) (fx+ s32 v))))))
+
+  ;; Fill L2 Q8_0 16 row-group weights & scales.
+  (def- fill-l2-16 ((l2q int) (l2s int) (i i64)) -> i64 !ffi
+    (if (fx>= i 12288)
+      (fill-l2-16-s l2s 0)
+      (progn
+        (ffi-write-u8 l2q i (if (fx< i 768) 128 (fxand (fxxor (fx+ (fx* i 19) 7) (fxshr i 5)) 255)))
+        (fill-l2-16 l2q l2s (fx+ i 1)))))
+
+  (def- fill-l2-16-s ((l2s int) (i i64)) -> i64 !ffi
+    (if (fx>= i 768) 0
+      (progn
+        (ffi-write-u8 l2s i (if (fx= i 0) 0 (fxand i 127)))
+        (ffi-write-u8 l2s (fx+ i 1) (if (fx= i 0) 128 (fxor 52 (fxand (fxshr i 3) 3))))
+        (fill-l2-16-s l2s (fx+ i 2)))))
+
+  ;; Verify dot_q8_0_l2_rg across nrg={9, 16} and m={1, 4, 5, 8} against scalar ref.
+  (def- chk-q8-rg-loop ((tr int) (ref int) (l2q int) (l2s int) (ap8 int) (rg-got int) (rg-ref int)
+                        (rgs (vec i64)) (ms (vec i64)) (ri i64) (mi i64) (bad i64)) -> i64 !ffi
+    (cond
+      ((fx>= ri 2) bad)
+      ((fx>= mi 4) (chk-q8-rg-loop tr ref l2q l2s ap8 rg-got rg-ref rgs ms (fx+ ri 1) 0 bad))
+      (t (let ((nrg (at rgs ri)) (mc (at ms mi)))
+           (x-dot-q8-l2-rg tr l2q l2s 768 48 nrg ap8 mc 3 rg-got)
+           (let ((nb (chk-q8-rg-verify ref l2q l2s ap8 rg-got rg-ref nrg mc 0 bad)))
+             (chk-q8-rg-loop tr ref l2q l2s ap8 rg-got rg-ref rgs ms ri (fx+ mi 1) nb))))))
+
+  (def- chk-q8-rg-verify ((ref int) (l2q int) (l2s int) (ap8 int) (rg-got int) (rg-ref int)
+                          (nrg i64) (mc i64) (rg i64) (bad i64)) -> i64 !ffi
+    (if (fx>= rg nrg) bad
+      (progn
+        (x-dot-mt ref 2 (ffi-ptr-add l2q (fx* rg 768)) (ffi-ptr-add l2s (fx* rg 48)) ap8 mc 3 rg-ref)
+        (chk-q8-rg-verify ref l2q l2s ap8 rg-got rg-ref nrg mc (fx+ rg 1)
+                          (diff-u32 rg-got (fx* (fx* rg (fx* mc 8)) 4) rg-ref 0 0 (fx* mc 8) bad)))))
+
+  ;; Fill Layout-0 4-row Q8_0 weights.
+  (def- fill-l0-q8 ((w int) (r i64) (b i64) (j i64)) -> i64 !ffi
+    (cond
+      ((fx>= r 4) 0)
+      ((fx>= b 3) (fill-l0-q8 w (fx+ r 1) 0 0))
+      ((fx= j 0)
+       (let ((wb (fx* (fx+ (fx* r 3) b) 34)) (z (and (fx= r 0) (fx= b 0))))
+         (ffi-write-u8 w wb (if z 0 (fxand (fx+ (fx* r 13) (fx* b 5)) 255)))
+         (ffi-write-u8 w (fx+ wb 1) (if z 128 54))
+         (ffi-write-u8 w (fx+ wb 2) (if (fx= r 1) 128 (fxand (fx+ (fx* r 29) (fx* b 17)) 255)))
+         (fill-l0-q8 w r b 1)))
+      ((fx>= j 32) (fill-l0-q8 w r (fx+ b 1) 0))
+      (t (let ((wb (fx* (fx+ (fx* r 3) b) 34)))
+           (ffi-write-u8 w (fx+ wb (fx+ 2 j)) (if (fx= r 1) 128 (fxand (fx+ (fx* r 29) (fx+ (fx* b 17) (fx* j 11))) 255)))
+           (fill-l0-q8 w r b (fx+ j 1))))))
+
+  ;; Check dot_q8_0_4r across 8 tokens.
+  (def- chk-q8-4r-toks ((tr int) (ref int) (l0 int) (qa int) (o4 int) (tk i64) (bad i64)) -> i64 !ffi
+    (if (fx>= tk 8) bad
+      (let ((atp (ffi-ptr-add qa (fx* tk 108))))
+        (x-dot-q8-4r tr l0 102 atp 3 o4)
+        (let ((nb (chk-q8-4r-rows ref l0 atp o4 0 bad)))
+          (chk-q8-4r-toks tr ref l0 qa o4 (fx+ tk 1) nb)))))
+
+  (def- chk-q8-4r-rows ((ref int) (l0 int) (atp int) (o4 int) (r i64) (bad i64)) -> i64 !ffi
+    (if (fx>= r 4) bad
+      (let ((wb (x-dot1 ref 1 (ffi-ptr-add l0 (fx* r 102)) atp 3)))
+        (chk-q8-4r-rows ref l0 atp o4 (fx+ r 1) (if (fx= (ffi-read-u32 o4 (fx* r 4)) wb) bad (fx+ bad 1))))))
+
+  ;; Batched Q8_0 Layout-2 row-group & Layout-0 4-row parity; returns -1 on allocation failure.
+  (def- (run-tier-batch-q8 !e) ((alloc-fn (fn (i64) int !e)) (free-fn (fn (int i64) i64 !ffi))
+                                (psz i64) (tr int) (ref int)) -> i64 (!ffi !e)
+    (let ((has-rg (not (fx= (x-has-op psz tr 0) 0)))
+          (has-4r (not (fx= (x-has-op psz tr 1) 0))))
+      (if (and (not has-rg) (not has-4r))
+        0
+        (let ((bs (alloc-bufs alloc-fn free-fn (list 12288 768 864 64 4096 256 32 408 16) nil)))
+          (if (null bs)
+            -1
+            (let* ((pv (ptrs-vec bs))
+                   (l2q (at pv 0)) (l2s (at pv 1)) (qa (at pv 2)) (ap8 (at pv 3)) (rg-got (at pv 4))
+                   (rg-ref (at pv 5)) (c8 (at pv 6)) (l0 (at pv 7)) (o4 (at pv 8)))
+              (fill-qa-ext psz qa ap8 0 0)
+              (let* ((b1 (if (not has-rg) 0
+                           (progn
+                             (fill-l2-16 l2q l2s 0)
+                             (let ((b0 (chk-q8-rg-loop tr ref l2q l2s ap8 rg-got rg-ref
+                                                       (vec 9 16) (vec 1 4 5 8) 0 0 0)))
+                               (fill-u32 c8 1515870810 0 8)
+                               (x-dot-q8-l2-rg tr 0 0 0 0 0 ap8 1 2 c8)
+                               (x-dot-q8-l2-rg tr 0 0 0 0 1 0 0 2 c8)
+                               (let ((ba (chk-u32-eq c8 1515870810 0 8 b0)))
+                                 (x-dot-q8-l2-rg tr 0 0 0 0 1 ap8 1 0 c8)
+                                 (chk-u32-eq c8 0 0 8 ba))))))
+                     (b2 (if (not has-4r) b1
+                           (progn
+                             (fill-l0-q8 l0 0 0 0)
+                             (let ((ba (chk-q8-4r-toks tr ref l0 qa o4 0 b1)))
+                               (fill-u32 o4 1515870810 0 4)
+                               (x-dot-q8-4r tr 0 0 0 0 o4)
+                               (chk-u32-eq o4 0 0 4 ba))))))
+                (free-bufs free-fn (reverse bs))
+                b2)))))))
+
+  ;; Fill 8 tokens of A8_256 activations for K-quant batched checks.
+  (def- fill-qa256-8 ((psz i64) (ref int) (qa int) (ap8 int) (xv int) (tk i64) (i i64)) -> i64 !ffi
+    (cond
+      ((fx>= tk 8)
+       (fill-qa256-extremes qa 0)
+       (ffi-write-u8 qa (fx* 7 828) 0) (ffi-write-u8 qa (fx+ (fx* 7 828) 1) 0)
+       (ffi-write-u8 qa (fx+ (fx* 7 828) 2) 0) (ffi-write-u8 qa (fx+ (fx* 7 828) 3) 128)
+       0)
+      ((fx>= i 768)
+       (x-quant ref 1 xv 768 (ffi-ptr-add qa (fx* tk 828)))
+       (fill-qa256-8 psz ref qa ap8 xv (fx+ tk 1) 0))
+      (t (if (fx= i 0) (x-set-ptr psz ap8 tk (ffi-ptr-add qa (fx* tk 828))) nil)
+         (let ((v (f64* (f64 (fx- (fxmod (fx+ (fx* i (fx+ 13 (fx* tk 4))) (fx* tk 9)) 29) 14)) 0.19)))
+           (ffi-write-f32 xv (fx* i 4) v)
+           (fill-qa256-8 psz ref qa ap8 xv tk (fx+ i 1))))))
+
+  (def- fill-qa256-extremes ((qa int) (i i64)) -> i64 !ffi
+    (let ((base (fx* 6 828)))
+      (if (fx>= i 256) 0
+        (progn
+          (ffi-write-u8 qa (fx+ base (fx+ 20 i)) 128)
+          (if (fx< i 8) (ffi-write-u16 qa (fx+ base (fx+ 4 (fx* i 2))) 61440) nil)
+          (fill-qa256-extremes qa (fx+ i 1))))))
+
+  ;; Fill 64 rows x 3 blocks of Q4_K/Q6_K split and Layout-0 weights.
+  (def- fill-qk-weights ((h4 int) (q4 int) (h6 int) (q6 int) (l0-4 int) (l0-6 int) (r i64) (b i64)) -> i64 !ffi
+    (cond
+      ((fx>= r 64) 0)
+      ((fx>= b 3) (fill-qk-weights h4 q4 h6 q6 l0-4 l0-6 (fx+ r 1) 0))
+      (t (let ((idx (fx+ (fx* r 3) b)))
+           (fill-qk-blk h4 q4 h6 q6 r b idx 0)
+           (if (fx< r 8)
+             (progn
+               (copy-b l0-4 (fx* idx 144) h4 (fx* idx 16) 0 16)
+               (copy-b l0-4 (fx+ (fx* idx 144) 16) q4 (fx* idx 128) 0 128)
+               (copy-b l0-6 (fx* idx 210) q6 (fx* idx 192) 0 192)
+               (copy-b l0-6 (fx+ (fx* idx 210) 192) h6 (fx* idx 18) 0 18))
+             0)
+           (fill-qk-weights h4 q4 h6 q6 l0-4 l0-6 r (fx+ b 1))))))
+
+  (def- fill-qk-blk ((h4 int) (q4 int) (h6 int) (q6 int) (r i64) (b i64) (idx i64) (i i64)) -> i64 !ffi
+    (if (fx>= i 192) 0
+      (progn
+        (if (fx= i 0)
+          (let ((o4 (fx* idx 16)) (o6 (fx* idx 18)))
+            (ffi-write-u8 h4 o4 (if (and (fx= r 0) (fx= b 0)) 0 (fxand (fx* r 7) 255)))
+            (ffi-write-u8 h4 (fx+ o4 1) (if (and (fx= r 0) (fx= b 0)) 128 52))
+            (ffi-write-u8 h4 (fx+ o4 2) (fxand (fx* b 11) 255))
+            (ffi-write-u8 h4 (fx+ o4 3) 48)
+            (ffi-write-u8 h6 (fx+ o6 16) (if (and (fx= r 2) (fx= b 0)) 0 (fxand (fx* r 5) 255)))
+            (ffi-write-u8 h6 (fx+ o6 17) (if (and (fx= r 2) (fx= b 0)) 128 52)))
+          nil)
+        (if (and (fx>= i 4) (fx< i 16))
+          (ffi-write-u8 h4 (fx+ (fx* idx 16) i) (fxand (fx+ (fx* r 23) (fx+ (fx* b 17) (fx* i 41))) 255))
+          nil)
+        (if (fx< i 128)
+          (ffi-write-u8 q4 (fx+ (fx* idx 128) i) (if (fx= r 1) 255 (fxand (fx+ (fx* r 31) (fx+ (fx* b 13) (fx* i 19))) 255)))
+          nil)
+        (if (fx< i 16)
+          (ffi-write-u8 h6 (fx+ (fx* idx 18) i)
+                        (cond ((fx= r 0) 128) ((fx= r 1) 127)
+                              (t (fxand (fx+ (fx* r 17) (fx+ (fx* b 29) (fx* i 37))) 255))))
+          nil)
+        (ffi-write-u8 q6 (fx+ (fx* idx 192) i)
+                      (cond ((fx= r 0) 0) ((fx= r 1) 255)
+                            ((fx= r 3) (if (fx< i 128) (fxor (fxshl (fxand i 15) 4) (fxand i 15))
+                                         (fxand (fxxor (fx* i 85) (fx* b 85)) 255)))
+                            (t (fxand (fx+ (fx* r 43) (fx+ (fx* b 7) (fx* i 23))) 255))))
+        (fill-qk-blk h4 q4 h6 q6 r b idx (fx+ i 1)))))
+
+  ;; Check Q6_K extreme tokens (r=0..3, tk=6..7) on Layout-0 and Layout-3.
+  (def- chk-q6-ext ((tr int) (ref int) (l0-6 int) (q6 int) (h6 int) (qa int) (r i64) (tk i64) (bad i64)) -> i64 !ffi
+    (cond
+      ((fx>= r 4) bad)
+      ((fx>= tk 8) (chk-q6-ext tr ref l0-6 q6 h6 qa (fx+ r 1) 6 bad))
+      (t (let* ((atp (ffi-ptr-add qa (fx* tk 828)))
+                (b1 (if (fx= (x-dot1 tr 4 (ffi-ptr-add l0-6 (fx* r 630)) atp 3)
+                             (x-dot1 ref 4 (ffi-ptr-add l0-6 (fx* r 630)) atp 3)) bad (fx+ bad 1)))
+                (b2 (if (fx= (x-dot-l3 tr 1 (ffi-ptr-add q6 (fx* r 576)) (ffi-ptr-add h6 (fx* r 54)) atp 3)
+                             (x-dot-l3 ref 1 (ffi-ptr-add q6 (fx* r 576)) (ffi-ptr-add h6 (fx* r 54)) atp 3)) b1 (fx+ b1 1))))
+           (chk-q6-ext tr ref l0-6 q6 h6 qa r (fx+ tk 1) b2)))))
+
+  ;; Verify 4-row Q4_K / Q6_K batched output against Layout-3 scalar ref.
+  (def- chk-qk-4r-cells ((ref int) (is-q6 i64) (q int) (h int) (qa int) (out4 int) (nrg i64) (mc i64)
+                         (rg i64) (tk i64) (k i64) (bad i64)) -> i64 !ffi
+    (cond
+      ((fx>= rg nrg) bad)
+      ((fx>= tk mc) (chk-qk-4r-cells ref is-q6 q h qa out4 nrg mc (fx+ rg 1) 0 0 bad))
+      ((fx>= k 4) (chk-qk-4r-cells ref is-q6 q h qa out4 nrg mc rg (fx+ tk 1) 0 bad))
+      (t (let* ((row (fx+ (fx* rg 4) k))
+                (qs (if (fx= is-q6 1) 576 384)) (hs (if (fx= is-q6 1) 54 48))
+                (got (ffi-read-u32 out4 (fx* (fx+ (fx* (fx+ (fx* rg mc) tk) 4) k) 4)))
+                (want (x-dot-l3 ref is-q6 (ffi-ptr-add q (fx* row qs)) (ffi-ptr-add h (fx* row hs))
+                                (ffi-ptr-add qa (fx* tk 828)) 3)))
+           (chk-qk-4r-cells ref is-q6 q h qa out4 nrg mc rg tk (fx+ k 1) (if (fx= got want) bad (fx+ bad 1)))))))
+
+  ;; Verify Layout-0 4-row Q4_K / Q6_K output (nrg=2, m=8).
+  (def- chk-qk-4r-l0 ((ref int) (op i64) (l0 int) (rs i64) (qa int) (out4 int) (rg i64) (tk i64) (k i64) (bad i64)) -> i64 !ffi
+    (cond
+      ((fx>= rg 2) bad)
+      ((fx>= tk 8) (chk-qk-4r-l0 ref op l0 rs qa out4 (fx+ rg 1) 0 0 bad))
+      ((fx>= k 4) (chk-qk-4r-l0 ref op l0 rs qa out4 rg (fx+ tk 1) 0 bad))
+      (t (let* ((got (ffi-read-u32 out4 (fx* (fx+ (fx* (fx+ (fx* rg 8) tk) 4) k) 4)))
+                (want (x-dot1 ref op (ffi-ptr-add l0 (fx* (fx+ (fx* rg 4) k) rs)) (ffi-ptr-add qa (fx* tk 828)) 3)))
+           (chk-qk-4r-l0 ref op l0 rs qa out4 rg tk (fx+ k 1) (if (fx= got want) bad (fx+ bad 1)))))))
+
+  ;; Sweep nrg={9,16} x m={1,4,5,8} for dot_q4_k_4r and dot_q6_k_4r.
+  (def- chk-qk-4r-sweep ((tr int) (ref int) (h4 int) (q4 int) (h6 int) (q6 int) (qa int) (ap8 int) (out4 int)
+                         (has4 bool) (has6 bool) (rgs (vec i64)) (ms (vec i64)) (ri i64) (mi i64) (bad i64)) -> i64 !ffi
+    (cond
+      ((fx>= ri 2) bad)
+      ((fx>= mi 4) (chk-qk-4r-sweep tr ref h4 q4 h6 q6 qa ap8 out4 has4 has6 rgs ms (fx+ ri 1) 0 bad))
+      (t (let* ((nrg (at rgs ri)) (mc (at ms mi))
+                (b1 (if (not has4) bad
+                      (progn
+                        (x-dot-qk-4r tr 0 h4 16 48 q4 128 384 nrg ap8 mc 3 out4)
+                        (chk-qk-4r-cells ref 0 q4 h4 qa out4 nrg mc 0 0 0 bad))))
+                (b2 (if (not has6) b1
+                      (progn
+                        (x-dot-qk-4r tr 1 h6 18 54 q6 192 576 nrg ap8 mc 3 out4)
+                        (chk-qk-4r-cells ref 1 q6 h6 qa out4 nrg mc 0 0 0 b1)))))
+           (chk-qk-4r-sweep tr ref h4 q4 h6 q6 qa ap8 out4 has4 has6 rgs ms ri (fx+ mi 1) b2)))))
+
+  ;; Batched 4-row & multi-token Q4_K/Q6_K parity; returns -1 on allocation failure.
+  (def- (run-tier-batch-qk !e) ((alloc-fn (fn (i64) int !e)) (free-fn (fn (int i64) i64 !ffi))
+                                (psz i64) (tr int) (ref int)) -> i64 (!ffi !e)
+    (let ((bs (alloc-bufs alloc-fn free-fn (list 6624 64 3072 3072 24576 3456 36864 3456 5040 20 20 2048 16) nil)))
+      (if (null bs)
+        -1
+        (let* ((pv (ptrs-vec bs))
+               (qa (at pv 0)) (ap8 (at pv 1)) (xv (at pv 2)) (h4 (at pv 3)) (q4 (at pv 4))
+               (h6 (at pv 5)) (q6 (at pv 6)) (l0-4 (at pv 7)) (l0-6 (at pv 8))
+               (mg (at pv 9)) (mr (at pv 10)) (out4 (at pv 11)) (c4 (at pv 12)))
+          (fill-qa256-8 psz ref qa ap8 xv 0 0)
+          (fill-qk-weights h4 q4 h6 q6 l0-4 l0-6 0 0)
+          (x-dot-qk-mt tr 0 h4 16 q4 128 ap8 5 3 mg)
+          (x-dot-qk-mt ref 0 h4 16 q4 128 ap8 5 3 mr)
+          (let* ((b1 (diff-u32 mg 0 mr 0 0 5 0))
+                 (_ (x-dot-qk-mt tr 1 h6 18 q6 192 ap8 5 3 mg))
+                 (_ (x-dot-qk-mt ref 1 h6 18 q6 192 ap8 5 3 mr))
+                 (b2 (diff-u32 mg 0 mr 0 0 5 b1))
+                 (b3 (chk-q6-ext tr ref l0-6 q6 h6 qa 0 6 b2))
+                 (has4 (not (fx= (x-has-op psz tr 2) 0)))
+                 (has6 (not (fx= (x-has-op psz tr 3) 0)))
+                 (res
+                   (if (and (not has4) (not has6))
+                     b3
+                     (let* ((b4 (chk-qk-4r-sweep tr ref h4 q4 h6 q6 qa ap8 out4
+                                                 has4 has6 (vec 9 16) (vec 1 4 5 8) 0 0 b3))
+                            (b5 (if (not has4) b4
+                                  (progn
+                                    (x-dot-qk-4r tr 0 l0-4 144 432 (ffi-ptr-add l0-4 16) 144 432 2 ap8 8 3 out4)
+                                    (chk-qk-4r-l0 ref 3 l0-4 432 qa out4 0 0 0 b4))))
+                            (b6 (if (not has6) b5
+                                  (progn
+                                    (x-dot-qk-4r tr 1 (ffi-ptr-add l0-6 192) 210 630 l0-6 210 630 2 ap8 8 3 out4)
+                                    (chk-qk-4r-l0 ref 4 l0-6 630 qa out4 0 0 0 b5))))
+                            (_ (fill-u32 c4 1515870810 0 4))
+                            (b7 (if (not has4) b6
+                                  (progn
+                                    (x-dot-qk-4r tr 0 0 0 0 0 0 0 0 ap8 1 2 c4)
+                                    (x-dot-qk-4r tr 0 0 0 0 0 0 0 1 0 0 2 c4)
+                                    (let ((ba (chk-u32-eq c4 1515870810 0 4 b6)))
+                                      (x-dot-qk-4r tr 0 0 0 0 0 0 0 1 ap8 1 0 c4)
+                                      (let ((bb (chk-u32-eq c4 0 0 4 ba))) (fill-u32 c4 1515870810 0 4) bb)))))
+                            (b8 (if (not has6) b7
+                                  (progn
+                                    (x-dot-qk-4r tr 1 0 0 0 0 0 0 0 ap8 1 2 c4)
+                                    (x-dot-qk-4r tr 1 0 0 0 0 0 0 1 0 0 2 c4)
+                                    (let ((ba (chk-u32-eq c4 1515870810 0 4 b7)))
+                                      (x-dot-qk-4r tr 1 0 0 0 0 0 0 1 ap8 1 0 c4)
+                                      (chk-u32-eq c4 0 0 4 ba))))))
+                       b8))))
+            (free-bufs free-fn (reverse bs))
+            res)))))
+
+  ;; Fill x[0..512), y[0..512) with binary32 (float)k * 0.37f and (float)k * 0.21f. The constants are rounded
+  ;; to binary32 first; the f64 product of two binary32 values is exact, so the f32 store rounds exactly once.
+  (def- fill-rt-xy ((x int) (y int) (i i64)) -> i64 !ffi
+    (if (fx>= i 512) 0
+      (progn
+        (ffi-write-f32 x (fx* i 4) (f64* (f64 (fx- (fxmod (fx* i 37) 23) 11)) (f32-bits->f64 (k-f32-037-bits))))
+        (ffi-write-f32 y (fx* i 4) (f64* (f64 (fx- (fxmod (fx* i 11) 17) 8)) (f32-bits->f64 (k-f32-021-bits))))
+        (fill-rt-xy x y (fx+ i 1)))))
+
+  ;; Binary32 bit patterns of 0.37f and 0.21f.
+  (def- k-f32-037-bits () -> i64 1052602532)
+  (def- k-f32-021-bits () -> i64 1045891645)
+
+  ;; FNV-1a 32 over the little-endian bytes of n u32 words at p.
+  (def- fnv32-words ((p int) (i i64) (n i64) (h i64)) -> i64 !ffi
+    (if (fx>= i n) h
+      (let* ((w (ffi-read-u32 p (fx* i 4)))
+             (h0 (fxand (fx* (fxxor h (fxand w 255)) 16777619) 4294967295))
+             (h1 (fxand (fx* (fxxor h0 (fxand (fxshr w 8) 255)) 16777619) 4294967295))
+             (h2 (fxand (fx* (fxxor h1 (fxand (fxshr w 16) 255)) 16777619) 4294967295))
+             (h3 (fxand (fx* (fxxor h2 (fxand (fxshr w 24) 255)) 16777619) 4294967295)))
+        (fnv32-words p (fx+ i 1) n h3))))
+
+  ;; Pinned FNV-1a 32 of the generated x and y input bits (binary32 C reference); returns 0 or 1.
+  (def- chk-rt-xy-pin ((x int) (y int)) -> i64 !ffi
+    (if (and (fx= (fnv32-words x 0 512 2166136261) 357243003) (fx= (fnv32-words y 0 512 2166136261) 2298437283))
+      0
+      (progn (puts 2 "[FAIL] dispatch: generated binary32 x/y input bits differ from the pinned reference\n") 1)))
+
+  (def- fill-rt-blks ((w8 int) (w4 int) (w4k int) (w4kh int) (w4kq int) (w6k int) (w6kq int) (w6kh int) (b i64)) -> i64 !ffi
+    (if (fx>= b 2) 0
+      (progn
+        (ffi-write-u8 w8 (fx* b 34) 0) (ffi-write-u8 w8 (fx+ (fx* b 34) 1) 60)
+        (ffi-write-u8 w4 (fx* b 18) 0) (ffi-write-u8 w4 (fx+ (fx* b 18) 1) 56)
+        (fill-lin-b w8 (fx+ (fx* b 34) 2) 29 (fx* b 7) 0 32)
+        (fill-lin-b w4 (fx+ (fx* b 18) 2) 53 (fx* b 3) 0 16)
+        (let ((p4 (fx* b 144)) (p6 (fx* b 210)))
+          (ffi-write-u8 w4k p4 0) (ffi-write-u8 w4k (fx+ p4 1) 56)
+          (ffi-write-u8 w4k (fx+ p4 2) 0) (ffi-write-u8 w4k (fx+ p4 3) 52)
+          (fill-lin-b w4k p4 41 (fx* b 17) 4 144)
+          (copy-b w4kh (fx* b 16) w4k p4 0 16)
+          (copy-b w4kq (fx* b 128) w4k (fx+ p4 16) 0 128)
+          (fill-lin-b w6k p6 23 (fx* b 13) 0 208)
+          (ffi-write-u8 w6k (fx+ p6 208) 0) (ffi-write-u8 w6k (fx+ p6 209) 56)
+          (copy-b w6kq (fx* b 192) w6k p6 0 192)
+          (copy-b w6kh (fx* b 18) w6k (fx+ p6 192) 0 18))
+        (fill-rt-blks w8 w4 w4k w4kh w4kq w6k w6kq w6kh (fx+ b 1)))))
+
+  (def- fill-lin-b ((dst int) (base i64) (mul i64) (add i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx>= i end) 0
+      (progn (ffi-write-u8 dst (fx+ base i) (fxand (fx+ (fx* i mul) add) 255))
+             (fill-lin-b dst base mul add (fx+ i 1) end))))
+
+  (def- fill-f16-3800 ((dst int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-u8 dst (fx* i 2) 0) (ffi-write-u8 dst (fx+ (fx* i 2) 1) 56)
+             (fill-f16-3800 dst (fx+ i 1) n))))
+
+  ;; Check L1_mt and L2 for m in {1, 3}.
+  (def- chk-rt-mt ((tr int) (ref int) (l1q8 int) (l1q4 int) (l1s int) (l2q8 int) (l2q4 int) (l2s int)
+                   (ap int) (p8t int) (p8r int) (p4t int) (p4r int) (m i64) (bad i64)) -> i64 !ffi
+    (if (fx> m 3)
+      bad
+      (progn
+        (x-dot-mt tr 0 l1q8 l1s ap m 2 p8t)
+        (x-dot-mt ref 0 l1q8 l1s ap m 2 p8r)
+        (x-dot-mt tr 1 l1q4 l1s ap m 2 p4t)
+        (x-dot-mt ref 1 l1q4 l1s ap m 2 p4r)
+        (let* ((b1 (diff-u32 p8t 0 p8r 0 0 (fx* m 4) bad))
+               (b2 (diff-u32 p4t 0 p4r 0 0 (fx* m 4) b1)))
+          (x-dot-mt tr 2 l2q8 l2s ap m 2 p8t)
+          (x-dot-mt ref 2 l2q8 l2s ap m 2 p8r)
+          (x-dot-mt tr 3 l2q4 l2s ap m 2 p4t)
+          (x-dot-mt ref 3 l2q4 l2s ap m 2 p4r)
+          (->> b2
+            (diff-u32 p8t 0 p8r 0 0 (fx* m 8))
+            (diff-u32 p4t 0 p4r 0 0 (fx* m 8))
+            (chk-rt-mt tr
+              ref
+              l1q8
+              l1q4
+              l1s
+              l2q8
+              l2q4
+              l2s
+              ap
+              p8t
+              p8r
+              p4t
+              p4r
+              (fx+ m 2)))))))
+
+  ;; Check zero-size contracts (nb=0, n=0, m=0) on tier tr.
+  (def- chk-rt-zeros ((tr int) (ap int) (z4 int) (z8 int) (bad i64)) -> i64 !ffi
+    (let* ((b0 (fx+ bad
+                    (fx+ (fx+ (if (fx= (x-dot1 tr 1 0 0 0) 0) 0 1) (if (fx= (x-dot1 tr 2 0 0 0) 0) 0 1))
+                         (fx+ (fx+ (if (fx= (x-dot1 tr 3 0 0 0) 0) 0 1) (if (fx= (x-dot-l3 tr 0 0 0 0 0) 0) 0 1))
+                              (fx+ (if (fx= (x-dot1 tr 4 0 0 0) 0) 0 1)
+                                   (fx+ (if (fx= (x-dot-l3 tr 1 0 0 0 0) 0) 0 1) (if (fx= (x-dot1 tr 0 0 0 0) 0) 0 1)))))))
+           (_ (fill-u32 z4 1065353216 0 4))
+           (_ (x-dot-l1 tr 0 0 0 0 0 z4))
+           (b1 (chk-u32-eq z4 0 0 4 b0))
+           (_ (fill-u32 z4 1065353216 0 4))
+           (_ (x-dot-l1 tr 1 0 0 0 0 z4))
+           (b2 (chk-u32-eq z4 0 0 4 b1))
+           (_ (fill-u32 z8 1515870810 0 8))
+           (_ (x-dot-mt tr 2 0 0 0 0 2 z8))
+           (_ (x-dot-mt tr 3 0 0 0 0 2 z8))
+           (b3 (chk-u32-eq z8 1515870810 0 8 b2))
+           (_ (x-dot-mt tr 2 0 0 ap 1 0 z8))
+           (b4 (chk-u32-eq z8 0 0 8 b3))
+           (_ (fill-u32 z8 1065353216 0 8))
+           (_ (x-dot-mt tr 3 0 0 ap 1 0 z8)))
+      (chk-u32-eq z8 0 0 8 b4)))
+
+  ;; Run all active entry points of tier tr on fixed, batched, Layout-0/3, and boundary inputs vs scalar.
+  (def- (run-tier !e) ((alloc-fn (fn (i64) int !e)) (free-fn (fn (int i64) i64 !ffi))
+                       (psz i64) (tr int)) -> i64 (!ffi !e)
+    (let* ((ref (x-scalar))
+           (bs (alloc-bufs alloc-fn free-fn
+                 (list 2048 2048 216 72 552 552 68 36 256 128 16 512 256 32 288 256 32
+                       420 384 36 16 16 16 16 24 96 96 96 96 16 32)
+                 nil)))
+      (if (null bs)
+        1
+        (let* ((pv (ptrs-vec bs))
+               (x (at pv 0)) (y (at pv 1)) (qa (at pv 2)) (qs (at pv 3))
+               (qa256 (at pv 4)) (qs256 (at pv 5)) (w8 (at pv 6)) (w4 (at pv 7))
+               (l1q8 (at pv 8)) (l1q4 (at pv 9)) (l1s (at pv 10))
+               (l2q8 (at pv 11)) (l2q4 (at pv 12)) (l2s (at pv 13))
+               (w4k (at pv 14)) (w4kq (at pv 15)) (w4kh (at pv 16))
+               (w6k (at pv 17)) (w6kq (at pv 18)) (w6kh (at pv 19))
+               (o8t (at pv 20)) (o8r (at pv 21)) (o4t (at pv 22)) (o4r (at pv 23))
+               (ap (at pv 24)) (p8t (at pv 25)) (p8r (at pv 26))
+               (p4t (at pv 27)) (p4r (at pv 28)) (z4 (at pv 29)) (z8 (at pv 30)))
+          (fill-rt-xy x y 0)
+          (fill-rt-blks w8 w4 w4k w4kh w4kq w6k w6kq w6kh 0)
+          (let* ((b0 (fx+ (chk-rt-xy-pin x y) (if (fx= (x-quant tr 0 x 64 qa) (x-quant ref 0 x 64 qs)) 0 1)))
+                 (b1 (diff-u8 qa 0 qs 0 0 72 b0))
+                 (_ (x-quant ref 0 y 64 (ffi-ptr-add qa 72)))
+                 (_ (x-quant ref 0 (ffi-ptr-add x 256) 64 (ffi-ptr-add qa 144)))
+                 (b2 (if (fx= (x-quant tr 1 x 512 qa256) (x-quant ref 1 x 512 qs256)) b1 (fx+ b1 1)))
+                 (b3 (diff-u8 qa256 0 qs256 0 0 552 b2))
+                 (b4 (fx+ b3
+                          (fx+ (fx+ (if (fx= (x-dot1 tr 1 w8 qs 2) (x-dot1 ref 1 w8 qs 2)) 0 1)
+                                    (if (fx= (x-dot1 tr 2 w4 qs 2) (x-dot1 ref 2 w4 qs 2)) 0 1))
+                               (fx+ (fx+ (if (fx= (x-dot1 tr 3 w4k qs256 2) (x-dot1 ref 3 w4k qs256 2)) 0 1)
+                                         (if (fx= (x-dot-l3 tr 0 w4kq w4kh qs256 2) (x-dot1 ref 3 w4k qs256 2)) 0 1))
+                                    (fx+ (if (fx= (x-dot1 tr 4 w6k qs256 2) (x-dot1 ref 4 w6k qs256 2)) 0 1)
+                                         (if (fx= (x-dot-l3 tr 1 w6kq w6kh qs256 2)
+                                                  (x-dot1 ref 4 w6k qs256 2)) 0 1))))))
+                 (_ (fill-lin-b l1q8 0 19 5 0 256)) (_ (fill-lin-b l1q4 0 31 11 0 128)) (_ (fill-f16-3800 l1s 0 8))
+                 (_ (x-dot-l1 tr 0 l1q8 l1s qs 2 o8t)) (_ (x-dot-l1 ref 0 l1q8 l1s qs 2 o8r))
+                 (_ (x-dot-l1 tr 1 l1q4 l1s qs 2 o4t)) (_ (x-dot-l1 ref 1 l1q4 l1s qs 2 o4r))
+                 (b5 (diff-u32 o4t 0 o4r 0 0 4 (diff-u32 o8t 0 o8r 0 0 4 b4)))
+                 (_ (fill-lin-b l2q8 0 17 9 0 512)) (_ (fill-lin-b l2q4 0 27 3 0 256)) (_ (fill-f16-3800 l2s 0 16))
+                 (_ (x-set-ptr psz ap 0 qa))
+                 (_ (x-set-ptr psz ap 1 (ffi-ptr-add qa 72)))
+                 (_ (x-set-ptr psz ap 2 (ffi-ptr-add qa 144)))
+                 (b6 (chk-rt-mt tr ref l1q8 l1q4 l1s l2q8 l2q4 l2s ap p8t p8r p4t p4r 1 b5))
+                 (b7 (fx+ b6 (fx+ (if (fx= (x-dot1 tr 0 x y 64) (x-dot1 ref 0 x y 64)) 0 1)
+                                  (if (fx= (x-dot1 tr 0 x y 61) (x-dot1 ref 0 x y 61)) 0 1))))
+                 (b8 (chk-rt-zeros tr ap z4 z8 b7)))
+            (free-bufs free-fn (reverse bs))
+            (let ((bq8 (run-tier-batch-q8 alloc-fn free-fn psz tr ref)))
+              (if (fx< bq8 0)
+                1
+                (let ((bqk (run-tier-batch-qk alloc-fn free-fn psz tr ref)))
+                  (if (fx< bqk 0)
+                    1
+                    (let ((tot (fx+ b8 (fx+ bq8 bqk))))
+                      (if (not (fx= tot 0))
+                        (puts 2 "[FAIL] dispatch: the detected tier's kernels differ from the scalar tier\n")
+                        0)
+                      tot))))))))))
+
+  ;; One expected ampk_tier_supported row: tier name ("" = NULL tier), hwcap mask, expected 0/1 verdict.
+  (struct SuppRow (tier str) (mask i64) (want i64))
+
+  ;; Expected ampk_tier_supported matrix for target kind tk: (tier-name hwcap-mask expected) rows, where mask bit 0
+  ;; is ASIMDDP and bit 1 is I8MM; tier "" probes the NULL tier.
+  (def- supported-rows ((tk i64)) -> (list SuppRow)
+    (append
+      (list (make-SuppRow "scalar" 0 1) (make-SuppRow "" 3 0))
+      (cond
+        ((fx= tk 1) (list (make-SuppRow "neon" 0 1) (make-SuppRow "dotprod" 0 0) (make-SuppRow "i8mm" 0 0) (make-SuppRow "dotprod" 1 1)
+                          (make-SuppRow "i8mm" 1 0) (make-SuppRow "dotprod" 2 0) (make-SuppRow "i8mm" 2 0) (make-SuppRow "i8mm" 3 1)))
+        ((fx= tk 2) (list (make-SuppRow "wasm_simd128" 0 1)))
+        ((fx= tk 3) (list (make-SuppRow "wasm_simd128" 0 1) (make-SuppRow "wasm_relaxed" 0 1)))
+        (t nil))))
+
+  ;; Count supported-matrix rows whose raw native probe differs from the expectation (a missing tier counts).
+  (def- chk-supported-rows ((rows (list SuppRow)) (bad i64)) -> i64 !ffi
+    (if (null rows) bad
+      (let* ((r (car rows)) (nm (SuppRow-tier r))
+             (tr (if (equal nm "") 0 (x-find-tier nm)))
+             (ok (and (or (equal nm "") (not (= tr 0))) (fx= (x-supported tr (SuppRow-mask r)) (SuppRow-want r)))))
+        (if ok (chk-supported-rows (cdr rows) bad)
+          (progn (puts 2 (bytes-concat (list "[FAIL] dispatch: supported matrix row tier=" (if (equal nm "") "NULL" nm)
+                                             " mask=" (str (SuppRow-mask r)) " want=" (str (SuppRow-want r)) "\n")))
+                 (chk-supported-rows (cdr rows) (fx+ bad 1)))))))
+
+  ;; ampk_tier slot names (field order) used to build expected kernel symbol names.
+  (def- slot-bases () -> (vec str)
+    (vec "ampk_quant_a8_32" "ampk_quant_a8_256" "ampk_dot_q8_0_a8_32" "ampk_dot_q8_0_4r_a8_32" "ampk_dot_q4_0_a8_32"
+         "ampk_dot_q8_0_l1_a8_32" "ampk_dot_q8_0_l1_mt_a8_32" "ampk_dot_q4_0_l1_a8_32" "ampk_dot_q4_0_l1_mt_a8_32"
+         "ampk_dot_q8_0_l2_a8_32" "ampk_dot_q8_0_l2_rg_a8_32" "ampk_dot_q4_0_l2_a8_32" "ampk_dot_q4_k_a8_256"
+         "ampk_dot_q4_k_l3_a8_256" "ampk_dot_q4_k_mt_a8_256" "ampk_dot_q6_k_a8_256" "ampk_dot_q6_k_l3_a8_256"
+         "ampk_dot_q6_k_mt_a8_256" "ampk_dot_q4_k_4r_a8_256" "ampk_dot_q6_k_4r_a8_256" "ampk_dot_f32"))
+
+  ;; Expected implementation of each of the 21 slots per tier, one code per slot: s scalar, n neon, d dotprod,
+  ;; i i8mm, w wasm, r wasm_relaxed, - NULL.
+  (def- tier-codes ((tk i64)) -> (list (pair str str))
+    (append
+      (list (cons "scalar" "sss-ssssss-sssssss--s"))
+      (cond
+        ((fx= tk 1) (list (cons "neon" "nnn-nnnnnn-nnnnnnn--n") (cons "dotprod" "nndddddddd-dddddddddn")
+                          (cons "i8mm" "nndddddddiiiddddddiin")))
+        ((fx= tk 2) (list (cons "wasm_simd128" "wwwwwwwwwwwwwwwwwwwww")))
+        ((fx= tk 3) (list (cons "wasm_simd128" "wwwwwwwwwwwwwwwwwwwww") (cons "wasm_relaxed" "wwwwrwwrrwwrrrrrrrrrw")))
+        (t nil))))
+
+  ;; Symbol suffix for one slot code ("" for NULL).
+  (def- code-suffix ((c str)) -> str
+    (cond ((equal c "s") "scalar") ((equal c "n") "neon") ((equal c "d") "dotprod") ((equal c "i") "i8mm")
+          ((equal c "w") "wasm") ((equal c "r") "wasm_relaxed") (t "")))
+
+  ;; Name -> address map of every kernel symbol the bridge reports for this build.
+  (def- sym-map ((i i64) (n i64) (m (map str int))) -> (map str int) !ffi
+    (if (fx>= i n) m
+      (let ((nm (ffi-read-cstr (x-sym-name i) 128)))
+        (sym-map (fx+ i 1) n (if (null nm) m (put m nm (x-sym-addr i)))))))
+
+  ;; Count slots of tier tr whose raw slot address differs from its expected symbol's address (NULL when "-").
+  (def- chk-tier-slots ((psz i64) (tname str) (tr int) (codes str) (syms (map str int)) (k i64) (bad i64)) -> i64 !ffi
+    (if (fx>= k 21) bad
+      (let* ((sfx (code-suffix (sub codes k (fx+ k 1))))
+             (want-name (if (equal sfx "") "NULL" (cat (at (slot-bases) k) (cat "_" sfx))))
+             (want (if (equal sfx "") 0 (get-or syms want-name -1)))
+             (got (x-slot psz tr k)))
+        (if (and (not (= want -1)) (= got want))
+          (chk-tier-slots psz tname tr codes syms (fx+ k 1) bad)
+          (progn (puts 2 (bytes-concat (list "[FAIL] dispatch: tier " tname " slot " (str k) " is not " want-name "\n")))
+                 (chk-tier-slots psz tname tr codes syms (fx+ k 1) (fx+ bad 1)))))))
+
+  ;; Count wrong tier-table entries across every tier compiled into this target.
+  (def- chk-tier-tables ((psz i64) (tiers (list (pair str str))) (syms (map str int)) (bad i64)) -> i64 !ffi
+    (if (null tiers) bad
+      (let* ((nm (car (car tiers))) (tr (x-find-tier nm)))
+        (chk-tier-tables psz (cdr tiers) syms
+                         (if (= tr 0)
+                           (progn (puts 2 (bytes-concat (list "[FAIL] dispatch: tier " nm " missing from the registry\n"))) (fx+ bad 1))
+                           (chk-tier-slots psz nm tr (cdr (car tiers)) syms 0 bad))))))
+
+  ;; Full dispatch test body shared by native and Wasm32 entrypoints.
+  (def (run-dispatch-test !e) ((alloc-fn (fn (i64) int !e)) (free-fn (fn (int i64) i64 !ffi))
+                               (psz i64) (want str) (has-feats bool) (want-dp i64) (want-i8 i64))
+    -> i64 (!ffi !e)
+    (let* ((tk (x-tgt-kind))
+           (none (cond ((fx= tk 1) "neon") ((fx= tk 3) "wasm_relaxed") ((fx= tk 2) "wasm_simd128") (t "scalar")))
+           (dp (if (fx= tk 1) "dotprod" none))
+           (i8 none)
+           (both (if (fx= tk 1) "i8mm" none))
+           (b0 (expect-tier psz "on this CPU" (x-sel-det) want))
+           (b1 (if (not has-feats) b0
+                 (let ((fm (x-feats)))
+                   (if (and (fx= (fxand fm 1) want-dp) (fx= (fxand (fxshr fm 1) 1) want-i8))
+                     b0
+                     (progn (puts 2 "[FAIL] dispatch: detected features differ from the CPU model's (DotProd, I8MM)\n")
+                            (fx+ b0 1))))))
+           (b2 (fx+ b1
+                    (fx+ (fx+ (expect-tier psz "forced mask: no features" (x-sel-frc 0) none)
+                              (expect-tier psz "forced mask: DotProd" (x-sel-frc 1) dp))
+                         (fx+ (expect-tier psz "forced mask: I8MM without DotProd" (x-sel-frc 2) i8)
+                              (fx+ (expect-tier psz "forced mask: DotProd and I8MM" (x-sel-frc 3) both)
+                                   (expect-tier psz "registry lookup" (x-find-tier want) want))))))
+           (bs (chk-supported-rows (supported-rows tk) 0))
+           (_ (if (not (fx= bs 0)) (puts 2 "[FAIL] dispatch: ampk_tier_supported feature matrix mismatch\n") 0))
+           (bt (chk-tier-tables psz (tier-codes tk) (sym-map 0 (x-sym-count) (map)) 0))
+           (_ (if (not (fx= bt 0)) (puts 2 "[FAIL] dispatch: a tier table entry points at the wrong function\n") 0))
+           (b3 (fx+ b2 (fx+ bs bt)))
+           (b4 (if (fx= b3 0) (run-tier alloc-fn free-fn psz (x-sel-det)) b3)))
+      (if (not (fx= b4 0))
+        1
+        (progn
+          (puts 1 (bytes-concat (list "[PASS] dispatch selects " want
+                                      " on this CPU and its kernels run and match the scalar tier; every table entry is its tier's own function; the forced masks select their tiers\n")))
+          0)))))

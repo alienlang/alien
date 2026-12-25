@@ -1,0 +1,155 @@
+;;; tests/db_mobile/playground/playground_ctrl_suite.aln -- Pure-Alien native suite for the AlienDB Mobile playground boot step
+;;; machine (examples/db_mobile/playground/pg_step.aln "boot" plan): the in-memory boot, the OPFS-first boot under
+;;; the bridge's deadline, the opfs-unavailable fallback reason, the fed-back OPFS boot failure fallback, and
+;;; fail-closed refusal of malformed continuations (including an omitted resume result and an error map with extra
+;;; fields), driven with scripted op results and strict step shapes. Pure (--caps none --strict-types); run by
+;;; playground_pages_test.aln from a temp dir beside verbatim copies of the pg_*.aln modules (sibling import
+;;; resolution), even when DB_MOBILE_NO_WASM=1. Prints 0 when every group passes, else the 1-based failing group.
+
+(import json :as json)
+(import pg_fmt)
+(import pg_step)
+
+;; True when every needle occurs in s.
+(def- has-all ((s str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((fx< (string-find s (car needles) 0) 0) nil)
+    (t (has-all s (cdr needles)))))
+
+;; True when no needle occurs in s.
+(def- has-none ((s str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((fx>= (string-find s (car needles) 0) 0) nil)
+    (t (has-none s (cdr needles)))))
+
+;; Merge state delta object JSON delta over base object JSON (later members win when the core parses duplicates).
+(def- merge-obj ((base str) (delta str)) -> str
+  (cond
+    ((fx<= (len delta) 2) base)
+    ((fx<= (len base) 2) delta)
+    (t (cat (sub base 0 (fx- (len base) 1)) "," (sub delta 1 (len delta))))))
+
+;; Advance plan p one step from state JSON s with raw result JSON r, returning the raw core output.
+(def- step1 ((p str) (s str) (r str)) -> str
+  (let ((pr (json/parse (cat "{\"p\":" (jq p) ",\"s\":" s ",\"r\":" r "}"))))
+    (if (car pr) (step-str (cdr pr)) "")))
+
+;; Advance plan p one step from state JSON s with no "r" key in the message, returning the raw core output.
+(def- step-no-r ((p str) (s str)) -> str
+  (let ((pr (json/parse (cat "{\"p\":" (jq p) ",\"s\":" s "}"))))
+    (if (car pr) (step-str (cdr pr)) "")))
+
+;; Classify one core output m: the op JSON of a step, "done:<json>" for a terminal, or "!bad:" for any other shape.
+(def- (out-tag a) ((m a)) -> str
+  (cond
+    ((not (mapp m)) "!bad:")
+    ((and (has m "done") (not (has m "op")) (not (has m "s"))) (cat "done:" (json/stringify (get m "done"))))
+    ((and (has m "s") (has m "op") (not (has m "done")) (mapp (get m "s"))) (json/stringify (get m "op")))
+    (t "!bad:")))
+
+;; Return the state delta JSON of step output m.
+(def- (out-delta a) ((m a)) -> str
+  (if (and (mapp m) (has m "s")) (json/stringify (get m "s")) "{}"))
+
+;; Drive plan p from state s feeding scripted results rs (then null); returns every op JSON and the final tag
+;; (rethrow and fail ops end the trace, exactly as they throw in the bridge).
+(def- drive ((p str) (s str) (r str) (rs (list str)) (acc (list str)) (n i64)) -> (list str)
+  (let* ((out (step1 p s r))
+         (pr (json/parse out))
+         (tag (if (car pr) (out-tag (cdr pr)) "!bad:")))
+    (if (or (fx> n 64) (string-eq-at tag 0 "done:") (string-eq-at tag 0 "!bad:") (equal tag "{\"o\":\"rethrow\"}")
+            (has-all tag (list "\"o\":\"fail\"")))
+      (reverse (cons tag acc))
+      (drive p (merge-obj s (out-delta (cdr pr))) (if (null rs) "null" (car rs)) (if (null rs) nil (cdr rs))
+             (cons tag acc) (fx+ n 1)))))
+
+;; Run the boot plan from init state s with scripted results rs, joining the trace into one newline-separated string.
+(def- boot-trace ((s str) (rs (list str))) -> str
+  (string-join (drive "boot" s "null" rs nil 0) "\n"))
+
+;; The in-memory backend op JSON.
+(def- mem-op () -> str
+  "{\"mode\":\"In-Memory Fallback\",\"o\":\"backend\"}")
+
+;; The OPFS backend op JSON (deadline-bound, failure fed back).
+(def- opfs-op () -> str
+  "{\"c\":1,\"dl\":1,\"mode\":\"OPFS SyncAccessHandle\",\"o\":\"backend\",\"opfs\":1}")
+
+;; Without an OPFS preference the plan boots in memory directly: no probe, no fallback reason.
+(def- g-memory () -> bool
+  (let ((tr (boot-trace "{}" nil))
+        (no (boot-trace "{\"prefer\":false}" nil)))
+    (and (equal tr (cat (mem-op) "\ndone:{}")) (equal no tr))))
+
+;; A false OPFS probe records opfs-unavailable before the in-memory boot; a non-boolean verdict fails closed.
+(def- g-unavailable () -> bool
+  (let ((tr (boot-trace "{\"prefer\":true}" (list "false")))
+        (odd (boot-trace "{\"prefer\":true}" (list "1")))
+        (nul (boot-trace "{\"prefer\":true}" (list "null"))))
+    (and (equal tr (cat "{\"o\":\"opfs\"}\n{\"code\":\"opfs-unavailable\",\"msg\":\"OPFS SyncAccessHandle or Web "
+                        "Locks unavailable in this context\",\"o\":\"fallback\"}\n" (mem-op) "\ndone:{}"))
+         (equal odd "{\"o\":\"opfs\"}\n!bad:") (equal nul odd) (has-none tr (list (opfs-op))))))
+
+;; A successful OPFS boot finishes at once; any fed-back OPFS failure (timeout, foreign) records it, tears the
+;; OPFS handles down, and boots in memory.
+(def- g-opfs () -> bool
+  (let ((ok (boot-trace "{\"prefer\":true}" (list "true" "null")))
+        (late (boot-trace "{\"prefer\":true}" (list "true" "{\"$err\":\"timeout\"}")))
+        (foreign (boot-trace "{\"prefer\":true}" (list "true" "{\"$err\":\"foreign-error\"}"))))
+    (and (equal ok (cat "{\"o\":\"opfs\"}\n" (opfs-op) "\ndone:{}"))
+         (has-none ok (list "\"o\":\"fallback\"" (mem-op)))
+         (equal late (cat "{\"o\":\"opfs\"}\n" (opfs-op) "\n{\"o\":\"fallback\"}\n" (mem-op) "\ndone:{}"))
+         (equal foreign late) (opfs-bad-p (list "1" "true" "[]" "{\"x\":1}" "{\"$err\":\"\"}" "{\"$err\":5}")))))
+
+;; True when every malformed OPFS backend result in rs fails the boot closed right after the OPFS backend op.
+(def- opfs-bad-p ((rs (list str))) -> bool
+  (cond
+    ((null rs) t)
+    ((not (equal (boot-trace "{\"prefer\":true}" (list "true" (car rs)))
+                 (cat "{\"o\":\"opfs\"}\n" (opfs-op) "\n!bad:")))
+     nil)
+    (t (opfs-bad-p (cdr rs)))))
+
+;; True when every boot continuation (state JSON . result JSON) in cs yields "" (the bridge then fails closed).
+(def- all-refused ((cs (list (pair str str)))) -> bool
+  (cond
+    ((null cs) t)
+    ((not (equal (step1 "boot" (car (car cs)) (cdr (car cs))) "")) nil)
+    (t (all-refused (cdr cs)))))
+
+;; Malformed messages, non-integer or out-of-range pcs, and wrong-shape results yield "" (never a restart or a
+;; done), and the plan never loops.
+(def- g-shapes () -> bool
+  (and (equal (step1 "boot" "[]" "null") "")
+       (has-all (step1 "boot" "{\"pc\":3}" "null") (list "\"pc\":4" "\"mode\":\"In-Memory Fallback\""))
+       (equal (step1 "boot" "{\"pc\":4}" "null") "{\"done\":{}}")
+       (all-refused (list (cons "{\"pc\":99}" "null") (cons "{\"pc\":-1}" "null") (cons "{\"pc\":5}" "null")
+                          (cons "{\"pc\":9}" "null") (cons "{\"pc\":1.5}" "null") (cons "{\"pc\":\"1\"}" "null")
+                          (cons "{\"pc\":null}" "null") (cons "{\"pc\":true}" "true") (cons "{\"pc\":0}" "true")
+                          (cons "{\"pc\":1}" "null") (cons "{\"pc\":1}" "{\"$err\":\"x\"}")
+                          (cons "{\"pc\":3}" "true") (cons "{\"pc\":3}" "{\"$err\":\"timeout\"}")
+                          (cons "{\"pc\":4}" "{\"$err\":\"x\"}") (cons "{\"pc\":4}" "\"ok\"")
+                          (cons "{\"pc\":2}" "{\"$err\":\"timeout\",\"ok\":true}")
+                          (cons "{\"pc\":2}" "{\"ok\":true,\"$err\":\"timeout\"}")))))
+
+;; A resume (pc 1-4) whose message omits "r" yields "" instead of reading it as a null success, while a fresh run
+;; (no pc, or pc 0) may omit it.
+(def- g-missing-r () -> bool
+  (and (equal (step-no-r "boot" "{\"pc\":1}") "") (equal (step-no-r "boot" "{\"pc\":2}") "")
+       (equal (step-no-r "boot" "{\"pc\":3}") "") (equal (step-no-r "boot" "{\"pc\":4}") "")
+       (equal (step-no-r "boot" "{\"pc\":2,\"prefer\":true}") "")
+       (equal (step-no-r "boot" "{\"prefer\":true}") (step1 "boot" "{\"prefer\":true}" "null"))
+       (equal (step-no-r "boot" "{\"pc\":0}") (step1 "boot" "{}" "null"))
+       (equal (step1 "boot" "{\"pc\":4}" "null") "{\"done\":{}}")))
+
+;; Run every group, returning 0 or the 1-based index of the first failing group.
+(def main () -> i64
+  (cond
+    ((not (g-memory)) 1)
+    ((not (g-unavailable)) 2)
+    ((not (g-opfs)) 3)
+    ((not (g-shapes)) 4)
+    ((not (g-missing-r)) 5)
+    (t 0)))

@@ -1,0 +1,12 @@
+;;; tests/ml_mobile/harness/rt_dispatch_wasm.aln -- Wasm32 --lib shared-memory entrypoint for Pure-Alien
+;;; CPU dispatch test (tests/ml_mobile/harness/rt_dispatch_core.aln), invoked by wasm_harness.js --dual.
+
+(import rt_dispatch_core :as dc)
+(import rt_wasm_alloc :as wa)
+
+;; Wasm32 entry called by wasm_harness.js --dual with NUL-terminated tier name pointer in shared memory.
+(def wasm-dispatch-run ((arg-ptr int) (flen i64)) -> i64 !ffi
+  (let ((s (ffi-read-cstr arg-ptr 255)))
+    (if (fx< flen -2) 2 (dc/run-dispatch-test wa/wasm-buf-alloc wa/wasm-buf-free 4 (if (null s) "" s) nil 0 0))))
+
+(export-c "aln_wasm_run_arg" wasm-dispatch-run ((arg-ptr c-ptr) (flen i64)) -> i64)

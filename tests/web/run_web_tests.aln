@@ -99,7 +99,7 @@
 ;; Keep live and timing-sensitive suites out of the parallel wave.
 (def- acr-jobs ((root str)) -> (list web-job)
   (list (vec (vec "deploy_oss_playground_test.aln" "[PASS] deploy_oss_playground_test: all checks passed")
-             (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/deploy_oss_playground_test.aln")
+             (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/gates/deploy_oss_playground_test.aln")
              nil root 180)
         ;; Benchmark runners of bench/web; prints [SKIP] for its live runs when Go is missing.
         (vec (vec "run_web_bench_runners_test.aln" "PASS run_web_bench_runners_test")
