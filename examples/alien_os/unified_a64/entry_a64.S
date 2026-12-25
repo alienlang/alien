@@ -3,6 +3,7 @@
  * linker-symbol addresses, PAN, MMFR1/CPACR/CNTKCTL/VBAR, SP switch or ERET. */
 .section .text.boot, "ax", @progbits
 .globl _start
+.globl a64_secondary_start
 .globl a64_vectors
 .globl a64_copy_from_user_safe
 .globl a64_enter_el0
@@ -26,32 +27,33 @@
   SET_EL1_SP \reg_base, \reg_id
 .endm
 
+/* PSCI CPU_ON target for CPUs 1..3 (x20=1); primary entry _start sets x20=0. */
+a64_secondary_start:
+  mov   x20, #1
+  b     .Lcpu_common
+
 _start:
-  /* No exceptions or use of a firmware SP_EL0 during bring-up. Keep dtb_pa in x19. */
+  mov   x19, x0
+  mov   x20, xzr
+
+.Lcpu_common:
   msr   daifset, #0xf
   msr   spsel, #1
-  mov   x19, x0
-
   /* Fail closed if FEAT_PAN (ID_AA64MMFR1_EL1[23:20]) == 0 */
   mrs   x9, id_aa64mmfr1_el1
   ubfx  x9, x9, #20, #4
   cbz   x9, .Lhalt_no_pan
-
-  /* Assert PSTATE.PAN = 1 immediately in EL1 and clear SCTLR_EL1.SPAN so PAN=1 on all EL1 entries */
+  /* Assert PSTATE.PAN=1, clear SPAN, trap EL0 FP/SIMD and CNTVCT_EL0. */
   msr   pan, #1
   mrs   x9, sctlr_el1
   bic   x9, x9, #(1 << 23)
   msr   sctlr_el1, x9
-
-  /* Trap all EL0 FP/SIMD (CPACR_EL1.FPEN = 0b00) and EL0 CNTVCT_EL0 (CNTKCTL_EL1.EL0VCTEN = 0) */
   msr   cpacr_el1, xzr
   mrs   x9, cntkctl_el1
   bic   x9, x9, #(1 << 1)
   msr   cntkctl_el1, x9
   isb
-
-  /* Set up a checked physical SP_EL1 before any compiled code. Both linkers
-   * reserve the stacks after __bss_end, outside the range cleared by the leaf. */
+  /* Set up a checked physical SP_EL1 before any compiled code. */
   mrs   x10, mpidr_el1
   and   x10, x10, #0xff
   cmp   x10, #4
@@ -59,11 +61,10 @@ _start:
   msr   tpidr_el1, x10
   isb
   SET_EL1_SP x9, x10
-
-  /* AAPCS64: table PA, three contiguous section ends, BSS (base, byte count).
-   * PC-relative addresses remain physical while translation is disabled. */
   adrp  x0, g_boot_pt
   add   x0, x0, :lo12:g_boot_pt
+  cbnz  x20, .Lenable_mmu
+
   adrp  x1, __kernel_text_end
   add   x1, x1, :lo12:__kernel_text_end
   adrp  x2, __kernel_rodata_end
@@ -78,9 +79,11 @@ _start:
   bl    a64_boot_prepare
   cbz   x0, .Lhalt_no_pan
 
-  /* An ordinary leaf epilogue could access the physical stack after M=1.
-   * Cross the RX-only identity block without a single data or stack access. */
-  adr   x9, .Lhigh_half_entry
+.Lenable_mmu:
+  bl    a64_boot_enable_regs
+
+  /* Cross the RX-only identity block without a single data or stack access. */
+  adr   x9, .Lhigh_half
   orr   x9, x9, #0xffff000000000000
   mov   x10, sp
   orr   x10, x10, #0xffff000000000000
@@ -88,7 +91,7 @@ _start:
   isb
   br    x9
 
-.Lhigh_half_entry:
+.Lhigh_half:
   mov   sp, x10
   adrp  x0, g_idle_ttbr0_pg
   add   x0, x0, :lo12:g_idle_ttbr0_pg
@@ -98,9 +101,16 @@ _start:
   add   x9, x9, :lo12:a64_vectors
   msr   vbar_el1, x9
   isb
+
+  cbnz  x20, .Lsec_main
   mov   x0, x19
   mov   x19, xzr
   bl    a64_kernel_main
+  b     .Lhalt_no_pan
+
+.Lsec_main:
+  mov   x20, xzr
+  bl    a64_secondary_main
 
 /* No compiler frame is safe if PAN or the per-CPU stack check failed. */
 .Lhalt_no_pan:
@@ -109,44 +119,33 @@ _start:
 
 /* No AArch64 hardware ISR ABI in Typed Alien-S: retain the exact 16 x 128-byte
  * vector layout and distinct register save, scrub and ERET contracts below. */
+.macro VEC dst
+  .balign 128
+  b     \dst
+.endm
+
 .balign 2048
 a64_vectors:
   /* Current EL with SP0 (never expected; never touch potentially invalid SP_EL0) */
-  .balign 128
-  b     .Lel1_sync_fatal_nostk
-  .balign 128
-  b     .Lel1_irq
-  .balign 128
-  b     .Lel1_sync_fatal_nostk
-  .balign 128
-  b     .Lel1_sync_fatal_nostk
+  VEC .Lel1_sync_fatal_nostk
+  VEC .Lel1_irq
+  VEC .Lel1_sync_fatal_nostk
+  VEC .Lel1_sync_fatal_nostk
   /* Current EL with SPx */
-  .balign 128
-  b     .Lel1_sync_fault
-  .balign 128
-  b     .Lel1_irq
-  .balign 128
-  b     .Lel1_sync_fatal_nostk
-  .balign 128
-  b     .Lel1_sync_fatal_nostk
+  VEC .Lel1_sync_fault
+  VEC .Lel1_irq
+  VEC .Lel1_sync_fatal_nostk
+  VEC .Lel1_sync_fatal_nostk
   /* Lower EL using AArch64 (EL0 -> EL1) */
-  .balign 128
-  b     .Lel0_sync
-  .balign 128
-  b     .Lel0_irq
-  .balign 128
-  b     .Lel1_sync_fatal_nostk
-  .balign 128
-  b     .Lel1_sync_fatal_nostk
+  VEC .Lel0_sync
+  VEC .Lel0_irq
+  VEC .Lel1_sync_fatal_nostk
+  VEC .Lel1_sync_fatal_nostk
   /* Lower EL using AArch32 (disallowed) */
-  .balign 128
-  b     .Lel1_sync_fatal_nostk
-  .balign 128
-  b     .Lel1_sync_fatal_nostk
-  .balign 128
-  b     .Lel1_sync_fatal_nostk
-  .balign 128
-  b     .Lel1_sync_fatal_nostk
+  VEC .Lel1_sync_fatal_nostk
+  VEC .Lel1_sync_fatal_nostk
+  VEC .Lel1_sync_fatal_nostk
+  VEC .Lel1_sync_fatal_nostk
 
 .macro SAVE_EL0_FRAME
   sub   sp, sp, #272

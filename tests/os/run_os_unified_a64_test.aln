@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;; tests/os/run_os_unified_a64_test.aln -- End-to-end Tier-1 & Tier-2 verification gate for
-;; examples/alien_os/unified_a64/ (A64-T1a/b, A64-T2a/b, A64-T3a, A64-T4a, Tier-2 compile, A64-T8).
+;; examples/alien_os/unified_a64/ (A64-T1a/b, A64-T2a/b, A64-T3a, A64-T4a, A64-LIVE-BOOT, A64-T8).
 
 (import sh :as sh)
 (import str :as s)
@@ -1063,24 +1063,203 @@
             ((not (fx= (check-objdump-disasm obj f) 0)) 1)
             (t (check-tier2-loop clang work (cdr files)))))))))
 
+;; Builds one 512-byte AOSFLR1 CRC32C-protected monotonic floor mirror sector using stdlib primitives.
+(def- build-aosflr1-sector ((seq i64) (ver i64)) -> str
+  (let* ((hdr (cat "AOSFLR1" (bytes-byte 0) (bytes-u64 seq) (bytes-u64 ver)))
+         (crc (bytes-crc32c hdr 0 (len hdr))))
+    (cat hdr (bytes-u32 crc) (s/repeat (bytes-byte 0) 484))))
+
+;; Builds the 56-byte AOSBI1 boot-info page (version=1, flags=1, sha256(unified_a64_full.elf)).
+(def- build-aosbi1 ((k-elf-bytes str)) -> str
+  (cat "AOSBI1" (bytes-byte 0) (bytes-byte 0) (bytes-u32 1) (bytes-u32 0) (bytes-u64 1) (sha256 k-elf-bytes)))
+
+;; Doubles commas in a path passed inside QEMU comma-delimited key=value option strings.
+(def- qemu-esc-file ((p str)) -> str (s/replace-all p "," ",,"))
+
+;; Finds the next LF byte (10) in b starting at i, or -1 if none exists.
+(def- find-nl ((b str) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) -1)
+        ((fx= (byte b i) 10) i)
+        (t (find-nl b (fx+ i 1) n))))
+
+;; Extracts only complete LF-terminated lines from serial output, stripping at most one trailing CR
+;; directly before LF (embedded CR bytes are preserved and unterminated final fragments are ignored).
+(def- complete-lines-loop ((b str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= pos n) (reverse acc)
+    (let ((nl (find-nl b pos n)))
+      (if (fx< nl 0) (reverse acc)
+        (let* ((end (if (and (fx> nl pos) (fx= (byte b (fx- nl 1)) 13)) (fx- nl 1) nl))
+               (ln (sub b pos end)))
+          (complete-lines-loop b (fx+ nl 1) n (cons ln acc)))))))
+
+;; Splits serial output into complete LF-terminated lines with at most one trailing CR removed.
+(def- serial-lines ((serial str)) -> (list str)
+  (complete-lines-loop serial 0 (len serial) nil))
+
+;; Returns true iff exact line `want` appears as a complete LF-terminated line in `lines`.
+(def- has-exact-line? ((lines (list str)) (want str)) -> bool
+  (cond ((null lines) nil)
+        ((equal (car lines) want) t)
+        (t (has-exact-line? (cdr lines) want))))
+
+;; Returns true iff any complete line in `lines` starts with `pfx`.
+(def- has-line-prefix? ((lines (list str)) (pfx str)) -> bool
+  (cond ((null lines) nil)
+        ((s/starts-with (car lines) pfx) t)
+        (t (has-line-prefix? (cdr lines) pfx))))
+
+;; Verifies that every expected PL011 UART marker appears as an exact complete line; returns missing or "".
+(def- find-missing-marker ((lines (list str)) (markers (list str))) -> str
+  (cond ((null markers) "")
+        ((has-exact-line? lines (car markers)) (find-missing-marker lines (cdr markers)))
+        (t (car markers))))
+
+;; Constant POSIX sh runner receiving all paths as positional arguments ($1..$7) so TMPDIR/PATH cannot inject shell.
+;; Matches only complete LF-terminated lines from a single atomic snapshot read and verifies teardown wait status.
+(def- LIVE-QEMU-RUNNER-SH () -> str
+  (cat "qsys=\"$1\"; kelf=\"$2\"; bi=\"$3\"; disk=\"$4\"; floor=\"$5\"; slog=\"$6\"; glog=\"$7\"; "
+       "\"$qsys\" -M virt-8.2,gic-version=3 -cpu max -smp 4 -m 256M -display none -monitor none "
+       "-d guest_errors -D \"$glog\" -serial \"file:$slog\" -global virtio-mmio.force-legacy=false "
+       "-kernel \"$kelf\" "
+       "-device \"loader,file=$bi,addr=0x43fff000,force-raw=on\" "
+       "-drive \"file=$disk,if=none,id=d0,format=raw,cache=writethrough\" "
+       "-device virtio-blk-device,drive=d0,bus=virtio-mmio-bus.0 "
+       "-netdev user,id=n0 "
+       "-device virtio-net-device,netdev=n0,bus=virtio-mmio-bus.1 "
+       "-drive \"file=$floor,if=none,id=d2,format=raw,cache=writethrough\" "
+       "-device virtio-blk-device,drive=d2,bus=virtio-mmio-bus.2 & "
+       "qp=$!; "
+       "cleanup() { kill -9 \"$qp\" 2>/dev/null || true; }; "
+       "trap 'cleanup; exit 130' INT TERM HUP; trap cleanup EXIT; "
+       "nl=$(printf '\\nX'); nl=${nl%X}; "
+       "has_line() { "
+       "  b=$(cat \"$slog\" 2>/dev/null; printf X); "
+       "  case \"$b\" in *\"$nl\"*) ;; *) return 1 ;; esac; "
+       "  printf '%s\\n' \"${b%\"$nl\"*}\" | awk -v m=\"$1\" '{sub(/\\r$/,\"\"); if($0==m){f=1;exit}} END{exit !f}'; "
+       "}; "
+       "i=0; st=3; while [ \"$i\" -lt 125 ]; do "
+       "if ! kill -0 \"$qp\" 2>/dev/null; then wait \"$qp\"; rc=$?; st=$((rc == 0 ? 2 : rc)); break; fi; "
+       "if awk '/^AOS_A64:FAULT /{f=1;exit} END{exit !f}' \"$slog\" 2>/dev/null; then st=4; break; fi; "
+       "if has_line 'AOS_A64:READY d=2' && has_line 'AOS_A64:READY d=40' && "
+       "has_line 'AOS_A64:READY d=3' && has_line 'AOS_A64:READY d=46'; then "
+       "  if kill -0 \"$qp\" 2>/dev/null; then st=0; else wait \"$qp\"; rc=$?; st=$((rc == 0 ? 2 : rc)); fi; break; fi; "
+       "sleep 0.2; i=$((i+1)); done; "
+       "if [ \"$st\" -eq 0 ] || [ \"$st\" -eq 3 ] || [ \"$st\" -eq 4 ]; then "
+       "  kill -9 \"$qp\" 2>/dev/null || true; "
+       "  wait \"$qp\"; wrc=$?; "
+       "  if [ \"$st\" -eq 0 ]; then "
+       "    case \"$wrc\" in 137) ;; 0) st=2 ;; *) st=$wrc ;; esac; "
+       "  fi; "
+       "fi; "
+       "trap - EXIT INT TERM HUP; exit \"$st\""))
+
+;; Boots unified_a64_full.elf live on qemu-system-aarch64 (4-CPU SMP, GICv3, pinned virtio-mmio-bus.0/.1/.2,
+;; AOSBI1 at 0x43fff000, dual-mirror AOSFLR1 floor) and verifies all 4 CPUs and 4 signed EL0 services reach READY.
+(def- run-live-qemu-a64-boot ((work str) (req-qemu bool)) -> i64 (!fs-ro !fs !io !exec)
+  ;; Negative self-checks: prefix collisions, embedded CR, and unterminated final lines must all be rejected.
+  (let* ((neg-pfx (serial-lines "AOS_A64:BOOT rc=01\r\nAOS_A64:SMP up=30\r\nAOS_A64:CPU on=10\r\nAOS_A64:READY d=20\r\n"))
+         (neg-cr (serial-lines "AOS_A64:REA\rDY d=46\r\n"))
+         (neg-nl (serial-lines "AOS_A64:READY d=46"))
+         ;; Negative controls: stubs omit the final READY marker so teardown cannot preempt their intended exit;
+         ;; exit 42 must propagate exact 42 and spontaneous exit 0 must fail closed (rc=2).
+         (neg-sh (cat work "/neg_exit_qemu.sh"))
+         (neg-sl (cat work "/neg_serial.log"))
+         (neg-gl (cat work "/neg_glog.log"))
+         (neg0-sh (cat work "/neg_exit0_qemu.sh"))
+         (neg0-sl (cat work "/neg0_serial.log"))
+         (_ (write-file neg-sh
+              (cat "#!/bin/sh\nwhile [ \"$1\" != -serial ]; do shift; done\nslog=${2#file:}\n"
+                   "printf '%s\\r\\n' 'AOS_A64:BOOT rc=0' 'AOS_A64:SMP up=3' 'AOS_A64:CPU on=1' "
+                   "'AOS_A64:CPU on=2' 'AOS_A64:CPU on=3' 'AOS_A64:READY d=2' 'AOS_A64:READY d=40' "
+                   "'AOS_A64:READY d=3' > \"$slog\"\nexit 42\n")))
+         (_ (write-file neg0-sh
+              (cat "#!/bin/sh\nwhile [ \"$1\" != -serial ]; do shift; done\nslog=${2#file:}\n"
+                   "printf '%s\\r\\n' 'AOS_A64:BOOT rc=0' 'AOS_A64:SMP up=3' 'AOS_A64:READY d=2' > \"$slog\"\nexit 0\n")))
+         (_ (sh/exec-timeout 5 nil (list "chmod" "+x" neg-sh neg0-sh) ""))
+         (_ (write-file neg-sl ""))
+         (_ (write-file neg-gl ""))
+         (_ (write-file neg0-sl ""))
+         (neg-rq (sh/exec-timeout 10 nil
+                   (list "sh" "-c" (LIVE-QEMU-RUNNER-SH) "_" neg-sh "u" "u" "u" "u" neg-sl neg-gl) ""))
+         (neg0-rq (sh/exec-timeout 10 nil
+                    (list "sh" "-c" (LIVE-QEMU-RUNNER-SH) "_" neg0-sh "u" "u" "u" "u" neg0-sl neg-gl) "")))
+    (if (or (equal (find-missing-marker neg-pfx (list "AOS_A64:BOOT rc=0")) "")
+            (equal (find-missing-marker neg-pfx (list "AOS_A64:SMP up=3")) "")
+            (equal (find-missing-marker neg-pfx (list "AOS_A64:CPU on=1")) "")
+            (equal (find-missing-marker neg-pfx (list "AOS_A64:READY d=2")) "")
+            (equal (find-missing-marker neg-cr (list "AOS_A64:READY d=46")) "")
+            (equal (find-missing-marker neg-nl (list "AOS_A64:READY d=46")) "")
+            (not (fx= (at neg-rq 0) 42))
+            (not (fx= (at neg0-rq 0) 2)))
+      (progn (print-err "FAIL A64-LIVE-BOOT: negative control failed (prefix/embedded-CR/unterminated/crash-exit/clean-exit)") 1)
+      (let ((qsys (sh/which "qemu-system-aarch64"))
+            (k-elf (cat work "/unified_a64_full.elf"))
+            (disk (cat work "/capstone_a64_real.img")))
+        (cond
+          ((null qsys)
+           (if req-qemu
+             (progn (print-err "FAIL A64-LIVE-BOOT: --require-a64-qemu set but qemu-system-aarch64 not found") 1)
+             0))
+          ((or (not (sh/exists-p k-elf)) (not (sh/exists-p disk)))
+           (if req-qemu
+             (progn (print-err "FAIL A64-LIVE-BOOT: --require-a64-qemu requires unified_a64_full.elf and capstone_a64_real.img") 1)
+             (progn (print "[SKIP] Tier-2 live QEMU boot (A64-LIVE-BOOT): capstone_a64_real.img not built on this host") 0)))
+          (t
+           (let* ((bi (cat work "/aosbi1.bin"))
+                  (floor (cat work "/aosflr1.img"))
+                  (slog (cat work "/serial.log"))
+                  (glog (cat work "/qemu_guest_errors.log"))
+                  (z3584 (s/repeat (bytes-byte 0) 3584))
+                  (zrest (s/repeat (bytes-byte 0) (fx- 1048576 4608)))
+                  (_ (write-file bi (build-aosbi1 (read-file k-elf))))
+                  (_ (write-file floor (cat (build-aosflr1-sector 1 1) z3584 (build-aosflr1-sector 2 1) zrest)))
+                  (_ (write-file slog ""))
+                  (_ (write-file glog ""))
+                  (rq (sh/exec-timeout 40 nil
+                        (list "sh" "-c" (LIVE-QEMU-RUNNER-SH) "_" qsys k-elf
+                              (qemu-esc-file bi) (qemu-esc-file disk) (qemu-esc-file floor) slog glog)
+                        ""))
+                  (serial (if (sh/exists-p slog) (read-file slog) ""))
+                  (gerrs (if (sh/exists-p glog) (read-file glog) ""))
+                  (lines (serial-lines serial))
+                  (want (list "AOS_A64:BOOT rc=0" "AOS_A64:SMP up=3"
+                              "AOS_A64:CPU on=1" "AOS_A64:CPU on=2" "AOS_A64:CPU on=3"
+                              "AOS_A64:READY d=2" "AOS_A64:READY d=40"
+                              "AOS_A64:READY d=3" "AOS_A64:READY d=46"))
+                  (miss (find-missing-marker lines want)))
+             (cond
+               ((has-line-prefix? lines "AOS_A64:FAULT ")
+                (progn (print-err (cat "FAIL A64-LIVE-BOOT live QEMU boot hit EL1 fault:\n" serial (at rq 2))) 1))
+               ((s/contains gerrs "disabled UART")
+                (progn (print-err (cat "FAIL A64-LIVE-BOOT PL011 guest error (disabled UART):\n" gerrs)) 1))
+               ((not (fx= (at rq 0) 0))
+                (progn (print-err (cat "FAIL A64-LIVE-BOOT runner rc=" (str (at rq 0)) ":\n" serial "\nstderr:\n" (at rq 2))) 1))
+               ((not (equal miss ""))
+                (progn (print-err (cat "FAIL A64-LIVE-BOOT missing exact UART marker '" miss "':\n"
+                                       serial "\nstderr:\n" (at rq 2))) 1))
+               (t
+                (print "PASS A64-LIVE-BOOT live qemu-system-aarch64 SMP boot: 4 CPUs online, 4/4 signed EL0 services ready (init=2, blk=40, files=3, nic=46), 0 EL1 faults, 0 PL011 guest errors")
+                (print "[SKIP] Tier-2 qualification gates (A64-T5..T10): not yet implemented")
+                0)))))))))
+
 ;; Checks A64-T8 honest gating for --require-a64-qemu and --require-a64-kvm.
+;; Always fails closed under --require-a64-kvm until live KVM-arm64 qualification is implemented.
 (def- check-a64-t8-gating ((req-qemu bool) (req-kvm bool)) -> i64 (!fs-ro !io !exec)
   (let* ((qsys (sh/which "qemu-system-aarch64"))
-         (lld (sh/which "ld.lld"))
-         (has-t2 (and (not (null qsys)) (not (null lld))))
-         (has-kvm (and has-t2 (sh/exists-p "/dev/kvm"))))
+         (has-t2 (not (null qsys))))
     (cond
       ((and req-qemu (not has-t2))
-       (print-err "FAIL A64-T8: --require-a64-qemu set but qemu-system-aarch64 or ld.lld not found")
+       (print-err "FAIL A64-T8: --require-a64-qemu set but qemu-system-aarch64 not found")
        1)
-      ((and req-kvm (not has-kvm))
-       (print-err "FAIL A64-T8: --require-a64-kvm set but qemu-system-aarch64/ld.lld or /dev/kvm not available")
+      (req-kvm
+       (print-err "FAIL A64-T8: --require-a64-kvm set but live KVM-arm64 qualification is not yet implemented")
        1)
       (t
        (if (not has-t2)
-         (print "[SKIP] Tier-2 live QEMU boot (A64-T5..T10): qemu-system-aarch64/ld.lld not found"))
-       (if (not has-kvm)
-         (print "[SKIP] Tier-2 KVM-arm64 qualification (A64-T8): /dev/kvm arm64 not available"))
+         (progn
+           (print "[SKIP] Tier-2 live QEMU boot (A64-LIVE-BOOT): qemu-system-aarch64 not found")
+           (print "[SKIP] Tier-2 qualification gates (A64-T5..T10): not yet implemented")))
+       (print "[SKIP] Tier-2 KVM-arm64 qualification (A64-T8): not yet implemented")
        0))))
 
 ;; Runs Tier-1 x86-64 == AArch64 execution parity under qemu-aarch64, or prints honest [SKIP] when absent.
@@ -1149,6 +1328,7 @@
                         (hal-rc (if (fx> (len t2-map) 0) (emit-real-hal-leaves work) 1))
                         (t2c-rc (if (fx= hal-rc 0) (check-tier2-compile work t2-map req-user req-qemu) 1))
                         (hu-rc (if (fx= t2c-rc 0) (run-tier2-host-unit-harness work) 1))
-                        (pk-rc (if (fx= hu-rc 0) (check-a64-packer-gate work) 1)))
+                        (live-rc (if (fx= hu-rc 0) (run-live-qemu-a64-boot work req-qemu) 1))
+                        (pk-rc (if (fx= live-rc 0) (check-a64-packer-gate work) 1)))
                    (sh/rm-rf work)
                    pk-rc))))))))))
