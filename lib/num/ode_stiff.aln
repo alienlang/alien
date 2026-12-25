@@ -59,9 +59,12 @@
       ((not (fin? (f64-vec-ref v i))) nil)
       (t (scan-fin v (fx+ i 1) n))))
 
-  ;; Fast finiteness check for an n-lane vector (borrows unique buffers cleanly).
+  ;; Non-acyclic fast finiteness check for an n-lane vector (single shared copy across RODAS3 stages/Jacobian).
   (def- vec-fin? ((v &f64-vec) (n i64)) -> bool
-    (if (fx<= n 16) (scan-fin v 0 n) (or (fin? (f64-vec-sum v)) (scan-fin v 0 n))))
+    (cond
+      ((fx< (f64-vec-len v) 0) (vec-fin? v n))
+      ((fx<= n 16) (scan-fin v 0 n))
+      (t (or (fin? (f64-vec-sum v)) (scan-fin v 0 n)))))
 
   ;; Packs two finite lanes into a fresh 2-lane vector, or returns empty vector on overflow.
   (defmacro pack2 (x0 x1)
@@ -240,7 +243,7 @@
            (df (copy-lanes jbuf nn (f64-vec-make n 0.0) 0 n)))
       (match (factor-small jm h n t)
         ((res/None) (ros-step-res 1 (f64* (absf h) (if rejm 0.1 0.5)) y f0 out 0 ""))
-        ((res/Some lu) (ros-gen-step pb out lu tc tn h rejl rejm y f0 df t)))))
+        ((res/Some lu) (ros-gen-step pb out lu tc tn h rejl rejm y f0 df t lu-apply-gen)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3-equation register-resident RODAS3 fast path (zero per-step LU/stage alloc)
@@ -499,25 +502,35 @@
           (fd-columns f tc y f0 thr (fx+ j 1) n (fd-store fj f0 d jm 0 j n))
           (res/None)))))
 
-  ;; Evaluates the Jacobian (user callback when jac-p, else forward differences) and the df/dt column (single caller: ros-loop-gen).
-  (defmacro jacobian (f jf jac-p tc y f0 atol n)
-    `(let* ((f# ,f) (jf# ,jf) (tc# ,tc) (y# ,y) (f0# ,f0) (n# ,n) (jac-p# ,jac-p)
-            (dt# (f64* (sqrt-eps) (maxf 1.0e-5 (absf tc#))))
-            (dte# (fd-step tc# dt#))
-            (jm# (if jac-p#
-                   (let ((jv# (jf# tc# y#)))
-                     (if (and (fx= (f64-vec-len jv#) (fx* n# n#)) (vec-fin? jv# (fx* n# n#))) (res/Some jv#) (res/None)))
-                   (fd-columns f# tc# y# f0# (maxf ,atol 1.0e-12) 0 n# (f64-vec-make (fx* n# n#) 0.0)))))
-       (match jm#
-         ((res/None) (res/None))
-         ((res/Some j#)
-          (let ((ft# (f# (f64+ tc# dte#) y#)))
-            (if (not (and (fx= (f64-vec-len ft#) n#) (vec-fin? ft# n#)))
-              (res/None)
-              (let ((dfdt# (f64-vec-scale (f64-vec-axpy -1.0 f0# ft#) (f64/ 1.0 dte#))))
-                (if (and (vec-fin? dfdt# n#) (vec-fin? j# (fx* n# n#)))
-                  (res/Some (vec j# dfdt# (fx+ (if jac-p# 0 n#) 1)))
-                  (res/None)))))))))
+  ;; Evaluates df/dt and packages (jm dfdt dfev) after Jacobian evaluation.
+  (def- jac-finish ((f oc/OdeFn) (tc f64) (y f64-vec) (f0 f64-vec) (jm f64-vec) (n i64) (extra i64))
+      -> (res/Option (tuple f64-vec f64-vec i64))
+    (let* ((dt (f64* (sqrt-eps) (maxf 1.0e-5 (absf tc))))
+           (dte (fd-step tc dt))
+           (ft (f (f64+ tc dte) y)))
+      (if (not (and (fx= (f64-vec-len ft) n) (vec-fin? ft n)))
+        (res/None)
+        (let ((dfdt (f64-vec-scale (f64-vec-axpy -1.0 f0 ft) (f64/ 1.0 dte))))
+          (if (and (vec-fin? dfdt n) (vec-fin? jm (fx* n n)))
+            (res/Some (vec jm dfdt (fx+ extra 1)))
+            (res/None))))))
+
+  ;; Analytic-only Jacobian + df/dt evaluator (tree-shakes fd-columns out of analytic-Jacobian 2D callers).
+  (def- jac-analytic ((f oc/OdeFn) (jf oc/JacFn) (jac-p bool) (tc f64) (y f64-vec) (f0 f64-vec) (atol f64) (n i64))
+      -> (res/Option (tuple f64-vec f64-vec i64))
+    (let ((jv (jf tc y)))
+      (if (and (fx= (f64-vec-len jv) (fx* n n)) (vec-fin? jv (fx* n n)))
+        (jac-finish f tc y f0 jv n 0)
+        (res/None))))
+
+  ;; General Jacobian + df/dt evaluator supporting both user analytic callbacks and forward-difference columns.
+  (def- jac-any ((f oc/OdeFn) (jf oc/JacFn) (jac-p bool) (tc f64) (y f64-vec) (f0 f64-vec) (atol f64) (n i64))
+      -> (res/Option (tuple f64-vec f64-vec i64))
+    (if jac-p
+      (jac-analytic f jf jac-p tc y f0 atol n)
+      (match (fd-columns f tc y f0 (maxf atol 1.0e-12) 0 n (f64-vec-make (fx* n n) 0.0))
+        ((res/None) (res/None))
+        ((res/Some j) (jac-finish f tc y f0 j n n)))))
 
   ;; Adds s to every diagonal lane of the flat n x n matrix (step = n + 1 so #505 BCE hoists bounds checks).
   (def- add-diag ((mv !f64-vec) (s f64) (i i64) (n i64) (step i64)) -> !f64-vec
@@ -664,13 +677,13 @@
       ((pairp form) (or (ros-ast-has? (car form) sym) (ros-ast-has? (cdr form) sym)))
       (t nil)))
 
-  ;; Fills dst[i..end) with geometric progression cur, cur*step, ... (compact Wasm32 power table init).
-  (def- fill-geom! ((dst !f64-vec) (i i64) (end i64) (cur f64) (step f64)) -> !f64-vec
-    (if (fx>= i end) dst (fill-geom! (f64-vec-set dst i cur) (fx+ i 1) end (f64* cur step) step)))
+  ;; Fills dst[i..end) with geometric progression cur, cur*step, ... (raw-mv omits cold one-time setup PWF twin).
+  (def- fill-geom! ((dst !f64-vec) (i i64) (end i64) (cur f64) (step f64)) -> (values f64-vec i64)
+    (if (fx>= i end) (values dst 0) (fill-geom! (f64-vec-set dst i cur) (fx+ i 1) end (f64* cur step) step)))
 
   ;; Fills 31-entry geometric table ~0.9 * 2^((1 - e)/6) for e = -16..14 at dst[off..off+30] (<= 4 ULP vs exact).
-  (def- fill-ros-ss-tab! ((dst !f64-vec) (off i64)) -> !f64-vec
-    (fill-geom! dst off (fx+ off 31) 6.414470770610444 0.8908987181403393))
+  (def- fill-ros-ss-tab! ((dst !f64-vec) (off i64)) -> f64-vec
+    (mv-let (r _g) (fill-geom! dst off (fx+ off 31) 6.414470770610444 0.8908987181403393) r))
 
   ;; Shared 31-entry table 0.9 * 2^((1 - e)/6) for generic 2D RODAS3 step parity.
   (def- ros-ss-tab () -> f64-vec
@@ -711,19 +724,52 @@
       ((or (fx< base 0) (fx> base (fx- (f64-vec-len tab) 31))) 0.2)
       (t (ros-fac9-ss-inline ss tab base))))
 
+  ;; Exact 2x2 partial-pivoting Doolittle LU factorizer for M = I/(h/2)-J or I-(h/2)*J (bit-exact with factor-small,
+  ;; tree-shaking general-n LU loops out of 2D-only callers).
+  (def- factor-2d ((jm f64-vec) (h f64) (n i64) (sub-p bool)) -> (res/Option Lu)
+    (let* ((s (if sub-p (f64* -0.5 h) -1.0))
+           (d (if sub-p 1.0 (f64/ 1.0 (f64* h 0.5))))
+           (m00 (f64+ (f64* (f64-vec-ref jm 0) s) d)) (m01 (f64* (f64-vec-ref jm 1) s))
+           (m10 (f64* (f64-vec-ref jm 2) s)) (m11 (f64+ (f64* (f64-vec-ref jm 3) s) d)))
+      (if (not (and (fin? m00) (fin? m01) (fin? m10) (fin? m11)))
+        (res/None)
+        (let* ((sw (f64> (absf m10) (absf m00)))
+               (a00 (if sw m10 m00)) (a01 (if sw m11 m01))
+               (a10 (if sw m00 m10)) (a11 (if sw m01 m11)))
+          (if (or (f64= a00 0.0) (not (fin? a00)))
+            (res/None)
+            (let* ((l10 (f64/ a10 a00)) (u11 (f64- a11 (f64* l10 a01))))
+              (if (or (f64= u11 0.0) (not (fin? l10)) (not (fin? u11)))
+                (res/None)
+                (res/Some (vec (f64-vec-from-list (list a00 a01 l10 u11)) (f64-vec-make 0 0.0)
+                               (i64-vec-from-list (list (if sw 1 0) (if sw 0 1))))))))))))
+
+  ;; Exact 2x2 LU forward/back solve paired with factor-2d (bit-exact with lu-fwd + lu-bwd for n = 2).
+  (def- lu-apply-2d ((lu Lu) (b f64-vec) (n i64)) -> f64-vec
+    (let* ((a (at lu 0)) (piv (at lu 2))
+           (z0 (f64-vec-ref b (i64-vec-ref piv 0)))
+           (z1 (f64- (f64-vec-ref b (i64-vec-ref piv 1)) (f64* (f64-vec-ref a 2) z0)))
+           (x1 (f64/ z1 (f64-vec-ref a 3)))
+           (x0 (f64/ (f64- z0 (f64* (f64-vec-ref a 1) x1)) (f64-vec-ref a 0))))
+      (f64-vec-from-list (list x0 x1))))
+
+  ;; General-n LU solve callback wrapping lu-apply-ni.
+  (def- lu-apply-gen ((lu Lu) (b f64-vec) (n i64)) -> f64-vec
+    (lu-apply-ni lu b n ""))
+
+  ;; Non-acyclic shared zero-division 0.9 * err^(-1/3) worker (prevents 2x macro expansion in ros-gen-step).
+  (def- ros-fac9-ni ((err f64) (tag str)) -> f64
+    (if (fx< (len tag) 0) (ros-fac9-ni err tag) (ros-fac9-inline err)))
+
   ;; Shared zero-division 0.9 * err^(-1/3) helper (exact unclamped contract via ros-fac9-inline).
   (def ros-fac9 ((err f64)) -> f64
-    (ros-fac9-inline err))
+    (ros-fac9-ni err ""))
 
   ;; Non-acyclic M x = b solver reusing one n-lane buffer (single shared copy across 4 RODAS3 stages).
   (def- lu-apply-ni ((lu Lu) (b f64-vec) (n i64) (tag str)) -> f64-vec
     (if (fx< (len tag) 0)
       (lu-apply-ni lu b n tag)
       (lu-bwd (at lu 1) (lu-fwd (at lu 0) (at lu 2) b (f64-vec-make n 0.0) 0 n) 0 (fx- n 1) n)))
-
-  ;; Solves M x = b in place in one n-lane vector (reusing z for x; zero second allocation, #505 BCE inner loops).
-  (defmacro lu-apply (lu b n)
-    `(lu-apply-ni ,lu ,b ,n ""))
 
   ;; Fused error-norm sum of squares on k4 against y and yn with zero scale-vector allocation.
   (def- err-sq-vec ((e f64-vec) (y f64-vec) (yn f64-vec) (rtol f64) (atol f64) (i i64) (n i64) (acc f64)) -> f64
@@ -738,17 +784,18 @@
 
   ;; Executes the 4 RODAS3 stages for general dimensions (or subnormal |h| < 1e-300 when sub-p is t), returning a RosStep.
   (def- ros-gen-step ((pb Pb) (out Out) (lu Lu) (tc f64) (tn f64) (h f64) (rejl bool) (rejm bool)
-                      (y f64-vec) (f0 f64-vec) (dfdt f64-vec) (sub-p bool)) -> RosStep
+                      (y f64-vec) (f0 f64-vec) (dfdt f64-vec) (sub-p bool)
+                      (sol (fn (Lu f64-vec i64) f64-vec))) -> RosStep
     (let* ((f (at pb 0)) (cfg (at pb 3)) (n (at pb 7)) (ah (absf h)) (rej-fac (if rejm 0.1 0.25))
            (g (f64* h 0.5)) (hi (if sub-p 0.0 (f64/ 1.0 h))) (nhi (f64- 0.0 hi)) (tnh (f64+ tc h))
            (rhs1 (if sub-p (f64-vec-scale (f64-vec-axpy g dfdt f0) g) (f64-vec-axpy g dfdt f0)))
-           (k1 (lu-apply lu rhs1 n))
+           (k1 (sol lu rhs1 n))
            (rhs2 (if sub-p
                    (let (((r !f64-vec) (f64-vec-scale (f64-vec-axpy (f64* h 1.5) dfdt f0) g)))
                      (f64-vec-axpy 2.0 k1 r))
                    (let (((r !f64-vec) (f64-vec-axpy (f64* 4.0 hi) k1 f0)))
                      (f64-vec-axpy (f64* h 1.5) dfdt r))))
-           (k2 (lu-apply lu rhs2 n))
+           (k2 (sol lu rhs2 n))
            (y3 (f64-vec-axpy 2.0 k1 y)))
       (if (not (vec-fin? y3 n))
         (ros-step-res 1 (f64* ah rej-fac) y f0 out 0 "")
@@ -760,7 +807,7 @@
                              (f64-vec-axpy -0.5 k2 r1))
                            (let (((r !f64-vec) (f64-vec-axpy hi k1 f3)))
                              (f64-vec-axpy nhi k2 r))))
-                   (k3 (lu-apply lu rhs3 n))
+                   (k3 (sol lu rhs3 n))
                    (y4 (f64-vec-axpy 1.0 k3 y3)))
               (if (not (vec-fin? y4 n))
                 (ros-step-res 1 (f64* ah rej-fac) y f0 out 1 "")
@@ -774,7 +821,7 @@
                                    (let* (((r1 !f64-vec) (f64-vec-axpy hi k1 f4))
                                           ((r2 !f64-vec) (f64-vec-axpy nhi k2 r1)))
                                      (f64-vec-axpy (f64* -2.6666666666666665 hi) k3 r2))))
-                           (k4 (lu-apply lu rhs4 n))
+                           (k4 (sol lu rhs4 n))
                            (yn (f64-vec-axpy 1.0 k4 y4)))
                       (if (not (and (vec-fin? k4 n) (vec-fin? yn n)))
                         (ros-step-res 1 (f64* ah rej-fac) y f0 out 2 "")
@@ -792,7 +839,7 @@
                             (let ((fnew (f tn yn)))
                               (if (not (and (fx= (f64-vec-len fnew) n) (vec-fin? fnew n)))
                                 (ros-step-res 1 (f64* ah rej-fac) y f0 out 3 "")
-                                (let* ((fac (minf 6.0 (maxf 0.2 (ros-fac9 err))))
+                                (let* ((fac (minf 6.0 (maxf 0.2 (ros-fac9-ni err ""))))
                                        (hn0 (f64* ah fac))
                                        (hn (if rejl (minf hn0 ah) hn0))
                                        (em (ros-emit-out pb out n tc tn y f0 yn fnew "")))
@@ -800,7 +847,7 @@
                                     ((fx= (car em) 0) (ros-step-res 0 hn yn fnew (cdr em) 3 ""))
                                     ((fx= (car em) 1) (ros-step-res 1 (f64* ah rej-fac) y f0 out 3 ""))
                                     (t (ros-step-res 4 hn y f0 out 3 ""))))))
-                            (let ((rf (if (fin? err) (maxf 0.2 (ros-fac9 err)) 0.2)))
+                            (let ((rf (if (fin? err) (maxf 0.2 (ros-fac9-ni err "")) 0.2)))
                               (ros-step-res 1 (f64* ah (if rejm 0.1 rf)) y f0 out 2 "")))))))))))))))
 
   ;; Shared rejection RosStep helper for compact Wasm32 code size.
@@ -886,9 +933,9 @@
       (cond
         ((or (not (f64< (f64* dir (f64- tc t1)) 0.0)) (fx>= (fx+ nacc nrej) (at pb 4))
              (not (f64= habs0 habs0)) (f64< habs0 mins))
-         (ros-loop-gen pb out tc h0 rejl rejm has-j y f0 jm dfdt nfev njev nlu nacc nrej factor-small))
+         (ros-loop-gen pb out tc h0 rejl rejm has-j y f0 jm dfdt nfev njev nlu nacc nrej factor-2d lu-apply-2d jac-any))
         ((not has-j)
-         (match (jacobian (at pb 0) (at pb 1) (at pb 2) tc y f0 (f64-vec-ref cfg 3) 2)
+         (match (jac-any (at pb 0) (at pb 1) (at pb 2) tc y f0 (f64-vec-ref cfg 3) 2)
            ((res/None) (pack-out out 2 3 nfev njev nlu nacc nrej ""))
            ((res/Some jd)
             (ros-loop2 pb out tab tc (f64+ h0 0.0) rejl rejm t y f0 (at jd 0) (at jd 1)
@@ -899,7 +946,7 @@
                 (h (f64- tn tc)) (ah (absf h)) (nlu1 (fx+ nlu 1))
                 (f2 (if (not (f64< ah 1.0e-300)) (ros-step2-fast pb out jm tc tn h rejl rejm y f0 dfdt tab) nil)))
            (if (null f2)
-             (ros-loop-gen pb out tc h0 rejl rejm t y f0 jm dfdt nfev njev nlu nacc nrej factor-small)
+             (ros-loop-gen pb out tc h0 rejl rejm t y f0 jm dfdt nfev njev nlu nacc nrej factor-2d lu-apply-2d jac-any)
              (let ((nf1 (fx+ nfev (at f2 5))))
                (cond
                  ((fx= (at f2 0) 0)
@@ -908,11 +955,15 @@
                   (ros-loop2 pb out tab tc (at f2 1) t rejl t y f0 jm dfdt nf1 njev nlu1 nacc (fx+ nrej 1)))
                  (t (pack-out out 2 4 nf1 njev nlu1 nacc nrej ""))))))))))
 
-  ;; Outer RODAS3 loop for general dimensions (parameterized by LU factorizer so n <= 4 callers tree-shake num.linalg).
+  ;; Outer RODAS3 loop for general dimensions (parameterized by LU factorizer, solver, and Jacobian evaluator so
+  ;; 2D analytic-Jacobian callers tree-shake num.linalg, general-n LU, and fd-columns).
   (def- ros-loop-gen ((pb Pb) (out Out) (tc f64) (h0 f64) (rejl bool) (rejm bool) (has-j bool)
                       (y f64-vec) (f0 f64-vec) (jm f64-vec) (dfdt f64-vec)
                       (nfev i64) (njev i64) (nlu i64) (nacc i64) (nrej i64)
-                      (fac (fn (f64-vec f64 i64 bool) (res/Option Lu)))) -> oc/OdeResult
+                      (fac (fn (f64-vec f64 i64 bool) (res/Option Lu)))
+                      (sol (fn (Lu f64-vec i64) f64-vec))
+                      (jeval (fn (oc/OdeFn oc/JacFn bool f64 f64-vec f64-vec f64 i64)
+                               (res/Option (tuple f64-vec f64-vec i64))))) -> oc/OdeResult
     (let* ((cfg (at pb 3)) (n (at pb 7)) (t1 (f64-vec-ref cfg 0)) (dir (f64-vec-ref cfg 1))
            (ms (f64-vec-ref cfg 4)) (mins (min-step tc))
            (hcap (minf h0 ms))
@@ -923,11 +974,11 @@
         ((not (f64= habs0 habs0)) (pack-out out n 3 nfev njev nlu nacc nrej ""))
         ((f64< habs0 mins) (pack-out out n 2 nfev njev nlu nacc nrej ""))
         ((not has-j)
-         (match (jacobian (at pb 0) (at pb 1) (at pb 2) tc y f0 (f64-vec-ref cfg 3) n)
+         (match (jeval (at pb 0) (at pb 1) (at pb 2) tc y f0 (f64-vec-ref cfg 3) n)
            ((res/None) (pack-out out n 3 nfev njev nlu nacc nrej ""))
            ((res/Some jd)
             (ros-loop-gen pb out tc (f64+ h0 0.0) rejl rejm t y f0 (at jd 0) (at jd 1)
-                          (fx+ nfev (at jd 2)) (fx+ njev 1) nlu nacc nrej fac))))
+                          (fx+ nfev (at jd 2)) (fx+ njev 1) nlu nacc nrej fac sol jeval))))
         (t
          (let* ((tn0 (f64+ tc (f64* dir habs0)))
                 (tn (if (f64> (f64* dir (f64- tn0 t1)) 0.0) t1 tn0))
@@ -935,16 +986,16 @@
                 (sub-p (f64< ah 1.0e-300)))
            (match (fac jm h n sub-p)
              ((res/None)
-              (ros-loop-gen pb out tc (f64* ah (if rejm 0.1 0.5)) t rejl t y f0 jm dfdt nfev njev nlu1 nacc (fx+ nrej 1) fac))
+              (ros-loop-gen pb out tc (f64* ah (if rejm 0.1 0.5)) t rejl t y f0 jm dfdt nfev njev nlu1 nacc (fx+ nrej 1) fac sol jeval))
              ((res/Some lu)
-              (let* ((st (ros-gen-step pb out lu tc tn h rejl rejm y f0 dfdt sub-p))
+              (let* ((st (ros-gen-step pb out lu tc tn h rejl rejm y f0 dfdt sub-p sol))
                      (nf1 (fx+ nfev (at st 5))))
                 (cond
                   ((fx= (at st 0) 0)
                    (ros-loop-gen pb (at st 4) tn (at st 1) nil nil nil
-                                 (at st 2) (at st 3) jm dfdt nf1 njev nlu1 (fx+ nacc 1) nrej fac))
+                                 (at st 2) (at st 3) jm dfdt nf1 njev nlu1 (fx+ nacc 1) nrej fac sol jeval))
                   ((fx= (at st 0) 1)
-                   (ros-loop-gen pb out tc (at st 1) t rejl t y f0 jm dfdt nf1 njev nlu1 nacc (fx+ nrej 1) fac))
+                   (ros-loop-gen pb out tc (at st 1) t rejl t y f0 jm dfdt nf1 njev nlu1 nacc (fx+ nrej 1) fac sol jeval))
                   (t (pack-out out n 4 nf1 njev nlu1 nacc nrej "")))))))))))
 
   ;; Emits the t-eval lanes equal to t0 as copies of y0.
@@ -990,7 +1041,7 @@
                                 (t
                                  (ros-loop-gen pb out0 t0 h0f nil nil nil y0 f0
                                                (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) nfev0 0 0 0 0
-                                               (if (fx<= n 4) factor-small factor)))))))))))))))))
+                                               (if (fx<= n 4) factor-small factor) lu-apply-gen jac-any))))))))))))))))
 
   ;; Integrates a stiff system y' = f(t, y) from t0 to t1 with RODAS3, using a forward-difference Jacobian
   ;; (n extra calls per step) and returning states at t-eval (or every accepted step when t-eval is empty).
@@ -1067,12 +1118,11 @@
                (match (car hs)
                  ((res/None) (res/Ok (vec (f64-vec-make 0 0.0) 0.0 (fx+ 1 (cdr hs)))))
                  ((res/Some h0)
-                  (let* ((opv (f64-vec-from-list (list t1 (oc/odeopts-rtol opts) (oc/odeopts-atol opts)
-                                                       (oc/odeopts-max-step opts) (f64 (oc/odeopts-max-steps opts)))))
-                         ((s0 !f64-vec) (copy-lanes-at y0 0 (f64-vec-make 55 0.0) 0 0 2))
-                         ((s1 !f64-vec) (copy-lanes-at f0 0 s0 2 0 2))
-                         ((s2 !f64-vec) (copy-lanes-at opv 0 s1 10 0 5))
-                         (st0 (fill-ros-ss-tab! s2 24)))
+                  (let* (((s0 !f64-vec) (st-set2! (st-set2! (f64-vec-make 55 0.0) 0 (f64-vec-ref y0 0) 1 (f64-vec-ref y0 1) tag)
+                                                  2 (f64-vec-ref f0 0) 3 (f64-vec-ref f0 1) tag))
+                         ((s1 !f64-vec) (st-set2! (st-set2! s0 10 t1 11 (oc/odeopts-rtol opts) tag)
+                                                  12 (oc/odeopts-atol opts) 13 (oc/odeopts-max-step opts) tag))
+                         (st0 (fill-ros-ss-tab! (f64-vec-set s1 14 (f64 (oc/odeopts-max-steps opts))) 24)))
                     (res/Ok (vec st0 (f64+ h0 0.0) (fx+ 1 (cdr hs)))))))))))))))
 
   ;; Validates inputs, computes f0 and initial step h0 for specialized 2D RODAS3, returning
@@ -1097,34 +1147,33 @@
               (fl (safe-st-i64 (f64-vec-ref st 23) 0 tag))
               (na (safe-st-i64 (f64-vec-ref st 19) 0 tag))
               (nr (safe-st-i64 (f64-vec-ref st 20) 0 tag))
-              (cfg (f64-vec-from-list (list t1 1.0 rtol atol ms)))
+              (cfg (f64-vec-set (st-set2! (st-set2! (f64-vec-make 5 0.0) 0 t1 1 1.0 tag) 2 rtol 3 atol tag) 4 ms))
               (te (f64-vec-make 1 t1))
               (pb (vec f jf t cfg maxst te 1 2))
               (out0 (vec 0 0 nil nil))
-              (j0 (copy-lanes st 4 (f64-vec-make 4 0.0) 0 4))
-              (d0 (copy-lanes st 8 (f64-vec-make 2 0.0) 0 2))
-              (y (copy-lanes st 0 (f64-vec-make 2 0.0) 0 2))
-              (f0 (copy-lanes st 2 (f64-vec-make 2 0.0) 0 2))
+              (j0 (st-set2! (st-set2! (f64-vec-make 4 0.0) 0 (f64-vec-ref st 4) 1 (f64-vec-ref st 5) tag)
+                            2 (f64-vec-ref st 6) 3 (f64-vec-ref st 7) tag))
+              (d0 (st-set2! (f64-vec-make 2 0.0) 0 (f64-vec-ref st 8) 1 (f64-vec-ref st 9) tag))
+              (y (st-set2! (f64-vec-make 2 0.0) 0 (f64-vec-ref st 0) 1 (f64-vec-ref st 1) tag))
+              (f0 (st-set2! (f64-vec-make 2 0.0) 0 (f64-vec-ref st 2) 1 (f64-vec-ref st 3) tag))
               (rejl (not (fx= (fxand fl 1) 0)))
               (rejm (not (fx= (fxand fl 2) 0)))
               (has-j (not (fx= (fxand fl 4) 0)))
               (nf0 (safe-st-i64 (f64-vec-ref st 16) 0 tag))
               (nj0 (safe-st-i64 (f64-vec-ref st 17) 0 tag))
               (nl0 (safe-st-i64 (f64-vec-ref st 18) 0 tag))
-              (r (ros-loop-gen pb out0 tc h0 rejl rejm has-j y f0 j0 d0 nf0 nj0 nl0 na nr factor-small))
+              (r (ros-loop-gen pb out0 tc h0 rejl rejm has-j y f0 j0 d0 nf0 nj0 nl0 na nr factor-2d lu-apply-2d jac-analytic))
               (ys (oc/oderesult-y r))
-              (ry (if (fx>= (f64-vec-len ys) 2) ys st))
-              (meta (f64-vec-from-list (list (f64 (oc/oderesult-status r)) (f64 (oc/oderesult-nfev r))
-                                             (f64 (oc/oderesult-njev r)) (f64 (oc/oderesult-nlu r))
-                                             (f64 (oc/oderesult-naccept r)) (f64 (oc/oderesult-nreject r)))))
-              ((o0 !f64-vec) (copy-lanes-at ry 0 (f64-vec-scale st 1.0) 0 0 2)))
-         (copy-lanes-at meta 0 o0 15 0 6)))))
+              (ry (if (fx>= (f64-vec-len ys) 2) ys st)))
+         (ros-2d-pack-done (f64-vec-scale st 1.0) (f64-vec-ref ry 0) (f64-vec-ref ry 1)
+                           (f64 (oc/oderesult-status r)) (oc/oderesult-naccept r) (oc/oderesult-nreject r)
+                           (oc/oderesult-nfev r) (oc/oderesult-njev r) (oc/oderesult-nlu r) tag)))))
 
-  ;; Completes a specialized 2D RODAS3 run from tc..t1 via ros-loop-gen + factor-small after lp exits with sentinel -1.0.
+  ;; Completes a specialized 2D RODAS3 run from tc..t1 via ros-loop-gen + factor-2d after lp exits with sentinel -1.0.
   (def ros-2d-sub-continue ((f oc/OdeFn) (jf oc/JacFn) (st f64-vec)) -> f64-vec
     (ros-2d-sub-continue-impl f jf st ""))
 
-  ;; Non-acyclic 2D-only fallback driver using ros-loop-gen + factor-small (tree-shakes num.linalg and ros-loop3).
+  ;; Non-acyclic 2D-only fallback driver using ros-loop-gen + factor-2d (tree-shakes num.linalg, general-n LU, and ros-loop3).
   (def- ros-2d-fallback-impl ((f oc/OdeFn) (jac oc/JacFn) (t0 f64) (t1 f64) (y0 f64-vec)
                               (te f64-vec) (opts oc/OdeOpts) (tag str)) -> (res/Result oc/OdeResult str)
     (if (fx< (len tag) 0)
@@ -1138,7 +1187,9 @@
             (let* ((dir (if (f64< t1 t0) -1.0 1.0))
                    (s0 (if (fx= te-len 0) (vec 0 (list y0) (list t0)) (emit-start te 0 t0 y0 nil nil)))
                    (out0 (vec (at s0 0) (len (at s0 1)) (at s0 1) (at s0 2)))
-                   (cfg (f64-vec-from-list (list t1 dir (oc/odeopts-rtol opts) (oc/odeopts-atol opts) (oc/odeopts-max-step opts))))
+                   (cfg (f64-vec-set (st-set2! (st-set2! (f64-vec-make 5 0.0) 0 t1 1 dir tag)
+                                                 2 (oc/odeopts-rtol opts) 3 (oc/odeopts-atol opts) tag)
+                                     4 (oc/odeopts-max-step opts)))
                    (pb (vec f jac t cfg (oc/odeopts-max-steps opts) te te-len n)))
               (match (oc/call-rhs f t0 y0 n)
                 ((res/None) (res/Ok (pack-out out0 n 3 1 0 0 0 0 tag)))
@@ -1155,7 +1206,7 @@
                        ((res/Some h0)
                         (res/Ok (ros-loop-gen pb out0 t0 (f64+ h0 0.0) nil nil nil y0 f0
                                               (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
-                                              (fx+ 1 (cdr hs)) 0 0 0 0 factor-small)))))))))))))))
+                                              (fx+ 1 (cdr hs)) 0 0 0 0 factor-2d lu-apply-2d jac-analytic)))))))))))))))
 
   ;; 2D-only fallback driver for define-rosenbrock-jac-2d (general t-eval, backward spans, subnormal initial step)
   ;; keeping num.linalg, 3D and general-n RODAS3 paths tree-shaken out of 2D-only callers.
@@ -1163,31 +1214,37 @@
       -> (res/Result oc/OdeResult str)
     (ros-2d-fallback-impl f jac t0 t1 y0 te opts ""))
 
+  ;; Zero-alloc non-acyclic 2-lane state store (shares one FBIP write probe across cold 2D exit/reject packers, preserving nogc).
+  (def- st-set2! ((st !f64-vec) (i0 i64) (v0 f64) (i1 i64) (v1 f64) (tag str)) -> !f64-vec
+    (if (fx< (len tag) 0)
+      (st-set2! st i0 v0 i1 v1 tag)
+      (f64-vec-set (f64-vec-set st i0 v0) i1 v1)))
+
   ;; Helper storing cached Jacobian on first rejection of a step (keeps hot loop2d completely free of f64-vec-set!).
   (def ros-2d-save-j ((st !f64-vec) (hadj bool) (j00 f64) (j01 f64) (j10 f64) (j11 f64) (df0 f64) (df1 f64) (tag str)) -> !f64-vec
     (cond
       ((fx< (len tag) 0) (ros-2d-save-j st hadj j00 j01 j10 j11 df0 df1 tag))
       (hadj st)
-      (t (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-           st 4 j00) 5 j01) 6 j10) 7 j11) 8 df0) 9 df1))))
+      (t (st-set2! (st-set2! (st-set2! st 4 j00 5 j01 tag) 6 j10 7 j11 tag) 8 df0 9 df1 tag))))
 
-  ;; Non-acyclic shared subnormal/extreme-pivot handoff packer for define-rosenbrock-jac-2d (keeps Wasm32 compact).
+  ;; Non-acyclic shared subnormal/extreme-pivot handoff packer for define-rosenbrock-jac-2d (zero-alloc).
   (def ros-2d-pack-sub ((st !f64-vec) (y0 f64) (y1 f64) (f00 f64) (f01 f64)
                         (na i64) (nr i64) (nf i64) (nj i64) (nl i64)
                         (tc f64) (h0 f64) (fl i64) (tag str)) -> f64-vec
     (if (fx< (len tag) 0)
       (ros-2d-pack-sub st y0 y1 f00 f01 na nr nf nj nl tc h0 fl tag)
-      (let (((s1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set st 0 y0) 1 y1) 2 f00) 3 f01)))
-        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s1
-          15 -1.0) 16 (f64 nf)) 17 (f64 nj)) 18 (f64 nl)) 19 (f64 na)) 20 (f64 nr)) 21 tc) 22 h0) 23 (f64 fl)))))
+      (let* (((s1 !f64-vec) (st-set2! (st-set2! st 0 y0 1 y1 tag) 2 f00 3 f01 tag))
+             ((s2 !f64-vec) (st-set2! (st-set2! s1 15 -1.0 16 (f64 nf) tag) 17 (f64 nj) 18 (f64 nl) tag))
+             ((s3 !f64-vec) (st-set2! (st-set2! s2 19 (f64 na) 20 (f64 nr) tag) 21 tc 22 h0 tag)))
+        (f64-vec-set s3 23 (f64 fl)))))
 
-  ;; Non-acyclic shared exit packer for define-rosenbrock-jac-2d (eliminates per-macro done-fn duplication).
+  ;; Non-acyclic shared exit packer for define-rosenbrock-jac-2d (zero-alloc, eliminates per-macro done-fn duplication).
   (def ros-2d-pack-done ((st !f64-vec) (y0 f64) (y1 f64) (code f64)
                          (na i64) (nr i64) (nf i64) (nj i64) (nl i64) (tag str)) -> f64-vec
     (if (fx< (len tag) 0)
       (ros-2d-pack-done st y0 y1 code na nr nf nj nl tag)
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set st
-        0 y0) 1 y1) 15 code) 16 (f64 nf)) 17 (f64 nj)) 18 (f64 nl)) 19 (f64 na)) 20 (f64 nr))))
+      (let* (((s1 !f64-vec) (st-set2! (st-set2! st 0 y0 1 y1 tag) 15 code 16 (f64 nf) tag)))
+        (st-set2! (st-set2! s1 17 (f64 nj) 18 (f64 nl) tag) 19 (f64 na) 20 (f64 nr) tag))))
 
   ;; Helper macro for 2x2 Cramer solve g = C * b (zero branches, zero divisions, 4 muls + 2 adds).
   (defmacro ros-2d-cramer (c00 c01 c10 c11 b0 b1 g0v g1v &rest body)
@@ -1197,7 +1254,7 @@
 
   ;; Helper macro computing 4 RODAS3 stages via A = 2*I - h*J (zero 1/h division), 1-div Cramer inverse, 1-div s0*s1 norm,
   ;; and inline zero-sqrtsd ros-fac9-ss-inline (100% self-tail-recursive, zero f64 memo boxing, zero st stores on accept).
-  (defmacro ros-2d-stages-body (lp tv v0 v1 fe0 fe1 je00 je01 je10 je11 auto?)
+  (defmacro ros-2d-stages-body (lp savej-fn tv v0 v1 fe0 fe1 auto?)
     `(let* ((__ros_habs0 (if (f64> __ros_hcap __ros_mins) __ros_hcap __ros_mins))
             (__ros_tn0 (f64+ __ros_tc __ros_habs0)) (__ros_tn (if (f64> __ros_tn0 __ros_t1) __ros_t1 __ros_tn0))
             (__ros_h (f64- __ros_tn __ros_tc)) (__ros_ah (let ((__ros_nh (f64- 0.0 __ros_h))) (if (f64> __ros_h __ros_nh) __ros_h __ros_nh)))
@@ -1242,11 +1299,7 @@
                                 (__ros_ok4 (f64= (f64+ (f64+ (f64- __ros_k40 __ros_k40) (f64- __ros_k41 __ros_k41)) (f64+ (f64- __ros_yn0 __ros_yn0) (f64- __ros_yn1 __ros_yn1))) 0.0)))
                            (if (not __ros_ok4)
                              (,lp __ros_tc (f64* __ros_ah (if __ros_rejm 0.1 0.25)) __ros_y0 __ros_y1 __ros_f00 __ros_f01
-                                  (ros-2d-save-j __ros_st __ros_hadj
-                                    (if __ros_hadj 0.0 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je00))
-                                    (if __ros_hadj 0.0 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je01))
-                                    (if __ros_hadj 0.0 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je10))
-                                    (if __ros_hadj 0.0 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je11)) __ros_df0 __ros_df1 "")
+                                  (,savej-fn __ros_st __ros_hadj __ros_tc __ros_y0 __ros_y1 __ros_df0 __ros_df1 "")
                                   (fxor 5 (if __ros_rejl 2 0)) (fx- __ros_rem 1) (fx+ __ros_nr 1) (fx+ __ros_nf1 2) __ros_nl1)
                              (let* ((__ros_rt (f64-vec-ref __ros_st 11)) (__ros_at (f64-vec-ref __ros_st 12))
                                     (__ros_s0 (f64+ __ros_at (f64* (maxf (absf __ros_y0) (absf __ros_yn0)) __ros_rt)))
@@ -1269,11 +1322,7 @@
                                         (__ros_fn1 (let ((,tv __ros_tn) (,v0 __ros_yn0) (,v1 __ros_yn1)) ,fe1)))
                                    (if (not (f64= (f64+ (f64- __ros_fn0 __ros_fn0) (f64- __ros_fn1 __ros_fn1)) 0.0))
                                      (,lp __ros_tc (f64* __ros_ah (if __ros_rejm 0.1 0.25)) __ros_y0 __ros_y1 __ros_f00 __ros_f01
-                                          (ros-2d-save-j __ros_st __ros_hadj
-                                            (if __ros_hadj 0.0 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je00))
-                                            (if __ros_hadj 0.0 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je01))
-                                            (if __ros_hadj 0.0 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je10))
-                                            (if __ros_hadj 0.0 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je11)) __ros_df0 __ros_df1 "")
+                                          (,savej-fn __ros_st __ros_hadj __ros_tc __ros_y0 __ros_y1 __ros_df0 __ros_df1 "")
                                           (fxor 5 (if __ros_rejl 2 0)) (fx- __ros_rem 1) (fx+ __ros_nr 1) (fx+ __ros_nf1 3) __ros_nl1)
                                      (let* ((__ros_f1 (if (f64> __ros_sf 0.2) __ros_sf 0.2))
                                             (__ros_fac (if (f64< __ros_f1 6.0) __ros_f1 6.0))
@@ -1282,11 +1331,7 @@
                                        (,lp __ros_tn __ros_hn __ros_yn0 __ros_yn1 __ros_fn0 __ros_fn1
                                             __ros_st 0 (fx- __ros_rem 1) __ros_nr (fx+ __ros_nf1 3) __ros_nl1))))
                                  (,lp __ros_tc (f64* __ros_ah (if __ros_rejm 0.1 (f64- 0.0 __ros_sf))) __ros_y0 __ros_y1 __ros_f00 __ros_f01
-                                      (ros-2d-save-j __ros_st __ros_hadj
-                                        (if __ros_hadj 0.0 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je00))
-                                        (if __ros_hadj 0.0 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je01))
-                                        (if __ros_hadj 0.0 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je10))
-                                        (if __ros_hadj 0.0 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je11)) __ros_df0 __ros_df1 "")
+                                      (,savej-fn __ros_st __ros_hadj __ros_tc __ros_y0 __ros_y1 __ros_df0 __ros_df1 "")
                                       (fxor 5 (if __ros_rejl 2 0)) (fx- __ros_rem 1) (fx+ __ros_nr 1) (fx+ __ros_nf1 2) __ros_nl1))))))))))))))))
 
   ;; Compile-time specialized 2D RODAS3 generator with analytic Jacobian.
@@ -1299,6 +1344,7 @@
           (je00 (nth 0 jac-exprs)) (je01 (nth 1 jac-exprs)) (je10 (nth 2 jac-exprs)) (je11 (nth 3 jac-exprs))
           (auto? (and (not (ros-ast-has? (nth 0 rhs-exprs) (nth 0 vars))) (not (ros-ast-has? (nth 1 rhs-exprs) (nth 0 vars)))))
           (lp (sym (cat (str name) "-loop2d")))
+          (savej-fn (sym (cat (str name) "-savej2d")))
           (rhs-fn (sym (cat (str name) "-rhs2d")))
           (jac-fn (sym (cat (str name) "-jac2d"))))
       `(progn
@@ -1306,6 +1352,17 @@
            (let ((,v0 (f64-vec-ref __ros_y 0)) (,v1 (f64-vec-ref __ros_y 1))) (f64-vec-from-list (list ,fe0 ,fe1))))
          (def- ,jac-fn ((,tv f64) (__ros_y f64-vec)) -> f64-vec
            (let ((,v0 (f64-vec-ref __ros_y 0)) (,v1 (f64-vec-ref __ros_y 1))) (f64-vec-from-list (list ,je00 ,je01 ,je10 ,je11))))
+         (def- ,savej-fn ((__ros_st !f64-vec) (__ros_hadj bool) (__ros_tc f64) (__ros_y0 f64) (__ros_y1 f64)
+                          (__ros_df0 f64) (__ros_df1 f64) (__ros_tag str)) -> !f64-vec
+           (if (fx< (len __ros_tag) 0)
+             (,savej-fn __ros_st __ros_hadj __ros_tc __ros_y0 __ros_y1 __ros_df0 __ros_df1 __ros_tag)
+             (if __ros_hadj
+               __ros_st
+               (let ((__ros_j00 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je00))
+                     (__ros_j01 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je01))
+                     (__ros_j10 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je10))
+                     (__ros_j11 (let ((,tv __ros_tc) (,v0 __ros_y0) (,v1 __ros_y1)) ,je11)))
+                 (ros-2d-save-j __ros_st nil __ros_j00 __ros_j01 __ros_j10 __ros_j11 __ros_df0 __ros_df1 "")))))
          (def- ,lp ((__ros_tc f64) (__ros_h0 f64) (__ros_y0 f64) (__ros_y1 f64) (__ros_f00 f64) (__ros_f01 f64)
                     (__ros_st !f64-vec) (__ros_fl i64) (__ros_rem i64) (__ros_nr i64) (__ros_nf i64) (__ros_nl i64)) -> f64-vec
            (let* ((__ros_t1 (f64-vec-ref __ros_st 10)) (__ros_ms (f64-vec-ref __ros_st 13))
@@ -1349,7 +1406,7 @@
                            (__ros_nj (if __ros_hadj (fx+ __ros_na 1) __ros_na)))
                       (ros-2d-pack-done __ros_st __ros_y0 __ros_y1 3.0 __ros_na __ros_nr __ros_nf __ros_nj __ros_nl ""))
                     (let ((__ros_nf1 (if __ros_hadj __ros_nf (fx+ __ros_nf 1))))
-                      (ros-2d-stages-body ,lp ,tv ,v0 ,v1 ,fe0 ,fe1 ,je00 ,je01 ,je10 ,je11 ,auto?))))))))
+                      (ros-2d-stages-body ,lp ,savej-fn ,tv ,v0 ,v1 ,fe0 ,fe1 ,auto?))))))))
          (def- ,name ((__ros_t0 f64) (__ros_t1 f64) (__ros_y0 f64-vec) (__ros_te f64-vec) (__ros_opts oc/OdeOpts)) -> (res/Result oc/OdeResult str)
            (if (and (fx= (f64-vec-len __ros_y0) 2) (f64> __ros_t1 __ros_t0) (not (f64< (f64- __ros_t1 __ros_t0) 1.0e-300))
                     (fx= (f64-vec-len __ros_te) 1) (f64= (f64-vec-ref __ros_te 0) __ros_t1))
