@@ -1065,7 +1065,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make bench-alienboot`:** Runs [`bench/alien_os/run_bpk_bench.aln`](../bench/alien_os/run_bpk_bench.aln)
   (native x86-64 `-O2` 19-metric [`bpk_bench.aln`](../bench/alien_os/bpk_bench.aln) incl. all 5 individual
   scalar roots, 64-service Kahn start plan, 16-root post-v1 SM kernel & tri-signed `AOSPR1` verify,
-  `wasm32-web` Node runner [`bpk_bench_wasm.mjs`](../bench/alien_os/bpk_bench_wasm.mjs), live Node
+  `wasm32-web` benchmark [`bpk_bench_wasm.aln`](../bench/alien_os/bpk_bench_wasm.aln) on Node, live Node
   instantiation of `s1_tree.wasm`, per-image 10 ELF64 + 2 Wasm32 linked crypto-byte probes, writing
   [`bench/alien_os/bpk_results.json`](../bench/alien_os/bpk_results.json) and Light/Dark SVGs
   [`bpk_bench_light.svg`](../bench/alien_os/bpk_bench_light.svg) /
@@ -1202,7 +1202,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `publish_pages.aln` + live Headless Chromium interactive gate + 13 V2-T7(d) media groups).
 - **`make test-os-wasm`:** Runs
   [`examples/alien_os/test_os_fuzz.aln`](../examples/alien_os/test_os_fuzz.aln),
-  [`examples/alien_os/test_os_wasm.aln`](../examples/alien_os/test_os_wasm.aln), builds the `/os/` Wasm32
+  [`examples/alien_os/test_os_wasm.aln`](../examples/alien_os/test_os_wasm.aln),
+  [`tests/os/boot/run_os_bpk_bench_wasm_test.aln`](../tests/os/boot/run_os_bpk_bench_wasm_test.aln) (the boot,
+  package and keystore Wasm32 benchmark's own checks), builds the `/os/` Wasm32
   demo bundle via [`examples/alien_os/build_os_wasm.aln`](../examples/alien_os/build_os_wasm.aln), and runs
   [`tests/web/os_wasm_e2e_test.aln`](../tests/web/os_wasm_e2e_test.aln) (via
   [`os_wasm_ops.aln`](../tests/web/os_wasm_ops.aln) +
