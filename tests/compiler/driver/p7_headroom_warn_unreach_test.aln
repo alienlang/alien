@@ -106,7 +106,7 @@
 
 ;; Verify Deliverable 1: all 10 split modules exist and stay <= 3,000 LOC and every non-generated src/**/*.aln <= 3,000 LOC.
 (def- test-headroom-splits () -> i64 (!io !fs-ro !try)
-  (let* ((splits (list "src/comp/xa_comp_mac_expand.aln" "src/comp/xa_comp_mac_expand_b.aln"
+  (let* ((splits (list "src/comp/macro/xa_comp_mac_expand.aln" "src/comp/macro/xa_comp_mac_expand_b.aln"
                        "src/be/x64/xa_be_x64_isel_b.aln" "src/be/x64/xa_be_x64_isel_c.aln"
                        "src/be/wasm/xa_be_wasm_isel.aln" "src/be/wasm/xa_be_wasm_isel_b.aln"
                        "src/air/opt/xa_air_opt_airl_a.aln" "src/air/opt/xa_air_opt_airl_a2.aln"

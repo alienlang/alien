@@ -56,7 +56,7 @@
          (extra-fs (list "tests/tooling/reader_corpus.aln"
                          "lib/str.aln" "lib/result.aln" "lib/path.aln" "lib/fs_safe.aln" "lib/cli.aln"
                          "tools/xa_surface.aln" "tools/xa_run.aln"
-                         "src/comp/xa_comp_caps.aln" "src/comp/xa_comp_newtype.aln"
+                         "src/comp/types/xa_comp_caps.aln" "src/comp/types/xa_comp_newtype.aln"
                          "tests/surface/test_sexpr_oracle.aln"))
          (f1 (verify-files-loop (append extra-fs (append ex-fs surf-fs)) fails))
          ;; Verify wildcard-import files with `(cond (c 1) (t 2))` print cleanly as `t => 2` without falling back to sexp("...").

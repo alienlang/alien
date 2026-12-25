@@ -348,7 +348,7 @@
 ;;; Builtin capability table (mirrors the compiler's `xa-op-required-cap`)
 ;;; ============================================================================
 
-;; Capability a builtin requires, mirroring `xa-op-required-cap` in src/comp/xa_comp_traits_prepass.aln (keep in sync), or
+;; Capability a builtin requires, mirroring `xa-op-required-cap` in src/comp/traits/xa_comp_traits_prepass.aln (keep in sync), or
 ;; nil for a pure builtin.
 (def xae-bi-cap-name ((nm str))
   (cond

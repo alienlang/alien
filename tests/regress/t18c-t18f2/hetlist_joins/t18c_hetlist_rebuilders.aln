@@ -1,5 +1,5 @@
 ;; regress: modes=o1,noa64
-;; Wave-T18 C3 self-test: every `(list "h" ...)` construction in `src/comp/xa_comp_types*.aln` sits in a function of the
+;; Wave-T18 C3 self-test: every `(list "h" ...)` construction in `src/comp/types/xa_comp_types*.aln` sits in a function of the
 ;; allowed table below, so a new heterogeneous-type rebuilder cannot silently drop the obligation slot (slot 3) and
 ;; reopen the hole; and every rebuilder of an element-less or element-typed `"h"` list named in design Section 7.2
 ;; builds its result through `xa-gtyp-mk-h` / `xa-gtyp-strip-het-list`, which carry slot 3. Reads the sources from
@@ -9,28 +9,28 @@
 (def- allowed () -> list
   (list
     ;; The one constructor of an obligation-carrying `("h" ctor ds obl)` term.
-    (list "src/comp/xa_comp_types.aln" "xa-gtyp-mk-h")
+    (list "src/comp/types/xa_comp_types.aln" "xa-gtyp-mk-h")
     ;; Element-typed literal `("h" "list" ds)`: `ds` covers every element (no element was dropped).
-    (list "src/comp/xa_comp_types.aln" "xa-gtyp-mk-het-list")
+    (list "src/comp/types/xa_comp_types.aln" "xa-gtyp-mk-het-list")
     ;; `("h" "vec" slots)` vector literals and their joins keep one type per slot (vectors never drop elements).
-    (list "src/comp/xa_comp_types_join.aln" "xa-gtyp-join-cont")
-    (list "src/comp/xa_comp_types_join.aln" "xa-gtyp-eval-vec-elems")
+    (list "src/comp/types/xa_comp_types_join.aln" "xa-gtyp-join-cont")
+    (list "src/comp/types/xa_comp_types_join.aln" "xa-gtyp-eval-vec-elems")
     ;; Quoted data holds no function or struct value, so a quoted list owes no obligation.
-    (list "src/comp/xa_comp_types_join.aln" "xa-gtyp-quote-flat-list")
-    (list "src/comp/xa_comp_types_join.aln" "xa-gtyp-quote-join-elem")
-    (list "src/comp/xa_comp_types_join.aln" "xa-gtyp-quote-cont")))
+    (list "src/comp/types/xa_comp_types_join.aln" "xa-gtyp-quote-flat-list")
+    (list "src/comp/types/xa_comp_types_join.aln" "xa-gtyp-quote-join-elem")
+    (list "src/comp/types/xa_comp_types_join.aln" "xa-gtyp-quote-cont")))
 
 ;; `(file function)` rebuilders of design Section 7.2 that must build their `"h"` result through a slot-3 carrier.
 (def- carriers () -> list
   (list
-    (list "src/comp/xa_comp_types.aln" "xa-gtyp-resolve-cont")
-    (list "src/comp/xa_comp_types.aln" "xa-gtyp-het-list-join")
-    (list "src/comp/xa_comp_types_unify.aln" "xa-gtyp-strip-vec-tp-ev")
-    (list "src/comp/xa_comp_types_unify.aln" "xa-gtyp-strip-vec-tp-cont")
-    (list "src/comp/xa_comp_types_unify.aln" "xa-gtyp-strip-vec-tp")
-    (list "src/comp/xa_comp_types_unify.aln" "xa-gtyp-bot-fill-ev")
-    (list "src/comp/xa_comp_types_unify.aln" "xa-gtyp-bot-fill-cont")
-    (list "src/comp/xa_comp_types_join.aln" "xa-gtyp-eval-append")))
+    (list "src/comp/types/xa_comp_types.aln" "xa-gtyp-resolve-cont")
+    (list "src/comp/types/xa_comp_types.aln" "xa-gtyp-het-list-join")
+    (list "src/comp/types/xa_comp_types_unify.aln" "xa-gtyp-strip-vec-tp-ev")
+    (list "src/comp/types/xa_comp_types_unify.aln" "xa-gtyp-strip-vec-tp-cont")
+    (list "src/comp/types/xa_comp_types_unify.aln" "xa-gtyp-strip-vec-tp")
+    (list "src/comp/types/xa_comp_types_unify.aln" "xa-gtyp-bot-fill-ev")
+    (list "src/comp/types/xa_comp_types_unify.aln" "xa-gtyp-bot-fill-cont")
+    (list "src/comp/types/xa_comp_types_join.aln" "xa-gtyp-eval-append")))
 
 ;; True when `x` (a `(file function)` pair) is in `xs`.
 (def- member-p ((x list) (xs list)) -> bool
@@ -101,7 +101,7 @@
 
 ;; Scans the sources: (files-scanned constructions-seen offending-constructions offending-carriers).
 (def main () -> list (!fs !exec)
-  (let* ((r (sys-exec (list "/bin/sh" "-c" "ls src/comp/xa_comp_types*.aln") ""))
+  (let* ((r (sys-exec (list "/bin/sh" "-c" "ls src/comp/types/xa_comp_types*.aln") ""))
          (fs (lines (nth 1 r) 0 nil))
          (sr (scan-files fs nil 0)))
     (list (> (len fs) 3) (> (nth 1 sr) 5) (nth 0 sr) (check-carriers (carriers) nil))))

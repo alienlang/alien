@@ -1951,7 +1951,7 @@
 (def xa-air-opt-bm-add ((bm i64) k) -> i64
   (cond ((fx= bm -1) -1) ((stringp k) (fxor bm (xa-air-opt-str-bit k))) (t -1)))
 
-;; Bloom-guarded `xa-air-opt-subst-ops-if-changed-bm` and `xa-air-opt-subst-term-bm` live in `src/comp/xa_comp_borrow.aln`.
+;; Bloom-guarded `xa-air-opt-subst-ops-if-changed-bm` and `xa-air-opt-subst-term-bm` live in `src/comp/types/xa_comp_borrow.aln`.
 
 ;; True when `blocks` preserves `valtbl`/`valord` identically vs `oblks` (only terminators or block attrs changed).
 (def xa-air-opt-same-vt-blks-p ((oblks vec) (blocks vec) (b i64) (nb i64)) -> bool

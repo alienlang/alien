@@ -1307,7 +1307,7 @@
     (t (acr-keep (cdr xs) acc))))
 
 ;; Push onto acc the operands of the unquote / unquote-splicing forms that are active in quasiquoted template x,
-;; mirroring xa-qq-eval in src/comp/xa_comp_mac_expand.aln: d counts the quasiquotes nested inside the outermost one (a
+;; mirroring xa-qq-eval in src/comp/macro/xa_comp_mac_expand.aln: d counts the quasiquotes nested inside the outermost one (a
 ;; nested quasiquote raises it, an unquote at d > 0 lowers it), only depth-0 operands run, a pair's car and cdr are
 ;; both templates (so a dotted tail `(a . ,e)` is active), and vector templates (raw vectors from the reader, or
 ;; `__xa_vec_lit` forms) walk their elements at the same depth.

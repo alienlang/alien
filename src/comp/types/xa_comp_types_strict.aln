@@ -1,5 +1,5 @@
 ;;; xa_comp_types_strict.aln -- Strict-Mode Type Checker, Typed-Pid Closure & Rigid-TP Helpers
-;;; Stage-0 compliant compiler module ordered right after src/comp/xa_comp_types_chk.aln in COMPILER_MODULES.
+;;; Stage-0 compliant compiler module ordered right after src/comp/types/xa_comp_types_chk.aln in COMPILER_MODULES.
 ;;; Holds --strict-types declaration checks, typed-(pid M) & closure nominal analysis, rigid type-parameter
 ;;; flow refinement and opaque derived-element helpers, strict container/join rules, and apply/spawn checks.
 

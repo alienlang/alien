@@ -968,7 +968,7 @@
 ;;; Wave-T14: cross-unit constrained generic templates and template-instance COMDAT folding
 ;;; ---------------------------------------------------------------------------
 ;;; A unit publishes `(__xa_tgen_meta "<name>" <pub> <def-form> (("<fn>" <ar> <umask> <cmask> <pub> <stub>) ...) ("<free>" ...))` for every
-;;; template its public constrained generics reach (`xa-tgx-plan` in src/comp/xa_comp_traits.aln). A unit that pulls the
+;;; template its public constrained generics reach (`xa-tgx-plan` in src/comp/traits/xa_comp_traits.aln). A unit that pulls the
 ;;; record gets the template's free references as candidate references (so its stdlib and sibling callees resolve as externs)
 ;;; and the linked functions of the link list as externs with exactly the record's masks; link-time CAP/UNIQ equality
 ;;; then re-checks those masks against the defining object. Every caller emits its instances under the template's
@@ -1056,7 +1056,7 @@
     ((and (symbolp (car ps)) (not (null (car ps))) (equal (string-downcase (str (car ps))) "&rest")) t)
     (t (xal-tgen-has-rest-p (cdr ps)))))
 
-;; Validate one parsed `__xa_tgen_meta` record, mirroring `xa-tgx-valid-meta-p` in src/comp/xa_comp_traits.aln.
+;; Validate one parsed `__xa_tgen_meta` record, mirroring `xa-tgx-valid-meta-p` in src/comp/traits/xa_comp_traits.aln.
 (def xal-tgen-valid-p (f) -> bool (and (pairp f) (xal-xif-proper-list-p f) (fx= (xal-list-len f) 6)
        (xal-tgen-name-p (nth 1 f)) (or (null (nth 2 f)) (eq (nth 2 f) t)) (xal-tgen-def-p (nth 3 f) (nth 1 f))
        (xal-tgen-links-p (nth 4 f) (xal-tgen-mod-of (nth 1 f))) (xal-tgen-frees-p (nth 5 f))))

@@ -45,7 +45,7 @@ All 25 builtins are pure (`--caps none`), reserved in the builtin namespace (zer
   - **Mod-`2^64` / `[-2^63, 2^64 - 1]` consumers** (all 25 `u64` ops, `strbuf-push-u64!`, `i64-popcnt`, `i64-ctz`, `i64-clz`) accept both via `xa-word-u64-lookup`.
   - **`bits->f64` (requires `[0, 2^64 - 1]`)** accepts ONLY `'canon` (`xa-word-u64-lookup-canon`); `xa-word-u64-scan-elide` keeps `'signed` producers feeding it boxed so negatives raise `bits->f64 expects an integer from 0 to 18446744073709551615` identically on x86-64, AArch64, Wasm32, `alien-eval`, Lean 4.
   - **`i64-vec-set` (requires `[-2^63, 2^63 - 1]`)** accepts ONLY `'signed` (`xa-word-u64-lookup-signed`), keeping exact range errors on uncast `u64 >= 2^63`.
-- **`src/comp/xa_comp_types.aln`**: `i64-vec-set` argument 2 widens from `i64` (61-bit fixnum) to `int` so `(i64-vec-set v i (u64->i64 x))` type-checks; values outside `[-2^63, 2^63 - 1]` still fail at runtime with `i64-vec` range errors.
+- **`src/comp/types/xa_comp_types.aln`**: `i64-vec-set` argument 2 widens from `i64` (61-bit fixnum) to `int` so `(i64-vec-set v i (u64->i64 x))` type-checks; values outside `[-2^63, 2^63 - 1]` still fail at runtime with `i64-vec` range errors.
 - **First-class closures**: `rt_b_u64_*` Alien-S v2 fallbacks (`src/air/rt/xa_air_rt_w1_data.aln`) and on-demand `rt_clo_u64_*` descriptors (`src/air/rt/xa_air_rt_link.aln`) support `(apply u64+ xs)`.
 
 ## 4. AIR-H to AIR-L Legalization and Unboxing Architecture

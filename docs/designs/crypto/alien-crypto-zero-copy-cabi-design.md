@@ -362,7 +362,7 @@ Every validation runs on **public** pointers and lengths before any cryptographi
 
 #### Compiler Changes (Builtins & Direct TC-Free C-ABI Leaf Shims)
 
-1. **Builtin & Type/Cap Registration (`src/air/xa_air_lower.aln`, `src/comp/xa_comp_word.aln`, `src/comp/xa_comp_types.aln`, `src/comp/xa_comp_caps.aln`, `src/be/x64/xa_be_x64.aln`, `src/be/a64/xa_be_a64_abi.aln`, `src/xa_be_wasm*.aln`, `tools/ir_verify/xa_irv_{air,core,mir_policy,a64_csp*}.aln`):**
+1. **Builtin & Type/Cap Registration (`src/air/xa_air_lower.aln`, `src/comp/xa_comp_word.aln`, `src/comp/types/xa_comp_types.aln`, `src/comp/types/xa_comp_caps.aln`, `src/be/x64/xa_be_x64.aln`, `src/be/a64/xa_be_a64_abi.aln`, `src/xa_be_wasm*.aln`, `tools/ir_verify/xa_irv_{air,core,mir_policy,a64_csp*}.aln`):**
    - Register the 8 `!ffi` builtins (`ffi-aes128-gcm-seal`, `ffi-aes128-gcm-open`, `ffi-aes256-gcm-seal`, `ffi-aes256-gcm-open`, `ffi-chacha20-poly1305-seal`, `ffi-chacha20-poly1305-open`, `ffi-sha256`, `ffi-hmac-sha256`) with signature `(int ...) -> i64 !ffi`, adding `xa-word-rt-arity12-p` for the 6 12-arg AEAD fallback wrappers.
    - Because all 8 are `!ffi`, `--caps none` and Tier-1 sandboxes continue to reject foreign pointer access fail-closed.
 2. **Direct TC-Free C-ABI Leaf Emitter (`src/be/x64/xa_be_x64_leaf.aln` and `src/be/xa_be_leaf_a64.aln`, ~80 LOC per backend):**

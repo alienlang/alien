@@ -434,7 +434,7 @@
 
 ;; Test whether a form introduces a trait default method: the `def` and `defun` heads a `(trait ...)` body may
 ;; use. The private `def-` and `defun-local` heads are not among them (`xa-tr-trait-def-head-p` in
-;; `src/comp/xa_comp_traits.aln` is the compiler's own answer), so a trait entry written with one is never scanned
+;; `src/comp/traits/xa_comp_traits.aln` is the compiler's own answer), so a trait entry written with one is never scanned
 ;; here as a default method the compiler then rejects.
 (def xac-def-clause-p ((m any)) -> bool
   (and (pairp m) (symbolp (car m))

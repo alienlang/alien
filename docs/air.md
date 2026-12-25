@@ -1700,7 +1700,7 @@ The runtime uses the asm-generic syscall set, which exists on both targets:
     does; and (4) *re-boxing soundness*: every incoming `vec-set -> href` argument is proven mod-8 for
     `'box-val` (`l.fix.word`) and proven within signed 61-bit fixnum range for `'tag-fix` (`l.shl 3` +
     `l.fix.word`). Candidate scanning skips `cold` blocks to prevent re-inlining,
-    [`xa-air-r17hl-subloop-arm`](../src/comp/xa_comp_nt_erase.aln) skips sub-loop sinking when the `hot` arm
+    [`xa-air-r17hl-subloop-arm`](../src/comp/types/xa_comp_nt_erase.aln) skips sub-loop sinking when the `hot` arm
     is itself `cold` or already in `cm`, and AArch64 NEON / Wasm32 SIMD128 `w256` legalization handles these
     cold-fallback selects via `'keep-vz` ([`xa-be-a64-w256-one-sel`](../src/be/a64/xa_be_a64_api_a.aln)).
     On wide x86-64 AVX2/AVX-512 functions, [`xa-air-ra-wv-depri-pwf`](../src/air/xa_air_ra_alloc.aln)

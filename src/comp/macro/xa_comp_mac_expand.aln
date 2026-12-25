@@ -1,5 +1,5 @@
 ;;; xa_comp_mac_expand.aln -- Quasiquote lowering, top-level macro rewriting (xa-mac-rw-*), and internal-op /
-;;; shape checks (sandbox AST validation, --pure syntax validation, and tail helpers live in src/comp/xa_comp_mac_expand_b.aln)
+;;; shape checks (sandbox AST validation, --pure syntax validation, and tail helpers live in src/comp/macro/xa_comp_mac_expand_b.aln)
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Tests whether a quasiquote-lowered expression is a compile-time constant eligible for `quote` folding.

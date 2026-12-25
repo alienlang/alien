@@ -137,22 +137,22 @@ The compiler source is organized into **271 modular `.aln` files** (251 core mod
     op), shadow-stack copying GC with zero-alloc Jonkers threaded in-place mark-compact fallback under
     `--wasm-embedded`, WASI/host FFI bridge, single-pass closed-world runtime shake, fail-closed stub
     verifier, and flow-sensitive string-print specialization
-- **Frontend (42 core `src/comp/xa_comp_*.aln` modules; 56 `xa_comp_*.aln` total across `src/comp/` and held flat `src/xa_comp_mod*.aln` / `src/xa_comp_aead_x64.aln`):**
-  - **Module:** [`src/comp/xa_comp_mac.aln`](../src/comp/xa_comp_mac.aln)
-  - **Responsibility:** Module/context structs, 484 builtins across `src/comp/xa_comp_mac.aln` (412) + `src/comp/xa_comp_word.aln` (72), gradual type representation and builtin signatures, type-alias expansion, `struct`/`data`/`match` and module-macro expansion with template hygiene
+- **Frontend (42 core `xa_comp_*.aln` modules in `src/comp/` and its `macro/`, `traits/` and `types/` folders; 56 `xa_comp_*.aln` total across `src/comp/` and held flat `src/xa_comp_mod*.aln` / `src/xa_comp_aead_x64.aln`):**
+  - **Module:** [`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_mac.aln)
+  - **Responsibility:** Module/context structs, 484 builtins across `src/comp/macro/xa_comp_mac.aln` (412) + `src/comp/xa_comp_word.aln` (72), gradual type representation and builtin signatures, type-alias expansion, `struct`/`data`/`match` and module-macro expansion with template hygiene
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_traits.aln`](../src/comp/xa_comp_traits.aln)
+  - **Module:** [`src/comp/traits/xa_comp_traits.aln`](../src/comp/traits/xa_comp_traits.aln)
   - **Responsibility:** Wave-T9C traits and constrained generics (`xa-tr-*` passes A and B, separate-compilation metadata), Wave-T14 cross-unit constrained generic templates (`xa-tgx-*`), cross-module `.xao` interface seeding, and the free-var/purity/caps/shake/fixparam prepasses
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_traits_mp.aln`](../src/comp/xa_comp_traits_mp.aln), [`src/comp/xa_comp_traits_at.aln`](../src/comp/xa_comp_traits_at.aln)
+  - **Module:** [`src/comp/traits/xa_comp_traits_mp.aln`](../src/comp/traits/xa_comp_traits_mp.aln), [`src/comp/traits/xa_comp_traits_at.aln`](../src/comp/traits/xa_comp_traits_at.aln)
   - **Responsibility:** Wave-T15 Feature A: multi-parameter traits (trait records, `:where` constraints,
     impl overlap and matching, `__xa_trait_meta2` / `__xa_impl_meta2` interface records) and associated
     types (declarations, impl bindings, projections such as `(Elem c)` and their normalization).
-    [`src/comp/xa_comp_traits_xu.aln`](../src/comp/xa_comp_traits_xu.aln) carries parameterized impls and
+    [`src/comp/traits/xa_comp_traits_xu.aln`](../src/comp/traits/xa_comp_traits_xu.aln) carries parameterized impls and
     trait default methods across separately compiled units (`__xa_pimpl_meta` / `__xa_tdef_meta` records,
     cross-unit instantiation and default inheritance, recursive-group COMDAT identities).
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_tref.aln`](../src/comp/xa_comp_tref.aln), [`src/comp/xa_comp_trdyn.aln`](../src/comp/xa_comp_trdyn.aln)
+  - **Module:** [`src/comp/traits/xa_comp_tref.aln`](../src/comp/traits/xa_comp_tref.aln), [`src/comp/traits/xa_comp_trdyn.aln`](../src/comp/traits/xa_comp_trdyn.aln)
   - **Responsibility:** Wave-T18 Pillar B: effect-polymorphic traits (header effect parameters, effect
     normal form and variance, impl effect arguments, `:where` on parameterized impls, determined effects per
     specialization, the `__xa_trait_meta2` slot 8 / `__xa_impl_meta2` slot 6 effect records) and object-safe
@@ -160,13 +160,13 @@ The compiler source is organized into **271 modular `.aln` files** (251 core mod
     thunks and slot calls in Pass B, the `__xa_dynpack` / `__xa_dynm` / `__xa_dynself` / `__xa_dynabs`
     checker markers, opacity and the capability arms).
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_types.aln`](../src/comp/xa_comp_types.aln)
+  - **Module:** [`src/comp/types/xa_comp_types.aln`](../src/comp/types/xa_comp_types.aln)
   - **Responsibility:** Bidirectional type inference, the `xa-gtyp-*` gradual and strict unifier, predicate narrowing, closed unions, length vectors, and the `xa-typ-chk-*` static checks
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_types_strict.aln`](../src/comp/xa_comp_types_strict.aln)
+  - **Module:** [`src/comp/types/xa_comp_types_strict.aln`](../src/comp/types/xa_comp_types_strict.aln)
   - **Responsibility:** Strict-mode typed-`(pid M)` / closure nominal analysis, rigid type-parameter refinement and opaque derived-element helpers, and strict `apply`/`spawn` checks
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_newtype.aln`](../src/comp/xa_comp_newtype.aln), [`src/comp/xa_comp_nt_erase.aln`](../src/comp/xa_comp_nt_erase.aln)
+  - **Module:** [`src/comp/types/xa_comp_newtype.aln`](../src/comp/types/xa_comp_newtype.aln), [`src/comp/types/xa_comp_nt_erase.aln`](../src/comp/types/xa_comp_nt_erase.aln)
   - **Responsibility:** Wave-T21 Pillar A: compiler-native nominal `newtype`. `xa_comp_newtype` desugars
     `(newtype Hdr Base [field])` (top level and module bodies) into a one-field struct carrier
     `(struct Hdr (field (__xa_ntbase Base)))`, collects ` ?ntmeta:` / ` ?ntrep:` (chains, cycles,
@@ -181,7 +181,7 @@ The compiler source is organized into **271 modular `.aln` files** (251 core mod
     dropped and `xa-nte-assert-done` fails the build on any surviving `nt:` code or cast; it also owns the
     XIF1 newtype records, the `t21` marker, and the per-producer `xif-unit` group check.
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_sym.aln`](../src/comp/xa_comp_sym.aln)
+  - **Module:** [`src/comp/types/xa_comp_sym.aln`](../src/comp/types/xa_comp_sym.aln)
   - **Responsibility:** Wave-T12 literal (singleton) symbol types, closed symbol unions, symbol-type
     narrowing on equality tests, the exhaustiveness check behind `case`, closed-world interprocedural
     string-length propagation (`xa-air-opt-prop-sym-len-fns`), the non-negativity GFP / shifted-length edge
@@ -191,25 +191,25 @@ The compiler source is organized into **271 modular `.aln` files** (251 core mod
     [`src/be/xa_be_leaf_meta.aln`](../src/be/xa_be_leaf_meta.aln) and `xa-be-a64-dedup-tail-blks` in
     [`src/be/a64/xa_be_a64_api_a.aln`](../src/be/a64/xa_be_a64_api_a.aln)).
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_vecn.aln`](../src/comp/xa_comp_vecn.aln)
+  - **Module:** [`src/comp/types/xa_comp_vecn.aln`](../src/comp/types/xa_comp_vecn.aln)
   - **Responsibility:** Length-indexed vector types: kinds and runtime descriptors, literal and generic-parameter lengths, surface parsing and the one-role-per-parameter signature check, length unification in the generic checker, packed-builtin length refinement, and the shared-length runtime entry guard
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_vecn_lin.aln`](../src/comp/xa_comp_vecn_lin.aln)
+  - **Module:** [`src/comp/types/xa_comp_vecn_lin.aln`](../src/comp/types/xa_comp_vecn_lin.aln)
   - **Responsibility:** Canonical linear length arithmetic, collision-free descriptors, and whole-signature guards
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_vecn_unify.aln`](../src/comp/xa_comp_vecn_unify.aln)
+  - **Module:** [`src/comp/types/xa_comp_vecn_unify.aln`](../src/comp/types/xa_comp_vecn_unify.aln)
   - **Responsibility:** Transactional length-equation solving and length inference for vector builtins
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_refine.aln`](../src/comp/xa_comp_refine.aln)
+  - **Module:** [`src/comp/types/xa_comp_refine.aln`](../src/comp/types/xa_comp_refine.aln)
   - **Responsibility:** Refinement type aliases, struct/ADT field invariants and static struct encapsulation: desugars refined aliases and refined binders into inline refinements before type-alias expansion, builds the generated constructor/updater/accessor contracts, and seals `vec-set`/`put` writes into declared struct and ADT values
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_refine_ctr.aln`](../src/comp/xa_comp_refine_ctr.aln)
+  - **Module:** [`src/comp/types/xa_comp_refine_ctr.aln`](../src/comp/types/xa_comp_refine_ctr.aln)
   - **Responsibility:** Wave-T18D refinements split out of `xa_comp_refine.aln`: container-element refinements and their generated all-elements loops, element checks on writes into refined containers, and the cross-unit refinement metadata (`__xa_type_meta` slot 5) seeded into the desugaring tables (`xa-ref-build-tabs`)
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_rec.aln`](../src/comp/xa_comp_rec.aln), [`src/comp/xa_comp_rec_ty.aln`](../src/comp/xa_comp_rec_ty.aln)
+  - **Module:** [`src/comp/types/xa_comp_rec.aln`](../src/comp/types/xa_comp_rec.aln), [`src/comp/types/xa_comp_rec_ty.aln`](../src/comp/types/xa_comp_rec_ty.aln)
   - **Responsibility:** Wave-T15 Feature B: typed structural record maps. `xa_comp_rec` parses and validates `record` / `!record` types, builds canonical shapes and runtime guard predicates for AIR lowering; `xa_comp_rec_ty` checks records in the generic checker (rows, `&open`, literal versus annotated mode).
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_mpat.aln`](../src/comp/xa_comp_mpat.aln), [`src/comp/xa_comp_mty.aln`](../src/comp/xa_comp_mty.aln)
+  - **Module:** [`src/comp/macro/xa_comp_mpat.aln`](../src/comp/macro/xa_comp_mpat.aln), [`src/comp/types/xa_comp_mty.aln`](../src/comp/types/xa_comp_mty.aln)
   - **Responsibility:** Wave-T18 Pillar A: record patterns `(record ...)`, type patterns `(: p T)`, typed
     `match` and the binding forms `if-some` / `when-some` / `if-match` / `when-match`. `xa_comp_mpat`
     (expander, `xa-mpat-*`) compiles record arms into one probe expression (one map lookup per field, all
@@ -223,13 +223,13 @@ The compiler source is organized into **271 modular `.aln` files** (251 core mod
   - **Module:** [`src/comp/xa_comp_o2.aln`](../src/comp/xa_comp_o2.aln)
   - **Responsibility:** `-O2` free-variable check, weighted parameter ordering, leaf-loop and inline tables, slice deforestation, AST simplification, FBIP linear-ownership, `noalloc`, `$f64` dual-entry and multi-value analyses
 - **n/a:**
-  - **Module:** [`src/comp/xa_comp_caps.aln`](../src/comp/xa_comp_caps.aln)
+  - **Module:** [`src/comp/types/xa_comp_caps.aln`](../src/comp/types/xa_comp_caps.aln)
   - **Responsibility:** Per-function effect and capability verification (pure-by-default, `!dyn`, `.xao2`), affine `!T` uniqueness and `with-arena` purity checking, and `&rest` runtime lowering
 - **Module Driver:**
   - **Module:** [`src/xa_comp_mod.aln`](../src/xa_comp_mod.aln)
   - **Responsibility:** Compiler entrypoints (ELF64, `XAO7`, W^X JIT, sandbox), the AIR driver (frontend prep, lowering, optimization, parallel codegen, runtime selection and linking), x86-64 runtime trampolines, and the warm compile daemon
 - **Module Scope:**
-  - **Module:** [`src/comp/xa_comp_modscope.aln`](../src/comp/xa_comp_modscope.aln)
+  - **Module:** [`src/comp/macro/xa_comp_modscope.aln`](../src/comp/macro/xa_comp_modscope.aln)
   - **Responsibility:** Module-scope trait-capture scanning (which names a `(module ...)` body binds and calls), the module-preserving printer behind the Tier-2 macro cache, and the privacy record that carries a module's private names through a cross-unit `.xme` expansion
 - **Word Builtins:**
   - **Module:** [`src/comp/xa_comp_word.aln`](../src/comp/xa_comp_word.aln)
@@ -361,7 +361,7 @@ tools/bootstrap/stage0_vm.c  (C11 + libm, one-time)
 
 ### Typechecker & Frontend Pipeline
 
-Alien's frontend ([`src/comp/xa_comp_mac.aln`](../src/comp/xa_comp_mac.aln), [`src/comp/xa_comp_types.aln`](../src/comp/xa_comp_types.aln), [`src/xa_comp_mod.aln`](../src/xa_comp_mod.aln), [`src/air/xa_air_lower.aln`](../src/air/xa_air_lower.aln)) pairs gradual or strict offline unification checking with unconditionally enforced runtime guards on both targets:
+Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_mac.aln), [`src/comp/types/xa_comp_types.aln`](../src/comp/types/xa_comp_types.aln), [`src/xa_comp_mod.aln`](../src/xa_comp_mod.aln), [`src/air/xa_air_lower.aln`](../src/air/xa_air_lower.aln)) pairs gradual or strict offline unification checking with unconditionally enforced runtime guards on both targets:
 
 - **Zero-cost nominal newtypes (`xa-nt-*`, `xa-nte-*`)**: `newtype` is desugared before user macros into a
   struct carrier, collected between struct headers and bodies, checked nominally by the mono and generic
@@ -369,10 +369,10 @@ Alien's frontend ([`src/comp/xa_comp_mac.aln`](../src/comp/xa_comp_mac.aln), [`s
   before the codegen type table, the let-annotation strip and the unboxed `f64` calling convention, so every
   front end (stock, multi-target object, JIT, per-unit XAO) erases. A newtype program then emits the same
   AIR-L as its hand-written base-type twin (the Phase 21 `t21a_air_identity_*` gate).
-- **Type alias expansion (`xa-ta-*`)**: Runs **before [`xa-mac-collect-structs`](../src/comp/xa_comp_mac_struct.aln#L1194)**, validating alias headers, rejecting direct/mutual cycles and arity mismatches, and expanding `(type ...)` references across `struct`, `data`, `def`, `lambda`, `bind`/`mv-let`, and `let`/`let*`/`par-let` annotations before macro/struct expansion.
+- **Type alias expansion (`xa-ta-*`)**: Runs **before [`xa-mac-collect-structs`](../src/comp/macro/xa_comp_mac_struct.aln#L1194)**, validating alias headers, rejecting direct/mutual cycles and arity mismatches, and expanding `(type ...)` references across `struct`, `data`, `def`, `lambda`, `bind`/`mv-let`, and `let`/`let*`/`par-let` annotations before macro/struct expansion.
 - **Declaration and expression validation**: The frontend rejects duplicate `struct` or `data` type names and collisions between them. Dotted lists are valid data, but an application or `recv-match` clause list must have a proper argument list. The macro and validation passes diagnose malformed syntax before code generation.
 - **Unified generic, nullable, tuple, future, multi-value & effect checker (`xa-gtyp-*`)**: Runs
-  unification-based checking ([`xa-gtyp-check-mod-lim`](../src/comp/xa_comp_types_chk.aln#L1399)) over
+  unification-based checking ([`xa-gtyp-check-mod-lim`](../src/comp/types/xa_comp_types_chk.aln#L1399)) over
   parameterized containers (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(pair A B)`, `(!vec T)`,
   `(!map K V)`), nullable `(? T)` (collapsing `(? (? T))`) with flow-sensitive predicate narrowing
   (`xa-gtyp-narrow-env-loop` / `xa-gtyp-narrow-pred-type`), fixed-arity heterogeneous `(tuple T1 T2 ...)`
@@ -452,8 +452,8 @@ Alien's frontend ([`src/comp/xa_comp_mac.aln`](../src/comp/xa_comp_mac.aln), [`s
 - **`--no-typecheck` (`cflags` slot 6) & `--strict-types` (`cflags` slot 8)**:
   - [`xa-cflags-with-tc`](../src/xa_comp_mod.aln#L95) manages `cflags` slot 6 (`no-tc`) and slot 8 (`strict-tc`) while preserving slots `0..5` and slot 7 (`pend`). Setting both slot 6 and slot 8 raises `CLI error: --strict-types cannot be combined with --no-typecheck`. `--strict-types` is also whitelisted in portable AIR [`rt_cli_is_bool_flag`](../src/xa_air_rt_w1_sys.aln#L446) ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)).
   - `--no-typecheck` ([`xa-cmod-no-typecheck-p`](../src/xa_comp_mod.aln#L242)) skips offline type-inference
-    rounds ([`xa-typ-infer-round`](../src/comp/xa_comp_types.aln#L1002)), `XIF1` type merges, static
-    typechecking ([`xa-typ-chk-defuns`](../src/comp/xa_comp_types_chk.aln#L1429), the `xa-gtyp-*` checker,
+    rounds ([`xa-typ-infer-round`](../src/comp/types/xa_comp_types.aln#L1002)), `XIF1` type merges, static
+    typechecking ([`xa-typ-chk-defuns`](../src/comp/types/xa_comp_types_chk.aln#L1429), the `xa-gtyp-*` checker,
     and the `-O2` type precheck), and the `-O2` `f64` dual-entry signature table
     ([`xa-o2-attach-f64abi`](../src/comp/xa_comp_o2_rewrite.aln#L1593)); it also turns off closed-world
     `def-` guard elision and the unboxed `f64` internal calling convention (dual entries included), while
@@ -745,13 +745,13 @@ Alien-S v2 -->  AIR-L (portable machine words, explicit traps/safepoints/effects
   container argument is an `if`/`cond`/`case`/`progn`/`let`/`let*` join whose every arm yields a uniquely
   owned container of one kind is lowered in place too
   ([`xa-air-l-uniq-expr-base`](../src/air/xa_air_lower_expr.aln#L538)). Read-only borrows `(&T)`
-  ([`src/comp/xa_comp_borrow.aln`](../src/comp/xa_comp_borrow.aln)) give a `def` parameter the uniqueness
+  ([`src/comp/types/xa_comp_borrow.aln`](../src/comp/types/xa_comp_borrow.aln)) give a `def` parameter the uniqueness
   slot `(bor . base)` (every unique-slot consumer tests `stringp`, so a borrow never counts as unique);
   in a checked body a borrowed read outside a borrow position is the value `(ubor base uid name fname)`,
   which each sink of the affine checker accepts (borrow reads, re-lending, statements, borrowed `let`
   aliases, joins) or rejects as an escape, and a call lending a `!T` variable pushes a `chk-borrows` frame
   so no sibling argument consumes it. Pure `par-let` branches (`xa-borp-*` in
-  [`src/comp/xa_comp_borrow.aln`](../src/comp/xa_comp_borrow.aln), invoked from
+  [`src/comp/types/xa_comp_borrow.aln`](../src/comp/types/xa_comp_borrow.aln), invoked from
   `xa-uq-eval-call`/`xa-uq-cont`/`xa-uq-eval-setq`) are checked under the enclosing lambda floor from the
   same pre-`par-let` consumption state so outer `!T` owners and `&T` parameters can be read-borrowed
   concurrently (including dynamic L1 nesting via `&T` callees) and remain FBIP-owned after the join, while
@@ -1080,7 +1080,7 @@ Pure-by-default semantics unlock **zero-copy borrowed fork-join parallelism**:
 - **Lock-free mailboxes**: MPSC queues built on CAS/exchange atomics (`lock cmpxchg`/`xchg` on x86-64, LL/SC or LSE on AArch64) paired with `futex` blocking for `recv`, `recv-timeout`, and selective **[`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes)** (GC-rooted FIFO stash, `:when` guards, monotonic `:after`), plus `monitor` and zero-copy ref-counted `>= 4 KB` binaries.
 - **Selective-receive stash envelopes (TC slot `65480`)**: The stash is a proper list of per-message
   envelopes `(msg . nil)`, one fresh cons per message, which `recv-match` (the shared front-end expansion in
-  `src/comp/xa_comp_mac.aln` and `alien-eval`) creates when it first stashes a mailbox message or exposes it
+  `src/comp/macro/xa_comp_mac.aln` and `alien-eval`) creates when it first stashes a mailbox message or exposes it
   to a `:when` guard, and then carries unchanged through every skip, rebuild and unwind. `recv` /
   `recv-timeout` pop the head envelope and return its message (`rt_b_recv` / `rt_b_recv_timeout`), and
   `rt_b_recv_stash_put` rejects any element that is not a pair. Before a guard runs, the stash holds the
@@ -1196,7 +1196,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
 
 - **Refinement type aliases and the struct-write seal across the four readers**: the refined alias form
   `(type Port (i64 p (and (>= p 1) (<= p 65535))))` is desugared inside the compiler
-  (`src/comp/xa_comp_refine.aln`), which is what gives `--check-contracts` builds their synthesized
+  (`src/comp/types/xa_comp_refine.aln`), which is what gives `--check-contracts` builds their synthesized
   `requires` / `ensures`. `alien-verify`, `alien-lean` and `alien-eval` each read the form too: they accept
   a refined alias target, discharge or check its predicates, and apply the unconditional struct-write seal,
   so `--verify`, `--verify-native` and `alien-eval` all handle such a program instead of failing closed on
@@ -1270,7 +1270,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   compound linear-length `(vec T (+ M N))` guards qualify too, since their arithmetic aliases are in the
   pure guard set (Wave-T23: a `(+ M N)` read loop bounded by its own length, 2.99 -> 1.21 ns per element,
   the plain `i64-vec` loop's speed). Closed-world parameter kind hypotheses (Wave-T18F1,
-  [`xa-cwh-solve`](../src/comp/xa_comp_rec.aln)) also infer an unguarded (or `map`-guarded) `def-`
+  [`xa-cwh-solve`](../src/comp/types/xa_comp_rec.aln)) also infer an unguarded (or `map`-guarded) `def-`
   parameter's record kind from its call sites: a first walk seeds the record every record-passing call
   agrees on, later walks assume it inside the helper and check every direct call, self calls included,
   dropping it when any call passes `any`, a plain map or another shape, or when the helper escapes.
@@ -1316,13 +1316,13 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
 
 - **Constrained generics across separately compiled units**: a trait-constrained generic is monomorphized by
   its caller, so a unit's `XIF1` interface publishes one `__xa_tgen_meta` record for every template a public
-  constrained generic reaches ([`xa-tgx-plan`](../src/comp/xa_comp_traits.aln#L2124)): the template exactly
+  constrained generic reaches ([`xa-tgx-plan`](../src/comp/traits/xa_comp_traits.aln#L2124)): the template exactly
   as Pass B of the defining unit sees it (module-flattened, alias- and macro-expanded, so no private macro
   is needed by the caller), a link list naming each ordinary function of the defining unit the body calls
   (with its arity, unique-parameter and capability masks and a signature stub), and the body's other free
   references. A caller's Pass B instantiates the imported templates at its own impls, unit-local structs
-  included ([`xa-tgx-inject`](../src/comp/xa_comp_traits.aln#L2303),
-  [`xa-tr-pass-b-x`](../src/comp/xa_comp_traits_mono.aln#L1619)), and its compile type-, uniqueness- and
+  included ([`xa-tgx-inject`](../src/comp/traits/xa_comp_traits.aln#L2303),
+  [`xa-tr-pass-b-x`](../src/comp/traits/xa_comp_traits_mono.aln#L1619)), and its compile type-, uniqueness- and
   capability-checks each instance like its own code, so `str/sort-ord` called from another manifest entry
   links and runs on both targets. The defining unit compiles the private functions on that list as linkable
   symbols kept out of the name-addressable export table, and link-time `CAP_EXPORT`/`UNIQ_EXPORT` equality
@@ -1336,24 +1336,24 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   (unqualified) helper, or a variadic or effect-polymorphic helper, is not published: its unit publishes an
   `__xa_tgen_none` record instead, and a sibling that calls it gets a compile-time error naming the helper
   (move the helper into a `(module ...)` or make it public). Parameterized `impl`s and trait default methods
-  travel the same way ([`xa-trxu-plan-xu`](../src/comp/xa_comp_traits_xu.aln#L300)): a unit publishes one
+  travel the same way ([`xa-trxu-plan-xu`](../src/comp/traits/xa_comp_traits_xu.aln#L300)): a unit publishes one
   `__xa_pimpl_meta` record per parameterized impl (its expanded `__xat_bimpl_` method templates, targets,
   impl variables with their constraints, owning module, link and free lists) and one `__xa_tdef_meta` record
   per default method (a constrained generic `__xat_tdef_<trait>_<method>` over the trait's own parameters,
   which Pass A synthesizes and the declaring unit never compiles). A sibling's Pass B instantiates an
   imported parameterized impl at its own types, unit-local structs included
-  ([`xa-trxu-seed-b`](../src/comp/xa_comp_traits_xu.aln#L370)), and an impl in a sibling unit that omits a
+  ([`xa-trxu-seed-b`](../src/comp/traits/xa_comp_traits_xu.aln#L370)), and an impl in a sibling unit that omits a
   defaulted method inherits it through a forwarding helper
-  ([`xa-trxu-inherit-x`](../src/comp/xa_comp_traits_xu.aln#L324)), for single-parameter and `meta2` traits
+  ([`xa-trxu-inherit-x`](../src/comp/traits/xa_comp_traits_xu.aln#L324)), for single-parameter and `meta2` traits
   alike; every instance is type-, uniqueness- and capability-checked like the caller's own code.
   A template that cannot be published yields a `__xa_pimpl_none` / `__xa_tdef_none` refusal whose reason the
   sibling's diagnostic names. The compiler
-  ([`xa-trxu-valid-meta-p`](../src/comp/xa_comp_traits_xu.aln#L571)) and the linker
+  ([`xa-trxu-valid-meta-p`](../src/comp/traits/xa_comp_traits_xu.aln#L571)) and the linker
   ([`xal-xu-valid-p`](../tools/link/xa_xao_xu.aln#L186)) validate every record, and the linker also checks
   each transport against its own unit's impl record and runs the manifest-wide overlap pass over concrete
   and parameterized impls ([`xal-xu-coherence`](../tools/link/xa_xao_xu.aln#L438)). Members of a self- or
   mutually recursive group of generated functions record one group identity
-  ([`xa-trxu-gid-ctx`](../src/comp/xa_comp_traits_xu.aln#L776)), so two units' groups fold only when every
+  ([`xa-trxu-gid-ctx`](../src/comp/traits/xa_comp_traits_xu.aln#L776)), so two units' groups fold only when every
   member agrees. Two limits remain: a caller annotates a value whose type comes from a sibling's generic
   struct or function (`((b (Box i64)) (bx 5))`), and a unit that itself declares a Wave-T15 trait does not
   import a sibling's parameterized impl of that same trait (declare the impl in the trait's unit or in the

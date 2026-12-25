@@ -1,6 +1,6 @@
 ;;; xa_comp_cnt_bce.aln -- Counted-loop affine induction BCE (`cntub|`/`cntubt|`/`cntlb|`), `uiv2` range inference
 ;;; (`'f50`/`'f57`), and freestanding `wasm32-none` dominated wraparound guards (Part 3, src/be/wasm/xa_be_wasm_vec_c.aln).
-;;; Stage-0 compliant compiler module ordered right after src/comp/xa_comp_vecn_unify.aln in COMPILER_MODULES.
+;;; Stage-0 compliant compiler module ordered right after src/comp/types/xa_comp_vecn_unify.aln in COMPILER_MODULES.
 
 ;; ============================================================================
 ;; Part 1: Counted-Loop `uiv2` Range Inference (`'f50` / `'f57`)

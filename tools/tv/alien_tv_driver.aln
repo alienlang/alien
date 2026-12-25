@@ -150,7 +150,7 @@
              (if (or (equal nm "") (fx= (byte nm 0) 58) (fx>= (s/index-of nm "/") 0)) nil
                (valid-only-syms-p (cdr xs)))))))))
 
-;; Strict `(import mod [:as alias] [:only (s1 ...)])` option-tail validator matching `src/comp/xa_comp_mac_hygiene.aln`!
+;; Strict `(import mod [:as alias] [:only (s1 ...)])` option-tail validator matching `src/comp/macro/xa_comp_mac_hygiene.aln`!
 (def- validate-import-opts ((opts any) (has-as bool) (has-only bool)) -> any
   (cond
     ((null opts) (cons t "ok"))

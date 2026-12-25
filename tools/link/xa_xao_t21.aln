@@ -1,7 +1,7 @@
 ;;; tools/link/xa_xao_t21.aln -- alien-link Wave-T21 Pillar C support: linear length grammar and the per-interface and
 ;;; per-record t21 marker scans that the shared producer check and `(xif-unit <idx> <t21-p>)` grouping consume.
 ;;; Concatenated into `build/xa_xao_linker_all.aln` right after `tools/link/xa_xao_t18.aln` by `XAO_LINKER_MODULES`,
-;;; with zero compiler (`src/xa_*.aln`) includes; linear length grammar and budgets mirror `src/comp/xa_comp_vecn_lin.aln`.
+;;; with zero compiler (`src/xa_*.aln`) includes; linear length grammar and budgets mirror `src/comp/types/xa_comp_vecn_lin.aln`.
 
 ;;; ---- Pillar C: mirrored linear length grammar, budgets and canonicalizer --------------------
 

@@ -1,4 +1,4 @@
-;;; xa_comp_caps.aln -- Per-function effect/capability inference, scan, init, fixpoint & pass-1 ind analysis (pass-2 verification, module entry, uniqueness and &rest lowering live in src/comp/xa_comp_caps_check.aln)
+;;; xa_comp_caps.aln -- Per-function effect/capability inference, scan, init, fixpoint & pass-1 ind analysis (pass-2 verification, module entry, uniqueness and &rest lowering live in src/comp/types/xa_comp_caps_check.aln)
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;;; ============================================================================

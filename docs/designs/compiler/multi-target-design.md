@@ -72,7 +72,7 @@ Added to `tools/xa_cli.aln`, `src/xa_comp_mod.aln`, and `src/xa_air_rt_w1_sys.al
 
 Capability `"ffi"` is **bit 9 (`512`)**; every parser, decoder, validator, and scanner updates in lockstep:
 
-1. `src/comp/xa_comp_mac.aln`: `xa-cap-name-valid-p` accepts `"ffi"`; `xa-cap-one-mask` `("ffi" 512)`; `xa-mask-to-caps` decodes `512` -> `"ffi"`; dedup before `fxor` accumulation so `(!ffi !ffi)` never cancels bit 9.
+1. `src/comp/macro/xa_comp_mac.aln`: `xa-cap-name-valid-p` accepts `"ffi"`; `xa-cap-one-mask` `("ffi" 512)`; `xa-mask-to-caps` decodes `512` -> `"ffi"`; dedup before `fxor` accumulation so `(!ffi !ffi)` never cancels bit 9.
 2. `src/air/xa_air.aln`: capability decoder and AIR cap parser (`xa-air-cap-*`) widen the valid mask from `0..511` to **`0..1023`** (bit 10+ `>= 1024` rejected fail-closed). `src/air/xa_air_lower.aln`: cap lowering & formatting support bit 9.
 3. `src/xa_air_rt_w2_sb.aln`: `rt_sb_parse_cap_tok` / `rt_sb_parse_caps` **unconditionally reject `"ffi"` in sandboxes**; `rt_w2s_sb_is_all_str` keeps `"all"` / `"*"` at **`191` = `io|fs-ro|fs-rw|net|exec|actors|try`** (never `511`, which would leak `!jit` and `!dyn`, and never bit 9 `!ffi = 512`).
 4. `tools/xa_xao_linker.aln`: `CAP_CHECKED` widens to `0..1023`; the independent capability scanner recognizes `"ffi"`, `extern-c`, and `ffi-*` builtins with dedup (or bitwise OR instead of unguarded `fxor`) so repeated `!ffi` never cancels; **bump the scanner version hash** so stale `XSG8`/`XIF1` caches invalidate.
@@ -120,7 +120,7 @@ Capability `"ffi"` is **bit 9 (`512`)**; every parser, decoder, validator, and s
 (export-c "exact_compute" my-compute ((a i64) (b f64)) -> f64)
 ```
 
-**Static validation (`src/comp/xa_comp_caps.aln`):**
+**Static validation (`src/comp/types/xa_comp_caps.aln`):**
 
 1. `--lib-prefix` (if non-empty) and every `export-c` / `extern-c` C name match `^[A-Za-z_][A-Za-z0-9_]*$`.
 2. Final linker names apply target `sym-pfx` (`""` on Linux, `"_"` on Darwin) to (a) user `export-c` names (not `--lib-prefix`ed), (b) emitted lifecycle exports (6 core `<pfx>alien_{abi_version,lib_init,lib_thread_detach,lib_thread_trim,lib_shutdown,last_error}` plus 13 `<pfx>alien_ext_bytes_*` on hosted POSIX native targets), (c) user `extern-c` names (not prefixed), and (d) reserved entries (`main`, `_start`); any collision across these sets is rejected.
@@ -370,7 +370,7 @@ Execution proceeds in **3 structured waves** with **strictly disjoint file owner
 
 **Wave 1 (4 Parallel Neon Workers on Isolated Worktrees Branched Off Wave 0: Strictly Disjoint Files!)** (branch/worktree; owned files; deliverables & self-tests):
 
-- **WS-1 Frontend, `!ffi`, AIR Lowering & Header Gen** (`feat/mt-ws1-frontend`): `src/comp/xa_comp_mac.aln`, `src/comp/xa_comp_caps.aln`, `src/air/xa_air_lower.aln`, `src/comp/xa_ffi_abi.aln`, `tools/bootstrap/stage0_vm.c`; `!ffi` (bit 9) in analysis/typecheck/Stage-0, `(extern-c ...)` / `(export-c ...)` parsing/validation/typechecking, `ffi-*` builtins, lowering to `call.ext`, C99 `--emit-header`, pure unit tests.
+- **WS-1 Frontend, `!ffi`, AIR Lowering & Header Gen** (`feat/mt-ws1-frontend`): `src/comp/macro/xa_comp_mac.aln`, `src/comp/types/xa_comp_caps.aln`, `src/air/xa_air_lower.aln`, `src/comp/xa_ffi_abi.aln`, `tools/bootstrap/stage0_vm.c`; `!ffi` (bit 9) in analysis/typecheck/Stage-0, `(extern-c ...)` / `(export-c ...)` parsing/validation/typechecking, `ffi-*` builtins, lowering to `call.ext`, C99 `--emit-header`, pure unit tests.
 - **WS-2 OS PAL (Linux + Darwin/iOS `libSystem`) & Reentrant GC Walk** (`feat/mt-ws2-pal`): `src/air/rt/xa_air_rt_pal.aln`, `src/air/rt/xa_air_rt.aln`, `src/air/rt/xa_air_rt_w1_data.aln`, `src/xa_air_rt_w1_sys.aln`, `src/air/rt/xa_air_rt_w2_par.aln`, `src/xa_air_rt_w2_sb.aln`.
   - Deliverables: `(impl ...)` chain dispatch; complete `rt_pal_*` (Linux static, Linux `--lib`, Darwin, iOS with verified flags/4-class errnos/144B `stat`/64-bucket `pthread_mutex+cond` parking); GC walker `TC[70056]` FP-segment hop; linearizable `rt_lib_lifecycle_lock` init/attach/detach/shutdown + tracked `rt_perm_chunk_head` teardown + full freeze of `xa_const_globals`/`rt_static_roots`/`rt_sym_buckets`; `rt_lib_tc_free`/`rt_lib_tc_destroy` (`no-tc`); sandbox `"all"=191` & `"ffi"` rejection.
 - **WS-3 ELF64 `.o` Writer + x86-64 `call.ext` & C-Export Trampoline** (`feat/mt-ws3-x64-elf`): `src/obj/xa_obj_elf.aln`, `src/ir/xa_ir_asm.aln`, `src/be/x64/xa_be_x64.aln`.
