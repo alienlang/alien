@@ -658,53 +658,54 @@
                                (push-1box (push-1box stk sp0 xm x1 ym y1 pr) (fx+ sp0 5) x0 xm y0 ym pl)
                                (fx+ sp0 10) v3 mk w3)))))))))))))
 
-  ;; Fills xyv/xyi[0..cn) for side a, marking unmatched lines in mk, then tail-calls split-kept-b.
-  (def- split-kept-a ((maxd i64) (maxw i64) (ids i32-vec) (cnt !i32-vec) (na i64) (nb i64)
-                      (i i64) (k i64) (xyv !i32-vec) (xyi !i32-vec) (mk !u8-vec)) -> !u8-vec
+  ;; Bundles (maxd, maxw, nb) across split-kept-a/b so hot loops stay low-pressure with xyv at param 0 (__pwf).
+  (struct MMCfg (maxd i64) (maxw i64) (nb i64))
+
+  ;; Fills xyv/xyi[0..cn) for side a (xyv at param 0 -> __pwf), marking unmatched lines in mk, then tail-calls split-kept-b.
+  (def- split-kept-a ((xyv !i32-vec) (xyi !i32-vec) (mk !u8-vec) (ids i32-vec) (cnt !i32-vec)
+                      (na i64) (i i64) (k i64) (cfg MMCfg)) -> !u8-vec
     (if (fx>= i na)
       (if (fx= k 0)
         (cond
-          ((fx< maxw 0) (mm-fail mk 1))
-          ((fx= nb 0) mk)
-          (t (u8-vec-fill mk (fx+ na 3) nb 1)))
-        (split-kept-b maxd maxw ids cnt na nb k na (fx+ na nb) na xyv xyi mk))
+          ((fx< (mmcfg-maxw cfg) 0) (mm-fail mk 1))
+          ((fx= (mmcfg-nb cfg) 0) mk)
+          (t (u8-vec-fill mk (fx+ na 3) (mmcfg-nb cfg) 1)))
+        (split-kept-b xyv xyi mk ids cnt na k na (fx+ na (mmcfg-nb cfg)) na cfg))
       (let ((id (i32-vec-ref ids i)))
-        (if (fx> (i32-vec-ref cnt (fx+ (fx* 2 id) 1)) 0)
-          (split-kept-a maxd maxw ids cnt na nb (fx+ i 1) (fx+ k 1)
-                        (i32-vec-set xyv k id) (i32-vec-set xyi k i) mk)
-          (split-kept-a maxd maxw ids cnt na nb (fx+ i 1) k xyv xyi (u8-vec-set mk (fx+ 1 i) 1))))))
+        (if (fx> (i32-vec-ref cnt (fx+ (fxshl id 1) 1)) 0)
+          (split-kept-a (i32-vec-set xyv k id) (i32-vec-set xyi k i) mk ids cnt na (fx+ i 1) (fx+ k 1) cfg)
+          (split-kept-a xyv xyi (u8-vec-set mk (fx+ 1 i) 1) ids cnt na (fx+ i 1) k cfg)))))
 
-  ;; Single-function zero-alloc provably-unique subsequence solver (phase 0=mark L, 1=verify R==L, 2=commit, 3=rollback).
-  ;; Only succeeds (mk[0]=0) when L[j] == R[j] for every j (unique optimal LCS => 100% bit-exact to un-split Myers).
-  (def- subseq-unique-run ((xyv i32-vec) (xyi i32-vec) (lb i64) (sb i64) (mb i64)
-                           (i0 i64) (i1 i64) (j0 i64) (j1 i64) (phase i64) (i i64) (j i64) (mk !u8-vec)) -> !u8-vec
+  ;; Commit (commit?=t: mark non-2 as 1, clear 2 to 0) or rollback (clear 2 to 0) for subseq-unique-run (6 params, __pwf!).
+  (def- subseq-p2 ((mk !u8-vec) (xyi i32-vec) (p i64) (p1 i64) (mb i64) (commit? bool)) -> !u8-vec
+    (if (fx>= p p1)
+      (u8-vec-set mk 0 (if commit? 0 3))
+      (let* ((idx (fx+ mb (i32-vec-ref xyi p)))
+             (v (u8-vec-ref mk idx)))
+        (subseq-p2 (cond ((fx= v 2) (u8-vec-set mk idx 0)) (commit? (u8-vec-set mk idx 1)) (t mk))
+                   xyi (fx+ p 1) p1 mb commit?))))
+
+  ;; Backward verification pass for subseq-unique-run: confirms R[j] == L[j] (mk[idx]==2) for every j, then commits/rolls back.
+  (def- subseq-p1 ((mk !u8-vec) (xyv i32-vec) (xyi i32-vec) (p i64) (p0 i64) (p1 i64)
+                   (q i64) (q0 i64) (mb i64)) -> !u8-vec
     (cond
-      ((fx= phase 0)
-       (cond
-         ((fx>= j j1) (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 1 (fx- i1 1) (fx- j1 1) mk))
-         ((fx>= i i1) (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 3 i0 j0 mk))
-         ((fx= (i32-vec-ref xyv (fx+ lb i)) (i32-vec-ref xyv (fx+ sb j)))
-          (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 0 (fx+ i 1) (fx+ j 1)
-                             (u8-vec-set mk (fx+ mb (i32-vec-ref xyi (fx+ lb i))) 2)))
-         (t (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 0 (fx+ i 1) j mk))))
-      ((fx= phase 1)
-       (cond
-         ((fx< j j0) (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 2 i0 j0 mk))
-         ((fx< i i0) (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 3 i0 j0 mk))
-         ((fx= (i32-vec-ref xyv (fx+ lb i)) (i32-vec-ref xyv (fx+ sb j)))
-          (if (fx= (u8-vec-ref mk (fx+ mb (i32-vec-ref xyi (fx+ lb i)))) 2)
-            (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 1 (fx- i 1) (fx- j 1) mk)
-            (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 3 i0 j0 mk)))
-         (t (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 1 (fx- i 1) j mk))))
-      (t
-       (if (fx>= i i1)
-         (u8-vec-set mk 0 (if (fx= phase 2) 0 3))
-         (let* ((idx (fx+ mb (i32-vec-ref xyi (fx+ lb i))))
-                (v (u8-vec-ref mk idx)))
-           (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 phase (fx+ i 1) j
-                              (cond ((fx= v 2) (u8-vec-set mk idx 0))
-                                    ((fx= phase 2) (u8-vec-set mk idx 1))
-                                    (t mk))))))))
+      ((fx< q q0) (subseq-p2 mk xyi p0 p1 mb t))
+      ((fx< p p0) (subseq-p2 mk xyi p0 p1 mb nil))
+      ((fx= (i32-vec-ref xyv p) (i32-vec-ref xyv q))
+       (if (fx= (u8-vec-ref mk (fx+ mb (i32-vec-ref xyi p))) 2)
+         (subseq-p1 mk xyv xyi (fx- p 1) p0 p1 (fx- q 1) q0 mb)
+         (subseq-p2 mk xyi p0 p1 mb nil)))
+      (t (subseq-p1 mk xyv xyi (fx- p 1) p0 p1 q q0 mb))))
+
+  ;; Forward leftmost-match pass for subseq-unique-run (mk at param 0 -> __pwf, pre-biased p/q -> zero lb+i adds!).
+  (def- subseq-p0 ((mk !u8-vec) (xyv i32-vec) (xyi i32-vec) (p i64) (p0 i64) (p1 i64)
+                   (q i64) (q0 i64) (q1 i64) (mb i64)) -> !u8-vec
+    (cond
+      ((fx>= q q1) (subseq-p1 mk xyv xyi (fx- p1 1) p0 p1 (fx- q1 1) q0 mb))
+      ((fx>= p p1) (subseq-p2 mk xyi p0 p1 mb nil))
+      ((fx= (i32-vec-ref xyv p) (i32-vec-ref xyv q))
+       (subseq-p0 (u8-vec-set mk (fx+ mb (i32-vec-ref xyi p)) 2) xyv xyi (fx+ p 1) p0 p1 (fx+ q 1) q0 q1 mb))
+      (t (subseq-p0 mk xyv xyi (fx+ p 1) p0 p1 q q0 q1 mb))))
 
   ;; Launches linear-space Myers mm-run on one trimmed box [x0..x1) x [y0..y1) with starting work w.
   ;; Pre-computes root anchor-p-bound before allocating vv; solves p0 == 0 with provably unique L == R in O(dx + dy).
@@ -724,10 +725,14 @@
         (let* ((try-u (and (fx= p0 0) (fx<= ad maxd) (fx<= ad 100000000)
                            (fx<= (fx+ w0 (fx+ (fx* (fx+ ad 2) (fx+ ad 2)) (fx* 24 (fx+ dx dy)))) maxw)))
                (a-long (fx>= dx dy))
+               (lb (if a-long 0 ybase))
+               (sb (if a-long ybase 0))
+               (pp0 (fx+ lb (if a-long x0 y0)))
+               (pp1 (fx+ lb (if a-long x1 y1)))
+               (qq0 (fx+ sb (if a-long y0 x0)))
+               (qq1 (fx+ sb (if a-long y1 x1)))
                ((m1 !u8-vec) (if try-u
-                               (subseq-unique-run xyv xyi (if a-long 0 ybase) (if a-long ybase 0) (if a-long 1 mb)
-                                                  (if a-long x0 y0) (if a-long x1 y1) (if a-long y0 x0) (if a-long y1 x1)
-                                                  0 (if a-long x0 y0) (if a-long y0 x0) (u8-vec-set mk 0 0))
+                               (subseq-p0 (u8-vec-set mk 0 0) xyv xyi pp0 pp0 pp1 qq0 qq0 qq1 (if a-long 1 mb))
                                (u8-vec-set mk 0 3))))
           (if (fx= (u8-vec-ref m1 0) 0)
             m1
@@ -754,11 +759,11 @@
          (if (fx> (fx+ w1 (fx- x1 x0)) maxw) (mm-fail mk 1) (mm-mark-range xyi 0 1 mk x0 x1)))
         (t (run-mm-box xyv xyi cnt na cn cm (fx+ na 3) maxd maxw x0 x1 y0 y1 mk w1)))))
 
-  ;; Fills xyv/xyi[na..na+cm) for side b, recording unique-both y-positions as -(y+1) in cnt[2*id+1].
-  (def- split-kept-b ((maxd i64) (maxw i64) (ids i32-vec) (cnt !i32-vec) (na i64) (nb i64) (cn i64)
-                      (i i64) (n i64) (k i64) (xyv !i32-vec) (xyi !i32-vec) (mk !u8-vec)) -> !u8-vec
+  ;; Fills xyv/xyi[na..na+cm) for side b (xyv at param 0 -> __pwf), recording unique-both y-positions in cnt[2*id+1].
+  (def- split-kept-b ((xyv !i32-vec) (xyi !i32-vec) (mk !u8-vec) (ids i32-vec) (cnt !i32-vec)
+                      (na i64) (cn i64) (i i64) (n i64) (k i64) (cfg MMCfg)) -> !u8-vec
     (if (fx>= i n)
-      (dispatch-myers xyv xyi cnt na cn (fx- k na) maxd maxw mk)
+      (dispatch-myers xyv xyi cnt na cn (fx- k na) (mmcfg-maxd cfg) (mmcfg-maxw cfg) mk)
       (let* ((id (i32-vec-ref ids i))
              (c0 (i32-vec-ref cnt (fxshl id 1))))
         (if (fx> c0 0)
@@ -766,10 +771,10 @@
                  ((cnt1 !i32-vec) (if (and (fx= c0 1) (fx= (i32-vec-ref cnt c1i) 1))
                                     (i32-vec-set cnt c1i (fx- -1 (fx- k na)))
                                     cnt)))
-            (split-kept-b maxd maxw ids cnt1 na nb cn (fx+ i 1) n (fx+ k 1)
-                          (i32-vec-set xyv k id) (i32-vec-set xyi k (fx- i na)) mk))
-          (split-kept-b maxd maxw ids cnt na nb cn (fx+ i 1) n k xyv xyi
-                        (u8-vec-set mk (fx+ (fx+ na 3) (fx- i na)) 1))))))
+            (split-kept-b (i32-vec-set xyv k id) (i32-vec-set xyi k (fx- i na)) mk ids cnt1
+                          na cn (fx+ i 1) n (fx+ k 1) cfg))
+          (split-kept-b xyv xyi (u8-vec-set mk (fx+ (fx+ na 3) (fx- i na)) 1) ids cnt
+                        na cn (fx+ i 1) n k cfg)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Boundary shifting (GNU diff's shift_boundaries) via single self-tail-recursive loop
@@ -896,8 +901,8 @@
              ((cnt !i32-vec) (count-ids ids na n k (i32-vec-make (fx+ (fxshl k 1) 2) 0))))
         (if (fx< (i32-vec-ref cnt (fx+ (fxshl k 1) 1)) 0)
           (mm-fail (u8-vec-make 5 0) 1)
-          (split-kept-a maxd maxw ids cnt na nb 0 0 (i32-vec-make n 0) (i32-vec-make n 0)
-                        (u8-vec-make (fx+ n 5) 0))))))
+          (split-kept-a (i32-vec-make n 0) (i32-vec-make n 0) (u8-vec-make (fx+ n 5) 0)
+                        ids cnt na 0 0 (make-mmcfg maxd maxw nb))))))
 
   ;; True when a[x] equals b[y].
   (def- tok-eq ((ids i32-vec) (na i64) (x i64) (y i64)) -> bool

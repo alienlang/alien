@@ -163,7 +163,7 @@
            (if (not (u64= ps--m0 0))
              (let* ((ps--tz (i64-ctz ps--m0)) (ps--off (fxshr ps--tz 3)) (ps--j0 (fx+ ps--i1 ps--off)))
                (if (u64= (u64-and (u64-shr ps--w0 (fxand ps--tz 56)) 255) 34)
-                 (values t (cond ((fx= ps--off 1) (let (((bs str) (bytes-byte (byte ,s ps--i1)))) bs)) ((fx= ps--off 0) "") (t (sub ,s ps--i1 ps--j0))) (fx+ ps--j0 1))
+                 (values t (cond ((fx= ps--off 1) (let (((bs str) (bytes-byte (u64->i64 (u64-and ps--w0 255))))) bs)) ((fx= ps--off 0) "") (t (sub ,s ps--i1 ps--j0))) (fx+ ps--j0 1))
                  (parse-string-slow ,s ps--i1 ps--j0 ,n)))
              (parse-string-cont ,s ps--i1 (fx+ ps--i1 8) ,n)))
          (parse-string-slow ,s ps--i1 (bytes-find-json-special ,s ps--i1 ,n) ,n))))
@@ -171,7 +171,7 @@
   ;; === Number parser (RFC 8259 strict) ===
 
   ;; Checks whether a byte is an ASCII decimal digit '0'..'9'.
-  (defmacro digit-p (b) `(let ((dp--b ,b)) (and (fx>= dp--b 48) (fx<= dp--b 57))))
+  (defmacro digit-p (b) `(fx<= (fxand (fx- ,b 48) 511) 9))
 
   ;; Scans contiguous decimal digit bytes and returns index of first non-digit byte.
   (def- scan-digits ((s str) (i i64) (n i64)) -> i64
@@ -495,11 +495,11 @@
               (cond
                 ((fx= b1 125) (let (((e (map str v)) (map))) (values t (json-node (map-put e kstr val)) (fx+ v-next 1))))
                 ((and (fx= b1 44) (fx< (fx+ v-next 1) n) (fx= (byte s (fx+ v-next 1)) 34))
-                 (let (((m1 (!map str v)) (map kstr val))) (parse-object-loop s (fx+ v-next 1) n m1 du)))
+                 (let (((e (!map str v)) (map))) (parse-object-loop s (fx+ v-next 1) n (map-put e kstr val) du)))
                 (t
                  (bind ((tag i64) (msg str) (pos i64)) (parse-obj-sep-slow s v-next n)
                    (cond
-                     ((fx= tag 1) (let (((m1 (!map str v)) (map kstr val))) (parse-object-loop s pos n m1 du)))
+                     ((fx= tag 1) (let (((e (!map str v)) (map))) (parse-object-loop s pos n (map-put e kstr val) du)))
                      ((fx= tag 0) (let (((e (map str v)) (map))) (values t (json-node (map-put e kstr val)) pos)))
                      (t (values nil (json-node msg) pos))))))))))))
 
