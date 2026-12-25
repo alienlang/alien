@@ -441,7 +441,7 @@
   ;; at most three times the bytes it received (RFC 9000 Section 8.1).
   (def- amp-ok ((c QConn) (n i64)) -> bool
     (or (qconn-validated c)
-        (and (fx>= n 0) (fx<= (fx-sat-add (imax 0 (qconn-tx-bytes c)) n) (fx-sat-mul-pos 3 (imax 0 (qconn-rx-bytes c)))))))
+        (amp-ok-p (qconn-rx-bytes c) (qconn-tx-bytes c) n)))
 
   ;; Account n transmitted bytes against the anti-amplification budget (no-op once address is validated).
   (def- add-tx ((c QConn) (n i64)) -> QConn
@@ -482,7 +482,7 @@
       (qconn-with-cc
         (cset c i (qspace-with-ack-pending (qspace-with-pending (qspace-with-sent
                     (qspace-with-rx (qspace-with-tx sp (no-keys)) (no-keys)) (SnTip)) nil) nil))
-        (qcong-with-bif cc (imax 0 (fx- (qcong-bif cc) freed))))))
+        (qcong-with-bif cc (bif-release (qcong-bif cc) freed)))))
 
   ;; 8. Received packet number ranges and reassembly
 
@@ -611,7 +611,7 @@
              (c1 (cset c i (qspace-with-sent sp (sn-del (qspace-sent sp) (qsent-pn p)))))
              (cc (qconn-cc c1))
              (cnt (qconn-cnt c1))
-             (c2 (qconn-with-cnt (qconn-with-cc c1 (qcong-with-bif cc (imax 0 (fx- (qcong-bif cc) (qsent-size p)))))
+             (c2 (qconn-with-cnt (qconn-with-cc c1 (qcong-with-bif cc (bif-release (qcong-bif cc) (qsent-size p))))
                    (qcnt-with-lost cnt (fx+ (qcnt-lost cnt) 1)))))
         (declare-lost (requeue c2 i p) i (cdr ps) (imax latest (qsent-time p)) now))))
 
@@ -659,7 +659,7 @@
       (if (or (null p) (not (space-tx-ok c i))) c
         (let* ((c1 (cset c i (qspace-with-sent sp (sn-drop-min (qspace-sent sp)))))
                (cc (qconn-cc c1)))
-          (requeue (qconn-with-cc c1 (qcong-with-bif cc (imax 0 (fx- (qcong-bif cc) (qsent-size p))))) i p)))))
+          (requeue (qconn-with-cc c1 (qcong-with-bif cc (bif-release (qcong-bif cc) (qsent-size p)))) i p)))))
 
   ;; PTO expiry: back off and send up to two probe packets that bypass the congestion window.
   (def- on-pto ((c QConn)) -> QConn
@@ -1168,7 +1168,7 @@
            (ack (if (qspace-ack-pending sp) (list (make-ack sp)) nil))
            (base-room (if (fx= i 2) (qtx/app-frame-room (quicconfig-max-dgram (qconn-cfg c)) (qflow-peer-max-udp (qconn-flow c))) 1080))
            (room (fx- base-room (if (null ack) 0 (len (quic-encode-frame (car ack))))))
-           (can (or (fx> (qcong-probes cc) 0) (fx<= (fx+ (qcong-bif cc) 1200) (qcong-cwnd cc))))
+           (can (can-send-p (qcong-probes cc) (qcong-bif cc) (qcong-cwnd cc)))
            (tp (if (or (not can) (null (qspace-pending sp))) (cons nil (qspace-pending sp)) (take-pending (qspace-pending sp) room nil)))
            (taken (car tp))
            (c0 (if (and (null ack) (null taken)) c (cset c i (qspace-with-pending (qspace-with-ack-pending sp nil) (cdr tp)))))

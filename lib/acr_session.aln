@@ -441,6 +441,11 @@
            (chan-ctrl-joining owner worker nil))
          (chan-ctrl-recv owner worker credits pending-send waiting-close)))))
 
+  ;; Items a consumer takes before it returns credit: half the capacity, rounded up. Never more than the
+  ;; capacity, so credit always comes back before the producer runs dry.
+  (def- credit-batch ((capacity i64)) -> i64
+    (fx+ (fx/ capacity 2) (fxand capacity 1)))
+
   ;; Start a credit coordinator that spawns and monitors the private consumer itself and then reports ready, so
   ;; neither actor can be orphaned: a producer that dies at any point leaves the coordinator to abort the consumer,
   ;; and a failed consumer spawn ends the coordinator, which this call raises as an error. Consumer credit returns
@@ -451,7 +456,7 @@
     (if (fx<= capacity 0)
       (error "bounded-chan-new: capacity must be positive")
       (let* (((owner (pid ChanReply)) (self))
-             (batch (fx+ (fx/ capacity 2) (fxand capacity 1)))
+             (batch (credit-batch capacity))
              ((ctrl (pid (ChanCtrlMsg a)))
               (spawn (lambda ()
                        (monitor owner)

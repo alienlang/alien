@@ -80,7 +80,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#5-web-alienweb">5. Web (AlienWeb)</a></strong> (<a href="docs/web.md">Web</a> · <a href="docs/mvc.md">MVC</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A zero-C, green-actor web stack and compile-time full-stack MVC framework.<br>
-      • <strong>45.8k / 42.2k req/s</strong> Raw AlienWeb / AlienMVC full-stack SSR (10.6x / 9.8x Go, 1.71x / 1.58x Bun), <strong>1.44x-6.26x</strong> TechEmpower vs Bun/Go, <strong>472.1k RPC/s</strong> (1.13x C), <strong>925</strong> public Lean proofs.
+      • <strong>45.8k / 42.2k req/s</strong> Raw AlienWeb / AlienMVC full-stack SSR (10.6x / 9.8x Go, 1.71x / 1.58x Bun), <strong>1.44x-6.26x</strong> TechEmpower vs Bun/Go, <strong>472.1k RPC/s</strong> (1.13x C), <strong>933</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -1138,7 +1138,7 @@ export function agNextAccum(
   - Native TLS 1.3 + HTTP/2 (**1.28x** Go at **2.64x** less RAM)
 - **Injection-proof & verified:**
   - Closed `SafeHtml` tree with zero raw-HTML escape hatch and strict URL allowlists.
-  - **925 public Lean 4 proofs** machine-checking escaping, smuggling, TLS 1.3, HTTP/2, RPC, CDC, caching, rate limits, and auth ([Proof Inventory](docs/verification-and-security.md#complete-lean-4-verification-inventory)).
+  - **933 public Lean 4 proofs** machine-checking escaping, smuggling, TLS 1.3, HTTP/2, RPC, CDC, caching, rate limits, and auth ([Proof Inventory](docs/verification-and-security.md#complete-lean-4-verification-inventory)).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/mvc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/mvc-1-light.svg"><img src="docs/assets/bench/mvc-1-light.svg" alt="AlienMVC M1: Full-Stack SSR Index (req/s)" width="390"></picture>

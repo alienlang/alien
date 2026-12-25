@@ -1,0 +1,367 @@
+;;; bench/verify/app_bind/live_callers.aln -- Finds every production caller of the proved functions and checks its pinned text
+;;; A proof over a function that nothing calls protects nothing, and one inline copy in a caller is enough to lose it. For
+;;; every extracted root, live_callers.sexp pins the expression in which each production caller uses it. Rows:
+;;;   (root NAME (call FILE FUNCTION PATTERN) ...)   the root and its live callers
+;;;   (through NAME ROOT ...)                        a root that production reaches only inside other roots
+;;;   (helper NAME ROOT ...)                         the same for a function that no claim names. Its other uses are not listed
+;;;   (via NAME FILE FUNCTION PATTERN)               a call of a function between a root and its live caller
+;;;   (copy FILE FUNCTION PATTERN)                   the same decision made without the root; the proof file must name FUNCTION
+;;; A PATTERN is source text in which `_` stands for any one form. It holds the form around the call too, which is the
+;;; whole definition when the call is its value; the parameters of that definition may not be `_`. The function must be
+;;; defined once, must be reachable from its module's exports and must hold the pattern exactly as often as rows list it. It
+;;; may not mention the root anywhere else, where a local binding could replace it.
+;;; The callers come from production, not from this list: every module under lib/ and examples/ that can name a root is read,
+;;; and a use in a function without a row is an error. A chain of `through` rows has to end at a root with a call.
+;;;
+;;; What this is worth: it is an alarm for edits, moves and new callers of the pinned text. It compares source text, so it is
+;;; no proof that a caller acts on the answer. A dead branch around the pinned form, arguments swapped further away or
+;;; another deliberate rewrite can pass. Those are the business of the native tests of the callers.
+
+(module live_callers
+  (import str :as s)
+  (import sh :as sh)
+  (import bind_lint :as bl)
+  (export Index root-modules index-production reindex caller-errors duplicate-defs)
+
+  ;; Name that a definition form introduces, or "".
+  (def- def-name ((f any)) -> str
+    (if (and (pairp f) (pairp (cdr f)) (member (str (car f)) (list "def" "def-" "defun" "defun-local" "defmacro" "macro" "struct" "data" "type")))
+      (let ((n (cadr f))) (if (pairp n) (str (car n)) (str n)))
+      ""))
+  ;; True for a definition of a type, which has a namespace of its own.
+  (def- type-p ((f any)) -> bool (and (pairp f) (member (str (car f)) (list "struct" "data" "type")) t))
+  ;; Names that a program defines more than once in one module. Later definitions replace earlier ones when the program is
+  ;; compiled, so an extraction of the first one would describe code that does not run. forms may hold several modules.
+  (def duplicate-defs ((forms any)) -> (list str) (at (dup-loop forms (map) nil) 1))
+  ;; #(names seen, names repeated) of a list of forms. Case does not distinguish names. A module has names of its own, and
+  ;; wrapper forms add theirs to the module around them.
+  (def- dup-loop ((forms any) (seen (map str bool)) (acc (list str))) -> (tuple (map str bool) (list str))
+    (if (not (pairp forms)) (vec seen (reverse acc))
+      (let* ((f (car forms)) (nm (cat (if (type-p f) "type " "") (string-downcase (def-name f)))) (head (if (pairp f) (str (car f)) "")))
+        (cond ((equal head "module") (dup-loop (cdr forms) seen (append (reverse (at (dup-loop (cddr f) (map) nil) 1)) acc)))
+              ((member head (list "progn" "begin" "do"))
+               (let ((r (dup-loop (cdr f) seen nil))) (dup-loop (cdr forms) (at r 0) (append (reverse (at r 1)) acc))))
+              ((equal (def-name f) "") (dup-loop (cdr forms) seen acc))
+              ((has seen nm) (dup-loop (cdr forms) seen (cons nm acc)))
+              (t (dup-loop (cdr forms) (put seen nm t) acc))))))
+
+  ;; ---- Patterns ----
+
+  ;; True when a form matches a pattern.
+  (def- match-p ((pat any) (x any)) -> bool
+    (cond ((and (symbolp pat) (equal (str pat) "_")) t)
+          ((pairp pat) (and (pairp x) (match-p (car pat) (car x)) (match-p (cdr pat) (cdr x))))
+          (t (and (not (pairp x)) (equal pat x)))))
+  ;; Number of subforms of x that match a pattern.
+  (def- matches ((pat any) (x any)) -> i64
+    (if (not (pairp x)) 0 (fx+ (if (match-p pat x) 1 0) (matches-in pat x 0))))
+  ;; Matches inside the elements of a list.
+  (def- matches-in ((pat any) (xs any) (n i64)) -> i64
+    (if (not (pairp xs)) n (matches-in pat (cdr xs) (fx+ n (matches pat (car xs))))))
+  ;; Symbols of a form in lower case, added to a set.
+  (def- symbols ((x any) (acc (map str bool))) -> (map str bool)
+    (cond ((pairp x) (symbols (cdr x) (symbols (car x) acc))) ((and (symbolp x) (not (null x))) (put acc (string-downcase (str x)) t)) (t acc)))
+
+  ;; True when a definition or a function in a pattern leaves its parameters open, so that their order could change.
+  (def- open-params-p ((pat any)) -> bool
+    (and (pairp pat)
+         (or (let ((params (cond ((member (car pat) (list 'def 'def-)) (if (pairp (cddr pat)) (nth 2 pat) nil)) ((eq (car pat) 'lambda) (cadr pat)) (t nil))))
+               (has (symbols params (map)) "_"))
+             (open-params-p (car pat)) (open-params-in-p (cdr pat)))))
+  ;; open-params-p for the elements of a list.
+  (def- open-params-in-p ((xs any)) -> bool (and (pairp xs) (or (open-params-p (car xs)) (open-params-in-p (cdr xs)))))
+  ;; Number of times that a form mentions one of the names.
+  (def- mentions ((x any) (names (map str bool)) (n i64)) -> i64
+    (cond ((pairp x) (mentions (cdr x) names (mentions (car x) names n)))
+          ((and (symbolp x) (not (null x)) (has names (string-downcase (str x)))) (fx+ n 1))
+          (t n)))
+
+  ;; ---- Production modules ----
+
+  ;; One module, or the forms of a file outside of any: module name, its forms, its definitions by lower-case name, the
+  ;; names that its exports reach, and whether it binds a module alias twice.
+  (struct Scope (name str) (body any) (defs (map str (list any))) (live (map str bool)) (twice bool))
+  ;; Scopes by file.
+  (type Index (map str (list Scope)))
+
+  ;; Definitions of a body by lower-case name, in reverse order.
+  (def- index-defs ((body any) (acc (map str (list any)))) -> (map str (list any))
+    (if (not (pairp body)) acc
+      (let ((nm (string-downcase (def-name (car body))))) (index-defs (cdr body) (put acc nm (cons (car body) (get-or acc nm nil)))))))
+  ;; Exported names of a body.
+  (def- exports ((body any) (acc (map str bool))) -> (map str bool)
+    (cond ((not (pairp body)) acc)
+          ((and (pairp (car body)) (eq (car (car body)) 'export)) (exports (cdr body) (symbols (cdr (car body)) acc)))
+          (t (exports (cdr body) acc))))
+  ;; Symbols of a list of definitions without their names.
+  (def- symbols-of ((ds (list any)) (acc (map str bool))) -> (map str bool)
+    (if (null ds) acc (symbols-of (cdr ds) (symbols (cdr (car ds)) acc))))
+  ;; Definitions reachable from the names in todo.
+  (def- reach ((todo (list str)) (g (map str (list any))) (seen (map str bool))) -> (map str bool)
+    (cond ((null todo) seen)
+          ((or (has seen (car todo)) (not (has g (car todo)))) (reach (cdr todo) g seen))
+          (t (reach (append (map-keys (symbols-of (get g (car todo)) (map))) (cdr todo)) g (put seen (car todo) t)))))
+  ;; Value of an option of an import form, whose options stand in any order behind the module, or nil.
+  (def- import-option ((opts any) (name str)) -> any
+    (cond ((or (not (pairp opts)) (not (pairp (cdr opts)))) nil) ((equal (str (car opts)) name) (cadr opts)) (t (import-option (cddr opts) name))))
+  ;; Module aliases that the import forms of a body bind, in order.
+  (def- aliases ((body any) (acc (list str))) -> (list str)
+    (if (not (pairp body)) acc
+      (let* ((f (car body)) (a (if (and (pairp f) (eq (car f) 'import)) (import-option (cddr f) ":as") nil)))
+        (aliases (cdr body) (if (null a) acc (cons (string-downcase (str a)) acc))))))
+  ;; Scope of a list of forms. A program without a module exports everything.
+  (def- scope-of ((name str) (body any)) -> Scope
+    (let ((defs (index-defs body (map))))
+      (make-Scope name body defs (reach (if (equal name "") (map-keys defs) (map-keys (exports body (map)))) defs (map))
+        (pairp (bl/duplicates (aliases body nil) (map) nil)))))
+  ;; Scopes of the forms of a file: one per module, and one for what stands outside of them.
+  (def- scopes-of ((forms any) (rest any) (acc (list Scope))) -> (list Scope)
+    (cond ((not (pairp forms)) (reverse (if (null rest) acc (cons (scope-of "" (reverse rest)) acc))))
+          ((and (pairp (car forms)) (eq (car (car forms)) 'module)) (scopes-of (cdr forms) rest (cons (scope-of (str (cadr (car forms))) (cddr (car forms))) acc)))
+          (t (scopes-of (cdr forms) (cons (car forms) rest) acc))))
+
+  ;; Modules of the roots of a suite whose source is a file, added to a list.
+  (def root-modules ((roots (list str)) (source str) (acc (list str))) -> (list str)
+    (if (null roots) acc
+      (let ((m (root-module (car roots) (let ((b (sh/basename source))) (sub b 0 (fx- (len b) 4))))))
+        (root-modules (cdr roots) source (if (member m acc) acc (cons m acc))))))
+  ;; True when a text holds one of the words.
+  (def- holds-any-p ((txt str) (words (list str))) -> bool (and (not (null words)) (or (s/contains txt (car words)) (holds-any-p txt (cdr words)))))
+  ;; Index of the files whose text holds one of the module names, or that a row names.
+  (def- index-files ((paths (list str)) (mods (list str)) (named (map str bool)) (acc Index)) -> Index (!fs-ro !try)
+    (if (null paths) acc
+      (let ((txt (sh/read-file-or (car paths) "")))
+        (index-files (cdr paths) mods named (if (or (has named (car paths)) (holds-any-p txt mods)) (put acc (car paths) (scopes-of (parse-lisp txt) nil nil)) acc)))))
+  ;; Strings of a form, added to a set.
+  (def- strings ((x any) (acc (map str bool))) -> (map str bool)
+    (cond ((pairp x) (strings (cdr x) (strings (car x) acc))) ((stringp x) (put acc x t)) (t acc)))
+  ;; Every production file that may use a proved function or that a row names, read once per run. mods lists the modules of
+  ;; the roots, and forms are the rows.
+  (def index-production ((mods (list str)) (forms any)) -> Index (!fs-ro !exec !try)
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "find lib examples -name '*.aln' -type f | sort") "")))
+      (if (fx= (at r 0) 0) (index-files (s/split-ws (at r 1)) mods (strings forms (map)) (map)) (map))))
+  ;; Read one file again.
+  (def reindex ((idx Index) (path str)) -> Index (!fs-ro !try) (put idx path (scopes-of (parse-lisp (sh/read-file-or path "")) nil nil)))
+
+  ;; ---- Names ----
+
+  ;; Names under which a scope can refer to `mod/name`: the bare one at home, else what its imports of mod offer.
+  (def- names-in ((sc Scope) (mod str) (name str)) -> (list str)
+    (if (equal (Scope-name sc) mod) (list name) (import-names (Scope-body sc) mod name nil)))
+  ;; names-in for the import forms of a body. An alias hides the bare names, unless :only lists them.
+  (def- import-names ((body any) (mod str) (name str) (acc (list str))) -> (list str)
+    (if (not (pairp body)) acc
+      (let ((f (car body)))
+        (import-names (cdr body) mod name
+          (if (and (pairp f) (eq (car f) 'import) (pairp (cdr f)) (equal (string-downcase (str (cadr f))) mod))
+            (let* ((as (import-option (cddr f) ":as")) (only (import-option (cddr f) ":only"))
+                   (bare (if (null only) (null as) (has (symbols only (map)) name))))
+              (append (list (cat mod "/" name))
+                (append (if (null as) nil (list (cat (str as) "/" name))) (if bare (cons name acc) acc))))
+            acc)))))
+  ;; Names of a list in lower case, added to a set.
+  (def- name-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (name-set (cdr xs) (put acc (string-downcase (car xs)) t))))
+  ;; Module of a root: its prefix, or the module of the suite's source.
+  (def- root-module ((root str) (home str)) -> str
+    (let ((k (s/last-index-of root "/"))) (if (fx< k 0) home (sub root 0 k))))
+  ;; Name of a root without its module.
+  (def- root-name ((root str)) -> str (sub root (fx+ (s/last-index-of root "/") 1) (len root)))
+  ;; True when a set of symbols holds a name, with or without a module alias.
+  (def- uses-name-p ((ks (list str)) (name str)) -> bool
+    (and (not (null ks)) (or (equal (car ks) name) (s/ends-with (car ks) (cat "/" name)) (uses-name-p (cdr ks) name))))
+
+  ;; ---- Rows ----
+
+  ;; Append a message unless it is empty.
+  (def- note ((msg str) (acc (list str))) -> (list str) (if (equal msg "") acc (cons msg acc)))
+  ;; Key of a use: subject, file and function.
+  (def- use-key ((what str) (row any)) -> str (cat what " " (str (nth 0 row)) " " (str (nth 1 row))))
+  ;; What the rows of a suite pin, indexed once: how often each (subject FILE FUNCTION PATTERN) occurs, and the patterns by
+  ;; subject, file and function.
+  (struct Pins (rows (map str i64)) (sites (map str (list any))))
+  ;; Add one row (FILE FUNCTION PATTERN) of a subject.
+  (def- pin ((ps Pins) (what str) (row any)) -> Pins
+    (let ((k (cat what " " (format-sexp row))) (u (use-key what row)))
+      (make-Pins (put (Pins-rows ps) k (fx+ (get-or (Pins-rows ps) k 0) 1)) (put (Pins-sites ps) u (cons (nth 2 row) (get-or (Pins-sites ps) u nil))))))
+  ;; Add the calls of a root. Malformed rows are reported later.
+  (def- pin-calls ((ps Pins) (root str) (calls any)) -> Pins
+    (if (not (pairp calls)) ps (pin-calls (if (and (pairp (car calls)) (fx= (len (car calls)) 4)) (pin ps root (cdr (car calls))) ps) root (cdr calls))))
+  ;; Pins of all rows of a suite.
+  (def- pins-of ((rows any) (ps Pins)) -> Pins
+    (if (not (pairp rows)) ps
+      (let* ((r (car rows)) (k (str (car r))))
+        (pins-of (cdr rows)
+          (cond ((equal k "root") (pin-calls ps (str (cadr r)) (cddr r)))
+                ((and (equal k "via") (fx= (len r) 5)) (pin ps (cat "via " (str (cadr r))) (cddr r)))
+                ((and (equal k "copy") (fx= (len r) 4)) (pin ps "copy" (cdr r)))
+                (t ps))))))
+
+  ;; Definitions of a function in any scope of a file, each with its scope.
+  (def- defs-in ((scs (list Scope)) (fn str) (acc (list (pair Scope any)))) -> (list (pair Scope any))
+    (if (null scs) acc (defs-in (cdr scs) fn (add-defs (car scs) (get-or (Scope-defs (car scs)) (string-downcase fn) nil) acc))))
+  ;; Pairs of a scope and each of its definitions.
+  (def- add-defs ((sc Scope) (ds (list any)) (acc (list (pair Scope any)))) -> (list (pair Scope any))
+    (if (null ds) acc (add-defs sc (cdr ds) (cons (cons sc (car ds)) acc))))
+
+  ;; Complaint about one (FILE FUNCTION PATTERN) row of a subject, or "". names are the ways to refer to the function that the
+  ;; pattern has to use. nil means that the row is a copy, which uses none.
+  (def- site-error ((idx Index) (ps Pins) (what str) (row any) (names (fn (Scope) (list str)))) -> str
+    (let* ((file (str (nth 0 row))) (fn (str (nth 1 row))) (pat (nth 2 row)) (ds (defs-in (get-or idx file nil) fn nil))
+           (where (cat what " in " file " " fn ": ")) (want (get-or (Pins-rows ps) (cat what " " (format-sexp row)) 0)))
+      (cond
+        ((null (get-or idx file nil)) (cat where "the file does not exist"))
+        ((not (fx= (len ds) 1)) (cat where "expected one definition, found " (str (len ds))))
+        ((open-params-p pat) (cat where "the pattern leaves the order of the parameters open"))
+        (t
+         (let* ((sc (car (car ds))) (d (cdr (car ds))) (found (matches pat d)) (ns (name-set (funcall names sc) (map)))
+                (seen (mentions (cddr d) ns 0)) (pinned (pinned-mentions (get-or (Pins-sites ps) (use-key what row) nil) ns 0)))
+           (cond
+             ((and (not (equal what "copy")) (fx= (mentions pat ns 0) 0)) (cat where "the pattern does not use the function"))
+             ((or (not (pairp pat)) (has (put ns "_" t) (string-downcase (if (symbolp (car pat)) (str (car pat)) ""))))
+              (cat where "the pattern does not hold the form around the call"))
+             ((not (fx= found want)) (cat where "expected " (str want) " use(s) of " (s/trunc (format-sexp pat) 300 "...") ", found " (str found)))
+             ((not (has (Scope-live sc) (string-downcase fn))) (cat where "no export of the module reaches this function"))
+             ((Scope-twice sc) (cat where "the module binds a module alias twice"))
+             ((not (fx= seen pinned)) (cat where "mentioned " (str seen) " times, pinned " (str pinned)))
+             (t "")))))))
+  ;; Mentions of the names in a list of patterns.
+  (def- pinned-mentions ((pats (list any)) (names (map str bool)) (n i64)) -> i64
+    (if (null pats) n (pinned-mentions (cdr pats) names (mentions (car pats) names n))))
+
+  ;; Complaints about the calls of one root.
+  (def- call-errors ((idx Index) (ps Pins) (root str) (home str) (rows any) (acc (list str))) -> (list str)
+    (if (not (pairp rows)) acc
+      (let ((r (car rows)))
+        (call-errors idx ps root home (cdr rows)
+          (if (or (not (pairp r)) (not (eq (car r) 'call)) (not (fx= (len r) 4))) (cons (cat root ": malformed row " (format-sexp r)) acc)
+            (note (site-error idx ps root (cdr r) (lambda ((sc Scope)) -> (list str) (names-in sc (root-module root home) (root-name root)))) acc))))))
+
+  ;; Complaints about a root that is reached through others: each listed one must be a root and use it.
+  (def- through-errors ((idx Index) (name str) (users any) (source str) (roots (map str bool)) (acc (list str))) -> (list str)
+    (if (not (pairp users)) acc
+      (let* ((u (str (car users))) (ds (defs-in (get-or idx source nil) (root-name u) nil)))
+        (through-errors idx name (cdr users) source roots
+          (note (cond ((not (has roots u)) (cat name ": " u " is not a root"))
+                      ((not (fx= (len ds) 1)) (cat name ": expected one definition of " u))
+                      ((not (uses-name-p (map-keys (symbols (cddr (cdr (car ds))) (map))) (root-name name))) (cat name ": " u " does not use it"))
+                      (t ""))
+                acc)))))
+
+  ;; True when some name of a list is in the set.
+  (def- any-in-p ((xs any) (m (map str bool))) -> bool (and (pairp xs) (or (has m (str (car xs))) (any-in-p (cdr xs) m))))
+  ;; Roots that a call reaches: those with a call, then those that such a root uses, and so on. A root that is reached only
+  ;; through itself, or through a circle of roots, never gets in.
+  (def- live-roots ((rows any) (seen (map str bool))) -> (map str bool)
+    (let ((next (live-step rows seen))) (if (fx= (len next) (len seen)) seen (live-roots rows next))))
+  ;; One round of live-roots.
+  (def- live-step ((rows any) (seen (map str bool))) -> (map str bool)
+    (if (not (pairp rows)) seen
+      (let* ((r (car rows)) (k (str (car r))) (nm (if (pairp (cdr r)) (str (cadr r)) "")))
+        (live-step (cdr rows)
+          (if (or (and (equal k "root") (pairp (cddr r))) (and (member k (list "through" "helper")) (any-in-p (cddr r) seen))) (put seen nm t) seen)))))
+
+  ;; ---- Callers that production has ----
+
+  ;; Names that a definition binds as its parameters. They hide a function of the same name in its whole body.
+  (def- params-of ((f any)) -> (map str bool) (if (and (pairp (cddr f)) (not (stringp (nth 2 f)))) (param-names (nth 2 f) (map)) (map)))
+  ;; Names of a parameter list, each `(name type)` or `name`.
+  (def- param-names ((ps any) (acc (map str bool))) -> (map str bool)
+    (if (not (pairp ps)) acc
+      (param-names (cdr ps) (let ((p (if (pairp (car ps)) (car (car ps)) (car ps)))) (if (and (symbolp p) (not (null p))) (put acc (string-downcase (str p)) t) acc)))))
+  ;; Visible names of a scope for the listed roots, each with its root.
+  (def- visible ((sc Scope) (roots (list str)) (home str) (acc (map str str))) -> (map str str)
+    (if (null roots) acc
+      (visible sc (cdr roots) home (add-visible (names-in sc (root-module (car roots) home) (root-name (car roots))) (car roots) acc))))
+  ;; Add names of one root.
+  (def- add-visible ((ns (list str)) (root str) (acc (map str str))) -> (map str str)
+    (if (null ns) acc (add-visible (cdr ns) root (put acc (string-downcase (car ns)) root))))
+  ;; Complaints about the symbols of one form that name a root without a row for this function.
+  (def- unlisted ((ks (list str)) (vis (map str str)) (bound (map str bool)) (ps Pins) (file str) (fn str) (acc (list str))) -> (list str)
+    (if (null ks) acc
+      (unlisted (cdr ks) vis bound ps file fn
+        (if (or (not (has vis (car ks))) (has bound (car ks)) (has (Pins-sites ps) (cat (get vis (car ks)) " " file " " fn))) acc
+          (cons (cat (get vis (car ks)) " is also used in " file " " (if (equal fn "") "outside a definition" fn) ", which no row lists") acc)))))
+  ;; Complaints about the forms of a scope. The extracted definitions themselves may use each other.
+  (def- scan-body ((body any) (vis (map str str)) (own (map str bool)) (ps Pins) (file str) (acc (list str))) -> (list str)
+    (if (not (pairp body)) acc
+      (let* ((f (car body)) (fn (def-name f)) (head (if (pairp f) (str (car f)) "")))
+        (scan-body (cdr body) vis own ps file
+          (cond ((or (not (pairp f)) (member head (list "import" "export")) (has own (string-downcase fn))) acc)
+                (t (unlisted (map-keys (symbols (if (equal fn "") f (cddr f)) (map))) vis (if (equal fn "") (map) (params-of f)) ps file fn acc)))))))
+  ;; Exported names that a scope only passes on.
+  (def- passed-on ((ks (list str)) (sc Scope) (vis (map str str)) (file str) (acc (list str))) -> (list str)
+    (if (null ks) acc
+      (passed-on (cdr ks) sc vis file
+        (if (and (has vis (car ks)) (not (has (Scope-defs sc) (car ks)))) (cons (cat file " exports " (get vis (car ks)) " again, so its callers cannot be found") acc) acc))))
+  ;; Complaints about all scopes of the files.
+  (def- scan-files ((idx Index) (files (list str)) (scs (list Scope)) (roots (list str)) (all (list str)) (home str) (ps Pins) (acc (list str))) -> (list str)
+    (cond
+      ((pairp scs)
+       (let* ((sc (car scs)) (vis (visible sc roots home (map))))
+         (scan-files idx files (cdr scs) roots all home ps
+           (if (fx= (len vis) 0) acc
+             (passed-on (map-keys (exports (Scope-body sc) (map))) sc vis (car files)
+               (scan-body (Scope-body sc) vis (own-names all (Scope-name sc) home (map)) ps (car files) acc))))))
+      ((or (null files) (null (cdr files))) acc)
+      (t (scan-files idx (cdr files) (get idx (cadr files)) roots all home ps acc))))
+
+  ;; ---- Suites ----
+
+  ;; Statements of the public theorems of a proof text.
+  (def- statements ((body str) (names (list str)) (acc str)) -> str
+    (if (null names) acc
+      (let* ((k (bl/theorem-at body (car names))) (e (if (fx< k 0) -1 (string-find body " :=" k)))) (statements body (cdr names) (if (fx< e 0) acc (cat acc (sub body k e) "\n"))))))
+  ;; Lean name of a root.
+  (def- lean-name ((root str)) -> str (s/replace-all (s/replace-all (s/replace-all root "/" "_") "-" "_") "." "_"))
+
+  ;; Complaints about the rows of a suite. claims is the text of its statements.
+  (def- row-errors ((idx Index) (ps Pins) (rows any) (source str) (home str) (roots (map str bool)) (proof str) (claims str) (acc (list str))) -> (list str)
+    (if (not (pairp rows)) acc
+      (let* ((r (car rows)) (k (str (car r))) (nm (str (cadr r))))
+        (row-errors idx ps (cdr rows) source home roots proof claims
+          (cond
+            ((equal k "root") (call-errors idx ps nm home (cddr r) acc))
+            ((member k (list "through" "helper"))
+             (through-errors idx nm (cddr r) source roots
+               (note (if (and (equal k "helper") (s/contains claims (lean-name nm))) (cat nm ": a claim names it, so its callers have to be listed") "") acc)))
+            ((and (equal k "via") (fx= (len r) 5))
+             (note (site-error idx ps (cat "via " nm) (cddr r) (lambda ((sc Scope)) -> (list str) (keys-of nm (map-keys (symbols (nth 4 r) (map))) nil))) acc))
+            ((and (equal k "copy") (fx= (len r) 4))
+             (note (site-error idx ps "copy" (cdr r) (lambda ((_sc Scope)) -> (list str) nil))
+                   (note (if (s/contains proof (cat "`" (str (nth 2 r)) "`")) "" (cat "the proof file does not disclose the copy in " (str (nth 2 r)))) acc)))
+            (t (cons (cat "malformed row " (s/trunc (format-sexp r) 200 "...")) acc)))))))
+  ;; Symbols that are the name, with or without a module alias.
+  (def- keys-of ((name str) (ks (list str)) (acc (list str))) -> (list str)
+    (if (null ks) acc (keys-of name (cdr ks) (if (or (equal (car ks) name) (s/ends-with (car ks) (cat "/" name))) (cons (car ks) acc) acc))))
+
+  ;; Members of xs that are not in the set.
+  (def- without ((xs (list str)) (m (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc)) ((has m (car xs)) (without (cdr xs) m acc)) (t (without (cdr xs) m (cons (car xs) acc)))))
+  ;; Names of the rows of a kind.
+  (def- row-names ((rows any) (kinds (list str)) (acc (list str))) -> (list str)
+    (if (not (pairp rows)) acc (row-names (cdr rows) kinds (if (member (str (car (car rows))) kinds) (cons (str (cadr (car rows))) acc) acc))))
+  ;; Names as they are, in a set.
+  (def- plain-set ((xs (list str)) (acc (map str bool))) -> (map str bool) (if (null xs) acc (plain-set (cdr xs) (put acc (car xs) t))))
+  ;; Names of the roots that a module defines, in lower case.
+  (def- own-names ((roots (list str)) (mod str) (home str) (acc (map str bool))) -> (map str bool)
+    (if (null roots) acc
+      (own-names (cdr roots) mod home (if (equal (root-module (car roots) home) mod) (put acc (string-downcase (root-name (car roots))) t) acc))))
+  ;; One message that lists names, unless there are none.
+  (def- list-names ((names (list str)) (msg str)) -> (list str) (if (null names) nil (list (cat msg (string-join names " ")))))
+
+  ;; Complaints about the pinned callers of a suite. idx comes from index-production, roots lists every extracted root as the
+  ;; extraction names it, source is the module that defines the unqualified ones, and proof is the text that has to disclose
+  ;; the copies.
+  (def caller-errors ((idx Index) (forms any) (suite str) (source str) (roots (list str)) (proof str)) -> (list str)
+    (cond
+      ((not (pairp forms)) (list (cat suite ": no pinned callers")))
+      ((not (equal (str (car (car forms))) suite)) (caller-errors idx (cdr forms) suite source roots proof))
+      (t (let* ((rows (cdr (car forms))) (ps (pins-of rows (make-Pins (map) (map)))) (scs (get-or idx source nil)) (home (if (null scs) "" (Scope-name (car scs))))
+                (set (plain-set roots (map))) (kinds (list "root" "through" "helper")) (named (row-names rows kinds nil)) (helpers (plain-set (row-names rows (list "helper") nil) (map)))
+                (files (cons "" (map-keys idx))))
+           (append (reverse (row-errors idx ps rows source home set proof (statements proof (bl/public-theorems proof) "") nil))
+             (append (list-names (without roots (live-roots rows (map)) nil) "roots that no pinned caller reaches: ")
+               (append (list-names (without named set nil) "pinned callers of unknown roots: ")
+                 (append (list-names (bl/duplicates named (map) nil) "roots with more than one row: ")
+                   (scan-files idx files nil (without roots helpers nil) roots home ps nil))))))))))

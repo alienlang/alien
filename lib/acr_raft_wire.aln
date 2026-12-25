@@ -1,12 +1,14 @@
-;;; Internal mailbox representation of Raft AppendEntries replies.
+;;; Internal mailbox representation of Raft AppendEntries replies, and the pure Raft decision rules.
 
 (module acr_raft_wire
   (export PackedAppend pack-append packed-from packed-to packed-term packed-ok packed-match packed-round
           FastPutAppend make-fastputappend fastputappend-p fastputappend-a fastputappend-b fastputappend-c
-          fastputappend-key fastputappend-val pack-put-append pack-put-base-ok-p pack-put-a pack-put-b pack-put-c
+          fastputappend-key fastputappend-val pack-put-append pack-put-base-ok-p pack-put-a pack-put-to pack-put-b
+          pack-put-c
           fpa-from fpa-to fpa-term fpa-prev fpa-round fpa-commit fpa-prev-term
           alive-bit-p alive-mask-all alive-mask-set alive-all
           apply-command-res config-cmd-p apply-cfg-cmd
+          majority-p log-up-to-date-p vote-code leader-commit follower-commit merge-code config-ok-p
           count-replicated-voters init-leader-maps-voters count-votes-voters count-acked-voters
           tick-ms max-batch compact-threshold min-election-ticks min-election-ticks-for election-stagger-for
           election-ticks-calc node-group chaos-hit fill-groups-ids)
@@ -36,8 +38,11 @@
          (fx>= prev 0) (fx< prev 536870912) (fx>= round 0) (fx< round 536870912)
          (fx>= leader-commit 0) (fx< leader-commit 536870912)
          (fx>= prev-term 0) (fx< prev-term 536870912)))
-  ;; Pack FastPutAppend word a base (term << 20) | from; per-peer word is (fxor a-base (fxshl to 10)).
+  ;; Pack FastPutAppend word a base (term << 20) | from; pack-put-to adds the destination.
   (def pack-put-a ((from i64) (term i64)) -> i64 (fxor (fxshl term 20) from))
+  ;; Pack FastPutAppend word a for one peer, or -1 when the base is -1 or the id does not fit in 10 bits.
+  (def pack-put-to ((a-base i64) (to i64)) -> i64
+    (if (and (fx>= a-base 0) (fx>= to 0) (fx< to 1024)) (fxor a-base (fxshl to 10)) -1))
   ;; Pack FastPutAppend word b = (prev << 29) | round.
   (def pack-put-b ((prev i64) (round i64)) -> i64 (fxor (fxshl prev 29) round))
   ;; Pack FastPutAppend word c = (leader-commit << 29) | prev-term.
@@ -46,17 +51,12 @@
   ;; Pack a single-entry current-term 'put AppendEntries (entry index = prev + 1, entry term = term), or nil if out of range.
   (def pack-put-append ((from i64) (to i64) (term i64) (prev i64) (prev-term i64)
                         (leader-commit i64) (round i64) (key str) (val str)) -> (? FastPutAppend)
-    (if (and (fx>= from 0) (fx< from 1024) (fx>= to 0) (fx< to 1024)
-             (fx>= term 0) (fx< term 549755813888)
-             (fx>= prev 0) (fx< prev 536870912) (fx>= round 0) (fx< round 536870912)
-             (fx>= leader-commit 0) (fx< leader-commit 536870912)
-             (fx>= prev-term 0) (fx< prev-term 536870912))
-      (make-fastputappend
-        (fxor (fxshl term 20) (fxor (fxshl to 10) from))
-        (fxor (fxshl prev 29) round)
-        (fxor (fxshl leader-commit 29) prev-term)
-        key val)
-      nil))
+    (let ((a (if (pack-put-base-ok-p from term prev prev-term leader-commit round)
+               (pack-put-to (pack-put-a from term) to)
+               -1)))
+      (if (fx>= a 0)
+        (make-fastputappend a (pack-put-b prev round) (pack-put-c leader-commit prev-term) key val)
+        nil)))
 
   ;; Recover source replica id from FastPutAppend word a.
   (def fpa-from ((a i64)) -> i64 (fxand a 1023))
@@ -169,6 +169,59 @@
         ((eq tag 'cfg-add) (rs/voters-add vs nid))
         ((eq tag 'cfg-rem) (rs/voters-rem vs nid))
         (t vs))))
+
+  ;; Return true when votes form a strict majority of total replicas without 61-bit multiply overflow.
+  (def majority-p ((votes i64) (total i64)) -> bool
+    (and (fx> total 0) (fx> votes (fx/ total 2))))
+
+  ;; Compare candidate and voter log tails using Raft's term-first ordering.
+  (def log-up-to-date-p ((candidate-term i64) (candidate-index i64)
+                         (voter-term i64) (voter-index i64)) -> bool
+    (or (fx> candidate-term voter-term)
+        (and (fx= candidate-term voter-term)
+             (fx>= candidate-index voter-index))))
+
+  ;; RequestVote verdict: 0 rejects a stale or malformed request without touching state, 1 adopts the
+  ;; term but refuses, 2 grants. A vote recorded in cur-term binds only until a higher term arrives.
+  (def vote-code ((cur-term i64) (has-vote bool) (vote i64) (my-last-term i64) (my-last-index i64)
+                  (candidate i64) (term i64) (last-term i64) (last-index i64)) -> i64
+    (cond
+      ((or (fx< term cur-term) (fx< term 0) (fx>= term 1152921504606846974) (fx< candidate 0)
+           (fx< last-term 0) (fx> last-term term) (fx< last-index 0) (fx>= last-index 1152921504606846974)) 0)
+      ((and (or (fx> term cur-term) (not has-vote) (fx= vote candidate))
+            (log-up-to-date-p last-term last-index my-last-term my-last-index)) 2)
+      (t 1)))
+
+  ;; Figure 8 rule: a leader moves its commit index to q only when q is newer and holds a current-term entry.
+  (def leader-commit ((cur-commit i64) (q i64) (q-term i64) (cur-term i64)) -> i64
+    (if (and (fx> q cur-commit) (fx= q-term cur-term)) q cur-commit))
+
+  ;; Follower commit rule: follow the leader up to the last entry this RPC verified, and never move back.
+  (def follower-commit ((old i64) (sent-commit i64) (last-new i64)) -> i64
+    (cond
+      ((and (fx< sent-commit last-new) (fx> sent-commit old)) sent-commit)
+      ((and (fx>= sent-commit last-new) (fx> last-new old)) last-new)
+      (t old)))
+
+  ;; Verdict for one AppendEntries entry at index i, whose local term is local-term (-1 when absent): 0 rejects
+  ;; the batch, 1 skips a compacted entry, 2 keeps a matching one, 3 appends at the tail, 4 truncates first.
+  (def merge-code ((i i64) (et i64) (expected i64) (rpc-term i64) (prev-term i64) (snap i64)
+                   (last i64) (commit i64) (local-term i64)) -> i64
+    (cond
+      ((or (fx< i expected) (fx> i expected) (fx< et 0) (fx>= expected 1152921504606846974)) 0)
+      ((fx< i snap) 1)
+      ((or (fx> et rpc-term) (fx< et prev-term) (fx> i (fx+ last 1))) 0)
+      ((and (fx> i snap) (fx= i (fx+ last 1))) 3)
+      ((fx= local-term et) 2)
+      ((or (fx= i snap) (fx<= i commit)) 0)
+      (t 4)))
+
+  ;; Admit one membership change: the previous one is committed, the log has room, an added voter is new,
+  ;; and a removed voter is present and not the last one.
+  (def config-ok-p ((config-index i64) (commit i64) (last i64) (nid i64) (add bool)
+                    (member bool) (nv i64)) -> bool
+    (and (fx<= config-index commit) (fx< last 1152921504606846973) (fx>= nid 0)
+         (if add (not member) (and member (fx> nv 1)))))
 
   ;; Count voters in vs whose match-index is at least idx (leader counts itself only if in vs).
   (def count-replicated-voters ((vs (list i64)) (idx i64) (leader-id i64) (leader-last i64)

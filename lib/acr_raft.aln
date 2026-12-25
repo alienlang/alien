@@ -172,15 +172,12 @@
         (list 'match '__res (list pat expr) (list '_ default)))))
 
   ;; Return true when votes form a strict majority of total replicas without 61-bit multiply overflow.
-  (def raft-majority ((votes i64) (total i64)) -> bool
-    (and (fx> total 0) (fx> votes (fx/ total 2))))
+  (def raft-majority ((votes i64) (total i64)) -> bool (rw/majority-p votes total))
 
   ;; Compare candidate and voter log tails using Raft's term-first ordering.
   (def raft-log-up-to-date ((candidate-term i64) (candidate-index i64)
                             (voter-term i64) (voter-index i64)) -> bool
-    (or (fx> candidate-term voter-term)
-        (and (fx= candidate-term voter-term)
-             (fx>= candidate-index voter-index))))
+    (rw/log-up-to-date-p candidate-term candidate-index voter-term voter-index))
 
   ;; Return the term at an absolute index honoring the snapshot boundary, or -1 when absent.
   (def raft-term-at ((st RaftNodeState) (index i64)) -> i64
@@ -312,20 +309,14 @@
   ;; Evaluate RequestVote without effects, enforcing term, single-vote, bounds, and log freshness rules.
   (def raft-request-vote ((st RaftNodeState) (candidate i64) (term i64)
                           (last-term i64) (last-index i64)) -> (pair RaftNodeState bool)
-    (if (or (fx< term (raftnodestate-term st)) (fx< term 0) (fx>= term 1152921504606846974)
-            (fx< candidate 0) (fx< last-term 0) (fx> last-term term) (fx< last-index 0)
-            (fx>= last-index 1152921504606846974))
-      (cons st nil)
-      (let* ((st1 (step-down-if-higher st term))
-             (vf (raftnodestate-voted-for st1))
-             (vote-ok (or (null vf) (fx= vf candidate)))
-             (log-ok (raft-log-up-to-date last-term last-index
-                       (raftnodestate-last-term st1) (raftnodestate-last-index st1)))
-             (grant (and vote-ok log-ok)))
-        (if grant
-          (let ((voted (raftnodestate-with-voted-for st1 candidate)))
-            (cons (if (fx= candidate (raftnodestate-id st1)) voted (become-follower voted)) t))
-          (cons st1 nil)))))
+    (let* ((vf (raftnodestate-voted-for st))
+           (code (rw/vote-code (raftnodestate-term st) (not (null vf)) (if (null vf) 0 vf)
+                   (raftnodestate-last-term st) (raftnodestate-last-index st) candidate term last-term last-index)))
+      (if (fx= code 0) (cons st nil)
+        (let ((st1 (step-down-if-higher st term)))
+          (if (fx= code 1) (cons st1 nil)
+            (let ((voted (raftnodestate-with-voted-for st1 candidate)))
+              (cons (if (fx= candidate (raftnodestate-id st1)) voted (become-follower voted)) t)))))))
 
   ;; Process RequestVoteReply: ignore out-of-range terms, step down on higher term, else count vote.
   (def raft-handle-vote-reply ((st RaftNodeState) (reply-term i64)
@@ -364,31 +355,22 @@
       (cons st (fx- expected-index 1))
       (let* ((e (car entries))
              (i (raftlogentry-index e))
-             (et (raftlogentry-term e)))
-        (if (or (not (fx= i expected-index)) (fx< et 0) (fx>= expected-index 1152921504606846974))
-          nil
-          (let ((snap (raftnodestate-snapshot-index st))
-                (last (raftnodestate-last-index st))
-                (next-exp (fx+ expected-index 1)))
-            (cond
-              ((fx< i snap) (merge-contiguous st (cdr entries) next-exp rpc-term prev-term))
-              ((or (fx> et rpc-term) (fx< et prev-term)) nil)
-              ((fx= i snap)
-               (if (fx= et (raftnodestate-snapshot-term st))
-                 (merge-contiguous st (cdr entries) next-exp rpc-term et)
-                 nil))
-              ((fx> i (fx+ last 1)) nil)
-              ((fx= i (fx+ last 1)) (merge-contiguous (st-append st e) (cdr entries) next-exp rpc-term et))
-              ((fx= (raft-term-at st i) et)
-               (merge-contiguous st (cdr entries) next-exp rpc-term et))
-              ((fx<= i (raftnodestate-commit-index st)) nil)
-              (t (merge-contiguous (st-append (st-truncate-after st (fx- i 1)) e)
-                   (cdr entries) next-exp rpc-term et))))))))
+             (et (raftlogentry-term e))
+             (last (raftnodestate-last-index st))
+             (next-exp (fx+ expected-index 1)))
+        ;; An entry behind the log has no local term, so a batch of new entries is appended without reading any.
+        (case (rw/merge-code i et expected-index rpc-term prev-term (raftnodestate-snapshot-index st) last
+                (raftnodestate-commit-index st) (if (fx> i last) -1 (raft-term-at st i)))
+          ((1) (merge-contiguous st (cdr entries) next-exp rpc-term prev-term))
+          ((2) (merge-contiguous st (cdr entries) next-exp rpc-term et))
+          ((3) (merge-contiguous (st-append st e) (cdr entries) next-exp rpc-term et))
+          ((4) (merge-contiguous (st-append (st-truncate-after st (fx- i 1)) e) (cdr entries) next-exp rpc-term et))
+          (t nil)))))
 
   ;; Single-entry follower append + monotonic commit + fast-path 'put apply in one RaftNodeState allocation.
   (def- st-follower-append-commit ((st RaftNodeState) (idx i64) (cur-term i64) (et i64) (entry RaftLogEntry) (lc i64)) -> RaftNodeState
-    (let* ((log1 (put (raftnodestate-log st) idx entry)) (old-c (raftnodestate-commit-index st))
-           (cand (if (fx< lc idx) lc idx)) (new-c (if (fx> cand old-c) cand old-c)) (la (raftnodestate-last-applied st)))
+    (let* ((log1 (put (raftnodestate-log st) idx entry)) (la (raftnodestate-last-applied st))
+           (new-c (rw/follower-commit (raftnodestate-commit-index st) lc idx)))
       (cond
         ((fx<= new-c la) (st-follower-append st log1 idx cur-term et new-c la (raftnodestate-kv st)))
         ((fx= new-c (fx+ la 1))
@@ -416,19 +398,17 @@
           ((and (fx>= prev-index (raftnodestate-snapshot-index st1))
                 (not (fx= (raft-term-at st1 prev-index) prev-term)))
            (cons st1 nil))
-          ((and (not (null entries)) (null (cdr entries))
-                (fx= prev-index (raftnodestate-last-index st1)) (fx>= prev-index (raftnodestate-snapshot-index st1))
-                (fx= (raftlogentry-index (car entries)) (fx+ prev-index 1))
-                (fx>= (raftlogentry-term (car entries)) prev-term) (fx<= (raftlogentry-term (car entries)) term)
-                (fx< (fx+ prev-index 1) 1152921504606846974))
+          ((and (not (null entries)) (null (cdr entries)) (fx= prev-index (raftnodestate-last-index st1))
+                (fx= (rw/merge-code (raftlogentry-index (car entries)) (raftlogentry-term (car entries))
+                       (fx+ prev-index 1) term prev-term (raftnodestate-snapshot-index st1) prev-index
+                       (raftnodestate-commit-index st1) -1) 3))
            (let ((e (car entries)))
              (cons (st-follower-append-commit st1 (fx+ prev-index 1) term (raftlogentry-term e) e leader-commit) t)))
           (t
            (let ((res (merge-contiguous st1 entries (fx+ prev-index 1) term prev-term)))
              (if (null res) (cons st1 nil)
                (let* ((merged (car res)) (last-new (cdr res)) (old-commit (raftnodestate-commit-index merged))
-                      (cand (if (fx< leader-commit last-new) leader-commit last-new))
-                      (new-commit (if (fx> cand old-commit) cand old-commit))
+                      (new-commit (rw/follower-commit old-commit leader-commit last-new))
                       (st2 (if (fx> new-commit old-commit) (raftnodestate-with-commit-index merged new-commit) merged)))
                  (cons (if (fx> new-commit (raftnodestate-last-applied st2)) (raft-apply-committed st2) st2) t)))))))))
 
@@ -646,7 +626,7 @@
   (def- find-quorum-bsearch ((id i64) (last i64) (mi (map i64 i64)) (vs (list i64)) (nv i64) (lo i64) (hi i64)) -> i64
     (if (fx>= lo hi) lo
       (let ((mid (fx+ lo (fxshr (fx+ (fx- hi lo) 1) 1))))
-        (if (raft-majority (rw/count-replicated-voters vs mid id last mi 0) nv)
+        (if (rw/majority-p (rw/count-replicated-voters vs mid id last mi 0) nv)
           (find-quorum-bsearch id last mi vs nv mid hi)
           (find-quorum-bsearch id last mi vs nv lo (fx- mid 1))))))
 
@@ -654,9 +634,9 @@
   (def- find-figure8-commit-voters ((st RaftNodeState) (mi (map i64 i64)) (vs (list i64)) (cur-term i64) (cur-commit i64) (idx i64)) -> i64
     (if (or (fx<= idx cur-commit) (not (fx= (raft-term-at st idx) cur-term))) cur-commit
       (let* ((id (raftnodestate-id st)) (last (raftnodestate-last-index st)) (nv (len vs))
-             (q (if (raft-majority (rw/count-replicated-voters vs idx id last mi 0) nv)
+             (q (if (rw/majority-p (rw/count-replicated-voters vs idx id last mi 0) nv)
                   idx (find-quorum-bsearch id last mi vs nv cur-commit (fx- idx 1)))))
-        (if (and (fx> q cur-commit) (fx= (raft-term-at st q) cur-term)) q cur-commit))))
+        (rw/leader-commit cur-commit q (raft-term-at st q) cur-term))))
 
   ;; Raise a leader's commit-index under Figure 8 using dynamic voter set vs.
   (def- advance-commit-voters ((st RaftNodeState) (vs (list i64)) (start-idx i64)) -> RaftNodeState
@@ -694,9 +674,8 @@
                   (new-c
                     (if (fx> capped cur-c)
                       (let ((cur-t (raftnodestate-term st)) (id (raftnodestate-id st)))
-                        (if (and (fx= (len vs) 3) (not (fx= peer id)) (fx= (raft-term-at st capped) cur-t)
-                                 (rs/voters-has vs id) (rs/voters-has vs peer))
-                          capped
+                        (if (and (fx= (len vs) 3) (not (fx= peer id)) (rs/voters-has vs id) (rs/voters-has vs peer))
+                          (rw/leader-commit cur-c capped (raft-term-at st capped) cur-t)
                           (find-figure8-commit-voters st mi1 vs cur-t cur-c capped)))
                       cur-c)))
              (make-raftnodestate (raftnodestate-id st) (raftnodestate-term st) (raftnodestate-role st)
@@ -816,7 +795,7 @@
     (let ((st (raftnodert-st rt))
           (vs (raftnodert-voters rt)))
       (if (and (eq (raftnodestate-role st) 'candidate)
-               (raft-majority (rw/count-votes-voters vs (raftnodert-votes rt) 0) (len vs)))
+               (rw/majority-p (rw/count-votes-voters vs (raftnodert-votes rt) 0) (len vs)))
         (let* ((st1 (become-leader-voters st vs))
                (noop-entries (if (fx> (raftnodestate-last-index st1) (raftnodestate-last-index st))
                                (list (get (raftnodestate-log st1) (raftnodestate-last-index st1))) nil))
@@ -861,7 +840,7 @@
       (if (fx= (raftnodert-leader-idle rt1) 0) rt1
         (let* ((vs (raftnodert-voters rt1))
                (cnt (rw/count-acked-voters vs (raftnodestate-id (raftnodert-st rt1)) (raftnodert-acked rt1) round 0)))
-          (if (raft-majority cnt (len vs)) (raftnodert-with-leader-idle rt1 0) rt1)))))
+          (if (rw/majority-p cnt (len vs)) (raftnodert-with-leader-idle rt1 0) rt1)))))
 
   ;; Send a compact AppendEntries reply through the ordinary router, with a full-width fallback.
   (def- send-append-reply ((rt RaftNodeRt) (to i64) (ok bool) (idx i64) (round i64)) -> bool !actors
@@ -1055,11 +1034,8 @@
            (nid (rs/parse-node-id (at cmd 1)))
            (vs (raftnodert-voters rt)))
       (cond
-        ((or (fx> (raftnodert-config-index rt) (raftnodestate-commit-index st))
-             (fx>= (raftnodestate-last-index st) 1152921504606846973)
-             (fx< nid 0)
-             (and (eq tag 'cfg-add) (rs/voters-has vs nid))
-             (and (eq tag 'cfg-rem) (or (not (rs/voters-has vs nid)) (fx<= (len vs) 1))))
+        ((not (rw/config-ok-p (raftnodert-config-index rt) (raftnodestate-commit-index st)
+                (raftnodestate-last-index st) nid (eq tag 'cfg-add) (rs/voters-has vs nid) (len vs)))
          (send reply-to (RaftReply ref (ResBool nil)))
          rt)
         (t
@@ -1101,11 +1077,12 @@
           (let* ((raw-ni (get-or ni-map peer (fx+ last 1)))
                  (ni (if (fx> raw-ni (fx+ last 1)) (fx+ last 1) raw-ni)))
             (if (fx= ni last)
-              (if (and (fx>= a-base 0) (fx>= peer 0) (fx< peer 1024))
-                (send (raftnodert-router rt) (rw/make-fastputappend (fxor a-base (fxshl peer 10)) b c key val))
-                (let ((st (raftnodert-st rt)))
-                  (rt-send rt peer (RpcAppendReq (raftnodestate-term st) prev prev-term (list entry)
-                                     (raftnodestate-commit-index st) (raftnodert-round rt)))))
+              (let ((a (rw/pack-put-to a-base peer)))
+                (if (fx>= a 0)
+                  (send (raftnodert-router rt) (rw/make-fastputappend a b c key val))
+                  (let ((st (raftnodert-st rt)))
+                    (rt-send rt peer (RpcAppendReq (raftnodestate-term st) prev prev-term (list entry)
+                                       (raftnodestate-commit-index st) (raftnodert-round rt))))))
               t))
           t)
         (broadcast-put-loop rt (cdr peers) id ni-map last a-base b c prev prev-term entry key val))))
@@ -1261,7 +1238,7 @@
              (st (raftnodert-st rt))
              (vs (raftnodert-voters rt))
              (ready (and (raft-read-ready st)
-                         (raft-majority
+                         (rw/majority-p
                            (rw/count-acked-voters vs (raftnodestate-id st)
                              (raftnodert-acked rt) (raftpendread-round pr) 0)
                            (raftnodert-n rt)))))
@@ -1529,7 +1506,7 @@
              (term (get-or (raftrouterst-terms rs) id 0)))
         (if (and (router-alive-p rs id)
                  (eq (get-or (raftrouterst-roles rs) id 'follower) 'leader)
-                 (raft-majority
+                 (rw/majority-p
                    (live-in-group-voters rs (raftrouterst-voters rs) (rw/node-group (raftrouterst-groups rs) id) 0)
                    (len (raftrouterst-voters rs)))
                  (fx> term best-term))

@@ -1,0 +1,328 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; bench/verify/app_bind/check-app-bind-extraction.aln -- Extraction and fault gate for proofs bound to application code
+;;; Each suite binds one proof file to pure decisions that shipped code calls. The proof file holds a generated block,
+;;; sliced from the macro-expanded production module and extracted by alien-lean --typed --import-prelude.
+;;;   --check    fail unless the block is byte-identical to a fresh extraction and its live callers use the roots
+;;;   --update   rewrite the block
+;;;   --mutants  plant each fault of the suite's list in a private copy of the shipped source. bind_gate.aln decides whether
+;;;              Lean refutes the claims. The native boundary test then runs twice, once through the real callers and once
+;;;              on the proved function alone, and the kind of the row says what must happen:
+;;;                fault    the callers must fail. The report says "caught through the caller".
+;;;                direct   only the function itself may fail, because later production code repeats the check. The report
+;;;                         says "caught only by calling the helper" and counts these rows on their own.
+;;;                masked   nothing fails, because no caller can reach the difference. It never counts as a kill.
+;;;                control  an edit without a fault: nothing fails and Lean cannot refute the claims.
+;;;              Every public theorem outside the generated block needs a fault or a direct row that kills it.
+;;; Run from the repository root:
+;;;   bench/verify/app_bind/check-app-bind-extraction.aln --suite NAME MODE [--jobs N] [--lean PATH]
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
+(import bind_lint :as bl)
+(import bind_gate :as bg)
+(import live_callers :as lc)
+
+;; Entry point of a boundary test and the exact line that it prints when it passes.
+(struct Entry (name str) (line str))
+
+;; One bound proof: name, module of the roots, production source, qualified roots in dependency order, proof file, fault list and boundary test with
+;; its extra library directory and its entry points for the callers and for the proved function alone (nil for none).
+;; whole is set when the entire module is extracted, which needs a module free of imports and floats.
+(struct Suite (name str) (module str) (source str) (whole bool) (roots (list str)) (proof str) (mutants str) (test str) (test-dir str) (caller Entry) (direct (? Entry)))
+
+;; Every bound proof this gate knows. Roots list the whole pure closure of a sliced module, so a new helper fails the slice.
+(def- suites () -> (list Suite)
+  (list
+    (make-Suite "web-header" "web.types" "lib/web/types.aln" nil
+      (list "web.types/header-val-byte-ok-p" "web.types/header-val-loop" "web.types/valid-header-val-p")
+      "bench/verify/web/WebHeaderGuardProofs.lean" "bench/verify/web/header_guard_mutants.sexp"
+      "tests/web/pure/header_guard_boundary_test.aln" ""
+      (make-Entry "caller-main" "PASS header_guard_boundary_test caller 12816 comparisons")
+      (make-Entry "direct-main" "PASS header_guard_boundary_test direct 6408 comparisons"))
+    (make-Suite "otel-raw" "otel.raw_guard" "lib/otel/raw_guard.aln" t
+      (list "otel.raw_guard/raw-flags-ok-p" "otel.raw_guard/raw-extent-ok-p" "otel.raw_guard/raw-hdr-ok-p")
+      "bench/verify/otel/OtelRawGuardProofs.lean" "bench/verify/otel/raw_guard_mutants.sexp"
+      "tests/otel/raw_guard_boundary_test.aln" "" (make-Entry "caller-main" "PASS raw_guard_boundary_test caller 1070 checks")
+      (make-Entry "direct-main" "PASS raw_guard_boundary_test direct 8 checks"))
+    (make-Suite "playground-guard" "wh_guard" "examples/alienpic/playground/wh_guard.aln" nil
+      (list "result/result" "dw.aql/aqlsexp" "wh_guard/wh-max-aql-nodes" "wh_guard/append-list-rev"
+            "wh_guard/count-sexp-nodes-wl" "wh_guard/checked-node-count" "wh_guard/wh-max-mem-budget" "wh_guard/wh-budget-ok-p")
+      "bench/verify/playground/WhGuardBudgetProofs.lean" "bench/verify/playground/wh_guard_mutants.sexp"
+      "tests/web/pure/wh_guard_boundary_test.aln" "examples/alienpic/playground" (make-Entry "main" "PASS wh_guard_boundary_test 38 checks") nil)))
+
+;; Suite named nm, or nil.
+(def- find-suite ((xs (list Suite)) (nm str)) -> (? Suite)
+  (cond ((null xs) nil) ((equal (Suite-name (car xs)) nm) (car xs)) (t (find-suite (cdr xs) nm))))
+;; Namespace of a proof file: its basename without the extension.
+(def- proof-ns ((su Suite)) -> str
+  (let ((b (sh/basename (Suite-proof su)))) (sub b 0 (fx- (len b) 5))))
+;; Module name under which the gate compiles the generated block on its own.
+(def- ext-module () -> str "GateExtraction")
+
+;; ---- Proof file layout ----
+
+;; Marker that opens the generated block.
+(def- begin-mark () -> str "-- BEGIN EXTRACTED APP_BIND\n")
+;; Marker that closes the generated block. The specifications of the claims follow it.
+(def- end-mark () -> str "-- END EXTRACTED APP_BIND\n")
+;; Marker before the private lemmas, which refutations in mode "support" may use.
+(def- support-mark () -> str "-- BEGIN SUPPORT\n")
+;; Marker before the public claims.
+(def- claims-mark () -> str "-- BEGIN CLAIMS\n")
+
+;; Offset of mark in text when it occurs exactly once, else -1.
+(def- only-at ((text str) (mark str)) -> i64
+  (let ((k (string-find text mark 0)))
+    (if (or (fx< k 0) (fx>= (string-find text mark (fx+ k 1)) 0)) -1 k)))
+;; Text strictly between two markers, or "" when they are not unique and ordered. An empty second marker means the end.
+(def- between ((text str) (from str) (to str)) -> str
+  (let ((a (only-at text from)) (b (if (equal to "") (len text) (only-at text to))))
+    (if (or (fx< a 0) (fx< b a)) "" (sub text (fx+ a (len from)) b))))
+;; text with the generated block replaced, or "" when the markers are not unique and ordered.
+(def- splice ((text str) (block str)) -> str
+  (let ((a (only-at text (begin-mark))) (b (only-at text (end-mark))))
+    (if (or (fx< a 0) (fx< b a)) "" (cat (sub text 0 (fx+ a (len (begin-mark)))) block (sub text b (len text))))))
+
+;; ---- Extraction ----
+
+;; Print a failure and return exit status 1.
+(def- fail ((msg str)) -> i64 !io
+  (progn (print-err (cat "[FAIL] app-bind: " msg)) 1))
+
+;; Name an expanded top-level definition or data type introduces, or "".
+(def- form-name ((f any)) -> str
+  (if (not (and (pairp f) (pairp (cdr f)) (member (str (car f)) (list "def" "def-" "defun" "defun-local" "data")))) ""
+    (let ((n (car (cdr f))))
+      (cond ((symbolp n) (str n)) ((and (pairp n) (symbolp (car n))) (str (car n))) (t "")))))
+;; Expanded top-level definitions of a name, each printed on one line.
+(def- root-defs ((forms any) (root str) (acc (list str))) -> (list str)
+  (if (not (pairp forms)) acc
+    (root-defs (cdr forms) root (if (equal (form-name (car forms)) root) (cons (cat (format-sexp (car forms)) "\n") acc) acc))))
+;; Concatenated root definitions in roots order. Returns (ok . text) or (nil . reason) unless each is defined once.
+(def- slice-roots ((forms any) (roots (list str)) (acc str)) -> (pair bool str)
+  (if (null roots) (cons t acc)
+    (let ((ds (root-defs forms (car roots) nil)))
+      (if (fx= (len ds) 1) (slice-roots forms (cdr roots) (cat acc (car ds)))
+        (cons nil (cat "the expanded source defines " (car roots) " " (str (len ds)) " times"))))))
+
+;; Combined output of a failed command, shortened for reports.
+(def- brief ((r any)) -> str (s/trunc (s/trim (cat (at r 1) (at r 2))) 500 "..."))
+
+;; Expand source, slice its roots and extract them, with scratch files in dir. Returns (ok . generated-text) or
+;; (nil . reason), also when any module of the expansion defines a name twice.
+(def- extract ((su Suite) (source str) (lib str) (dir str)) -> (pair bool str) (!fs !exec !try)
+  (let* ((exp (sh/path-join dir "expanded.aln")) (sliced (sh/path-join dir "sliced.aln")) (out (sh/path-join dir "out.lean"))
+         (r1 (sh/exec-timeout 120 nil
+               (list (sh/abs-path "build/alien") "--expand-macros" "--no-macro-cache" "--file" source "--lib-dir" lib "--out" exp) "")))
+    (if (not (fx= (at r1 0) 0)) (cons nil (cat "macro expansion: " (brief r1)))
+      (let* ((forms (parse-lisp (read-file exp))) (dups (lc/duplicate-defs forms))
+             (cut (cond ((pairp dups) (cons nil (cat "defined twice: " (string-join dups " ")))) ((Suite-whole su) (cons t (read-file exp)))
+                        (t (slice-roots forms (Suite-roots su) "")))))
+        (cond
+          ((not (car cut)) cut)
+          ((not (sh/write-atomic sliced (cdr cut) 420)) (cons nil "cannot write the slice"))
+          (t (let* ((r2 (sh/exec-timeout 120 nil
+                          (list (sh/abs-path "build/alien-lean") "--file" sliced "--module" (proof-ns su) "--typed" "--import-prelude" "--out" out) ""))
+                    (text (sh/read-file-or out "")))
+               (cond ((not (fx= (at r2 0) 0)) (cons nil (cat "alien-lean: " (brief r2))))
+                     ((equal text "") (cons nil "alien-lean wrote nothing"))
+                     (t (cons t text))))))))))
+
+;; Extract the shipped source and require the checked-in block. Writes it as a module of its own. Returns "" or an error.
+(def- extract-clean ((su Suite) (proof str) (dir str)) -> str (!fs !exec !try)
+  (let ((r (extract su (Suite-source su) "lib" dir)))
+    (cond ((not (car r)) (cdr r))
+          ((not (equal (cdr r) (between proof (begin-mark) (end-mark)))) (cat (Suite-proof su) " is stale against " (Suite-source su) " (rerun with --update)"))
+          ((sh/write-atomic (sh/path-join dir (cat (ext-module) ".lean")) (cdr r) 420) "")
+          (t "cannot write the extraction"))))
+
+;; Copy the library with one edit into a case directory and extract it. Returns "" or an error.
+(def- extract-edited ((su Suite) (c bl/Case) (dir str)) -> str (!fs !exec !try)
+  (let* ((src-dir (sh/dirname (Suite-source su))) (_m (sh/mkdir-p (sh/path-join dir src-dir))) (source (sh/path-join dir (Suite-source su)))
+         (cp (sh/exec-cmd (list "/bin/sh" "-c" "cp -R --reflink=auto lib \"$1/\" && cp -R --reflink=auto \"$2/.\" \"$1/$2/\"" "cp" dir src-dir) "")))
+    (if (not (fx= (at cp 0) 0)) (cat "copy: " (brief cp))
+      (bind ((ok bool) (text str)) (vm/replace-unique (read-file (Suite-source su)) (bl/Case-needle c) (bl/Case-repl c))
+        (if (not (and ok (sh/write-atomic source text 420))) "the edit does not match the shipped source exactly once"
+          (let ((r (extract su source (sh/path-join dir "lib") dir)))
+            (cond ((not (car r)) (cdr r))
+                  ((sh/write-atomic (sh/path-join dir (cat (ext-module) ".lean")) (cdr r) 420) "")
+                  (t "cannot write the extraction"))))))))
+
+;; Complaints about the pinned callers of a suite.
+(def- caller-errors ((su Suite) (proof str)) -> (list str) (!fs-ro !exec !try)
+  (let ((rows (parse-lisp (sh/read-file-or "bench/verify/app_bind/live_callers.sexp" ""))))
+    (lc/caller-errors (lc/index-production (list (Suite-module su)) rows) rows (Suite-name su) (Suite-source su) (Suite-roots su) proof)))
+
+;; Compare the checked-in block with a fresh extraction, or rewrite it, and check the live callers.
+(def- check-fresh ((su Suite) (update bool) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((r (extract su (Suite-source su) "lib" dir)) (old (sh/read-file-or (Suite-proof su) "")) (new (if (car r) (splice old (cdr r)) ""))
+         (bad (bg/print-errors (cat "app-bind " (Suite-name su)) (caller-errors su old) 0)))
+    (cond
+      ((not (car r)) (fail (cat (Suite-name su) ": " (cdr r))))
+      ((equal new "") (fail (cat (Suite-proof su) ": extraction markers are missing or repeated")))
+      ((and (not update) (not (equal new old))) (fail (cat (Suite-proof su) " is stale against " (Suite-source su) " (rerun with --update)")))
+      ((and update (not (equal new old)) (not (sh/write-atomic (Suite-proof su) new 420))) (fail (cat "cannot write " (Suite-proof su))))
+      ((fx> bad 0) 1)
+      (t (print (cat (if (equal new old) "[PASS] " "Updated ") (Suite-proof su) " matches a fresh extraction of " (Suite-source su)
+                     " and its pinned callers use the roots"))
+         0))))
+
+;; ---- Faults ----
+
+;; Read ((theorem tactics) ...) pairs, or nil when one is malformed.
+(def- read-refutes ((xs any) (acc (list (pair str str)))) -> (list (pair str str))
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp xs) (pairp (car xs)) (fx= (len (car xs)) 2) (stringp (nth 0 (car xs))) (stringp (nth 1 (car xs))))
+     (read-refutes (cdr xs) (cons (cons (nth 0 (car xs)) (nth 1 (car xs))) acc)))
+    (t nil)))
+;; Read (kind id needle replacement mode refutations) rows, to which a control adds its equality proofs. A row that cannot be read becomes a case without an id, which
+;; the checks reject.
+(def- read-cases ((forms any) (file str) (acc (list bl/Case))) -> (list bl/Case)
+  (if (not (pairp forms)) (reverse acc)
+    (let ((f (car forms)))
+      (read-cases (cdr forms) file
+        (cons (if (and (pairp f) (member (len f) (list 6 7)) (stringp (nth 1 f)) (stringp (nth 2 f)) (stringp (nth 3 f)) (stringp (nth 4 f)))
+                (bl/make-Case (nth 1 f) (str (car f)) file (nth 2 f) (nth 3 f) (nth 4 f) (read-refutes (nth 5 f) nil)
+                  (if (fx= (len f) 7) (read-refutes (nth 6 f) nil) nil))
+                (bl/make-Case "" "fault" file "" "" "bare" nil nil))
+              acc)))))
+
+;; Proof file and cases of a suite in the form that the judge takes.
+(def- bound-of ((su Suite) (proof str)) -> bg/Bound (!fs-ro !try)
+  (let ((body (cat "\n" (between proof (end-mark) ""))) (ext (between proof (begin-mark) (end-mark))))
+    (bg/make-Bound (cat "app-bind " (Suite-name su)) (proof-ns su) (ext-module) (proof-ns su) body
+      (cat "import AlienPrelude\nimport AlienTypedPrelude\nimport " (ext-module) "\n" (between proof (end-mark) (support-mark)))
+      (between proof (support-mark) (claims-mark)) "" "claim" (bl/public-theorems body)
+      (read-cases (parse-lisp (sh/read-file-or (Suite-mutants su) "")) (Suite-source su) nil) (bl/open-bridges ext) (bl/open-loops ext))))
+
+;; ---- Native tests ----
+
+;; Command running one entry point of the boundary test at one optimization level against the library copy under dir.
+(def- native-argv ((su Suite) (dir str) (opt str) (entry str)) -> (list str) !fs-ro
+  (append (list (sh/abs-path "build/alien") "--lib-dir" (sh/path-join dir "lib"))
+    (append (if (equal (Suite-test-dir su) "") nil (list "--lib-dir" (sh/path-join dir (Suite-test-dir su))))
+            (list "--strict-types" "--caps" "none" opt "--file" (Suite-test su) "--run" entry))))
+;; Last line of a text, without the line break behind it.
+(def- last-line ((txt str)) -> str (let ((t1 (s/trim txt))) (sub t1 (fx+ (s/last-index-of t1 "\n") 1) (len t1))))
+;; Outcome of a run: "pass" when the last line is exactly the expected one, "fail" for a failed check of the test itself, or
+;; the reason it is neither. out is the standard output, and all also holds the errors.
+(def- outcome ((e Entry) (rc i64) (out str) (all str)) -> str
+  (cond ((and (fx= rc 0) (equal (last-line out) (cat "\"" (Entry-line e) "\""))) "pass")
+        ((and (fx= rc 1) (s/contains all "Built ") (s/contains all "LispError: FAIL: ")) "fail")
+        (t (cat "INVALID native run rc=" (str rc) ", expected " (Entry-line e) ": " (s/trunc (s/trim all) 400 "...")))))
+
+;; Entry points of a suite.
+(def- entries ((su Suite)) -> (list Entry) (let ((d (Suite-direct su))) (cons (Suite-caller su) (if (null d) nil (list d)))))
+;; True when every entry point passes on the shipped source at one optimization level.
+(def- native-clean-p ((su Suite) (opt str) (es (list Entry))) -> bool (!io !fs-ro !exec)
+  (or (null es)
+      (let* ((e (car es)) (r (sh/exec-timeout 300 nil (native-argv su "." opt (Entry-name e)) "")) (o (outcome e (at r 0) (at r 1) (cat (at r 1) (at r 2)))))
+        (print (cat (if (equal o "pass") "[PASS] " "[FAIL] ") (Suite-test su) " " (Entry-name e) " " opt " on the shipped source" (if (equal o "pass") "" (cat ": " o))))
+        (and (equal o "pass") (native-clean-p su opt (cdr es))))))
+
+;; Jobs of one case, one per entry point.
+(def- entry-jobs ((su Suite) (tmp str) (id str) (es (list Entry)) (acc (list any))) -> (list any) !fs-ro
+  (if (null es) acc
+    (entry-jobs su tmp id (cdr es) (cons (vec (cat id "/" (Entry-name (car es))) (native-argv su (sh/path-join tmp id) "-O2" (Entry-name (car es))) nil nil 300) acc))))
+;; Jobs of every case that Lean judged as its kind requires. The others have failed already.
+(def- native-jobs ((su Suite) (tmp str) (cs (list bl/Case)) (vs (map str str)) (acc (list any))) -> (list any) !fs-ro
+  (if (null cs) acc
+    (native-jobs su tmp (cdr cs) vs
+      (if (equal (get-or vs (bl/Case-id (car cs)) "?") "") (entry-jobs su tmp (bl/Case-id (car cs)) (entries su) acc) acc))))
+;; Results of the native jobs by name.
+(def- index-results ((rs (list any)) (acc (map str any))) -> (map str any)
+  (if (null rs) acc (index-results (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+;; Outcome of an entry point for a case.
+(def- outcome-of ((rs (map str any)) (id str) (e Entry)) -> str
+  (let ((r (get-or rs (cat id "/" (Entry-name e)) nil)))
+    (if (null r) "INVALID native run missing" (outcome e (at r 1) (at r 2) (cat (at r 2) (at r 3))))))
+
+;; What the kind of a case requires of the callers and of the function alone, or "" when both agree with it.
+(def- native-verdict ((kind str) (caller str) (direct str)) -> str
+  (cond
+    ((s/starts-with caller "INVALID") caller)
+    ((s/starts-with direct "INVALID") direct)
+    ((equal kind "fault") (if (equal caller "fail") "" (cat "SURVIVED the callers" (if (equal direct "fail") ", only the helper itself fails" ""))))
+    ((equal kind "direct") (cond ((equal caller "fail") "WRONG KIND a caller sees it, so list it as a fault") ((equal direct "fail") "") (t "SURVIVED the test of the helper")))
+    ((or (equal caller "fail") (equal direct "fail")) (cat "WRONG KIND the native test sees this " kind))
+    (t "")))
+
+;; ---- Report ----
+
+;; Add names to a set.
+(def- mark ((xs (list str)) (m (map str bool))) -> (map str bool) (if (null xs) m (mark (cdr xs) (put m (car xs) t))))
+;; Count under a key, 0 when there is none. The report counts cases by kind.
+(def- count-of ((m (map str i64)) (k str)) -> i64 (get-or m k 0))
+;; Add one to a count.
+(def- bump ((m (map str i64)) (k str)) -> (map str i64) (put m k (fx+ (count-of m k) 1)))
+;; Report label and note of a case that holds.
+(def- label ((kind str)) -> (pair str str)
+  (cond ((equal kind "fault") (cons "[KILLED] " " caught through the caller: refutes "))
+        ((equal kind "direct") (cons "[KILLED] " " caught only by calling the helper: refutes "))
+        ((equal kind "masked") (cons "[MASKED] " " refuted in Lean, but no caller can reach it: "))
+        (t (cons "[CONTROL] " " passes natively and cannot be refuted: "))))
+
+;; Print every verdict. Returns #(held-by-kind all-by-kind theorems-killed theorems-killed-through-a-caller).
+(def- report ((su Suite) (cs (list bl/Case)) (vs (map str str)) (rs (map str any)) (held (map str i64)) (all (map str i64)) (killed (map str bool))
+              (live (map str bool))) -> (tuple (map str i64) (map str i64) (map str bool) (map str bool)) !io
+  (if (null cs) (vec held all killed live)
+    (let* ((c (car cs)) (id (bl/Case-id c)) (kind (bl/Case-kind c)) (thms (bl/refuted-names (bl/Case-refutes c) nil)) (v (get-or vs id "INVALID not judged"))
+           (n (if (equal v "")
+                (native-verdict kind (outcome-of rs id (Suite-caller su))
+                  (let ((d (Suite-direct su))) (if (null d) "pass" (outcome-of rs id d))))
+                v))
+           (ok (equal n "")) (lb (label kind)))
+      (print (if ok (cat (car lb) id (cdr lb) (string-join thms ", ")) (cat "[FAIL] " id ": " n)))
+      (report su (cdr cs) vs rs (if ok (bump held kind) held) (bump all kind)
+        (if (and ok (member kind (list "fault" "direct"))) (mark thms killed) killed) (if (and ok (equal kind "fault")) (mark thms live) live)))))
+
+;; "held/all" for a kind.
+(def- ratio ((held (map str i64)) (all (map str i64)) (k str)) -> str (cat (str (count-of held k)) "/" (str (count-of all k))))
+
+;; Judge a suite whose proof file and fault list passed every static check.
+(def- run-judged ((su Suite) (b bg/Bound) (proof str) (lean str) (jobs i64) (tmp str)) -> i64 (!io !fs !exec !actors !try)
+  (let ((r (bg/judge b lean jobs tmp
+             (lambda ((dir str)) -> str (extract-clean su proof dir))
+             (lambda ((c bl/Case) (dir str)) -> str (extract-edited su c dir))
+             (lambda ((ext str)) -> str (splice proof ext)))))
+    (cond
+      ((not (equal (car r) "")) (fail (cat "clean control: " (car r))))
+      ((not (and (native-clean-p su "-O1" (entries su)) (native-clean-p su "-O2" (entries su)))) (fail "clean control: the native test fails"))
+      (t (let* ((cs (bg/Bound-cases b)) (claims (bg/Bound-claims b)) (rs (index-results (sh/run-parallel jobs (native-jobs su tmp cs (cdr r) nil)) (map)))
+                (x (report su cs (cdr r) rs (map) (map) (map) (map))) (held (at x 0)) (all (at x 1)) (open (bg/missing claims (at x 2) nil))
+                (helper-only (bg/missing claims (at x 3) nil)))
+           (if (null open) nil (print-err (cat "[FAIL] claims without a kill: " (string-join open " "))))
+           (if (null helper-only) nil (print (cat "[NOTE] claims with no kill through a caller: " (string-join helper-only " "))))
+           (print (cat "app-bind " (Suite-name su) ": " (ratio held all "fault") " faults caught through the caller, " (ratio held all "direct")
+                       " caught only by calling the helper, " (str (fx- (len claims) (len open))) "/" (str (len claims)) " claims killed, "
+                       (ratio held all "control") " controls held, " (ratio held all "masked") " masked faults refuted"))
+           (if (and (null open) (fx= (total held) (len cs))) 0 1))))))
+;; Sum of the counts.
+(def- total ((m (map str i64))) -> i64 (fx+ (fx+ (count-of m "fault") (count-of m "direct")) (fx+ (count-of m "masked") (count-of m "control"))))
+
+;; Check the proof file, the fault list and the callers, then run the suite.
+(def- run-mutants ((su Suite) (lean str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((proof (sh/read-file-or (Suite-proof su) "")) (b (bound-of su proof))
+         (texts (list (sh/read-file-or "bench/verify/AlienPrelude.lean" "") (sh/read-file-or "bench/verify/AlienTypedPrelude.lean" "")))
+         (errs (append (if (equal (between proof (support-mark) (claims-mark)) "") (list "proof file markers are missing or repeated") nil)
+                 (append (bl/static-errors (bg/Bound-body b) (between proof (begin-mark) (end-mark)) texts "" (bg/Bound-cases b)
+                           (list "fault" "direct" "masked" "control"))
+                         (caller-errors su proof)))))
+    (cond ((fx> (bg/print-errors (bg/Bound-name b) errs 0) 0) 1)
+          ((equal lean "") (fail "lean not found"))
+          (t (sh/with-temp-dir "app-bind-mutants" (lambda ((dir str)) -> i64 (run-judged su b proof lean jobs dir)))))))
+
+;; Entry point: one suite and one mode per run. Fails closed on missing tools.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (su (find-suite (suites) (bg/flag args "--suite")))
+         (jobs (let ((n (s/parse-pos-int (bg/flag args "--jobs")))) (if (null n) 4 n))) (asked (bg/flag args "--lean"))
+         (env (if (equal asked "") (or (sh/getenv "LEAN_BIN") "") asked)) (lean (if (equal env "") (or (sh/find-lean) "") env))
+         (modes (fx+ (if (member "--check" args) 1 0) (fx+ (if (member "--update" args) 1 0) (if (member "--mutants" args) 1 0)))))
+    (cond
+      ((or (null su) (not (fx= modes 1)))
+       (progn (print-err "usage: check-app-bind-extraction.aln --suite NAME (--check | --update | --mutants) [--jobs N] [--lean PATH]") 2))
+      ((not (and (sh/exec-p (sh/abs-path "build/alien")) (sh/exec-p (sh/abs-path "build/alien-lean"))))
+       (fail "build/alien or build/alien-lean not found"))
+      ((member "--mutants" args) (run-mutants su lean jobs))
+      (t (sh/with-temp-dir "app-bind" (lambda ((dir str)) -> i64 (check-fresh su (pairp (member "--update" args)) dir)))))))

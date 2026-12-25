@@ -259,6 +259,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - 8 cores: in-memory write 10.03 to 2.50 ms (peak RSS 453 to 270 MiB), LZ4 file read 20.06 to 15.18 ms (255 to 210 MiB).
   - 16 cores: in-memory write 6.28 to 2.06 ms (peak RSS 486 to 309 MiB), LZ4 file read 19.72 to 15.26 ms (260 to 216 MiB).
 
+- Proved 108 claims about decision rules of the [actor runtime libraries](acr.md), the web header check, the
+  [OpenTelemetry](otel.md) raw header check and the playground query guard, over code extracted from the shipped sources.
+  `make verify` plants 119 faults in those sources, and Lean refutes the claims for every one. Merging two registers with
+  equal values is 1.6x to 6x faster. Values that differ take longer: 8 to 12 ns when the first bytes differ, and
+  up to 1.3x as long after a long equal prefix.
+
 - Fixed the [AlienTouch](touch.md) Wasm engine build with Clang 17 and with Ubuntu 24.04's Clang 18. Its stack audit
   stopped with `changed linked recursion witness: conf_val` because it knew only the Clang 21 and 23 code shapes. The
   depth guards and measured stack are the same on all four compilers, and a mix of shapes still fails.

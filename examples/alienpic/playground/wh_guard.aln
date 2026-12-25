@@ -53,6 +53,13 @@
   ;; Conservative pre-execution memory/work byte budget for GROUP BY, DISTINCT, SetOp, Window, CTEs, and Sort (16 MiB).
   (def WH-MAX-MEM-BUDGET () -> i64 16777216)
 
+  ;; True iff used + rows * unit fits WH-MAX-MEM-BUDGET, for nonnegative estimates. Subtracts and divides instead of
+  ;; adding and multiplying, so no estimate can wrap past the cap. Proved over this code in
+  ;; bench/verify/playground/WhGuardBudgetProofs.lean.
+  (def- wh-budget-ok-p ((used i64) (rows i64) (unit i64)) -> bool
+    (and (fx<= used (WH-MAX-MEM-BUDGET))
+         (or (fx<= rows 0) (fx<= unit (fx/ (fx- (WH-MAX-MEM-BUDGET) used) rows)))))
+
   ;; Bottom-up conservative summary propagated across every DwPlan operator.
   (struct PlanSummary
     (rows i64)
@@ -275,9 +282,13 @@
   (def- append-list-rev ((xs (list aql/AqlSexp)) (acc (list aql/AqlSexp))) -> (list aql/AqlSexp)
     (if (null xs) acc (append-list-rev (cdr xs) (cons (car xs) acc))))
 
+  ;; Node count of a query, or an error above WH-MAX-AQL-NODES (proved exact in WhGuardBudgetProofs.lean).
+  (def- checked-node-count ((sx aql/AqlSexp)) -> (res/Result i64 str)
+    (count-sexp-nodes-wl (list sx) 0 (WH-MAX-AQL-NODES)))
+
   ;; Validate pre-optimization AlienQL S-expr AST complexity, join & CTE policy before dw-aql-bind-sexp runs.
   (def guard-aql-sexp ((sx aql/AqlSexp)) -> (res/Result bool str)
-    (match (count-sexp-nodes-wl (list sx) 0 (WH-MAX-AQL-NODES))
+    (match (checked-node-count sx)
       ((res/Err e) (res/Err e))
       ((res/Ok _)
        (match (guard-aql-sexp-rec sx (map) 0)
@@ -553,8 +564,8 @@
            (match (sort-str-bytes-loop oks 0 (pvec-len oks) in-max in-str 0)
              ((res/Err e) (res/Err e))
              ((res/Ok sb)
-              (let ((work (fx+ work-acc (fx* in-rows (fx+ pb (fx+ sb 64))))))
-                (if (fx> work (WH-MAX-MEM-BUDGET))
+              (let* ((unit (fx+ pb (fx+ sb 64))) (work (fx+ work-acc (fx* in-rows unit))))
+                (if (not (wh-budget-ok-p work-acc in-rows unit))
                   (res/Err (cat "wh_guard: PlanWindow cumulative memory/sort budget exceeded (" (str work) " B > 16 MiB)"))
                   (let ((needs-col
                           (match op
@@ -605,7 +616,7 @@
                (res/Err "wh_guard: at most 1 JOIN allowed across set-op branches"))
               ((fx> cc (WH-MAX-CTES))
                (res/Err "wh_guard: at most 4 CTEs allowed across set-op branches"))
-              ((fx> cb (WH-MAX-MEM-BUDGET))
+              ((not (wh-budget-ok-p (plansummary-cte-bytes ls) 1 (plansummary-cte-bytes rs)))
                (res/Err "wh_guard: cumulative CTE memory budget exceeded across set-op branches (> 16 MiB)"))
               ((fx> tot-r (WH-MAX-SCAN-ROWS))
                (res/Err (cat "wh_guard: PlanSetOp combined row bound " (str tot-r) " exceeds 66536 cap")))
@@ -617,9 +628,9 @@
                       (om (car pr))
                       (os (cdr pr))
                       (dedup (match op (dwp/SetUnionAll nil) (_ t)))
-                      (rb (all-slot-str-bytes om os 0 (pvec-len om) 0))
-                      (budget (fx* tot-r (fx+ rb 64))))
-                 (if (and dedup (fx> budget (WH-MAX-MEM-BUDGET)))
+                      (unit (fx+ (all-slot-str-bytes om os 0 (pvec-len om) 0) 64))
+                      (budget (fx* tot-r unit)))
+                 (if (and dedup (not (wh-budget-ok-p 0 tot-r unit)))
                    (res/Err (cat "wh_guard: PlanSetOp hash memory budget exceeded (" (str budget) " B > 16 MiB)"))
                    (let ((out-r
                            (match op
@@ -673,11 +684,12 @@
             (let* ((cm (plansummary-slot-str-max cs))
                    (cstr (plansummary-slot-is-str cs))
                    (crows (plansummary-rows cs))
-                   (mat-b (fx* crows (fx+ (all-slot-str-bytes cm cstr 0 (pvec-len cm) 0) 64))))
+                   (unit (fx+ (all-slot-str-bytes cm cstr 0 (pvec-len cm) 0) 64))
+                   (mat-b (fx* crows unit)))
               (cond
                 ((not (fx= (pvec-len cm) (pvec-len cns)))
                  (res/Err "wh_guard: CTE schema width mismatch"))
-                ((fx> (fx+ (plansummary-cte-bytes cs) mat-b) (WH-MAX-MEM-BUDGET))
+                ((not (wh-budget-ok-p (plansummary-cte-bytes cs) crows unit))
                  (res/Err (cat "wh_guard: CTE " nm " materialization budget exceeded (> 16 MiB)")))
                 (t
                  (let* ((cte-ref (make-plansummary crows cm cstr 0 0 0))
@@ -694,7 +706,7 @@
                            (res/Err "wh_guard: at most 1 JOIN allowed across CTE and body"))
                           ((fx> cc (WH-MAX-CTES))
                            (res/Err "wh_guard: at most 4 CTEs allowed globally across DwPlan"))
-                          ((fx> cb (WH-MAX-MEM-BUDGET))
+                          ((not (wh-budget-ok-p (fx+ mat-b (plansummary-cte-bytes cs)) 1 (plansummary-cte-bytes bs)))
                            (res/Err (cat "wh_guard: cumulative CTE memory budget exceeded (" (str cb) " B > 16 MiB)")))
                           (t
                            (res/Ok (make-plansummary (plansummary-rows bs) (plansummary-slot-str-max bs)
@@ -802,7 +814,7 @@
                   (res/Err "wh_guard: at most 1 JOIN allowed in DwPlan"))
                  ((fx> cc (WH-MAX-CTES))
                   (res/Err "wh_guard: at most 4 CTEs allowed across JOIN inputs"))
-                 ((fx> cb (WH-MAX-MEM-BUDGET))
+                 ((not (wh-budget-ok-p (plansummary-cte-bytes ls) 1 (plansummary-cte-bytes rs)))
                   (res/Err "wh_guard: cumulative CTE memory budget exceeded across JOIN inputs (> 16 MiB)"))
                  ((or (has ctes "users_dim") (has seen-lc "users_dim"))
                   (res/Err "wh_guard: users_dim cannot be shadowed by a CTE"))
@@ -814,10 +826,9 @@
                   (res/Err "wh_guard: right-hand JOIN key must resolve strictly to users_dim.user_id"))
                  ((fx> (plansummary-rows rs) (WH-MAX-DIM-ROWS))
                   (res/Err (cat "wh_guard: right-hand users_dim rows (" (str (plansummary-rows rs)) ") exceeds cap of 4096")))
-                 ((let* ((rbytes (summary-row-bytes-loop (plansummary-slot-str-max rs) (plansummary-slot-is-str rs)
-                                   0 (pvec-len (plansummary-slot-str-max rs)) 64))
-                         (rbudget (fx* (plansummary-rows rs) rbytes)))
-                    (fx> rbudget (WH-MAX-MEM-BUDGET)))
+                 ((not (wh-budget-ok-p 0 (plansummary-rows rs)
+                         (summary-row-bytes-loop (plansummary-slot-str-max rs) (plansummary-slot-is-str rs)
+                           0 (pvec-len (plansummary-slot-str-max rs)) 64)))
                   (res/Err "wh_guard: right-hand JOIN build memory budget exceeded (> 16 MiB)"))
                  (t
                   (let* ((full-om (pvec-concat (plansummary-slot-str-max ls) (plansummary-slot-str-max rs)
@@ -849,8 +860,8 @@
                 (match (group-key-bytes-loop gcols 0 ng in-m in-s 0)
                   ((res/Err e) (res/Err e))
                   ((res/Ok kbytes)
-                   (let ((budget (fx* in-rows (fx+ kbytes (fx* 64 na)))))
-                     (if (and (fx> ng 0) (fx> budget (WH-MAX-MEM-BUDGET)))
+                   (let* ((unit (fx+ kbytes (fx* 64 na))) (budget (fx* in-rows unit)))
+                     (if (and (fx> ng 0) (not (wh-budget-ok-p 0 in-rows unit)))
                        (res/Err (cat "wh_guard: GROUP BY memory budget exceeded (" (str budget) " B > 16 MiB)"))
                        (let* ((gm (pvec-select in-m gcols 0 ng (pvec-empty)))
                               (gs (pvec-select in-s gcols 0 ng (pvec-empty))))
@@ -869,7 +880,7 @@
             ((res/Err e) (res/Err e))
             ((res/Ok sb)
              (let ((work (fx* (plansummary-rows s0) sb)))
-               (if (fx> work (WH-MAX-MEM-BUDGET))
+               (if (not (wh-budget-ok-p 0 (plansummary-rows s0) sb))
                  (res/Err (cat "wh_guard: PlanSort string sort-work budget exceeded (" (str work) " B > 16 MiB)"))
                  (res/Ok s0))))))))
       ((dwp/PlanTopN inp keys lim _)
@@ -880,7 +891,7 @@
             ((res/Err e) (res/Err e))
             ((res/Ok sb)
              (let ((work (fx* (plansummary-rows s0) sb)))
-               (if (fx> work (WH-MAX-MEM-BUDGET))
+               (if (not (wh-budget-ok-p 0 (plansummary-rows s0) sb))
                  (res/Err (cat "wh_guard: PlanTopN string sort-work budget exceeded (" (str work) " B > 16 MiB)"))
                  (let ((r (if (and (fx>= lim 0) (fx< lim (plansummary-rows s0))) lim (plansummary-rows s0))))
                    (res/Ok (make-plansummary r (plansummary-slot-str-max s0) (plansummary-slot-is-str s0)
@@ -900,9 +911,9 @@
          ((res/Ok s0)
           (let* ((im (plansummary-slot-str-max s0))
                  (is (plansummary-slot-is-str s0))
-                 (rb (all-slot-str-bytes im is 0 (pvec-len im) 0))
-                 (budget (fx* (plansummary-rows s0) (fx+ rb 64))))
-            (if (fx> budget (WH-MAX-MEM-BUDGET))
+                 (unit (fx+ (all-slot-str-bytes im is 0 (pvec-len im) 0) 64))
+                 (budget (fx* (plansummary-rows s0) unit)))
+            (if (not (wh-budget-ok-p 0 (plansummary-rows s0) unit))
               (res/Err (cat "wh_guard: PlanDistinct memory budget exceeded (" (str budget) " B > 16 MiB)"))
               (res/Ok s0))))))
       ((dwp/PlanSetOp op lp rp) (guard-plan-setop tables ctes seen-lc op lp rp))

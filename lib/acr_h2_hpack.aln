@@ -12,6 +12,7 @@
     h2settingsvals-hdr-tbl h2settingsvals-init-win h2settingsvals-max-frame h2settingsvals-max-streams
     h2settingsvals-min-hdr-tbl h2settingsvals-peak-init-win
     acr-h2-preface read-u24-be read-u32-be read-u31-be parse-dec fx-min fx-max acr-h2-encode-frame
+    credit-over-p send-quota body-fits-p batch-room recv-over-p recv-credit recv-refill-p recv-win-next recv-owed-next
     validate-h2-frame acr-h2-frame-settings acr-h2-frame-settings-ack acr-h2-frame-ping acr-h2-frame-goaway
     acr-h2-frame-rst-stream acr-h2-frame-window-update strip-data-padding strip-headers-envelope
     parse-settings-loop parse-settings-for-role acr-h2-hpack-int-encode hpack-int-decode acr-h2-huffman-encode acr-h2-huffman-decode
@@ -159,6 +160,46 @@
   ;; Return the larger of two fixnums.
   (def fx-max ((a i64) (b i64)) -> i64
     (if (fx> a b) a b))
+
+  ;; True when crediting inc octets would push a flow-control window above 2^31 - 1 (RFC 9113 Section 6.9.1).
+  (def credit-over-p ((win i64) (inc i64)) -> bool
+    (fx> (fx+ win inc) 2147483647))
+
+  ;; DATA octets to send now: the least of both send windows, the frame limit, the rest of the body, and the
+  ;; batch room. A result of 0 or less means the stream is blocked.
+  (def send-quota ((conn-win i64) (stream-win i64) (max-frame i64) (rem i64) (room i64)) -> i64
+    (fx-min (fx-min conn-win stream-win) (fx-min (fx-min max-frame rem) room)))
+
+  ;; True when a whole body of blen octets fits one frame and both send windows.
+  (def body-fits-p ((blen i64) (conn-win i64) (stream-win i64) (max-frame i64)) -> bool
+    (and (fx<= blen conn-win) (fx<= blen stream-win) (fx<= blen max-frame)))
+
+  ;; Largest DATA payload for a batch holding `used` of cap octets: fill it when the body ends there or at least
+  ;; 1 KiB is left, otherwise size a fresh batch. Leaves 9 octets of cap for the frame header, except that the result is
+  ;; at least 1 when cap is 9 or less.
+  (def batch-room ((used i64) (cap i64) (rem i64)) -> i64
+    (let ((fill (fx- (fx- cap used) 9)))
+      (cond
+        ((and (fx> fill 0) (or (fx>= fill rem) (fx>= fill 1024))) fill)
+        ((fx> cap 9) (fx- cap 9))
+        (t 1))))
+
+  ;; True when a DATA frame of flen octets, padding included, exceeds the receive window.
+  (def recv-over-p ((flen i64) (win i64)) -> bool (fx> flen win))
+
+  ;; Octets received since the last WINDOW_UPDATE, counting this frame. This is also the increment to send.
+  (def recv-credit ((consumed i64) (flen i64)) -> i64 (fx+ consumed flen))
+
+  ;; True when enough octets were consumed to be worth a WINDOW_UPDATE.
+  (def recv-refill-p ((credit i64)) -> bool (fx>= credit 16384))
+
+  ;; Receive window after a frame of flen octets, given back credit octets when refill is set.
+  (def recv-win-next ((win i64) (flen i64) (credit i64) (refill bool)) -> i64
+    (if refill (fx+ (fx- win flen) credit) (fx- win flen)))
+
+  ;; Octets still owed to the peer after the frame.
+  (def recv-owed-next ((credit i64) (refill bool)) -> i64
+    (if refill 0 credit))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. RFC 9113 Binary Framing Layer & Protocol Validation

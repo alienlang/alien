@@ -275,6 +275,17 @@
           (sup-prune-ts (cdr ts-list) now window-ns (cons t0 acc))
           (reverse acc)))))
 
+  ;; True when the restarts inside the window, this one included, exceed the allowed number.
+  (def- sup-give-up-p ((recent-count i64) (max-restarts i64)) -> bool
+    (fx> recent-count max-restarts))
+
+  ;; Restart window in nanoseconds: max-seconds held to [1, 10^9] so the product stays below 2^60.
+  (def- sup-window-ns ((max-seconds i64)) -> i64
+    (cond
+      ((fx< max-seconds 1) 1000000000)
+      ((fx> max-seconds 1000000000) 1000000000000000000)
+      (t (fx* max-seconds 1000000000))))
+
   ;; Narrow a caller-supplied strategy symbol into SupStrategy, aborting on unsupported strategy names.
   (def- sup-check-strategy ((strategy sym)) -> SupStrategy
     (case strategy
@@ -369,7 +380,7 @@
                                   (recent (cons now (sup-prune-ts restart-ts now window-ns nil)))
                                   (recent-count (len recent)))
                              (cond
-                               ((fx> recent-count max-restarts)
+                               ((sup-give-up-p recent-count max-restarts)
                                 (progn
                                   (sup-kill-all (sup-rev-append suffix prefix-rev))
                                   (sup-send-notice parent 'sup-max-restarts cid child-pid (fx- recent-count 1))
@@ -405,11 +416,7 @@
   (def- (sup-entry i r !e) ((parent (pid SupNotice)) (strategy SupStrategy) (child-specs (list (ChildSpec i r !e)))
                             (max-restarts SupRestarts) (max-seconds SupWindow)) -> sym (!io !actors !e)
     (trap-exit t)
-    (let* ((win-sec (cond
-                      ((fx< max-seconds 1) 1)
-                      ((fx> max-seconds 1000000000) 1000000000)
-                      (t max-seconds)))
-           (window-ns (fx* win-sec 1000000000))
+    (let* ((window-ns (sup-window-ns max-seconds))
            (children (sup-spawn-all child-specs nil)))
       (sup-send-notice parent 'sup-ready (self) (sup-child-summary children nil))
       (sup-loop parent strategy children nil max-restarts window-ns)))

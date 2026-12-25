@@ -575,6 +575,55 @@
       (list "bench/verify/interlock/EmbeddedKitProofs.lean")
       "make crypto-extract")))
 
+;; Modules and pinned callers that the gates for bound proofs share.
+(def- bind-gate-paths () -> (list str)
+  (list "bench/verify/app_bind/bind_lint.aln" "bench/verify/app_bind/bind_gate.aln"
+        "bench/verify/app_bind/live_callers.aln" "bench/verify/app_bind/live_callers.sexp"))
+
+;; Proofs bound to decisions of shipped code: eight ACR protocols and three application guards. The watched files include
+;; every module whose use of an extracted root live_callers.sexp pins.
+(def- manifest-bound-code () -> (list CheckEntry)
+  (list
+    (script-entry "acr-protocols" "bench/verify/app_bind/check-acr-extraction.aln" (list "--check")
+      (list "bench/verify/acr/AcrRaftExtracted.lean" "bench/verify/acr/AcrH2FlowExtracted.lean"
+            "bench/verify/acr/AcrQuicRulesExtracted.lean" "bench/verify/acr/AcrCrdtExtracted.lean"
+            "bench/verify/acr/AcrSupervisorExtracted.lean" "bench/verify/acr/AcrSessionExtracted.lean"
+            "bench/verify/acr/AcrHttpLineExtracted.lean" "bench/verify/acr/AcrH3FrameExtracted.lean")
+      (append (bind-gate-paths)
+        (list "lib/acr_crdt.aln" "lib/acr_grpc.aln" "lib/acr_grpc_stream.aln" "lib/acr_h2.aln" "lib/acr_h2_conn.aln"
+              "lib/acr_h2_hpack.aln" "lib/acr_h3.aln" "lib/acr_http.aln" "lib/acr_http_client.aln"
+              "lib/acr_http_parse.aln" "lib/acr_http_pool.aln" "lib/acr_otp.aln" "lib/acr_quic.aln"
+              "lib/acr_quic_cc.aln" "lib/acr_quic_crypto.aln" "lib/acr_quic_tx.aln" "lib/acr_quic_wire.aln"
+              "lib/acr_raft.aln" "lib/acr_raft_store.aln" "lib/acr_raft_wire.aln" "lib/acr_session.aln"
+              "lib/acr_supervisor.aln" "lib/acr_swim.aln" "lib/acr_tls_msg.aln" "lib/acr_ws_wire.aln"
+              "lib/web/proto.aln" "bench/verify/acr/acr_roots.txt"))
+      (list "bench/verify/acr/AcrRaftProof.lean" "bench/verify/acr/AcrH2FlowProof.lean"
+            "bench/verify/acr/AcrQuicRulesProof.lean" "bench/verify/acr/AcrCrdtProof.lean"
+            "bench/verify/acr/AcrSupervisorProof.lean" "bench/verify/acr/AcrSessionProof.lean"
+            "bench/verify/acr/AcrHttpLineProof.lean" "bench/verify/acr/AcrH3FrameProof.lean")
+      "./bench/verify/app_bind/check-acr-extraction.aln --update")
+    (script-entry "app-bind-web-header" "bench/verify/app_bind/check-app-bind-extraction.aln" (list "--suite" "web-header" "--check")
+      (list "bench/verify/web/WebHeaderGuardProofs.lean")
+      (append (bind-gate-paths) (list "lib/web/types.aln" "lib/mvc/mail.aln" "lib/mvc/storage_core.aln"
+                                      "lib/mvc/telemetry_core.aln" "lib/web/cache_http.aln"
+                                      "lib/web/client_core.aln" "lib/web/h1.aln" "lib/web/h3_server.aln"
+                                      "lib/web/mw.aln" "lib/web/otel.aln" "lib/web/proxy.aln"
+                                      "lib/web/static_bundle.aln" "lib/web/upload.aln" "lib/web/webhook.aln"
+                                      "lib/web/ws.aln" "lib/acr_h2_conn.aln" "lib/acr_h3.aln"
+                                      "lib/dw/server_wire.aln"))
+      (list "bench/verify/web/WebHeaderGuardProofs.lean")
+      "./bench/verify/app_bind/check-app-bind-extraction.aln --suite web-header --update")
+    (script-entry "app-bind-otel-raw" "bench/verify/app_bind/check-app-bind-extraction.aln" (list "--suite" "otel-raw" "--check")
+      (list "bench/verify/otel/OtelRawGuardProofs.lean")
+      (append (bind-gate-paths) (list "lib/otel/raw_guard.aln" "lib/otel/proto_wire.aln"))
+      (list "bench/verify/otel/OtelRawGuardProofs.lean")
+      "./bench/verify/app_bind/check-app-bind-extraction.aln --suite otel-raw --update")
+    (script-entry "app-bind-playground-guard" "bench/verify/app_bind/check-app-bind-extraction.aln" (list "--suite" "playground-guard" "--check")
+      (list "bench/verify/playground/WhGuardBudgetProofs.lean")
+      (append (bind-gate-paths) (list "examples/alienpic/playground/wh_guard.aln"))
+      (list "bench/verify/playground/WhGuardBudgetProofs.lean")
+      "./bench/verify/app_bind/check-app-bind-extraction.aln --suite playground-guard --update")))
+
 ;; True when p is either the nested or flat AlienNet freestanding module path.
 (def- os-net-fs-dual-path-p ((p str)) -> bool
   (or (equal p "lib/os/net_freestanding.aln")
@@ -830,7 +879,7 @@
   (append (manifest-core-and-crypto)
     (append (manifest-codecs-and-wire)
       (append (manifest-formats)
-        (append (manifest-domains)
+        (append (append (manifest-domains) (manifest-bound-code))
           (append (manifest-alien-s-and-os-extract)
             (append (manifest-os-core-and-ui) (manifest-os-net-and-vault))))))))
 
@@ -2005,11 +2054,12 @@
       (sh/path-join scripts-root "tools/scripts/check-lean-extraction.aln")
       p)))
 
-;; Build script argv, appending --root and --scripts-root for gen-w{7,8}-vectors.aln so --root overrides ALIEN_ROOT.
+;; Build script argv with the proof helpers of the trusted bench/verify importable, appending --root and --scripts-root
+;; for gen-w{7,8}-vectors.aln so --root overrides ALIEN_ROOT.
 (def- build-script-argv ((runner str) (lib-dir str) (scripts-root str) (root str)
                          (script-rel str) (script-args (list str)) (trusted-mode bool)) -> (list str) !fs-ro
   (let* ((script-abs (suite-script-path scripts-root script-rel))
-         (base (append (list runner "--lib-dir" lib-dir script-abs) script-args)))
+         (base (append (list runner "--lib-dir" lib-dir "--lib-dir" (sh/path-join scripts-root "bench/verify") script-abs) script-args)))
     (if (or (equal script-rel (runner-rel))
             (equal script-rel "tools/scripts/gen-w7-vectors.aln")
             (equal script-rel "tools/scripts/gen-w8-vectors.aln"))

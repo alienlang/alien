@@ -525,7 +525,7 @@
   (def stream-wins-overflow-p ((swins (map i64 i64)) (ks (list i64))) -> bool
     (cond
       ((null ks) nil)
-      ((and (has swins (car ks)) (fx> (get swins (car ks)) 2147483647)) t)
+      ((and (has swins (car ks)) (credit-over-p (get swins (car ks)) 0)) t)
       (t (stream-wins-overflow-p swins (cdr ks)))))
 
   ;; Reply to an optional shutdown waiter.
@@ -578,9 +578,7 @@
   ;; least 1 KiB of room is left (so a TLS record is never split into a full record plus a 9-byte tail),
   ;; otherwise size a fresh cap-sized frame that flushes the batch first.
   (def outbuf-data-limit ((ob H2OutBuf) (cap i64) (rem i64)) -> i64
-    (let* ((fresh (if (fx> cap 9) (fx- cap 9) 1))
-           (fill (fx- (fx- cap (h2outbuf-bytes ob)) 9)))
-      (if (and (fx> fill 0) (or (fx>= fill rem) (fx>= fill 1024))) fill fresh)))
+    (batch-room (h2outbuf-bytes ob) cap rem))
 
   ;; Return t when nothing is buffered and no event awaits a flush.
   (def outbuf-idle-p ((ob H2OutBuf)) -> bool

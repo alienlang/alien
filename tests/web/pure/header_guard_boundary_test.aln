@@ -1,0 +1,116 @@
+;;; tests/web/pure/header_guard_boundary_test.aln -- Response header value admission through its real callers.
+;;; Companion of bench/verify/web/WebHeaderGuardProofs.lean, which proves the rule over the extracted
+;;; web.types/valid-header-val-p. direct-main checks that function, and caller-main the callers that rely on it:
+;;;   web.types/validate-resp-headers (HTTP/2, proxy and cache responses) and web.h3_server/h3-finalize-resp.
+;;; h3-finalize-resp also refuses a leading or trailing space or HTAB. Its fast path for two fixed Content-Type
+;;; headers copies no caller bytes and is not driven here.
+;;; The HTTP/1.1 serializer keeps its own word-at-a-time scanner, which the proof does not cover, so main also
+;;; compares every byte value at every offset of a 24-byte value through web-serialize-h1-response.
+;;;   build/alien --lib-dir lib --strict-types --caps none -O2 --file tests/web/pure/header_guard_boundary_test.aln --run main
+(import result :as res)
+(import web.types :as wt)
+(import web.h1 :as h1)
+(import web.h3_server :as h3s)
+(import acr_h3 :as h3)
+(import web_unit_helpers :only (chk repeat-into))
+
+;; Independent statement of the rule: everything except C0 controls other than HTAB, and DEL.
+(def- allowed-p ((b i64)) -> bool
+  (cond ((fx= b 127) nil) ((fx= b 9) t) (t (not (fx< b 32)))))
+
+;; A value of n 'a' bytes with byte b at offset i.
+(def- value-with ((b i64) (i i64) (n i64)) -> str
+  (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 64) (repeat-into "a" i (strbuf-new 64))))
+         ((s1 !strbuf) (strbuf-push-byte! s0 b)))
+    (strbuf-to-str (strbuf-push-str! s1 (repeat-into "a" (fx- (fx- n i) 1) (strbuf-new 64))))))
+
+;; A plain response carrying v in one extra header.
+(def- resp-of ((v str)) -> wt/WebResp
+  (wt/resp-with-header (wt/resp-text 200 "ok") "x-probe" v))
+
+;; True when the shared response validator accepts v.
+(def- validator-ok-p ((v str)) -> bool
+  (res/ok-p (wt/validate-resp-headers (resp-of v))))
+
+;; True when the HTTP/1.1 serializer emits v, and only as one intact header line.
+(def- h1-ok-p ((v str)) -> bool
+  (match (h1/web-serialize-h1-response (resp-of v) nil t)
+    ((res/Err _) nil)
+    ((res/Ok wire) (or (fx>= (string-find wire (cat "\r\nx-probe: " v "\r\n") 0) 0)
+                       (error "FAIL: header guard: accepted value is not on the wire intact")))))
+
+;; True when the HTTP/3 response mapping emits v intact. It answers 500 instead of a value that it refuses.
+(def- h3-ok-p ((v str)) -> bool
+  (let ((r (h3s/h3-finalize-resp (resp-of v) "")))
+    (cond ((fx= (h3/h3response-status r) 500) nil)
+          ((carries-p (h3/h3response-headers r) v) t)
+          (t (error "FAIL: header guard: accepted value is not in the HTTP/3 fields intact")))))
+
+;; True when the field list holds the probe header with value v.
+(def- carries-p ((hs (list (pair str str))) (v str)) -> bool
+  (and (not (null hs)) (or (and (equal (car (car hs)) "x-probe") (equal (cdr (car hs)) v)) (carries-p (cdr hs) v))))
+
+;; True for a value that starts or ends with a space or HTAB. HTTP/3 forbids those (RFC 9114 Section 10.3).
+(def- edge-space-p ((v str)) -> bool
+  (let ((n (len v)))
+    (and (fx> n 0) (or (member (byte v 0) (list 9 32)) (member (byte v (fx- n 1)) (list 9 32))) t)))
+
+;; Compare the entry points of one part with want for one value: the proved function itself, the callers that
+;; rely on it, and the HTTP/1.1 serializer with its own scanner.
+(def- agree ((part sym) (label str) (v str) (want bool)) -> i64
+  (case part
+    ((direct)
+     (chk (cat "header guard: valid-header-val-p " label) (eq (wt/valid-header-val-p v) want)) 1)
+    ((caller)
+     (chk (cat "header guard: validate-resp-headers " label) (eq (validator-ok-p v) want))
+     (chk (cat "header guard: h3-finalize-resp " label) (eq (h3-ok-p v) (and want (not (edge-space-p v))))) 2)
+    (else
+     (chk (cat "header guard: web-serialize-h1-response " label) (eq (h1-ok-p v) want)) 1)))
+
+;; Every byte value at offset i of an n-byte value.
+(def- bytes-at ((part sym) (b i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx> b 255)
+    acc
+    (bytes-at part (fx+ b 1) i n
+      (fx+ acc (agree part (cat "byte " (str b) " offset " (str i) " of " (str n)) (value-with b i n) (allowed-p b))))))
+
+;; Every offset of an n-byte value, so each lane and tail of a word scanner sees every byte.
+(def- offsets ((part sym) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (offsets part (fx+ i 1) n (bytes-at part 0 i n acc))))
+
+;; Length edges: 8192 is the last accepted length, for clean values and for a bad final byte.
+(def- lengths ((part sym)) -> i64
+  (fx+ (agree part "empty" "" t)
+    (fx+ (agree part "8191 bytes" (repeat-into "a" 8191 (strbuf-new 8192)) t)
+      (fx+ (agree part "8192 bytes" (repeat-into "a" 8192 (strbuf-new 8192)) t)
+        (fx+ (agree part "8193 bytes" (repeat-into "a" 8193 (strbuf-new 8200)) nil)
+          (agree part "8192 bytes ending in LF" (value-with 10 8191 8192) nil))))))
+
+;; Response splitting payloads never reach the wire.
+(def- splitting ((part sym)) -> i64
+  (fx+ (agree part "CRLF split" "ok\r\nset-cookie: sid=1" nil)
+    (fx+ (agree part "bare LF split" "ok\nset-cookie: sid=1" nil)
+      (agree part "bare CR split" "ok\rset-cookie: sid=1" nil))))
+
+;; Every check of one part.
+(def- run-part ((part sym)) -> i64
+  (fx+ (offsets part 0 24 0) (fx+ (offsets part 0 1 0) (fx+ (lengths part) (splitting part)))))
+
+;; Run one part and check its exact number of comparisons.
+(def- report ((part sym) (want i64)) -> str
+  (let ((n (run-part part)))
+    (progn
+      (chk "header guard: comparison count" (fx= n want))
+      (cat "PASS header_guard_boundary_test " (str part) " " (str n) " comparisons"))))
+
+;; The proved function alone. A fault that only this entry point sees reaches no caller.
+(def direct-main () -> str (report 'direct 6408))
+;; Only the callers that rely on the proved function.
+(def caller-main () -> str (report 'caller 12816))
+
+;; Entry point: throws on the first disagreement and checks the exact number of comparisons.
+(def main () -> str
+  (let ((n (fx+ (run-part 'direct) (fx+ (run-part 'caller) (run-part 'h1)))))
+    (progn
+      (chk "header guard: comparison count" (fx= n 25632))
+      (cat "PASS header_guard_boundary_test " (str n) " comparisons"))))

@@ -53,6 +53,7 @@
   (import json_scan :as scan)
   (import data.protobuf_wire :as pw)
   (import otel.context :as ctx)
+  (import otel.raw_guard :as rg)
 
   ;; Fixed OTEL_RAW_V1 header byte length.
   (def OTEL-RAW-HDR-LEN () -> i64 80)
@@ -519,12 +520,9 @@
                (tflags (fxand fl 255))
                (has-rem (fxand (fxshr fl 8) 1))
                (is-rem (fxand (fxshr fl 9) 1))
-               (r-mid (fxand (fxshr fl 10) 63))
                (skind (fxand (fxshr fl 16) 7))
                (scode (fxand (fxshr fl 19) 3))
-               (r-hi1 (fxand (fxshr fl 21) 7))
                (icnt (fxand (fxshr fl 24) 7))
-               (r-hi2 (fxand (fxshr fl 27) 31))
                (dattrs (bytes-u16-at raw 56))
                (devs (bytes-u16-at raw 58))
                (dlks (bytes-u16-at raw 60))
@@ -534,11 +532,7 @@
                (dlen (bytes-u32-at raw 72))
                (rsv (bytes-u32-at raw 76)))
           (cond
-            ((or (not (fx= r-mid 0)) (not (fx= r-hi1 0)) (not (fx= r-hi2 0)) (not (fx= rsv 0))) (raw-err))
-            ((and (fx= is-rem 1) (fx= has-rem 0)) (raw-err))
-            ((or (fx> skind 5) (fx> scode 2) (fx> icnt 4)) (raw-err))
-            ((or (fx> nlen 1024) (fx> ilen 2048) (fx> dlen 16384)) (raw-err))
-            ((not (fx= (fx+ 80 (fx+ nlen (fx+ ilen dlen))) n)) (raw-err))
+            ((not (rg/raw-hdr-ok-p fl rsv nlen ilen dlen n)) (raw-err))
             ((all-zero-bytes-p raw 8 24) (raw-err))
             ((all-zero-bytes-p raw 24 32) (raw-err))
             (t

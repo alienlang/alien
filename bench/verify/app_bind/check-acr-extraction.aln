@@ -1,0 +1,298 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; bench/verify/app_bind/check-acr-extraction.aln -- Extraction and fault gate for the bound ACR proofs in bench/verify/acr/
+;;;   --check            compare each checked-in extraction with a fresh one and check its live callers (the default)
+;;;   --update           rewrite the checked-in extractions
+;;;   --mutants [NAME]   plant every fault of acr_mutants.sexp, or of one suite
+;;;   options: --jobs N (default 4), --lean PATH
+;;; acr_roots.txt holds one `Module|Output|Source|Roots` line per suite and is the only root list. A source written
+;;; `path#a b c` means just those declarations of that module, for modules whose imports the extractor cannot parse. The
+;;; declarations are cut out of the expansion of the whole module, each must occur exactly once, and they may not use
+;;; anything else that the module declares.
+;;; bind_gate.aln decides what counts as a kill, and live_callers.aln that production uses the extracted roots. Every
+;;; public theorem needs a kill, or the gate fails. Run from the repository root.
+(import sh :as sh)
+(import str :as s)
+(import bind_lint :as bl)
+(import bind_gate :as bg)
+(import live_callers :as lc)
+
+;; One extracted module: name, checked-in path, shipped source, roots.
+(struct Suite (module str) (out str) (source str) (roots str))
+
+;; Repository-relative directory of the suite files.
+(def- acr-dir () -> str "bench/verify/acr/")
+
+;; Reviewed outputs, in table order. Dropping a suite from acr_roots.txt fails the gate instead of shrinking it.
+(def- expected-outputs () -> (list str)
+  (list "bench/verify/acr/AcrRaftExtracted.lean" "bench/verify/acr/AcrH2FlowExtracted.lean"
+        "bench/verify/acr/AcrQuicRulesExtracted.lean" "bench/verify/acr/AcrCrdtExtracted.lean"
+        "bench/verify/acr/AcrSupervisorExtracted.lean" "bench/verify/acr/AcrSessionExtracted.lean"
+        "bench/verify/acr/AcrHttpLineExtracted.lean" "bench/verify/acr/AcrH3FrameExtracted.lean"))
+
+;; Module name of the handwritten proofs over an extracted module.
+(def- proof-module ((su Suite)) -> str (s/replace-all (Suite-module su) "Extracted" "Proof"))
+;; Text of the handwritten proofs, or "" when the file is missing.
+(def- proof-text ((su Suite)) -> str (!fs-ro !try) (sh/read-file-or (cat (acr-dir) (proof-module su) ".lean") ""))
+
+;; Parse the root table, dropping blank lines. Any other malformed line leaves out a suite, which the output list catches.
+(def- parse-suites ((lines (list str)) (acc (list Suite))) -> (list Suite)
+  (if (null lines) (reverse acc)
+    (let ((f (s/split-str (s/trim (car lines)) "|")))
+      (parse-suites (cdr lines)
+        (if (fx= (len f) 4) (cons (make-Suite (nth 0 f) (nth 1 f) (nth 2 f) (nth 3 f)) acc) acc)))))
+;; Checked-in paths of the parsed suites.
+(def- suite-outputs ((sus (list Suite)) (acc (list str))) -> (list str)
+  (if (null sus) (reverse acc) (suite-outputs (cdr sus) (cons (Suite-out (car sus)) acc))))
+
+;; ---- Extraction ----
+
+;; Run one command and return "" on success or its status and output on failure.
+(def- run-or-error ((argv (list str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (fx= (at r 0) 0) "" (cat "rc=" (str (at r 0)) ": " (s/trunc (s/trim (cat (at r 1) (at r 2))) 600 "...")))))
+
+;; Path of a source field.
+(def- source-path ((su Suite)) -> str (nth 0 (s/split-str (Suite-source su) "#")))
+;; Declaration names of a source field, or nil for a whole module.
+(def- source-decls ((su Suite)) -> (list str)
+  (let ((f (s/split-str (Suite-source su) "#"))) (if (null (cdr f)) nil (s/split-ws (nth 1 f)))))
+
+;; Name a declaration form introduces, or "" for any other form.
+(def- decl-name ((f any)) -> str
+  (if (and (pairp f) (pairp (cdr f)) (member (str (car f)) (list "def" "def-" "defun" "defun-local" "struct" "data" "type")))
+    (let ((n (car (cdr f)))) (if (pairp n) (str (car n)) (str n)))
+    ""))
+;; Name without the prefix of its module.
+(def- short-name ((nm str) (home str)) -> str (if (s/starts-with nm home) (sub nm (len home) (len nm)) nm))
+;; Names that the forms of an expanded module declare, without its prefix.
+(def- declared ((body any) (home str) (acc (map str bool))) -> (map str bool)
+  (if (not (pairp body)) acc
+    (declared (cdr body) home (let ((nm (decl-name (car body)))) (if (equal nm "") acc (put acc (short-name nm home) t))))))
+;; Body of the first (module ...) form, or nil.
+(def- module-body ((forms any)) -> any
+  (cond ((null forms) nil)
+        ((and (pairp (car forms)) (equal (str (car (car forms))) "module")) (cdr (cdr (car forms))))
+        (t (module-body (cdr forms)))))
+
+;; Copy of an expanded form in which the wanted names lose the prefix of their module. The expansion has already resolved
+;; every name, so what remains with a prefix, or is another declaration of the module, belongs to code outside the slice.
+(def- unprefix ((x any) (home str) (want (map str bool))) -> any
+  (cond ((pairp x) (cons (unprefix (car x) home want) (unprefix (cdr x) home want)))
+        ((and (symbolp x) (not (null x)) (s/starts-with (str x) home) (has want (short-name (str x) home)))
+         (car (parse-lisp (short-name (str x) home))))
+        (t x)))
+;; First name in an unprefixed form that comes from outside the slice, or "".
+(def- outside ((x any) (want (map str bool)) (all (map str bool))) -> str
+  (cond ((pairp x) (let ((a (outside (car x) want all))) (if (equal a "") (outside (cdr x) want all) a)))
+        ((or (null x) (not (symbolp x))) "")
+        (t (let* ((nm (str x)) (k (s/last-index-of nm "/")))
+             (if (or (and (fx> k 0) (fx< k (fx- (len nm) 1))) (and (has all nm) (not (has want nm)))) nm "")))))
+
+;; Texts of the wanted declarations in source order, with the names found. Returns #(names text outside-name).
+(def- slice-body ((body any) (home str) (want (map str bool)) (all (map str bool)) (found (list str)) (acc (list str)) (bad str))
+    -> (tuple (list str) str str)
+  (if (null body) (vec found (string-join (reverse acc) "") bad)
+    (let ((nm (short-name (decl-name (car body)) home)))
+      (if (not (has want nm)) (slice-body (cdr body) home want all found acc bad)
+        (let ((f (unprefix (car body) home want)))
+          (slice-body (cdr body) home want all (cons nm found) (cons (cat (format-sexp f) "\n") acc) (if (equal bad "") (outside f want all) bad)))))))
+
+;; Names of a list as a set.
+(def- name-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null xs) acc (name-set (cdr xs) (put acc (car xs) t))))
+
+;; Cut the declarations of a sliced suite out of the expansion of its whole module, so that they mean what they mean there:
+;; a macro or a function of the module that changes a definition changes the slice too. Writes them to out and returns "",
+;; or an error unless each occurs exactly once and they need nothing else of the module.
+(def- slice-full ((su Suite) (full str) (out str)) -> str (!fs !try)
+  (let* ((forms (parse-lisp (read-file full))) (in-module (module-body forms)) (body (if (null in-module) forms in-module))
+         (file (sh/basename (source-path su))) (home (cat (sub file 0 (fx- (len file) 4)) "/")) (names (source-decls su))
+         (r (slice-body body home (name-set names (map)) (declared body home (map)) nil nil "")))
+    (cond ((not (equal (s/sort-strings (at r 0)) (s/sort-strings names)))
+           (cat "declarations of " file " are missing or defined twice: found " (string-join (s/sort-strings (at r 0)) " ")))
+          ((not (equal (at r 2) "")) (cat "the declarations taken from " file " also use " (at r 2)))
+          (t (progn (write-file out (at r 1)) "")))))
+
+;; Expand a source with its imports into out. Returns "", or an error, also when a module defines a name twice.
+(def- expand ((src str) (out str)) -> str (!fs !exec !try)
+  (let* ((e (run-or-error (list (sh/abs-path "build/alien") "--expand-macros" "--no-macro-cache" "--file" src "--lib-dir" "lib" "--out" out)))
+         (dups (if (equal e "") (lc/duplicate-defs (parse-lisp (read-file out))) nil)))
+    (cond ((not (equal e "")) (cat "source: " e))
+          ((pairp dups) (cat "defined twice: " (string-join dups " ")))
+          (t ""))))
+
+;; Expand src with its imports, and extract the suite's roots from the expansion into out. Returns "" or an error.
+(def- extract ((su Suite) (src str) (out str)) -> str (!fs !exec !try)
+  (let* ((full (cat out ".expanded.aln")) (sliced (cat out ".slice.aln")) (cut (pairp (source-decls su))) (e0 (expand src full))
+         (e1 (if (and (equal e0 "") cut) (slice-full su full sliced) e0)))
+    (if (not (equal e1 "")) e1
+      (let ((e (run-or-error (list (sh/abs-path "build/alien-lean") "--file" (if cut sliced full) "--roots" (Suite-roots su)
+                                   "--module" (Suite-module su) "--import-prelude" "--typed" "--out" out))))
+        (if (equal e "") "" (cat "alien-lean " e))))))
+
+;; Extract the shipped source into a directory and require the checked-in text.
+(def- extract-clean ((su Suite) (dir str)) -> str (!fs !exec !try)
+  (let* ((out (sh/path-join dir (cat (Suite-module su) ".lean"))) (e (extract su (source-path su) out)))
+    (cond ((not (equal e "")) e)
+          ((equal (sh/read-file-or out "") (sh/read-file-or (Suite-out su) "-")) "")
+          (t (cat (Suite-out su) " differs from a fresh extraction (rerun with --update)")))))
+
+;; Put the shipped source and the edited file into the case directory, where module lookup finds them before lib/, and
+;; extract them. Returns "" or an error.
+(def- extract-edited ((su Suite) (c bl/Case) (dir str)) -> str (!fs !exec !try)
+  (let* ((src (sh/read-file-or (bl/Case-file c) "")) (parts (s/split-str src (bl/Case-needle c)))
+         (main (sh/path-join dir (sh/basename (source-path su)))))
+    (if (not (fx= (len parts) 2)) (cat "the anchor occurs " (str (fx- (len parts) 1)) " times in " (bl/Case-file c))
+      (progn
+        (write-file main (read-file (source-path su)))
+        (write-file (sh/path-join dir (sh/basename (bl/Case-file c))) (string-join parts (bl/Case-repl c)))
+        (extract su main (sh/path-join dir (cat (Suite-module su) ".lean")))))))
+
+;; ---- Freshness and callers ----
+
+;; Modules of the roots of all suites.
+(def- all-modules ((sus (list Suite)) (acc (list str))) -> (list str)
+  (if (null sus) acc (all-modules (cdr sus) (lc/root-modules (s/split-str (Suite-roots (car sus)) ",") (source-path (car sus)) acc))))
+;; Production files that may use a root of any suite.
+(def- index-all ((sus (list Suite)) (callers any)) -> lc/Index (!fs-ro !exec !try) (lc/index-production (all-modules sus nil) callers))
+
+;; Compare or rewrite every checked-in extraction, and check the live callers of its roots. Returns the failures.
+(def- check-suites ((sus (list Suite)) (dir str) (update bool) (idx lc/Index) (callers any) (fails i64)) -> i64 (!io !fs !exec !try)
+  (if (null sus) fails
+    (let* ((su (car sus)) (tmp (sh/path-join dir (cat (Suite-module su) ".lean"))) (e (extract su (source-path su) tmp))
+           (fresh (if (equal e "") (sh/read-file-or tmp "") "")) (ok (and (not (equal fresh "")) (equal fresh (sh/read-file-or (Suite-out su) ""))))
+           (wrote (and update (not ok) (not (equal fresh "")) (sh/write-atomic (Suite-out su) fresh 420)))
+           (bad (bg/print-errors (Suite-module su)
+                  (lc/caller-errors idx callers (Suite-module su) (source-path su) (s/split-str (Suite-roots su) ",") (proof-text su)) 0)))
+      (cond (ok (print (cat "[PASS] " (Suite-module su) " is byte-identical to a fresh extraction of " (source-path su))))
+            (wrote (print (cat "Updated " (Suite-out su))))
+            (t (print-err (cat "[FAIL] " (Suite-out su) " differs from a fresh extraction (rerun with --update) " e))))
+      (if (fx= bad 0) (print (cat "[PASS] " (Suite-module su) " roots are used by their pinned callers, and production has no others")) nil)
+      (check-suites (cdr sus) dir update idx callers (fx+ fails (fx+ bad (if (or ok wrote) 0 1)))))))
+
+;; ---- Faults ----
+
+;; Read `(theorem refutation)` rows, or nil when one is malformed. A plain refutation is a term over `h`, whose type
+;; `decide` refutes. One that starts with `!` is a tactic block.
+(def- read-refutes ((xs any) (acc (list (pair str str)))) -> (list (pair str str))
+  (cond ((null xs) (reverse acc))
+        ((and (pairp xs) (pairp (car xs)) (fx= (len (car xs)) 2) (stringp (nth 0 (car xs))) (stringp (nth 1 (car xs))))
+         (let ((w (nth 1 (car xs))))
+           (read-refutes (cdr xs)
+             (cons (cons (nth 0 (car xs)) (if (s/starts-with w "!") (sub w 1 (len w)) (cat "exact absurd (" w ") (by decide)"))) acc))))
+        (t nil)))
+
+;; Read `(definition tactics)` pairs, or nil when one is malformed.
+(def- read-pairs ((xs any) (acc (list (pair str str)))) -> (list (pair str str))
+  (cond ((null xs) (reverse acc))
+        ((and (pairp xs) (pairp (car xs)) (fx= (len (car xs)) 2) (stringp (nth 0 (car xs))) (stringp (nth 1 (car xs))))
+         (read-pairs (cdr xs) (cons (cons (nth 0 (car xs)) (nth 1 (car xs))) acc)))
+        (t nil)))
+
+;; Read `(id file anchor replacement (theorem refutation) ...)` rows. A control starts with `control`, and its fifth element
+;; is `(same (definition tactics) ...)`. A row that cannot be read becomes a case without an id, which the checks reject.
+(def- read-cases ((xs any) (acc (list bl/Case))) -> (list bl/Case)
+  (if (not (pairp xs)) (reverse acc)
+    (let* ((f (car xs)) (control (and (pairp f) (eq (car f) 'control))) (r (if control (cdr f) f))
+           (rest (if (and (pairp r) (fx>= (len r) 4)) (cddr (cddr r)) nil)) (same (and control (pairp rest) (pairp (car rest)) (eq (car (car rest)) 'same))))
+      (read-cases (cdr xs)
+        (cons (if (and (pairp r) (fx>= (len r) 4) (stringp (nth 0 r)) (stringp (nth 1 r)) (stringp (nth 2 r)) (stringp (nth 3 r)))
+                (bl/make-Case (nth 0 r) (if control "control" "fault") (nth 1 r) (nth 2 r) (nth 3 r) "bare"
+                  (read-refutes (if same (cdr rest) rest) nil) (if same (read-pairs (cdr (car rest)) nil) nil))
+                (bl/make-Case "" "fault" "" "" "" "bare" nil nil))
+              acc)))))
+
+;; Rows of a suite after its name, or nil unless the list names it exactly once.
+(def- rows-of ((forms any) (name str) (acc any)) -> any
+  (cond ((not (pairp forms)) acc)
+        ((not (and (pairp (car forms)) (equal (str (car (car forms))) name))) (rows-of (cdr forms) name acc))
+        ((null acc) (rows-of (cdr forms) name (cdr (car forms))))
+        (t nil)))
+;; Names of the suites in a fault list.
+(def- listed ((forms any) (acc (list str))) -> (list str)
+  (if (not (pairp forms)) (reverse acc) (listed (cdr forms) (cons (if (pairp (car forms)) (str (car (car forms))) "?") acc))))
+;; Module names of the suites.
+(def- modules ((sus (list Suite)) (acc (list str))) -> (list str)
+  (if (null sus) (reverse acc) (modules (cdr sus) (cons (Suite-module (car sus)) acc))))
+
+;; Proof file and cases of a suite in the form that the judge takes. Support text of the list becomes the helpers.
+(def- bound-of ((su Suite) (rows any)) -> bg/Bound (!fs-ro !try)
+  (let ((body (proof-text su)) (ext (sh/read-file-or (Suite-out su) "")))
+    (bg/make-Bound (Suite-module su) (proof-module su) (Suite-module su) (proof-module su) body
+      (bg/context-of (s/split-lines body) nil nil nil) "" (if (pairp rows) (str (car rows)) "") "h" (bl/public-theorems body)
+      (read-cases (if (pairp rows) (cdr rows) nil) nil) (bl/open-bridges ext) (bl/open-loops ext))))
+
+;; Print the verdicts of a suite and collect the refuted theorems. Returns (killed held . names).
+(def- report ((cs (list bl/Case)) (vs (map str str)) (killed i64) (held i64) (names (map str bool))) -> (tuple i64 i64 (map str bool)) !io
+  (if (null cs) (vec killed held names)
+    (let* ((c (car cs)) (v (get-or vs (bl/Case-id c) "INVALID not judged")) (ok (equal v "")) (control (equal (bl/Case-kind c) "control"))
+           (thms (bl/refuted-names (bl/Case-refutes c) nil)))
+      (print (cat (cond ((not ok) "[FAIL] ") (control "[CONTROL] ") (t "[KILLED] ")) (bl/Case-id c)
+                  (cond ((not ok) (cat " " v)) (control " cannot be refuted: ") (t " refutes ")) (if ok (string-join thms ", ") "")))
+      (report (cdr cs) vs (if (and ok (not control)) (fx+ killed 1) killed) (if (and ok control) (fx+ held 1) held)
+        (if (and ok (not control)) (mark thms names) names)))))
+;; Add names to a set.
+(def- mark ((xs (list str)) (m (map str bool))) -> (map str bool) (if (null xs) m (mark (cdr xs) (put m (car xs) t))))
+;; Number of controls.
+(def- controls ((cs (list bl/Case)) (n i64)) -> i64
+  (if (null cs) n (controls (cdr cs) (if (equal (bl/Case-kind (car cs)) "control") (fx+ n 1) n))))
+
+;; Run every case of one suite. Returns the number of failures, counting theorems without a kill.
+(def- run-suite ((tmp0 str) (lean str) (jobs i64) (su Suite) (b bg/Bound)) -> i64 (!io !fs !exec !actors !try)
+  (let ((r (bg/judge b lean jobs (sh/path-join tmp0 (Suite-module su))
+             (lambda ((dir str)) -> str (extract-clean su dir))
+             (lambda ((c bl/Case) (dir str)) -> str (extract-edited su c dir))
+             (lambda ((_ext str)) -> str (bg/Bound-body b)))))
+    (if (not (equal (car r) "")) (bg/print-errors (Suite-module su) (list (cat "clean control: " (car r))) 0)
+      (let* ((cs (bg/Bound-cases b)) (claims (bg/Bound-claims b)) (n (controls cs 0)) (faults (fx- (len cs) n))
+             (v (report cs (cdr r) 0 0 (map))) (gaps (bg/missing claims (at v 2) nil)))
+        (if (null gaps) nil (print-err (cat "[FAIL] no kill for: " (string-join gaps ", "))))
+        (print (cat (Suite-module su) ": faults killed " (str (at v 0)) "/" (str faults) ", controls held " (str (at v 1)) "/" (str n)
+                    ", public theorems killed " (str (fx- (len claims) (len gaps))) "/" (str (len claims))))
+        (fx+ (fx- faults (at v 0)) (fx+ (fx- n (at v 1)) (len gaps)))))))
+
+;; Static complaints about every selected suite, before any of them runs.
+(def- lint-all ((sus (list Suite)) (forms any) (idx lc/Index) (callers any) (fails i64)) -> i64 (!io !fs-ro !try)
+  (if (null sus) fails
+    (let* ((su (car sus)) (b (bound-of su (rows-of forms (Suite-module su) nil))) (body (bg/Bound-body b)) (rows (rows-of forms (Suite-module su) nil))
+           (texts (list (sh/read-file-or "bench/verify/AlienPrelude.lean" "") (sh/read-file-or "bench/verify/AlienTypedPrelude.lean" "")))
+           (errs (append (bl/static-errors body (sh/read-file-or (Suite-out su) "") texts (if (pairp rows) (str (car rows)) "") (bg/Bound-cases b)
+                                           (list "fault" "control"))
+                         (lc/caller-errors idx callers (Suite-module su) (source-path su) (s/split-str (Suite-roots su) ",") body))))
+      (lint-all (cdr sus) forms idx callers (bg/print-errors (Suite-module su) errs fails)))))
+
+;; Run the suites in table order.
+(def- run-all ((tmp str) (lean str) (jobs i64) (sus (list Suite)) (forms any) (fails i64)) -> i64 (!io !fs !exec !actors !try)
+  (if (null sus) fails
+    (run-all tmp lean jobs (cdr sus) forms
+      (fx+ fails (run-suite tmp lean jobs (car sus) (bound-of (car sus) (rows-of forms (Suite-module (car sus)) nil)))))))
+
+;; Suites with a name, or all of them for "".
+(def- select ((sus (list Suite)) (name str) (acc (list Suite))) -> (list Suite)
+  (if (null sus) (reverse acc) (select (cdr sus) name (if (or (equal name "") (equal name (Suite-module (car sus)))) (cons (car sus) acc) acc))))
+
+;; Mutant mode: check the lists in full, then judge the selected suites.
+(def- run-mutants ((sus (list Suite)) (name str) (lean (? str)) (jobs i64) (callers any)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((forms (parse-lisp (sh/read-file-or (cat (acr-dir) "acr_mutants.sexp") ""))) (picked (select sus name nil)))
+    (cond
+      ((null picked) (bg/print-errors "acr" (list (cat "unknown suite: " name)) 0))
+      ((not (equal (s/sort-strings (listed forms nil)) (s/sort-strings (modules sus nil))))
+       (bg/print-errors "acr" (list "acr_mutants.sexp does not list every suite exactly once") 0))
+      ((fx> (lint-all picked forms (index-all sus callers) callers 0) 0) 1)
+      ((null lean) (bg/print-errors "acr" (list "lean not found") 0))
+      (t (sh/with-temp-dir "acr-mutants" (lambda ((tmp str)) -> i64 (run-all tmp lean jobs picked forms 0)))))))
+
+;; Entry point: run from the repository root and fail closed without the toolchain.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (sus (parse-suites (s/split-lines (sh/read-file-or (cat (acr-dir) "acr_roots.txt") "")) nil))
+         (jn (s/parse-pos-int (bg/flag args "--jobs"))) (jobs (if (null jn) 4 jn)) (lp (bg/flag args "--lean"))
+         (callers (parse-lisp (sh/read-file-or "bench/verify/app_bind/live_callers.sexp" ""))))
+    (cond
+      ((not (equal (suite-outputs sus nil) (expected-outputs)))
+       (bg/print-errors "acr" (list "acr_roots.txt does not list exactly the reviewed outputs") 0))
+      ((not (and (sh/exec-p (sh/abs-path "build/alien")) (sh/exec-p (sh/abs-path "build/alien-lean"))))
+       (bg/print-errors "acr" (list "build/alien or build/alien-lean not found") 0))
+      ((member "--mutants" args)
+       (if (fx= (run-mutants sus (bg/flag args "--mutants") (if (equal lp "") (sh/find-lean) lp) jobs callers) 0) 0 1))
+      (t (sh/with-temp-dir "acr-extract"
+           (lambda ((dir str)) -> i64 (if (fx= (check-suites sus dir (pairp (member "--update" args)) (index-all sus callers) callers 0) 0) 0 1)))))))

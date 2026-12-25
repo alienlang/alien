@@ -278,16 +278,19 @@
     (let ((n (len name)))
       (and (fx> n 0) (fx<= n 256) (header-name-loop name 0 n))))
 
-  ;; Verify every byte in a header value is HTAB (9) or visible/obs-text (32..126, 128..255), rejecting CR/LF/NUL/CTL.
-  (def- header-val-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b (byte s i)))
-        (if (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128))
-          (header-val-loop s (fx+ i 1) n)
-          nil))))
+  ;; True iff byte b may appear in a header value: HTAB (9) or visible/obs-text (32..126, 128..255), never DEL or a
+  ;; C0 control other than HTAB. Proved over this code in bench/verify/web/WebHeaderGuardProofs.lean.
+  (def- header-val-byte-ok-p ((b i64)) -> bool
+    (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128)))
 
-  ;; True iff val is safe for HTTP/1.1, HTTP/2, and HTTP/3 header emission (zero CR, LF, NUL, or C0 controls).
+  ;; Verify every byte of a header value in s[i..n) satisfies header-val-byte-ok-p.
+  (def- header-val-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (header-val-byte-ok-p (byte s i))) nil)
+      (t (header-val-loop s (fx+ i 1) n))))
+
+  ;; True iff val is safe for HTTP/1.1, HTTP/2, and HTTP/3 header emission (zero CR, LF, NUL, DEL, or C0 controls other than HTAB).
   (def valid-header-val-p ((val str)) -> bool
     (and (fx<= (len val) 8192) (header-val-loop val 0 (len val))))
 

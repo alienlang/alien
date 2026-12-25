@@ -92,12 +92,17 @@
           (str-lt-swar a b (fx+ i 8) lim la lb)
           (u64< (u64-bswap wa) (u64-bswap wb))))))
 
-  ;; Strict lexicographic bytewise less-than on strings (O(1) pointer fast path + 8B/4B SWAR).
-  (def- str-lt ((a str) (b str)) -> bool
-    (if (eq a b)
-      nil
-      (let* ((la (len a)) (lb (len b)) (lim (if (fx< la lb) la lb)))
-        (if (fx>= lim 8) (str-lt-swar a b 0 lim la lb) (str-lt-tail a b 0 lim la lb)))))
+  ;; Strict lexicographic bytewise less-than on strings (8B/4B SWAR).
+  (def- str-lt-bytes ((a str) (b str)) -> bool
+    (let* ((la (len a)) (lb (len b)) (lim (if (fx< la lb) la lb)))
+      (if (fx>= lim 8) (str-lt-swar a b 0 lim la lb) (str-lt-tail a b 0 lim la lb))))
+  ;; str-lt-bytes with an O(1) pointer fast path for sorting keys.
+  (def- str-lt ((a str) (b str)) -> bool (if (eq a b) nil (str-lt-bytes a b)))
+
+  ;; Join of one counter component: the larger count. merge-i64-maps stores it for every replica (proved in
+  ;; bench/verify/acr/AcrCrdtProof.lean).
+  (def- fx-max ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
 
   ;; Largest non-negative 61-bit fixnum: every counter, clock, seq and wire integer is bounded by it.
   (def crdt-fx-cap () -> i64 1152921504606846975)
@@ -153,7 +158,7 @@
 
   ;; Zero-closure fold step taking pointwise max of (k, sv) into dst.
   (def- merge-i64-step ((dst (map str i64)) (k str) (sv i64)) -> (map str i64)
-    (if (fx> sv (get-or dst k 0)) (put dst k sv) dst))
+    (let* ((dv (get-or dst k 0)) (mv (fx-max sv dv))) (if (fx= mv dv) dst (put dst k mv))))
 
   ;; Pointwise maximum of two non-negative (map str i64) maps in O(min(|a|, |b|)) with zero closure allocation.
   (def- merge-i64-maps ((a (map str i64)) (b (map str i64))) -> (map str i64)
@@ -224,12 +229,15 @@
 
   ;; Create a new LWW-Register with initial value, timestamp, and replica id.
   (def lww-new ((val str) (ts i64) (replica str)) -> LWWRegister (make-lwwregister val ts replica))
-  ;; Strict total order on LWWRegister: (ts, replica, val) lexicographically (single scan on equal replica!).
+  ;; Strict total order on LWWRegister: (ts, replica, val) lexicographically. equal answers for a shared string in O(1),
+  ;; so a merge of two registers that hold the same string does not scan it.
   (def- lww-lt ((a LWWRegister) (b LWWRegister)) -> bool
     (let ((ta (lwwregister-ts a)) (tb (lwwregister-ts b)))
       (cond ((fx< ta tb) t) ((fx> ta tb) nil)
             (t (let ((ra (lwwregister-replica a)) (rb (lwwregister-replica b)))
-                 (if (or (eq ra rb) (equal ra rb)) (str-lt (lwwregister-val a) (lwwregister-val b)) (str-lt ra rb)))))))
+                 (if (equal ra rb)
+                   (let ((va (lwwregister-val a)) (vb (lwwregister-val b))) (if (equal va vb) nil (str-lt-bytes va vb)))
+                   (str-lt-bytes ra rb)))))))
   ;; Semilattice join of two LWW-Registers using deterministic (ts, replica, val) ordering.
   (def lww-merge ((a LWWRegister) (b LWWRegister)) -> LWWRegister (if (lww-lt a b) b a))
   ;; Monotonically update an LWW-Register by merging with a candidate (val, ts, replica) write.

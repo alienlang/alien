@@ -54,9 +54,7 @@
 
   ;; True when sending n bytes to the unvalidated candidate path respects the 3x anti-amplification limit.
   (def path-amp-ok ((p QPath) (n i64)) -> bool
-    (and (fx>= n 0)
-         (fx<= (w/fx-sat-add (w/imax 0 (qpath-tx p)) n)
-               (w/fx-sat-mul-pos 3 (w/imax 0 (qpath-rx p))))))
+    (w/amp-ok-p (qpath-rx p) (qpath-tx p) n))
 
   ;; Credit n received bytes on the candidate path (clamped non-negative, saturating at 2^60 - 1).
   (def path-add-rx ((p QPath) (n i64)) -> QPath
@@ -151,11 +149,6 @@
          (fx/ (w/fx-sat-mul-pos (fxmod acked cw-safe) (fxshr diff 30)) (w/imax 1 (fxshr cw-safe 30)))))
       (t (fx/ (w/fx-sat-mul-pos (fxshr diff 30) acked) (w/imax 1 (fxshr cw-safe 30))))))
 
-  ;; Exact overflow-free floor((cw * num) / den) for small positive den (10 or 20) up to 2^60 - 1.
-  (def- cubic-mul-ratio ((cw i64) (num i64) (den i64)) -> i64
-    (let ((c (w/imax 0 cw)))
-      (fx+ (fx* (fx/ c den) num) (fx/ (fx* (fxmod c den) num) den))))
-
   ;; CUBIC congestion avoidance step on one acknowledged packet of size acked at timestamp now (ns).
   (def- cubic-ca-ack ((cc w/QCong) (acked i64) (now i64)) -> w/QCong
     (let* ((cw (w/imax 0 (w/qcong-cwnd cc)))
@@ -187,9 +180,9 @@
   ;; RFC 9438 CUBIC window growth for one acknowledged packet at timestamp now (ns).
   (def (cubic-on-ack f) ((cc w/QCong) (p (w/QSent f)) (now i64)) -> w/QCong
     (let* ((sz (w/imax 0 (w/qsent-size p)))
-           (bif (w/qcong-with-bif cc (w/imax 0 (w/fx-sat-sub (w/qcong-bif cc) sz)))))
+           (bif (w/qcong-with-bif cc (w/bif-release (w/qcong-bif cc) sz))))
       (cond
-        ((fx<= (w/qsent-time p) (w/qcong-recovery cc)) bif)
+        ((w/in-recovery-p (w/qsent-time p) (w/qcong-recovery cc)) bif)
         ((fx< (w/qcong-cwnd cc) (w/qcong-ssthresh cc))
          (let ((grow (if (fx> (w/qcong-css-rounds cc) 0) (w/imax 1 (fxshr sz 2)) sz)))
            (w/qcong-with-cwnd bif (w/fx-sat-add (w/imax 0 (w/qcong-cwnd cc)) grow))))
@@ -197,11 +190,11 @@
 
   ;; RFC 9438 Section 4.6/4.7 CUBIC congestion event: multiplicative decrease beta = 0.7 with fast convergence.
   (def cubic-on-loss ((cc w/QCong) (sent-time i64) (now i64)) -> w/QCong
-    (if (fx<= sent-time (w/qcong-recovery cc)) cc
+    (if (w/in-recovery-p sent-time (w/qcong-recovery cc)) cc
       (let* ((cw (w/imax 0 (w/qcong-cwnd cc)))
              (wlast (w/qcong-w-last-max cc))
-             (wmax (if (fx< cw wlast) (cubic-mul-ratio cw 17 20) cw))
-             (ncw (w/imax 2400 (cubic-mul-ratio cw 7 10))))
+             (wmax (if (fx< cw wlast) (w/mul-ratio cw 17 20) cw))
+             (ncw (w/loss-cwnd cw)))
         (w/qcong-with-css-rounds
           (w/qcong-with-epoch-start
             (w/qcong-with-w-last-max

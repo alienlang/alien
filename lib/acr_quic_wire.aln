@@ -43,7 +43,8 @@
     stream-chunk-cap crypto-chunk-cap ck-count ck-bytes reasm-insert chunks-len rev-onto tp-int tp-bytes
     decode-tp peer-tp-flow hs-wrap hs-secrets ap-secrets finished-mac cv-content alpn-bytes sn-count sn-tmax
     sn-put sn-get sn-min sn-drop-min sn-del sn-del-acked sn-range-desc sn-all loss-delay pto-period rtt-update cc-on-ack
-    cc-on-loss acked-packets lost-packets loss-deadline-loop dl-min uni-sid stream-sendable stream-tx-done drop-sid
+    cc-on-loss mul-ratio loss-cwnd in-recovery-p bif-release can-send-p amp-ok-p pkt-lost-p
+    acked-packets lost-packets loss-deadline-loop dl-min uni-sid stream-sendable stream-tx-done drop-sid
     max-path-resps pn-sum max-pkt deadline-after max-server-conns dgram-dcid call-tag
     vlq-len vlq-decode-min pn-encode-len pn-decode pn-window-add pn-window-dup
     HdrRaw hdrraw-long hdrraw-ptype hdrraw-dcid hdrraw-scid hdrraw-token hdrraw-pnoff hdrraw-end
@@ -1040,15 +1041,56 @@
       ((SnNode l q r _ _ _) (sn-all r (cons q (sn-all l acc))))
       (_ acc)))
 
+  ;; Exact overflow-free floor((cw * num) / den) for small positive den (10 or 20) up to 2^60 - 1.
+  (def mul-ratio ((cw i64) (num i64) (den i64)) -> i64
+    (let ((c (imax 0 cw)))
+      (fx+ (fx* (fx/ c den) num) (fx/ (fx* (fxmod c den) num) den))))
+
+  ;; Congestion window after a loss: 0.7 of the old one, at least two 1200-byte datagrams (RFC 9438 Section 4.6).
+  (def loss-cwnd ((cwnd i64)) -> i64 (imax 2400 (mul-ratio cwnd 7 10)))
+
+  ;; True for a packet sent no later than the start of the current recovery period. Its loss or
+  ;; acknowledgement is part of a congestion event that was already counted.
+  (def in-recovery-p ((sent-time i64) (recovery i64)) -> bool (fx<= sent-time recovery))
+
+  ;; Bytes in flight after a packet of size bytes leaves the network, never below zero.
+  (def bif-release ((inflight i64) (size i64)) -> i64 (imax 0 (fx-sat-sub inflight size)))
+
+  ;; True when a full datagram may be sent: a probe is owed, or it fits the congestion window.
+  (def can-send-p ((probes i64) (inflight i64) (cwnd i64)) -> bool
+    (or (fx> probes 0) (fx<= (fx+ inflight 1200) cwnd)))
+
+  ;; Anti-amplification limit: at most three times the received bytes go to an unvalidated address.
+  (def amp-ok-p ((rx i64) (tx i64) (n i64)) -> bool
+    (and (fx>= n 0) (fx<= (fx-sat-add (imax 0 tx) n) (fx-sat-mul-pos 3 (imax 0 rx)))))
+
+  ;; True when a packet crosses the packet threshold (3) or the time threshold (sent at or before cutoff).
+  (def pkt-lost-p ((largest-acked i64) (pn i64) (sent-time i64) (cutoff i64)) -> bool
+    (or (fx>= (fx- largest-acked pn) 3) (fx<= sent-time cutoff)))
+
   ;; Time-threshold loss delay: 9/8 of the larger RTT estimate without 61-bit multiply or add wrap, at least 1 ms.
-  (def loss-delay ((cc QCong)) -> i64
-    (let ((r (imax 0 (imax (qcong-srtt cc) (qcong-latest cc)))))
+  (def loss-delay ((cc QCong)) -> i64 (loss-delay-ns (qcong-srtt cc) (qcong-latest cc)))
+  ;; loss-delay on plain RTT values.
+  (def- loss-delay-ns ((srtt i64) (latest i64)) -> i64
+    (let ((r (imax 0 (imax srtt latest))))
       (imax 1000000 (fx-sat-add r (fx/ r 8)))))
 
   ;; Probe timeout period for space i, before exponential backoff (saturating 61-bit ns math).
   (def pto-period ((cc QCong) (i i64)) -> i64
-    (fx-sat-add (imax 0 (qcong-srtt cc))
-      (fx-sat-add (imax (fx-sat-mul-pos 4 (imax 0 (qcong-rttvar cc))) 1000000) (if (fx= i 2) 5000000 0))))
+    (pto-ns (qcong-srtt cc) (qcong-rttvar cc) i))
+  ;; pto-period on plain RTT values. Only space 2 (1-RTT) adds the peer's 5 ms max_ack_delay.
+  (def- pto-ns ((srtt i64) (rttvar i64) (i i64)) -> i64
+    (fx-sat-add (imax 0 srtt)
+      (fx-sat-add (imax (fx-sat-mul-pos 4 (imax 0 rttvar)) 1000000) (if (fx= i 2) 5000000 0))))
+
+  ;; Smoothed RTT after sample s: 7/8 of the old value plus 1/8 of the sample, without multiply wrap.
+  (def- srtt-next ((srtt i64) (s i64)) -> i64
+    (fx+ (fx+ (fx* (fx/ srtt 8) 7) (fx/ (fx* (fxand srtt 7) 7) 8)) (fx/ s 8)))
+
+  ;; RTT variation after sample s: 3/4 of the old value plus 1/4 of the distance from the old smoothed RTT.
+  (def- rttvar-next ((rttvar i64) (srtt i64) (s i64)) -> i64
+    (fx+ (fx+ (fx* (fx/ rttvar 4) 3) (fx/ (fx* (fxand rttvar 3) 3) 4))
+         (fx/ (if (fx>= srtt s) (fx- srtt s) (fx- s srtt)) 4)))
 
   ;; Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3) without 61-bit multiply wrap.
   (def rtt-update ((cc QCong) (sample i64)) -> QCong
@@ -1056,12 +1098,8 @@
       (if (fx= (qcong-latest cc) 0)
         (qcong-with-latest (qcong-with-rttvar (qcong-with-srtt cc s) (fx/ s 2)) s)
         (let* ((srtt (qcong-srtt cc))
-               (rv (qcong-rttvar cc))
-               (diff (if (fx>= srtt s) (fx- srtt s) (fx- s srtt)))
-               (rv34 (fx+ (fx* (fx/ rv 4) 3) (fx/ (fx* (fxand rv 3) 3) 4)))
-               (var (fx+ rv34 (fx/ diff 4)))
-               (sr78 (fx+ (fx* (fx/ srtt 8) 7) (fx/ (fx* (fxand srtt 7) 7) 8))))
-          (qcong-with-latest (qcong-with-rttvar (qcong-with-srtt cc (fx+ sr78 (fx/ s 8))) var) s)))))
+               (var (rttvar-next (qcong-rttvar cc) srtt s)))
+          (qcong-with-latest (qcong-with-rttvar (qcong-with-srtt cc (srtt-next srtt s)) var) s)))))
 
   ;; NewReno growth for one acknowledged packet: slow start below ssthresh, else congestion avoidance.
   (def (cc-on-ack f) ((cc QCong) (p (QSent f))) -> QCong
@@ -1120,7 +1158,7 @@
     (if (null ps) (reverse acc)
       (let ((p (car ps)))
         (lost-packets (cdr ps) la cutoff
-          (if (or (fx>= (fx- la (qsent-pn p)) 3) (fx<= (qsent-time p) cutoff)) (cons p acc) acc)))))
+          (if (pkt-lost-p la (qsent-pn p) (qsent-time p) cutoff) (cons p acc) acc)))))
 
   ;; Earliest non-negative deadline of ps (send time plus delay, saturating), else best.
   (def (loss-deadline-loop f) ((ps (list (QSent f))) (delay i64) (best i64)) -> i64

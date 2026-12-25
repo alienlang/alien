@@ -1,0 +1,31 @@
+;;; lib/otel/raw_guard.aln -- Pure OTEL_RAW_V1 header admission: flag word, reserved word and exact record length
+;;; 100% pure (--caps none --strict-types), no imports, no floats. otel.proto_wire/otel-raw-v1-decode calls
+;;; raw-hdr-ok-p on every record before it reads a variable-length field. bench/verify/otel/OtelRawGuardProofs.lean
+;;; proves the claims over this code.
+
+(module otel.raw_guard
+  (export raw-hdr-ok-p)
+
+  ;; True iff the flag word has no reserved bit (10..15, 21..23, 27..31), IS_REMOTE only with HAS_IS_REMOTE,
+  ;; span kind <= 5, status code <= 2 and inline attribute count <= 4.
+  (def- raw-flags-ok-p ((fl i64)) -> bool
+    (and (fx= (fxand (fxshr fl 10) 63) 0)
+         (fx= (fxand (fxshr fl 21) 7) 0)
+         (fx= (fxand (fxshr fl 27) 31) 0)
+         (or (fx= (fxand (fxshr fl 9) 1) 0) (fx= (fxand (fxshr fl 8) 1) 1))
+         (fx<= (fxand (fxshr fl 16) 7) 5)
+         (fx<= (fxand (fxshr fl 19) 3) 2)
+         (fx<= (fxand (fxshr fl 24) 7) 4)))
+
+  ;; True iff the name, inline and dynamic sections are within their caps and, with the 80-byte header, fill the
+  ;; n-byte record exactly.
+  (def- raw-extent-ok-p ((nlen i64) (ilen i64) (dlen i64) (n i64)) -> bool
+    (and (fx<= nlen 1024)
+         (fx<= ilen 2048)
+         (fx<= dlen 16384)
+         (fx= (fx+ 80 (fx+ nlen (fx+ ilen dlen))) n)))
+
+  ;; True iff a header with flag word fl, reserved word rsv and section lengths nlen, ilen, dlen may be decoded from
+  ;; an n-byte record. All inputs except n are unsigned header fields.
+  (def raw-hdr-ok-p ((fl i64) (rsv i64) (nlen i64) (ilen i64) (dlen i64) (n i64)) -> bool
+    (and (raw-flags-ok-p fl) (fx= rsv 0) (raw-extent-ok-p nlen ilen dlen n))))
