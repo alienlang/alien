@@ -411,6 +411,23 @@
                 (fused-w12-i32 (i32-vec-set v6 (fx+ o 7) (i32-vec-ref dv h))
                                s dv (fx+ q 12) (fx+ o 8) oend8 mx))))))))
 
+  ;; Dispatches a 12-bit INT32 dictionary run through zero-BCE 8-lane bytes-u56-at fused-w12-i32 using chunk-hoisted dv4k.
+  (def- fused-w12-i32-run ((s str) (q i64) (mx i64) (dv i32-vec) (dv4k (? (i32-vec 4096))) (i i64) (hi i64) (out !i32-vec)) -> !i32-vec
+    (let* ((totg (fxshr (fx- hi i) 3))
+           (ng
+             (cond
+               ((or (null dv4k) (fx<= totg 0)) 0)
+               ((fx<= (fx+ q (fx+ (fx* totg 12) 1)) (len s)) totg)
+               (t (fx- totg 1))))
+           (oend8 (fx- (fx+ i (fxshl ng 3)) 8))
+           (ok (and (fx> ng 0) (not (null dv4k)) (fx>= q 0) (fx>= i 0) (fx>= mx 0)
+                    (fx>= oend8 0) (fx<= oend8 (fx- (len out) 8))
+                    (fx<= (fx+ q (fx+ (fx* ng 12) 1)) (len s))))
+           (ng1 (if ok ng 0))
+           ((v !i32-vec) (if (or (not ok) (null dv4k)) out (fused-w12-i32 out s dv4k q i oend8 mx))))
+      (if (fx= (len v) 0) v
+        (fused-unpack-i32 s (fx+ q (fx* ng1 12)) 12 4095 mx 0 dv (fx+ i (fxshl ng1 3)) hi v))))
+
   ;; Decodes one dense RLE/bit-packed dictionary page directly through INT32 dictionary dv into native !i32-vec.
   (def- fused-runs-i32 ((s str) (p i64) (end i64) (wd i64) (mask i64) (mx i64) (dv i32-vec) (dv4k (? (i32-vec 4096)))
                         (out !i32-vec) (i i64) (stop i64)) -> !i32-vec
@@ -426,17 +443,7 @@
                         ((v !i32-vec)
                          (cond
                            ((fx= wd 0) (fill-i32-run out i hi (i32-vec-ref dv 0)))
-                           ((and (fx= wd 12) (not (null dv4k)))
-                            (let* ((totg (fxshr take 3))
-                                   (ng (cond ((fx<= totg 0) 0) ((fx<= (fx+ q (fx+ (fx* totg 12) 1)) (len s)) totg) (t (fx- totg 1))))
-                                   (oend8 (fx- (fx+ i (fxshl ng 3)) 8))
-                                   (ok (and (fx> ng 0) (fx>= q 0) (fx>= i 0) (fx>= mx 0)
-                                            (fx>= oend8 0) (fx<= oend8 (fx- (len out) 8))
-                                            (fx<= (fx+ q (fx+ (fx* ng 12) 1)) (len s))))
-                                   (ng1 (if ok ng 0))
-                                   ((v1 !i32-vec) (if (not ok) out (fused-w12-i32 out s dv4k q i oend8 mx))))
-                              (if (fx= (len v1) 0) v1
-                                (fused-unpack-i32 s (fx+ q (fx* ng1 12)) 12 4095 mx 0 dv (fx+ i (fxshl ng1 3)) hi v1))))
+                           ((fx= wd 12) (fused-w12-i32-run s q mx dv dv4k i hi out))
                            ((fx= wd 16)
                             (let* ((ng (fxshr take 2)) ((v16 !i32-vec) (fused-w16-i32 out s q dv i 0 ng mx)))
                               (if (fx= (len v16) 0) v16
@@ -631,6 +638,19 @@
   (def- fill-idx-run ((out !i64-vec) (i i64) (stop i64) (val i64)) -> !i64-vec
     (if (fx>= i stop) out (fill-idx-run (i64-vec-set out i val) (fx+ i 1) stop val)))
 
+  ;; Dispatches a 12-bit BYTE_ARRAY dictionary index run through zero-BCE 8-lane bytes-u56-at direct-w12-idx (non-recursive IPA preheader).
+  (def- direct-w12-idx-run ((s str) (q i64) (mx i64) (i i64) (hi i64) (out !i64-vec)) -> !i64-vec
+    (let* ((totg (fxshr (fx- hi i) 3))
+           (ng (cond ((fx<= totg 0) 0) ((fx<= (fx+ q (fx+ (fx* totg 12) 1)) (len s)) totg) (t (fx- totg 1))))
+           (oend8 (fx- (fx+ i (fxshl ng 3)) 8))
+           (ok (and (fx> ng 0) (fx>= q 0) (fx>= i 0) (fx>= mx 0)
+                    (fx>= oend8 0) (fx<= oend8 (fx- (len out) 8))
+                    (fx<= (fx+ q (fx+ (fx* ng 12) 1)) (len s))))
+           (ng1 (if ok ng 0))
+           ((v1 !i64-vec) (if (not ok) out (direct-w12-idx out s q i oend8 mx))))
+      (if (fx= (len v1) 0) v1
+        (direct-w12-tail s (fx+ q (fx* ng1 12)) mx 0 (fx+ i (fxshl ng1 3)) hi v1))))
+
   ;; Hybrid RLE/bit-packed 12-bit dictionary index decoder routing bulk bit-packed runs through 6-param zero-BCE direct-w12-idx.
   (def- direct-w12-runs ((s str) (p i64) (end i64) (mx i64) (out !i64-vec) (i i64) (stop i64)) -> !i64-vec
     (if (fx>= i stop) out
@@ -641,16 +661,8 @@
             ((fx= (fxand h 1) 1)
              (let* ((bytes (fx* k 12)) (items (fx* k 8)) (take (if (fx> items left) left items)))
                (if (fx> bytes (fx- end q)) (i64-vec-make 0 0)
-                 (let* ((hi (fx+ i take)) (totg (fxshr take 3))
-                        (ng (cond ((fx<= totg 0) 0) ((fx<= (fx+ q (fx+ (fx* totg 12) 1)) (len s)) totg) (t (fx- totg 1))))
-                        (oend8 (fx- (fx+ i (fxshl ng 3)) 8))
-                        (ok (and (fx> ng 0) (fx>= q 0) (fx>= i 0) (fx>= mx 0)
-                                 (fx>= oend8 0) (fx<= oend8 (fx- (len out) 8))
-                                 (fx<= (fx+ q (fx+ (fx* ng 12) 1)) (len s))))
-                        (ng1 (if ok ng 0))
-                        ((v1 !i64-vec) (if (not ok) out (direct-w12-idx out s q i oend8 mx)))
-                        ((v2 !i64-vec) (if (fx= (len v1) 0) v1
-                                         (direct-w12-tail s (fx+ q (fx* ng1 12)) mx 0 (fx+ i (fxshl ng1 3)) hi v1))))
+                 (let* ((hi (fx+ i take))
+                        ((v2 !i64-vec) (direct-w12-idx-run s q mx i hi out)))
                    (if (fx= (len v2) 0) v2 (direct-w12-runs s (fx+ q bytes) end mx v2 hi stop))))))
             (t (let ((take (if (fx> k left) left k)))
                  (if (fx> 2 (fx- end q)) (i64-vec-make 0 0)

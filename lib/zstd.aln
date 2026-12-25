@@ -616,23 +616,12 @@
   ;; Zero-cost typed conversion from bounded u64 (< 2^59) to fixnum i64.
   (defmacro u64-fx (x mask) `(let ((v# (u64-and ,x ,mask))) (if (fixnump v#) v# 0)))
 
-  ;; 8x/4x/2x-unrolled PWF leaf spreader for `lg == 9` (`size = 512, mask = 511, stride = 323`) with unpacked `top1` & `o7`.
-  ;; Handles `n == 1`, `n == 2` inline and `n >= 8` (8 stores/iter) / `n >= 4` (4 stores/iter); `cfg = coff | clen<<8 | (loff>>6)<<30`.
+  ;; Zero-spill 4x/2x-unrolled PWF leaf spreader for `lg == 9` (`size = 512, mask = 511, stride = 323`) with unpacked `top1` & `o7`.
+  ;; Handles `n == 1`, `n == 2` inline and `n >= 4` (4 stores/iter, 0 stack spills); `cfg = coff | clen<<8 | (loff>>6)<<30`.
   (def- spread-lg9 ((fscr (&i32-vec 320)) (i i64) (n i64) (val i64) (pos i64) (top1 i64) (o7 i64) (cfg i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (if (fx> n 0)
       (cond
         ((fx>= pos top1) (spread-lg9 fscr i n val (fxand (fx+ pos 323) 511) top1 o7 cfg tab))
-        ((fx>= n 8)
-         (let* ((p0 (fxand pos 511)) (p1 (fxand (fx+ p0 323) 511)) (p2 (fxand (fx+ p0 134) 511)) (p3 (fxand (fx+ p0 457) 511))
-                (p4 (fxand (fx+ p0 268) 511)) (p5 (fxand (fx+ p0 79) 511)) (p6 (fxand (fx+ p0 402) 511)) (p7 (fxand (fx+ p0 213) 511)))
-           (if (and (fx< p1 top1) (fx< p2 top1) (fx< p3 top1) (fx< p4 top1) (fx< p5 top1) (fx< p6 top1) (fx< p7 top1))
-             (let* ((b (fxand o7 768))
-                    ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
-                    ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ b p2) val)) ((t4 (!i64-vec 1280)) (i64-vec-set t3 (fx+ b p3) val))
-                    ((t5 (!i64-vec 1280)) (i64-vec-set t4 (fx+ b p4) val)) ((t6 (!i64-vec 1280)) (i64-vec-set t5 (fx+ b p5) val))
-                    ((t7 (!i64-vec 1280)) (i64-vec-set t6 (fx+ b p6) val)))
-               (spread-lg9 fscr i (fx- n 8) val (fxand (fx+ p0 24) 511) top1 o7 cfg (i64-vec-set t7 (fx+ b p7) val)))
-             (spread-lg9 fscr i (fx- n 1) val p1 top1 o7 cfg (i64-vec-set tab (fx+ (fxand o7 768) p0) val)))))
         ((fx>= n 4)
          (let* ((p0 (fxand pos 511)) (p1 (fxand (fx+ p0 323) 511))
                 (p2 (fxand (fx+ p0 134) 511)) (p3 (fxand (fx+ p0 457) 511)))
@@ -944,22 +933,12 @@
                    ((t2 (!i64-vec 1280)) (spread-lg9 fscr 0 n0 v0 0 top1 off cfg t1)))
               (clear-lo-hi40 (trans-ml-lg9-hi40 t2 (f/fse-wb-len-tab) 0 off cb) cb 0 clen)))))))
 
-  ;; 8x/4x/2x-unrolled PWF leaf spreader for `OF` `lg == 8` (`size = 256, mask = 255, stride = 163`) writing `code|(sym<<51)` into `tab[512..768)`.
+  ;; Zero-spill 4x/2x-unrolled PWF leaf spreader for `OF` `lg == 8` (`size = 256, mask = 255, stride = 163`) writing `code|(sym<<51)` into `tab[512..768)`.
   (def- spread-off-lg8 ((fscr (&i32-vec 320)) (i i64) (n i64) (val i64) (pos i64) (cfg i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (let ((coff (fxand cfg 255)) (clen (fxand (fxshr cfg 8) 255)) (top1 (fxshr cfg 16)))
       (if (fx> n 0)
         (cond
           ((fx>= pos top1) (spread-off-lg8 fscr i n val (fxand (fx+ pos 163) 255) cfg tab))
-          ((fx>= n 8)
-           (let* ((p0 (fxand pos 255)) (p1 (fxand (fx+ p0 163) 255)) (p2 (fxand (fx+ p0 70) 255)) (p3 (fxand (fx+ p0 233) 255))
-                  (p4 (fxand (fx+ p0 140) 255)) (p5 (fxand (fx+ p0 47) 255)) (p6 (fxand (fx+ p0 210) 255)) (p7 (fxand (fx+ p0 117) 255)))
-             (if (and (fx< p1 top1) (fx< p2 top1) (fx< p3 top1) (fx< p4 top1) (fx< p5 top1) (fx< p6 top1) (fx< p7 top1))
-               (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ 512 p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ 512 p1) val))
-                      ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ 512 p2) val)) ((t4 (!i64-vec 1280)) (i64-vec-set t3 (fx+ 512 p3) val))
-                      ((t5 (!i64-vec 1280)) (i64-vec-set t4 (fx+ 512 p4) val)) ((t6 (!i64-vec 1280)) (i64-vec-set t5 (fx+ 512 p5) val))
-                      ((t7 (!i64-vec 1280)) (i64-vec-set t6 (fx+ 512 p6) val)))
-                 (spread-off-lg8 fscr i (fx- n 8) val (fxand (fx+ p0 24) 255) cfg (i64-vec-set t7 (fx+ 512 p7) val)))
-               (spread-off-lg8 fscr i (fx- n 1) val p1 cfg (i64-vec-set tab (fx+ 512 p0) val)))))
           ((fx>= n 4)
            (let* ((p0 (fxand pos 255)) (p1 (fxand (fx+ p0 163) 255))
                   (p2 (fxand (fx+ p0 70) 255)) (p3 (fxand (fx+ p0 233) 255)))
