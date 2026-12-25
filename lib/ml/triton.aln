@@ -1,24 +1,4 @@
-;;; lib/ml/triton.aln -- Pure Certifying Triton-Like Tile-Level GPU DSL & Auto-Optimizing Compiler.
-;;;
-;;; 100% pure (--caps none). Provides:
-;;;   - Seven specialized kernel families and a generic 1D elementwise subset of Tile IR.
-;;;   - (deftile name (params...) body...) or (deftile name ((params...) :meta (NAMES...)) body...).
-;;;     Call (name nil) for the TileSpec or (name cfg) for a verified kernel and pass report.
-;;;   - TileOptConfig and TileOptReport structs. Lowering applies the passes supported by the family:
-;;;       Pass 1: Coalesced lane mapping & masked load/store lowering
-;;;       Pass 2: Automatic shared-memory bank-conflict elimination (swizzle / +1-padding)
-;;;       Pass 3: Automatic cp.async 2-stage double-buffered loads (gpu_verify forbids shared
-;;;               memory access while a cp.async is pending, so copies do not overlap compute)
-;;;       Pass 4: Automatic Tensor Core mma.sync.aligned.m16n8k16 & warp shfl.sync lowering
-;;;       Pass 5: Automatic register epilogue fusion (bias, GELU, SiLU, ReLU, residual, etc.)
-;;;   - 7 built-in high-level tile kernels written in ~15-30 lines of tile DSL
-;;;   - Strict recognizers: a specialized family lowers only a body matching its canonical template
-;;;     (matmul epilogue chains are checked by data flow); any other body fails closed with an error
-;;;   - Built-in pure translation validation (verify-tile-opt-equiv) over every mutable f32 output
-;;;
-;;; Every public struct, export and the deftile macro live here. Macro-free internals are imported
-;;; unqualified from triton_pat.aln (AST scanners, strict recognizers) and triton_emit.aln (GPU-FE
-;;; kernel AST builders), so plain, :as and :only imports of ml.triton are unchanged.
+;;; lib/ml/triton.aln -- Call a deftile kernel with nil for its TileSpec or a config for a verified GPU kernel and pass report.
 (module ml.triton
   (import ml.num :as num)
   (import ml.gpu_ir :as ir)
@@ -66,9 +46,7 @@
           tile-matmul-grid tile-row-grid tile-flash-grid tile-1d-grid tile-paged-decode-grid
           verify-tile-opt-equiv)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration, report, IR spec, and translation-validation structs
-  ;; ---------------------------------------------------------------------------
 
   ;; Optimization configuration controlling tile dimensions, staging, MMA, and epilogue fusion.
   (struct TileOptConfig
@@ -121,9 +99,7 @@
     (bit-exact-ref-opt bool)
     (bit-exact-sim-ptx bool))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure utility helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Wraps value v in an ok result pair.
   (def- ok ((v any)) -> (pair sym any)
@@ -206,9 +182,7 @@
   (def tile-paged-decode-grid ((batch i64) (n-heads i64)) -> (list i64)
     (list (max-i64 1 n-heads) (max-i64 1 batch) 1))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pass 2 analytical shared-memory bank-conflict model (32-bank SMEM)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns the static 32-bank conflict degree gcd(stride * words_per_elem, 32).
   (def smem-bank-conflict-degree ((stride i64) (elem-ty sym)) -> i64
@@ -229,9 +203,7 @@
         ((fx= (smem-bank-conflict-degree stride elem-ty) (bank-degree words)) 0)
         (t (fx+ requested-pad (fx- 1 (fxand requested-pad 1)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Tile spec construction & recognizer adapters (scanners live in ml.triton_pat)
-  ;; ---------------------------------------------------------------------------
 
   ;; Constructs a normalized TileSpec from name, params, meta-names, and body AST.
   (def make-tile-spec-from-ast ((name any) (params any) (meta-names any) (body any)) -> TileSpec
@@ -282,9 +254,7 @@
     (recognize-paged (tilespec-name spec) (tilespec-kind spec) (tilespec-params spec)
                      (tilespec-meta-names spec) (tilespec-body spec)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Lowering 1: Tiled 2D GEMM + Fused Epilogue (FMA or Tensor Core MMA, 1/2-stage)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns nil when the matmul tuning knobs are lowerable, else the (err . msg) rejection.
   ;; Checks run in a fixed order so the first invalid knob always produces the same message.
@@ -455,9 +425,7 @@
         (t (lower-matmul-tiles spec rec bm bn bk (max-i64 1 raw-warps) (if (fx>= raw-stages 2) 2 1)
                                req-pad use-mma (or (tileoptconfig-fuse-epilogue cfg) in-place-res))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Lowering 2: Row-wise Fused RMSNorm + SwiGLU/SiLU (tl-sum warp shfl.sync)
-  ;; ---------------------------------------------------------------------------
 
   ;; Lowers a fused RMSNorm + SiLU-gate TileSpec using Pass 1, Pass 4 (shfl.sync), and Pass 5 (fusion).
   ;; The body must pass recognize-rmsnorm; column loops run in i64 so cols near 2^31 cannot wrap.
@@ -542,9 +510,7 @@
                     "pass5:register-epilogue-fusion"))))
           (ok (list ast report)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Lowering 3: Online Softmax Row Kernel (tl-max + tl-sum warp shfl.sync)
-  ;; ---------------------------------------------------------------------------
 
   ;; Lowers an online softmax TileSpec using warp shfl.sync reductions for both max and sum.
   ;; The body must pass recognize-softmax; column loops run in i64 so cols near 2^31 cannot wrap.
@@ -634,9 +600,7 @@
                     "pass5:register-epilogue-fusion"))))
           (ok (list ast report)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Lowering 4: Block-Tiled FlashAttention-2 Forward (swizzle-pad + cp.async!)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns nil when the FlashAttention tuning knobs are lowerable, else the (err . msg) rejection.
   (def- flash-cfg-error ((br i64) (bc i64) (head-dim i64) (raw-stages i64) (req-pad i64)) -> any
@@ -716,9 +680,7 @@
         ((not (null cfg-err)) cfg-err)
         (t (lower-flash-tiles spec br bc head-dim (if (fx>= raw-stages 2) 2 1) req-pad (cdr rec))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Lowering 5: Generic 1D Fused Tile Kernel Lowerer (arbitrary user deftile!)
-  ;; ---------------------------------------------------------------------------
 
   ;; Lowers an arbitrary generic 1D fused tile kernel written with deftile. BLOCK_N always names the
   ;; configured block size, so no parameter or binding may reuse it, and bindings may not shadow parameters.
@@ -783,9 +745,7 @@
                 (list "pass1:coalesced-lane-mapping" "pass5:register-epilogue-fusion")))))
            (ok (list ast report)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Lowerings 5-7: Word-Packed Q8 GEMV, Word-Packed Q4 GEMV, PagedAttn Decode
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns nil when the packed-GEMV tuning knobs are lowerable, else the (err . msg) rejection.
   (def- packed-gemv-cfg-error ((kname str) (epw i64) (bk i64) (raw-warps i64) (raw-stages i64)
@@ -952,9 +912,7 @@
         ((not (null cfg-err)) cfg-err)
         (t (lower-paged-tiles spec d-cap raw-warps raw-stages req-pad)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Top-level Pure Auto-Optimizing Tile Compiler Entrypoint
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns nil when cfg is a valid TileOptConfig for every lowering, else a description of the invalid field.
   ;; Invalid tuning knobs are rejected instead of being silently clamped to a different kernel.
@@ -1028,9 +986,7 @@
                 (err (cat "triton gpu_verify error in " (tilespec-name spec) ": " (str (cdr vr))))
                 (ok (list (cdr vr) report)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Staged Hygienic (deftile ...) Macro (sandbox-compact compile-time validation)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff xs is a proper nil-terminated list (macro-time helper).
   (def- dt-proper-list-p (xs)
@@ -1081,9 +1037,7 @@
              spec
              (compile-tile-kernel spec cfg))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Built-in High-Level Tile Kernels (~15-30 lines of clean tile DSL each!)
-  ;; ---------------------------------------------------------------------------
 
   ;; Built-in TileSpec for fused GEMM + bias + GELU + residual: C = GELU(A @ B + bias) + residual.
   (def tile-fused-matmul-epilogue () -> TileSpec
@@ -1282,9 +1236,7 @@
               (tl-set! l-i (tl-add (tl-mul l-i alpha) p))))
           (tl-store out (b qh) (tl-div acc l-i) :mask (< qh n-heads))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Built-in Pure Translation Validation (verify-tile-opt-equiv)
-  ;; ---------------------------------------------------------------------------
 
   ;; Compares f32-rounded simulator storage directly, distinguishing the two zeros.
   ;; @opt-hot

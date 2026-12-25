@@ -1,10 +1,4 @@
-;;; lib/ml/infer_engine.aln -- Continuous batching inference engine with
-;;; generation-stamped weight/adapter snapshots, chunked prefill, preemption,
-;;; fork-based rollouts, speculative decoding integration, and generation-stamped
-;;; cache isolation.
-;;;
-;;; 0 !dyn. Owns the scheduling loop, ragged forward dispatch, and lifetime
-;;; management of WeightSnapshot/AdapterSnapshot/KvPagerState/KV pools.
+;;; lib/ml/infer_engine.aln -- Schedule continuous batches, chunked prefill, preemption and speculative rollouts with generation-isolated caches.
 
 (module ml.infer_engine
   (import sjson :as sjson)
@@ -183,9 +177,7 @@
   ;; Returns the recorded asynchronous drain faults (newest first, at most 16).
   (def inferengine-faults ((eng InferEngine)) -> (list str) (inferenginerep-faults eng))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Wraps val in an ok result pair.
   (def- ok ((val any)) -> (pair sym any) (cons 'ok val))
@@ -331,9 +323,7 @@
     (let ((eos (samp/samplingconfig-eos-ids cfg)))
       (if (null eos) (mdl/infermodelconfig-eos-ids model-cfg) eos)))
 
-  ;; ---------------------------------------------------------------------------
   ;; KV pool allocation and freeing
-  ;; ---------------------------------------------------------------------------
 
   ;; Allocates n_layers pairs of KV pools, returning (ok . (pair k-pools v-pools)).
   (def- alloc-kv-pools! ((sess rt/RtSession) (n-layers i64) (n-kv-heads i64)
@@ -364,9 +354,7 @@
       (let ((r (rt/rt-free sess (car hs))))
         (free-pool-loop sess (cdr hs) (if (and (ok-p acc) (not (ok-p r))) r acc)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Drain-ordered snapshot cleanup
-  ;; ---------------------------------------------------------------------------
 
   ;; Drains a retired weight snapshot with zero active-reqs: frees its weights and plan (every handle is
   ;; attempted), invalidates its Radix namespace, and drops it. Always (ok . eng2): a failed free is
@@ -457,9 +445,7 @@
   ;; Replaces the requests map in the engine.
   (def- eng-with-reqs ((eng InferEngine) (reqs (map i64 InferRequest))) -> InferEngine (inferenginerep-with-requests eng reqs))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine initialization
-  ;; ---------------------------------------------------------------------------
 
   ;; Rejects KV geometry the pager cannot represent before any runtime handle is created.
   (def- check-kv-geometry ((num-blocks i64) (block-size i64)) -> (pair sym any)
@@ -512,9 +498,7 @@
           (if (not (ok-p rw)) rw
             (engine-from-weights! sess (mdl/modelweights-cfg (cdr rw)) (cdr rw) num-blocks block-size))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Weight and adapter publishing
-  ;; ---------------------------------------------------------------------------
 
   ;; Checks bindings in current and retired-but-pinned weight snapshots.
   (def- weight-binding-conflict-p ((snaps (list WeightSnapshot)) (incoming (map i64 bool))) -> bool
@@ -621,9 +605,7 @@
                 (cdr snaps))
           (cons s (retire-adapter-snap (cdr snaps) id ver))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Request submission, cancellation, and polling
-  ;; ---------------------------------------------------------------------------
 
   ;; Longest sequence (prompt + fed generated tokens) the engine can hold: min(max-seq-len, KV capacity).
   (def- ctx-limit ((eng InferEngine)) -> i64
@@ -797,9 +779,7 @@
                   (inferrequest-finish-reason req)
                   (inferrequest-emitted-count req))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Scheduler step: admits waiting, selects batch, runs forward, samples tokens
-  ;; ---------------------------------------------------------------------------
 
   ;; Runs one scheduler step: admits waiting requests, caps full contexts, and runs one revision group.
   ;; Once the group's forward is issued it may overwrite blocks the input engine still maps (Radix
@@ -1239,9 +1219,7 @@
     (if (not (ok-p rf)) rf
       (sample-and-update (cdr rf) (cdr rids) (cdr types) (cdr logits-list))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Synchronous batch generation (convenience wrapper)
-  ;; ---------------------------------------------------------------------------
 
   ;; Generates completions for a batch of prompts, returning (ok . (pair eng (list RolloutResult))).
   (def infer-generate-batch! ((eng InferEngine) (prompts (list (list i64)))
@@ -1307,9 +1285,7 @@
                    (inferrequest-weight-ver req) (inferrequest-adapter-ver req))))
         (collect-results eng (cdr ids) (cons rr acc)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fork-based rollouts (RLVR)
-  ;; ---------------------------------------------------------------------------
 
   ;; Prefills prompt[0..P-2] once in a parked parent, forks group-size children sharing those KV
   ;; blocks, and decodes every child from the last prompt token with its own seed. A one-token
@@ -1443,9 +1419,7 @@
                   (rolloutresult-finish-reason rr) (rolloutresult-cached-prefix-tokens rr)
                   shared (rolloutresult-weight-ver rr) (rolloutresult-adapter-ver rr))
                 acc)))))
-  ;; ---------------------------------------------------------------------------
   ;; Speculative decoding integration
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns engine vocab size (for spec decode integration).
   (def infer-engine-vocab-size ((eng InferEngine)) -> i64

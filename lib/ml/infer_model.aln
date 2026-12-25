@@ -1,10 +1,4 @@
-;;; lib/ml/infer_model.aln -- Unified HuggingFace weight normalization, quantized binding,
-;;; ragged Transformer forward pass, and LoRA overlay for the M9 inference engine.
-;;;
-;;; Provides architecture-agnostic model weight management (Llama/Qwen and GPT-2),
-;;; HuggingFace config.json parsing, quantized weight binding with epoch pinning,
-;;; LoRA adapter binding, deduplicated handle freeing, and a single unified ragged
-;;; forward pass dispatching RMSNorm/LayerNorm and SwiGLU/GELU per architecture.
+;;; lib/ml/infer_model.aln -- Normalize Llama/Qwen and GPT-2 weights, bind quantized weights and LoRA, and run ragged forward passes.
 
 (module ml.infer_model
   (import str :as s)
@@ -68,9 +62,7 @@
   (struct LoraAdapterWeights
     (lora-cfg lora/LoraConfig) (handles (map str i64)) (owns-handles bool) (uploaded (map i64 bool)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Wraps val in an ok result pair.
   (def- ok ((val any)) -> (pair sym any)
@@ -134,9 +126,7 @@
       (let ((i (json-int (at v idx))))
         (if (null i) nil (normalize-eos-ids-vec v (fx+ idx 1) n (cons i acc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Config conversion from arch-specific configs
-  ;; ---------------------------------------------------------------------------
 
   ;; Converts a LlamaConfig into the unified InferModelConfig.
   (def infer-config-from-llama ((cfg llama/LlamaConfig)) -> InferModelConfig
@@ -166,9 +156,7 @@
             (gpt2/gpt2config-n-positions cfg) (gpt2/gpt2config-eps cfg) 0.0
             50256 (list 50256) nil)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; HuggingFace config.json parsing
-  ;; ---------------------------------------------------------------------------
 
   ;; Parses a HuggingFace config.json string into (ok . (arch-sym . InferModelConfig)).
   (def infer-parse-hf-config ((json-str str)) -> (pair sym any)
@@ -325,9 +313,7 @@
                           'gpt2 nl-raw nh-raw nh-raw d-raw hd d-ff vocab-raw
                           np eps 0.0 bos eos-ids nil))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Weight key helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff key is an embedding, lm_head, or norm parameter (never quantized).
   (def- keep-fp32-key-p ((k str)) -> bool
@@ -347,9 +333,7 @@
   (def- linear-weight-key-p ((k str)) -> bool
     (and (s/ends-with k ".weight") (not (keep-fp32-key-p k))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Tensor upload helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff x is a whole f32 daemon buffer (an f32 resident leaf, node '(const) or nil, at offset
   ;; 0 with contiguous strides), the only resident form whose handle can be bound as-is. A view (slice,
@@ -412,9 +396,7 @@
               (r (rt/rt-upload-f32 sess fv)))
          (if (ok-p r) (ok (cons (cdr r) t)) r)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; GPT-2 Conv1D normalization
-  ;; ---------------------------------------------------------------------------
 
   ;; Evaluates a host tensor now, but leaves one over daemon-resident inputs lazy (ml-eval-pure cannot
   ;; read a resident buffer), so ensure-f32-handle! copies exactly its elements on the daemon.
@@ -501,9 +483,7 @@
           ;; Pass through unchanged
           (t (normalize-gpt2-params-loop (cdr ks) src cfg (put dst k tv)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Weight binding
-  ;; ---------------------------------------------------------------------------
 
   ;; Resolves effective quantization scheme, falling back when K is not group-aligned.
   (def- resolve-quant-scheme ((quant-mode sym) (k str) (kk i64)) -> sym
@@ -725,9 +705,7 @@
     (if (null hs) t
       (let ((_r (rt/rt-free sess (car hs)))) (free-each-quiet! sess (cdr hs)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; HF weight loading convenience
-  ;; ---------------------------------------------------------------------------
 
   ;; Loads weights from config.json and safetensors files, returning (ok . ModelWeights).
   (def infer-load-hf-weights! ((sess rt/RtSession) (config-json-path str)
@@ -743,9 +721,7 @@
               (if (not (ok-p lr)) lr
                 (infer-bind-weights! sess cfg (car (cdr lr)) quant-mode t))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; LoRA adapter binding
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff every element in xs is finite and fits in IEEE f32 without overflowing to +-Inf.
   (def- all-f32-finite-p ((xs (list f64))) -> bool
@@ -862,9 +838,7 @@
               (rollback-handles! sess up2 rk)
               (bind-lora-loop sess (cdr ks) params (put acc k h) up2 owns-handles lora-cfg)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Deduplicated handle freeing
-  ;; ---------------------------------------------------------------------------
 
   ;; Collects the bound fp handles this binding created (host uploads and copies of resident views or
   ;; non-f32 buffers): the uploads the binding always owns. Quantized pairs are never fp handles.
@@ -936,9 +910,7 @@
                                       (loraadapterweights-handles lw) (map))))
         (free-handle-set! sess (map-keys seen)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Weight/config lookup helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Looks up an fp32 handle by key from ModelWeights, returning 0 if absent.
   (def- mw-h ((mw ModelWeights) (k str)) -> i64
@@ -995,9 +967,7 @@
   (def- peft-module-key ((w-key str)) -> (? str)
     (if (s/ends-with w-key ".weight") (sub w-key 0 (fx- (len w-key) 7)) nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Batched op builder: each forward segment is one BATCH_INLINE round trip
-  ;; ---------------------------------------------------------------------------
 
   ;; Reversed BATCH_INLINE op lines and their count; op i's result is batch register "r:i".
   (struct OpBatch (ops (list str)) (n i64))
@@ -1137,9 +1107,7 @@
                    (ob-op b2 (cat "CONCAT2 " acc " " (ob-ref b2) " 1 " (str (fx* r n)) " " (str n))))))
         (ob-matmul-rows b3 head x mid tail k n (fx+ r 1) m (ob-ref b3)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Forward plans: every weight operand pre-rendered once per weight snapshot
-  ;; ---------------------------------------------------------------------------
 
   ;; One projection's op pieces (the op line is head x mid m tail), its output width, its bias operand
   ;; ("" when absent), and its weight key (for adapter lookups).
@@ -1299,9 +1267,7 @@
                   (str hd) ",0,1 " (str (fx* t (fx* heads hd))) " 0 " (str (fx* heads hd)) ","
                   (str hd) ",1")))
 
-  ;; ---------------------------------------------------------------------------
   ;; RoPE tables (host trig, identical to the eager path's f32-rounded values)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns 1 / theta^(2 di / hd) for di in [0, half), the per-lane inverse frequencies.
   (def rope-inv-freqs ((theta f64) (hd i64) (di i64) (half i64) (acc (list f64))) -> (list f64)
@@ -1488,9 +1454,7 @@
              ((out2 !f32-vec) (put out i v)))
         (gelu-new-loop xv out2 (fx+ i 1) n))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Ragged forward pass
-  ;; ---------------------------------------------------------------------------
 
   ;; Runs one unified ragged Transformer pass returning (ok . logits-per-sequence); adapter-slices is
   ;; nil or (list LoraAdapterWeights) whose delta applies to every token (batches are adapter-grouped).
@@ -1945,9 +1909,7 @@
       (greedy-rows pairs (fx+ bi 1) batch
                    (cons (f64->int (f64- 0.0 (f32-vec-ref pairs (fx* 2 bi)))) acc))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Final logits extraction helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes the final row index of each nonempty query in the ragged batch.
   (def- last-query-rows ((q-lens (list i64)) (offset i64) (acc (list i64))) -> (list i64)
