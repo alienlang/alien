@@ -4,6 +4,7 @@
   (roots-file "bench/verify/flac_checked/flac_roots.txt")
   (roots-module "FlacCheckedExtracted")
   (extracted-mod "FlacCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/flac_checked/FlacCheckedProof.lean")
   (mutants (
     ("FL01_flags_allow_neg2" "flac_flags_and_bounds_exact_universal"
@@ -93,7 +94,7 @@
       "((= ty 4) (check-vorbis buf body blen flags max-comments))")
     ("FL49_vorbis_entry_trunc_err_neg7" "flac_vorbis_comment_validation_universal"
       "(if (> clen (- blk-end next))\n           -8" "(if (> clen (- blk-end next))\n           -7")
-    ("FL50_pic_forbid_flag_ignore" "flac_picture_validation_universal" "(or (flag-set? flags 8) (< blen 32)" "(or nil (< blen 32)")
+    ("FL50_pic_forbid_flag_ignore" "flac_picture_validation_universal" "(or (flag-set? flags 8) (< blen 32)" "(or (flag-set? 0 8) (< blen 32)")
     ("FL51_pic_ptype_allow_21" "flac_picture_validation_universal" "(> ptype 20)" "(> ptype 21)")
     ("FL52_pic_first_cond_err_neg8" "flac_picture_validation_universal"
       "((or (flag-set? flags 8) (< blen 32) (> ptype 20) (> mlen (- blk-end p1)) (< (- blk-end p2) 4)) -9)"

@@ -5,6 +5,7 @@
   (roots-file "bench/verify/jpeg_checked/jpeg_roots.txt")
   (roots-module "JpegCheckedExtracted")
   (extracted-mod "JpegCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/jpeg_checked/JpegCheckedProof.lean")
   (mutants (
     ("J01_meta_new_slots_11" "jpeg_meta_new_and_undersized_meta_universal" "(i64-vec-make 12 -1)" "(i64-vec-make 11 -1)")
@@ -52,7 +53,7 @@
       "((or (= sof-m 0) (= scans 0)) (meta-fail meta -11))" "((= sof-m 0) (meta-fail meta -11))")
     ("J22_mask_bit4_k3_4" "jpeg_mask_algebra_universal"
       "(case k (0 1) (1 2) (2 4) (3 8) (else 0)))" "(case k (0 1) (1 2) (2 4) (3 4) (else 0)))")
-    ("J23_mask_set_double_add" "jpeg_mask_algebra_universal" "(if (mask-has? m k) m (+ m (bit4 k))))" "(+ m (bit4 k)))")
+    ("J23_mask_set_double_add" "jpeg_mask_algebra_universal" "(if (mask-has? m k) m (+ m (bit4 k))))" "(if (mask-has? m k) (+ m (bit4 k)) (+ m (bit4 k))))")
     ("J24_mask_subset_drop_bit3" "jpeg_mask_algebra_universal"
       "(or (not (mask-has? req 3)) (mask-has? have 3))))" "(or (not (mask-has? req 3)) t)))")
     ("J25_sof_allow_duplicate" "jpeg_sof_mode_and_policy_gating_universal" "((not (= sof-m 0)) -6)" "((not (= sof-m 0)) 0)")
@@ -143,7 +144,7 @@
     ("J74_sos_prog_drop_dc_se0" "jpeg_sos_spectral_and_table_mask_universal" "(or (> ss 0) (= se 0))" "(or (> ss 0) (<= se 1))")
     ("J75_sos_prog_drop_ac_ns1" "jpeg_sos_spectral_and_table_mask_universal" "(or (= ss 0) (= ns 1))" "(or (= ss 0) (<= ns 2))")
     ("J76_sos_prog_drop_refine_step" "jpeg_sos_spectral_and_table_mask_universal"
-      "(or (= ah 0) (= ah (+ al 1))))))" "(or (= ah 0) (>= ah (+ al 1))))))")
+      "(or (= ah 0) (= ah (+ al 1)))" "(or (= ah 0) (>= ah (+ al 1)))")
     ("J77_sos_comp_allow_td4" "jpeg_sos_spectral_and_table_mask_universal"
       "((or (<= slot prev-slot) (> td 3) (> ta 3)) -9)" "((or (<= slot prev-slot) (> td 4) (> ta 3)) -9)")
     ("J78_sos_comp_allow_ta4" "jpeg_sos_spectral_and_table_mask_universal"

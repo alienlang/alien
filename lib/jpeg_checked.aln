@@ -371,14 +371,27 @@
                             (+ cids (* cid (pow256 idx))) (mask-set tq-m tq) (- rem 1)))))))
 
   ;; 5. SOS (0xFFDA) Header & O(N) Entropy-Coded Scan Framing Validator
+  ;; A progressive DC scan must end at the DC coefficient.
+  (def- sos-dc-band-ok? ((ss i64) (se i64)) -> bool
+    (or (> ss 0) (= se 0)))
+
+  ;; A progressive AC scan must contain exactly one component.
+  (def- sos-ac-count-ok? ((ss i64) (ns i64)) -> bool
+    (or (= ss 0) (= ns 1)))
+
+  ;; After the initial scan, refinement must advance by one bit plane.
+  (def- sos-refinement-ok? ((ah i64) (al i64)) -> bool
+    (or (= ah 0) (= ah (+ al 1))))
+
+  ;; Check baseline parameters or the progressive scan bounds and dependencies.
   (def- sos-spectral-ok? ((sof-m i64) (ns i64) (ss i64) (se i64) (ah i64) (al i64)) -> bool
     (if (= sof-m 192)
       (and (= ss 0) (= se 63) (= ah 0) (= al 0))
       (and (>= ss 0) (<= ss se) (<= se 63)
            (>= ah 0) (<= ah 13) (>= al 0) (<= al 13)
-           (or (> ss 0) (= se 0))
-           (or (= ss 0) (= ns 1))
-           (or (= ah 0) (= ah (+ al 1))))))
+           (sos-dc-band-ok? ss se)
+           (sos-ac-count-ok? ss ns)
+           (sos-refinement-ok? ah al))))
 
   (def- prog-scan-order-ok? ((sof-m i64) (ss i64) (ah i64) (cmask i64)
                              (dc-init i64) (ac-init i64) (dc-al i64)) -> bool

@@ -3738,7 +3738,7 @@
     (vec "ElfCheckedExtracted" 'extracted "bench/verify/elf_checked/ElfCheckedExtracted.lean"
          "lib/elf_checked.aln"
          "@manifest:bench/verify/elf_checked/elf_roots.txt")
-    (vec "PngCheckedExtracted" 'extracted "bench/verify/png_checked/PngCheckedExtracted.lean"
+    (vec "PngCheckedExtracted" 'extracted-typed "bench/verify/png_checked/PngCheckedExtracted.lean"
          "lib/png_checked.aln"
          "@manifest:bench/verify/png_checked/png_roots.txt")
     (vec "TarCheckedExtracted" 'extracted "bench/verify/tar_checked/TarCheckedExtracted.lean"
@@ -3754,16 +3754,16 @@
     (vec "GzipCheckedExtracted" 'extracted "bench/verify/gzip_checked/GzipCheckedExtracted.lean"
          "lib/gzip_checked.aln"
          "@manifest:bench/verify/gzip_checked/gzip_roots.txt")
-    (vec "GifCheckedExtracted" 'extracted "bench/verify/gif_checked/GifCheckedExtracted.lean"
+    (vec "GifCheckedExtracted" 'extracted-typed "bench/verify/gif_checked/GifCheckedExtracted.lean"
          "lib/gif_checked.aln"
          "@manifest:bench/verify/gif_checked/gif_roots.txt")
-    (vec "WavCheckedExtracted" 'extracted "bench/verify/wav_checked/WavCheckedExtracted.lean"
+    (vec "WavCheckedExtracted" 'extracted-typed "bench/verify/wav_checked/WavCheckedExtracted.lean"
          "lib/wav_checked.aln"
          "@manifest:bench/verify/wav_checked/wav_roots.txt")
-    (vec "BmpCheckedExtracted" 'extracted "bench/verify/bmp_checked/BmpCheckedExtracted.lean"
+    (vec "BmpCheckedExtracted" 'extracted-typed "bench/verify/bmp_checked/BmpCheckedExtracted.lean"
          "lib/bmp_checked.aln"
          "@manifest:bench/verify/bmp_checked/bmp_roots.txt")
-    (vec "WebpCheckedExtracted" 'extracted "bench/verify/webp_checked/WebpCheckedExtracted.lean"
+    (vec "WebpCheckedExtracted" 'extracted-typed "bench/verify/webp_checked/WebpCheckedExtracted.lean"
          "lib/webp_checked.aln"
          "@manifest:bench/verify/webp_checked/webp_roots.txt")
     (vec "ZstdCheckedExtracted" 'extracted "bench/verify/zstd_checked/ZstdCheckedExtracted.lean"
@@ -3772,10 +3772,10 @@
     (vec "Lz4CheckedExtracted" 'extracted "bench/verify/lz4_checked/Lz4CheckedExtracted.lean"
          "lib/lz4_checked.aln"
          "@manifest:bench/verify/lz4_checked/lz4_roots.txt")
-    (vec "FlacCheckedExtracted" 'extracted "bench/verify/flac_checked/FlacCheckedExtracted.lean"
+    (vec "FlacCheckedExtracted" 'extracted-typed "bench/verify/flac_checked/FlacCheckedExtracted.lean"
          "lib/flac_checked.aln"
          "@manifest:bench/verify/flac_checked/flac_roots.txt")
-    (vec "JpegCheckedExtracted" 'extracted "bench/verify/jpeg_checked/JpegCheckedExtracted.lean"
+    (vec "JpegCheckedExtracted" 'extracted-typed "bench/verify/jpeg_checked/JpegCheckedExtracted.lean"
          "lib/jpeg_checked.aln"
          "@manifest:bench/verify/jpeg_checked/jpeg_roots.txt")
     (vec "Bzip2CheckedExtracted" 'extracted "bench/verify/bzip2_checked/Bzip2CheckedExtracted.lean"
@@ -3784,7 +3784,7 @@
     (vec "XzCheckedExtracted" 'extracted "bench/verify/xz_checked/XzCheckedExtracted.lean"
          "lib/xz_checked.aln"
          "@manifest:bench/verify/xz_checked/xz_roots.txt")
-    (vec "TtfCheckedExtracted" 'extracted "bench/verify/ttf_checked/TtfCheckedExtracted.lean"
+    (vec "TtfCheckedExtracted" 'extracted-typed "bench/verify/ttf_checked/TtfCheckedExtracted.lean"
          "lib/ttf_checked.aln"
          "@manifest:bench/verify/ttf_checked/ttf_roots.txt")
     (vec "PeCheckedExtracted" 'extracted "bench/verify/pe_checked/PeCheckedExtracted.lean"

@@ -4,6 +4,7 @@
   (roots-file "bench/verify/gif_checked/gif_roots.txt")
   (roots-module "GifCheckedExtracted")
   (extracted-mod "GifCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/gif_checked/GifCheckedProof.lean")
   (mutants (
     ("F01_flags_allow_neg1" "gif_flags_and_color_table_entries_universal"
