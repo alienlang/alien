@@ -196,7 +196,7 @@
 ;;;   linalg   num.linalg and num.linalg_decomp zero-caps strict compiles, and pure GEMM/LU/Cholesky/QR/Sym-Eig/SVD suite (-O1/-O2/GC64K, AArch64 under qemu).
 ;;;   autodiff Strict forward, hyper-dual and reverse derivative oracles, LM convergence and SHA-256 parity, plus 54,000 edge cases at -O2/GC64K.
 ;;;   ann      ann.ann, ann.ann_hnsw, ann.ann_pq zero-caps strict compiles, exact/HNSW/PQ/IVF-PQ recall oracles, SHA-256 parity across -O1/-O2/GC64K/AArch64, 60,000 hostile/wide-int fuzz trials at -O2/GC64K, R74 regressions (f64-sound exact L2 certificate vs brute force, PQ centroid range, f64-sound PQ/IVF-PQ nearest-centroid certificates for far points, exact AHN1 slab round trip, stamped duplicate-edge checks; all modes + AArch64) and the full-degree AHN1 decode timing guard (tests/stdlib/data/ann_dos_time.aln, -O1/-O2).
-;;;   stats    stats / num.optim strict pure suites (R83 tail/scale and R85 beta-ppf/t-test scale regressions included), the Wave-T22 ported-library suite, AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
+;;;   stats    stats / num.optim strict pure suites (R83 tail/scale and R85 beta-ppf/t-test scale regressions included), the Wave-T22 ported-library suite, AArch64 -O2, and the pure-Alien exact rational and high-precision decimal numerical reference oracle (tests/data/stats_exact_reference.aln).
 ;;;   trees    trees strict pure exact search, clustering and boosting suites, also AArch64 -O2.
 ;;;   binfmt   {binfmt_wire,elf,dwarf_line,macho,pe,binfmt} zero-caps strict compiles, pure conformance suite (-O1/-O2/GC64K, AArch64 under qemu), crafted hostile-input + mutation fuzz suite (-O1/-O2/GC64K, AArch64 under qemu), R83 symbol-name budget regression and nested-range DWARF lookup timing guard (tests/stdlib/codec/binfmt_r83_lookup_time.aln, < 1 s), and live differential oracle vs GNU readelf/nm/objdump/addr2line (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without binutils).
 ;;;   bpe      bpe, bpe_pretok and text.wordpiece (--strict-types --caps none), AArch64 -O2 under QEMU,
@@ -2835,23 +2835,13 @@
         (run-marker-check repo-dir desc1 (list ts "-c" "0" bin "--call" call-fn) nil marker)
         (run-marker-check repo-dir desc8 (list ts "-c" "0-7" bin "--call" call-fn) nil marker)))))
 
-;; Generates a pure cross-check against live numerical libraries without making them test dependencies.
+;; Runs the pure-Alien exact rational and high-precision decimal numerical reference oracle for stats.core.
 (def run-stats-oracle (repo-dir alien tmp-dir tally) (!io !fs !exec)
-  (let* ((configured (env-nonempty-nil "ALIEN_PYTHON_BIN"))
-         (python (if (null configured) (sh/which "python3") configured)))
-    (if (or (null python) (not (sh/exec-p python)))
-      (progn (print "[SKIP] stats reference: python3 not found") tally)
-      (let* ((r (sh/exec-in-dir repo-dir (list (cons "OPENBLAS_NUM_THREADS" "1"))
-                   (list python "tests/data/stats_reference.py") ""))
-             (file (sh/path-join tmp-dir "stats_reference.aln")))
-        (print-skips (skip-lines (at r 2)))
-        (cond ((not (fx= (at r 0) 0))
-               (print (cat "[FAIL] generating stats reference: " (at r 2)))
-               (cons (car tally) (fx+ (cdr tally) 1)))
-          (t (write-file file (at r 1))
-             (run-marker-check repo-dir "stats Python numerical reference"
-               (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" file "--run" "main")
-               nil "STATS_REFERENCE_OK" tally)))))))
+  (let ((_tmp tmp-dir))
+    (run-marker-check repo-dir "stats pure-Alien exact/decimal numerical reference"
+      (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "tests/data/stats_exact_reference.aln"
+            "--run" "main")
+      nil "STATS_REFERENCE_OK" tally)))
 
 ;; Counts the displayed package headings, grouped classical modules, and scripting extension bullet entries.
 (def- catalog-count (lines apps scripts in-scripts)

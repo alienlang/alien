@@ -791,8 +791,8 @@ Every unprivileged Typed Alien-S systems module is checked mechanically by `buil
 
 Verified leaf & fuzz coverage across the repository:
 
-- **Differential fuzzing against C references (x86-64 & AArch64):**
-  - [`tests/run_alien_s_s1_fuzz.aln`](../tests/run_alien_s_s1_fuzz.aln): differentially fuzzes all arithmetic, bit, slice, struct, trap-boundary, and BCE forms against [`tests/alien_s_s1_fuzz_ref.c`](../tests/alien_s_s1_fuzz_ref.c).
+- **Differential fuzzing against independent reference oracles (x86-64 & AArch64):**
+  - [`tests/run_alien_s_s1_fuzz.aln`](../tests/run_alien_s_s1_fuzz.aln): differentially fuzzes all arithmetic, bit, slice, struct, trap-boundary, and BCE forms against the pure-Alien hosted reference interpreter [`tests/alien_s/alien_s_s1_fuzz_ref.aln`](../tests/alien_s/alien_s_s1_fuzz_ref.aln).
   - [`tests/alien_s/run_alien_s_s2_p1c_fuzz.aln`](../tests/alien_s/run_alien_s_s2_p1c_fuzz.aln): differentially fuzzes 2,048 generated leaves exercising checked MMIO, fences across `call-leaf` chains, loop versioning/hoisting, read-modify-write, proven-nonzero `tzcnt`, and eager conditions.
   - [`tests/alien_s/run_alien_s_s2_atomics_test.aln`](../tests/alien_s/run_alien_s_s2_atomics_test.aln) and [`tests/alien_s/run_alien_s_s2_mmio_test.aln`](../tests/alien_s/run_alien_s_s2_mmio_test.aln): verify checked 64-bit atomics, `(attrs isr)` hygiene, MMIO alignment traps, and privileged x86-64/AArch64 ISA intrinsics.
 - **Production `--strict-unpriv` bare-metal leaf suites (both x86-64 & AArch64):**

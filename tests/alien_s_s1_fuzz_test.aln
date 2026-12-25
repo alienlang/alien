@@ -1,8 +1,8 @@
 ;; tests/alien_s_s1_fuzz_test.aln -- Typed Alien-S S1 deterministic differential fuzz and edge-case driver
 ;; Appended to build/xa_compiler_all.aln by tests/run_alien_s_s1_fuzz.aln, which runs the emitted x86-64 and
-;; AArch64 ELFs against the C reference oracle tests/alien_s_s1_fuzz_ref.c on identical stdin case lines.
-;; Each ELF reads `mode len args...` from stdin, writes one 16-digit hex line per result to stdout and exits 0,
-;; or exits 99 (rt_prim_oob) on a bounds or value-range trap with no output, exactly like the C reference.
+;; AArch64 ELFs against the pure-Alien hosted reference interpreter tests/alien_s/alien_s_s1_fuzz_ref.aln on
+;; identical stdin case lines. Each ELF reads `mode len args...` from stdin, writes one 16-digit hex line per
+;; result to stdout and exits 0, or exits 99 (rt_prim_oob) on a bounds or value-range trap with no output.
 
 ;; Byte size of the ELF data buffer the probes may address (len arguments must stay at or below it).
 (def xa-s1f-data-cap () 69632)
@@ -1054,6 +1054,19 @@
   (xa-s1f-emit-variants (xa-s1f-mod-forms-with (xa-s1f-rp-forms rp-path)) target
     (cons (xa-s1f-entry-x64) (xa-s1f-entry-a64)) (xa-s1f-data) out-prefix))
 
+;; Serializes forms one per line into sb so the pure-Alien reference interpreter evaluates the exact module.
+(def xa-s1f-dump-forms-loop (forms sb)
+  (if (null forms)
+    (strbuf-to-str sb)
+    (xa-s1f-dump-forms-loop (cdr forms)
+      (strbuf-push-str! (strbuf-push-str! sb (str (car forms))) "\n"))))
+
+;; Writes the full S1 fuzz module S-expressions (struct layouts + all leaves + mode 9 rp leaves) to out-path.
+(def xa-s1f-dump-mod (out-path rp-path) (!fs-ro !fs-rw)
+  (write-file out-path
+    (xa-s1f-dump-forms-loop (xa-s1f-mod-forms-with (xa-s1f-rp-forms rp-path)) (strbuf-new 65536)))
+  "ok")
+
 ;; Aliasing probe: the native caller passes one buffer as both a mutable and a read-only slice, so loads through
 ;; the read-only view must observe stores through the mutable one (no alias-based load forwarding or hoisting).
 (def xa-s1f-alias-forms ()
@@ -1192,7 +1205,7 @@
     (xa-s1f-reject "unknown-field"
       '((struct-layout S (a u32)) (def f ((s (slice u8))) -> i64 (return (field-get S b s 0)))) "unknown field")
     (xa-s1f-reject "unknown-struct" '((def f ((s (slice u8))) -> i64 (return (sizeof Nope)))) "unknown struct-layout")
-    (xa-s1f-reject "i32-field" '((struct-layout S (a i32))) "field type must be")
+    (xa-s1f-reject "unknown-field-type" '((struct-layout S (a bogusty))) "unknown struct-layout field type")
     (xa-s1f-reject "literal-2^63" '((def f () -> i64 (return 9223372036854775808))) "out of range")
     (xa-s1f-reject "break-outside" '((def f () -> i64 (break) (return 0))) "break outside while")
     (xa-s1f-reject "dup-let" '((def f () -> i64 (let ((a i64 1) (a i64 2)) (return a)))) "duplicate let binding")))

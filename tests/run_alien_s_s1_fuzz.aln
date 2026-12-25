@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
-;;; tests/run_alien_s_s1_fuzz.aln -- Typed Alien-S S1 differential fuzz: x86-64 + AArch64 vs a C reference oracle
-;;; Usage: [COMPILER=build/alien-compiler] [S1_FUZZ_SCALE=1] [S1_FUZZ_SEED=1] [ALIEN_SANITIZER_CC=clang] ./tests/run_alien_s_s1_fuzz.aln [work-dir]
+;;; tests/run_alien_s_s1_fuzz.aln -- Typed Alien-S S1 differential fuzz: x86-64 + AArch64 vs pure-Alien reference
+;;; Usage: [COMPILER=build/alien-compiler] [ALIEN=build/alien] [S1_FUZZ_SCALE=1] [S1_FUZZ_SEED=1] ./tests/run_alien_s_s1_fuzz.aln [work-dir]
 ;;; Builds tests/alien_s_s1_fuzz_test.aln into a driver, runs its static checks, emits o0/opt/fast-RA ELFs for
-;;; x86-64 and AArch64, builds tests/alien_s_s1_fuzz_ref.c with gcc -O2 and clang -fsanitize=address,undefined,
+;;; x86-64 and AArch64, builds the pure-Alien hosted reference interpreter tests/alien_s/alien_s_s1_fuzz_ref.aln
+;;; at -O2 and -O1 (exact arbitrary-precision int mod 2^64 semantics over the dumped S1 module S-expressions),
 ;;; and requires byte-identical stdout plus exit code (0, or 99 for a trap) on every deterministic case line.
 
 (import str :as s)
@@ -68,7 +69,7 @@
               (each (store-vals w) a2
                 (lambda (v a3) (cons (case-line (list 3 ln op idx v (dump-base ln))) a3))))))))))
 
-;; Struct fields as (sid fid off w size) for targeted base probes (the C oracle decides the outcome).
+;; Struct fields as (sid fid off w size) for targeted base probes (the reference interpreter decides the outcome).
 (def- struct-fields () -> list
   '((0 0 0 1 40) (0 1 2 2 40) (0 2 4 4 40) (0 3 8 8 40) (0 4 16 1 40) (0 5 24 8 40) (0 6 32 2 40)
     (1 0 0 1 26) (1 1 1 2 26) (1 2 3 4 26) (1 3 7 8 26) (1 4 15 1 26) (1 5 16 8 26) (1 6 24 2 26)
@@ -148,7 +149,7 @@
         (struct-probe-cases
           (each (mem-lens) (fuzz-cases scale nil) (lambda (ln a) (trap-cases-len ln a)))))))))
 
-;;; ---- Mode 9: random typed Alien-S programs and their C translation ----
+;;; ---- Mode 9: random typed Alien-S programs ----
 ;;; Each choice is a pure hash of a path integer, so generation needs no threaded PRNG state.
 
 ;; Mixes a path integer into a 31-bit pseudo-random value.
@@ -333,102 +334,15 @@
                               '(while (< q (len d)) (set! h (* (bit-xor h (at d q)) 1099511628211)) (set! q (+ q 1)))
                               '(return (call-leaf emit_hex out pos h)))))))
 
-;; Decimal C literal for an i64 (INT64_MIN spelled as an expression).
-(def- c-int ((x any)) -> str
-  (if (= x -9223372036854775808) "INT64_MIN" (cat "(" (str x) "LL)")))
-
-;; Byte offset and width of a Mix field for the C translation.
+;; Byte offset and width of a Mix field for guard-span sizing.
 (def- mix-field ((f any)) -> list
   (cdr (assoc f '((a 0 1) (b 2 2) (c 4 4) (d 8 8) (e 16 1) (f 24 8) (g 32 2)))))
 
-;; Value of key k in association list al, or nil when absent.
-(def- alist-get ((k any) (al list)) -> any
-  (let ((e (assoc k al))) (if (null e) nil (cdr e))))
-
-;; C function name for a binary typed Alien-S operator.
-(def- c-binop ((op any)) -> any
-  (alist-get op '((+ . "add") (- . "sub") (* . "mul") (shl . "shl") (shr . "shr") (sar . "sar"))))
-
-;; Translates a typed Alien-S expression or condition to C.
-(def- c-expr ((x any)) -> str
-  (cond
-    ((numberp x) (c-int x))
-    ((symbolp x) (symbol-to-string x))
-    ((equal x '(len s)) "s.len")
-    ((not (null (c-binop (car x)))) (cat (c-binop (car x)) "(" (c-expr (nth 1 x)) ", " (c-expr (nth 2 x)) ")"))
-    ((eq (car x) 'bit-and) (cat "(" (c-expr (nth 1 x)) " & " (c-expr (nth 2 x)) ")"))
-    ((eq (car x) 'bit-xor) (cat "(" (c-expr (nth 1 x)) " ^ " (c-expr (nth 2 x)) ")"))
-    ((eq (car x) 'if) (cat "((" (c-expr (nth 1 x)) ") ? " (c-expr (nth 2 x)) " : " (c-expr (nth 3 x)) ")"))
-    ((eq (car x) 'sizeof) "((i64)sizeof(struct Mix))")
-    ((eq (car x) 'at) (cat "at(s, " (c-expr (nth 2 x)) ")"))
-    ((eq (car x) 'load-u16) (cat "ldw(s, " (c-expr (nth 2 x)) ", 2)"))
-    ((eq (car x) 'load-u32) (cat "ldw(s, " (c-expr (nth 2 x)) ", 4)"))
-    ((eq (car x) 'load-u64) (cat "ldw(s, " (c-expr (nth 2 x)) ", 8)"))
-    ((eq (car x) 'field-get)
-     (let ((fw (mix-field (nth 2 x))))
-       (cat "fget(s, " (str (nth 0 fw)) ", " (str (nth 1 fw)) ", " (c-expr (nth 4 x)) ")")))
-    ((eq (car x) 'and) (cat "(" (string-join (map-list c-expr (cdr x) nil) " && ") ")"))
-    ((eq (car x) 'or) (cat "(" (string-join (map-list c-expr (cdr x) nil) " || ") ")"))
-    ((eq (car x) 'not) (cat "(!" (c-expr (nth 1 x)) ")"))
-    ((member (car x) '(u< u<= u> u>=))
-     (cat "((u64)" (c-expr (nth 1 x)) " " (substring (symbol-to-string (car x)) 1 (len (symbol-to-string (car x))))
-          " (u64)" (c-expr (nth 2 x)) ")"))
-    (t (cat "(" (c-expr (nth 1 x)) " " (if (eq (car x) '=) "==" (symbol-to-string (car x))) " "
-            (c-expr (nth 2 x)) ")"))))
-
-;; Translates a statement list to C, one statement per line.
-(def- c-stmts ((xs list) (tmp any)) -> str
-  (string-join (map-list (lambda (x) (c-stmt x tmp)) xs nil) "\n"))
-
-;; Translates one typed Alien-S statement to C (let/let* bind through a temporary so a same-name init reads the
-;; outer variable, as in Alien-S).
-(def- c-stmt ((x any) (tmp any)) -> str
-  (let ((op (car x)))
-    (cond
-      ((eq op 'set!) (cat (symbol-to-string (nth 1 x)) " = " (c-expr (nth 2 x)) ";"))
-      ((eq op 'return) (cat "return " (c-expr (nth 1 x)) ";"))
-      ((eq op 'break) "break;")
-      ((eq op 'progn) (cat "{\n" (c-stmts (cdr x) tmp) "\n}"))
-      ((eq op 'if)
-       (cat "if (" (c-expr (nth 1 x)) ") " (c-stmt (nth 2 x) tmp)
-            (if (= (length x) 4) (cat " else " (c-stmt (nth 3 x) tmp)) "")))
-      ((eq op 'while) (cat "while (" (c-expr (nth 1 x)) ") {\n" (c-stmts (cdr (cdr x)) tmp) "\n}"))
-      ((or (eq op 'let) (eq op 'let*))
-       (let* ((bd (car (nth 1 x))) (tv (cat "rp_t" (str tmp))) (nm (symbol-to-string (nth 0 bd))))
-         (cat "{ i64 " tv " = " (c-expr (nth 2 bd)) "; { i64 " nm " = " tv "; (void)" nm ";\n"
-              (c-stmts (cdr (cdr x)) (+ tmp 1)) "\n} }")))
-      ((eq op 'put!) (cat "stw(s, " (c-expr (nth 2 x)) ", 1, " (c-expr (nth 3 x)) ");"))
-      ((eq op 'put-u16!) (cat "stw(s, " (c-expr (nth 2 x)) ", 2, " (c-expr (nth 3 x)) ");"))
-      ((eq op 'put-u32!) (cat "stw(s, " (c-expr (nth 2 x)) ", 4, " (c-expr (nth 3 x)) ");"))
-      ((eq op 'put-u64!) (cat "stw(s, " (c-expr (nth 2 x)) ", 8, " (c-expr (nth 3 x)) ");"))
-      ((eq op 'field-put!)
-       (let ((fw (mix-field (nth 2 x))))
-         (cat "fput(s, " (str (nth 0 fw)) ", " (str (nth 1 fw)) ", " (c-expr (nth 4 x)) ", " (c-expr (nth 5 x)) ");")))
-      (t (error (cat "c-stmt: unsupported " (str x)))))))
-
-;; C translation of one rp leaf form.
-(def- c-leaf ((f any)) -> str
-  (let ((body (nth 5 f)))
-    (cat "static i64 " (symbol-to-string (nth 1 f)) "(slice s, i64 a, i64 b) {\n"
-         "  i64 i = a, j = b, k = 0, acc = 0, g = 0;\n  (void)i; (void)j; (void)k;\n"
-         (c-stmts (cdr (cdr body)) 0) "\n}\n")))
-
-;; C rp_dispatch mirroring rp-dispatch-form.
-(def- c-dispatch ((n any)) -> str
-  (cat "typedef i64 (*rp_fn)(slice, i64, i64);\nstatic const rp_fn RP[" (str n) "] = {"
-       (string-join (map-list (lambda (x) (cat "rp_" (str x))) (range 0 n nil) nil) ", ") "};\n"
-       "static i64 rp_dispatch(slice st, slice d, slice out) {\n"
-       "  i64 n = ldw(st, 16, 8), a = ldw(st, 24, 8), b = ldw(st, 32, 8);\n"
-       "  i64 r = (n >= 0 && n < " (str n) ") ? RP[n](d, a, b) : -1;\n"
-       "  i64 pos = emit_hex(out, 0, r);\n  return emit_hex(out, pos, fnv(d));\n}\n"))
-
-;; Writes rp.sexp (Alien-S leaves + dispatcher) and rp_gen.c (C translation) for n leaves from seed.
+;; Writes rp.sexp (Alien-S leaves + dispatcher) for n leaves from seed.
 (def- write-rp ((work str) (seed any) (n any)) -> bool !fs
   (let ((leaves (map-list (lambda (x) (rp-leaf seed x)) (range 0 n nil) nil)))
     (write-file (cat work "/rp.sexp")
       (cat (string-join (map-list (lambda (f) (str f)) (append leaves (list (rp-dispatch-form n))) nil) "\n") "\n"))
-    (write-file (cat work "/rp_gen.c")
-      (cat (string-join (map-list c-leaf leaves nil) "\n") "\n" (c-dispatch n)))
     t))
 
 ;; Mode 9 case lines: every leaf over slice lengths and (a, b) pairs, prepended to acc in reverse.
@@ -487,14 +401,13 @@
           (print (cat "  got:  " (clip (case-text got i))))))
       nil)))
 
-;; Compiles the C reference with cc and flags into out, returning out or nil after printing SKIP or FAIL.
-(def- build-ref ((cc (? str)) (flags (list str)) (out str) (label str)) -> (? str) (!io !exec)
-  (if (null cc)
-    (progn (print (cat "[SKIP] S1 fuzz " label " reference: compiler not found")) nil)
-    (let ((r (sh/exec-cmd (append (list cc) flags (list "-o" out "tests/alien_s_s1_fuzz_ref.c")) "")))
-      (if (= (at r 0) 0)
-        out
-        (progn (print (cat "[FAIL] S1 fuzz " label " reference build: " (clip (cat (at r 1) (at r 2))))) nil)))))
+;; Compiles the pure-Alien hosted reference interpreter with alien-bin and opt-flag into out, returning out or nil.
+(def- build-ref-aln ((alien-bin str) (comp str) (opt-flag str) (out str) (label str)) -> (? str) (!io !exec)
+  (let ((r (sh/exec-cmd (list alien-bin opt-flag "--compiler" comp "--lib-dir" "lib"
+                              "--file" "tests/alien_s/alien_s_s1_fuzz_ref.aln" "--bin" out) "")))
+    (if (= (at r 0) 0)
+      out
+      (progn (print (cat "[FAIL] S1 fuzz " label " reference build: " (clip (cat (at r 1) (at r 2))))) nil))))
 
 ;; Number of generated random-program leaves for a scale factor.
 (def- rp-count ((scale any)) -> any
@@ -504,11 +417,7 @@
 (def- rp-seed () -> any !exec
   (let ((v (s/parse-pos-int (env-nonempty "S1_FUZZ_SEED" "1")))) (if (null v) 1 v)))
 
-;; C preprocessor flag including the generated rp_gen.c translation.
-(def- rp-define ((work str)) -> str
-  (cat "-DS1_RP_GEN=\"" work "/rp_gen.c\""))
-
-;; Generates the random programs, runs the driver's static checks and emits the six ELFs; true on success.
+;; Generates the random programs, runs the driver's static checks, dumps mod.sexp and emits the six ELFs; true on success.
 (def- prepare ((st-bin str) (work str) (scale any)) -> bool (!fs !io !exec)
   (let* ((_g (write-rp work (rp-seed) (rp-count scale)))
          (stat (sh/exec-cmd (list st-bin "--call" "xa-s1f-check-static") ""))
@@ -519,11 +428,12 @@
              (cat "[FAIL] S1 static checks: " (clip (cat (at stat 1) (at stat 2))))))
     (if (not ok-stat)
       nil
-      (let* ((e1 (sh/exec-cmd (list st-bin "--call" "xa-s1f-emit" "--args" (cat "(\"x86-64\" \"" work "/x64\" \"" work "/rp.sexp\")")) ""))
+      (let* ((dm (sh/exec-cmd (list st-bin "--call" "xa-s1f-dump-mod" "--args" (cat "(\"" work "/mod.sexp\" \"" work "/rp.sexp\")")) ""))
+             (e1 (sh/exec-cmd (list st-bin "--call" "xa-s1f-emit" "--args" (cat "(\"x86-64\" \"" work "/x64\" \"" work "/rp.sexp\")")) ""))
              (e2 (sh/exec-cmd (list st-bin "--call" "xa-s1f-emit" "--args" (cat "(\"aarch64\" \"" work "/a64\" \"" work "/rp.sexp\")")) "")))
-        (if (and (= (at e1 0) 0) (= (at e2 0) 0))
+        (if (and (= (at dm 0) 0) (= (at e1 0) 0) (= (at e2 0) 0))
           t
-          (progn (print (cat "[FAIL] S1 fuzz ELF emission: " (clip (cat (at e1 2) (at e2 1) (at e2 2))))) nil))))))
+          (progn (print (cat "[FAIL] S1 fuzz ELF emission: " (clip (cat (at dm 2) (at e1 2) (at e2 1) (at e2 2))))) nil))))))
 
 ;; Runs the aliasing probe ELF variants of one target (optionally under runner) and requires exit 42 from each.
 (def- alias-ok ((st-bin str) (work str) (target str) (runner (? str))) -> bool (!io !exec)
@@ -543,22 +453,24 @@
       (print (cat (if good "[PASS] " "[FAIL] ") "S1 alias probe " target "-" (car vs) ": exit " (str (at r 0))))
       (alias-run work target runner (cdr vs) (and ok good)))))
 
-;; Job list `(name cmd...)`: available C references, the three x86-64 variants and (under qemu) AArch64 variants.
-(def- job-list ((work str) (ref-gcc (? str)) (ref-san (? str)) (qemu (? str))) -> list !io
+;; Shell fragment running the pure-Alien reference interpreter in batch mode in the background and recording its PID.
+(def- run-ref-job ((bin str) (mod-file str) (cases-file str) (out-file str) (pid-var str)) -> str
+  (cat "( " (shq bin) " batch " (shq mod-file) " " (shq cases-file) " " (shq out-file) " ) & " pid-var "=$!\n"))
+
+;; ELF job list `(name cmd...)`: the three x86-64 variants and (under qemu) AArch64 variants.
+(def- elf-job-list ((work str) (qemu (? str))) -> list !io
   (append
-    (if (null ref-gcc) nil (list (list "ref-gcc" ref-gcc)))
-    (if (null ref-san) nil (list (list "ref-san" ref-san)))
     (map-list (lambda (v) (list (cat "x86-64-" v) (cat work "/x64-" v ".elf"))) (list "o0" "opt" "fast") nil)
     (if (null qemu)
       (progn (print "[SKIP] S1 fuzz aarch64 execution: qemu-aarch64 not found") nil)
       (map-list (lambda (v) (list (cat "aarch64-" v) qemu (cat work "/a64-" v ".elf"))) (list "o0" "opt" "fast") nil))))
 
-;; Compares every job log except the oracle's own against the oracle log.
-(def- check-all ((jobs list) (work str) (oracle-name str) (oracle str) (cases list) (ok bool)) -> bool (!fs-ro !io)
-  (if (null jobs)
+;; Compares every job name except the oracle's own against the oracle log.
+(def- check-all ((names (list str)) (work str) (oracle-name str) (oracle str) (cases list) (ok bool)) -> bool (!fs-ro !io)
+  (if (null names)
     ok
-    (let ((nm (car (car jobs))))
-      (check-all (cdr jobs) work oracle-name oracle cases
+    (let ((nm (car names)))
+      (check-all (cdr names) work oracle-name oracle cases
         (if (equal nm oracle-name)
           ok
           (and (check-log nm (read-file (cat work "/log-" nm ".txt")) oracle-name oracle cases) ok))))))
@@ -571,45 +483,36 @@
          (ok (and (not (null pre)) (= (at (sh/exec-cmd (append pre (list "/bin/true")) "") 0) 0))))
     (if ok pre (progn (print "[SKIP] S1 fuzz memory cap: systemd-run user scope not available") nil))))
 
-;; Sanitizer oracle compiler: $ALIEN_SANITIZER_CC, else clang, kept only if it links an ASan+UBSan program, so a
-;; compiler without sanitizer runtimes reports SKIP rather than a reference-build FAIL.
-(def- san-cc ((work str)) -> (? str) (!fs-ro !fs !io !exec)
-  (let* ((env (env-nonempty "ALIEN_SANITIZER_CC" "")) (cc (if (equal env "") (sh/which "clang") env))
-         (src (cat work "/san_probe.c")) (bin (cat work "/san_probe")))
-    (cond ((null cc) (progn (print "[SKIP] S1 fuzz clang ASan+UBSan reference: clang not found") nil))
-          ((and (write-file src "int main(void) { return 0; }\n")
-                (= (at (sh/exec-cmd (list cc "-fsanitize=address,undefined" "-o" bin src) "") 0) 0)) cc)
-          (t (progn (print (cat "[SKIP] S1 fuzz clang ASan+UBSan reference: " cc " links no sanitizer runtime"
-                                " (set ALIEN_SANITIZER_CC)")) nil)))))
-
-;; Builds the C references, runs every job over all cases in one parallel shell, and checks the logs.
-(def- run-jobs ((work str) (qemu (? str)) (scale any)) -> bool (!fs-ro !fs !io !exec)
+;; Builds the pure-Alien reference interpreters (-O2 and -O1), runs every job in parallel, and checks the logs.
+(def- run-jobs ((work str) (alien-bin str) (comp str) (qemu (? str)) (scale any)) -> bool (!fs-ro !fs !io !exec)
   (let* ((cases (all-cases scale (rp-count scale)))
          (cases-file (cat work "/cases.txt"))
+         (mod-file (cat work "/mod.sexp"))
          (_w (write-file cases-file (cat (string-join cases "\n") "\n")))
-         (gcc (sh/which "gcc"))
-         (clang (san-cc work))
-         (ref-gcc (build-ref gcc (list "-O2" "-std=c11" "-Wall" (rp-define work)) (cat work "/ref-gcc") "gcc -O2"))
-         (ref-san (if (null clang) nil
-                    (build-ref clang (list "-O1" "-g" "-std=c11" "-Wall" (rp-define work) "-fsanitize=address,undefined"
-                                           "-fno-sanitize-recover=all") (cat work "/ref-san") "clang ASan+UBSan")))
-         (jobs (job-list work ref-gcc ref-san qemu))
-         (script (cat "ASAN_OPTIONS=detect_leaks=1:exitcode=86; export ASAN_OPTIONS\n"
-                      "UBSAN_OPTIONS=halt_on_error=1:exitcode=87; export UBSAN_OPTIONS\n"
-                      (string-join (map-list (lambda (j) (run-job cases-file (cat work "/log-" (car j) ".txt") (cdr j)))
-                                     jobs nil) "")
-                      "wait\n"))
-         (_r (sh/exec-cmd (append (mem-cap-prefix) (list "/bin/sh" "-c" script)) ""))
-         (oracle-name (cond ((not (null ref-gcc)) "ref-gcc") ((not (null ref-san)) "ref-san") (t "x86-64-o0")))
-         (oracle (read-file (cat work "/log-" oracle-name ".txt"))))
-    (if (null ref-gcc) (print (cat "[SKIP] S1 fuzz gcc oracle: gcc not available, comparing against " oracle-name)))
-    (print (cat "S1 fuzz: " (str (length cases)) " cases x " (str (length jobs)) " runners"))
-    (check-all jobs work oracle-name oracle cases t)))
+         (ref-o2 (build-ref-aln alien-bin comp "-O2" (cat work "/ref-aln-o2") "pure-Alien -O2"))
+         (ref-o1 (build-ref-aln alien-bin comp "-O1" (cat work "/ref-aln-o1") "pure-Alien -O1")))
+    (if (or (null ref-o2) (null ref-o1))
+      nil
+      (let* ((elf-jobs (elf-job-list work qemu))
+             (all-names (append (list "ref-aln-o2" "ref-aln-o1") (map-list (lambda (j) (car j)) elf-jobs nil)))
+             (script (cat (run-ref-job ref-o2 mod-file cases-file (cat work "/log-ref-aln-o2.txt") "p_o2")
+                          (run-ref-job ref-o1 mod-file cases-file (cat work "/log-ref-aln-o1.txt") "p_o1")
+                          (string-join (map-list (lambda (j) (run-job cases-file (cat work "/log-" (car j) ".txt") (cdr j)))
+                                         elf-jobs nil) "")
+                          "rc=0; wait \"$p_o2\" || rc=1; wait \"$p_o1\" || rc=1; wait; exit \"$rc\"\n"))
+             (r (sh/exec-cmd (append (mem-cap-prefix) (list "/bin/sh" "-c" script)) ""))
+             (oracle-name "ref-aln-o2"))
+        (if (not (= (at r 0) 0))
+          (progn (print (cat "[FAIL] S1 fuzz runner shell exit " (str (at r 0)) ": " (clip (cat (at r 1) (at r 2))))) nil)
+          (let ((oracle (read-file (cat work "/log-" oracle-name ".txt"))))
+            (print (cat "S1 fuzz: " (str (length cases)) " cases x " (str (length all-names)) " runners"))
+            (check-all all-names work oracle-name oracle cases t)))))))
 
 ;; Build combined compiler+fuzz driver and run the S1 differential suite on x86-64 and AArch64.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((args (cdr (sys-argv)))
          (comp (env-nonempty "COMPILER" "build/alien-compiler"))
+         (alien-bin (env-nonempty "ALIEN" "build/alien"))
          (scale (let ((v (s/parse-pos-int (env-nonempty "S1_FUZZ_SCALE" "1")))) (if (and (numberp v) (> v 0)) v 1)))
          (work (if (pairp args) (car args) (sh/mktemp-dir "alien-s-s1-fuzz")))
          (own-work (null args))
@@ -630,7 +533,7 @@
           (let ((ok (and (prepare st-bin work scale)
                          (alias-ok st-bin work "x86-64" nil)
                          (if (null qemu) t (alias-ok st-bin work "aarch64" qemu))
-                         (run-jobs work qemu scale))))
+                         (run-jobs work alien-bin comp qemu scale))))
             (if own-work (sh/rm-rf work))
             (if ok
               (progn (print "[PASS] alien-s S1 differential fuzz ok") 0)
