@@ -2192,12 +2192,12 @@
 
 ;; Source fixture shared by the runtime regression corpus and the AIR verifier suites.
 (def xav-air-funcall-mv-path () -> str
-  "tests/regress/sol/sol1_r5_funcall_mv.aln")
+  "tests/regress/sol/codegen_shapes/sol1_r5_funcall_mv.aln")
 
 ;; Regression source shared with the runtime corpus: generic `*` by a constant against fact-trusted fixnums (typed call
 ;; results, closed-world parameters) kept live across allocating calls must stay R1-clean at -O1, M4b and -O2.
 (def xav-air-mulfx-path () -> str
-  "tests/regress/sol/sol4_r28_mul_const_trusted_ok.aln")
+  "tests/regress/sol/codegen_shapes/sol4_r28_mul_const_trusted_ok.aln")
 
 ;; Regression source shared with the runtime corpus: inline `fxmulhi`, word-load and strbuf-append results kept live
 ;; across allocating calls, typed and untyped, must stay R1-clean at -O1, M4b and -O2.
@@ -2218,11 +2218,11 @@
 ;; Regression sources for R63 MED-1: catch handlers receiving delivered values in rax after throwing points where rax
 ;; carried fpm key 56 must clear key 56 on rax and verify clean across AIR, AIR-M4b and AIR -O2.
 (def xav-air-cr-loop-path () -> str
-  "tests/regress/conc/act3_pmap_cr_loop.aln")
+  "tests/regress/conc/catch_and_errors/act3_pmap_cr_loop.aln")
 
 ;; Regression source for R63 MED-1: arena catch-handler paths that spill delivered values in rax must verify clean.
 (def xav-air-arena-hnd-path () -> str
-  "tests/regress/w/w9_arena_handler_def_gc64k.aln")
+  "tests/regress/w/native_codegen/w9_arena_handler_def_gc64k.aln")
 
 ;; Regression source shared with the runtime corpus: `def-` helpers returning a raw `f64` that end in closure,
 ;; `funcall`, `apply` and `dyn` calls (each a call, a return check and an unbox before `ret`, never a tail jump).

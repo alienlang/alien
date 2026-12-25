@@ -8,7 +8,7 @@
 
 ;; Keep the command-line entry's exact-name success and prefix-only miss distinct.
 (def main () !exec
-  (let* ((cmd (list "./build/alien-compiler" "--jit-aln" "tests/regress/sol/sol_r15_livecodegen_lookup.aln" "--call"))
+  (let* ((cmd (list "./build/alien-compiler" "--jit-aln" "tests/regress/sol/treeshake_and_code_size/sol_r15_livecodegen_lookup.aln" "--call"))
          (ok (sys-exec (append cmd (list "r15-jit-entry")) ""))
          (miss (sys-exec (append cmd (list "r15-jit-entr")) "")))
     (list (car ok) (cadr ok) (not (fx= (car miss) 0)))))

@@ -286,7 +286,7 @@
 
 ;; Checks >= 64-fn parallel -O2 ABI safety (`raw-f64-v2` i64/string overflow GPRs + `raw-mv`) and `ptw-outer` twin.
 (def- check-abi-safe ((alien str) (comp str) (dir str)) -> i64 (!io !fs-ro !fs !exec)
-  (let* ((ap "tests/regress/o/o2_ptw_par_ge64_abi_ok.aln")
+  (let* ((ap "tests/regress/o/o2_vectorize_and_strings/o2_ptw_par_ge64_abi_ok.aln")
          (b1 (join-path dir "abi_o1")) (b2 (join-path dir "abi_o2"))
          (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" ap "--bin" b1) ""))
          (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--file" ap "--bin" b2) ""))

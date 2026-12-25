@@ -12,7 +12,7 @@
 ;;;   3. Cold compile time (fresh `alien-compiler` process, best of 5) of examples/hello_pure.aln and
 ;;;      examples/traits_demo.aln at -O1 and -O2: printed, and -O2 gated at P12_O2_CEIL_MS
 ;;;      (default 250 ms, load tolerant under a parallel `make test`; benchmarks set a tighter value).
-;;;   4. AOT backtrace parity: tests/regress/w/w2_air_bt_rev_fixes.aln and neon_r3_r4l2_btbl_toplev_lam.aln at -O1 and
+;;;   4. AOT backtrace parity: tests/regress/w/backtraces_errors_and_tail_calls/w2_air_bt_rev_fixes.aln and neon_r3_r4l2_btbl_toplev_lam.aln at -O1 and
 ;;;      -O2 on x86-64 (and AArch64 under qemu-aarch64) print their .expected line.
 ;;;   5. `alien-ir-verify` on the corpus and both backtrace programs (x86-64 and AArch64) and on the -O2 AIR-L dump.
 ;;; Missing optional tools print [SKIP]. Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [P12_O2_CEIL_MS=...] \
@@ -229,8 +229,8 @@
   (if (not (sh/exec-p irv))
     (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0)
     (let ((rd (sh/exec-cmd (list irv "--air-file" dump) "")))
-      (fx+ (fx+ (irv-file irv src) (irv-file irv "tests/regress/w/w2_air_bt_rev_fixes.aln"))
-           (fx+ (irv-file irv "tests/regress/neon/neon_r3_r4l2_btbl_toplev_lam.aln")
+      (fx+ (fx+ (irv-file irv src) (irv-file irv "tests/regress/w/backtraces_errors_and_tail_calls/w2_air_bt_rev_fixes.aln"))
+           (fx+ (irv-file irv "tests/regress/neon/runtime_and_data/neon_r3_r4l2_btbl_toplev_lam.aln")
                 (report (fx= (at rd 0) 0) "alien-ir-verify --air-file (corpus -O2 AIR-L)"
                   (s/trunc (cat (at rd 1) (at rd 2)) 600 "...")))))))
 

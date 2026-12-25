@@ -342,7 +342,7 @@
                 (cat "wc=" (cat (str wc-sz) (cat " nc=" (str nc-sz))))))
          (hwf (jp dir "havlak_wc.wasm"))
          (chw (sh/exec-cmd (list "build/alien" "-O2" "--target" "wasm32-wasi" "--wasm-strip" "--wasm-compact"
-                                 "--file" "tests/regress/o/o2_r5_havlak_opt.aln" "--out-obj" hwf) ""))
+                                 "--file" "tests/regress/o/o2_ranges_and_loops/o2_r5_havlak_opt.aln" "--out-obj" hwf) ""))
          (hwc-sz (if (fx= (at chw 0) 0) (fsz hwf) -1))
          (fhv (ck (and (fx= (at chw 0) 0) (fx> hwc-sz 0) (fx<= hwc-sz 28240))
                 (cat "Wasm32 compact size pin (o2_r5_havlak_opt, xa-air-ptw-worth-p): " (str hwc-sz) " B <= 28240 B")

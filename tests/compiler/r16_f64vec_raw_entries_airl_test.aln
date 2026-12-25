@@ -1,13 +1,13 @@
 #!/usr/bin/env alien-run
 ;;; tests/compiler/r16_f64vec_raw_entries_airl_test.aln -- raw-entry lowering gate for f64-vec BLAS-1 builtins
 ;;; Checks, in order:
-;;;   1. `alien --emit-air-l` at -O1 and -O2 on tests/regress/codegen/f64vec_blas_raw_scalar.aln: an `f64-vec-axpy` (allocating
+;;;   1. `alien --emit-air-l` at -O1 and -O2 on tests/regress/codegen/float_lowering_and_reductions/f64vec_blas_raw_scalar.aln: an `f64-vec-axpy` (allocating
 ;;;      or in place) or `f64-vec-scale` whose scalar is computed unboxed or proven f64 calls its raw-scalar entry
 ;;;      (`rt_b_f64_vec_axpy_u`, `rt_fbip_f64_vec_axpy_u`, `rt_b_f64_vec_scale_u`) and boxes no f64, while a scalar no fact
 ;;;      proves keeps the boxed entry (whose check raises).
-;;;   2. The same on tests/regress/codegen/f64vec_reduce_nogc_roots.aln: `f64-vec-dot` / `f64-vec-sum` call `rt_b_f64_vec_dot_u`
+;;;   2. The same on tests/regress/codegen/float_lowering_and_reductions/f64vec_reduce_nogc_roots.aln: `f64-vec-dot` / `f64-vec-sum` call `rt_b_f64_vec_dot_u`
 ;;;      / `rt_b_f64_vec_sum_u`.
-;;;   3. The same on tests/regress/codegen/raw_struct_refine_fields.aln: the guarded raw f64 struct kernel reads its fields with
+;;;   3. The same on tests/regress/codegen/float_lowering_and_reductions/raw_struct_refine_fields.aln: the guarded raw f64 struct kernel reads its fields with
 ;;;      plain f64 loads, with no `rt_b_vec_ref` fallback and no runtime call.
 ;;;   4. `alien-ir-verify --file` on the three files (AIR-H/AIR-L CFG/SSA/P1 and x86-64 / AArch64 MIR at -O1 and -O2).
 ;;; Missing optional tools print [SKIP]. Usage: [ALIEN=...] [IRV=...] ./tests/compiler/r16_f64vec_raw_entries_airl_test.aln

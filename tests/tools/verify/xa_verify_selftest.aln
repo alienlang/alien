@@ -1184,7 +1184,7 @@
 
 ;; Test 19 (R17): --equiv-orig trap model. Most bad pairs have equal values on every returning path, yet on a guard-passing
 ;; forged input (float or BigInt element, forged boxed field, payload-less ADT) exactly one side traps (live-verified at
-;; -O1/-O2/GC64K/alien-eval, see tests/regress/sol/sol3_r17_equiv_trap_asym.aln); the last two fail closed by design.
+;; -O1/-O2/GC64K/alien-eval, see tests/regress/sol/verify_contracts/sol3_r17_equiv_trap_asym.aln); the last two fail closed by design.
 (def xan-st-equiv-trap-model () !io
   (let* ((decls (cat "(data Sm (S0) (S1 (v i64))) (data W (Wr (m Sm))) (struct bx (a i64) (s str)) (struct (G a) (v a) (n i64)) "
                      "(def id64 ((x i64)) -> i64 x) (def h ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))"))
@@ -1274,7 +1274,7 @@
 
 ;; Test 20 (R17): contracts never run, so a guarded call inside a requires/ensures/decreases predicate on an unvalidated
 ;; value must not assume its guard. All four bad programs were accepted before, yet `g`/`k` return 0 at runtime despite
-;; `(ensures (= result 1))` (live-verified, see tests/regress/sol/sol3_r17_contract_guard_leak.aln); validated uses verify.
+;; `(ensures (= result 1))` (live-verified, see tests/regress/sol/verify_contracts/sol3_r17_contract_guard_leak.aln); validated uses verify.
 (def xan-st-contract-guards () !io
   (let* ((k-rec (cat "(def id64 ((x i64)) -> i64 x) "
                      "(def k ((xs (list i64)) (n i64)) -> i64 (requires (>= n 0)) (decreases n) "))
@@ -1346,7 +1346,7 @@
 ;; Test 21 (rev-1 R29): requires/ensures/decreases/law are never executed, so no runtime guard inside one may be assumed
 ;; and no trap event logged there may justify a body check. Every bad case verified OK before, yet at runtime returns 0
 ;; despite `(ensures (= result 1))` on a BigInt head, or has exactly one side trap on a forged input (live-verified at
-;; -O1/-O2/GC64K/alien-eval, see tests/regress/sol/sol4_r19_contract_mode.aln); each now fails closed for its intended reason.
+;; -O1/-O2/GC64K/alien-eval, see tests/regress/sol/verify_contracts/sol4_r19_contract_mode.aln); each now fails closed for its intended reason.
 (def xan-st-r29-contract-mode () !io
   (let* ((big-ok "(if (<= (+ (list-head-or xs 0) 0) 1152921504606846975) 1 0)")
          (id64 "(def id64 ((x i64)) -> i64 x) ")
@@ -1491,7 +1491,7 @@
       (t nil))))
 
 ;; Test 22 (rev-1 R32): four more contract-mode and trap-model gaps, each verified OK before although it is unsound or
-;; unguarded at runtime (live-verified at -O1/-O2/GC64K/alien-eval, see tests/regress/sol/sol1_r21_contract_equiv.aln). An
+;; unguarded at runtime (live-verified at -O1/-O2/GC64K/alien-eval, see tests/regress/sol/verify_contracts/sol1_r21_contract_equiv.aln). An
 ;; opaque multi-value call bound inside a requires leaked its slots' fix61 facts (CRIT-1); dropping a guarded read of a
 ;; generic struct's concrete field or a (? T)/tuple field left no trap event (CRIT-2); generic struct/ADT constructors
 ;; and updaters skipped the contract guard check on concrete fields (HIGH-1); a guarded lambda (values ...) slot's

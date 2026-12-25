@@ -791,7 +791,7 @@
                              (check-inloop-shl dp "lp_shl_ms" 3 1 1 "l.memset keeps in-loop shl 3"))
                         (fx+ (check-pat-range dp "lp_shl_sys" "lv_q_" 0 0 "l.sys skips shl")
                              (check-inloop-shl dp "lp_shl_sys" 3 1 1 "l.sys keeps in-loop shl 3")))))
-         (reg "tests/regress/codegen/loop_lsr_cost_o2.aln")
+         (reg "tests/regress/codegen/gvn_and_loops/loop_lsr_cost_o2.aln")
          (reg-air (join-path work "lsr_cost_reg.airl"))
          (f-reg (if (not (sh/file-p reg))
                   (report nil "lsr-cost: regress file missing" reg)

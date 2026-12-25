@@ -491,12 +491,12 @@
       (list "f64_bench" "bench/f64_bench.aln" (list "--call" "parse"))
       (list "mini_alien_eval" "bench/mini_alien.aln" (list "eval-symbolic" "bench/workload_eval.aln"))
       (list "mini_alien_parse" "bench/mini_alien.aln" (list "parse-audit" "examples/hello_pure.aln"))
-      (list "adv5_df1_i64vec_sum_overflow" "tests/regress/audit/adv5_df1_i64vec_sum_overflow.aln" (list "--call" "main"))
-      (list "adv5_df4_le_ge_f64" "tests/regress/audit/adv5_df4_le_ge_f64.aln" (list "--call" "main"))
-      (list "adv5_rtdata2_number_to_string_f64" "tests/regress/audit/adv5_rtdata2_number_to_string_f64.aln" (list "--call" "main"))
-      (list "adv5_rtdata4_at_map" "tests/regress/audit/adv5_rtdata4_at_map.aln" (list "--call" "main"))
-      (list "adv5_df5_format_deep" "tests/regress/audit/adv5_df5_format_deep.aln" (list "--call" "main"))
-      (list "adv5_df7_error_messages" "tests/regress/audit/adv5_df7_error_messages.aln" (list "--call" "main")))
+      (list "adv5_df1_i64vec_sum_overflow" "tests/regress/audit/futures_and_optimizer/adv5_df1_i64vec_sum_overflow.aln" (list "--call" "main"))
+      (list "adv5_df4_le_ge_f64" "tests/regress/audit/futures_and_optimizer/adv5_df4_le_ge_f64.aln" (list "--call" "main"))
+      (list "adv5_rtdata2_number_to_string_f64" "tests/regress/audit/error_messages/adv5_rtdata2_number_to_string_f64.aln" (list "--call" "main"))
+      (list "adv5_rtdata4_at_map" "tests/regress/audit/error_messages/adv5_rtdata4_at_map.aln" (list "--call" "main"))
+      (list "adv5_df5_format_deep" "tests/regress/audit/error_messages/adv5_df5_format_deep.aln" (list "--call" "main"))
+      (list "adv5_df7_error_messages" "tests/regress/audit/error_messages/adv5_df7_error_messages.aln" (list "--call" "main")))
     pass))
 
 ;; ============================================================================
@@ -3158,10 +3158,10 @@ send_wire_file \"done.bin\" 0
 (def- sec-16-o2audit-o2 (ctx pass) (!io !fs-ro !fs !exec)
   (check-o2audit-m4b-a64
     ctx
-    (list (list "F1" "tests/regress/o/o2audit_f1_mlin_with_arena.aln"
-                (s/trim-right (read-file "tests/regress/o/o2audit_f1_mlin_with_arena.expected")) "f1")
-          (list "P5" "tests/regress/o/o2audit_p5_air_self_tco_pguards.aln"
-                (s/trim-right (read-file "tests/regress/o/o2audit_p5_air_self_tco_pguards.expected")) "p5"))
+    (list (list "F1" "tests/regress/o/o2_ranges_and_loops/o2audit_f1_mlin_with_arena.aln"
+                (s/trim-right (read-file "tests/regress/o/o2_ranges_and_loops/o2audit_f1_mlin_with_arena.expected")) "f1")
+          (list "P5" "tests/regress/o/o2_ranges_and_loops/o2audit_p5_air_self_tco_pguards.aln"
+                (s/trim-right (read-file "tests/regress/o/o2_ranges_and_loops/o2audit_p5_air_self_tco_pguards.expected")) "p5"))
     pass))
 
 ;; Extracts N from the first "GC_COLLECTIONS=N" in --gc-stats stderr text, or -1 when absent.
@@ -3501,12 +3501,12 @@ send_wire_file \"done.bin\" 0
 (def- sec-17-w3-air-tco-o2 (ctx pass) (!io !fs-ro !fs !exec)
   (check-o2audit-m4b-a64
     ctx
-    (list (list "W3 struct/ADT" "tests/regress/w/w3_struct_adt_mutual_tco.aln"
-                (s/trim-right (read-file "tests/regress/w/w3_struct_adt_mutual_tco.expected")) "w3_s1")
-          (list "W3 raw-struct" "tests/regress/w/w3_raw_struct_ret_guard.aln"
-                (s/trim-right (read-file "tests/regress/w/w3_raw_struct_ret_guard.expected")) "w3_s2")
-          (list "W3 typed-tco" "tests/regress/w/w3_typed_funcall_apply_tco.aln"
-                (s/trim-right (read-file "tests/regress/w/w3_typed_funcall_apply_tco.expected")) "w3_s3"))
+    (list (list "W3 struct/ADT" "tests/regress/w/backtraces_errors_and_tail_calls/w3_struct_adt_mutual_tco.aln"
+                (s/trim-right (read-file "tests/regress/w/backtraces_errors_and_tail_calls/w3_struct_adt_mutual_tco.expected")) "w3_s1")
+          (list "W3 raw-struct" "tests/regress/w/backtraces_errors_and_tail_calls/w3_raw_struct_ret_guard.aln"
+                (s/trim-right (read-file "tests/regress/w/backtraces_errors_and_tail_calls/w3_raw_struct_ret_guard.expected")) "w3_s2")
+          (list "W3 typed-tco" "tests/regress/w/backtraces_errors_and_tail_calls/w3_typed_funcall_apply_tco.aln"
+                (s/trim-right (read-file "tests/regress/w/backtraces_errors_and_tail_calls/w3_typed_funcall_apply_tco.expected")) "w3_s3"))
     pass))
 
 ;; Returns the first line of text (the whole text when it has no newline).
@@ -3900,7 +3900,7 @@ send_wire_file \"done.bin\" 0
 ;; A standalone xa-jit-call must keep its error path but not drag in the reflective export table.
 ;; A real compiler hook (even a mock one) must opt back in. Use a relative size check to allow runtime growth.
 (def- check-runtime-treeshake (ctx pass) (!fs-ro !fs !exec)
-  (let* ((src "tests/regress/sol/sol_r15_rt_treeshake_unbacked_jit.aln")
+  (let* ((src "tests/regress/sol/treeshake_and_code_size/sol_r15_rt_treeshake_unbacked_jit.aln")
          (host (write-src ctx "m4b-treeshake-host.aln"
                  (cat (read-file src) "\n(def xa-jit-compile (forms syms base) nil)\n")))
          (small (compile-alien ctx nil src "m4b-treeshake-static"))

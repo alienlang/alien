@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; tests/compiler/u8_vec_blit_2d_test.aln -- u8-vec-copy-str-2d / u8-vec-blit-2d gate
 ;;; Checks, in order:
-;;;   1. The portable corpus (tests/regress/codegen/u8_vec_blit_2d.aln) prints its .expected line on x86-64 -O1, -O2
+;;;   1. The portable corpus (tests/regress/codegen/bytes_strings_and_u8_vectors/u8_vec_blit_2d.aln) prints its .expected line on x86-64 -O1, -O2
 ;;;      --verify-ir, -O2 under a 64 KiB heap, --acr -O2, AArch64 -O2 (qemu-aarch64), wasm32-wasi -O1/-O2 (node) and
 ;;;      alien-eval, and builds as an x86-64-pc-windows-msvc COFF object that carries both runtime entries.
-;;;   2. The error corpus (tests/regress/codegen/u8_vec_blit_2d_err.aln, trapped with xa-try) matches its .expected line on
+;;;   2. The error corpus (tests/regress/codegen/bytes_strings_and_u8_vectors/u8_vec_blit_2d_err.aln, trapped with xa-try) matches its .expected line on
 ;;;      x86-64 -O1/-O2, a 64 KiB heap, AArch64 and alien-eval; uncaught errors fail alike on x86-64, AArch64, wasm32.
 ;;;   3. AIR-L: affine destinations call the in-place rt_fbip_* entries and shared ones only the copying rt_b_* entries.
 ;;;   4. Repeated in-place fills and blits (scroll included) of a 3.6 MB affine frame allocate 0 bytes per iteration

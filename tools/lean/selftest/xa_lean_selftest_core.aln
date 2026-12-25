@@ -2062,7 +2062,7 @@
              (cat "rc=" (str rc) " err=" err " out=" out))))))))
 
 ;; Prepares the W5 regression self-test covering (1) nested dependent-`if` auto-discharge
-;; (`agent-check`, mirroring `tests/regress/w/w5_lean_dependent_if_spec.aln`) and (2) a
+;; (`agent-check`, mirroring `tests/regress/w/declarations_modules_and_tools/w5_lean_dependent_if_spec.aln`) and (2) a
 ;; `requires`-only helper (`caller`/`helper`) that lives solely in `_h_req*` hypotheses.
 ;; Guards the W5 `unfold` -> per-callee guarded `(try unfold <c> at *);` fix so a helper
 ;; absent from the main goal never aborts the Lean 4 `_spec` tactic again.

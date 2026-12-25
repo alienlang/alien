@@ -980,8 +980,8 @@
 
 ;; Verify RGP skips non-legacy `raw-f64-v2` clones under `--verify-ir` on x86-64 and AArch64 at `-O1` and `-O2`.
 (def- aos-check-rgp-raw-f64-v2 ((tmp str)) -> bool (!io !fs-ro !exec !try)
-  (let* ((src "tests/regress/codegen/air_rgp_raw_f64_v2_abi.aln")
-         (want (line1 (sh/read-file-or "tests/regress/codegen/air_rgp_raw_f64_v2_abi.expected" "")))
+  (let* ((src "tests/regress/codegen/air_optimizer/air_rgp_raw_f64_v2_abi.aln")
+         (want (line1 (sh/read-file-or "tests/regress/codegen/air_optimizer/air_rgp_raw_f64_v2_abi.expected" "")))
          (x1 (cat tmp "/rgp_x64_o1"))
          (x2 (cat tmp "/rgp_x64_o2"))
          (a1 (cat tmp "/rgp_a64_o1"))
@@ -1308,10 +1308,10 @@
 ;; and Wasm32 under `-O2 --verify-ir` (all 3 fail before the fix on unpatched W154).
 (def- aos-check-w154-cold-sink ((tmp str) (q (? str)) (nd (? str))) -> bool
   (!io !fs !exec !try)
-  (let* ((src "tests/regress/w/w154_cold_sink_hrefine_soundness.aln")
+  (let* ((src "tests/regress/w/native_codegen/w154_cold_sink_hrefine_soundness.aln")
          (want (line1
                  (sh/read-file-or
-                   "tests/regress/w/w154_cold_sink_hrefine_soundness.expected" "")))
+                   "tests/regress/w/native_codegen/w154_cold_sink_hrefine_soundness.expected" "")))
          (bx (cat tmp "/w154_x64"))
          (ba (cat tmp "/w154_a64"))
          (bw (cat tmp "/w154_o2.wasm"))
@@ -1362,8 +1362,8 @@
 
 ;; Run all parity, IR-verify, image-verify, codegen, and runtime-table lanes inside temp dir `tmp`.
 (def- aos-run-lanes ((tmp str)) -> bool (!io !fs !exec !try)
-  (let* ((src "tests/regress/codegen/awfy_opt_soundness.aln")
-         (want (line1 (sh/read-file-or "tests/regress/codegen/awfy_opt_soundness.expected" "")))
+  (let* ((src "tests/regress/codegen/air_optimizer/awfy_opt_soundness.aln")
+         (want (line1 (sh/read-file-or "tests/regress/codegen/air_optimizer/awfy_opt_soundness.expected" "")))
          (b1 (cat tmp "/snd_o1"))
          (b2 (cat tmp "/snd_o2"))
          (c1 (sh/exec-cmd (list "./build/alien" "-O1" "--verify-ir" "--file" src "--bin" b1) ""))

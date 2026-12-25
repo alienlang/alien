@@ -947,7 +947,7 @@
 ;; Verifies `rt_x64_u8_copy_fast` explicitly exercises its 32-byte AVX2 path (`ALIEN_NO_AVX512=1`) and SSE2 fallback
 ;; (`ALIEN_NO_AVX2=1`) on AVX-512 hosts, across all 32 dst alignment residues and -O1/-O2/GC64K modes.
 (def- check-u8-copy-avx2 ((alien str) (comp str) (dir str)) -> i64 (!io !fs-ro !exec)
-  (let* ((src "tests/regress/codegen/u8_vec_copy_fast_overlap_oob.aln")
+  (let* ((src "tests/regress/codegen/bytes_strings_and_u8_vectors/u8_vec_copy_fast_overlap_oob.aln")
          (b1 (join-path dir "u8cp_o1"))
          (b2 (join-path dir "u8cp_o2"))
          (want "(t t t t t)")

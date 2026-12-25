@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/f64_minmax_cvt_test.aln -- branchless f64 min/max, inline f64->int and raw f64 parameters past
 ;;; the sixth, across targets:
-;;;   1. x86-64 Linux -O1 / -O2: the three regression sources (tests/regress/codegen/f64minmax_ieee_bits.aln,
+;;;   1. x86-64 Linux -O1 / -O2: the three regression sources (tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.aln,
 ;;;      f64cc_many_params.aln, f64cvt_int_edges.aln) print their expected lines, and the fused min/max shapes are one
 ;;;      minsd / maxsd each (objdump of a -g build; [SKIP] when objdump is absent). In bench/f64_branchy_bench.aln the
 ;;;      clamp and point-in-polygon selects fuse while the loop-carried running min/max reduction and the PSOR sweep's
@@ -27,7 +27,7 @@
 
 ;; The three regression sources and their expected-line files.
 (def- fmt-srcs () -> (list str)
-  (list "tests/regress/codegen/f64minmax_ieee_bits" "tests/regress/codegen/f64cc_many_params" "tests/regress/codegen/f64cvt_int_edges"))
+  (list "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits" "tests/regress/codegen/float_lowering_and_reductions/f64cc_many_params" "tests/regress/codegen/float_lowering_and_reductions/f64cvt_int_edges"))
 
 ;; True when running `argv` exits 0 and prints the expected line of regression base `b`.
 (def- fmt-run-ok ((argv (list str)) (b str)) -> bool (!fs-ro !exec !try)
@@ -51,7 +51,7 @@
   (let* ((runs (check-ok (cat "f64 min/max/cvt/cc: x86-64 " opt " regression sources print their expected lines")
                  (fmt-run-all (fmt-srcs) opt nil nil tmp)))
          (gbin (cat tmp "/mm_g" opt))
-         (gc (sh/exec-cmd (list "./build/alien" opt "-g" "--file" "tests/regress/codegen/f64minmax_ieee_bits.aln" "--bin" gbin) "")))
+         (gc (sh/exec-cmd (list "./build/alien" opt "-g" "--file" "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.aln" "--bin" gbin) "")))
     (if (null od)
       (and runs (skip-tool (cat "f64 min/max: x86-64 " opt " minsd/maxsd") "objdump"))
       (let* ((d (sh/exec-cmd (list od "-d" "--no-show-raw-insn" gbin) ""))
@@ -355,9 +355,9 @@
 (def- fmt-lane-win64 ((tmp str) (od (? str))) -> bool (!io !exec)
   (let* ((mo (cat tmp "/mm_w64.obj"))
          (co (cat tmp "/cc_w64.obj"))
-         (c1 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "x86-64-windows" "--file" "tests/regress/codegen/f64minmax_ieee_bits.aln"
+         (c1 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "x86-64-windows" "--file" "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.aln"
                                 "--out-obj" mo) ""))
-         (c2 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "x86-64-windows" "--file" "tests/regress/codegen/f64cc_many_params.aln"
+         (c2 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "x86-64-windows" "--file" "tests/regress/codegen/float_lowering_and_reductions/f64cc_many_params.aln"
                                 "--out-obj" co) ""))
          (built (check-ok "f64 min/max/cc: Windows x64 COFF objects compile" (and (= (at c1 0) 0) (= (at c2 0) 0)))))
     (if (null od)
@@ -439,11 +439,11 @@
 ;; Lane 7: alien-air-eval, the Lean RawEncCheck extraction and the constant-time verifier all model l.fmin / l.fmax.
 (def- fmt-lane-consumers ((tmp str)) -> bool (!io !fs !exec !try)
   (let* ((airl (cat tmp "/mm.airl"))
-         (e (sh/exec-cmd (list "./build/alien" "-O2" "--emit-air-l" "--file" "tests/regress/codegen/f64minmax_ieee_bits.aln"
+         (e (sh/exec-cmd (list "./build/alien" "-O2" "--emit-air-l" "--file" "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.aln"
                                "--out" airl) ""))
          (ev (if (= (at e 0) 0) (sh/exec-cmd (list "./build/alien-air-eval" "--file" airl "--call" "main") "") e))
          (ok-ev (and (= (at ev 0) 0)
-                     (equal (line1 (at ev 1)) (line1 (sh/read-file-or "tests/regress/codegen/f64minmax_ieee_bits.expected" "")))))
+                     (equal (line1 (at ev 1)) (line1 (sh/read-file-or "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.expected" "")))))
          (lean (cat tmp "/mm.lean"))
          (_l (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-dump-air-lean-o2-to" "--args"
                                 (cat "(((def- mn ((a f64) (b f64)) -> f64 (if (f64< a b) a b)) "

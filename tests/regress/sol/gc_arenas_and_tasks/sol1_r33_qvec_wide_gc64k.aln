@@ -97,7 +97,7 @@
 
 ;; Rerun the checks through `--jit-aln` on a 64 KiB heap, where the JIT unit's own init program builds the literals.
 (def- r33-jit-ok () -> bool !exec
-  (let ((r (sys-exec (list "./build/alien" "--jit-aln" "tests/regress/sol/sol1_r33_qvec_wide_gc64k.aln" "--gc-size" "65536"
+  (let ((r (sys-exec (list "./build/alien" "--jit-aln" "tests/regress/sol/gc_arenas_and_tasks/sol1_r33_qvec_wide_gc64k.aln" "--gc-size" "65536"
                            "--call" "r33-jit-entry")
              "")))
     (and (fx= (car r) 0) (equal (r33-first-line (cadr r)) "t"))))

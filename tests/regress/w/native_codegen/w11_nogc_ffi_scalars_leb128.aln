@@ -5,7 +5,7 @@
 ;;; Covers normal paths, signed/unsigned boundaries, full 64-bit INT64_MIN/MAX/UINT64_MAX,
 ;;; 61-bit overflow trap, i32 overflow trap, truncation/10-byte-overflow/atomic-buffer-full,
 ;;; zero-length & multi-length SIMD memeq, and Tier-1 sandbox capability denial.
-;;; Expected: see tests/regress/w/w11_nogc_ffi_scalars_leb128.expected
+;;; Expected: see tests/regress/w/native_codegen/w11_nogc_ffi_scalars_leb128.expected
 
 (def- fill-seq ((p i64) (i i64) (n i64)) -> i64 !ffi
   (if (fx>= i n) 0

@@ -49,7 +49,7 @@
   (let* ((alien-bin (find-tool "./build/alien"))
          (cmp-bin (find-tool "cmp"))
          (qemu-bin (find-tool "qemu-aarch64"))
-         (src "tests/regress/codegen/p12_o0_target_gating.aln")
+         (src "tests/regress/codegen/cold_start_and_linking/p12_o0_target_gating.aln")
          (lib-src "tests/multi_target/fixtures/leaf_cabi/pc.aln")
          (tmp (cat "/tmp/alien_o0_test_" (str (sys-time-ns))))
          (b-o0 (cat tmp "_o0"))

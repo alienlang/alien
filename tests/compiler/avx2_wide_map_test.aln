@@ -3,7 +3,7 @@
 ;;; maps over `f32` (add / mul, elementwise and scalar-broadcast, 8 lanes), `i32` (xor / or, 8 lanes) and `u8` (xor / or,
 ;;; 32 lanes) and `i64` fill SLP loops (4 lanes) gain a 256-bit arm selected on the startup AVX2 flag beside the 128-bit
 ;;; arm, exiting through vzeroupper, while an `f32` sub and an overflow-tracked `i32` add keep the 128-bit loop only.
-;;; The corpus of tests/regress/codegen/lv_avx2_wide_map_bits.aln prints the same line at x86-64 -O1 / -O2 / GC64K, with the
+;;; The corpus of tests/regress/codegen/vectorization/lv_avx2_wide_map_bits.aln prints the same line at x86-64 -O1 / -O2 / GC64K, with the
 ;;; 256-bit arm disabled (ALIEN_NO_AVX2=1, every SSE2 fallback), under alien-eval and at AArch64 -O1 / -O2
 ;;; (qemu-aarch64; AArch64 and wasm32 compile only the 128-bit arm); alien-ir-verify accepts its AIR and MIR; the wasm32
 ;;; and Win64 COFF objects build; its AIR-L holds one `lv-avx2` select, one `v.zeroupper` and a 256-bit vector type per
@@ -239,7 +239,7 @@
          (qemu (sh/find-qemu-aarch64))
          (od (sh/which "objdump"))
          (src (join-path work "corpus.aln"))
-         (_w (write-file src (cat (read-file "tests/regress/codegen/lv_avx2_wide_map_bits.aln") "\n(print (main))\n")))
+         (_w (write-file src (cat (read-file "tests/regress/codegen/vectorization/lv_avx2_wide_map_bits.aln") "\n(print (main))\n")))
          (r-o1 (build-and-run alien src (join-path work "c_o1") (list "-O1") nil))
          (base (cdr r-o1))
          (f-o1 (ck (and (car r-o1) (s/contains base " 0)")) "x86-64 -O1 baseline (0 mismatching lanes)" base))

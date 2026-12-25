@@ -34,7 +34,7 @@
 (def p2-test-deleted-cwd (td)
   (!exec !io)
   (let* ((bin (car (sys-argv)))
-         (cmd "bin=$(realpath \"$1\" 2>/dev/null || echo \"$PWD/$1\"); d=\"$2\"; lp=$(realpath tests/regress/codegen/p2_syscalls.aln 2>/dev/null || echo \"$PWD/tests/regress/codegen/p2_syscalls.aln\"); mkdir -p \"$d\"; (cd \"$d\" && rmdir \"$d\" && if [ \"${bin##*alien-eval*}\" = \"\" ]; then exec \"$bin\" --eval-file \"$lp\" --call p2-probe-deleted-cwd; elif [ \"$(uname -m)\" != aarch64 ] && [ \"$(od -An -tx1 -j18 -N2 \"$bin\" 2>/dev/null | tr -d ' \\n')\" = b700 ]; then q=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true); [ -n \"$q\" ] && exec \"$q\" \"$bin\" --call p2-probe-deleted-cwd; else exec \"$bin\" --call p2-probe-deleted-cwd; fi)")
+         (cmd "bin=$(realpath \"$1\" 2>/dev/null || echo \"$PWD/$1\"); d=\"$2\"; lp=$(realpath tests/regress/codegen/runtime_sandbox_and_stdlib/p2_syscalls.aln 2>/dev/null || echo \"$PWD/tests/regress/codegen/runtime_sandbox_and_stdlib/p2_syscalls.aln\"); mkdir -p \"$d\"; (cd \"$d\" && rmdir \"$d\" && if [ \"${bin##*alien-eval*}\" = \"\" ]; then exec \"$bin\" --eval-file \"$lp\" --call p2-probe-deleted-cwd; elif [ \"$(uname -m)\" != aarch64 ] && [ \"$(od -An -tx1 -j18 -N2 \"$bin\" 2>/dev/null | tr -d ' \\n')\" = b700 ]; then q=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true); [ -n \"$q\" ] && exec \"$q\" \"$bin\" --call p2-probe-deleted-cwd; else exec \"$bin\" --call p2-probe-deleted-cwd; fi)")
          (r (sys-exec (list "/bin/sh" "-c" cmd "sh" bin td) "")))
     (and (equal (car r) 0)
          (>= (string-find (cadr r) "ok-deleted-cwd" 0) 0))))
@@ -44,7 +44,7 @@
   (!exec !io)
   (let* ((bin (car (sys-argv)))
          (cmd (cat "bin=$(realpath \"$1\" 2>/dev/null || echo \"$PWD/$1\"); d=\"$2\"; "
-                   "lp=$(realpath tests/regress/codegen/p2_syscalls.aln 2>/dev/null || echo \"$PWD/tests/regress/codegen/p2_syscalls.aln\"); "
+                   "lp=$(realpath tests/regress/codegen/runtime_sandbox_and_stdlib/p2_syscalls.aln 2>/dev/null || echo \"$PWD/tests/regress/codegen/runtime_sandbox_and_stdlib/p2_syscalls.aln\"); "
                    "if ! command -v unshare >/dev/null 2>&1 || ! unshare -rm /bin/true 2>/dev/null; then echo ok-deleted-cwd; exit 0; fi; "
                    "mkdir -p \"$d\"; "
                    "rc=0; unshare -rm /bin/sh -c '"

@@ -265,7 +265,7 @@
 (def- run-s5-ffi-barrier-air-check ((td str) (comp str)) -> i64 (!io !fs-ro !exec !try)
   (let* ((dpath (cat td "/s5_ffi_mir.sexp"))
          (dr (run-cmd (list comp "--call" "xa-dump-air-mir-o2-to"
-                            "--aln-file-arg" "tests/regress/o/o2_compile_cliffs_parity.aln"
+                            "--aln-file-arg" "tests/regress/o/o2_ranges_and_loops/o2_compile_cliffs_parity.aln"
                             "--arg" dpath)))
          (txt (if (fx= (car dr) 0) (read-file dpath) ""))
          (m2 (string-find txt "(air-module " 10))

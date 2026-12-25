@@ -686,7 +686,7 @@ checks; Tier B-DIFF strengthens partial evidence rather than replacing it with h
 **COUPLE-DIFF / PIN** (6,624 lines). Anchor: `expansion_trace_alpha_hygiene` at line 1269.
 
 - Target: `src/comp/xa_comp_mac_hygiene.aln`.
-- Existing check: `tests/regress/fe/fe_mod_macro_bform_hygiene.aln`.
+- Existing check: `tests/regress/fe/module_macro_hygiene/fe_mod_macro_bform_hygiene.aln`.
 - Binder collisions are tested, and the runner already checks limits. Pin expansion and resolution, feed
   nested generated binders to compiler and Lean scope evaluator, compare binding IDs after alpha
   normalization and executed free-variable values. Remove a freshening step in the test snapshot; require

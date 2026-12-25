@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/compiler/p13_slp_divsqrt_test.aln -- 2-lane f64 `v.div` / `v.sqrt` gate: -O2 emits them for elementwise
 ;;; maps and SLP trees (AIR-L checks), alien-ir-verify accepts the AIR-L and MIR, the IEEE-754 corner corpus of
-;;; tests/regress/codegen/slp_f64_divsqrt_ieee_bits.aln prints the same line at x86-64 -O1 / -O2 / GC64K, under alien-eval,
+;;; tests/regress/codegen/vectorization/slp_f64_divsqrt_ieee_bits.aln prints the same line at x86-64 -O1 / -O2 / GC64K, under alien-eval,
 ;;; AArch64 -O1 / -O2 (qemu-aarch64) and wasm32-wasi -O2 (node), the binaries hold real divpd / sqrtpd and fdiv / fsqrt
 ;;; .2d, a generated register-pressure AIR-L fixture (spilled operands and results, xmm8..15 / v8..v31, dst == lhs,
 ;;; dst == rhs, lhs == rhs) matches scalar l.fdiv / l.fsqrt lane for lane on x86-64, AArch64 (full and fast RA) and
@@ -352,7 +352,7 @@
          (od (sh/which "objdump"))
          (aod (find-a64-objdump))
          (src (join-path work "corpus.aln"))
-         (_w (write-file src (cat (read-file "tests/regress/codegen/slp_f64_divsqrt_ieee_bits.aln") "\n(print (main))\n")))
+         (_w (write-file src (cat (read-file "tests/regress/codegen/vectorization/slp_f64_divsqrt_ieee_bits.aln") "\n(print (main))\n")))
          (air2 (join-path work "corpus_o2.air"))
          (air1 (join-path work "corpus_o1.air"))
          (e2 (sh/exec-cmd (list alien "--file" src "-O2" "--emit-air-l" "--out" air2) ""))

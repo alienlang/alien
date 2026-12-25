@@ -7274,7 +7274,7 @@
          (bw (cat work "/hrefine_w32.wasm"))
          (_ (write-file sp repro-src))
          (cx (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" sp "-O2" "--strict-types" "--caps" "none" "--verify-ir" "--bin" bx) ""))
-         (cr (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "tests/regress/o/o2_hrefine_block_prefix_sink.aln" "-O2" "--verify-ir" "--bin" (cat work "/hrefine_reg_x64")) ""))
+         (cr (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "tests/regress/o/o2_vectorize_and_strings/o2_hrefine_block_prefix_sink.aln" "-O2" "--verify-ir" "--bin" (cat work "/hrefine_reg_x64")) ""))
          (ca (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" sp "--target" "aarch64-linux" "-O2" "--strict-types" "--caps" "none" "--verify-ir" "--bin" ba) ""))
          (cw (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" sp "--target" "wasm32-wasi" "-O2" "--strict-types" "--caps" "none" "--verify-ir" "--out-obj" bw) ""))
          (rx (if (fx= (at cx 0) 0) (sh/exec-cmd (list bx "--call" "main") "") cx))
