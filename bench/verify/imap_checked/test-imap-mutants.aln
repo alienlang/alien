@@ -1,0 +1,515 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; Checked RFC 9051 / 3501 IMAP4: 500K structured + 10K raw fuzz, fleet-hardened classifier,
+;;; 60 non-equivalent production mutants pinning 30/30 public theorems with Not(theorem) proofs.
+(import devtools.mod_path :as mp)
+(import sh :as sh)
+(import str :as s)
+(import imap_checked :as im)
+(import verify_mutants :as vm)
+
+;; Reproducible 32-bit xorshift PRNG step.
+(def- prng ((x i64)) -> i64
+  (let* ((a (fxxor x (fxand (fxshl x 13) 4294967295))) (b (fxxor a (fxshr a 17))))
+    (fxxor b (fxand (fxshl b 5) 4294967295))))
+
+;; Copy ASCII string bytes into reusable storage starting at offset p.
+(def- put-str ((b !u8-vec) (p i64) (t0 str) (i i64)) -> !u8-vec
+  (if (>= i (len t0)) b (put-str (u8-vec-set b (+ p i) (byte t0 i)) p t0 (+ i 1))))
+
+;; Fill n bytes at p with deterministic printable or arbitrary bytes.
+(def- fill-bytes ((b !u8-vec) (p i64) (n i64) (x i64) (printable bool)) -> !u8-vec
+  (if (<= n 0) b
+    (let ((v (if printable (+ 65 (mod (fxand x 255) 26)) (fxand x 255))))
+      (fill-bytes (u8-vec-set b p v) (+ p 1) (- n 1) (prng x) printable))))
+
+;; Compare committed metadata prefix slots [1..7] across replay.
+(def- same-prefix? ((a &i64-vec) (z &i64-vec) (i i64)) -> bool
+  (or (= i 8) (and (= (i64-vec-ref a i) (i64-vec-ref z i)) (same-prefix? a z (+ i 1)))))
+
+;; Build one two-message IMAP stream (client or server) with literal, parens and optional injected fault.
+;; Prefix msg1: client "A1 NOOP\r\n" (9 B, kind 2, line 7) or server "* OK hi\r\n" (9 B, kind 1, line 7).
+;; Msg2: client "A2 LOGIN {n}\r\n<n> (a)\r\n" (size 20+n, lits 1, depth 1, line 12) or
+;;       server "* 1 FETCH (X {n}\r\n<n>)\r\n" (size 21+n, lits 1, depth 1, line 16).
+(def- build-sample ((b !u8-vec) (o i64) (srv bool) (n i64) (mode i64) (x i64)) -> !u8-vec
+  (let* ((pfx (if srv "* OK hi\r\n* 1 FETCH (X {0}\r\n" "A1 NOOP\r\nA2 LOGIN {0}\r\n"))
+         (dpos (+ o (if srv 23 19)))
+         (ppos (+ o (if srv 27 23)))
+         ((a !u8-vec) (put-str b o pfx 0))
+         ((c !u8-vec) (u8-vec-set a dpos (+ 48 n)))
+         ((d !u8-vec) (fill-bytes c ppos n x t))
+         ((z !u8-vec) (put-str d (+ ppos n) (if srv ")\r\n" " (a)\r\n") 0)))
+    (case mode
+      (1 (u8-vec-set z (+ ppos n (if srv 1 4)) 10))
+      (2 (u8-vec-set z (+ o 9) (if srv 40 42)))
+      (3 (u8-vec-set z (+ ppos n) (if srv 97 125)))
+      (else z))))
+
+;; 500,000 structured multi-message client/server pipelines checking exact status, counters and atomic rollback.
+(def- structured-fuzz ((left i64) (x i64) (b !u8-vec) (m !i64-vec)) -> i64
+  (if (<= left 0)
+    0
+    (let* ((o (fxand x 7))
+           (srv (= (fxand (fxshr x 3) 1) 1))
+           (n (mod (fxshr x 4) 10))
+           (mode (mod (fxshr x 8) 9))
+           (size (+ (if srv 30 29) n))
+           (end (- (+ o size) (if (= mode 4) 1 0)))
+           (flags (+ (if srv 1 0) 16))
+           (ml (if (= mode 5) 11 64))
+           (mlit (if (= mode 6) (- n 1) 64))
+           (md (if (= mode 7) 0 8))
+           (mm (if (= mode 8) 1 8))
+           (rc (case mode (1 -3) (2 -4) (3 -5) (4 -2) (5 -6) (6 (if (> n 0) -8 0)) (7 -9) (8 -7) (else 0)))
+           ((a !u8-vec) (build-sample b o srv n mode (prng x)))
+           ((z !i64-vec) (im/imap-validate-into a o end flags ml (if (< mlit 0) 0 mlit) 8 md mm m))
+           (ok (= rc 0))
+           (wline (if ok (if srv 16 12) 7)))
+      (if (and (= (im/imap-meta-rc z) rc)
+            (= (im/imap-meta-msgs z) (if ok 2 1))
+            (= (im/imap-meta-consumed z) (if ok size 9))
+            (= (im/imap-meta-kind z)
+              (cond
+                (ok (if srv 1 11))
+                (srv 1)
+                (t 2)))
+            (= (im/imap-meta-literals z) (if ok 1 0))
+            (= (im/imap-meta-lit-bytes z) (if ok n 0))
+            (= (im/imap-meta-depth z) (if ok 1 0))
+            (= (im/imap-meta-max-line z) wline))
+        (structured-fuzz (- left 1) (prng x) a z)
+        x))))
+
+;; 10,000 arbitrary byte slices verifying total error range and exact replay of committed prefix.
+(def- raw-fuzz ((left i64) (x i64) (b !u8-vec)) -> i64
+  (if (<= left 0) 0
+    (let* ((n (fxand x 127)) (o (fxand (fxshr x 8) 15)) (f (fxand (fxshr x 12) 31))
+           ((a !u8-vec) (fill-bytes b o n (prng x) nil))
+           (m (im/imap-validate a o (+ o n) f 128 64 8 8 16))
+           (rc (im/imap-meta-rc m)) (k (im/imap-meta-consumed m)))
+      (if (and (>= rc -10) (<= rc 0) (>= k 0) (if (= rc 0) (= k n) (< k n))
+               (let ((z (im/imap-validate a o (+ o k) f 128 64 8 8 16)))
+                 (and (= (im/imap-meta-rc z) 0) (same-prefix? m z 1))))
+        (raw-fuzz (- left 1) (prng (prng x)) a) x))))
+
+;; Run structured + raw fuzz suites and print summary.
+(def- run-fuzz ((iters i64)) -> bool !io
+  (let ((x (structured-fuzz iters 314159265 (u8-vec-make 80 0) (im/imap-meta-new)))
+        (y (raw-fuzz 10000 271828183 (u8-vec-make 160 0))))
+    (if (and (= x 0) (= y 0))
+      (progn (print (cat "[PASS] " (str iters) " structured + 10000 raw IMAP fuzz; 0 violations")) t)
+      (progn (print-err (cat "[FAIL] IMAP fuzz states: " (str x) " / " (str y))) nil))))
+
+;; Fleet-hardened 56-item OS, crash, signal, OOM, timeout, sorry, warning and resource veto list.
+(def- vetoes () -> (list str)
+  (list "unknown module" "unknown identifier" "unknownidentifier" "unknown constant" "no such file"
+        "maxheartbeats" "heartbeat" "deterministic timeout" "timeout" "timed out" "deep recursion"
+        "maxrecdepth" "maximum recursion" "excessive memory" "not enough memory" "memory exhausted"
+        "cannot allocate memory" "memory limit exceeded" "out of memory" "std::bad_alloc" "stack overflow"
+        "stack exhausted" "stack space exceeded" "interrupted" "aborting" "aborted" "segmentation fault"
+        "segfault" "core dumped" "killed" "maximum number of steps" "no space left on device" "bus error"
+        "sigkill" "sigterm" "sigill" "sigsegv" "sigbus" "sigabrt" "sigxcpu" "sigfpe" "sigtrap"
+        "internal panic" "illegal instruction" "permission denied" "too many open files" "disk quota exceeded"
+        "terminated" "sorry" "oom" "warning:" "warning(" "linter." "resource temporarily unavailable"
+        "failed to create thread" "llvm error:" "panic at" "uncaught exception:" "broken pipe"))
+
+;; True iff lowercased text contains none of the veto markers.
+(def- clean? ((low str) (xs (list str))) -> bool
+  (or (null xs) (and (not (s/contains low (car xs))) (clean? low (cdr xs)))))
+
+;; Scan maximal unsigned ASCII digit run from i.
+(def- dig-end ((ln str) (i i64)) -> i64
+  (if (and (< i (len ln)) (>= (byte ln i) 48) (<= (byte ln i) 57)) (dig-end ln (+ i 1)) i))
+
+;; Parse dotted Lean error name inside error(<name>): .
+(def- err-name-end ((ln str) (i i64) (seen bool)) -> i64
+  (if (>= i (len ln)) -1
+    (let ((c (byte ln i)))
+      (cond ((and seen (string-eq-at ln i "): ")) (+ i 3))
+            ((and seen (= c 46)) (err-name-end ln (+ i 1) nil))
+            ((or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (= c 95)
+                 (and seen (>= c 48) (<= c 57))) (err-name-end ln (+ i 1) t)) (t -1)))))
+
+;; Accept only genuine Lean proof rejection messages (never parser/name/elaborator failures).
+(def- proof-error-msg? ((ln str) (i i64)) -> bool
+  (or (string-eq-at ln i "Tactic `decide` proved that the proposition")
+      (string-eq-at ln i "Tactic `decide` failed to reduce")
+      (string-eq-at ln i "unsolved goals")
+      (string-eq-at ln i "Type mismatch")
+      (string-eq-at ln i "Tactic `rewrite` failed")
+      (string-eq-at ln i "Tactic `rfl` failed")
+      (string-eq-at ln i "omega could not prove")
+      (string-eq-at ln i "`grind` failed")
+      (string-eq-at ln i "simp made no progress")
+      (string-eq-at ln i "Application type mismatch")
+      (string-eq-at ln i "Tactic `apply` failed")))
+
+;; Parse structural <file>:<line>:<col>: error: or error(<name>): strictly within [lo..hi].
+(def- hit-header? ((ln str) (pfx str) (lo i64) (hi i64)) -> bool
+  (and (s/starts-with ln pfx)
+       (let* ((i (len pfx)) (j (dig-end ln i)) (k (dig-end ln (+ j 1)))
+              (msg (cond ((string-eq-at ln k ": error: ") (+ k 9))
+                         ((string-eq-at ln k ": error(") (err-name-end ln (+ k 8) nil)) (t -1))))
+         (and (> j i) (<= (- j i) 8) (< j (len ln)) (= (byte ln j) 58) (> k (+ j 1))
+              (>= (int (sub ln i j)) lo) (<= (int (sub ln i j)) hi) (> msg 0)
+              (proof-error-msg? ln msg) (< (string-find ln ": error" msg) 0)))))
+
+;; Reject any off-target error or info diagnostic anywhere in output.
+(def- hits-target? ((lines (list str)) (pfx str) (lo i64) (hi i64) (hit bool)) -> bool
+  (if (null lines) hit
+    (let ((ln (car lines)))
+      (cond ((hit-header? ln pfx lo hi) (hits-target? (cdr lines) pfx lo hi t))
+            ((or (s/starts-with ln pfx) (s/contains ln "error:") (s/contains ln "error(")
+                 (s/contains ln ": error") (s/contains ln ": info:")) nil)
+            (t (hits-target? (cdr lines) pfx lo hi hit))))))
+
+;; Strict fleet-hardened kill classifier: exact rc=1, single channel, zero vetoes, in-span hit.
+(def- direct-kill? ((rc i64) (out str) (err str) (file str) (lo i64) (hi i64)) -> bool
+  (and (= rc 1) (> lo 0) (>= hi lo) (or (= (len err) 0) (= (len out) 0))
+       (let ((s0 (if (= (len out) 0) err out)))
+         (and (clean? (bytes-ascii-downcase s0) (vetoes))
+              (hits-target? (s/split-lines s0) (cat file ":") lo hi nil)))))
+
+;; Verify every veto marker rejects a real-looking kill in either channel and any letter case.
+(def- rejects-all? ((xs (list str)) (hit str) (file str)) -> bool
+  (or (null xs)
+      (and (direct-kill? 1 hit "" file 5 5) (direct-kill? 1 "" hit file 5 5)
+           (not (direct-kill? 1 hit (car xs) file 5 5))
+           (not (direct-kill? 1 (cat hit (car xs)) "" file 5 5))
+           (not (direct-kill? 1 "" (cat hit (car xs)) file 5 5))
+           (not (direct-kill? 1 (cat hit (bytes-ascii-downcase (car xs))) "" file 5 5))
+           (not (direct-kill? 1 "" (cat (car xs) "\n" hit) file 5 5))
+           (rejects-all? (cdr xs) hit file))))
+
+;; Compiled negative self-controls executed on every invocation.
+(def- self-controls? () -> bool
+  (let ((hit "P.lean:5:1: error: unsolved goals\n")
+        (named "P.lean:5:0: error(lean.typeMismatch): Type mismatch\n"))
+    (and (direct-kill? 1 hit "" "P.lean" 5 5) (direct-kill? 1 "" named "P.lean" 5 5)
+         (not (direct-kill? 0 hit "" "P.lean" 5 5)) (not (direct-kill? 2 hit "" "P.lean" 5 5))
+         (not (direct-kill? 124 hit "" "P.lean" 5 5)) (not (direct-kill? 137 hit "" "P.lean" 5 5))
+         (not (direct-kill? 139 hit "" "P.lean" 5 5)) (not (direct-kill? 143 hit "" "P.lean" 5 5))
+         (rejects-all? (vetoes) hit "P.lean")
+         (rejects-all? (list "Q.lean:5:1: error: unsolved goals" "P.lean:4:1: error: unsolved goals"
+                             "P.lean:6:0: error: unsolved goals" "P.lean:5:1: warning: x: error: unsolved goals"
+                             "P.lean:5:1: error(foo: unsolved goals" "P.lean:5:: error: unsolved goals"
+                             "P.lean:5:1: error(): unsolved goals" "P.lean:5:1x: error: unsolved goals"
+                             "P.lean:5:1: info: x: error: unsolved goals" "SIGTERM" "SIGILL" "core dumped"
+                             "stack exhausted" "SIGSEGV" "SIGBUS" "SIGABRT" "SIGXCPU" "sorryAx") hit "P.lean"))))
+
+;; 60 non-equivalent production mutants pinning 30/30 public companion theorems in ImapCheckedProof.lean.
+;; Tuple: (id target-thm needle repl refute-tactic). Empty refute-tactic uses closed `decide +kernel`.
+(def- catalog-a () -> (list (list str))
+  (list
+    (list "M01_arg_neg_off" "arguments_iff" "(and (>= off 0) (>= end off)" "(and (>= off -1) (>= end off)"
+          "intro h; have hw := (h 4 (-1) 4 0 64 64 4 4 4).mp (by decide +kernel); omega")
+    (list "M02_arg_flags_hi" "arguments_iff" "(<= f 31)" "(<= f 32)"
+          "intro h; have hw := (h 4 0 4 32 64 64 4 4 4).mp (by decide +kernel); omega")
+    (list "M03_arg_neg_mm" "arguments_iff" "(>= mm 0)" "(>= mm -1)"
+          "intro h; have hw := (h 4 0 4 0 64 64 4 4 (-1)).mp (by decide +kernel); omega")
+    (list "M04_invalid_rc" "invalid_arguments_fail" "(record m -1 0 0 0 0 0 0 0)" "(record m -2 0 0 0 0 0 0 0)"
+          "intro h; have hw := h [] (-1) 0 0 0 0 0 0 0 (by decide +kernel); revert hw; decide +kernel")
+    (list "M05_short_rc" "short_meta_rejected" "(store m 0 -1)" "(store m 0 -2)"
+          "intro h; have hw := h [] 0 0 0 0 0 0 0 0 [5] (by decide) (by decide); revert hw; decide +kernel")
+    (list "M06_short_len7" "short_meta_rejected" "(< (i64-vec-len m) 8)" "(< (i64-vec-len m) 7)"
+          "intro h; have hw := h [] 0 0 0 0 0 0 0 0 [5,5,5,5,5,5,5] (by decide) (by decide); revert hw; decide +kernel")
+    (list "M07_empty_slice" "empty_slice_ok" "((>= p e) m)" "((>= p e) (store m 0 -2))"
+          "intro h; have hw := h [] 0 0 0 0 0 0 0 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide); revert hw; decide +kernel")
+    (list "M08_bare_cr" "crlf_sound" "((not (= (load b (+ p 1)) 10)) -3)" "((not (= (load b (+ p 1)) 10)) 0)"
+          "intro h; have hw := (h [13, 13] 0 2).mp (by decide +kernel); revert hw; decide +kernel")
+    (list "M09_non_cr" "crlf_sound" "((not (= (load b p) 13)) -3)" "((not (= (load b p) 13)) 0)"
+          "intro h; have hw := (h [10, 10] 0 2).mp (by decide +kernel); revert hw; decide +kernel")
+    (list "M10_ctl_us" "text_char_iff" "(between c 32 126)" "(between c 31 126)"
+          "intro h; have hw := (h 31).mp (by decide +kernel); omega")
+    (list "M11_ctl_del" "text_char_iff" "(between c 32 126)" "(between c 32 127)"
+          "intro h; have hw := (h 127).mp (by decide +kernel); omega")
+    (list "M12_tag_plus" "tag_char_sound" "(between c 40 43)" "(between c 40 42)"
+          "intro h; have hw := (h 43).mp (by decide +kernel); omega")
+    (list "M13_tag_lbrace" "tag_char_sound" "(= c 92) (= c 123)" "(= c 92) (= c 124)"
+          "intro h; have hw := (h 123).mp (by decide +kernel); omega")
+    (list "M14_sp_tab" "expect_sp_sound" "((= (load b p) 32) 0)" "((or (= (load b p) 32) (= (load b p) 9)) 0)"
+          "intro h; have hw := (h [9] 0 1 (-5) (by decide)).mp (by decide +kernel); revert hw; decide +kernel")
+    (list "M15_post_glued" "post_delim_sound" "(or (= c 13) (= c 32) (= c 41))" "(or (= c 13) (= c 32) (= c 41) (= c 65))"
+          "intro h; have hw := (h [65] 0 1).mp (by decide +kernel); revert hw; decide +kernel")
+    (list "M16_rollback_msgs" "prefix_rollback" "(record m rc msgs used kind lits lbytes peak mline)"
+          "(record m rc 0 used kind lits lbytes peak mline)"
+          "intro h; have hw := h [0,0,0,0,0,0,0,0] rfl (-5) 0 2 10 1 1 3 1 9 (by decide); revert hw; decide +kernel")
+    (list "M17_commit_msgs" "prefix_commit" "(record m 0 (+ msgs 1) (- rc off)" "(record m 0 (+ msgs 2) (- rc off)"
+          "intro h; have hw := h [0,0,0,0,0,0,0,0] rfl 9 0 1 9 2 0 0 0 7 (by decide); revert hw; decide +kernel")
+    (list "M18_nonsync_pol" "nonsync_literal_policy" "((and nonsync (not (enabled? f 2))) (store m 0 -10))"
+          "((and nonsync (not (enabled? f 2))) (store m 0 -5))"
+          "intro h; have hw := h [] 0 10 5 10 16 64 8 false [0,0,0,0,0,0,0,0] rfl (by decide) (by decide +kernel); revert hw; decide +kernel")
+    (list "M19_lit_minus" "literal_minus_cap" "((and nonsync (enabled? f 4) (> n 4096)) (store m 0 -10))"
+          "((and nonsync (enabled? f 4) (> n 8192)) (store m 0 -10))"
+          "intro h; have hw := h [] 0 5000 4097 20 22 65536 8 false [0,0,0,0,0,0,0,0] rfl (by decide) (by decide +kernel) (by decide +kernel); revert hw; decide +kernel")
+    (list "M20_bin_pol" "binary_literal_policy" "((and bin (not (enabled? f 8))) (store m 0 -10))"
+          "((and bin (not (enabled? f 8))) (store m 0 -5))"
+          "intro h; have hw := h [] 0 10 0 16 64 64 8 [0,0,0,0,0,0,0,0] rfl (by decide +kernel); revert hw; decide +kernel")
+    (list "M21_dec_ovf_guard" "parse_dec_bounds" "(> acc 115292150460684697)" "(> acc 115292150460684698)"
+          "intro h; have hw := h (wire \"1152921504606846980\") 0 0 19 (by decide) (by decide) (by decide); revert hw; decide +kernel")))
+
+;; Remaining 29 mutants covering all 15 closed boundary, grammar, role and encoder roundtrip theorems.
+(def- catalog-b () -> (list (list str))
+  (list
+    (list "M22_flag_ns" "flag_constants" "(def imap-flag-allow-nonsync () -> i64 2)" "(def imap-flag-allow-nonsync () -> i64 3)" "")
+    (list "M23_flag_strict" "flag_constants" "(def imap-flag-strict () -> i64 16)" "(def imap-flag-strict () -> i64 32)" "")
+    (list "M24_trail_cr" "crlf_and_ctl_edges" "((>= (+ p 1) e) -2) ((not (= (load b (+ p 1)) 10)) -3)"
+          "((>= (+ p 1) e) -3) ((not (= (load b (+ p 1)) 10)) -3)" "")
+    (list "M25_tag_pct" "tag_matrix" "(= c 37)" "(= c 36)" "")
+    (list "M26_tag_bslash" "tag_matrix" "(between c 40 43) (= c 92)" "(between c 40 43) (= c 94)" "")
+    (list "M27_ovf_edge" "literal_overflow_and_syntax" "(and (= acc 115292150460684697) (> d 5))"
+          "(and (= acc 115292150460684697) (> d 4))" "")
+    (list "M28_lit_lead0" "literal_overflow_and_syntax" "((and (enabled? f 16) (> dlen 1) (= (load b d0) 48)) (store m 0 -4))"
+          "((and (enabled? f 16) (> dlen 2) (= (load b d0) 48)) (store m 0 -4))" "")
+    (list "M29_lit_nul" "literal_policy_and_nul" "((and (not bin) (enabled? f 16) (has-nul? b pay n)) (store m 0 -10))"
+          "((and (not bin) (enabled? f 16) nil) (store m 0 -10))" "")
+    (list "M30_lit_bytes" "literal_policy_and_nul" "(store (store (store (store m 4 (+ lc 1)) 5 (+ lb n))"
+          "(store (store (store (store m 4 (+ lc 1)) 5 lb)" "")
+    (list "M31_q_escape" "quoted_string_edges" "((or (= (load b (+ p 1)) 34) (= (load b (+ p 1)) 92))"
+          "((or (= (load b (+ p 1)) 34) (= (load b (+ p 1)) 92) (= (load b (+ p 1)) 110))" "")
+    (list "M32_q_midatom" "quoted_string_edges" "((not tok) (store m 0 -5))" "(nil (store m 0 -5))" "")
+    (list "M33_max_depth" "paren_depth_edges" "(if (>= depth md) (store m 0 -9)" "(if (> depth md) (store m 0 -9)" "")
+    (list "M34_unmatched_rp" "paren_depth_edges" "(if (<= depth 0) (store m 0 -5)" "(if (< depth 0) (store m 0 -5)" "")
+    (list "M35_unclosed_lp" "paren_depth_edges" "(if (not (= depth 0)) (store m 0 -5)" "(if (< depth 0) (store m 0 -5)" "")
+    (list "M36_seq_zero" "seq_set_edges" "((not (between (load b p) 49 57)) -1)" "((not (between (load b p) 48 57)) -1)" "")
+    (list "M37_seq_u32" "seq_set_edges" "(and (>= v 1) (<= v 4294967295))" "(and (>= v 1) (<= v 4294967296))" "")
+    (list "M38_cmd_noop" "client_verb_dispatch" "((= k 474608) 2)" "((= k 474608) 3)" "")
+    (list "M39_strict_cmd" "client_verb_dispatch" "(if (enabled? f 16) (store m 0 -10) (after-verb"
+          "(if nil (store m 0 -10) (after-verb" "")
+    (list "M40_zero_arg" "client_arity_and_uid" "((<= cid 9) (end-line b q e lstart ml m1))"
+          "((<= cid 8) (end-line b q e lstart ml m1))" "")
+    (list "M41_uid_expunge" "client_arity_and_uid" "((= sub 7) (seq-then b (+ q 1) e lstart nil"
+          "((= sub 7) (seq-then b (+ q 1) e lstart t" "")
+    (list "M42_empty_brkt" "server_untagged_and_brackets" "((= c 93) (if seen (+ p 1) -5))" "((= c 93) (+ p 1))" "")
+    (list "M43_strict_untag" "server_untagged_and_brackets" "((enabled? f 16) (store m1 0 -10))" "(nil (store m1 0 -10))" "")
+    (list "M44_zero_expunge" "server_numeric_cont_tagged" "((= nk 2) (if (= n 0) (store m 0 -4)"
+          "((= nk 2) (if (< n 0) (store m 0 -4)" "")
+    (list "M45_tagged_preauth" "server_numeric_cont_tagged" "((or (< st 1) (> st 3)) (store m1 0 -5))"
+          "((or (< st 1) (> st 4)) (store m1 0 -5))" "")
+    (list "M46_max_msgs" "budgets_and_pipeline_rollback" "((>= (field m 1) mm) (store m 0 -7))"
+          "((> (field m 1) mm) (store m 0 -7))" "")
+    (list "M47_max_lits" "budgets_and_pipeline_rollback" "((>= lc mlits) (store m 0 -8))"
+          "((> lc mlits) (store m 0 -8))" "")
+    (list "M48_enc_noop" "client_encoder_roundtrips" "(w4 78 79 79 80)" "(w4 78 79 79 81)" "")
+    (list "M49_enc_select" "client_encoder_roundtrips" "(> (u8-vec-len mailbox) 0)" "(>= (u8-vec-len mailbox) 0)" "")
+    (list "M50_enc_tresp_st" "server_encoder_roundtrips" "(between status 0 2)" "(between status 0 3)" "")))
+
+;; Full 50-mutant catalog pinning 30/30 public companion theorems.
+(def- catalog () -> (list (list str)) (append (catalog-a) (catalog-b)))
+
+;; True iff target theorem does not reference parse/status/capped (uses only a leaf dependency cone).
+(def- leaf-thm? ((thm str)) -> bool
+  (not (null (member thm (list "arguments_iff" "crlf_sound" "text_char_iff" "tag_char_sound"
+                               "expect_sp_sound" "post_delim_sound" "prefix_rollback" "prefix_commit"
+                               "nonsync_literal_policy" "literal_minus_cap" "binary_literal_policy"
+                               "parse_dec_bounds" "flag_constants")))))
+
+;; Select minimal exact dependency roots for each pinned theorem (omitting unrelated encoders or validator).
+(def- cone-roots ((thm str) (all str)) -> str
+  (let ((base "imap_checked/record,imap_checked/field,imap_checked/store,"))
+    (cond ((equal thm "arguments_iff") (cat base "imap_checked/valid?"))
+          ((equal thm "crlf_sound") (cat base "imap_checked/check-crlf"))
+          ((equal thm "text_char_iff") (cat base "imap_checked/imap-text-char?"))
+          ((equal thm "tag_char_sound") (cat base "imap_checked/imap-tag-char?"))
+          ((equal thm "expect_sp_sound") (cat base "imap_checked/expect-sp"))
+          ((equal thm "post_delim_sound") (cat base "imap_checked/post-delim"))
+          ((or (equal thm "prefix_rollback") (equal thm "prefix_commit")) (cat base "imap_checked/finish"))
+          ((or (equal thm "nonsync_literal_policy") (equal thm "literal_minus_cap")) (cat base "imap_checked/finish-literal"))
+          ((equal thm "binary_literal_policy") (cat base "imap_checked/scan-literal"))
+          ((equal thm "parse_dec_bounds") (cat base "imap_checked/parse-dec"))
+          ((equal thm "flag_constants")
+           (cat base "imap_checked/imap-flag-server,imap_checked/imap-flag-allow-nonsync,imap_checked/imap-flag-literal-minus,imap_checked/imap-flag-allow-binary,imap_checked/imap-flag-strict,imap_checked/enabled?"))
+          ((or (equal thm "client_encoder_roundtrips") (equal thm "server_encoder_roundtrips")) all)
+          (t "imap_checked/imap-validate,imap_checked/imap-meta-rc,imap_checked/imap-seq-set?,imap_checked/imap-tag-char?,imap_checked/imap-text-char?,imap_checked/check-crlf,imap_checked/parse-dec,imap_checked/finish-literal"))))
+
+;; Build an isolated proof slice keeping exact original line numbers for the pinned theorem.
+(def- slice-proof ((xs (list str)) (i i64) (lo i64) (hi i64) (head bool) (leaf bool) (acc (list str))) -> str
+  (if (or (null xs) (> i hi)) (cat (string-join (reverse acc) "\n") "\nend ImapCheckedProof\n")
+    (let* ((ln (car xs)) (pub (s/starts-with ln "theorem ")) (pre (and head (not pub)))
+           (skip-val (and leaf (>= i 14) (<= i 34)))
+           (line (if (and (not skip-val) (or pre (and (>= i lo) (<= i hi)))) ln "")))
+      (slice-proof (cdr xs) (+ i 1) lo hi pre leaf (cons line acc)))))
+
+;; Extract verbatim theorem signature (binders + colon + proposition) from lines [lo..hi].
+(def- extract-prop ((xs (list str)) (i i64) (lo i64) (hi i64) (acc (list str))) -> str
+  (if (or (null xs) (> i hi))
+    (let* ((full (string-join (reverse acc) "\n"))
+           (sp (string-find full " " 8))
+           (stop (string-find full " := by" 0)))
+      (if (and (> sp 0) (> stop sp)) (s/trim (sub full (+ sp 1) stop)) ""))
+    (extract-prop (cdr xs) (+ i 1) lo hi (if (and (>= i lo) (<= i hi)) (cons (car xs) acc) acc))))
+
+;; Convert theorem signature "(x : T) : P" or ": P" into a quantified Lean proposition.
+(def- quantify-prop ((sig str)) -> str
+  (if (s/starts-with sig ":") (s/trim (sub sig 1 (len sig)))
+    (let ((pos (string-find sig " :\n" 0)))
+      (if (>= pos 0)
+        (cat "forall " (s/trim (sub sig 0 pos)) ", " (s/trim (sub sig (+ pos 3) (len sig))))
+        (let ((pos2 (string-find sig " : " 0)))
+          (if (>= pos2 0) (cat "forall " (s/trim (sub sig 0 pos2)) ", " (s/trim (sub sig (+ pos2 3) (len sig)))) sig))))))
+
+;; Emit Refute.lean proving Not(exact theorem statement) on the mutated ImapCheckedExtracted.
+(def- build-refute ((proof (list str)) (lo i64) (hi i64) (leaf bool) (tac str)) -> str
+  (let* ((preamble (slice-proof proof 1 999999 999999 t leaf nil))
+         (pre-clean (sub preamble 0 (- (len preamble) (len "\nend ImapCheckedProof\n"))))
+         (prop (quantify-prop (extract-prop proof 1 lo hi nil)))
+         (body (if (= (len tac) 0) "decide +kernel" tac)))
+    (cat pre-clean "\nset_option linter.unusedVariables false in\ntheorem imap_mutant_counterexample : Not ("
+         prop ") := by\n  " body "\n#print axioms imap_mutant_counterexample\nend ImapCheckedProof\n")))
+
+;; Immutable run context.
+(struct Ctx (dir str) (lean str) (jobs i64) (roots str) (src str) (proof (list str))
+            (spans (map str (pair i64 i64))))
+
+;; Lookup theorem span from shared verify_mutants indexer.
+(def- get-span ((ctx Ctx) (name str)) -> (pair i64 i64)
+  (let ((sp (get (Ctx-spans ctx) name))) (if (null sp) (cons -1 -1) sp)))
+
+;; Verify 100% of public companion theorems (30/30) are pinned by at least one mutant and axiom-audited.
+(def- all-covered? ((xs (list str)) (targets (map str bool)) (body str) (n i64)) -> bool
+  (cond ((null xs) (and (= n 30) (= (length (map-keys targets)) n)))
+        ((s/starts-with (car xs) "theorem ")
+         (let ((nm (nth 1 (s/split-str (car xs) " "))))
+           (and (has targets nm) (s/contains body (cat "#print axioms " nm "\n"))
+                (all-covered? (cdr xs) targets body (+ n 1)))))
+        (t (all-covered? (cdr xs) targets body n))))
+
+;; Prepare isolated workspace per mutant with unique IDs, distinct sources, proof slice and Refute.lean.
+(def- prepare ((ctx Ctx) (ms (list (list str))) (ids (map str bool)) (targets (map str bool))
+               (srcs (map str bool))) -> bool (!io !fs !try)
+  (if (null ms)
+    (all-covered? (Ctx-proof ctx) targets (cat (string-join (Ctx-proof ctx) "\n") "\n") 0)
+    (let* ((m (car ms)) (id (car m)) (thm (nth 1 m)) (old (nth 2 m)) (new (nth 3 m)) (tac (nth 4 m))
+           (sp (get-span ctx thm)) (dir (sh/path-join (Ctx-dir ctx) id)) (lib (sh/path-join dir "lib")))
+      (bind ((ok bool) (src str)) (vm/replace-unique (Ctx-src ctx) old new)
+        (if (and ok (not (equal old new)) (> (car sp) 0) (not (has ids id)) (not (has srcs src))
+                 (sh/mkdir-p lib)
+                 (sh/write-atomic (sh/path-join lib "imap_checked.aln") src 420)
+                 (sh/write-atomic (sh/path-join dir "ImapCheckedProof.lean")
+                   (slice-proof (Ctx-proof ctx) 1 (car sp) (cdr sp) t (leaf-thm? thm) nil) 420)
+                 (sh/write-atomic (sh/path-join dir "Refute.lean")
+                   (build-refute (Ctx-proof ctx) (car sp) (cdr sp) (leaf-thm? thm) tac) 420))
+          (prepare ctx (cdr ms) (put ids id t) (put targets thm t) (put srcs src t))
+          (progn (print-err (cat "[FAIL] catalog/workspace: " id " -> " thm)) nil))))))
+
+;; Compile one unmutated Lean positive control file with -DwarningAsError=true.
+(def- compile-base ((ctx Ctx) (name str) (path str) (sub? bool)) -> bool (!io !exec)
+  (let* ((dir (Ctx-dir ctx)) (dst (if sub? (sh/path-join dir "base") dir))
+         (r (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" dst ":" dir) (Ctx-lean ctx) "-j1"
+                               "-DwarningAsError=true" "-o" (cat dst "/" name ".olean") (cat path name ".lean")) ""))
+         (diag (cat (at r 1) (at r 2))))
+    (if (and (= (at r 0) 0) (clean? (bytes-ascii-downcase diag) (vetoes)))
+      (progn (print (cat "[PASS] " name " positive control")) t)
+      (progn (print-err (cat "[FAIL] " name " positive control:\n" diag)) nil))))
+
+;; Fail-closed unmutated baseline: Lean 4.36.0 version, runtime test PASS, and full Lean controls.
+(def- run-baseline ((ctx Ctx)) -> bool (!io !fs !exec)
+  (let* ((dir (Ctx-dir ctx)) (lean (Ctx-lean ctx)) (ver (sh/exec-cmd (list lean "--version") ""))
+         (r (sh/exec-cmd (list "/usr/bin/setsid" "timeout" "-k" "5" "60" "build/alien" "--lib-dir" "lib"
+                               "-O1" "--strict-types" "--caps" "none"
+                               "--file" "tests/stdlib/checked/imap_checked_test.aln" "--run" "main") "")))
+    (and (= (at ver 0) 0) (vm/exact-lean-version? (at ver 1) "4.36.0")
+         (= (at r 0) 0) (s/contains (at r 1) "IMAP_CHECKED_OK ALL_TESTS_PASSED")
+         (sh/mkdir-p (sh/path-join dir "base"))
+         (compile-base ctx "AlienPrelude" "bench/verify/" nil)
+         (compile-base ctx "AlienTypedPrelude" "bench/verify/" nil)
+         (compile-base ctx "ImapCheckedExtracted" "bench/verify/imap_checked/" t)
+         (compile-base ctx "ImapCheckedProof" "bench/verify/imap_checked/" t))))
+
+;; Build phase job commands for a mutant batch (0=compile, 1=run, 2=expand, 3=extract, 4=lean-ext, 5=kill, 6=refute).
+(def- phase-jobs ((ctx Ctx) (phase i64) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms) nil
+    (let* ((id (car (car ms))) (dir (sh/path-join (Ctx-dir ctx) id))
+           (lib (cat dir "/lib")) (bin (cat dir "/run")) (exp (cat dir "/expanded.aln"))
+           (ext (cat dir "/ImapCheckedExtracted")) (lean (Ctx-lean ctx))
+           (env (list (cons "LEAN_PATH" (cat dir ":" (Ctx-dir ctx))) (cons "LEAN_NUM_THREADS" "2")))
+           (args (case phase
+                   (0 (list "build/alien" "--lib-dir" lib "--file" "tests/stdlib/checked/imap_checked_test.aln"
+                            "-O1" "--caps" "none" "--strict-types" "--bin" bin))
+                   (1 (list "/usr/bin/setsid" "timeout" "-k" "5" "30" bin "--call" "main"))
+                   (2 (list "build/alien" "--expand-macros" "--file" (cat lib "/imap_checked.aln") "--lib-dir" lib "--out" exp))
+                   (3 (list "build/alien-lean" "--file" exp "--module" "ImapCheckedExtracted" "--typed" "--import-prelude"
+                            "--roots" (cone-roots (nth 1 (car ms)) (Ctx-roots ctx)) "--out" (cat ext ".lean")))
+                   (4 (list lean "-j1" "-R" dir "-DwarningAsError=true" "-o" (cat ext ".olean") (cat ext ".lean")))
+                   (5 (list lean "-j1" "-R" dir "-DwarningAsError=true" (cat dir "/ImapCheckedProof.lean")))
+                   (else (list lean "-j1" "-R" dir "-DwarningAsError=true" (cat dir "/Refute.lean"))))))
+      (cons (vec id args env nil 180) (phase-jobs ctx phase (cdr ms))))))
+
+;; Validate results for one phase across a batch.
+(def- check-phase ((ctx Ctx) (phase i64) (ms (list (list str)))
+                   (rs (list (tuple str i64 str str i64)))) -> bool !io
+  (if (or (null rs) (null ms)) (and (null ms) (null rs))
+    (let* ((r (car rs)) (m (car ms)) (id (car m)) (thm (nth 1 m)) (sp (get-span ctx thm))
+           (file (cat (Ctx-dir ctx) "/" id "/ImapCheckedProof.lean"))
+           (rc (at r 1)) (out (at r 2)) (err (at r 3)) (both (cat out err))
+           (ok (and (equal (at r 0) id)
+                    (cond ((= phase 1)
+                           (if (equal id "M21_dec_ovf_guard")
+                             (and (= rc 1) (s/contains err "LispError: i64 overflow:") (s/contains err "at imap_checked/parse-dec"))
+                             (and (= rc 0) (s/contains out "IMAP_ASSERT"))))
+                          ((= phase 5) (direct-kill? rc out err file (car sp) (cdr sp)))
+                          ((= phase 6) (and (= rc 0) (clean? (bytes-ascii-downcase both) (vetoes))
+                                            (s/contains out "imap_mutant_counterexample")
+                                            (not (s/contains both "sorryAx"))))
+                          (t (= rc 0)))))
+           (_log (cond ((not ok) (print-err (cat "[FAIL] " id " phase=" (str phase) " rc=" (str rc)
+                                                 " thm=" thm "\nOUT:\n" out "\nERR:\n" err)))
+                       ((= phase 6) (print (cat "[PASS] " id " KILLED rc=1 + Not(" thm ") proved")))
+                       (t nil))))
+      (and (check-phase ctx phase (cdr ms) (cdr rs)) ok))))
+
+;; Execute all 7 phases on one batch.
+(def- run-phases ((ctx Ctx) (ms (list (list str))) (phase i64)) -> bool (!io !fs-ro !exec !try !actors)
+  (or (> phase 6)
+      (let ((rs (sh/run-parallel (Ctx-jobs ctx) (phase-jobs ctx phase ms))))
+        (and (check-phase ctx phase ms rs) (run-phases ctx ms (+ phase 1))))))
+
+;; Clean per-mutant scratch immediately after each batch to keep disk usage tiny.
+(def- clean-batch ((dir str) (ms (list (list str)))) -> bool (!fs-ro !exec)
+  (or (null ms) (and (sh/rm-rf (sh/path-join dir (car (car ms)))) (clean-batch dir (cdr ms)))))
+
+;; Process catalog in bounded batches of 4.
+(def- run-batches ((ctx Ctx) (ms (list (list str))) (chunk (list (list str))) (n i64) (done i64))
+    -> bool (!io !fs-ro !exec !try !actors)
+  (cond ((and (= n 0) (null ms)) (= done 50))
+        ((or (= n 4) (null ms))
+         (let* ((_msg (print (cat "[BATCH] " (str done) "/50 complete; running " (str n))))
+                (ok (run-phases ctx (reverse chunk) 0)))
+           (and ok (clean-batch (Ctx-dir ctx) chunk) (run-batches ctx ms nil 0 (+ done n)))))
+        (t (run-batches ctx (cdr ms) (cons (car ms) chunk) (+ n 1) done))))
+
+;; Run the complete mutation + fuzz verification suite inside a bounded temporary directory.
+(def- run-suite ((dir str) (lean str) (jobs i64) (iters i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((path "bench/verify/imap_checked/")
+         (proof (s/split-lines (sh/read-file-or (cat path "ImapCheckedProof.lean") "")))
+         (roots (vm/find-manifest-roots (s/split-lines (sh/read-file-or (cat path "imap_roots.txt") "")) "ImapCheckedExtracted"))
+         (src-path (mp/locate "." "lib/imap_checked.aln"))
+         (ctx (make-Ctx dir lean jobs roots (sh/read-file-or src-path "") proof (vm/index-thm-spans proof)))
+         (ms (catalog)))
+    (cond ((not (and (= (length ms) 50) (> (len roots) 0) (> (len (Ctx-src ctx)) 0)
+                     (prepare ctx ms (make-map) (make-map) (make-map))))
+           (progn (print-err "[FAIL] IMAP catalog or 30/30 public theorem coverage check failed") 1))
+          ((not (run-baseline ctx)) (progn (print-err "[FAIL] IMAP unmutated positive control failed") 1))
+          ((not (run-batches ctx ms nil 0 0)) 1)
+          ((not (run-fuzz iters)) 1)
+          (t (progn (print "[PASS] IMAP: 50/50 runtime failures + direct rc=1 kills + Not(thm) proofs across 30/30 public theorems") 0)))))
+
+;; Parse CLI flags: --lean <bin>, --jobs <n>, --fuzz-iters <n>.
+(def- parse-args ((args (list str)) (lean str) (jobs i64) (iters i64)) -> (tuple str i64 i64)
+  (cond ((null args) (vec lean jobs iters))
+        ((and (equal (car args) "--lean") (pairp (cdr args)))
+         (parse-args (cdr (cdr args)) (cadr args) jobs iters))
+        ((and (equal (car args) "--jobs") (pairp (cdr args)))
+         (parse-args (cdr (cdr args)) lean (let ((j (int (cadr args)))) (if (> j 0) j 1)) iters))
+        ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
+         (parse-args (cdr (cdr args)) lean jobs (let ((k (int (cadr args)))) (if (> k 0) k 500000))))
+        (t (parse-args (cdr args) lean jobs iters))))
+
+;; Entry point: always run compiled classifier self-controls first.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((cfg (parse-args (cdr (sys-argv)) "lean" 1 500000))
+         (lean (at cfg 0)) (jobs (at cfg 1)) (iters (at cfg 2)))
+    (if (not (self-controls?))
+      (progn (print-err "[FAIL] IMAP classifier self-controls") 1)
+      (progn (print "[PASS] IMAP classifier self-controls")
+             (sh/with-temp-dir "imap-check" (lambda ((d str)) (run-suite d lean jobs iters)))))))

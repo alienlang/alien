@@ -1,0 +1,267 @@
+;;; RFC 9051 / 3501 IMAP4 anti-smuggling framing, literal, grammar, role and encoder tests.
+(import imap_checked :as im)
+
+;; Copy wire literal bytes verbatim into a freshly allocated u8-vec.
+(def- fill ((s str) (b !u8-vec) (i i64)) -> !u8-vec
+  (if (>= i (len s)) b (fill s (u8-vec-set b i (byte s i)) (+ i 1))))
+
+;; Build a borrowable u8-vec from an ASCII wire literal.
+(def- wire ((s str)) -> u8-vec (fill s (u8-vec-make (len s) 0) 0))
+
+;; Validate a full buffer with ample default budgets.
+(def- code ((b &u8-vec) (flags i64)) -> i64
+  (im/imap-meta-rc (im/imap-validate b 0 (u8-vec-len b) flags 8192 65536 32 32 64)))
+
+;; Assert every wire literal in xs produces the exact expected status code.
+(def- cases ((f i64) (want i64) (xs (list str))) -> bool
+  (or (null xs) (and (= (code (wire (car xs)) f) want) (cases f want (cdr xs)))))
+
+;; Compare consecutive metadata slots against want starting at index i.
+(def- slots ((m &i64-vec) (i i64) (want (list i64))) -> bool
+  (or (null want) (and (= (i64-vec-ref m i) (car want)) (slots m (+ i 1) (cdr want)))))
+
+;; Validate s under flags and check all eight metadata slots.
+(def- meta ((s str) (f i64) (want (list i64))) -> bool
+  (let ((b (wire s))) (slots (im/imap-validate b 0 (u8-vec-len b) f 8192 65536 32 32 64) 0 want)))
+
+;; Byte-for-byte equality of two u8-vecs.
+(def- same ((a &u8-vec) (b &u8-vec) (i i64)) -> bool
+  (and (= (u8-vec-len a) (u8-vec-len b))
+       (or (>= i (u8-vec-len a)) (and (= (u8-vec-ref a i) (u8-vec-ref b i)) (same a b (+ i 1))))))
+
+;; Repeat a string n times for exact boundary tests.
+(def- rep ((s str) (n i64) (acc str)) -> str (if (<= n 0) acc (rep s (- n 1) (cat acc s))))
+
+;; Verify exact CRLF, bare CR/LF, NUL, C0 CTL, DEL and non-ASCII framing rejections.
+(def- framing () -> bool
+  (and (cases 0 0 (list "" "A1 NOOP\r\n" "A1 NOOP\r\nA2 LOGOUT\r\n"))
+       (cases 1 0 (list "" "+\r\n" "* OK ready\r\n"))
+       (cases 0 -2 (list "A" "A1" "A1 " "A1 NOOP" "A1 NOOP\r" "A1 LOGIN \"a\"" "A1 LOGIN {3}\r\nab"))
+       (cases 1 -2 (list "*" "* " "+" "+ " "A1" "A1 OK" "A1 OK " "A1 OK ok\r"))
+       (cases 0 -3 (list "\n" "\r\n" "A1 NOOP\n" "A1 NOOP\r " "A1\tNOOP\r\n" "A1 LOGIN a\nb\r\n"
+                         "A1 LOGIN a\rb\r\n" "A1 LOGIN \"a\nb\"\r\n" "A1 LOGIN \"a\rb\"\r\n"))
+       (cases 1 -3 (list "\n" "\r\n" "* OK hi\n" "* OK hi\r!" "+ hi\n" "A1 OK hi\n" "* OK [A\nB] x\r\n"))
+       (= (code (u8-vec-from-list (list 65 49 32 78 79 79 80 0 13 10)) 0) -3)
+       (= (code (u8-vec-from-list (list 65 49 32 76 79 71 73 78 32 1 13 10)) 0) -3)
+       (= (code (u8-vec-from-list (list 65 49 32 76 79 71 73 78 32 31 13 10)) 0) -3)
+       (= (code (u8-vec-from-list (list 65 49 32 76 79 71 73 78 32 127 13 10)) 0) -3)
+       (= (code (u8-vec-from-list (list 65 49 32 76 79 71 73 78 32 128 13 10)) 0) -3)
+       (= (code (u8-vec-from-list (list 43 32 0 13 10)) 1) -3)
+       (= (code (u8-vec-from-list (list 43 32 127 13 10)) 1) -3)
+       (= (code (u8-vec-from-list (list 42 32 79 75 32 91 0 93 13 10)) 1) -3)))
+
+;; Verify imap-tag-char? across all 256 byte values and tag rejection on client/server lines.
+(def- tag-byte-ok ((c i64)) -> bool
+  (or (> c 255)
+      (let ((want (and (>= c 33) (<= c 126)
+                       (not (or (= c 34) (= c 37) (= c 40) (= c 41) (= c 42) (= c 43) (= c 92) (= c 123))))))
+        (and (equal (im/imap-tag-char? c) want) (equal (im/imap-text-char? c) (and (>= c 32) (<= c 126)))
+             (tag-byte-ok (+ c 1))))))
+
+;; Verify valid and invalid IMAP tags in client commands and server tagged completions.
+(def- tags () -> bool
+  (and (tag-byte-ok 0) (not (im/imap-tag-char? -1)) (not (im/imap-text-char? -1))
+       (cases 16 0 (list "A1 NOOP\r\n" "tag-0_1.2] NOOP\r\n" "!#$&',-./:;=?@^_`|}~ NOOP\r\n"))
+       (cases 16 -4 (list " NOOP\r\n" "* NOOP\r\n" "+ NOOP\r\n" "(A NOOP\r\n" ")A NOOP\r\n"
+                          "{A NOOP\r\n" "%A NOOP\r\n" "\"A NOOP\r\n" "\\A NOOP\r\n"
+                          "A+1 NOOP\r\n" "A*1 NOOP\r\n" "A(1 NOOP\r\n" "A{1 NOOP\r\n" "A%1 NOOP\r\n"))
+       (cases 17 -4 (list " OK done\r\n" "(1 OK done\r\n" "A+1 OK done\r\n" "A*1 OK done\r\n"))))
+
+;; Verify synchronizing, non-synchronizing, LITERAL-, binary literal8, NUL, leading-zero and overflow rules.
+(def- literals () -> bool
+  (let* ((p4096 (cat "A1 APPEND INBOX {4096+}\r\n" (rep "a" 4096 "") "\r\n"))
+         (p4097 (cat "A1 APPEND INBOX {4097+}\r\n" (rep "a" 4097 "") "\r\n"))
+         (nul-nonbin (u8-vec-from-list (list 65 49 32 76 79 71 73 78 32 123 52 125 13 10 97 0 98 99 13 10)))
+         (nul-bin (u8-vec-from-list (list 65 49 32 65 80 80 69 78 68 32 73 78 66 79 88 32
+                                          126 123 52 125 13 10 0 1 2 3 13 10))))
+    (and (cases 16 0 (list "A1 LOGIN {0}\r\n {0}\r\n\r\n" "A1 LOGIN {5}\r\nalice {6}\r\nsecret\r\n"
+                           "A1 APPEND INBOX {5}\r\na\r\nbc\r\n"))
+         (cases 0 0 (list "A1 LOGIN {01}\r\na\r\n"))
+         (cases 16 -4 (list "A1 LOGIN {01}\r\na\r\n" "A1 LOGIN {00}\r\n\r\n"))
+         (cases 16 -4 (list "A1 LOGIN {}\r\n" "A1 LOGIN {+}\r\n" "A1 LOGIN {+1}\r\na\r\n"
+                            "A1 LOGIN {-1}\r\n" "A1 LOGIN { 1}\r\na\r\n" "A1 LOGIN {1 }\r\na\r\n"
+                            "A1 LOGIN {1a}\r\na\r\n" "A1 LOGIN {5\r\n"
+                            "A1 LOGIN {1152921504606846976}\r\n" "A1 LOGIN {1152921504606846980}\r\n"
+                            "A1 LOGIN {99999999999999999999}\r\n"))
+         (cases 16 -8 (list "A1 LOGIN {1152921504606846975}\r\n"))
+         (cases 16 -3 (list "A1 LOGIN {1}x\r\na\r\n" "A1 LOGIN {1}\na\r\n"))
+         (cases 16 -5 (list "A1 LOGIN {3}\r\nabcDEF\r\n" "A1 LOGIN foo{3}\r\nabc\r\n" "A1 LOGIN a~{3}\r\nabc\r\n"))
+         (cases 16 -10 (list "A1 LOGIN {5+}\r\nalice\r\n"))
+         (cases 18 0 (list "A1 LOGIN {5+}\r\nalice\r\n"))
+         (= (code (wire p4096) 22) 0) (= (code (wire p4097) 22) -10) (= (code (wire p4097) 18) 0)
+         (= (code nul-nonbin 0) 0) (= (code nul-nonbin 16) -10)
+         (= (code nul-bin 0) -10) (= (code nul-bin 16) -10) (= (code nul-bin 8) 0) (= (code nul-bin 24) 0)
+         (meta "A1 LOGIN {5}\r\nalice {6}\r\nsecret\r\n" 16 (list 0 1 33 11 2 11 0 12)))))
+
+;; Verify quoted strings, escape validation, balanced parenthesized lists and max-depth limits.
+(def- grammar () -> bool
+  (and (cases 16 0 (list "A1 LOGIN \"\" \"\"\r\n" "A1 LOGIN \"a\\\"b\\\\c\" \"ok\"\r\n"
+                         "A1 SEARCH (OR (FROM \"a\") (TO \"b\"))\r\n" "A1 FETCH 1 (FLAGS BODY[HEADER.FIELDS (Date)])\r\n"))
+       (cases 16 -2 (list "A1 LOGIN \"abc" "A1 LOGIN \"abc\\"))
+       (cases 16 -5 (list "A1 LOGIN \"a\\nb\"\r\n" "A1 LOGIN \"a\\ab\"\r\n" "A1 LOGIN \"a\"b\r\n"
+                          "A1 LOGIN \"a\"A\r\n" "A1 LOGIN a\"b\"\r\n" "A1 SEARCH (A\r\n" "A1 SEARCH A)\r\n"
+                          "A1 SEARCH )(\r\n" "A1 SEARCH ((A)\r\n" "A1 SEARCH (A))\r\n" "A1 SEARCH }\r\n"))
+       (meta "A1 SEARCH (((a)))\r\n" 16 (list 0 1 19 20 0 0 3 17))
+       (= (im/imap-meta-rc (im/imap-validate (wire "A1 SEARCH (((a)))\r\n") 0 19 16 64 64 4 2 4)) -9)
+       (= (im/imap-meta-rc (im/imap-validate (wire "A1 SEARCH (((a)))\r\n") 0 19 16 64 64 4 3 4)) 0)))
+
+;; Verify RFC 9051 sequence-set validation standalone and inside FETCH/STORE/COPY/MOVE/UID.
+(def- seq-sets () -> bool
+  (let ((ok? (lambda ((s str)) (let ((b (wire s))) (im/imap-seq-set? b 0 (u8-vec-len b))))))
+    (and (ok? "1") (ok? "4294967295") (ok? "*") (ok? "1:5") (ok? "1:*") (ok? "*:1")
+         (ok? "1,3:7,*") (ok? "*,10:20,4294967295:*")
+         (not (ok? "")) (not (ok? "0")) (not (ok? "01")) (not (ok? "0:5")) (not (ok? "1:0"))
+         (not (ok? "4294967296")) (not (ok? "99999999999999999999")) (not (ok? "1:2:3"))
+         (not (ok? ",1")) (not (ok? "1,")) (not (ok? "1,,2")) (not (ok? "1:")) (not (ok? ":1")) (not (ok? "1a"))
+         (not (im/imap-seq-set? (wire "1") -1 1)) (not (im/imap-seq-set? (wire "1") 1 1))
+         (not (im/imap-seq-set? (wire "1") 0 2)) (im/imap-seq-set? (wire "x1:5y") 1 4)
+         (cases 16 0 (list "A1 FETCH 1:5 FLAGS\r\n" "A1 STORE 1,3:7,* +FLAGS (\\Seen)\r\n"
+                           "A1 COPY 1:* Archive\r\n" "A1 MOVE 2:4 Trash\r\n"))
+         (cases 16 -4 (list "A1 FETCH 0 FLAGS\r\n" "A1 FETCH 1:0 FLAGS\r\n" "A1 FETCH 4294967296 FLAGS\r\n"
+                            "A1 STORE 1:2:3 +FLAGS (\\Seen)\r\n" "A1 COPY 1, Archive\r\n" "A1 MOVE :1 Trash\r\n")))))
+
+;; Verify all 27 client commands, case-insensitivity, 0-arg enforcement, UID subcommands and strict mode.
+(def- client-cmds () -> bool
+  (and (cases 16 0 (list "a1 CAPABILITY\r\n" "a2 noop\r\n" "a3 LoGoUt\r\n" "a4 STARTTLS\r\n"
+                         "a5 CHECK\r\n" "a6 CLOSE\r\n" "a7 EXPUNGE\r\n" "a8 IDLE\r\n" "a9 NAMESPACE\r\n"
+                         "b1 AUTHENTICATE PLAIN\r\n" "b2 LOGIN alice secret\r\n" "b3 SELECT INBOX\r\n"
+                         "b4 EXAMINE INBOX\r\n" "b5 CREATE Sent\r\n" "b6 DELETE Old\r\n"
+                         "b7 RENAME A B\r\n" "b8 LIST \"\" \"*\"\r\n" "b9 STATUS INBOX (MESSAGES)\r\n"
+                         "c1 APPEND INBOX (\\Seen) {3}\r\nabc\r\n" "c2 SEARCH ALL\r\n"
+                         "c3 ENABLE IMAP4rev2\r\n" "c4 ID NIL\r\n"
+                         "d1 UID COPY 1:5 Archive\r\n" "d2 UID MOVE 1:* Trash\r\n"
+                         "d3 UID FETCH 1,3:7,* (UID FLAGS)\r\n" "d4 UID STORE 1 +FLAGS (\\Seen)\r\n"
+                         "d5 UID SEARCH UNSEEN\r\n" "d6 UID EXPUNGE 1:10\r\n"))
+       (cases 16 -5 (list "a1 CAPABILITY x\r\n" "a2 NOOP x\r\n" "a3 LOGOUT x\r\n" "a4 STARTTLS x\r\n"
+                          "a5 CHECK x\r\n" "a6 CLOSE x\r\n" "a7 EXPUNGE x\r\n" "a8 IDLE x\r\n" "a9 NAMESPACE x\r\n"
+                          "b1 LOGIN\r\n" "b2 LOGIN \r\n" "b3 SELECT\r\n" "b4 FETCH 1:5\r\n"
+                          "d1 UID\r\n" "d2 UID NOOP\r\n" "d3 UID NOOP 1\r\n" "d4 UID EXPUNGE 1 extra\r\n"
+                          "d5 UID FETCH\r\n" "d6 UID SEARCH\r\n" "d7 123\r\n"))
+       (cases 16 -10 (list "x1 XCUSTOM\r\n" "x2 XCUSTOM arg\r\n"))
+       (meta "a2 noop\r\n" 16 (list 0 1 9 2 0 0 0 7))
+       (meta "x1 XCUSTOM arg\r\n" 0 (list 0 1 16 99 0 0 0 14))))
+
+;; Verify server untagged, numeric, [resp-code], continuation and tagged completion responses.
+(def- server-resps () -> bool
+  (and (cases 17 0 (list "* OK IMAP4rev2 ready\r\n" "* OK [CAPABILITY IMAP4rev2 STARTTLS] ready\r\n"
+                         "* OK [READ-WRITE]\r\n" "* NO [ALERT] disk low\r\n" "* BAD syntax\r\n"
+                         "* PREAUTH [CAPABILITY IMAP4rev1] logged in\r\n" "* BYE shutting down\r\n"
+                         "* CAPABILITY IMAP4rev1 STARTTLS\r\n" "* CAPABILITY\r\n"
+                         "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n"
+                         "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n" "* SEARCH\r\n" "* SEARCH 1 5 9\r\n"
+                         "* STATUS \"INBOX\" (MESSAGES 10 UNSEEN 2)\r\n" "* NAMESPACE ((\"\" \"/\")) NIL NIL\r\n"
+                         "* LSUB () \"/\" \"INBOX\"\r\n" "* ENABLED IMAP4rev2\r\n" "* ID NIL\r\n"
+                         "* 0 EXISTS\r\n" "* 4294967295 RECENT\r\n" "* 1 EXPUNGE\r\n"
+                         "* 1 FETCH (FLAGS (\\Seen) BODY[] {5}\r\nhello)\r\n"
+                         "+\r\n" "+ Ready for literal\r\n"
+                         "A1 OK [READ-WRITE] SELECT completed\r\n" "A2 NO LOGIN failed\r\n" "A3 BAD bad cmd\r\n"))
+       (cases 17 -4 (list "* 0 EXPUNGE\r\n" "* 0 FETCH (FLAGS ())\r\n" "* 01 EXISTS\r\n"
+                          "* 4294967296 EXISTS\r\n" "* 99999999999999999999 EXISTS\r\n"))
+       (cases 17 -5 (list "*OK\r\n" "* OK\r\n" "* OK [] bad\r\n" "* OK [UNCLOSED\r\n"
+                          "* OK [A[B]] bad\r\n" "* OK [CODE]glued\r\n"
+                          "* FLAGS\r\n" "* LIST\r\n" "* STATUS\r\n" "* NAMESPACE\r\n"
+                          "* 1 EXISTS extra\r\n" "* 1 EXPUNGE extra\r\n" "* 1 FETCH bad\r\n" "* 1 BOGUS\r\n"
+                          "+bad\r\n" "A1 OK\r\n" "A1 PREAUTH nope\r\n" "A1 BYE nope\r\n" "A1 BOGUS x\r\n"))
+       (cases 17 -10 (list "* XFOO bar\r\n"))
+       (cases 1 0 (list "* XFOO bar\r\n" "* 01 EXISTS\r\n"))
+       (meta "* 1 FETCH (BODY[] {5}\r\nhello)\r\n" 17 (list 0 1 31 1 1 5 1 21))
+       (meta "+ Ready\r\n" 17 (list 0 1 9 2 0 0 0 7))
+       (meta "A1 OK done\r\n" 17 (list 0 1 12 3 0 0 0 10))))
+
+;; Verify argument checks, budgets, short records and atomic prefix rollback on pipelines.
+(def- budgets-and-rollback () -> bool
+  (let* ((bad-arg (lambda ((o i64) (e i64) (f i64) (ml i64) (mlit i64) (mlits i64) (md i64) (mm i64))
+                    (slots (im/imap-validate-into (wire "A1 NOOP\r\n") o e f ml mlit mlits md mm (i64-vec-make 8 9))
+                           0 (list -1 0 0 0 0 0 0 0))))
+         (short7 (im/imap-validate-into (wire "A1 NOOP\r\n") 0 9 0 64 64 4 4 4 (i64-vec-make 7 5)))
+         (short0 (im/imap-validate-into (wire "A1 NOOP\r\n") 0 9 0 64 64 4 4 4 (i64-vec-make 0 0)))
+         (pipe-ok "xxA1 LOGIN {5}\r\nalice {3}\r\npwd\r\nA2 FETCH 1:5 (FLAGS)\r\n")
+         (pipe-bad (cat pipe-ok "A3 APPEND INBOX (((({4}\r\n1234\r\n"))
+         (m1 (im/imap-validate-into (wire pipe-bad) 2 (len pipe-bad) 16 64 64 8 8 8 (i64-vec-make 9 77)))
+         (srv-bad "y* OK ready\r\n* 1 FETCH (BODY[] {3}\r\nabc)\r\nA1 OK [UNCLOSED\r\n")
+         (m2 (im/imap-validate-into (wire srv-bad) 1 (len srv-bad) 17 64 64 8 8 8 (i64-vec-make 9 88))))
+    (and (= (im/imap-flag-server) 1) (= (im/imap-flag-allow-nonsync) 2) (= (im/imap-flag-literal-minus) 4)
+         (= (im/imap-flag-allow-binary) 8) (= (im/imap-flag-strict) 16)
+         (bad-arg -1 9 0 64 64 4 4 4) (bad-arg 5 4 0 64 64 4 4 4) (bad-arg 0 10 0 64 64 4 4 4)
+         (bad-arg 0 9 -1 64 64 4 4 4) (bad-arg 0 9 32 64 64 4 4 4) (bad-arg 0 9 0 -1 64 4 4 4)
+         (bad-arg 0 9 0 64 -1 4 4 4) (bad-arg 0 9 0 64 64 -1 4 4) (bad-arg 0 9 0 64 64 4 -1 4)
+         (bad-arg 0 9 0 64 64 4 4 -1)
+         (slots short7 0 (list -1 5 5 5 5 5 5)) (= (im/imap-meta-rc short7) -1) (= (i64-vec-len short0) 0)
+         (= (im/imap-meta-rc (im/imap-validate (wire "A1 NOOP\r\n") 0 9 16 7 64 4 4 4)) 0)
+         (= (im/imap-meta-rc (im/imap-validate (wire "A1 NOOP\r\n") 0 9 16 6 64 4 4 4)) -6)
+         (= (im/imap-meta-rc (im/imap-validate (wire "A1 NOOP\r\nA2 LOGOUT\r\n") 0 20 16 64 64 4 4 1)) -7)
+         (= (im/imap-meta-rc (im/imap-validate (wire "A1 LOGIN {5}\r\nalice\r\n") 0 21 16 64 4 4 4 4)) -8)
+         (= (im/imap-meta-rc (im/imap-validate (wire "A1 LOGIN {5}\r\nalice\r\n") 0 21 16 64 5 0 4 4)) -8)
+         (= (im/imap-meta-rc (im/imap-validate (wire "A1 LOGIN {1}\r\na {1}\r\nb\r\n") 0 23 16 64 5 1 4 4)) -8)
+         (slots m1 0 (list -5 2 52 23 2 8 1 20)) (= (i64-vec-ref m1 8) 77)
+         (slots m2 0 (list -5 2 41 1 1 3 1 21)) (= (i64-vec-ref m2 8) 88)
+         (= (im/imap-meta-msgs m1) 2) (= (im/imap-meta-consumed m1) 52) (= (im/imap-meta-kind m1) 23)
+         (= (im/imap-meta-literals m1) 2) (= (im/imap-meta-lit-bytes m1) 8)
+         (= (im/imap-meta-depth m1) 1) (= (im/imap-meta-max-line m1) 20))))
+
+;; Verify golden wire equality and client strict acceptance.
+(def- ok-cli ((v &u8-vec) (want str)) -> bool (and (same v (wire want) 0) (= (code v 16) 0)))
+
+;; Verify golden wire equality and server strict acceptance.
+(def- ok-srv ((v &u8-vec) (want str)) -> bool (and (same v (wire want) 0) (= (code v 17) 0)))
+
+;; Verify an encoder returned the empty failure sentinel.
+(def- empty? ((v &u8-vec)) -> bool (= (u8-vec-len v) 0))
+
+;; Verify exact golden images, validator roundtrips and fail-closed rejection across all 9 encoders.
+(def- encoders () -> bool
+  (let ((t1 (wire "A1")) (badt (wire "A*1")) (cr (wire "a\r\nb")) (q (wire "a\"b")))
+    (and (same (im/imap-encode-literal (wire "") nil) (wire "{0}\r\n") 0)
+         (same (im/imap-encode-literal (wire "hello") nil) (wire "{5}\r\nhello") 0)
+         (same (im/imap-encode-literal (wire "hi") t) (wire "{2+}\r\nhi") 0)
+         (ok-cli (im/imap-encode-noop t1) "A1 NOOP\r\n") (empty? (im/imap-encode-noop badt))
+         (ok-cli (im/imap-encode-logout t1) "A1 LOGOUT\r\n") (empty? (im/imap-encode-logout (wire "")))
+         (ok-cli (im/imap-encode-login t1 (wire "alice") (wire "secret")) "A1 LOGIN \"alice\" \"secret\"\r\n")
+         (ok-cli (im/imap-encode-login t1 (wire "") (wire "")) "A1 LOGIN \"\" \"\"\r\n")
+         (empty? (im/imap-encode-login t1 cr (wire "x"))) (empty? (im/imap-encode-login t1 (wire "x") q))
+         (ok-cli (im/imap-encode-select t1 (wire "INBOX")) "A1 SELECT \"INBOX\"\r\n")
+         (empty? (im/imap-encode-select t1 (wire ""))) (empty? (im/imap-encode-select t1 cr))
+         (ok-cli (im/imap-encode-fetch t1 (wire "1:5") (wire "FLAGS") nil) "A1 FETCH 1:5 FLAGS\r\n")
+         (ok-cli (im/imap-encode-fetch t1 (wire "1,3:7,*") (wire "(UID FLAGS)") t) "A1 UID FETCH 1,3:7,* (UID FLAGS)\r\n")
+         (empty? (im/imap-encode-fetch t1 (wire "0") (wire "FLAGS") nil))
+         (empty? (im/imap-encode-fetch t1 (wire "1") (wire "(FLAGS") nil))
+         (empty? (im/imap-encode-fetch t1 (wire "1") (wire " FLAGS") nil))
+         (empty? (im/imap-encode-fetch t1 (wire "1") cr nil))
+         (ok-srv (im/imap-encode-tagged-resp t1 0 (wire "done")) "A1 OK done\r\n")
+         (ok-srv (im/imap-encode-tagged-resp t1 1 (wire "nope")) "A1 NO nope\r\n")
+         (ok-srv (im/imap-encode-tagged-resp t1 2 (wire "")) "A1 BAD \r\n")
+         (empty? (im/imap-encode-tagged-resp t1 3 (wire "x")))
+         (empty? (im/imap-encode-tagged-resp t1 0 (wire "[BROKEN")))
+         (empty? (im/imap-encode-tagged-resp t1 0 cr))
+         (ok-srv (im/imap-encode-untagged-status 0 (wire "ready")) "* OK ready\r\n")
+         (ok-srv (im/imap-encode-untagged-status 3 (wire "user")) "* PREAUTH user\r\n")
+         (ok-srv (im/imap-encode-untagged-status 4 (wire "bye")) "* BYE bye\r\n")
+         (empty? (im/imap-encode-untagged-status 5 (wire "x")))
+         (empty? (im/imap-encode-untagged-status 0 (wire "[BROKEN")))
+         (ok-srv (im/imap-encode-continuation (wire "")) "+\r\n")
+         (ok-srv (im/imap-encode-continuation (wire "Ready")) "+ Ready\r\n")
+         (empty? (im/imap-encode-continuation cr)))))
+
+;; Steady-state zero-GC validation loop reusing one caller-owned metadata vector.
+(def- spin ((b &u8-vec) (n i64) (m !i64-vec)) -> i64
+  (if (<= n 0) (im/imap-meta-msgs m)
+    (spin b (- n 1) (im/imap-validate-into b 0 (u8-vec-len b) 18 1024 4096 8 8 8 m))))
+
+;; Probe entry point for --gc-stats parity across -O1 and -O2.
+(def gc-probe ((n i64)) -> i64
+  (spin (wire "A1 LOGIN {5+}\r\nalice \"sec\\\"ret\"\r\nA2 UID FETCH 1,3:7,* (UID FLAGS)\r\nA3 NOOP bad\r\n")
+        n (im/imap-meta-new)))
+
+;; Main conformance entry point returning an explicit failure section name on any defect.
+(def main () -> str
+  (cond ((not (framing)) "IMAP_ASSERT framing")
+        ((not (tags)) "IMAP_ASSERT tags")
+        ((not (literals)) "IMAP_ASSERT literals")
+        ((not (grammar)) "IMAP_ASSERT grammar")
+        ((not (seq-sets)) "IMAP_ASSERT seq-sets")
+        ((not (client-cmds)) "IMAP_ASSERT client-cmds")
+        ((not (server-resps)) "IMAP_ASSERT server-resps")
+        ((not (budgets-and-rollback)) "IMAP_ASSERT budgets-and-rollback")
+        ((not (encoders)) "IMAP_ASSERT encoders")
+        ((not (= (gc-probe 100) 2)) "IMAP_ASSERT reuse")
+        (t "IMAP_CHECKED_OK ALL_TESTS_PASSED")))
