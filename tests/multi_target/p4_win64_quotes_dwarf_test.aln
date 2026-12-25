@@ -270,7 +270,7 @@
                    "(def q2 () '(a b c d e f g h i j k l m n o p q r s t))\n"
                    "(def main () (+ (len (q1)) (len (q2))))\n")))
          (multi-obj (cat scratch "/multi_quote_win64.obj"))
-         (r16-src (cat repo "/tests/regress/opus_r16-r479/opus_r16_static_quote_split_parts.aln"))
+         (r16-src (cat repo "/tests/regress/opus_r16-r479/codegen/opus_r16_static_quote_split_parts.aln"))
          (r16-obj (cat scratch "/r16_win64.obj"))
          (rh (sh/exec-cmd (list alien "--file" hello-src "--target" "x86_64-pc-windows-msvc" "--out-obj" hello-obj) ""))
          (rm (sh/exec-cmd (list alien "--file" multi-src "--target" "x86_64-pc-windows-msvc" "--out-obj" multi-obj) ""))
@@ -412,7 +412,7 @@
          (_ (write-file src "(def add2 (x y) (+ x y))\n(def main () (add2 20 22))\n"))
          (lib-src (cat scratch "/dbg_lib_win64.aln"))
          (_ (write-file lib-src "(def add2 (x y) (+ x y))\n(export-c \"win_add2\" add2 ((x i64) (y i64)) -> i64)\n"))
-         (r16-src (cat repo "/tests/regress/opus_r16-r479/opus_r16_static_quote_split_parts.aln"))
+         (r16-src (cat repo "/tests/regress/opus_r16-r479/codegen/opus_r16_static_quote_split_parts.aln"))
          (o1 (cat scratch "/dbg_o1.obj"))
          (o1g (cat scratch "/dbg_o1_g.obj"))
          (o2 (cat scratch "/dbg_o2.obj"))

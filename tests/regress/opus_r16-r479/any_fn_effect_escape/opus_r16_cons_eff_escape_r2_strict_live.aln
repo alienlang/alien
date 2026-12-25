@@ -16,9 +16,9 @@
          (fx< (string-find out "IO-SIDE-EFFECT-ESCAPED" 0) 0)
          (fx< (string-find out "Runtime type error" 0) 0))))
 
-;; `t` when the sibling case `name` is rejected at -O1, at -O2 and for AArch64.
-(def- case-p ((name str)) -> bool !exec
-  (let ((path (cat "tests/regress/opus_r16-r479/opus_r16_cons_eff_escape_r2_" name "_rej.aln")))
+;; `t` when case `name` in folder `dir` is rejected at -O1, at -O2 and for AArch64.
+(def- case-p ((dir str) (name str)) -> bool !exec
+  (let ((path (cat "tests/regress/opus_r16-r479/" dir "/opus_r16_cons_eff_escape_r2_" name "_rej.aln")))
     (and (strict-rejects-p path nil)
          (strict-rejects-p path (list "-O2"))
          (strict-rejects-p path (list "--target" "aarch64-linux" "-O2")))))
@@ -40,18 +40,24 @@
          (ok (fx= (car r) 0)))
     (if ok (progn (sys-unlink bp) t) nil)))
 
-;; `t` for every name in `names` whose sibling case is rejected (`case-p`), as one list.
-(def- cases-p ((names (list str)) (acc (list bool))) -> (list bool) !exec
-  (if (null names) (reverse acc) (cases-p (cdr names) (cons (case-p (car names)) acc))))
+;; `t` for every name in `names` whose case in folder `dir` is rejected (`case-p`), as one list.
+(def- cases-p ((dir str) (names (list str)) (acc (list bool))) -> (list bool) !exec
+  (if (null names) (reverse acc) (cases-p dir (cdr names) (cons (case-p dir (car names)) acc))))
 
-;; Runs the twenty-nine round-2 rejection siblings and the three control builds under `--strict-types`.
+;; Runs the twenty-nine round-2 rejection cases and the three control builds under `--strict-types`.
 (def main () -> (list bool) (!io !fs !exec)
   (let ((bp (cat "/tmp/alien_r16_cons_eff_r2_a64_" (str (sys-time-ns)))))
     (append
-      (cases-p
+      (cases-p "any_fn_effect_escape"
         (list "fnparam_unwrap" "fnparam_pick" "fnparam_vecset" "fnparam_pvec" "fnparam_getor" "fnparam_two"
           "fnparam_apply" "fnparam_app3r" "fnparam_contra" "fnparam_run" "any_pick" "any_barelist" "any_chain"
-          "any_pvec" "any_two" "any_cons" "narrow_or" "narrow_hvec" "narrow_cross" "narrow_opt" "glits_list"
-          "glits_cons" "glits_pvec" "pfold" "vn" "rawstruct" "dotted_param" "dotted_values" "dotted_bind")
+          "any_pvec" "any_two" "any_cons")
         nil)
-      (list (strict-runs-p nil) (strict-runs-p (list "-O2")) (strict-builds-a64-p bp)))))
+      (append
+        (cases-p "join_effect_escape"
+          (list "narrow_or" "narrow_hvec" "narrow_cross" "narrow_opt" "glits_list" "glits_cons" "glits_pvec" "pfold"
+            "vn" "rawstruct")
+          nil)
+        (append
+          (cases-p "any_fn_effect_escape" (list "dotted_param" "dotted_values" "dotted_bind") nil)
+          (list (strict-runs-p nil) (strict-runs-p (list "-O2")) (strict-builds-a64-p bp)))))))
