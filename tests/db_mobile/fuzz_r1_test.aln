@@ -13,6 +13,7 @@
 (import db_mobile.ffi_slot :as sl)
 (import db_mobile.ffi_lib :as flib)
 (import db_mobile.step_codec :as sc)
+(import db_mobile.step_open :as sopen)
 (import db_mobile.step_local :as loc)
 (import db_mobile.step_core :as core)
 (import db_mobile.step_search :as sstep)
@@ -309,6 +310,67 @@
 (def- dec-resp ((raw str)) -> pr/Msg
   (match (pr/admr-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok m) m) ((res/Err _) (error "dec-resp failed"))))
 
+;; Marker replies that tell which OP-OPEN-SELECT path served a request.
+(def- mark-slow ((st i64) (raw str)) -> (pair i64 (pair str bool)) (cons st (cons "SLOW-open-select-reply" nil)))
+(def- mark-fast ((st i64) (sl i64) (prefix str)) -> (? (pair i64 (pair str bool)))
+  (cons st (cons (if (fx= sl 0) "FAST0-open-select-reply" "FAST1-open-select-reply") nil)))
+
+;; Send req through the direct-pointer OP-OPEN-SELECT path of handle h; true iff the reply starts with want.
+(def- select-path-p ((h i64) (qbuf int) (rbuf int) (req str) (want str)) -> bool !ffi
+  (let* ((_w (ffi-write-bytes qbuf (len req) req))
+         (n (flib/r1-adm-exec-into-open h qbuf (len req) rbuf 4096 mark-slow mark-fast)))
+    (and (fx> n 20) (equal (ffi-read-str rbuf (len want)) want))))
+
+;; Append the CRC32C trailer of s.
+(def- seal-crc ((s str)) -> str (dsc/dbm-append-u32 s (bytes-crc32c s 0 (len s))))
+
+;; Build a framed 64 KiB slot with the given entry counts, a pseudo-random prefix, and a zero tail.
+(def- mk-slot ((ns i64) (ng i64) (nl i64) (seed i64)) -> str
+  (let* ((off (fx+ 96 (fx+ (fx* ns 12) (fx+ (fx* ng 72) (fx* nl 64)))))
+         (cnt (lambda ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxshr v 8)))))
+         (hd (dsc/dbm-append-u32 "ADMN" 1)))
+    (seal-crc (bytes-concat (list hd (car (gen-bytes 80 seed)) (cnt ns) (cnt ng) (cnt nl)
+                                  (car (gen-bytes (fx- off 94) seed))
+                                  (repeat-chunk-loop (bytes-byte 0) (fx- 65532 off) (strbuf-new (fx- 65532 off))))))))
+
+;; True iff changing any one listed byte of req sends it to the slow path.
+(def- select-flips-slow-p ((h i64) (qbuf int) (rbuf int) (req str) (offs (list i64))) -> bool !ffi
+  (or (null offs)
+      (and (select-path-p h qbuf rbuf (flip-byte req (car offs) 64) "SLOW")
+           (select-flips-slow-p h qbuf rbuf req (cdr offs)))))
+
+;; Check one slot shape in both positions: intact requests take the fast path, damaged ones never do, and a nonzero tail
+;; or stale slot CRC is refused even when the outer CRC32C is recomputed. The derived frame CRC matches a full pass.
+(def- select-shape-ok-p ((h i64) (qbuf int) (rbuf int) (slot str)) -> bool !ffi
+  (let* ((req (lambda ((s str) (first bool)) -> str
+                (enc-req (pr/OP-OPEN-SELECT)
+                         (pr/MvList (vec (pr/MvBytes (if first s "")) (pr/MvBytes (if first "" s)))))))
+         (r0 (funcall req slot t)) (r1 (funcall req slot nil))
+         (dirty (seal-crc (sub (flip-byte slot 65531 1) 0 65532)))
+         (offs (list 5 13 18 22 25 40 121 2073 2074 40000 65557 65558 65561 65562 65566 65567 65570)))
+    (and (fx= (flib/crc32c-slot-frame (bytes-crc32c r0 0 26) 0) (bytes-crc32c r0 0 65567))
+         (fx= (flib/crc32c-slot-frame (bytes-crc32c r1 0 31) 1) (bytes-crc32c r1 0 65567))
+         (select-path-p h qbuf rbuf r0 "FAST0") (select-path-p h qbuf rbuf r1 "FAST1")
+         (select-flips-slow-p h qbuf rbuf r0 offs) (select-flips-slow-p h qbuf rbuf r1 offs)
+         (select-path-p h qbuf rbuf (funcall req dirty t) "SLOW")
+         (select-path-p h qbuf rbuf (funcall req (flip-byte slot 65533 1) t) "SLOW")
+         (select-path-p h qbuf rbuf (funcall req (flip-byte slot 100 1) nil) "SLOW"))))
+
+;; OP-OPEN-SELECT CRC shortcuts accept exactly the requests that two full CRC32C passes accept, for prefixes below, at
+;; (2048 B) and above the hashed 2 KiB window, up to the maximum entry counts.
+(def- test-open-select-crc () -> bool !ffi
+  (let* ((qbuf (ffi-alloc-buf 65600)) (rbuf (ffi-alloc-buf 4096)) (h (flib/r1-adm-open 5))
+         (ok (and (chk "osel-small" (select-shape-ok-p h qbuf rbuf (mk-slot 0 1 1 11)))
+                  (chk "osel-2048" (select-shape-ok-p h qbuf rbuf (mk-slot 8 0 29 12)))
+                  (chk "osel-2052" (select-shape-ok-p h qbuf rbuf (mk-slot 3 0 30 13)))
+                  (chk "osel-large" (select-shape-ok-p h qbuf rbuf (mk-slot 64 512 64 14)))
+                  (chk "osel-mul-one" (and (fx= (flib/crc32c-mul 2147483648 305419896 0) 305419896)
+                                           (fx= (flib/crc32c-mul 0 305419896 9) 9)
+                                           (fx= (flib/crc32c-mul 6442450944 305419896 0) 305419896)
+                                           (fx= (flib/crc32c-mul 4294967296 305419896 9) 9)))))
+         (c (flib/r1-adm-close h)) (_f1 (ffi-free-buf qbuf 65600)) (_f2 (ffi-free-buf rbuf 4096)))
+    (and ok (chk "osel-close" (fx= c 0)))))
+
 ;; Extract byte-string element i from an MvList response body.
 (def- list-bytes ((m pr/Msg) (i i64)) -> str
   (let ((xs (sc/mv-as-list (pr/msg-body m))))
@@ -346,6 +408,54 @@
                               (pr/MvList (vec c1 c2))))))
     (pr/MvList (vec (pr/MvList (vec tbl)) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM))
                     (pr/MvInt 16777216) (pr/MvInt 1048576) (pr/MvInt 7) (pr/MvBytes "salt0001") (pr/MvInt 1)))))
+
+;; Reply triple of a core step, as profile_core_native.aln returns it.
+(def- core-out ((o core/StepOut)) -> (pair core/CoreState (pair str bool))
+  (cons (core/stepout-state o) (cons (core/stepout-resp o) (core/stepout-poisoned o))))
+
+;; Shipped core step callback: the full decoder that serves every request the fast path refuses.
+(def- core-step-cb ((st core/CoreState) (raw str)) -> (pair core/CoreState (pair str bool))
+  (core-out (core/core-step-raw st raw)))
+
+;; Shipped core OP-OPEN-SELECT fast-path callback.
+(def- core-select-cb ((st core/CoreState) (sl i64) (prefix str)) -> (? (pair core/CoreState (pair str bool)))
+  (let ((o (sopen/fast-step-open-select-prefix st sl prefix (pr/ADMP-MAX-HEAP-BYTES)))) (if (null o) nil (core-out o))))
+
+;; Status of req on core handle h through the entry point behind adm_exec_into_r1, or -1 for an ABI error.
+(def- core-select-code ((h i64) (qbuf int) (rbuf int) (req str)) -> i64 !ffi
+  (let* ((_w (ffi-write-bytes qbuf (len req) req))
+         (n (flib/r1-adm-exec-into-fast h qbuf (len req) rbuf 4096 core-step-cb core-select-cb
+                                        core/core-fast-stage-write sc/emit-write-ok-spec)))
+    (if (fx< n 20) -1 (pr/msg-code (dec-resp (ffi-read-str rbuf n))))))
+
+;; True iff damaging any byte of req in [i, end) gets an error reply, also with the outer CRC32C recomputed.
+(def- select-refused-p ((h i64) (qbuf int) (rbuf int) (req str) (i i64) (end i64)) -> bool !ffi
+  (or (fx>= i end)
+      (let ((bad (flip-byte req i 64)))
+        (and (fx> (core-select-code h qbuf rbuf bad) (sc/STATUS-OK))
+             (or (fx>= i 65567)
+                 (fx> (core-select-code h qbuf rbuf (seal-crc (sub bad 0 65567))) (sc/STATUS-OK)))
+             (select-refused-p h qbuf rbuf req (fx+ i 1) end)))))
+
+;; Refuse damage to the first field header, the last 5 body bytes and both CRC words of a real manifest frame. The
+;; same handle then accepts the intact frame, so each refusal came from the damage and left the handle usable.
+(def- select-frame-ok-p ((qbuf int) (rbuf int) (body pr/Mv)) -> bool !ffi
+  (let* ((req (enc-req (pr/OP-OPEN-SELECT) body))
+         (h (flib/r1-adm-open (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES))))
+         (ok (and (fx= (len req) 65571) (select-refused-p h qbuf rbuf req 21 31)
+                  (select-refused-p h qbuf rbuf req 65558 65571)
+                  (fx= (core-select-code h qbuf rbuf req) (sc/STATUS-OK)))))
+    (and (fx= (flib/r1-adm-close h) 0) ok)))
+
+;; Production OP-OPEN-SELECT refuses damaged slot-0 and slot-1 frames instead of only leaving the fast path.
+(def- test-open-select-refusals () -> bool !ffi
+  (let* ((qbuf (ffi-alloc-buf 65600)) (rbuf (ffi-alloc-buf 4096)) (none (pr/MvBytes ""))
+         (st0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+         (man (pr/MvBytes (list-bytes (cdr (c-call st0 (pr/OP-CREATE) (create-local-body))) 2)))
+         (ok (and (chk "osel-refuse-slot0" (select-frame-ok-p qbuf rbuf (pr/MvList (vec man none))))
+                  (chk "osel-refuse-slot1" (select-frame-ok-p qbuf rbuf (pr/MvList (vec none man))))))
+         (_f1 (ffi-free-buf qbuf 65600)) (_f2 (ffi-free-buf rbuf 4096)))
+    ok))
 
 ;; Build an OP-OPEN-BEGIN body for downgrade probe against a selected manifest.
 (def- open-begin-body ((hid i64)) -> pr/Mv
@@ -503,6 +613,8 @@
   (if (and (test-wire-fuzz-suite)
            (test-r1-handle-primitives)
            (test-r1-db-shell-isolation)
+           (test-open-select-crc)
+           (test-open-select-refusals)
            (test-profile-downgrade)
            (test-utf8-range-linearity))
     0

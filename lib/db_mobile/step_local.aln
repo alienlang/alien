@@ -146,11 +146,10 @@
                 (t
                  (let* ((vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st)))
                         (vr (en/eng-get-row-vcache eng tid pk vc))
-                        (st1 (ss/core-state-commit-vcache st (vv/vblkresult-vcache vr)
-                                                          (vv/vblkresult-dirty vr) (vv/vblkresult-corrupt-id vr))))
+                        (st1 (ss/core-commit-vr st vr)))
                    (match (vv/vblkresult-val vr)
                      ((res/Err ee)
-                      (ss/core-fail-code st1 (sc/status-from-eng ee)))
+                      (ss/core-eng-fail st1 ee))
                      ((res/Ok r0) (ss/make-stepout st1 (sc/encode-get-ok-resp r0) nil))))))))))))
 
   ;; Encode rows for direct R1 range scan, failing closed with ADM-ABI-ERR-TOO-LARGE when exceeding ADMP/ADMR limits.
@@ -520,11 +519,10 @@
                   (ss/core-fail-code st (sc/STATUS-CORRUPT))
                   (let* ((vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st)))
                          (vr (en/eng-get-row-vcache eng tid pk vc))
-                         (st1 (ss/core-state-commit-vcache st (vv/vblkresult-vcache vr)
-                                                           (vv/vblkresult-dirty vr) (vv/vblkresult-corrupt-id vr))))
+                         (st1 (ss/core-commit-vr st vr)))
                     (match (vv/vblkresult-val vr)
                       ((res/Err ee)
-                       (ss/core-fail-code st1 (sc/status-from-eng ee)))
+                       (ss/core-eng-fail st1 ee))
                       ((res/Ok r0) (ss/make-stepout st1 (sc/encode-get-ok-resp r0) nil))))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -568,8 +566,7 @@
         (let ((vr (en/eng-get-staged-row-vcache eng tid pk vc)))
           (match (vv/vblkresult-val vr)
             ((res/Err ee)
-             (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) (vv/vblkresult-corrupt-id vr)
-                                 (res/Err (sc/status-from-eng ee))))
+             (en/vblk-fwd-err vr (sc/status-from-eng ee)))
             ((res/Ok r0)
              (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil (res/Ok r0))))))))
 
@@ -621,8 +618,7 @@
   ;; Translate query failures using the verified metadata from the same completed read.
   (defmacro with-query (name result body)
     `(match (vv/vblkresult-val ,result)
-       ((res/Err e#) (sl-vblk-err (vv/vblkresult-vcache ,result) (vv/vblkresult-dirty ,result)
-                                  (vv/vblkresult-corrupt-id ,result) (sc/status-from-qry e#)))
+       ((res/Err e#) (en/vblk-fwd-err ,result (sc/status-from-qry e#)))
        ((res/Ok ,name) ,body)))
 
   ;; Decode amode=0 row query spec fields (xs[3..5]) and execute qr/qry-exec-vcache (shared by spec & direct paths).
@@ -664,7 +660,7 @@
                ((fx= amode 0)
                 (let ((vr (run-rq-vc snap sid tid acc pred xs bud vc)))
                   (match (vv/vblkresult-val vr)
-                    ((res/Err code) (sl-vblk-err (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) (vv/vblkresult-corrupt-id vr) code))
+                    ((res/Err code) (en/vblk-fwd-err vr code))
                     ((res/Ok r0)
                      (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil
                        (res/Ok (pr/MvList (vec (pr/MvInt (qr/snapid-handle-id sid)) (pr/MvInt (qr/snapid-lsn sid))
@@ -705,7 +701,7 @@
         (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST))
         (let ((vr (run-rq-vc snap sid (car (car qp)) (cdr (car qp)) (car (cdr qp)) xs (cdr (cdr qp)) vc)))
           (match (vv/vblkresult-val vr)
-            ((res/Err code) (sl-vblk-err (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) (vv/vblkresult-corrupt-id vr) code))
+            ((res/Err code) (en/vblk-fwd-err vr code))
             ((res/Ok r0)
              (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil
                                  (res/Ok (sc/encode-query-rows-ok-resp sid r0)))))))))
@@ -726,13 +722,11 @@
                   (if (and (fx>= (vec-len xs) 8) (fx<= (vec-len xs) 10)
                            (let ((am (sc/mv-as-int (vec-ref xs 7)))) (and (not (null am)) (fx= am 0))))
                     (let* ((vr (exec-query-rows-direct-vc (en/engine-pub-snap eng) sid xs vc))
-                           (st1 (ss/core-state-commit-vcache st (vv/vblkresult-vcache vr)
-                                                             (vv/vblkresult-dirty vr) (vv/vblkresult-corrupt-id vr))))
+                           (st1 (ss/core-commit-vr st vr)))
                       (with-status resp st1 (vv/vblkresult-val vr)
                         (ss/core-make-out st1 resp nil)))
                     (let* ((vr (exec-query-spec-vc (en/engine-pub-snap eng) sid xs vc))
-                           (st1 (ss/core-state-commit-vcache st (vv/vblkresult-vcache vr)
-                                                             (vv/vblkresult-dirty vr) (vv/vblkresult-corrupt-id vr))))
+                           (st1 (ss/core-commit-vr st vr)))
                       (with-status mv st1 (vv/vblkresult-val vr)
                         (ss/core-ok-out st1 mv))))))))))))
 
@@ -756,8 +750,7 @@
                                (sid (qr/make-snapid (ss/corestate-handle-id st) lsn))
                                (vr (exec-query-spec-vc (en/engine-pub-snap eng) sid qspec
                                                        (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
-                               (st0 (ss/core-state-commit-vcache st (vv/vblkresult-vcache vr)
-                                      (vv/vblkresult-dirty vr) (vv/vblkresult-corrupt-id vr))))
+                               (st0 (ss/core-commit-vr st vr)))
                           (with-status init-mv st0 (vv/vblkresult-val vr)
                             (let ((enc (sc/mv-ok-resp init-mv)))
                               (with-live sr st0 (lv/live-subscribe (ss/corestate-live st0) tids structs lsn enc)
@@ -801,8 +794,7 @@
                         (ss/core-fail-code st (sc/STATUS-CORRUPT))
                         (let* ((vr (exec-query-spec-vc (en/engine-pub-snap eng) sid qspec
                                                        (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
-                               (st0 (ss/core-state-commit-vcache st (vv/vblkresult-vcache vr)
-                                      (vv/vblkresult-dirty vr) (vv/vblkresult-corrupt-id vr))))
+                               (st0 (ss/core-commit-vr st vr)))
                           (with-status res-mv st0 (vv/vblkresult-val vr)
                             (let ((enc (sc/mv-ok-resp res-mv)))
                               (with-live rr st0 (lv/live-reeval-check (ss/corestate-live st0) sub-id lsn enc)
@@ -854,7 +846,7 @@
                 ((fx= ph (ss/PHASE-OPEN-FINISHING))
                  (cond
                    ((not (fx= gen (ss/corestate-open-end-gen st)))
-                    (ss/core-fail-code st (sc/status-from-eng (en/EngBadArg))))
+                    (ss/core-eng-fail st (en/EngBadArg)))
                    (ok-p
                     (let ((st1 (ss/cs-finish-open st (ss/PHASE-READY) eng (ss/corestate-sync-rep st)
                                                   (fx+ (ss/corestate-sel-slot st) 0) (ss/corestate-sel-manifest st)
@@ -898,7 +890,7 @@
   (def (handle-ckpt-read-chunk r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
     (let ((r2 (ss/corestate-r2 st)))
       (if (not (ss/r2extstate-ckpt-active r2))
-        (ss/core-fail-code st (sc/status-from-eng (en/EngInvalidState)))
+        (ss/core-eng-fail st (en/EngInvalidState))
         (let ((xs (sc/mv-as-list body)))
           (if (or (null xs) (not (fx= (vec-len xs) 3)))
             (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
@@ -925,7 +917,7 @@
     (let ((r2 (ss/corestate-r2 st)) (eng (ss/corestate-eng st)))
       (cond
         ((or (not (ss/r2extstate-ckpt-active r2)) (null eng))
-         (ss/core-fail-code st (sc/status-from-eng (en/EngInvalidState))))
+         (ss/core-eng-fail st (en/EngInvalidState)))
         ((or (equal nm "") (not (has (ss/r2extstate-ckpt-out-segs r2) nm)))
          (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
         (t
@@ -1132,15 +1124,12 @@
                  (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                  (let* ((vc0 (ss/r2extstate-verified-blocks (ss/corestate-r2 st)))
                         (dr (decode-local-ops eng (map) ops-v 0 (vec-len ops-v) nil nil nil vc0 nil))
-                        (st-d (ss/core-state-commit-vcache st (vv/vblkresult-vcache dr) (vv/vblkresult-dirty dr)
-                                                           (vv/vblkresult-corrupt-id dr))))
+                        (st-d (ss/core-commit-vr st dr)))
                    (with-status dpr st-d (vv/vblkresult-val dr)
                      (let* ((wops (car (car dpr))) (tids (cdr (car dpr))) (pidxs (cdr dpr))
                             (eng-d (en/eng-with-vcache eng (vv/vblkresult-vcache dr)))
                             (svr (en/eng-stage-write-drops-vcache eng-d wops free-b pidxs))
-                            (st-s (ss/core-state-commit-vcache st-d (vv/vblkresult-vcache svr)
-                                                               (vv/vblkresult-dirty svr)
-                                                               (vv/vblkresult-corrupt-id svr))))
+                            (st-s (ss/core-commit-vr st-d svr)))
                        (with-engine sr st-s (vv/vblkresult-val svr)
                          (let* ((eng1 (en/stageresult-engine sr))
                                 (lsn (en/stageresult-lsn sr))
@@ -1246,7 +1235,7 @@
                                         (pr/MvBytes mb) (pr/MvStr rnm) (pr/MvBytes ir)
                                         (pr/MvStr nln) (pr/MvBytes nlh))))))
       (match (pr/admr-encode (sc/STATUS-OK) resp-body)
-        ((res/Err _) (ss/core-fail-code st-c (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
+        ((res/Err _) (ss/core-eng-fail st-c (en/EngAdmitCapacityExceeded)))
         ((res/Ok enc) (ss/core-make-out st1 enc (fx= (ss/corestate-phase st1) (ss/PHASE-POISONED)))))))
 
   ;; Local OP-PERSISTED handler.
@@ -1281,13 +1270,12 @@
                   (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
                  ((and (not (fx= (en/engine-dur-mode eng) (sg/DUR-MODE-NONE)))
                        (not (fx= (en/engine-published-lsn eng) (en/engine-durable-frontier eng))))
-                  (ss/core-fail-code st (sc/status-from-eng (en/EngInvalidState))))
+                  (ss/core-eng-fail st (en/EngInvalidState)))
                  (t
                   (let* ((cvr (en/eng-ckpt-start-v2-vcache-rot eng cid fb fmt-ov rseq rsalt))
-                         (st-c (ss/core-state-commit-vcache st (vv/vblkresult-vcache cvr) (vv/vblkresult-dirty cvr)
-                                                            (vv/vblkresult-corrupt-id cvr))))
+                         (st-c (ss/core-commit-vr st cvr)))
                     (match (vv/vblkresult-val cvr)
-                      ((res/Err ee) (ss/core-fail-code st-c (sc/status-from-eng ee)))
+                      ((res/Err ee) (ss/core-eng-fail st-c ee))
                       ((res/Ok cr)
                        (with-status mb
                            st-c (ss/patch-manifest-ckpt (en/ckptstartresult-manifest-bytes cr)
@@ -1372,8 +1360,7 @@
                 (let* ((st (ss/core-state-commit-vcache (ss/core-state-clear-step-meta st0) vc1 d1 nil))
                        (eng-vc (en/eng-with-vcache eng vc1))
                        (svr (en/eng-stage-write-nofb-vcache eng-vc wops free-b))
-                       (st-s (ss/core-state-commit-vcache st (vv/vblkresult-vcache svr) (vv/vblkresult-dirty svr)
-                                                          (vv/vblkresult-corrupt-id svr))))
+                       (st-s (ss/core-commit-vr st svr)))
                   (with-engine pr st-s (vv/vblkresult-val svr)
                     (let* ((sr (car pr)) (plen (cdr pr))
                            (eng1 (en/stageresult-engine sr))
@@ -1415,8 +1402,7 @@
                            (tot (sc/write-ok-resp-total plen tids)))
                       (if (fx< tot 0)
                         (values nil -1 0 nil)
-                        (let* ((st-s (ss/core-state-commit-vcache st (vv/vblkresult-vcache svr) (vv/vblkresult-dirty svr)
-                                                                  (vv/vblkresult-corrupt-id svr)))
+                        (let* ((st-s (ss/core-commit-vr st svr))
                                (eng1 (en/stageresult-engine sr))
                                (lsn (en/stageresult-lsn sr))
                                (swi (ss/make-stagedwriteinfo tids nil drops 0 0 nil 0))

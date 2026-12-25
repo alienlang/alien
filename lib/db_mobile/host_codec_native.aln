@@ -6,7 +6,6 @@
 ;;; embedded NUL bytes inside wire name/id fields (preventing C-string truncation mismatch).
 ;;; Every C-ABI export carries a fail-closed :on-error sentinel (including true/1 on
 ;;; adm_intent_failed_active and adm_post_create_engine_file under RLIMIT_AS exhaustion).
-(import result :as res)
 (import db.types :as dbt)
 (import db_mobile.segment :as sg)
 (import db_mobile.store :as st)
@@ -40,10 +39,10 @@
     (if (or (ffi-ptr-null? dst) (< cap (fx+ n 1))) nil
       (progn (if (fx> n 0) (ffi-write-bytes dst n s) nil) (ffi-write-u8 dst n 0) t))))
 
-;; Write raw bytes s into out[0..out-cap) and store len(s) into *out-len; returns ADM_OK or ADM_ERR_BAD_ARG.
-(def- write-rec-out ((out int) (out-cap int) (out-len int) (s str)) -> i64 !ffi
-  (let ((n (len s)))
-    (if (or (ffi-ptr-null? out) (ffi-ptr-null? out-len) (< out-cap n)) (HC-ERR-BAD-ARG)
+;; Write raw bytes s into out[0..out-cap) and store len(s) into *out-len; nil s or a short buffer is ADM_ERR_BAD_ARG.
+(def- write-rec-out ((out int) (out-cap int) (out-len int) (s (? str))) -> i64 !ffi
+  (let ((n (if (null s) 0 (len s))))
+    (if (or (null s) (ffi-ptr-null? out) (ffi-ptr-null? out-len) (< out-cap n)) (HC-ERR-BAD-ARG)
       (progn (if (fx> n 0) (ffi-write-bytes out n s) nil) (ffi-write-u64 out-len 0 n) (HC-OK)))))
 
 ;; ---------------------------------------------------------------------------
@@ -138,9 +137,8 @@
     (let ((bid (if boot-known (read-cstr-max boot-id 128) "")))
       (if (null bid)
         (HC-ERR-BAD-ARG)
-        (match (st/intent-failed-filename boot-known bid)
-          ((res/Err _) (HC-ERR-BAD-ARG))
-          ((res/Ok fname) (if (write-cstr-fit out out-cap fname) (HC-OK) (HC-ERR-BAD-ARG))))))))
+        (let ((fname (st/intent-failed-name boot-known bid)))
+          (if (and (not (null fname)) (write-cstr-fit out out-cap fname)) (HC-OK) (HC-ERR-BAD-ARG)))))))
 
 ;; Check whether C string at ptr begins with the exact 15-byte prefix ".intent-failed-".
 (def- has-intent-prefix-p ((ptr int) (i i64)) -> bool !ffi
@@ -177,10 +175,8 @@
            (nm (read-cstr-max (ffi-ptr-add rec 33) 240)))
       (if (or (null ed) (null nm) (not (fixnump hb)) (fx< hb 1) (fx> hb (dbt/DB-U60-MAX)))
         (HC-ERR-BAD-ARG)
-        (let ((cr (st/make-creationrec mode cls hb ed nm)))
-          (match (if is-stable (st/admt-encode cr) (st/admk-encode cr))
-            ((res/Err _) (HC-ERR-BAD-ARG))
-            ((res/Ok bytes) (write-rec-out out out-cap out-len bytes))))))))
+        (write-rec-out out out-cap out-len
+                       (st/enc-creation-rec is-stable (st/make-creationrec mode cls hb ed nm)))))))
 
 ;; Decode ADMK or ADMT record from buf[0..len) and populate AdmCreationRec *out.
 (def- decode-creation-rec ((is-stable bool) (buf int) (len int) (exp-ed int) (exp-nm int) (out int)) -> i64 !ffi
@@ -191,17 +187,16 @@
           (nm-s (read-cstr-max exp-nm 240)))
       (if (or (null ed-s) (null nm-s))
         (HC-ERR-BAD-RECORD)
-        (let ((raw (ffi-read-str buf len)))
-          (match (if is-stable (st/admt-decode raw ed-s nm-s) (st/admk-decode raw ed-s nm-s))
-            ((res/Err _) (HC-ERR-BAD-RECORD))
-            ((res/Ok cr)
-             (progn
-               (ffi-write-u8 out 0 (st/creationrec-mode cr))
-               (ffi-write-u8 out 1 (st/creationrec-cls cr))
-               (ffi-write-u64 out 8 (st/creationrec-heap-budget cr))
-               (write-cstr-fit (ffi-ptr-add out 16) 17 (st/creationrec-ed-id cr))
-               (write-cstr-fit (ffi-ptr-add out 33) 241 (st/creationrec-enc-name cr))
-               (HC-OK)))))))))
+        (let ((cr (st/dec-creation-rec is-stable (ffi-read-str buf len) ed-s nm-s)))
+          (if (null cr)
+            (HC-ERR-BAD-RECORD)
+            (progn
+              (ffi-write-u8 out 0 (st/creationrec-mode cr))
+              (ffi-write-u8 out 1 (st/creationrec-cls cr))
+              (ffi-write-u64 out 8 (st/creationrec-heap-budget cr))
+              (write-cstr-fit (ffi-ptr-add out 16) 17 (st/creationrec-ed-id cr))
+              (write-cstr-fit (ffi-ptr-add out 33) 241 (st/creationrec-enc-name cr))
+              (HC-OK))))))))
 
 ;; Encode .created (ADMK) record.
 (def hc-admk-encode ((rec int) (out int) (out-cap int) (out-len int)) -> i64 !ffi
@@ -229,9 +224,7 @@
            (nm (read-cstr-max (ffi-ptr-add rec 19) 240)))
       (if (or (null ed) (null nm))
         (HC-ERR-BAD-ARG)
-        (match (st/admd-encode (st/make-destroyrec mode cls ed nm))
-          ((res/Err _) (HC-ERR-BAD-ARG))
-          ((res/Ok bytes) (write-rec-out out out-cap out-len bytes)))))))
+        (write-rec-out out out-cap out-len (st/enc-destroy-rec (st/make-destroyrec mode cls ed nm)))))))
 
 ;; Decode and validate .destroying (ADMD) record into AdmDestroyRec *out.
 (def hc-admd-decode ((buf int) (len int) (exp-ed int) (exp-nm int) (out int)) -> i64 !ffi
@@ -242,15 +235,15 @@
           (nm-s (read-cstr-max exp-nm 240)))
       (if (or (null ed-s) (null nm-s))
         (HC-ERR-BAD-RECORD)
-        (match (st/admd-decode (ffi-read-str buf len) ed-s nm-s)
-          ((res/Err _) (HC-ERR-BAD-RECORD))
-          ((res/Ok dr)
-           (progn
-             (ffi-write-u8 out 0 (st/destroyrec-mode dr))
-             (ffi-write-u8 out 1 (st/destroyrec-cls dr))
-             (write-cstr-fit (ffi-ptr-add out 2) 17 (st/destroyrec-ed-id dr))
-             (write-cstr-fit (ffi-ptr-add out 19) 241 (st/destroyrec-enc-name dr))
-             (HC-OK))))))))
+        (let ((dr (st/dec-destroy-rec (ffi-read-str buf len) ed-s nm-s)))
+          (if (null dr)
+            (HC-ERR-BAD-RECORD)
+            (progn
+              (ffi-write-u8 out 0 (st/destroyrec-mode dr))
+              (ffi-write-u8 out 1 (st/destroyrec-cls dr))
+              (write-cstr-fit (ffi-ptr-add out 2) 17 (st/destroyrec-ed-id dr))
+              (write-cstr-fit (ffi-ptr-add out 19) 241 (st/destroyrec-enc-name dr))
+              (HC-OK))))))))
 
 ;; Encode .write-failed (ADMF) record from AdmWriteFailedRec (0:boot_known, 1:boot_id[129], 130:ed_id[17], 147:enc_name[241]).
 (def hc-admf-encode ((rec int) (out int) (out-cap int) (out-len int)) -> i64 !ffi
@@ -262,9 +255,7 @@
            (nm (read-cstr-max (ffi-ptr-add rec 147) 240)))
       (if (or (null bid) (null ed) (null nm))
         (HC-ERR-BAD-ARG)
-        (match (st/admf-encode (st/make-writefailedrec bk bid ed nm))
-          ((res/Err _) (HC-ERR-BAD-ARG))
-          ((res/Ok bytes) (write-rec-out out out-cap out-len bytes)))))))
+        (write-rec-out out out-cap out-len (st/enc-failed-rec (st/make-writefailedrec bk bid ed nm)))))))
 
 ;; Decode and validate .write-failed (ADMF) record into AdmWriteFailedRec *out.
 (def hc-admf-decode ((buf int) (len int) (exp-ed int) (exp-nm int) (out int)) -> i64 !ffi
@@ -275,15 +266,15 @@
           (nm-s (read-cstr-max exp-nm 240)))
       (if (or (null ed-s) (null nm-s))
         (HC-ERR-BAD-RECORD)
-        (match (st/admf-decode (ffi-read-str buf len) ed-s nm-s)
-          ((res/Err _) (HC-ERR-BAD-RECORD))
-          ((res/Ok wf)
-           (progn
-             (ffi-write-u8 out 0 (if (st/writefailedrec-boot-known wf) 1 0))
-             (write-cstr-fit (ffi-ptr-add out 1) 129 (st/writefailedrec-boot-id wf))
-             (write-cstr-fit (ffi-ptr-add out 130) 17 (st/writefailedrec-ed-id wf))
-             (write-cstr-fit (ffi-ptr-add out 147) 241 (st/writefailedrec-enc-name wf))
-             (HC-OK))))))))
+        (let ((wf (st/dec-failed-rec (ffi-read-str buf len) ed-s nm-s)))
+          (if (null wf)
+            (HC-ERR-BAD-RECORD)
+            (progn
+              (ffi-write-u8 out 0 (if (st/writefailedrec-boot-known wf) 1 0))
+              (write-cstr-fit (ffi-ptr-add out 1) 129 (st/writefailedrec-boot-id wf))
+              (write-cstr-fit (ffi-ptr-add out 130) 17 (st/writefailedrec-ed-id wf))
+              (write-cstr-fit (ffi-ptr-add out 147) 241 (st/writefailedrec-enc-name wf))
+              (HC-OK))))))))
 
 ;; Validate common 64 KiB ADMN v1 slot framing, CRC32C, gen in [1..DB_U60_MAX], and durability pair.
 (def- admn-slot-ok-p ((slot int) (len int)) -> bool !ffi

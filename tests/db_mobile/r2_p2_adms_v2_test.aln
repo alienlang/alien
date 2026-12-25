@@ -44,13 +44,14 @@
 (def- rep-str ((s str) (n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
 
-;; Standard 3-col local table (id:i64, body:str<=2048, score:i64).
+;; Standard 3-col table (id:i64, body:str<=2048, score:i64) whose sync mode follows gran.
 (def- mk-table ((tid i64) (gran val/SyncGran)) -> val/MobileTable
   (let ((sc (dbt/make-tableschema tid (cat "t" (cd/u60-to-dec tid)) 1 "id"
                                   (list (dbt/make-coldef "id" 'i64 nil "")
                                         (dbt/make-coldef "body" 'str nil "")
                                         (dbt/make-coldef "score" 'i64 nil ""))
-                                  nil 'local)))
+                                  nil
+                                  (match gran ((val/SyncLocal) 'local) ((val/SyncCell) 'cell) ((val/SyncRow) 'row)))))
     (val/make-mobiletable sc (vec 1 2 3)
                           (vec (val/col-limit-none) (val/col-limit-bytes 2048) (val/col-limit-none))
                           gran nil 0)))
@@ -1035,7 +1036,63 @@
                   ((res/Err _) nil)))))
     (and mv-ok pref-ok big-rej-ok leg-ok)))
 
-;; Main entrypoint: return 0 when all 8 groups pass, else 1-based failing group index.
+;; Apply (idx . pk) patches to the stored PK array starting at pk-off (100% tail-recursive).
+(def- patch-pks ((adrs str) (pk-off i64) (ps (list (pair i64 i64)))) -> str
+  (if (null ps) adrs (patch-pks (patch-adrs-pk adrs pk-off (car (car ps)) (cdr (car ps))) pk-off (cdr ps))))
+
+;; Encode rows, patch their stored PKs out of order, and re-wrap the payload with valid block CRCs.
+(def- mk-patched-seg ((mt val/MobileTable) (rows (list dbt/DbRow)) (ps (list (pair i64 i64)))) -> str
+  (let* ((adsc (match (cd/adsc-encode 1 (list mt)) ((res/Ok s) s) ((res/Err _) (error "adsc"))))
+         (fp (match (val/schema-fingerprint (list mt)) ((res/Ok s) s) ((res/Err _) (error "fp"))))
+         (pay0 (match (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows)))
+                 ((res/Ok s) s) ((res/Err _) (error "adrs"))))
+         (pay (patch-pks pay0 (bytes-u32-at pay0 (fx+ (bytes-u32-at pay0 12) 12)) ps)))
+    (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len pay) 1) pay)
+      ((res/Ok s) s) ((res/Err _) (error "adms2")))))
+
+;; True iff a lazy point get (lo == hi == pk, point) or range fails with CodecBadPayload and names the corrupt segment.
+(def- refused-p ((seg str) (point bool) (pk i64)) -> bool
+  (let ((op (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg) "seg-1-0.adms" (bytes-u32-at seg (fx- (len seg) 4))
+                                            nil (vv/vv-cache-new 9))))
+    (match (vv/vblkresult-val op)
+      ((res/Err _) nil)
+      ((res/Ok h)
+       (let ((vw (cdr h)) (vc (vv/vblkresult-vcache op)))
+         (if point
+           (let ((r (rsv/row-seg-get-vcache vw 1 pk vc)))
+             (and (match (vv/vblkresult-val r) ((res/Err (cd/CodecBadPayload)) t) (_ nil))
+                  (not (null (vv/vblkresult-corrupt-id r)))))
+           (let ((r (rsv/row-seg-range-vcache vw 1 pk pk 10 vc)))
+             (and (match (vv/vblkresult-val r) ((res/Err (cd/CodecBadPayload)) t) (_ nil))
+                  (not (null (vv/vblkresult-corrupt-id r)))))))))))
+
+;; Group 9: segments with valid CRCs but out-of-order PKs fail closed. Swapped adjacent keys must not yield a row or a
+;; miss, and keys [30 20 10] must be refused on both sides of the middle pivot.
+(def- g9-swapped-pk-fail-closed () -> bool
+  (let* ((mt (mk-table 1 (val/SyncLocal)))
+         (rows (lambda ((n i64)) -> (list dbt/DbRow) (mk-rows 0 n "v" nil)))
+         (rev (mk-patched-seg mt (list (car (mk-rows 10 1 "v" nil)) (car (mk-rows 20 1 "v" nil))
+                                       (car (mk-rows 30 1 "v" nil)))
+                              (list (cons 0 30) (cons 2 10)))))
+    (and (refused-p (mk-patched-seg mt (funcall rows 14) (list (cons 9 10) (cons 10 9))) t 9)
+         (refused-p (mk-patched-seg mt (funcall rows 13) (list (cons 9 10) (cons 10 9))) nil 9)
+         (refused-p (mk-patched-seg mt (funcall rows 16) (list (cons 10 11) (cons 11 10))) nil 11)
+         (refused-p rev t 30) (refused-p rev t 10))))
+
+;; Group 10: snapshot tables re-encode to the exact stored ADSC bytes in ascending table-id order.
+(def- g10-snapshot-tables-parity () -> bool
+  (let ((mts (list (mk-table 1 (val/SyncLocal)) (mk-table 7 (val/SyncRow)) (mk-table 40 (val/SyncCell))
+                   (mk-table 1000 (val/SyncLocal)))))
+    (match (en/eng-create mts 3 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 16777216 1048576 7 "salt0001")
+      ((res/Err _) nil)
+      ((res/Ok cr)
+       (let* ((snap (en/engine-pub-snap (en/createresult-engine cr))) (out (en/dbsnap-mobile-tables snap)))
+         (match (cd/adsc-encode 3 out)
+           ((res/Ok b) (and (fx= (len out) 4) (equal b (en/dbsnap-schema-bytes snap))
+                            (fx= (dbt/tableschema-id (val/mobiletable-schema (car out))) 1)))
+           ((res/Err _) nil)))))))
+
+;; Main entrypoint: return 0 when all 10 groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-envelope-and-caps)) 1)
@@ -1046,4 +1103,6 @@
     ((not (g6-lean-adms-v2-fixture-parity)) 6)
     ((not (g7-m5-session-lookup-and-fork-safety)) 7)
     ((not (g8-direct-mv-transcode-and-prefix-decode)) 8)
+    ((not (g9-swapped-pk-fail-closed)) 9)
+    ((not (g10-snapshot-tables-parity)) 10)
     (t 0)))
