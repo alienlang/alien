@@ -1,4 +1,4 @@
-;;; lib/wasm_comp.aln -- Macro-free function-body validator and bytecode compiler for wasm
+;;; lib/wasm_comp.aln -- Function-body validator and bytecode compiler for wasm
 ;;;
 ;;; Internal sub-module imported by `wasm`. Validates every function body (type stack, control
 ;;; frames, branches, locals/globals, memory, numeric/SIMD opcodes, exception handling) and compiles
@@ -29,9 +29,8 @@
     (lab i64) (elab i64) (lpc i64) (reg i64) (trb i64))
 
   ;; Append-only word buffer: the pending words (reversed, the words from index base on) above the finished 1024-word
-  ;; chunks (newest first) that hold the first base words, so a long buffer keeps 8 bytes per word live rather than a
-  ;; 24-byte list cell; n counts every word.
-  (struct Wb (ws (list i64)) (n i64) (chunks (list i64-vec)) (base i64))
+  ;; i32-vec chunks (newest first) that hold the first base words (4 bytes per word); n counts every word.
+  (struct Wb (ws (list i64)) (n i64) (chunks (list i32-vec)) (base i64))
 
   ;; Module-wide code accumulator: code words (the next pc is their count), fixup words (pos lab pairs), resolved-label
   ;; words (lab pc pairs), next label id, region records, handler records and next region id. Pairs are pushed whole
@@ -44,52 +43,33 @@
     (nctrl i64) (acc Acc))
 
   ;; Records the first error, tagged with the current byte offset.
-  (def- cfail ((cs Cs) (msg str)) -> Cs
-    (if (fx> (len (cs-err cs)) 0) cs (cs-with-err cs (cat msg " (offset " (str (cs-p cs)) ")"))))
+  (def- cfail ((cs Cs) (msg str)) -> Cs (if (fx> (len (cs-err cs)) 0) cs (cs-with-err cs (cat msg " (offset " (str (cs-p cs)) ")"))))
 
   ;; True once an error is recorded.
-  (def- cerr-p ((cs Cs)) -> bool
-    (fx> (len (cs-err cs)) 0))
+  (def- cerr-p ((cs Cs)) -> bool (fx> (len (cs-err cs)) 0))
 
   ;; Innermost control frame.
-  (def- top ((cs Cs)) -> Ctrl
-    (car (cs-ctrls cs)))
+  (def- top ((cs Cs)) -> Ctrl (car (cs-ctrls cs)))
 
   ;; True when code at the current position is reachable and emitted.
-  (def- live ((cs Cs)) -> bool
-    (let ((f (car (cs-ctrls cs))))
-      (and (ctrl-live f) (not (ctrl-unreach f)))))
+  (def- live ((cs Cs)) -> bool (let ((f (car (cs-ctrls cs)))) (and (ctrl-live f) (not (ctrl-unreach f)))))
 
-  ;; Emits 1 code word directly without allocating a temporary list.
-  (def- emit1 ((cs Cs) (w0 i64)) -> Cs
-    (let ((ac (cs-acc cs)))
-      (cs-with-acc cs (acc-with-code ac (wb-push (acc-code ac) w0)))))
-
-  ;; Emits 2 code words directly in one Wb allocation on the non-boundary path.
-  (def- emit2 ((cs Cs) (w0 i64) (w1 i64)) -> Cs
-    (let ((ac (cs-acc cs)))
-      (cs-with-acc cs (acc-with-code ac (wb-push2 (acc-code ac) w0 w1)))))
-
-  ;; Emits 3 code words directly (reuses wb-push2 to stay compact on Wasm32).
+  ;; Emits 1, 2, or 3 code words directly without allocating a temporary list.
+  (def- emit1 ((cs Cs) (w0 i64)) -> Cs (let ((ac (cs-acc cs))) (cs-with-acc cs (acc-with-code ac (wb-push (acc-code ac) w0)))))
+  (def- emit2 ((cs Cs) (w0 i64) (w1 i64)) -> Cs (let ((ac (cs-acc cs))) (cs-with-acc cs (acc-with-code ac (wb-push2 (acc-code ac) w0 w1)))))
   (def- emit3 ((cs Cs) (w0 i64) (w1 i64) (w2 i64)) -> Cs
-    (let ((ac (cs-acc cs)))
-      (cs-with-acc cs (acc-with-code ac (wb-push (wb-push2 (acc-code ac) w0 w1) w2)))))
+    (let ((ac (cs-acc cs))) (cs-with-acc cs (acc-with-code ac (wb-push (wb-push2 (acc-code ac) w0 w1) w2)))))
 
   ;; Emits 1, 2, or 3 code words only while the instruction is live and error-free.
-  (def- emit1-live ((lv bool) (cs Cs) (w0 i64)) -> Cs
-    (if (and lv (not (cerr-p cs))) (emit1 cs w0) cs))
-  (def- emit2-live ((lv bool) (cs Cs) (w0 i64) (w1 i64)) -> Cs
-    (if (and lv (not (cerr-p cs))) (emit2 cs w0 w1) cs))
-  (def- emit3-live ((lv bool) (cs Cs) (w0 i64) (w1 i64) (w2 i64)) -> Cs
-    (if (and lv (not (cerr-p cs))) (emit3 cs w0 w1 w2) cs))
+  (def- emit1-live ((lv bool) (cs Cs) (w0 i64)) -> Cs (if (and lv (not (cerr-p cs))) (emit1 cs w0) cs))
+  (def- emit2-live ((lv bool) (cs Cs) (w0 i64) (w1 i64)) -> Cs (if (and lv (not (cerr-p cs))) (emit2 cs w0 w1) cs))
+  (def- emit3-live ((lv bool) (cs Cs) (w0 i64) (w1 i64) (w2 i64)) -> Cs (if (and lv (not (cerr-p cs))) (emit3 cs w0 w1 w2) cs))
 
   ;; Emits code words ws only while the instruction is live (lv) and no error is recorded in cs.
-  (def- emit-live ((lv bool) (cs Cs) (ws (list i64))) -> Cs
-    (if (and lv (not (cerr-p cs))) (emit cs ws) cs))
+  (def- emit-live ((lv bool) (cs Cs) (ws (list i64))) -> Cs (if (and lv (not (cerr-p cs))) (emit cs ws) cs))
 
   ;; Emits a jump to label lab only while the instruction is live (lv) and no error is recorded in cs.
-  (def- emit-jmp-live ((lv bool) (cs Cs) (lab i64)) -> Cs
-    (if (and lv (not (cerr-p cs))) (emit-lab (emit1 cs 2) lab) cs))
+  (def- emit-jmp-live ((lv bool) (cs Cs) (lab i64)) -> Cs (if (and lv (not (cerr-p cs))) (emit-lab (emit1 cs 2) lab) cs))
 
   ;; Packs unpacked hot-loop state back into a Cs snapshot (zero allocation when already synced on consecutive cold ops).
   (def- cs-sync ((cs Cs) (p i64) (vals (list i64)) (nv i64) (slots i64) (maxs i64) (ws (list i64)) (wn i64)) -> Cs
@@ -162,12 +142,12 @@
   (def- label-types ((f Ctrl)) -> (list i64)
     (if (fx= (ctrl-kind f) 1) (ctrl-ins f) (ctrl-outs f)))
 
-  ;; Appends word w to b; every 1024th word moves the pending words into an i64-vec chunk.
+  ;; Appends word w to b; every 1024th word moves the pending words into an i32-vec chunk.
   (def- wb-push ((b Wb) (w i64)) -> Wb
     (let ((n1 (fx+ (wb-n b) 1)))
       (if (fx< (fx- n1 (wb-base b)) 1024)
         (make-wb (cons w (wb-ws b)) n1 (wb-chunks b) (wb-base b))
-        (make-wb nil n1 (cons (rev-fill (i64-vec-make 1024 0) 1023 (cons w (wb-ws b))) (wb-chunks b)) n1))))
+        (make-wb nil n1 (cons (rev-fill (i32-vec-make 1024 0) 1023 (cons w (wb-ws b))) (wb-chunks b)) n1))))
 
   ;; Appends 2 words to b in one Wb allocation whenever both stay inside the current 1024-word chunk.
   (def- wb-push2 ((b Wb) (w0 i64) (w1 i64)) -> Wb
@@ -176,42 +156,37 @@
         (make-wb (cons w1 (cons w0 (wb-ws b))) n2 (wb-chunks b) (wb-base b))
         (wb-push (wb-push b w0) w1))))
 
-  ;; Writes a reversed word list into v from index i downwards.
-  (def- rev-fill ((v !i64-vec) (i i64) (ws (list i64))) -> !i64-vec
-    (if (null ws) v (rev-fill (put v i (car ws)) (fx- i 1) (cdr ws))))
+  ;; Writes a reversed word list into !i32-vec v from index i downwards (s32-wrapped directly, zero post-pack pass!).
+  (def- rev-fill ((v !i32-vec) (i i64) (ws (list i64))) -> !i32-vec
+    (if (null ws) v (rev-fill (i32-vec-set v i (fxshr (fxshl (car ws) 29) 29)) (fx- i 1) (cdr ws))))
 
-  ;; Copies the chunks chs (newest first, the newest ending before word end) into out.
-  (def- copy-chunks ((out !i64-vec) (chs (list i64-vec)) (end i64)) -> !i64-vec
+  ;; Copies the i32-vec chunks chs (newest first, the newest ending before word end) into out.
+  (def- copy-chunks ((out !i32-vec) (chs (list i32-vec)) (end i64)) -> !i32-vec
     (if (null chs)
       out
-      (let ((base (fx- end (len (car chs)))))
-        (copy-chunks (copy-words out (car chs) base 0 (len (car chs))) (cdr chs) base))))
+      (let* ((ch (car chs)) (cl (i32-vec-len ch)) (base (fx- end cl)))
+        (copy-chunks (copy-words out ch base 0 cl) (cdr chs) base))))
 
-  ;; Copies words i..n-1 of v into out at base + i.
-  (def- copy-words ((out !i64-vec) (v i64-vec) (base i64) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) out (copy-words (put out (fx+ base i) (at v i)) v base (fx+ i 1) n)))
+  ;; Copies words i..n-1 of i32-vec v into out at base + i (canonical counted -> SIMD auto-vectorized!).
+  (def- copy-words ((out !i32-vec) (v i32-vec) (base i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) out (copy-words (i32-vec-set out (fx+ base i) (i32-vec-ref v i)) v base (fx+ i 1) n)))
 
-  ;; Every word of b in order, then extra zero words.
-  (def- wb-vec ((b Wb) (extra i64)) -> !i64-vec
-    (rev-fill (copy-chunks (i64-vec-make (fx+ (wb-n b) extra) 0) (wb-chunks b) (wb-base b)) (fx- (wb-n b) 1) (wb-ws b)))
+  ;; Every word of b in order as an !i32-vec directly, then extra zero words.
+  (def- wb-vec ((b Wb) (extra i64)) -> !i32-vec
+    (rev-fill (copy-chunks (i32-vec-make (fx+ (wb-n b) extra) 0) (wb-chunks b) (wb-base b)) (fx- (wb-n b) 1) (wb-ws b)))
 
   ;; Current code position (the number of code words emitted so far).
-  (def- acc-pc ((ac Acc)) -> i64
-    (wb-n (acc-code ac)))
+  (def- acc-pc ((ac Acc)) -> i64 (wb-n (acc-code ac)))
 
   ;; Appends code words to the accumulator.
   (def- acc-emit ((ac Acc) (ws (list i64))) -> Acc
     (if (null ws) ac (acc-emit (acc-with-code ac (wb-push (acc-code ac) (car ws))) (cdr ws))))
 
   ;; Emits code words.
-  (def- emit ((cs Cs) (ws (list i64))) -> Cs
-    (cs-with-acc cs (acc-emit (cs-acc cs) ws)))
+  (def- emit ((cs Cs) (ws (list i64))) -> Cs (cs-with-acc cs (acc-emit (cs-acc cs) ws)))
 
   ;; Emits a branch-target word for frame f: the loop start, or a placeholder fixed up at the label.
-  (def- emit-target ((cs Cs) (f Ctrl)) -> Cs
-    (if (fx= (ctrl-kind f) 1)
-      (emit1 cs (ctrl-lpc f))
-      (emit-lab cs (ctrl-lab f))))
+  (def- emit-target ((cs Cs) (f Ctrl)) -> Cs (if (fx= (ctrl-kind f) 1) (emit1 cs (ctrl-lpc f)) (emit-lab cs (ctrl-lab f))))
 
   ;; Emits a placeholder word resolved later to label lab.
   (def- emit-lab ((cs Cs) (lab i64)) -> Cs
@@ -221,21 +196,17 @@
 
   ;; Binds label lab to the current pc.
   (def- resolve ((cs Cs) (lab i64)) -> Cs
-    (let ((ac (cs-acc cs)))
-      (cs-with-acc cs (acc-with-labs ac (wb-push (wb-push (acc-labs ac) lab) (acc-pc ac))))))
+    (let ((ac (cs-acc cs))) (cs-with-acc cs (acc-with-labs ac (wb-push (wb-push (acc-labs ac) lab) (acc-pc ac))))))
 
   ;; Allocates a fresh label id (returned with the updated state).
   (def- new-lab ((cs Cs)) -> (values i64 Cs)
-    (let ((ac (cs-acc cs)))
-      (values (acc-nlab ac) (cs-with-acc cs (acc-with-nlab ac (fx+ (acc-nlab ac) 1))))))
+    (let ((ac (cs-acc cs))) (values (acc-nlab ac) (cs-with-acc cs (acc-with-nlab ac (fx+ (acc-nlab ac) 1))))))
 
   ;; Current code position.
-  (def- cpc ((cs Cs)) -> i64
-    (acc-pc (cs-acc cs)))
+  (def- cpc ((cs Cs)) -> i64 (acc-pc (cs-acc cs)))
 
   ;; Operand base offset of the function's frame (locals plus the two frame-record slots).
-  (def- ob ((fx Fx)) -> i64
-    (fx+ (fx-nls fx) 2))
+  (def- ob ((fx Fx)) -> i64 (fx+ (fx-nls fx) 2))
 
   ;; Reads a u32 immediate at the current offset (inline 1-byte LEB128 fast path; records an error on failure).
   (def- imm-u32 ((fx Fx) (cs Cs) (what str)) -> (values i64 Cs)
@@ -637,7 +608,7 @@
     (if (fx>= lo hi)
       lo
       (let ((mid (fx+ lo (fxshr (fx+ (fx- hi lo) 1) 1))))
-        (if (fx<= (at rs mid) x) (run-of rs x mid hi) (run-of rs x lo (fx- mid 1))))))
+        (if (fx<= (fx+ (i64-vec-ref rs mid) 0) x) (run-of rs x mid hi) (run-of rs x lo (fx- mid 1))))))
 
   ;; global.get / global.set (op 35, 36; set requires a mutable global).
   (def- c-global ((fx Fx) (cs Cs) (op i64)) -> Cs
@@ -869,13 +840,14 @@
       ((and (fx>= op 40) (fx<= op 62)) (c-mem fx cs p1 op))
       (t (c-ins fx (cs-with-p cs p1) op))))
 
-  ;; Synchronize unpacked state and dispatch a cold/chunk-boundary/error instruction.
-  (def- c-cold-sync ((fx Fx) (cs Cs) (p i64) (vals (list i64)) (nv i64) (slots i64) (maxs i64)
-                     (ws (list i64)) (wn i64) (p1 i64) (op i64)) -> Cs
-    (c-cold fx (cs-sync cs p vals nv slots maxs ws wn) p1 op))
+  ;; Synchronize unpacked state, run cold op via c-cold, and re-enter c-loop (avoids 5x duplicated cold tail-call).
+  (defmacro c-cold-go! (fx cs p vals nv slots maxs ws wn p1 op)
+    `(let* ((cs2# (c-cold ,fx (cs-sync ,cs ,p ,vals ,nv ,slots ,maxs ,ws ,wn) ,p1 ,op)) (wb2# (acc-code (cs-acc cs2#))))
+       (c-loop ,fx cs2# (cs-p cs2#) (cs-vals cs2#) (cs-nvals cs2#) (cs-slots cs2#) (cs-maxs cs2#)
+         (wb-ws wb2#) (fx- (wb-n wb2#) (wb-base wb2#)) (cs-lh cs2#))))
 
   ;; Strictly self-tail-recursive unpacked compilation loop (O(1) Wasm32 stack!):
-  ;; eliminates Cs/Acc/Wb heap allocations across all hot local/const/num/mem ops while syncing Cs only on cold ops & chunks.
+  ;; eliminates Cs/Acc/Wb heap allocations across all hot local/const/num/mem/nop/drop/br_if-loop ops.
   (def- c-loop ((fx Fx) (cs Cs) (p i64) (vals (list i64)) (nv i64) (slots i64) (maxs i64)
                 (ws (list i64)) (wn i64) (lh i64)) -> Cs
     (let ((end (fx-end fx)))
@@ -885,23 +857,27 @@
         (t
          (let* ((s (fx-s fx)) (p1 (fx+ p 1)) (op (byte s p)) (hot (and (fx>= lh 0) (fx<= wn 1021))))
            (cond
-             ((and hot (fx>= op 32) (fx<= op 34) (fx< p1 end) (fx< (byte s p1) 128) (fx< (byte s p1) (fx-nlocals fx)))
-              (let* ((x (byte s p1)) (lrs (fx-lrs fx)) (nr (len lrs))
-                     (r (if (fx= nr 1) 0 (run-of lrs x 0 (fx- nr 1))))
-                     (vt (at (fx-lvt fx) r)) (ts (tslots vt))
-                     (w (case ts (2 (fx+ op 5)) (4 (fx+ op 188)) (else op)))
-                     (slot (fx+ (at (fx-loff fx) r) (fx* (fx- x (at lrs r)) ts))) (q (fx+ p1 1)))
-                (cond
-                  ((fx= op 32)
-                   (let ((ns (fx+ slots ts)))
-                     (c-loop fx cs q (cons vt vals) (fx+ nv 1) ns (if (fx> ns maxs) ns maxs)
-                       (cons slot (cons w ws)) (fx+ wn 2) lh)))
-                  ((and (fx> nv lh) (fx= (car vals) vt))
-                   (c-loop fx cs q (if (fx= op 33) (cdr vals) vals) (if (fx= op 33) (fx- nv 1) nv)
-                     (if (fx= op 33) (fx- slots ts) slots) maxs (cons slot (cons w ws)) (fx+ wn 2) lh))
-                  (t (let* ((cs2 (c-cold-sync fx cs p vals nv slots maxs ws wn p1 op)) (wb2 (acc-code (cs-acc cs2))))
-                       (c-loop fx cs2 (cs-p cs2) (cs-vals cs2) (cs-nvals cs2) (cs-slots cs2) (cs-maxs cs2)
-                         (wb-ws wb2) (fx- (wb-n wb2) (wb-base wb2)) (cs-lh cs2)))))))
+             ((fx= op 1) (c-loop fx cs p1 vals nv slots maxs ws wn lh))
+             ((and hot (fx>= op 32) (fx<= op 34) (fx< p1 end))
+              (let ((x (byte s p1)))
+                (if (and (fx< x 128) (fx< x (fx-nlocals fx)))
+                  (let* ((lrs (fx-lrs fx)) (nr (i64-vec-len lrs))
+                         (r (if (fx= nr 1) 0 (run-of lrs x 0 (fx- nr 1))))
+                         (vt (fx+ (i64-vec-ref (fx-lvt fx) r) 0)) (ts (tslots vt))
+                         (w (case ts (2 (fx+ op 5)) (4 (fx+ op 188)) (else op)))
+                         (slot (if (fx= nr 1) (if (fx= ts 1) x (fx* x ts))
+                                 (fx+ (fx+ (i64-vec-ref (fx-loff fx) r) 0) (fx* (fx- x (fx+ (i64-vec-ref lrs r) 0)) ts))))
+                         (q (fx+ p1 1)))
+                    (cond
+                      ((fx= op 32)
+                       (let ((ns (fx+ slots ts)))
+                         (c-loop fx cs q (cons vt vals) (fx+ nv 1) ns (if (fx> ns maxs) ns maxs)
+                           (cons slot (cons w ws)) (fx+ wn 2) lh)))
+                      ((and (fx> nv lh) (fx= (car vals) vt))
+                       (c-loop fx cs q (if (fx= op 33) (cdr vals) vals) (if (fx= op 33) (fx- nv 1) nv)
+                         (if (fx= op 33) (fx- slots ts) slots) maxs (cons slot (cons w ws)) (fx+ wn 2) lh))
+                      (t (c-cold-go! fx cs p vals nv slots maxs ws wn p1 op))))
+                  (c-cold-go! fx cs p vals nv slots maxs ws wn p1 op))))
              ((and hot (fx= op 65) (fx< p1 end) (fx< (byte s p1) 128))
               (let* ((b (byte s p1)) (v (if (fx< b 64) b (fxand (fx- b 128) 4294967295))) (ns (fx+ slots 1)))
                 (c-loop fx cs (fx+ p1 1) (cons 127 vals) (fx+ nv 1) ns (if (fx> ns maxs) ns maxs)
@@ -921,9 +897,7 @@
                      (let ((ns (fx+ (fx- slots (tslots a)) (tslots rt))))
                        (c-loop fx cs p1 (if (fx= rt a) vals (cons rt (cdr vals))) nv ns (if (fx> ns maxs) ns maxs)
                          (if noop ws (cons op ws)) (if noop wn (fx+ wn 1)) lh)))
-                    (t (let* ((cs2 (c-cold-sync fx cs p vals nv slots maxs ws wn p1 op)) (wb2 (acc-code (cs-acc cs2))))
-                         (c-loop fx cs2 (cs-p cs2) (cs-vals cs2) (cs-nvals cs2) (cs-slots cs2) (cs-maxs cs2)
-                           (wb-ws wb2) (fx- (wb-n wb2) (wb-base wb2)) (cs-lh cs2))))))))
+                    (t (c-cold-go! fx cs p vals nv slots maxs ws wn p1 op))))))
              ((and hot (fx>= op 40) (fx<= op 62) (fx< (fx+ p1 1) end)
                    (fx< (byte s p1) 64) (fx< (byte s (fx+ p1 1)) 128)
                    (fx> (mv-nmems (fx-mv fx)) 0) (fx<= (byte s p1) (natural-align op)))
@@ -936,17 +910,32 @@
                   ((and (fx>= op 54) (fx>= avail 2) (fx= (car vals) vt) (fx= (car (cdr vals)) 127))
                    (c-loop fx cs q (cdr (cdr vals)) (fx- nv 2) (fx- slots (fx+ (tslots vt) 1)) maxs
                      (cons off (cons (mem-op op) ws)) (fx+ wn 2) lh))
-                  (t (let* ((cs2 (c-cold-sync fx cs p vals nv slots maxs ws wn p1 op)) (wb2 (acc-code (cs-acc cs2))))
-                       (c-loop fx cs2 (cs-p cs2) (cs-vals cs2) (cs-nvals cs2) (cs-slots cs2) (cs-maxs cs2)
-                         (wb-ws wb2) (fx- (wb-n wb2) (wb-base wb2)) (cs-lh cs2)))))))
-             (t (let* ((cs2 (c-cold-sync fx cs p vals nv slots maxs ws wn p1 op)) (wb2 (acc-code (cs-acc cs2))))
-                  (c-loop fx cs2 (cs-p cs2) (cs-vals cs2) (cs-nvals cs2) (cs-slots cs2) (cs-maxs cs2)
-                    (wb-ws wb2) (fx- (wb-n wb2) (wb-base wb2)) (cs-lh cs2))))))))))
+                  (t (c-cold-go! fx cs p vals nv slots maxs ws wn p1 op)))))
+             ((and hot (fx= op 13) (fx< p1 end) (fx= (byte s p1) 0) (fx> nv lh) (fx= (car vals) 127)
+                   (let ((f (car (cs-ctrls cs))))
+                     (and (fx= (ctrl-kind f) 1) (null (ctrl-ins f)) (fx= (fx- slots 1) (ctrl-sh f)))))
+              (c-loop fx cs (fx+ p1 1) (cdr vals) (fx- nv 1) (fx- slots 1) maxs
+                (cons (ctrl-lpc (car (cs-ctrls cs))) (cons 5 ws)) (fx+ wn 2) lh))
+             ((and hot (fx= op 26) (fx> nv lh))
+              (let ((ts (tslots (car vals))))
+                (c-loop fx cs p1 (cdr vals) (fx- nv 1) (fx- slots ts) maxs (cons ts (cons 15 ws)) (fx+ wn 2) lh)))
+             ((and hot (fx= op 66) (fx<= wn 1020) (fx< p1 end) (fx< (byte s p1) 128))
+              (let* ((b (byte s p1)) (lo (if (fx< b 64) b (fxand (fx- b 128) 4294967295)))
+                     (hi (if (fx< b 64) 0 4294967295)) (ns (fx+ slots 2)))
+                (c-loop fx cs (fx+ p1 1) (cons 126 vals) (fx+ nv 1) ns (if (fx> ns maxs) ns maxs)
+                  (cons hi (cons lo (cons 66 ws))) (fx+ wn 3) lh)))
+             ((and hot (fx= op 67) (fx<= (fx+ p1 4) end))
+              (let ((ns (fx+ slots 1)))
+                (c-loop fx cs (fx+ p1 4) (cons 125 vals) (fx+ nv 1) ns (if (fx> ns maxs) ns maxs)
+                  (cons (bytes-u32-at s p1) (cons 65 ws)) (fx+ wn 2) lh)))
+             ((and hot (fx= op 68) (fx<= wn 1020) (fx<= (fx+ p1 8) end))
+              (let ((ns (fx+ slots 2)))
+                (c-loop fx cs (fx+ p1 8) (cons 124 vals) (fx+ nv 1) ns (if (fx> ns maxs) ns maxs)
+                  (cons (bytes-u32-at s (fx+ p1 4)) (cons (bytes-u32-at s p1) (cons 66 ws))) (fx+ wn 3) lh)))
+             (t (c-cold-go! fx cs p vals nv slots maxs ws wn p1 op))))))))
 
-  ;; Reads local declarations as runs after the parameter runs: each non-empty (count, type) declaration conses its
-  ;; first local index, type and first slot onto the reversed run lists, at most limit locals in total, so the cost is
-  ;; linear in the declarations rather than in the declared locals; in Wasm 1.0 (mvp) a v128 declaration fails with
-  ;; -13 even when its count is zero. Returns the run lists, the local and slot totals and the next offset.
+  ;; Reads local declarations as runs after the parameter runs: merges adjacent identical-type runs so homogeneous
+  ;; functions stay 1-run (zero run-of binary search in c-loop!); in Wasm 1.0 (mvp) v128 fails with -13 even at c=0.
   (def- read-locals ((s str) (p i64) (end i64) (k i64) (total i64) (slots i64) (limit i64) (mvp bool)
                      (rs (list i64)) (ts (list i64)) (os (list i64)))
     -> (values (list i64) (list i64) (list i64) i64 i64 i64)
@@ -961,16 +950,24 @@
                  ((fx< q2 0) (values nil nil nil 0 0 q2))
                  ((and mvp (fx= t 123)) (values nil nil nil 0 0 -13))
                  ((fx= c 0) (read-locals s q2 end (fx- k 1) total slots limit mvp rs ts os))
+                 ((and (pairp ts) (fx= (car ts) t))
+                  (read-locals s q2 end (fx- k 1) (fx+ total c) (fx+ slots (fx* c (tslots t))) limit mvp rs ts os))
                  (t (read-locals s q2 end (fx- k 1) (fx+ total c) (fx+ slots (fx* c (tslots t))) limit mvp
                       (cons total rs) (cons t ts) (cons slots os))))))))))
 
-  ;; One-local runs of the parameters (reversed first-index, type and first-slot lists), with the parameter count and
-  ;; slot total.
+  ;; Merged same-type parameter runs (reversed first-index, type and first-slot lists), with parameter count & slot total.
   (def- param-runs ((ps (list i64)) (i i64) (slots i64) (rs (list i64)) (ts (list i64)) (os (list i64)))
     -> (values (list i64) (list i64) (list i64) i64 i64)
     (if (null ps)
       (values rs ts os i slots)
-      (param-runs (cdr ps) (fx+ i 1) (fx+ slots (tslots (car ps))) (cons i rs) (cons (car ps) ts) (cons slots os))))
+      (let ((t (car ps)))
+        (if (and (pairp ts) (fx= (car ts) t))
+          (param-runs (cdr ps) (fx+ i 1) (fx+ slots (tslots t)) rs ts os)
+          (param-runs (cdr ps) (fx+ i 1) (fx+ slots (tslots t)) (cons i rs) (cons t ts) (cons slots os))))))
+
+  ;; Converts a reversed non-empty run list into an i64-vec with 0/1-element zero-reverse fast path.
+  (def- rev-i64-vec ((xs (list i64))) -> i64-vec
+    (cond ((null xs) (i64-vec-make 0 0)) ((null (cdr xs)) (i64-vec-make 1 (car xs))) (t (i64-vec-from-list (reverse xs)))))
 
   ;; Per-function compile result: entry pc, parameter slots, local slots, frame need and result slots.
   (struct FInfo (entry i64) (nps i64) (nls i64) (need i64) (nrs i64) (rfirst i64) (rcount i64))
@@ -1003,8 +1000,8 @@
                    ((and (mv-mvp mv) (has-v128 params))
                     (values none ac "wasm: invalid: v128 requires the SIMD extension"))
                    (t
-                    (let* ((fx (make-fx s end mv (i64-vec-from-list (reverse rs)) (i64-vec-from-list (reverse ts))
-                                 (i64-vec-from-list (reverse os)) total nls results (tl-slots results 0)))
+                    (let* ((fx (make-fx s end mv (rev-i64-vec rs) (rev-i64-vec ts)
+                                 (rev-i64-vec os) total nls results (tl-slots results 0)))
                            (entry (acc-pc ac))
                            (rfirst (acc-nreg ac))
                            (fr (make-ctrl 7 nil results 0 nil t 0 -1 -1 -1 -1 -1))
@@ -1083,37 +1080,37 @@
           (values nil ac2 (cat e " in function " (str f)))
           (compile-funcs mv (fx+ f 1) n ac2 (cons fi infos))))))
 
-  ;; Writes the resolved label pcs of b (lab pc pairs) into a table, newest pair first.
-  (def- fill-labs ((tab !i64-vec) (b Wb)) -> !i64-vec
+  ;; Writes the resolved label pcs of b (lab pc pairs) into an !i32-vec table, newest pair first.
+  (def- fill-labs ((tab !i32-vec) (b Wb)) -> !i32-vec
     (fill-lab-chunks (fill-lab-list tab (wb-ws b)) (wb-chunks b)))
 
   ;; Writes the pending (reversed pc lab) pairs into the label table.
-  (def- fill-lab-list ((tab !i64-vec) (ws (list i64))) -> !i64-vec
-    (if (null ws) tab (fill-lab-list (put tab (car (cdr ws)) (car ws)) (cdr (cdr ws)))))
+  (def- fill-lab-list ((tab !i32-vec) (ws (list i64))) -> !i32-vec
+    (if (null ws) tab (fill-lab-list (i32-vec-set tab (car (cdr ws)) (car ws)) (cdr (cdr ws)))))
 
   ;; Writes the lab pc pairs of each chunk (newest chunk first, each from its last pair down) into the label table.
-  (def- fill-lab-chunks ((tab !i64-vec) (chs (list i64-vec))) -> !i64-vec
-    (if (null chs) tab (fill-lab-chunks (fill-lab-vec tab (car chs) (fx- (len (car chs)) 2)) (cdr chs))))
+  (def- fill-lab-chunks ((tab !i32-vec) (chs (list i32-vec))) -> !i32-vec
+    (if (null chs) tab (fill-lab-chunks (fill-lab-vec tab (car chs) (fx- (i32-vec-len (car chs)) 2)) (cdr chs))))
 
   ;; Writes the lab pc pairs of v from word i down to 0 into the label table.
-  (def- fill-lab-vec ((tab !i64-vec) (v i64-vec) (i i64)) -> !i64-vec
-    (if (fx< i 0) tab (fill-lab-vec (put tab (at v i) (at v (fx+ i 1))) v (fx- i 2))))
+  (def- fill-lab-vec ((tab !i32-vec) (v i32-vec) (i i64)) -> !i32-vec
+    (if (fx< i 0) tab (fill-lab-vec (i32-vec-set tab (i32-vec-ref v i) (i32-vec-ref v (fx+ i 1))) v (fx- i 2))))
 
-  ;; Patches every fixup of b (pos lab pairs) with its label's pc.
-  (def- patch-code ((code !i64-vec) (labtab i64-vec) (b Wb)) -> !i64-vec
+  ;; Patches every fixup of b (pos lab pairs) with its label's pc directly in !i32-vec code.
+  (def- patch-code ((code !i32-vec) (labtab i32-vec) (b Wb)) -> !i32-vec
     (patch-chunks (patch-list code labtab (wb-ws b)) labtab (wb-chunks b)))
 
   ;; Patches the pending (reversed lab pos) fixup pairs.
-  (def- patch-list ((code !i64-vec) (labtab i64-vec) (ws (list i64))) -> !i64-vec
-    (if (null ws) code (patch-list (put code (car (cdr ws)) (at labtab (car ws))) labtab (cdr (cdr ws)))))
+  (def- patch-list ((code !i32-vec) (labtab i32-vec) (ws (list i64))) -> !i32-vec
+    (if (null ws) code (patch-list (i32-vec-set code (car (cdr ws)) (i32-vec-ref labtab (car ws))) labtab (cdr (cdr ws)))))
 
   ;; Patches the pos lab fixup pairs of every chunk.
-  (def- patch-chunks ((code !i64-vec) (labtab i64-vec) (chs (list i64-vec))) -> !i64-vec
+  (def- patch-chunks ((code !i32-vec) (labtab i32-vec) (chs (list i32-vec))) -> !i32-vec
     (if (null chs) code (patch-chunks (patch-vec code labtab (car chs) 0) labtab (cdr chs))))
 
   ;; Patches the pos lab fixup pairs of v from word i on.
-  (def- patch-vec ((code !i64-vec) (labtab i64-vec) (v i64-vec) (i i64)) -> !i64-vec
-    (if (fx>= i (len v)) code (patch-vec (put code (at v i) (at labtab (at v (fx+ i 1)))) labtab v (fx+ i 2))))
+  (def- patch-vec ((code !i32-vec) (labtab i32-vec) (v i32-vec) (i i64)) -> !i32-vec
+    (if (fx>= i (i32-vec-len v)) code (patch-vec (i32-vec-set code (i32-vec-ref v i) (i32-vec-ref labtab (i32-vec-ref v (fx+ i 1)))) labtab v (fx+ i 2))))
 
   ;; Field k of every region record (6 words each, in closing order) indexed by region id.
   (def- region-field ((out !i64-vec) (rs (list i64)) (k i64)) -> !i64-vec
@@ -1215,22 +1212,22 @@
       (handler-index htag hfirst hcount (fx+ r 1) nreg
         (index-handlers htag r (at hfirst r) (fx+ (at hfirst r) (at hcount r)) hm))))
 
-  ;; Builds exception region/handler/boundary tables and packs final 20-vector WComp payload (skips 14 empty exception/fixup vectors when nreg==0).
+  ;; Builds exception region/handler/boundary tables and packs final i32-vec code + 19-vector WComp payload (skips 14 empty vectors when nreg==0).
   (def- finish-module-raw ((mv Mv) (infos (list FInfo)) (ac Acc) (canon i64-vec) (ftypes i64-vec)
-                           (nf i64) (ngslots i64) (hid i64)) -> (values str (vec i64-vec) i64 i64 (map i64 i64) bool)
-    (let* (((code0 !i64-vec) (wb-vec (acc-code ac) 1))
-           ((code1 !i64-vec)
+                           (nf i64) (ngslots i64) (hid i64)) -> (values str i32-vec (vec i64-vec) i64 i64 (map i64 i64) bool)
+    (let* (((code0 !i32-vec) (wb-vec (acc-code ac) 1))
+           ((code1 !i32-vec)
             (if (fx= (wb-n (acc-fix ac)) 0)
               code0
-              (patch-code code0 (fill-labs (i64-vec-make (fx+ (acc-nlab ac) 1) -1) (acc-labs ac)) (acc-fix ac))))
+              (patch-code code0 (fill-labs (i32-vec-make (fx+ (acc-nlab ac) 1) -1) (acc-labs ac)) (acc-fix ac))))
            (nreg (acc-nreg ac))
            (fcan (func-canon-go (i64-vec-make nf 0) canon ftypes 0 nf)))
-      (bind ((code i64-vec) (needs-fp bool)) (fuse-code code1 0 (wb-n (acc-code ac)) nil)
+      (bind ((code i32-vec) (needs-fp bool)) (fuse-code code1 0 (wb-n (acc-code ac)) nil)
         (if (fx= nreg 0)
           (let ((z0 (i64-vec-make 0 0))
                 (zf (i64-vec-make nf 0)))
-            (values ""
-              (vec code (func-frames mv infos) (func-vec mv infos 4) fcan
+            (values "" code
+              (vec (func-frames mv infos) (func-vec mv infos 4) fcan
                 zf zf z0 z0 z0 z0 z0 z0 z0 z0 z0 (mv-gslot mv) (mv-tagslots mv) zf zf z0)
               ngslots hid (map) needs-fp))
           (let* ((regs (reverse (acc-regs ac)))
@@ -1245,8 +1242,8 @@
                  (htag (place-handlers (i64-vec-make nh 0) (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0) hs 1)))
             (bind ((bfirst (list i64)) (bcount (list i64)) (bnd (list i64)))
                   (all-bounds rstart rend rfirst rcount 0 nf 0 nil nil nil)
-              (values ""
-                (vec code (func-frames mv infos) (func-vec mv infos 4) fcan rfirst rcount rstart rend
+              (values "" code
+                (vec (func-frames mv infos) (func-vec mv infos 4) fcan rfirst rcount rstart rend
                   (region-field (i64-vec-make (fx+ nreg 1) 0) regs 3) (region-field (i64-vec-make (fx+ nreg 1) -1) regs 4)
                   (region-field (i64-vec-make (fx+ nreg 1) 0) regs 5) hfirst hcount htag
                   (place-handlers (i64-vec-make nh 0) (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0) hs 2)
@@ -1254,12 +1251,12 @@
                   (i64-vec-from-list (reverse bnd)))
                 ngslots hid (handler-index htag hfirst hcount 0 nreg (map)) needs-fp)))))))
 
-  ;; Validates and compiles all function bodies into 20 i64-vecs, ngslots, hid, hmap, and a floating-point arithmetic flag (first value is "" on success).
+  ;; Validates and compiles all function bodies into i32-vec code, 19 i64-vecs, ngslots, hid, hmap, and needs-fp ("" on ok).
   (def compile-module-raw ((bytes str) (mvp bool) (max-locals i64) (max-br-table i64)
                            (tparams (vec (list i64))) (tresults (vec (list i64))) (canon i64-vec) (ftypes i64-vec)
                            (nfimp i64) (gvts (list i64)) (gmuts (list i64)) (tags i64-vec)
                            (nmems i64) (ntables i64) (ndatas i64) (datacount i64)
-                           (cstarts i64-vec) (cends i64-vec)) -> (values str (vec i64-vec) i64 i64 (map i64 i64) bool)
+                           (cstarts i64-vec) (cends i64-vec)) -> (values str i32-vec (vec i64-vec) i64 i64 (map i64 i64) bool)
     (let* ((nf (len ftypes))
            (ntags (len tags))
            (tagsl (if (fx= ntags 0) nil (tag-slot-list tparams tags 0 nil)))
@@ -1274,7 +1271,7 @@
       (bind ((infos (list FInfo)) (ac Acc) (e str))
             (compile-funcs mv nfimp nf (make-acc (make-wb nil 0 nil 0) (make-wb nil 0 nil 0) (make-wb nil 0 nil 0) 0 nil nil 0) nil)
         (if (fx> (len e) 0)
-          (values e (vec) 0 0 (map) nil)
+          (values e (i32-vec-make 0 0) (vec) 0 0 (map) nil)
           (finish-module-raw mv infos ac canon ftypes nf (if (null gvts) 0 (tl-slots gvts 0)) hid)))))
 
 )

@@ -11,10 +11,10 @@
     ets-fx-max ets-fx-min ets-parse-fixnum ets-counter-add ets-i64-checked-add
     splitmix61 splitmix61-seeded fastrange60 hash-str60 hash-str60-seeded hash-str31
     ets-shard-idx-str ets-shard-idx-str-seeded ets-shard-idx-i64 ets-shard-idx-i64-seeded
-    ets-pow2-cap ets-next-slice ets-fan-idx ets-fan-hit ets-fan-lost ets-fan-forget
+    ets-pow2-cap ets-calc-exp ets-slice-ms ets-next-wait ets-next-slice ets-fan-idx ets-fan-hit ets-fan-lost ets-fan-forget
     i64t-new i64t-new-seeded i64t-cap i64t-mask i64t-size i64t-has0 i64t-val0 i64t-nid0 i64t-set-nid0
     i64t-ret0 i64t-seed i64t-needs-grow-p i64t-can-grow-p i64t-should-shrink-p i64t-shrink-target
-    i64t-find-slot i64t-get i64t-val-at i64t-set-val-at i64t-has i64t-put-no-grow i64t-put i64t-put-batch i64t-get-batch i64t-resize-copy i64t-grow-copy
+    i64t-find-slot i64t-get i64t-val-at i64t-set-val-at i64t-has i64t-put-no-grow i64t-put i64t-put-batch i64t-get-batch i64-vec-fixnum-p i64t-resize-copy i64t-grow-copy
     i64t-remap-tnodes i64t-remap-wheel
     i64t-shift-wheel i64t-shift-tnodes i64t-del-slot i64t-del-zero i64t-del i64t-keys
     strt-side-thresh strt-new-meta strt-new-meta-seeded strt-new-slab
@@ -112,11 +112,7 @@
   ;; Add delta to optional decimal counter text without wrap; returns new i64 or 'badarg/'overflow.
   (def ets-counter-add ((cur-text (? str)) (delta i64)) -> (or i64 sym)
     (let ((cur (if (null cur-text) 0 (ets-parse-fixnum cur-text))))
-      (cond
-        ((null cur) 'badarg)
-        ((and (fx> delta 0) (fx> cur (fx- (ets-fx-max) delta))) 'overflow)
-        ((and (fx< delta 0) (fx< cur (fx- (ets-fx-min) delta))) 'overflow)
-        (t (fx+ cur delta)))))
+      (if (null cur) 'badarg (let ((r (ets-i64-checked-add cur delta))) (if (null r) 'overflow r)))))
 
   ;; Checked fixnum addition returning nil on 61-bit overflow instead of wrapping.
   (def ets-i64-checked-add ((cur i64) (delta i64)) -> (? i64)
@@ -150,7 +146,7 @@
   (def fastrange60 ((h60 i64) (n i64)) -> i64
     (fxmulhi h60 n))
 
-  ;; Keyed allocation-free 60-bit string hash: unboxed u64 inline word loads for <= 16 B, seeded XXH32 for > 16 B.
+  ;; Keyed allocation-free 60-bit string hash: unboxed u64 inline word loads for <= 32 B, seeded XXH32 for > 32 B.
   (def hash-str60-seeded ((s str) (seed i64)) -> i64
     (let ((n (len s)))
       (cond
@@ -180,13 +176,27 @@
                       (u64-xor b (u64-xor (u64-rotl b 29) (u64+ (u64+ n 0) (u64-xor w0 (u64-rotl w1 17)))))))
                 (x1 (u64* (u64-xor x0 (u64-shr x0 30)) 10723151780598845931)))
            (u64-fx-ets (u64-and (u64-xor x1 (u64-shr x1 31)) m))))
+        ((fx<= n 32)
+         ;; Keyed 4-word odd-factor avalanche hash for 17..32B strings (each word mixed via odd-factor mul + direct x0 fold).
+         (let* ((m 1152921504606846975)
+                (w0 (bytes-u64-at s 0)) (w1 (bytes-u64-at s 8)) (w2 (bytes-u64-at s (fx- n 16))) (w3 (bytes-u64-at s (fx- n 8)))
+                (k0 (u64-xor (u64+ seed 0) 1105712113983612345)) (k1 (u64-xor (u64-rotl k0 31) 13787848793156543929))
+                (k2 (u64-xor (u64-rotl k1 19) 10723151780598845931)) (k3 (u64-xor (u64-rotl k2 27) 1442695040888963407))
+                (a (u64* (u64-xor w0 k0) (u64-or (u64-xor (u64-rotl w1 32) k1) 1)))
+                (b (u64* (u64-xor w2 k2) (u64-or (u64-xor (u64-rotl w3 32) k3) 1)))
+                (c (u64* (u64-xor w1 k3) (u64-or (u64-xor (u64-rotl w2 32) k0) 1)))
+                (d (u64* (u64-xor w3 k1) (u64-or (u64-xor (u64-rotl w0 32) k2) 1)))
+                (dm (u64-xor (u64-xor w0 (u64-rotl w1 17)) (u64-xor (u64-rotl w2 33) (u64-rotl w3 49))))
+                (x0 (u64-xor (u64-xor (u64-xor a (u64-rotl a 29)) (u64-xor b (u64-rotl b 37)))
+                      (u64-xor (u64-xor c (u64-shr c 31)) (u64-xor (u64-xor d (u64-shr d 29)) (u64+ (u64+ n 0) dm)))))
+                (x1 (u64* (u64-xor x0 (u64-shr x0 30)) 10723151780598845931)))
+           (u64-fx-ets (u64-and (u64-xor x1 (u64-shr x1 31)) m))))
         (t
          (let ((s32 (fxand (fxxor seed 2654435761) 4294967295)))
            (splitmix61-seeded-m (fxor (bytes-xxh32 s 0 n s32) (fxshl n 32)) seed))))))
 
   ;; Unseeded 60-bit string hash for deterministic standalone callers.
-  (def hash-str60 ((s str)) -> i64
-    (hash-str60-seeded s 0))
+  (def hash-str60 ((s str)) -> i64 (hash-str60-seeded s 0))
 
   ;; Extract a non-zero positive 31-bit hash tag in [1, 2^31 - 1] from a 60-bit hash (0 = empty).
   (def hash-str31 ((h60 i64)) -> i64
@@ -271,8 +281,7 @@
                    (it-off-icap) cap)))
 
   ;; Allocate a fresh unseeded packed i64->i64 table (seed = 0) for deterministic standalone callers.
-  (def i64t-new ((init-cap i64)) -> !i64-vec
-    (i64t-new-seeded init-cap 0))
+  (def i64t-new ((init-cap i64)) -> !i64-vec (i64t-new-seeded init-cap 0))
 
   ;; Read table slot capacity (power of two).
   (def i64t-cap ((tab &i64-vec)) -> i64 (eref tab (it-off-cap)))
@@ -293,8 +302,7 @@
   (def i64t-nid0 ((tab &i64-vec)) -> i64 (eref tab (it-off-nid0)))
 
   ;; Update timing-wheel node id for key 0 in place.
-  (def i64t-set-nid0 ((tab !i64-vec) (nid i64)) -> !i64-vec
-    (i64-vec-set tab (it-off-nid0) nid))
+  (def i64t-set-nid0 ((tab !i64-vec) (nid i64)) -> !i64-vec (i64-vec-set tab (it-off-nid0) nid))
 
   ;; Read scratch return slot 0 from the last mutation.
   (def i64t-ret0 ((tab &i64-vec)) -> i64 (eref tab (it-off-ret0)))
@@ -482,7 +490,7 @@
       (i64t-put-no-grow tab key val)))
 
   ;; Pure 6-param NOGC __pwf chunk writer for i64t-put-batch: caller guarantees nzc + (stop - i) <= lim (zero grow/branch!),
-  ;; istop = i | (stop << 28), mn = mask | (nzc << 24) -> all 6 args in GPRs & unified write sites for compact Wasm32.
+  ;; istop = i | (stop << 28), mn = mask | (nzc << 24) -> peeled probe-0 direct write eliminates slot->off recomputation.
   (def- i64t-put-chunk! ((tab !i64-vec) (ks &i64-vec) (vs &i64-vec) (istop i64) (seed i64) (mn i64)) -> !i64-vec
     (let ((i (fxand istop 268435455)) (stop (fxshr istop 28)))
       (if (fx>= i stop)
@@ -493,14 +501,17 @@
             (i64t-put-chunk! (i64-vec-set (i64-vec-set tab (it-off-val0) v) (it-off-has0) 1) ks vs (fx+ istop 1) seed mn)
             (let* ((mask (fxand mn 16777215))
                    (slot0 (fxand (splitmix61-seeded-m k seed) mask))
-                   (k0 (eref tab (fx+ (it-off-slots) (fxshl slot0 1))))
-                   (r (cond ((fx= k0 k) slot0) ((fx= k0 0) (fx- -1 slot0))
-                        (t (i64t-probe tab k (fxand (fx+ slot0 1) mask) mask)))))
-              (if (fx>= r 0)
-                (i64t-put-chunk! (i64-vec-set tab (fx+ (fx+ (it-off-slots) (fxshl r 1)) 1) v) ks vs (fx+ istop 1) seed mn)
-                (let ((off (fx+ (it-off-slots) (fxshl (fx- -1 r) 1))))
-                  (i64t-put-chunk! (i64-vec-set (i64-vec-set tab (fx+ off 1) v) off k)
-                    ks vs (fx+ istop 1) seed (fx+ mn 16777216))))))))))
+                   (off0 (fx+ (it-off-slots) (fxshl slot0 1)))
+                   (k0 (eref tab off0)))
+              (cond
+                ((fx= k0 k) (i64t-put-chunk! (i64-vec-set tab (fx+ off0 1) v) ks vs (fx+ istop 1) seed mn))
+                ((fx= k0 0) (i64t-put-chunk! (i64-vec-set (i64-vec-set tab (fx+ off0 1) v) off0 k) ks vs (fx+ istop 1) seed (fx+ mn 16777216)))
+                (t (let ((r (i64t-probe tab k (fxand (fx+ slot0 1) mask) mask)))
+                     (if (fx>= r 0)
+                       (i64t-put-chunk! (i64-vec-set tab (fx+ (fx+ (it-off-slots) (fxshl r 1)) 1) v) ks vs (fx+ istop 1) seed mn)
+                       (let ((off (fx+ (it-off-slots) (fxshl (fx- -1 r) 1))))
+                         (i64t-put-chunk! (i64-vec-set (i64-vec-set tab (fx+ off 1) v) off k)
+                           ks vs (fx+ istop 1) seed (fx+ mn 16777216)))))))))))))
 
   ;; Outer chunk driver for i64t-put-batch: delegates zero-grow stretches to NOGC __pwf i64t-put-chunk!, grows only at 75% load.
   ;; Sets it-off-ret0 to 0 on success or -1 on capacity error (preserving all prior entries up to the failing key).
@@ -527,16 +538,19 @@
                   ((not (i64t-can-grow-p tab)) (i64-vec-set tab (it-off-ret0) -1))
                   (t (i64t-put-batch-go (i64t-put-no-grow (i64t-grow-copy tab) k v) ks vs (fx+ i 1) n seed))))))))))
 
-  ;; Scalar fixnum check loop over v[i..n) (compact on Wasm32; caller guarantees n <= len(v)).
+  ;; 4x-unrolled high-offset-first BCE fixnum check loop over v[i..n) (caller guarantees n <= len(v)).
   (def- i64-vec-fixnum-go ((v &i64-vec) (i i64) (n i64)) -> bool
     (cond
+      ((fx<= (fx+ i 4) n)
+       (and (fixnump (i64-vec-ref v (fx+ i 3))) (fixnump (i64-vec-ref v (fx+ i 2)))
+            (fixnump (i64-vec-ref v (fx+ i 1))) (fixnump (i64-vec-ref v i))
+            (i64-vec-fixnum-go v (fx+ i 4) n)))
       ((fx>= i n) t)
       ((fixnump (i64-vec-ref v i)) (i64-vec-fixnum-go v (fx+ i 1) n))
       (t nil)))
 
-  ;; True iff 0 <= n <= len(v) and every lane in v[0..n) is a 61-bit fixnum (rejects OOB n and wide BigInt lanes cleanly).
-  (def- i64-vec-fixnum-p ((v &i64-vec) (n i64)) -> bool
-    (and (fx<= n (i64-vec-len v)) (i64-vec-fixnum-go v 0 n)))
+  ;; True iff 0 <= n <= len(v) and every lane in v[0..n) is a 61-bit fixnum (rejects negative/OOB n and BigInt lanes).
+  (def i64-vec-fixnum-p ((v &i64-vec) (n i64)) -> bool (and (fx>= n 0) (fx<= n (i64-vec-len v)) (i64-vec-fixnum-go v 0 n)))
 
   ;; Apply a batch of n (ks[i], vs[i]) entries in place via NOGC __pwf chunk writer; ret0 = 0 ok, -1 capacity, -2 range.
   (def i64t-put-batch ((tab !i64-vec) (ks &i64-vec) (vs &i64-vec) (n i64)) -> !i64-vec
@@ -546,29 +560,34 @@
       (t (let ((seed (eref tab (it-off-seed))))
            (i64t-put-batch-go tab ks vs 0 n seed)))))
 
-  ;; Pure 7-param __pwf inner loop for i64t-get-batch: single output write site keeps Wasm32 compact & L1i tight.
+  ;; Pure 7-param __pwf inner loop for i64t-get-batch: high-offset-first BCE reads v0 before k0 (0 second bounds check!).
   (def- i64t-get-batch-loop ((fks !i64-vec) (fvs !i64-vec) (tab &i64-vec) (ks &i64-vec)
                              (in-p i64) (mj i64) (seed i64)) -> (values i64-vec i64-vec i64)
     (let ((i (fxand in-p 268435455)) (n (fxshr in-p 28)))
       (if (fx>= i n)
         (values fks fvs (fxshr mj 24))
-        (let* ((k (eref ks i))
-               (voff (if (fx= k 0)
-                       (if (fx= (eref tab (it-off-has0)) 1) (it-off-val0) -1)
-                       (let* ((mask (fxand mj 16777215))
-                              (slot (fxand (splitmix61-seeded-m k seed) mask))
-                              (off (fx+ (it-off-slots) (fxshl slot 1)))
-                              (k0 (eref tab off)))
-                         (cond
-                           ((fx= k0 k) (fx+ off 1))
-                           ((fx= k0 0) -1)
-                           (t (let ((r (i64t-probe tab k (fxand (fx+ slot 1) mask) mask)))
-                                (if (fx>= r 0) (fx+ (fx+ (it-off-slots) (fxshl r 1)) 1) -1))))))))
-          (if (fx>= voff 0)
-            (let ((j (fxshr mj 24)))
-              (i64t-get-batch-loop (i64-vec-set fks j k) (i64-vec-set fvs j (eref tab voff))
-                tab ks (fx+ in-p 1) (fx+ mj 16777216) seed))
-            (i64t-get-batch-loop fks fvs tab ks (fx+ in-p 1) mj seed))))))
+        (let ((k (eref ks i)))
+          (if (fx= k 0)
+            (if (fx= (eref tab (it-off-has0)) 1)
+              (let ((j (fxshr mj 24)))
+                (i64t-get-batch-loop (i64-vec-set fks j 0) (i64-vec-set fvs j (eref tab (it-off-val0)))
+                  tab ks (fx+ in-p 1) (fx+ mj 16777216) seed))
+              (i64t-get-batch-loop fks fvs tab ks (fx+ in-p 1) mj seed))
+            (let* ((mask (fxand mj 16777215)) (slot (fxand (splitmix61-seeded-m k seed) mask))
+                   (off (fx+ (it-off-slots) (fxshl slot 1))) (v0 (eref tab (fx+ off 1))) (k0 (eref tab off)))
+              (cond
+                ((fx= k0 k)
+                 (let ((j (fxshr mj 24)))
+                   (i64t-get-batch-loop (i64-vec-set fks j k) (i64-vec-set fvs j v0)
+                     tab ks (fx+ in-p 1) (fx+ mj 16777216) seed)))
+                ((fx= k0 0) (i64t-get-batch-loop fks fvs tab ks (fx+ in-p 1) mj seed))
+                (t (let ((r (i64t-probe tab k (fxand (fx+ slot 1) mask) mask)))
+                     (if (fx>= r 0)
+                       (let ((j (fxshr mj 24)))
+                         (i64t-get-batch-loop (i64-vec-set fks j k)
+                           (i64-vec-set fvs j (eref tab (fx+ (fx+ (it-off-slots) (fxshl r 1)) 1)))
+                           tab ks (fx+ in-p 1) (fx+ mj 16777216) seed))
+                       (i64t-get-batch-loop fks fvs tab ks (fx+ in-p 1) mj seed)))))))))))
 
   ;; Read all present keys from ks[0..n) into packed (fks, fvs, count) with hoisted seed/mask and __pwf.
   (def i64t-get-batch ((tab &i64-vec) (ks &i64-vec) (n i64)) -> (values i64-vec i64-vec i64)
@@ -1420,6 +1439,18 @@
   ;; nondecreasing, because refs are handed out in order and a shard without a command repeats
   ;; the entry before it. owed[i] is the number of replies shard i owes; a negative count is owed
   ;; by a shard already seen dead, whose last replies may still sit in the caller's mailbox.
+
+  ;; Overflow-safe absolute expiration tick (now-ms + ttl-ms, clamped to ets-fx-max).
+  (def ets-calc-exp ((now-ms i64) (ttl-ms i64)) -> i64
+    (let ((mx (ets-fx-max))) (if (fx> ttl-ms (fx- mx now-ms)) mx (fx+ now-ms ttl-ms))))
+
+  ;; Clamp one liveness-probe receive slice against remaining deadline ms.
+  (def ets-slice-ms ((rem i64) (slice i64)) -> i64
+    (cond ((fx<= rem 0) 0) ((fx< rem slice) rem) (t slice)))
+
+  ;; Remaining wait ms after receiving one fan-out reply (0 stays 0 for dead-shard mailbox drains).
+  (def ets-next-wait ((wait-ms i64) (slice i64) (rem i64)) -> i64
+    (if (fx<= wait-ms 0) 0 (ets-slice-ms rem slice)))
 
   ;; Next quiet wait before a liveness recheck, in ms: doubled, but never over 250.
   (def ets-next-slice ((slice i64)) -> i64

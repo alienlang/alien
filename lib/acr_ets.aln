@@ -15,7 +15,6 @@
     ets-i64-new ets-i64-new-cap ets-i64-put ets-i64-put-ttl ets-i64-get ets-i64-has ets-i64-del
     ets-i64-ttl ets-i64-incr ets-i64-put-many ets-i64-get-many ets-i64-size ets-i64-expire-now
     ets-i64-delete-table ets-self-check-stale)
-  (import acr_ref :as ref)
   (import acr_ets_core :as core)
   (import acr_ets_wheel :as wh)
   (import acr_ets_i64 :as i64m)
@@ -33,23 +32,6 @@
   ;; m without raising, returning nil when p's mailbox is at ALIEN_ACR_MAX_MBOX.
   (def- (__acr_rt_try_send m) ((p (pid m)) (msg m)) -> bool !actors
     (let ((_s (self))) (send p msg) t))
-
-  ;; Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime).
-  (def- ets-fresh-ref () -> i64 (!io !actors)
-    (let ((r (ref/acr-make-ref))) (if (null r) (sys-time-ns) r)))
-
-  ;; Build a 32-key HAMT map whose traversal order exposes the runtime's getrandom HashDoS seed.
-  (def- ets-seed-map ((i i64) (m (!map i64 i64))) -> (map i64 i64)
-    (if (fx>= i 32) m (ets-seed-map (fx+ i 1) (put m i i))))
-
-  ;; Derive an unpredictable non-zero 60-bit per-table HashDoS seed using only !io !actors.
-  (def- ets-fresh-seed () -> i64 (!io !actors)
-    (let* ((perm (map-fold (lambda ((acc i64) (k i64) (_v i64)) -> i64
-                             (fxand (fx+ (fx* acc 1105712113983612345) (fx+ k 31)) 1152921504606846975))
-                           17 (ets-seed-map 0 (make-map))))
-           (d (sha256 (cat (bytes-u64 perm) (bytes-u64 (sys-time-ns)) (bytes-u64 (ets-fresh-ref)))))
-           (s (fxand (fxor (bytes-u56-at d 0) (fxshl (fxand (byte d 7) 15) 56)) 1152921504606846975)))
-      (if (fx= s 0) 712545724962285505 s)))
 
   ;; Reply messages sent from a string ETS shard actor back to the calling actor.
   (data EtsShardReply
@@ -84,27 +66,6 @@
 
   ;; Sharded string ETS table handle keeping shards/n-shards compatible while adding O(1) vec + HashDoS seed.
   (struct EtsTable (shards (list (pid EtsShardCmd))) (n-shards i64) (shard-vec (vec (pid EtsShardCmd))) (seed i64))
-
-  ;; Absolute deadline for a new request in nanoseconds (10 s timeout).
-  (def- ets-deadline () -> i64 !io (fx+ (sys-time-ns) 10000000000))
-
-  ;; Remaining wait in milliseconds against deadline plus the 2 s reply grace period.
-  (def- ets-batch-wait ((deadline i64)) -> i64 !io
-    (let ((left (fx- (fx+ deadline 2000000000) (sys-time-ns))))
-      (if (fx<= left 0) 0 (fx+ (fx/ left 1000000) 1))))
-
-  ;; True once a call's absolute deadline has passed. Checked on every reply, not only on a
-  ;; timeout: a caller that was not scheduled in time finds the late reply in its mailbox.
-  (def- ets-late-p ((deadline i64)) -> bool !io
-    (fx<= (ets-batch-wait deadline) 0))
-
-  ;; True when a request deadline has passed (reusing cached now-ns > 0 when already fetched).
-  (def- ets-expired-with-p ((deadline i64) (now-ns i64)) -> bool !io
-    (if (fx<= deadline 0) nil (fx> (if (fx> now-ns 0) now-ns (sys-time-ns)) deadline)))
-
-  ;; Overflow-safe absolute expiration tick (now-ms + ttl-ms, clamped to ets-fx-max).
-  (def- ets-calc-exp ((now-ms i64) (ttl-ms i64)) -> i64
-    (let ((mx (core/ets-fx-max))) (if (fx> ttl-ms (fx- mx now-ms)) mx (fx+ now-ms ttl-ms))))
 
   ;; Compute the shard-seeded 31-bit non-zero hash tag for key.
   (def- str-hash ((meta &i64-vec) (key str)) -> i64
@@ -340,71 +301,71 @@
                               (bigs (!vec str)) (bfree !i32-vec)) -> sym (!io !actors)
     (recv-match
       ((EtsCmdGet key from ref dl)
-       (cond ((ets-expired-with-p dl 0) nil)
+       (cond ((i64m/i64-expired-with-p dl 0) nil)
              ((not (stringp key)) (ets-reply from (EtsReplyErr ref 'badarg)))
              (t (ets-reply from (EtsReplyVal ref
                (core/strt-get meta slab bigs key (str-hash meta key))))))
        (ets-shard-loop-fast meta slab bigs bfree))
       ((EtsCmdPut key val from ref dl)
-       (cond ((ets-expired-with-p dl 0) (ets-shard-loop-fast meta slab bigs bfree))
+       (cond ((i64m/i64-expired-with-p dl 0) (ets-shard-loop-fast meta slab bigs bfree))
              ((not (and (stringp key) (stringp val)))
               (ets-reply from (EtsReplyErr ref 'badarg))
               (ets-shard-loop-fast meta slab bigs bfree))
              (t (str-fast-put meta slab bigs bfree key val from ref))))
       ((EtsCmdHas key from ref dl)
-       (cond ((ets-expired-with-p dl 0) nil)
+       (cond ((i64m/i64-expired-with-p dl 0) nil)
              ((not (stringp key)) (ets-reply from (EtsReplyErr ref 'badarg)))
              (t (ets-reply from (EtsReplyBool ref
                (core/strt-has meta slab key (str-hash meta key))))))
        (ets-shard-loop-fast meta slab bigs bfree))
       ((EtsCmdDel key from ref dl)
-       (cond ((ets-expired-with-p dl 0) (ets-shard-loop-fast meta slab bigs bfree))
+       (cond ((i64m/i64-expired-with-p dl 0) (ets-shard-loop-fast meta slab bigs bfree))
              ((not (stringp key)) (ets-reply from (EtsReplyErr ref 'badarg))
                (ets-shard-loop-fast meta slab bigs bfree))
              (t (str-fast-del meta slab bigs bfree key from ref))))
       ((EtsCmdPutMany entries from ref dl)
-       (cond ((ets-expired-with-p dl 0) (ets-shard-loop-fast meta slab bigs bfree))
+       (cond ((i64m/i64-expired-with-p dl 0) (ets-shard-loop-fast meta slab bigs bfree))
              ((not (ets-valid-entries-p entries))
               (ets-reply from (EtsReplyErr ref 'badarg))
               (ets-shard-loop-fast meta slab bigs bfree))
              (t (str-fast-put-many meta slab bigs bfree entries from ref))))
       ((EtsCmdGetMany keys from ref dl)
-       (cond ((ets-expired-with-p dl 0) nil)
+       (cond ((i64m/i64-expired-with-p dl 0) nil)
              ((not (ets-valid-keys-p keys)) (ets-reply from (EtsReplyErr ref 'badarg)))
              (t (ets-reply from (EtsReplyMany ref
                (core/strt-read-many meta slab bigs keys nil)))))
        (ets-shard-loop-fast meta slab bigs bfree))
       ((EtsCmdUpdateCounter key delta from ref dl)
-       (cond ((ets-expired-with-p dl 0) (ets-shard-loop-fast meta slab bigs bfree))
+       (cond ((i64m/i64-expired-with-p dl 0) (ets-shard-loop-fast meta slab bigs bfree))
              ((not (stringp key)) (ets-reply from (EtsReplyErr ref 'badarg))
                (ets-shard-loop-fast meta slab bigs bfree))
              (t (str-fast-counter meta slab bigs bfree key delta from ref))))
       ((EtsCmdSize from ref dl)
-       (if (ets-expired-with-p dl 0) nil
+       (if (i64m/i64-expired-with-p dl 0) nil
          (ets-reply from (EtsReplyInt ref (core/strt-size meta))))
        (ets-shard-loop-fast meta slab bigs bfree))
       ((EtsCmdKeys from ref dl)
-       (if (ets-expired-with-p dl 0) nil
+       (if (i64m/i64-expired-with-p dl 0) nil
          (ets-reply from (EtsReplyKeys ref (core/strt-keys meta slab))))
        (ets-shard-loop-fast meta slab bigs bfree))
       ((EtsCmdTtl key from ref dl)
-       (cond ((ets-expired-with-p dl 0) nil)
+       (cond ((i64m/i64-expired-with-p dl 0) nil)
              ((not (stringp key)) (ets-reply from (EtsReplyErr ref 'badarg)))
              (t (ets-reply from (EtsReplyInt ref
                (if (core/strt-has meta slab key (str-hash meta key)) -1 -2)))))
        (ets-shard-loop-fast meta slab bigs bfree))
       ((EtsCmdExpireNow from ref dl)
-       (if (ets-expired-with-p dl 0) nil (ets-reply from (EtsReplyInt ref 0)))
+       (if (i64m/i64-expired-with-p dl 0) nil (ets-reply from (EtsReplyInt ref 0)))
        (ets-shard-loop-fast meta slab bigs bfree))
       ((EtsCmdPutTtl key val ttl-ms from ref dl)
-       (cond ((ets-expired-with-p dl 0) (ets-shard-loop-fast meta slab bigs bfree))
+       (cond ((i64m/i64-expired-with-p dl 0) (ets-shard-loop-fast meta slab bigs bfree))
              ((not (and (stringp key) (stringp val)))
               (ets-reply from (EtsReplyErr ref 'badarg))
               (ets-shard-loop-fast meta slab bigs bfree))
              ((fx<= ttl-ms 0) (str-fast-del meta slab bigs bfree key from ref))
              (t (let ((nms (fx/ (sys-time-ns) 1000000)) (cap (core/strt-cap meta)))
                   (str-ttl-put meta slab bigs bfree (i32-vec-make cap -1) (wh/wheel-new nms 16)
-                               key val t (ets-calc-exp nms ttl-ms) from ref)))))
+                               key val t (core/ets-calc-exp nms ttl-ms) from ref)))))
       ((EtsCmdStop) 'stopped)
       (_ (ets-shard-loop-fast meta slab bigs bfree))))
 
@@ -739,13 +700,13 @@
                           (now-ns i64) (now-ms i64) (evicted i64)) -> sym (!io !actors)
     (match cmd
       ((EtsCmdPut key val from ref dl)
-       (cond ((ets-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
+       (cond ((i64m/i64-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
              ((not (and (stringp key) (stringp val)))
               (ets-reply from (EtsReplyErr ref 'badarg))
               (ets-shard-loop-ttl meta slab bigs bfree tn w))
              (t (str-ttl-put meta slab bigs bfree tn w key val nil 0 from ref))))
       ((EtsCmdPutTtl key val ttl-ms from ref dl)
-       (cond ((ets-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
+       (cond ((i64m/i64-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
              ((not (and (stringp key) (stringp val)))
               (ets-reply from (EtsReplyErr ref 'badarg))
               (ets-shard-loop-ttl meta slab bigs bfree tn w))
@@ -753,57 +714,57 @@
              (t (let* ((nms (if (fx> now-ns 0) now-ms (fx/ (sys-time-ns) 1000000)))
                        ((w1 !i64-vec) (wh/wheel-advance w nms)) (wcur (wh/wheel-cur w1))
                        (eff-ms (if (fx< nms wcur) wcur nms)))
-                  (str-ttl-put meta slab bigs bfree tn w1 key val t (ets-calc-exp eff-ms ttl-ms) from ref)))))
+                  (str-ttl-put meta slab bigs bfree tn w1 key val t (core/ets-calc-exp eff-ms ttl-ms) from ref)))))
       ((EtsCmdGet key from ref dl)
-       (cond ((ets-expired-with-p dl now-ns) nil)
+       (cond ((i64m/i64-expired-with-p dl now-ns) nil)
              ((not (stringp key)) (ets-reply from (EtsReplyErr ref 'badarg)))
              (t (ets-reply from (EtsReplyVal ref
                (core/strt-get meta slab bigs key (str-hash meta key))))))
        (ets-shard-loop-ttl meta slab bigs bfree tn w))
       ((EtsCmdHas key from ref dl)
-       (cond ((ets-expired-with-p dl now-ns) nil)
+       (cond ((i64m/i64-expired-with-p dl now-ns) nil)
              ((not (stringp key)) (ets-reply from (EtsReplyErr ref 'badarg)))
              (t (ets-reply from (EtsReplyBool ref
                (core/strt-has meta slab key (str-hash meta key))))))
        (ets-shard-loop-ttl meta slab bigs bfree tn w))
       ((EtsCmdDel key from ref dl)
-       (cond ((ets-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
+       (cond ((i64m/i64-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
              ((not (stringp key)) (ets-reply from (EtsReplyErr ref 'badarg))
                (ets-shard-loop-ttl meta slab bigs bfree tn w))
              (t (str-ttl-del meta slab bigs bfree tn w key from ref))))
       ((EtsCmdUpdateCounter key delta from ref dl)
-       (cond ((ets-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
+       (cond ((i64m/i64-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
              ((not (stringp key)) (ets-reply from (EtsReplyErr ref 'badarg))
                (ets-shard-loop-ttl meta slab bigs bfree tn w))
              (t (str-ttl-counter meta slab bigs bfree tn w key delta from ref))))
       ((EtsCmdSize from ref dl)
-       (if (ets-expired-with-p dl now-ns) nil
+       (if (i64m/i64-expired-with-p dl now-ns) nil
          (ets-reply from (EtsReplyInt ref (core/strt-size meta))))
        (ets-shard-loop-ttl meta slab bigs bfree tn w))
       ((EtsCmdKeys from ref dl)
-       (if (ets-expired-with-p dl now-ns) nil
+       (if (i64m/i64-expired-with-p dl now-ns) nil
          (ets-reply from (EtsReplyKeys ref (core/strt-keys meta slab))))
        (ets-shard-loop-ttl meta slab bigs bfree tn w))
       ((EtsCmdGetMany keys from ref dl)
-       (cond ((ets-expired-with-p dl now-ns) nil)
+       (cond ((i64m/i64-expired-with-p dl now-ns) nil)
              ((not (ets-valid-keys-p keys)) (ets-reply from (EtsReplyErr ref 'badarg)))
              (t (ets-reply from (EtsReplyMany ref
                (core/strt-read-many meta slab bigs keys nil)))))
        (ets-shard-loop-ttl meta slab bigs bfree tn w))
       ((EtsCmdPutMany entries from ref dl)
-       (cond ((ets-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
+       (cond ((i64m/i64-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
              ((not (ets-valid-entries-p entries))
               (ets-reply from (EtsReplyErr ref 'badarg))
               (ets-shard-loop-ttl meta slab bigs bfree tn w))
              (t (str-ttl-put-many meta slab bigs bfree tn w entries from ref))))
       ((EtsCmdTtl key from ref dl)
-       (cond ((ets-expired-with-p dl now-ns) nil)
+       (cond ((i64m/i64-expired-with-p dl now-ns) nil)
              ((not (stringp key)) (ets-reply from (EtsReplyErr ref 'badarg)))
              (t (let ((nms (if (fx> now-ns 0) now-ms (fx/ (sys-time-ns) 1000000))))
                   (ets-reply from (EtsReplyInt ref (str-ttl-of meta slab tn w key nms))))))
        (ets-shard-loop-ttl meta slab bigs bfree tn w))
       ((EtsCmdExpireNow from ref dl)
-       (if (ets-expired-with-p dl now-ns) nil (ets-reply from (EtsReplyInt ref evicted)))
+       (if (i64m/i64-expired-with-p dl now-ns) nil (ets-reply from (EtsReplyInt ref evicted)))
        (ets-shard-loop-ttl meta slab bigs bfree tn w))
       (_ (ets-shard-loop-ttl meta slab bigs bfree tn w))))
 
@@ -844,7 +805,7 @@
            (cap (core/ets-pow2-cap init-shard-cap 8388608))
            (raw-slab (fxshl cap 4))
            (init-slab (if (fx> raw-slab 4194304) 4194304 raw-slab))
-           (seed (ets-fresh-seed))
+           (seed (i64m/i64-fresh-seed))
            (sseed (core/splitmix61-seeded seed 712545724962285505))
            ((p0 (pid EtsShardCmd))
             (spawn (lambda ()
@@ -862,43 +823,33 @@
     (vec-ref (etstable-shard-vec tbl)
       (core/ets-shard-idx-str-seeded key (etstable-n-shards tbl) (etstable-seed tbl))))
 
-  ;; Clamp one liveness-probe receive slice against remaining deadline ms.
-  (def- ets-slice-ms ((rem i64) (slice i64)) -> i64
-    (cond ((fx<= rem 0) 0) ((fx< rem slice) rem) (t slice)))
-
-  ;; Wait for the next reply of a table-wide call after receiving one: the rem ms left until
-  ;; the call's absolute deadline, at most one slice, so replies that trickle in cannot extend the
-  ;; call. Zero stays zero, so the mailbox pass for a dead shard's last replies never waits.
-  (def- ets-next-wait ((wait-ms i64) (slice i64) (rem i64)) -> i64
-    (if (fx<= wait-ms 0) 0 (ets-slice-ms rem slice)))
-
   ;; Await any EtsShardReply matching ref from sh, discarding stale replies and fast-failing if sh exits.
   (def- ets-await-reply ((sh (pid EtsShardCmd)) (ref i64) (dl i64)
                          (slice i64) (wait-ms i64)) -> (? EtsShardReply) (!io !actors)
     (recv-match
       ((EtsReplyOk r2)
-       (if (fx= r2 ref) (EtsReplyOk r2) (ets-await-reply sh ref dl slice (ets-slice-ms (ets-batch-wait dl) slice))))
+       (if (fx= r2 ref) (EtsReplyOk r2) (ets-await-reply sh ref dl slice (core/ets-slice-ms (i64m/i64-batch-wait dl) slice))))
       ((EtsReplyVal r2 v)
-       (if (fx= r2 ref) (EtsReplyVal r2 v) (ets-await-reply sh ref dl slice (ets-slice-ms (ets-batch-wait dl) slice))))
+       (if (fx= r2 ref) (EtsReplyVal r2 v) (ets-await-reply sh ref dl slice (core/ets-slice-ms (i64m/i64-batch-wait dl) slice))))
       ((EtsReplyBool r2 f)
-       (if (fx= r2 ref) (EtsReplyBool r2 f) (ets-await-reply sh ref dl slice (ets-slice-ms (ets-batch-wait dl) slice))))
+       (if (fx= r2 ref) (EtsReplyBool r2 f) (ets-await-reply sh ref dl slice (core/ets-slice-ms (i64m/i64-batch-wait dl) slice))))
       ((EtsReplyInt r2 num)
-       (if (fx= r2 ref) (EtsReplyInt r2 num) (ets-await-reply sh ref dl slice (ets-slice-ms (ets-batch-wait dl) slice))))
+       (if (fx= r2 ref) (EtsReplyInt r2 num) (ets-await-reply sh ref dl slice (core/ets-slice-ms (i64m/i64-batch-wait dl) slice))))
       ((EtsReplyKeys r2 ks)
-       (if (fx= r2 ref) (EtsReplyKeys r2 ks) (ets-await-reply sh ref dl slice (ets-slice-ms (ets-batch-wait dl) slice))))
+       (if (fx= r2 ref) (EtsReplyKeys r2 ks) (ets-await-reply sh ref dl slice (core/ets-slice-ms (i64m/i64-batch-wait dl) slice))))
       ((EtsReplyMany r2 es)
-       (if (fx= r2 ref) (EtsReplyMany r2 es) (ets-await-reply sh ref dl slice (ets-slice-ms (ets-batch-wait dl) slice))))
+       (if (fx= r2 ref) (EtsReplyMany r2 es) (ets-await-reply sh ref dl slice (core/ets-slice-ms (i64m/i64-batch-wait dl) slice))))
       ((EtsReplyErr r2 err)
-       (if (fx= r2 ref) (EtsReplyErr r2 err) (ets-await-reply sh ref dl slice (ets-slice-ms (ets-batch-wait dl) slice))))
+       (if (fx= r2 ref) (EtsReplyErr r2 err) (ets-await-reply sh ref dl slice (core/ets-slice-ms (i64m/i64-batch-wait dl) slice))))
       ((:after wait-ms)
        (if (fx<= slice 0)
          nil
-         (let ((rem (ets-batch-wait dl)))
+         (let ((rem (i64m/i64-batch-wait dl)))
            (cond
              ((fx<= rem 0) nil)
              ((__acr_rt_pid_alive sh)
               (let ((ns (core/ets-next-slice slice)))
-                (ets-await-reply sh ref dl ns (ets-slice-ms rem ns))))
+                (ets-await-reply sh ref dl ns (core/ets-slice-ms rem ns))))
              (t (ets-await-reply sh ref dl 0 0))))))))
 
   ;; Zero-closure inline key-routed RPC helper (eliminates per-call closure alloc on ets-put/get/has/del/ttl/counter!).
@@ -906,9 +857,9 @@
     `(let ((sh# (ets-shard-for ,tbl ,key)))
        (if (not (__acr_rt_pid_alive sh#))
          nil
-         (let* (((,me (pid EtsShardReply)) (self)) (,ref (ets-fresh-ref)) (,dl (ets-deadline)))
+         (let* (((,me (pid EtsShardReply)) (self)) (,ref (i64m/i64-fresh-ref)) (,dl (i64m/i64-deadline)))
            (send sh# ,cmd-expr)
-           (let ((r# (ets-await-reply sh# ,ref ,dl 25 25))) (if (ets-late-p ,dl) nil r#))))))
+           (let ((r# (ets-await-reply sh# ,ref ,dl 25 25))) (if (i64m/i64-late-p ,dl) nil r#))))))
 
   ;; True iff reply is EtsReplyOk.
   (def- reply-ok? ((r (? EtsShardReply))) -> bool
@@ -985,25 +936,6 @@
                     ((g1 (!vec (list (pair str str)))) (vec-set groups idx (cons entry (vec-ref groups idx)))))
                (cond ((null tl) g1) ((pairp tl) (ets-group-entries tl n seed g1)) (t nil))))))))
 
-  ;; True when every shard that owes a reply is alive, checked before a fan-out sends anything.
-  (def- ets-targets-alive-p ((sv (vec (pid EtsShardCmd))) (owed &i32-vec) (i i64)) -> bool
-    !actors
-    (cond
-      ((fx>= i (vec-len sv)) t)
-      ((or (fx= (i32-vec-ref owed i) 0) (__acr_rt_pid_alive (vec-ref sv i)))
-       (ets-targets-alive-p sv owed (fx+ i 1)))
-      (t nil)))
-
-  ;; Negate the reply count of every shard that still owes a reply but has exited.
-  (def- ets-mark-dead ((sv (vec (pid EtsShardCmd))) (owed !i32-vec) (i i64)) -> !i32-vec
-    !actors
-    (if (fx>= i (vec-len sv))
-      owed
-      (let ((c (i32-vec-ref owed i)))
-        (if (or (fx<= c 0) (__acr_rt_pid_alive (vec-ref sv i)))
-          (ets-mark-dead sv owed (fx+ i 1))
-          (ets-mark-dead sv (i32-vec-set owed i (fx- 0 c)) (fx+ i 1))))))
-
   ;; Prepend every element of ks onto acc in O(len ks) without intermediate list copies.
   (def- ets-prepend-keys ((ks (list str)) (acc (list str))) -> (list str)
     (if (null ks) acc (ets-prepend-keys (cdr ks) (cons (car ks) acc))))
@@ -1057,7 +989,7 @@
                  (want i64) (slice i64) (wait-ms i64) (keys (list str))
                  (ents (list (list (pair str str)))) (tot i64) (i i64) (kind i64) (v i64))
     -> (? EtsGot) (!io !actors)
-    (let* ((rem (ets-batch-wait dl)) (wait (ets-next-wait wait-ms slice rem))
+    (let* ((rem (i64m/i64-batch-wait dl)) (wait (core/ets-next-wait wait-ms slice rem))
            (want1 (if (fx<= rem 0) -1 want)))
       (if (fx< i 0)
         (ets-gather sv refs dl owed left want1 slice wait keys ents tot)
@@ -1071,17 +1003,17 @@
                          (left i64) (want i64) (slice i64) (keys (list str))
                          (ents (list (list (pair str str)))) (tot i64))
     -> (? EtsGot) (!io !actors)
-    (let ((rem (ets-batch-wait dl)) (lost (core/ets-fan-lost owed 0 0)))
+    (let ((rem (i64m/i64-batch-wait dl)) (lost (core/ets-fan-lost owed 0 0)))
       (cond
         ((fx<= rem 0) nil)
         ((fx> lost 0)
          (ets-gather sv refs dl (core/ets-fan-forget owed 0) (fx- left lost) -1 slice
-           (ets-slice-ms rem slice) nil nil 0))
+           (core/ets-slice-ms rem slice) nil nil 0))
         (t
-         (let* (((owed1 !i32-vec) (ets-mark-dead sv owed 0))
+         (let* (((owed1 !i32-vec) (i64m/i64-mark-dead sv owed 0))
                 (dead (fx> (core/ets-fan-lost owed1 0 0) 0))
                 (next (core/ets-next-slice slice)))
-           (ets-gather sv refs dl owed1 left want next (if dead 0 (ets-slice-ms rem next)) keys
+           (ets-gather sv refs dl owed1 left want next (if dead 0 (core/ets-slice-ms rem next)) keys
              ents tot))))))
 
   ;; A table-wide request: which command each target shard receives.
@@ -1108,9 +1040,9 @@
     `(let ((sh# (vec-ref (etstable-shard-vec ,tbl) 0)))
        (if (not (__acr_rt_pid_alive sh#))
          nil
-         (let* (((,me (pid EtsShardReply)) (self)) (,ref (ets-fresh-ref)) (,dl (ets-deadline)))
+         (let* (((,me (pid EtsShardReply)) (self)) (,ref (i64m/i64-fresh-ref)) (,dl (i64m/i64-deadline)))
            (if (__acr_rt_try_send sh# ,cmd-expr)
-             (let ((r# (ets-await-reply sh# ,ref ,dl 25 25))) (if (ets-late-p ,dl) nil r#))
+             (let ((r# (ets-await-reply sh# ,ref ,dl 25 25))) (if (i64m/i64-late-p ,dl) nil r#))
              nil)))))
 
   ;; Send one command per target shard from index i, then collect the replies of kind want. The
@@ -1128,27 +1060,15 @@
        (ets-fan-send sv refs dl owed (fx+ i 1) (fx+ left 1) want me req))
       (t (ets-fan-send sv refs dl (i32-vec-set owed i 0) (fx+ i 1) left -1 me req))))
 
-  ;; Give every shard that owes a reply a fresh process-unique ref (see ets-fan-idx). Refs from
-  ;; the ACR runtime already increase; the stock clock fallback may repeat.
-  (def- ets-fan-refs ((owed &i32-vec) (refs !i64-vec) (i i64) (prev i64)) -> !i64-vec
-    (!io !actors)
-    (cond
-      ((fx>= i (i32-vec-len owed)) refs)
-      ((fx= (i32-vec-ref owed i) 0)
-       (ets-fan-refs owed (i64-vec-set refs i prev) (fx+ i 1) prev))
-      (t
-       (let* ((new (ets-fresh-ref)) (r (if (fx> new prev) new (fx+ prev 1))))
-         (ets-fan-refs owed (i64-vec-set refs i r) (fx+ i 1) r)))))
-
   ;; Run request req as one 1-RTT parallel call over every shard with owed[i] = 1, each
   ;; answering with a reply of kind want. Returns nil (sending nothing) when a target shard is
   ;; already dead.
   (def- ets-fan-call ((tbl EtsTable) (owed !i32-vec) (want i64) (req EtsFanReq))
     -> (? EtsGot) (!io !actors)
     (let ((sv (etstable-shard-vec tbl)))
-      (if (not (ets-targets-alive-p sv owed 0))
+      (if (not (i64m/i64-targets-alive-p sv owed 0))
         nil
-        (ets-fan-send sv (ets-fan-refs owed (i64-vec-make (vec-len sv) 0) 0 0) (ets-deadline)
+        (ets-fan-send sv (i64m/i64-fan-refs owed (i64-vec-make (vec-len sv) 0) 0 0) (i64m/i64-deadline)
           owed 0 0 want (self) req))))
 
   ;; Run a request that every shard answers with a reply of kind want.

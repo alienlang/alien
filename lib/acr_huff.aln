@@ -45,8 +45,18 @@
   (def- huff-long-syms () -> str
     "@@BDD@EKEMGNENGMCLF@GKELLCM@H@HBHCJBKHLBN@NBIIJAJGJLK@KAKCMAMHMINCNENFHAHDHEHFHHIBIJILJ@JCJDJIJJJMKBKEKIKJKKKMKNLDLFNDNHNI@AHGHIHJHKHLHMHOICIEIFIGIHIKIMINJEJFJHJNJOKDKFKGKLKOLENGNO@IHNI@IAIDIOJKLNMGNANLNMLGLONJNKL@LALHLILJLMMBMEMJMKNNO@OBOCOOLKLLMCMDMFMMMNMOOAODOEOFOGOHOJOKOLOMON@B@C@D@E@F@G@H@K@L@N@OA@AAABACADAEAGAHAIAJAKALAMANAOGOMLOI@J@MAF")
 
+  ;; Static 512-byte printable-ASCII table of RFC 7541 Appendix B canonical codewords (2 base-48 6-bit chars/sym:
+  ;; raw 12-bit code for bl<=12, or 6-bit inverted code ((1<<bl)-1)^code for bl>=13).
+  (def- huff-code-str () -> str
+    "70W0M0L0K0J0I0H0G0E030F0E020D0C0B0A0@0?0>0=010<0;0:0908070605040D0h?i?jo60E0h3jOj?k?i3kOj3F0G0H0001020I0J0K0L0M0N0O0L1k330P0kol?50Q0M1N1O1P1Q1R1S1T1U1V1W1X1Y1Z1[1\\1]1^1_1`1a1b1l3c1m340?03030R02030S040T050U0V0W060d1e1X0Y0Z070[0f1\\08090]0g1h1i1j1k110lO202030I0]0H0G0\\0[0Z0V0Y0U0T0S0R0Q0D0P0C0B0X0O0A0N0M0L0K0S0W0J0V0I0H0@0U0R0F0T0S0G0F0Q0E0R0Q0?0P0P0D0C0O0N0O0M0B0N0A0@0E0M0L0K0?0J0I0>0O0N0D0>0H0=0G0C0M0L0K0Q0P0J0>0B0=0L0I0O0N0H0M0=0K0J0G0F020L0K0J0C0<0B0I0F0H0G0<0E0D0A0@0;0:0E0;0D0I0C0B0H0G0F0E0D010C0B0A0@0?0A0")
+
   ;; Decode RFC 7541 bit length for symbol s from static biased-ASCII string bls (zero heap allocation).
   (defmacro huff-bl (bls s) `(fx- (byte ,bls ,s) 32))
+
+  ;; Decode 12-bit packed code/inv field for symbol s from static 512-byte ASCII table cs (1 u16 load, 0 alloc).
+  (defmacro huff-cs-val (cs s)
+    `(let ((w# (bytes-u16-at ,cs (fxshl ,s 1))))
+       (fxor (fx- (fxand w# 255) 48) (fxshl (fx- (fxshr w# 8) 48) 6))))
 
   ;; Narrow a bounded non-negative u64 value masked by m into a fixnum i64 with zero BigInt boxing.
   (defmacro huff-u64-fx (x m) `(let ((x# (u64->i64 (u64-and ,x ,m)))) (if (fixnump x#) x# 0)))
@@ -55,30 +65,27 @@
   (def- huff-fill-lens-vec ((bls str) (i i64) (dst (!vec i64))) -> (vec i64)
     (if (fx>= i 257) dst (huff-fill-lens-vec bls (fx+ i 1) (vec-set dst i (huff-bl bls i)))))
 
-  ;; Compute starting canonical Huffman codeword for bit lengths 5..30 from static huff-len-counts (zero count pass).
-  (def- huff-next-codes ((cnts str) (i i64) (n i64) (code i64) (next-c !i64-vec)) -> !i64-vec
-    (if (fx>= i n) next-c
-      (let ((nc (fxshl (fx+ code (fx- (byte cnts i) 32)) 1)))
-        (huff-next-codes cnts (fx+ i 1) n nc (i64-vec-set next-c (fx+ i 5) code)))))
+  ;; Fill 257-entry canonical codeword vector directly from static bls + cs (zero count/next-code pass!).
+  (def- huff-assign-codes ((bls str) (cs str) (i i64) (codes !i64-vec)) -> i64-vec
+    (if (fx< i 0)
+      (i64-vec-set codes 256 1073741823)
+      (let* ((bl (huff-bl bls i)) (v (huff-cs-val cs i))
+             (c (if (fx<= bl 12) v (fxxor (fx- (fxshl 1 bl) 1) v))))
+        (huff-assign-codes bls cs (fx- i 1) (i64-vec-set codes i c)))))
 
-  ;; Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place.
-  (def- huff-assign-codes ((bls str) (next-c !i64-vec) (i i64) (codes !i64-vec)) -> i64-vec
-    (if (fx>= i 257) codes
-      (let* ((bl (huff-bl bls i)) (c (fx+ (i64-vec-ref next-c bl) 0)))
-        (huff-assign-codes bls (i64-vec-set next-c bl (fx+ c 1)) (fx+ i 1) (i64-vec-set codes i c)))))
-
-  ;; Build the 257-entry canonical codeword vector directly from static bls and huff-len-counts.
+  ;; Build the 257-entry canonical codeword vector directly from static bls and huff-code-str.
   (def- huff-build-codes ((bls str)) -> i64-vec
-    (let* ((cnts (huff-len-counts)) ((next-c !i64-vec) (huff-next-codes cnts 0 (len cnts) 0 (i64-vec-make 32 0))))
-      (huff-assign-codes bls next-c 0 (i64-vec-make 257 0))))
+    (huff-assign-codes bls (huff-code-str) 255 (i64-vec-make 257 0)))
 
-  ;; Pack 256-entry 1 KiB i32-vec encode table downward (bl<=24: positive bl|(code<<7); bl>=25: negative bl|(inv<<7)-2^31).
-  (def- huff-pack-enc32 ((codes &i64-vec) (bls str) (s i64) (dst !i32-vec)) -> i32-vec
+  ;; Pack 256-entry 1 KiB i32-vec encode table directly from static bls + cs (zero codes i64-vec needed!).
+  (def- huff-pack-enc32 ((bls str) (cs str) (s i64) (dst !i32-vec)) -> i32-vec
     (if (fx< s 0) dst
-      (let* ((bl (huff-bl bls s)) (c (fx+ (i64-vec-ref codes s) 0))
-             (pk (if (fx<= bl 24) (fxor bl (fxshl c 7))
-                   (fx- (fxor bl (fxshl (fxxor (fx- (fxshl 1 bl) 1) c) 7)) 2147483648))))
-        (huff-pack-enc32 codes bls (fx- s 1) (i32-vec-set dst s pk)))))
+      (let* ((bl (huff-bl bls s)) (v (huff-cs-val cs s))
+             (pk (cond
+                   ((fx<= bl 12) (fxor bl (fxshl v 7)))
+                   ((fx<= bl 24) (fxor bl (fxshl (fxxor (fx- (fxshl 1 bl) 1) v) 7)))
+                   (t (fx- (fxor bl (fxshl v 7)) 2147483648)))))
+        (huff-pack-enc32 bls cs (fx- s 1) (i32-vec-set dst s pk)))))
 
   ;; Populate the 520-node binary decode trie in place: internal nodes in 0..255, leaf nodes in 256..512 (zero COW).
   (def- huff-trie-build ((codes &i64-vec) (bls str) (left !i64-vec) (right !i64-vec) (syms !i64-vec)
@@ -159,7 +166,7 @@
             (huff-trie-build codes bls (i64-vec-make 520 -1) (i64-vec-make 520 -1) (i64-vec-make 520 -1)
               0 0 (fx+ (i64-vec-ref codes 0) 0) (fx- (huff-bl bls 0) 1) 1 256)
         (HuffTab codes (huff-fill-lens-vec bls 0 (vec-make 257 0)) left right syms
-          (huff-build-lut codes bls) (huff-pack-enc32 codes bls 255 (i32-vec-make 256 0))))))
+          (huff-build-lut codes bls) (huff-pack-enc32 bls (huff-code-str) 255 (i32-vec-make 256 0))))))
 
   ;; Flush remaining 0..31 trailing bits at EOF with RFC 7541 all-1s EOS padding into !strbuf (pure fixnum, 0 boxing).
   (def- huff-encode-tail ((sb !strbuf) (acc i64) (nbits i64)) -> str
@@ -270,11 +277,46 @@
            ((or (fx< (i64-vec-len codes) 256) (fx< (len lens) 256)) "")
            (t (huff-encode-loop s 0 n codes lens 0 0 (strbuf-new n))))))))
 
-  ;; Encode s using RFC 7541 Appendix B Huffman coding (builds 1 KiB enc32 only; skips trie and 5269-entry LUT).
+  ;; Push big-endian top 32 bits of (a1 >> rem) into sb (single Wasm32 emission site for huff-encode-direct).
+  (def- huff-push-be32! ((sb !strbuf) (w i64)) -> !strbuf
+    (strbuf-push-u32! sb (huff-u64-fx (u64-shr (u64-bswap (u64+ w 0)) 32) 4294967295)))
+
+  ;; Flush 32 bits via huff-push-be32! when nb1 >= 32 and continue huff-encode-direct.
+  (defmacro huff-dir-go! (sb s ni bls cs a1 nb1)
+    `(if (fx>= ,nb1 32)
+       (let ((rem# (fx- ,nb1 32)))
+         (huff-encode-direct (huff-push-be32! ,sb (huff-u64-fx (u64-shr ,a1 rem#) 4294967295))
+           ,s ,ni ,bls ,cs (huff-u64-fx ,a1 2147483647) rem#))
+       (huff-encode-direct ,sb ,s ,ni ,bls ,cs (huff-u64-fx ,a1 2147483647) ,nb1)))
+
+  ;; Zero-table-allocation one-shot RFC 7541 encoder directly over static bls + huff-code-str (0 table allocs!).
+  (def- huff-encode-direct ((sb !strbuf) (s str) (i i64) (bls str) (cs str) (acc i64) (nbits i64)) -> str
+    (let ((n (len s)))
+      (if (fx>= i n)
+        (huff-encode-tail sb acc nbits)
+        (let* ((w4 (if (fx<= (fx+ i 4) n) (bytes-u32-at s i) -1))
+               (b0 (if (fx>= w4 0) (fxand w4 255) (byte s i)))
+               (l0 (huff-bl bls b0)))
+          (if (and (fx>= w4 0) (fx<= l0 12))
+            (let* ((b1 (fxand (fxshr w4 8) 255)) (b2 (fxand (fxshr w4 16) 255)) (b3 (fxshr w4 24))
+                   (l1 (huff-bl bls b1)) (l2 (huff-bl bls b2)) (l3 (huff-bl bls b3))
+                   (nb4 (fx+ nbits (fx+ (fx+ l0 l1) (fx+ l2 l3)))))
+              (if (and (fx<= l1 12) (fx<= l2 12) (fx<= l3 12) (fx<= nb4 63))
+                (let* ((p01 (fxor (fxshl (huff-cs-val cs b0) l1) (huff-cs-val cs b1)))
+                       (p23 (fxor (fxshl (huff-cs-val cs b2) l3) (huff-cs-val cs b3)))
+                       (a1 (u64-or (u64-shl (u64-or (u64-shl acc (fx+ l0 l1)) p01) (fx+ l2 l3)) p23)))
+                  (huff-dir-go! sb s (fx+ i 4) bls cs a1 nb4))
+                (huff-dir-go! sb s (fx+ i 1) bls cs (u64-or (u64-shl acc l0) (huff-cs-val cs b0)) (fx+ nbits l0))))
+            (let* ((v0 (huff-cs-val cs b0))
+                   (c0 (if (fx<= l0 12) v0 (fxxor (fx- (fxshl 1 l0) 1) v0))))
+              (huff-dir-go! sb s (fx+ i 1) bls cs (u64-or (u64-shl acc l0) c0) (fx+ nbits l0))))))))
+
+  ;; Encode s using RFC 7541 Appendix B Huffman coding: zero-table direct encoder for < 512 B, 1 KiB enc32 above.
   (def acr-huff-encode ((s str)) -> str
-    (let* ((bls (huff-bitlens-str))
-           (codes (huff-build-codes bls)))
-      (huff-encode-4 (strbuf-new (len s)) s 0 (huff-pack-enc32 codes bls 255 (i32-vec-make 256 0)) 0 0)))
+    (let ((n (len s)) (bls (huff-bitlens-str)) (cs (huff-code-str)))
+      (if (fx< n 512)
+        (huff-encode-direct (strbuf-new n) s 0 bls cs 0 0)
+        (huff-encode-4 (strbuf-new n) s 0 (huff-pack-enc32 bls cs 255 (i32-vec-make 256 0)) 0 0))))
 
   ;; O(1) 2-comparison 1-load 3-band LUT decode for all 172 >=13-bit RFC 7541 symbols directly from top 30 bits of w0!
   ;; Returns packed sym | (bitlen << 8) for valid byte symbols 0..255, or -1 on EOS (0x3fffffff) / out-of-range.
@@ -295,9 +337,17 @@
     (if (or (fx>= pos end) (fx< sh 0)) acc
       (huff-load-tail-u40 s (fx+ pos 1) end (fx- sh 8) (fxor acc (fxshl (byte s pos) sh)))))
 
-  ;; Zero-allocation canonical lookup for RFC 7541 symbols from top 30 bits c30 (returns sym | (bl << 8), or -1 on EOS).
-  (def- huff-canon-long ((c30 i64) (cnts str) (ss str) (i i64) (n i64) (fc i64) (base i64)) -> i64
-    (if (fx>= i n) -1
+  ;; O(1) canonical lookup for all 74 length-5..8 symbols directly from top 8 bits c8 < 254 (returns sym | (bl << 8)).
+  (def- huff-canon-c8 ((c8 i64) (ss str)) -> i64
+    (cond
+      ((fx< c8 80) (fxor (byte ss (fxshr c8 3)) 1280))
+      ((fx< c8 184) (fxor (byte ss (fx- (fxshr c8 2) 10)) 1536))
+      ((fx< c8 248) (fxor (byte ss (fx- (fxshr c8 1) 56)) 1792))
+      (t (fxor (byte ss (fx- c8 180)) 2048))))
+
+  ;; Zero-allocation canonical lookup for RFC 7541 symbols with bl>=10 from top 30 bits c30 (-1 on EOS).
+  (def- huff-canon-long ((c30 i64) (cnts str) (ss str) (i i64) (fc i64) (base i64)) -> i64
+    (if (fx>= i 26) -1
       (let* ((cnt (fx- (byte cnts i) 32)) (ec (fx+ fc cnt)) (sh (fx- 25 i)))
         (if (fx< c30 (fxshl ec sh))
           (let* ((idx (fx+ base (fx- (fxshr c30 sh) fc)))
@@ -305,11 +355,36 @@
                         (let ((ls (huff-long-syms)) (p (fxshl (fx- idx 84) 1)))
                           (fxor (fxshl (fx- (byte ls p) 64) 4) (fx- (byte ls (fx+ p 1)) 64))))))
             (fxor sym (fxshl (fx+ i 5) 8)))
-          (huff-canon-long c30 cnts ss (fx+ i 1) n (fxshl ec 1) (fx+ base cnt))))))
+          (huff-canon-long c30 cnts ss (fx+ i 1) (fxshl ec 1) (fx+ base cnt))))))
+
+  ;; Decode one canonical RFC 7541 symbol from top 30 bits c30 (O(1) for bl=5..8, loop only for bl>=10; -1 on EOS).
+  (def- huff-canon-sym ((c30 i64)) -> i64
+    (let ((c8 (fxshr c30 22)) (ss (huff-short-syms)))
+      (if (fx< c8 254) (huff-canon-c8 c8 ss) (huff-canon-long c30 (huff-len-counts) ss 5 1016 74))))
+
+  ;; Zero-table 2-symbol/u64-load canonical decoder for one-shot < 1024 B strings (0 LUT alloc, compact Wasm32!).
+  (def- huff-decode-canon2 ((sb !strbuf) (ss str) (s str) (pboff i64) (safe-end i64) (end-lim i64)) -> (res/Result str str)
+    (let ((pos (fxshr pboff 3)))
+      (if (fx> (fx+ pos 8) safe-end)
+        (let ((rem (fx- (fxshr end-lim 29) (strbuf-len sb))))
+          (huff-decode-lut-tail sb s pboff (fxor (fxand end-lim 536870911) (fxshl rem 29)) nil))
+        (let* ((w0 (u64-shl (u64-bswap (bytes-u64-at s pos)) (fxand pboff 7)))
+               (c0 (huff-u64-fx (u64-shr w0 56) 255)))
+          (if (fx>= c0 254)
+            (let ((el (huff-canon-sym (huff-u64-fx (u64-shr w0 34) 1073741823))))
+              (if (fx< el 0) (res/Err "huff: unexpected EOS symbol")
+                (huff-decode-canon2 (strbuf-push-byte! sb (fxand el 255)) ss s (fx+ pboff (fxshr el 8)) safe-end end-lim)))
+            (let* ((e0 (huff-canon-c8 c0 ss)) (l0 (fxshr e0 8))
+                   (w1 (u64-shl w0 l0)) (c1 (huff-u64-fx (u64-shr w1 56) 255)))
+              (if (fx< c1 254)
+                (let ((e1 (huff-canon-c8 c1 ss)))
+                  (huff-decode-canon2 (strbuf-push-u16! sb (fxor (fxand e0 255) (fxshl (fxand e1 255) 8))) ss s
+                    (fx+ pboff (fx+ l0 (fxshr e1 8))) safe-end end-lim))
+                (huff-decode-canon2 (strbuf-push-byte! sb (fxand e0 255)) ss s (fx+ pboff l0) safe-end end-lim))))))))
 
   ;; Unified 5-param RFC 7541 tail/budget & zero-setup one-shot decoder:
-  ;; non-empty lut (5269) decodes via 12-bit + 3-band LUT; empty lut (0) decodes canonically with zero table allocation!
-  (def- huff-decode-lut-tail ((sb !strbuf) (s str) (pboff i64) (endrem i64) (lut &i32-vec)) -> (res/Result str str)
+  ;; non-nil lut (5269) decodes via 12-bit + 3-band LUT; nil lut decodes canonically with zero table allocation!
+  (def- huff-decode-lut-tail ((sb !strbuf) (s str) (pboff i64) (endrem i64) (lut (? i32-vec))) -> (res/Result str str)
     (let* ((end (fxand endrem 536870911))
            (rem (fxshr endrem 29))
            (remb (fx- (fxshl end 3) pboff)))
@@ -324,33 +399,36 @@
                 (c30 (huff-u64-fx (u64-shr w0 34) 1073741823)))
            (if (and (fx<= remb 7) (fx= (fxshr c30 (fx- 30 remb)) (fx- (fxshl 1 remb) 1)))
              (huff-finish-ok sb)
-             (let* ((has-lut (fx> (i32-vec-len lut) 0))
-                    (e0 (if has-lut (i32-vec-ref lut (fxshr c30 18)) 0))
-                    (c0 (fxand e0 15))
-                    (res-code
-                      (if (fx= c0 0)
-                        (if (and (fx>= remb 30) (fx= c30 1073741823))
-                          -2
-                          (let ((el (if has-lut
-                                      (huff-decode-long c30 lut)
-                                      (let ((cnts (huff-len-counts)))
-                                        (huff-canon-long c30 cnts (huff-short-syms) 0 (len cnts) 0 0)))))
-                            (cond
-                              ((or (fx< el 0) (fx> (fxshr el 8) remb)) -1)
-                              ((fx< rem 1) -3)
-                              (t (fxor (fxand el 255) (fxor (fxshl (fxshr el 8) 16) 16777216))))))
-                        (let ((two (fx>= e0 0)) (l1 (fxand (fxshr e0 24) 15)))
-                          (cond
-                            ((fx<= c0 remb)
-                             (let ((n0 (if two 2 1)))
-                               (if (fx<= n0 rem)
-                                 (fxor (fxand (fxshr e0 8) 65535) (fxor (fxshl c0 16) (fxshl n0 24)))
-                                 -3)))
-                            ((and two (fx<= l1 remb))
-                             (if (fx>= rem 1)
-                               (fxor (fxand (fxshr e0 8) 255) (fxor (fxshl l1 16) 16777216))
-                               -3))
-                            (t -1))))))
+             (let ((res-code
+                     (if (null lut)
+                       (if (and (fx>= remb 30) (fx= c30 1073741823))
+                         -2
+                         (let ((el (huff-canon-sym c30)))
+                           (cond
+                             ((or (fx< el 0) (fx> (fxshr el 8) remb)) -1)
+                             ((fx< rem 1) -3)
+                             (t (fxor (fxand el 255) (fxor (fxshl (fxshr el 8) 16) 16777216))))))
+                       (let* ((e0 (i32-vec-ref lut (fxshr c30 18))) (c0 (fxand e0 15)))
+                         (if (fx= c0 0)
+                           (if (and (fx>= remb 30) (fx= c30 1073741823))
+                             -2
+                             (let ((el (huff-decode-long c30 lut)))
+                               (cond
+                                 ((or (fx< el 0) (fx> (fxshr el 8) remb)) -1)
+                                 ((fx< rem 1) -3)
+                                 (t (fxor (fxand el 255) (fxor (fxshl (fxshr el 8) 16) 16777216))))))
+                           (let ((two (fx>= e0 0)) (l1 (fxand (fxshr e0 24) 15)))
+                             (cond
+                               ((fx<= c0 remb)
+                                (let ((n0 (if two 2 1)))
+                                  (if (fx<= n0 rem)
+                                    (fxor (fxand (fxshr e0 8) 65535) (fxor (fxshl c0 16) (fxshl n0 24)))
+                                    -3)))
+                               ((and two (fx<= l1 remb))
+                                (if (fx>= rem 1)
+                                  (fxor (fxand (fxshr e0 8) 255) (fxor (fxshl l1 16) 16777216))
+                                  -3))
+                               (t -1))))))))
                (cond
                  ((fx= res-code -1) (res/Err "huff: invalid RFC 7541 padding"))
                  ((fx= res-code -2) (res/Err "huff: unexpected EOS symbol"))
@@ -481,7 +559,9 @@
              (eff-lim (if (fx> limit 67108864) 67108864 limit)))
         (cond
           ((fx< n 1024)
-           (huff-decode-lut-dispatch s 0 n eff-lim (i32-vec-make 0 0)))
+           (let* ((est (fx+ n (fxshr n 1))) (cap (if (fx< est eff-lim) est eff-lim))
+                  (cand (fxshr (fx* eff-lim 5) 3)) (safe0 (if (fx< cand n) cand n)))
+             (huff-decode-canon2 (strbuf-new cap) (huff-short-syms) s 0 safe0 (fxor n (fxshl eff-lim 29)))))
           ((fx<= n 268435455)
            (let* ((bls (huff-bitlens-str)) (codes (huff-build-codes bls)))
              (huff-decode-lut-dispatch s 0 n eff-lim (huff-build-lut codes bls))))

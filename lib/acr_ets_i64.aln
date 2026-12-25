@@ -8,7 +8,9 @@
     EtsI64Table EtsI64Cmd EtsI64Reply
     ets-i64-new ets-i64-new-cap ets-i64-put ets-i64-put-ttl ets-i64-get ets-i64-has ets-i64-del
     ets-i64-ttl ets-i64-incr ets-i64-put-many ets-i64-get-many ets-i64-size ets-i64-expire-now
-    ets-i64-delete-table i64-self-check-stale)
+    ets-i64-delete-table i64-self-check-stale
+    i64-fresh-ref i64-fresh-seed i64-deadline i64-batch-wait i64-late-p i64-expired-with-p i64-fan-refs
+    i64-targets-alive-p i64-mark-dead)
   (import acr_ref :as ref)
   (import acr_ets_core :as core)
   (import acr_ets_wheel :as wh)
@@ -24,16 +26,15 @@
     (let ((_s (self))) (send p msg) t))
 
   ;; Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime).
-  (def- i64-fresh-ref () -> i64 (!io !actors)
-    (let ((r (ref/acr-make-ref)))
-      (if (null r) (sys-time-ns) r)))
+  (def i64-fresh-ref () -> i64 (!io !actors)
+    (let ((r (ref/acr-make-ref))) (if (null r) (sys-time-ns) r)))
 
   ;; Build a 32-key HAMT map whose traversal order exposes the runtime's getrandom HashDoS seed.
   (def- i64-seed-map ((i i64) (m (!map i64 i64))) -> (map i64 i64)
     (if (fx>= i 32) m (i64-seed-map (fx+ i 1) (put m i i))))
 
   ;; Derive an unpredictable non-zero 60-bit per-table HashDoS seed using only !io !actors.
-  (def- i64-fresh-seed () -> i64 (!io !actors)
+  (def i64-fresh-seed () -> i64 (!io !actors)
     (let* ((perm (map-fold (lambda ((acc i64) (k i64) (_v i64)) -> i64
                              (fxand (fx+ (fx* acc 1105712113983612345) (fx+ k 31)) 1152921504606846975))
                            17 (i64-seed-map 0 (make-map))))
@@ -84,42 +85,20 @@
   ;; Timing Helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Milliseconds a request may wait in a shard queue before it is dropped unapplied.
-  (def- i64-timeout-ms () -> i64 10000)
-
-  ;; Absolute deadline for a new request in nanoseconds.
-  (def- i64-deadline () -> i64 !io
-    (fx+ (sys-time-ns) (fx* (i64-timeout-ms) 1000000)))
-
-  ;; Caller wait: request deadline plus a 2 s grace period for replies sent just before expiry.
-  (def- i64-wait-ms () -> i64
-    (fx+ (i64-timeout-ms) 2000))
+  ;; Absolute deadline for a new request in nanoseconds (10 s timeout).
+  (def i64-deadline () -> i64 !io (fx+ (sys-time-ns) 10000000000))
 
   ;; Remaining wait in milliseconds against deadline plus the 2 s reply grace period.
-  (def- i64-batch-wait ((deadline i64)) -> i64 !io
+  (def i64-batch-wait ((deadline i64)) -> i64 !io
     (let ((left (fx- (fx+ deadline 2000000000) (sys-time-ns))))
       (if (fx<= left 0) 0 (fx+ (fx/ left 1000000) 1))))
 
-  ;; True once a call's absolute deadline has passed. Checked on every reply, not only on a
-  ;; timeout: a caller that was not scheduled in time finds the late reply in its mailbox.
-  (def- i64-late-p ((deadline i64)) -> bool !io
-    (fx<= (i64-batch-wait deadline) 0))
-
-  ;; True when a request deadline has passed (no cached clock).
-  (def- i64-expired-p ((deadline i64)) -> bool !io
-    (and (fx> deadline 0) (fx> (sys-time-ns) deadline)))
+  ;; True once a call's absolute deadline plus grace has passed.
+  (def i64-late-p ((deadline i64)) -> bool !io (fx<= (i64-batch-wait deadline) 0))
 
   ;; Check request deadline reusing cached now-ns (> 0) when already fetched for TTL advancement.
-  (def- i64-expired-with-p ((deadline i64) (now-ns i64)) -> bool !io
-    (if (fx<= deadline 0)
-      nil
-      (let ((t-ns (if (fx> now-ns 0) now-ns (sys-time-ns))))
-        (fx> t-ns deadline))))
-
-  ;; Overflow-safe absolute expiration tick (now-ms + ttl-ms, clamped to ets-fx-max).
-  (def- i64-calc-exp ((now-ms i64) (ttl-ms i64)) -> i64
-    (let ((mx (core/ets-fx-max)))
-      (if (fx> ttl-ms (fx- mx now-ms)) mx (fx+ now-ms ttl-ms))))
+  (def i64-expired-with-p ((deadline i64) (now-ns i64)) -> bool !io
+    (if (fx<= deadline 0) nil (fx> (if (fx> now-ns 0) now-ns (sys-time-ns)) deadline)))
 
   ;; ---------------------------------------------------------------------------
   ;; Packed i64->i64 Dual-Arena Shard Engine (Fast Mode + TTL Mode + Auto-Shrink)
@@ -155,12 +134,12 @@
   (def- i64-shard-loop-fast ((tab !i64-vec)) -> sym (!io !actors)
     (recv-match
       ((EtsI64CmdGet key from ref dl)
-       (if (i64-expired-p dl) nil
+       (if (i64-expired-with-p dl 0) nil
          (i64-reply from (EtsI64ReplyVal ref (core/i64t-get tab key))))
        (i64-shard-loop-fast tab))
       ((EtsI64CmdPut key val from ref dl)
        (cond
-         ((i64-expired-p dl) (i64-shard-loop-fast tab))
+         ((i64-expired-with-p dl 0) (i64-shard-loop-fast tab))
          ((not (i64-can-insert-p tab key))
           (i64-reply from (EtsI64ReplyErr ref 'capacity))
           (i64-shard-loop-fast tab))
@@ -168,17 +147,17 @@
           (i64-reply from (EtsI64ReplyOk ref))
           (i64-shard-loop-fast (core/i64t-put tab key val)))))
       ((EtsI64CmdHas key from ref dl)
-       (if (i64-expired-p dl) nil
+       (if (i64-expired-with-p dl 0) nil
          (i64-reply from (EtsI64ReplyBool ref (core/i64t-has tab key))))
        (i64-shard-loop-fast tab))
       ((EtsI64CmdDel key from ref dl)
-       (if (i64-expired-p dl)
+       (if (i64-expired-with-p dl 0)
          (i64-shard-loop-fast tab)
          (progn
            (i64-reply from (EtsI64ReplyOk ref))
            (i64-shard-loop-fast (core/i64t-del tab key)))))
       ((EtsI64CmdIncr key delta from ref dl)
-       (if (i64-expired-p dl)
+       (if (i64-expired-with-p dl 0)
          (i64-shard-loop-fast tab)
          (let* ((slot (core/i64t-find-slot tab key))
                 (cur (cond ((fx>= slot 0) (core/i64t-val-at tab slot))
@@ -202,27 +181,27 @@
               (i64-reply from (EtsI64ReplyInt ref nxt))
               (i64-shard-loop-fast (core/i64t-put tab key nxt)))))))
       ((EtsI64CmdPutMany ks vs from ref dl)
-       (if (i64-expired-p dl)
+       (if (i64-expired-with-p dl 0)
          (i64-shard-loop-fast tab)
          (i64-fast-put-many tab ks vs (i64-vec-len ks) from ref)))
       ((EtsI64CmdGetMany ks from ref dl)
-       (if (i64-expired-p dl)
+       (if (i64-expired-with-p dl 0)
          nil
          (i64-send-get-many tab ks (i64-vec-len ks) from ref))
        (i64-shard-loop-fast tab))
       ((EtsI64CmdSize from ref dl)
-       (if (i64-expired-p dl) nil (i64-reply from (EtsI64ReplyInt ref (core/i64t-size tab))))
+       (if (i64-expired-with-p dl 0) nil (i64-reply from (EtsI64ReplyInt ref (core/i64t-size tab))))
        (i64-shard-loop-fast tab))
       ((EtsI64CmdTtl key from ref dl)
-       (if (i64-expired-p dl) nil
+       (if (i64-expired-with-p dl 0) nil
          (i64-reply from (EtsI64ReplyInt ref (if (core/i64t-has tab key) -1 -2))))
        (i64-shard-loop-fast tab))
       ((EtsI64CmdExpireNow from ref dl)
-       (if (i64-expired-p dl) nil (i64-reply from (EtsI64ReplyInt ref 0)))
+       (if (i64-expired-with-p dl 0) nil (i64-reply from (EtsI64ReplyInt ref 0)))
        (i64-shard-loop-fast tab))
       ((EtsI64CmdPutTtl key val ttl-ms from ref dl)
         (cond
-          ((i64-expired-p dl) (i64-shard-loop-fast tab))
+          ((i64-expired-with-p dl 0) (i64-shard-loop-fast tab))
           ((fx<= ttl-ms 0)
            (progn
              (i64-reply from (EtsI64ReplyOk ref))
@@ -231,7 +210,7 @@
            (let* ((nms (fx/ (sys-time-ns) 1000000))
                   (tcap (core/i64t-cap tab)))
              (i64-ttl-put tab (i32-vec-make tcap -1) (wh/wheel-new nms 16)
-               key val t (i64-calc-exp nms ttl-ms) from ref)))))
+               key val t (core/ets-calc-exp nms ttl-ms) from ref)))))
       ((EtsI64CmdStop) 'stopped)
       (_ (i64-shard-loop-fast tab))))
 
@@ -379,7 +358,7 @@
        (progn
          (i64-reply from (EtsI64ReplyOk ref))
          (i64-shard-loop-ttl tab tn w)))
-      ((and (fx= i 0) (not (and (i64-vec-all-fixnum-p ks 0 n) (i64-vec-all-fixnum-p vs 0 n))))
+      ((and (fx= i 0) (not (and (core/i64-vec-fixnum-p ks n) (core/i64-vec-fixnum-p vs n))))
        (progn
          (i64-reply from (EtsI64ReplyErr ref 'range))
          (i64-shard-loop-ttl tab tn w)))
@@ -440,7 +419,7 @@
                   ((w1 !i64-vec) (wh/wheel-advance w nms))
                   (wcur (wh/wheel-cur w1))
                   (eff-ms (if (fx< nms wcur) wcur nms)))
-             (i64-ttl-put tab tn w1 key val t (i64-calc-exp eff-ms ttl-ms) from ref)))))
+             (i64-ttl-put tab tn w1 key val t (core/ets-calc-exp eff-ms ttl-ms) from ref)))))
       ((EtsI64CmdGet key from ref dl)
        (if (i64-expired-with-p dl now-ns) nil
          (i64-reply from (EtsI64ReplyVal ref (core/i64t-get tab key))))
@@ -528,31 +507,21 @@
     (vec-ref (etsi64table-shards tbl)
       (core/ets-shard-idx-i64-seeded key (etsi64table-n-shards tbl) (etsi64table-seed tbl))))
 
-  ;; Clamp one liveness-probe receive slice against remaining deadline ms.
-  (def- i64-slice-ms ((rem i64) (slice i64)) -> i64
-    (cond ((fx<= rem 0) 0) ((fx< rem slice) rem) (t slice)))
-
-  ;; Wait for the next reply of a table-wide call after receiving one: the rem ms left until
-  ;; the call's absolute deadline, at most one slice, so replies that trickle in cannot extend the
-  ;; call. Zero stays zero, so the mailbox pass for a dead shard's last replies never waits.
-  (def- i64-next-wait ((wait-ms i64) (slice i64) (rem i64)) -> i64
-    (if (fx<= wait-ms 0) 0 (i64-slice-ms rem slice)))
-
   ;; Await any EtsI64Reply matching ref from sh, discarding stale replies and fast-failing if sh exits.
   (def- i64-await-reply ((sh (pid EtsI64Cmd)) (ref i64) (dl i64) (slice i64) (wait-ms i64)) -> (? EtsI64Reply) (!io !actors)
     (recv-match
       ((EtsI64ReplyOk r2)
-       (if (fx= r2 ref) (EtsI64ReplyOk r2) (i64-await-reply sh ref dl slice (i64-slice-ms (i64-batch-wait dl) slice))))
+       (if (fx= r2 ref) (EtsI64ReplyOk r2) (i64-await-reply sh ref dl slice (core/ets-slice-ms (i64-batch-wait dl) slice))))
       ((EtsI64ReplyVal r2 val)
-       (if (fx= r2 ref) (EtsI64ReplyVal r2 val) (i64-await-reply sh ref dl slice (i64-slice-ms (i64-batch-wait dl) slice))))
+       (if (fx= r2 ref) (EtsI64ReplyVal r2 val) (i64-await-reply sh ref dl slice (core/ets-slice-ms (i64-batch-wait dl) slice))))
       ((EtsI64ReplyBool r2 flag)
-       (if (fx= r2 ref) (EtsI64ReplyBool r2 flag) (i64-await-reply sh ref dl slice (i64-slice-ms (i64-batch-wait dl) slice))))
+       (if (fx= r2 ref) (EtsI64ReplyBool r2 flag) (i64-await-reply sh ref dl slice (core/ets-slice-ms (i64-batch-wait dl) slice))))
       ((EtsI64ReplyInt r2 num)
-       (if (fx= r2 ref) (EtsI64ReplyInt r2 num) (i64-await-reply sh ref dl slice (i64-slice-ms (i64-batch-wait dl) slice))))
+       (if (fx= r2 ref) (EtsI64ReplyInt r2 num) (i64-await-reply sh ref dl slice (core/ets-slice-ms (i64-batch-wait dl) slice))))
       ((EtsI64ReplyMany r2 fks fvs)
-       (if (fx= r2 ref) (EtsI64ReplyMany r2 fks fvs) (i64-await-reply sh ref dl slice (i64-slice-ms (i64-batch-wait dl) slice))))
+       (if (fx= r2 ref) (EtsI64ReplyMany r2 fks fvs) (i64-await-reply sh ref dl slice (core/ets-slice-ms (i64-batch-wait dl) slice))))
       ((EtsI64ReplyErr r2 err)
-       (if (fx= r2 ref) (EtsI64ReplyErr r2 err) (i64-await-reply sh ref dl slice (i64-slice-ms (i64-batch-wait dl) slice))))
+       (if (fx= r2 ref) (EtsI64ReplyErr r2 err) (i64-await-reply sh ref dl slice (core/ets-slice-ms (i64-batch-wait dl) slice))))
       ((:after wait-ms)
        (if (fx<= slice 0) nil
          (let ((rem (i64-batch-wait dl)))
@@ -560,7 +529,7 @@
              ((fx<= rem 0) nil)
              ((__acr_rt_pid_alive sh)
               (let ((ns (core/ets-next-slice slice)))
-                (i64-await-reply sh ref dl ns (i64-slice-ms rem ns))))
+                (i64-await-reply sh ref dl ns (core/ets-slice-ms rem ns))))
              (t (i64-await-reply sh ref dl 0 0))))))))
 
   ;; Send one shard RPC for key and await the matching EtsI64Reply (nil on dead shard or timeout).
@@ -610,13 +579,6 @@
   (def ets-i64-incr ((tbl EtsI64Table) (key i64) (delta i64)) -> (? i64) (!io !actors)
     (i64-reply-int (i64-rpc! tbl key me ref dl (EtsI64CmdIncr key delta me ref dl))))
 
-  ;; True iff every lane in v[i..n) is a 61-bit fixnum (rejects wide 64-bit BigInt lanes uniformly without raising).
-  (def- i64-vec-all-fixnum-p ((v i64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((fixnump (i64-vec-ref v i)) (i64-vec-all-fixnum-p v (fx+ i 1) n))
-      (t nil)))
-
   ;; Fused single-pass shard assignment + per-shard tally (ns > 1; inline keyed splitmix61+fastrange60, __pwf!).
   (def- i64-assign-tally ((sids !i32-vec) (cnts !i32-vec) (ks i64-vec) (i i64) (n i64)
                            (ns i64) (seed i64)) -> (values i32-vec i32-vec)
@@ -653,8 +615,7 @@
           (i32-vec-set cur s (fx+ p 1)) sids ks (fx+ i 1) n))))
 
   ;; True when every shard that owes a reply is alive, checked before a fan-out sends anything.
-  (def- i64-targets-alive-p ((sv (vec (pid EtsI64Cmd))) (owed &i32-vec) (i i64)) -> bool
-    !actors
+  (def (i64-targets-alive-p m) ((sv (vec (pid m))) (owed &i32-vec) (i i64)) -> bool !actors
     (cond
       ((fx>= i (vec-len sv)) t)
       ((or (fx= (i32-vec-ref owed i) 0) (__acr_rt_pid_alive (vec-ref sv i)))
@@ -662,7 +623,7 @@
       (t nil)))
 
   ;; Negate the reply count of every shard that still owes a reply but has exited.
-  (def- i64-mark-dead ((sv (vec (pid EtsI64Cmd))) (owed !i32-vec) (i i64)) -> !i32-vec !actors
+  (def (i64-mark-dead m) ((sv (vec (pid m))) (owed !i32-vec) (i i64)) -> !i32-vec !actors
     (if (fx>= i (vec-len sv))
       owed
       (let ((c (i32-vec-ref owed i)))
@@ -691,7 +652,7 @@
            (if (or (fx< i 0) (not (fx= want 2)) (fx<= rem 0))
              (i64-got sv refs dl owed left want slice wait-ms kcs vcs tot i 2 0)
              (i64-gather sv refs dl (core/ets-fan-hit owed i) (fx- left 1) want slice
-               (i64-next-wait wait-ms slice rem) (cons ks kcs) (cons vs vcs)
+               (core/ets-next-wait wait-ms slice rem) (cons ks kcs) (cons vs vcs)
                (fx+ tot (i64-vec-len ks))))))
         ((EtsI64ReplyOk r)
          (let ((i (core/ets-fan-idx owed refs r)))
@@ -718,7 +679,7 @@
                  (want i64) (slice i64) (wait-ms i64) (kcs (list i64-vec))
                  (vcs (list i64-vec)) (tot i64) (i i64) (kind i64) (v i64))
     -> (? EtsI64Got) (!io !actors)
-    (let* ((rem (i64-batch-wait dl)) (wait (i64-next-wait wait-ms slice rem))
+    (let* ((rem (i64-batch-wait dl)) (wait (core/ets-next-wait wait-ms slice rem))
            (want1 (if (fx<= rem 0) -1 want)))
       (if (fx< i 0)
         (i64-gather sv refs dl owed left want1 slice wait kcs vcs tot)
@@ -736,13 +697,13 @@
         ((fx<= rem 0) nil)
         ((fx> lost 0)
          (i64-gather sv refs dl (core/ets-fan-forget owed 0) (fx- left lost) -1 slice
-           (i64-slice-ms rem slice) nil nil 0))
+           (core/ets-slice-ms rem slice) nil nil 0))
         (t
          (let* (((owed1 !i32-vec) (i64-mark-dead sv owed 0))
                 (dead (fx> (core/ets-fan-lost owed1 0 0) 0))
                 (next (core/ets-next-slice slice)))
            (i64-gather sv refs dl owed1 left want next
-             (if dead 0 (i64-slice-ms rem next)) kcs vcs tot))))))
+             (if dead 0 (core/ets-slice-ms rem next)) kcs vcs tot))))))
 
   ;; Number of <= 65536-lane commands (staying under ACR message caps) covering each shard's
   ;; [offs[i], offs[i + 1]) range.
@@ -804,9 +765,8 @@
              (let ((r# (i64-await-reply sh# ,ref ,dl 25 25))) (if (i64-late-p ,dl) nil r#))
              nil)))))
 
-  ;; Give every shard that owes a reply a fresh process-unique ref (see ets-fan-idx). Refs from
-  ;; the ACR runtime already increase; the stock clock fallback may repeat.
-  (def- i64-fan-refs ((owed &i32-vec) (refs !i64-vec) (i i64) (prev i64)) -> !i64-vec
+  ;; Give every shard that owes a reply a fresh process-unique ref (see ets-fan-idx).
+  (def i64-fan-refs ((owed &i32-vec) (refs !i64-vec) (i i64) (prev i64)) -> !i64-vec
     (!io !actors)
     (cond
       ((fx>= i (i32-vec-len owed)) refs)
@@ -846,7 +806,7 @@
       (cond
         ((not (fx= n (i64-vec-len vals))) nil)
         ((fx= n 0) t)
-        ((or (not (i64-vec-all-fixnum-p keys 0 n)) (not (i64-vec-all-fixnum-p vals 0 n))) nil)
+        ((or (not (core/i64-vec-fixnum-p keys n)) (not (core/i64-vec-fixnum-p vals n))) nil)
         ((and (fx= ns 1) (fx<= n 65536))
          (i64-reply-ok? (i64-rpc-one! tbl me ref dl (EtsI64CmdPutMany keys vals me ref dl))))
         (t
@@ -863,19 +823,9 @@
                          (vec-sub offs 0 ns) sids keys vals 0 n)
                    (i64-fan-lanes tbl offs 0 (EtsI64FanPut pks pvs offs))))))))))))
 
-  ;; Copy all lanes of src into dst starting at off (dst param 0 for __pwf, 4x unrolled high-offset-first BCE).
+  ;; Copy all lanes of src into dst starting at off (canonical counted loop: SIMD-vectorized on x86-64, compact Wasm32).
   (def- i64-blit ((dst !i64-vec) (src i64-vec) (i i64) (n i64) (off i64)) -> !i64-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
-              (v3 (fx+ (i64-vec-ref src i3) 0)) (v2 (fx+ (i64-vec-ref src i2) 0))
-              (v1 (fx+ (i64-vec-ref src i1) 0)) (v0 (fx+ (i64-vec-ref src i) 0))
-              ((d1 !i64-vec) (i64-vec-set dst (fx+ off i3) v3))
-              ((d2 !i64-vec) (i64-vec-set d1 (fx+ off i2) v2))
-              ((d3 !i64-vec) (i64-vec-set d2 (fx+ off i1) v1)))
-         (i64-blit (i64-vec-set d3 (fx+ off i) v0) src (fx+ i 4) n off)))
-      ((fx< i n) (i64-blit (i64-vec-set dst (fx+ off i) (fx+ (i64-vec-ref src i) 0)) src (fx+ i 1) n off))
-      (t dst)))
+    (if (fx>= i n) dst (i64-blit (i64-vec-set dst (fx+ off i) (fx+ (i64-vec-ref src i) 0)) src (fx+ i 1) n off)))
 
   ;; Concatenate a list of packed i64-vec chunks into one flat i64-vec.
   (def- i64-concat-chunks ((chunks (list i64-vec)) (dst !i64-vec) (off i64)) -> i64-vec
@@ -900,7 +850,7 @@
     (let ((n (i64-vec-len keys)) (ns (etsi64table-n-shards tbl)))
       (cond
         ((fx= n 0) (cons (i64-vec-make 0 0) (i64-vec-make 0 0)))
-        ((not (i64-vec-all-fixnum-p keys 0 n)) nil)
+        ((not (core/i64-vec-fixnum-p keys n)) nil)
         ((and (fx= ns 1) (fx<= n 65536))
          (let ((rep (i64-rpc-one! tbl me ref dl (EtsI64CmdGetMany keys me ref dl))))
            (if (null rep) nil (match rep ((EtsI64ReplyMany _ fks fvs) (cons fks fvs)) (_ nil)))))

@@ -282,23 +282,11 @@
   (def orset-new () -> ORSet
     (make-orset (map) (map) (map)))
 
-  ;; Format a collision-free length-prefixed dot tag "(replica, seq)" in a single !strbuf (zero-div 0..999 fast path!).
+  ;; Format a collision-free length-prefixed dot tag "(replica, seq)" in a single !strbuf (reuses sb-enc-uint!).
   (def- make-dot ((replica str) (seq i64)) -> str
     (let* ((rlen (len replica))
-           ((sb !strbuf) (strbuf-new (fx+ rlen 24)))
-           ((sb1 !strbuf) (sb-enc-uint-delim! sb rlen 58))
-           ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb1 replica) 58)))
-      (strbuf-to-str
-        (cond
-          ((and (fx>= seq 0) (fx< seq 10)) (strbuf-push-byte! sb2 (fx+ 48 seq)))
-          ((and (fx>= seq 10) (fx< seq 100))
-           (let* ((q (fxshr (fx* seq 52429) 19)) (r (fx- seq (fx* q 10))))
-             (strbuf-push-u16! sb2 (fxor (fx+ 48 q) (fxshl (fx+ 48 r) 8)))))
-          ((and (fx>= seq 100) (fx< seq 1000))
-           (let* ((h (fxshr (fx* seq 41944) 22)) (rem (fx- seq (fx* h 100)))
-                  (t1 (fxshr (fx* rem 52429) 19)) (u (fx- rem (fx* t1 10))))
-             (strbuf-push-byte! (strbuf-push-u16! sb2 (fxor (fx+ 48 h) (fxshl (fx+ 48 t1) 8))) (fx+ 48 u))))
-          (t (strbuf-push-i64! sb2 seq))))))
+           ((sb0 !strbuf) (sb-enc-uint-delim! (strbuf-new (fx+ rlen 24)) rlen 58)))
+      (strbuf-to-str (sb-enc-uint! (strbuf-push-byte! (strbuf-push-str! sb0 replica) 58) seq))))
 
   ;; Add elem to the OR-Set from replica, minting a fresh (replica, clocks[replica] + 1) dot.
   ;; The decoder guarantees every dot is <= its replica clock, so the minted dot is fresh; a
@@ -663,24 +651,24 @@
   ;; 8. Pure Wire Serialization & Deserialization (Single-!strbuf & Zero-Box)
   ;; ---------------------------------------------------------------------------
 
-  ;; Append a non-negative integer + single delimiter byte directly into !strbuf (zero-div fast paths for 0..999).
-  (def- sb-enc-uint-delim! ((sb !strbuf) (n i64) (delim i64)) -> !strbuf
+  ;; Append a non-negative integer directly into !strbuf (zero-div fast paths for 0..999; shared by make-dot & wire enc).
+  (def- sb-enc-uint! ((sb !strbuf) (n i64)) -> !strbuf
     (cond
-      ((and (fx>= n 0) (fx< n 10))
-       (strbuf-push-u16! sb (fxor (fx+ 48 n) (fxshl delim 8))))
+      ((and (fx>= n 0) (fx< n 10)) (strbuf-push-byte! sb (fx+ 48 n)))
       ((and (fx>= n 10) (fx< n 100))
-       (let* ((q (fxshr (fx* n 52429) 19))
-              (r (fx- n (fx* q 10))))
-         (strbuf-push-byte! (strbuf-push-u16! sb (fxor (fx+ 48 q) (fxshl (fx+ 48 r) 8))) delim)))
+       (let* ((q (fxshr (fx* n 52429) 19)) (r (fx- n (fx* q 10))))
+         (strbuf-push-u16! sb (fxor (fx+ 48 q) (fxshl (fx+ 48 r) 8)))))
       ((and (fx>= n 100) (fx< n 1000))
-       (let* ((h (fxshr (fx* n 41944) 22))
-              (rem (fx- n (fx* h 100)))
-              (t1 (fxshr (fx* rem 52429) 19))
-              (u (fx- rem (fx* t1 10))))
-         (strbuf-push-u32! sb (fxor (fx+ 48 h)
-                                (fxor (fxshl (fx+ 48 t1) 8)
-                                  (fxor (fxshl (fx+ 48 u) 16) (fxshl delim 24)))))))
-      (t (strbuf-push-byte! (strbuf-push-i64! sb n) delim))))
+       (let* ((h (fxshr (fx* n 41944) 22)) (rem (fx- n (fx* h 100)))
+              (t1 (fxshr (fx* rem 52429) 19)) (u (fx- rem (fx* t1 10))))
+         (strbuf-push-byte! (strbuf-push-u16! sb (fxor (fx+ 48 h) (fxshl (fx+ 48 t1) 8))) (fx+ 48 u))))
+      (t (strbuf-push-i64! sb n))))
+
+  ;; Append a non-negative integer + single delimiter byte directly into !strbuf (compact, zero-div 0..999!).
+  (def- sb-enc-uint-delim! ((sb !strbuf) (n i64) (delim i64)) -> !strbuf
+    (if (and (fx>= n 0) (fx< n 10))
+      (strbuf-push-u16! sb (fxor (fx+ 48 n) (fxshl delim 8)))
+      (strbuf-push-byte! (sb-enc-uint! sb n) delim)))
 
   ;; Append a length-prefixed string "<len>:<bytes>" directly into !strbuf.
   (def- sb-enc-str! ((sb !strbuf) (s str)) -> !strbuf
@@ -690,36 +678,44 @@
   (def- sb-enc-i64! ((sb !strbuf) (n i64)) -> !strbuf
     (sb-enc-uint-delim! sb n 59))
 
-  ;; Tight multi-digit unsigned decimal loop up to delim (-1 = EOS), zero ndig==0 checks per digit.
-  (def- dec-uint-loop ((s str) (pos i64) (n i64) (delim i64) (acc i64) (ndig i64)) -> (values i64 i64)
+  ;; Tight multi-digit unsigned decimal loop up to delim (-1 = EOS); caller already checked leading-zero & ndig >= 1.
+  (def- dec-uint-loop ((s str) (pos i64) (n i64) (delim i64) (acc i64)) -> (values i64 i64)
     (if (fx>= pos n)
-      (if (and (fx= delim -1) (fx> ndig 0)) (values pos acc) (values -1 0))
+      (if (fx= delim -1) (values pos acc) (values -1 0))
       (let ((b (byte s pos)))
         (cond
-          ((fx= b delim) (if (fx> ndig 0) (values (fx+ pos 1) acc) (values -1 0)))
+          ((fx= b delim) (values (fx+ pos 1) acc))
           ((and (fx>= b 48) (fx<= b 57))
            (let ((d (fx- b 48)))
-             (cond
-               ((and (fx= ndig 1) (fx= acc 0)) (values -1 0))
-               ((or (fx> acc 115292150460684697)
-                    (and (fx= acc 115292150460684697) (fx> d 5)))
-                (values -1 0))
-               (t (dec-uint-loop s (fx+ pos 1) n delim (fx+ (fx* acc 10) d) (fx+ ndig 1))))))
+             (if (or (fx> acc 115292150460684697)
+                     (and (fx= acc 115292150460684697) (fx> d 5)))
+               (values -1 0)
+               (dec-uint-loop s (fx+ pos 1) n delim (fx+ (fx* acc 10) d)))))
           (t (values -1 0))))))
 
-  ;; Parse canonical unsigned decimal digits from pos up to delim (-1 = EOS): unified 1/2-digit entry + dec-uint-loop.
+  ;; Parse canonical unsigned decimal digits from pos up to delim (-1 = EOS): single-read 1/2/3-digit peel + loop.
   (def- dec-uint-until ((s str) (pos i64) (n i64) (delim i64)) -> (values i64 i64)
-    (let ((eos (fx= delim -1)))
-      (cond
-        ((if eos (fx= (fx+ pos 1) n) (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) delim)))
-         (let ((d0 (fx- (byte s pos) 48)))
-           (if (and (fx>= d0 0) (fx<= d0 9)) (values (if eos n (fx+ pos 2)) d0) (values -1 0))))
-        ((if eos (fx= (fx+ pos 2) n) (and (fx< (fx+ pos 2) n) (fx= (byte s (fx+ pos 2)) delim)))
-         (let ((d0 (fx- (byte s pos) 48)) (d1 (fx- (byte s (fx+ pos 1)) 48)))
-           (if (and (fx>= d0 1) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
-             (values (if eos n (fx+ pos 3)) (fx+ (fx* d0 10) d1))
-             (values -1 0))))
-        (t (dec-uint-loop s pos n delim 0 0)))))
+    (if (fx>= pos n)
+      (values -1 0)
+      (let ((d0 (fx- (byte s pos) 48))
+            (p1 (fx+ pos 1)))
+        (cond
+          ((or (fx< d0 0) (fx> d0 9)) (values -1 0))
+          ((fx>= p1 n) (if (fx= delim -1) (values p1 d0) (values -1 0)))
+          (t
+           (let ((b1 (byte s p1)))
+             (cond
+               ((fx= b1 delim) (values (fx+ p1 1) d0))
+               ((or (fx= d0 0) (fx< b1 48) (fx> b1 57)) (values -1 0))
+               (t
+                (let ((a2 (fx+ (fx* d0 10) (fx- b1 48))) (p2 (fx+ p1 1)))
+                  (if (fx>= p2 n)
+                    (if (fx= delim -1) (values p2 a2) (values -1 0))
+                    (let ((b2 (byte s p2)))
+                      (cond
+                        ((fx= b2 delim) (values (fx+ p2 1) a2))
+                        ((or (fx< b2 48) (fx> b2 57)) (values -1 0))
+                        (t (dec-uint-loop s (fx+ p2 1) n delim (fx+ (fx* a2 10) (fx- b2 48))))))))))))))))
 
   ;; Decode a ";"-terminated canonical signed integer in [-cap, cap] starting at pos ("-0" rejected); next-pos -1 on err.
   (def- dec-i64 ((s str) (pos i64) (n i64)) -> (values i64 i64)
@@ -753,7 +749,7 @@
       (let ((k (car ks)))
         (sb-enc-i64-map-loop! (cdr ks) m (sb-enc-i64! (sb-enc-str! sb k) (get-or m k 0))))))
 
-  ;; Append a deterministic count-prefixed (map str i64) directly into !strbuf (0/1-entry zero-alloc + map-keys already sorted).
+  ;; Append a deterministic count-prefixed (map str i64) directly into !strbuf (0/1-entry zero-alloc + map-keys sorted).
   (def- sb-enc-i64-map! ((sb !strbuf) (m (map str i64))) -> !strbuf
     (let ((cnt (len m)))
       (cond

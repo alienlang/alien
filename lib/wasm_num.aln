@@ -632,9 +632,15 @@
     (if (fx>= a end) sb
       (mem-read-bytes! (strbuf-push-byte! sb (mem-byte (i32-vec-ref mem (fxshr a 2)) a)) mem (fx+ a 1) end)))
 
-  ;; Pushes i32 words mem[w..w1) directly into sb as little-endian bytes (single allocation, unbounded length).
+  ;; Pushes i32 words mem[w..w1) into sb as little-endian bytes (8B/iter u64 + high-offset BCE, single allocation).
   (def- mem-read-words! ((sb !strbuf) (mem i32-vec) (w i64) (w1 i64)) -> !strbuf
-    (if (fx>= w w1) sb (mem-read-words! (strbuf-push-u32! sb (fxand (i32-vec-ref mem w) 4294967295)) mem (fx+ w 1) w1)))
+    (cond
+      ((fx<= (fx+ w 2) w1)
+       (let ((hi (fxand (i32-vec-ref mem (fx+ w 1)) 4294967295))
+             (lo (fxand (i32-vec-ref mem w) 4294967295)))
+         (mem-read-words! (strbuf-push-u64! sb (u64-or lo (u64-shl hi 32))) mem (fx+ w 2) w1)))
+      ((fx< w w1) (strbuf-push-u32! sb (fxand (i32-vec-ref mem w) 4294967295)))
+      (t sb)))
 
   ;; Reads bytes [addr, addr+n) from linear memory: direct bytes-from-tvec when aligned and <= 64 MiB, else single-strbuf.
   (def mem-read-str ((mem i32-vec) (addr i64) (n i64)) -> str
@@ -680,12 +686,27 @@
     (if (fx>= i nw) mem
       (copy-words-canon (i32-vec-set mem (fx+ di i) (i32-vec-ref mem (fx+ si i))) di si (fx+ i 1) nw)))
 
-  ;; Unaligned 4-byte/iter shifted word copy inside !i32-vec (d 4-byte aligned, s%4 = sh in 1..3, di <= si or disjoint).
-  (def- copy-words-shift ((mem !i32-vec) (di i64) (si i64) (bsh i64) (prev i64) (nw i64)) -> !i32-vec
+  ;; Unaligned 8B/4B-per-iter shifted word copy upward inside !i32-vec (d 4-byte aligned, s%4 in 1..3, di <= si or disjoint).
+  (def- copy-words-shift ((mem !i32-vec) (di i64) (si i64) (bsh i64) (rsh i64) (prev i64) (nw i64)) -> !i32-vec
+    (cond
+      ((fx>= nw 2)
+       (let* ((c2 (fxand (i32-vec-ref mem (fx+ si 2)) 4294967295))
+              (c1 (fxand (i32-vec-ref mem (fx+ si 1)) 4294967295))
+              (w0 (fxshr (fxshl (fxor (fxshr prev bsh) (fxshl c1 rsh)) 29) 29))
+              (w1 (fxshr (fxshl (fxor (fxshr c1 bsh) (fxshl c2 rsh)) 29) 29)))
+         (copy-words-shift (i32-vec-set (i32-vec-set mem (fx+ di 1) w1) di w0) (fx+ di 2) (fx+ si 2) bsh rsh c2 (fx- nw 2))))
+      ((fx> nw 0)
+       (let* ((c1 (fxand (i32-vec-ref mem (fx+ si 1)) 4294967295))
+              (w0 (fxshr (fxshl (fxor (fxshr prev bsh) (fxshl c1 rsh)) 29) 29)))
+         (i32-vec-set mem di w0)))
+      (t mem)))
+
+  ;; Unaligned 4B/iter shifted word copy downward for overlapping copy-down ((d+n)%4==0, (s+n)%4 in 1..3, di >= si).
+  (def- copy-words-down-shift ((mem !i32-vec) (di i64) (si i64) (bsh i64) (rsh i64) (hi i64) (nw i64)) -> !i32-vec
     (if (fx<= nw 0) mem
-      (let* ((cur (fxand (i32-vec-ref mem (fx+ si 1)) 4294967295))
-             (w (s32 (fxand (fxor (fxshr prev bsh) (fxshl cur (fx- 32 bsh))) 4294967295))))
-        (copy-words-shift (i32-vec-set mem di w) (fx+ di 1) (fx+ si 1) bsh cur (fx- nw 1)))))
+      (let* ((lo (fxand (i32-vec-ref mem (fx- si 1)) 4294967295))
+             (w (fxshr (fxshl (fxor (fxshr lo bsh) (fxshl hi rsh)) 29) 29)))
+        (copy-words-down-shift (i32-vec-set mem di w) (fx- di 1) (fx- si 1) bsh rsh lo (fx- nw 1)))))
 
   ;; Copies n bytes from s to d upward (SIMD word loop when co-aligned; shifted word loop when d%4==0 & s%4!=0).
   (def copy-up ((mem !i32-vec) (d i64) (s i64) (n i64)) -> !i32-vec
@@ -696,15 +717,15 @@
               ((m1 !i32-vec) (copy-words-canon mem (fxshr d 2) (fxshr s 2) 0 nw)))
          (if (fx= rem 0) m1 (copy-up m1 (fx+ d (fxshl nw 2)) (fx+ s (fxshl nw 2)) rem))))
       ((and (fx>= n 8) (fx= (fxand d 3) 0))
-       (let* ((nw (fxshr (fx- n 4) 2)) (adv (fxshl nw 2)) (si (fxshr s 2))
+       (let* ((nw (fxshr (fx- n 4) 2)) (adv (fxshl nw 2)) (si (fxshr s 2)) (bsh (fxshl (fxand s 3) 3))
               (prev (fxand (i32-vec-ref mem si) 4294967295))
-              ((m1 !i32-vec) (copy-words-shift mem (fxshr d 2) si (fxshl (fxand s 3) 3) prev nw)))
+              ((m1 !i32-vec) (copy-words-shift mem (fxshr d 2) si bsh (fx- 32 bsh) prev nw)))
          (copy-up m1 (fx+ d adv) (fx+ s adv) (fx- n adv))))
       (t (let* ((b (mem-byte (i32-vec-ref mem (fxshr s 2)) s))
                 (l (i32-vec-ref mem (fxshr d 2))))
-           (copy-up (put mem (fxshr d 2) (wr-lane-lo l b (fxand d 3) 1)) (fx+ d 1) (fx+ s 1) (fx- n 1))))))
+           (copy-up (i32-vec-set mem (fxshr d 2) (wr-lane-lo l b (fxand d 3) 1)) (fx+ d 1) (fx+ s 1) (fx- n 1))))))
 
-  ;; Copies n bytes ending before d+n from those before s+n, downward (delegates >=16B non-overlapping copies to fast copy-up!).
+  ;; Copies n bytes ending before d+n from those before s+n, downward (delegates >=16B non-overlap to copy-up, shifted word loop for overlap!).
   (def copy-down ((mem !i32-vec) (d i64) (s i64) (n i64)) -> !i32-vec
     (cond
       ((fx<= n 0) mem)
@@ -712,17 +733,22 @@
        (copy-up mem d s n))
       ((and (fx>= n 16) (fx= (fxand (fx+ d n) 3) 0) (fx= (fxand (fx+ s n) 3) 0))
        (let* ((si (fxshr (fx- (fx+ s n) 16) 2)) (di (fxshr (fx- (fx+ d n) 16) 2))
-              (v0 (i32-vec-ref mem si)) (v1 (i32-vec-ref mem (fx+ si 1)))
-              (v2 (i32-vec-ref mem (fx+ si 2))) (v3 (i32-vec-ref mem (fx+ si 3))))
-         (copy-down (put (put (put (put mem (fx+ di 3) v3) (fx+ di 2) v2) (fx+ di 1) v1) di v0) d s (fx- n 16))))
+              (v3 (i32-vec-ref mem (fx+ si 3))) (v2 (i32-vec-ref mem (fx+ si 2)))
+              (v1 (i32-vec-ref mem (fx+ si 1))) (v0 (i32-vec-ref mem si)))
+         (copy-down (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set mem (fx+ di 3) v3) (fx+ di 2) v2) (fx+ di 1) v1) di v0) d s (fx- n 16))))
       ((and (fx>= n 4) (fx= (fxand (fx+ d n) 3) 0) (fx= (fxand (fx+ s n) 3) 0))
        (let ((v (i32-vec-ref mem (fxshr (fx- (fx+ s n) 4) 2))))
-         (copy-down (put mem (fxshr (fx- (fx+ d n) 4) 2) v) d s (fx- n 4))))
+         (copy-down (i32-vec-set mem (fxshr (fx- (fx+ d n) 4) 2) v) d s (fx- n 4))))
+      ((and (fx>= n 8) (fx= (fxand (fx+ d n) 3) 0))
+       (let* ((nw (fxshr n 2)) (se (fx+ s n)) (si (fxshr se 2)) (bsh (fxshl (fxand se 3) 3))
+              (hi (fxand (i32-vec-ref mem si) 4294967295))
+              ((m1 !i32-vec) (copy-words-down-shift mem (fx- (fxshr (fx+ d n) 2) 1) si bsh (fx- 32 bsh) hi nw)))
+         (copy-down m1 d s (fxand n 3))))
       (t (let* ((sa (fx- (fx+ s n) 1))
                 (da (fx- (fx+ d n) 1))
                 (b (mem-byte (i32-vec-ref mem (fxshr sa 2)) sa))
                 (l (i32-vec-ref mem (fxshr da 2))))
-           (copy-down (put mem (fxshr da 2) (wr-lane-lo l b (fxand da 3) 1)) d s (fx- n 1))))))
+           (copy-down (i32-vec-set mem (fxshr da 2) (wr-lane-lo l b (fxand da 3) 1)) d s (fx- n 1))))))
 
   ;; Canonical counted i32-vec fill loop (unlocks AVX-512/AVX2 SIMD auto-vectorization + __pwf zero-COW!).
   (def- fill-words-canon ((mem !i32-vec) (i i64) (end i64) (w i64)) -> !i32-vec

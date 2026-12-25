@@ -147,18 +147,9 @@
            (let ((lvl (fxshr (fx* (fx- 63 (i64-clz d)) 52) 8)))
              (fxor (fxshl lvl 5) (fxand (fxshr exp (fx* lvl 5)) 31))))))))
 
-  ;; Copy n words from src into dst in place (4x-unrolled, dst param 0 for __pwf, high-offset-first BCE + unboxed wref).
+  ;; Copy n words from src into dst in place (canonical counted loop: SIMD-vectorized on x86-64 and compact on Wasm32!).
   (def- copy-words ((dst !i64-vec) (src &i64-vec) (i i64) (n i64)) -> !i64-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
-              (v3 (wref src i3)) (v2 (wref src i2)) (v1 (wref src i1)) (v0 (wref src i))
-              ((d1 !i64-vec) (i64-vec-set dst i3 v3))
-              ((d2 !i64-vec) (i64-vec-set d1 i2 v2))
-              ((d3 !i64-vec) (i64-vec-set d2 i1 v1)))
-         (copy-words (i64-vec-set d3 i v0) src (fx+ i 4) n)))
-      ((fx< i n) (copy-words (i64-vec-set dst i (wref src i)) src (fx+ i 1) n))
-      (t dst)))
+    (if (fx>= i n) dst (copy-words (i64-vec-set dst i (wref src i)) src (fx+ i 1) n)))
 
   ;; Double the timing-wheel node pool capacity while preserving all live bucket links and indices.
   (def- wheel-grow ((w !i64-vec)) -> !i64-vec
