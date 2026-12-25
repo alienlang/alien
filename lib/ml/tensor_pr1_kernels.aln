@@ -673,185 +673,266 @@
   (def- mm-zero-acc ((acc !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) acc (mm-zero-acc (f64-vec-set acc i 0.0) (fx+ i 1) n)))
 
-  ;; Stores acc[soff..soff+cnt) into !f32-vec dst[doff..doff+cnt) (8-wide AVX-512 / 4-wide AVX2).
+  ;; Stores acc[soff..soff+cnt) into !f32-vec dst[doff..doff+cnt) (4x unrolled f64->f32 narrow).
   (def- mm-store-f32 ((acc &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (dst !f32-vec)) -> !f32-vec
-    (if (fx>= j cnt) dst (mm-store-f32 acc soff doff (fx+ j 1) cnt (f32-vec-set dst (fx+ doff j) (f64-vec-ref acc (fx+ soff j))))))
-
-  ;; Stores acc[soff..soff+cnt) into !f64-vec dst[doff..doff+cnt) (8-wide AVX-512 / 4-wide AVX2).
-  (def- mm-store-f64 ((acc &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= j cnt) dst (mm-store-f64 acc soff doff (fx+ j 1) cnt (f64-vec-set dst (fx+ doff j) (f64-vec-ref acc (fx+ soff j))))))
-
-  ;; Packs one row of B (f32-vec) slice [bo..bo+tc) widened into f64-vec bpan[po..po+tc) (8-wide AVX-512 vcvtps2pd).
-  (def- mm-pack-b-row-f32 ((bpv f32-vec) (bo i64) (po i64) (j i64) (tc i64) (bpan !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) bpan
-      (mm-pack-b-row-f32 bpv bo po (fx+ j 1) tc (f64-vec-set bpan (fx+ po j) (f32-vec-ref bpv (fx+ bo j))))))
-
-  ;; Packs B[k0..k1, j0..j0+tc) from f32-vec bpv widened into contiguous f64-vec panel bpan with stride ld.
-  (def- mm-pack-b-f32 ((bpv f32-vec) (bb i64) (j0 i64) (p i64) (k0 i64) (k1 i64) (n i64) (tc i64) (ld i64)
-                       (bpan !f64-vec)) -> !f64-vec
-    (if (fx>= p k1) bpan
-      (mm-pack-b-f32 bpv bb j0 (fx+ p 1) k0 k1 n tc ld
-                     (mm-pack-b-row-f32 bpv (fx+ bb (fx+ (fx* p n) j0)) (fx* (fx- p k0) ld) 0 tc bpan))))
-
-  ;; Exact 4-row x 2-K-step AVX2 microkernel into statically-disjoint L1 acc[0,256,512,768 + j] (all 8 A scalars hoisted, 4 parallel chains).
-  (def- mm-r4-axpy2 ((bpv &f64-vec) (bk0 i64) (bk1 i64)
-                     (a00 f64) (a01 f64) (a10 f64) (a11 f64) (a20 f64) (a21 f64) (a30 f64) (a31 f64)
-                     (j i64) (tc i64) (acc !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) acc
-      (let* ((b0 (f64-vec-ref bpv (fx+ bk0 j))) (b1 (f64-vec-ref bpv (fx+ bk1 j)))
-             (j1 (fx+ j 256)) (j2 (fx+ j 512)) (j3 (fx+ j 768))
-             (r0 (f64+ (f64+ (f64-vec-ref acc j) (f64* a00 b0)) (f64* a01 b1)))
-             (r1 (f64+ (f64+ (f64-vec-ref acc j1) (f64* a10 b0)) (f64* a11 b1)))
-             (r2 (f64+ (f64+ (f64-vec-ref acc j2) (f64* a20 b0)) (f64* a21 b1)))
-             (r3 (f64+ (f64+ (f64-vec-ref acc j3) (f64* a30 b0)) (f64* a31 b1))))
-        (mm-r4-axpy2 bpv bk0 bk1 a00 a01 a10 a11 a20 a21 a30 a31 (fx+ j 1) tc
-                     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc j r0) j1 r1) j2 r2) j3 r3)))))
-
-  ;; Exact 4-row x 1-K-step odd-K tail into statically-disjoint L1 acc[0,256,512,768 + j].
-  (def- mm-r4-axpy1 ((bpv &f64-vec) (bk i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
-                     (j i64) (tc i64) (acc !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) acc
-      (let* ((bv (f64-vec-ref bpv (fx+ bk j)))
-             (j1 (fx+ j 256)) (j2 (fx+ j 512)) (j3 (fx+ j 768))
-             (r0 (f64+ (f64-vec-ref acc j) (f64* a0 bv))) (r1 (f64+ (f64-vec-ref acc j1) (f64* a1 bv)))
-             (r2 (f64+ (f64-vec-ref acc j2) (f64* a2 bv))) (r3 (f64+ (f64-vec-ref acc j3) (f64* a3 bv))))
-        (mm-r4-axpy1 bpv bk a0 a1 a2 a3 (fx+ j 1) tc
-                     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc j r0) j1 r1) j2 r2) j3 r3)))))
-
-  ;; Exact 1-row x 1-K-step tail for remainder rows (< 4) into acc[0..tc).
-  (def- mm-r1-axpy1 ((bpv &f64-vec) (bk i64) (a0 f64) (j i64) (tc i64) (acc !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) acc
-      (mm-r1-axpy1 bpv bk a0 (fx+ j 1) tc
-                   (f64-vec-set acc j (f64+ (f64-vec-ref acc j) (f64* a0 (f64-vec-ref bpv (fx+ bk j))))))))
-
-  ;; Steps K [p..k) for 4 rows of f64 A against f64 B (stride ld) into acc[0,256,512,768 + j].
-  (def- mm-k4-f64 ((apv f64-vec) (bpv &f64-vec) (a0 i64) (k i64) (bk i64) (p i64) (p1 i64) (ld i64) (tc i64)
-                   (acc !f64-vec)) -> !f64-vec
     (cond
-      ((fx<= (fx+ p 2) p1)
-       (let* ((a1 (fx+ a0 k)) (a2 (fx+ a1 k)) (a3 (fx+ a2 k)))
-         (mm-k4-f64 apv bpv (fx+ a0 2) k (fx+ bk (fxshl ld 1)) (fx+ p 2) p1 ld tc
-                    (mm-r4-axpy2 bpv bk (fx+ bk ld)
-                                 (f64-vec-ref apv a0) (f64-vec-ref apv (fx+ a0 1))
-                                 (f64-vec-ref apv a1) (f64-vec-ref apv (fx+ a1 1))
-                                 (f64-vec-ref apv a2) (f64-vec-ref apv (fx+ a2 1))
-                                 (f64-vec-ref apv a3) (f64-vec-ref apv (fx+ a3 1))
-                                 0 tc acc))))
-      ((fx< p p1)
-       (let* ((a1 (fx+ a0 k)) (a2 (fx+ a1 k)))
-         (mm-r4-axpy1 bpv bk (f64-vec-ref apv a0) (f64-vec-ref apv a1)
-                      (f64-vec-ref apv a2) (f64-vec-ref apv (fx+ a2 k)) 0 tc acc)))
-      (t acc)))
+      ((fx<= (fx+ j 4) cnt)
+       (let* ((s (fx+ soff j)) (d (fx+ doff j))
+              ((d1 !f32-vec) (f32-vec-set dst d (f64-vec-ref acc s)))
+              ((d2 !f32-vec) (f32-vec-set d1 (fx+ d 1) (f64-vec-ref acc (fx+ s 1))))
+              ((d3 !f32-vec) (f32-vec-set d2 (fx+ d 2) (f64-vec-ref acc (fx+ s 2)))))
+         (mm-store-f32 acc soff doff (fx+ j 4) cnt (f32-vec-set d3 (fx+ d 3) (f64-vec-ref acc (fx+ s 3))))))
+      ((fx< j cnt)
+       (mm-store-f32 acc soff doff (fx+ j 1) cnt (f32-vec-set dst (fx+ doff j) (f64-vec-ref acc (fx+ soff j)))))
+      (t dst)))
 
-  ;; Steps K [p..p1) for 4 rows of f32 A against widened f64 B panel (stride ld) into acc[0,256,512,768 + j].
-  (def- mm-k4-f32 ((apv f32-vec) (bpv &f64-vec) (a0 i64) (k i64) (bk i64) (p i64) (p1 i64) (ld i64) (tc i64)
-                   (acc !f64-vec)) -> !f64-vec
+  ;; Stores mc rows of f64 tile acc[0..mc*tc) into !f32-vec dst[r0..r0+mc, j0..j0+tc).
+  (def- mm-store-tile-f32 ((acc &f64-vec) (r i64) (mc i64) (tc i64) (doff i64) (n i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= r mc) dst
+      (mm-store-tile-f32 acc (fx+ r 1) mc tc (fx+ doff n) n (mm-store-f32 acc (fx* r tc) doff 0 tc dst))))
+
+  ;; Copies jw f64 lanes from src[so..so+jw) into !f64-vec dst[do..do+jw) (8-wide AVX-512 / 4-wide AVX2).
+  (def- mm-copy-f64 ((src &f64-vec) (so i64) (dst !f64-vec) (do i64) (j i64) (jw i64)) -> !f64-vec
+    (if (fx>= j jw) dst (mm-copy-f64 src so (f64-vec-set dst (fx+ do j) (f64-vec-ref src (fx+ so j))) do (fx+ j 1) jw)))
+
+  ;; Widens jw f32 lanes from src[so..so+jw) into !f64-vec dst[do..do+jw) (4x unrolled f32->f64 widen).
+  (def- mm-widen-f32 ((src f32-vec) (so i64) (dst !f64-vec) (do i64) (j i64) (jw i64)) -> !f64-vec
     (cond
-      ((fx<= (fx+ p 2) p1)
-       (let* ((a1 (fx+ a0 k)) (a2 (fx+ a1 k)) (a3 (fx+ a2 k)))
-         (mm-k4-f32 apv bpv (fx+ a0 2) k (fx+ bk (fxshl ld 1)) (fx+ p 2) p1 ld tc
-                    (mm-r4-axpy2 bpv bk (fx+ bk ld)
-                                 (f32-vec-ref apv a0) (f32-vec-ref apv (fx+ a0 1))
-                                 (f32-vec-ref apv a1) (f32-vec-ref apv (fx+ a1 1))
-                                 (f32-vec-ref apv a2) (f32-vec-ref apv (fx+ a2 1))
-                                 (f32-vec-ref apv a3) (f32-vec-ref apv (fx+ a3 1))
-                                 0 tc acc))))
-      ((fx< p p1)
-       (let* ((a1 (fx+ a0 k)) (a2 (fx+ a1 k)))
-         (mm-r4-axpy1 bpv bk (f32-vec-ref apv a0) (f32-vec-ref apv a1)
-                      (f32-vec-ref apv a2) (f32-vec-ref apv (fx+ a2 k)) 0 tc acc)))
-      (t acc)))
+      ((fx<= (fx+ j 4) jw)
+       (let* ((s (fx+ so j)) (d (fx+ do j))
+              ((d1 !f64-vec) (f64-vec-set dst d (f32-vec-ref src s)))
+              ((d2 !f64-vec) (f64-vec-set d1 (fx+ d 1) (f32-vec-ref src (fx+ s 1))))
+              ((d3 !f64-vec) (f64-vec-set d2 (fx+ d 2) (f32-vec-ref src (fx+ s 2)))))
+         (mm-widen-f32 src so (f64-vec-set d3 (fx+ d 3) (f32-vec-ref src (fx+ s 3))) do (fx+ j 4) jw)))
+      ((fx< j jw)
+       (mm-widen-f32 src so (f64-vec-set dst (fx+ do j) (f32-vec-ref src (fx+ so j))) do (fx+ j 1) jw))
+      (t dst)))
 
-  ;; Steps K [p..p1) for 1 remainder row of f64 A into acc[0..tc).
-  (def- mm-k1-f64 ((apv f64-vec) (bpv &f64-vec) (a0 i64) (bk i64) (p i64) (p1 i64) (ld i64) (tc i64)
-                   (acc !f64-vec)) -> !f64-vec
-    (if (fx>= p p1) acc
-      (mm-k1-f64 apv bpv (fx+ a0 1) (fx+ bk ld) (fx+ p 1) p1 ld tc
-                 (mm-r1-axpy1 bpv bk (f64-vec-ref apv a0) 0 tc acc))))
+  ;; Packs 4 rows of f64 B[k0..k0+4, j0..j0+jw) into 8.25 KiB odd-cache-line stride-264 slab bp.
+  (def- mm-pack4-f64 ((bd f64-vec) (bp !f64-vec) (r i64) (bb i64) (k0 i64) (n i64) (j0 i64) (jw i64)) -> !f64-vec
+    (if (fx>= r 4) bp
+      (mm-pack4-f64 bd (mm-copy-f64 bd (fx+ bb (fx+ (fx* (fx+ k0 r) n) j0)) bp (fx* r 264) 0 jw)
+                    (fx+ r 1) bb k0 n j0 jw)))
 
-  ;; Steps K [p..p1) for 1 remainder row of f32 A into acc[0..tc).
-  (def- mm-k1-f32 ((apv f32-vec) (bpv &f64-vec) (a0 i64) (bk i64) (p i64) (p1 i64) (ld i64) (tc i64)
-                   (acc !f64-vec)) -> !f64-vec
-    (if (fx>= p p1) acc
-      (mm-k1-f32 apv bpv (fx+ a0 1) (fx+ bk ld) (fx+ p 1) p1 ld tc
-                 (mm-r1-axpy1 bpv bk (f32-vec-ref apv a0) 0 tc acc))))
+  ;; Packs 4 rows of f32 B[k0..k0+4, j0..j0+jw) widened into 8.25 KiB odd-cache-line stride-264 slab bp.
+  (def- mm-pack4-f32 ((bd f32-vec) (bp !f64-vec) (r i64) (bb i64) (k0 i64) (n i64) (j0 i64) (jw i64)) -> !f64-vec
+    (if (fx>= r 4) bp
+      (mm-pack4-f32 bd (mm-widen-f32 bd (fx+ bb (fx+ (fx* (fx+ k0 r) n) j0)) bp (fx* r 264) 0 jw)
+                    (fx+ r 1) bb k0 n j0 jw)))
 
-  ;; Zeroes the 4 active rows [0..tc), [256..256+tc), [512..512+tc), [768..768+tc) of acc.
-  (def- mm-zero4 ((acc !f64-vec) (tc i64)) -> !f64-vec
-    (mm-zero-acc (mm-zero-acc (mm-zero-acc (mm-zero-acc acc 0 tc) 256 (fx+ 256 tc)) 512 (fx+ 512 tc)) 768 (fx+ 768 tc)))
+  ;; Zero-spill 512-bit AVX-512 / 256-bit AVX2 ordered 2x4 microkernel over stride-264 B slab (0.75 loads/MA, 0 ULP).
+  (def- mm-k2x4-264 ((c !f64-vec) (co0 i64) (co1 i64) (bp &f64-vec)
+                     (a00 f64) (a01 f64) (a02 f64) (a03 f64)
+                     (a10 f64) (a11 f64) (a12 f64) (a13 f64) (j i64) (jw i64)) -> !f64-vec
+    (if (fx>= j jw) c
+      (let* ((c0 (fx+ co0 j)) (c1 (fx+ co1 j))
+             (v0 (f64-vec-ref bp j)) (v1 (f64-vec-ref bp (fx+ j 264)))
+             (v2 (f64-vec-ref bp (fx+ j 528))) (v3 (f64-vec-ref bp (fx+ j 792)))
+             (r0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref c c0) (f64* a00 v0)) (f64* a01 v1)) (f64* a02 v2)) (f64* a03 v3)))
+             (r1 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref c c1) (f64* a10 v0)) (f64* a11 v1)) (f64* a12 v2)) (f64* a13 v3)))
+             ((ca !f64-vec) (f64-vec-set c c0 r0)))
+        (mm-k2x4-264 (f64-vec-set ca c1 r1) co0 co1 bp a00 a01 a02 a03 a10 a11 a12 a13 (fx+ j 1) jw))))
 
-  ;; Unified N-paneled (bn=256) 4-row x 2-K f64 matmul/BMM driver (zero B copy, L1 8KB acc, 4 parallel AVX2 chains).
-  (def- mm-drv-f64 ((apv f64-vec) (bpv f64-vec) (b i64) (bsz i64) (j0 i64) (i i64)
+  ;; Zero-spill 512-bit / 256-bit ordered 1x4 microkernel for odd-M rows over stride-264 B slab.
+  (def- mm-k1x4-264 ((c !f64-vec) (co0 i64) (bp &f64-vec)
+                     (a0 f64) (a1 f64) (a2 f64) (a3 f64) (j i64) (jw i64)) -> !f64-vec
+    (if (fx>= j jw) c
+      (let* ((c0 (fx+ co0 j))
+             (r0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref c c0) (f64* a0 (f64-vec-ref bp j)))
+                                   (f64* a1 (f64-vec-ref bp (fx+ j 264))))
+                             (f64* a2 (f64-vec-ref bp (fx+ j 528))))
+                       (f64* a3 (f64-vec-ref bp (fx+ j 792))))))
+        (mm-k1x4-264 (f64-vec-set c c0 r0) co0 bp a0 a1 a2 a3 (fx+ j 1) jw))))
+
+  ;; Zero-spill 1x1 rank-1 update from f64 B for k % 4 remainders and small shapes.
+  (def- mm-k1x1-f64 ((c !f64-vec) (co i64) (bd &f64-vec) (bo i64) (a0 f64) (j i64) (jw i64)) -> !f64-vec
+    (if (fx>= j jw) c
+      (let ((cj (fx+ co j)))
+        (mm-k1x1-f64 (f64-vec-set c cj (f64+ (f64-vec-ref c cj) (f64* a0 (f64-vec-ref bd (fx+ bo j))))) co bd bo a0 (fx+ j 1) jw))))
+
+  ;; Zero-spill 1x1 rank-1 update from f32 B for k % 4 remainders and small shapes.
+  (def- mm-k1x1-f32 ((c !f64-vec) (co i64) (bd f32-vec) (bo i64) (a0 f64) (j i64) (jw i64)) -> !f64-vec
+    (if (fx>= j jw) c
+      (let ((cj (fx+ co j)))
+        (mm-k1x1-f32 (f64-vec-set c cj (f64+ (f64-vec-ref c cj) (f64* a0 (f32-vec-ref bd (fx+ bo j))))) co bd bo a0 (fx+ j 1) jw))))
+
+  ;; Sweeps rows [i..i1) of f64 A against 12 packed K-rows (3 x 8.25 KiB slabs) into C (stride cld).
+  (def- mm-sw12-f64 ((a f64-vec) (ab i64) (bp0 &f64-vec) (bp1 &f64-vec) (bp2 &f64-vec) (c !f64-vec)
+                     (i i64) (i1 i64) (k i64) (co i64) (cld i64) (p i64) (jw i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 2) i1)
+       (let* ((a0 (fx+ ab (fx+ (fx* i k) p))) (a1 (fx+ a0 k)) (co1 (fx+ co cld))
+              ((c1 !f64-vec) (mm-k2x4-264 c co co1 bp0
+                               (f64-vec-ref a a0) (f64-vec-ref a (fx+ a0 1)) (f64-vec-ref a (fx+ a0 2)) (f64-vec-ref a (fx+ a0 3))
+                               (f64-vec-ref a a1) (f64-vec-ref a (fx+ a1 1)) (f64-vec-ref a (fx+ a1 2)) (f64-vec-ref a (fx+ a1 3)) 0 jw))
+              ((c2 !f64-vec) (mm-k2x4-264 c1 co co1 bp1
+                               (f64-vec-ref a (fx+ a0 4)) (f64-vec-ref a (fx+ a0 5)) (f64-vec-ref a (fx+ a0 6)) (f64-vec-ref a (fx+ a0 7))
+                               (f64-vec-ref a (fx+ a1 4)) (f64-vec-ref a (fx+ a1 5)) (f64-vec-ref a (fx+ a1 6)) (f64-vec-ref a (fx+ a1 7)) 0 jw))
+              ((c3 !f64-vec) (mm-k2x4-264 c2 co co1 bp2
+                               (f64-vec-ref a (fx+ a0 8)) (f64-vec-ref a (fx+ a0 9)) (f64-vec-ref a (fx+ a0 10)) (f64-vec-ref a (fx+ a0 11))
+                               (f64-vec-ref a (fx+ a1 8)) (f64-vec-ref a (fx+ a1 9)) (f64-vec-ref a (fx+ a1 10)) (f64-vec-ref a (fx+ a1 11)) 0 jw)))
+         (mm-sw12-f64 a ab bp0 bp1 bp2 c3 (fx+ i 2) i1 k (fx+ co1 cld) cld p jw)))
+      ((fx< i i1)
+       (let* ((a0 (fx+ ab (fx+ (fx* i k) p)))
+              ((c1 !f64-vec) (mm-k1x4-264 c co bp0 (f64-vec-ref a a0) (f64-vec-ref a (fx+ a0 1)) (f64-vec-ref a (fx+ a0 2)) (f64-vec-ref a (fx+ a0 3)) 0 jw))
+              ((c2 !f64-vec) (mm-k1x4-264 c1 co bp1 (f64-vec-ref a (fx+ a0 4)) (f64-vec-ref a (fx+ a0 5)) (f64-vec-ref a (fx+ a0 6)) (f64-vec-ref a (fx+ a0 7)) 0 jw)))
+         (mm-k1x4-264 c2 co bp2 (f64-vec-ref a (fx+ a0 8)) (f64-vec-ref a (fx+ a0 9)) (f64-vec-ref a (fx+ a0 10)) (f64-vec-ref a (fx+ a0 11)) 0 jw)))
+      (t c)))
+
+  ;; Sweeps rows [i..i1) of f64 A against 4 packed K-rows into C (stride cld).
+  (def- mm-sw4-f64 ((a f64-vec) (ab i64) (bp &f64-vec) (c !f64-vec)
+                    (i i64) (i1 i64) (k i64) (co i64) (cld i64) (p i64) (jw i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 2) i1)
+       (let* ((a0 (fx+ ab (fx+ (fx* i k) p))) (a1 (fx+ a0 k)) (co1 (fx+ co cld))
+              ((c1 !f64-vec) (mm-k2x4-264 c co co1 bp
+                               (f64-vec-ref a a0) (f64-vec-ref a (fx+ a0 1)) (f64-vec-ref a (fx+ a0 2)) (f64-vec-ref a (fx+ a0 3))
+                               (f64-vec-ref a a1) (f64-vec-ref a (fx+ a1 1)) (f64-vec-ref a (fx+ a1 2)) (f64-vec-ref a (fx+ a1 3)) 0 jw)))
+         (mm-sw4-f64 a ab bp c1 (fx+ i 2) i1 k (fx+ co1 cld) cld p jw)))
+      ((fx< i i1)
+       (let ((a0 (fx+ ab (fx+ (fx* i k) p))))
+         (mm-k1x4-264 c co bp (f64-vec-ref a a0) (f64-vec-ref a (fx+ a0 1)) (f64-vec-ref a (fx+ a0 2)) (f64-vec-ref a (fx+ a0 3)) 0 jw)))
+      (t c)))
+
+  ;; Sweeps k % 4 remainder rows [p..k) for rows [i..i1) of f64 A against f64 B into C (stride cld).
+  (def- mm-sw1-f64 ((a f64-vec) (ab i64) (bd f64-vec) (bb i64) (c !f64-vec)
+                    (i i64) (i1 i64) (p0 i64) (p i64) (k i64) (n i64) (j0 i64) (jw i64) (co i64) (cld i64)) -> !f64-vec
+    (cond
+      ((fx>= i i1) c)
+      ((fx>= p k) (mm-sw1-f64 a ab bd bb c (fx+ i 1) i1 p0 p0 k n j0 jw (fx+ co cld) cld))
+      (t (mm-sw1-f64 a ab bd bb
+           (mm-k1x1-f64 c co bd (fx+ bb (fx+ (fx* p n) j0)) (f64-vec-ref a (fx+ ab (fx+ (fx* i k) p))) 0 jw)
+           i i1 p0 (fx+ p 1) k n j0 jw co cld))))
+
+  ;; Sweeps rows [i..i1) of f32 A against 12 packed K-rows (3 x 8.25 KiB slabs) into f64 tile C (stride cld).
+  (def- mm-sw12-f32 ((a f32-vec) (ab i64) (bp0 &f64-vec) (bp1 &f64-vec) (bp2 &f64-vec) (c !f64-vec)
+                     (i i64) (i1 i64) (k i64) (co i64) (cld i64) (p i64) (jw i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 2) i1)
+       (let* ((a0 (fx+ ab (fx+ (fx* i k) p))) (a1 (fx+ a0 k)) (co1 (fx+ co cld))
+              ((c1 !f64-vec) (mm-k2x4-264 c co co1 bp0
+                               (f32-vec-ref a a0) (f32-vec-ref a (fx+ a0 1)) (f32-vec-ref a (fx+ a0 2)) (f32-vec-ref a (fx+ a0 3))
+                               (f32-vec-ref a a1) (f32-vec-ref a (fx+ a1 1)) (f32-vec-ref a (fx+ a1 2)) (f32-vec-ref a (fx+ a1 3)) 0 jw))
+              ((c2 !f64-vec) (mm-k2x4-264 c1 co co1 bp1
+                               (f32-vec-ref a (fx+ a0 4)) (f32-vec-ref a (fx+ a0 5)) (f32-vec-ref a (fx+ a0 6)) (f32-vec-ref a (fx+ a0 7))
+                               (f32-vec-ref a (fx+ a1 4)) (f32-vec-ref a (fx+ a1 5)) (f32-vec-ref a (fx+ a1 6)) (f32-vec-ref a (fx+ a1 7)) 0 jw))
+              ((c3 !f64-vec) (mm-k2x4-264 c2 co co1 bp2
+                               (f32-vec-ref a (fx+ a0 8)) (f32-vec-ref a (fx+ a0 9)) (f32-vec-ref a (fx+ a0 10)) (f32-vec-ref a (fx+ a0 11))
+                               (f32-vec-ref a (fx+ a1 8)) (f32-vec-ref a (fx+ a1 9)) (f32-vec-ref a (fx+ a1 10)) (f32-vec-ref a (fx+ a1 11)) 0 jw)))
+         (mm-sw12-f32 a ab bp0 bp1 bp2 c3 (fx+ i 2) i1 k (fx+ co1 cld) cld p jw)))
+      ((fx< i i1)
+       (let* ((a0 (fx+ ab (fx+ (fx* i k) p)))
+              ((c1 !f64-vec) (mm-k1x4-264 c co bp0 (f32-vec-ref a a0) (f32-vec-ref a (fx+ a0 1)) (f32-vec-ref a (fx+ a0 2)) (f32-vec-ref a (fx+ a0 3)) 0 jw))
+              ((c2 !f64-vec) (mm-k1x4-264 c1 co bp1 (f32-vec-ref a (fx+ a0 4)) (f32-vec-ref a (fx+ a0 5)) (f32-vec-ref a (fx+ a0 6)) (f32-vec-ref a (fx+ a0 7)) 0 jw)))
+         (mm-k1x4-264 c2 co bp2 (f32-vec-ref a (fx+ a0 8)) (f32-vec-ref a (fx+ a0 9)) (f32-vec-ref a (fx+ a0 10)) (f32-vec-ref a (fx+ a0 11)) 0 jw)))
+      (t c)))
+
+  ;; Sweeps rows [i..i1) of f32 A against 4 packed K-rows into f64 tile C (stride cld).
+  (def- mm-sw4-f32 ((a f32-vec) (ab i64) (bp &f64-vec) (c !f64-vec)
+                    (i i64) (i1 i64) (k i64) (co i64) (cld i64) (p i64) (jw i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 2) i1)
+       (let* ((a0 (fx+ ab (fx+ (fx* i k) p))) (a1 (fx+ a0 k)) (co1 (fx+ co cld))
+              ((c1 !f64-vec) (mm-k2x4-264 c co co1 bp
+                               (f32-vec-ref a a0) (f32-vec-ref a (fx+ a0 1)) (f32-vec-ref a (fx+ a0 2)) (f32-vec-ref a (fx+ a0 3))
+                               (f32-vec-ref a a1) (f32-vec-ref a (fx+ a1 1)) (f32-vec-ref a (fx+ a1 2)) (f32-vec-ref a (fx+ a1 3)) 0 jw)))
+         (mm-sw4-f32 a ab bp c1 (fx+ i 2) i1 k (fx+ co1 cld) cld p jw)))
+      ((fx< i i1)
+       (let ((a0 (fx+ ab (fx+ (fx* i k) p))))
+         (mm-k1x4-264 c co bp (f32-vec-ref a a0) (f32-vec-ref a (fx+ a0 1)) (f32-vec-ref a (fx+ a0 2)) (f32-vec-ref a (fx+ a0 3)) 0 jw)))
+      (t c)))
+
+  ;; Sweeps k % 4 remainder rows [p..k) for rows [i..i1) of f32 A against f32 B into f64 tile C (stride cld).
+  (def- mm-sw1-f32 ((a f32-vec) (ab i64) (bd f32-vec) (bb i64) (c !f64-vec)
+                    (i i64) (i1 i64) (p0 i64) (p i64) (k i64) (n i64) (j0 i64) (jw i64) (co i64) (cld i64)) -> !f64-vec
+    (cond
+      ((fx>= i i1) c)
+      ((fx>= p k) (mm-sw1-f32 a ab bd bb c (fx+ i 1) i1 p0 p0 k n j0 jw (fx+ co cld) cld))
+      (t (mm-sw1-f32 a ab bd bb
+           (mm-k1x1-f32 c co bd (fx+ bb (fx+ (fx* p n) j0)) (f32-vec-ref a (fx+ ab (fx+ (fx* i k) p))) 0 jw)
+           i i1 p0 (fx+ p 1) k n j0 jw co cld))))
+
+  ;; Unified MC=128 x NC=256 L1D/L2-tiled direct-C f64 matmul/BMM driver (0 acc alloc, 2x4 AVX-512/AVX2 microkernel).
+  (def- mm-drv-f64 ((apv f64-vec) (bpv f64-vec) (b i64) (bsz i64) (j0 i64) (i0 i64) (p i64)
                     (m i64) (k i64) (n i64) (mk i64) (kn i64) (mn i64)
-                    (acc !f64-vec) (dst !f64-vec)) -> f64-vec
+                    (bp0 !f64-vec) (bp1 !f64-vec) (bp2 !f64-vec) (dst !f64-vec)) -> f64-vec
     (cond
       ((fx>= b bsz) dst)
-      ((fx>= j0 n) (mm-drv-f64 apv bpv (fx+ b 1) bsz 0 0 m k n mk kn mn acc dst))
-      ((fx<= (fx+ i 4) m)
-       (let* ((rem (fx- n j0)) (tc (if (fx> rem 256) 256 rem))
-              (ab (fx+ (fx* b mk) (fx* i k))) (bb (fx+ (fx* b kn) j0))
-              (c0 (fx+ (fx* b mn) (fx+ (fx* i n) j0)))
-              ((a1 !f64-vec) (mm-k4-f64 apv bpv ab k bb 0 k n tc (mm-zero4 acc tc)))
-              ((d1 !f64-vec)
-               (mm-store-f64 a1 768 (fx+ c0 (fx* n 3)) 0 tc
-                 (mm-store-f64 a1 512 (fx+ c0 (fxshl n 1)) 0 tc
-                   (mm-store-f64 a1 256 (fx+ c0 n) 0 tc (mm-store-f64 a1 0 c0 0 tc dst))))))
-         (mm-drv-f64 apv bpv b bsz j0 (fx+ i 4) m k n mk kn mn a1 d1)))
-      ((fx< i m)
-       (let* ((rem (fx- n j0)) (tc (if (fx> rem 256) 256 rem))
-              (ab (fx+ (fx* b mk) (fx* i k))) (bb (fx+ (fx* b kn) j0))
-              (c0 (fx+ (fx* b mn) (fx+ (fx* i n) j0)))
-              ((a1 !f64-vec) (mm-k1-f64 apv bpv ab bb 0 k n tc (mm-zero-acc acc 0 tc)))
-              ((d1 !f64-vec) (mm-store-f64 a1 0 c0 0 tc dst)))
-         (mm-drv-f64 apv bpv b bsz j0 (fx+ i 1) m k n mk kn mn a1 d1)))
-      (t (mm-drv-f64 apv bpv b bsz (fx+ j0 256) 0 m k n mk kn mn acc dst))))
+      ((fx>= j0 n) (mm-drv-f64 apv bpv (fx+ b 1) bsz 0 0 0 m k n mk kn mn bp0 bp1 bp2 dst))
+      ((fx>= i0 m) (mm-drv-f64 apv bpv b bsz (fx+ j0 256) 0 0 m k n mk kn mn bp0 bp1 bp2 dst))
+      (t
+       (let* ((remn (fx- n j0)) (jw (if (fx> remn 256) 256 remn))
+              (i1 (let ((ni (fx+ i0 128))) (if (fx< ni m) ni m)))
+              (ab (fx* b mk)) (bb (fx* b kn)) (co0 (fx+ (fx* b mn) (fx+ (fx* i0 n) j0))))
+         (cond
+           ((or (fx< (fx- i1 i0) 2) (fx< k 4) (fx< jw 8))
+            (mm-drv-f64 apv bpv b bsz j0 i1 0 m k n mk kn mn bp0 bp1 bp2
+                        (mm-sw1-f64 apv ab bpv bb dst i0 i1 0 0 k n j0 jw co0 n)))
+           ((fx<= (fx+ p 12) k)
+            (let* (((p0 !f64-vec) (mm-pack4-f64 bpv bp0 0 bb p n j0 jw))
+                   ((p1 !f64-vec) (mm-pack4-f64 bpv bp1 0 bb (fx+ p 4) n j0 jw))
+                   ((p2 !f64-vec) (mm-pack4-f64 bpv bp2 0 bb (fx+ p 8) n j0 jw))
+                   ((d1 !f64-vec) (mm-sw12-f64 apv ab p0 p1 p2 dst i0 i1 k co0 n p jw)))
+              (mm-drv-f64 apv bpv b bsz j0 i0 (fx+ p 12) m k n mk kn mn p0 p1 p2 d1)))
+           ((fx<= (fx+ p 4) k)
+            (let* (((p0 !f64-vec) (mm-pack4-f64 bpv bp0 0 bb p n j0 jw))
+                   ((d1 !f64-vec) (mm-sw4-f64 apv ab p0 dst i0 i1 k co0 n p jw)))
+              (mm-drv-f64 apv bpv b bsz j0 i0 (fx+ p 4) m k n mk kn mn p0 bp1 bp2 d1)))
+           ((fx< p k)
+            (mm-drv-f64 apv bpv b bsz j0 i1 0 m k n mk kn mn bp0 bp1 bp2
+                        (mm-sw1-f64 apv ab bpv bb dst i0 i1 p p k n j0 jw co0 n)))
+           (t (mm-drv-f64 apv bpv b bsz j0 i1 0 m k n mk kn mn bp0 bp1 bp2 dst)))))))
 
-  ;; Keep the padded stride unless padding alone would exceed the packed-vector limit.
-  (def- mm-panel-stride ((tc i64) (k i64)) -> i64
-    (if (and (fx= (fxand tc 15) 0) (fx<= (fx* k (fx+ tc 8)) 33554432)) (fx+ tc 8) tc))
-
-  ;; Unified N-paneled (bn=256) 4-row x 2-K f32 matmul/BMM driver (widens only 1 N-panel of B at a time; zero A copy!).
-  (def- mm-drv-f32 ((apv f32-vec) (bpv f32-vec) (b i64) (bsz i64) (j0 i64) (i i64) (packed i64)
+  ;; Unified MC=128 x NC=256 L1D/L2-tiled f32 matmul/BMM driver (256 KiB L2 acc + 3x8.25 KiB slabs; 0-ULP exact).
+  (def- mm-drv-f32 ((apv f32-vec) (bpv f32-vec) (b i64) (bsz i64) (j0 i64) (i0 i64) (p i64)
                     (m i64) (k i64) (n i64) (mk i64) (kn i64) (mn i64)
-                    (bpan !f64-vec) (acc !f64-vec) (dst !f32-vec)) -> f32-vec
+                    (bp0 !f64-vec) (bp1 !f64-vec) (bp2 !f64-vec) (acc !f64-vec) (dst !f32-vec)) -> f32-vec
     (cond
       ((fx>= b bsz) dst)
-      ((fx>= j0 n) (mm-drv-f32 apv bpv (fx+ b 1) bsz 0 0 0 m k n mk kn mn bpan acc dst))
-      ((fx= packed 0)
-       (let* ((rem (fx- n j0)) (tc (if (fx> rem 256) 256 rem))
-              (ld (mm-panel-stride tc k))
-              ((bp1 !f64-vec) (mm-pack-b-f32 bpv (fx* b kn) j0 0 0 k n tc ld bpan)))
-         (mm-drv-f32 apv bpv b bsz j0 0 1 m k n mk kn mn bp1 acc dst)))
-      ((fx<= (fx+ i 4) m)
-       (let* ((rem (fx- n j0)) (tc (if (fx> rem 256) 256 rem))
-              (ld (mm-panel-stride tc k))
-              (ab (fx+ (fx* b mk) (fx* i k)))
-              (c0 (fx+ (fx* b mn) (fx+ (fx* i n) j0)))
-              ((a1 !f64-vec) (mm-k4-f32 apv bpan ab k 0 0 k ld tc (mm-zero4 acc tc)))
-              ((d1 !f32-vec)
-               (mm-store-f32 a1 768 (fx+ c0 (fx* n 3)) 0 tc
-                 (mm-store-f32 a1 512 (fx+ c0 (fxshl n 1)) 0 tc
-                   (mm-store-f32 a1 256 (fx+ c0 n) 0 tc (mm-store-f32 a1 0 c0 0 tc dst))))))
-         (mm-drv-f32 apv bpv b bsz j0 (fx+ i 4) 1 m k n mk kn mn bpan a1 d1)))
-      ((fx< i m)
-       (let* ((rem (fx- n j0)) (tc (if (fx> rem 256) 256 rem))
-              (ld (mm-panel-stride tc k))
-              (ab (fx+ (fx* b mk) (fx* i k)))
-              (c0 (fx+ (fx* b mn) (fx+ (fx* i n) j0)))
-              ((a1 !f64-vec) (mm-k1-f32 apv bpan ab 0 0 k ld tc (mm-zero-acc acc 0 tc)))
-              ((d1 !f32-vec) (mm-store-f32 a1 0 c0 0 tc dst)))
-         (mm-drv-f32 apv bpv b bsz j0 (fx+ i 1) 1 m k n mk kn mn bpan a1 d1)))
-      (t (mm-drv-f32 apv bpv b bsz (fx+ j0 256) 0 0 m k n mk kn mn bpan acc dst))))
+      ((fx>= j0 n) (mm-drv-f32 apv bpv (fx+ b 1) bsz 0 0 0 m k n mk kn mn bp0 bp1 bp2 acc dst))
+      ((fx>= i0 m) (mm-drv-f32 apv bpv b bsz (fx+ j0 256) 0 0 m k n mk kn mn bp0 bp1 bp2 acc dst))
+      (t
+       (let* ((remn (fx- n j0)) (jw (if (fx> remn 256) 256 remn))
+              (i1 (let ((ni (fx+ i0 128))) (if (fx< ni m) ni m)))
+              (mc (fx- i1 i0)) (ab (fx* b mk)) (bb (fx* b kn))
+              (doff (fx+ (fx* b mn) (fx+ (fx* i0 n) j0)))
+              ((a0 !f64-vec) (if (fx= p 0) (mm-zero-acc acc 0 (fx* mc jw)) acc)))
+         (cond
+           ((or (fx< mc 2) (fx< k 4) (fx< jw 8))
+            (let* (((a1 !f64-vec) (mm-sw1-f32 apv ab bpv bb a0 i0 i1 0 0 k n j0 jw 0 jw))
+                   ((d1 !f32-vec) (mm-store-tile-f32 a1 0 mc jw doff n dst)))
+              (mm-drv-f32 apv bpv b bsz j0 i1 0 m k n mk kn mn bp0 bp1 bp2 a1 d1)))
+           ((fx<= (fx+ p 12) k)
+            (let* (((p0 !f64-vec) (mm-pack4-f32 bpv bp0 0 bb p n j0 jw))
+                   ((p1 !f64-vec) (mm-pack4-f32 bpv bp1 0 bb (fx+ p 4) n j0 jw))
+                   ((p2 !f64-vec) (mm-pack4-f32 bpv bp2 0 bb (fx+ p 8) n j0 jw))
+                   ((a1 !f64-vec) (mm-sw12-f32 apv ab p0 p1 p2 a0 i0 i1 k 0 jw p jw)))
+              (mm-drv-f32 apv bpv b bsz j0 i0 (fx+ p 12) m k n mk kn mn p0 p1 p2 a1 dst)))
+           ((fx<= (fx+ p 4) k)
+            (let* (((p0 !f64-vec) (mm-pack4-f32 bpv bp0 0 bb p n j0 jw))
+                   ((a1 !f64-vec) (mm-sw4-f32 apv ab p0 a0 i0 i1 k 0 jw p jw)))
+              (mm-drv-f32 apv bpv b bsz j0 i0 (fx+ p 4) m k n mk kn mn p0 bp1 bp2 a1 dst)))
+           ((fx< p k)
+            (let* (((a1 !f64-vec) (mm-sw1-f32 apv ab bpv bb a0 i0 i1 p p k n j0 jw 0 jw))
+                   ((d1 !f32-vec) (mm-store-tile-f32 a1 0 mc jw doff n dst)))
+              (mm-drv-f32 apv bpv b bsz j0 i1 0 m k n mk kn mn bp0 bp1 bp2 a1 d1)))
+           (t
+            (let (((d1 !f32-vec) (mm-store-tile-f32 a0 0 mc jw doff n dst)))
+              (mm-drv-f32 apv bpv b bsz j0 i1 0 m k n mk kn mn bp0 bp1 bp2 a0 d1))))))))
 
-  ;; Both validated matrix hints use the same four-row drivers; rank two has a single batch.
+  ;; Both validated matrix hints use the same 2x4 L1D/L2-tiled drivers; rank two has a single batch.
   (def- eval-mm ((pvs (list any)) (dt sym) (bsz i64) (dims (list i64))) -> any
     (let* ((m (car dims)) (k (cadr dims)) (n (at dims 2))
-           (ld0 (mm-panel-stride (fxmin n 256) k)))
+           (need-bp (and (fx>= m 2) (fx>= k 4) (fx>= n 8)))
+           (bpn (if need-bp 1056 1)))
       (if (eq dt 'f32)
-        (mm-drv-f32 (p1k-to-f32v (car pvs)) (p1k-to-f32v (cadr pvs)) 0 bsz 0 0 0 m k n (fx* m k) (fx* k n) (fx* m n)
-                    (f64-vec-make (fx* k ld0) 0.0) (f64-vec-make 1024 0.0) (f32-vec-make (fx* bsz (fx* m n)) 0.0))
-        (mm-drv-f64 (mm-to-f64v (car pvs)) (mm-to-f64v (cadr pvs)) 0 bsz 0 0 m k n (fx* m k) (fx* k n) (fx* m n)
-                    (f64-vec-make 1024 0.0) (f64-vec-make (fx* bsz (fx* m n)) 0.0)))))
+        (let ((acn (fx* (fxmin m 128) (fxmin n 256))))
+          (mm-drv-f32 (p1k-to-f32v (car pvs)) (p1k-to-f32v (cadr pvs)) 0 bsz 0 0 0 m k n (fx* m k) (fx* k n) (fx* m n)
+                      (f64-vec-make bpn 0.0) (f64-vec-make bpn 0.0) (f64-vec-make bpn 0.0)
+                      (f64-vec-make (if (fx> acn 0) acn 1) 0.0) (f32-vec-make (fx* bsz (fx* m n)) 0.0)))
+        (mm-drv-f64 (mm-to-f64v (car pvs)) (mm-to-f64v (cadr pvs)) 0 bsz 0 0 0 m k n (fx* m k) (fx* k n) (fx* m n)
+                    (f64-vec-make bpn 0.0) (f64-vec-make bpn 0.0) (f64-vec-make bpn 0.0)
+                    (f64-vec-make (fx* bsz (fx* m n)) 0.0)))))
 
   ;; Narrow a packed f64 input directly into the target vector.
   (def- p1k-f64v->f32v ((src f64-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec

@@ -91,12 +91,18 @@
            (check-quant-safe-f64 v (fx+ i 1) n t))
           (t (check-quant-safe-f64 v (fx+ i 1) n ovf))))))
 
-  ;; Returns t iff every element of f64-vec v[i..n) is finite (auto-vectorized 8-wide AVX-512).
-  (def- all-finite-f64-p ((v f64-vec) (i i64) (n i64)) -> bool
+  ;; Scalar fallback finiteness scan for all-finite-f64-p (handles finite vectors whose sum overflows f64).
+  (def- all-finite-f64-scan ((v f64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((not (num/f64-finite-p (f64-vec-ref v i))) nil)
-      (t (all-finite-f64-p v (fx+ i 1) n))))
+      (t (all-finite-f64-scan v (fx+ i 1) n))))
+
+  ;; Returns t iff every element of f64-vec v[i..n) is finite (SIMD f64-vec-sum fast path, exact scalar fallback).
+  (def- all-finite-f64-p ((v f64-vec) (i i64) (n i64)) -> bool
+    (if (and (fx= i 0) (fx= n (f64-vec-len v)) (let ((s (f64-vec-sum v))) (f64= (f64- s s) 0.0)))
+      t
+      (all-finite-f64-scan v i n)))
 
   ;; Returns t iff every scale in v[i..n) is finite and strictly positive.
   (def- all-pos-finite-p ((v f64-vec) (i i64) (n i64)) -> bool
@@ -542,28 +548,26 @@
   (def- ptq-pad-ld-f64 ((n i64)) -> i64
     (if (fx= (fxand n 15) 0) (fx+ n 8) n))
 
-  ;; Single-pass validate [-127, 127] and transpose i64-vec [rows, cols] into !f64-vec [cols, ld] (4x unrolled).
-  (def- val-pack-tr-i8-f64 ((qd i64-vec) (r i64) (c i64) (rows i64) (cols i64) (ld i64) (dst !f64-vec)) -> (? f64-vec)
+  ;; Single-pass validate [-127, 127] and transpose i64-vec [rows, cols] into !f64-vec [cols, ld] (zero inner imul).
+  (def- val-pack-tr-i8-f64 ((qd i64-vec) (r i64) (c i64) (so i64) (to i64) (rows i64) (cols i64) (ld i64) (dst !f64-vec)) -> (? f64-vec)
     (cond
       ((fx>= r rows) dst)
       ((fx<= (fx+ c 4) cols)
-       (let* ((so (fx+ (fx* r cols) c))
-              (v0 (i64-vec-ref qd so)) (v1 (i64-vec-ref qd (fx+ so 1)))
-              (v2 (i64-vec-ref qd (fx+ so 2))) (v3 (i64-vec-ref qd (fx+ so 3))))
+       (let ((v0 (i64-vec-ref qd so)) (v1 (i64-vec-ref qd (fx+ so 1)))
+             (v2 (i64-vec-ref qd (fx+ so 2))) (v3 (i64-vec-ref qd (fx+ so 3))))
          (if (or (fx< v0 -127) (fx> v0 127) (fx< v1 -127) (fx> v1 127)
                  (fx< v2 -127) (fx> v2 127) (fx< v3 -127) (fx> v3 127))
            nil
-           (let* ((t0 (fx+ (fx* c ld) r)) (t1 (fx+ t0 ld)) (t2 (fx+ t1 ld)) (t3 (fx+ t2 ld))
-                  ((d1 !f64-vec) (f64-vec-set dst t0 (f64 v0)))
+           (let* ((t1 (fx+ to ld)) (t2 (fx+ t1 ld)) (t3 (fx+ t2 ld))
+                  ((d1 !f64-vec) (f64-vec-set dst to (f64 v0)))
                   ((d2 !f64-vec) (f64-vec-set d1 t1 (f64 v1)))
-                  ((d3 !f64-vec) (f64-vec-set d2 t2 (f64 v2)))
-                  ((d4 !f64-vec) (f64-vec-set d3 t3 (f64 v3))))
-             (val-pack-tr-i8-f64 qd r (fx+ c 4) rows cols ld d4)))))
+                  ((d3 !f64-vec) (f64-vec-set d2 t2 (f64 v2))))
+             (val-pack-tr-i8-f64 qd r (fx+ c 4) (fx+ so 4) (fx+ t3 ld) rows cols ld (f64-vec-set d3 t3 (f64 v3)))))))
       ((fx< c cols)
-       (let ((v (i64-vec-ref qd (fx+ (fx* r cols) c))))
+       (let ((v (i64-vec-ref qd so)))
          (if (or (fx< v -127) (fx> v 127)) nil
-           (val-pack-tr-i8-f64 qd r (fx+ c 1) rows cols ld (f64-vec-set dst (fx+ (fx* c ld) r) (f64 v))))))
-      (t (val-pack-tr-i8-f64 qd (fx+ r 1) 0 rows cols ld dst))))
+           (val-pack-tr-i8-f64 qd r (fx+ c 1) (fx+ so 1) (fx+ to ld) rows cols ld (f64-vec-set dst to (f64 v))))))
+      (t (let ((nr (fx+ r 1))) (val-pack-tr-i8-f64 qd nr 0 so nr rows cols ld dst)))))
 
   ;; Single-pass validate [-127, 127] and pack i64-vec into !f64-vec (4x unrolled, returns nil on out-of-range).
   (def- val-pack-i8-f64 ((qd i64-vec) (i i64) (n i64) (dst !f64-vec)) -> (? f64-vec)
@@ -601,7 +605,7 @@
                       ((fx= mode 1) (val-pack-i8-u8 qd 0 n (u8-vec-make n 0)))
                       ((fx= mode 2)
                        (let ((ld (ptq-pad-ld-f64 rows)))
-                         (val-pack-tr-i8-f64 qd 0 0 rows cols ld (f64-vec-make (fx* cols ld) 0.0))))
+                         (val-pack-tr-i8-f64 qd 0 0 0 0 rows cols ld (f64-vec-make (fx* cols ld) 0.0))))
                       (t (val-pack-i8-f64 qd 0 n (f64-vec-make n 0.0))))))
            (if (null res)
              (cons 'err (cat where ": " what " data out of [-127, 127]"))
@@ -612,29 +616,31 @@
     (validate-quant-mode where "quantized weight" (quantweightpc-qdata qw) (quantweightpc-scales qw)
                          (quantweightpc-rows qw) (quantweightpc-cols qw) (quantweightpc-rows qw) 0))
 
-  ;; Transposes f64 matrix w[n, k] into padded wt[k, ld] (4x unrolled).
-  (def- transpose-f64-mat ((w f64-vec) (r i64) (j i64) (n i64) (k i64) (ld i64) (wt !f64-vec)) -> !f64-vec
+  ;; Transposes one row w[so..so+k) into wt[to, to+ld, ...] (4x unrolled, zero inner imul).
+  (def- transpose-f64-row ((w f64-vec) (so i64) (to i64) (j i64) (k i64) (ld i64) (wt !f64-vec)) -> !f64-vec
     (cond
-      ((fx>= r n) wt)
       ((fx<= (fx+ j 4) k)
-       (let* ((so (fx+ (fx* r k) j))
-              (t0 (fx+ (fx* j ld) r)) (t1 (fx+ t0 ld)) (t2 (fx+ t1 ld)) (t3 (fx+ t2 ld))
-              ((b1 !f64-vec) (f64-vec-set wt t0 (f64-vec-ref w so)))
+       (let* ((t1 (fx+ to ld)) (t2 (fx+ t1 ld)) (t3 (fx+ t2 ld))
+              ((b1 !f64-vec) (f64-vec-set wt to (f64-vec-ref w so)))
               ((b2 !f64-vec) (f64-vec-set b1 t1 (f64-vec-ref w (fx+ so 1))))
-              ((b3 !f64-vec) (f64-vec-set b2 t2 (f64-vec-ref w (fx+ so 2))))
-              ((b4 !f64-vec) (f64-vec-set b3 t3 (f64-vec-ref w (fx+ so 3)))))
-         (transpose-f64-mat w r (fx+ j 4) n k ld b4)))
+              ((b3 !f64-vec) (f64-vec-set b2 t2 (f64-vec-ref w (fx+ so 2)))))
+         (transpose-f64-row w (fx+ so 4) (fx+ t3 ld) (fx+ j 4) k ld (f64-vec-set b3 t3 (f64-vec-ref w (fx+ so 3))))))
       ((fx< j k)
-       (transpose-f64-mat w r (fx+ j 1) n k ld (f64-vec-set wt (fx+ (fx* j ld) r) (f64-vec-ref w (fx+ (fx* r k) j)))))
-      (t (transpose-f64-mat w (fx+ r 1) 0 n k ld wt))))
+       (transpose-f64-row w (fx+ so 1) (fx+ to ld) (fx+ j 1) k ld (f64-vec-set wt to (f64-vec-ref w so))))
+      (t wt)))
 
-  ;; Exact 4-row x 2-K-step microkernel over transposed wt[k, ld] into statically-disjoint L1 acc[0,256,512,768 + c] (0-ULP exact).
+  ;; Transposes f64 matrix w[n, k] into padded wt[k, ld] (4x unrolled, zero inner imul).
+  (def- transpose-f64-mat ((w f64-vec) (r i64) (j i64) (n i64) (k i64) (ld i64) (wt !f64-vec)) -> !f64-vec
+    (if (fx>= r n) wt
+      (transpose-f64-mat w (fx+ r 1) 0 n k ld (transpose-f64-row w (fx* r k) r 0 k ld wt))))
+
+  ;; Exact 4-row x 2-K-step microkernel over transposed wt[k, ld] into 4K-alias-free L1 acc[0,264,528,792 + c] (0-ULP exact).
   (def- ptq-r4-axpy2-f64 ((wt f64-vec) (w0 i64) (w1 i64)
                           (a00 f64) (a01 f64) (a10 f64) (a11 f64) (a20 f64) (a21 f64) (a30 f64) (a31 f64)
                           (c i64) (tc i64) (acc !f64-vec)) -> !f64-vec
     (if (fx>= c tc) acc
       (let* ((b0 (f64-vec-ref wt (fx+ w0 c))) (b1 (f64-vec-ref wt (fx+ w1 c)))
-             (c1 (fx+ c 256)) (c2 (fx+ c 512)) (c3 (fx+ c 768))
+             (c1 (fx+ c 264)) (c2 (fx+ c 528)) (c3 (fx+ c 792))
              (r0 (f64+ (f64+ (f64-vec-ref acc c) (f64* a00 b0)) (f64* a01 b1)))
              (r1 (f64+ (f64+ (f64-vec-ref acc c1) (f64* a10 b0)) (f64* a11 b1)))
              (r2 (f64+ (f64+ (f64-vec-ref acc c2) (f64* a20 b0)) (f64* a21 b1)))
@@ -642,12 +648,12 @@
         (ptq-r4-axpy2-f64 wt w0 w1 a00 a01 a10 a11 a20 a21 a30 a31 (fx+ c 1) tc
                           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc c r0) c1 r1) c2 r2) c3 r3)))))
 
-  ;; Exact 4-row x 1-K-step odd-K tail over transposed wt[k, ld] into acc[0,256,512,768 + c].
+  ;; Exact 4-row x 1-K-step odd-K tail over transposed wt[k, ld] into 4K-alias-free acc[0,264,528,792 + c].
   (def- ptq-r4-axpy1-f64 ((wt f64-vec) (w0 i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
                           (c i64) (tc i64) (acc !f64-vec)) -> !f64-vec
     (if (fx>= c tc) acc
       (let* ((bv (f64-vec-ref wt (fx+ w0 c)))
-             (c1 (fx+ c 256)) (c2 (fx+ c 512)) (c3 (fx+ c 768))
+             (c1 (fx+ c 264)) (c2 (fx+ c 528)) (c3 (fx+ c 792))
              (r0 (f64+ (f64-vec-ref acc c) (f64* a0 bv))) (r1 (f64+ (f64-vec-ref acc c1) (f64* a1 bv)))
              (r2 (f64+ (f64-vec-ref acc c2) (f64* a2 bv))) (r3 (f64+ (f64-vec-ref acc c3) (f64* a3 bv))))
         (ptq-r4-axpy1-f64 wt w0 a0 a1 a2 a3 (fx+ c 1) tc
@@ -658,7 +664,7 @@
     (if (fx>= c tc) out
       (ptq-store-row acc soff doff (fx+ c 1) tc (f64-vec-set out (fx+ doff c) (f64-vec-ref acc (fx+ soff c))))))
 
-  ;; Exact 4-row f64 GEMM K-loop over [j..k) against wt[:, j0..j0+tc) into L1 acc[0,256,512,768].
+  ;; Exact 4-row f64 GEMM K-loop over [j..k) against wt[:, j0..j0+tc) into L1 acc[0,264,528,792].
   (def- ptq-gemm-r4-k ((a &f64-vec) (ab i64) (k i64) (wt f64-vec) (w0 i64) (j i64) (ld i64) (tc i64)
                        (acc !f64-vec)) -> !f64-vec
     (cond
@@ -696,13 +702,13 @@
     (cond
       ((fx<= (fx+ r 4) r1)
        (let* ((ob (fx+ (fx* r n) j0))
-              ((z0 !f64-vec) (ptq-zero-f64v (ptq-zero-f64v (ptq-zero-f64v (ptq-zero-f64v acc 0 tc) 256 (fx+ 256 tc))
-                                                           512 (fx+ 512 tc)) 768 (fx+ 768 tc)))
+              ((z0 !f64-vec) (ptq-zero-f64v (ptq-zero-f64v (ptq-zero-f64v (ptq-zero-f64v acc 0 tc) 264 (fx+ 264 tc))
+                                                           528 (fx+ 528 tc)) 792 (fx+ 792 tc)))
               ((a1 !f64-vec) (ptq-gemm-r4-k a (fx* r k) k wt j0 0 ld tc z0))
               ((o1 !f64-vec)
-               (ptq-store-row a1 768 (fx+ ob (fx* n 3)) 0 tc
-                 (ptq-store-row a1 512 (fx+ ob (fxshl n 1)) 0 tc
-                   (ptq-store-row a1 256 (fx+ ob n) 0 tc (ptq-store-row a1 0 ob 0 tc out))))))
+               (ptq-store-row a1 792 (fx+ ob (fx* n 3)) 0 tc
+                 (ptq-store-row a1 528 (fx+ ob (fxshl n 1)) 0 tc
+                   (ptq-store-row a1 264 (fx+ ob n) 0 tc (ptq-store-row a1 0 ob 0 tc out))))))
          (ptq-panel-r4-rows a wt (fx+ r 4) r1 j0 tc k n ld a1 o1)))
       ((fx< r r1)
        (ptq-panel-r4-rows a wt (fx+ r 1) r1 j0 tc k n ld acc
@@ -718,7 +724,7 @@
       ((fx>= j0 n) out)
       (t
        (let* ((rem (fx- n j0)) (tc (if (fx> rem 256) 256 rem))
-              ((o1 !f64-vec) (ptq-panel-r4-rows a wt r0 r1 j0 tc k n ld (f64-vec-make 1024 0.0) out)))
+              ((o1 !f64-vec) (ptq-panel-r4-rows a wt r0 r1 j0 tc k n ld (f64-vec-make 1056 0.0) out)))
          (ptq-ktiles-f64 a wt r0 r1 (fx+ j0 256) k n ld o1)))))
 
   ;; 1-row K-loop with column offset j0 into wt[:, j0..j0+tc).
@@ -956,7 +962,7 @@
         ((and (fx>= m 4) (fx>= n 8) (fx>= k 4) (fx<= k (fx/ 33554432 (ptq-pad-ld-f64 n))))
          (let* ((ld (ptq-pad-ld-f64 n))
                 (wt (transpose-f64-mat w 0 0 n k ld (f64-vec-make (fx* k ld) 0.0))))
-           (cons 'ok (matmul-f64-tr-rows a wt bias 0 m 32 n ld k (f64-vec-make (fx* m n) 0.0)))))
+           (cons 'ok (matmul-f64-tr-rows a wt bias 0 m 64 n ld k (f64-vec-make (fx* m n) 0.0)))))
         (t
          (cons 'ok (matmul-f64-rows a w bias 0 m n k (f64-vec-make (fx* m n) 0.0)))))))
 
@@ -1064,25 +1070,32 @@
   (def- ptq-zero-f64v ((dst !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) dst (ptq-zero-f64v (f64-vec-set dst i 0.0) (fx+ i 1) n)))
 
-  ;; Scans row A[ab..ab+k) branchlessly for top-2 hi (|v|>=1) and lo (|v|<1) extrema; returns (values hpk lpk) with (i1+1)<<23|(i2+1).
+  ;; Scans row A[ab..ab+k) for top-2 hi/lo extrema and writes meta[ri, bm+ri..5*bm+ri] directly (zero values boxing).
   (def- w8a16-find-ext2 ((a f64-vec) (ab i64) (j i64) (k i64)
                          (hm1 f64) (hi1 i64) (hm2 f64) (hi2 i64)
-                         (lm1 f64) (li1 i64) (lm2 f64) (li2 i64)) -> (values i64 i64)
+                         (lm1 f64) (li1 i64) (lm2 f64) (li2 i64)
+                         (ri i64) (bm i64) (meta !f64-vec)) -> !f64-vec
     (if (fx>= j k)
-      (values (fxor (fxshl (fx+ hi1 1) 23) (fx+ hi2 1))
-              (fxor (fxshl (fx+ li1 1) 23) (fx+ li2 1)))
+      (let* ((hidx (if (fx< hi1 0) 0 hi1)) (lidx (if (fx< li1 0) 0 li1))
+             (hmax (if (fx< hi1 0) 0.0 hm1)) (lmax (if (fx< li1 0) 0.0 lm1))
+             ((m1 !f64-vec) (f64-vec-set meta ri hmax))
+             ((m2 !f64-vec) (f64-vec-set m1 (fx+ bm ri) lmax))
+             ((m3 !f64-vec) (f64-vec-set m2 (fx+ (fxshl bm 1) ri) (f64 hidx)))
+             ((m4 !f64-vec) (f64-vec-set m3 (fx+ (fx* 3 bm) ri) (f64 lidx)))
+             ((m5 !f64-vec) (f64-vec-set m4 (fx+ (fxshl bm 2) ri) (f64 hi2))))
+        (f64-vec-set m5 (fx+ (fx* 5 bm) ri) (f64 li2)))
       (let* ((v (f64-vec-ref a (fx+ ab j)))
              (nv (f64- 0.0 v))
              (abv (if (f64> v nv) v nv)))
         (cond
           ((not (f64< abv 1.0))
            (cond
-             ((f64> abv hm1) (w8a16-find-ext2 a ab (fx+ j 1) k abv j hm1 hi1 lm1 li1 lm2 li2))
-             ((f64> abv hm2) (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 abv j lm1 li1 lm2 li2))
-             (t (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 lm2 li2))))
-          ((f64> abv lm1) (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 abv j lm1 li1))
-          ((f64> abv lm2) (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 abv j))
-          (t (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 lm2 li2))))))
+             ((f64> abv hm1) (w8a16-find-ext2 a ab (fx+ j 1) k abv j hm1 hi1 lm1 li1 lm2 li2 ri bm meta))
+             ((f64> abv hm2) (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 abv j lm1 li1 lm2 li2 ri bm meta))
+             (t (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 lm2 li2 ri bm meta))))
+          ((f64> abv lm1) (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 abv j lm1 li1 ri bm meta))
+          ((f64> abv lm2) (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 abv j ri bm meta))
+          (t (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 lm2 li2 ri bm meta))))))
 
   ;; Finds column-specific single-band extremum over contiguous non-zero qdata[qb..qb+k), early-exiting on tie with emax.
   (def- w8a16-col-ext1-qd ((a f64-vec) (ab i64) (qd i64-vec) (qb i64) (j i64) (k i64)
@@ -1268,26 +1281,15 @@
                     (let* ((v2 (f64-vec-ref a (fx+ ab eidx2))) (n2 (f64- 0.0 v2))) (if (f64> v2 n2) v2 n2)))))
       (w8a16-fixup-zero1 a ab qd wt ws bias emax (fx* eidx ld) eoff2 emax2 ob 0 n k out1)))
 
-  ;; Scans rows [r..r1) into meta[6*bm+1]: hmax, lmax, hidx, lidx, hidx2, lidx2, flags.
+  ;; Scans rows [r..r1) into meta[6*bm+1]: hmax, lmax, hidx, lidx, hidx2, lidx2, flags (zero values boxing).
   (def- w8a16-scan-meta ((a f64-vec) (r0 i64) (r i64) (r1 i64) (bm i64) (k i64) (flags i64)
                          (meta !f64-vec)) -> !f64-vec
     (if (fx>= r r1) (f64-vec-set meta (fx* 6 bm) (f64 flags))
-      (let ((ab (fx* r k)) (ri (fx- r r0)))
-        (bind (hpk lpk) (w8a16-find-ext2 a ab 0 k 0.0 -1 0.0 -1 0.0 -1 0.0 -1)
-          (let* ((hidx0 (fx- (fxshr hpk 23) 1)) (hidx2 (fx- (fxand hpk 8388607) 1))
-                 (lidx0 (fx- (fxshr lpk 23) 1)) (lidx2 (fx- (fxand lpk 8388607) 1))
-                 (hmax (if (fx< hidx0 0) 0.0 (let* ((hv (f64-vec-ref a (fx+ ab hidx0))) (nh (f64- 0.0 hv))) (if (f64> hv nh) hv nh))))
-                 (lmax (if (fx< lidx0 0) 0.0 (let* ((lv (f64-vec-ref a (fx+ ab lidx0))) (nl (f64- 0.0 lv))) (if (f64> lv nl) lv nl))))
-                 (hidx (if (fx< hidx0 0) 0 hidx0))
-                 (lidx (if (fx< lidx0 0) 0 lidx0))
-                 (nf (fxor flags (fxor (if (not (f64= hmax 0.0)) 1 0) (if (not (f64= lmax 0.0)) 2 0))))
-                 ((m1 !f64-vec) (f64-vec-set meta ri hmax))
-                 ((m2 !f64-vec) (f64-vec-set m1 (fx+ bm ri) lmax))
-                 ((m3 !f64-vec) (f64-vec-set m2 (fx+ (fxshl bm 1) ri) (f64 hidx)))
-                 ((m4 !f64-vec) (f64-vec-set m3 (fx+ (fx* 3 bm) ri) (f64 lidx)))
-                 ((m5 !f64-vec) (f64-vec-set m4 (fx+ (fxshl bm 2) ri) (f64 hidx2)))
-                 ((m6 !f64-vec) (f64-vec-set m5 (fx+ (fx* 5 bm) ri) (f64 lidx2))))
-            (w8a16-scan-meta a r0 (fx+ r 1) r1 bm k nf m6))))))
+      (let* ((ri (fx- r r0))
+             ((m1 !f64-vec) (w8a16-find-ext2 a (fx* r k) 0 k 0.0 -1 0.0 -1 0.0 -1 0.0 -1 ri bm meta))
+             (nf (fxor flags (fxor (if (not (f64= (f64-vec-ref m1 ri) 0.0)) 1 0)
+                                   (if (not (f64= (f64-vec-ref m1 (fx+ bm ri)) 0.0)) 2 0)))))
+        (w8a16-scan-meta a r0 (fx+ r 1) r1 bm k nf m1))))
 
   ;; Fills pre-allocated band buffer (is-hi=t -> hi band, nil -> lo band) for rows [r..r1) from meta extrema.
   (def- w8a16-fill-block ((a f64-vec) (meta &f64-vec) (r0 i64) (r i64) (r1 i64) (bm i64) (k i64)
@@ -1358,13 +1360,13 @@
                  (not (f64= (f64-vec-ref meta (fx+ m-off (fx+ ri 2))) 0.0))
                  (not (f64= (f64-vec-ref meta (fx+ m-off (fx+ ri 3))) 0.0)))
             (let* ((ob (fx+ (fx* r n) j0))
-                   ((z0 !f64-vec) (ptq-zero-f64v (ptq-zero-f64v (ptq-zero-f64v (ptq-zero-f64v acc 0 tc) 256 (fx+ 256 tc))
-                                                                512 (fx+ 512 tc)) 768 (fx+ 768 tc)))
+                   ((z0 !f64-vec) (ptq-zero-f64v (ptq-zero-f64v (ptq-zero-f64v (ptq-zero-f64v acc 0 tc) 264 (fx+ 264 tc))
+                                                                528 (fx+ 528 tc)) 792 (fx+ 792 tc)))
                    ((a1 !f64-vec) (ptq-gemm-r4-k buf (fx* ri k) k wt j0 0 ld tc z0))
                    ((o1 !f64-vec)
-                    (ptq-store-row a1 768 (fx+ ob (fx* n 3)) 0 tc
-                      (ptq-store-row a1 512 (fx+ ob (fxshl n 1)) 0 tc
-                        (ptq-store-row a1 256 (fx+ ob n) 0 tc (ptq-store-row a1 0 ob 0 tc out))))))
+                    (ptq-store-row a1 792 (fx+ ob (fx* n 3)) 0 tc
+                      (ptq-store-row a1 528 (fx+ ob (fxshl n 1)) 0 tc
+                        (ptq-store-row a1 264 (fx+ ob n) 0 tc (ptq-store-row a1 0 ob 0 tc out))))))
               (w8a16-panel-r4 buf meta m-off wt r0 (fx+ r 4) r1 j0 tc k n ld a1 o1)))
            ((f64= (f64-vec-ref meta (fx+ m-off ri)) 0.0)
             (w8a16-panel-r4 buf meta m-off wt r0 (fx+ r 1) r1 j0 tc k n ld acc out))
@@ -1388,7 +1390,7 @@
       ((fx>= j0 n) out)
       (t
        (let* ((rem (fx- n j0)) (tc (if (fx> rem 256) 256 rem))
-              ((o1 !f64-vec) (w8a16-panel-r4 buf meta m-off wt r0 r0 r1 j0 tc k n ld (f64-vec-make 1024 0.0) out)))
+              ((o1 !f64-vec) (w8a16-panel-r4 buf meta m-off wt r0 r0 r1 j0 tc k n ld (f64-vec-make 1056 0.0) out)))
          (w8a16-ktiles buf meta m-off wt r0 r1 (fx+ j0 256) k n ld o1)))))
 
   ;; Finalizes single-band W8A16 rows [r..r1) in place using 8-wide AVX-512 scaling + O(1) 2nd-extremum zero-weight fixup.
@@ -1541,7 +1543,7 @@
          (let* ((safe-s (and (all-safe-scale-p as 0 need-as) (all-safe-scale-p ws 0 n)))
                 (ld (ptq-pad-ld-f64 n)))
            (cons 'ok (matmul-w8a8-f64-rows (cdr va) as dyn (cdr vw) ws bias safe-s
-                                           0 m 32 n ld ka (f64-vec-make (fx* m n) 0.0)))))
+                                           0 m 64 n ld ka (f64-vec-make (fx* m n) 0.0)))))
         (t
          (cons 'ok (matmul-w8a8-u8-rows (cdr va) as dyn (cdr vw) ws
                                         bias 0 m n ka (f64-vec-make (fx* m n) 0.0)))))))
