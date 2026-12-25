@@ -16,6 +16,62 @@
 ;; Return true if string s contains any byte outside 7-bit ASCII.
 (def has-non-ascii? (s)
   (has-non-ascii-at s 0 (len s)))
+;; Return true if path p is a `.lean` source file (rejects bare `.lean` or `dir/.lean`).
+(def is-lean-path? (p)
+  (let ((n (len p)))
+    (and (> n 5) (str/ends-with p ".lean") (not (= (byte p (- n 6)) 47)))))
+;; Return true if non-ASCII Unicode scalar cp is valid Lean 4 mathematical syntax/ident.
+;; Excludes BiDi/format/invisible/control chars, em/en dashes, and non-math prose.
+(def lean-unicode-allowed-cp? (cp)
+  (or (= cp 171) (= cp 172) (= cp 177) (= cp 178) (= cp 179)
+      (= cp 183) (= cp 185) (= cp 187) (= cp 215) (= cp 247)
+      (and (>= cp 913) (<= cp 929))
+      (and (>= cp 931) (<= cp 937))
+      (and (>= cp 945) (<= cp 969))
+      (= cp 981) (= cp 1013)
+      (and (>= cp 7522) (<= cp 7530))
+      (= cp 8242) (= cp 8243) (= cp 8249) (= cp 8250)
+      (= cp 8304) (= cp 8305)
+      (and (>= cp 8308) (<= cp 8334))
+      (and (>= cp 8336) (<= cp 8348))
+      (= cp 8450) (= cp 8461) (= cp 8467) (= cp 8469)
+      (= cp 8473) (= cp 8474) (= cp 8477) (= cp 8484) (= cp 8501)
+      (and (>= cp 8592) (<= cp 8959))
+      (and (>= cp 8968) (<= cp 8971))
+      (= cp 9656) (= cp 9666)
+      (and (>= cp 10214) (<= cp 10223))
+      (and (>= cp 10229) (<= cp 10239))
+      (and (>= cp 10496) (<= cp 11007))
+      (= cp 11388)))
+;; Tail-recursive strict RFC 3629 UTF-8 checker for `.lean` added lines.
+;; Returns true if s[i..n) has invalid/overlong/surrogate UTF-8 or a disallowed scalar.
+(def has-disallowed-lean-unicode-at (s i n)
+  (if (>= i n)
+    nil
+    (let ((b0 (byte s i)))
+      (cond
+        ((< b0 128) (has-disallowed-lean-unicode-at s (+ i 1) n))
+        ((and (>= b0 194) (<= b0 207) (< (+ i 1) n))
+         (let ((b1 (byte s (+ i 1))))
+           (if (and (>= b1 128) (<= b1 191))
+             (let ((cp (+ (* (- b0 192) 64) (- b1 128))))
+               (if (lean-unicode-allowed-cp? cp)
+                 (has-disallowed-lean-unicode-at s (+ i 2) n)
+                 t))
+             t)))
+        ((and (or (= b0 225) (= b0 226)) (< (+ i 2) n))
+         (let ((b1 (byte s (+ i 1)))
+               (b2 (byte s (+ i 2))))
+           (if (and (>= b1 128) (<= b1 191) (>= b2 128) (<= b2 191))
+             (let ((cp (+ (* (- b0 224) 4096) (+ (* (- b1 128) 64) (- b2 128)))))
+               (if (lean-unicode-allowed-cp? cp)
+                 (has-disallowed-lean-unicode-at s (+ i 3) n)
+                 t))
+             t)))
+        (t t)))))
+;; Return true if s has invalid UTF-8 or any non-ASCII scalar disallowed in `.lean`.
+(def has-disallowed-lean-unicode? (s)
+  (has-disallowed-lean-unicode-at s 0 (len s)))
 ;; Return lowercased ASCII byte code for c.
 (def to-lower-byte (c)
   (if (and (>= c 65) (<= c 90)) (+ c 32) c))
@@ -1241,24 +1297,67 @@
     (or (contains-ci? line h1)
         (contains-ci? line h2)
         (has-blocked-token? line))))
-;; Tail-recursive counter for binary blob entries in `git diff --numstat`.
-(def count-binary-lines (xs hits)
-  (if (null xs)
+;; Return true if ASCII path `p` ends with lowercase suffix `sfx` (case-insensitive).
+(def ends-with-ci? (p sfx)
+  (let ((n (len p))
+        (m (len sfx)))
+    (and (>= n m) (match-ci-at p (- n m) sfx 0 m))))
+;; Return true if ASCII path `p` starts with lowercase prefix `pfx` (case-insensitive).
+(def starts-with-ci? (p pfx)
+  (let ((n (len p))
+        (m (len pfx)))
+    (and (>= n m) (match-ci-at p 0 pfx 0 m))))
+;; Return true if `dst` is a forbidden destination path for an R100 binary move.
+(def forbidden-bin-dst? (dst)
+  (or (ends-with-ci? dst ".a") (ends-with-ci? dst ".o")
+      (ends-with-ci? dst ".so") (contains-ci? dst ".so.")
+      (ends-with-ci? dst ".dylib") (ends-with-ci? dst ".dll")
+      (ends-with-ci? dst ".exe")
+      (and (ends-with-ci? dst ".wasm") (not (starts-with-ci? dst "docs/")))
+      (starts-with-ci? dst "build/") (starts-with-ci? dst "ext/ml/build/")
+      (starts-with-ci? dst ".build_cache/") (contains-ci? dst "/.build_cache/")
+      (starts-with-ci? dst "src/") (starts-with-ci? dst ".githooks/")
+      (starts-with-ci? dst ".github/")
+      (ends-with-ci? dst ".aln") (ends-with-ci? dst ".als")
+      (ends-with-ci? dst ".lean")
+      (is-markdown-path? dst) (is-html-path? dst)
+      (and (= (len dst) 10) (match-ci-at dst 0 "install.sh" 0 10))
+      (and (= (len dst) 11) (match-ci-at dst 0 "install.ps1" 0 11))
+      (starts-with-ci? dst "packaging/")))
+;; Parse NUL-delimited `git diff --numstat -z -M100% --diff-filter=ACMRT` tokens.
+;; Exempts only binary rename pairs present in `r100-moves`; returns -1 on malformed input.
+(def count-numstat-z (toks r100-moves hits)
+  (if (null toks)
     hits
-    (let ((ln (car xs)))
-      (if (str/starts-with ln "-\t-\t")
-        (count-binary-lines (cdr xs) (+ hits 1))
-        (count-binary-lines (cdr xs) hits)))))
-;; Count binary blob entries in `git diff --numstat <range>` (returns -1 on git failure).
-(def count-binary-blobs (range) (!exec)
+    (let* ((tok (car toks))
+           (n (len tok))
+           (t1 (find-byte-from tok 0 n 9))
+           (t2 (if (> t1 0) (find-byte-from tok (+ t1 1) n 9) -1)))
+      (if (< t2 0)
+        -1
+        (let ((is-bin (str/starts-with tok "-\t-\t")))
+          (if (= (+ t2 1) n)
+            (let ((rest1 (cdr toks)))
+              (if (or (null rest1) (null (cdr rest1)))
+                -1
+                (let* ((key (cat (car rest1) (bytes-byte 0) (car (cdr rest1))))
+                       (exempt (and is-bin (map-get-or r100-moves key nil)))
+                       (nhits (if (and is-bin (not exempt)) (+ hits 1) hits)))
+                  (count-numstat-z (cdr (cdr rest1)) r100-moves nhits))))
+            (count-numstat-z (cdr toks) r100-moves (if is-bin (+ hits 1) hits))))))))
+;; Count non-exempt binary entries in `git diff --numstat -z -M100% --diff-filter=ACMRT`.
+(def count-binary-blobs (range r100-moves) (!exec)
   (let ((res (sh/exec-cmd
                (list "git" "-c" "diff.external=" "-c" "core.quotePath=false"
                      "diff" "--no-relative" "--no-ext-diff" "--no-textconv"
-                     "--numstat" range "--")
+                     "--numstat" "-z" "-M100%" "--diff-filter=ACMRT" range "--")
                nil)))
     (if (not (= (at res 0) 0))
       -1
-      (count-binary-lines (str/split-lines (at res 1)) 0))))
+      (let ((sp (split-nul-strict (at res 1))))
+        (if (not (at sp 0))
+          -1
+          (count-numstat-z (at sp 1) r100-moves 0))))))
 ;; Strict NUL-delimited splitter for raw git output, returning `(ok toks)`.
 (def split-nul-strict-at (s start i n acc)
   (cond
@@ -1343,8 +1442,11 @@
         ((and in-hunk (str/starts-with ln "+"))
          (let* ((body (sub ln 1 (len ln)))
                 (nip (if (has-blocked-ip? body) (+ ip-hits 1) ip-hits))
-                (ok (and (equal cur-file "README.md") (map-get-or proof nl nil)))
-                (nas (if (and (not ok) (has-non-ascii? body)) (+ ascii-hits 1) ascii-hits)))
+                (bad-uni (cond
+                           ((and (equal cur-file "README.md") (map-get-or proof nl nil)) nil)
+                           ((is-lean-path? cur-file) (has-disallowed-lean-unicode? body))
+                           (t (has-non-ascii? body))))
+                (nas (if bad-uni (+ ascii-hits 1) ascii-hits)))
            (scan-diff-lines (cdr xs) cur-file t nip nas proof (+ nl 1))))
         (t (scan-diff-lines (cdr xs) cur-file in-hunk ip-hits ascii-hits proof nl))))))
 ;; Count consecutive occurrences of byte `ch` starting at index i.
@@ -2235,10 +2337,11 @@
        (split-single-spaces-at s (+ i 1) (+ i 1) n (cons (sub s start i) acc))))
     (t (split-single-spaces-at s start (+ i 1) n acc))))
 
-;; Parse NUL-delimited `git diff --raw -z` tokens into `(ip-paths md-entries bin-oids)`.
-(def parse-raw-diff-tokens (toks oid-len ip-paths md-entries bin-oids)
+;; Parse NUL-delimited `git diff --raw -z` into `(ip-paths md-entries bin-oids r100 dem)`.
+(def parse-raw-diff-tokens
+  (toks oid-len ip-paths md-entries bin-oids seen-src r100-moves dem-oids)
   (if (null toks)
-    (list ip-paths md-entries bin-oids)
+    (list ip-paths md-entries bin-oids r100-moves dem-oids)
     (let* ((hdr (car toks))
            (rest1 (cdr toks)))
       (if (or (null rest1) (not (str/starts-with hdr ":")))
@@ -2259,18 +2362,39 @@
                 (let ((is-cr (or (str/starts-with st "C") (str/starts-with st "R"))))
                   (if (and is-cr (null (cdr rest1)))
                     nil
-                    (let* ((dst-path (if is-cr (car (cdr rest1)) (car rest1)))
+                    (let* ((src-path (if is-cr (car rest1) ""))
+                           (dst-path (if is-cr (car (cdr rest1)) (car rest1)))
                            (next-toks (if is-cr (cdr (cdr rest1)) (cdr rest1)))
-                           (is-mod (equal st "M"))
-                           (is-reg (regular-mode? dst-mode))
-                           (doc (or (is-markdown-path? dst-path) (is-html-path? dst-path)))
-                           (ip1 (if is-mod ip-paths (cons dst-path ip-paths)))
-                           (md1 (if (and doc is-reg)
-                                  (cons (list dst-path (and is-mod src-oid) dst-oid)
-                                        md-entries)
-                                  md-entries))
-                           (bo1 (if is-reg (cons dst-oid bin-oids) bin-oids)))
-                      (parse-raw-diff-tokens next-toks oid-len ip1 md1 bo1))))))))))))
+                           (is-ren (str/starts-with st "R")))
+                      (if (and is-ren (map-get-or seen-src src-path nil))
+                        nil
+                        (let* ((is-mod (equal st "M"))
+                               (is-reg (regular-mode? dst-mode))
+                               (pure-r100 (and (equal st "R100") is-reg
+                                               (equal src-mode dst-mode)
+                                               (equal src-oid dst-oid)
+                                               (not (equal src-path dst-path))
+                                               (not (forbidden-bin-dst? dst-path))))
+                               (doc (or (is-markdown-path? dst-path) (is-html-path? dst-path)))
+                               (ip1 (if is-mod ip-paths (cons dst-path ip-paths)))
+                               (md1 (if (and doc is-reg)
+                                      (cons (list dst-path (and is-mod src-oid) dst-oid)
+                                            md-entries)
+                                      md-entries))
+                               (bo1 (if (and is-reg (not pure-r100))
+                                      (cons dst-oid bin-oids)
+                                      bin-oids))
+                               (ss1 (if is-ren (put seen-src src-path t) seen-src))
+                               (rm1 (if pure-r100
+                                      (put r100-moves
+                                        (cat src-path (bytes-byte 0) dst-path) t)
+                                      r100-moves))
+                               (dm1 (if (and is-reg (is-lean-path? src-path)
+                                             (not (is-lean-path? dst-path)))
+                                      (cons dst-oid dem-oids)
+                                      dem-oids)))
+                          (parse-raw-diff-tokens
+                            next-toks oid-len ip1 md1 bo1 ss1 rm1 dm1))))))))))))))
 ;; Inspect raw blob bytes by OID via `git cat-file blob` and count blobs containing NUL.
 (def scan-nul-blobs (oids hits) (!exec)
   (if (null oids)
@@ -2281,6 +2405,14 @@
         (let* ((raw (at res 1))
                (has-nul (has-byte-at? raw 0 (len raw) 0)))
           (scan-nul-blobs (cdr oids) (+ hits (if has-nul 1 0))))))))
+;; Inspect raw blob bytes by OID via `git cat-file blob` and count non-ASCII blobs.
+(def scan-non-ascii-blobs (oids hits) (!exec)
+  (if (null oids)
+    hits
+    (let ((res (sh/exec-cmd (list "git" "cat-file" "blob" (car oids)) nil)))
+      (if (not (= (at res 0) 0))
+        -1
+        (scan-non-ascii-blobs (cdr oids) (+ hits (if (has-non-ascii? (at res 1)) 1 0)))))))
 ;; Split a whole document into CommonMark lines.
 (def- text-lines (s) (split-lines-cm s 0 0 (len s) nil))
 ;; Preserve the rendered-table multiset comparison for ordinary Markdown and HTML.
@@ -2655,12 +2787,110 @@
        (run-gfm-golden-case (deep-list-table-doc 49 "- *" 202) 0)
        (run-gfm-golden-case (deep-list-table-doc 49 "-" 200) 1))))
 
+;; Check every item in `xs` against predicate `pred` expecting boolean `want`.
+(def- st-check-list (xs pred want fails)
+  (if (null xs)
+    fails
+    (let ((ok (if want (pred (car xs)) (not (pred (car xs))))))
+      (st-check-list (cdr xs) pred want (if ok fails (+ fails 1))))))
+;; Unit selftests for Lean 4 math Unicode allowlist, strict UTF-8, and R100 binary moves.
+(def- run-r100-lean-selftest ()
+  (let* ((oid1 "1111111111111111111111111111111111111111")
+         (oid2 "2222222222222222222222222222222222222222")
+         (ok-cps
+           '(171 172 177 178 179 183 185 187 215 247 913 929 931 937 945 955 969 981 1013
+             7522 7530 8242 8243 8249 8250 8304 8305 8308 8334 8336 8348 8450 8461 8467
+             8469 8473 8474 8477 8484 8501 8592 8704 8959 8968 8971 9656 9666 10214 10216
+             10217 10223 10229 10239 10496 11007 11388))
+         (bad-cps
+           '(160 167 170 173 176 180 182 184 186 188 214 216 246 248 912 930 938 944 970
+             980 982 1012 1014 1072 7521 7531 8203 8206 8211 8212 8226 8238 8241 8244 8248
+             8251 8294 8303 8306 8307 8335 8349 8449 8451 8460 8462 8466 8468 8470 8472
+             8475 8476 8478 8483 8485 8500 8502 8591 8960 8967 8972 9655 9657 9665 9667
+             10213 10224 10228 10240 10495 11008 11387 11389 65279))
+         (bad-dsts
+           '("a.a" "a.O" ".so" "a.so" "libx.so.1" "a.dylib" "a.DLL" "a.exe" "tests/a.wasm"
+             "build/a.bin" "ext/ml/build/a.bin" ".build_cache/x" "a/.build_cache/x"
+             "src/" "src/a.bin" ".githooks/a" ".github/a" "a.aln" "a.ALS" "a.lean" "a.md"
+             "a.html" "install.sh" "INSTALL.PS1" "packaging/a.bin"))
+         (ok-dsts
+           '("tests/ml/fixtures/golden/b.safetensors" "tests/data/x.png" "docs/app.wasm"
+             "examples/a.bin" "install.sh.bak" "install.ps1.bak" "my_src/a.bin"))
+         (ok-utf8
+           '("61" "c2ab" "cebf" "cf80" "cfb5" "e1b5a2" "e28880" "e28bbf" "e28692" "e289a4"
+             "e29fa8" "e29fa9"))
+         (bad-utf8
+           '("80" "c1ab" "c2" "c27f" "c2a0" "c2c0" "c3a9" "cf7f" "cec0" "d0b0" "e082ac"
+             "e1c0b2" "e275a2" "e288" "e2887f" "e288c0" "e280ae" "e28094" "e28093"
+             "e2808b" "e281a6" "eda080" "efbbbf" "f09f9880"))
+         (mk-r (lambda (sm dm so do st) (cat ":" sm " " dm " " so " " do " " st)))
+         (p-ok (parse-raw-diff-tokens
+                 (list (mk-r "100644" "100644" oid1 oid1 "R100") "a.bin" "b.bin")
+                 40 nil nil nil (map) (map) nil))
+         (p-c100 (parse-raw-diff-tokens
+                   (list (mk-r "100644" "100644" oid1 oid1 "C100") "a.bin" "b.bin")
+                   40 nil nil nil (map) (map) nil))
+         (p-r99 (parse-raw-diff-tokens
+                  (list (mk-r "100644" "100644" oid1 oid1 "R99") "a.bin" "b.bin")
+                  40 nil nil nil (map) (map) nil))
+         (p-mod (parse-raw-diff-tokens
+                  (list (mk-r "100644" "100755" oid1 oid1 "R100") "a.bin" "b.bin")
+                  40 nil nil nil (map) (map) nil))
+         (p-oid (parse-raw-diff-tokens
+                  (list (mk-r "100644" "100644" oid1 oid2 "R100") "a.bin" "b.bin")
+                  40 nil nil nil (map) (map) nil))
+         (p-same (parse-raw-diff-tokens
+                   (list (mk-r "100644" "100644" oid1 oid1 "R100") "a.bin" "a.bin")
+                   40 nil nil nil (map) (map) nil))
+         (p-sym (parse-raw-diff-tokens
+                  (list (mk-r "120000" "120000" oid1 oid1 "R100") "a.lean" "b.aln")
+                  40 nil nil nil (map) (map) nil))
+         (p-forb (parse-raw-diff-tokens
+                   (list (mk-r "100644" "100644" oid1 oid1 "R100") "a.bin" "a.so")
+                   40 nil nil nil (map) (map) nil))
+         (p-dup (parse-raw-diff-tokens
+                  (list (mk-r "100644" "100644" oid1 oid1 "R100") "a.bin" "b.bin"
+                        (mk-r "100644" "100644" oid1 oid1 "R100") "a.bin" "c.bin")
+                  40 nil nil nil (map) (map) nil))
+         (p-dem (parse-raw-diff-tokens
+                  (list (mk-r "100644" "100644" oid1 oid1 "R100") "a.lean" "a.aln")
+                  40 nil nil nil (map) (map) nil))
+         (p-l2l (parse-raw-diff-tokens
+                  (list (mk-r "100644" "100644" oid1 oid1 "R100") "a.lean" "b.lean")
+                  40 nil nil nil (map) (map) nil))
+         (rm (at p-ok 3)))
+    (+ (st-check-list ok-cps lean-unicode-allowed-cp? t 0)
+       (st-check-list bad-cps lean-unicode-allowed-cp? nil 0)
+       (st-check-list bad-dsts forbidden-bin-dst? t 0)
+       (st-check-list ok-dsts forbidden-bin-dst? nil 0)
+       (st-check-list '("a.lean" "bench/verify/Foo.lean") is-lean-path? t 0)
+       (st-check-list '(".lean" "dir/.lean" "a.LEAN" "a.lean.md" "a.aln") is-lean-path? nil 0)
+       (st-check-list ok-utf8 (lambda (h) (has-disallowed-lean-unicode? (str/hex-to-bytes h)))
+                      nil 0)
+       (st-check-list bad-utf8 (lambda (h) (has-disallowed-lean-unicode? (str/hex-to-bytes h)))
+                      t 0)
+       (if (and (null (at p-ok 2)) (map-get-or rm (cat "a.bin" (bytes-byte 0) "b.bin") nil)
+                (= (len (at p-dem 4)) 1) (null (at p-l2l 4))) 0 1)
+       (if (and (= (len (at p-c100 2)) 1) (= (len (at p-r99 2)) 1) (= (len (at p-mod 2)) 1)
+                (= (len (at p-oid 2)) 1) (= (len (at p-same 2)) 1) (= (len (at p-forb 2)) 1)
+                (null p-dup) (null (at p-sym 2)) (null (at p-sym 4))
+                (not (map-get-or (at p-sym 3) (cat "a.lean" (bytes-byte 0) "b.aln") nil))) 0 1)
+       (if (and (= (count-numstat-z (list "-\t-\t" "a.bin" "b.bin") rm 0) 0)
+                (= (count-numstat-z (list "-\t-\t" "a.bin" "c.bin") rm 0) 1)
+                (= (count-numstat-z (list "-\t-\t\t") rm 0) 1)
+                (= (count-numstat-z (list "0\t0\t" "a.txt" "b.txt") rm 0) 0)
+                (= (count-numstat-z (list "bad") rm 0) -1)
+                (= (count-numstat-z (list "1\tbad") rm 0) -1)
+                (= (count-numstat-z (list "\t\tfoo") rm 0) -1)
+                (= (count-numstat-z (list "-\t-\t" "only1") rm 0) -1)) 0 1))))
+
 ;; Run all offline GFM and HTML5 golden selftest suites.
 (def run-gfm-selftest () (!io)
   (let ((fails (+ (run-gfm-selftest-part1) (run-gfm-selftest-part2)
-                  (run-gfm-selftest-part3) (run-gfm-depth-selftest))))
+                  (run-gfm-selftest-part3) (run-gfm-depth-selftest)
+                  (run-r100-lean-selftest))))
     (if (= fails 0)
-      (progn (print "[PASS] check-oss-hygiene.aln GFM golden selftest (245/245)") 0)
+      (progn (print "[PASS] check-oss-hygiene.aln GFM+R100+Lean selftest (245+ OK)") 0)
       (progn (print (cat "[FAIL] check-oss-hygiene.aln GFM golden selftest fails=" (str fails))) 1))))
 
 ;; Entry point: verify git range (default origin/main...HEAD) for pure-OSS hygiene, or `--selftest`.
@@ -2697,13 +2927,15 @@
               (progn
                 (print (cat "[FAIL] git diff/log failed for range: " raw-range))
                 1)
-              (let* ((bins-numstat (count-binary-blobs range))
-                     (raw-out (at rres 1))
+              (let* ((raw-out (at rres 1))
                      (raw-split (split-nul-strict raw-out))
                      (raw-nul-ok (at raw-split 0))
                      (raw-toks (at raw-split 1))
                      (oid-len (len (at rtrip 1)))
-                     (parsed (if raw-nul-ok (parse-raw-diff-tokens raw-toks oid-len nil nil nil) nil)))
+                     (parsed (if raw-nul-ok
+                               (parse-raw-diff-tokens
+                                 raw-toks oid-len nil nil nil (map) (map) nil)
+                               nil)))
                 (if (or (not raw-nul-ok) (and (> (len raw-toks) 0) (null parsed)))
                   (progn
                     (print (cat "[FAIL] failed to parse git diff --raw output for range: " raw-range))
@@ -2711,14 +2943,18 @@
                   (let* ((acr-paths (if (null parsed) nil (at parsed 0)))
                          (md-entries (if (null parsed) nil (at parsed 1)))
                          (bin-oids (if (null parsed) nil (at parsed 2)))
+                         (r100-moves (if (null parsed) (map) (at parsed 3)))
+                         (dem-oids (if (null parsed) nil (at parsed 4)))
+                         (bins-numstat (count-binary-blobs range r100-moves))
                          (bins-nul (scan-nul-blobs bin-oids 0))
+                         (dem-ascii (scan-non-ascii-blobs dem-oids 0))
                          (bins
                            (cond
                              ((or (< bins-numstat 0) (< bins-nul 0)) -1)
                              ((> bins-nul bins-numstat) bins-nul)
                              (t bins-numstat)))
                          (docs (scan-md-raw-entries md-entries 0 nil)))
-                    (if (or (< bins 0) (null docs))
+                    (if (or (< bins 0) (< dem-ascii 0) (null docs))
                       (progn
                         (print (cat "[FAIL] git diff --numstat or markdown/HTML blob scan failed for range: " raw-range))
                         1)
@@ -2729,7 +2965,9 @@
                              (pcounts (scan-plain-lines acr-paths 0 0))
                              (lcounts (scan-plain-lines (str/split-lines (at lres 1)) 0 0))
                              (ip-hits (+ (+ (at counts 0) (at pcounts 0)) (at lcounts 0)))
-                             (ascii-hits (+ (+ (at counts 1) (at pcounts 1)) (at lcounts 1))))
+                             (ascii-hits (+ (+ (+ (at counts 1) (at pcounts 1))
+                                               (at lcounts 1))
+                                            dem-ascii)))
                         (if (or (> bins 0) (> ip-hits 0) (> ascii-hits 0) (> table-hits 0))
                           (progn
                             (print (cat "[FAIL] check-oss-hygiene (" raw-range "): STRICT_IP_HITS=" (str ip-hits)
