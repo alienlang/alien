@@ -1173,7 +1173,7 @@
                              "(if nil\n                    (res/Err \"bmp: invalid RLE delta\")\n                    (commands"))
          (miss77 (check-gif-bmp-caller-links gl gd br77 bd))
          ;; 78) BMP bmp_decode bmp-source-row bypassed in raster-bgr24
-         (bd78 (replace-once bd "(row (bg/bmp-source-row h top ny)))\n         (raster-bgr24" "(row ny))\n         (raster-bgr24"))
+         (bd78 (replace-once bd "(row (bg/bmp-source-row h top ny)))\n        (raster-bgr24" "(row ny))\n        (raster-bgr24"))
          (miss78 (check-gif-bmp-caller-links gl gd br bd78))
          ;; 79) BMP bmp_decode bmp-palette-colors wrapped in (fx* 0 ...)
          (bd79 (replace-once bd "(nc (bg/bmp-palette-colors bits used))" "(nc (fx* 0 (bg/bmp-palette-colors bits used)))"))
