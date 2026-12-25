@@ -1,0 +1,1475 @@
+;;; bench/ml/embed/gen_corpora_core.aln -- Capability-free core for deterministic AlienEmbed corpora generation.
+;;;
+;;; Generates deterministic text corpora (W1a Text-200, W1b Text-Mixed 3P+1P, W1c Text-450 & Long-Stress,
+;;; W3 VL product descriptions) and deterministic synthetic RGB product images encoded as Baseline DCT JPEG
+;;; (70%, i % 10 < 7) and RFC 6386 VP8 lossy WebP (30%, i % 10 >= 7) for W2 (Vision-SigLIP2) and W3 (Qwen3-VL-8B).
+;;;
+;;; Uses pure SplitMix64 (`random60`) with independent per-workload streams derived from `--seed` (default 20261217)
+;;; and Qwen3-calibrated pre-tokenization length accounting so generation requires zero Python, NumPy, PIL, or
+;;; external HuggingFace model downloads. Also provides pure strict CLI parsing, path validation, and overflow-free
+;;; `/proc/self/limits` + `/proc/self/fdinfo/<fd>` parsers for `RLIMIT_FSIZE` / `SIGXFSZ` preflight guards.
+;;;
+;;; Compiles cleanly with:
+;;;   build/alien --lib-dir lib --lib-dir bench/ml/embed --caps none --strict-types -O2 --verify-ir --lib \
+;;;     --file bench/ml/embed/gen_corpora_core.aln --out-obj <out.o>
+
+(module gen_corpora_core
+  (export Config make-config default-config
+          config-out-dir config-summary-json config-seed
+          config-text-200-count config-text-mixed-count config-text-450-count config-long-stress-count
+          config-vision-count config-vl-count config-vision-size config-vl-size config-quality
+          Args Help Bad Run
+          parse-args usage-text help-text
+          utf8-valid? validate-output-path path-dirname path-basename
+          generated-file-in-dir? generated-leaf-in-dir?
+          split-raw-segs split-clean-segs segs-has-dotdot? norm-seg-list
+          summary-rel-collides? summary-segs-collide?
+          summary-collides-lexically?
+          FsizeLimit Unlimited Finite Invalid
+          FdInfo make-fdinfo fdinfo-pos fdinfo-append
+          parse-fsize-limit parse-fdinfo dec-add-le? file-size-fits? fd-write-fits?
+          random60 stream-seed rand-range
+          words-vec word-count word-at word-tokens count-approx-tokens
+          sample-text-mixed-len sample-vl-text-len make-text-approx-tokens
+          percentile-i64 build-histogram percentile-hist-i64
+          TextCorpus make-textcorpus
+          textcorpus-content textcorpus-count textcorpus-p50 textcorpus-p95 textcorpus-p99
+          textcorpus-total-toks textcorpus-sha256-16 textcorpus-sha256-full
+          build-text-200 build-text-mixed build-text-450 build-long-stress build-vl-texts
+          format-corpus-line format-vision-manifest-line pad3
+          vision-image-size vision-image-is-jpeg? vision-image-name vl-image-name
+          render-vision-rgb render-vl-rgb encode-vision-image encode-vl-image
+          build-manifest-text
+          SummaryEntry make-summaryentry
+          ManifestSummary make-manifestsummary
+          render-summary-json)
+
+  (import result :as res)
+  (import crypto :as crypto)
+  (import jpeg_enc :as jenc)
+  (import webp_vp8_enc :as wenc)
+
+  ;; ---- Configuration & CLI ----
+
+  ;; Validated command-line configuration for one corpus generation run.
+  (struct Config
+    (out-dir str)
+    (summary-json str)
+    (seed i64)
+    (text-200-count i64)
+    (text-mixed-count i64)
+    (text-450-count i64)
+    (long-stress-count i64)
+    (vision-count i64)
+    (vl-count i64)
+    (vision-size i64)
+    (vl-size i64)
+    (quality i64))
+
+  ;; Result of parsing command-line arguments.
+  (data Args
+    (Help)
+    (Bad (message str))
+    (Run (config Config)))
+
+  ;; Default production configuration matching the original Python generator counts, sizes, quality, and seed.
+  (def default-config () -> Config
+    (make-config "./bench/ml/embed/data" "" 20261217 512 512 256 128 64 64 0 576 85))
+
+  ;; Short usage line printed on CLI errors (exit 2).
+  (def usage-text () -> str
+    "usage: gen_corpora.aln [-h] [--out-dir DIR] [--summary-json FILE] [--seed N] [--text-200-count N] [--text-mixed-count N] [--text-450-count N] [--long-stress-count N] [--vision-count N] [--vl-count N] [--vision-size N] [--vl-size N] [--quality N]")
+
+  ;; Full help message printed on -h/--help (exit 0).
+  (def help-text () -> str
+    (string-join
+      (list
+        (usage-text)
+        ""
+        "Generate deterministic SHA-256-hashed realistic corpora for AlienEmbed Text, Vision-SigLIP2, and Qwen3-VL-8B."
+        ""
+        "options:"
+        "  -h, --help               show this help message and exit"
+        "  --out-dir DIR            output root directory (default: ./bench/ml/embed/data)"
+        "  --summary-json FILE      optional atomic JSON summary output file"
+        "  --seed N                 deterministic SplitMix64 seed in [0, 1152921504606846975] (default: 20261217)"
+        "  --text-200-count N       W1a Text-200 document count in [1, 16384] (default: 512)"
+        "  --text-mixed-count N     W1b Text-Mixed document count in [1, 8192] (default: 512)"
+        "  --text-450-count N       W1c Text-450 document count in [1, 8192] (default: 256)"
+        "  --long-stress-count N    W1c Long-Stress document count in [1, 2048] (default: 128)"
+        "  --vision-count N         W2 Vision-SigLIP2 image count in [1, 2048] (default: 64)"
+        "  --vl-count N             W3 Qwen3-VL-8B multimodal item count in [1, 2048] (default: 64)"
+        "  --vision-size N          override W2 image size in [16, 2048], or 0 to cycle 384/512/640/768 (default: 0)"
+        "  --vl-size N              W3 image size in [16, 2048] (default: 576)"
+        "  --quality N              JPEG/WebP encoding quality in [1, 100] (default: 85)"
+        ""
+        "Values starting with '-' require --option=VALUE form. Paths must be valid UTF-8 without NUL, CR, or LF,"
+        "and must not end with '/', '.', or '..'. All ancestor directories must be readable non-symlink directories;"
+        "output files are published atomically (0644) into a single-writer trusted output directory.")
+      "\n"))
+
+  ;; Parse a non-empty ASCII decimal integer in [lo, hi] without fixnum overflow.
+  (def- parse-bounded-loop ((s str) (i i64) (n i64) (acc i64) (hi i64)) -> (res/Result i64 str)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          (res/Err (cat "invalid integer value: '" s "'"))
+          (let ((d (fx- c 48)))
+            (if (fx> acc (fx/ (fx- hi d) 10))
+              (res/Err (cat "integer out of range: '" s "'"))
+              (parse-bounded-loop s (fx+ i 1) n (fx+ (fx* acc 10) d) hi)))))))
+
+  ;; Parse an ASCII decimal integer within [lo, hi], rejecting signs, spaces, non-digits, and overflow.
+  (def- parse-bounded-i64 ((opt str) (s str) (lo i64) (hi i64)) -> (res/Result i64 str)
+    (if (fx= (len s) 0)
+      (res/Err (cat "argument " opt ": expected an integer in [" (str lo) ", " (str hi) "]"))
+      (match (parse-bounded-loop s 0 (len s) 0 hi)
+        ((res/Err e) (res/Err (cat "argument " opt ": " e)))
+        ((res/Ok v)
+         (if (fx< v lo)
+           (res/Err (cat "argument " opt ": value " (str v) " is below minimum " (str lo)))
+           (res/Ok v))))))
+
+  ;; Update one field of Config by slot index.
+  (def- cfg-with-str ((c Config) (slot i64) (v str)) -> Config
+    (make-config
+      (if (fx= slot 0) v (config-out-dir c))
+      (if (fx= slot 1) v (config-summary-json c))
+      (config-seed c)
+      (config-text-200-count c)
+      (config-text-mixed-count c)
+      (config-text-450-count c)
+      (config-long-stress-count c)
+      (config-vision-count c)
+      (config-vl-count c)
+      (config-vision-size c)
+      (config-vl-size c)
+      (config-quality c)))
+
+  ;; Update one integer field of Config by slot index.
+  (def- cfg-with-i64 ((c Config) (slot i64) (v i64)) -> Config
+    (make-config
+      (config-out-dir c)
+      (config-summary-json c)
+      (if (fx= slot 2) v (config-seed c))
+      (if (fx= slot 3) v (config-text-200-count c))
+      (if (fx= slot 4) v (config-text-mixed-count c))
+      (if (fx= slot 5) v (config-text-450-count c))
+      (if (fx= slot 6) v (config-long-stress-count c))
+      (if (fx= slot 7) v (config-vision-count c))
+      (if (fx= slot 8) v (config-vl-count c))
+      (if (fx= slot 9) v (config-vision-size c))
+      (if (fx= slot 10) v (config-vl-size c))
+      (if (fx= slot 11) v (config-quality c))))
+
+  ;; Map option name to slot id (0..11), 12 for help, or -1 for unknown.
+  (def- opt-slot ((name str)) -> i64
+    (cond
+      ((equal name "--out-dir") 0)
+      ((equal name "--summary-json") 1)
+      ((equal name "--seed") 2)
+      ((equal name "--text-200-count") 3)
+      ((equal name "--text-mixed-count") 4)
+      ((equal name "--text-450-count") 5)
+      ((equal name "--long-stress-count") 6)
+      ((equal name "--vision-count") 7)
+      ((equal name "--vl-count") 8)
+      ((equal name "--vision-size") 9)
+      ((equal name "--vl-size") 10)
+      ((equal name "--quality") 11)
+      ((or (equal name "-h") (equal name "--help")) 12)
+      (t -1)))
+
+  ;; Canonical option label for duplicate diagnostics.
+  (def- opt-label ((slot i64)) -> str
+    (cond
+      ((fx= slot 0) "--out-dir")
+      ((fx= slot 1) "--summary-json")
+      ((fx= slot 2) "--seed")
+      ((fx= slot 3) "--text-200-count")
+      ((fx= slot 4) "--text-mixed-count")
+      ((fx= slot 5) "--text-450-count")
+      ((fx= slot 6) "--long-stress-count")
+      ((fx= slot 7) "--vision-count")
+      ((fx= slot 8) "--vl-count")
+      ((fx= slot 9) "--vision-size")
+      ((fx= slot 10) "--vl-size")
+      ((fx= slot 11) "--quality")
+      (t "-h/--help")))
+
+  ;; True for a UTF-8 continuation byte 0x80..0xBF.
+  (def- utf8-cont? ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Validate strict RFC 3629 UTF-8 across s[i..n), rejecting overlongs, surrogates, and > U+10FFFF.
+  (def- utf8-valid-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b0 (byte s i)))
+        (cond
+          ((fx< b0 128) (utf8-valid-loop s (fx+ i 1) n))
+          ((and (fx>= b0 194) (fx<= b0 223))
+           (if (and (fx< (fx+ i 1) n) (utf8-cont? (byte s (fx+ i 1))))
+             (utf8-valid-loop s (fx+ i 2) n)
+             nil))
+          ((and (fx>= b0 224) (fx<= b0 239))
+           (if (fx< (fx+ i 2) n)
+             (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+               (if (and (utf8-cont? b2)
+                        (cond
+                          ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                          ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                          (t (utf8-cont? b1))))
+                 (utf8-valid-loop s (fx+ i 3) n)
+                 nil))
+             nil))
+          ((and (fx>= b0 240) (fx<= b0 244))
+           (if (fx< (fx+ i 3) n)
+             (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
+               (if (and (utf8-cont? b2) (utf8-cont? b3)
+                        (cond
+                          ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
+                          ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
+                          (t (utf8-cont? b1))))
+                 (utf8-valid-loop s (fx+ i 4) n)
+                 nil))
+             nil))
+          (t nil)))))
+
+  ;; True when `s` is strictly valid RFC 3629 UTF-8.
+  (def utf8-valid? ((s str)) -> bool
+    (utf8-valid-loop s 0 (len s)))
+
+  ;; Validate a CLI path string: non-empty, valid UTF-8, and free of NUL, LF, and CR.
+  (def- validate-cli-path ((opt str) (val str)) -> (res/Result str str)
+    (cond
+      ((fx= (len val) 0) (res/Err (cat "argument " opt ": path must not be empty")))
+      ((fx>= (bytes-find-byte val 0 0) 0) (res/Err (cat "argument " opt ": path must not contain NUL")))
+      ((fx>= (bytes-find-byte val 0 10) 0) (res/Err (cat "argument " opt ": path must not contain LF")))
+      ((fx>= (bytes-find-byte val 0 13) 0) (res/Err (cat "argument " opt ": path must not contain CR")))
+      ((not (utf8-valid? val)) (res/Err (cat "argument " opt ": path must be valid UTF-8")))
+      (t (res/Ok val))))
+
+  ;; Apply one parsed value for a known non-help option slot.
+  ;; Document counts are bounded so even worst-case corpus strings stay strictly below Alien's 64 MiB string limit.
+  (def- apply-opt ((c Config) (slot i64) (val str)) -> (res/Result Config str)
+    (let ((opt (opt-label slot)))
+      (cond
+        ((or (fx= slot 0) (fx= slot 1))
+         (match (validate-cli-path opt val)
+           ((res/Ok v) (res/Ok (cfg-with-str c slot v)))
+           ((res/Err e) (res/Err e))))
+        ((fx= slot 2)
+         (match (parse-bounded-i64 opt val 0 1152921504606846975)
+           ((res/Ok v) (res/Ok (cfg-with-i64 c slot v)))
+           ((res/Err e) (res/Err e))))
+        ((fx= slot 3)
+         (match (parse-bounded-i64 opt val 1 16384)
+           ((res/Ok v) (res/Ok (cfg-with-i64 c slot v)))
+           ((res/Err e) (res/Err e))))
+        ((or (fx= slot 4) (fx= slot 5))
+         (match (parse-bounded-i64 opt val 1 8192)
+           ((res/Ok v) (res/Ok (cfg-with-i64 c slot v)))
+           ((res/Err e) (res/Err e))))
+        ((or (fx= slot 6) (fx= slot 7) (fx= slot 8))
+         (match (parse-bounded-i64 opt val 1 2048)
+           ((res/Ok v) (res/Ok (cfg-with-i64 c slot v)))
+           ((res/Err e) (res/Err e))))
+        ((fx= slot 9)
+         (match (parse-bounded-i64 opt val 0 2048)
+           ((res/Ok v)
+            (if (and (fx> v 0) (fx< v 16))
+              (res/Err (cat "argument " opt ": value must be 0 or in [16, 2048]"))
+              (res/Ok (cfg-with-i64 c slot v))))
+           ((res/Err e) (res/Err e))))
+        ((fx= slot 10)
+         (match (parse-bounded-i64 opt val 16 2048)
+           ((res/Ok v) (res/Ok (cfg-with-i64 c slot v)))
+           ((res/Err e) (res/Err e))))
+        (t
+         (match (parse-bounded-i64 opt val 1 100)
+           ((res/Ok v) (res/Ok (cfg-with-i64 c slot v)))
+           ((res/Err e) (res/Err e)))))))
+
+  ;; True when token starts with ASCII '-' (requires --opt=VALUE form).
+  (def- dash-leading? ((s str)) -> bool
+    (and (fx> (len s) 0) (fx= (byte s 0) 45)))
+
+  ;; Recursive CLI parser tracking seen flags via bitmask (no map-keys).
+  (def- parse-loop ((xs (list str)) (cfg Config) (seen i64)) -> Args
+    (if (null xs)
+      (if (not (fx= (fxand seen (fxshl 1 12)) 0)) (Help) (Run cfg))
+      (let* ((tok (car xs))
+             (rest (cdr xs))
+             (eqi (string-find tok "=" 0))
+             (has-eq (fx>= eqi 0))
+             (name (if has-eq (sub tok 0 eqi) tok))
+             (slot (opt-slot name)))
+        (cond
+          ((fx< slot 0) (Bad (cat "unrecognized argument: " tok)))
+          ((not (fx= (fxand seen (fxshl 1 slot)) 0))
+           (Bad (cat "argument " (opt-label slot) ": given more than once")))
+          ((fx= slot 12)
+           (if has-eq
+             (Bad (cat "argument " name ": does not take a value"))
+             (parse-loop rest cfg (fxor seen (fxshl 1 12)))))
+          (has-eq
+           (match (apply-opt cfg slot (sub tok (fx+ eqi 1) (len tok)))
+             ((res/Ok cfg2) (parse-loop rest cfg2 (fxor seen (fxshl 1 slot))))
+             ((res/Err e) (Bad e))))
+          ((or (null rest) (dash-leading? (car rest)))
+           (Bad (cat "argument " (opt-label slot) ": expected one argument")))
+          (t
+           (match (apply-opt cfg slot (car rest))
+             ((res/Ok cfg2) (parse-loop (cdr rest) cfg2 (fxor seen (fxshl 1 slot))))
+             ((res/Err e) (Bad e))))))))
+
+  ;; Parse CLI argv (without argv[0]) into Help, Bad, or Run Config.
+  (def parse-args ((argv (list str))) -> Args
+    (parse-loop argv (default-config) 0))
+
+  ;; ---- Path Validation ----
+
+  ;; Index of the last '/' in path, or -1 if absent.
+  (def- last-slash-loop ((p str) (i i64) (last i64)) -> i64
+    (let ((k (string-find p "/" i)))
+      (if (fx< k 0) last (last-slash-loop p (fx+ k 1) k))))
+
+  ;; Return the final component of a validated path (after the last '/').
+  (def path-basename ((p str)) -> str
+    (let ((k (last-slash-loop p 0 -1)))
+      (if (fx< k 0) p (sub p (fx+ k 1) (len p)))))
+
+  ;; Return the parent portion of a path (before the last '/'), or "" if no '/'.
+  (def path-dirname ((p str)) -> str
+    (let ((k (last-slash-loop p 0 -1)))
+      (cond
+        ((fx< k 0) "")
+        ((fx= k 0) "/")
+        (t (sub p 0 k)))))
+
+  ;; Validate an output path BEFORE creating any missing parent directories.
+  ;; Rejects empty, NUL, LF, CR, invalid UTF-8, trailing '/', and final '.' or '..'.
+  ;; Returns nil on success or an error message.
+  (def validate-output-path ((p str)) -> (? str)
+    (let ((n (len p)))
+      (cond
+        ((fx= n 0) "output path must not be empty")
+        ((fx>= (bytes-find-byte p 0 0) 0) "output path must not contain NUL")
+        ((fx>= (bytes-find-byte p 0 10) 0) "output path must not contain LF")
+        ((fx>= (bytes-find-byte p 0 13) 0) "output path must not contain CR")
+        ((not (utf8-valid? p)) "output path must be valid UTF-8")
+        ((fx= (byte p (fx- n 1)) 47) "output path must not end with '/'")
+        (t (let ((leaf (path-basename p)))
+             (cond
+               ((or (equal leaf "") (equal leaf ".") (equal leaf ".."))
+                "output path must not end with '.' or '..'")
+               (t nil)))))))
+
+  ;; ---- Summary-JSON Destination Collision Checks ----
+
+  ;; True when `leaf` equals `prefix + pad3(idx) + (.jpg | .webp)` for some 0 <= idx < count.
+  (def- indexed-image-leaf? ((leaf str) (prefix str) (count i64)) -> bool
+    (let ((plen (len prefix)) (llen (len leaf)))
+      (if (or (fx<= count 0) (not (string-eq-at leaf 0 prefix)))
+        nil
+        (let* ((is-jpg (and (fx>= llen (fx+ plen 5)) (string-eq-at leaf (fx- llen 4) ".jpg")))
+               (is-webp (and (not is-jpg) (fx>= llen (fx+ plen 6)) (string-eq-at leaf (fx- llen 5) ".webp")))
+               (ext-len (cond (is-jpg 4) (is-webp 5) (t 0))))
+          (if (fx= ext-len 0)
+            nil
+            (let ((num-str (sub leaf plen (fx- llen ext-len))))
+              (if (fx< (len num-str) 3)
+                nil
+                (match (parse-bounded-loop num-str 0 (len num-str) 0 (fx- count 1))
+                  ((res/Err _e) nil)
+                  ((res/Ok idx)
+                   (and (equal num-str (pad3 idx))
+                        (eq is-jpg (vision-image-is-jpeg? idx))))))))))))
+
+  ;; True when `leaf` equals a generated regular file inside:
+  ;;   which-dir == 0: out-dir root
+  ;;   which-dir == 1: out-dir/vision_imgs
+  ;;   which-dir == 2: out-dir/vl_shard
+  (def generated-file-in-dir? ((which-dir i64) (leaf str) (cfg Config)) -> bool
+    (cond
+      ((fx= which-dir 0)
+       (or (equal leaf "text_200.txt")
+           (equal leaf "text_mixed.txt")
+           (equal leaf "text_450.txt")
+           (equal leaf "long_stress.txt")))
+      ((fx= which-dir 1)
+       (or (equal leaf "manifest.txt")
+           (indexed-image-leaf? leaf "img_" (config-vision-count cfg))))
+      ((fx= which-dir 2)
+       (or (equal leaf "imgs.txt")
+           (equal leaf "texts.txt")
+           (indexed-image-leaf? leaf "prod_" (config-vl-count cfg))))
+      (t nil)))
+
+  ;; True when `leaf` collides with a generated file or child directory inside:
+  ;;   which-dir == 0: out-dir root
+  ;;   which-dir == 1: out-dir/vision_imgs
+  ;;   which-dir == 2: out-dir/vl_shard
+  (def generated-leaf-in-dir? ((which-dir i64) (leaf str) (cfg Config)) -> bool
+    (or (generated-file-in-dir? which-dir leaf cfg)
+        (and (fx= which-dir 0)
+             (or (equal leaf "vision_imgs")
+                 (equal leaf "vl_shard")))))
+
+  ;; Split a path into raw non-empty slash-separated segments (preserving '.' and '..').
+  (def- split-raw-segs-loop ((p str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse acc))
+      ((fx= (byte p i) 47) (split-raw-segs-loop p (fx+ i 1) n acc))
+      (t
+       (let* ((sl (string-find p "/" i))
+              (j (if (fx< sl 0) n sl))
+              (seg (sub p i j))
+              (next (if (fx< sl 0) n (fx+ sl 1))))
+         (split-raw-segs-loop p next n (cons seg acc))))))
+
+  ;; Split path `p` into non-empty raw components.
+  (def split-raw-segs ((p str)) -> (list str)
+    (split-raw-segs-loop p 0 (len p) nil))
+
+  ;; Split path `p` into non-empty components skipping "." in a single O(N) pass.
+  (def- split-clean-segs-loop ((p str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse acc))
+      ((fx= (byte p i) 47) (split-clean-segs-loop p (fx+ i 1) n acc))
+      (t
+       (let* ((sl (string-find p "/" i))
+              (j (if (fx< sl 0) n sl))
+              (next (if (fx< sl 0) n (fx+ sl 1))))
+         (if (and (fx= (fx- j i) 1) (fx= (byte p i) 46))
+           (split-clean-segs-loop p next n acc)
+           (split-clean-segs-loop p next n (cons (sub p i j) acc)))))))
+
+  ;; Split path `p` into non-empty segments with "." dropped in O(N).
+  (def split-clean-segs ((p str)) -> (list str)
+    (split-clean-segs-loop p 0 (len p) nil))
+
+  ;; True when segment list `xs` contains any ".." component (O(N)).
+  (def segs-has-dotdot? ((xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) "..") t)
+      (t (segs-has-dotdot? (cdr xs)))))
+
+  ;; Lexically normalize raw path segments (collapsing '.', reducible 'seg/..', and leading '..' when is-abs).
+  (def- norm-seg-list-loop ((xs (list str)) (is-abs bool) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((seg (car xs)) (rest (cdr xs)))
+        (cond
+          ((equal seg ".") (norm-seg-list-loop rest is-abs acc))
+          ((equal seg "..")
+           (cond
+             ((and (not (null acc)) (not (equal (car acc) "..")))
+              (norm-seg-list-loop rest is-abs (cdr acc)))
+             (is-abs (norm-seg-list-loop rest is-abs acc))
+             (t (norm-seg-list-loop rest is-abs (cons ".." acc)))))
+          (t (norm-seg-list-loop rest is-abs (cons seg acc)))))))
+
+  ;; Normalize a raw segment list.
+  (def norm-seg-list ((xs (list str)) (is-abs bool)) -> (list str)
+    (norm-seg-list-loop xs is-abs nil))
+
+  ;; True when `pfx` is a prefix of `xs`.
+  (def- seg-prefix? ((pfx (list str)) (xs (list str))) -> bool
+    (cond
+      ((null pfx) t)
+      ((null xs) nil)
+      ((equal (car pfx) (car xs)) (seg-prefix? (cdr pfx) (cdr xs)))
+      (t nil)))
+
+  ;; Drop prefix `pfx` from `xs`, returning the trailing suffix.
+  (def- seg-drop-prefix ((pfx (list str)) (xs (list str))) -> (list str)
+    (if (or (null pfx) (null xs)) xs (seg-drop-prefix (cdr pfx) (cdr xs))))
+
+  ;; True when `rel` (segments of --summary-json relative to --out-dir) equals out-dir, a generated
+  ;; directory, or equals/descends beneath ANY generated corpus, manifest, or image file.
+  (def summary-rel-collides? ((rel (list str)) (cfg Config)) -> bool
+    (if (null rel)
+      t
+      (let ((a (car rel))
+            (rest (cdr rel)))
+        (cond
+          ((null rest) (generated-leaf-in-dir? 0 a cfg))
+          ((generated-file-in-dir? 0 a cfg) t)
+          ((equal a "vision_imgs") (generated-file-in-dir? 1 (car rest) cfg))
+          ((equal a "vl_shard") (generated-file-in-dir? 2 (car rest) cfg))
+          (t nil)))))
+
+  ;; True when normalized `out-segs` and `sj-segs` rooted at the same base directory collide
+  ;; (equal, ancestor of out-dir, equal to any generated file/dir, or beneath any generated file).
+  (def summary-segs-collide? ((out-segs (list str)) (sj-segs (list str)) (cfg Config)) -> bool
+    (cond
+      ((null sj-segs) t)
+      ((seg-prefix? sj-segs out-segs) t)
+      ((seg-prefix? out-segs sj-segs)
+       (summary-rel-collides? (seg-drop-prefix out-segs sj-segs) cfg))
+      (t nil)))
+
+  ;; Convert a (list str) into a (vec str) in O(N).
+  (def- fill-str-vec ((xs (list str)) (i i64) (v (!vec str))) -> (vec str)
+    (if (null xs) v (fill-str-vec (cdr xs) (fx+ i 1) (vec-set v i (car xs)))))
+
+  (def- str-list->vec ((xs (list str))) -> (vec str)
+    (let ((m (len xs)))
+      (if (fx= m 0) (vec-make 0 "") (fill-str-vec xs 0 (vec-make m "")))))
+
+  ;; Single-pass O(N) lexical collision walker: tracks stack depth, mismatch count against `out-v`,
+  ;; and active subdirectory role (1=vision_imgs, 2=vl_shard), rejecting BOTH any intermediate
+  ;; traversal through a generated corpus/manifest/image file (even before a following "..") AND
+  ;; any final normalized collision with out-dir, its ancestors, or generated files/directories.
+  (def- lex-collide-walk ((xs (list str)) (is-abs bool) (out-v (vec str)) (out-m i64)
+                          (acc (list str)) (depth i64) (mm i64) (sub-kind i64) (cfg Config)) -> bool
+    (if (null xs)
+      (and (fx= mm 0)
+           (or (fx<= depth out-m)
+               (and (fx= depth (fx+ out-m 1))
+                    (or (fx= sub-kind 1) (fx= sub-kind 2)))))
+      (let ((seg (car xs))
+            (rest (cdr xs)))
+        (cond
+          ((equal seg "..")
+           (cond
+             ((and (not (null acc)) (not (equal (car acc) "..")))
+              (let* ((top (car acc))
+                     (p (fx- depth 1))
+                     (new-mm (if (and (fx< p out-m) (not (equal top (vec-ref out-v p))))
+                               (fx- mm 1)
+                               mm))
+                     (new-sub (if (fx= p out-m) 0 sub-kind)))
+                (lex-collide-walk rest is-abs out-v out-m (cdr acc) p new-mm new-sub cfg)))
+             (is-abs
+              (lex-collide-walk rest is-abs out-v out-m acc depth mm sub-kind cfg))
+             (t
+              (let* ((p depth)
+                     (new-mm (if (and (fx< p out-m) (not (equal ".." (vec-ref out-v p))))
+                               (fx+ mm 1)
+                               mm))
+                     (new-sub (if (and (fx= p out-m) (fx= mm 0)) -1 sub-kind)))
+                (lex-collide-walk rest is-abs out-v out-m (cons ".." acc) (fx+ depth 1) new-mm new-sub cfg)))))
+          ((fx< depth out-m)
+           (let ((new-mm (if (equal seg (vec-ref out-v depth)) mm (fx+ mm 1))))
+             (lex-collide-walk rest is-abs out-v out-m (cons seg acc) (fx+ depth 1) new-mm 0 cfg)))
+          ((and (fx= depth out-m) (fx= mm 0))
+           (if (generated-file-in-dir? 0 seg cfg)
+             t
+             (let ((new-sub (cond
+                              ((equal seg "vision_imgs") 1)
+                              ((equal seg "vl_shard") 2)
+                              (t -1))))
+               (lex-collide-walk rest is-abs out-v out-m (cons seg acc) (fx+ depth 1) mm new-sub cfg))))
+          ((and (fx= depth (fx+ out-m 1)) (fx= mm 0) (or (fx= sub-kind 1) (fx= sub-kind 2)))
+           (if (generated-file-in-dir? sub-kind seg cfg)
+             t
+             (lex-collide-walk rest is-abs out-v out-m (cons seg acc) (fx+ depth 1) mm sub-kind cfg)))
+          (t
+           (lex-collide-walk rest is-abs out-v out-m (cons seg acc) (fx+ depth 1) mm sub-kind cfg))))))
+
+  ;; Pure linear O(N) lexical collision check before creating any directories: catches OUT/text_200.txt,
+  ;; OUT/text_200.txt/s.json, OUT/vl_shard/texts.txt/../s.json, OUT/vision_imgs/img_000.jpg/s.json, etc.
+  ;; The runner additionally enforces pre-creation (dev, ino) anchor + relative segment checks.
+  (def summary-collides-lexically? ((out-dir str) (summary-json str) (cfg Config)) -> bool
+    (let* ((out-abs (and (fx> (len out-dir) 0) (fx= (byte out-dir 0) 47)))
+           (sj-abs (and (fx> (len summary-json) 0) (fx= (byte summary-json 0) 47))))
+      (if (not (eq out-abs sj-abs))
+        nil
+        (let* ((out-segs (norm-seg-list (split-clean-segs out-dir) out-abs))
+               (out-v (str-list->vec out-segs))
+               (sj-segs (split-clean-segs summary-json)))
+          (lex-collide-walk sj-segs sj-abs out-v (vec-len out-v) nil 0 0 0 cfg)))))
+
+  ;; ---- Pure RLIMIT_FSIZE & /proc/self/fdinfo Parsers ----
+
+  ;; Parsed soft RLIMIT_FSIZE value from /proc/self/limits.
+  (data FsizeLimit
+    (Unlimited)
+    (Finite (limit str))
+    (Invalid))
+
+  ;; Parsed pos (canonical non-negative decimal string) and O_APPEND flag from /proc/self/fdinfo/<fd>.
+  (struct FdInfo
+    (pos str)
+    (append bool))
+
+  ;; True when every byte of s[i..end) is an ASCII decimal digit '0'..'9'.
+  (def- all-digits? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((c (byte s i)))
+        (and (fx>= c 48) (fx<= c 57) (all-digits? s (fx+ i 1) end)))))
+
+  ;; True when every byte of s[i..end) is an ASCII octal digit '0'..'7'.
+  (def- all-octal? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((c (byte s i)))
+        (and (fx>= c 48) (fx<= c 55) (all-octal? s (fx+ i 1) end)))))
+
+  ;; Strip leading ASCII '0' bytes from a validated decimal digit slice, preserving "0".
+  (def- strip-zeros ((s str) (i i64) (end i64)) -> str
+    (if (and (fx< (fx+ i 1) end) (fx= (byte s i) 48))
+      (strip-zeros s (fx+ i 1) end)
+      (sub s i end)))
+
+  ;; Validate and canonicalize a non-negative ASCII decimal string; nil on failure.
+  (def- canon-dec ((s str)) -> (? str)
+    (let ((n (len s)))
+      (if (and (fx> n 0) (all-digits? s 0 n))
+        (strip-zeros s 0 n)
+        nil)))
+
+  ;; Compare two canonical non-negative decimal strings: -1 if a < b, 0 if a == b, 1 if a > b.
+  (def- dec-cmp-same ((a str) (b str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      0
+      (let ((ca (byte a i)) (cb (byte b i)))
+        (cond
+          ((fx< ca cb) -1)
+          ((fx> ca cb) 1)
+          (t (dec-cmp-same a b (fx+ i 1) n))))))
+
+  (def- dec-cmp ((a str) (b str)) -> i64
+    (let ((la (len a)) (lb (len b)))
+      (cond
+        ((fx< la lb) -1)
+        ((fx> la lb) 1)
+        (t (dec-cmp-same a b 0 la)))))
+
+  ;; Add two canonical non-negative decimal strings digit-by-digit without any integer width ceiling.
+  (def- dec-add-loop ((a str) (ia i64) (b str) (ib i64) (carry i64) (acc (list str))) -> str
+    (if (and (fx< ia 0) (fx< ib 0) (fx= carry 0))
+      (if (null acc) "0" (string-join acc ""))
+      (let* ((da (if (fx>= ia 0) (fx- (byte a ia) 48) 0))
+             (db (if (fx>= ib 0) (fx- (byte b ib) 48) 0))
+             (sum (fx+ (fx+ da db) carry))
+             (dig (fxmod sum 10))
+             (nc (fx/ sum 10)))
+        (dec-add-loop a (fx- ia 1) b (fx- ib 1) nc (cons (str dig) acc)))))
+
+  ;; True when base-dec + add-i64 <= lim-dec (exact arbitrary-precision decimal arithmetic).
+  (def dec-add-le? ((base-dec str) (add-i64 i64) (lim-dec str)) -> bool
+    (if (fx< add-i64 0)
+      nil
+      (let ((cb (canon-dec base-dec)) (cl (canon-dec lim-dec)))
+        (if (or (null cb) (null cl))
+          nil
+          (let* ((b-str (str add-i64))
+                 (sum (dec-add-loop cb (fx- (len cb) 1) b-str (fx- (len b-str) 1) 0 nil)))
+            (fx<= (dec-cmp sum cl) 0))))))
+
+  ;; True for ASCII horizontal whitespace (' ' or '\t').
+  (def- hspace? ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9)))
+
+  ;; Skip ASCII spaces and tabs starting at i.
+  (def- skip-hspace ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (hspace? (byte s i)))
+      (skip-hspace s (fx+ i 1) n)
+      i))
+
+  ;; Find end of current non-whitespace token before space, tab, CR, or LF.
+  (def- token-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))
+          i
+          (token-end s (fx+ i 1) n)))))
+
+  ;; Parse soft RLIMIT_FSIZE field ("unlimited" or pure decimal <= INT64_MAX).
+  (def- parse-soft-limit-val ((tok str)) -> FsizeLimit
+    (if (equal tok "unlimited")
+      (Unlimited)
+      (let ((c (canon-dec tok)))
+        (if (and (not (null c)) (fx<= (dec-cmp c "9223372036854775807") 0))
+          (Finite c)
+          (Invalid)))))
+
+  ;; Parse hard RLIMIT_FSIZE field ("unlimited" or pure unsigned 64-bit Linux rlim_t <= UINT64_MAX - 1).
+  (def- parse-hard-limit-val ((tok str)) -> FsizeLimit
+    (if (equal tok "unlimited")
+      (Unlimited)
+      (let ((c (canon-dec tok)))
+        (if (and (not (null c)) (fx<= (dec-cmp c "18446744073709551614") 0))
+          (Finite c)
+          (Invalid)))))
+
+  ;; True when parsed soft and hard RLIMIT_FSIZE values are valid and satisfy soft <= hard.
+  (def- fsize-le? ((soft FsizeLimit) (hard FsizeLimit)) -> bool
+    (match soft
+      ((Invalid) nil)
+      ((Unlimited)
+       (match hard
+         ((Unlimited) t)
+         (_ nil)))
+      ((Finite sv)
+       (match hard
+         ((Unlimited) t)
+         ((Finite hv) (fx<= (dec-cmp sv hv) 0))
+         ((Invalid) nil)))))
+
+  ;; Validate a complete column-0 "Max file size" row limits[pos..nl):
+  ;;   "Max file size" <hspace+> <soft> <hspace+> <hard> <hspace+> "bytes" <hspace*>
+  ;; enforcing soft <= hard (soft <= INT64_MAX, hard <= UINT64_MAX - 1 or unlimited) and rejecting
+  ;; CRLF, trailing garbage, wrong units, and missing fields.
+  (def- parse-fsize-row ((limits str) (pos i64) (nl i64)) -> FsizeLimit
+    (let ((p (fx+ pos 13)))
+      (if (or (fx>= p nl) (not (hspace? (byte limits p))))
+        (Invalid)
+        (let* ((s0 (skip-hspace limits p nl))
+               (s1 (token-end limits s0 nl))
+               (soft (if (fx> s1 s0) (parse-soft-limit-val (sub limits s0 s1)) (Invalid))))
+          (if (or (fx>= s1 nl) (not (hspace? (byte limits s1))))
+            (Invalid)
+            (let* ((h0 (skip-hspace limits s1 nl))
+                   (h1 (token-end limits h0 nl))
+                   (hard (if (fx> h1 h0) (parse-hard-limit-val (sub limits h0 h1)) (Invalid))))
+              (if (or (not (fsize-le? soft hard)) (fx>= h1 nl) (not (hspace? (byte limits h1))))
+                (Invalid)
+                (let* ((u0 (skip-hspace limits h1 nl))
+                       (u1 (token-end limits u0 nl)))
+                  (if (and (equal (sub limits u0 u1) "bytes")
+                           (fx= (skip-hspace limits u1 nl) nl))
+                    soft
+                    (Invalid))))))))))
+
+  ;; Scan /proc/self/limits for a unique, complete '\n'-terminated "Max file size" row at column 0
+  ;; with validated soft/hard limits (soft <= INT64_MAX, hard <= UINT64_MAX - 1 or unlimited, soft <= hard)
+  ;; and exact "bytes" units. Rejects truncated lines, duplicate rows, indented "Max file size" lines,
+  ;; CRLF, trailing garbage, prefix collisions, and invalid bounds.
+  (def- parse-fsize-from ((limits str) (pos i64) (n i64) (found FsizeLimit) (seen bool)) -> FsizeLimit
+    (if (fx>= pos n)
+      (if seen found (Invalid))
+      (let ((nl (string-find limits "\n" pos)))
+        (if (fx< nl 0)
+          (Invalid)
+          (let ((t0 (skip-hspace limits pos nl)))
+            (cond
+              ((and (fx> t0 pos)
+                    (fx<= (fx+ t0 13) nl)
+                    (string-eq-at limits t0 "Max file size"))
+               (Invalid))
+              ((and (fx<= (fx+ pos 13) nl)
+                    (string-eq-at limits pos "Max file size")
+                    (or (fx= (fx+ pos 13) nl)
+                        (hspace? (byte limits (fx+ pos 13)))
+                        (fx= (byte limits (fx+ pos 13)) 13)))
+               (if seen
+                 (Invalid)
+                 (let ((row (parse-fsize-row limits pos nl)))
+                   (match row
+                     ((Invalid) (Invalid))
+                     (_ (parse-fsize-from limits (fx+ nl 1) n row t))))))
+              (t (parse-fsize-from limits (fx+ nl 1) n found seen))))))))
+
+  ;; Parse the soft RLIMIT_FSIZE field from /proc/self/limits text.
+  (def parse-fsize-limit ((limits str)) -> FsizeLimit
+    (parse-fsize-from limits 0 (len limits) (Invalid) nil))
+
+  ;; Check octal O_APPEND bit (02000 = 2 * 8^3) directly on a validated octal string without overflow.
+  (def- octal-has-append? ((oct str)) -> bool
+    (let ((n (len oct)))
+      (if (fx< n 4)
+        nil
+        (not (fx= (fxand (fx- (byte oct (fx- n 4)) 48) 2) 0)))))
+
+  ;; Scan /proc/self/fdinfo/<fd> for unique, '\n'-terminated column-0 `pos:\t` (decimal) and `flags:\t` (octal) rows.
+  ;; Rejects truncated lines, missing tab separators, mid-line matches, prefix collisions, and duplicate records.
+  (def- parse-fdinfo-loop ((s str) (i i64) (n i64) (pos-val (? str)) (flags-val (? str))) -> (res/Result FdInfo str)
+    (if (fx>= i n)
+      (if (or (null pos-val) (null flags-val))
+        (res/Err "fdinfo missing pos or flags")
+        (res/Ok (make-fdinfo pos-val (octal-has-append? flags-val))))
+      (let ((nl (string-find s "\n" i)))
+        (if (fx< nl 0)
+          (res/Err "fdinfo truncated line")
+          (let ((next (fx+ nl 1)))
+            (cond
+              ((string-eq-at s i "pos:\t")
+               (if (not (null pos-val))
+                 (res/Err "fdinfo duplicate pos")
+                 (let ((c (canon-dec (sub s (fx+ i 5) nl))))
+                   (if (null c)
+                     (res/Err "fdinfo malformed pos")
+                     (parse-fdinfo-loop s next n c flags-val)))))
+              ((string-eq-at s i "pos:")
+               (res/Err "fdinfo malformed pos"))
+              ((string-eq-at s i "flags:\t")
+               (if (not (null flags-val))
+                 (res/Err "fdinfo duplicate flags")
+                 (let ((v0 (fx+ i 7)) (vlen (fx- nl (fx+ i 7))))
+                   (if (and (fx> vlen 0) (all-octal? s v0 nl))
+                     (parse-fdinfo-loop s next n pos-val (sub s v0 nl))
+                     (res/Err "fdinfo malformed flags")))))
+              ((string-eq-at s i "flags:")
+               (res/Err "fdinfo malformed flags"))
+              (t (parse-fdinfo-loop s next n pos-val flags-val))))))))
+
+  ;; Parse /proc/self/fdinfo/<fd> text into FdInfo (pos decimal string + O_APPEND boolean).
+  (def parse-fdinfo ((text str)) -> (res/Result FdInfo str)
+    (parse-fdinfo-loop text 0 (len text) nil nil))
+
+  ;; True when a fresh file of `size` bytes fits under /proc/self/limits RLIMIT_FSIZE.
+  (def file-size-fits? ((limits-text str) (size i64)) -> bool
+    (if (fx< size 0)
+      nil
+      (match (parse-fsize-limit limits-text)
+        ((Unlimited) t)
+        ((Invalid) nil)
+        ((Finite lim) (dec-add-le? "0" size lim)))))
+
+  ;; True when writing `write-len` bytes to a regular file fd fits under RLIMIT_FSIZE without SIGXFSZ.
+  ;; Uses st-size when O_APPEND (octal 02000) is set, and fdinfo pos: otherwise (allowing 1<> overwrite at offset 0).
+  (def fd-write-fits? ((limits-text str) (fdinfo-text str) (st-size-dec str) (write-len i64)) -> bool
+    (if (fx< write-len 0)
+      nil
+      (match (parse-fsize-limit limits-text)
+        ((Unlimited) t)
+        ((Invalid) nil)
+        ((Finite lim)
+         (if (fx= write-len 0)
+           t
+           (match (parse-fdinfo fdinfo-text)
+             ((res/Err _e) nil)
+             ((res/Ok fi)
+              (let ((base (if (fdinfo-append fi) st-size-dec (fdinfo-pos fi))))
+                (dec-add-le? base write-len lim)))))))))
+
+  ;; ---- Deterministic SplitMix64 PRNG ----
+
+  ;; Pure 60-bit non-negative SplitMix64 output for (seed, index). Zero mutable state.
+  (def random60 ((seed i64) (i i64)) -> i64
+    (let* ((a (u64+ seed (u64* (fx+ i 1) 11400714819323198485)))
+           (b (u64* (u64-xor a (u64-shr a 30)) 13787848793156543929))
+           (c (u64* (u64-xor b (u64-shr b 27)) 10723151780598845931))
+           (d (u64-shr (u64-xor c (u64-shr c 31)) 4)))
+      (if (fixnump d) d 0)))
+
+  ;; Derive an independent per-workload stream seed from the top-level seed and stream id.
+  (def stream-seed ((seed i64) (k i64)) -> i64
+    (random60 (random60 seed k) (fx+ k 17)))
+
+  ;; Uniform integer in [lo, hi) for hi > lo.
+  (def rand-range ((seed i64) (i i64) (lo i64) (hi i64)) -> i64
+    (let ((span (fx- hi lo)))
+      (if (fx<= span 1) lo (fx+ lo (fxmod (random60 seed i) span)))))
+
+  ;; ---- Vocabulary & Qwen3-Calibrated Text Generation ----
+
+  ;; Exact 63-word e-commerce/product/ranking vocabulary from gen_corpora.py.
+  (def words-vec () -> (vec str)
+    (vec
+      "event" "click" "pixel" "checkout" "product" "catalog"
+      "wireless" "headphones" "running" "shoes" "lightweight" "waterproof"
+      "stainless" "insulated" "coffee" "jacket" "outdoor" "camera"
+      "sensor" "battery" "charging" "premium" "leather" "backpack"
+      "laptop" "stand" "ergonomic" "mechanical" "keyboard" "monitor"
+      "display" "smartwatch" "fitness" "tracker" "bluetooth" "speaker"
+      "portable" "travel" "kitchen" "blender" "espresso" "organic"
+      "cotton" "sweater" "denim" "sneakers" "sunglasses" "ranking"
+      "conversion" "impression" "session" "browser" "mobile" "feed"
+      "reel" "merchant" "inventory" "discount" "shipping" "delivery"
+      "review" "rating" "verified"))
+
+  ;; Number of words in WORDS (63).
+  (def word-count () -> i64 63)
+
+  ;; Word at index i in [0, 62].
+  (def word-at ((i i64)) -> str
+    (vec-ref (words-vec) (fxmod (if (fx< i 0) 0 i) 63)))
+
+  ;; Exact Qwen3-Embedding-0.6B BPE token count for an ASCII word slice s[start..end):
+  ;; across the 63-word vocabulary, ONLY "smartwatch" splits into 2 BPE tokens (all other 62 words are 1 token).
+  (def- word-slice-tokens ((s str) (start i64) (end i64)) -> i64
+    (if (and (fx= (fx- end start) 10) (string-eq-at s start "smartwatch")) 2 1))
+
+  ;; Exact Qwen3-Embedding-0.6B BPE token count for word w.
+  (def- word-str-tokens ((w str)) -> i64
+    (word-slice-tokens w 0 (len w)))
+
+  ;; Exact Qwen3-Embedding-0.6B BPE token count for WORDS[i].
+  (def word-tokens ((i i64)) -> i64
+    (word-str-tokens (word-at i)))
+
+  ;; True for ASCII letter A-Z / a-z.
+  (def- ascii-alpha? ((c i64)) -> bool
+    (let ((lo (fxor c 32)))
+      (and (fx>= lo 97) (fx<= lo 122))))
+
+  ;; True for ASCII digit 0-9.
+  (def- ascii-digit? ((c i64)) -> bool
+    (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Advance past a run of ASCII letters starting at i.
+  (def- scan-alpha ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ascii-alpha? (byte s i)))
+      (scan-alpha s (fx+ i 1) n)
+      i))
+
+  ;; Deterministic Qwen3-Embedding-0.6B pretokenizer counter (single digits = 1 tok, "smartwatch" = 2 tok,
+  ;; all other vocabulary words = 1 tok, "=$" = 1 tok).
+  (def- count-tok-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 32)
+           (if (and (fx< (fx+ i 1) n) (ascii-alpha? (byte s (fx+ i 1))))
+             (let ((j (scan-alpha s (fx+ i 1) n)))
+               (count-tok-loop s j n (fx+ acc (word-slice-tokens s (fx+ i 1) j))))
+             (count-tok-loop s (fx+ i 1) n acc)))
+          ((ascii-alpha? c)
+           (let ((j (scan-alpha s i n)))
+             (count-tok-loop s j n (fx+ acc (word-slice-tokens s i j)))))
+          ((ascii-digit? c)
+           (count-tok-loop s (fx+ i 1) n (fx+ acc 1)))
+          ((and (fx= c 61) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 36))
+           (count-tok-loop s (fx+ i 2) n (fx+ acc 1)))
+          (t (count-tok-loop s (fx+ i 1) n (fx+ acc 1)))))))
+
+  ;; Count calibrated Qwen3 tokens in one corpus line (without EOS).
+  (def count-approx-tokens ((s str)) -> i64
+    (count-tok-loop s 0 (len s) 0))
+
+  ;; Split a decimal integer string into single-digit token pieces (matching Qwen3 \p{N} 1-digit tokenization).
+  (def- digit-pieces ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (digit-pieces s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc))))
+
+  ;; Build the exact prefix token pieces for item `idx`:
+  ;; "item_{idx} sku_{100000 + idx} cat_{idx % 37} price=${10 + (idx % 190)}.99"
+  (def- prefix-pieces ((idx i64)) -> (list str)
+    (append
+      (list "item" "_")
+      (append
+        (digit-pieces (str idx) 0 (len (str idx)) nil)
+        (append
+          (list " sku" "_")
+          (append
+            (digit-pieces (str (fx+ 100000 idx)) 0 (len (str (fx+ 100000 idx))) nil)
+            (append
+              (list " cat" "_")
+              (append
+                (digit-pieces (str (fxmod idx 37)) 0 (len (str (fxmod idx 37))) nil)
+                (append
+                  (list " price" "=$")
+                  (append
+                    (digit-pieces (str (fx+ 10 (fxmod idx 190))) 0 (len (str (fx+ 10 (fxmod idx 190)))) nil)
+                    (list "." "9" "9"))))))))))
+
+  ;; Take at most `k` pieces from `xs`, accumulating in reverse order.
+  (def- take-pieces-rev ((xs (list str)) (k i64) (acc (list str))) -> (list str)
+    (if (or (fx<= k 0) (null xs))
+      acc
+      (take-pieces-rev (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Append sampled words from WORDS until token count equals `target` exactly (O(target) linear via reversed list).
+  (def- append-words-rev ((seed i64) (step i64) (cur-toks i64) (target i64) (wvec (vec str)) (acc (list str))) -> (list str)
+    (if (fx>= cur-toks target)
+      acc
+      (let* ((rem (fx- target cur-toks))
+             (wi (fxmod (random60 seed step) 63))
+             (w (vec-ref wvec wi))
+             (wt (word-str-tokens w)))
+        (if (fx<= wt rem)
+          (append-words-rev seed (fx+ step 1) (fx+ cur-toks wt) target wvec (cons w (cons " " acc)))
+          ;; rem == 1 and sampled word had 2 tokens: pick a deterministic 1-token word (first 6 words are all <= 8 chars).
+          (let ((w1 (vec-ref wvec (fxmod (random60 seed (fx+ step 1)) 6))))
+            (append-words-rev seed (fx+ step 2) (fx+ cur-toks 1) target wvec (cons w1 (cons " " acc))))))))
+
+  ;; Generate one deterministic unique product line hitting `target-toks` (including +1 EOS, so content = max(1, target-toks - 1)).
+  (def make-text-approx-tokens ((seed i64) (idx i64) (target-toks i64)) -> str
+    (let* ((want (if (fx> target-toks 1) (fx- target-toks 1) 1))
+           (pfx (prefix-pieces idx))
+           (plen (len pfx))
+           (doc-seed (stream-seed seed (fx+ idx 1))))
+      (if (fx<= want plen)
+        (string-join (reverse (take-pieces-rev pfx want nil)) "")
+        (let* ((init-rev (reverse pfx))
+               (done-rev (append-words-rev doc-seed 0 plen want (words-vec) init-rev)))
+          (string-join (reverse done-rev) "")))))
+
+  ;; Sample W1b Text-Mixed length: 50% 3P (p50=80, p95=190, p99=275), 50% 1P (p50=105, p95=340, p99=370).
+  (def sample-text-mixed-len ((seed i64) (i i64)) -> i64
+    (let* ((base (fx* i 3))
+           (u (fxmod (random60 seed base) 10000))
+           (is-3p (fx= (fxand (random60 seed (fx+ base 1)) 1) 0))
+           (ridx (fx+ base 2)))
+      (cond
+        (is-3p
+         (cond
+           ((fx< u 5000) (rand-range seed ridx 24 81))
+           ((fx< u 9500) (rand-range seed ridx 81 191))
+           ((fx< u 9900) (rand-range seed ridx 191 276))
+           (t (rand-range seed ridx 276 360))))
+        ((fx< u 5000) (rand-range seed ridx 32 106))
+        ((fx< u 9500) (rand-range seed ridx 106 341))
+        ((fx< u 9900) (rand-range seed ridx 341 371))
+        (t (rand-range seed ridx 371 480)))))
+
+  ;; Sample W3 VL heavy-tailed product description length (16..1999, median ~120, p95 ~1100, p99 ~2000).
+  (def sample-vl-text-len ((seed i64) (i i64)) -> i64
+    (let* ((base (fx* i 2))
+           (u (fxmod (random60 seed base) 10000))
+           (ridx (fx+ base 1)))
+      (cond
+        ((fx< u 5000) (rand-range seed ridx 16 125))
+        ((fx< u 8500) (rand-range seed ridx 125 450))
+        ((fx< u 9500) (rand-range seed ridx 450 1100))
+        (t (rand-range seed ridx 1100 2000)))))
+
+  ;; ---- Linear-Time O(N + max_len) Counting Histogram Percentiles (Round-Half-to-Even) ----
+
+  ;; Clamp percentile rank to [0, 100].
+  (def- clamp-pct ((pct i64)) -> i64
+    (cond
+      ((fx< pct 0) 0)
+      ((fx> pct 100) 100)
+      (t pct)))
+
+  ;; Exact linear interpolation between vlo and vhi at remainder rem/100, rounded half-to-even.
+  (def- interp-percentile ((vlo i64) (vhi i64) (rem i64)) -> i64
+    (let* ((prod (fx* (fx- vhi vlo) rem))
+           (q (fx/ prod 100))
+           (r (fxmod prod 100))
+           (base (fx+ vlo q))
+           (twice (fx* 2 r)))
+      (cond
+        ((fx> twice 100) (fx+ base 1))
+        ((fx< twice 100) base)
+        ((fx= (fxand base 1) 1) (fx+ base 1))
+        (t base))))
+
+  ;; Exact linear-interpolated percentile on an ascending sorted i64-vec (pct clamped to [0, 100]).
+  (def percentile-i64 ((sorted-vec i64-vec) (pct i64)) -> i64
+    (let ((n (i64-vec-len sorted-vec)))
+      (if (fx<= n 0)
+        0
+        (let* ((cp (clamp-pct pct))
+               (num (fx* cp (fx- n 1)))
+               (lo (fx/ num 100))
+               (rem (fxmod num 100))
+               (hi (if (fx< (fx+ lo 1) n) (fx+ lo 1) lo)))
+          (interp-percentile (i64-vec-ref sorted-vec lo) (i64-vec-ref sorted-vec hi) rem)))))
+
+  ;; Maximum non-negative value in a list of i64 lengths.
+  (def- max-i64-list ((xs (list i64)) (m i64)) -> i64
+    (if (null xs)
+      m
+      (let ((x (car xs)))
+        (max-i64-list (cdr xs) (if (fx> x m) x m)))))
+
+  ;; Populate counting histogram buckets in a single O(N) pass.
+  (def- fill-hist-loop ((xs (list i64)) (h !i64-vec)) -> i64-vec
+    (if (null xs)
+      h
+      (let ((x (car xs)))
+        (if (fx>= x 0)
+          (fill-hist-loop (cdr xs) (i64-vec-set h x (fx+ (i64-vec-ref h x) 1)))
+          (fill-hist-loop (cdr xs) h)))))
+
+  ;; Build a counting histogram over non-negative lengths in O(N + max_len) time.
+  (def build-histogram ((xs (list i64))) -> i64-vec
+    (if (null xs)
+      (i64-vec-make 0 0)
+      (let ((m (max-i64-list xs 0)))
+        (fill-hist-loop xs (i64-vec-make (fx+ m 1) 0)))))
+
+  ;; Single-pass O(max_len) scan over a counting histogram to find exact values at sorted ranks lo <= hi.
+  (def- hist-rank-scan ((hist i64-vec) (v i64) (hlen i64) (cum i64) (lo i64) (hi i64) (vlo i64) (rem i64)) -> i64
+    (if (fx>= v hlen)
+      (if (fx>= vlo 0) vlo 0)
+      (let* ((c (i64-vec-ref hist v))
+             (next-cum (fx+ cum c))
+             (new-vlo (if (and (fx< vlo 0) (fx> next-cum lo)) v vlo)))
+        (if (and (fx>= new-vlo 0) (fx> next-cum hi))
+          (interp-percentile new-vlo v rem)
+          (hist-rank-scan hist (fx+ v 1) hlen next-cum lo hi new-vlo rem)))))
+
+  ;; Exact linear-interpolated percentile from a counting histogram in O(max_len) time (pct clamped to [0, 100]).
+  (def percentile-hist-i64 ((hist i64-vec) (cnt i64) (pct i64)) -> i64
+    (let ((hlen (i64-vec-len hist)))
+      (if (or (fx<= cnt 0) (fx<= hlen 0))
+        0
+        (let* ((cp (clamp-pct pct))
+               (num (fx* cp (fx- cnt 1)))
+               (lo (fx/ num 100))
+               (rem (fxmod num 100))
+               (hi (if (fx< (fx+ lo 1) cnt) (fx+ lo 1) lo)))
+          (hist-rank-scan hist 0 hlen 0 lo hi -1 rem)))))
+
+  ;; ---- Text Corpus Assembly ----
+
+  ;; Generated text corpus bytes plus exact summary statistics and SHA-256 digest.
+  (struct TextCorpus
+    (content str)
+    (count i64)
+    (p50 i64)
+    (p95 i64)
+    (p99 i64)
+    (total-toks i64)
+    (sha256-16 str)
+    (sha256-full str))
+
+  ;; Package generated lines and token lengths into a TextCorpus with linear O(N + max_len) histogram percentiles and SHA-256.
+  (def- finalize-text-corpus ((lines-rev (list str)) (lens-rev (list i64)) (cnt i64) (tot i64)) -> TextCorpus
+    (let* ((lines (reverse lines-rev))
+           (content (if (null lines) "" (cat (string-join lines "\n") "\n")))
+           (hist (build-histogram lens-rev))
+           (p50 (percentile-hist-i64 hist cnt 50))
+           (p95 (percentile-hist-i64 hist cnt 95))
+           (p99 (percentile-hist-i64 hist cnt 99))
+           (hfull (crypto/sha256-hex content))
+           (h16 (sub hfull 0 16)))
+      (make-textcorpus content cnt p50 p95 p99 tot h16 hfull)))
+
+  ;; Build W1a Text-200 corpus (count docs x ~200 tokens, idx = 0..count-1).
+  (def- build-fixed-loop ((seed i64) (base-idx i64) (target i64) (i i64) (n i64)
+                          (lines (list str)) (lens (list i64)) (tot i64)) -> TextCorpus
+    (if (fx>= i n)
+      (finalize-text-corpus lines lens n tot)
+      (let* ((line (make-text-approx-tokens seed (fx+ base-idx i) target))
+             (toks (fx+ (count-approx-tokens line) 1)))
+        (build-fixed-loop seed base-idx target (fx+ i 1) n (cons line lines) (cons toks lens) (fx+ tot toks)))))
+
+  ;; Build W1a Text-200 (default 512 docs x 200 tokens).
+  (def build-text-200 ((seed i64) (n i64)) -> TextCorpus
+    (build-fixed-loop (stream-seed seed 1) 0 200 0 n nil nil 0))
+
+  ;; Build W1b Text-Mixed empirical 3P+1P corpus (idx = 10000..10000+n-1).
+  (def- build-mixed-loop ((doc-seed i64) (len-seed i64) (i i64) (n i64)
+                          (lines (list str)) (lens (list i64)) (tot i64)) -> TextCorpus
+    (if (fx>= i n)
+      (finalize-text-corpus lines lens n tot)
+      (let* ((target (sample-text-mixed-len len-seed i))
+             (line (make-text-approx-tokens doc-seed (fx+ 10000 i) target))
+             (toks (fx+ (count-approx-tokens line) 1)))
+        (build-mixed-loop doc-seed len-seed (fx+ i 1) n (cons line lines) (cons toks lens) (fx+ tot toks)))))
+
+  (def build-text-mixed ((seed i64) (n i64)) -> TextCorpus
+    (build-mixed-loop (stream-seed seed 2) (stream-seed seed 12) 0 n nil nil 0))
+
+  ;; Build W1c Text-450 corpus (default 256 docs x 450 tokens, idx = 20000..20000+n-1).
+  (def build-text-450 ((seed i64) (n i64)) -> TextCorpus
+    (build-fixed-loop (stream-seed seed 3) 20000 450 0 n nil nil 0))
+
+  ;; Build W1c Long-Stress corpus (default 128 docs, uniform [450, 2048), idx = 30000..30000+n-1).
+  (def- build-long-loop ((doc-seed i64) (len-seed i64) (i i64) (n i64)
+                         (lines (list str)) (lens (list i64)) (tot i64)) -> TextCorpus
+    (if (fx>= i n)
+      (finalize-text-corpus lines lens n tot)
+      (let* ((target (rand-range len-seed i 450 2048))
+             (line (make-text-approx-tokens doc-seed (fx+ 30000 i) target))
+             (toks (fx+ (count-approx-tokens line) 1)))
+        (build-long-loop doc-seed len-seed (fx+ i 1) n (cons line lines) (cons toks lens) (fx+ tot toks)))))
+
+  (def build-long-stress ((seed i64) (n i64)) -> TextCorpus
+    (build-long-loop (stream-seed seed 4) (stream-seed seed 14) 0 n nil nil 0))
+
+  ;; Build W3 Qwen3-VL-8B product texts (default 64 docs, heavy-tailed 16..1999, idx = 50000..50000+n-1).
+  (def- build-vl-texts-loop ((doc-seed i64) (len-seed i64) (i i64) (n i64)
+                             (lines (list str)) (lens (list i64)) (tot i64)) -> TextCorpus
+    (if (fx>= i n)
+      (finalize-text-corpus lines lens n tot)
+      (let* ((target (sample-vl-text-len len-seed i))
+             (line (make-text-approx-tokens doc-seed (fx+ 50000 i) target))
+             (toks (fx+ (count-approx-tokens line) 1)))
+        (build-vl-texts-loop doc-seed len-seed (fx+ i 1) n (cons line lines) (cons toks lens) (fx+ tot toks)))))
+
+  (def build-vl-texts ((seed i64) (n i64)) -> TextCorpus
+    (build-vl-texts-loop (stream-seed seed 7) (stream-seed seed 17) 0 n nil nil 0))
+
+  ;; Format the WROTE stdout summary line for a text corpus (matching gen_corpora.py exactly).
+  (def format-corpus-line ((path str) (c TextCorpus)) -> str
+    (string-join
+      (list "WROTE " path ": n=" (str (textcorpus-count c))
+            " p50=" (str (textcorpus-p50 c))
+            " p95=" (str (textcorpus-p95 c))
+            " p99=" (str (textcorpus-p99 c))
+            " total_toks=" (str (textcorpus-total-toks c))
+            " sha256=" (textcorpus-sha256-16 c))
+      ""))
+
+  ;; Format the WROTE stdout summary line for vision_imgs/manifest.txt with actual JPEG/WebP counts & percentages.
+  (def format-vision-manifest-line ((path str) (n i64) (jpegs i64) (webps i64)) -> str
+    (let* ((jpct (if (fx> n 0) (fx/ (fx+ (fx* jpegs 100) (fxshr n 1)) n) 0))
+           (wpct (if (fx> n 0) (fx- 100 jpct) 0)))
+      (string-join
+        (list "WROTE " path ": n=" (str n)
+              " (" (str jpegs) " JPEG/" (str jpct) "%, "
+              (str webps) " WebP/" (str wpct) "%)")
+        "")))
+
+  ;; Zero-pad non-negative integer to at least 3 decimal digits ("000", "007", "063", "1000").
+  (def pad3 ((i i64)) -> str
+    (let ((s (str i)))
+      (cond
+        ((fx< i 10) (cat "00" s))
+        ((fx< i 100) (cat "0" s))
+        (t s))))
+
+  ;; ---- Deterministic Synthetic Image Rendering & Encoding (JPEG + WebP VP8) ----
+
+  ;; Square size of W2 vision image i (cycles 384/512/640/768 when override == 0).
+  (def vision-image-size ((i i64) (override-sz i64)) -> i64
+    (if (fx> override-sz 0)
+      override-sz
+      (let ((k (fxmod i 4)))
+        (cond
+          ((fx= k 0) 384)
+          ((fx= k 1) 512)
+          ((fx= k 2) 640)
+          (t 768)))))
+
+  ;; True when image index i uses JPEG (i % 10 < 7, i.e., 70% JPEG / 30% WebP).
+  (def vision-image-is-jpeg? ((i i64)) -> bool
+    (fx< (fxmod i 10) 7))
+
+  ;; Leaf filename for W2 vision image i.
+  (def vision-image-name ((i i64)) -> str
+    (cat "img_" (pad3 i) (if (vision-image-is-jpeg? i) ".jpg" ".webp")))
+
+  ;; Leaf filename for W3 VL image i.
+  (def vl-image-name ((i i64)) -> str
+    (cat "prod_" (pad3 i) (if (vision-image-is-jpeg? i) ".jpg" ".webp")))
+
+  ;; Fill an RGB buffer of `n-pixels` pixels with solid color (r, g, b).
+  (def- fill-bg-loop ((buf !u8-vec) (off i64) (end i64) (r i64) (g i64) (b i64)) -> !u8-vec
+    (if (fx>= off end)
+      buf
+      (fill-bg-loop
+        (u8-vec-set (u8-vec-set (u8-vec-set buf off r) (fx+ off 1) g) (fx+ off 2) b)
+        (fx+ off 3) end r g b)))
+
+  ;; Fill one horizontal span [x0..x1] on row at byte offset `row-off` with (r, g, b).
+  (def- fill-span ((buf !u8-vec) (row-off i64) (x i64) (x1 i64) (r i64) (g i64) (b i64)) -> !u8-vec
+    (if (fx> x x1)
+      buf
+      (let ((o (fx+ row-off (fx* x 3))))
+        (fill-span
+          (u8-vec-set (u8-vec-set (u8-vec-set buf o r) (fx+ o 1) g) (fx+ o 2) b)
+          row-off (fx+ x 1) x1 r g b))))
+
+  ;; Fill rectangle [x0..x1] x [y0..y1] inclusive.
+  (def- fill-rect-rows ((buf !u8-vec) (row-b i64) (x0 i64) (x1 i64) (y i64) (y1 i64) (r i64) (g i64) (b i64)) -> !u8-vec
+    (if (fx> y y1)
+      buf
+      (fill-rect-rows (fill-span buf (fx* y row-b) x0 x1 r g b) row-b x0 x1 (fx+ y 1) y1 r g b)))
+
+  ;; Draw 8 deterministic rectangles onto a W2 vision RGB buffer.
+  (def- draw-rects-loop ((buf !u8-vec) (s i64) (sz i64) (k i64)) -> u8-vec
+    (if (fx>= k 8)
+      buf
+      (let* ((half (fxshr sz 1))
+             (base (fx+ 3 (fx* k 7)))
+             (x0 (rand-range s base 0 half))
+             (y0 (rand-range s (fx+ base 1) 0 half))
+             (x1 (rand-range s (fx+ base 2) half sz))
+             (y1 (rand-range s (fx+ base 3) half sz))
+             (r (rand-range s (fx+ base 4) 20 220))
+             (g (rand-range s (fx+ base 5) 20 220))
+             (b (rand-range s (fx+ base 6) 20 220)))
+        (draw-rects-loop (fill-rect-rows buf (fx* sz 3) x0 x1 y0 y1 r g b) s sz (fx+ k 1)))))
+
+  ;; Render deterministic RGB pixels for W2 Vision-SigLIP2 image i (sz x sz, bg in [180,250), 8 rects).
+  (def render-vision-rgb ((seed i64) (i i64) (sz i64)) -> u8-vec
+    (let* ((s (stream-seed (stream-seed seed 5) (fx+ i 1)))
+           (r0 (rand-range s 0 180 250))
+           (g0 (rand-range s 1 180 250))
+           (b0 (rand-range s 2 180 250))
+           (total (fx* (fx* sz sz) 3))
+           ((buf !u8-vec) (fill-bg-loop (u8-vec-make total 0) 0 total r0 g0 b0)))
+      (draw-rects-loop buf s sz 0)))
+
+  ;; Fill pixels on row y inside ellipse inscribed in [x0..x1] x [y0..y1] using exact integer math.
+  (def- fill-ellipse-col ((buf !u8-vec) (row-off i64) (x i64) (x1 i64)
+                          (cx2 i64) (b2 i64) (rhs i64) (r i64) (g i64) (b i64)) -> !u8-vec
+    (if (fx> x x1)
+      buf
+      (let* ((dx2 (fx- (fx* 2 x) cx2))
+             (lhs (fx* (fx* dx2 dx2) b2))
+             ((next !u8-vec) (if (fx<= lhs rhs)
+                               (let ((o (fx+ row-off (fx* x 3))))
+                                 (u8-vec-set (u8-vec-set (u8-vec-set buf o r) (fx+ o 1) g) (fx+ o 2) b))
+                               buf)))
+        (fill-ellipse-col next row-off (fx+ x 1) x1 cx2 b2 rhs r g b))))
+
+  ;; Fill all rows [y..y1] of the ellipse inscribed in [x0..x1] x [y0..y1].
+  (def- fill-ellipse-rows ((buf !u8-vec) (row-b i64) (x0 i64) (x1 i64) (y i64) (y1 i64)
+                           (cx2 i64) (cy2 i64) (a2 i64) (b2 i64) (ab2 i64)
+                           (r i64) (g i64) (b i64)) -> !u8-vec
+    (if (fx> y y1)
+      buf
+      (let* ((dy2 (fx- (fx* 2 y) cy2))
+             (rhs (fx- ab2 (fx* (fx* dy2 dy2) a2)))
+             ((next !u8-vec) (if (fx>= rhs 0)
+                               (fill-ellipse-col buf (fx* y row-b) x0 x1 cx2 b2 rhs r g b)
+                               buf)))
+        (fill-ellipse-rows next row-b x0 x1 (fx+ y 1) y1 cx2 cy2 a2 b2 ab2 r g b))))
+
+  ;; Draw 10 deterministic filled ellipses onto a W3 VL RGB buffer.
+  (def- draw-ellipses-loop ((buf !u8-vec) (s i64) (sz i64) (k i64)) -> u8-vec
+    (if (fx>= k 10)
+      buf
+      (let* ((half (fxshr sz 1))
+             (base (fx+ 1 (fx* k 7)))
+             (x0 (rand-range s base 0 half))
+             (y0 (rand-range s (fx+ base 1) 0 half))
+             (x1 (rand-range s (fx+ base 2) half sz))
+             (y1 (rand-range s (fx+ base 3) half sz))
+             (r (rand-range s (fx+ base 4) 10 230))
+             (g (rand-range s (fx+ base 5) 10 230))
+             (b (rand-range s (fx+ base 6) 10 230))
+             (a (let ((da (fx- x1 x0))) (if (fx> da 0) da 1)))
+             (bh (let ((db (fx- y1 y0))) (if (fx> db 0) db 1)))
+             (a2 (fx* a a))
+             (b2 (fx* bh bh))
+             (ab2 (fx* a2 b2))
+             (cx2 (fx+ x0 x1))
+             (cy2 (fx+ y0 y1)))
+        (draw-ellipses-loop
+          (fill-ellipse-rows buf (fx* sz 3) x0 x1 y0 y1 cx2 cy2 a2 b2 ab2 r g b)
+          s sz (fx+ k 1)))))
+
+  ;; Render deterministic RGB pixels for W3 Qwen3-VL-8B image i (sz x sz, gray bg in [200,250), 10 ellipses).
+  (def render-vl-rgb ((seed i64) (i i64) (sz i64)) -> u8-vec
+    (let* ((s (stream-seed (stream-seed seed 6) (fx+ i 1)))
+           (bg (rand-range s 0 200 250))
+           (total (fx* (fx* sz sz) 3))
+           ((buf !u8-vec) (u8-vec-make total bg)))
+      (draw-ellipses-loop buf s sz 0)))
+
+  ;; Encode RGB pixels as JPEG (if is-jpeg?) or VP8 lossy WebP (otherwise) at given quality.
+  (def- encode-rgb ((rgb u8-vec) (sz i64) (is-jpeg? bool) (quality i64)) -> (res/Result str str)
+    (if is-jpeg?
+      (jenc/jpeg-encode-fast-u8 rgb sz sz 3 quality)
+      (wenc/webp-encode-vp8-u8 rgb sz sz 3 quality)))
+
+  ;; Render and encode W2 Vision-SigLIP2 image i.
+  (def encode-vision-image ((seed i64) (i i64) (override-sz i64) (quality i64)) -> (res/Result str str)
+    (let ((sz (vision-image-size i override-sz)))
+      (encode-rgb (render-vision-rgb seed i sz) sz (vision-image-is-jpeg? i) quality)))
+
+  ;; Render and encode W3 Qwen3-VL-8B image i.
+  (def encode-vl-image ((seed i64) (i i64) (sz i64) (quality i64)) -> (res/Result str str)
+    (encode-rgb (render-vl-rgb seed i sz) sz (vision-image-is-jpeg? i) quality))
+
+  ;; Build a newline-terminated manifest file in linear O(N) time.
+  (def build-manifest-text ((paths (list str))) -> str
+    (if (null paths) "" (cat (string-join paths "\n") "\n")))
+
+  ;; ---- Summary JSON Rendering (Linear O(N), Escaped) ----
+
+  ;; One text corpus entry in the optional --summary-json report.
+  (struct SummaryEntry
+    (name str)
+    (path str)
+    (count i64)
+    (p50 i64)
+    (p95 i64)
+    (p99 i64)
+    (total-toks i64)
+    (sha256 str))
+
+  ;; One image manifest entry in the optional --summary-json report.
+  (struct ManifestSummary
+    (name str)
+    (path str)
+    (count i64)
+    (jpeg-count i64)
+    (webp-count i64)
+    (sha256 str))
+
+  ;; Hex digit character for nibble 0..15.
+  (def- hex-digit ((v i64)) -> str
+    (sub "0123456789abcdef" v (fx+ v 1)))
+
+  ;; JSON-escape a UTF-8/ASCII string in linear O(N) time.
+  (def- json-esc-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (cat "\"" (string-join (reverse acc) "") "\"")
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 34) (json-esc-loop s (fx+ i 1) n (cons "\\\"" acc)))
+          ((fx= c 92) (json-esc-loop s (fx+ i 1) n (cons "\\\\" acc)))
+          ((fx= c 8) (json-esc-loop s (fx+ i 1) n (cons "\\b" acc)))
+          ((fx= c 12) (json-esc-loop s (fx+ i 1) n (cons "\\f" acc)))
+          ((fx= c 10) (json-esc-loop s (fx+ i 1) n (cons "\\n" acc)))
+          ((fx= c 13) (json-esc-loop s (fx+ i 1) n (cons "\\r" acc)))
+          ((fx= c 9) (json-esc-loop s (fx+ i 1) n (cons "\\t" acc)))
+          ((fx< c 32)
+           (let ((esc (cat "\\u00" (hex-digit (fxshr c 4)) (hex-digit (fxand c 15)))))
+             (json-esc-loop s (fx+ i 1) n (cons esc acc))))
+          (t (json-esc-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))))))
+
+  (def- json-str ((s str)) -> str
+    (json-esc-loop s 0 (len s) nil))
+
+  ;; Render one SummaryEntry JSON object.
+  (def- render-text-entry ((e SummaryEntry)) -> str
+    (string-join
+      (list
+        "    {"
+        "\"name\":" (json-str (summaryentry-name e))
+        ",\"path\":" (json-str (summaryentry-path e))
+        ",\"count\":" (str (summaryentry-count e))
+        ",\"p50\":" (str (summaryentry-p50 e))
+        ",\"p95\":" (str (summaryentry-p95 e))
+        ",\"p99\":" (str (summaryentry-p99 e))
+        ",\"total_toks\":" (str (summaryentry-total-toks e))
+        ",\"sha256\":" (json-str (summaryentry-sha256 e))
+        "}")
+      ""))
+
+  ;; Render a list of SummaryEntry objects.
+  (def- render-text-entries ((xs (list SummaryEntry)) (acc (list str))) -> str
+    (if (null xs)
+      (string-join (reverse acc) ",\n")
+      (render-text-entries (cdr xs) (cons (render-text-entry (car xs)) acc))))
+
+  ;; Render one ManifestSummary JSON object.
+  (def- render-manifest-entry ((m ManifestSummary)) -> str
+    (string-join
+      (list
+        "    {"
+        "\"name\":" (json-str (manifestsummary-name m))
+        ",\"path\":" (json-str (manifestsummary-path m))
+        ",\"count\":" (str (manifestsummary-count m))
+        ",\"jpeg_count\":" (str (manifestsummary-jpeg-count m))
+        ",\"webp_count\":" (str (manifestsummary-webp-count m))
+        ",\"sha256\":" (json-str (manifestsummary-sha256 m))
+        "}")
+      ""))
+
+  ;; Render a list of ManifestSummary objects.
+  (def- render-manifest-entries ((xs (list ManifestSummary)) (acc (list str))) -> str
+    (if (null xs)
+      (string-join (reverse acc) ",\n")
+      (render-manifest-entries (cdr xs) (cons (render-manifest-entry (car xs)) acc))))
+
+  ;; Render the deterministic JSON summary report (newline-terminated).
+  (def render-summary-json ((cfg Config) (texts (list SummaryEntry)) (manifests (list ManifestSummary))) -> str
+    (string-join
+      (list
+        "{"
+        (cat "  \"schema\": \"alien_embed_corpora_v1\",")
+        (cat "  \"prng\": \"splitmix64\",")
+        (cat "  \"seed\": " (str (config-seed cfg)) ",")
+        (cat "  \"out_dir\": " (json-str (config-out-dir cfg)) ",")
+        (cat "  \"quality\": " (str (config-quality cfg)) ",")
+        "  \"text_corpora\": ["
+        (render-text-entries texts nil)
+        "  ],"
+        "  \"image_manifests\": ["
+        (render-manifest-entries manifests nil)
+        "  ]"
+        "}\n")
+      "\n")))
