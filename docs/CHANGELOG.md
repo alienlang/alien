@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fixed [AlienTouch](touch.md) web taps firing twice when a busy page delayed the browser's click. The
+  guard now ends after 13 timer intervals of 50 ms (650 ms), not counting any that took over 150 ms.
 - Fixed races in the [multicore runtime](concurrency-guide.md):
   - Actors: a detached `--lib` thread or failed `spawn` answers every monitor. Monitor nodes become
     the `down` messages, so delivery allocates nothing.
