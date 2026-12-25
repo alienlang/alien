@@ -603,13 +603,30 @@
             (,kc (fxor (fxshl ds-c0 ds-sh) (fxand ,w (fxand ds-rm 255)))))
        ,body))
 
-  ;; Fast-path 100% branchless 6-param zero-memory direct-bit loop (0 range branch misses, 0 odd/even parity misses!).
-  ;; Consumes preloaded LE u32 word w (n <= 26 consumes <= 4 bytes) using 1-cycle BMI2 shlx normalize.
+  ;; Fast-path 4x-unrolled 100% branchless direct-bit loop: when range >= 2^28 and n >= 4, all 4 bits stay >= 2^24 with ZERO normalize!
+  ;; Consumes preloaded LE u32 word w (n <= 26 consumes <= 4 bytes) using 1-cycle BMI2 shlx normalize when range < 2^28.
   (def- direct-bits-f ((w i64) (p i64) (range i64) (code i64) (n i64) (acc i64)) -> (values i64 i64 i64 i64)
-    (if (fx<= n 0)
-      (values p range code acc)
-      (direct-step-w w p range code acc w1 p1 r1 c1 a1
-        (direct-bits-f w1 p1 r1 c1 (fx- n 1) a1))))
+    (cond
+      ((and (fx>= n 4) (fx>= range 268435456))
+       (let* ((r1 (fxshr range 1)) (d0 (fx- code r1)) (m0 (fxshr d0 40)) (c1 (fx+ d0 (fxand r1 m0)))
+              (a1 (fx+ (fx+ (fxshl acc 1) 1) m0))
+              (r2 (fxshr range 2)) (d1 (fx- c1 r2)) (m1 (fxshr d1 40)) (c2 (fx+ d1 (fxand r2 m1)))
+              (a2 (fx+ (fx+ (fxshl a1 1) 1) m1))
+              (r3 (fxshr range 3)) (d2 (fx- c2 r3)) (m2 (fxshr d2 40)) (c3 (fx+ d2 (fxand r3 m2)))
+              (a3 (fx+ (fx+ (fxshl a2 1) 1) m2))
+              (r4 (fxshr range 4)) (d3 (fx- c3 r4)) (m3 (fxshr d3 40)) (c4 (fx+ d3 (fxand r4 m3)))
+              (a4 (fx+ (fx+ (fxshl a3 1) 1) m3)))
+         (direct-bits-f w p r4 c4 (fx- n 4) a4)))
+      ((fx>= n 4)
+       (direct-step-w w p range code acc w1 p1 r1 c1 a1
+         (direct-step-w w1 p1 r1 c1 a1 w2 p2 r2 c2 a2
+           (direct-step-w w2 p2 r2 c2 a2 w3 p3 r3 c3 a3
+             (direct-step-w w3 p3 r3 c3 a3 w4 p4 r4 c4 a4
+               (direct-bits-f w4 p4 r4 c4 (fx- n 4) a4))))))
+      ((fx> n 0)
+       (direct-step-w w p range code acc w1 p1 r1 c1 a1
+         (direct-bits-f w1 p1 r1 c1 (fx- n 1) a1)))
+      (t (values p range code acc))))
 
   ;; @opt-hot Fast-path 6-param repeat match decoder (0 TLS spills, 100% nogc __pwf, 0 v-BCE, tail-calls decode-len-f!).
   (def- dec-rep-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !i32-vec)) -> !i32-vec
@@ -692,7 +709,7 @@
       (save-rc v -1 range code 0)
       (dec-lit7-w (bytes-u56-at s p) p range code v lbase p7 r7 c7 q7 v7
         (dec-bit-f s p7 r7 c7 v7 (fx+ lbase q7) 8191 p8 r8 c8 b7 v8
-          (save-rc-f v8 p8 r8 c8 (fx- (fxor (fxshl q7 1) b7) 256))))))
+          (save-rc-f v8 p8 r8 c8 (fxand (fxor (fxshl q7 1) b7) 255))))))
 
   ;; Stores burst-flush start sr (v[12]) and packed (win<<1)|flat (v[15]) at the single fast-path entry arm.
   (def- set-fast-meta ((v !i32-vec) (sr i64) (win i64) (flat bool)) -> !i32-vec
@@ -773,7 +790,7 @@
               (dec-lit7-w (bytes-u56-at s p1) p1 r1 c1 v1 lbase p7 r7 c7 q7 v7
                 (dec-bit-f s p7 r7 c7 v7 (fx+ lbase q7) 8191 p8 r8 c8 b7 v8
                   (dec-fast-302! s end40 rlim p8 r8 c8 (fx+ rpos 1) nstate v8
-                                 (u8-vec-set ring rpos (fx- (fxor (fxshl q7 1) b7) 256)))))
+                                 (u8-vec-set ring rpos (fxand (fxor (fxshl q7 1) b7) 255)))))
               (let* ((win (fxshr (i32-vec-ref v1 15) 1))
                      (rep (fx+ 1 (as-u32 (i32-vec-ref v1 5)))) (span (if (fx< rpos win) rpos win)))
                 (if (fx> rep span)
@@ -783,7 +800,7 @@
                       (dec-bit-f s p7 r7 c7 v7 (fx+ (fx+ lbase q7) (fxand o7 (fxshl (fx+ 1 (fxand mb 1)) 8))) 8191
                                  p8 r8 c8 b7 v8
                         (dec-fast-302! s end40 rlim p8 r8 c8 (fx+ rpos 1) nstate v8
-                                       (u8-vec-set ring rpos (fx- (fxor (fxshl q7 1) b7) 256))))))))))
+                                       (u8-vec-set ring rpos (fxand (fxor (fxshl q7 1) b7) 255))))))))))
           (let* (((v2 !i32-vec) (dec-match-f s p1 r1 c1 sp v1))
                  (p2 (i32-vec-ref v2 0)) (r2 (as-u32 (i32-vec-ref v2 1))) (c2 (as-u32 (i32-vec-ref v2 2)))
                  (k (i32-vec-ref v2 3)) (nstate (i32-vec-ref v2 4)) (dist0 (as-u32 (i32-vec-ref v2 10)))
