@@ -2,6 +2,7 @@
 ;;; From the repository root: PATH="$PWD/build:$PATH" tests/crypto/crypto_footgun_audit.aln
 ;;; The default is the fast source gate. Add --caps to also compile the pure crypto
 ;;; import closure with --caps none --strict-types and check the Web Live import-size budget.
+;;; Add --self-test to run only the built-in negative and positive rule self-tests.
 ;;; The builtin reader gate reports the first issue per file. It recognizes names, byte transforms,
 ;;; and local let aliases, but does not prove provenance across calls, timing, or TLS correctness.
 ;;;
@@ -35,32 +36,69 @@
                   "lib/touch/dev_server.aln"))))
 ;; Recognize known auth operands and MAC producers without matching public ETags, JWT algs or key IDs.
 (def- auth-name-p ((n str)) -> bool
-  (and (fx>= (len n) 3) (or (s/starts-with n "hmac-")
-      (member n '("hmac" "api-key" "token" "access-token" "refresh-token" "bearer-token" "secret"
-                   "mac" "raw-mac" "expected-mac" "hmac-tag" "auth-tag" "csrf-token" "expected-token"
-                   "cookie-tok" "req-tok" "stored-key" "recovered-stored" "got-sig" "exp-sig" "signature"
-                   "sig-bytes" "binder" "verify-data" "expected-state" "expected-challenge" "session-id"
-                   "got-auth" "want-auth" "argon2phc-hash" "reload-hmac-sha256" "expected-accept" "unmasked" "ct-tag"
-                   "password" "attachgrant-session-id" "streamattachgrant-sid" "streamattachreq-sid" "streamsub-sid"
-                   "ageheader-mac" "qpath-challenge" "oidcverifycfg-nonce"
-                   "stored-hash" "password-hash" "challenge-response" "csrf-compute-mac" "tls13-finished-verify" "tls-psk-compute-binder"
-                   "aes-gcm-tag" "aes256-gcm-tag" "poly1305-tag" "webhook-compute-mac")))))
+  (and (fx>= (len n) 3)
+       (let ((k (s/replace-all n "_" "-")))
+         (or (s/starts-with k "hmac-")
+             (member k '("hmac" "api-key" "token" "access-token" "refresh-token" "bearer-token" "secret"
+                          "mac" "raw-mac" "expected-mac" "got-mac" "want-mac" "computed-mac" "finished-mac"
+                          "hmac-tag" "auth-tag" "mac-tag" "gcm-tag" "aead-tag" "poly-tag" "sig-tag" "verify-tag"
+                          "expected-tag" "got-tag" "want-tag" "calc-tag" "etm-tag"
+                          "expected-auth-tag" "expected-mac-tag" "expected-gcm-tag" "got-auth-tag" "computed-tag"
+                          "mac-digest" "hmac-digest" "auth-digest"
+                          "expected-digest" "got-digest" "want-digest" "computed-digest"
+                          "expected-hmac" "got-hmac" "want-hmac"
+                          "csrf-token" "expected-token" "cookie-tok" "req-tok" "stored-key" "recovered-stored"
+                          "got-sig" "exp-sig" "expected-sig" "want-sig" "signature" "sig-bytes"
+                          "expected-hash" "got-hash" "want-hash"
+                          "binder" "verify-data" "expected-state" "expected-challenge" "session-id"
+                          "got-auth" "want-auth" "argon2phc-hash" "reload-hmac-sha256" "expected-accept" "unmasked" "ct-tag"
+                          "password" "attachgrant-session-id" "streamattachgrant-sid" "streamattachreq-sid" "streamsub-sid"
+                          "ageheader-mac" "qpath-challenge" "oidcverifycfg-nonce"
+                          "stored-hash" "password-hash" "challenge-response" "csrf-compute-mac" "tls13-finished-verify"
+                          "tls-psk-compute-binder" "aes128-gcm-tag" "aes256-gcm-tag" "aes-gcm-tag"
+                          "poly1305-tag" "poly1305-mac" "blake3-mac" "blake3-keyed" "cmac-aes128" "cmac-aes256"
+                          "webhook-compute-mac"))))))
 
-;; Descend byte transforms used at comparison sites, but not public lengths or parser predicates.
-(def- auth-operand-p ((x any) (secrets (list str))) -> bool
-  (if (not (pairp x)) (and (symbolp x) (let ((n (name x))) (or (auth-name-p n) (member n secrets))))
-    (let ((op (name (car x))))
-      (or (and (symbolp (car x)) (not (equal op "token")) (auth-name-p op))
-          (and (member op '("sub" "slice" "car" "cdr" "at" "byte" "bytes-u32-at" "hex-encode" "hex-decode"
-                            "hex" "trim-ows" "first" "rest" "nth" "ascii-lower" "bytes-ascii-downcase" "string-downcase"
-                            "base64-encode" "base64-decode" "base64url-encode" "base64url-decode"
-                            "base64url-nopad-encode" "base64url-nopad-decode" "cat" "string-append" "bytes-concat"
-                            "list" "cons" "vec"
-                            "compare" "string-compare" "bytes-compare"))
-               (auth-args-p (cdr x) secrets))))))
+;; True when any match clause body in clauses carries auth provenance.
+(def- auth-match-clauses-p ((clauses any) (scrut-auth bool) (env (map str EnvEntry))) -> bool
+  (if (not (pairp clauses)) nil
+    (let* ((cl (car clauses))
+           (env1 (if (pairp cl) (bind-pat-taint (car cl) scrut-auth nil 0 0 env) env)))
+      (or (and (pairp cl) (auth-args-p (cdr cl) env1))
+          (auth-match-clauses-p (cdr clauses) scrut-auth env)))))
+
+;; Descend byte transforms, conditionals, unwrap, and match used at comparison sites.
+(def- auth-operand-p ((x any) (env (map str EnvEntry))) -> bool
+  (cond
+    ((not (pairp x))
+     (and (symbolp x)
+          (let* ((n (name x)) (e (get-or env n nil)))
+            (if (and (not (null e)) (enventry-clean-shadow e))
+              (enventry-auth e)
+              (or (auth-name-p n) (and (not (null e)) (enventry-auth e)))))))
+    (t (let* ((nc (normalize-call x env)) (op (car nc)) (cargs (cdr nc)))
+         (cond
+           ((equal op "if") (or (auth-operand-p (arg cargs 1) env) (auth-operand-p (arg cargs 2) env)))
+           ((equal op "match")
+            (and (pairp cargs) (auth-match-clauses-p (cdr cargs) (auth-operand-p (car cargs) env) env)))
+           ((member op '("unwrap" "ok-val" "some-val"))
+            (and (pairp cargs) (auth-operand-p (car cargs) env)))
+           ((equal op "unwrap-or")
+            (and (pairp cargs)
+                 (or (auth-operand-p (car cargs) env)
+                     (and (pairp (cdr cargs)) (auth-operand-p (arg cargs 1) env)))))
+           (t (or (and (not (equal op "")) (not (equal op "token")) (auth-name-p op))
+                  (and (member op '("sub" "slice" "substring" "ext-bytes-slice" "ext-bytes-to-str"
+                                    "car" "cdr" "at" "byte" "bytes-u32-at" "hex-encode" "hex-decode"
+                                    "hex" "trim-ows" "first" "rest" "nth" "ascii-lower" "bytes-ascii-downcase" "string-downcase"
+                                    "base64-encode" "base64-decode" "base64url-encode" "base64url-decode"
+                                    "base64url-nopad-encode" "base64url-nopad-decode" "cat" "string-append" "bytes-concat"
+                                    "list" "cons" "vec"
+                                    "compare" "string-compare" "bytes-compare"))
+                       (auth-args-p cargs env)))))))))
 ;; Preserve auth provenance across byte transformations regardless of the operand position.
-(def- auth-args-p ((xs any) (secrets (list str))) -> bool
-  (and (pairp xs) (or (auth-operand-p (car xs) secrets) (auth-args-p (cdr xs) secrets))))
+(def- auth-args-p ((xs any) (env (map str EnvEntry))) -> bool
+  (and (pairp xs) (or (auth-operand-p (car xs) env) (auth-args-p (cdr xs) env))))
 ;; These comparison helpers use generic local names, so guard the function itself.
 (def- compare-helper-p ((p str) (fnm str)) -> bool
   (or (member fnm '("ct-eq" "ct-eq-loop" "bytes-ct-eq" "bytes-ct-eq-loop" "secret-ct-eq" "secret-ct-eq-bytes"
@@ -110,7 +148,21 @@
       (and (equal p "lib/touch_kit/mob/tk_list.aln") (equal fnm "tk-page-can-consume?")
            (equal x '(= req-tok (TkFeedState-req-tok st))))
       (and (equal p "lib/touch/am_jni_leaf_s.aln") (equal fnm "am_jni_s_tape_turn")
-           (equal x '(= pseq token)))))
+           (equal x '(= pseq token)))
+      ;; Public wire/framing tags (1-byte SlotBag/ASN.1 DER/TPM response tags, shard epoch label, webhook header keys).
+      (and (equal p "lib/acr_tls_sansio_core.aln") (equal fnm "decode-slot-bag")
+           (member x '((fx= want-tag 0) (fx= tb want-tag))))
+      (and (equal p "lib/os/keystore_tpm.aln") (equal fnm "rt-send-cmd-ex")
+           (equal x '(fx= (tw/tpmrsp-tag (res/ok-val pr)) want-tag)))
+      (and (equal p "lib/os/keystore_tpm_s1.aln") (equal fnm "tx-call")
+           (equal x '(fx= rtag want-tag)))
+      (and (equal p "lib/x509_checked.aln") (equal fnm "x509-der-read-tlv")
+           (equal x '(= (get-u8 buf pos) expected-tag)))
+      (and (equal p "lib/mvc/app.aln") (equal fnm "nonce-shard-loop")
+           (member x '((equal req-tag expected-tag) (equal (unifiednonceblock-epoch-tag blk) expected-tag)
+                       (equal (unifiednoncegrant-epoch-tag g) expected-tag))))
+      (and (equal p "lib/web/webhook_core.aln") (equal fnm "signature-fields")
+           (member x '((equal value "") (equal name "t") (equal name "v1"))))))
 
 ;; Clock reads are suspicious inside generators or bindings that name secret material, not deadlines.
 (def- entropy-name-p ((n str)) -> bool
@@ -127,12 +179,748 @@
   (and (equal p "lib/acr_http.aln") (equal x '(nonce (sys-time-ns)))))
 
 ;; Find clock reads or values propagated from clock-tainted local bindings.
-(def- clock-p ((x any) (clocks (list str))) -> bool
-  (if (pairp x) (or (clock-p (car x) clocks) (clock-p (cdr x) clocks))
+(def- clock-p ((x any) (env (map str EnvEntry))) -> bool
+  (if (pairp x) (or (clock-p (car x) env) (clock-p (cdr x) env))
     (or (member x '(sys-time-ns sys-wall-seconds))
-        (and (not (null clocks)) (member (name x) clocks)))))
-;; Keep local auth and clock provenance separate; clocks are harmless outside entropy sinks.
-(struct Aliases (auth (list str)) (clocks (list str)))
+        (and (symbolp x) (env-clock-p env (name x))))))
+
+;; Per-binding summary cached once at let/let* initialization for O(1) lexical lookup.
+(struct EnvEntry (auth bool) (secret bool) (clock bool) (mask bool) (const-nonce bool)
+                 (const-int (? i64)) (const-bool i64) (affine any) (fn-alias (? str))
+                 (clean-shadow bool) (jwt-tags any) (from-fxxor bool))
+
+;; Construct an empty O(1) keyed lexical environment.
+(def- empty-env () -> (map str EnvEntry) (map))
+
+;; Keyed lexical environment accessors (O(1) effective HAMT lookup).
+(def- env-auth-p ((env (map str EnvEntry)) (n str)) -> bool
+  (let ((e (get-or env n nil))) (and (not (null e)) (enventry-auth e))))
+(def- env-secret-p ((env (map str EnvEntry)) (n str)) -> bool
+  (let ((e (get-or env n nil))) (and (not (null e)) (enventry-secret e))))
+(def- env-clock-p ((env (map str EnvEntry)) (n str)) -> bool
+  (let ((e (get-or env n nil))) (and (not (null e)) (enventry-clock e))))
+(def- env-mask-p ((env (map str EnvEntry)) (n str)) -> bool
+  (let ((e (get-or env n nil))) (and (not (null e)) (enventry-mask e))))
+(def- env-cn-p ((env (map str EnvEntry)) (n str)) -> bool
+  (let ((e (get-or env n nil))) (and (not (null e)) (enventry-const-nonce e))))
+(def- env-int ((env (map str EnvEntry)) (n str)) -> (? i64)
+  (let ((e (get-or env n nil))) (if (null e) nil (enventry-const-int e))))
+(def- env-bool ((env (map str EnvEntry)) (n str)) -> i64
+  (let ((e (get-or env n nil))) (if (null e) -1 (enventry-const-bool e))))
+(def- env-affine ((env (map str EnvEntry)) (n str)) -> any
+  (let ((e (get-or env n nil))) (if (null e) nil (enventry-affine e))))
+(def- env-fn ((env (map str EnvEntry)) (n str)) -> (? str)
+  (let ((e (get-or env n nil))) (if (null e) nil (enventry-fn-alias e))))
+(def- env-jwt-tags ((env (map str EnvEntry)) (n str)) -> any
+  (let ((e (get-or env n nil))) (if (null e) nil (enventry-jwt-tags e))))
+(def- env-from-fxxor-p ((env (map str EnvEntry)) (n str)) -> bool
+  (let ((e (get-or env n nil))) (and (not (null e)) (enventry-from-fxxor e))))
+
+;; Bind or shadow one variable name in the keyed lexical environment without retaining empty entries.
+(def- env-bind ((env (map str EnvEntry)) (n str) (e EnvEntry)) -> (map str EnvEntry)
+  (cond
+    ((equal n "") env)
+    ((or (enventry-auth e) (enventry-secret e) (enventry-clock e) (enventry-mask e)
+         (enventry-const-nonce e) (not (null (enventry-const-int e)))
+         (not (fx= (enventry-const-bool e) -1)) (not (null (enventry-affine e)))
+         (not (null (enventry-fn-alias e))) (enventry-clean-shadow e)
+         (not (null (enventry-jwt-tags e))) (enventry-from-fxxor e))
+     (put env n e))
+    ((has env n) (del env n))
+    (t env)))
+
+;; Evaluate static integer constants and local const-int aliases.
+(def- eval-const-int ((x any) (env (map str EnvEntry))) -> (? i64)
+  (cond
+    ((fixnump x) x)
+    ((symbolp x) (env-int env (name x)))
+    (t nil)))
+
+;; Evaluate static boolean constants (0 = nil, 1 = t, -1 = unknown), including (not ...) and local aliases.
+(def- eval-const-bool ((x any) (env (map str EnvEntry))) -> i64
+  (cond
+    ((null x) 0)
+    ((eq x t) 1)
+    ((symbolp x) (env-bool env (name x)))
+    ((and (pairp x) (equal (name (car x)) "not") (pairp (cdr x)) (null (cdr (cdr x))))
+     (let ((b (eval-const-bool (arg x 1) env)))
+       (cond ((fx= b 0) 1) ((fx= b 1) 0) (t -1))))
+    (t -1)))
+
+;; Pure arithmetic operators allowed inside compound affine slice bases.
+(def- pure-affine-op-p ((op str)) -> bool
+  (member op '("fx+" "+" "fx-" "-" "fx*" "*" "fx/" "/" "fxmod" "mod"
+               "fxshl" "fxshr" "fxand" "fxor" "fxxor" "fxmin" "fxmax" "min" "max" "len")))
+
+;; Resolve a proper list of affine subexpressions, returning nil if any element is opaque.
+(def- resolve-affine-list ((xs any) (env (map str EnvEntry)) (depth i64) (acc any)) -> any
+  (cond
+    ((null xs) (reverse acc))
+    ((not (pairp xs)) nil)
+    (t (let ((r (resolve-affine-base (car xs) env depth)))
+         (if (null r) nil (resolve-affine-list (cdr xs) env depth (cons r acc)))))))
+
+;; Count AST nodes in a canonical affine base, capping at limit+1 so chained aliases stay O(1).
+(def- affine-node-count ((x any) (limit i64)) -> i64
+  (cond ((fx> limit 0)
+         (if (not (pairp x)) 1
+           (let ((l (affine-node-count (car x) (fx- limit 1))))
+             (if (fx> l limit) (fx+ limit 1)
+               (fx+ l (affine-node-count (cdr x) (fx- limit l)))))))
+        (t 1)))
+
+;; Resolve a pure expression to a lexical-ID-preserving canonical affine base (bounded to depth 8, <= 16 nodes).
+(def- resolve-affine-base ((e any) (env (map str EnvEntry)) (depth i64)) -> any
+  (let ((res (cond
+               ((fx> depth 8) nil)
+               ((fixnump e) e)
+               ((symbolp e)
+                (let ((a (env-affine env (name e))))
+                  (cond ((null a) (cons (name e) 0))
+                        ((fx= (cdr a) 0) (car a))
+                        (t a))))
+               ((and (pairp e) (symbolp (car e)) (pure-affine-op-p (name (car e))))
+                (resolve-affine-list e env (fx+ depth 1) nil))
+               (t nil))))
+    (if (and (not (null res)) (fx<= (affine-node-count res 16) 16)) res nil)))
+
+;; Normalize an index expression to (base . k) for affine 1-byte slice detection, preserving lexical binding IDs.
+(def- affine-offset ((x any) (env (map str EnvEntry))) -> any
+  (cond
+    ((fixnump x) (cons '<const> x))
+    ((symbolp x)
+     (let ((a (env-affine env (name x))))
+       (if (null a) (cons (cons (name x) 0) 0) a)))
+    ((pairp x)
+     (let ((op (name (car x))) (a1 (arg x 1)) (a2 (arg x 2)))
+       (cond
+         ((and (member op '("fx+" "+")) (pairp (cdr x)) (pairp (cdr (cdr x))) (null (cdr (cdr (cdr x)))))
+          (let ((k2 (eval-const-int a2 env)) (k1 (eval-const-int a1 env)))
+            (cond
+              ((not (null k2))
+               (let ((b1 (affine-offset a1 env)))
+                 (if (null b1) nil (cons (car b1) (fx+ (cdr b1) k2)))))
+              ((not (null k1))
+               (let ((b2 (affine-offset a2 env)))
+                 (if (null b2) nil (cons (car b2) (fx+ (cdr b2) k1)))))
+              (t (let ((b (resolve-affine-base x env 0)))
+                   (if (null b) nil (cons b 0)))))))
+         ((and (member op '("fx-" "-")) (pairp (cdr x)) (pairp (cdr (cdr x))) (null (cdr (cdr (cdr x)))))
+          (let ((k2 (eval-const-int a2 env)))
+            (if (not (null k2))
+              (let ((b1 (affine-offset a1 env)))
+                (if (null b1) nil (cons (car b1) (fx- (cdr b1) k2))))
+              (let ((b (resolve-affine-base x env 0)))
+                (if (null b) nil (cons b 0))))))
+         (t (let ((b (resolve-affine-base x env 0)))
+              (if (null b) nil (cons b 0)))))))
+    (t nil)))
+
+;; Unpack the final list argument of an (apply f ... tail) call.
+(def- unpack-apply-tail ((tail any)) -> any
+  (cond
+    ((null tail) nil)
+    ((pairp tail)
+     (let ((top (name (car tail))))
+       (cond
+         ((equal top "list") (cdr tail))
+         ((and (eq (car tail) 'quote) (pairp (cdr tail)) (pairp (arg tail 1))) (arg tail 1))
+         ((and (equal top "cons") (pairp (cdr tail)) (pairp (cdr (cdr tail))))
+          (cons (arg tail 1) (unpack-apply-tail (arg tail 2))))
+         (t (list tail)))))
+    (t (list tail))))
+
+;; Flatten leading apply arguments onto the unpacked final list argument.
+(def- flatten-apply-args ((xs any)) -> any
+  (cond
+    ((not (pairp xs)) nil)
+    ((null (cdr xs)) (unpack-apply-tail (car xs)))
+    (t (cons (car xs) (flatten-apply-args (cdr xs))))))
+
+;; Resolve a direct, quoted, or locally aliased operator symbol to its canonical name.
+(def- resolve-op ((f any) (env (map str EnvEntry))) -> str
+  (cond
+    ((symbolp f)
+     (let* ((n (name f)) (al (env-fn env n)))
+       (if (null al) n al)))
+    ((and (pairp f) (eq (car f) 'quote) (pairp (cdr f)) (symbolp (arg f 1)))
+     (name (arg f 1)))
+    (t "")))
+
+;; Unified call normalizer for direct calls, funcall, apply (including multi-arg/quote/cons), and local fn aliases.
+(def- normalize-call ((x any) (env (map str EnvEntry))) -> (pair str any)
+  (if (not (pairp x)) (cons "" nil)
+    (let ((op0 (resolve-op (car x) env)))
+      (cond
+        ((and (equal op0 "funcall") (pairp (cdr x)))
+         (cons (resolve-op (arg x 1) env) (cdr (cdr x))))
+        ((and (equal op0 "apply") (pairp (cdr x)))
+         (cons (resolve-op (arg x 1) env) (flatten-apply-args (cdr (cdr x)))))
+        (t (cons op0 (cdr x)))))))
+
+;; Secret-handling crypto modules audited for runtime 1-byte intern-table side channels.
+(def- secret-crypto-module-p ((p str)) -> bool
+  (or (member p '("lib/ct.aln" "lib/crypto.aln" "lib/argon2.aln" "lib/noise.aln" "lib/age.aln"
+                  "lib/bech32.aln" "lib/acr_tls_crypto.aln"))
+      (s/starts-with p "lib/crypto_") (s/starts-with p "lib/noise_") (s/starts-with p "lib/age_")))
+
+;; Names of secret, key, scalar, or plaintext buffers checked for 1-byte interning outside pure crypto.
+(def- secret-buf-name-p ((n str)) -> bool
+  (or (auth-name-p n)
+      (member n '("key" "priv" "priv32" "priv-key" "private-key" "secret-key" "seed" "scalar"
+                  "sk" "ikm" "prk" "plaintext" "a-bytes" "shared-secret" "master-secret"
+                  "traffic-secret" "file-key" "signing-key" "enc-key" "dec-key" "mac-key"
+                  "raw-key" "session-key" "shared-key"))))
+
+;; True when any match clause body in clauses carries secret-buffer provenance.
+(def- secret-match-clauses-p ((clauses any) (scrut-sec bool) (env (map str EnvEntry))) -> bool
+  (if (not (pairp clauses)) nil
+    (let* ((cl (car clauses))
+           (env1 (if (pairp cl) (bind-pat-taint (car cl) nil scrut-sec 0 0 env) env)))
+      (or (and (pairp cl) (secret-buf-args-p (cdr cl) env1))
+          (secret-match-clauses-p (cdr clauses) scrut-sec env)))))
+
+;; Descend byte, bitwise, conditional, unwrap, and match transforms to catch secret-derived arguments.
+(def- secret-buf-operand-p ((x any) (env (map str EnvEntry))) -> bool
+  (if (not (pairp x))
+    (and (symbolp x)
+         (let* ((n (name x)) (e (get-or env n nil)))
+           (if (and (not (null e)) (enventry-clean-shadow e))
+             (or (enventry-secret e) (enventry-auth e))
+             (or (secret-buf-name-p n)
+                 (and (not (null e)) (or (enventry-secret e) (enventry-auth e)))))))
+    (let* ((nc (normalize-call x env)) (op (car nc)) (cargs (cdr nc)))
+      (cond
+        ((equal op "if") (or (secret-buf-operand-p (arg cargs 1) env) (secret-buf-operand-p (arg cargs 2) env)))
+        ((equal op "match")
+         (and (pairp cargs)
+              (secret-match-clauses-p (cdr cargs) (secret-buf-operand-p (car cargs) env) env)))
+        ((member op '("unwrap" "ok-val" "some-val"))
+         (and (pairp cargs) (secret-buf-operand-p (car cargs) env)))
+        ((equal op "unwrap-or")
+         (and (pairp cargs)
+              (or (secret-buf-operand-p (car cargs) env)
+                  (and (pairp (cdr cargs)) (secret-buf-operand-p (arg cargs 1) env)))))
+        (t (or (and (not (equal op "")) (not (equal op "token")) (auth-name-p op))
+               (and (member op '("byte" "bytes-u32-at" "fxand" "fxor" "fxxor" "fxshr" "fxshl" "fx+" "fx-"
+                                 "sub" "slice" "substring" "cat" "car" "cdr" "at" "first" "rest" "nth"))
+                    (secret-buf-args-p cargs env))))))))
+
+;; True when symbol name n is a bindable match pattern variable (not wildcard, keyword, or constructor).
+(def- pat-var-name-p ((n str)) -> bool
+  (not (or (equal n "") (equal n "_") (equal n "nil") (equal n "t") (equal n "else")
+           (s/starts-with n ":")
+           (and (fx> (len n) 0) (fx>= (byte n 0) 65) (fx<= (byte n 0) 90)))))
+
+;; Keep only keys present in both string sets.
+(def- str-set-intersect-loop ((ks (list str)) (b (map str bool)) (acc (map str bool))) -> (map str bool)
+  (if (not (pairp ks)) acc
+    (let ((k (car ks)))
+      (str-set-intersect-loop (cdr ks) b (if (has b k) (put acc k t) acc)))))
+
+;; Merge all keys from a list into a string set.
+(def- str-set-union-loop ((ks (list str)) (dst (map str bool))) -> (map str bool)
+  (if (not (pairp ks)) dst (str-set-union-loop (cdr ks) (put dst (car ks) t))))
+
+;; Collect binder variable names from a list of sub-patterns.
+(def- pat-binders-list ((xs any) (acc (map str bool))) -> (map str bool)
+  (if (not (pairp xs)) acc (pat-binders-list (cdr xs) (pat-binders (car xs) acc))))
+
+;; Intersect binder sets across all alternatives of an (or p1 p2 ...) pattern.
+(def- or-pat-common-loop ((alts any) (cur (map str bool))) -> (map str bool)
+  (if (not (pairp alts)) cur
+    (or-pat-common-loop (cdr alts) (str-set-intersect-loop (map-keys cur) (pat-binders (car alts) (map)) (map)))))
+
+;; Collect pattern variable names bound by pat (intersecting across (or ...) alternatives).
+(def- pat-binders ((pat any) (acc (map str bool))) -> (map str bool)
+  (cond
+    ((symbolp pat) (let ((n (name pat))) (if (pat-var-name-p n) (put acc n t) acc)))
+    ((pairp pat)
+     (let ((hd (car pat)) (args (cdr pat)))
+       (cond
+         ((or (eq hd 'quote) (equal (name hd) "__xa_vec_lit")) acc)
+         ((eq hd 'or)
+          (if (not (pairp args)) acc
+            (str-set-union-loop (map-keys (or-pat-common-loop (cdr args) (pat-binders (car args) (map)))) acc)))
+         ((and (eq hd ':) (pairp args)) (pat-binders (car args) acc))
+         (t (pat-binders-list args acc)))))
+    (t acc)))
+
+;; Bind a list of pattern variable names with inherited auth/secret provenance and clean-shadow.
+(def- bind-pat-names ((ks (list str)) (a bool) (sec bool) (bid i64) (qd i64) (env (map str EnvEntry))) -> (map str EnvEntry)
+  (if (not (pairp ks)) env
+    (let* ((n (car ks))
+           (aff (if (fx> bid 0) (cons (cons n bid) 0) nil))
+           (oj (jwt-tags-outer (env-jwt-tags env n) qd)))
+      (bind-pat-names (cdr ks) a sec bid qd
+        (env-bind env n (make-enventry a sec nil nil nil nil -1 aff nil t oj nil))))))
+
+;; Bind pattern variables in a match pattern with inherited auth/secret provenance (shadowing outer taint).
+;; Quoted literals, vector literals, type annotations, and uppercase constructors bind no extra names;
+;; (or p1 p2 ...) binds only variables common to every alternative.
+(def- bind-pat-taint ((pat any) (a bool) (sec bool) (bid i64) (qd i64) (env (map str EnvEntry))) -> (map str EnvEntry)
+  (bind-pat-names (map-keys (pat-binders pat (map))) a sec bid qd env))
+
+;; True when any element in xs carries secret-buffer provenance.
+(def- secret-buf-args-p ((xs any) (env (map str EnvEntry))) -> bool
+  (and (pairp xs) (or (secret-buf-operand-p (car xs) env) (secret-buf-args-p (cdr xs) env))))
+
+;; Functions that fold constant-time diff/zero/equality masks where fxxor cancels equal nonzero diffs.
+(def- ct-fold-fn-p ((fnm str)) -> bool
+  (or (equal fnm "sign-finish") (s/ends-with fnm "-sign-finish")
+      (and (s/starts-with fnm "ct-")
+           (or (s/contains fnm "eq") (s/contains fnm "zero") (s/contains fnm "diff")
+               (s/contains fnm "nonzero") (s/contains fnm "-or-") (s/contains fnm "-xor-")))
+      (s/contains fnm "-ct-eq") (s/contains fnm "-ct-zero") (s/contains fnm "-ct-diff")
+      (s/starts-with fnm "const-time-eq") (equal fnm "diff-loop")))
+
+;; Single-source-of-truth CT mask producer inventory shared by ct-mask-call-p and summarize-binding.
+(def- ct-mask-producer-p ((op str)) -> bool
+  (or (member op '("ct-zero-mask" "ct-diff-mask" "ct-eq-mask" "ct-byte-eq-mask" "ct-diff"
+                   "ct-zero-p" "ct-nonzero-p" "ct-diff-loop" "ct-diff-str-loop"
+                   "ct-eq-byte" "ct-nz-mask" "ct-u32-eq-mask"
+                   "eq-mask" "zero-mask" "diff-mask"))
+      (s/ends-with op "-zero-mask") (s/ends-with op "-diff-mask") (s/ends-with op "-eq-mask")
+      (s/ends-with op "-nz-mask")))
+
+;; True when x calls a constant-time equality, diff, or zero-check mask helper.
+(def- ct-mask-call-p ((x any) (env (map str EnvEntry))) -> bool
+  (and (pairp x) (ct-mask-producer-p (car (normalize-call x env)))))
+
+;; Diff and mask accumulator variable names inside constant-time comparison/zero-check functions.
+(def- ct-diff-acc-name-p ((n str)) -> bool
+  (or (member n '("diff" "acc" "d0" "d1" "d2" "d3" "d4" "d5" "d6" "d7"
+                  "rz" "sz" "r-zero" "s-zero" "z0" "z1" "zm" "mask" "m0" "m1" "m2" "m3" "bad" "err"))
+      (s/ends-with n "-zero") (s/ends-with n "-mask")))
+
+;; True when x is a non-NOT fxxor call (used to catch (fx= (fxxor (fxxor ...) (fxxor ...)) 0) anywhere).
+(def- non-not-fxxor-p ((x any) (env (map str EnvEntry))) -> bool
+  (and (pairp x)
+       (let* ((nc (normalize-call x env)) (op (car nc)) (cargs (cdr nc)))
+         (and (equal op "fxxor") (pairp cargs) (pairp (cdr cargs))
+              (not (and (null (cdr (cdr cargs)))
+                        (or (equal (arg cargs 0) -1) (equal (arg cargs 1) -1))))))))
+
+;; Count how many args in xs are non-NOT fxxor calls or local bindings initialized from one.
+(def- count-fxxor-args ((xs any) (env (map str EnvEntry)) (cnt i64)) -> i64
+  (if (not (pairp xs)) cnt
+    (let* ((a (car xs))
+           (hit (or (non-not-fxxor-p a env) (and (symbolp a) (env-from-fxxor-p env (name a))))))
+      (count-fxxor-args (cdr xs) env (if hit (fx+ cnt 1) cnt)))))
+
+;; Flag (fx= (fxxor (fxxor ...) (fxxor ...)) 0) in either operand order across all security modules.
+(def- xor-fold-zero-cmp-p ((fnm str) (op str) (cargs any) (security bool) (env (map str EnvEntry))) -> bool
+  (and security (not (ct-fold-fn-p fnm)) (member op '("fx=" "=" "fx!=" "!="))
+       (pairp cargs) (pairp (cdr cargs)) (null (cdr (cdr cargs)))
+       (let* ((a (arg cargs 0)) (b (arg cargs 1))
+              (cand (cond ((equal b 0) a) ((equal a 0) b) (t nil))))
+         (and (non-not-fxxor-p cand env)
+              (fx>= (count-fxxor-args (cdr (normalize-call cand env)) env 0) 2)))))
+
+;; True when x represents a CT diff/zero mask or nested XOR result that must be folded with fxor.
+(def- mask-tainted-p ((x any) (in-ct-fold bool) (env (map str EnvEntry))) -> bool
+  (cond
+    ((pairp x)
+     (let* ((nc (normalize-call x env)) (op (car nc)) (cargs (cdr nc)))
+       (or (ct-mask-call-p x env)
+           (and in-ct-fold (non-not-fxxor-p x env))
+           (and (member op '("fxand" "fxor" "fxshr" "fxshl")) (mask-args-tainted-p cargs in-ct-fold env)))))
+    ((symbolp x) (let ((n (name x))) (or (env-mask-p env n) (and in-ct-fold (ct-diff-acc-name-p n)))))
+    (t nil)))
+
+;; True when any argument in xs carries CT diff/zero mask taint.
+(def- mask-args-tainted-p ((xs any) (in-ct-fold bool) (env (map str EnvEntry))) -> bool
+  (and (pairp xs) (or (mask-tainted-p (car xs) in-ct-fold env)
+                      (mask-args-tainted-p (cdr xs) in-ct-fold env))))
+
+;; Count how many arguments in xs carry CT diff/zero mask taint.
+(def- count-mask-args ((xs any) (in-ct-fold bool) (env (map str EnvEntry)) (cnt i64)) -> i64
+  (if (not (pairp xs)) cnt
+    (count-mask-args (cdr xs) in-ct-fold env (if (mask-tainted-p (car xs) in-ct-fold env) (fx+ cnt 1) cnt))))
+
+;; True when any argument in xs is a diff/bad accumulator (or acc/err in secret crypto modules).
+(def- diff-acc-arg-p ((xs any) (secret-mod bool)) -> bool
+  (if (not (pairp xs)) nil
+    (let ((a (car xs)))
+      (or (and (symbolp a)
+               (let ((n (name a)))
+                 (or (member n '("diff" "bad"))
+                     (and secret-mod (member n '("acc" "err"))))))
+          (diff-acc-arg-p (cdr xs) secret-mod)))))
+
+;; True when a local let initializer produces a CT diff/zero mask value.
+(def- mask-binding-tainted-p ((fnm str) (value any) (env (map str EnvEntry))) -> bool
+  (or (mask-tainted-p value nil env)
+      (and (ct-fold-fn-p fnm) (non-not-fxxor-p value env))))
+
+;; Detect fxxor folding diff/zero masks where fxor is required so equal nonzero diffs never cancel.
+(def- ct-mask-xor-fold-p ((p str) (fnm str) (cargs any) (security bool) (env (map str EnvEntry))) -> bool
+  (and (pairp cargs) (pairp (cdr cargs))
+       (not (and (null (cdr (cdr cargs))) (or (equal (arg cargs 0) -1) (equal (arg cargs 1) -1))))
+       (cond
+         ((ct-fold-fn-p fnm)
+          (or (s/contains fnm "zero") (equal fnm "sign-finish") (s/ends-with fnm "-sign-finish")
+              (mask-args-tainted-p cargs t env)))
+         (security
+          (or (fx>= (count-mask-args cargs nil env 0) 2)
+              (diff-acc-arg-p cargs (secret-crypto-module-p p))))
+         (t nil))))
+
+;; Bit-0 = defmacro, bit-1 = plain quote (sticky fail-closed), bits 2..21 = qq-depth (0..1048575), bits 22.. = bid.
+(def- ctx-defmacro-p ((ctx i64)) -> bool (not (fx= (fxand ctx 1) 0)))
+(def- ctx-quote-p ((ctx i64)) -> bool (not (fx= (fxand ctx 2) 0)))
+(def- ctx-qq-depth ((ctx i64)) -> i64 (fxand (fxshr ctx 2) 1048575))
+(def- ctx-qq-p ((ctx i64)) -> bool (fx> (ctx-qq-depth ctx) 0))
+(def- ctx-quoted-p ((ctx i64)) -> bool (or (ctx-quote-p ctx) (ctx-qq-p ctx)))
+;; Fail closed on quasiquote depth overflow: set sticky plain-quote bit 1 so unquotes can never bring it to 0.
+(def- ctx-qq-inc ((ctx i64)) -> i64 (if (fx< (ctx-qq-depth ctx) 1048575) (fx+ ctx 4) (fxor ctx 2)))
+(def- ctx-qq-dec ((ctx i64)) -> i64 (if (and (ctx-qq-p ctx) (not (ctx-quote-p ctx))) (fx- ctx 4) ctx))
+(def- ctx-bid ((ctx i64)) -> i64 (fx+ (fxshr ctx 22) 1))
+(def- ctx-next-bid ((ctx i64)) -> i64 (fx+ ctx 4194304))
+
+;; Per-stage JWT binding tags: alist of (qq-depth . bid) pairs so nested quasiquote bindings never shadow outer stages.
+(def- jwt-tags-outer ((tags any) (qd i64)) -> any
+  (if (not (pairp tags)) nil
+    (let ((e (car tags)))
+      (if (fx< (car e) qd) (cons e (jwt-tags-outer (cdr tags) qd))
+        (jwt-tags-outer (cdr tags) qd)))))
+
+(def- jwt-tags-get ((tags any) (qd i64)) -> i64
+  (if (not (pairp tags)) 0
+    (let ((e (car tags)))
+      (if (fx= (car e) qd) (cdr e) (jwt-tags-get (cdr tags) qd)))))
+
+(def- jwt-tags-bind ((tags any) (qd i64) (jid i64)) -> any
+  (let ((outer (jwt-tags-outer tags qd)))
+    (if (fx> jid 0) (cons (cons qd jid) outer) outer)))
+
+;; True only for exact non-quasiquoted compile-time LUT forms inside the 3 pinned defmacro builders.
+(def- lut-macro-form-ok-p ((p str) (fnm str) (x any) (ctx i64)) -> bool
+  (and (ctx-defmacro-p ctx) (not (ctx-quoted-p ctx))
+       (cond
+         ((and (equal p "lib/crypto.aln") (equal fnm "b64-make-enc12-lut"))
+          (member x '((sub a j (fx+ j 1)) (sub a (fx+ j 1) (fx+ j 2))
+                      (sub a (fx+ j 2) (fx+ j 3)) (sub a (fx+ j 3) (fx+ j 4))
+                      (sub a i (fx+ i 1)))))
+         ((and (equal p "lib/crypto.aln") (equal fnm "b64-make-dec4-lut"))
+          (member x '((bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+                      (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255)))))
+         ((and (equal p "lib/crypto_wl.aln") (equal fnm "wl-rep-lit"))
+          (equal x '(bytes-byte b)))
+         (t nil))))
+
+;; Exact-count drift-ratchet entry pinning one approved bytes-byte or nonce exemption form.
+(struct PinSpec (id str) (kind str) (path str) (fnm str) (form any) (expected i64))
+
+;; Construct one PinSpec entry concisely.
+(def- ps ((id str) (kind str) (path str) (fnm str) (form any) (expected i64)) -> PinSpec
+  (make-pinspec id kind path fnm form expected))
+
+;; Pinned exact-form public bytes-byte exemptions (0 Lane 4 secret debt; every count ratcheted).
+(def- bytes-byte-pin-specs () -> (list PinSpec)
+  (list
+    ;; Public ASCII hex tail-byte helpers in lib/crypto.aln (ed-expand-seed / hkdf-sha512-loop fixed in Lane 4).
+    (ps "bb:crypto:hex-enc-c1" "bytes-byte" "lib/crypto.aln" "hex-encode-loop" '(bytes-byte c1) 1)
+    (ps "bb:crypto:hex-enc-c0" "bytes-byte" "lib/crypto.aln" "hex-encode-loop" '(bytes-byte c0) 1)
+    (ps "bb:crypto:hex-dec" "bytes-byte" "lib/crypto.aln" "hex-decode-loop" '(bytes-byte (fxor (fxshl hi 4) lo)) 1)
+    ;; Public HKDF block counter (1..255).
+    (ps "bb:crypto_wl:hkdf-i" "bytes-byte" "lib/crypto_wl.aln" "hkdf-sha384-loop" '(bytes-byte i) 1)
+    ;; Public ML-DSA matrix coordinates, parameter indices, and context length.
+    (ps "bb:mldsa:le16-lo" "bytes-byte" "lib/crypto_mldsa.aln" "le16" '(bytes-byte (fxand x 255)) 1)
+    (ps "bb:mldsa:le16-hi" "bytes-byte" "lib/crypto_mldsa.aln" "le16" '(bytes-byte (fxshr x 8)) 1)
+    (ps "bb:mldsa:mseed-mod" "bytes-byte" "lib/crypto_mldsa.aln" "m-seed" '(bytes-byte (fxmod e l)) 1)
+    (ps "bb:mldsa:mseed-div" "bytes-byte" "lib/crypto_mldsa.aln" "m-seed" '(bytes-byte (fx/ e l)) 1)
+    (ps "bb:mldsa:exp-k" "bytes-byte" "lib/crypto_mldsa.aln" "expand-key" '(bytes-byte k) 1)
+    (ps "bb:mldsa:exp-l" "bytes-byte" "lib/crypto_mldsa.aln" "expand-key" '(bytes-byte l) 1)
+    (ps "bb:mldsa:ctx-len" "bytes-byte" "lib/crypto_mldsa.aln" "message-rep-tr" '(bytes-byte (len ctx)) 1)
+    ;; Public ML-KEM PRF domain counters (0..7) and matrix coordinates.
+    (ps "bb:mlkem:cbd-n" "bytes-byte" "lib/crypto_mlkem.aln" "cbd-vec" '(bytes-byte nonce) 2)
+    (ps "bb:mlkem:cbd-n1" "bytes-byte" "lib/crypto_mlkem.aln" "cbd-vec" '(bytes-byte (fx+ nonce 1)) 1)
+    (ps "bb:mlkem:cbd-n2" "bytes-byte" "lib/crypto_mlkem.aln" "cbd-vec" '(bytes-byte (fx+ nonce 2)) 1)
+    (ps "bb:mlkem:cbd-n3" "bytes-byte" "lib/crypto_mlkem.aln" "cbd-vec" '(bytes-byte (fx+ nonce 3)) 1)
+    (ps "bb:mlkem:mat-mod" "bytes-byte" "lib/crypto_mlkem.aln" "mat-seed" '(bytes-byte (fxmod e k)) 1)
+    (ps "bb:mlkem:mat-div" "bytes-byte" "lib/crypto_mlkem.aln" "mat-seed" '(bytes-byte (fx/ e k)) 1)
+    (ps "bb:mlkem:pke-k" "bytes-byte" "lib/crypto_mlkem.aln" "pke-keygen" '(bytes-byte k) 1)
+    ;; Public DER signature lengths.
+    (ps "bb:p256:der-clen" "bytes-byte" "lib/crypto_p256.aln" "der-encode-u256" '(bytes-byte clen) 1)
+    (ps "bb:p256:der-blen" "bytes-byte" "lib/crypto_p256.aln" "der-encode-rs" '(bytes-byte (len body)) 1)
+    ;; Public stream finalization flag (0 or 1).
+    (ps "bb:safe:msg-final" "bytes-byte" "lib/crypto_safe.aln" "msg-nonce" '(bytes-byte (if final 1 0)) 1)
+    ;; Public TLS/DER wire length/tag encoders and RSA-PSS public signature verification mask.
+    (ps "bb:tlsc:u16-hi" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u16-be" '(bytes-byte (fxand (fxshr v 8) 255)) 1)
+    (ps "bb:tlsc:u16-lo" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u16-be" '(bytes-byte (fxand v 255)) 1)
+    (ps "bb:tlsc:u24-b2" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u24-be" '(bytes-byte (fxand (fxshr v 16) 255)) 1)
+    (ps "bb:tlsc:u24-b1" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u24-be" '(bytes-byte (fxand (fxshr v 8) 255)) 1)
+    (ps "bb:tlsc:u24-b0" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u24-be" '(bytes-byte (fxand v 255)) 1)
+    (ps "bb:tlsc:u32-b3" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u32-be" '(bytes-byte (fxshr v 24)) 1)
+    (ps "bb:tlsc:u32-b2" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u32-be" '(bytes-byte (fxshr v 16)) 1)
+    (ps "bb:tlsc:u32-b1" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u32-be" '(bytes-byte (fxshr v 8)) 1)
+    (ps "bb:tlsc:u32-b0" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u32-be" '(bytes-byte v) 1)
+    (ps "bb:tlsc:rsa-pss" "bytes-byte" "lib/acr_tls_crypto.aln" "rsa-pss-sha256-verify-impl" '(bytes-byte (fxand (byte db0 0) top-mask)) 1)
+    (ps "bb:tlsc:der-len" "bytes-byte" "lib/acr_tls_crypto.aln" "der-length" '(bytes-byte n) 2)
+    (ps "bb:tlsc:der-tag" "bytes-byte" "lib/acr_tls_crypto.aln" "der-wrap" '(bytes-byte tag) 1)
+    ;; Public USB NCM 1-byte session index.
+    (ps "bb:wwan:ntb-sid" "bytes-byte" "lib/os/net_radio_mods/net_wwan.aln" "ntb-ndp-sig" '(bytes-byte session-id) 1)))
+
+;; Find a matching PinSpec for (kind, path, fnm, form), or nil.
+(def- match-pin-spec ((specs (list PinSpec)) (kind str) (p str) (fnm str) (x any)) -> (? PinSpec)
+  (if (null specs) nil
+    (let ((sp (car specs)))
+      (if (and (equal (pinspec-kind sp) kind) (equal (pinspec-path sp) p)
+               (equal (pinspec-fnm sp) fnm) (equal (pinspec-form sp) x))
+        sp
+        (match-pin-spec (cdr specs) kind p fnm x)))))
+
+;; True when a bytes-byte call matches a pinned public-metadata form and its arg is not locally secret-tainted.
+(def- bytes-byte-public-ok-p ((p str) (fnm str) (x any) (arg0 any) (env (map str EnvEntry))) -> bool
+  (and (not (null (match-pin-spec (bytes-byte-pin-specs) "bytes-byte" p fnm x)))
+       (not (if (symbolp arg0)
+              (let ((an (name arg0))) (or (env-secret-p env an) (env-auth-p env an)))
+              (secret-buf-operand-p arg0 env)))))
+
+;; Increment drift-ratchet count for any matching PinSpec on one form.
+(def- count-pin-hit ((specs (list PinSpec)) (p str) (fnm str) (x any) (counts (map str i64))) -> (map str i64)
+  (if (null specs) counts
+    (let* ((sp (car specs))
+           (next (if (and (equal (pinspec-path sp) p) (equal (pinspec-fnm sp) fnm) (equal (pinspec-form sp) x))
+                   (put counts (pinspec-id sp) (fx+ (get-or counts (pinspec-id sp) 0) 1))
+                   counts)))
+      (count-pin-hit (cdr specs) p fnm x next))))
+
+;; Walk parsed AST forms of one file to count exact matches for all PinSpecs on that file.
+(def- count-pins-form ((p str) (fnm str) (x any) (specs (list PinSpec)) (counts (map str i64))) -> (map str i64)
+  (cond
+    ((not (pairp x)) counts)
+    ((eq (car x) 'quote) counts)
+    ((member (car x) '(def def- defun defun-local defmacro))
+     (let* ((raw (arg x 1)) (n (name (if (pairp raw) (car raw) raw))))
+       (count-pins-list p n (cdr (cdr x)) specs counts)))
+    (t (count-pins-list p fnm (cdr x) specs
+         (count-pins-form p fnm (car x) specs (count-pin-hit specs p fnm x counts))))))
+
+;; Walk a list of AST forms accumulating PinSpec match counts.
+(def- count-pins-list ((p str) (fnm str) (xs any) (specs (list PinSpec)) (counts (map str i64))) -> (map str i64)
+  (if (not (pairp xs)) counts
+    (count-pins-list p fnm (cdr xs) specs (count-pins-form p fnm (car xs) specs counts))))
+
+;; True when any PinSpec targets path p.
+(def- path-has-pins-p ((specs (list PinSpec)) (p str)) -> bool
+  (and (not (null specs))
+       (or (equal (pinspec-path (car specs)) p) (path-has-pins-p (cdr specs) p))))
+
+;; Count PinSpec matches in one source string (fast-skipped when path has no pins).
+(def- count-pins-in-src ((p str) (src str) (specs (list PinSpec)) (counts (map str i64))) -> (map str i64)
+  (if (not (path-has-pins-p specs p)) counts
+    (let ((parsed (try-parse-lisp src)))
+      (if (eq (at parsed 0) 'ok)
+        (count-pins-list p "<top>" (at parsed 1) specs counts)
+        counts))))
+
+;; Verify exact counts for every PinSpec; fail closed on stale pins (< expected) or growth (> expected).
+(def- check-pin-ratchet ((specs (list PinSpec)) (counts (map str i64))) -> (? str)
+  (if (null specs) nil
+    (let* ((sp (car specs)) (got (get-or counts (pinspec-id sp) 0)) (want (pinspec-expected sp)))
+      (cond
+        ((fx< got want) (cat "stale pin " (pinspec-id sp) ": expected " (str want) ", got " (str got)))
+        ((fx> got want) (cat "pin count grew " (pinspec-id sp) ": expected " (str want) ", got " (str got)))
+        (t (check-pin-ratchet (cdr specs) counts))))))
+
+;; True when (sub/slice/substring s lo hi) statically slices exactly 1 byte via affine offset normalization.
+(def- const-1byte-slice-p ((lo any) (hi any) (env (map str EnvEntry))) -> bool
+  (let ((a (affine-offset lo env)) (b (affine-offset hi env)))
+    (and (not (null a)) (not (null b))
+         (equal (car a) (car b)) (fx= (fx- (cdr b) (cdr a)) 1))))
+
+;; Nonce and IV binding names that must never hold hardcoded or all-zero constants in production code.
+(def- nonce-var-name-p ((n str)) -> bool
+  (member n '("nonce" "iv" "nonce12" "n12" "iv12" "npub" "aead-nonce" "gcm-nonce" "chacha-nonce"
+              "siv-nonce" "cipher-nonce" "record-nonce" "enc-nonce" "seal-nonce")))
+
+;; Pinned exact-form nonce exemptions (NIST/RFC self-checks, single-use GCM-SIV header tag, fresh-key CSPRNG expanders).
+(def- nonce-pin-specs () -> (list PinSpec)
+  (list
+    ;; NIST/RFC 8446 / SP 800-38D self-check vectors with all-zero test IV.
+    (ps "nn:tls:flight-iv" "nonce-bind" "lib/acr_tls.aln" "tls-server-flight-self-check" '(iv (zero-bytes 12)) 1)
+    (ps "nn:tls:alpn-iv" "nonce-bind" "lib/acr_tls.aln" "tls-aes-alpn-self-check" '(iv (zero-bytes 12)) 1)
+    (ps "nn:tls:alpn-tc1" "nonce" "lib/acr_tls.aln" "tls-aes-alpn-self-check" '(aes128-gcm-encrypt k iv "" "") 1)
+    (ps "nn:tls:alpn-tc2" "nonce" "lib/acr_tls.aln" "tls-aes-alpn-self-check" '(aes128-gcm-encrypt k iv "" (zero-bytes 16)) 1)
+    (ps "nn:tls:limit-iv" "nonce-bind" "lib/acr_tls.aln" "tls-limit-self-check" '(iv (zero-bytes 12)) 1)
+    (ps "nn:tls:posths-iv" "nonce-bind" "lib/acr_tls.aln" "tls-post-hs-self-check" '(iv (zero-bytes 12)) 1)
+    (ps "nn:tlspqc:iv" "nonce-bind" "lib/acr_tls_pqc.aln" "tls-pqc-self-check" '(iv (zero-bytes 12)) 1)
+    (ps "nn:tlspqc:tc13" "nonce" "lib/acr_tls_pqc.aln" "tls-pqc-self-check" '(tls-record-seal k iv "" "") 1)
+    (ps "nn:tlspqc:tc14" "nonce" "lib/acr_tls_pqc.aln" "tls-pqc-self-check" '(tls-record-seal k iv "" (zero-bytes 16)) 1)
+    ;; Dedicated derived deterministic GCM-SIV header MAC key (tk is derived per-header and wiped after seal).
+    (ps "nn:vault2:hdr-tag" "nonce" "lib/os/vault_store_v2.aln" "vlt-v2-compute-header-tag"
+        '(cs/gcm-siv256-slot-seal tk "AOSVLT2HDRTG" "AOSVLT2-HDR-TAG" dig) 1)
+    ;; ChaCha20 keystream expanders (pin rejects recognized constant keys; does not prove key freshness statically).
+    (ps "nn:mw:expand" "nonce" "lib/web/mw.aln" "entropy-expand-chacha20"
+        '(crypto/chacha20-poly1305-seal seed32 "000000000000" "" zeroes) 1)
+    (ps "nn:mvc:expand" "nonce" "lib/mvc/app.aln" "draw-entropy-pool"
+        '(crypto/chacha20-poly1305-seal key "000000000000" "" zeroes) 1)))
+
+;; Combined exact-count drift-ratchet pin inventory (all bytes-byte + all nonce exemptions).
+(def- all-pin-specs () -> (list PinSpec)
+  (append (bytes-byte-pin-specs) (nonce-pin-specs)))
+
+;; True only for pinned NIST/RFC self-check (iv (zero-bytes 12)) bindings.
+(def- nonce-bind-safe-p ((p str) (fnm str) (b any)) -> bool
+  (not (null (match-pin-spec (nonce-pin-specs) "nonce-bind" p fnm b))))
+
+;; True only for pinned exact nonce seal forms (rejecting recognized constant keys on CSPRNG expanders).
+(def- nonce-safe-form-p ((p str) (fnm str) (x any) (cargs any) (env (map str EnvEntry))) -> bool
+  (let ((sp (match-pin-spec (nonce-pin-specs) "nonce" p fnm x)))
+    (and (not (null sp))
+         (if (member (pinspec-id sp) '("nn:mw:expand" "nn:mvc:expand"))
+           (not (const-nonce-val-p (arg cargs 0) env))
+           t))))
+
+;; True when every part in a cat/string-append/bytes-concat call is a static constant byte expression.
+(def- all-const-nonce-args-p ((xs any) (env (map str EnvEntry))) -> bool
+  (if (not (pairp xs)) t
+    (and (let ((a (car xs)))
+           (or (const-nonce-val-p a env)
+               (and (pairp a) (equal (car (normalize-call a env)) "bytes-byte")
+                    (not (null (eval-const-int (arg (cdr (normalize-call a env)) 0) env))))))
+         (all-const-nonce-args-p (cdr xs) env))))
+
+;; Unwrap a list argument passed to bytes-concat: (list ...), '(...), or (cons ...).
+(def- unwrap-concat-list ((a any)) -> any
+  (if (not (pairp a)) (if (null a) nil (list a))
+    (let ((top (name (car a))))
+      (cond
+        ((equal top "list") (cdr a))
+        ((and (eq (car a) 'quote) (pairp (cdr a)) (pairp (arg a 1))) (arg a 1))
+        ((and (equal top "cons") (pairp (cdr a)) (pairp (cdr (cdr a))))
+         (cons (arg a 1) (unwrap-concat-list (arg a 2))))
+        (t (list a))))))
+
+;; True when x is a hardcoded string literal, all-zero/repeated byte buffer, or constant-nonce alias.
+(def- const-nonce-val-p ((x any) (env (map str EnvEntry))) -> bool
+  (cond
+    ((stringp x) t)
+    ((symbolp x) (env-cn-p env (name x)))
+    ((pairp x)
+     (let* ((nc (normalize-call x env)) (op (car nc)) (cargs (cdr nc)))
+       (cond
+         ((member op '("zero-bytes" "zeros" "rep-bytes" "zero-key")) t)
+         ((equal op "bytes-repeat-byte") (and (pairp cargs) (not (null (eval-const-int (arg cargs 0) env)))))
+         ((equal op "repeat") (and (pairp cargs) (const-nonce-val-p (arg cargs 0) env)))
+         ((member op '("hex-decode" "unhex")) (and (pairp cargs) (stringp (arg cargs 0))))
+         ((member op '("sub" "slice" "substring")) (and (pairp cargs) (const-nonce-val-p (arg cargs 0) env)))
+         ((member op '("cat" "string-append")) (and (pairp cargs) (all-const-nonce-args-p cargs env)))
+         ((equal op "bytes-concat")
+          (and (pairp cargs)
+               (let ((unwrapped (if (null (cdr cargs)) (unwrap-concat-list (car cargs)) nil)))
+                 (if (pairp unwrapped)
+                   (all-const-nonce-args-p unwrapped env)
+                   (all-const-nonce-args-p cargs env)))))
+         (t nil))))
+    (t nil)))
+
+;; True when a local nonce/iv binding is initialized directly to a hardcoded literal (>= 4 B) or zero fill.
+(def- const-nonce-bind-p ((x any) (env (map str EnvEntry))) -> bool
+  (if (stringp x) (fx>= (len x) 4) (const-nonce-val-p x env)))
+
+;; Single-source-of-truth AEAD/stream seal sinks grouped by 1-based nonce/IV argument index.
+(def- aead-seal-ops-idx2 () -> (list str)
+  '("aead-encrypt" "aes128-gcm-encrypt"
+    "aes128-gcm-seal" "aes256-gcm-seal" "bytes-aes128-gcm-seal" "bytes-aes256-gcm-seal"
+    "bytes-aes128-gcm-seal-iv" "bytes-aes256-gcm-seal-iv"
+    "aes128-gcm-slot-seal" "aes256-gcm-slot-seal"
+    "aes128-gcm-key-seal" "aes256-gcm-key-seal" "aes256-gcm-siv-seal" "bytes-aes256-gcm-siv-seal"
+    "bytes-aes128-ccm-star-seal" "aes128-ccm-star-seal" "gcm-siv256-slot-seal"
+    "chacha20-poly1305-seal" "chacha20-poly1305-seal-sw" "chacha20-poly1305-seal-span"
+    "bytes-chacha20-poly1305-seal"
+    "tls-record-seal" "aes-ct-gcm-ctr" "quic-aead-encrypt" "quic-slot-aead-seal"
+    "tls-aead-encrypt" "aes256-cbc-encrypt-raw" "aes256-cbc-encrypt-pkcs7"
+    "bytes-aes256-cbc-encrypt" "tls-psk-seal-server-ticket"
+    "cookie-seal" "cookie-seal-session" "session-cookie-seal"))
+
+;; AEAD/stream seal sinks whose nonce/IV is at 1-based argument index 3.
+(def- aead-seal-ops-idx3 () -> (list str)
+  '("aead-seal" "aes128-gcm-key-seal-into" "aes256-gcm-key-seal-into" "secret-slot-aead-seal"
+    "quic-aead-seal" "tls-slot-seal" "chacha20-xor" "bytes-chacha20-xor"
+    "chacha20-encrypt" "aes256-cbc-hmac-sha256-seal" "auth-env-seal"))
+
+;; AEAD/stream seal sinks whose nonce/IV is at 1-based argument index 4.
+(def- aead-seal-ops-idx4 () -> (list str)
+  '("secret-slot-aead-seal-into" "auth-totp-seal"))
+
+;; AEAD/stream seal sinks whose nonce/IV is at 1-based argument index 5.
+(def- aead-seal-ops-idx5 () -> (list str)
+  '("auth-totp-enroll-seal" "auth-oidc-seal" "age-encrypt-x25519" "age-encrypt-x25519-multi"))
+
+;; AEAD/stream seal sinks whose nonce/IV is at 1-based argument index 6, 8, 9, or 10.
+(def- aead-seal-ops-idx6 () -> (list str) '("opfs-seal-envelope"))
+(def- aead-seal-ops-idx8 () -> (list str) '("vlt-ks-hw-seal-vmk"))
+(def- aead-seal-ops-idx9 () -> (list str) '("uf-ks-seal-session"))
+(def- aead-seal-ops-idx10 () -> (list str) '("uf-ks-seal"))
+
+;; 1-based argument index of the nonce/IV parameter for known AEAD seal and stream-encrypt calls, or -1.
+(def- aead-nonce-arg-idx ((op str)) -> i64
+  (cond
+    ((member op (aead-seal-ops-idx2)) 2)
+    ((member op (aead-seal-ops-idx3)) 3)
+    ((member op (aead-seal-ops-idx4)) 4)
+    ((member op (aead-seal-ops-idx5)) 5)
+    ((member op (aead-seal-ops-idx6)) 6)
+    ((member op (aead-seal-ops-idx8)) 8)
+    ((member op (aead-seal-ops-idx9)) 9)
+    ((member op (aead-seal-ops-idx10)) 10)
+    (t -1)))
+
+;; Flag fail-open parser and verifier option names in security modules (normalizing _ -> -).
+(def- fail-open-flag-p ((x any)) -> bool
+  (let ((n (s/replace-all (if (stringp x) (bytes-ascii-downcase x) (name x)) "_" "-")))
+    (member n '("skip-signature-verify" "skip-signature-verification" "skip-sig-verify" "skip-verify"
+                "no-verify" "skip-auth" "skip-exp-check" "disable-exp-check" "allow-unsigned"
+                "allow-alg-none" "allow-unverified" "ignore-expiry" "ignore-expiration"
+                "allow-weak-rsa" "allow-empty-sig" "disable-tls-verify" "fail-open"))))
+
+;; Flag fail-open constructor and setter calls on X.509, CRL, JWT, OIDC, and PEM parser options.
+(def- fail-open-form-p ((p str) (fnm str) (op str) (cargs any) (x any) (security bool) (env (map str EnvEntry))) -> bool
+  (cond
+    ((equal op "make-crlverifyopts")
+     (let ((now (eval-const-int (arg cargs 0) env))
+           (req (eval-const-bool (arg cargs 1) env))
+           (rsa (eval-const-int (arg cargs 2) env))
+           (dlt (eval-const-bool (arg cargs 4) env)))
+       (or (and (not (null now)) (fx<= now 0))
+           (fx= req 0)
+           (and (not (null rsa)) (fx< rsa 2048))
+           (fx= dlt 1))))
+    ((equal op "make-crllimits")
+     (let ((rsa (eval-const-int (arg cargs 5) env))) (and (not (null rsa)) (fx< rsa 2048))))
+    ((and (equal op "make-verifyopts") (not (stack-depth-verifyopts-p p fnm x)))
+     (let ((now (eval-const-int (arg cargs 0) env))
+           (rsa (eval-const-int (arg cargs 5) env)))
+       (or (and (not (null now)) (fx<= now 0))
+           (and (not (null rsa)) (fx< rsa 1024)))))
+    ((equal op "verifyopts-with-min-rsa-bits")
+     (let ((rsa (eval-const-int (arg cargs 1) env))) (and (not (null rsa)) (fx< rsa 1024))))
+    ((equal op "make-oidcprovidercfg") (fx= (eval-const-bool (arg cargs 1) env) 1))
+    ((equal op "make-oidcverifycfg")
+     (let ((now (eval-const-int (arg cargs 3) env))
+           (lw (eval-const-int (arg cargs 4) env)))
+       (or (and (not (null now)) (fx<= now 0))
+           (and (not (null lw)) (fx> lw 300)))))
+    ((equal op "make-jwtverifyopts")
+     (let ((now (eval-const-int (arg cargs 0) env))
+           (lw (eval-const-int (arg cargs 1) env)))
+       (or (and (not (null now)) (fx<= now 0))
+           (and (not (null lw)) (fx> lw 300)))))
+    ((equal op "jwt-validate-json-object")
+     (and (fx= (eval-const-bool (arg cargs 4) env) 1)
+          (or (fx= (eval-const-bool (arg cargs 5) env) 0)
+              (equal (eval-const-int (arg cargs 6) env) 0))))
+    ((and security (not (equal p "lib/pem.aln")) (equal op "make-pemlimits"))
+     (or (fx= (eval-const-bool (arg cargs 4) env) 1)
+         (fx= (eval-const-bool (arg cargs 5) env) 0)))
+    ((and security (not (equal p "lib/pem.aln")) (equal op "pemlimits-with-allow-prose"))
+     (fx= (eval-const-bool (arg cargs 1) env) 1))
+    ((and security (not (equal p "lib/pem.aln")) (equal op "pemlimits-with-strict-line-len"))
+     (fx= (eval-const-bool (arg cargs 1) env) 0))
+    (t nil)))
 
 ;; Catch known weak algorithm names and common suite spellings, not arbitrary substrings like 'desc'.
 (def- weak-p ((n str)) -> bool
@@ -284,11 +1072,14 @@
              ((and security (or (weak-p lc) (equal lc "rc2")) (not (legacy-p p fnm lc))) "legacy-alg")
              ((and (or (s/contains p "tls") (s/contains p "quic"))
                    (member lc '("ssl2" "ssl3" "tls1.0" "tls1.1" "tlsv1" "tlsv1.0" "tlsv1.1"))) "tls-version")
-             ((tls-option-p x) "tls-default") (t nil))))
+             ((tls-option-p x) "tls-default")
+             ((and security (fail-open-flag-p x)) "fail-open-parser")
+             (t nil))))
     ((symbolp x)
      (let ((n (name x)))
        (cond ((and jose (equal n "none")) "unsigned-alg")
              ((tls-option-p x) "tls-default")
+             ((and security (fail-open-flag-p x)) "fail-open-parser")
              ((equal n "acr-tls-connect-insecure") "tls-insecure-call")
              ((and (equal n "tlsclientcfg-with-insecure")
                    (not (and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-insecure")))) "tls-insecure-call")
@@ -317,42 +1108,70 @@
              (t nil))))
     (t nil)))
 
+;; Single-source-of-truth list of non-constant-time equality, ordering, membership, and prefix/suffix comparators.
+(def- non-ct-cmp-ops () -> (list str)
+  '("equal" "equal?" "=" "eq" "eq?" "!=" "fx!=" "string=" "string=?" "string-equal"
+    "string-eq?" "string-ne" "not-equal" "bytes-equal" "bytes-eq" "bytes=?" "bytes-eq?"
+    "se?" "fx=" "string-eq-at" "bytes-span-eq" "string-compare" "bytes-compare"
+    "slice-eq" "ext-bytes-eq" "ext-bytes-eq-str-at" "ext-bytes-cmp-str-range" "u8-vec-eq-range"
+    "member" "assoc" "starts-with" "ends-with"))
+
 ;; True when op is a non-constant-time equality, ordering, membership, or prefix/suffix comparator.
 (def- non-ct-cmp-op-p ((op str)) -> bool
-  (member op '("equal" "=" "eq" "!=" "fx!=" "string=" "string-equal" "bytes-equal" "bytes-eq" "fx="
-               "string-eq-at" "bytes-span-eq" "string-compare" "bytes-compare" "member" "assoc"
-               "starts-with" "ends-with")))
+  (member op (non-ct-cmp-ops)))
 
-;; True only for the exact 9-arg ELF64 stack-depth VerifyOpts copy-with-field form in lib/stack_depth.aln
+;; True only for the exact 9-arg ELF64 stack-depth VerifyOpts forms in lib/stack_depth.aln
 ;; (unrelated to lib/x509_verify.aln's 7-arg X.509 VerifyOpts whose 7th slot is allow-sha1-leaf).
 (def- stack-depth-verifyopts-p ((p str) (fnm str) (x any)) -> bool
   (and (equal p "lib/stack_depth.aln")
-       (equal fnm "verifyopts-with-trust-alien-rt")
-       (equal x '(make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o)
-                   (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o)
-                   (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o)
-                   (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))))
+       (or (and (equal fnm "default-verify-opts")
+                (equal x '(make-verifyopts -1 nil nil nil nil nil nil "" nil)))
+           (and (equal fnm "verifyopts-with-trust-alien-rt")
+                (equal x '(make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o)
+                            (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o)
+                            (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o)
+                            (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))))))
 
-;; Detect known comparisons and unqualified legacy calls, rather than flagging bare field names.
-(def- form-rule ((p str) (fnm str) (x any) (security bool) (aliases Aliases)) -> (? str)
+;; Detect known comparisons, CT mask folds, intern side channels, hardcoded nonces, fail-open flags, and legacy calls.
+(def- form-rule ((p str) (fnm str) (x any) (security bool) (ctx i64) (env (map str EnvEntry))) -> (? str)
   (let* ((op0 (name (car x)))
-         (ho (and (or (equal op0 "funcall") (equal op0 "apply")) (pairp (cdr x)) (non-ct-cmp-op-p (name (arg x 1)))))
-         (op (if ho (name (arg x 1)) op0))
-         (cargs (if ho (cdr (cdr x)) (cdr x))))
+         (nc (normalize-call x env))
+         (op (car nc))
+         (cargs (cdr nc))
+         (nidx (aead-nonce-arg-idx op)))
     (cond
-      ((and (equal op "make-verifyopts") (not (null (arg x 7)))
+      ((and (equal op "make-verifyopts") (not (null (arg cargs 6)))
             (not (stack-depth-verifyopts-p p fnm x))
             (not (and (equal p "lib/x509_verify.aln")
-                      (or (equal (arg x 7) '(verifyopts-allow-sha1-leaf o))
-                          (and (equal fnm "verifyopts-with-allow-sha1-leaf") (equal (arg x 7) 'allow)))))) "sha1-default")
-      ((and (equal op "make-crlverifyopts") (not (null (arg x 4)))) "sha1-default")
-      ((and (equal op "make-tlsclientcfg") (not (null (arg x 11)))
-            (not (and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal (arg x 11) 'insecure)))) "tls-default")
+                      (or (equal (arg cargs 6) '(verifyopts-allow-sha1-leaf o))
+                          (and (equal fnm "verifyopts-with-allow-sha1-leaf") (equal (arg cargs 6) 'allow)))))) "sha1-default")
+      ((and (equal op "make-crlverifyopts") (not (null (arg cargs 3)))) "sha1-default")
+      ((and (equal op "make-tlsclientcfg") (not (null (arg cargs 10)))
+            (not (and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal (arg cargs 10) 'insecure)))) "tls-default")
       ((and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal op "insecure")
             (not (equal x '(insecure (equal verify-opt "true"))))) "tls-default")
+      ((fail-open-form-p p fnm op cargs x security env) "fail-open-parser")
+      ((or (xor-fold-zero-cmp-p fnm op cargs security env)
+           (and (equal op "fxxor") (ct-mask-xor-fold-p p fnm cargs security env))) "ct-mask-xor-fold")
+      ((and (not (lut-macro-form-ok-p p fnm x ctx)) (equal op "bytes-byte") (pairp cargs)
+            (null (eval-const-int (arg cargs 0) env))
+            (if (secret-crypto-module-p p)
+              (not (bytes-byte-public-ok-p p fnm x (arg cargs 0) env))
+              (and security (not (bytes-byte-public-ok-p p fnm x (arg cargs 0) env))
+                   (secret-buf-operand-p (arg cargs 0) env)))) "bytes-byte-intern")
+      ((and (not (lut-macro-form-ok-p p fnm x ctx))
+            (or (and (member op '("sub" "slice" "substring")) (pairp cargs) (pairp (cdr cargs)) (pairp (cdr (cdr cargs)))
+                     (const-1byte-slice-p (arg cargs 1) (arg cargs 2) env))
+                (and (equal op "string-ref") (pairp cargs))
+                (and (equal op "bytes-from-tvec") (pairp cargs) (pairp (cdr cargs)) (pairp (cdr (cdr cargs)))
+                     (equal (eval-const-int (arg cargs 2) env) 1)))
+            (or (secret-crypto-module-p p)
+                (and security (secret-buf-operand-p (arg cargs 0) env)))) "sub-1byte-intern")
+      ((and (fx> nidx 0) (not (nonce-safe-form-p p fnm x cargs env))
+            (const-nonce-val-p (arg cargs (fx- nidx 1)) env)) "hardcoded-nonce")
       ((and (non-ct-cmp-op-p op)
             (or (and (not (equal op "fx=")) (not (equal op "fx!=")) (compare-helper-p p fnm))
-                (auth-args-p cargs (aliases-auth aliases)))
+                (auth-args-p cargs env))
             (not (public-comparison-p p fnm x))) "non-ct-compare")
       ((and (equal p "lib/flac_frame.aln") (or (equal op0 "funcall") (equal op0 "apply"))
             (pairp (cdr x)) (weak-p (name (arg x 1)))) "legacy-alg")
@@ -364,8 +1183,8 @@
                       (pairp (cdr x)) (null (cdr (cdr x)))
                       (or (and (equal p "lib/os/net_mods/net_core_state_v3.aln") (equal fnm "v3-close-live-listener"))
                           (and (equal p "lib/os/wm.aln") (equal fnm "os-wm-dispatch-event")))))) "legacy-alg")
-      ((and security (entropy-name-p op) (pairp (cdr x))
-            (clock-p (cdr x) (aliases-clocks aliases)) (not (clock-exception-p p x))) "clock-rng")
+      ((and security (entropy-name-p op) (pairp cargs)
+            (clock-p cargs env) (not (clock-exception-p p x))) "clock-rng")
       (t nil))))
 
 ;; True only for the RFC 9639 FLAC STREAMINFO PCM MD5 parameters on run-frames-stereo in parameter-list position.
@@ -411,9 +1230,9 @@
     (let* ((f (car xs))
            (r (if (and fc-ok (flac-frame-direct-def-p f))
                 (let* ((n (name (arg f 1))) (rest (cdr (cdr f)))
-                       (pr (scan-params p n (car rest) nil nil t (make-aliases nil nil))))
-                  (if (null pr) (scan-forms p n (flac-frame-body p n (cdr rest) t) nil nil t (make-aliases nil nil)) pr))
-                (scan-form p "<top>" f nil nil nil (make-aliases nil nil)))))
+                       (pr (scan-params p n (car rest) nil nil t 0 (empty-env) (map))))
+                  (if (null (car pr)) (car (scan-forms p n (flac-frame-body p n (cdr rest) t) nil nil t 0 (empty-env) (cdr pr))) (car pr)))
+                (car (scan-form p "<top>" f nil nil nil 0 (empty-env) (map))))))
       (if (null r) (scan-flac-mod-body p (cdr xs) fc-ok) r))))
 
 ;; Scan top-level forms of lib/flac_frame.aln; grant fc-ok strictly to the unique top-level `(module flac_frame ...)`.
@@ -424,95 +1243,268 @@
                 (let* ((body (cdr (cdr f))) (c (count-fc-imports-direct body 0 0))
                        (fc-ok (and (fx= (car c) 1) (fx= (cdr c) 0))))
                   (scan-flac-mod-body p body fc-ok))
-                (scan-form p "<top>" f nil nil nil (make-aliases nil nil)))))
+                (car (scan-form p "<top>" f nil nil nil 0 (empty-env) (map))))))
       (if (null r) (scan-flac-file p (cdr xs) sole-mod) r))))
 
+;; Shadow parameter names (symbol or typed `(name ty)`) in env with fresh lexical binding IDs.
+(def- shadow-params-env ((ps any) (ctx i64) (env (map str EnvEntry))) -> (pair (map str EnvEntry) i64)
+  (if (not (pairp ps)) (cons env ctx)
+    (let* ((p0 (car ps))
+           (n (name (if (pairp p0) (car p0) p0)))
+           (bid (ctx-bid ctx))
+           (oj (jwt-tags-outer (env-jwt-tags env n) (ctx-qq-depth ctx)))
+           (env1 (if (equal n "") env
+                   (env-bind env n (make-enventry nil nil nil nil nil nil -1 (cons (cons n bid) 0) nil nil oj nil)))))
+      (shadow-params-env (cdr ps) (ctx-next-bid ctx) env1))))
+
 ;; Scan a function parameter list, allowing pinned typed parameters only in parameter position.
-(def- scan-params ((p str) (fnm str) (ps any) (security bool) (jose bool) (se-eq-ok bool) (aliases Aliases)) -> (? str)
+(def- scan-params ((p str) (fnm str) (ps any) (security bool) (jose bool) (se-eq-ok bool)
+                   (ctx i64) (env (map str EnvEntry)) (used (map i64 bool))) -> (pair (? str) (map i64 bool))
   (cond
-    ((not (pairp ps)) (atom-rule p fnm ps security jose se-eq-ok))
+    ((not (pairp ps)) (cons (atom-rule p fnm ps security jose se-eq-ok) used))
     ((flac-frame-param-p p fnm (car ps) se-eq-ok)
-     (scan-params p fnm (cdr ps) security jose se-eq-ok aliases))
-    (t (let ((r (scan-form p fnm (car ps) security jose se-eq-ok aliases)))
-         (if (null r) (scan-params p fnm (cdr ps) security jose se-eq-ok aliases) r)))))
+     (scan-params p fnm (cdr ps) security jose se-eq-ok ctx env used))
+    (t (let ((r (scan-form p fnm (car ps) security jose se-eq-ok ctx env used)))
+         (if (null (car r)) (scan-params p fnm (cdr ps) security jose se-eq-ok ctx env (cdr r)) r)))))
+
+;; True when any non-final form in a sequential body discards a jwt-validate-json-object return status.
+(def- seq-discards-jwt-val-p ((xs any) (env (map str EnvEntry))) -> bool
+  (and (pairp xs) (pairp (cdr xs))
+       (or (and (pairp (car xs)) (equal (car (normalize-call (car xs) env)) "jwt-validate-json-object"))
+           (seq-discards-jwt-val-p (cdr xs) env))))
+
+;; True when any cond clause body discards a non-final jwt-validate-json-object return status.
+(def- cond-discards-jwt-val-p ((clauses any) (env (map str EnvEntry))) -> bool
+  (and (pairp clauses)
+       (or (and (pairp (car clauses)) (seq-discards-jwt-val-p (cdr (car clauses)) env))
+           (cond-discards-jwt-val-p (cdr clauses) env))))
+
+;; Scan an implicit or explicit sequential body, rejecting discarded non-final jwt-validate-json-object calls.
+(def- scan-body ((p str) (fnm str) (xs any) (security bool) (jose bool) (se-eq-ok bool)
+                 (ctx i64) (env (map str EnvEntry)) (used (map i64 bool))) -> (pair (? str) (map i64 bool))
+  (if (seq-discards-jwt-val-p xs env)
+    (cons (cat fnm ": fail-open-parser (jwt-validate-json-object)") used)
+    (scan-forms p fnm xs security jose se-eq-ok ctx env used)))
+
+;; Scan match clauses propagating auth/secret provenance from the scrutinee into pattern variables.
+(def- scan-match-clauses ((p str) (fnm str) (clauses any) (a bool) (sec bool) (security bool) (jose bool)
+                          (se-eq-ok bool) (ctx i64) (env (map str EnvEntry)) (used (map i64 bool)))
+    -> (pair (? str) (map i64 bool))
+  (if (not (pairp clauses)) (cons nil used)
+    (let* ((cl (car clauses))
+           (r (if (pairp cl)
+                (let* ((bid (ctx-bid ctx))
+                       (env1 (bind-pat-taint (car cl) a sec bid (ctx-qq-depth ctx) env))
+                       (pr (scan-form p fnm (car cl) security jose se-eq-ok ctx
+                                      (if (ctx-qq-p ctx) env (empty-env)) used)))
+                  (if (not (null (car pr))) pr
+                    (scan-body p fnm (cdr cl) security jose se-eq-ok (ctx-next-bid ctx) env1 (cdr pr))))
+                (scan-form p fnm cl security jose se-eq-ok ctx env used))))
+      (if (null (car r)) (scan-match-clauses p fnm (cdr clauses) a sec security jose se-eq-ok ctx env (cdr r)) r))))
+
+;; Scan case clauses: treat key-datum (car cl) as unevaluated literal (still running atom rules) and audit body.
+(def- scan-case-clauses ((p str) (fnm str) (clauses any) (security bool) (jose bool) (se-eq-ok bool)
+                         (ctx i64) (env (map str EnvEntry)) (used (map i64 bool))) -> (pair (? str) (map i64 bool))
+  (if (not (pairp clauses)) (cons nil used)
+    (let* ((cl (car clauses))
+           (r (if (pairp cl)
+                (let ((kr (scan-form p fnm (car cl) security jose se-eq-ok (fxor ctx 2) (empty-env) used)))
+                  (if (not (null (car kr))) kr
+                    (scan-body p fnm (cdr cl) security jose se-eq-ok ctx env (cdr kr))))
+                (cons nil used))))
+      (if (null (car r)) (scan-case-clauses p fnm (cdr clauses) security jose se-eq-ok ctx env (cdr r)) r))))
 
 ;; Find the first failure in the reader tree, keeping its enclosing definition as diagnostic context.
-(def- scan-form ((p str) (fnm str) (x any) (security bool) (jose bool) (se-eq-ok bool) (aliases Aliases)) -> (? str)
+;; Threads a single-pass scope-aware used-jwt-id set so JWT binding use checks are strictly O(n).
+(def- scan-form ((p str) (fnm str) (x any) (security bool) (jose bool) (se-eq-ok bool)
+                 (ctx i64) (env (map str EnvEntry)) (used (map i64 bool))) -> (pair (? str) (map i64 bool))
   (cond
-    ((vecp x) (scan-vec p fnm x 0 security jose se-eq-ok aliases))
-    ((not (pairp x)) (atom-rule p fnm x security jose se-eq-ok))
-    ((or (none-guard-p p fnm x) (tls-safe-form-p p fnm x se-eq-ok)) nil)
-    ((eq (car x) 'lambda)
+    ((vecp x) (scan-vec p fnm x 0 security jose se-eq-ok ctx env used))
+    ((not (pairp x))
+     (let* ((jid (if (and (symbolp x) (not (ctx-quote-p ctx)))
+                   (jwt-tags-get (env-jwt-tags env (name x)) (ctx-qq-depth ctx)) 0))
+            (used1 (if (fx> jid 0) (put used jid t) used))
+            (err (if (and (symbolp x) (equal (name x) "bytes-byte") (secret-crypto-module-p p))
+                   "bytes-byte-intern"
+                   (atom-rule p fnm x security jose se-eq-ok))))
+       (cons err used1)))
+    ((or (none-guard-p p fnm x) (tls-safe-form-p p fnm x se-eq-ok)) (cons nil used))
+    ((and (eq (car x) 'lambda) (not (ctx-quote-p ctx)))
      (let ((rest (cdr x)))
        (if (pairp rest)
-         (let ((pr (scan-params p fnm (car rest) security jose nil aliases)))
-           (if (null pr) (scan-forms p fnm (cdr rest) security jose (if (equal p "lib/flac_frame.aln") nil se-eq-ok) aliases) pr))
-         (scan-forms p fnm rest security jose (if (equal p "lib/flac_frame.aln") nil se-eq-ok) aliases))))
-    ((member (car x) '(mv-let bind))
+         (let ((pr (scan-params p fnm (car rest) security jose nil ctx (if (ctx-qq-p ctx) env (empty-env)) used)))
+           (if (null (car pr))
+             (let ((sh (shadow-params-env (car rest) ctx env)))
+               (scan-body p fnm (cdr rest) security jose (if (equal p "lib/flac_frame.aln") nil se-eq-ok)
+                          (cdr sh) (car sh) (cdr pr)))
+             pr))
+         (scan-forms p fnm rest security jose (if (equal p "lib/flac_frame.aln") nil se-eq-ok) ctx env used))))
+    ((and (member (car x) '(mv-let bind)) (not (ctx-quote-p ctx)))
      (let ((rest (cdr x)))
        (if (pairp rest)
-         (let ((pr (scan-params p fnm (car rest) security jose nil aliases)))
-           (if (null pr) (scan-forms p fnm (cdr rest) security jose se-eq-ok aliases) pr))
-         (scan-forms p fnm rest security jose se-eq-ok aliases))))
-    ((member (car x) '(quote quasiquote))
-     (scan-forms p (if (equal fnm "<top>") "<quote>" fnm) (cdr x) security jose nil aliases))
+         (let ((pr (scan-params p fnm (car rest) security jose nil ctx (if (ctx-qq-p ctx) env (empty-env)) used)))
+           (if (null (car pr))
+             (let ((sh (shadow-params-env (car rest) ctx env)))
+               (if (and (eq (car x) 'mv-let) (pairp (cdr rest)))
+                 (let ((er (scan-form p fnm (car (cdr rest)) security jose se-eq-ok ctx env (cdr pr))))
+                   (if (null (car er))
+                     (scan-body p fnm (cdr (cdr rest)) security jose se-eq-ok (cdr sh) (car sh) (cdr er))
+                     er))
+                 (scan-forms p fnm (cdr rest) security jose se-eq-ok (cdr sh) (car sh) (cdr pr))))
+             pr))
+         (scan-forms p fnm rest security jose se-eq-ok ctx env used))))
+    ((and (eq (car x) 'when-let) (not (ctx-quote-p ctx)))
+     (if (and (pairp (cdr x)) (pairp (arg x 1)))
+       (scan-let p fnm (list (arg x 1)) (cdr (cdr x)) security jose se-eq-ok ctx env env nil used)
+       (scan-forms p fnm (cdr x) security jose se-eq-ok ctx env used)))
+    ((and (member (car x) '(let-ok let-some let-result)) (not (ctx-quote-p ctx)))
+     (let ((rest (cdr x)))
+       (if (not (pairp rest)) (cons nil used)
+         (let* ((a1 (car rest))
+                (custom-ctors (and (member (car x) '(let-some let-result)) (pairp a1) (symbolp (car a1))
+                                   (pairp (cdr rest)) (pairp (car (cdr rest)))))
+                (bnds (if custom-ctors (car (cdr rest)) a1))
+                (body (if custom-ctors (cdr (cdr rest)) (cdr rest))))
+           (if (or (null bnds) (pairp bnds))
+             (scan-let p fnm bnds body security jose se-eq-ok ctx env env t used)
+             (scan-forms p fnm rest security jose se-eq-ok ctx env used))))))
+    ((eq (car x) 'quote)
+     (scan-forms p (if (equal fnm "<top>") "<quote>" fnm) (cdr x) security jose nil
+                 (if (ctx-qq-p ctx) ctx (fxor ctx 2)) env used))
+    ((eq (car x) 'quasiquote)
+     (scan-forms p (if (equal fnm "<top>") "<quote>" fnm) (cdr x) security jose nil (ctx-qq-inc ctx) env used))
+    ((and (member (car x) '(unquote unquote-splicing)) (ctx-qq-p ctx) (not (ctx-quote-p ctx)))
+     (scan-forms p fnm (cdr x) security jose se-eq-ok (ctx-qq-dec ctx) env used))
+    ((and (eq (car x) 'case) (not (ctx-quoted-p ctx)))
+     (let ((rest (cdr x)))
+       (if (not (pairp rest)) (cons nil used)
+         (let ((sr (scan-form p fnm (car rest) security jose se-eq-ok ctx env used)))
+           (if (not (null (car sr))) sr
+             (scan-case-clauses p fnm (cdr rest) security jose se-eq-ok ctx env (cdr sr)))))))
+    ((and (eq (car x) 'match) (not (ctx-quote-p ctx)))
+     (let ((rest (cdr x)))
+       (if (not (pairp rest)) (cons nil used)
+         (let* ((scrut (car rest))
+                (sr (scan-form p fnm scrut security jose se-eq-ok ctx env used)))
+           (if (not (null (car sr))) sr
+             (scan-match-clauses p fnm (cdr rest) (auth-operand-p scrut env) (secret-buf-operand-p scrut env)
+                                 security jose se-eq-ok ctx env (cdr sr)))))))
     ((member (car x) '(def def- defun defun-local defmacro))
      (let* ((raw (arg x 1)) (n (name (if (pairp raw) (car raw) raw))) (rest (cdr (cdr x)))
-            (def-ok (if (equal p "lib/flac_frame.aln") nil se-eq-ok)))
+            (def-ok (if (equal p "lib/flac_frame.aln") nil se-eq-ok))
+            (def-ctx (if (eq (car x) 'defmacro) (fxor ctx 1) (fxand ctx -2))))
        (cond
-         ((and security (entropy-name-p n) (clock-p rest nil)) (cat n ": clock-rng"))
+         ((and security (entropy-name-p n) (clock-p rest (empty-env))) (cons (cat n ": clock-rng") used))
          ((pairp rest)
-          (let ((pr (scan-params p n (car rest) security jose def-ok (make-aliases nil nil))))
-            (if (null pr) (scan-forms p n (cdr rest) security jose def-ok (make-aliases nil nil)) pr)))
-         (t (scan-forms p n rest security jose def-ok (make-aliases nil nil))))))
+          (let ((pr (scan-params p n (car rest) security jose def-ok def-ctx (empty-env) used)))
+            (if (null (car pr)) (scan-body p n (cdr rest) security jose def-ok def-ctx (empty-env) (cdr pr)) pr)))
+         (t (scan-forms p n rest security jose def-ok def-ctx (empty-env) used)))))
     ((member (car x) '(module import export struct data))
      (cond
        ((eq (car x) 'module)
         (let ((body (cdr (cdr x))))
-          (scan-forms p fnm body security jose (if (equal fnm "<top>") (scope-se-eq-ok-p p body) nil) aliases)))
+          (scan-forms p fnm body security jose (if (equal fnm "<top>") (scope-se-eq-ok-p p body) nil) ctx env used)))
        ((and (eq (car x) 'import) (s/starts-with p "lib/") (not (equal p "lib/crypto_slhdsa.aln"))
              (equal (name (arg x 1)) "crypto_slhdsa_internal"))
-        "slhdsa-internal-import")
-       (t nil)))
-    ((member (car x) '(let let*))
-     (scan-let p fnm (arg x 1) (cdr (cdr x)) security jose se-eq-ok aliases aliases (eq (car x) 'let*)))
-    ((flac-frame-call-p p fnm x se-eq-ok) nil)
-    (t (let ((r (form-rule p fnm x security aliases)))
-         (if (null r) (scan-forms p fnm x security jose se-eq-ok aliases) (cat fnm ": " r " (" (name (car x)) ")"))))))
+        (cons "slhdsa-internal-import" used))
+       (t (cons nil used))))
+    ((and (eq (car x) 'progn) (not (ctx-quote-p ctx)))
+     (scan-body p fnm (cdr x) security jose se-eq-ok ctx env used))
+    ((and (not (ctx-quote-p ctx)) (member (car x) '(when unless)) (pairp (cdr x))
+          (seq-discards-jwt-val-p (cdr (cdr x)) env))
+     (cons (cat fnm ": fail-open-parser (jwt-validate-json-object)") used))
+    ((and (not (ctx-quote-p ctx)) (eq (car x) 'cond) (cond-discards-jwt-val-p (cdr x) env))
+     (cons (cat fnm ": fail-open-parser (jwt-validate-json-object)") used))
+    ((and (member (car x) '(let let*)) (not (ctx-quote-p ctx)))
+     (scan-let p fnm (arg x 1) (cdr (cdr x)) security jose se-eq-ok ctx env env (eq (car x) 'let*) used))
+    ((flac-frame-call-p p fnm x se-eq-ok) (cons nil used))
+    (t (let ((r (form-rule p fnm x security ctx env)))
+         (if (not (null r)) (cons (cat fnm ": " r " (" (name (car x)) ")") used)
+           (let ((op0 (name (car x))))
+             (cond
+               ((equal op0 "bytes-byte") (scan-forms p fnm (cdr x) security jose se-eq-ok ctx env used))
+               ((and (member op0 '("funcall" "apply")) (pairp (cdr x)) (equal (name (arg x 1)) "bytes-byte"))
+                (scan-forms p fnm (cdr (cdr x)) security jose se-eq-ok ctx env used))
+               (t (scan-forms p fnm x security jose se-eq-ok ctx env used)))))))))
 
-;; Replace prior provenance when a local binding shadows an alias.
-(def- set-alias ((n str) (known (list str)) (tainted bool)) -> (list str)
-  (cond ((null known) (if tainted (list n) nil))
-        ((equal n (car known)) (if tainted known (cdr known)))
-        (t (cons (car known) (set-alias n (cdr known) tainted)))))
+;; Summarize one let/let* binding initializer once into an EnvEntry for O(1) lookup.
+(def- summarize-binding ((fnm str) (n str) (value any) (security bool) (bid i64) (jtags any)
+                          (scope (map str EnvEntry))) -> EnvEntry
+  (let* ((a (auth-operand-p value scope))
+         (sec (secret-buf-operand-p value scope))
+         (clk (and security (clock-p value scope)))
+         (msk (mask-binding-tainted-p fnm value scope))
+         (cn (const-nonce-val-p value scope))
+         (ci (eval-const-int value scope))
+         (cb (eval-const-bool value scope))
+         (aff (let ((a0 (affine-offset value scope)))
+                (cond
+                  ((not (null a0)) a0)
+                  ((equal n "") nil)
+                  (t (cons (cons n bid) 0)))))
+         (ffx (non-not-fxxor-p value scope))
+         (fna (if (symbolp value)
+                (let ((vn (resolve-op value scope)))
+                  (if (or (non-ct-cmp-op-p vn) (equal vn "fxxor") (equal vn "bytes-byte")
+                          (ct-mask-producer-p vn)
+                          (member vn '("sub" "slice" "substring" "string-ref" "bytes-from-tvec"))
+                          (fx> (aead-nonce-arg-idx vn) 0))
+                    vn nil))
+                nil)))
+    (make-enventry a sec clk msk cn ci cb aff fna nil jtags ffx)))
 
-;; Check initializers in their own scope, then carry auth and clock aliases into the body.
+;; Check initializers in their own scope (without treating binder names as call forms), then bind summaries.
+;; Verifies JWT status binding uses in O(1) from the single-pass scope-aware used-jwt-id set.
 (def- scan-let ((p str) (fnm str) (bindings any) (body any) (security bool) (jose bool) (se-eq-ok bool)
-               (outer Aliases) (known Aliases) (seq bool)) -> (? str)
-  (if (not (pairp bindings)) (scan-forms p fnm body security jose se-eq-ok known)
+                (ctx i64) (outer (map str EnvEntry)) (known (map str EnvEntry)) (seq bool)
+                (used (map i64 bool))) -> (pair (? str) (map i64 bool))
+  (if (not (pairp bindings)) (scan-body p fnm body security jose se-eq-ok ctx known used)
     (let* ((b (car bindings)) (head (arg b 0)) (n (name (if (pairp head) (car head) head)))
-           (value (arg b 1)) (scope (if seq known outer))
-           (from-clock (and security (not (equal n "")) (clock-p value (aliases-clocks scope)))))
-      (if (and (pairp head) from-clock (entropy-name-p n))
-        (cat fnm ": clock-rng (" n ")")
-        (or (and (symbolp head) (atom-rule p fnm head security jose se-eq-ok))
-            (scan-form p fnm b security jose se-eq-ok scope)
-            (let ((next (make-aliases
-                          (set-alias n (aliases-auth known) (and (not (equal n "")) (auth-operand-p value (aliases-auth scope))))
-                          (set-alias n (aliases-clocks known) from-clock))))
-              (scan-let p fnm (cdr bindings) body security jose se-eq-ok outer next seq)))))))
+           (value (arg b 1)) (scope (if seq known outer)) (bid (ctx-bid ctx)) (qd (ctx-qq-depth ctx))
+           (is-jwt (and (pairp value) (equal (car (normalize-call value scope)) "jwt-validate-json-object")))
+           (jid (if is-jwt bid 0))
+           (jtags (jwt-tags-bind (env-jwt-tags known n) qd jid))
+           (entry (if (equal n "") (make-enventry nil nil nil nil nil nil -1 nil nil nil nil nil)
+                    (summarize-binding fnm n value security bid jtags scope))))
+      (cond
+        ((and (enventry-clock entry) (entropy-name-p n) (not (clock-exception-p p b)))
+         (cons (cat fnm ": clock-rng (" n ")") used))
+        ((and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal n "insecure")
+              (not (equal b '(insecure (equal verify-opt "true")))))
+         (cons (cat fnm ": tls-default (insecure)") used))
+        ((and is-jwt (or (equal n "_") (s/starts-with n "_")))
+         (cons (cat fnm ": fail-open-parser (jwt-validate-json-object)") used))
+        ((and security (nonce-var-name-p n) (not (nonce-bind-safe-p p fnm b))
+              (const-nonce-bind-p value scope))
+         (cons (cat fnm ": hardcoded-nonce (" n ")") used))
+        (t (let ((hr (if (pairp head)
+                       (scan-form p fnm head security jose se-eq-ok ctx (if (ctx-qq-p ctx) scope (empty-env)) used)
+                       (cons (atom-rule p fnm head security jose se-eq-ok) used))))
+             (if (not (null (car hr))) hr
+               (let ((vr (scan-forms p fnm (if (pairp b) (cdr b) nil) security jose se-eq-ok ctx scope (cdr hr))))
+                 (if (not (null (car vr))) vr
+                   (let* ((used0 (if is-jwt (del (cdr vr) jid) (cdr vr)))
+                          (rr (scan-let p fnm (cdr bindings) body security jose se-eq-ok (ctx-next-bid ctx) outer
+                                        (env-bind known n entry) seq used0)))
+                     (cond
+                       ((not (null (car rr))) rr)
+                       ((and is-jwt (not (has (cdr rr) jid)))
+                        (cons (cat fnm ": fail-open-parser (jwt-validate-json-object)") (cdr rr)))
+                       (t rr))))))))))))
 
 ;; Visit elements, not cdrs as independent calls; dotted tails still receive the atom checks.
-(def- scan-forms ((p str) (fnm str) (xs any) (security bool) (jose bool) (se-eq-ok bool) (aliases Aliases)) -> (? str)
-  (if (not (pairp xs)) (atom-rule p fnm xs security jose se-eq-ok)
-    (let ((r (scan-form p fnm (car xs) security jose se-eq-ok aliases)))
-      (if (null r) (scan-forms p fnm (cdr xs) security jose se-eq-ok aliases) r))))
+(def- scan-forms ((p str) (fnm str) (xs any) (security bool) (jose bool) (se-eq-ok bool)
+                  (ctx i64) (env (map str EnvEntry)) (used (map i64 bool))) -> (pair (? str) (map i64 bool))
+  (if (not (pairp xs)) (cons (atom-rule p fnm xs security jose se-eq-ok) used)
+    (let ((r (scan-form p fnm (car xs) security jose se-eq-ok ctx env used)))
+      (if (null (car r)) (scan-forms p fnm (cdr xs) security jose se-eq-ok ctx env (cdr r)) r))))
 
 ;; Apply the same policy to forms carried in vector literals.
-(def- scan-vec ((p str) (fnm str) (xs (vec any)) (i i64) (security bool) (jose bool) (se-eq-ok bool) (aliases Aliases)) -> (? str)
-  (if (fx>= i (len xs)) nil
-    (let ((r (scan-form p fnm (at xs i) security jose se-eq-ok aliases)))
-      (if (null r) (scan-vec p fnm xs (fx+ i 1) security jose se-eq-ok aliases) r))))
+(def- scan-vec ((p str) (fnm str) (xs (vec any)) (i i64) (security bool) (jose bool) (se-eq-ok bool)
+                (ctx i64) (env (map str EnvEntry)) (used (map i64 bool))) -> (pair (? str) (map i64 bool))
+  (if (fx>= i (len xs)) (cons nil used)
+    (let ((r (scan-form p fnm (at xs i) security jose se-eq-ok ctx env used)))
+      (if (null (car r)) (scan-vec p fnm xs (fx+ i 1) security jose se-eq-ok ctx env (cdr r)) r))))
 
 ;; A malformed shipped source fails the audit instead of silently losing coverage.
 (def- scan ((p str) (src str)) -> (? str)
@@ -521,7 +1513,7 @@
       (let ((forms (at parsed 1)))
         (if (equal p "lib/flac_frame.aln")
           (scan-flac-file p forms (fx= (count-flac-mods forms 0) 1))
-          (scan-forms p "<top>" forms (security-path-p p) (jose-p p) (scope-se-eq-ok-p p forms) (make-aliases nil nil))))
+          (car (scan-forms p "<top>" forms (security-path-p p) (jose-p p) (scope-se-eq-ok-p p forms) 0 (empty-env) (map)))))
       "reader-error")))
 ;; Public identifiers must not hide regressions in the known credential-name inventory.
 (def- compare-names-tested-p ((path str) (names (list str))) -> bool
@@ -695,14 +1687,16 @@
                 "other-fn: non-ct-compare (=)")
          (null (scan tls "(def acr-tls-connect-opts (opts) (get-or opts 'insecure-skip-verify \"false\"))")))))
 
-;; Source-level decisions are independent of filesystem discovery and reporting.
-(def- scan-files ((files (list str)) (failures i64)) -> i64 (!fs-ro !io)
+;; Source-level decisions are independent of filesystem discovery and reporting; also accumulate pin counts.
+(def- scan-files ((files (list str)) (failures i64) (specs (list PinSpec)) (counts (map str i64)))
+    -> (pair i64 (map str i64)) (!fs-ro !io)
   (cond
-    ((null files) failures)
-    ((equal (car files) "") (scan-files (cdr files) failures))
-    (t (let* ((p (car files)) (bad (scan p (read-file p))))
-         (if (null bad) (scan-files (cdr files) failures)
-           (progn (print (cat "[FAIL] " p ": " bad)) (scan-files (cdr files) (fx+ failures 1))))))))
+    ((null files) (cons failures counts))
+    ((equal (car files) "") (scan-files (cdr files) failures specs counts))
+    (t (let* ((p (car files)) (src (read-file p)) (bad (scan p src))
+              (counts1 (count-pins-in-src p src specs counts)))
+         (if (null bad) (scan-files (cdr files) failures specs counts1)
+           (progn (print (cat "[FAIL] " p ": " bad)) (scan-files (cdr files) (fx+ failures 1) specs counts1)))))))
 
 ;; Discover the pure crypto family automatically; SecretBuf and C-ABI FFI adapters intentionally need capabilities.
 (def- pure-module-p ((p str)) -> bool
@@ -765,25 +1759,843 @@
     (if (null missing) (compile-modules files)
       (progn (print (cat "[SKIP] pure crypto compile: " missing " not found")) 1))))
 
+;; One synthetic self-test case asserting either a required rule fire (negative) or clean pass (positive).
+(struct SelfCase (label str) (path str) (src str) (want (? str)))
+
+;; Construct one synthetic self-test case concisely.
+(def- sc ((label str) (path str) (src str) (want (? str))) -> SelfCase
+  (make-selfcase label path src want))
+
+;; Extract the bare rule ID from a scan diagnostic ("fn: rule-id (op)" or "rule-id").
+(def- extract-rule-id ((msg str)) -> str
+  (let* ((colon (string-find msg ": " 0))
+         (after (if (fx< colon 0) msg (sub msg (fx+ colon 2) (len msg))))
+         (sp (string-find after " (" 0)))
+    (if (fx< sp 0) after (sub after 0 sp))))
+
+;; Explicit 18-ID inventory that every negative self-test run must cover completely.
+(def- expected-rule-ids () -> (list str)
+  '("non-ct-compare" "uuid-rng" "clock-rng" "weak-prng" "unsigned-alg" "legacy-alg"
+    "tls-version" "tls-default" "tls-insecure-call" "sha1-default" "pure-module-effect"
+    "slhdsa-internal-import" "reader-error" "ct-mask-xor-fold" "bytes-byte-intern"
+    "sub-1byte-intern" "hardcoded-nonce" "fail-open-parser"))
+
+;; Run synthetic self-test cases, returning (ok . (passed . observed-rule-id-map)).
+(def- run-cases ((cases (list SelfCase)) (passed i64) (seen (map str bool)))
+    -> (pair bool (pair i64 (map str bool))) !io
+  (if (null cases) (cons t (cons passed seen))
+    (let* ((c (car cases)) (got (scan (selfcase-path c) (selfcase-src c))) (want (selfcase-want c)))
+      (if (equal got want)
+        (let ((seen1 (if (null want) seen (put seen (extract-rule-id want) t))))
+          (run-cases (cdr cases) (fx+ passed 1) seen1))
+        (progn
+          (print (cat "[FAIL] self-test " (selfcase-label c) ": expected "
+                      (if (null want) "nil" want) ", got " (if (null got) "nil" got)))
+          (cons nil (cons passed seen)))))))
+
+;; Verify observed negative rule IDs match expected-rule-ids exactly (no missing or unknown IDs).
+(def- check-rule-id-coverage ((want (list str)) (seen (map str bool))) -> (? str)
+  (cond
+    ((not (null want))
+     (if (has seen (car want))
+       (check-rule-id-coverage (cdr want) seen)
+       (cat "missing negative self-test coverage for rule: " (car want))))
+    ((not (fx= (len (map-keys seen)) (len (expected-rule-ids))))
+     (cat "unexpected rule ID count: expected " (str (len (expected-rule-ids)))
+          ", got " (str (len (map-keys seen)))))
+    (t nil)))
+
+;; Build killing negative SelfCases for every seal op at the given 1-based nonce index.
+(def- make-seal-cases ((ops (list str)) (idx i64) (acc (list SelfCase))) -> (list SelfCase)
+  (if (null ops) acc
+    (let* ((op (car ops))
+           (src (cond
+                  ((fx= idx 2) (cat "(" op " k \"000000000000\" aad pt)"))
+                  ((fx= idx 3) (cat "(" op " a0 k (zero-bytes 12) aad pt)"))
+                  ((fx= idx 4) (cat "(" op " a0 a1 a2 (zero-bytes 12) pt)"))
+                  ((fx= idx 5) (cat "(" op " a0 a1 a2 a3 (zero-bytes 12) pt)"))
+                  ((fx= idx 6) (cat "(" op " a0 a1 a2 a3 a4 (zero-bytes 12) pt)"))
+                  ((fx= idx 8) (cat "(" op " a0 a1 a2 a3 a4 a5 a6 (zero-bytes 12) pt)"))
+                  ((fx= idx 9) (cat "(" op " a0 a1 a2 a3 a4 a5 a6 a7 (zero-bytes 12) aad pt)"))
+                  (t (cat "(" op " a0 a1 a2 a3 a4 a5 a6 a7 a8 (zero-bytes 12) aad pt)")))))
+      (make-seal-cases (cdr ops) idx
+        (cons (sc (cat "seal-tbl-" op) "lib/other/any_caller.aln" src (cat "<top>: hardcoded-nonce (" op ")")) acc)))))
+
+;; Build killing negative SelfCases for every non-CT comparison op in non-ct-cmp-ops.
+(def- make-cmp-cases ((ops (list str)) (acc (list SelfCase))) -> (list SelfCase)
+  (if (null ops) acc
+    (let* ((op (car ops))
+           (src (cat "(" op " auth-tag got)")))
+      (make-cmp-cases (cdr ops)
+        (cons (sc (cat "cmp-tbl-" op) "lib/web/auth.aln" src (cat "<top>: non-ct-compare (" op ")")) acc)))))
+
+;; Planted-bug regressions from Round 1 review (Seats 1-3): CT XOR-fold, interning, macros, affine, apply.
+(def- v2-round1-planted-a () -> (list SelfCase)
+  (let ((c "lib/crypto.aln") (auth "lib/web/auth.aln"))
+    (list
+      ;; Seat 2 H1 / Seat 1 M4 / Seat 3 M1: kw-unwrap-loop, mid30-not-ff, pkcs7-scan-ct, variadic, r-zero/s-zero.
+      (sc "r1-kw-unwrap-loop" "lib/crypto_wl.aln"
+          "(def- kw-unwrap-loop (a-hi a-lo) (if (fx= (fxxor (fxxor a-hi 2795939494) (fxxor a-lo 2795939494)) 0) 1 0))"
+          "kw-unwrap-loop: ct-mask-xor-fold (fx=)")
+      (sc "r1-kw-unwrap-rev" "lib/crypto_wl.aln"
+          "(def- kw-unwrap-loop (a-hi a-lo) (if (fx= 0 (fxxor (fxxor a-hi 2795939494) (fxxor a-lo 2795939494))) 1 0))"
+          "kw-unwrap-loop: ct-mask-xor-fold (fx=)")
+      (sc "r1-mid30-not-ff" "lib/crypto_xeddsa.aln"
+          "(def- mid30-not-ff (u i diff) (mid30-not-ff u (fx+ i 1) (fxxor diff (fxxor (byte u i) 255))))"
+          "mid30-not-ff: ct-mask-xor-fold (fxxor)")
+      (sc "r1-pkcs7-scan-ct" "lib/crypto_stream.aln"
+          "(def- pkcs7-scan-ct (padded base pad i acc) (let ((in-pad 1) (diff (fxxor (byte padded i) pad))) (pkcs7-scan-ct padded base pad (fx+ i 1) (fxxor acc (fxand in-pad diff)))))"
+          "pkcs7-scan-ct: ct-mask-xor-fold (fxxor)")
+      (sc "r1-variadic-fxxor" c
+          "(def- ct-tag16-eq (a b c d) (let ((d0 (fxxor a b))) (fxxor c d d0)))"
+          "ct-tag16-eq: ct-mask-xor-fold (fxxor)")
+      (sc "r1-r-zero-s-zero" "lib/crypto_p256.aln"
+          "(def- sign-finish (r-zero s-zero) (fx= (fxxor r-zero s-zero) -1))"
+          "sign-finish: ct-mask-xor-fold (fxxor)")
+      (sc "r1-funcall-ct-zero-mask" "lib/crypto_p256.aln"
+          "(def- check-rs (a b c d) (fxxor (funcall ct-zero-mask a b) (funcall ct-zero-mask c d)))"
+          "check-rs: ct-mask-xor-fold (fxxor)")
+      (sc "r1-ok-ct-eq-byte-raw-d" c
+          "(def- ct-eq-byte (a d) (fxxor a d))" nil)
+      ;; Seat 1 H1-H3 / Seat 2 H3 / M1-M3: substring, string-ref, bytes-from-tvec, first-class bytes-byte, macros, affine.
+      (sc "r1-cbd-vec-secret-nonce" "lib/crypto_mlkem.aln"
+          "(def- cbd-vec (sk) (let ((nonce (byte sk 0))) (bytes-byte nonce)))"
+          "cbd-vec: bytes-byte-intern (bytes-byte)")
+      (sc "r1-substring-1byte" c
+          "(def- f (k i) (substring k i (fx+ i 1)))"
+          "f: sub-1byte-intern (substring)")
+      (sc "r1-string-ref" c
+          "(def- f (k i) (string-ref k i))"
+          "f: sub-1byte-intern (string-ref)")
+      (sc "r1-bytes-from-tvec-1" c
+          "(def- f (v off) (bytes-from-tvec v off 1))"
+          "f: sub-1byte-intern (bytes-from-tvec)")
+      (sc "r1-bytes-from-tvec-2-ok" c
+          "(def- f (v off) (bytes-from-tvec v off 2))" nil)
+      (sc "r1-first-class-map-bb" c
+          "(def- f (xs) (map bytes-byte xs))"
+          "bytes-byte-intern")
+      (sc "r1-first-class-let-bb" c
+          "(def- f (b) (let ((g bytes-byte)) (g b)))"
+          "bytes-byte-intern")
+      (sc "r1-macro-qq-bb" c
+          "(defmacro b64-make-enc12-lut (b) `(bytes-byte ,b))"
+          "b64-make-enc12-lut: bytes-byte-intern (bytes-byte)")
+      (sc "r1-macro-unpinned-bb" c
+          "(defmacro custom-mac (b) (bytes-byte b))"
+          "custom-mac: bytes-byte-intern (bytes-byte)")
+      (sc "r1-macro-nonce" auth
+          "(defmacro bad-seal (k pt) `(aes256-gcm-seal ,k \"000000000000\" \"\" ,pt))"
+          "bad-seal: hardcoded-nonce (aes256-gcm-seal)")
+      (sc "r1-affine-let-end" c
+          "(def- f (key i) (let ((j (fx+ i 1))) (sub key i j)))"
+          "f: sub-1byte-intern (sub)")
+      (sc "r1-affine-letstar-end" auth
+          "(def- f (secret i) (let* ((a (fx+ i 2)) (b (fx+ a 1))) (sub secret a b)))"
+          "f: sub-1byte-intern (sub)")
+      (sc "r1-secret-taint-if-unwrap" auth
+          "(def- f (priv flag) (let ((b (if flag (unwrap (byte priv 0)) 0))) (bytes-byte b)))"
+          "f: bytes-byte-intern (bytes-byte)")
+      (sc "r1-apply-multiarg" auth
+          "(apply equal auth-tag (list got))"
+          "<top>: non-ct-compare (apply)")
+      (sc "r1-apply-quoted" auth
+          "(apply equal '(auth-tag got))"
+          "<top>: non-ct-compare (apply)")
+      (sc "r1-apply-cons" auth
+          "(apply equal (cons auth-tag (list got)))"
+          "<top>: non-ct-compare (apply)")
+      (sc "r1-let-cmp-fn-alias" auth
+          "(let ((f equal)) (f auth-tag got))"
+          "<top>: non-ct-compare (f)")
+      (sc "r1-ok-let-se-binder" auth
+          "(let ((se? auth-tag)) se?)" nil))))
+
+;; Planted-bug regressions from Round 1 review (Seats 1-3): nonces, fail-open, non-CT compare, numeric limits.
+(def- v2-round1-planted-b () -> (list SelfCase)
+  (let ((auth "lib/web/auth.aln"))
+    (list
+      ;; Nonce pins, aead-seal idx 3, const-nonce-val-p expansions, fresh-key check.
+      (sc "r1-vault2-unpinned-nonce" "lib/os/vault_store_v2.aln"
+          "(def vlt-v2-compute-header-tag (tk dig) (cs/gcm-siv256-slot-seal tk \"000000000000\" \"AOSVLT2-HDR-TAG\" dig))"
+          "vlt-v2-compute-header-tag: hardcoded-nonce (gcm-siv256-slot-seal)")
+      (sc "r1-vault2-pinned-ok" "lib/os/vault_store_v2.aln"
+          "(def vlt-v2-compute-header-tag (tk dig) (cs/gcm-siv256-slot-seal tk \"AOSVLT2HDRTG\" \"AOSVLT2-HDR-TAG\" dig))"
+          nil)
+      (sc "r1-hpke-aead-seal-idx3" "lib/crypto_hpke.aln"
+          "(aead-seal suite key (zero-bytes 12) aad pt)"
+          "<top>: hardcoded-nonce (aead-seal)")
+      (sc "r1-expander-const-key" "lib/web/mw.aln"
+          "(def entropy-expand-chacha20 (zeroes) (let ((seed32 (zero-bytes 32))) (crypto/chacha20-poly1305-seal seed32 \"000000000000\" \"\" zeroes)))"
+          "entropy-expand-chacha20: hardcoded-nonce (chacha20-poly1305-seal)")
+      (sc "r1-nonce-bytes-concat-list" auth
+          "(aes256-gcm-seal k (bytes-concat (list \"000000\" \"000000\")) aad pt)"
+          "<top>: hardcoded-nonce (aes256-gcm-seal)")
+      (sc "r1-nonce-bytes-concat-quote" auth
+          "(aes256-gcm-seal k (bytes-concat '(\"000000\" \"000000\")) aad pt)"
+          "<top>: hardcoded-nonce (aes256-gcm-seal)")
+      (sc "r1-nonce-string-append" auth
+          "(aes256-gcm-seal k (string-append \"000000\" \"000000\") aad pt)"
+          "<top>: hardcoded-nonce (aes256-gcm-seal)")
+      (sc "r1-nonce-repeat" auth
+          "(aes256-gcm-seal k (s/repeat \"0\" 12) aad pt)"
+          "<top>: hardcoded-nonce (aes256-gcm-seal)")
+      (sc "r1-nonce-hex-decode" auth
+          "(aes256-gcm-seal k (hex-decode \"000000000000000000000000\") aad pt)"
+          "<top>: hardcoded-nonce (aes256-gcm-seal)")
+      (sc "r1-nonce-sub-const" auth
+          "(aes256-gcm-seal k (sub \"0000000000000000\" 0 12) aad pt)"
+          "<top>: hardcoded-nonce (aes256-gcm-seal)")
+      (sc "r1-nonce-repeat-byte-const" auth
+          "(aes256-gcm-seal k (bytes-repeat-byte 0 12) aad pt)"
+          "<top>: hardcoded-nonce (aes256-gcm-seal)")
+      (sc "r1-nonce-repeat-byte-dyn-ok" auth
+          "(aes256-gcm-seal k (bytes-repeat-byte dyn-b 12) aad pt)" nil)
+      (sc "r1-nonce-bind-nonce12" auth
+          "(let ((nonce12 (zero-bytes 12))) nonce12)"
+          "<top>: hardcoded-nonce (nonce12)")
+      ;; Fail-open parser: make-pemlimits, make-oidcverifycfg, clock/leeway/RSA boundaries, discarded jwt-validate, _ -> -.
+      (sc "r1-pemlimits-prose" auth
+          "(make-pemlimits 1024 4 1024 32 t t)"
+          "<top>: fail-open-parser (make-pemlimits)")
+      (sc "r1-pemlimits-nostrict" auth
+          "(make-pemlimits 1024 4 1024 32 nil nil)"
+          "<top>: fail-open-parser (make-pemlimits)")
+      (sc "r1-pemlimits-strict-ok" auth
+          "(make-pemlimits 1024 4 1024 32 nil t)" nil)
+      (sc "r1-oidcverify-zero-now" auth
+          "(make-oidcverifycfg iss cid nonce 0 60 nil 3600)"
+          "<top>: fail-open-parser (make-oidcverifycfg)")
+      (sc "r1-oidcverify-leeway-301" auth
+          "(make-oidcverifycfg iss cid nonce 1 301 nil 3600)"
+          "<top>: fail-open-parser (make-oidcverifycfg)")
+      (sc "r1-oidcverify-leeway-300-ok" auth
+          "(make-oidcverifycfg iss cid nonce 1 300 nil 3600)" nil)
+      (sc "r1-oidcprov-not-t-ok" auth
+          "(make-oidcprovidercfg issuer (not t))" nil)
+      (sc "r1-oidcprov-not-nil-bad" auth
+          "(make-oidcprovidercfg issuer (not nil))"
+          "<top>: fail-open-parser (make-oidcprovidercfg)")
+      (sc "r1-crl-zero-now" auth
+          "(make-crlverifyopts 0 t 2048 nil nil)"
+          "<top>: fail-open-parser (make-crlverifyopts)")
+      (sc "r1-crl-rsa-2047" auth
+          "(make-crlverifyopts 1 t 2047 nil nil)"
+          "<top>: fail-open-parser (make-crlverifyopts)")
+      (sc "r1-crl-rsa-2048-ok" auth
+          "(make-crlverifyopts 1 t 2048 nil nil)" nil)
+      (sc "r1-x509-rsa-1023" auth
+          "(make-verifyopts 1 nil nil nil 10 1023 nil)"
+          "<top>: fail-open-parser (make-verifyopts)")
+      (sc "r1-x509-rsa-1024-ok" auth
+          "(make-verifyopts 1 nil nil nil 10 1024 nil)" nil)
+      (sc "r1-x509-zero-now" auth
+          "(make-verifyopts 0 nil nil nil 10 2048 nil)"
+          "<top>: fail-open-parser (make-verifyopts)")
+      (sc "r1-jwt-val-discard-progn" auth
+          "(progn (jwt-validate-json-object buf 0 n 60 t t 1) (res/Ok t))"
+          "<top>: fail-open-parser (jwt-validate-json-object)")
+      (sc "r1-jwt-val-unused-let" auth
+          "(let ((_v (jwt-validate-json-object buf 0 n 60 t t 1))) (res/Ok t))"
+          "<top>: fail-open-parser (jwt-validate-json-object)")
+      (sc "r1-failopen-underscore-flag" auth
+          "(get-or opts 'skip_signature_verification nil)" "fail-open-parser")
+      (sc "r1-failopen-no-verify" auth
+          "(put cfg \"no_verify\" \"true\")" "fail-open-parser")
+      ;; Non-CT compare: etm-tag, u8-vec-eq-range, expected_tag, if/unwrap/match join.
+      (sc "r1-cmp-etm-tag" auth
+          "(equal etm-tag got)" "<top>: non-ct-compare (equal)")
+      (sc "r1-cmp-u8-vec-eq-range" auth
+          "(u8-vec-eq-range expected-tag 0 got 0 16)" "<top>: non-ct-compare (u8-vec-eq-range)")
+      (sc "r1-cmp-underscore-tag" auth
+          "(equal expected_tag got)" "<top>: non-ct-compare (equal)")
+      (sc "r1-cmp-if-join" auth
+          "(equal (if flag auth-tag fallback) got)" "<top>: non-ct-compare (equal)")
+      (sc "r1-cmp-match-join" auth
+          "(match (hmac-sha256 k m) ((Ok t0) (equal t0 got)) ((Err _) nil))"
+          "<top>: non-ct-compare (equal)"))))
+
+;; Verify exact-count drift ratchet fails closed on 0 (stale) and 2 (growth) and passes on exact (1).
+(def- drift-ratchet-tests-p () -> bool
+  (let* ((spec (list (ps "test:pin" "bytes-byte" "lib/crypto_wl.aln" "hkdf-sha384-loop" '(bytes-byte i) 1)))
+         (c0 (count-pins-in-src "lib/crypto_wl.aln" "(def- hkdf-sha384-loop (i) 0)" spec (map)))
+         (c1 (count-pins-in-src "lib/crypto_wl.aln" "(def- hkdf-sha384-loop (i) (bytes-byte i))" spec (map)))
+         (c2 (count-pins-in-src "lib/crypto_wl.aln" "(def- hkdf-sha384-loop (i) (cat (bytes-byte i) (bytes-byte i)))" spec (map)))
+         (r0 (check-pin-ratchet spec c0))
+         (r1 (check-pin-ratchet spec c1))
+         (r2 (check-pin-ratchet spec c2)))
+    (and (not (null r0)) (s/starts-with r0 "stale pin ")
+         (null r1)
+         (not (null r2)) (s/starts-with r2 "pin count grew "))))
+
+;; Build a keyed rule-ID set from a list of rule IDs.
+(def- rule-id-set-from-list ((ids (list str)) (m (map str bool))) -> (map str bool)
+  (if (null ids) m (rule-id-set-from-list (cdr ids) (put m (car ids) t))))
+
+;; Verify check-rule-id-coverage fails closed when any single rule ID is omitted from the observed set.
+(def- omitted-rule-gate-test-p () -> bool
+  (let* ((full (rule-id-set-from-list (expected-rule-ids) (map)))
+         (missing (del full "hardcoded-nonce"))
+         (r-ok (check-rule-id-coverage (expected-rule-ids) full))
+         (r-bad (check-rule-id-coverage (expected-rule-ids) missing)))
+    (and (null r-ok) (not (null r-bad)) (s/contains r-bad "hardcoded-nonce"))))
+
+;; Build a synthetic let* chain of n sequential bindings for O(n) scaling verification.
+(def- build-letstar-src ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb ") v0))"))
+    (let* (((s1 !strbuf) (strbuf-push-str! sb "(v"))
+           ((s2 !strbuf) (strbuf-push-str! s1 (str i)))
+           ((s3 !strbuf) (strbuf-push-str! s2 " (fx+ "))
+           ((s4 !strbuf) (strbuf-push-str! s3 (if (fx= i 0) "0" (cat "v" (str (fx- i 1))))))
+           ((s5 !strbuf) (strbuf-push-str! s4 " 1)) ")))
+      (build-letstar-src (fx+ i 1) n s5))))
+
+;; Time scan on (p, src) over 1 warmup + 3 samples, returning (all-nil? . min-ns) for jitter-proof scaling checks.
+(def- min-scan-ns ((p str) (src str)) -> (pair bool i64) !io
+  (let* ((w (scan p src))
+         (t0 (sys-time-ns)) (r1 (scan p src)) (t1 (sys-time-ns))
+         (r2 (scan p src)) (t2 (sys-time-ns))
+         (r3 (scan p src)) (t3 (sys-time-ns))
+         (d1 (fx- t1 t0)) (d2 (fx- t2 t1)) (d3 (fx- t3 t2))
+         (m0 (if (fx< d1 d2) d1 d2))
+         (m1 (if (fx< m0 d3) m0 d3)))
+    (cons (and (null w) (null r1) (null r2) (null r3)) (if (fx< m1 1) 1 m1))))
+
+;; Verify keyed lexical env scales linearly: 4k sequential let* bindings must not exhibit O(n^2) blowup vs 1k.
+(def- linear-scaling-test-p () -> bool !io
+  (let* ((src1k (build-letstar-src 0 1000 (strbuf-push-str! (strbuf-new 24000) "(def- big1 () (let* (")))
+         (src4k (build-letstar-src 0 4000 (strbuf-push-str! (strbuf-new 96000) "(def- big4 () (let* (")))
+         (m1 (min-scan-ns "lib/web/auth.aln" src1k))
+         (m4 (min-scan-ns "lib/web/auth.aln" src4k))
+         (ok (and (car m1) (car m4) (fx< (cdr m4) (fx* (cdr m1) 10)))))
+    (if ok t
+      (progn (print (cat "[FAIL] linear-scaling: d1=" (str (cdr m1)) "ns d4=" (str (cdr m4)) "ns")) nil))))
+
+;; Planted-bug regressions from Round 2 review (Seat 3 M1-M8 + Seat 1 L1-L2).
+(def- v2-round2-cases () -> (list SelfCase)
+  (let ((c "lib/crypto.aln") (auth "lib/web/auth.aln"))
+    (list
+      ;; M1: Local alias of CT mask producer across mixed funcall/apply.
+      (sc "r2-ct-mask-alias-mixed" "lib/crypto_p256.aln"
+          "(def- check-alias (a b c d) (let ((producer ct-zero-mask)) (fxxor (funcall producer a b) (apply producer (list c d)))))"
+          "check-alias: ct-mask-xor-fold (fxxor)")
+      ;; M2: LUT macro exemption bound to exact defmacro form (rejects list/cons quote and plain def).
+      (sc "r2-lut-macro-list-quote-bb" c
+          "(defmacro b64-make-enc12-lut (b) (list 'bytes-byte b))" "bytes-byte-intern")
+      (sc "r2-lut-def-not-macro-bb" c
+          "(def b64-make-enc12-lut (b) (bytes-byte b))" "b64-make-enc12-lut: bytes-byte-intern (bytes-byte)")
+      (sc "r2-lut-macro-cons-quote-bb" c
+          "(defmacro b64-make-enc12-lut (b) (cons 'bytes-byte (list b)))" "bytes-byte-intern")
+      (sc "r2-lut-macro-enc12-unpinned-bb" c
+          "(defmacro b64-make-enc12-lut (b) (bytes-byte b))" "b64-make-enc12-lut: bytes-byte-intern (bytes-byte)")
+      (sc "r2-lut-macro-dec4-ok" c
+          "(defmacro b64-make-dec4-lut (v) (bytes-byte (fxand v 255)))" nil)
+      (sc "r2-lut-macro-wl-rep-ok" "lib/crypto_wl.aln"
+          "(defmacro wl-rep-lit (b) (bytes-byte b))" nil)
+      ;; R4 M2 + L1/L2: plain-quoted LUT forms, ordinary def- with pinned form, and quasiquoted dec4 form.
+      (sc "r4-lut-macro-wl-rep-quote-bb" "lib/crypto_wl.aln"
+          "(defmacro wl-rep-lit (n b) '(bytes-byte b))"
+          "wl-rep-lit: bytes-byte-intern (bytes-byte)")
+      (sc "r4-lut-macro-dec4-quote-bb" c
+          "(defmacro b64-make-dec4-lut (v) '(bytes-byte (fxand v 255)))"
+          "b64-make-dec4-lut: bytes-byte-intern (bytes-byte)")
+      (sc "r4-lut-def-wl-rep-bb" "lib/crypto_wl.aln"
+          "(def- wl-rep-lit (b) (bytes-byte b))"
+          "wl-rep-lit: bytes-byte-intern (bytes-byte)")
+      (sc "r4-lut-macro-dec4-qq-bb" c
+          "(defmacro b64-make-dec4-lut (v) `(bytes-byte (fxand ,v 255)))"
+          "b64-make-dec4-lut: bytes-byte-intern (bytes-byte)")
+      ;; M3: Affine offset base lexical shadowing (positive non-adjacent shadowed i, negative same-binding i).
+      (sc "r2-affine-shadow-letstar-ok" c
+          "(def- f (k i) (let* ((lo (fx+ i 0)) (i (get-dyn)) (hi (fx+ i 1))) (sub k lo hi)))" nil)
+      (sc "r2-affine-shadow-let-ok" c
+          "(def- f (k i) (let ((lo (fx+ i 0))) (let ((i (get-dyn))) (let ((hi (fx+ i 1))) (sub k lo hi)))))" nil)
+      (sc "r2-affine-same-letstar-bad" c
+          "(def- f (k) (let* ((i (get-dyn)) (lo (fx+ i 0)) (hi (fx+ i 1))) (sub k lo hi)))"
+          "f: sub-1byte-intern (sub)")
+      (sc "r2-affine-same-let-bad" c
+          "(def- f (k) (let ((i (get-dyn))) (let ((lo (fx+ i 0)) (hi (fx+ i 1))) (sub k lo hi))))"
+          "f: sub-1byte-intern (sub)")
+      ;; R4 M3: opaque compound bases must not conflate shadowed bindings in let or let*.
+      (sc "r4-affine-opaque-shadow-letstar-ok" c
+          "(def- f (k i) (let* ((lo (fx* i 2)) (i (get-dyn)) (hi (fx+ (fx* i 2) 1))) (sub k lo hi)))" nil)
+      (sc "r4-affine-opaque-shadow-let-ok" c
+          "(def- f (k i) (let ((lo (fx* i 2))) (let ((i (get-dyn))) (let ((hi (fx+ (fx* i 2) 1))) (sub k lo hi)))))" nil)
+      ;; M4: Independent regression for cookie-seal-session, uf-ks-seal-session, and uf-ks-seal.
+      (sc "r2-cookie-seal-session-lit" "lib/other/x.aln"
+          "(cookie-seal-session cfg \"000000000000\" sess now)"
+          "<top>: hardcoded-nonce (cookie-seal-session)")
+      (sc "r4-uf-ks-seal-session-lit" "lib/other/x.aln"
+          "(uf-ks-seal-session br uk cap dom gen ep taint lbl \"000000000000\" aad pt)"
+          "<top>: hardcoded-nonce (uf-ks-seal-session)")
+      (sc "r4-uf-ks-seal-session-dyn-ok" "lib/other/x.aln"
+          "(uf-ks-seal-session br uk cap dom gen ep taint lbl dyn-n aad pt)" nil)
+      (sc "r4-uf-ks-seal-lit" "lib/other/x.aln"
+          "(uf-ks-seal br uk cap dom gen cls ep taint lbl \"000000000000\" aad pt)"
+          "<top>: hardcoded-nonce (uf-ks-seal)")
+      (sc "r4-uf-ks-seal-dyn-ok" "lib/other/x.aln"
+          "(uf-ks-seal br uk cap dom gen cls ep taint lbl dyn-n aad pt)" nil)
+      ;; M5: Implicit sequential bodies discarding jwt-validate-json-object status + final-expr positive control.
+      (sc "r2-jwt-discard-def-body" auth
+          "(def check-tok (buf n) (jwt-validate-json-object buf 0 n 60 t t 1) (res/Ok t))"
+          "check-tok: fail-open-parser (jwt-validate-json-object)")
+      (sc "r2-jwt-discard-let-body" auth
+          "(def check-tok (buf n) (let ((x 1)) (jwt-validate-json-object buf 0 n 60 t t 1) (res/Ok x)))"
+          "check-tok: fail-open-parser (jwt-validate-json-object)")
+      (sc "r2-jwt-discard-when-body" auth
+          "(def check-tok (flag buf n) (when flag (jwt-validate-json-object buf 0 n 60 t t 1) (res/Ok t)))"
+          "check-tok: fail-open-parser (jwt-validate-json-object)")
+      (sc "r2-jwt-discard-cond-body" auth
+          "(def check-tok (flag buf n) (cond (flag (jwt-validate-json-object buf 0 n 60 t t 1) (res/Ok t))))"
+          "check-tok: fail-open-parser (jwt-validate-json-object)")
+      (sc "r2-jwt-discard-match-body" auth
+          "(def check-tok (m buf n) (match m ((Some _) (jwt-validate-json-object buf 0 n 60 t t 1) (res/Ok t))))"
+          "check-tok: fail-open-parser (jwt-validate-json-object)")
+      (sc "r2-jwt-final-expr-ok" auth
+          "(def check-tok (buf n) (let ((x 1)) (jwt-validate-json-object buf 0 n 60 t t 1)))" nil)
+      ;; M6: unwrap-or fallback join + match pattern shadowing of outer tainted auth-tag.
+      (sc "r2-unwrap-or-fallback-taint" auth
+          "(equal (unwrap-or maybe auth-tag) got)" "<top>: non-ct-compare (equal)")
+      (sc "r2-match-shadow-outer-auth-ok" auth
+          "(let ((auth-tag (hmac-sha256 k m))) (match (Some public-val) ((Some auth-tag) (equal auth-tag got))))" nil)
+      (sc "r4-match-quote-pat-no-shadow" auth
+          "(let ((probe auth-tag)) (match public ('probe (equal probe got))))"
+          "<top>: non-ct-compare (equal)")
+      ;; L1: unwrap-concat-list preserves dynamic tail on cons without false-positive hardcoded-nonce.
+      (sc "r2-bytes-concat-cons-dyn-ok" auth
+          "(aes256-gcm-seal k (bytes-concat (cons \"000000\" dyn-tail)) aad pt)" nil)
+      ;; R4 M8a/M8b: scope-aware single-pass JWT status use tracking (ignores quotes, respects shadowing).
+      (sc "r4-jwt-quoted-use-only" auth
+          "(let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) (list 'status))"
+          "<top>: fail-open-parser (jwt-validate-json-object)")
+      (sc "r4-jwt-shadowed-before-read" auth
+          "(let* ((status (jwt-validate-json-object buf 0 n 60 t t 1)) (status 1)) status)"
+          "<top>: fail-open-parser (jwt-validate-json-object)")
+      (sc "r4-jwt-nested-used-ok" auth
+          "(let ((s1 (jwt-validate-json-object buf 0 n 60 t t 1))) (let ((s2 (jwt-validate-json-object buf 0 n 60 t t 1))) (list s1 s2)))"
+          nil)
+      ;; R4 L3: local bindings from fxxor caught in xor-fold-zero-cmp-p.
+      (sc "r4-l3-kw-unwrap-let-fxxor" "lib/crypto_wl.aln"
+          "(def- kw-unwrap-loop (a b) (let ((x (fxxor a 27)) (y (fxxor b 27))) (fx= (fxxor x y) 0)))"
+          "kw-unwrap-loop: ct-mask-xor-fold (fx=)")
+      ;; R4 L4: scan-body wired into mv-let, when-let, let-some, let-result, and let-ok.
+      (sc "r4-l4-when-let-discard-jwt" auth
+          "(def check-tok (opt buf n) (when-let (x opt) (jwt-validate-json-object buf 0 n 60 t t 1) (res/Ok x)))"
+          "check-tok: fail-open-parser (jwt-validate-json-object)")
+      (sc "r4-l4-mv-let-discard-jwt" auth
+          "(def check-tok (buf n) (mv-let (a b) (pair-fn buf) (jwt-validate-json-object buf 0 n 60 t t 1) (res/Ok a)))"
+          "check-tok: fail-open-parser (jwt-validate-json-object)")
+      (sc "r4-l4-let-some-discard-jwt" auth
+          "(def check-tok (opt buf n) (let-some ((x opt)) (jwt-validate-json-object buf 0 n 60 t t 1) (res/Some x)))"
+          "check-tok: fail-open-parser (jwt-validate-json-object)")
+      (sc "r4-l4-let-result-discard-jwt" auth
+          "(def check-tok (r buf n) (let-result ((x r)) (jwt-validate-json-object buf 0 n 60 t t 1) (res/Ok x)))"
+          "check-tok: fail-open-parser (jwt-validate-json-object)")
+      (sc "r4-l4-let-ok-discard-jwt" auth
+          "(def check-tok (r buf n) (let-ok ((x r)) (jwt-validate-json-object buf 0 n 60 t t 1) (res/Ok x)))"
+          "check-tok: fail-open-parser (jwt-validate-json-object)"))))
+
+;; Round 5 regressions (Seat 3 M3/M6/M8a + Seat 2 L3).
+(def- v2-round5-cases () -> (list SelfCase)
+  (let ((c "lib/crypto.aln") (auth "lib/web/auth.aln"))
+    (list
+      ;; M3: compound affine bases preserve lexical binding IDs across let*, lambda, and match.
+      (sc "r5-affine-compound-same-binding" c
+          "(def- f (k i) (let* ((lo (fx* i 2)) (hi (fx+ (fx* i 2) 1))) (sub k lo hi)))"
+          "f: sub-1byte-intern (sub)")
+      (sc "r5-affine-compound-shadow-zero-ok" c
+          "(def- f (k i) (let* ((lo (fx+ (fx* i 2) 0)) (i (get-dyn)) (hi (fx+ (fx* i 2) 1))) (sub k lo hi)))" nil)
+      (sc "r5-affine-lambda-shadow-ok" c
+          "(def- f (k i) (let ((lo (fx* i 2))) ((lambda (i) (sub k lo (fx+ (fx* i 2) 1))) (get-dyn))))" nil)
+      (sc "r5-affine-match-shadow-ok" c
+          "(def- f (k i) (let ((lo (fx* i 2))) (match (get-dyn) ((Some i) (sub k lo (fx+ (fx* i 2) 1))))))" nil)
+      ;; M6: (or p1 p2 ...) patterns propagate scrutinee taint and clean-shadow common binders.
+      (sc "r5-match-or-pat-taint" auth
+          "(match auth-tag ((or (cons probe _) (list probe)) (equal probe got)))"
+          "<top>: non-ct-compare (equal)")
+      (sc "r5-match-or-pat-clean-shadow-ok" auth
+          "(let ((probe auth-tag)) (match public ((or (cons probe _) (list probe)) (equal probe got))))" nil)
+      ;; M8a: case key-datums are unevaluated; quasiquote unquote is evaluated; plain quote never unquotes.
+      (sc "r5-jwt-case-key-not-read" auth
+          "(let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) (case public (status 1) (else 0)))"
+          "<top>: fail-open-parser (jwt-validate-json-object)")
+      (sc "r5-jwt-unquote-read-ok" auth
+          "(let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) `(ok ,status))" nil)
+      (sc "r5-jwt-plain-quote-unquote-not-read" auth
+          "(let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) '(ok (unquote status)))"
+          "<top>: fail-open-parser (jwt-validate-json-object)")
+      ;; Seat 2 L3: quasiquoted exact wl-rep-lit form + used let followed by unused sibling let.
+      (sc "r5-lut-macro-wl-rep-qq-bb" "lib/crypto_wl.aln"
+          "(defmacro wl-rep-lit (b) `(bytes-byte b))"
+          "wl-rep-lit: bytes-byte-intern (bytes-byte)")
+      (sc "r5-jwt-used-then-unused-sibling" auth
+          "(progn (let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) status) (let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) 0))"
+          "<top>: fail-open-parser (jwt-validate-json-object)")
+      ;; R6: nested quasiquote depth, quasiquoted case key unquote, and or-pattern intersection kill test.
+      (sc "r6-jwt-double-qq-single-unquote" auth
+          "(let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) `(ok `(z ,status)))"
+          "<top>: fail-open-parser (jwt-validate-json-object)")
+      (sc "r6-jwt-double-qq-double-unquote-ok" auth
+          "(let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) `(ok `(z ,,status)))" nil)
+      (sc "r6-jwt-qq-case-key-unquote-ok" auth
+          "(let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) `(case public (,status 1) (else 0)))" nil)
+      (sc "r6-match-or-pat-partial-no-shadow" auth
+          "(let ((probe auth-tag)) (match public ((or (A probe) (B probe) (C z)) (equal probe got))))"
+          "<top>: non-ct-compare (equal)")
+      ;; R7: quasiquoted let/match forms evaluate active unquotes instead of binding literal template names.
+      (sc "r7-jwt-qq-let-unquote-ok" auth
+          "(let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) `(let ((status 1)) ,status))" nil)
+      (sc "r7-jwt-qq-match-unquote-ok" auth
+          "(let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) `(match p (,status 1)))" nil)
+      ;; R8: quasiquoted macro templates retain full binding/sequence analysis while staged unquotes read outer JWT status.
+      (sc "r8-macro-let-non-ct-compare" auth
+          "(defmacro m (g) `(let ((probe auth-tag)) (equal probe ,g)))"
+          "m: non-ct-compare (equal)")
+      (sc "r8-macro-let-hardcoded-nonce" auth
+          "(defmacro m (k p) `(let ((n (zero-bytes 12))) (aes256-gcm-seal ,k n \"\" ,p)))"
+          "m: hardcoded-nonce (aes256-gcm-seal)")
+      (sc "r8-macro-let-ct-xor-fold" c
+          "(defmacro m (a b) `(let ((m1 (ct-zero-mask ,a)) (m2 (ct-zero-mask ,b))) (fxxor m1 m2)))"
+          "m: ct-mask-xor-fold (fxxor)")
+      (sc "r8-macro-progn-discard-jwt" auth
+          "(defmacro m (buf n) `(progn (jwt-validate-json-object ,buf 0 ,n 60 t t 1) 0))"
+          "m: fail-open-parser (jwt-validate-json-object)")
+      (sc "r8-macro-when-discard-jwt" auth
+          "(defmacro m (buf n) `(when t (jwt-validate-json-object ,buf 0 ,n 60 t t 1) 0))"
+          "m: fail-open-parser (jwt-validate-json-object)")
+      (sc "r8-macro-let-unused-jwt" auth
+          "(defmacro m (buf n) `(let ((s (jwt-validate-json-object ,buf 0 ,n 60 t t 1))) 0))"
+          "m: fail-open-parser (jwt-validate-json-object)")
+      (sc "r8-macro-let-used-jwt-ok" auth
+          "(defmacro m (buf n) `(let ((s (jwt-validate-json-object ,buf 0 ,n 60 t t 1))) s))" nil)
+      (sc "r8-macro-let-clean-shadow-ok" auth
+          "(let ((probe auth-tag)) `(let ((probe 1)) (equal probe 2)))" nil)
+      (sc "r8-jwt-qq-let-unquoted-not-read" auth
+          "(let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) `(let ((status 1)) status))"
+          "<top>: fail-open-parser (jwt-validate-json-object)")
+      ;; R9: per-stage JWT tag stack preserves outer JWT status when template rebinds same name to another JWT call.
+      (sc "r9-jwt-qq-same-name-both-used-ok" auth
+          "(let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) `(let ((status (jwt-validate-json-object b2 0 n2 60 t t 1))) (list status ,status)))" nil)
+      (sc "r9-jwt-qq-same-name-outer-unused" auth
+          "(let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) `(let ((status (jwt-validate-json-object b2 0 n2 60 t t 1))) status))"
+          "<top>: fail-open-parser (jwt-validate-json-object)")
+      (sc "r9-jwt-qq-same-name-inner-unused" auth
+          "(let ((status (jwt-validate-json-object buf 0 n 60 t t 1))) `(let ((status (jwt-validate-json-object b2 0 n2 60 t t 1))) ,status))"
+          "<quote>: fail-open-parser (jwt-validate-json-object)"))))
+
+;; Explicit independent v2 case-count ratchet (must NOT derive from (len cases)).
+(def- expected-v2-case-count () -> i64 301)
+
+;; Verify quasiquote depth overflow fails closed by setting sticky plain-quote bit (never saturates to 0).
+(def- ctx-qq-overflow-test-p () -> bool
+  (let* ((at-max (fxshl 1048575 2))
+         (over (ctx-qq-inc at-max))
+         (after-dec (ctx-qq-dec over)))
+    (and (fx= (ctx-qq-depth at-max) 1048575)
+         (not (ctx-quote-p at-max))
+         (ctx-quote-p over)
+         (ctx-quoted-p over)
+         (ctx-quoted-p after-dec)
+         (fx= after-dec over))))
+
+;; Build a synthetic let* with n used jwt-validate-json-object bindings for O(n) scaling verification.
+(def- build-jwt-letstar-src ((i i64) (n i64) (sb !strbuf) (uses !strbuf)) -> str
+  (if (fx>= i n)
+    (let* (((s1 !strbuf) (strbuf-push-str! sb ") (list "))
+           ((s2 !strbuf) (strbuf-push-str! s1 (strbuf-to-str uses)))
+           ((s3 !strbuf) (strbuf-push-str! s2 ")))")))
+      (strbuf-to-str s3))
+    (let* ((vn (cat "j" (str i)))
+           ((s1 !strbuf) (strbuf-push-str! sb "("))
+           ((s2 !strbuf) (strbuf-push-str! s1 vn))
+           ((s3 !strbuf) (strbuf-push-str! s2 " (jwt-validate-json-object buf 0 n 60 t t 1)) "))
+           ((u1 !strbuf) (strbuf-push-str! uses vn))
+           ((u2 !strbuf) (strbuf-push-str! u1 " ")))
+      (build-jwt-letstar-src (fx+ i 1) n s3 u2))))
+
+;; Verify JWT status binding use-indexing scales linearly: 2000 used bindings must be < 10x of 500.
+(def- jwt-linear-scaling-test-p () -> bool !io
+  (let* ((src500 (build-jwt-letstar-src 0 500
+                   (strbuf-push-str! (strbuf-new 32000) "(def- bigj1 (buf n) (let* (") (strbuf-new 4000)))
+         (src2k (build-jwt-letstar-src 0 2000
+                  (strbuf-push-str! (strbuf-new 128000) "(def- bigj4 (buf n) (let* (") (strbuf-new 16000)))
+         (m1 (min-scan-ns "lib/web/auth.aln" src500))
+         (m4 (min-scan-ns "lib/web/auth.aln" src2k))
+         (ok (and (car m1) (car m4) (fx< (cdr m4) (fx* (cdr m1) 10)))))
+    (if ok t
+      (progn (print (cat "[FAIL] jwt-linear-scaling: d1=" (str (cdr m1)) "ns d4=" (str (cdr m4)) "ns")) nil))))
+
+;; Build n nested let bindings of jwt-validate-json-object all read at the innermost body (O(n) test).
+(def- build-nested-jwt-src ((i i64) (n i64) (sb !strbuf) (uses !strbuf) (close !strbuf)) -> str
+  (if (fx>= i n)
+    (let* (((s1 !strbuf) (strbuf-push-str! sb "(list "))
+           ((s2 !strbuf) (strbuf-push-str! s1 (strbuf-to-str uses)))
+           ((s3 !strbuf) (strbuf-push-str! s2 ")"))
+           ((s4 !strbuf) (strbuf-push-str! s3 (strbuf-to-str close)))
+           ((s5 !strbuf) (strbuf-push-str! s4 ")")))
+      (strbuf-to-str s5))
+    (let* ((vn (cat "j" (str i)))
+           ((s1 !strbuf) (strbuf-push-str! sb "(let (("))
+           ((s2 !strbuf) (strbuf-push-str! s1 vn))
+           ((s3 !strbuf) (strbuf-push-str! s2 " (jwt-validate-json-object buf 0 n 60 t t 1))) "))
+           ((u1 !strbuf) (strbuf-push-str! uses vn))
+           ((u2 !strbuf) (strbuf-push-str! u1 " "))
+           ((c1 !strbuf) (strbuf-push-str! close ")")))
+      (build-nested-jwt-src (fx+ i 1) n s3 u2 c1))))
+
+;; Verify deeply nested JWT let bindings scale linearly: 400 nested lets must be < 8x of 100.
+(def- jwt-nested-linear-scaling-test-p () -> bool !io
+  (let* ((src100 (build-nested-jwt-src 0 100
+                   (strbuf-push-str! (strbuf-new 12000) "(def- nest100 (buf n) ") (strbuf-new 1000) (strbuf-new 200)))
+         (src400 (build-nested-jwt-src 0 400
+                   (strbuf-push-str! (strbuf-new 48000) "(def- nest400 (buf n) ") (strbuf-new 4000) (strbuf-new 600)))
+         (m1 (min-scan-ns "lib/web/auth.aln" src100))
+         (m4 (min-scan-ns "lib/web/auth.aln" src400))
+         (ok (and (car m1) (car m4) (fx< (cdr m4) (fx* (cdr m1) 8)))))
+    (if ok t
+      (progn (print (cat "[FAIL] jwt-nested-linear-scaling: d1=" (str (cdr m1)) "ns d4=" (str (cdr m4)) "ns")) nil))))
+
+;; Run the complete mandatory self-test suite (legacy + all 18-rule v2 negative/positive + programmatic + scaling).
+(def- run-all-self-tests () -> (pair bool i64) !io
+  (let* ((cases (append (v2-ct-xor-cases)
+                  (append (v2-intern-cases)
+                    (append (v2-nonce-failopen-cmp-cases)
+                      (append (v2-existing-rule-mutants)
+                        (append (v2-round1-planted-a)
+                          (append (v2-round1-planted-b)
+                            (append (v2-round2-cases)
+                              (append (v2-round5-cases)
+                                (append (make-seal-cases (aead-seal-ops-idx2) 2 nil)
+                                  (append (make-seal-cases (aead-seal-ops-idx3) 3 nil)
+                                    (append (make-seal-cases (aead-seal-ops-idx4) 4 nil)
+                                      (append (make-seal-cases (aead-seal-ops-idx5) 5 nil)
+                                        (append (make-seal-cases (aead-seal-ops-idx6) 6 nil)
+                                          (append (make-seal-cases (aead-seal-ops-idx8) 8 nil)
+                                            (append (make-seal-cases (aead-seal-ops-idx9) 9 nil)
+                                              (append (make-seal-cases (aead-seal-ops-idx10) 10 nil)
+                                                (make-cmp-cases (non-ct-cmp-ops) nil))))))))))))))))))
+         (want-cnt (expected-v2-case-count))
+         (res (run-cases cases 0 (map)))
+         (ok (car res))
+         (got-cnt (car (cdr res)))
+         (seen (cdr (cdr res)))
+         (cov-err (if ok (check-rule-id-coverage (expected-rule-ids) seen) nil))
+         (dr-ok (drift-ratchet-tests-p))
+         (om-ok (omitted-rule-gate-test-p))
+         (ov-ok (ctx-qq-overflow-test-p))
+         (sc-ok (and (linear-scaling-test-p) (jwt-linear-scaling-test-p) (jwt-nested-linear-scaling-test-p)))
+         (leg-ok (and (ct-tests-p) (self-tests-p) (pinned-tls-tests-p) (flac-frame-tests-p))))
+    (cond
+      ((not ok) (cons nil got-cnt))
+      ((not (null cov-err)) (print (cat "[FAIL] rule-coverage: " cov-err)) (cons nil got-cnt))
+      ((not (fx= got-cnt want-cnt))
+       (print (cat "[FAIL] self-test count mismatch: expected " (str want-cnt) ", got " (str got-cnt)))
+       (cons nil got-cnt))
+      ((not dr-ok) (print "[FAIL] drift-ratchet self-test") (cons nil got-cnt))
+      ((not om-ok) (print "[FAIL] omitted-rule-gate self-test") (cons nil got-cnt))
+      ((not ov-ok) (print "[FAIL] ctx-qq-overflow self-test") (cons nil got-cnt))
+      ((not sc-ok) (print "[FAIL] linear-scaling self-test") (cons nil got-cnt))
+      ((not leg-ok) (print "[FAIL] legacy footgun rule self-tests") (cons nil got-cnt))
+      (t (cons t got-cnt)))))
+
+;; Negative and positive self-tests for Rule 1: fxxor mask-fold footgun (ct-tag16-eq, sign-finish, ct-zero-mask).
+(def- v2-ct-xor-cases () -> (list SelfCase)
+  (let ((c "lib/crypto.aln") (p256 "lib/crypto_p256.aln"))
+    (list
+      ;; Negative cases: synthetic vulnerable code MUST fire ct-mask-xor-fold.
+      (sc "ct-xor-tag16-d0-d1" c
+          "(def- ct-tag16-eq (a b) (let ((d0 (fxxor (bytes-u32-at a 0) (bytes-u32-at b 0))) (d1 (fxxor (bytes-u32-at a 4) (bytes-u32-at b 4)))) (fx= (fxxor d0 d1) 0)))"
+          "ct-tag16-eq: ct-mask-xor-fold (fxxor)")
+      (sc "ct-xor-tag16-arb-names" c
+          "(def- ct-tag16-eq (a b) (let* ((x (fxxor (bytes-u32-at a 0) (bytes-u32-at b 0))) (y (fxxor (bytes-u32-at a 4) (bytes-u32-at b 4)))) (fx= (fxxor x y) 0)))"
+          "ct-tag16-eq: ct-mask-xor-fold (fxxor)")
+      (sc "ct-xor-nested-fxxor" c
+          "(def- ct-tag16-eq (a b) (fx= (fxxor (fxxor (bytes-u32-at a 0) (bytes-u32-at b 0)) (fxxor (bytes-u32-at a 4) (bytes-u32-at b 4))) 0))"
+          "ct-tag16-eq: ct-mask-xor-fold (fxxor)")
+      (sc "ct-xor-eq-loop-diff" c
+          "(def- ct-eq-loop (a b i n diff) (if (fx>= i n) (fx= diff 0) (ct-eq-loop a b (fx+ i 1) n (fxxor diff (fxxor (byte a i) (byte b i))))))"
+          "ct-eq-loop: ct-mask-xor-fold (fxxor)")
+      (sc "ct-xor-sign-finish-let" p256
+          "(def- sign-finish (r0 r1 r2 r3 r4 s0 s1 s2 s3 s4) (let ((rz (ct-zero-mask r0 r1 r2 r3 r4)) (sz (ct-zero-mask s0 s1 s2 s3 s4))) (if (fx= (fxxor rz sz) -1) nil (cons r0 s0))))"
+          "sign-finish: ct-mask-xor-fold (fxxor)")
+      (sc "ct-xor-sign-finish-inline" p256
+          "(def- sign-finish (r0 r1 r2 r3 r4 s0 s1 s2 s3 s4) (if (fx= (fxxor (ct-zero-mask r0 r1 r2 r3 r4) (ct-zero-mask s0 s1 s2 s3 s4)) -1) nil (cons r0 s0)))"
+          "sign-finish: ct-mask-xor-fold (fxxor)")
+      (sc "ct-xor-sign-finish-masked" p256
+          "(def- sign-finish (r0 r1 r2 r3 r4 s0 s1 s2 s3 s4) (let* ((rz (fxand (ct-zero-mask r0 r1 r2 r3 r4) 1)) (sz (fxand (ct-zero-mask s0 s1 s2 s3 s4) 1))) (if (fx= (fxxor rz sz) 1) nil (cons r0 s0))))"
+          "sign-finish: ct-mask-xor-fold (fxxor)")
+      (sc "ct-xor-zero-mask-limbs" p256
+          "(def- ct-zero-mask (a0 a1 a2 a3 a4) (fx- (borrow52 (fx- 0 (fxxor a0 (fxxor a1 (fxxor a2 (fxxor a3 a4)))))) 1))"
+          "ct-zero-mask: ct-mask-xor-fold (fxxor)")
+      (sc "ct-xor-zero-mask-pair" p256
+          "(def- ct-zero-mask (a0 a1) (fx- (borrow52 (fx- 0 (fxxor a0 a1))) 1))"
+          "ct-zero-mask: ct-mask-xor-fold (fxxor)")
+      (sc "ct-xor-non-ct-fn-two-masks" p256
+          "(def- check-both (a b c d) (let ((m0 (ct-diff-mask a b)) (m1 (ct-diff-mask c d))) (fx= (fxxor m0 m1) 0)))"
+          "check-both: ct-mask-xor-fold (fxxor)")
+      (sc "ct-xor-funcall" c
+          "(def- ct-tag16-eq (a b) (let ((d0 (fxxor (byte a 0) (byte b 0))) (d1 (fxxor (byte a 1) (byte b 1)))) (fx= (funcall fxxor d0 d1) 0)))"
+          "ct-tag16-eq: ct-mask-xor-fold (funcall)")
+      (sc "ct-xor-apply" c
+          "(def- ct-tag16-eq (a b) (let ((d0 (fxxor (byte a 0) (byte b 0))) (d1 (fxxor (byte a 1) (byte b 1)))) (fx= (apply fxxor (list d0 d1)) 0)))"
+          "ct-tag16-eq: ct-mask-xor-fold (apply)")
+      ;; Positive cases: valid fxor folds, bitwise NOT, and single word XOR MUST pass.
+      (sc "ct-xor-ok-tag16-fxor" c
+          "(def- ct-tag16-eq (a b) (let ((d0 (fxxor (bytes-u32-at a 0) (bytes-u32-at b 0))) (d1 (fxxor (bytes-u32-at a 4) (bytes-u32-at b 4)))) (fx= (fxor d0 d1) 0)))"
+          nil)
+      (sc "ct-xor-ok-eq-loop" c
+          "(def- ct-eq-loop (a b i n diff) (if (fx>= i n) (fx= diff 0) (ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))"
+          nil)
+      (sc "ct-xor-ok-sign-finish" p256
+          "(def- sign-finish (r0 r1 r2 r3 r4 s0 s1 s2 s3 s4) (let ((rz (ct-zero-mask r0 r1 r2 r3 r4)) (sz (ct-zero-mask s0 s1 s2 s3 s4))) (if (fx= (fxor rz sz) -1) nil (cons r0 s0))))"
+          nil)
+      (sc "ct-xor-ok-zero-mask" p256
+          "(def- ct-zero-mask (a0 a1 a2 a3 a4) (fx- (borrow52 (fx- 0 (fxor a0 (fxor a1 (fxor a2 (fxor a3 a4)))))) 1))"
+          nil)
+      (sc "ct-xor-ok-bitwise-not" p256
+          "(def- ct-eq-mask (a b) (fxxor -1 (fxshr (fx- (fxxor a b) 1) 16)))"
+          nil)
+      (sc "ct-xor-ok-ct-sel" p256
+          "(def- ct-sel (mask a b) (fxxor a (fxand mask (fxxor a b))))"
+          nil))))
+
+;; Negative and positive self-tests for Rule 2: bytes-byte and 1-byte sub intern-table side channels.
+(def- v2-intern-cases () -> (list SelfCase)
+  (let ((c "lib/crypto.aln") (p256 "lib/crypto_p256.aln") (auth "lib/web/auth.aln"))
+    (list
+      ;; Negative cases: dynamic bytes-byte and 1-byte sub MUST fire.
+      (sc "intern-bytes-byte-p256" p256
+          "(def- leak-byte (b) (bytes-byte b))"
+          "leak-byte: bytes-byte-intern (bytes-byte)")
+      (sc "intern-bytes-byte-ed-new" c
+          "(def- ed-expand-seed (h) (let ((b1 (byte h 1))) (bytes-byte b1)))"
+          "ed-expand-seed: bytes-byte-intern (bytes-byte)")
+      (sc "intern-bytes-byte-web-secret" auth
+          "(def- leak-priv (priv) (bytes-byte (fxand (byte priv 0) 248)))"
+          "leak-priv: bytes-byte-intern (bytes-byte)")
+      (sc "intern-bytes-byte-funcall" "lib/crypto_safe.aln"
+          "(def- leak-fc (b) (funcall bytes-byte b))"
+          "leak-fc: bytes-byte-intern (funcall)")
+      (sc "intern-bytes-byte-apply" "lib/crypto_mlkem.aln"
+          "(def- leak-ap (b) (apply bytes-byte (list b)))"
+          "leak-ap: bytes-byte-intern (apply)")
+      (sc "intern-sub-1byte-fxplus" c
+          "(def- leak-sub (key pos) (sub key pos (fx+ pos 1)))"
+          "leak-sub: sub-1byte-intern (sub)")
+      (sc "intern-sub-1byte-lit" p256
+          "(def- leak-sub0 (scalar) (sub scalar 0 1))"
+          "leak-sub0: sub-1byte-intern (sub)")
+      (sc "intern-sub-1byte-shifted" "lib/crypto_mldsa.aln"
+          "(def- leak-sub2 (s i) (sub s (fx+ i 1) (fx+ i 2)))"
+          "leak-sub2: sub-1byte-intern (sub)")
+      (sc "intern-sub-1byte-fxminus" "lib/crypto_mlkem.aln"
+          "(def- leak-sub3 (s n) (sub s (fx- n 1) n))"
+          "leak-sub3: sub-1byte-intern (sub)")
+      (sc "intern-sub-1byte-web-secret" auth
+          "(def- leak-sub-w (secret pos) (sub secret pos (+ pos 1)))"
+          "leak-sub-w: sub-1byte-intern (sub)")
+      (sc "intern-sub-1byte-apply" "lib/crypto_safe.aln"
+          "(def- leak-sub-ap (key) (apply sub (list key 0 1)))"
+          "leak-sub-ap: sub-1byte-intern (apply)")
+      ;; Positive cases: constant literal bytes-byte, compile-time defmacro, multi-byte sub, non-secret web sub.
+      (sc "intern-ok-const-lit" c "(def- pad (m) (cat m (bytes-byte 128) (bytes-byte 0)))" nil)
+      (sc "intern-ok-defmacro-lut" c "(defmacro b64-make-enc12-lut (a j) (sub a j (fx+ j 1)))" nil)
+      (sc "intern-ok-multibyte-sub" c "(def- split-key (key pos) (cat (sub key 0 32) (sub key pos (fx+ pos 4))))" nil)
+      (sc "intern-ok-hkdf-counter" "lib/crypto_wl.aln" "(def- hkdf-sha384-loop (i) (bytes-byte i))" nil)
+      (sc "intern-ok-web-nonsecret" "lib/web/html_escape.aln" "(def- esc (s i) (sub s i (fx+ i 1)))" nil))))
+
+;; Negative and positive self-tests for Rule 3: expanded non-CT equality, hardcoded nonces, fail-open flags.
+(def- v2-nonce-failopen-cmp-cases () -> (list SelfCase)
+  (let ((auth "lib/web/auth.aln") (c "lib/crypto.aln"))
+    (list
+      ;; Expanded non-CT comparators and MAC/tag/digest/signature variable names.
+      (sc "cmp-string-eq-q" auth "(string=? auth-tag got)" "<top>: non-ct-compare (string=?)")
+      (sc "cmp-bytes-eq-q" auth "(bytes=? gcm-tag got)" "<top>: non-ct-compare (bytes=?)")
+      (sc "cmp-se-q" auth "(se? mac-tag got)" "<top>: non-ct-compare (se?)")
+      (sc "cmp-expected-digest" auth "(equal expected-digest got)" "<top>: non-ct-compare (equal)")
+      (sc "cmp-expected-sig" auth "(string=? expected-sig got)" "<top>: non-ct-compare (string=?)")
+      (sc "cmp-poly1305-mac" c "(equal (poly1305-mac key msg) got)" "<top>: non-ct-compare (equal)")
+      (sc "cmp-blake3-mac" c "(equal (blake3-mac key msg) got)" "<top>: non-ct-compare (equal)")
+      ;; Hardcoded / zero nonces and IVs.
+      (sc "nonce-lit-gcm" auth "(aes256-gcm-seal key \"000000000000\" aad pt)" "<top>: hardcoded-nonce (aes256-gcm-seal)")
+      (sc "nonce-zero-chacha" auth "(chacha20-poly1305-seal key (zero-bytes 12) aad pt)" "<top>: hardcoded-nonce (chacha20-poly1305-seal)")
+      (sc "nonce-alias-let" auth "(let ((n \"123456789012\")) (aes256-gcm-seal key n aad pt))" "<top>: hardcoded-nonce (aes256-gcm-seal)")
+      (sc "nonce-var-bind-lit" auth "(def- enc (k pt) (let ((nonce \"000000000000\")) (do-seal k nonce pt)))" "enc: hardcoded-nonce (nonce)")
+      (sc "nonce-var-bind-zero" auth "(def- enc (k pt) (let ((iv (zero-bytes 12))) (do-seal k iv pt)))" "enc: hardcoded-nonce (iv)")
+      (sc "nonce-cat-const" auth "(aes256-gcm-seal key (cat (bytes-byte 0) (zero-bytes 11)) aad pt)" "<top>: hardcoded-nonce (aes256-gcm-seal)")
+      (sc "nonce-slot-3rd-arg" auth "(secret-slot-aead-seal 2 sl (zero-bytes 12) aad pt)" "<top>: hardcoded-nonce (secret-slot-aead-seal)")
+      (sc "nonce-seal-into-3rd" c "(aes256-gcm-key-seal-into k dst \"000000000000\" aad pt)" "<top>: hardcoded-nonce (aes256-gcm-key-seal-into)")
+      (sc "nonce-apply" auth "(apply aes256-gcm-seal (list key \"000000000000\" aad pt))" "<top>: hardcoded-nonce (apply)")
+      (sc "nonce-ok-csprng" auth "(let ((n (sys-random-bytes 12))) (aes256-gcm-seal key n aad pt))" nil)
+      (sc "nonce-ok-shadowed" auth "(let ((n (zero-bytes 12))) (let ((n (sys-random-bytes 12))) (aes256-gcm-seal key n aad pt)))" nil)
+      (sc "nonce-ok-pinned-expand" "lib/web/mw.aln" "(def entropy-expand-chacha20 (seed32 zeroes) (crypto/chacha20-poly1305-seal seed32 \"000000000000\" \"\" zeroes))" nil)
+      (sc "nonce-bad-unpinned-expand" "lib/web/mw.aln" "(def other-fn (seed32 zeroes) (crypto/chacha20-poly1305-seal seed32 \"000000000000\" \"\" zeroes))" "other-fn: hardcoded-nonce (chacha20-poly1305-seal)")
+      ;; Fail-open parser / verifier flags.
+      (sc "failopen-crl-no-nextupd" auth "(make-crlverifyopts now nil 2048 nil nil)" "<top>: fail-open-parser (make-crlverifyopts)")
+      (sc "failopen-crl-weak-rsa" auth "(make-crlverifyopts now t 1024 nil nil)" "<top>: fail-open-parser (make-crlverifyopts)")
+      (sc "failopen-crl-delta" auth "(make-crlverifyopts now t 2048 nil t)" "<top>: fail-open-parser (make-crlverifyopts)")
+      (sc "failopen-crllim-rsa" auth "(make-crllimits 4194304 8388608 65536 64 64 1024)" "<top>: fail-open-parser (make-crllimits)")
+      (sc "failopen-x509-weak-rsa" auth "(make-verifyopts now nil nil nil 10 512 nil)" "<top>: fail-open-parser (make-verifyopts)")
+      (sc "failopen-x509-setter-rsa" auth "(verifyopts-with-min-rsa-bits opts 512)" "<top>: fail-open-parser (verifyopts-with-min-rsa-bits)")
+      (sc "failopen-oidc-http" auth "(make-oidcprovidercfg \"https://id.example\" t)" "<top>: fail-open-parser (make-oidcprovidercfg)")
+      (sc "failopen-jwt-zero-now" auth "(make-jwtverifyopts 0 0 nil nil nil nil 8192)" "<top>: fail-open-parser (make-jwtverifyopts)")
+      (sc "failopen-jwt-huge-leeway" auth "(make-jwtverifyopts now 3600 nil nil nil nil 8192)" "<top>: fail-open-parser (make-jwtverifyopts)")
+      (sc "failopen-jwtc-nocrit" auth "(jwt-validate-json-object buf 0 n 60 t nil 1)" "<top>: fail-open-parser (jwt-validate-json-object)")
+      (sc "failopen-jwtc-zero-mask" auth "(jwt-validate-json-object buf 0 n 60 t t 0)" "<top>: fail-open-parser (jwt-validate-json-object)")
+      (sc "failopen-pem-prose" auth "(pemlimits-with-allow-prose lim t)" "<top>: fail-open-parser (pemlimits-with-allow-prose)")
+      (sc "failopen-pem-nostrict" auth "(pemlimits-with-strict-line-len lim nil)" "<top>: fail-open-parser (pemlimits-with-strict-line-len)")
+      (sc "failopen-flag-sym" auth "(get-or opts 'skip-signature-verify nil)" "fail-open-parser")
+      (sc "failopen-flag-str" auth "(put cfg \"ignore-expiry\" \"true\")" "fail-open-parser")
+      (sc "failopen-ok-strict-opts" auth "(progn (make-crlverifyopts now t 2048 nil nil) (make-verifyopts now nil nil nil 10 2048 nil) (make-oidcprovidercfg \"https://id.example\" nil) (make-jwtverifyopts now 30 nil nil nil nil 8192) (pemlimits-with-strict-line-len lim t) (jwt-validate-json-object buf 0 n 60 t t 1))" nil))))
+
+;; Mandatory negative mutant checks covering all 13 pre-existing rule IDs (18 total rules with v2).
+(def- v2-existing-rule-mutants () -> (list SelfCase)
+  (let ((auth "lib/web/auth.aln") (tls "lib/acr_tls.aln"))
+    (list
+      (sc "rule-non-ct-compare" auth "(equal hmac-tag got)" "<top>: non-ct-compare (equal)")
+      (sc "rule-uuid-rng" auth "(read-file \"/proc/sys/kernel/random/uuid\")" "uuid-rng")
+      (sc "rule-clock-rng" auth "(def- new-key () (sys-time-ns))" "new-key: clock-rng")
+      (sc "rule-weak-prng" auth "(xorshift64 seed)" "weak-prng")
+      (sc "rule-unsigned-alg" auth "(equal alg \"none\")" "unsigned-alg")
+      (sc "rule-legacy-alg" auth "(bytes-sha1 msg)" "<top>: legacy-alg (bytes-sha1)")
+      (sc "rule-tls-version" tls "(set-ver \"TLSv1.0\")" "tls-version")
+      (sc "rule-tls-default" tls "(put opts 'insecure-skip-verify \"true\")" "tls-default")
+      (sc "rule-tls-insecure-call" auth "(acr-tls-connect-insecure host port)" "tls-insecure-call")
+      (sc "rule-sha1-default" "lib/x509_verify.aln" "(make-verifyopts now nil nil nil 10 2048 t)" "<top>: sha1-default (make-verifyopts)")
+      (sc "rule-pure-module-effect" "lib/crypto_hash.aln" "(def f () !io (print \"x\"))" "pure-module-effect")
+      (sc "rule-slhdsa-internal-import" auth "(import crypto_slhdsa_internal :as x)" "slhdsa-internal-import")
+      (sc "rule-reader-error" auth "(def broken (" "reader-error"))))
+
 ;; Enumerate every shipped library source, with NUL separators for unambiguous filenames.
-(def- run-audit ((caps bool)) -> i64 (!io !exec !fs !fs-ro !try)
+(def- run-audit ((caps bool) (st-count i64)) -> i64 (!io !exec !fs !fs-ro !try)
   (let ((find-bin (sh/sys-which "find")))
     (if (null find-bin) (progn (print "[SKIP] crypto source audit: find not found") 1)
       (let ((r (sh/exec-cmd (list find-bin "lib" "-type" "f" "-name" "*.aln" "-print0") nil)))
         (if (not (fx= (at r 0) 0)) (progn (print (cat "[FAIL] source enumeration: " (at r 2))) 1)
           (let ((files (s/split-char (at r 1) 0)))
-            (cond
-              ((not (member "lib/crypto.aln" files)) (progn (print "[FAIL] run from the repository root") 1))
-              ((fx> (scan-files files 0) 0) 1)
-              (t (print "[PASS] crypto footgun source audit and rule self-tests")
-                 (if caps (check-caps files) 0)))))))))
+            (if (not (member "lib/crypto.aln" files))
+              (progn (print "[FAIL] run from the repository root") 1)
+              (let* ((specs (all-pin-specs))
+                     (sr (scan-files files 0 specs (map)))
+                     (drift (check-pin-ratchet specs (cdr sr))))
+                (cond
+                  ((fx> (car sr) 0) 1)
+                  ((not (null drift)) (print (cat "[FAIL] drift-ratchet: " drift)) 1)
+                  (t (print (cat "[PASS] crypto footgun source audit and rule self-tests ("
+                                 (str st-count) "/" (str st-count) " v2 cases + legacy suite, 18 rules)"))
+                     (if caps (check-caps files) 0)))))))))))
 
 ;; Return a nonzero status for syntax, discovery, rule regression, or compiler failure.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (let ((args (cdr (sys-argv))))
     (cond
-      ((not (or (null args) (equal args '("--caps")) (equal args '("--source-only"))))
-       (print "usage: crypto_footgun_audit.aln [--caps | --source-only]") 2)
-      ((not (and (ct-tests-p) (self-tests-p) (pinned-tls-tests-p) (flac-frame-tests-p)))
-       (print "[FAIL] crypto comparison or footgun rule self-tests") 1)
-      (t (run-audit (equal args '("--caps")))))))
+      ((not (or (null args) (equal args '("--caps")) (equal args '("--source-only")) (equal args '("--self-test"))))
+       (print "usage: crypto_footgun_audit.aln [--caps | --source-only | --self-test]") 2)
+      (t (let ((sr (run-all-self-tests)))
+           (cond
+             ((not (car sr)) 1)
+             ((equal args '("--self-test"))
+              (print (cat "[PASS] crypto footgun self-tests (" (str (cdr sr)) "/" (str (cdr sr))
+                          " v2 cases + legacy suite, 18 rules)")) 0)
+             (t (run-audit (equal args '("--caps")) (cdr sr)))))))))
