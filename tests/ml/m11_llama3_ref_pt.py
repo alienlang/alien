@@ -11,7 +11,7 @@ Modes:
      ffn=2816, vocab=1024, theta=500000, eps=1e-5) for 10 autoregressive steps from token 1 and
      writes step, sampled token, and all 1024 BF16-rounded logits per line.
 The trace comparator (identical tokens, max |logit diff| < 5e-3) lives in Pure Alien in
-tests/ml/m11_llama3_70b_tp4_test.aln; only the genuine PyTorch oracles stay here.
+m11_llama3_70b_tp4_test.aln; only the genuine PyTorch oracles stay here.
 
 All matmuls run in f32 (TF32 disabled).
 """

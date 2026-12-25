@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyTorch 2.17 numerical reference for tests/ml/m11_llama3_qlora_test.aln.
+"""PyTorch 2.17 numerical reference for m11_llama3_qlora_test.aln.
 
 Modes:
   prepare <dir>   Generates a deterministic 2-layer Llama-3.1 QLoRA fixture (BF16 base + W4
