@@ -3353,7 +3353,7 @@
                   nil nil tally)))
         (if (sh/file-p bin)
           (run-marker-check repo-dir "datalog_hostile 10,000 mutants aarch64 -O2 (qemu-aarch64)"
-            (list qemu bin "--call" "main" "--" "10000") nil "DATALOG_HOSTILE_OK ALL_TESTS_PASSED" t1)
+            (list qemu bin "--call" "main-emulated" "--" "10000") nil "DATALOG_HOSTILE_OK ALL_TESTS_PASSED" t1)
           t1)))))
 
 ;; Runs a compiled wasm32-wasip1 module under Bun or reports why it cannot run.

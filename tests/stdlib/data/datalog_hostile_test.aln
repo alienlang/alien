@@ -56,14 +56,19 @@
              (v (parse-uint-at a 0 (len a) 0)))
         (if (fx> v 0) v 60000)))))
 
-;; Runs a thunk under xa-try, asserting zero raises, true result, and wall time <= max-ms.
-(def- timed-safe? ((f (fn () bool)) (max-ms i64)) -> bool (!io !try)
+;; Runs a thunk under xa-try, asserting zero raises, true result, and wall time <= slow * max-ms.
+;; A miss prints value and time apart, so an exhausted time budget never reads as a wrong result.
+(def- timed-safe? ((slow i64) (f (fn () bool)) (max-ms i64)) -> bool (!io !try)
   (let* ((t0 (sys-time-ns))
          (tr (xa-try f))
-         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
-    (and (eq (vec-ref tr 0) 'ok)
-         (equal (vec-ref tr 1) t)
-         (fx<= dt-ms max-ms))))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (budget (fx* slow max-ms))
+         (value-ok (and (eq (vec-ref tr 0) 'ok) (equal (vec-ref tr 1) t))))
+    (if (and value-ok (fx<= dt-ms budget))
+      t
+      (progn
+        (print (cat "timed-safe? miss: value=" (if value-ok "ok" "WRONG") " ms=" (str dt-ms) " budget_ms=" (str budget)))
+        nil))))
 
 ;; Crafted hostile generators (bombs, deep chains, cycles, huge DAGs)
 
@@ -107,13 +112,13 @@
     (build-cyc-subst (fx+ i 1) n (u/subst-bind s i (u/t-var (fxmod (fx+ i 1) n))))))
 
 ;; Runs all 11 crafted hostile tests under xa-try with strict time bounds.
-(def- run-crafted-hostile () -> bool (!io !try)
+(def- run-crafted-hostile ((slow i64)) -> bool (!io !try)
   (let* ((a1000 (build-a-facts 0 1000 (strbuf-new 8192)))
          (a500 (build-a-facts 0 500 (strbuf-new 4096)))
          (lim (dl/default-datalog-limits))
          (ulim (u/default-unify-limits))
          ;; H1: 1-billion-tuple Cartesian product caught immediately by max-tuples=1500
-         (h1 (timed-safe?
+         (h1 (timed-safe? slow
                (lambda () -> bool
                  (match (dl/dl-eval-src-limits (cat a1000 "p(X, Y, Z) :- a(X), a(Y), a(Z).")
                           (dl/dataloglimits-with-max-tuples lim 1500))
@@ -121,7 +126,7 @@
                    (_ nil)))
                200))
          ;; H2: 125M-step non-inserting join bomb caught immediately by max-join-steps=20000
-         (h2 (timed-safe?
+         (h2 (timed-safe? slow
                (lambda () -> bool
                  (match (dl/dl-eval-src-limits (cat a500 "p(1) :- a(X), a(Y), a(Z).")
                           (dl/dataloglimits-with-max-join-steps lim 20000))
@@ -130,7 +135,7 @@
                200))
          ;; H3: 500-predicate negation ring rejected iteratively without stack overflow
          (ring500 (build-neg-ring 0 499 (strbuf-new 16384)))
-         (h3 (timed-safe?
+         (h3 (timed-safe? slow
                (lambda () -> bool
                  (match (dl/dl-eval-src ring500)
                    ((r/Err msg) (fx>= (string-find msg "unstratifiable" 0) 0))
@@ -138,7 +143,7 @@
                500))
          ;; H4: 400-stratum deep positive chain evaluated cleanly without stack overflow
          (chain400 (build-pos-chain 1 400 (strbuf-push-str! (strbuf-new 16384) "p0(1).\n")))
-         (h4 (timed-safe?
+         (h4 (timed-safe? slow
                (lambda () -> bool
                  (match (dl/dl-eval-src chain400)
                    ((r/Ok db) (fx= (dl/dl-rel-count db "p399") 1))
@@ -146,14 +151,14 @@
                1000))
          ;; H5: Oversized source rejected pre-scan in < 50 ms
          (big-src (rep-str "a(1).\n" 20000))
-         (h5 (timed-safe?
+         (h5 (timed-safe? slow
                (lambda () -> bool
                  (match (dl/dl-parse-limits big-src (dl/dataloglimits-with-max-source-bytes lim 4096))
                    ((r/Err msg) (fx>= (string-find msg "max-source-bytes" 0) 0))
                    (_ nil)))
                50))
          ;; H6: 500-digit integer, fixnum+1, fixnum-1, and sum overflow all cleanly rejected
-         (h6 (timed-safe?
+         (h6 (timed-safe? slow
                (lambda () -> bool
                  (let ((big-int (cat "a(" (rep-str "9" 500) ")."))
                        (ov-pos "a(1152921504606846976).")
@@ -167,7 +172,7 @@
          ;; H7: 2,000-deep term chain f(f(...f(a)...)) rejected cleanly by parse, unify, occurs-in?, apply-subst, format
          (deep2k (build-deep-term 2000 (u/t-atom "a")))
          (deep-str (cat (rep-str "f(" 2000) "a" (rep-str ")" 2000)))
-         (h7 (timed-safe?
+         (h7 (timed-safe? slow
                (lambda () -> bool
                  (and (r/err-p (u/term-parse-limits deep-str (u/unifylimits-with-max-depth ulim 64)))
                       (r/err-p (u/unify-limits deep2k deep2k (u/subst-empty) ulim))
@@ -177,7 +182,7 @@
                200))
          ;; H8: 40-level exponential Robinson DAG (2^40 virtual nodes!): unify O(N), apply-subst bounded
          (dag40 (build-dag40 0 40 nil))
-         (h8 (timed-safe?
+         (h8 (timed-safe? slow
                (lambda () -> bool
                  (match (u/unify-all-limits dag40 (u/subst-empty) ulim)
                    ((r/Err _) nil)
@@ -188,7 +193,7 @@
                200))
          ;; H9: 50-variable hand-crafted cyclic substitution caught cleanly
          (cyc50 (build-cyc-subst 0 50 (u/subst-empty)))
-         (h9 (timed-safe?
+         (h9 (timed-safe? slow
                (lambda () -> bool
                  (and (r/err-p (u/unify (u/t-var 0) (u/t-int 1) cyc50))
                       (r/err-p (u/apply-subst cyc50 (u/t-var 0)))))
@@ -203,7 +208,7 @@
                        (list (u/t-app "blow" (list (u/t-var 0)))))
                      (u/t-app "grow" (list (u/t-var 0)))
                      (list (u/t-app "grow" (list (u/t-app "f" (list (u/t-var 0))))))))
-         (h10 (timed-safe?
+         (h10 (timed-safe? slow
                 (lambda () -> bool
                   (and (match (u/sld-query-limits sld-bomb (u/t-app "blow" (list (u/t-int 1)))
                                 (u/unifylimits-with-max-steps ulim 2000))
@@ -216,7 +221,7 @@
                          (_ nil))))
                 200))
          ;; H11: Malformed strings, NUL bytes, unterminated comments, invalid UTF-8
-         (h11 (timed-safe?
+         (h11 (timed-safe? slow
                 (lambda () -> bool
                   (and (r/err-p (dl/dl-parse "a(\"unterminated)."))
                        (r/err-p (dl/dl-parse (cat "a(\"nul" (bytes-byte 0) "\").")))
@@ -490,7 +495,7 @@
          (r/ok-p (u/term-parse-limits "f([1],a)" l-f5)))))
 
 ;; Runs targeted regressions for Regime 1/2/3 bitmatrix paths, demotion, dense 3-way Row-OR, and O(n) parser.
-(def- run-engine-regressions () -> bool (!io !try)
+(def- run-engine-regressions ((slow i64)) -> bool (!io !try)
   (let* ((lim (dl/default-datalog-limits))
          (tc-nl (cat (build-ring-edges 0 14 (strbuf-new 512))
                   "tc(X,Y):-e(X,Y). tc(X,Y):-tc(X,Z),tc(Z,Y).\n"))
@@ -504,28 +509,28 @@
          (p3-16 (build-p3-16 0 0 (strbuf-new 4096)))
          (esc-n (build-esc-str-src 20000 110 (strbuf-push-str! (strbuf-new 40032) "a(\"")))
          (esc-q (build-esc-str-src 20000 34 (strbuf-push-str! (strbuf-new 40032) "a(\"")))
-         (r1 (timed-safe?
+         (r1 (timed-safe? slow
                (lambda () -> bool
                  (and (parity-src? tc-nl)
                       (r/err-p (dl/dl-eval-src-limits tc-nl (dl/dataloglimits-with-max-join-steps lim 150)))
                       (r/err-p (dl/dl-eval-src-limits tc-nl (dl/dataloglimits-with-max-tuples lim 80)))))
                500))
-         (r2 (timed-safe?
+         (r2 (timed-safe? slow
                (lambda () -> bool
                  (and (parity-src? and20)
                       (r/err-p (dl/dl-eval-src-limits and20 (dl/dataloglimits-with-max-join-steps lim 150)))
                       (r/err-p (dl/dl-eval-src-limits and20 (dl/dataloglimits-with-max-tuples lim 90)))))
                500))
-         (r3 (timed-safe?
+         (r3 (timed-safe? slow
                (lambda () -> bool
                  (parity-pinned? demote-src "f6cb51d2936bfffa1bac6b2beb6904a8eecde0be19bfa6faf4c515514e45d0eb"))
                500))
-         (r4 (timed-safe?
+         (r4 (timed-safe? slow
                (lambda () -> bool
                  (and (parity-pinned? sg20 "33a52d86792b6df05ebd67a882ee412386f051bd263891bbb6c07cfc3ead76ab")
                       (r/err-p (dl/dl-eval-src-limits sg20 (dl/dataloglimits-with-max-join-steps lim 80)))))
                500))
-         (r5 (timed-safe?
+         (r5 (timed-safe? slow
                (lambda () -> bool
                  (and (r/ok-p (dl/dl-parse "/**/ /*** */ a(\"\"). a(\"ok\"). a(\"x\\\"y\\\\z\\n\\r\\t\"). // eof"))
                       (r/ok-p (dl/dl-parse esc-n))
@@ -539,19 +544,19 @@
                       (r/err-p (dl/dl-parse "a(\"abc\\"))
                       (r/err-p (dl/dl-parse "/* *"))))
                200))
-         (r6 (timed-safe?
+         (r6 (timed-safe? slow
                (lambda () -> bool
                  (and (parity-pinned? r2-dem "45377471f3c78d20626e80bd9ec6f577907085e6c99ee6460453a191ccd91af9")
                       (match (dl/dl-eval-src r2-dem)
                         ((r/Ok db) (fx= (dl/dl-rel-count db "chk") 0))
                         (_ nil))))
                500))
-         (r7 (timed-safe?
+         (r7 (timed-safe? slow
                (lambda () -> bool
                  (and (parity-pinned? p3-16 "bb2dfdfedc32ecc30c0e89cf209d9e25bde1217dcd7b36b23f25974f99172249")
                       (r/err-p (dl/dl-eval-src-limits p3-16 (dl/dataloglimits-with-max-join-steps lim 500)))))
                500))
-         (r8 (timed-safe?
+         (r8 (timed-safe? slow
                (lambda () -> bool
                  (let* ((ul (u/make-unifylimits 4096 65536 200000 100000 65536))
                         (s-fn (cat (rep-str "f(" 1500) "a" (rep-str ")" 1500)))
@@ -588,7 +593,7 @@
                         (b-out (dar/rel-contains-buf-upto? m5 1 320 1)))
                    (and p-ok wild-atom-ok wild-ord-ok u-in (not u-out) b-in (not b-out))))
                500))
-         (r9 (timed-safe?
+         (r9 (timed-safe? slow
                (lambda () -> bool
                  (let* ((s9 (build-r9-src))
                         (zf0 (cat (build-ring-edges 0 20 (strbuf-new 1024)) "f0(X,Y):-e(X,Y),X=Y.\n"))
@@ -611,12 +616,12 @@
                 " r9=" (if r9 "1" "0")))
     (and r1 r2 r3 r4 r5 r6 r7 r8 r9)))
 
-;; Main entrypoint: runs crafted hostile suite + engine regressions + N fuzz trials and prints status.
-(def main () -> i64 (!io !fs-ro !try)
+;; Runs crafted hostile suite + engine regressions (time budgets scaled by slow) + N fuzz trials and prints status.
+(def- run-all ((slow i64)) -> i64 (!io !fs-ro !try)
   (let* ((n (parse-mutant-count))
          (t0 (sys-time-ns))
-         (crafted-ok (run-crafted-hostile))
-         (reg-ok (run-engine-regressions))
+         (crafted-ok (run-crafted-hostile slow))
+         (reg-ok (run-engine-regressions slow))
          (dlim (dl/make-dataloglimits 16384 64 64 16 32 256 64 2000 512))
          (ulim (u/make-unifylimits 32 500 16 128 256))
          (raises (fuzz-loop 0 n 987654321 0 (dl-seeds) (term-seeds) (mut-toks) dlim ulim))
@@ -632,3 +637,9 @@
     (if (and crafted-ok reg-ok (fx= raises 0) rss-ok)
       (progn (print "DATALOG_HOSTILE_OK ALL_TESTS_PASSED") 0)
       (progn (print "DATALOG_HOSTILE_FAILED") 1))))
+
+;; Main entrypoint: native time budgets.
+(def main () -> i64 (!io !fs-ro !try) (run-all 1))
+
+;; Entry point for emulated targets (qemu-aarch64): the same checks with 10x time budgets.
+(def main-emulated () -> i64 (!io !fs-ro !try) (run-all 10))
