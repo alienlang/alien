@@ -1,0 +1,178 @@
+;;; Stages 0..7: banner, ps, mem, spawn, send, read-only block write, dirty probe, halt.
+;;; Match each prompt byte-for-byte. A checkpoint may consume a whole OUT but never part of one.
+(const-bytes Commands "|ps\n|mem\n|spawn secret\n|send 0 0 SECRET_CANARY_LEAK_TEST\n|blk-write 0 leak\n|warm-dirty-probe\n|halt\n")
+(const-bytes Replies "AlienOS x86-64 blk=ok\nos> |ps active=0\nos> |mem used=0 free=8\nos> |spawn slot=0 frame=0 name=secret\nos> |ipc 0 -> 0: SECRET_CANARY_LEAK_TEST\nos> |error: block I/O failed\nos> |warm-dirty-probe ok\nos> |")
+
+;; Materialize just this stage so a TX byte never rescans the catalog.
+(def- stage_text ((dst (slice u8 mut)) (catalog (slice u8)) (id i64)) -> i64
+  (let-mv ((o i64) (n i64)) (call-leaf field_span catalog id 124)
+    (slice-memcpy! dst 0 catalog o n)
+    (return n)))
+
+;; Separate leaf calls keep constant pointers in registers across the strict MIR audit.
+(def- command ((id i64)) -> i64 (return (call-leaf stage_text rx Commands id)))
+(def- reply ((id i64)) -> i64 (return (call-leaf stage_text expected Replies id)))
+
+;; Discard the consumed command and start matching at the first byte of the next reply.
+(def- stage ((id i64)) -> i64
+  (field-put! Serial stage uart 0 id)
+  (field-put! Serial matched uart 0 0) (field-put! Serial polls uart 0 0)
+  (field-put! Serial head uart 0 0) (field-put! Serial tail uart 0 (call-leaf command id))
+  (static-set! expectedLen (call-leaf reply id))
+  (return 0))
+
+;; Preserve the device registers (including DLAB and both latches) when rearming a saved checkpoint.
+(def- arm_uart ((resume i64) (ready i64) (check i64)) -> i64
+  (slice-memset! uart 8 0 (- (sizeof Serial) 8))
+  (if (= resume 0)
+    (progn (slice-memset! uart 0 0 8) (field-put! Serial lcr uart 0 3) (field-put! Serial packed uart 0 1)))
+  (field-put! Serial witness uart 0 resume) (field-put! Serial checkMem uart 0 check)
+  (return (call-leaf stage ready)))
+
+;; Timestamp the last prompt byte, not the next KVM exit or the end of the tenant workload.
+(def- advance_uart ((id i64)) -> i64
+  (if (= id 0)
+    (progn
+      (field-put! Serial bannerTime uart 0 (call-leaf now))
+      (if (!= (field-get Serial stop uart 0) 0) (return 2))
+      (field-put! Serial bannerIO uart 0 (field-get Serial exits uart 0))
+      (return (call-leaf stage 1))))
+  (if (= id 1)
+    (progn
+      (field-put! Serial psTime uart 0 (call-leaf now))
+      (field-put! Serial psIO uart 0 (field-get Serial exits uart 0)) (field-put! Serial psOK uart 0 1)
+      (if (!= (field-get Serial checkMem uart 0) 0) (return (call-leaf stage 2)))))
+  (if (= id 2) (field-put! Serial memOK uart 0 1))
+  (if (<= id 2) (return (call-leaf stage (if (= (field-get Serial witness uart 0) 0) 7 3))))
+  (if (= id 6) (field-put! Serial dirtyOK uart 0 1))
+  (return (call-leaf stage (+ id 1))))
+
+;; Name the exit, port or transcript byte that stopped the guest, not just the failed round.
+(const-bytes RunErrors "warm_kvm_bench: banner checkpoint would discard packed UART bytes
+warm_kvm_bench: COM1 stage % mismatch at byte %: expected #, saw #
+warm_kvm_bench: guest stalled polling COM1 LSR in stage %
+warm_kvm_bench: unmodeled port I/O or invalid payload at # (direction %, size %, count %)
+warm_kvm_bench: invalid ACPI shutdown value # or premature halt in COM1 stage %
+warm_kvm_bench: KVM_RUN failed: errno %
+warm_kvm_bench: unexpected KVM exit reason %
+warm_kvm_bench: invalid VirtIO-MMIO access at # (length %, write %)")
+(def- run_error ((id i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+  (call-leaf stage_line RunErrors id)
+  (return (call-leaf fail_fmt a b c d)))
+
+;; A packed write can cross a stage boundary, but cannot cross a checkpoint boundary.
+(def- transmit ((data (slice u8))) -> i64
+  (let ((i i64 0))
+    (while (< i (len data))
+      (let ((id i64 (field-get Serial stage uart 0)) (pos i64 (field-get Serial matched uart 0)))
+        (if (= id 7) (return 0))
+        (if (or (>= pos (static-get expectedLen)) (!= (at data i) (at expected pos)))
+          (return (call-leaf run_error 2 id pos (if (< pos 128) (at expected pos) 0) (at data i))))
+        (set! i (+ i 1)) (set! pos (+ pos 1))
+        (field-put! Serial matched uart 0 pos)
+        (if (= pos (static-get expectedLen))
+          (let ((rc i64 (call-leaf advance_uart id)))
+            (if (and (= rc 2) (< i (len data))) (return (call-leaf run_error 1 0 0 0 0)))
+            (if (!= rc 0) (return rc))))))
+    (return 0)))
+
+;; Model polled 16550 status, divisor latch and receive FIFO. No infinite all-idle LSR spin.
+(def- uart_read ((reg i64) (dlab i64)) -> i64
+  (let ((head i64 (field-get Serial head uart 0)) (tail i64 (field-get Serial tail uart 0)))
+    (if (= reg 0)
+      (progn
+        (if (!= dlab 0) (return (field-get Serial dll uart 0)))
+        (if (>= head tail) (return 0))
+        (field-put! Serial head uart 0 (+ head 1)) (return (at rx head))))
+    (if (= reg 1) (return (if (= dlab 0) (field-get Serial ier uart 0) (field-get Serial dlm uart 0))))
+    (if (= reg 2) (return (if (= (bit-and (field-get Serial fcr uart 0) 1) 0) 1 193)))
+    (if (= reg 3) (return (field-get Serial lcr uart 0)))
+    (if (= reg 4) (return (field-get Serial mcr uart 0)))
+    (if (= reg 5)
+      (progn
+        (if (< head tail) (progn (field-put! Serial polls uart 0 0) (return 0x61)))
+        (field-put! Serial polls uart 0 (+ (field-get Serial polls uart 0) 1))
+        (if (>= (field-get Serial polls uart 0) 64)
+          (return (call-leaf run_error 3 (field-get Serial stage uart 0) 0 0 0)))
+        (return 0x60)))
+    (if (= reg 6) (return 0xb0))
+    (return (field-get Serial scr uart 0))))
+
+;; boot_port_allowed limits every non-THR case to one byte, count one.
+(def- com1 ((reg i64) (dir i64) (data (slice u8 mut))) -> i64
+  (let ((dlab i64 (bit-and (field-get Serial lcr uart 0) 128)) (v i64 (at data 0)))
+    (field-put! Serial exits uart 0 (+ (field-get Serial exits uart 0) 1))
+    (if (= dir 0)
+      (progn
+        (set! v (call-leaf uart_read reg dlab))
+        (if (< v 0) (return -1))
+        (put! data 0 v) (return 0)))
+    (field-put! Serial polls uart 0 0)
+    (if (= reg 0)
+      (if (= dlab 0) (return (call-leaf transmit data)) (field-put! Serial dll uart 0 v)))
+    (if (= reg 1)
+      (if (= dlab 0) (field-put! Serial ier uart 0 (bit-and v 15)) (field-put! Serial dlm uart 0 v)))
+    (if (= reg 2) (field-put! Serial fcr uart 0 v))
+    (if (= reg 3) (field-put! Serial lcr uart 0 v))
+    (if (= reg 4) (field-put! Serial mcr uart 0 v))
+    (if (= reg 7) (field-put! Serial scr uart 0 v))
+    (return 0)))
+
+;; Exercise the same final byte as a complete instruction and as half of a packed instruction.
+(def- boundary_test ((io (slice u8 mut))) -> i64
+  (slice-sub data io 2048 2)
+  (slice-sub one data 0 1)
+  (call-leaf arm_uart 0 0 0)
+  (field-put! Serial stop uart 0 1)
+  (let ((last i64 (- (static-get expectedLen) 1)))
+    (put! data 0 (at expected last)) (put! data 1 120)
+    (field-put! Serial matched uart 0 last)
+    (if (!= (call-leaf com1 0 1 one) 2) (return 1))
+    (field-put! Serial matched uart 0 last)
+    (if (or (!= (call-leaf com1 0 1 data) -1) (!= (call-leaf boot_port_allowed 0x3f8 1 2 1 0 0) 0)
+            (!= (call-leaf boot_port_allowed 0x3f8 1 4 1 0 0) 0)) (return 1)))
+  (return 0))
+
+;; Complete a pending PIO/MMIO instruction without executing any new guest instructions.
+(def- drain ((run (slice u8 mut))) -> i64
+  (if (= (static-get pending) 0) (return 0))
+  (put! run 1 1)
+  (let ((rc i64 (linux-syscall 16 (static-get vfd) 0xae80 0)))
+    (put-u16! run 0 0)
+    (if (!= rc -4) (return -1))
+    (static-set! pending 0)
+    (return 0)))
+
+;; Use the boot VMM's checked port, direction, count, width and mapped-span policy before slicing.
+(def- port_io ((run (slice u8 mut)) (before i64) (status i64)) -> i64
+  (if (!= (call-leaf boot_io_event run 0 (field-get Serial packed uart 0) (field-get Serial lcr uart 0) event 0) 0)
+    (return (call-leaf run_error 4 (load-u16 run 34) (at run 32) (at run 33) (load-u32 run 36))))
+  (let ((port i64 (load-u64 event 0)) (dir i64 (load-u64 event 8)))
+    (slice-sub data run (load-u64 event 32) (* (load-u64 event 16) (load-u64 event 24)))
+    (if (= port 0x604)
+      (progn
+        (if (and (= (load-u16 data 0) 0x2000) (= (field-get Serial stage uart 0) 7)) (return 2))
+        (return (call-leaf run_error 5 (load-u16 data 0) (field-get Serial stage uart 0) 0 0))))
+    (let ((rc i64 (call-leaf com1 (- port 0x3f8) dir data)))
+      (if (!= rc 0) (return rc)))
+    (if (and (!= before 0) (= (field-get Serial stage uart 0) 0) (= (field-get Serial matched uart 0) 0)
+             (= port 0x3fd) (= dir 0) (= (bit-and status 15) 15)) (return 2))
+    (return 0)))
+
+;; Stop only on the requested boundary or a fully scripted ACPI halt. Never accept an unmodeled exit.
+(def- run_vm ((run (slice u8 mut)) (ram (slice u8 mut)) (vb (slice u8 mut)) (plan (slice u8 mut)) (before i64)) -> i64
+  (while (= 1 1)
+    (let ((rc i64 (linux-syscall 16 (static-get vfd) 0xae80 0)))
+      (if (= rc -4) (continue))
+      (if (!= rc 0) (return (call-leaf run_error 6 (- 0 rc) 0 0 0))))
+    (static-set! pending 1)
+    (let ((reason i64 (load-u32 run 8)))
+      (if (= reason 2)
+        (let ((r i64 (call-leaf port_io run before (load-u32 vb 72))))
+          (if (= r 2) (return 0))
+          (if (!= r 0) (return -1)))
+        (progn
+          (if (!= reason 6) (return (call-leaf run_error 7 reason 0 0 0)))
+          (if (!= (call-leaf mmio vb run ram plan) 0)
+            (return (call-leaf run_error 8 (load-u64 run 32) (load-u32 run 48) (at run 52) 0)))))))
+  (return -1))

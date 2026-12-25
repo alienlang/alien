@@ -1,5 +1,6 @@
-;;; Pure-Alien Linux syscall/CPUID/RDTSC bridge. Both VMMs resolve its named
-;;; ELF symbols at link time, never by mapping a sibling file executable.
+;;; Pure-Alien Linux syscall/CPUID/RDTSC bridge in boot-host.o. kvm_boot and vmm_policy_test resolve its
+;;; named ELF symbols at link time, never by mapping a sibling file executable. warm_kvm_bench does not
+;;; link it; the VirtIO and vCPU entries stay as the C ABI declared by the kvm_boot_*.h headers.
 
 (module boot_warm_emit
   (import boot_x64_asm :as a)

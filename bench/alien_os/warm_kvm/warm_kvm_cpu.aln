@@ -1,0 +1,149 @@
+;;; x86 KVM checkpoint ABI. Preserve WarmCpu offsets used by boot_warm_leaves.aln.
+;;; Only the disposable probe tries SET_MSRS. Checkpoint capture is GET-only.
+(static-i64 kfd -1)
+(static-i64 vmfd -1)
+(static-i64 vfd -1)
+(static-i64 rewindStart 0)
+(static-buf msrCopy 16392)
+(const-table Required (array u32 13)
+  (27 372 373 374 416 631 3221225600 3221225601 3221225602 3221225603 3221225604 3221225730 3221225731))
+
+;; Every argument to a KVM vCPU ioctl here is a fixed host-owned arena offset.
+(def- vcpu_io ((req i64) (off i64)) -> i64
+  (return (linux-syscall 16 (static-get vfd) req (call-leaf addr off))))
+
+;; Read or write one index using a separate kvm_msrs header and kvm_msr_entry.
+(def- msr_one ((req i64) (idx i64) (value i64)) -> i64
+  (put-u64! wk_io 120000 1)
+  (put-u64! wk_io 120008 idx)
+  (put-u64! wk_io 120016 value)
+  (return (call-leaf vcpu_io req 120000)))
+
+;; Filter KVM PV and TSC indices. The mandatory prefix must round-trip without exception.
+(def- probe_msr ((idx i64) (required i64)) -> i64
+  (if (or (= idx 16) (and (>= idx 0x40000000) (<= idx 0x4fffffff))) (return 0))
+  (let ((n i64 (static-get msrCount)) (i i64 0))
+    (while (< i n)
+      (if (= (load-u32 wk_io (+ 102408 (* i 16))) idx) (return 0))
+      (set! i (+ i 1)))
+    (if (or (!= (call-leaf msr_one 0xc008ae88 idx 0) 1) (!= (call-leaf vcpu_io 0x4008ae89 120000) 1))
+      (return (- 0 required)))
+    (if (>= n 1024) (return -1))
+    (put-u32! wk_io (+ 102408 (* n 16)) idx)
+    (static-set! msrCount (+ n 1))
+    (return 0)))
+
+;; The list is bounded by the 1024-entry WarmMsrs ABI, not by a guessed host model.
+(def- discover () -> i64
+  (let ((i i64 0))
+    (while (< i 13)
+      (if (!= (call-leaf probe_msr (call-leaf required_msr i) 1) 0) (return -1))
+      (set! i (+ i 1)))
+    (put-u32! wk_io 121000 0)
+    (let* ((p i64 (call-leaf addr 121000)) (rc i64 (linux-syscall 16 (static-get kfd) 0xc004ae02 p))
+           (cap i64 (load-u32 wk_io 121000)))
+      (if (or (and (!= rc -7) (!= rc 0)) (= cap 0) (> cap 1024)
+              (!= (linux-syscall 16 (static-get kfd) 0xc004ae02 p) 0) (> (load-u32 wk_io 121000) cap)) (return -1))
+      (set! i 0)
+      (while (< i (load-u32 wk_io 121000))
+        (if (!= (call-leaf probe_msr (load-u32 wk_io (+ 121004 (* i 4))) 0) 0) (return -1))
+        (set! i (+ i 1))))
+    (put-u32! wk_io 102400 (static-get msrCount))
+    (return (if (>= (static-get msrCount) 13) 0 -1))))
+
+;; Keep the mandatory index table out of the caller's spill slots.
+(def- required_msr ((i i64)) -> i64 (return (table-ref Required i)))
+
+;; KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET. Keep its value separate from the single-MSR buffer.
+(def- tsc_attr ((req i64)) -> i64
+  (put-u64! wk_io 120032 0) (put-u64! wk_io 120040 0)
+  (put-u64! wk_io 120048 (call-leaf addr 120056))
+  (return (call-leaf vcpu_io req 120032)))
+
+;; Strict-unpriv does not authorize host RDTSC. Use the KVM offset path on all hosts,
+;; including pinned hosts: offset' = offset + checkpoint_tsc - live_guest_tsc (mod 2^64).
+(def- rewind_tsc () -> i64
+  (static-set! rewindStart (call-leaf now))
+  (if (or (!= (call-leaf tsc_attr 1075359458) 0) (!= (call-leaf msr_one 0xc008ae88 16 0) 1)) (return -1))
+  (put-u64! wk_io 120056 (+ (load-u64 wk_io 120056) (- (load-u64 wk_io 132152) (load-u64 wk_io 120016))))
+  (return (call-leaf tsc_attr 1075359457)))
+
+;; Fetch a UAPI record into zeroed storage, or read it back and compare every byte, including padding.
+(def- read_state ((io (slice u8 mut)) (verify i64) (req i64) (off i64) (size i64)) -> i64
+  (if (or (u> size 65536) (u> off 151552)) (return -1))
+  (let ((dst i64 (if (= verify 0) off 221184)))
+    (slice-memset! io dst 0 size)
+    (if (!= (call-leaf vcpu_io req dst) 0) (return -1))
+    (if (and (!= verify 0) (!= (slice-memcmp io dst io off size) 0)) (return -1))
+    (return 0)))
+
+;; SREGS, REGS, vCPU events, debug registers, XCRs, MP state, then the full host-sized XSAVE image.
+(def- read_states ((verify i64)) -> i64
+  (if (or (!= (call-leaf read_state wk_io verify 0x8138ae83 131216 312) 0)
+          (!= (call-leaf read_state wk_io verify 0x8090ae81 131072 144) 0)
+          (!= (call-leaf read_state wk_io verify 0x8040ae9f 131528 64) 0)
+          (!= (call-leaf read_state wk_io verify 0x8080aea1 131592 128) 0)
+          (!= (call-leaf read_state wk_io verify 0x8188aea6 131720 392) 0)
+          (!= (call-leaf read_state wk_io verify 0x8004ae98 132112 4) 0)) (return -1))
+  (return (call-leaf read_state wk_io verify (load-u64 wk_io 132136) 151552 (load-u64 wk_io 132128))))
+
+;; Fail closed on unavailable events/debug/XCR/MP capabilities or a future XSAVE larger than the reserved window.
+(def- capture_cpu () -> i64
+  (let* ((k i64 (static-get kfd)) (khz i64 (linux-syscall 16 (static-get vfd) 0xaea3 0))
+         (sz i64 (linux-syscall 16 (static-get vmfd) 0xae03 208)))
+    (if (or (<= (linux-syscall 16 k 0xae03 41) 0) (<= (linux-syscall 16 k 0xae03 50) 0)
+            (<= (linux-syscall 16 k 0xae03 56) 0) (<= (linux-syscall 16 k 0xae03 14) 0)
+            (<= khz 0) (< sz 0) (> sz 65536) (and (= sz 0) (<= (linux-syscall 16 k 0xae03 55) 0))
+            (!= (call-leaf tsc_attr 1075359458) 0)) (return -1))
+    (slice-sub cpu wk_io 131072 17488)
+    (put-u64! cpu 1048 (call-leaf addr 151552))
+    (put-u64! cpu 1056 (if (< sz 4096) 4096 sz))
+    (put-u64! cpu 1064 (if (> sz 0) 0x9000aecf 0x9000aea4))
+    (put-u32! cpu 1088 khz)
+    (if (or (!= (call-leaf read_states 0) 0) (!= (call-leaf vcpu_io 0x81a0ae8c 120128) 0)
+            (!= (call-leaf msr_one 0xc008ae88 16 0) 1)) (return -1))
+    (put! cpu 1072 (at wk_io 120280))
+    (put! cpu 1073 0)
+    (put-u64! cpu 1080 (load-u64 wk_io 120016))
+    (slice-memcpy! cpu 1096 wk_io 102400 16392)
+    (if (!= (call-leaf vcpu_io 0xc008ae88 132168) (static-get msrCount)) (return -1))
+    (return (- (call-leaf bw_cpu_valid_s cpu) 1))))
+
+;; Invalidate translations for paged snapshots before putting back their CR3, then restore state in KVM order.
+(def- restore_cpu () -> i64
+  (if (or (and (!= (bit-and (load-u64 wk_io 131440) 0x80000000) 0) (!= (call-leaf vcpu_io 0x4138ae84 100000) 0))
+          (!= (call-leaf vcpu_io 0x4138ae84 131216) 0) (!= (call-leaf vcpu_io 0x4090ae82 131072) 0)
+          (!= (call-leaf rewind_tsc) 0) (!= (call-leaf vcpu_io 0x4008ae89 132168) (static-get msrCount))
+          (!= (call-leaf vcpu_io 0x4040aea0 131528) 0) (!= (call-leaf vcpu_io 0x4080aea2 131592) 0)
+          (!= (call-leaf vcpu_io 0x4188aea7 131720) 0) (!= (call-leaf vcpu_io 0x5000aea5 151552) 0)
+          (!= (call-leaf vcpu_io 0x4004ae99 132112) 0)) (return -1))
+  (return 0))
+
+;; Seed four independent held-over values before replay: XMM0, DR0, TSC offset (+2 s), TSC_AUX.
+(def- dirty_cpu () -> i64
+  (slice-sub saved wk_io 132168 16392)
+  (let ((aux i64 (call-leaf bw_cpu_msr_op saved msrCopy 3 0)))
+    (if (or (< aux 0) (!= (call-leaf vcpu_io 0x81a0ae8c 120128) 0) (!= (call-leaf vcpu_io 0x8080aea1 120640) 0)
+            (!= (call-leaf tsc_attr 1075359458) 0)) (return -1))
+    (put! wk_io 120280 (bit-xor (at wk_io 132144) 90))
+    (put-u64! wk_io 120640 (bit-xor (load-u64 wk_io 131592) 0x34560))
+    (put-u64! wk_io 120056 (+ (load-u64 wk_io 120056) (* 2000 (load-u32 wk_io 132160))))
+    (if (or (!= (call-leaf vcpu_io 0x41a0ae8d 120128) 0) (!= (call-leaf vcpu_io 0x4080aea2 120640) 0)
+            (!= (call-leaf tsc_attr 1075359457) 0)
+            (!= (call-leaf msr_one 0x4008ae89 3221225731 (bit-xor (load-u64 saved (+ 16 (* aux 16))) 0x34560)) 1))
+      (return -1))
+    (return 0)))
+
+;; Check the moving TSC first. Poison each MSR data slot with the complement to catch missing readbacks.
+(def- verify_cpu () -> i64
+  (if (!= (call-leaf msr_one 0xc008ae88 16 0) 1) (return -1))
+  (let ((us i64 (udiv (- (call-leaf now) (static-get rewindStart)) 1000))
+        (delta i64 (- (load-u64 wk_io 120016) (load-u64 wk_io 132152))))
+    (if (or (u> us 1000000) (u> delta (udiv (* (+ us 100) (load-u32 wk_io 132160)) 1000))) (return -1)))
+  (slice-sub saved wk_io 132168 16392)
+  (if (!= (call-leaf bw_cpu_msr_op saved msrCopy 1 0) 0) (return -1))
+  (slice-memcpy! wk_io 221184 msrCopy 0 16392)
+  (if (!= (call-leaf vcpu_io 0xc008ae88 221184) (static-get msrCount)) (return -1))
+  (slice-memcpy! msrCopy 0 wk_io 221184 16392)
+  (if (!= (call-leaf bw_cpu_msr_op saved msrCopy 2 0) 0) (return -1))
+  (return (call-leaf read_states 1)))

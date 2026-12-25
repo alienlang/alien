@@ -1,0 +1,65 @@
+;;; Report handoff. The builder derives both checked copies from these declarations in order.
+;;; No guest mapping, vCPU fd or mutable checkpoint crosses the object boundary.
+(static-i64 base 0)
+(static-i64 cpuA 32)
+(static-i64 cpuB 33)
+(static-i64 fallback 0)
+(static-i64 unsharePath 0)
+(static-i64 msrCount 0)
+(static-i64 pvMasked 0)
+(static-i64 diskRO 0)
+(static-i64 preSecret 0)
+(static-i64 preDirty 0)
+(static-i64 preCanary 0)
+(static-i64 verifiedCPU 0)
+(static-i64 verifiedRAM 0)
+(static-i64 verifiedDisk 0)
+(static-i64 verifiedGuest 0)
+(static-i64 total 0)
+(static-i64 leaks 0)
+(static-i64 byteErrors 0)
+(static-i64 cpuErrors 0)
+(static-i64 diskErrors 0)
+(static-buf paths 32)
+(static-buf elfSpan 24)
+(static-buf digests 256)
+(static-buf samples 3328)
+(static-buf counts 96)
+(struct-layout Metrics (pages u64) (peak u64) (banner u64) (ps u64))
+
+;; Host pointers stay in syscall arguments. Ordinary memory accesses go through checked slices.
+(def- addr ((off i64)) -> i64 (return (+ (static-get base) off)))
+
+;; Close once: retrying close after EINTR can close a recycled descriptor.
+(def- close_fd ((fd i64)) -> i64 (return (linux-syscall 3 fd)))
+
+;; Drain a complete report or diagnostic even after a signal or short write.
+(def- write_all ((fd i64) (p i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (let ((r i64 (linux-syscall 1 fd (+ p i) (- n i))))
+        (if (= r -4) (continue))
+        (if (<= r 0) (return -1))
+        (set! i (+ i r))))
+    (return 0)))
+
+;; Bind dynamic ranges as checked parameters before copying into a syscall slot.
+(def- copy_text ((buf (slice u8 mut)) (off i64) (s (slice u8)) (end i64)) -> i64
+  (slice-memcpy! buf off s 0 (len s))
+  (put! buf (+ off (len s)) end)
+  (return 0))
+
+;; Resolve an argv offset against the address of the original arena.
+(def- path ((slot i64)) -> i64 (return (call-leaf addr (load-u64 paths (* slot 8)))))
+
+;; Follow symlinks and compare device/inode as well as the original spellings. Recheck at publication.
+(def- report_alias ((io (slice u8))) -> i64
+  (let* ((o i64 (load-u64 paths 24)) (n i64 0) (i i64 0)
+         (rc i64 (linux-syscall 4 (call-leaf addr o) (call-leaf addr 2048))))
+    (while (!= (at io (+ o n)) 0) (set! n (+ n 1)))
+    (while (< i 3)
+      (if (= (slice-memcmp io o io (load-u64 paths (* i 8)) (+ n 1)) 0) (return 1))
+      (if (and (= rc 0) (= (linux-syscall 4 (call-leaf path i) (call-leaf addr 2304)) 0)
+               (= (slice-memcmp io 2048 io 2304 16) 0)) (return 1))
+      (set! i (+ i 1)))
+    (return 0)))

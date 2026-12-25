@@ -1,0 +1,202 @@
+;;; One VM at a time, no irqchip. The entry adapter reborrows these mappings only after mmap succeeds.
+(static-i64 guestAddr 0)
+(static-i64 runAddr 0)
+(static-i64 runSize 0)
+(static-i64 cleanAddr 0)
+(static-i64 diskFd -1)
+(static-i64 hybrid 0)
+(static-i64 pending 0)
+(static-buf savedBlk 128)
+(static-buf hostDirty 256)
+(static-buf event 48)
+
+;; Seven guest UART registers in digest order, then packed negotiation and host-only transcript state.
+(struct-layout Serial
+  (lcr u8) (ier u8) (fcr u8) (mcr u8) (scr u8) (dll u8) (dlm u8) (packed u8)
+  (stage u32) (matched u32) (head u32) (tail u32) (polls u32) (stop u32)
+  (witness u32) (checkMem u32) (psOK u32) (memOK u32) (dirtyOK u32)
+  (exits u32) (bannerIO u32) (psIO u32) (bannerTime u64) (psTime u64))
+(static-buf uart 80)
+(static-buf savedUart 8)
+(static-buf rx 128)
+(static-buf expected 128)
+(static-i64 expectedLen 0)
+
+;; Mark exactly the host-written pages outside the direct-copy interval, including split DMA spans.
+(def- mark_dirty ((gpa i64) (n i64)) -> i64
+  (if (or (= n 0) (u>= gpa 8388608)) (return 0))
+  (let ((p i64 (shr gpa 12)) (end i64 (+ gpa n)))
+    (if (u> n (- 8388608 gpa)) (set! end 8388608))
+    (while (< (shl p 12) end)
+      (if (or (= (static-get hybrid) 0) (< (shl p 12) (load-u64 elfSpan 8)) (>= (shl p 12) (load-u64 elfSpan 16)))
+        (let ((o i64 (* (shr p 6) 8)))
+          (put-u64! hostDirty o (bit-or (load-u64 hostDirty o) (shl 1 (bit-and p 63))))))
+      (set! p (+ p 1)))
+    (return 0)))
+
+;; Build the PVH start_info, system RAM and reserved MMIO map, then negotiate packed COM1.
+(def- pvh ((ram (slice u8 mut)) (cmd (slice u8))) -> i64
+  (if (>= (+ 0x6080 (len cmd)) 0x6ff8) (return -1))
+  (slice-memset! ram 0x6000 0 128)
+  (put-u32! ram 0x6000 0x336ec578) (put-u32! ram 0x6004 1)
+  (put-u64! ram 0x6018 0x6080) (put-u64! ram 0x6028 0x6040) (put-u32! ram 0x6030 2)
+  (put-u64! ram 0x6048 8388608) (put-u32! ram 0x6050 1)
+  (put-u64! ram 0x6058 0xfeb00000) (put-u64! ram 0x6060 4096) (put-u32! ram 0x6068 2)
+  (slice-memcpy! ram 0x6080 cmd 0 (len cmd)) (put! ram (+ 0x6080 (len cmd)) 0)
+  (field-put! Serial packed uart 0 1)
+  (return (call-leaf mark_dirty 0x6000 4096)))
+
+;; The real PVH string is also used after a full wipe.
+(def- start_info ((ram (slice u8 mut))) -> i64
+  (return (call-leaf pvh ram (bytes "alienfs.defer alienos.packed-com1"))))
+
+;; Reload only file-backed bytes, leaving BSS and the cold allocation untouched on a fresh mapping.
+(def- install_image ((ram (slice u8 mut)) (io (slice u8))) -> i64
+  (let ((i i64 0))
+    (while (< i (static-get phCount))
+      (let ((o i64 (+ 8192 (* i 56))))
+        (if (= (field-get BootPhdr kind io o) 1)
+          (let ((a i64 (field-get BootPhdr paddr io o)) (n i64 (field-get BootPhdr filesz io o)))
+            (if (> n 0) (slice-memcpy! ram a io (+ 3145728 a) n)))))
+      (set! i (+ i 1))))
+  (return (call-leaf start_info ram)))
+
+;; Drop KVM PV, nested SVM and PMU leaves. Also mask VMX, SVM and performance counter features.
+(def- filter_cpuid ((buf (slice u8 mut)) (cap i64)) -> i64
+  (let ((n i64 (load-u32 buf 0)) (i i64 0) (out i64 0))
+    (if (> n cap) (return -1))
+    (while (< i n)
+      (let* ((o i64 (+ 8 (* i 40))) (f i64 (load-u32 buf o)) (ecx i64 (+ o 20)))
+        (if (and (or (< f 0x40000000) (> f 0x4fffffff)) (!= f 0x8000000a))
+          (progn
+            (if (or (= f 10) (= f 0x80000022)) (slice-memset! buf (+ o 12) 0 16))
+            (if (= f 1) (put-u32! buf ecx (bit-and (load-u32 buf ecx) 0x7fffffdf)))
+            (if (= f 0x80000001) (put-u32! buf ecx (bit-and (load-u32 buf ecx) 0xff7ffffb)))
+            (if (!= i out) (slice-memcpy! buf (+ 8 (* out 40)) buf o 40))
+            (set! out (+ out 1)))))
+      (set! i (+ i 1)))
+    (put-u32! buf 0 out)
+    (return (call-leaf vcpu_io 0x4008ae90 16384))))
+
+;; Require KVM_CAP_ENFORCE_PV_FEATURE_CPUID; retry only E2BIG and never overrun the 2048-entry window.
+(def- setup_cpuid ((io (slice u8 mut))) -> i64
+  (let ((k i64 (static-get kfd)) (cap i64 256))
+    (slice-memset! io 16384 0 104)
+    (put-u32! io 16384 190) (put-u64! io 16392 1)
+    (if (or (<= (linux-syscall 16 k 0xae03 190) 0) (!= (call-leaf vcpu_io 0x4068aea3 16384) 0)) (return -1))
+    (while (<= cap 2048)
+      (slice-sub buf io 16384 (+ 8 (* cap 40)))
+      (slice-memset! buf 0 0 (len buf)) (put-u32! buf 0 cap)
+      (let ((rc i64 (linux-syscall 16 k 0xc008ae05 (call-leaf addr 16384))))
+        (if (= rc 0) (return (call-leaf filter_cpuid buf cap)))
+        (if (!= rc -7) (return -1)))
+      (set! cap (* cap 2)))
+    (return -1)))
+
+;; 32-bit protected mode. Keep the original APIC base and save this flat state for the paging flush.
+(def- flat32 () -> i64
+  (slice-sub sr wk_io 100000 312)
+  (if (!= (call-leaf vcpu_io 0x8138ae83 100000) 0) (return -1))
+  (slice-memset! sr 0 0 272) (slice-memset! sr 280 0 32)
+  (let ((i i64 0))
+    (while (< i 144)
+      (put-u32! sr (+ i 8) 0xffffffff) (put-u16! sr (+ i 12) (if (= i 0) 8 16))
+      (put! sr (+ i 14) (if (= i 0) 11 3)) (put! sr (+ i 15) 1)
+      (put! sr (+ i 17) 1) (put! sr (+ i 18) 1) (put! sr (+ i 20) 1)
+      (set! i (+ i 24))))
+  (put-u32! sr 152 0x67) (put! sr 158 11) (put! sr 159 1)
+  (put! sr 182 2) (put! sr 190 1) (put-u64! sr 224 0x11)
+  (if (!= (call-leaf vcpu_io 0x4138ae84 100000) 0) (return -1))
+  (slice-memset! wk_io 101000 0 144)
+  (put-u64! wk_io 101008 0x6000) (put-u64! wk_io 101128 (load-u64 xen 0)) (put-u64! wk_io 101136 2)
+  (return (call-leaf vcpu_io 0x4090ae82 101000)))
+
+;; Register a half-open interval; only the two guard slots have KVM_MEM_LOG_DIRTY_PAGES.
+(def- slot ((idx i64) (lo i64) (hi i64)) -> i64
+  (put-u32! wk_io 3072 idx) (put-u32! wk_io 3076 (if (= idx 0) 0 1))
+  (put-u64! wk_io 3080 lo) (put-u64! wk_io 3088 (- hi lo))
+  (put-u64! wk_io 3096 (+ (static-get guestAddr) lo))
+  (return (linux-syscall 16 (static-get vmfd) 0x4020ae46 (call-leaf addr 3072))))
+
+;; Opening KVM is the first operation inside cold timing. Only known unavailable-device errors skip.
+(def- open_kvm () -> i64
+  (return (linux-syscall 2 (call-leaf cstr 1024 (bytes "/dev/kvm")) 0x80002)))
+
+;; Set up the disk, slot(s), vCPU and kvm_run before handing live windows to the adapter.
+(def- create_vm ((io (slice u8 mut)) (split i64)) -> i64
+  (static-set! hybrid split) (static-set! pending 0)
+  (slice-memset! hostDirty 0 0 256) (slice-memset! uart 0 0 80)
+  (let ((k i64 (call-leaf open_kvm)) (lo i64 (load-u64 elfSpan 8)) (hi i64 (load-u64 elfSpan 16)))
+    (if (or (= k -2) (= k -19) (= k -13) (= k -1)) (return 77))
+    (static-set! kfd k)
+    (if (or (< k 0) (!= (linux-syscall 16 k 0xae00 0) 12) (<= (linux-syscall 16 k 0xae03 136) 0)) (return 1))
+    (static-set! vmfd (linux-syscall 16 k 0xae01 0))
+    (if (or (< (static-get vmfd) 0) (and (> (linux-syscall 16 k 0xae03 4) 0)
+              (!= (linux-syscall 16 (static-get vmfd) 0xae47 0xfffbd000) 0))) (return 1))
+    (static-set! guestAddr (linux-syscall 9 0 8388608 3 34 -1 0))
+    (if (or (<= (static-get guestAddr) 0) (!= (linux-syscall 28 (static-get guestAddr) 8388608 10) 0)) (return 1))
+    (if (= split 0)
+      (if (!= (call-leaf slot 0 0 8388608) 0) (return 1))
+      (if (or (= (call-leaf boot_hybrid_span_valid lo hi) 0) (!= (call-leaf slot 0 lo hi) 0)
+              (!= (call-leaf slot 1 0 lo) 0) (!= (call-leaf slot 2 hi 8388608) 0)) (return 1)))
+    (let* ((d i64 (linux-syscall 2 (call-leaf path 1) 0x80800)) (fl i64 (linux-syscall 72 d 3 0)))
+      (if (or (= (call-leaf disk_ok d) 0) (< fl 0) (!= (bit-and fl 3) 0)
+              (!= (linux-syscall 72 d 4 (bit-and fl -2049)) 0)) (return 1))
+      (static-set! diskFd d) (static-set! diskRO 1))
+    (static-set! vfd (linux-syscall 16 (static-get vmfd) 0xae41 0))
+    (static-set! runSize (linux-syscall 16 k 0xae04 0))
+    (if (or (< (static-get vfd) 0) (< (static-get runSize) 2352)) (return 1))
+    (static-set! runAddr (linux-syscall 9 0 (static-get runSize) 3 1 (static-get vfd) 0))
+    (if (or (<= (static-get runAddr) 0) (!= (call-leaf setup_cpuid io) 0) (!= (call-leaf flat32) 0)) (return 1))
+    (static-set! pvMasked 1)
+    (return 0)))
+
+;; A failed run exits the single-purpose process. Successful rounds must release every VM before reuse.
+(def- destroy_vm () -> i64
+  (if (or (!= (linux-syscall 11 (static-get runAddr) (static-get runSize)) 0)
+          (!= (call-leaf close_fd (static-get vfd)) 0) (!= (linux-syscall 11 (static-get guestAddr) 8388608) 0)
+          (!= (call-leaf close_fd (static-get vmfd)) 0) (!= (call-leaf close_fd (static-get kfd)) 0)
+          (!= (call-leaf close_fd (static-get diskFd)) 0)) (return -1))
+  (static-set! runAddr 0) (static-set! guestAddr 0) (static-set! runSize 0)
+  (return 0))
+
+;; Host DMA is invisible to KVM's dirty log. Track even partially completed preads and the used ring.
+(def- chain ((vb (slice u8 mut)) (ram (slice u8 mut)) (head i64) (dmaPlan (slice u8 mut))) -> i64
+  (put-u64! dmaPlan 0 head)
+  (let* ((rc i64 (call-leaf bw_vblk_parse_chain vb ram dmaPlan)) (off i64 (load-u64 dmaPlan 8)) (i i64 0)
+         (used i64 (load-u64 vb 112)) (idx i64 (bit-and (load-u16 vb 122) (- (load-u32 vb 84) 1))))
+    (if (< rc 0) (return -1))
+    (call-leaf mark_dirty (load-u64 dmaPlan 0) 1)
+    (while (and (= rc 1) (< i (load-u64 dmaPlan 16)))
+      (let ((a i64 (load-u64 dmaPlan (+ 40 (* i 16)))) (n i64 (load-u64 dmaPlan (+ 48 (* i 16)))))
+        (call-leaf mark_dirty a n)
+        (if (!= (call-leaf pread_all (static-get diskFd) (+ (static-get guestAddr) a) n off) 0)
+          (progn (put-u64! dmaPlan 24 1) (put-u64! dmaPlan 32 1) (break)))
+        (set! off (+ off n)))
+      (set! i (+ i 1)))
+    (call-leaf mark_dirty (+ (+ used 4) (* idx 8)) 8) (call-leaf mark_dirty (+ used 2) 2)
+    (put-u64! dmaPlan 8 head)
+    (return (call-leaf bw_vblk_pub_used vb ram dmaPlan))))
+
+;; QueueNotify: consume a bounded producer delta. A malformed descriptor requires a guest reset.
+(def- notify ((vb (slice u8 mut)) (ram (slice u8 mut)) (plan (slice u8 mut))) -> i64
+  (if (or (= (load-u32 vb 88) 0) (= (bit-and (load-u32 vb 72) 4) 0) (= (call-leaf bw_vblk_validate_queue vb) 0)) (return 0))
+  (fence-acq)
+  (let* ((av i64 (load-u64 vb 104)) (qn i64 (load-u32 vb 84)) (end i64 (load-u16 ram (+ av 2)))
+         (i i64 (load-u16 vb 120)) (bad i64 (if (> (bit-and (- end i) 65535) qn) 1 0)))
+    (while (and (= bad 0) (!= i end))
+      (let ((head i64 (load-u16 ram (+ (+ av 4) (* 2 (bit-and i (- qn 1)))))))
+        (set! i (bit-and (+ i 1) 65535)) (put-u16! vb 120 i)
+        (if (!= (call-leaf chain vb ram head plan) 0) (set! bad 1))))
+    (if (!= bad 0) (put-u32! vb 72 (bit-or (load-u32 vb 72) 64)))
+    (return 0)))
+
+;; Reject cross-aperture or malformed accesses before the shared VirtIO-MMIO v2 register decoder.
+(def- mmio ((vb (slice u8 mut)) (run (slice u8 mut)) (ram (slice u8 mut)) (plan (slice u8 mut))) -> i64
+  (let* ((off i64 (- (load-u64 run 32) 0xfeb00000)) (n i64 (load-u32 run 48)) (wr i64 (at run 52)))
+    (if (or (> wr 1) (= n 0) (> n 8) (u>= off 4096) (> n (- 4096 off))) (return -1))
+    (slice-sub data run 40 8)
+    (if (= wr 0) (return (call-leaf bw_vblk_mmio_rd vb data off n)))
+    (let ((rc i64 (call-leaf bw_vblk_mmio_wr vb data off n)))
+      (if (= rc 1) (return (call-leaf notify vb ram plan)))
+      (return rc))))

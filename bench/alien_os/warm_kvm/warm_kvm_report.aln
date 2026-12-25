@@ -1,0 +1,396 @@
+;;; Emit the original schema and terminal report without libc formatting or floating point.
+;;; All templates are fixed. Metadata and path text are never interpreted as format strings.
+(static-i64 endPos 327680)
+(static-i64 nested 0)
+(static-i64 argsUsed 0)
+(static-buf fields 512)
+(static-buf sorted 248)
+(static-i64 sampleSum 0)
+
+;; Catalog strings are staged once outside every timing interval. Separate leaves keep .rodata in registers.
+(def- stage_text ((io (slice u8 mut)) (offset i64) (s (slice u8))) -> i64
+  (return (call-leaf copy_text io offset s 0)))
+(def- headers ((io (slice u8 mut))) -> i64
+  (return (call-leaf stage_text io 600000 (bytes "{
+  \"schema\": \"alien-os-warm-kvm-bench/2\",
+  \"runs\": 31,
+  \"warmup\": 1,
+  \"percentile_method\": \"nearest-rank\",
+  \"units\": \"ns\",
+  \"clock\": \"CLOCK_MONOTONIC_RAW\",
+  \"meta\": {
+    \"kernel\": \"%s\",
+    \"cpu_model\": \"%s\",
+    \"nested_virtualization\": %b,
+    \"pinned_requested_cpus\": %b,
+    \"cpu_set\": [%d, %d],
+    \"cpu_set_fallback\": %b,
+    \"irqchip\": \"none (no KVM_CREATE_IRQCHIP; no in-kernel LAPIC/PIT)\",
+    \"guest_ram_bytes\": 8388608,
+    \"guest_pages_total\": 2048,
+    \"serial_transport\": \"pvh-packed-com1\",
+    \"elf_rw_start\": %d,
+    \"elf_rw_end\": %d,
+    \"elf_rw_bytes\": %d,
+    \"dirty_logged_guard_bytes\": %d,
+    \"dirty_pages_pvh_mean\": %m,
+    \"dirty_pages_pvh_max\": %d,
+    \"dirty_pages_pre_banner_mean\": %m,
+    \"dirty_pages_pre_banner_max\": %d,
+    \"dirty_pages_ready_mean\": %m,
+    \"dirty_pages_ready_max\": %d,
+    \"io_exits_pre_banner_to_banner\": %d,
+    \"io_exits_pre_banner_to_ps\": %d,
+    \"io_exits_ready_to_ps\": %d
+  },
+  \"isolation_witness\": {
+    \"workload\": \"spawn secret + send 0 0 SECRET_CANARY_LEAK_TEST + blk-write 0 leak + guest guard-page writes + host canary\",
+    \"restore_mode\": \"hybrid 3-slot: full copy of ELF RW segment (%d B) + KVM_MEM_LOG_DIRTY_PAGES selective restore on remaining %d B (%g MiB) + host DMA/canary bitmap\",
+    \"vcpu_restore\": \"full (sregs, regs, vcpu_events, debugregs, xsave, xcrs, mp_state, TSC offset, %d msrs via KVM_GET_MSR_INDEX_LIST, virtio, com1; no irqchip)\",
+    \"pv_cpuid_masked\": %b,
+    \"msrs_restored_count\": %d,
+    \"msrs_required_count\": 13,
+    \"pvh_snapshot_sha256\": \"%h\",
+    \"pre_banner_snapshot_sha256\": \"%h\",
+    \"ready_snapshot_sha256\": \"%h\",
+    \"pvh_vcpu_sha256\": \"%h\",
+    \"pre_banner_vcpu_sha256\": \"%h\",
+    \"ready_vcpu_sha256\": \"%h\",
+    \"pre_banner_vs_ready_vcpu_distinct\": %b,
+    \"snapshot_note\": \"banner emission is register/COM1-I/O driven so pre_banner and ready differ in vCPU state (RIP/regs) while 8 MiB RAM may remain identical\",
+    \"disk_sha256\": \"%h\",
+    \"disk_readonly\": %b,
+    \"disk_verified_rounds\": %d,
+    \"disk_mismatches_total\": %d,
+    \"pre_restore_secret_seen\": %d,
+    \"pre_restore_ram_dirty_seen\": %d,
+    \"pre_restore_canary_seen\": %d,
+    \"sha256_verified_rounds\": %d,
+    \"sha256_total_rounds\": %d,
+    \"byte_mismatches_total\": %d,
+    \"secret_canary_leaks\": %d,
+    \"vcpu_state_verified_rounds\": %d,
+    \"vcpu_state_mismatches_total\": %d,
+    \"guest_ps_and_mem_verified_rounds\": %d,
+    \"guest_ps_and_mem_clean\": %b
+  },
+  \"results\": {
+"))))
+
+;; Each result is a pair (key, timing_scope), in wire order. Reuse the same key for stdout.
+(def- series ((io (slice u8 mut))) -> i64
+  (return (call-leaf stage_text io 604096 (bytes "cold_kvm_banner
+host-open-to-banner
+cold_kvm_ps
+host-open-to-ps
+warm_full_memset_pvh_banner
+full-8MiB-memset-to-banner
+warm_full_memset_pvh_ps
+full-8MiB-memset-to-ps
+warm_dirty_pvh_banner
+hybrid-rw-plus-dirty-pvh-to-banner
+warm_dirty_pvh_ps
+hybrid-rw-plus-dirty-pvh-to-ps
+warm_dirty_pre_banner_banner
+hybrid-rw-plus-dirty-snapshot-to-banner
+warm_dirty_pre_banner_ps
+hybrid-rw-plus-dirty-snapshot-to-ps
+warm_dirty_ready_reset
+hybrid-rw-plus-dirty-snapshot-to-ready
+warm_dirty_ready_ps
+hybrid-rw-plus-dirty-snapshot-ready-to-ps
+linux_posix_spawn
+spawn-to-ready
+linux_fork_exec
+fork-to-ready
+linux_unshare_user_mnt_pid
+unshare-launch-to-ready
+"))))
+
+;; Reuse the same rank calculations for both presentations. The only optional arm is unshare.
+(def- arm_formats ((io (slice u8 mut))) -> i64
+  (return (call-leaf stage_text io 606144 (bytes "    \"%s\": {
+      \"timing_scope\": \"%s\",
+      \"status\": \"ok\",
+      \"runs\": 31,
+      \"min_ns\": %d,
+      \"median_ns\": %d,
+      \"p95_ns\": %d,
+      \"p99_ns\": %d,
+      \"max_ns\": %d,
+      \"mean_ns\": %m,
+      \"samples_ns\": [|    \"%s\": {
+      \"timing_scope\": \"%s\",
+      \"status\": \"skipped\",
+      \"skip_reason\": \"unshare unavailable\"
+    }|  %a median=%t us  p95=%t us|  (restored=%m/2048 pgs)|  (restored=%m/2048 pgs, io=%d)|  (io=%d)|AlienOS Warm KVM Reset Benchmark (31 runs, CPUs %d,%d %s, %d MSRs, PV-CPUID masked):\n|  ISOLATION WITNESS: %d/%d RAM SHA-256 + %d/%d vCPU/MSR + %d/%d disk SHA-256 + %d/%d/%d pre-dirty verified (mismatches=%d, leaks=%d)\n|]\n    }|  }\n}\n|"))))
+
+;; A JSON-safe public version: copy only the numeric kernel release, not a build tag or hostname.
+(def- kernel_meta ((io (slice u8 mut))) -> i64
+  (call-leaf stage_text io 450000 (bytes "Linux"))
+  (if (!= (linux-syscall 63 (call-leaf addr 451000)) 0) (return 0))
+  (let ((i i64 0))
+    (while (< i 39)
+      (let ((c i64 (at io (+ 451130 i))))
+        (if (and (!= c 46) (or (< c 48) (> c 57))) (break))
+        (put! io (+ 450006 i) c))
+      (set! i (+ i 1)))
+    (if (> i 0) (put! io 450005 32))
+    (put! io (+ 450006 i) 0)
+    (return 0)))
+
+;; Stage cpuinfo labels and output atoms separately so no constant pointer escapes into a stack slot.
+(def- host_labels ((io (slice u8 mut))) -> i64
+  (return (call-leaf stage_text io 452000 (bytes "model name|flags| hypervisor|unknown|true|false|pinned|fallback|/proc/cpuinfo|"))))
+
+;; Split a fixed catalog in place. Only constant templates supply the delimiters and offsets.
+(def- split_catalog ((io (slice u8 mut)) (start i64) (sep i64) (offsets i64)) -> i64
+  (let ((i i64 start) (p i64 offsets))
+    (put-u64! io p i)
+    (while (!= (at io i) 0)
+      (if (= (at io i) sep)
+        (progn (put! io i 0) (set! p (+ p 8)) (put-u64! io p (+ i 1))))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Read a bounded prefix containing the first processor's model and flags. Fall back to unknown, never raw uname.
+(def- cpu_meta ((io (slice u8 mut))) -> i64
+  (call-leaf host_labels io)
+  (call-leaf split_catalog io 452000 124 453000)
+  (let ((fd i64 (linux-syscall 2 (call-leaf addr (load-u64 io 453064)) 0x80000))
+        (end i64 454000) (i i64 454000) (model i64 (load-u64 io 453024)))
+    (if (< fd 0) (return model))
+    (while (< end 486768)
+      (let ((r i64 (linux-syscall 0 fd (call-leaf addr end) (- 486768 end))))
+        (if (= r -4) (continue)) (if (<= r 0) (break)) (set! end (+ end r))))
+    (call-leaf close_fd fd)
+    (while (< i end)
+      (let ((j i64 i))
+        (while (and (< j end) (!= (at io j) 10)) (set! j (+ j 1)))
+        (if (= (slice-memcmp io i io 452000 10) 0)
+          (progn
+            (while (and (< i j) (!= (at io i) 58)) (set! i (+ i 1)))
+            (if (< i j)
+              (progn
+                (set! i (+ i 1))
+                (while (and (< i j) (or (= (at io i) 32) (= (at io i) 9))) (set! i (+ i 1)))
+                (set! model i)
+                (let ((stop i64 j))
+                  (while (and (> stop i) (or (= (at io (- stop 1)) 32) (= (at io (- stop 1)) 13)))
+                    (set! stop (- stop 1)))
+                  (put! io (if (> (- stop i) 127) (+ i 127) stop) 0)))))
+          (if (= (slice-memcmp io i io (load-u64 io 453008) 5) 0)
+            (progn
+              (while (<= (+ i 11) j)
+                (if (= (slice-memcmp io i io (load-u64 io 453016) 11) 0) (static-set! nested 1))
+                (set! i (+ i 1)))
+              (break))))
+        (set! i (+ j 1))))
+    (return model)))
+
+;; Accumulate arguments in wire order. Render checks that each template consumes exactly this many words.
+(def- arg ((v i64)) -> i64
+  (put-u64! fields (static-get argsUsed) v)
+  (static-set! argsUsed (+ (static-get argsUsed) 8))
+  (return 0))
+
+;; Emit a nonnegative integer or fixed point value with optional left padding.
+(def- decimal ((io (slice u8 mut)) (pos i64) (value i64) (places i64) (width i64)) -> i64
+  (let ((p i64 pos) (digits i64 1) (x i64 value) (w i64 width))
+    (while (>= x 10) (set! digits (+ digits 1)) (set! x (/ x 10)))
+    (if (<= digits places) (set! digits (+ places 1)))
+    (if (> places 0) (set! digits (+ digits 1)))
+    (while (> w digits) (put! io p 32) (set! p (+ p 1)) (set! w (- w 1)))
+    (let ((i i64 0) (v i64 value))
+      (while (< i digits)
+        (let ((o i64 (- (+ p digits) (+ i 1))))
+          (if (and (> places 0) (= i places)) (put! io o 46)
+            (progn (put! io o (+ 48 (mod v 10))) (set! v (/ v 10)))))
+        (set! i (+ i 1))))
+    (return (+ p digits))))
+
+;; Exact fixed-point nearest-even rounding for microseconds and guard MiB.
+(def- rounded ((v i64) (d i64)) -> i64
+  (let ((q i64 (/ v d)) (twice i64 (* 2 (mod v d))))
+    (return (+ q (if (or (> twice d) (and (= twice d) (!= (bit-and q 1) 0))) 1 0)))))
+
+;; Lowercase digest encoding.
+(def- hex_digit ((v i64)) -> i64 (return (+ v (if (< v 10) 48 87))))
+
+;; %s: bounded text, %a: padded arm name, %b: boolean, %d: decimal, %h: digest,
+;; %m: mean of 31 observations, %g: MiB, %t: microseconds. Only the templates above are accepted.
+(def- substitute ((io (slice u8 mut)) (pos i64) (c i64) (v i64)) -> i64
+  (if (= c 100) (return (call-leaf decimal io pos v 0 0)))
+  (if (= c 109) (return (call-leaf decimal io pos (/ (+ (* v 10) 15) 31) 1 0)))
+  (if (= c 103) (return (call-leaf decimal io pos (call-leaf rounded (* v 100) 1048576) 2 0)))
+  (if (= c 116) (return (call-leaf decimal io pos (call-leaf rounded v 100) 1 7)))
+  (if (= c 104)
+    (let ((i i64 0))
+      (while (< i 32)
+        (let ((b i64 (at digests (+ (* v 32) i))) (o i64 (+ pos (* 2 i))))
+          (put! io o (call-leaf hex_digit (shr b 4))) (put! io (+ o 1) (call-leaf hex_digit (bit-and b 15))))
+        (set! i (+ i 1)))
+      (return (+ pos 64))))
+  (if (or (= c 115) (= c 97) (= c 98))
+    (let ((p i64 pos) (off i64 (if (= c 98) (load-u64 io (if (= v 0) 453040 453032)) v)))
+      (while (!= (at io off) 0)
+        (let ((b i64 (at io off)))
+          (put! io p (if (or (< b 32) (> b 126) (= b 34) (= b 92)) 95 b)))
+        (set! off (+ off 1)) (set! p (+ p 1)))
+      (if (= c 97) (while (< p (+ pos 28)) (put! io p 32) (set! p (+ p 1))))
+      (return p)))
+  (return -1))
+
+;; One forward scan per template, with a 64 KiB output budget and no dynamic format arguments.
+(def- render ((io (slice u8 mut)) (id i64)) -> i64
+  (let ((i i64 (if (< id 0) 600000 (load-u64 io (+ 609000 (* id 8))))) (k i64 0) (p i64 (static-get endPos)))
+    (while (!= (at io i) 0)
+      (if (> p 393216) (return -1))
+      (if (= (at io i) 37)
+        (progn
+          (set! i (+ i 1))
+          (if (>= k (static-get argsUsed)) (return -1))
+          (set! p (call-leaf substitute io p (at io i) (load-u64 fields k)))
+          (if (< p 0) (return -1))
+          (set! k (+ k 8)))
+        (progn (put! io p (at io i)) (set! p (+ p 1))))
+      (set! i (+ i 1)))
+    (if (!= k (static-get argsUsed)) (return -1))
+    (static-set! argsUsed 0) (static-set! endPos p)
+    (return 0)))
+
+;; Record measured metadata rather than relying on a checked-in results file.
+(def- json_header ((io (slice u8 mut))) -> i64
+  (call-leaf kernel_meta io)
+  (call-leaf arg 450000) (call-leaf arg (call-leaf cpu_meta io)) (call-leaf arg (static-get nested))
+  (call-leaf arg (- 1 (static-get fallback))) (call-leaf arg (static-get cpuA)) (call-leaf arg (static-get cpuB))
+  (call-leaf arg (static-get fallback))
+  (let* ((lo i64 (load-u64 elfSpan 8)) (hi i64 (load-u64 elfSpan 16)) (hot i64 (- hi lo)) (guard i64 (- 8388608 hot))
+         (i i64 0))
+    (call-leaf arg lo) (call-leaf arg hi) (call-leaf arg hot) (call-leaf arg guard)
+    (while (< i 96)
+      (call-leaf arg (field-get Metrics pages counts i)) (call-leaf arg (field-get Metrics peak counts i))
+      (set! i (+ i 32)))
+    (call-leaf arg (field-get Metrics banner counts 32)) (call-leaf arg (field-get Metrics ps counts 32))
+    (call-leaf arg (field-get Metrics ps counts 64))
+    (call-leaf arg hot) (call-leaf arg guard) (call-leaf arg guard))
+  (call-leaf arg (static-get msrCount)) (call-leaf arg (static-get pvMasked)) (call-leaf arg (static-get msrCount))
+  (let ((slot i64 1)) (while (<= slot 6) (call-leaf arg slot) (set! slot (+ slot 1))))
+  (call-leaf arg (if (!= (slice-memcmp digests 160 digests 192 32) 0) 1 0)) (call-leaf arg 0)
+  (call-leaf arg (static-get diskRO)) (call-leaf arg (static-get verifiedDisk)) (call-leaf arg (static-get diskErrors))
+  (call-leaf arg (static-get preSecret)) (call-leaf arg (static-get preDirty)) (call-leaf arg (static-get preCanary))
+  (call-leaf arg (static-get verifiedRAM)) (call-leaf arg (static-get total)) (call-leaf arg (static-get byteErrors))
+  (call-leaf arg (static-get leaks)) (call-leaf arg (static-get verifiedCPU)) (call-leaf arg (static-get cpuErrors))
+  (call-leaf arg (static-get verifiedGuest)) (call-leaf arg (if (= (static-get verifiedGuest) (static-get total)) 1 0))
+  (return (call-leaf render io -1)))
+
+;; A fixed 31-element insertion sort leaves the original time series untouched. Reject missing samples.
+(def- stats ((id i64)) -> i64
+  (let ((i i64 0) (sum i64 0))
+    (while (< i 248)
+      (let ((v i64 (load-u64 samples (+ (* id 256) i))) (j i64 i))
+        (if (<= v 0) (return -1))
+        (set! sum (+ sum v))
+        (while (and (> j 0) (> (load-u64 sorted (- j 8)) v))
+          (put-u64! sorted j (load-u64 sorted (- j 8))) (set! j (- j 8)))
+        (put-u64! sorted j v))
+      (set! i (+ i 8)))
+    (static-set! sampleSum sum)
+    (return 0)))
+
+;; Nearest rank for 31 samples: median=16, p95=30, p99=31 (one-based).
+(def- json_arm ((io (slice u8 mut)) (id i64)) -> i64
+  (call-leaf arg (load-u64 io (+ 608000 (* id 16)))) (call-leaf arg (load-u64 io (+ 608008 (* id 16))))
+  (if (and (= id 12) (= (static-get unsharePath) 0)) (return (call-leaf render io 1)))
+  (if (!= (call-leaf stats id) 0) (return -1))
+  (call-leaf arg (load-u64 sorted 0)) (call-leaf arg (load-u64 sorted 120)) (call-leaf arg (load-u64 sorted 232))
+  (call-leaf arg (load-u64 sorted 240)) (call-leaf arg (load-u64 sorted 240)) (call-leaf arg (static-get sampleSum))
+  (if (!= (call-leaf render io 0) 0) (return -1))
+  (let ((i i64 0) (p i64 (static-get endPos)))
+    (while (< i 248)
+      (if (> i 0) (progn (put! io p 44) (put! io (+ p 1) 32) (set! p (+ p 2))))
+      (set! p (call-leaf decimal io p (load-u64 samples (+ (* 256 id) i)) 0 0))
+      (set! i (+ i 8)))
+    (static-set! endPos p))
+  (return (call-leaf render io 8)))
+
+;; Write a private exclusive sibling, check close and aliases again, then atomically rename.
+(def- commit_json ((io (slice u8 mut))) -> i64
+  (let ((o i64 (load-u64 paths 24)) (n i64 0) (i i64 0) (tmp i64 (call-leaf addr 420000)))
+    (while (!= (at io (+ o n)) 0) (set! n (+ n 1)))
+    ;; Retain the original .tmp.XXXXXX length, including for paths near NAME_MAX.
+    (if (or (> n 4084) (!= (linux-syscall 318 (call-leaf addr 419900) 6 0) 6)) (return -1))
+    (slice-memcpy! io 420000 io o n)
+    (set! n (+ 420000 n))
+    (put-u32! io n 0x706d742e) (put! io (+ n 4) 46) (set! n (+ n 5))
+    (while (< i 6)
+      (let ((b i64 (bit-and (at io (+ 419900 i)) 31)))
+        (put! io n (if (< b 26) (+ 97 b) (+ 24 b))))
+      (set! n (+ n 1)) (set! i (+ i 1)))
+    (put! io n 0)
+    (let ((fd i64 (linux-syscall 2 tmp 0x800c1 384)))
+      (if (< fd 0) (return -1))
+      (let* ((rc i64 (call-leaf write_all fd (call-leaf addr 327680) (- (static-get endPos) 327680)))
+             (cl i64 (call-leaf close_fd fd)))
+        (if (and (= rc 0) (= cl 0) (= (call-leaf report_alias io) 0) (= (linux-syscall 82 tmp (call-leaf path 3)) 0))
+          (return 0))
+        (let ((_ i64 (linux-syscall 87 tmp))) (return -1))))))
+
+;; Terminal annotations are attached only to the same five series as the standalone baseline.
+(def- text_arm ((io (slice u8 mut)) (id i64)) -> i64
+  (if (!= (call-leaf stats id) 0) (return -1))
+  (call-leaf arg (load-u64 io (+ 608000 (* id 16))))
+  (call-leaf arg (load-u64 sorted 120)) (call-leaf arg (load-u64 sorted 232))
+  (if (!= (call-leaf render io 2) 0) (return -1))
+  (if (or (= id 4) (= id 6) (= id 8))
+    (progn
+      (call-leaf arg (field-get Metrics pages counts (* (- id 4) 16)))
+      (if (= id 6) (call-leaf arg (field-get Metrics banner counts 32)))
+      (return (call-leaf render io (if (= id 6) 4 3)))))
+  (if (or (= id 7) (= id 9))
+    (progn (call-leaf arg (field-get Metrics ps counts (if (= id 7) 32 64))) (return (call-leaf render io 5))))
+  (return 0))
+
+;; Human-readable counters come from the same audit as the JSON, not a second set of constants.
+(def- text_report ((io (slice u8 mut))) -> i64
+  (static-set! endPos 327680)
+  (call-leaf arg (static-get cpuA)) (call-leaf arg (static-get cpuB))
+  (call-leaf arg (load-u64 io (if (= (static-get fallback) 0) 453048 453056))) (call-leaf arg (static-get msrCount))
+  (if (!= (call-leaf render io 6) 0) (return -1))
+  (let ((id i64 0) (limit i64 (if (= (static-get unsharePath) 0) 12 13)))
+    (while (< id limit)
+      (if (!= (call-leaf text_arm io id) 0) (return -1))
+      (put! io (static-get endPos) 10) (static-set! endPos (+ (static-get endPos) 1))
+      (set! id (+ id 1))))
+  (call-leaf arg (static-get verifiedRAM)) (call-leaf arg (static-get total))
+  (call-leaf arg (static-get verifiedCPU)) (call-leaf arg (static-get total))
+  (call-leaf arg (static-get verifiedDisk)) (call-leaf arg (static-get total))
+  (call-leaf arg (static-get preSecret)) (call-leaf arg (static-get preDirty)) (call-leaf arg (static-get preCanary))
+  (call-leaf arg (+ (static-get byteErrors) (+ (static-get cpuErrors) (static-get diskErrors))))
+  (call-leaf arg (static-get leaks))
+  (if (!= (call-leaf render io 7) 0) (return -1))
+  (return (call-leaf write_all 1 (call-leaf addr 327680) (- (static-get endPos) 327680))))
+
+;; Ignore SIGPIPE. The 32-byte kernel sigaction is handler (SIG_IGN = 1), flags, restorer and mask.
+(def- ignore_sigpipe ((io (slice u8 mut))) -> i64
+  (slice-memset! io 2048 0 32)
+  (put-u64! io 2048 1)
+  (return (linux-syscall 13 13 (call-leaf addr 2048) 0 8)))
+
+;; Publish the complete report before printing success. The JSON file is the result: once it is renamed
+;; into place a full or closed stdout must not turn a published report into a failure.
+(def warm_publish ((io (slice u8 mut))) -> i64
+  (call-leaf unpack_report io)
+  (call-leaf headers io) (call-leaf series io) (call-leaf arm_formats io)
+  (call-leaf split_catalog io 604096 10 608000) (call-leaf split_catalog io 606144 124 609000)
+  (if (!= (call-leaf json_header io) 0) (return -1))
+  (let ((id i64 0))
+    (while (< id 13)
+      (if (!= (call-leaf json_arm io id) 0) (return -1))
+      (if (< id 12) (progn (put! io (static-get endPos) 44) (static-set! endPos (+ (static-get endPos) 1))))
+      (put! io (static-get endPos) 10) (static-set! endPos (+ (static-get endPos) 1))
+      (set! id (+ id 1))))
+  (if (or (!= (call-leaf render io 9) 0) (!= (call-leaf commit_json io) 0)) (return -1))
+  (call-leaf ignore_sigpipe io)
+  (call-leaf text_report io)
+  (return 0))

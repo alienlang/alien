@@ -40,7 +40,7 @@ The bootable x86-64 image separates verified Typed Alien-S Layer-0 leaves from m
   - Identity-linked ELF64 linker script keeping `.multiboot2` and `.note.Xen` in the first 32 KiB.
   - Splits hot `.data` + `.bss` into a 92 KiB `:data` `PT_LOAD` (`ASSERT <= 96 KiB`), places cold `SHT_NOBITS` `.bss.cold` in a 488 KiB `:cold` `PT_LOAD` (dirty-logged in Slot 2), and maps `.alien.leaves` at the emitter's address within 8 MiB RAM.
 - **`examples/alien_os/boot_x64/kvm_boot.c`:**
-  - Standalone Linux `/dev/kvm` launcher combining Pure-Alien CLI parsing, COM1 UART state machine, vCPU orchestration, SHA-256 warm-checkpoint auditing, POSIX/Linux syscall orchestration, and benchmark orchestration (`kvm_boot_{main,cli,com1,vmm,warm,bench,bench_fmt,sys}.aln`) with thin C KVM/syscall shims (`kvm_boot.c`) and shared headers `kvm_boot_elf.h`, `kvm_boot_policy.h`, `kvm_boot_warm_cpu.h`, `kvm_boot_virtio.h`, and `boot_bench_protocol.h`.
+  - Standalone Linux `/dev/kvm` launcher combining Pure-Alien CLI parsing, COM1 UART state machine, vCPU orchestration, SHA-256 warm-checkpoint auditing, POSIX/Linux syscall orchestration, and benchmark orchestration (`kvm_boot_{main,cli,com1,vmm,warm,bench,bench_fmt,sys}.aln`) with thin C KVM/syscall shims (`kvm_boot.c`) and its headers `kvm_boot_elf.h`, `kvm_boot_policy.h`, `kvm_boot_virtio.h`, and `boot_bench_protocol.h`. `kvm_boot_warm_cpu.h` is a C layout reference that no launcher includes. The standalone `warm_kvm_bench` includes none of these headers.
   - Configures 8 MiB guest RAM, pre-KVM ELF64/PVH staging with strict 4 KiB page-level W^X, fail-closed COM1/ACPI port policy, polled COM1 UART with stage-boundary checks and bounded `poll()` EOF drain, interactive/scripted execution, test-only quirks, and cold, warm-VM, and user-ELF benchmarks.
 - **`examples/alien_os/boot_x64/vmm_policy_test.aln`:** Pure-Alien host unit test exercising `kvm_boot_policy.h` port allowlist boundaries, `kvm_run` payload overflow checks, dirty-bitmap bounds, hybrid span bounds, and CLI path guards with fail-closed `check!` assertions (`VMM-POLICY PASS`).
 - **`examples/alien_os/boot_x64/boot_probe.S`:** Static, libc-free x86-64 Linux binary emitting `"ready\n"` via raw `write`/`exit` syscalls as the readiness baseline for `--bench-boot`.
@@ -190,7 +190,7 @@ Test-only quirks (interactive and `--script` modes only; rejected in benchmark m
 - **`--blk-stall`:** Never completes a request. At shutdown, `kvm_boot` fails unless the guest reset the device after the stall, otherwise printing how many stalled requests were reset.
 - **`--no-start-info`:** Enters the PVH entry point with `EBX = 0` to test boot-protocol rejection.
 
-Backing disk behavior (`kvm_boot_virtio.aln` for `kvm_boot`; `kvm_boot_virtio.h` for `warm_kvm_bench.c`):
+Backing disk behavior (`kvm_boot_virtio.aln` for `kvm_boot`; [`warm_kvm_vmm.aln`](../bench/alien_os/warm_kvm/warm_kvm_vmm.aln) with the shared Typed Alien-S VirtIO leaves for `warm_kvm_bench`):
 
 - Interactive, scripted, and standalone cold-boot (`--bench-boot`) modes create or extend a missing or empty `--disk FILE` to 1 MiB (2,048 sectors of 512 bytes).
 - Combined (`--bench` / `--bench-boot --bench-warm`) and warm-only (`--bench-warm`) modes open an existing image `O_RDONLY` and reject report paths aliasing the disk or kernel ELF. The volume must be a clean AlienFS disk of at least 256 sectors with free log space and no `warm-reset-probe` key; guest writes are rejected.
@@ -293,21 +293,29 @@ The warm benchmark keeps one single-vCPU VM per checkpoint (PVH entry, pre-banne
 
 Both `kvm_boot` and the standalone harness validate the private RAM checkpoint and hot RW slot and reject short, out-of-range, or nonzero-padding dirty bitmaps before copying. The standalone harness accepts `--cpus A,B` (invalid or duplicate indices return `2`).
 
+Run `./build/alien-run --lib-dir lib bench/alien_os/warm_kvm/run_warm_kvm_bench.aln --cpus 32,33` for the standalone benchmark. It falls back to two allowed CPUs if needed. Add `--json PATH` to keep the `alien-os-warm-kvm-bench/2` report, or `--write-results` to replace the tracked capture explicitly.
+
+- [`build_warm_kvm.aln`](../bench/alien_os/warm_kvm/build_warm_kvm.aln) builds the VMM and reporter as separate freestanding Typed Alien-S objects. Both pass `alien-ir-verify --strict-unpriv --allow-syscall --allow-static-mut` against the emitted MIR and object before linking. The [C entry shim](../bench/alien_os/warm_kvm/warm_kvm_bench.c) lends mapped windows to the leaves and calls the real libc `posix_spawn` with file actions. No boot host object is linked into the standalone binary.
+- The 13 series cover cold boot, full wipe, dirty PVH, pre-banner, ready and Linux launches. Each has one warmup and 31 measured runs. Only the namespace rival can skip, and only on its warmup. The [reporter](../bench/alien_os/warm_kvm/warm_kvm_report.aln) keeps the samples in collection order and calculates nearest-rank percentiles from a sorted copy.
+- The standalone [isolation witness](../bench/alien_os/warm_kvm/warm_kvm_restore.aln) runs 37 untimed cycles (1 PVH, 5 pre-banner, 31 ready). Before each restore it requires the IPC secret, changed RAM, a rotating host canary and both guest guard-page values. Afterward it checks the CPU and devices, all 8 MiB by SHA-256 and byte comparison, the absence of the secret, the read-only disk and live `ps`/`mem` replies. A failed audit cannot publish a report.
+- The full-wipe baseline clears all 8 MiB with one `pread64` from a hole in an empty 2 MiB hugetlb memfd. The kernel clears each 2 MiB span in bulk, so the baseline matches the original libc `memset`, and no huge pages are reserved. `/dev/zero` clears only 4 KiB at a time and measured about 1.2x slower here. It is used only without hugetlb support or when `RLIMIT_FSIZE` is below 8 MiB, with a note on stderr that the runner forwards. The descriptor is opened outside the timed interval and closed with its VM.
+- Exit status follows the JSON report. Once `--json` is renamed into place the run exits `0`, even if stdout is full or a closed pipe. A report that cannot be written or renamed exits `1`. Loader and guest failures print the specific ELF rule, KVM exit reason, port or COM1 byte before the summary line.
+
 - **PVH full-wipe baseline arms:**
   - `alienos_kvm_warm_banner` (`timing_scope: "reset-to-banner"`): wipes 8 MiB, reloads ELF/PVH and CPU/device state, and boots through `AlienOS x86-64 blk=ok\nos> `.
   - `alienos_kvm_warm_ps` (`timing_scope: "reset-to-ps"`): full-wipe reset through exact `ps active=0\nos> ` reply.
   - `alienos_kvm_warm_ps_delta` (`timing_scope: "banner-to-ps"`): `t_ps - t_banner` per sample.
 - **Selective dirty-page warm-reset arms:**
   - `kernel.ld` splits hot file-backed `.data` + `.bss` into a 92 KiB `:data` `PT_LOAD` (Slot 0, bulk-copied without dirty logging) and cold `SHT_NOBITS` `.bss.cold` into a 488 KiB `:cold` `PT_LOAD` inside dirty-logged Slots 1 and 2.
-  - Slots 1 and 2 restore only pages dirtied by `KVM_MEM_LOG_DIRTY_PAGES` or VirtIO write sites (`vm-mark-host-dirty` in `kvm_boot_virtio.aln` / `vblk_mark_dirty` in `kvm_boot_virtio.h`).
+  - Slots 1 and 2 restore only pages dirtied by `KVM_MEM_LOG_DIRTY_PAGES` or VirtIO write sites (`vm-mark-host-dirty` in `kvm_boot_virtio.aln` / `mark_dirty` in `warm_kvm_vmm.aln`).
   - `alienos_kvm_warm_dirty_banner` (`timing_scope: "pre-banner-reset-to-banner"`): 31 samples of selective restore to pre-banner plus live boot through prompt.
   - `alienos_kvm_warm_dirty_reset` (`timing_scope: "ready-reset"`): 31 samples of selective restore to shell-ready (RAM, vCPU, MSRs, devices).
   - `alienos_kvm_warm_dirty_ps` (`timing_scope: "ready-reset-to-ps"`): 31 samples of selective restore to shell-ready plus live `ps\n` reply (strictly exceeds `ready-reset` on every sample).
 - **Out-of-band isolation witness (`meta.warm_witness = "ring0-ring3-alienfs-read-only"`):**
   - Every warmup and measured round pairs with an untimed dirty/restore audit (32 per checkpoint, 96 total). Timed restores check four canary words; the paired audit verifies full 8 MiB SHA-256 and byte equality against the immutable snapshot and confirms the IPC secret is absent.
   - The witness spawns a Ring-0 domain, sends an IPC secret, runs Ring-3 `kv-svc` and `mover-worker`, mounts AlienFS, confirms `warm-reset-probe` is absent, requires `kv-put` to fail on the read-only disk, and verifies clean `ps`, `mem`, `elf-ps`, and re-execution after restore.
-  - State replay runs through Pure-Alien [`kvm_boot_warm_cpu.aln`](../examples/alien_os/boot_x64/kvm_boot_warm_cpu.aln) in `kvm_boot` (and [`kvm_boot_warm_cpu.h`](../examples/alien_os/boot_x64/kvm_boot_warm_cpu.h) for standalone [`bench/alien_os/warm_kvm/warm_kvm_bench.c`](../bench/alien_os/warm_kvm/warm_kvm_bench.c) alongside [`kvm_boot_elf.h`](../examples/alien_os/boot_x64/kvm_boot_elf.h)), invalidating MMU state (skipping `flat_sregs` flush when `CR0.PG == 0`).
-  - Under strict pinning with Invariant TSC (`CPUID 0x80000007:EDX[8]`) and a verified capture match, `warm_rewind_tsc` rewinds vCPU TSC in one `KVM_SET_DEVICE_ATTR` ioctl.
+  - State replay runs through Pure-Alien [`kvm_boot_warm_cpu.aln`](../examples/alien_os/boot_x64/kvm_boot_warm_cpu.aln) in `kvm_boot` and Typed Alien-S [`warm_kvm_cpu.aln`](../bench/alien_os/warm_kvm/warm_kvm_cpu.aln) in the standalone harness, invalidating MMU state (skipping `flat_sregs` flush when `CR0.PG == 0`).
+  - The standalone harness uses the KVM TSC offset and MSR readback path even when pinned. It needs no host `RDTSC` instruction. The integrated launcher can use its single-ioctl rewind under strict pinning with Invariant TSC and a verified capture match.
   - Warm VMs mask paravirtual CPUID, hide nested virt and PMU, probe MSRs on a disposable vCPU, fail closed if required syscall/SYSENTER/EFER/PAT/APICBASE/TSC_AUX/MISC_ENABLE/events/debug/XCR/MP/XSAVE/TSC controls are missing, and dirty `TSC_AUX`, `DR0`, `XMM0`, and a 2 s TSC offset during audits.
   - Disk length and SHA-256 are verified unchanged by both the VMM and the E2E runner.
 - **Schema `/1` warm metadata:**
@@ -322,12 +330,17 @@ Both `kvm_boot` and the standalone harness validate the private RAM checkpoint a
   - Selective pre-banner to banner: **203.5 µs** median.
   - Selective ready reset to `ps`: **221.2 µs** median.
   - Full-wipe PVH reset: **761.5 µs** to banner, **869.4 µs** to `ps`.
-- **Committed standalone `warm_kvm_bench` JSON capture ([`bench/alien_os/warm_kvm/results.json`](../bench/alien_os/warm_kvm/results.json), AMD EPYC Genoa nested KVM, CPUs `[24, 25]`, 31 runs, 37/37 SHA-256 RAM+vCPU+54 MSRs+disk witness rounds PASS, 0 leaks, `pvh-packed-com1`, shared busy host):**
+- **Committed standalone `warm_kvm_bench` JSON capture ([`bench/alien_os/warm_kvm/results.json`](../bench/alien_os/warm_kvm/results.json), AMD EPYC Genoa nested KVM, CPUs `[24, 25]`, 31 runs, 37/37 SHA-256 RAM+vCPU+54 MSRs+disk witness rounds PASS, 0 leaks, `pvh-packed-com1`, shared busy host; captured from the pre-port C harness):**
+  - Provenance: these numbers predate the Typed Alien-S port and have not been re-captured. They use the same schema, series and timing scopes. See the paired check below for the port's own cost.
   - Selective ready reset: **17.5 us** median (`31.0 us` p95; **10.4x** `linux_posix_spawn` `180.9 us`, **52.4x** `linux_unshare_user_mnt_pid` `916.3 us`; up from `8.98 us` prior baseline while end-to-end boot/banner/`ps` medians dropped `6-44%`, including `14-44%` on selective pre-banner/ready paths).
   - Selective pre-banner to banner: **154.1 us** median (`234.8 us` p95, `8` I/O exits; **1.17x** `linux_posix_spawn`).
   - Selective ready reset to `ps`: **222.9 us** median (`264.9 us` p95, `12` I/O exits; pre-banner to `ps` **299.8 us**).
   - Full-wipe PVH reset: **697.3 us** to banner, **807.1 us** to `ps`; cold KVM boot: **2.94 ms** to banner.
-- **Earlier local verification (AMD EPYC Genoa nested KVM, CPUs `16,17`, 31 runs, 37/37 standalone and 96/96 integrated SHA-256 witnesses PASS, 0 leaks):**
+- **Post-port paired check (30 interleaved runs of each binary, pinned to CPUs `96,97` on a shared busy host, AMD EPYC Genoa nested KVM; median of paired ratios against the original C harness, lower is faster):**
+  - Full wipe to banner: **0.93x** (`796.3 us` vs `831.3 us`, 18 of 30 pairs faster), within host noise of the libc `memset` baseline.
+  - Selective ready reset: **0.96x** (`23.6 us` vs `24.3 us`, 17 of 30 pairs faster). On quiet rounds the port is about `2 us` slower (p10 `18.5 us` vs `16.3 us`), consistent with its two extra TSC ioctls.
+  - Selective pre-banner to banner: **1.03x** (`185.3 us` vs `192.0 us`, 13 of 30 pairs faster), also within noise.
+- **Earlier local verification (pre-port C harness for the standalone rows, AMD EPYC Genoa nested KVM, CPUs `16,17`, 31 runs, 37/37 standalone and 96/96 integrated SHA-256 witnesses PASS, 0 leaks):**
   - Standalone `warm_kvm_bench` ready reset: **13.5-14.3 us**
   - Standalone `warm_kvm_bench` pre-banner to banner: **102.0-103.3 us**
   - Standalone `warm_kvm_bench` ready reset to `ps`: **134.1-136.1 us** (vs `linux_posix_spawn` **190.3 us**)
@@ -402,7 +415,8 @@ Scripted KVM and host verification coverage:
    - `--no-start-info` (`AlienOS: bad boot info`), `--blk-slot 3 --blk-legacy-used`, `--blk-stall`, fail-closed port probes (`0x80` OUT, `0x21` IN, `0x3fd` OUT, unnegotiated 4-byte `0x3f8`), and interactive piped-stdin mode.
 5. **Host-only guards:**
    - Verifies stale-output/dangling-symlink cleanup, independent `alien-ir-verify --strict-unpriv` on all four `work/*.mir` dumps (`33/33` kernel + `3/3` user on x86-64 and AArch64) with canonical `.elf.map`/export parity, and pristine vs tampered/missing/fake-verifier `--check-mir` checks.
-   - Verifies the hot/cold `PT_LOAD` split (`<= 96 KiB` `:data` + `SHT_NOBITS` `:cold`), **27 malformed-ELF rejections** before opening `/dev/kvm` (`--kvm-dev /nonexistent/...` exits `1`, never `77`), `O_NONBLOCK` FIFO/regular-file guards, `EXIT_NO_KVM = 77`, `--timeout` watchdog, strict CLI exit-2 parsing, and `vmm_policy_test.aln` (shared by `kvm_boot.c` and `warm_kvm_bench.c`).
+   - Verifies the hot/cold `PT_LOAD` split (`<= 96 KiB` `:data` + `SHT_NOBITS` `:cold`), **27 malformed-ELF rejections** before opening `/dev/kvm` (`--kvm-dev /nonexistent/...` exits `1`, never `77`), `O_NONBLOCK` FIFO/regular-file guards, `EXIT_NO_KVM = 77`, `--timeout` watchdog, strict CLI exit-2 parsing, and `vmm_policy_test.aln` (shared policy for `kvm_boot` and `warm_kvm_bench`).
+   - Checks the standalone 48-line C ceiling, independently verifies both Typed Alien-S objects, and validates the live standalone report and all 37 witnesses. A test-only control plants `SECRET_CANARY_LEAK_TEST` in RAM after restore and requires the leak diagnostic, exit `1`, no JSON and an unchanged disk. The production build must reject both fault flags with exit `2`, reject all 27 malformed kernels for the same reason as `kvm_boot`, and exit `0` with a valid report when stdout is `/dev/full` or a closed pipe. Under a small `ulimit -f` it must exit `0` with the exact `/dev/zero` fallback note. With fewer than two allowed CPUs the live standalone stage skips, which `--require-kvm` still fails.
 6. **User ELF and AlienFS:**
    - Verifies all 32 exception descriptors, advertised CR4 protections (`SMEP`, `SMAP`, `UMIP`, `PCIDE`), `--nosmap`/`--noumip` negative controls, Ring-3 `AC`/`DF` flag-leak witness (`dirty_traps=3 flag_leaks=0`), and Ring-3 UMIP `sgdt -> #GP` (`umip_vec=13`).
    - Exercises user faults (`kernel`, `sibling`, `wx`, `nx`, `divide`, `flags`), moved-page transitions, exact disk bytes across clean replay, torn-write recovery, and post-replay stalls, and read-only rejection of bad magic/version/bounds, noncanonical keys, corrupt data, and holes.

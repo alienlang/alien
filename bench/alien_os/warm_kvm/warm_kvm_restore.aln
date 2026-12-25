@@ -1,0 +1,261 @@
+;;; Checkpoints: full wipe (1), hybrid PVH (2), pre-banner (3) and shell ready (4).
+;;; Digest slots: disk, three RAM snapshots, three CPU snapshots, transient readback.
+(static-i64 cleanBytes 0)
+(static-i64 dirtyPages 0)
+(static-i64 zeroFd -1)
+
+;; Alien-S fills are scalar stores, about 1.3x slower here than the libc memset of the original baseline.
+;; Borrow the kernel's bulk clear instead: reading a hole in an empty 2 MiB hugetlb memfd clears each 2 MiB
+;; span in one string store, matching memset, and reserves no huge pages. /dev/zero clears only 4 KiB at a
+;; time, so it is the announced fallback without hugetlb or with a file-size limit below 8 MiB. Open once,
+;; outside every timed interval.
+(def- open_zero () -> i64
+  (let ((fd i64 (linux-syscall 319 (call-leaf cstr 1024 (bytes "alien-zero")) 0x54000005)))
+    (static-set! zeroFd fd)
+    (if (>= fd 0)
+      (progn
+        (if (and (= (call-leaf zero_fits) 1) (= (linux-syscall 77 fd 8388608) 0)) (return 0))
+        (if (!= (call-leaf close_zero) 0) (return -1))))
+    (call-leaf zero_note)
+    (return (call-leaf open_dev_zero))))
+(def- zero_note () -> i64
+  (return (call-leaf fail (bytes "warm_kvm_bench: note: no hugetlb memfd, full wipe reads /dev/zero"))))
+
+;; Sizing the memfd past a soft RLIMIT_FSIZE raises a fatal SIGXFSZ, so check the limit first.
+(def- zero_fits () -> i64
+  (return (if (and (= (linux-syscall 97 1 (call-leaf addr 2048)) 0) (u>= (load-u64 wk_io 2048) 8388608)) 1 0)))
+
+;; Accept only the real character device 1:5.
+(def- open_dev_zero () -> i64
+  (let ((fd i64 (linux-syscall 2 (call-leaf cstr 1024 (bytes "/dev/zero")) 0x80000)))
+    (static-set! zeroFd fd)
+    (if (or (< fd 0) (!= (linux-syscall 5 fd (call-leaf addr 2048)) 0)
+            (!= (bit-and (load-u32 wk_io 2072) 0xf000) 0x2000) (!= (load-u64 wk_io 2088) 0x105)) (return -1))
+    (return 0)))
+
+;; Retire the descriptor with its VM, before any Linux child exists.
+(def- close_zero () -> i64
+  (let ((fd i64 (static-get zeroFd)))
+    (static-set! zeroFd -1)
+    (return (if (< fd 0) 0 (call-leaf close_fd fd)))))
+
+;; Use the shared freestanding FIPS 180-4 implementation for every reference and every readback.
+(def- digest ((msg (slice u8)) (scratch (slice u8 mut)) (slot i64)) -> i64
+  (if (u> slot 7) (return -1))
+  (if (!= (call-leaf dhw_aln_sha256_span msg scratch 0 (len msg)) 0) (return -1))
+  (slice-memcpy! digests (* slot 32) scratch 0 32)
+  (return 0))
+
+;; Serialize with no padding: regs..mp, XSAVE, each MSR index/data, five UART bytes, status and ring indices.
+(def- cpu_digest ((io (slice u8 mut)) (scratch (slice u8 mut)) (mode i64)) -> i64
+  (let ((xs i64 (load-u64 io 132128)) (p i64 524288) (i i64 0))
+    (slice-memcpy! io p io 131072 1044) (set! p (+ p 1044))
+    (slice-memcpy! io p io 151552 xs) (set! p (+ p xs))
+    (while (< i (static-get msrCount))
+      (let ((o i64 (+ 132176 (* 16 i))))
+        (put-u32! io p (load-u32 io o)) (put-u64! io (+ p 4) (load-u64 io (+ o 8))))
+      (set! i (+ i 1)) (set! p (+ p 12)))
+    (slice-memcpy! io p savedUart 0 5)
+    (slice-memcpy! io (+ p 5) savedBlk 72 4)
+    (slice-memcpy! io (+ p 9) savedBlk 120 4)
+    (slice-sub image io 524288 (- (+ p 13) 524288))
+    (return (call-leaf digest image scratch (+ mode 2)))))
+
+;; KVM_GET_DIRTY_LOG re-arms logging. Zero the entire maximum bitmap, not just the used words.
+(def- dirty_log ((io (slice u8 mut)) (slot i64) (off i64)) -> i64
+  (slice-memset! io off 0 256)
+  (put-u64! io 1792 slot) (put-u64! io 1800 (call-leaf addr off))
+  (return (linux-syscall 16 (static-get vmfd) 0x4010ae42 (call-leaf addr 1792))))
+
+;; Freeze an immutable clean image. Clear both KVM and host histories only after successful capture.
+(def- capture ((io (slice u8 mut)) (vb (slice u8)) (scratch (slice u8 mut)) (ram (slice u8))
+               (run (slice u8 mut)) (clean (slice u8 mut)) (mode i64)) -> i64
+  (if (or (!= (call-leaf drain run) 0) (!= (call-leaf capture_cpu) 0)) (return -1))
+  (slice-memcpy! savedBlk 0 vb 0 128) (slice-memcpy! savedUart 0 uart 0 8)
+  (slice-memcpy! clean 0 ram 0 8388608)
+  (if (or (!= (call-leaf digest clean scratch (if (= mode 1) 7 (- mode 1))) 0) (!= (call-leaf cpu_digest io scratch mode) 0)
+          (!= (linux-syscall 10 (static-get cleanAddr) 8388608 1) 0)) (return -1))
+  (if (and (!= (static-get hybrid) 0)
+           (or (!= (call-leaf dirty_log io 1 1024) 0) (!= (call-leaf dirty_log io 2 1280) 0))) (return -1))
+  (slice-memset! hostDirty 0 0 256)
+  (static-set! cleanBytes 8388608)
+  (return 0))
+
+;; Copy equal 64-byte-multiple spans eight words at a time. The one-word slice-memcpy! loop measurably slowed
+;; the ready reset against the libc memcpy of the original baseline.
+(def- copy_blocks ((dst (slice u8 mut)) (src (slice u8))) -> i64
+  (let ((i i64 0) (n i64 (len src)))
+    (if (or (!= (len dst) n) (!= (bit-and n 63) 0)) (return -1))
+    (while (< i n)
+      (put-u64! dst i (load-u64 src i)) (put-u64! dst (+ i 8) (load-u64 src (+ i 8)))
+      (put-u64! dst (+ i 16) (load-u64 src (+ i 16))) (put-u64! dst (+ i 24) (load-u64 src (+ i 24)))
+      (put-u64! dst (+ i 32) (load-u64 src (+ i 32))) (put-u64! dst (+ i 40) (load-u64 src (+ i 40)))
+      (put-u64! dst (+ i 48) (load-u64 src (+ i 48))) (put-u64! dst (+ i 56) (load-u64 src (+ i 56)))
+      (set! i (+ i 64)))
+    (return 0)))
+
+;; Walk only set bits. Remove each KVM-reported page from the host set to avoid double counting DMA.
+(def- restore_bits ((ram (slice u8 mut)) (clean (slice u8)) (bits (slice u8)) (first i64) (pages i64)) -> i64
+  (let ((w i64 0) (n i64 0))
+    (while (< (* w 64) pages)
+      (let ((mask i64 (load-u64 bits (* 8 w))))
+        (while (!= mask 0)
+          (let* ((page i64 (+ first (+ (* w 64) (ctz mask)))) (o i64 (shl page 12)) (b i64 (* (shr page 6) 8)))
+            (slice-sub page_dst ram o 4096)
+            (slice-sub page_src clean o 4096)
+            (call-leaf copy_blocks page_dst page_src)
+            (put-u64! hostDirty b (bit-and (load-u64 hostDirty b) (bit-not (shl 1 (bit-and page 63)))))
+            (set! n (+ n 1)))
+          (set! mask (bit-and mask (- mask 1)))))
+      (set! w (+ w 1)))
+    (return n)))
+
+;; Validate both relative ranges and all bitmap padding before rewriting any guest byte.
+(def- restore_dirty ((io (slice u8 mut)) (ram (slice u8 mut)) (clean (slice u8))) -> i64
+  (let* ((lo i64 (load-u64 elfSpan 8)) (hi i64 (load-u64 elfSpan 16))
+         (below i64 (shr lo 12)) (first i64 (shr hi 12)) (above i64 (- 2048 first)))
+    (if (or (= (static-get hybrid) 0) (= (call-leaf boot_hybrid_span_valid lo hi) 0)
+            (!= (call-leaf dirty_log io 1 1024) 0) (!= (call-leaf dirty_log io 2 1280) 0)) (return -1))
+    (slice-sub low io 1024 256)
+    (slice-sub high io 1280 256)
+    (if (or (= (call-leaf bw_dirty_bitmap_valid_s low 0 below 32) 0)
+            (= (call-leaf bw_dirty_bitmap_valid_s high first above 32) 0)) (return -1))
+    (slice-sub hot_dst ram lo (- hi lo))
+    (slice-sub hot_src clean lo (- hi lo))
+    (if (!= (call-leaf copy_blocks hot_dst hot_src) 0) (return -1))
+    (let ((n i64 (- first below)))
+      (set! n (+ n (call-leaf restore_bits ram clean low 0 below)))
+      (set! n (+ n (call-leaf restore_bits ram clean high first above)))
+      (slice-sub host io 1536 256)
+      (slice-memcpy! host 0 hostDirty 0 256)
+      (static-set! dirtyPages (+ n (call-leaf restore_bits ram clean host 0 2048))))
+    (slice-memset! hostDirty 0 0 256)
+    (return 0)))
+
+;; One restore path for timed work and the untimed isolation witness. Never reset the serial registers to defaults.
+(def- restore ((io (slice u8 mut)) (vb (slice u8 mut)) (ram (slice u8 mut)) (run (slice u8 mut))
+               (clean (slice u8)) (mode i64)) -> i64
+  (slice-sub cpu io 131072 17488)
+  (if (or (= (call-leaf bw_snapshot_ram_valid_s (static-get guestAddr) (static-get cleanAddr) (static-get cleanBytes)) 0)
+          (= (call-leaf bw_cpu_valid_s cpu) 0) (!= (call-leaf drain run) 0)) (return -1))
+  (if (= mode 1)
+    (if (or (!= (call-leaf pread_all (static-get zeroFd) (static-get guestAddr) 8388608 0) 0)
+            (!= (call-leaf install_image ram io) 0)) (return -1))
+    (if (!= (call-leaf restore_dirty io ram clean) 0) (return -1)))
+  (if (!= (call-leaf restore_cpu) 0) (return -1))
+  (slice-memcpy! vb 0 savedBlk 0 128) (slice-memcpy! uart 0 savedUart 0 8)
+  (field-put! Serial polls uart 0 0)
+  (return 0))
+
+;; Search all 8 MiB including unaligned positions and the last possible start of the needle.
+(def- has_secret ((ram (slice u8)) (needle (slice u8))) -> i64
+  (let ((i i64 0) (limit i64 (- (len ram) (len needle))))
+    (while (<= i limit)
+      (if (and (= (at ram i) 83) (= (slice-memcmp ram i needle 0 (len needle)) 0)) (return 1))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Keep this search independent of the snapshot digest and byte comparison.
+(def- secret ((ram (slice u8))) -> i64 (return (call-leaf has_secret ram (bytes "SECRET_CANARY"))))
+
+;; Inject a real post-replay tenant secret in the fault build. The audit itself has no test branch.
+(def- poison ((ram (slice u8 mut))) -> i64
+  (slice-memcpy! ram 0x7000 (bytes "SECRET_CANARY_LEAK_TEST") 0 23)
+  (return 0))
+
+;; Count every difference on failure, retaining a fast whole-span equality path on success.
+(def- differences ((a (slice u8)) (b (slice u8))) -> i64
+  (if (!= (len a) (len b)) (return 1))
+  (if (= (slice-memcmp a 0 b 0 (len a)) 0) (return 0))
+  (let ((i i64 0) (mm i64 0))
+    (while (< i (len a))
+      (if (!= (at a i) (at b i)) (set! mm (+ mm 1)))
+      (set! i (+ i 1)))
+    (return mm)))
+
+;; RAM and disk use both independent checks, even on a digest mismatch.
+(def- verify_ram ((ram (slice u8)) (clean (slice u8)) (scratch (slice u8 mut)) (mode i64)) -> i64
+  (if (or (< mode 2) (> mode 4)) (return -1))
+  (static-set! total (+ (static-get total) 1))
+  (if (!= (call-leaf digest ram scratch 7) 0) (return -1))
+  (static-set! byteErrors (+ (static-get byteErrors) (call-leaf differences ram clean)))
+  (static-set! leaks (+ (static-get leaks) (call-leaf secret ram)))
+  (if (!= (static-get leaks) 0) (return -2))
+  (if (or (!= (static-get byteErrors) 0) (!= (slice-memcmp digests 224 digests (* (- mode 1) 32) 32) 0)) (return -1))
+  (static-set! verifiedRAM (+ (static-get verifiedRAM) 1))
+  (return 0))
+
+;; Read back the actual device's opened inode, not whatever the path might now name.
+(def- verify_disk ((disk (slice u8 mut)) (scratch (slice u8 mut))) -> i64
+  (let ((n i64 (static-get diskSize)) (fd i64 (static-get diskFd)))
+    (slice-sub ref disk 0 n)
+    (slice-sub live disk n n)
+    (if (or (= (call-leaf disk_ok fd) 0) (!= (call-leaf pread_all fd (+ (static-get diskMem) n) n 0) 0)
+            (!= (call-leaf digest live scratch 7) 0)) (return -1))
+    (static-set! diskErrors (+ (static-get diskErrors) (call-leaf differences ref live)))
+    (if (or (!= (static-get diskErrors) 0) (!= (slice-memcmp digests 224 digests 0 32) 0)) (return -1))
+    (static-set! verifiedDisk (+ (static-get verifiedDisk) 1))
+    (return 0)))
+
+;; The host seed changes every round. The two supervisor guard pages are dirtied by the guest alone.
+(def- plant ((ram (slice u8 mut)) (value i64)) -> i64
+  (put-u64! ram 0x6ff8 value)
+  (return (call-leaf mark_dirty 0x6ff8 8)))
+
+;; No clean-to-clean pass: prove presence of the tenant message, changed RAM and all three sentinels first.
+(def- departing ((ram (slice u8)) (clean (slice u8)) (value i64)) -> i64
+  (if (= (call-leaf secret ram) 0) (return -1))
+  (static-set! preSecret (+ (static-get preSecret) 1))
+  (if (= (slice-memcmp ram 0 clean 0 8388608) 0) (return -2))
+  (static-set! preDirty (+ (static-get preDirty) 1))
+  (if (or (!= (load-u64 ram 0x6ff8) value) (!= (load-u64 ram 0x7000) 0x13579bdf2468ace0)
+          (!= (load-u64 ram 0x7fe000) (bit-not 0x13579bdf2468ace0))) (return -3))
+  (static-set! preCanary (+ (static-get preCanary) 1))
+  (return 0))
+
+;; A failure never reaches report publication. Keep separate diagnostics for a planted leak and a generic RAM error.
+(const-bytes AuditErrors "warm_kvm_bench: witness FAIL: SECRET_CANARY absent before restore!
+warm_kvm_bench: witness FAIL: guest RAM identical to snapshot before restore!
+warm_kvm_bench: witness FAIL: host or guest guard-page canary absent before restore!
+warm_kvm_bench: witness FAIL: cannot dirty or restore checkpoint!
+warm_kvm_bench: witness FAIL: post-restore vCPU/MSR verification failed!
+warm_kvm_bench: witness FAIL: post-restore 8 MiB RAM verification failed!
+warm_kvm_bench: witness FAIL: post-restore SECRET_CANARY leak!
+warm_kvm_bench: witness FAIL: disk image mutated!
+warm_kvm_bench: UART checkpoint changed while arming the next tenant
+warm_kvm_bench: witness FAIL: guest ps/mem/dirty stages incomplete!
+warm_kvm_bench: witness FAIL: VirtIO checkpoint changed!")
+
+;; Select one diagnostic without keeping its .rodata address live over the VM loop.
+(def- explain ((catalog (slice u8)) (id i64)) -> i64
+  (let-mv ((o i64) (n i64)) (call-leaf field_span catalog (- id 1) 10)
+    (slice-sub msg catalog o n)
+    (return (call-leaf fail msg))))
+(def- audit_error ((id i64)) -> i64 (return (call-leaf explain AuditErrors id)))
+
+;; Audit restored CPU before slow hashing; then require a live clean ps/mem and the next complete dirty tenant.
+(def- witness ((io (slice u8 mut)) (vb (slice u8 mut)) (scratch (slice u8 mut)) (ram (slice u8 mut))
+               (run (slice u8 mut)) (clean (slice u8)) (disk (slice u8 mut)) (mode i64) (value i64)) -> i64
+  (let ((rc i64 (call-leaf departing ram clean value)))
+    (if (!= rc 0) (return (call-leaf audit_error (- 0 rc)))))
+  (if (or (!= (call-leaf drain run) 0) (!= (call-leaf dirty_cpu) 0)
+          (!= (call-leaf restore io vb ram run clean mode) 0)) (return (call-leaf audit_error 4)))
+  (if (!= (call-leaf verify_cpu) 0)
+    (progn (static-set! cpuErrors (+ (static-get cpuErrors) 1)) (return (call-leaf audit_error 5))))
+  (static-set! verifiedCPU (+ (static-get verifiedCPU) 1))
+  (if (!= (static-get injectLeak) 0) (call-leaf poison ram))
+  (let ((rc i64 (call-leaf verify_ram ram clean scratch mode)))
+    (if (!= rc 0) (return (call-leaf audit_error (- 5 rc)))))
+  (if (!= (call-leaf verify_disk disk scratch) 0) (return (call-leaf audit_error 8)))
+  (if (!= (slice-memcmp vb 0 savedBlk 0 128) 0) (return (call-leaf audit_error 11)))
+  (if (!= (slice-memcmp uart 0 savedUart 0 8) 0) (return (call-leaf audit_error 9)))
+  (call-leaf arm_uart 1 (if (= mode 4) 1 0) 1)
+  (if (!= (slice-memcmp uart 0 savedUart 0 8) 0) (return (call-leaf audit_error 9)))
+  (return 0))
+
+;; Called after the resumed guest has completed its ACPI shutdown, never before.
+(def- guest_clean () -> i64
+  (if (or (= (field-get Serial psOK uart 0) 0) (= (field-get Serial memOK uart 0) 0)
+          (= (field-get Serial dirtyOK uart 0) 0)) (return (call-leaf audit_error 10)))
+  (static-set! verifiedGuest (+ (static-get verifiedGuest) 1))
+  (return 0))

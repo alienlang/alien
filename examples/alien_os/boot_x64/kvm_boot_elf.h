@@ -1,4 +1,4 @@
-/* Shared host ELF64/PVH loader. boot_elf_s.aln validates all spans before staging. */
+/* kvm_boot ELF64/PVH loader. boot_elf_s.aln validates all spans before staging. */
 #ifndef ALIEN_OS_KVM_BOOT_ELF_H
 #define ALIEN_OS_KVM_BOOT_ELF_H
 #define MAX_ELF_PHDRS 64u

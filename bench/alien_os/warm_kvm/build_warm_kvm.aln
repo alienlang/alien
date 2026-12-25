@@ -1,0 +1,101 @@
+#!/usr/bin/env alien-run
+;;; Compile two closed, independently audited Typed Alien-S objects. Do not link boot-host.o:
+;;; its unverified assembly bridges (including the old WarmCpu implementation) aren't needed.
+(import sh :as sh)
+(import str :as s)
+
+;; Print just the forms, without the outer list or quote.
+(def- emit-leaves ((xs list)) -> str
+  (if (null xs) "" (cat (str (car xs)) "\n" (emit-leaves (cdr xs)))))
+
+;; Import quoted Typed Alien-S definitions, not the surrounding kernel image generators.
+;; Refuse a change of shape rather than quietly dropping a shared policy or digest leaf.
+(def- quoted-groups ((forms list) (names list)) -> str
+  (cond
+    ((null names) "")
+    ((null forms)
+     (error (cat "missing shared leaf group: " (str (car names)))))
+    (t
+     (let ((f (car forms)))
+       (if (and (eq (car f) 'def) (eq (cadr f) (car names)))
+         (let ((body (nth 3 f)))
+           (if (not (and (null (nth 2 f)) (= (length f) 4) (eq (car body) 'quote) (pairp (cadr body))))
+             (error "expected a quoted list of Typed Alien-S leaves")
+             (cat (emit-leaves (cadr body)) "\n" (quoted-groups (cdr forms) (cdr names)))))
+         (quoted-groups (cdr forms) names))))))
+
+;; Keep these shared with boot_x64 and the freestanding desktop guest, including their bounds checks.
+(def- shared-src () -> str !fs-ro
+  (let ((boot "examples/alien_os/boot_x64/"))
+    (cat (read-file (cat boot "kvm_boot_policy.aln")) "\n" (read-file (cat boot "boot_elf_s.aln")) "\n"
+         (quoted-groups (parse-lisp (read-file (cat boot "boot_warm_leaves.aln")))
+           '(xa-bw-vblk-base-src xa-bw-vblk-mmio-src xa-bw-vblk-chain-src xa-bw-cpu-elf-src))
+         (quoted-groups (parse-lisp (read-file "examples/alien_os/desktop_hw/desktop_hw_guest_leaves.aln"))
+           '(xa-dhw-guest-sha-k-src xa-dhw-guest-sha-blk-src xa-dhw-guest-sha-msg-src)))))
+
+;; Never accept a stale object after a compiler or verifier failure.
+(def- checked ((args (list str))) -> bool (!fs-ro !exec !io)
+  (let ((r (sh/exec-timeout 180 nil args "")))
+    (if (= (at r 0) 0) (progn (if (> (len (at r 1)) 0) (print (s/rstrip-nl (at r 1)))) t)
+      (progn (print-err (cat "FAIL: " (str args) "\n" (at r 1) (at r 2))) nil))))
+
+;; Generate the two sides of the private 4 KiB handoff from the same declarations. All copies are
+;; checked Alien-S operations. No C struct, offsets or aliasing between the two objects' statics.
+(def- transfers ((forms list) (p int) (pack bool)) -> str
+  (cond
+    ((> p 504096) (error "warm KVM report handoff exceeds 4096 bytes"))
+    ((null forms) "")
+    (t
+     (let* ((f (car forms)) (op (car f)) (name (str (cadr f))) (o (str p)))
+       (cond
+         ((eq op 'static-i64)
+          (cat (if pack (cat "(put-u64! io " o " (static-get " name "))\n")
+                      (cat "(static-set! " name " (load-u64 io " o "))\n"))
+               (transfers (cdr forms) (+ p 8) pack)))
+         ((eq op 'static-buf)
+          (cat "(slice-memcpy! " (if pack (cat "io " o " " name " 0") (cat name " 0 io " o)) " " (str (nth 2 f)) ")\n"
+               (transfers (cdr forms) (+ p (nth 2 f)) pack)))
+         (t (transfers (cdr forms) p pack)))))))
+
+;; Each verifier sees the actual boundary code that will run in the benchmark.
+(def- interface-src ((wire str) (pack bool)) -> str
+  (cat wire "\n(def- " (if pack "pack_report" "unpack_report") " ((io (slice u8 mut))) -> i64\n"
+       (transfers (parse-lisp wire) 500000 pack) "(return 0))\n"))
+
+;; -O1 keeps the shared SHA-256 rotates in the portable strict-unpriv instruction set.
+(def- compile-unit ((base str) (src str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((flags (list "--allow-syscall" "--allow-static-mut" "--target" "x86-64-linux"))
+        (obj (cat base ".o")) (mir (cat base ".mir")) (aln (cat base ".aln")))
+    (write-file aln src)
+    (and (checked (append (list "./build/alien" "--alien-s" "-O1" "--verify-ir")
+                    (append flags (list "--file" aln "--out-obj" obj "--emit-header" (cat base ".h") "--emit-mir" mir))))
+         (checked (append (list "./build/alien-ir-verify" "--strict-unpriv")
+                    (append flags (list "--air-file" mir "--obj-file" obj)))))))
+
+;; Both variants contain the fault-only CLI, gated at run time by testBuild: a production build rejects
+;; --test-leak and --test-com1-checkpoint with usage and exit 2. Restore and audit code is identical.
+(def- build ((work str) (tests bool)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((dir "bench/alien_os/warm_kvm/") (base (cat work "/warm_kvm"))
+         (wire (read-file (cat dir "warm_kvm_wire.aln")))
+         (shim (cat dir "warm_kvm_bench.c")) (cc (sh/which "cc"))
+         (lines (s/split-lines (read-file shim))))
+    (if (or (not cc) (not (sh/exec-p "build/alien")) (not (sh/exec-p "build/alien-ir-verify"))
+            (> (length lines) 48))
+      (progn (print-err "FAIL: missing warm KVM build tool or entry shim exceeds 48 LOC") nil)
+      (and
+        (compile-unit base
+          (cat (shared-src) (interface-src wire t) "\n(static-i64 testBuild " (if tests "1" "0") ")\n"
+               (read-file (cat dir "warm_kvm_sys.aln")) "\n" (read-file (cat dir "warm_kvm_cpu.aln")) "\n"
+               (read-file (cat dir "warm_kvm_vmm.aln")) "\n" (read-file (cat dir "warm_kvm_com1.aln")) "\n"
+               (read-file (cat dir "warm_kvm_restore.aln")) "\n" (read-file (cat dir "warm_kvm_linux.aln")) "\n"
+               (read-file (cat dir "warm_kvm_main.aln"))))
+        (compile-unit (cat base "_report") (cat (interface-src wire nil) (read-file (cat dir "warm_kvm_report.aln"))))
+        (checked (list cc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-iquote" work shim
+                       (cat base ".o") (cat base "_report.o") "-o" (cat base "_bench")))))))
+
+;; The caller supplies a private, existing work directory.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
+  (let ((args (cdr (sys-argv))))
+    (if (or (= (length args) 1) (and (= (length args) 2) (equal (cadr args) "--test")))
+      (if (build (car args) (= (length args) 2)) 0 1)
+      (progn (print-err "usage: build_warm_kvm.aln WORK [--test]") 2))))
