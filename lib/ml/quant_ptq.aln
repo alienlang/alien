@@ -225,17 +225,14 @@
   (def quantize-weight-absmax ((w f64-vec) (n i64) (k i64)) -> (pair sym any)
     (let ((total (f64-vec-len w)))
       (cond
-        ((or (fx<= n 0) (fx<= k 0))
-         (cons 'err "quantize-weight-absmax: n and k must be positive"))
-        ((not (shape-matches-p total n k))
-         (cons 'err "quantize-weight-absmax: weight length does not match n * k"))
+        ((or (fx<= n 0) (fx<= k 0)) (cons 'err "quantize-weight-absmax: n and k must be positive"))
+        ((not (shape-matches-p total n k)) (cons 'err "quantize-weight-absmax: weight length does not match n * k"))
         (t
          (let ((st (check-quant-safe-f64 w 0 total nil)))
            (cond
              ((fx= st 1) (cons 'err "quantize-weight-absmax: weight contains non-finite value"))
              ((fx= st 2) (cons 'err "quantize-weight-absmax: weight magnitude overflows finite INT8 dequantization"))
-             (t (cons 'ok (quant-weight-absmax-rows w n k 0 (f64-vec-make k 0.0)
-                                                    (i64-vec-make total 0) (f64-vec-make n 1.0))))))))))
+             (t (cons 'ok (quant-weight-absmax-rows w n k 0 (f64-vec-make k 0.0) (i64-vec-make total 0) (f64-vec-make n 1.0))))))))))
 
   ;; 8-wide AVX-512 / 4-wide AVX2 branchless normalized squared-error fill into L1 scratch sq[0..k) (0-ULP exact RNE).
   (def- channel-sse-fill ((w f64-vec) (base i64) (j i64) (k i64) (scale f64) (amax f64) (sq !f64-vec)) -> !f64-vec
@@ -340,64 +337,44 @@
 
   ;; Symmetric per-channel INT8 weight quantization using clip-threshold MSE calibration.
   (def quantize-weight-mse ((w f64-vec) (n i64) (k i64) (cfg MseCalibCfg)) -> (pair sym any)
-    (let ((total (f64-vec-len w))
-          (alpha-min (msecalibcfg-alpha-min cfg))
-          (num-steps (msecalibcfg-num-steps cfg))
-          (refine-iters (msecalibcfg-refine-iters cfg)))
+    (let ((total (f64-vec-len w)) (alpha-min (msecalibcfg-alpha-min cfg))
+          (num-steps (msecalibcfg-num-steps cfg)) (refine-iters (msecalibcfg-refine-iters cfg)))
       (cond
-        ((or (fx<= n 0) (fx<= k 0))
-         (cons 'err "quantize-weight-mse: n and k must be positive"))
-        ((not (shape-matches-p total n k))
-         (cons 'err "quantize-weight-mse: weight length does not match n * k"))
+        ((or (fx<= n 0) (fx<= k 0)) (cons 'err "quantize-weight-mse: n and k must be positive"))
+        ((not (shape-matches-p total n k)) (cons 'err "quantize-weight-mse: weight length does not match n * k"))
         ((or (not (num/f64-finite-p alpha-min)) (num/f64-le alpha-min 0.0) (f64> alpha-min 1.0))
          (cons 'err "quantize-weight-mse: alpha-min must be finite in (0, 1]"))
-        ((fx< num-steps 1)
-         (cons 'err "quantize-weight-mse: num-steps must be >= 1"))
-        ((fx< refine-iters 0)
-         (cons 'err "quantize-weight-mse: refine-iters must be >= 0"))
+        ((fx< num-steps 1) (cons 'err "quantize-weight-mse: num-steps must be >= 1"))
+        ((fx< refine-iters 0) (cons 'err "quantize-weight-mse: refine-iters must be >= 0"))
         (t
          (let ((st (check-quant-safe-f64 w 0 total nil)))
            (cond
              ((fx= st 1) (cons 'err "quantize-weight-mse: weight contains non-finite value"))
              ((fx= st 2) (cons 'err "quantize-weight-mse: weight magnitude overflows finite INT8 dequantization"))
-             (t
-              (cons 'ok
-                    (quant-weight-mse-rows w n k 0 alpha-min num-steps refine-iters (f64-vec-make (fx+ k 1) 0.0)
-                                           (i64-vec-make total 0) (f64-vec-make n 1.0))))))))))
+             (t (cons 'ok (quant-weight-mse-rows w n k 0 alpha-min num-steps refine-iters (f64-vec-make (fx+ k 1) 0.0)
+                                                 (i64-vec-make total 0) (f64-vec-make n 1.0))))))))))
 
   ;; Dequantizes all channels of a QuantWeightPC into out.
-  (def- dequant-weight-rows ((qdata i64-vec) (scales f64-vec) (n i64) (k i64) (c i64)
-                            (out !f64-vec)) -> !f64-vec
-    (if (fx>= c n)
-      out
-      (let (((o1 !f64-vec) (dequant-row-loop qdata (fx* c k) 0 k (f64-vec-ref scales c) out)))
-        (dequant-weight-rows qdata scales n k (fx+ c 1) o1))))
+  (def- dequant-weight-rows ((qdata i64-vec) (scales f64-vec) (n i64) (k i64) (c i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c n) out
+      (dequant-weight-rows qdata scales n k (fx+ c 1) (dequant-row-loop qdata (fx* c k) 0 k (f64-vec-ref scales c) out))))
 
   ;; Reconstructs an f64-vec weight matrix [N, K] from a symmetric per-channel QuantWeightPC.
   (def dequantize-weight-pc ((qw QuantWeightPC)) -> f64-vec
-    (let* ((n (quantweightpc-rows qw))
-           (k (quantweightpc-cols qw))
-           (qdata (quantweightpc-qdata qw))
-           (scales (quantweightpc-scales qw))
-           (total (i64-vec-len qdata)))
+    (let* ((n (quantweightpc-rows qw)) (k (quantweightpc-cols qw))
+           (qdata (quantweightpc-qdata qw)) (scales (quantweightpc-scales qw)) (total (i64-vec-len qdata)))
       (cond
-        ((not (shape-matches-p total n k))
-         (error "dequantize-weight-pc: invalid weight shape"))
-        ((not (fx= (f64-vec-len scales) n))
-         (error "dequantize-weight-pc: scales length mismatch"))
-        (t
-         (dequant-weight-rows qdata scales n k 0 (f64-vec-make total 0.0))))))
+        ((not (shape-matches-p total n k)) (error "dequantize-weight-pc: invalid weight shape"))
+        ((not (fx= (f64-vec-len scales) n)) (error "dequantize-weight-pc: scales length mismatch"))
+        (t (dequant-weight-rows qdata scales n k 0 (f64-vec-make total 0.0))))))
 
   ;; Activation quantization: dynamic per-token and static per-tensor INT8
 
   ;; Iterates over token rows to build a dynamic per-row QuantAct.
   (def- quant-act-dyn-rows ((a f64-vec) (m i64) (k i64) (r i64)
                             (tmp !f64-vec) (qdata !i64-vec) (scales !f64-vec)) -> QuantAct
-    (if (fx>= r m)
-      (make-quantact m k qdata scales t)
-      (let* ((base (fx* r k))
-             (amax (row-amax a base 0 k 0.0))
-             (scale (amax-to-scale amax))
+    (if (fx>= r m) (make-quantact m k qdata scales t)
+      (let* ((base (fx* r k)) (amax (row-amax a base 0 k 0.0)) (scale (amax-to-scale amax))
              ((t1 !f64-vec) (if (f64= amax 0.0) tmp (quant-row-rne-f64 a base 0 k scale tmp)))
              ((q1 !i64-vec) (if (f64= amax 0.0) qdata (f64v-to-i64v t1 base 0 k qdata)))
              ((s1 !f64-vec) (f64-vec-set scales r scale)))
@@ -407,30 +384,24 @@
   (def quantize-act-dynamic ((a f64-vec) (m i64) (k i64)) -> (pair sym any)
     (let ((total (f64-vec-len a)))
       (cond
-        ((or (fx<= m 0) (fx<= k 0))
-         (cons 'err "quantize-act-dynamic: m and k must be positive"))
-        ((not (shape-matches-p total m k))
-         (cons 'err "quantize-act-dynamic: activation length does not match m * k"))
+        ((or (fx<= m 0) (fx<= k 0)) (cons 'err "quantize-act-dynamic: m and k must be positive"))
+        ((not (shape-matches-p total m k)) (cons 'err "quantize-act-dynamic: activation length does not match m * k"))
         (t
          (let ((st (check-quant-safe-f64 a 0 total nil)))
            (cond
              ((fx= st 1) (cons 'err "quantize-act-dynamic: activation contains non-finite value"))
              ((fx= st 2) (cons 'err "quantize-act-dynamic: activation magnitude overflows finite INT8 dequantization"))
-             (t (cons 'ok (quant-act-dyn-rows a m k 0 (f64-vec-make k 0.0)
-                                              (i64-vec-make total 0) (f64-vec-make m 1.0))))))))))
+             (t (cons 'ok (quant-act-dyn-rows a m k 0 (f64-vec-make k 0.0) (i64-vec-make total 0) (f64-vec-make m 1.0))))))))))
 
   ;; Calibrates a static per-tensor symmetric INT8 activation scale from calibration samples.
   (def calibrate-act-static-absmax ((a f64-vec)) -> (pair sym any)
     (let ((total (f64-vec-len a)))
-      (cond
-        ((fx<= total 0)
-         (cons 'err "calibrate-act-static-absmax: activation vector must be non-empty"))
-        (t
-         (let ((st (check-quant-safe-f64 a 0 total nil)))
-           (cond
-             ((fx= st 1) (cons 'err "calibrate-act-static-absmax: activation contains non-finite value"))
-             ((fx= st 2) (cons 'err "calibrate-act-static-absmax: activation magnitude overflows finite INT8 dequantization"))
-             (t (cons 'ok (amax-to-scale (row-amax a 0 0 total 0.0))))))))))
+      (if (fx<= total 0) (cons 'err "calibrate-act-static-absmax: activation vector must be non-empty")
+        (let ((st (check-quant-safe-f64 a 0 total nil)))
+          (cond
+            ((fx= st 1) (cons 'err "calibrate-act-static-absmax: activation contains non-finite value"))
+            ((fx= st 2) (cons 'err "calibrate-act-static-absmax: activation magnitude overflows finite INT8 dequantization"))
+            (t (cons 'ok (amax-to-scale (row-amax a 0 0 total 0.0)))))))))
 
   ;; Quantizes a[i..total) in L1d-resident 4096-element chunks reusing one 32 KiB scratch buffer tmp.
   (def- quant-static-chunks ((a f64-vec) (i i64) (total i64) (scale f64) (tmp !f64-vec) (qdata !i64-vec)) -> !i64-vec
@@ -444,46 +415,29 @@
   (def quantize-act-static ((a f64-vec) (m i64) (k i64) (scale f64)) -> (pair sym any)
     (let ((total (f64-vec-len a)))
       (cond
-        ((or (fx<= m 0) (fx<= k 0))
-         (cons 'err "quantize-act-static: m and k must be positive"))
-        ((not (shape-matches-p total m k))
-         (cons 'err "quantize-act-static: activation length does not match m * k"))
+        ((or (fx<= m 0) (fx<= k 0)) (cons 'err "quantize-act-static: m and k must be positive"))
+        ((not (shape-matches-p total m k)) (cons 'err "quantize-act-static: activation length does not match m * k"))
         ((or (not (num/f64-finite-p scale)) (num/f64-le scale 0.0) (not (num/f64-finite-p (f64* 127.0 scale))))
          (cons 'err "quantize-act-static: scale must be finite, positive, and dequant-safe"))
-        ((not (all-finite-f64-p a 0 total))
-         (cons 'err "quantize-act-static: activation contains non-finite value"))
+        ((not (all-finite-f64-p a 0 total)) (cons 'err "quantize-act-static: activation contains non-finite value"))
         (t
          (let* ((tlen (if (fx< total 4096) total 4096))
-                ((q0 !i64-vec) (i64-vec-make total 0))
-                ((q1 !i64-vec) (quant-static-chunks a 0 total scale (f64-vec-make tlen 0.0) q0))
-                (s1 (f64-vec-make 1 scale)))
-           (cons 'ok (make-quantact m k q1 s1 nil)))))))
+                ((q1 !i64-vec) (quant-static-chunks a 0 total scale (f64-vec-make tlen 0.0) (i64-vec-make total 0))))
+           (cons 'ok (make-quantact m k q1 (f64-vec-make 1 scale) nil)))))))
 
   ;; Dequantizes all rows of a dynamic or static QuantAct into out.
-  (def- dequant-act-rows ((qdata i64-vec) (scales f64-vec) (dyn bool)
-                         (m i64) (k i64) (r i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= r m)
-      out
-      (let* ((sc (f64-vec-ref scales (if dyn r 0)))
-             ((o1 !f64-vec) (dequant-row-loop qdata (fx* r k) 0 k sc out)))
-        (dequant-act-rows qdata scales dyn m k (fx+ r 1) o1))))
+  (def- dequant-act-rows ((qdata i64-vec) (scales f64-vec) (dyn bool) (m i64) (k i64) (r i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r m) out
+      (dequant-act-rows qdata scales dyn m k (fx+ r 1) (dequant-row-loop qdata (fx* r k) 0 k (f64-vec-ref scales (if dyn r 0)) out))))
 
   ;; Reconstructs an f64-vec activation matrix [M, K] from a dynamic or static QuantAct.
   (def dequantize-act ((qa QuantAct)) -> f64-vec
-    (let* ((m (quantact-rows qa))
-           (k (quantact-cols qa))
-           (qdata (quantact-qdata qa))
-           (scales (quantact-scales qa))
-           (dyn (quantact-dynamic-p qa))
-           (total (i64-vec-len qdata))
-           (need-s (if dyn m 1)))
+    (let* ((m (quantact-rows qa)) (k (quantact-cols qa)) (qdata (quantact-qdata qa))
+           (scales (quantact-scales qa)) (dyn (quantact-dynamic-p qa)) (total (i64-vec-len qdata)))
       (cond
-        ((not (shape-matches-p total m k))
-         (error "dequantize-act: invalid activation shape"))
-        ((not (fx= (f64-vec-len scales) need-s))
-         (error "dequantize-act: scales length mismatch"))
-        (t
-         (dequant-act-rows qdata scales dyn m k 0 (f64-vec-make total 0.0))))))
+        ((not (shape-matches-p total m k)) (error "dequantize-act: invalid activation shape"))
+        ((not (fx= (f64-vec-len scales) (if dyn m 1))) (error "dequantize-act: scales length mismatch"))
+        (t (dequant-act-rows qdata scales dyn m k 0 (f64-vec-make total 0.0))))))
 
   ;; Pure reference matmuls: f64, W8A16, and W8A8
 
@@ -1546,24 +1500,52 @@
                       (t (clamp-cos (f64* dot (f64* (mp/rsqrt sig-pow) (mp/rsqrt app-pow))))))))
       (make-quantmetrics sqnr cos max-err mae rmse)))
 
-  ;; 2x-unrolled branch-hoisted metrics accumulation for the common positive-maxima case (exact 0-ULP left-to-right order).
+  ;; 8-wide AVX-512 / 4-wide AVX2 vector division buf[db+j] = src[off+j] / den into L1D chunk buffer.
+  (def- metrics-div1 ((src f64-vec) (off i64) (den f64) (db i64) (j i64) (tc i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) buf
+      (metrics-div1 src off den db (fx+ j 1) tc (f64-vec-set buf (fx+ db j) (f64/ (f64-vec-ref src (fx+ off j)) den)))))
+
+  ;; 8-wide AVX-512 / 4-wide AVX2 vector abs-diff-division buf[db+j] = max(d, -d) / me into L1D chunk buffer (0 branches).
+  (def- metrics-divd ((r f64-vec) (a f64-vec) (off i64) (me f64) (db i64) (j i64) (tc i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) buf
+      (let* ((k (fx+ off j)) (d (f64- (f64-vec-ref r k) (f64-vec-ref a k))) (nd (f64- 0.0 d)) (ad (if (f64> d nd) d nd)))
+        (metrics-divd r a off me db (fx+ j 1) tc (f64-vec-set buf (fx+ db j) (f64/ ad me))))))
+
+  ;; Zero-spill 2x-unrolled sequential L1D accumulator updating st[0..4] = (sp, ap, dt, ep, ea) in exact 0-ULP order.
+  (def- metrics-acc-chunk ((buf &f64-vec) (j i64) (tc i64) (sp f64) (ap f64) (dt f64) (ep f64) (ea f64) (st !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 2) tc)
+       (let* ((j1 (fx+ j 1)) (r0 (f64-vec-ref buf j)) (r1 (f64-vec-ref buf j1))
+              (a0 (f64-vec-ref buf (fx+ 256 j))) (a1 (f64-vec-ref buf (fx+ 256 j1)))
+              (e0 (f64-vec-ref buf (fx+ 512 j))) (e1 (f64-vec-ref buf (fx+ 512 j1))))
+         (metrics-acc-chunk buf (fx+ j 2) tc
+           (f64+ (f64+ sp (f64* r0 r0)) (f64* r1 r1)) (f64+ (f64+ ap (f64* a0 a0)) (f64* a1 a1))
+           (f64+ (f64+ dt (f64* r0 a0)) (f64* r1 a1)) (f64+ (f64+ ep (f64* e0 e0)) (f64* e1 e1))
+           (f64+ (f64+ ea e0) e1) st)))
+      ((fx< j tc)
+       (let ((r0 (f64-vec-ref buf j)) (a0 (f64-vec-ref buf (fx+ 256 j))) (e0 (f64-vec-ref buf (fx+ 512 j))))
+         (metrics-acc-chunk buf (fx+ j 1) tc
+           (f64+ sp (f64* r0 r0)) (f64+ ap (f64* a0 a0)) (f64+ dt (f64* r0 a0))
+           (f64+ ep (f64* e0 e0)) (f64+ ea e0) st)))
+      (t (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set st 0 sp) 1 ap) 2 dt) 3 ep) 4 ea))))
+
+  ;; L1D-chunked 8-wide AVX-512 vdivpd metrics driver reusing one 6 KiB buf + 5-slot state st (0-ULP exact).
+  (def- eval-metrics-chunks ((ref f64-vec) (approx f64-vec) (i i64) (n i64) (mr f64) (ma f64) (me f64)
+                             (buf !f64-vec) (st !f64-vec)) -> QuantMetrics
+    (if (fx>= i n)
+      (finish-metrics n mr ma me (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2) (f64-vec-ref st 3) (f64-vec-ref st 4))
+      (let* ((rem (fx- n i)) (tc (if (fx> rem 256) 256 rem))
+             ((b0 !f64-vec) (metrics-div1 ref i mr 0 0 tc buf))
+             ((b1 !f64-vec) (metrics-div1 approx i ma 256 0 tc b0))
+             ((b2 !f64-vec) (metrics-divd ref approx i me 512 0 tc b1))
+             ((s1 !f64-vec) (metrics-acc-chunk b2 0 tc (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2) (f64-vec-ref st 3) (f64-vec-ref st 4) st)))
+        (eval-metrics-chunks ref approx (fx+ i tc) n mr ma me b2 s1))))
+
+  ;; Entry for positive-maxima metrics using L1D-chunked 8-wide AVX-512 vdivpd (0-ULP exact).
   (def- eval-metrics-fast ((ref f64-vec) (approx f64-vec) (i i64) (n i64) (mr f64) (ma f64) (me f64)
                            (sp f64) (ap f64) (dt f64) (ep f64) (ea f64)) -> QuantMetrics
-    (cond
-      ((fx<= (fx+ i 2) n)
-       (let* ((r0 (f64-vec-ref ref i)) (a0 (f64-vec-ref approx i)) (d0 (f64- r0 a0))
-              (r1 (f64-vec-ref ref (fx+ i 1))) (a1 (f64-vec-ref approx (fx+ i 1))) (d1 (f64- r1 a1))
-              (rs0 (f64/ r0 mr)) (as0 (f64/ a0 ma)) (es0 (f64/ (num/f64-abs d0) me))
-              (rs1 (f64/ r1 mr)) (as1 (f64/ a1 ma)) (es1 (f64/ (num/f64-abs d1) me)))
-         (eval-metrics-fast ref approx (fx+ i 2) n mr ma me
-           (f64+ (f64+ sp (f64* rs0 rs0)) (f64* rs1 rs1)) (f64+ (f64+ ap (f64* as0 as0)) (f64* as1 as1))
-           (f64+ (f64+ dt (f64* rs0 as0)) (f64* rs1 as1)) (f64+ (f64+ ep (f64* es0 es0)) (f64* es1 es1))
-           (f64+ (f64+ ea es0) es1))))
-      ((fx< i n)
-       (let* ((r0 (f64-vec-ref ref i)) (a0 (f64-vec-ref approx i))
-              (rs0 (f64/ r0 mr)) (as0 (f64/ a0 ma)) (es0 (f64/ (num/f64-abs (f64- r0 a0)) me)))
-         (finish-metrics n mr ma me (f64+ sp (f64* rs0 rs0)) (f64+ ap (f64* as0 as0)) (f64+ dt (f64* rs0 as0)) (f64+ ep (f64* es0 es0)) (f64+ ea es0))))
-      (t (finish-metrics n mr ma me sp ap dt ep ea))))
+    (let (((st !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 5 0.0) 0 sp) 1 ap) 2 dt) 3 ep) 4 ea)))
+      (eval-metrics-chunks ref approx i n mr ma me (f64-vec-make 768 0.0) st)))
 
   ;; Accumulates independently normalized signal, approx, and error norms when any maximum is zero.
   (def- eval-metrics-loop ((ref f64-vec) (approx f64-vec) (i i64) (n i64) (mr f64) (ma f64) (me f64)

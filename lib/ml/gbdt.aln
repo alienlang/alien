@@ -440,7 +440,7 @@
     (if (fx>= i n) v (zero-f64v (f64-vec-set v i 0.0) (fx+ i 1) n)))
 
   ;; Precomputes compact 4-byte i32-vec lfoff[i] = (leaf-id[i] * nb) << 1 once per oblivious level (PWF-safe!).
-  (def- precomp-lfoff ((lid &i32-vec) (nb2 i64) (i i64) (n i64) (dst !i32-vec)) -> i32-vec
+  (def- precomp-lfoff ((lid &i32-vec) (nb2 i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= i n) dst
       (precomp-lfoff lid nb2 (fx+ i 1) n (i32-vec-set dst i (fx* (i32-vec-ref lid i) nb2)))))
 
@@ -463,7 +463,7 @@
       (t gh)))
 
   ;; PWF-clean 4x-unrolled histogram accumulation into gh over 4-byte i32-vec lfoff (0 rt_b_i64_vec_ref, 0 wr_slow!).
-  (def- build-col-hist-into ((qmat u8-vec) (lfoff i32-vec) (g f64-vec) (h f64-vec)
+  (def- build-col-hist-into ((qmat u8-vec) (lfoff &i32-vec) (g f64-vec) (h f64-vec)
                              (gh !f64-vec) (qi i64) (i i64) (n i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 4) n)
@@ -581,7 +581,7 @@
   (def- direct-gain ((gl f64) (hl f64) (gr f64) (hr f64) (l2 f64) (base-s f64)) -> f64
     (f64- (f64+ (leaf-score-pos gl hl l2) (leaf-score-pos gr hr l2)) base-s))
 
-  ;; Builds prefix sums into scr[poff..poff+nbm1]=gl, scr[poff+nb..poff+nb+nbm1]=hl and stores blo/bhi at poff+2*nb..+1.
+  ;; Builds prefix sums from gh into tail of gains[poff..poff+nbm1]=gl, [poff+nb..]=hl, [poff+2*nb..+1]=(blo,bhi).
   (def- prefix-gh-bounds ((gh &f64-vec) (lh f64) (min-h f64) (p2 i64) (b i64) (nb i64) (nbm1 i64)
                           (gl f64) (hl f64) (blo i64) (bhi i64) (poff i64) (scr !f64-vec)) -> !f64-vec
     (if (fx>= b nbm1)
@@ -596,33 +596,32 @@
         (prefix-gh-bounds gh lh min-h (fx+ p2 2) (fx+ b 1) nb nbm1 gl1 hl1 nlo nhi poff
           (f64-vec-set (f64-vec-set scr (fx+ poff b) gl1) (fx+ (fx+ poff nb) b) hl1)))))
 
-  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 Newton gain accumulation into gains[b..bhi) (zero branches, 0 ULP).
-  (def- add-gains-simd ((pgh &f64-vec) (nb i64) (lg f64) (lh f64) (l2 f64) (base-s f64)
+  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 Newton gain accumulation from gains[poff..] into gains[b..bhi) (0 alloc, 0 ULP).
+  (def- add-gains-simd ((poff i64) (nb i64) (lg f64) (lh f64) (l2 f64) (base-s f64)
                         (b i64) (bhi i64) (gains !f64-vec)) -> !f64-vec
     (if (fx>= b bhi) gains
-      (let* ((gl (f64-vec-ref pgh b)) (hl (f64-vec-ref pgh (fx+ nb b)))
+      (let* ((gl (f64-vec-ref gains (fx+ poff b))) (hl (f64-vec-ref gains (fx+ (fx+ poff nb) b)))
              (gr (f64- lg gl)) (hr (f64- lh hl))
              (dg (f64- (f64+ (f64* gl (f64/ gl (f64+ hl l2))) (f64* gr (f64/ gr (f64+ hr l2)))) base-s)))
-        (add-gains-simd pgh nb lg lh l2 base-s (fx+ b 1) bhi (f64-vec-set gains b (f64+ (f64-vec-ref gains b) dg))))))
+        (add-gains-simd poff nb lg lh l2 base-s (fx+ b 1) bhi (f64-vec-set gains b (f64+ (f64-vec-ref gains b) dg))))))
 
-  ;; Evaluates all leaves' Newton split gains reusing pre-allocated pgh scratch via 8-wide AVX-512 add-gains-simd (0 per-col alloc). Early-skips leaves with lh < 2*min-h (no split can satisfy both child min-child-hess bounds; 0-ULP exact).
-  (def- eval-col-leaves ((gh &f64-vec) (lg &f64-vec) (lh &f64-vec) (pgh !f64-vec)
+  ;; Evaluates all leaves' Newton split gains reusing gains[nbm1..] as pgh scratch (0 per-col alloc, 0 ULP).
+  (def- eval-col-leaves ((gh &f64-vec) (lg &f64-vec) (lh &f64-vec)
                          (gains !f64-vec) (nb i64) (l2 f64) (min-h f64)
                          (lf i64) (n-leaves i64)) -> !f64-vec
     (if (fx>= lf n-leaves)
       gains
       (let ((lhi (f64-vec-ref lh lf)))
         (if (or (not (f64> lhi 0.0)) (f64< lhi (f64* 2.0 min-h)))
-          (eval-col-leaves gh lg lh pgh gains nb l2 min-h (fx+ lf 1) n-leaves)
-          (let* ((lgi (f64-vec-ref lg lf))
-                 (bs (leaf-score lgi lhi l2))
-                 ((pgh1 !f64-vec) (prefix-gh-bounds gh lhi min-h (fxshl (fx* lf nb) 1) 0 nb (fx- nb 1) 0.0 0.0 -1 0 0 pgh))
-                 (blo (f64->int (f64-vec-ref pgh1 (fxshl nb 1))))
-                 (bhi (f64->int (f64-vec-ref pgh1 (fx+ (fxshl nb 1) 1))))
+          (eval-col-leaves gh lg lh gains nb l2 min-h (fx+ lf 1) n-leaves)
+          (let* ((lgi (f64-vec-ref lg lf)) (nbm1 (fx- nb 1)) (bs (leaf-score lgi lhi l2))
+                 ((g1 !f64-vec) (prefix-gh-bounds gh lhi min-h (fxshl (fx* lf nb) 1) 0 nb nbm1 0.0 0.0 -1 0 nbm1 gains))
+                 (blo (f64->int (f64-vec-ref g1 (fx+ nbm1 (fxshl nb 1)))))
+                 (bhi (f64->int (f64-vec-ref g1 (fx+ (fx+ nbm1 (fxshl nb 1)) 1))))
                  ((g2 !f64-vec) (if (and (fx>= blo 0) (fx< blo bhi))
-                                  (add-gains-simd pgh1 nb lgi lhi l2 bs blo bhi gains)
-                                  gains)))
-            (eval-col-leaves gh lg lh pgh1 g2 nb l2 min-h (fx+ lf 1) n-leaves))))))
+                                  (add-gains-simd nbm1 nb lgi lhi l2 bs blo bhi g1)
+                                  g1)))
+            (eval-col-leaves gh lg lh g2 nb l2 min-h (fx+ lf 1) n-leaves))))))
 
   ;; Writes signed-log pair (ns, nlm) into gpair[p2..p2+1] cleanly without PWF proof kill across multi-value calls.
   (def- set-gpair-slot ((gpair !f64-vec) (p2 i64) (ns i64) (nlm f64)) -> !f64-vec
@@ -682,8 +681,8 @@
   (def- all-finite-b? ((v &f64-vec) (i i64) (n i64)) -> bool
     (or (fx>= i n) (and (f64= (f64- (f64-vec-ref v i) (f64-vec-ref v i)) 0.0) (all-finite-b? v (fx+ i 1) n))))
 
-  ;; Selects the best feature and bin across all leaves using flat AVX-512 gh, gains, and pgh scratch buffers.
-  (def- pick-best-split ((qmat u8-vec) (lfoff i32-vec) (g f64-vec) (h f64-vec)
+  ;; Selects the best feature and bin across all leaves reusing gh and gains (gains[nbm1..] holds pgh -> 0 per-col alloc).
+  (def- pick-best-split ((qmat u8-vec) (lfoff &i32-vec) (g f64-vec) (h f64-vec)
                          (lg &f64-vec) (lh &f64-vec) (gh !f64-vec) (gains !f64-vec)
                          (n i64) (d i64) (nb i64) (n-leaves i64)
                          (l2 f64) (min-h f64) (col-sub f64) (rng i64)
@@ -701,8 +700,7 @@
                  ((gh1 !f64-vec) (if (fx= n-leaves 1)
                                    (build-col-hist-root qmat g h gh0 (fx* col n) 0 n)
                                    (build-col-hist-into qmat lfoff g h gh0 (fx* col n) 0 n)))
-                 ((gn1 !f64-vec) (eval-col-leaves gh1 lg lh (f64-vec-make (fx+ (fxshl nb 1) 2) 0.0)
-                                   (zero-f64v gains 0 nbm1) nb l2 min-h 0 n-leaves)))
+                 ((gn1 !f64-vec) (eval-col-leaves gh1 lg lh (zero-f64v gains 0 nbm1) nb l2 min-h 0 n-leaves)))
             (bind ((cb i64) (cs i64) (cg f64))
                   (if (all-finite-b? gn1 0 nbm1)
                     (bind ((bi i64) (bv f64)) (argmax-f64 gn1 0 nbm1 0 -1.0) (values bi 2 bv))
@@ -766,23 +764,21 @@
                     0.0)))
         (compute-leaf-vals lg lh (f64-vec-set out lf val) lr l2 min-h g-scale g-pre (fx+ lf 1) n-leaves))))
 
-  ;; Grows oblivious GBDT levels lvl..depth-1, updating compact i32-vec lid in place.
-  (def- grow-levels ((qmat u8-vec) (g f64-vec) (h f64-vec) (leaf-id !i32-vec)
+  ;; Grows oblivious GBDT levels lvl..depth-1, updating compact i32-vec lid in place and reusing lfoff across levels.
+  (def- grow-levels ((qmat u8-vec) (g f64-vec) (h f64-vec) (leaf-id !i32-vec) (lfoff !i32-vec)
                      (facc (list i64)) (bacc (list i64)) (lvl i64) (depth i64) (n-leaves i64)
                      (n i64) (d i64) (nb i64) (l2 f64) (min-h f64)
                      (col-sub f64) (rng i64)) -> vec
     (if (fx>= lvl depth)
       (vec leaf-id (i64-vec-from-list (reverse facc)) (i64-vec-from-list (reverse bacc)) rng)
       (let* ((lt (accum-leaf-totals leaf-id g h (f64-vec-make n-leaves 0.0) (f64-vec-make n-leaves 0.0) 0 n))
-             (lfoff (if (fx= n-leaves 1) (i32-vec-make 0 0) (precomp-lfoff leaf-id (fxshl nb 1) 0 n (i32-vec-make n 0))))
-             (sp (pick-best-split qmat lfoff g h (at lt 0) (at lt 1)
-                   (f64-vec-make (fxshl (fx* n-leaves nb) 1) 0.0) (f64-vec-make (fx- nb 1) 0.0)
+             ((lo1 !i32-vec) (if (fx= n-leaves 1) lfoff (precomp-lfoff leaf-id (fxshl nb 1) 0 n lfoff)))
+             (sp (pick-best-split qmat lo1 g h (at lt 0) (at lt 1)
+                   (f64-vec-make (fxshl (fx* n-leaves nb) 1) 0.0) (f64-vec-make (fx+ (fx* 3 nb) 1) 0.0)
                    n d nb n-leaves l2 min-h col-sub rng 0 0 0 2 -1.0))
-             (bf (at sp 0))
-             (bb (at sp 1))
-             (rng2 (at sp 3))
+             (bf (at sp 0)) (bb (at sp 1)) (rng2 (at sp 3))
              ((lid2 !i32-vec) (advance-leaf-ids qmat leaf-id (fx* bf n) bb 0 n)))
-        (grow-levels qmat g h lid2 (cons bf facc) (cons bb bacc) (fx+ lvl 1) depth (fxshl n-leaves 1)
+        (grow-levels qmat g h lid2 lo1 (cons bf facc) (cons bb bacc) (fx+ lvl 1) depth (fxshl n-leaves 1)
           n d nb l2 min-h col-sub rng2))))
 
   ;; Adds tree leaf updates to running predictions (PWF-clean via i32-vec leaf-id).
@@ -817,8 +813,8 @@
              (g-scale (at gn 1))
              (hv (at gh 1))
              ((lid0 !i32-vec) (i32-vec-make n 0))
-             (gr (grow-levels qmat gv hv lid0 nil nil 0 depth 1 n d nb
-                   l2 min-h (gbdtcfg-col-subsample cfg) rng))
+             (gr (grow-levels qmat gv hv lid0 (i32-vec-make (if (fx> depth 1) n 0) 0)
+                   nil nil 0 depth 1 n d nb l2 min-h (gbdtcfg-col-subsample cfg) rng))
              (lid-fin (at gr 0))
              (feats-fin (at gr 1))
              (bins-fin (at gr 2))
@@ -931,30 +927,23 @@
       (let ((bit (if (fx> (i64-vec-ref qmat (fx+ (i64-vec-ref foffs lvl) row)) (i64-vec-ref bins lvl)) 1 0)))
         (route-tree-row qmat foffs bins row (fx+ lvl 1) depth (fx+ (fxshl lf 1) bit)))))
 
-  ;; Register-held depth-5 oblivious tree row prediction loop (0 inner loop, 0 per-row mul, 0 struct loads).
-  (def- pred-tree-d5 ((qmat i64-vec) (leaves f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (o4 i64)
-                      (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) out
-      (let* ((l0 (if (fx> (i64-vec-ref qmat (fx+ o0 i)) b0) 1 0))
-             (l1 (fx+ (fxshl l0 1) (if (fx> (i64-vec-ref qmat (fx+ o1 i)) b1) 1 0)))
-             (l2 (fx+ (fxshl l1 1) (if (fx> (i64-vec-ref qmat (fx+ o2 i)) b2) 1 0)))
-             (l3 (fx+ (fxshl l2 1) (if (fx> (i64-vec-ref qmat (fx+ o3 i)) b3) 1 0)))
-             (lf (fx+ (fxshl l3 1) (if (fx> (i64-vec-ref qmat (fx+ o4 i)) b4) 1 0))))
-        (pred-tree-d5 qmat leaves o0 o1 o2 o3 o4 b0 b1 b2 b3 b4
-          (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref leaves lf))) (fx+ i 1) n))))
-
-  ;; Register-held depth-6 oblivious tree row prediction loop (0 inner loop, 0 per-row mul, 0 struct loads).
-  (def- pred-tree-d6 ((qmat i64-vec) (leaves f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (o4 i64) (o5 i64)
-                      (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) out
-      (let* ((l0 (if (fx> (i64-vec-ref qmat (fx+ o0 i)) b0) 1 0))
-             (l1 (fx+ (fxshl l0 1) (if (fx> (i64-vec-ref qmat (fx+ o1 i)) b1) 1 0)))
-             (l2 (fx+ (fxshl l1 1) (if (fx> (i64-vec-ref qmat (fx+ o2 i)) b2) 1 0)))
-             (l3 (fx+ (fxshl l2 1) (if (fx> (i64-vec-ref qmat (fx+ o3 i)) b3) 1 0)))
-             (l4 (fx+ (fxshl l3 1) (if (fx> (i64-vec-ref qmat (fx+ o4 i)) b4) 1 0)))
-             (lf (fx+ (fxshl l4 1) (if (fx> (i64-vec-ref qmat (fx+ o5 i)) b5) 1 0))))
-        (pred-tree-d6 qmat leaves o0 o1 o2 o3 o4 o5 b0 b1 b2 b3 b4 b5
-          (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref leaves lf))) (fx+ i 1) n))))
+  ;; Generates register-held depth-5/6 oblivious tree prediction over quantized qmat (0 inner loop, 0 ULP).
+  (defmacro def-pred-tree-q (nm d6-p)
+    (let ((ep (if d6-p '((o5 i64)) nil)) (ea (if d6-p '(o5) nil))
+          (bp (if d6-p '((b5 i64)) nil)) (ba (if d6-p '(b5) nil)))
+      `(def- ,nm ((qmat i64-vec) (leaves f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (o4 i64) ,@ep
+                  (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64) ,@bp (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+         (if (fx>= i n) out
+           (let* ((l0 (if (fx> (i64-vec-ref qmat (fx+ o0 i)) b0) 1 0))
+                  (l1 (fx+ (fxshl l0 1) (if (fx> (i64-vec-ref qmat (fx+ o1 i)) b1) 1 0)))
+                  (l2 (fx+ (fxshl l1 1) (if (fx> (i64-vec-ref qmat (fx+ o2 i)) b2) 1 0)))
+                  (l3 (fx+ (fxshl l2 1) (if (fx> (i64-vec-ref qmat (fx+ o3 i)) b3) 1 0)))
+                  (l4 (fx+ (fxshl l3 1) (if (fx> (i64-vec-ref qmat (fx+ o4 i)) b4) 1 0)))
+                  (lf ,(if d6-p '(fx+ (fxshl l4 1) (if (fx> (i64-vec-ref qmat (fx+ o5 i)) b5) 1 0)) 'l4)))
+             (,nm qmat leaves o0 o1 o2 o3 o4 ,@ea b0 b1 b2 b3 b4 ,@ba
+               (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref leaves lf))) (fx+ i 1) n))))))
+  (def-pred-tree-q pred-tree-d5 nil)
+  (def-pred-tree-q pred-tree-d6 t)
 
   ;; General hoisted oblivious tree row prediction loop for depths != 5, 6.
   (def- pred-tree-gen ((qmat i64-vec) (foffs i64-vec) (bins i64-vec) (leaves f64-vec)
@@ -1040,72 +1029,30 @@
           (and (bins-in-range-p (oblivioustree-bins tr) 0 (oblivioustree-depth tr) n-cuts)
                (obl-trees-direct-p trees (fx+ i 1) nt n-cuts)))))
 
-  ;; Direct threshold depth-5 oblivious tree prediction over rows [i..r1) with 10-bit packed fpk (13 params, 2x unrolled, 0 ULP).
-  (def- pred-tree-d5-raw ((x f64-vec) (leaves f64-vec) (d i64) (fpk i64)
-                          (t0 f64) (t1 f64) (t2 f64) (t3 f64) (t4 f64)
-                          (out !f64-vec) (i i64) (base i64) (r1 i64)) -> !f64-vec
-    (let ((f0 (fxand fpk 1023)) (f1 (fxand (fxshr fpk 10) 1023)) (f2 (fxand (fxshr fpk 20) 1023))
-          (f3 (fxand (fxshr fpk 30) 1023)) (f4 (fxand (fxshr fpk 40) 1023)))
-      (cond
-        ((fx<= (fx+ i 2) r1)
-         (let* ((a0 (if (f64> (f64-vec-ref x (fx+ base f0)) t0) 1 0))
-                (a1 (fx+ (fxshl a0 1) (if (f64> (f64-vec-ref x (fx+ base f1)) t1) 1 0)))
-                (a2 (fx+ (fxshl a1 1) (if (f64> (f64-vec-ref x (fx+ base f2)) t2) 1 0)))
-                (a3 (fx+ (fxshl a2 1) (if (f64> (f64-vec-ref x (fx+ base f3)) t3) 1 0)))
-                (lfa (fx+ (fxshl a3 1) (if (f64> (f64-vec-ref x (fx+ base f4)) t4) 1 0)))
-                (b2 (fx+ base d))
-                (b0 (if (f64> (f64-vec-ref x (fx+ b2 f0)) t0) 1 0))
-                (b1 (fx+ (fxshl b0 1) (if (f64> (f64-vec-ref x (fx+ b2 f1)) t1) 1 0)))
-                (b2l (fx+ (fxshl b1 1) (if (f64> (f64-vec-ref x (fx+ b2 f2)) t2) 1 0)))
-                (b3 (fx+ (fxshl b2l 1) (if (f64> (f64-vec-ref x (fx+ b2 f3)) t3) 1 0)))
-                (lfb (fx+ (fxshl b3 1) (if (f64> (f64-vec-ref x (fx+ b2 f4)) t4) 1 0)))
-                (va (f64+ (f64-vec-ref out i) (f64-vec-ref leaves lfa)))
-                (vb (f64+ (f64-vec-ref out (fx+ i 1)) (f64-vec-ref leaves lfb))))
-           (pred-tree-d5-raw x leaves d fpk t0 t1 t2 t3 t4
-             (f64-vec-set (f64-vec-set out i va) (fx+ i 1) vb) (fx+ i 2) (fx+ b2 d) r1)))
-        ((fx< i r1)
-         (let* ((a0 (if (f64> (f64-vec-ref x (fx+ base f0)) t0) 1 0))
-                (a1 (fx+ (fxshl a0 1) (if (f64> (f64-vec-ref x (fx+ base f1)) t1) 1 0)))
-                (a2 (fx+ (fxshl a1 1) (if (f64> (f64-vec-ref x (fx+ base f2)) t2) 1 0)))
-                (a3 (fx+ (fxshl a2 1) (if (f64> (f64-vec-ref x (fx+ base f3)) t3) 1 0)))
-                (lf (fx+ (fxshl a3 1) (if (f64> (f64-vec-ref x (fx+ base f4)) t4) 1 0))))
-           (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref leaves lf)))))
-        (t out))))
-
-  ;; Direct threshold depth-6 oblivious tree prediction over rows [i..r1) with 10-bit packed fpk (14 params, 2x unrolled, 0 ULP).
-  (def- pred-tree-d6-raw ((x f64-vec) (leaves f64-vec) (d i64) (fpk i64)
-                          (t0 f64) (t1 f64) (t2 f64) (t3 f64) (t4 f64) (t5 f64)
-                          (out !f64-vec) (i i64) (base i64) (r1 i64)) -> !f64-vec
-    (let ((f0 (fxand fpk 1023)) (f1 (fxand (fxshr fpk 10) 1023)) (f2 (fxand (fxshr fpk 20) 1023))
-          (f3 (fxand (fxshr fpk 30) 1023)) (f4 (fxand (fxshr fpk 40) 1023)) (f5 (fxand (fxshr fpk 50) 1023)))
-      (cond
-        ((fx<= (fx+ i 2) r1)
-         (let* ((a0 (if (f64> (f64-vec-ref x (fx+ base f0)) t0) 1 0))
-                (a1 (fx+ (fxshl a0 1) (if (f64> (f64-vec-ref x (fx+ base f1)) t1) 1 0)))
-                (a2 (fx+ (fxshl a1 1) (if (f64> (f64-vec-ref x (fx+ base f2)) t2) 1 0)))
-                (a3 (fx+ (fxshl a2 1) (if (f64> (f64-vec-ref x (fx+ base f3)) t3) 1 0)))
-                (a4 (fx+ (fxshl a3 1) (if (f64> (f64-vec-ref x (fx+ base f4)) t4) 1 0)))
-                (lfa (fx+ (fxshl a4 1) (if (f64> (f64-vec-ref x (fx+ base f5)) t5) 1 0)))
-                (b2 (fx+ base d))
-                (b0 (if (f64> (f64-vec-ref x (fx+ b2 f0)) t0) 1 0))
-                (b1 (fx+ (fxshl b0 1) (if (f64> (f64-vec-ref x (fx+ b2 f1)) t1) 1 0)))
-                (b2l (fx+ (fxshl b1 1) (if (f64> (f64-vec-ref x (fx+ b2 f2)) t2) 1 0)))
-                (b3 (fx+ (fxshl b2l 1) (if (f64> (f64-vec-ref x (fx+ b2 f3)) t3) 1 0)))
-                (b4 (fx+ (fxshl b3 1) (if (f64> (f64-vec-ref x (fx+ b2 f4)) t4) 1 0)))
-                (lfb (fx+ (fxshl b4 1) (if (f64> (f64-vec-ref x (fx+ b2 f5)) t5) 1 0)))
-                (va (f64+ (f64-vec-ref out i) (f64-vec-ref leaves lfa)))
-                (vb (f64+ (f64-vec-ref out (fx+ i 1)) (f64-vec-ref leaves lfb))))
-           (pred-tree-d6-raw x leaves d fpk t0 t1 t2 t3 t4 t5
-             (f64-vec-set (f64-vec-set out i va) (fx+ i 1) vb) (fx+ i 2) (fx+ b2 d) r1)))
-        ((fx< i r1)
-         (let* ((a0 (if (f64> (f64-vec-ref x (fx+ base f0)) t0) 1 0))
-                (a1 (fx+ (fxshl a0 1) (if (f64> (f64-vec-ref x (fx+ base f1)) t1) 1 0)))
-                (a2 (fx+ (fxshl a1 1) (if (f64> (f64-vec-ref x (fx+ base f2)) t2) 1 0)))
-                (a3 (fx+ (fxshl a2 1) (if (f64> (f64-vec-ref x (fx+ base f3)) t3) 1 0)))
-                (a4 (fx+ (fxshl a3 1) (if (f64> (f64-vec-ref x (fx+ base f4)) t4) 1 0)))
-                (lf (fx+ (fxshl a4 1) (if (f64> (f64-vec-ref x (fx+ base f5)) t5) 1 0))))
-           (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref leaves lf)))))
-        (t out))))
+  ;; Generates 2x-unrolled direct-threshold depth-5/6 oblivious tree prediction with 10-bit packed fpk (0 ULP).
+  (defmacro def-pred-tree-raw (nm d6-p)
+    (let ((tp (if d6-p '((t5 f64)) nil)) (ta (if d6-p '(t5) nil))
+          (lf-expr (lambda (b)
+                     `(let* ((__a0 (if (f64> (f64-vec-ref x (fx+ ,b f0)) t0) 1 0))
+                             (__a1 (fx+ (fxshl __a0 1) (if (f64> (f64-vec-ref x (fx+ ,b f1)) t1) 1 0)))
+                             (__a2 (fx+ (fxshl __a1 1) (if (f64> (f64-vec-ref x (fx+ ,b f2)) t2) 1 0)))
+                             (__a3 (fx+ (fxshl __a2 1) (if (f64> (f64-vec-ref x (fx+ ,b f3)) t3) 1 0)))
+                             (__a4 (fx+ (fxshl __a3 1) (if (f64> (f64-vec-ref x (fx+ ,b f4)) t4) 1 0))))
+                        ,(if d6-p `(fx+ (fxshl __a4 1) (if (f64> (f64-vec-ref x (fx+ ,b f5)) t5) 1 0)) '__a4)))))
+      `(def- ,nm ((x f64-vec) (leaves f64-vec) (d i64) (fpk i64) (t0 f64) (t1 f64) (t2 f64) (t3 f64) (t4 f64) ,@tp
+                  (out !f64-vec) (i i64) (base i64) (r1 i64)) -> !f64-vec
+         (let ((f0 (fxand fpk 1023)) (f1 (fxand (fxshr fpk 10) 1023)) (f2 (fxand (fxshr fpk 20) 1023))
+               (f3 (fxand (fxshr fpk 30) 1023)) (f4 (fxand (fxshr fpk 40) 1023)) ,@(if d6-p '((f5 (fxand (fxshr fpk 50) 1023))) nil))
+           (cond
+             ((fx<= (fx+ i 2) r1)
+              (let* ((lfa ,(lf-expr 'base)) (b2 (fx+ base d)) (lfb ,(lf-expr 'b2))
+                     (va (f64+ (f64-vec-ref out i) (f64-vec-ref leaves lfa)))
+                     (vb (f64+ (f64-vec-ref out (fx+ i 1)) (f64-vec-ref leaves lfb))))
+                (,nm x leaves d fpk t0 t1 t2 t3 t4 ,@ta (f64-vec-set (f64-vec-set out i va) (fx+ i 1) vb) (fx+ i 2) (fx+ b2 d) r1)))
+             ((fx< i r1) (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref leaves ,(lf-expr 'base)))))
+             (t out))))))
+  (def-pred-tree-raw pred-tree-d5-raw nil)
+  (def-pred-tree-raw pred-tree-d6-raw t)
 
   ;; Precomputes threshold vector thr[lvl] = cuts[feats[lvl]*n-cuts + bins[lvl]] for general-depth direct prediction.
   (def- build-obl-thrs ((feats i64-vec) (bins i64-vec) (cuts f64-vec) (n-cuts i64)
@@ -1872,49 +1819,72 @@
                  (i32-vec-set pl g (fx+ off (i64-vec-ref (leaftree-left tr) i))) (i32-vec-set pr g (fx+ off (i64-vec-ref (leaftree-right tr) i)))
                  (f64-vec-set pthr g (f64-vec-ref cuts (fx+ (fx* f n-cuts) (i64-vec-ref (leaftree-bin tr) i)))) pval))))))))
 
-  ;; Generates PWF-clean i32-vec 6-row lockstep tiled LeafTree predictors for compact (1-load) and wide (3-vec) tiers.
-  (defmacro def-lw-pred-tier (fn6 fnr fn1 fntile fntiles compact? fmask extra-p extra-a)
+  ;; Adds constant leaf value lv to out[i..r1) (8-wide AVX-512 / 4-wide AVX2 for 1-node root LeafTrees).
+  (def- lw-add-const-out ((out !f64-vec) (i i64) (r1 i64) (lv f64)) -> !f64-vec
+    (if (fx>= i r1) out (lw-add-const-out (f64-vec-set out i (f64+ (f64-vec-ref out i) lv)) (fx+ i 1) r1 lv)))
+
+  ;; Generates zero-spill root-peeled 4-row lockstep LeafTree predictors for compact (1-load) and wide (3-vec) tiers.
+  (defmacro def-lw-pred-tier (fn4 fn4r fnr fn1 fntile fntiles compact? fmask extra-p extra-a)
     (let ((rx (lambda (k n) (if compact? `(fxand (fxshr ,k 19) 2047) `(i32-vec-ref pr ,n))))
           (lx (lambda (k n) (if compact? `(fxand (fxshr ,k 8) 2047) `(i32-vec-ref pl ,n)))))
       `(progn
-         (def- ,fn6 ((x f64-vec) (p0 i32-vec) ,@extra-p (pthr f64-vec) (pval f64-vec) (d i64) (rt i64)
-                     (out !f64-vec) (i i64) (b0 i64) (r1 i64) (n0 i64) (n1 i64) (n2 i64) (n3 i64) (n4 i64) (n5 i64)) -> !f64-vec
-           (let ((k0 (i32-vec-ref p0 n0)) (k1 (i32-vec-ref p0 n1)) (k2 (i32-vec-ref p0 n2))
-                 (k3 (i32-vec-ref p0 n3)) (k4 (i32-vec-ref p0 n4)) (k5 (i32-vec-ref p0 n5)))
-             (if (fx< (fxand (fxand (fxand k0 k1) (fxand k2 k3)) (fxand k4 k5)) 0)
-               (let* ((v0 (f64+ (f64-vec-ref out i) (f64-vec-ref pval n0))) (v1 (f64+ (f64-vec-ref out (fx+ i 1)) (f64-vec-ref pval n1)))
-                      (v2 (f64+ (f64-vec-ref out (fx+ i 2)) (f64-vec-ref pval n2))) (v3 (f64+ (f64-vec-ref out (fx+ i 3)) (f64-vec-ref pval n3)))
-                      (v4 (f64+ (f64-vec-ref out (fx+ i 4)) (f64-vec-ref pval n4))) (v5 (f64+ (f64-vec-ref out (fx+ i 5)) (f64-vec-ref pval n5)))
-                      ((o6 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out i v0) (fx+ i 1) v1) (fx+ i 2) v2) (fx+ i 3) v3) (fx+ i 4) v4) (fx+ i 5) v5))
-                      (ni (fx+ i 6)) (nb (fx+ b0 (fx* d 6))))
-                 (if (fx<= (fx+ ni 6) r1) (,fn6 x p0 ,@extra-a pthr pval d rt o6 ni nb r1 rt rt rt rt rt rt) (,fn1 x p0 ,@extra-a pthr pval d rt o6 ni nb r1)))
-               (let* ((b1 (fx+ b0 d)) (b2 (fx+ b1 d)) (b3 (fx+ b2 d)) (b4 (fx+ b3 d)) (b5 (fx+ b4 d)))
-                 (,fn6 x p0 ,@extra-a pthr pval d rt out i b0 r1
-                   (if (f64> (f64-vec-ref x (fx+ b0 (fxand k0 ,fmask))) (f64-vec-ref pthr n0)) ,(rx 'k0 'n0) ,(lx 'k0 'n0))
-                   (if (f64> (f64-vec-ref x (fx+ b1 (fxand k1 ,fmask))) (f64-vec-ref pthr n1)) ,(rx 'k1 'n1) ,(lx 'k1 'n1))
-                   (if (f64> (f64-vec-ref x (fx+ b2 (fxand k2 ,fmask))) (f64-vec-ref pthr n2)) ,(rx 'k2 'n2) ,(lx 'k2 'n2))
-                   (if (f64> (f64-vec-ref x (fx+ b3 (fxand k3 ,fmask))) (f64-vec-ref pthr n3)) ,(rx 'k3 'n3) ,(lx 'k3 'n3))
-                   (if (f64> (f64-vec-ref x (fx+ b4 (fxand k4 ,fmask))) (f64-vec-ref pthr n4)) ,(rx 'k4 'n4) ,(lx 'k4 'n4))
-                   (if (f64> (f64-vec-ref x (fx+ b5 (fxand k5 ,fmask))) (f64-vec-ref pthr n5)) ,(rx 'k5 'n5) ,(lx 'k5 'n5)))))))
+         (def- ,fn4 ((x f64-vec) (p0 i32-vec) ,@extra-p (pthr f64-vec) (d i64) (b0 i64)
+                     (n0 i64) (n1 i64) (n2 i64) (n3 i64)) -> (values i64 i64 i64 i64)
+           (let ((k0 (i32-vec-ref p0 n0)) (k1 (i32-vec-ref p0 n1))
+                 (k2 (i32-vec-ref p0 n2)) (k3 (i32-vec-ref p0 n3)))
+             (if (fx< (fxand (fxand k0 k1) (fxand k2 k3)) 0)
+               (values n0 n1 n2 n3)
+               (let* ((b1 (fx+ b0 d)) (b2 (fx+ b1 d)) (b3 (fx+ b2 d))
+                      (m0 (if (f64> (f64-vec-ref x (fx+ b0 (fxand k0 ,fmask))) (f64-vec-ref pthr n0)) ,(rx 'k0 'n0) ,(lx 'k0 'n0)))
+                      (m1 (if (f64> (f64-vec-ref x (fx+ b1 (fxand k1 ,fmask))) (f64-vec-ref pthr n1)) ,(rx 'k1 'n1) ,(lx 'k1 'n1)))
+                      (m2 (if (f64> (f64-vec-ref x (fx+ b2 (fxand k2 ,fmask))) (f64-vec-ref pthr n2)) ,(rx 'k2 'n2) ,(lx 'k2 'n2)))
+                      (m3 (if (f64> (f64-vec-ref x (fx+ b3 (fxand k3 ,fmask))) (f64-vec-ref pthr n3)) ,(rx 'k3 'n3) ,(lx 'k3 'n3)))
+                      (j0 (i32-vec-ref p0 m0)) (j1 (i32-vec-ref p0 m1))
+                      (j2 (i32-vec-ref p0 m2)) (j3 (i32-vec-ref p0 m3)))
+                 (if (fx< (fxand (fxand j0 j1) (fxand j2 j3)) 0)
+                   (values m0 m1 m2 m3)
+                   (,fn4 x p0 ,@extra-a pthr d b0
+                     (if (f64> (f64-vec-ref x (fx+ b0 (fxand j0 ,fmask))) (f64-vec-ref pthr m0)) ,(rx 'j0 'm0) ,(lx 'j0 'm0))
+                     (if (f64> (f64-vec-ref x (fx+ b1 (fxand j1 ,fmask))) (f64-vec-ref pthr m1)) ,(rx 'j1 'm1) ,(lx 'j1 'm1))
+                     (if (f64> (f64-vec-ref x (fx+ b2 (fxand j2 ,fmask))) (f64-vec-ref pthr m2)) ,(rx 'j2 'm2) ,(lx 'j2 'm2))
+                     (if (f64> (f64-vec-ref x (fx+ b3 (fxand j3 ,fmask))) (f64-vec-ref pthr m3)) ,(rx 'j3 'm3) ,(lx 'j3 'm3))))))))
+         (def- ,fn4r ((x f64-vec) (p0 i32-vec) ,@extra-p (pthr f64-vec) (pval f64-vec) (d i64)
+                      (rf i64) (rthr f64) (rl i64) (rr i64) (out !f64-vec) (i i64) (b0 i64) (r1 i64)) -> !f64-vec
+           (if (fx<= (fx+ i 4) r1)
+             (let* ((b1 (fx+ b0 d)) (b2 (fx+ b1 d)) (b3 (fx+ b2 d))
+                    (c0 (if (f64> (f64-vec-ref x (fx+ b0 rf)) rthr) rr rl))
+                    (c1 (if (f64> (f64-vec-ref x (fx+ b1 rf)) rthr) rr rl))
+                    (c2 (if (f64> (f64-vec-ref x (fx+ b2 rf)) rthr) rr rl))
+                    (c3 (if (f64> (f64-vec-ref x (fx+ b3 rf)) rthr) rr rl)))
+               (bind ((l0 i64) (l1 i64) (l2 i64) (l3 i64)) (,fn4 x p0 ,@extra-a pthr d b0 c0 c1 c2 c3)
+                 (let* ((v0 (f64+ (f64-vec-ref out i) (f64-vec-ref pval l0))) (v1 (f64+ (f64-vec-ref out (fx+ i 1)) (f64-vec-ref pval l1)))
+                        (v2 (f64+ (f64-vec-ref out (fx+ i 2)) (f64-vec-ref pval l2))) (v3 (f64+ (f64-vec-ref out (fx+ i 3)) (f64-vec-ref pval l3)))
+                        ((o4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out i v0) (fx+ i 1) v1) (fx+ i 2) v2) (fx+ i 3) v3)))
+                   (,fn4r x p0 ,@extra-a pthr pval d rf rthr rl rr o4 (fx+ i 4) (fx+ b3 d) r1))))
+             (,fn1 x p0 ,@extra-a pthr pval d rf rthr rl rr out i b0 r1)))
          (def- ,fnr ((x f64-vec) (p0 i32-vec) ,@extra-p (pthr f64-vec) (base i64) (nd i64)) -> i64
            (let ((pk (i32-vec-ref p0 nd)))
              (if (fx< pk 0) nd (,fnr x p0 ,@extra-a pthr base (if (f64> (f64-vec-ref x (fx+ base (fxand pk ,fmask))) (f64-vec-ref pthr nd)) ,(rx 'pk 'nd) ,(lx 'pk 'nd))))))
-         (def- ,fn1 ((x f64-vec) (p0 i32-vec) ,@extra-p (pthr f64-vec) (pval f64-vec) (d i64) (rt i64) (out !f64-vec) (i i64) (base i64) (r1 i64)) -> !f64-vec
+         (def- ,fn1 ((x f64-vec) (p0 i32-vec) ,@extra-p (pthr f64-vec) (pval f64-vec) (d i64)
+                     (rf i64) (rthr f64) (rl i64) (rr i64) (out !f64-vec) (i i64) (base i64) (r1 i64)) -> !f64-vec
            (if (fx>= i r1) out
-             (let ((dv (f64-vec-ref pval (,fnr x p0 ,@extra-a pthr base rt))))
-               (,fn1 x p0 ,@extra-a pthr pval d rt (f64-vec-set out i (f64+ (f64-vec-ref out i) dv)) (fx+ i 1) (fx+ base d) r1))))
+             (let* ((c0 (if (f64> (f64-vec-ref x (fx+ base rf)) rthr) rr rl))
+                    (dv (f64-vec-ref pval (,fnr x p0 ,@extra-a pthr base c0))))
+               (,fn1 x p0 ,@extra-a pthr pval d rf rthr rl rr (f64-vec-set out i (f64+ (f64-vec-ref out i) dv)) (fx+ i 1) (fx+ base d) r1))))
          (def- ,fntile ((x f64-vec) (roots i32-vec) (p0 i32-vec) ,@extra-p (pthr f64-vec) (pval f64-vec) (d i64) (out !f64-vec) (t-idx i64) (nt i64) (r0 i64) (r1 i64)) -> !f64-vec
            (if (fx>= t-idx nt) out
-             (let* ((rt (i32-vec-ref roots t-idx)) (b0 (fx* r0 d))
-                    ((o1 !f64-vec) (if (fx<= (fx+ r0 6) r1) (,fn6 x p0 ,@extra-a pthr pval d rt out r0 b0 r1 rt rt rt rt rt rt) (,fn1 x p0 ,@extra-a pthr pval d rt out r0 b0 r1))))
+             (let* ((rt (i32-vec-ref roots t-idx)) (pk (i32-vec-ref p0 rt))
+                    ((o1 !f64-vec) (if (fx< pk 0)
+                                     (lw-add-const-out out r0 r1 (f64-vec-ref pval rt))
+                                     (,fn4r x p0 ,@extra-a pthr pval d (fxand pk ,fmask) (f64-vec-ref pthr rt) ,(lx 'pk 'rt) ,(rx 'pk 'rt) out r0 (fx* r0 d) r1))))
                (,fntile x roots p0 ,@extra-a pthr pval d o1 (fx+ t-idx 1) nt r0 r1))))
          (def- ,fntiles ((x f64-vec) (roots i32-vec) (p0 i32-vec) ,@extra-p (pthr f64-vec) (pval f64-vec) (d i64) (out !f64-vec) (r0 i64) (n i64) (nt i64)) -> f64-vec
            (if (fx>= r0 n) out
-             (let ((r1 (let ((nr (fx+ r0 252))) (if (fx< nr n) nr n))))
+             (let ((r1 (let ((nr (fx+ r0 256))) (if (fx< nr n) nr n))))
                (,fntiles x roots p0 ,@extra-a pthr pval d (,fntile x roots p0 ,@extra-a pthr pval d out 0 nt r0 r1) r1 n nt)))))))
 
-  (def-lw-pred-tier lw-pred-tree-6 lw-route1-pk lw-pred-tree-1 lw-pred-tile-trees lw-pred-pk-tiles t 255 () ())
-  (def-lw-pred-tier lw-pred-wide-6 lw-route1-wide lw-pred-wide-1 lw-pred-wide-tile lw-pred-wide-tiles nil 1048575 ((pl i32-vec) (pr i32-vec)) (pl pr))
+  (def-lw-pred-tier lw-pred-tree-4 lw-pred-rows-4 lw-route1-pk lw-pred-tree-1 lw-pred-tile-trees lw-pred-pk-tiles t 255 () ())
+  (def-lw-pred-tier lw-pred-wide-4 lw-pred-wrows-4 lw-route1-wide lw-pred-wide-1 lw-pred-wide-tile lw-pred-wide-tiles nil 1048575 ((pl i32-vec) (pr i32-vec)) (pl pr))
 
   ;; Accumulates predictions across leaf-wise trees [t-idx..nt): 1-load i32-vec (d<256,tot<2048), wide i32-vec (d<1M,tot<1M), or raw fallback.
   (def- pred-leaftrees-raw-loop ((x f64-vec) (cuts f64-vec) (d i64) (n-cuts i64) (trees (vec LeafTree))
