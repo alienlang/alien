@@ -1,0 +1,118 @@
+;;; bench/audio_rt/wasm_bench_run.aln -- Run the wasm32 parity check and benchmark on one JavaScript engine.
+;;; The effects behind bench_wasm.aln and run_bench.aln: read the inputs, copy them to a private directory, start the
+;;; engine on bench_wasm.mjs there, and read its raw result. Checks and reports are in the pure modules.
+
+(module wasm_bench_run
+  (export bench find-engine)
+  (import result :as res)
+  (import sh :as sh)
+  (import wasm_bench_input :as in)
+  (import wasm_bench_object :as obj)
+  (import wasm_bench_plan :as plan)
+  (import wasm_bench_report :as rep)
+
+  ;; Environment changes for a child: a value, or nil to unset.
+  (type EnvPairs (list (pair str (? str))))
+
+  ;; Unwrap a checked value or raise its error.
+  (def- (need a) ((r (res/Result a str))) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Raise an error text, if any.
+  (def- must ((e (? str))) -> bool (if (null e) t (error e)))
+
+  ;; Size of a regular file. Links, devices and FIFOs are refused before any read, which might never end.
+  (def- regular-size ((path str)) -> i64 !fs-ro
+    (let ((st (sys-lstat path)))
+      (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))
+        (nth 0 st)
+        (error (cat "missing or not a regular file: " path)))))
+
+  ;; Read a regular file.
+  (def- read-regular ((path str)) -> str !fs-ro (progn (regular-size path) (read-file path)))
+
+  ;; Read size bytes of a regular file from offset. The open flags are NOFOLLOW, NONBLOCK and REGONLY.
+  (def- read-part ((path str) (offset i64) (size i64)) -> str (!fs !fs-ro)
+    (let* ((fd (fd-open path 448 0)) (part (if (fx< fd 0) "" (fd-pread fd size offset))))
+      (if (fx>= fd 0) (fd-close fd))
+      (if (fx= (len part) size) part (error (cat "cannot read " (str size) " bytes at " (str offset) " of " path)))))
+
+  ;; Read every file.
+  (def- read-all ((paths (list str))) -> (list str) !fs-ro
+    (if (null paths) nil (cons (read-regular (car paths)) (read-all (cdr paths)))))
+
+  ;; Write each text to the file of the same position in dir.
+  (def- write-all ((dir str) (names (list str)) (texts (list str))) -> bool !fs
+    (if (or (null names) (null texts))
+      t
+      (progn (write-file (sh/path-join dir (car names)) (car texts)) (write-all dir (cdr names) (cdr texts)))))
+
+  ;; Sizes in bytes.
+  (def- sizes-of ((texts (list str))) -> (list i64)
+    (if (null texts) nil (cons (len (car texts)) (sizes-of (cdr texts)))))
+
+  ;; Text without trailing spaces and line breaks.
+  (def- trimmed ((s str) (n i64)) -> str
+    (if (and (fx> n 0) (fx<= (byte s (fx- n 1)) 32)) (trimmed s (fx- n 1)) (sub s 0 n)))
+
+  ;; Run one job in dir for at most secs seconds and check that result.bin has size bytes. Returns the engine label.
+  ;; --foreground keeps the engine in this process group, so Ctrl-C ends it too.
+  (def- run-job ((engine str) (bridge str) (dir str) (secs i64) (text str) (size i64)) -> str (!io !fs !fs-ro !exec)
+    (let* ((_w (write-file (sh/path-join dir "job.json") text))
+           ((env EnvPairs) (list (cons "LC_ALL" "C") (cons "LANGUAGE" nil)))
+           (r (sh/exec-in-dir dir env
+                (list "timeout" "--foreground" "-k" "5" "--" (str secs) engine bridge "job.json" "result.bin") ""))
+           (notes (trimmed (at r 2) (len (at r 2)))))
+      (cond
+        ((fx= (at r 0) 124) (error (cat "timed out after " (str secs) " s: " engine)))
+        ((not (fx= (at r 0) 0)) (error (cat "exit " (str (at r 0)) " from " engine "\n" notes)))
+        (t (let ((label (need (in/parse-versions (at r 1)))))
+             (if (not (equal notes "")) (print-err notes))
+             (must (plan/size-error (regular-size (sh/path-join dir "result.bin")) size))
+             label)))))
+
+  ;; Report text of each arm. Only one arm's times are in memory at once, at most 25 MB.
+  (def- arm-texts ((path str) (run in/Run) (timings (list rep/Timing))) -> (list str) (!fs !fs-ro)
+    (if (null timings)
+      nil
+      (let* ((timing (car timings))
+             (part (read-part path (rep/timing-offset timing) (rep/timing-size timing)))
+             (text (need (rep/arm-text part timing run))))
+        (cons text (arm-texts path run (cdr timings))))))
+
+  ;; Raise the first error of the parity part of a job's result, if any.
+  (def- check-part ((path str) (spec in/Spec) (golden (? in/Refs))) -> bool (!fs !fs-ro)
+    (must (plan/check-parity (read-part path 0 (plan/parity-size)) (in/spec-modules spec) golden)))
+
+  ;; Check all kernels in one engine process, then time them in a second one, which is checked as well.
+  (def- bench-in ((dir str) (engine str) (bridge str) (run in/Run) (spec in/Spec)) -> str (!io !fs !fs-ro !exec)
+    (let* ((cpp (need (obj/with-exports (read-regular (in/spec-object spec)))))
+           (golden-path (in/spec-refs spec))
+           (golden (if (null golden-path) nil (need (in/parse-refs (read-regular golden-path)))))
+           (modules (cons cpp (read-all (in/spec-modules spec))))
+           (sizes (sizes-of modules))
+           (result (sh/path-join dir "result.bin")))
+      (write-all dir (plan/module-files) modules)
+      (run-job engine bridge dir 300 (plan/parity-job) (plan/parity-size))
+      (check-part result spec golden)
+      (let ((label (run-job engine bridge dir (plan/time-limit run) (plan/timing-job run) (plan/timing-size run))))
+        (check-part result spec golden)
+        (rep/report (arm-texts result run (rep/timings run sizes)) run label sizes (not (null golden))))))
+
+  ;; Benchmark report as JSON text. engine and bridge are absolute paths. Raises on any failed check.
+  (def bench ((engine str) (bridge str) (run in/Run)) -> str (!io !fs !fs-ro !exec !try)
+    (let ((spec (need (in/parse-spec (read-regular (in/run-spec run))))))
+      (read-regular bridge)
+      (sh/with-temp-dir "wasm_bench"
+        (lambda ((dir str)) -> str
+          (let ((full (sh/abs-path dir)))
+            (if (null full)
+              (error "cannot resolve the temporary directory")
+              (bench-in full engine bridge run spec)))))))
+
+  ;; Absolute path of an engine given as a path or as a name on PATH.
+  (def find-engine ((name str)) -> str (!fs-ro !exec)
+    (let ((path (if (fx< (string-find name "/" 0) 0) (sh/which name) (sh/abs-path name))))
+      (if (or (null path) (not (sh/file-p path)) (not (sh/exec-p path)))
+        (error (cat "engine not found: " name))
+        path))))

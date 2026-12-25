@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Moved the [audio_rt Wasm benchmark](../bench/audio_rt/README.md#wasm-benchmark) from JavaScript to Alien. A bridge
+  of 80 lines remains for V8 and JavaScriptCore.
+
 - Moved [mobile scalar quantization and packed dot products](../ext/ml_mobile/ampk_scalar_s.aln) to
   freestanding Typed Alien-S, preserving the C API and the two-lane floating-point reduction order.
 

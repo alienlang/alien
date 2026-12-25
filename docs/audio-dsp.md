@@ -260,7 +260,7 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln --kernel w6_comp
 # Pure dependency-light audio_rt suites (28 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (56 pure + effectful oracle/parity/duplex/fuzz/studio suites + 248-theorem Lean 4 gate; pass --fast to skip long parity runs)
+# Full audio_rt runner (58 pure + effectful oracle/parity/duplex/fuzz/studio suites + 248-theorem Lean 4 gate; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Lean 4 certificate and helper proof gate only (fails closed without lean)

@@ -1,0 +1,185 @@
+;;; bench/audio_rt/wasm_bench_report.aln -- Statistics and JSON report of bench_wasm.aln.
+;;; Pure (--caps none). Numbers print as JavaScript's JSON.stringify(Number(x.toFixed(digits))) prints them, so
+;;; reports stay comparable with the published results.json.
+
+(module wasm_bench_report
+  (export fixed Summary summary-median summary-p99 summary-max summarize
+          Timing timing-offset timing-size timings arm-text report)
+  (import macros)
+  (import result)
+  (import browser.js_builtins :as js)
+  (import sjson :as j)
+  (import wasm_bench_input :as in)
+  (import wasm_bench_plan :as plan)
+
+  ;; Median, 99th percentile and maximum, all in microseconds per call.
+  (struct Summary (median f64) (p99 f64) (max f64))
+
+  ;; Part of the timing job's result that belongs to one arm: kernel, arm name, module size (nil for a comparator),
+  ;; position and length in bytes.
+  (struct Timing (kernel plan/Work) (arm str) (bytes (? i64)) (offset i64) (size i64))
+
+  ;; ---- Numbers ----
+
+  ;; False for infinities and NaN.
+  (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; base^e as an exact integer.
+  (def- power ((base int) (e int) (acc int)) -> int (if (<= e 0) acc (power base (- e 1) (* acc base))))
+
+  ;; Finite x > 0 times 10^digits, rounded to the nearest integer from its exact binary value with ties up.
+  (def- scaled ((x f64) (digits i64)) -> int
+    (let* ((bits (f64->bits x))
+           (biased (/ bits 4503599627370496))
+           (frac (mod bits 4503599627370496))
+           (mant (if (= biased 0) frac (+ frac 4503599627370496)))
+           (shift (- (if (= biased 0) 1 biased) 1075))
+           (num (* mant (power 10 digits 1))))
+      (if (>= shift 0)
+        (* num (power 2 shift 1))
+        (let ((den (power 2 (- 0 shift) 1))) (/ (+ (* 2 num) den) (* 2 den))))))
+
+  ;; n zero digits before text.
+  (def- zeros ((n i64) (text str)) -> str (if (fx<= n 0) text (zeros (fx- n 1) (cat "0" text))))
+
+  ;; JSON text of Number(x.toFixed(digits)) for x >= 0 and 1 to 20 digits. Values that are not finite print null.
+  (def fixed ((x f64) (digits i64)) -> str
+    (cond
+      ((not (finite-p x)) "null")
+      ((not (f64> x 0.0)) "0")
+      ((not (f64< x 1.0e21)) (js/js-num-to-str x))
+      (t (let* ((raw (str (scaled x digits)))
+                (text (zeros (fx- (fx+ digits 1) (len raw)) raw))
+                (cut (fx- (len text) digits)))
+           (js/js-num-to-str (f64 (cat (sub text 0 cut) "." (sub text cut (len text)))))))))
+
+  ;; ---- Statistics ----
+
+  ;; Longest of the elapsed times in [at, end) and best. A negative, infinite or NaN time is an error.
+  (def- longest ((out str) (at i64) (end i64) (best f64)) -> (Result f64 str)
+    (if (fx= at end)
+      (Ok best)
+      (let ((x (bytes-f64-at out at)))
+        (if (and (finite-p x) (not (f64< x 0.0)))
+          (longest out (fx+ at 8) end (if (f64> x best) x best))
+          (Err "engine reported a negative or non-finite time")))))
+
+  ;; High 32 bits of the time at pos, or its low 32 bits when high is not -1. Times whose high bits are not high
+  ;; count as -1. The sign is dropped, because the only negative time left is -0.
+  (def- time-word ((out str) (at i64) (high i64)) -> i64
+    (let ((word (fxand (bytes-u32-at out (fx+ at 4)) 2147483647)))
+      (cond ((fx= high -1) word) ((fx= word high) (bytes-u32-at out at)) (t -1))))
+
+  ;; Count the words of [at, end) that start with the bits prefix by the value of their next 8 bits, which are at shift.
+  (def- tally ((out str) (at i64) (end i64) (high i64) (shift i64) (prefix i64) (counts !i64-vec)) -> !i64-vec
+    (if (fx= at end)
+      counts
+      (let ((word (time-word out at high)))
+        (if (fx= (fxshr word (fx+ shift 8)) prefix)
+          (let ((digit (fxand (fxshr word shift) 255)))
+            (tally out (fx+ at 8) end high shift prefix (i64-vec-set counts digit (fx+ (i64-vec-ref counts digit) 1))))
+          (tally out (fx+ at 8) end high shift prefix counts)))))
+
+  ;; Digit from i on whose count covers rank, with the rank left within it.
+  (def- digit-at ((counts &i64-vec) (rank i64) (i i64)) -> (pair i64 i64)
+    (let ((count (i64-vec-ref counts i)))
+      (if (fx< rank count) (cons i rank) (digit-at counts (fx- rank count) (fx+ i 1)))))
+
+  ;; Word of rank rank, from 0 for the smallest, with the rank left among the times that share it.
+  (def- word-at ((out str) (at i64) (end i64) (high i64) (shift i64) (prefix i64) (rank i64)) -> (pair i64 i64)
+    (if (fx< shift 0)
+      (cons prefix rank)
+      (let ((found (digit-at (tally out at end high shift prefix (i64-vec-make 256 0)) rank 0)))
+        (word-at out at end high (fx- shift 8) (fx+ (fx* prefix 256) (car found)) (cdr found)))))
+
+  ;; Time of rank rank among those in [at, end). Times that are not negative order like their bits, so this fixes the
+  ;; result 8 bits at a time from the top. Eight passes suffice for any input, so it takes O(n) time and O(1) space.
+  (def- time-at ((out str) (at i64) (end i64) (rank i64)) -> f64
+    (let* ((high (word-at out at end -1 24 0 rank))
+           (low (word-at out at end (car high) 24 0 (cdr high))))
+      (bytes-f64-at (cat (bytes-u32 (car low)) (bytes-u32 (car high))) 0)))
+
+  ;; Summary of the n > 0 elapsed milliseconds at pos, each for a batch of calls. For an even n the median is the upper
+  ;; middle sample, and p99 is a sample too. Conversion to microseconds keeps the order, so it can come last.
+  (def summarize ((out str) (pos i64) (n i64) (calls i64)) -> (Result Summary str)
+    (let ((end (fx+ pos (fx* 8 n)))
+          (per-call (lambda ((ms f64)) -> f64 (f64/ (f64* ms 1000.0) (f64 calls)))))
+      (let-result ((top (longest out pos end 0.0)))
+        (if (not (finite-p (per-call top)))
+          (Err "engine reported a time that overflows in microseconds")
+          (Ok (make-summary (per-call (time-at out pos end (fxshr n 1)))
+                            (per-call (time-at out pos end (f64->int (f64* (f64 (fx- n 1)) 0.99))))
+                            (per-call top)))))))
+
+  ;; ---- Report ----
+
+  ;; Lines of one result object. Alien modules carry their size.
+  (def- result-text ((w plan/Work) (arm str) (bytes (? i64)) (l plan/Load) (m Summary)) -> str
+    (let* ((alien (not (null bytes)))
+           (rtf (f64/ (f64* (f64/ 128.0 48000.0) 1.0e6) (summary-median m)))
+           (fields (append
+                     (list (cat "\"workload\": " (j/encode (plan/work-title w)))
+                           (cat "\"arm\": " (j/encode arm))
+                           (cat "\"cohort\": " (if alien "\"matched_full_abi\"" "\"matched_dsp_bare\""))
+                           (cat "\"boundary\": " (if alien (j/encode (plan/work-boundary w)) "\"dsp_kernel_only\""))
+                           (cat "\"calls_per_round\": " (str (plan/load-per-round l)))
+                           (cat "\"warmup_calls\": " (str (plan/load-warmup l)))
+                           (cat "\"batch_size\": " (str (plan/load-calls l))))
+                     (append (if (null bytes) nil (list (cat "\"wasm_bytes\": " (str bytes))))
+                             (list (cat "\"us_median\": " (fixed (summary-median m) 4))
+                                   (cat "\"batch_us_p99\": " (fixed (summary-p99 m) 4))
+                                   (cat "\"batch_us_max\": " (fixed (summary-max m) 4))
+                                   (cat "\"rtf\": " (fixed rtf 1)))))))
+      (cat "    {\n      " (string-join fields ",\n      ") "\n    }")))
+
+  ;; Arms of a kernel with the size of their module, or nil for the comparators. sizes holds one entry per module.
+  (def- arms-of ((w plan/Work) (sizes (list i64))) -> (list (pair str (? i64)))
+    (let ((u (plan/work-unshared w)))
+      (cons (cons "alien_wasm_unshared" (nth u sizes))
+            (cons (cons "alien_wasm_shared" (nth (fx+ u 1) sizes)) (cpp-arms (plan/work-kernels w))))))
+
+  ;; Comparator arms.
+  (def- cpp-arms ((ks (list plan/Kernel))) -> (list (pair str (? i64)))
+    (if (null ks) nil (cons (cons (plan/kernel-arm (car ks)) nil) (cpp-arms (cdr ks)))))
+
+  ;; Timings of arms of w, step bytes each from offset on, before tail.
+  (def- place-arms ((w plan/Work) (arms (list (pair str (? i64)))) (offset i64) (step i64) (tail (list Timing)))
+      -> (list Timing)
+    (if (null arms)
+      tail
+      (cons (make-timing w (car (car arms)) (cdr (car arms)) offset step)
+            (place-arms w (cdr arms) (fx+ offset step) step tail))))
+
+  ;; Timings of the kernels ws from offset on.
+  (def- place-works ((ws (list plan/Work)) (run in/Run) (sizes (list i64)) (offset i64)) -> (list Timing)
+    (if (null ws)
+      nil
+      (let* ((w (car ws)) (arms (arms-of w sizes)) (step (plan/arm-size w run)))
+        (place-arms w arms offset step (place-works (cdr ws) run sizes (fx+ offset (fx* step (len arms))))))))
+
+  ;; Where the timing job's result holds each arm, in report order. sizes are the module sizes in bytes.
+  (def timings ((run in/Run) (sizes (list i64))) -> (list Timing)
+    (place-works (plan/works) run sizes (plan/parity-size)))
+
+  ;; Report text of one arm from its part of the result: warmup status, timed status and elapsed times.
+  (def arm-text ((part str) (timing Timing) (run in/Run)) -> (Result str str)
+    (let* ((w (timing-kernel timing))
+           (l (plan/load-for w run))
+           (label (cat (plan/work-title w) " " (timing-arm timing)))
+           (warm (bytes-f64-at part 0))
+           (timed (bytes-f64-at part 8)))
+      (cond
+        ((not (f64= warm 0.0)) (Err (cat label " warmup rc=" (js/js-num-to-str warm))))
+        ((not (f64= timed 0.0)) (Err (cat label " timed rc=" (js/js-num-to-str timed))))
+        (t (match (summarize part 16 (fx/ (fx- (len part) 16) 8) (plan/load-calls l))
+             ((Err e) (Err (cat label ": " e)))
+             ((Ok m) (Ok (result-text w (timing-arm timing) (timing-bytes timing) l m))))))))
+
+  ;; Report around the texts of all arms. sizes are the module sizes in bytes.
+  (def report ((results (list str)) (run in/Run) (engine str) (sizes (list i64)) (verified bool)) -> str
+    (cat "{\n  \"engine\": " (j/encode engine)
+         ",\n  \"tier\": \"LINUX_ENGINE\",\n  \"parity\": \"BIT_EXACT_0ULP\",\n  \"ref_verified\": "
+         (if verified "true" "false")
+         ",\n  \"ref_frames\": 512,\n  \"cpp_wasm_bundle_bytes\": " (str (nth 0 sizes))
+         ",\n  \"frames_per_call\": 128,\n  \"sample_rate\": 48000,\n  \"rounds\": " (str (in/run-rounds run))
+         ",\n  \"results\": [\n" (string-join results ",\n") "\n  ]\n}")))

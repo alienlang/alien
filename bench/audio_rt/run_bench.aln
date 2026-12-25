@@ -12,6 +12,7 @@
 ;;;   ./bench/audio_rt/run_bench.aln [--iters N] [--warmup N] [--rounds N] [--write] [--allow-partial]
 
 (import result :as res)
+(import result_io :as rio)
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.ir :as ir)
@@ -23,6 +24,8 @@
 (import audio_rt.emit_x64 :as ex64)
 (import audio_rt.emit_wasm :as ew)
 (import audio_rt.manifest :as mf)
+(import wasm_bench_input :as wi)
+(import wasm_bench_run :as wr)
 
 ;; Locate the Alien checkout root from `dir`.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -76,7 +79,7 @@
 (def- fmt-ref-line ((tag str) (xs (list f64))) -> str
   (fmt-ref-loop xs (list tag)))
 
-;; Deterministic rational input channel matching `bench_native.c` and `bench_wasm.mjs`.
+;; Deterministic rational input channel matching `bench_native.c` and `wasm_bench_plan.aln`.
 (def- make-sig ((mul i64) (add i64) (i i64) (acc (list f64))) -> (list f64)
   (if (fx>= i 128) (reverse acc)
     (let* ((m (fx- (fx* 2 (mod (fx+ (fx* i mul) add) 16)) 15))
@@ -307,16 +310,20 @@
                  (progn (print "[SKIP] native direct x86-64 AVX2/FMA arm (alien_x64_avx2): host lacks AVX2/FMA") ""))))
         (cons (splice-json-results out-c11 out-x64) nm-ok)))))
 
-;; Run `bench_wasm.mjs` on `eng-name` (`node` or `bun`), or emit `[SKIP]` if unavailable.
+;; Run the wasm32 benchmark on the engine at `bin`, or fail with its diagnostics.
+(def- wasm-report ((root str) (bin str) (eng-name str) (run wi/Run)) -> str (!io !fs !fs-ro !exec !try)
+  (match (rio/try-result
+           (lambda () -> str (wr/bench bin (sh/path-join root "bench/audio_rt/bench_wasm.mjs") run)))
+    ((res/Ok text) text)
+    ((res/Err e) (error (cat "bench_wasm(" eng-name ") failed: " e)))))
+
+;; Run the wasm32 benchmark of `bench_wasm.aln` on `eng-name` (`node` or `bun`), or emit `[SKIP]` if unavailable.
 (def- run-wasm-engine ((root str) (spec-path str) (eng-name str) (iters i64) (warmup i64) (rounds i64))
-    -> str (!io !fs-ro !exec)
-  (if-some (bin (sh/which eng-name))
+    -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (or (sh/which eng-name) "")))
     (if (equal bin "")
       (progn (print (cat "[SKIP] wasm32 engine benchmark (" eng-name "): not found on PATH")) "null")
-      (s/trim (must-exec (list bin (sh/path-join root "bench/audio_rt/bench_wasm.mjs")
-                               spec-path (str iters) (str warmup) (str rounds))
-                         (cat "bench_wasm(" eng-name ")"))))
-    (progn (print (cat "[SKIP] wasm32 engine benchmark (" eng-name "): not found on PATH")) "null")))
+      (wasm-report root bin eng-name (wi/make-run eng-name spec-path iters warmup rounds)))))
 
 ;; Probe whether `cxx` supports `--target=wasm32 -msimd128` and `<wasm_simd128.h>` on a trivial 2-line file.
 ;; Only missing target support yields `[SKIP]`; actual `cpp_matched.cc` compilation always uses `must-exec`.
@@ -328,7 +335,7 @@
     (fx= (at r 0) 0)))
 
 ;; Run full benchmark suite inside temporary directory `tdir`.
-(def- run-all ((root str) (tdir str) (iters i64) (warmup i64) (rounds i64) (do-write bool) (allow-partial bool)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-all ((root str) (tdir str) (iters i64) (warmup i64) (rounds i64) (do-write bool) (allow-partial bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((load-before (read-loadavg))
          (ref-fused (sh/path-join tdir "refs_fused.txt"))
          (ref-unfused (sh/path-join tdir "refs_unfused.txt"))

@@ -1,0 +1,203 @@
+;;; bench/audio_rt/wasm_bench_input.aln -- Command line, spec file and golden reference parsing for bench_wasm.aln.
+;;; Pure (--caps none). Every malformed input is an error.
+
+(module wasm_bench_input
+  (export Run make-run run-engine run-spec run-iters run-warmup run-rounds
+          Mode Help SelfTest Bench Refs
+          Spec spec-object spec-refs spec-modules
+          usage parse-args parse-spec parse-refs parse-versions)
+  (import macros)
+  (import result)
+  (import browser.js_builtins :as js)
+  (import sjson :as j)
+
+  ;; One benchmark: JavaScript engine (name or path), spec file and counts.
+  (struct Run (engine str) (spec str) (iters i64) (warmup i64) (rounds i64))
+
+  ;; What the command line asks for.
+  (data Mode (Help) (SelfTest) (Bench (run Run)))
+
+  ;; Files under test: C++ object, golden references if any, and the Alien modules (unshared then shared per kernel).
+  (struct Spec (object str) (refs (? str)) (modules (list str)))
+
+  ;; Golden output words by reference name, such as W1_L_0.
+  (type Refs (map str (list i64)))
+
+  ;; Help text.
+  (def usage () -> str
+    (cat "usage: bench_wasm.aln [--engine node|bun|PATH] <spec.json> [iters] [warmup] [rounds]\n"
+         "       bench_wasm.aln --self-test | --help\n"
+         "  iters 100..10000000 (15000), warmup 0..1000000 (2000), rounds 1..20 (3)"))
+
+  ;; ---- Command line ----
+
+  ;; True when text is one or more decimal digits.
+  (def- digits-p ((text str)) -> bool (and (fx> (len text) 0) (digits-from text 0)))
+
+  ;; True when every byte of text from i is a decimal digit.
+  (def- digits-from ((text str) (i i64)) -> bool
+    (or (fx>= i (len text))
+        (and (fx>= (byte text i) 48) (fx<= (byte text i) 57) (digits-from text (fx+ i 1)))))
+
+  ;; Count argument i of pos, or its default when absent. Only decimal digits are accepted.
+  (def- count-arg ((pos (list str)) (i i64) (default i64) (lo i64) (hi i64) (name str)) -> (Result i64 str)
+    (if (fx>= i (len pos))
+      (Ok default)
+      (let ((raw (nth i pos)))
+        (if (not (digits-p raw))
+          (Err (cat "invalid " name ": " raw))
+          (let ((n (digits-value raw 0 0)))
+            (if (or (fx< n lo) (fx> n hi))
+              (Err (cat "out-of-range " name ": " raw " (expected " (str lo) ".." (str hi) ")"))
+              (Ok n)))))))
+
+  ;; Value of decimal digits, held at one billion so that text of any length stays in range.
+  (def- digits-value ((text str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len text))
+      acc
+      (let ((n (fx+ (fx* acc 10) (fx- (byte text i) 48))))
+        (digits-value text (fx+ i 1) (if (fx> n 1000000000) 1000000000 n)))))
+
+  ;; Benchmark request from the positional arguments.
+  (def- request ((engine str) (pos (list str))) -> (Result Mode str)
+    (cond
+      ((or (null pos) (equal (car pos) "")) (Err "missing <spec.json>"))
+      ((fx> (len pos) 4) (Err (cat "unexpected argument: " (nth 4 pos))))
+      (t (let-result ((iters (count-arg pos 1 15000 100 10000000 "iters"))
+                      (warmup (count-arg pos 2 2000 0 1000000 "warmup"))
+                      (rounds (count-arg pos 3 3 1 20 "rounds")))
+           (Ok (Bench (make-run (if (equal engine "") "node" engine) (car pos) iters warmup rounds)))))))
+
+  ;; Read arguments left to right, collecting positional ones in reverse.
+  (def- scan ((args (list str)) (engine str) (pos (list str))) -> (Result Mode str)
+    (if (null args)
+      (request engine (reverse pos))
+      (let ((a (car args)) (more (cdr args)))
+        (cond
+          ((or (equal a "--help") (equal a "-h")) (Ok (Help)))
+          ((not (equal a "--engine"))
+           (if (string-eq-at a 0 "-") (Err (cat "unknown option: " a)) (scan more engine (cons a pos))))
+          ((or (null more) (equal (car more) "")) (Err "--engine needs a value"))
+          ((not (equal engine "")) (Err "--engine given twice"))
+          (t (scan (cdr more) (car more) pos))))))
+
+  ;; Parse the arguments after the program name.
+  (def parse-args ((args (list str))) -> (Result Mode str)
+    (if (equal args (list "--self-test")) (Ok (SelfTest)) (scan args "" nil)))
+
+  ;; ---- JSON ----
+
+  ;; View a decoded value at the type its predicate has just established.
+  (def- (as-type a b) ((v a)) -> b (get (map 0 v) 0))
+
+  ;; Decode a JSON object whose values stay untyped.
+  (def- (object-of v) ((text str) (what str)) -> (Result (map str v) str)
+    (let ((r (j/decode text)))
+      (cond
+        ((not (eq (car r) 'ok)) (Err (cat what ": " (str (cdr r)))))
+        ((mapp (cdr r)) (Ok (as-type (cdr r))))
+        (t (Err (cat what ": expected a JSON object"))))))
+
+  ;; Keys of the Alien modules in job order.
+  (def- module-keys () -> (list str) (list "w1_u" "w1_s" "w2_u" "w2_s" "w3_u" "w3_s" "w6_u" "w6_s"))
+
+  ;; First key that a spec may not have, or nil. A misspelled refs_path must not turn the reference check off.
+  (def- unknown-key ((keys (list str))) -> (? str)
+    (cond
+      ((null keys) nil)
+      ((member (car keys) (cons "cpp_wasm_obj" (cons "refs_path" (module-keys)))) (unknown-key (cdr keys)))
+      (t (car keys))))
+
+  ;; Paths stored under keys, all required.
+  (def- (paths v) ((spec (map str v)) (keys (list str)) (acc (list str))) -> (Result (list str) str)
+    (if (null keys)
+      (Ok (reverse acc))
+      (let (((path str) (j/jget-str spec (car keys) "")))
+        (if (equal path "")
+          (Err (cat "spec: " (car keys) " must be a non-empty string"))
+          (paths spec (cdr keys) (cons path acc))))))
+
+  ;; Reference file of a spec, or nil when it is absent, null or empty.
+  (def- (refs-path v) ((spec (map str v))) -> (Result (? str) str)
+    (let ((v (get spec "refs_path")))
+      (cond
+        ((or (null v) (j/sjnull-p v) (equal v "")) (Ok nil))
+        ((stringp v) (Ok (as-type v)))
+        (t (Err "spec: refs_path must be a string or null")))))
+
+  ;; Parse the spec that run_bench.aln writes.
+  (def parse-spec ((text str)) -> (Result Spec str)
+    (let-result ((fields (object-of text "spec")))
+      (let ((extra (unknown-key (map-keys fields))))
+        (if (not (null extra))
+          (Err (cat "spec: unknown key " extra))
+          (let-result ((files (paths fields (cons "cpp_wasm_obj" (module-keys)) nil))
+                       (golden (refs-path fields)))
+            (Ok (make-spec (car files) golden (cdr files))))))))
+
+  ;; Engine label from the versions object that the bridge prints. Bun also reports a Node version.
+  (def parse-versions ((text str)) -> (Result str str)
+    (let-result ((versions (object-of text "engine versions")))
+      (let (((bun str) (j/jget-str versions "bun" "")) ((node str) (j/jget-str versions "node" "")))
+        (cond
+          ((not (equal bun "")) (Ok (cat "bun-" bun)))
+          ((not (equal node "")) (Ok (cat "node-v" node)))
+          (t (Err "engine versions: neither bun nor node"))))))
+
+  ;; ---- Golden references ----
+
+  ;; End of the word that starts at i. Words are separated by what JavaScript's \s matches, in UTF-8.
+  (def- word-end ((text str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (fx= (js/js-skip-ws text i end) i)) (word-end text (fx+ i 1) end) i))
+
+  ;; Words of text in [i, end), without the whitespace around them.
+  (def- words-of ((text str) (i i64) (end i64) (acc (list str))) -> (list str)
+    (let ((start (js/js-skip-ws text i end)))
+      (if (fx= start end)
+        (reverse acc)
+        (let ((stop (word-end text start end))) (words-of text stop end (cons (sub text start stop) acc))))))
+
+  ;; Value of a hexadecimal digit, or -1.
+  (def- hex-digit ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Value of a word of eight hexadecimal digits, or -1.
+  (def- hex-word ((word str) (i i64) (acc i64)) -> i64
+    (cond
+      ((not (fx= (len word) 8)) -1)
+      ((fx= i 8) acc)
+      (t (let ((d (hex-digit (byte word i)))) (if (fx< d 0) -1 (hex-word word (fx+ i 1) (fx+ (fx* acc 16) d)))))))
+
+  ;; Values of the words of one line.
+  (def- hex-words ((name str) (words (list str)) (acc (list i64))) -> (Result (list i64) str)
+    (if (null words)
+      (Ok (reverse acc))
+      (let ((n (hex-word (car words) 0 0)))
+        (if (fx< n 0)
+          (Err (cat "invalid hex word '" (car words) "' in ref line " name))
+          (hex-words name (cdr words) (cons n acc))))))
+
+  ;; Add every line of text from pos, a name and 128 words, to acc. A blank line has no words, so it is an error unless
+  ;; only whitespace follows.
+  (def- ref-lines ((text str) (pos i64) (acc Refs)) -> (Result Refs str)
+    (let* ((end (len text))
+           (break (bytes-find-byte text pos 10))
+           (stop (if (fx< break 0) end break))
+           (parts (words-of text pos stop nil))
+           (name (if (null parts) "" (car parts))))
+      (cond
+        ((not (fx= (len parts) 129)) (Err (cat "malformed ref line for " name)))
+        ((has acc name) (Err (cat "duplicate ref line for " name)))
+        (t (match (hex-words name (cdr parts) nil)
+             ((Err e) (Err e))
+             ((Ok words)
+              (let ((next (put acc name words)))
+                (if (fx= (js/js-skip-ws text stop end) end) (Ok next) (ref-lines text (fx+ stop 1) next)))))))))
+
+  ;; Parse the golden outputs of audio_rt.sched. Lines end in LF or CRLF. Blank lines may only surround the data.
+  (def parse-refs ((text str)) -> (Result Refs str)
+    (ref-lines text (js/js-skip-ws text 0 (len text)) (map))))
