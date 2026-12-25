@@ -30,18 +30,14 @@
         (fx+ (fx+ (fx+ 64 (fx* (fx+ start n) 16)) (fx* 4096 65536)) (fx* start 4294967296))))
   ;; Move nw words from src to dst (overlap-safe: ascending when dst <= src, else descending).
   (def move-block ((st !i64-vec) (dst i64) (src i64) (nw i64)) -> !i64-vec
-    (cond
-      ((fx<= nw 0) st)
-      ((fx> dst src) (down-loop st (fx+ dst (fx- nw 1)) (fx+ src (fx- nw 1)) 0 nw))
-      (t (up-loop st dst src 0 nw))))
+    (cond ((fx<= nw 0) st) ((fx> dst src) (down-loop st (fx+ dst (fx- nw 1)) (fx+ src (fx- nw 1)) 0 nw)) (t (up-loop st dst src 0 nw))))
   ;; Ascending copy of words k .. nw-1 from src.. to dst.. (exact when dst <= src or the ranges are disjoint).
   (def move-up ((st !i64-vec) (dst i64) (src i64) (k i64) (nw i64)) -> !i64-vec (up-loop st dst src k nw))
   ;; The move-up loop (4-word unrolled; 2-arm counted loop keeps -O2 BCE/PWF loop hoisting active; overlap-safe when dst <= src).
   (def- up-loop ((st !i64-vec) (dst i64) (src i64) (k i64) (nw i64)) -> !i64-vec
     (cond
       ((fx<= (fx+ k 4) nw)
-       (let* ((d (fx+ dst k)) (s (fx+ src k))
-              (v0 (rd st s)) (v1 (rd st (fx+ s 1))) (v2 (rd st (fx+ s 2))) (v3 (rd st (fx+ s 3))))
+       (let* ((d (fx+ dst k)) (s (fx+ src k)) (v0 (rd st s)) (v1 (rd st (fx+ s 1))) (v2 (rd st (fx+ s 2))) (v3 (rd st (fx+ s 3))))
          (up-loop (wr (wr (wr (wr st d v0) (fx+ d 1) v1) (fx+ d 2) v2) (fx+ d 3) v3) dst src (fx+ k 4) nw)))
       ((fx< k nw) (up-loop (wr st (fx+ dst k) (rd st (fx+ src k))) dst src (fx+ k 1) nw))
       (t st)))
@@ -49,22 +45,19 @@
   (def- down-loop ((st !i64-vec) (dtop i64) (stop i64) (j i64) (nw i64)) -> !i64-vec
     (cond
       ((fx<= (fx+ j 4) nw)
-       (let* ((d (fx- dtop j)) (s (fx- stop j))
-              (v0 (rd st s)) (v1 (rd st (fx- s 1))) (v2 (rd st (fx- s 2))) (v3 (rd st (fx- s 3))))
+       (let* ((d (fx- dtop j)) (s (fx- stop j)) (v0 (rd st s)) (v1 (rd st (fx- s 1))) (v2 (rd st (fx- s 2))) (v3 (rd st (fx- s 3))))
          (down-loop (wr (wr (wr (wr st d v0) (fx- d 1) v1) (fx- d 2) v2) (fx- d 3) v3) dtop stop (fx+ j 4) nw)))
       ((fx< j nw) (down-loop (wr st (fx- dtop j) (rd st (fx- stop j))) dtop stop (fx+ j 1) nw))
       (t st)))
   ;; Insert (key, v) at entry pos of page b (which has room), shifting the shorter side or re-centering when packed.
   (def entry-insert ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
-    (let* ((n0 (rd st (fx+ b (px n)))) (start0 (pstart st b)) (half (fx< pos (fxshr n0 1)))
-           (packed (if half (fx= start0 0) (fx>= (fx+ start0 n0) (MAXE))))
-           (relay (and packed (fx< n0 (fx- (MAXE) 1)))))
-      (if relay (entry-relay st b pos key v) (entry-insert-at st b pos key v))))
+    (let* ((n0 (rd st (fx+ b (px n)))) (start0 (pstart st b))
+           (packed (if (fx< pos (fxshr n0 1)) (fx= start0 0) (fx>= (fx+ start0 n0) (MAXE)))))
+      (if (and packed (fx< n0 (fx- (MAXE) 1))) (entry-relay st b pos key v) (entry-insert-at st b pos key v))))
   ;; Re-center the n entries of page b around a new entry pos holding (key, v) in one overlap-safe pass.
   (def- entry-relay ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
-    (let* ((n (rd st (fx+ b (px n))))
-           (s0 (pstart st b)) (ns (fxshr (fx- (MAXE) (fx+ n 1)) 1)) (e0 (fx+ b (fx+ 8 (fx* s0 2))))
-           (e1 (fx+ b (fx+ 8 (fx* ns 2)))) (lw (fx* pos 2)) (rw (fx* (fx- n pos) 2))
+    (let* ((n (rd st (fx+ b (px n)))) (s0 (pstart st b)) (ns (fxshr (fx- (MAXE) (fx+ n 1)) 1))
+           (e0 (fx+ b (fx+ 8 (fx* s0 2)))) (e1 (fx+ b (fx+ 8 (fx* ns 2)))) (lw (fx* pos 2)) (rw (fx* (fx- n pos) 2))
            ((s1 !i64-vec) (if (fx> ns s0)
                             (move-block (move-block st (fx+ e1 (fx+ lw 2)) (fx+ e0 lw) rw) e1 e0 lw)
                             (move-block (move-block st e1 e0 lw) (fx+ e1 (fx+ lw 2)) (fx+ e0 lw) rw)))
@@ -72,30 +65,24 @@
       (set-count (wr (wr s1 e key) (fx+ e 1) v) b (fx+ n 1) ns)))
   ;; Shift one side of the page at b (which has room) to open entry pos and store (key, v) there.
   (def- entry-insert-at ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
-    (let* ((n (rd st (fx+ b (px n)))) (start (pstart st b)) (eb (fx+ b (fx+ 8 (fx* start 2))))
-           (down (and (fx> start 0) (or (fx< pos (fxshr n 1)) (fx>= (fx+ start n) (MAXE))))))
-      (if down
+    (let* ((n (rd st (fx+ b (px n)))) (start (pstart st b)) (eb (fx+ b (fx+ 8 (fx* start 2)))))
+      (if (and (fx> start 0) (or (fx< pos (fxshr n 1)) (fx>= (fx+ start n) (MAXE))))
         (let* (((s1 !i64-vec) (move-block st (fx- eb 2) eb (fx* pos 2))) (e (fx+ eb (fx* (fx- pos 1) 2))))
           (set-count (wr (wr s1 e key) (fx+ e 1) v) b (fx+ n 1) (fx- start 1)))
-        (let* ((e (fx+ eb (fx* pos 2)))
-               ((s1 !i64-vec) (move-block st (fx+ e 2) e (fx* (fx- n pos) 2))))
+        (let* ((e (fx+ eb (fx* pos 2))) ((s1 !i64-vec) (move-block st (fx+ e 2) e (fx* (fx- n pos) 2))))
           (set-count (wr (wr s1 e key) (fx+ e 1) v) b (fx+ n 1) start)))))
   ;; Remove entry pos of the page at b, closing the gap from the shorter side.
   (def entry-remove ((st !i64-vec) (b i64) (pos i64)) -> !i64-vec
     (let* ((n (rd st (fx+ b (px n)))) (start (pstart st b)) (eb (fx+ b (fx+ 8 (fx* start 2)))))
       (if (fx< pos (fxshr n 1))
         (set-count (move-block st (fx+ eb 2) eb (fx* pos 2)) b (fx- n 1) (fx+ start 1))
-        (let ((e (fx+ eb (fx* pos 2))))
-          (set-count (move-block st e (fx+ e 2) (fx* (fx- n (fx+ pos 1)) 2)) b (fx- n 1) start)))))
+        (let ((e (fx+ eb (fx* pos 2)))) (set-count (move-block st e (fx+ e 2) (fx* (fx- n (fx+ pos 1)) 2)) b (fx- n 1) start)))))
   ;; Re-lay the page at b with its n entries starting at slot ns (0 <= ns <= 252 - n).
   (def page-move ((st !i64-vec) (b i64) (ns i64)) -> !i64-vec
     (let ((n (rd st (fx+ b (px n)))) (start (pstart st b)))
-      (if (fx= ns start)
-        st
-        (set-count (move-block st (fx+ b (fx+ 8 (fx* ns 2))) (fx+ b (fx+ 8 (fx* start 2))) (fx* n 2)) b n ns))))
+      (if (fx= ns start) st (set-count (move-block st (fx+ b (fx+ 8 (fx* ns 2))) (fx+ b (fx+ 8 (fx* start 2))) (fx* n 2)) b n ns))))
   ;; Re-lay the page at b with its n entries centered (start = (252 - n) / 2), so both sides have room to grow.
-  (def page-center ((st !i64-vec) (b i64)) -> !i64-vec
-    (let ((ns (fxshr (fx- (MAXE) (rd st (fx+ b (px n)))) 1))) (page-move st b ns)))
+  (def page-center ((st !i64-vec) (b i64)) -> !i64-vec (let ((ns (fxshr (fx- (MAXE) (rd st (fx+ b (px n)))) 1))) (page-move st b ns)))
 
   ;; == Frame-local leaf gap ==
   ;; Remove the frame-local gap of leaf b (a no-op when absent or on internal pages whose w5 is a child id).
@@ -104,55 +91,44 @@
       (cond
         ((or (fx= gw 0) (not (fx= (fxshr (rd st b) 32) 2))) st)
         ((fx< gw 65536) (wr st (fx+ b (px left)) 0))
-        (t
-        (let* ((a (fxand gw 65535))
-               (g (fxshr gw 16)) (n (rd st (fx+ b (px n)))) (s (pstart st b)) (eb (fx+ b (fx+ 8 (fx* s 2))))
-               ((s1 !i64-vec) (wr st (fx+ b (px left)) 0)))
-          (if (fx<= a (fx- n a))
-            (set-count (move-block s1 (fx+ eb (fx* g 2)) eb (fx* a 2)) b n (fx+ s g))
-            (move-block s1 (fx+ eb (fx* a 2)) (fx+ eb (fx* (fx+ a g) 2)) (fx* (fx- n a) 2))))))))
+        (t (let* ((a (fxand gw 65535)) (g (fxshr gw 16)) (n (rd st (fx+ b (px n)))) (s (pstart st b))
+                  (eb (fx+ b (fx+ 8 (fx* s 2)))) ((s1 !i64-vec) (wr st (fx+ b (px left)) 0)))
+             (if (fx<= a (fx- n a))
+               (set-count (move-block s1 (fx+ eb (fx* g 2)) eb (fx* a 2)) b n (fx+ s g))
+               (move-block s1 (fx+ eb (fx* a 2)) (fx+ eb (fx* (fx+ a g) 2)) (fx* (fx- n a) 2))))))))
   ;; Store (key, v) at word e of the page at b, now holding n entries from slot start with gap a, g (g 0: none).
   (def- gap-store ((st !i64-vec) (b i64) (e i64) (key i64) (v i64) (n i64) (start i64) (a i64) (g i64)) -> !i64-vec
     (wr (set-count (wr (wr st e key) (fx+ e 1) v) b n start) (fx+ b (px left)) (if (fx> g 0) (fx+ a (fx* g 65536)) 0)))
   ;; Insert (key, v) at logical entry pos of leaf b (which has room), using or opening a frame-local gap.
   (def gap-insert ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
     (let ((gw (rd st (fx+ b (px left)))))
-      (cond
-        ((fx>= gw 65536) (gap-put st b pos key v t))
-        ((and (or (fx= gw (fx+ pos 1)) (fx= gw (fx+ pos 2))) (fx>= (fx- (MAXE) (rd st (fx+ b (px n)))) (GAPMIN)))
-         (gap-put st b pos key v t))
-        (t (wr (entry-insert st b pos key v) (fx+ b (px left)) (fx+ pos 2))))))
+      (if (or (fx>= gw 65536) (and (or (fx= gw (fx+ pos 1)) (fx= gw (fx+ pos 2))) (fx>= (fx- (MAXE) (rd st (fx+ b (px n)))) (GAPMIN))))
+        (gap-put st b pos key v t) (wr (entry-insert st b pos key v) (fx+ b (px left)) (fx+ pos 2)))))
   ;; gap-insert; relay nil (right after a re-lay) never re-lays again, so the insert always terminates.
   (def- gap-put ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64) (relay bool)) -> !i64-vec
-    (let* ((gw (rd st (fx+ b (px left)))) (a (fxand gw 65535)) (g (fxshr gw 16)) (n (rd st (fx+ b (px n))))
-           (s (pstart st b))
+    (let* ((gw (rd st (fx+ b (px left)))) (a (fxand gw 65535)) (g (fxshr gw 16)) (n (rd st (fx+ b (px n)))) (s (pstart st b))
            (right (fx- (fx- (MAXE) s) (fx+ n g)))
            (cl (if (and (fx> s 0) (or (fx= g 0) (fx<= pos a))) pos (NOWAY)))
            (cr (if (and (fx> right 0) (or (fx= g 0) (fx>= pos a))) (fx- n pos) (NOWAY)))
            (cg (cond ((fx= g 0) (NOWAY)) ((fx<= pos a) (fx- a pos)) (t (fx- pos a))))
-           (best
-             (cond ((fx< cl cr) (if (fx< cl cg) cl cg)) ((fx< cr cg) cr) (t cg)))
+           (best (cond ((fx< cl cr) (if (fx< cl cg) cl cg)) ((fx< cr cg) cr) (t cg)))
            (lim (if (fx> g 0) (fxshr (fx* n 3) 3) (fxshr n 2))))
-      (cond
-        ((and relay (or (fx>= best (NOWAY)) (fx> best lim))) (gap-relay st b pos key v))
-        ((fx>= best (NOWAY)) (entry-insert (gap-close st b) b pos key v))
-        ((fx= best cg) (gap-into st b pos key v n s a g))
-        ((fx= best cl) (gap-left st b pos key v n s a g))
-        (t (gap-right st b pos key v n s a g)))))
+      (cond ((and relay (or (fx>= best (NOWAY)) (fx> best lim))) (gap-relay st b pos key v))
+            ((fx>= best (NOWAY)) (entry-insert (gap-close st b) b pos key v))
+            ((fx= best cg) (gap-into st b pos key v n s a g))
+            ((fx= best cl) (gap-left st b pos key v n s a g))
+            (t (gap-right st b pos key v n s a g)))))
   ;; Insert through the gap: entries [pos, a) move one slot right (pos <= a) or entries [a, pos) one slot left.
   (def- gap-into ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64) (n i64) (s i64) (a i64) (g i64)) -> !i64-vec
     (let ((eb (fx+ b (fx+ 8 (fx* s 2)))))
       (if (fx<= pos a)
-        (let ((e (fx+ eb (fx* pos 2))))
-          (gap-store (move-block st (fx+ e 2) e (fx* (fx- a pos) 2)) b e key v (fx+ n 1) s (fx+ a 1) (fx- g 1)))
+        (let ((e (fx+ eb (fx* pos 2)))) (gap-store (move-block st (fx+ e 2) e (fx* (fx- a pos) 2)) b e key v (fx+ n 1) s (fx+ a 1) (fx- g 1)))
         (let ((src (fx+ eb (fx* (fx+ a g) 2))))
-          (gap-store (move-block st (fx- src 2) src (fx* (fx- pos a) 2)) b (fx+ eb (fx* (fx+ pos (fx- g 1)) 2)) key v
-                     (fx+ n 1) s a (fx- g 1))))))
+          (gap-store (move-block st (fx- src 2) src (fx* (fx- pos a) 2)) b (fx+ eb (fx* (fx+ pos (fx- g 1)) 2)) key v (fx+ n 1) s a (fx- g 1))))))
   ;; Insert by moving entries [0, pos) (all in the left run) one slot left into the free start.
   (def- gap-left ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64) (n i64) (s i64) (a i64) (g i64)) -> !i64-vec
     (let ((eb (fx+ b (fx+ 8 (fx* s 2)))))
-      (gap-store (move-block st (fx- eb 2) eb (fx* pos 2)) b (fx+ eb (fx* (fx- pos 1) 2)) key v (fx+ n 1) (fx- s 1)
-                 (fx+ a 1) g)))
+      (gap-store (move-block st (fx- eb 2) eb (fx* pos 2)) b (fx+ eb (fx* (fx- pos 1) 2)) key v (fx+ n 1) (fx- s 1) (fx+ a 1) g)))
   ;; Insert by moving entries [pos, n) (all in the right run) one slot right into the free end.
   (def- gap-right ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64) (n i64) (s i64) (a i64) (g i64)) -> !i64-vec
     (let ((e (fx+ b (fx+ 8 (fx* (fx+ s (if (fx> g 0) (fx+ pos g) pos)) 2)))))
@@ -161,14 +137,12 @@
   (def- gap-relay ((st0 !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
     (let* (((st !i64-vec) (gap-close st0 b)) (n (rd st (fx+ b (px n)))) (s (pstart st b)) (free (fx- (MAXE) n))
            (l (cond ((fx= pos n) 0) ((fx= pos 0) free) (t (fxshr free 2))))
-           (g (if (or (fx= pos n) (fx= pos 0)) 0 (fxshr free 1))) (m pos)
+           (g (if (or (fx= pos n) (fx= pos 0)) 0 (fxshr free 1)))
            (e0 (fx+ b (fx+ 8 (fx* s 2)))) (e1 (fx+ b (fx+ 8 (fx* l 2))))
-           (rd0 (fx+ e1 (fx* (fx+ m g) 2))) (rs0 (fx+ e0 (fx* m 2))) (rw (fx* (fx- n m) 2)))
-      (cond
-        ((fx< free (GAPMIN)) (entry-insert st b pos key v))
-        ((fx>= l s)
-         (gap-put (gap-mark (move-block (move-block st rd0 rs0 rw) e1 e0 (fx* m 2)) b n l m g) b pos key v nil))
-        (t (gap-put (gap-mark (move-block (move-block st e1 e0 (fx* m 2)) rd0 rs0 rw) b n l m g) b pos key v nil)))))
+           (rd0 (fx+ e1 (fx* (fx+ pos g) 2))) (rs0 (fx+ e0 (fx* pos 2))) (rw (fx* (fx- n pos) 2)))
+      (cond ((fx< free (GAPMIN)) (entry-insert st b pos key v))
+            ((fx>= l s) (gap-put (gap-mark (move-block (move-block st rd0 rs0 rw) e1 e0 (fx* pos 2)) b n l pos g) b pos key v nil))
+            (t (gap-put (gap-mark (move-block (move-block st e1 e0 (fx* pos 2)) rd0 rs0 rw) b n l pos g) b pos key v nil)))))
   ;; Record n entries from slot start with gap a, g (g 0: none) in the header of the page at b.
   (def- gap-mark ((st !i64-vec) (b i64) (n i64) (start i64) (a i64) (g i64)) -> !i64-vec
     (wr (set-count st b n start) (fx+ b (px left)) (if (fx> g 0) (fx+ a (fx* g 65536)) 0)))
@@ -183,20 +157,13 @@
   ;; Probe for pid (stored as pid+1, 0 = empty slot) from slot h; returns the frame index, or -1.
   (def- dir-find-loop ((st &i64-vec) (b i64) (mask i64) (h i64) (key i64)) -> i64
     (let* ((i (fx+ b (fxshl h 1))) (v (rd-fx st i)))
-      (cond
-        ((fx= v 0) -1)
-        ((fx= v key) (rd-fx st (fx+ i 1)))
-        (t (dir-find-loop st b mask (fxand (fx+ h 1) mask) key)))))
+      (cond ((fx= v 0) -1) ((fx= v key) (rd-fx st (fx+ i 1))) (t (dir-find-loop st b mask (fxand (fx+ h 1) mask) key)))))
   ;; Look pid up in the directory, returning its frame index (or -1) directly in a register (checks home slot inline first).
   (def dir-find-ix ((st &i64-vec) (pid i64)) -> i64
-    (if (fx< pid 0)
-      -1
+    (if (fx< pid 0) -1
       (let* ((mask (rd-fx st (hx mask))) (b (rd-fx st (hx dirb))) (h (dir-home pid mask)) (key (fx+ pid 1))
              (i (fx+ b (fxshl h 1))) (v (rd-fx st i)))
-        (cond
-          ((fx= v 0) -1)
-          ((fx= v key) (rd-fx st (fx+ i 1)))
-          (t (dir-find-loop st b mask (fxand (fx+ h 1) mask) key))))))
+        (cond ((fx= v 0) -1) ((fx= v key) (rd-fx st (fx+ i 1))) (t (dir-find-loop st b mask (fxand (fx+ h 1) mask) key))))))
   ;; Look pid up in the directory, leaving its frame (or -1) in r2.
   (def dir-find ((st !i64-vec) (pid i64)) -> !i64-vec (let ((f (dir-find-ix st pid))) (wr st (hx r2) f)))
   ;; Insert pid -> frame f at the first empty slot from h (pid is known to be absent).
@@ -205,31 +172,24 @@
       (if (fx= (rd st i) 0) (wr (wr st i key) (fx+ i 1) f) (dir-insert-loop st b mask (fxand (fx+ h 1) mask) key f))))
   ;; Map page pid to frame f in the directory.
   (def dir-insert ((st !i64-vec) (pid i64) (f i64)) -> !i64-vec
-    (let ((mask (rd st (hx mask))) (b (rd st (hx dirb))))
-      (dir-insert-loop st b mask (dir-home pid mask) (fx+ pid 1) f)))
+    (let ((mask (rd st (hx mask))) (b (rd st (hx dirb)))) (dir-insert-loop st b mask (dir-home pid mask) (fx+ pid 1) f)))
   ;; True when slot k's home h lies cyclically outside (i, j], so its entry may move back into the hole at i.
-  (def- dir-movable-p ((h i64) (i i64) (j i64)) -> bool
-    (if (fx<= i j) (or (fx<= h i) (fx> h j)) (and (fx<= h i) (fx> h j))))
+  (def- dir-movable-p ((h i64) (i i64) (j i64)) -> bool (if (fx<= i j) (or (fx<= h i) (fx> h j)) (and (fx<= h i) (fx> h j))))
   ;; Backward-shift deletion for linear probing: refill the hole at slot i from the following cluster.
   (def- dir-shift-loop ((st !i64-vec) (b i64) (mask i64) (i i64) (j i64)) -> !i64-vec
     (let* ((jx (fx+ b (fx* j 2))) (v (rd st jx)))
-      (cond
-        ((fx= v 0) (wr (wr st (fx+ b (fx* i 2)) 0) (fx+ b (fx+ (fx* i 2) 1)) 0))
-        ((dir-movable-p (dir-home (fx- v 1) mask) i j)
-         (let ((ix (fx+ b (fx* i 2))) (fv (rd st (fx+ jx 1))))
-           (dir-shift-loop (wr (wr st ix v) (fx+ ix 1) fv) b mask j (fxand (fx+ j 1) mask))))
-        (t (dir-shift-loop st b mask i (fxand (fx+ j 1) mask))))))
+      (cond ((fx= v 0) (wr (wr st (fx+ b (fx* i 2)) 0) (fx+ b (fx+ (fx* i 2) 1)) 0))
+            ((dir-movable-p (dir-home (fx- v 1) mask) i j)
+             (let ((ix (fx+ b (fx* i 2))) (fv (rd st (fx+ jx 1)))) (dir-shift-loop (wr (wr st ix v) (fx+ ix 1) fv) b mask j (fxand (fx+ j 1) mask))))
+            (t (dir-shift-loop st b mask i (fxand (fx+ j 1) mask))))))
   ;; Find the slot holding key from h, then delete it by backward shifting.
   (def- dir-delete-loop ((st !i64-vec) (b i64) (mask i64) (h i64) (key i64)) -> !i64-vec
     (let ((v (rd st (fx+ b (fx* h 2)))))
-      (cond
-        ((fx= v 0) st)
-        ((fx= v key) (dir-shift-loop st b mask h (fxand (fx+ h 1) mask)))
-        (t (dir-delete-loop st b mask (fxand (fx+ h 1) mask) key)))))
+      (cond ((fx= v 0) st) ((fx= v key) (dir-shift-loop st b mask h (fxand (fx+ h 1) mask)))
+            (t (dir-delete-loop st b mask (fxand (fx+ h 1) mask) key)))))
   ;; Remove page pid from the directory if present.
   (def dir-delete ((st !i64-vec) (pid i64)) -> !i64-vec
-    (let ((mask (rd st (hx mask))) (b (rd st (hx dirb))))
-      (dir-delete-loop st b mask (dir-home pid mask) (fx+ pid 1))))
+    (let ((mask (rd st (hx mask))) (b (rd st (hx dirb)))) (dir-delete-loop st b mask (dir-home pid mask) (fx+ pid 1))))
   ;; Lower bound over n entries from base at entry base eb (returns first index with key >= target).
   (def- lb-loop ((st &i64-vec) (eb i64) (base i64) (n i64) (key i64)) -> i64
     (if (fx<= n 1) (if (and (fx= n 1) (fx< (rd-fx st (fx+ eb (fxshl base 1))) key)) (fx+ base 1) base)
@@ -278,13 +238,18 @@
   ;; Upper bound (first index whose key is > key) over n sorted entries at eb, into r2.
   (def ub-find ((st !i64-vec) (eb i64) (n i64) (key i64)) -> !i64-vec
     (let ((r (if (fx>= key 1152921504606846975) n (find-lb st eb n (fx+ key 1))))) (wr st (hx r2) r)))
-  ;; Lower bound of key over n entries at eb with parent separator bounds lo <= key < hi, returned directly.
+  ;; Lower bound of key over n entries at eb with parent separator bounds lo <= key < hi, returned directly (inlines 1st probe!).
   (def lb-bounded-ix ((st &i64-vec) (eb i64) (n i64) (key i64) (lo i64) (hi i64)) -> i64
-    (let* ((hint (and (fx>= n 8) (fx<= lo key) (fx< key hi) (fx>= lo -288230376151711744) (fx<= hi 288230376151711744)
-                      (fx<= (fx- hi lo) 1125899906842624)))
-           (span (if hint (fx- hi lo) 1))
-           (g (cond ((not hint) 0) ((fx= span n) (fx- key lo)) (t (fx/ (fx* (fx- key lo) n) span)))))
-      (if hint (lb-near st eb n key (if (fx>= g n) (fx- n 1) g)) (find-lb st eb n key))))
+    (if (and (fx>= n 8) (fx<= lo key) (fx< key hi) (fx>= lo -288230376151711744) (fx<= hi 288230376151711744)
+             (fx<= (fx- hi lo) 1125899906842624))
+      (let* ((span (fx- hi lo)) (g0 (if (fx= span n) (fx- key lo) (fx/ (fx* (fx- key lo) n) span)))
+             (g (if (fx>= g0 n) (fx- n 1) g0)) (kg (rd-fx st (fx+ eb (fxshl g 1)))))
+        (cond ((fx= kg key) g)
+              ((fx< kg key)
+               (let ((g1 (fx+ g 1))) (cond ((fx>= g1 n) n) ((fx>= (rd-fx st (fx+ eb (fxshl g1 1))) key) g1) (t (up-gallop st eb n key g1 2)))))
+              ((fx<= g 0) 0)
+              (t (let ((gm (fx- g 1))) (if (fx< (rd-fx st (fx+ eb (fxshl gm 1))) key) g (lb-down st eb key gm 2))))))
+      (find-lb st eb n key)))
   ;; Lower bound of key over n entries at eb with parent separator bounds lo <= key < hi, into r2.
   (def lb-bounded ((st !i64-vec) (eb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
     (let ((r (lb-bounded-ix st eb n key lo hi))) (wr st (hx r2) r)))

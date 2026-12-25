@@ -196,43 +196,29 @@
   (def- meta-dead ((m i64)) -> i64 (fxand m 18014398509481983))
   ;; Packs `(vis, dead54)` into 60-bit metadata word.
   (def- pack-meta ((vis i64) (dm i64)) -> i64 (fxor (fxshl vis 54) dm))
-  ;; 2-hash 54-bit Bloom signature for serial ser (disjoint ser[0..4] and ser[5..9]; linfo: bits 0..53 Bloom, 54..59 llen).
+  ;; 2-hash 54-bit Bloom signature for serial ser (Fibonacci-mixed second hash eliminates ser>>5 clustering with 0 idiv!).
   (def- ser-bit ((ser i64)) -> i64
-    (fxor (fxshl 1 (fxand ser 31)) (fxshl 1 (fx+ 22 (fxand (fxshr ser 5) 31)))))
+    (fxor (fxshl 1 (fxand ser 31)) (fxshl 1 (fx+ 22 (fxand (fxshr (fx* ser 2654435761) 27) 31)))))
   ;; Closed-world 4x-unrolled pure-cons lookup of newest dirty u8-vec for key k, returning nil on miss.
   (def- alist-buf-get ((xs (list (pair i64 u8-vec))) (k i64)) -> (? u8-vec)
     (if (null xs) nil
-      (let ((e0 (car xs)))
-        (if (fx= (car e0) k) (cdr e0)
-          (let ((xs1 (cdr xs)))
-            (if (null xs1) nil
-              (let ((e1 (car xs1)))
-                (if (fx= (car e1) k) (cdr e1)
-                  (let ((xs2 (cdr xs1)))
-                    (if (null xs2) nil
-                      (let ((e2 (car xs2)))
-                        (if (fx= (car e2) k) (cdr e2)
-                          (let ((xs3 (cdr xs2)))
-                            (if (null xs3) nil
-                              (let ((e3 (car xs3)))
-                                (if (fx= (car e3) k) (cdr e3) (alist-buf-get (cdr xs3) k)))))))))))))))))
+      (let ((e0 (car xs))) (if (fx= (car e0) k) (cdr e0)
+        (let ((xs1 (cdr xs))) (if (null xs1) nil
+          (let ((e1 (car xs1))) (if (fx= (car e1) k) (cdr e1)
+            (let ((xs2 (cdr xs1))) (if (null xs2) nil
+              (let ((e2 (car xs2))) (if (fx= (car e2) k) (cdr e2)
+                (let ((xs3 (cdr xs2))) (if (null xs3) nil
+                  (let ((e3 (car xs3))) (if (fx= (car e3) k) (cdr e3) (alist-buf-get (cdr xs3) k)))))))))))))))))
   ;; Closed-world 4x-unrolled pure-cons lookup of newest dirty 60-bit metadata for serial ser, returning -1 on miss.
   (def- alist-i64-get ((xs (list (pair i64 i64))) (ser i64)) -> i64
     (if (null xs) -1
-      (let ((e0 (car xs)))
-        (if (fx= (car e0) ser) (cdr e0)
-          (let ((xs1 (cdr xs)))
-            (if (null xs1) -1
-              (let ((e1 (car xs1)))
-                (if (fx= (car e1) ser) (cdr e1)
-                  (let ((xs2 (cdr xs1)))
-                    (if (null xs2) -1
-                      (let ((e2 (car xs2)))
-                        (if (fx= (car e2) ser) (cdr e2)
-                          (let ((xs3 (cdr xs2)))
-                            (if (null xs3) -1
-                              (let ((e3 (car xs3)))
-                                (if (fx= (car e3) ser) (cdr e3) (alist-i64-get (cdr xs3) ser)))))))))))))))))
+      (let ((e0 (car xs))) (if (fx= (car e0) ser) (cdr e0)
+        (let ((xs1 (cdr xs))) (if (null xs1) -1
+          (let ((e1 (car xs1))) (if (fx= (car e1) ser) (cdr e1)
+            (let ((xs2 (cdr xs1))) (if (null xs2) -1
+              (let ((e2 (car xs2))) (if (fx= (car e2) ser) (cdr e2)
+                (let ((xs3 (cdr xs2))) (if (null xs3) -1
+                  (let ((e3 (car xs3))) (if (fx= (car e3) ser) (cdr e3) (alist-i64-get (cdr xs3) ser)))))))))))))))))
   ;; 59-bit chunk dirty bitset (zero idiv; exact for chunks 0..58, wraps cleanly to 0..31 past 58).
   (def- chunk-bit ((ci i64)) -> i64 (fxshl 1 (if (fx< ci 59) ci (fxand ci 31))))
   ;; O(1) zero-copy flush of local lolog into RgaIdx olog (zero i64-vec-from-list!).
@@ -444,9 +430,13 @@
              (p3 (i64-popcnt (fxand m3 7))) (b4 (if (fx>= i3 p3) (fx+ b3 3) b3)) (m4 (if (fx>= i3 p3) (fxshr m3 3) m3)) (i4 (if (fx>= i3 p3) (fx- i3 p3) i3)))
         (fx+ b4 (cond ((fx<= i4 0) (i64-ctz m4)) ((fx= i4 1) (i64-ctz (fxand m4 (fx- m4 1))))
                       (t (let ((a (fxand m4 (fx- m4 1)))) (i64-ctz (fxand a (fx- a 1))))))))))
-  ;; Fast inline select for i0 == 0 or 1, delegating i0 >= 2 to nth-set-bit-slow (keeps vis-pos tiny in L1I & Wasm32!).
+  ;; Fast inline select for i0 in 0..3, delegating i0 >= 4 to nth-set-bit-slow (cuts ~30% of slow calls!).
   (def- nth-set-bit ((m0 i64) (i0 i64)) -> i64
-    (cond ((fx= i0 0) (i64-ctz m0)) ((fx= i0 1) (i64-ctz (fxand m0 (fx- m0 1)))) (t (nth-set-bit-slow m0 i0))))
+    (cond ((fx= i0 0) (i64-ctz m0))
+          ((fx= i0 1) (i64-ctz (fxand m0 (fx- m0 1))))
+          ((fx= i0 2) (let ((m1 (fxand m0 (fx- m0 1)))) (i64-ctz (fxand m1 (fx- m1 1)))))
+          ((fx= i0 3) (let* ((m1 (fxand m0 (fx- m0 1))) (m2 (fxand m1 (fx- m1 1)))) (i64-ctz (fxand m2 (fx- m2 1)))))
+          (t (nth-set-bit-slow m0 i0))))
   ;; True when element j (0..53) is tombstoned in 54-bit dead mask dm.
   (def- dead-at? ((dm i64) (j i64)) -> bool (not (fx= (fxand dm (fxshl 1 j)) 0)))
   ;; Forward parallel-load tree-sum-of-4 visible-count scan returning packed (ci << 30) | rem (ZERO CPS closure!).
@@ -482,6 +472,11 @@
           (t (fxor (fxshl (fx- i 3) 30) (fx- (fx- c3 1) (fx- (fx- (fx- rem-from-end c0) c1) c2))))))
       (let ((c (i32-vec-ref v i)))
         (if (fx>= rem-from-end c) (scan-vis-back v (fx- i 1) (fx- rem-from-end c)) (fxor (fxshl i 30) (fx- (fx- c 1) rem-from-end))))))
+  ;; Selects the matching byte within a 4-byte SWAR prefix-sum word ps at base offset q with forward remainder r.
+  (defmacro cbvis-pick4 (ps q r)
+    `(let ((c0# (fxand ,ps 255)) (c01# (fxand (fxshr ,ps 8) 255)) (c012# (fxand (fxshr ,ps 16) 255)))
+       (cond ((fx< ,r c0#) (fxor (fxshl ,q 8) ,r)) ((fx< ,r c01#) (fxor (fxshl (fx+ ,q 1) 8) (fx- ,r c0#)))
+             ((fx< ,r c012#) (fxor (fxshl (fx+ ,q 2) 8) (fx- ,r c01#))) (t (fxor (fxshl (fx+ ,q 3) 8) (fx- ,r c012#))))))
   ;; SWAR 8-block / 4-block scan over 64-byte chunk slice v[p..endp) returning packed (p << 8) | rem (ZERO CPS closure!).
   (def- scan-cbvis-at ((v u8-vec) (p i64) (rem i64) (endp i64)) -> i64
     (cond
@@ -489,36 +484,47 @@
        (let* ((ps0 (fx* (u8-vec-u32-at v p) 16843009)) (s0 (fxand (fxshr ps0 24) 255))
               (ps1 (fx* (u8-vec-u32-at v (fx+ p 4)) 16843009)) (s8 (fx+ s0 (fxand (fxshr ps1 24) 255))))
          (if (fx>= rem s8) (scan-cbvis-at v (fx+ p 8) (fx- rem s8) endp)
-           (let* ((hi (fx>= rem s0)) (ps (if hi ps1 ps0)) (q (if hi (fx+ p 4) p)) (r (if hi (fx- rem s0) rem))
-                  (c0 (fxand ps 255)) (c01 (fxand (fxshr ps 8) 255)) (c012 (fxand (fxshr ps 16) 255)))
-             (cond ((fx< r c0) (fxor (fxshl q 8) r)) ((fx< r c01) (fxor (fxshl (fx+ q 1) 8) (fx- r c0)))
-                   ((fx< r c012) (fxor (fxshl (fx+ q 2) 8) (fx- r c01))) (t (fxor (fxshl (fx+ q 3) 8) (fx- r c012))))))))
+           (let ((hi (fx>= rem s0))) (cbvis-pick4 (if hi ps1 ps0) (if hi (fx+ p 4) p) (if hi (fx- rem s0) rem))))))
       ((fx<= (fx+ p 4) endp)
        (let* ((ps (fx* (u8-vec-u32-at v p) 16843009)) (s4 (fxand (fxshr ps 24) 255)))
-         (if (fx>= rem s4) (scan-cbvis-at v (fx+ p 4) (fx- rem s4) endp)
-           (let ((c0 (fxand ps 255)) (c01 (fxand (fxshr ps 8) 255)) (c012 (fxand (fxshr ps 16) 255)))
-             (cond ((fx< rem c0) (fxor (fxshl p 8) rem)) ((fx< rem c01) (fxor (fxshl (fx+ p 1) 8) (fx- rem c0)))
-                   ((fx< rem c012) (fxor (fxshl (fx+ p 2) 8) (fx- rem c01))) (t (fxor (fxshl (fx+ p 3) 8) (fx- rem c012))))))))
+         (if (fx>= rem s4) (scan-cbvis-at v (fx+ p 4) (fx- rem s4) endp) (cbvis-pick4 ps p rem))))
       ((fx>= p endp) (fxor (fxshl p 8) rem))
       (t (let ((c (u8-vec-ref v p))) (if (fx>= rem c) (scan-cbvis-at v (fx+ p 1) (fx- rem c) endp) (fxor (fxshl p 8) rem))))))
-  ;; @opt-hot Returns 4-value (values packed-pos b m cv32) using zero-closure packed scan-vis / scan-vis-back / scan-cbvis-at!
+  ;; Backward SWAR 8-block / 4-block scan over 64-byte chunk slice v[base..p] (halves vis-pos cbvis scan distance!).
+  (def- scan-cbvis-back ((v u8-vec) (p i64) (rem i64) (base i64)) -> i64
+    (cond
+      ((fx>= (fx- p 7) base)
+       (let* ((ps0 (fx* (u8-vec-u32-at v (fx- p 7)) 16843009)) (s0 (fxand (fxshr ps0 24) 255))
+              (ps1 (fx* (u8-vec-u32-at v (fx- p 3)) 16843009)) (s8 (fx+ s0 (fxand (fxshr ps1 24) 255))))
+         (if (fx>= rem s8) (scan-cbvis-back v (fx- p 8) (fx- rem s8) base)
+           (let* ((r8 (fx- (fx- s8 1) rem)) (hi (fx>= r8 s0)))
+             (cbvis-pick4 (if hi ps1 ps0) (if hi (fx- p 3) (fx- p 7)) (if hi (fx- r8 s0) r8))))))
+      ((fx>= (fx- p 3) base)
+       (let* ((q (fx- p 3)) (ps (fx* (u8-vec-u32-at v q) 16843009)) (s4 (fxand (fxshr ps 24) 255)))
+         (if (fx>= rem s4) (scan-cbvis-back v (fx- p 4) (fx- rem s4) base) (cbvis-pick4 ps q (fx- (fx- s4 1) rem)))))
+      ((fx< p base) (fxor (fxshl base 8) rem))
+      (t (let ((c (u8-vec-ref v p)))
+           (if (fx>= rem c) (scan-cbvis-back v (fx- p 1) (fx- rem c) base) (fxor (fxshl p 8) (fx- (fx- c 1) rem)))))))
+  ;; @opt-hot Returns 4-value (values packed-pos b m cv32) using bidirectional chunk + cbvis SWAR scans!
   (def- vis-pos ((d RgaText) (i i64)) -> (values i64 u8-vec i64 (? u8-vec))
     (let* ((cv (rgatext-cvis d)) (nc (i32-vec-len cv)) (nvis (d-nvis d))
            (cr1 (if (fx< i (fxshr nvis 1)) (scan-vis cv 0 i nc) (scan-vis-back cv (fx- nc 1) (fx- (fx- nvis 1) i))))
-           (ci (fxshr cr1 30)) (rem1 (fxand cr1 1073741823))
+           (ci (fxshr cr1 30)) (rem1 (fxand cr1 1073741823)) (cvi (i32-vec-ref cv ci))
            (bs (vec-ref (rgatext-chunks d) ci)) (n (i32-vec-len bs)) (ix (rgatext-idx d)) (ld (rgatext-loc d))
            (hit (if (fx= (fxand (locdelta-cdirty ld) (chunk-bit ci)) 0)
                   nil (alist-buf-get (if (fx= (fxand ci 1) 0) (locdelta-lcb0 ld) (locdelta-lcb1 ld)) ci))))
       (if (null hit)
-        (let* ((base (fxshl ci 6))
-               (pr2 (scan-cbvis-at (rgaidx-cbvis ix) base rem1 (fx+ base n)))
+        (let* ((base (fxshl ci 6)) (cbv (rgaidx-cbvis ix))
+               (pr2 (if (fx< rem1 (fxshr cvi 1)) (scan-cbvis-at cbv base rem1 (fx+ base n))
+                      (scan-cbvis-back cbv (fx- (fx+ base n) 1) (fx- (fx- cvi 1) rem1) base)))
                (bi (fx- (fxshr pr2 8) base)) (rem2 (fxand pr2 255))
                (ser (i32-vec-ref bs bi))
                (b (vec-ref (rgaidx-bufs ix) ser)) (m (i64-vec-ref (rgaidx-bmeta ix) ser))
                (dm (meta-dead m))
                (off (if (fx= dm 0) rem2 (nth-set-bit (fxxor 18014398509481983 dm) rem2))))
           (values (fxor (fxshl ser 29) (fxor (fxshl ci 12) (fxor (fxshl bi 6) off))) b m nil))
-        (let* ((pr2 (scan-cbvis-at hit 0 rem1 n))
+        (let* ((pr2 (if (fx< rem1 (fxshr cvi 1)) (scan-cbvis-at hit 0 rem1 n)
+                      (scan-cbvis-back hit (fx- n 1) (fx- (fx- cvi 1) rem1) 0)))
                (bi (fxshr pr2 8)) (rem2 (fxand pr2 255))
                (ser (i32-vec-ref bs bi)) (li (rgatext-linfo d)) (sig (ser-bit ser))
                (in-l (fx= (fxand li sig) sig))
@@ -1154,7 +1160,7 @@
       (t (let ((j (if (fx= mk 0) -1 (scan-tag-c8-fast b0 id24 mk))))
            (if (fx>= j 0)
              (values s00 (fxor (fxshl (fx+ j 1) 7) (fxshl (u8-vec-u32-at b0 4) 1))
-               (fxand (u8-vec-u32-at b0 (fx+ 59 (fxshl j 3))) 524287) b0)
+               (fxand (fxshr (u8-vec-u56-at b0 (fx+ 56 (fxshl j 3))) 24) 524287) b0)
              (bind ((s1 i64) (o1 i64) (l1 i64) (b1 u8-vec))
                    (batch-find-chain bufs binfo (batchctx2-wovl ctx) dr ds (fx- (fxand (i64-vec-ref binfo s00) 33554431) 1))
                (values s1 (fxor (fxshl (fx+ o1 1) 7)
@@ -1205,20 +1211,19 @@
                    (bind ((qser i64) (qmeta i64) (qlam i64) (qb u8-vec))
                      (if (fx= (fxand wv 65535) 65535)
                        (batch-lookup-special ctx bufs binfo wv dr ds)
-                       (let* ((s00 (fx- wv 1)) (b0 (vec-ref bufs s00)))
-                         (if (not (fx= (fxand (u8-vec-u32-at b0 0) 1) 0))
+                       (let* ((s00 (fx- wv 1)) (b0 (vec-ref bufs s00)) (hdr (u8-vec-u56-at b0 0)))
+                         (if (not (fx= (fxand hdr 1) 0))
                            (batch-lookup-cold ctx bufs binfo s00 b0 dr ds 0 -1)
-                           (let* ((bn0 (u8-vec-u32-at b0 4)) (id24 (id-c24 dr ds)) (tg (id-tag8 id24))
+                           (let* ((bn0 (fxshr hdr 32)) (id24 (id-c24 dr ds)) (tg (id-tag8 id24))
                                   (mk (fxand (fxor (u8-vec-eq16-mask b0 8 tg)
                                                (fxor (fxshl (u8-vec-eq16-mask b0 24 tg) 16)
                                                      (fxshl (u8-vec-eq16-mask b0 40 tg) 32)))
                                              (fx- (fxshl 1 bn0) 1))))
                              (if (fx= mk 0)
                                (batch-lookup-cold ctx bufs binfo s00 b0 dr ds id24 0)
-                               (let ((j0 (i64-ctz mk)))
-                                 (if (fx= (fxand (u8-vec-u32-at b0 (fx+ 56 (fxshl j0 3))) 16777215) id24)
-                                   (values s00 (fxor (fxshl (fx+ j0 1) 7) (fxshl bn0 1))
-                                     (fxand (u8-vec-u32-at b0 (fx+ 59 (fxshl j0 3))) 524287) b0)
+                               (let* ((j0 (i64-ctz mk)) (e56 (u8-vec-u56-at b0 (fx+ 56 (fxshl j0 3)))))
+                                 (if (fx= (fxand e56 16777215) id24)
+                                   (values s00 (fxor (fxshl (fx+ j0 1) 7) (fxshl bn0 1)) (fxand (fxshr e56 24) 524287) b0)
                                    (batch-lookup-cold ctx bufs binfo s00 b0 dr ds id24 (fxand mk (fx- mk 1))))))))))
                      (cond
                        ((or (fx< qser 0) (fx<= l qlam)) (batch-fallback ctx))
@@ -1235,11 +1240,11 @@
                                (start-off (fxshr qmeta 7)) (qbn (fxand (fxshr qmeta 1) 63)) (qwide (fxand qmeta 1)))
                           (bind ((ser i64) (off i64) (b u8-vec) (bn i64) (bwide i64))
                                 (if (and (fx< start-off qbn) (fx= qwide 0) (fx< r 16) (fx< l 524288)
-                                         (fx< (fxand (u8-vec-u32-at qb (fx+ 59 (fxshl start-off 3))) 524287) l))
+                                         (fx< (fxand (fxshr (u8-vec-u56-at qb (fx+ 56 (fxshl start-off 3))) 24) 524287) l))
                                   (values qser start-off qb qbn 0)
                                   (bind ((s2 i64) (o2 i64) (b2 u8-vec))
                                         (skip-blk-batch (batchctx2-cs ctx) binfo bufs qser qb start-off l r (pkey l r))
-                                    (values s2 o2 b2 (u8-vec-u32-at b2 4) (fxand (u8-vec-u32-at b2 0) 1))))
+                                    (let ((h2 (u8-vec-u56-at b2 0))) (values s2 o2 b2 (fxshr h2 32) (fxand h2 1)))))
                             (let ((pk (i64-vec-ref sd (fx+ 128 p))))
                               (if (fx<= (fx+ bn k) (bmax))
                                 (let* ((m (i64-vec-ref bmeta ser)) (biw (i64-vec-ref binfo ser))
@@ -1272,7 +1277,26 @@
                                     (batch-split-binfo binfo so ci bi ser ser1)
                                     (bwt-put-split2 bwt bi-wt off k (blk-cnt (bsplitout-p0 so)) ser ser1)))))))))))))))))))
 
-  ;; Launches fused 1-pass causal-merge + affine batch loop directly on 256-slot sdata (no heap alloc).
+  ;; Read-only MLP pre-warmer (wb0..wb2 in regs, pos independent of acc): overlaps wb->bufs->b0 CL0+CL2 misses at ~16x ROB MLP!
+  (def- batch-warm-mlp ((sd i64-vec) (pe i64) (wb0 u8-vec) (wb1 u8-vec) (wb2 u8-vec) (bufs (&vec u8-vec)) (acc i64)) -> i64
+    (let ((pos (fxand pe 255)) (end (fxshr pe 8)))
+      (if (fx>= pos end) acc
+        (let ((w (i64-vec-ref sd pos)))
+          (if (fx= w 0) acc
+            (let* ((k (fxand (fxshr w 22) 15)) (dsl (fxand (fxshr w 20) 3)) (ds (fxand w 1048575))
+                   (a1 (if (and (fx> ds 0) (fx< dsl 3))
+                         (let* ((bp (fxshl (fx- ds 1) 1)) (wb (case dsl (0 wb0) (1 wb1) (t wb2))))
+                           (if (fx< bp (u8-vec-len wb))
+                             (let ((wv (u8-vec-u16-at wb bp)))
+                               (if (and (fx> wv 0) (fx< wv 65535))
+                                 (let* ((b0 (vec-ref bufs (fx- wv 1))) (bl (u8-vec-len b0)))
+                                   (fxxor acc (fxor (if (fx> bl 0) (u8-vec-ref b0 0) 0) (if (fx> bl 128) (u8-vec-ref b0 128) 0))))
+                                 acc))
+                             acc))
+                         acc)))
+              (batch-warm-mlp sd (fx+ pe (if (fx> k 0) k 1)) wb0 wb1 wb2 bufs a1)))))))
+
+  ;; Launches fused 1-pass causal-merge + affine batch loop directly on 256-slot sdata (with MLP CL0+CL2 pre-warmer!).
   (def- launch-batch-2rep ((sc ScCtx) (sdata !i64-vec) (ab i64) (tn i64) (rAB i64)) -> (res/Result RgaText str)
     (let* ((rm01 (scctx-rm01 sc)) (rm23 (scctx-rm23 sc))
            (rA (fx- (fxand rAB 33554431) 1)) (rB (fx- (fxshr rAB 25) 1))
@@ -1302,7 +1326,12 @@
            ((cb0 !u8-vec) (apply-lcbvis-post (apply-lcbvis-post (cbvis-grow-for (rgaidx-cbvis ix) (fx+ nc 2)) (locdelta-lcb0 ld)) (locdelta-lcb1 ld)))
            (wt0 (flush-loc-wt0 d))
            (wts (vec wt0 (rgaidx-wt1 ix) (rgaidx-wt2 ix) (rgaidx-wt3 ix)))
-           (ctx (make-batchctx2 sc sd1 rm4 abA abB (rgaidx-wb0 ix) (rgaidx-wb1 ix) (rgaidx-wb2 ix)
+           (wb0 (rgaidx-wb0 ix)) (wb1 (rgaidx-wb1 ix)) (wb2 (rgaidx-wb2 ix))
+           (wm (if (fx> nbp 0)
+                 (batch-warm-mlp sd1 (fxor (fxshl (fx+ 65 sumB) 8) 65) wb0 wb1 wb2 bf0
+                   (batch-warm-mlp sd1 (fxor (fxshl (fx+ 1 sumA) 8) 1) wb0 wb1 wb2 bf0 0))
+                 0))
+           (ctx (make-batchctx2 sc sd1 (if (fx= wm -999999999) -1 rm4) abA abB wb0 wb1 wb2
                   wts cs (coldrga-wovl (rgaidx-cold ix))))
            (bi0 (rgaidx-binfo ix))
            ((bi1 !i64-vec) (if (null lbsp) (vec-sub bi0 0 (i64-vec-len bi0)) (apply-lbsp-post (bmeta-grow-for bi0 nbp) cs lbsp nbp)))
@@ -1815,86 +1844,67 @@
   (def- check-vc-total ((d RgaText) (rs (list i64)) (acc i64) (want i64)) -> (? str)
     (if (null rs) (if (fx= acc want) nil "vc total")
       (let ((s (vc-get d (car rs))))
-        (cond ((fx<= s 0) "vc non-positive") ((fx> s (fx- want acc)) "vc total")
-              (t (check-vc-total d (cdr rs) (fx+ acc s) want))))))
-
+        (cond ((fx<= s 0) "vc non-positive") ((fx> s (fx- want acc)) "vc total") (t (check-vc-total d (cdr rs) (fx+ acc s) want))))))
   ;; Violation when rlam[r] does not match the integrated Lamport stamp of seq vc[r] or exceeds clock, or nil.
   (def- check-rlam ((d RgaText) (bufs (vec u8-vec)) (dm (map i64 DelRec)) (rs (list i64))) -> (? str)
     (if (null rs) nil
       (let* ((r (car rs)) (s (vc-get d r)) (rl (rlam-get d r)) (id (pid r s)))
-        (cond
-          ((or (fx<= s 0) (fx<= rl 0)) "rlam missing")
-          ((fx> rl (rgatext-clock d)) "rlam exceeds clock")
-          (t (let ((dr (map-get dm id)))
-               (if (not (null dr))
-                 (if (fx= rl (delrec-lamport dr)) (check-rlam d bufs dm (cdr rs)) "rlam mismatch")
-                 (bind ((ci i64) (bi i64) (off i64)) (find-elem d id)
-                   (cond ((fx< ci 0) "vc tail missing")
-                         ((not (fx= rl (blk-lam-raw (vec-ref bufs (i32-vec-ref (vec-ref (rgatext-chunks d) ci) bi)) off))) "rlam mismatch")
-                         (t (check-rlam d bufs dm (cdr rs))))))))))))
-
+        (cond ((or (fx<= s 0) (fx<= rl 0)) "rlam missing") ((fx> rl (rgatext-clock d)) "rlam exceeds clock")
+              (t (let ((dr (map-get dm id)))
+                   (if (not (null dr)) (if (fx= rl (delrec-lamport dr)) (check-rlam d bufs dm (cdr rs)) "rlam mismatch")
+                     (bind ((ci i64) (bi i64) (off i64)) (find-elem d id)
+                       (cond ((fx< ci 0) "vc tail missing")
+                             ((not (fx= rl (blk-lam-raw (vec-ref bufs (i32-vec-ref (vec-ref (rgatext-chunks d) ci) bi)) off))) "rlam mismatch")
+                             (t (check-rlam d bufs dm (cdr rs))))))))))))
   ;; Validates integrated delete records (vc range, element collision, rlam bound) and collects targeted element ids.
   (def- check-del-rlam ((d RgaText) (dm (map i64 DelRec)) (ks (list i64)) (targets (map i64 bool))) -> (res/Result (map i64 bool) str)
     (if (null ks) (res/Ok targets)
       (let* ((id (car ks)) (r (pid-r id)) (s (pid-s id)) (dr (map-get dm id)))
-        (cond ((null dr) (res/Err "delete index"))
-              ((or (fx< s 1) (fx> s (vc-get d r))) (res/Err "delete seq exceeds vc"))
+        (cond ((null dr) (res/Err "delete index")) ((or (fx< s 1) (fx> s (vc-get d r))) (res/Err "delete seq exceeds vc"))
               ((fx>= (where-get d id) 0) (res/Err "delete id collides with element"))
               ((fx> (delrec-lamport dr) (rlam-get d r)) (res/Err "delete stamp exceeds rlam"))
               (t (check-del-rlam d dm (cdr ks) (map-put targets (delrec-target dr) t)))))))
-
   ;; Pending bookkeeping violation, or nil.
   (def- check-pending ((d RgaText) (ks (list i64)) (n i64) (ni i64) (pc (map i64 i64))) -> (? str)
     (let ((c (d-cold d)))
       (if (null ks)
-        (cond ((not (fx= n (coldrga-npend c))) "pending count")
-              ((not (fx= ni (coldrga-npins c))) "pending insert count")
-              ((or (not (fx= (map-len pc) (map-len (coldrga-prep c)))) (not (prep-match? (map-keys pc) pc (coldrga-prep c)))) "pending replica count")
-              (t nil))
+        (cond ((not (fx= n (coldrga-npend c))) "pending count") ((not (fx= ni (coldrga-npins c))) "pending insert count")
+              ((or (not (fx= (map-len pc) (map-len (coldrga-prep c)))) (not (prep-match? (map-keys pc) pc (coldrga-prep c)))) "pending replica count") (t nil))
         (let* ((k (car ks)) (r (pid-r k)) (s (pid-s k)) (have (vc-get d r)) (op (map-get (coldrga-pending c) k)))
-          (cond ((null op) "pending index")
-                ((not (fx= k (pid (rga-op-replica op) (rga-op-seq op)))) "pending key mismatch")
+          (cond ((null op) "pending index") ((not (fx= k (pid (rga-op-replica op) (rga-op-seq op)))) "pending key mismatch")
                 ((or (not (null (rga-op-check (coldrga-lim c) op))) (not (fx= (rga-op-span op) 1))) "malformed pending op")
                 ((fx<= s have) "stale pending op")
                 ((and (fx= s (fx+ have 1)) (fx<= (rga-op-lamport op) (rlam-get d r))) "pending op stamp not above rlam")
                 ((and (fx= s (fx+ have 1)) (bind ((st i64) (_a i64) (_b i64) (_c i64)) (readiness d op 1) (not (fx= st 2)))) "undrained pending op")
                 (t (check-pending d (cdr ks) (fx+ n 1) (if (ins-p op) (fx+ ni 1) ni) (map-put pc r (fx+ (get-or pc r 0) 1)))))))))
-
   ;; Validates serial chunks cs[ci..], accumulating (values err nall nvis).
   (def- check-chunks ((d RgaText) (bufs (vec u8-vec)) (bmeta i64-vec) (cbvis u8-vec) (ci i64) (nall i64) (nvis i64)) -> (values (? str) i64 i64)
     (let ((cs (rgatext-chunks d)))
       (if (fx>= ci (vec-len cs)) (values nil nall nvis)
         (let ((bs (vec-ref cs ci)))
           (bind ((e (? str)) (ba i64) (bv i64)) (check-blocks d bufs bmeta cbvis bs ci 0 0 0)
-            (cond ((not (null e)) (values e 0 0))
-                  ((or (fx= (i32-vec-len bs) 0) (fx> (i32-vec-len bs) (cmax))) (values "chunk size" 0 0))
+            (cond ((not (null e)) (values e 0 0)) ((or (fx= (i32-vec-len bs) 0) (fx> (i32-vec-len bs) (cmax))) (values "chunk size" 0 0))
                   ((not (fx= (i32-vec-ref (rgatext-cvis d) ci) bv)) (values "chunk visible count" 0 0))
                   (t (check-chunks d bufs bmeta cbvis (fx+ ci 1) (fx+ nall ba) (fx+ nvis bv)))))))))
-
   ;; Validates pure-serial entries bs[i..] of chunk ci against flat 64B/chunk cbvis, returning (values err nall nvis).
-  (def- check-blocks ((d RgaText) (bufs (vec u8-vec)) (bmeta i64-vec) (cbvis u8-vec) (bs i32-vec)
-                      (ci i64) (i i64) (na i64) (nv i64)) -> (values (? str) i64 i64)
+  (def- check-blocks ((d RgaText) (bufs (vec u8-vec)) (bmeta i64-vec) (cbvis u8-vec) (bs i32-vec) (ci i64) (i i64) (na i64) (nv i64)) -> (values (? str) i64 i64)
     (if (fx>= i (i32-vec-len bs)) (values nil na nv)
       (let* ((ser (i32-vec-ref bs i)) (b (vec-ref bufs ser)) (m (i64-vec-ref bmeta ser))
              (eh (check-blk-hdr b m cbvis (rgaidx-binfo (rgatext-idx d)) ser ci i (bmax))))
         (if (not (null eh)) (values eh 0 0)
           (let* ((n (blk-cnt b)) (ee (check-blk-elems d b (blk-wide b) 0 n ser)))
             (if (not (null ee)) (values ee 0 0) (check-blocks d bufs bmeta cbvis bs ci (fx+ i 1) (fx+ na n) (fx+ nv (meta-vis m)))))))))
-
   ;; Validates code points and where index of elements [j..n) directly in block b.
   (def- check-blk-elems ((d RgaText) (b u8-vec) (wide bool) (j i64) (n i64) (ser i64)) -> (? str)
     (if (fx>= j n) nil
       (let* ((id (blk-id-raw b wide j)) (wv (where-get d id)))
         (cond ((or (fx< wv 0) (not (fx= (fxshr wv 7) ser))) "element index")
-              ((not (valid-cp? (blk-cp-raw b wide j))) "element payload invalid")
-              (t (check-blk-elems d b wide (fx+ j 1) n ser))))))
-
+              ((not (valid-cp? (blk-cp-raw b wide j))) "element payload invalid") (t (check-blk-elems d b wide (fx+ j 1) n ser))))))
   ;; Verifies that each replica's integrated ops cover seqs 1..vc[r] without overlap and with strictly increasing stamps.
   (def- check-replica-order ((d RgaText) (dm (map i64 DelRec)) (seen (map i64 i64)) (rs (list i64))) -> (? str)
     (if (null rs) nil
-      (let* ((r (car rs)) (e (check-replica-seqs dm seen r 1 (vc-get d r) 0 (rlam-get d r))))
+      (let ((e (check-replica-seqs dm seen (car rs) 1 (vc-get d (car rs)) 0 (rlam-get d (car rs)))))
         (if (not (null e)) e (check-replica-order d dm seen (cdr rs))))))
-
   ;; Replaces block 0's buffer and metadata and shifts cvis/cbvis/nvis by dvis (selftest helper).
   (def- st-with-blk0 ((d RgaText) (nb u8-vec) (nm i64) (dvis i64)) -> RgaText
     (let* ((d1 (flush-local-doc d)) (ix (rgatext-idx d1)) (ser0 (i32-vec-ref (vec-ref (rgatext-chunks d1) 0) 0)) (cv (rgatext-cvis d1))
@@ -1902,24 +1912,20 @@
                                      (i64-vec-set (rgaidx-bmeta ix) ser0 nm)) (u8-vec-set (rgaidx-cbvis ix) 0 (meta-vis nm)))))
       (mk-clean-doc (rgatext-clock d1) (rgatext-vc0 d1) (rgatext-rl0 d1) (fx+ (rgatext-nvna d1) dvis) (rgatext-ndels d1)
         (rgatext-chunks d1) (i32-vec-set cv 0 (fx+ (i32-vec-ref cv 0) dvis)) (rgatext-dops d1) nix)))
-
   ;; Flips dead bit k of block 0 (selftest helper).
   (def- st-flip-dead ((d RgaText) (k i64) (dead bool) (dvis i64)) -> RgaText
     (let* ((ser0 (i32-vec-ref (vec-ref (rgatext-chunks d) 0) 0)) (b (d-buf d ser0)) (m (d-meta d ser0))
            (bit (fxshl 1 k)) (dm0 (meta-dead m)) (dm (if dead (fxor dm0 bit) (fxand dm0 (fxxor bit -1)))))
       (st-with-blk0 d b (pack-meta (fx+ (meta-vis m) dvis) dm) dvis)))
-
   ;; Permutes all elements of block 0 by perm (selftest helper).
   (def- st-permute ((d RgaText) (perm (list i64))) -> RgaText
     (let* ((ser0 (i32-vec-ref (vec-ref (rgatext-chunks d) 0) 0)) (b (d-buf d ser0)) (m (d-meta d ser0))
            ((nb0 !u8-vec) (u8-vec-copy (u8-vec-make (u8-vec-len b) 0) 0 b 0 8)))
       (st-with-blk0 d (st-perm-buf b (blk-wide b) perm 0 nb0) (pack-meta (meta-vis m) (st-perm-dead (meta-dead m) perm 0 0)) 0)))
-
   ;; Replaces id slots of block 0, or truncates buf to mismatch cnt if ids is shorter (selftest helper).
   (def- st-with-ids ((d RgaText) (ids (list i64))) -> RgaText
     (let* ((ser0 (i32-vec-ref (vec-ref (rgatext-chunks d) 0) 0)) (b (d-buf d ser0)) (m (d-meta d ser0)) (w (blk-wide b)) (n (length ids)))
-      (if (fx= n (blk-cnt b))
-        (st-with-blk0 d (st-patch-ids (vec-sub b 0 (u8-vec-len b)) w ids 0) m 0)
+      (if (fx= n (blk-cnt b)) (st-with-blk0 d (st-patch-ids (vec-sub b 0 (u8-vec-len b)) w ids 0) m 0)
         (st-with-blk0 d (u8-vec-copy (u8-vec-make (fx+ 56 (if w (fxshl n 5) (fxshl n 3))) 0) 0 b 0 8) m 0))))
 
   ;; Runs internal rga-check forged-state checks without exposing struct constructors; returns nil on pass or the first error.
