@@ -36,10 +36,13 @@ Each host manages an optional, lazily initialized `AmVarList` separate from `AM_
   - **Step 1 (Validate):** Reject `count == 0` or `count > host_max_cap` with `AM_ERR_INVALID` **without modifying** any existing `AmVarList`.
   - **Step 2 (Allocate on native / ensure single lazy page on Wasm32):**
     - On native (iOS/Android), allocate *new* `heights` (`calloc(count, sizeof(int32_t))`) and *new* `bit` (`calloc(count + 1, sizeof(int64_t))`) **before** freeing the old buffers. If either allocation fails, free any partial new allocation and return `AM_ERR_OOM` leaving the previous valid `AmVarList` completely intact.
-    - On Wasm32, `am_wasm_exports.c` uses a fixed tier slab `[__heap_base, tier_end)` (`tier_pages`: 22/57/110 release pages) with no general bump allocator past `tier_end`; lazy regions (`dev_tape`, `wasm_ambs_region`, and `wasm_varlist_region`) each reserve disjoint 64 KiB pages strictly at or above `tier_end` via monotonic `__builtin_wasm_memory_grow(0, 1U)`. The reservation `wasm_varlist_region` is instance-scoped and separate from logical list state (`wasm_varlist`, `wasm_varlist_inited`):
+    - On Wasm32, `am_wasm_exports.c` uses a fixed tier slab `[__heap_base, tier_end)` (`tier_pages`: 22/57/110 release pages) with no general bump allocator past `tier_end`; lazy regions (`dev_tape`, `wasm_ambs_region`, and `wasm_varlist_region`) each reserve disjoint 64 KiB pages strictly at or above `tier_end` via monotonic `__builtin_wasm_memory_grow(0, 1U)`. The reservation `wasm_varlist_region` is instance-scoped and separate from logical list state (`wasm_varlist`):
       - Re-init in the same or smaller tier (`wasm_varlist_region != 0 && (uint64_t)wasm_varlist_region >= tier_end`) reuses the exact same 64 KiB page with zero additional `memory.grow`.
       - If a later `am_wasm_init` raises `tier_end` past `wasm_varlist_region`, the `>= tier_end` guard treats the old address as belonging to the new tier and grows one fresh page past the new `tier_end`.
-      - On `am_wasm_destroy`, logical state (`wasm_varlist = {0}`, `wasm_varlist_inited = false`) and `wasm_varlist_out[0..5]` are zeroed, and if `wasm_varlist_region >= tier_end` then `[wasm_varlist_region, wasm_varlist_region + 49160)` is wiped to zero while retaining `wasm_varlist_region` for zero-growth reuse across same-tier `init -> destroy -> init`.
+      - On `am_wasm_destroy`, logical state (`wasm_varlist = {0}`, which the header check then rejects) and
+        `wasm_varlist_out[0..5]` are zeroed, and if `wasm_varlist_region >= tier_end` then `[wasm_varlist_region,
+        wasm_varlist_region + 49160)` is wiped to zero while retaining `wasm_varlist_region` for zero-growth reuse
+        across same-tier `init -> destroy -> init`.
       - If `memory.grow(1)` fails, `am_wasm_varlist_init` returns `AM_ERR_OOM` without mutating any existing initialized state.
   - **Step 3 (Commit):** Initialize the new buffers via `am_varlist_init`, swap them into the host controller, and free the prior native buffers.
 - **Anchored Height Update (`am_varlist_set_height_anchored` in `ext/touch/core/am_layout_v2.{h,c}`):**
@@ -56,7 +59,9 @@ Each host manages an optional, lazily initialized `AmVarList` separate from `AM_
     - `old_scroll_q4 < 0 || old_scroll_q4 > AM_VARLIST_COORD_MAX`,
     - `out_delta != NULL && out_new_scroll != NULL && out_delta == out_new_scroll`.
   - **Output pointer nullability:** Either `out_delta` or `out_new_scroll` (or both) may be `NULL`; non-NULL outputs are written only on `AM_OK` (untouched on error).
-  - **Commit:** Samples `anchor_old_y = am_varlist_prefix(vl, anchor_idx)`, calls `am_varlist_set_height(vl, idx, new_h_q4, &delta)` (infallible after pre-validation), samples `anchor_new_y = am_varlist_prefix(vl, anchor_idx)` and `total_h = am_varlist_total_height(vl)`, computes `new_scroll = am_varlist_anchor_scroll(old_scroll_q4, anchor_old_y, anchor_new_y, total_h, viewport_h_q4)`, writes non-NULL outputs, and returns `AM_OK`.
+  - **Commit:** Calls `am_varlist_set_height(vl, idx, new_h_q4, &delta)`. The anchor's prefix sum moves by
+    `delta` exactly when `idx < anchor_idx`, so the Typed Alien-S kernel `am_layout_s_anchor` shifts
+    `old_scroll_q4` by that amount and clamps it to the new content height. Non-NULL outputs are then written.
 - **Window Query (`am_varlist_window`):**
   - Pre-validates initialized `vl`, `viewport_h_q4 > 0 && viewport_h_q4 <= AM_VARLIST_COORD_MAX`, and `scroll_y_q4 >= -AM_VARLIST_COORD_MAX && scroll_y_q4 <= AM_VARLIST_COORD_MAX`.
   - **Exact `AM_MAX_LAZY_ROWS` (`256`) budget rule (matching existing `am_layout_v2.c`):** The 256-row limit applies to **visible rows first**.

@@ -320,3 +320,68 @@
           (ptr-put-u8! flags j 1))
         (set! k (+ k 1)))))
   (return 0))
+
+;; Variable-height lists (am_layout_v2.c). The C boundary clamps n heights to [16, 65536] and passes the Fenwick tree
+;; `bit` as n + 1 words: word 0 is zero and word i sums the (i & -i) heights ending at item i - 1. Positive heights
+;; keep prefix sums strictly increasing. Tree positions are byte offsets 8i, which step exactly like i.
+
+;; Turn words 1..n, which hold the raw heights, into the tree in one O(n) pass: each finished word is added to the
+;; next wider word that covers it.
+(def am_layout_s_build ((bit (slice u8 mut))) -> i64
+  (if (< (len bit) 8) (return 0))
+  (let ((at i64 8))
+    (while (u<= at (- (len bit) 8))
+      (let ((up i64 (+ at (bit-and at (neg at)))))
+        (if (u<= up (- (len bit) 8)) (put-u64! bit up (+ (load-u64 bit up) (load-u64 bit at)))))
+      (set! at (+ at 8))))
+  (return 0))
+
+;; Add d to every tree word that covers item idx.
+(def am_layout_s_add ((bit (slice u8 mut)) (idx i64) (d i64)) -> i64
+  (if (< (len bit) 8) (return 0))
+  (let ((at i64 (shl (+ idx 1) 3)))
+    (while (u<= at (- (len bit) 8))
+      (put-u64! bit at (+ (load-u64 bit at) d))
+      (set! at (+ at (bit-and at (neg at))))))
+  (return 0))
+
+;; Descend by binary lifting from AM_MAX_LAZY_TOTAL and return the largest index in [0, n] whose prefix sum is <= y.
+;; A negative y means no limit: the descent reaches n and returns the sum of all n heights instead.
+(def am_layout_s_seek ((bit (slice u8)) (y i64)) -> i64
+  (if (< (len bit) 8) (return 0))
+  (let ((pos i64 0) (left i64 y) (step i64 268435456))
+    (while (!= step 8)
+      (set! step (shr step 1))
+      (let ((next i64 (+ pos step)))
+        (if (u> next (- (len bit) 8)) (continue))
+        (let ((w i64 (load-u64 bit next)))
+          (if (u> w left) (continue))
+          (set! left (- left w))
+          (set! pos next))))
+    (return (if (< y 0) (- y left) (shr pos 3)))))
+
+;; Move a scroll offset with its anchor, wrapping modulo 2^64, then clamp it to [0, total - viewport].
+;; A negative viewport counts as zero, and a list shorter than its viewport cannot scroll.
+(def am_layout_s_anchor ((scroll i64) (shift i64) (total i64) (viewport i64)) -> i64
+  (let* ((vp i64 (if (< viewport 0) 0 viewport))
+         (hi i64 (- (if (< total 0) 0 total) vp))
+         (at i64 (+ scroll shift))
+         (low i64 (if (< at hi) at hi)))
+    (return (if (< low 0) 0 low))))
+
+;; Rows [first, end) for the viewport [top, top + vh), vh > 0, as first | end << 32, or -11 past 256 visible rows.
+;; `bit` leaves out word n, so both searches stop at item n - 1. Sums strictly increase: the last visible item is the
+;; one whose prefix sum is <= bottom - 1. Overscan spends only the budget the visible rows leave, at most half above.
+(def am_layout_s_rows ((bit (slice u8)) (top i64) (vh i64) (over i64)) -> i64
+  (let* ((n i64 (shr (len bit) 3))
+         (first i64 (call-leaf am_layout_s_seek bit top))
+         (end i64 (+ (call-leaf am_layout_s_seek bit (- (+ top vh) 1)) 1))
+         (room i64 (- 256 (- end first))))
+    (if (< room 0) (return -11))
+    (let* ((ov i64 (if (< over 64) over 64))
+           (half i64 (shr room 1))
+           (above i64 (if (< half ov) half ov))
+           (up i64 (if (< first above) first above))
+           (rest i64 (- room up))
+           (down i64 (+ end (if (< rest ov) rest ov))))
+      (return (bit-or (- first up) (shl (if (< down n) down n) 32))))))

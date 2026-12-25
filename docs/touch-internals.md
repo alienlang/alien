@@ -959,6 +959,8 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
   - Wasm32 uses `AlienWebPhysics` (exact `12,704 B` stack witness, live on `/playground/`).
 - **Layout Engine v2 & 5-Backend Parity (`ext/touch/core/am_layout_v2.{h,c}`, `lib/touch/layout_v2.aln`, `lib/touch/fe.aln`, `lib/touch/fe_emit.aln`)**:
   - Freestanding 0-malloc 0-libc `O(log N)` Fenwick variable-height `LazyList` (`AmVarList`: `am_varlist_set_height_anchored`, `am_varlist_window_checked`) with scroll-anchor stability.
+    The C file checks handles and ranges. The tree, window and scroll kernels are Typed Alien-S in
+    [`am_layout_leaf_s.aln`](../ext/touch/core/am_layout_leaf_s.aln).
   - Multi-line `flex-wrap` (`NOWRAP`/`WRAP`/`WRAP_REVERSE` + all 6 `align-content` and `justify-content` modes) and single-pass clamped RTL/Bidi horizontal mirroring & logical insets (`AmLayoutStyle.layout_flags`, `18`-arg `make-style`).
   - Range-checked dynamic `(pack-layout-flags wrap align-content rtl)` is wired identically across all 5 backends (AMBC VM, C11 AOT, Direct Wasm32 AOT, Direct ARM64 AOT, and `fe_emit`).
   - Hardened against signed overflow and visible-row drops (`AM_MAX_LAZY_ROWS` / `AM_ERR_VIEWPORT_ROWS` matching Section 4.2, flush `space-between` remainder): passes `AmVarList` C11-vs-Alien parity, 50/50 pinned flex-wrap golden vectors (`FWX`, `FWB`, `FW 0..47`) + `NOWRAP`-vs-`touch.layout` equivalence + 61-bit fuzz, 10,000-item stress, trapping UBSan, Valgrind, and ASan+UBSan.

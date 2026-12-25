@@ -49,8 +49,10 @@ static AmAnimOut wasm_anim_out[AM_ANIM_MAX_SLOTS];
 static uint64_t tier_end;
 static AmAmbsHostGate wasm_ambs_gate;
 static uint32_t wasm_ambs_region, wasm_varlist_region;
-static bool wasm_ambs_inited, wasm_varlist_inited;
-static int64_t wasm_varlist_out[6];
+static bool wasm_ambs_inited;
+/* JS reads six int64 words. A window query fills words 1..5 in place, then widens its packed row pair into 0 and 1. */
+static union { int64_t q[6]; struct { int64_t first; AmVarListWindow win; } w; } wasm_varlist_out;
+_Static_assert(sizeof(wasm_varlist_out) == 48 && offsetof(__typeof__(wasm_varlist_out), w.win) == 8, "varlist words");
 static AmVarList wasm_varlist;
 
 static uint8_t *lazy_region(uint32_t *slot, size_t need) {
@@ -160,7 +162,6 @@ AM_WASM_EXPORT(am_wasm_init) int32_t am_wasm_init(uint32_t profile, uint32_t pol
 #ifndef AM_WASM_AOT_ONLY
     buf_ptrs[AM_WASM_BUF_BC] = (uint32_t)bc; buf_caps[AM_WASM_BUF_BC] = cfg->bc_max_bytes; tier_end = end;
     am_ambs_gate_init(&wasm_ambs_gate, NULL, 0U); wasm_ambs_inited = true;
-    wasm_varlist = (AmVarList){0}; wasm_varlist_inited = false; am_memset(wasm_varlist_out, 0, sizeof(wasm_varlist_out));
 #endif
     buf_ptrs[AM_WASM_BUF_AMEV] = (uint32_t)ev; buf_ptrs[AM_WASM_BUF_AMMR] = (uint32_t)mr;
     buf_caps[AM_WASM_BUF_AMEV] = ev_cap; buf_caps[AM_WASM_BUF_AMMR] = mr_cap;
@@ -173,7 +174,7 @@ AM_WASM_EXPORT(am_wasm_destroy) void am_wasm_destroy(void) {
     am_anim_init(&wasm_anim); am_memset(wasm_anim_out, 0, sizeof(wasm_anim_out));
     am_memset(&wasm_ambs_gate, 0, sizeof(wasm_ambs_gate)); wasm_ambs_inited = false;
     if (wasm_varlist_region != 0U && (uint64_t)wasm_varlist_region >= tier_end) am_memset((uint8_t *)(uintptr_t)wasm_varlist_region, 0, AM_WASM_VARLIST_PAGE_USED);
-    wasm_varlist = (AmVarList){0}; wasm_varlist_inited = false; am_memset(wasm_varlist_out, 0, sizeof(wasm_varlist_out));
+    am_memset(&wasm_varlist, 0, sizeof(wasm_varlist)); am_memset(&wasm_varlist_out, 0, sizeof(wasm_varlist_out));
 #ifndef ALIEN_TOUCH_RELEASE
     dev_tape = NULL; tape_recording = false;
 #endif
@@ -328,33 +329,24 @@ AM_WASM_EXPORT(am_wasm_ambs_feed) int32_t am_wasm_ambs_feed(uint32_t chunk_len) 
 AM_WASM_EXPORT(am_wasm_ambs_commit) int32_t am_wasm_ambs_commit(uint32_t ep, uint32_t seq) { return app != NULL && wasm_ambs_inited ? am_ambs_gate_commit_ambs(&wasm_ambs_gate, ep, seq) : AM_ERR_INVALID; }
 AM_WASM_EXPORT(am_wasm_ambs_abort) int32_t am_wasm_ambs_abort(void) { if (app == NULL || !wasm_ambs_inited) return AM_ERR_INVALID; am_ambs_gate_abort_inflight(&wasm_ambs_gate); return AM_OK; }
 
-AM_WASM_EXPORT(am_wasm_varlist_out_ptr) uint32_t am_wasm_varlist_out_ptr(void) { return offset(wasm_varlist_out); }
+AM_WASM_EXPORT(am_wasm_varlist_out_ptr) uint32_t am_wasm_varlist_out_ptr(void) { return offset(&wasm_varlist_out); }
 AM_WASM_EXPORT(am_wasm_varlist_init) int32_t am_wasm_varlist_init(uint32_t count, int32_t default_h_q4) {
     if (app == NULL || count == 0U || count > AM_WASM_VARLIST_MAX_ITEMS) return AM_ERR_INVALID;
     uint8_t *pg = lazy_region(&wasm_varlist_region, 1U); if (pg == NULL) return AM_ERR_OOM;
-    AmVarList next = {0};
-    int rc = am_varlist_init(&next, (int32_t *)(void *)pg, (int64_t *)(void *)(pg + AM_WASM_VARLIST_MAX_ITEMS * 4U), AM_WASM_VARLIST_MAX_ITEMS, count, NULL, default_h_q4);
-    if (rc != AM_OK) return rc;
-    wasm_varlist = next; wasm_varlist_inited = true; return AM_OK;
+    int64_t *bit = (int64_t *)(void *)(pg + AM_WASM_VARLIST_MAX_ITEMS * 4U);
+    return am_varlist_init(&wasm_varlist, (int32_t *)(void *)pg, bit, AM_WASM_VARLIST_MAX_ITEMS, count, NULL,
+                           default_h_q4);
 }
 AM_WASM_EXPORT(am_wasm_varlist_set_height_anchored) int32_t am_wasm_varlist_set_height_anchored(uint32_t idx, int32_t new_h_q4, uint32_t anchor_idx, int64_t old_scroll_q4, int64_t viewport_h_q4) {
-    am_memset(wasm_varlist_out, 0, sizeof(wasm_varlist_out));
-    if (app == NULL || !wasm_varlist_inited) return AM_ERR_INVALID;
-    int64_t delta = 0, new_scroll = 0;
-    int rc = am_varlist_set_height_anchored(&wasm_varlist, idx, new_h_q4, anchor_idx, old_scroll_q4, viewport_h_q4, &delta, &new_scroll);
-    if (rc != AM_OK) return rc;
-    wasm_varlist_out[0] = delta; wasm_varlist_out[1] = new_scroll; return AM_OK;
+    am_memset(&wasm_varlist_out, 0, sizeof(wasm_varlist_out));
+    return am_varlist_set_height_anchored(&wasm_varlist, idx, new_h_q4, anchor_idx, old_scroll_q4, viewport_h_q4,
+                                          &wasm_varlist_out.q[0], &wasm_varlist_out.q[1]);
 }
 AM_WASM_EXPORT(am_wasm_varlist_window) int32_t am_wasm_varlist_window(int64_t scroll_y_q4, int64_t viewport_h_q4, uint32_t overscan) {
-    am_memset(wasm_varlist_out, 0, sizeof(wasm_varlist_out));
-    if (app == NULL || !wasm_varlist_inited) return AM_ERR_INVALID;
-    AmVarListWindow win = {0};
-    int rc = am_varlist_window_checked(&wasm_varlist, scroll_y_q4, viewport_h_q4, overscan, &win);
-    if (rc != AM_OK) return rc;
-    wasm_varlist_out[0] = (int64_t)win.first_idx; wasm_varlist_out[1] = (int64_t)win.end_idx;
-    wasm_varlist_out[2] = win.window_origin_y_q4; wasm_varlist_out[3] = win.content_h_q4;
-    wasm_varlist_out[4] = win.max_scroll_q4; wasm_varlist_out[5] = win.clamped_scroll_q4;
-    return AM_OK;
+    AmVarListWindow *win = &wasm_varlist_out.w.win;
+    int rc = am_varlist_window_checked(&wasm_varlist, scroll_y_q4, viewport_h_q4, overscan, win);
+    uint32_t first = win->first_idx, end = win->end_idx;
+    wasm_varlist_out.q[0] = first; wasm_varlist_out.q[1] = end; return rc;
 }
 
 static inline void read_prim_section_at(const uint8_t *buf, uint32_t i, AmPrimSection *s) {
@@ -362,7 +354,7 @@ static inline void read_prim_section_at(const uint8_t *buf, uint32_t i, AmPrimSe
     am_memcpy(&s->id, p, 8U); am_memcpy(&s->top, p + 8U, 8U); am_memcpy(&s->height, p + 16U, 8U);
 }
 AM_WASM_EXPORT(am_wasm_prim_sticky_header) int32_t am_wasm_prim_sticky_header(uint32_t n, int64_t scroll_y_q4) {
-    am_memset(wasm_varlist_out, 0, sizeof(wasm_varlist_out));
+    am_memset(&wasm_varlist_out, 0, sizeof(wasm_varlist_out));
     if (app == NULL || scroll_y_q4 < -AM_VARLIST_COORD_MAX || scroll_y_q4 > AM_VARLIST_COORD_MAX) return AM_ERR_INVALID;
     if (n == 0U) return 0;
     if (n > 256U || (uint64_t)n * 24U > buf_caps[AM_WASM_BUF_AMEV]) return AM_ERR_INVALID;
@@ -377,7 +369,7 @@ AM_WASM_EXPORT(am_wasm_prim_sticky_header) int32_t am_wasm_prim_sticky_header(ui
     if (lo == 0U) return 0;
     AmPrimSection cur; read_prim_section_at(buf, lo - 1U, &cur); int64_t push = 0;
     if (lo < n) { AmPrimSection nxt; read_prim_section_at(buf, lo, &nxt); uint64_t gap = (uint64_t)nxt.top - (uint64_t)scroll_y_q4; if (gap < (uint64_t)cur.height) push = (int64_t)gap - cur.height; }
-    wasm_varlist_out[0] = cur.id; wasm_varlist_out[1] = push; return 1;
+    wasm_varlist_out.q[0] = cur.id; wasm_varlist_out.q[1] = push; return 1;
 }
 AM_WASM_EXPORT(am_wasm_prim_pull_step) int64_t am_wasm_prim_pull_step(int64_t st, int32_t ev, int64_t drag) { return am_prim_pull_step(st, (AmPrimEvent)ev, drag); }
 AM_WASM_EXPORT(am_wasm_prim_sheet_step) int64_t am_wasm_prim_sheet_step(int64_t st, int32_t ev, int64_t y, int64_t vel, int64_t vp, int64_t kb, int64_t peek, int64_t top, int32_t dis) { return am_prim_sheet_step(st, (AmPrimEvent)ev, y, vel, vp, kb, peek, top, dis != 0); }
