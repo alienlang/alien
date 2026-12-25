@@ -363,6 +363,8 @@
       (cond
         ((and (pairp f) (equal (car f) '__xa_std_begin)) (xa-scan-pre-metas-loop (cdr forms) mod t 0 strict-p))
         ((and (pairp f) (equal (car f) '__xa_std_end)) (xa-scan-pre-metas-loop (cdr forms) mod nil 0 strict-p))
+        ((and (pairp f) (equal (car f) '__xa_mod_own_meta))
+         (xa-scan-pre-metas-loop (cdr forms) mod instd 0 strict-p))
         ((and (pairp f) (equal (car f) '__xa_type_meta))
          (let ((m1 (if (and strict-p (null instd) (pairp (cdr (cdr (cdr (cdr f))))))
                      (xa-scan-pre-st-cons " ?user_taliases" (cons (nth 1 f) (nth 4 f)) mod)
@@ -482,23 +484,336 @@
 ;; module expansion, and macro expansion have already run).
 (def xa-scan-top-loop-pre (forms mod) (xa-scan-top-raw forms (xa-scan-pre-metas forms mod)))
 
-;; Walks already-expanded top-level forms to register functions, exports, FFI declarations, and top-level expressions in `xa-cmod`.
-(def xa-scan-top-raw (forms mod)
+;; True when lowercase `nm` is module-qualified (`<mod>/<member>`, not `/`, `fx/`, `f64/`).
+(def- xa-mod-qual-name-p (nm)
+  (let ((sl (string-find nm "/" 0)))
+    (and (fx> sl 0) (fx< sl (fx- (len nm) 1)))))
+
+;; Collects non-module pre-seeded extern names that shadow a builtin into AVL set `acc`.
+(def- xa-mod-bi-shadow-funs (ks acc)
+  (if (null ks)
+    acc
+    (let ((nm (string-downcase (car ks))))
+      (xa-mod-bi-shadow-funs (cdr ks)
+        (if (and (not (xa-mod-qual-name-p nm)) (not (null (xa-builtin-info nm))))
+          (xa-avl-put nm t acc)
+          acc)))))
+
+;; Inserts a list of lowercase function names into AVL set `acc`.
+(def- xa-mod-bi-add-names (ns acc)
+  (if (null ns) acc (xa-mod-bi-add-names (cdr ns) (xa-avl-put (car ns) t acc))))
+
+;; Scans top-level forms (skipping stdlib) for top-level defs/extern-c shadowing builtins
+;; and `__xa_mod_own_meta` module-owned trait impl helpers; returns `(smap . ownmap)`.
+(def- xa-mod-bi-shadow-forms (forms instd smap ownmap)
+  (if (null forms)
+    (cons smap ownmap)
+    (let* ((f0 (car forms))
+           (f (if (and (pairp f0) (eq (car f0) '__xa_mod_top) (pairp (cdr (cdr f0))))
+                (nth 2 f0)
+                f0)))
+      (cond
+        ((and (pairp f) (eq (car f) '__xa_std_begin))
+         (xa-mod-bi-shadow-forms (cdr forms) t smap ownmap))
+        ((and (pairp f) (eq (car f) '__xa_std_end))
+         (xa-mod-bi-shadow-forms (cdr forms) nil smap ownmap))
+        ((and (pairp f) (eq (car f) '__xa_mod_own_meta))
+         (xa-mod-bi-shadow-forms (cdr forms) instd smap
+           (xa-mod-bi-add-names (cdr f) ownmap)))
+        ((or instd (null (pairp f)) (null (symbolp (car f))) (null (pairp (cdr f))))
+         (xa-mod-bi-shadow-forms (cdr forms) instd smap ownmap))
+        (t
+         (let* ((hn (string-downcase (str (car f))))
+                (nm0 (cond
+                       ((xa-prep-def-head-p hn) (xa-def-hdr-name (nth 1 f)))
+                       ((and (equal hn "extern-c") (symbolp (nth 1 f))) (nth 1 f))
+                       (t nil)))
+                (nm (if (null nm0) nil (string-downcase (str nm0))))
+                (s1 (if (and (not (null nm))
+                             (not (xa-mod-qual-name-p nm))
+                             (not (null (xa-builtin-info nm))))
+                      (xa-avl-put nm t smap)
+                      smap)))
+           (xa-mod-bi-shadow-forms (cdr forms) instd s1 ownmap)))))))
+
+;; Adds lowercase binder var of `b` (plain `x` or typed `(x ...)`, skipping `&rest`) to `lex`.
+(def- xa-mod-shd-bind-one (b lex)
+  (let ((s (if (pairp b) (car b) b)))
+    (if (and (symbolp s) (not (null s)))
+      (let ((nm (string-downcase (str s))))
+        (if (equal nm "&rest") lex (xa-avl-put nm t lex)))
+      lex)))
+
+;; Adds all variable names from parameter/binder list `ps` into lexical set `lex`.
+(def- xa-mod-shd-bind-list (ps lex)
+  (if (null (pairp ps))
+    lex
+    (xa-mod-shd-bind-list (cdr ps) (xa-mod-shd-bind-one (car ps) lex))))
+
+;; Adds all LHS variable names from a `let`/`par-let` binding list `bs` into `lex`.
+(def- xa-mod-shd-bind-bnds (bs lex)
+  (if (null (pairp bs))
+    lex
+    (let ((b (car bs)))
+      (xa-mod-shd-bind-bnds (cdr bs)
+        (if (pairp b) (xa-mod-shd-bind-one (car b) lex) lex)))))
+
+;; Respells unshadowed builtin `s` in `smap` (not bound in `lex`) to its `__xa_b_` alias.
+(def- xa-mod-shd-sym (s lex smap)
+  (if (and (symbolp s) (not (null s)))
+    (let ((nm (string-downcase (str s))))
+      (if (and (xa-sb-has-p nm smap) (null (xa-sb-has-p nm lex)))
+        (sym (cat "__xa_b_" nm))
+        s))
+    s))
+
+;; Queues a list of expressions under `lex` for builtin shadowing immunity rewriting.
+(def- xa-mod-shd-list (xs lex smap kstk)
+  (if (null xs)
+    (xa-mod-shd-co nil smap kstk)
+    (xa-mod-shd-ev (car xs) lex smap (cons (list 0 nil (cdr xs) lex) kstk))))
+
+;; Steps through `let`/`let*`/`par-let` bindings under parallel or sequential `curlex`.
+(def- xa-mod-shd-let-step (hd done btodo body curlex isstar baselex smap kstk)
+  (if (null btodo)
+    (let* ((rbnds (reverse done))
+           (flex (if isstar curlex (xa-mod-shd-bind-bnds rbnds baselex))))
+      (xa-mod-shd-list body flex smap (cons (list 1 (list hd rbnds)) kstk)))
+    (let ((b0 (car btodo)))
+      (if (and (pairp b0) (pairp (cdr b0)) (null (cdr (cdr b0))))
+        (xa-mod-shd-ev (nth 1 b0) curlex smap
+          (cons (list 2 hd done (cdr btodo) body (car b0) curlex isstar baselex) kstk))
+        (xa-mod-shd-let-step hd (cons b0 done) (cdr btodo) body
+          (if isstar (xa-mod-shd-bind-one b0 curlex) curlex) isstar baselex smap kstk)))))
+
+;; Rewrites `cond` clauses under `lex` during module builtin shielding.
+(def- xa-mod-shd-condcls (cls done lex smap kstk)
+  (if (null cls)
+    (xa-mod-shd-co (reverse done) smap kstk)
+    (let ((cl (car cls)))
+      (if (and (pairp cl) (xa-asm-proper-list-p cl))
+        (xa-mod-shd-list cl lex smap (cons (list 5 done (cdr cls) lex) kstk))
+        (xa-mod-shd-condcls (cdr cls) (cons cl done) lex smap kstk)))))
+
+;; Rewrites `case` clause bodies under `lex` while keeping key datums literal.
+(def- xa-mod-shd-casecls (cls done lex smap kstk)
+  (if (null cls)
+    (xa-mod-shd-co (reverse done) smap kstk)
+    (let ((cl (car cls)))
+      (if (and (pairp cl) (xa-asm-proper-list-p cl))
+        (xa-mod-shd-list (cdr cl) lex smap (cons (list 6 done (cdr cls) (car cl) lex) kstk))
+        (xa-mod-shd-casecls (cdr cls) (cons cl done) lex smap kstk)))))
+
+;; Explicit-stack expression shielder rewriting builtin calls and value refs in module code.
+(def- xa-mod-shd-ev (expr lex smap kstk)
+  (cond
+    ((null (pairp expr)) (xa-mod-shd-co (xa-mod-shd-sym expr lex smap) smap kstk))
+    ((null (xa-asm-proper-list-p expr)) (xa-mod-shd-co expr smap kstk))
+    ((null (symbolp (car expr))) (xa-mod-shd-list expr lex smap kstk))
+    (t
+     (let* ((hd (car expr)) (args (cdr expr)) (hn (string-downcase (str hd))))
+       (cond
+         ((xa-str-in hn "quote" "__xa_vec_lit" "ffi-callback" "__xa_ffi_cb")
+          (xa-mod-shd-co expr smap kstk))
+         ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+               (pairp args) (xa-asm-proper-list-p (car args)))
+          (xa-mod-shd-let-step hd nil (car args) (cdr args) lex (equal hn "let*") lex
+            smap kstk))
+         ((and (or (equal hn "mv-let") (equal hn "bind"))
+               (pairp args) (pairp (cdr args)) (xa-asm-proper-list-p (car args)))
+          (let ((blex (xa-mod-shd-bind-list (car args) lex)))
+            (xa-mod-shd-ev (nth 1 args) lex smap
+              (cons (list 3 hd (car args) (cdr (cdr args)) blex) kstk))))
+         ((and (equal hn "lambda") (pairp args) (xa-asm-proper-list-p (car args)))
+          (let* ((lh (xa-parse-lambda-hdr args))
+                 (rawps (nth 0 lh))
+                 (pfx (if (nth 2 lh) (list hd rawps '-> (nth 3 lh)) (list hd rawps)))
+                 (blex (xa-mod-shd-bind-list rawps lex)))
+            (xa-mod-shd-list (nth 4 lh) blex smap (cons (list 1 pfx) kstk))))
+         ((equal hn "cond")
+          (xa-mod-shd-condcls args nil lex smap (cons (list 1 (list hd)) kstk)))
+         ((and (equal hn "case") (pairp args))
+          (xa-mod-shd-ev (car args) lex smap (cons (list 4 hd (cdr args) lex) kstk)))
+         ((and (xa-str-in hn "call-c-fn" "__xa_setq" "set!" "__xa_uniq") (pairp args))
+          (xa-mod-shd-list (cdr args) lex smap (cons (list 1 (list hd (car args))) kstk)))
+         (t
+          (let ((nh (xa-mod-shd-sym hd lex smap)))
+            (xa-mod-shd-list args lex smap (cons (list 1 (list nh)) kstk)))))))))
+
+;; Continuation machine for `xa-mod-shd-ev` rebuilding shielded expressions iteratively.
+(def- xa-mod-shd-co (val smap kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr)))
+      (cond
+        ((fx= k 0)
+         (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr)) (fl (nth 3 fr)))
+           (if (null td)
+             (xa-mod-shd-co (reverse nd) smap rem)
+             (xa-mod-shd-ev (car td) fl smap (cons (list 0 nd (cdr td) fl) rem)))))
+        ((fx= k 1)
+         (let* ((p (nth 1 fr))
+                (v (if (and (pairp p) (null (cdr p)))
+                     (cons (car p) val)
+                     (xa-append-fast p val))))
+           (xa-mod-shd-co v smap rem)))
+        ((fx= k 2)
+         (let* ((lhs (nth 5 fr)) (curlex (nth 6 fr)) (isstar (nth 7 fr))
+                (nlex (if isstar (xa-mod-shd-bind-one lhs curlex) curlex)))
+           (xa-mod-shd-let-step (nth 1 fr) (cons (list lhs val) (nth 2 fr))
+             (nth 3 fr) (nth 4 fr) nlex isstar (nth 8 fr) smap rem)))
+        ((fx= k 3)
+         (let ((pfx (list (nth 1 fr) (nth 2 fr) val)))
+           (xa-mod-shd-list (nth 3 fr) (nth 4 fr) smap (cons (list 1 pfx) rem))))
+        ((fx= k 4)
+         (let ((pfx (list (nth 1 fr) val)))
+           (xa-mod-shd-casecls (nth 2 fr) nil (nth 3 fr) smap (cons (list 1 pfx) rem))))
+        ((fx= k 5)
+         (xa-mod-shd-condcls (nth 2 fr) (cons val (nth 1 fr)) (nth 3 fr) smap rem))
+        (t
+         (let ((cl (cons (nth 3 fr) val)))
+           (xa-mod-shd-casecls (nth 2 fr) (cons cl (nth 1 fr)) (nth 4 fr) smap rem)))))))
+
+;; Entry point shielding one expression under lexical scope `lex` and builtin set `smap`.
+(def- xa-mod-shd-expr (expr lex smap) (xa-mod-shd-ev expr lex smap nil))
+
+;; Tail-recursively shields a list of expressions under `lex` and `smap`.
+(def- xa-mod-shd-exprs (xs lex smap acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-mod-shd-exprs (cdr xs) lex smap (cons (xa-mod-shd-expr (car xs) lex smap) acc))))
+
+;; Shields parameter refinement predicates `((x T pred))` in a module `defun` param list.
+(def- xa-mod-shd-params (ps plex smap acc)
+  (if (null (pairp ps))
+    (if (null ps) (reverse acc) (xa-rev-prepend acc ps))
+    (let ((p (car ps)))
+      (xa-mod-shd-params (cdr ps) plex smap
+        (cons (if (and (pairp p) (xa-asm-proper-list-p p) (fx= (xa-list-len p) 3))
+                (list (nth 0 p) (nth 1 p) (xa-mod-shd-expr (nth 2 p) plex smap))
+                p)
+          acc)))))
+
+;; Shields leading `requires`/`ensures`/`decreases` contracts and body expressions.
+(def- xa-mod-shd-cbody (xs plex smap acc)
+  (if (and (pairp xs) (pairp (cdr xs)) (pairp (car xs)) (symbolp (car (car xs)))
+           (xa-asm-proper-list-p (car xs)))
+    (let ((cn (string-downcase (str (car (car xs))))))
+      (cond
+        ((or (equal cn "requires") (equal cn "decreases"))
+         (xa-mod-shd-cbody (cdr xs) plex smap
+           (cons (cons (car (car xs)) (xa-mod-shd-exprs (cdr (car xs)) plex smap nil)) acc)))
+        ((equal cn "ensures")
+         (let ((elex (xa-avl-put "result" t plex)))
+           (xa-mod-shd-cbody (cdr xs) plex smap
+             (cons (cons (car (car xs)) (xa-mod-shd-exprs (cdr (car xs)) elex smap nil))
+               acc))))
+        (t (xa-rev-prepend acc (xa-mod-shd-exprs xs plex smap nil)))))
+    (xa-rev-prepend acc (xa-mod-shd-exprs xs plex smap nil))))
+
+;; Shields refinements, contracts, and body of one module-owned `defun`/`defun-local`.
+(def- xa-mod-shd-defun (f stypes smap)
+  (if (or (null (pairp (cdr f))) (null (pairp (cdr (cdr f))))
+          (null (pairp (cdr (cdr (cdr f))))))
+    f
+    (let* ((hdr (nth 1 f))
+           (fntpset (if (pairp hdr)
+                      (xa-str-list-to-avl (nth 2 (xa-parse-fn-hdr hdr "Function error")) nil)
+                      nil))
+           (ps (nth 2 f))
+           (plex (xa-mod-shd-bind-list ps nil))
+           (nps (xa-mod-shd-params ps plex smap nil))
+           (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
+           (hasret (nth 0 sig))
+           (rawret (nth 1 sig))
+           (nret (if hasret
+                   (let ((rsp (xa-split-ret-refinement-tp rawret stypes t fntpset)))
+                     (if (null (cdr rsp))
+                       rawret
+                       (let ((rlex (xa-avl-put "result" t plex)))
+                         (list (car rsp) (xa-mod-shd-expr (cdr rsp) rlex smap)))))
+                   nil))
+           (nbody (xa-mod-shd-cbody (nth 4 sig) plex smap nil))
+           (withcap (if (nth 2 sig) (cons (nth 3 sig) nbody) nbody))
+           (nrest (if hasret (cons '-> (cons nret withcap)) withcap)))
+      (cons (car f) (cons hdr (cons nps nrest))))))
+
+;; Rewrites module-owned defs and `__xa_mod_top` forms in `forms` against `smap`.
+(def- xa-mod-shield-loop (forms instd smap ownmap stypes acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((f (car forms)) (rem (cdr forms)))
+      (cond
+        ((and (pairp f) (eq (car f) '__xa_std_begin))
+         (xa-mod-shield-loop rem t smap ownmap stypes (cons f acc)))
+        ((and (pairp f) (eq (car f) '__xa_std_end))
+         (xa-mod-shield-loop rem nil smap ownmap stypes (cons f acc)))
+        (instd (xa-mod-shield-loop rem t smap ownmap stypes (cons f acc)))
+        ((and (pairp f) (eq (car f) '__xa_mod_top) (pairp (cdr (cdr f))))
+         (let* ((inn (nth 2 f))
+                (ninn (cond
+                        ((and (pairp inn)
+                              (or (eq (car inn) 'defun) (eq (car inn) 'defun-local)))
+                         (xa-mod-shd-defun inn stypes smap))
+                        ((and (pairp inn) (symbolp (car inn))
+                              (xa-str-in (string-downcase (str (car inn)))
+                                "export" "extern-c" "export-c" "defvar"
+                                "__xa_struct_meta" "__xa_data_meta" "__xa_type_meta"
+                                "__xa_newtype_meta" "__xa_mod_priv_meta" "__xa_mod_own_meta"))
+                         inn)
+                        (t (xa-mod-shd-expr inn nil smap)))))
+           (xa-mod-shield-loop rem nil smap ownmap stypes
+             (cons (list '__xa_mod_top (nth 1 f) ninn) acc))))
+        ((and (pairp f) (or (eq (car f) 'defun) (eq (car f) 'defun-local)) (pairp (cdr f)))
+         (let* ((nm0 (xa-def-hdr-name (nth 1 f)))
+                (low (if (null nm0) "" (string-downcase (str nm0))))
+                (own (or (xa-mod-qual-name-p low)
+                         (and (not (null ownmap)) (xa-sb-has-p low ownmap)))))
+           (xa-mod-shield-loop rem nil smap ownmap stypes
+             (cons (if own (xa-mod-shd-defun f stypes smap) f) acc))))
+        (t (xa-mod-shield-loop rem nil smap ownmap stypes (cons f acc)))))))
+
+;; Fast-path module builtin-shadowing pass: no-op when no top-level def/extern shadows one.
+(def- xa-mod-shield-forms (forms mod)
+  (let* ((f0 (xa-cmod-xcmfuns mod))
+         (ext-s (if (null f0) nil (xa-mod-bi-shadow-funs (map-keys f0) nil)))
+         (pr (xa-mod-bi-shadow-forms forms nil ext-s nil))
+         (smap (car pr)))
+    (if (null smap)
+      forms
+      (let* ((tt (xa-cmod-typtbl mod)) (stypes (if (null tt) nil (car (cdr tt)))))
+        (xa-mod-shield-loop forms nil smap (cdr pr) stypes nil)))))
+
+;; Walks already-expanded top-level forms to register functions, exports, FFI declarations,
+;; and top-level expressions in `xa-cmod`.
+(def xa-scan-top-raw (forms mod) (xa-scan-top-raw-l (xa-mod-shield-forms forms mod) mod))
+
+;; Tail-recursive driver of `xa-scan-top-raw` registering each top-level form in `xa-cmod`.
+(def- xa-scan-top-raw-l (forms mod)
   (if (null forms)
     (let* ((v (cdr (cdr (cdr mod))))
            (ffi0 (xa-cmod-ffi mod))
-           (mod0 (xa-cmod-with-v mod (put (put (put v 1 (reverse (at v 1))) 4 (reverse (at v 4))) 16 (reverse (at v 16)))))
-           (mod1 (if (pairp ffi0) (xa-cmod-set-ffi mod0 (cons (reverse (car ffi0)) (reverse (cdr ffi0)))) mod0)))
+           (v1 (put (put (put v 1 (reverse (at v 1))) 4 (reverse (at v 4)))
+                 16 (reverse (at v 16))))
+           (mod0 (xa-cmod-with-v mod v1))
+           (mod1 (if (pairp ffi0)
+                   (xa-cmod-set-ffi mod0 (cons (reverse (car ffi0)) (reverse (cdr ffi0))))
+                   mod0)))
       (xa-scan-finish-pending-contracts mod1))
     (let ((rw (xa-scan-cb-rewrite-top (car forms))))
       (if (not (null (cdr rw)))
-        (xa-scan-top-raw (cons (car rw) (cdr forms)) (xa-scan-cb-note (cdr rw) mod))
+        (xa-scan-top-raw-l (cons (car rw) (cdr forms)) (xa-scan-cb-note (cdr rw) mod))
     (let* ((f (car forms)) (rem (cdr forms)))
       (cond
-        ((and (pairp f) (or (equal (car f) '__xa_struct_meta) (equal (car f) '__xa_type_meta) (equal (car f) '__xa_mod_priv_meta) (equal (car f) '__xa_std_begin) (equal (car f) '__xa_std_end) (equal (car f) '__xa_newtype_meta)))
-         (xa-scan-top-raw rem mod))
-        ((and (pairp f) (equal (car f) '__xa_data_meta)) (xa-scan-top-raw rem mod))
-        ((and (pairp f) (equal (car f) '__xa_mod_top)) (xa-scan-top-raw (cons (nth 2 f) rem) mod))
+        ((and (pairp f)
+              (or (equal (car f) '__xa_struct_meta) (equal (car f) '__xa_type_meta)
+                  (equal (car f) '__xa_mod_priv_meta) (equal (car f) '__xa_mod_own_meta)
+                  (equal (car f) '__xa_std_begin) (equal (car f) '__xa_std_end)
+                  (equal (car f) '__xa_newtype_meta)))
+         (xa-scan-top-raw-l rem mod))
+        ((and (pairp f) (equal (car f) '__xa_data_meta)) (xa-scan-top-raw-l rem mod))
+        ((and (pairp f) (equal (car f) '__xa_mod_top))
+         (xa-scan-top-raw-l (cons (nth 2 f) rem) mod))
         ((and (pairp f) (equal (car f) 'defun)) (xa-scan-defun f nil rem mod))
         ((and (pairp f) (equal (car f) 'defun-local)) (xa-scan-defun f t rem mod))
         ((and (pairp f) (equal (car f) 'export)) (xa-scan-export (cdr f) rem mod))
@@ -509,7 +824,7 @@
          (let* ((f1 (xa-ref-lower-asserts f (xa-cmod-contracts-p mod)))
                 (v (cdr (cdr (cdr mod))))
                 (mod2 (xa-cmod-with-v mod (put v 4 (cons f1 (at v 4))))))
-           (xa-scan-top-raw rem mod2)))))))))
+           (xa-scan-top-raw-l rem mod2)))))))))
 
 ;; Zero-allocation spine-walking step for `xa-scan-has-ffi-cb-p`, pushing only nested compound subforms.
 (def- xa-scan-ffi-cb-spine (e stk)
@@ -557,7 +872,8 @@
              (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) (cdr r)))))))
     ((or (eq (car f) 'extern-c) (eq (car f) 'export-c) (eq (car f) 'export)
          (eq (car f) '__xa_struct_meta) (eq (car f) '__xa_type_meta) (eq (car f) '__xa_data_meta) (eq (car f) '__xa_newtype_meta)
-         (eq (car f) '__xa_mod_priv_meta) (eq (car f) '__xa_std_begin) (eq (car f) '__xa_std_end))
+         (eq (car f) '__xa_mod_priv_meta) (eq (car f) '__xa_mod_own_meta)
+         (eq (car f) '__xa_std_begin) (eq (car f) '__xa_std_end))
      (cons f nil))
     ;; `xa-scan-top-raw` unwraps `__xa_mod_top`; its inner form is rewritten when scanned next.
     ((eq (car f) '__xa_mod_top) (cons f nil))
@@ -699,7 +1015,7 @@
       (xa-sb-put (cat " ?extern_c:" anm) t)
       (list ft)
       (xa-cmod-set-typtbl mod2)
-      (xa-scan-top-raw rem))))
+      (xa-scan-top-raw-l rem))))
 
 ;; Parses and registers a top-level `(export-c ...)` declaration in `xa-cmod`'s FFI list and export roots.
 (def- xa-scan-export-c (f rem mod)
@@ -711,7 +1027,7 @@
          (mod1 (xa-cmod-set-ffi mod (cons exts0 (cons decl exps0))))
          (v (cdr (cdr (cdr mod1))))
          (mod2 (xa-cmod-with-v mod1 (put v 16 (cons afn (at v 16))))))
-    (xa-scan-top-raw rem mod2)))
+    (xa-scan-top-raw-l rem mod2)))
 
 ;; Maps each ADT variant's integer discriminant tag under `"datatag:<tag>"` in `stypes` for type inference.
 (def- xa-scan-data-put-tags (vmeta tkey st)
@@ -723,7 +1039,7 @@
 ;; Appends symbols from an `(export ...)` form into `xa-cmod`'s export list (slot 16).
 (def- xa-scan-export (syms rem mod)
   (if (null syms)
-    (xa-scan-top-raw rem mod)
+    (xa-scan-top-raw-l rem mod)
     (let* ((sname (str (car syms)))
            (v (cdr (cdr (cdr mod))))
            (mod2 (xa-cmod-with-v mod (put v 16 (cons sname (at v 16))))))
@@ -1124,7 +1440,8 @@
              (rec (list fid arity params body))
              (v2 (cdr (cdr (cdr mod2))))
              (nfuns (xa-sb-put fname rec (at v2 0))))
-        (->> 1 (at v2) (cons fname) (put (put v2 0 nfuns) 1) (xa-cmod-with-v mod2) (xa-scan-top-raw rem))))))
+        (->> 1 (at v2) (cons fname) (put (put v2 0 nfuns) 1)
+          (xa-cmod-with-v mod2) (xa-scan-top-raw-l rem))))))
 
 ;; Updates the module's local-function visibility table (`xcmlocals`) for `defun` vs `defun-local`.
 (def- xa-scan-defun-locflag (fname isloc locs) (if isloc (xa-sb-put fname t locs) (xa-sb-put fname nil locs)))
@@ -1132,7 +1449,8 @@
 ;; Updates an already-registered function's arity, params, and body in place while preserving its assigned function id.
 (def- xa-scan-defun-update (fname oldrec arity params body rem mod)
   (let* ((fid (car oldrec)) (rec (list fid arity params body)) (v (cdr (cdr (cdr mod)))))
-    (->> 0 (at v) (xa-sb-put fname rec) (put v 0) (xa-cmod-with-v mod) (xa-scan-top-raw rem))))
+    (->> 0 (at v) (xa-sb-put fname rec) (put v 0)
+      (xa-cmod-with-v mod) (xa-scan-top-raw-l rem))))
 
 ;; Rejects `defvar` during top-level scanning because Alien enforces strict purity.
 (def- xa-scan-defvar (f rem mod) (error "Pure error: Alien is strictly pure; defvar is not supported"))

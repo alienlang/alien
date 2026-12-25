@@ -647,7 +647,7 @@
                  (xa-gtyp-chk-loop rem state dyn)
                  (xa-gtyp-chk-loop rem state (xa-gtyp-chk-ret expr env exp state dyn))))
               (lambda (xa-gtyp-chk-lambda-arm args expr env exp rem state dyn))
-              (vec (xa-gtyp-chk-vec-arm args expr env exp rem state dyn))
+              (vec (xa-gtyp-chk-vec-arm args expr env exp rem state dyn nil))
               (list
                (if (and (null exp) (null (vec-ref state 8)) (null (vec-ref state 10))
                         (null (xa-avl-get "list" (car env)))
@@ -749,27 +749,26 @@
 
 ;; `chk-loop` `vec` arm: under an unrestricted `vec` builtin, queues each element unconstrained in untyped positions
 ;; and against each slot of a `(tuple ...)` expectation, tail-calling `xa-gtyp-chk-loop`.
-(def- xa-gtyp-chk-vec-arm (args expr env exp rem state dyn)
-  (cond
-    ((and (null exp) (null (vec-ref state 8)) (null (vec-ref state 10))
-          (null (xa-avl-get "vec" (car env)))
-          (null (xa-sb-get "vec" (vec-ref state 1))))
-     (xa-gtyp-chk-loop (xa-gtyp-chk-push-any-list args env rem) state dyn))
-    ((and (not (null exp))
-          (null (xa-avl-get "vec" (car env)))
-          (null (xa-sb-get "vec" (vec-ref state 1)))
-          (let ((dexp (xa-gtyp-unwrap-opt exp (car dyn))))
-            (and (xa-gtyp-tag-p dexp "g") (equal (nth 1 dexp) "tuple"))))
-     (let* ((dexp (xa-gtyp-unwrap-opt exp (car dyn))) (es (nth 2 dexp)))
-       (if (equal (xa-list-len args) (xa-list-len es))
-         (xa-gtyp-chk-loop (xa-gtyp-chk-push-tuple-elems args es env rem) state dyn)
-         (error
-           (cat "Type error in "
-             (cat (vec-ref state 0)
-               (cat ": return expected "
-                 (cat (xa-gtyp-fmt-eval dexp (car dyn) nil)
-                   (cat ", got " (cat (str (xa-list-len args)) "-element vec"))))))))))
-    (t (xa-gtyp-chk-loop rem state (xa-gtyp-chk-ret expr env exp state dyn)))))
+(def- xa-gtyp-chk-vec-arm (args expr env exp rem state dyn alias-p)
+  (let ((unshad (or alias-p
+                    (and (null (xa-avl-get "vec" (car env)))
+                         (null (xa-sb-get "vec" (vec-ref state 1)))))))
+    (cond
+      ((and unshad (null exp) (null (vec-ref state 8)) (null (vec-ref state 10)))
+       (xa-gtyp-chk-loop (xa-gtyp-chk-push-any-list args env rem) state dyn))
+      ((and unshad (not (null exp))
+            (let ((dexp (xa-gtyp-unwrap-opt exp (car dyn))))
+              (and (xa-gtyp-tag-p dexp "g") (equal (nth 1 dexp) "tuple"))))
+       (let* ((dexp (xa-gtyp-unwrap-opt exp (car dyn))) (es (nth 2 dexp)))
+         (if (equal (xa-list-len args) (xa-list-len es))
+           (xa-gtyp-chk-loop (xa-gtyp-chk-push-tuple-elems args es env rem) state dyn)
+           (error
+             (cat "Type error in "
+               (cat (vec-ref state 0)
+                 (cat ": return expected "
+                   (cat (xa-gtyp-fmt-eval dexp (car dyn) nil)
+                     (cat ", got " (cat (str (xa-list-len args)) "-element vec"))))))))))
+      (t (xa-gtyp-chk-loop rem state (xa-gtyp-chk-ret expr env exp state dyn))))))
 
 ;; `chk-loop` `if` arm: evaluates the test to update `dyn`, then tail-calls `xa-gtyp-chk-loop` with live branches queued.
 (def- xa-gtyp-chk-if-arm (args env exp rem state dyn)
@@ -802,6 +801,8 @@
          (if (and (null exp) (null (vec-ref state 8)))
            (xa-gtyp-chk-loop rem state dyn)
            (xa-gtyp-chk-loop rem state (xa-gtyp-chk-ret expr env exp state dyn))))
+        ((equal hn "__xa_b_vec")
+         (xa-gtyp-chk-vec-arm args expr env exp rem state dyn t))
         ((or (equal hn "__xa_contract_fail") (equal hn "__xa_b_error"))
          (xa-gtyp-chk-loop rem state (cdr (xa-gtyp-eval expr env nil state dyn))))
         ((equal hn "__xa_uniq")

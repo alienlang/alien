@@ -1540,6 +1540,9 @@
           (cond
             ((equal hn "__xa_mod_priv_meta")
              (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p acc))
+            ((equal hn "__xa_mod_own_meta")
+             (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p
+               (cons f acc)))
             ((equal hn "__xa_type_meta")
              (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p (cons f acc)))
             ((equal hn "__xa_mod_top")
@@ -1547,7 +1550,8 @@
                     (inner (nth 2 f))
                     (_ns (xa-mod-chk-mtop-inner-def inner))
                     (_ok (xa-mod-chk-priv-loop-ex (list inner) privmap ownmod chk-types-p)))
-               (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p (cons inner acc))))
+               (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p
+                 (cons (if chk-types-p inner f) acc))))
             ((or (equal hn "defun") (equal hn "defun-local") (equal hn "def") (equal hn "def-"))
              (let ((fn0 (if (pairp (cdr f)) (xa-def-hdr-name (nth 1 f)) nil)))
                (if (and (not (null fn0)) (pairp (cdr (cdr f))))

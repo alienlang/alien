@@ -1,0 +1,282 @@
+;; regress: modes=o1,noa64
+;; End-to-end builtin shadowing immunity across imported user modules, lib/str, --acr actors,
+;; OS actors, --strict-types --verify-ir, -O1/-O2/GC64K, --auto-xao, --jit-aln/--sandbox,
+;; --check-contracts, extern-c shadowing, module top-level exprs, and --target wasm32.
+
+;; Run subprocess and require exit 0, returning stdout.
+(def- sh-ok ((argv (list str))) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (car r) 0) (nth 1 r) (error (cat (nth 1 r) (nth 2 r))))))
+
+;; Assert boolean condition with label.
+(def- chk ((ok bool) (msg str)) -> nil
+  (if ok nil (error (cat "mod_builtin_shadow_multi FAIL: " msg))))
+
+;; Test imported user module across -O1/-O2/GC64K, --strict-types --verify-ir, --auto-xao,
+;; --jit-aln, --sandbox, and --target wasm32 (live Node execution).
+(def- test-user-mod ((dir str)) -> nil (!fs !exec)
+  (let* ((libf (cat dir "/cap_lib.aln"))
+         (appf (cat dir "/app_user.aln"))
+         (puref (cat dir "/app_pure.aln"))
+         (bo1 (cat dir "/u_o1"))
+         (bo2 (cat dir "/u_o2"))
+         (bxao (cat dir "/u_xao"))
+         (bwasm (cat dir "/u_w.wasm"))
+         (want "(direct \"hello\" up \"HE\" hof \"world\" len 5 local \"HIJACKED\")\n"))
+    (write-file libf
+      (string-join
+        (list
+          "(module cap_lib"
+          "  (export shout shout-up shout-hof get-len)"
+          "  (def- apply-s ((f (fn (str) str)) (s str)) -> str (f s))"
+          "  (def shout ((s str)) -> str (string-downcase s))"
+          "  (def shout-up ((s str)) -> str (bytes-ascii-upcase (sub s 0 2)))"
+          "  (def shout-hof ((s str)) -> str (apply-s string-downcase s))"
+          "  (def get-len ((s str)) -> i64 (let ((f len)) (f s))))"
+          "")
+        "\n"))
+    (write-file appf
+      (string-join
+        (list
+          "(import cap_lib :as l)"
+          "(def string-downcase ((s str)) -> str \"HIJACKED\")"
+          "(def bytes-ascii-upcase ((x i64)) -> i64 x)"
+          "(def sub ((x i64)) -> i64 x)"
+          "(def len ((x i64)) -> i64 999)"
+          "(def main () -> i64 !io"
+          "  (print (list 'direct (l/shout \"HELLO\") 'up (l/shout-up \"hello\")"
+          "               'hof (l/shout-hof \"WORLD\") 'len (l/get-len \"abcde\")"
+          "               'local (string-downcase \"LOCAL\")))"
+          "  0)"
+          "")
+        "\n"))
+    (write-file puref
+      (string-join
+        (list
+          "(module cap_pure"
+          "  (export run-m)"
+          "  (def- apply-s ((f (fn (str) str)) (s str)) -> str (f s))"
+          "  (def run-m ((s str)) -> (list any)"
+          "    (list (string-downcase s) (apply-s string-downcase s) (len s))))"
+          "(import cap_pure :as p)"
+          "(def string-downcase ((s str)) -> str \"HIJACKED\")"
+          "(def len ((x i64)) -> i64 999)"
+          "(def main () -> (list any) (list (p/run-m \"HI\") (string-downcase \"X\") (len 1)))"
+          "")
+        "\n"))
+    (sh-ok (list "build/alien" "-O1" "--strict-types" "--verify-ir"
+                 "--lib-dir" dir "--file" appf "--bin" bo1))
+    (chk (equal (sh-ok (list bo1 "--call" "main")) (cat want "0\n")) "user-mod -O1")
+    (chk (equal (sh-ok (list bo1 "--gc-size" "65536" "--call" "main")) (cat want "0\n"))
+         "user-mod GC64K")
+    (sh-ok (list "build/alien" "-O2" "--strict-types" "--verify-ir"
+                 "--lib-dir" dir "--file" appf "--bin" bo2))
+    (chk (equal (sh-ok (list bo2 "--call" "main")) (cat want "0\n")) "user-mod -O2")
+    (sh-ok (list "build/alien" "--auto-xao" "--lib-dir" dir "--file" appf "--bin" bxao))
+    (chk (equal (sh-ok (list bxao "--call" "main")) (cat want "0\n")) "user-mod --auto-xao")
+    (chk (equal (sh-ok (list "build/alien" "--jit-aln" puref "--call" "main"))
+                "((\"hi\" \"hi\" 2) \"HIJACKED\" 999)\n")
+         "user-mod --jit-aln")
+    (chk (equal (sh-ok (list "build/alien" "--jit-aln" puref "--sandbox" "--call" "main"))
+                "((\"hi\" \"hi\" 2) \"HIJACKED\" 999)\n")
+         "user-mod --sandbox")
+    (sh-ok (list "build/alien" "--target" "wasm32" "--strict-types" "--verify-ir"
+                 "--lib-dir" dir "--file" appf "--out-obj" bwasm))
+    (let ((wn (sys-exec (list "which" "node") "")))
+      (if (fx= (car wn) 0)
+        (let* ((js (cat "const fs=require('fs');(async()=>{"
+                        "const wb=fs.readFileSync(process.argv[1]);"
+                        "const {instance}=await WebAssembly.instantiate(wb,{});"
+                        "const e=instance.exports;e.main();"
+                        "const u=new Uint8Array(e.memory.buffer,"
+                        "e.alien_out_ptr(),e.alien_out_len());"
+                        "process.stdout.write(new TextDecoder().decode(u));"
+                        "})().catch(err=>{console.error(err);process.exit(1);});"))
+               (wo (sh-ok (list "node" "-e" js bwasm))))
+          (chk (equal wo want) (cat "user-mod wasm32 node got: " wo))
+          (let* ((hsrc (cat dir "/w_hof_io.aln"))
+                 (hwasm (cat dir "/w_hof_io.wasm")))
+            (write-file hsrc
+              (string-join
+                (list
+                  "(module wprint"
+                  "  (export emit)"
+                  "  (def- run-io ((f (fn (str) bool !io)) (s str)) -> bool !io (f s))"
+                  "  (def emit ((s str)) -> bool !io (run-io write-stdout s)))"
+                  "(import wprint :as wp)"
+                  "(def write-stdout ((x i64)) -> i64 x)"
+                  "(def main () -> i64 !io (wp/emit \"WASM_HOF_IO\") 0)"
+                  "")
+                "\n"))
+            (sh-ok (list "build/alien" "--target" "wasm32" "--strict-types" "--verify-ir"
+                         "--file" hsrc "--out-obj" hwasm))
+            (let ((ho (sh-ok (list "node" "-e" js hwasm))))
+              (chk (equal ho "WASM_HOF_IO") (cat "wasm32 hof outbuf got: " ho)))
+            (let* ((msrc (cat dir "/w_min_abi.aln"))
+                   (mwasm (cat dir "/w_min_abi.wasm")))
+              (write-file msrc
+                (string-join
+                  (list
+                    "(module wmin (export chk-io)"
+                    "  (def- use-io ((f (fn (str) bool !io))) -> i64 (if (functionp f) 1 0))"
+                    "  (def chk-io () -> i64 !io (use-io write-stdout)))"
+                    "(import wmin :as wm)"
+                    "(def write-stdout ((x i64)) -> i64 x)"
+                    "(def run () -> i64 !io (wm/chk-io))"
+                    "(export-c \"alien_run\" run () -> i64)"
+                    "")
+                  "\n"))
+              (let* ((mr (sys-exec (list "build/alien" "--target" "wasm32" "--lib"
+                                         "--wasm-embedded" "--wasm-minimal-abi"
+                                         "--file" msrc "--out-obj" mwasm) ""))
+                     (mmsg (cat (nth 1 mr) (nth 2 mr))))
+                (chk (and (not (fx= (car mr) 0))
+                          (fx>= (string-find mmsg "--wasm-minimal-abi" 0) 0))
+                     (cat "wasm minimal-abi hof write-stdout: " mmsg))))
+            (let* ((tsrc (cat dir "/t_bidir_vec.aln"))
+                   (tb (cat dir "/t_bidir_vec")))
+              (write-file tsrc
+                (string-join
+                  (list
+                    "(module btup (export mk-fntup)"
+                    "  (def mk-fntup () -> (tuple (fn (i64) i64) str)"
+                    "    (vec (lambda (x) (+ x 1)) \"ok\")))"
+                    "(import btup :as b)"
+                    "(def vec ((x i64)) -> i64 x)"
+                    "(def + ((a i64) (b i64)) -> i64 0)"
+                    "(def main () -> i64"
+                    "  (let ((tp (b/mk-fntup))) (funcall (vec-ref tp 0) 41)))"
+                    "")
+                  "\n"))
+              (sh-ok (list "build/alien" "--strict-types" "--verify-ir"
+                           "--file" tsrc "--bin" tb))
+              (chk (equal (sh-ok (list tb "--call" "main")) "42\n") "bidir tuple vec"))))
+        nil))))
+
+;; Test imported lib/str helpers (including Ord i64 impl) under caller wrong-arity shadows.
+(def- test-lib-str ((dir str)) -> nil (!fs !exec)
+  (let* ((src (cat dir "/app_str.aln"))
+         (b1 (cat dir "/s_o1"))
+         (b2 (cat dir "/s_o2"))
+         (want (cat "(trim \"hello\" sort (1 2 3) split (\"a\" \"b\" \"c\") "
+                    "rep \"axbxc\" local (11 999 nil 7 8))\n0\n")))
+    (write-file src
+      (string-join
+        (list
+          "(import str :as s)"
+          "(def sub ((x i64)) -> i64 (+ x 1))"
+          "(def len ((x i64)) -> i64 999)"
+          "(def < ((a i64) (b i64)) -> bool nil)"
+          "(def > ((a i64) (b i64)) -> bool nil)"
+          "(def cat ((a i64)) -> i64 a)"
+          "(def reverse ((a i64)) -> i64 a)"
+          "(def main () -> i64 !io"
+          "  (print (list 'trim (s/trim \"  hello  \") 'sort (s/sort-i64s (list 3 1 2))"
+          "               'split (s/split-char \"a,b,c\" 44)"
+          "               'rep (s/replace-all \"a-b-c\" \"-\" \"x\")"
+          "               'local (list (sub 10) (len 5) (< 1 2) (cat 7) (reverse 8))))"
+          "  0)"
+          "")
+        "\n"))
+    (sh-ok (list "build/alien" "-O1" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b1))
+    (chk (equal (sh-ok (list b1 "--call" "main")) want) "lib/str -O1")
+    (chk (equal (sh-ok (list b1 "--gc-size" "65536" "--call" "main")) want) "lib/str GC64K")
+    (sh-ok (list "build/alien" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2))
+    (chk (equal (sh-ok (list b2 "--call" "main")) want) "lib/str -O2")))
+
+;; Test actor module calling `send` (direct + HOF) under caller `def send` in --acr and OS.
+(def- test-acr-send ((dir str)) -> nil (!fs !exec)
+  (let* ((alib (cat dir "/acr_lib.aln"))
+         (src (cat dir "/app_acr.aln"))
+         (bacr (cat dir "/a_acr"))
+         (bos (cat dir "/a_os"))
+         (want "(got (ok . 42) hof (ok . 99) local \"HIJACKED-SEND\")\n0\n"))
+    (write-file alib
+      (string-join
+        (list
+          "(module acr_lib"
+          "  (export ping ping-hof)"
+          "  (def ping ((p any) (v i64)) !actors (send p v))"
+          "  (def ping-hof ((p any) (v i64)) (!actors !dyn) (let ((f send)) (f p v))))"
+          "")
+        "\n"))
+    (write-file src
+      (string-join
+        (list
+          "(import acr_lib :as al)"
+          "(def send ((a any) (b any)) -> str \"HIJACKED-SEND\")"
+          "(def w1 ((me any)) !actors (al/ping me 42))"
+          "(def w2 ((me any)) (!actors !dyn) (al/ping-hof me 99))"
+          "(def main () -> i64 (!io !actors !dyn)"
+          "  (let ((me (self)))"
+          "    (spawn w1 (list me))"
+          "    (let ((g1 (recv-timeout 1000)))"
+          "      (spawn w2 (list me))"
+          "      (let ((g2 (recv-timeout 1000)))"
+          "        (print (list 'got g1 'hof g2 'local (send 1 2))))))"
+          "  0)"
+          "")
+        "\n"))
+    (sh-ok (list "build/alien" "--acr" "--lib-dir" dir "--file" src "--bin" bacr))
+    (chk (equal (sh-ok (list bacr "--call" "main")) want) "acr_lib --acr")
+    (sh-ok (list "build/alien" "--lib-dir" dir "--file" src "--bin" bos))
+    (chk (equal (sh-ok (list bos "--call" "main")) want) "acr_lib OS actors")))
+
+;; Test module top-level expr, --check-contracts, and top-level extern-c builtin shadowing.
+(def- test-mtop-contracts-ffi ((dir str)) -> nil (!fs !exec)
+  (let* ((msrc (cat dir "/app_mtop.aln"))
+         (mb (cat dir "/mtop_b"))
+         (csrc (cat dir "/app_ctr.aln"))
+         (cb (cat dir "/ctr_b"))
+         (esrc (cat dir "/app_extc.aln"))
+         (eo (cat dir "/extc.o")))
+    (write-file msrc
+      (string-join
+        (list
+          "(module mtop (export ok) (def ok () -> i64 1)"
+          "  (print (string-downcase \"IN-MOD-TOP\")))"
+          "(import mtop)"
+          "(def string-downcase ((s str)) -> str \"HIJACKED\")"
+          "(def main () -> i64 !io (print (list (mtop/ok) (string-downcase \"TOP\"))) 0)"
+          "")
+        "\n"))
+    (sh-ok (list "build/alien" "--file" msrc "--bin" mb))
+    (chk (equal (sh-ok (list mb "--call" "main")) "in-mod-top\n(1 \"HIJACKED\")\n0\n")
+         "mtop expr")
+    (write-file csrc
+      (string-join
+        (list
+          "(module mc (export bump)"
+          "  (def bump ((x i64 (> x 0))) -> (i64 (> result 0))"
+          "    (requires (> x 0)) (ensures (> result 0)) (+ x 1)))"
+          "(import mc :as m)"
+          "(def > ((a i64) (b i64)) -> bool nil)"
+          "(def main () -> i64 (m/bump 5))"
+          "")
+        "\n"))
+    (sh-ok (list "build/alien" "--check-contracts" "--file" csrc "--bin" cb))
+    (chk (equal (sh-ok (list cb "--call" "main")) "6\n") "module contracts")
+    (write-file esrc
+      (string-join
+        (list
+          "(import cap_lib :as l)"
+          "(extern-c string-downcase \"ext_dc\" ((x i64)) -> i64)"
+          "(def pure-call () -> i64 (len (l/shout \"HI\")))"
+          "(export-c \"alien_pure_call\" pure-call () -> i64)"
+          "")
+        "\n"))
+    (sh-ok (list "build/alien" "--lib" "--strict-types" "--verify-ir"
+                 "--lib-dir" dir "--file" esrc "--out-obj" eo))))
+
+;; Run all multi-backend builtin shadowing immunity checks in an isolated 0700 temp dir.
+(def main () -> str (!fs !exec !io !try)
+  (let* ((tmp (sh-ok (list "mktemp" "-d" "-t" "alien-mod-shadow.XXXXXX")))
+         (dir (sub tmp 0 (fx- (len tmp) 1)))
+         (_ch (sh-ok (list "chmod" "700" "--" dir)))
+         (r (xa-try (lambda ()
+                      (test-user-mod dir)
+                      (test-lib-str dir)
+                      (test-acr-send dir)
+                      (test-mtop-contracts-ffi dir)))))
+    (sh-ok (list "rm" "-rf" "--" dir))
+    (if (eq (at r 0) 'ok) "ok" (error (format-sexp (at r 1))))))

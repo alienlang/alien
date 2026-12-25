@@ -1,0 +1,1 @@
+("hello:HE" ("world" 5 60) (11 6 9 9 10) ((string-downcase len sub) 3) ((string-downcase len sub) 10) "pre:hello" ("ok" 42) ((1 "two") 2 "three" 9 "ok" (string-downcase "qq")) 7 "mac" (3 21 9.0) 42 -1 "LOCAL:HI" -777 "HIJACKED-DC" 999 -777 -1 -2 -3 t)

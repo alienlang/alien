@@ -1570,15 +1570,23 @@
             acc))
         (xa-tr-auth-mod-loop (cdr forms) names owners done (cons f acc))))))
 
+;; Collects lowercase helper names from trait impl owner pairs for `__xa_mod_own_meta`.
+(def- xa-tr-own-names (owners acc)
+  (if (null owners) acc (xa-tr-own-names (cdr owners) (cons (car (car owners)) acc))))
+
 ;; Module flattening authorizes every `mod/name` definition it emits, and the enforcement pass rejects any other
 ;; one as forged. A constrained generic declared inside a `(module ...)` is specialized under its qualified
 ;; name, so the generated names are authorized here, keeping each owned by its module for privacy; the impl
 ;; helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner, and `extra`
 ;; carries the same record for the helpers a module's parameterized impl was monomorphized into.
 (def- xa-tr-auth-mod (forms ctx extra)
-  (let ((names (xa-tr-gen-qual-names forms nil))
-        (owners (xa-append-fast (xa-tr-own-ks (xa-avl-keys-stk (list ctx) nil) ctx nil) extra)))
-    (if (and (null names) (null owners)) forms (xa-tr-auth-mod-loop forms names owners nil nil))))
+  (let* ((names (xa-tr-gen-qual-names forms nil))
+         (ks (xa-avl-keys-stk (list ctx) nil))
+         (owners (xa-append-fast (xa-tr-own-ks ks ctx nil) extra))
+         (f1 (if (and (null names) (null owners))
+               forms
+               (xa-tr-auth-mod-loop forms names owners nil nil))))
+    (if (null owners) f1 (cons (cons '__xa_mod_own_meta (xa-tr-own-names owners nil)) f1))))
 
 ;; The owning module of every specialization Pass B built from a module's parameterized impl, read back from
 ;; the `so:` keys of the worklist state. Such a helper is named only when its instance is queued, so its owner

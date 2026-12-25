@@ -184,14 +184,19 @@
       (r16-check (fx= (len (r16-entries ns1 "mod_" nil)) 1) "non-conflicting caller defs missed Tier 1 mod_")
       (r16-check (null (r16-entries ns1 "prog_" nil)) "non-conflicting caller needed Tier 2 prog_"))
     (r16-check-all-modes cache xao c-hit "prec_hit" dir "8\n")
-    (r16-check-all-modes cache xao c-hlp "prec_hlp" dir "1999\n")
+    (r16-check-all-modes cache xao c-hlp "prec_hlp" dir "7\n")
     (r16-check-all-modes cache xao c-typ "prec_typ" dir "7\n")
+    (let* ((cmac (cat dir "/prec_mac_shadow.aln")))
+      (write-file cmac
+        (cat "(import prec_lib :as pl)\n(defmacro len (x) 999)\n"
+             "(def main () -> i64 (pl/compute))\n"))
+      (r16-check-all-modes cache xao cmac "prec_mac" dir "1999\n"))
     (let* ((mw2 (cat dir "/prec_mw2.aln"))
            (cmw2 (cat dir "/prec_cmw2.aln"))
            (cmw2-c (cat dir "/cache_mw2")))
       (write-file mw2 "(module prec_mw2 (export f) (defmacro m0 () (quote (len \"hello\"))) (def- h () (m0)) (defmacro m1 () (h)) (def f () -> i64 (m1)))\n")
       (write-file cmw2 "(import prec_mw2)\n(def len (x) 655)\n(def main () -> i64 (prec_mw2/f))\n")
-      (r16-check-all-modes cmw2-c xao cmw2 "prec_mw2" dir "655\n"))
+      (r16-check-all-modes cmw2-c xao cmw2 "prec_mw2" dir "5\n"))
     (let* ((em0 (cat dir "/exp_mw_u0.aln"))
            (em1 (cat dir "/exp_mw_u1.aln"))
            (em2 (cat dir "/exp_mw_u2.aln"))
@@ -240,6 +245,12 @@
     (r16-xao-man-parity cache dir "sib_priv_macro"
       (list m0 "(module mm (export run) (def- h () (m0)) (defmacro m1 () (h)) (def run () -> i64 (m1)))\n" len655
             "(import mm)\n(def main () -> i64 (mm/run))\n")
+      "5\n")
+    (r16-xao-man-parity cache dir "sib_priv_macro_ext"
+      (list "(defmacro m0 () (quote (ext-h \"hello\")))\n"
+            (cat "(module mm (export run) (def- h () (m0)) "
+                 "(defmacro m1 () (h)) (def run () -> i64 (m1)))\n")
+            "(def ext-h (x) 655)\n" "(import mm)\n(def main () -> i64 (mm/run))\n")
       "655\n")
     (r16-xao-man-parity cache dir "sib_own_helper"
       (list "(def helper () 655)\n(defmacro m0 () (quote (helper)))\n" "(def- h () (m0))\n(defmacro m1 () (h))\n" main1)

@@ -1138,6 +1138,7 @@
     (let ((hs (string-downcase (str (car e)))))
       (cond
         ((or (equal hs "list") (equal hs "vec")) (xa-gtyp-builtin-head-p hs env state))
+        ((or (equal hs "__xa_b_list") (equal hs "__xa_b_vec")) t)
         ((equal hs "quote") (and (pairp (cdr e)) (pairp (nth 1 e)) (xa-asm-proper-list-p (nth 1 e))))
         ((equal hs "__xa_vec_lit") t)
         (t nil)))))
