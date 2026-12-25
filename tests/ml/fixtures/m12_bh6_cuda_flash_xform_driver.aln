@@ -1387,6 +1387,15 @@
 ;; Blackwell 21a810f286 guards and R709 C11 safety cases
 ;; ---------------------------------------------------------------------------
 
+;; The first n (<= 5) recorded tensor-map encodes in call order, each slot * 10^6 + dtype * 10^4 + swizzle * 100 + l2_promo.
+(def- tmap-encodes ((st int) (i i64) (n i64)) -> (list any) !ffi
+  (if (fx>= i n) nil (cons (b-get st (fx+ 23 i)) (tmap-encodes st (fx+ i 1) n))))
+
+;; Runs one rt_fa4_encode_tmaps batch and checks its result and the exact encode sequence.
+(def- tmap-batch! ((st int) (args (list any)) (ok i64) (want (list any)) (what str)) -> bool (!io !ffi)
+  (b-set st 11 0)
+  (ck! (and (fx= (call! st 13 args) ok) (fx= (b-get st 11) (len want)) (equal (tmap-encodes st 0 (len want)) want)) what))
+
 ;; FA4 nwork overflow / wraparound and TMA b_stride wraparound, NULL output and zero box guards.
 (def- fa4-math! ((st int)) -> bool (!io !ffi)
   (ck! (fx= (call! st 10 (list 1369877 841925761 8192 512)) 0) "nwork 512 overflow")
@@ -1405,10 +1414,17 @@
   (ck! (fx= (b-get st 11) 1) "one encode")
   (call! st 12 (list 152))
   (b-set st 11 0)
-  (ck! (fx= (call! st 13 (list 256 1 1073741824 67108864 1)) 0) "bf16 tmap wrap")
+  (ck! (fx= (call! st 13 (list 0 3 256 1 1073741824 67108864 1)) 0) "bf16 tmap batch wrap")
+  (ck! (fx= (call! st 13 (list 1 3 256 65536 65536 128 0)) 0) "fp8 tmap batch overflow")
   (ck! (fx= (call! st 14 (list 256 1 536870912 67108864 1)) 0) "f32 dq tmap wrap")
-  (ck! (fx= (call! st 15 (list 256 65536 65536 128)) 0) "fp8 tmap overflow")
-  (ck! (fx= (b-get st 11) 0) "no encode on refused helper tmaps"))
+  (ck! (fx= (call! st 14 (list 256 2 8 512 1)) 1) "valid f32 dq tmap")
+  (ck! (fx= (b-get st 11) 0) "no encode on refused tmap batches")
+  ;; dtype 9 is BF16, 0 is FP8 bytes and 7 is the f32 dQ; swizzle 3 is 128B and 2 is 64B (CG2 FP8 V).
+  (tmap-batch! st (list 2 4 256 1 65536 32768 1) 0 (list 90302 1090302 2090302 3090302) "bwd batch refuses only f32 dq")
+  (tmap-batch! st (list 0 3 256 2 8 512 1) 1 (list 90302 1090302 2090302) "bf16 fwd batch")
+  (tmap-batch! st (list 1 3 256 2 8 512 0) 1 (list 302 1000302 2000302) "fp8 fwd batch")
+  (tmap-batch! st (list 1 1 256 2 8 512 0) 1 (list 302 1000302 2000202) "fp8 cg2 fwd batch")
+  (tmap-batch! st (list 2 4 256 2 8 512 1) 1 (list 90302 1090302 2090302 3090302 4070300) "bf16 bwd batch"))
 
 ;; rt_fa4_cg2_enabled rejects non-positive nwork_clusters even with ALIEN_ML_FA4_CG2=1 (environment restored).
 (def- fa4-cg2-env! ((st int)) -> bool (!io !ffi)
@@ -1506,13 +1522,20 @@
 
 ;; R709 1-2: flash capture slots beyond RT_FLASH_NSLOTS, and ANN reserve / min-queue / visited bounds.
 (def- r709-slots-ann! ((st int)) -> bool (!io !ffi)
-  (let ((p (c-calloc 24 8)) (big 9223372036854775807) (mx (fx+ (b-get st 56) 1)))
+  (let ((p (c-calloc 48 8)) (big 9223372036854775807) (mx (fx+ (b-get st 56) 1)))
     (put-u64s! p 0 (many-handles 0))
     (cg-begin! st)
     (ck! (fx= (call! st 27 (list p 24)) 1) "capture 24 handles")
     (ck! (fx= (call! st 27 (list p 0)) 1) "capture 0 handles")
     (ck! (fx= (call! st 27 (list p -1)) 1) "capture -1 handles")
-    (ck! (fx= (b-get st 41) 20) "20 unique flash handles")
+    ;; Capture appends every nonzero handle in O(count); duplicates go away in the amortized compaction of a later call.
+    (ck! (fx= (b-get st 41) 22) "22 nonzero flash handles appended")
+    (ck! (and (fx= (call! st 27 (list p 24)) 1) (fx= (b-get st 41) 42) (fx= (b-get st 69) 20))
+         "recapture compacts to 20 unique handles, then appends 22")
+    (ck! (and (fx= (call! st 27 (list p 24)) 1) (fx= (b-get st 41) 42) (fx= (b-get st 69) 20)) "repeated capture stays bounded")
+    ;; 24 zero handles force a compaction and append nothing, so the sorted prefix must be the whole table.
+    (ck! (and (fx= (call! st 27 (list (fx+ p 192) 24)) 1) (fx= (b-get st 41) 20) (fx= (b-get st 69) (b-get st 41)))
+         "flash_sorted_n == n_flash_handles after compaction")
     (let ((id (cg-end st)))
       (ck! (fx> id 0) "capture end")
       (ck! (fx= (call! st 4 (list id)) 1) "discard"))

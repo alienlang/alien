@@ -12,10 +12,10 @@ _Static_assert(sizeof(CUdeviceptr) == 8 && sizeof(size_t) == 8 && sizeof(float) 
 typedef CUresult (*LaunchFn)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **, void **);
 typedef int (*PayFn)(RtState *, const char *, char **, int, char *, size_t, char *, char *, size_t);
 static char code[64], message[256], pay[128];
-static int64_t g[32]; /* 0 launches, 1 fail_on, 2..7 grid min/max, 22 bad block, rest telemetry */
+static int64_t g[32]; /* 0 launches, 1 fail_on, 2..7 grid min/max, 22 bad block, 23..27 tmap encodes, rest telemetry */
 static LaunchFn launch_saved;
 static RtFlxState fx; static struct RtCublasLt lt, dl; static RtLtEntry ent; static RtFlashFa4State fs;
-static RtFlashB128State bs; static RtAnnIndex ix; static RtAnnList lst; static RtFa4TensorMap tm;
+static RtFlashB128State bs; static RtAnnIndex ix; static RtAnnList lst; static RtFa4TensorMap tm[5];
 
 static float fb(int64_t bits) { uint32_t u = (uint32_t)bits; float f; memcpy(&f, &u, 4); return f; }
 #define MM(i, v) do { int64_t v_ = (int64_t)(v); if (v_ < g[i]) g[i] = v_; if (v_ > g[(i) + 1]) g[(i) + 1] = v_; } while (0)
@@ -36,7 +36,8 @@ static cublasStatus_t gemm_ok(cublasHandle_t h, cublasOperation_t ta, cublasOper
                               const float *al, const float *a, int lda, const float *b, int ldb, const float *be, float *c,
                               int ldc) { V7(h, ta, tb, m, n, k, al); V7(a, lda, b, ldb, be, c, ldc); return CUBLAS_STATUS_SUCCESS; }
 static CUresult tmap_stub(void *o, int dt, uint32_t r, void *p, const uint64_t *gd, const uint64_t *gs, const uint32_t *bx,
-                          const uint32_t *es, int il, int sw, int l2, int oob) { V7(o, dt, r, p, gd, gs, bx); V7(es, il, sw, l2, oob, 0, 0); ++g[11]; return CUDA_SUCCESS; }
+                          const uint32_t *es, int il, int sw, int l2, int oob) { V7(r, p, gd, gs, bx, es, il); (void)oob; int64_t i = g[11]++;
+    if (i < 5) g[23 + i] = ((RtFa4TensorMap *)o - tm) * 1000000 + dt * 10000 + sw * 100 + l2; return CUDA_SUCCESS; }
 static CUresult launch_ex_stub(const RtFa4Cg2LaunchConfig *c, CUfunction f, void **p, void **e) { V7(c, f, p, e, 0, 0, 0); ++g[12]; return CUDA_SUCCESS; }
 static cublasStatus_t heur_stub(RtLtHandle h, RtLtOp op, RtLtLayout a, RtLtLayout b, RtLtLayout c, RtLtLayout d,
                                 RtLtPreference pref, int req, RtLtHeuristic *out, int *cnt) {
@@ -72,7 +73,7 @@ int32_t bh6_disp(RtState *st, int32_t fam, const char *cmd, int64_t psz, int32_t
     char line[640], *t[32] = {NULL}, *save = NULL, *Q = psz ? pay : NULL;
     int n = 0, rc = 0; size_t Z = (size_t)psz, M = sizeof(message); snprintf(line, sizeof(line), "REQ 1 %s", cmd);
     for (char *p = strtok_r(line, " ", &save); p && n < 32; p = strtok_r(NULL, " ", &save)) t[n++] = p;
-    if (oi >= 0 && oi < n) t[oi] = (char *)ov; code[0] = message[0] = pay[0] = '\0';
+    code[0] = message[0] = pay[0] = '\0'; if (oi >= 0 && oi < n) t[oi] = (char *)ov;
     if (fam == 0) return rt_cuda_flash_try_dispatch(st, t[2], t, n, code, message, M);
     if (fam >= 1 && fam <= 6) return P[fam - 1](st, t[2], t, n, Q, Z, code, message, M);
     if (fam == 7) return rt_fp4_lt_try_dispatch(st, t[2], t, n, code, message, M);
@@ -93,25 +94,24 @@ void bh6_hook(RtState *st, int32_t w, int32_t m) {
     if (w == 4) { if (m) unl0 = st->cu.cuModuleUnload; st->cu.cuModuleUnload = m ? unload_stub : unl0; }
 }
 #define P_(x) return (int64_t)(uintptr_t)(x)
-int64_t bh6_get(RtState *st, int32_t k) {
-    if (k >= 0 && k < 32) return g[k]; switch (k) {
+int64_t bh6_get(RtState *st, int32_t k) { if (k >= 0 && k < 32) return g[k]; switch (k) {
     case 32: return st->poisoned; case 33: return st->cu.is_mock; case 34: return st->cu.is_capturing;
     case 35: return st->cu.capturing_gid; case 36: return st->cgraphs[1].failed_capture; case 37: return st->deterministic;
-    case 38: return (int64_t)st->active_handles; case 39: return (int64_t)st->active_bytes;
-    case 40: return (int64_t)st->lt_tune_scratch_allocs; case 41: return st->cgraphs[st->cu.capturing_gid].n_flash_handles;
+    case 38: return st->active_handles; case 39: return st->active_bytes;
+    case 40: return st->lt_tune_scratch_allocs; case 41: return st->cgraphs[st->cu.capturing_gid].n_flash_handles;
     case 42: P_(st->cu.xform_mod); case 43: P_(st->cu.xform_det_mod); case 44: P_(st->cu.xform_det_fn);
     case 45: P_(((RtFp4LtState *)st->fp4_lt_state)->fn_res_rmsnorm_quant_nvfp4); case 46: P_(RT_TRAIN_OPT_MODULE);
     case 47: P_(RT_CUDA_OPTIM_PTX); case 48: P_(st->sm_arch); case 49: P_(st->cublaslt); case 50: P_(&lt);
     case 51: return RT_DIST_Q_BF16; case 52: return RT_LT_NONE; case 53: return RT_LT_PLAIN_CANDIDATES;
     case 54: return RT_ANN_HNSW; case 55: return RT_ANN_IVF_FLAT; case 56: return RT_ANN_MAX_NTOTAL;
-    case 57: return ent.has_det_algo; case 58: return (int64_t)ent.det_algo.data[0]; case 59: return (int64_t)ent.det_workspace_size;
-    case 60: return (int64_t)ix.hnsw.cap; case 61: P_(ix.hnsw.vec); case 62: return (int64_t)lst.cap; case 63: P_(lst.vec);
-    case 64: P_(ix.visited[0]); case 65: return (int64_t)ix.visited_cap[0]; case 66: P_(g_kvx.mod);
+    case 57: return ent.has_det_algo; case 58: return ent.det_algo.data[0]; case 59: return ent.det_workspace_size;
+    case 60: return ix.hnsw.cap; case 61: P_(ix.hnsw.vec); case 62: return lst.cap; case 63: P_(lst.vec);
+    case 64: P_(ix.visited[0]); case 65: return ix.visited_cap[0]; case 66: P_(g_kvx.mod);
     case 67: P_(st->cu.vlm_flash_d80_fn); case 68: P_(st->cu.flux);
+    case 69: return st->cgraphs[st->cu.capturing_gid].flash_sorted_n;
     default: return INT64_MIN; }
 }
-void bh6_set(RtState *st, int32_t k, int64_t v) {
-    if (k >= 0 && k < 32) g[k] = v; switch (k) {
+void bh6_set(RtState *st, int32_t k, int64_t v) { if (k >= 0 && k < 32) g[k] = v; switch (k) {
     case 32: st->poisoned = v != 0; break; case 33: st->cu.is_mock = v != 0; break; case 34: st->cu.is_capturing = v != 0; break;
     case 35: st->cu.capturing_gid = (int)v; break; case 36: st->cgraphs[1].failed_capture = v != 0; break;
     case 37: st->deterministic = v != 0; break; case 42: st->cu.xform_mod = (CUmodule)(uintptr_t)v; break;
@@ -121,8 +121,8 @@ void bh6_set(RtState *st, int32_t k, int64_t v) {
 #define SF(i, f, T) case i: if (set) s->f = (T)v; return (int64_t)s->f;
 /* Reads (set == 0) or writes an RtSlot field; k | 16 uses rt_lookup_handle_peek. */
 int64_t bh6_slot(RtState *st, uint64_t h, int32_t k, int32_t set, int64_t v) {
-    RtSlot *s = (k & 16) ? rt_lookup_handle_peek(st, h) : rt_lookup_handle(st, h);
-    if (!s) return INT64_MIN; switch (k & 15) {
+    RtSlot *s = (k & 16) ? rt_lookup_handle_peek(st, h) : rt_lookup_handle(st, h); if (!s) return INT64_MIN;
+    switch (k & 15) {
     SF(0, dev_ptr, CUdeviceptr) SF(1, alloc_bytes, size_t) SF(2, numel, int64_t) SF(3, nbytes, size_t)
     SF(4, flash_delta_sq, int) SF(5, flash_delta_ready, uint8_t) SF(6, flash_delta_dtype, RtDtype) SF(7, dtype, RtDtype)
     default: return INT64_MIN; }
@@ -143,24 +143,24 @@ int64_t bh6_call(RtState *st, int32_t op, const int64_t *a) {
     case 9: { RtSlot x = {0}, y = {0}; x.dev_ptr = (CUdeviceptr)a[0]; x.nbytes = (size_t)a[1]; y.dev_ptr = (CUdeviceptr)a[2];
         y.nbytes = (size_t)a[3]; return rt_st_slots_overlap(&x, a[4] ? &x : &y); }
     case 10: { int64_t nw = -1; bool r = rt_fa4_checked_nwork((int)a[0], (int)a[1], (int)a[2], (int)a[3], &nw); g[19] = nw; return r; }
-    case 11: return rt_fa4_cg2_encode_half_tmap(tmap_stub, a[0] ? &tm : NULL, (CUdeviceptr)a[1], (int)a[2], (int)a[3], (int)a[4],
+    case 11: return rt_fa4_cg2_encode_half_tmap(tmap_stub, a[0] ? tm : NULL, (CUdeviceptr)a[1], (int)a[2], (int)a[3], (int)a[4],
                                                 (int)a[5], (uint32_t)a[6], (int)a[7]);
     case 12: memset(&fs, 0, sizeof(fs)); fs.tried = fs.ready = fs.bwd_ready = fs.cg2_ready = true; fs.num_sms = (int)a[0];
         fs.fn_tmap_encode = tmap_stub; fs.fn_launch_ex = launch_ex_stub; return 0;
-    case 13: return rt_fa4_encode_bf16_tmap(&fs, &tm, (CUdeviceptr)a[0], (int)a[1], (int)a[2], (int)a[3], (int)a[4]);
-    case 14: return rt_fa4_encode_f32_dq_tmap(&fs, &tm, (CUdeviceptr)a[0], (int)a[1], (int)a[2], (int)a[3], (int)a[4]);
-    case 15: return rt_fa4_encode_fp8_tmap(&fs, &tm, (CUdeviceptr)a[0], (int)a[1], (int)a[2], (int)a[3]);
+    case 13: { uint64_t q = a[2]; int h = a[4], s = a[5];
+        W10Fa4TryIn in = {a[0], {q, q, q, q, q, q, q, q, q}, a[3], h, h, s, s, 128, 0, a[6], 0, 0, 0, 0};
+        return rt_fa4_encode_tmaps(&fs, &in, a[1], 2u, tm); }
+    case 14: { W4dFa4TmapReq r = {2, a[0], a[1], a[2], a[3], a[4], 32, 128, 3, 0}; W4dFa4TmapPlan p;
+        return w4d_fa4_plan_tmap((const uint8_t *)&r, sizeof(r), (uint8_t *)&p, sizeof(p)); }
     case 16: return rt_fa4_cg2_enabled((int)a[0], a[1]); case 26: return rt_scale8_ensure_mod(st, code, message, M);
     case 17: { static void *b0; if (!a[0]) { st->flash_b128_state = b0; return 0; }
         memset(&bs, 0, sizeof(bs)); bs.fa4_state = &fs; b0 = st->flash_b128_state; st->flash_b128_state = &bs; return 0; }
     case 18: return rt_fa4_sm100_try_bf16_fwd(st, (CUdeviceptr)a[0], (CUdeviceptr)a[1], (CUdeviceptr)a[2], (CUdeviceptr)a[3],
         (CUdeviceptr)a[4], (CUdeviceptr)a[5], (int)a[6], (int)a[7], (int)a[8], (int)a[9], (int)a[10], (int)a[11], fb(a[12]),
         (int)a[13], (int)a[14], code, message, M);
-    case 19: return rt_fa4_sm100_try_fp8_fwd(st, (CUdeviceptr)a[0], (CUdeviceptr)a[1], (CUdeviceptr)a[2], (CUdeviceptr)a[3],
-        (CUdeviceptr)a[4], (int)a[5], (int)a[6], (int)a[7], (int)a[8], (int)a[9], (int)a[10], fb(a[11]), fb(a[12]), (int)a[13],
-        code, message, M);
-    case 20: return rt_fa4_sm100_try_bf16_bwd(st, (CUdeviceptr)a[0], (CUdeviceptr)a[1], (CUdeviceptr)a[2], (CUdeviceptr)a[3],
-        (CUdeviceptr)a[4], (CUdeviceptr)a[5], (CUdeviceptr)a[6], (CUdeviceptr)a[7], (CUdeviceptr)a[8], (int)a[9], (int)a[10],
+    case 19: return rt_fa4_sm100_try_fp8_fwd(st, a[0], a[1], a[2], a[3], a[4], (int)a[5], (int)a[6], (int)a[7], (int)a[8],
+        (int)a[9], (int)a[10], fb(a[11]), fb(a[12]), (int)a[13], code, message, M);
+    case 20: return rt_fa4_sm100_try_bf16_bwd(st, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], (int)a[9], (int)a[10],
         (int)a[11], (int)a[12], (int)a[13], (int)a[14], fb(a[15]), (int)a[16], (int)a[17], code, message, M);
     case 21: memset(&lt, 0, sizeof(lt)); memset(&ent, 0, sizeof(ent)); lt.handle = (RtLtHandle)(uintptr_t)0x1;
         lt.pref = (RtLtPreference)(uintptr_t)0x32; lt.pref16 = (RtLtPreference)(uintptr_t)0x16; lt.heuristic = heur_stub;

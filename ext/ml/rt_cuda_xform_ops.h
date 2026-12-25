@@ -729,7 +729,7 @@ static bool rt_xf_dispatch_vid(RtState *st, int64_t vid, const char *verb, char 
         xf_as_plan_rope, xf_as_plan_seq, xf_as_plan_opt, xf_as_plan_attn, xf_as_plan_gemm
     };
     if (ntoks < 4 || ntoks > 24) return XF_ERR("ERR_PARSE", "%s: bad arg count", verb);
-    uint8_t fbuf[1536]; uint32_t spans[48]; size_t total = 0;
+    uint8_t fbuf[1536]; uint32_t spans[48]; size_t total = 0; fbuf[0] = 0; spans[0] = 0;
     for (int i = 0; i < ntoks; ++i) {
         size_t sl = toks[i] ? strlen(toks[i]) : 0;
         if (sl > (size_t)INT32_MAX - total) return XF_ERR("ERR_PARSE", "%s: args too long", verb);
@@ -739,7 +739,7 @@ static bool rt_xf_dispatch_vid(RtState *st, int64_t vid, const char *verb, char 
     if (!flat) return XF_ERR("ERR_OOM", "%s: args alloc failed", verb);
     for (int i = 0; i < ntoks; ++i) if (spans[2 * i + 1]) memcpy(flat + spans[2 * i], toks[i], spans[2 * i + 1]);
     W8eXfIo io; io.vid = vid; io.ntoks = ntoks;
-    int64_t prc = w8e_xf_parse_verb(flat, (int64_t)total, (const uint8_t *)spans, (int64_t)ntoks * 8, (uint8_t *)&io, (int64_t)sizeof(io));
+    int64_t prc = w8e_xf_parse_verb(flat, total, (const uint8_t *)spans, ntoks * 8, (uint8_t *)&io, sizeof(io));
     if (flat != fbuf) free(flat);
     if (prc == -1) return XF_ERR("ERR_PARSE", "%s: bad arguments", verb);
     int64_t keep_n = 0;
