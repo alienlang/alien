@@ -10,7 +10,7 @@
 (import sh :as sh)
 (import dbm_bench_kit :only (find-root-with))
 
-;; Canonical Light-to-Dark GitHub palette map matching tools/scripts/bench_docs_resp_svg.aln.
+;; Canonical Light-to-Dark GitHub palette map matching tools/scripts/bench_docs/resp_svg.aln.
 (def- dark-hex-map () -> (map str str)
   (put (put (put (put (put (put (put (put (put (put (map)
     "#f6f8fa" "#161b22")

@@ -1,4 +1,4 @@
-;;; tests/tooling/bench_history_test.aln -- End-to-end Pure-Alien test suite for tools/scripts/bench_history.aln.
+;;; tests/tooling/bench_history_test.aln -- End-to-end Pure-Alien test suite for tools/scripts/history/bench_history.aln.
 ;;; Exercises Schema v1 JSONL round-trip, idempotent --record and --backfill in an isolated git repo,
 ;;; P0 #1-flip detection, P0 >=10% -O1 compile regressions, P1 >=5% single-step regressions,
 ;;; P1 >=8% cumulative boiling-frog drift from all_time_best (--check vs --strict/--fail-on-best-drift),
@@ -1233,7 +1233,7 @@
                  "{\"mini_o2_x64\":1000}" "{}" "{}" "{}"))
          (fc-oct (run-scenario repo bin tmp "w3_fc_oct" "" (cat oct1 "\n") ""))
          ;; 2) Direct IEEE-754 NaN / +Inf / -Inf fail-closed probe against bench_history_debt
-         (bhd-src (or (sh/read-file-or (sh/path-join repo "tools/scripts/bench_history_debt.aln") "") ""))
+         (bhd-src (or (sh/read-file-or (sh/path-join repo "tools/scripts/history/bench_history_debt.aln") "") ""))
          (_cp-bhd (write-file (sh/path-join tmp "bench_history_debt.aln") bhd-src))
          (probe-aln (sh/path-join tmp "nan_inf_probe.aln"))
          (_wp (write-file probe-aln
@@ -2213,8 +2213,8 @@
 (def- run-all-checks ((repo str) (tmp str)) -> (list str) (!fs !exec !try)
   (let* ((bin (sh/path-join tmp "bench_history"))
          (built (run-in repo repo (list "build/alien" "--strict-types" "--verify-ir" "-O1" "--lib-dir" "lib"
-                                        "--file" "tools/scripts/bench_history.aln" "--bin" bin)))
-         (help-run (run-in repo repo (list "build/alien-run" "--lib-dir" "lib" "tools/scripts/bench_history.aln" "--help")))
+                                        "--file" "tools/scripts/history/bench_history.aln" "--bin" bin)))
+         (help-run (run-in repo repo (list "build/alien-run" "--lib-dir" "lib" "tools/scripts/history/bench_history.aln" "--help")))
          (bad-cli (run-in repo repo (list bin)))
          (c-live (verify-ledger repo "core_compile.jsonl" "core_compile"))
          (s-live (verify-ledger repo "suites_summary.jsonl" "suites_summary"))

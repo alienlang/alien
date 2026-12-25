@@ -73,7 +73,7 @@ Keep `README.md` concise and human-friendly (highlights, verified runnable examp
   icon tiles; `<= 560px` viewBox with `>= 19.5px` subtitles for banners/lockups) wrapped in
   `<p align="center">`. Author text to meet the iPhone 13 rendered-pixel targets
   (`effective_px = font_size * min(1, 358 / viewBox_width)` targeting `>= 12.0px` for badges/captions,
-  `>= 13.0px` for bar labels/body, `>= 15.0px` for headings; `tools/scripts/bench_docs_xml.aln` mechanically
+  `>= 13.0px` for bar labels/body, `>= 15.0px` for headings; `tools/scripts/bench_docs/xml.aln` mechanically
   enforces the `11.5px` minimum floor on qualifying SVGs). Prefer compact `386px` panel viewBoxes (`>= 13px`
   badges, `14.5px` labels, `16.5px` titles), wrap long subtitles onto 2 lines, and verify zero text/box
   overflows under wider fallback fonts. Implement generated-SVG changes in

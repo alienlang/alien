@@ -1,4 +1,4 @@
-;;; tools/scripts/bench_history_a64.aln -- Real-hardware aarch64_* suites for bench_history.aln.
+;;; tools/scripts/history/bench_history_a64.aln -- Real-hardware aarch64_* suites for bench_history.aln.
 ;;; Rows live in suites_summary.jsonl and are appended by hand from hardware runs.
 ;;; Each (suite, host_profile, platform) is its own series, so an Apple Silicon row
 ;;; is never compared with ARM64 Linux or x86-64, not even for #1 rival flips.

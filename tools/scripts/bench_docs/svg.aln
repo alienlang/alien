@@ -1,6 +1,6 @@
-;;; tools/scripts/bench_docs_svg.aln -- SVG chart builders for update-bench-docs
+;;; tools/scripts/bench_docs/svg.aln -- SVG chart builders for update-bench-docs
 
-(module bench_docs_svg
+(module bench_docs.svg
   (export build-svg-compile-time build-svg-steady-state build-svg-verification build-svg-tokens
           build-svg-code-and-binary build-svg-concurrency build-svg-ml build-svg-ml-inference
           svg-card-head svg-divider svg-finish emit-legend-loop emit-panel-frame
@@ -15,7 +15,7 @@
           emit-ml-panel3-decode emit-ml-panel4-inf)
   (import str :as s)
   (import sjson :as j)
-  (import bench_docs_common)
+  (import bench_docs.common)
 
   ;; ===========================================================================
   ;; Shared SVG Element Macros & Card/Axis/Legend Primitives

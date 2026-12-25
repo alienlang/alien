@@ -769,19 +769,16 @@
                 (cat (nth 1 r-gl-bad) gl-err))))
     t))
 
-;; Verify bench_docs_xml/validate-svg enforces H1 (/home/ precision), generic internal domains, and M3 (entity-decoded non-text nodes).
+;; Verify bench_docs.xml/validate-svg enforces H1 (home-path precision), generic internal domains, and M3 (entity-decoded non-text nodes).
 (def- test-svg-hygiene ((root str) (work str)) -> bool (!fs !exec)
   (let* ((alien-bin (cat root "/build/alien"))
          (sdir (cat work "/svg_hyg"))
          (_d0 (sys-mkdir sdir))
-         (_cp (r13-exec (list "cp"
-                              (cat root "/tools/scripts/bench_docs_xml.aln")
-                              (cat root "/tools/scripts/bench_docs_common.aln")
-                              sdir)))
-         (_c0 (r13-assert (fx= (nth 0 _cp) 0) "stage bench_docs_xml modules" (nth 2 _cp)))
+         (_cp (r13-exec (list "cp" "-R" (cat root "/tools/scripts/bench_docs") sdir)))
+         (_c0 (r13-assert (fx= (nth 0 _cp) 0) "stage bench_docs modules" (nth 2 _cp)))
          (chk-f (cat sdir "/chk.aln"))
          (_wf (write-file chk-f
-                (cat "(import bench_docs_xml :as bxml)\n"
+                (cat "(import bench_docs.xml :as bxml)\n"
                      "(def- mk-svg ((body str)) -> str\n"
                      "  (cat \"<svg xmlns=\\\"http://www.w3.org/2000/svg\\\" viewBox=\\\"0 0 600 40\\\" width=\\\"600\\\" height=\\\"40\\\">\"\n"
                      "       \"<text x=\\\"5\\\" y=\\\"20\\\">\" body \"</text></svg>\"))\n"
@@ -821,7 +818,7 @@
          (r-svg (r13-exec (list alien-bin "--lib-dir" (cat root "/lib") "--file" chk-f "--run" "main")))
          (_1 (r13-assert (and (fx= (nth 0 r-svg) 0)
                               (r13-contains (nth 1 r-svg) "SVG_HYG_OK"))
-               "bench_docs_xml validate-svg enforces H1, M1, and M3"
+               "bench_docs.xml validate-svg enforces H1, M1, and M3"
                (cat (nth 1 r-svg) (nth 2 r-svg)))))
     t))
 
@@ -2965,7 +2962,7 @@ theorem t2 : True := trivial
          (_wh1 (write-file (cat ptx-repo "/ext/ml/rt_cuda_elastic_tbe.h")
                  "#if 0\n---- ../../escape.cu (CUDA C reference source of RT_ELASTIC_TBE_PTX) ----\nint x;\n#endif\n"))
          (r-ptx1 (r13-sh "NVCC=\"$1\" \"$2\" \"$3\" --repo \"$4\" --only rt_cuda_elastic_tbe"
-                   (list mock-nvcc runner (cat root "/tools/scripts/verify-ptx-repro.aln") ptx-repo)))
+                   (list mock-nvcc runner (cat root "/tools/scripts/ptx/verify-ptx-repro.aln") ptx-repo)))
          (_c1 (r13-assert (and (fx= (nth 0 r-ptx1) 2)
                                (r13-contains (cat (nth 1 r-ptx1) (nth 2 r-ptx1)) "Unknown generator stem")
                                (not (r13-contains (nth 2 r-ptx1) "MOCK_NVCC_CALLED")))
@@ -2974,7 +2971,7 @@ theorem t2 : True := trivial
          (_wh2 (write-file (cat ptx-repo "/ext/ml/rt_cuda_elastic_tbe.h")
                  "#if 0\n---- -Xcompiler=bad.cu (CUDA C reference source of RT_ELASTIC_TBE_PTX) ----\nint x;\n#endif\n"))
          (r-ptx2 (r13-sh "NVCC=\"$1\" \"$2\" \"$3\" --repo \"$4\" --only rt_cuda_elastic_tbe"
-                   (list mock-nvcc runner (cat root "/tools/scripts/verify-ptx-repro.aln") ptx-repo)))
+                   (list mock-nvcc runner (cat root "/tools/scripts/ptx/verify-ptx-repro.aln") ptx-repo)))
          (_c2 (r13-assert (and (fx= (nth 0 r-ptx2) 2)
                                (r13-contains (cat (nth 1 r-ptx2) (nth 2 r-ptx2)) "Unknown generator stem")
                                (not (r13-contains (nth 2 r-ptx2) "MOCK_NVCC_CALLED")))
@@ -2983,7 +2980,7 @@ theorem t2 : True := trivial
          ;; 2. audit-all-ptx-sass: symlink directory cycle under ext/ml must not recurse infinitely.
          (_l3 (r13-exec (list "ln" "-s" ".." (cat ptx-repo "/ext/ml/loop"))))
          (_wh3 (write-file (cat ptx-repo "/ext/ml/rt_cuda_ann.h") "static const char RT_DEMO_PTX[] = \".version 7.0\\n.entry k() { ret; }\\n\";\n"))
-         (r-aud (r13-exec (list runner (cat root "/tools/scripts/audit-all-ptx-sass.aln") "--repo" ptx-repo "--discover-only")))
+         (r-aud (r13-exec (list runner (cat root "/tools/scripts/ptx/audit-all-ptx-sass.aln") "--repo" ptx-repo "--discover-only")))
          (_c3 (r13-assert (fx= (nth 0 r-aud) 0)
                 "audit-all-ptx-sass skips symlink loop under ext/ml"
                 (cat (nth 1 r-aud) (nth 2 r-aud))))
@@ -3008,7 +3005,7 @@ theorem t2 : True := trivial
                 "build-android-aar rejects symlink --emit-sources/--emit-gradle"
                 (cat (nth 2 r-aar1) (nth 2 r-aar2))))
          ;; 5. emit-game-sfx: refuse symlink target without modifying victim.
-         (r-sfx (r13-exec (list runner (cat root "/tools/scripts/emit-game-sfx.aln") sym-f)))
+         (r-sfx (r13-exec (list runner (cat root "/tools/scripts/games/emit-game-sfx.aln") sym-f)))
          (_c7 (r13-assert (and (not (fx= (nth 0 r-sfx) 0)) (equal (read-file target) "KEEP"))
                 "emit-game-sfx refuses symlink output without clobbering target"
                 (cat (nth 1 r-sfx) (nth 2 r-sfx))))

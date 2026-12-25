@@ -10,8 +10,8 @@
 (import fs_safe :as fs)
 (import path :as path)
 (import cli :as cli)
-(import sync_doc_hygiene :as hyg)
-(import sync_doc_extra :as sde)
+(import sync_doc_checks.hygiene :as hyg)
+(import sync_doc_checks.extra :as sde)
 
 ;; ===========================================================================
 ;; Type Aliases
@@ -2880,7 +2880,7 @@
   (let ((v (hyg/sdh-cmc-parse-rhs rhs)))
     (and (fx= (at v 0) tot) (fx= (at v 1) core) (fx= (at v 2) acr))))
 
-;; Runs unit self-tests for sync_doc_hygiene COMPILER_MODULES RHS parsing (flat, nested, ACR, duplicate, and traversal rejection).
+;; Runs unit self-tests for sync_doc_checks.hygiene COMPILER_MODULES RHS parsing (flat, nested, ACR, duplicate, and traversal rejection).
 (def- run-self-test () -> i64 !io
   (let ((ok (and (st-cmc-eq "$(addprefix src/xa_,a.aln acr_b.aln)" 2 1 1)
                  (st-cmc-eq "$(addprefix src/,xa_a.aln acr/xa_acr_b.aln ir/x.aln)" 3 2 1)

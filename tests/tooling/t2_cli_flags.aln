@@ -1746,19 +1746,19 @@
                   "alien-render --lang compact preserves if-some binder and record pun shadowing" f5))
          (psrc (sh/path-join ad "ptx_src"))
          (_mp (sh/mkdir-p psrc))
-         (r-ph (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln" "--help") ""))
+         (r-ph (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/ptx/pack-ptx.aln" "--help") ""))
          (f7 (chk (fx= (at r-ph 0) 0) "pack-ptx --help exits 0" f6))
-         (r-pf (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+         (r-pf (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/ptx/pack-ptx.aln"
                                            "--src" psrc "--out" (sh/path-join ad "ptx_out") "--pre" fifo) ""))
          (f8 (chk (and (not (fx= (at r-pf 0) 0)) (s/contains (combined-out r-pf) "not a regular file"))
                   "pack-ptx rejects FIFO --pre without hanging" f7))
          (pre-e (sh/path-join ad "edge.i"))
          (_we (write-file pre-e "\n# \nstatic const char foo[] = \"x\";\n"))
-         (r-pa (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+         (r-pa (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/ptx/pack-ptx.aln"
                                            "--src" psrc "--out" psrc "--pre" pre-e) ""))
          (f9 (chk (and (not (fx= (at r-pa 0) 0)) (s/contains (combined-out r-pa) "must not alias --src"))
                   "pack-ptx refuses --out aliasing --src" f8))
-         (r-po (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+         (r-po (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/ptx/pack-ptx.aln"
                                            "--src" psrc "--out" (sh/path-join ad "ptx_ok") "--pre" pre-e) ""))
          (f10 (chk (fx= (at r-po 0) 0) "pack-ptx handles trailing '# ' marker without OOB crash" f9))
          (sreal (sh/path-join ad "sreal"))
@@ -1806,21 +1806,21 @@
          (_wp (write-file pre-e ""))
          (man-sym (sh/path-join pout "MANIFEST.txt"))
          (_lm (sh/exec-cmd (list "/bin/ln" "-s" vic man-sym) ""))
-         (r-pm (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+         (r-pm (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/ptx/pack-ptx.aln"
                                            "--src" psrc "--out" pout "--pre" pre-e) ""))
          (f1 (chk (and (not (fx= (at r-pm 0) 0)) (equal (sh/read-file-or vic "") "KEEP"))
                   "pack-ptx refuses symlinked out/MANIFEST.txt without clobbering target" fail))
          (_rmm (sys-unlink man-sym))
          (cor-sym (sh/path-join pcor "list.txt"))
          (_lc (sh/exec-cmd (list "/bin/ln" "-s" vic cor-sym) ""))
-         (r-pc (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+         (r-pc (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/ptx/pack-ptx.aln"
                                            "--src" psrc "--out" pout "--pre" pre-e "--emit-corpus" pcor) ""))
          (f2 (chk (and (not (fx= (at r-pc 0) 0)) (equal (sh/read-file-or vic "") "KEEP"))
                   "pack-ptx refuses symlinked corpus/list.txt without clobbering target" f1))
          (_rmc (sys-unlink cor-sym))
          (src-fifo (sh/path-join psrc "bad.c"))
          (_msf (sh/exec-cmd (list "mkfifo" src-fifo) ""))
-         (r-psf (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+         (r-psf (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/ptx/pack-ptx.aln"
                                             "--src" psrc "--out" pout "--pre" pre-e) ""))
          (f3 (chk (and (not (fx= (at r-psf 0) 0)) (s/contains (combined-out r-psf) "not a regular file"))
                   "pack-ptx rejects FIFO inside --src without hanging" f2))
@@ -1838,8 +1838,8 @@
                     (write-file pwork-c "/* cwd */\n")))
          (ar-abs (sh/realpath alien-run))
          (lib-abs (sh/realpath "lib"))
-         (ptx-abs (sh/realpath "tools/scripts/pack-ptx.aln"))
-         (r-pt1 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+         (ptx-abs (sh/realpath "tools/scripts/ptx/pack-ptx.aln"))
+         (r-pt1 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/ptx/pack-ptx.aln"
                                             "--src" psrc "--out" (sh/path-join pwork "../pvic") "--pre" pre-e) ""))
          (r-pt2 (pack-ptx-in-cwd env-base pwork ar-abs lib-abs ptx-abs psrc ".." pre-e))
          (r-pt-rel (pack-ptx-in-cwd env-base pwork ar-abs lib-abs ptx-abs psrc "../pvic" pre-e))
@@ -1850,7 +1850,7 @@
          (r-pt-r2 (pack-ptx-in-cwd env-base pwork ar-abs lib-abs ptx-abs psrc "//." pre-miss))
          (r-pt-r3 (pack-ptx-in-cwd env-base pwork ar-abs lib-abs ptx-abs psrc "/" pre-miss))
          (r-pt-ok (pack-ptx-in-cwd env-base pwork ar-abs lib-abs ptx-abs psrc "out_ok" pre-e))
-         (r-pt3 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+         (r-pt3 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/ptx/pack-ptx.aln"
                                             "--src" psrc "--out" pout "--pre" pre-e
                                             "--emit-corpus" (sh/path-join pwork "../pvic")) ""))
          (f3b (chk (and (not (fx= (at r-pt1 0) 0)) (not (fx= (at r-pt2 0) 0))
@@ -1882,15 +1882,15 @@
                        (not (s/contains (combined-out r-br2) "Backtrace:"))
                        (not (s/contains (combined-out r-br3) "Backtrace:")))
                   "gen-brotli-dict rejects FIFO and ELOOP cleanly without hanging or backtrace" f3b))
-         (r-fp8 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/gen-cublaslt-fp8.aln"
+         (r-fp8 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/ptx/gen-cublaslt-fp8.aln"
                                             "--check" eloop-a) ""))
          (f5 (chk (and (not (fx= (at r-fp8 0) 0)) (not (s/contains (combined-out r-fp8) "Backtrace:")))
                   "gen-cublaslt-fp8 --check rejects ELOOP cleanly without backtrace" f4))
          (sfx-out (sh/path-join (sh/path-join slink "sub") "out.wasm"))
-         (r-sfx (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/emit-game-sfx.aln" sfx-out) ""))
+         (r-sfx (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/games/emit-game-sfx.aln" sfx-out) ""))
          (f6 (chk (and (not (fx= (at r-sfx 0) 0)) (not (sh/file-p (sh/path-join sreal-sub "out.wasm"))))
                   "emit-game-sfx refuses symlinked ancestor directory" f5))
-         (r-sfx-flag (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/emit-game-sfx.aln" "--bogus-flag") ""))
+         (r-sfx-flag (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/games/emit-game-sfx.aln" "--bogus-flag") ""))
          (r-hyg-flag (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/check-test-hygiene.aln" "--bogus-flag") ""))
          (f6b (chk (and (fx= (at r-sfx-flag 0) 2) (not (sh/exists-p "--bogus-flag"))
                         (fx= (at r-hyg-flag 0) 2))
@@ -1900,8 +1900,8 @@
          (f7 (chk (and (not (fx= (at r-u64 0) 0)) (not (s/contains (combined-out r-u64) "Backtrace:"))
                        (fx= (at r-shd 0) 0) (equal (s/trim (at r-shd 1)) "1152921504606846976"))
                   "alien-eval catches u64-div error cleanly and preserves shadowed fxshl BigInt arg" f6b))
-         (r-mut (sh/exec-env env-base (list alien-fmt "--check" "tools/scripts/alien-games-mutator-srv.aln") ""))
-         (f8 (chk (fx= (at r-mut 0) 0) "tools/scripts/alien-games-mutator-srv.aln passes alien-fmt --check" f7)))
+         (r-mut (sh/exec-env env-base (list alien-fmt "--check" "tools/scripts/games/alien-games-mutator-srv.aln") ""))
+         (f8 (chk (fx= (at r-mut 0) 0) "tools/scripts/games/alien-games-mutator-srv.aln passes alien-fmt --check" f7)))
     f8))
 
 ;; Verify alien-render --lang compact macro binder shadowing, alien-opt output path aliasing refusal,
@@ -2083,8 +2083,8 @@
                        (not (fx= (at r-oh-rel 0) 0)) (s/contains (combined-out r-oh-rel) "aliases")
                        (not (sh/exists-p same-abs)) (not (sh/exists-p rel-abs)))
                   "alien rejects non-existent --out-obj/--emit-header/--emit-modulemap aliasing via .. and rel-vs-abs" f2b))
-         (r-rc-opt (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/alien-recsys-import.aln" "--bogus") ""))
-         (r-rc-dir (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/alien-recsys-import.aln"
+         (r-rc-opt (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/interop/alien-recsys-import.aln" "--bogus") ""))
+         (r-rc-dir (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/interop/alien-recsys-import.aln"
                                                "--checkpoint" d "--arch" "dlrm" "--out" (sh/path-join d "out_rc")) ""))
          (f4 (chk (and (fx= (at r-rc-opt 0) 2) (not (s/contains (at r-rc-opt 2) "Backtrace:")) (not (s/contains (at r-rc-opt 2) "LispError"))
                        (fx= (at r-rc-dir 0) 1) (not (s/contains (at r-rc-dir 2) "Backtrace:")) (not (s/contains (at r-rc-dir 2) "LispError")))
@@ -2245,8 +2245,8 @@
          (r5 (run-tools-script alien-run env-base "tools/scripts/gen-unicode-tables.aln" (list "--ucd" "/tmp" "--bogus-r998")))
          (f2 (chk (and (fx= (at r4 0) 0) (fx= (at r5 0) 2))
                   "gen-unicode-tables handles -h (0) and fails closed (2) on unknown flags" f1))
-         (r6 (run-tools-script alien-run env-base "tools/scripts/alien_wl_hwsim_interop.aln" (list "--help")))
-         (r7 (run-tools-script alien-run env-base "tools/scripts/alien_wl_hwsim_interop.aln" (list "--bogus-r998")))
+         (r6 (run-tools-script alien-run env-base "tools/scripts/interop/alien_wl_hwsim_interop.aln" (list "--help")))
+         (r7 (run-tools-script alien-run env-base "tools/scripts/interop/alien_wl_hwsim_interop.aln" (list "--bogus-r998")))
          (f3 (chk (and (fx= (at r6 0) 0) (fx= (at r7 0) 2))
                   "alien_wl_hwsim_interop handles --help (0) and fails closed (2) on unknown flags" f2))
          (r8 (run-tools-script alien-run env-base "tools/scripts/mt-swarm.aln" (list "--help")))
@@ -2263,8 +2263,8 @@
          (r15 (run-tools-script alien-run env-base "tools/scripts/build-games-site.aln" (list "--bogus-r998")))
          (f6 (chk (and (fx= (at r14 0) 0) (fx= (at r15 0) 2))
                   "build-games-site handles -h (0) and fails closed (2) on unknown flags" f5))
-         (r16 (run-tools-script alien-run env-base "tools/scripts/audit-all-ptx-sass.aln" (list "unexpected-pos")))
-         (r17 (run-tools-script alien-run env-base "tools/scripts/verify-ptx-repro.aln" (list "unexpected-pos")))
+         (r16 (run-tools-script alien-run env-base "tools/scripts/ptx/audit-all-ptx-sass.aln" (list "unexpected-pos")))
+         (r17 (run-tools-script alien-run env-base "tools/scripts/ptx/verify-ptx-repro.aln" (list "unexpected-pos")))
          (r18 (run-tools-script alien-run env-base "tools/scripts/alien-pkg.aln" (list "--help")))
          (f7 (chk (and (fx= (at r16 0) 2) (fx= (at r17 0) 2) (fx= (at r18 0) 0))
                   "audit-all-ptx-sass/verify-ptx-repro reject stray positionals (2) and alien-pkg handles --help (0)" f6)))
@@ -2279,7 +2279,7 @@
          (_mk (and (sh/mkdir-p real-d)
                    (sh/exec-cmd (list "/bin/ln" "-s" "--" real-d sym-d) "")
                    (sh/exec-cmd (list "/bin/ln" "-s" "--" eloop eloop) "")))
-         (r-fp8 (run-tools-script alien-run env-base "tools/scripts/gen-cublaslt-fp8.aln"
+         (r-fp8 (run-tools-script alien-run env-base "tools/scripts/ptx/gen-cublaslt-fp8.aln"
                                   (list "--write" (sh/path-join sym-d "out.h"))))
          (f1 (chk (and (fx= (at r-fp8 0) 1) (not (sh/exists-p (sh/path-join real-d "out.h"))))
                   "gen-cublaslt-fp8 --write refuses symlinked ancestor directory" fail))
@@ -2295,12 +2295,12 @@
                        (fx= (at r-w7-el 0) 1) (not (s/contains (at r-w7-el 2) "LispError"))
                        (fx= (at r-w8-el 0) 1) (not (s/contains (at r-w8-el 2) "LispError")))
                   "gen-w7/w8-vectors reject invalid --root without fallback and handle ELOOP cleanly" f1))
-         (r-mh (run-tools-script alien-run env-base "tools/scripts/alien-games-mutator-srv.aln" (list "--help")))
-         (r-mo (run-tools-script alien-run env-base "tools/scripts/alien-games-mutator-srv.aln"
+         (r-mh (run-tools-script alien-run env-base "tools/scripts/games/alien-games-mutator-srv.aln" (list "--help")))
+         (r-mo (run-tools-script alien-run env-base "tools/scripts/games/alien-games-mutator-srv.aln"
                                  (list "plasma_rift" "123" "1" "--dev-fixture")))
-         (r-mb (run-tools-script alien-run env-base "tools/scripts/alien-games-mutator-srv.aln"
+         (r-mb (run-tools-script alien-run env-base "tools/scripts/games/alien-games-mutator-srv.aln"
                                  (list "plasma_rift" "123" "1" "--bogus" "--dev-fixture")))
-         (r-ms (run-tools-script alien-run env-base "tools/scripts/alien-games-mutator-srv.aln"
+         (r-ms (run-tools-script alien-run env-base "tools/scripts/games/alien-games-mutator-srv.aln"
                                  (list "plasma_rift" "notanint" "1" "--dev-fixture")))
          (f3 (chk (and (fx= (at r-mh 0) 0) (fx= (at r-mo 0) 0) (s/contains (at r-mo 1) "\"AGMP1\"")
                        (fx= (at r-mb 0) 2) (fx= (at r-ms 0) 2))
@@ -2445,8 +2445,8 @@
          (r-fg1 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/alien-flamegraph.aln" "--in" pf "--in" pf) ""))
          (r-fg2 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/alien-flamegraph.aln" "--in" pf "--normalize") ""))
          (r-fg3 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/alien-flamegraph.aln" "--in" pf "--out" "/dev/null") ""))
-         (r-sx1 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/emit-game-sfx.aln" "--help" "extra") ""))
-         (r-sx2 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/emit-game-sfx.aln" (sh/path-join real-d ".")) "")))
+         (r-sx1 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/games/emit-game-sfx.aln" "--help" "extra") ""))
+         (r-sx2 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/games/emit-game-sfx.aln" (sh/path-join real-d ".")) "")))
     (chk (and (fx= (at r-p1 0) 2) (fx= (at r-p2 0) 2)
               (fx= (at r-sp1 0) 2) (fx= (at r-sp2 0) 2)
               (fx= (at r-fg1 0) 2) (fx= (at r-fg2 0) 2) (fx= (at r-fg3 0) 1)

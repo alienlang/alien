@@ -135,7 +135,7 @@ cold-boot Wasm fetch).*
     (`lib/os/net_wl_crypto_port.aln`) and verified against official vectors + live OpenSSL
     ([`tests/run_crypto_wl_test.aln`](../tests/run_crypto_wl_test.aln),
     [`tests/os/net/run_os_net_wl_e2e_test.aln`](../tests/os/net/run_os_net_wl_e2e_test.aln),
-    [`tools/scripts/alien_wl_hwsim_interop.aln`](../tools/scripts/alien_wl_hwsim_interop.aln)).
+    [`tools/scripts/interop/alien_wl_hwsim_interop.aln`](../tools/scripts/interop/alien_wl_hwsim_interop.aln)).
   - **OS composition & hardware boundary:** Additive `PREREQ-BLE-BOND` (`VLT-KIND-OS-BLE-BOND = 12` in
     [`lib/os/vault_ui_abi.aln`](../lib/os/vault_ui_abi.aln) +
     [`lib/os/vault_ble_bridge.aln`](../lib/os/vault_ble_bridge.aln)), `AOSW3` whole-OS wireless v4 roots

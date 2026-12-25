@@ -1368,7 +1368,7 @@
                  t))))
          (_st (rt/rt-stop sess)))
     (check! (cat "Gate 4 CPU daemon failed: " (str run-res)) (eq (at run-res 0) 'ok))
-    (if (and (sh/file-p "ext/ml/test_rt_ptx_codec.c") (sh/file-p "tools/scripts/pack-ptx.aln"))
+    (if (and (sh/file-p "ext/ml/test_rt_ptx_codec.c") (sh/file-p "tools/scripts/ptx/pack-ptx.aln"))
       (let* ((ar (find-bin "build/alien-run" "alien-run"))
              (psrc (sh/path-join dir "ptx_src"))
              (corpus (sh/path-join dir "ptx_corpus"))
@@ -1389,7 +1389,7 @@
              (pre-i (sh/path-join dir "sample.i"))
              (rpre (sh/exec-cmd (list cc "-E" (cat "-I" psrc) (sh/path-join psrc "alien_ml_rt.c") "-o" pre-i) ""))
              (_cpre (check! (cat "cc -E sample_ptx failed: " (at rpre 2)) (fx= (at rpre 0) 0)))
-             (rp (sh/exec-cmd (list ar "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+             (rp (sh/exec-cmd (list ar "--lib-dir" "lib" "tools/scripts/ptx/pack-ptx.aln"
                                     "--src" psrc "--out" (sh/path-join dir "ptx_ov")
                                     "--pre" pre-i "--min-bytes" "1024" "--emit-corpus" corpus "--quiet") ""))
              (_cp (check! (cat "pack-ptx --emit-corpus failed: " (at rp 2)) (fx= (at rp 0) 0)))
@@ -1405,7 +1405,7 @@
                 (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] test_rt_ptx_codec")))
         (print "[PASS] Gate 4: standalone --backend cpu daemon + PTX unpack test_rt_ptx_codec verified + 0 leaks"))
       (progn
-        (print "[SKIP] Gate 4 PTX unpack: ext/ml/test_rt_ptx_codec.c or tools/scripts/pack-ptx.aln missing")
+        (print "[SKIP] Gate 4 PTX unpack: ext/ml/test_rt_ptx_codec.c or tools/scripts/ptx/pack-ptx.aln missing")
         (print "[PASS] Gate 4: standalone --backend cpu daemon verified + 0 leaks (PTX unpack skipped)")))
     t))
 

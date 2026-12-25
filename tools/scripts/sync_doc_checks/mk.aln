@@ -1,10 +1,10 @@
-;;; tools/scripts/sync_doc_mk.aln -- Module wrapper for tools/common/xa_make_scan.aln
+;;; tools/scripts/sync_doc_checks/mk.aln -- Module wrapper for tools/common/xa_make_scan.aln
 ;;;
 ;;; Mechanically parity-checked against `tools/common/xa_make_scan.aln` in Phase 0
 ;;; (`xat-phase0-mk-parity`). Keep the body between BEGIN-SMK-BODY and END-SMK-BODY
 ;;; identical to `tools/common/xa_make_scan.aln` (`xamk-` -> `smk-`).
 
-(module sync_doc_mk
+(module sync_doc_checks.mk
   (export smk-find-single-assign-rhs smk-parse-addprefix-rhs)
 
   ;; BEGIN-SMK-BODY

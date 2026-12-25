@@ -209,9 +209,9 @@
            (bin-o2 (sh/path-join tmp "bench_history_o2"))
            (bin-gc (sh/path-join tmp "bench_history_gc64k"))
            (built-o2 (run-in repo repo (list "build/alien" "--strict-types" "--verify-ir" "-O2" "--lib-dir" "lib"
-                                             "--file" "tools/scripts/bench_history.aln" "--bin" bin-o2)))
+                                             "--file" "tools/scripts/history/bench_history.aln" "--bin" bin-o2)))
            (built-gc (run-in repo repo (list "build/alien" "--strict-types" "--verify-ir" "-O1" "--gc-size" "65536"
-                                             "--lib-dir" "lib" "--file" "tools/scripts/bench_history.aln" "--bin" bin-gc)))
+                                             "--lib-dir" "lib" "--file" "tools/scripts/history/bench_history.aln" "--bin" bin-gc)))
            (j-o1 (run-in repo repo (list bin "--check" "--report-only" "--root" repo "--json")))
            (j-o2 (run-in repo repo (list bin-o2 "--check" "--report-only" "--root" repo "--json")))
            (j-gc (run-in repo repo (list bin-gc "--check" "--report-only" "--root" repo "--json")))

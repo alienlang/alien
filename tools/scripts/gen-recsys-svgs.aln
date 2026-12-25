@@ -28,7 +28,7 @@
 (import str :as s)
 (import sjson :as j)
 (import sh :as sh)
-(import bench_docs_resp_svg :as bresp)
+(import bench_docs.resp_svg :as bresp)
 
 ;; Formats a positive float to 1 decimal place (or integer if >= 1000).
 (def- fmt-us ((x f64)) -> str

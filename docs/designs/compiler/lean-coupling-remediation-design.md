@@ -273,7 +273,7 @@ origin, not import count, alias or build target. Label any total including priva
 separately in the appendix. Separate Tier B-TV instances, Tier B-DIFF comparisons, Tier A-QUARANTINED,
 Support, experiments and Debt. Publish the verified input revision, toolchain,
 assumptions and exclusions. Suppress stale numbers rather than carry them forward. Patch
-`tools/scripts/sync_doc_lean.aln` to check that partition against auditor output, including
+`tools/scripts/sync_doc_checks/lean.aln` to check that partition against auditor output, including
 pillar summaries and generated benchmark text. Do not claim coverage of emitted code, timing,
 side channels or external audits. The cryptography is not externally audited or FIPS 140-3
 validated; see [audit scope](../crypto/crypto-audit-scope.md).
@@ -1523,7 +1523,7 @@ without charging their lines to the decision totals. Apply the removal transacti
   Replace the 760-public check and V18 symbol list in `tests/browser/verify_browser_proofs.aln:61-84,132-140`,
   the parallel audit in `run_browser_tests.aln` and the 760 public / 781 total expectations and hash manifest
   in `check_browser_extraction.aln`. Update `verify-browser`, `verify-domains`, `VERIFY_DOMAIN_FILES`,
-  `check-lean-extraction.aln`, `sync_doc_lean.aln`, the README's 850 public / 871 total figure and link,
+  `check-lean-extraction.aln`, `sync_doc_checks/lean.aln`, the README's 850 public / 871 total figure and link,
   and the browser and verification guides together. Recount survivors rather than subtracting a regex count.
 - **OS extraction owner, Waves B and C3:** `bench/verify/os/typed_extract/OsSpecTypedExtracted.lean` (662 lines)
   and `OsSpecTypedProofs.lean` (1,111) extract a spec, not a kernel. In B port useful obligations to actual
@@ -1547,7 +1547,7 @@ without charging their lines to the decision totals. Apply the removal transacti
 - **Verification benchmark owner, Wave A:** mark `bench/verify/alien_proofs.lean` and its extracted input as
   Workload 5 benchmark artifacts, not production. Preserve `run-verify-core`, the eight-report axiom check and
   result schema. Compare workload outputs to independent Pure `.aln` answers and test that benchmark declarations
-  cannot enter production totals in `sync_doc_lean.aln`. Keep `bench/u64/U64AluProofs.lean` as a benchmark with
+  cannot enter production totals in `sync_doc_checks/lean.aln`. Keep `bench/u64/U64AluProofs.lean` as a benchmark with
   prefix freshness and arithmetic vectors in the extraction gate, also excluded. The diffusion driver follows 36.
 - **Touch owner, Wave A:** require live pinned comparisons for `lib/touch/verify_touch_theorems.lean` through
   `verify-touch` and `verify-domains`. Replay layout and input events with an off-by-one hit target; retain
@@ -1646,7 +1646,7 @@ For every group:
   `VERIFY_DOMAIN_FILES` and `check-lean-extraction.aln`. Remove `run_verify.aln` dispatch, allowlists, contract
   import and all three required-name chunks plus the 356-name aggregator. Retarget safety negatives S01-S04,
   N6 and N8 in `tests/db/verify_db_neg_test.aln` to surviving contracts. Preserve the media decoy and extracted
-  DB checks. Require `test-db`, and fix `sync_doc_lean.aln` and the DB, CLI and verification inventories.
+  DB checks. Require `test-db`, and fix `sync_doc_checks/lean.aln` and the DB, CLI and verification inventories.
 - **36:** replace the optional `verify-diffusion` recipe and its
   `DiffusionEvalDriver.lean` dependency with an unconditional `check-diffusion` comparison.
   Preserve host tests and any independent external ABI runner.

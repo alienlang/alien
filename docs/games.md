@@ -100,7 +100,7 @@ In addition to the local unsigned mutator drawer inside each game, an isolated o
 
 - **Canonical Ed25519 Signed Framing ([`lib/game/agmp_remote.aln`](../lib/game/agmp_remote.aln),
   [`ext/game/web/game_remote_stream.mjs`](../ext/game/web/game_remote_stream.mjs),
-  [`tools/scripts/alien-games-mutator-srv.aln`](../tools/scripts/alien-games-mutator-srv.aln)):** Verifies
+  [`tools/scripts/games/alien-games-mutator-srv.aln`](../tools/scripts/games/alien-games-mutator-srv.aln)):** Verifies
   `"AGMP1\x00" || u32le(len(game_id)) || game_id || u64le(session_id) || u64le(seq) || u32le(len(src)) || src`
   against a pinned Ed25519 public key, enforcing a client-minted random 64-bit `client_session_id` and
   strict monotonic `seq > last_accepted_seq` anti-replay protection before compilation. Includes an AI

@@ -1,4 +1,4 @@
-;;; tools/scripts/sync_doc_hygiene.aln -- Pure-Alien doc discovery and hygiene guards for sync-doc-links
+;;; tools/scripts/sync_doc_checks/hygiene.aln -- Pure-Alien doc discovery and hygiene guards for sync-doc-links
 ;;;
 ;;; Discovers all non-rendered Markdown docs and benchmark result JSONs across the
 ;;; repository, enforces docs/README.md index coverage, rejects prose em dashes,
@@ -9,7 +9,7 @@
 ;;; Markdown link tails, guards against OSS IP leaks, flags stale pre-migration
 ;;; CLI paths, and enforces Makefile verify:/test-* target, layout-dir, and rendered-lang doc sync.
 
-(module sync_doc_hygiene
+(module sync_doc_checks.hygiene
   (export sdh-discover-doc-files sdh-discover-bench-jsons sdh-check-orphan-docs
           sdh-check-md-hygiene sdh-check-md-hygiene-with sdh-check-json-lines
           sdh-check-bench-jsons sdh-check-bench-jsons-with sdh-check-asset-svgs-with
@@ -22,10 +22,10 @@
   (import sh :as sh)
   (import fs_safe :as fs)
   (import path :as path)
-  (import sync_doc_tables :as sdt)
-  (import sync_doc_mk :as smk)
-  (import sync_doc_lean :as sdl)
-  (import sync_doc_extra :as sde)
+  (import sync_doc_checks.tables :as sdt)
+  (import sync_doc_checks.mk :as smk)
+  (import sync_doc_checks.lean :as sdl)
+  (import sync_doc_checks.extra :as sde)
 
   ;; ===========================================================================
   ;; Pure Core: Case-Insensitive & Byte-Level Scanning Helpers
@@ -763,10 +763,10 @@
                     (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": retired doc 'ALIEN-CRYPTO-DESIGN.md' (use 'CRYPTOGRAPHY.md' or 'CRYPTO-AUDIT-SCOPE.md')") e11)
                     e11))
              (e13 (if (sdh-ci-contains line "audit-all-ptx-sass.py")
-                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": retired script 'audit-all-ptx-sass.py' (use 'tools/scripts/audit-all-ptx-sass.aln')") e12)
+                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": retired script 'audit-all-ptx-sass.py' (use 'tools/scripts/ptx/audit-all-ptx-sass.aln')") e12)
                     e12)))
         (if (sdh-ci-contains line "verify-ptx-repro.py")
-          (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": retired script 'verify-ptx-repro.py' (use 'tools/scripts/verify-ptx-repro.aln')") e13)
+          (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": retired script 'verify-ptx-repro.py' (use 'tools/scripts/ptx/verify-ptx-repro.aln')") e13)
           e13))))
 
   ;; Checks whether name[i..n) consists solely of uppercase ASCII letters, digits, or underscores.
@@ -2423,7 +2423,7 @@
       (sdh-cmc-skip-hws s (fx+ i 1) n)
       i))
 
-  ;; Parses Makefile text for the unique unconditional COMPILER_MODULES assignment via `sync_doc_mk` and returns `(ok . mods)` or `(err . reason)`.
+  ;; Parses Makefile text for the unique unconditional COMPILER_MODULES assignment via `sync_doc_checks.mk` and returns `(ok . mods)` or `(err . reason)`.
   (def sdh-cmc-extract-mods ((mk-txt str)) -> (pair sym any)
     (let ((st (smk/smk-find-single-assign-rhs mk-txt "COMPILER_MODULES")))
       (if (not (and (pairp st) (eq (car st) 'ok)))
@@ -2439,7 +2439,7 @@
         (sdh-cmc-count-paths (cdr paths) (fx+ tot 1)
           (if (or (s/starts-with (sh/basename full) "xa_acr_") (s/starts-with full "src/acr/")) (fx+ acr 1) acr)))))
 
-  ;; Strictly parses a complete $(addprefix src/xa_,...) or $(addprefix src/,...) RHS via `sync_doc_mk` and returns #(tot core acr).
+  ;; Strictly parses a complete $(addprefix src/xa_,...) or $(addprefix src/,...) RHS via `sync_doc_checks.mk` and returns #(tot core acr).
   (def sdh-cmc-parse-rhs ((rhs str)) -> (vec i64)
     (let ((paths (smk/smk-parse-addprefix-rhs rhs "src/xa_" "src/")))
       (if (null paths) (vec 0 0 0) (sdh-cmc-count-paths paths 0 0))))
@@ -2912,6 +2912,6 @@
                             cmap nil)))
                (append scan-errs doc-errs))))))))))
 
-  ;; Delegates live Lean 4 inventory and library-local proof count checks to sync_doc_lean.
+  ;; Delegates live Lean 4 inventory and library-local proof count checks to sync_doc_checks.lean.
   (def sdh-check-lean-inventory ((root str)) -> (list str) (!fs-ro !try)
     (sdl/sdl-check-lean-inventory root)))

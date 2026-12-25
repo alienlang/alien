@@ -31,13 +31,13 @@
 (import sh :as sh)
 (import fs_safe :as fs)
 
-(import bench_docs_svg :as bsvg)
-(import bench_docs_stack_svg :as bstack)
-(import bench_docs_resp_svg :as bresp)
-(import bench_docs_os_svg :as bos)
-(import bench_docs_extra_svg :as bextra)
-(import bench_docs_xml :as bxml)
-(import bench_docs_md :as bmd)
+(import bench_docs.svg :as bsvg)
+(import bench_docs.stack_svg :as bstack)
+(import bench_docs.resp_svg :as bresp)
+(import bench_docs.os_svg :as bos)
+(import bench_docs.extra_svg :as bextra)
+(import bench_docs.xml :as bxml)
+(import bench_docs.md :as bmd)
 
 ;; ===========================================================================
 ;; Marker Block Replacement, Safe Confinement, Atomic Write & Diff Reporting

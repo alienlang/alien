@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/alien_wl_hwsim_interop.aln -- Live OpenSSL & Linux radio-hwsim preflight/interop harness.
+;;; tools/scripts/interop/alien_wl_hwsim_interop.aln -- Live OpenSSL & Linux radio-hwsim preflight/interop harness.
 ;;; Preflights optional host tools (openssl, hostapd, wpa_supplicant, iw) and kernel radio interfaces
 ;;; (/sys/module/mac80211_hwsim, /dev/vhci, /sys/module/mac802154_hwsim). Executes live OpenSSL
 ;;; cross-checks of C-WL1..C-WL6 wire crypto when openssl is present, verifies exact OpenSSL-pinned
@@ -90,11 +90,11 @@
   (let ((args (cdr (sys-argv))))
     (cond
       ((and (pairp args) (null (cdr args)) (or (equal (car args) "--help") (equal (car args) "-h")))
-       (progn (print "usage: tools/scripts/alien_wl_hwsim_interop.aln [--help]") 0))
+       (progn (print "usage: tools/scripts/interop/alien_wl_hwsim_interop.aln [--help]") 0))
       ((pairp args)
        (progn
          (print-err (cat "alien_wl_hwsim_interop: unknown argument '" (car args) "'"))
-         (print-err "usage: tools/scripts/alien_wl_hwsim_interop.aln [--help]")
+         (print-err "usage: tools/scripts/interop/alien_wl_hwsim_interop.aln [--help]")
          2))
       (t
        (let* ((ossl (sh/which "openssl"))

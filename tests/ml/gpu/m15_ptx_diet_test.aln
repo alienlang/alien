@@ -139,7 +139,7 @@
          (r3h (sh/exec-cmd (append (cons cc (rt-flags))
                                    (list (cat "-I" stage) "-fPIC" "-fvisibility=hidden" "-E"
                                          (sh/path-join stage "rt_cuda_hopper_soc.c") "-o" hsoc-i)) ""))
-         (r3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tools/scripts/pack-ptx.aln" "--src" stage
+         (r3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tools/scripts/ptx/pack-ptx.aln" "--src" stage
                                 "--out" (sh/path-join tmp "ov") "--pre" rt-i "--pre" lib-i "--pre" hsoc-i
                                 "--emit-corpus" (sh/path-join tmp "corpus") "--quiet") "")))
     (check! (cat "preprocess runtime TUs: " (at r1 2) (at r2 2) (at r3h 2))

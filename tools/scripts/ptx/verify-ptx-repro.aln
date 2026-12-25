@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/verify-ptx-repro.aln -- Verify (or regenerate with --write) Alien-ML CUDA-source-backed PTX
+;;; tools/scripts/ptx/verify-ptx-repro.aln -- Verify (or regenerate with --write) Alien-ML CUDA-source-backed PTX
 ;;;
 ;;; Run without arguments to verify the 0 remaining generator-backed headers under ext/ml/ (all retired).
 ;;; Use --write HEADER_STEM to regenerate one header after changing its device source,
@@ -675,11 +675,11 @@
           (if (fx> (len err) 0) (print-err err) 0)
           (run-all-generators self-exe repo (cdr gens) (or failed (not (fx= rc 0)))))))))
 
-;; Derives the default repository root from ALIEN_SCRIPT_PATH (parent of tools/scripts), falling back to ".".
+;; Derives the default repository root from ALIEN_SCRIPT_PATH (this script is in tools/scripts/ptx), falling back to ".".
 (def- default-repo-dir () -> str (!fs-ro !exec)
   (let ((sp (sh/getenv "ALIEN_SCRIPT_PATH")))
     (if (and (stringp sp) (fx> (len sp) 0))
-      (let ((cand (sh/dirname (sh/dirname (sh/dirname sp)))))
+      (let ((cand (sh/dirname (sh/dirname (sh/dirname (sh/dirname sp))))))
         (if (sh/dir-p (sh/path-join cand "ext/ml")) cand "."))
       ".")))
 

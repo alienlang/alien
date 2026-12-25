@@ -1,6 +1,6 @@
-;;; tools/scripts/bench_docs_resp_svg.aln -- Mobile-first responsive Light/Dark SVG builders for update-bench-docs
+;;; tools/scripts/bench_docs/resp_svg.aln -- Mobile-first responsive Light/Dark SVG builders for update-bench-docs
 
-(module bench_docs_resp_svg
+(module bench_docs.resp_svg
   (export build-responsive-svgs svg-to-dark wrap-panel-svg emit-pair panel-dir stack-panel-pair
     stack-panel-pairs
           resp-est-w resp-wrap-lines resp-wrap-card resp-emit-header resp-emit-badge
@@ -8,9 +8,9 @@
   (import str :as s)
   (import sjson :as j)
   (import sh :as sh)
-  (import bench_docs_common)
-  (import bench_docs_svg :as bsvg)
-  (import bench_docs_stack_svg :as bstack)
+  (import bench_docs.common)
+  (import bench_docs.svg :as bsvg)
+  (import bench_docs.stack_svg :as bstack)
 
   ;; ===========================================================================
   ;; Single-Pass Light-to-Dark Palette Mapper

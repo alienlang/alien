@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/emit-game-sfx.aln -- Emits and audits adsp_game_sfx.unshared.wasm
+;;; tools/scripts/games/emit-game-sfx.aln -- Emits and audits adsp_game_sfx.unshared.wasm
 ;;; directly from Alien's audio_rt DSP compiler (synth64_unfused 64-voice polyphonic SVF+ADSR synth).
 
 (import audio_rt.kernels_w2 :as kw2)
@@ -102,7 +102,7 @@
      (cons 'err (cat "unknown option: " (car args))))
     (t (cons 'ok (car args)))))
 
-;; CLI entrypoint for tools/scripts/emit-game-sfx.aln.
+;; CLI entrypoint for tools/scripts/games/emit-game-sfx.aln.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
   (let* ((cargs (cli-args))
          (args (if (not (null cargs)) cargs (cdr (sys-argv))))

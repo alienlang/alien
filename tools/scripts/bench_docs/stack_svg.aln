@@ -1,14 +1,14 @@
-;;; tools/scripts/bench_docs_stack_svg.aln -- Linear-scale SVG chart builders for AlienDB, AlienWeb, AlienDW, and A100 GPU ML
+;;; tools/scripts/bench_docs/stack_svg.aln -- Linear-scale SVG chart builders for AlienDB, AlienWeb, AlienDW, and A100 GPU ML
 
-(module bench_docs_stack_svg
+(module bench_docs.stack_svg
   (export build-svg-db build-svg-web build-svg-dw build-svg-ml-a100
           emit-stack-panel db-collect-rows db-fmt-ms db-panel-badge
           web-collect-rows-key web-fmt-rate web-panel-badge
           a100-collect-rows a100-row-pairs a100-tally-pairs a100-panel-badge)
   (import str :as s)
   (import sjson :as j)
-  (import bench_docs_common)
-  (import bench_docs_svg :as bsvg)
+  (import bench_docs.common)
+  (import bench_docs.svg :as bsvg)
 
   ;; ===========================================================================
   ;; Shared Stack SVG Helpers

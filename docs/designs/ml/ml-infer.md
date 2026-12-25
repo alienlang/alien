@@ -4,7 +4,7 @@
 - **Implemented surface**: `PATH="$PWD/build:$PATH" ./tests/ml/run_ml_tests.aln m9` (repo root) runs the landed RecSys, paging/proofs, quantization, sampling/speculative decoding, Round 4 and Round 5 regressions, serving, and closed-loop RLVR suites plus the `train_dlrm.aln` and `rlvr_loop_demo.aln` examples.
   - The paging/proof suite checks 35 theorems (18 in `verify_paged_kv.aln`, 17 in `verify_infer.aln`) natively and with real Lean 4.
   - The standalone `verify` JSON certificate covers **10 pure formal ML modules** (`209` extracted Lean 4 `0 sorry` theorems: the five M8 modules, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln`), plus `391` hand-modeled theorems in `bench/verify/ml/*.lean` (**600 total, `0 sorry`**).
-  - **80 built-in PTX modules / 372 0-spill kernels** verified by `tools/scripts/audit-all-ptx-sass.aln`. `bench/ml/bench_infer.aln` is the measured benchmark.
+  - **80 built-in PTX modules / 372 0-spill kernels** verified by `tools/scripts/ptx/audit-all-ptx-sass.aln`. `bench/ml/bench_infer.aln` is the measured benchmark.
 - **Target Repo**: `alienlang/alien` (strictly scoped to `lib/ml/`, `ext/ml/`, `tests/ml/`, `examples/ml/`, `bench/ml/`, `docs/`)
 - **Prerequisites (Already Landed on `origin/main`)**:
   - `M0-M7` + Perf R1 (`8054a4b`..`fbf19d8`: numeric/shape substrate, Alien-S-GPU / PTX 7.x / SIMT race sim, C11/CUDA/cuBLAS/NCCL runtime `ext/ml/alien_ml_rt.c` with AVX-512F microkernels up to 233 GF/s, inline RPC, `DT_U8`; reverse-mode AD, fusion, `hf_gpt2.aln`, `hf_llama.aln`, `bpe.aln`, `lora.aln`, `pytree_uniq.aln`, `defkernel.aln`, `triton.aln` `deftile` tile GPU DSL).

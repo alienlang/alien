@@ -138,7 +138,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     [`emit_shaders_cli.aln`](../ext/ml/kernels/emit_shaders_cli.aln) `--only vulkan-spirv`), and Pure-Alien
     Metal MSL overlays (`ext/ml/build/rt_metal_msl_gen.h`, controlled independently by `ML_GEN_MSL ?= 1`,
     via the same script with `--only metal-msl`), and runs
-    [`tools/scripts/pack-ptx.aln`](../tools/scripts/pack-ptx.aln) through `build/alien-run`, compiling both
+    [`tools/scripts/ptx/pack-ptx.aln`](../tools/scripts/ptx/pack-ptx.aln) through `build/alien-run`, compiling both
     binaries from a generated overlay (`ext/ml/build/ptx_z/`, with `MANIFEST.txt` and the `rt_ptxz_pool.h`
     blob registry) in which every large embedded PTX literal is an LZMA blob;
     [`ext/ml/rt_ptx_codec.h`](../ext/ml/rt_ptx_codec.h) (backed by freestanding Typed Alien-S
@@ -1309,7 +1309,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make record-bench-history` / `make check-bench-regressions`:** Maintain and audit Alien's append-only
   longitudinal benchmark history ledgers under [`bench/history/`](../bench/history/README.md)
   (`core_compile.jsonl`, `suites_summary.jsonl`, and `perf_guard.jsonl`, Schema v1) via
-  [`tools/scripts/bench_history.aln`](../tools/scripts/bench_history.aln) (pure Alien; also supports
+  [`tools/scripts/history/bench_history.aln`](../tools/scripts/history/bench_history.aln) (pure Alien; also supports
   `--backfill` from git history and `--summary` for full trajectory and historical regression timelines).
   `make record-bench-history` (`--record`) idempotently appends changed `HEAD` snapshots from live
   working-tree benchmark JSONs. `make check-bench-regressions` (`--check`, extra flags via
@@ -3014,7 +3014,7 @@ All major subsystem and formal-verification runners support parallel execution a
     `alien-lean` extraction check + 21 Lean 4 theorems over
     `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard}.aln`, `0 sorry` (zero skipped proof
     steps inside Lean), standard axioms only).
-  - **Parallelism & Tier Knobs:** `make games-site` builds `build/games-site/` directly for local preview or static Pages deployment; companion scripts [`tools/scripts/alien-games.aln`](../tools/scripts/alien-games.aln) and [`tools/scripts/emit-game-sfx.aln`](../tools/scripts/emit-game-sfx.aln) provide CLI packaging and Wasm SFX generation.
+  - **Parallelism & Tier Knobs:** `make games-site` builds `build/games-site/` directly for local preview or static Pages deployment; companion scripts [`tools/scripts/alien-games.aln`](../tools/scripts/alien-games.aln) and [`tools/scripts/games/emit-game-sfx.aln`](../tools/scripts/games/emit-game-sfx.aln) provide CLI packaging and Wasm SFX generation.
 - **`make test-dw`:**
   - **Runner / Behavior:** `tests/run_pkg_test.aln dw` (AlienDW warehouse + loopback `dw.dist_net` suite)
   - **Parallelism & Tier Knobs:** `PKG_TEST_FAST=1`

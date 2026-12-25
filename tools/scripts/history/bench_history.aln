@@ -1,14 +1,14 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/bench_history.aln -- Longitudinal benchmark history ledger & regression detector.
+;;; tools/scripts/history/bench_history.aln -- Longitudinal benchmark history ledger & regression detector.
 ;;; Pure-Alien CLI (using lib/{sjson,sh}) maintaining append-only JSONL time series under
 ;;; bench/history/{core_compile,suites_summary,perf_guard}.jsonl and detecting P0/P1 regressions
 ;;; against both immediate predecessors and all-time historical bests within matching host profiles.
 ;;;
 ;;; Usage:
-;;;   ./build/alien-run --lib-dir lib tools/scripts/bench_history.aln --backfill [--root <dir>] [--force]
-;;;   ./build/alien-run --lib-dir lib tools/scripts/bench_history.aln --record [--root <dir>] [--allow-dirty] [--perf-guard-json <path>] [--cohort-bridge]
-;;;   ./build/alien-run --lib-dir lib tools/scripts/bench_history.aln --check [--root <dir>] [--json] [--strict]
-;;;   ./build/alien-run --lib-dir lib tools/scripts/bench_history.aln --summary [--root <dir>]
+;;;   ./build/alien-run --lib-dir lib tools/scripts/history/bench_history.aln --backfill [--root <dir>] [--force]
+;;;   ./build/alien-run --lib-dir lib tools/scripts/history/bench_history.aln --record [--root <dir>] [--allow-dirty] [--perf-guard-json <path>] [--cohort-bridge]
+;;;   ./build/alien-run --lib-dir lib tools/scripts/history/bench_history.aln --check [--root <dir>] [--json] [--strict]
+;;;   ./build/alien-run --lib-dir lib tools/scripts/history/bench_history.aln --summary [--root <dir>]
 
 (import sh :as sh)
 (import sjson :as j)

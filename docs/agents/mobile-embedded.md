@@ -57,4 +57,4 @@ Whenever building, updating, or deploying any interactive web or GitHub Pages Wa
   (`<= 1.5 MiB` / `1,572,864 B` single-panel default; explicit cap for stacked multi-device captures).
   Visually inspect real keyframes and embed in BOTH `README.md` (icon-table row AND pillar section with a
   concise caption) and the owning Pillar Guide.
-- **Mobile SVG Readability Floor (`358px` Phone Viewport):** Author SVGs targeting `effective_px >= 12.0px` for badges/captions, `>= 13.0px` for bar labels, and `>= 15.0px` for headings (with `tools/scripts/bench_docs_xml.aln` mechanically enforcing the `11.5px` floor via `./tools/scripts/update-bench-docs.aln --check`; full rules in [`docs/agents/docs.md`](docs.md)).
+- **Mobile SVG Readability Floor (`358px` Phone Viewport):** Author SVGs targeting `effective_px >= 12.0px` for badges/captions, `>= 13.0px` for bar labels, and `>= 15.0px` for headings (with `tools/scripts/bench_docs/xml.aln` mechanically enforcing the `11.5px` floor via `./tools/scripts/update-bench-docs.aln --check`; full rules in [`docs/agents/docs.md`](docs.md)).

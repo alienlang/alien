@@ -1,9 +1,9 @@
-;;; tools/scripts/bench_docs_xml.aln -- Pure Alien XML parser and SVG bounds validator for update-bench-docs
+;;; tools/scripts/bench_docs/xml.aln -- Pure Alien XML parser and SVG bounds validator for update-bench-docs
 
-(module bench_docs_xml
+(module bench_docs.xml
   (export validate-svg)
   (import str :as s)
-  (import bench_docs_common)
+  (import bench_docs.common)
 
   ;; ===========================================================================
   ;; Pure Alien XML Parser & SVG Bounds Validator

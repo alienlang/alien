@@ -1,13 +1,13 @@
-;;; tools/scripts/bench_docs_extra_svg.aln -- Mobile-first responsive Light/Dark SVGs for concurrency, ML-inf, verif, tokens, code/bin, TechEmpower & MVC
+;;; tools/scripts/bench_docs/extra_svg.aln -- Mobile-first responsive Light/Dark SVGs for concurrency, ML-inf, verif, tokens, code/bin, TechEmpower & MVC
 
-(module bench_docs_extra_svg
+(module bench_docs.extra_svg
   (export build-extra-responsive-svgs)
   (import str :as s)
   (import sjson :as j)
   (import sh :as sh)
-  (import bench_docs_common)
-  (import bench_docs_svg :as bsvg)
-  (import bench_docs_resp_svg :as bresp)
+  (import bench_docs.common)
+  (import bench_docs.svg :as bsvg)
+  (import bench_docs.resp_svg :as bresp)
 
   ;; ===========================================================================
   ;; Helper Primitives

@@ -631,7 +631,7 @@ with torch.inference_mode():
 (def- run-in-temp! ((py str) (runner str) (daemon str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((gen (sys-exec (list py "-c" (fixture-python) dir) ""))
          (_ (check (cat "PyTorch fixtures: " (str (at gen 2))) (fx= (at gen 0) 0)))
-         (build (sys-exec (list runner "--lib-dir" "lib" "--build-only" "tools/scripts/alien-recsys-import.aln") ""))
+         (build (sys-exec (list runner "--lib-dir" "lib" "--build-only" "tools/scripts/interop/alien-recsys-import.aln") ""))
          (_ (check (cat "build CLI: " (str (at build 2))) (fx= (at build 0) 0)))
          (bin (sx/trim (at build 1)))
          (wrap (sh/path-join dir "cli-wrap.sh"))
