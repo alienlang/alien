@@ -1,0 +1,841 @@
+;;; tests/alien_s/alien_s_s1_fuzz_ref.aln -- Pure-Alien hosted reference interpreter for Typed Alien-S S1 fuzz
+;;; Replaces tests/alien_s_s1_fuzz_ref.c with a definitional AST evaluator over exact arbitrary-precision int
+;;; modulo 2^64, completely independent of Typed Alien-S lowering, AIR-L optimization, and x86-64/AArch64 codegen.
+;;;
+;;; Semantics mirrored directly from the S1 specification:
+;;;   - Exact 64-bit two's-complement wrapping arithmetic over arbitrary-precision int
+;;;   - Shift counts masked modulo 64; clz(0) = ctz(0) = 64; exact 128-bit mulh / umulh
+;;;   - First-principles C ABI natural and :packed struct layout computation from (struct-layout ...) forms
+;;;   - Checked slice accesses and sub-64-bit store range checks that trap (exit 99, empty stdout)
+;;;   - Fail-closed fixnum narrowing and buffer-capacity bounds checks on at-unchecked
+;;;   - Explicit continuation-stack compiler and CEK evaluator (zero non-tail recursion)
+;;;
+;;; Usage:
+;;;   ref-bin batch <mod.sexp> <cases.txt> <out-log.txt>
+;;;   ref-bin one <mod.sexp> <case-line>
+
+(import str :as s)
+
+;; ===========================================================================
+;; Exact arbitrary-precision 64-bit two's-complement arithmetic (mod 2^64)
+;; ===========================================================================
+
+;; 2^64, 2^63, 2^128, and 2^32 as exact arbitrary-precision integers.
+(def- m64 () -> int 18446744073709551616)
+(def- s64 () -> int 9223372036854775808)
+(def- m128 () -> int 340282366920938463463374607431768211456)
+(def- m32 () -> int 4294967296)
+
+;; Build powers-of-two table 2^0..2^64 once.
+(def- build-pow2 ((k i64) (p int) (v (!vec int))) -> (vec int)
+  (if (fx> k 64)
+    v
+    (build-pow2 (fx+ k 1) (* p 2) (put v k p))))
+
+;; Count set bits of byte b in [0..255].
+(def- byte-pop ((b i64) (acc i64)) -> i64
+  (if (fx= b 0) acc (byte-pop (fx/ b 2) (fx+ acc (fxand b 1)))))
+
+;; Build 256-entry byte popcount lookup table once.
+(def- build-pop8 ((i i64) (v (!vec i64))) -> (vec i64)
+  (if (fx>= i 256)
+    v
+    (build-pop8 (fx+ i 1) (put v i (byte-pop i 0)))))
+
+;; Runtime math tables passed into the evaluator (zero global mutable state).
+(struct MathTbl (pow2 (vec int)) (pop8 (vec i64)))
+
+;; Convert any exact int to unsigned [0, 2^64 - 1].
+(def- to-u64 ((x int)) -> int
+  (let ((r (mod x (m64))))
+    (if (< r 0) (+ r (m64)) r)))
+
+;; Convert any exact int to signed two's-complement [-2^63, 2^63 - 1].
+(def- to-i64 ((x int)) -> int
+  (let ((u (to-u64 x)))
+    (if (>= u (s64)) (- u (m64)) u)))
+
+;; Narrow an exact int to fixnum i64, failing closed on out-of-range values.
+(def- as-fx ((x int)) -> i64
+  (if (fixnump x) x (error (cat "S1_REF_INTERNAL: int out of fixnum range: " (str x)))))
+
+;; Mask shift count modulo 64 into a fixnum [0..63].
+(def- mask64 ((n int)) -> i64
+  (let* ((r (mod n 64))
+         (p (if (< r 0) (+ r 64) r)))
+    (as-fx p)))
+
+;; Exact wrapping binary arithmetic.
+(def- s1-add ((a int) (b int)) -> int (to-i64 (+ a b)))
+(def- s1-sub ((a int) (b int)) -> int (to-i64 (- a b)))
+(def- s1-mul ((a int) (b int)) -> int (to-i64 (* a b)))
+(def- s1-neg ((a int)) -> int (to-i64 (- 0 a)))
+(def- s1-not ((a int)) -> int (to-i64 (- (- 0 a) 1)))
+
+;; Exact masked logical/arithmetic shifts.
+(def- s1-shl ((mt MathTbl) (a int) (n int)) -> int
+  (to-i64 (* (to-u64 a) (vec-ref (mathtbl-pow2 mt) (mask64 n)))))
+
+(def- s1-shr ((mt MathTbl) (a int) (n int)) -> int
+  (to-i64 (/ (to-u64 a) (vec-ref (mathtbl-pow2 mt) (mask64 n)))))
+
+(def- s1-sar ((mt MathTbl) (a int) (n int)) -> int
+  (let* ((k (mask64 n))
+         (p2 (mathtbl-pow2 mt))
+         (u (/ (to-u64 a) (vec-ref p2 k)))
+         (u2 (if (and (< a 0) (fx> k 0)) (+ u (- (m64) (vec-ref p2 (fx- 64 k)))) u)))
+    (to-i64 u2)))
+
+;; Exact 64-bit bitwise operations via split 32-bit unsigned halves.
+(def- s1-bitop ((op i64) (a int) (b int)) -> int
+  (let* ((ua (to-u64 a)) (ub (to-u64 b))
+         (alo (as-fx (mod ua (m32)))) (ahi (as-fx (/ ua (m32))))
+         (blo (as-fx (mod ub (m32)))) (bhi (as-fx (/ ub (m32))))
+         (rlo (cond ((fx= op 0) (fxand alo blo)) ((fx= op 1) (fxor alo blo)) (t (fxxor alo blo))))
+         (rhi (cond ((fx= op 0) (fxand ahi bhi)) ((fx= op 1) (fxor ahi bhi)) (t (fxxor ahi bhi)))))
+    (to-i64 (+ (* rhi (m32)) rlo))))
+
+;; Exact binary-search clz over unsigned 64-bit integer u > 0.
+(def- clz-bs ((p2 (vec int)) (u int) (lo i64) (hi i64)) -> i64
+  (if (fx= lo hi)
+    (fx- 63 lo)
+    (let ((mid (fx/ (fx+ (fx+ lo hi) 1) 2)))
+      (if (>= u (vec-ref p2 mid)) (clz-bs p2 u mid hi) (clz-bs p2 u lo (fx- mid 1))))))
+
+(def- s1-clz ((mt MathTbl) (a int)) -> int
+  (let ((u (to-u64 a))) (if (= u 0) 64 (clz-bs (mathtbl-pow2 mt) u 0 63))))
+
+;; Exact binary-search ctz over unsigned 64-bit integer u > 0.
+(def- ctz-bs ((p2 (vec int)) (u int) (lo i64) (hi i64)) -> i64
+  (if (fx= lo hi)
+    lo
+    (let ((mid (fx/ (fx+ (fx+ lo hi) 1) 2)))
+      (if (= (mod u (vec-ref p2 mid)) 0) (ctz-bs p2 u mid hi) (ctz-bs p2 u lo (fx- mid 1))))))
+
+(def- s1-ctz ((mt MathTbl) (a int)) -> int
+  (let ((u (to-u64 a))) (if (= u 0) 64 (ctz-bs (mathtbl-pow2 mt) u 0 63))))
+
+;; Exact 8-byte popcnt over unsigned 64-bit integer.
+(def- popcnt-loop ((pop8 (vec i64)) (u int) (k i64) (acc i64)) -> i64
+  (if (fx<= k 0)
+    acc
+    (popcnt-loop pop8 (/ u 256) (fx- k 1) (fx+ acc (vec-ref pop8 (as-fx (mod u 256)))))))
+
+(def- s1-popcnt ((mt MathTbl) (a int)) -> int
+  (popcnt-loop (mathtbl-pop8 mt) (to-u64 a) 8 0))
+
+;; Exact 8-byte bswap64 over unsigned 64-bit integer.
+(def- bswap-loop ((u int) (k i64) (acc int)) -> int
+  (if (fx<= k 0)
+    acc
+    (bswap-loop (/ u 256) (fx- k 1) (+ (* acc 256) (mod u 256)))))
+
+(def- s1-bswap ((a int)) -> int
+  (to-i64 (bswap-loop (to-u64 a) 8 0)))
+
+;; Exact 128-bit unsigned and signed high-half multiplication.
+(def- s1-umulh ((a int) (b int)) -> int
+  (to-i64 (/ (* (to-u64 a) (to-u64 b)) (m64))))
+
+(def- s1-mulh ((a int) (b int)) -> int
+  (let* ((p (* a b))
+         (up (if (< p 0) (+ p (m128)) p)))
+    (to-i64 (/ up (m64)))))
+
+;; ===========================================================================
+;; First-principles C ABI struct layout engine (natural and :packed)
+;; ===========================================================================
+
+;; Byte width and natural alignment of an S1 struct field type symbol.
+(def- field-type-width ((ty any)) -> i64
+  (cond
+    ((eq ty 'u8) 1)
+    ((eq ty 'u16) 2)
+    ((eq ty 'u32) 4)
+    ((or (eq ty 'u64) (eq ty 'i64)) 8)
+    (t (error (cat "S1_REF_INTERNAL: unknown field type " (str ty))))))
+
+;; Round off upward to a multiple of align (a power of two >= 1).
+(def- align-up ((off i64) (al i64)) -> i64
+  (let ((rem (fxmod off al)))
+    (if (fx= rem 0) off (fx+ off (fx- al rem)))))
+
+;; Compute field (offset . width) map and total padded struct size.
+(def- layout-fields ((fs list) (packed bool) (off i64) (max-al i64) (fm (map str (pair i64 i64))))
+  -> (pair i64 (map str (pair i64 i64)))
+  (if (null fs)
+    (cons (align-up off (if packed 1 max-al)) fm)
+    (let* ((f (car fs))
+           (fname (symbol-to-string (car f)))
+           (w (field-type-width (nth 1 f)))
+           (al (if packed 1 w))
+           (off1 (align-up off al))
+           (mal2 (if (fx> al max-al) al max-al)))
+      (layout-fields (cdr fs) packed (fx+ off1 w) mal2 (put fm fname (cons off1 w))))))
+
+;; Collected layout metadata for all (struct-layout ...) forms in a module.
+(struct Layouts (sizes (map str i64)) (fields (map str (map str (pair i64 i64)))))
+
+;; Register all (struct-layout ...) forms from top-level module forms.
+(def- collect-layouts ((forms list) (sz (map str i64)) (fl (map str (map str (pair i64 i64))))) -> Layouts
+  (if (null forms)
+    (make-layouts sz fl)
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'struct-layout))
+        (let* ((packed (eq (nth 1 f) ':packed))
+               (sname (symbol-to-string (if packed (nth 2 f) (nth 1 f))))
+               (fdefs (if packed (cdr (cdr (cdr f))) (cdr (cdr f))))
+               (res (layout-fields fdefs packed 0 1 (make-map))))
+          (collect-layouts (cdr forms) (put sz sname (car res)) (put fl sname (cdr res))))
+        (collect-layouts (cdr forms) sz fl)))))
+
+;; Look up sizeof(sname).
+(def- layout-sizeof ((ls Layouts) (sname str)) -> i64
+  (let ((v (get-or (layouts-sizes ls) sname -1)))
+    (if (fx< v 0) (error (cat "S1_REF_INTERNAL: unknown struct " sname)) v)))
+
+;; Look up (offset . width) of (sname, fname).
+(def- layout-field ((ls Layouts) (sname str) (fname str)) -> (pair i64 i64)
+  (let ((fm (get-or (layouts-fields ls) sname (make-map))))
+    (if (has fm fname)
+      (get fm fname)
+      (error (cat "S1_REF_INTERNAL: unknown field " sname "." fname)))))
+
+;; ===========================================================================
+;; Explicit continuation-stack AST compiler (zero non-tail recursion)
+;; ===========================================================================
+
+;; Compiled leaf function: name, parameter count, total local slot count, compiled body statements.
+(struct S1Fn (name str) (nparams i64) (nslots i64) (body (list any)))
+
+;; Compiled S1 module: math tables, function vector, entry indices for s1_parse and s1_main.
+(struct S1Mod (mt MathTbl) (fns (vec S1Fn)) (parse-id i64) (main-id i64))
+
+;; Compiler machine state: mode 0=enter form, 1=deliver node to stack, 2=done.
+(struct CompSt (mode i64) (cur any) (env (map str i64)) (next i64) (stk (list any)))
+
+;; Collect function name -> index map for all (def ...) forms.
+(def- collect-fn-ids ((forms list) (idx i64) (m (map str i64))) -> (map str i64)
+  (if (null forms)
+    m
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'def))
+        (collect-fn-ids (cdr forms) (fx+ idx 1) (put m (symbol-to-string (nth 1 f)) idx))
+        (collect-fn-ids (cdr forms) idx m)))))
+
+;; Allocate sequential parameter slots starting at 0; returns (env-map . next-slot).
+(def- bind-params ((ps list) (slot i64) (env (map str i64))) -> (pair (map str i64) i64)
+  (if (null ps)
+    (cons env slot)
+    (bind-params (cdr ps) (fx+ slot 1) (put env (symbol-to-string (car (car ps))) slot))))
+
+;; Unary op subcodes: 0:neg 1:bit-not 2:clz 3:ctz 4:popcnt 5:bswap64
+(def- unary-code ((op any)) -> i64
+  (cond ((eq op 'neg) 0) ((eq op 'bit-not) 1) ((eq op 'clz) 2)
+        ((eq op 'ctz) 3) ((eq op 'popcnt) 4) ((eq op 'bswap64) 5) (t -1)))
+
+;; Binary op subcodes:
+;;  0:+ 1:- 2:* 3:bit-and 4:bit-or 5:bit-xor 6:shl 7:shr 8:sar 9:umulh 10:mulh
+;; 11:= 12:!= 13:< 14:<= 15:> 16:>= 17:u< 18:u<= 19:u> 20:u>=
+(def- bin-code ((op any)) -> i64
+  (cond ((eq op '+) 0) ((eq op '-) 1) ((eq op '*) 2) ((eq op 'bit-and) 3) ((eq op 'bit-or) 4)
+        ((eq op 'bit-xor) 5) ((eq op 'shl) 6) ((eq op 'shr) 7) ((eq op 'sar) 8) ((eq op 'umulh) 9)
+        ((eq op 'mulh) 10) ((eq op '=) 11) ((eq op '!=) 12) ((eq op '<) 13) ((eq op '<=) 14)
+        ((eq op '>) 15) ((eq op '>=) 16) ((eq op 'u<) 17) ((eq op 'u<=) 18) ((eq op 'u>) 19)
+        ((eq op 'u>=) 20) (t -1)))
+
+;; Look up a lexical slot in env or fail loudly.
+(def- env-slot ((env (map str i64)) (sym any)) -> i64
+  (let* ((nm (symbol-to-string sym))
+         (sl (get-or env nm -1)))
+    (if (fx< sl 0) (error (cat "S1_REF_INTERNAL: unbound var " nm)) sl)))
+
+;; Transition to compiling a list of forms xs in env, pushing a list-continuation frame if non-empty.
+(def- comp-start-list ((xs list) (env (map str i64)) (next i64) (stk (list any))) -> CompSt
+  (if (null xs)
+    (make-compst 1 nil env next stk)
+    (make-compst 0 (car xs) env next (cons (vec 18 (cdr xs) nil env) stk))))
+
+;; Enter memory, struct, or arithmetic S1 form (non-recursive).
+(def- comp-enter-op ((ls Layouts) (fids (map str i64)) (x any) (op any) (env (map str i64))
+                     (next i64) (stk (list any))) -> CompSt
+  (cond
+    ((eq op 'call-leaf)
+     (let* ((cname (symbol-to-string (nth 1 x)))
+            (cid (get-or fids cname -1)))
+       (if (fx< cid 0) (error (cat "S1_REF_INTERNAL: unknown callee " cname))
+         (comp-start-list (cdr (cdr x)) env next (cons (vec 20 cid) stk)))))
+    ((eq op 'at-unchecked)
+     (make-compst 0 (nth 2 x) env next (cons (vec 4 (env-slot env (nth 1 x))) stk)))
+    ((or (eq op 'at) (eq op 'load-u16) (eq op 'load-u32) (eq op 'load-u64))
+     (let ((w (cond ((eq op 'at) 1) ((eq op 'load-u16) 2) ((eq op 'load-u32) 4) (t 8))))
+       (make-compst 0 (nth 2 x) env next (cons (vec 5 (env-slot env (nth 1 x)) w) stk))))
+    ((or (eq op 'put!) (eq op 'put-u16!) (eq op 'put-u32!) (eq op 'put-u64!))
+     (let ((w (cond ((eq op 'put!) 1) ((eq op 'put-u16!) 2) ((eq op 'put-u32!) 4) (t 8))))
+       (make-compst 0 (nth 2 x) env next (cons (vec 9 (env-slot env (nth 1 x)) w (nth 3 x) env) stk))))
+    ((eq op 'field-get)
+     (let ((fw (layout-field ls (symbol-to-string (nth 1 x)) (symbol-to-string (nth 2 x)))))
+       (make-compst 0 (nth 4 x) env next (cons (vec 6 (env-slot env (nth 3 x)) (car fw) (cdr fw)) stk))))
+    ((eq op 'field-put!)
+     (let ((fw (layout-field ls (symbol-to-string (nth 1 x)) (symbol-to-string (nth 2 x)))))
+       (make-compst 0 (nth 4 x) env next (cons (vec 11 (env-slot env (nth 3 x)) (car fw) (cdr fw) (nth 5 x) env) stk))))
+    ((fx>= (unary-code op) 0)
+     (make-compst 0 (nth 1 x) env next (cons (vec 2 (unary-code op)) stk)))
+    ((fx>= (bin-code op) 0)
+     (make-compst 0 (nth 1 x) env next (cons (vec 7 (bin-code op) (nth 2 x) env) stk)))
+    (t (error (cat "S1_REF_INTERNAL: unsupported form " (str op))))))
+
+;; Enter one S1 form in mode 0 (non-recursive).
+(def- comp-enter ((ls Layouts) (fids (map str i64)) (st CompSt)) -> CompSt
+  (let ((x (compst-cur st)) (env (compst-env st)) (next (compst-next st)) (stk (compst-stk st)))
+    (cond
+      ((numberp x) (make-compst 1 (vec 0 x) env next stk))
+      ((symbolp x) (make-compst 1 (vec 1 (env-slot env x)) env next stk))
+      ((not (pairp x)) (error (cat "S1_REF_INTERNAL: unexpected form " (str x))))
+      (t
+       (let ((op (car x)))
+         (cond
+           ((eq op 'sizeof) (make-compst 1 (vec 0 (layout-sizeof ls (symbol-to-string (nth 1 x)))) env next stk))
+           ((eq op 'offsetof)
+            (let ((fw (layout-field ls (symbol-to-string (nth 1 x)) (symbol-to-string (nth 2 x)))))
+              (make-compst 1 (vec 0 (car fw)) env next stk)))
+           ((eq op 'len) (make-compst 1 (vec 16 (env-slot env (nth 1 x))) env next stk))
+           ((eq op 'break) (make-compst 1 (vec 13) env next stk))
+           ((eq op 'return) (make-compst 0 (nth 1 x) env next (cons (vec 1 14) stk)))
+           ((eq op 'not) (make-compst 0 (nth 1 x) env next (cons (vec 1 6) stk)))
+           ((eq op 'and) (comp-start-list (cdr x) env next (cons (vec 19 4) stk)))
+           ((eq op 'or) (comp-start-list (cdr x) env next (cons (vec 19 5) stk)))
+           ((eq op 'progn) (comp-start-list (cdr x) env next (cons (vec 19 8) stk)))
+           ((eq op 'set!) (make-compst 0 (nth 2 x) env next (cons (vec 3 (env-slot env (nth 1 x))) stk)))
+           ((eq op 'if)
+            (let ((he (fx= (length x) 4)))
+              (make-compst 0 (nth 1 x) env next (cons (vec 13 (nth 2 x) (if he (nth 3 x) nil) he env) stk))))
+           ((eq op 'while) (make-compst 0 (nth 1 x) env next (cons (vec 16 (cdr (cdr x)) env) stk)))
+           ((eq op 'let)
+            (let ((bds (nth 1 x)) (bf (cdr (cdr x))))
+              (if (null bds) (comp-start-list bf env next (cons (vec 23 9 nil) stk))
+                (let ((bd (car bds)))
+                  (make-compst 0 (nth 2 bd) env next
+                    (cons (vec 21 (symbol-to-string (nth 0 bd)) (cdr bds) env env nil bf) stk))))))
+           ((eq op 'let*)
+            (let ((bds (nth 1 x)) (bf (cdr (cdr x))))
+              (if (null bds) (comp-start-list bf env next (cons (vec 23 10 nil) stk))
+                (let ((bd (car bds)))
+                  (make-compst 0 (nth 2 bd) env next
+                    (cons (vec 22 (symbol-to-string (nth 0 bd)) (cdr bds) env nil bf) stk))))))
+           (t (comp-enter-op ls fids x op env next stk))))))))
+
+;; Deliver compiled value v to continuation frames with ktag <= 12 (non-recursive).
+(def- comp-ret-lo ((kt i64) (fr any) (v any) (env (map str i64)) (next i64) (rest (list any))) -> CompSt
+  (cond
+    ((fx= kt 1) (make-compst 1 (vec (at fr 1) v) env next rest))
+    ((fx= kt 2) (make-compst 1 (vec 2 (at fr 1) v) env next rest))
+    ((fx= kt 3) (make-compst 1 (vec 11 (at fr 1) v) env next rest))
+    ((fx= kt 4) (make-compst 1 (vec 18 (at fr 1) v) env next rest))
+    ((fx= kt 5) (make-compst 1 (vec 17 (at fr 1) (at fr 2) v) env next rest))
+    ((fx= kt 6) (make-compst 1 (vec 20 (at fr 1) (at fr 2) (at fr 3) v) env next rest))
+    ((fx= kt 7) (make-compst 0 (at fr 2) (at fr 3) next (cons (vec 8 (at fr 1) v) rest)))
+    ((fx= kt 8) (make-compst 1 (vec 3 (at fr 1) (at fr 2) v) env next rest))
+    ((fx= kt 9) (make-compst 0 (at fr 3) (at fr 4) next (cons (vec 10 (at fr 1) (at fr 2) v) rest)))
+    ((fx= kt 10) (make-compst 1 (vec 19 (at fr 1) (at fr 2) (at fr 3) v) env next rest))
+    ((fx= kt 11) (make-compst 0 (at fr 4) (at fr 5) next (cons (vec 12 (at fr 1) (at fr 2) (at fr 3) v) rest)))
+    (t (make-compst 1 (vec 21 (at fr 1) (at fr 2) (at fr 3) (at fr 4) v) env next rest))))
+
+;; Deliver compiled value v to continuation frames with ktag >= 13 (non-recursive).
+(def- comp-ret-hi ((kt i64) (fr any) (v any) (env (map str i64)) (next i64) (rest (list any))) -> CompSt
+  (cond
+    ((fx= kt 13) (make-compst 0 (at fr 1) (at fr 4) next (cons (vec 14 v (at fr 2) (at fr 3) (at fr 4)) rest)))
+    ((fx= kt 14)
+     (if (at fr 3)
+       (make-compst 0 (at fr 2) (at fr 4) next (cons (vec 15 (at fr 1) v) rest))
+       (make-compst 1 (vec 7 (at fr 1) v nil) env next rest)))
+    ((fx= kt 15) (make-compst 1 (vec 7 (at fr 1) (at fr 2) v) env next rest))
+    ((fx= kt 16) (comp-start-list (at fr 1) (at fr 2) next (cons (vec 17 v) rest)))
+    ((fx= kt 17) (make-compst 1 (vec 12 (at fr 1) v) env next rest))
+    ((fx= kt 18)
+     (let ((rem (at fr 1)) (acc2 (cons v (at fr 2))) (lenv (at fr 3)))
+       (if (null rem)
+         (make-compst 1 (reverse acc2) lenv next rest)
+         (make-compst 0 (car rem) lenv next (cons (vec 18 (cdr rem) acc2 lenv) rest)))))
+    ((fx= kt 19) (make-compst 1 (vec (at fr 1) v) env next rest))
+    ((fx= kt 20) (make-compst 1 (vec 15 (at fr 1) v) env next rest))
+    ((fx= kt 21)
+     (let ((brem (at fr 2)) (outer (at fr 3)) (inner2 (put (at fr 4) (at fr 1) next))
+           (acc2 (cons (cons next v) (at fr 5))) (bf (at fr 6)) (nxt2 (fx+ next 1)))
+       (if (null brem)
+         (comp-start-list bf inner2 nxt2 (cons (vec 23 9 (reverse acc2)) rest))
+         (let ((bd (car brem)))
+           (make-compst 0 (nth 2 bd) outer nxt2
+             (cons (vec 21 (symbol-to-string (nth 0 bd)) (cdr brem) outer inner2 acc2 bf) rest))))))
+    ((fx= kt 22)
+     (let ((brem (at fr 2)) (env2 (put (at fr 3) (at fr 1) next))
+           (acc2 (cons (cons next v) (at fr 4))) (bf (at fr 5)) (nxt2 (fx+ next 1)))
+       (if (null brem)
+         (comp-start-list bf env2 nxt2 (cons (vec 23 10 (reverse acc2)) rest))
+         (let ((bd (car brem)))
+           (make-compst 0 (nth 2 bd) env2 nxt2
+             (cons (vec 22 (symbol-to-string (nth 0 bd)) (cdr brem) env2 acc2 bf) rest))))))
+    (t (make-compst 1 (vec (at fr 1) (at fr 2) v) env next rest))))
+
+;; Deliver compiled value in mode 1 (non-recursive).
+(def- comp-ret ((st CompSt)) -> CompSt
+  (let ((stk (compst-stk st)))
+    (if (null stk)
+      (make-compst 2 (compst-cur st) (compst-env st) (compst-next st) nil)
+      (let* ((fr (car stk)) (kt (at fr 0)))
+        (if (fx<= kt 12)
+          (comp-ret-lo kt fr (compst-cur st) (compst-env st) (compst-next st) (cdr stk))
+          (comp-ret-hi kt fr (compst-cur st) (compst-env st) (compst-next st) (cdr stk)))))))
+
+;; Tail-recursive compiler driver loop (sole recursive function in compiler phase).
+(def- comp-loop ((ls Layouts) (fids (map str i64)) (st CompSt)) -> (pair any i64)
+  (if (fx= (compst-mode st) 2)
+    (cons (compst-cur st) (compst-next st))
+    (comp-loop ls fids (if (fx= (compst-mode st) 0) (comp-enter ls fids st) (comp-ret st)))))
+
+;; Fill a (!vec S1Fn) from a list of compiled functions.
+(def- fill-fn-vec ((xs (list S1Fn)) (i i64) (v (!vec S1Fn))) -> (vec S1Fn)
+  (if (null xs) v (fill-fn-vec (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+;; Compile all (def ...) forms in order into a (vec S1Fn).
+(def- comp-defs ((ls Layouts) (fids (map str i64)) (forms list) (acc (list S1Fn))) -> (vec S1Fn)
+  (if (null forms)
+    (let ((rev (reverse acc)))
+      (fill-fn-vec rev 0 (vec-make (length rev) (make-s1fn "" 0 0 nil))))
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'def))
+        (let* ((nm (symbol-to-string (nth 1 f)))
+               (ps (nth 2 f))
+               (bp (bind-params ps 0 (make-map)))
+               (body-forms (cdr (cdr (cdr (cdr (cdr f))))))
+               (cb (comp-loop ls fids (comp-start-list body-forms (car bp) (cdr bp) nil))))
+          (comp-defs ls fids (cdr forms) (cons (make-s1fn nm (cdr bp) (cdr cb) (car cb)) acc)))
+        (comp-defs ls fids (cdr forms) acc)))))
+
+;; Parse and compile a Typed Alien-S S1 module file into an S1Mod.
+(def- load-s1-mod ((mod-path str)) -> S1Mod !fs-ro
+  (let* ((forms (parse-lisp (read-file mod-path)))
+         (ls (collect-layouts forms (make-map) (make-map)))
+         (fids (collect-fn-ids forms 0 (make-map)))
+         (fns (comp-defs ls fids forms nil))
+         (mt (make-mathtbl (build-pow2 0 1 (vec-make 65 1)) (build-pop8 0 (vec-make 256 0))))
+         (pid (get-or fids "s1_parse" -1))
+         (mid (get-or fids "s1_main" -1)))
+    (if (or (fx< pid 0) (fx< mid 0))
+      (error "S1_REF_INTERNAL: missing s1_parse or s1_main")
+      (make-s1mod mt fns pid mid))))
+
+;; ===========================================================================
+;; Checked memory model (4 logical buffers: 0=in, 1=argv, 2=data, 3=out)
+;; ===========================================================================
+
+;; Immutable memory overlays; when data-pat is true, unwritten data[j] equals 33 + ((7*j) mod 90).
+(struct S1Mem (in-str str) (argv (map i64 i64)) (data (map i64 i64)) (data-pat bool) (out (map i64 i64)))
+
+;; Signal a documented S1 bounds or value-range trap (caught at case boundary -> exit 99, empty stdout).
+(def- s1-trap () -> any (error "S1_TRAP"))
+
+;; Backing buffer capacity for logical buffer bid (0=in, 1=argv, 2=data/DATA_CAP, 3=out/OUT_CAP).
+(def- buf-cap ((m S1Mem) (bid i64)) -> i64
+  (cond
+    ((fx= bid 0) (len (s1mem-in-str m)))
+    ((fx= bid 1) 256)
+    ((fx= bid 2) 69632)
+    (t 393216)))
+
+;; Checked span-byte bounds test matching S1 semantics identically (span 1 vs wider span).
+(def- s1-chk ((slen int) (idx int) (span i64)) -> bool
+  (cond
+    ((fx= span 1)
+     (if (or (< idx 0) (>= idx slen)) (progn (s1-trap) nil) t))
+    ((or (< slen span) (> (to-u64 idx) (to-u64 (s1-sub slen span))))
+     (progn (s1-trap) nil))
+    (t t)))
+
+;; Checked sub-64-bit store value range test: 0 <= v <= 2^(8*w) - 1 for w < 8.
+(def- s1-chk-val ((mt MathTbl) (w i64) (v int)) -> bool
+  (if (and (fx< w 8) (> (to-u64 v) (- (vec-ref (mathtbl-pow2 mt) (fx* 8 w)) 1)))
+    (progn (s1-trap) nil)
+    t))
+
+;; Read one byte from buffer bid at valid fixnum offset off.
+(def- mem-rd1 ((m S1Mem) (bid i64) (off i64)) -> i64
+  (cond
+    ((fx= bid 0) (if (and (fx>= off 0) (fx< off (len (s1mem-in-str m)))) (byte (s1mem-in-str m) off) 0))
+    ((fx= bid 1) (get-or (s1mem-argv m) off 0))
+    ((fx= bid 2)
+     (let ((v (get-or (s1mem-data m) off -1)))
+       (cond
+         ((fx>= v 0) v)
+         ((s1mem-data-pat m) (fx+ 33 (fxmod (fx* 7 off) 90)))
+         (t 0))))
+    (t (get-or (s1mem-out m) off 0))))
+
+;; Fail-closed at-unchecked byte read: raises S1_REF_INTERNAL on out-of-range offset against buffer capacity.
+(def- mem-rd-unchk ((m S1Mem) (sl any) (idx int)) -> i64
+  (let* ((bid (car sl))
+         (cap (buf-cap m bid)))
+    (if (or (< idx 0) (>= idx cap))
+      (error (cat "S1_REF_INTERNAL: at-unchecked out of range bid=" (str bid) " idx=" (str idx) " cap=" (str cap)))
+      (mem-rd1 m bid (as-fx idx)))))
+
+;; Write one byte to buffer bid at valid fixnum offset off.
+(def- mem-wr1 ((m S1Mem) (bid i64) (off i64) (b i64)) -> S1Mem
+  (cond
+    ((fx= bid 1) (make-s1mem (s1mem-in-str m) (put (s1mem-argv m) off b) (s1mem-data m) (s1mem-data-pat m) (s1mem-out m)))
+    ((fx= bid 2) (make-s1mem (s1mem-in-str m) (s1mem-argv m) (put (s1mem-data m) off b) (s1mem-data-pat m) (s1mem-out m)))
+    ((fx= bid 3) (make-s1mem (s1mem-in-str m) (s1mem-argv m) (s1mem-data m) (s1mem-data-pat m) (put (s1mem-out m) off b)))
+    (t (error "S1_REF_INTERNAL: write to read-only stdin buffer"))))
+
+;; Little-endian w-byte read starting at off.
+(def- mem-rd-loop ((m S1Mem) (bid i64) (off i64) (j i64) (w i64) (p int) (acc int)) -> int
+  (if (fx>= j w)
+    (if (fx= w 8) (to-i64 acc) acc)
+    (mem-rd-loop m bid off (fx+ j 1) w (* p 256) (+ acc (* (mem-rd1 m bid (fx+ off j)) p)))))
+
+;; Little-endian w-byte write starting at off.
+(def- mem-wr-loop ((m S1Mem) (bid i64) (off i64) (j i64) (w i64) (u int)) -> S1Mem
+  (if (fx>= j w)
+    m
+    (mem-wr-loop (mem-wr1 m bid (fx+ off j) (as-fx (mod u 256))) bid off (fx+ j 1) w (/ u 256))))
+
+;; Checked w-byte load at idx from slice (bid . slen).
+(def- mem-load ((m S1Mem) (sl any) (idx int) (w i64)) -> int
+  (let ((_ (s1-chk (cdr sl) idx w)))
+    (mem-rd-loop m (car sl) (as-fx idx) 0 w 1 0)))
+
+;; Checked w-byte store of v at idx into slice (bid . slen).
+(def- mem-store ((mt MathTbl) (m S1Mem) (sl any) (idx int) (w i64) (v int)) -> S1Mem
+  (let ((_1 (s1-chk (cdr sl) idx w)) (_2 (s1-chk-val mt w v)))
+    (mem-wr-loop m (car sl) (as-fx idx) 0 w (to-u64 v))))
+
+;; Checked struct field-get at base with precomputed (off, w).
+(def- mem-fget ((m S1Mem) (sl any) (off i64) (w i64) (base int)) -> int
+  (let ((_ (s1-chk (cdr sl) base (fx+ off w))))
+    (mem-rd-loop m (car sl) (fx+ (as-fx base) off) 0 w 1 0)))
+
+;; Checked struct field-put! at base with precomputed (off, w).
+(def- mem-fput ((mt MathTbl) (m S1Mem) (sl any) (off i64) (w i64) (base int) (v int)) -> S1Mem
+  (let ((_1 (s1-chk (cdr sl) base (fx+ off w))) (_2 (s1-chk-val mt w v)))
+    (mem-wr-loop m (car sl) (fx+ (as-fx base) off) 0 w (to-u64 v))))
+
+;; ===========================================================================
+;; Explicit continuation-stack CEK evaluator (zero non-tail recursion)
+;; ===========================================================================
+
+;; CEK evaluator state: mode 0=eval node, 1=deliver value, 2=unwind break, 3=unwind return, 4=done.
+(struct EvSt (mode i64) (cur any) (locs (vec any)) (mem S1Mem) (stk (list any)))
+
+;; Apply unary opcode to an exact int value.
+(def- apply-unary ((mt MathTbl) (op i64) (v int)) -> int
+  (cond
+    ((fx= op 0) (s1-neg v))
+    ((fx= op 1) (s1-not v))
+    ((fx= op 2) (s1-clz mt v))
+    ((fx= op 3) (s1-ctz mt v))
+    ((fx= op 4) (s1-popcnt mt v))
+    (t (s1-bswap v))))
+
+;; Apply binary opcode to two exact int values (returns int or bool).
+(def- apply-bin ((mt MathTbl) (op i64) (a int) (b int)) -> any
+  (cond
+    ((fx= op 0) (s1-add a b))
+    ((fx= op 1) (s1-sub a b))
+    ((fx= op 2) (s1-mul a b))
+    ((fx= op 3) (s1-bitop 0 a b))
+    ((fx= op 4) (s1-bitop 1 a b))
+    ((fx= op 5) (s1-bitop 2 a b))
+    ((fx= op 6) (s1-shl mt a b))
+    ((fx= op 7) (s1-shr mt a b))
+    ((fx= op 8) (s1-sar mt a b))
+    ((fx= op 9) (s1-umulh a b))
+    ((fx= op 10) (s1-mulh a b))
+    ((fx= op 11) (= a b))
+    ((fx= op 12) (not (= a b)))
+    ((fx= op 13) (< a b))
+    ((fx= op 14) (<= a b))
+    ((fx= op 15) (> a b))
+    ((fx= op 16) (>= a b))
+    ((fx= op 17) (< (to-u64 a) (to-u64 b)))
+    ((fx= op 18) (<= (to-u64 a) (to-u64 b)))
+    ((fx= op 19) (> (to-u64 a) (to-u64 b)))
+    (t (>= (to-u64 a) (to-u64 b)))))
+
+;; Apply collected (slot . val) pairs to locs.
+(def- bind-slots ((pairs list) (locs (vec any))) -> (vec any)
+  (if (null pairs) locs (bind-slots (cdr pairs) (put locs (car (car pairs)) (cdr (car pairs))))))
+
+;; Allocate a fresh local frame of size n with type (vec any).
+(def- make-frame ((n i64)) -> (vec any)
+  (vec-make n nil))
+
+;; Start evaluating a sequence of statements xs (tail-optimizes single-element sequences).
+(def- ev-start-seq ((xs list) (locs (vec any)) (m S1Mem) (stk (list any))) -> EvSt
+  (cond
+    ((null xs) (make-evst 1 0 locs m stk))
+    ((null (cdr xs)) (make-evst 0 (car xs) locs m stk))
+    (t (make-evst 0 (car xs) locs m (cons (vec 7 (cdr xs)) stk)))))
+
+;; Enter compiled AST node with opcode >= 11 (non-recursive).
+(def- ev-enter-hi ((md S1Mod) (op i64) (nd any) (locs (vec any)) (m S1Mem) (stk (list any))) -> EvSt
+  (cond
+    ((fx= op 11) (make-evst 0 (at nd 2) locs m (cons (vec 10 (at nd 1)) stk)))
+    ((fx= op 12) (make-evst 0 (at nd 1) locs m (cons (vec 12 (at nd 1) (at nd 2)) stk)))
+    ((fx= op 13) (make-evst 2 0 locs m stk))
+    ((fx= op 14) (make-evst 0 (at nd 1) locs m (cons (vec 13) stk)))
+    ((fx= op 15)
+     (let* ((cid (at nd 1))
+            (cfn (vec-ref (s1mod-fns md) cid))
+            (args (at nd 2))
+            (fr (make-frame (s1fn-nslots cfn))))
+       (if (null args)
+         (ev-start-seq (s1fn-body cfn) fr m (cons (vec 18 locs) stk))
+         (make-evst 0 (car args) locs m (cons (vec 14 cid 0 fr (cdr args)) stk)))))
+    ((fx= op 16) (make-evst 1 (cdr (vec-ref locs (at nd 1))) locs m stk))
+    ((fx= op 17) (make-evst 0 (at nd 3) locs m (cons (vec 15 (at nd 1) (at nd 2)) stk)))
+    ((fx= op 18) (make-evst 0 (at nd 2) locs m (cons (vec 16 (at nd 1)) stk)))
+    ((fx= op 19) (make-evst 0 (at nd 3) locs m (cons (vec 17 (at nd 1) (at nd 2) (at nd 4)) stk)))
+    ((fx= op 20) (make-evst 0 (at nd 4) locs m (cons (vec 20 (at nd 1) (at nd 2) (at nd 3)) stk)))
+    ((fx= op 21) (make-evst 0 (at nd 4) locs m (cons (vec 21 (at nd 1) (at nd 2) (at nd 3) (at nd 5)) stk)))
+    (t (error (cat "S1_REF_INTERNAL: bad opcode " (str op))))))
+
+;; Enter compiled AST node in mode 0 (non-recursive).
+(def- ev-enter ((md S1Mod) (st EvSt)) -> EvSt
+  (let* ((nd (evst-cur st)) (op (at nd 0)) (locs (evst-locs st)) (m (evst-mem st)) (stk (evst-stk st)))
+    (cond
+      ((fx= op 0) (make-evst 1 (at nd 1) locs m stk))
+      ((fx= op 1) (make-evst 1 (vec-ref locs (at nd 1)) locs m stk))
+      ((fx= op 2) (make-evst 0 (at nd 2) locs m (cons (vec 0 (at nd 1)) stk)))
+      ((fx= op 3) (make-evst 0 (at nd 2) locs m (cons (vec 1 (at nd 1) (at nd 3)) stk)))
+      ((fx= op 4)
+       (let ((xs (at nd 1)))
+         (if (null xs) (make-evst 1 t locs m stk)
+           (make-evst 0 (car xs) locs m (cons (vec 3 (cdr xs)) stk)))))
+      ((fx= op 5)
+       (let ((xs (at nd 1)))
+         (if (null xs) (make-evst 1 nil locs m stk)
+           (make-evst 0 (car xs) locs m (cons (vec 4 (cdr xs)) stk)))))
+      ((fx= op 6) (make-evst 0 (at nd 1) locs m (cons (vec 5) stk)))
+      ((fx= op 7) (make-evst 0 (at nd 1) locs m (cons (vec 6 (at nd 2) (at nd 3)) stk)))
+      ((fx= op 8) (ev-start-seq (at nd 1) locs m stk))
+      ((fx= op 9)
+       (let ((bds (at nd 1)) (body (at nd 2)))
+         (if (null bds) (ev-start-seq body locs m stk)
+           (let ((bd (car bds)))
+             (make-evst 0 (cdr bd) locs m (cons (vec 8 (car bd) (cdr bds) nil body) stk))))))
+      ((fx= op 10)
+       (let ((bds (at nd 1)) (body (at nd 2)))
+         (if (null bds) (ev-start-seq body locs m stk)
+           (let ((bd (car bds)))
+             (make-evst 0 (cdr bd) locs m (cons (vec 9 (car bd) (cdr bds) body) stk))))))
+      (t (ev-enter-hi md op nd locs m stk)))))
+
+;; Deliver normal value v to continuation frames with ktag <= 11 (non-recursive).
+(def- ev-ret-lo ((mt MathTbl) (kt i64) (fr any) (v any) (locs (vec any)) (m S1Mem) (rest (list any))) -> EvSt
+  (cond
+    ((fx= kt 0) (make-evst 1 (apply-unary mt (at fr 1) v) locs m rest))
+    ((fx= kt 1) (make-evst 0 (at fr 2) locs m (cons (vec 2 (at fr 1) v) rest)))
+    ((fx= kt 2) (make-evst 1 (apply-bin mt (at fr 1) (at fr 2) v) locs m rest))
+    ((fx= kt 3)
+     (let ((rem (at fr 1)))
+       (cond
+         ((not v) (make-evst 1 nil locs m rest))
+         ((null rem) (make-evst 1 t locs m rest))
+         (t (make-evst 0 (car rem) locs m (cons (vec 3 (cdr rem)) rest))))))
+    ((fx= kt 4)
+     (let ((rem (at fr 1)))
+       (cond
+         (v (make-evst 1 t locs m rest))
+         ((null rem) (make-evst 1 nil locs m rest))
+         (t (make-evst 0 (car rem) locs m (cons (vec 4 (cdr rem)) rest))))))
+    ((fx= kt 5) (make-evst 1 (not v) locs m rest))
+    ((fx= kt 6)
+     (cond
+       (v (make-evst 0 (at fr 1) locs m rest))
+       ((null (at fr 2)) (make-evst 1 0 locs m rest))
+       (t (make-evst 0 (at fr 2) locs m rest))))
+    ((fx= kt 7)
+     (let ((rem (at fr 1)))
+       (cond
+         ((null rem) (make-evst 1 v locs m rest))
+         ((null (cdr rem)) (make-evst 0 (car rem) locs m rest))
+         (t (make-evst 0 (car rem) locs m (cons (vec 7 (cdr rem)) rest))))))
+    ((fx= kt 8)
+     (let ((rem (at fr 2)) (acc2 (cons (cons (at fr 1) v) (at fr 3))) (body (at fr 4)))
+       (if (null rem)
+         (ev-start-seq body (bind-slots (reverse acc2) locs) m rest)
+         (let ((bd (car rem)))
+           (make-evst 0 (cdr bd) locs m (cons (vec 8 (car bd) (cdr rem) acc2 body) rest))))))
+    ((fx= kt 9)
+     (let ((locs2 (put locs (at fr 1) v)) (rem (at fr 2)) (body (at fr 3)))
+       (if (null rem)
+         (ev-start-seq body locs2 m rest)
+         (let ((bd (car rem)))
+           (make-evst 0 (cdr bd) locs2 m (cons (vec 9 (car bd) (cdr rem) body) rest))))))
+    ((fx= kt 10) (make-evst 1 0 (put locs (at fr 1) v) m rest))
+    (t (make-evst 0 (at fr 1) locs m (cons (vec 12 (at fr 1) (at fr 2)) rest)))))
+
+;; Deliver normal value v to continuation frames with ktag >= 12 (non-recursive).
+(def- ev-ret-hi ((md S1Mod) (kt i64) (fr any) (v any) (locs (vec any)) (m S1Mem) (rest (list any))) -> EvSt
+  (let ((mt (s1mod-mt md)))
+    (cond
+      ((fx= kt 12)
+       (if (not v)
+         (make-evst 1 0 locs m rest)
+         (ev-start-seq (at fr 2) locs m (cons (vec 11 (at fr 1) (at fr 2)) rest))))
+      ((fx= kt 13) (make-evst 3 v locs m rest))
+      ((fx= kt 14)
+       (let ((cid (at fr 1)) (i (at fr 2)) (frame2 (put (at fr 3) (at fr 2) v)) (rem (at fr 4)))
+         (if (null rem)
+           (let ((cfn (vec-ref (s1mod-fns md) cid)))
+             (ev-start-seq (s1fn-body cfn) frame2 m (cons (vec 18 locs) rest)))
+           (make-evst 0 (car rem) locs m (cons (vec 14 cid (fx+ i 1) frame2 (cdr rem)) rest)))))
+      ((fx= kt 15) (make-evst 1 (mem-load m (vec-ref locs (at fr 1)) v (at fr 2)) locs m rest))
+      ((fx= kt 16) (make-evst 1 (mem-rd-unchk m (vec-ref locs (at fr 1)) v) locs m rest))
+      ((fx= kt 17) (make-evst 0 (at fr 3) locs m (cons (vec 19 (at fr 1) (at fr 2) v) rest)))
+      ((fx= kt 18) (make-evst 1 v (at fr 1) m rest))
+      ((fx= kt 19)
+       (let ((m2 (mem-store mt m (vec-ref locs (at fr 1)) (at fr 3) (at fr 2) v)))
+         (make-evst 1 0 locs m2 rest)))
+      ((fx= kt 20) (make-evst 1 (mem-fget m (vec-ref locs (at fr 1)) (at fr 2) (at fr 3) v) locs m rest))
+      ((fx= kt 21) (make-evst 0 (at fr 4) locs m (cons (vec 22 (at fr 1) (at fr 2) (at fr 3) v) rest)))
+      (t
+       (let ((m2 (mem-fput mt m (vec-ref locs (at fr 1)) (at fr 2) (at fr 3) (at fr 4) v)))
+         (make-evst 1 0 locs m2 rest))))))
+
+;; Step CEK evaluator in modes 1 (value), 2 (break), or 3 (return) (non-recursive).
+(def- ev-step-ctrl ((md S1Mod) (st EvSt)) -> EvSt
+  (let ((mode (evst-mode st)) (v (evst-cur st)) (locs (evst-locs st)) (m (evst-mem st)) (stk (evst-stk st)))
+    (cond
+      ((fx= mode 1)
+       (if (null stk)
+         (make-evst 4 v locs m nil)
+         (let* ((fr (car stk)) (kt (at fr 0)))
+           (if (fx<= kt 11)
+             (ev-ret-lo (s1mod-mt md) kt fr v locs m (cdr stk))
+             (ev-ret-hi md kt fr v locs m (cdr stk))))))
+      ((fx= mode 2)
+       (if (null stk)
+         (error "S1_REF_INTERNAL: break outside while")
+         (let* ((fr (car stk)) (kt (at fr 0)))
+           (cond
+             ((fx= kt 11) (make-evst 1 0 locs m (cdr stk)))
+             ((fx= kt 18) (error "S1_REF_INTERNAL: break across call boundary"))
+             (t (make-evst 2 0 locs m (cdr stk)))))))
+      (t
+       (if (null stk)
+         (make-evst 4 v locs m nil)
+         (let* ((fr (car stk)) (kt (at fr 0)))
+           (if (fx= kt 18)
+             (make-evst 1 v (at fr 1) m (cdr stk))
+             (make-evst 3 v locs m (cdr stk)))))))))
+
+;; Tail-recursive CEK evaluator driver loop (sole recursive function in evaluator phase).
+(def- eval-loop ((md S1Mod) (st EvSt)) -> (pair int S1Mem)
+  (if (fx= (evst-mode st) 4)
+    (cons (evst-cur st) (evst-mem st))
+    (eval-loop md (if (fx= (evst-mode st) 0) (ev-enter md st) (ev-step-ctrl md st)))))
+
+;; Invoke compiled leaf function fid with pre-filled argument frame, returning (ret-val . updated-mem).
+(def- call-fn ((md S1Mod) (fid i64) (frame (vec any)) (m S1Mem)) -> (pair int S1Mem)
+  (let ((fn (vec-ref (s1mod-fns md) fid)))
+    (eval-loop md (ev-start-seq (s1fn-body fn) frame m nil))))
+
+;; ===========================================================================
+;; Harness: s1_parse self-check, per-case execution, and batch log writer
+;; ===========================================================================
+
+;; Extract out[0..nout) as a string.
+(def- read-out-str ((m S1Mem) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (read-out-str m (fx+ i 1) n (strbuf-push-byte! sb (mem-rd1 m 3 i)))))
+
+;; Self-check: AST-interpret s1_parse directly on a 256-byte zero-initialized data buffer to verify our
+;; O(1) data-pattern overlay (33 + (7*j mod 90)) matches s1_parse byte for byte.
+(def- verify-parse-pattern ((md S1Mod)) -> bool
+  (let* ((fn (vec-ref (s1mod-fns md) (s1mod-parse-id md)))
+         (in-s "0 256 -42 99\n")
+         (fr0 (make-frame (s1fn-nslots fn)))
+         (fr1 (put (put (put fr0 0 (cons 0 (len in-s))) 1 (cons 1 256)) 2 (cons 2 256)))
+         (m0 (make-s1mem in-s (make-map) (make-map) nil (make-map)))
+         (cr (call-fn md (s1mod-parse-id md) fr1 m0)))
+    (if (not (= (car cr) 256))
+      (error "S1_REF_INTERNAL: s1_parse dlen mismatch")
+      (verify-pat-bytes (cdr cr) 0 256))))
+
+(def- verify-pat-bytes ((m S1Mem) (j i64) (n i64)) -> bool
+  (cond
+    ((fx>= j n) t)
+    ((not (fx= (mem-rd1 m 2 j) (fx+ 33 (fxmod (fx* 7 j) 90))))
+     (error (cat "S1_REF_INTERNAL: s1_parse pattern mismatch at " (str j))))
+    (t (verify-pat-bytes m (fx+ j 1) n))))
+
+;; Run one stdin case line (with trailing newline) through s1_parse (with 0-len data since data-pat=t
+;; provides the verified 69632-byte fill in O(1)) then s1_main; returns (exit-code . stdout-str).
+(def- run-case-raw ((md S1Mod) (line str)) -> (pair i64 str)
+  (let* ((in-s (cat line "\n"))
+         (pfn (vec-ref (s1mod-fns md) (s1mod-parse-id md)))
+         (pfr (put (put (put (make-frame (s1fn-nslots pfn)) 0 (cons 0 (len in-s))) 1 (cons 1 256)) 2 (cons 2 0)))
+         (m0 (make-s1mem in-s (make-map) (make-map) t (make-map)))
+         (pr (call-fn md (s1mod-parse-id md) pfr m0))
+         (dlen (car pr)))
+    (if (> dlen 69632)
+      (cons 97 "")
+      (let* ((mfn (vec-ref (s1mod-fns md) (s1mod-main-id md)))
+             (mfr (put (put (put (make-frame (s1fn-nslots mfn)) 0 (cons 1 256)) 1 (cons 2 dlen)) 2 (cons 3 393216)))
+             (mr (call-fn md (s1mod-main-id md) mfr (cdr pr)))
+             (nout (car mr)))
+        (if (or (< nout 0) (> nout 393216))
+          (cons 96 "")
+          (cons 0 (read-out-str (cdr mr) 0 (as-fx nout) (strbuf-new (as-fx nout)))))))))
+
+;; Run one case line under xa-try, converting only S1_TRAP into (99 . ""); any other error aborts fail-closed.
+(def- run-case ((md S1Mod) (line str)) -> (pair i64 str) !try
+  (let ((r (xa-try (lambda () -> (pair i64 str) (run-case-raw md line)))))
+    (if (eq (at r 0) 'ok)
+      (at r 1)
+      (let ((msg (str (at r 1))))
+        (if (s/contains msg "S1_TRAP")
+          (cons 99 "")
+          (error (cat "S1_REF_INTERNAL: unexpected error on case [" line "]: " msg)))))))
+
+;; Run all case lines in batch and append `== i\n<stdout>\nrc=<rc>\n` entries into sb.
+(def- run-batch-loop ((md S1Mod) (lines (list str)) (i i64) (sb !strbuf)) -> str !try
+  (if (null lines)
+    (strbuf-to-str sb)
+    (let ((res (run-case md (car lines))))
+      (run-batch-loop md (cdr lines) (fx+ i 1)
+        (strbuf-push-str!
+          (strbuf-push-str!
+            (strbuf-push-str! sb (cat "== " (str i) "\n"))
+            (cdr res))
+          (cat "\nrc=" (str (car res)) "\n"))))))
+
+;; Drop a single trailing empty element produced by splitting a newline-terminated file.
+(def- drop-trailing-empty ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (null (cdr xs)) (equal (car xs) "")) (reverse acc))
+    (t (drop-trailing-empty (cdr xs) (cons (car xs) acc)))))
+
+;; CLI entry point: `batch <mod.sexp> <cases.txt> <out-log.txt>` or `one <mod.sexp> <case-line>`.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (fx= (length args) 4) (equal (nth 0 args) "batch"))
+       (let* ((md (load-s1-mod (nth 1 args)))
+              (_v (verify-parse-pattern md))
+              (lines (drop-trailing-empty (s/split-lines (read-file (nth 2 args))) nil))
+              (log (run-batch-loop md lines 0 (strbuf-new 65536))))
+         (write-file (nth 3 args) log)
+         0))
+      ((and (fx= (length args) 3) (equal (nth 0 args) "one"))
+       (let* ((md (load-s1-mod (nth 1 args)))
+              (_v (verify-parse-pattern md))
+              (res (run-case md (nth 2 args))))
+         (if (fx> (len (cdr res)) 0) (write-stdout (cdr res)) nil)
+         (car res)))
+      (t
+       (print-err "usage: alien_s_s1_fuzz_ref batch <mod.sexp> <cases.txt> <out-log.txt> | one <mod.sexp> <line>")
+       2))))
